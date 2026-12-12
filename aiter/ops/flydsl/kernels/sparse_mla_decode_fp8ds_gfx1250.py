@@ -6,6 +6,7 @@
 Small head counts partition keys (QK) and latent columns (PV) across four
 waves. Larger head counts assign 16 heads to each wave and share the same
 64-key tile across the entire workgroup.
+Each 128-element Q latent block uses dual E4M3 quantization (hi + lo / 32).
 """
 
 import flydsl.compiler as flyc
@@ -16,8 +17,8 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.runtime.device import get_rocm_arch
 
 from .mla_gfx1250.mla_common import _xor16_f32
-from .tensor_shim import buf_base_i64
 from .tensor_shim import _to_raw as _raw
+from .tensor_shim import buf_base_i64
 
 HEAD_COUNTS = (12, 16, 32, 64, 96, 128)
 KV_LORA_RANK = 512
@@ -58,7 +59,9 @@ def _global(addr, elem, align=16):
 
 
 def _side(addr, align=16):
-    return Vec(fx.generic_load(_global(addr, T.i32, align), dtype=fx.Vector[fx.Int32, 4]))
+    return Vec(
+        fx.generic_load(_global(addr, T.i32, align), dtype=fx.Vector[fx.Int32, 4])
+    )
 
 
 def _pair(a, b, n):
@@ -109,6 +112,7 @@ def _unpack(x, strict):
         return Vec.from_elements(
             [_decode_e4m3(x.bitcast(fx.Uint8)[i]) for i in range(8)], fx.Float32
         )
+    # FlyDSL has no typed block-eight E4M3 decode; B0 can use the native conversion.
     return Vec(
         rocdl.cvt_scale_pk8_f32_fp8(T.vec(8, T.f32), _raw(x), _raw(fx.Int32(127)), 0)
     )
@@ -119,12 +123,15 @@ def _fmax(a, b):
 
 
 def _uniform(x):
+    # No typed readfirstlane: this puts wave-uniform tile coordinates in SGPRs.
     return fx.Int32(rocdl.readfirstlane(T.i32, _raw(fx.Int32(x))))
 
 
 def _load_index(base, elem, width):
     dtype = fx.Int32 if width == 4 else fx.Int64
-    return dtype(fx.generic_load(_global(base + elem * width, dtype.ir_type, width), dtype=dtype))
+    return dtype(
+        fx.generic_load(_global(base + elem * width, dtype.ir_type, width), dtype=dtype)
+    )
 
 
 def _permute(lane, value):
@@ -189,7 +196,9 @@ def _qk(kaddr, qaddr, rope, qrope, qs, scale_rd, pitch, c_log2, zero, neg_inf):
     ]
 
 
-def _qk_mode_b(kstage, rstage, qaddr, qrope, qs, scale_stage, pitch, h, g, c_log2, zero, neg_inf):
+def _qk_mode_b(
+    kstage, rstage, qaddr, qrope, qs, scale_stage, pitch, h, g, c_log2, zero, neg_inf
+):
     # Outer loop over scale blocks b keeps only one block's Q fragments (32 VGPRs)
     # live across k=0..3 instead of all four blocks (128 VGPRs).
     accs = []
@@ -201,27 +210,44 @@ def _qk_mode_b(kstage, rstage, qaddr, qrope, qs, scale_stage, pitch, h, g, c_log
     for b in range(4):
         off0, off1 = b * 128, b * 128 + 64
         qhi0 = _pair(_read(qaddr + off0, 4), _read(qaddr + off0 + 32, 4), 4)
-        qlo0 = _pair(_read(qaddr + _Q_HALF + off0, 4), _read(qaddr + _Q_HALF + off0 + 32, 4), 4)
+        qlo0 = _pair(
+            _read(qaddr + _Q_HALF + off0, 4), _read(qaddr + _Q_HALF + off0 + 32, 4), 4
+        )
         qhi1 = _pair(_read(qaddr + off1, 4), _read(qaddr + off1 + 32, 4), 4)
-        qlo1 = _pair(_read(qaddr + _Q_HALF + off1, 4), _read(qaddr + _Q_HALF + off1 + 32, 4), 4)
+        qlo1 = _pair(
+            _read(qaddr + _Q_HALF + off1, 4), _read(qaddr + _Q_HALF + off1 + 32, 4), 4
+        )
         qsb = Vec.filled(8, fx.Float32(qs[b]), fx.Float32)
         for k in range(4):
             kaddr = kstage + (k * 16 + h) * _ROW + g * 16
             k0 = _pair(_read(kaddr + off0, 4), _read(kaddr + off0 + 32, 4), 4)
             k1 = _pair(_read(kaddr + off1, 4), _read(kaddr + off1 + 32, 4), 4)
-            hi = _wmma(rocdl.wmma_f32_16x16x64_fp8_fp8, k1, qhi1,
-                       _wmma(rocdl.wmma_f32_16x16x64_fp8_fp8, k0, qhi0, zero))
-            lo = _wmma(rocdl.wmma_f32_16x16x64_fp8_fp8, k1, qlo1,
-                       _wmma(rocdl.wmma_f32_16x16x64_fp8_fp8, k0, qlo0, zero))
+            hi = _wmma(
+                rocdl.wmma_f32_16x16x64_fp8_fp8,
+                k1,
+                qhi1,
+                _wmma(rocdl.wmma_f32_16x16x64_fp8_fp8, k0, qhi0, zero),
+            )
+            lo = _wmma(
+                rocdl.wmma_f32_16x16x64_fp8_fp8,
+                k1,
+                qlo1,
+                _wmma(rocdl.wmma_f32_16x16x64_fp8_fp8, k0, qlo0, zero),
+            )
             s = _read(scale_stage + b * pitch + (k * 16 + g * 8) * 4, 8, T.f32)
-            accs[k] = accs[k] + (hi + lo * Vec.filled(8, 1.0 / 32.0, fx.Float32)) * (qsb * s)
+            accs[k] = accs[k] + (hi + lo * Vec.filled(8, 1.0 / 32.0, fx.Float32)) * (
+                qsb * s
+            )
+        # No typed scheduler barrier: keep each block's Q fragments from spanning blocks.
         rocdl.sched_barrier(0)
     scores = []
     tile_max = neg_inf
     for k in range(4):
         valid = _read(scale_stage + (k * 16 + g * 8) * 4, 8, T.f32)
         frag = [
-            (fx.Float32(valid[i]) >= 0.0).select(fx.Float32(accs[k][i]) * c_log2, neg_inf)
+            (fx.Float32(valid[i]) >= 0.0).select(
+                fx.Float32(accs[k][i]) * c_log2, neg_inf
+            )
             for i in range(8)
         ]
         for x in frag:
@@ -234,7 +260,11 @@ def _v_fragment(addr, strict):
     # The transposed b64 load produces PV's K-major register fragment.
     parts = [
         _unpack(
-            Vec(rocdl.ds_load_tr8_b64(T.vec(2, T.i32), _lds(addr + j * 16 * _ROW, align=8).llvm_ptr)),
+            Vec(
+                rocdl.ds_load_tr8_b64(
+                    T.vec(2, T.i32), _lds(addr + j * 16 * _ROW, align=8).llvm_ptr
+                )
+            ),
             strict,
         )
         for j in range(2)
@@ -245,7 +275,9 @@ def _v_fragment(addr, strict):
 def _prob_bf16(prob):
     hi = prob.to(fx.BFloat16)
     # Preserve the residual when signed PV terms nearly cancel.
-    return hi.bitcast(fx.Int32), (prob - hi.to(fx.Float32)).to(fx.BFloat16).bitcast(fx.Int32)
+    return hi.bitcast(fx.Int32), (prob - hi.to(fx.Float32)).to(fx.BFloat16).bitcast(
+        fx.Int32
+    )
 
 
 def _merge_anchor(old, tile, neg_inf):
@@ -260,7 +292,9 @@ def build_sparse_mla_decode_fp8ds_module(
 ):
     H = num_heads
     if H not in HEAD_COUNTS or index_mode not in ("csr", "dense", "dense_len"):
-        raise ValueError(f"unsupported sparse MLA decode configuration: {H=}, {index_mode=}")
+        raise ValueError(
+            f"unsupported sparse MLA decode configuration: {H=}, {index_mode=}"
+        )
     if strict is None:
         strict = get_rocm_arch().split(":", 1)[0] == "gfx1250-strict"
     key_split = H <= 16
@@ -293,15 +327,21 @@ def build_sparse_mla_decode_fp8ds_module(
         return inside.select(fx.Int32(value), fx.Int32(-1))
 
     @flyc.jit
-    def find_next_valid_tile(idx, stride_col, start, end, lane, idx_width: fx.Constexpr[int]):
+    def find_next_valid_tile(
+        idx, stride_col, start, end, lane, idx_width: fx.Constexpr[int]
+    ):
         pos = start
         fallback = fx.Int32(-1)
         if const_expr(has_invalid):
             # Every wave scans the same 64 positions, so barrier participation
             # is uniform even when an entire tile, or the entire split, is empty.
             while (pos < end) & (fallback < 0):
-                first = slot_at(idx, stride_col, pos + fx.Int64(lane), pos, end, idx_width)
-                second = slot_at(idx, stride_col, pos + fx.Int64(lane) + 32, pos, end, idx_width)
+                first = slot_at(
+                    idx, stride_col, pos + fx.Int64(lane), pos, end, idx_width
+                )
+                second = slot_at(
+                    idx, stride_col, pos + fx.Int64(lane) + 32, pos, end, idx_width
+                )
                 candidate = (first >= 0).select(first, second)
                 mask = fx.Int32(rocdl.ballot(T.i32, _raw(candidate >= 0)))
                 if mask != 0:
@@ -314,13 +354,27 @@ def build_sparse_mla_decode_fp8ds_module(
         return pos, fallback
 
     @flyc.jit
-    def prefetch(lds, kv, idx, stride_col, stage, pos, end, fallback, lane, w, idx_width: fx.Constexpr[int]):
+    def prefetch(
+        lds,
+        kv,
+        idx,
+        stride_col,
+        stage,
+        pos,
+        end,
+        fallback,
+        lane,
+        w,
+        idx_width: fx.Constexpr[int],
+    ):
         for r in range_constexpr((16 + waves - 1) // waves):
             group = w + r * waves
             if group < 16:
                 first = group * 4
                 member = lane % 4
-                slots = slot_at(idx, stride_col, pos + fx.Int64(first + member), pos, end, idx_width)
+                slots = slot_at(
+                    idx, stride_col, pos + fx.Int64(first + member), pos, end, idx_width
+                )
                 row = first + lane // 8
                 slot = _permute(lane // 8, slots)
                 slot = (slot >= 0).select(slot, fallback)
@@ -333,7 +387,9 @@ def build_sparse_mla_decode_fp8ds_module(
                         _global(src, T.i8).llvm_ptr, _lds(dst).llvm_ptr, c * 128
                     )
                 if const_expr(not key_split):
-                    rope = lds + rope_off + stage * _ROPE_STAGE + row * _ROPE_ROW + offset
+                    rope = (
+                        lds + rope_off + stage * _ROPE_STAGE + row * _ROPE_ROW + offset
+                    )
                     rocdl.global_load_async_to_lds_b128(
                         _global(src + 528, T.i8).llvm_ptr, _lds(rope).llvm_ptr, 0
                     )
@@ -395,7 +451,9 @@ def build_sparse_mla_decode_fp8ds_module(
         pos, fallback = find_next_valid_tile(idx, stride_col, beg, end, lane, idx_width)
         stage = fx.Int32(0)
         if pos < end:
-            prefetch(lds, kv, idx, stride_col, stage, pos, end, fallback, lane, w, idx_width)
+            prefetch(
+                lds, kv, idx, stride_col, stage, pos, end, fallback, lane, w, idx_width
+            )
 
         if const_expr(key_split):
             head = h
@@ -411,12 +469,21 @@ def build_sparse_mla_decode_fp8ds_module(
         if const_expr(key_split):
             q_scale = _q_quantize(q_head, q_base, h, g, w, strict)
             if g == 0:
-                _write(qscale_addr + w * 4, Vec.from_elements([q_scale], fx.Float32), T.f32, 4)
+                _write(
+                    qscale_addr + w * 4,
+                    Vec.from_elements([q_scale], fx.Float32),
+                    T.f32,
+                    4,
+                )
         else:
             qs = Vec.from_elements(
-                [_q_quantize(q_head, q_base, h, g, b, strict) for b in range_constexpr(4)],
+                [
+                    _q_quantize(q_head, q_base, h, g, b, strict)
+                    for b in range_constexpr(4)
+                ],
                 fx.Float32,
             )
+        # No typed gfx1250 DS counter wait: retire Q writes before LDS reads.
         rocdl.s_wait_dscnt(0)
         qrope = [
             _pair(
@@ -436,10 +503,16 @@ def build_sparse_mla_decode_fp8ds_module(
             kstage = lds + k_off + stage * _K_STAGE
             if const_expr(key_split):
                 key = w * 16 + h
-                slot = slot_at(idx, stride_col, pos + fx.Int64(key), pos, end, idx_width)
+                slot = slot_at(
+                    idx, stride_col, pos + fx.Int64(key), pos, end, idx_width
+                )
                 row = kv + fx.Int64((slot >= 0).select(slot, fallback)) * RECORD_BYTES
                 rope = [
-                    _pair(_side(row + 528 + j * 64 + g * 16), _side(row + 560 + j * 64 + g * 16), 4)
+                    _pair(
+                        _side(row + 528 + j * 64 + g * 16),
+                        _side(row + 560 + j * 64 + g * 16),
+                        4,
+                    )
                     for j in range_constexpr(2)
                 ]
                 scale_stage = lds + scale_off + w * 256
@@ -453,29 +526,66 @@ def build_sparse_mla_decode_fp8ds_module(
                 scale_pitch = 256
                 write_scale = tid < BLOCK_N
             if write_scale:
-                ix = slot_at(idx, stride_col, pos + fx.Int64(scale_key + (w * 16 if key_split else 0)), pos, end, idx_width)
+                ix = slot_at(
+                    idx,
+                    stride_col,
+                    pos + fx.Int64(scale_key + (w * 16 if key_split else 0)),
+                    pos,
+                    end,
+                    idx_width,
+                )
                 rec = kv + fx.Int64((ix >= 0).select(ix, fallback)) * RECORD_BYTES
                 sv = _side(rec + 512).bitcast(fx.Float32)
                 for b in range_constexpr(4):
                     x = fx.Float32(sv[b])
                     if const_expr(b == 0):
                         x = (ix < 0).select(fx.Float32(-1.0), x)
-                    _write(scale_stage + b * scale_pitch + scale_key * 4, Vec.from_elements([x], fx.Float32), T.f32, 4)
+                    _write(
+                        scale_stage + b * scale_pitch + scale_key * 4,
+                        Vec.from_elements([x], fx.Float32),
+                        T.f32,
+                        4,
+                    )
+            # No typed counter waits: retire async KV copies and LDS scale writes before the barrier.
             rocdl.s_wait_asynccnt(0)
             rocdl.s_wait_dscnt(0)
             gpu.barrier()
 
             # The barrier also retires readers of the other stage from the
             # previous iteration, before it can be reused by async DMA.
-            next_pos, next_fallback = find_next_valid_tile(idx, stride_col, pos + BLOCK_N, end, lane, idx_width)
+            next_pos, next_fallback = find_next_valid_tile(
+                idx, stride_col, pos + BLOCK_N, end, lane, idx_width
+            )
             next_stage = stage ^ 1
             if next_pos < end:
-                prefetch(lds, kv, idx, stride_col, next_stage, next_pos, end, next_fallback, lane, w, idx_width)
+                prefetch(
+                    lds,
+                    kv,
+                    idx,
+                    stride_col,
+                    next_stage,
+                    next_pos,
+                    end,
+                    next_fallback,
+                    lane,
+                    w,
+                    idx_width,
+                )
 
             if const_expr(key_split):
                 wave_scales = _read(qscale_addr, 4, T.f32)
-                scores = _qk(kstage + key * _ROW + g * 16, qaddr, rope, qrope, wave_scales,
-                             scale_rd, scale_pitch, c_log2, zero, neg_inf)
+                scores = _qk(
+                    kstage + key * _ROW + g * 16,
+                    qaddr,
+                    rope,
+                    qrope,
+                    wave_scales,
+                    scale_rd,
+                    scale_pitch,
+                    c_log2,
+                    zero,
+                    neg_inf,
+                )
                 tile_max = neg_inf
                 for x in scores:
                     tile_max = _fmax(tile_max, x)
@@ -484,6 +594,7 @@ def build_sparse_mla_decode_fp8ds_module(
                 mx_rd = lds + h * 16
                 if g == 0:
                     _write(mx_wr, Vec.from_elements([tile_max], fx.Float32), T.f32, 4)
+                # No typed DS wait: retire partial maxima before cross-wave reads.
                 rocdl.s_wait_dscnt(0)
                 gpu.barrier()
                 mx = _read(mx_rd, 4, T.f32)
@@ -497,10 +608,13 @@ def build_sparse_mla_decode_fp8ds_module(
                     den = den + x
                 p_wr = lds + p_off + h * _ROPE_ROW + (w * 16 + g * 8) * 2
                 for b in range_constexpr(4):
-                    hi, lo = _prob_bf16(pvec * _read(scale_rd + b * scale_pitch, 8, T.f32))
+                    hi, lo = _prob_bf16(
+                        pvec * _read(scale_rd + b * scale_pitch, 8, T.f32)
+                    )
                     addr = p_wr + b * 16 * _ROPE_ROW
                     _write(addr, hi)
                     _write(addr + _P_HALF, lo)
+                # No typed DS wait: retire probability writes before PV reads.
                 rocdl.s_wait_dscnt(0)
                 gpu.barrier()
                 p_rd = lds + p_off + (w * 16 + h) * _ROPE_ROW + g * 16
@@ -509,20 +623,36 @@ def build_sparse_mla_decode_fp8ds_module(
                 for k in range_constexpr(2):
                     addr = p_rd + k * 64
                     ph = _pair(_read(addr, 4), _read(addr + 32, 4), 4)
-                    pl = _pair(_read(addr + _P_HALF, 4), _read(addr + _P_HALF + 32, 4), 4)
+                    pl = _pair(
+                        _read(addr + _P_HALF, 4), _read(addr + _P_HALF + 32, 4), 4
+                    )
                     for d in range_constexpr(8):
-                        v = _v_fragment(kstage + v_off + w * 128 + d * 16 + k * 32 * _ROW, strict)
+                        v = _v_fragment(
+                            kstage + v_off + w * 128 + d * 16 + k * 32 * _ROW, strict
+                        )
                         updated[d] = _bf16_dot(v, pl, _bf16_dot(v, ph, updated[d]))
                 out = updated
             else:
                 rstage = lds + rope_off + stage * _ROPE_STAGE
                 scores, tile_max = _qk_mode_b(
-                    kstage, rstage, qaddr, qrope, qs, scale_stage, scale_pitch,
-                    h, g, c_log2, zero, neg_inf,
+                    kstage,
+                    rstage,
+                    qaddr,
+                    qrope,
+                    qs,
+                    scale_stage,
+                    scale_pitch,
+                    h,
+                    g,
+                    c_log2,
+                    zero,
+                    neg_inf,
                 )
                 tile_max = _fmax(tile_max, _xor16_f32(tile_max))
                 m, anchor, alpha = _merge_anchor(m, tile_max, neg_inf)
-                p = [[(x - anchor).exp2(fastmath="afn") for x in frag] for frag in scores]
+                p = [
+                    [(x - anchor).exp2(fastmath="afn") for x in frag] for frag in scores
+                ]
                 psum = fx.Float32(0.0)
                 for frag in p:
                     for x in frag:
@@ -536,10 +666,15 @@ def build_sparse_mla_decode_fp8ds_module(
                         # order: this head and the same key half in each fragment.
                         addr = scale_stage + b * scale_pitch + (k * 32 + g * 8) * 4
                         hi0, lo0 = _prob_bf16(pvec[k * 2] * _read(addr, 8, T.f32))
-                        hi1, lo1 = _prob_bf16(pvec[k * 2 + 1] * _read(addr + 64, 8, T.f32))
+                        hi1, lo1 = _prob_bf16(
+                            pvec[k * 2 + 1] * _read(addr + 64, 8, T.f32)
+                        )
                         ph, pl = _pair(hi0, hi1, 4), _pair(lo0, lo1, 4)
                         for d in range_constexpr(8):
-                            v = _v_fragment(kstage + v_off + b * 128 + d * 16 + k * 32 * _ROW, strict)
+                            v = _v_fragment(
+                                kstage + v_off + b * 128 + d * 16 + k * 32 * _ROW,
+                                strict,
+                            )
                             i = b * 8 + d
                             acc = out[i] * av if const_expr(k == 0) else out[i]
                             out[i] = _bf16_dot(v, pl, _bf16_dot(v, ph, acc))
@@ -548,13 +683,26 @@ def build_sparse_mla_decode_fp8ds_module(
         if const_expr(key_split):
             den = den + _xor16_f32(den)
             if g == 0:
-                _write(lds + (h * 4 + w) * 4, Vec.from_elements([den], fx.Float32), T.f32, 4)
+                _write(
+                    lds + (h * 4 + w) * 4,
+                    Vec.from_elements([den], fx.Float32),
+                    T.f32,
+                    4,
+                )
+            # No typed DS wait: retire partial sums before cross-wave reads.
             rocdl.s_wait_dscnt(0)
             gpu.barrier()
             sums = _read(lds + h * 16, 4, T.f32)
-            den = fx.Float32(sums[0]) + fx.Float32(sums[1]) + fx.Float32(sums[2]) + fx.Float32(sums[3])
+            den = (
+                fx.Float32(sums[0])
+                + fx.Float32(sums[1])
+                + fx.Float32(sums[2])
+                + fx.Float32(sums[3])
+            )
         live = den > 0.0
-        inv = Vec.filled(8, fx.Float32(1.0) / live.select(den, fx.Float32(1.0)), fx.Float32)
+        inv = Vec.filled(
+            8, fx.Float32(1.0) / live.select(den, fx.Float32(1.0)), fx.Float32
+        )
         dv = fx.Int64(g * 8 + (w * 128 if key_split else 0))
         out_base = buf_base_i64(OUT)
         if const_expr(split_k):
@@ -570,23 +718,62 @@ def build_sparse_mla_decode_fp8ds_module(
                 for d in range_constexpr(8 if key_split else 32):
                     v = (out[d] * inv).to(fx.BFloat16).bitcast(fx.Int32)
                     fx.generic_store(_global(ob + d * 32, T.i32, 4), v)
-        if const_expr(split_k or return_lse):
+        if const_expr(split_k or return_lse):  # noqa: SIM102
             if h_ok & (g == 0) & ((w == 0) if key_split else (g == 0)):
                 lse = m + fx.Float32(fx.log2(live.select(den, fx.Float32(1.0))))
                 if const_expr(not split_k):
                     lse = lse * _LN2
-                fx.generic_store(_global(buf_base_i64(LSE) + lse_idx * 4, T.f32, 4), live.select(lse, neg_inf))
+                fx.generic_store(
+                    _global(buf_base_i64(LSE) + lse_idx * 4, T.f32, 4),
+                    live.select(lse, neg_inf),
+                )
 
     @flyc.jit
     def launch(
-        Q, KV, IDX, META, OUT, LSE, tokens: fx.Int32, splits: fx.Int32,
-        stride_q: fx.Int64, stride_qh: fx.Int64, stride_o: fx.Int64, stride_oh: fx.Int64,
-        stride_idx: fx.Int64, stride_col: fx.Int64, stride_meta: fx.Int64, topk: fx.Int64, c_log2: fx.Float32,
-        idx_width: fx.Constexpr[int], meta_width: fx.Constexpr[int], stream: fx.Stream,
+        Q,
+        KV,
+        IDX,
+        META,
+        OUT,
+        LSE,
+        tokens: fx.Int32,
+        splits: fx.Int32,
+        stride_q: fx.Int64,
+        stride_qh: fx.Int64,
+        stride_o: fx.Int64,
+        stride_oh: fx.Int64,
+        stride_idx: fx.Int64,
+        stride_col: fx.Int64,
+        stride_meta: fx.Int64,
+        topk: fx.Int64,
+        c_log2: fx.Float32,
+        idx_width: fx.Constexpr[int],
+        meta_width: fx.Constexpr[int],
+        stream: fx.Stream,
     ):
-        kernel(Q, KV, IDX, META, OUT, LSE, splits, stride_q, stride_qh, stride_o,
-               stride_oh, stride_idx, stride_col, stride_meta, topk, c_log2, idx_width, meta_width).launch(
-            grid=(fx.Int64(tokens), fx.Int64(splits), 1), block=(threads, 1, 1), stream=stream
+        kernel(
+            Q,
+            KV,
+            IDX,
+            META,
+            OUT,
+            LSE,
+            splits,
+            stride_q,
+            stride_qh,
+            stride_o,
+            stride_oh,
+            stride_idx,
+            stride_col,
+            stride_meta,
+            topk,
+            c_log2,
+            idx_width,
+            meta_width,
+        ).launch(
+            grid=(fx.Int64(tokens), fx.Int64(splits), 1),
+            block=(threads, 1, 1),
+            stream=stream,
         )
 
     launch.compile_hints = {
@@ -598,10 +785,19 @@ def build_sparse_mla_decode_fp8ds_module(
 
 
 def build_sparse_mla_decode_reduce_module(return_lse):
-    @flyc.kernel(name=f"sparse_mla_decode_reduce_l{int(return_lse)}", known_block_size=[128, 1, 1])
+    @flyc.kernel(
+        name=f"sparse_mla_decode_reduce_l{int(return_lse)}",
+        known_block_size=[128, 1, 1],
+    )
     def kernel(
-        PO: fx.Pointer, PL: fx.Pointer, OUT: fx.Pointer, LSE: fx.Pointer,
-        heads: fx.Int32, splits: fx.Int32, stride_o: fx.Int64, stride_oh: fx.Int64,
+        PO: fx.Pointer,
+        PL: fx.Pointer,
+        OUT: fx.Pointer,
+        LSE: fx.Pointer,
+        heads: fx.Int32,
+        splits: fx.Int32,
+        stride_o: fx.Int64,
+        stride_oh: fx.Int64,
     ):
         qi, h = fx.Int64(fx.block_idx.x), fx.Int64(fx.block_idx.y)
         dv = fx.Int64(fx.thread_idx.x) * 4
@@ -612,19 +808,30 @@ def build_sparse_mla_decode_reduce_module(return_lse):
         acc = Vec.filled(4, 0.0, fx.Float32)
         for sp in range(splits):
             p = ph + fx.Int64(sp) * ps
-            x = fx.Float32(fx.generic_load(_global(pl + p * 4, T.f32, 4), dtype=fx.Float32))
+            x = fx.Float32(
+                fx.generic_load(_global(pl + p * 4, T.f32, 4), dtype=fx.Float32)
+            )
             if x != neg_inf:
                 m, anchor, alpha = _merge_anchor(m, x, neg_inf)
                 beta = (x - anchor).exp2(fastmath="afn")
-                v = Vec(fx.generic_load(_global(po + (p * KV_LORA_RANK + dv) * 4, T.f32), dtype=fx.Vector[fx.Float32, 4]))
-                acc = acc * Vec.filled(4, alpha, fx.Float32) + v * Vec.filled(4, beta, fx.Float32)
+                v = Vec(
+                    fx.generic_load(
+                        _global(po + (p * KV_LORA_RANK + dv) * 4, T.f32),
+                        dtype=fx.Vector[fx.Float32, 4],
+                    )
+                )
+                acc = acc * Vec.filled(4, alpha, fx.Float32) + v * Vec.filled(
+                    4, beta, fx.Float32
+                )
                 den = den * alpha + beta
         live = den > 0.0
         safe_den = live.select(den, fx.Float32(1.0))
-        value = (acc * Vec.filled(4, fx.Float32(1.0) / safe_den, fx.Float32)).to(fx.BFloat16)
+        value = (acc * Vec.filled(4, fx.Float32(1.0) / safe_den, fx.Float32)).to(
+            fx.BFloat16
+        )
         ob = buf_base_i64(OUT) + (qi * stride_o + h * stride_oh + dv) * 2
         fx.generic_store(_global(ob, T.i32, 4), value.bitcast(fx.Int32))
-        if const_expr(return_lse):
+        if const_expr(return_lse):  # noqa: SIM102
             if dv == 0:
                 lse = (m + fx.Float32(fx.log2(safe_den))) * _LN2
                 lb = buf_base_i64(LSE) + (qi * fx.Int64(heads) + h) * 4
@@ -632,11 +839,21 @@ def build_sparse_mla_decode_reduce_module(return_lse):
 
     @flyc.jit
     def launch(
-        PO, PL, OUT, LSE, tokens: fx.Int32, heads: fx.Int32, splits: fx.Int32,
-        stride_o: fx.Int64, stride_oh: fx.Int64, stream: fx.Stream,
+        PO,
+        PL,
+        OUT,
+        LSE,
+        tokens: fx.Int32,
+        heads: fx.Int32,
+        splits: fx.Int32,
+        stride_o: fx.Int64,
+        stride_oh: fx.Int64,
+        stream: fx.Stream,
     ):
         kernel(PO, PL, OUT, LSE, heads, splits, stride_o, stride_oh).launch(
-            grid=(fx.Int64(tokens), fx.Int64(heads), 1), block=(128, 1, 1), stream=stream
+            grid=(fx.Int64(tokens), fx.Int64(heads), 1),
+            block=(128, 1, 1),
+            stream=stream,
         )
 
     launch.compile_hints = {"waves_per_eu": 4, "fast_fp_math": False}

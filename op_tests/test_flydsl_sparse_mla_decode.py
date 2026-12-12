@@ -14,9 +14,14 @@ import aiter
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl import (
     flydsl_sparse_mla_decode_fp8ds as decode,
+)
+from aiter.ops.flydsl import (
     flydsl_sparse_mla_decode_fp8ds_supported as supported,
+)
+from aiter.ops.flydsl import (
     flydsl_sparse_mla_decode_fp8ds_warmup as warmup,
 )
+from aiter.ops.flydsl import sparse_mla_decode
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 _HEADS = (12, 16, 32, 64, 96, 128)
@@ -27,19 +32,35 @@ _STAGE0 = ((12, 2048), (96, 256), (16, 2048), (128, 2048))
 
 
 def _cache(n, gen):
-    latent = (torch.randn(n, 512, device="cuda", generator=gen) * 0.5).to(torch.float8_e4m3fn)
-    scale = torch.exp2(torch.randint(-5, 2, (n, 4), device="cuda", generator=gen).float())
+    latent = (torch.randn(n, 512, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    scale = torch.exp2(
+        torch.randint(-5, 2, (n, 4), device="cuda", generator=gen).float()
+    )
     rope = (torch.randn(n, 64, device="cuda", generator=gen) * 0.5).bfloat16()
-    return torch.cat((latent.view(torch.uint8), scale.view(torch.uint8), rope.view(torch.uint8)), dim=1)
+    return torch.cat(
+        (latent.view(torch.uint8), scale.view(torch.uint8), rope.view(torch.uint8)),
+        dim=1,
+    )
 
 
 def _q(tokens, heads, gen, gain=1.0):
-    return (torch.randn(tokens, heads, 576, device="cuda", generator=gen) * gain).bfloat16()
+    return (
+        torch.randn(tokens, heads, 576, device="cuda", generator=gen) * gain
+    ).bfloat16()
 
 
 def run_torch(q, kv, indices, lengths=None):
     raw = kv.reshape(-1, _RECORD_BYTES)
-    latent = raw[:, :512].contiguous().view(torch.float8_e4m3fn).float().double().view(-1, 4, 128)
+    latent = (
+        raw[:, :512]
+        .contiguous()
+        .view(torch.float8_e4m3fn)
+        .float()
+        .double()
+        .view(-1, 4, 128)
+    )
     scale = raw[:, 512:528].contiguous().view(torch.float32).double()
     rope = raw[:, 528:].contiguous().view(torch.bfloat16).double()
     value = (latent * scale[..., None]).flatten(1)
@@ -69,7 +90,9 @@ def _check(got, ref, name, return_lse=True):
         assert rel.max() < 1e-2, (name, rel.max().item())
     if return_lse:
         assert torch.isneginf(lse[~live]).all(), name
-        err_lse = checkAllclose(ref_lse.float(), lse, rtol=1e-4, atol=1e-3, msg=f"{name} LSE")
+        err_lse = checkAllclose(
+            ref_lse.float(), lse, rtol=1e-4, atol=1e-3, msg=f"{name} LSE"
+        )
         assert err_lse == 0, (name, err_lse)
     else:
         assert lse is None, name
@@ -85,7 +108,9 @@ def _accuracy(heads, gen):
     tokens, width = 5, 197
     q = _q(tokens, heads, gen, gain=4.0)
     kv = _cache(257, gen).unsqueeze(1)
-    dense = torch.randint(0, 257, (tokens, width), device="cuda", dtype=torch.int32, generator=gen)
+    dense = torch.randint(
+        0, 257, (tokens, width), device="cuda", dtype=torch.int32, generator=gen
+    )
     dense[1] = -1
     dense[2, 64:128] = -1  # an entire skipped tile between two live tiles
     dense[2, 8:16] = -1
@@ -120,7 +145,12 @@ def _empty(gen):
         out, lse = decode(q, kv, iptr, ids, num_splits=splits, return_lse=True)
         assert torch.equal(out, torch.zeros_like(out))
         assert torch.isneginf(lse).all()
-        _equal((out, lse), decode(q, kv, indices=ids.reshape(2, 0), num_splits=splits, return_lse=True))
+        _equal(
+            (out, lse),
+            decode(
+                q, kv, indices=ids.reshape(2, 0), num_splits=splits, return_lse=True
+            ),
+        )
     out, lse = decode(q[:0], kv, iptr[:1], ids, num_splits=16, return_lse=True)
     assert out.shape == (0, 12, 512) and lse.shape == (0, 12)
     dense = torch.full((2, 129), -1, dtype=torch.int32, device="cuda")
@@ -129,11 +159,17 @@ def _empty(gen):
 
 
 def _strided_and_graph(gen):
-    q = torch.empty((32, 3, 580), dtype=torch.bfloat16, device="cuda").transpose(0, 1)[..., 2:578]
+    q = torch.empty((32, 3, 580), dtype=torch.bfloat16, device="cuda").transpose(0, 1)[
+        ..., 2:578
+    ]
     q.copy_(_q(3, 32, gen))
     kv = _cache(193, gen).view(1, 193, _RECORD_BYTES)
-    slots = torch.randint(0, 193, (3, 263), dtype=torch.int64, device="cuda", generator=gen)[:, 2::2]
-    lens = torch.tensor([128, 0, 17], dtype=torch.int64, device="cuda").repeat_interleave(2)[::2]
+    slots = torch.randint(
+        0, 193, (3, 263), dtype=torch.int64, device="cuda", generator=gen
+    )[:, 2::2]
+    lens = torch.tensor(
+        [128, 0, 17], dtype=torch.int64, device="cuda"
+    ).repeat_interleave(2)[::2]
     storage = torch.full((32, 3, 518), float("nan"), dtype=q.dtype, device="cuda")
     out = storage.transpose(0, 1)[..., 2:516]
     flat = torch.full((slots.numel() * 2,), -1, dtype=torch.int64, device="cuda")[1::2]
@@ -145,16 +181,28 @@ def _strided_and_graph(gen):
     _check((out[..., :512], eager[1]), run_torch(q, kv, slots), "strided CSR")
     assert storage[..., :2].isnan().all() and storage[..., 514:].isnan().all()
 
-    warmup(heads=(32,), index_modes=("dense_len",), num_splits=(4,),
-           has_invalid=(False,), return_lse=(True,), index_dtypes=((torch.int64, torch.int64),))
+    warmup(
+        heads=(32,),
+        index_modes=("dense_len",),
+        num_splits=(4,),
+        has_invalid=(False,),
+        return_lse=(True,),
+        index_dtypes=((torch.int64, torch.int64),),
+    )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        graph_out, graph_lse = decode(q, kv, indices=slots, topk_length=lens, out=out, **opts)
+        graph_out, graph_lse = decode(
+            q, kv, indices=slots, topk_length=lens, out=out, **opts
+        )
     for _ in range(2):
         q.copy_(_q(3, 32, gen, gain=5.0))
         slots[0, 4] = (slots[0, 4] + 1) % 193
         graph.replay()
-        _check((graph_out[..., :512], graph_lse), run_torch(q, kv, slots, lens), "graph replay")
+        _check(
+            (graph_out[..., :512], graph_lse),
+            run_torch(q, kv, slots, lens),
+            "graph replay",
+        )
 
 
 def _past_4gib(gen):
@@ -177,23 +225,72 @@ def _negative_predicate(gen):
     q, kv = _q(2, 12, gen), _cache(16, gen)
     idx = torch.zeros((2, 8), dtype=torch.int32, device="cuda")
     assert supported(q, kv, indices=idx)
-    for bad_q, bad_kv in ((q.cpu(), kv), (q.float(), kv), (q[:, :11], kv),
-                          (q[..., :-1], kv), (q[..., ::2], kv), (q, kv[:, :655]),
-                          (q, torch.empty((16, 657), dtype=torch.uint8, device="cuda")[:, 1:])):
+    out = torch.empty((32, 3, 518), dtype=q.dtype, device=q.device).transpose(0, 1)[
+        ..., 2:516
+    ]
+    assert out.shape == (3, 32, 514) and out.stride() == (518, 1554, 1)
+    assert supported(_q(3, 32, gen), kv, indices=idx[:1].expand(3, -1), out=out)
+
+    buf = torch.empty((3, 12, 576), dtype=q.dtype, device=q.device)
+    assert not supported(buf[:-1], kv, indices=idx, out=buf[1:, :, :512])
+    out = torch.empty((2, 12, 512), dtype=q.dtype, device=q.device)
+    kv_alias = (
+        out.view(torch.uint8).flatten()[: 16 * _RECORD_BYTES].view(16, _RECORD_BYTES)
+    )
+    assert not supported(q, kv_alias, indices=idx, out=out)
+
+    iptr = torch.arange(3, dtype=torch.int64, device=q.device) * idx.shape[1]
+    slots = idx.flatten().long()
+    assert supported(q, kv, iptr, slots)
+    assert not supported(q, kv, iptr, slots.to_sparse())
+    # A dtype view requires an aligned storage offset; slice the storage instead.
+    byte_buf = torch.empty(slots.numel() * 8 + 1, dtype=torch.uint8, device=q.device)
+    misaligned = torch.empty(0, dtype=torch.int64, device=q.device).set_(
+        byte_buf.untyped_storage()[1:], 0, slots.shape
+    )
+    assert misaligned.data_ptr() % 8 != 0
+    assert not supported(q, kv, iptr, misaligned)
+
+    for bad_q, bad_kv in (
+        (q.cpu(), kv),
+        (q.float(), kv),
+        (q[:, :11], kv),
+        (q[..., :-1], kv),
+        (q[..., ::2], kv),
+        (q, kv[:, :655]),
+        (q, torch.empty((16, 657), dtype=torch.uint8, device="cuda")[:, 1:]),
+    ):
         assert not supported(bad_q, bad_kv, indices=idx)
-    out_overlap = torch.empty((1, 12, 512), dtype=q.dtype, device=q.device).as_strided((2, 12, 512), (0, 512, 1))
+    out_overlap = torch.empty((1, 12, 512), dtype=q.dtype, device=q.device).as_strided(
+        (2, 12, 512), (0, 512, 1)
+    )
     for kwargs in (
-        {"indices": idx.float()}, {"indices": idx.flatten()}, {"indices": idx[:1]},
-        {"indices": idx.cpu()}, {"indices": idx, "topk_length": idx.flatten().float()},
-        {"indices": idx, "topk_length": idx[0, :1]}, {"indices": idx, "num_splits": 0},
-        {"indices": idx, "out": q[..., :510]}, {"indices": idx, "out": q.float()},
-        {"indices": idx, "out": out_overlap}, {"indices": idx, "softmax_scale": 3e38},
+        {"indices": idx.float()},
+        {"indices": idx.flatten()},
+        {"indices": idx[:1]},
+        {"indices": idx.cpu()},
+        {"indices": idx, "topk_length": idx.flatten().float()},
+        {"indices": idx, "topk_length": idx[0, :1]},
+        {"indices": idx, "num_splits": 0},
+        {"indices": idx, "out": q[..., :510]},
+        {"indices": idx, "out": q.float()},
+        {"indices": idx, "out": out_overlap},
+        {"indices": idx, "softmax_scale": 1e38},
+        {"indices": idx, "softmax_scale": True},
         {"indices": idx, "kv_indptr": idx.flatten(), "kv_indices": idx.flatten()},
-        {"kv_indptr": idx[0], "kv_indices": idx.flatten()}, {},
+        {"kv_indptr": idx[0], "kv_indices": idx.flatten()},
+        {},
     ):
         assert not supported(q, kv, **kwargs)
-    with patch("aiter.ops.flydsl.sparse_mla_decode._device_arch", return_value="gfx950"):
+    with patch.object(sparse_mla_decode, "_device_arch", return_value="gfx950"):
         assert not supported(q, kv, indices=idx)
+    with (
+        patch.object(sparse_mla_decode, "_device_arch", return_value="gfx1250"),
+        patch.object(sparse_mla_decode, "get_rocm_arch", return_value="gfx1250-strict"),
+    ):
+        assert sparse_mla_decode._is_strict_target(
+            sparse_mla_decode._device_arch(q.get_device())
+        )
 
 
 @benchmark()
@@ -201,16 +298,25 @@ def bench_decode(tokens, heads, topk, triton_decode=None):
     gen = torch.Generator(device="cuda").manual_seed(42)
     q = _q(tokens, heads, gen)
     kv = _cache(max(2048, topk), gen).unsqueeze(1)
-    idx = torch.randint(0, kv.shape[0], (tokens, topk), dtype=torch.int32, device="cuda", generator=gen)
+    idx = torch.randint(
+        0, kv.shape[0], (tokens, topk), dtype=torch.int32, device="cuda", generator=gen
+    )
     out = torch.full((tokens, heads, 512), float("nan"), dtype=q.dtype, device=q.device)
     ref = run_torch(q, kv, idx)
-    candidates = {"flydsl": lambda: decode(q, kv, indices=idx, has_invalid=False, out=out)}
+    candidates = {
+        "flydsl": lambda: decode(q, kv, indices=idx, has_invalid=False, out=out)
+    }
     if triton_decode is not None:
         # The gfx1250 Triton fused path miscomputes this short-topk shape.
         triton_splits = 2 if heads == 96 and topk == 256 and tokens >= 32 else None
         candidates["triton"] = lambda: (
             triton_decode(
-                q[..., :512], q[..., 512:], kv, idx[:, None], _SCALE, kv_splits=triton_splits
+                q[..., :512],
+                q[..., 512:],
+                kv,
+                idx[:, None],
+                _SCALE,
+                kv_splits=triton_splits,
             ).squeeze(0),
             None,
         )
@@ -228,7 +334,9 @@ def bench_decode(tokens, heads, topk, triton_decode=None):
 
 def main():
     if get_gfx_runtime() not in _ARCHS:
-        aiter.logger.warning("Sparse MLA decode unsupported on %s; skipping", get_gfx_runtime())
+        aiter.logger.warning(
+            "Sparse MLA decode unsupported on %s; skipping", get_gfx_runtime()
+        )
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-b", "--batch", type=int, nargs="+", default=(1, 8, 32, 64))
@@ -251,9 +359,13 @@ def main():
         aiter.logger.warning("SGLang not installed; no head-to-head Triton results")
         triton_sparse_mla_decode_splitk = None
     shapes = ((h, k) for h, k in _STAGE0 if h in args.heads)
-    rows = [bench_decode(t, h, k, triton_sparse_mla_decode_splitk)
-            for t, (h, k) in itertools.product(args.batch, shapes)]
-    aiter.logger.info("Sparse MLA decode:\n%s", pd.DataFrame(rows).to_markdown(index=False))
+    rows = [
+        bench_decode(t, h, k, triton_sparse_mla_decode_splitk)
+        for t, (h, k) in itertools.product(args.batch, shapes)
+    ]
+    aiter.logger.info(
+        "Sparse MLA decode:\n%s", pd.DataFrame(rows).to_markdown(index=False)
+    )
 
 
 if __name__ == "__main__":
