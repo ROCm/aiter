@@ -1,9 +1,11 @@
 import functools
+import json
 import math
 
 import torch
 import triton
 
+from aiter.ops.triton._triton_kernels.gemm.basic.gemm_afp4wfp4 import _get_config
 from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
     gemm_afp4wfp4 as triton_gemm_afp4wfp4,
 )
@@ -40,8 +42,18 @@ def bench_gemm_fn(
     layout: str,
     preshuffle: bool,
     gluon: bool,
+    config_overrides: dict,
 ):
     c_dtype = torch.bfloat16
+    config = None
+    if config_overrides:
+        assert preshuffle, "--config is only for --preshuffle"
+        # The tuned config of this shape with the given keys changed.
+        use_gluon = arch_info.get_arch() in ("gfx1250", "gfx1250-strict")
+        backend = "gluon" if use_gluon else "triton"
+        config = dict(_get_config(M, N, K // 2, True, backend=backend)[0])
+        config.update(config_overrides)
+    scale_mode = (config or {}).get("SCALE_MODE", "n8k0")
 
     _p_gen = functools.partial(
         generate_gemm_afp4wfp4_inputs,
@@ -53,6 +65,7 @@ def bench_gemm_fn(
         output=True,
         shuffle_scales_fg=preshuffle,
         shuffle_weight_fg=preshuffle,
+        scale_mode=scale_mode,
     )
     # (x, w, w_shuffed, x_scales, w_scales, x_scales_shuffled, w_scales_shuffled, out_dtype, y)
     # gemm_afp4wfp4_preshuffle names its activation/weight kwargs x_fp4/w_preshuf;
@@ -65,7 +78,9 @@ def bench_gemm_fn(
     rot_bufs = bencher.build_pool([_p_gen], [_out_vals_keys])
 
     if preshuffle:
-        kernel_fn = functools.partial(gemm_afp4wfp4_preshuffle, dtype=c_dtype)
+        kernel_fn = functools.partial(
+            gemm_afp4wfp4_preshuffle, dtype=c_dtype, config=config
+        )
     elif gluon:
         kernel_fn = functools.partial(
             triton_gemm_afp4wfp4, dtype=c_dtype, backend="gluon"
@@ -160,6 +175,7 @@ def run_model_benchmark(args):
             args.layout,
             args.preshuffle,
             args.gluon,
+            json.loads(args.config),
         )
 
     bench_gemm_afp4wfp4.run(save_path="." if args.o else None, print_data=True)
@@ -183,6 +199,7 @@ def run_shape_benchmark(args):
             args.layout,
             args.preshuffle,
             args.gluon,
+            json.loads(args.config),
         )
 
     bench_gemm_afp4wfp4.run(save_path="." if args.o else None, print_data=True)
@@ -202,6 +219,12 @@ def parse_args(args: list[str] | None = None):
         "--gluon",
         action="store_true",
         help="Use Gluon non-preshuffle kernel (ignored if --shuffle/--preshuffle is set).",
+    )
+    parser.add_argument(
+        "--config",
+        default="{}",
+        help="JSON of config keys to change in the tuned config, for --preshuffle, "
+        'for example {"SCALE_MODE": "128row", "REGISTER_STORE": 1}.',
     )
     return get_ff_args(parser, args=args)
 

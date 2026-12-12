@@ -469,8 +469,10 @@ def _gemm_a16w16_native(
         from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
             _KERNEL_MAP,
             create_shared_layouts,
-            create_store_layout,
             create_wmma_layouts,
+        )
+        from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
+            create_store_layout,
         )
 
         assert (

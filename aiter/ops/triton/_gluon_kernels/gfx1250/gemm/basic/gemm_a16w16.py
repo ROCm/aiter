@@ -6,6 +6,9 @@ import math
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
+from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
+    store_tile_from_registers,
+)
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _GLUON_REPR_KEYS = [
@@ -25,14 +28,6 @@ _gemm_a16w16_bandwidth_bound_repr = make_kernel_repr(
 _gemm_a16w16_compute_bound_repr = make_kernel_repr(
     "_gemm_a16w16_gfx1250_compute_bound_kernel", _GLUON_REPR_KEYS + ["REGISTER_STORE"]
 )
-
-
-def create_store_layout(BLOCK_N, num_warps, elem_bits=16):
-    """Blocked layout for the compute_bound kernel's coalesced register store: 16-byte vectors along N."""
-    vec = min(128 // elem_bits, BLOCK_N)
-    tpw_n = min(32, BLOCK_N // vec)
-    tpw_m = 32 // tpw_n
-    return gl.BlockedLayout([1, vec], [tpw_m, tpw_n], [num_warps, 1], [1, 0])
 
 
 # TDM encodes log2(pad interval in dwords) - 1 in a 3-bit field, so the
@@ -415,36 +410,6 @@ def _gemm_a16w16_bandwidth_bound_kernel(
     gl.amd.gfx1250.buffer_store(
         accumulator.to(c_ptr.type.element_ty), c_base, offs_c, mask=mask_c
     )
-
-
-@gluon.jit
-def _store_tile_from_registers(
-    c_ptr,
-    c_vals,
-    pid_m,
-    pid_n,
-    M,
-    N,
-    stride_cm,
-    stride_cn,
-    BLOCK_M: gl.constexpr,
-    BLOCK_N: gl.constexpr,
-    LAYOUT: gl.constexpr,
-):
-    """Store a (BLOCK_M, BLOCK_N) tile held in registers with layout LAYOUT, masked to (M, N)."""
-    offs_cm = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, LAYOUT))
-    offs_cn = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, LAYOUT))
-    # buffer_store offsets are 32-bit: rebase C to this block in int64.
-    c_base = (
-        c_ptr
-        + (pid_m * BLOCK_M).to(gl.int64) * stride_cm
-        + (pid_n * BLOCK_N).to(gl.int64) * stride_cn
-    )
-    offs_c = stride_cm * (offs_cm[:, None] - pid_m * BLOCK_M) + stride_cn * (
-        offs_cn[None, :] - pid_n * BLOCK_N
-    )
-    mask_c = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
-    gl.amd.gfx1250.buffer_store(c_vals, c_base, offs_c, mask=mask_c)
 
 
 @gluon.jit(repr=_gemm_a16w16_compute_bound_repr)
@@ -877,7 +842,7 @@ def _gemm_a16w16_compute_bound_kernel(
     )
     if REGISTER_STORE == 2:
         # Register store, coalesced: convert the tile to STORE_LAYOUT (16-byte vectors along N), then buffer stores.
-        _store_tile_from_registers(
+        store_tile_from_registers(
             c_ptr,
             gl.convert_layout(accumulator.to(c_ptr.type.element_ty), STORE_LAYOUT),
             pid_m,
@@ -892,7 +857,7 @@ def _gemm_a16w16_compute_bound_kernel(
         )
     elif REGISTER_STORE == 1:
         # Register store straight from the WMMA layout (as the bandwidth_bound kernel does).
-        _store_tile_from_registers(
+        store_tile_from_registers(
             c_ptr,
             accumulator.to(c_ptr.type.element_ty),
             pid_m,

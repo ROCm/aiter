@@ -51,7 +51,11 @@ here. Update this file in the same change as any behaviour change.
    (the one bucket copied from `DEFAULT.json`). Never a smaller-M tile: a tuned small-M tile as
    fallback breaks kernels such as MXFP4 preshuffle at M >= 32.
    `DEFAULT.json` is never written, so its `any` never changes; only `M_LEQ_*` buckets are tuned;
-   `kpack` is dropped outside gfx942 and `persistent` always. After writing, clear both loader
+   `kpack` is dropped outside gfx942 and `persistent` always. A kernel with `file_keys` gets one value of those
+   keys per file: the value whose best records score lowest over all swept Ms (geometric mean
+   of best / per-M best), then each M's fastest record with it. Every bucket the loader can
+   serve for the shape must carry that value; a value other than `DEFAULT.json`'s writes
+   `"DEFAULT_FALLBACK": false` and needs every bucket (`--all-buckets`), else the install stops. After writing, clear both loader
    caches and re-resolve every swept M; `is_tuned` must be True, otherwise the previous file is
    restored. Bucket collisions are resolved before writing (largest M wins). With `--cu-dir`
    every file named here is the CU tree's own (`DEFAULT.json`, seed, `any`, `M_BOUNDS`); nothing
@@ -88,7 +92,9 @@ One function in `kernels.py`, decorated with `@kernel(config_name, ...)`: `confi
 the kernel's `_get_config` passes it, `dims` (`("B", "M", "N", "K")` for batched), `bits` (A and B
 element widths as they sit in LDS, scales not counted), `cta_split` when a key such as
 `num_ctas` makes `BLOCK_SIZE_M/N` a cluster tile (returns how the kernel splits it, so the LDS
-and register checks and `should_skip` judge one CTA's share), `vector_tiles=True` when a path
+and register checks and `should_skip` judge one CTA's share), `file_keys` for keys whose value is a layout
+the caller prepares once per shape (`SCALE_MODE` of `gemm_afp4wfp4_preshuffle`: the weight
+scales are shuffled at load time), `vector_tiles=True` when a path
 without `tl.dot` takes `BLOCK_SIZE_M/N` below 8 (the `gemm_a16w32` fp32 FMA kernel), `gluon_archs` / `gluon_default_archs` /
 `backend_kwarg` from the wrapper, `bounds` copied from the kernel's `_get_config` (the CLI K is the
 logical K, so no K transform is needed). The function builds the inputs once with the `op_tests`

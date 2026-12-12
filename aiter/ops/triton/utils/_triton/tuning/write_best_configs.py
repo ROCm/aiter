@@ -3,6 +3,9 @@
 """Install step: pick the fastest config per swept M and write the family's config file.
 
 Flow:  load_winners    fastest ok record per M; the installed baseline competes too
+       file_keys       for a kernel with file_keys (one value per shape file): the value whose best
+                       records are fastest over all swept Ms (geometric mean of best / overall best),
+                       then each M's fastest record with that value
        assign_buckets  M -> M_LEQ_<smallest family bound >= M>; the largest M wins a shared bucket;
                        an M above the largest bound is not written
        build_table     seeded with this shape's file if it exists, else a new file marked
@@ -20,6 +23,7 @@ with only the records timed on that count.
 import argparse
 import copy
 import json
+import math
 import os
 import sys
 from collections import namedtuple
@@ -42,8 +46,8 @@ from space import config_tree, load_defaults
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 Winner = namedtuple(
-    "Winner", "M record baseline"
-)  # baseline: the installed config's record or None
+    "Winner", "M record baseline candidates"
+)  # baseline: the installed config's record or None; candidates: every ok record of the M
 
 
 def load_winners(runs_dir, arch, backend, spec, shape_nk, cu_num=None):
@@ -90,8 +94,64 @@ def load_winners(runs_dir, arch, backend, spec, shape_nk, cu_num=None):
         baseline = records.get("baseline")
         if baseline is not None and baseline["status"] != "ok":
             baseline = None
-        winners[M] = Winner(M, min(ok, key=lambda r: r["us"]), baseline)
+        winners[M] = Winner(M, min(ok, key=lambda r: r["us"]), baseline, ok)
     return winners
+
+
+def file_values(config, file_keys):
+    return tuple(config.get(k) for k in file_keys)
+
+
+def served_values(table, default_buckets, bounds, file_keys):
+    """The file_keys values of every bucket the loader can serve for this shape file."""
+    values = {file_values(table["any"], file_keys)}
+    for bound in bounds:
+        bucket = f"M_LEQ_{bound}"
+        if bucket in table:
+            values.add(file_values(table[bucket], file_keys))
+        elif table.get("DEFAULT_FALLBACK"):
+            values |= {
+                file_values(v, file_keys)
+                for v in default_buckets.values()
+                if isinstance(v, dict)
+            }
+    return values
+
+
+def pick_file_values(winners, file_keys):
+    """Restrict every M to one file_keys value: the one fastest over all Ms.
+
+    A value scores the geometric mean over the Ms of (its best us / the M's best us); a value
+    without a record at some M cannot win. Returns the value and the restricted winners.
+    """
+    scores = {}
+    for value in {
+        file_values(r["config"], file_keys)
+        for w in winners.values()
+        for r in w.candidates
+    }:
+        ratios = []
+        for w in winners.values():
+            times = [
+                r["us"]
+                for r in w.candidates
+                if file_values(r["config"], file_keys) == value
+            ]
+            if not times:
+                break
+            ratios.append(min(times) / w.record["us"])
+        else:
+            scores[value] = math.prod(ratios) ** (1 / len(ratios))
+    if not scores:
+        sys.exit(f"no {file_keys} value has a record at every swept M")
+    for value, score in sorted(scores.items(), key=lambda kv: kv[1]):
+        print(f"  {dict(zip(file_keys, value))}: {score:.3f}x the per-M best")
+    best = min(scores, key=scores.get)
+    restricted = {}
+    for M, w in winners.items():
+        ok = [r for r in w.candidates if file_values(r["config"], file_keys) == best]
+        restricted[M] = Winner(M, min(ok, key=lambda r: r["us"]), w.baseline, ok)
+    return best, restricted
 
 
 def assign_buckets(winners, bounds):
@@ -167,6 +227,8 @@ def install(spec, backend, shape_nk, runs_dir, cu_dir=False):
     winners = load_winners(runs_dir, arch, backend, spec, shape_nk, cu_num)
     if not winners:
         sys.exit(f"no results for {spec.name} {backend} {shape_nk} in {runs_dir}")
+    if spec.file_keys:
+        file_value, winners = pick_file_values(winners, spec.file_keys)
 
     seed_path, seed = seed_table(spec, backend, shape_nk, cu_num)
     print(f"seeding from {seed_path}")
@@ -191,6 +253,23 @@ def install(spec, backend, shape_nk, runs_dir, cu_dir=False):
             f"  M={winner.M:<6} {bucket:<12} {winner.record['us']:10.3f} us  {gain:<36} {json.dumps(table[bucket])}"
         )
     print(f"  any: a copy of {top if top in table else 'the any of DEFAULT.json'}")
+    if spec.file_keys:
+        # The caller prepares these tensors once per shape, so every bucket the loader can serve
+        # needs the same value. A value other than DEFAULT.json's cannot fall back to it.
+        if file_values(default_buckets["any"], spec.file_keys) != file_value:
+            table["DEFAULT_FALLBACK"] = False
+        missing = [b for b in bounds if f"M_LEQ_{b}" not in table]
+        if not table.get("DEFAULT_FALLBACK") and missing:
+            sys.exit(
+                f"{dict(zip(spec.file_keys, file_value))} differs from DEFAULT.json, so the "
+                f"file needs every bucket; M_LEQ_{missing} are not tuned: use --all-buckets"
+            )
+        values = served_values(table, default_buckets, bounds, spec.file_keys)
+        if values != {file_value}:
+            sys.exit(
+                f"{spec.file_keys} would differ between buckets of one file "
+                f"({sorted(map(str, values))}): tune every bucket with --all-buckets"
+            )
 
     config_dir = config_tree(spec, backend, cu_num)
     target = f"{config_dir}/{specialized_filename(spec.config_name, shape_nk)}"
