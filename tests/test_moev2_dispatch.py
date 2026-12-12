@@ -20,6 +20,7 @@ import importlib
 import inspect
 import itertools
 import logging
+import math
 import pathlib
 import subprocess
 import sys
@@ -548,6 +549,7 @@ def _v2_reads(monkeypatch, main=None, fp8=None, raw=False):
         monkeypatch.setattr(tuned_table, "_active", lambda: (table(main),))
     if fp8 is not None:
         monkeypatch.setattr(tuned_table, "_shipped_fp8", lambda: (table(fp8), ""))
+        monkeypatch.setattr(tuned_table, "_default_fp8", lambda: table(fp8))
 
 
 def _both_read(monkeypatch, main=None, fp8=None):
@@ -737,9 +739,11 @@ def test_claims_only_per_tensor_fp8(monkeypatch):
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     call = _per_tensor_op_call()
     assert a8w8_pt.claims(call) and a8w8_pt.why_not(call) is None
-    for limit in (0, 0.0, float("inf")):
+    for limit in (0, 0.0, float("inf"), 7.0):
         assert a8w8_pt.claims({**call, "swiglu_limit": limit}), limit
-    assert a8w8_pt.why_not({**call, "swiglu_limit": 7.0}) == "swiglu_limit=7.0 clamps"
+    # A runtime limit clamps a SiLU only.
+    gelu = {**call, "activation": ActivationType.Gelu.value, "swiglu_limit": 7.0}
+    assert a8w8_pt.why_not(gelu) == "swiglu_limit=7.0 clamps"
     for activation in (
         ActivationType.Gelu,
         ActivationType.Swiglu,
@@ -750,7 +754,7 @@ def test_claims_only_per_tensor_fp8(monkeypatch):
         {"quant_type": QuantType.per_Token.value},
         {"activation": ActivationType.Situv2.value},
         {"activation": ActivationType.Relu2.value},
-        {"swiglu_limit": 7.0},
+        {"activation": ActivationType.Gelu.value, "swiglu_limit": 7.0},
         {"bias1": torch.empty(1)},
         {"hidden_pad": 64},
         {"quant_dtype_a2": dtypes.fp8},
@@ -1077,10 +1081,10 @@ def test_claims_per_token_and_blockscale_fp8(monkeypatch):
             {"bias1": torch.empty(1)},
         ):
             assert not owner.claims({**call, **change}), (quant, change)
-        for limit in (0, 0.0, float("inf")):
+        for limit in (0, 0.0, float("inf"), 7.0):
             assert owner.claims({**call, "swiglu_limit": limit}), (quant, limit)
-        clamped = {**call, "swiglu_limit": 7.0}
-        assert owner.why_not(clamped) == "swiglu_limit=7.0 clamps", quant
+        gelu = {**call, "activation": ActivationType.Gelu.value, "swiglu_limit": 7.0}
+        assert owner.why_not(gelu) == "swiglu_limit=7.0 clamps", quant
 
 
 @pytest.mark.parametrize(
@@ -1722,6 +1726,64 @@ def test_a_gfx942_blockscale_flydsl_row_runs_or_falls_back_as_legacy(kwargs, pla
             assert names == tuple(c.params.kernel for c in res.plan.segments[2:5:2])
         if "is_shuffled" in kwargs:
             assert "the CK block-scale pair (block_m=16)" in str(res.logs)
+
+
+@pytest.mark.parametrize("runs", [True, False], ids=["16-row", "kept"])
+def test_a_gfx942_blockscale_prefill_row_takes_the_16_row_pipeline_as_legacy(
+    monkeypatch, runs
+):
+    """With a row count (`num_local_tokens`), a 32/64-row prefill row runs the 16-row
+    pipeline where `config_runs` says that pipeline runs the call, and keeps its own
+    config elsewhere (#9553)."""
+    from moe_dispatch import arch_sim
+
+    import aiter.ops.flydsl.fused_moe_gfx942 as gfx942
+    from aiter.moev2.migration import a8w8_blockscale
+
+    config = next(
+        c
+        for c in gfx942.get_tune_space()
+        if gfx942.row_config(f"impl__flydsl_gfx942__{c}").use_prefill
+        and gfx942.row_config(f"impl__flydsl_gfx942__{c}").BLOCK_M > 16
+    )
+    asked = []
+
+    def config_runs(*args):
+        asked.append(args)
+        return runs
+
+    monkeypatch.setattr(gfx942, "config_runs", config_runs)
+    with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
+        args, kw = _blockscale_gfx942_key(256, has_num_local_tokens=True)
+        p = MoeProblem.from_legacy_key(*args, **kw, arch=gfx, cu_num=cu_num)
+        name = f"impl__flydsl_gfx942__{config}"
+        block_m = gfx942.row_config(name).BLOCK_M
+        row = {"kernelName1": name, "kernelName2": "", "block_m": block_m}
+        row |= {"ksplit": 0, "run_1stage": 0}
+        _both_read(monkeypatch, ({tuned.exact_key(p): row}, {}))
+        legacy.get_2stage_cfgs.cache_clear()
+        ref = legacy.get_2stage_cfgs(*args, **kw)
+        legacy_asked, asked[:] = list(asked), []
+        res = resolver.resolve(p, a8w8_blockscale.SEGMENTS)
+    assert res.plan.structure()[0] == ("impl.whole_graph",)
+    assert (
+        asked
+        == legacy_asked
+        == [
+            (
+                gfx942.BLOCK_SCALE_SORTED_CONFIG,
+                256,
+                6144,
+                768,
+                128,
+                4,
+                QuantType.per_1x128,
+            )
+        ]
+    )
+    expected = gfx942.BLOCK_SCALE_SORTED_CONFIG if runs else config
+    assert res.plan.segments[0].params["kernel"] == f"impl__flydsl_gfx942__{expected}"
+    assert res.metadata.block_m == ref.block_m == (16 if runs else block_m)
 
 
 def test_a_gfx950_bf16_flydsl_row_runs_on_the_flydsl_segments():
@@ -3724,6 +3786,196 @@ def _legacy_and_v2(path, args, kwargs):
     return (record.normalize(ref), legacy_logs), (v2, v2_logs)
 
 
+_CK_BLOCKSCALE = (
+    (
+        "moe_ck2stages_gemm1_256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_"
+        "Nswizzle0_Quant4_MulRoutedWeight0_silu_F8_F8_B16"
+    ),
+    (
+        "moe_ck2stages_gemm2_256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_"
+        "Nswizzle0_Quant4_MulRoutedWeight1_F8_F8_B16"
+    ),
+)
+_ASM_BLOCKSCALE = "_ZN5aiter47fmoe_bf16_blockscaleFp8_g1u1_vs_silu_1tg_32x128E"
+
+
+def _both_read_limit(monkeypatch, tag, rows):
+    """Give legacy's swiglu_limit table and v2's the rows `rows` (`{legacy key: row}`)
+    under `tag`, and no others."""
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2.dispatch import tuned_table
+
+    columns = tuned.index_columns(False)
+    # Merged here, so legacy logs no merge while the caller captures its lines.
+    assert AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
+    limit_file = AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE
+    monkeypatch.setattr(legacy, "cfg_2stages_by_limit_tag", {})
+    legacy.cfg_2stages_by_limit_tag[limit_file, tag] = (rows, {})
+    held = tuned_table.Table()
+    for key, row in rows.items():
+        cells = tuned_table.legacy_cells(row, str(key))
+        held.cells[tuned_table.legacy_key(columns, key)] = cells
+    monkeypatch.setattr(tuned_table, "_default_limit", lambda: {tag: held})
+
+
+def _outcome(run, *args, **kwargs):
+    """`(record, log lines)` of `run(*args, **kwargs)`, the error's record where it
+    raises as dispatch does."""
+    from moe_dispatch import record
+    from moe_dispatch.differential import captured_logs
+
+    with captured_logs() as logs:
+        try:
+            out = record.normalize(run(*args, **kwargs))
+        except (ValueError, NotImplementedError) as error:
+            out = record.error_record(error)
+    return out, logs
+
+
+def _clamped_case(case):
+    """`(path, arch, args, kwargs, limit row, main row, env)` of a clamped SiLU call."""
+    from aiter.moev2.migration import a8w8_blockscale, a8w8_pt, a8w8_ptok
+
+    ck = {"kernelName1": _CK_BLOCKSCALE[0], "kernelName2": _CK_BLOCKSCALE[1]}
+    ck |= {"block_m": 16, "ksplit": 0, "run_1stage": 0}
+    asm = {"kernelName1": _ASM_BLOCKSCALE, "kernelName2": "", "block_m": 32}
+    asm |= {"ksplit": 0, "run_1stage": 1}
+    shape = (2048, 768, 128, 8)
+    path, arch, quant, limit, main, env = (
+        a8w8_blockscale,
+        "gfx942",
+        "per_1x128",
+        ck,
+        asm,
+        {},
+    )
+    kwargs = {"swiglu_limit": 7.0, "is_shuffled": True}
+    token = 1
+    if case == "split_limit_row":
+        limit = {**ck, "ksplit": 2}
+    elif case == "limit_row_ksplit_1":
+        limit = {**ck, "ksplit": 1}
+    elif case == "no_limit_row":
+        limit = None
+    elif case == "ksplit_env":
+        limit, main, env = None, None, {"AITER_KSPLIT": "4"}
+    elif case == "blockscale_heuristic":
+        limit, main, token = None, None, 64
+    elif case in ("flydsl_default", "flydsl_default_ep"):
+        path, quant, limit, main, token = a8w8_ptok, "per_Token", None, None, 64
+        shape = (2048, 192, 128, 8)
+        kwargs |= {"is_ep": case == "flydsl_default_ep"}
+    elif case == "one_stage_heuristic":
+        path, arch, quant, limit, main, token = (
+            a8w8_ptok,
+            "gfx950",
+            "per_Token",
+            None,
+            None,
+            64,
+        )
+    elif case == "per_tensor":
+        path, arch, quant, limit, main, token = (
+            a8w8_pt,
+            "gfx950",
+            "per_Tensor",
+            None,
+            None,
+            64,
+        )
+    args = (token, *shape, dtypes.bf16, "fp8", "fp8", getattr(QuantType, quant), True)
+    args += (ActivationType.Silu, False, 0, 0)
+    return path, arch, args, kwargs, limit, main, env
+
+
+@pytest.mark.parametrize(
+    "case, outcome",
+    [
+        ("limit_row", "the limit row"),
+        ("split_limit_row", "ValueError: Incompatible runtime SiLU limit tuning row"),
+        ("limit_row_ksplit_1", "the limit row"),
+        ("no_limit_row", "discarding tuned config"),
+        ("ksplit_env", "run_1stage = False, xbf16 = False, ksplit = 4"),
+        ("blockscale_heuristic", "run_1stage = False"),
+        ("flydsl_default", "impl__flydsl_gfx942__"),
+        ("flydsl_default_ep", "NotImplementedError: fused_moe cannot apply"),
+        ("one_stage_heuristic", "run_1stage = True"),
+        ("per_tensor", "using 2stage default"),
+    ],
+)
+def test_clamped_silu_calls_run_as_legacy_runs_them(monkeypatch, case, outcome):
+    """A positive finite swiglu_limit on a SiLU call of the a8w8 paths: its
+    swiglu_limit table row (raising for one whose kernels do not clamp), else the main
+    row unless its kernels cannot clamp, the gfx942 FlyDSL whole graph where CK cannot
+    clamp, and otherwise 2-stage without split-K, against legacy."""
+    from moe_dispatch import arch_sim
+
+    path, arch, args, kwargs, limit, main, env = _clamped_case(case)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with arch_sim.simulated_arch(arch) as (gfx, cu_num):
+        args = tuple(dtypes.fp8 if a == "fp8" else a for a in args)
+        p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
+        key = tuned.exact_key(p)
+        _both_read(monkeypatch, ({key: main} if main else {}, {}))
+        _both_read_limit(monkeypatch, "swiglu_limit=7", {key: limit} if limit else {})
+        legacy.get_2stage_cfgs.cache_clear()
+        want = _outcome(legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs)
+        got = _outcome(path.LOCAL.dispatch_record, args, kwargs)
+    assert got == want
+    out, text = want[0], str(want)
+    assert outcome in text or (
+        outcome == "the limit row" and limit["kernelName1"] in text
+    )
+    if "error" not in out:
+        assert out["ksplit"] == 0 and not out.get("run_1stage")
+
+
+def test_the_shipped_swiglu_limit_rows_run_as_legacy_runs_them():
+    """Every row of the shipped swiglu_limit tables under its limit, in the tuned-key
+    variants and with a row count: v2 dispatches it as legacy does (the plan, the log
+    lines, or the error)."""
+    import pandas as pd
+    from moe_dispatch import arch_sim, keys
+    from moe_dispatch.differential import as_v2_record
+
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2.migration import a8w8_blockscale, a8w8_ptok
+
+    owners = {QuantType.per_Token: a8w8_ptok, QuantType.per_1x128: a8w8_blockscale}
+    checked = collections.Counter()
+    with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
+        frame = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE)
+        frame = frame[~frame["_tag"].str.endswith(tuned.FLYDSL_FALLBACK_TAG)]
+        assert set(zip(frame["gfx"], frame["cu_num"])) == {(gfx, cu_num)}
+        for _, row in frame.iterrows():
+            limit = float(row["_tag"].removeprefix("swiglu_limit="))
+            combo = keys._row_combo(row, dtypes.fp8)
+            for variant, extra in itertools.product(
+                keys.TUNED_VARIANTS, ({}, {"has_num_local_tokens": True})
+            ):
+                extra = {"swiglu_limit": limit, **extra}
+                key = keys._make_key(
+                    "tuned", variant, keys._row_shape(row), combo, extra
+                )
+                args, kwargs = key.args, key.call_kwargs()
+                legacy.get_2stage_cfgs.cache_clear()
+                if not checked:
+                    # Legacy logs its first read of the table.
+                    _outcome(legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs)
+                want, want_logs = _outcome(
+                    legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs
+                )
+                path = owners[combo[4]].LOCAL
+                out, logs = _outcome(path.dispatch_record, args, kwargs)
+                assert (out, logs) == (as_v2_record(want), want_logs), key.label()
+                checked[str(combo[4]), "error" in out] += 1
+    assert checked == {
+        ("QuantType.per_1x128", False): 96,
+        ("QuantType.per_Token", False): 90,
+    }
+
+
 def test_main_legacy_rows_against_legacy(monkeypatch):
     """The rows main's legacy added or reaches differently (#7611 logical-width FLAT
     rows, #8211 gfx942 MXFP8 rows, #8669 stage2 FP8 rows), v2 against legacy."""
@@ -4529,6 +4781,9 @@ def test_ck_param_space_lists_the_1x128_split_k_codegen_list(monkeypatch):
     # The split-K post-activation does Silu and Gelu only, without the clamp.
     assert not split_k(blockscale(ActivationType.GeluTanh))
     assert not split_k(blockscale(swiglu_limit=7.0))
+    # 0 and inf are no clamp, as in legacy.
+    assert split_k(blockscale(swiglu_limit=0.0)) == space
+    assert split_k(blockscale(swiglu_limit=math.inf)) == space
     assert not split_k(_tuning_problem())
     assert not any(
         "Splitk" in p["kernel"] for p in ck.CkGemm2().param_space(blockscale())
@@ -5437,6 +5692,40 @@ def test_whole_graph_candidates_resolve_to_the_implementation(monkeypatch):
                 assert res.plan.segments[0].params["kernel"] == name
                 assert (res.metadata.block_m, res.metadata.ksplit) == (block_m, 0)
                 assert res.metadata.full_impl is not None
+
+
+def test_a_zero_token_call_on_a_whole_graph_row_returns_an_empty_output(monkeypatch):
+    """The dummy step of an idle data-parallel rank: the lookup rounds 0 tokens up to
+    the 1-token row, whose whole-graph kernels plan for at least one token, so the
+    segment answers without launching them, as legacy `_fused_moe_impl` does (#9553)."""
+    from aiter.moev2 import hooks as v2_hooks
+    from aiter.moev2.segments import whole_graph
+
+    class Call(dict):
+        model_dim, activation, quant_type = 6144, ActivationType.Silu, QuantType.No
+        dtype, gate_mode = dtypes.bf16, None
+
+        def __missing__(self, name):
+            return None
+
+    launched = []
+    monkeypatch.setattr(v2_hooks, "record_kernel", lambda *a: launched.append(a))
+    run = types.SimpleNamespace(
+        c=Call(w1=torch.empty(0, dtype=dtypes.bf16)),
+        metadata=types.SimpleNamespace(
+            full_impl=lambda request: launched.append(1), ksplit=0
+        ),
+        block_size_M=None,
+        q_dtype_a=dtypes.bf16,
+        token_num=0,
+        dtype=dtypes.bf16,
+        device=torch.device("cpu"),
+        values={},
+    )
+    whole_graph.WholeGraph().execute(run, Params(kernel="impl__x__y"))
+    assert launched == []
+    out = run.values["out"]
+    assert (out.shape, out.dtype, out.device) == ((0, 6144), dtypes.bf16, run.device)
 
 
 def _a8w4(activation=ActivationType.Swiglu, **kwargs):

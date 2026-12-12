@@ -24,5 +24,8 @@
  },
  "model_configs/qwen3_8_2400b_fp4_tuned_fmoe.csv": {
   "a4w4: dispatch declines the row: post-reduction tuned row (cells kept)": 3
+ },
+ "model_configs/qwen3_8_flash_fp4_tuned_fmoe.csv": {
+  "a4w4: dispatch declines the row: post-reduction tuned row (cells kept)": 2
  }
 }

@@ -9,8 +9,10 @@ with it only to convert it (`convert`, and `tuned_table` for a legacy table in
 Every cache in v2 dispatch that depends on tuned tables, environment variables or the
 arch is declared with `@cached` (the default-parameter helpers in `segments/defaults.py`
 are cleared by name), so `clear_cache()` resets all of them at once; tests call it after
-changing AITER_MOEV2_TUNED_TABLE or patching the arch, and the CK tuner after it rewrites
-a table. The shipped converted tables (`tuned_table._shipped`) are read once per process.
+changing AITER_MOEV2_TUNED_TABLE or patching the arch, and legacy's
+`get_2stage_cfgs.cache_clear` calls it. It does not re-read the shipped converted tables
+(`tuned_table._shipped`), read once per process: a table rewritten (by a tuner, say)
+reaches v2 in the next process, once reconverted.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 The legacy MoE path calls `read_table` and `index_columns` (factored out of its

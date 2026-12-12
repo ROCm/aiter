@@ -4,13 +4,15 @@
 
 Claims `fused_moe_` calls with g1u1 per-tensor fp8 (the arch's fp8) or int8 weights
 (int8 without doweight_stage1, which no ASM stage 1 runs) on gfx942/gfx950, Silu, Gelu,
-Swiglu or GeluTanh, separated gate/up, no bias, clamping swiglu_limit (None, 0 and inf
-do not clamp), beta or linear_beta, padding, scatter, caller-chosen activation dtypes,
-HERD routing, deterministic mode or registered presort, outside AITER_ONLINE_TUNE. Today
-fp8 resolves to CK 2-stage (default and most tuned rows), ASM stage 1 + CK stage 2, or
-the FlyDSL gfx942 whole graph; int8 to ASM stage 1 + CK stage 2 (default and tuned) or
-CK 2-stage (tuned). Any other tuned row is declined back to the legacy code, and so is a
-call whose second lookup after the sort raises or is declined.
+Swiglu or GeluTanh, separated gate/up, no bias, a clamping swiglu_limit other than a
+positive finite SiLU one (None, 0 and inf do not clamp; a SiLU one reads the
+swiglu_limit table first, `tuned_table.limit_lookup`), beta or linear_beta, padding,
+scatter, caller-chosen activation dtypes, HERD routing, deterministic mode or registered
+presort, outside AITER_ONLINE_TUNE. Today fp8 resolves to CK 2-stage (default and most
+tuned rows), ASM stage 1 + CK stage 2, or the FlyDSL gfx942 whole graph; int8 to ASM
+stage 1 + CK stage 2 (default and tuned) or CK 2-stage (tuned). Any other tuned row is
+declined back to the legacy code, and so is a call whose second lookup after the sort
+raises or is declined.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -42,7 +44,9 @@ SEGMENTS = (
 
 def why_not(call):
     """Why this path does not claim the `fused_moe_` call, or None if it does."""
-    return local.why_not(call, (QuantType.per_Tensor,), ARCHS, (dtypes.fp8, dtypes.i8))
+    return local.why_not(
+        call, (QuantType.per_Tensor,), ARCHS, (dtypes.fp8, dtypes.i8), silu_limit=True
+    )
 
 
 def claims(call) -> bool:
@@ -52,7 +56,7 @@ def claims(call) -> bool:
 def takes(problem) -> bool:
     """The dispatch keys this path runs: the key-level counterpart of `claims`."""
     return (
-        local.key_args_supported(problem, ARCHS)
+        local.key_args_supported(problem, ARCHS, silu_limit=True)
         and problem.quant_type == QuantType.per_Tensor
         and problem.w1 in (per_tensor_fp8(), per_tensor_int8())
         and problem.act_in == problem.w1

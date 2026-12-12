@@ -43,8 +43,9 @@ new kernel:
   (`aiter/configs/tuned_fmoe.csv`, `aiter/configs/model_configs/*tuned_fmoe*.csv`,
   `tuned_fhmoe.csv`) are legacy's, and v2 reads a converted copy of them under
   `aiter/configs/moev2/`, which must equal a fresh conversion
-  (`tests/moe_dispatch/convert_tables.py --check`; v2 raises at runtime on a stale
-  copy). No CI workflow regenerates it: run `convert_tables.py --update` yourself. You
+  (`tests/moe_dispatch/convert_tables.py --check`; on a stale copy the legacy code
+  takes back the calls v2 would serve, with a warning naming the files). No CI
+  workflow regenerates it: run `convert_tables.py --update` yourself. You
   cannot ship a row only to v2.
 - **A row naming a family legacy does not know is a bug for default users.** Legacy
   classifies kernel names with its own `startswith` checks. An unknown stage-1 name goes
@@ -370,12 +371,30 @@ Legacy's one-off variables are read only during the migration (section 3.9).
 
 - **the shipped tables**: legacy's tuned CSVs, the files legacy reads, converted to v2
   plan files under `aiter/configs/moev2/` (`convert_tables.py --update`), one per legacy
-  file; `sources.csv` there records each source file's sha256, and v2 raises when a
-  converted copy is stale, so the two can never silently disagree;
+  file; `sources.csv` there records each source file's sha256, and while a converted
+  copy v2 would read is stale (`tuned_table.stale`: a legacy file changed, added or
+  removed) the legacy entry points run the calls on the legacy code, warning once with
+  the files, so the two can never silently disagree; the main and FHMoE tables are
+  checked unless the mode is `replace`, the AITER_FLYDSL_STAGE2_FP8=1 tables only while
+  that is set, the swiglu_limit tables only for a call that reads them;
+- **the swiglu_limit tables**, for a clamped SiLU call (`ranking.clamps_silu`): legacy's
+  rows tuned at one limit (`_tag` `swiglu_limit=<limit>`), one table per limit, read
+  before the main table by `tuned_table.limit_lookup` whatever the user's tables are,
+  as legacy reads them apart; a row whose kernels cannot clamp raises. The MoE tuner
+  writes them under `--swiglu_limit`;
+- **the power tables**, under AITER_SELECT=power: legacy's power tables
+  (`aiter/configs/power_configs/`) converted for this machine to
+  `power_configs/moev2/` (`python -m aiter.moev2.dispatch.power`, which the MoE tuner
+  runs after a `--select power` tune), laid over the shipped tables as legacy lays them:
+  a power row replaces the shipped rows of its shape, and of its `_tag` when the power
+  file has that column (blank and `0` both mean no tag). A missing or stale copy hands
+  the calls back to legacy, as a stale shipped copy does;
 - **the user's tables**: `AITER_MOEV2_TUNED_TABLE` (one or more files, plan files or
   legacy CSVs) with the required `AITER_MOEV2_TUNED_TABLE_MODE`: `replace` (the shipped
-  tables are not read), `override` (the user's first; the shipped tables for a key the
-  user's miss, fallbacks included) or `extend` (one table; a key in both raises).
+  tables are not read), `override` (one table in which the user's row of a key wins:
+  each step of the lookup, exact key, then the activation-agnostic row, then smaller
+  token tiers, asks the user's tables first, so a shipped exact row still beats a user's
+  fallback) or `extend` (one table; a key in both raises).
 
 The key columns are `cu_num`, `token` (the bucket), `model_dim`, `inter_dim`, `expert`,
 `topk`, `act_type`, `dtype`, `q_dtype_a`, `q_dtype_w`, `q_type`, `use_g1u1` and
@@ -700,8 +719,10 @@ above is reached through them:
   them once, as it always did.
 - **What stays on legacy.** `AITER_ONLINE_TUNE=1` calls. v2 does not read legacy's own
   table variables (`AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE`,
-  `AITER_CONFIG_FMOE_STAGE2_FP8`): a call made while one is set goes back to legacy
-  (warned once), and with `AITER_MOEV2_TUNED_TABLE` set as well, it raises.
+  `AITER_CONFIG_FMOE_STAGE2_FP8`): a call made while one legacy would read for it is set
+  (the FHMoE one for an FHMoE call, the stage-2 FP8 one under AITER_FLYDSL_STAGE2_FP8=1)
+  goes back to legacy (warned once), and with `AITER_MOEV2_TUNED_TABLE` set as well, it
+  raises, whatever `AITER_MOEV2_TUNED_TABLE_MODE` is.
 - **Legacy's debug variables.** Next to `AITER_MOE_FORCE` (not in this PR yet), which
   only v2 will read (the legacy code ignores it, so it has no legacy counterpart to
   match), v2 reads each of legacy's one-off variables where the matching choice is made,

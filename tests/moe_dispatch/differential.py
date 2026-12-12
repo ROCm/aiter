@@ -377,10 +377,11 @@ def compare(arch, check_logs=True, live=False):
 
     with arch_sim.simulated_arch(arch) as (gfx, cu_num):
         keys = snapshot.dispatch_keys(gfx, cu_num)
-        # Load legacy's tuned table once up front so no key's logs include its load warnings.
+        # Load legacy's tuned tables once up front so no key's logs include their load
+        # lines: one key per variant, as the swiglu_limit table loads for a limit only.
         with captured_logs():
-            if keys:
-                _legacy_logs(keys[0])
+            for key in {key.variant: key for key in reversed(keys)}.values():
+                _legacy_logs(key)
         for key in keys:
             label = key.label()
             if label in seen:  # a row repeated in the tuned table

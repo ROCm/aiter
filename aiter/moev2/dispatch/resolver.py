@@ -8,8 +8,9 @@ row (logged as today), then the tuned or the default parameters. A tuned row nam
 family no given segment owns is not resolved here: the result is a decline, with nothing
 logged, and the caller hands the call back to the legacy code.
 
-Log lines are collected, not emitted, so a declined resolution prints nothing; the caller
-emits them (`Resolution.emit`) once per problem, where the legacy cache would have logged.
+Log lines are collected, not emitted; the caller emits them (`Resolution.emit`) once per
+problem, where the legacy cache would have logged. A declined resolution holds only the
+warnings for the tuned plans it did not use.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -21,13 +22,14 @@ import math
 from dataclasses import dataclass, replace
 
 from aiter import ActivationType, QuantType, dtypes, logger
+from aiter.fused_moe_registry import make_fused_moe_impl_kernel_name
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
     _flydsl_stage2_fp8_enabled,
 )
-from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
+from aiter.ops.moe_limits import normalize_swiglu_limit
 
 from ..execute.metadata import AsmMoeMode, MOEMetadata
 from ..problem import GROUP_1X32
@@ -57,6 +59,7 @@ from . import kernel_names, overrides, ranking, tuned_table
 from .buf import CALL_INPUT
 from .ops import Op, chain
 from .plan import MoePlan, SegmentChoice
+from .ranking_table import CK_2STAGE
 from .tuned_plans import STRUCTURE_SEPARATOR
 
 INFO = logging.INFO
@@ -275,11 +278,23 @@ def select_row(problem, logs, found=None):
         return cfg
     keys = problem.log_keys()
     activation = problem.activation.activation
-    limit_tag = (
-        problem.quant_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
-        and activation == ActivationType.Silu
-        and normalize_swiglu_limit(problem.activation.swiglu_limit)
-    )
+    limit_tag = tuned_table.limit_tag(problem)
+    if limit_tag:
+        limited = tuned_table.limit_lookup(problem)
+        if limited.cells is not None:
+            if not _limit_row_clamps_silu(problem, limited.cells):
+                raise ValueError(
+                    "Incompatible runtime SiLU limit tuning row "
+                    f"{limited.cells.get('kernelName1')!r}: its kernels do not apply "
+                    "swiglu_limit; retune with non-split CK SiLU instances or a "
+                    "gfx942 FlyDSL config whose pipeline clamps"
+                )
+            cfg = limited.cells
+        else:
+            line = (
+                f"[fused_moe] no row for {keys} with {limit_tag}; using default config"
+            )
+            logs.append((INFO, line))
     if not limit_tag and _flydsl_stage2_fp8_enabled():
         fp8_cfg, fp8_tier = tuned_table.stage2_fp8(problem)
         # A row of a smaller token tier does not replace a row of this tier.
@@ -422,6 +437,103 @@ def _discards_post_reduction(problem, row) -> bool:
         or problem.layout.gate_up_interleave is True
         or not problem.fully_shuffled
     )
+
+
+def _limit_row_clamps_silu(problem, row) -> bool:
+    """Legacy `_limit_row_clamps_silu`: the kernels a swiglu_limit table `row` names
+    apply the runtime SiLU clamp: CK's non-split 2-stage SiLU stage 1, or a gfx942
+    FlyDSL whole-graph row whose pipeline clamps (`runs_clamped_silu`)."""
+    name1 = str(row.get("kernelName1", ""))
+    if name1.startswith("impl__flydsl_gfx942__"):
+        if problem.arch != "gfx942" or problem.w1.dtype != dtypes.fp8:
+            return False
+        from aiter.ops.flydsl.fused_moe_gfx942 import runs_clamped_silu
+
+        return runs_clamped_silu(name1, problem.quant_type)
+    return not (
+        row.get("run_1stage", False)
+        or int(row.get("ksplit", 0) or 0) > 1
+        or "_silu_" not in name1
+        or "Splitk" in name1
+    )
+
+
+def _cannot_clamp(problem, row) -> bool:
+    """Legacy `get_2stage_cfgs` discards tuned `row` of a `ranking.clamps_silu` call:
+    it is not a non-split CK SiLU 2-stage row, nor a gfx942 FlyDSL per-token or
+    block-scale row (whose pipelines all clamp a SiLU)."""
+    name1 = str(row.get("kernelName1", ""))
+    if (
+        problem.arch == "gfx942"
+        and problem.w1.dtype == dtypes.fp8
+        and name1.startswith("impl__flydsl_gfx942__")
+        and problem.quant_type in (QuantType.per_Token, QuantType.per_1x128)
+    ):
+        return False
+    return bool(
+        row.get("run_1stage", False)
+        or "ck2stages" not in name1
+        or int(row.get("ksplit", 0) or 0) > 1
+        or "_silu_" not in name1
+    )
+
+
+def _flydsl_clamps_by_default(problem) -> bool:
+    """Legacy `get_2stage_cfgs` runs a gfx942 per-token FP8 call with a clamping SiLU
+    limit that CK's clamping stage 1 cannot take (`inter_dim` not a multiple of 128, or
+    activations other than FP8) on the default FlyDSL whole graph, which clamps."""
+    limit = problem.activation.swiglu_limit
+    try:
+        active = limit is not None and math.isfinite(float(limit)) and float(limit) > 0
+    except (TypeError, ValueError):
+        active = False
+    ck_can_clamp = (
+        problem.shape.inter_dim % 128 == 0 and problem.act_in.dtype == dtypes.fp8
+    )
+    return (
+        problem.arch == "gfx942"
+        and active
+        and problem.activation.activation == ActivationType.Silu
+        and not ck_can_clamp
+        and problem.quant_type == QuantType.per_Token
+        and problem.w1.dtype == dtypes.fp8
+        and problem.is_g1u1
+        and problem.fully_shuffled
+        and problem.gate_mode is GateMode.SEPARATED
+        and problem.in_dtype in (None, dtypes.bf16)
+        and not problem.features
+        & {"doweight_stage1", "bias1", "bias2", "act_scales", "scatter"}
+        and not (problem.layout.hidden_pad or problem.layout.intermediate_pad)
+        and not problem.is_ep
+    )
+
+
+def _require_ck_clamp(problem, logs, explain, emit):
+    """Raise as legacy does where no FlyDSL whole graph took a `ranking.clamps_silu`
+    call of a quant type other than per_1x128 and CK's clamping stage 1 cannot run it,
+    after the lines it has logged by then."""
+    if not ranking.clamps_silu(problem) or problem.quant_type == QuantType.per_1x128:
+        return
+    limit = normalize_swiglu_limit(problem.activation.swiglu_limit)
+    q_type, w, a = problem.quant_type, problem.w1.dtype, problem.act_in.dtype
+    message = None
+    if w != dtypes.fp8 or a != dtypes.fp8:
+        message = (
+            f"fused_moe cannot apply swiglu_limit={limit!r} for {q_type} SiLU with "
+            f"weight dtype {w} / activation dtype {a}; the runtime-limit CK instances "
+            "are FP8 only."
+        )
+    elif problem.shape.inter_dim % 128 != 0:
+        message = (
+            f"fused_moe cannot apply swiglu_limit={limit!r} for {q_type} SiLU at "
+            f"inter_dim={problem.shape.inter_dim}; the runtime-limit CK stage1 needs a "
+            "multiple of 128."
+        )
+    if message is None:
+        return
+    if emit:
+        Resolution(None, logs=tuple(logs), explain=tuple(explain or ())).emit()
+    raise NotImplementedError(message)
 
 
 def _silu_limit_1stage(problem) -> bool:
@@ -708,7 +820,12 @@ def _resolve(
         found = tuned_table.lookup(problem)
     else:
         found = tuned_table.Found(cells=dict(cells), tier=problem.shape.m, exact=True)
-    chosen = () if found is None or overrides.bypass_tuned() else found.tuner
+    # The tuner tunes no clamped call: its rows of the key are for the unclamped one.
+    chosen = (
+        ()
+        if found is None or overrides.bypass_tuned() or tuned_table.limit_tag(problem)
+        else found.tuner
+    )
     for names, candidates in chosen:
         structure = next((s for s in plans if _names(s) == names), None)
         built = (
@@ -849,6 +966,16 @@ def _resolve(
         if cfg is None:
             note(f"tuned row discarded: {logs[-1][1]}")
             matched = None
+    if cfg is not None and ranking.clamps_silu(problem) and _cannot_clamp(problem, cfg):
+        limit = normalize_swiglu_limit(problem.activation.swiglu_limit)
+        warning = (
+            f"[fused_moe] discarding tuned config {cfg.get('kernelName1')!r} for "
+            f"{keys}: it cannot apply swiglu_limit={limit!r}; using default heuristics"
+        )
+        logs.append((WARNING, warning))
+        note(f"tuned row discarded: {warning}")
+        cfg = None
+        matched = None
     if matched is not None and len(matched) > 1:
         reason = next(
             filter(None, (s.declines_row(problem, cfg) for s in matched)), None
@@ -895,6 +1022,22 @@ def _resolve(
                 )
                 if reason is not None:
                     return declined(reason)
+    whole_source = "tuned"
+    if (
+        full_impl is None
+        and (cfg is None or bypass_tuned_config or cfg.get("run_1stage", False))
+        and _flydsl_clamps_by_default(problem)
+    ):
+        from aiter.ops.flydsl.fused_moe_gfx942 import default_config
+
+        whole_source = "default"
+        config = default_config(problem.shape.m)
+        kernel_name1 = make_fused_moe_impl_kernel_name("flydsl_gfx942", config)
+        full_impl = resolve_fused_moe_impl(kernel_name1)
+        cfg = {"block_m": int(config.split("_", 1)[0]), "ksplit": 0}
+        matched = match_row(problem, plans, {"kernelName1": kernel_name1})
+        if isinstance(matched, str):
+            return declined(matched)
     if full_impl is not None:
         block_m = int(cfg.get("block_m", BLOCK_SIZE_M))
         ksplit = int(cfg.get("ksplit", 0))
@@ -902,12 +1045,13 @@ def _resolve(
         whole = matched[0]
         plan = MoePlan(
             (SegmentChoice(whole, Params(kernel=kernel_name1, impl=full_impl)),),
-            "tuned",
+            whole_source,
             Params(block_m=block_m, ksplit=ksplit),
         )
         note(f"selected {plan.describe()}")
         metadata = MOEMetadata(None, None, block_m, ksplit, full_impl=full_impl)
         return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
+    _require_ck_clamp(problem, logs, explain, emit_on_raise)
     if problem.extras.get("tuned_table") is not None and (
         cfg is None or bypass_tuned_config
     ):
@@ -958,6 +1102,15 @@ def _resolve(
                 f"run_1stage = {run_1stage}, xbf16 = {run_1stage_xbf16}, ksplit = {ksplit} q_type = {q_type} block_m = {block_m} use_nt = {use_non_temporal_load}, estimated_m_per_expert = {s.m * s.topk // s.experts}",
             )
         )
+        clamped_block_m = None
+        if run_1stage and ranking.clamps_silu(problem):
+            # Legacy overrides run_1stage after picking the 1-stage block_m, so the CK
+            # branch runs with it.
+            structure = next((p for p in plans if _plan_name(p) == CK_2STAGE), None)
+            if structure is None:
+                return declined("clamped SiLU: the CK 2-stage plan is not feasible")
+            defaults = _default_params(problem, structure)
+            clamped_block_m, run_1stage = block_m, False
         source = "override" if cfg is not None else "default"
         note(f"ranking: {_plan_name(structure)} ({region})")
     else:
@@ -973,6 +1126,8 @@ def _resolve(
         block_m = cfg["block_m"]
         nt_override = overrides.nt_override() if row is None else -1
         ksplit = 0 if row is None and overrides.ksplit_disabled() else cfg["ksplit"]
+        if ranking.clamps_silu(problem):
+            ksplit = 0
         kernelName1 = cfg["kernelName1"]
         kernelName2 = cfg["kernelName2"]
         run_1stage = cfg.get("run_1stage", False)
@@ -1041,6 +1196,9 @@ def _resolve(
         first, second = defaults[gemm1], defaults[gemm2]
         kernelName1, kernelName2 = first.kernel, second.kernel
         block_m, ksplit, use_non_temporal_load = first.block_m, first.ksplit, first.nt
+        if ranking.clamps_silu(problem):
+            ksplit = 0
+            block_m = block_m if clamped_block_m is None else clamped_block_m
         options = Params({k: v for k, v in first.items() if k not in _PLAN_DEFAULTS})
         warning = gemm1.default_warning(problem)
         if warning is not None:

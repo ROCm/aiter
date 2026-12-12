@@ -84,6 +84,16 @@ def clamps(swiglu_limit) -> bool:
     return swiglu_limit is not None and swiglu_limit != 0 and swiglu_limit != math.inf
 
 
+def runs_silu_limit(swiglu_limit, activation) -> bool:
+    """A SiLU call with a positive finite limit, which the paths with `silu_limit` run
+    (legacy raises for a negative or NaN one)."""
+    try:
+        limit = float(swiglu_limit)
+    except (TypeError, ValueError):
+        return False
+    return activation == ActivationType.Silu and math.isfinite(limit) and limit > 0
+
+
 def activation_dtype(call):
     """`q_dtype_a` as `_fused_moe_impl` picks it for the call: `quant_dtype_a`, else the
     `policy.py` choice."""
@@ -163,6 +173,7 @@ def why_not(
     act_params=False,
     pads=False,
     g1u0=False,
+    silu_limit=False,
 ):
     """Why a local path does not claim the `fused_moe_` call, or None if it does.
 
@@ -173,8 +184,8 @@ def why_not(
     AITER_ONLINE_TUNE, on `archs`, with 3D `w1`/`w2` of one of `weight_dtypes`, not
     relaid for the gfx942 a8w4 kernel, and, unless `g1u0`, `w1` holding gate and up
     (g1u1); int8 weights only without doweight_stage1. A caller-chosen `quant_dtype_a`,
-    bias tensors, a clamping `swiglu_limit`, `beta`/`linear_beta` and padding only
-    where allowed. With
+    bias tensors, a clamping `swiglu_limit` (with `silu_limit`, a SiLU one:
+    `runs_silu_limit`), `beta`/`linear_beta` and padding only where allowed. With
     `act_dtypes`, the activation format of the call (`activation_dtype`) must be one of
     them (paths that share a weight format split it by activation format).
     """
@@ -202,8 +213,15 @@ def why_not(
     for name in unsupported:
         if call[name] is not None:
             return f"{name} is set"
-    if not act_params and clamps(call["swiglu_limit"]):
-        return f"swiglu_limit={call['swiglu_limit']} clamps"
+    limit = call["swiglu_limit"]
+    if (
+        not act_params
+        and clamps(limit)
+        and not (
+            silu_limit and runs_silu_limit(limit, ActivationType(call["activation"]))
+        )
+    ):
+        return f"swiglu_limit={limit} clamps"
     if not pads and (call["hidden_pad"] or call["intermediate_pad"]):
         return "hidden_pad / intermediate_pad"
     gate_mode = GateMode(call["gate_mode"])
@@ -280,11 +298,12 @@ def key_args_supported(
     pads=False,
     g1u0=False,
     shared=None,
+    silu_limit=False,
 ) -> bool:
     """False for keys with arguments or a layout the path does not support (see
-    `why_not`, whose `archs`, `bias`, `pads` and scatter rule it checks too; which bias
-    and padding run is left to the segments' `Cap`s). `shared`: the placement of the
-    shared expert the path runs (None: no shared expert)."""
+    `why_not`, whose `archs`, `bias`, `pads`, `silu_limit` and scatter rule it checks
+    too; which bias and padding run is left to the segments' `Cap`s). `shared`: the
+    placement of the shared expert the path runs (None: no shared expert)."""
     activation = problem.activation
     placement = None if problem.shared is None else problem.shared.placement
     return (
@@ -307,7 +326,15 @@ def key_args_supported(
         and (
             act_params
             or (
-                not clamps(activation.swiglu_limit)
+                (
+                    not clamps(activation.swiglu_limit)
+                    or (
+                        silu_limit
+                        and runs_silu_limit(
+                            activation.swiglu_limit, activation.activation
+                        )
+                    )
+                )
                 and (activation.situ_beta, activation.situ_linear_beta) == (1.0, 1.0)
             )
         )

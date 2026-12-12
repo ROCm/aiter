@@ -5,16 +5,17 @@
 Claims `fused_moe_` calls with `QuantType.per_1x128` or `per_128x128` (which the legacy
 code remaps to `per_1x128`) and g1u1 fp8 weights (the arch's fp8) on gfx942/gfx950,
 Silu, Gelu, Swiglu or GeluTanh, separated gate/up, no bias, padding, scatter,
-caller-chosen activation dtypes, clamping swiglu_limit (None, 0 and inf do not clamp),
-beta or linear_beta, HERD routing, deterministic mode or registered presort, outside
-AITER_ONLINE_TUNE. Today these resolve to 1-stage ASM `fmoe_fp8_blockscale_g1u1`
-(default, in its region), CK 2-stage (default elsewhere, with the 1x128 block_m and
-split-K; most tuned rows), ASM stage 1 + CK stage 2, a tuned 1-stage row (FLAT too) or
-the FlyDSL gfx942 whole graph (tuned rows, with legacy's fallback to the CK block-scale
-pair); any other tuned row is declined back to the legacy code, as is a 2-stage call
-whose second lookup after the sort raises or is declined. As in legacy, Swiglu raises
-(its CK module does not build, todo 5.62), and so does GeluTanh under split-K (todo
-5.63).
+caller-chosen activation dtypes, a clamping swiglu_limit other than a positive finite
+SiLU one (None, 0 and inf do not clamp; a SiLU one reads the swiglu_limit table first,
+`tuned_table.limit_lookup`), beta or linear_beta, HERD routing, deterministic mode or
+registered presort, outside AITER_ONLINE_TUNE. Today these resolve to 1-stage ASM
+`fmoe_fp8_blockscale_g1u1` (default, in its region), CK 2-stage (default elsewhere, with
+the 1x128 block_m and split-K; most tuned rows), ASM stage 1 + CK stage 2, a tuned
+1-stage row (FLAT too) or the FlyDSL gfx942 whole graph (tuned rows, with legacy's
+fallback to the CK block-scale pair); any other tuned row is declined back to the legacy
+code, as is a 2-stage call whose second lookup after the sort raises or is declined. As
+in legacy, Swiglu raises (its CK module does not build, todo 5.62), and so does GeluTanh
+under split-K (todo 5.63).
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -50,7 +51,11 @@ SEGMENTS = (
 def why_not(call):
     """Why this path does not claim the `fused_moe_` call, or None if it does."""
     return local.why_not(
-        call, (QuantType.per_1x128, QuantType.per_128x128), ARCHS, (dtypes.fp8,)
+        call,
+        (QuantType.per_1x128, QuantType.per_128x128),
+        ARCHS,
+        (dtypes.fp8,),
+        silu_limit=True,
     )
 
 
@@ -61,7 +66,7 @@ def claims(call) -> bool:
 def takes(problem) -> bool:
     """The dispatch keys this path runs: the key-level counterpart of `claims`."""
     return (
-        local.key_args_supported(problem, ARCHS)
+        local.key_args_supported(problem, ARCHS, silu_limit=True)
         and problem.quant_type == QuantType.per_1x128
         and problem.w1 == blockscale_fp8()
         and problem.act_in == blockscale_fp8()

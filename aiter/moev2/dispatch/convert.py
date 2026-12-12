@@ -13,7 +13,7 @@ row's kernelName2 (empty, "Null" or a blank cell) is not kept: dispatch picks an
 discards alike for the three, and logs it as empty. `e2e_us` is the row's `us`; `us1`,
 `us2` and `us` (`INFO_COLUMNS`) are kept as the table reads them (numbers as Python
 prints them, an int as a float in a column the merge reads as floats), and nothing
-reads them.
+reads them. `tuned_plans.TAG` holds the row's `_tag` (`tune_result.row_tag`).
 
 A row gets none (`convert_table` gives the reason) when its key is not read, when
 dispatch never looks its key up (an FHMoE row outside the contracts that read the
@@ -33,6 +33,7 @@ import torch
 
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.utility.tune_result import row_tag
 
 from .. import api, paths
 from ..segments.base import Params
@@ -51,6 +52,7 @@ from .tuned_table import (  # noqa: F401
     SOURCES,
     shipped_sources,
     stage2_fp8_sources,
+    swiglu_limit_sources,
 )
 
 KEY_FIELDS = (
@@ -68,6 +70,10 @@ KEY_FIELDS = (
     "doweight_stage1",
 )
 INFO_COLUMNS = tuned_plans.INFO_COLUMNS
+# The columns of a converted table.
+CONVERTED_COLUMNS = (
+    tuned_plans.COLUMNS + INFO_COLUMNS + (tuned_plans.CELLS, tuned_plans.TAG)
+)
 MODE = tuned_plans.LEGACY_MODE
 # The columns of a legacy row dispatch reads (`row_cells`).
 CELL_COLUMNS = (
@@ -291,9 +297,9 @@ def convert_table(table, arch, cu_num, fhmoe_table=None, mode=MODE):
     """`(rows, skipped)` of a legacy tuned table read by `tuned.read_table` (its
     primary rows; `fhmoe_table`: the dedicated table's file name, the table being
     it), for its rows of `arch` and `cu_num` (the others are left out): the
-    plan-file rows (dicts over `tuned_plans.COLUMNS + INFO_COLUMNS + (CELLS,)`, of
-    `mode`), in table order, each row's comm_fused rows (one per `comm_fused_configs`
-    entry: its a8w4 row with the runner) after it, and `[(key, reason)]` for each row,
+    plan-file rows (dicts over `CONVERTED_COLUMNS`, of `mode`), in table order, each
+    row's comm_fused rows (one per `comm_fused_configs` entry: its a8w4 row with the
+    runner) after it, and `[(key, reason)]` for each row,
     each path of a row, or each comm_fused entry, that gets no plan. A row some path
     taking its key gets no plan on is held as its cells (`row_cells`) on every such
     path; the reasons say "(cells kept)". Raises for an entry legacy's winner table
@@ -334,6 +340,7 @@ def convert_table(table, arch, cu_num, fhmoe_table=None, mode=MODE):
                 mode=MODE,
             )
             out.update(dict.fromkeys(INFO_COLUMNS, ""))
+            out[tuned_plans.TAG] = row_tag(row.get("_tag"))
             rows.append(out)
     return rows, skipped
 
@@ -368,6 +375,7 @@ def _convert_row(key, row, named, fhmoe_table, mode, rows, skipped):
         out = dict(zip(tuned_plans.KEY_COLUMNS, tuned_plans.key_values(problem)))
         out.update(path=name, e2e_us=_text(row.get("us")), mode=mode)
         out.update({c: _text(row.get(c)) for c in INFO_COLUMNS})
+        out[tuned_plans.TAG] = row_tag(row.get("_tag"))
         if failed:
             out.update(structure="", candidates="")
             out[tuned_plans.CELLS] = tuned_plans.encode_cells(row_cells(row))
@@ -387,12 +395,13 @@ def _convert_row(key, row, named, fhmoe_table, mode, rows, skipped):
     return problem, local
 
 
-def merged_tables(files, tag=None) -> dict:
+def merged_tables(files, tag=None, by_tag=False) -> dict:
     """`{file: (primary, {})}` of the legacy tuned CSVs `files` merged as the default
     table is (`update_config_files`: the cells as text, a lacking `gfx` column from
     `cu_num`, any other column a file lacks "0" in it; `tuned.read_table` reads the
     merge back, with `tag` if given), each `file` with its primary rows of the merge,
-    as `convert_table` takes a table.
+    as `convert_table` takes a table. `by_tag`: the files are read one tag at a time
+    (the swiglu_limit table), so a key may have a row of each tag.
     Raises for a key in two rows: where the merge raises (also with the same `_tag`),
     and where `read_table` would keep the first of two rows, which in the legacy merge
     depends on the order the directory lists the files; and for `comm_fused_configs`
@@ -429,12 +438,13 @@ def merged_tables(files, tag=None) -> dict:
     keys = merged[index].apply(as_numbers)
     tags = merged.get("_tag", pd.Series("", index=merged.index))
     same_tag = keys.assign(_tag=tags).duplicated(keep=False)
-    read = keys[tags != tuned.FLYDSL_FALLBACK_TAG]
+    fallback = tags.str.endswith(tuned.FLYDSL_FALLBACK_TAG)
+    read = keys.assign(_tag=tags) if by_tag else keys[~fallback]
     first_kept = read.duplicated(keep=False)
     twice = merged[same_tag | first_kept.reindex(merged.index, fill_value=False)]
     if len(twice):
         raise ValueError(f"keys in two rows:\n{twice.to_string(index=False)}")
-    dropped = merged[tags == tuned.FLYDSL_FALLBACK_TAG]
+    dropped = merged[fallback]
     for _, row in dropped.iterrows():
         if tuned_table.has_comm_configs(dict(row)):
             raise ValueError(

@@ -76,8 +76,9 @@ def _gfx942_blockscale_ck_cfg(cfg, model_dim, inter_dim, activation, doweight_st
 
 def _tuned_for_its_activation(p) -> bool:
     """Whether the call's tuned row is keyed on the call's activation, at the token tier
-    it was found at, rather than found through the activation-agnostic table."""
-    return tuned_table.lookup(p).exact
+    it was found at, rather than found through the activation-agnostic table (of the
+    table the row comes from: `tuned_table.row_found`)."""
+    return tuned_table.row_found(p).exact
 
 
 # The quant type names of `run_flydsl_moe_gfx942`'s FP8 configs.
@@ -141,10 +142,14 @@ def gfx942_blockscale(p, row, logs):
         )
         logs.append((logging.INFO, line))
         return None, None
-    from aiter.ops.flydsl.fused_moe_gfx942 import BLOCK_SCALE_SORTED_CONFIG, row_config
+    from aiter.ops.flydsl.fused_moe_gfx942 import (
+        BLOCK_SCALE_SORTED_CONFIG,
+        config_runs,
+        row_config,
+    )
 
     config = row_config(row["kernelName1"])
-    found = tuned_table.lookup(p)
+    found = tuned_table.row_found(p)
     replaced, replaced_tier = found.replaced
     if (
         replaced is not None
@@ -166,6 +171,16 @@ def gfx942_blockscale(p, row, logs):
         and pair is not None
         and config.BLOCK_M > pair["block_m"] == 16
         and p.shape.model_dim % 512 == 0
+        # The 16-row pipeline has its own shape limits (inter_dim % 256, ...).
+        and config_runs(
+            BLOCK_SCALE_SORTED_CONFIG,
+            p.shape.m,
+            p.shape.model_dim,
+            p.shape.inter_dim,
+            p.shape.experts,
+            p.shape.topk,
+            QuantType.per_1x128,
+        )
     ):
         # The live row count is a device value: with few rows a 32/64-row tile pads
         # every expert more than the pair's 16-row one, and the 16-row pipeline does not.
@@ -296,6 +311,13 @@ class WholeGraph(Segment):
         metadata = run.metadata
         if metadata.full_impl is None:
             raise NotImplementedError(f"{self.name}: no whole-graph implementation")
+        if run.token_num == 0:
+            # The lookup rounds 0 tokens up to the 1-token row, whose kernels plan for
+            # at least one token: legacy returns the empty output instead.
+            run.values["out"] = torch.empty(
+                (0, c.model_dim), dtype=run.dtype, device=run.device
+            )
+            return
         request = FusedMoeRequest(
             hidden_states=c["hidden_states"],
             w1=c["w1"],

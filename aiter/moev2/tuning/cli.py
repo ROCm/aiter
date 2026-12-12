@@ -52,7 +52,7 @@ from . import task as tuning_task
 from .candidates import Filters
 from .group import Group
 from .pool import Pool
-from .search import Settings, tune
+from .search import UNCONFIRMED_NOTE, Settings, tune
 
 LOG_COLUMNS = tuned_plans.KEY_COLUMNS + (
     "path",
@@ -446,7 +446,10 @@ def _summary(outcomes) -> str:
     elif comm_search.ORDINARY_NOTE in win.notes:
         runner = " (ordinary)"
     structure = tuned_plans.STRUCTURE_SEPARATOR.join(win.structure)
-    return f"{structure}{runner} {win.e2e.median_us:.1f} us"
+    unsure = (
+        f" ({UNCONFIRMED_NOTE}: see above)" if UNCONFIRMED_NOTE in win.notes else ""
+    )
+    return f"{structure}{runner} {win.e2e.median_us:.1f} us{unsure}"
 
 
 def _main_comm(args, arch, cu_num, filters, devices, log):

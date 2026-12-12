@@ -41,6 +41,9 @@ COLUMNS = KEY_COLUMNS + ("path", "structure", "candidates", "e2e_us", "mode")
 # A converted legacy row's times (`convert`), read by nothing.
 INFO_COLUMNS = ("us1", "us2", "us")
 CELLS = "cells"
+# A converted legacy row's `_tag` (`tune_result.row_tag`: "" for none), which the
+# AITER_SELECT=power overlay compares.
+TAG = "tag"
 STRUCTURE_SEPARATOR = " | "
 LEGACY_MODE = "legacy"
 REPLACED_MODE = "legacy_replaced"
@@ -95,7 +98,7 @@ def read_rows(text, name) -> list:
     """The rows (dicts) of plan file `name` with content `text`, its key columns
     filled ("" where blank or absent). Raises for columns a plan file does not have."""
     reader = csv.DictReader(io.StringIO(text, newline=""))
-    known = COLUMNS + INFO_COLUMNS + (CELLS,)
+    known = COLUMNS + INFO_COLUMNS + (CELLS, TAG)
     other = [c for c in reader.fieldnames or () if c not in known]
     if other:
         raise ValueError(

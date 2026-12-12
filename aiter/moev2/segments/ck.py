@@ -356,7 +356,7 @@ def ck_param_space(segment, p, stage):
         and stage == 1
         and names[:2] == ("f8", "f8")
         and p.activation.kind in ("silu", "gelu")
-        and p.activation.swiglu_limit is None
+        and normalize_swiglu_limit(p.activation.swiglu_limit) is None
     ):
         return plain
     # Some candidates fail and the tuner drops them: the launcher rejects some

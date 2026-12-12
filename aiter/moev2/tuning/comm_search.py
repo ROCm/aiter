@@ -31,7 +31,9 @@ runner. The passing runs within max(`tie_rel` of the fastest, `tie_abs_us`) of t
 fastest (at most `max_rivals`, the current call first, and at most
 `collective.MAX_RUNNER_SETS` runner configs) are timed again in turn
 (`collective.CommRivals`) and rank by that; among those still within the margin, the
-ordinary call, then lower CoV, goes first: a runner must beat it beyond the noise.
+ordinary call, then lower CoV, goes first: a runner must beat it beyond the noise. When
+that fails for all of them, they rank so by their level-2 times, with a warning
+(`search.unconfirmed`).
 
 The current call is the ordinary one, unless a seed is this GPU model's winner at M
 (the fastest such seed, as the runtime takes the fastest of duplicate rows) and the
@@ -66,6 +68,8 @@ from .search import (
     current,
     keep,
     level1,
+    retime_failed,
+    unconfirmed,
 )
 
 RUNNER = "comm_fused.stage2_rs"  # the runner's entry in a row's candidates
@@ -377,19 +381,11 @@ def tune(
             )
             (results,) = evaluate_group([rivals])
             rest = [r for r in runs if all(r is not t for t in tied)]
-            whole = None
-            if not isinstance(results, list):
-                whole = results.reason
-            elif len(results) != len(tied):
-                whole = f"{len(results)} results for {len(tied)} plans"
-            elif not any(r.ok for r in results):
-                whole = results[0].reason
+            whole = retime_failed(results, len(tied))
             if whole is not None:
-                log(f"timing the near-tie again failed: {whole}")
+                note = unconfirmed(len(tied), whole, log)
                 for r in tied:
-                    notes[r.group(names_of(r.index))].append(
-                        f"timing again in turn failed: {whole}"
-                    )
+                    notes[r.group(names_of(r.index))].append(note)
                 kept = list(tied)
             else:
                 kept = []

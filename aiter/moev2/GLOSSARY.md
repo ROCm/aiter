@@ -64,6 +64,14 @@ the moev2 docstrings and comments still exists.
   plan files under `aiter/configs/moev2/`; the user's `AITER_MOEV2_TUNED_TABLE`, which
   replaces, overrides or extends them. `convert.convert_table`,
   `convert.shipped_sources`, `envs.TUNED_TABLE_MODES`
+- **power copy**: legacy's power tables (`aiter/configs/power_configs/`) converted for
+  this machine, which v2 lays over the shipped tables under AITER_SELECT=power: a power
+  row replaces the shipped rows of its shape and `_tag`. `power.convert`,
+  `tuned_table._overlay`
+- **clamped SiLU**, **swiglu_limit table**: a SiLU call of a per-tensor, per-token or
+  1x128 quant type with a positive finite `swiglu_limit`; the tuned rows of such calls,
+  one table per limit, which it reads before the main table. `ranking.clamps_silu`,
+  `tuned_table.limit_lookup`
 - **plan mismatch**, **boundary flags**: a plan whose segments disagree once their
   kernels are chosen; the metadata flags its boundaries set.
   `resolver.plan_mismatch`, `resolver.boundary_flags`, `base.Segment.reads_with`

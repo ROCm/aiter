@@ -142,7 +142,7 @@ def _outcome(problem, segments):
 def _plan_file(tmp_path, rows):
     path = tmp_path / "converted.csv"
     with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, tuned_plans.COLUMNS + convert.INFO_COLUMNS)
+        writer = csv.DictWriter(f, convert.CONVERTED_COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
     return path
@@ -414,7 +414,12 @@ def test_the_committed_converted_tables_are_the_shipped_ones():
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, proc.stdout[-6000:] + proc.stderr[-3000:]
+    assert proc.returncode == 0, (
+        "the converted tuned tables under aiter/configs/moev2/ are out of date with "
+        "the legacy tables; the output below says what to run:\n"
+        + proc.stdout[-6000:]
+        + proc.stderr[-3000:]
+    )
 
 
 def test_merged_tables_read_the_files_as_their_merge(tmp_path):
