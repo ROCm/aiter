@@ -4242,12 +4242,12 @@ def test_mha_v4_causal_compile_parity(head_dim, recipe):
 @parametrize(
     ("batch", "query_length", "heads", "key_length", "splits"),
     [
-        param(1, 8192, 1, 8192, 8, id="32_work_groups"),
+        param(1, 8192, 1, 8192, 6, id="32_work_groups"),
         param(1, 1024, 5, 8192, 8, id="20_work_groups_of_a_kv_cache"),
         param(1, 4096, 5, 4096, 3, id="80_work_groups"),
         param(1, 2048, 16, 2048, 1, id="128_work_groups_of_short_keys"),
         param(1, 4096, 8, 4096, 2, id="128_work_groups"),
-        param(1, 8192, 5, 8192, 2, id="160_work_groups_of_long_keys"),
+        param(1, 8192, 5, 8192, 3, id="160_work_groups_of_long_keys"),
         param(2, 4096, 5, 4096, 1, id="160_work_groups"),
         param(1, 4096, 16, 4096, 1, id="one_wave"),
         param(1, 32768, 5, 32768, 1, id="past_one_wave"),
@@ -4268,7 +4268,7 @@ def test_mha_v4_causal_kv_splits_auto_follows_the_grid(
     ("batch", "query_length", "heads", "key_length", "mxfp4", "mxfp8"),
     [
         param(2, 4096, 5, 4096, 1, 2, id="160_work_groups"),
-        param(1, 2048, 16, 2048, 1, 2, id="128_work_groups_of_short_keys"),
+        param(1, 4096, 8, 4096, 2, 3, id="128_work_groups"),
         param(1, 8192, 8, 8192, 1, 2, id="one_wave_of_long_keys"),
         param(1, 4096, 6, 4096, 2, 3, id="96_work_groups"),
         param(1, 4096, 16, 4096, 1, 1, id="one_wave"),
@@ -4286,6 +4286,75 @@ def test_mha_v4_causal_kv_splits_auto_slices_mxfp8_sooner(
             for q_format in (AttentionFormat.MXFP4, AttentionFormat.FP8_E4M3)
         ]
     assert picked == [mxfp4, mxfp8], picked
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
+@parametrize(
+    ("batch", "query_length", "heads", "key_length", "block", "head_dim", "splits"),
+    [
+        # One video frame of queries over the frames so far: every work-group walks about
+        # every key, so a count whose grid passes the CUs waits a whole walk more.
+        param(1, 3600, 5, 75600, 1, 128, 3, id="75_work_groups_of_a_kv_cache"),
+        param(1, 3600, 10, 36000, 1, 128, 3, id="150_work_groups_of_a_kv_cache"),
+        param(1, 3600, 20, 75600, 1, 128, 4, id="300_work_groups_of_a_kv_cache"),
+        param(1, 3600, 10, 75600, 1, 256, 5, id="150_work_groups_of_a_kv_cache_hd256"),
+        param(1, 4096, 10, 16384, 1, 128, 3, id="a_quarter_of_the_keys"),
+        # A causal block holding the queries makes their walks equal too.
+        param(1, 1560, 20, 15600, 1560, 128, 3, id="one_frame_per_block_of_a_kv_cache"),
+        param(1, 7200, 5, 36000, 3600, 128, 3, id="two_frames_per_block_of_a_kv_cache"),
+        param(1, 36000, 10, 36000, 3600, 128, 1, id="one_frame_per_block"),
+    ],
+)
+def test_mha_v4_causal_kv_splits_auto_counts_whole_rounds(
+    batch, query_length, heads, key_length, block, head_dim, splits
+):
+    """The counts measured best, or within 1% of it, on a 256-CU GPU; the walk-and-merge
+    rule of query length = key length was 13-32% above them on all but the first and last.
+    """
+    with _patched_cu_count(256):
+        picked = mha_v4_kv_splits(
+            batch,
+            query_length,
+            heads,
+            key_length,
+            q_format=AttentionFormat.MXFP4,
+            causal=True,
+            causal_block=block,
+            head_dim=head_dim,
+        )
+    assert picked == splits, picked
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
+@parametrize(
+    ("batch", "query_length", "heads", "key_length", "mxfp4", "eight_bit"),
+    [
+        param(1, 8192, 1, 8192, 6, 7, id="32_work_groups"),
+        param(1, 2048, 5, 2048, 3, 3, id="40_work_groups"),
+        param(1, 4096, 8, 4096, 1, 2, id="128_work_groups"),
+        param(1, 2048, 16, 2048, 1, 1, id="128_work_groups_of_short_keys"),
+        param(1, 8192, 5, 8192, 2, 3, id="160_work_groups_of_long_keys"),
+        param(1, 8192, 8, 8192, 1, 2, id="one_wave_of_long_keys"),
+        param(1, 4096, 16, 4096, 1, 1, id="one_wave"),
+    ],
+)
+def test_mha_v4_causal_kv_splits_auto_at_head_dim_128(
+    batch, query_length, heads, key_length, mxfp4, eight_bit
+):
+    """hd128 keys are faster than hd256's, so a merge pays for itself later; an INT8 Q walks
+    its keys as slowly as an FP8 Q. Measured best, or within a few percent of it, on a 256-CU
+    GPU."""
+    shape = (batch, query_length, heads, key_length)
+    with _patched_cu_count(256):
+        picked = [
+            mha_v4_kv_splits(*shape, q_format=q_format, causal=True, head_dim=128)
+            for q_format in (
+                AttentionFormat.MXFP4,
+                AttentionFormat.FP8_E4M3,
+                AttentionFormat.INT8,
+            )
+        ]
+    assert picked == [mxfp4, eight_bit, eight_bit], picked
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")

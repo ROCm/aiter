@@ -387,22 +387,24 @@ _MHA_V4_MERGE_SCALE_BATCHED = 2.0
 _MHA_V4_MAX_AUTO_KV_SPLITS = 16
 # kv_splits="auto" under a causal mask, whose slices are cut inside the kernel: the fewest keys
 # of the longest walk a slice keeps, the most slices (no measured shape gained past 8), and a cost
-# model in keys of that walk, fit on MI355X and MI350X (graph replay, hd256 MXFP4/6/8, 14 shapes
-# of 20 to 256 work-groups). Its picks are 1.8% above the best measured count on average, 14% at
-# most, and never above the unsplit launch; on 9 further shapes of 8 to 288 work-groups, 2.9%
-# and 11%. A loaded GPU walks a key slower, so the work shared by the CUs counts this many times;
-# a round of work-groups past the first costs these keys before it walks any; and the merge
-# costs a launch plus every output row of every slice.
+# model in keys of an hd128 MXFP4 walk (_causal_kv_splits), fit on MI355X (graph replay, hd128
+# MXFP4/6/8, FP8 and INT8/FP8, 129 shapes and causal blocks of 8 to 1024 work-groups). The work
+# shared by the CUs counts this many times, since a loaded GPU walks a key slower; so does a
+# round of equal walks past the CUs, which waits for a whole walk; a round of work-groups past
+# the first also costs these keys before it walks any; and the merge costs a launch plus every
+# output row of every slice.
 _MHA_V4_MIN_CAUSAL_SLICE_TOKENS = 256
 _MHA_V4_MAX_CAUSAL_KV_SPLITS = 8
-_MHA_V4_CAUSAL_LOAD = 1.5
-_MHA_V4_CAUSAL_ROUND_KEYS = 500
-_MHA_V4_CAUSAL_MERGE_KEYS = 375
-_MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW = 0.015
-# The MXFP8 row (FP8 Q) walks a key 1.5 times slower than the MXFP4 row, so its rounds and merge
-# are worth that many fewer of its keys: at 128 to 256 work-groups two slices take 6-14% less
-# time than one for MXFP8 and none for MXFP4.
-_MHA_V4_CAUSAL_FP8_KEY_TIME = 1.5
+_MHA_V4_CAUSAL_LOAD = 1.15
+_MHA_V4_CAUSAL_ROUND_LOAD = 1.1
+_MHA_V4_CAUSAL_ROUND_KEYS = 250
+_MHA_V4_CAUSAL_MERGE_KEYS = 125
+_MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW = 0.03
+# An 8-bit Q (FP8, INT8) walks a key 1.4-1.6 times slower than MXFP4's, and an hd256 key is
+# slower again, so the same rounds and merge are worth that many fewer of their keys.
+_MHA_V4_CAUSAL_8BIT_Q_KEY_TIME = 1.5
+_MHA_V4_CAUSAL_8BIT_Q_FORMATS = (AttentionFormat.INT8, *_FP8_FORMATS)
+_MHA_V4_CAUSAL_HD256_KEY_TIME = 1.25
 
 
 def native_fp8_format() -> AttentionFormat:
@@ -2075,6 +2077,8 @@ def mha_v4_packed(
                 q.device,
                 q_format=q_format,
                 causal=True,
+                causal_block=causal_block,
+                head_dim=logical_head_dim,
             )
         elif kv_splits > max(k.shape[1] // kv_tile, 1):
             raise ValueError(
@@ -2466,6 +2470,63 @@ _KV_SPLIT_RECIPES = frozenset(
 )
 
 
+@functools.lru_cache(maxsize=1024)
+def _causal_kv_splits(
+    batch: int,
+    query_length: int,
+    query_heads: int,
+    key_length: int,
+    causal_block: int,
+    cus: int,
+    key_time: float,
+) -> int:
+    """The slice count with the least modelled time for a causal BSHD launch on `cus` CUs.
+
+    The launch runs one work-group per (batch, head, 256-row query tile, slice), and a tile's
+    slices each walk an n-th of the keys its last row sees. Its time is at least the longest
+    walk, the walks shared by the CUs, and, when more than k rounds of work-groups wait for the
+    CUs, k + 1 walks of the first work-group of the last round. Cached: it sorts the tiles.
+    """
+    first_key = key_length - query_length
+    ends = sorted(
+        (
+            max(min((row // causal_block + 1) * causal_block, key_length), 0)
+            for row in (
+                min(tile + _MHA_V4_Q_TILE, query_length) - 1 + first_key
+                for tile in range(0, query_length, _MHA_V4_Q_TILE)
+            )
+        ),
+        reverse=True,
+    )
+    if not ends:
+        return 1
+    heads = batch * query_heads
+    shared = _MHA_V4_CAUSAL_LOAD * heads * sum(ends) / cus
+    rows = heads * query_length
+    most = min(
+        _MHA_V4_MAX_CAUSAL_KV_SPLITS, key_length // _MHA_V4_MIN_CAUSAL_SLICE_TOKENS
+    )
+    best, best_cost = 1, 0.0
+    for n in range(1, max(most, 1) + 1):
+        per_tile = heads * n
+        rounds = -(-len(ends) * per_tile // cus)
+        cost = max(ends[0] / n, shared)
+        for k in range(1, rounds):
+            cost = max(
+                cost,
+                _MHA_V4_CAUSAL_ROUND_LOAD * (k + 1) * ends[k * cus // per_tile] / n,
+            )
+        if n > 1:
+            cost += (
+                _MHA_V4_CAUSAL_ROUND_KEYS * (rounds - 1)
+                + _MHA_V4_CAUSAL_MERGE_KEYS
+                + _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW * rows * n
+            ) / key_time
+        if n == 1 or cost < best_cost:
+            best, best_cost = n, cost
+    return best
+
+
 def mha_v4_kv_splits(
     batch: int,
     query_length: int,
@@ -2476,6 +2537,8 @@ def mha_v4_kv_splits(
     ragged: bool = False,
     q_format: AttentionFormat = AttentionFormat.BF16,
     causal: bool = False,
+    causal_block: int = 1,
+    head_dim: int = MHA_V4_HD256,
 ) -> int:
     """The KV split count mha_v4(kv_splits="auto") uses for these shapes on `device`.
 
@@ -2497,45 +2560,27 @@ def mha_v4_kv_splits(
     rows walk a key faster, and past batch 1, where each split also copies the queries. The
     same divisor and ragged rules decide which n are candidates.
 
-    `causal` answers for a causal BSHD launch, whose row slices each work-group's key walk
-    itself: a count has nothing to divide and costs no copy, `ragged` is not read, and
-    `q_format` only tells the MXFP8 row (FP8 Q), whose slower keys make the same rounds and
-    merge cheaper next to its walk. A grid that fits the CUs takes as long as its heaviest
-    work-group, the one that walks every key, and n slices cut that walk n times, down to the
-    time the CUs need for all the work together. Slices past the CU count wait for a later
-    round. The count with the least walk plus rounds plus merge wins, so a grid that already
-    loads the GPU stays whole.
+    `causal` answers for a causal BSHD launch of `causal_block` at `head_dim` (both read only
+    here), whose row slices each work-group's key walk itself: a count has nothing to divide and
+    costs no copy, `ragged` is not read, and `q_format` only tells an 8-bit Q, whose slower keys
+    (as hd256's) make the same rounds and merge cheaper next to its walk. A grid that fits the
+    CUs takes as long as its heaviest work-group, and n slices cut that walk n times, down to
+    the time the CUs need for all the work together. Slices past the CU count wait for a later
+    round: a whole walk more when the walks are equal, as when a few queries see a long key
+    cache or one causal block holds them all. The count with the least walk plus rounds plus
+    merge wins (_causal_kv_splits), so a grid that already loads the GPU stays whole.
     """
     work_groups = max(batch * query_heads * -(-query_length // _MHA_V4_Q_TILE), 1)
     cus = torch.cuda.get_device_properties(device).multi_processor_count
     if causal:
-        rows = batch * query_length * query_heads
-        most = min(
-            _MHA_V4_MAX_CAUSAL_KV_SPLITS,
-            key_length // _MHA_V4_MIN_CAUSAL_SLICE_TOKENS,
+        key_time = 1.0
+        if q_format in _MHA_V4_CAUSAL_8BIT_Q_FORMATS:
+            key_time *= _MHA_V4_CAUSAL_8BIT_Q_KEY_TIME
+        if head_dim == MHA_V4_HD256:
+            key_time *= _MHA_V4_CAUSAL_HD256_KEY_TIME
+        return _causal_kv_splits(
+            batch, query_length, query_heads, key_length, causal_block, cus, key_time
         )
-        # A query tile walks key_length - query_length / 2 keys on average.
-        shared = (
-            _MHA_V4_CAUSAL_LOAD
-            * work_groups
-            * (key_length - min(query_length, key_length) / 2)
-            / cus
-        )
-        key_time = _MHA_V4_CAUSAL_FP8_KEY_TIME if q_format in _FP8_FORMATS else 1.0
-        best, best_cost = 1, max(float(key_length), shared)
-        for n in range(2, most + 1):
-            cost = (
-                max(key_length / n, shared)
-                + (
-                    _MHA_V4_CAUSAL_ROUND_KEYS * (-(-work_groups * n // cus) - 1)
-                    + _MHA_V4_CAUSAL_MERGE_KEYS
-                    + _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW * rows * n
-                )
-                / key_time
-            )
-            if cost < best_cost:
-                best, best_cost = n, cost
-        return best
     if 2 * work_groups > cus:
         most = min(
             _MHA_V4_MAX_AUTO_KV_SPLITS, key_length // _MHA_V4_MIN_KV_SPLIT_TOKENS
