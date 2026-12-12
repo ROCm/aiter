@@ -347,6 +347,13 @@ class QuickAllReduce:
         world_size = dist.get_world_size(group=self.group)
         qr_exchange_handles(self._ptr, world_size, self.group)
 
+    @property
+    def uses_fly_ar(self) -> bool:
+        """Whether the FlyDSL plain all-reduce was built. If so,
+        :meth:`quick_all_reduce` runs it for the payloads its policy picks and
+        the HIP kernel for the rest; if not, only the HIP kernel serves."""
+        return self._fly_ar is not None
+
     def _should_fly(self, inp: torch.Tensor) -> bool:
         """Whether the FlyDSL backend can and should serve *inp*. Never raises."""
         return self._fly_ar is not None and self._fly_ar.should_fly_ar(inp)

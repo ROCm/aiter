@@ -172,7 +172,7 @@ def _build(owner: str, group, rank: int):
     qr._fly_rms = None
     qr.qr_quant_level = QuickReduceRegime[os.environ["AITER_QUICK_REDUCE_QUANTIZATION"]]
     qr._init_fly_backend()
-    return qr._fly_ar is not None
+    return qr.uses_fly_ar
 
 
 def _rank(rank: int, port: int, owner: str, env: dict, patches: dict) -> dict:
