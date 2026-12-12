@@ -1,6 +1,5 @@
 import functools
 import math
-import sys
 
 import torch
 import triton
@@ -182,7 +181,7 @@ def run_benchmark(args, defaults):
         run_shape_benchmark(args)
 
 
-def parse_args():
+def parse_args(args: list[str] | None = None):
     parser = get_parser("Batched BF16 GEMM")
     parser = add_argparse_ff(parser)
     parser.add_argument(
@@ -191,20 +190,20 @@ def parse_args():
         required=False,
         help="Batch size to be used when using --model flag.",
     )
-    return get_ff_args(parser)
+    return get_ff_args(parser, args=args)
 
 
-def main():
-    args, defaults = parse_args()
+def main(args: list[str] | None = None) -> None:
+    parsed_args, defaults = parse_args(args=args)
 
-    if args.print_vgpr:
+    if parsed_args.print_vgpr:
         print("Retrieving VGPR usage for Triton kernels...")
-        fun = lambda: run_benchmark(args, defaults)
+        fun = lambda: run_benchmark(parsed_args, defaults)
         print_vgpr(fun, get_caller_name_no_ext())
-        return 0
+        return
 
-    run_benchmark(args, defaults)
+    run_benchmark(parsed_args, defaults)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

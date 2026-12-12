@@ -88,7 +88,7 @@ def read_bytes(num_tokens):
     return num_tokens * (_NOPE + (_QK - _NOPE) * 2 + 8 + _QK * 2)
 
 
-def main():
+def main(args: list[str] | None = None):
     p = get_parser(kernel_name="DSv4 paged K-cache writer and reader")
     p.add_argument("--reqs", type=int, default=8, help="requests per launch")
     p.add_argument(
@@ -114,7 +114,7 @@ def main():
         help="Unused: RotatingBufferBench.bench's replay count is a fixed "
         "constant, not an adaptive rep target. Kept for CLI compatibility.",
     )
-    a = p.parse_args()
+    a = p.parse_args(args=args)
 
     if not torch.cuda.is_available():
         sys.exit("needs a GPU")

@@ -44,7 +44,21 @@ vLLM runs the CSA compressor and the indexer compressor as one GEMM
 (N = 2048 + 512). The HCA compressor has N = 1024. vLLM writes FP32 output,
 but the bench writes BF16.
 
-### Batched GEMM kernels (`batched_gemm_a8w8`, `batched_gemm_afp4wfp4`, `batched_gemm_a16wfp4`)
+`gemm_afp8wfp8` uses the same fields. It runs FP8 activations with 1x32 scales
+and FP8 weights with 32x32 scales (DeepSeek-V4.1). It outputs BF16. It needs
+the TN layout and a K that is a multiple of 32 after the TP split. DeepSeek-V4
+Flash and Pro have 128x128 weight scales, so they use `gemm_a8w8_blockscale`.
+
+The DeepSeek-V4.1-Flash entry also has the Engram `wkv` GEMM
+(N = 25600, K = 6144) and the DSpark draft shapes: `main_proj` (N = 5120,
+K = 15360), the draft router (N = 128), the Markov head (N = 129280, K = 256),
+the 128-expert top-3 draft MoE and the draft sparse MQA block (`extra_len` 5).
+It has no shapes for the Engram embed and gate (no kernel), the DSpark
+confidence head (N = 1) and the vision encoder. The MTP projections
+(`mtp_e_proj` and `mtp_h_proj` of DeepSeek-V4-Flash and -Pro, `mtp.fc` of
+Qwen3.5) are ordinary GEMM shapes in their model entries.
+
+### Batched GEMM kernels (`batched_gemm_a8w8`, `batched_gemm_afp4wfp4`, `batched_gemm_a16wfp4`, `batched_gemm_bf16`)
 
 | Field     | Type   | Description |
 |----------|--------|-------------|
@@ -53,10 +67,10 @@ but the bench writes BF16.
 | `K`      | int    | Dimension K. |
 | `TP_dim` | string \| null | `"B"`, `"N"`, `"K"`, or `"null"`. |
 
-`wo_a` (the DeepSeek-V4 grouped output projection) uses `batched_gemm_a8w8`
-as a stand-in. vLLM, SGLang and ATOM run it as `batched_gemm_bf16` or an FP8
-mxscale batched GEMM. `KERNEL_DICT` has neither. Move the shapes to
-`batched_gemm_bf16` when it exists.
+The DeepSeek-V4 `wo_a` projection and the Kimi-K3 MLA absorb GEMMs use
+`batched_gemm_bf16`. vLLM, SGLang and ATOM run `wo_a` in BF16, or as an FP8
+mxscale batched GEMM that `KERNEL_DICT` does not have. The reference runs the
+Kimi-K3 absorb GEMMs in BF16.
 
 ### MoE GEMM kernels (e.g. `moe_op_gemm_a8w8`, `moe_op_gemm_a8w8_blockscale`, `moe_op_gemm_a8w4`, `moe_op_gemm_a4w4`)
 
@@ -66,6 +80,12 @@ mxscale batched GEMM. `KERNEL_DICT` has neither. Move the shapes to
 | `Dim1`  | int | First dimension (i.e. hidden_size). |
 | `Dim2`  | int | Second dimension (i.e. moe_intermediate_size*2). |
 | `TopK`  | int | Number of experts per token (top-k). |
+| `swiglu_limit` | float | Optional. `moe_op_gemm_a4w4` and `moe_op_gemm_a8w4` only. Limit L of the DeepSeek-V4 SwiGLU in the first GEMM: `silu(clamp(gate, max=L)) * clamp(up, -L, L)`, with no residual. DeepSeek-V4 uses 10.0. Without it, the bench defaults apply. |
+| `act_dtype` | string | Optional. `moe_op_gemm_a8w4` only. Activation format: `"fp8"` (static per-tensor scale, default) or `"mx8"` (MXFP8, one E8M0 scale for each 32 values). DeepSeek-V4 uses `"mx8"`. |
+
+The clamp limit has almost no effect on the run time. `act_dtype` changes the
+kernel path. `moe_op_gemm_a4w4` has no `act_dtype`: its activations are always
+MXFP4.
 
 The tool skips a `moe_op_gemm_a4w4` or `moe_op_gemm_a8w4` shape that needs
 more device memory than the GPU has. Use a larger `--TP` for such shapes.
@@ -90,6 +110,28 @@ run by `--model` or `--kernel`. Use one `--output_file` for each part.
 |-------|------|-------------|
 | `N`   | int  | Normalization dimension. |
 
+### Fused RMSNorm and MXFP4 quant (`fused_rms_mxfp4_quant`)
+
+| Field | Type | Description              |
+|-------|------|--------------------------|
+| `N`   | int  | Normalization dimension. |
+
+It reads the same shape as `rmsnorm`. It runs RMSNorm with a residual add, and
+ends with an MXFP4 quant.
+
+### Gated RMSNorm (`fused_rms_gated_mxfp4_quant`)
+
+| Field        | Type   | Description                                                                     |
+|--------------|--------|---------------------------------------------------------------------------------|
+| `num_heads`  | int    | Total number of heads. The tool divides this value by TP.                       |
+| `head_dim`   | int    | Width of one head. It is the group size of the norm.                            |
+| `activation` | string | Optional. Gate activation: `"sigmoid"` or `"silu"`. The default is `"sigmoid"`. |
+
+The row width is `num_heads` x `head_dim`. The tool runs the fused provider
+only. This op ends with an MXFP4 quant that the Kimi-K3 `o_norm` and the
+Qwen3.5 gated norm do not have. It is the nearest match, not an exact one. The
+bench has no FLOPs, so the tool skips the `throughput` metric.
+
 ### RoPE (`rope`)
 
 | Field         | Type   | Description                                                                                  |
@@ -100,6 +142,13 @@ run by `--model` or `--kernel`. Use one `--output_file` for each part.
 | `two_inputs`  | string | `"true"` or `"false"`.                                                                       |
 | `positions`   | string | `"true"` or `"false"`.                                                                       |
 | `rotate_style`| string | `"neox"` or `"gptj"`.                                                                        |
+| `inverse`     | bool   | Optional. Benchmark the inverse rotation of one tensor (the DeepSeek-V4 attention output). |
+
+With `"inverse": true` the shape needs only `num_heads`, `head_dim` and
+`rotate_style`. It runs the backward RoPE kernel, which is the inverse
+rotation, on one sbhd tensor with positions. The tool divides `num_heads` by TP.
+It ignores `num_kv_heads`, `two_inputs` and `positions`. The result row has an
+`inverse` column.
 
 ### MHA — Multi-Head Attention (`mha`)
 
@@ -163,7 +212,12 @@ Set the optional boolean `output_gate` field to benchmark the Qwen3.5
 | `page`           | int  | Optional. Page size of the main cache. The default is 64.                          |
 | `extra_page`     | int  | Optional. Page size of the compressed cache. The default is 64.                    |
 
-The tool runs `sparse_mqa` on gfx1250 only. Other architectures are skipped.
+The tool runs `sparse_mqa` on gfx1250 and gfx950, and skips other
+architectures. gfx1250 uses the `v4_a8w8` provider (fp8 Q, 640 B KV record).
+gfx950 uses the `v4_a16w8` provider (bf16 Q, 584 B KV record). The providers
+move different bytes, so do not compare the bandwidth of a gfx950 row with a
+gfx1250 row. The kernel tests do not cover a compressed cache of page size 2
+(HCA) on gfx950. Check these rows.
 
 The sparse MQA benchmark uses `batch_size` as decode token concurrency.
 A shape without `compress_ratio` has fixed key counts, so the tool runs
@@ -183,6 +237,29 @@ and read all compressed keys. DeepSeek-V4.1 layers use `compress_ratio` 2 or
 1 with top-k 512. V4.1 stores compressed keys as FP4, but the bench reads
 FP8 keys. Treat the V4.1 results as a stand-in.
 
+### Sparse MQA prefill (`sparse_mqa_prefill`)
+
+| Field            | Type | Description                                                              |
+|------------------|------|--------------------------------------------------------------------------|
+| `hq`             | int  | Total number of query heads. The tool divides this value by TP.          |
+| `hkv`            | int  | Number of key/value heads. It must be 1.                                 |
+| `dqk`            | int  | Query/key head dimension. It must be 512.                                |
+| `dv`             | int  | Value head dimension. It must be equal to `dqk`.                         |
+| `kv_len`         | int  | Number of keys in the sliding window.                                    |
+| `extra_len`      | int  | Optional. Cap on the compressed keys of a query (the indexer top-k).     |
+| `compress_ratio` | int  | Optional. Context length divided by compressed keys.                     |
+
+This runs `pa_prefill_sparse` of `bench_sparse_attention_dsv4.py` on every
+architecture that has it. The tool runs `batch_size` x `seq_len` queries (M) in
+one launch. Each query selects at most `min(seq_len, kv_len)` window keys. With
+`compress_ratio`, it also selects at most `min(seq_len // compress_ratio,
+extra_len)` compressed keys. The bench draws a random key count for each query,
+from a quarter of this maximum to the maximum. The average is below the top-k,
+and the bench reports FLOPs and bytes for the drawn keys. The KV pool is BF16
+with M + M / `compress_ratio` rows. It stands in for the FP8 cache of the model.
+The tool supports the `time`, `throughput` and `bandwidth` metrics. Use a small
+`--batch_size` and `--seq_len`: the Q tensor has M x `hq` x 512 elements.
+
 ### Manifold-constrained hyper-connections (`mhc`)
 
 | Field | Type   | Description                                     |
@@ -193,6 +270,20 @@ FP8 keys. Treat the V4.1 results as a stand-in.
 
 MHC shapes are replicated and are not divided by TP. The benchmark supports
 the `time` and `bandwidth` metrics.
+
+`mhc_fused_post_pre` runs the fused delayed seam kernel: the post block of
+one layer and the pre block of the next layer, with the RMSNorm of the next
+layer.
+
+| Field  | Type   | Description                                                                                                               |
+|--------|--------|---------------------------------------------------------------------------------------------------------------------------|
+| `n`    | int    | Number of residual streams.                                                                                               |
+| `C`    | int    | Hidden size per residual stream.                                                                                          |
+| `mode` | string | Optional. `"post"` for a regular seam, or `"no_post"` for an Engram seam without the post block. The default is `"post"`. |
+
+The tool does not divide it by TP. It supports the `time` and `bandwidth`
+metrics. The kernel has tuned configs for gfx942, gfx950 and gfx1250. The
+configs are for C = 5120 (DeepSeek-V4.1).
 
 ### Kimi Delta Attention (`kda_attention_prefill`, `kda_attention_decode`)
 
@@ -258,6 +349,197 @@ also needs 1024 to 16384 tokens (`batch_size` x `seq_len`) and `batch_size`
 <= 64. The tool skips other combinations of `batch_size` and `seq_len`, and
 prints a `Skipping ... at batch_size=... seq_len=...` line for each. Decode
 needs `dv` = `dqk`.
+
+### Gated DeltaNet prefill block (`gated_delta_rule_prefill`)
+
+This runs the non-fused chunked prefill (`chunk_gated_delta_rule_opt_vk`,
+stages K1 to K6) of `bench_gated_delta_rule_block.py`. Unlike the fused prefill
+above, it takes the head counts from the shape, so it runs at every TP rank. It
+uses the Triton backend and the `time` metric only. It reports the wall time of
+the whole block for `batch_size` sequences of `seq_len` tokens.
+
+| Field   | Type | Description                                                     |
+|---------|------|-----------------------------------------------------------------|
+| `hk`    | int  | Total number of key heads. The tool divides this value by TP.   |
+| `dqk`   | int  | Query/key head dimension.                                       |
+| `dv`    | int  | Value head dimension. The default is `dqk`.                     |
+| `ratio` | int  | Optional. Number of value heads per key head. The default is 2. |
+
+### Short causal conv (`causal_conv1d_prefill`)
+
+| Field        | Type | Description                                                                                                                                         |
+|--------------|------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
+| `k_dim`      | int  | Total width of the key (and query) channels. The tool divides this value by TP.                                                                     |
+| `v_dim`      | int  | Total width of the value channels. The tool divides this value by TP.                                                                               |
+| `row_stride` | int  | Optional. Row stride of the input, if the input is a slice of a wider row. The tool divides this value by TP. The default is 2 x `k_dim` + `v_dim`. |
+
+This is the conv of Kimi KDA (kernel width 4) and of Qwen Gated DeltaNet. It
+runs on q, k and v together (2 x `k_dim` + `v_dim` channels). It runs
+`causal_conv1d_split_qkv_triton_tile_fn` for `batch_size` sequences of
+`seq_len` tokens. It times the path that vLLM runs and does not compare it
+with the 2D-tile path. It supports the `time` and `bandwidth` metrics.
+
+### SwiGLU with clamp (`fused_clamp_act_mul`)
+
+| Field          | Type   | Description                                                                                             |
+|----------------|--------|---------------------------------------------------------------------------------------------------------|
+| `N`            | int    | Intermediate size, the width of the output. The tool divides this value by TP.                          |
+| `swiglu_limit` | float  | Clamp limit of the gate and the up input. It is 10.0 for DeepSeek-V4.                                   |
+| `quant`        | string | Optional. Output quant: `"none"`, `"fp8"` (FP32 scales), or `"ue8m0"` (MXFP8). The default is `"none"`. |
+| `topk`         | int    | Optional. Experts per token, for a routed expert. The bench runs M x `topk` rows. The default is 1.     |
+
+The bench input has width 2 x `N`. `N` must be a multiple of 32 after the TP
+split. The tool does not use per-row weights. Use `"ue8m0"` for the MXFP8
+activations of a MoE with MXFP4 weights, and `"fp8"` for the activations of a
+blockscale GEMM. The bench reports no FLOPs, so the tool skips the
+`throughput` metric.
+
+### MoE SiTU epilogue (`moe_situ_epilogue`)
+
+| Field                      | Type | Description                                                                         |
+|----------------------------|------|-------------------------------------------------------------------------------------|
+| `shared_intermediate_size` | int  | Width of the shared gate and of the shared up projection. The tool divides this value by TP. |
+| `num_experts`              | int  | Width of the router logits.                                                         |
+| `routed_latent_size`       | int  | Width of the routed latent.                                                         |
+
+This is the Kimi-K3 epilogue of the merged projection `[shared gate, shared up,
+router logits, routed latent]`. It applies SiTU to the shared expert, and it
+copies the router logits (FP32) and the routed latent (BF16). The tool runs
+`batch_size` x `seq_len` rows. The router and the latent are replicated, so
+the tool does not divide them by TP. The bench reports only time. The model
+runs the SiTU of the routed experts inside the MoE GEMM, and no kernel runs it
+as a separate op, so this bench does not cover it.
+
+### Output gate (`fused_sigmoid_mul`)
+
+| Field        | Type | Description                                                                                        |
+|--------------|------|----------------------------------------------------------------------------------------------------|
+| `num_heads`  | int  | Total number of heads. The tool divides this value by TP.                                          |
+| `head_dim`   | int  | Width of one head.                                                                                 |
+| `row_prefix` | int  | Optional. Width of the columns before the gate in a merged row. The gate is a column slice of it. |
+
+This is the Kimi-K3 MLA output gate `x * sigmoid(gate)`. The row width is
+`num_heads` x `head_dim`, and the tool runs `batch_size` x `seq_len` rows. With
+`row_prefix`, the gate is a strided slice of a row of `row_prefix` + width
+columns (the merged q_a, kv_a and gate projection). The tool runs the fused
+provider only. It supports the `time` and `bandwidth` metrics.
+
+### Fused Q/K norm and RoPE (`fused_qk_norm_rope`)
+
+| Field        | Type | Description                                                         |
+|--------------|------|---------------------------------------------------------------------|
+| `hq`         | int  | Total number of query heads. The tool divides this value by TP.     |
+| `hkv`        | int  | Number of KV heads. The tool divides it by TP (at least 1).         |
+| `head_dim`   | int  | Head dimension. It must be 256.                                     |
+| `rotary_dim` | int  | Rotated width of each head. It must be 64.                          |
+
+This is the Qwen3.5 full-attention prologue: the Q/K GemmaRMSNorm `x * (1 + w)`
+and the partial NeoX RoPE, in one launch. It runs on gfx950 only. The kernel has
+one fixed topology on each GPU: 4 query heads, 1 KV head, head dimension 256 and
+rotary dimension 64. The tool skips a shape that does not match it after the TP
+split. For example, Qwen3.5-35B-A3B (16 query heads, 2 KV heads) runs only with
+`--TP 4`. The tool runs `batch_size` x `seq_len` tokens. It supports the `time`
+and `bandwidth` metrics. The kernel does not apply MRoPE sections. For text, all
+sections use the same position, so the result is the same.
+
+### DeepSeek-V4 Q/KV producer (`dsv4_qnorm_rope_kv_insert`)
+
+| Field     | Type   | Description                                                                                              |
+|-----------|--------|----------------------------------------------------------------------------------------------------------|
+| `hq`      | int    | Total number of query heads. The tool divides this value by TP.                                          |
+| `variant` | string | Optional. `"fused"` (the default), `"unfused"` or `"split"`.                                             |
+| `write_q` | bool   | Optional. Write the bf16 Q. The default is true. Set false for the pure-decode shortcut.                 |
+
+For each token, the kernel does the per-head RMSNorm and GPT-J RoPE of Q. It
+also does the RoPE, UE8M0 FP8 quant and paged insert of the KV (head dimension
+512, rotary dimension 64). `"fused"` also emits the a8w8 Q pair. `"unfused"`
+writes only the bf16 Q. `"split"` runs the unfused producer and the standalone
+Q pack as two launches. The tool runs `batch_size` x `seq_len` tokens and pads
+the local head count to a multiple of 16. The producer writes only the 640 B
+aligned KV record. It matches the gfx1250 `sparse_mqa` provider, not the 584 B
+record of gfx950. It supports the `time` and `bandwidth` metrics. The bandwidth
+counts the bytes of the selected variant.
+
+### DeepSeek-V4 paged K cache (`dsv4_k_cache`)
+
+| Field | Type   | Description                                              |
+|-------|--------|----------------------------------------------------------|
+| `op`  | string | `"insert"` (quantize and write) or `"gather"` (read and dequantize). |
+
+The shapes do not depend on TP: there is one KV head of dimension 512. The tool
+runs `batch_size` requests of `seq_len` tokens. The record follows the arch:
+584 B (packed) on gfx950 and 640 B (aligned) elsewhere. The bench runs both ops
+in one call, and the tool keeps the one that `op` selects. It supports the
+`time` and `bandwidth` metrics.
+
+### KV compressor (`kv_compressor`)
+
+| Field            | Type | Description                                                          |
+|------------------|------|----------------------------------------------------------------------|
+| `compress_ratio` | int  | Context length divided by compressed keys. Use 4 (CSA) or 128 (HCA). |
+| `head_dim`       | int  | Head dimension of the compressed key. The bench supports only 512.   |
+
+This is the DeepSeek-V4 fused compress, norm, RoPE and cache-store kernel. The
+bench has tuned variants for compress ratios 4 and 128, and it uses the
+DeepSeek-V4-Pro TP4 state layout for both. The tool skips other ratios, so
+DeepSeek-V4.1 (ratios 2 and 1) has no shape. The bench runs M = `batch_size` x
+`seq_len` tokens in one launch and needs about 3 MB of device memory for each
+token, for each rotating buffer. Use a small `--batch_size` and `--seq_len`.
+It supports the `time` and `bandwidth` metrics. The bandwidth counts the state
+rows that the kernel gathers and the record that it writes.
+
+### Indexer logits (`fp8_mqa_logits`, `pa_mqa_logits_mxfp4`)
+
+| Field            | Type | Description                                                 |
+|------------------|------|-------------------------------------------------------------|
+| `num_heads_q`    | int  | Number of indexer heads (`index_n_heads`).                  |
+| `head_dim`       | int  | Indexer head dimension (`index_head_dim`).                  |
+| `compress_ratio` | int  | Context length divided by compressed keys.                  |
+| `tokens_per_seq` | int  | Optional. Query tokens for each sequence. The default is 1. |
+
+The DeepSeek-V4 indexer scores the compressed keys. The bench runs one decode
+step: `batch_size` sequences, `tokens_per_seq` queries for each, and
+`seq_len` / `compress_ratio` keys for each (at least `tokens_per_seq`). The tool
+sweeps `seq_len` and does not divide the heads by TP.
+
+`fp8_mqa_logits` runs FP8 queries and keys. It supports the `time` and
+`throughput` metrics. `pa_mqa_logits_mxfp4` runs MXFP4 queries and a paged
+MXFP4 key cache, as the DeepSeek-V4.1 indexer does. It runs on gfx950 only. It
+supports all three metrics. Its `bandwidth` is the unique bytes moved (keys and
+logits), not the bytes read.
+
+### MoE routing (`moe_routing`)
+
+Runs `bench_moe_routing.py`: the full `routing` call of the MoE router. It
+includes the score function, the top-k and the sort of the tokens by expert. It
+does not include the router GEMM or the hash routing layers (DeepSeek-V4
+layers 0 to 2). The bench runs M = `batch_size` x `seq_len` rows. The tool does
+not shard it, and it supports only the `time` metric.
+
+| Field                   | Type   | Description                                                                         |
+|-------------------------|--------|-------------------------------------------------------------------------------------|
+| `N`                     | int    | Number of experts.                                                                  |
+| `topk`                  | int    | Experts for each token.                                                             |
+| `score_mode`            | string | Optional. `"softmax"` (default), `"sigmoid"` or `"sqrtsoftplus"`.                   |
+| `bias`                  | bool   | Optional. Add an fp32 selection bias. Needs `sigmoid` or `sqrtsoftplus`.            |
+| `renorm`                | bool   | Optional. Renormalize the selected weights to sum to 1. Not used by `"softmax"`.    |
+| `routed_scaling_factor` | float  | Optional. Scale of the selected weights. The default is 1.0. Not used by `"softmax"`. |
+| `dtype`                 | string | Optional. Router logits dtype: `"fp32"` (default), `"bf16"` or `"fp16"`.            |
+
+### Top-k (`topk_indexer`)
+
+Runs `bench_topk.py`. It times only the top-k, in FP32. The tool does not
+shard it, and skips the `throughput` and `bandwidth` metrics.
+
+`topk_indexer` selects the compressed keys of the DeepSeek-V4 indexer. The
+bench runs one row for each sequence (a decode step) with `seq_len` /
+`compress_ratio` candidates, and sweeps `seq_len`. It selects at most as many
+keys as it has candidates. It does not include the indexer scores.
+
+| Field            | Type | Description                                |
+|------------------|------|--------------------------------------------|
+| `compress_ratio` | int  | Context length divided by compressed keys. |
+| `topk`           | int  | Keys to select (`index_topk`).             |
 
 ## Example
 

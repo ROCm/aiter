@@ -128,7 +128,7 @@ def run_benchmark(args):
     bench_fn.run(save_path="." if args.o else None, print_data=True)
 
 
-def parse_args():
+def parse_args(args: list[str] | None = None):
     parser = get_parser(kernel_name="fused sigmoid-mul")
     parser.add_argument("-N", type=int, default=None, help="Number of tokens")
     parser.add_argument("-D", type=int, default=None, help="Gated hidden width")
@@ -181,11 +181,11 @@ def parse_args():
     parser.add_argument(
         "-o", action="store_true", default=False, help="Write results to a CSV file"
     )
-    return parser.parse_args()
+    return parser.parse_args(args=args)
 
 
-def main():
-    args = parse_args()
+def main(args: list[str] | None = None):
+    args = parse_args(args)
     if args.print_vgpr:
         print("Retrieving VGPR usage for fused_sigmoid_mul Triton kernels...")
         print_vgpr(lambda: run_benchmark(args), get_caller_name_no_ext())

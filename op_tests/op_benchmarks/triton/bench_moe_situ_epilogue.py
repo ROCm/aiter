@@ -84,19 +84,19 @@ def run_benchmark(args: argparse.Namespace) -> None:
     bench.run(save_path="." if args.output else None, print_data=True)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     parser = get_parser(kernel_name="merged MoE SiTU epilogue")
     parser.add_argument("--m", type=int, default=None)
     parser.add_argument("--shared-intermediate-size", type=int, default=768)
     parser.add_argument("--num-experts", type=int, default=896)
     parser.add_argument("--routed-latent-size", type=int, default=3584)
     parser.add_argument("-o", "--output", action="store_true")
-    return parser.parse_args()
+    return parser.parse_args(args=args)
 
 
-def main() -> None:
+def main(args: list[str] | None = None) -> None:
     torch.manual_seed(0)
-    run_benchmark(parse_args())
+    run_benchmark(parse_args(args))
 
 
 if __name__ == "__main__":

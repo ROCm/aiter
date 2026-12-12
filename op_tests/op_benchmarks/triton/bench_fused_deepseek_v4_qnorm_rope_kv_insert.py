@@ -16,6 +16,10 @@ worth it -- the question VLLM_DSV4_QPACK_FUSION exists to answer:
 
 ``--no-write-q`` measures the pure-decode shortcut, where the bf16 Q is never
 read back and the producer may skip writing it.
+
+``--variant fused|unfused|split`` times one variant and prints one row of
+``tokens``, microseconds and GB/s. ``split`` is the unfused producer plus the
+standalone Q pack. The default, ``all``, prints the comparison table.
 """
 
 import functools
@@ -104,7 +108,7 @@ def pack_bytes(rows):
     return rows * (_QK * 2 + _QK + _ROPE * 2)
 
 
-def main():
+def main(args: list[str] | None = None):
     p = get_parser(kernel_name="DSv4 Q/KV producer and Q pack")
     p.add_argument("--tokens", type=int, nargs="+", default=[1, 64, 256, 1024])
     p.add_argument("--heads", type=int, default=16, help="local Q heads")
@@ -128,13 +132,19 @@ def main():
         help="do not write the bf16 Q (pure-decode shortcut)",
     )
     p.add_argument(
+        "--variant",
+        choices=["all", "fused", "unfused", "split"],
+        default="all",
+        help="all: compare the variants. Another value times that variant only.",
+    )
+    p.add_argument(
         "--rep",
         type=int,
         default=20,
         help="Unused: RotatingBufferBench.bench's replay count is a fixed "
         "constant, not an adaptive rep target. Kept for CLI compatibility.",
     )
-    a = p.parse_args()
+    a = p.parse_args(args=args)
 
     if not torch.cuda.is_available():
         sys.exit("needs a GPU")
@@ -145,10 +155,13 @@ def main():
         f"dsv4 producer  heads={a.heads} padded={a.padded_heads} "
         f"block={a.block} q_norm={a.q_norm} write_q={a.write_q}"
     )
-    print(
-        f"{'tokens':<8} {'pack=on us':<11} {'pack=off us':<11} "
-        f"{'q_pack us':<11} {'fused GB/s':<11} fused vs split"
-    )
+    if a.variant == "all":
+        print(
+            f"{'tokens':<8} {'pack=on us':<11} {'pack=off us':<11} "
+            f"{'q_pack us':<11} {'fused GB/s':<11} fused vs split"
+        )
+    else:
+        print(f"{'tokens':<8} {a.variant + ' us':<11} {a.variant + ' GB/s':<11}")
 
     bencher_producer = RotatingBufferBench.from_dict(
         {**get_rot_bufs_kwargs(a), **get_do_bench_graph_kwargs(a)}
@@ -184,6 +197,14 @@ def main():
             write_q=a.write_q,
         )
 
+        if a.variant in ("fused", "unfused"):
+            pack = a.variant == "fused"
+            kernel_fn = kernel_fn_fused if pack else kernel_fn_unfused
+            us = bencher_producer.bench(kernel_fn) * 1e3
+            nbytes = producer_bytes(t, a.heads, a.padded_heads, pack, a.write_q)
+            print(f"{t:<8d} {us:<11.2f} {nbytes / (us * 1e-6) / 1e9:<11.1f}")
+            continue
+
         _p_gen_q_pack = functools.partial(
             _generate_q_pack_pool_inputs,
             t,
@@ -196,9 +217,16 @@ def main():
         )
         bencher_q_pack.build_pool([_p_gen_q_pack], [_Q_PACK_OUT_VAL_KEYS])
 
-        f = bencher_producer.bench(kernel_fn_fused) * 1e3
         u = bencher_producer.bench(kernel_fn_unfused) * 1e3
         k = bencher_q_pack.bench(fused_deepseek_v4_mxfp8_quant_q_pack) * 1e3
+        if a.variant == "split":
+            nbytes = producer_bytes(
+                t, a.heads, a.padded_heads, False, a.write_q
+            ) + pack_bytes(t * a.padded_heads)
+            us = u + k
+            print(f"{t:<8d} {us:<11.2f} {nbytes / (us * 1e-6) / 1e9:<11.1f}")
+            continue
+        f = bencher_producer.bench(kernel_fn_fused) * 1e3
         gbs = (
             producer_bytes(t, a.heads, a.padded_heads, True, a.write_q)
             / (f * 1e-6)
