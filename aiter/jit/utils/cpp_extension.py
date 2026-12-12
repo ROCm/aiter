@@ -119,6 +119,12 @@ def executable_path(executable: str) -> str:
         home = _find_rocm_home()
         if home:
             path = _find_executable(os.path.join(home, "bin"), executable)
+        if not path:
+            # rocm-sdk-core (TheRock) carries the runtime tools (rocminfo,
+            # hipconfig); _find_rocm_home() takes only rocm-sdk-devel as ROCM_HOME.
+            core = _find_rocm_sdk_core()
+            if core:
+                path = _find_executable(os.path.join(core, "bin"), executable)
         assert (
             path is not None
         ), f"Could not find {executable} in PATH or ROCM_HOME({home})"
@@ -182,6 +188,17 @@ def get_hip_version():
         # fall back to the Triton ops instead of failing to import at all.
         return None
     raise RuntimeError("ROCm version file not found")
+
+
+def _find_rocm_sdk_core() -> str | None:
+    """Directory of the rocm-sdk-core runtime package (TheRock), if installed."""
+    try:
+        spec = importlib.util.find_spec("_rocm_sdk_core")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.submodule_search_locations:
+        return spec.submodule_search_locations[0]
+    return None
 
 
 def _find_rocm_home() -> str | None:
