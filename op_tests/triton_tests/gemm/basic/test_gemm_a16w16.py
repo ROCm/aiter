@@ -384,3 +384,116 @@ def test_gemm_a16w16_gfx1250_gptoss_tuned(M, N, K):
     torch.testing.assert_close(
         gemm_a16w16(x, w, backend="gluon"), F.linear(x, w), atol=1e-1, rtol=1e-2
     )
+
+
+# gfx950 small-M gluon kernel. backend=None selects it for the M buckets that have a tuned gluon
+# config: the DeepSeek-V4-Pro decode GEMMs (K=7168). All other calls keep the Triton kernel.
+_GFX950_SMALL_M_SHAPES = [
+    (64, 7168),  # indexer weights_proj
+    (384, 7168),  # MoE router gate
+    (512, 7168),  # indexer compressor
+    (1024, 7168),  # compressor
+    (2048, 7168),  # compressor
+]
+# Inside and at the edges of the M_LEQ_1/4/8/16/32 buckets, and one M after the last bucket.
+_GFX950_SMALL_M_VALUES = [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33]
+
+
+def _is_gfx950():
+    from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+    return get_arch() == "gfx950"
+
+
+def _gfx950_small_m_inputs(M, N, K, dtype=torch.bfloat16):
+    torch.manual_seed(0)
+    x = torch.randn((M, K), dtype=dtype, device="cuda")
+    w = torch.randn((N, K), dtype=dtype, device="cuda") / K**0.5
+    return x, w
+
+
+@pytest.mark.parametrize("N, K", _GFX950_SMALL_M_SHAPES)
+@pytest.mark.parametrize("M", _GFX950_SMALL_M_VALUES)
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("backend", [None, "gluon"])
+def test_gemm_a16w16_gfx950_small_m(M, N, K, out_dtype, backend):
+    """backend=None uses the tuned buckets; backend="gluon" also runs the default config."""
+    if not _is_gfx950():
+        pytest.skip("The small-M gluon kernel is gfx950 only")
+    x, w = _gfx950_small_m_inputs(M, N, K)
+    out = gemm_a16w16(x, w, dtype=out_dtype, backend=backend)
+    assert out.shape == (M, N) and out.dtype == out_dtype
+    if out_dtype == torch.bfloat16:
+        ref = F.linear(x.float(), w.float()).to(out_dtype)
+        torch.testing.assert_close(out, ref, atol=1e-1, rtol=1e-2)
+        return
+    # The fp32 output is the fp32 accumulator, not a bf16 value widened to fp32.
+    # Measured error vs fp64: below 1e-6. One bf16 rounding step here is about 1e-2.
+    ref = (x.double() @ w.double().T).float()
+    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+    assert not torch.equal(out, out.to(torch.bfloat16).float())
+
+
+@pytest.mark.parametrize("N, K", _GFX950_SMALL_M_SHAPES)
+def test_gemm_a16w16_gfx950_small_m_lookup(N, K):
+    """backend=None selects the gluon kernel for a tuned bucket only."""
+    if not _is_gfx950():
+        pytest.skip("The small-M gluon kernel is gfx950 only")
+    from aiter.ops.triton.gemm.basic.gemm_a16w16 import _use_small_m_gluon
+    from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
+
+    for M in _GFX950_SMALL_M_VALUES:
+        x, w = _gfx950_small_m_inputs(M, N, K)
+        _, tuned = get_gemm_config("GEMM-A16W16", M, N, K, backend="gluon")
+        # Every shape has the M_LEQ_1 bucket, and no shape has a bucket after M_LEQ_32.
+        assert tuned or M > 1, (M, N, K)
+        assert not tuned or M <= 32, (M, N, K)
+        assert _use_small_m_gluon(x, w, None, None, False, False) == tuned, (M, N)
+        # These calls keep the Triton kernel.
+        assert not _use_small_m_gluon(x, w, None, "silu", False, False)
+        assert not _use_small_m_gluon(x, w, None, None, True, False)
+        assert not _use_small_m_gluon(x, w, None, None, False, True)
+        assert not _use_small_m_gluon(x[:, ::2], w[:, ::2], None, None, False, False)
+        assert not _use_small_m_gluon(x.float(), w, None, None, False, False)
+
+
+@pytest.mark.parametrize("N, K", _GFX950_SMALL_M_SHAPES)
+@pytest.mark.parametrize("M", [1, 3, 8, 32])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("backend", [None, "gluon"])
+def test_gemm_a16w16_gfx950_small_m_bias_output(M, N, K, dtype, backend):
+    """Bias, fp16 and a strided output buffer."""
+    if not _is_gfx950():
+        pytest.skip("The small-M gluon kernel is gfx950 only")
+    x, w = _gfx950_small_m_inputs(M, N, K, dtype)
+    bias = torch.randn((N,), dtype=dtype, device="cuda")
+    # NaN-fill so an element that the kernel does not write fails the comparison.
+    base = torch.full((M, 2 * N), float("nan"), dtype=dtype, device="cuda")
+    y = base[:, ::2]
+    out = gemm_a16w16(x, w, bias=bias, dtype=dtype, y=y, backend=backend)
+    assert out is y
+    torch.testing.assert_close(y, F.linear(x, w, bias=bias), atol=1e-1, rtol=1e-2)
+    assert torch.isnan(base[:, 1::2]).all()
+
+
+@pytest.mark.parametrize("N, K", [(384, 7168), (1024, 7168)])
+@pytest.mark.parametrize("M", [1, 4])
+def test_gemm_a16w16_gfx950_small_m_fallback(M, N, K):
+    """A call that the gluon kernel does not support gives the Triton result."""
+    if not _is_gfx950():
+        pytest.skip("The small-M gluon kernel is gfx950 only")
+    x, w = _gfx950_small_m_inputs(M, N, K)
+    torch.testing.assert_close(
+        gemm_a16w16(x, w, activation="silu"),
+        F.silu(F.linear(x, w)),
+        atol=1e-1,
+        rtol=1e-2,
+    )
+    w_t = w.T.contiguous().T  # the same w with strides (1, N)
+    torch.testing.assert_close(
+        gemm_a16w16(x, w_t), F.linear(x, w), atol=1e-1, rtol=1e-2
+    )
+    with pytest.raises(AssertionError):
+        gemm_a16w16(x, w, activation="silu", backend="gluon")
+    with pytest.raises(AssertionError):
+        gemm_a16w16(x, w_t, backend="gluon")
