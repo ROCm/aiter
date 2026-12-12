@@ -300,11 +300,14 @@ def test_quant_type_and_dtype_pick_one_route(quant_type, quant_dtype, expected):
 
 def test_each_group_quant_route_is_its_pair():
     """A group quant's spec and the (granularity, element type) pair the public API
-    maps to it say the same: per_1xN with N its group size, the same element type."""
+    maps to it say the same: per_1xN with N its group size, the same element type.
+    A preshuffled route (``shuffle=True``) has no pair of its own: it is its base
+    route's pair."""
     quants = ar_rms_quant.QUANTS
     pairs = {route: pair for pair, route in quants.items()}
     for key, spec in ar_rms_quant.GROUP_QUANTS.items():
-        granularity, quant_dtype = pairs[key]
+        assert spec.shuffled == key.endswith("_shuffled")
+        granularity, quant_dtype = pairs[key.removesuffix("_shuffled")]
         assert granularity == f"per_1x{spec.group_size}"
         assert quant_dtype == spec.quant_dtype
 

@@ -421,32 +421,69 @@ def _quad_amax(amax):
     return amax
 
 
+SHUFFLED = "shuffled"  # ``mxfp8`` value of the preshuffled-operand output (see ``_store_normed``)
+
+
+def _mxfp8_suffix(mxfp8):
+    return "" if not mxfp8 else ("_mxfp8sh" if mxfp8 == SHUFFLED else "_mxfp8")
+
+
 def _store_normed(out, arg_out, arg_s, rw, tx, mask, mxfp8):
     """Row ``rw``'s normed columns 8 tx .. 8 tx + 7 (``out``: four dwords of bf16 pairs): the bf16 row, or with
-    ``mxfp8`` its E4M3 codes (row stride H bytes) and, from the first lane of each quad, the group's E8M0 scale.
+    ``mxfp8`` its E4M3 codes and, from the first lane of each quad, the group's E8M0 scale. ``mxfp8=True``: row-major
+    codes (row stride H bytes) and scales ``[rows, H / 32]``; ``mxfp8="shuffled"``: the preshuffled GEMM operand
+    layout, codes in (16, 16) tiles (``shuffle_weight(layout=(16, 16))``) and scales as ``shuffle_scale_a16w4``
+    (both over rows padded to 16 / 32; the padding rows are not written).
     Legacy ``buffer_ops`` stores, as every other load and store of these kernels (raw IPC / caller addresses, not
     tensors)."""
     if const_expr(mxfp8):
         codes, e8 = emit_mxfp8_quant_bf16_words(out, reduce_amax=_quad_amax)
-        qr = buffer_ops.create_buffer_resource_from_addr(
-            arg_out + fx.Int64(rw) * H, num_records_bytes=H
-        )
+        first = (tx % 4) == 0
+        smask = first if mask is None else first & mask
+        if const_expr(mxfp8 == SHUFFLED):
+            # codes: tile rw // 16 of 16 * H bytes, [K / 64][K quad of 16][row % 16][16 B]; this lane's 8 columns
+            # 8 tx .. 8 tx + 7 are one half of a 16-byte chunk
+            col = tx * 8
+            qr = buffer_ops.create_buffer_resource_from_addr(
+                arg_out + fx.Int64(rw // 16) * (16 * H), num_records_bytes=16 * H
+            )
+            c_off = (
+                (col // 64) * 1024
+                + ((col % 64) // 16) * 256
+                + (rw % 16) * 16
+                + col % 16
+            )
+            # scales: 32-row pair block rw // 32 of H // 32 * 32 bytes, dword (col // 256) * 64 + group-in-128 * 16
+            # + row % 16, byte (row half) + 2 * (128-column half)
+            sr = buffer_ops.create_buffer_resource_from_addr(
+                arg_s + fx.Int64(rw // 32) * H, num_records_bytes=H
+            )
+            s_off = (
+                ((col // 256) * 64 + ((col % 128) // 32) * 16 + rw % 16) * 4
+                + (rw % 32) // 16
+                + 2 * ((col % 256) // 128)
+            )
+        else:
+            qr = buffer_ops.create_buffer_resource_from_addr(
+                arg_out + fx.Int64(rw) * H, num_records_bytes=H
+            )
+            c_off = tx * 8
+            sr = buffer_ops.create_buffer_resource_from_addr(
+                arg_s + fx.Int64(rw) * (H // 32), num_records_bytes=H // 32
+            )
+            s_off = tx // 4
         buffer_ops.buffer_store(
             Vec.from_elements(codes, fx.Int32),
             qr,
-            tx * 8,
+            c_off,
             mask=mask,
             offset_is_bytes=True,
         )
-        sr = buffer_ops.create_buffer_resource_from_addr(
-            arg_s + fx.Int64(rw) * (H // 32), num_records_bytes=H // 32
-        )
-        first = (tx % 4) == 0
         buffer_ops.buffer_store(
             fx.Int8(e8),
             sr,
-            tx // 4,
-            mask=first if mask is None else first & mask,
+            s_off,
+            mask=smask,
             offset_is_bytes=True,
         )
     else:
@@ -507,7 +544,7 @@ def make_oneshot_ack_kernel(mxfp8=False):
     share one generation word: 2e = ready, 2e + 1 = reads done. Hardware FP32 FTZ around the rank sum only.
     """
     name = "allreduce_oneshot_pull_ack_ranks4_gemma_add_rmsnorm_h6144" + (
-        "_mxfp8" if mxfp8 else ""
+        _mxfp8_suffix(mxfp8)
     )
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
@@ -608,7 +645,7 @@ def make_pull_kernel(wave_handoffs=False, mxfp8=False):
         "allreduce_pull_ranks4_gemma_add_rmsnorm_h6144"
         + ("_wave" if wave_handoffs else "_block")
         + "_ftz"
-        + ("_mxfp8" if mxfp8 else "")
+        + (_mxfp8_suffix(mxfp8))
     )
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
@@ -764,7 +801,7 @@ def make_stream_pull_kernel(rpw=2, hoist_weight=False, mxfp8=False):
     S = _sub_rows(R)
     name = (
         f"allreduce_stream_pull{'_hoist_weight' if hoist_weight else ''}"
-        f"_ranks4_gemma_add_rmsnorm_h6144_r{R}{'_mxfp8' if mxfp8 else ''}"
+        f"_ranks4_gemma_add_rmsnorm_h6144_r{R}{_mxfp8_suffix(mxfp8)}"
     )
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
