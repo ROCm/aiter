@@ -62,28 +62,45 @@ import sys
 import time
 import zlib
 from collections import Counter
+from collections.abc import Callable
 from contextlib import contextmanager
 from unittest import mock
 
 from aiter.aot.flydsl.common import (
     aot_target_archs,
+    assert_targets_covered,
     check_replay_process,
     collect_aot_jobs,
     cu_num_to_arch,
     dedupe_jobs,
+    fail_build_on_missing_target_feature,
     get_max_workers,
+    is_strict_identity,
     replay_env,
+    resolve_target_arch,
     run_jobs_parallel,
+    shared_worker_slots,
+    worker_waves,
 )
+from aiter.aot.flydsl.replay import requested_kernels
 from aiter.jit.core import AITER_CONFIGS
+from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter_worker_limits import adopt_legacy_max_jobs
 
 # Keep the default AOT coverage aligned with runtime config resolution.
 DEFAULT_CSVS = [
     AITER_CONFIGS.AITER_CONFIG_FMOE_FILE,
+    # Rows tuned with a swiglu_limit (_tag swiglu_limit=N), looked up when a
+    # caller clamps a SiLU; their FlyDSL kernels take the limit at compile time.
+    AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE,
     AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE,
     AITER_CONFIGS.AITER_CONFIG_GROUPED_FMOE_FILE,
 ]
+# The runtime serves the shapes of this table with its rows only under the switch
+# (get_2stage_cfgs). The test of _flydsl_stage2_fp8_enabled, without importing
+# aiter.ops.flydsl in this process.
+if os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1":
+    DEFAULT_CSVS.append(AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE)
 MOE_AOT_ARCH_DEFAULT = "gfx950"
 
 _ROW_FIELDS = (
@@ -110,7 +127,12 @@ _ROW_FIELDS = (
     "kernelName2",
 )
 # gate_mode is overwritten by each job's variant.
-_ROW_KEY = ("csv_path", *(f for f in _ROW_FIELDS if f != "gate_mode"))
+_ROW_KEY = (
+    "csv_path",
+    *(f for f in _ROW_FIELDS if f != "gate_mode"),
+    "swiglu_limit",
+)
+_SWIGLU_LIMIT_TAG = "swiglu_limit="
 # Jobs of one row share most of their kernels, so one worker replays them in
 # turn; capped so no single worker trails the rest of the build.
 _JOBS_PER_WORKER = 12
@@ -144,9 +166,11 @@ def _is_grouped(row: dict) -> bool:
 def _reaches_flydsl(row: dict) -> bool:
     kernel1 = (row.get("kernelName1") or "").strip()
     kernel2 = (row.get("kernelName2") or "").strip()
-    # A cktile stage1 finishes with a FlyDSL activation epilogue.
+    # A cktile stage1 finishes with a FlyDSL activation epilogue. An impl__
+    # row is a whole-graph backend (fused_moe_gfx942) that launches FlyDSL
+    # kernels itself, so its name does not start with flydsl_.
     return (
-        kernel1.startswith(("flydsl_", "cktile_"))
+        kernel1.startswith(("flydsl_", "cktile_", "impl__flydsl_"))
         or kernel2.startswith("flydsl_")
         or _is_grouped(row)
     )
@@ -158,14 +182,25 @@ def _token_points(token: int, edges: bool) -> list[int]:
     return [token // 2 + 1, token]
 
 
+def _is_a8w4_gfx942(row: dict) -> bool:
+    """A gfx942 a8w4 row: its `_g942` stage 1 reads separated gate/up W1 and W1
+    scale relaid by shuffle_{weight,scale}_a8w4_gfx942 on top of the a16w4
+    preshuffle."""
+    from aiter.ops.flydsl.moe_kernels import is_a8w4_gfx942_kernel
+
+    return is_a8w4_gfx942_kernel(_name(row.get("kernelName1")))
+
+
 def _caller_gate_mode(row: dict):
     """Gate/up weight layout serving uses for a quant family (gu-interleaved
     for fp8 activations, as with ATOM_MOE_GU_ITLV=1). gfx1250 takes only the
     gu-interleaved layout."""
     from aiter.ops.flydsl.moe_common import GateMode
 
-    if job_arch(row) == "gfx1250":
+    if is_gfx1250_family(job_arch(row)):
         return GateMode.INTERLEAVE
+    if _is_a8w4_gfx942(row):
+        return GateMode.SEPARATED
     q_dtype_a, q_dtype_w = _name(row["q_dtype_a"]), _name(row["q_dtype_w"])
     mxfp8 = q_dtype_w in _FP8 and _name(row["q_type"]) == "per_1x32"
     if q_dtype_a in _FP8 and (q_dtype_w == _FP4 or mxfp8):
@@ -237,11 +272,23 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
     jobs = []
     with open(csv_path, newline="") as f:
         for row in csv.DictReader(f):
-            # The runtime drops these rows when it loads the table.
-            if (row.get("_tag") or "").strip() == "flydsl_fallback":
+            tag = (row.get("_tag") or "").strip()
+            # The runtime drops these rows when it loads the table (a replaced
+            # row of the swiglu_limit table is `swiglu_limit=N;flydsl_fallback`).
+            if tag == "flydsl_fallback" or tag.endswith(";flydsl_fallback"):
                 continue
             if not _reaches_flydsl(row):
                 continue
+            # A row tuned with a swiglu_limit serves only callers that pass it.
+            swiglu_limit = None
+            if tag.startswith(_SWIGLU_LIMIT_TAG):
+                try:
+                    swiglu_limit = float(tag[len(_SWIGLU_LIMIT_TAG) :])
+                except ValueError:
+                    raise ValueError(
+                        f"{csv_path}: _tag {tag!r} of a FlyDSL row is not "
+                        f"{_SWIGLU_LIMIT_TAG}<limit>"
+                    ) from None
             # The runtime picks these grouped rows only under a caller's expert
             # mask (topk -1) or MegaMoE's stage-2 scatter (ep_fused); the table
             # records neither the global expert count nor the real topk.
@@ -256,6 +303,7 @@ def parse_csv(csv_path: str, edges: bool = True) -> list[dict]:
                             **shape,
                             **variant,
                             "csv_path": csv_path,
+                            "swiglu_limit": swiglu_limit,
                             "m": m,
                             "primary": index == 0,
                             "kernel_name": label,
@@ -298,7 +346,7 @@ def _caller_inputs(job: dict) -> dict:
     q_dtype_w = _dtype(job["q_dtype_w"])
 
     if (
-        job_arch(job) == "gfx1250"
+        is_gfx1250_family(job_arch(job))
         and q_type == QuantType.per_1x32
         and q_dtype_w == dtypes.fp4x2
     ):
@@ -327,11 +375,20 @@ def _caller_inputs(job: dict) -> dict:
         w1_scale = empty(experts * w1_rows, model_dim // 32, dtype=dtypes.fp8_e8m0)
         w2_scale = empty(experts * model_dim, inter_dim // 32, dtype=dtypes.fp8_e8m0)
         if q_dtype_a in (dtypes.bf16, dtypes.fp16, dtypes.fp8):
-            gate_up = q_dtype_a == dtypes.fp8
+            a8w4_gfx942 = _is_a8w4_gfx942(job)
+            gate_up = q_dtype_a == dtypes.fp8 and not a8w4_gfx942
             w1 = shuffle_weight_a16w4(w1, 16, gate_up)
             w1_scale = shuffle_scale_a16w4(w1_scale, experts, gate_up)
             w2 = shuffle_weight_a16w4(w2, 16, False)
             w2_scale = shuffle_scale_a16w4(w2_scale, experts, False)
+            if a8w4_gfx942:
+                from aiter.ops.shuffle import (
+                    shuffle_scale_a8w4_gfx942,
+                    shuffle_weight_a8w4_gfx942,
+                )
+
+                w1 = shuffle_weight_a8w4_gfx942(w1)
+                w1_scale = shuffle_scale_a8w4_gfx942(w1_scale)
         else:
             w1 = shuffle_weight(w1, layout=(16, 16))
             w2 = shuffle_weight(w2, layout=(16, 16))
@@ -361,6 +418,12 @@ def _caller_inputs(job: dict) -> dict:
         w1_scale = group_scale(model_dim, w1_rows)
         w2 = packed_int4(model_dim, inter_dim)
         w2_scale = group_scale(inter_dim, model_dim)
+    elif q_type == QuantType.per_1x128 and q_dtype_w == dtypes.fp8:
+        # One scale per 128x128 weight block (the gfx942 whole-graph rows).
+        w1 = shuffle_weight(empty(experts, w1_rows, model_dim, dtype=q_dtype_w))
+        w2 = shuffle_weight(empty(experts, model_dim, inter_dim, dtype=q_dtype_w))
+        w1_scale = empty(experts, w1_rows // 128, model_dim // 128, dtype=dtypes.fp32)
+        w2_scale = empty(experts, model_dim // 128, inter_dim // 128, dtype=dtypes.fp32)
     elif q_type in (QuantType.per_Token, QuantType.per_Tensor):
         w1 = shuffle_weight(empty(experts, w1_rows, model_dim, dtype=q_dtype_w))
         w2 = shuffle_weight(empty(experts, model_dim, inter_dim, dtype=q_dtype_w))
@@ -370,6 +433,20 @@ def _caller_inputs(job: dict) -> dict:
         else:
             w1_scale = empty(experts, 1, dtype=dtypes.fp32)
             w2_scale = empty(experts, 1, dtype=dtypes.fp32)
+    elif (
+        q_type == QuantType.No and q_dtype_a == dtypes.bf16 and q_dtype_w == dtypes.bf16
+    ):
+        # a16w16: bf16 activations and shuffle_weight (16,16) weights, no scale.
+        # get_flydsl_stage1_kernels_a16w16 / get_flydsl_stage2_kernels_a16w16
+        # register the names; _can_reroute_bf16_to_a16wmix (gated by
+        # _A16WMIX_BF16_ARCHS) / get_2stage_cfgs pick them at runtime
+        # (including _swiglu_limit_is_active). AOT only supplies the caller
+        # tensors; a flydsl_ CSV row is looked up by name even without a
+        # limit. PREBUILD_KERNELS=1 replays every flydsl_ row.
+        w1 = shuffle_weight(empty(experts, w1_rows, model_dim, dtype=q_dtype_w))
+        w2 = shuffle_weight(empty(experts, model_dim, inter_dim, dtype=q_dtype_w))
+        w1_scale = None
+        w2_scale = None
     else:
         raise NotImplementedError(
             f"no AOT input recipe for {q_type!s} with {q_dtype_a} x {q_dtype_w}"
@@ -433,18 +510,36 @@ def _replay(job: dict) -> None:
         **common,
         beta=job["beta"],
         linear_beta=job["linear_beta"],
+        swiglu_limit=job.get("swiglu_limit"),
         quant_dtype_a=_dtype(job["q_dtype_a"]),
     )
+    if _is_grouped(job):
+        # Replay above skips the post-GEMM2 RMSNorm
+        from aiter.ops.flydsl.kernels.rmsnorm_gfx1250 import (
+            preload_rmsnorm_gfx1250,
+        )
+
+        preload_rmsnorm_gfx1250(_int(job["model_dim"]), row_map=True)
 
 
 @contextmanager
 def _without_device_queries():
     """Host queries whose C++ side reads the live device; their answers only
-    size buffers of HIP kernels the replay never launches."""
-    import aiter
+    size buffers of HIP kernels the replay never launches. The stage2 scratch
+    cache queries the stream, and would keep FakeTensors across replays."""
+    import torch
 
-    with mock.patch.object(
-        aiter, "moe_sorting_opus_get_workspace_size", lambda *_a, **_k: 0
+    import aiter
+    from aiter.moev2.segments import flydsl
+
+    def stage2_scratch(_slot, shape, dtype, device):
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    with (
+        mock.patch.object(
+            aiter, "moe_sorting_opus_get_workspace_size", lambda *_a, **_k: 0
+        ),
+        mock.patch.object(flydsl, "_stage2_scratch", stage2_scratch),
     ):
         yield
 
@@ -456,6 +551,8 @@ def _runtime_reads(job: dict):
         env_name = "AITER_CONFIG_GROUPED_FMOE"
     elif _int(job["shared_expert_id"], -1) >= 0:
         env_name = "AITER_CONFIG_FHMOE"
+    elif job.get("swiglu_limit") is not None:
+        env_name = "AITER_CONFIG_FMOE_SWIGLU_LIMIT"
     else:
         env_name = "AITER_CONFIG_FMOE"
     get_config_file = type(AITER_CONFIGS).get_config_file
@@ -477,6 +574,8 @@ def _describe(job: dict) -> str:
         variant.append("num_local_tokens")
     if not job["clamp_shared"]:
         variant.append("clamp_shared=False")
+    if job.get("swiglu_limit") is not None:
+        variant.append(f"swiglu_limit={job['swiglu_limit']:g}")
     return (
         f"{job['kernel_name']}  token={job['token']} m={job['m']} "
         f"dims=({job['model_dim']},{job['inter_dim']}) E={job['expert']} "
@@ -527,25 +626,8 @@ def _load_host_helpers(arch: str, cu_num: int) -> None:
         _mxfp4_moe_sort_internal_is_supported(256, 8, 7168, 32, True)
 
 
-@contextmanager
-def _requested_kernels():
-    """Collect the cache identity of every FlyDSL launch a replay reaches."""
-    from flydsl.compiler.jit_function import JitFunction
-
-    kernels = set()
-    build_key = JitFunction._build_full_cache_key
-
-    def record(self, *args, **kwargs):
-        key = build_key(self, *args, **kwargs)
-        kernels.add((self.manager_key, key))
-        return key
-
-    with mock.patch.object(JitFunction, "_build_full_cache_key", record):
-        yield kernels
-
-
 def _replay_recorded(job: dict) -> tuple[dict, frozenset | None]:
-    with _requested_kernels() as kernels:
+    with requested_kernels() as kernels:
         result = compile_one_config(**job)
     return result, (None if result["compile_time"] is None else frozenset(kernels))
 
@@ -675,16 +757,43 @@ def _replay_arch(jobs: list[dict], arch: str) -> int:
     return failed + probes_failed
 
 
-def run(csv_paths: list[str], *, edges: bool = True, check: bool = False) -> int:
+def run(
+    csv_paths: list[str],
+    *,
+    edges: bool = True,
+    check: bool = False,
+    prepared: Callable[[], None] | None = None,
+) -> int:
     """Replay every FlyDSL row of ``csv_paths`` whose arch ``GPU_ARCHS`` names
     (every row when it names none), one process per arch. Returns the number of
-    archs whose replay failed."""
+    archs whose replay failed. ``prepared`` is called once the C++ modules the
+    replays import are built, before the first replay starts."""
     jobs = collect_aot_jobs(csv_paths, functools.partial(parse_csv, edges=edges))
     targets = aot_target_archs()
-    skipped = Counter(
-        job_arch(job) for job in jobs if targets and job_arch(job) not in targets
+    available = [job_arch(job) for job in jobs]
+    # Keep rows whose tuned arch shares a requested target's kernel family,
+    # retargeting each to the exact requested arch so it replays and compiles
+    # for that identity (a gfx1250 row serves a gfx1250-strict build -> 0xeb).
+    retargeted = []
+    skipped = Counter()
+    for job in jobs:
+        target = resolve_target_arch(job_arch(job), targets)
+        if target is None:
+            skipped[job_arch(job)] += 1
+            continue
+        # gfx1250-strict disables F4 WMMA (A0 errata); the fp4 mxfp4 rows are
+        # hollow on strict (fp8-activation a8w4 rows share the kernel name but
+        # are fine), so key on q_dtype_a. A0 falls back to runtime JIT.
+        if is_strict_identity(target) and _FP4 in str(job.get("q_dtype_a") or ""):
+            skipped[job_arch(job)] += 1
+            continue
+        if targets and target != job_arch(job):
+            job = {**job, "gfx": target}
+        retargeted.append(job)
+    jobs = retargeted
+    assert_targets_covered(
+        targets, available, [job_arch(job) for job in jobs], "FlyDSL MoE AOT"
     )
-    jobs = [job for job in jobs if job_arch(job) not in skipped]
     archs = sorted({job_arch(job) for job in jobs})
     rows = {tuple(job[f] for f in _ROW_KEY) for job in jobs}
     print(
@@ -694,7 +803,8 @@ def run(csv_paths: list[str], *, edges: bool = True, check: bool = False) -> int
     )
     for arch, count in sorted(skipped.items()):
         print(f"  [SKIP] {count} jobs for {arch}, which GPU_ARCHS omits", flush=True)
-    # The archs replay side by side and split one worker budget by job count.
+    # The archs replay side by side as far as one worker budget gives each a
+    # worker, and split it by job count (worker_waves).
     workers = get_max_workers(len(jobs))
     jobs_per_arch = Counter(job_arch(job) for job in jobs)
     if jobs_per_arch:
@@ -715,18 +825,25 @@ def run(csv_paths: list[str], *, edges: bool = True, check: bool = False) -> int
             )
         command = [sys.executable, "-c", prepare]
         subprocess.run(command, env=replay_env(arch), check=True)
-    replays = []
-    for arch in archs:
-        command = [sys.executable, "-m", "aiter.aot.flydsl.moe", "--arch", arch]
-        command += ["--csv"]
-        command += csv_paths
-        if not edges:
-            command.append("--row-tokens-only")
-        if check:
-            command.append("--check")
-        share = max(1, round(workers * jobs_per_arch[arch] / len(jobs)))
-        replays.append(subprocess.Popen(command, env=replay_env(arch, share)))
-    return sum(replay.wait() != 0 for replay in replays)
+    if prepared is not None:
+        prepared()
+    failed = 0
+    # The archs' pools share the budget worker by worker, so that an arch that
+    # finishes leaves its workers to the others.
+    with shared_worker_slots(workers):
+        for wave in worker_waves(workers, jobs_per_arch):
+            replays = []
+            for arch, share in wave.items():
+                command = [sys.executable, "-m", "aiter.aot.flydsl.moe"]
+                command += ["--arch", arch, "--csv"]
+                command += csv_paths
+                if not edges:
+                    command.append("--row-tokens-only")
+                if check:
+                    command.append("--check")
+                replays.append(subprocess.Popen(command, env=replay_env(arch, share)))
+            failed += sum(replay.wait() != 0 for replay in replays)
+    return failed
 
 
 def main():
@@ -765,7 +882,21 @@ def main():
 
     if args.arch:
         jobs = collect_aot_jobs(csv_paths, functools.partial(parse_csv, edges=edges))
-        jobs = [job for job in jobs if job_arch(job) == args.arch]
+        # args.arch is the exact requested target; keep family-matching rows
+        # and retarget them so they compile for that arch (strict -> 0xeb).
+        kept = []
+        for job in jobs:
+            if resolve_target_arch(job_arch(job), {args.arch}) != args.arch:
+                continue
+            # gfx1250-strict disables F4 WMMA (A0 errata): mxfp4 rows hollow.
+            if is_strict_identity(args.arch) and _FP4 in str(
+                job.get("q_dtype_a") or ""
+            ):
+                continue
+            if job_arch(job) != args.arch:
+                job = {**job, "gfx": args.arch}
+            kept.append(job)
+        jobs = kept
         sys.exit(1 if jobs and _replay_arch(jobs, args.arch) else 0)
 
     cache_dir = os.path.expanduser(
@@ -776,11 +907,15 @@ def main():
     print("=" * 72)
     for csv_path in csv_paths:
         print(f"  CSV:          {csv_path}")
-    print(f"  Cache dir:    {cache_dir}")
+    from aiter.ops.flydsl.aot_cache import cache_root
+
+    print(f"  Cache dir:    {cache_dir}  (FlyDSL JIT: <kernel>/*.pkl)")
+    print(f"  AOT entries:  {cache_root()}  (export_to_c: <fingerprint>/<cache>/*.o)")
     print("=" * 72, flush=True)
 
     total_t0 = time.time()
-    failed_archs = run(csv_paths, edges=edges, check=args.check)
+    with fail_build_on_missing_target_feature():
+        failed_archs = run(csv_paths, edges=edges, check=args.check)
     print(f"\n  Total time:   {time.time() - total_t0:.1f}s")
     if failed_archs:
         print("Some replays failed. Check output above for details.")

@@ -36,6 +36,22 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx
 from aiter.utility.base_tuner import GemmCommonTuner
 from aiter.utility.mp_tuner import mp_tuner
 
+_CLI_TO_DTYPES = {"f16": "fp16", "f32": "fp32", "bf16": "bf16", "fp8": "fp8"}
+
+
+def dtype_cell(value) -> str:
+    """A ``--indtype`` / ``--outdtype`` as a tuned table's dtype cell.
+
+    ``value`` is the CLI name (``fp8``) or the torch dtype ``gemm_tuner.py``
+    converts it to before calling the tuner. The cell is ``str`` of the torch
+    dtype (``torch.float8_e4m3fn``, the arch's fp8): the form the shipped
+    tables use and ``tuned_gemm`` compares with ``str(tensor.dtype)``, so a
+    row written as ``dtypes.fp8`` would never be found at runtime.
+    """
+    if isinstance(value, str):
+        value = getattr(dtypes, _CLI_TO_DTYPES[value])
+    return str(value)
+
 
 def generate_data(
     m,
@@ -156,8 +172,12 @@ class Gemm:
         verbose=False,
         rtol=None,
         atol=None,
+        policy=None,
     ):
+        from aiter.utility.selection_policy import active_policy
+
         torch.cuda.empty_cache()
+        self.policy = active_policy() if policy is None else policy
         self.m = m
         self.k = k
         self.n = n
@@ -303,6 +323,7 @@ class Gemm:
             fast_mode == 1,
             timeout=self.timeout,
             verbose=self.verbose,
+            policy=self.policy,
         )
         if fast_mode == 1:
             self.hipb_gtimedf = self.save_topn_result(ret, fast_mode, "hipblaslt")
@@ -360,6 +381,9 @@ class Gemm:
 
     def run_solutions(self):
         self.run_fast_solutions()
+        # The fast screen keeps only topn by latency. A power winner can sit
+        # outside that window, so the accurate pass has to time every solution.
+        self.topn = self.policy.accurate_count(self.topn, len(self.hipb_sols))
         self.functional_get_topn_fastest()
         rets = self.run_best_solutions()
         return rets
@@ -589,16 +613,10 @@ class GemmTuner(GemmCommonTuner):
                 self.untunedf["outdtype"] = self.untunedf["dtype"]
             if "scaleAB" not in self.untunedf.columns:
                 self.untunedf["scaleAB"] = False
-            _cli_to_dtypes = {
-                "f16": "fp16",
-                "f32": "fp32",
-                "bf16": "bf16",
-                "fp8": "fp8",
-            }
             if args.indtype is not None:
-                self.untunedf["dtype"] = f"dtypes.{_cli_to_dtypes[args.indtype]}"
+                self.untunedf["dtype"] = dtype_cell(args.indtype)
             if args.outdtype is not None:
-                self.untunedf["outdtype"] = f"dtypes.{_cli_to_dtypes[args.outdtype]}"
+                self.untunedf["outdtype"] = dtype_cell(args.outdtype)
 
             if args.all_bias:
                 for i in range(len(self.untunedf)):
@@ -705,6 +723,7 @@ class GemmTuner(GemmCommonTuner):
                 num_warmup=self.num_warmup,
                 timeout=args.timeout,
                 verbose=args.verbose,
+                policy=self.policy_for(args),
             )
 
             ret.extend(gemmobj.run_solutions())
@@ -716,8 +735,10 @@ class GemmTuner(GemmCommonTuner):
         return ret
 
     def processResult(self, rets, fast_mode):
+        columns = list(self.columns)
         results = []
-        for info, us, err_ratio in rets:
+        for el in rets:
+            info, us, err_ratio = el
             res_one = []
             solidx = info[1]
             splitK = info[2]
@@ -746,19 +767,26 @@ class GemmTuner(GemmCommonTuner):
             )
             res_one.append(tflops)
             res_one.append(bw)
+            extra, _watt_text = self.policy.result_metrics(el, tflops)
+            for name, values in extra.items():
+                if name not in columns:
+                    columns.append(name)
+                res_one.extend(values)
 
             results.append(res_one)
-        gtimedf = pd.DataFrame(results, columns=self.columns)
-        gtimedf = gtimedf.sort_values(by="us")
+        gtimedf = pd.DataFrame(results, columns=columns)
+        gtimedf = self.policy.sort_frame(gtimedf)
         return gtimedf
 
     def post_process(self, rets, args, topk=-1, fast_mode=False):
         from collections import defaultdict
 
+        policy = self.policy_for(args)
         grouped_rets = defaultdict(list)
 
-        for info, us, max_err_ratio in rets:
-            grouped_rets[info[0]].append((info, us, max_err_ratio))
+        for el in rets:
+            info, _us, _max_err_ratio = el
+            grouped_rets[info[0]].append(el)
 
         grouped_results = list(grouped_rets.items())
         gtimedf_dic = {}
@@ -770,6 +798,7 @@ class GemmTuner(GemmCommonTuner):
                 gtimedf_dic.values(),
                 ignore_index=True,
             )
+            resultsdf = self.power_metrics(resultsdf)
         else:
             resultsdf = pd.DataFrame(self.columns)
         self.save_profile(resultsdf, args.profile_file)
@@ -777,7 +806,7 @@ class GemmTuner(GemmCommonTuner):
         best_gtimedfs = pd.DataFrame(columns=self.columns)
         for key, df in gtimedf_dic.items():
             gtimedf_dic[key] = df[df["err_ratio"] < args.errRatio]
-            best_gtimedf = gtimedf_dic[key].sort_values(by="us")
+            best_gtimedf = policy.sort_frame(gtimedf_dic[key])
 
             if len(gtimedf_dic[key]) == 0:
                 print(">>> No valid hipblaslt solutions found!", flush=True)
@@ -792,7 +821,10 @@ class GemmTuner(GemmCommonTuner):
             else:
                 best_gtimedfs = pd.concat([best_gtimedfs, resultdf1], ignore_index=True)
 
-            print(f"{key} >>> Fastest Solution is \n {resultdf1}", flush=True)
+            print(
+                f"{key} >>> selected ({policy.name}) solution is \n {resultdf1}",
+                flush=True,
+            )
         return best_gtimedfs
 
     def save_profile(self, timedf, profile_file):

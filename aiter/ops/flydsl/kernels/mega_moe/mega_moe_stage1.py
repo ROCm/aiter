@@ -2,15 +2,18 @@
 # Copyright (c) 2025 FlyDSL Project Contributors
 """Fused Stage1 dispatch with FP8/FP4 activation and FP4-weight GEMM1."""
 
+import dataclasses
 import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.compiler.jit_function import _jit_function_cache_key
+import torch
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.runtime.device import get_rocm_arch
+
+from aiter.ops.flydsl.aot_launch import aot_factory
 
 from .. import communication_ops_utils as comm_ops
 from ..kernels_common import ceildiv
@@ -20,7 +23,6 @@ from ..tensor_shim import (
     buf_copy_load,
     ptr_buf_tensor,
 )
-from . import envs
 from .dispatch import (
     DispatchSlot,
     emit_direct_fixed_slot_finalize,
@@ -59,6 +61,38 @@ def _validate_fixed_slot_geometry(
         raise ValueError("fixed-slot dispatch requires the direct EP8/EPR48 layout")
 
 
+def _dispatch_dtype(a_dtype: str) -> torch.dtype:
+    """Payload row dtype of the GEMM1 A dtype (the fused routes' GEMM1 output and GEMM2 stay FP8 for both)."""
+    return torch.float4_e2m1fn_x2 if a_dtype == "fp4" else torch.float8_e4m3fn
+
+
+def stage1_output_nbytes(rows, inter_dim, a_dtype="fp8"):
+    """Bytes of the GEMM1 output for ``rows`` routed rows and of its scale buffer."""
+    out = rows * (inter_dim // 2 if a_dtype == "fp4" else inter_dim)
+    prows = ceildiv(rows, 256) * 256
+    pcols = ceildiv(inter_dim // 32, 8) * 8
+    return out, prows * pcols + inter_dim
+
+
+def stage1_output_buffers(rows, inter_dim, device, a_dtype="fp8", arena=None):
+    """GEMM1 output ``[rows, inter_dim]`` (FP8, or packed FP4) and its scale buffer.
+
+    ``arena``: (output bytes, scale bytes) uint8 tensors to view instead of
+    allocating, shared by routes whose calls never overlap.
+    """
+    out_bytes, osd_bytes = stage1_output_nbytes(rows, inter_dim, a_dtype)
+    if arena is None:
+        out = torch.zeros(out_bytes, dtype=torch.uint8, device=device)
+        osd = torch.zeros(osd_bytes, dtype=torch.uint8, device=device)
+    else:
+        if out_bytes > arena[0].numel() or osd_bytes > arena[1].numel():
+            raise ValueError("the Stage1 output arena is smaller than this route needs")
+        out, osd = arena[0][:out_bytes], arena[1][:osd_bytes]
+    out = out.view(rows, out_bytes // rows)
+    out = out.view(torch.float4_e2m1fn_x2 if a_dtype == "fp4" else torch.float8_e4m3fn)
+    return out, osd
+
+
 def _validate_dispatch_capacity(
     batch_size,
     npes,
@@ -86,7 +120,7 @@ def _validate_dispatch_capacity(
 # fmt: off
 @functools.cache
 def compile_mega_moe_stage1(
-    *, model_dim: int, inter_dim: int, rank: int, experts_per_rank: int, fuse_npes: int, fuse_topk: int,
+    *, model_dim: int, inter_dim: int, experts_per_rank: int, fuse_npes: int, fuse_topk: int,
     fuse_cap: int, fuse_mtpr: int, fuse_scale_dim: int, fixed_slot_dispatch: bool, sort_block_m: int = 32,
     tile_n: int = 256, tile_k: int = 256, num_waves: int = 4, grid_mult: int = 8,
     pipe_weights: bool = True, mfma_amajor: bool = False, swizzle_a: bool = True,
@@ -97,7 +131,6 @@ def compile_mega_moe_stage1(
     tile_state_stride: int = 0, a_dtype: str = "fp8", out_dtype: str = "fp8",
     swiglu_limit: float = 0.0,
     act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
-    bounds_check: bool = False,
     _return_kernel_spec: bool = False,
 ):
     arch = str(get_rocm_arch() or "")
@@ -158,6 +191,13 @@ def compile_mega_moe_stage1(
     if work_shards is not None:
         WORK_SHARDS = int(work_shards)
     assert WORK_SHARDS in (1, 2, 4, 8)
+    NARROW_FINAL_A = (
+        compact_dispatch and model_dim == 5120 and inter_dim == 2304
+        and fuse_npes == 8 and experts_per_rank == 48 and fuse_topk == 6
+        and fuse_mtpr >= 8192 and sort_block_m == 128 and tile_n == 512
+        and NUM_WAVES == 8 and pipe_weights and async_a_copy
+        and a_dtype == "fp8" and out_dtype == "fp8"
+    )
 
     a_lds_size = sort_block_m * A_K_STEP_BYTES
     a_lds_i32 = a_lds_size // 4
@@ -167,7 +207,7 @@ def compile_mega_moe_stage1(
     n_scale_bytes = sort_block_m * (model_dim // 32)
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
-    fz_cap, fz_mtpr, fz_rank = int(fuse_cap), int(fuse_mtpr), int(rank)
+    fz_cap, fz_mtpr = int(fuse_cap), int(fuse_mtpr)
     if fz_npes * fz_mtpr > 1 << 24:
         raise ValueError("MegaMoE v2 source-token encoding exceeds 24 bits")
     if fz_k > 1 << 8:
@@ -205,7 +245,6 @@ def compile_mega_moe_stage1(
     if fixed_slot_dispatch and fz_scale_n_i32 > 64:
         raise ValueError("direct fixed-slot dispatch supports at most 64 packed scale columns")
     fz_enable_scales = fz_scale_bytes > 0
-    fz_safe_end_i32 = (fz_n_i32 // 512) * 512
     _validate_dispatch_capacity(
         fz_mtpr, fz_npes, fz_epr, fz_k, fz_tile_m, fz_nbytes, inter_dim // out_pack, use_tile_resource
     )
@@ -222,12 +261,11 @@ def compile_mega_moe_stage1(
         bc_work: fx.Array[fx.Int8, 16, 16]
         bc_sched: fx.Array[fx.Int8, 16, 16]
 
-    # Compact producers keep two rows in flight (emit_dispatch_payload).
-    FAST_COPY = compact_dispatch and envs.AITER_MEGA_DISPATCH_FAST_COPY
     # Paired GEMM1 K loop for fixed-slot tiles with LDS-DMA A copies; compact
     # prefill is slower with it (its 8-wave tiles already hide the latency).
-    PAIR_K = fixed_slot_dispatch and async_a_copy and envs.AITER_MEGA_S1_FIXED_KPAIR
-    EPI_EVEC = envs.AITER_MEGA_S1_EPI_EVEC
+    PAIR_K = fixed_slot_dispatch and async_a_copy
+    # GEMM1 quant epilogue columns per lane (SiluQuantEpilogue; FP4 output uses 2).
+    EPI_EVEC = 8
     dispatch_path = "fixedslot" if fixed_slot_dispatch else "compact"
     swiglu_suffix = "" if swiglu_limit <= 0 else f"_sl{str(float(swiglu_limit)).replace('.', 'p')}"
     # Activation is baked into the epilogue, so it (and its baked beta/linear_beta)
@@ -239,26 +277,6 @@ def compile_mega_moe_stage1(
     )
     WORK_BATCH = 1
 
-    # Optional hardware bounds checking.  A V# descriptor with a finite
-    # num_records makes the hardware drop out-of-range stores and return zero
-    # for out-of-range loads, so an indexing mistake surfaces as a wrong result
-    # instead of a page fault.  That matters because amdgpu runs with
-    # noretry=1 here: a fault is non-retryable and can leave the queue in a
-    # state only a privileged reset clears.
-    #
-    # Only buffers whose exact allocation is known at this level are bounded.
-    # A bound that is too small would silently clamp a valid access, which is
-    # worse than the fault it replaces, so anything uncertain keeps the
-    # unbounded default.  Notably tile_ready/tile_expected/ready_tile_queue are
-    # allocated as 2 * metadata_blocks while tile_state_stride carries only
-    # metadata_blocks, hence the doubling below.
-    WORK_HEAD_BYTES = 8 * 16 * 4  # workspace["work_head"] = zeros(8 * 16, int32)
-    TILE_STATE_BYTES = tile_state_stride * 2 * 4
-    PER_DESTINATION_BYTES = fz_npes * 4
-
-    def bounded(nbytes):
-        """Keyword arguments pinning a view's V# extent, when enabled."""
-        return {"num_records_bytes": nbytes} if bounds_check else {}
     kernel_name = (
         f"megamoe_stage1_{dispatch_path}_t{sort_block_m}x{tile_n}x{tile_k}"
         f"_a{a_dtype}o{out_dtype}"
@@ -273,12 +291,12 @@ def compile_mega_moe_stage1(
         f"_ix{int(indexed_payload)}"
         f"{swiglu_suffix}"
         f"{act_suffix}"
+        # _ev8b / _fc: the epilogue width and the compact two-row payload copy,
+        # fixed now; kept so kernel names (and AOT caches) stay stable.
         f"_ev{EPI_EVEC}b"
-        f"{'_fc' if FAST_COPY else ''}"
+        f"{'_fc' if compact_dispatch else ''}"
         f"{'_kp2' if PAIR_K else ''}"
-        # Kept in the name so a bounds-checked build never reuses a cached
-        # unbounded kernel, or the reverse.
-        f"{'_bc1' if bounds_check else ''}"
+        f"{'_ac32' if NARROW_FINAL_A else ''}"
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -287,7 +305,7 @@ def compile_mega_moe_stage1(
         sorted_token_ids: fx.Tensor, expert_ids: fx.Tensor, num_valid_ids: fx.Tensor, out_scale: fx.Tensor,
         tokens: fx.Int32, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
         addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_in_sc: fx.Int64, addr_parity: fx.Int64,
-        addr_expected: fx.Int64,
+        addr_expected: fx.Int64, i32_rank: fx.Int32,
     ):
         tid = fx.thread_idx.x
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
@@ -295,8 +313,8 @@ def compile_mega_moe_stage1(
         a_scale_lds = lds.A_scale
         c_tile = _LdsF32View(fx.recast_iter(fx.Float32, lds.pool.ptr))
         disp_rsrc = ptr_buf_tensor(addr_disp, fx.Int64)
-        parity_rsrc = ptr_buf_tensor(addr_parity, fx.Int32, **bounded(4))
-        expected_rsrc = ptr_buf_tensor(addr_expected, fx.Int32, **bounded(8))
+        parity_rsrc = ptr_buf_tensor(addr_parity, fx.Int32)
+        expected_rsrc = ptr_buf_tensor(addr_expected, fx.Int32)
 
         def _disp_ptr(slot):
             return disp_rsrc[fx.Int32(int(slot))]
@@ -372,12 +390,12 @@ def compile_mega_moe_stage1(
                     fx.rocdl.readfirstlane(T.i32, launch_epoch_lane)
                 )
                 if tid < fx.Int32(fz_npes):
-                    peer = (tid + fx.Int32(fz_rank)) % fx.Int32(fz_npes)
+                    peer = (tid + i32_rank) % fx.Int32(fz_npes)
                     comm_ops.fence_system_release()
                     launch_ready_table = ptr_buf_tensor(p_launch_ready, fx.Int64)
                     remote_launch_ready = launch_ready_table[peer]
                     comm_ops.store_i32_system(
-                        remote_launch_ready, fx.Int32(fz_rank), launch_epoch
+                        remote_launch_ready, i32_rank, launch_epoch
                     )
                     comm_ops.wait_i32_until_greater_than(
                         a_launch_ready + fx.Int64(peer) * 4,
@@ -385,11 +403,7 @@ def compile_mega_moe_stage1(
                     )
                     comm_ops.fence_system_acquire()
                 if tid == fx.Int32(0):
-                    # work_shard indexes this at shard * 16 int32s, so an
-                    # out-of-range WORK_SHARDS lands here first.
-                    work_head_rsrc = ptr_buf_tensor(
-                        a_work_head, fx.Int32, **bounded(WORK_HEAD_BYTES)
-                    )
+                    work_head_rsrc = ptr_buf_tensor(a_work_head, fx.Int32)
                     for shard in range_constexpr(WORK_SHARDS):
                         work_head_rsrc[fx.Int32(shard * 16)] = fx.Int32(0)
                     comm_ops.store_i32_system(
@@ -437,7 +451,7 @@ def compile_mega_moe_stage1(
             if const_expr(fixed_slot_dispatch):
                 emit_direct_fixed_slot_payload(
                     num_waves=NUM_WAVES, fz_npes=fz_npes, fz_epr=fz_epr, fz_k=fz_k, fz_cap=fz_cap,
-                    fz_mtpr=fz_mtpr, fz_rank=fz_rank, fz_total_experts=fz_total_experts, fz_nbytes=fz_nbytes,
+                    fz_mtpr=fz_mtpr, rank=i32_rank, fz_total_experts=fz_total_experts, fz_nbytes=fz_nbytes,
                     fz_n_i32=fz_n_i32,
                     fz_scale_n_i32=fz_scale_n_i32, fz_enable_scales=fz_enable_scales, addr_disp=addr_disp,
                     addr_in_tok=addr_in_tok, addr_in_idx=addr_in_idx, addr_in_wts=addr_in_wts, addr_in_sc=addr_in_sc,
@@ -457,17 +471,15 @@ def compile_mega_moe_stage1(
                 producers_per_destination = ptr_buf_tensor(
                     a_payload_blocks_per_destination,
                     fx.Int32,
-                    **bounded(PER_DESTINATION_BYTES),
                 )[producer_destination]
                 chunks_per_destination = ptr_buf_tensor(
                     a_payload_chunks_per_destination,
                     fx.Int32,
-                    **bounded(PER_DESTINATION_BYTES),
                 )[producer_destination]
                 emit_dispatch_payload(
-                    num_waves=NUM_WAVES, fz_epr=fz_epr, fz_k=fz_k, fz_mtpr=fz_mtpr, fz_rank=fz_rank,
+                    num_waves=NUM_WAVES, fz_epr=fz_epr, fz_k=fz_k, fz_mtpr=fz_mtpr, rank=i32_rank,
                     fz_total_experts=fz_total_experts, fz_nbytes=fz_nbytes, fz_n_i32=fz_n_i32,
-                    fz_safe_end_i32=fz_safe_end_i32, fz_scale_n_i32=fz_scale_n_i32,
+                    fz_scale_n_i32=fz_scale_n_i32,
                     fz_enable_scales=fz_enable_scales, addr_disp=addr_disp, addr_in_tok=addr_in_tok,
                     addr_in_idx=addr_in_idx, addr_in_wts=addr_in_wts, addr_in_sc=addr_in_sc,
                     dispatch_blocks=dispatch_blocks,
@@ -476,12 +488,11 @@ def compile_mega_moe_stage1(
                     chunks_per_destination=chunks_per_destination,
                     tile_state_stride=tile_state_stride,
                     indexed_payload=indexed_payload,
-                    fast_copy=FAST_COPY,
                 )
         if const_expr(fixed_slot_dispatch):
             if is_owner:
                 emit_direct_fixed_slot_finalize(
-                    fz_npes=fz_npes, fz_epr=fz_epr, fz_cap=fz_cap, fz_mtpr=fz_mtpr, fz_rank=fz_rank,
+                    fz_npes=fz_npes, fz_epr=fz_epr, fz_cap=fz_cap, fz_mtpr=fz_mtpr, rank=i32_rank,
                     fz_tile_m=fz_tile_m, n_tiles=N_TILES, addr_disp=addr_disp, parity=payload_parity,
                     expected=payload_expected,
                 )
@@ -513,13 +524,9 @@ def compile_mega_moe_stage1(
                 out_rsrc = ptr_buf_tensor(
                     fx.get_iter(out), fx.Int8, num_records_bytes=out_nbytes
                 )
-            elif const_expr(EPI_EVEC == 8):
-                out_rsrc = ptr_buf_tensor(
-                    fx.get_iter(out), fx.Int32, unit_elems=2, num_records_bytes=out_nbytes
-                )
             else:
                 out_rsrc = ptr_buf_tensor(
-                    fx.get_iter(out), fx.Int16, num_records_bytes=out_nbytes
+                    fx.get_iter(out), fx.Int32, unit_elems=2, num_records_bytes=out_nbytes
                 )
         os_rsrc = ptr_buf_tensor(
             fx.get_iter(out_scale), fx.Int8, num_records_bytes=os_nbytes
@@ -535,7 +542,7 @@ def compile_mega_moe_stage1(
             tile_n=tile_n, num_waves=NUM_WAVES, n_per_wave=n_per_wave, wave_id=wave_id,
             m_repeat=M_REPEAT, num_acc_n=NUM_ACC_N, a_k_step_bytes=A_K_STEP_BYTES,
             total_threads=TOTAL_THREADS, k_iters=K_ITERS, a_lds_i32=a_lds_i32,
-            n_tiles=N_TILES, expert_offset=fz_rank * fz_epr, b_cache_modifier=b_cache_modifier,
+            n_tiles=N_TILES, experts_per_rank=fz_epr, b_cache_modifier=b_cache_modifier,
             swizzle_a=swizzle_a, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
             async_a_copy=async_a_copy, use_tile_resource=use_tile_resource,
             pair_k=PAIR_K, evec=EPI_EVEC,
@@ -544,13 +551,14 @@ def compile_mega_moe_stage1(
             row_map_rsrc=srcmap_rsrc,
             source_rows=source_rows,
             a_dtype=a_dtype, out_dtype=out_dtype,
+            narrow_final_a=NARROW_FINAL_A,
             swiglu_limit=swiglu_limit,
             act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
         )
 
         if tid == fx.Int32(0):
             local_plan_ready = disp_rsrc[fx.Int32(int(DispatchSlot.PLAN_READY))]
-            ready_index = payload_parity * fx.Int32(fz_npes) + fx.Int32(fz_rank)
+            ready_index = payload_parity * fx.Int32(fz_npes) + i32_rank
             comm_ops.wait_i32_until_equals(
                 local_plan_ready + fx.Int64(ready_index) * 4, payload_expected)
             # PLAN_READY is published with a system-scope release after the
@@ -568,16 +576,14 @@ def compile_mega_moe_stage1(
         total_work = num_m_tiles * fx.Int32(N_TILES)
         use_ready_order = fx.Int32(0) == 1
         if const_expr(compact_dispatch):
-            max_expert_tiles = ptr_buf_tensor(
-                a_max_expert_tiles, fx.Int32, **bounded(4)
-            )[fx.Int32(0)]
+            max_expert_tiles = ptr_buf_tensor(a_max_expert_tiles, fx.Int32)[
+                fx.Int32(0)
+            ]
             use_ready_order = max_expert_tiles * fx.Int32(4) >= num_m_tiles
 
         def _wait_tile_payload(flat):
             tile_index = flat // fx.Int32(N_TILES)
-            expected_tiles = ptr_buf_tensor(
-                addr_tile_expected, fx.Int32, **bounded(TILE_STATE_BYTES)
-            )[tile_index]
+            expected_tiles = ptr_buf_tensor(addr_tile_expected, fx.Int32)[tile_index]
             comm_ops.wait_i32_until_equals(
                 addr_tile_ready + fx.Int64(tile_index) * 4,
                 expected_tiles,
@@ -714,11 +720,12 @@ def compile_mega_moe_stage1(
         sorted_token_ids: fx.Tensor, expert_ids: fx.Tensor, num_valid_ids: fx.Tensor, out_scale: fx.Tensor,
         tokens: fx.Int32, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
         addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_in_sc: fx.Int64, addr_parity: fx.Int64,
-        addr_expected: fx.Int64, stream: fx.Stream,
+        addr_expected: fx.Int64, i32_rank: fx.Int32, stream: fx.Stream,
     ):
         kernel(
             out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale, tokens,
             addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc, addr_parity, addr_expected,
+            i32_rank,
             value_attrs={
                 "rocdl.waves_per_eu": waves_per_eu_hint,
                 "rocdl.flat_work_group_size": f"{TOTAL_THREADS},{TOTAL_THREADS}",
@@ -737,7 +744,6 @@ def compile_mega_moe_stage1_bundle(
     *,
     model_dim: int,
     inter_dim: int,
-    rank: int,
     experts_per_rank: int,
     fuse_npes: int,
     fuse_topk: int,
@@ -752,7 +758,6 @@ def compile_mega_moe_stage1_bundle(
     act: str = "silu",
     situ_beta: float = 1.0,
     situ_linear_beta: float = 1.0,
-    bounds_check: bool = False,
     a_dtype: str = "fp8",
     out_dtype: str = "fp8",
 ):
@@ -763,7 +768,6 @@ def compile_mega_moe_stage1_bundle(
         compile_mega_moe_stage1(
             model_dim=model_dim,
             inter_dim=inter_dim,
-            rank=rank,
             experts_per_rank=experts_per_rank,
             fuse_npes=fuse_npes,
             fuse_topk=fuse_topk,
@@ -794,20 +798,11 @@ def compile_mega_moe_stage1_bundle(
             situ_linear_beta=situ_linear_beta,
             a_dtype=a_dtype,
             out_dtype=out_dtype,
-            bounds_check=bounds_check,
             _return_kernel_spec=True,
         )
         for config in variants
     )
-    # FlyDSL treats tuples as scalar closure values when it builds the JIT
-    # manager key.  A tuple of KernelFunction objects therefore hashes their
-    # process-local repr (including object addresses), which makes an AOT
-    # artifact impossible to reuse in a service process.  Keep the executable
-    # objects in a list and capture stable dependency fingerprints separately.
     kernels = [spec.kernel for spec in specs]
-    kernel_cache_keys = tuple(
-        _jit_function_cache_key(spec.kernel._original_func) for spec in specs
-    )
     grid_xs = tuple(spec.grid_x for spec in specs)
     block_xs = tuple(spec.block_x for spec in specs)
     waves_per_eu = tuple(spec.waves_per_eu_hint for spec in specs)
@@ -832,10 +827,11 @@ def compile_mega_moe_stage1_bundle(
         addr_in_sc: fx.Int64,
         addr_parity: fx.Int64,
         addr_expected: fx.Int64,
+        i32_rank: fx.Int32,
         variant_id: fx.Int32,
         stream: fx.Stream,
     ):
-        for index in range_constexpr(len(kernel_cache_keys)):
+        for index in range_constexpr(len(kernels)):
             if variant_id == fx.Int32(index):
                 kernels[index](
                     out,
@@ -856,6 +852,7 @@ def compile_mega_moe_stage1_bundle(
                     addr_in_sc,
                     addr_parity,
                     addr_expected,
+                    i32_rank,
                     value_attrs={
                         "rocdl.waves_per_eu": waves_per_eu[index],
                         "rocdl.flat_work_group_size": (
@@ -871,6 +868,31 @@ def compile_mega_moe_stage1_bundle(
     return launch
 
 
+@aot_factory("mega_moe_stage1_bundle")
+@functools.cache
+def _stage1_bundle_launcher(*, variants: tuple, **compile_kw):
+    """compile_mega_moe_stage1_bundle's launcher, with ``variants`` given as
+    the field values of each Stage1Config (_variant_fields), which the AOT
+    cache can key."""
+    return compile_mega_moe_stage1_bundle(
+        variants=tuple(Stage1Config(*fields) for fields in variants), **compile_kw
+    )
+
+
+@functools.cache
+def _variant_fields(variants: tuple) -> tuple:
+    return tuple(
+        tuple(getattr(config, f.name) for f in dataclasses.fields(config))
+        for config in variants
+    )
+
+
+def _stage1_bundle_lazy(compile_kw: dict):
+    """The launch handle of compile_mega_moe_stage1_bundle(**compile_kw)."""
+    variants = _variant_fields(tuple(compile_kw["variants"]))
+    return _stage1_bundle_launcher.lazy(**{**compile_kw, "variants": variants})
+
+
 def run_mega_moe_stage1(out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale,
     tokens, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc,
     addr_parity, addr_expected, stream, *, model_dim, inter_dim, rank, experts_per_rank, fuse_npes,
@@ -881,9 +903,9 @@ def run_mega_moe_stage1(out, x, w, scale_x, scale_w, sorted_token_ids, expert_id
     b_nt=-1, work_shards=None,
     payload_chunk_rows=0, tile_state_stride=0,
     a_dtype="fp8", out_dtype="fp8",
-    swiglu_limit=0.0, act="silu", situ_beta=1.0, situ_linear_beta=1.0, bounds_check=False):
+    swiglu_limit=0.0, act="silu", situ_beta=1.0, situ_linear_beta=1.0):
     launch = compile_mega_moe_stage1(
-        model_dim=model_dim, inter_dim=inter_dim, rank=rank, experts_per_rank=experts_per_rank,
+        model_dim=model_dim, inter_dim=inter_dim, experts_per_rank=experts_per_rank,
         fuse_npes=fuse_npes, fuse_topk=fuse_topk, fuse_cap=fuse_cap, fuse_mtpr=fuse_mtpr,
         fuse_scale_dim=fuse_scale_dim, fixed_slot_dispatch=fixed_slot_dispatch,
         sort_block_m=sort_block_m, tile_n=tile_n, tile_k=tile_k, num_waves=num_waves,
@@ -893,12 +915,11 @@ def run_mega_moe_stage1(out, x, w, scale_x, scale_w, sorted_token_ids, expert_id
         b_nt=b_nt, work_shards=work_shards, payload_chunk_rows=payload_chunk_rows,
         tile_state_stride=tile_state_stride, a_dtype=a_dtype, out_dtype=out_dtype,
         swiglu_limit=swiglu_limit, act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
-        bounds_check=bounds_check,
     )
     _run_compiled(
         launch, out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale,
         tokens, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc,
-        addr_parity, addr_expected, stream,
+        addr_parity, addr_expected, fx.Int32(rank), stream,
     )
 
 
@@ -923,12 +944,14 @@ def run_mega_moe_stage1_bundle(
     addr_expected,
     variant_id,
     stream,
+    *,
+    rank,
     **compile_kw,
 ):
     variants = tuple(compile_kw["variants"])
     if not 0 <= int(variant_id) < len(variants):
         raise ValueError(f"invalid Stage1 bundle variant_id={variant_id}")
-    launch = compile_mega_moe_stage1_bundle(**compile_kw)
+    launch = _stage1_bundle_lazy(compile_kw)
     _run_compiled(
         launch,
         out,
@@ -949,6 +972,7 @@ def run_mega_moe_stage1_bundle(
         addr_in_sc,
         addr_parity,
         addr_expected,
+        fx.Int32(rank),
         fx.Int32(variant_id),
         stream,
     )
@@ -975,10 +999,12 @@ def preload_mega_moe_stage1_bundle(
     addr_expected,
     variant_id,
     stream,
+    *,
+    rank,
     **compile_kw,
 ):
     """Compile and load the complete Stage1 bundle without dispatching it."""
-    launch = compile_mega_moe_stage1_bundle(**compile_kw)
+    launch = _stage1_bundle_lazy(compile_kw)
     return _preload_compiled(
         launch,
         out,
@@ -999,6 +1025,7 @@ def preload_mega_moe_stage1_bundle(
         addr_in_sc,
         addr_parity,
         addr_expected,
+        fx.Int32(rank),
         fx.Int32(variant_id),
         stream,
     )

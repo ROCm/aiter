@@ -54,11 +54,14 @@ Grid  : (tiles_per_expert, E, 1)   -- tiles_per_expert = max_m // (wmma_rep*16)
 Block : (BLOCK_THREADS, 1, 1)
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import Int32
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
@@ -92,6 +95,8 @@ def _emit_preshuffle_dword(gather, map_p, src_p, grow, sd, src_dwords):
     return src_p[grow * src_dwords + sd]
 
 
+@aot_factory("moe_scatter_copy_preshuffle_scale")
+@functools.cache
 def build_moe_scatter_copy_preshuffle_scale_module(
     row_bytes: int, wmma_rep: int, scale_k_per_tile: int, gather: bool = True
 ):
