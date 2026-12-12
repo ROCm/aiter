@@ -1,0 +1,98 @@
+{
+    "head_dim": 256,
+    "topk": 2051,
+    "max_rows": 128,
+    "head_layouts": [
+        [
+            16,
+            2
+        ],
+        [
+            8,
+            1
+        ],
+        [
+            4,
+            1
+        ]
+    ],
+    "page_sizes": [
+        1,
+        16,
+        64
+    ],
+    "tiles": {
+        "N_LEQ_1": {
+            "KV_SPLITS": 64,
+            "BLOCK_N": 64,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "kpack": 2,
+            "max_preload_width": 512
+        },
+        "N_LEQ_5": {
+            "KV_SPLITS": 64,
+            "BLOCK_N": 32,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 3,
+            "kpack": 2,
+            "max_preload_width": 512
+        },
+        "N_LEQ_8": {
+            "KV_SPLITS": 32,
+            "BLOCK_N": 32,
+            "num_warps": 4,
+            "num_stages": 1,
+            "waves_per_eu": 3,
+            "kpack": 2,
+            "max_preload_width": 512
+        },
+        "N_LEQ_10": {
+            "KV_SPLITS": 64,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "kpack": 2,
+            "max_preload_width": 512
+        },
+        "N_LEQ_20": {
+            "KV_SPLITS": 32,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "kpack": 2,
+            "max_preload_width": 512
+        },
+        "N_LEQ_40": {
+            "KV_SPLITS": 16,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "kpack": 2,
+            "max_preload_width": 512
+        },
+        "N_LEQ_256": {
+            "KV_SPLITS": 8,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "kpack": 2,
+            "max_preload_width": 512
+        },
+        "any": {
+            "KV_SPLITS": 8,
+            "BLOCK_N": 16,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 0,
+            "kpack": 2,
+            "max_preload_width": 512
+        }
+    }
+}
