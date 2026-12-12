@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import itertools
 import json
 import os
 import sys
@@ -260,16 +261,40 @@ def _run(signature, m) -> None:
 _REFUSED = "refused"  # the runtime refuses this M
 _OTHER_BACKEND = "other backend"  # a launch the dry run does not follow
 _FAILED = "failed"  # the replay itself broke
-# Built-in errors an entry raises for a call it does not take: a skip of that M.
-_REFUSALS = (ValueError, RuntimeError, NotImplementedError, AssertionError)
+# Built-in errors aiter's host code raises for a call it does not take: a
+# skip of that M. The same types raised anywhere else (FakeTensor limits,
+# torch internals, the dry run's own mocks) are the replay breaking.
+_REFUSALS = (ValueError, RuntimeError, NotImplementedError)
+
+
+def _raised_in_aiter(error: BaseException) -> bool:
+    """Whether the innermost Python frame of ``error`` is aiter host code
+    (not the replay machinery under ``aiter.aot``)."""
+    module, tb = "", error.__traceback__
+    while tb is not None:
+        module = tb.tb_frame.f_globals.get("__name__", "")
+        tb = tb.tb_next
+    return module.startswith("aiter.") and not module.startswith("aiter.aot.")
 
 
 def _verdict(error: BaseException) -> str:
+    from torch._subclasses import fake_tensor
+
     from aiter.aot.flydsl.dry_run import GpuRuntimeReached, OtherBackend
 
     if isinstance(error, OtherBackend):
         return _OTHER_BACKEND
-    if isinstance(error, _REFUSALS) and not isinstance(error, GpuRuntimeReached):
+    if isinstance(
+        error,
+        (
+            GpuRuntimeReached,
+            fake_tensor.DataDependentOutputException,
+            fake_tensor.DynamicOutputShapeException,
+            fake_tensor.UnsupportedOperatorException,
+        ),
+    ):
+        return _FAILED
+    if isinstance(error, _REFUSALS) and _raised_in_aiter(error):
         return _REFUSED
     return _FAILED
 
@@ -310,14 +335,17 @@ def _replay_point(m=None, only=None, share=None) -> dict:
         collect = requested_entries()
     entries = kernels = None
     try:
-        with requested_kernels() as kernels, collect as entries:
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(
-                    dry_run(_ARCH, _CU, name=device.get("name"), python_ops=True)
-                )
-                if _ENTRY.context:
-                    stack.enter_context(resolve(_ENTRY.context)())
-                _run_each_answer(signature, m)
+        with (
+            requested_kernels() as kernels,
+            collect as entries,
+            contextlib.ExitStack() as stack,
+        ):
+            stack.enter_context(
+                dry_run(_ARCH, _CU, name=device.get("name"), python_ops=True)
+            )
+            if _ENTRY.context:
+                stack.enter_context(resolve(_ENTRY.context)())
+            _run_each_answer(signature, m)
     except Exception as error:  # noqa: BLE001  judged by its verdict
         verdict = _verdict(error)
         if verdict != _OTHER_BACKEND:
@@ -390,7 +418,7 @@ def _pairs(named: dict) -> list:
     told = sorted(m for m, r in named.items() if m is not None and not r.get("fatal"))
     return [
         (low, high)
-        for low, high in zip(told, told[1:])
+        for low, high in itertools.pairwise(told)
         if high - low >= 2 and _identity(named[low]) != _identity(named[high])
     ]
 

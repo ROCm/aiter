@@ -166,6 +166,11 @@ from aiter.moev2.shapes import (  # noqa: F401
     get_padded_M,
     nextPow2,
 )
+from aiter.ops.flydsl.call_warm_up import (
+    MOE_REPLAY,
+    ORDINARY_STAGE2,
+    replayed_entry,
+)
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
@@ -174,11 +179,6 @@ from aiter.ops.flydsl.moe_common import (
     _flydsl_stage2_fp8_enabled,
     _mxfp4_intermediate_enabled,
     get_flydsl_activation_name,
-)
-from aiter.ops.flydsl.call_warm_up import (
-    MOE_REPLAY,
-    ORDINARY_STAGE2,
-    replayed_entry,
 )
 from aiter.ops.flydsl.mxfp4_kname import (  # noqa: F401
     _is_mxfp4_kname,

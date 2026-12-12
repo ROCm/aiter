@@ -284,9 +284,10 @@ entries beneath their routed custom ops.
   `AITER_FLYDSL_AOT_WARM_UP_MAX_M`, tuned M of the tables the call read,
   padded-M tiers; GEMMs also every tile edge), bisects between M that
   request different kernels, and builds each missing entry once. A
-  `ValueError`/`RuntimeError`/`NotImplementedError`/`AssertionError` raised
-  by the entry at some M is the runtime refusing that M (skipped); any other
-  error fails the replay, which is then not stamped.
+  `ValueError`/`RuntimeError`/`NotImplementedError` whose innermost frame is
+  aiter host code (outside `aiter.aot`) is the runtime refusing that M
+  (skipped). The same raised by torch, FakeTensor or the dry run, and any
+  other error, fails the replay, which is then not stamped.
 - **Stamp** `warm_up/call-<entry>-<digest>.<deps>.done` holds what the
   replay depended on: the aiter sources it imported, the variables they
   name, and the tuned tables it read (`AITER_CONFIGS.reads`), each with its

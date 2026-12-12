@@ -130,10 +130,10 @@ def ordinary_stage2(*, ordinary_stage2, stage2_args, stage2_kwargs):
 
 
 ORDINARY_STAGE2 = f"{__name__}:ordinary_stage2"
-MOE_REPLAY = dict(
-    prepare="aiter.aot.flydsl.moe:_load_host_helpers",
-    context="aiter.aot.flydsl.call_replay:host_context",
-)
+MOE_REPLAY = {
+    "prepare": "aiter.aot.flydsl.moe:_load_host_helpers",
+    "context": "aiter.aot.flydsl.call_replay:host_context",
+}
 
 
 def _declare(name: str, fn, kind: str, declared: dict) -> Entry:
@@ -370,9 +370,10 @@ def _watcher(original, what: str, build: bool):
 
     @functools.wraps(original)
     def watched(*args, **kwargs):
-        if _local.call is not None or (build and _warn_unwarmed):
-            if not fly_env.compile.compile_only:
-                check_launch(_kernel_name(what, args, kwargs), what, settle, build)
+        if (
+            _local.call is not None or (build and _warn_unwarmed)
+        ) and not fly_env.compile.compile_only:
+            check_launch(_kernel_name(what, args, kwargs), what, settle, build)
         return original(*args, **kwargs)
 
     return watched
@@ -463,7 +464,7 @@ def _known(signature: CallSignature) -> _Settled | None:
     settled = _settled.get((signature.digest(), root))
     if settled is not None and settled.holds():
         return settled
-    for digest, held_root in list(_replayed):
+    for digest, held_root in _replayed:
         settled = _settled.get((digest, held_root))
         if (
             settled is not None
@@ -646,8 +647,8 @@ def _device_info() -> tuple:
 
         if torch.cuda.is_available():
             return _device_info_cached(torch.cuda.current_device())
-    except Exception:  # noqa: BLE001  no device: the warm-up is skipped
-        pass
+    except Exception:  # no device: the warm-up is skipped
+        logger.debug("FlyDSL call warm-up: no device info", exc_info=True)
     return ()
 
 

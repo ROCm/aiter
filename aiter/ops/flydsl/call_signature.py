@@ -328,7 +328,7 @@ class CallSignature:
         }
 
     @classmethod
-    def from_json(cls, data: dict) -> "CallSignature":
+    def from_json(cls, data: dict) -> CallSignature:
         if data.get("format") != FORMAT:
             raise ValueError(f"a call signature of format {data.get('format')!r}")
         return cls(
@@ -471,7 +471,7 @@ def layout(spec: TensorSpec, m: int | None) -> tuple:
 def _same_tensor(known: TensorSpec, spec: TensorSpec, m: int) -> bool:
     if known == spec:
         return True
-    blank = dict(shape=(), strides=(), order=(), token_dim=None, token_pad=1)
+    blank = {"shape": (), "strides": (), "order": (), "token_dim": None, "token_pad": 1}
     if dataclasses.replace(known, **blank) != dataclasses.replace(spec, **blank):
         return False
     (shape, strides), (other, other_strides) = layout(known, m), layout(spec, m)
@@ -489,9 +489,12 @@ def covers(known: CallSignature, signature: CallSignature) -> bool:
         signature.max_m,
     ):
         return False
-    if signature.m is not None and signature.m > signature.max_m:
-        if signature.m != known.m:
-            return False
+    if (
+        signature.m is not None
+        and signature.m > signature.max_m
+        and signature.m != known.m
+    ):
+        return False
     if signature.m is None or len(known.args) != len(signature.args):
         return known.args == signature.args
     for (name, a), (other, b) in zip(known.args, signature.args):

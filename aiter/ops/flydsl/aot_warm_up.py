@@ -638,10 +638,12 @@ def _warm_up_table(module_name: str, csv_path: str) -> str | None:
         outcome = _replay(module_name, (csv_path,), arch, cu, stamp, _workers(), config)
         # The stamp is named after the table as it was read here, and the
         # replay read it after that: one that changed meanwhile has no stamp.
-        if outcome == WARMED_UP:
-            if _stamp(module_name, (csv_path,), target, False) != stamp:
-                stamp.unlink(missing_ok=True)
-                logger.info(f"FlyDSL AOT warm-up: {csv_path} changed while it ran")
+        if (
+            outcome == WARMED_UP
+            and _stamp(module_name, (csv_path,), target, False) != stamp
+        ):
+            stamp.unlink(missing_ok=True)
+            logger.info(f"FlyDSL AOT warm-up: {csv_path} changed while it ran")
         return outcome
 
     return _run_once(csv_path, stamp, replay)
