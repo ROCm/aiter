@@ -507,6 +507,48 @@ void all_gather(fptr_t _fa,
     _all_gather(_fa, actual_inp, actual_out, numel, dtype, last_dim_size, dim);
 }
 
+void all_to_all(fptr_t _fa,
+                const aiter_tensor_t& inp,
+                const aiter_tensor_t& out,
+                int64_t reg_inp_ptr,
+                int64_t reg_inp_bytes,
+                bool stage,
+                bool gather_last)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa            = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    const int ws       = fa->world_size_;
+    if(inp.dim() != 2 || inp.size(0) % ws != 0)
+        throw std::runtime_error("gfx1250 all_to_all: inp must be 2D with world_size row blocks");
+    const int64_t bytes     = inp.numel() * inp.element_size();
+    const int64_t row_bytes = inp.size(1) * inp.element_size();
+    if(out.numel() * out.element_size() != bytes)
+        throw std::runtime_error("gfx1250 all_to_all: out must hold as many bytes as inp");
+    if(bytes == 0)
+        return;
+
+    void* src       = inp.data_ptr();
+    int64_t src_off = 0;
+    char* pool      = reinterpret_cast<char*>(reg_inp_ptr);
+    if(stage)
+    {
+        if(reg_inp_ptr == 0 || bytes > reg_inp_bytes)
+            throw std::runtime_error("registered buffer is too small to contain the input");
+        HIP_CALL(hipMemcpyAsync(pool, src, bytes, hipMemcpyDeviceToDevice, stream));
+        src = pool;
+    }
+    else if(pool != nullptr && reinterpret_cast<char*>(src) >= pool &&
+            reinterpret_cast<char*>(src) + bytes <= pool + reg_inp_bytes)
+    {
+        // a view of the registered pool (CustomAllreduce.input_buffer): the
+        // peers resolve the pool, then the same offset into it
+        src_off = reinterpret_cast<char*>(src) - pool;
+        src     = pool;
+    }
+    fa->all_to_all(stream, src, src_off, out.data_ptr(), bytes / ws, row_bytes, gather_last);
+}
+
 void all_reduce(fptr_t _fa,
                 const aiter_tensor_t& inp,
                 const aiter_tensor_t& out,

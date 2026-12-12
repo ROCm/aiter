@@ -29,6 +29,10 @@ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
     m.def("all_gather", &aiter::all_gather,
           py::arg("_fa"), py::arg("inp"), py::arg("out"),
           py::arg("dim"), py::arg("reg_inp_ptr"), py::arg("reg_inp_bytes"));
+    m.def("all_to_all", &aiter::all_to_all,
+          py::arg("_fa"), py::arg("inp"), py::arg("out"),
+          py::arg("reg_inp_ptr"), py::arg("reg_inp_bytes"),
+          py::arg("stage"), py::arg("gather_last"));
     m.def("fused_allreduce_rmsnorm", &aiter::fused_allreduce_rmsnorm,
           py::arg("_fa"), py::arg("inp"), py::arg("res_inp"), py::arg("res_out"),
           py::arg("out"), py::arg("w"), py::arg("eps"),

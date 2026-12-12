@@ -1335,6 +1335,7 @@ class CustomAllreduce:
             self._ops_all_reduce_one_shot = None
             self._ops_all_gather = ops.all_gather_gfx1250
             self._ops_all_gather_lastdim_add = None
+            self._ops_all_to_all = ops.all_to_all_gfx1250
             self._ops_reduce_scatter = ops.reduce_scatter_gfx1250
             self._ops_dcp_merge = ops.dcp_merge_gfx1250
             self._ops_fused_ar_rms = ops.fused_allreduce_rmsnorm_gfx1250
@@ -1364,6 +1365,7 @@ class CustomAllreduce:
             self._ops_all_reduce_one_shot = ops.all_reduce_one_shot
             self._ops_all_gather = None
             self._ops_all_gather_lastdim_add = ops.all_gather_lastdim_add
+            self._ops_all_to_all = None  # gfx9: a2a_op (sp_head_exchange module)
             self._ops_reduce_scatter = ops.reduce_scatter
             self._ops_dcp_merge = None
             self._ops_fused_ar_rms = ops.fused_allreduce_rmsnorm
@@ -3480,20 +3482,25 @@ class CustomAllreduce:
         return out
 
     # ---- all-to-all -------------------------------------------------------
-    # Sync blocks of one all-to-all launch (one block per CU). Timed on MI355X
-    # TP4, see op_tests/multigpu_tests/test_custom_all_to_all.py.
+    # Sync blocks of one gfx9 all-to-all launch (one block per CU). Timed on
+    # MI355X TP4, see op_tests/multigpu_tests/test_custom_all_to_all.py. The
+    # gfx1250 launch sizes itself (CustomAllreduce::all_to_all).
     _A2A_BLOCKS: ClassVar[int] = 32
 
     def _a2a_transport_ok(self) -> bool:
-        """The all-to-all kernel runs on the IPC transport of gfx9 only."""
-        return (
-            not self.disabled
-            and not self._is_gfx1250
-            and not self._use_vmm
-            and not self._use_symm_mem
-            and self.world_size in CustomAllreduce._GATHER_SCATTER_WORLD_SIZES
-            and (self.world_size == 2 or self.fully_connected)
-        )
+        """gfx9: the sp_head_exchange kernel, on the IPC transport only.
+        gfx1250: a2a_gfx1250 (custom_all_reduce_gfx1250.cuh), on every gfx1250
+        transport -- it reads the peers through the same RankData as the
+        gfx1250 all-gather."""
+        if (
+            self.disabled
+            or self.world_size not in CustomAllreduce._GATHER_SCATTER_WORLD_SIZES
+            or not (self.world_size == 2 or self.fully_connected)
+        ):
+            return False
+        if self._is_gfx1250:
+            return getattr(self, "_ops_all_to_all", None) is not None
+        return not self._use_vmm and not self._use_symm_mem
 
     @staticmethod
     def _a2a_matrix_ok(t: torch.Tensor, world_size: int) -> bool:
@@ -3517,6 +3524,8 @@ class CustomAllreduce:
         boundaries)."""
         if not self._a2a_transport_ok():
             return False
+        if scales is not None and self._is_gfx1250:
+            return False  # the gfx1250 kernel moves one matrix a launch
         mats = [inp] if scales is None else [inp, scales]
         if any(not self._a2a_matrix_ok(t, self.world_size) for t in mats):
             return False
@@ -3615,6 +3624,18 @@ class CustomAllreduce:
         def _bytes(t):
             return None if t is None else t.view(torch.uint8)
 
+        if self._is_gfx1250:
+            # (should_custom_a2a turned scales away on gfx1250)
+            self._ops_all_to_all(
+                self._ptr,
+                _bytes(inp),
+                _bytes(out),
+                pool.data_ptr,
+                pool.max_size,
+                stage,
+                gather_last,
+            )
+            return out
         a2a_op(
             self._ptr,
             _bytes(inp),

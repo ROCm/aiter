@@ -54,6 +54,18 @@ void all_gather(fptr_t _fa,
                 int64_t dim,
                 int64_t reg_inp_ptr,
                 int64_t reg_inp_bytes);
+// All-to-all of the world_size row blocks of a contiguous 2D inp (block j to
+// rank j). gather_last: out [rows, world_size * C] (block of rank r at columns
+// r * C ..); else out [world_size * rows, C]. stage: copy inp into the
+// registered pool (reg_inp_ptr, reg_inp_bytes) first; otherwise inp is read in
+// place (a view of that pool, a registered buffer, or one captured now).
+void all_to_all(fptr_t _fa,
+                const aiter_tensor_t& inp,
+                const aiter_tensor_t& out,
+                int64_t reg_inp_ptr,
+                int64_t reg_inp_bytes,
+                bool stage,
+                bool gather_last);
 void fused_allreduce_rmsnorm(fptr_t _fa,
                              const aiter_tensor_t& inp,
                              const aiter_tensor_t& res_inp,
