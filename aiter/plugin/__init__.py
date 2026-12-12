@@ -596,6 +596,17 @@ def _config() -> _Config:
 
 _CUSTOM_OP_NAMESPACE = "aiter_routed"
 _custom_op_library: Any = None
+_routed_bodies_real = False
+
+
+def run_routed_bodies_for_real(enabled: bool) -> bool:
+    """Make a registered routed op run its routed body instead of its fake
+    under FakeTensorMode, so an AOT dry run reaches the host code that picks
+    and compiles kernels. Returns the previous setting."""
+    global _routed_bodies_real
+    previous = _routed_bodies_real
+    _routed_bodies_real = enabled
+    return previous
 
 
 def _as_custom_op(
@@ -663,6 +674,13 @@ def _as_custom_op(
         logger.debug("plugin: %s stays traced, no schema: %s", op, error)
         return None
 
+    # Only FakeTensorMode reaches the fake, so eager calls pay nothing for this.
+    @wraps(fake)
+    def fake_or_body(*args: Any, **kwargs: Any) -> Any:
+        if _routed_bodies_real:
+            return routed(*args, **kwargs)
+        return fake(*args, **kwargs)
+
     name = op.replace(".", "_")
     try:
         global _custom_op_library
@@ -671,7 +689,7 @@ def _as_custom_op(
         _custom_op_library.define(f"{name}{schema}")
         for backend in ("CPU", "CUDA"):
             _custom_op_library.impl(name, routed, backend)
-        register_fake(f"{_CUSTOM_OP_NAMESPACE}::{name}", fake)
+        register_fake(f"{_CUSTOM_OP_NAMESPACE}::{name}", fake_or_body)
     except Exception as error:  # noqa: BLE001 -- degrade on anything
         logger.debug("plugin: %s stays traced, registration failed: %s", op, error)
         return None
