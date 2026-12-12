@@ -558,7 +558,7 @@ def test_ep4_route_for_every_max_tokens(mtpr):
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize(
-    "layout", ("ep8", "ep4", "ep2", "ep8f", "ep8r32", "ep4r64", "ep2r32")
+    "layout", ("ep8", "ep4", "ep2", "ep8f", "ep8r32", "ep4r64", "ep2r32", "k3")
 )
 def test_large_m_buffers_fit_32bit_offsets(layout, quant):
     """Every large-input capacity keeps its buffer-resource views inside 32-bit offsets and its encodings in
@@ -578,7 +578,10 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
         "ep8r32": (8, 52, 5120, 2304),
         "ep4r64": (4, 112, 5120, 2304),
         "ep2r32": (2, 208, 5120, 2304),
+        # EP8 Kimi-K3, top-16.
+        "k3": (8, 112, 3584, 3072),
     }[layout]
+    topk = 16 if layout == "k3" else 6
     a_dtype = "fp4" if quant == "a4w4" else "fp8"
     # Packed FP4 payload rows hold two values a byte.
     row_bytes = model_dim // 2 if a_dtype == "fp4" else model_dim
@@ -598,7 +601,7 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
                 model_dim=model_dim,
                 inter_dim=inter_dim,
                 experts=world_size * epr,
-                topk=6,
+                topk=topk,
                 max_tok_per_rank=mtpr,
                 a_dtype=a_dtype,
             )
@@ -614,7 +617,7 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
             config,
             model_dim=model_dim,
             inter_dim=inter_dim,
-            topk=6,
+            topk=topk,
             npes=world_size,
             mtpr=mtpr,
             experts_per_rank=epr,
@@ -622,6 +625,9 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
         )
         spec = dict(s2_spec)
         assert spec["comb_inp_nbytes"] < 1 << 31, (layout, mtpr)
+        if layout == "k3" and mtpr == MAX_MTPR_CLASS:
+            # The closest to the ABI of any layout: 9.4% below 2^31 (derive_stage2_emit_constants).
+            assert spec["comb_inp_nbytes"] == 1_946_157_056
         assert world_size * mtpr <= 1 << 24, (layout, mtpr)
         k1, k2 = config.fused_stage1, config.fused_stage2
         if k1.tag_counts:
@@ -637,10 +643,15 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
             )
             assert nbytes < 1 << 31, (layout, mtpr)
         if k2.skip_pad:
-            # GEMM2's claim-outcome bytes (one an m-block) fit in the A-scale LDS; m-blocks grow with the experts.
+            # GEMM2's claim-outcome bytes (one a claimed m-block, an m-tile with ungated 128-row units: the
+            # kernel's G2_CLASS_N) fit in the A-scale LDS; m-blocks grow with the experts.
             short_rows = spec.get("g1_short_rows", 0) if spec.get("g1_fold_tail") else 0
             scale_bytes = (config.stage1.sort_block_m + short_rows) * (model_dim // 32)
-            assert 32 + spec["max_g2_m_blocks"] <= scale_bytes, (layout, mtpr)
+            u128 = spec.get("g2_u128")
+            class_n = spec["max_g2_m_blocks"]
+            if u128 and not (int(u128[0]) == 2 and bool(u128[3])):
+                class_n = -(-class_n // 2)
+            assert 32 + class_n <= scale_bytes, (layout, mtpr)
 
 
 @pytest.mark.parametrize("mtpr", MTPRS)
@@ -1394,7 +1405,29 @@ _ROUTED_LAYOUTS = {
         for world, redundants in V41_FLASH_REDUNDANT.items()
         for redundant in redundants
     },
+    # EP8 Kimi-K3: 896 experts (112 a rank), 3584x3072 (_ROUTED_INSTANCE_KW: top-16, SiTUv2).
+    "kimi_k3_ep8": {
+        "world_size": 8,
+        "experts_per_rank": 112,
+        "model_dim": 3584,
+        "inter_dim": 3072,
+    },
 }
+# The MegaMoEV2 arguments besides the shape a routed layout's instance takes: top-6 with SwiGLU clamped at 10 unless
+# listed; EP8 Kimi-K3 runs top-16 with SiTUv2 (the K3 checkpoint's constants) without a clamp.
+_ROUTED_INSTANCE_KW = {
+    "kimi_k3_ep8": {
+        "topk": 16,
+        "swiglu_limit": 0.0,
+        "act": "situv2",
+        "situ_beta": 4.0,
+        "situ_linear_beta": 25.0,
+    },
+}
+
+
+def _routed_instance_kw(layout):
+    return _ROUTED_INSTANCE_KW.get(layout, {"topk": 6, "swiglu_limit": 10.0})
 
 
 @pytest.mark.parametrize("mtpr", (128, 1024, 4096, 8192, 16384, 32768))
@@ -1404,7 +1437,8 @@ def test_routed_instance_routes(layout, quant, mtpr):
     """A routed instance (built offline, as the AOT replay does) serves up to 512 rows a rank through the
     small-input route and, at a large-input capacity, every other call through the large-input route, for both
     quants. The A4W4 fused routes send FP4 payload rows and write an FP8 GEMM1 output, which the shared
-    GEMM1-output arena must hold (the staged A4W4 route writes FP4)."""
+    GEMM1-output arena must hold (the staged A4W4 route writes FP4). A SiTUv2 layout (EP8 Kimi-K3) passes its act
+    and constants to both fused runtimes."""
     import torch
 
     from aiter.aot.flydsl import mega_moe as aot
@@ -1419,6 +1453,8 @@ def test_routed_instance_routes(layout, quant, mtpr):
     shape = _ROUTED_LAYOUTS[layout]
     world, epr = shape["world_size"], shape["experts_per_rank"]
     model_dim, inter_dim = shape["model_dim"], shape["inter_dim"]
+    inst = _routed_instance_kw(layout)
+    topk = inst["topk"]
     job = {"experts_per_rank": epr, "model_dim": model_dim, "inter_dim": inter_dim}
     device = torch.device("cuda", 0)
     with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
@@ -1430,14 +1466,19 @@ def test_routed_instance_routes(layout, quant, mtpr):
             model_dim=model_dim,
             inter_dim=inter_dim,
             experts=world * epr,
-            topk=6,
             quant=quant,
             max_tok_per_rank=mtpr,
-            swiglu_limit=10.0,
             routed=True,
+            **inst,
             **aot._weights(job, device),
         )
     plan = moe._bundle_plan
+    if inst.get("act") == "situv2":
+        situ = {k: inst[k] for k in ("situ_beta", "situ_linear_beta")}
+        if moe._large_m is not None:
+            assert moe._large_m._act_kw == {"act": "situv2", **situ}
+        for runtime in moe._small_m_runtimes:
+            assert runtime.act == "situv2" and runtime._situ_kw == situ
     small = small_m_mtprs_for(mtpr)
     assert plan.small_m_mtprs == small
     large = mtpr in LARGE_M_MTPRS
@@ -1473,7 +1514,7 @@ def test_routed_instance_routes(layout, quant, mtpr):
         hidden_dim=model_dim,
         max_tok_per_rank=mtpr,
         experts_per_rank=epr,
-        topk=6,
+        topk=topk,
         data_type=cfg.dispatch_dtype,
         unit_size=cfg.gm_unit_size,
         scale_dim=cfg.scale_dim,
@@ -1487,7 +1528,7 @@ def test_routed_instance_routes(layout, quant, mtpr):
         "model_dim": model_dim,
         "inter_dim": inter_dim,
         "experts": world * epr,
-        "topk": 6,
+        "topk": topk,
     }
     shared = [staged] + [
         SmallMRuntime.payload_capacity(max_tok_per_rank=m, a_dtype=a_dtype, **fused)
@@ -1589,6 +1630,7 @@ def test_large_m_a4w4_config_geometry(layout, mtpr):
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
+        _row_block_split,
         large_m_kernel_specs,
     )
 
@@ -1600,7 +1642,7 @@ def test_large_m_a4w4_config_geometry(layout, mtpr):
         "model_dim": model_dim,
         "inter_dim": inter_dim,
         "experts": world * epr,
-        "topk": 6,
+        "topk": _routed_instance_kw(layout)["topk"],
         "max_tok_per_rank": mtpr,
     }
     fp8 = LargeMRuntime.payload_capacity(a_dtype="fp8", **fused)
@@ -1615,7 +1657,7 @@ def test_large_m_a4w4_config_geometry(layout, mtpr):
         config,
         model_dim=model_dim,
         inter_dim=inter_dim,
-        topk=6,
+        topk=fused["topk"],
         npes=world,
         mtpr=mtpr,
         experts_per_rank=epr,
@@ -1623,11 +1665,17 @@ def test_large_m_a4w4_config_geometry(layout, mtpr):
     )
     # GEMM2 reads the FP8 GEMM1 output for both quants.
     assert dict(s2_spec)["a_dtype"] == "fp8"
-    # The dispatch copies a token row in 64-lane column blocks of 1024 values: a dwordx4 a lane for FP8, a dwordx2
-    # for FP4, so the row must tile by 1024 values.
-    assert model_dim % 1024 == 0
+    # The dispatch copies a token row in 64-lane column blocks of 1024 values (a dwordx4 a lane for FP8, a dwordx2
+    # for FP4), then a partial block: 512 values of Kimi-K3's 3584 (_row_block_split). The payload producer's
+    # wave_tasks copies whole blocks only (it asserts there is no tail), so no config of a row with a tail takes it.
     for unit_i32, row_bytes in ((4, model_dim), (2, model_dim // 2)):
-        assert (model_dim // 1024) * 64 * unit_i32 * 4 == row_bytes
+        tiling = (model_dim // 1024, model_dim % 1024 // 16)
+        assert _row_block_split(row_bytes // 4, unit_i32) == tiling
+    if model_dim % 1024:
+        for quant in ("a8w4", "a4w4"):
+            for bucket in large_m_buckets(mtpr):
+                tuned = select_fused_config(bucket, mtpr, quant=quant, **shape)
+                assert not tuned.fused_stage1.wave_tasks, (quant, bucket)
     # The GEMM1 tiles copy whole 64-chunk waves of 16-byte A chunks (FP4 K-steps are 128 bytes).
     k1 = config.fused_stage1
     sbm = config.stage1.sort_block_m
@@ -1776,40 +1824,49 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
                     assert config == capacity, (mtpr, bucket)
 
 
-# The A4W4 fused configs (_tune_a4w4_small / _tune_a4w4_large on each layout's A8W4 tune): every small-input bucket
-# at MTPR 256 and 512, and every large-input capacity pinned with them (_A4W4_DIGEST_LARGE_MTPRS; the others launch
-# the configs of 16384, test_large_m_capacities_share_one_tune) at each of its token buckets. On a mismatch the
-# assertion shows the current table.
-_A4W4_DIGEST_LARGE_MTPRS = {
+# The A4W4 fused configs (_tune_a4w4_small / _tune_a4w4_large on each layout's A8W4 tune), and both quants of EP8
+# Kimi-K3: every small-input bucket at MTPR 256 and 512, and every large-input capacity pinned with them
+# (_DIGEST_LARGE_MTPRS; the others launch the configs of 16384, test_large_m_capacities_share_one_tune) at each of
+# its token buckets. On a mismatch the assertion shows the current table.
+_DIGEST_LARGE_MTPRS = {
     "v4_pro_ep8": (1024, 2048, 4096, 8192, 16384),
     "v41_flash_ep8": (1024, 2048, 4096, 8192, 16384),
     "v41_flash_ep4": (8192, 16384),
     "v41_flash_ep2": (8192, 16384),
+    "kimi_k3_ep8": LARGE_M_MTPRS,
 }
 _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
     "v41_flash_ep8": "c96922441647d3128d9e249236c802f478279a7da331ea873f47aa5d3b1eb48d",
     "v41_flash_ep4": "0b70fb3eb45b2b8ae707240bfe37fb630ddccdb79d135c998ef39ca7af8f8130",
     "v41_flash_ep2": "33f3d469fa5c059ce6cffc285e4a2adf967fc55e05c737fc4111a78fd84f90da",
+    "kimi_k3_ep8": "fc9cfea4376f32c36a115dc3b7fb2dcfecff005471143049cdcd1deb842ed271",
+}
+_A8W4_FUSED_DIGESTS = {
+    "kimi_k3_ep8": "4b90aa6488619c09acfff62548a3b428a69af96961627a48883fa56577b4da3a",
+}
+_ROUTED_FUSED_DIGESTS = {
+    **{(layout, "a4w4"): d for layout, d in _A4W4_FUSED_DIGESTS.items()},
+    **{(layout, "a8w4"): d for layout, d in _A8W4_FUSED_DIGESTS.items()},
 }
 
 
-@pytest.mark.parametrize("layout", sorted(_A4W4_FUSED_DIGESTS))
-def test_a4w4_fused_configs_unchanged(layout):
+@pytest.mark.parametrize("layout, quant", sorted(_ROUTED_FUSED_DIGESTS))
+def test_routed_fused_configs_unchanged(layout, quant):
     shape = _ROUTED_LAYOUTS[layout]
     table = {}
     for mtpr in (256, 512):
         for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
             table[(mtpr, bucket)] = _knob_table(
-                select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+                select_fused_config(bucket, mtpr, quant=quant, **shape)
             )
-    for mtpr in _A4W4_DIGEST_LARGE_MTPRS[layout]:
+    for mtpr in _DIGEST_LARGE_MTPRS[layout]:
         for bucket in large_m_buckets(mtpr):
             table[(mtpr, bucket)] = _knob_table(
-                select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+                select_fused_config(bucket, mtpr, quant=quant, **shape)
             )
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
-    assert digest == _A4W4_FUSED_DIGESTS[layout], table
+    assert digest == _ROUTED_FUSED_DIGESTS[(layout, quant)], table
 
 
 @pytest.mark.parametrize("mtpr", (1024, 16384))
@@ -1839,3 +1896,324 @@ def test_m_tile_without_max_tokens_is_the_staged_route():
         expected = select_mega_moe_config(rows, 8192).stage1.sort_block_m
         assert moe.m_tile(None, rows) == expected, rows
     assert moe.m_tile() == select_mega_moe_config(8192, 8192).stage1.sort_block_m
+
+
+# EP8 Kimi-K3: 896 experts (112 a rank), top-16, 3584x3072, SiTUv2 without a SwiGLU clamp.
+KIMI_K3 = dict(
+    V4_PRO, model_dim=3584, inter_dim=3072, experts=896, topk=16, swiglu_limit=0.0
+)
+KIMI_K3_SHAPE = _ROUTED_LAYOUTS["kimi_k3_ep8"]
+
+
+def test_kimi_k3_fused_layout():
+    """EP8 Kimi-K3 takes the fused routes with A8W4 and A4W4, SiTUv2 and no SwiGLU clamp only."""
+    for quant in ("a8w4", "a4w4"):
+        assert fused_layout_supported(**dict(KIMI_K3, quant=quant), act="situv2")
+        assert not fused_layout_supported(**dict(KIMI_K3, quant=quant))
+        assert not fused_layout_supported(
+            **dict(KIMI_K3, quant=quant, swiglu_limit=10.0), act="situv2"
+        )
+    assert not fused_layout_supported(**dict(KIMI_K3, topk=8), act="situv2")
+    assert not fused_layout_supported(**dict(KIMI_K3, world_size=4), act="situv2")
+    assert not fused_layout_supported(**KIMI_K26, act="situv2")
+
+
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_kimi_k3_large_m_configs(quant):
+    """EP8 Kimi-K3 large-input kernels (both quants) take _tune_ep8_h7168_large with xcd_n2 at every capacity
+    (A4W4 also khalf_pipe), each bucket the config the capacity of 16384 launches there but at MAX_MTPR_CLASS, which
+    runs without GEMM2 skip_pad and the 128-row GEMM2 units (LargeMRuntime checks the runtime knobs; the digests
+    pin the rest)."""
+    for mtpr in LARGE_M_MTPRS:
+        for bucket in large_m_buckets(mtpr):
+            config = select_fused_config(bucket, mtpr, quant=quant, **KIMI_K3_SHAPE)
+            k1 = config.fused_stage1
+            assert k1.dedup_rows and k1.xcd_n and k1.xcd_n2
+            assert k1.khalf_pipe == (quant == "a4w4")
+            tuned = select_fused_config(
+                min(bucket, 16384), 16384, quant=quant, **KIMI_K3_SHAPE
+            )
+            k2 = config.fused_stage2
+            if mtpr == MAX_MTPR_CLASS:
+                assert not k2.skip_pad and not k2.unit128, bucket
+                assert config.fused_stage1 == tuned.fused_stage1, bucket
+            else:
+                assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
+                assert config == tuned, (mtpr, bucket)
+
+
+def test_large_m_fit_floor_is_aot_built():
+    """Every capacity a fit can give (from LARGE_M_FIT_MIN_MTPR) is one the AOT profile builds the EP8 Kimi-K3
+    kernels at, so a fitted route never compiles at its first call."""
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import LARGE_M_FIT_MIN_MTPR
+
+    assert LARGE_M_FIT_MIN_MTPR == min(aot.DEFAULT_MTPRS)
+    assert {c for c in LARGE_M_MTPRS if c >= LARGE_M_FIT_MIN_MTPR} <= set(
+        aot.DEFAULT_MTPRS
+    )
+
+
+def _fit_instance(route_nbytes, peers=(), mtpr=32768, large_m=True, **layout):
+    """A MegaMoEV2 holding only what _fit_large_m reads: an EP8 Kimi-K3 plan of capacity ``mtpr`` (with the
+    large-input route unless ``large_m`` is False), route buffers ``route_nbytes(capacity)`` (0: without the
+    route) and EP peers whose own capacity is ``peers``; ``moe.exchanged`` records each exchange.
+    """
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    moe = object.__new__(MegaMoEV2)
+    shape = {
+        "world_size": 8,
+        "model_dim": 3584,
+        "inter_dim": 3072,
+        "experts": 896,
+        "topk": 16,
+    }
+    shape.update(layout)
+    for key, value in shape.items():
+        setattr(moe, key, value)
+    moe.rank, moe.mtpr, moe.dev = 0, mtpr, torch.device("cuda", 0)
+    moe._bundle_plan = build_mega_moe_bundle_plan(
+        mtpr, model_dim=3584, inter_dim=3072, experts_per_rank=112, large_m=large_m
+    )
+    moe._route_nbytes = lambda plan: route_nbytes(
+        plan.large_m_capacity if plan.large_m else 0
+    )
+    moe.exchanged = []
+
+    def ep_values(value):
+        moe.exchanged.append(value)
+        return [value, *peers]
+
+    moe._ep_values = ep_values
+    return moe
+
+
+def _fit(moe, large_m_mtpr=None, free=64 << 30, env=""):
+    from unittest import mock
+
+    import torch
+
+    with (
+        mock.patch.object(torch.cuda, "mem_get_info", lambda _dev: (free, 0)),
+        mock.patch.object(torch.cuda, "memory_reserved", lambda _dev: 0),
+        mock.patch.object(torch.cuda, "memory_allocated", lambda _dev: 0),
+        mock.patch.dict("os.environ", {"AITER_MEGA_LARGE_M_MTPR": env}),
+    ):
+        moe._fit_large_m(large_m_mtpr, torch.empty(0))
+    plan = moe._bundle_plan
+    return plan.large_m_capacity if plan.large_m else 0
+
+
+def _k3_route_nbytes(capacity):
+    return capacity << 18  # 8 GiB at 32768, 4 GiB at 16384, 2 GiB at 8192
+
+
+@pytest.mark.parametrize(
+    "free, peers, capacity",
+    (
+        (9 << 30, (), 32768),  # 8 GiB of route buffers and the 1 GiB margin fit
+        ((9 << 30) - 1, (), 16384),  # one byte less: the largest capacity that fits
+        (64 << 30, (32768, 8192), 8192),  # another rank fits less: the minimum
+        (5 << 29, (), 0),  # 4096 would fit, below the floor: no large-input route
+        (1 << 30, (), 0),  # none fits
+    ),
+)
+def test_kimi_k3_large_m_fit(free, peers, capacity):
+    """On LARGE_M_FIT_LAYOUTS (EP8 Kimi-K3) the large-input route takes the largest capacity from
+    LARGE_M_FIT_MIN_MTPR whose buffers fit the free memory of every EP rank with LARGE_M_FIT_MARGIN to spare (the EP
+    minimum); the plan sends larger calls staged.
+    """
+    moe = _fit_instance(_k3_route_nbytes, peers)
+    assert _fit(moe, free=free) == capacity
+    plan = moe._bundle_plan
+    assert moe.exchanged == [capacity if not peers else 32768]
+    if capacity:
+        assert plan.route_for(capacity) == (ROUTE_LARGE_M, capacity)
+    if capacity < 32768:
+        assert plan.route_for(32768) == (ROUTE_STAGED, 32768)
+
+
+_V4_PRO_FIT = {"model_dim": 7168, "experts": 384, "topk": 6}
+
+
+@pytest.mark.parametrize(
+    "layout, cap, env, mtpr, peers, capacity, exchanged",
+    (
+        # EP8 Kimi-K3: large_m_mtpr pins the capacity (0: none; below the fit's floor too), before the variable.
+        ({}, 0, "", 32768, (), 0, [0]),
+        ({}, 4096, "", 32768, (), 4096, [4096]),
+        ({}, 32768, "8192", 32768, (), 32768, [32768]),
+        ({}, 32768, "", 32768, (16384,), 16384, [32768]),  # a peer asked for less
+        # Else AITER_MEGA_LARGE_M_MTPR (0: none; at most the instance capacity), else the fit (nothing is free).
+        ({}, None, "16384", 32768, (), 16384, [16384]),
+        ({}, None, "0", 32768, (), 0, [0]),
+        ({}, None, "32768", 8192, (), 8192, [8192]),
+        ({}, None, " ", 32768, (), 0, [0]),
+        # Elsewhere the variable is ignored and nothing is fitted or exchanged.
+        (_V4_PRO_FIT, None, "16384", 32768, (), 32768, []),
+        (_V4_PRO_FIT, None, "0", 32768, (), 32768, []),
+        (_V4_PRO_FIT, None, "65536", 32768, (), 32768, []),
+        (_V4_PRO_FIT, 16384, "", 32768, (), 16384, []),
+    ),
+)
+def test_large_m_caps(layout, cap, env, mtpr, peers, capacity, exchanged):
+    """large_m_mtpr caps the large-input route; on LARGE_M_FIT_LAYOUTS AITER_MEGA_LARGE_M_MTPR does too, and every
+    rank exchanges its capacity and takes the minimum."""
+    moe = _fit_instance(_k3_route_nbytes, peers, mtpr=mtpr, **layout)
+    assert _fit(moe, cap, free=0, env=env) == capacity
+    assert moe.exchanged == exchanged
+
+
+def test_large_m_cap_errors():
+    """An invalid cap raises; on LARGE_M_FIT_LAYOUTS only after the rank has taken part in the exchange (as -1), so
+    its peers raise too rather than wait; a peer's -1 raises here. A cap on an instance without the large-input
+    route is checked, then ignored."""
+    for bad in (512, 3000, 65536):
+        moe = _fit_instance(_k3_route_nbytes)
+        with pytest.raises(ValueError, match="large_m_mtpr"):
+            _fit(moe, bad)
+        assert moe.exchanged == [-1]
+    moe = _fit_instance(_k3_route_nbytes)
+    with pytest.raises(ValueError, match="AITER_MEGA_LARGE_M_MTPR"):
+        _fit(moe, env="3000")
+    assert moe.exchanged == [-1]
+    with pytest.raises(ValueError, match="rank 1 asked for an invalid"):
+        _fit(_fit_instance(_k3_route_nbytes, (-1,)), 16384)
+    with pytest.raises(ValueError, match="large_m_mtpr"):
+        _fit(
+            _fit_instance(_k3_route_nbytes, model_dim=7168, experts=384, topk=6), 65536
+        )
+    moe = _fit_instance(_k3_route_nbytes, large_m=False)
+    assert _fit(moe, 16384) == 0 and moe.exchanged == []
+    with pytest.raises(ValueError, match="large_m_mtpr"):
+        _fit(_fit_instance(_k3_route_nbytes, large_m=False), 3000)
+
+
+def _large_m_kernel_keys(runtime):
+    """What a large-input runtime's kernels compile from, per bucket config: the stage-1 config, the fused stage-2
+    and combine specs, the GEMM2 chunk, the act and its constants, and the GEMM1 output rows.
+    """
+    keys = []
+    for config in runtime._bucket_configs:
+        s1, kw = runtime._fused_all_kwargs(runtime.mtpr, config)
+        keys.append(
+            (
+                config,
+                s1,
+                kw["fused_stage2"],
+                kw["fused_combine"],
+                kw["fused_g2_chunk"],
+                tuple(sorted(runtime._act_kw.items())),
+                int(runtime._s1_nvm),
+            )
+        )
+    return keys
+
+
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_kimi_k3_large_m_cap_instance(quant):
+    """A routed MTPR 32768 EP8 Kimi-K3 instance capped at 16384 or 8192 (built offline, as the AOT replay does,
+    which itself keeps the instance capacity) builds the large-input runtime of the cap and its GEMM1-output arena,
+    whose kernels are those of an instance of that capacity (which the AOT profile builds), and sends calls of more
+    rows a rank to the staged route."""
+    import torch
+
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    job = {"experts_per_rank": 112, "model_dim": 3584, "inter_dim": 3072}
+    device = torch.device("cuda", 0)
+    kw = dict(
+        rank=0,
+        world_size=8,
+        model_dim=3584,
+        inter_dim=3072,
+        experts=896,
+        quant=quant,
+        routed=True,
+        **_ROUTED_INSTANCE_KW["kimi_k3_ep8"],
+    )
+    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+        weights = aot._weights(job, device)
+        full = MegaMoEV2(**kw, **weights, max_tok_per_rank=32768)
+        capped = {
+            cap: MegaMoEV2(**kw, **weights, max_tok_per_rank=32768, large_m_mtpr=cap)
+            for cap in (8192, 16384)
+        }
+        for cap, moe in capped.items():
+            native = MegaMoEV2(**kw, **weights, max_tok_per_rank=cap)
+            assert _large_m_kernel_keys(moe._large_m) == _large_m_kernel_keys(
+                native._large_m
+            ), cap
+    assert full._large_m.mtpr == 32768
+    for cap, moe in capped.items():
+        assert moe._large_m.mtpr == cap
+        assert full._route_nbytes(moe._bundle_plan) < full._route_nbytes(
+            full._bundle_plan
+        )
+        assert (moe._s1_output_arena[0].numel() < full._s1_output_arena[0].numel()) == (
+            quant == "a4w4"
+        )
+        for max_tokens in (512, 513, cap, cap + 1, 32768):
+            route = moe._route(1, max_tokens)
+            if max_tokens <= 512:
+                assert route == full._route(1, max_tokens) == (ROUTE_SMALL_M, 512)
+            elif max_tokens <= cap:
+                assert route == (ROUTE_LARGE_M, cap)
+            else:
+                assert route == (ROUTE_STAGED, 32768)
+
+
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_route_nbytes_matches_the_dry_run(quant):
+    """_route_nbytes, the fit's estimate, against the device storages an EP8 Kimi-K3 instance holds (built offline,
+    counted as aiter.moev2 instance_need counts them; its symmetric buffers come from the MORI heap), at MTPR 16384
+    without the large-input route and at each capacity a fit gives: the estimate leaves out a small part of the
+    instance and next to nothing of the route's increment, well inside LARGE_M_FIT_MARGIN.
+    """
+    import torch
+
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.moev2.segments import mega_moe_v2 as seg
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import LARGE_M_FIT_MARGIN
+
+    job = {"experts_per_rank": 112, "model_dim": 3584, "inter_dim": 3072}
+    device = torch.device("cuda", 0)
+    held, estimate = {}, {}
+    for cap in (0, 8192, 16384):
+        spec = seg.MegaV2Spec(
+            world_size=8,
+            model_dim=3584,
+            inter_dim=3072,
+            experts=896,
+            quant=quant,
+            max_tok_per_rank=16384,
+            routed=True,
+            large_m_mtpr=cap,
+            **_ROUTED_INSTANCE_KW["kimi_k3_ep8"],
+        )
+        created = []
+        with (
+            dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME),
+            seg._counting_shmem(device, created),
+        ):
+            weights = aot._weights(job, device)
+            fake = [weights[k] for k in ("w1", "w1_scale", "w2", "w2_scale")]
+            mega = seg._build(spec, 0, *fake)
+            skip = {t.untyped_storage()._cdata for t in (*created, *fake)}
+            held[cap] = sum(
+                n for key, n in seg._held_storages(mega).items() if key not in skip
+            )
+            estimate[cap] = mega._route_nbytes(mega._bundle_plan)
+        assert mega._bundle_plan.large_m == bool(cap)
+    for cap, nbytes in held.items():
+        assert 0 <= nbytes - estimate[cap] <= LARGE_M_FIT_MARGIN // 8, cap
+    for cap in (8192, 16384):
+        increment = held[cap] - held[0]
+        assert 0 <= increment - (estimate[cap] - estimate[0]) <= 16 << 20, cap

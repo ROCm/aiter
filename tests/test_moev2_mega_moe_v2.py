@@ -728,6 +728,7 @@ def _fake_module(built, small=None):
                     "world_size", "model_dim", "inter_dim", "experts", "topk", "quant",
                     "mega_scheme", "stage2_p2p_quant", "swiglu_limit", "fanout_masks",
                     "act", "situ_beta", "situ_linear_beta", "small_m_mtprs", "routed",
+                    "large_m_mtpr",
                 )
             },
             max_tok_per_rank=kw["max_tok_per_rank"],
@@ -921,6 +922,92 @@ def test_prepare_refuses_an_instance_unlike_the_plans(streams, device, monkeypat
     )
     with pytest.raises(Exception, match="the plans were resolved for"):
         _engine(template, [], small=(256,))
+
+
+# EP8 Kimi-K3 (a LARGE_M_FIT_LAYOUTS layout): top-16, SiTUv2.
+K3_TEMPLATE = {
+    "world_size": 8,
+    "model_dim": 3584,
+    "inter_dim": 3072,
+    "experts": 896,
+    "topk": 16,
+    "act": "situv2",
+    "situ_beta": 4.0,
+    "situ_linear_beta": 25.0,
+    "routed": True,
+}
+
+
+def _route_label(template, bucket):
+    return template.resolve(bucket, False).description.split("route=")[1].split(",")[0]
+
+
+@pytest.mark.parametrize(
+    "cap, env, capacity",
+    [
+        (None, "", 32768),  # the instance capacity: no fit on the engine's path
+        (16384, "", 16384),
+        (None, "16384", 16384),
+        (16384, "8192", 16384),  # large_m_mtpr before the variable
+        (0, "", 0),  # no large-input route
+        (None, "0", 0),
+    ],
+)
+def test_template_routes_follow_the_large_m_cap(
+    device, monkeypatch, cap, env, capacity
+):
+    """On EP8 Kimi-K3 `large_m_mtpr` (or AITER_MEGA_LARGE_M_MTPR) caps the large-input
+    route: each bucket's plan names the route the instance takes (staged above the cap)
+    and the segment builds the instance with that capacity, never a fit of its own."""
+    monkeypatch.setenv("AITER_MEGA_LARGE_M_MTPR", env)
+    template = path.MegaMoEV2Template(
+        _meta_weights(112, model=3584, inter=3072),
+        max_tokens_per_rank=32768,
+        large_m_mtpr=cap,
+        **K3_TEMPLATE,
+    )
+    plan = template.bundle_plan()
+    assert plan.large_m == bool(capacity)
+    for b in eng.buckets(32768):
+        if b <= 512:
+            expected = f"small_m:{256 if b <= 256 else 512}"
+        elif b <= capacity:
+            expected = f"large_m:{capacity}"
+        else:
+            expected = "staged:32768"
+        assert _route_label(template, b) == expected, b
+    assert template.segment().spec.large_m_mtpr == (capacity or cap)
+
+
+def test_template_ignores_the_large_m_variable_elsewhere(device, monkeypatch):
+    """AITER_MEGA_LARGE_M_MTPR caps LARGE_M_FIT_LAYOUTS only: V4-Pro keeps its route."""
+    monkeypatch.setenv("AITER_MEGA_LARGE_M_MTPR", "0")
+    template = _v4_template(8192, routed=True)
+    assert _route_label(template, 8192) == "large_m:8192"
+    assert template.segment().spec.large_m_mtpr == 8192
+    capped = _v4_template(8192, routed=True, large_m_mtpr=4096)
+    assert _route_label(capped, 4096) == "large_m:4096"
+    assert _route_label(capped, 8192) == "staged:8192"
+
+
+@pytest.mark.parametrize("cap", [None, 1024, 0])
+def test_engine_builds_the_plans_large_m_capacity(streams, device, monkeypatch, cap):
+    """The segment constructs the instance with the plans' large-input capacity: what
+    it builds is what the plans were resolved for, so prepare succeeds."""
+    monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
+    monkeypatch.setenv("AITER_MEGA_LARGE_M_MTPR", "")
+    template = path.MegaMoEV2Template(
+        _cpu_weights(112, 3584, 3072),
+        max_tokens_per_rank=2048,
+        large_m_mtpr=cap,
+        **K3_TEMPLATE,
+    )
+    built = []
+    engine = _engine(template, built)
+    (mega,) = built
+    assert mega.ctor["large_m_mtpr"] == (2048 if cap is None else cap)
+    assert mega._bundle_plan == template.bundle_plan()
+    engine.release()
 
 
 def test_template_checks_the_weights_against_the_geometry():

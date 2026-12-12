@@ -78,6 +78,9 @@ ENV_NOT_CODE = frozenset(
         # its own factory arguments (v41_shared, its tile, shared_add).
         "AITER_MEGA_SHARED_IN",
         "AITER_MEGA_SHARED_PLAN",
+        # The large-input capacity of an EP8 Kimi-K3 MegaMoEV2 (large_m_mtpr_request):
+        # it reaches the large-input kernels as their MTPR, a factory argument.
+        "AITER_MEGA_LARGE_M_MTPR",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",

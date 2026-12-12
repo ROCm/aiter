@@ -16,8 +16,8 @@ weight rebinding with interleaved staged calls, the 32-bit epoch wrap with zero
 rows, CUDA graph replay against eager, m_tile() against the m-tile each routed call
 launched, and paired timing against the staged route.
 The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an
-8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro) or Kimi-K2.6 (--network kimi_k26, a8w4 only) on 8 ranks,
-DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2
+8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro), Kimi-K2.6 (--network kimi_k26, a8w4 only) or Kimi-K3
+(--network kimi_k3_route: top-16, SiTUv2) on 8 ranks, DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2
 ranks), or MiniMax-M3.1 (--network m31) on 4 ranks, which has no large-input route.
 With --quant a4w4 the instance has the same routes; its fused routes write an FP8 GEMM1 output where the
 staged route writes FP4, so a fused route matches the staged one to --rtol (0.25), not bit for bit.
@@ -40,6 +40,11 @@ route (configs) and its 1024-row small-input runtime on a hot-expert route, no r
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 2 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --quant a4w4
+    # Kimi-K3 EP8 (112 experts a rank, top-16, SiTUv2):
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network kimi_k3_route --mtpr 16384
+    # ... its large-input route capped at 16384 rows a rank (larger calls go staged):
+    AITER_MEGA_LARGE_M_MTPR=16384 torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes \
+        --network kimi_k3_route --quant a4w4 --mtpr 32768 --check-time-acc --time-bs 16384,16385,32768
     # V4.1-Flash's FP8 shared expert (shared_in) against routed + dense, bit for bit, and timed:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --mtpr 4096 --shared-in-only
     # MiniMax-M3.1 EP4 (SwiGLU-OAI), every built route on a BF16 combine wire:
@@ -1375,8 +1380,9 @@ def _staged_forward(moe, x, weights, ids):
 
 
 def _large_forward(moe, x, weights, ids):
-    """The large-input route of the instance."""
-    return moe._forward_route((ROUTE_LARGE_M, moe.mtpr), x, weights, ids)[: x.shape[0]]
+    """The large-input route of the instance (at most its capacity of rows a rank)."""
+    capacity = moe._bundle_plan.large_m_capacity
+    return moe._forward_route((ROUTE_LARGE_M, capacity), x, weights, ids)[: x.shape[0]]
 
 
 def _time_replays(fn, calls, trials, device):
@@ -1970,7 +1976,7 @@ def _routes_timing(ctx, args):
             checks = [
                 ("staged", lambda tx=tx, tw=tw, ti=ti: _staged_forward(moe, tx, tw, ti))
             ]
-            if ctx.large_m:
+            if ctx.large_m and n <= moe._bundle_plan.large_m_capacity:
                 checks.append(
                     (
                         "large_m",
@@ -2789,11 +2795,15 @@ def main():
                 f"[SKIP] the small- and large-input routes need gfx950, got {get_gfx()}"
             )
             return
-        if args.network not in ("v4_pro", "v41_flash", "kimi_k26", "m31") or (
-            args.network == "kimi_k26" and args.quant != "a8w4"
-        ):
+        if args.network not in (
+            "v4_pro",
+            "v41_flash",
+            "kimi_k26",
+            "m31",
+            "kimi_k3_route",
+        ) or (args.network == "kimi_k26" and args.quant != "a8w4"):
             raise ValueError(
-                "--suite routes needs --network v4_pro, v41_flash or m31, or kimi_k26 with --quant a8w4"
+                "--suite routes needs --network v4_pro, v41_flash, m31 or kimi_k3_route, or kimi_k26 with --quant a8w4"
             )
         if args.shared_in_only and not _shared_in_applies(args):
             raise ValueError(

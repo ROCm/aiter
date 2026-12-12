@@ -62,6 +62,10 @@ KIMI_K26_EXPERTS_PER_RANK = 48
 K26_MODEL_DIM, K26_INTER_DIM = 7168, 2048
 K26_FUSED_LAYOUT = (8, K26_MODEL_DIM, K26_INTER_DIM, 8 * KIMI_K26_EXPERTS_PER_RANK, 8)
 K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
+# Kimi-K3: 896 experts (112 per rank at EP8), top-16, 3584x3072, SiTUv2 without a SwiGLU clamp.
+K3_MODEL_DIM, K3_INTER_DIM = 3584, 3072
+K3_FUSED_LAYOUT = (8, K3_MODEL_DIM, K3_INTER_DIM, 8 * KIMI_K3_EXPERTS_PER_RANK, 16)
+K3_EP8_LAYOUT = (8, KIMI_K3_EXPERTS_PER_RANK, K3_MODEL_DIM, K3_INTER_DIM)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
@@ -87,8 +91,8 @@ V41_FLASH_FUSED_REDUNDANT = {
 M31_EP4_LAYOUT = (4, 32, 6144, 3072)
 M31_FUSED_LAYOUT = (4, 6144, 3072, 4 * 32, 4)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
-# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with V41_FLASH_FUSED_REDUNDANT), EP8 Kimi-K2.6
-# and EP4 MiniMax-M3.1.
+# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with V41_FLASH_FUSED_REDUNDANT), EP8 Kimi-K2.6,
+# EP4 MiniMax-M3.1 and EP8 Kimi-K3.
 FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
@@ -105,6 +109,7 @@ FUSED_LAYOUTS = frozenset(
             V41_FLASH_DRAFT_TOPK,
         ),
         M31_FUSED_LAYOUT,
+        K3_FUSED_LAYOUT,
     }
 )
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
@@ -119,7 +124,6 @@ SMALL_M_ONLY_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT, M31_EP4_LAYOUT})
 # the default (non-mega) MoE backend, whose MoRI combine returns BF16: every V4.1-Flash draft layout, whatever its
 # expert-parallel width.
 BF16_RETURN_LAYOUTS = V41_FLASH_DRAFT_LAYOUTS
-K3_MODEL_DIM, K3_INTER_DIM = 3584, 3072
 # EPLB redundant-expert profiles (r32 / r64) share V4-Pro's shape and FP4
 # prelude but have no per-bucket tuner of their own.
 V4_EPLB_EXPERTS_PER_RANKS = (52, 56)
@@ -191,11 +195,29 @@ def instance_small_m_mtprs(
 # sends each token row to a destination once (dedup_rows, an indexed payload): a route-major payload would not fit
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
+# FUSED_LAYOUTS layouts whose instance fits its large-input route to the free device memory at construction, the
+# same capacity on every EP rank (large_m_fit_mtpr; MegaMoEV2 large_m_mtpr): EP8 Kimi-K3, whose large-input GEMM1
+# output (FP8 for A4W4 too, top-16 rows) doubles the staged route's at A4W4. AITER_MEGA_LARGE_M_MTPR caps these
+# layouts only (large_m_mtpr_request).
+LARGE_M_FIT_LAYOUTS = frozenset({K3_FUSED_LAYOUT})
+# Smallest capacity a fit gives the large-input route below the instance's: the smallest the AOT profile builds
+# (aiter.aot.flydsl.mega_moe DEFAULT_MTPRS; a capped route launches the kernels of an instance of its capacity), so
+# a fitted route never compiles at its first call. A smaller explicit cap does compile there.
+LARGE_M_FIT_MIN_MTPR = 8192
+# Device memory a fit keeps free past the route buffers it estimates (large_m_fit_mtpr). Against the dry run
+# (aiter.moev2 instance_need), EP8 Kimi-K3, both quants, MTPR 8192 to 32768, every capacity: the estimate leaves out
+# at most 0.13 GiB; a large-input call's BF16 output adds 0.22 GiB at 32768 rows of 3584.
+LARGE_M_FIT_MARGIN = 1 << 30
 # SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
-# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7.
-_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0, M31_FUSED_LAYOUT: 7.0}
+# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7;
+# EP8 Kimi-K3 runs SiTUv2 without a clamp.
+_FUSED_SWIGLU_LIMITS = {
+    K26_FUSED_LAYOUT: 0.0,
+    M31_FUSED_LAYOUT: 7.0,
+    K3_FUSED_LAYOUT: 0.0,
+}
 _FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",)}
-_FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai"}
+_FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai", K3_FUSED_LAYOUT: "situv2"}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
@@ -769,6 +791,8 @@ class MegaMoEBundlePlan:
     # Fused routes this instance builds: small-input capacities and the large-input kernel.
     small_m_mtprs: tuple[int, ...] = ()
     large_m: bool = False
+    # Capacity of the large-input route (0: mtpr); calls of more rows go staged.
+    large_m_mtpr: int = 0
     # Largest max_tokens the small-input route takes when the instance also has the large-input kernel.
     small_m_max_tokens: int = SMALL_M_MAX_MTPR
 
@@ -784,9 +808,13 @@ class MegaMoEBundlePlan:
             for capacity in self.small_m_mtprs:
                 if max_tokens <= capacity:
                     return ROUTE_SMALL_M, capacity
-        if self.large_m:
-            return ROUTE_LARGE_M, self.mtpr
+        if self.large_m and max_tokens <= self.large_m_capacity:
+            return ROUTE_LARGE_M, self.large_m_capacity
         return ROUTE_STAGED, self.mtpr
+
+    @property
+    def large_m_capacity(self) -> int:
+        return self.large_m_mtpr or self.mtpr
 
     def entry_for_tokens(self, tokens: int) -> MegaMoEBundleEntry:
         if tokens < 0 or tokens > self.mtpr:
@@ -853,6 +881,59 @@ def large_m_layout_mtpr(
     if (world_size, experts_per_rank, model_dim, inter_dim) in SMALL_M_ONLY_LAYOUTS:
         return False
     return mtpr in LARGE_M_MTPRS
+
+
+def large_m_fit_mtpr(mtpr: int, free_bytes: int, route_nbytes) -> int:
+    """The large-input capacity a fit gives an instance of capacity ``mtpr`` with ``free_bytes`` free: the largest
+    LARGE_M_MTPRS capacity from LARGE_M_FIT_MIN_MTPR (mtpr, if smaller) up to mtpr whose route buffers
+    ``route_nbytes(capacity)`` (the staged route's included) fit with LARGE_M_FIT_MARGIN to spare; 0 if none does.
+    """
+    floor = min(LARGE_M_FIT_MIN_MTPR, mtpr)
+    return max(
+        (
+            c
+            for c in LARGE_M_MTPRS
+            if floor <= c <= mtpr and route_nbytes(c) + LARGE_M_FIT_MARGIN <= free_bytes
+        ),
+        default=0,
+    )
+
+
+def large_m_mtpr_request(
+    mtpr: int, large_m_mtpr: int | None, layout: tuple
+) -> int | None:
+    """The large-input capacity asked of an instance of capacity ``mtpr`` and ``layout`` (world_size, model_dim,
+    inter_dim, experts, topk): ``large_m_mtpr`` if given, 0 (no large-input route) or one of LARGE_M_MTPRS up to
+    mtpr; else, on LARGE_M_FIT_LAYOUTS only, AITER_MEGA_LARGE_M_MTPR if set, 0 or one of LARGE_M_MTPRS, at most
+    mtpr. None: nothing asked (the instance capacity; on LARGE_M_FIT_LAYOUTS, the fit).
+    """
+    if large_m_mtpr is not None:
+        if large_m_mtpr and (large_m_mtpr not in LARGE_M_MTPRS or large_m_mtpr > mtpr):
+            raise ValueError(
+                f"large_m_mtpr={large_m_mtpr} must be 0 or one of {LARGE_M_MTPRS} up to {mtpr}"
+            )
+        return int(large_m_mtpr)
+    raw = os.environ.get("AITER_MEGA_LARGE_M_MTPR", "").strip()
+    if not raw or tuple(layout) not in LARGE_M_FIT_LAYOUTS:
+        return None
+    value = int(raw)
+    if value and value not in LARGE_M_MTPRS:
+        raise ValueError(
+            f"AITER_MEGA_LARGE_M_MTPR={raw} must be 0 or one of {LARGE_M_MTPRS}"
+        )
+    return min(value, mtpr)
+
+
+def with_large_m_capacity(plan, capacity: int):
+    """``plan`` with its large-input route at ``capacity`` rows a rank (0: without the route); calls of more rows
+    take the staged route. A plan without the route stays as it is."""
+    if not plan.large_m:
+        return plan
+    return replace(
+        plan,
+        large_m=bool(capacity),
+        large_m_mtpr=0 if capacity == plan.mtpr else int(capacity),
+    )
 
 
 def large_m_buckets(mtpr: int) -> tuple[int, ...]:
@@ -2277,13 +2358,14 @@ def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
 
 
 def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfig:
-    """EP8 Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) large-input kernel (48 experts per rank, hidden 7168).
+    """EP8 Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) large-input kernel (48 experts per rank, hidden 7168); EP8
+    Kimi-K3 (112 experts per rank, hidden 3584, top-16) builds on it too (_tune_kimi_k3_ep8_large).
 
     K2.6 and V4-Pro A8W4 run it at every LARGE_M_MTPRS capacity. The knobs are the EP8 V4.1-Flash tune's plus
     32-row GEMM1 short tails, the EP4 V4.1-Flash large-input xcd_n schedule (16-row GEMM1 tail folds; xcd_n with
     ordered_rows, which only gain together; early GEMM2 CTAs by XCD), the EP8 V4.1-Flash prefill set but its mixed
     GEMM2 units, and 128-row GEMM2 units only (unit128 1). Their claims walk m-tiles, so skip_pad's class bytes fit
-    K2.6's top-8 routes at MTPR 32768 too.
+    K2.6's top-8 routes at MTPR 32768 too (not K3's top-16 ones: _tune_kimi_k3_ep8_large drops skip_pad there).
     """
     # comb_tok_wait lets a rank finish before its peers, so the runtime keeps its own payload arena.
     return replace(
@@ -2992,6 +3074,11 @@ def _tune_a4w4_large(
         return _tune_v41_flash_ep2_a4w4_large(config, bucket)
     if layout == V4_PRO_EP8_LAYOUT:
         return _tune_v4_pro_large(config, bucket)
+    if layout == K3_EP8_LAYOUT:
+        # The K-half-major GEMM1 pipe (outputs unchanged bit for bit).
+        return replace(
+            config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True)
+        )
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
     return config
@@ -3057,6 +3144,57 @@ def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
+# Per-bucket small-input knobs of EP8 Kimi-K3 (A8W4 and A4W4) on top of the EP8 V4.1-Flash tune it takes
+# (_tune_v41_flash_ep8_small): bucket -> group -> field -> value. Every knob is rank-local, so the outputs are those of
+# the tune without the table, bit for bit, and ranks of a launch may pick different buckets.
+#   - en_order 7 from 16 to 256 tokens: an expert's m-tiles read each weight tile together;
+#   - A8W4 only, at 256 and 512 tokens: the hot-expert knobs of _EP8_SMALL_HOT without its en_order (n_major 2, flat
+#     FP8 combine loads, wide FP8 stores).
+_K3_EP8_SMALL_KNOBS = {
+    bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128, 256)
+}
+_K3_EP8_A8W4_SMALL_KNOBS = {
+    bucket: {
+        "fused_stage1": {"n_major": 2},
+        "fused_stage2": _EP8_SMALL_HOT["fused_stage2"],
+    }
+    for bucket in (256, 512)
+}
+
+
+def _tune_kimi_k3_ep8_small(
+    config: MegaMoEConfig, bucket: int, quant: str
+) -> MegaMoEConfig:
+    """EP8 Kimi-K3 small-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4: the EP8
+    V4.1-Flash tune with _K3_EP8_SMALL_KNOBS (and _K3_EP8_A8W4_SMALL_KNOBS for A8W4)."""
+    config = _tune_v41_flash_ep8_small(config, bucket)
+    config = _with_bucket_knobs(config, _K3_EP8_SMALL_KNOBS.get(bucket))
+    if quant == "a8w4":
+        config = _with_bucket_knobs(config, _K3_EP8_A8W4_SMALL_KNOBS.get(bucket))
+    return config
+
+
+def _tune_kimi_k3_ep8_large(
+    config: MegaMoEConfig, expert_waves: int, mtpr: int
+) -> MegaMoEConfig:
+    """EP8 Kimi-K3 large-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4, every
+    capacity: _tune_ep8_h7168_large (the EP8 K2.6 / V4-Pro tune, with its expert_waves) with the two-column xcd_n
+    schedule (xcd_n2: K3's GEMM1 has 12 n-tiles). At MAX_MTPR_CLASS the GEMM2 skip_pad class bytes of the top-16
+    m-tiles do not fit the LDS next to the 3584-wide A scales: that capacity runs without skip_pad and the 128-row
+    GEMM2 units that need it.
+    """
+    config = _tune_ep8_h7168_large(config, expert_waves)
+    config = replace(config, fused_stage1=replace(config.fused_stage1, xcd_n2=True))
+    if mtpr < MAX_MTPR_CLASS:
+        return config
+    return replace(
+        config,
+        fused_stage2=replace(
+            config.fused_stage2, skip_pad=False, unit128=0, unit128_a_look=0
+        ),
+    )
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -3081,6 +3219,8 @@ def _fused_config(
             config = _tune_v41_flash_ep2_large(config, bucket)
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_large(config, bucket)
+        elif layout == K3_EP8_LAYOUT:
+            config = _tune_kimi_k3_ep8_large(config, expert_waves, mtpr)
         if quant == "a4w4":
             return _tune_a4w4_large(config, layout, bucket, mtpr)
         if layout in (K26_EP8_LAYOUT, V4_PRO_EP8_LAYOUT):
@@ -3125,6 +3265,8 @@ def _fused_config(
         )
     elif layout == M31_EP4_LAYOUT:
         config = _tune_m31_ep4_small(config, bucket)
+    elif layout == K3_EP8_LAYOUT:
+        config = _tune_kimi_k3_ep8_small(config, bucket, quant)
     if quant == "a4w4":
         config = _tune_a4w4_small(config, layout, bucket)
     elif layout == V41_FLASH_EP8_LAYOUT:

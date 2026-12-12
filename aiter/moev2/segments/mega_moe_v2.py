@@ -73,10 +73,12 @@ class MegaV2Spec:
     situ_linear_beta: float = 1.0
     small_m_mtprs: tuple | None = None
     routed: bool = False
+    # The constructor's large-input capacity (`large_m_mtpr_request`).
+    large_m_mtpr: int | None = None
 
     def bundle_plan(self, arch: str, num_cu: int):
         """The instance's bundle plan, as its constructor builds it on `arch` with
-        `num_cu` CUs."""
+        `num_cu` CUs (without a fit to the free memory)."""
         cfg = _config()
         epr = self.experts // self.world_size
         small = cfg.instance_small_m_mtprs(
@@ -99,7 +101,7 @@ class MegaV2Spec:
             act=self.act,
             fanout_masks=tuple(int(m) for m in self.fanout_masks),
         )
-        return cfg.build_mega_moe_bundle_plan(
+        plan = cfg.build_mega_moe_bundle_plan(
             self.max_tok_per_rank,
             a_dtype="fp4" if self.quant == "a4w4" else "fp8",
             p2p_quant=self.stage2_p2p_quant,
@@ -116,6 +118,19 @@ class MegaV2Spec:
             and (self.world_size, epr, self.model_dim, self.inter_dim)
             not in cfg.SMALL_M_ONLY_LAYOUTS,
         )
+        layout = (
+            self.world_size,
+            self.model_dim,
+            self.inter_dim,
+            self.experts,
+            self.topk,
+        )
+        capacity = cfg.large_m_mtpr_request(
+            self.max_tok_per_rank, self.large_m_mtpr, layout
+        )
+        if capacity is None:
+            return plan
+        return cfg.with_large_m_capacity(plan, capacity)
 
 
 def _build(spec: MegaV2Spec, rank: int, w1, w1_scale, w2, w2_scale, device=None):
@@ -144,6 +159,7 @@ def _build(spec: MegaV2Spec, rank: int, w1, w1_scale, w2, w2_scale, device=None)
         small_m_mtprs=spec.small_m_mtprs,
         routed=spec.routed,
         device=device,
+        large_m_mtpr=spec.large_m_mtpr,
     )
 
 

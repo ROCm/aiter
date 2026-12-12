@@ -987,11 +987,38 @@ def silu_mul_f32(g, u, swiglu_limit=0.0, fast=False, afn=False):
     return _silu_f32(-(-g).maximumf(-limit), fast, afn) * fx.clampf(u, -limit, limit)
 
 
-def gated_act_f32(g, u, act, swiglu_limit=0.0, fast=False, afn=False):
-    """``act`` of gate g and up u: silu_mul_f32, or SwiGLU-OAI ("swigluoai": g clamped above and u to
-    +-swiglu_limit, then g * sigmoid(1.702 * g) * (u + 1))."""
+def situv2_mul_f32(g, u, situ_beta, situ_linear_beta):
+    """SiTUv2 (Kimi-K3 hidden_act="situ") of gate g and up u, with compile-time beta / linear_beta:
+    beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta). No hard clamp (tanh
+    self-saturates). The staged GEMM1 epilogue (SiluQuantEpilogue._act_mul) and the fused kernels share it.
+    """
+    return situ_mul(
+        g,
+        u,
+        fx.Float32(float(situ_beta)),
+        fx.Float32(1.0 / float(situ_beta)),
+        fx.Float32(float(situ_linear_beta)),
+        fx.Float32(1.0 / float(situ_linear_beta)),
+        tanh=tanh_via_sigmoid_f32,
+    )
+
+
+def situv2_name_suffix(situ_beta, situ_linear_beta):
+    """Kernel-name suffix of SiTUv2 with compile-time (beta, linear_beta), the fused small- and large-input
+    kernels' alike: "_situv2b4lb25" for Kimi-K3's (4, 25); a '.' is spelt 'p', a '-' 'm'.
+    """
+    name = f"_situv2b{float(situ_beta):g}lb{float(situ_linear_beta):g}"
+    return name.replace(".", "p").replace("-", "m")
+
+
+def gated_act_f32(g, u, act, swiglu_limit=0.0, fast=False, afn=False, situ=(1.0, 1.0)):
+    """``act`` of gate g and up u: silu_mul_f32, SwiGLU-OAI ("swigluoai": g clamped above and u to
+    +-swiglu_limit, then g * sigmoid(1.702 * g) * (u + 1)), or SiTUv2 ("situv2": situv2_mul_f32 with
+    ``situ`` = (beta, linear_beta))."""
     if act == "swigluoai":
         return swiglu_mul_batch([g], [u], fx.Float32(-swiglu_limit))[0]
+    if act == "situv2":
+        return situv2_mul_f32(g, u, *situ)
     assert act == "silu", f"unsupported gated act {act!r}"
     return silu_mul_f32(g, u, swiglu_limit, fast, afn)
 
@@ -1075,18 +1102,11 @@ class SiluQuantEpilogue:
         gv = Vec(gate_v4)
         uv = Vec(up_v4)
         if const_expr(self._act == "situv2"):
-            # SiTUv2 (Kimi-K3 hidden_act="situ"):
-            #   situ(g)    = beta * tanh(g / beta) * sigmoid(g)
-            #   situ_up(u) = linear_beta * tanh(u / linear_beta)
-            # No hard clamp -- tanh self-saturates, matching SGLang SituAndMul and
-            # the split-K silu_and_mul_fq situv2 path.  beta/linear_beta are baked
-            # per network (one K3 value), so they stay compile-time here.
-            b = fx.Float32(self._situ_beta)
-            br = fx.Float32(1.0 / self._situ_beta)
-            lb = fx.Float32(self._situ_linear_beta)
-            lbr = fx.Float32(1.0 / self._situ_linear_beta)
+            # SiTUv2 (Kimi-K3 hidden_act="situ"), situv2_mul_f32: no hard clamp -- tanh self-saturates, matching
+            # SGLang SituAndMul and the split-K silu_and_mul_fq situv2 path. beta/linear_beta are baked per network
+            # (one K3 value), so they stay compile-time here.
             elems = [
-                situ_mul(gv[i], uv[i], b, br, lb, lbr, tanh=tanh_via_sigmoid_f32)
+                situv2_mul_f32(gv[i], uv[i], self._situ_beta, self._situ_linear_beta)
                 for i in range_constexpr(4)
             ]
             return Vec.from_elements(elems, fx.Float32)
