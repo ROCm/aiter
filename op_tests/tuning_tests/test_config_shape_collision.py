@@ -548,6 +548,9 @@ class TestConfigShapeCollision(unittest.TestCase):
     def test_paged_mqa_logits(self):
         self._check_family("AITER_CONFIG_PAGED_MQA_LOGITS", "paged_mqa_logits_tuned")
 
+    def test_moe_router_topk(self):
+        self._check_family("AITER_CONFIG_MOE_ROUTER_TOPK", "moe_router_topk_tuned")
+
     def test_all_registered_families_no_collisions(self):
         """Every AITER_CONFIG.*_FILE family registered in aiter/jit/core.py
         must be collision-free, including newly added families without a
