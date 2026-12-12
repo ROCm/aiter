@@ -515,10 +515,16 @@ def make_one_shot_allreduce_kernel(
             step = _round(tile, color, _load_tile(tile), _prefetch(tile), state)
             color = step[0]
             state = step[1]
+        # Every wave reads the colour at its start, and nothing else orders those
+        # reads before this store: the rounds have no workgroup barrier. A wave
+        # that is starved of issue slots until thread 0 has finished would read
+        # the next colour, push into the next round's buffer and spin on it,
+        # while its peers spin waiting for its push to this round's: a hang on
+        # every rank. The barrier holds the store until every wave is done.
+        gpu.barrier()
         if tid == 0:
             _store_color(color)
             _persist(color, state)
-        gpu.barrier()
 
     flat_wg = f"{block},{block}"
 
