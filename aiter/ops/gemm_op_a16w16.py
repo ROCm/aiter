@@ -26,6 +26,13 @@ def _gemm_a16w16_asm(
 ) -> None: ...
 
 
+@compile_ops("module_gemm_a16w16_asm", ffi_type="ctypes")
+def gemm_a16w16_asm_has_kernel(N: int, bpreshuffle: bool, add_bias: bool) -> int:
+    """1 when `gemm_a16w16_asm` without a kernelName finds a kernel for N on the
+    running arch, else 0. 0 for every shape when this module was built without
+    the running arch in GPU_ARCHS (its kernel table then holds no row for it)."""
+
+
 # Semaphore workspace shape for ASM SplitK kernels.
 # The kernel indexes into a flat array of size rows*cols; candidates whose
 # grid (gdx*gdy) exceeds this limit must be skipped to avoid out-of-bounds writes.

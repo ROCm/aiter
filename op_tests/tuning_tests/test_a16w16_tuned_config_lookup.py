@@ -27,12 +27,15 @@ KEY = (GFX, CU_NUM, M, N, K, False, BF16, BF16, False, False)
 
 
 class TestA16W16TunedConfigLookup(unittest.TestCase):
-    def _lookup(self, table):
+    def _lookup(self, table, asm_has_kernel=1):
         patches = [
             mock.patch.object(tuned, "get_GEMM_A16W16_config_", lambda: table),
             mock.patch.object(tuned, "get_gfx_runtime", lambda: GFX),
             mock.patch.object(tuned, "get_cu_num", lambda: CU_NUM),
             mock.patch.object(tuned, "get_padded_m", lambda m, _n, _k, _gl: m),
+            mock.patch.object(
+                tuned, "gemm_a16w16_asm_has_kernel", lambda *_: asm_has_kernel
+            ),
         ]
         for p in patches:
             p.start()
@@ -50,6 +53,13 @@ class TestA16W16TunedConfigLookup(unittest.TestCase):
         self.assertEqual(tuned_config, row)
         self.assertEqual(config, row)
 
+    def test_asm_row_without_arch_kernels_is_treated_as_missing(self):
+        # e.g. the asm module was built without the running arch in GPU_ARCHS
+        row = {"libtype": "asm", "solidx": 3, "splitK": 1, "kernelName": "k"}
+        tuned_config, config = self._lookup({KEY: row}, asm_has_kernel=0)
+        self.assertIsNone(tuned_config)
+        self.assertEqual((config["libtype"], config["solidx"]), ("torch", 0))
+
     def test_missing_row_returns_none_and_keeps_default(self):
         tuned_config, config = self._lookup({})
         self.assertIsNone(tuned_config)
@@ -63,6 +73,114 @@ class TestA16W16TunedConfigLookup(unittest.TestCase):
             tuned_config, config = self._lookup({KEY: row})
         self.assertIsNone(tuned_config)
         self.assertEqual(config["libtype"], "torch")
+
+
+class TestBpreshuffleAsmMissFallsBackToFlydsl(unittest.TestCase):
+    """A preshuffled-B default goes to asm only when the asm heuristic has a
+    kernel for the running arch; on gfx950 a miss (e.g. a module built without
+    gfx950 in GPU_ARCHS) falls back to FlyDSL instead of raising in the launch."""
+
+    N, K = 2048, 1536
+
+    def setUp(self):
+        # The fallback asks each FlyDSL kernel's own validator; the full-tile one
+        # reads the device arch for its LDS capacity, so pin it to gfx950 here.
+        try:
+            from aiter.ops.flydsl.kernels import gemm_a16w16_gfx950
+        except ImportError:
+            self.skipTest("FlyDSL is not importable")
+        p = mock.patch.object(gemm_a16w16_gfx950, "get_rocm_arch", lambda: "gfx950")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _config(self, M, has_kernel, gfx="gfx950", otype=BF16, bias=False, K=None):
+        K = self.K if K is None else K
+        calls = []
+
+        def fake_has_kernel(n, bpreshuffle, add_bias):
+            calls.append((n, bpreshuffle, add_bias))
+            return has_kernel
+
+        for p in (
+            mock.patch.object(tuned, "get_GEMM_A16W16_config_", dict),
+            mock.patch.object(tuned, "get_padded_m", lambda m, _n, _k, _gl: m),
+            mock.patch.object(tuned, "gemm_a16w16_asm_has_kernel", fake_has_kernel),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        tuned.get_GEMM_A16W16_config.cache_clear()
+        self.addCleanup(tuned.get_GEMM_A16W16_config.cache_clear)
+        config = tuned.get_GEMM_A16W16_config(
+            M, self.N, K, bias, BF16, otype, False, True, gfx, 256
+        )
+        self.assertEqual(calls, [(self.N, True, bias)])
+        return config
+
+    def _assert_flydsl(self, config, tile, policy):
+        self.assertEqual(config["libtype"], "flydsl")
+        self.assertIn(f"_{tile}_", config["kernelName"])
+        self.assertIn(f"_{policy}_", config["kernelName"])
+
+    def test_asm_kernel_present_keeps_asm(self):
+        config = self._config(32, has_kernel=1)
+        self.assertEqual((config["libtype"], config["kernelName"]), ("asm", None))
+
+    def test_asm_miss_picks_flydsl_by_m(self):
+        tiles = {
+            1: "t8x16x64x3",
+            8: "t8x16x64x3",
+            9: "t16x16x64x3",
+            16: "t16x16x64x3",
+            17: "t32x16x64x3",
+            32: "t32x16x64x3",
+            33: "t128x128x64x4",
+            256: "t128x128x64x4",
+        }
+        for M, tile in tiles.items():
+            with self.subTest(M=M):
+                config = self._config(M, has_kernel=0)
+                self._assert_flydsl(config, tile, "psk" if M <= 32 else "pft")
+
+    def test_every_fallback_name_parses(self):
+        kernels = tuned._get_flydsl_gemm_kernels()
+        for name in tuned._FLYDSL_BPRESHUFFLE_FALLBACK:
+            with self.subTest(name=name):
+                self.assertIsNotNone(kernels.get_flydsl_hgemm_kernel_params(name))
+
+    def test_asm_miss_checks_k_against_each_kernel(self):
+        # psk needs K % 256 == 0; the 4-stage pft needs K >= 3 * 64 and the
+        # 2-stage pft K >= 64, so every K % 64 == 0 still finds a kernel.
+        cases = {
+            (8, 320): ("t128x128x64x4", "pft"),
+            (32, 320): ("t128x128x64x4", "pft"),
+            (8, 512): ("t8x16x64x3", "psk"),
+            (8, 128): ("t128x128x64x2", "pft"),
+            (33, 128): ("t128x128x64x2", "pft"),
+            (256, 64): ("t128x128x64x2", "pft"),
+            (33, 192): ("t128x128x64x4", "pft"),
+        }
+        for (M, K), (tile, policy) in cases.items():
+            for bias in (False, True):
+                with self.subTest(M=M, K=K, bias=bias):
+                    config = self._config(M, has_kernel=0, K=K, bias=bias)
+                    self._assert_flydsl(config, tile, policy)
+
+    def test_asm_miss_without_flydsl_route_raises(self):
+        # fp32 output, another arch, or no FlyDSL: nothing can take a
+        # preshuffled B, so the miss is reported at selection time.
+        with self.assertRaisesRegex(AssertionError, "no bf16gemm kernel"):
+            self._config(32, has_kernel=0, otype=str(torch.float32))
+        with self.assertRaisesRegex(AssertionError, "no bf16gemm kernel"):
+            self._config(32, has_kernel=0, gfx="gfx1250")
+
+        def no_flydsl():
+            raise ImportError("flydsl")
+
+        with (
+            mock.patch.object(tuned, "_get_flydsl_gemm_kernels", no_flydsl),
+            self.assertRaisesRegex(AssertionError, "no bf16gemm kernel"),
+        ):
+            self._config(32, has_kernel=0)
 
 
 class TestGfx1250StrictOpusRow(unittest.TestCase):
