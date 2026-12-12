@@ -946,7 +946,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     g2_ascale_pf=None, g2_spart=None, g2_deep_a_pipeline: bool = False, persist_strided: bool = False,
     g2_bf16_lds: bool = False, p2p_quant_type: str = "none",
     fixed_slot_dispatch: bool = False, skew_cu: int = 0,
-    runtime_pair_skip: bool = False, scatter_vec: int = 8):
+    runtime_pair_skip: bool = False, scatter_vec: int = 8,
+    dyn_group: int = 0, dyn_mb: int = 16, dyn_chunk: int = 256, dyn_blocks: int = 512):
 # fmt: on
     """Compile fused GEMM2 and weighted cross-rank P2P scatter."""
     arch = str(get_rocm_arch() or "")
@@ -968,6 +969,11 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         raise ValueError("Stage2 scatter_vec must be 8 or 16")
     if BN % scatter_vec or 32 % scatter_vec:
         raise ValueError("Stage2 scatter_vec must divide BN and the 1x32 scale group")
+    if dyn_group:
+        if not persist or runtime_pair_skip:
+            raise ValueError("dyn_group requires persist and no runtime pair skip")
+        if (model_dim // BN) % dyn_group or dyn_mb < 1 or dyn_chunk < 1 or dyn_blocks < 1:
+            raise ValueError("invalid dynamic Stage2 schedule")
     if a_dtype not in ("fp4", "fp8"):
         raise AssertionError(f"a_dtype must be 'fp4' or 'fp8', got {a_dtype!r}")
     if persist and cu_num <= 0:
@@ -990,7 +996,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     lds_packed_off = compute_lds_bytes
     lds_weight_off = lds_packed_off + BM * 4
     lds_peer_off = lds_weight_off + BM * 4
-    lds_bytes = lds_peer_off + npes * 8
+    lds_ticket_off = (lds_peer_off + npes * 8 + 15) // 16 * 16
+    lds_bytes = lds_ticket_off + 16 if dyn_group else lds_peer_off + npes * 8
     if lds_bytes > 160 * 1024:
         raise ValueError(f"Stage2 LDS use {lds_bytes} exceeds 160 KiB")
     _recv_cap = npes * max_tok if recv_cap is None else int(recv_cap)
@@ -1017,7 +1024,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         f"da{int(g2_deep_a_pipeline)}sp{g2_group_num}x{g2_m01}"
         f"_bf16lds{int(g2_bf16_lds)}_{p2p_quant_type}"
         f"_rps{int(runtime_pair_skip)}_rtv3{int(runtime_pair_skip)}"
-        f"_sv{scatter_vec}_tb2_rsm1"
+        f"_sv{scatter_vec}_tb2_rsm1_dyn{dyn_group}x{dyn_mb}x{dyn_chunk}x{dyn_blocks}"
     )
 
     # fmt: off
@@ -1026,7 +1033,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         arg_eids: fx.Int64, arg_cumsum: fx.Int64, arg_max_expert_tiles: fx.Int64, arg_stids: fx.Int64,
         arg_sweights: fx.Int64, arg_trb: fx.Int64, arg_expert_tile_end: fx.Int64,
         arg_count_matrix: fx.Int64, arg_pair_config: fx.Int64, arg_parity: fx.Int64,
-        arg_p2p_comb_inp: fx.Int64, i32_max_m_blocks: fx.Int32,
+        arg_p2p_comb_inp: fx.Int64, arg_ctr: fx.Int64, i32_max_m_blocks: fx.Int32,
         i32_inter: fx.Int32, i32_hidden: fx.Int32, i32_kpad: fx.Int32, i32_npad: fx.Int32, i32_rank: fx.Int32):
     # fmt: on
         tx_i32 = fx.thread_idx.x
@@ -1171,6 +1178,39 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 )
                 unit_bx = m_block_idx * num_n_blocks + n_block_idx
                 run_unskipped_unit(unit_bx, m_block_idx)
+        elif const_expr(dyn_group > 0):
+            # Dynamic persistent schedule: blocks claim (M batch, N group) units from a global ticket counter
+            # (zeroed per launch). Units are n-major inside chunks of `dyn_chunk` M batches, so concurrent
+            # blocks share the same W2 N-group, and a block walks `dyn_mb` consecutive M tiles of its unit.
+            n_groups = (model_dim // BN) // dyn_group
+            total_batches = (total_m_blocks + fx.Int32(dyn_mb - 1)) // fx.Int32(dyn_mb)
+            total_units = total_batches * fx.Int32(n_groups)
+            ticket_ptr = lds_typed_ptr(fx.Int32(lds_ticket_off), T.i32, align=4)
+            alive = fx.Int32(0) == fx.Int32(0)
+            while alive:
+                if tx_i32 == fx.Int32(0):
+                    claimed = fx.Int32(comm_ops.atomic_add_agent(arg_ctr, fx.Int32(1)))
+                    fx.ptr_store(claimed, ticket_ptr)
+                fx.barrier()
+                unit_id = fx.ptr_load(ticket_ptr)
+                unit_id = rocdl.readfirstlane(T.i32, unit_id.ir_value())
+                alive = unit_id < total_units
+                if alive:
+                    chunk_units = fx.Int32(dyn_chunk * n_groups)
+                    chunk_id = unit_id // chunk_units
+                    chunk_b0 = chunk_id * fx.Int32(dyn_chunk)
+                    chunk_rows = total_batches - chunk_b0
+                    chunk_rows = (chunk_rows < fx.Int32(dyn_chunk)).select(chunk_rows, fx.Int32(dyn_chunk))
+                    in_chunk = unit_id - chunk_id * chunk_units
+                    ng = in_chunk // chunk_rows
+                    batch = chunk_b0 + in_chunk - ng * chunk_rows
+                    for mm in range(fx.Int32(0), fx.Int32(dyn_mb), fx.Int32(1)):
+                        m_block = batch * fx.Int32(dyn_mb) + fx.Int32(mm)
+                        if m_block < total_m_blocks:
+                            for jj in range(fx.Int32(0), fx.Int32(dyn_group), fx.Int32(1)):
+                                unit_bx = m_block * num_n_blocks + ng * fx.Int32(dyn_group) + fx.Int32(jj)
+                                fx.barrier()
+                                run_unskipped_unit(unit_bx, m_block)
         elif const_expr(skew_cu > 0):
             total_stage1_tiles = (cumsum0 + fx.Int32(SBM - 1)) // fx.Int32(SBM)
             max_expert_tiles = global_typed_ptr(arg_max_expert_tiles, T.i32)[0]
@@ -1238,17 +1278,19 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         arg_eids: fx.Int64, arg_cumsum: fx.Int64, arg_max_expert_tiles: fx.Int64, arg_stids: fx.Int64,
         arg_sweights: fx.Int64, arg_trb: fx.Int64, arg_expert_tile_end: fx.Int64,
         arg_count_matrix: fx.Int64, arg_pair_config: fx.Int64, arg_parity: fx.Int64,
-        arg_p2p_comb_inp: fx.Int64, i32_max_m_blocks: fx.Int32,
+        arg_p2p_comb_inp: fx.Int64, arg_ctr: fx.Int64, i32_max_m_blocks: fx.Int32,
         i32_grid_blocks: fx.Int32, i32_inter: fx.Int32, i32_hidden: fx.Int32, i32_kpad: fx.Int32,
         i32_npad: fx.Int32, i32_rank: fx.Int32, stream: fx.Stream):
     # fmt: on
         num_n_blocks = i32_hidden // fx.Int32(BN)
         grid_x = i32_grid_blocks * num_n_blocks
+        if const_expr(dyn_group > 0):
+            grid_x = fx.Int32(dyn_blocks)
         kernel_epilog_v2(
             arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum, arg_max_expert_tiles,
             arg_stids, arg_sweights, arg_trb, arg_expert_tile_end, arg_count_matrix,
             arg_pair_config, arg_parity,
-            arg_p2p_comb_inp, i32_max_m_blocks, i32_inter,
+            arg_p2p_comb_inp, arg_ctr, i32_max_m_blocks, i32_inter,
             i32_hidden, i32_kpad, i32_npad, i32_rank,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
@@ -1264,13 +1306,14 @@ def _get_g2_launch(**compile_kw):
 # fmt: off
 def run_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum,
     arg_max_expert_tiles, arg_stids, arg_sweights, arg_trb, arg_expert_tile_end,
-    arg_count_matrix, arg_pair_config, arg_parity, arg_p2p, row_capacity,
+    arg_count_matrix, arg_pair_config, arg_parity, arg_p2p, arg_ctr, row_capacity,
     i32_inter, i32_hidden, stream, *,
     model_dim, inter_dim, experts, topk, rank, npes, max_tok, recv_cap, comb_inp_nbytes, BM, SBM,
     HIDDEN_MAX, INTER_MAX, cu_num, BN=256, BK=256, use_nt=True, g2_bhoist=True, g2_b2stage=False,
     g2_ascale_pf=True, g2_spart=402, g2_deep_a_pipeline=False, persist=False, persist_cu=0, persist_strided=False,
     g2_bf16_lds=False, p2p_quant_type="none", fixed_slot_dispatch=False, skew_cu=0,
-    runtime_pair_skip=False, scatter_vec=8, a_dtype="fp8"):
+    runtime_pair_skip=False, scatter_vec=8, a_dtype="fp8",
+    dyn_group=0, dyn_mb=16, dyn_chunk=256, dyn_blocks=512):
     # fmt: on
     """Compile or reuse one fused Stage2 configuration and launch it."""
     launch_cu_num = min(cu_num, persist_cu) if persist and persist_cu > 0 else cu_num
@@ -1285,13 +1328,14 @@ def run_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cu
         runtime_pair_skip=runtime_pair_skip,
         scatter_vec=scatter_vec,
         a_dtype=a_dtype,
+        dyn_group=dyn_group, dyn_mb=dyn_mb, dyn_chunk=dyn_chunk, dyn_blocks=dyn_blocks,
     )
     max_m_blocks = (row_capacity + BM - 1) // BM
     grid_blocks = launch_cu_num if persist else max_m_blocks
     _run_compiled(
         launch, arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum,
         arg_max_expert_tiles, arg_stids, arg_sweights, arg_trb, arg_expert_tile_end,
-        arg_count_matrix, arg_pair_config, arg_parity, arg_p2p, fx.Int32(max_m_blocks),
+        arg_count_matrix, arg_pair_config, arg_parity, arg_p2p, arg_ctr, fx.Int32(max_m_blocks),
         fx.Int32(grid_blocks), fx.Int32(i32_inter), fx.Int32(i32_hidden), fx.Int32(0), fx.Int32(0),
         fx.Int32(rank), stream,
     )
@@ -1300,13 +1344,14 @@ def run_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cu
 # fmt: off
 def preload_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum,
     arg_max_expert_tiles, arg_stids, arg_sweights, arg_trb, arg_expert_tile_end,
-    arg_count_matrix, arg_pair_config, arg_parity, arg_p2p, row_capacity,
+    arg_count_matrix, arg_pair_config, arg_parity, arg_p2p, arg_ctr, row_capacity,
     i32_inter, i32_hidden, stream, *,
     model_dim, inter_dim, experts, topk, rank, npes, max_tok, recv_cap, comb_inp_nbytes, BM, SBM,
     HIDDEN_MAX, INTER_MAX, cu_num, BN=256, BK=256, use_nt=True, g2_bhoist=True, g2_b2stage=False,
     g2_ascale_pf=True, g2_spart=402, g2_deep_a_pipeline=False, persist=False, persist_cu=0, persist_strided=False,
     g2_bf16_lds=False, p2p_quant_type="none", fixed_slot_dispatch=False, skew_cu=0,
-    runtime_pair_skip=False, scatter_vec=8, a_dtype="fp8"):
+    runtime_pair_skip=False, scatter_vec=8, a_dtype="fp8",
+    dyn_group=0, dyn_mb=16, dyn_chunk=256, dyn_blocks=512):
 # fmt: on
     """Compile and load one fused Stage2 variant without dispatching it."""
     launch_cu_num = min(cu_num, persist_cu) if persist and persist_cu > 0 else cu_num
@@ -1321,6 +1366,7 @@ def preload_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, ar
         runtime_pair_skip=runtime_pair_skip,
         scatter_vec=scatter_vec,
         a_dtype=a_dtype,
+        dyn_group=dyn_group, dyn_mb=dyn_mb, dyn_chunk=dyn_chunk, dyn_blocks=dyn_blocks,
     )
     max_m_blocks = (row_capacity + BM - 1) // BM
     grid_blocks = launch_cu_num if persist else max_m_blocks
@@ -1328,7 +1374,7 @@ def preload_mega_moe_stage2(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, ar
         launch,
         arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum,
         arg_max_expert_tiles, arg_stids, arg_sweights, arg_trb, arg_expert_tile_end,
-        arg_count_matrix, arg_pair_config, arg_parity, arg_p2p, fx.Int32(max_m_blocks),
+        arg_count_matrix, arg_pair_config, arg_parity, arg_p2p, arg_ctr, fx.Int32(max_m_blocks),
         fx.Int32(grid_blocks), fx.Int32(i32_inter), fx.Int32(i32_hidden), fx.Int32(0), fx.Int32(0),
         fx.Int32(rank), stream,
     )

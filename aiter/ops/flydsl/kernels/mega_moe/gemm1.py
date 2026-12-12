@@ -362,7 +362,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     act="silu", situ_beta=1.0, situ_linear_beta=1.0, narrow_final_a=False,
     out_cache_modifier=0, tile_zero=False, fused_v8=False, epi_lean=0, row_map=None, short_rows=0, fold_rows=0,
     a_async_lds=False, ascale_packed=False, a_look=False, w_early=False, ascale_wide=False, m_groups=0,
-    khalf=False, fresh=False, under=None):
+    khalf=False, fresh=False, under=None, mfma_prio=False):
     # fmt: on
     """Build the GEMM1 atoms and return its expert resolver and tile runner.
 
@@ -413,7 +413,9 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         packed=ascale_packed,
         wide=ascale_wide,
     )
-    mfma = MfmaScaleGU(m_repeat=m_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype, a_look=a_look)
+    mfma = MfmaScaleGU(
+        m_repeat=m_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype, a_look=a_look, prio=mfma_prio
+    )
 
     def make_epilogue(e_repeat, tile_rows=None):
         # fmt: off

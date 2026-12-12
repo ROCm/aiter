@@ -1085,6 +1085,7 @@ class MegaMoEV2:
                 b_nt=config.b_nt,
                 work_shards=config.work_shards,
                 payload_chunk_rows=config.payload_chunk_rows,
+                ready_sweep=config.ready_sweep,
                 tile_state_stride=self._s1_tile_state_stride,
             )
         self._s1_active_tile_m = config.sort_block_m
@@ -1405,6 +1406,8 @@ class MegaMoEV2:
         cu_num = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
         self._g2v2_inter = int(self.inter_dim)
         self._g2v2_hidden = int(comb_cfg.hidden_dim)
+        # Ticket counter of the dynamic Stage2 schedule, zeroed before each launch.
+        self._s2_ctr = torch.zeros(16, dtype=torch.int32, device=dev)
         self._g2_run = run_mega_moe_stage2
         self._g2_preload = preload_mega_moe_stage2
         self._g2_pair_run = run_mega_moe_stage2_aligned_pair
@@ -1429,6 +1432,18 @@ class MegaMoEV2:
             1, comb_cfg.hidden_dim, dtype=comb_cfg.combine_dtype, device=dev
         )
 
+    @staticmethod
+    def _stage2_dyn_kwargs(stage2, runtime_pair_skip):
+        """The dynamic Stage2 schedule's compile arguments (none: the static schedule)."""
+        if stage2.dyn_group <= 0 or runtime_pair_skip:
+            return {}
+        return {
+            "dyn_group": stage2.dyn_group,
+            "dyn_mb": stage2.dyn_mb,
+            "dyn_chunk": stage2.dyn_chunk,
+            "dyn_blocks": stage2.dyn_blocks,
+        }
+
     def _fused_stage2_call(self, launcher, config, stream, *, runtime_pair_skip, scatter_vec):
         """Invoke one normal Stage2 variant through its shared ABI."""
         op = self._s1_op
@@ -1450,6 +1465,7 @@ class MegaMoEV2:
             fx.Int64(workspace["fanout_pair_config"].data_ptr()),
             fx.Int64(self._s1_epoch_parity.data_ptr()),
             self.comb_op._fx_p2p_comb_inp,
+            fx.Int64(self._s2_ctr.data_ptr()),
             self._s1_nvm,
             self._g2v2_inter,
             self._g2v2_hidden,
@@ -1471,6 +1487,7 @@ class MegaMoEV2:
             g2_bf16_lds=stage2.bf16_lds,
             runtime_pair_skip=runtime_pair_skip,
             scatter_vec=scatter_vec,
+            **self._stage2_dyn_kwargs(stage2, runtime_pair_skip),
             **self._g2_invariants_by_quant[config.p2p_quant],
         )
 
@@ -1589,6 +1606,9 @@ class MegaMoEV2:
         s_fx = fx.Stream(stream.cuda_stream)
         stage2 = config.stage2
         p2p_quant = config.p2p_quant
+        if self._stage2_dyn_kwargs(stage2, runtime_pair_skip):
+            with torch.cuda.stream(stream):
+                self._s2_ctr.zero_()
         self._fused_stage2_call(
             self._g2_run,
             config,

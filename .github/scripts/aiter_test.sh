@@ -271,6 +271,12 @@ for file in "${sharded_files[@]}"; do
                         echo "Skipping $test_file: mori is not installed"
                         exit 0
                     fi
+                    # Staged route at 16384 rows a rank, 49 experts a rank: the token bucket where the GEMM2
+                    # ticket-claimed schedule starts (8192 is the last static one). Accuracy against the fp32
+                    # reference and CUDA graph replay. The ci suite never calls this bucket.
+                    torchrun --standalone --nproc_per_node=8 "$test_file" \
+                        --network v41_flash_eplb49 --max-tok-per-rank 16384 \
+                        --bs-list 8192,16384 --accuracy-max-bs 16384
                     exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite ci
                 '
                 _ "$file"
