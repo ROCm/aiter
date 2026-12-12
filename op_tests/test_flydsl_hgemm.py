@@ -32,6 +32,10 @@ from aiter.ops.flydsl.gemm_kernels import (
     flydsl_hgemm_kernel_name,
     get_flydsl_hgemm_kernel_params,
 )
+from aiter.ops.flydsl.kernels.gemm_a16w16_gfx950 import (
+    GEMM_A16W16_DTYPE_BF16,
+    split_k_workspace_supported,
+)
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import (
     benchmark,
@@ -46,6 +50,10 @@ SEED = 0
 # (m, n, k, block_m, block_n, block_k, stages, split_k, m_waves, n_waves, k_waves,
 #  group_m, hti)
 _TUNED = [
+    # Group-M below, at, and above the 256-workgroup XCD remap threshold.
+    (384, 1152, 1024, 128, 128, 64, 2, 1, 2, 4, 1, 8, False),
+    (2048, 2048, 1024, 128, 128, 64, 2, 1, 2, 4, 1, 8, False),
+    (2176, 2176, 1024, 128, 128, 64, 2, 1, 2, 4, 1, 8, False),
     (8, 4096, 4096, 16, 16, 256, 4, 1, 1, 1, 2, 4, False),
     (16, 4096, 4096, 16, 16, 256, 4, 1, 1, 1, 2, 4, False),
     (32, 4096, 4096, 16, 32, 256, 4, 1, 1, 2, 2, 4, False),
@@ -80,6 +88,41 @@ _TUNED = [
     (800, 384, 7168, 64, 96, 64, 4, 4, 2, 2, 1, 0, False),
     (32, 7168, 2048, 32, 32, 64, 8, 1, 2, 1, 1, 0, False),
     (32, 2880, 2048, 32, 32, 64, 8, 2, 1, 2, 1, 0, False),
+    (1798, 6288, 7168, 256, 256, 64, 2, 1, 2, 4, 1, 0, True),
+    (576, 20480, 7168, 192, 256, 64, 2, 1, 4, 4, 1, 0, False),
+    (4032, 2880, 7168, 192, 256, 64, 2, 1, 4, 4, 1, 0, False),
+    (2079, 6288, 7168, 224, 256, 64, 2, 1, 2, 4, 1, 0, False),
+    (543, 6288, 7168, 128, 128, 64, 3, 1, 2, 2, 2, 1, False),
+    (635, 6288, 7168, 128, 128, 64, 3, 1, 4, 4, 1, 1, False),
+    (640, 6288, 7168, 128, 128, 64, 3, 1, 4, 4, 1, 1, False),
+    (4033, 2880, 7168, 256, 192, 64, 2, 1, 4, 4, 1, 0, False),
+    (3079, 8448, 7168, 288, 192, 64, 2, 1, 2, 4, 1, 0, False),
+    (4609, 3584, 7168, 320, 224, 64, 2, 1, 4, 2, 1, 2, False),
+    (5758, 2880, 7168, 320, 224, 64, 2, 1, 4, 2, 1, 16, False),
+    (5762, 2880, 7168, 224, 320, 64, 2, 1, 2, 4, 1, 8, False),
+    (1025, 8448, 7168, 224, 192, 64, 3, 1, 2, 6, 1, 0, False),
+    (2686, 2880, 7168, 160, 192, 64, 3, 1, 2, 4, 1, 16, False),
+    (2689, 3072, 512, 192, 192, 64, 3, 1, 3, 4, 1, 0, False),
+    (5381, 3072, 512, 320, 224, 64, 2, 1, 4, 2, 1, 4, False),
+    (670, 3584, 7168, 256, 256, 64, 2, 4, 2, 4, 1, 0, True),
+    (279, 7168, 35840, 320, 192, 64, 2, 5, 4, 2, 1, 0, False),
+    (312, 6288, 7168, 320, 192, 64, 2, 7, 4, 4, 1, 0, False),
+    (320, 6288, 7168, 320, 192, 64, 2, 7, 4, 4, 1, 0, False),
+    (322, 6288, 7168, 384, 192, 64, 2, 7, 8, 1, 1, 0, False),
+    (384, 6288, 7168, 384, 192, 64, 2, 7, 8, 1, 1, 0, False),
+    (264, 8448, 7168, 320, 192, 64, 2, 4, 4, 4, 1, 0, False),
+    (248, 8448, 7168, 256, 256, 64, 2, 7, 4, 2, 1, 0, False),
+    (255, 8448, 7168, 256, 256, 64, 2, 7, 2, 4, 1, 0, False),
+    (256, 8448, 7168, 256, 256, 64, 2, 7, 4, 2, 1, 0, False),
+    (706, 2880, 7168, 256, 256, 64, 2, 7, 4, 2, 1, 0, False),
+    (1152, 2112, 7168, 320, 192, 64, 2, 4, 4, 4, 1, 0, False),
+    (386, 6288, 7168, 400, 128, 64, 2, 4, 5, 2, 1, 0, False),
+    (522, 8448, 7168, 320, 192, 64, 2, 2, 4, 4, 1, 0, False),
+    (1024, 3584, 7168, 256, 256, 64, 2, 4, 2, 4, 1, 16, True),
+    (640, 2272, 7168, 384, 128, 64, 2, 7, 2, 4, 1, 2, True),
+    (704, 6284, 7168, 384, 160, 64, 2, 3, 4, 2, 1, 0, False),
+    (544, 6284, 7168, 192, 320, 64, 2, 4, 2, 4, 1, 1, False),
+    (192, 6016, 7168, 192, 128, 64, 3, 5, 4, 2, 1, 0, False),
 ]
 _CONCURRENT_COPY_MNK = [(8192, 8192, 128)]
 # (block_m, block_n, m_waves, n_waves)
@@ -358,22 +401,33 @@ def test_hgemm(m, n, k, dtype, policy, split_k):
     def _run_flydsl():
         return flydsl_hgemm(a, w, out=out, **kwargs)
 
-    candidates = {"flydsl": _run_flydsl}
-    if policy == "sk":
-        # Decode GEMMs run inside a CUDA graph: capture one call and replay it.
+    def _graph_candidate(**extra):
         # The eager call first compiles the kernel outside the capture.
         out_graph = torch.randn((m, n), dtype=dtype, device="cuda")
-        flydsl_hgemm(a, w, out=out_graph, **kwargs)
+        flydsl_hgemm(a, w, out=out_graph, **kwargs, **extra)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            flydsl_hgemm(a, w, out=out_graph, **kwargs)
+            flydsl_hgemm(a, w, out=out_graph, **kwargs, **extra)
         out_graph.normal_()
 
         def _run_flydsl_graph():
             graph.replay()
             return out_graph
 
-        candidates["flydsl_graph"] = _run_flydsl_graph
+        return _run_flydsl_graph
+
+    candidates = {"flydsl": _run_flydsl}
+    if policy == "sk":
+        # Decode GEMMs run inside a CUDA graph: capture one call and replay it.
+        candidates["flydsl_graph"] = _graph_candidate()
+    if dtype is dtypes.bf16 and split_k_workspace_supported(
+        m, n, split_k, GEMM_A16W16_DTYPE_BF16, False
+    ):
+        candidates["flydsl_skws"] = lambda: flydsl_hgemm(
+            a, w, out=out, split_k_workspace=True, **kwargs
+        )
+        # The reduction is a second kernel: a replay must run both launches.
+        candidates["flydsl_skws_graph"] = _graph_candidate(split_k_workspace=True)
 
     flops = 2 * m * n * k
     nbytes = (
@@ -392,6 +446,8 @@ def test_hgemm(m, n, k, dtype, policy, split_k):
         "waves": f"{tile['m_waves']}x{tile['n_waves']}x{tile['k_waves']}",
     }
     for name, fn in candidates.items():
+        if name == "flydsl_skws":
+            out.fill_(float("nan"))
         # Not `out`: `_run_flydsl` closes over the preallocated buffer.
         y, us = run_perftest(fn)
         if large_output:
