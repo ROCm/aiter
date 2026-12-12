@@ -32,6 +32,8 @@ DT_<q>_<k>_<v>, e.g. DT_fp8_nvfp4_fp8 or DT_fp8_nvfp4_fp4pt, then that same chai
 SW is the keys a row can see, min(window, max_seqlen_k), and 0 with no window:
 SW_GEQ_<n> targets a window size, a bare SW matches any window, and a table
 may not mix SW_LEQ and SW_GEQ keys.
+HS (Triton only) is true when the kernel splits the Q.K dot (see head_split), so
+configs tuned for the split cannot reach calls that pad the head instead.
 
 A section with no axes, like reduce above, is just a config.
 
@@ -68,6 +70,7 @@ _SEP = "."
 
 _AXIS_KIND = {
     "D": "num",  # head_size
+    "HS": "bool",  # the Triton kernels split the Q.K dot (head_split)
     "G": "num",  # num_queries_per_kv, the query heads sharing a KV head (GQA group)
     "Q": "num",  # max_seqlen_q; Q_LEQ_1 is decode
     "BS": "num",  # block_size, the KV page size
@@ -338,6 +341,34 @@ def _prefill_axes(params) -> tuple:
     )
 
 
+def head_split(params, arch: str | None = None) -> tuple[int, int]:
+    """(128, 64) for a 192-wide QK head, else (0, 0).
+
+    The Triton kernel then runs Q.K as two dots, over 128 and 64 columns, instead
+    of one dot over the head padded to 256. Enabled only where it has been measured:
+    gfx950, BF16/FP16 query and KV cache, no sliding window, unshuffled KV cache.
+    """
+    if arch is None:
+        arch = arch_info.get_arch()
+    if (
+        arch != "gfx950"
+        or params.head_size != 192
+        or params.sliding_window > 0
+        or params.shuffled_kv_cache
+        or params.q_dtype not in (torch.bfloat16, torch.float16)
+        or params.kv_cache_dtype not in (torch.bfloat16, torch.float16)
+    ):
+        return 0, 0
+    return 128, 64
+
+
+def _extra_axes(op: str, params, backend: str, arch: str | None) -> tuple:
+    if backend == "gluon":
+        return _prefill_axes(params) if op == "attn_2d" else ()
+    # configs tuned for the split dot are slow on the padded one, so they key on HS
+    return (("HS", head_split(params, arch) != (0, 0)),)
+
+
 def _programs_per_cu(params) -> int:
     return triton.next_power_of_2(triton.cdiv(params.num_2d_prgms, params.num_sms))
 
@@ -442,9 +473,7 @@ def get_unified_attention_config(
         arch,
         params.num_queries_per_kv,
         v_cache_dtype=getattr(params, "v_cache_dtype", None),
-        extra_axes=(
-            _prefill_axes(params) if op == "attn_2d" and backend == "gluon" else ()
-        ),
+        extra_axes=_extra_axes(op, params, backend, arch),
     )
     # NUM_SEGMENTS is derived out here rather than in the cached lookup: it
     # reads the launch's program count, which is not part of the cache key.
@@ -466,9 +495,7 @@ def explain(op: str, params, backend: str = "triton", arch: str | None = None) -
         _programs_per_cu(params),
         params.num_queries_per_kv,
         v_dtype=getattr(params, "v_cache_dtype", None),
-        extra_axes=(
-            _prefill_axes(params) if op == "attn_2d" and backend == "gluon" else ()
-        ),
+        extra_axes=_extra_axes(op, params, backend, arch),
     )
     key, config = _lookup(table, axes, values)
     derived = compute_segment_params(

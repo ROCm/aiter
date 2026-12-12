@@ -22,6 +22,7 @@ from aiter.ops.triton.utils.types import e4m3_dtype
 from aiter.ops.triton.utils.unified_attention_utils import (
     get_dtype_str,
     get_unified_attention_config,
+    head_split,
 )
 
 # gfx1250
@@ -596,6 +597,11 @@ def _gfx12_prefill_fill(params: _UAParams, prgms: int, block_q: int):
     return (params.attn_work * params.num_kv_heads) / (
         prgms * block_q * params.max_seqlen_k
     )
+
+
+def _head_split(params: _UAParams):
+    # the config lookup keys the split-tuned entries on the same predicate (HS)
+    return head_split(params, DEVICE_ARCH)
 
 
 def use_2d_kernel(params: _UAParams, backend: str = "triton"):
@@ -1289,6 +1295,7 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
 def _unified_attention_2d_triton(params: _UAParams):
     _reject_nvfp4_kv_on_triton(params)
     config = get_unified_attention_config("attn_2d", params, backend="triton")
+    head_lo, head_hi = _head_split(params)
     config["BLOCK_M"] = max(
         config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
     )
@@ -1360,6 +1367,8 @@ def _unified_attention_2d_triton(params: _UAParams):
         ALL_DECODE=params.all_decode,
         SHUFFLED_KV_CACHE=params.shuffled_kv_cache,
         K_WIDTH=params.k_width,
+        HEAD_SIZE_LO=head_lo,
+        HEAD_SIZE_HI=head_hi,
         **config,
         enable_fp_fusion=True,
     )
@@ -1375,6 +1384,7 @@ def _unified_attention_3d_triton(
 ):
     _reject_nvfp4_kv_on_triton(params)
     config = get_unified_attention_config("attn_3d", params, backend="triton")
+    head_lo, head_hi = _head_split(params)
     config["BLOCK_M"] = max(
         config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
     )
@@ -1443,6 +1453,8 @@ def _unified_attention_3d_triton(
         IS_Q_FP8=(params.q_dtype == e4m3_dtype),
         IS_KV_FP8=(params.kv_cache_dtype == e4m3_dtype),
         TILE_SIZE=TILE_SIZE,
+        HEAD_SIZE_LO=head_lo,
+        HEAD_SIZE_HI=head_hi,
         **config,
         enable_fp_fusion=True,
     )
