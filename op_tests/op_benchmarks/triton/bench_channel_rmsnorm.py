@@ -20,10 +20,11 @@ from op_tests.op_benchmarks.triton.utils.argparse import (
     override_parser_action,
 )
 from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
-    do_bench_aiter_triton,
-    generate_rotating_buffers_pool,
     get_caller_name_no_ext,
     print_vgpr,
+)
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
 )
 from op_tests.triton_tests.normalization.test_channel_rmsnorm import (
     generate_channel_rmsnorm_inputs,
@@ -57,17 +58,13 @@ def get_benchmark_shapes(args):
     return _WAN_SHAPES
 
 
-def bench_channel_rmsnorm_fn(N, C, T, H, W, provider, metric, args):
+def bench_channel_rmsnorm_fn(N, C, T, H, W, provider, metric, args, bencher):
     dtype = arg_to_torch_dtype[args.dtype]
-    kwargs_do_bench_graph = get_do_bench_graph_kwargs(args)
-    kwargs_rot_bufs = get_rot_bufs_kwargs(args)
     activation = None if args.activation == "none" else args.activation
     _p_gen = functools.partial(
         generate_channel_rmsnorm_inputs, (N, C, T, H, W), dtype, args.bias
     )
-    rot_bufs = generate_rotating_buffers_pool(
-        [_p_gen], [["x", "gamma", "bias"]], **kwargs_rot_bufs
-    )
+    rot_bufs = bencher.build_pool([_p_gen], [["x", "gamma", "bias"]])
     x = rot_bufs[0]["x"]
     # The kernel reads x once and writes the output once.
     mem = 2 * x.numel() * x.element_size()
@@ -82,7 +79,7 @@ def bench_channel_rmsnorm_fn(N, C, T, H, W, provider, metric, args):
         def _run(x, gamma, bias):
             torch_channel_rmsnorm_ref(x, gamma, bias, activation)
 
-    ms = do_bench_aiter_triton(_run, rot_bufs, **kwargs_do_bench_graph)
+    ms = bencher.bench(_run)
     if metric == "time":
         return ms * 1000  # us
     if metric == "bandwidth":
@@ -108,11 +105,14 @@ def run_benchmark(args):
         plot_name=get_caller_name_no_ext() + f"_{args.dtype}_{args.activation}",
         args={},
     )
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+    )
 
     @triton.testing.perf_report([benchmark])
     def bench_fn(N, C, T, H, W, provider):
         name, metric = provider.rsplit("_", 1)
-        return bench_channel_rmsnorm_fn(N, C, T, H, W, name, metric, args)
+        return bench_channel_rmsnorm_fn(N, C, T, H, W, name, metric, args, bencher)
 
     bench_fn.run(save_path="." if args.o else None, print_data=True)
 
