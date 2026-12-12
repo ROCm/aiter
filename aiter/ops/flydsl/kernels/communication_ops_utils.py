@@ -70,6 +70,7 @@ __all__ = [
     "spin_until_ge_i32_system",
     "spin_until_ge_i64",
     "spin_until_gt_i32",
+    "spin_until_reached_i32_agent",
     "spin_until_shifted_eq_i64",
     "store_i32_global_agent_release",
     "store_i32_global_system_monotonic",
@@ -462,6 +463,19 @@ def spin_until_ge_i32_agent(addr_i64, val, *, sleep=True):
             fx.rocdl.s_sleep(1)
         cur = fx.Int32(load_i32_global_agent(addr_i64))
     return cur
+
+
+@flyc.jit
+def spin_until_reached_i32_agent(addr_i64, target):
+    """Spin until the agent-visible i32 counter at ``addr_i64`` reaches ``target``, for a
+    counter that is never reset and wraps at 2**32 as ``target`` does: the wait compares
+    their difference, which stays within 2**31 of the target."""
+    target = fx.Int32(target)
+    cur = fx.Int32(load_i32_global_agent(addr_i64))
+    while cur - target < fx.Int32(0):
+        # FlyDSL has no typed sleep API; this wrapper emits s_sleep in the ISA.
+        fx.rocdl.s_sleep(1)
+        cur = fx.Int32(load_i32_global_agent(addr_i64))
 
 
 @flyc.jit

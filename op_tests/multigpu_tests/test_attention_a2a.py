@@ -43,6 +43,7 @@ class _PackedCase(NamedTuple):
     v_pack: AttentionPack = AttentionPack.DEFAULT
     valid_trim: int = 0
     force_sw_fp6: bool = False
+    row_scaled: bool = False
 
 
 _NATIVE_CASES = (
@@ -76,6 +77,10 @@ _PACKED_CASES = (
     _PackedCase(
         "mxfp4-mxfp6_p-valid", "mxfp4", "mxfp6_p", AttentionPack.V_FOR_FP6_P, 176
     ),
+    # row_scaled_qk: Q and K rows times an FP32 factor, without the op's Hadamard, as the
+    # pre-attention monokernel's test builds the op.
+    _PackedCase("int8-e4m3-row-scaled", "int8", "e4m3", row_scaled=True),
+    _PackedCase("e4m3-e4m3-row-scaled", "e4m3", "e4m3", row_scaled=True),
 )
 RECIPES = (
     "bf16",
@@ -171,11 +176,18 @@ def _input(rank, heads, sequence, device, salt=0, outliers=True):
     return value.contiguous()
 
 
-def _submit_roles(op, inputs):
+def _row_scale(rank, sequence, device):
+    """Positive FP32 factors per local row, like a Q/K norm's row factor."""
+    generator = torch.Generator(device="cpu").manual_seed(2207 + rank)
+    return (0.25 + 1.5 * torch.rand(sequence, generator=generator)).to(device)
+
+
+def _submit_roles(op, inputs, row_scales=None):
     parity = op._epoch % 2
     results = []
     for role, value in enumerate(inputs):
-        result = op.submit_role(role, value)
+        row_scale = row_scales[role] if row_scales is not None and role < 2 else None
+        result = op.submit_role(role, value, row_scale=row_scale)
         results.append(result)
     if not op.return_packed:
         return result
@@ -424,6 +436,19 @@ def _check_v4_fp6_k_bytes(actual, expected, scales, label):
     _exact(actual[~valid], torch.zeros_like(actual[~valid]), f"{label} padding")
 
 
+def _quantize_fp8_qk(value):
+    """Per-tensor E4M3 Q or K without the Hadamard: ``quantize_fp8``'s packing with the
+    scale the op computes for Q and K, amax * fp32(1/FP8_MAX). ``quantize_fp8`` divides
+    by FP8_MAX instead, which differs in the last bit for about half of the amaxes."""
+    from aiter import dtypes
+    from aiter.ops.mha_v4_quant import _quantize_per_tensor
+
+    partial = value.abs().amax().reshape(1).float()
+    return _quantize_per_tensor(
+        value, dtypes.fp8, torch.finfo(dtypes.fp8).max, 1.0, partial
+    )
+
+
 def _packed_reference(codec, role, value, softmax_scale, packers):
     if role == 0:
         return (
@@ -489,9 +514,19 @@ def _check_packed(rank, world_size, heads, sequence, device, op_cls, name):
         "mxfp6": (quantize_mxfp6_q, quantize_mxfp6_k, None),
         "mxfp8": (quantize_mxfp8_q, quantize_mxfp8_k, quantize_fp8),
     }
+    row_scales = None
+    if case.row_scaled:
+        row_scales = tuple(
+            _row_scale(rank + 47 * role, sequence, device) for role in range(2)
+        )
+        # Without the Hadamard, E4M3 Q/K are quantized as V is, with the Q/K scale.
+        packers["e4m3"] = (_quantize_fp8_qk, _quantize_fp8_qk, quantize_fp8)
     codecs = (qk_codec, qk_codec, v_codec)
     references = []
     for role, (codec, value) in enumerate(zip(codecs, inputs, strict=True)):
+        if row_scales is not None and role < 2:
+            # The op multiplies the BF16 rows by their factors in FP32 before the amax.
+            value = value.float() * row_scales[role][None, :, None, None]
         full = _full_bshd(value, rank, world_size)
         if role:
             full = full[:, :valid_kv_len]
@@ -518,10 +553,11 @@ def _check_packed(rank, world_size, heads, sequence, device, op_cls, name):
             v_pack=v_pack,
             return_packed=True,
             softmax_scale=softmax_scale,
-            hadamard=True,
+            hadamard=not case.row_scaled,
             valid_kv_len=valid_kv_len,
+            row_scaled_qk=case.row_scaled,
         )
-        payloads, scales = _submit_roles(op, inputs)
+        payloads, scales = _submit_roles(op, inputs, row_scales)
         torch.cuda.synchronize()
     finally:
         if saved_sw is None:
@@ -643,9 +679,10 @@ def _check_packed(rank, world_size, heads, sequence, device, op_cls, name):
             sequence,
             device,
             inputs[2],
-            quantize_fp8_rotated,
+            packers["e4m3"][0],
+            case.row_scaled,
         )
-    return op, lambda: _submit_roles(op, inputs)
+    return op, lambda: _submit_roles(op, inputs, row_scales)
 
 
 def _check_valid_kv_rejections(rank, world_size, op_cls):
@@ -956,14 +993,15 @@ def _check_rank_local_alloc_failure(rank, world_size, op_cls):
 
 
 def _check_e4m3_scale_rounding(
-    op, rank, world_size, heads, sequence, device, v_input, quantize_fp8_rotated
+    op, rank, world_size, heads, sequence, device, v_input, reference, row_scaled
 ):
     """Per-tensor Q/K scale must be amax * fp32(1/FP8_MAX), not amax / FP8_MAX.
 
     One nonzero element c per row rotates to +-c/sqrt(128) everywhere, so the BF16
     rotated amax is exactly bf16(c * 0.0883883...). c = 5.75 (FP8_MAX 448) gives 0.5078125
     and c = 6.0 (FP8_MAX 240) gives 0.53125; for these division and reciprocal-multiply
-    differ by one fp32 ulp.
+    differ by one fp32 ulp. Without the Hadamard (``row_scaled``) the element is that
+    amax itself, with row factors of one.
     """
     fp8_max = _CTX.fp8_max
     c, target, recip_bits = (
@@ -972,14 +1010,18 @@ def _check_e4m3_scale_rounding(
         else (6.0, 0.53125, 0x3B111112)
     )
     qk = torch.zeros((1, sequence, heads, 128), dtype=torch.bfloat16, device=device)
-    qk[:, 1:, :, 5] = c
-    full = _full_bshd(qk, rank, world_size)
-    expected_payload, expected_scales = quantize_fp8_rotated(full)
+    qk[:, 1:, :, 5] = target if row_scaled else c
+    full = _full_bshd(qk.float() if row_scaled else qk, rank, world_size)
+    expected_payload, expected_scales = reference(full)
     assert expected_scales.view(torch.int32).item() == recip_bits, (
         f"e4m3 rounding case: reference scale {expected_scales.item()} is not the "
         f"reciprocal-multiply value for amax {target}"
     )
-    payloads, scales = _submit_roles(op, (qk, qk, v_input))
+    row_scales = None
+    if row_scaled:
+        ones = torch.ones(sequence, dtype=torch.float32, device=device)
+        row_scales = (ones, ones)
+    payloads, scales = _submit_roles(op, (qk, qk, v_input), row_scales)
     torch.cuda.synchronize()
     for role in (0, 1):
         label = f"e4m3 scale rounding {'QK'[role]}"
