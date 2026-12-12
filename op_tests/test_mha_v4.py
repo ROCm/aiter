@@ -4282,6 +4282,7 @@ def test_mha_v4_causal_kv_splits_auto_slices_mxfp8_sooner(
         ),
         param({"causal_block": 0}, ValueError, "positive int", id="zero-block"),
         param({"causal_block": 2.0}, ValueError, "positive int", id="float-block"),
+        param({"causal_block": 2**31}, ValueError, "below 2\\*\\*31", id="int32-block"),
         param(
             {"causal": False, "causal_block": 64},
             ValueError,
@@ -4545,6 +4546,15 @@ def test_mha_v4_launcher_refuses_dense_slices_it_cannot_merge():
         _launch_bf16_dense(q, sliced, None, lse, 0, 2)
     with expect_raises(RuntimeError, match="mask=1"):
         _launch_bf16_dense(q, sliced, None, lse, 1, 2)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
+def test_mha_v4_launcher_refuses_causal_blocks_past_int32():
+    """The kernels compare the block as a signed int, so from 2^31 every border would be 0."""
+    q = torch.randn((2, 256, 4, 128), device="cuda", dtype=torch.bfloat16)
+
+    with expect_raises(RuntimeError, match="causal_block < 2\\^31"):
+        _launch_bf16_dense(q, torch.empty_like(q), None, None, 2**31, 1)
 
 
 @skipif(_llvm_objdump() is None, reason="llvm-objdump not available")

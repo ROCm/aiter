@@ -1742,9 +1742,11 @@ def _causal_kv_tile(
     if (
         isinstance(causal_block, bool)
         or not isinstance(causal_block, int)
-        or causal_block < 1
+        or not 1 <= causal_block < 2**31
     ):
-        raise ValueError(f"causal_block must be a positive int, got {causal_block!r}")
+        raise ValueError(
+            f"causal_block must be a positive int below 2**31, got {causal_block!r}"
+        )
     if kv_splits != "auto" and (
         isinstance(kv_splits, bool)
         or not isinstance(kv_splits, int)
