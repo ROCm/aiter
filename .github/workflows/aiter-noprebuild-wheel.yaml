@@ -38,7 +38,7 @@ jobs:
       # commit (0.1.1.dev1+g<sha>), which sorts below every release, so
       # unpinned installs from the shared folder never select this wheel.
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Sync submodules for wheel build
         run: |
@@ -136,7 +136,7 @@ jobs:
           PY
 
       - name: Upload wheel as artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}
           path: dist/*.whl

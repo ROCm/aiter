@@ -184,7 +184,7 @@ jobs:
     steps:
       - name: Checkout aiter repo
         if: ${{ matrix.build_enabled }}
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0  # Fetch all history and tags for version generation
 
@@ -583,7 +583,7 @@ jobs:
 
       - name: Upload whl file as artifact
         if: ${{ matrix.build_enabled }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: aiter-whl-packages-py${{ matrix.python_version }}${{ env.ARTIFACT_SUFFIX != '' && format('-{0}', env.ARTIFACT_SUFFIX) || '' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/*.whl
