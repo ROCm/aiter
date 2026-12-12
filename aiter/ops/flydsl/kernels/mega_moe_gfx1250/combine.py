@@ -54,6 +54,94 @@ CHUNK_ELEMS = COMBINE_CHUNK
 LANE_BYTES = 16
 
 
+# Eight arrival counters, each on a separate cache line.
+_ARRIVAL_SHARDS = 8
+_ARRIVAL_STRIDE = 128
+COMBINE_ARRIVAL_WORDS = _ARRIVAL_SHARDS * _ARRIVAL_STRIDE // 4
+
+
+@flyc.jit
+def combine_sync(
+    arrivals: Int64,
+    workers: fx.Constexpr[int],
+    arena: Int64,
+    phase_address: Int64,
+    rank: fx.Constexpr[int],
+    peers: fx.Constexpr[int],
+    barrier_offset: fx.Constexpr[int],
+    coordinator: Int32,
+    block_threads: fx.Constexpr[int],
+):
+    """Synchronize GEMM2 output stores and EP peers in a resident persistent grid.
+
+    All threads call once per kernel. Each CTA completes its stores and reports
+    arrival; non-coordinator CTAs then return to shared work or exit. Only the
+    coordinator waits for all local arrivals and joins peer ranks. Kernel
+    completion orders the following combine reduce on the same stream.
+    The next launch on the same stream orders counter reset/reuse.
+    """
+    tid = fx.thread_idx.x
+    tdm_ops.tensor_wait(0)
+    comm_ops.waitcnt_stores()
+    workgroup_barrier()
+    if tid == 0:
+        shard = fx.block_idx.x % _ARRIVAL_SHARDS
+        comm_ops.atomic_add_agent(
+            arrivals + fx.Int64(shard) * _ARRIVAL_STRIDE, fx.Int32(1)
+        )
+    if fx.block_idx.x == coordinator:
+        if tid < _ARRIVAL_SHARDS:
+            expected = (
+                fx.Int32(workers + _ARRIVAL_SHARDS - 1) - tid
+            ) // _ARRIVAL_SHARDS
+            counter = arrivals + fx.Int64(tid) * _ARRIVAL_STRIDE
+            current = fx.Int32(comm_ops.load_i32_global_agent(counter))
+            while current != expected:
+                # FlyDSL has no typed sleep API; this emits s_sleep in the poll loop.
+                fx.rocdl.s_sleep(1)
+                current = fx.Int32(comm_ops.load_i32_global_agent(counter))
+            fx.generic_store(
+                fx.inttoptr(
+                    fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4),
+                    counter,
+                ),
+                fx.Int32(0),
+                memory_order=fx.AtomicOrdering.Monotonic,
+                syncscope=fx.rocdl.SyncScope.AgentOneAs,
+            )
+        workgroup_barrier()
+        phase_ptr = fx.inttoptr(
+            fx.PointerType.get(fx.Int64.ir_type, fx.AddressSpace.Global, 8),
+            phase_address,
+        )
+        phase = fx.Int64(
+            fx.generic_load(
+                phase_ptr,
+                volatile=True,
+                memory_order=fx.AtomicOrdering.Monotonic,
+                syncscope=fx.rocdl.SyncScope.AgentOneAs,
+            )
+        )
+        window = cco.Window(arena)
+        for peer in range(tid, peers, block_threads):
+            address = fx.Int64(window.lsa_ptr(peer, barrier_offset)) + fx.Int64(
+                rank * 8
+            )
+            comm_ops.store_i64_global_system(address, phase)
+        if tid == 0:
+            fx.generic_store(
+                phase_ptr,
+                phase + fx.Int64(1),
+                memory_order=fx.AtomicOrdering.Monotonic,
+                syncscope=fx.rocdl.SyncScope.AgentOneAs,
+            )
+        for peer in range(tid, peers, block_threads):
+            address = fx.Int64(window.lsa_ptr(rank, barrier_offset)) + fx.Int64(
+                peer * 8
+            )
+            comm_ops.spin_until_ge_i64(address, phase)
+
+
 # The cross-device xdb barrier is combine's own, not shared with dispatch's: it
 # waits on monotonic per-rank phase slots, while dispatch gates on a grid-wide
 # disp_bar count and then hands each peer its recv_num. Different state, so nothing
@@ -146,7 +234,8 @@ def _make_combine_direct_reduce(
     The same per-token topk sum as ``_make_combine_fused_reduce`` on the bf16
     wire (and, with ``add_shared``, the same shared-expert add), element for
     element in the same order: an f32 zero, plus each slot k = 0..topk-1 in
-    turn, rounded to bf16, then ``bf16(f32(that) + f32(shared))``. So the two
+    turn, rounded to bf16, then ``bf16(f32(that) + f32(shared[e]))``
+    for each of the ``add_shared`` local experts. So the two
     are bit-identical.
 
     Each lane owns 8 consecutive elements of one token: it loads them from all
@@ -201,19 +290,28 @@ def _make_combine_direct_reduce(
                 for k in range_constexpr(topk)
             ]
             if const_expr(add_shared):
-                sh = fx.Vector(
-                    fx.generic_load(
-                        fx.add_offset(sh_iter, row_off), count=8, nontemporal=True
+                sh = [
+                    fx.Vector(
+                        fx.generic_load(
+                            fx.add_offset(
+                                sh_iter,
+                                row_off + e * fx.Int64(cur_rank_num_token) * hidden_dim,
+                            ),
+                            count=8,
+                            nontemporal=True,
+                        )
                     )
-                )
+                    for e in range_constexpr(int(add_shared))
+                ]
             acc = fx.full(8, 0.0, fx.Float32)
             for k in range_constexpr(topk):
                 acc = acc + raws[k].bitcast(fx.BFloat16).to(fx.Float32)
             res = acc.to(fx.BFloat16)
             if const_expr(add_shared):
-                res = (res.to(fx.Float32) + sh.bitcast(fx.BFloat16).to(fx.Float32)).to(
-                    fx.BFloat16
-                )
+                for e in range_constexpr(int(add_shared)):
+                    res = (
+                        res.to(fx.Float32) + sh[e].bitcast(fx.BFloat16).to(fx.Float32)
+                    ).to(fx.BFloat16)
             fx.ptr_store(
                 res.bitcast(fx.Int16).ir_value(), fx.add_offset(out_iter, row_off)
             )
@@ -280,7 +378,7 @@ def _make_combine_fused_reduce(
 ):
     """Stage B of the GEMM2-fused scatter combine: the per-token topk sum.
 
-    ``add_shared``: the kernel also adds a bf16 ``[tokens, hidden]`` tensor
+    ``add_shared`` counts the bf16 ``[tokens, hidden]`` shared tensors to add
     (the shared expert's output) to each token's sum, as ``bf16(bf16(sum) +
     shared)`` -- the same bits as the reduce followed by a separate bf16 add --
     so the caller's add launch and its round trip through memory go away.
@@ -582,12 +680,18 @@ def _make_combine_fused_reduce(
                     sh_vals = [
                         fx.Vector(
                             fx.ptr_load(
-                                fx.add_offset(sh_iter, sh_off + j * 8),
+                                fx.add_offset(
+                                    sh_iter,
+                                    sh_off
+                                    + j * 8
+                                    + e * fx.Int64(cur_rank_num_token) * hidden_dim,
+                                ),
                                 result_type=T.vec(8, T.i16),
                             )
                         )
                         .bitcast(fx.BFloat16)
                         .to(fx.Float32)
+                        for e in range_constexpr(int(add_shared))
                         for j in range_constexpr(2)
                     ]
                 t_off = lane_tok[r] * (topk * P_ROW_BYTES)
@@ -667,7 +771,10 @@ def _make_combine_fused_reduce(
                 for j in range_constexpr(2):
                     res = accs[j].to(fx.BFloat16)
                     if const_expr(add_shared):
-                        res = (res.to(fx.Float32) + sh_vals[j]).to(fx.BFloat16)
+                        for e in range_constexpr(int(add_shared)):
+                            res = (res.to(fx.Float32) + sh_vals[e * 2 + j]).to(
+                                fx.BFloat16
+                            )
                     lds_store_b128(
                         out_idx,
                         out_b + j * 16,
