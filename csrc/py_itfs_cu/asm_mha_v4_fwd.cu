@@ -1502,7 +1502,10 @@ void fmha_v4_fwd(const at::Tensor& q,
                  int64_t causal_block,
                  int64_t kv_splits)
 {
-    TORCH_CHECK(causal_block >= 0, "MHA v4 needs causal_block >= 0, got ", causal_block);
+    // The kernels compare the block as a signed int: from 2^31 every border wraps to 0.
+    TORCH_CHECK(causal_block >= 0 && causal_block <= std::numeric_limits<int32_t>::max(),
+                "MHA v4 needs 0 <= causal_block < 2^31, got ",
+                causal_block);
     TORCH_CHECK(kv_splits >= 1, "MHA v4 needs kv_splits >= 1, got ", kv_splits);
     const MhaV4Recipe recipe{q_format,
                              k_format,
