@@ -197,7 +197,10 @@ def select_row(problem, logs):
         and activation in (ActivationType.Silu, ActivationType.Gelu)
     ):
         logical = keys[4] - pad
-        logical_keys = keys[:4] + (logical,) + keys[5:7] + (str(activation),) + keys[8:]
+        # The default table's rows are keyed on a pad too (0 here).
+        logical_keys = (
+            keys[:4] + (logical,) + keys[5:7] + (str(activation),) + keys[8:] + (0,)
+        )
         logical_cfg = table[0].get(logical_keys)
         if (
             logical_cfg is not None
@@ -544,9 +547,9 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
 
     if not plans:
         return declined("no feasible plan")
-    keys = problem.log_keys()
     logs = []
     cfg = select_row(problem, logs)
+    keys = tuned.log_keys(problem, cfg)
     if cfg is None:
         note(f"tuned lookup: miss (tier {problem.shape.m})")
         matched = None

@@ -206,6 +206,29 @@ class Config:
         return config
 
     def unsupported_reason(self, problem: "_Problem") -> str | None:
+        pad_reason = intermediate_pad_reason(
+            self.to_string(),
+            problem.inter_dim,
+            problem.intermediate_pad,
+            problem.quant_type == "no",
+        )
+        if pad_reason is not None:
+            return pad_reason
+        if not self.use_prefill:
+            gateup_valid = problem.gateup_dim
+            if intermediate_pad_skipped(
+                self.to_string(),
+                problem.inter_dim,
+                problem.intermediate_pad,
+                problem.quant_type == "no",
+            ):
+                gateup_valid -= 2 * problem.intermediate_pad
+            block_n = _gateup_block_n(self)
+            if -(-gateup_valid // block_n) * block_n > problem.gateup_dim:
+                return (
+                    f"Gate/Up blocks of {block_n} run past the "
+                    f"{problem.gateup_dim} weight rows"
+                )
         if self.use_batch1_algorithm and not 2 <= problem.batch <= 8:
             return "direct decoding requires 2 to 8 tokens"
         # Batch 1 runs the batch-1 kernels for any tile; tune it only as 16_16_16.
@@ -342,6 +365,57 @@ class _Problem:
     inter_dim: int
     topk: int
     quant_type: str
+    # Zero-padded intermediate columns at the end of each Gate/Up half and of
+    # Down's K, as fused_moe's intermediate_pad.
+    intermediate_pad: int = 0
+
+    @property
+    def inter_valid(self) -> int | None:
+        """Kernel argument: None without padding, so those kernels are unchanged."""
+        return self.inter_dim - self.intermediate_pad if self.intermediate_pad else None
+
+
+def _gateup_block_n(config: Config) -> int:
+    """N block of the decode Gate/Up kernel that a config launches."""
+    if config.use_batch1_algorithm:
+        return 32
+    return 64 if config.BLOCK_N == 16 else config.BLOCK_N
+
+
+def intermediate_pad_skipped(
+    config_string: str, inter_dim: int, intermediate_pad: int, is_bf16: bool
+) -> bool:
+    """Whether a config skips a zero-padded intermediate tail.
+
+    intermediate_pad counts the padded columns of each Gate/Up half (and the
+    padded K of Down), as in fused_moe. The BF16 split-K and batch-1 kernels
+    skip a tail that leaves a positive multiple of 32 valid columns.
+    """
+    inter_valid = inter_dim - intermediate_pad
+    return (
+        is_bf16
+        and 0 < inter_valid < inter_dim
+        and inter_valid % 32 == 0
+        and not _parse_config(config_string).use_prefill
+    )
+
+
+def intermediate_pad_reason(
+    config_string: str, inter_dim: int, intermediate_pad: int, is_bf16: bool
+) -> str | None:
+    """Why a config cannot run with this intermediate_pad, or None.
+
+    A tail under 64 columns that the config cannot skip is computed instead,
+    as CK does; its zero weights leave the result unchanged.
+    """
+    if intermediate_pad < 64 or intermediate_pad_skipped(
+        config_string, inter_dim, intermediate_pad, is_bf16
+    ):
+        return None
+    return (
+        f"intermediate_pad={intermediate_pad} of inter_dim={inter_dim} needs the "
+        "BF16 split-K or batch-1 kernels and a valid width that is a multiple of 32"
+    )
 
 
 _QUANT_TYPE_STR = {
@@ -401,7 +475,9 @@ def config_runs(
 
 
 @lru_cache(maxsize=1024)
-def _plan(config_string, batch, w1_shape, w2_shape, topk, quant_type):
+def _plan(
+    config_string, batch, w1_shape, w2_shape, topk, quant_type, intermediate_pad=0
+):
     """The config and the problem of a call, parsed and checked once per shape."""
     experts, gateup_dim, hidden_dim = w1_shape
     model_dim, inter_dim = w2_shape[1], w2_shape[2]
@@ -416,6 +492,7 @@ def _plan(config_string, batch, w1_shape, w2_shape, topk, quant_type):
         inter_dim=inter_dim,
         topk=topk,
         quant_type=_QUANT_TYPE_STR[quant_type],
+        intermediate_pad=intermediate_pad,
     )
     unsupported_reason = config.unsupported_reason(problem)
     if unsupported_reason is not None:
@@ -567,6 +644,7 @@ def _get_compiled_kernel(
     weight_nt=False,
     batch1_splitk_down=False,
     wide_output_offsets=False,
+    inter_valid=None,
 ):
     from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import compile_gemm
 
@@ -598,6 +676,7 @@ def _get_compiled_kernel(
         weight_nt=weight_nt,
         batch1_splitk_down=batch1_splitk_down,
         wide_output_offsets=wide_output_offsets,
+        inter_valid=inter_valid,
     )
 
 
@@ -1102,6 +1181,7 @@ def _run_batch1(
         has_num_local_tokens=has_num_local_tokens,
         mul_routed_weight=doweight_stage1,
         weight_nt=config.weight_nt,
+        inter_valid=problem.inter_valid,
     )
     stream = current_stream_arg()
     launch_compiled(
@@ -1132,6 +1212,7 @@ def _run_batch1(
         batch1_splitk_down=splitk_down,
         # The one-wave-per-route Down keeps the default policy.
         weight_nt=config.weight_nt and splitk_down,
+        inter_valid=problem.inter_valid,
     )
     launch_compiled(
         down_kernel,
@@ -1180,7 +1261,7 @@ def _run_decode(
     if problem.batch * problem.topk <= problem.experts:
         grid = problem.batch * problem.topk
 
-    block_n = 64 if config.BLOCK_N == 16 else config.BLOCK_N
+    block_n = _gateup_block_n(config)
     gemm1_out = _gateup_output(hidden_states, problem)
     weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
     gateup_kernel = _get_compiled_kernel.lazy(
@@ -1197,6 +1278,7 @@ def _run_decode(
         activation_str=activation_str,
         swiglu_limit=swiglu_limit,
         mul_routed_weight=doweight_stage1,
+        inter_valid=problem.inter_valid,
     )
     stream = current_stream_arg()
     launch_compiled(
@@ -1225,6 +1307,7 @@ def _run_decode(
         stage="down",
         alg="splitk",
         E=problem.experts,
+        inter_valid=problem.inter_valid,
     )
     launch_compiled(
         down_kernel,
@@ -1277,6 +1360,7 @@ def run_flydsl_moe_gfx942(
     config_string: str,
     swiglu_limit: float | None = None,
     doweight_stage1: bool = False,
+    intermediate_pad: int = 0,
 ) -> torch.Tensor:
     # doweight_stage1: Gate/Up scales each route's gate and up by its routing
     # weight before the activation, as the CK stage 1 does, and Down applies none.
@@ -1347,6 +1431,16 @@ def run_flydsl_moe_gfx942(
     if topk_weight.dtype != torch.float32:
         topk_weight = topk_weight.float()
     swiglu_limit = _kernel_swiglu_limit(activation_str, swiglu_limit)
+    # A tail the config cannot skip and that is under 64 columns is computed
+    # as if it were not there (the zero weights leave the result unchanged).
+    if (
+        intermediate_pad
+        and intermediate_pad < 64
+        and not intermediate_pad_skipped(
+            config_string, w2.shape[2], intermediate_pad, is_bf16
+        )
+    ):
+        intermediate_pad = 0
     config, problem = _plan(
         config_string,
         hidden_states.shape[0],
@@ -1354,6 +1448,7 @@ def run_flydsl_moe_gfx942(
         w2.shape,
         topk_ids.shape[1],
         quant_type,
+        intermediate_pad,
     )
     if quant_type == QuantType.per_1x128:
         _check_block_scales(
@@ -1443,9 +1538,9 @@ def run_flydsl_moe_gfx942_impl(
         raise NotImplementedError(
             "gfx942 FlyDSL whole-graph backend does not support prequantized activations"
         )
-    if request.hidden_pad or request.intermediate_pad:
+    if request.hidden_pad:
         raise NotImplementedError(
-            "gfx942 FlyDSL whole-graph backend does not support hidden/intermediate padding"
+            "gfx942 FlyDSL whole-graph backend does not support hidden padding"
         )
     if request.gate_mode not in (None, "separated"):
         raise NotImplementedError(
@@ -1496,4 +1591,5 @@ def run_flydsl_moe_gfx942_impl(
         config_string,
         request.swiglu_limit,
         bool(request.doweight_stage1),
+        request.intermediate_pad,
     )

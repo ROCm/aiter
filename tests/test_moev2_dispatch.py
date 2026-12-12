@@ -1556,6 +1556,23 @@ def test_an_empty_kernel_name1_on_int8_weights_is_declined(monkeypatch, quant):
             assert v2 is None or v2.block_m == ref.block_m
 
 
+def test_v2_prefers_the_row_keyed_on_the_call_pad(monkeypatch):
+    args, kw = _key()
+    p = MoeProblem.from_legacy_key(*args[:-1], 32, **kw, arch="gfx950", cu_num=256)
+    act = (str(p.activation.activation),)
+    any_pad, _ = tuned.lookup_keys(p)
+    padded, _ = tuned.lookup_keys(p, 32)
+    row = {"kernelName1": "", "kernelName2": "", "block_m": 64, "ksplit": 0}
+    padded_row = dict(row, block_m=32)
+    primary = {any_pad[:7] + act + any_pad[8:]: row}
+    monkeypatch.setattr(legacy, "cfg_2stages", (primary, {}))
+    assert tuned.lookup(p) is row
+    assert tuned.log_keys(p, row) == p.log_keys()
+    primary[padded[:7] + act + padded[8:]] = padded_row
+    assert tuned.lookup(p) is padded_row
+    assert tuned.log_keys(p, padded_row) == p.log_keys() + (32,)
+
+
 def test_the_log_only_relookup_runs_after_the_sort(monkeypatch, caplog):
     from aiter.moev2 import hooks
     from aiter.moev2.migration import a8w8_pt, local
@@ -3229,7 +3246,8 @@ def test_gfx942_mxfp8_asm_rows_as_legacy(monkeypatch):
 def test_stage2_fp8_rows_replace_the_main_row_as_legacy(monkeypatch):
     p = _problem(token=131072)
     keys = p.log_keys()
-    exact = keys[:7] + (str(p.activation.activation),) + keys[8:]
+    # Default-table keys end in intermediate_pad (0: any pad).
+    exact = keys[:7] + (str(p.activation.activation),) + keys[8:] + (0,)
 
     def at(tier):
         return exact[:2] + (tier,) + exact[3:]
@@ -3271,7 +3289,7 @@ def test_padded_mxfp4_calls_reuse_the_flat_row_of_the_logical_width(monkeypatch)
     def select(p, row):
         keys = p.log_keys()
         logical = keys[:4] + (512,) + keys[5:7] + (str(p.activation.activation),)
-        primary = {logical + keys[8:]: row}
+        primary = {logical + keys[8:] + (0,): row}
         monkeypatch.setattr(tuned, "table_for", lambda problem: (primary, {}))
         logs = []
         return resolver.select_row(p, logs), logs
