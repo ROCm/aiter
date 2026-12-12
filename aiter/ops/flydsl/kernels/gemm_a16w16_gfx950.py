@@ -12,6 +12,8 @@ from flydsl._mlir import ir
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.runtime.device import get_rocm_arch
 
+from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
+from aiter.ops.flydsl.aot_launch import bind_aot
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .gemm_a16w16_gfx950_utils import (
@@ -25,12 +27,14 @@ from .gemm_a16w16_gfx950_utils import (
     make_transposed_lds_layout,
     swizzled_col_idx,
     transposed_contiguous_idx,
+    wait_lds_and_barrier,
     wait_vmcnt_and_barrier,
 )
-from .kernels_common import run_cached, set_slp_vectorize_once_used
+from .kernels_common import set_slp_vectorize_once_used
 from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
+    _run_compiled,
 )
 
 GEMM_A16W16_DTYPE_FP32 = 1
@@ -926,7 +930,8 @@ def gemm_a16w16_gfx950_kernel(
                         ),
                     )
                     c_vec = c_vec + peer_c_vec
-                global_offset = global_row * n + global_col
+                # A contiguous output can exceed 2^31 elements.
+                global_offset = fx.Int64(global_row) * n + global_col
                 write_cshuffle_vec_to_global(
                     out,
                     out_buf,
@@ -1192,12 +1197,21 @@ def gemm_a16w16_hti_gfx950_kernel(
     def store_half_tile_to_global(m_part, n_part):
         sC_base = half_c_base(m_part, n_part)
         cshuffle_r2g_x_threads = half_block_n // cshuffle_r2g_vec_size
-        cshuffle_vectors = half_block_m * half_block_n // cshuffle_r2g_vec_size
-        cshuffle_iters = (cshuffle_vectors + block_threads - 1) // block_threads
+        # The M wave groups run one barrier apart, so a group stores only the rows
+        # that its own waves wrote to LDS.
+        group_threads = block_threads // param.m_waves
+        group = tid // group_threads
+        cshuffle_vectors = (
+            half_block_m // param.m_waves * half_block_n // cshuffle_r2g_vec_size
+        )
+        cshuffle_iters = (cshuffle_vectors + group_threads - 1) // group_threads
         for i in range_constexpr(cshuffle_iters):
-            vector_idx = block_threads * i + tid
+            vector_idx = group_threads * i + tid % group_threads
             if vector_idx < cshuffle_vectors:
-                local_row = vector_idx // cshuffle_r2g_x_threads
+                group_row = vector_idx // cshuffle_r2g_x_threads
+                local_row = (
+                    group_row // param.mma_m * param.m_waves + group
+                ) * param.mma_m + group_row % param.mma_m
                 local_col = vector_idx % cshuffle_r2g_x_threads * cshuffle_r2g_vec_size
                 global_row = block_m_offset + m_part * half_block_m + local_row
                 global_col = block_n_offset + n_part * half_block_n + local_col
@@ -1208,7 +1222,7 @@ def gemm_a16w16_hti_gfx950_kernel(
                             cshuffle_r2g_vec_size, global_output_dtype
                         ),
                     )
-                    global_offset = global_row * n + global_col
+                    global_offset = fx.Int64(global_row) * n + global_col
                     write_cshuffle_vec_to_global(
                         out,
                         out_buf,
@@ -1277,7 +1291,9 @@ def gemm_a16w16_hti_gfx950_kernel(
         b0 = load_b_fragment(0, 0)
         a0 = load_a_fragment(0, 0)
         async_load_a_to_lds(1, k_tile + 1, 1)
-        rocdl.s_barrier()
+        # After this barrier the other group starts the next load to the LDS bytes
+        # of the stage 0 B half 0, so the reads of this wave must be complete.
+        wait_lds_and_barrier()
         consume(c00, a0, b0, True)
         rocdl.s_barrier()
         b1 = load_b_fragment(1, 0)
@@ -1472,6 +1488,16 @@ gemm_a16w16_gfx950.compile_hints = {
     },
 }
 set_slp_vectorize_once_used(gemm_a16w16_gfx950, False)
+# One launcher for every config: each launch passes its config, the sorted
+# items its constexpr param is made from, and its device as the
+# specialization key. The device keeps the JIT path's handles apart (a handle
+# launches only on the device it was compiled on); entries on disk are shared.
+bind_aot(
+    gemm_a16w16_gfx950,
+    FlyDSLAotCache("gemm_a16w16_gfx950"),
+    (),
+)
+_PARAM_ITEMS = {}
 
 
 @functools.cache
@@ -1479,7 +1505,10 @@ def _gemm_a16w16_gfx950_param_for(items):
     # Building the param struct coerces every field through FlyDSL's typing
     # layer, which costs more host time than the launch itself; it depends
     # only on the config, so one struct per config serves every M.
-    return make_gemm_a16w16_gfx950_param(**dict(items))
+    param = make_gemm_a16w16_gfx950_param(**dict(items))
+    # Kept alive by this cache, so its id stays its own.
+    _PARAM_ITEMS[id(param)] = items
+    return param
 
 
 def make_gemm_a16w16_param_and_validate(m, n, k, kwargs):
@@ -1583,9 +1612,14 @@ def get_split_k_buffers(stream, device, split_k):
 
 
 def _dynamic_tensor_arg(tensor, leading_dim):
-    return flyc.from_dlpack(tensor.detach()).mark_layout_dynamic(
-        leading_dim=leading_dim
-    )
+    tensor = tensor.detach()
+    arg = flyc.from_dlpack(tensor).mark_layout_dynamic(leading_dim=leading_dim)
+    # The launch-argument fills of an object loaded by flyc.load_module read
+    # the address, shape and strides from this attribute when it is there, as
+    # for FlyDSL's TorchTensorJitArg. Without it each fill makes a DLPack view
+    # of the tensor again, about 6 us per tensor (MI308X, FlyDSL 0.5.3).
+    arg.torch_tensor = tensor
+    return arg
 
 
 def gemm_a16w16(
@@ -1731,7 +1765,8 @@ def gemm_a16w16(
     b_arg = _dynamic_tensor_arg(b, 0 if b_is_transposed else 1)
     out_arg = _dynamic_tensor_arg(out, 1)
     bias_arg = a_arg if bias is None else _dynamic_tensor_arg(bias, 0)
-    dispatch_args = (
+    _run_compiled(
+        gemm_a16w16_gfx950,
         out_arg,
         a_arg,
         b_arg,
@@ -1741,12 +1776,6 @@ def gemm_a16w16(
         split_k,
         param,
         stream,
-    )
-    run_cached(
-        gemm_a16w16_gfx950,
-        *dispatch_args,
-        constexpr_param=param,
-        compiler=flyc.compile,
-        dispatch_args=dispatch_args,
+        specialization_key=(_PARAM_ITEMS[id(param)], device),
     )
     return out
