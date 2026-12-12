@@ -15,7 +15,7 @@ layout is a new dtype case, not a new entry.
 * :func:`mla_sparse_prefill_v41` -- v4.1: rows with separate ``[*, 16]`` E8M0 scales
   (q, kv fp8), the prefix source fp8 or NVFP4 with ``[*, 32]`` e4m3 scales: opus on gfx950,
   and with an fp8 prefix on gfx1250. H64 NVFP4 ASM on gfx1250 now uses
-  :func:`_asm_sparse_prefill_v41`, with raw BF16 Q and quantized Q/O output.
+  :func:`mla_sparse_prefill_v41_fused`, with raw BF16 Q and quantized output.
 
 ``backend`` forces one backend. A configuration no backend serves raises RuntimeError;
 a bad argument raises ValueError.
@@ -38,7 +38,11 @@ from ..jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
 from ..utility import dtypes
-from .mla_sparse_prefill_v41_asm import _asm_sparse_prefill_v41
+from .mla_sparse_prefill_v41_asm import (
+    _V41_ASM_ROPE_DIM,
+    _V41_ASM_ROPE_DTYPE,
+    _asm_sparse_prefill_v41,
+)
 from .opus.mla import (
     opus_mla_v4_prefill_a8w8_gfx950_fwd,
     opus_mla_v4_prefill_a8w8_gfx1250_fwd,
@@ -584,6 +588,9 @@ def _v41_opus_eligible(gfx, shape, dtypes_, layout):
     )
 
 
+mla_sparse_prefill_v41_fused = _asm_sparse_prefill_v41
+
+
 def get_mla_sparse_prefill_v41_backend(
     device: torch.device | str,
     q_shape: tuple[int, int, int],
@@ -596,13 +603,20 @@ def get_mla_sparse_prefill_v41_backend(
     kv_dtype: torch.dtype = dtypes.fp8,
     kv_scale_dtype: torch.dtype = torch.uint8,
     layout: str = "contiguous",
+    rope_dim: int = _V41_ASM_ROPE_DIM,
+    cos_dtype: torch.dtype = _V41_ASM_ROPE_DTYPE,
+    sin_dtype: torch.dtype = _V41_ASM_ROPE_DTYPE,
 ) -> str | None:
     """Query the native v4.1 backend before preparing Q.
 
     "asm" describes the BF16-Q/FP8-O Q/O contract of
-    _asm_sparse_prefill_v41, not the attention-only public function below.
+    :func:`mla_sparse_prefill_v41_fused`.
     "opus" retains FP8 Q plus Q scales and returns BF16 attention output.
     q_scale_dtype applies only to OPUS; the ASM entry has no Q scale input.
+    rope_dim, cos_dtype and sin_dtype apply only to the fused ASM entry and
+    default to its RoPE table contract. ``rope_dim`` is the rotary head width.
+    The fused entry expects half-width cos/sin tables ``[P, rope_dim // 2]``
+    and int64 positions ``[N]``.
 
     Returns ``"asm"``, ``"opus"`` or ``None`` when the intended configuration
     is unsupported. ``q_shape`` is the concrete host shape ``(N, H, D)``;
@@ -640,6 +654,10 @@ def get_mla_sparse_prefill_v41_backend(
     )
     if any(not isinstance(dtype, torch.dtype) for dtype in dtype_spec):
         raise TypeError("quantized dtypes must be torch.dtype values")
+    if type(rope_dim) is not int:
+        raise TypeError("rope_dim must be a concrete integer")
+    if not isinstance(cos_dtype, torch.dtype) or not isinstance(sin_dtype, torch.dtype):
+        raise TypeError("RoPE dtypes must be torch.dtype values")
     if not isinstance(layout, str):
         raise TypeError("layout must be a string")
     if isinstance(softmax_scale, bool) or not isinstance(softmax_scale, Real):
@@ -654,7 +672,11 @@ def get_mla_sparse_prefill_v41_backend(
     if max(n, h) > 2**31 - 1 or d != 512:
         return None
     gfx = _v41_runtime_arch(device)
-    if _v41_asm_eligible(gfx, q_shape, dtype_spec, layout, scale):
+    if (
+        rope_dim == _V41_ASM_ROPE_DIM
+        and cos_dtype == sin_dtype == _V41_ASM_ROPE_DTYPE
+        and _v41_asm_eligible(gfx, q_shape, dtype_spec, layout, scale)
+    ):
         return "asm"
     if _v41_opus_eligible(gfx, q_shape, dtype_spec, layout):
         return "opus"
@@ -1381,7 +1403,7 @@ def mla_sparse_prefill_v41(
     (fp8, fp4x2, fp8) on gfx950 (opus), with an NVFP4
     prefix source: e2m1 pairs (fp4x2 or uint8, the even value in the low nibble)
     with an e4m3 scale (fp8 or uint8) per 16 values. The separate
-    _asm_sparse_prefill_v41 entry consumes unrotated BF16 Q plus coefficients
+    mla_sparse_prefill_v41_fused entry consumes unrotated BF16 Q plus coefficients
     and positions and returns FP8 output and scales; it is not a backend of
     this FP8-Q/BF16-O contract. Its CO is no longer compatible with the old
     120B launch interface. CSR indices define all visibility, including
@@ -1410,7 +1432,7 @@ def mla_sparse_prefill_v41(
       num_kv_splits:     opus: as in :func:`mla_sparse_prefill`; on gfx1250,
         2, 4, 8 or 16 fold in the same launch.
       backend:           "opus" or None. The historical "asm" pin raises a
-        migration error: use _asm_sparse_prefill_v41 for the fused Q/O ABI.
+        migration error: use mla_sparse_prefill_v41_fused for the fused Q/O ABI.
         Plugin routing and preallocated output behavior retain this function's
         FP8-Q/BF16-O contract.
 
@@ -1445,7 +1467,7 @@ def mla_sparse_prefill_v41(
             raise RuntimeError(
                 "mla_sparse_prefill_v41: ASM now consumes raw BF16 q_nope, "
                 "cos/sin and int64 positions and returns (FP8 out, E8M0 bytes); "
-                "call _asm_sparse_prefill_v41 with the 144B Q/O interface"
+                "call mla_sparse_prefill_v41_fused with the 144B Q/O interface"
             )
         return _opus_sparse_prefill_v41(*native_args, **native_kwargs)
 
@@ -1538,6 +1560,7 @@ def mla_sparse_prefill_v41(
 
 
 __all__ = [
+    # Deprecated spelling of mla_sparse_prefill_v41_fused, kept for compatibility.
     "_asm_sparse_prefill_v41",
     "get_mla_sparse_prefill_v41_backend",
     "mla_sparse_prefill",
@@ -1545,4 +1568,5 @@ __all__ = [
     "mla_sparse_prefill_fp8_asm_fwd",
     "mla_sparse_prefill_v4",
     "mla_sparse_prefill_v41",
+    "mla_sparse_prefill_v41_fused",
 ]
