@@ -22,8 +22,9 @@ The ``prec`` axis picks both the input format and the backends that run:
 * ``v41_fp8`` -- MLA v4.1: 512 e4m3 rows with separate E8M0 scales
   (``mla_sparse_prefill_v41``): ``opus``.
 * ``v41_fp4`` -- ``v41_fp8`` with an NVFP4 prefix source: 512 e2m1 and 32 e4m3
-  scales: ``opus`` on gfx950, Q/O-fused ``asm`` on gfx1250 with ``H_Q == 64``. Its input is raw BF16 Q
-  plus BF16 cos/sin and int64 positions; it returns FP8 O and E8M0 bytes.
+  scales: ``opus`` on gfx950; ``asm_fp8`` (FP8 Q/BF16 O) and Q/O-fused ``asm``
+  on gfx1250 with ``H_Q == 64``. The fused input is raw BF16 Q plus BF16 cos/sin
+  and int64 positions; it returns FP8 O and E8M0 bytes.
   The generator's 288-byte rows are separated into contiguous data and scales
   outside the timed call for the fixed-stride gfx1250 code object.
 
@@ -70,6 +71,7 @@ from aiter.ops.mla_sparse_prefill import (
 )
 from aiter.ops.mla_sparse_prefill_v41_asm import (
     _asm_sparse_prefill_v41,
+    _auto_v41_asm_fp8_splits,
     _auto_v41_asm_splits,
 )
 from aiter.test_common import (
@@ -763,13 +765,13 @@ def _check_v41_qo_output(actual, attention, inputs):
 # Backends
 # ---------------------------------------------------------------------------
 
-_BACKENDS = ("opus", "asm", "triton")
+_BACKENDS = ("opus", "asm", "asm_fp8", "triton")
 
 _PREC_BACKENDS = {
     "bf16": ("opus", "triton"),
     "v4_fp8": ("opus", "asm"),
     "v41_fp8": ("opus",),
-    "v41_fp4": ("opus", "asm"),
+    "v41_fp4": ("opus", "asm", "asm_fp8"),
 }
 
 # Baked into the asm code object; its Q address math needs gridDim.y == 1.
@@ -858,6 +860,33 @@ def run_mla_sparse_prefill(
         )
         kernel_inputs = data["kernel"]
         ref_fn, ref_inputs = _ref_mla_sparse_prefill_fp8, data["ref"]
+        if (
+            prec == "v41_fp4"
+            and "asm_fp8" in wanted
+            and h == _ASM_V41_HEADS
+            and _get_gpu_arch() == "gfx1250"
+        ):
+            # Match the model's separate dense planes and caller-owned output.
+            # Plane preparation is outside the attention-only timing boundary.
+            fp8_inputs = {
+                key: value.contiguous() if isinstance(value, torch.Tensor) else value
+                for key, value in kernel_inputs.items()
+            }
+            fp8_out = torch.full(
+                (n, h, d), float("nan"), dtype=torch.bfloat16, device="cuda"
+            )
+            candidates.append(
+                (
+                    "asm_fp8",
+                    lambda: mla_sparse_prefill_v41(
+                        **fp8_inputs,
+                        softmax_scale=softmax_scale,
+                        num_kv_splits=num_kv_splits,
+                        out=fp8_out,
+                        backend="asm",
+                    ),
+                )
+            )
         if "opus" in wanted and (prec == "v41_fp8" or _get_gpu_arch() == "gfx950"):
             candidates.append(
                 (
@@ -876,12 +905,9 @@ def run_mla_sparse_prefill(
             and h == _ASM_V41_HEADS
             and _get_gpu_arch() == "gfx1250"
         ):
-            # The shipped ASM now has a different Q/O boundary. OPUS still
-            # uses its FP8-Q/BF16-O contract above on supported devices.
+            # Keep the fused boundary separate from attention-only measurements.
+            # These timings are not a complete old-chain versus fusion comparison.
             asm_inputs = _prepare_v41_qo_inputs(data, seed=seed, data_init=data_init)
-            kernel_inputs = asm_inputs
-            ref_fn = _ref_mla_sparse_prefill_qo
-            ref_inputs = {"inputs": asm_inputs, "decoded": data["ref"]}
             candidates.append(
                 (
                     "asm",
@@ -978,11 +1004,14 @@ def run_mla_sparse_prefill(
     for name, invoke in candidates:
         if verify:
             if name == "asm" and prec == "v41_fp4":
-                err = _check_v41_qo_output(invoke(), ref, kernel_inputs)
+                qo_ref = _ref_mla_sparse_prefill_qo(
+                    asm_inputs, data["ref"], softmax_scale
+                )
+                err = _check_v41_qo_output(invoke(), qo_ref, asm_inputs)
             else:
                 err = checkAllclose(
-                    invoke(),
-                    ref,
+                    invoke().float(),
+                    ref.float(),
                     rtol=_RTOL,
                     atol=_ATOL,
                     tol_err_ratio=_ERR_TOL,
@@ -1002,6 +1031,22 @@ def run_mla_sparse_prefill(
             tflops = flops / max(lat_us * 1e-6, 1e-12) / 1e12
             row[f"{name} us"] = round(float(lat_us), 2)
             row[f"{name} TFLOPS"] = round(float(tflops), 2)
+            if name == "asm_fp8":
+                prefix_nnz = fp8_inputs["kv_indices_prefix"].numel()
+                extend_nnz = fp8_inputs["kv_indices_extend"].numel()
+                nbytes = (
+                    n * h * (_V41_D + _V41_D_SCALE)  # FP8 Q + E8M0
+                    + prefix_nnz * (_V41_D // 2 + _V41_D // _NVFP4_BLK)
+                    + extend_nnz * (_V41_D + _V41_D_SCALE)
+                    + n * h * d * 2  # BF16 O
+                )
+                row["asm_fp8 boundary"] = "FP8 Q/E8M0 -> BF16 O"
+                row["asm_fp8 split"] = (
+                    _auto_v41_asm_fp8_splits(n, total_nnz, prefix_nnz=prefix_nnz)
+                    if num_kv_splits is None
+                    else num_kv_splits
+                )
+                row["asm_fp8 TB/s"] = round(float(nbytes / max(lat_us, 1e-6) / 1e6), 2)
             if name == "asm":
                 # Logical Q/KV/output traffic for each contract; KV is shared by
                 # K/V and all heads. Count each CSR entry without adjusting
@@ -1269,7 +1314,11 @@ parser.add_argument(
     nargs="*",
     default=list(_BACKENDS),
     choices=list(_BACKENDS),
-    help="backend(s) to run, intersected with the precision and arch (all)",
+    help=(
+        "backend(s) to run, intersected with the precision and arch (all). "
+        "For v41_fp4, asm measures BF16-Q/FP8-O fusion; asm_fp8 measures "
+        "the restored FP8-Q/BF16-O public API. Their timing boundaries differ."
+    ),
 )
 parser.add_argument(
     "--no-verify",
