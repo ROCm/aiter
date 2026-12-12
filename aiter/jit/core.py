@@ -1007,7 +1007,10 @@ def get_user_jit_dir() -> str:
 bd_dir = f"{get_user_jit_dir()}/build"
 # copy ck to build, thus hippify under bd_dir
 if multiprocessing.current_process().name == "MainProcess":
-    os.makedirs(bd_dir, exist_ok=True)
+    try:
+        os.makedirs(bd_dir, exist_ok=True)
+    except OSError:
+        pass  # a read-only AITER_JIT_DIR can still load prebuilt modules
     # if os.path.exists(f"{bd_dir}/ck/library"):
     #     shutil.rmtree(f"{bd_dir}/ck/library")
 # CK_DIR = f"{bd_dir}/ck"
