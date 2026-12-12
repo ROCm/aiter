@@ -110,7 +110,10 @@ def run_only_env() -> Iterator[None]:
 
     Any kernel without a usable AOT cache raises RuntimeError at the call
     site (naming the missing artifact and its cache dir) instead of silently
-    masking missing precompiled coverage.
+    masking missing precompiled coverage. The call warm-up still builds a
+    call's AOT entries first, in its own process (``aot_warm_up.run_replay``
+    drops this variable), so a call checks that it runs from the AOT cache,
+    prebuilt or warmed up, never from an in-process JIT compile.
     """
     with override_env("FLYDSL_RUNTIME_RUN_ONLY", "1"):
         yield
