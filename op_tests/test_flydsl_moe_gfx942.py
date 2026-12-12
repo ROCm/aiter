@@ -363,14 +363,18 @@ def test_config_strings():
     assert Config.from_string("32_128_128_True").unsupported_reason(wide) is None
     # The FP8 Down tile of an M32 config holds whole 256-thread copies only when
     # inter_dim is a multiple of 128; "" is the tuner's shape-only probe.
+    m32 = Config.from_string("32_128_128_True")
     for quant in ("", "ptpc", "per_tensor"):
-        m32 = Config.from_string("32_128_128_True")
         assert m32.unsupported_reason(
             _Problem(2048, 513, 640, 2560, 2560, 320, 11, quant)
         )
         assert not m32.unsupported_reason(
             _Problem(2048, 513, 768, 2560, 2560, 384, 11, quant)
         )
+    for quant in ("ptpc", "per_tensor"):
+        problem = _Problem(512, 385, 1152, 5120, 5120, 576, 7, quant)
+        assert (m32.unsupported_reason(problem) is None) == (quant == "ptpc")
+        assert Config.from_string("32_128_64_True").unsupported_reason(problem)
     batch1 = _Problem(1, 8, 256, 512, 512, 128, 2, "no")
     assert Config.from_string("16_16_16_False").unsupported_reason(batch1) is None
     for tile in ("32_16_16_False", "16_16_32_False", "16_128_64_False"):
@@ -2106,6 +2110,7 @@ EDGE_CASES = [
             (2, "16_16_16_False_True"),
             (16, "16_16_16_False"),
             (200, "16_128_64_False"),
+            (384, "32_128_128_True"),
             (2048, "64_128_128_True"),
         )
     ),
