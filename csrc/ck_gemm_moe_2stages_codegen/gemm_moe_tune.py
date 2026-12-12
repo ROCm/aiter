@@ -8936,7 +8936,7 @@ class Mxfp4FlydslTuner(FmoeTuner):
             a_dtype=cfg["a_dtype"],
             out_dtype=cfg["out_dtype"],
             native_scale_layout=bm == 16,
-            act=cfg["act"],
+            act=cfg.get("gemm1_epilogue", cfg["act"]),
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
             swiglu_limit=runtime_swiglu_limit(swiglu_limit, cfg["act"]),
