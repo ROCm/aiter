@@ -45,10 +45,14 @@ def _fused_indexed_gated_residual_kernel(
     written once; the gate table row is gathered per token rather than being
     materialised at [M, N] first.
     """
-    row_block = tl.program_id(0)
+    # Column blocks vary fastest so concurrent programs stream along rows; row
+    # blocks fastest put them on one column stripe of many rows instead.
+    col_blocks = tl.cdiv(N, BLOCK_N)
+    pid = tl.program_id(0)
+    row_block = pid // col_blocks
     rows = row_block * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < M
-    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    cols = (pid % col_blocks) * BLOCK_N + tl.arange(0, BLOCK_N)
     col_mask = cols < N
     mask = row_mask[:, None] & col_mask[None, :]
     # M * N can exceed the int32 range for long sequences.
