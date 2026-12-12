@@ -329,6 +329,9 @@ _LAMPORT_AR_RMS_GRAIN = 512
 # block (kLamportRowMaxThreads), in elements of a 2-byte dtype.
 _LAMPORT_AR_RMS_HIDDEN_GRAIN = 256
 _LAMPORT_AR_RMS_MAX_HIDDEN = 8192
+# Fused AR + AttnRes row cap: MI455X TP4 hidden 7168, faster than custom AR +
+# Gluon AttnRes up to 128 rows, slower from 256 (20.8 vs 16.5 us, nb8)
+_LAMPORT_AR_ATTN_RES_MAX_ROWS = 128
 
 
 def _resolve_lamport_ar_rms_max_size(
@@ -2692,6 +2695,85 @@ class CustomAllreduce:
             and hidden <= _LAMPORT_AR_RMS_MAX_HIDDEN
             and 0 < nbytes <= self._lamport_max_bytes
         )
+
+    def should_lamport_ar_attn_res(self, inp: torch.Tensor, num_blocks: int) -> bool:
+        """Whether lamport_fused_ar_attn_res takes this call (shapes only): up to
+        _LAMPORT_AR_ATTN_RES_MAX_ROWS rows, where it beats AR + Gluon AttnRes."""
+        if self.disabled or self._lamport_max_bytes <= 0:
+            return False
+        return (
+            inp.dtype in (torch.float16, torch.bfloat16)
+            and inp.dim() == 2
+            and inp.shape[0] <= _LAMPORT_AR_ATTN_RES_MAX_ROWS
+            and inp.is_contiguous()
+            and inp.shape[1] % 512 == 0
+            and inp.shape[1] <= _LAMPORT_AR_RMS_MAX_HIDDEN
+            and 0 <= num_blocks <= 8
+            and 0 < inp.numel() * inp.element_size() <= self._lamport_max_bytes
+        )
+
+    def lamport_fused_ar_attn_res(
+        self,
+        inp: torch.Tensor,
+        prefix: torch.Tensor | None,
+        blocks: torch.Tensor,
+        norm_weight: torch.Tensor,
+        qk_weight: torch.Tensor,
+        output_norm_weight: torch.Tensor | None,
+        num_blocks: int,
+        block_write_idx: int,
+        eps: float,
+        output_norm_eps: float,
+        *,
+        quant_dtype: torch.dtype | None = None,
+        ar_out: torch.Tensor | None = None,
+        packs_per_thread: int = 0,
+    ):
+        """All-reduce of inp, then attn_res_gluon.attn_res(prefix, delta=that, ...).
+
+        prefix is updated in place; without a prefix the all-reduce is the
+        prefix and lands in ar_out (allocated when None), with one ar_out gets
+        the all-reduce as well. Returns (out or (out, scale), ar_out). Check
+        should_lamport_ar_attn_res first.
+        """
+        T, H = inp.shape
+        if prefix is None and ar_out is None:
+            ar_out = torch.empty_like(inp)
+        for t in (prefix, ar_out):
+            assert t is None or (t.shape == inp.shape and t.is_contiguous())
+            assert t is None or t.data_ptr() % 16 == 0
+        assert blocks.dim() == 3 and blocks.shape[0] >= T and blocks.shape[2] == H
+        assert blocks.stride(2) == 1 and blocks.stride(1) == H
+        assert blocks.stride(0) % 8 == 0 and blocks.data_ptr() % 16 == 0
+        assert block_write_idx < 0 or num_blocks <= block_write_idx < blocks.shape[1]
+        out = torch.empty_like(inp, dtype=quant_dtype or inp.dtype)
+        scale = (
+            None
+            if quant_dtype is None
+            else torch.empty((T, 1), dtype=torch.float32, device=inp.device)
+        )
+        onw = (
+            None if output_norm_weight is None else _lamport_aligned(output_norm_weight)
+        )
+        ops.fused_allreduce_attn_res_lamport_gfx1250(
+            self._ptr,
+            _lamport_aligned(inp),
+            blocks,
+            _lamport_aligned(norm_weight),
+            _lamport_aligned(qk_weight),
+            out,
+            0 if prefix is None else prefix.data_ptr(),
+            0 if ar_out is None else ar_out.data_ptr(),
+            0 if onw is None else onw.data_ptr(),
+            0 if scale is None else scale.data_ptr(),
+            num_blocks,
+            block_write_idx,
+            eps,
+            output_norm_eps,
+            0.0 if quant_dtype is None else float(torch.finfo(quant_dtype).max),
+            packs_per_thread,
+        )
+        return (out if scale is None else (out, scale)), ar_out
 
     def lamport_fused_ar_rms(
         self,
