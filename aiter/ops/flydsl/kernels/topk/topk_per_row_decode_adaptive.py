@@ -62,7 +62,8 @@ from flydsl.expr import (
     range_constexpr,
     rocdl,
 )
-from flydsl.expr.typing import ReductionOp
+from flydsl.expr.typing import ReductionOp, T
+from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.tensor_shim import (
     buf_base_i64,
@@ -92,11 +93,45 @@ ORDERED_STAGES = 4
 # barriers and drains the loads in flight, so it wants to be paid as rarely as the
 # register budget allows; each step holds COMPACT_FILL_VECS * LOAD_VEC keys live.
 COMPACT_FILL_VECS = 4
+# Under `narrow_fill`: few enough registers for two workgroups a CU.
+NARROW_FILL_VECS = 2
 # Fewest parts at which an unordered compact row scan walks its own run.
 COMPACT_WALK_MIN_PARTS = 5
+# Fused fill: tiles between running-bound updates, a power of two, or 0 for tiles
+# 0, 1, 3, 7, ...
+FUSED_BOUND_EVERY = 0
+# A part fuses its fill into pass 0 only when its share of the row is at least this many k.
+FUSED_MIN_SLICE_K = 64
+# Under `fuse_alone`: the same on a row that runs on one part. A split row's parts each
+# write at least k and lose the certificate past the fill; a row on one part pays neither.
+FUSED_MIN_SLICE_ALONE_K = 32
+# Candidates a thread histograms per step of a fused build's buffer rescan.
+RESCAN_VEC = 4
+# LDS candidates the short tier keeps, (key, column) each. Every build that has them
+# pays the LDS, also on rows that never take the short tier; a row whose boundary
+# bucket overflows them re-reads the row instead.
+SHORT_CAND_CAP = 4096
+# The short tier's fused first pass: the shortest row it fuses (shorter ones re-read
+# cheaply from cache), vec-loads per thread a step, and the largest k whose looser
+# running bound still fits the candidates.
+SHORT_FUSED_MIN_LEN = 16384
+SHORT_FUSED_VECS = 4
+SHORT_FUSED_CANDS_PER_K = 4
+SHORT_FUSED_MAX_K = SHORT_CAND_CAP // SHORT_FUSED_CANDS_PER_K
+# A half-row defer starts appending at a quarter of the row's steps, at least 2, and
+# at most this many: past it the looser bound costs less than re-reading the span.
+SHORT_DEFER_CAP = 4
 # Candidate buffer slots per row, in units of k. Trades workspace for how often the
 # buffer path is taken, never correctness: a part that overflows rescans instead.
 COMPACT_CAP_MULT = 16
+# Under `ordered_short`: the longest ordered row the short tier takes; it writes the
+# picks in one column-order walk of the row.
+ORDERED_SHORT_MAX = 16384
+# Under `ordered_bitmap`: one bit per column over the dead pass histogram, the most a
+# unique top k is written through instead of the walk, and so the ordered reach.
+ORDERED_BITMAP_COLS = NUM_BUCKETS * 32
+# Under `bitmap_chunks`: the tie cut ranks a column by two digits (11 + 10 bits).
+BITMAP_CHUNKS_MAX_COLS = 1 << 21
 
 # 128B-spaced inter-workgroup counter groups (32 int32 == 128B each), kept in the int32 workspace.
 COUNTER_STRIDE = 32
@@ -175,6 +210,11 @@ SMEM_META_SHORT_BACK_COUNT = 7
 SMEM_META_SHORT_FIRST_LEN = 8
 SMEM_META_SHORT_SECOND_LEN = 9
 SMEM_META_SLOTS = 10
+# Candidates the short tier found in its first boundary bucket, stored or not.
+SMEM_META_SHORT_CAND_COUNT = SMEM_META_SLOTS
+# Under `ordered_bitmap`: keys equal to the k-th. When that is the count still needed,
+# the top k is unique.
+SMEM_META_SHORT_THIRD_LEN = SMEM_META_SHORT_CAND_COUNT + 1
 
 # `s_run`, this workgroup's running output counts.
 # Where the current tile's selected / tied outputs start.
@@ -211,6 +251,10 @@ COMPACT_SLICE = 40960
 There a row has at most four parts, so the floor moves from the row
 (`COMPACT_MIN`) onto each part's slice.
 """
+# Unordered: a lower `COMPACT_SLICE`, so 64-row batches compact from 128K columns.
+WIDE_COMPACT_SLICE = 32768
+# Unordered: from this width a batch of at most 32 rows takes every CU.
+WIDE_GRID_MIN_W = 131072
 
 # parts = sqrt(c2 * seq / (c1 * rows)); only the ratio decides a width. Fitted
 # with the barrier polling monotonically and acquiring once.
@@ -299,7 +343,9 @@ def decode_compact_uses_buffer(rows: int, seq: int) -> bool:
     return seq >= floor
 
 
-def decode_compact_compacts(rows: int, seq: int, parts: int, short_max: int) -> bool:
+def decode_compact_compacts(
+    rows: int, seq: int, parts: int, short_max: int, slice_len: int = COMPACT_SLICE
+) -> bool:
     """Whether the passes behind the first read candidates back from the buffer.
 
     `COMPACT_MIN` on the row up to 32 rows, `COMPACT_SLICE` on each part past it;
@@ -309,7 +355,7 @@ def decode_compact_compacts(rows: int, seq: int, parts: int, short_max: int) -> 
     if seq <= short_max:
         return False
     if rows > 32:
-        return seq >= COMPACT_SLICE * parts
+        return seq >= slice_len * parts
     return decode_compact_uses_buffer(rows, seq)
 
 
@@ -332,6 +378,100 @@ def decode_adaptive_parts(rows: int, seq: int, cu_count: int = FITTED_CU) -> int
 SHORT_MAX_BASE, SHORT_MAX_SLOPE, SHORT_MAX_CAP = 28416, 160, 40960
 
 
+@dataclass(frozen=True)
+class OverFusedPlan:
+    """One arch's fused short tier for rows past one a CU."""
+
+    cap: int  # LDS candidate slots; two workgroups a CU must still fit
+    fused_max_k: int  # largest k whose 4k-slot fill fits the LDS beside the histograms
+    defer_min_k: int  # k from which the fill defers its first steps
+    reach: tuple[
+        tuple[int, int], ...
+    ] = ()  # (k at most, short_max) once the fill compacts
+    wide_cap: int = (
+        0  # LDS candidate slots one workgroup a CU holds beside both histograms
+    )
+
+
+# Fitted per arch on the full A1-A4 grid; a missing arch keeps the plain short tier.
+OVER_FUSED = {
+    "gfx950": OverFusedPlan(
+        8192, 4096, 2048, ((1024, 1 << 20), (2048, 262144), (4096, 262144)), 16384
+    ),
+    "gfx942": OverFusedPlan(4096, 1024, 1024, wide_cap=4096),
+}
+OVER_FUSED_MIN_W = 32768
+OVER_FUSED_SHORT = 131072
+# A deferred fill keeps about 2k candidates, so the cap must hold that many.
+OVER_FUSED_CANDS_PER_K = 2
+# Two 1024-thread workgroups a CU leave 64 VGPRs, which two vec-loads a step fit.
+OVER_FUSED_WAVES, OVER_FUSED_VECS = 8, 2
+OVER_FUSED_DEFER = 2
+# From this k the fill defers half the row (all of it past HALF_FULL without compaction).
+OVER_FUSED_HALF_MIN_K, OVER_FUSED_HALF_SHORT, OVER_FUSED_HALF_FULL = (
+    4096,
+    262144,
+    163840,
+)
+# Past this width the fill drops stored candidates below each new bound, and from
+# UPDATE_MIN_K also moves the bound every UPDATE steps.
+OVER_FUSED_COMPACT, OVER_FUSED_COMPACT_MIN_W = 4096, 131073
+OVER_FUSED_UPDATE, OVER_FUSED_UPDATE_MIN_K = 4, 4096
+# Rows up to one a CU: the fused short tier skips the re-read, so it outruns a split row
+# further the fewer parts that row gets, and a build whose whole width it covers drops the
+# long path and reaches further still.
+SHORT_FUSED_SLOPE, SHORT_BUILD_SLOPE = 560, 600
+# Unordered rows up to this stay on one workgroup while k is at most the second value: a
+# 32K row split eight ways pays more in barriers than it saves.
+UNORDERED_SHORT_FLOOR, UNORDERED_SHORT_FLOOR_K = 33536, 1024
+# Under `ArchRules.full_vecs`, a fused short build at one row a CU takes two vec-loads a step.
+FULL_VECS_MAX_K, FULL_VECS_MIN_W, FULL_VECS_MAX_W = 512, 65536, 262144
+# Past 32 rows a compacting row up to `alone_max` runs on one part, since its split would
+# save less than the barrier costs. Two-wide grids by `ordered`; wider ones keep a part only
+# while it takes ALONE_SPLIT_WORK off the row.
+ALONE_MAX_TWO_WIDE = {False: 65536, True: 98304}
+ALONE_SPLIT_WORK = 28416
+# An ordered compacting row past 32 rows stays on one part up to here on any split grid,
+# where the cross-part exchange costs more than the parts save.
+ALONE_ORDERED_COMPACT_MAX = 49152
+
+
+@dataclass(frozen=True)
+class ArchRules:
+    """The plan rules one arch measured faster with; a missing arch takes none."""
+
+    ordered_fused: bool = (
+        False  # ordered rows past one a CU take the over-fused tier too
+    )
+    full_vecs: bool = False  # see FULL_VECS_MAX_K
+    cap_by_k: bool = False  # an unordered row the candidate buffer holds stays short
+    ordered_all: bool = False  # every ordered build keeps the ordered short tier
+
+
+ARCH_RULES = {
+    "gfx950": ArchRules(ordered_fused=True),
+    "gfx942": ArchRules(full_vecs=True, cap_by_k=True, ordered_all=True),
+}
+# Where `ordered_all` holds the unfused tier to SHORT_FUSED_MIN_LEN: everywhere unless a
+# part measured otherwise, past one row a CU only, or nowhere.
+ORDERED_ALL_HOLD = {("gfx942", 228): "past_cu", ("gfx942", 80): "never"}
+
+# Kernel build flags, each measured per card against the build without it: every build
+# takes the first set, then its mode's, its arch's in that mode and its part's. The plan
+# drops the ones a shape cannot use, and its own choices win over these.
+BUILD_FLAGS = ("row_order", "order_wave", "rcp_row")
+MODE_BUILD_FLAGS = {
+    False: ("short_cand", "short_fused"),
+    True: ("narrow_fill", "ordered_short", "ordered_bitmap"),
+}
+ARCH_BUILD_FLAGS = {
+    ("gfx950", False): ("narrow_fill", "fuse_alone", "zero_on_read"),
+    ("gfx950", True): ("fuse_alone", "zero_on_read"),
+}
+# `fuse_alone` was never measured at 80 CUs.
+PART_BUILD_FLAGS = {("gfx942", 228): ("fuse_alone",)}
+
+
 def _next_pow2(n: int) -> int:
     if n <= 1:
         return 1
@@ -346,6 +486,67 @@ def decode_adaptive_short_max(rows: int) -> int:
     barely moves.
     """
     return min(SHORT_MAX_CAP, SHORT_MAX_BASE + _next_pow2(rows) * SHORT_MAX_SLOPE)
+
+
+def _short_reach(rows: int, slope: int) -> int:
+    """`decode_adaptive_short_max` without the cap, at `slope`."""
+    return SHORT_MAX_BASE + _next_pow2(rows) * slope
+
+
+def _unordered_short_max(rows: int, k: int) -> int:
+    """The unordered short cut up to one row a CU, before the build's own reach."""
+    short_max = _short_reach(rows, SHORT_MAX_SLOPE)
+    return (
+        max(short_max, UNORDERED_SHORT_FLOOR)
+        if k <= UNORDERED_SHORT_FLOOR_K
+        else short_max
+    )
+
+
+def _short_build_reach(rows: int, seq: int) -> int:
+    """How far a fused short build reaches, further when it covers the whole buffer."""
+    build = _short_reach(rows, SHORT_BUILD_SLOPE)
+    return build if seq <= build else _short_reach(rows, SHORT_FUSED_SLOPE)
+
+
+def _build_flags(
+    arch: str | None, cu_count: int, rows: int, ordered: bool
+) -> dict[str, bool]:
+    """The measured build flags a shape can use, as kernel keywords."""
+    flags = dict.fromkeys(
+        (
+            *BUILD_FLAGS,
+            *MODE_BUILD_FLAGS[ordered],
+            *ARCH_BUILD_FLAGS.get((arch, ordered), ()),
+            *PART_BUILD_FLAGS.get((arch, cu_count), ()),
+        ),
+        True,
+    )
+    # Past one workgroup per CU, the fused short pass's registers cost the occupancy,
+    # and only there do the narrow fill's extra barriers pay back. The ordered short
+    # tier slows every row there, long ones too. Only there do two rows share a CU,
+    # which is what the row order spreads.
+    if rows > cu_count:
+        dropped = ("short_fused", "ordered_short", "ordered_bitmap")
+    else:
+        dropped = ("narrow_fill", "row_order", "order_wave")
+    # The reciprocal row index is exact below 2**21 rows only.
+    if rows >= 1 << 21:
+        dropped += ("rcp_row",)
+    for flag in dropped:
+        flags.pop(flag, None)
+    return flags
+
+
+def decode_adaptive_alone_max(
+    rows: int, grid: int, short_max: int, ordered: bool, compact: bool
+) -> int:
+    """The longest row a launch runs on one part; without `compact` one part re-reads the row."""
+    if rows <= 32 or grid < 2 or not compact:
+        return short_max
+    if grid == 2:
+        return max(short_max, ALONE_MAX_TWO_WIDE[ordered])
+    return max(short_max, ALONE_SPLIT_WORK * grid // (grid - 1))
 
 
 def decode_adaptive_certificate(seq: int, parts: int) -> bool:
@@ -370,6 +571,8 @@ class DecodeAdaptiveConfig:
     scratch_slots: int  # 0 when the build keeps no candidate buffer
     # Under `compact`, a row shorter than this reads the row, not the buffer.
     compact_min: int = 0
+    # Rows up to this run on one part; above `short_max` only under `alone_parts`.
+    alone_max: int = 0
 
     @property
     def parts_magic(self) -> int:
@@ -389,19 +592,91 @@ def decode_adaptive_config(
     ordered: bool = True,
     early_stop: bool = True,
     cu_count: int = FITTED_CU,
+    arch: str | None = None,
 ) -> DecodeAdaptiveConfig:
     """Everything `create_topk_per_row_decode_adaptive_kernel` and its launch need.
 
-    Pass `cu_count` for the device that will run it. Only `kw` keys the build;
-    `grid`, `parts` and `short_max` are launch arguments.
+    Pass `cu_count` and `arch` for the device that will run it: the tiers past the fitted
+    short cap, the plan rules and the build flags are all chosen per arch and part. Only
+    `kw` keys the build; `grid`, `parts`, `short_max` and `alone_max` are launch arguments.
     """
     if seq >= 1 << 29:
         raise ValueError(f"seq must be below 2**29 for parts_magic, got {seq}")
-    parts = decode_adaptive_parts(rows, seq, cu_count)
-    grid = decode_adaptive_grid(rows, decode_adaptive_want(rows, seq), seq, cu_count)
+    rules = ARCH_RULES.get(arch, ArchRules())
+    want = decode_adaptive_want(rows, seq)
+    if not ordered and rows <= 32 and seq >= WIDE_GRID_MIN_W:
+        want = PARTS_CAP
+    grid = decode_adaptive_grid(rows, want, seq, cu_count)
+    parts = min(grid, want)
+    plan = OVER_FUSED.get(arch)
+    # The ordered emit marks columns from the fill's candidates, so it needs the fused fill.
+    over = (
+        plan is not None
+        and (not ordered or (rules.ordered_fused and k <= plan.fused_max_k))
+        and rows > cu_count
+        and seq >= OVER_FUSED_MIN_W
+        and plan.cap >= OVER_FUSED_CANDS_PER_K * k
+    )
+    if over:
+        half = k >= OVER_FUSED_HALF_MIN_K
+        over_compact = seq >= OVER_FUSED_COMPACT_MIN_W
+        reach = OVER_FUSED_HALF_SHORT if half else OVER_FUSED_SHORT
+        if over_compact:
+            reach = next((r for at, r in plan.reach if k <= at), reach)
+    # Up to one row a CU, at every k whose fill fits the LDS beside the histograms.
+    fused_reach = plan is not None and rows <= cu_count and k <= plan.fused_max_k
+    reach_cut = fused_reach and short_max is None
     if short_max is None:
         short_max = decode_adaptive_short_max(rows)
-    compact = decode_compact_compacts(rows, seq, parts, short_max)
+        if reach_cut and not ordered:
+            short_max = _unordered_short_max(rows, k)
+        if over:
+            short_max = max(short_max, reach)
+        # An unordered row no bigger than the candidate buffer (8 B a slot, 4 B an element)
+        # gains nothing from compacting, so it stays on the short tier.
+        if rules.cap_by_k and not fused_reach and not ordered:
+            by_k = min(_short_reach(rows, SHORT_MAX_SLOPE), 2 * COMPACT_CAP_MULT * k)
+            short_max = max(short_max, by_k)
+    # An unordered row on one part keeps in LDS what the long path's buffer would, so it
+    # stays on the fused short tier at any length.
+    wide = (
+        fused_reach
+        and not ordered
+        and parts == 1
+        and seq > short_max
+        and seq >= SHORT_FUSED_MIN_LEN
+        and plan.wide_cap >= COMPACT_CAP_MULT * k
+    )
+    if wide:
+        short_max = seq
+    compact = decode_compact_compacts(
+        rows, seq, parts, short_max, COMPACT_SLICE if ordered else WIDE_COMPACT_SLICE
+    )
+    alone_max = decode_adaptive_alone_max(rows, grid, short_max, ordered, compact)
+    if ordered and compact and grid > 1 and rows > 32:
+        alone_max = max(alone_max, ALONE_ORDERED_COMPACT_MAX)
+    # Unordered rows that would run on one part anyway take the fused short tier instead,
+    # with the wide cap where it fits.
+    if fused_reach and not ordered and seq > short_max and alone_max > short_max:
+        short_max = min(alone_max, seq)
+        wide = plan.wide_cap >= COMPACT_CAP_MULT * k
+        if seq <= short_max:
+            grid = parts = 1
+            compact = False
+    # The launch shape stays the one the fitted reach chose; only the per-row cut moves.
+    if reach_cut and not ordered:
+        short_max = max(short_max, _short_build_reach(rows, seq))
+    elif reach_cut:
+        # Writing a unique top k through the bitmap makes the ordered tier as fast as the
+        # unordered one, so it reaches as far, up to the bitmap's columns.
+        unordered = max(_unordered_short_max(rows, k), _short_build_reach(rows, seq))
+        ordered_reach = min(unordered, ORDERED_BITMAP_COLS)
+        if ordered_reach > short_max:
+            short_max = ordered_reach
+            if seq <= short_max:
+                grid = parts = 1
+                compact = False
+    alone_max = max(alone_max, short_max) if grid > 1 else short_max
     kw = {
         "single_workgroup": grid == 1,
         # Not "auto" when every row fits: at one part the cooperating path folds
@@ -417,6 +692,68 @@ def decode_adaptive_config(
         kw["histogram_certificate"] = True
     if compact:
         kw["compact"] = True
+    if alone_max > short_max and seq > short_max:
+        kw["alone_parts"] = True
+    if over:
+        fused = k <= plan.fused_max_k
+        kw.update(short_cand=True, short_fused=fused, waves_per_eu=OVER_FUSED_WAVES)
+        if ordered:
+            kw.update(ordered_short=True, ordered_bitmap=True, bitmap_chunks=True)
+        # Room for twice what an undeferred fill keeps, or the whole budget to compact in.
+        kw["short_cap"] = (
+            plan.cap
+            if over_compact
+            else min(plan.cap, max(SHORT_CAND_CAP, 2 * SHORT_FUSED_CANDS_PER_K * k))
+        )
+        if fused:
+            kw["short_vecs"] = OVER_FUSED_VECS
+            if half:
+                kw["short_defer"] = -1 if over_compact else -OVER_FUSED_HALF_FULL
+            elif k >= plan.defer_min_k:
+                kw["short_defer"] = OVER_FUSED_DEFER
+            if over_compact:
+                kw["short_compact"] = min(OVER_FUSED_COMPACT, plan.cap // 2)
+                if k >= OVER_FUSED_UPDATE_MIN_K:
+                    kw["short_update"] = OVER_FUSED_UPDATE
+    if fused_reach:
+        # A buffer narrower than SHORT_FUSED_MIN_LEN has no row that fuses.
+        fuse = seq >= SHORT_FUSED_MIN_LEN
+        kw["short_fused"] = fuse
+        if fuse:
+            kw["short_cand"] = True
+            if k > SHORT_FUSED_MAX_K and not over:
+                kw["short_cap"] = SHORT_FUSED_CANDS_PER_K * k
+            if wide:
+                kw["short_cap"] = max(
+                    kw.get("short_cap", SHORT_CAND_CAP), COMPACT_CAP_MULT * k
+                )
+            if (
+                rules.full_vecs
+                and not over
+                and rows >= cu_count
+                and k <= FULL_VECS_MAX_K
+                and FULL_VECS_MIN_W <= seq <= FULL_VECS_MAX_W
+            ):
+                kw["short_vecs"] = OVER_FUSED_VECS
+        if ordered:
+            kw.update(ordered_short=True, ordered_bitmap=True)
+    # The ordered short tier on every ordered build, past one row a CU too, held to
+    # SHORT_FUSED_MIN_LEN where it does not fuse; ORDERED_ALL_HOLD says where it holds.
+    if rules.ordered_all and ordered:
+        if "ordered_short" not in kw:
+            kw.update(ordered_short=True, ordered_bitmap=True)
+        hold = ORDERED_ALL_HOLD.get((arch, cu_count), "always")
+        hold = hold == "always" or (hold == "past_cu" and rows > cu_count)
+        if (
+            hold
+            and not kw.get("short_fused")
+            and min(short_max, seq) > SHORT_FUSED_MIN_LEN
+        ):
+            kw["ordered_all"] = True
+    # Below a row a CU the next step's registers cost more than its early loads save.
+    if kw.get("short_fused") and rows >= cu_count:
+        kw["short_prefetch"] = True
+    kw = {**_build_flags(arch, cu_count, rows, ordered), **kw}
     # Up to 32 rows a row compacts from COMPACT_ROW_PER_PART per part, capped at the
     # floor that compacts this build so a row as long as the bound still does. Past
     # 32 rows compacting already pays above `short_max`.
@@ -424,14 +761,19 @@ def decode_adaptive_config(
     if rows <= 32:
         build_floor = next(f for at, f in COMPACT_MIN if rows >= at)
         compact_min = max(compact_min, min(COMPACT_ROW_PER_PART * parts, build_floor))
+    scratch_slots = decode_scratch_slots(rows, compact, COMPACT_CAP_MULT * k)
+    # The fused fill gives each part of a multi-part row a whole candidate cap.
+    if compact and grid > 1 and seq > short_max:
+        scratch_slots *= parts
     return DecodeAdaptiveConfig(
         kw=kw,
         grid=grid,
         parts=parts,
         short_max=short_max,
         compact=compact,
-        scratch_slots=decode_scratch_slots(rows, compact, COMPACT_CAP_MULT * k),
+        scratch_slots=scratch_slots,
         compact_min=compact_min,
+        alone_max=alone_max,
     )
 
 
@@ -459,6 +801,26 @@ def create_topk_per_row_decode_adaptive_kernel(
     compact: bool = False,
     histogram_certificate: bool = False,
     packed_rows: bool = False,
+    short_cand: bool = False,
+    short_fused: bool = False,
+    narrow_fill: bool = False,
+    ordered_short: bool = False,
+    ordered_bitmap: bool = False,
+    row_order: bool = False,
+    order_wave: bool = False,
+    short_cap: int = 0,
+    waves_per_eu: int = 0,
+    short_vecs: int = 0,
+    short_defer: int = 0,
+    short_compact: int = 0,
+    short_update: int = 0,
+    bitmap_chunks: bool = False,
+    short_prefetch: bool = False,
+    alone_parts: bool = False,
+    ordered_all: bool = False,
+    fuse_alone: bool = False,
+    zero_on_read: bool = False,
+    rcp_row: bool = False,
 ) -> Any:
     """Build a launcher selecting the Top-K largest values' column indices per decode
     row, matching torch.topk by value -- an unordered set by default, ascending with
@@ -477,6 +839,11 @@ def create_topk_per_row_decode_adaptive_kernel(
       division it stands for is exact only while `width` < 2**29.
     - `packed_rows` reads row r from element row_starts[r] of a flat input, with
       `width` then the plane's; otherwise row_starts is not read.
+    - `short_cand` through `rcp_row` are what `decode_adaptive_config` measured per arch
+      and shape; a positive `short_defer` must be a power of two, and `rcp_row` is exact
+      below 2**21 rows only.
+    - `alone_parts` runs rows up to the launch's `alone_max`, which is at least
+      `short_max`, on one part of the cooperating path; without it `alone_max` is not read.
 
     The module docstring describes what each tier, the candidate buffer and the
     histogram certificate actually do.
@@ -484,12 +851,50 @@ def create_topk_per_row_decode_adaptive_kernel(
     if tier_mode not in ("auto", "short"):
         raise ValueError(f"tier_mode must be auto or short, got {tier_mode!r}")
 
-    # ordered=True drops the short tier; it assumes the unordered emit.
-    short_tier = not ordered
-    # The short tier reads the row on every pass and never orders, so it can stop
-    # after any pass whose boundary bucket falls whole.
+    # ordered=True drops the short tier, whose emit is unordered, unless
+    # `ordered_short` gives it a column-order one; `ordered_bitmap` writes a unique top
+    # k through a column bitmap instead, which reaches as far as the unordered tier.
+    ordered_short = bool(ordered_short) and ordered
+    ordered_bitmap = bool(ordered_bitmap) and ordered_short
+    # `bitmap_chunks` walks the bitmap one histogram's worth of columns at a time, and
+    # cuts ties by column over the candidates, so a fused row of any length emits from LDS.
+    bitmap_chunks = bool(bitmap_chunks) and ordered_bitmap
+    if bitmap_chunks:
+        ordered_reach = BITMAP_CHUNKS_MAX_COLS
+    elif ordered_bitmap:
+        ordered_reach = ORDERED_BITMAP_COLS
+    else:
+        ordered_reach = ORDERED_SHORT_MAX
+    short_tier = not ordered or ordered_short
+    # The short tier reads the row on every pass, so it can stop after any pass whose
+    # boundary bucket falls whole.
     short_early_stop = bool(early_stop) and short_tier
     meta_slots = SMEM_META_SLOTS if short_early_stop else SMEM_META_FREE + 1
+    # The short tier keeps its first boundary bucket in LDS for the passes after it,
+    # and with `short_fused` fills them in its first pass against the running k-th bucket.
+    short_cand = bool(short_cand) and short_tier
+    cand_cap = short_cap or SHORT_CAND_CAP
+    # An ordered walk re-reads the row anyway; only the bitmap emits from the candidates.
+    # With `short_cap` the config has already checked that the fill fits.
+    short_fused = (
+        bool(short_fused)
+        and short_cand
+        and (top_k <= SHORT_FUSED_MAX_K or bool(short_cap))
+        and (not ordered or ordered_bitmap)
+    )
+    short_prefetch = bool(short_prefetch) and short_fused
+    # Unfused, every pass re-reads the row, which stays cheap only this short.
+    ordered_all = bool(ordered_all) and ordered_short and not short_fused
+    ordered_all = ordered_all and ordered_reach > SHORT_FUSED_MIN_LEN
+    if ordered_all:
+        ordered_reach = SHORT_FUSED_MIN_LEN
+    fused_vecs = short_vecs or SHORT_FUSED_VECS
+    if short_defer > 0 and short_defer & (short_defer - 1):
+        raise ValueError(f"short_defer must be a power of two, got {short_defer}")
+    if short_cand:
+        meta_slots = SMEM_META_SHORT_CAND_COUNT + 1
+    if ordered_bitmap:
+        meta_slots = SMEM_META_SHORT_THIRD_LEN + 1
     # Rows below `compact_min` read the row rather than the candidate buffer:
     # ordered short rows at one part, and any row the bound overstates.
     short_rows_read_row = compact and tier_mode == "auto"
@@ -498,12 +903,21 @@ def create_topk_per_row_decode_adaptive_kernel(
     # except on the ordered short rows, which alone take it there.
     early_stop = early_stop and (not compact or short_rows_read_row)
     ordered_early_stop = early_stop and ordered
+    # Ordered rows that keep a candidate buffer take the early stop too; the emit
+    # then compares buffered keys by the prefix the row settled.
+    buffer_early_stop = ordered_early_stop and compact
+    # Unordered rows that keep a candidate buffer take it too, emitting from the buffer.
+    compact_early = early_stop and compact and not ordered
     # At one block per row "auto" cannot tell a short row from a row the grid could
     # only give one workgroup: `active_parts` folds to a compile-time one either
     # way, so a long row has nowhere to go but the single-workgroup tier. Only
     # there is the length read at runtime; every other build keeps its
-    # cooperating path fixed at compile time.
-    short_tier_by_len = short_tier and tier_mode == "auto" and single_workgroup
+    # cooperating path fixed at compile time. An ordered short row is also held to
+    # `ordered_reach`, so it is always read at runtime.
+    alone_parts = bool(alone_parts) and tier_mode == "auto" and not single_workgroup
+    short_tier_by_len = short_tier and (
+        ordered_short or (tier_mode == "auto" and (single_workgroup or alone_parts))
+    )
     block_threads = BLOCK_THREADS
     red_slots = (block_threads + WARP_SIZE - 1) // WARP_SIZE
     num_passes = NUM_PASSES
@@ -540,6 +954,39 @@ def create_topk_per_row_decode_adaptive_kernel(
 
     compact_cap = COMPACT_CAP_MULT * top_k if compact else 0
     scratch_row_slots = 2 * compact_cap
+    # Pass 0 fills the buffer against the running k-th bucket, so pass 1 reads no row.
+    fused_fill = compact
+    fuse_alone = bool(fuse_alone) and fused_fill
+    fuse_min_vblks = FUSED_MIN_SLICE_K * top_k // LOAD_VEC
+    fuse_alone_vblks = FUSED_MIN_SLICE_ALONE_K * top_k // LOAD_VEC
+    # A build whose rows all take the short tier runs no pass.
+    zero_on_read = bool(zero_on_read) and not (
+        short_tier
+        and not short_tier_by_len
+        and (tier_mode == "short" or single_workgroup)
+    )
+    # The choose zeroes the bin pair each thread reads, which is every bin only here.
+    assert not zero_on_read or num_buckets == 2 * block_threads
+    # A row whose parts all read the row certifies the passes past the fill at runtime.
+    # It acts only on split rows, which a one-part build never has.
+    rt_cert = (
+        ordered
+        and histogram_certificate
+        and short_rows_read_row
+        and not single_workgroup
+    )
+    # A row that certifies every pass at runtime reaches only the emit's barrier.
+    read_emit_token = barrier_token_for(compact_fill_pass + 1)
+    # Each part then owns a whole `compact_cap`, since its writes do not shrink with
+    # its share of the row; a row takes `long_parts` of them.
+    part_strided_scratch = fused_fill and not (single_workgroup or tier_mode == "short")
+    # One-wide compact builds halve the fill's step, for a second workgroup a CU.
+    narrow_fill = bool(narrow_fill) and compact and single_workgroup
+    fill_vecs = NARROW_FILL_VECS if narrow_fill else COMPACT_FILL_VECS
+    # A one-wide launch runs a CU's rows side by side, so it takes long rows first.
+    row_order = bool(row_order) and single_workgroup
+    order_wave = bool(order_wave) and row_order
+    order_slots = block_threads + 3 * red_slots + 1
     # `s_run` per part: a workgroup that takes over parts keeps each one's counts.
     run_slots = 8 if compact else 6
     run_parts = 1 if (single_workgroup or tier_mode == "short") else PARTS_CAP
@@ -555,6 +1002,28 @@ def create_topk_per_row_decode_adaptive_kernel(
         f"{'_compact' if compact else ''}"
         f"{'_cert' if histogram_certificate else ''}"
         f"{'_packed' if packed_rows else ''}"
+        f"{'_sc' if short_cand else ''}"
+        f"{'_sf' if short_fused else ''}"
+        f"{'_nf' if narrow_fill else ''}"
+        f"{'_os' if ordered_short else ''}"
+        f"{'_ob' if ordered_bitmap else ''}"
+        f"{'_bmc' if bitmap_chunks else ''}"
+        f"{'_lo' if row_order else ''}"
+        f"{'_ow' if order_wave else ''}"
+        f"{'_pf' if short_prefetch else ''}"
+        f"{'_al' if alone_parts else ''}"
+        f"{'_oa' if ordered_all else ''}"
+        f"{'_fa' if fuse_alone else ''}"
+        f"{'_zr' if zero_on_read else ''}"
+        f"{'_rr' if rcp_row else ''}"
+        f"{f'_cap{short_cap}' if short_cap else ''}"
+        f"{f'_wpe{waves_per_eu}' if waves_per_eu else ''}"
+        f"{f'_v{short_vecs}' if short_vecs else ''}"
+        f"{f'_d{short_defer}' if short_defer > 0 else ''}"
+        f"{'_dq' if short_defer == -1 else ''}"
+        f"{f'_dh{-short_defer}' if short_defer < -1 else ''}"
+        f"{f'_cmp{short_compact}' if short_compact else ''}"
+        f"{f'_upd{short_update}' if short_update else ''}"
     )
 
     @fx.struct
@@ -565,6 +1034,12 @@ def create_topk_per_row_decode_adaptive_kernel(
         # 0..5 ordered emit carry / run bases; 6..7 compact append carry / overflow
         s_run: fx.Array[fx.Int32, run_parts * run_slots, 16]
         s_own_hist: fx.Array[fx.Int32, num_buckets if ordered else 1, 16]
+        if short_cand:
+            s_cand_key: fx.Array[fx.Int32, cand_cap, 16]
+            s_cand_col: fx.Array[fx.Int32, cand_cap, 16]
+        if row_order:
+            # Row lengths, then per-wave max, min and long-row count, then the chosen row.
+            s_order: fx.Array[fx.Int32, order_slots, 16]
 
     @flyc.kernel(name=kernel_name, known_block_size=[block_threads, 1, 1])
     def topk_per_row_decode_adaptive_kernel(
@@ -581,6 +1056,7 @@ def create_topk_per_row_decode_adaptive_kernel(
         parts_magic: fx.Int32,
         short_max: fx.Int32,
         compact_min: fx.Int32,
+        alone_max: fx.Int32,
     ) -> None:
         block_x = gpu.block_id("x")
         block_y = gpu.block_id("y")
@@ -600,7 +1076,6 @@ def create_topk_per_row_decode_adaptive_kernel(
         c_vec = fx.Int32(LOAD_VEC)
         c_top_k = fx.Int32(top_k)
         c_block_i32 = fx.Int32(block_threads)
-        c_block_idx = fx.Index(block_threads)
         c_bins_i32 = fx.Int32(num_buckets)
         c_sign_bit = fx.Int32(-2147483648)
         c_nan_turn = fx.Int32(0x7FFFFF)  # keys from -inf past the -NaNs
@@ -620,14 +1095,126 @@ def create_topk_per_row_decode_adaptive_kernel(
         indices_buf = ptr_buf_tensor(indices, fx.Int32, num_records_bytes=indices_bytes)
         hist_ptr = lds.s_hist.ptr
         meta_ptr = lds.s_meta.ptr
+        if const_expr(short_cand):
+            s_cand_key = lds.s_cand_key.view(fx.make_layout(cand_cap, 1))
+            s_cand_col = lds.s_cand_col.view(fx.make_layout(cand_cap, 1))
+            c_cand_cap = fx.Int32(cand_cap)
+        if const_expr(row_order):
+            s_order = lds.s_order.view(fx.make_layout(order_slots, 1))
 
         # Decode row geometry.
-        seq_row = row // next_n
-        slot = row - seq_row * next_n
-        seq_len = ptr_buf_tensor(seq_lens, fx.Int32)[seq_row]
-        row_len = seq_len - next_n + slot + c_one
-        row_len = (row_len > c_zero).select(row_len, c_zero)
-        row_len = (row_len < width).select(row_len, width)
+        def row_length(r):
+            if const_expr(rcp_row):
+                # (2r + 1) / (2 next_n) sits at least 1 / (2 next_n) from an integer and
+                # the reciprocal errs by under half that while r < 2**21, so the cast
+                # truncates exactly; the host keeps larger launches on the divide.
+                num = (r * fx.Int32(2) + c_one).to(fx.Float32)
+                den = (next_n * fx.Int32(2)).to(fx.Float32)
+                inv = fx.Float32(rocdl.rcp(T.f32, den))
+                seq_row = fx.Float32(num * inv).to(fx.Int32)
+            else:
+                seq_row = r // next_n
+            slot = r - seq_row * next_n
+            seq_len = ptr_buf_tensor(seq_lens, fx.Int32)[seq_row]
+            length = seq_len - next_n + slot + c_one
+            length = (length > c_zero).select(length, c_zero)
+            return (length < width).select(length, width)
+
+        def put_order(at, value):
+            s_order[at] = value
+
+        def lengths_spread(row):
+            """`longest_first`'s spread test on 63 evenly strided rows, by each wave alone;
+            the last lane reads `row`'s length in the same load."""
+            c_rows = fx.Int32(gpu.grid_dim.y)
+            stride = c_rows // fx.Int32(WARP_SIZE)
+            stride = (stride > c_one).select(stride, c_one)
+            probe = lane * stride
+            own_lane = lane == c_last_lane
+            sampled = (probe < c_rows) & ~own_lane
+            v = row_length(own_lane.select(row, sampled.select(probe, c_zero)))
+            length = fx.Int32(rocdl.readlane(T.i32, v, c_last_lane))
+            g_max = fx.coop.warp_reduce(sampled.select(v, c_zero), ReductionOp.MAX)
+            g_min = fx.coop.warp_reduce(
+                sampled.select(v, fx.Int32(0x7FFFFFFF)), ReductionOp.MIN
+            )
+            g_max = fx.Int32(rocdl.readfirstlane(T.i32, g_max))
+            g_min = fx.Int32(rocdl.readfirstlane(T.i32, g_min))
+            return (c_rows <= c_block_i32) & (g_min * fx.Int32(2) < g_max), length
+
+        def rank_rows(row, have, t_len, g_max, at_long, at_row):
+            """Workgroup `row`'s row once rows over half of `g_max` go first; `t_len` in LDS."""
+            is_long = (have & (t_len * fx.Int32(2) >= g_max)).select(c_one, c_zero)
+            incl = fx.coop.warp_inclusive_scan(is_long, ReductionOp.ADD)
+            if lane == c_last_lane:
+                put_order(at_long + wave, incl)
+            gpu.barrier()
+            before = c_zero
+            total = c_zero
+            for w in range_constexpr(red_slots):
+                v = s_order[at_long + fx.Int32(w)]
+                total = total + v
+                before = before + (fx.Int32(w) < wave).select(v, c_zero)
+            long_before = before + incl - is_long
+            rank = (is_long == c_one).select(long_before, total + tid - long_before)
+            if have & (rank == row):
+                put_order(at_row, tid)
+            gpu.barrier()
+            row = fx.Int32(rocdl.readfirstlane(T.i32, s_order[at_row]))
+            row_len = fx.Int32(rocdl.readfirstlane(T.i32, s_order[row]))
+            return row, row_len
+
+        def longest_first(row, row_len):
+            """The row of rank `row` once rows over half the longest go first, index order within each."""
+            c_rows = fx.Int32(gpu.grid_dim.y)
+            c_big = fx.Int32(0x7FFFFFFF)
+            at_max = c_block_i32
+            at_min = at_max + c_red_slots
+            at_long = at_min + c_red_slots
+            at_row = at_long + c_red_slots
+            have = tid < c_rows
+            t_len = have.select(row_length(have.select(tid, c_zero)), c_zero)
+            put_order(tid, t_len)
+            w_max = fx.coop.warp_reduce(t_len, ReductionOp.MAX)
+            w_min = fx.coop.warp_reduce(have.select(t_len, c_big), ReductionOp.MIN)
+            if lane == c_zero:
+                put_order(at_max + wave, w_max)
+                put_order(at_min + wave, w_min)
+            gpu.barrier()
+            g_max = c_zero
+            g_min = c_big
+            for w in range_constexpr(red_slots):
+                v_max = s_order[at_max + fx.Int32(w)]
+                v_min = s_order[at_min + fx.Int32(w)]
+                g_max = (v_max > g_max).select(v_max, g_max)
+                g_min = (v_min < g_min).select(v_min, g_min)
+            # Similar lengths keep launch order, which costs only the barrier above.
+            # Every wave reads the same slots, and the branch is on scalars, so all
+            # waves take it or none do.
+            g_max = fx.Int32(rocdl.readfirstlane(T.i32, g_max))
+            g_min = fx.Int32(rocdl.readfirstlane(T.i32, g_min))
+            if const_expr(order_wave):
+                # The caller saw a spread in a sample of the rows, and all rows hold it too.
+                row, row_len = rank_rows(row, have, t_len, g_max, at_long, at_row)
+            else:
+                spread = (c_rows <= c_block_i32) & (g_min * fx.Int32(2) < g_max)
+                if spread:
+                    row, row_len = rank_rows(row, have, t_len, g_max, at_long, at_row)
+            return row, row_len
+
+        if const_expr(order_wave):
+            spread_rows, row_len = lengths_spread(row)
+            # Alike lengths skip the LDS pass and its barriers; the branch is on scalars.
+            if spread_rows:
+                row, row_len = longest_first(row, row_len)
+        else:
+            row_len = row_length(row)
+            if const_expr(row_order):
+                row, row_len = longest_first(row, row_len)
+        if const_expr(row_order):
+            # Uniform, so the row's buffer descriptors stay in SGPRs.
+            row = fx.Int32(rocdl.readfirstlane(T.i32, row))
+            row_len = fx.Int32(rocdl.readfirstlane(T.i32, row_len))
         # One view per row, based at the row and sized to its live length, so no
         # stride0 can move the bound and the vec4 tail reads zeros past the row.
         # The base is 64-bit, which keeps a tensor past 4 GiB addressable, and the
@@ -648,6 +1235,8 @@ def create_topk_per_row_decode_adaptive_kernel(
         )
         row_ws_base = row * c_row_ws
         row_scratch_base = row * fx.Int32(scratch_row_slots)
+        if const_expr(part_strided_scratch):
+            row_scratch_base = row_scratch_base * long_parts
         row_control_ptr = fx.get_iter(control) + row_ws_base
         row_control = fx.rocdl.make_buffer_tensor(
             fx.make_view(row_control_ptr, fx.make_layout(CONTROL_ROW_SLOTS, 1))
@@ -671,7 +1260,10 @@ def create_topk_per_row_decode_adaptive_kernel(
             # Based at `scratch` for the same reason as `histograms_buf`.
             candidates = fx.make_view(
                 fx.get_iter(fx.rocdl.make_buffer_tensor(scratch)) + row_scratch_base,
-                fx.make_layout((compact_cap, 2), (2, 1)),
+                fx.make_layout(
+                    (compact_cap * (PARTS_CAP if part_strided_scratch else 1), 2),
+                    (2, 1),
+                ),
             )
 
         # Active cooperating workgroups per row over the fixed grid (excess blocks
@@ -680,10 +1272,13 @@ def create_topk_per_row_decode_adaptive_kernel(
         if const_expr(tier_mode == "short" or single_workgroup):
             active_parts = c_one
         else:  # "auto": pick per row by valid length
-            active_parts = (row_len <= short_max).select(c_one, long_parts)
+            one_part_max = alone_max if alone_parts else short_max
+            active_parts = (row_len <= one_part_max).select(c_one, long_parts)
         active_threads = active_parts * c_block_i32
         single_part_active = active_parts == c_one
-        if const_expr(short_tier_by_len):
+        if const_expr(ordered_short):
+            short_row = (row_len <= short_max) & (row_len <= fx.Int32(ordered_reach))
+        elif const_expr(short_tier_by_len):
             short_row = row_len <= short_max
         else:
             short_row = single_part_active
@@ -826,7 +1421,7 @@ def create_topk_per_row_decode_adaptive_kernel(
                 after(c_one)
             gpu.barrier()
 
-        def row_barrier(token, take=False):
+        def row_barrier(token, take=False, skip=None):
             # Waves 1-15 do not drain their flush atomics before gpu.barrier(); peers
             # still see them because the barrier's workgroup release and tid 0's
             # agent-scope arrival are cumulative under the LLVM AMDGPU memory model.
@@ -834,21 +1429,30 @@ def create_topk_per_row_decode_adaptive_kernel(
             # row settles at runtime: skip a barrier and every later token has to
             # come down by one, or the last arrival never lands and the row hangs.
             # Arrivals count parts, so a workgroup arrives once for each it owns.
+            # A row-uniform `skip` keeps the workgroup barriers and drops the arrival.
             token_value = fx.Int32(token) if isinstance(token, int) else token
             weight = bit_count(owned_mask())
             gpu.barrier()
-            if tid == c_zero:
-                last = arrive(weight, token_value)
-                if const_expr(not take):
-                    if ~last:
-                        spin_until_ge(counter_ptr(COUNTER_PASS_DONE), token_value)
-                else:
-                    done = last
-                    if ~last:
-                        done = spin_until_ge(
-                            counter_ptr(COUNTER_PASS_DONE), token_value, STEAL_GRACE
-                        )
-                    put(s_meta, SMEM_META_POLL, done.select(c_one, c_zero))
+            if const_expr(skip is not None):
+                assert not take, "only pass 0 takes over, and it never skips"
+                if tid == c_zero:  # noqa: SIM102 - device values cannot `and`
+                    if ~skip:
+                        last = arrive(weight, token_value)
+                        if ~last:
+                            spin_until_ge(counter_ptr(COUNTER_PASS_DONE), token_value)
+            if const_expr(skip is None):  # noqa: SIM102 - device values cannot `and`
+                if tid == c_zero:
+                    last = arrive(weight, token_value)
+                    if const_expr(not take):
+                        if ~last:
+                            spin_until_ge(counter_ptr(COUNTER_PASS_DONE), token_value)
+                    else:
+                        done = last
+                        if ~last:
+                            done = spin_until_ge(
+                                counter_ptr(COUNTER_PASS_DONE), token_value, STEAL_GRACE
+                            )
+                        put(s_meta, SMEM_META_POLL, done.select(c_one, c_zero))
             gpu.barrier()
             if const_expr(take):
 
@@ -943,26 +1547,63 @@ def create_topk_per_row_decode_adaptive_kernel(
             exclusive = wave_off + wave_excl_thread
             return (exclusive, total) if with_total else exclusive
 
-        def choose_bucket_prefix(hist, meta, target_k):
-            # Multi-block ascending block scan over the LDS histogram; each thread owns a bin pair.
+        def block_scan_one_barrier(scan, value):
+            """Exclusive prefix over tid and the block total, behind one barrier.
+
+            Every wave folds the wave totals itself, so the caller must reach a barrier
+            before anything writes `scan` again.
+            """
+            wave_incl = wave_inclusive_scan_i32(value)
+            wave_excl_thread = wave_incl - value
+            if lane == c_last_lane:
+                scan[wave, SCAN_TOTAL] = wave_incl
+            gpu.barrier()
+            in_slots = lane < c_red_slots
+            lane_safe = in_slots.select(lane, c_zero)
+            wtot = in_slots.select(scan[lane_safe, SCAN_TOTAL], c_zero)
+            wincl = wave_inclusive_scan_i32(wtot)
+            wave_s = fx.Int32(rocdl.readfirstlane(T.i32, wave))
+            wave_off = fx.Int32(rocdl.readlane(T.i32, wincl - wtot, wave_s))
+            total = fx.Int32(rocdl.readlane(T.i32, wincl, c_last_wave))
+            return wave_off + wave_excl_thread, total
+
+        def load_global_pair(pass_id: int, coherent: bool = False):
+            """This thread's bin pair of the merged histogram, straight into registers."""
+            load_atom = fx.make_copy_atom(
+                fx.rocdl.BufferCopy(2 * 32, CACHE_BYPASS_L1_L2 if coherent else 0),
+                fx.Int32,
+            )
+            pass_pairs = fx.logical_divide(
+                fx.slice(histograms_buf, (pass_id, None)),
+                fx.make_layout(2, 1),
+            )
+            frag = fx.make_rmem_tensor(2, fx.Int32)
+            fx.copy(load_atom, fx.slice(pass_pairs, (None, tid)), frag)
+            vec = frag.load()
+            return vec[0], vec[1]
+
+        def choose_bucket_prefix(hist, meta, target_k, pair=None, zero=False):
+            # Multi-block ascending block scan over the histogram; each thread owns a bin
+            # pair, read from LDS or handed in from the global merge.
             first_bin = tid * fx.Int32(2)
             bin1 = first_bin + c_one
-            c0 = hist[first_bin]
-            c1 = hist[bin1]
+            if const_expr(pair is None):
+                c0 = hist[first_bin]
+                c1 = hist[bin1]
+                if const_expr(zero):
+                    hist[first_bin] = c_zero
+                    hist[bin1] = c_zero
+            else:
+                c0, c1 = pair
 
             # The scan already carries the histogram's grand total, so the
             # certificate's test costs a store here and a compare there, not a
-            # second pass over the bins.
-            def store_certificate_total(meta, total):
-                meta[SMEM_META_TOTAL] = total
-
-            excl0 = block_exclusive_scan_i32(
-                s_scan,
-                c0 + c1,
-                wave0_last=(
-                    (store_certificate_total, meta) if histogram_certificate else None
-                ),
-            )
+            # second pass over the bins. The barrier closing this function is the
+            # one the scan asks for.
+            excl0, grand_total = block_scan_one_barrier(s_scan, c0 + c1)
+            if const_expr(histogram_certificate):
+                if tid == c_zero:
+                    put(meta, SMEM_META_TOTAL, grand_total)
             incl0 = excl0 + c0
             incl1 = incl0 + c1
 
@@ -989,8 +1630,7 @@ def create_topk_per_row_decode_adaptive_kernel(
             partial histogram on a long stall. `take` lets pass 0's wait own the
             parts nobody claimed, so the total never waits on a part not running.
             """
-            load_global_histogram(s_hist, pass_id, coherent=True)
-            choose_bucket_prefix(s_hist, s_meta, target_k)
+            choose_from_global(pass_id, target_k, coherent=True)
             total = s_meta[SMEM_META_TOTAL]
             polls = c_zero
             while total != expected_total:
@@ -1003,9 +1643,32 @@ def create_topk_per_row_decode_adaptive_kernel(
                         polls = (s_meta[SMEM_META_FREE] == c_zero).select(
                             fx.Int32(STEAL_GRACE), fx.Int32(STEAL_GRACE - 1)
                         )
-                load_global_histogram(s_hist, pass_id, coherent=True)
-                choose_bucket_prefix(s_hist, s_meta, target_k)
+                choose_from_global(pass_id, target_k, coherent=True)
                 total = s_meta[SMEM_META_TOTAL]
+
+        def merge_or_certify(pass_id: int, target_k, expected_total, certify):
+            """The read-back after `row_barrier(skip=certify)`: once and cached on a row
+            that waited, uncached until the total proves every part flushed on one that
+            did not.
+
+            Both loops run on every row with a row-uniform trip count, zero where they
+            do not apply, so no barrier sits under a data branch.
+            """
+            for _ in range(c_zero, certify.select(c_zero, c_one), c_one):
+                choose_from_global(pass_id, target_k)
+            # -1 is no count, so a certifying row reads at least once.
+            total = certify.select(fx.Int32(-1), expected_total)
+            polls = c_zero
+            while total != expected_total:
+                if polls != c_zero:
+                    rocdl.s_sleep(SPIN_SLEEP)
+                choose_from_global(pass_id, target_k, coherent=True)
+                total = s_meta[SMEM_META_TOTAL]
+                polls = polls + c_one
+
+        def choose_from_global(pass_id: int, target_k, coherent: bool = False):
+            pair = load_global_pair(pass_id, coherent=coherent)
+            choose_bucket_prefix(None, s_meta, target_k, pair=pair)
 
         def flush_local_histogram(pass_id: int):
             for hist_i32 in range(tid, c_bins_i32, c_block_i32):
@@ -1016,36 +1679,10 @@ def create_topk_per_row_decode_adaptive_kernel(
                         count,
                         syncscope=_AGENT,
                     )
-            # s_hist is read here and written by load_global_histogram, which follows
-            # with no barrier of its own on the certified path -- the uncertified one
-            # has the row barrier in between. Without this, a thread still walking its
-            # bins reads back the merged global counts a faster thread has already
-            # stored over them and adds those to the histogram instead of its own.
-            gpu.barrier()
-
-        def load_global_histogram(hist, pass_id: int, coherent: bool = False):
-            # Vectorized reload. `coherent` bypasses the caches, which the
-            # certificate's re-read needs and nothing else does: a barrier has
-            # already made the histogram visible everywhere it is read after one.
-            n_vec = num_buckets // LOAD_VEC
-            c_nvec = fx.Int32(n_vec)
-            load_atom = fx.make_copy_atom(
-                fx.rocdl.BufferCopy(
-                    LOAD_VEC * 32, CACHE_BYPASS_L1_L2 if coherent else 0
-                ),
-                fx.Int32,
-            )
-            pass_vecs = fx.logical_divide(
-                fx.slice(histograms_buf, (pass_id, None)),
-                fx.make_layout(LOAD_VEC, 1),
-            )
-            for grp in range(tid, c_nvec, c_block_i32):
-                base_bin = grp * c_vec
-                frag = fx.make_rmem_tensor(LOAD_VEC, fx.Int32)
-                fx.copy(load_atom, fx.slice(pass_vecs, (None, grp)), frag)
-                vec = frag.load()
-                for j in range_constexpr(LOAD_VEC):
-                    hist[base_bin + fx.Int32(j)] = vec[j]
+                    if const_expr(zero_on_read):
+                        put(s_hist, hist_i32, c_zero)
+            # A thread still walking its bins must not see them overwritten by what
+            # follows, which on the certified path brings no barrier of its own.
             gpu.barrier()
 
         def over_chunk(col_base, body):
@@ -1099,7 +1736,7 @@ def create_topk_per_row_decode_adaptive_kernel(
             Only the ties feed the next histogram.
 
             The emit reads this buffer back in column order, so the append must
-            preserve it. That is why each thread takes `COMPACT_FILL_VECS`
+            preserve it. That is why each thread takes `fill_vecs`
             *contiguous* vec-loads rather than a strided share -- one scan over
             per-thread totals orders candidates by thread, and only a contiguous
             share makes thread order the same thing as column order.
@@ -1107,7 +1744,7 @@ def create_topk_per_row_decode_adaptive_kernel(
             biased_current = current_bits ^ c_sign_bit
             keeps = []
             n_keep = c_zero
-            for v in range_constexpr(COMPACT_FILL_VECS):
+            for v in range_constexpr(fill_vecs):
                 vec = vecs[v]
                 for j in range_constexpr(LOAD_VEC):
                     col_i32 = col_base + fx.Int32(v * LOAD_VEC + j)
@@ -1188,11 +1825,13 @@ def create_topk_per_row_decode_adaptive_kernel(
         # 1024 or 2048 against 1024 threads, so this divides exactly.
         bins_per_thread = num_buckets // block_threads
 
-        def save_own_histogram(own):
+        def save_own_histogram(own, zero=False):
             """Copy this workgroup's histogram before the row-wide merge."""
             for i in range_constexpr(bins_per_thread):
                 bin_i32 = tid + fx.Int32(i * block_threads)
                 own[bin_i32] = s_hist[bin_i32]
+                if const_expr(zero):
+                    s_hist[bin_i32] = c_zero
 
         def accumulate_run_counts(run, pass_id: int, chosen_bucket):
             """Fold s_own_hist lower bins into this run's selected/tied totals."""
@@ -1347,7 +1986,10 @@ def create_topk_per_row_decode_adaptive_kernel(
                         + (fx.Int32(step_b) * c_block_i32 + tid) * c_vec
                     )
                     cols, n_selected, n_tied = compact_ordered_classify(
-                        entry_base, count_hi, kth_bits
+                        entry_base,
+                        count_hi,
+                        kth_bits,
+                        key_mask if buffer_early_stop else None,
                     )
                     ordered_place(
                         geo.run,
@@ -1471,17 +2113,20 @@ def create_topk_per_row_decode_adaptive_kernel(
                 leading_barrier=True,
                 with_total=True,
             )
-            if tid == c_zero:
-                run[SMEM_RUN_TILE_SELECTED] = fx.atomic_add(
-                    counter_ptr(COUNTER_OUT_FRONT),
+            # Lane t reserves group OUT_FRONT + t into slot TILE_SELECTED + t.
+            assert COUNTER_OUT_BACK == COUNTER_OUT_FRONT + 1
+            assert SMEM_RUN_TILE_TIED == SMEM_RUN_TILE_SELECTED + 1
+            if tid < fx.Int32(2):
+                amount = (tid == c_zero).select(
                     packed_total.shrui(fx.Int32(16)),
-                    syncscope=_AGENT,
-                )
-                run[SMEM_RUN_TILE_TIED] = fx.atomic_add(
-                    counter_ptr(COUNTER_OUT_BACK),
                     packed_total & fx.Int32(0xFFFF),
+                )
+                prev = fx.atomic_add(
+                    counter_ptr(COUNTER_OUT_FRONT) + tid * fx.Int32(COUNTER_STRIDE),
+                    amount,
                     syncscope=_AGENT,
                 )
+                put(run, fx.Int32(SMEM_RUN_TILE_SELECTED) + tid, prev)
             gpu.barrier()
             my_selected = run[SMEM_RUN_TILE_SELECTED] + packed_excl.shrui(fx.Int32(16))
             my_tied = run[SMEM_RUN_TILE_TIED] + (packed_excl & fx.Int32(0xFFFF))
@@ -1550,7 +2195,21 @@ def create_topk_per_row_decode_adaptive_kernel(
         # buffer. Parts own ascending column runs, so slice order is column order and
         # the emit needs no cross-part compaction step -- each part reads back exactly
         # the slice it wrote.
-        part_slice_cap = div_parts(fx.Int32(compact_cap)) if compact else c_zero
+        if const_expr(fused_fill):
+            part_slice_cap = fx.Int32(compact_cap)
+            # Past this share of the row per k, the fused fill's extra writes cost less
+            # than the row read they save. Row-uniform, so a row's parts agree.
+            if const_expr(fuse_alone):
+                fused_row = vblks_per_run >= single_part_active.select(
+                    fx.Int32(fuse_alone_vblks), fx.Int32(fuse_min_vblks)
+                )
+            else:
+                fused_row = vblks_per_run >= fx.Int32(fuse_min_vblks)
+        else:
+            part_slice_cap = c_zero
+        if const_expr(short_rows_read_row):
+            # A short row that fuses keeps its buffer, so its passes and emit read that.
+            row_reads_row = (row_len < compact_min) & (~fused_row)
 
         class PartGeometry:
             """Where one part's work lies. A workgroup that owns more than one part
@@ -1582,8 +2241,11 @@ def create_topk_per_row_decode_adaptive_kernel(
 
         point_at(part)
 
-        def compact_ordered_classify(entry_base, count_hi, kth_bits):
-            """Classify LOAD_VEC consecutive candidates against the settled kth key."""
+        def compact_ordered_classify(entry_base, count_hi, kth_bits, key_mask=None):
+            """Classify LOAD_VEC consecutive candidates against the settled kth key.
+
+            A `key_mask` compares key prefixes, as in `ordered_classify`.
+            """
             biased_kth = kth_bits ^ c_sign_bit
             cols = []
             n_selected = c_zero
@@ -1596,6 +2258,8 @@ def create_topk_per_row_decode_adaptive_kernel(
                 safe = in_buf.select(entry, geo.part_slice_base)
                 col_i32 = candidates[safe, COMPACT_COL]
                 key = candidates[safe, COMPACT_KEY]
+                if const_expr(key_mask is not None):
+                    key = key & key_mask
                 selected = in_buf.select(
                     ((key ^ c_sign_bit) < biased_kth).select(c_one, c_zero), c_zero
                 )
@@ -1614,21 +2278,138 @@ def create_topk_per_row_decode_adaptive_kernel(
             """
             # A shift, not `//`: a signed quotient leaves the loop compare as a signed
             # i64 one, which only VALU has.
-            tile_log2 = int.bit_length(block_threads * COMPACT_FILL_VECS) - 1
+            tile_log2 = int.bit_length(block_threads * fill_vecs) - 1
             tile_mask = fx.Int32((1 << tile_log2) - 1)
             return fx.Index((vblks_per_run + tile_mask).shrui(fx.Int32(tile_log2)))
 
-        def compact_fill(run, start_bit: int, previous_start_bit: int, current_bits):
-            """Scan the row once more, this time also writing the candidates out."""
+        def mark_compact_spilled(run):
             if tid == c_zero:
                 run[SMEM_RUN_COMPACT_COUNT] = c_zero
-                run[SMEM_RUN_COMPACT_SPILLED] = c_zero
+                run[SMEM_RUN_COMPACT_SPILLED] = c_one
+
+        def append_kept(keeps, n_keep):
+            """Append the kept (col, key, keep) triples after this part's earlier tiles."""
+            carried = geo.run[SMEM_RUN_COMPACT_COUNT]
+
+            def publish_next_carry(run, tile_total):
+                total = carried + tile_total
+                run[SMEM_RUN_COMPACT_COUNT] = total
+                if total > part_slice_cap:
+                    run[SMEM_RUN_COMPACT_SPILLED] = c_one
+
+            my_excl = block_exclusive_scan_i32(
+                s_scan, n_keep, wave0_last=(publish_next_carry, geo.run)
+            )
+
+            def store_candidate(cands, entry, col_i32, key):
+                cands[entry, COMPACT_COL] = col_i32
+                cands[entry, COMPACT_KEY] = key
+
+            slot = geo.part_slice_base + carried + my_excl
+            for col_i32, key, keep in keeps:
+                if (keep == c_one) & (slot < geo.part_slice_end):
+                    store_candidate(candidates, slot, col_i32, key)
+                slot = slot + keep
+
+        def fused_fill_tile(step, col_base, vecs):
+            """Histogram one pass-0 tile, then keep what ranks at or above the running k-th bucket.
+
+            The k-th largest of the elements seen so far never ranks above the row's,
+            so every element at or above the bucket pass 0 settles is kept.
+            """
+            start_bit = 32 - BITS_PER_PASS
+            elems = []
+            for v in range_constexpr(fill_vecs):
+                for j in range_constexpr(LOAD_VEC):
+                    col_i32 = col_base + fx.Int32(v * LOAD_VEC + j)
+                    in_run = col_i32 < geo.run_col_hi
+                    key = radix_twiddle_key(vecs[v][j])
+                    bucket = bucket_for_key(key, start_bit)
+                    if in_run:
+                        fx.atomic_add(hist_ptr + bucket, c_one, syncscope=_WORKGROUP)
+                    elems.append((col_i32, key, bucket, in_run))
+            # A skipped update keeps an older bound, which is looser but still safe.
+            if const_expr(FUSED_BOUND_EVERY == 1):
+                update = True
+            elif const_expr(FUSED_BOUND_EVERY == 0):
+                update = (step & (step + c_one)) == c_zero
+            else:
+                update = (step & fx.Int32(FUSED_BOUND_EVERY - 1)) == c_zero
+            if update:
+                gpu.barrier()
+                choose_bucket_prefix(s_hist, s_meta, c_top_k)
+            bound = s_meta[SMEM_META_THRESHOLD]
+            keeps = []
+            n_keep = c_zero
+            for col_i32, key, bucket, in_run in elems:
+                keep = in_run.select((bucket <= bound).select(c_one, c_zero), c_zero)
+                keeps.append((col_i32, key, keep))
+                n_keep = n_keep + keep
+            append_kept(keeps, n_keep)
+
+        def reset_fill(run, meta):
+            run[SMEM_RUN_COMPACT_COUNT] = c_zero
+            run[SMEM_RUN_COMPACT_SPILLED] = c_zero
+            # Keeps everything until the part has seen k elements.
+            meta[SMEM_META_THRESHOLD] = fx.Int32(num_buckets - 1)
+
+        def fused_fill_pass0():
+            if tid == c_zero:
+                reset_fill(geo.run, s_meta)
+            gpu.barrier()
+            c_fill_span = fx.Int32(fill_vecs) * c_vec
+
+            def tile_base(step):
+                return (
+                    geo.run_first_vblk * c_vec
+                    + (step * c_block_i32 + tid) * c_fill_span
+                )
+
+            def load_tile(col_base):
+                return [
+                    load_row_vec(col_base + fx.Int32(v * LOAD_VEC))
+                    for v in range_constexpr(fill_vecs)
+                ]
+
+            # The next step's loads go out before this step's barriers. The last
+            # step re-loads its own tile, a cache hit rather than a read past the run.
+            steps = fx.Int32(compact_steps_idx())
+            for step_b, fill_state in range(
+                fx.Index(0),
+                compact_steps_idx(),
+                fx.Index(1),
+                init=load_tile(tile_base(c_zero)),
+            ):
+                step = fx.Int32(step_b)
+                vecs = [Vec(fill_state[v]) for v in range_constexpr(fill_vecs)]
+                after = (step + c_one < steps).select(step + c_one, step)
+                next_vecs = load_tile(tile_base(after))
+                fused_fill_tile(step, tile_base(step), vecs)
+                yield next_vecs
             gpu.barrier()
 
-            steps_idx = compact_steps_idx()
-            c_fill_span = fx.Int32(COMPACT_FILL_VECS) * c_vec
+        def restart_fill(run, spilled):
+            run[SMEM_RUN_COMPACT_COUNT] = spilled.select(
+                c_zero, run[SMEM_RUN_COMPACT_COUNT]
+            )
+            run[SMEM_RUN_COMPACT_SPILLED] = c_zero
+
+        def fused_pass1(start_bit: int, previous_start_bit: int, current_bits):
+            """Pass 1 from the buffer pass 0 filled, or from the row if that overflowed.
+
+            Both loops are emitted and the unused one takes zero trips, so every
+            thread reaches the refill's scan barriers the same number of times.
+            """
+            spilled = geo.run[SMEM_RUN_COMPACT_SPILLED] == c_one
+            count = geo.run[SMEM_RUN_COMPACT_COUNT]
+            gpu.barrier()
+            if tid == c_zero:
+                restart_fill(geo.run, spilled)
+            gpu.barrier()
+            c_fill_span = fx.Int32(fill_vecs) * c_vec
+            refill_steps = spilled.select(fx.Int32(compact_steps_idx()), c_zero)
             for step_b, fill_state in range(
-                fx.Index(0), steps_idx, fx.Index(1), init=[c_zero]
+                fx.Index(0), fx.Index(refill_steps), fx.Index(1), init=[c_zero]
             ):
                 col_base = (
                     geo.run_first_vblk * c_vec
@@ -1636,23 +2417,58 @@ def create_topk_per_row_decode_adaptive_kernel(
                 )
                 vecs = [
                     load_row_vec(col_base + fx.Int32(v * LOAD_VEC))
-                    for v in range_constexpr(COMPACT_FILL_VECS)
+                    for v in range_constexpr(fill_vecs)
                 ]
                 compact_scan_append_tile(
-                    col_base,
-                    vecs,
-                    start_bit,
-                    previous_start_bit,
-                    current_bits,
+                    col_base, vecs, start_bit, previous_start_bit, current_bits
                 )
                 yield [fill_state[0]]
-
+            rescan_entries(
+                spilled.select(c_zero, count),
+                start_bit,
+                previous_start_bit,
+                current_bits,
+            )
             gpu.barrier()
 
-        def mark_compact_spilled(run):
-            if tid == c_zero:
-                run[SMEM_RUN_COMPACT_COUNT] = c_zero
-                run[SMEM_RUN_COMPACT_SPILLED] = c_one
+        def rescan_entries(
+            count, start_bit: int, previous_start_bit: int, current_bits
+        ):
+            """Histogram the first `count` candidates of this part's slice that match the prefix.
+
+            Each thread takes `RESCAN_VEC` entries a block apart per step, so the loads
+            overlap and each stays coalesced.
+            """
+            c_span = fx.Int32(RESCAN_VEC)
+            c_step = c_block_i32 * c_span
+            count_hi = geo.part_slice_base + count
+            steps = (count + c_step - c_one) // c_step
+            for step_b, rescan_state in range(
+                fx.Index(0), fx.Index(steps), fx.Index(1), init=[c_zero]
+            ):
+                entry_base = geo.part_slice_base + fx.Int32(step_b) * c_step + tid
+                keys = []
+                for j in range_constexpr(RESCAN_VEC):
+                    entry = entry_base + fx.Int32(j * block_threads)
+                    in_buf = entry < count_hi
+                    keys.append(
+                        (
+                            in_buf,
+                            candidates[
+                                in_buf.select(entry, geo.part_slice_base), COMPACT_KEY
+                            ],
+                        )
+                    )
+                for in_buf, key in keys:
+                    if in_buf & (
+                        prefix_for_key(key, previous_start_bit) == current_bits
+                    ):
+                        fx.atomic_add(
+                            hist_ptr + bucket_for_key(key, start_bit),
+                            c_one,
+                            syncscope=_WORKGROUP,
+                        )
+                yield [rescan_state[0]]
 
         def compact_rescan(
             pass_id: int, start_bit: int, previous_start_bit: int, current_bits
@@ -1665,20 +2481,7 @@ def create_topk_per_row_decode_adaptive_kernel(
             """
             spilled = geo.run[SMEM_RUN_COMPACT_SPILLED] == c_one
             count = spilled.select(c_zero, geo.run[SMEM_RUN_COMPACT_COUNT])
-            for entry, rescan_state in range(
-                fx.Index(geo.part_slice_base + tid),
-                fx.Index(geo.part_slice_base + count),
-                c_block_idx,
-                init=[c_zero],
-            ):
-                key = candidates[fx.Int32(entry), COMPACT_KEY]
-                if prefix_for_key(key, previous_start_bit) == current_bits:
-                    fx.atomic_add(
-                        hist_ptr + bucket_for_key(key, start_bit),
-                        c_one,
-                        syncscope=_WORKGROUP,
-                    )
-                yield [rescan_state[0]]
+            rescan_entries(count, start_bit, previous_start_bit, current_bits)
 
             row_stop = spilled.select(
                 fx.Int32(geo.run_end_idx), fx.Int32(geo.run_first_idx)
@@ -1695,12 +2498,13 @@ def create_topk_per_row_decode_adaptive_kernel(
                 yield [fallback_state[0]]
             gpu.barrier()
 
-        def compact_write_entries(p, local_k, kth_bits):
+        def compact_write_entries(p, local_k, kth_bits, key_mask=None):
             """Unordered last-pass emit over this part's candidate slice.
 
             The buffer holds everything ranking at or above pass 0's digit, which is
             why this never looks at the row again. Parts partition the row and both
             output counters are global, so no part needs to know what another wrote.
+            A `key_mask` emits the early stop's whole boundary bucket, as in `ordered_classify`.
 
             A part that overflowed its slice walks its run instead. Both loops are
             always emitted with the unused one given zero trips, and both step by
@@ -1722,7 +2526,7 @@ def create_topk_per_row_decode_adaptive_kernel(
                     geo.part_slice_base + (fx.Int32(step_b) * c_block_i32 + tid) * c_vec
                 )
                 cols, n_selected, n_tied = compact_ordered_classify(
-                    entry_base, count_hi, kth_bits
+                    entry_base, count_hi, kth_bits, key_mask
                 )
                 unordered_place(geo.run, cols, n_selected, n_tied, local_k)
                 yield [write_state[0]]
@@ -1738,7 +2542,7 @@ def create_topk_per_row_decode_adaptive_kernel(
                     geo.run_first_vblk + fx.Int32(step_b) * c_block_i32 + tid
                 ) * c_vec
                 cols, n_selected, n_tied = ordered_classify(
-                    col_base, load_row_vec(col_base), geo.run_col_hi, kth_bits
+                    col_base, load_row_vec(col_base), geo.run_col_hi, kth_bits, key_mask
                 )
                 unordered_place(geo.run, cols, n_selected, n_tied, local_k)
                 yield [fallback_state[0]]
@@ -1814,7 +2618,9 @@ def create_topk_per_row_decode_adaptive_kernel(
             scanned=False,
         ):
             if const_expr(not scanned):
-                clear_local_histogram(s_hist)
+                # Past pass 0, the previous pass's readers left the bins zero.
+                if const_expr(not (zero_on_read and pass_id > 0)):
+                    clear_local_histogram(s_hist)
                 pass_scan(part, pass_id, current_bits)
             return finish_pass(
                 pass_id, current_k, current_bits, barrier_token, current_len
@@ -1826,20 +2632,23 @@ def create_topk_per_row_decode_adaptive_kernel(
             start_bit = max(32 - (pass_id + 1) * BITS_PER_PASS, 0)
             previous_start_bit = max(32 - pass_id * BITS_PER_PASS, 0)
 
-            if const_expr(compact and pass_id == compact_fill_pass):
+            if const_expr(fused_fill and pass_id < compact_fill_pass):
+                # A row that does not fuse reads as one whose fill overflowed, so pass 1
+                # refills it from the row as the unfused build does.
+                if fused_row:
+                    fused_fill_pass0()
+                else:
+                    mark_compact_spilled(geo.run)
+                    row_scan(pass_id, start_bit, previous_start_bit, current_bits)
+            elif const_expr(fused_fill and pass_id == compact_fill_pass):
                 if const_expr(short_rows_read_row):
-                    # A short row keeps no buffer, as the host decides for a launch
-                    # whose rows are all short: it marks itself spilled, which sends
-                    # the rescans and the emit back to the row.
-                    if row_len < compact_min:
-                        mark_compact_spilled(geo.run)
+                    # Marked spilled in pass 0, so the rescans and the emit read the row.
+                    if row_reads_row:
                         row_scan(pass_id, start_bit, previous_start_bit, current_bits)
                     else:
-                        compact_fill(
-                            geo.run, start_bit, previous_start_bit, current_bits
-                        )
+                        fused_pass1(start_bit, previous_start_bit, current_bits)
                 else:
-                    compact_fill(geo.run, start_bit, previous_start_bit, current_bits)
+                    fused_pass1(start_bit, previous_start_bit, current_bits)
             elif const_expr(compact and pass_id > compact_fill_pass):
                 compact_rescan(pass_id, start_bit, previous_start_bit, current_bits)
             else:
@@ -1853,12 +2662,15 @@ def create_topk_per_row_decode_adaptive_kernel(
             point_at(p)
             start_bit = max(32 - (pass_id + 1) * BITS_PER_PASS, 0)
             previous_start_bit = max(32 - pass_id * BITS_PER_PASS, 0)
-            clear_local_histogram(s_hist)
+            # The merge, or the recount before, left the bins zero; the barriers
+            # in `accumulate_run_counts` order those zeros before this scan.
+            if const_expr(not zero_on_read):
+                clear_local_histogram(s_hist)
             if const_expr(compact and pass_id > compact_fill_pass):
                 compact_rescan(pass_id, start_bit, previous_start_bit, current_bits)
             else:
                 row_scan(pass_id, start_bit, previous_start_bit, current_bits)
-            save_own_histogram(s_own_hist)
+            save_own_histogram(s_own_hist, zero=zero_on_read)
             accumulate_run_counts(geo.run, pass_id, chosen_bucket)
 
         def row_scan(
@@ -1885,6 +2697,26 @@ def create_topk_per_row_decode_adaptive_kernel(
                 scan_stop_idx = fx.Index(
                     interleave.select(vec_blocks_i32, geo.run_end_vblk)
                 )
+            staged_walk(
+                scan_start_idx,
+                scan_stop_idx,
+                scan_step_idx,
+                pass_id,
+                start_bit,
+                previous_start_bit,
+                current_bits,
+            )
+            gpu.barrier()
+
+        def staged_walk(
+            scan_start_idx,
+            scan_stop_idx,
+            scan_step_idx,
+            pass_id: int,
+            start_bit: int,
+            previous_start_bit: int,
+            current_bits,
+        ):
             # Two loads in flight per step; the loop below takes the odd one out.
             unroll_limit_idx = scan_stop_idx - scan_step_idx()
             staged_stride_idx = scan_step_idx(2)
@@ -1913,7 +2745,6 @@ def create_topk_per_row_decode_adaptive_kernel(
                     vblk, pass_id, start_bit, previous_start_bit, current_bits
                 )
                 pass_results = yield [pass_state[0]]
-            gpu.barrier()
 
         def finish_pass(
             pass_id: int, current_k, current_bits, barrier_token: int, current_len
@@ -1928,15 +2759,25 @@ def create_topk_per_row_decode_adaptive_kernel(
 
             merged_locally = single_part_active
             certified = certified_pass(pass_id)
+            # A method call's base enters each enclosing `if` as region state, and a
+            # closure arrives there as None: `.select` must run on a local.
+            reads_row = row_reads_row if const_expr(rt_cert) else None
 
             if merged_locally:
-                choose_bucket_prefix(s_hist, s_meta, current_k)
+                choose_bucket_prefix(s_hist, s_meta, current_k, zero=zero_on_read)
             if ~merged_locally:
                 if const_expr(ordered):
                     save_own_histogram(s_own_hist)
                 # Pass 0 is the only one entered owning just the part it started on.
                 if const_expr(pass_id > 0):
-                    for_each_other(lambda p: pass_scan(p, pass_id, current_bits))
+
+                    def scan_other(p):
+                        # The copy into s_own_hist above reads bins this scan adds to.
+                        if const_expr(ordered):
+                            gpu.barrier()
+                        pass_scan(p, pass_id, current_bits)
+
+                    for_each_other(scan_other)
                 flush_local_histogram(pass_id)
                 # A certified pass proves the merge finished instead of waiting to
                 # be told, so it takes neither the barrier nor the read-back after
@@ -1948,10 +2789,14 @@ def create_topk_per_row_decode_adaptive_kernel(
                         current_len,
                         take=pass_id == 0,
                     )
-                if const_expr(not certified):
+                if const_expr(not certified and rt_cert):
+                    # A row whose parts all read the row histograms exactly the count
+                    # the last pass settled, so its total certifies the merge.
+                    row_barrier(barrier_token, skip=row_reads_row)
+                    merge_or_certify(pass_id, current_k, current_len, row_reads_row)
+                if const_expr(not certified and not rt_cert):
                     row_barrier(barrier_token, take=pass_id == 0)
-                    load_global_histogram(s_hist, pass_id)
-                    choose_bucket_prefix(s_hist, s_meta, current_k)
+                    choose_from_global(pass_id, current_k)
 
             chosen_bucket = s_meta[SMEM_META_THRESHOLD]
             next_k = s_meta[SMEM_META_K]
@@ -1966,6 +2811,14 @@ def create_topk_per_row_decode_adaptive_kernel(
             if const_expr(pass_id == num_passes - 1):
                 if const_expr(ordered_early_stop):
                     pass  # the driver emits once for both of its exits
+                elif const_expr(ordered and rt_cert):
+                    ordered_emit(
+                        next_k,
+                        next_bits,
+                        barrier_token=reads_row.select(
+                            fx.Int32(read_emit_token), fx.Int32(emit_barrier_token)
+                        ),
+                    )
                 elif const_expr(ordered):
                     ordered_emit(next_k, next_bits)
                 elif const_expr(compact and pass_id > compact_fill_pass):
@@ -1977,7 +2830,8 @@ def create_topk_per_row_decode_adaptive_kernel(
             return next_k, next_len, next_bits
 
         def one_workgroup_short_tier():
-            # Part 0 selects the whole row alone and emits unordered. Its keys ascend
+            # Part 0 selects the whole row alone and emits unordered, or in column order
+            # under `ordered_short`. Its keys ascend
             # (`ordered_key`), the reverse of `radix_twiddle_key`, so the two never mix.
             c_shift = fx.Int32(32 - 11)
             c_mid_shift = fx.Int32(10)
@@ -2023,9 +2877,7 @@ def create_topk_per_row_decode_adaptive_kernel(
                 two_tid = tid * fx.Int32(2)
                 c0 = hist[two_tid]
                 c1 = hist[two_tid + c_one]
-                excl0, total = block_exclusive_scan_i32(
-                    s_scan, c0 + c1, with_total=True
-                )
+                excl0, total = block_scan_one_barrier(s_scan, c0 + c1)
                 kprime = total - target_k
                 incl0 = excl0 + c0
                 incl1 = incl0 + c1
@@ -2046,6 +2898,8 @@ def create_topk_per_row_decode_adaptive_kernel(
                 if tid == c_zero:
                     for meta_slot in range_constexpr(8):
                         meta[fx.Int32(meta_slot)] = c_zero
+                    if const_expr(short_cand):
+                        meta[fx.Int32(SMEM_META_SHORT_CAND_COUNT)] = c_zero
                 gpu.barrier()
 
             clear_meta(s_meta)
@@ -2062,15 +2916,236 @@ def create_topk_per_row_decode_adaptive_kernel(
 
                 over_chunk(col_base, body)
 
-            def hist_pass2_chunk(col_base, vec, first_threshold):
-                def body(j, col_i32):
-                    val = vec[j]
-                    if ordered_bucket(val) == first_threshold:
-                        fx.atomic_add(
-                            hist_ptr + radix_bucket(val, c_mid_shift, c_bin_mask),
-                            c_one,
-                            syncscope=_WORKGROUP,
+            def store_cand(slot, key, col_i32):
+                s_cand_key[slot] = key
+                s_cand_col[slot] = col_i32
+
+            def append_cand(key, col_i32):
+                slot = fx.atomic_add(
+                    meta_ptr + SMEM_META_SHORT_CAND_COUNT, c_one, syncscope=_WORKGROUP
+                )
+                if slot < c_cand_cap:
+                    store_cand(slot, key, col_i32)
+
+            def take_cand(key, col_i32):
+                fx.atomic_add(
+                    hist_ptr + (key.shrui(c_mid_shift) & c_bin_mask),
+                    c_one,
+                    syncscope=_WORKGROUP,
+                )
+                append_cand(key, col_i32)
+
+            def take_front(col_i32):
+                pos = fx.atomic_add(
+                    meta_ptr + SMEM_META_SHORT_FRONT_COUNT, c_one, syncscope=_WORKGROUP
+                )
+                store_index(row_indices, pos, col_i32)
+
+            def reset_cands(meta):
+                meta[fx.Int32(SMEM_META_SHORT_CAND_COUNT)] = c_zero
+
+            def compact_cands(due, held, new_bound):
+                """Keep the stored candidates at or above `new_bound`, in place.
+
+                A survivor of the block at `base` lands below the survivors counted so
+                far, so never in a block not yet read. Not `due`, the loop takes zero
+                trips, so its barriers sit under no data-dependent branch.
+                """
+                gpu.barrier()
+                if (tid == c_zero) & due:
+                    reset_cands(s_meta)
+                gpu.barrier()
+                for base in range(c_zero, due.select(held, c_zero), c_block_i32):
+                    entry = base + tid
+                    key = s_cand_key[entry]
+                    col_i32 = s_cand_col[entry]
+                    gpu.barrier()
+                    if (entry < held) & (key.shrui(c_shift) >= new_bound):
+                        append_cand(key, col_i32)
+                gpu.barrier()
+
+            def short_fused_pass1(fuses):
+                """Pass 1 over the row, keeping what ranks at or above the running k-th bucket.
+
+                The k-th largest of the elements seen so far never ranks above the
+                row's, so the candidates hold every key at or above the bucket pass 1
+                settles. The second-pass slots carry the running bound until pass 2.
+                A row that does not fuse takes zero trips. Under `short_defer` the
+                first steps only count, and are read again against the last bound.
+                """
+                span_log2 = int.bit_length(block_threads * fused_vecs) - 1
+                steps = fuses.select(
+                    (vec_blocks_i32 + fx.Int32((1 << span_log2) - 1)).shrui(
+                        fx.Int32(span_log2)
+                    ),
+                    c_zero,
+                )
+                if const_expr(short_defer < -1):
+                    # Half the row's steps, and all of them past -short_defer columns.
+                    defer_steps = (row_len > fx.Int32(-short_defer)).select(
+                        steps, steps.shrui(c_one)
+                    )
+                elif const_expr(short_defer < 0):
+                    # A quarter of the steps, at least 2, at most half and the defer cap.
+                    half_steps = steps.shrui(c_one)
+                    quarter = (steps + fx.Int32(3)).shrui(fx.Int32(2))
+                    quarter = (quarter < fx.Int32(2)).select(fx.Int32(2), quarter)
+                    defer_steps = (quarter < half_steps).select(quarter, half_steps)
+                    c_defer_cap = fx.Int32(SHORT_DEFER_CAP)
+                    defer_steps = (defer_steps > c_defer_cap).select(
+                        c_defer_cap, defer_steps
+                    )
+                elif const_expr(short_defer):
+                    # Clamped, so a row that does not fuse re-reads nothing.
+                    c_defer = fx.Int32(short_defer)
+                    defer_steps = (c_defer < steps).select(c_defer, steps)
+                fill_from = c_zero
+                if const_expr(short_defer):
+                    fill_from = defer_steps
+
+                def step_bases(step):
+                    return [
+                        (
+                            (step * fx.Int32(fused_vecs) + fx.Int32(v)) * c_block_i32
+                            + tid
                         )
+                        * c_vec
+                        for v in range_constexpr(fused_vecs)
+                    ]
+
+                def fused_step(step, bases, vecs):
+                    elems = []
+                    for col_base, vec in zip(bases, vecs):
+                        for j in range_constexpr(LOAD_VEC):
+                            col_i32 = col_base + fx.Int32(j)
+                            valid = col_i32 < row_len
+                            key = ordered_key(vec[j])
+                            bucket = key.shrui(c_shift)
+                            if valid:
+                                fx.atomic_add(
+                                    hist_ptr + bucket, c_one, syncscope=_WORKGROUP
+                                )
+                            elems.append((col_i32, key, bucket, valid))
+                    # A skipped update keeps an older bound, looser but still safe.
+                    update = (step & (step + c_one)) == c_zero
+                    if const_expr(short_defer < 0):
+                        # The first appending step and the deferred re-read each start
+                        # from a bound over everything counted before them.
+                        update = (
+                            update
+                            | (step + c_one == defer_steps)
+                            | (step + c_one == steps)
+                        )
+                    if const_expr(short_update):
+                        every = fx.Int32(short_update - 1)
+                        update = update | (
+                            (step >= fill_from)
+                            & (((step - fill_from) & every) == every)
+                        )
+                    if update:
+                        gpu.barrier()
+                        choose_threshold(
+                            s_hist,
+                            s_meta,
+                            c_top_k,
+                            SMEM_META_SHORT_SECOND_ABOVE,
+                            SMEM_META_SHORT_SECOND_THRESHOLD,
+                        )
+                        if const_expr(short_compact):
+                            held = s_meta[SMEM_META_SHORT_CAND_COUNT]
+                            # Past the cap some were dropped, and the row re-reads anyway.
+                            due = (held > fx.Int32(short_compact)) & (
+                                held <= c_cand_cap
+                            )
+                            compact_cands(
+                                due, held, s_meta[SMEM_META_SHORT_SECOND_THRESHOLD]
+                            )
+                    bound = s_meta[SMEM_META_SHORT_SECOND_THRESHOLD]
+                    for col_i32, key, bucket, valid in elems:
+                        keep = valid & (bucket >= bound)
+                        if const_expr(short_defer):
+                            keep = keep & (step >= fill_from)
+                        if keep:
+                            append_cand(key, col_i32)
+
+                # Under `short_prefetch` a step's loads go out a step early. A row that
+                # does not fuse still loads step 0, which its re-read then hits in cache.
+                fill_init = (
+                    [load_row_vec(b) for b in step_bases(c_zero)]
+                    if const_expr(short_prefetch)
+                    else [c_zero]
+                )
+                for step_b, fill_state in range(
+                    fx.Index(0), fx.Index(steps), fx.Index(1), init=fill_init
+                ):
+                    step = fx.Int32(step_b)
+                    bases = step_bases(step)
+                    if const_expr(short_prefetch):
+                        vecs = [Vec(fill_state[v]) for v in range_constexpr(fused_vecs)]
+                        after = (step + c_one < steps).select(step + c_one, step)
+                        next_vecs = [load_row_vec(b) for b in step_bases(after)]
+                    else:
+                        vecs = [load_row_vec(b) for b in bases]
+                    fused_step(step, bases, vecs)
+                    yield next_vecs if const_expr(short_prefetch) else [fill_state[0]]
+                if const_expr(short_defer):
+                    # The last update ended on a barrier and nothing wrote the bound since.
+                    bound = s_meta[SMEM_META_SHORT_SECOND_THRESHOLD]
+                    deferred = defer_steps * fx.Int32(fused_vecs) * c_block_i32
+                    deferred = (deferred < vec_blocks_i32).select(
+                        deferred, vec_blocks_i32
+                    )
+                    for vblk in range(tid, deferred, c_block_i32):
+                        col_base = vblk * c_vec
+                        vec = load_row_vec(col_base)
+                        for j in range_constexpr(LOAD_VEC):
+                            col_i32 = col_base + fx.Int32(j)
+                            key = ordered_key(vec[j])
+                            if (col_i32 < row_len) & (key.shrui(c_shift) >= bound):
+                                append_cand(key, col_i32)
+
+            def cand_pass(count, body):
+                for entry in range(tid, count, c_block_i32):
+                    body(s_cand_key[entry], s_cand_col[entry])
+
+            def hist_pass2_cand(key, col_i32, first_threshold):
+                if key.shrui(c_shift) == first_threshold:
+                    fx.atomic_add(
+                        hist_ptr + (key.shrui(c_mid_shift) & c_bin_mask),
+                        c_one,
+                        syncscope=_WORKGROUP,
+                    )
+
+            def hist_pass3_cand(key, col_i32, high_mid_prefix):
+                if key.shrui(c_mid_shift) == high_mid_prefix:
+                    fx.atomic_add(
+                        hist_ptr + (key & c_low_mask), c_one, syncscope=_WORKGROUP
+                    )
+
+            def hist_pass2_chunk(col_base, vec, first_threshold):
+                if const_expr(short_cand):
+                    # Everything above the first boundary bucket is top k already, so
+                    # it is written out here unless the emit orders it; the bucket
+                    # itself goes to LDS.
+                    def body(j, col_i32):
+                        key = ordered_key(vec[j])
+                        bucket = key.shrui(c_shift)
+                        if bucket == first_threshold:
+                            take_cand(key, col_i32)
+                        if const_expr(not ordered):
+                            if bucket > first_threshold:
+                                take_front(col_i32)
+
+                else:
+
+                    def body(j, col_i32):
+                        val = vec[j]
+                        if ordered_bucket(val) == first_threshold:
+                            fx.atomic_add(
+                                hist_ptr + radix_bucket(val, c_mid_shift, c_bin_mask),
+                                c_one,
+                                syncscope=_WORKGROUP,
+                            )
 
                 over_chunk(col_base, body)
 
@@ -2110,6 +3185,33 @@ def create_topk_per_row_decode_adaptive_kernel(
 
                 over_chunk(col_base, body)
 
+            def scatter_one(key, col_i32, kth_signed, num_needed, eligible):
+                strictly_above = (key > kth_signed) & eligible
+                at_boundary = key == kth_signed
+                if strictly_above:
+                    take_front(col_i32)
+                if at_boundary:
+                    back = fx.atomic_add(
+                        meta_ptr + SMEM_META_SHORT_BACK_COUNT,
+                        c_one,
+                        syncscope=_WORKGROUP,
+                    )
+                    if back < num_needed:
+                        out_pos = c_top_k - c_one - back
+                        store_index(row_indices, out_pos, col_i32)
+
+            def final_scatter_rest(col_base, vec, kth_signed, num_needed, rest):
+                # Once pass 2 has read the row, only the first boundary bucket is
+                # left to place: the keys above it went out during that pass.
+                def body(j, col_i32):
+                    key = ordered_key(vec[j])
+                    eligible = (~rest) | (key.shrui(c_shift) == first_threshold)
+                    scatter_one(
+                        key ^ c_sign_bit, col_i32, kth_signed, num_needed, eligible
+                    )
+
+                over_chunk(col_base, body)
+
             # Reread driver: stream the whole valid row from HBM once per pass.
             # This keeps the short tier's VGPR footprint low while sharing the
             # same per-chunk logic across radix passes and final scatter.
@@ -2118,9 +3220,272 @@ def create_topk_per_row_decode_adaptive_kernel(
                     col_base = vblk * c_vec
                     chunk_fn(col_base, load_row_vec(col_base))
 
+            def ordered_walk(kth_signed, num_needed, active):
+                """Write the picks in column order, ties keeping the smallest columns.
+
+                An inactive walk takes zero trips, so its barriers stay out of any branch.
+                """
+                run = fx.slice(s_runs, (c_zero, None))
+                if tid == c_zero:
+                    reset_tile_counts(run)
+                gpu.barrier()
+                c_block_log2 = fx.Int32(int.bit_length(block_threads) - 1)
+                steps = active.select(
+                    (vec_blocks_i32 + c_block_i32 - c_one).shrui(c_block_log2), c_zero
+                )
+                for step_b, walk_state in range(
+                    fx.Index(0), fx.Index(steps), fx.Index(1), init=[c_zero]
+                ):
+                    col_base = (fx.Int32(step_b) * c_block_i32 + tid) * c_vec
+                    vec = load_row_vec(col_base)
+                    cols = []
+                    n_selected = c_zero
+                    n_tied = c_zero
+                    for j in range_constexpr(LOAD_VEC):
+                        col_i32 = col_base + fx.Int32(j)
+                        key = signed_key(vec[j])
+                        in_row = col_i32 < row_len
+                        selected = (in_row & (key > kth_signed)).select(c_one, c_zero)
+                        tied = (in_row & (key == kth_signed)).select(c_one, c_zero)
+                        cols.append((col_i32, selected, tied))
+                        n_selected = n_selected + selected
+                        n_tied = n_tied + tied
+                    ordered_place(
+                        run, cols, n_selected, n_tied, c_zero, c_zero, num_needed
+                    )
+                    yield [walk_state[0]]
+
+            def bitmap_emit(kth_signed, num_needed, cands_whole, active, tie_len=None):
+                """Write the top k in column order through a bitmap over the dead histogram.
+
+                Without `bitmap_chunks` the top k must be unique. Inactive, it marks and
+                stores nothing but still reaches its barriers.
+                """
+                words_per_thread = num_buckets // block_threads
+                c_word_bits = fx.Int32(5)
+                c_word_mask = fx.Int32(31)
+
+                def place(chunk_len, base, offset):
+                    """Write the marked columns of one bitmap's worth of the row, in order."""
+                    # Each thread owns the smallest power-of-two column span that covers
+                    # the row across the block, so a short row keeps every thread busy.
+                    span_cols = (chunk_len + c_block_i32 - c_one).shrui(
+                        fx.Int32(int.bit_length(block_threads) - 1)
+                    )
+                    c_max_span_log2 = fx.Int32(5 + words_per_thread.bit_length() - 1)
+                    span_log2 = fx.Int32(32) - fx.Int32(fx.math.ctlz(span_cols - c_one))
+                    span_log2 = (span_log2 > c_max_span_log2).select(
+                        c_max_span_log2, span_log2
+                    )
+                    span = c_one << span_log2
+                    low_mask = (span >= fx.Int32(32)).select(
+                        fx.Int32(-1), (c_one << (span & c_word_mask)) - c_one
+                    )
+                    first_col = tid << span_log2
+                    cols = []
+                    count = c_zero
+                    for w in range_constexpr(words_per_thread):
+                        col_base = first_col + fx.Int32(32 * w)
+                        owned = active & (fx.Int32(32 * w) < span)
+                        raw = s_hist[col_base.shrui(c_word_bits)]
+                        bits = owned.select(
+                            raw.shrui(col_base & c_word_mask) & low_mask, c_zero
+                        )
+                        if const_expr(base is not None):
+                            col_base = base + col_base
+                        cols.append((col_base, bits))
+                        count = count + fx.Int32(fx.math.ctpop(bits))
+                    pos, total = block_exclusive_scan_i32(
+                        s_scan, count, with_total=True
+                    )
+                    if const_expr(offset is not None):
+                        pos = pos + offset
+                    for col_base, word in cols:
+                        while word != c_zero:
+                            store_index(
+                                row_indices,
+                                pos,
+                                col_base + fx.Int32(fx.math.cttz(word)),
+                            )
+                            pos = pos + c_one
+                            word = word & (word - c_one)
+                    return total
+
+                if const_expr(not bitmap_chunks):
+                    clear_hist(s_hist)
+
+                    def mark(key_signed, col_i32):
+                        picked = (key_signed > kth_signed) | (
+                            (key_signed == kth_signed) & (num_needed > c_zero)
+                        )
+                        if picked:
+                            fx.atomic_or(
+                                hist_ptr + col_i32.shrui(c_word_bits),
+                                c_one << (col_i32 & c_word_mask),
+                                syncscope=_WORKGROUP,
+                            )
+
+                    def mark_chunk(col_base, vec):
+                        over_chunk(
+                            col_base,
+                            lambda j, col_i32: mark(signed_key(vec[j]), col_i32),
+                        )
+
+                    if const_expr(short_fused):
+                        if active & cands_whole:
+                            cand_pass(
+                                s_meta[SMEM_META_SHORT_CAND_COUNT],
+                                lambda key, col: mark(key ^ c_sign_bit, col),
+                            )
+                        if active & ~cands_whole:
+                            reread_pass(mark_chunk)
+                    else:
+                        if active:
+                            reread_pass(mark_chunk)
+                    gpu.barrier()
+                    place(row_len, None, None)
+                    return
+
+                cand_total = s_meta[SMEM_META_SHORT_CAND_COUNT]
+                # Ties not all taken keep the smallest columns. Two digits of the
+                # reversed column (11 + 10 bits) over the candidates find the last one,
+                # the way `choose_threshold` finds the k-th key.
+                c_rev = fx.Int32(BITMAP_CHUNKS_MAX_COLS - 1)
+                c_rev_low = fx.Int32(10)
+                need_tie = (
+                    active
+                    & cands_whole
+                    & (num_needed > c_zero)
+                    & (tie_len != num_needed)
+                )
+
+                def tie_hist_high(key, col_i32):
+                    if (key ^ c_sign_bit) == kth_signed:
+                        fx.atomic_add(
+                            hist_ptr + (c_rev - col_i32).shrui(c_rev_low),
+                            c_one,
+                            syncscope=_WORKGROUP,
+                        )
+
+                def tie_hist_low(key, col_i32, tie_high):
+                    rev = c_rev - col_i32
+                    if ((key ^ c_sign_bit) == kth_signed) & (
+                        rev.shrui(c_rev_low) == tie_high
+                    ):
+                        fx.atomic_add(
+                            hist_ptr + (rev & fx.Int32(1023)),
+                            c_one,
+                            syncscope=_WORKGROUP,
+                        )
+
+                # Zero trips unless ties must be cut, so no barrier sits under a branch.
+                for _ in range(
+                    fx.Index(0), fx.Index(need_tie.select(c_one, c_zero)), fx.Index(1)
+                ):
+                    clear_hist(s_hist)
+                    cand_pass(cand_total, tie_hist_high)
+                    gpu.barrier()
+                    choose_threshold(
+                        s_hist,
+                        s_meta,
+                        num_needed,
+                        SMEM_META_SHORT_FIRST_ABOVE,
+                        SMEM_META_SHORT_FIRST_THRESHOLD,
+                    )
+                    tie_high = s_meta[SMEM_META_SHORT_FIRST_THRESHOLD]
+                    need_low = num_needed - s_meta[SMEM_META_SHORT_FIRST_ABOVE]
+                    clear_hist(s_hist)
+                    cand_pass(
+                        cand_total, lambda key, col: tie_hist_low(key, col, tie_high)
+                    )
+                    gpu.barrier()
+                    choose_threshold(
+                        s_hist,
+                        s_meta,
+                        need_low,
+                        SMEM_META_SHORT_SECOND_ABOVE,
+                        SMEM_META_SHORT_SECOND_THRESHOLD,
+                    )
+                tie_cut = c_rev - (
+                    (s_meta[SMEM_META_SHORT_FIRST_THRESHOLD] << c_rev_low)
+                    | s_meta[SMEM_META_SHORT_SECOND_THRESHOLD]
+                )
+                tie_col_max = need_tie.select(
+                    tie_cut,
+                    (num_needed > c_zero).select(fx.Int32(0x7FFFFFFF), fx.Int32(-1)),
+                )
+                c_chunk = fx.Int32(ORDERED_BITMAP_COLS)
+                c_chunk_log2 = fx.Int32(ORDERED_BITMAP_COLS.bit_length() - 1)
+                c_chunk_vecs = fx.Int32(ORDERED_BITMAP_COLS // LOAD_VEC)
+
+                def mark_in(key_signed, col_i32, base):
+                    rel = col_i32 - base
+                    picked = (
+                        (rel >= c_zero)
+                        & (rel < c_chunk)
+                        & (
+                            (key_signed > kth_signed)
+                            | ((key_signed == kth_signed) & (col_i32 <= tie_col_max))
+                        )
+                    )
+                    if picked:
+                        fx.atomic_or(
+                            hist_ptr + rel.shrui(c_word_bits),
+                            c_one << (rel & c_word_mask),
+                            syncscope=_WORKGROUP,
+                        )
+
+                def reread_in(base):
+                    """Mark from one chunk's columns of the row only."""
+                    vbase = base.shrui(fx.Int32(LOAD_VEC_LOG2))
+                    vend = vbase + c_chunk_vecs
+                    vend = (vend > vec_blocks_i32).select(vec_blocks_i32, vend)
+                    for vblk in range(vbase + tid, vend, c_block_i32):
+                        col_base = vblk * c_vec
+                        vec = load_row_vec(col_base)
+                        over_chunk(
+                            col_base,
+                            lambda j, col_i32: mark_in(
+                                signed_key(vec[j]), col_i32, base
+                            ),
+                        )
+
+                n_chunks = active.select(
+                    (row_len + c_chunk - c_one).shrui(c_chunk_log2), c_zero
+                )
+                for chunk_b, chunk_state in range(
+                    fx.Index(0), fx.Index(n_chunks), fx.Index(1), init=[c_zero]
+                ):
+                    base = fx.Int32(chunk_b) << c_chunk_log2
+                    clear_hist(s_hist)
+                    if const_expr(short_fused):
+                        if cands_whole:
+                            cand_pass(
+                                cand_total,
+                                lambda key, col: mark_in(key ^ c_sign_bit, col, base),
+                            )
+                        if ~cands_whole:
+                            reread_in(base)
+                    else:
+                        reread_in(base)
+                    gpu.barrier()
+                    rest = row_len - base
+                    total = place(
+                        (rest > c_chunk).select(c_chunk, rest), base, chunk_state[0]
+                    )
+                    yield [chunk_state[0] + total]
+
             # Pass 1: high 11 bits over the whole valid row.
             clear_hist(s_hist)
-            reread_pass(lambda cb, v: hist_pass1_chunk(cb, v))
+            if const_expr(short_fused):
+                fuses = row_len >= fx.Int32(SHORT_FUSED_MIN_LEN)
+                # Both loops are emitted and the unused one takes zero trips, so the
+                # running bound's barriers sit under no data-dependent branch.
+                short_fused_pass1(fuses)
+                if ~fuses:
+                    reread_pass(lambda cb, v: hist_pass1_chunk(cb, v))
+            else:
+                reread_pass(lambda cb, v: hist_pass1_chunk(cb, v))
             gpu.barrier()
             choose_threshold(
                 s_hist,
@@ -2139,8 +3504,18 @@ def create_topk_per_row_decode_adaptive_kernel(
             # and the barriers in the passes it skips stay uniform.
             never = c_one == c_zero
             first_settled = never
+            # Whether the candidates hold every key the scatter needs (never, for a row
+            # that stops after an unfused pass 1). Bound in every build: the dynamic
+            # `if ~first_settled` below assigns both, so its rewrite yields them.
+            compacted = never
+            cand_count = c_zero
+            if const_expr(short_fused):
+                compacted = fuses & (s_meta[SMEM_META_SHORT_CAND_COUNT] <= c_cand_cap)
+            # Only the fused fill's candidates hold the keys above the boundary bucket too.
+            cands_whole = compacted
             kth_signed = c_zero
             num_needed = c_zero
+            tie_len = c_zero
             if const_expr(short_early_stop):
                 need_after_first = c_top_k - s_meta[SMEM_META_SHORT_FIRST_ABOVE]
                 first_settled = s_meta[SMEM_META_SHORT_FIRST_LEN] == need_after_first
@@ -2148,7 +3523,24 @@ def create_topk_per_row_decode_adaptive_kernel(
             if ~first_settled:
                 # Pass 2: mid 11 bits within the high boundary bucket.
                 clear_hist(s_hist)
-                reread_pass(lambda cb, v: hist_pass2_chunk(cb, v, first_threshold))
+                if const_expr(short_fused):
+                    # An overflowed fill restarts from the row, as the unfused tier
+                    # does. Every thread read `compacted` before clear_hist's barrier,
+                    # so tid 0 may reset the count now.
+                    if (tid == c_zero) & fuses & ~compacted:
+                        reset_cands(s_meta)
+                    gpu.barrier()
+                    if compacted:
+                        cand_pass(
+                            s_meta[SMEM_META_SHORT_CAND_COUNT],
+                            lambda key, col: hist_pass2_cand(key, col, first_threshold),
+                        )
+                    if ~compacted:
+                        reread_pass(
+                            lambda cb, v: hist_pass2_chunk(cb, v, first_threshold)
+                        )
+                else:
+                    reread_pass(lambda cb, v: hist_pass2_chunk(cb, v, first_threshold))
                 gpu.barrier()
                 if const_expr(not short_early_stop):
                     need_after_first = c_top_k - s_meta[SMEM_META_SHORT_FIRST_ABOVE]
@@ -2164,6 +3556,9 @@ def create_topk_per_row_decode_adaptive_kernel(
                 # Bits 10..31 of the key that pass 3 must match, assembled once so
                 # the scan compares one field instead of two digits.
                 high_mid_prefix = (first_threshold << c_bin_bits) | second_threshold
+                if const_expr(short_cand):
+                    cand_count = s_meta[SMEM_META_SHORT_CAND_COUNT]
+                    compacted = cand_count <= c_cand_cap
                 second_settled = never
                 if const_expr(short_early_stop):
                     need_after_second = (
@@ -2176,7 +3571,22 @@ def create_topk_per_row_decode_adaptive_kernel(
                 if ~second_settled:
                     # Pass 3: low 10 bits within the high+mid boundary.
                     clear_hist(s_hist)
-                    reread_pass(lambda cb, v: hist_pass3_chunk(cb, v, high_mid_prefix))
+                    if const_expr(short_cand):
+                        if compacted:
+                            cand_pass(
+                                cand_count,
+                                lambda key, col: hist_pass3_cand(
+                                    key, col, high_mid_prefix
+                                ),
+                            )
+                        if ~compacted:
+                            reread_pass(
+                                lambda cb, v: hist_pass3_chunk(cb, v, high_mid_prefix)
+                            )
+                    else:
+                        reread_pass(
+                            lambda cb, v: hist_pass3_chunk(cb, v, high_mid_prefix)
+                        )
                     gpu.barrier()
                     if const_expr(not short_early_stop):
                         need_after_second = (
@@ -2188,10 +3598,13 @@ def create_topk_per_row_decode_adaptive_kernel(
                         need_after_second,
                         SMEM_META_SHORT_THIRD_ABOVE,
                         SMEM_META_SHORT_THIRD_THRESHOLD,
+                        SMEM_META_SHORT_THIRD_LEN if ordered_bitmap else None,
                     )
                     third_threshold = s_meta[SMEM_META_SHORT_THIRD_THRESHOLD]
                     third_above = s_meta[SMEM_META_SHORT_THIRD_ABOVE]
                     num_needed = need_after_second - third_above
+                    if const_expr(ordered_bitmap):
+                        tie_len = s_meta[SMEM_META_SHORT_THIRD_LEN]
                     # The three settled digits are the three fields of one key.
                     # Biasing it the way `signed_key` biases an element turns the
                     # scatter's ranking test into a single compare.
@@ -2199,10 +3612,40 @@ def create_topk_per_row_decode_adaptive_kernel(
                         (high_mid_prefix << c_low_bits) | third_threshold
                     ) ^ c_sign_bit
 
+            if const_expr(ordered_bitmap):
+                # A unique top k needs no tie order. Both emits run; the unused one
+                # takes zero trips, so no barrier sits under the choice.
+                unique = (num_needed == c_zero) | (tie_len == num_needed)
+                if const_expr(bitmap_chunks):
+                    # The tie cut needs every tied key in LDS; past that the walk orders ties.
+                    use_bitmap = (unique | cands_whole) & (
+                        row_len <= fx.Int32(BITMAP_CHUNKS_MAX_COLS)
+                    )
+                else:
+                    use_bitmap = unique & (row_len <= fx.Int32(ORDERED_BITMAP_COLS))
+                bitmap_emit(kth_signed, num_needed, cands_whole, use_bitmap, tie_len)
+                ordered_walk(kth_signed, num_needed, ~use_bitmap)
+            elif const_expr(ordered_short):
+                ordered_walk(kth_signed, num_needed, ~never)
             # Final phase: direct atomic-append write (LDS counters only).
-            reread_pass(
-                lambda cb, v: final_scatter_chunk(cb, v, kth_signed, num_needed)
-            )
+            elif const_expr(short_cand):
+                if compacted:
+                    cand_pass(
+                        s_meta[SMEM_META_SHORT_CAND_COUNT],
+                        lambda key, col: scatter_one(
+                            key ^ c_sign_bit, col, kth_signed, num_needed, ~never
+                        ),
+                    )
+                if ~compacted:
+                    reread_pass(
+                        lambda cb, v: final_scatter_rest(
+                            cb, v, kth_signed, num_needed, ~first_settled
+                        )
+                    )
+            else:
+                reread_pass(
+                    lambda cb, v: final_scatter_chunk(cb, v, kth_signed, num_needed)
+                )
 
         # Direct-fill: rows with row_len <= top_k (part 0 only) emit identity indices + -1.
         direct_fill = row_len <= c_top_k
@@ -2246,6 +3689,8 @@ def create_topk_per_row_decode_adaptive_kernel(
             local_k = c_top_k
             local_len = row_len
             kth_bits = c_zero
+            # A local for the same reason as in finish_pass.
+            reads_row = row_reads_row if const_expr(rt_cert) else None
             if early_stop:
                 # `early` is read off the row's merged histogram, so every block on
                 # the row computes the same value and they skip the last pass
@@ -2264,10 +3709,22 @@ def create_topk_per_row_decode_adaptive_kernel(
                 last_pass = num_passes - 1
                 settled_bit = max(32 - last_pass * BITS_PER_PASS, 0)
                 early = local_len == local_k
-                if const_expr(compact):
+                if const_expr(compact and not (buffer_early_stop or compact_early)):
                     # Row-uniform, so the row's blocks still agree on `early`.
-                    early = early & (row_len < compact_min)
-                if const_expr(not ordered):  # noqa: SIM102 - constexpr guard
+                    if const_expr(short_rows_read_row):
+                        early = early & row_reads_row
+                    else:
+                        early = early & (row_len < compact_min)
+                if const_expr(compact_early):
+                    # A part without a buffer is marked spilled and walks its run, so
+                    # one writer serves both, one row-uniform branch deep.
+                    if early:
+                        for_each_owned(
+                            lambda p: compact_write_entries(
+                                p, local_k, kth_bits, fx.Int32(-(1 << settled_bit))
+                            )
+                        )
+                elif const_expr(not ordered):  # noqa: SIM102 - constexpr guard
                     if early:
                         for_each_owned(
                             lambda p: early_write_all(p, settled_bit, kth_bits, local_k)
@@ -2283,15 +3740,16 @@ def create_topk_per_row_decode_adaptive_kernel(
                 if const_expr(ordered):
                     # Both exits share this emit; the key mask and the barrier
                     # token tell it which pass settled the row.
-                    ordered_emit(
-                        local_k,
-                        kth_bits,
-                        early.select(fx.Int32(-(1 << settled_bit)), fx.Int32(-1)),
-                        early.select(
-                            fx.Int32(barrier_token_for(last_pass)),
-                            fx.Int32(emit_barrier_token),
-                        ),
+                    key_mask = early.select(fx.Int32(-(1 << settled_bit)), fx.Int32(-1))
+                    emit_token = early.select(
+                        fx.Int32(barrier_token_for(last_pass)),
+                        fx.Int32(emit_barrier_token),
                     )
+                    if const_expr(rt_cert):
+                        emit_token = reads_row.select(
+                            fx.Int32(read_emit_token), emit_token
+                        )
+                    ordered_emit(local_k, kth_bits, key_mask, emit_token)
             else:
                 for pass_id in range_constexpr(num_passes):
                     local_k, local_len, kth_bits = scan_pass(
@@ -2345,6 +3803,8 @@ def create_topk_per_row_decode_adaptive_kernel(
                     gpu.barrier()
                     clear_row_control(row_control)
 
+    launch_attrs = {"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None
+
     @flyc.jit
     def launcher(
         logits: fx.Tensor,
@@ -2363,6 +3823,7 @@ def create_topk_per_row_decode_adaptive_kernel(
         parts_magic: fx.Int32,
         short_max: fx.Int32,
         compact_min: fx.Int32,
+        alone_max: fx.Int32,
         stream: fx.Stream,
     ) -> None:
         grid_y = fx.Index(num_rows)
@@ -2380,6 +3841,8 @@ def create_topk_per_row_decode_adaptive_kernel(
             parts_magic,
             short_max,
             compact_min,
+            alone_max,
+            value_attrs=launch_attrs,
         ).launch(
             grid=(1 if single_workgroup else fx.Index(blocks_per_row), grid_y, 1),
             block=(block_threads, 1, 1),
