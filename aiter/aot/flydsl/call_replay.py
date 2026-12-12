@@ -299,11 +299,24 @@ def _verdict(error: BaseException) -> str:
     return _FAILED
 
 
+def _forget_decisions() -> None:
+    """Drop fused_moe's cached dispatch decisions (and moev2's), which hold
+    the probe answer they were made under."""
+    from aiter.fused_moe import get_2stage_cfgs
+
+    get_2stage_cfgs.cache_clear()
+
+
 def _run_each_answer(signature, m) -> None:
-    """:func:`_run`, again under the other probe answer if one was asked."""
+    """:func:`_run`, again under the other probe answer if one was asked.
+    The probe is asked inside fused_moe's cached dispatch decision, so the
+    second run starts from a cleared cache (or it replays the first answer),
+    and the cache is cleared after it, leaving no answer-0 decision behind."""
     errors, runs = [], 0
     _Probes.asked = False
     for _Probes.answer in (1, 0):
+        if runs:
+            _forget_decisions()
         runs += 1
         try:
             _run(signature, m)
@@ -311,6 +324,8 @@ def _run_each_answer(signature, m) -> None:
             errors.append(error)
         if not _Probes.asked:
             break
+    if runs > 1:
+        _forget_decisions()
     failed = [error for error in errors if _verdict(error) == _FAILED]
     if failed or len(errors) == runs:
         raise (failed or errors)[0]

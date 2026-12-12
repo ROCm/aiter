@@ -17,6 +17,8 @@ aiter/moev2/README.md.
 import functools
 import logging
 
+import torch
+
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe_registry import (
     FusedMoeImplResolutionError,
@@ -220,6 +222,14 @@ class WholeGraph(Segment):
         metadata = run.metadata
         if metadata.full_impl is None:
             raise NotImplementedError(f"{self.name}: no whole-graph implementation")
+        if run.token_num == 0:
+            # No tokens (an idle data-parallel rank's dummy step): the lookup
+            # rounds 0 up to the 1-token row, whose whole-graph kernels plan for
+            # at least one token, so answer here as legacy _fused_moe_impl does.
+            run.values["out"] = torch.empty(
+                (0, c.model_dim), dtype=run.dtype, device=run.device
+            )
+            return
         request = FusedMoeRequest(
             hidden_states=c["hidden_states"],
             w1=c["w1"],
