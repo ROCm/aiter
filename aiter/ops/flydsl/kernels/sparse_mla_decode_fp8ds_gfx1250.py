@@ -345,6 +345,7 @@ def build_sparse_mla_decode_fp8ds_module(
                     idx, stride_col, pos + fx.Int64(lane) + 32, pos, end, idx_width
                 )
                 candidate = (first >= 0).select(first, second)
+                # FlyDSL 0.5.5 has no typed Wave32 ballot for cross-lane hole detection.
                 mask = fx.Int32(rocdl.ballot(T.i32, _raw(candidate >= 0)))
                 if mask != 0:
                     fallback = _permute(fx.Int32(fx.cttz(mask)), candidate)
@@ -829,26 +830,28 @@ def build_sparse_mla_decode_reduce_module(return_lse):
             ms, ds = fx.Float32(stats[0]), fx.Float32(stats[1])
             if ds > 0.0:
                 m, anchor, alpha = _merge_anchor(m, ms, neg_inf)
-                beta = (ms - anchor).exp2(fastmath="afn") * ds
-                v = Vec(
-                    fx.generic_load(
-                        _global(po + (p * KV_LORA_RANK + dv) * 4, T.f32),
-                        dtype=fx.Vector[fx.Float32, 4],
+                w_old = den * alpha
+                w_new = (ms - anchor).exp2(fastmath="afn") * ds
+                den = w_old + w_new
+                if w_new > 0.0:
+                    # Convex merge keeps acc bounded by max(|v|), avoiding weighted-sum overflow.
+                    frac = w_new / den
+                    v = Vec(
+                        fx.generic_load(
+                            _global(po + (p * KV_LORA_RANK + dv) * 4, T.f32),
+                            dtype=fx.Vector[fx.Float32, 4],
+                        )
                     )
-                )
-                acc = acc * Vec.filled(4, alpha, fx.Float32) + v * Vec.filled(
-                    4, beta, fx.Float32
-                )
-                den = den * alpha + beta
-        live = den > 0.0
-        safe_den = live.select(den, fx.Float32(1.0))
-        value = (acc * Vec.filled(4, fx.Float32(1.0) / safe_den, fx.Float32)).to(
-            fx.BFloat16
-        )
+                    acc = acc * Vec.filled(
+                        4, fx.Float32(1.0) - frac, fx.Float32
+                    ) + v * Vec.filled(4, frac, fx.Float32)
+        value = acc.to(fx.BFloat16)
         ob = buf_base_i64(OUT) + (qi * stride_o + h * stride_oh + dv) * 2
         fx.generic_store(_global(ob, T.i32, 4), value.bitcast(fx.Int32))
         if const_expr(return_lse):  # noqa: SIM102
             if dv == 0:
+                live = den > 0.0
+                safe_den = live.select(den, fx.Float32(1.0))
                 lse = (m + fx.Float32(fx.log2(safe_den))) * _LN2
                 lb = buf_base_i64(LSE) + (qi * fx.Int64(heads) + h) * 4
                 fx.generic_store(_global(lb, T.f32, 4), live.select(lse, neg_inf))

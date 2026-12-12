@@ -72,7 +72,12 @@ def run_torch(q, kv, indices, lengths=None, softmax_scale=_SCALE):
     scores = (q.double() @ key[ids].transpose(1, 2)) * softmax_scale
     scores = scores.masked_fill(~valid[:, None, :], float("-inf"))
     lse = scores.logsumexp(dim=-1)
-    weights = (scores - lse[..., None]).exp().nan_to_num(nan=0.0)
+    if scores.shape[-1] == 0:
+        return scores @ value[ids], lse
+    row_max = scores.max(dim=-1, keepdim=True).values
+    shifted = scores - torch.where(torch.isfinite(row_max), row_max, 0.0)
+    exp_scores = shifted.exp().masked_fill(~valid[:, None, :], 0.0)
+    weights = exp_scores / exp_scores.sum(dim=-1, keepdim=True).clamp_min(1.0)
     return weights @ value[ids], lse
 
 
@@ -146,11 +151,21 @@ def _high_scale_splitk():
     indices = torch.zeros((1, 65), dtype=torch.int32, device=q.device)
     indices[0, -1] = 1
     # Equal large scores across a 64-key split and a 1-key split.
-    opts = {"softmax_scale": 1e9}
-    ref = run_torch(q, kv, indices, **opts)
-    torch.testing.assert_close(ref[0], torch.full_like(ref[0], 1 / 65))
-    got = decode(q, kv, indices=indices, num_splits=2, return_lse=True, **opts)
-    _check(got, ref, "high-scale split-K (1/65, not 1/2)")
+    for scale in (1e9, 1e16):
+        opts = {"softmax_scale": scale}
+        ref = run_torch(q, kv, indices, **opts)
+        torch.testing.assert_close(ref[0], torch.full_like(ref[0], 1 / 65))
+        got = decode(q, kv, indices=indices, num_splits=2, return_lse=True, **opts)
+        _check(got, ref, f"scale={scale:g} split-K (1/65, not 1/2)")
+
+    q.zero_()
+    kv = torch.zeros((1, _RECORD_BYTES), dtype=torch.uint8, device=q.device)
+    kv[:, :512] = 0x78  # OCP E4M3 encodes 256.0.
+    kv[:, 512:528].view(torch.float32).fill_(2.0**113)
+    indices = torch.zeros((1, 128), dtype=torch.int32, device=q.device)
+    got = decode(q, kv, indices=indices, num_splits=2, return_lse=True)
+    assert torch.equal(got[0], torch.full_like(got[0], 2.0**121))
+    _check(got, run_torch(q, kv, indices), "split-K numerator overflow")
 
 
 def _empty(gen):
