@@ -667,7 +667,7 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
         gate = params.target_num_prgms // 16
 
     return (
-        (params.sliding_window > 0)
+        (params.sliding_window > 0 and params.max_seqlen_q > _SW_SPLIT_MAX_Q)
         or (params.max_seqlen_k <= max_seqlen_k_2d)
         or (params.num_2d_prgms > gate)
     )

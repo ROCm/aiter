@@ -3402,3 +3402,50 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
     finally:
         uau._get_unified_attention_config_cached.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("sliding_window", "max_seqlen_q", "expected_2d"),
+    [
+        (0, 8, False),
+        (1024, 1, False),
+        (1024, 16, False),
+        (1024, 17, True),
+    ],
+)
+def test_use_2d_kernel_gfx950_triton_sliding_window_short_q(
+    monkeypatch, sliding_window, max_seqlen_q, expected_2d
+):
+    from types import SimpleNamespace
+
+    from aiter.ops.triton.attention import unified_attention as ua_mod
+    from aiter.ops.triton.utils import unified_attention_utils as uau
+
+    monkeypatch.setattr(ua_mod, "DEVICE_ARCH", "gfx950")
+    monkeypatch.setattr(ua_mod, "IS_DEVICE_ARCH_GFX12", False)
+    monkeypatch.setattr(uau.arch_info, "get_arch", lambda: "gfx950")
+    uau._get_unified_attention_config_cached.cache_clear()
+    try:
+        # A long context and a small 2D grid select the 3D split. A sliding
+        # window forces the 2D kernel only above _SW_SPLIT_MAX_Q query tokens.
+        params = SimpleNamespace(
+            sliding_window=sliding_window,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=8192,
+            head_size=128,
+            head_size_v=128,
+            all_decode=max_seqlen_q == 1,
+            shuffled_kv_cache=False,
+            block_size=64,
+            q_dtype=torch.bfloat16,
+            kv_cache_dtype=torch.bfloat16,
+            v_cache_dtype=torch.bfloat16,
+            num_seqs=1,
+            num_queries_per_kv=8,
+            num_sms=256,
+            target_num_prgms=1024,
+            num_2d_prgms=8,
+        )
+        assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
+    finally:
+        uau._get_unified_attention_config_cached.cache_clear()
