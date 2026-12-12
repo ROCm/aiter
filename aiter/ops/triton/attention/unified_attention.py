@@ -20,6 +20,7 @@ from aiter.ops.triton._triton_kernels.attention.unified_attention_2d_gfx942 impo
     kernel_unified_attention_2d_gfx942,
     kernel_unified_attention_2d_gfx942_combine,
     kernel_unified_attention_2d_gfx942_k_int8,
+    kernel_unified_attention_2d_gfx942_k_reduce,
     kernel_unified_attention_2d_gfx942_k_stats,
 )
 from aiter.ops.triton.utils._triton import arch_info
@@ -160,6 +161,19 @@ _GFX942_2D_BF16_P_TRUNC = os.environ.get("AITER_UA2D_GFX942_BF16_P_TRUNC", "0") 
 _GFX942_2D_BF16_P_LOG2 = -math.log2(1.0 - 2.0**-8 / (2.0 * math.log(2.0)))
 # The fixed-reference loop reruns a block online once its sum passes 2^64.
 _GFX942_2D_OVF_LOG2 = 64
+# BF16 launches of fewer query tokens than this take the short-chunk config when
+# whole (_gfx942_2d_short_config); 16k-token chunks keep theirs.
+_GFX942_2D_SHORT_MAX = 12000
+# qk_int8 pays when a call's query rows per sequence x keys reach
+# _GFX942_2D_INT8_MIN_ROWS x keys + _GFX942_2D_INT8_MIN_QK: the INT8 MFMA saves per
+# query row and key, the K pass reads each key once and has a fixed cost. MI300X at
+# the 750 W power cap: the break-even falls from ~320 rows on 5k keys to ~200 on 20k
+# and ~150 on 110k.
+_GFX942_2D_INT8_MIN_ROWS = 140
+_GFX942_2D_INT8_MIN_QK = 1_300_000
+# _k_stats sums two 64-key tiles per program: it balances _k_reduce's reads against
+# the serial tile loads of a short sequence's few programs.
+_GFX942_2D_K_STATS_KEYS = 128
 
 DEVICE_ARCH = arch_info.get_arch()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
@@ -815,23 +829,57 @@ def _gfx942_2d_segments(
     return min(s for s in cands if eff(s) >= best - 0.02)
 
 
+def _gfx942_2d_short_config(
+    config: dict, num_tokens: int, num_segments: int, qk_int8: bool
+) -> dict:
+    # Changes of the 4-warp BF16 config (more programs than CUs) for short chunks,
+    # bit-identical outputs (MI300X sustained at the 750 W power cap): two stages
+    # with the page id by a scalar load (PAGE_ASM); in KV segments also one wave per
+    # EU, which ends the config's VGPR spills (1.12-1.15x on 1.3-3.8k-token chunks
+    # over 36-96k contexts); whole under _GFX942_2D_SHORT_MAX tokens 1.00-1.04x;
+    # qk_int8 whole or in two segments 1.02-1.05x (0.98-1.01x in more, which keep
+    # theirs). The 8-warp config (at most a program per CU) is unchanged.
+    if config["num_warps"] != 4 or config["TILE_SIZE"] != 64:
+        return {}
+    if qk_int8:
+        return {"num_stages": 2, "PAGE_ASM": True} if num_segments <= 2 else {}
+    if num_segments > 1:
+        return {"num_stages": 2, "PAGE_ASM": True, "waves_per_eu": 1}
+    if num_tokens < _GFX942_2D_SHORT_MAX:
+        return {"num_stages": 2, "PAGE_ASM": True}
+    return {}
+
+
+def _gfx942_2d_int8_pays(params: _UAParams) -> bool:
+    # whether qk_int8 saves more than its K pass costs. Per call: its mean query rows
+    # per sequence against its longest sequence's keys
+    return params.num_tokens * params.max_seqlen_k >= params.num_seqs * (
+        _GFX942_2D_INT8_MIN_ROWS * params.max_seqlen_k + _GFX942_2D_INT8_MIN_QK
+    )
+
+
 def _gfx942_2d_quantize_k(params: _UAParams, tile_size: int):
     # qk_int8: the call's K in INT8 for the gfx942 2D kernel. Per KV head and
-    # sequence the mean K and a per-channel scale sqrt(amax |k - mean|), then
-    # (k - mean) / scale with one scale per KV tile of the kernel's TILE_SIZE
+    # sequence the mean K and a per-channel scale sqrt(amax |k - mean|) (_k_stats
+    # over groups of tiles, then _k_reduce), then (k - mean) / scale with one scale
+    # per KV tile of the kernel's TILE_SIZE (_k_int8)
     num_tiles = triton.cdiv(params.max_seqlen_k, tile_size)
     grid = (num_tiles, params.num_seqs, params.num_kv_heads)
+    stats_tiles = max(1, _GFX942_2D_K_STATS_KEYS // tile_size)
+    num_groups = triton.cdiv(num_tiles, stats_tiles)
     k_sum = torch.empty(
         params.num_kv_heads,
         params.num_seqs,
-        num_tiles,
+        num_groups,
         params.head_size,
         dtype=torch.float32,
         device=params.q.device,
     )
     k_max = torch.empty_like(k_sum)
     k_min = torch.empty_like(k_sum)
-    kernel_unified_attention_2d_gfx942_k_stats[grid](
+    kernel_unified_attention_2d_gfx942_k_stats[
+        (num_groups, params.num_seqs, params.num_kv_heads)
+    ](
         k_sum_ptr=k_sum,
         k_max_ptr=k_max,
         k_min_ptr=k_min,
@@ -845,14 +893,28 @@ def _gfx942_2d_quantize_k(params: _UAParams, tile_size: int):
         HEAD_SIZE=params.head_size,
         BLOCK_SIZE=params.block_size,
         TILE_SIZE=tile_size,
+        TILES=stats_tiles,
         num_warps=4,
     )
-    seq_lens = params.seqused_k.clamp(min=1).to(torch.float32)
-    k_mean = k_sum.sum(2) / seq_lens[None, :, None]
-    k_chan_scale = (
-        torch.maximum(k_max.amax(2) - k_mean, k_mean - k_min.amin(2))
-        .clamp(min=1e-6)
-        .sqrt()
+    k_mean = torch.empty(
+        params.num_kv_heads,
+        params.num_seqs,
+        params.head_size,
+        dtype=torch.float32,
+        device=params.q.device,
+    )
+    k_chan_scale = torch.empty_like(k_mean)
+    kernel_unified_attention_2d_gfx942_k_reduce[(params.num_seqs, params.num_kv_heads)](
+        k_mean_ptr=k_mean,
+        k_chan_scale_ptr=k_chan_scale,
+        k_sum_ptr=k_sum,
+        k_max_ptr=k_max,
+        k_min_ptr=k_min,
+        seq_lens_ptr=params.seqused_k,
+        num_groups=num_groups,
+        HEAD_SIZE=params.head_size,
+        GROUP_KEYS=stats_tiles * tile_size,
+        num_warps=4,
     )
     k_int8 = torch.empty(
         params.num_kv_heads,
@@ -914,6 +976,22 @@ def _unified_attention_2d_gfx942(
             )
             if bf16
             else 1
+        )
+        if (
+            num_segments == 1
+            and qk_int8
+            and bf16
+            and config["num_warps"] == 8
+            and params.max_seqlen_k >= 32 * config["TILE_SIZE"]
+        ):
+            # the 8-warp config (a program per CU) that _gfx942_2d_segments keeps
+            # whole at 0.8-1.0 of the CUs: qk_int8 runs it at 0.84-0.90x of BF16
+            # whole and 1.02-1.14x in two KV segments (MI300X, chunks of 940-1200
+            # tokens on 20-110k contexts)
+            num_segments = 2
+    if bf16:
+        config.update(
+            _gfx942_2d_short_config(config, params.num_tokens, num_segments, qk_int8)
         )
     segm_acc = segm_ref_sum = None
     tiles_per_segment = num_tiles
@@ -1060,7 +1138,8 @@ def unified_attention(
     # scales (kernel_unified_attention_2d_gfx942); P.V stays BF16. 1.08-1.28x on
     # MI300X prefill chunks at a numerics cost (relative rms distance to an fp32
     # reference 0.013 against 0.0023), so the caller chooses it, e.g. per layer.
-    # Ignored by every other path.
+    # A call whose query rows x keys are too few for the K pass to pay keeps BF16
+    # Q.K^T (_gfx942_2d_int8_pays). Ignored by every other path.
     qk_int8: bool = False,
     # backend
     backend: str | None = None,  # "triton" | "gluon"
@@ -1277,7 +1356,9 @@ def unified_attention(
             else:
                 assert False, f"No gluon subwrapper for {DEVICE_ARCH}"
         elif use_2d_gfx942_kernel(params, backend):
-            _unified_attention_2d_gfx942(params, qk_int8=qk_int8)
+            _unified_attention_2d_gfx942(
+                params, qk_int8=qk_int8 and _gfx942_2d_int8_pays(params)
+            )
         else:
             _unified_attention_2d_triton(params)
         if epilogue and not fused_2d_gate:

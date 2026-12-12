@@ -59,6 +59,17 @@
 # 0.013, against 0.0023 for BF16: a numerics trade the caller makes per layer (on
 # gpt-oss-120b layers 18-35 stay within the BF16 floor of a 64-120k-token logprob
 # probe, all layers do not).
+#
+# Short chunks (MI300X, gpt-oss-120b, sustained at the 750 W power cap): the 4-warp
+# launches take two stages with the tile's page id from a scalar load (PAGE_ASM,
+# outside the software pipeliner's view of the block table), and BF16 launches in KV
+# segments also one wave per EU, which ends their VGPR spills (1.12-1.15x on
+# 1.3-3.8k-token chunks over 36-96k contexts, 1.00-1.04x whole under 12k tokens,
+# 1.02-1.05x for INT8 whole or in two segments); outputs are bit-identical to the
+# configs they replace. The QK_INT8 K statistics take three launches
+# (kernel_unified_attention_2d_gfx942_k_stats over two tiles per program, _k_reduce
+# per sequence and KV head, then _k_int8) instead of a pass per tile and torch
+# reductions: 63-86 us less per call.
 import triton
 import triton.language as tl
 
@@ -85,6 +96,20 @@ def _bf16_rna(x):
         ((x.to(tl.uint32, bitcast=True) + 0x8000) >> 16)
         .to(tl.uint16)
         .to(tl.bfloat16, bitcast=True)
+    )
+
+
+@triton.jit
+def _page_id(ptr):
+    # the tile's page id by a scalar load, outside the software pipeliner's view of
+    # the block table
+    return tl.inline_asm_elementwise(
+        "s_load_dword $0, $1, 0x0\n s_waitcnt lgkmcnt(0)",
+        "=s,s",
+        [ptr],
+        dtype=tl.int32,
+        is_pure=True,
+        pack=1,
     )
 
 
@@ -156,11 +181,15 @@ def _kv_tile(
     ks_base=None,
     QK_INT8: tl.constexpr = False,
     HEAD_SIZE: tl.constexpr = 64,
+    PAGE_ASM: tl.constexpr = False,
 ):
     pos = j * TILE_SIZE + offs_t
     if TILE_SIZE <= BLOCK_SIZE:
         # the tile lies in one page: one block-table load
-        blk = tl.load(block_table_row + (j * TILE_SIZE) // BLOCK_SIZE).to(tl.int64)
+        if PAGE_ASM:
+            blk = _page_id(block_table_row + (j * TILE_SIZE) // BLOCK_SIZE).to(tl.int64)
+        else:
+            blk = tl.load(block_table_row + (j * TILE_SIZE) // BLOCK_SIZE).to(tl.int64)
         tok = ((j * TILE_SIZE) % BLOCK_SIZE + offs_t).to(tl.int64)
         k_off = (
             blk * stride_k_cache_0 + offs_d[:, None] + tok[None, :] * stride_k_cache_1
@@ -265,6 +294,7 @@ def _walk(
     ks_base=None,
     QK_INT8: tl.constexpr = False,
     HEAD_SIZE: tl.constexpr = 64,
+    PAGE_ASM: tl.constexpr = False,
 ):
     # tiles [tile_start, full_tiles) unmasked, [full_tiles, num_tiles) masked
     for j in range(tile_start, full_tiles):
@@ -296,6 +326,7 @@ def _walk(
             ks_base,
             QK_INT8,
             HEAD_SIZE,
+            PAGE_ASM,
         )
     for j in range(full_tiles, num_tiles):
         acc, M, L = _kv_tile(
@@ -326,6 +357,7 @@ def _walk(
             ks_base,
             QK_INT8,
             HEAD_SIZE,
+            PAGE_ASM,
         )
     return acc, M, L
 
@@ -430,6 +462,7 @@ def kernel_unified_attention_2d_gfx942(
     stride_k_stat_0: tl.int64 = 0,  # of k_mean_ptr and k_chan_scale_ptr
     stride_k_stat_1: tl.int64 = 0,
     QK_INT8: tl.constexpr = False,  # Q.K^T on the INT8 MFMA (BF16 only)
+    PAGE_ASM: tl.constexpr = False,  # the tile's page id by a scalar load (_page_id)
 ):
     # KV head fastest: the programs of one query block are spread over the XCDs, so
     # each XCD's L2 serves the programs of one KV head
@@ -635,6 +668,7 @@ def kernel_unified_attention_2d_gfx942(
             ks_base,
             QK_INT8,
             HEAD_SIZE,
+            PAGE_ASM,
         )
         # NaN or a sum near overflow: run the block again with the online softmax
         L_bad = tl.where(L < float("inf"), L, float("inf"))  # NaN too
@@ -668,6 +702,7 @@ def kernel_unified_attention_2d_gfx942(
                 ks_base,
                 QK_INT8,
                 HEAD_SIZE,
+                PAGE_ASM,
             )
             ref = ref - P_LOG2
     else:
@@ -700,6 +735,7 @@ def kernel_unified_attention_2d_gfx942(
             ks_base,
             QK_INT8,
             HEAD_SIZE,
+            PAGE_ASM,
         )
         ref = ref - P_LOG2
 
@@ -708,6 +744,11 @@ def kernel_unified_attention_2d_gfx942(
             tl.program_id(2) * tl.num_programs(1) + q_block_global_idx
         ) * tl.num_programs(0) + kv_head_idx
         ref_sum = segm_ref_sum_ptr + prgm.to(tl.int64) * (2 * BLOCK_M)
+        if not USE_SINKS:
+            # a row without keys in this segment (its causal horizon ends before
+            # the segment) took reference 0: store -inf, or the combine would take
+            # 0 as the row's max and underflow its real segments to 0 / 0
+            ref = tl.where(L > 0.0, ref, float("-inf"))
         tl.store(ref_sum + offs_m, ref)
         tl.store(ref_sum + BLOCK_M + offs_m, L)
         tl.store(
@@ -815,7 +856,7 @@ def kernel_unified_attention_2d_gfx942_combine(
 
 @triton.jit
 def kernel_unified_attention_2d_gfx942_k_stats(
-    k_sum_ptr,  # [num_kv_heads, num_seqs, tiles, HEAD_SIZE] fp32
+    k_sum_ptr,  # [num_kv_heads, num_seqs, groups, HEAD_SIZE] fp32
     k_max_ptr,  # as k_sum_ptr
     k_min_ptr,  # as k_sum_ptr
     key_cache_ptr,  # [num_blocks, BLOCK_SIZE, num_kv_heads, HEAD_SIZE]
@@ -828,39 +869,93 @@ def kernel_unified_attention_2d_gfx942_k_stats(
     HEAD_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     TILE_SIZE: tl.constexpr,
+    TILES: tl.constexpr,  # K tiles per program
 ):
-    # QK_INT8: the sum, max and min over the keys of one K tile (TILE_SIZE keys of
-    # one KV head of one sequence), per channel
-    tile_idx = tl.program_id(0)
+    # QK_INT8: the sum, max and min over the keys of a group of TILES K tiles
+    # (TILES x TILE_SIZE keys of one KV head of one sequence), per channel; groups
+    # past the sequence are not written (_k_reduce reads the sequence's own)
+    group_idx = tl.program_id(0)
     seq_idx = tl.program_id(1)
     kv_head_idx = tl.program_id(2)
     seq_len = tl.load(seq_lens_ptr + seq_idx)
-    pos = tile_idx * TILE_SIZE + tl.arange(0, TILE_SIZE)
+    if group_idx * TILES * TILE_SIZE >= seq_len:
+        return
     offs_d = tl.arange(0, HEAD_SIZE)
-    ok = pos < seq_len
-    blk = tl.load(
-        block_tables_ptr
-        + seq_idx.to(tl.int64) * block_table_stride
-        + pos // BLOCK_SIZE,
-        mask=ok,
-        other=0,
-    ).to(tl.int64)
-    k_off = (
-        blk[:, None] * stride_k_cache_0
-        + (pos % BLOCK_SIZE).to(tl.int64)[:, None] * stride_k_cache_1
-        + offs_d[None, :]
-    )
-    K = tl.load(
-        key_cache_ptr + kv_head_idx * stride_k_cache_2 + k_off,
-        mask=ok[:, None],
-        other=0.0,
-    ).to(tl.float32)
+    k_sum = tl.zeros([HEAD_SIZE], tl.float32)
+    k_max = tl.full([HEAD_SIZE], float("-inf"), tl.float32)
+    k_min = tl.full([HEAD_SIZE], float("inf"), tl.float32)
+    for i in range(TILES):
+        pos = (group_idx * TILES + i) * TILE_SIZE + tl.arange(0, TILE_SIZE)
+        ok = pos < seq_len
+        blk = tl.load(
+            block_tables_ptr
+            + seq_idx.to(tl.int64) * block_table_stride
+            + pos // BLOCK_SIZE,
+            mask=ok,
+            other=0,
+        ).to(tl.int64)
+        k_off = (
+            blk[:, None] * stride_k_cache_0
+            + (pos % BLOCK_SIZE).to(tl.int64)[:, None] * stride_k_cache_1
+            + offs_d[None, :]
+        )
+        K = tl.load(
+            key_cache_ptr + kv_head_idx * stride_k_cache_2 + k_off,
+            mask=ok[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        k_sum += tl.sum(K, axis=0)
+        k_max = tl.maximum(
+            k_max, tl.max(tl.where(ok[:, None], K, float("-inf")), axis=0)
+        )
+        k_min = tl.minimum(
+            k_min, tl.min(tl.where(ok[:, None], K, float("inf")), axis=0)
+        )
     out = (
-        (kv_head_idx * tl.num_programs(1) + seq_idx) * tl.num_programs(0) + tile_idx
+        (kv_head_idx * tl.num_programs(1) + seq_idx) * tl.num_programs(0) + group_idx
     ).to(tl.int64) * HEAD_SIZE + offs_d
-    tl.store(k_sum_ptr + out, tl.sum(K, axis=0))
-    tl.store(k_max_ptr + out, tl.max(tl.where(ok[:, None], K, float("-inf")), axis=0))
-    tl.store(k_min_ptr + out, tl.min(tl.where(ok[:, None], K, float("inf")), axis=0))
+    tl.store(k_sum_ptr + out, k_sum)
+    tl.store(k_max_ptr + out, k_max)
+    tl.store(k_min_ptr + out, k_min)
+
+
+@triton.jit
+def kernel_unified_attention_2d_gfx942_k_reduce(
+    k_mean_ptr,  # [num_kv_heads, num_seqs, HEAD_SIZE] fp32
+    k_chan_scale_ptr,  # as k_mean_ptr
+    k_sum_ptr,  # [num_kv_heads, num_seqs, groups, HEAD_SIZE] fp32, from _k_stats
+    k_max_ptr,  # as k_sum_ptr
+    k_min_ptr,  # as k_sum_ptr
+    seq_lens_ptr,  # [num_seqs]
+    num_groups,
+    HEAD_SIZE: tl.constexpr,
+    GROUP_KEYS: tl.constexpr,  # keys per group of _k_stats
+    GB: tl.constexpr = 32,  # groups per load
+):
+    # QK_INT8, one (sequence, KV head): the mean K over the sequence's keys and the
+    # per-channel scale sqrt(amax |k - mean|) from _k_stats's groups
+    seq_idx = tl.program_id(0)
+    kv_head_idx = tl.program_id(1)
+    num_seqs = tl.num_programs(0)
+    seq_len = tl.load(seq_lens_ptr + seq_idx)
+    seq_groups = tl.cdiv(seq_len, GROUP_KEYS)
+    offs_d = tl.arange(0, HEAD_SIZE)
+    base = (kv_head_idx * num_seqs + seq_idx).to(tl.int64) * num_groups * HEAD_SIZE
+    k_sum = tl.zeros([GB, HEAD_SIZE], tl.float32)
+    k_max = tl.full([GB, HEAD_SIZE], float("-inf"), tl.float32)
+    k_min = tl.full([GB, HEAD_SIZE], float("inf"), tl.float32)
+    for g0 in range(0, seq_groups, GB):
+        gi = g0 + tl.arange(0, GB)
+        m = (gi < seq_groups)[:, None]
+        off = base + gi.to(tl.int64)[:, None] * HEAD_SIZE + offs_d[None, :]
+        k_sum += tl.load(k_sum_ptr + off, mask=m, other=0.0)
+        k_max = tl.maximum(k_max, tl.load(k_max_ptr + off, mask=m, other=float("-inf")))
+        k_min = tl.minimum(k_min, tl.load(k_min_ptr + off, mask=m, other=float("inf")))
+    o = (kv_head_idx * num_seqs + seq_idx).to(tl.int64) * HEAD_SIZE + offs_d
+    mean = tl.sum(k_sum, axis=0) / tl.maximum(seq_len, 1).to(tl.float32)
+    amax = tl.maximum(tl.max(k_max, axis=0) - mean, mean - tl.min(k_min, axis=0))
+    tl.store(k_mean_ptr + o, mean)
+    tl.store(k_chan_scale_ptr + o, tl.sqrt(tl.maximum(amax, 1e-6)))
 
 
 @triton.jit

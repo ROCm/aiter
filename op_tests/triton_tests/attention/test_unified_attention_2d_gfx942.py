@@ -7,7 +7,12 @@
 # short BF16 chunk taken from the 3D kernel, and both BF16 P converts (rounded, and
 # truncated with AITER_UA2D_GFX942_BF16_P_TRUNC) on 100-120k-token contexts; the
 # INT8 Q.K^T of qk_int8 against the fp32 reference (sinks on and off, a per-channel K
-# offset, the KV split) and its gate.
+# offset, the KV split) and its gate; the short-chunk launch configs (bit-identical
+# to the configs they replace), the qk_int8 gate by rows x keys on both sides of its
+# threshold, the K statistics against torch, and rows past a KV segment's causal
+# horizon without sinks.
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -627,3 +632,181 @@ def test_qk_int8_bf16_only():
     assert torch.equal(
         _unified_attention(b, sinks, scales), _run_gfx942(b, sinks, scales, None)
     )
+
+
+def test_short_config():
+    """Which launches take which short-chunk config: the 4-warp BF16 config only."""
+    sc = ua._gfx942_2d_short_config
+
+    def cfg(num_tokens, segs, qk_int8=False):
+        config = ua._gfx942_2d_launch_config(_params([(num_tokens, 30000)]))
+        return sc(config, num_tokens, segs, qk_int8)
+
+    assert cfg(948, 1) == {} and cfg(948, 2, True) == {}  # 8 warps
+    assert cfg(1630, 2) == {"num_stages": 2, "PAGE_ASM": True, "waves_per_eu": 1}
+    assert cfg(4159, 1) == {"num_stages": 2, "PAGE_ASM": True}
+    assert cfg(16300, 1) == {}
+    assert cfg(1630, 2, True) == cfg(16300, 1, True)
+    assert cfg(16300, 1, True) == {"num_stages": 2, "PAGE_ASM": True}
+    assert cfg(1393, 4, True) == {}
+    fp8 = ua._gfx942_2d_launch_config(_params([(4159, 30000)], e4m3_dtype))
+    assert sc(fp8, 4159, 1, False) == {}
+
+
+SHORT_CASES = {
+    "8 warps (one wave)": [(948, 46388)],
+    "4 warps, KV split": [(1630, 57118)],
+    "4 warps, whole": [(4159, 38527)],
+    "4 warps, whole, 16k": [(16300, 24988)],
+    "short then long": [(17, 30), (310, 5000), (4000, 20000)],
+    "page edges": [(1000, c) for c in (63, 64, 65, 127, 128, 129)],
+}
+
+
+@pytest.mark.parametrize("qk_int8", [False, True], ids=["bf16", "qk_int8"])
+@pytest.mark.parametrize("name", list(SHORT_CASES))
+def test_short_config_bit_identical(name, qk_int8, monkeypatch):
+    """The short-chunk configs (two stages, the page id by a scalar load, one wave
+    per EU in KV segments) change no bit of the output."""
+    b = _batch(SHORT_CASES[name], seed=31)
+    sinks, scales = _sinks(), _scales(False)
+    on = _run_gfx942(b, sinks, scales, None, qk_int8=qk_int8)
+    monkeypatch.setattr(ua, "_gfx942_2d_short_config", lambda *a: {})
+    off = _run_gfx942(b, sinks, scales, None, qk_int8=qk_int8)
+    torch.cuda.synchronize()
+    assert torch.equal(on, off)
+
+
+def _gate_rows(ctx):
+    """The fewest query rows on ctx keys of context that qk_int8 takes."""
+    q = 1
+    while not ua._gfx942_2d_int8_pays(
+        SimpleNamespace(num_tokens=q, num_seqs=1, max_seqlen_k=q + ctx)
+    ):
+        q += 1
+    return q
+
+
+def test_int8_pays():
+    """rows x keys >= 140 x keys + 1.3M per sequence, with the call's longest
+    sequence; per call, not per sequence."""
+
+    def pays(num_tokens, num_seqs, max_seqlen_k):
+        return ua._gfx942_2d_int8_pays(
+            SimpleNamespace(
+                num_tokens=num_tokens, num_seqs=num_seqs, max_seqlen_k=max_seqlen_k
+            )
+        )
+
+    assert [_gate_rows(c) for c in (5000, 20000, 45000, 110000)] == [382, 205, 169, 152]
+    assert pays(245, 1, 45245) and not pays(323, 1, 323)
+    # two sequences: 2 x (140 x 30300 + 1.3M) = 11.08M against rows x 30300
+    assert pays(400, 2, 30300) and not pays(360, 2, 30300)
+
+
+@pytest.mark.parametrize(
+    "rows,int8",
+    [
+        ([(_gate_rows(40000) - 1, 40000)], False),
+        ([(_gate_rows(40000), 40000)], True),
+        ([(_gate_rows(5000) - 1, 5000)], False),
+        ([(_gate_rows(5000), 5000)], True),
+        ([(60, 9000), (300, 30000)], False),
+        ([(100, 9000), (300, 30000)], True),
+    ],
+    ids=[
+        "cutoff-1 on 40k",
+        "cutoff on 40k",
+        "cutoff-1 on 5k",
+        "cutoff on 5k",
+        "two sequences, BF16",
+        "two sequences, INT8",
+    ],
+)
+def test_qk_int8_gate(rows, int8):
+    """unified_attention with qk_int8: a call under the gate keeps BF16 Q.K^T (the
+    BF16 output, bit for bit); at the gate it runs the INT8 path."""
+    b = _batch(rows, seed=41)
+    sinks, scales = _sinks(), _scales(False)
+    out = _unified_attention(b, sinks, scales, qk_int8=True)
+    bf16 = _unified_attention(b, sinks, scales)
+    i8 = _run_gfx942(b, sinks, scales, None, qk_int8=True)
+    torch.cuda.synchronize()
+    assert torch.equal(out, i8 if int8 else bf16)
+    assert not torch.equal(i8, bf16)
+
+
+@pytest.mark.parametrize("tile", [64, 128])
+@pytest.mark.parametrize(
+    "rows",
+    [[(16300, 24988)], [(17, 30), (310, 5000), (4000, 20000), (1, 3000)]],
+    ids=["16k chunk on 41k", "ragged"],
+)
+def test_k_stats(rows, tile):
+    """The qk_int8 K pass: the mean K and the per-channel scale sqrt(amax |k -
+    mean|) per sequence and KV head against torch, with a per-channel K offset, and
+    the INT8 K and its tile scales; keys past each sequence are not read."""
+    b = _batch(rows, seed=19)
+    g = torch.Generator(device="cuda").manual_seed(23)
+    off = 3.0 * torch.randn(NUM_KV_HEADS, HEAD_SIZE, device="cuda", generator=g)
+    b["k"] += off.to(torch.bfloat16)[None, None]
+    k8, ks, mean, chan = ua._gfx942_2d_quantize_k(_params(None, b=b), tile)
+    torch.cuda.synchronize()
+    bs = b["block_size"]
+    for i, n in enumerate(b["seqused_k"].tolist()):
+        blocks = b["block_table"][i, : (n + bs - 1) // bs].long()
+        K = b["k"][blocks].reshape(-1, NUM_KV_HEADS, HEAD_SIZE)[:n].float()
+        rmean = K.mean(0)
+        rchan = (
+            torch.maximum(K.amax(0) - rmean, rmean - K.amin(0)).clamp(min=1e-6).sqrt()
+        )
+        torch.testing.assert_close(mean[:, i], rmean, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(chan[:, i], rchan, rtol=1e-5, atol=1e-6)
+        x = (K - mean[:, i][None]) / chan[:, i][None]
+        t = (n + tile - 1) // tile
+        xs = torch.zeros(t * tile, NUM_KV_HEADS, HEAD_SIZE, device="cuda")
+        xs[:n] = x
+        sc = xs.view(t, tile, NUM_KV_HEADS, HEAD_SIZE).abs().amax(dim=(1, 3)) / 127
+        torch.testing.assert_close(ks[:, i, :t], sc.T, rtol=1e-5, atol=0)
+        q8 = torch.round(
+            xs.view(t, tile, NUM_KV_HEADS, HEAD_SIZE) / sc[:, None, :, None]
+        )
+        q8 = q8.clamp(-127, 127).view(-1, NUM_KV_HEADS, HEAD_SIZE)[:n]
+        d = (k8[:, i, :n].float() - q8.permute(1, 0, 2)).abs()
+        assert d.max() <= 1 and (d > 0).float().mean() < 1e-4, i
+
+
+def _horizon_batch(rows, logit=-128.0, seed=37):
+    """Every score at logit: K one vector per KV head, Q its negative multiple."""
+    b = _batch(rows, seed=seed)
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    kv = torch.nn.functional.normalize(
+        torch.randn(NUM_KV_HEADS, HEAD_SIZE, device="cuda", generator=g), dim=-1
+    )
+    b["k"][:] = (4.0 * kv).to(torch.bfloat16)[None, None]
+    kf = b["k"][0, 0].float()
+    qv = kf * (logit / (HEAD_SIZE**-0.5 * kf.pow(2).sum(-1, keepdim=True)))
+    b["q"][:] = qv.repeat_interleave(NUM_HEADS // NUM_KV_HEADS, 0).to(torch.bfloat16)[
+        None
+    ]
+    return b
+
+
+@pytest.mark.parametrize("qk_int8", [False, True], ids=["bf16", "qk_int8"])
+@pytest.mark.parametrize("use_sinks", [True, False], ids=["sinks", "no sinks"])
+def test_kv_split_rows_past_segment(use_sinks, qk_int8):
+    """A KV segment that starts inside a query block's keys: the block's first rows
+    see none of it. With every logit at -128 and no sinks, the segment stores
+    reference -inf for those rows, so the combine does not take 0 as their max and
+    underflow their real segments to 0 / 0."""
+    rows = [(4096, 16)]  # two segments of 32 tiles: 2048 lies inside a query block
+    b = _horizon_batch(rows)
+    sinks, scales = (_sinks() if use_sinks else None), _scales(False)
+    tref = _torch_ref_rows(rows, b, sinks, scales)
+    sel = ~tref.isnan()
+    out = _run_gfx942(b, sinks, scales, 2, qk_int8=qk_int8)
+    whole = _run_gfx942(b, sinks, scales, 1, qk_int8=qk_int8)
+    torch.cuda.synchronize()
+    assert not out.isnan().any()
+    assert (out.float() - tref)[sel].abs().max().item() <= REF_TOL
+    assert _within_ulp(out, whole)
