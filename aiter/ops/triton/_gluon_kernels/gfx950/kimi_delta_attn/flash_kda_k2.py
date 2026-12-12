@@ -157,8 +157,6 @@ def _issue_chunk(
     offs,
     tok_end,
     gate_stride,
-    H: gl.constexpr,
-    V: gl.constexpr,
     C: gl.constexpr,
     OUT: gl.constexpr,
     PARTS: gl.constexpr,
@@ -166,7 +164,7 @@ def _issue_chunk(
 ):
     ws_kd, ws_kr, ws_gt, ws_inv_mqk, v_input, ws_qd, gate = ws
     s_kd, s_kr, s_inv, s_v, s_gt, s_qd, s_mqk, s_g = ring
-    ws_off, cc_off, v_off, o_c_v, o_t, g_off = offs
+    ws_off, cc_off, v_off, o_c_v, o_t, g_off, stride_v = offs
     K: gl.constexpr = s_kd.shape[2]
     wi = wi.to(gl.int32)
     ck = wi * (C * K)
@@ -179,7 +177,7 @@ def _issue_chunk(
         _cp(s_inv.index(slot), ws_inv_mqk, cc_off + cc)
     if PARTS & 4:
         m_v = (o_c_v < (tok_end - t0).to(gl.int32))[:, None]
-        _cp(s_v.index(slot), v_input, v_off + (t0 * (H * V)).to(gl.int32), m_v)
+        _cp(s_v.index(slot), v_input, v_off + (t0 * stride_v).to(gl.int32), m_v)
         if OUT:
             _cp(s_qd.index(slot).reinterpret(layout=SH_FLAT), ws_qd, ws_off + ck)
             if s_inv.shape[1] == C:  # else inv | Mqk is one [2C, C] tile
@@ -204,6 +202,7 @@ def _ring_setup(
     OUT: gl.constexpr,
     NB: gl.constexpr,
     v_input,
+    stride_v,
     inv_ty: gl.constexpr,
     gate_stride=0,
     g_ty: gl.constexpr = None,
@@ -225,7 +224,8 @@ def _ring_setup(
     cc_off = _offs(L_CC, [R2, C], [C, 1])
     o_c_v = gl.arange(0, C, layout=gl.SliceLayout(1, BLK_V))
     o_w_v = i_w * BW + gl.arange(0, BW, layout=gl.SliceLayout(0, BLK_V))
-    v_off = (i_h * V + o_c_v[:, None] * (H * V) + o_w_v[None, :]).to(gl.int32)
+    # int32: rows past the step's end can wrap, but their loads are masked.
+    v_off = (i_h * V + o_c_v[:, None] * stride_v + o_w_v[None, :]).to(gl.int32)
     g_off = (i_h * V + o_c_v[:, None] * gate_stride + o_w_v[None, :]).to(gl.int32)
     o_t = gl.arange(0, 64 * NW, layout=gl.BlockedLayout([1], [64], [NW], [0]))
     s_kd = gl.allocate_shared_memory(gl.bfloat16, [NB, C, K], SH_WS)
@@ -244,7 +244,7 @@ def _ring_setup(
     if g_ty is not None:
         s_g = gl.allocate_shared_memory(g_ty, [NB, C, BW], SH_WS)
     ring = (s_kd, s_kr, s_inv, s_v, s_gt, s_qd, s_mqk, s_g)
-    return (ws_off, cc_off, v_off, o_c_v, o_t, g_off), ring
+    return (ws_off, cc_off, v_off, o_c_v, o_t, g_off, stride_v), ring
 
 
 @gluon.jit
@@ -403,6 +403,7 @@ def _cw_walk(
     seg,
     st,
     TOTAL_TILES,
+    stride_v,
     nrm,
     i_sh,
     i_w,
@@ -451,21 +452,20 @@ def _cw_walk(
         cc_off = _offs(CW_LCC, [2 * C, C], [C, 1])
         rr = gl.arange(0, C, layout=gl.SliceLayout(1, CW_LV))
         o_w_v = i_w * BW + gl.arange(0, BW, layout=gl.SliceLayout(0, CW_LV))
-        v_off = (i_h * V + rr[:, None] * (H * V) + o_w_v[None, :]).to(gl.int32)
+        o_off = (i_h * V + rr[:, None] * (H * V) + o_w_v[None, :]).to(gl.int32)
+        v_off = (i_h * V + rr[:, None] * stride_v + o_w_v[None, :]).to(gl.int32)
         g_off = (i_h * V + rr[:, None] * gate_stride + o_w_v[None, :]).to(gl.int32)
         o_t = gl.arange(0, 256, layout=CW_LG)
-        offs = (ws_off, cc_off, v_off, rr, o_t, g_off)
+        offs = (ws_off, cc_off, v_off, rr, o_t, g_off, stride_v)
         ring = (s_kd, s_kr, s_inv, s_v, s_gt, s_qd, s_inv, s_g)
         wi0 = ws0.to(gl.int32)
         if n_chunks > 0:
-            _issue_chunk(
-                ws, ring, 0, wi0, tok_base, offs, tok_end, 0, H, V, C, True, 15
-            )
+            _issue_chunk(ws, ring, 0, wi0, tok_base, offs, tok_end, 0, C, True, 15)
             # Pairs with the compute waves' pre-loop barrier.
             gl.barrier()
             j1 = gl.minimum(n_chunks - 1, 1)
             t1 = tok_base + j1 * C
-            _issue_chunk(ws, ring, 1, wi0 + j1, t1, offs, tok_end, 0, H, V, C, True, 15)
+            _issue_chunk(ws, ring, 1, wi0 + j1, t1, offs, tok_end, 0, C, True, 15)
         w_n = gl.load(norm_w + o_w_v).to(gl.float32)
         own0 = ws0 * 2 + i_w
         prt0 = ws0 * 2 + (1 - i_w)
@@ -481,7 +481,7 @@ def _cw_walk(
             norm_eps,
             tok_base,
             tok_end,
-            v_off,
+            o_off,
             rr,
         )
         for j in range(n_chunks):
@@ -498,7 +498,7 @@ def _cw_walk(
                 t2 = tok_base + (j + 2) * C
                 nb = (j + 2) % 3
                 _issue_chunk(
-                    ws, ring, nb, wi0 + j + 2, t2, offs, tok_end, 0, H, V, C, True, 15
+                    ws, ring, nb, wi0 + j + 2, t2, offs, tok_end, 0, C, True, 15
                 )
             else:
                 gl.amd.cdna4.async_copy.commit_group()
@@ -791,7 +791,7 @@ _k2_ab_fused_repr = make_kernel_repr(
 )
 
 
-@gluon.jit(repr=_k2_ab_fused_repr)
+@gluon.jit(repr=_k2_ab_fused_repr, do_not_specialize=["TOTAL_TILES"])
 def k2_ab_fused_gluon(
     ws_kd,
     ws_kr,
@@ -802,6 +802,7 @@ def k2_ab_fused_gluon(
     h_out_a,
     seg_rows,
     TOTAL_TILES,
+    stride_v,
     H: gl.constexpr,
     K: gl.constexpr,
     V: gl.constexpr,
@@ -830,7 +831,9 @@ def k2_ab_fused_gluon(
     o_k_m = gl.arange(0, K, layout=gl.SliceLayout(1, MMA))
     o_w_m = i_w * BW + gl.arange(0, BW, layout=gl.SliceLayout(0, MMA))
     inv_ty: gl.constexpr = ws_inv_mqk.dtype.element_ty
-    offs, ring = _ring_setup(i_h, i_w, H, K, V, C, BW, False, 3, v_input, inv_ty)
+    offs, ring = _ring_setup(
+        i_h, i_w, H, K, V, C, BW, False, 3, v_input, stride_v, inv_ty
+    )
     s_kd, s_kr, s_inv, s_v, s_gt, _, _, _ = ring
     ws = (ws_kd, ws_kr, ws_gt, ws_inv_mqk, v_input, ws_kd, ws_kd)
 
@@ -840,7 +843,7 @@ def k2_ab_fused_gluon(
     for q in gl.static_range(2):
         jq = gl.minimum(n_chunks - 1, q)
         t_q = tok_base + jq * C
-        _issue_chunk(ws, ring, q, ws0 + jq, t_q, offs, tok_end, 0, H, V, C, False, 15)
+        _issue_chunk(ws, ring, q, ws0 + jq, t_q, offs, tok_end, 0, C, False, 15)
     for j in range(n_chunks):
         cur = j % 3
         # Chunk j is in slot `cur`; the copy of min(j + 2, n - 1) goes to the free
@@ -850,7 +853,7 @@ def k2_ab_fused_gluon(
         nb = (j + 2) % 3
         tn = tok_base + jn * C
         nxt = (ws, ring, nb, ws0 + jn, tn, offs, tok_end, 0)
-        _issue_chunk(*nxt, H, V, C, False, 1)
+        _issue_chunk(*nxt, C, False, 1)
         kd_a = gl.amd.cdna4.async_copy.load_shared_relaxed(
             s_kd.index(cur), gl.DotOperandLayout(0, MMA, 8)
         )
@@ -870,10 +873,10 @@ def k2_ab_fused_gluon(
         # Two independent chains, so the scheduler interleaves their MFMAs.
         u_b, _h = _solve_u(h_b, kd_a, inv_a, b_v, MMA, True)
         h_b = _update(h_b, kr_a, u_b, gt, MMA)
-        _issue_chunk(*nxt, H, V, C, False, 2)
+        _issue_chunk(*nxt, C, False, 2)
         u_a, _h = _solve_u(h_a, kd_a, inv_a, b_v, MMA, False)
         h_a = _update(h_a, kr_a, u_a, gt, MMA)
-        _issue_chunk(*nxt, H, V, C, False, 12)
+        _issue_chunk(*nxt, C, False, 12)
 
     s_base = (i_seg * H + i_h) * (K * V)
     gl.amd.cdna4.async_copy.wait_group(0)
@@ -917,7 +920,11 @@ _k2_c_repr = make_kernel_repr(
 )
 
 
-@gluon.jit(repr=_k2_c_repr)
+@gluon.jit(
+    repr=_k2_c_repr,
+    do_not_specialize=["TOTAL_TILES", "n_str", "NH"],
+    do_not_specialize_on_alignment=["state_indices", "has_initial_state"],
+)
 def k2_c_gluon(
     ws_kd,
     ws_qd,
@@ -939,6 +946,7 @@ def k2_c_gluon(
     has_initial_state,
     cache_stride,
     TOTAL_TILES,
+    stride_v,
     H: gl.constexpr,
     K: gl.constexpr,
     V: gl.constexpr,
@@ -1008,7 +1016,7 @@ def k2_c_gluon(
             st = (state_cache, state_indices, has_initial_state, cache_stride)
             seg = (seg_chunk_base, seg_nchunks, seg_tok_base, seg_tok_end, seg_seq)
             nrm = (norm_w, gate_stride, norm_eps, xbuf, ep)
-            _cw_walk(ws, out, seg, st, TOTAL_TILES, nrm, i_sh, i_w, H, V, C)
+            _cw_walk(ws, out, seg, st, TOTAL_TILES, stride_v, nrm, i_sh, i_w, H, V, C)
         return
     if SCW:
         scan = (A_seg, b_seg, h0 if HAS_H0 else A_seg, seq_seg_off, NH)
@@ -1104,7 +1112,7 @@ def k2_c_gluon(
     NBC: gl.constexpr = 2 if NORM else 3
     g_ty: gl.constexpr = gate.dtype.element_ty if NORM else None
     offs, ring = _ring_setup(
-        i_h, i_w, H, K, V, C, BW, True, NBC, v_input, inv_ty, gate_stride, g_ty
+        i_h, i_w, H, K, V, C, BW, True, NBC, v_input, stride_v, inv_ty, gate_stride, g_ty
     )
     s_kd, s_kr, s_inv, s_v, s_gt, s_qd, s_mqk, s_g = ring
     ws = (ws_kd, ws_kr, ws_gt, ws_inv_mqk, v_input, ws_qd, gate if NORM else v_input)
@@ -1148,8 +1156,6 @@ def k2_c_gluon(
             offs,
             tok_end,
             gate_stride,
-            H,
-            V,
             C,
             True,
             15,
@@ -1178,8 +1184,6 @@ def k2_c_gluon(
                     offs,
                     tok_end,
                     gate_stride,
-                    H,
-                    V,
                     C,
                     True,
                     15,
@@ -1192,7 +1196,7 @@ def k2_c_gluon(
             gl.amd.cdna4.async_copy.wait_group(1)
             jn = gl.minimum(j + 2, n_chunks - 1)
             nxt = (ws, ring, (j + 2) % 3, ws0 + jn, tok_base + jn * C, offs, tok_end)
-            _issue_chunk(*nxt, 0, H, V, C, True, 1)
+            _issue_chunk(*nxt, 0, C, True, 1)
 
         t0 = tok_base + j * C
         kd_a = gl.amd.cdna4.async_copy.load_shared_relaxed(
@@ -1211,7 +1215,7 @@ def k2_c_gluon(
         # projection to keep the next state and kr out of registers meanwhile.
         big_u, h_op = _solve_u(h, kd_a, inv_a, b_v, MMA, True)
         if not NORM:
-            _issue_chunk(*nxt, 0, H, V, C, True, 2)
+            _issue_chunk(*nxt, 0, C, True, 2)
         qd_a = gl.amd.cdna4.async_copy.load_shared_relaxed(
             s_qd.index(cur), gl.DotOperandLayout(0, MMA, 8)
         )
@@ -1244,7 +1248,7 @@ def k2_c_gluon(
                     h, ckpt_state + ckpt_off + i_h * (V * K), s_off_vk
                 )
         if not NORM:
-            _issue_chunk(*nxt, 0, H, V, C, True, 12)
+            _issue_chunk(*nxt, 0, C, True, 12)
     if NORM:  # noqa: SIM102
         if n_chunks > 0:
             o_n = _gnorm(o_p, _rowss_get(s_ss, MT), g_p, w_n, norm_eps, V)
@@ -1282,6 +1286,7 @@ def gluon_k2_ab_fused(
     h_out_a,
     seg_rows,
     TOTAL_TILES,
+    stride_v,
     H,
     K,
     V,
@@ -1300,6 +1305,7 @@ def gluon_k2_ab_fused(
         h_out_a=h_out_a,
         seg_rows=seg_rows,
         TOTAL_TILES=TOTAL_TILES,
+        stride_v=stride_v,
         H=H,
         K=K,
         V=V,
@@ -1333,6 +1339,7 @@ def gluon_k2_c(
     has_initial_state,
     cache_stride,
     TOTAL_TILES,
+    stride_v,
     H,
     K,
     V,
@@ -1386,6 +1393,7 @@ def gluon_k2_c(
         has_initial_state=has_initial_state,
         cache_stride=cache_stride,
         TOTAL_TILES=TOTAL_TILES,
+        stride_v=stride_v,
         H=H,
         K=K,
         V=V,
