@@ -644,6 +644,45 @@ def assertAllclose(a, b, rtol=1e-2, atol=1e-2, tol_err_ratio=0.05, msg="", **kwa
     return ratio
 
 
+def as_rows(t):
+    """One row per trailing vector, or None when there is no such axis.
+
+    Rank 2 is already ``[rows, cols]``. A higher rank keeps its last
+    dimension as the feature axis and collapses the leading ones, so
+    ``[token, topk, inter]`` becomes ``[token * topk, inter]``. Rank below
+    2 returns None rather than inventing a feature axis.
+    """
+    if t is None or t.dim() < 2:
+        return None
+    return t.reshape(-1, t.shape[-1])
+
+
+def worst_row_cos_diff(x, y):
+    """Largest per-row ``1 - 2<x, y> / (<x, x> + <y, y>)`` over every row.
+
+    A whole-tensor score divides a defect confined to a few rows by the
+    energy of every other row: zeroing a fraction ``f`` of equal-energy rows
+    scores ``f / (2 - f)``. Scoring rows separately and taking the worst
+    gives a zeroed row 1.0 regardless of its neighbours.
+
+    ``x`` and ``y`` are 2-D float64 ``[rows, cols]``; dropping padding rows is
+    the caller's job. A row that is zero in both scores 0, and 0 rows score
+    0.0. The score is scale-invariant, so the denominator is clamped only at
+    the smallest normal number, so that a row that underflows cannot divide
+    by 0.
+    """
+    if x.shape[0] == 0:
+        return 0.0
+    num = 2.0 * (x * y).sum(dim=1)
+    den = torch.clamp(
+        (x * x).sum(dim=1) + (y * y).sum(dim=1), min=torch.finfo(x.dtype).tiny
+    )
+    score = 1.0 - num / den
+    both_zero = (x == 0).all(dim=1) & (y == 0).all(dim=1)
+    score = torch.where(both_zero, torch.zeros_like(score), score)
+    return float(score.max().item())
+
+
 def tensor_dump(x: torch.Tensor, name: str, dir="./"):
     x_cpu = x.cpu().view(torch.uint8)
     filename = f"{dir}/{name}.bin"

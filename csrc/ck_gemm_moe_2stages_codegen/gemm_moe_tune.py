@@ -113,6 +113,7 @@ from aiter.ops.shuffle import (
     shuffle_weight_a8w4_gfx942,
     shuffle_weight_a16w4,
 )
+from aiter.test_common import as_rows, worst_row_cos_diff
 from aiter.utility import fp4_utils
 from aiter.utility.base_tuner import TunerCommon
 from aiter.utility.dtypes import str2ActivationType, str2Dtype
@@ -180,6 +181,35 @@ TUNE_MOE_EXPERT_BALANCE = (
 )
 
 COS_DIFF_THRESHOLD = 1e-1
+
+_row_fallback_shapes = set()
+
+
+def _with_worst_row(ref_rows, res_rows, cos_diff):
+    """The whole-tensor ``cos_diff``, raised to the worst row's score.
+
+    The whole-tensor score lets a candidate zero up to 18% of its rows and
+    still pass ``COS_DIFF_THRESHOLD``. Taking the max can only reject a
+    candidate, never accept one the whole-tensor score rejected. When there
+    is no common row axis (rank below 2, or a packed result against an
+    unpacked reference), the whole-tensor score stands, logged once per
+    shape pair since every candidate of a shape lands here.
+    """
+    if ref_rows is None or res_rows is None or ref_rows.shape != res_rows.shape:
+        shapes = (
+            None if ref_rows is None else tuple(ref_rows.shape),
+            None if res_rows is None else tuple(res_rows.shape),
+        )
+        if shapes not in _row_fallback_shapes:
+            _row_fallback_shapes.add(shapes)
+            from aiter import logger
+
+            logger.warning(
+                f"cos_diff: no common row axis, whole-tensor score only: "
+                f"{shapes[0]} vs {shapes[1]}"
+            )
+        return cos_diff
+    return max(cos_diff, worst_row_cos_diff(ref_rows, res_rows))
 
 
 _TUNE_EXCLUDE_KERNEL_PATTERNS = [
@@ -488,9 +518,11 @@ def _a16w_sorted_cos(ref, res, msg="", printLog=True):
     valid = (ref.abs().sum(dim=1) > 0).nonzero(as_tuple=True)[0]
     if valid.numel() == 0:
         return 1.0
-    x = ref[valid].double().flatten()
-    y = res[:n][valid].double().flatten()
+    ref_rows = ref[valid].double()
+    res_rows = res[:n][valid].double()
+    x, y = ref_rows.flatten(), res_rows.flatten()
     cos_diff = 1 - 2 * (x * y).sum().item() / max((x * x + y * y).sum().item(), 1e-12)
+    cos_diff = _with_worst_row(ref_rows, res_rows, cos_diff)
     if printLog:
         tag = "passed~" if cos_diff < COS_DIFF_THRESHOLD else "failed!"
         print(f"{msg}[cosine_diff={cos_diff:.6f} {tag}]")
@@ -595,16 +627,45 @@ def _to_f64_flat(t):
     return t.double().flatten()
 
 
+def _to_f64_rows(t):
+    """Same decode as ``_to_f64_flat``, then one row per trailing vector.
+
+    ``as_rows`` keeps the last dimension as the feature axis, so a fused
+    stage-1 tensor ``[token, topk, inter]`` is scored per route. Collapsing
+    only ``shape[0]`` would score a whole token. Rank below 2 returns None
+    and the caller falls back, rather than inventing a feature axis.
+
+    fp4x2 is unpacked along its last axis before that split. The packed
+    width is two codes per byte, not the route's feature axis, and
+    ``fp4x2.double()`` faults the queue.
+    """
+    if t.dim() < 2:
+        return None
+    if t.dtype == dtypes.fp4x2:
+        b = t.contiguous().view(torch.uint8)
+        lut = torch.tensor(_E2M1_LUT, device=b.device, dtype=torch.float64)
+        t = torch.stack(
+            [lut[(b & 0xF).long()], lut[((b >> 4) & 0xF).long()]], dim=-1
+        ).flatten(-2)
+    else:
+        t = t.double()
+    return as_rows(t)
+
+
 def cosine_diff_compare(ref, res, msg="", printLog=True):
     from aiter import logger
 
-    x = _to_f64_flat(ref)
-    y = _to_f64_flat(res)
+    ref_rows = _to_f64_rows(ref)
+    res_rows = _to_f64_rows(res)
+    # One float64 decode per tensor: the flat view shares the rows' storage.
+    x = _to_f64_flat(ref) if ref_rows is None else ref_rows.flatten()
+    y = _to_f64_flat(res) if res_rows is None else res_rows.flatten()
     # Keep the reduction and ratio on the accelerator. Only the final scalar is
     # copied to the host, where Python needs it for immediate fail-fast control.
     cos_diff = (
         1 - 2 * (x * y).sum() / torch.clamp((x * x + y * y).sum(), min=1e-12)
     ).item()
+    cos_diff = _with_worst_row(ref_rows, res_rows, cos_diff)
     if printLog:
         if cos_diff < COS_DIFF_THRESHOLD:
             logger.info(f"{msg}[cosine_diff={cos_diff:.6f} \033[32mpassed~\033[0m]")
@@ -616,9 +677,12 @@ def cosine_diff_compare(ref, res, msg="", printLog=True):
 
 def limit_cosine_diff_compare(ref, res, msg="", printLog=True):
     # A tiny swiglu_limit makes correct outputs tiny or all zero, which the
-    # 1e-12 floor in cosine_diff_compare rejects, so normalize first.
-    x = _to_f64_flat(ref)
-    y = _to_f64_flat(res)
+    # 1e-12 floor in cosine_diff_compare rejects, so normalize first. Keep the
+    # row axis so the worst-row score still applies.
+    x = _to_f64_rows(ref)
+    y = _to_f64_rows(res)
+    if x is None or y is None:
+        x, y = _to_f64_flat(ref), _to_f64_flat(res)
     scale = torch.maximum(x.abs().max(), y.abs().max())
     if scale.item() == 0:
         return 0.0
