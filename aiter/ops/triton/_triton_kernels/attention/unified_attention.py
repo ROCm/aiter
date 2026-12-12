@@ -1232,6 +1232,247 @@ def kernel_unified_attention(
         )
 
 
+@triton.jit
+def _decode_2h_accumulate(
+    query_ptr,
+    key_cache_ptr,
+    value_cache_ptr,
+    block_tables_ptr,
+    pair_idx,
+    seq_idx,
+    seq_len,
+    segm_tile_start,
+    tile_end,
+    qk_scale,
+    block_table_stride,
+    query_stride_0,
+    query_stride_1,
+    stride_k_cache_0,
+    stride_k_cache_1,
+    stride_v_cache_0,
+    stride_v_cache_1,
+    M,
+    ISOLATE_HEADS: tl.constexpr,
+):
+    HD: tl.constexpr = 64
+    TILE: tl.constexpr = 64
+    offs_m = tl.arange(0, 16)
+    offs_d2 = tl.arange(0, 2 * HD)
+    offs_t = tl.arange(0, TILE)
+    q_head = pair_idx * 16 + offs_m
+    q_row_offset = seq_idx * query_stride_0 + q_head[:, None] * query_stride_1
+    if ISOLATE_HEADS:
+        Q = tl.load(query_ptr + q_row_offset + tl.arange(0, HD)[None, :])
+    else:
+        # Block-diagonal Q places each row in its KV head's 64 input columns.
+        own = (offs_d2[None, :] // HD) == (offs_m[:, None] // 8)
+        Q = tl.load(
+            query_ptr + q_row_offset + (offs_d2[None, :] % HD), mask=own, other=0.0
+        )
+
+    L = tl.full([16], 1.0, dtype=tl.float32)
+    acc = tl.zeros([16, 2 * HD], dtype=tl.float32)
+
+    # in-page offsets of the two heads (adjacent in NHD: 128 contiguous bytes a token)
+    kv_head0 = pair_idx * 2
+    if ISOLATE_HEADS:
+        # Put the two heads on the output axis so each score only consumes its
+        # own head's keys. Select the matching group before softmax.
+        offs_t2 = tl.arange(0, 2 * TILE)
+        k_off_page = (
+            (kv_head0 + offs_t2[None, :] // TILE) * HD
+            + tl.arange(0, HD)[:, None]
+            + (offs_t2[None, :] % TILE) * stride_k_cache_1
+        )
+    else:
+        k_off_page = (
+            kv_head0 * HD + offs_d2[:, None] + offs_t[None, :] * stride_k_cache_1
+        )
+    v_off_page = (
+        kv_head0 * HD + offs_t[:, None] * stride_v_cache_1 + offs_d2[None, :]
+    )  # [64, 128]
+    block_table_offset = seq_idx * block_table_stride
+
+    for j in range(segm_tile_start, tile_end):
+        page = tl.load(block_tables_ptr + block_table_offset + j).to(tl.int64)
+        K = tl.load(
+            key_cache_ptr + page * stride_k_cache_0 + k_off_page, cache_modifier=".cg"
+        ).to(Q.dtype)
+        V = tl.load(
+            value_cache_ptr + page * stride_v_cache_0 + v_off_page, cache_modifier=".cg"
+        ).to(Q.dtype)
+        scores = tl.dot(Q, K)
+        if ISOLATE_HEADS:
+            scores_by_head = tl.reshape(scores, (16, 2, TILE))
+            scores_even, scores_odd = tl.split(tl.permute(scores_by_head, (0, 2, 1)))
+            scores = tl.where(offs_m[:, None] < 8, scores_even, scores_odd)
+        S = qk_scale * scores
+        if (j + 1) * TILE > seq_len:
+            S = tl.where((j * TILE + offs_t)[None, :] < seq_len, S, float("-inf"))
+        m_j = tl.maximum(M, tl.max(S, axis=1))
+        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+        P = tl.math.exp2(S - m_j[:, None])
+        l_j = tl.sum(P, axis=1)
+        alpha = tl.math.exp2(M - m_j)
+        acc = acc * alpha[:, None]
+        L = L * alpha + l_j
+        M = m_j
+        acc = tl.dot(P.to(V.dtype), V, acc=acc)  # [16, 128]
+
+    return M, L, acc
+
+
+kernel_unified_attention_decode_2h_repr = make_kernel_repr(
+    "kernel_unified_attention_decode_2h",
+    [
+        "num_query_heads",
+        "NUM_SEGMENTS_PER_SEQ",
+        "num_warps",
+        "waves_per_eu",
+        "num_stages",
+        "IS_Q_FP8",
+        "USE_SINKS",
+    ],
+)
+
+
+@triton.jit(repr=kernel_unified_attention_decode_2h_repr)
+def kernel_unified_attention_decode_2h(
+    segm_output_ptr,  # [num_seqs, num_query_heads, NUM_SEGMENTS_PER_SEQ, 64] fp32
+    segm_max_ptr,  # [num_seqs, num_query_heads, NUM_SEGMENTS_PER_SEQ] fp32
+    segm_expsum_ptr,  # [num_seqs, num_query_heads, NUM_SEGMENTS_PER_SEQ] fp32
+    query_ptr,  # [num_seqs, num_query_heads, 64], one decode token per seq
+    key_cache_ptr,  # [num_blks, 64, num_kv_heads, 64] fp8, contiguous
+    value_cache_ptr,  # [num_blks, 64, num_kv_heads, 64] fp8, contiguous
+    sink_ptr,  # [num_query_heads] or None
+    block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
+    seq_lens_ptr,  # [num_seqs]
+    scale,  # float32
+    q_descale_ptr,
+    k_descale_ptr,
+    v_descale_ptr,
+    num_query_heads: tl.constexpr,
+    block_table_stride: tl.int64,
+    query_stride_0: tl.int64,
+    query_stride_1: tl.int64,
+    stride_k_cache_0: tl.int64,
+    stride_k_cache_1: tl.int64,
+    stride_v_cache_0: tl.int64,
+    stride_v_cache_1: tl.int64,
+    NUM_SEGMENTS_PER_SEQ: tl.constexpr,
+    USE_SINKS: tl.constexpr,
+    IS_Q_FP8: tl.constexpr,
+):
+    """Write split partials for two adjacent GQA-8 KV heads.
+
+    The first pass uses block-diagonal QK. A NaN in the online exp-sum triggers
+    head-local replay of the segment before its partials are stored. The trigger
+    relies on NaN-preserving floating-point math.
+    """
+    HD: tl.constexpr = 64
+    TILE: tl.constexpr = 64
+    # split KV only: the reduce normalises (the wrapper routes NUM_SEGMENTS > 1 here)
+    tl.static_assert(NUM_SEGMENTS_PER_SEQ > 1)
+    pair_idx = tl.program_id(0)
+    seq_idx = tl.program_id(1)
+    segm_idx = tl.program_id(2)
+    RCP_LN2 = 1.4426950408889634
+    qk_scale = scale * RCP_LN2
+
+    seq_len = tl.load(seq_lens_ptr + seq_idx)
+    tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE)
+    segm_tile_start = segm_idx * tiles_per_segment
+    if segm_tile_start * TILE >= seq_len:
+        return
+    num_tiles = cdiv_fn(seq_len, TILE)
+    tile_end = tl.minimum(segm_tile_start + tiles_per_segment, num_tiles)
+
+    offs_m = tl.arange(0, 16)
+    q_head = pair_idx * 16 + offs_m
+    if USE_SINKS:
+        if segm_idx == 0:
+            initial_max = tl.load(sink_ptr + q_head).to(tl.float32) * RCP_LN2
+        else:
+            initial_max = tl.full([16], float("-inf"), dtype=tl.float32)
+    else:
+        initial_max = tl.full([16], float("-inf"), dtype=tl.float32)
+    if q_descale_ptr is not None:
+        qk_scale = qk_scale * tl.load(q_descale_ptr)
+    if k_descale_ptr is not None:
+        qk_scale = qk_scale * tl.load(k_descale_ptr)
+    out_factor: tl.float32 = 1.0
+    if v_descale_ptr is not None:
+        out_factor = tl.load(v_descale_ptr)
+
+    M, L, acc = _decode_2h_accumulate(
+        query_ptr,
+        key_cache_ptr,
+        value_cache_ptr,
+        block_tables_ptr,
+        pair_idx,
+        seq_idx,
+        seq_len,
+        segm_tile_start,
+        tile_end,
+        qk_scale,
+        block_table_stride,
+        query_stride_0,
+        query_stride_1,
+        stride_k_cache_0,
+        stride_k_cache_1,
+        stride_v_cache_0,
+        stride_v_cache_1,
+        initial_max,
+        False,
+    )
+    # A live NaN in QK makes its row's online exp-sum NaN through the end of
+    # the segment. Replay those segments with head-local scores before storing.
+    has_nan = tl.max((L != L).to(tl.int32), axis=0)  # noqa: PLR0124
+    if has_nan:
+        M, L, acc = _decode_2h_accumulate(
+            query_ptr,
+            key_cache_ptr,
+            value_cache_ptr,
+            block_tables_ptr,
+            pair_idx,
+            seq_idx,
+            seq_len,
+            segm_tile_start,
+            tile_end,
+            qk_scale,
+            block_table_stride,
+            query_stride_0,
+            query_stride_1,
+            stride_k_cache_0,
+            stride_k_cache_1,
+            stride_v_cache_0,
+            stride_v_cache_1,
+            initial_max,
+            True,
+        )
+
+    acc = acc * out_factor
+    # keep each row's own head half: [16, 2, 64] -> [16, 64]
+    acc3 = tl.reshape(acc, (16, 2, HD))
+    sel = tl.arange(0, 2)[None, :, None] == (offs_m // 8)[:, None, None]
+    out = tl.sum(tl.where(sel, acc3, 0.0), axis=1)
+    offs_d = tl.arange(0, HD)
+    segm_output_offset = (
+        seq_idx.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HD)
+        + q_head[:, None] * (NUM_SEGMENTS_PER_SEQ * HD)
+        + segm_idx * HD
+        + offs_d[None, :]
+    )
+    tl.store(segm_output_ptr + segm_output_offset, out)
+    segm_offset = (
+        seq_idx.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ)
+        + q_head * NUM_SEGMENTS_PER_SEQ
+        + segm_idx
+    )
+    tl.store(segm_max_ptr + segm_offset, M)
+    tl.store(segm_expsum_ptr + segm_offset, L)
+
+
 _reduce_segments_repr = make_kernel_repr(
     "reduce_segments",
     [
