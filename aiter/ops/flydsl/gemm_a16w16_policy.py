@@ -17,6 +17,8 @@ from .kernels.gemm_a16w16_gfx950 import (
     GEMM_A16W16_DTYPE_BF16,
     GEMM_A16W16_DTYPE_FP16,
     GEMM_A16W16_DTYPE_FP32,
+    SPLIT_K_WORKSPACE_MAX_ELEMS,
+    split_k_workspace_supported,
     validate_gemm_a16w16_candidate,
 )
 from .kernels.gemm_a16w16_kernel_gfx1250 import LDS_PAD_A, LDS_PAD_B
@@ -155,22 +157,32 @@ class GemmConfigPruner:
                 config["k_waves"],
             ) == (256, 256, 64, 2, 2, 4, 1)
             # HTI tiles validated on Kimi-K3 shapes: 256x256 with no split-K,
-            # and 192x128x128 with Group-M 4.
+            # 256x256 with a workspace split-K, and 192x128x128 with Group-M 4.
             validated_half_tile = (
-                hti_256
-                and config["split_k"] == 1
-                and config["group_m"] in (0, 1, 2, 4, 8, 16)
-            ) or (
-                hti
-                and config["group_m"] == 4
-                and (
-                    config["block_m"],
-                    config["block_n"],
-                    config["block_k"],
-                    config["m_waves"],
-                    config["n_waves"],
+                (
+                    hti_256
+                    and config["split_k"] == 1
+                    and config["group_m"] in (0, 1, 2, 4, 8, 16)
                 )
-                == (192, 128, 128, 2, 4)
+                or (
+                    hti_256
+                    and config["split_k"] > 1
+                    and config["group_m"] in (0, 4, 8, 16)
+                    and config["split_k"] * self.m * self.n
+                    <= SPLIT_K_WORKSPACE_MAX_ELEMS
+                )
+                or (
+                    hti
+                    and config["group_m"] == 4
+                    and (
+                        config["block_m"],
+                        config["block_n"],
+                        config["block_k"],
+                        config["m_waves"],
+                        config["n_waves"],
+                    )
+                    == (192, 128, 128, 2, 4)
+                )
             )
             near_cu_count = (
                 iou >= 0.90 and tiles * 4 >= num_cus * 3 and tiles * 4 <= num_cus * 5
@@ -464,15 +476,34 @@ def get_flydsl_a16w16_configs(
         if config["block_m"] not in _WIDE_GRID_BLOCK_M
     }
 
+    def fits_workspace(split_k):
+        return split_k * m * n <= SPLIT_K_WORKSPACE_MAX_ELEMS
+
     # Tiles outside the grid: (block_m, block_n, stages, split_k, m_waves,
     # n_waves, k_waves, group_m, use_half_tile_interleaved), block_k 64.
     added = [(256, 256, 2, 1, 2, 4, 1, group_m, True) for group_m in (1, 2, 8, 16)]
+    added += [
+        (256, 256, 2, split_k, 2, 4, 1, group_m, True)
+        for split_k in split_k_candidates[1:]
+        if fits_workspace(split_k)
+        for group_m in (8, 16)
+    ]
     if m <= 320 and k % 5 == 0:
         added.append((320, 192, 2, 5, 4, 2, 1, 0, False))
+    added += [
+        (320, 192, 2, split_k, 4, 4, 1, 0, False)
+        for split_k in (2, 4)
+        if k % split_k == 0 and fits_workspace(split_k)
+    ]
     if 384 < m <= 400 and k % 4 == 0:
         added.append((400, 128, 2, 4, 5, 2, 1, 0, False))
     if m <= 320 and k % 7 == 0:
         added.append((320, 192, 2, 7, 4, 4, 1, 0, False))
+    if k % 7 == 0 and fits_workspace(7):
+        added += [
+            (256, 256, 2, 7, 4, 2, 1, 0, False),
+            (256, 256, 2, 7, 2, 4, 1, 0, False),
+        ]
     if 320 < m <= 384 and k % 7 == 0:
         added.append((384, 192, 2, 7, 8, 1, 1, 0, False))
     added += [
@@ -578,6 +609,15 @@ def get_flydsl_a16w16_configs(
                     for nt in (False, True)
                     if stride or nt
                 )
+
+        # Atomic and workspace reductions trade launch count for traffic.
+        # Validate workspace independently because an unsafe HTI atomic base
+        # can still have a safe workspace reduction.
+        workspace_config = {**validation_config, "use_split_k_workspace": True}
+        if split_k_workspace_supported(
+            m, n, config["split_k"], out_dtype_id, has_bias
+        ) and validate_gemm_a16w16_candidate(m, n, k, workspace_config):
+            valid_configs.append({**config, "use_split_k_workspace": True})
     skinny_configs = []
     if dtype == out_dtype == torch.bfloat16 and not has_bias and 0 < m <= 128:
         # The public wrapper and tuned-name parser already support skinny,

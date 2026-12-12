@@ -46,6 +46,7 @@ def _fake_gfx950_param(m, n, k, kwargs):
         in_data_bytes=2,
         use_half_tile_interleaved=kwargs["use_half_tile_interleaved"],
         is_split_k=kwargs["split_k"] > 1,
+        use_split_k_workspace=kwargs.get("use_split_k_workspace", False),
         m_waves=kwargs["m_waves"],
         n_waves=kwargs["n_waves"],
         mma_m=16,
@@ -113,7 +114,14 @@ _GFX950_KEPT_TILES = (
     ((4032, 2880, 7168), _tile(192, 256, 2, 1, 4, 4, 0)),
     ((279, 7168, 35840), _tile(320, 192, 2, 5, 4, 2, 0)),
     ((312, 6288, 7168), _tile(320, 192, 2, 7, 4, 4, 0)),
+    ((264, 8448, 7168), _tile(320, 192, 2, 4, 4, 4, 0)),
+    ((248, 8448, 7168), _tile(256, 256, 2, 7, 4, 2, 0)),
+    ((255, 8448, 7168), _tile(256, 256, 2, 7, 2, 4, 0)),
+    ((288, 8448, 7168), _tile(320, 192, 2, 4, 4, 4, 0)),
+    ((706, 2880, 7168), _tile(256, 256, 2, 7, 4, 2, 0)),
+    ((1152, 2112, 7168), _tile(320, 192, 2, 4, 4, 4, 0)),
     ((386, 6288, 7168), _tile(400, 128, 2, 4, 5, 2, 0)),
+    ((522, 8448, 7168), _tile(320, 192, 2, 2, 4, 4, 0)),
     ((322, 6288, 7168), _tile(384, 192, 2, 7, 8, 1, 0)),
     ((4033, 2880, 7168), _tile(256, 192, 2, 1, 4, 4, 0)),
     ((5382, 2112, 7168), _tile(256, 192, 2, 1, 4, 4, 0)),
@@ -136,6 +144,7 @@ _GFX950_KEPT_TILES = (
     # A large M keeps wide tiles for a ragged N.
     ((15360, 2112, 7168), {"block_n": 256}),
     *(((1798, 6288, 7168), {**_HTI_256, "group_m": g}) for g in (0, 1, 2, 4, 8, 16)),
+    ((252, 20480, 7168), {**_HTI_256, "split_k": 2, "group_m": 8}),
     (
         (2689, 1536, 7168),
         {**_HTI_256, "block_m": 192, "block_n": 128, "block_k": 128, "group_m": 4},
@@ -723,7 +732,7 @@ class TestGfx950FlydslMemoryCandidates(unittest.TestCase):
             if config.get("policy") == "sk"
             or (config["block_m"], config["block_n"]) == (128, 96)
         ]
-        self.assertEqual(len(derived), 7)
+        self.assertEqual(len(derived), 8)
         copied = {
             (config["block_m"], config["block_n"])
             for config in configs
@@ -733,7 +742,17 @@ class TestGfx950FlydslMemoryCandidates(unittest.TestCase):
         self.assertIn({**wide, "block_n": 80}, configs)
         self.assertFalse(
             any(
-                config.get("use_half_tile_interleaved") and config["split_k"] > 1
+                config.get("use_half_tile_interleaved")
+                and config["split_k"] > 1
+                and not config.get("use_split_k_workspace")
+                for config in configs
+            )
+        )
+        self.assertTrue(
+            any(
+                config.get("use_half_tile_interleaved")
+                and config["split_k"] > 1
+                and config.get("use_split_k_workspace")
                 for config in configs
             )
         )
@@ -753,12 +772,96 @@ class TestGfx950FlydslMemoryCandidates(unittest.TestCase):
 
 
 class TestGfx950FlydslCandidates(unittest.TestCase):
+    def test_internal_kernel_name_separates_code_changing_fields(self):
+        from aiter.ops.flydsl.kernels.gemm_a16w16_gfx950 import (
+            GEMM_A16W16_DTYPE_BF16,
+            make_gemm_a16w16_gfx950_kernel_name,
+            make_gemm_a16w16_gfx950_param,
+        )
+
+        bf16 = GEMM_A16W16_DTYPE_BF16
+
+        def make(**kwargs):
+            return make_gemm_a16w16_gfx950_param(
+                bf16,
+                bf16,
+                **kwargs,
+            )
+
+        atomic = make(
+            block_m=256,
+            block_n=256,
+            split_k=4,
+            use_half_tile_interleaved=True,
+        )
+        workspace = make(
+            block_m=256,
+            block_n=256,
+            split_k=4,
+            use_half_tile_interleaved=True,
+            use_split_k_workspace=True,
+        )
+        atomic_name = make_gemm_a16w16_gfx950_kernel_name(atomic)
+        workspace_name = make_gemm_a16w16_gfx950_kernel_name(workspace)
+        self.assertNotEqual(atomic_name, workspace_name)
+        self.assertNotIn("_skws", atomic_name)
+        self.assertIn("_skws", workspace_name)
+        self.assertTrue(atomic_name.endswith("_phti"))
+        self.assertTrue(workspace_name.endswith("_phti"))
+
+    def test_aot_specialization_key_separates_reduction_and_device(self):
+        from aiter.ops.flydsl.kernels import gemm_a16w16_gfx950 as kernel
+
+        bf16 = kernel.GEMM_A16W16_DTYPE_BF16
+        base = {
+            "in_dtype_id": bf16,
+            "out_dtype_id": bf16,
+            "block_m": 256,
+            "block_n": 256,
+            "block_k": 64,
+            "stages": 2,
+            "split_k": 4,
+            "m_waves": 2,
+            "n_waves": 4,
+            "k_waves": 1,
+            "group_m": 0,
+            "use_half_tile_interleaved": True,
+            "a_is_transposed": False,
+            "b_is_transposed": True,
+            "has_bias": False,
+        }
+
+        def specialization_key(workspace, device):
+            items = tuple(sorted({**base, "use_split_k_workspace": workspace}.items()))
+            param = kernel._gemm_a16w16_gfx950_param_for(items)
+            return items, (kernel._PARAM_ITEMS[id(param)], torch.device(device))
+
+        atomic_items, atomic_key = specialization_key(False, "cuda:0")
+        workspace_items, workspace_key = specialization_key(True, "cuda:0")
+        _, other_device_key = specialization_key(True, "cuda:1")
+        self.assertEqual(atomic_key[0], atomic_items)
+        self.assertEqual(workspace_key[0], workspace_items)
+        self.assertNotEqual(atomic_key, workspace_key)
+        self.assertNotEqual(workspace_key, other_device_key)
+
+        binding = getattr(kernel.gemm_a16w16_gfx950, "_aiter_aot", None)
+        self.assertTrue(binding)
+        self.assertEqual(binding.key, ())
+        self.assertEqual(binding.cache.name, "gemm_a16w16_gfx950")
+
+        # The workspace reduction has its own cache, one launcher per split_k.
+        reduce = kernel._split_k_reduce_launcher
+        self.assertEqual(reduce.aot_cache.name, "gemm_a16w16_splitk_reduce_gfx950")
+        self.assertIs(reduce.lazy(4), reduce.lazy(4))
+        self.assertIsNot(reduce.lazy(4), reduce.lazy(5))
+
     def test_catalog_safety_boundaries(self):
         from aiter.ops.flydsl.kernels import gemm_a16w16_gfx950 as kernel
 
         base = SimpleNamespace(
             use_half_tile_interleaved=False,
             is_split_k=False,
+            use_split_k_workspace=False,
             block_m=128,
             block_n=128,
             block_k=64,
@@ -784,6 +887,11 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
             }
         )
         self.assertIsNone(validate(hti_atomic))
+        hti_workspace = SimpleNamespace(
+            **{**vars(hti_atomic), "use_split_k_workspace": True}
+        )
+        self.assertIs(validate(hti_workspace), hti_workspace)
+
         ragged = SimpleNamespace(
             **{
                 **vars(base),
@@ -826,6 +934,75 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
         )
         self.assertIs(validate(accumulator_boundary), accumulator_boundary)
 
+    def test_split_k_workspace_boundary_and_fallbacks(self):
+        from aiter.ops.flydsl.gemm_kernels import (
+            flydsl_hgemm_kernel_name,
+            get_flydsl_hgemm_kernel_params,
+        )
+        from aiter.ops.flydsl.kernels.gemm_a16w16_gfx950 import (
+            GEMM_A16W16_DTYPE_BF16,
+            GEMM_A16W16_DTYPE_FP32,
+            split_k_workspace_supported,
+        )
+
+        bf16 = GEMM_A16W16_DTYPE_BF16
+        self.assertTrue(split_k_workspace_supported(320, 6288, 7, bf16, False))
+        self.assertTrue(split_k_workspace_supported(386, 6288, 7, bf16, False))
+        self.assertFalse(split_k_workspace_supported(387, 6288, 7, bf16, False))
+        self.assertFalse(split_k_workspace_supported(320, 6288, 1, bf16, False))
+        self.assertFalse(
+            split_k_workspace_supported(320, 6288, 7, GEMM_A16W16_DTYPE_FP32, False)
+        )
+        self.assertFalse(split_k_workspace_supported(320, 6288, 7, bf16, True))
+
+        tuner = _load_hgemm_tuner()
+        a = torch.empty((320, 7168), dtype=torch.bfloat16)
+        w = torch.empty((192, 7168), dtype=a.dtype)
+        out = torch.empty((320, 192), dtype=a.dtype)
+        config = {
+            "block_m": 320,
+            "block_n": 192,
+            "block_k": 64,
+            "stages": 2,
+            "split_k": 7,
+            "m_waves": 4,
+            "n_waves": 4,
+            "k_waves": 1,
+            "group_m": 0,
+            "use_half_tile_interleaved": False,
+        }
+        for workspace in (False, True):
+            name = flydsl_hgemm_kernel_name(
+                dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+                config={**config, "use_split_k_workspace": workspace},
+                has_bias=False,
+                target_gfx="gfx950",
+            )
+            self.assertEqual("_ks7ws_" in name, workspace, name)
+            params = get_flydsl_hgemm_kernel_params(name)
+            self.assertEqual(params["use_split_k_workspace"], workspace, name)
+            with mock.patch.object(tuner, "flydsl_hgemm", return_value=out) as launch:
+                tuner.run_flydsl_gemm_bf16(
+                    a,
+                    w,
+                    out,
+                    otype=a.dtype,
+                    config={**config, "use_split_k_workspace": workspace},
+                )
+            self.assertEqual(launch.call_args.kwargs["split_k_workspace"], workspace)
+        # Names tuned before the marker existed keep the atomic reduction.
+        legacy = flydsl_hgemm_kernel_name(
+            dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            config=config,
+            has_bias=False,
+            target_gfx="gfx950",
+        )
+        self.assertFalse(
+            get_flydsl_hgemm_kernel_params(legacy)["use_split_k_workspace"]
+        )
+
     def test_ragged_large_n_keeps_the_required_large_tile(self):
         with _gfx950_policy() as policy:
             configs = policy.get_flydsl_a16w16_configs(
@@ -836,6 +1013,56 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
         self.assertEqual({config["group_m"] for config in configs}, {0, 1, 2, 4, 8, 16})
         for config in configs:
             self.assertLessEqual({**_HTI_256, "stages": 2}.items(), config.items())
+
+    def test_split_k_workspace_twins(self):
+        with _gfx950_policy() as policy:
+            configs, fp32_out, with_bias = (
+                policy.get_flydsl_a16w16_configs(
+                    128, 256, 128, torch.bfloat16, out_dtype, has_bias
+                )
+                for out_dtype, has_bias in (
+                    (torch.bfloat16, False),
+                    (torch.float32, False),
+                    (torch.bfloat16, True),
+                )
+            )
+
+        def without_workspace(config):
+            return tuple(
+                sorted(
+                    (key, value)
+                    for key, value in config.items()
+                    if key != "use_split_k_workspace"
+                )
+            )
+
+        # Stagger and B cache-policy variants have no workspace twin.
+        atomic = {
+            without_workspace(config)
+            for config in configs
+            if config["split_k"] > 1
+            and not config.get("use_split_k_workspace")
+            and "k_stagger" not in config
+        }
+        workspace = {
+            without_workspace(config)
+            for config in configs
+            if config.get("use_split_k_workspace")
+            and not config["use_half_tile_interleaved"]
+        }
+        self.assertTrue(atomic)
+        self.assertEqual(atomic, workspace)
+        self.assertFalse(
+            any(
+                config.get("use_split_k_workspace") and config["split_k"] == 1
+                for config in configs
+            )
+        )
+        for other in (fp32_out, with_bias):
+            self.assertTrue(other)
+            self.assertFalse(
+                any(config.get("use_split_k_workspace") for config in other)
+            )
 
     def test_added_tiles_survive_pruning(self):
         catalogs = {}
@@ -937,6 +1164,9 @@ class TestLegacyFlydslHgemmConfigs(unittest.TestCase):
                 self.assertEqual(args["k_stagger"], 0)
                 self.assertFalse(args["b_non_temporal"])
                 self.assertNotEqual(args["policy"], "bs")
+                self.assertEqual(
+                    args["split_k_workspace"], params["use_split_k_workspace"]
+                )
                 for field in (
                     "block_m",
                     "block_n",
