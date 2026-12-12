@@ -183,6 +183,7 @@ torch::Tensor gemm_a8w8(
   }
   else
   {
+#if !defined(AITER_CK_A8W8_HAS_FP8) || AITER_CK_A8W8_HAS_FP8
     if (x_scale.dtype() == at::ScalarType::Float && Y.dtype() == at::ScalarType::Half)
     {
       rowwise_dispatch<F8, F32, F16>(M, N, K)(XQ, WQ, x_scale, w_scale, Y, bias, KBatch);
@@ -203,6 +204,11 @@ torch::Tensor gemm_a8w8(
     {
       TORCH_CHECK(false, "Unsupported scales/output dtype!");
     }
+#else
+    TORCH_CHECK(false,
+                "FP8 ck_gemm_a8w8 instances were not built for this target "
+                "(gfx908 has no hardware FP8).");
+#endif
   }
   return Y;
 }
