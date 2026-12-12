@@ -351,6 +351,30 @@ namespace py = pybind11;
           py::arg("kid"),                                     \
           py::arg("workspace") = std::nullopt);
 
+#define OPUS_GEMM_A8W8_MXFP8_LAUNCH_PYBIND               \
+    m.def("opus_gemm_a8w8_mxfp8_launch",                 \
+          &opus_gemm_a8w8_mxfp8_launch,                  \
+          "opus_gemm_a8w8_mxfp8_launch",                 \
+          py::arg("XQ"),                                 \
+          py::arg("WQ"),                                 \
+          py::arg("Y"),                                  \
+          py::arg("x_scale"),                            \
+          py::arg("w_scale"),                            \
+          py::arg("workspace"),                          \
+          py::arg("kid"),                                \
+          py::arg("split_k"));                           \
+    m.def("opus_gemm_a8w8_mxfp8_bpreshuffle_launch",     \
+          &opus_gemm_a8w8_mxfp8_bpreshuffle_launch,      \
+          "opus_gemm_a8w8_mxfp8_bpreshuffle_launch",     \
+          py::arg("XQ"),                                 \
+          py::arg("WQ"),                                 \
+          py::arg("Y"),                                  \
+          py::arg("x_scale"),                            \
+          py::arg("w_scale"),                            \
+          py::arg("workspace"),                          \
+          py::arg("kid"),                                \
+          py::arg("split_k"));
+
 #define OPUS_GEMM_A4W4_K_GROUPED_LAUNCH_PYBIND \
     m.def("opus_gemm_a4w4_k_grouped_launch",   \
           &opus_gemm_a4w4_k_grouped_launch,    \
