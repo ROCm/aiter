@@ -268,6 +268,15 @@ def flash_attn_onekernel_backward(
         triton.cdiv(seqlen, config_onekernel["BLOCK_N1"]),
         batch,
     )
+    # The kernels store each program's dsink partial in its own slot (no atomics);
+    # they are summed below in a fixed order, so dsink is deterministic.
+    dsink_partial = (
+        torch.zeros(
+            (num_q_heads, grid[1] * grid[2]), dtype=torch.float32, device=q.device
+        )
+        if sink is not None
+        else None
+    )
 
     if causal:
         bwd_kernel_causal[grid](
@@ -280,7 +289,7 @@ def flash_attn_onekernel_backward(
             dq,
             dk,
             dv,
-            dsink,
+            dsink_partial,
             softmax_lse,
             delta,
             *q_strides,
@@ -339,7 +348,7 @@ def flash_attn_onekernel_backward(
             dq,
             dk,
             dv,
-            dsink,
+            dsink_partial,
             softmax_lse,
             delta,
             *q_strides,
@@ -386,5 +395,8 @@ def flash_attn_onekernel_backward(
             **config_onekernel,
             enable_fp_fusion=True,
         )
+
+    if sink is not None:
+        dsink.add_(dsink_partial.sum(1).to(dsink.dtype))
 
     return delta
