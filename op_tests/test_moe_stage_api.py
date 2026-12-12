@@ -4,7 +4,11 @@
 experts (gfx950), and on the gfx942 block-scale (per_1x128) FP8 rows."""
 
 import dataclasses
+import gc
 import inspect
+import weakref
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -12,6 +16,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
+    _fused_moe_impl,
     fused_moe,
     fused_moe_prepare_stage2,
     fused_moe_run_stage2,
@@ -25,8 +30,10 @@ from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import checkAllclose
 from aiter.utility import fp4_utils
 
-# The tests that run on gfx942; every other test is an MXFP4 one for gfx950.
+# The tests that run on gfx942; every other test is an MXFP4 one for gfx950,
+# except CPU-only host tests which run on every architecture.
 _GFX942_TESTS = {"test_block_scale_staged_matches_fused_moe"}
+_CPU_TESTS = {"test_moe_metadata_reference_cycle"}
 
 
 def _skip_unless(arch: str, reason: str):
@@ -38,6 +45,8 @@ def _skip_unless(arch: str, reason: str):
 
 @pytest.fixture(autouse=True)
 def _required_arch(request):
+    if request.function.__name__ in _CPU_TESTS:
+        return
     if request.function.__name__ in _GFX942_TESTS:
         _skip_unless("gfx942", "per_1x128 FlyDSL rows are gfx942")
     else:
@@ -481,3 +490,68 @@ def test_block_scale_staged_matches_fused_moe(token, model_dim, inter_dim, exper
     )
     error = ((staged - whole).norm(dim=-1) / whole.norm(dim=-1).clamp_min(1e-6)).max()
     assert float(error) < 0.05, float(error)
+
+
+@pytest.mark.parametrize("staged_fallback", [False, True])
+def test_moe_metadata_reference_cycle(staged_fallback):
+    """The host metadata resolver must release activations immediately with GC
+    paused, on both the normal lookup and the _stage2_override fallback path,
+    while applying _metadata_transform exactly once."""
+
+    class MetadataResolved(Exception):
+        pass
+
+    initial_metadata = SimpleNamespace(full_impl=object() if staged_fallback else None)
+    staged_metadata = SimpleNamespace(full_impl=None)
+    staged_calls = []
+    seen_metadata = []
+
+    def fake_staged_2stage_cfgs(*args, **kwargs):
+        staged_calls.append((args, kwargs))
+        return staged_metadata
+
+    def resolved(metadata):
+        seen_metadata.append(metadata)
+        # Stop before launching kernels; exercise the real resolver on CPU tensors.
+        raise MetadataResolved
+
+    with torch.device("cpu"), patch.multiple(
+        "aiter.fused_moe",
+        get_gfx=lambda: "gfx942",
+        get_gfx_runtime=lambda: "gfx942",
+        get_2stage_cfgs=lambda *args, **kwargs: initial_metadata,
+        _staged_2stage_cfgs=fake_staged_2stage_cfgs,
+        _can_use_bf16_g1u1_small_m_direct=lambda **kwargs: False,
+    ):
+        gc.collect()
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            hidden = torch.empty((4, 128), dtype=torch.bfloat16)
+            ref = weakref.ref(hidden)
+            try:
+                _fused_moe_impl(
+                    hidden,
+                    torch.empty((2, 256, 128), dtype=torch.float8_e4m3fnuz),
+                    torch.empty((2, 128, 128), dtype=torch.float8_e4m3fnuz),
+                    torch.ones((4, 1), dtype=torch.float32),
+                    torch.zeros((4, 1), dtype=torch.int32),
+                    quant_type=QuantType.per_1x128.value,
+                    _metadata_transform=resolved,
+                    _stage2_override=(
+                        (lambda *args, **kwargs: None) if staged_fallback else None
+                    ),
+                )
+            except MetadataResolved:
+                pass
+            else:
+                raise AssertionError("metadata resolver was not exercised")
+            del hidden
+            assert ref() is None, "metadata resolver retained the activation"
+        finally:
+            gc.collect()
+            if was_enabled:
+                gc.enable()
+
+    assert len(staged_calls) == (1 if staged_fallback else 0)
+    assert seen_metadata == [staged_metadata if staged_fallback else initial_metadata]

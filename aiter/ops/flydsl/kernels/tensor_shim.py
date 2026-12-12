@@ -36,6 +36,21 @@ AITER_FLYDSL_KERNARG_PRELOAD_COUNT = int(
 _PRELOAD_COMPILE_LOCK = threading.RLock()
 
 
+def set_kernarg_preload(jit_fn, count=16):
+    """Add the amdgpu-kernarg-preload hint to ``jit_fn``'s llvm_options, keeping
+    the options already there (compile hints merge shallowly: a separate
+    ``llvm_options`` dict would replace them). Off under
+    AITER_FLYDSL_KERNARG_PRELOAD=0. The hardware preloads at most the user
+    SGPRs left after the kernarg pointer; the rest still come by s_load."""
+    if AITER_FLYDSL_KERNARG_PRELOAD:
+        options = jit_fn.compile_hints.setdefault("llvm_options", {})
+        options["amdgpu-kernarg-preload"] = True
+        options["amdgpu-kernarg-preload-count"] = min(
+            count, AITER_FLYDSL_KERNARG_PRELOAD_COUNT
+        )
+    return jit_fn
+
+
 def ptr_rsrc(ptr, num_records_bytes=None):
     """Convert an fx.Pointer kernel arg to a buffer resource for buffer_load/store.
 
