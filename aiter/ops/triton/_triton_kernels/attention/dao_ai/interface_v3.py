@@ -1,3 +1,4 @@
+import os
 from typing import Literal
 
 import torch
@@ -18,6 +19,36 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
     USE_EXP2,
     is_fp8,
 )
+
+
+def _hip_fwd_call_ok(
+    q,
+    k,
+    v,
+    out,
+    causal,
+    softmax_scale,
+    window_size_left,
+    window_size_right,
+    softcap,
+    extras_unset,
+) -> bool:
+    """Whether the gfx1201 HIP forward kernel takes this call unchanged."""
+    if not extras_unset or (out is not None and out.dtype != torch.bfloat16):
+        return False
+    if q.dim() != 4 or q.dtype != torch.bfloat16:
+        return False
+    from aiter.ops.flash_attn_fwd_gfx1201 import flash_attn_fwd_gfx1201_supported
+
+    return flash_attn_fwd_gfx1201_supported(
+        q,
+        k,
+        v,
+        causal=bool(causal),
+        softmax_scale=softmax_scale,
+        window_size=(window_size_left, window_size_right),
+        softcap=softcap,
+    )
 
 
 def fwd(
@@ -105,6 +136,52 @@ def fwd(
         print("num_splits:", num_splits)
         print("pack_gqa:", pack_gqa)
         print("sm_margin:", sm_margin)
+
+    # gfx1201 HIP dense forward, opt-in with AITER_FLASH_ATTN_HIP=1; any other call continues on
+    # the Triton path below
+    if os.environ.get("AITER_FLASH_ATTN_HIP") == "1" and _hip_fwd_call_ok(
+        q,
+        k,
+        v,
+        out,
+        causal,
+        softmax_scale,
+        window_size_left,
+        window_size_right,
+        softcap,
+        extras_unset=(
+            k_new is None
+            and v_new is None
+            and qv is None
+            and cu_seqlens_q is None
+            and cu_seqlens_k is None
+            and cu_seqlens_k_new is None
+            and seqused_q is None
+            and seqused_k is None
+            and (max_seqlen_q is None or max_seqlen_q == q.shape[1])
+            and (max_seqlen_k is None or max_seqlen_k == k.shape[1])
+            and page_table is None
+            and kv_batch_idx is None
+            and leftpad_k is None
+            and rotary_cos is None
+            and rotary_sin is None
+            and seqlens_rotary is None
+            and q_descale is None
+            and k_descale is None
+            and v_descale is None
+            and attention_chunk in (0, 1)
+            and scheduler_metadata is None
+            and num_splits == 1
+            and not pack_gqa
+            and sm_margin == 0
+        ),
+    ):
+        from aiter.ops.flash_attn_fwd_gfx1201 import flash_attn_fwd_gfx1201
+
+        out, softmax_lse = flash_attn_fwd_gfx1201(
+            q, k, v, out, softmax_scale=softmax_scale, causal=bool(causal)
+        )
+        return out, softmax_lse, None, None
 
     # Handle qv packed input
     if qv is not None:
