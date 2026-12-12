@@ -185,6 +185,14 @@ ENTRIES_ONLY_ENV = "AITER_FLYDSL_AOT_ENTRIES_ONLY"
 _requested: set | None = None
 
 
+class _Requested(set):
+    """Requested entries; ``absent``: those with no object on disk."""
+
+    def __init__(self):
+        super().__init__()
+        self.absent = set()
+
+
 @contextlib.contextmanager
 def requested_entries():
     """Collect the entries the prebuilds under it request, as (cache name,
@@ -195,11 +203,57 @@ def requested_entries():
     global _requested
     if _requested is not None:
         raise RuntimeError("requested_entries() does not nest")
-    _requested = found = set()
+    _requested = found = _Requested()
     try:
         yield found
     finally:
         _requested = None
+
+
+# Exports a prebuild of this process failed (it then took the JIT path).
+_export_failures: list = []
+
+
+def take_export_failures() -> list:
+    failures = list(_export_failures)
+    _export_failures.clear()
+    return failures
+
+
+# Under ``build_share``: (index, count, {entry: order}); ``build_only``:
+# ("only", entries).
+_share: tuple | None = None
+
+
+@contextlib.contextmanager
+def build_share(index: int, count: int):
+    """Build only the ``index``-th of every ``count`` distinct entries the
+    prebuilds under it request (in request order); only name the others.
+    ``count`` workers replaying one job so build each entry once."""
+    global _share
+    if not 0 <= index < count:
+        raise ValueError(f"share {index} of {count}")
+    if _share is not None:
+        raise RuntimeError("build_share() does not nest")
+    _share = (index, count, {})
+    try:
+        yield _share[2]  # the entries requested, as (cache name, digest) pairs
+    finally:
+        _share = None
+
+
+@contextlib.contextmanager
+def build_only(entries):
+    """Build only ``entries`` ((cache name, digest) pairs); only name the
+    others."""
+    global _share
+    if _share is not None:
+        raise RuntimeError("build_only() does not nest")
+    _share = ("only", frozenset(entries))
+    try:
+        yield None
+    finally:
+        _share = None
 
 
 def aot_cache_mode() -> str:
@@ -1149,16 +1203,42 @@ class FlyDSLAotCache:
                 self._prebuild(key, make_exe, args)
                 return
             if kernel is None:
-                with self._lock:
-                    kernel = self._mem.get(key)
-                    if kernel is None:
-                        kernel = self._kernel(key, make_exe, args)
-                        if kernel is None:
-                            # COMPILE_ONLY was set meanwhile (another thread
-                            # preloading): the entry is built, nothing launches.
-                            return
-                        self._mem[key] = kernel
+                kernel = self._load(key, make_exe, args)
+                if kernel is None:
+                    # COMPILE_ONLY was set meanwhile (another thread
+                    # preloading): the entry is built, nothing launches.
+                    return
         kernel(*args)
+
+    def _load(self, key, make_exe, args):
+        """The kernel of ``key``, after any warm-up a miss asks for (run
+        outside this cache's lock)."""
+        self._warm_up_miss(key, args)
+        with self._lock:
+            kernel = self._mem.get(key)
+            if kernel is None:
+                kernel = self._kernel(key, make_exe, args)
+                if kernel is not None:
+                    self._mem[key] = kernel
+        return kernel
+
+    def _warm_up_miss(self, key, args) -> None:
+        """On a disk miss, run this cache's module warm-up and the warm-up
+        of the entry call the launch is inside of. Nothing raises."""
+        if _MODE == "0" or _load_module is None or self._jit_only or _prebuilding():
+            return
+        try:
+            digest = self._disk_key(key, args)
+            out_dir = self.directory()
+            if self._find(out_dir, digest, args) is not None:
+                return
+            if self._warm_up() and self._find(out_dir, digest, args) is not None:
+                return
+        except Exception:  # noqa: BLE001  _resolve meets it again
+            return
+        from .call_warm_up import warm_up_launch
+
+        warm_up_launch()
 
     def preload(self, key, make_exe, *args):
         """Load the entry for ``key`` into this process without launching it,
@@ -1170,13 +1250,9 @@ class FlyDSLAotCache:
             return None
         kernel = self._mem.get(key)
         if kernel is None:
-            with self._lock:
-                kernel = self._mem.get(key)
-                if kernel is None:
-                    kernel = self._kernel(key, make_exe, args)
-                    if kernel is None:  # COMPILE_ONLY was set meanwhile
-                        return None
-                    self._mem[key] = kernel
+            kernel = self._load(key, make_exe, args)
+            if kernel is None:  # COMPILE_ONLY was set meanwhile
+                return None
         return None if isinstance(kernel, _JitKernel) else kernel
 
     def _prebuild(self, key, make_exe, args) -> None:
@@ -1192,15 +1268,34 @@ class FlyDSLAotCache:
         runtime's warm-up of an op) skips that launch for an entry already
         on disk: most rows of a tuned table request a kernel another row
         built, and the launch would trace it again. Under
-        ``requested_entries`` the entry is only named.
+        ``requested_entries`` the entry is only named, as is one of another
+        worker's share under ``build_share``.
         """
-        if _requested is not None:
+        if _requested is not None or _share is not None:
+            filed = True
             try:
                 entry = self._disk_key(key, args)
             except (TypeError, ValueError):  # a key the cache cannot file
-                entry = repr(key)
-            _requested.add((self.name, entry))
-            return
+                entry, filed = repr(key), False
+            if _requested is not None:
+                _requested.add((self.name, entry))
+                found = None
+                if filed:
+                    try:
+                        found = self._find(self.directory(), entry, args)
+                    except Exception:  # noqa: BLE001  then build it
+                        found = None
+                if found is None:
+                    _requested.absent.add((self.name, entry))
+                return
+            if _share[0] == "only":
+                if (self.name, entry) not in _share[1]:
+                    return
+            else:
+                index, count, seen = _share
+                order = seen.setdefault((self.name, entry), len(seen))
+                if order % count != index:  # another worker's share
+                    return
         with self._lock:
             # The export first: its compile is also the compile-only launch.
             if _MODE != "0" and _load_module is not None and not self._jit_only:
@@ -1268,6 +1363,8 @@ class FlyDSLAotCache:
                 f"[FlyDSL AOT] {self.name}: no exported entry for {key!r} ({e}); "
                 f"using the JIT path for it"
             )
+            if _prebuilding():  # the job fails (common._run_one_to_file)
+                _export_failures.append(f"{self.name} {key!r}: {e}")
             return _JitKernel(make_exe(), key)
 
     def _resolve(self, key, make_exe, args):
@@ -1285,15 +1382,26 @@ class FlyDSLAotCache:
         found = self._find(out_dir, digest, args)
         if found is not None and prebuild and not _is_object(found.with_suffix(".o")):
             found = None  # truncated or foreign: built again below
-        if found is None and not prebuild and self._warm_up():
-            found = self._find(out_dir, digest, args)
         if found is None:
             if prebuild:
                 found = self._find_or_build(make_exe, args, out_dir, sym, digest)
             else:
+                # Still a miss after ``_warm_up_miss``: warn, or raise under
+                # AITER_FLYDSL_AOT_STRICT=1, inside a warmed-up call.
+                from .call_warm_up import check_launch
+
+                check_launch(
+                    f"{self.name} {key!r}",
+                    "AOT cache miss of",
+                    settle=False,
+                    build=False,
+                )
                 found = self._launch_build(make_exe, args, out_dir, sym, digest)
         elif _MODE == "verify":
-            self._verify(make_exe(), args, sym, found)
+            from .call_warm_up import not_a_launch
+
+            with not_a_launch():  # its trace builds nothing
+                self._verify(make_exe(), args, sym, found)
         if fly_env.compile.compile_only:
             return None
         obj = found.with_suffix(".o")
@@ -1367,17 +1475,21 @@ class FlyDSLAotCache:
             found = self._find(out_dir, digest, args)
             if found is not None and _is_object(found.with_suffix(".o")):
                 return found
-            why = None
+            why = note = None
             if not _prebuilding() and not self._build_logged:
                 # Once, even if this build fails: a scan of every sidecar.
                 self._build_logged = True
                 why = self._miss_reason(out_dir)
+                from .call_warm_up import unwarmed_note
+
+                note = unwarmed_note()
             found = self._build(make_exe, args, out_dir, sym, digest)
         if why is not None:
             # Once: a prebuild that should have built it may be missing or stale.
             logger.warning(
-                f"[FlyDSL AOT] {self.name}: built {found}.o at a launch; the "
-                f"cache had no entry because {why}. Later builds of "
+                f"[FlyDSL AOT] {self.name}: built {found}.o at a launch"
+                + (f" {note}" if note else "")
+                + f"; the cache had no entry because {why}. Later builds of "
                 f"{self.name} are logged at INFO."
             )
         return found

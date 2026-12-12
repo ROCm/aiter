@@ -15,7 +15,7 @@ its sources, and so are ``COMMON_SOURCES``; ``COMMON_ENV`` are inputs of every
 cache.
 
 ``WARM_UP_MODULES`` lists the replay modules no build runs (other than the
-GEMM one, whose tuned shapes the runtime warms up one by one), with the caches
+GEMM and MoE ones, whose calls the runtime warms up one by one), with the caches
 each fills: the first launch that finds no entry of one on disk runs that
 replay for the device (``aiter/ops/flydsl/aot_warm_up.py``).
 
@@ -352,6 +352,14 @@ AOT_CACHES = {
             "kernels/layout_utils.py",
         ),
     },
+    "moe_silu_and_mul_fq": {
+        "sources": (
+            "kernels/act.py",
+            "kernels/quant_utils.py",
+            "../../utility/mx_types.py",
+        ),
+    },
+    "moe_swiglu_and_mul": {"sources": ("kernels/act.py",)},
     # gfx1250 grouped MoE
     "grouped_gemm_a8w4_tdm_gfx1250": {
         "sources": (
@@ -548,10 +556,9 @@ AOT_CACHES = {
     },
 }
 
-# The replay modules under ``aiter/aot/flydsl`` that no build runs (a build
-# runs the MoE replays and ``common.AOT_MODULES``), other than those whose
-# tuned shapes are warmed up at their lookups
-# (``common.SHAPE_WARM_UP_MODULES``: GEMM). Each is run the first time
+# The replay modules under ``aiter/aot/flydsl`` that no build runs, other than
+# those the runtime warms up at a call or an instance (GEMM, MoE and
+# MegaMoE, ``common.PREBUILD_ENVS``). Each is run the first time
 # a process needs what it builds, for its device
 # (``aiter/ops/flydsl/aot_warm_up.py``):
 #

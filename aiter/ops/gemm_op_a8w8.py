@@ -28,7 +28,7 @@ from ..ops.gemm_op_common import (
     find_padded_m_row,
     get_padded_m,
     mxscale_w_scale_block,
-    warm_up_tuned_shape,
+    replayed_entry,
     with_mxscale_w_scale_block,
 )
 from ..plugin import route as _route
@@ -614,7 +614,6 @@ def get_CKGEMM_config(
 ):
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_FILE
-    warm_up_tuned_shape(tuned_file, N, K, gfx, cu_num)
     if tuned_file not in _CKGEMM_CONFIG_CACHE:
         ckgemm_dict = pd.read_csv(f"{tuned_file}").drop_duplicates()
         # Use (gfx, cu_num, M, N, K) key when the CSV has a gfx column (new schema).
@@ -677,7 +676,6 @@ def get_GEMM_config_with_quant_type(
 ):
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE
-    warm_up_tuned_shape(tuned_file, N, K, q_dtype_w=q_dtype_w)
     # Load file if not cached
     if tuned_file not in _GEMM_QUANT_TYPE_CACHE:
         asmGemmDictDf = pd.read_csv(tuned_file).drop_duplicates()
@@ -1136,6 +1134,7 @@ def _bpreshuffle_config(XQ: Tensor, WQ: Tensor) -> dict | None:
     return config
 
 
+@replayed_entry("gemm_a8w8_bpreshuffle", tokens=("XQ", "x_scale", "Y"))
 def _gemm_a8w8_bpreshuffle_into(
     XQ: Tensor,
     WQ: Tensor,
@@ -1306,6 +1305,7 @@ def _splitk_deferrable(XQ: Tensor, WQ: Tensor, dtype, max_m: int):
     return name, cfg["split_k"]
 
 
+@replayed_entry("gemm_a8w8_bpreshuffle_splitk_deferred", tokens=("XQ", "x_scale"))
 def gemm_a8w8_bpreshuffle_splitk_deferred(
     XQ: Tensor,
     WQ: Tensor,
@@ -1691,12 +1691,6 @@ def get_mxscale_bpreshuffle_config(m: int, n: int, k: int, w_scale_block: str):
     """Tuned row of an e8m0 block-scale GEMM on preshuffled weights, at M or a
     padded M; None when untuned. Cached per shape; a miss is reported once per
     (N, K, w_scale_block)."""
-    warm_up_tuned_shape(
-        AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE_FILE,
-        n,
-        k,
-        w_scale_block=w_scale_block,
-    )
     gfx, cu_num = get_gfx(), get_cu_num()
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.
     if base_gfx_arch(gfx) != gfx and gfx not in {
@@ -1951,6 +1945,7 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     return Y
 
 
+@replayed_entry("gemm_a8w8_blockscale", tokens=("XQ", "x_scale"))
 def _gemm_a8w8_blockscale_native(
     XQ: Tensor,
     WQ: Tensor,
@@ -2199,6 +2194,7 @@ def _warn_blockscale_asm_row_not_bf16(n: int, k: int, dtype: torch.dtype):
 # independent: gemm_a8w8_blockscale with isBpreshuffled delegates to this one's
 # E8M0 route. Whether they should converge is #7150's question, not this one's;
 # routing them as they are keeps this pilot out of a public API change.
+@replayed_entry("gemm_a8w8_blockscale_bpreshuffle", tokens=("XQ", "x_scale", "out"))
 def _gemm_a8w8_blockscale_bpreshuffle_native(
     XQ: Tensor,
     WQ: Tensor,
@@ -2654,6 +2650,12 @@ def gemm_a8w8_blockscale_abpreshuffle_fake(
 
 
 @torch_compile_guard(gen_fake=gemm_a8w8_blockscale_abpreshuffle_fake)
+# (shuffle_mxfp8fp4_a packs adjacent row pairs: XQ has M rounded up to 2 rows.)
+@replayed_entry(
+    "gemm_a8w8_blockscale_abpreshuffle",
+    tokens=("x_scale", "XQ", "out"),
+    pads=(("XQ", 2),),
+)
 def gemm_a8w8_blockscale_abpreshuffle(
     XQ: Tensor,
     WQ: Tensor,
@@ -2943,16 +2945,15 @@ def _reduce_mxfp8_partials(partials: Tensor, out: Tensor | None = None) -> Tenso
     """
     import flydsl.expr as fx
 
-    from .flydsl.kernels.gemm_a8w8_splitk_reduce_gfx1250 import (
-        compile_gemm_a8w8_splitk_reduce,
-    )
     from .flydsl.kernels.tensor_shim import _run_compiled, ptr_arg
+    from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import splitk_reduce_launcher
 
     splitk, M, N = partials.shape
     if out is None:
         out = torch.empty((M, N), dtype=partials.dtype, device=partials.device)
     _run_compiled(
-        compile_gemm_a8w8_splitk_reduce(split_k=splitk, out_dtype_str="bf16"),
+        # Through the AOT cache, as the FlyDSL GEMMs' own reduce is.
+        splitk_reduce_launcher.lazy(splitk, "bf16", "bf16"),
         ptr_arg(partials),
         ptr_arg(out),
         M * N,
@@ -3445,7 +3446,6 @@ def _get_mxfp8_bpreshuffle_config(
     tile.
     """
     tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_MXFP8_BPRESHUFFLE_FILE
-    warm_up_tuned_shape(tuned_file, N, K, w_scale_block=w_scale_block)
     gfx, cu_num = get_gfx(), get_cu_num()
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.
     if base_gfx_arch(gfx) != gfx and gfx not in {
@@ -3506,6 +3506,7 @@ def gemm_a8w8_mxfp8_bpreshuffle_fake(
 
 
 @torch_compile_guard(gen_fake=gemm_a8w8_mxfp8_bpreshuffle_fake)
+@replayed_entry("gemm_a8w8_mxfp8_bpreshuffle", tokens=("XQ", "x_scale", "out"))
 def gemm_a8w8_mxfp8_bpreshuffle(
     XQ: Tensor,
     WQ: Tensor,

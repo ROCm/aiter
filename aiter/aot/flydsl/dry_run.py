@@ -67,6 +67,12 @@ class GpuRuntimeReached(RuntimeError):
     """Host code under :func:`dry_run` reached the GPU runtime."""
 
 
+class OtherBackend(RuntimeError):
+    """Host code under :func:`dry_run` launched through another backend
+    (Triton), whose launch the dry run does not carry out: the runtime
+    does, and no FlyDSL kernel is requested there."""
+
+
 def _forbid(*_args, **_kwargs):
     raise GpuRuntimeReached("FlyDSL AOT dry run reached the GPU runtime")
 
@@ -92,7 +98,7 @@ class _TritonDriver:
         return 0
 
     def __getattr__(self, name):
-        raise RuntimeError(f"Triton {name} is outside the FlyDSL AOT dry run")
+        raise OtherBackend(f"Triton {name} is outside the FlyDSL AOT dry run")
 
 
 def _triton_driver_patches(arch: str) -> list:

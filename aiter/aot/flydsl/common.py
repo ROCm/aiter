@@ -110,7 +110,10 @@ def run_only_env() -> Iterator[None]:
 
     Any kernel without a usable AOT cache raises RuntimeError at the call
     site (naming the missing artifact and its cache dir) instead of silently
-    masking missing precompiled coverage.
+    masking missing precompiled coverage. The call warm-up still builds a
+    call's AOT entries first, in its own process (``aot_warm_up.run_replay``
+    drops this variable), so a call checks that it runs from the AOT cache,
+    prebuilt or warmed up, never from an in-process JIT compile.
     """
     with override_env("FLYDSL_RUNTIME_RUN_ONLY", "1"):
         yield
@@ -195,6 +198,9 @@ def replay_env(arch: str, workers: int | None = None) -> dict[str, str]:
     imported in full rather than in AOT mode."""
     env = dict(os.environ)
     env.pop("AITER_AOT_IMPORT", None)
+    # A replay calls entries at every M: it must not record or tune them.
+    for name in ("AITER_TUNE_GEMM", "AITER_ONLINE_TUNE"):
+        env.pop(name, None)
     env.update(
         GPU_ARCHS=arch,
         AITER_AOT_REPLAY="1",
@@ -259,6 +265,22 @@ def _run_one_to_file(
     os.environ.pop(_SLOTS_ENV, None)
     configure_worker_subprocesses()
     result = worker(**kwargs)
+    if os.environ.get("AITER_FLYDSL_AOT_ENTRIES_ONLY") == "1":
+        # A warm-up's replay: an entry whose export failed fails the job.
+        from aiter.ops.flydsl.aot_cache import take_export_failures
+
+        failures = take_export_failures()
+        if failures:
+            print(
+                f"  [FAIL] {kwargs.get('kernel_name', '?')}: export failed: "
+                + "; ".join(failures[:3]),
+                flush=True,
+            )
+            result = {
+                "kernel_name": kwargs.get("kernel_name", "?"),
+                "compile_time": None,
+                "error": f"export failed: {failures[0]}",
+            }
     tmp_path = out_path + ".tmp"
     with open(tmp_path, "w") as f:
         json.dump(result, f)
@@ -647,20 +669,27 @@ def run_jobs_parallel(
     return out
 
 
-# The replay modules whose tuned shapes the runtime warms up, each at its
-# first lookup on the device (``gemm_op_common.warm_up_tuned_shape``,
-# ``aiter/ops/flydsl/aot_warm_up.py``): no build runs them, so a wheel carries
-# no GEMM kernel, unless ``AITER_FLYDSL_AOT_PREBUILD_GEMM=1`` asks for it,
-# e.g. for an image whose cache directory cannot be written at run time.
+# The runtime builds GEMM / fused-MoE / MegaMoE kernels at their first call
+# (``aiter/ops/flydsl/call_warm_up.py``); a build prebuilds them only when
+# the matching PREBUILD variable is set (e.g. a read-only cache image).
 SHAPE_WARM_UP_MODULES = ("aiter.aot.flydsl.gemm",)
 PREBUILD_GEMM_ENV = "AITER_FLYDSL_AOT_PREBUILD_GEMM"
+PREBUILD_MOE_ENV = "AITER_FLYDSL_AOT_PREBUILD_MOE"
+PREBUILD_MEGA_MOE_ENV = "AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE"
+PREBUILD_ENVS = {
+    "aiter.aot.flydsl.gemm": PREBUILD_GEMM_ENV,
+    "aiter.aot.flydsl.moe": PREBUILD_MOE_ENV,
+    "aiter.aot.flydsl.mega_moe": PREBUILD_MEGA_MOE_ENV,
+}
+
+
+def prebuild_asked(env_name: str) -> bool:
+    return os.environ.get(env_name, "0").strip() == "1"
+
+
 # The FlyDSL AOT modules setup.py runs beside the MoE and MegaMoE replays,
 # each replaying the runtime of its ops.
-AOT_MODULES = (
-    SHAPE_WARM_UP_MODULES
-    if os.environ.get(PREBUILD_GEMM_ENV, "0").strip() == "1"
-    else ()
-)
+AOT_MODULES = SHAPE_WARM_UP_MODULES if prebuild_asked(PREBUILD_GEMM_ENV) else ()
 # The other replay modules run at first use: ``sources.WARM_UP_MODULES``.
 
 
@@ -787,38 +816,64 @@ def _failed_stage(error: Exception) -> Future:
     return outcome
 
 
+def _build_host_modules() -> None:
+    """Build the C++ modules ``import aiter`` builds (as the MoE stage does)."""
+    import subprocess
+
+    targets = sorted(aot_target_archs() or ()) or ["gfx950"]
+    subprocess.run(
+        [sys.executable, "-c", "import aiter"], env=replay_env(targets[0]), check=True
+    )
+
+
 def run_aot(cache_dir: str) -> None:
-    """Build the FlyDSL AOT cache a build ships, as ``setup.py`` does: the MoE
-    and MegaMoE tables, and the modules of ``AOT_MODULES`` (none unless
-    ``AITER_FLYDSL_AOT_PREBUILD_GEMM=1``: the runtime warms a tuned GEMM
-    shape up at its first lookup). Each
+    """Build the FlyDSL AOT cache a build ships, as ``setup.py`` does: by
+    default nothing; the MegaMoE profiles, MoE tables and ``AOT_MODULES``
+    only with ``AITER_FLYDSL_AOT_PREBUILD_{MEGA_MOE,MOE,GEMM}=1``. Each
     replays aiter's runtime, which needs aiter fully imported for the target
     arch, so each arch replays in a process of its own.
 
     The modules are stages of one build. They replay side by side, as many
     as the worker budget carries (:func:`stages_side_by_side`), and their
     pools share that budget worker by worker (:func:`worker_slots`). The MoE
-    stage first builds the C++ modules every replay imports, so the others
-    start once it has.
+    stage, when it runs, first builds the C++ modules every replay imports,
+    so the others start once it has.
 
     The stage threads only start replay processes and wait for them. All that
     imports (collecting the jobs) runs on this thread: threads importing flydsl
     at once deadlock on its import cycle."""
+    prebuild_moe = prebuild_asked(PREBUILD_MOE_ENV)
+    prebuild_mega_moe = prebuild_asked(PREBUILD_MEGA_MOE_ENV)
+    stage_count = prebuild_moe + prebuild_mega_moe + len(AOT_MODULES)
+    if os.path.isdir(cache_dir):
+        # An earlier build's: aiter uses this directory whenever it exists.
+        print(f"[aiter] FlyDSL AOT: removing an earlier build's {cache_dir}")
+        shutil.rmtree(cache_dir)
+    if not stage_count:
+        print(
+            "[aiter] FlyDSL AOT: nothing to prebuild (the runtime builds "
+            f"kernels at first call; {PREBUILD_MEGA_MOE_ENV}=1, "
+            f"{PREBUILD_MOE_ENV}=1 or {PREBUILD_GEMM_ENV}=1 prebuild them)",
+            flush=True,
+        )
+        return
     os.makedirs(cache_dir, exist_ok=True)
     os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = cache_dir
 
     from .mega_moe import run as run_mega_moe_replay
-    from .moe import DEFAULT_CSVS as MOE_CSVS
+    from .moe import default_csvs as moe_csvs
     from .moe import run as run_moe_replay
     from .replay import default_replay
     from .replay import run as run_replay
 
+    # Named on this thread, only when replayed (naming merges per-model files).
+    moe_tables = [p for p in moe_csvs() if os.path.isfile(p)] if prebuild_moe else []
     host_modules_built = threading.Event()
 
     def moe_stage() -> str | None:
         try:
             failed = run_moe_replay(
-                [p for p in MOE_CSVS if os.path.isfile(p)],
+                moe_tables,
                 prepared=host_modules_built.set,
             )
         finally:
@@ -833,7 +888,6 @@ def run_aot(cache_dir: str) -> None:
         label = module_name.rsplit(".", 1)[-1].upper()
         return f"FlyDSL {label} replay failed for {failed} arch(es)" if failed else None
 
-    stage_count = 2 + len(AOT_MODULES)
     workers = get_max_workers(sys.maxsize)
     side_by_side = stages_side_by_side(workers, stage_count)
     print(
@@ -848,10 +902,19 @@ def run_aot(cache_dir: str) -> None:
             # Its threads outlive every stage, as they must: a replay process
             # dies with the thread that started it (PR_SET_PDEATHSIG).
             pool = ThreadPoolExecutor(side_by_side)
-            outcomes = [pool.submit(moe_stage)]
+            outcomes = []
+            if prebuild_moe:
+                outcomes.append(pool.submit(moe_stage))
+            else:
+                # Without the MoE stage, build the C++ modules here, once.
+                try:
+                    _build_host_modules()
+                finally:
+                    host_modules_built.set()
             try:
                 host_modules_built.wait()
-                outcomes.append(pool.submit(mega_moe_stage))
+                if prebuild_mega_moe:
+                    outcomes.append(pool.submit(mega_moe_stage))
                 for module_name in AOT_MODULES:
                     try:
                         replay_args = default_replay(module_name)

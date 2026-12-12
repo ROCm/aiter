@@ -22,6 +22,7 @@ import torch
 
 from aiter import ActivationType, QuantType, dtypes
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.ops.flydsl.call_warm_up import MOE_REPLAY, replayed_entry
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.presorted_moe import drop_presort_after
 
@@ -328,6 +329,13 @@ NO_PATH = (
 )
 
 
+@replayed_entry(
+    "moev2_fused_moe",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    opaque_when_set=("stage2_scatter",),
+    **MOE_REPLAY,
+)
 @drop_presort_after
 def fused_moe(
     hidden_states,

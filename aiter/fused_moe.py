@@ -166,6 +166,11 @@ from aiter.moev2.shapes import (  # noqa: F401
     get_padded_M,
     nextPow2,
 )
+from aiter.ops.flydsl.call_warm_up import (
+    MOE_REPLAY,
+    ORDINARY_STAGE2,
+    replayed_entry,
+)
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
@@ -323,6 +328,13 @@ def get_topk_valid_mask(
     return expert_mask[topk_ids]
 
 
+@replayed_entry(
+    "fused_moe",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    opaque_when_set=("stage2_scatter",),
+    **MOE_REPLAY,
+)
 @drop_presort_after
 def fused_moe(
     hidden_states,
@@ -1034,6 +1046,15 @@ def fused_moe_(
 # rest in its segments (`execute`, `check_call`). Mirror changes there or coordinate
 # with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
 # aiter/moev2/README.md.
+@replayed_entry(
+    "fused_moe_impl",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    opaque_when_set=("stage2_scatter",),
+    stand_ins=(("_stage2_override", ORDINARY_STAGE2),),
+    scaled=(("_config_shape", 0),),  # (topk * M, 1)
+    **MOE_REPLAY,
+)
 def _fused_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -2283,6 +2304,12 @@ def fused_moe_router_supported(
     )
 
 
+@replayed_entry(
+    "fused_moe_router",
+    tokens=("hidden_states", "gating_output"),
+    maybe_tokens=("a1_scale", "a2_scale"),
+    **MOE_REPLAY,
+)
 def fused_moe_router(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,  # [M, global_expert] router logits

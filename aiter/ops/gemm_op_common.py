@@ -97,90 +97,27 @@ def has_device_rows(tuned_file: str, gfx: str, cu_num: int) -> bool:
     )
 
 
-# The variables that turn the warm-up of a tuned shape off, read before
-# anything else: a lookup must not import FlyDSL to find that out.
-_WARM_UP_SWITCHES = ("AITER_FLYDSL_AOT_WARM_UP", "AITER_FLYDSL_AOT_WARM_UP_SHAPES")
-# (tuned_file, gfx, cu_num, shape) whose warm-up is settled for this process.
-_WARMED_SHAPES: set = set()
-# Tuned files whose warm-up raised: reported once, not at every shape.
-_WARM_UP_ERRORS: set = set()
+def replayed_entry(name: str, **declared):
+    """``call_warm_up.replayed_entry`` for a GEMM entry (its kernels follow
+    M's tile counts); a no-op without FlyDSL."""
+    global _wrap
+    if _wrap is None:
+        try:
+            from .flydsl.call_warm_up import replayed_entry as _wrap
+        except ImportError as error:  # no FlyDSL
+            logger.debug(f"FlyDSL AOT warm-up of GEMM calls is off: {error}")
+            _wrap = False
+        except Exception as error:  # noqa: BLE001  a FlyDSL that does not import
+            logger.warning(f"FlyDSL AOT warm-up of GEMM calls is off: {error}")
+            _wrap = False
+    if not _wrap:
+        return lambda fn: fn
+    declared.setdefault("tiles", True)
+    declared.setdefault("context", "aiter.aot.flydsl.call_replay:host_context")
+    return _wrap(name, **declared)
 
 
-def warm_up_tuned_shape(
-    tuned_file: str, n: int, k: int, gfx=None, cu_num=None, **cells
-) -> bool:
-    """Unless ``AITER_FLYDSL_AOT_WARM_UP=0`` (or
-    ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``, which leaves the warm-up of the
-    other ops on), build the FlyDSL AOT entries of
-    the shape a tuned GEMM lookup asks for the first time this process looks
-    it up (``aiter.ops.flydsl.aot_warm_up``): the table's rows of that N and
-    K and of the other key columns the lookup has (``cells``: ``q_dtype_w``,
-    ``w_scale_block``, ``bias``, ...), at every tuned M, for the current GPU.
-    Not the table's other shapes: by default the runtime reads the merged
-    table of every model. ``gfx`` and ``cu_num`` are what the lookup reads
-    rows for: a lookup for another device than the current GPU warms nothing
-    up, as the entries of a device are filed under its own arch and CU count.
-
-    A table with no FlyDSL replay (``aiter.aot.flydsl.gemm.TABLES``) has
-    none, nor has a shape with no FlyDSL row for the device. The lookups call
-    this at every M, so a settled shape returns at once, and a thread that
-    meets a shape being warmed up waits for it; nothing here raises into a
-    lookup. Returns whether the shape is settled for this process (a lookup
-    that is not cached need not ask again): not while the warm-up is off,
-    which a tuner may turn on again."""
-    for switch in _WARM_UP_SWITCHES:
-        if os.environ.get(switch, "").strip() == "0":
-            return False
-    cells = {name: str(value) for name, value in cells.items()}
-    shape = (tuned_file, int(n), int(k), gfx, cu_num, tuple(sorted(cells.items())))
-    if shape in _WARMED_SHAPES:
-        return True
-    try:
-        from aiter.jit.utils.build_targets import base_gfx_arch
-
-        from .flydsl import aot_warm_up
-        from .flydsl.aot_cache import _cu_num, _target_arch
-
-        # Off for now (a prebuild, a tuner): nothing to read the table for.
-        if not aot_warm_up.shapes_enabled():
-            return False
-        table = _replay_table(tuned_file)
-        arch, cu = _target_arch(), _cu_num()
-        if (
-            table is None
-            or (gfx is not None and base_gfx_arch(gfx) != base_gfx_arch(arch))
-            or (cu_num is not None and int(cu_num) != cu)
-            or not _has_tuned_rows(
-                table, tuned_file, shape[1], shape[2], cells, arch, cu
-            )
-        ):
-            # No replay, another device's lookup, or no FlyDSL row of the
-            # shape here: an untuned shape runs a heuristic's kernel, which
-            # its first launch builds.
-            settled = True
-        else:
-            outcome = aot_warm_up.warm_up_shape(
-                "aiter.aot.flydsl.gemm", tuned_file, n=shape[1], k=shape[2], **cells
-            )
-            # None under COMPILE_ONLY, and off for now (a tuner turns the
-            # builds off after aiter is imported): a later lookup asks again.
-            settled = outcome is not None and outcome != aot_warm_up.OFF
-    except ImportError as error:
-        # No FlyDSL (it is optional on some installs): no kernel to warm up,
-        # and nothing to tell at every table of another backend.
-        logger.debug(f"FlyDSL AOT warm-up of tuned GEMM shapes is off: {error}")
-        settled = True
-    except Exception as error:  # noqa: BLE001  a lookup goes on without it
-        if tuned_file not in _WARM_UP_ERRORS:
-            _WARM_UP_ERRORS.add(tuned_file)
-            logger.warning(
-                f"FlyDSL AOT warm-up of the shapes of {tuned_file} skipped: "
-                f"{type(error).__name__}: {error}"
-            )
-        settled = True
-    if settled:
-        _WARMED_SHAPES.add(shape)
-    return settled
+_wrap = None  # call_warm_up.replayed_entry; False without FlyDSL
 
 
 @compile_ops("module_gemm_common", fc_name="getPaddedM", ffi_type="ctypes")

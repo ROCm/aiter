@@ -87,20 +87,34 @@ from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter_worker_limits import adopt_legacy_max_jobs
 
-# Keep the default AOT coverage aligned with runtime config resolution.
-DEFAULT_CSVS = [
-    AITER_CONFIGS.AITER_CONFIG_FMOE_FILE,
-    # Rows tuned with a swiglu_limit (_tag swiglu_limit=N), looked up when a
-    # caller clamps a SiLU; their FlyDSL kernels take the limit at compile time.
-    AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE,
-    AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE,
-    AITER_CONFIGS.AITER_CONFIG_GROUPED_FMOE_FILE,
-]
-# The runtime serves the shapes of this table with its rows only under the switch
-# (get_2stage_cfgs). The test of _flydsl_stage2_fp8_enabled, without importing
-# aiter.ops.flydsl in this process.
-if os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1":
-    DEFAULT_CSVS.append(AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE)
+
+def default_csvs() -> list[str]:
+    """Keep the default AOT coverage aligned with runtime config resolution."""
+    csvs = [
+        AITER_CONFIGS.AITER_CONFIG_FMOE_FILE,
+        # Rows tuned with a swiglu_limit (_tag swiglu_limit=N), looked up when
+        # a caller clamps a SiLU; their FlyDSL kernels take the limit at
+        # compile time.
+        AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE,
+        AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE,
+        AITER_CONFIGS.AITER_CONFIG_GROUPED_FMOE_FILE,
+    ]
+    # The runtime serves the shapes of this table with its rows only under the
+    # switch (get_2stage_cfgs). The test of _flydsl_stage2_fp8_enabled, without
+    # importing aiter.ops.flydsl in this process.
+    if os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1":
+        csvs.append(AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE)
+    return csvs
+
+
+def __getattr__(name: str):
+    # Named lazily: naming a table merges its per-model files, and a call
+    # replay imports this module without reading them.
+    if name == "DEFAULT_CSVS":
+        return default_csvs()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 MOE_AOT_ARCH_DEFAULT = "gfx950"
 
 _ROW_FIELDS = (
@@ -855,7 +869,6 @@ def main():
         "--csv",
         type=str,
         nargs="+",
-        default=DEFAULT_CSVS,
         help="Path(s) to tuned CSV config file(s); defaults come from AITER_CONFIGS",
     )
     parser.add_argument(
@@ -871,7 +884,8 @@ def main():
     parser.add_argument("--arch", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    csv_paths = [os.path.abspath(p) for p in args.csv]
+    tables = default_csvs() if args.csv is None else args.csv
+    csv_paths = [os.path.abspath(p) for p in tables]
     for csv_path in csv_paths:
         if not os.path.isfile(csv_path):
             print(f"Error: CSV file not found: {csv_path}")

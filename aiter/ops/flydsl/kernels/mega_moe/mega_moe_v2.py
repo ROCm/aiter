@@ -11,6 +11,7 @@ import torch
 from aiter import logger
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.moev2 import paths as moev2_paths
+from aiter.ops.flydsl.call_warm_up import replayed_instance
 from aiter.utility import dtypes
 
 from ..flydsl_dispatch_combine_intranode_op import (
@@ -51,6 +52,16 @@ from .weights import (
 __all__ = ["MegaMoEV2"]
 
 
+# The first instance of a constructor signature builds every kernel it may
+# launch (aiter/ops/flydsl/call_warm_up.py).
+@replayed_instance(
+    "mega_moe_v2",
+    normalize=(("rank", 0), ("device", None)),
+    archs=("gfx950",),
+    switch="AITER_FLYDSL_AOT_WARM_UP",
+    context="aiter.aot.flydsl.call_replay:mega_moe_context",
+    load="aiter.aot.flydsl.call_replay:load_mega_moe",
+)
 class MegaMoEV2:
     """Fused dispatch, GEMM1, GEMM2, and combine with one in-flight launch per instance."""
 

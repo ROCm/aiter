@@ -186,8 +186,9 @@ another process building the same entry, as a prebuild does. Every shape a
 process meets adds an entry and a lock file: nothing deletes them, so clear
 the directory if it grows too big.
 
-**Warming an op up that no build prebuilds.** A build prebuilds the MoE and
-MegaMoE tables only (and the tuned GEMM tables if it is asked to, below). The
+**Warming an op up that no build prebuilds.** A build prebuilds nothing by
+default: not the MegaMoE deployment profiles, nor the tuned MoE and GEMM
+tables, unless it is asked to (below). The
 planner, GDN, conv, FP8 attention, QKV front and unified attention replays
 run at first use instead
 (`aiter/ops/flydsl/aot_warm_up.py`). They are listed in
@@ -252,84 +253,60 @@ one where there is no device, e.g. for a read-only image, whose processes
 otherwise trace these ops on the JIT path; without `--cu-num` a module
 without a table builds for the largest device of its arch only.
 
-**Warming a tuned GEMM shape up.** No build prebuilds the tuned GEMM tables:
-a gfx950 replay of them is some 27,000 jobs (15 minutes on 96 workers) and
-790 MB of cache (270 MB of a wheel), most of it for shapes a deployment
-never meets, and built for the largest device of an arch only. Instead a
-tuned GEMM lookup warms its own shape up, on the device it runs on
-(`aot_warm_up.warm_up_shape`, called from the lookups through
-`gemm_op_common.warm_up_tuned_shape`): the first lookup of a shape in a
-process builds its entries at every tuned M, and no later launch at a size
-its tuned rows serve traces or compiles (a size above the largest tuned M,
-or a key the replay does not cover, is built at its launch, as before). On unless `AITER_FLYDSL_AOT_WARM_UP=0`, as a module's
-warm-up is; switched off, each M's first request builds its own entry, as a
-shape without a tuned row does. `AITER_FLYDSL_AOT_PREBUILD_GEMM=1` makes a
-`PREBUILD_KERNELS` build replay the tables as well (`common.AOT_MODULES`),
-e.g. for an image whose cache directory cannot be written at run time: run
-such an image with `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0`, which turns off the
-warm-up of a shape at its lookup alone (the other ops still warm up), as a
-prebuild leaves no stamp, so each shape's first lookup would start a replay
-that finds its entries built;
-`GPU_ARCHS=<gfx> python -m aiter.aot.flydsl.gemm [--cu-num <cu>]` does the
-same by hand. The shape is what the lookup asks for: N, K and the
-table's other key columns (the weight dtype, the scale block, bias and the
-dtypes of a BF16 GEMM). It runs the GEMM replay of those rows,
+**Warming a call up: the call itself.** No build prebuilds the tuned GEMM
+or MoE tables or the MegaMoE profiles unless
+`AITER_FLYDSL_AOT_PREBUILD_GEMM=1`, `AITER_FLYDSL_AOT_PREBUILD_MOE=1` or
+`AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1` asks for it (e.g. for an image whose
+cache directory cannot be written at run time). Instead the entries that
+pick and launch FlyDSL kernels replay the call their caller really makes
+(`aiter/ops/flydsl/call_warm_up.py`). An entry is declared where it is
+defined with `@replayed_entry(name, tokens=..., ...)` (a class:
+`@replayed_instance`): the fused-MoE entries (`fused_moe`, `_fused_moe_impl`,
+`fused_moe_router`, moev2 `fused_moe`), `MegaMoEV2`, and the FlyDSL GEMM
+entries beneath their routed custom ops.
 
-```
-python -m aiter.aot.flydsl.gemm --arch <gfx> --csv <table> --entries-only --cu-num <cu> --only n=<N> k=<K> ...
-```
-
-with the stamp, lock, `.failed` file and replay process of a module's
-warm-up. What differs:
-
-- **Only that shape** is built: the runtime reads the merged table of every
-  model, most of whose shapes a process never meets. `--only` compares a cell
-  as the tables read it (`replay.cell_matches`): a blank cell, or the 0 a
-  merge writes for a column one file lacks, is the column's default.
-- **No process** is started for a shape with no FlyDSL row for the device's
-  arch and CU count (an untuned shape runs a heuristic's kernel, which its
-  first launch builds; a shape whose rows here are all of other backends has
-  nothing to build). The MoE tables have no hook: a build prebuilds them.
-- **Every table of the replay** has a hook: the GEMM lookups, and the
-  batched table's two entries (`batched_gemm_a8w8_mxscale_bpreshuffle` and
-  its fused-quant form, whose shape is B, N, K and the scale block; the
-  fused-quant entry runs FlyDSL at every row, so a shape whose rows are all
-  OPUS ones is warmed up too). `gemm_a8w8_blockscale` is a routed custom op
-  whose fake runs under the dry run, so its replay calls the op's body
-  (`gemm_op_a8w8._gemm_a8w8_blockscale_native`), as the bpreshuffle one
-  passes `out=`: before that its rows built nothing, in a build as well.
-- **A cache directory that cannot be written** is reported once per process,
-  not at every shape: its launches load the entries it holds (a prebuild's)
-  and trace on the JIT path for the others, in every process, as nothing
-  can be kept. That is the case of a wheel installed by another user than
-  the one that serves: importing aiter points the cache at the package's
-  `aiter/jit/flydsl_cache` where a build left one (the MoE prebuild), so
-  either point `AITER_FLYDSL_AOT_CACHE_DIR` at a writable directory or build
-  that image with `AITER_FLYDSL_AOT_PREBUILD_GEMM=1`.
-- **A shape costs a process.** The replay of a shape imports aiter before it
-  builds anything, some ten seconds, and the replays of a cache directory
-  run one at a time: a model with sixty tuned shapes stalls its first
-  requests for ten minutes in all, on an empty cache. A server warms its
-  tables up while it starts instead, in one replay per table
-  (`aot_warm_up.warm_up_tuned_tables()`, or
-  `python -m aiter.ops.flydsl.aot_warm_up --tuned-gemm [table ...]` from a
-  shell, with `AITER_CONFIG_GEMM_*` naming its model's tables): a lookup of
-  a table warmed up so starts no replay, also one that waited for that
-  replay. A table with no FlyDSL row for the device starts none; one that
-  is named and does not exist is an error of the command. Measured, 64
-  workers, the merged tables of every model: gfx950 with 256 CUs, eight
-  replays of 14 to 117 s, 26,975 jobs.
-- **Rows of other backends.** The replay also visits the M that rows of other
-  backends serve (`gemm.probe_jobs`), which a build's replay has no job for:
-  a lookup pads M up to an OPUS row, its kernel does not take that M, and the
-  runtime falls back to a FlyDSL kernel that no FlyDSL row names.
-- **Few workers:** half of the CPUs, at most 64, not a build's budget
-  (`AITER_FLYDSL_AOT_WARM_UP_JOBS` names another count; `AITER_MAX_JOBS`
-  still bounds it). The replay runs beside a process that serves, and a shape
-  has some tens of kernels: its replay is a few seconds of starting and then
-  as long as its slowest kernel takes to build.
-- **Waiting.** A process that waits for another's replay goes on as soon as
-  its own shape is stamped, not once every replay queued before it has run.
+- **Signature** (`call_signature.py`): every parameter of the entry by
+  name, defaults applied, except the token count M, plus the device. Tensors
+  are recorded by shape (token dimension blanked), dtype, layout, address
+  alignment and the weight tags of `TENSOR_ATTRS`, never by data. A value
+  outside the supported set (an object, a closure) makes the call
+  unreplayable; its launches build what they miss.
+- **When.** The entry wrapper only notes the call for the thread. The first
+  launch inside it that misses the AOT cache (`FlyDSLAotCache`, or a FlyDSL
+  trace/compile on the JIT path) replays the call's signature and waits for
+  it, outside the cache's lock. A signature has a per-process lock and a
+  per-stamp file lock, so ranks with the same call share one replay;
+  concurrent replays of a cache directory are bounded by
+  `aot_warm_up.replay_slot`.
+- **Replay** (`python -m aiter.aot.flydsl.call_replay`): calls the wrapped
+  function under `dry_run` on FakeTensors at every M the runtime may tell
+  apart (0-16, powers of two and neighbours up to
+  `AITER_FLYDSL_AOT_WARM_UP_MAX_M`, tuned M of the tables the call read,
+  padded-M tiers; GEMMs also every tile edge), bisects between M that
+  request different kernels, and builds each missing entry once. A
+  `ValueError`/`RuntimeError`/`NotImplementedError` whose innermost frame is
+  aiter host code (outside `aiter.aot`) is the runtime refusing that M
+  (skipped). The same raised by torch, FakeTensor or the dry run, and any
+  other error, fails the replay, which is then not stamped.
+- **Stamp** `warm_up/call-<entry>-<digest>.<deps>.done` holds what the
+  replay depended on: the aiter sources it imported, the variables they
+  name, and the tuned tables it read (`AITER_CONFIGS.reads`), each with its
+  hash. It is reused only while all of them are unchanged.
+- **Strict mode.** `AITER_FLYDSL_AOT_STRICT=1` raises `StrictCompileError`
+  on any build, trace or compile at a launch inside a warmed-up call (or one
+  whose replay failed). Without it a WARNING names such a kernel once.
+  FlyDSL has no compile hook, so `call_warm_up.watch_flydsl` wraps
+  `JitFunction._trace` and `MlirCompiler.compile` in processes that warm up
+  or run strict.
+- **Not replayed:** calls under `torch.compile` tracing, calls with the
+  gfx1250 EP scatter context (`stage2_scatter`), and launches outside every
+  entry.
+- **Variables:** `AITER_FLYDSL_AOT_WARM_UP=0` (all warm-up off),
+  `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` (GEMM/MoE call warm-up off),
+  `AITER_FLYDSL_AOT_WARM_UP_MAX_M`, `_TIMEOUT` (1800 s), `_RETRY` (3600 s),
+  `_JOBS` (workers, default half the CPUs up to 32),
+  `AITER_FLYDSL_AOT_STRICT`, `AITER_FLYDSL_AOT_TRACEBACK` (replay prints
+  tracebacks).
 
 ### 4.1 Keys
 
@@ -506,9 +483,10 @@ The cache root is `AITER_FLYDSL_AOT_CACHE_DIR`, or by default `aot` in
 FlyDSL's own cache directory (`FLYDSL_RUNTIME_CACHE_DIR`, else
 `~/.flydsl/cache`), so the entries and FlyDSL's JIT artifacts share one
 directory. A `PREBUILD_KERNELS` build writes both to `aiter/jit/flydsl_cache`
-(the MoE and MegaMoE tables; the GEMM tables only with
-`AITER_FLYDSL_AOT_PREBUILD_GEMM=1`),
-and importing aiter points `FLYDSL_RUNTIME_CACHE_DIR` there when it exists, so
+only when it is asked to (the MegaMoE profiles with
+`AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`, the MoE and GEMM tables with
+`AITER_FLYDSL_AOT_PREBUILD_MOE=1` and `AITER_FLYDSL_AOT_PREBUILD_GEMM=1`;
+by default it builds nothing and writes no such directory), and importing aiter points `FLYDSL_RUNTIME_CACHE_DIR` there when it exists, so
 the entries ship with the package and a container image that copies the tree
 carries them:
 
@@ -768,6 +746,7 @@ launches through this cache:
 | `mxfp4_moe_gemm1` | a4w4 stage 1 | `aot_factory` |
 | `mxmoe_gemm2` | MX stage 2 (`mxmoe_dispatcher.get_g2`) | `bind_aot` under `get_g2`'s own key |
 | `moe_reduction` | stage-2 reduce | `aot_factory` |
+| `moe_silu_and_mul_fq`, `moe_swiglu_and_mul` | the fused gate activation (+ quant + scale sort) of split-K stage 1 and of the CK-Tile stage 1 of an interleaved a8w4 call | `aot_factory` on the builders (`kernels/silu_and_mul_fq.py`, `kernels/swiglu_and_mul.py`); `moe_kernels._get_compiled_silu_fused` / `_get_compiled_swiglu` return `builder.lazy(...)` |
 
 Their call sites are unchanged, except the HGEMM, which launched through its
 own `flyc.compile` cache (`run_cached`, removed) and now calls
@@ -934,7 +913,8 @@ function it kept.
 
 Validated compile-only on gfx942 (FlyDSL 0.5.3, no MORI) with `GPU_ARCHS=gfx950
 python -m aiter.aot.flydsl.mega_moe --experts-per-rank 48 --mtpr 8192` (16
-jobs), recording every `flyc.compile`:
+jobs), recording every `flyc.compile` (before each Stage1 variant became an
+entry of its own):
 
 | | Result |
 |---|---|
@@ -1051,8 +1031,9 @@ An EP-scatter launch of the grouped GEMM bakes its arena handle, a value of
 the process, as a constexpr, so no prebuild can write its entry: it launches
 through `launch_gemm_a8w4_tdm_ep()`, an unbound copy of the launcher that stays
 on the JIT path. The activation builders of `moe_kernels.py`
-(`silu_and_mul_fq`, `swiglu_and_mul`) also stay on the JIT path: only split-K
-stage 1 reaches them, and no tuned row selects it.
+(`silu_and_mul_fq`, `swiglu_and_mul`: split-K stage 1 and the CK-Tile stage 1
+of an interleaved a8w4 call reach them) go through the caches
+`moe_silu_and_mul_fq` and `moe_swiglu_and_mul`.
 
 Validated compile-only on gfx942, without gfx1250 hardware:
 `GPU_ARCHS=gfx1250 python -m aiter.aot.flydsl.moe` on 44 rows of the grouped
@@ -1204,6 +1185,8 @@ path's). Issue 4 is in the JIT path and remains.
   that prebuilds them first. (`moe_reduction` is not
   specific to an arch, so a gfx1250 MoE that calls it launches it through the
   cache, and so does `plan_pa_decode` on gfx1250; neither is validated.)
+- The call warm-up (§4) covers only the declared entries; a FlyDSL launch
+  outside them builds at its launch, and a WARNING names its first build.
 - A full gfx950 prebuild (`GPU_ARCHS=gfx950 python -m aiter.aot.flydsl.gemm`,
   24136 rows) writes about 5240 entries, 180 MB, in 15 to 20 minutes. Rows
   tuned for another CU count (e.g. the MiniMax-M3 rows for 128 CUs) go to
