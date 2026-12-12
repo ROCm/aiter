@@ -88,6 +88,7 @@ _kernel_unified_attention_2d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "SPLIT_UNMASKED_LOOP",
         "K_WIDTH",
+        "CAUSAL",
     ],
 )
 
@@ -109,6 +110,7 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "IS_Q_FP8",
         "IS_KV_FP8",
+        "CAUSAL",
     ],
 )
 
@@ -142,6 +144,7 @@ class AttentionConfig:
     SHUFFLED_KV_CACHE: tl.constexpr
     SPLIT_UNMASKED_LOOP: tl.constexpr
     K_WIDTH: tl.constexpr
+    CAUSAL: tl.constexpr
     SLOT_SIZE: tl.constexpr
     NUM_SLOTS: tl.constexpr
     NUM_SEGMENTS_PER_SEQ: tl.constexpr
@@ -170,6 +173,7 @@ class AttentionConfig:
         SHUFFLED_KV_CACHE,
         SPLIT_UNMASKED_LOOP,
         K_WIDTH,
+        CAUSAL,
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,
@@ -191,6 +195,7 @@ class AttentionConfig:
         self.SHUFFLED_KV_CACHE = tl.constexpr(SHUFFLED_KV_CACHE)
         self.SPLIT_UNMASKED_LOOP = tl.constexpr(SPLIT_UNMASKED_LOOP)
         self.K_WIDTH = tl.constexpr(K_WIDTH)
+        self.CAUSAL = tl.constexpr(CAUSAL)
         # a shuffled tile is NUM_SLOTS slots of SLOT_SIZE keys, each within one page
         self.SLOT_SIZE = tl.constexpr(min(TILE_SIZE, BLOCK_SIZE))
         self.NUM_SLOTS = tl.constexpr(TILE_SIZE // min(TILE_SIZE, BLOCK_SIZE))
@@ -635,6 +640,8 @@ class AttentionProgram:
         # adjust for potential padding in the last q_block by considering the
         # actual sequence length
         max_seq_prefix_len = tl.minimum(max_seq_prefix_len, seq_len)
+        if not cfg.CAUSAL:
+            max_seq_prefix_len = seq_len
 
         # calculate the number of tiles that need to be processed to
         # cover the longest sequence prefix (due to causal masking, tiles beyond
@@ -651,13 +658,16 @@ class AttentionProgram:
                 qpos_lo + (cfg.BLOCK_M - 1) // cfg.NUM_QUERIES_PER_KV,
                 cur_batch_query_len - 1,
             )
-            # For sliding window, each query position q can only attend to
+            # For causal sliding window, each query position q can only attend to
             # keys in the range [q_abs - SLIDING_WINDOW + 1, q_abs]
             # where q_abs = context_len + q
             # The union of allowed key positions for this Q-block is:
             # [context_len + qpos_lo - SLIDING_WINDOW + 1, context_len + qpos_hi]
             first_allowed_key = context_len + qpos_lo - cfg.SLIDING_WINDOW + 1
             last_allowed_key = context_len + qpos_hi
+            if not cfg.CAUSAL:
+                # Extend the window to future keys.
+                last_allowed_key += cfg.SLIDING_WINDOW - 1
             # Convert to tile indices and clamp
             tile_start = tl.maximum(0, first_allowed_key // cfg.TILE_SIZE)
             tile_end = tl.minimum((last_allowed_key // cfg.TILE_SIZE) + 1, num_tiles)
@@ -690,6 +700,9 @@ class AttentionProgram:
         if cfg.SPLIT_UNMASKED_LOOP:
             # every query of the block sees the whole tile below this key
             min_query_key_limit = context_len + q_block_local_idx * cfg.BLOCK_Q + 1
+            if not cfg.CAUSAL:
+                # Only a partial last tile needs masking.
+                min_query_key_limit = seq_len
             unmasked_tile_end = tl.minimum(
                 min_query_key_limit // cfg.TILE_SIZE, tile_end
             )
@@ -737,6 +750,16 @@ class AttentionProgram:
             # one unsigned compare covers both 0 <= key_dist and key_dist < window
             return key_dist.to(tl.uint32, bitcast=True) < self.cfg.SLIDING_WINDOW
         return key_dist >= 0
+
+    @triton.jit
+    def noncausal_mask(self, seq_offset):
+        # Mask keys beyond the sequence length in the last tile.
+        mask = seq_offset[None, :] < self.max_seq_prefix_len
+        if self.cfg.SLIDING_WINDOW > 0:
+            # Two-sided sliding window.
+            key_dist = self.context_len + self.query_pos[:, None] - seq_offset[None, :]
+            mask = mask & (tl.abs(key_dist) < self.cfg.SLIDING_WINDOW)
+        return mask
 
     @triton.jit
     def apply_mask_qk(self, S, seq_offset, seq_mask):
@@ -919,7 +942,10 @@ def attention_loop(
         V = kv_loader.load_v(v_load, pgm.q.dtype)
         # position-only, so it can overlap the QK dot
         if MASKED:
-            seq_mask = pgm.causal_mask(seq_offset)
+            if cfg.CAUSAL:
+                seq_mask = pgm.causal_mask(seq_offset)
+            else:
+                seq_mask = pgm.noncausal_mask(seq_offset)
         S = pgm.compute_qk(K)
         if MASKED:
             S = pgm.apply_mask_qk(S, seq_offset, seq_mask)
@@ -987,6 +1013,7 @@ def kernel_unified_attention(
     SHUFFLED_KV_CACHE: tl.constexpr = False,  # bool
     SPLIT_UNMASKED_LOOP: tl.constexpr = False,  # bool
     K_WIDTH: tl.constexpr = 0,  # int
+    CAUSAL: tl.constexpr = True,  # bool
     # Split-KV (3d grid)
     GRID_3D: tl.constexpr = False,  # bool, (q_block, kv_head, segment) grid
     NUM_SEGMENTS_PER_SEQ: tl.constexpr = 1,  # int
@@ -997,11 +1024,13 @@ def kernel_unified_attention(
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
 ):
-    """Paged causal attention, one program per (query block, kv head[, segment]).
+    """Paged attention, one program per (query block, kv head[, segment]).
 
     GRID_3D=False: grid (num_kv_heads, num_q_blocks).
     GRID_3D=True: grid (num_q_blocks, num_kv_heads, NUM_SEGMENTS_PER_SEQ); with more
     than one segment the program writes fp32 partials for reduce_segments.
+
+    CAUSAL=False: bidirectional attention with a symmetric sliding window, if enabled.
     """
     # SPLIT_UNMASKED_LOOP does not support SHUFFLED_KV_CACHE or SLIDING_WINDOW.
     tl.static_assert(
@@ -1049,6 +1078,7 @@ def kernel_unified_attention(
         SHUFFLED_KV_CACHE,
         SPLIT_UNMASKED_LOOP,
         K_WIDTH,
+        CAUSAL,
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,

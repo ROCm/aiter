@@ -16,6 +16,7 @@ from aiter.ops.triton.attention.unified_attention import (
     _is_gluon_available,
     is_2d_gluon_available,
     unified_attention,
+    unified_attention_gluon_supported,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.shuffle import shuffle_scale_batched, shuffle_weight
@@ -447,12 +448,18 @@ def ref_paged_attn(
                 .logical_not()
             )
             mask |= sliding_window_mask
+        if not causal:
+            # only a sliding window masks, on both sides of the query
+            mask = torch.zeros_like(mask)
+            if sliding_window is not None:
+                q_pos = torch.arange(query_len, device=q.device) + kv_len - query_len
+                k_pos = torch.arange(kv_len, device=q.device)
+                mask = (q_pos[:, None] - k_pos[None, :]).abs() >= sliding_window
         if soft_cap is not None and soft_cap > 0:
             attn = soft_cap * torch.tanh(attn / soft_cap)
         if qq_bias is not None:
             attn[:, :, kv_len - query_len :] += qq_bias[:query_len, :query_len]
-        if causal:
-            attn.masked_fill_(mask, float("-inf"))
+        attn.masked_fill_(mask, float("-inf"))
         if sinks is not None:
             s_aux = sinks[:, None, None].repeat_interleave(attn.shape[-2], dim=-2)
             attn = torch.cat((attn, s_aux), dim=-1)
@@ -963,6 +970,193 @@ def test_triton_unified_attn(
             torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol),
             f"{torch.max(torch.abs(output - ref_output))}",
         )
+
+
+def _check_noncausal(
+    seq_lens,
+    sliding_window,
+    shuffled_kv_cache=False,
+    causal=False,
+    use_sinks=True,
+    **kwargs,
+):
+    """unified_attention(causal=causal) against ref_paged_attn."""
+    (
+        query,
+        key_cache_orig,
+        value_cache_orig,
+        key_cache,
+        value_cache,
+        sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        *_,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=2048,
+        block_size=16,
+        head_size=64,
+        num_heads=(8, 1),
+        sliding_window=sliding_window,
+        shuffled_kv_cache=shuffled_kv_cache,
+        device="cuda",
+    )
+    if not use_sinks:
+        sinks = None
+
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=causal,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        sinks=sinks,
+        shuffled_kv_cache=shuffled_kv_cache,
+        **kwargs,
+    )
+
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache_orig,
+        value_cache=value_cache_orig,
+        query_lens=[x[0] for x in seq_lens],
+        kv_lens=[x[1] for x in seq_lens],
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+        sliding_window=sliding_window,
+        sinks=sinks,
+        causal=bool(causal),
+    )
+    torch.testing.assert_close(
+        output.to(torch.float32), ref_output.to(torch.float32), atol=1.5e-2, rtol=1e-2
+    )
+
+
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        [(64, 256)],
+        [(64, 2041)],
+        # decode runs as causal
+        [(1, 2048), (1, 997)],
+        [(64, 256), (1, 2041), (17, 97)],
+    ],
+)
+# Exercise the right-hand sliding window boundary.
+@pytest.mark.parametrize("sliding_window", [None, 16])
+@pytest.mark.parametrize("shuffled_kv_cache", [False, True])
+@torch.inference_mode()
+def test_triton_unified_attn_noncausal(
+    seq_lens: list[tuple[int, int]],
+    sliding_window: int | None,
+    shuffled_kv_cache: bool,
+) -> None:
+    _check_noncausal(seq_lens, sliding_window, shuffled_kv_cache)
+
+
+@pytest.mark.parametrize(
+    "use_2d, overrides, sliding_window, use_sinks",
+    [
+        # a tile that is not the page
+        (True, {"attn_2d": {"TILE_SIZE": 32}}, None, True),
+        (True, {"attn_2d": {"TILE_SIZE": 32}}, 4, True),
+        # the unmasked loop takes no sliding window
+        (True, {"attn_2d": {"TILE_SIZE": 16, "SPLIT_UNMASKED_LOOP": True}}, None, True),
+        (False, {"kv_split": {"NUM_SEGMENTS": 4, "TILE_SIZE": 16}}, None, True),
+        (False, {"kv_split": {"NUM_SEGMENTS": 4, "TILE_SIZE": 16}}, 4, True),
+        # Exercise empty KV segments.
+        (False, {"kv_split": {"NUM_SEGMENTS": 16, "TILE_SIZE": 32}}, 4, True),
+        # without sinks
+        (True, {"attn_2d": {"TILE_SIZE": 32}}, None, False),
+        (True, {"attn_2d": {"TILE_SIZE": 32}}, 4, False),
+        (False, {"kv_split": {"NUM_SEGMENTS": 4, "TILE_SIZE": 16}}, None, False),
+        (False, {"kv_split": {"NUM_SEGMENTS": 4, "TILE_SIZE": 16}}, 4, False),
+    ],
+    ids=[
+        "2d",
+        "2d_window",
+        "2d_unmasked",
+        "3d",
+        "3d_window",
+        "3d_empty_segments",
+        "2d_no_sinks",
+        "2d_window_no_sinks",
+        "3d_no_sinks",
+        "3d_window_no_sinks",
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_noncausal_launch_shapes(
+    monkeypatch,
+    use_2d: bool,
+    overrides: dict,
+    sliding_window: int | None,
+    use_sinks: bool,
+) -> None:
+    """Validate non-causal Triton launch configurations on short, ragged sequences."""
+    module = sys.modules[unified_attention.__module__]
+    get_config = module.get_unified_attention_config
+
+    def forced_config(op, params, **kwargs):
+        config = get_config(op, params, **kwargs)
+        config.update(overrides.get(op, {}))
+        return config
+
+    monkeypatch.setattr(module, "get_unified_attention_config", forced_config)
+    monkeypatch.setattr(
+        module, "use_2d_kernel", lambda params, backend="triton": use_2d
+    )
+    seq_lens = [(9, 150), (23, 23)]
+    if use_sinks:
+        # More queries than keys: with a window, some queries attend to no key,
+        # which is only defined with sinks.
+        seq_lens.append((20, 7))
+    _check_noncausal(seq_lens, sliding_window, use_sinks=use_sinks, backend="triton")
+
+
+@torch.inference_mode()
+def test_triton_unified_attn_noncausal_alibi() -> None:
+    with pytest.raises(ValueError, match="ALiBi"):
+        _check_noncausal([(8, 32)], None, alibi_slopes=torch.ones(8, device="cuda"))
+
+
+@pytest.mark.parametrize("causal", [torch.tensor(True), torch.tensor([False])])
+@torch.inference_mode()
+def test_triton_unified_attn_noncausal_tensor_arg(causal: torch.Tensor) -> None:
+    """A single-element tensor is accepted as the causal argument."""
+    _check_noncausal([(64, 256)], None, causal=causal, backend="triton")
+
+
+def test_unified_attention_gluon_supported_noncausal() -> None:
+    args = {
+        "q_dtype": torch.bfloat16,
+        "kv_cache_dtype": torch.bfloat16,
+        "head_size": 64,
+        "block_size": 16,
+    }
+    assert not unified_attention_gluon_supported(**args, causal=False)
+    # a decode batch runs as a causal call
+    assert unified_attention_gluon_supported(
+        **args, causal=False, all_decode=True
+    ) == unified_attention_gluon_supported(**args, all_decode=True)
 
 
 # Query lengths that leave padded rows in the last query block (BLOCK_Q of 2/4/8),
