@@ -16,8 +16,10 @@
 #include "ck_tile/core.hpp"
 #endif
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <hip/hip_runtime.h>
 #include <iostream>
@@ -26,6 +28,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #ifdef AITER_EMBEDDED_HSA_HEADER
 #include AITER_EMBEDDED_HSA_HEADER
@@ -667,13 +670,71 @@ struct WarpSizeValue
 // it will take the host-pass fallback path and cause a compile error.
 inline constexpr WarpSizeValue WARP_SIZE{};
 
+#if HIP_VERSION_MAJOR < 7
+// hipDeviceAttributePciChipId only exists from ROCm 7.0. Before that, take the
+// PCI device id that KFD reports for the GPU node at the same PCI location (the
+// node ROCr reads for the attribute). Returns 0 if no readable node matches.
+static inline int get_pci_chip_id_from_kfd_topology(int domain, int bus, int device)
+{
+    // location_id[15:0] is the PCI BDF (bus << 8 | device << 3 | function);
+    // partitioned (CPX/DPX/QPX) nodes also set the partition id in [31:28].
+    const long location = (static_cast<long>(bus) << 8) | (device << 3);
+    std::error_code ec;
+    for(std::filesystem::directory_iterator it("/sys/class/kfd/kfd/topology/nodes", ec), end;
+        !ec && it != end;
+        it.increment(ec))
+    {
+        // Skip unreadable nodes and malformed lines instead of misparsing them.
+        std::ifstream props(it->path() / "properties");
+        std::string line;
+        long node_domain = -1, node_location = -1, node_device_id = 0;
+        while(std::getline(props, line))
+        {
+            std::istringstream fields(line);
+            std::string key, value, extra;
+            if(!(fields >> key >> value) || (fields >> extra))
+                continue;
+            // Parse only the keys used here: others (unique_id) overflow long.
+            long* target = key == "domain"        ? &node_domain
+                           : key == "location_id" ? &node_location
+                           : key == "device_id"   ? &node_device_id
+                                                  : nullptr;
+            if(target == nullptr)
+                continue;
+            char* parsed_end  = nullptr;
+            errno             = 0;
+            const long parsed = std::strtol(value.c_str(), &parsed_end, 10);
+            if(errno == 0 && *parsed_end == '\0' && parsed >= 0)
+                *target = parsed;
+        }
+        // CPU nodes report device_id 0. Older kernels do not export domain.
+        if(node_device_id != 0 && node_location >= 0 && (node_location & 0xFFF8L) == location &&
+           (node_domain < 0 || node_domain == domain))
+            return static_cast<int>(node_device_id);
+    }
+    return 0;
+}
+#endif
+
 static int get_pci_chip_id()
 {
     static const int chip_id = []() {
         hipDevice_t dev;
         int id = 0;
         HIP_CALL(hipGetDevice(&dev));
+#if HIP_VERSION_MAJOR >= 7
         HIP_CALL(hipDeviceGetAttribute(&id, hipDeviceAttributePciChipId, dev));
+#else
+        // PciDeviceId is the BDF device (slot) number, not the 0x74xx PCI device id.
+        int domain = 0, bus = 0, device = 0;
+        HIP_CALL(hipDeviceGetAttribute(&domain, hipDeviceAttributePciDomainID, dev));
+        HIP_CALL(hipDeviceGetAttribute(&bus, hipDeviceAttributePciBusId, dev));
+        HIP_CALL(hipDeviceGetAttribute(&device, hipDeviceAttributePciDeviceId, dev));
+        id = get_pci_chip_id_from_kfd_topology(domain, bus, device);
+        // Do not throw: this runs in a static initializer shared by every op.
+        if(id == 0)
+            AITER_LOG_WARNING("pciChipId: device " << dev << " not found in the KFD topology");
+#endif
         AITER_LOG_INFO("pciChipId: 0x" << std::hex << id << std::dec
                                        << ", CU count: " << get_num_cu_func());
         return id;
@@ -684,6 +745,9 @@ static int get_pci_chip_id()
 static bool is_mi308_device()
 {
     int chip_id = get_pci_chip_id();
+    // Chip id unknown (ROCm 6.x without a matching KFD node): MI308X has 80 CUs.
+    if(chip_id == 0)
+        return get_num_cu_func() == 80;
     return chip_id == 0x74a2 || chip_id == 0x74a8 || chip_id == 0x74b6 || chip_id == 0x74bc;
 }
 
