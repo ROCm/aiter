@@ -14,7 +14,8 @@ for every ``.py`` below it. The file that creates a cache is always one of
 its sources, and so are ``COMMON_SOURCES``; ``COMMON_ENV`` are inputs of every
 cache.
 
-``WARM_UP_MODULES`` lists the replay modules no build runs, with the caches
+``WARM_UP_MODULES`` lists the replay modules no build runs (other than the
+GEMM one, whose tuned shapes the runtime warms up one by one), with the caches
 each fills: the first launch that finds no entry of one on disk runs that
 replay for the device (``aiter/ops/flydsl/aot_warm_up.py``).
 
@@ -174,11 +175,23 @@ AOT_CACHES = {
             "kernels/mfma_preshuffle_pipeline.py",
         ),
     },
+    "gemm_a6w6_4wave": {
+        "sources": (
+            "kernels/gemm_a8w8_8wave.py",
+            "kernels/mfma_preshuffle_pipeline.py",
+            "kernels/gemm_a6w6_4wave.py",
+        ),
+    },
     "gemm_a8w8_int8_4wave": {
         "sources": (
             "kernels/gemm_a8w8_8wave.py",
             "kernels/mfma_preshuffle_pipeline.py",
             "kernels/gemm_a8w8_int8_4wave.py",
+            "kernels/qk_prep_epilogue.py",
+            "kernels/qk_prep.py",
+            "kernels/dpp_utils.py",
+            "kernels/gemm_hooks.py",
+            "kernels/communication_ops_utils.py",
         ),
     },
     "mxscale_preshuffle_gemm": {
@@ -206,6 +219,10 @@ AOT_CACHES = {
             "kernels/quant_utils.py",
             "../../utility/mx_types.py",
         ),
+    },
+    "gemm_a8w8_mxfp8_kwave": {
+        # the MFMA / operand helpers come from the QKV front chain
+        "sources": ("kernels/mxfp8_gemm_kwave_decode.py", *_QKV_FRONT),
     },
     "gemm_a16w16_ring_gfx950": {},
     "gemm_a16w16_cat_x_ring_gfx950": {
@@ -260,6 +277,7 @@ AOT_CACHES = {
     "gemm_a16w16_tdm_gfx1250": {
         "sources": (
             "kernels/gemm_a16w16_tdm_gfx1250.py",
+            "kernels/act.py",
             "kernels/gemm_a16w16_gfx950_utils.py",
             "kernels/gemm_a16w16_kernel_gfx1250.py",
             "kernels/communication_ops_utils.py",
@@ -531,7 +549,9 @@ AOT_CACHES = {
 }
 
 # The replay modules under ``aiter/aot/flydsl`` that no build runs (a build
-# runs ``common.AOT_MODULES`` and the MoE replays). Each is run the first time
+# runs the MoE replays and ``common.AOT_MODULES``), other than those whose
+# tuned shapes are warmed up at their lookups
+# (``common.SHAPE_WARM_UP_MODULES``: GEMM). Each is run the first time
 # a process needs what it builds, for its device
 # (``aiter/ops/flydsl/aot_warm_up.py``):
 #

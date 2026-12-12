@@ -163,6 +163,13 @@ def _is_fp4pt_v(dtype) -> bool:
 # LDS the gfx950 KV double buffer may occupy; a wider tile falls back to one buffer.
 _GFX950_LDS_BUDGET = 160 * 1024
 
+# The longest KV length the config lookup sees in deterministic mode, in place of
+# the batch's: the long-context configs.
+_DETERMINISTIC_MAX_SEQLEN_K = 2048
+# Archs where deterministic decode was run and verified (gfx950: the Gluon decode
+# grid; gfx942: the Triton kernels). gfx1250's unsplit 3D path has not run yet.
+_DETERMINISTIC_ARCHS = ("gfx950", "gfx942")
+
 
 def _is_gluon_available():
     return any(supported in DEVICE_ARCH for supported in _GLUON_SUPPORTED_ARCHS)
@@ -224,6 +231,7 @@ class _UAParams(NamedTuple):
     shuffled_kv_cache: bool
     use_alibi_slopes: bool  # alibi_slopes is not None
     use_qq_bias: bool  # qq_bias is not None
+    bidirectional_query_block: bool
 
     # device
     num_sms: int  # CU count; occupancy targets are derived from it
@@ -244,6 +252,7 @@ class _UAParams(NamedTuple):
     skip_reduce: bool = False
     # NVFP4 KV cache only: PV as an FP8 WMMA (P and the upcast V in e4m3) instead of BF16
     force_fp8_pv_on_fp4_kv_cache: bool = False
+    deterministic: bool = False  # batch-invariant decode, see unified_attention
 
 
 def gfx950_gluon_supported(
@@ -643,6 +652,20 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     if backend == "gluon" and _gfx950_gluon_supported(params):
         return not _gfx950_split_grid(params)
 
+    # A wide (latent) head over a window with a handful of 2D programs, e.g. the
+    # Kimi DFlash2 draft's one 576-wide head at batch <= 8: each program walks
+    # its whole window alone, so the split grid wins. Off unless the env sets
+    # the program bound (64 for Kimi DFlash2 at TP8).
+    wide_split_max = int(os.environ.get("AITER_UA_WIDE_SPLIT_MAX_PRGMS", "0"))
+    if (
+        wide_split_max
+        and params.head_size >= 512
+        and params.sliding_window > 0
+        and params.max_seqlen_q <= _SW_SPLIT_MAX_Q
+        and params.max_seqlen_q * params.num_queries_per_kv <= 128
+        and params.num_2d_prgms <= wide_split_max
+    ):
+        return False
     if params.head_size >= 512 and not get_arch().is_rdna and not params.all_decode:
         return True
 
@@ -658,11 +681,25 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
         # cu_count * 4, hence the // 16.
         gate = params.target_num_prgms // 16
 
+    # A window call over short query blocks (decode, spec-decode verify, a
+    # drafted block) splits as the gfx950 Gluon path does: the 3D kernel carves
+    # only the window's tiles, where the 2D grid walks each window in a single
+    # program per (query block, KV head).
+    window_split = (
+        params.max_seqlen_q <= _SW_SPLIT_MAX_Q
+        and params.max_seqlen_q * params.num_queries_per_kv <= 128
+    )
     return (
-        (params.sliding_window > 0)
+        (params.sliding_window > 0 and not window_split)
         or (params.max_seqlen_k <= max_seqlen_k_2d)
         or (params.num_2d_prgms > gate)
     )
+
+
+def _deterministic_use_2d(params: _UAParams, backend: str):
+    # The gluon 3d kernel run unsplit (gfx950's decode grid), else the 2d kernel:
+    # chosen by arch, shapes and dtypes only, and neither splits the KV range.
+    return not is_3d_gluon_available(params, backend)
 
 
 def unified_attention(
@@ -709,10 +746,35 @@ def unified_attention(
     # output_rows[r] (every token still attends and its KV is read as usual).
     output_gate: torch.Tensor | None = None,
     output_rows: torch.Tensor | None = None,
+    deterministic: bool = False,
+    bidirectional_query_block: bool = False,
 ):
+    """Paged attention over a ragged batch.
+
+    With deterministic=True, decode is batch-invariant: a sequence's output does
+    not depend on which other sequences share the batch. The kernel, its tiles
+    and the KV split are then chosen from the model's shapes and dtypes only,
+    never from the batch (sequence count, longest KV length, CU occupancy), and
+    the KV range is not split. Only decode (max_seqlen_q == 1) on gfx950 and
+    gfx942 is supported.
+    """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
     if not causal:
         raise ValueError("Only causal attention is supported")
+    if deterministic:
+        if int(max_seqlen_q) != 1:
+            raise NotImplementedError(
+                "unified_attention(deterministic=True) supports decode only "
+                f"(max_seqlen_q == 1), got max_seqlen_q={max_seqlen_q}"
+            )
+        if DEVICE_ARCH not in _DETERMINISTIC_ARCHS:
+            raise NotImplementedError(
+                "unified_attention(deterministic=True) is verified on "
+                f"{', '.join(_DETERMINISTIC_ARCHS)} only, got {DEVICE_ARCH}"
+            )
+        # Only the heuristics read max_seqlen_k; pin it so that a config keyed
+        # on it cannot follow the batch.
+        max_seqlen_k = _DETERMINISTIC_MAX_SEQLEN_K
 
     if backend is None:
         backend = "gluon" if _is_gluon_available() else "triton"
@@ -725,6 +787,8 @@ def unified_attention(
         assert (
             _is_gluon_available()
         ), f"Gluon backend requires one of {_GLUON_SUPPORTED_ARCHS}, got '{get_arch()}'"
+        if bidirectional_query_block and DEVICE_ARCH != "gfx950":
+            backend = "triton"
 
     use_alibi_slopes = alibi_slopes is not None
     use_qq_bias = qq_bias is not None
@@ -876,6 +940,7 @@ def unified_attention(
         shuffled_kv_cache=shuffled_kv_cache,
         use_alibi_slopes=use_alibi_slopes,
         use_qq_bias=use_qq_bias,
+        bidirectional_query_block=bidirectional_query_block,
         num_sms=cu_count,
         target_num_prgms=target_num_prgms,
         sinks=sinks,
@@ -888,13 +953,19 @@ def unified_attention(
         output_scale=output_scale,
         skip_reduce=skip_reduce,
         force_fp8_pv_on_fp4_kv_cache=force_fp8_pv_on_fp4_kv_cache,
+        deterministic=deterministic,
     )
 
     if _is_fp4pt_v(params.v_cache_dtype):
         _check_fp4pt(params, backend)
 
+    if deterministic:
+        use_2d = _deterministic_use_2d(params, backend)
+    else:
+        use_2d = use_2d_kernel(params, backend)
+
     # if batch contains a prefill
-    if use_2d_kernel(params, backend):
+    if use_2d:
         # The gfx1250 Gluon 2d kernel only handles bf16/fp8 q+kv (with optional
         # sinks / output_scale / shuffled_kv_cache)
         use_gluon_2d = is_2d_gluon_available(params, backend)
@@ -943,6 +1014,10 @@ def unified_attention(
                 for max_fill, min_segments in config["FILL_MIN_SEGMENTS"]:
                     if fill < max_fill:
                         NUM_SEGMENTS = max(NUM_SEGMENTS, min(min_segments, limit))
+        if deterministic:
+            # The split count follows the batch (sequence count, longest KV length),
+            # and a sequence's split boundaries follow the split count.
+            NUM_SEGMENTS = 1
         segm_tiles = None
         if use_gluon_3d and IS_DEVICE_ARCH_GFX12:
             NUM_SEGMENTS, segm_tiles = _gfx12_split_rebalance(params, TILE_SIZE)
@@ -1241,6 +1316,8 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
 def _unified_attention_2d_triton(params: _UAParams):
     _reject_nvfp4_kv_on_triton(params)
     config = get_unified_attention_config("attn_2d", params, backend="triton")
+    if params.bidirectional_query_block:
+        config["SPLIT_UNMASKED_LOOP"] = False
     config["BLOCK_M"] = max(
         config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
     )
@@ -1299,6 +1376,7 @@ def _unified_attention_2d_triton(params: _UAParams):
         USE_SOFTCAP=(params.softcap > 0),
         USE_SINKS=(params.sinks is not None),
         SLIDING_WINDOW=params.sliding_window,
+        BIDIRECTIONAL_QUERY_BLOCK=params.bidirectional_query_block,
         stride_k_cache_0=params.k.stride(0),
         stride_k_cache_1=params.k.stride(1),
         stride_k_cache_2=params.k.stride(2),
@@ -1327,6 +1405,8 @@ def _unified_attention_3d_triton(
 ):
     _reject_nvfp4_kv_on_triton(params)
     config = get_unified_attention_config("attn_3d", params, backend="triton")
+    if params.bidirectional_query_block:
+        config["SPLIT_UNMASKED_LOOP"] = False
     config["BLOCK_M"] = max(
         config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
     )
@@ -1377,6 +1457,7 @@ def _unified_attention_3d_triton(
         USE_SOFTCAP=(params.softcap > 0),
         USE_SINKS=(params.sinks is not None),
         SLIDING_WINDOW=params.sliding_window,
+        BIDIRECTIONAL_QUERY_BLOCK=params.bidirectional_query_block,
         stride_k_cache_0=params.k.stride(0),
         stride_k_cache_1=params.k.stride(1),
         stride_k_cache_2=params.k.stride(2),
@@ -1952,6 +2033,7 @@ def _unified_attention_gfx950(
         out_scale_ptr=params.output_scale,
         USE_SINKS=(params.sinks is not None),
         SLIDING_WINDOW=params.sliding_window,
+        BIDIRECTIONAL_QUERY_BLOCK=params.bidirectional_query_block,
         num_blocks=params.num_blocks,
         stride_k_cache_0=params.k.stride(0),
         stride_k_cache_1=params.k.stride(1),
@@ -2036,7 +2118,12 @@ def _unified_attention_3d_gfx950(
         BLOCK_M = max(BLOCK_M, q_rows)
     # An unsplit launch that already leaves CUs idle can afford a wider query
     # block, which buys back the warps the missing split axis would have used.
-    if NUM_SEGMENTS == 1 and params.num_2d_prgms <= 2 * params.num_sms:
+    # Not in deterministic mode: whether CUs are idle depends on the batch.
+    if (
+        NUM_SEGMENTS == 1
+        and not params.deterministic
+        and params.num_2d_prgms <= 2 * params.num_sms
+    ):
         BLOCK_M = max(config.get("WIDE_BLOCK_M_MULT", 1) * MFMA_DIM, BLOCK_M)
 
     split = NUM_SEGMENTS > 1
