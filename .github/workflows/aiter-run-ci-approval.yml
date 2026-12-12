@@ -1,0 +1,205 @@
+name: Aiter Run CI Approval
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    branches: [main]
+    types: [labeled, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aiter-run-ci-approval-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  approve:
+    if: >-
+      github.event.pull_request.base.ref == 'main' &&
+      ((github.event.action == 'labeled' && github.event.label.name == 'run-ci') ||
+       (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'run-ci')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Mint AITER CI App token
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          app-id: ${{ secrets.AITER_CI_APP_ID }}
+          private-key: ${{ secrets.AITER_CI_APP_PRIVATE_KEY }}
+          owner: ROCm
+          repositories: aiter
+          permission-issues: write
+          permission-members: read
+          permission-pull-requests: read
+          permission-statuses: write
+
+      - name: Authorize run-ci label
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ steps.app_token.outputs.token }}
+          script: |
+            const ORG = 'ROCm';
+            const TEAM_SLUG = 'team_aiter';
+            const RUN_CI_LABEL = 'run-ci';
+            const APPROVAL_CONTEXT = 'ci/aiter-run-ci-approved';
+
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const action = context.payload.action;
+            const sender = context.payload.sender?.login || context.actor;
+            const eventHeadSha = pr.head.sha;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+
+            const live = (await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: pr.number,
+            })).data;
+
+            if (live.state !== 'open') {
+              core.info(`PR #${pr.number} is not open; skipping run-ci approval.`);
+              return;
+            }
+            if (live.head.sha !== eventHeadSha) {
+              core.info(`Label event head ${eventHeadSha} is stale; current head is ${live.head.sha}.`);
+              return;
+            }
+            if (!live.labels.some(label => label.name === RUN_CI_LABEL)) {
+              core.info(`${RUN_CI_LABEL} is no longer present; skipping run-ci approval.`);
+              return;
+            }
+
+            async function isTeamAiterMember(login) {
+              try {
+                const membership = (await github.rest.teams.getMembershipForUserInOrg({
+                  org: ORG,
+                  team_slug: TEAM_SLUG,
+                  username: login,
+                })).data;
+                return membership.state === 'active';
+              } catch (error) {
+                if (error.status !== 404) {
+                  throw error;
+                }
+                return false;
+              }
+            }
+
+            async function hasWriteAccess(login) {
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner,
+                  repo,
+                  username: login,
+                });
+                return ['admin', 'maintain', 'write'].includes(data.permission);
+              } catch (error) {
+                if (error.status !== 403 && error.status !== 404) {
+                  throw error;
+                }
+                return false;
+              }
+            }
+
+            async function activeRunCiLabelActor() {
+              const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                owner,
+                repo,
+                issue_number: pr.number,
+                per_page: 100,
+              });
+              const ordered = events
+                .filter(event =>
+                  ['labeled', 'unlabeled'].includes(event.event) &&
+                  event.label?.name === RUN_CI_LABEL)
+                .sort((left, right) => {
+                  const time = String(left.created_at || '').localeCompare(String(right.created_at || ''));
+                  return time || Number(left.id || 0) - Number(right.id || 0);
+                });
+              let actor = '';
+              for (const event of ordered) {
+                actor = event.event === 'labeled' ? event.actor?.login || '' : '';
+              }
+              return actor;
+            }
+
+            async function removeRunCi(reason) {
+              core.warning(`${reason}; not approving run-ci.`);
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: pr.number,
+                  name: RUN_CI_LABEL,
+                });
+                core.info(`Removed ${RUN_CI_LABEL}: ${reason}.`);
+              } catch (error) {
+                if (error.status !== 404) {
+                  throw error;
+                }
+              }
+              await core.summary
+                .addHeading('Aiter Run CI Approval')
+                .addRaw(`${reason}; \`${RUN_CI_LABEL}\` was removed.\n`)
+                .write();
+            }
+
+            let approver = context.actor;
+            let description = `run-ci approved by @${approver}`;
+            let authorized;
+            let denial = '';
+
+            if (action === 'synchronize') {
+              approver = await activeRunCiLabelActor();
+              if (!approver) {
+                await removeRunCi(`Could not find an active ${RUN_CI_LABEL} label actor`);
+                return;
+              }
+
+              const labelActorIsTeamAiter = await isTeamAiterMember(approver);
+              const trustedPusher = sender === live.user.login || await isTeamAiterMember(sender);
+              authorized = labelActorIsTeamAiter && trustedPusher;
+              description = sender === live.user.login
+                ? `run-ci carried forward from @${approver}`
+                : `run-ci carried forward from @${approver} by @${sender}`;
+              if (!labelActorIsTeamAiter) {
+                denial = `@${approver} is not a TEAM_AITER member, so ${RUN_CI_LABEL} cannot carry forward`;
+              } else if (!trustedPusher) {
+                denial = `@${sender} is neither the PR author nor an active @${ORG}/${TEAM_SLUG} member`;
+              }
+            } else {
+              const actorIsTeamAiter = await isTeamAiterMember(approver);
+              const actorHasWriteAccess = actorIsTeamAiter || await hasWriteAccess(approver);
+              const isSelfApproval = approver === live.user.login;
+              authorized = actorIsTeamAiter || (actorHasWriteAccess && !isSelfApproval);
+              description = actorIsTeamAiter
+                ? `run-ci approved by TEAM_AITER @${approver}`
+                : `run-ci approved by write user @${approver}`;
+              if (!actorHasWriteAccess) {
+                denial = `@${approver} is neither a TEAM_AITER member nor a write-access user`;
+              } else if (isSelfApproval) {
+                denial = `@${approver} is not a TEAM_AITER member and cannot self-approve ${RUN_CI_LABEL}`;
+              }
+            }
+
+            if (!authorized) {
+              await removeRunCi(denial);
+              return;
+            }
+
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: live.head.sha,
+              state: 'success',
+              context: APPROVAL_CONTEXT,
+              description,
+              target_url: runUrl,
+            });
+
+            core.info(`Approved run-ci for ${live.head.sha} by @${approver}.`);
+            await core.summary
+              .addHeading('Aiter Run CI Approval')
+              .addRaw(`Approved \`${RUN_CI_LABEL}\` for \`${live.head.sha}\` by @${approver}.\n`)
+              .write();
