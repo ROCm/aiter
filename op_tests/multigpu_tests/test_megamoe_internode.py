@@ -700,54 +700,13 @@ def _file_routes(shape, rank, device):
     return out_ids.to(device).contiguous(), out_w.to(device).contiguous(), route_meta
 
 
-def make_inputs(tokens, rank, world, model_dim, experts, topk, route, hot_bias, device):
-    """Activations and routes of one rank: ``route`` picks the generator (hot-rank0, rank-balanced-hot,
-    rank-mixed-skew; any other: uniform top-k), ``hot_bias`` its skew.
-    """
-    import torch
-
-    local_experts = experts // world
-    generator = torch.Generator(device=device).manual_seed(1234 + rank)
-    x = torch.randn(
-        (tokens, model_dim), dtype=torch.bfloat16, device=device, generator=generator
-    )
-    scores = torch.randn(
-        (tokens, experts), dtype=torch.float32, device=device, generator=generator
-    )
-    if route == "hot-rank0":
-        scores[:, :local_experts] += hot_bias
-    values, ids = torch.topk(scores, topk, dim=-1)
-    if route in ("rank-balanced-hot", "rank-mixed-skew"):
-        destination_scores = torch.rand(
-            (tokens, world), device=device, generator=generator
-        )
-        destination = torch.topk(destination_scores, topk, dim=-1).indices
-        if route == "rank-mixed-skew":
-            hot = destination < world // 2
-        else:
-            hot = (
-                torch.rand((tokens, topk), device=device, generator=generator)
-                < hot_bias
-            )
-        cold_expert = torch.randint(
-            1, local_experts, (tokens, topk), device=device, generator=generator
-        )
-        ids = destination * local_experts + torch.where(hot, 0, cold_expert)
-        values = torch.randn(
-            (tokens, topk), dtype=torch.float32, device=device, generator=generator
-        )
-    return (
-        x.contiguous(),
-        values.softmax(dim=-1).contiguous(),
-        ids.to(torch.int32).contiguous(),
-    )
-
-
 def shared_inputs(shape, rank, device, *, route_pattern, seed, prepared_weights):
     """Activations and routes of one case; the weights are passed in."""
     import torch
 
+    # rank-balanced-hot is bench_mega_moe.py's own generator.
     from aiter.ops.quant import per_1x32_f4_quant
+    from op_tests.multigpu_tests.bench_mega_moe import make_inputs
 
     if route_pattern not in ROUTE_PATTERNS:
         raise ValueError(f"unsupported route pattern {route_pattern!r}")
