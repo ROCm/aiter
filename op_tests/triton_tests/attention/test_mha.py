@@ -1033,8 +1033,6 @@ def test_mha_backward(
 ):
     HAS_DROPOUT = DROPOUT > 0.0
 
-    if FUSED and CAUSAL:
-        pytest.skip("FUSED+CAUSAL results in NaNs")
     if CAUSAL and HAS_DROPOUT:
         pytest.skip("CAUSAL+DROPOUT backward results in NaNs")
 
@@ -1197,9 +1195,6 @@ def test_mha_backward_sbhd_do(
     contiguous BSHD output tensor. This exercises the independent stride
     handling for dO in _bwd_preprocess.
     """
-    if FUSED and CAUSAL:
-        pytest.skip("FUSED+CAUSAL results in NaNs")
-
     torch.cuda.empty_cache()
     torch.manual_seed(42)
 
@@ -1242,6 +1237,51 @@ def test_mha_backward_sbhd_do(
         torch.testing.assert_close(tri, ref.to(tri.dtype), atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("SEQLEN", [1024, 4096])
+@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(32, 4), (32, 32)])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+def test_mha_fused_backward_reused_grad_memory(
+    SEQLEN: int,
+    NUM_Q_HEADS: int,
+    NUM_K_HEADS: int,
+    CAUSAL: bool,
+    dtype=torch.bfloat16,
+):
+    """Fused backward must initialize its atomically accumulated dK/dV buffers."""
+    head_size = 128
+    torch.cuda.empty_cache()
+    torch.manual_seed(20)
+    q = torch.randn(
+        1, SEQLEN, NUM_Q_HEADS, head_size, device="cuda", dtype=dtype
+    ).requires_grad_()
+    k = torch.randn(
+        1, SEQLEN, NUM_K_HEADS, head_size, device="cuda", dtype=dtype
+    ).requires_grad_()
+    v = torch.randn(
+        1, SEQLEN, NUM_K_HEADS, head_size, device="cuda", dtype=dtype
+    ).requires_grad_()
+    dout = torch.randn_like(q)
+
+    mha_set_use_fused_bwd_kernel(True)
+    try:
+        output = flash_attn_func(q, k, v, causal=CAUSAL)
+        stale = [torch.full_like(t, float("nan")) for t in (q, k, v, k, v)]
+        del stale
+        grads = torch.autograd.grad(output, (q, k, v), dout.clone())
+    finally:
+        mha_set_use_fused_bwd_kernel(False)
+
+    reference, reference_grads, fwd_tol, bwd_tols = attention_ref_with_tol(
+        q, k, v, dout, causal=CAUSAL
+    )
+    for actual, expected, (atol, rtol) in zip(
+        (output, *grads), (reference, *reference_grads), (fwd_tol, *bwd_tols)
+    ):
+        torch.testing.assert_close(
+            actual, expected.to(actual.dtype), atol=atol, rtol=rtol
+        )
+
+
 @pytest.mark.parametrize("SEQLEN_Q", [512, 2048])
 @pytest.mark.parametrize("SEQLEN_K", [512, 2048])
 @pytest.mark.parametrize("NUM_Q_HEADS", [32, 64])
@@ -1261,8 +1301,6 @@ def test_mha_backward_varlen(
     NUM_K_HEADS = 8
     HAS_DROPOUT = DROPOUT > 0.0
 
-    if FUSED and CAUSAL:
-        pytest.skip("FUSED+CAUSAL results in NaNs")
     if CAUSAL and HAS_DROPOUT:
         pytest.skip("CAUSAL+DROPOUT backward results in NaNs")
 
@@ -1363,6 +1401,93 @@ def test_mha_backward_varlen(
     ref_vals = [torch_out, torch_dq, torch_dk, torch_dv]
     tols = [fwd_tol] + bwd_tols
     for tri, ref, (atol, rtol) in zip(triton_vals, ref_vals, tols):
+        torch.testing.assert_close(tri, ref.to(tri.dtype), atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(32, 8), (32, 32)])
+def test_mha_fused_backward_varlen_reused_grad_memory(
+    NUM_Q_HEADS: int,
+    NUM_K_HEADS: int,
+    dtype=torch.bfloat16,
+):
+    """The fused causal varlen backward must initialize its dK/dV buffers.
+
+    The packed lengths are unequal and are not block multiples, so the partial
+    tail blocks of each sequence are only ever touched by ``atomic_add``.
+    """
+    HEAD_SZ = 128
+    seqlens = [137, 512, 300]
+    BATCH, SEQLEN = len(seqlens), max(seqlens)
+    torch.cuda.empty_cache()
+    torch.manual_seed(20)
+
+    q = torch.randn(BATCH, SEQLEN, NUM_Q_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    k = torch.randn(BATCH, SEQLEN, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    v = torch.randn(BATCH, SEQLEN, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    q.requires_grad = k.requires_grad = v.requires_grad = True
+
+    lengths = torch.tensor(seqlens, device="cuda").unsqueeze(1)
+    padding_mask = torch.arange(SEQLEN, device="cuda").unsqueeze(0) < lengths
+    (
+        q_unpad,
+        k_unpad,
+        v_unpad,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        q,
+        k,
+        v,
+        output_pad_fn,
+        dq_pad_fn,
+        dk_pad_fn,
+    ) = generate_qkv(q, k, v, padding_mask, padding_mask, kvpacked=False)
+    q_unpad.requires_grad = k_unpad.requires_grad = v_unpad.requires_grad = True
+    do = torch.randn_like(q)
+
+    mha_set_use_fused_bwd_kernel(True)
+    try:
+        with torch.enable_grad():
+            triton_out = flash_attn_varlen_func(
+                q_unpad,
+                k_unpad,
+                v_unpad,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                max_seqlen_q,
+                max_seqlen_k,
+                causal=True,
+            )
+        # Leave NaN-filled blocks of the dK/dV sizes at the head of the caching
+        # allocator's free list, so an uninitialized buffer starts out as NaN.
+        stale = [torch.full_like(t, float("nan")) for t in (k_unpad, v_unpad)]
+        del stale
+        triton_dq, triton_dk, triton_dv = torch.autograd.grad(
+            output_pad_fn(triton_out), (q_unpad, k_unpad, v_unpad), do.clone()
+        )
+    finally:
+        mha_set_use_fused_bwd_kernel(False)
+
+    torch_out, torch_grads, fwd_tol, bwd_tols = attention_ref_with_tol(
+        q,
+        k,
+        v,
+        do,
+        is_fp8=False,
+        query_padding_mask=padding_mask,
+        key_padding_mask=padding_mask,
+        causal=True,
+    )
+    actual = [
+        output_pad_fn(triton_out),
+        dq_pad_fn(triton_dq),
+        dk_pad_fn(triton_dk),
+        dk_pad_fn(triton_dv),
+    ]
+    for tri, ref, (atol, rtol) in zip(
+        actual, [torch_out, *torch_grads], [fwd_tol, *bwd_tols]
+    ):
         torch.testing.assert_close(tri, ref.to(tri.dtype), atol=atol, rtol=rtol)
 
 
