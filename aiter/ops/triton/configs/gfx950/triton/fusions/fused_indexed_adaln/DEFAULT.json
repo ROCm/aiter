@@ -1,0 +1,22 @@
+{
+    "rmsnorm_fwd": {
+        "BLOCK_M": 8,
+        "BLOCK_N": 1024,
+        "num_warps": 4
+    },
+    "layernorm_fwd": {
+        "BLOCK_M": 1,
+        "BLOCK_N": 4096,
+        "num_warps": 4
+    },
+    "rmsnorm_bwd": {
+        "BLOCK_M": 1,
+        "BLOCK_N": 4096,
+        "num_warps": 4
+    },
+    "layernorm_bwd": {
+        "BLOCK_M": 1,
+        "BLOCK_N": 4096,
+        "num_warps": 4
+    }
+}
