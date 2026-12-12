@@ -3,9 +3,35 @@ import math
 
 from jinja2 import Template
 
-from csrc.cpp_itfs.utils import AITER_CORE_DIR, compile_template_op
+from csrc.cpp_itfs.utils import (
+    AITER_CORE_DIR,
+    compile_template_op,
+    get_gfx_runtime,
+    validate_and_update_archs,
+)
 
 MD_NAME = "pa"
+# Must match the __HIP__GFX9__ guard in pa.cuh, pa_v1.cuh, and pa_ragged.cuh;
+# other targets compile #else UNREACHABLE_CODE (assert(false)) stubs.
+PA_SUPPORTED_ARCHS = ("gfx90a", "gfx942", "gfx950")
+
+
+def validate_pa_archs(op_name: str = "pa", *, check_runtime: bool = False) -> list[str]:
+    """Fail fast in Python when targeting an arch without a real PA kernel."""
+    archs = validate_and_update_archs()
+    if not any(arch in PA_SUPPORTED_ARCHS for arch in archs):
+        raise RuntimeError(
+            f"{op_name} kernels only support {PA_SUPPORTED_ARCHS} "
+            f"(other targets compile UNREACHABLE_CODE stubs); got {archs}"
+        )
+    if check_runtime:
+        runtime_arch = get_gfx_runtime()
+        if runtime_arch not in PA_SUPPORTED_ARCHS:
+            raise RuntimeError(
+                f"{op_name} kernels only support {PA_SUPPORTED_ARCHS}; "
+                f"current device arch is {runtime_arch!r}"
+            )
+    return archs
 
 with open(f"{AITER_CORE_DIR}/csrc/cpp_itfs/pa/pa.cpp.jinja", "r") as f:
     src_template = Template(f.read())
@@ -26,6 +52,7 @@ def compile(
     v_shuffle: bool = False,
     folder: str | None = None,
 ):
+    validate_pa_archs("paged_attention_rocm")
     return compile_template_op(
         src_template,
         MD_NAME,
@@ -132,6 +159,7 @@ def paged_attention_rocm(
 
     from csrc.cpp_itfs.torch_utils import torch_to_c_types
 
+    validate_pa_archs("paged_attention_rocm", check_runtime=True)
     validate_paged_attention_rocm_buffers(
         tmp_out,
         exp_sums,
