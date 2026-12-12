@@ -109,6 +109,17 @@ def _gluon_ar_norm(comm, input_, res_inp_, weight_, eps, gemma_norm, quant):
     )
 
 
+# gfx1250: fused_allreduce_rmsnorm takes the pushed two-shot AR + RMSNorm
+# (CustomAllreduce.ar2s_fused_ar_rms) for inputs above this many bytes, up to
+# a cap by hidden (see _AR2S_RMS_MAX_BYTES_BY_HIDDEN in custom_all_reduce.py:
+# 336 MiB at 4096 to 1 GiB from 5120), the range it is measured faster than
+# main's route in. Without it the 2-stage fused kernel runs up to 64 MiB and
+# RCCL + a separate norm above. Its ring is fixed, so a larger input costs no
+# resident memory, and a call allocates only its two outputs (RCCL + norm:
+# three, plus ~1 GiB RCCL keeps).
+_AR2S_RMS_MIN_BYTES = (32 << 20) + 1
+
+
 class CudaCommunicator(DeviceCommunicatorBase):
     # AITER_AR_1STAGE=1 forces 1stage, =0 forces non-1stage, unset uses auto
     _ar_1stage_override = {"1": True, "0": False}.get(
@@ -520,6 +531,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 *self.gluon_ar,
             )
         ca_comm = self.ca_comm
+        if (
+            total_bytes >= _AR2S_RMS_MIN_BYTES
+            and x_pad_to_multiple == 0
+            and input_n == n
+            and ca_comm is not None
+            and ca_comm.should_ar2s_rms(input_, res_inp_, weight_, _AR2S_RMS_MIN_BYTES)
+        ):
+            _route("fused_allreduce_rmsnorm", "ar2s", input_, gemma_norm)
+            return ca_comm.ar2s_fused_ar_rms(input_, res_inp_, weight_, eps, gemma_norm)
         # gfx1250 Lamport one-shot fused kernel: no barrier and no copy-in, so
         # it beats the routes below up to its size cap (see
         # _LAMPORT_AR_RMS_MAX_BYTES).
