@@ -25,6 +25,7 @@ import torch._dynamo
 
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
+from aiter.ops.mha_v4_quant import MHA_V4_KV_SCALE_LOOKAHEAD_ROWS
 from aiter.ops.triton.attention.utils import (
     SOL_ATTN_TS_KV,
     SOL_ATTN_TS_QO,
@@ -655,7 +656,7 @@ def _allocated_tail(x):
 
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 @pytest.mark.parametrize("kv_tile", [64, SOL_ATTN_TS_KV])
-@pytest.mark.parametrize("seqlen_k", [1023, 2048, 9419])
+@pytest.mark.parametrize("seqlen_k", [1023, 2048, 8192, 9419])
 def test_pooled_scales_run_zeroed_to_a_whole_scale_tile(seqlen_k, kv_tile, compiled):
     """The kernels read a pooled E8M0 scale SOL_ATTN_TS_KV rows at a time, at every KV tile.
 
@@ -680,6 +681,7 @@ def test_pooled_scales_run_zeroed_to_a_whole_scale_tile(seqlen_k, kv_tile, compi
         assert scale.shape[1] == blocks and scale.is_contiguous(), name
         tail = _allocated_tail(scale)
         rows = -(-blocks // SOL_ATTN_TS_KV) * SOL_ATTN_TS_KV - blocks
+        rows += MHA_V4_KV_SCALE_LOOKAHEAD_ROWS
         assert tail.numel() >= rows * scale[0, 0].numel(), name
         assert not tail[: rows * scale[0, 0].numel()].any(), name
 
