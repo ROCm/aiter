@@ -173,6 +173,11 @@ for file in "${sharded_files[@]}"; do
             # Use pytest to run these alongside the numerical regression cases.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
+        op_tests/flydsl_tests/test_flydsl_grouped_gemm.py)
+            # The script entry point is a benchmark CLI (default: one a8w4
+            # shape). The regression cases are pytest functions.
+            test_cmd=(timeout 60m python3 -m pytest -q "$file")
+            ;;
         op_tests/test_mla_v4_nm.py)
             # The test cases are pytest functions; the script entry point is an
             # opt-in perf sweep that exits 0 without running anything by default.

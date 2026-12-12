@@ -16,6 +16,8 @@ from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 
 from . import tdm_ops_gfx1250 as tdm_ops
 from .gemm_common_gfx1250 import (
+    fused_silu_swiglu_elem,
+    grouped_tile_owner,
     make_lds_copy_ops,
     pipeline_fence,
     pipeline_fence_signal,
@@ -48,6 +50,8 @@ def launch_gemm_a8w8_256x256(
     i32_ldc: fx.Int32,
     arg_out: fx.Pointer,
     i32_cm: fx.Int32,
+    arg_psum: fx.Pointer,
+    arg_bias: fx.Pointer,
     tile_m: Constexpr[int],
     tile_n: Constexpr[int],
     tile_k: Constexpr[int],
@@ -69,6 +73,11 @@ def launch_gemm_a8w8_256x256(
     batched: Constexpr[bool] = False,
     batch: fx.Int32 = 1,
     fuse_quant_out: Constexpr[bool] = False,
+    grouped: Constexpr[int] = 0,
+    swiglu: Constexpr[bool] = False,
+    swiglu_limit: Constexpr[float] = 7.0,
+    m_align: Constexpr[int] = 0,
+    has_bias: Constexpr[int] = 0,
 ):
     """A launch clusters ``i32_cm`` rows, the cluster_m that fits M, so no ``.cluster_dims`` is
     compiled in; ``use_cluster`` is False only for a launch of one workgroup.
@@ -84,7 +93,16 @@ def launch_gemm_a8w8_256x256(
     ``fuse_quant_out``: the C tile is group-32 MXFP8-quantized in the
     epilogue. ``arg_c`` is then the e4m3 C (same layout and ``ldc``) and
     ``arg_out`` the row-major ``[M, ldc // 32]`` e8m0 scale, bit-matching ATOM
-    ``quantize_fp8`` of the bf16 output."""
+    ``quantize_fp8`` of the bf16 output.
+    ``grouped``: a MoE GEMM of ``grouped`` experts. A, its scale and C are
+    ``[M, ...]`` in the contiguous psum layout: ``arg_psum`` is int32 ``[experts]``
+    with the end row of each expert, and an expert starts on a multiple of
+    ``m_align`` (``tile_m`` when 0). B and its scale are ``[experts, ...]``. M is
+    the fixed worst-case row count.
+    ``has_bias``: ``arg_bias`` is ``[experts, N]`` (1 bf16, 2 fp32, 3 fp16), added
+    before the activation.
+    ``swiglu`` (grouped only): C is ``[M, N // 2]``, the gpt-oss SwiGLU of the
+    column pairs (gate, up) of the GEMM result."""
 
     assert (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) in (
         (256, 256, 128, 2, 2, 4),
@@ -123,6 +141,15 @@ def launch_gemm_a8w8_256x256(
     assert not batched or (
         mx32 and split_k == 1 and not a_preshuffle and not a_scale_preshuffled
     ), "batched needs mxfp8_32, split_k=1 and row-major A and A scale"
+    assert grouped or not swiglu, "swiglu needs the grouped path"
+    assert has_bias in (0, 1, 2, 3) and (grouped or not has_bias)
+    assert not m_align or (grouped and m_align % tile_m == 0)
+    assert not grouped or (
+        mx32
+        and split_k == 1
+        and not (a_preshuffle or a_scale_preshuffled or batched or fuse_quant_out)
+        and persistent_n_tiles == 1
+    ), "grouped needs mxfp8_32, split_k=1, row-major A and A scale and one N tile"
     assert not fuse_quant_out or (
         mx32
         and split_k == 1
@@ -275,6 +302,10 @@ def launch_gemm_a8w8_256x256(
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_mbn" if batched else "")
         + ("_fq" if fuse_quant_out else "")
+        + (f"_grp{grouped}" if grouped else "")
+        + (f"_ma{m_align}" if m_align else "")
+        + ({0: "", 1: "_bias", 2: "_biasf32", 3: "_biasf16"}[has_bias])
+        + (f"_swiglu{swiglu_limit:g}" if swiglu else "")
     )
 
     def _run_tile(
@@ -292,6 +323,9 @@ def launch_gemm_a8w8_256x256(
         arg_out: fx.Pointer,
         i32_cm: fx.Int32,
         tile_idx=0,
+        grp_expert=None,
+        grp_rows=None,
+        arg_bias_k=None,
     ):
         K_TILES = i32_k // (tile_k * split_k)
         k64 = fx.Int64(i32_k)
@@ -336,9 +370,12 @@ def launch_gemm_a8w8_256x256(
             b_mask = fx.Int32(b_mask) << cluster_plane
         blk_m = (m_chunk * fx.Int32(fx.grid_dim.x) + bid_x) * tile_m
         blk_n = bid_y * tile_n
+        mn_oob = i32_m - blk_m  # valid M rows (A / C)
+        if const_expr(grouped):
+            # M tiles are on grid z, so that the tiles past the last row run last.
+            mn_oob = grp_rows
         blk_m64 = fx.Int64(blk_m)
         blk_n64 = fx.Int64(blk_n)
-        mn_oob = i32_m - blk_m  # valid M rows (A / C)
         a_oob = (mn_oob + 1) >> 1 if const_expr(a_preshuffle) else mn_oob
         sa_oob = (
             (
@@ -400,6 +437,11 @@ def launch_gemm_a8w8_256x256(
             b_off0 = b_off0 + bat * n64 * k64
             sa_off0 = sa_off0 + bat * (k64 // 32)
             sb_off0 = sb_off0 + bat * (n64 // 32) * sb_k64
+        if const_expr(grouped):
+            grp64 = fx.Int64(grp_expert)
+            n64 = fx.Int64(i32_n)
+            b_off0 = b_off0 + grp64 * n64 * k64
+            sb_off0 = sb_off0 + grp64 * (n64 // 32) * sb_k64
         b_tile_shift = sb_tile_shift = fx.Int32(0)
         if const_expr(c_relocate):
             # The next persistent tile differs only in its N block. Byte deltas are
@@ -1755,7 +1797,45 @@ def launch_gemm_a8w8_256x256(
                     ) & (tile_m - 1)
                 for wn in range_constexpr(wmma_n_rep):
                     col_rel = wnb + wn * 16 + kgrp * 8
-                    h = accs[wm * wmma_n_rep + wn].to(partial_elem)
+                    if const_expr(has_bias):
+                        bias_elem = {1: T.bf16, 2: T.f32, 3: T.f16}[has_bias]
+                        bias_map = fx.recast_iter(
+                            fx.PointerType.get(
+                                elem_ty=bias_elem,
+                                address_space=fx.AddressSpace.Global,
+                                alignment=4 if has_bias == 2 else 2,
+                            ),
+                            arg_bias_k,
+                        )
+                        bias_vals = Vec(
+                            fx.ptr_load(
+                                bias_map + grp_expert * i32_n + blk_n + col_rel,
+                                result_type=T.vec(8, bias_elem),
+                            )
+                        )
+                        if const_expr(has_bias != 2):
+                            bias_vals = bias_vals.to(fx.Float32)
+                        accs[wm * wmma_n_rep + wn] = (
+                            Vec(accs[wm * wmma_n_rep + wn]) + bias_vals
+                        )
+                    if const_expr(swiglu):
+                        acc = accs[wm * wmma_n_rep + wn]
+                        h = Vec.from_elements(
+                            [
+                                fused_silu_swiglu_elem(
+                                    acc[2 * p],
+                                    acc[2 * p + 1],
+                                    swiglu=True,
+                                    limit_f32=fx.Float32(swiglu_limit),
+                                    neg_limit_f32=fx.Float32(-swiglu_limit),
+                                )
+                                for p in range_constexpr(4)
+                            ],
+                            fx.Float32,
+                        ).to(partial_elem)
+                        col_rel = col_rel // 2
+                    else:
+                        h = accs[wm * wmma_n_rep + wn].to(partial_elem)
                     fx.ptr_store(
                         h.bitcast(fx.Int8),
                         base_ptr + (row_rel * C_LDS_ROW + col_rel) * partial_bytes,
@@ -1790,7 +1870,11 @@ def launch_gemm_a8w8_256x256(
                 )
             else:
                 c_tile = (tile_m, C_LDS_ROW)
-                gtC = _gv(gC_base, c_off_rt, (mn_oob, tile_n), (ldc64, 1))
+                c_cols = tile_n
+                if const_expr(swiglu):
+                    c_off_rt = blk_m64 * ldc64 + blk_n64 // 2
+                    c_cols = tile_n // 2
+                gtC = _gv(gC_base, c_off_rt, (mn_oob, c_cols), (ldc64, 1))
                 atomC, coordC = fx.rocdl.cdna5.make_tiled_tdm_atom(
                     fx.rocdl.TensorStore(),
                     gtC,
@@ -1826,6 +1910,8 @@ def launch_gemm_a8w8_256x256(
         i32_ldc: fx.Int32,
         arg_out: fx.Pointer,
         i32_cm: fx.Int32,
+        arg_psum_k: fx.Pointer,
+        arg_bias_k: fx.Pointer,
     ):
         prefetch_kernel_code(num_waves)
         tile_args = (
@@ -1843,7 +1929,19 @@ def launch_gemm_a8w8_256x256(
             arg_out,
             i32_cm,
         )
-        if const_expr(persistent_n_tiles == 1):
+        if const_expr(grouped):
+            # The M grid is the fixed worst case; a tile with no rows ends here.
+            grp_expert, grp_rows = grouped_tile_owner(
+                arg_psum_k, fx.Int32(fx.block_idx.z) * tile_m, grouped, m_align, WAVE
+            )
+            if grp_rows > 0:
+                _run_tile(
+                    *tile_args,
+                    grp_expert=grp_expert,
+                    grp_rows=grp_rows,
+                    arg_bias_k=arg_bias_k,
+                )
+        elif const_expr(persistent_n_tiles == 1):
             _run_tile(*tile_args)
         else:
             for tile_idx in range(
@@ -1861,7 +1959,9 @@ def launch_gemm_a8w8_256x256(
     capped = (pow2 < m_run_max).select(pow2, fx.Int32(m_run_max))
     # A cluster spans consecutive bid_x, so the x extent must stay a whole number of cluster rows.
     fits_cluster = (capped % fx.Int32(cm)) == 0
-    if const_expr(cluster_splitk or batched):
+    if const_expr(grouped):
+        m_run = fx.Int32(1)
+    elif const_expr(cluster_splitk or batched):
         # Keep grid.z for K splits or batches only, so every tile's splits belong
         # to the same hardware cluster, including grids with more than 32 M tiles.
         m_run = gx
@@ -1888,6 +1988,8 @@ def launch_gemm_a8w8_256x256(
         i32_ldc,
         arg_out,
         i32_cm,
+        arg_psum,
+        arg_bias,
     ).launch(
         grid=grid_arg,
         block=(block, 1, 1),

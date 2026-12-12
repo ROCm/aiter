@@ -1,4 +1,4 @@
-# MI450/gfx1250 P0 operator selectors: 42 nodes.
+# MI450/gfx1250 P0 operator selectors: 51 nodes.
 #
 # Selected by the AITER team against ROCm/aiter main @ 1834ee16974f and
 # collected on gfx1250 hardware. The routing
@@ -39,6 +39,15 @@ op_tests/test_moe_sorting.py::test_moe_sorting_invalid_topk_ids 1
 op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a8w4_situv2_matches_torch_ref 1
 op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a4w4_situv2_matches_torch_ref 1
 op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a4w4_silu_matches_torch_ref 1
+
+# Grouped a8w8 MoE (FP8 activations, MXFP8 weights): ragged and empty experts
+# with fp32 and bf16 bias at 1, 77 and 1024 tokens, the SwiGLU clamp, the
+# compute-bound kernel, and the tuned GPT-OSS decode row, which launches both
+# GEMMs with persistent programs.
+op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a8w8_swiglu_matches_torch_ref 6
+op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a8w8_swiglu_limit_clamps 1
+op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a8w8_compute_bound_tile 1
+op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a8w8_gptoss_row_selects_persistent_workers 1
 
 # DeepSeek-V4 fused QK norm/RoPE input-layout contract.
 op_tests/test_flydsl_qk_norm_rope_quant.py::test_flydsl_qk_norm_rope_quant_cos_sin_4d 1
