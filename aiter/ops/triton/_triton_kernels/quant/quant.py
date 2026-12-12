@@ -77,12 +77,11 @@ def _dynamic_per_tensor_quant_fp8_i8_kernel(
     DTYPE_MAX: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
-    tl.assume(pid > 0)
     tl.assume(x_in_stride_r > 0)
 
     offs = pid * x_in_stride_r + tl.arange(0, NUM_COL_POW2)
     mask = tl.arange(0, NUM_COL_POW2) < cols
-    x = tl.load(x_in_ptr + offs, mask=mask, cache_modifier=".cg")
+    x = tl.load(x_in_ptr + offs, mask=mask, other=0.0, cache_modifier=".cg")
 
     m = tl.max(tl.abs(x))
     tl.atomic_max(scale_out_ptr, m / DTYPE_MAX, sem="relaxed")
