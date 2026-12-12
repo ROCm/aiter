@@ -26,7 +26,7 @@ from aiter.ops.moe_limits import normalize_swiglu_limit
 from ..dispatch import call_cache
 from ..dispatch.plan import MoePlan
 from ..problem import CallFacts
-from ..segments.flydsl import _can_reroute_mxfp4_to_flydsl
+from ..segments.flydsl import _can_reroute_mxfp4_to_flydsl, _drops_held_stage1
 from ..segments.mxmoe import _is_mxfp4_inline_sort
 from ..shapes import _is_row_major_2d, get_inter_dim
 from .metadata import MOEMetadata
@@ -232,6 +232,7 @@ class Run:
         return getattr(self.metadata.stage2, "func", self.metadata.stage2)
 
 
+@_drops_held_stage1
 def run(c: Call, metadata, plan, q_dtype_a, facts=None, after_sort=None):
     """Run `plan` on `c`: the contiguous input, each segment's `check_call`, then each
     segment's `execute`, in plan order; returns the output."""

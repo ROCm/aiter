@@ -1,0 +1,450 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""AITER_MOE_FUSED_S12 (aiter/ops/flydsl/kernels/moe_fused_s12.py) on legacy and v2.
+
+The switch holds the FlyDSL stage-1 launch of a fused_moe call and launches it with
+the call's stage-2 launch. It may hold it only where that stage 2 launches through
+the two functions it hooks (`moe_kernels._run_compiled`,
+`mxmoe_dispatcher.run_compiled`), and no held launch may outlive its call. The CPU
+tests check the dispatch decision on legacy and v2 for each kind of stage 2, the
+hold itself, and the end of a call that raises. The GPU test runs the switch on
+against off with AITER_MOEV2=off and a8w4, on a row with an Opus stage 2 and on two
+rows with a FlyDSL stage 2.
+
+NOTE: part of the aiter.moev2 migration (under active development, not graduated).
+Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.
+"""
+
+import functools
+import pathlib
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+_S1_NAME = "flydsl_moe1_afp8_wfp4_bf16_t32x64x256_w3_gui_fp8"
+_S2_NAMES = {
+    "flydsl": "flydsl_moe2_afp8_wfp4_bf16_t32x128x128_atomic",
+    "flydsl_layout": "flydsl_moe2_layout_afp8_wfp4_bf16_t32x128x128_reduce_sbm32",
+    "opus": "opus_moe2_afp8_wfp4_atomic_t32x128x256_sbm32_occ1_cache_b3_ws2",
+}
+
+
+class _Stop(Exception):
+    pass
+
+
+def _stage2(kind):
+    """A stage 2 of `kind` as get_2stage_cfgs binds it (never called here)."""
+    import aiter
+    import aiter.fused_moe as fm
+
+    if kind == "flydsl":
+        return functools.partial(fm._flydsl_stage2_wrapper, kernelName=_S2_NAMES[kind])
+    if kind == "flydsl_layout":
+        return functools.partial(
+            fm._flydsl_v2_stage2_wrapper, kernelName=_S2_NAMES[kind]
+        )
+    if kind == "opus":
+        return functools.partial(
+            fm._opus_a8w4.opus_a8w4_stage2_wrapper, kernelName=_S2_NAMES[kind]
+        )
+    if kind == "cktile":
+        return functools.partial(fm.cktile_moe_stage2, n_pad_zeros=0, k_pad_zeros=0)
+    return functools.partial(aiter.ck_moe_stage2_fwd, kernelName="")
+
+
+def _legacy_call(stage1, stage2, replaced=False):
+    """Legacy fused_moe_2stages on CPU tensors with `stage1` in place of the FlyDSL
+    stage-1 wrapper; `replaced`: with a `_stage2_override`, as comm_fused passes."""
+    import aiter.fused_moe as fm
+    from aiter import QuantType
+    from aiter.moev2.execute.metadata import MOEMetadata
+
+    E, model_dim, inter_dim, token, topk = 2, 64, 32, 4, 2
+    metadata = MOEMetadata(
+        functools.partial(stage1, kernelName=_S1_NAME),
+        stage2,
+        32,
+        0,
+        fuse_quant="fp8",
+        prequant=False,
+    )
+    ids = torch.zeros(64, dtype=torch.int32)
+    return fm.fused_moe_2stages(
+        torch.zeros(token, model_dim, dtype=torch.bfloat16),
+        torch.zeros(E, 2 * inter_dim, model_dim, dtype=torch.bfloat16),
+        torch.zeros(E, model_dim, inter_dim, dtype=torch.bfloat16),
+        topk,
+        ids,
+        None,
+        ids,
+        torch.zeros(2, dtype=torch.int32),
+        torch.empty(token, model_dim, dtype=torch.bfloat16),
+        True,
+        32,
+        quant_type=QuantType.No,
+        q_dtype_a=torch.bfloat16,
+        _metadata=metadata,
+        _stage2_override=(lambda **kwargs: None) if replaced else None,
+    )
+
+
+def _v2_stage1_args(stage2, replaced=False):
+    """v2's per-call arguments of the FlyDSL stage 1; `replaced`: the plan's stage 2
+    wraps the plan's own one (`local.with_stage2`, as comm_fused does)."""
+    from aiter import QuantType
+    from aiter.moev2.dispatch.ops import Op
+    from aiter.moev2.dispatch.plan import SegmentChoice
+    from aiter.moev2.execute.metadata import MOEMetadata
+    from aiter.moev2.segments import mxfp4
+    from aiter.moev2.segments.base import Params
+    from aiter.moev2.segments.stage import ActivationArgs
+
+    class _Call(dict):
+        quant_type = QuantType.No
+
+    gemm2 = SegmentChoice(
+        mxfp4.FlydslLayoutGemm2(),
+        Params(wraps="the plan's own stage 2") if replaced else Params(),
+    )
+    run = SimpleNamespace(
+        stage1_func=mxfp4._flydsl_stage1_wrapper,
+        c=_Call(swiglu_limit=None),
+        metadata=MOEMetadata(
+            functools.partial(mxfp4._flydsl_stage1_wrapper, kernelName=_S1_NAME),
+            stage2,
+            32,
+            0,
+        ),
+        dtype=torch.bfloat16,
+        plan=SimpleNamespace(starting=lambda op: gemm2 if op == Op.GEMM2 else None),
+    )
+    return mxfp4._FlydslStage1().stage1_args(
+        run, ActivationArgs(None, None, None, None)
+    )
+
+
+# (stage 2 kind, stage 2 replaced, the call's stage 1 may be held)
+_DECISIONS = [
+    ("flydsl", False, True),
+    ("flydsl_layout", False, True),
+    ("opus", False, False),
+    ("cktile", False, False),
+    ("ck", False, False),
+    ("flydsl_layout", True, False),
+]
+
+
+@pytest.mark.parametrize("kind,replaced,held", _DECISIONS)
+def test_legacy_lets_only_a_flydsl_stage2_take_a_held_stage1(
+    monkeypatch, kind, replaced, held
+):
+    """An Opus, CK or CK-Tile stage 2, or a replaced one, does not launch through the
+    hooks: it would run before a held stage 1 and read an unwritten intermediate."""
+    import aiter.fused_moe as fm
+
+    seen = []
+
+    def stage1(*args, **kwargs):
+        seen.append(kwargs)
+        raise _Stop
+
+    monkeypatch.setattr(fm, "_flydsl_stage1_wrapper", stage1)
+    with pytest.raises(_Stop):
+        _legacy_call(stage1, _stage2(kind), replaced)
+    assert seen[0].get("stage2_is_flydsl", False) is held
+
+
+@pytest.mark.parametrize("kind,replaced,held", _DECISIONS)
+def test_v2_mirrors_the_legacy_decision(kind, replaced, held):
+    args = _v2_stage1_args(_stage2(kind), replaced)
+    assert args.get("stage2_is_flydsl", False) is held
+
+
+@pytest.fixture
+def hooks_on_fake_launches(monkeypatch):
+    """The switch installed over fake launches: returns (`launched`, the list of the
+    launches the hooks pass on, held ones included when they run; a fusable stage-1
+    `exe`; its launch arguments)."""
+    from aiter.ops.flydsl import moe_kernels as mk
+    from aiter.ops.flydsl.kernels import mixed_moe_gemm_2stage_common as C
+    from aiter.ops.flydsl.kernels import moe_fused_s12 as s12
+    from aiter.ops.flydsl.kernels import mxmoe_dispatcher as mxd
+
+    launched = []
+    # restored after the test
+    monkeypatch.setattr(mk, "_run_compiled", mk._run_compiled)
+    monkeypatch.setattr(mxd, "run_compiled", mxd.run_compiled)
+    monkeypatch.setattr(s12, "_orig_mk_run", lambda exe, args: launched.append(exe))
+    monkeypatch.setattr(
+        s12, "_orig_mxd_run", lambda launch, *args, **kw: launched.append(launch)
+    )
+    exe = SimpleNamespace(name="stage1")
+    meta = {
+        "grid": None,
+        "need_fp8": True,
+        "k_batch": 1,
+        "persist_m": 1,
+        "heterogeneous_b": False,
+        "total_threads": 256,
+        "v2_output_layout": True,
+    }
+    monkeypatch.setattr(C, "_FUSED_S12_BUILT", {id(exe): meta})
+    monkeypatch.setattr(s12._tls, "pend", None, raising=False)
+    s12.install()
+    # args[11]: the token count
+    return launched, exe, (0,) * 11 + (64, 0)
+
+
+def test_a_stage1_launch_is_not_held_without_a_flydsl_stage2(hooks_on_fake_launches):
+    from aiter.ops.flydsl import moe_kernels as mk
+
+    launched, exe, args = hooks_on_fake_launches
+    mk._run_compiled(exe, args)
+    assert launched == [exe]
+
+
+def test_a_held_stage1_runs_before_a_stage2_it_cannot_fuse(hooks_on_fake_launches):
+    from aiter.ops.flydsl import moe_kernels as mk
+    from aiter.ops.flydsl.kernels import mxmoe_dispatcher as mxd
+
+    launched, exe, args = hooks_on_fake_launches
+    mk._run_compiled(exe, args, stage2_is_flydsl=True)
+    assert launched == []
+    stage2 = SimpleNamespace(name="stage2")
+    mxd.run_compiled(stage2, 1, 2)
+    assert launched == [exe, stage2]
+
+
+def test_a_call_that_raises_drops_its_held_stage1(monkeypatch, hooks_on_fake_launches):
+    """The held launch binds raw pointers to the call's buffers: after the call it must
+    not run, at the next launch, into memory that may have been reused."""
+    import aiter.fused_moe as fm
+    from aiter.ops.flydsl import moe_kernels as mk
+
+    launched, exe, args = hooks_on_fake_launches
+
+    def stage1(*a, **kwargs):
+        held = {"stage2_is_flydsl": True} if kwargs.get("stage2_is_flydsl") else {}
+        mk._run_compiled(exe, args, **held)
+        raise _Stop
+
+    monkeypatch.setattr(fm, "_flydsl_stage1_wrapper", stage1)
+    with pytest.raises(_Stop):
+        _legacy_call(stage1, _stage2("flydsl_layout"))
+    later = SimpleNamespace(name="a later launch")
+    mk._run_compiled(later, args)
+    assert launched == [later]
+
+
+def test_a_v2_run_that_raises_drops_its_held_stage1(hooks_on_fake_launches):
+    from aiter.moev2.dispatch.plan import SegmentChoice
+    from aiter.moev2.execute import executor
+    from aiter.moev2.execute.metadata import MOEMetadata
+    from aiter.ops.flydsl import moe_kernels as mk
+
+    launched, exe, args = hooks_on_fake_launches
+
+    class _Holds:
+        name = "holds"
+
+        def check_call(self, run):
+            pass
+
+        def execute(self, run, params):
+            mk._run_compiled(exe, args, stage2_is_flydsl=True)
+            raise _Stop
+
+    class _Call(dict):
+        block_size_M = None
+
+    plan = SimpleNamespace(segments=(SegmentChoice(_Holds()),), boundaries=())
+    metadata = MOEMetadata(None, None, 32, 0)
+    c = _Call(hidden_states=torch.zeros(4, 64, dtype=torch.bfloat16))
+    with pytest.raises(_Stop):
+        executor.run(c, metadata, plan, torch.bfloat16)
+    later = SimpleNamespace(name="a later launch")
+    mk._run_compiled(later, args)
+    assert launched == [later]
+
+
+# Shipped gfx950 rows (256 CUs): (gpu_differential case, family of the stage-2 kernel the
+# row runs, launches the switch makes per call, output bitwise equal to the switch off).
+_GPU_CASES = [
+    # dsv4_fp8fp4_tuned_fmoe.csv: FlyDSL `_fp8` stage 1, Opus stage 2 (the review's
+    # repro). The switch must leave it alone.
+    pytest.param(
+        (64, 7168, 384, 384, 6, "Silu", False, "bf16", False, "fp4", {"q_a": "fp8"}),
+        "opus",
+        {},
+        False,
+        id="opus_stage2",
+    ),
+    # dsv4_fp8fp4_tuned_fmoe.csv: FlyDSL v2-layout reduce stage 2, but a tile_n 64 stage
+    # 1 (128 threads): not held.
+    pytest.param(
+        (8, 7168, 384, 384, 6, "Silu", False, "bf16", False, "fp4", {"q_a": "fp8"}),
+        "flydsl",
+        {},
+        True,
+        id="stage1_128_threads",
+    ),
+    # dsv41_fp8_tuned_fmoe.csv: FlyDSL v2-layout reduce stage 2: one `fused_v2` launch.
+    pytest.param(
+        (8, 5120, 640, 384, 6, "Silu", False, "bf16", False, "fp4", {"q_a": "fp8"}),
+        "flydsl",
+        {"fused_v2": 1},
+        True,
+        id="fused_v2",
+    ),
+    # dsv4_fp8fp4_tuned_fmoe.csv: mixed FlyDSL reduce stage 2: one `fused` launch.
+    pytest.param(
+        (64, 7168, 3072, 24, 6, "Silu", False, "bf16", False, "fp4", {"q_a": "fp8"}),
+        "flydsl",
+        {"fused": 1},
+        True,
+        id="fused",
+    ),
+    # dsv41_fp8fp4_tuned_fmoe.csv: mixed FlyDSL atomic stage 2, which does not fuse:
+    # stage 1 is held, then launched before it.
+    pytest.param(
+        (64, 5120, 2304, 16, 3, "Silu", False, "bf16", False, "fp4", {"q_a": "fp8"}),
+        "flydsl",
+        {"unfused": 1},
+        False,
+        id="held_then_launched_first",
+    ),
+]
+
+
+def _switch_launches_on_cpu(monkeypatch, case):
+    """Legacy `fused_moe_2stages` for `case` on a simulated gfx950 with 256 CUs (the
+    shipped tables) and CPU tensors, with the switch installed: the real dispatch, stage
+    wrappers, kernel builders and hooks, but every launch recorded instead of run.
+    Returns (the switch's launches, the stage-2 kernel name)."""
+    import dataclasses
+
+    from moe_dispatch import arch_sim
+
+    import aiter.fused_moe as fm
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.ops.flydsl import moe_kernels as mk
+    from aiter.ops.flydsl.kernels import moe_fused_s12 as s12
+    from aiter.ops.flydsl.kernels import mxmoe_dispatcher as mxd
+
+    tok, md, inter, E, topk = case[:5]
+    # restored after the test
+    monkeypatch.setattr(mk, "_run_compiled", mk._run_compiled)
+    monkeypatch.setattr(mxd, "run_compiled", mxd.run_compiled)
+    monkeypatch.setattr(s12, "_orig_mk_run", lambda exe, args: None)
+    monkeypatch.setattr(s12, "_orig_mxd_run", lambda launch, *args, **kw: None)
+    monkeypatch.setattr(s12, "_dispatch", lambda launch, *args: None)
+    monkeypatch.setattr(s12, "_build", lambda *a: "fused kernel")
+    monkeypatch.setattr(s12, "_build_v2", lambda *a: "fused_v2 kernel")
+    monkeypatch.setattr(
+        s12, "_ready_workspace", lambda: torch.zeros(s12.WS_INTS, dtype=torch.int32)
+    )
+    monkeypatch.setattr(s12._tls, "pend", None, raising=False)
+    # what the launch arguments and the v2 scratch buffers ask of a GPU
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda *a, **k: SimpleNamespace(cuda_stream=0)
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    s12.install()
+    with arch_sim.simulated_arch("gfx950"):
+        metadata = fm.get_2stage_cfgs(
+            tok, md, inter, E, topk, dtypes.bf16, dtypes.fp8, dtypes.fp4x2,
+            QuantType.per_1x32, True, ActivationType.Silu, False, 0, 0, True,
+            opus_weights_shuffled=True, input_dtype=dtypes.bf16,
+        )  # fmt: skip
+        stage2 = metadata.stage2
+        if not fm._stage2_is_flydsl(stage2, False):
+            # a HIP stage 2 cannot run on CPU tensors; the switch does not see it either
+            metadata = dataclasses.replace(
+                metadata,
+                stage2=functools.partial(lambda *a, **k: None, **stage2.keywords),
+            )
+        rows = (tok * topk + E * 32 + 31) // 32 * 32
+        x8 = torch.zeros(tok, md, dtype=dtypes.fp8)
+        w1 = torch.zeros(E, 2 * inter, md // 2, dtype=torch.uint8).view(dtypes.fp4x2)
+        w2 = torch.zeros(E, md, inter // 2, dtype=torch.uint8).view(dtypes.fp4x2)
+        ids = torch.zeros(rows, dtype=torch.int32)
+        before = s12.stats()
+        fm.fused_moe_2stages(
+            x8, w1, w2, topk, ids, torch.zeros(rows), torch.zeros(rows // 32,
+            dtype=torch.int32), torch.tensor([tok * topk, tok], dtype=torch.int32),
+            torch.empty(tok, md, dtype=dtypes.bf16), True, 32,
+            quant_type=QuantType.per_1x32, q_dtype_a=dtypes.fp8, q_dtype_w=dtypes.fp4x2,
+            w1_scale=torch.zeros(E * 2 * inter, md // 32, dtype=torch.uint8),
+            w2_scale=torch.zeros(E * md, inter // 32, dtype=torch.uint8),
+            _metadata=metadata, prequantized_a1=x8,
+            prequantized_a1_scale=torch.zeros(rows, md // 32, dtype=torch.uint8).view(
+                dtypes.fp8_e8m0
+            ),
+        )  # fmt: skip
+        after = s12.stats()
+    ran = {k: after[k] - before[k] for k in after if after[k] != before[k]}
+    return ran, stage2.keywords["kernelName"]
+
+
+@pytest.mark.parametrize("case,family,launches,exact", _GPU_CASES)
+def test_the_gpu_rows_make_the_launches_the_gpu_test_expects(
+    monkeypatch, case, family, launches, exact
+):
+    """On CPU, before a GPU slot: each GPU row picks the stage 2 it is there for, and the
+    switch holds, fuses or launches first exactly as the GPU test counts. A stage 1 of
+    fewer than 256 threads (tile_n 64 with one K wave) is never held: the fused kernel
+    runs 256."""
+    ran, kernel2 = _switch_launches_on_cpu(monkeypatch, case)
+    assert kernel2.split("_")[0] == family
+    assert ran == launches
+
+
+@pytest.mark.parametrize("mode", ["off", "a8w4"])
+@pytest.mark.parametrize("case,family,launches,exact", _GPU_CASES)
+def test_switch_on_gives_the_switch_off_output(
+    monkeypatch, mode, case, family, launches, exact
+):
+    """Three calls each way, as in the review's repro: holding the Opus row's stage 1
+    made calls 1 and 3 read an intermediate stage 1 had not written yet (relative L2
+    error about 1.0 against the switch off)."""
+    from moe_dispatch import gpu_differential
+    from moe_dispatch.differential import moev2_mode
+
+    import aiter.fused_moe as fm
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("the fused kernel is gfx950's")
+    if get_cu_num() != 256:
+        # The tuned lookup does not fall back across CU counts.
+        pytest.skip("the shipped rows are tuned for gfx950 with 256 CUs")
+    from aiter.ops.flydsl.kernels import moe_fused_s12
+
+    call = gpu_differential._make_call("a8w4", case)
+    gpu_differential._clear_dispatch_caches()
+    bench = []
+    monkeypatch.setattr(fm, "kernel_bench_callable", bench)
+    with moev2_mode(mode):
+        off = [fm.fused_moe(**call).clone() for _ in range(3)]
+        before = moe_fused_s12.stats()
+        with moe_fused_s12.enabled():
+            on = [fm.fused_moe(**call).clone() for _ in range(3)]
+        torch.cuda.synchronize()
+        after = moe_fused_s12.stats()
+    stage2 = [launch for name, launch in bench if name == "stage2"]
+    assert {s.keywords["kernelName"].split("_")[0] for s in stage2} == {family}
+    for got, want in zip(on, off):
+        if exact:
+            # no atomics in GEMM2: the fused output is the two-launch output
+            assert torch.equal(got, want)
+        else:
+            torch.testing.assert_close(got, want, atol=1e-2, rtol=1.6e-2)
+    ran = {k: after[k] - before[k] for k in after}
+    assert ran == {k: 3 * launches.get(k, 0) for k in ran}

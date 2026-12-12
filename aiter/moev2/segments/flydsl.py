@@ -17,6 +17,7 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 import functools
 import math
 import os
+import sys
 from collections.abc import Callable
 
 import torch
@@ -44,6 +45,33 @@ def _get_flydsl_moe_kernels():
 def _is_flydsl_stage2(stage2: Callable) -> bool:
     func = getattr(stage2, "func", stage2)
     return func is _flydsl_stage2_wrapper or getattr(func, "_is_flydsl_stage2", False)
+
+
+def _stage2_is_flydsl(stage2: Callable, replaced: bool) -> bool:
+    """`stage2_is_flydsl` of the FlyDSL stage 1: the call's stage 2 launches through
+    `moe_kernels._run_compiled` or `mxmoe_dispatcher.run_compiled`, where
+    AITER_MOE_FUSED_S12 may fuse a held stage-1 launch into it. Opus, CK and CK-Tile
+    stage 2, and a stage 2 the call replaces (comm_fused), launch elsewhere."""
+    func = getattr(stage2, "func", stage2)
+    return not replaced and func in (_flydsl_stage2_wrapper, _flydsl_v2_stage2_wrapper)
+
+
+def _drops_held_stage1(run_call: Callable) -> Callable:
+    """`run_call` runs a MoE call's stages. When the call ends, also by an exception,
+    drop a stage-1 launch AITER_MOE_FUSED_S12 still holds: it binds raw pointers into
+    the call's buffers."""
+
+    @functools.wraps(run_call)
+    def run(*args, **kwargs):
+        try:
+            return run_call(*args, **kwargs)
+        finally:
+            # Nothing is held unless the switch's module was imported.
+            fused_s12 = sys.modules.get("aiter.ops.flydsl.kernels.moe_fused_s12")
+            if fused_s12 is not None:
+                fused_s12.drop_held()
+
+    return run
 
 
 def _stage2_honors_runtime_reduce_override(stage2: Callable) -> bool:
@@ -227,6 +255,8 @@ def _flydsl_stage1_wrapper(
     fused_shared_w1=None,
     fused_shared_w1_scale=None,
     shared_inter_bf16=None,
+    stage2_skips_inter_pad: bool = False,
+    stage2_is_flydsl: bool = False,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -289,6 +319,8 @@ def _flydsl_stage1_wrapper(
         fused_shared_w1_scale=fused_shared_w1_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=moe_kernels.a16w4_shared_tile_from_params(parsed),
+        stage2_skips_inter_pad=stage2_skips_inter_pad,
+        stage2_is_flydsl=stage2_is_flydsl,
     )
 
 
@@ -514,6 +546,7 @@ def _flydsl_v2_stage2_wrapper(
     reverse_sorted=None,
     use_valid_token_count=False,
     per_slot_out=None,
+    inter_dim_pad=0,
     scatter_intermediate=None,
     stage2_fp8=None,
     mxfp4_intermediate=None,
@@ -725,6 +758,8 @@ def _flydsl_v2_stage2_wrapper(
         g2_scatter_lds_pairs=cfg["scatter_lds_pairs"]
         and not _s2_fp4_scatter
         and bias2 is None,
+        # The kernel skips whole 32-wide K blocks of zero padding.
+        D_INTER_VALID=inter_dim - inter_dim_pad // 32 * 32,
     )
     if _s2_fp4_scatter:
         aiter.mxfp4_moe_scatter_reduce_q(
