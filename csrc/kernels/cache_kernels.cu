@@ -666,7 +666,7 @@ __global__ void reshape_and_cache_with_block_quant_kernel(
                     int x_offset           = (id + threadIdx.x) % x;
                     int64_t cache_idx =
                         tgt_value_idx + x_idx * block_size * x + block_offset_local * x + x_offset;
-                    float tmp            = static_cast<float>(key_cache[cache_idx]);
+                    float tmp            = opus::cast<float>(key_cache[cache_idx]);
                     tmp                  = tmp * k_block_scale_global / k_block_scale;
                     key_cache[cache_idx] = opus::cast<cache_t>(tmp);
                 }
@@ -703,7 +703,7 @@ __global__ void reshape_and_cache_with_block_quant_kernel(
                         int head_offset        = (id + threadIdx.x) % head_size;
                         cache_idx = tgt_value_idx + head_offset * block_size + block_offset_local;
                     }
-                    float tmp              = static_cast<float>(value_cache[cache_idx]);
+                    float tmp              = opus::cast<float>(value_cache[cache_idx]);
                     tmp                    = tmp * v_block_scale_global / v_block_scale;
                     value_cache[cache_idx] = opus::cast<cache_t>(tmp);
                 }
@@ -920,7 +920,7 @@ __global__ void reshape_and_cache_with_block_quant_kernel_for_asmpa(
                     int64_t cache_idx      = tgt_key_idx +
                                         cur_block_id * num_heads * head_size * block_size +
                                         x_idx * block_size * x + block_offset_local * x + x_offset;
-                    float tmp            = static_cast<float>(key_cache[cache_idx]);
+                    float tmp            = opus::cast<float>(key_cache[cache_idx]);
                     tmp                  = tmp * k_block_scale_global / k_block_scale;
                     key_cache[cache_idx] = opus::cast<cache_t>(tmp);
                 }
@@ -961,7 +961,7 @@ __global__ void reshape_and_cache_with_block_quant_kernel_for_asmpa(
                                     cur_block_id * num_heads * head_size * block_size +
                                     head_offset * block_size + block_offset_local;
                     }
-                    float tmp              = static_cast<float>(value_cache[cache_idx]);
+                    float tmp              = opus::cast<float>(value_cache[cache_idx]);
                     tmp                    = tmp * v_block_scale_global / v_block_scale;
                     value_cache[cache_idx] = opus::cast<cache_t>(tmp);
                 }
