@@ -187,6 +187,22 @@ def _high_scale_splitk():
             f"split-K small weight ({a}, {b})",
         )
 
+    q = torch.zeros((1, 12, 576), dtype=torch.bfloat16, device="cuda")
+    kv = torch.zeros((3, _RECORD_BYTES), dtype=torch.uint8, device=q.device)
+    kv[0, :512] = 0x5F  # OCP E4M3 encodes 30.0.
+    kv[1, :512] = 0xCA  # OCP E4M3 encodes -5.0.
+    kv[2, :512] = 0x50  # OCP E4M3 encodes 8.0.
+    kv[:2, 512:528].view(torch.float32).fill_(2.0**24)
+    kv[2, 512:528].view(torch.float32).fill_(1.0)
+    idx = torch.tensor(
+        [[0] + [-1] * 63 + [1] * 6 + [-1] * 58 + [2]],
+        dtype=torch.int32,
+        device=q.device,
+    )
+    got = decode(q, kv, indices=idx, num_splits=3, return_lse=True)
+    assert torch.equal(got[0], torch.ones_like(got[0]))
+    _check(got, run_torch(q, kv, idx), "split-K signed 3-split cancellation")
+
 
 def _empty(gen):
     q = _q(2, 12, gen)

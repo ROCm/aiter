@@ -820,6 +820,7 @@ def build_sparse_mla_decode_reduce_module(return_lse):
         neg_inf = fx.Float32(float("-inf"))
         m, den = neg_inf, fx.Float32(0.0)
         acc = Vec.filled(4, 0.0, fx.Float32)
+        # Pass 1: reduce the 8-byte (m, den) stats to find global max m and total den.
         for sp in range(splits):
             p = ph + fx.Int64(sp) * ps
             stats = Vec(
@@ -830,31 +831,41 @@ def build_sparse_mla_decode_reduce_module(return_lse):
             ms, ds = fx.Float32(stats[0]), fx.Float32(stats[1])
             if ds > 0.0:
                 m, anchor, alpha = _merge_anchor(m, ms, neg_inf)
-                w_old = den * alpha
-                w_new = (ms - anchor).exp2(fastmath="afn") * ds
-                den = w_old + w_new
-                if w_new > 0.0:
-                    # Normalize the smaller weight directly so 1 - frac cannot cancel it to 0.
-                    old_smaller = w_old < w_new
-                    small = old_smaller.select(w_old, w_new) / den
-                    big = fx.Float32(1.0) - small
-                    c_old = old_smaller.select(small, big)
-                    c_new = old_smaller.select(big, small)
-                    v = Vec(
-                        fx.generic_load(
-                            _global(po + (p * KV_LORA_RANK + dv) * 4, T.f32),
-                            dtype=fx.Vector[fx.Float32, 4],
+                den = den * alpha + (ms - anchor).exp2(fastmath="afn") * ds
+        live = den > 0.0
+        if live:
+            # Exact power-of-2 prescaling puts den * scale_pow2 in [0.5, 1.0):
+            # avoids weighted-sum overflow, 1-frac cancellation, and non-pow2 per-split rounding.
+            e_den = (den.bitcast(fx.Int32) >> 23) & 255
+            scale_exp = fx.Int32(253) - e_den
+            scale_exp = (scale_exp > 1).select(scale_exp, fx.Int32(1))
+            scale_exp = (scale_exp < 254).select(scale_exp, fx.Int32(254))
+            scale_pow2 = (scale_exp << 23).bitcast(fx.Float32)
+            inv_scaled_den = fx.Float32(1.0) / (den * scale_pow2)
+            for sp in range(splits):
+                p = ph + fx.Int64(sp) * ps
+                stats = Vec(
+                    fx.generic_load(
+                        _global(pl + p * 8, T.f32, 8), dtype=fx.Vector[fx.Float32, 2]
+                    )
+                )
+                ms, ds = fx.Float32(stats[0]), fx.Float32(stats[1])
+                if ds > 0.0:
+                    w = (ms - m).exp2(fastmath="afn") * (ds * scale_pow2)
+                    if w > 0.0:
+                        v = Vec(
+                            fx.generic_load(
+                                _global(po + (p * KV_LORA_RANK + dv) * 4, T.f32),
+                                dtype=fx.Vector[fx.Float32, 4],
+                            )
                         )
-                    )
-                    acc = acc * Vec.filled(4, c_old, fx.Float32) + v * Vec.filled(
-                        4, c_new, fx.Float32
-                    )
+                        acc = acc + v * Vec.filled(4, w, fx.Float32)
+            acc = acc * Vec.filled(4, inv_scaled_den, fx.Float32)
         value = acc.to(fx.BFloat16)
         ob = buf_base_i64(OUT) + (qi * stride_o + h * stride_oh + dv) * 2
         fx.generic_store(_global(ob, T.i32, 4), value.bitcast(fx.Int32))
         if const_expr(return_lse):  # noqa: SIM102
             if dv == 0:
-                live = den > 0.0
                 safe_den = live.select(den, fx.Float32(1.0))
                 lse = (m + fx.Float32(fx.log2(safe_den))) * _LN2
                 lb = buf_base_i64(LSE) + (qi * fx.Int64(heads) + h) * 4
