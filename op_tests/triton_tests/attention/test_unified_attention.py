@@ -14,6 +14,7 @@ import triton.language as tl
 
 from aiter.ops.triton.attention.unified_attention import (
     _is_gluon_available,
+    _triton_3d_block_m,
     is_2d_gluon_available,
     unified_attention,
 )
@@ -1240,6 +1241,137 @@ def test_triton_unified_attn_sw_split_no_sinks(seq_lens, num_heads, block_size):
         v_descale=None,
     )
     torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "max_seqlen_q, num_queries_per_kv, sliding_window, drop_key, expected",
+    [
+        (1, 8, 0, False, 16),  # decode keeps the tuned block
+        (7, 8, 0, False, 64),  # 56 rows: one 64-row block
+        (8, 8, 0, False, 64),
+        (9, 8, 0, False, 16),  # 72 rows exceed the cap
+        (7, 8, 256, False, 16),  # sliding window keeps the tuned block
+        (7, 8, 0, True, 16),  # entry without SHORT_Q_MAX_ROWS
+        (3, 2, 0, False, 16),  # 6 rows already fit the tuned block
+        (4, 32, 0, False, 32),  # GQA 32 floors at 32; 128 rows exceed the cap
+    ],
+)
+def test_triton_3d_block_m_short_query(
+    max_seqlen_q, num_queries_per_kv, sliding_window, drop_key, expected
+):
+    params = SimpleNamespace(
+        head_size=128,
+        head_size_v=128,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=110000,
+        sliding_window=sliding_window,
+        shuffled_kv_cache=False,
+        q_dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        block_size=16,
+        num_queries_per_kv=num_queries_per_kv,
+        all_decode=max_seqlen_q == 1,
+        num_2d_prgms=1,
+        num_sms=1,
+    )
+    config = get_unified_attention_config(
+        "attn_3d", params, backend="triton", arch="gfx942"
+    )
+    assert config["BLOCK_M"] == 16
+    assert config.get("SHORT_Q_MAX_ROWS") == 64
+    if drop_key:
+        del config["SHORT_Q_MAX_ROWS"]
+    assert _triton_3d_block_m(params, config) == expected
+
+
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        [(7, 40000)],
+        [(7, 8704)] * 32,
+        [(2, 3000), (7, 40000), (4, 9000)],
+        [(8, 8704)] * 4,
+        [(9, 8704)] * 4,
+    ],
+)
+@pytest.mark.parametrize("num_heads", [(8, 1), (16, 2), (64, 8)])
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, e4m3_dtype])
+@pytest.mark.parametrize("block_size", [16, 64])
+@pytest.mark.parametrize("sliding_window", [None, 256])
+@torch.inference_mode()
+def test_triton_unified_attn_short_query_verify(
+    seq_lens, num_heads, kv_dtype, block_size, sliding_window
+):
+    # speculative-decode verify shapes (a few query tokens over a long context) on
+    # the Triton backend, on both sides of the attn_3d SHORT_Q_MAX_ROWS cap
+    query_lens = [q for q, _ in seq_lens]
+    kv_lens = [kv for _, kv in seq_lens]
+    (
+        query,
+        key_cache,
+        value_cache,
+        k,
+        v,
+        _,
+        out,
+        cu_q,
+        kv_lens_t,
+        max_q,
+        max_k,
+        scale,
+        window,
+        table,
+        q,
+        _,
+        q_descale,
+        k_descale,
+        v_descale,
+        _,
+    ) = generate_data(
+        seq_lens,
+        num_blocks=len(seq_lens) * -(-max(kv_lens) // block_size),
+        block_size=block_size,
+        head_size=128,
+        num_heads=num_heads,
+        sliding_window=sliding_window,
+        kv_dtype=kv_dtype,
+        use_kv_descale=kv_dtype == e4m3_dtype,
+    )
+    unified_attention(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=max_q,
+        seqused_k=kv_lens_t,
+        max_seqlen_k=max_k,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window,
+        block_table=table,
+        softcap=0,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        backend="triton",
+    )
+    ref = ref_paged_attn(
+        query,
+        key_cache,
+        value_cache,
+        query_lens,
+        kv_lens,
+        table,
+        scale,
+        torch.bfloat16,
+        sliding_window,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    atol, rtol = (1.5e-2, 1e-2) if kv_dtype == torch.bfloat16 else (1.5e-1, 1.5e-1)
+    torch.testing.assert_close(out.float(), ref.float(), atol=atol, rtol=rtol)
 
 
 @pytest.mark.parametrize(

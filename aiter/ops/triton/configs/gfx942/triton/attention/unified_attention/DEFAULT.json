@@ -271,7 +271,8 @@
       "BLOCK_M": 16,
       "num_warps": 2,
       "num_stages": 2,
-      "waves_per_eu": 2
+      "waves_per_eu": 2,
+      "SHORT_Q_MAX_ROWS": 64
     }
   },
   "reduce": {
