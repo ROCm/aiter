@@ -125,13 +125,11 @@ fwd_decode_splitk_configs = autotune_configs(
     "FLASH_ATTN",
     _fwd_decode_splitk,
     env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
-    default="1",
 )
 fwd_decode_reduce_configs = autotune_configs(
     "FLASH_ATTN",
     _fwd_decode_reduce,
     env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
-    default="1",
 )
 
 

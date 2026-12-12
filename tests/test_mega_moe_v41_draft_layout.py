@@ -8,9 +8,9 @@ take the small-input route, larger ones the staged route. Every route returns BF
 small-input configs are the 48-expert EP8 tune with a BF16 GEMM2 return on every rank, and the staged route's
 p2p_quant "auto" resolves to "none" at every capacity. The draft MoE on 1, 2 or 4 ranks (128 / 64 / 32 experts a
 rank) has no fused route; its staged route returns BF16 rows the same way. The target-model layouts keep their
-returns. The multi-GPU check (outputs against the staged route and the fp32 reference) is
-op_tests/multigpu_tests/test_mega_moe_v2.py --suite routes --network v41_flash_draft --staged-rtol 0.005 on 8
-ranks (both routes) or 4 / 2 ranks (the staged route).
+returns. The multi-GPU check (8 ranks: the BF16 return of the configs, and the 1024-row small-input runtime on a
+hot-expert route against the fp32 reference, no rank sending FP8 rows) is
+op_tests/multigpu_tests/test_mega_moe_v2.py --suite ci.
 """
 
 from contextlib import contextmanager
