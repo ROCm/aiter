@@ -129,7 +129,9 @@ In GEMM configs, flag:
 - An M bucket key that is not `M_LEQ_<x>` or `"any"`, such as `"small"` or
   `"large"`. Use only `M_LEQ_<x>` keys and `"any"` for M buckets.
 - A new file without `"any"`, when the bounds do not cover all values of M
-  and the file does not have `"DEFAULT_FALLBACK": true`.
+  and the file does not have `"DEFAULT_FALLBACK": true`. A
+  `-layout=<layout>` file is the exception: the loader lays it over the
+  shape's config, so it needs only the buckets that it changes.
 - An entry without one of the keys of the family's `DEFAULT.json`.
 - A `DEFAULT.json` without a key that its kernel reads. The tuning scripts
   tune only the keys in `DEFAULT.json`. For most Triton GEMM families the keys
