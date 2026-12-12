@@ -7,6 +7,11 @@ import os
 
 import torch
 
+from aiter.jit.utils.chip_info import get_gfx_runtime
+
+_BACKENDS = ("flydsl", "triton", "gluon")
+_BACKEND_OVERRIDE = os.environ.get("AITER_UNIFIED_ATTENTION_BACKEND", "auto").lower()
+
 
 def _pa_decode_env() -> bool | None:
     """Parse AITER_UNIFIED_ATTN_PA_DECODE once for every consumer.
@@ -69,18 +74,25 @@ def unified_attention(
 
     ``backend=None`` tries FlyDSL then Triton/Gluon, except that causal decode
     (max_seqlen_q == 1) goes straight to Triton/Gluon unless
-    AITER_UNIFIED_ATTN_PA_DECODE=1; explicit ``"flydsl"`` raises RuntimeError when
-    declined. ``"triton"``/``"gluon"`` bypass FlyDSL. The Triton/Gluon fallback
-    supports causal attention only. Returns ``out`` written in place; with
-    ``skip_reduce`` the fallback may instead return unreduced segment buffers.
+    AITER_UNIFIED_ATTN_PA_DECODE=1 or the GPU is gfx942, whose FlyDSL backend
+    picks its own decode calls; explicit ``"flydsl"`` raises RuntimeError when
+    declined. ``"triton"``/``"gluon"`` bypass FlyDSL.
+    AITER_UNIFIED_ATTENTION_BACKEND=flydsl|triton|gluon replaces
+    ``backend=None`` (default: auto); an invalid value raises only in a call
+    that reads it. The Triton/Gluon fallback supports causal attention only.
+    Returns ``out`` written in place; with ``skip_reduce`` the fallback may
+    instead return unreduced segment buffers.
 
-    FlyDSL contract: q/k/v are float8_e4m3fn, out is bf16/f16, and the three
+    gfx950 FlyDSL contract: q/k/v are float8_e4m3fn, out is bf16/f16, and the three
     descales are float32 with one element (0-dim is widened to [1]). Q/out are
     contiguous with equal row stride; the block table is int32 with stride-1
     last dim; K/V use the exact linear or shuffled layout. AOT covers bf16 and
     f16 outputs for Hkv=4 with GQA group 4, 8 and 16 (both cache layouts, causal
     and non-causal; decode calls share the prefill keys). Other shapes JIT-compile
     on first call, and under FLYDSL_RUNTIME_RUN_ONLY=1 raise on a cache miss.
+
+    gfx942 FlyDSL serves Gemma-4's TP1 layer shapes; its contract is the
+    module docstring of ``aiter/ops/flydsl/unified_attention_kernels_gfx942.py``.
 
     Triton/Gluon-only arguments: ``equal_seqlen_q`` (every sequence has query
     length ``max_seqlen_q``), ``attn_work`` (host-computed causal query-key pair
@@ -92,7 +104,7 @@ def unified_attention(
     when any is set auto routing uses Triton/Gluon and ``backend="flydsl"``
     raises RuntimeError. ``equal_seqlen_q`` and ``attn_work`` do not affect routing.
 
-    Decode (max_seqlen_q == 1) runs on the fmha kernel as 1-token rows, or on
+    gfx950 decode (max_seqlen_q == 1) runs on the fmha kernel as 1-token rows, or on
     FlyDSL pa_decode once ``pa_decode`` sets ``SUPPORTS_FP8_QUERY``. In that
     pa_decode route a captured call requires workspace capacity prepared outside
     capture on the same stream and head geometry; otherwise it falls back to
@@ -100,6 +112,12 @@ def unified_attention(
     Each captured call records a planner refresh, so sequence lengths may change
     between replays. Calls and graph replays sharing workspace must not overlap.
     """
+    if backend is None and _BACKEND_OVERRIDE != "auto":
+        if _BACKEND_OVERRIDE not in _BACKENDS:
+            raise ValueError(
+                "AITER_UNIFIED_ATTENTION_BACKEND must be auto, flydsl, triton or gluon"
+            )
+        backend = _BACKEND_OVERRIDE
     if backend is not None:
         backend = backend.lower()
     if backend not in (None, "flydsl", "triton", "gluon"):
@@ -122,11 +140,13 @@ def unified_attention(
     # table width are identical to the uniform cells). Non-causal decode has no
     # Triton path, so it stays on FlyDSL. backend="flydsl" or
     # AITER_UNIFIED_ATTN_PA_DECODE=1 sends causal decode to FlyDSL as well.
+    # gfx942's FlyDSL backend has its own decode kernel and cedes to Triton itself.
     auto_decode_to_triton = (
         backend is None
         and max_seqlen_q == 1
         and causal
         and _pa_decode_env() is not True
+        and get_gfx_runtime() != "gfx942"
     )
 
     # FlyDSL has no gate/row-select epilogue and no FP8-PV-on-FP4 path.
