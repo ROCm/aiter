@@ -148,7 +148,13 @@ def test_kernel_knobs_pass_new_knobs_only_when_set():
     assert tuned["en_order"] == 7 and "bf16_rows_always" not in tuned
     draft = _kernel_knobs(
         select_fused_config(
-            64, 512, world_size=8, experts_per_rank=16, model_dim=5120, inter_dim=2304
+            64,
+            512,
+            world_size=8,
+            experts_per_rank=16,
+            model_dim=5120,
+            inter_dim=2304,
+            topk=3,
         )
     )
     assert draft["bf16_rows_always"] is True and "en_order" not in draft

@@ -76,11 +76,9 @@ DECLINED = _Declined()
 # "comm_fused" at the top of `CommFusedMoeRuntime.run`, with `runtime` (the instance),
 # its keyword arguments by name and `moe_args` (the `_fused_moe_impl` arguments);
 # "mega_gfx1250" at the top of `MegaMoEGfx1250.forward`, with `mega` (the instance) and
-# its arguments by name; "mega_v2" at the top of `MegaMoEV2.forward` and
-# `forward_prequant`, with `mega`, `prequant` (which of the two), `x` (`x_bf16` or
-# `x_q`), `scales` (None for `forward`), `shared_in` (None for `forward_prequant`) and
-# the other arguments by name; "mega_tp" at the top of `MegaMoeTP.forward`, with `mtp`
-# (the instance), `x` (`x_local`) and the other arguments by name.
+# its arguments by name; "mega_v2" at the top of `MegaMoEV2.forward`, with `mega`, `x`
+# (`x_bf16`) and the other arguments by name; "mega_tp" at the top of `MegaMoeTP.forward`,
+# with `mtp` (the instance), `x` (`x_local`) and the other arguments by name.
 ENTRIES = ("api", "op", "fhmoe", "comm_fused", "mega_gfx1250", "mega_v2", "mega_tp")
 
 

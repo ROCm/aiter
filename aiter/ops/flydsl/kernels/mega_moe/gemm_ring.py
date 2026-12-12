@@ -225,6 +225,8 @@ def make_ring_gemm1(
     w_cm,
     swiglu_limit,
     act="silu",
+    situ_beta=1.0,
+    situ_linear_beta=1.0,
     tile_rows=None,
     tight=0,
     sw_cm=_G1_CM,
@@ -500,6 +502,8 @@ def make_ring_gemm1(
                             act,
                             swiglu_limit,
                             afn=bool(tight & 1),
+                            situ_beta=situ_beta,
+                            situ_linear_beta=situ_linear_beta,
                         )
                         for v in range(4)
                     ]

@@ -597,7 +597,7 @@ function, which takes the launcher's arguments; later `_run_compiled`
 launches of the key use it too. A key with no entry is built and loaded as
 a launch would; if the process may not build it, it logs the usual miss and
 is preloaded on the JIT path, as before. A caller that keeps the function
-`flyc.compile` returned and calls it directly (the MegaMoE combine) gets the
+`flyc.compile` returned and calls it directly (the intranode combine) gets the
 same from `tensor_shim._compile_and_keep`, which launches it.
 
 Parallel replays share both caches safely. FlyDSL's own disk cache takes a
@@ -900,62 +900,24 @@ without an entry.
 ### 5.6 gfx950: intranode MegaMoE
 
 `python -m aiter.aot.flydsl.mega_moe` builds a `MegaMoEV2` per rank of each
-profile under `dry_run` and calls its `preload_aot_bundles()` and
-`quantize()`. Every launcher it compiles now launches and preloads through
-this cache:
+profile under `dry_run` and calls its `preload_aot_bundles()`, which preloads
+the kernels of its small- and large-input routes. Every launcher it compiles
+launches and preloads through this cache:
 
 | Cache | Launcher | How |
 |---|---|---|
-| `mega_moe_prepare` | `mega_moe_prepare.compile_mega_moe_prepare` (also the fast EP8 prepare it returns) | `aot_factory` |
-| `mega_moe_stage1_bundle` | `mega_moe_stage1.compile_mega_moe_stage1_bundle` | `aot_factory` on `_stage1_bundle_launcher`, which takes the `Stage1Config` variants as tuples of their fields: a dataclass is no key element |
 | `mega_moe_small_m_stage1`, `mega_moe_large_m_stage1` | `compile_mega_moe_stage1` of `mega_moe_small_m.py` and `mega_moe_large_m.py` | `aot_factory` |
-| `mega_moe_stage2`, `mega_moe_stage2_aligned_pair` | `compile_mega_moe_stage2`, `compile_mega_moe_stage2_aligned_pair` (were cached in module dicts) | `aot_factory` |
 | `mega_moe_mx_quant` | `quant.build_per_1x32_mx_quant_module` (`per_1x32_mx_quant`) | `aot_factory` |
-| `mega_moe_combine` | `make_combine_jit` of a combine after the fused GEMM2 (`combine_no_stage1`) | `aot_factory`; the op keeps the function it gets (`_compile_and_keep`, `_preload_compiled`) |
 
 The runtime keeps the `lazy` handles where it kept launchers, and
 `preload_aot_bundles()` preloads through the cache (§4.4): in a serving
 process it loads every entry without launching. The dispatch and the
-regular `combine()` of the intranode op, which `aiter.dist` uses beyond
-MegaMoE and no replay builds, keep their JIT path; so do the fixed-slot
-Stage1 (`mega_moe_stage1.compile_mega_moe_stage1`) and `compile_gemm1`,
-which the replay does not compile. The combine's launch geometry comes from a
+`combine()` of the intranode op, which `aiter.dist` uses and no replay
+builds, keep their JIT path. The combine's launch geometry comes from a
 tuning CSV and the device name; both reach the kernel only as `block_num`
 and `warp_num_per_block`, which are in its key. `per_1x32_mx_quant` is also
 the internode MegaMoE's quant, which so launches through `mega_moe_mx_quant`
 too; an `n` the intranode replay does not build is built at its first launch.
-
-Host cost of the lookups that changed, per launch (CPU only, measured
-before/after): Stage2 2.7 to 1.6 us, Stage1 bundle 1.7 to 2.5 us (the
-variants are turned into tuples, cached), prepare 0.32 to 0.36 us, quant
-0.11 to 0.18 us; `_run_compiled` of a kept handle adds 0.2 us to the JIT
-path's, before the slot fills of §5.4. The combine keeps calling the
-function it kept.
-
-Validated compile-only on gfx942 (FlyDSL 0.5.3, no MORI) with `GPU_ARCHS=gfx950
-python -m aiter.aot.flydsl.mega_moe --experts-per-rank 48 --mtpr 8192` (16
-jobs), recording every `flyc.compile`:
-
-| | Result |
-|---|---|
-| Entries after the first run | 674: prepare 352, small-input Stage1 112, Stage2 96, combine 80, Stage1 bundle 16, large-input Stage1 8, aligned-pair Stage2 8, quant 2 |
-| Second run on the same directory | 0 builds, no `JIT path` error; 58 s against 167 s |
-| `flyc.compile` calls outside the cache | 0 of 1176 |
-| `verify` replay on that directory | passes: every entry re-traced to the IR it was built from |
-| Key probe (each of the 1176 launches re-exported) | 674 digests, none with two objects |
-
-The default build (`python -m aiter.aot.flydsl.mega_moe`, every production
-profile, 234 jobs on 179 workers) writes 7655 entries, 634 MB, in 444 s; a
-second run on the same directory builds none in 148 s, and no launch of
-either takes the JIT path.
-
-With `AITER_FLYDSL_AOT_CACHE=0` and `=1` the replay leaves the same 594 +
-80 FlyDSL artifacts (the same traced-IR names; the 80 combine ones byte for
-byte). The GPU binary in 34 to 43 of the 594 differs between any two runs,
-two `=0` runs as much as `=0` and `=1`, with identical input IR: LLVM does not
-make the same bytes of some prepare kernels twice, so compare these
-artifacts by name and IR, not bytes. Runtime on gfx950 with MORI is still to
-be checked.
 
 ### 5.7 gfx1250: GEMMs
 

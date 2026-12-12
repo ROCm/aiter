@@ -3,20 +3,19 @@
 """EP8 differential of the `mega_moe_v2` path against `MegaMoEV2`.
 
     python tests/moe_dispatch/mega_moe_v2_differential.py   # runs torchrun on 8 GPUs
-    _MOEV2_MV2_CASES="fixed M=7|routed M=600 large" python tests/moe_dispatch/...  # some
+    _MOEV2_MV2_CASES="small M=7|pro M=600 large" python tests/moe_dispatch/...  # some
 
 The EP8 geometries of op_tests/multigpu_tests/test_mega_moe_v2.py (its fixtures).
-Instances: DeepSeek-V4-Pro staged ones, fixed-slot (capacity 128), compact (1024) and
-compact with a fused shared expert (49 local experts); a routed V4-Pro one (1024: the
-small-input routes 256 and 512 and the large-input route); a routed V4.1-Flash one
-(1024) for `shared_in`, with the op test's FP8 shared expert. Hook cases run each
-forward with AITER_MOEV2=off twice and AITER_MOEV2=mega_moe_v2 once on every rank: v2
-must run the call, make the same launches (the staged kernels, the quant, the combine,
-the small- and large-input runtimes' calls and `shared_in`'s dense launch, with every
-argument: tensors by address, shape, dtype and strides; and the current stream) and
-return the same output (bitwise, or within the noise between the two legacy runs,
-reported). Errors must match. Engine cases run `MegaMoEV2Template` through `MoeEngine`
-for two layers against one routed instance driven as its callers drive it
+Instances: DeepSeek-V4-Pro at capacity 128 (the small-input route alone), at 1024 (the
+small-input routes 256 and 512 and the large-input route) and at 1024 with a fused
+shared expert (49 local experts); a V4.1-Flash one (1024) for `shared_in`, with the op
+test's FP8 shared expert. Hook cases run each forward with AITER_MOEV2=off twice and
+AITER_MOEV2=mega_moe_v2 once on every rank: v2 must run the call, make the same
+launches (the small- and large-input runtimes' calls and `shared_in`'s dense launch,
+with every argument: tensors by address, shape, dtype and strides; and the current
+stream) and return the same output (bitwise, or within the noise between the two legacy
+runs, reported). Errors must match. Engine cases run `MegaMoEV2Template` through
+`MoeEngine` for two layers against one instance driven as its callers drive it
 (`bind_weights`, then `forward` with `max_tokens` = the bucket's padded count, the shared
 route for a fused shared expert): the same route and the same outputs. Memory cases
 check that `engine.memory()` is what `engine.prepare()` allocates, to the byte. EP + DP
@@ -40,26 +39,24 @@ WORLD = 8
 SEED = 123
 
 # name: (instance, tokens (one count, or one per rank), variant, options). Variants:
-# "forward", "prequant" (`forward_prequant` of the instance's own quant), "graph"
-# (captured, poisoned, replayed), "engine" (tokens: the steps' counts), "memory" (an
+# "forward", "graph" (captured, poisoned, replayed), "engine" (tokens: the steps' counts), "memory" (an
 # engine's memory() against what its prepare allocated; options: the template's
 # arguments, "capacity" its max_tokens_per_rank), "disagree" (rank 1's template differs:
 # every rank's prepare() raises PlanDisagreement before any instance is built),
 # "lifetime" (a result written to out= survives the next forward; one without out= is
 # the view the next forward overwrites). Engine options: "graph" (each forward captured
-# and replayed, legacy's too), "staged" (a routed=False engine, against the staged
-# instance). Hook and engine options: "max"
-# (max_tokens: a count, or "agreed" for the largest rank's), "mask" (the last `mask` rows
-# of each rank routed to -1, mask_invalid_slots=True), "full" (slice_output=False),
-# "stream" (a side stream), "shared_in" (the V4.1-Flash shared expert), "env"
-# (AITER_MEGA_SHARED_IN), "error" ("tokens": above the capacity; "dtype": fp32 tokens).
+# and replayed, legacy's too). Hook and engine options: "max" (max_tokens: a count;
+# default the largest rank's), "mask" (the last `mask` rows of each rank routed to -1),
+# "full" (slice_output=False), "stream" (a side stream), "shared_in" (the V4.1-Flash
+# shared expert), "env" (AITER_MEGA_SHARED_IN), "error" ("tokens": above the capacity;
+# "dtype": fp32 tokens).
 UNEVEN = (0, 1, 5, 128, 17, 64, 3, 100)
-UNEVEN_COMPACT = (0, 1, 300, 1024, 17, 640, 3, 999)
+UNEVEN_LARGE = (0, 1, 300, 1024, 17, 640, 3, 999)
 UNEVEN_SMALL = (512, 190, 0, 256, 33, 5, 0, 459)
 # vLLM's EP + DP steps on one engine: padded decode, uneven prefill, idle ranks' dummy
-# batches (0 or 1 token) beside a busy rank or alone, and a rank at the capacity. On the
-# routed engine every step above 512 rows takes the large-input route, so the routed
-# steps also stay at or below it ("engine DP steps").
+# batches (0 or 1 token) beside a busy rank or alone, and a rank at the capacity. Every
+# step above 512 rows takes the large-input route, so the small-input steps also stay
+# at or below it ("engine DP steps").
 DP_STEPS = (
     64,
     (1000, 300, 0, 300, 280, 0, 310, 1),
@@ -77,68 +74,48 @@ DP_STEPS_SMALL = (
     128,
 )
 CASES = {
-    "fixed M=1": ("fixed", 1, "forward", {}),
-    "fixed M=7": ("fixed", 7, "forward", {}),
-    "fixed M=128": ("fixed", 128, "forward", {}),
-    "fixed uneven, a zero-token rank": ("fixed", UNEVEN, "forward", {}),
-    "fixed M=0 everywhere": ("fixed", 0, "forward", {}),
-    "fixed M=33 masked tail": ("fixed", 33, "forward", {"mask": 5}),
-    "fixed M=33 full output": ("fixed", 33, "forward", {"full": True}),
-    "fixed M=33 side stream": ("fixed", 33, "forward", {"stream": True}),
-    "fixed M=33 prequant": ("fixed", 33, "prequant", {}),
-    "fixed M=16 graph": ("fixed", 16, "graph", {}),
-    "fixed M=129 too many tokens": ("fixed", 129, "forward", {"error": "tokens"}),
-    "fixed M=8 fp32 tokens": ("fixed", 8, "forward", {"error": "dtype"}),
-    "compact M=1": ("compact", 1, "forward", {}),
-    "compact M=200": ("compact", 200, "forward", {}),
-    "compact M=1024": ("compact", 1024, "forward", {}),
-    "compact uneven, a zero-token rank": ("compact", UNEVEN_COMPACT, "forward", {}),
-    "compact M=300 masked tail": ("compact", 300, "forward", {"mask": 7}),
-    "compact M=300 side stream": ("compact", 300, "forward", {"stream": True}),
-    "compact M=300 prequant": ("compact", 300, "prequant", {}),
-    "compact M=256 graph": ("compact", 256, "graph", {}),
+    "small M=1": ("small", 1, "forward", {}),
+    "small M=7": ("small", 7, "forward", {}),
+    "small M=128": ("small", 128, "forward", {}),
+    "small uneven, a zero-token rank": ("small", UNEVEN, "forward", {}),
+    "small M=0 everywhere": ("small", 0, "forward", {"max": 1}),
+    "small M=33 masked tail": ("small", 33, "forward", {"mask": 5}),
+    "small M=33 full output": ("small", 33, "forward", {"full": True}),
+    "small M=33 side stream": ("small", 33, "forward", {"stream": True}),
+    "small M=16 graph": ("small", 16, "graph", {}),
+    "small M=129 too many tokens": ("small", 129, "forward", {"error": "tokens"}),
+    "small M=8 fp32 tokens": ("small", 8, "forward", {"error": "dtype"}),
     "shared M=100": ("shared", 100, "forward", {}),
-    "routed M=7 staged (no max_tokens)": ("routed", 7, "forward", {}),
-    "routed M=7 small 256": ("routed", 7, "forward", {"max": 7}),
-    "routed uneven small": ("routed", UNEVEN, "forward", {"max": "agreed"}),
-    "routed M=0 everywhere small": ("routed", 0, "forward", {"max": 1}),
-    "routed M=300 small 512": ("routed", 300, "forward", {"max": 300}),
-    "routed M=50 small masked tail": ("routed", 50, "forward", {"max": 64, "mask": 3}),
-    "routed M=50 small side stream": (
-        "routed",
+    "shared M=1000 large": ("shared", 1000, "forward", {}),
+    "pro M=7 small 256": ("pro", 7, "forward", {}),
+    "pro uneven small": ("pro", UNEVEN, "forward", {}),
+    "pro M=0 everywhere small": ("pro", 0, "forward", {"max": 1}),
+    "pro M=300 small 512": ("pro", 300, "forward", {}),
+    "pro M=50 small masked tail": ("pro", 50, "forward", {"max": 64, "mask": 3}),
+    "pro M=50 small side stream": (
+        "pro",
         50,
         "forward",
         {"max": 64, "stream": True, "full": True},
     ),
-    "routed M=600 large": ("routed", 600, "forward", {"max": 600}),
-    "routed uneven large": ("routed", UNEVEN_COMPACT, "forward", {"max": "agreed"}),
-    "routed M=600 large full output, side stream": (
-        "routed",
+    "pro M=600 large": ("pro", 600, "forward", {}),
+    "pro uneven large": ("pro", UNEVEN_LARGE, "forward", {}),
+    "pro M=300 large masked tail": ("pro", 300, "forward", {"max": 1024, "mask": 7}),
+    "pro M=600 large full output, side stream": (
+        "pro",
         600,
         "forward",
         {"max": 1024, "full": True, "stream": True},
     ),
-    "routed M=600 large prequant": ("routed", 600, "prequant", {"max": 600}),
-    "routed M=100 prequant (large for a small max_tokens)": (
-        "routed",
-        100,
-        "prequant",
-        {"max": 100},
-    ),
-    "routed M=100 small graph": ("routed", 100, "graph", {"max": 128}),
-    "routed M=700 large graph": ("routed", 700, "graph", {"max": 1024}),
-    "routed M=7 max_tokens below the rows": ("routed", 7, "forward", {"max": 5}),
-    "flash M=64 shared_in small": (
-        "flash",
-        64,
-        "forward",
-        {"max": 64, "shared_in": True},
-    ),
+    "pro M=100 small graph": ("pro", 100, "graph", {"max": 128}),
+    "pro M=700 large graph": ("pro", 700, "graph", {"max": 1024}),
+    "pro M=7 max_tokens below the rows": ("pro", 7, "forward", {"max": 5}),
+    "flash M=64 shared_in small": ("flash", 64, "forward", {"shared_in": True}),
     "flash uneven shared_in small": (
         "flash",
         UNEVEN_SMALL,
         "forward",
-        {"max": "agreed", "shared_in": True},
+        {"shared_in": True},
     ),
     "flash M=600 shared_in large": (
         "flash",
@@ -152,23 +129,22 @@ CASES = {
         "forward",
         {"max": 1024, "shared_in": True, "full": True},
     ),
-    "flash M=64 shared_in staged": ("flash", 64, "forward", {"shared_in": True}),
     "flash M=64 shared_in side stream": (
         "flash",
         64,
         "forward",
-        {"max": 64, "shared_in": True, "stream": True},
+        {"shared_in": True, "stream": True},
     ),
     "flash M=64 shared_in AITER_MEGA_SHARED_IN=0": (
         "flash",
         64,
         "forward",
-        {"max": 64, "shared_in": True, "env": "0"},
+        {"shared_in": True, "env": "0"},
     ),
-    "engine M=1, 100, 300": ("routed", (1, 100, 300), "engine", {}),
-    "engine M=600, 1024": ("routed", (600, 1024), "engine", {}),
-    "engine uneven": ("routed", (UNEVEN, UNEVEN_COMPACT), "engine", {}),
-    "engine M=50 masked tail": ("routed", (50, 300), "engine", {"mask": 3}),
+    "engine M=1, 100, 300": ("pro", (1, 100, 300), "engine", {}),
+    "engine M=600, 1024": ("pro", (600, 1024), "engine", {}),
+    "engine uneven": ("pro", (UNEVEN, UNEVEN_LARGE), "engine", {}),
+    "engine M=50 masked tail": ("pro", (50, 300), "engine", {"mask": 3}),
     "engine shared M=1, 100, 1000": ("shared", (1, 100, 1000), "engine", {}),
     "engine flash shared_in M=64, 300": (
         "flash",
@@ -176,42 +152,25 @@ CASES = {
         "engine",
         {"shared_in": True},
     ),
-    "engine DP steps": ("routed", DP_STEPS_SMALL, "engine", {}),
-    "engine DP steps with large-input steps": ("routed", DP_STEPS, "engine", {}),
-    "engine staged DP steps": ("routed", DP_STEPS, "engine", {"staged": True}),
-    "engine graph M=1, 16, 128": ("routed", (1, 16, 128), "engine", {"graph": True}),
-    "engine graph M=256, 512": ("routed", (256, 512), "engine", {"graph": True}),
+    "engine DP steps": ("pro", DP_STEPS_SMALL, "engine", {}),
+    "engine DP steps with large-input steps": ("pro", DP_STEPS, "engine", {}),
+    "engine graph M=1, 16, 128": ("pro", (1, 16, 128), "engine", {"graph": True}),
+    "engine graph M=256, 512": ("pro", (256, 512), "engine", {"graph": True}),
     "engine graph M=600, 1024 (large)": (
-        "routed",
+        "pro",
         (600, 1024),
         "engine",
         {"graph": True},
     ),
-    "engine staged graph M=256, 1024": (
-        "routed",
-        (256, 1024),
-        "engine",
-        {"graph": True, "staged": True},
-    ),
     "engine shared graph M=64": ("shared", (64,), "engine", {"graph": True}),
-    "engine plan disagreement": ("routed", None, "disagree", {}),
-    "engine output lifetime": ("routed", 100, "lifetime", {}),
-    "memory routed 1024": ("routed", None, "memory", {"routed": True}),
-    "memory staged 1024": ("routed", None, "memory", {}),
-    "memory fixed-slot 128": (
-        "routed",
-        None,
-        "memory",
-        {"capacity": 128, "routed": True},
-    ),
-    "memory shared 1024": ("shared", None, "memory", {"routed": True}),
-    "memory a4w4 routed 1024": (
-        "routed",
-        None,
-        "memory",
-        {"quant": "a4w4", "routed": True},
-    ),
-    "memory flash routed 1024": ("flash", None, "memory", {"routed": True}),
+    "engine plan disagreement": ("pro", None, "disagree", {}),
+    "engine output lifetime": ("pro", 100, "lifetime", {}),
+    "memory 1024": ("pro", None, "memory", {}),
+    "memory small 128": ("pro", None, "memory", {"capacity": 128}),
+    "memory large only 1024": ("pro", None, "memory", {"small_m_mtprs": ()}),
+    "memory shared 1024": ("shared", None, "memory", {}),
+    "memory a4w4 1024": ("pro", None, "memory", {"quant": "a4w4"}),
+    "memory flash 1024": ("flash", None, "memory", {}),
 }
 
 
@@ -262,15 +221,11 @@ class _Recorder:
         return recorded
 
 
-_LAUNCHERS = ("_s1_mega", "_s1_mega_bundle", "_s1_prepare", "_g2_run", "_g2_pair_run")
-_RUNTIME_CALLS = ("forward", "forward_prequant", "shared_in_ready")
+# Every launch of a call is one of its route runtime's calls.
+_RUNTIME_CALLS = ("forward", "shared_in_ready")
 
 
 def _instrument(recorder, mega):
-    for attr in _LAUNCHERS:
-        setattr(mega, attr, recorder.wrap(attr, getattr(mega, attr)))
-    op = mega.comb_op
-    op.combine_no_stage1 = recorder.wrap("combine", op.combine_no_stage1)
     runtimes = [(f"small_m{m}", r) for m, r in zip(
         mega._bundle_plan.small_m_mtprs, mega._small_m_runtimes
     )]  # fmt: skip
@@ -302,10 +257,9 @@ class _Session:
 # The layer each instance (and an engine's template) is built with; engine cases rebind
 # the instances to it.
 _FIRST_LAYER = {
-    "fixed": "a",
-    "compact": "a",
+    "small": "a",
     "shared": "shared_a",
-    "routed": "a",
+    "pro": "a",
     "flash": "flash_a",
 }
 
@@ -328,9 +282,6 @@ def _session(t, rank, device):
     pro, flash = t.NETWORKS["v4_pro"], t.NETWORKS["v41_flash"]
     epr = pro["experts"] // WORLD
     recorder = _Recorder()
-    mega_moe_v2.per_1x32_mx_quant = recorder.wrap(
-        "quant", mega_moe_v2.per_1x32_mx_quant
-    )
     layers = {
         "a": _weights(t, pro, epr, rank, SEED, device),
         "b": _weights(t, pro, epr, rank, SEED + 7, device),
@@ -340,7 +291,7 @@ def _session(t, rank, device):
         "flash_b": _weights(t, flash, epr, rank, SEED + 19, device),
     }
 
-    def build(capacity, layer, net, shared=False, routed=False):
+    def build(capacity, layer, net, shared=False):
         w1, w1_scale, w2, w2_scale = layers[layer]
         args = {**net}
         if shared:
@@ -355,22 +306,20 @@ def _session(t, rank, device):
             w2=w2,
             w2_scale=w2_scale,
             max_tok_per_rank=capacity,
-            routed=routed,
             **args,
         )
         _instrument(recorder, mega)
         return mega
 
     instances = {
-        "fixed": build(128, "a", pro),
-        "compact": build(1024, "a", pro),
+        "small": build(128, "a", pro),
         "shared": build(1024, "shared_a", pro, shared=True),
-        "routed": build(1024, "a", pro, routed=True),
-        "flash": build(1024, "flash_a", flash, routed=True),
+        "pro": build(1024, "a", pro),
+        "flash": build(1024, "flash_a", flash),
     }
-    assert instances["fixed"]._s1_fixed_slot
-    assert not instances["compact"]._s1_fixed_slot
-    for name in ("routed", "flash"):
+    small = instances["small"]._bundle_plan
+    assert small.small_m_mtprs == (256,) and not small.large_m, small
+    for name in ("shared", "pro", "flash"):
         plan = instances[name]._bundle_plan
         assert plan.small_m_mtprs == (256, 512) and plan.large_m, (name, plan)
     session = _Session(
@@ -471,7 +420,7 @@ def _run(session, mode, fn, graph=False):
                     out = fn()
             torch.cuda.synchronize()
             # The copy goes to the host: a device copy kept alive would move the next
-            # run's fresh allocations (the fixed-slot quant) and so its launch pointers.
+            # run's fresh allocations and so its launch pointers.
             out = out.cpu()
         except torch.OutOfMemoryError:
             raise
@@ -507,35 +456,22 @@ def _hook_case(session, name, instance, tokens, variant, opts):
     if opts.get("mask"):
         ids = ids.clone()
         ids[max(local - opts["mask"], 0) :] = -1
+    kwargs = {"max_tokens": opts.get("max", _agreed(tokens))}
     if opts.get("error") == "tokens":
         x, weights, ids = _inputs(session, instance, mega.mtpr + 1)
+        kwargs["max_tokens"] = mega.mtpr + 1
     if opts.get("error") == "dtype":
         x = x.float()
-    kwargs = {}
-    if opts.get("mask"):
-        kwargs["mask_invalid_slots"] = True
     if opts.get("full"):
         kwargs["slice_output"] = False
-    if "max" in opts:
-        kwargs["max_tokens"] = (
-            _agreed(tokens) if opts["max"] == "agreed" else opts["max"]
-        )
     if opts.get("shared_in"):
         kwargs["shared_in"] = _shared_in(session, x)
     side = session.side_stream if opts.get("stream") else None
     if side is not None:
         kwargs["stream"] = side
-    if variant == "prequant":
-        x_q, scales = mega.quantize(x)
-        torch.cuda.synchronize()
 
-        def call():
-            return mega.forward_prequant(x_q, scales, weights, ids, **kwargs)
-
-    else:
-
-        def call():
-            return mega.forward(x, weights, ids, **kwargs)
+    def call():
+        return mega.forward(x, weights, ids, **kwargs)
 
     def fn():
         if side is not None:
@@ -596,13 +532,12 @@ def _compare_modes(session, name, fn, graph):
     return f"note: {note}" if note else None
 
 
-def _engine(session, instance, mask=None, routed=True):
-    key = (instance, mask, routed)
-    if key not in session.engines:
-        engine = _new_engine(session, instance, mask_invalid_slots=mask, routed=routed)
+def _engine(session, instance):
+    if instance not in session.engines:
+        engine = _new_engine(session, instance)
         engine.capture()
-        session.engines[key] = engine
-    return session.engines[key]
+        session.engines[instance] = engine
+    return session.engines[instance]
 
 
 def _new_engine(session, instance, capacity=1024, **template_args):
@@ -702,8 +637,8 @@ def _disagree_case(session, name):
 
     with _allocations() as allocated:
         try:
-            mask = True if session.rank == 1 else None
-            _new_engine(session, "routed", mask_invalid_slots=mask, routed=True)
+            wire = "bf16" if session.rank == 1 else "auto"
+            _new_engine(session, "pro", combine_wire=wire)
             outcome = "prepared"
         except eng.PlanDisagreement as exc:
             outcome = f"PlanDisagreement: {exc}"
@@ -729,15 +664,15 @@ def _lifetime_case(session, name, tokens):
     from aiter.moev2 import engine as eng
 
     try:
-        engine = _engine(session, "routed")
+        engine = _engine(session, "pro")
     except Exception as exc:  # noqa: BLE001
         return f"{name}: engine: {type(exc).__name__}: {exc}"
-    first = _inputs(session, "routed", tokens, seed=SEED)
-    second = _inputs(session, "routed", tokens, seed=SEED + 1)
+    first = _inputs(session, "pro", tokens, seed=SEED)
+    second = _inputs(session, "pro", tokens, seed=SEED + 1)
     w1, w1_scale, w2, w2_scale = session.layers["a"]
     weights = eng.MoeWeights(w1, w2, w1_scale, w2_scale)
     step = eng.StepInfo(max_tokens_across_ranks=tokens)
-    model_dim = _net(session.t, "routed")["model_dim"]
+    model_dim = _net(session.t, "pro")["model_dim"]
 
     def forward(route, out=None):
         x, w, ids = route
@@ -782,13 +717,11 @@ def _engine_case(session, name, instance, counts, opts):
 
     shared = instance == "shared"
     epr = _net(session.t, instance)["experts"] // WORLD
-    mask = True if opts.get("mask") else None
-    staged = bool(opts.get("staged"))
     try:
-        engine = _engine(session, instance, mask, routed=not staged)
+        engine = _engine(session, instance)
     except Exception as exc:  # noqa: BLE001
         return f"{name}: engine: {type(exc).__name__}: {exc}"
-    ref_instance = session.instances["compact" if staged else instance]
+    ref_instance = session.instances[instance]
     plans = dict(
         line.split(": ", 1) for line in engine.explain().replace(" (captured)", "").splitlines()
     )  # fmt: skip
@@ -832,7 +765,6 @@ def _engine_case(session, name, instance, counts, opts):
                 layer_weights,
                 route,
                 (session.rank, epr) if shared else None,
-                mask,
                 max_tokens,
                 side.get("shared_in"),
             )
@@ -859,7 +791,7 @@ def _engine_case(session, name, instance, counts, opts):
     return f"note: {'; '.join(notes)}" if notes else None
 
 
-def _legacy_forward(mega, layer_weights, route, shared, mask, max_tokens, shared_in):
+def _legacy_forward(mega, layer_weights, route, shared, max_tokens, shared_in):
     """The instance as its callers drive it: the shared route (`shared`: rank and routed
     experts per rank, or None), the layer's weights bound, then the forward."""
     x, w, d = route
@@ -870,7 +802,6 @@ def _legacy_forward(mega, layer_weights, route, shared, mask, max_tokens, shared
         x.contiguous(),
         w,
         d,
-        mask_invalid_slots=mask,
         max_tokens=max_tokens,
         shared_in=shared_in,
     )

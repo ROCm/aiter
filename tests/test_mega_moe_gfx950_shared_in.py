@@ -28,7 +28,6 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
-    ROUTE_STAGED,
     nearest_token_bucket,
     select_fused_config,
 )
@@ -118,6 +117,7 @@ def test_input_contract():
     [
         (1, 1, 1),
         (2, 1, 2),
+        (4, 1, 4),
         (3, 1, 0),
         (0, 1, 0),
         (1, 2, 0),
@@ -150,6 +150,10 @@ def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, down, expecte
         ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_nt", 1),
         ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd0", 1),
         ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_sk2", 0),  # not a 4-wave name
+        # The K-wave decode kernel: its K-waves' slices, summed in wave order.
+        ("flydsl_mxfp8_kw_48x96_kw4_d3_F8_F8_B16", 4),
+        ("flydsl_mxfp8_kw_96x96_kw2_d2_F8_F8_B16", 2),
+        ("flydsl_mxfp8_kw_48x96_kw4_d3_F8_F8_F32", 0),  # not a K-wave name
         (
             "flydsl_newfamily_t16x32x128_sk1",
             0,
@@ -188,18 +192,23 @@ def _v41_tuned_rows():
 
 
 def test_v41_tuned_rows_are_ones_the_tiles_reproduce():
-    """The small-input route computes the shared expert in its tiles for up to 512 rows a rank: every V4.1-Flash
-    tuned row there names a kernel family op_tests/test_mega_moe_v41_shared.py checks (gate_up unsplit or split-K
-    2, down unsplit). A re-tuned row outside them only turns those calls dense; this test flags it for that check.
+    """The small-input route computes the shared expert in its tiles for up to 512 rows a rank. A V4.1-Flash tuned
+    row there names a kernel family op_tests/test_mega_moe_v41_shared.py checks (gate_up unsplit or split-K in
+    SHARED_KSPLITS, down unsplit), or one the tiles do not reproduce (split 0), whose calls run dense. Each shape
+    keeps at least one row the tiles reproduce, so that check still compares the tiles against a dense kernel.
     """
     rows = _v41_tuned_rows()
-    shapes = {(2 * INTER_DIM, MODEL_DIM): (1, 2), (MODEL_DIM, INTER_DIM): (1,)}
+    shapes = {
+        (2 * INTER_DIM, MODEL_DIM): v41.SHARED_KSPLITS,
+        (MODEL_DIM, INTER_DIM): (1,),
+    }
     seen = {shape: 0 for shape in shapes}
     for row in rows:
         shape = (int(row["N"]), int(row["K"]))
         if shape in shapes and int(row["M"]) <= 512:
-            seen[shape] += 1
-            assert v41.kernel_name_ksplit(row["kernelName"]) in shapes[shape], row
+            ksplit = v41.kernel_name_ksplit(row["kernelName"])
+            assert ksplit == 0 or ksplit in shapes[shape], row
+            seen[shape] += ksplit != 0
     assert all(seen.values()), seen
 
 
@@ -232,7 +241,9 @@ def test_preloaded_variants_cover_the_calls():
                     (2, v41.v41_shared_tile(rows)),
                 } <= set(variants)
         seen |= set(variants)
-    assert seen == {(s, t) for s in (1, 2) for t in ((32, 64, 128), (64, 128, 256))}
+    assert seen == {
+        (s, t) for s in v41.SHARED_KSPLITS for t in ((32, 64, 128), (64, 128, 256))
+    }
 
 
 def _small_stub(layout_ok=True, mtpr=512, world=8, epr=48):
@@ -420,6 +431,9 @@ def _v2_stub(small_ready=1, large_ready=True):
         return torch.ones((4, 2), dtype=torch.bfloat16)
 
     stub._forward_route = forward_route
+    stub._small_m_runtime = lambda capacity: stub._small_m_runtimes[
+        stub._bundle_plan.small_m_mtprs.index(capacity)
+    ]
     return stub
 
 
@@ -434,7 +448,6 @@ def _v2_stub(small_ready=1, large_ready=True):
         ((ROUTE_LARGE_M, 16384), 1, True, True, "0", "dense"),
         ((ROUTE_LARGE_M, 16384), 1, False, True, None, "dense"),
         ((ROUTE_LARGE_M, 16384), 1, True, False, None, "dense"),
-        ((ROUTE_STAGED, 16384), 1, True, True, None, "dense"),
     ],
 )
 def test_forward_shared_dispatch(
@@ -460,7 +473,6 @@ def test_forward_shared_dispatch(
         shared,
         stream=None,
         slice_output=slice_output,
-        mask_invalid_slots=None,
         max_tokens=3,
     )
     if path == "small":
@@ -487,14 +499,13 @@ def test_forward_shared_without_rows(monkeypatch):
     shared = _shared(1, dense=lambda: pytest.fail("no rows: no dense launch"))
     out = mega_moe_v2.MegaMoEV2._forward_shared(
         stub,
-        (ROUTE_STAGED, 512),
+        (ROUTE_SMALL_M, 512),
         torch.zeros((0, 2), dtype=torch.bfloat16),
         None,
         None,
         shared,
         stream=None,
         slice_output=True,
-        mask_invalid_slots=None,
         max_tokens=0,
     )
     assert (

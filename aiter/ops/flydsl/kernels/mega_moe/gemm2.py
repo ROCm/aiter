@@ -1086,45 +1086,6 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
     return [[acc[mi * NACC + ni] for ni in range(NACC)] for mi in range(M_REP)]
 
 
-def _spart_output_tile_index(block_1d_id, M0, N0, group_num, m01):
-    """Map a 1D block ID to a spatially local output tile."""
-    gn = fx.Int32(group_num)
-    n0 = fx.Int32(N0)
-    m01c = fx.Int32(m01)
-
-    # group_size = ceil(M0*N0 / GroupNum); big_group_num = GroupNum - (group_size*GroupNum - M0*N0)
-    mn = M0 * n0
-    group_size = (mn + gn - fx.Int32(1)) // gn
-    big_group_num = gn - (group_size * gn - mn)
-
-    group_id_y = block_1d_id // gn
-    group_id_x = block_1d_id - group_id_y * gn
-
-    # remap = group_id_x < big_group_num ? gx*gs + gy : gx*gs + big - gx + gy
-    remap_a = group_id_x * group_size + group_id_y
-    remap_b = group_id_x * group_size + big_group_num - group_id_x + group_id_y
-    remap = (group_id_x < big_group_num).select(remap_a, remap_b)
-
-    idx_M0 = remap // n0
-    idx_N0 = remap - idx_M0 * n0
-
-    # M0_tmp = M0 / M01 ; M0_mod_M01 = M0 - M0_tmp*M01 ; M01_adapt = (idx_M0 < M0 - M0_mod) ? M01 : M0_mod
-    M0_tmp = M0 // m01c
-    M0_mod = M0 - M0_tmp * m01c
-    M01_adapt = (idx_M0 < (M0 - M0_mod)).select(m01c, M0_mod)
-
-    idx_M00 = idx_M0 // m01c
-    idx_M01 = idx_M0 - idx_M00 * m01c
-    idx_local = idx_N0 + idx_M01 * n0
-
-    N_out = idx_local // M01_adapt
-    loc_mod = idx_local - N_out * M01_adapt
-
-    m_block_idx = loc_mod + idx_M00 * m01c
-    n_block_idx = N_out
-    return m_block_idx, n_block_idx
-
-
 def _resolve_g2_knobs(g2_bhoist, g2_ascale_pf, g2_spart, g2_bf16_lds, use_reduce):
     """Resolve explicit GEMM2 knobs against deterministic defaults."""
     g2_bhoist = True if g2_bhoist is None else bool(g2_bhoist)

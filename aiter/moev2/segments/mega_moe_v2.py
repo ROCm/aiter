@@ -6,18 +6,17 @@ combine in one segment.
 The kernels stay in `aiter.ops.flydsl.kernels.mega_moe`: one `MegaMoEV2` instance (its
 MORI symmetric-heap buffers, bundle plan and routes) per structure, owned by the
 segment, which adopts it or creates it at `prepare`. A call takes one of the instance's
-routes (`MegaMoEBundlePlan.route_for` of the call's `max_tokens`, the rows on its
-largest rank): the staged route (fixed-slot or compact dispatch, then stage 1 and
-stage 2), a small-input runtime, or the large-input runtime. Structure: `dispatch`
-(the staged route's), `capacity` (`max_tok_per_rank`, which sizes the heap),
-`p2p_quant` (the staged GEMM2's payload to the peers; fp8 is lossy), `small_m` (the
-small-input capacities built) and `large_m` (whether the large-input route is built);
-the template adds `route`, the bucket's route. The staged route's bundle entry (its
-stage 1 and stage 2 tiles) is picked per call from this rank's own tokens
+fused routes (`MegaMoEBundlePlan.route_for` of the call's `max_tokens`, the rows on its
+largest rank): a small-input runtime or the large-input runtime. Structure: `capacity`
+(`max_tok_per_rank`, which sizes the heap), `small_m` (the small-input capacities
+built), `large_m` (whether the large-input route is built) and `combine_wire` (`auto`:
+the tuned configs' combine rows, FP8 on most large-input configs, which is lossy;
+`bf16`: BF16 rows on every route); the template adds `route`, the bucket's route. The
+small-input route's config is picked per call from this rank's own tokens
 (`rank_local_params`): the wire does not depend on it.
 
-The methods are `MegaMoEV2.forward` and `forward_prequant` step for step, called in
-their order by path `mega_moe_v2` (`migration.mega_moe_v2.forward`).
+The methods are `MegaMoEV2.forward` step for step, called in its order by path
+`mega_moe_v2` (`migration.mega_moe_v2.forward`).
 """
 
 from contextlib import contextmanager
@@ -48,10 +47,6 @@ def _config():
     return mega_moe_config
 
 
-def _num_cu(device) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
-
-
 @dataclass(frozen=True)
 class MegaV2Spec:
     """A `MegaMoEV2` instance: its constructor arguments besides the rank and the
@@ -64,30 +59,17 @@ class MegaV2Spec:
     topk: int
     quant: str
     max_tok_per_rank: int
-    mega_scheme: str = "fixedslot"
-    stage2_p2p_quant: str = "auto"
     swiglu_limit: float = 0.0
-    fanout_masks: tuple = ()
     act: str = "silu"
     situ_beta: float = 1.0
     situ_linear_beta: float = 1.0
     small_m_mtprs: tuple | None = None
-    routed: bool = False
+    combine_wire: str = "auto"
 
-    def bundle_plan(self, arch: str, num_cu: int):
-        """The instance's bundle plan, as its constructor builds it on `arch` with
-        `num_cu` CUs."""
-        cfg = _config()
-        epr = self.experts // self.world_size
-        small = cfg.instance_small_m_mtprs(
-            self.small_m_mtprs,
-            self.routed,
-            self.world_size,
-            epr,
-            self.model_dim,
-            self.inter_dim,
-        )
-        fused = cfg.fused_layout_supported(
+    def bundle_plan(self, arch: str):
+        """The instance's bundle plan, as its constructor builds it on `arch`."""
+        return _config().instance_bundle_plan(
+            self.max_tok_per_rank,
             arch=arch,
             world_size=self.world_size,
             model_dim=self.model_dim,
@@ -97,24 +79,7 @@ class MegaV2Spec:
             quant=self.quant,
             swiglu_limit=float(self.swiglu_limit),
             act=self.act,
-            fanout_masks=tuple(int(m) for m in self.fanout_masks),
-        )
-        return cfg.build_mega_moe_bundle_plan(
-            self.max_tok_per_rank,
-            a_dtype="fp4" if self.quant == "a4w4" else "fp8",
-            p2p_quant=self.stage2_p2p_quant,
-            experts_per_rank=epr,
-            model_dim=self.model_dim,
-            inter_dim=self.inter_dim,
-            world_size=self.world_size,
-            small_m_mtprs=(
-                tuple(small) if fused and cfg.small_m_cu_supported(num_cu) else ()
-            ),
-            large_m=fused
-            and self.routed
-            and self.max_tok_per_rank in cfg.LARGE_M_MTPRS
-            and (self.world_size, epr, self.model_dim, self.inter_dim)
-            not in cfg.SMALL_M_ONLY_LAYOUTS,
+            small_m_mtprs=self.small_m_mtprs,
         )
 
 
@@ -134,15 +99,12 @@ def _build(spec: MegaV2Spec, rank: int, w1, w1_scale, w2, w2_scale, device=None)
         w2=w2,
         w2_scale=w2_scale,
         max_tok_per_rank=spec.max_tok_per_rank,
-        mega_scheme=spec.mega_scheme,
-        stage2_p2p_quant=spec.stage2_p2p_quant,
         swiglu_limit=spec.swiglu_limit,
-        fanout_masks=spec.fanout_masks,
         act=spec.act,
         situ_beta=spec.situ_beta,
         situ_linear_beta=spec.situ_linear_beta,
         small_m_mtprs=spec.small_m_mtprs,
-        routed=spec.routed,
+        combine_wire=spec.combine_wire,
         device=device,
     )
 
@@ -254,14 +216,12 @@ def instance_need(spec: MegaV2Spec, weights, device) -> MemoryNeed:
     return MemoryNeed(device=held_bytes, symmetric=sum(symmetric.values()))
 
 
-def structure(plan) -> Params:
-    p2p = sorted({entry.config.p2p_quant for entry in plan.entries})
+def structure(plan, combine_wire: str) -> Params:
     return Params(
-        dispatch="fixed_slot" if plan.fixed_slot_dispatch else "compact",
         capacity=plan.mtpr,
-        p2p_quant=",".join(p2p),
         small_m=",".join(str(m) for m in plan.small_m_mtprs),
         large_m=bool(plan.large_m),
+        combine_wire=combine_wire,
     )
 
 
@@ -288,14 +248,12 @@ class MegaMoEV2Segment(Segment):
             parallel=True,
         ),
     )
-    structure_params = frozenset(
-        {"dispatch", "capacity", "p2p_quant", "small_m", "large_m"}
-    )
+    structure_params = frozenset({"capacity", "small_m", "large_m", "combine_wire"})
     rank_local_params = True
     stateful = True
     output_lifetime = "until_next_forward"
-    lossy_values = FrozenMap({"p2p_quant": frozenset({"fp8_blockwise_1x32"})})
-    default_lossy = FrozenMap({"p2p_quant": frozenset({"fp8_blockwise_1x32"})})
+    lossy_values = FrozenMap({"combine_wire": frozenset({"auto"})})
+    default_lossy = FrozenMap({"combine_wire": frozenset({"auto"})})
 
     def __init__(self, mega=None, spec: MegaV2Spec | None = None, weights=None):
         self.mega = mega
@@ -373,7 +331,7 @@ class MegaMoEV2Segment(Segment):
         device = _device_index(ctx)
         w = self.weights
         mega = _build(spec, ctx.rank, w.w1, w.w1_scale, w.w2, w.w2_scale, device)
-        built = structure(mega._bundle_plan)
+        built = structure(mega._bundle_plan, mega.combine_wire)
         if self.expected is not None and built != self.expected:
             raise RuntimeError(
                 f"{self.name}: the instance built {built}, the plans were resolved "
@@ -394,9 +352,8 @@ class MegaMoEV2Segment(Segment):
         self.release()
 
     def preload(self) -> bool:
-        """Load the instance's kernels (`preload_aot_bundles`: stage 1 and stage 2, and
-        the small- and large-input runtimes', no GPU dispatch) once; False if already
-        loaded."""
+        """Load the instance's kernels (`preload_aot_bundles`: the small- and large-input
+        runtimes', no GPU dispatch) once; False if already loaded."""
         if self._preloaded:
             return False
         self.mega.preload_aot_bundles()
@@ -410,16 +367,11 @@ class MegaMoEV2Segment(Segment):
             weights.w1, weights.w1_scale, weights.w2, weights.w2_scale
         )
 
-    # `MegaMoEV2.forward` and `forward_prequant`, in their order.
+    # `MegaMoEV2.forward`, in its order.
 
-    def route(self, run_tokens: int, max_tokens, small_m: bool = True) -> tuple:
-        """`(route, capacity)` of the call (`_route`; None: the staged route)."""
-        return self.mega._route(run_tokens, max_tokens, small_m=small_m)
-
-    def check_prequant(self, run_tokens: int) -> None:
-        mtpr = self.mega.mtpr
-        if run_tokens > mtpr:
-            raise ValueError(f"run_tokens={run_tokens} > max_tok_per_rank={mtpr}")
+    def route(self, run_tokens: int, max_tokens) -> tuple:
+        """`(route, capacity)` of the call (`_route`)."""
+        return self.mega._route(run_tokens, max_tokens)
 
     def small_m(self, capacity: int):
         """The small-input runtime of `capacity`."""
@@ -428,70 +380,3 @@ class MegaMoEV2Segment(Segment):
 
     def large_m(self):
         return self.mega._large_m
-
-    def check(self, x, wts, topk_ids) -> int:
-        """The staged route's input checks; this rank's row count."""
-        mega = self.mega
-        return _mega().check_forward_inputs(
-            x,
-            wts,
-            topk_ids,
-            max_rows=mega.mtpr,
-            model_dim=mega.model_dim,
-            topk=mega.topk,
-            device=mega.dev,
-        )
-
-    def fixed_slot(self) -> bool:
-        return self.mega._s1_fixed_slot
-
-    def quantize(self, x, run_tokens: int) -> tuple:
-        """Fixed-slot: the MX 1x32 quant of the tokens into the instance's buffers,
-        `(x_q, scales)`."""
-        mega = self.mega
-        x_q = mega._s1_quant_x[:run_tokens]
-        scales = mega._s1_quant_scale[:run_tokens]
-        if run_tokens:
-            _mega().per_1x32_mx_quant(
-                x,
-                quant_mode=mega._a_dtype,
-                out=(x_q.view(torch.uint8) if mega._a_dtype == "fp4" else x_q, scales),
-            )
-        return x_q, scales
-
-    def select(self, run_tokens: int):
-        """The bundle entry's config for this rank's tokens (the instance's
-        `_select_config`, which also makes it the active entry)."""
-        return self.mega._select_config(run_tokens)
-
-    def prepare_compact(self, x, topk_ids, run_tokens, config, stream) -> tuple:
-        """Compact: the count exchange (collective) with the quant fused in, on
-        `stream` (a torch stream); the quantized tokens and scales it wrote."""
-        mega = self.mega
-        mega._run_compact_prepare(
-            topk_ids,
-            run_tokens,
-            config.stage1,
-            _mega().fx.Stream(stream.cuda_stream),
-            quant_input=x,
-        )
-        return mega._s1_quant_x[:run_tokens], mega._s1_quant_scale[:run_tokens]
-
-    def stage1(self, x, scales, wts, topk_ids, stream, config, prepared) -> None:
-        """Dispatch and GEMM1 (with the count exchange unless `prepared`)."""
-        self.mega._run_fused_stage1(
-            x,
-            wts,
-            scales,
-            topk_ids,
-            stream=stream,
-            config=config.stage1,
-            prepared=prepared,
-        )
-
-    def stage2(self, run_tokens, stream, slice_output, config, combine_ids):
-        """GEMM2 into the peers' combine buffers, then the combine (collective); a view
-        of the instance's output buffer."""
-        return self.mega._run_stage2(
-            run_tokens, stream, slice_output, config, combine_ids
-        )

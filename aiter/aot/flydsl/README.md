@@ -90,20 +90,16 @@ need no AOT change.
 `mega_moe.py` does not restate MegaMoE's kernel selection either. For each rank
 of each deployment profile it builds the runtime's own `MegaMoEV2` inside
 `dry_run`, with FakeTensor expert weights, and calls `preload_aot_bundles()`:
-the method serving uses to load every Stage1/prepare, Stage2 and combine
-variant of the profile's bundle plan.
+the method serving uses to load every kernel of the profile's fused routes.
 
 - mori shmem, through which `MegaMoEV2` allocates its symmetric buffers and
   exchanges peer pointers, hands out FakeTensors and fake addresses, so no GPU,
   process group or mori install is needed.
 - The device reports itself as an MI355X, because the combine launch geometry
   is tuned per GPU model.
-- The input quant kernel is replayed too (through `quantize()`):
-  `preload_aot_bundles()` leaves it out, but fixed-slot `forward`, `quantize()`
-  and the per-stage benchmarks launch it.
-- The instance builds every route of its plan. Where the layout supports the
-  fused routes (`FUSED_LAYOUTS`: DeepSeek-V4-Pro EP8 and DeepSeek-V4.1-Flash
-  EP8 / EP4 / EP2), `preload_aot_bundles()` also loads the small-input kernel
+- The instance builds every route of its plan. For a layout within the fused
+  kernels' limits (`fused_limit_violation`; a tuned layout runs its tune, any
+  other the default config), `preload_aot_bundles()` loads the small-input kernel
   (a8w4 or a4w4) of every token bucket of each reachable small-input capacity
   (256 and 512), and, for an instance at an MTPR in `LARGE_M_MTPRS`
   (1024..32768, every layout), the large-input persistent kernel (a8w4 or

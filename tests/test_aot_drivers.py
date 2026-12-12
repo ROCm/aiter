@@ -165,8 +165,9 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         # V4.1-Flash EP4 / EP2 / EP8 (4 MTPRs x 2 quants each), their DSpark
         # draft layers (3 MTPRs x 2 quants each), Kimi-K2.6 (3 MTPRs, a8w4) and
         # V4.1-Flash EP4 R=64 / EP2 R=32 (3 prefill MTPRs x 2 quants each) and
-        # M3.1 EP4 (2 x 2); one job serves every rank.
-        self.assertEqual(len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 4)
+        # M3.1 EP4 (2 x 2) and DeepSeek-R1 / V3 (3 MTPRs x 2 quants); one job
+        # serves every rank.
+        self.assertEqual(len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 4 + 3 * 2)
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep4),
             sorted(
@@ -201,7 +202,7 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
             },
             {8192, 16384, 32768},
         )
-        # A4W4 ships the staged, small-input and large-input routes: one job an MTPR, as A8W4.
+        # A4W4 ships the small-input and large-input routes: one job an MTPR, as A8W4.
         self.assertEqual(
             len(
                 [
@@ -280,6 +281,49 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
                 )
             )
 
+    def test_r1_v3_profile(self):
+        from aiter.aot.flydsl import mega_moe
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+            fused_layout_supported,
+        )
+
+        # EP8 DeepSeek-R1 (a4w4) / V3 (a8w4): 32 experts a rank, top-8, d7168 / i2048, SiLU without a clamp.
+        r1 = [
+            job
+            for job in mega_moe.production_jobs()
+            if job["model_dim"] == 7168 and job["experts_per_rank"] == 32
+        ]
+        self.assertEqual(
+            sorted((job["quant"], job["mtpr"]) for job in r1),
+            sorted((q, m) for q in ("a8w4", "a4w4") for m in (8192, 16384, 32768)),
+        )
+        for job in r1:
+            self.assertEqual(
+                (
+                    job["world_size"],
+                    job["topk"],
+                    job["inter_dim"],
+                    job["act"],
+                    job["swiglu_limit"],
+                    job["combine_wire"],
+                ),
+                (8, 8, 2048, "silu", 0.0, "auto"),
+            )
+            # The replay builds the fused small- and large-input routes, so their kernels are preloaded.
+            self.assertTrue(
+                fused_layout_supported(
+                    arch="gfx950",
+                    world_size=8,
+                    model_dim=7168,
+                    inter_dim=2048,
+                    experts=256,
+                    topk=8,
+                    quant=job["quant"],
+                    swiglu_limit=job["swiglu_limit"],
+                    act=job["act"],
+                )
+            )
+
     def test_v41_flash_ep2_profile(self):
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import LARGE_M_MTPRS
@@ -335,12 +379,11 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         )
 
     def test_v41_flash_draft_profiles(self):
-        """The DSpark draft MoE (128 experts, topk 3) on each V4.1-Flash EP width, at the prefill MTPRs; the EP8
-        one is a small-input-only layout (no large-input kernel), the others take the staged route.
+        """The DSpark draft MoE (128 experts, topk 3) on each V4.1-Flash EP width, at the prefill MTPRs, each with a
+        large-input kernel there (BF16 rows).
         """
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
-            SMALL_M_ONLY_LAYOUTS,
             V41_FLASH_DRAFT_LAYOUTS,
         )
 
@@ -366,11 +409,6 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
             )
             self.assertIn(layout, V41_FLASH_DRAFT_LAYOUTS)
             self.assertEqual(job["swiglu_limit"], mega_moe.SWIGLU_LIMIT)
-        self.assertEqual(
-            {(job["world_size"], job["experts_per_rank"], 5120, 2304) for job in draft}
-            & SMALL_M_ONLY_LAYOUTS,
-            {(8, 16, 5120, 2304)},
-        )
 
     def test_v41_flash_ep8_profile(self):
         from aiter.aot.flydsl import mega_moe
