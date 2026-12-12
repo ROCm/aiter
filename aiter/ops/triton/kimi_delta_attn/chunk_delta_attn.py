@@ -156,21 +156,22 @@ def chunk_kimi_delta_attn(
             inputs, consistent with the FlashAttention API. Default: `None`.
         out (torch.Tensor, optional):
             Caller-owned output buffer, same shape as `v`, and contiguous.
-            Written in place rather than allocated and copied. Required with
-            `state_cache`. FlashKDA-only; the default pipeline rejects this
-            argument rather than ignoring it.
+            Written in place by FlashKDA; off FlashKDA the output is copied
+            into it. Required with `state_cache`.
         state_cache (torch.Tensor, optional):
-            Paged fp32 V-first cache `[slots, H, V, K]`. Replaces
+            Paged fp32 V-first cache `[slots, HV, V, K]`. Replaces
             `initial_state`: sequence `n` is row `state_indices[n]`. Each
-            slot's `[H, V, K]` plane must be dense; `stride(0)` may be padded.
-            FlashKDA-only; the default pipeline rejects this argument rather
-            than ignoring it.
+            slot's `[HV, V, K]` plane must be dense; `stride(0)` may be padded.
+            FlashKDA walks it in place; off FlashKDA the initial states are
+            gathered from it and the final states written back.
         state_indices (torch.Tensor, optional):
             Int32 `[N]` cache row per sequence, each in `[0, slots)`. Required
-            with `state_cache`. Trusted as given, not range-checked.
+            with `state_cache`. Not range-checked (that would need a host sync):
+            on either route a pad (`-1`) or out-of-range row may overwrite
+            another slot or memory outside `state_cache`.
         has_initial_state (torch.Tensor, optional):
-            Bool `[N]`. False starts that sequence from zero. Required with
-            `state_cache`.
+            Bool or integer `[N]`: nonzero reads the slot, zero starts that
+            sequence from zero. Required with `state_cache`.
         out_gate (torch.Tensor, optional):
             `[B, T, HV, V]` gate of the fused output norm
             `o = rmsnorm(o) * norm_weight * sigmoid(out_gate)` (RMS over V,
@@ -188,7 +189,8 @@ def chunk_kimi_delta_attn(
             Integer `[N]`. Snapshot each sequence's state after this many of its
             tokens. `0` skips the sequence. An offset that is not a multiple of
             32 or not less than the sequence length writes nothing. Needs
-            `cu_seqlens` or `B` sequences, and the gfx950 Gluon FlashKDA path.
+            `cu_seqlens` or `B` sequences, and the gfx950 or gfx1250 Gluon
+            FlashKDA path.
         checkpoint_state_indices (torch.Tensor, optional):
             Integer `[N]` destination row per sequence; a negative row skips the
             sequence. Default: row `n` for sequence `n`.
