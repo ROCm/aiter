@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import math
 import os
 import random
 import sys
@@ -1045,6 +1046,104 @@ def test_triton_unified_attn_qq_bias_padded_query_rows(
     torch.testing.assert_close(
         output.to(torch.float32), ref_output.to(torch.float32), atol=1.5e-2, rtol=1e-2
     )
+
+
+@pytest.mark.parametrize("query_len, num_heads", [(1, (8, 1)), (2048, (64, 8))])
+@pytest.mark.parametrize("octaves", [11, 12])
+@torch.inference_mode()
+def test_gluon_unified_attn_fp8_far_keys(
+    query_len: int, num_heads: tuple[int, int], octaves: int
+) -> None:
+    """FP8 Q and KV where every 256th key is at the row max and the others are
+    `octaves` below it: each far P is under e4m3's smallest subnormal unless P
+    has headroom, but together the far keys hold 6-11% of the softmax mass.
+    Covers the split-KV (decode) grid, where the splits that hold a key at the
+    max flush, and the 2D (prefill) grid. On the split-KV grid it also checks the
+    `skip_reduce` partials: a shift common to all splits cancels in the output,
+    but not in the merged log-sum-exp M + log2(L)."""
+    if DEVICE_ARCH != "gfx950" or not _is_gluon_available():
+        pytest.skip("gfx950 Gluon FP8 kernel only")
+    kv_len, block_size, head_size, stride = 8192, 64, 64, 256
+    num_blocks = kv_len // block_size
+    # q = e_0; keys at the max are e_0 (V = e_0), the others 0 (V = e_1), so the
+    # scores are softmax_scale and 0
+    key = torch.zeros(kv_len, num_heads[1], head_size, device="cuda")
+    value = torch.zeros_like(key)
+    value[..., 1] = 1.0
+    key[::stride, :, 0] = 1.0
+    value[::stride, :, 0] = 1.0
+    value[::stride, :, 1] = 0.0
+    block_tables = torch.randperm(num_blocks, dtype=torch.int32, device="cuda")
+
+    def paged(x):
+        cache = torch.empty_like(x, dtype=e4m3_dtype).view(
+            num_blocks, block_size, -1, head_size
+        )
+        cache[block_tables] = x.view_as(cache).to(e4m3_dtype)
+        return cache
+
+    key_cache, value_cache = paged(key), paged(value)
+    query = torch.zeros(query_len, num_heads[0], head_size, device="cuda")
+    query[..., 0] = 1.0
+    query = query.to(e4m3_dtype)
+    scale = octaves * math.log(2.0)
+    one = torch.ones(1, dtype=torch.float32, device="cuda")
+    output = torch.empty(
+        query_len, num_heads[0], head_size, dtype=torch.bfloat16, device="cuda"
+    )
+
+    def run(skip_reduce: bool):
+        return unified_attention(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=output,
+            cu_seqlens_q=torch.tensor([0, query_len], dtype=torch.int32, device="cuda"),
+            seqused_k=torch.tensor([kv_len], dtype=torch.int32, device="cuda"),
+            max_seqlen_q=query_len,
+            max_seqlen_k=kv_len,
+            softmax_scale=scale,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=block_tables[None],
+            softcap=0,
+            q_descale=one,
+            k_descale=one,
+            v_descale=one,
+            skip_reduce=skip_reduce,
+            backend="gluon",
+        )
+
+    run(skip_reduce=False)
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=[query_len],
+        kv_lens=[kv_len],
+        block_tables=block_tables[None],
+        scale=scale,
+        out_dtype=torch.float32,
+    )
+    assert ref_output[..., 1].min() > 0.05
+    torch.testing.assert_close(
+        output.to(torch.float32), ref_output, atol=5e-3, rtol=1e-2
+    )
+
+    if query_len == 1:
+        partials = run(skip_reduce=True)
+        assert isinstance(partials, tuple), "the decode case must split KV"
+        _, segm_max, segm_expsum = partials
+        assert segm_max.shape[-1] > 1
+        # merged M + log2(L) in base 2; the scores are `octaves` (stride keys)
+        # or 0 (the other keys) in log2 units
+        m = segm_max.amax(dim=-1, keepdim=True)
+        lse = m[..., 0] + torch.log2((segm_expsum * torch.exp2(segm_max - m)).sum(-1))
+        n_max = kv_len // stride
+        ref_lse = math.log2(n_max * 2.0**octaves + (kv_len - n_max))
+        torch.testing.assert_close(
+            lse, torch.full_like(lse, ref_lse), atol=1e-3, rtol=0
+        )
 
 
 @pytest.mark.parametrize("seq_lens", [[(448, 1344)], [(400, 1200)]])
