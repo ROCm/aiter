@@ -5568,6 +5568,19 @@ def fused_moe_2stages(
             # Main's fused prequant already writes the E8M0 scale layout consumed by
             # replacement GEMM1 on the default Opus auxiliary path.
             metadata = replace(metadata, prequant=True)
+    if metadata.run_1stage:
+        # A run_1stage metadata.stage1 is a complete single-call kernel (e.g.
+        # fused_moe_1stage), not stage 1 of a pipeline: it takes different
+        # arguments, may need the raw top-k routing instead of host-sorted ids
+        # (FLAT asm modes), and returns the final output. Only
+        # _fused_moe_impl knows how to sort for and dispatch it, so refuse
+        # here rather than crash on an argument mismatch or feed stage2 a
+        # finished result. Reachable when a direct caller's shape resolves to
+        # a 1-stage config, through _metadata_transform, or through _metadata.
+        raise NotImplementedError(
+            "fused_moe_2stages cannot run a 1-stage MoE kernel "
+            "(metadata.run_1stage=True); call fused_moe / _fused_moe_impl instead."
+        )
     # gfx942 a8w4 (fp8 A x mxfp4 W, `_g942` stage-1 names): stage 1 is
     # compile_gemm1_a8w4_gfx942 (moe_2stage_a16wmix), which also returns its own
     # sorted bf16 intermediate, consumed by the a16w4 stage 2 as is -- no out buffer,
@@ -5752,7 +5765,7 @@ def fused_moe_2stages(
     need_bias_support = _needs_swiglu_bias_support(dtype, quant_type)
     stage1_func = getattr(metadata.stage1, "func", metadata.stage1)
     stage2_func = getattr(metadata.stage2, "func", metadata.stage2)
-    if not metadata.run_1stage and need_bias_support:
+    if need_bias_support:
         if metadata.has_bias:
             extra_stage1_args["bias1"] = _normalize_bias_for_kernel(bias1)
             if stage1_func in (_flydsl_stage1_wrapper, cktile_moe_stage1):
