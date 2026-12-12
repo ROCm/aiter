@@ -226,6 +226,88 @@ def flydsl_fallback_tag(tag=""):
 
 
 _MOE_A8W4_BYPASS_QUANT = os.environ.get("AITER_MOE_A8W4_BYPASS_QUANT", "0") == "1"
+# A row-strided 16-bit activation (a column slice of a wider GEMM output) goes
+# to the MXFP4 per-1x32 quant as it is, instead of as a dense copy, when that
+# quant is its only reader. The quant takes the row stride: same kernel, same
+# bits. On by default; 0 always makes the dense copy.
+_MOE_ROW_STRIDED_QUANT_INPUT = (
+    os.environ.get("AITER_MOE_ROW_STRIDED_QUANT_INPUT", "1") == "1"
+)
+
+
+def _row_strided_quant_input(hidden_states, quant_type, q_dtype_a) -> bool:
+    """Whether a non-dense `hidden_states` may skip its copy: only an MXFP4
+    per-1x32 quant of 16-bit rows can read it. Each reader re-checks its own
+    branch and copies when it is not that quant. Rows up to the fused decode
+    sort+quant's bound keep the copy, so that gate sees what it always did."""
+    return (
+        _MOE_ROW_STRIDED_QUANT_INPUT
+        and quant_type == QuantType.per_1x32
+        and q_dtype_a == dtypes.fp4x2
+        and hidden_states.dtype in (dtypes.bf16, dtypes.fp16)
+        and hidden_states.shape[0] > _FUSED_DECODE_SORT_QUANT_MAX_M
+        and _is_row_major_2d(hidden_states)
+    )
+
+
+def _stage1_a1_from(
+    prequantized,
+    metadata,
+    bf16_x_stage1,
+    quant_type,
+    dtype,
+    w1_dtype,
+    q_dtype_a,
+    activation,
+    gate_mode,
+    is_shuffled,
+    hidden_dtype,
+    has_a1_scale,
+) -> str:
+    """How `fused_moe_2stages` makes stage 1's activation `a1`: the branch it
+    takes, picked here once for that branch chain and its row-strided input."""
+    if prequantized:
+        return "prequantized"
+    if not metadata.prequant:
+        return "unquantized"
+    if bf16_x_stage1:
+        return "bf16"
+    per_1x32 = quant_type == QuantType.per_1x32
+    x16 = dtype in (dtypes.bf16, dtypes.fp16)
+    if (
+        per_1x32
+        and x16
+        and w1_dtype == dtypes.fp4x2
+        and (
+            q_dtype_a in (dtypes.bf16, dtypes.fp16)
+            and (
+                activation
+                in (ActivationType.Swiglu, ActivationType.Situv2, ActivationType.Relu2)
+                or gate_mode == GateMode.INTERLEAVE
+            )
+            or (q_dtype_a == dtypes.fp4x2 and metadata.ksplit > 1 and is_shuffled)
+        )
+    ):
+        return "cast"
+    if (
+        per_1x32
+        and x16
+        and q_dtype_a == dtypes.fp8
+        and w1_dtype in (dtypes.fp4x2, dtypes.fp8)
+    ):
+        return "mxfp8_quant"
+    if per_1x32 and w1_dtype == dtypes.i4x2:
+        # a16wi4: bf16 activations, int4 weights; no activation quantization
+        return "cast"
+    if per_1x32:
+        if hidden_dtype == dtypes.fp4x2 and has_a1_scale:
+            return "mxfp4_sort_scale"
+        return "mxfp4_quant"
+    if hidden_dtype != q_dtype_a:
+        return "quant"
+    return "quantized"
+
+
 # Internal benchmark/test hook (not a public switch): set True to force the
 # generic sort+quant path so base-vs-head latency can be measured from one
 # build. Production leaves this False and selects the fused kernel purely from
@@ -1428,8 +1510,7 @@ def _fused_moe_impl(
     )
 
     def _lookup_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
-        return (resolve or get_2stage_cfgs)(
-            get_padded_M(config_M),
+        shape = (
             model_dim,
             inter_dim,
             E,
@@ -1441,6 +1522,10 @@ def _fused_moe_impl(
             isG1U1,
             activation,
             doweight_stage1,
+        )
+        return (resolve or get_2stage_cfgs)(
+            moev2_tuned.tuned_token(config_M, shape, _metadata_config_file),
+            *shape,
             hidden_pad,
             intermediate_pad,
             isShuffled,
@@ -1559,8 +1644,12 @@ def _fused_moe_impl(
             )
             metadata = _resolve_metadata(disable_inline_sort=True)
             use_inline_sort = False
+    # `strided_rows`: the copy is left to the readers that are not the quant.
+    strided_rows = False
     if not use_inline_sort and not hidden_states.is_contiguous():
-        hidden_states = hidden_states.contiguous()
+        strided_rows = _row_strided_quant_input(hidden_states, quant_type, q_dtype_a)
+        if not strided_rows:
+            hidden_states = hidden_states.contiguous()
 
     stage2_func = getattr(metadata.stage2, "func", metadata.stage2)
     if (
@@ -1627,7 +1716,9 @@ def _fused_moe_impl(
                 output,
             )
         request = FusedMoeRequest(
-            hidden_states=hidden_states,
+            hidden_states=(
+                hidden_states.contiguous() if strided_rows else hidden_states
+            ),
             w1=w1,
             w2=w2,
             topk_weight=topk_weight,
@@ -1946,6 +2037,14 @@ def _fused_moe_impl(
                 f"1-stage MoE cannot apply swiglu_limit={swiglu_limit!r}; "
                 "the selected kernel has no clamp."
             )
+        stage1_kw = getattr(metadata.stage1, "keywords", {})
+        if strided_rows and not (
+            # fused_moe_1stage's per-1x32 quant branch.
+            stage1_func is fused_moe_1stage
+            and stage1_kw.get("quant_type") == QuantType.per_1x32
+            and not stage1_kw.get("xbf16", False)
+        ):
+            hidden_states = hidden_states.contiguous()
         _stage1_call = functools.partial(
             metadata.stage1,
             hidden_states,
@@ -2025,6 +2124,7 @@ def _fused_moe_impl(
             routing_num_experts=global_E,
             prequantized_a1=prequantized_a1,
             prequantized_a1_scale=prequantized_a1_scale,
+            _row_strided_input=strided_rows,
         )
         return _return_output(ret, output)
 
@@ -3776,16 +3876,17 @@ def get_2stage_cfgs(
         )
         logger.info("\033[0m")
 
-    def _lookup_cfg(c2s):
-        """Return the row for `keys` and the token tier of that row."""
+    def _lookup_cfg(c2s, token=token):
+        """Return the row for `keys` at `token` and the token tier of that row."""
         if not c2s:
             return None, None
         primary, fallback = c2s
-        lookup_keys = keys[:7] + (str(activation),) + keys[8:]
+        lookup_keys = keys[:2] + (token,) + keys[3:7] + (str(activation),) + keys[8:]
+        keys_disabled_ = keys_disabled[:2] + (token,) + keys_disabled[3:]
         tier = token
         result = primary.get(lookup_keys, None)
         if result is None and config_file is None:
-            result = fallback.get(keys_disabled, None)
+            result = fallback.get(keys_disabled_, None)
         # Tier fallback: if current tier not found, try smaller tiers in descending order
         if result is None and config_file is None and token > _PADDED_M_TIERS[0]:
             tier_idx = _PADDED_M_TIERS.index(token) if token in _PADDED_M_TIERS else -1
@@ -3804,6 +3905,9 @@ def get_2stage_cfgs(
         return result, tier
 
     cfg, cfg_tier = _lookup_cfg(active_cfg_2stages)
+    # Tiers (`moev2_tuned.tuned_token`) are rows of the default table: the
+    # swiglu-limit and STAGE2_FP8 tables are keyed on the bucket.
+    bucket = get_padded_M(token)
     # The table the row comes from: the swiglu_limit table when it has one.
     cfg_tables = active_cfg_2stages
     limit_tag = (
@@ -3820,7 +3924,7 @@ def get_2stage_cfgs(
         if limit_cfgs is None:
             limit_cfgs = get_cfg_2stages(limit_tune_file, tag=limit_tag)
             cfg_2stages_by_limit_tag[(limit_tune_file, limit_tag)] = limit_cfgs
-        limit_cfg, limit_tier = _lookup_cfg(limit_cfgs)
+        limit_cfg, limit_tier = _lookup_cfg(limit_cfgs, bucket)
         if limit_cfg is not None:
             if not _limit_row_clamps_silu(limit_cfg, gfx, q_type, q_dtype_w):
                 raise ValueError(
@@ -3846,7 +3950,7 @@ def get_2stage_cfgs(
         if replaced_tables is None:
             replaced_tables = get_cfg_2stages(table_file, tag=tag)
             cfg_2stages_by_limit_tag[(table_file, tag)] = replaced_tables
-        row, tier = _lookup_cfg(replaced_tables)
+        row, tier = _lookup_cfg(replaced_tables, bucket if from_limit_table else token)
         if (
             row is None
             or tier != cfg_tier
@@ -3865,7 +3969,7 @@ def get_2stage_cfgs(
                 get_cfg_2stages(AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE)[0],
                 {},
             )
-        fp8_cfg, fp8_tier = _lookup_cfg(cfg_2stages_stage2_fp8)
+        fp8_cfg, fp8_tier = _lookup_cfg(cfg_2stages_stage2_fp8, bucket)
         # A row of a smaller token tier does not replace a row of this tier.
         if fp8_cfg is not None and (cfg is None or fp8_tier >= cfg_tier):
             logger.info(
@@ -5485,6 +5589,8 @@ def fused_moe_2stages(
     deterministic: bool = False,
     # Final config from a caller that already looked it up.
     _metadata: MOEMetadata | None = None,
+    # fused_moe_ left `hidden_states` row-strided (`_row_strided_quant_input`).
+    _row_strided_input: bool = False,
 ):
     quant_func = get_quant(quant_type)
     gate_mode = GateMode(gate_mode)
@@ -5517,8 +5623,7 @@ def fused_moe_2stages(
     if _metadata is not None:
         metadata = _metadata
     else:
-        metadata = get_2stage_cfgs(
-            get_padded_M(token_num),  # consider token_num > 1024 as prefill
+        shape = (
             model_dim,
             inter_dim,
             E,
@@ -5530,6 +5635,10 @@ def fused_moe_2stages(
             isG1U1,
             activation,
             doweight_stage1,
+        )
+        metadata = get_2stage_cfgs(
+            moev2_tuned.tuned_token(token_num, shape, _metadata_config_file),
+            *shape,
             hidden_pad,
             intermediate_pad,
             is_shuffled,
@@ -5579,6 +5688,24 @@ def fused_moe_2stages(
             metadata.stage1.keywords.get("kernelName", "")
         )
     _is_a8w4_g942 = _get_flydsl_moe_kernels().is_a8w4_gfx942_kernel(_s1_params)
+    a1_from = _stage1_a1_from(
+        prequantized_a1 is not None,
+        metadata,
+        _is_a8w4_g942 and _s1_params.get("x_layout") == "bf16",
+        quant_type,
+        dtype,
+        w1.dtype,
+        q_dtype_a,
+        activation,
+        gate_mode,
+        is_shuffled,
+        hidden_states.dtype,
+        a1_scale is not None,
+    )
+    # Only the MXFP4 quant + sort reads a row-strided activation as it is: both
+    # its kernels take the row stride.
+    if _row_strided_input and a1_from != "mxfp4_quant":
+        hidden_states = hidden_states.contiguous()
     _get_flydsl_moe_kernels().check_a8w4_gfx942_inputs(
         w1,
         w1_scale,
@@ -5589,7 +5716,7 @@ def fused_moe_2stages(
             "kernelName", getattr(metadata.stage1, "func", metadata.stage1)
         ),
     )
-    if prequantized_a1 is not None:
+    if a1_from == "prequantized":
         if quant_type != QuantType.per_1x32:
             raise ValueError(
                 "prequantized_a1 is only supported for QuantType.per_1x32, "
@@ -5601,35 +5728,17 @@ def fused_moe_2stages(
             )
         a1 = prequantized_a1
         a1_scale = prequantized_a1_scale
-    elif not metadata.prequant:
+    elif a1_from == "unquantized":
         a1 = hidden_states
         a1_scale = None
-    elif _is_a8w4_g942 and _s1_params.get("x_layout") == "bf16":
+    elif a1_from == "bf16":
         # `_qi` stage 1: quantises the bf16 x itself (inputs checked above)
         a1 = hidden_states.to(dtypes.bf16)
         a1_scale = None
-    elif (
-        quant_type == QuantType.per_1x32
-        and dtype in [dtypes.bf16, dtypes.fp16]
-        and w1.dtype == dtypes.fp4x2
-        and (
-            q_dtype_a in [dtypes.bf16, dtypes.fp16]
-            and (
-                activation
-                in (ActivationType.Swiglu, ActivationType.Situv2, ActivationType.Relu2)
-                or gate_mode == GateMode.INTERLEAVE
-            )
-            or (q_dtype_a in [dtypes.fp4x2] and metadata.ksplit > 1 and is_shuffled)
-        )
-    ):
+    elif a1_from == "cast":
         a1 = hidden_states.to(dtype)
         a1_scale = None
-    elif (
-        quant_type == QuantType.per_1x32
-        and dtype in [dtypes.bf16, dtypes.fp16]
-        and q_dtype_a == dtypes.fp8
-        and w1.dtype in (dtypes.fp4x2, dtypes.fp8)
-    ):
+    elif a1_from == "mxfp8_quant":
         # mxfp8 activations + mxfp4 weights (a8w4) OR mxfp8 weights (a8w8).
         if _MOE_A8W4_BYPASS_QUANT:
             # Debug bypass: skip real quant, feed unit scales.
@@ -5666,38 +5775,33 @@ def fused_moe_2stages(
                 num_experts_upper_bound=routing_num_experts,
             )
 
-    elif quant_type == QuantType.per_1x32 and w1.dtype == dtypes.i4x2:
-        # a16wi4: bf16 activations, int4 weights; no activation quantization needed
-        a1 = hidden_states.to(dtype)
-        a1_scale = None
-    elif quant_type == QuantType.per_1x32:
-        if hidden_states.dtype == dtypes.fp4x2 and a1_scale is not None:
-            # Input is already quantized to fp4x2 (e.g., from FP4 dispatch),
-            # skip re-quantization, only sort the scale
-            a1 = hidden_states
-            a1_scale = mxfp4_moe_sort_fwd(
-                a1_scale,
-                sorted_ids=sorted_ids,
-                num_valid_ids=num_valid_ids,
-                token_num=token_num,
-                cols=model_dim,
-            )
-        else:
-            a1, a1_scale = fused_dynamic_mxfp4_quant_moe_sort(
-                hidden_states,
-                sorted_ids=sorted_ids,
-                num_valid_ids=num_valid_ids,
-                token_num=token_num,
-                topk=topk,
-                block_size=block_size_M,
-                num_rows=num_local_tokens,
-                # A token's activation row is shared by its top-k routes; with
-                # routing weights, zero-weight routes write zeros into that shared
-                # row, so the result would depend on which route writes last.
-                sorted_weights=None if deterministic else sorted_weights,
-                num_experts_upper_bound=routing_num_experts,
-            )
-    elif hidden_states.dtype != q_dtype_a:
+    elif a1_from == "mxfp4_sort_scale":
+        # Input is already quantized to fp4x2 (e.g., from FP4 dispatch),
+        # skip re-quantization, only sort the scale
+        a1 = hidden_states
+        a1_scale = mxfp4_moe_sort_fwd(
+            a1_scale,
+            sorted_ids=sorted_ids,
+            num_valid_ids=num_valid_ids,
+            token_num=token_num,
+            cols=model_dim,
+        )
+    elif a1_from == "mxfp4_quant":
+        a1, a1_scale = fused_dynamic_mxfp4_quant_moe_sort(
+            hidden_states,
+            sorted_ids=sorted_ids,
+            num_valid_ids=num_valid_ids,
+            token_num=token_num,
+            topk=topk,
+            block_size=block_size_M,
+            num_rows=num_local_tokens,
+            # A token's activation row is shared by its top-k routes; with
+            # routing weights, zero-weight routes write zeros into that shared
+            # row, so the result would depend on which route writes last.
+            sorted_weights=None if deterministic else sorted_weights,
+            num_experts_upper_bound=routing_num_experts,
+        )
+    elif a1_from == "quant":
         if quant_type == QuantType.per_1x128 and metadata.stage1.func is asm_stage1:
             quant_func = functools.partial(quant_func, transpose_scale=True)
         a1, a1_scale = quant_func(

@@ -26,9 +26,9 @@ from aiter.ops.flydsl.moe_common import GateMode
 from aiter.presorted_moe import drop_presort_after
 
 from . import paths
+from .dispatch import tuned
 from .policy import _normalize_mxfp4_activation_params, resolve_activation_dtype
 from .problem import MoeProblem, SharedExpertSpec, scale_spec
-from .shapes import get_padded_M
 
 if TYPE_CHECKING:
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
@@ -64,8 +64,7 @@ def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
     situ_beta, situ_linear_beta, _ = _normalize_mxfp4_activation_params(
         c.activation, c["beta"], c["linear_beta"], c["swiglu_limit"]
     )
-    args = (
-        get_padded_M(c.M),
+    shape = (
         c.model_dim,
         c.inter_dim,
         c.E,
@@ -77,6 +76,10 @@ def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
         c.isG1U1,
         c.activation,
         c["doweight_stage1"],
+    )
+    args = (
+        tuned.tuned_token(c.M, shape, config_file),
+        *shape,
         c["hidden_pad"],
         c["intermediate_pad"],
         getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False),
