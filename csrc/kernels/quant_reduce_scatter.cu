@@ -294,6 +294,12 @@ void two_rank_quant_reduce_scatter(fptr_t _fa,
     if(inp.dtype() != AITER_DTYPE_bf16 || out.dtype() != AITER_DTYPE_bf16 ||
        !inp.is_contiguous() || !out.is_contiguous() || inp.dim() != 2 || out.dim() != 2)
         throw std::invalid_argument("two_rank_quant_reduce_scatter: 2-D contiguous bf16 only");
+    // the kernel runs on the current device's stream with the communicator's
+    // signals: both tensors must be on that GPU (not the CPU, not another GPU)
+    int dev = -1;
+    if(!inp.is_gpu() || out.device_id != inp.device_id || hipGetDevice(&dev) != hipSuccess ||
+       inp.device_id != dev)
+        throw std::invalid_argument("two_rank_quant_reduce_scatter: inp and out must be on the current GPU");
     int64_t R = out.size(0), H = out.size(1);
     if(inp.size(0) != 2 * R || inp.size(1) != H)
         throw std::invalid_argument("two_rank_quant_reduce_scatter: inp must be [2R, H], out [R, H]");

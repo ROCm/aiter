@@ -96,7 +96,9 @@ class QuantReduceScatter:
 
     def supports(self, inp: torch.Tensor, out: torch.Tensor) -> bool:
         if not (
-            inp.dtype == torch.bfloat16
+            inp.device == self.ca.device
+            and out.device == self.ca.device
+            and inp.dtype == torch.bfloat16
             and out.dtype == torch.bfloat16
             and inp.dim() == 2
             and out.dim() == 2

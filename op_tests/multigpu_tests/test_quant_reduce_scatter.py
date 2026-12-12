@@ -18,7 +18,9 @@ count, on both ranks (and on gfx950, the two codecs bitwise equal):
   a replay after an in-place input change follows the new input;
   `supports` declines what the kernel does not take (the caller then uses
     NCCL): other dtypes, unsupported widths, too many rows, overlapping
-    input and output.
+    input and output, tensors off the communicator's GPU (CPU, a CUDA input
+    with a CPU output, the other rank's GPU); a direct call with such tensors
+    raises before it launches, and the next call is still right.
 With --bench, also times one call, graph-captured, against NCCL and the bf16
 custom reduce-scatter.
 
@@ -233,6 +235,43 @@ def rank_main(rank, world, init_method, row_counts, hiddens, bench):
         ),
         qrs.supports(x, x[7:]),  # out overlaps inp
     ]
+
+    # tensors off the communicator's GPU: CPU, CPU/CUDA mixes, the other
+    # rank's GPU. supports() declines them; a direct call raises before it
+    # launches (no rank waits in the barrier), so the next call is still right
+    peer = f"cuda:{1 - rank}"
+    off = [
+        (torch.empty(2 * 7, h, dtype=torch.bfloat16), x[:7].clone()),
+        (x, torch.empty(7, h, dtype=torch.bfloat16)),
+        (
+            torch.empty(2 * 7, h, dtype=torch.bfloat16),
+            torch.empty(7, h, dtype=torch.bfloat16),
+        ),
+        (
+            torch.empty(2 * 7, h, dtype=torch.bfloat16, device=peer),
+            torch.empty(7, h, dtype=torch.bfloat16, device=peer),
+        ),
+    ]
+    declined += [qrs.supports(a, b) for a, b in off]
+    bad = []
+    for a, b in off:
+        raised = False
+        try:
+            qrs(a, b)
+        except ValueError:
+            raised = True
+        if not raised:
+            bad.append(f"call with {a.device} -> {b.device} did not raise")
+    parts = [partial(7, h, 900, r) for r in range(2)]
+    out = torch.empty(7, h, dtype=torch.bfloat16, device="cuda")
+    qrs(parts[rank], out)
+    torch.cuda.synchronize()
+    e_max, e_rms, zero_ok, finite = errors(out, parts, rank, 7)
+    if not (e_max <= E_MAX and e_rms <= E_RMS and zero_ok and finite):
+        bad.append(f"call after the refused ones: e_max {e_max:.4f}")
+    results.append(
+        {"case": (h, "off-gpu", 7), "e_max": e_max, "e_rms": e_rms, "bad": bad}
+    )
 
     torch.cuda.synchronize()
     group.barrier()
