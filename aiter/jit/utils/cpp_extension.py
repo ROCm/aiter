@@ -122,7 +122,10 @@ def executable_path(executable: str) -> str:
         assert (
             path is not None
         ), f"Could not find {executable} in PATH or ROCM_HOME({home})"
-    return os.path.realpath(path)
+    # Keep symlinks: some tools pick their behavior from the name they are run
+    # under. Debian and Ubuntu install /usr/bin/hipconfig as a symlink to hipcc,
+    # and the resolved path would run `hipcc --version` instead.
+    return os.path.abspath(path)
 
 
 def get_hip_version():
