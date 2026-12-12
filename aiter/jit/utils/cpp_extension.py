@@ -1934,6 +1934,14 @@ def _write_ninja_file_to_build_library(
         if python_include_path is not None:
             system_includes.append(python_include_path)
 
+    # include_paths() adds hipccl only for torch builds; torch-free HIP
+    # modules that use hipCUB or rocThrust need it too.
+    if torch_exclude and IS_HIP_EXTENSION:
+        for inc in (_join_rocm_home("include"), _find_rocm_devel_include()):
+            hipccl = inc and os.path.join(inc, "hipccl")
+            if hipccl and os.path.isdir(hipccl) and hipccl not in system_includes:
+                system_includes.append(hipccl)
+
     # Turn into absolute paths so we can emit them into the ninja build
     # file wherever it is.
     user_includes = [_posix_path(os.path.abspath(f)) for f in extra_include_paths]
