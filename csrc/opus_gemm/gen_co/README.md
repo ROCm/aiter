@@ -102,16 +102,18 @@ gen_co/
 ├── co_kernels_gfx950_a8w8_blockscale_bpreshuffle.json
 ├── co_kernels_gfx950_a16w16.json
 ├── build_co.py            # the producer
+├── co_kernels_gfx950_a4w4.json
 ├── gfx950/
 │   ├── a8w8_blockscale_bpreshuffle/
 │   │   ├── <launcher_name>.co
 │   │   ├── build_info.json
 │   │   └── asm/           # debug listings, .gitignored
-│   └── a16w16/
-│       ├── <kid_name>_<nt|nn|tt|tn>.co
-│       ├── <kid_name>_tn_f32_acc.co   # direct kids: TN, fp32 C +=
-│       ├── build_info.json
-│       └── asm/           # debug listings, .gitignored
+│   ├── a16w16/
+│   │   ├── <kid_name>_<nt|nn|tt|tn>.co
+│   │   ├── <kid_name>_tn_f32_acc.co   # direct kids: TN, fp32 C +=
+│   │   ├── build_info.json
+│   │   └── asm/           # debug listings, .gitignored
+│   └── a4w4/              # same contents as a8w8_blockscale_bpreshuffle/
 └── gfx1250/
     ├── <launcher_name>.co  # bare amdhsa ELF, one kernel each   (tracked)
     ├── build_info.json     # compiler + flags + per-kernel metrics (tracked)
@@ -133,6 +135,32 @@ The small-shape `direct_b` and `staged_b` families are generated through the JIT
 The gfx950 a16w16 4-wave manifest is `gen_co/co_kernels_gfx950_a16w16.json`: one
 image per (kid, layout NT/NN/TT/TN) in `gfx950/a16w16/`, built with
 `build_co.py --arch gfx950 --family a16w16`.
+
+### gfx950 a4w4
+
+The gfx950 MXFP4 x MXFP4 plain (row-major) manifest is
+`gen_co/co_kernels_gfx950_a4w4.json`; its images and `build_info.json` are in
+`gfx950/a4w4/`. The pipeline pins its fragments with
+`[[clang::amdgpu_pin_agpr/vgpr]]`, so it needs a pin toolchain. The committed
+images were built with the `amdgpu-pin-op-dst` branch of
+`https://github.com/yuyzhang512/llvm-project` at the commit `build_info.json`
+records in `device_clang`:
+
+```sh
+python3 csrc/opus_gemm/gen_co/build_co.py --arch gfx950 --family a4w4 \
+    --llvm-bin /path/to/llvm/build/bin
+```
+
+A rebuild with that commit reproduces each image's `.text`; `.comment` names the
+toolchain path and the ROCm install, so the file hash differs between machines.
+
+`build_info.json` also records `source_sha256`: the hash of
+`include/gfx950/opus_gemm_pipeline_a4w4_mxfp4_nt_gfx950.cuh` and the headers it
+includes by quotes, with comments and whitespace removed. It tells which headers
+the images were built from: `op_tests/test_gemm_a4w4.py` (`check_plain_co_images`)
+recomputes it with `opus_gemm_common.co_source_sha256` and fails when it differs,
+so a code change in those headers needs a rebuild of the images. The
+`<opus/...>` headers are not part of it.
 
 `<launcher_name>` is the same string three times over — the `.co` filename, the
 `extern "C"` kernel symbol inside it, and the host launcher symbol — because all
