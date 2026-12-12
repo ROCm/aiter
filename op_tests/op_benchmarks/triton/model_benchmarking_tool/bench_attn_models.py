@@ -66,6 +66,7 @@ DEFAULT_SEQ_END: int = seq_k_to_token_count(DEFAULT_SEQ_END_K)
 MLA_BENCH_MODELS: dict[str, str] = {
     "DeepSeek-R1 (Decode)": "deepseek-V3",
     "Kimi-K2 Thinking (Decode)": "kimik25-tp4",
+    "Kimi-K3 (Decode)": "kimik3-tp1",
 }
 
 

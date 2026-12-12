@@ -38,58 +38,58 @@ def get_benchmark_output(
     return kernel_benchmark.run_benchmark(mock_args, defaults)
 
 
-def test_bench_gemm_a8w8_model():
-    warnings.filterwarnings("ignore", category=UserWarning)
+def _a8w8_parser() -> argparse.ArgumentParser:
+    """Same parser as bench_gemm_a8w8.parse_args(). It adds --gluon and --shuffle,
+    which run_benchmark() reads."""
     parser = add_argparse_ff(get_parser("A8W8 GEMM"))
-    defaults = parser.parse_args([])  # get default arguments
-    mock_args = parser.parse_args(["--model", "llama3-8B", "-fc1"])
-    get_benchmark_output("bench_gemm_a8w8.py", mock_args, defaults)
+    parser.add_argument("--gluon", action="store_true")
+    parser.add_argument("--shuffle", action="store_true")
+    return parser
 
-    output_file = "GEMM A8W8 Benchmark.csv"
+
+# run_benchmark() writes <script name>.csv (and .png) only when -o is given.
+_A8W8_OUTPUT = "bench_gemm_a8w8"
+
+
+def _check_a8w8_output(*expected: str):
+    output_file = f"{_A8W8_OUTPUT}.csv"
     assert os.path.exists(output_file)
 
     with open(output_file, "r") as f:
         content = f.read()
-        assert "4096" in content and "14336" in content
+    for text in expected:
+        assert text in content
 
     os.remove(output_file)
-    os.remove("GEMM A8W8 Benchmark.png")
+    if os.path.exists(f"{_A8W8_OUTPUT}.png"):
+        os.remove(f"{_A8W8_OUTPUT}.png")
+
+
+def test_bench_gemm_a8w8_model():
+    warnings.filterwarnings("ignore", category=UserWarning)
+    parser = _a8w8_parser()
+    defaults = parser.parse_args([])  # get default arguments
+    mock_args = parser.parse_args(["--model", "llama3-8B", "-fc1", "-o"])
+    get_benchmark_output("bench_gemm_a8w8.py", mock_args, defaults)
+    _check_a8w8_output("4096", "14336")
 
 
 def test_bench_gemm_a8w8_shape():
     warnings.filterwarnings("ignore", category=UserWarning)
-    parser = add_argparse_ff(get_parser("A8W8 GEMM"))
+    parser = _a8w8_parser()
     defaults = parser.parse_args([])  # get default arguments
-    mock_args = parser.parse_args(["--shape", "4096", "1024", "1024"])
+    mock_args = parser.parse_args(["--shape", "4096", "1024", "1024", "-o"])
     get_benchmark_output("bench_gemm_a8w8.py", mock_args, defaults)
-
-    output_file = "GEMM A8W8 Benchmark.csv"
-    assert os.path.exists(output_file)
-
-    with open(output_file, "r") as f:
-        content = f.read()
-        assert "4096" in content and "1024" in content
-
-    os.remove(output_file)
-    os.remove("GEMM A8W8 Benchmark.png")
+    _check_a8w8_output("4096", "1024")
 
 
 def test_bench_gemm_a8w8_tp():
     warnings.filterwarnings("ignore", category=UserWarning)
-    parser = add_argparse_ff(get_parser("A8W8 GEMM"))
+    parser = _a8w8_parser()
     defaults = parser.parse_args([])  # get default arguments
-    mock_args = parser.parse_args(["--model", "llama3-8B", "-tp", "8"])
+    mock_args = parser.parse_args(["--model", "llama3-8B", "-tp", "8", "-o"])
     get_benchmark_output("bench_gemm_a8w8.py", mock_args, defaults)
-
-    output_file = "GEMM A8W8 Benchmark.csv"
-    assert os.path.exists(output_file)
-
-    with open(output_file, "r") as f:
-        content = f.read()
-        assert "4096" in content and "14336" in content
-
-    os.remove(output_file)
-    os.remove("GEMM A8W8 Benchmark.png")
+    _check_a8w8_output("4096", "14336")
 
 
 def test_kimi_k2_model_shapes_entry():
@@ -148,9 +148,8 @@ def test_kimi_k2_model_shapes_entry():
             assert (16384, 512) in nk, f"{k} missing kv_b_proj shape"
             assert (7168, 8192) in nk, f"{k} missing o_proj shape"
 
-    # --model 'kimi' regex (case-insensitive, from bench_models.parse_args)
-    # must match exactly this entry.
-    pat = re.compile("kimi", re.IGNORECASE)
+    # Keep this Kimi K2 regression test isolated from other Kimi models.
+    pat = re.compile("^Kimi-K2 Thinking$", re.IGNORECASE)
     assert [m for m in data if pat.search(m)] == ["Kimi-K2 Thinking"]
 
 
@@ -171,7 +170,7 @@ def test_bench_models_kimi_k2_rmsnorm_runs():
     data = filter_models_and_kernels(
         data,
         available_models=sorted(data.keys()),
-        model_pattern="kimi",
+        model_pattern="^Kimi-K2 Thinking$",
         kernel_pattern="rmsnorm",
     )
     assert data is not None and "Kimi-K2 Thinking" in data

@@ -422,6 +422,7 @@ def _make_ua_rotating_inputs(
     prep_q,
     fp8_output,
     out_scale_value,
+    output_gate=False,
 ):
     """Per-pool-entry inputs: query (in the format's prep_q) and everything shaped by this entry's (possibly
     varlen) sequence lengths. The paged KV cache itself is fixed -- see _make_ua_cache.
@@ -470,6 +471,17 @@ def _make_ua_rotating_inputs(
         dtype=out_dtype,
         device="cuda",
     )
+    # Sigmoid output gate (Qwen3.5 full attention), one row per query token.
+    gate = (
+        torch.randn(
+            output.shape[0],
+            num_query_heads * head_size_v,
+            dtype=output.dtype,
+            device="cuda",
+        )
+        if output_gate
+        else None
+    )
 
     return (
         q,
@@ -483,6 +495,7 @@ def _make_ua_rotating_inputs(
         out_scale,
         max_query_len,
         max_kv_len,
+        gate,
     )
 
 
@@ -528,6 +541,7 @@ def _generate_ua_pool_inputs(
     prep_q,
     fp8_output,
     out_scale_value,
+    output_gate=False,
 ):
     """Build one rotating-buffer pool entry: query, block_tables and the
     per-sequence length tensors for the given seqlens_q/seqlens_k. The paged
@@ -552,6 +566,7 @@ def _generate_ua_pool_inputs(
         prep_q=prep_q,
         fp8_output=fp8_output,
         out_scale_value=out_scale_value,
+        output_gate=output_gate,
     )
 
 
@@ -567,6 +582,7 @@ _UA_POOL_FIELDS = [
     "output_scale",
     "max_seqlen_q",
     "max_seqlen_k",
+    "output_gate",
 ]
 
 
@@ -595,6 +611,7 @@ def _make_unified_attention_fn(
         max_seqlen_q,
         max_seqlen_k,
         softmax_scale,
+        output_gate=None,
         **_,
     ):
         unified_attention(
@@ -620,6 +637,7 @@ def _make_unified_attention_fn(
             shuffled_kv_cache=shuffled_kv_cache,
             equal_seqlen_q=equal_seqlen_q,
             backend=backend,
+            output_gate=output_gate,
         )
 
     return kernel_fn
@@ -633,6 +651,8 @@ def _mode_label(args):
         parts.append("fp8out")
     if args.shuffled_kv_cache:
         parts.append("shuffled")
+    if args.output_gate:
+        parts.append("output_gate")
     return "_".join(parts) + "_fwd"
 
 
@@ -749,6 +769,7 @@ def run_benchmark(custom, args):
             fmt.prep_q,
             args.fp8_output,
             args.out_scale,
+            output_gate=args.output_gate,
         )
         fixed_gen = functools.partial(
             _make_ua_cache,
@@ -805,6 +826,11 @@ def run_benchmark(custom, args):
                 output_scale=sample["output_scale"],
                 out_dtype=sample["output"].dtype,
             )
+            if sample["output_gate"] is not None:
+                gate = sample["output_gate"]
+                ref_output = (
+                    ref_output.reshape(gate.shape) * torch.sigmoid(gate)
+                ).reshape_as(ref_output)
             if args.kv_format != "a16w16" or args.fp8_output:
                 atol, rtol = 1.5e-1, 1.5e-1
             else:
@@ -856,7 +882,9 @@ def run_benchmark(custom, args):
             k_bytes = total_k * HK * fmt.k_bytes(D_HEAD)
             v_bytes = total_k * HK * fmt.v_bytes(D_HEAD_V)
             o_bytes = total_q * HQ * D_HEAD_V * entry["output"].element_size()
-            return flops, q_bytes + k_bytes + v_bytes + o_bytes
+            gate = entry["output_gate"]
+            gate_bytes = gate.numel() * gate.element_size() if gate is not None else 0
+            return flops, q_bytes + k_bytes + v_bytes + o_bytes + gate_bytes
 
         # Every pool entry shares the same sequence lengths, so each carries
         # the same work; entry 0's FLOPs/bytes stand for every captured call.
@@ -960,6 +988,12 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Sliding window size (default: disabled)",
     )
+    parser.add_argument(
+        "-output_gate",
+        action="store_true",
+        default=False,
+        help="Apply the Qwen3.5 sigmoid output gate",
+    )
 
     parser.add_argument(
         "--shuffled_kv_cache",
@@ -981,6 +1015,8 @@ def main(args: list[str] | None = None) -> None:
     if fmt.block_sizes is not None and args.block_size not in fmt.block_sizes:
         sizes = " or ".join(map(str, fmt.block_sizes))
         raise ValueError(f"-kv_format {args.kv_format} needs -block_size {sizes}.")
+    if args.output_gate and args.fp8_output:
+        raise ValueError("-output_gate requires a BF16 output tensor.")
     if fmt.nvfp4_k:
         # an NVFP4 K cache exists only in the shuffled layout
         args.shuffled_kv_cache = True
