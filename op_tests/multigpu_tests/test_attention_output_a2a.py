@@ -31,7 +31,7 @@ from aiter.test_common import benchmark, run_perftest
 
 SUPPORTED_GFX = ["gfx942", "gfx950"]
 CODECS = ("e4m3", "e4m3_external_scale", "mxfp4", "mxfp6")
-GFX950_CODECS = {"e4m3_external_scale", "mxfp4", "mxfp6"}
+ARCH_CODECS = {"gfx942": ("e4m3", "e4m3_external_scale"), "gfx950": CODECS}
 HEAD_DIM = 128
 OUT_FEATURES = 1024
 
@@ -67,13 +67,13 @@ def _agree(label, body):
     return result
 
 
-def _expect_all_ranks_raise(label, body, match):
+def _expect_all_ranks_raise(label, body, match, error=ValueError):
     def check():
         try:
             body()
-        except ValueError as exc:
+        except error as exc:
             if match not in str(exc):
-                raise AssertionError(f"{label}: wrong ValueError: {exc}") from exc
+                raise AssertionError(f"{label}: wrong {error.__name__}: {exc}") from exc
             return
         raise AssertionError(f"{label}: did not raise")
 
@@ -317,9 +317,14 @@ class _Case:
 
     def check(self, result, expected, label):
         actual = _operands(result, self.codec, self.rows, self.features)
-        # The E4M3 conversion writes a NaN with its sign bit set where TorchAO's
-        # cast clears it; both are NaN, so only that bit may differ.
-        nan_sign_free = self.codec == "e4m3_external_scale"
+        # The E4M3FN conversion (gfx950) writes a NaN with its sign bit set where
+        # TorchAO's cast clears it; both are NaN, so only that bit may differ.
+        # E4M3FNUZ (gfx942) has a single NaN, 0x80, and 0x7F/0xFF are +-240, so
+        # it compares exactly.
+        nan_sign_free = (
+            self.codec == "e4m3_external_scale"
+            and _CTX.fp8_dtype == torch.float8_e4m3fn
+        )
         if nan_sign_free:
             _exact_up_to_nan_sign(
                 actual[0].view(torch.uint8),
@@ -434,6 +439,7 @@ def _check_reuse_gate(case):
 
 def _check_negative_construction():
     from aiter.ops.flydsl.attention_output_a2a_intranode import (
+        ATTENTION_OUTPUT_A2A_ARCH_CODECS,
         ATTENTION_OUTPUT_A2A_CODECS,
         AttentionOutputA2AIntraNodeOp,
     )
@@ -442,6 +448,11 @@ def _check_negative_construction():
         if tuple(ATTENTION_OUTPUT_A2A_CODECS) != CODECS:
             raise AssertionError(
                 f"test covers {CODECS}, op advertises {ATTENTION_OUTPUT_A2A_CODECS}"
+            )
+        if ATTENTION_OUTPUT_A2A_ARCH_CODECS != ARCH_CODECS:
+            raise AssertionError(
+                f"test covers {ARCH_CODECS}, op advertises "
+                f"{ATTENTION_OUTPUT_A2A_ARCH_CODECS}"
             )
 
     _agree("advertised codecs", advertised)
@@ -464,6 +475,14 @@ def _check_negative_construction():
     _expect_all_ranks_raise(
         "unknown codec", lambda: op(codec="int8"), "unsupported attention output codec"
     )
+    for codec in CODECS:
+        if codec not in ARCH_CODECS[_CTX.gfx]:
+            _expect_all_ranks_raise(
+                f"{codec} on {_CTX.gfx}",
+                lambda codec=codec: op(codec=codec),
+                f"{codec} attention output requires gfx950",
+                RuntimeError,
+            )
     _expect_all_ranks_raise(
         "head dim 64",
         lambda: op(shape=(1, 64 * world_size, 1, 64)),
@@ -495,18 +514,16 @@ def _check_negative_construction():
     _expect_all_ranks_raise(
         "stream change", lambda: e4m3(value, stream=side_stream), "one stream"
     )
+    external = op(codec="e4m3_external_scale")
+    _expect_all_ranks_raise(
+        "missing destination scales", lambda: external(value), "destination_scales"
+    )
+    _expect_all_ranks_raise(
+        "per-rank instead of per-destination scales",
+        lambda: external(value, destination_scales=torch.ones(1, device=_CTX.device)),
+        "destination_scales",
+    )
     if _CTX.gfx == "gfx950":
-        external = op(codec="e4m3_external_scale")
-        _expect_all_ranks_raise(
-            "missing destination scales", lambda: external(value), "destination_scales"
-        )
-        _expect_all_ranks_raise(
-            "per-rank instead of per-destination scales",
-            lambda: external(
-                value, destination_scales=torch.ones(1, device=_CTX.device)
-            ),
-            "destination_scales",
-        )
         import aiter.ops.gemm_op_a6w6 as a6w6
 
         packer_size = a6w6.mxfp6_gemm_pack_size
@@ -571,7 +588,7 @@ def _run_rank(rank, world_size, port, codecs, rows_list, heads_list, blocks):
         _check_negative_construction()
         rows = []
         for codec, sequence, heads in itertools.product(codecs, rows_list, heads_list):
-            if heads % world_size or (codec in GFX950_CODECS and gfx != "gfx950"):
+            if heads % world_size or codec not in ARCH_CODECS[gfx]:
                 continue
             rows.append(test_output_a2a(world_size, codec, sequence, heads, blocks))
         return rows, _STATS.checks
