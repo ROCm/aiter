@@ -33,7 +33,7 @@ jobs:
 
     steps:
       - name: Checkout aiter repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Sync submodules
         run: |
@@ -110,10 +110,12 @@ jobs:
 
       - name: Upload tuned CSVs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tuned-csvs
-          path: aiter/configs/*.csv
+          path: |
+            aiter/configs/*.csv
+            aiter/configs/model_configs/*.csv
           retention-days: 7
       
       - name: Cleanup

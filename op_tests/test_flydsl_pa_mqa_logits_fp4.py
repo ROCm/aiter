@@ -14,6 +14,9 @@ import random
 import torch
 
 from aiter.ops.flydsl import flydsl_pa_mqa_logits_fp4
+from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4 import (
+    default_varctx_parallel_unit_num,
+)
 from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_rowgroup import (
     pack_kv_cache,
     pack_q_scales,
@@ -135,23 +138,22 @@ def create_paged_preshuffle_kv_fp4(kv_bf16, kv_block_size, num_blocks, block_tab
         .contiguous()
         .view(batch * t_blocks, k_tiles, 4, kv_block_size, 16)
     )
-    # KVS_NTPW: nt-bytes packed together for the kernel's packed dword load
-    # (4 ubyte → 1 dword). Per (D=lane_div_16, T=lane_mod_16), bytes for nts
-    # 0..KVS_NTPW-1 are adjacent so one thread dword-loads all 4 nts.
+    # Interleave four equally sized token groups so a warp's four scale bytes
+    # can be reconstructed from one dword per half-page.
     assert kv_block_size % KVS_NTPW == 0
-    kv_e8m0_perm = (
-        kv_e8m0.view(batch, t_blocks, kv_block_size, k_tiles, 4)
-        .permute(0, 1, 3, 4, 2)
-        .contiguous()
-        .view(batch * t_blocks, k_tiles, 4, kv_block_size)
-        # Interleave 4 nts per token group: split [kv_block_size] into
-        # (NTPW=4, T_per_nt), transpose to (T, NTPW) so 4 consecutive bytes
-        # per T cover nts 0..3 → 1 dword load.
-        .view(batch * t_blocks, k_tiles, 4, KVS_NTPW, kv_block_size // KVS_NTPW)
-        .transpose(-1, -2)
-        .contiguous()
-        .view(batch * t_blocks, k_tiles, 4, kv_block_size)
+    scale_group_size = kv_block_size // KVS_NTPW
+    kv_e8m0_perm = torch.empty(
+        batch * t_blocks,
+        k_tiles,
+        4,
+        kv_block_size,
+        dtype=torch.uint8,
+        device=dev,
     )
+    token = torch.arange(kv_block_size, device=dev)
+    sflat = (token % scale_group_size) * KVS_NTPW + token // scale_group_size
+    source = kv_e8m0.view(batch * t_blocks, kv_block_size, k_tiles, 4)
+    kv_e8m0_perm[:, :, :, sflat] = source.permute(0, 2, 3, 1)
 
     phys_flat = block_tables.reshape(-1).long()
     kv_cache = torch.zeros(
@@ -472,9 +474,8 @@ def test_pa_mqa_logits_fp4_qfp4_kvfp4(
     # The persistent-grid schedule has S = parallel_unit_num // next_n batch
     # slots; if batch_size exceeds S the surplus batches are silently dropped
     # (their out stays -inf -> NaN cosine). For an explicit value grow the grid
-    # so every (batch, next_n) gets at least one slot; when None, let the
-    # scheduler auto-derive a cudagraph-safe grid (= batch*next_n*ceil(t_max/
-    # block_k)), which already satisfies both constraints.
+    # so every (batch, next_n) gets at least one slot; when None, use the tuned
+    # cudagraph-safe gfx950 grid, which already satisfies both constraints.
     if parallel_unit_num is not None:
         parallel_unit_num = max(parallel_unit_num, batch_size * next_n)
     safe, cta_info, total_ctas = compute_varctx_schedule(
@@ -625,14 +626,13 @@ def test_pa_mqa_logits_fp4_qfp4_kvfp4(
 
 
 def test_pa_mqa_logits_fp4_page8(
-    batch, max_ctx, next_n=1, heads=32, head_dim=DEFAULT_HEAD_DIM, num_iters=20
+    batch, max_ctx, next_n=1, heads=32, head_dim=DEFAULT_HEAD_DIM, num_iters=20, page=8
 ):
-    """kv_block_size=8: the row-group kernel (pa_mqa_logits_fp4_rowgroup) in
-    its 8-row-page cache layout, pages in a random order, a sequence's next_n
+    """The row-group kernel (pa_mqa_logits_fp4_rowgroup) in its 8- or
+    64-row-page cache layout, pages in a random order, a sequence's next_n
     rows as its ragged rows (row n seeing context - next_n + n + 1 keys)."""
 
     setup_seed(SEED)
-    page = 8
     ctx_list = _make_varctx(batch, max_ctx, page)
     context_lens = torch.tensor(ctx_list, dtype=torch.int32, device=dev)
     max_blocks = -(-max_ctx // page)
@@ -677,7 +677,7 @@ def test_pa_mqa_logits_fp4_page8(
     lag = torch.arange(next_n - 1, -1, -1, dtype=torch.int32, device=dev)
     row_ends = (context_lens[:, None] - lag).reshape(-1)
 
-    def launch(out=out, out_offsets=None):
+    def launch(out=out, out_offsets=None, kv_cache=kv_cache, kv_scale=kv_scale):
         flydsl_pa_mqa_logits_fp4(
             q_packed,
             pack_q_scales(q_e8m0),
@@ -705,7 +705,7 @@ def test_pa_mqa_logits_fp4_page8(
     tail_ok = bool(torch.isneginf(out[~mask]).all())
     _, us = run_perftest(launch, num_iters=num_iters, num_warmup=3)
     print(
-        f"page8 batch={batch} ctx<= {max_ctx} next_n={next_n} heads={heads} "
+        f"page{page} batch={batch} ctx<= {max_ctx} next_n={next_n} heads={heads} "
         f"head_dim={head_dim}: cos={cos:.6f} max_abs_err={max_err:.2e} "
         f"past_ctx_neginf={tail_ok} {us:.1f} us"
     )
@@ -713,6 +713,7 @@ def test_pa_mqa_logits_fp4_page8(
     assert max_err < 1e-3 * want.abs().max().item(), max_err
     assert tail_ok, "columns past a row's context were written"
     _check_page8_packed(launch, out, row_ends)
+    _check_page8_strided(launch, out, kv_cache, kv_scale)
 
 
 def _check_page8_packed(launch, plane, row_ends):
@@ -732,6 +733,37 @@ def _check_page8_packed(launch, plane, row_ends):
         assert torch.equal(span, plane[row, :length]), f"packed row {row} differs"
         written[start : start + length] = True
     assert bool((flat[~written] == sentinel).all()), "packed rows wrote past their span"
+
+
+def _strided_pages(t, pad):
+    """``t``'s pages, each followed by ``pad`` unused bytes: a page stride
+    past the page's size, as when an index cache shares its pages."""
+    big = torch.full((t.shape[0], t[0].numel() + pad), 0xFF, dtype=t.dtype, device=dev)
+    big[:, : t[0].numel()] = t.reshape(t.shape[0], -1)
+    return big.as_strided(t.shape, (big.stride(0), *t.stride()[1:]))
+
+
+def _check_page8_strided(launch, plane, kv_cache, kv_scale):
+    """The same launch on caches whose pages are strided apart: bit for bit
+    the dense caches' result."""
+    out = torch.full_like(plane, float("-inf"))
+    launch(
+        out=out,
+        kv_cache=_strided_pages(kv_cache, 4096),
+        kv_scale=_strided_pages(kv_scale, 1024),
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out, plane), "strided pages differ from dense pages"
+    for pad_kv, pad_kvs in ((4097, 1024), (4096, 1025)):
+        try:
+            launch(
+                out=out,
+                kv_cache=_strided_pages(kv_cache, pad_kv),
+                kv_scale=_strided_pages(kv_scale, pad_kvs),
+            )
+        except AssertionError:
+            continue
+        raise AssertionError(f"misaligned page stride accepted: {pad_kv}, {pad_kvs}")
 
 
 def _print_perf_summary():
@@ -755,6 +787,27 @@ def _print_perf_summary():
             f"{fp8_us_str} | {ratio_str}"
         )
     print()
+
+
+def test_default_varctx_parallel_unit_num():
+    expected = {
+        8192: (64, 96, 256, 256, 512, 512),
+        32768: (128, 256, 256, 512, 1024, 2048),
+        65536: (256, 512, 1024, 1280, 1536, 2048),
+        131072: (256, 512, 1280, 1280, 2048, 4096),
+    }
+    batches = (1, 2, 4, 8, 16, 64)
+    for context, targets in expected.items():
+        actual = tuple(
+            default_varctx_parallel_unit_num(batch, context) for batch in batches
+        )
+        assert actual == targets, f"{context=}: {actual=} != {targets=}"
+
+    # MTP rows share the same tuning buckets; the launch grid remains a
+    # multiple of next_n and can never drop a row.
+    for next_n in (2, 3, 5):
+        ctas = default_varctx_parallel_unit_num(3, 131072, next_n=next_n)
+        assert ctas >= 3 * next_n and ctas % next_n == 0
 
 
 def main():
@@ -787,8 +840,7 @@ def main():
         "--parallel_unit_num",
         type=int,
         default=None,
-        help="target CTA count for host schedule "
-        "(default: auto = batch*next_n*ceil(max_seq_len/block_k))",
+        help="target CTA count for host schedule (default: tuned gfx950 auto grid)",
     )
     parser.add_argument(
         "--next_n",
@@ -809,6 +861,7 @@ def main():
         help=f"Per-head dim (multiple of 128). Default {DEFAULT_HEAD_DIM}.",
     )
     args = parser.parse_args()
+    test_default_varctx_parallel_unit_num()
 
     if get_arch() != "gfx950":
         print(f"[skip] this kernel only supports gfx950 (current: {get_arch()}).")
@@ -833,12 +886,16 @@ def main():
             (4, 2048, 1, 64),
         ]
 
+    def run_rowgroup():
+        for page in (8, 64):
+            for b, c, nn, h in configs:
+                test_pa_mqa_logits_fp4_page8(
+                    b, c, next_n=nn, heads=h, head_dim=args.head_dim,
+                    num_iters=args.num_iters, page=page,
+                )  # fmt: skip
+
     if args.kv_block_size == 8:
-        for b, c, nn, h in configs:
-            test_pa_mqa_logits_fp4_page8(
-                b, c, next_n=nn, heads=h, head_dim=args.head_dim,
-                num_iters=args.num_iters,
-            )  # fmt: skip
+        run_rowgroup()
         print("  PASS")
         return
 
@@ -865,6 +922,22 @@ def main():
 
             traceback.print_exc()
             raise
+
+    if args.batch == 0 and args.ctx == 0:
+        test_pa_mqa_logits_fp4_qfp4_kvfp4(
+            batch=2,
+            max_ctx=512,
+            heads=64,
+            kv_block_size=128,
+            block_k=256,
+            num_iters=args.num_iters,
+            num_warmup=args.num_warmup,
+            num_warps=args.num_warps,
+            parallel_unit_num=args.parallel_unit_num,
+            head_dim=args.head_dim,
+            bench=False,
+        )
+        run_rowgroup()
 
     if _PERF_SUMMARY:
         _print_perf_summary()
