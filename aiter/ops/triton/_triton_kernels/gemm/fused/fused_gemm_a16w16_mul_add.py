@@ -8,9 +8,8 @@ from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
     pid_grid,
     remap_xcd,
 )
-from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
-from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
+from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config, has_gemm_config
 
 _fused_gemm_a16w16_mul_add_repr = make_kernel_repr(
     "_fused_gemm_a16w16_mul_add_kernel",
@@ -181,8 +180,11 @@ def _get_config(
     N: int,
     K: int,
 ):
-    # On gfx1100 and gfx1151 the mul_add epilogue has its own measured tiles.
-    # Other arches use the base GEMM-A16W16 family.
-    if arch_info.get_arch() in ("gfx1100", "gfx1151"):
-        return get_gemm_config("FUSED-GEMM-A16W16-MUL_ADD", M, N, K, backend="triton")
-    return get_gemm_config("GEMM-A16W16", M, N, K, backend="triton")
+    # An arch with measured tiles for the mul_add epilogue ships the fused
+    # family. Other arches use the base GEMM-A16W16 family.
+    name = (
+        "FUSED-GEMM-A16W16-MUL_ADD"
+        if has_gemm_config("FUSED-GEMM-A16W16-MUL_ADD")
+        else "GEMM-A16W16"
+    )
+    return get_gemm_config(name, M, N, K, backend="triton")
