@@ -11,6 +11,7 @@ from aiter.ops.triton._triton_kernels.fusions.fused_bmm_rope_kv_cache import (
     _fused_fp8_bmm_rope_cat_and_cache_mla_kernel,
     _get_fp4_config,
     _get_fp8_config,
+    _get_fp8_prefill_config,
 )
 from aiter.ops.triton.gemm.basic.gemm_a16wfp4 import get_splitk
 from aiter.ops.triton.utils._triton import arch_info
@@ -417,6 +418,8 @@ def fused_fp8_bmm_rope_cat_and_cache_mla(
     - pid < QH * grid_mn: BMM computation (tiled over heads, M, N)
     - pid >= QH * grid_mn and pid < ... + B * QH: RoPE + KV cache for decode
     - pid >= ... + B * QH: KV cache only for prefill tokens
+    - Prefill modes: QH * grid_mn BMM programs and cdiv(B, ROPE_BLOCK_T) RoPE
+      programs.
 
     Args:
         q_nope: Query without positional encoding, shape (QH, B, P)
@@ -444,6 +447,19 @@ def fused_fp8_bmm_rope_cat_and_cache_mla(
         - decode_q_pe_out: Decoded query PE output, shape (num_decode_toks_for_zeros, QH, d_pe)
         - k_pe_out: Key PE output, shape (B_slot, KH, qk_rope_head_dim)
         - kv_cache: Updated KV cache (modified in-place)
+
+    Limits: a pure-prefill call on gfx950 runs the kernel in its prefill modes
+    when the FUSED-FP8-BMM-ROPE-PREFILL family has a tuned config for its shape
+    and token count. The modes need:
+        - no explicit config and no decode tokens
+        - KH=1, and one K row and one slot for each token
+        - q_pe and k_rope with the same RoPE dim
+        - P in two K groups (group_size < P <= 2 * group_size)
+        - QH and P - group_size are powers of two
+        - BF16 inputs, and FP8 e4m3 weights and q_out
+        - contiguous w_k
+        - q_nope is dense, or a view of a (B, QH, P) or (B, QH, P + d_pe) tensor
+    All other calls run the kernel in its default mode.
     """
     _LOGGER.info(
         "FUSED_FP8_BMM_ROPE_CAT_AND_CACHE_MLA: q_nope=%s w_k=%s w_k_scale=%s q_pe=%s k_nope=%s k_rope=%s positions=%s cos=%s sin=%s kv_cache=%s slot_mapping=%s transpose_bm=%s group_size=%d is_neox=%s",
@@ -518,6 +534,40 @@ def fused_fp8_bmm_rope_cat_and_cache_mla(
     N = kv_lora_rank
     K = k
 
+    # Pure-prefill calls on gfx950 can use the prefill modes of the kernel. The
+    # FUSED-FP8-BMM-ROPE-PREFILL files give the tuned shapes and token counts.
+    modes = {}
+    k_tail = K - group_size
+    if (
+        config is None
+        and arch_info.get_arch() == "gfx950"
+        and kh == 1
+        and group_size < K <= 2 * group_size
+        and triton.next_power_of_2(k_tail) == k_tail
+        and triton.next_power_of_2(qh) == qh
+        and d_pe == qk_rope_head_dim
+        and b_slot == b == bk
+        and num_decode_toks_for_zeros == 0
+        and q_out_dtype == torch.float8_e4m3fn
+        and w_k.dtype == torch.float8_e4m3fn
+        and all(x.dtype == torch.bfloat16 for x in (q_nope, q_pe, k_nope, k_rope))
+        and w_k.is_contiguous()
+        and q_nope.stride()
+        in (
+            (M * K, K, 1),
+            (K, qh * K, 1),
+            (K + d_pe, qh * (K + d_pe), 1),
+        )
+    ):
+        prefill_config, is_tuned = _get_fp8_prefill_config(M, N, K, qh, d_pe)
+        if is_tuned:
+            config = prefill_config
+            modes = {
+                "N_CHUNKS": config["N_CHUNKS"],
+                "K_TAIL": k_tail,
+                "ROPE_BLOCK_T": config["ROPE_BLOCK_T"],
+            }
+
     if config is None:
         config, _ = _get_fp8_config(M, N, K)
 
@@ -525,11 +575,19 @@ def fused_fp8_bmm_rope_cat_and_cache_mla(
 
     num_pid_m = triton.cdiv(M, config["BLOCK_SIZE_M"])
     num_pid_n = triton.cdiv(N, config["BLOCK_SIZE_N"])
+    if modes.get("N_CHUNKS"):
+        # A BMM program has N_CHUNKS chunks of columns. It has no column mask.
+        cols = config["BLOCK_SIZE_N"] * modes["N_CHUNKS"]
+        assert N % cols == 0, f"N must be a multiple of the column tile: {N} % {cols}"
+        num_pid_n = N // cols
     grid_mn = num_pid_m * num_pid_n
 
     bmm_programs = qh * grid_mn
 
     rope_programs = b * qh
+    if modes.get("ROPE_BLOCK_T"):
+        # A RoPE program has ROPE_BLOCK_T tokens and all heads.
+        rope_programs = triton.cdiv(b, modes["ROPE_BLOCK_T"])
 
     prefill_programs = (b_slot - b) * kh
 
@@ -658,6 +716,7 @@ def fused_fp8_bmm_rope_cat_and_cache_mla(
         waves_per_eu=config["waves_per_eu"],
         matrix_instr_nonkdim=config["matrix_instr_nonkdim"],
         cache_modifier=config["cache_modifier"],
+        **modes,
     )
 
     return q_out, decode_q_pe_out, k_pe_out, q_nope_zeros_out
