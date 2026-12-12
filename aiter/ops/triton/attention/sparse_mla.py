@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import math
+import os
 
 import torch
 import triton
@@ -845,6 +846,11 @@ def sparse_mla_fwd(
     Returns:
         (out, lse), out is
         [C, H, kv_lora_rank] bf16 (the latent V), lse is None unless return_lse.
+
+    Set AITER_SPARSE_MLA_PP=1 to enable gfx950 assembly for eligible FP8
+    H32/D512 inputs with at least 512 queries. For 1 to 512 queries, set
+    kv_splits to 1, 2, 4, 8, 16, or 32 to select the PP split count.
+    Other inputs use the usual path.
     """
     if q.ndim != 3:
         raise ValueError(f"expected q=[C, H, d_qk], got {tuple(q.shape)}")
@@ -963,6 +969,37 @@ def sparse_mla_fwd(
         extra_indices = _as_int32_contiguous_1d(extra_indices)
         extra_indptr = _as_int32_contiguous_1d(extra_indptr)
     fp8_dots = _resolve_dot_precision(dot_precision, fmt, arch)
+    if (
+        arch == "gfx950"
+        and fmt == "fp8_scalar"
+        and q_is_fp8
+        and fp8_dots
+        and (num_heads, kv_lora_rank, qk_rope_head_dim) == (32, 512, 0)
+        and block_size == 1
+        and not skip_reduce
+        and not has_extra
+        and attn_sink is None
+        and inv_rope_positions is None
+        and inv_rope_cos_sin_cache is None
+        and out_mxfp8 is None
+        and os.environ.get("AITER_SPARSE_MLA_PP") == "1"
+    ):
+        from aiter.ops.asm.mla_pp import try_mla_pp
+
+        result = try_mla_pp(
+            q,
+            cache,
+            kv_indptr,
+            kv_indices,
+            q_scale,
+            scl,
+            out,
+            return_lse,
+            softmax_scale,
+            kv_splits=kv_splits,
+        )
+        if result is not None:
+            return result
     if not q_is_fp8:
         # q_scale describes an fp8 q's encoding. With bf16 q the kernel quantizes
         # per (query, head-block) tile when the dots are fp8, so a caller-supplied

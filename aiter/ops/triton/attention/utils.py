@@ -300,8 +300,9 @@ def lse_merge(
     if head_dim & (head_dim - 1):
         raise ValueError(f"head dimension must be a power of two, got {head_dim}")
 
+    # Decode has one row, so a larger tile would spend registers on masked rows.
     config = _lse_merge_config()
-    block_m = config.kwargs["BLOCK_M"]
+    block_m = 1 if sequence == 1 else config.kwargs["BLOCK_M"]
     lse_strides = (lse.stride(0), lse.stride(1)) if lse is not None else (0, 0)
     _lse_merge_kernel[(triton.cdiv(sequence, block_m), heads, batch)](
         partial_out,
