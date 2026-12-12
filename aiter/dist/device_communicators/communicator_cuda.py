@@ -447,6 +447,27 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return None
         return ca_comm.custom_dcp_merge(o, lse, owned_counts, return_lse)
 
+    def fused_allreduce_attn_res(
+        self,
+        input_: torch.Tensor,
+        residual: torch.Tensor,
+        bank: torch.Tensor,
+        nvb: int,
+        cw: torch.Tensor,
+        ow: torch.Tensor,
+        score_eps: float = 1e-6,
+        out_eps: float = 1e-6,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The fused decode all-reduce + AttnRes read
+        (CustomAllreduce.fused_allreduce_attn_res), or None when it does not
+        take the inputs and the caller runs its own all-reduce and read."""
+        ca_comm = self.ca_comm
+        if ca_comm is None or ca_comm.disabled:
+            return None
+        return ca_comm.fused_allreduce_attn_res(
+            input_, residual, bank, nvb, cw, ow, score_eps, out_eps
+        )
+
     def fused_allreduce_rmsnorm(
         self,
         input_,

@@ -955,6 +955,41 @@ class GroupCoordinator:
             return None
         return merge(o, lse, owned_counts, return_lse)
 
+    def fused_allreduce_attn_res(
+        self,
+        input_: torch.Tensor,
+        residual: torch.Tensor,
+        bank: torch.Tensor,
+        nvb: int,
+        cw: torch.Tensor,
+        ow: torch.Tensor,
+        score_eps: float = 1e-6,
+        out_eps: float = 1e-6,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """All-reduce this rank's partial input_ [M, H] over the group and run
+        the attention-residual (AttnRes) read on the new residual, in one
+        kernel.
+
+        residual [M, H] bf16 is the running residual, bank [M, >= nvb, H] bf16
+        the blocks (rows 0..nvb valid), cw and ow [H] fp32 the score and
+        output-norm weights. Returns (out, prefix): the normed read and
+        residual + all_reduce(input_). Returns None when no fused kernel takes
+        the inputs (today: gfx950, M <= 8, 1 <= nvb <= 8, H % 512 == 0); the
+        caller then runs its own all-reduce and read.
+
+        Whether it returns None depends only on the shapes, nvb, the GPU arch
+        and this group, so every rank makes the same choice; the kernel and the
+        caller's fallback are both collectives. The first fused call at a new M
+        is also a collective that sets up the kernel's IPC inbox: run it on
+        every rank before CUDA-graph capture (a warm-up pass does).
+        """
+        if self.world_size == 1 or self.device_communicator is None:
+            return None
+        fused = getattr(self.device_communicator, "fused_allreduce_attn_res", None)
+        if fused is None:
+            return None
+        return fused(input_, residual, bank, nvb, cw, ow, score_eps, out_eps)
+
     def fused_allreduce_rmsnorm(
         self,
         input_: torch.Tensor,
