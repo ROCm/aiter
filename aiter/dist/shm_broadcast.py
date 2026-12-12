@@ -336,9 +336,20 @@ class MessageQueue:
             self.buffer = None
         ctx = getattr(self, "context", None)
         if ctx is not None:
-            # destroy() closes any sockets still open on this context
-            # (local/remote) and terminates its IO thread; linger=0 drops
-            # anything undelivered instead of blocking teardown.
+            # Close our own sockets before destroy(): destroy() finds a
+            # context's sockets through pyzmq's weakrefs, which GC has already
+            # cleared when it reclaims this queue from a reference cycle, so
+            # it would skip them and zmq_ctx_term() would wait on them forever.
+            # linger=0 drops anything undelivered instead of blocking teardown.
+            for sock in (
+                getattr(self, "local_socket", None),
+                getattr(self, "remote_socket", None),
+            ):
+                if sock is not None and not sock.closed:
+                    try:
+                        sock.close(linger=0)
+                    except Exception:  # noqa: BLE001, S110
+                        pass
             try:
                 ctx.destroy(linger=0)
             except Exception:  # noqa: BLE001, S110
