@@ -1043,6 +1043,17 @@ def _grouped_a8w4_tdm_moe(
             contiguous_m = min(_compact_rows, contiguous_m)
         max_m = contiguous_m
 
+    a2_preshuffled = a_preshuffled or bool(
+        _compact
+        and _a_preshuffle_requested
+        and inter_dim % 128 == 0
+        and tile_n % 64 == 0
+        and tile_m % 16 == 0
+        and tile_m2 % 16 == 0
+        and tile_k2 % 128 == 0
+        and contiguous_m % 16 == 0
+    )
+
     # Expert-Parallel (EP) wiring. ``topk_ids`` then carry GLOBAL expert ids; the
     # route kernel remaps them to local buckets via ``g2l_lut`` (sentinel E =
     # dropped/non-local route), casts the f32 route weights into ``_gather_w_buf``
@@ -1579,6 +1590,7 @@ def _grouped_a8w4_tdm_moe(
             ds_first_n=ds_first_n,
             mma_prio=mma_prio,
             stage1_quant_out=1,
+            out_preshuffled=int(a2_preshuffled),
             quant_scale=a2_scale,
             quant_wmma_rep=wmma_rep2,
             persistent_workers=persistent_workers,
@@ -1658,7 +1670,7 @@ def _grouped_a8w4_tdm_moe(
             quant_mode=_quant_mode,
             masked_m=None,
             topids_to_rows=None,
-            payload_preshuffled=a_preshuffled,
+            payload_preshuffled=a2_preshuffled,
             **_a2_activation_kw,
         )
 
@@ -1683,7 +1695,7 @@ def _grouped_a8w4_tdm_moe(
         n_warp=n_warp2,
         out_is_f16=out_is_f16,
         a_is_fp4=_a_is_fp4,
-        a_preshuffled=int(a_preshuffled),
+        a_preshuffled=int(a2_preshuffled),
         stage1_act=0,
         bias=_b2,
         num_buffers=num_buffers2,
@@ -1745,7 +1757,7 @@ def _grouped_a8w4_tdm_moe(
                         topids_to_rows=None,
                         out_payload=a2_payload,
                         out_scale=a2_scale,
-                        payload_preshuffled=a_preshuffled,
+                        payload_preshuffled=a2_preshuffled,
                         **_a2_activation_kw,
                     ),
                 )
@@ -1781,6 +1793,7 @@ def _grouped_a8w4_tdm_moe(
                         ds_first_n=ds_first_n,
                         mma_prio=mma_prio,
                         stage1_quant_out=1,
+                        out_preshuffled=int(a2_preshuffled),
                         quant_scale=a2_scale,
                         quant_wmma_rep=wmma_rep2,
                         persistent_workers=persistent_workers,
@@ -1872,7 +1885,7 @@ def _grouped_a8w4_tdm_moe(
                     n_warp=n_warp2,
                     out_is_f16=out_is_f16,
                     a_is_fp4=_a_is_fp4,
-                    a_preshuffled=int(a_preshuffled),
+                    a_preshuffled=int(a2_preshuffled),
                     stage1_act=0,
                     bias=_b2,
                     num_buffers=num_buffers2,
@@ -2462,6 +2475,22 @@ def grouped_gemm_gfx1250_a8w4(
             ),
         )
         q_dtype_a, cfg_row, _tdm_kw = tiles.q_dtype_a, tiles.cfg_row, tiles.tdm_kw
+        if _cctx is not None and _cctx.compact_layout and not _cctx.post_norm_combine:
+            from .kernels.mega_moe_gfx1250.s1f_ctl import s1f_prefill_config
+
+            tuned = s1f_prefill_config(
+                hidden_dim=model_dim,
+                inter_dim=inter_dim,
+                experts_per_rank=E,
+                topk=topk,
+                world_size=_cctx.world_size,
+                recv_bound=_csv_tokens,
+                dispatch_wire="fp4" if tiles.is_grouped_a4w4 else "fp8",
+                stage1_fused=_cctx.stage1_gemm1 is not None,
+                activation=activation,
+            )
+            if tuned is not None:
+                _tdm_kw.update(tuned)
         data_format = "fp4" if tiles.is_grouped_a4w4 else "a8w4"
         _grouped_dbg(lambda: f"eligible data_format={data_format}")
         if cfg_row is not None:

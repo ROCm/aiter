@@ -1156,3 +1156,41 @@ def test_resolve_grouped_tiles_falls_back_before_the_lookup(monkeypatch):
     assert [c["q_dtype_a"] for c in calls] == [dtypes.fp4x2, dtypes.fp8]
     assert (native.tdm_kw["a_preshuffle"], strict.tdm_kw["a_preshuffle"]) == (1, 0)
     assert native.align_m == strict.align_m == 32
+
+
+@pytest.mark.parametrize("tokens", [4095, 4096, 4097, 8192, 8193, 16384, 65536, 65537])
+def test_shared_prefill_range_keeps_scatter_reduce_storage(monkeypatch, tokens):
+    """The combine reader selects the panel ABI at arbitrary prefill widths,
+    and the wide-index producer remains eligible past the u16 boundary."""
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.combine_fused import (
+        _FusedScatterCombine,
+    )
+
+    monkeypatch.setenv("AITER_MEGA_S1F", "1")
+    monkeypatch.setenv("AITER_FLYDSL_EXPLICIT_VGPR_PARTITION", "1")
+    monkeypatch.setattr(s1f_ctl, "_s1f_cu_num", lambda: 256)
+    config = recipe.MegaMoEConfig(
+        recipe=recipe.MegaMoERecipe.from_legacy(
+            stage1_fused=True,
+            stage2_fused=True,
+            dispatch_wire="fp4",
+            combine_quant="none",
+        ),
+        geometry=recipe.MegaMoEGeometry(
+            rank=0,
+            world_size=4,
+            model_dim=7168,
+            inter_dim=2048,
+            experts=260,
+            topk=9,
+            max_tokens_per_rank=tokens,
+        ),
+    )
+    combine = _FusedScatterCombine(config)
+    assert not s1f_ctl.blocking_reasons(config)
+    if tokens >= 4096:
+        assert config.combine_slot_stride_for(0) == 14336
+        assert combine._bf16_panel_elems == 256 and combine._bf16_threads == 128
+    else:
+        assert config.combine_slot_stride_for(0) == 16384
+        assert combine._bf16_panel_elems == 0

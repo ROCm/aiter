@@ -159,6 +159,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     persistent_workers=0,
     rolled_drain=0,
     gemm_stage=None,
+    out_preshuffled=None,
     m_align=0,
     k_waves=1,
     persistent_contiguous_chunks=0,
@@ -193,12 +194,15 @@ def flydsl_grouped_gemm_a8w4_masked(
             "preshuffled A requires M and tile_m divisible by 16, K and "
             "tile_k divisible by 128, and no padded A row stride"
         )
-    if a_preshuffled and stage1_quant_out and (N % 256 or tile_n % 64):
+    if out_preshuffled is None:
+        out_preshuffled = bool(a_preshuffled and stage1_quant_out and stage1_act)
+    if out_preshuffled and (N % 256 or tile_n % 64):
         raise ValueError(
             "preshuffled MXFP4 quant output requires N divisible by 256 "
             "and tile_n divisible by 64"
         )
     from .kernels.mxfp4_preshuffle_gfx1250_tdm import (
+        SUPPORT_EXPLICIT_VGPR_PARTITION,
         launch_gemm_a8w4_tdm,
         launch_gemm_a8w4_tdm_ep,
     )
@@ -342,6 +346,42 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(stage2_scatter.world_size) if enable_ep_scatter else 0,
         int(stage2_scatter.combine_quant_bits) if enable_ep_scatter else 0,
     )
+    # Use this step's source-token count, not the padded receive capacity, so
+    # a small step in a prefill-sized arena keeps its existing specialization.
+    fixed_n_ep = (
+        enable_ep_scatter
+        and stage2_scatter.source_token_count >= 4096
+        and SUPPORT_EXPLICIT_VGPR_PARTITION
+        and not stage2_scatter.combine_quant_bits
+        and stage2_scatter.world_size == 4
+        and (N, K, n_experts, stage2_scatter.slot_stride_bytes)
+        == (7168, 2048, 65, 14336)
+        and a_is_fp4
+        and a_preshuffled
+        and not persistent_workers
+        and not stage1_act
+        and not stage1_quant_out
+        and not has_bias
+        and not row_major_ascale
+        and (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers)
+        == (256, 256, 256, 2, 2, 4)
+        and cluster_m == cluster_n == k_waves == 1
+        and tdm_spec[2] == 1
+    )
+    # Pinned EP4 prefill steps use a live-route grid from T4096 per rank.
+    # Explicit worker overrides keep their requested dispatch.
+    if (
+        fixed_n_ep
+        and stage == 2
+        and not any(
+            name in os.environ
+            for name in (
+                "AITER_FLYDSL_PERSISTENT_WORKERS",
+                "AITER_FLYDSL_PERSISTENT_WORKERS2",
+            )
+        )
+    ):
+        persistent_workers = 4096
     layout_spec = (
         int(row_major_ascale),
         int(a_row_stride_bytes),
@@ -352,6 +392,12 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(a_preshuffled),
         int(m_align),
         int(k_waves),
+    )
+    launch_spec = (
+        int(out_preshuffled),
+        int(N) if fixed_n_ep else 0,
+        int(SUPPORT_EXPLICIT_VGPR_PARTITION),
+        int(stage2_scatter.combine_panel_elems) if enable_ep_scatter else 0,
         int(bool(post_gemm2_rmsnorm)),
     )
     expert_tile_map_ptr = ptr_arg(
@@ -390,6 +436,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         float(situ_beta),
         float(situ_linear_beta),
         *layout_spec,
+        *launch_spec,
         expert_tile_map_ptr,
         *moe_spec,
         specialization_key=(
@@ -399,6 +446,8 @@ def flydsl_grouped_gemm_a8w4_masked(
             tdm_spec,
             ep_spec,
             layout_spec,
+            launch_spec,
+            out.device,
             moe_spec,
         ),
     )

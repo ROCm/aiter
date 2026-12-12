@@ -12,6 +12,7 @@ from ..combine import (
 )
 from ..combine import (
     COMBINE_LDS_BUDGET,
+    DIRECT_BLOCK_THREADS,
     _make_combine_direct_reduce,
     _make_combine_fused_reduce,
     _make_combine_fused_sync,
@@ -104,6 +105,25 @@ class _FusedScatterCombine:
         self.res = None
         self._post_norm = config.recipe.post_expert_norm
         self._zero_centered = config.recipe.post_expert_norm_zero_centered
+        self._bf16_panel_elems = (
+            256
+            if (
+                config.stage1_fused
+                and not self._post_norm
+                and config.max_tokens_per_rank >= 4096
+                and (
+                    config.hidden_dim,
+                    config.geometry.inter_dim,
+                    config.experts_per_rank,
+                    config.topk,
+                    config.world_size,
+                )
+                == (7168, 2048, 65, 9, 4)
+                and config.combine_slot_stride_for(0) == 14336
+            )
+            else 0
+        )
+        self._bf16_threads = 128 if self._bf16_panel_elems else DIRECT_BLOCK_THREADS
         self._tiles = {
             bits: _combine_tile(
                 topk=config.topk, hidden_dim=config.hidden_dim, quant_bits=bits
@@ -160,6 +180,9 @@ class _FusedScatterCombine:
                         hidden_dim=config.hidden_dim,
                         slot_stride_nbytes=config.combine_slot_stride_for(bits),
                         add_shared=add_shared,
+                        block_threads=self._bf16_threads,
+                        panel_elems=self._bf16_panel_elems,
+                        storage_slots=config.max_tokens_per_rank * config.topk,
                     )
                     continue
                 self._reduces[bits, add_shared] = _make_combine_fused_reduce(
@@ -215,6 +238,8 @@ class _FusedScatterCombine:
             **(batch.grouping.scatter_fields() if grouped else {}),
             combine_quant_bits=quant_bits,
             post_norm_combine=self._post_norm,
+            source_token_count=batch.routing.token_count,
+            combine_panel_elems=self._bf16_panel_elems if quant_bits == 0 else 0,
         )
         return _ComputeTarget(
             scatter=scatter, dispatch_context=scatter if grouped else None
@@ -288,7 +313,7 @@ class _FusedScatterCombine:
                 routing.token_count,
                 shared_ptr,
                 combine_direct_reduce_blocks(
-                    self.config.hidden_dim, routing.token_count
+                    self.config.hidden_dim, routing.token_count, self._bf16_threads
                 ),
                 stream,
             )

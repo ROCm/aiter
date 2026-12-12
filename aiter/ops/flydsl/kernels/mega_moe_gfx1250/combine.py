@@ -128,10 +128,12 @@ DIRECT_ELEMS_PER_LANE = 8
 DIRECT_BLOCK_THREADS = 512
 
 
-def combine_direct_reduce_blocks(hidden_dim, token_count):
+def combine_direct_reduce_blocks(
+    hidden_dim, token_count, block_threads=DIRECT_BLOCK_THREADS
+):
     """Grid of ``_make_combine_direct_reduce`` for ``token_count`` tokens (>= 1)."""
     lanes = max(int(token_count), 1) * (hidden_dim // DIRECT_ELEMS_PER_LANE)
-    return (lanes + DIRECT_BLOCK_THREADS - 1) // DIRECT_BLOCK_THREADS
+    return (lanes + block_threads - 1) // block_threads
 
 
 def _make_combine_direct_reduce(
@@ -140,6 +142,9 @@ def _make_combine_direct_reduce(
     hidden_dim,
     slot_stride_nbytes,
     add_shared=False,
+    block_threads=DIRECT_BLOCK_THREADS,
+    panel_elems=0,
+    storage_slots=0,
 ):
     """Stage B for the bf16 wire without the LDS round trip.
 
@@ -158,13 +163,15 @@ def _make_combine_direct_reduce(
     """
     topk = experts_per_token
     EPL = DIRECT_ELEMS_PER_LANE
-    lanes = DIRECT_BLOCK_THREADS
+    lanes = block_threads
     lanes_per_tok = hidden_dim // EPL
     if hidden_dim % EPL:
         raise ValueError(f"hidden_dim must be a multiple of {EPL}")
     if slot_stride_nbytes % 16:
         raise ValueError("the slot stride must keep each lane's b128 aligned")
     stride_e = slot_stride_nbytes // 2
+    if panel_elems and (hidden_dim % panel_elems or storage_slots <= 0):
+        raise ValueError("BF16 panels need whole hidden panels and storage slots")
 
     @flyc.kernel(known_block_size=[lanes, 1, 1])
     def ep_combine_fused(
@@ -187,13 +194,20 @@ def _make_combine_direct_reduce(
         tok = g // lanes_per_tok
         e0 = (g % lanes_per_tok) * EPL
         if tok < cur_rank_num_token:
-            in_off = fx.Int64(tok) * fx.Int64(topk * stride_e) + fx.Int64(e0)
+            if const_expr(panel_elems):
+                in_off = (
+                    fx.Int64(e0 // panel_elems) * fx.Int64(storage_slots * panel_elems)
+                    + fx.Int64(tok) * fx.Int64(topk * panel_elems)
+                    + fx.Int64(e0 % panel_elems)
+                )
+            else:
+                in_off = fx.Int64(tok) * fx.Int64(topk * stride_e) + fx.Int64(e0)
             row_off = fx.Int64(tok) * fx.Int64(hidden_dim) + fx.Int64(e0)
             # All loads first, so a lane has topk (+1) b128 in flight at once.
             raws = [
                 fx.Vector(
                     fx.generic_load(
-                        fx.add_offset(inp_iter, in_off + k * stride_e),
+                        fx.add_offset(inp_iter, in_off + k * (panel_elems or stride_e)),
                         count=8,
                         nontemporal=True,
                     )

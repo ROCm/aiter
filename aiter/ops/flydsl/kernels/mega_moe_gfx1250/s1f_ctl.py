@@ -107,6 +107,7 @@ _S1F_MAX_RECV_BY_SHAPE: dict = {
     (16, 6): 1 << 30,
     (2, 7): 1 << 30,
     (4, 7): 1 << 30,
+    (4, 9): 1 << 30,
 }
 
 
@@ -142,9 +143,84 @@ def _s1f_packed_a_ok(config) -> bool:
     return s1f_packed_a_fits(config.dispatch_token_nbytes, config.dispatch_scale_nbytes)
 
 
+def s1f_prefill_config(
+    *,
+    hidden_dim,
+    inter_dim,
+    experts_per_rank,
+    topk,
+    world_size,
+    recv_bound,
+    dispatch_wire,
+    stage1_fused,
+    activation,
+):
+    """Accepted EP4 shared-expert prefill tiles; other shapes use their CSV."""
+    if (
+        not stage1_fused
+        or not read_s1f_mode()
+        or dispatch_wire != "fp4"
+        or activation != ActivationType.Silu
+        or (hidden_dim, inter_dim, experts_per_rank, topk, world_size)
+        != (7168, 2048, 65, 9, 4)
+        or int(recv_bound) < 16384
+        or os.environ.get("AITER_FLYDSL_EXPLICIT_VGPR_PARTITION", "1") != "1"
+    ):
+        return None
+    return {
+        "tile_m": 256,
+        "tile_n": 256,
+        "tile_k": 256,
+        "m_warp": 2,
+        "n_warp": 2,
+        "num_buffers": 3,
+        "tile_m2": 256,
+        "tile_n2": 256,
+        "tile_k2": 256,
+        "m_warp2": 2,
+        "n_warp2": 2,
+        "num_buffers2": 4,
+        "a_preshuffle": 1,
+        "cluster_m": 1,
+        "cluster_n": 1,
+        "cluster_m2": 1,
+        "cluster_n2": 1,
+        "waves_per_tensor_tdm2": 4,
+        "next_stage_prefetch": 1,
+        "tdm_as_in_prologue": 0,
+        "tdm_b_th": 0,
+        "lds_soa_load_interleave": 0,
+    }
+
+
+def _s1f_shared_prefill(config, recv_bound):
+    return (
+        s1f_prefill_config(
+            hidden_dim=config.hidden_dim,
+            inter_dim=config.geometry.inter_dim,
+            experts_per_rank=config.experts_per_rank,
+            topk=config.topk,
+            world_size=config.world_size,
+            recv_bound=recv_bound,
+            dispatch_wire=config.dispatch_wire,
+            stage1_fused=config.stage1_fused,
+            activation=config.recipe.compute.activation,
+        )
+        is not None
+    )
+
+
 def _s1f_gemm_opts(config, tile_m: int) -> dict:
     """_S1F_GEMM_OPTS for tile_m, or none of them where packed A does not fit
     (the others pay off only with it)."""
+    if int(tile_m) == 256 and _s1f_shared_prefill(config, config.max_recv):
+        return {
+            "out_preshuffled": 1,
+            "next_stage_prefetch": 0,
+            "lds_soa": 0,
+            "pair_cluster_n": 2,
+            "num_buffers": 4,
+        }
     opts = _S1F_GEMM_OPTS.get(int(tile_m), {})
     if opts.get("a_preshuffled") and not _s1f_packed_a_ok(config):
         return {}
@@ -155,6 +231,8 @@ def s1f_prefill_tile(config, recv_bound: int) -> int:
     """GEMM1 tile_m the stage-1 kernel runs for this recv bound instead of the
     CSV's, or 0. ``AITER_MEGA_S1F_PREFILL_RECV`` overrides the bound (0: off).
     Never widens a shape whose packed A does not fit."""
+    if _s1f_shared_prefill(config, recv_bound):
+        return 256
     if not read_s1f_mode() or not _s1f_packed_a_ok(config):
         return 0
     env = os.environ.get("AITER_MEGA_S1F_PREFILL_RECV", "").strip()
@@ -171,6 +249,8 @@ def _s1f_warps(config, tile_m: int) -> tuple:
         if m * n != 4:
             raise ValueError(f"AITER_MEGA_S1F_WARPS={env!r} must be a 4-wave grid")
         return m, n
+    if int(tile_m) == 256 and _s1f_shared_prefill(config, config.max_recv):
+        return 2, 2
     if not _s1f_packed_a_ok(config):
         return 1, 4
     return _S1F_WARPS.get(int(tile_m), (1, 4))
@@ -240,7 +320,9 @@ def blocking_reasons(config) -> list:
         reasons.append(f"world_size {config.world_size} > 16 (16-bit source mask)")
     if config.experts_per_rank > 255:
         reasons.append(f"{config.experts_per_rank} experts per rank > 255")
-    if config.max_tokens_per_rank > 0xFFFF:
+    if config.max_tokens_per_rank > 0xFFFF and not _s1f_shared_prefill(
+        config, config.max_recv
+    ):
         reasons.append(f"max_tokens_per_rank {config.max_tokens_per_rank} > 65535")
     wire = _wire_row(config)
     if wire > 0xFFFF:
@@ -557,7 +639,9 @@ class _Stage1Fusion:
     ):
         from .s1f_stage1 import make_s1f_stage1
 
+        opts = dict(_s1f_gemm_opts(self.d.config, tile_m))
         key = (
+            tuple(sorted(opts.items())),
             tile_m,
             producers,
             group_m,
@@ -570,6 +654,7 @@ class _Stage1Fusion:
         if launch is None:
             d, config = self.d, self.d.config
             num_buffers, ctas_per_cu = _S1F_VARIANTS[tile_m]
+            num_buffers = opts.pop("num_buffers", num_buffers)
             m_warp, n_warp = _s1f_warps(config, tile_m)
             launch = make_s1f_stage1(
                 rank=config.rank,
@@ -600,7 +685,7 @@ class _Stage1Fusion:
                 tdm_b_th=tdm_b_th,
                 m_warp=m_warp,
                 n_warp=n_warp,
-                **_s1f_gemm_opts(config, tile_m),
+                **opts,
             )
             self.launches[key] = launch
         return launch
@@ -625,7 +710,16 @@ class _Stage1Fusion:
         # Calling the @flyc.jit launcher rebuilds its cache key on every launch
         # (~110 us/layer of host time in eager prefill). Its tensor arguments
         # are layout-dynamic, so only their dtype and rank pick the artifact.
-        spec = tuple((a.dtype, a.dim()) for a in args if isinstance(a, torch.Tensor))
+        spec = tuple(
+            (
+                str(a.device),
+                a.dtype,
+                a.dim(),
+                tuple(i for i, stride in enumerate(a.stride()) if stride == 1),
+            )
+            for a in args
+            if isinstance(a, torch.Tensor)
+        )
         _run_compiled(launch, *args, specialization_key=spec)
 
     def _precompile(
