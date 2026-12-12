@@ -6,13 +6,12 @@ Each point gives the decode requests per rank; a request is 8 DSpark verify rows
 Every rank takes distinct captured requests of the layer (MoE input hidden states,
 topk ids and weights as the server routed them), so the cross-rank routing is real.
 The instance is the one ATOM builds: a8w4 (--quant a4w4: MXFP4 activations), --mtpr 512,
-swiglu_limit 7, staged route unless --routed (fused small-input route), --combine-wire. Weights are random MXFP4: the op streams
-them, its time does not depend on their values. Per point it reports the graph-replay
-time of one call (median of --trials replays of a --calls-call graph, max over ranks),
-the relL2 against an emulation of the op's own activation quantization (the error
-check: MXFP8 input and GEMM1 output; a4w4: MXFP4 input, and an MXFP4 GEMM1 output on
-the staged route, MXFP8 on the fused one), the relL2 against the fp32 reference of its
-activation, and the rows each rank receives.
+swiglu_limit 7, --combine-wire. Weights are random MXFP4: the op streams them, its time
+does not depend on their values. Per point it reports the graph-replay time of one call
+(median of --trials replays of a --calls-call graph, max over ranks), the relL2 against
+an emulation of the op's own activation quantization (the error check: MXFP8 input and
+GEMM1 output; a4w4: MXFP4 input and an MXFP8 GEMM1 output), the relL2 against the fp32
+reference of its activation, and the rows each rank receives.
 With --baseline, a point whose emulation error exceeds the baseline run's largest
 one fails the run.
 
@@ -34,7 +33,6 @@ import torch
 import torch.distributed as dist
 
 from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import ROUTE_STAGED
 
 NET = T.NETWORKS["m31"]
 ROWS_PER_REQ = 8
@@ -98,9 +96,6 @@ def main():
     p.add_argument("--points", default="", help="JSON {name: [requests per rank]}")
     p.add_argument("--mtpr", type=int, default=512)
     p.add_argument(
-        "--routed", action="store_true", help="build routed=True, pass max_tokens"
-    )
-    p.add_argument(
         "--combine-wire",
         choices=("auto", "bf16"),
         default="auto",
@@ -135,7 +130,6 @@ def main():
         w2=w2,
         w2_scale=w2s,
         max_tok_per_rank=args.mtpr,
-        routed=args.routed,
         # auto is the default; leaving it out also runs on kernels without the option.
         **({"combine_wire": args.combine_wire} if args.combine_wire != "auto" else {}),
         **{**NET, "act": args.act},
@@ -146,16 +140,14 @@ def main():
         for name, counts in points.items():
             x, w, ids = point_inputs(reqs, counts, rank, args.seed, device)
             max_tokens = max(counts) * ROWS_PER_REQ
-            kw = {"max_tokens": max_tokens} if args.routed else {}
 
-            def fn(x=x, w=w, ids=ids, kw=kw):
-                return moe.forward(x, w, ids, **kw)
+            def fn(x=x, w=w, ids=ids, max_tokens=max_tokens):
+                return moe.forward(x, w, ids, max_tokens=max_tokens)
 
             out = fn()[: x.shape[0]].clone()
             T._barrier()
-            route = moe._route(x.shape[0], kw.get("max_tokens"))[0]
-            a = moe._a_dtype
-            quantize = (a, a if route == ROUTE_STAGED else "fp8")
+            route = moe._route(x.shape[0], max_tokens)[0]
+            quantize = (moe._a_dtype, "fp8")
             rel = T._rel_l2(out, T._moe_reference(moe, x, w, ids, ref_w))
             emul = T._rel_l2(out, T._moe_reference(moe, x, w, ids, ref_w, quantize))
             us = T._time_replays(fn, args.calls, args.trials, device)

@@ -48,7 +48,14 @@ from ..tensor_shim import (
     ptr_buf_tensor,
     torch_stream,
 )
-from .dispatch import _increment_i32, _wave_inclusive_scan_i32, _wave_reduce_max_i32
+from .dispatch import (
+    _dispatch_dtype,
+    _increment_i32,
+    _validate_dispatch_capacity,
+    _wave_inclusive_scan_i32,
+    _wave_reduce_max_i32,
+    stage1_output_buffers,
+)
 from .gemm1 import _LdsF32View, build_fused_gemm1
 from .gemm2 import (
     _resolve_g2_knobs,
@@ -80,11 +87,6 @@ from .mega_moe_fused_gemm import (
     AddrBuffer,
     load_at,
     store_at,
-)
-from .mega_moe_stage1 import (
-    _dispatch_dtype,
-    _validate_dispatch_capacity,
-    stage1_output_buffers,
 )
 from .mega_moe_stage2 import (
     _SC0_SC1_CACHE,
@@ -6279,16 +6281,14 @@ class LargeMRuntime:
     # fmt: off
     def __init__(self, *, rank: int, world_size: int, model_dim: int, inter_dim: int, experts: int, topk: int,
         quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
-        max_tok_per_rank: int, mega_scheme: str = "fixedslot", swiglu_limit: float = 0.0,
+        max_tok_per_rank: int, swiglu_limit: float = 0.0,
         state_slots: int = 1, payload_arena=None, s1_output_arena=None, combine_input=None,
-        quant_buffers=None, device: int | None = None, act: str = "silu", situ_beta: float = 1.0,
+        device: int | None = None, act: str = "silu", situ_beta: float = 1.0,
         situ_linear_beta: float = 1.0, bf16_wire: bool = False):
     # fmt: on
-        """``payload_arena`` / ``s1_output_arena`` / ``combine_input`` / ``quant_buffers``:
-        storage shared by the routes of one MegaMoEV2 (see GroupMajorPayloadArena,
-        stage1_output_buffers and FlyDSLDispatchCombineIntraNodeOp; the quant buffers are
-        the FP8 (a8w4) or packed FP4 (a4w4) rows and E8M0 scales of max_tok_per_rank
-        inputs); None allocates. The GEMM1 output is FP8 for both quants."""
+        """``payload_arena`` / ``s1_output_arena`` / ``combine_input``: storage shared by the routes of one
+        MegaMoEV2 (see GroupMajorPayloadArena, stage1_output_buffers and FlyDSLDispatchCombineIntraNodeOp); None
+        allocates. The GEMM1 output is FP8 for both quants."""
         if quant not in FUSED_QUANTS:
             raise ValueError(f"LargeMRuntime supports quant in {FUSED_QUANTS}")
         if experts % world_size != 0:
@@ -6322,7 +6322,7 @@ class LargeMRuntime:
         # Packed FP4 rows hold two values a byte; the quant kernel writes them as uint8.
         self._a_row_bytes = self.model_dim // 2 if self._a_dtype == "fp4" else self.model_dim
         self._quant_dtype = torch.uint8 if self._a_dtype == "fp4" else torch.float8_e4m3fn
-        # A call launches the config of its EP-wide max_tokens (the capacity's without it); the buffers below are
+        # A call launches the config of its EP-wide max_tokens; the buffers below are
         # sized by the capacity's, so every bucket keeps its runtime-level knobs.
         runtime_knobs = large_m_runtime_knobs(self._select_config(self.mtpr))
         self._bucket_configs = tuple(
@@ -6360,7 +6360,7 @@ class LargeMRuntime:
             num_experts_per_token=self.topk, combine_dtype=torch.bfloat16,
             dispatch_dtype=_dispatch_dtype(self._a_dtype), scale_dim=self._s1_scale_dim, scale_type_size=1,
             enable_std_moe=False, enable_group_major=True, gm_unit_size=self.GM_UNIT_SIZE,
-            gm_scheme=mega_scheme, gm_compact=self.GM_COMPACT,
+            gm_compact=self.GM_COMPACT,
             gm_indexed_payload=self.indexed_payload(world_size=self.world_size, model_dim=self.model_dim,
                 inter_dim=self.inter_dim, experts=self.experts, topk=self.topk, max_tok_per_rank=self.mtpr,
                 a_dtype=self._a_dtype),
@@ -6395,14 +6395,11 @@ class LargeMRuntime:
         self.w2 = w2
         self.w2_scale = w2_scale
         self._build_fused_stage1(w1, w1_scale)
-        if quant_buffers is None:
-            quant_buffers = (
-                torch.empty((self.mtpr, self._a_row_bytes), dtype=self._quant_dtype, device=self.dev),
-                torch.empty((self.mtpr, self._s1_scale_dim), dtype=torch.uint8, device=self.dev),
-            )
-        self._quant_x, self._quant_scale = quant_buffers
-        # per_1x32_mx_quant writes FP4 rows as bytes.
-        self._quant_x = self._quant_x.view(self._quant_dtype)
+        # The quantized input rows (packed FP4 rows as bytes, as per_1x32_mx_quant writes them) and E8M0 scales.
+        self._quant_x, self._quant_scale = (
+            torch.empty((self.mtpr, self._a_row_bytes), dtype=self._quant_dtype, device=self.dev),
+            torch.empty((self.mtpr, self._s1_scale_dim), dtype=torch.uint8, device=self.dev),
+        )
         self._build_stage2_invariants()
         self._allocate_fused_counters()
         self.select_layer_state(0)
@@ -6643,12 +6640,11 @@ class LargeMRuntime:
         self._active_config = config
         return config
 
-    def launch_config(self, max_tokens: int | None = None) -> MegaMoEConfig:
+    def launch_config(self, max_tokens: int) -> MegaMoEConfig:
         """Config of a call whose largest EP rank has ``max_tokens`` rows. Launch geometry, tile_m and producer
         counts are part of the cross-rank wire protocol, so every rank selects the config of the call's EP-wide
-        max_tokens (the MTPR without it), at least LARGE_M_MIN_TOKENS."""
-        tokens = self.mtpr if max_tokens is None else int(max_tokens)
-        return self._config_for(max(tokens, LARGE_M_MIN_TOKENS))
+        max_tokens, at least LARGE_M_MIN_TOKENS."""
+        return self._config_for(max(int(max_tokens), LARGE_M_MIN_TOKENS))
 
     def _run_fused_stage1(self, x, wts, scales, topk_ids, stream, config: MegaMoEConfig, *, preload=False,
         comb_out=None, shared=None):
@@ -6795,7 +6791,7 @@ class LargeMRuntime:
         shared=None):
         if not 0 <= run_tokens <= self.mtpr:
             raise ValueError(f"run_tokens={run_tokens} outside [0, {self.mtpr}]")
-        if max_tokens is not None and not run_tokens <= max_tokens <= self.mtpr:
+        if not run_tokens <= max_tokens <= self.mtpr:
             raise ValueError(f"max_tokens={max_tokens} must be in [{run_tokens}, {self.mtpr}]")
         config = self.launch_config(max_tokens)
         self._active_config = config
@@ -6948,9 +6944,9 @@ class LargeMRuntime:
                         self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True,
                             comb_out=x_bf16, shared=(sh_split, None, 0))
 
-    def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, max_tokens=None, shared_in=None):
+    def forward(self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True, shared_in=None):
         """``max_tokens``: the call's row count on its largest EP rank, identical on every rank; it selects the
-        launch config (None: the capacity's).
+        launch config.
 
         ``shared_in``: a weights.SharedExpertInput for which ``shared_in_ready`` holds. The output is then a new
         ``[rows, model_dim]`` tensor, ``routed + shared`` bit for bit ``routed + shared_in.dense()``: the shared

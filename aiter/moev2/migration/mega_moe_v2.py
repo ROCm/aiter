@@ -3,14 +3,13 @@
 """Path `mega_moe_v2`: `MegaMoEV2.forward` (gfx950, EP).
 
 The plan is one segment, `mega_moe_v2`, over the instance: `forward` runs its steps in
-legacy's order (the call's route, the shared expert's handling, the launch stream,
-then the route's runtime or the staged steps), with the instance's own kernels and
-bundle entries. `claims`: a gfx950 device; elsewhere the call stays legacy.
+legacy's order (the call's fused route, the shared expert's handling, the launch
+stream, then the route's runtime), with the instance's own kernels. `claims`: a gfx950
+device; elsewhere the call stays legacy.
 
-`MegaMoEV2Template` serves the segment to `MoeEngine` with one instance (routed, or
-staged with `routed=False`) and a caller's per-layer handling: the shared-expert
-route, then the layer's weights bound, then the forward with the bucket's
-`max_tokens` (routed only).
+`MegaMoEV2Template` serves the segment to `MoeEngine` with one instance and a caller's
+per-layer handling: the shared-expert route, then the layer's weights bound, then the
+forward with the bucket's `max_tokens`.
 """
 
 import functools
@@ -96,48 +95,17 @@ def _forward_shared(segment, route, call):
 
 
 def _forward_route(segment, route, call, stream):
-    if stream is None:
-        return _launch_route(segment, route, call, torch.cuda.current_stream())
-    launch_stream = _torch_stream(stream)
-    with torch.cuda.stream(launch_stream):
-        return _launch_route(segment, route, call, launch_stream)
-
-
-def _launch_route(segment, route, call, stream):
-    """The route's launches on `stream` (the current torch stream)."""
+    """The route's launches on `stream` (None: the current one)."""
     cfg = _config()
     x, wts, ids = call["x"], call["wts"], call["topk_ids"]
     slice_output = call["slice_output"]
     kind, capacity = route
-    if kind == cfg.ROUTE_LARGE_M:
-        return segment.large_m().forward(
-            x, wts, ids, slice_output=slice_output, max_tokens=call["max_tokens"]
-        )
-    if kind == cfg.ROUTE_SMALL_M:
+    with torch.cuda.stream(_torch_stream(stream)):
+        if kind == cfg.ROUTE_LARGE_M:
+            return segment.large_m().forward(
+                x, wts, ids, slice_output=slice_output, max_tokens=call["max_tokens"]
+            )
         return segment.small_m(capacity).forward(x, wts, ids, slice_output=slice_output)
-    run_tokens = segment.check(x, wts, ids)
-    if segment.fixed_slot():
-        x_q, scales = segment.quantize(x, run_tokens)
-        return _joint(segment, call, x_q, scales, run_tokens, stream)
-    config = segment.select(run_tokens)
-    x_q, scales = segment.prepare_compact(x, ids, run_tokens, config, stream)
-    return _joint(segment, call, x_q, scales, run_tokens, stream, config, True)
-
-
-def _joint(segment, call, x, scales, run_tokens, stream, config=None, prepared=False):
-    """Stage 1 and stage 2 of the staged route; combine skips the -1 slots only when
-    the caller says ids may be -1."""
-    if config is None:
-        config = segment.select(run_tokens)
-    ids = call["topk_ids"]
-    segment.stage1(x, scales, call["wts"], ids, stream, config, prepared)
-    return segment.stage2(
-        run_tokens,
-        stream,
-        call["slice_output"],
-        config,
-        ids if call["mask_invalid_slots"] else None,
-    )
 
 
 def run(call):
@@ -158,13 +126,12 @@ class MegaMoEV2Template(PlanSource):
     last) and each token one more route, appended by the engine
     (`routing.shared_route`). `max_tokens_per_rank`: the instance's capacity, the
     largest `StepInfo.max_tokens_across_ranks` (a power of two). The other fields are
-    the constructor's; `routed` (default True, as the constructor's) builds the small-
-    and large-input routes the layout supports, `routed=False` the staged route only.
-    `mask_invalid_slots`: the forward argument (None or False: off).
+    the constructor's: the instance builds the small- and large-input routes of its
+    layout.
 
     One instance. A bucket's forwards pass `max_tokens` = the bucket's padded count
     (at most the capacity; legacy's graph-padding bound, the same on every rank), so the
-    bucket has one route (`route` in its plan); without `routed`, the staged route.
+    bucket has one route (`route` in its plan).
     Optional side input `shared_in` (a `SharedExpertInput`; not with
     `fuse_shared_expert`). The result is a view of the route's output buffer, which the
     next forward overwrites (a new tensor where the large-input route adds `shared_in`).
@@ -182,17 +149,13 @@ class MegaMoEV2Template(PlanSource):
     topk: int
     max_tokens_per_rank: int
     quant: str = "a8w4"
-    mega_scheme: str = "fixedslot"
-    stage2_p2p_quant: str = "auto"
     swiglu_limit: float = 0.0
-    fanout_masks: tuple = ()
     act: str = "silu"
     situ_beta: float = 1.0
     situ_linear_beta: float = 1.0
     small_m_mtprs: tuple | None = None
-    routed: bool = True
+    combine_wire: str = "auto"
     fuse_shared_expert: bool = False
-    mask_invalid_slots: bool | None = None
 
     serves_parallel = True
 
@@ -210,7 +173,6 @@ class MegaMoEV2Template(PlanSource):
         if self.weights.bias1 is not None or self.weights.bias2 is not None:
             # The instance has no biases: `_build` and `bind` would drop them.
             raise NotImplementedError(f"{NAME}: MegaMoEV2 has no bias1 or bias2")
-        self.fanout_masks = tuple(int(mask) for mask in self.fanout_masks)
         if self.small_m_mtprs is not None:
             self.small_m_mtprs = tuple(int(c) for c in self.small_m_mtprs)
         self.routed_per_rank = self.experts // self.world_size
@@ -258,15 +220,12 @@ class MegaMoEV2Template(PlanSource):
             topk=self.topk + shared,
             quant=self.quant,
             max_tok_per_rank=self.max_tokens_per_rank,
-            mega_scheme=self.mega_scheme,
-            stage2_p2p_quant=self.stage2_p2p_quant,
             swiglu_limit=float(self.swiglu_limit),
-            fanout_masks=self.fanout_masks,
             act=self.act,
             situ_beta=float(self.situ_beta),
             situ_linear_beta=float(self.situ_linear_beta),
             small_m_mtprs=self.small_m_mtprs,
-            routed=bool(self.routed),
+            combine_wire=self.combine_wire,
         )
 
     def bundle_plan(self):
@@ -283,14 +242,14 @@ class MegaMoEV2Template(PlanSource):
 
     def segment(self) -> MegaMoEV2Segment:
         if self._segment is None:
-            expected = structure(self.bundle_plan())
+            expected = structure(self.bundle_plan(), self.combine_wire)
             self._segment = MegaMoEV2Segment.for_spec(self.spec(), self.weights)
             self._segment.expected = expected
         return self._segment
 
-    def max_tokens(self, bucket: int):
-        """The `max_tokens` the bucket's forwards pass (None: the staged route)."""
-        return min(bucket, self.max_tokens_per_rank) if self.routed else None
+    def max_tokens(self, bucket: int) -> int:
+        """The `max_tokens` the bucket's forwards pass."""
+        return min(bucket, self.max_tokens_per_rank)
 
     def resolve(self, bucket: int, graph_capture: bool) -> BucketPlan:
         if bucket > self.max_tokens_per_rank:
@@ -301,22 +260,13 @@ class MegaMoEV2Template(PlanSource):
         segment = self.segment()
         plan = self.bundle_plan()
         max_tokens = self.max_tokens(bucket)
-        if max_tokens is None:
-            kind, capacity = _config().ROUTE_STAGED, plan.mtpr
-        else:
-            kind, capacity = plan.route_for(max_tokens)
-            if kind == _config().ROUTE_STAGED:
-                raise NotImplementedError(
-                    f"{NAME}: bucket {bucket}: no fused route takes max_tokens={max_tokens} "
-                    f"({_config().unfused_reason(plan)})"
-                )
-        params = structure(plan).replace(route=f"{kind}:{capacity}")
+        kind, capacity = plan.route_for(max_tokens)
+        params = structure(plan, self.combine_wire).replace(route=f"{kind}:{capacity}")
         moe_plan = MoePlan((SegmentChoice(segment, params),), "default")
         identity = _canonical(
             {
                 "spec": segment.spec,
                 "fuse_shared_expert": bool(self.fuse_shared_expert),
-                "mask_invalid_slots": self.mask_invalid_slots,
                 "max_tokens": max_tokens,
                 "structure": dict(params),
             }
@@ -387,7 +337,6 @@ class MegaMoEV2Template(PlanSource):
             "topk_ids": topk_ids,
             "stream": None,
             "slice_output": True,
-            "mask_invalid_slots": self.mask_invalid_slots,
             "max_tokens": max_tokens,
             "shared_in": side.get("shared_in"),
         }

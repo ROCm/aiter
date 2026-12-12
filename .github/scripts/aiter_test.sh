@@ -59,7 +59,6 @@ else
 fi
 
 skip_tests=(
-    "op_tests/multigpu_tests/bench_mega_moe_v2.py"
     "op_tests/multigpu_tests/bench_attention_a2a.py"
     "op_tests/multigpu_tests/test_megamoe_internode.py"
     "op_tests/multigpu_tests/test_wide_ep_moe.py"
@@ -254,7 +253,7 @@ for file in "${sharded_files[@]}"; do
             # (V4-Pro concurrency 128 / 4096, V4.1-Flash 128 / 1024: the small-
             # and large-input routes), layer rebinding and CUDA graph replay on
             # V4-Pro, and the draft MoE's BF16 return. --suite routes / size are
-            # the full runs (staged route, shared_in, edges), by hand.
+            # the full runs (every route and capacity, shared_in, edges), by hand.
             # Needs an 8-XCD gfx950 and mori.
             test_cmd=(
                 timeout 60m

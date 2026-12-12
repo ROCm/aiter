@@ -443,27 +443,6 @@ AOT_CACHES = {
         ),
     },
     # gfx950 intranode MegaMoE
-    "mega_moe_prepare": {
-        "sources": (
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/quant_utils.py",
-            "kernels/mega_moe/dispatch.py",
-            "kernels/mega_moe/quant.py",
-        ),
-    },
-    "mega_moe_stage1_bundle": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/mega_moe/dispatch.py",
-            "kernels/mega_moe/gemm1.py",
-            "kernels/mega_moe/gemm_util.py",
-            "kernels/mega_moe/mega_moe_config.py",
-        ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
-    },
     "mega_moe_small_m_stage1": {
         "sources": (
             "kernels/act.py",
@@ -481,13 +460,11 @@ AOT_CACHES = {
             "kernels/mega_moe/gemm_util.py",
             "kernels/mega_moe/mega_moe_config.py",
             "kernels/mega_moe/mega_moe_fused_gemm.py",
-            "kernels/mega_moe/mega_moe_stage1.py",
             "kernels/mega_moe/mega_moe_stage2.py",
             "kernels/mega_moe/quant.py",
             "kernels/mega_moe/v41_shared_expert.py",
             "kernels/mega_moe/weights.py",
         ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
     },
     "mega_moe_large_m_stage1": {
         "sources": (
@@ -506,45 +483,14 @@ AOT_CACHES = {
             "kernels/mega_moe/gemm_util.py",
             "kernels/mega_moe/mega_moe_config.py",
             "kernels/mega_moe/mega_moe_fused_gemm.py",
-            "kernels/mega_moe/mega_moe_stage1.py",
             "kernels/mega_moe/mega_moe_stage2.py",
             "kernels/mega_moe/quant.py",
             "kernels/mega_moe/v41_shared_expert.py",
             "kernels/mega_moe/weights.py",
         ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
-    },
-    "mega_moe_stage2": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/layout_utils.py",
-            "kernels/mxfp4_gemm_common.py",
-            "kernels/mega_moe/gemm2.py",
-            "kernels/mega_moe/gemm_util.py",
-        ),
-    },
-    "mega_moe_stage2_aligned_pair": {
-        "sources": (
-            "kernels/act.py",
-            "kernels/communication_ops_utils.py",
-            "kernels/dpp_utils.py",
-            "kernels/layout_utils.py",
-            "kernels/mxfp4_gemm_common.py",
-            "kernels/mega_moe/gemm2.py",
-            "kernels/mega_moe/gemm_util.py",
-            "kernels/mega_moe/mega_moe_stage2.py",
-        ),
     },
     "mega_moe_mx_quant": {
         "sources": ("kernels/quant_utils.py",),
-    },
-    "mega_moe_combine": {
-        "sources": (
-            "kernels/communication_ops_utils.py",
-            "kernels/flydsl_dispatch_combine_intranode_kernel.py",
-        ),
     },
 }
 

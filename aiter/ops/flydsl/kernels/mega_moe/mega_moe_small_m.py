@@ -44,7 +44,12 @@ from ..tensor_shim import (
     buf_copy_store,
     ptr_buf_tensor,
 )
-from .dispatch import _wave_inclusive_scan_i32, _wave_reduce_max_i32
+from .dispatch import (
+    _dispatch_dtype,
+    _wave_inclusive_scan_i32,
+    _wave_reduce_max_i32,
+    stage1_output_buffers,
+)
 from .gemm_ring import (
     gemm1_ring_lds_bytes,
     gemm2_ring_lds_bytes,
@@ -65,10 +70,6 @@ from .mega_moe_config import (
     small_m_max_mtpr,
 )
 from .mega_moe_fused_gemm import AddrBuffer, load_at, store_at
-from .mega_moe_stage1 import (
-    _dispatch_dtype,
-    stage1_output_buffers,
-)
 from .mega_moe_stage2 import (
     _SC0_SC1_CACHE,
     Stage2Meta,
@@ -734,7 +735,7 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
     ``shared_add`` (not with tok_done): ``arg_out`` already holds this rank's shared-expert rows, written by its CTAs
     before their tickets; a reducer loads them with the routes' rows and adds the routed sum (see _fc_store_row).
 
-    Matches ep_combine_intranode(skip_stage1=True, bf16): out[t] = bf16(sum_k f32(inp[t * topk + k])), where an
+    Computes out[t] = bf16(sum_k f32(inp[t * topk + k])), where an
     invalid (-1) slot ``k`` of ``idx`` contributes zero.
     """
     row_i32 = N_OUT * 2 // 4
@@ -1900,7 +1901,7 @@ def compile_mega_moe_stage1(
         # spend most of its GEMM2 sending; the other ranks keep BF16 rows.
         fp8_rows = (plan_low >> fx.Int32(_PLAN_FP8_ROWS_BIT)) & fx.Int32(1)
         if const_expr(tok_done or bf16_rows_always):
-            # bf16_rows_always: every rank returns BF16 rows (the layout's staged route's return).
+            # bf16_rows_always: every rank returns BF16 rows (BF16_RETURN_LAYOUTS).
             fp8_rows = fx.Int32(0)
         tok_off = tok_reset = fx.Int64(0)
         if const_expr(tok_counters):

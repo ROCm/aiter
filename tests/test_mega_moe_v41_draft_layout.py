@@ -5,8 +5,8 @@ EP1 layouts (16 / 32 / 64 / 128 experts a rank) on the fused routes -- no GPU ne
 
 Calls up to 1024 rows a rank (SMALL_M_LAYOUT_MAX_MTPR) take the small-input route, larger ones the large-input
 route, whose configs send BF16 rows (large_m_bf16_wire). Every route returns BF16 rows (BF16_RETURN_LAYOUTS): the
-small-input configs are the 48-expert EP8 tune with a BF16 GEMM2 return on every rank, and the staged route's
-p2p_quant "auto" resolves to "none" at every capacity. The target-model layouts keep their returns. The multi-GPU
+small-input configs are the 48-expert EP8 tune with a BF16 GEMM2 return on every rank. The target-model layouts
+keep their returns. The multi-GPU
 check (8 ranks: the BF16 return of the configs, and the 1024-row small-input runtime on a hot-expert route against the fp32
 reference, no rank sending FP8 rows) is op_tests/multigpu_tests/test_mega_moe_v2.py --suite ci.
 """
@@ -25,18 +25,13 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
-    P2P_FP8_MIN_MTPR,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
-    ROUTE_STAGED,
     SMALL_M_MAX_MTPR,
-    TOKEN_BUCKETS,
-    build_mega_moe_bundle_plan,
     default_small_m_mtprs,
     fused_layout_supported,
     large_m_buckets,
     large_m_layout_mtpr,
-    select_mega_moe_config,
     small_m_max_mtpr,
 )
 
@@ -207,43 +202,42 @@ def test_small_m_max_mtpr():
 
 
 def test_instance_small_m_mtprs():
-    """The one default MegaMoEV2 and MegaV2Spec both build: pinned capacities win, routed takes the layout's
-    default (up to 1024 on the draft layout), unrouted builds none."""
+    """The one default MegaMoEV2 and MegaV2Spec both build: pinned capacities win, else the layout's default (up
+    to 1024 on the draft layout)."""
     draft = tuple(DRAFT_SHAPE.values())
-    assert cfg.instance_small_m_mtprs(None, True, **DRAFT_SHAPE) == (256, 512, 1024)
-    assert cfg.instance_small_m_mtprs(None, False, **DRAFT_SHAPE) == ()
-    assert cfg.instance_small_m_mtprs([256], True, *draft) == (256,)
-    assert cfg.instance_small_m_mtprs((), True, *draft) == ()
+    assert cfg.instance_small_m_mtprs(None, **DRAFT_SHAPE) == (256, 512, 1024)
+    assert cfg.instance_small_m_mtprs([256], *draft) == (256,)
+    assert cfg.instance_small_m_mtprs((), *draft) == ()
     for shape in [s for s in TARGET_SHAPES if s]:
-        assert cfg.instance_small_m_mtprs(None, True, **shape) == (256, 512), shape
-    assert cfg.instance_small_m_mtprs(None, True, **DRAFT_EP1_SHAPE) == (256, 512, 1024)
+        assert cfg.instance_small_m_mtprs(None, **shape) == (256, 512), shape
+    assert cfg.instance_small_m_mtprs(None, **DRAFT_EP1_SHAPE) == (256, 512, 1024)
 
 
-@pytest.mark.parametrize("mtpr", [b for b in TOKEN_BUCKETS if b >= 16])
+@pytest.mark.parametrize("mtpr", [b for b in FUSED_TOKEN_BUCKETS if b >= 16])
 @pytest.mark.parametrize("small", [(256, 512), (256, 512, 1024)], ids=["s512", "s1024"])
 def test_route_for_every_max_tokens(mtpr, small):
-    """As MegaMoEV2 builds it (default_small_m_mtprs): small-input route up to 1024 rows a rank, the large-input one
-    above on its capacities (past 1024 rows), staged on the others."""
-    plan = build_mega_moe_bundle_plan(
-        mtpr,
-        small_m_mtprs=small,
-        large_m=large_m_layout_mtpr(mtpr, **DRAFT_SHAPE),
-        **DRAFT_SHAPE,
-    )
-    assert plan.large_m == (mtpr > DRAFT_SMALL_MAX)
+    """As MegaMoEV2 builds it (small_m_mtprs): small-input route up to its last capacity, the large-input one above
+    on its capacities (past 1024 rows); a capacity neither covers is refused."""
+    reach = cfg.small_m_mtprs_for(mtpr, small, max_mtpr=DRAFT_SMALL_MAX)
+    large = large_m_layout_mtpr(mtpr, **DRAFT_SHAPE)
+    assert large == (mtpr > DRAFT_SMALL_MAX and mtpr in LARGE_M_MTPRS)
+    if not large and max(reach) < mtpr:
+        with pytest.raises(ValueError, match="end below it"):
+            cfg.instance_bundle_plan(mtpr, small_m_mtprs=small, **DRAFT)
+        return
+    plan = cfg.instance_bundle_plan(mtpr, small_m_mtprs=small, **DRAFT)
+    assert (plan.small_m_mtprs, plan.large_m) == (reach, large)
     probes = {0, 1, 3, 255, 256, 257, 511, 512, 513, 520, 767, 768, 1023, 1024}
     probes |= {1025, LARGE_M_MIN_TOKENS, mtpr - 1, mtpr}
     for max_tokens in sorted(probes):
         if not 0 <= max_tokens <= mtpr:
             continue
         route, capacity = plan.route_for(max_tokens)
-        if max_tokens <= max(small) and max_tokens <= max(plan.small_m_mtprs):
+        if max_tokens <= max(reach):
             assert route == ROUTE_SMALL_M, max_tokens
-            assert capacity == min(m for m in plan.small_m_mtprs if m >= max_tokens)
+            assert capacity == min(m for m in reach if m >= max_tokens)
         else:
-            assert route == (
-                ROUTE_LARGE_M if plan.large_m else ROUTE_STAGED
-            ), max_tokens
+            assert (route, capacity) == (ROUTE_LARGE_M, mtpr), max_tokens
 
 
 def test_small_m_1024_configs():
@@ -298,39 +292,10 @@ def test_small_m_buckets_share_one_protocol(mtpr):
     assert len(protocols) == 1
 
 
-@pytest.mark.parametrize("mtpr", [b for b in TOKEN_BUCKETS if b >= 16])
-def test_staged_route_returns_bf16_at_every_capacity(mtpr):
-    """The draft layout's staged route sends BF16 rows back (p2p_quant "none") for every bucket of every
-    capacity, also from P2P_FP8_MIN_MTPR on, where "auto" picks FP8 rows for other layouts; the 48-expert layout
-    keeps them."""
-    plan = build_mega_moe_bundle_plan(mtpr, **DRAFT_SHAPE)
-    assert {entry.config.p2p_quant for entry in plan.entries} == {"none"}
-    assert {key.p2p_quant for key in plan.stage2_variants} == {"none"}
-    assert not any(entry.config.stage2.aligned_pair for entry in plan.entries)
-    main = build_mega_moe_bundle_plan(mtpr, **V41_FLASH_EP8_SHAPE)
-    expect = "fp8_blockwise_1x32" if mtpr >= P2P_FP8_MIN_MTPR else "none"
-    assert {entry.config.p2p_quant for entry in main.entries} == {expect}
-    for entry, main_entry in zip(plan.entries, main.entries):
-        bucket = entry.token_bucket
-        # Only the return format (and the FP8-only aligned-pair Stage2 it rules out) differs from the base config
-        # of the same dims: the draft layout has no staged tune of its own.
-        base = select_mega_moe_config(bucket, mtpr, p2p_quant="none", **DRAFT_SHAPE)
-        assert entry.config == base, bucket
-        assert main_entry.token_bucket == bucket
-
-
-def test_staged_route_explicit_p2p_quant_kept():
-    """Only "auto" resolves to BF16 rows: an explicit p2p_quant is the caller's."""
-    config = select_mega_moe_config(
-        64, 16384, p2p_quant="fp8_blockwise_1x32", **DRAFT_SHAPE
-    )
-    assert config.p2p_quant == "fp8_blockwise_1x32"
-
-
 @pytest.mark.parametrize("mtpr", SMALL_MTPRS)
 def test_other_layouts_keep_their_returns(mtpr):
-    """bf16_rows_always and the BF16 staged return are the draft layout's: every other fused layout keeps the
-    rows-received choice and the "auto" staged return."""
+    """bf16_rows_always and the BF16 large-input return are the draft layout's: every other fused layout keeps the
+    rows-received choice and its large-input FP8 return."""
     assert cfg.BF16_RETURN_LAYOUTS == frozenset(
         {
             (8, 16, 5120, 2304),
@@ -345,10 +310,8 @@ def test_other_layouts_keep_their_returns(mtpr):
                 bucket, mtpr, **shape
             ).fused_stage1.bf16_rows_always
         for big in (1024, 16384):
-            assert (
-                select_mega_moe_config(64, big, **shape).p2p_quant
-                == "fp8_blockwise_1x32"
-            )
+            config = select_tuned_config(large_m_buckets(big)[0], big, **shape)
+            assert config.p2p_quant == "fp8_blockwise_1x32", (shape, big)
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
@@ -371,35 +334,6 @@ def test_one_rank_takes_the_fused_routes(quant):
                     ROUTE_SMALL_M if max_tokens <= DRAFT_SMALL_MAX else ROUTE_LARGE_M
                 )
                 assert route == expect, (mtpr, max_tokens)
-
-
-@pytest.mark.parametrize(
-    "shape",
-    (DRAFT_EP4_SHAPE, DRAFT_EP2_SHAPE, DRAFT_EP1_SHAPE),
-    ids=lambda s: f"ep{s['world_size']}",
-)
-@pytest.mark.parametrize("mtpr", [b for b in TOKEN_BUCKETS if b >= 16])
-def test_narrow_draft_layouts_stage_bf16_at_every_capacity(shape, mtpr):
-    """The draft MoE on 4 / 2 / 1 ranks (the DEP4 / DEP2 draft instance has a 16384-token capacity, where "auto"
-    picked FP8 rows) returns BF16 rows on its staged route; only the return format and the FP8-only aligned-pair
-    Stage2 differ from what "auto" picked before."""
-    plan = build_mega_moe_bundle_plan(mtpr, **shape)
-    assert {entry.config.p2p_quant for entry in plan.entries} == {"none"}
-    assert {key.p2p_quant for key in plan.stage2_variants} == {"none"}
-    assert not any(entry.config.stage2.aligned_pair for entry in plan.entries)
-    for entry in plan.entries:
-        bucket = entry.token_bucket
-        assert entry.config == select_mega_moe_config(
-            bucket, mtpr, p2p_quant="none", **shape
-        ), bucket
-        fp8 = select_mega_moe_config(
-            bucket, mtpr, p2p_quant="fp8_blockwise_1x32", **shape
-        )
-        assert entry.config.stage1 == fp8.stage1, bucket
-        if not fp8.stage2.aligned_pair:
-            assert entry.config.stage2 == fp8.stage2, bucket
-        # An explicit p2p_quant is the caller's.
-        assert fp8.p2p_quant == "fp8_blockwise_1x32"
 
 
 def test_knob_defaults_off():

@@ -11,7 +11,7 @@ from aiter.ops.flydsl.kernels.mega_moe import mega_moe_config as cfg
 
 _SHAPE_DEFAULTS = (
     ("world_size", 8),
-    ("experts_per_rank", cfg.REFERENCE_EXPERTS_PER_RANK),
+    ("experts_per_rank", 48),
     ("model_dim", cfg.V4_MODEL_DIM),
     ("inter_dim", cfg.V4_INTER_DIM),
 )

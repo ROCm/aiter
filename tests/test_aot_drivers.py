@@ -202,7 +202,7 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
             },
             {8192, 16384, 32768},
         )
-        # A4W4 ships the staged, small-input and large-input routes: one job an MTPR, as A8W4.
+        # A4W4 ships the small-input and large-input routes: one job an MTPR, as A8W4.
         self.assertEqual(
             len(
                 [
@@ -379,8 +379,8 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         )
 
     def test_v41_flash_draft_profiles(self):
-        """The DSpark draft MoE (128 experts, topk 3) on each V4.1-Flash EP width, at the prefill MTPRs; the EP8 and
-        EP4 ones have a large-input kernel there (BF16 rows), the EP2 one takes the staged route.
+        """The DSpark draft MoE (128 experts, topk 3) on each V4.1-Flash EP width, at the prefill MTPRs, each with a
+        large-input kernel there (BF16 rows).
         """
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (

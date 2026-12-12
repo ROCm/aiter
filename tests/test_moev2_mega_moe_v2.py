@@ -3,9 +3,8 @@
 """Path `mega_moe_v2` against legacy `MegaMoEV2.forward`, on CPU.
 
 A `MegaMoEV2` without its constructor stands in for an instance: its bundle plan is real
-(so legacy's own `_route` picks the route), its small- and large-input runtimes are
-fakes, and its quant, bundle-entry choice, compact prepare, stage 1 and stage 2 are
-stubs; every step, stream switch and shared-expert launch is recorded. The same calls
+(so legacy's own `_route` picks the route) and its small- and large-input runtimes are
+fakes; every launch, stream switch and shared-expert launch is recorded. The same calls
 run through legacy and through the path: the same steps with the same arguments in the
 same order, the same result and the same errors. Also: the hook's arguments, the
 template's plans, and engines over fake instances. The EP8 GPU differential is
@@ -40,9 +39,7 @@ from aiter.ops.flydsl.kernels.mega_moe import mega_moe_config as cfg
 from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2 as legacy
 from aiter.ops.flydsl.kernels.mega_moe.weights import weight_spec
 
-MODEL, INTER, TOPK = 64, 32, 2
-# The bundle plans' shape: EP8 with 48 experts per rank (fixed-slot up to 255 rows).
-PLAN_SHAPE = {"experts_per_rank": 48, "model_dim": 7168, "inter_dim": 3072}
+MODEL, INTER, TOPK = 512, 256, 2
 
 
 class _TorchStream:
@@ -107,7 +104,7 @@ class _Large:
         *,
         stream=None,
         slice_output=True,
-        max_tokens=None,
+        max_tokens,
         shared_in=None,
     ):
         self.log.append(
@@ -134,19 +131,24 @@ class _Shared:
         return torch.full((self.rows, MODEL), 0.5)
 
 
-def _plan(mtpr, small=(), large=False, quant="a8w4", world=8):
-    return cfg.build_mega_moe_bundle_plan(
+def _plan(mtpr, small=None, quant="a8w4", world=8):
+    """The fused routes of an EP DeepSeek-V4-Pro-shaped instance (48 experts a rank) of capacity `mtpr`."""
+    return cfg.instance_bundle_plan(
         mtpr,
-        a_dtype="fp4" if quant == "a4w4" else "fp8",
+        arch="gfx950",
         world_size=world,
+        model_dim=7168,
+        inter_dim=3072,
+        experts=world * 48,
+        topk=6,
+        quant=quant,
+        swiglu_limit=10.0,
         small_m_mtprs=small,
-        large_m=large,
-        **PLAN_SHAPE,
     )
 
 
 class _Fake(legacy.MegaMoEV2):
-    """An instance without the constructor: the routes and steps record their calls."""
+    """An instance without the constructor: the routes record their calls."""
 
     def __init__(
         self, plan, quant="a8w4", ready=0, rank=0, ctor=None, model=MODEL, topk=TOPK
@@ -156,15 +158,12 @@ class _Fake(legacy.MegaMoEV2):
         self.mtpr, self.rank, self.dev = plan.mtpr, rank, torch.device("cpu")
         self.model_dim, self.inter_dim, self.topk = model, INTER, topk
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
-        self._s1_fixed_slot = plan.fixed_slot_dispatch
         self._small_m_runtimes = [
             _Small(self.log, m, ready) for m in plan.small_m_mtprs
         ]
         self._large_m = _Large(self.log, plan.mtpr, ready) if plan.large_m else None
-        n = plan.mtpr * model
-        self._s1_quant_x = torch.arange(n, dtype=torch.float32).view(plan.mtpr, model)
-        self._s1_quant_scale = torch.zeros(plan.mtpr, model // 32)
         self.ctor = ctor or {}
+        self.combine_wire = self.ctor.get("combine_wire", "auto")
         if ctor:
             self._weight_spec = weight_spec(
                 tuple(ctor[k] for k in ("w1", "w1_scale", "w2", "w2_scale"))
@@ -174,47 +173,19 @@ class _Fake(legacy.MegaMoEV2):
     def preload_aot_bundles(self):
         self.preloads += 1
 
-    def _select_config(self, tokens):
-        self.log.append(("select", tokens))
-        return types.SimpleNamespace(stage1=("stage1", tokens), stage2="stage2")
-
-    def _run_compact_prepare(
-        self, topk_ids, cur_tok, config, stream, *, quant_input=None
-    ):
-        self.log.append(
-            ("prepare", _value(topk_ids), cur_tok, config, _value(stream),
-             _value(quant_input))
-        )  # fmt: skip
-
-    def _run_fused_stage1(
-        self, x, wts, scales, topk_ids, stream=None, config=None, *, prepared=False
-    ):
-        self.log.append(
-            ("stage1", _value((x, wts, scales, topk_ids)), _value(stream), config,
-             prepared)
-        )  # fmt: skip
-
-    def _run_stage2(self, run_tokens, stream, slice_output, config, combine_ids=None):
-        self.log.append(
-            ("stage2", run_tokens, _value(stream), slice_output, config,
-             _value(combine_ids))
-        )  # fmt: skip
-        return _out(self.log, run_tokens)
-
 
 INSTANCES = {
-    "fixed": lambda **kw: _Fake(_plan(128), **kw),
-    "compact": lambda **kw: _Fake(_plan(1024), **kw),
-    "routed": lambda **kw: _Fake(_plan(1024, (256, 512), True), **kw),
-    "routed a4w4": lambda **kw: _Fake(
-        _plan(1024, (256, 512), True, "a4w4"), quant="a4w4", **kw
-    ),
+    # Capacity 128: the small-input route alone (capacity 256).
+    "small": lambda **kw: _Fake(_plan(128), **kw),
+    # Capacity 1024: small-input capacities 256 and 512, the large-input route above.
+    "both": lambda **kw: _Fake(_plan(1024), **kw),
+    "both a4w4": lambda **kw: _Fake(_plan(1024, quant="a4w4"), quant="a4w4", **kw),
 }
 
 
 @pytest.fixture
 def streams(monkeypatch):
-    """The current stream, `torch.cuda.stream` switches and the quant, recorded into the
+    """The current stream and `torch.cuda.stream` switches, recorded into the
     instance's log (`streams.log`)."""
     state = types.SimpleNamespace(log=None, current=CURRENT)
 
@@ -228,15 +199,9 @@ def streams(monkeypatch):
             state.current = before
             state.log.append(("exit", _value(s)))
 
-    def quant(x, *, quant_mode, out):
-        state.log.append(("quant", _value(x), quant_mode, _value(state.current)))
-        out[0].copy_(torch.ones_like(out[0]))
-        return out
-
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: state.current)
     monkeypatch.setattr(torch.cuda, "stream", stream)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(legacy, "per_1x32_mx_quant", quant)
     monkeypatch.setattr(path, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.delenv("AITER_MEGA_SHARED_IN", raising=False)
     return state
@@ -267,72 +232,65 @@ def _both(streams, build, call):
 
 # name: (instance, its arguments, rows, forward arguments, shared_in)
 CASES = {
-    "fixed": ("fixed", {}, 5, {}, False),
-    "fixed, zero tokens": ("fixed", {}, 0, {}, False),
-    "fixed, mask": ("fixed", {}, 5, {"mask_invalid_slots": True}, False),
-    "fixed, mask False": ("fixed", {}, 5, {"mask_invalid_slots": False}, False),
-    "fixed, caller stream, full output": (
-        "fixed",
+    "small 256": ("small", {}, 5, {"max_tokens": 5}, False),
+    "small, zero rows": ("small", {}, 0, {"max_tokens": 0}, False),
+    "small, caller stream, full output": (
+        "small",
         {},
         5,
-        {"stream": CALLER, "slice_output": False},
+        {"max_tokens": 64, "stream": CALLER, "slice_output": False},
         False,
     ),
-    "fixed, fx stream": ("fixed", {}, 5, {"stream": fx.Stream(0)}, False),
-    "fixed, too many tokens": ("fixed", {}, 129, {}, False),
-    "fixed, max_tokens": ("fixed", {}, 5, {"max_tokens": 64}, False),
-    "compact": ("compact", {}, 7, {}, False),
-    "compact, caller stream, mask": (
-        "compact",
+    "small, fx stream": (
+        "small",
         {},
-        7,
-        {"stream": CALLER, "mask_invalid_slots": True},
+        5,
+        {"max_tokens": 5, "stream": fx.Stream(0)},
         False,
     ),
-    "compact, max_tokens": ("compact", {}, 7, {"max_tokens": 600}, False),
-    "routed, no max_tokens: staged": ("routed", {}, 7, {}, False),
-    "routed, small 256": ("routed", {}, 7, {"max_tokens": 100}, False),
-    "routed, small 512": ("routed", {}, 7, {"max_tokens": 300}, False),
-    "routed, small, caller stream": (
-        "routed",
+    "small, too many tokens": ("small", {}, 129, {"max_tokens": 129}, False),
+    "both, small 256": ("both", {}, 7, {"max_tokens": 100}, False),
+    "both, small 512": ("both", {}, 7, {"max_tokens": 300}, False),
+    "both, small, caller stream": (
+        "both",
         {},
         7,
         {"max_tokens": 256, "stream": CALLER, "slice_output": False},
         False,
     ),
-    "routed, large": ("routed", {}, 7, {"max_tokens": 600}, False),
-    "routed, large, caller stream, full output": (
-        "routed",
+    "both, large": ("both", {}, 7, {"max_tokens": 600}, False),
+    "both, large, caller stream, full output": (
+        "both",
         {},
         7,
         {"max_tokens": 1024, "stream": CALLER, "slice_output": False},
         False,
     ),
-    "routed a4w4, large": ("routed a4w4", {}, 7, {"max_tokens": 600}, False),
-    "routed, zero rows": ("routed", {}, 0, {"max_tokens": 4}, False),
-    "max_tokens below the rows": ("routed", {}, 7, {"max_tokens": 6}, False),
-    "max_tokens above the capacity": ("routed", {}, 7, {"max_tokens": 2048}, False),
-    "shared, small, fused": ("routed", {"ready": 1}, 7, {"max_tokens": 100}, True),
-    "shared, small, not ready": ("routed", {}, 7, {"max_tokens": 100}, True),
-    "shared, large, fused": ("routed", {"ready": True}, 7, {"max_tokens": 600}, True),
+    "both a4w4, large": ("both a4w4", {}, 7, {"max_tokens": 600}, False),
+    "both, zero rows": ("both", {}, 0, {"max_tokens": 4}, False),
+    "max_tokens below the rows": ("both", {}, 7, {"max_tokens": 6}, False),
+    "max_tokens above the capacity": ("both", {}, 7, {"max_tokens": 2048}, False),
+    "shared, small, fused": ("both", {"ready": 1}, 7, {"max_tokens": 100}, True),
+    "shared, small, not ready": ("both", {}, 7, {"max_tokens": 100}, True),
+    "shared, large, fused": ("both", {"ready": True}, 7, {"max_tokens": 600}, True),
     "shared, large, full output": (
-        "routed",
+        "both",
         {"ready": True},
         7,
         {"max_tokens": 600, "slice_output": False},
         True,
     ),
-    "shared, staged, caller stream": (
-        "compact",
+    "shared, large, not ready, caller stream": (
+        "both",
         {},
         7,
-        {"stream": CALLER},
+        {"max_tokens": 600, "stream": CALLER},
         True,
     ),
-    "shared, fixed": ("fixed", {}, 5, {}, True),
-    "shared, zero rows": ("routed", {}, 0, {"max_tokens": 4}, True),
+    "shared, small instance": ("small", {}, 5, {"max_tokens": 5}, True),
+    "shared, zero rows": ("both", {}, 0, {"max_tokens": 4}, True),
     "shared, AITER_MEGA_SHARED_IN=0": (
-        "routed",
+        "both",
         {"ready": 1},
         7,
         {"max_tokens": 100, "env": "0"},
@@ -363,48 +321,21 @@ def test_forward_matches_legacy(streams, monkeypatch, name):
         assert ref_log, name
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        "x fp32",
-        "x non-contiguous",
-        "wts fp16",
-        "ids int64",
-        "ids non-contiguous",
-        "wts shape",
-    ],
-)
-@pytest.mark.parametrize("instance", ["fixed", "compact"])
-def test_forward_errors_match_legacy(streams, bad, instance):
-    x, wts, ids = _inputs(4)
-    if bad == "x fp32":
-        x = x.float()
-    elif bad == "x non-contiguous":
-        x = torch.cat([x, x], dim=1)[:, ::2]
-    elif bad == "wts fp16":
-        wts = wts.half()
-    elif bad == "ids int64":
-        ids = ids.long()
-    elif bad == "wts shape":
-        wts = wts[:, :1].contiguous()
-    else:
-        ids = torch.cat([ids, ids], dim=1)[:, ::2]
-    (ref, ref_log), (out, v2_log) = _both(
-        streams, INSTANCES[instance], lambda m: m.forward(x, wts, ids)
-    )
-    assert isinstance(ref, str) and ref.startswith("ValueError") and out == ref
-    assert ref_log == v2_log
+def test_forward_requires_max_tokens(streams):
+    x, wts, ids = _inputs(3)
+    with pytest.raises(TypeError, match="max_tokens"):
+        INSTANCES["both"]().forward(x, wts, ids)
 
 
 def test_off_gfx950_stays_legacy(streams, monkeypatch):
     x, wts, ids = _inputs(3)
-    mega = INSTANCES["fixed"]()
+    mega = INSTANCES["small"]()
     streams.log = mega.log
     monkeypatch.setattr(path, "get_gfx_runtime", lambda: "gfx942")
     runs = []
     with moev2_mode(path.NAME), mock.patch.object(path, "run", runs.append):
-        mega.forward(x, wts, ids)
-    assert runs == [] and mega.log[-1][0] == "stage2"
+        mega.forward(x, wts, ids, max_tokens=3)
+    assert runs == [] and mega.log[-2][0] == "small_m"
 
 
 def test_hook_passes_every_argument(streams):
@@ -412,7 +343,7 @@ def test_hook_passes_every_argument(streams):
     shared = object()
     seen = []
     fake_path = types.SimpleNamespace(run=lambda call: seen.append(call) or "out")
-    mega = INSTANCES["routed"]()
+    mega = INSTANCES["both"]()
     with moev2_mode(path.NAME), mock.patch.object(
         paths, "route_to_v2", side_effect=lambda call, entry: fake_path
     ) as route:
@@ -421,32 +352,32 @@ def test_hook_passes_every_argument(streams):
             shared_in=shared,
         )  # fmt: skip
         assert out == "out"
-        assert mega.forward_small_m(x, wts, ids, max_tokens=4) == "out"
-    assert [c.args[1] for c in route.call_args_list] == ["mega_v2"] * 2
-    common = {"mega": mega, "wts": wts, "topk_ids": ids}
-    assert seen[0] == {
-        **common,
-        "x": x,
-        "stream": CALLER,
-        "slice_output": False,
-        "mask_invalid_slots": None,
-        "max_tokens": 8,
-        "shared_in": shared,
-    }
-    assert seen[1]["max_tokens"] == 4
+    assert [c.args[1] for c in route.call_args_list] == ["mega_v2"]
+    assert seen == [
+        {
+            "mega": mega,
+            "x": x,
+            "wts": wts,
+            "topk_ids": ids,
+            "stream": CALLER,
+            "slice_output": False,
+            "max_tokens": 8,
+            "shared_in": shared,
+        }
+    ]
     assert mega.log == []
 
 
 def test_declined_runs_legacy(streams):
     x, wts, ids = _inputs(3)
-    mega = INSTANCES["fixed"]()
+    mega = INSTANCES["small"]()
     streams.log = mega.log
     declined = types.SimpleNamespace(run=lambda call: paths.DECLINED)
     with moev2_mode(path.NAME), mock.patch.object(
         paths, "route_to_v2", return_value=declined
     ):
-        mega.forward(x, wts, ids)
-    assert [s[0] for s in mega.log] == ["quant", "select", "stage1", "stage2"]
+        mega.forward(x, wts, ids, max_tokens=3)
+    assert [s[0] for s in mega.log] == ["enter", "small_m", "exit"]
 
 
 def _meta_weights(epr, model=7168, inter=3072):
@@ -484,10 +415,9 @@ def device(monkeypatch):
 
 
 def test_template_plans(device):
-    template = _v4_template(8192, routed=True)
+    template = _v4_template(8192)
     plan = template.bundle_plan()
     assert plan.small_m_mtprs == (256, 512) and plan.large_m
-    assert not plan.fixed_slot_dispatch
     plans = {b: template.resolve(b, False) for b in eng.buckets(8192)}
     routes = {
         b: p.description.split("route=")[1].split(",")[0] for b, p in plans.items()
@@ -504,18 +434,15 @@ def test_template_plans(device):
     assert plans[1].zero_tokens_ok and plans[1].graph_capturable
     with pytest.raises(NotImplementedError, match="above max_tokens_per_rank=8192"):
         template.resolve(16384, False)
-    assert _v4_template(8192, routed=True).resolve(1, False).identity == (
-        plans[1].identity
-    )
-    masked = _v4_template(8192, routed=True, mask_invalid_slots=True)
-    masked = masked.resolve(1, False)
-    assert masked.identity != plans[1].identity
+    assert _v4_template(8192).resolve(1, False).identity == plans[1].identity
+    wire = _v4_template(8192, combine_wire="bf16").resolve(1, False)
+    assert wire.identity != plans[1].identity
 
 
 def test_template_refuses_a_device_off_gfx950(device, monkeypatch):
     """The engine resolves without `claims`: MegaMoEV2's GEMMs need gfx950."""
     monkeypatch.setattr(path, "get_gfx_runtime", lambda: "gfx942")
-    template = _v4_template(8192, routed=True)
+    template = _v4_template(8192)
     for call in (template.bundle_plan, lambda: template.resolve(1, False)):
         with pytest.raises(NotImplementedError, match="gfx950; this device is gfx942"):
             call()
@@ -523,7 +450,7 @@ def test_template_refuses_a_device_off_gfx950(device, monkeypatch):
 
 
 def test_template_routes_untuned_layouts_fused(device):
-    """routed=True passes max_tokens, which only fused routes take: GLM-5.2 on 2 ranks (128 experts a rank) has no
+    """GLM-5.2 on 2 ranks (128 experts a rank) has no
     tune and takes the fused routes on the default configs for every bucket; a layout past a kernel limit (an
     inter dim not a multiple of 256) is refused, naming it."""
     template = path.MegaMoEV2Template(
@@ -534,7 +461,6 @@ def test_template_routes_untuned_layouts_fused(device):
         experts=256,
         topk=8,
         max_tokens_per_rank=8192,
-        routed=True,
     )
     plan = template.bundle_plan()
     assert plan.small_m_mtprs == (256, 512) and plan.large_m
@@ -548,7 +474,6 @@ def test_template_routes_untuned_layouts_fused(device):
         experts=256,
         topk=8,
         max_tokens_per_rank=8192,
-        routed=True,
     )
     with pytest.raises(ValueError, match="inter_dim=2176"):
         template.bundle_plan()
@@ -557,7 +482,7 @@ def test_template_routes_untuned_layouts_fused(device):
 def test_template_fuses_the_shared_expert_routes(device):
     """With fuse_shared_expert the instance has 49 experts a rank and top-7 (392 experts over 8 ranks): the EP8
     V4-Pro tune's fused routes take every bucket."""
-    template = _v4_template(8192, True, routed=True)
+    template = _v4_template(8192, True)
     plan = template.bundle_plan()
     assert plan.small_m_mtprs == (256, 512) and plan.large_m
     assert "route=small_m:256" in template.resolve(1, False).description
@@ -565,18 +490,20 @@ def test_template_fuses_the_shared_expert_routes(device):
 
 
 @pytest.mark.parametrize(
-    "kw, route, dispatch",
+    "kw, bucket, route",
     [
-        ({"routed": False}, "staged:8192", "compact"),
-        ({"max_tokens": 128, "routed": False}, "staged:128", "fixed_slot"),
-        ({"max_tokens": 128}, "small_m:256", "fixed_slot"),
+        ({}, 1, "small_m:256"),
+        ({}, 300, "small_m:512"),
+        ({}, 8192, "large_m:8192"),
+        ({"shared": True}, 1, "small_m:256"),
+        ({"max_tokens": 128}, 128, "small_m:256"),
     ],
 )
-def test_template_routes(device, kw, route, dispatch):
+def test_template_routes(device, kw, bucket, route):
     kw = dict(kw)
     template = _v4_template(kw.pop("max_tokens", 8192), kw.pop("shared", False), **kw)
-    p = template.resolve(1, False)
-    assert f"route={route}" in p.description and f"dispatch={dispatch}" in p.description
+    p = template.resolve(bucket, False)
+    assert f"route={route}" in p.description
     spec = template.spec()
     assert spec.experts == 384 + 8 * template.fuse_shared_expert
     assert spec.topk == 6 + template.fuse_shared_expert
@@ -607,7 +534,6 @@ def test_template_builds_the_draft_layout_routes(device, world, experts, topk, s
         topk=topk,
         max_tokens_per_rank=8192,
         swiglu_limit=10.0,
-        routed=True,
     )
     plan = template.bundle_plan()
     assert plan.small_m_mtprs == small and plan.large_m
@@ -695,8 +621,8 @@ def _fake_module(built, small=None):
                 k: kw[k]
                 for k in (
                     "world_size", "model_dim", "inter_dim", "experts", "topk", "quant",
-                    "mega_scheme", "stage2_p2p_quant", "swiglu_limit", "fanout_masks",
-                    "act", "situ_beta", "situ_linear_beta", "small_m_mtprs", "routed",
+                    "swiglu_limit", "act", "situ_beta", "situ_linear_beta",
+                    "small_m_mtprs", "combine_wire",
                 )
             },
             max_tok_per_rank=kw["max_tok_per_rank"],
@@ -716,8 +642,6 @@ def _fake_module(built, small=None):
 
     return types.SimpleNamespace(
         MegaMoEV2=ctor,
-        check_forward_inputs=legacy.check_forward_inputs,
-        per_1x32_mx_quant=legacy.per_1x32_mx_quant,
         v41_shared_enabled=legacy.v41_shared_enabled,
         fx=fx,
     )
@@ -772,9 +696,7 @@ def _engine(
     "tokens, kind",
     [(5, "small_m"), (300, "small_m"), (600, "large_m"), (0, "small_m")],
 )
-def test_routed_engine_runs_the_buckets_route(
-    streams, device, monkeypatch, tokens, kind
-):
+def test_engine_runs_the_buckets_route(streams, device, monkeypatch, tokens, kind):
     monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
     layer_a, layer_b = _cpu_weights(48, 7168, 3072), _cpu_weights(48, 7168, 3072)
     template = path.MegaMoEV2Template(
@@ -786,12 +708,11 @@ def test_routed_engine_runs_the_buckets_route(
         topk=6,
         max_tokens_per_rank=1024,
         swiglu_limit=10.0,
-        routed=True,
     )
     built = []
     engine = _engine(template, built)
     (mega,) = built
-    assert mega.ctor["w1"] is layer_a.w1 and mega.ctor["routed"] is True
+    assert mega.ctor["w1"] is layer_a.w1
     assert mega.rank == 3
     engine.capture()
     assert mega.preloads == 1
@@ -824,7 +745,7 @@ def test_routed_engine_runs_the_buckets_route(
 
 
 @pytest.mark.parametrize("shared", [False, True])
-def test_staged_engine_binds_and_runs(streams, device, monkeypatch, shared):
+def test_small_engine_binds_and_runs(streams, device, monkeypatch, shared):
     monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
     epr = 4 + shared
     layer_a, layer_b = _cpu_weights(epr), _cpu_weights(epr)
@@ -837,7 +758,6 @@ def test_staged_engine_binds_and_runs(streams, device, monkeypatch, shared):
         topk=TOPK,
         max_tokens_per_rank=16,
         fuse_shared_expert=shared,
-        routed=False,
     )
     built, appended = [], []
 
@@ -868,10 +788,10 @@ def test_staged_engine_binds_and_runs(streams, device, monkeypatch, shared):
         )
         assert out.shape == (5, MODEL)
         assert mega._s1_w1.data_ptr() == layer_b.w1.data_ptr()
-        steps = [s[0] for s in mega.log]
-        assert steps == ["select", "prepare", "stage1", "stage2"]
-        assert mega.log[2][0] == "stage1"
-        assert mega.log[2][1][3][2] == (5, TOPK + shared)
+        launches = [s for s in mega.log if s[0] in ("small_m", "large_m")]
+        assert [s[:2] for s in launches] == [("small_m", 256)]
+        # The launch's top-k ids: the routed ones and, with fuse_shared_expert, the shared slot.
+        assert launches[0][2][2][2] == (5, TOPK + shared)
         assert appended == ([(9, 4)] if shared else [])
         engine.release()
     assert template.segment().mega is None
@@ -935,7 +855,6 @@ def test_a_prepared_instance_serves_only_its_rank_of_its_group(
         experts=32,
         topk=TOPK,
         max_tokens_per_rank=64,
-        routed=False,
     )
     built = []
     _engine(template, built, rank=3)
@@ -964,7 +883,6 @@ def test_the_engines_group_must_be_mori_s_world(streams, device, monkeypatch):
         experts=32,
         topk=TOPK,
         max_tokens_per_rank=64,
-        routed=False,
     )
     built = []
     with pytest.raises(ValueError, match="rank 0 of a 4-rank group, MORI PE 4 of 8"):
@@ -973,7 +891,7 @@ def test_the_engines_group_must_be_mori_s_world(streams, device, monkeypatch):
 
 
 def test_the_construction_weights_must_be_on_the_engines_device(device, monkeypatch):
-    """The staged GEMM2 reads them through their pointers on the launch device."""
+    """The kernels read them through their pointers on the launch device."""
     monkeypatch.setattr(seg_mod, "_mori_pe", lambda: (3, 8))
     template = path.MegaMoEV2Template(
         _cpu_weights(4, MODEL),
@@ -983,7 +901,6 @@ def test_the_construction_weights_must_be_on_the_engines_device(device, monkeypa
         experts=32,
         topk=TOPK,
         max_tokens_per_rank=64,
-        routed=False,
     )
     with pytest.raises(
         ValueError,
@@ -1016,7 +933,6 @@ def test_the_instance_runs_on_the_engines_device_not_its_rank(
         experts=32,
         topk=TOPK,
         max_tokens_per_rank=64,
-        routed=False,
     )
     built = []
     segment = template.segment()
@@ -1041,7 +957,6 @@ def test_engine_refuses_counts_above_the_instance_capacity(
         experts=32,
         topk=TOPK,
         max_tokens_per_rank=32768,
-        routed=False,
     )
     built = []
     engine = _engine(template, built, max_tokens=32769)
@@ -1071,7 +986,6 @@ def test_abort_drops_a_built_instance(streams, device):
         experts=8,
         topk=TOPK,
         max_tokens_per_rank=16,
-        routed=False,
     )
     segment = template.segment()
     ctx = eng.EngineContext(None, 1, 2, None, None)
@@ -1085,14 +999,14 @@ def test_abort_drops_a_built_instance(streams, device):
 
 
 def test_adopted_instance_is_not_released():
-    mega = INSTANCES["fixed"]()
+    mega = INSTANCES["small"]()
     segment = MegaMoEV2Segment.adopt(mega)
     segment.prepare(eng.EngineContext(None, 0, 1, None, None))
     segment.release()
     assert segment.mega is mega
     segment.abort()
     assert segment.mega is mega
-    assert seg_mod.structure(mega._bundle_plan).dispatch == "fixed_slot"
+    assert seg_mod.structure(mega._bundle_plan, "auto").small_m == "256"
     assert segment.workspace_bytes() == MemoryNeed()
 
 
@@ -1191,29 +1105,26 @@ def test_instance_need_counts_what_the_constructor_holds(dry_device, strided):
 )
 def test_instance_need_of_the_constructor():
     device = torch.device("cuda", torch.cuda.current_device())
-    routed = seg_mod.MegaV2Spec(
-        8, 7168, 3072, 384, 6, "a8w4", 1024, swiglu_limit=10.0, routed=True
-    )
-    staged = dataclasses.replace(routed, routed=False)
-    fixed = dataclasses.replace(staged, max_tok_per_rank=128)
+    both = seg_mod.MegaV2Spec(8, 7168, 3072, 384, 6, "a8w4", 1024, swiglu_limit=10.0)
+    large = dataclasses.replace(both, small_m_mtprs=())
+    small = dataclasses.replace(both, max_tok_per_rank=256)
     weights = _meta_weights(48)
     needs = {
         name: seg_mod.instance_need(spec, weights, device)
-        for name, spec in (("routed", routed), ("staged", staged), ("fixed", fixed))
+        for name, spec in (("both", both), ("large", large), ("small", small))
     }
     assert all(n.device > 0 and n.symmetric > 0 for n in needs.values())
-    assert needs["routed"].symmetric > needs["staged"].symmetric
-    assert needs["routed"].device > needs["staged"].device
-    assert needs["staged"].total > needs["fixed"].total
+    # The small-input runtimes add their own buffers to the large-input route's.
+    assert needs["both"].symmetric >= needs["large"].symmetric
+    assert needs["both"].total > needs["large"].total
+    assert needs["both"].total > needs["small"].total
     w2 = weights.w2
     strided = torch.empty(
         (w2.shape[0], w2.shape[2], w2.shape[1]), dtype=w2.dtype, device="meta"
     ).transpose(1, 2)
-    copy = seg_mod.instance_need(
-        staged, dataclasses.replace(weights, w2=strided), device
-    )
-    assert copy.symmetric == needs["staged"].symmetric
-    assert copy.device == needs["staged"].device + w2.numel() * w2.element_size()
+    copy = seg_mod.instance_need(both, dataclasses.replace(weights, w2=strided), device)
+    assert copy.symmetric == needs["both"].symmetric
+    assert copy.device == needs["both"].device + w2.numel() * w2.element_size()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (Triton)")
