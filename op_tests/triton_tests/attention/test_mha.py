@@ -1548,3 +1548,75 @@ def test_mha_varlen_fp8_large_head(CAUSAL: bool, FP8_FMT: str, dtype=torch.bfloa
 
     torch_out = varlen_fp8_reference(x, CAUSAL)
     _fp8_assert_close(triton_out, torch_out.to(triton_out.dtype))
+
+
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("FUSED", [True], indirect=True)
+def test_mha_fused_causal_backward_zero_init_dk_dv(
+    varlen: bool, dtype: torch.dtype, FUSED: bool
+):
+    """Causal fused backward uses atomic_add into dk/dv; verify dirty allocator memory cannot poison gradients."""
+    torch.manual_seed(0)
+    Hq, Hk, D = 4, 2, 128
+    atol = 5e-3 if dtype == torch.float16 else 4e-2
+
+    def _poison_allocator(q_shape, kv_shape):
+        # Free NaN-filled buffers for dq/dk/dv so dq=zeros_like(q) does not coalesce
+        # buf_k+buf_v and torch.empty_like(k/v) reliably reuses NaNs in both fixed & varlen.
+        buf_q = torch.full(q_shape, float("nan"), device="cuda", dtype=dtype)
+        buf_k = torch.full(kv_shape, float("nan"), device="cuda", dtype=dtype)
+        buf_v = torch.full(kv_shape, float("nan"), device="cuda", dtype=dtype)
+        del buf_q, buf_k, buf_v
+
+    if varlen:
+        seqlens_q = [48, 80]
+        seqlens_k = [64, 80]
+        cu_q = torch.tensor([0, 48, 128], device="cuda", dtype=torch.int32)
+        cu_k = torch.tensor([0, 64, 144], device="cuda", dtype=torch.int32)
+        q = torch.randn(sum(seqlens_q), Hq, D, device="cuda", dtype=dtype)
+        k = torch.randn(sum(seqlens_k), Hk, D, device="cuda", dtype=dtype)
+        v = torch.randn(sum(seqlens_k), Hk, D, device="cuda", dtype=dtype)
+        do = torch.randn_like(q)
+        q.requires_grad_(True)
+        k.requires_grad_(True)
+        v.requires_grad_(True)
+        out = flash_attn_varlen_func(
+            q, k, v, cu_q, cu_k, max(seqlens_q), max(seqlens_k), causal=True
+        )
+        _poison_allocator(q.shape, k.shape)
+        dq, dk, dv = torch.autograd.grad(out, (q, k, v), do)
+
+        assert torch.isfinite(dk).all() and torch.isfinite(dv).all()
+        for i in range(len(seqlens_q)):
+            qs, qe = int(cu_q[i]), int(cu_q[i + 1])
+            ks, ke = int(cu_k[i]), int(cu_k[i + 1])
+            _, (ref_dq, ref_dk, ref_dv), _, _ = attention_ref_with_tol(
+                q[qs:qe].unsqueeze(0),
+                k[ks:ke].unsqueeze(0),
+                v[ks:ke].unsqueeze(0),
+                do[qs:qe].unsqueeze(0),
+                causal=True,
+            )
+            torch.testing.assert_close(dq[qs:qe], ref_dq[0], atol=atol, rtol=atol)
+            torch.testing.assert_close(dk[ks:ke], ref_dk[0], atol=atol, rtol=atol)
+            torch.testing.assert_close(dv[ks:ke], ref_dv[0], atol=atol, rtol=atol)
+    else:
+        q = torch.randn(1, 128, Hq, D, device="cuda", dtype=dtype)
+        k = torch.randn(1, 128, Hk, D, device="cuda", dtype=dtype)
+        v = torch.randn(1, 128, Hk, D, device="cuda", dtype=dtype)
+        do = torch.randn_like(q)
+        q.requires_grad_(True)
+        k.requires_grad_(True)
+        v.requires_grad_(True)
+        out = flash_attn_func(q, k, v, causal=True)
+        _poison_allocator(q.shape, k.shape)
+        dq, dk, dv = torch.autograd.grad(out, (q, k, v), do)
+
+        assert torch.isfinite(dk).all() and torch.isfinite(dv).all()
+        _, (ref_dq, ref_dk, ref_dv), _, _ = attention_ref_with_tol(
+            q, k, v, do, causal=True
+        )
+        torch.testing.assert_close(dq, ref_dq, atol=atol, rtol=atol)
+        torch.testing.assert_close(dk, ref_dk, atol=atol, rtol=atol)
+        torch.testing.assert_close(dv, ref_dv, atol=atol, rtol=atol)
