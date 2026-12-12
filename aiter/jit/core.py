@@ -1250,6 +1250,18 @@ def get_module_custom_op(md_name: str) -> None:
         else:
             __mds[md_name] = importlib.import_module(f"{__package__}.{md_name}")
         logger.info(f"import [{md_name}] under {__mds[md_name].__file__}")
+        _publish_tuned_cu_fallbacks(__mds[md_name])
+
+
+def _publish_tuned_cu_fallbacks(module) -> None:
+    """Give a module with a tuned C++ dispatch the compute partitions of the node."""
+    set_tuned_cu_fallback = getattr(module, "set_tuned_cu_fallback", None)
+    if set_tuned_cu_fallback is None:
+        return
+    from aiter.jit.utils.chip_info import get_tuned_cu_fallbacks
+
+    for gfx, cu_num, full_chip_cu_num in get_tuned_cu_fallbacks():
+        set_tuned_cu_fallback(gfx, cu_num, full_chip_cu_num)
 
 
 def _so_offload_archs(so_path):
@@ -1363,10 +1375,52 @@ def _needs_arch_rebuild(md_name):
     return True
 
 
+# Modules whose C++ dispatch reads the tuned CSV and has set_tuned_cu_fallback.
+_TUNED_CU_FALLBACK_MODULES = frozenset(
+    {
+        "module_batched_gemm_a8w8",
+        "module_batched_gemm_bf16",
+        "module_gemm_a8w8",
+        "module_gemm_a8w8_bpreshuffle",
+        "module_gemm_a8w8_bpreshuffle_cktile",
+    }
+)
+
+
+def _needs_tuned_cu_rebuild(md_name):
+    """True for a cached CK GEMM module without set_tuned_cu_fallback on a partition.
+
+    Python then takes full-chip rows, but the C++ dispatch of such a module
+    only finds the rows of the partition, so the two select different rows.
+    """
+    if md_name not in _TUNED_CU_FALLBACK_MODULES:
+        return False
+    from aiter.jit.utils.chip_info import get_tuned_cu_fallbacks
+
+    if not get_tuned_cu_fallbacks():
+        return False
+    import mmap
+
+    so_path = os.path.join(get_user_jit_dir(), f"{md_name}{JIT_LIB_EXT}")
+    try:
+        with open(so_path, "rb") as f, mmap.mmap(
+            f.fileno(), 0, access=mmap.ACCESS_READ
+        ) as mm:
+            if mm.find(b"set_tuned_cu_fallback") != -1:
+                return False
+    except (OSError, ValueError):
+        return False
+    logger.warning(
+        f"[{md_name}] was built without set_tuned_cu_fallback; "
+        "rebuilding it for the full-chip rows of this compute partition"
+    )
+    return True
+
+
 @functools.lru_cache(maxsize=1024)
 def get_module(md_name):
     check_numa()
-    if _needs_arch_rebuild(md_name):
+    if _needs_arch_rebuild(md_name) or _needs_tuned_cu_rebuild(md_name):
         raise ModuleNotFoundError(md_name)
     get_module_custom_op(md_name)
     return __mds[md_name]
