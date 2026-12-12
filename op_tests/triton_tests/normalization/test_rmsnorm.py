@@ -8,6 +8,7 @@ import aiter
 from aiter.ops.triton.normalization.rmsnorm import (
     _should_use_large_m_small_n,
     rms_norm,
+    rms_norm_backward,
     rmsnorm2d_fwd_with_add,
     rmsnorm2d_fwd_with_add_dynamicquant,
     rmsnorm2d_fwd_with_add_smoothquant,
@@ -476,3 +477,46 @@ def test_rms_norm_dynamic_per_token_fp8_quant(
 
     torch.testing.assert_close(xq_dequant, ref_xq_dequant, atol=atol, rtol=rtol)
     torch.testing.assert_close(x_normed, ref_x_normed, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("in_dtype_str", ["fp32", "fp16", "bf16"])
+@pytest.mark.parametrize("M, N", [(1, 64), (37, 3072), (256, 3072), (8, 8192)])
+@pytest.mark.parametrize("need_weight_grad", [False, True])
+def test_rms_norm_backward_without_rsigma(M, N, in_dtype_str, need_weight_grad):
+    # rms_norm_backward with rsigma=None computes 1 / rms in the kernel.
+    dtype = str_to_torch_dtype[in_dtype_str]
+    eps = 1e-6
+    torch.manual_seed(0)
+    x, weight = generate_rmsnorm_inputs(M, N, dtype)
+    grad = torch.randn((M, N), dtype=dtype, device="cuda")
+
+    x_ref = x.float().requires_grad_(True)
+    w_ref = weight.float().requires_grad_(True)
+    y_ref = x_ref * torch.rsqrt(x_ref.pow(2).mean(-1, keepdim=True) + eps) * w_ref
+    y_ref.backward(grad.float())
+
+    dx, dw = rms_norm_backward(grad, x, weight, eps, need_weight_grad=need_weight_grad)
+
+    atol, rtol = (1e-4, 1e-4) if dtype == torch.float32 else (5e-2, 2e-2)
+    assert dx.dtype == dtype
+    torch.testing.assert_close(dx.float(), x_ref.grad, atol=atol, rtol=rtol)
+    if need_weight_grad:
+        torch.testing.assert_close(dw.float(), w_ref.grad, atol=atol * N, rtol=rtol)
+    else:
+        assert dw is None
+
+
+@pytest.mark.parametrize("in_dtype_str", ["fp16", "bf16"])
+def test_rms_norm_autograd_frozen_weight(in_dtype_str):
+    # A weight that needs no gradient: the backward does not compute dgamma.
+    dtype = str_to_torch_dtype[in_dtype_str]
+    torch.manual_seed(0)
+    x, weight = generate_rmsnorm_inputs(64, 3072, dtype)
+    x.requires_grad_(True)
+    rms_norm(x, weight, 1e-6).float().sum().backward()
+    assert weight.grad is None
+
+    x_ref = x.detach().float().requires_grad_(True)
+    y_ref = x_ref * torch.rsqrt(x_ref.pow(2).mean(-1, keepdim=True) + 1e-6)
+    (y_ref * weight.float()).sum().backward()
+    torch.testing.assert_close(x.grad.float(), x_ref.grad, atol=5e-2, rtol=2e-2)
