@@ -68,6 +68,7 @@ void get_mla_metadata_v1(
     const std::optional<int64_t>      dtype_kv_nope,
     const std::optional<int64_t>      dtype_kv_rope)
 {
+    aiter_detail::AiterThrowGuard throw_guard;
     const HipDeviceGuard device_guard(seqlens_kv_indptr.device_id);
 
     AITER_CHECK((kv_granularity & (kv_granularity - 1)) == 0,
