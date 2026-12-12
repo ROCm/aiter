@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 from aiter.ops.triton.gemm.basic.gemm_a16w16 import _is_gluon_available, gemm_a16w16
 from aiter.ops.triton.gemm.basic.gemm_a16w16_atomic import gemm_a16w16_atomic
+from aiter.ops.triton.utils import gemm_config_utils
 from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
 from op_tests.triton_tests.utils.types import str_to_torch_dtype
 
@@ -81,6 +82,61 @@ def test_gemm_a16_w16(M: int, N: int, K: int, backend, kernel_type):
     triton_out = gemm_a16w16(x, w, backend=backend, kernel_type=kernel_type)
 
     torch.testing.assert_close(triton_out, torch_out, atol=1e-1, rtol=1e-2)
+
+
+# Model a caller's own config by removing the loader-added split-K tail.
+# NUM_KSPLIT=1 is covered by the default-config test above. Pass the object
+# itself and snapshot it: derivation must happen on the wrapper's copy.
+def test_gemm_a16_w16_explicit_config():
+    M = N = K = 1024
+    _skip_if_triton_on_gfx1250("triton")
+
+    x, w, _, _out_dtype, _y = generate_gemm_a16w16_inputs(
+        M, N, K, dtype=torch.bfloat16, output=False
+    )
+    config, _ = gemm_config_utils.get_gemm_config(
+        "GEMM-A16W16", M, N, K, backend="triton"
+    )
+    config.pop("SPLITK_BLOCK_SIZE", None)
+    config["NUM_KSPLIT"] = 4
+    original = dict(config)
+
+    out = gemm_a16w16(x, w, dtype=torch.bfloat16, config=config, backend="triton")
+
+    torch.testing.assert_close(out, F.linear(x, w), atol=1e-1, rtol=1e-2)
+    assert config == original, "the caller's config must not be mutated"
+
+
+# A complete config must be used as passed with skip_reduce: deriving again can
+# clamp NUM_KSPLIT and replace the requested partials with one reduced matrix.
+# No gfx1151 default selects split K, so complete the loaded config explicitly.
+def test_gemm_a16_w16_loaded_config_keeps_partials():
+    M, N, K = 128, 128, 32
+    _skip_if_triton_on_gfx1250("triton")
+
+    x, w, _, _out_dtype, _y = generate_gemm_a16w16_inputs(
+        M, N, K, dtype=torch.bfloat16, output=False
+    )
+    config, _ = gemm_config_utils.get_gemm_config(
+        "GEMM-A16W16", M, N, K, backend="triton"
+    )
+    config["NUM_KSPLIT"] = 4
+    config["SPLITK_BLOCK_SIZE"] = K // config["NUM_KSPLIT"]
+    num_ksplit = config["NUM_KSPLIT"]
+    original = dict(config)
+
+    out = gemm_a16w16(
+        x,
+        w,
+        dtype=torch.bfloat16,
+        config=config,
+        skip_reduce=True,
+        backend="triton",
+    )
+
+    assert out.shape == (num_ksplit, M, N)
+    assert out.dtype == torch.float32
+    assert config == original
 
 
 # Output larger than 2**31 bytes (Wan2.2 FFN up-projection at 720p x 193 frames).
