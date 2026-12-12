@@ -7,9 +7,9 @@
 
 Each job builds the runtime's own ``MegaMoEV2`` for a deployment profile and
 calls its ``preload_aot_bundles()``. The kernels take the rank at launch, so
-rank 0's instance builds the kernels of every rank. The runtime derives the
-bundle plan, sizes its buffers and loads every production Stage1/prepare,
-Stage2 and combine variant itself; inside
+rank 0's instance builds the kernels of every rank. The runtime derives its
+fused routes, sizes its buffers and loads every production kernel of its
+small- and large-input routes itself; inside
 :func:`aiter.aot.flydsl.dry_run.dry_run` those kernels are compiled into the
 cache instead of launched. mori shmem, through which the runtime allocates
 symmetric buffers and exchanges peer pointers, hands out FakeTensors and fake
@@ -21,12 +21,9 @@ the MoE replay this one runs in a process of its own, started with
 ``GPU_ARCHS`` naming gfx950 and ``AITER_AOT_REPLAY=1``. It is skipped when
 ``GPU_ARCHS`` names targets without gfx950.
 
-The instance builds every route its plan has (the staged path, and the small-
-and large-input kernels where the layout and MTPR support them), and
-``preload_aot_bundles()`` loads the kernels of all of them; an EP8 Kimi-K3
-instance takes no staged route (FUSED_ONLY_LAYOUTS), so its profiles (MTPR
-8192, 16384 and 32768, each with its large-input route at the instance MTPR)
-ship the small- and large-input kernels only.
+The instance builds every route its plan has (the small-input kernel at its
+small-input capacities, the large-input kernel at the capacities past them), and
+``preload_aot_bundles()`` loads the kernels of all of them.
 
 Usage:
     # Every profile the service ships (DeepSeek-V4-Pro, Kimi-K3, DeepSeek-V4.1-Flash EP4, EP2 and EP8 with their
@@ -86,9 +83,8 @@ K3_ACT = "situv2"
 K3_SITU_BETA = 4.0
 K3_SITU_LINEAR_BETA = 25.0
 # DeepSeek-V4.1-Flash EP4 deployment profile (epr96, d5120 / i2304). Its MTPRs
-# are those of ATOM's instances: decode (128: staged + small-input 256) and
-# prefill (8192, 16384 and 32768: staged + small-input + large-input, for a8w4
-# and a4w4).
+# are those of ATOM's instances: decode (128: small-input 256) and prefill
+# (8192, 16384 and 32768: small-input + large-input, for a8w4 and a4w4).
 V41_FLASH_WORLD_SIZE = 4
 V41_FLASH_EXPERTS_PER_RANKS = (96,)
 V41_FLASH_MODEL_DIM = 5120
@@ -134,9 +130,8 @@ V41_FLASH_DRAFT_EXPERTS = 128
 V41_FLASH_DRAFT_MTPRS = (8192, 16384, 32768)
 # MiniMax-M3.1 EP4 deployment profile (epr32, top-4, d6144 / i3072, SwiGLU-OAI
 # clamped at 7). ATOM builds its capacity as max_num_batched_tokens a rank:
-# 512 (decode) and 16384 (the staged route plus the small-input route; M3.1 has
-# no large-input route). ATOM asks for a BF16 combine wire: at 16384 that is
-# another staged Stage2 than the default FP8 one.
+# 512 (decode: small-input) and 16384 (small-input + large-input). ATOM asks for a
+# BF16 combine wire.
 M31_WORLD_SIZE = 4
 M31_EXPERTS_PER_RANKS = (32,)
 M31_TOPK = 4
@@ -441,13 +436,23 @@ def compile_one_config(**job):
             # Imported only now: without mori, its stand-in must be in place.
             from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
-            moe = MegaMoEV2(**_moe_kwargs(job), **_weights(job, device))
-            moe.preload_aot_bundles()
-            # preload_aot_bundles() leaves out the input quant kernel, which
-            # fixed-slot forward, quantize() and the per-stage benchmarks launch.
-            moe.quantize(
-                torch.empty((2, job["model_dim"]), dtype=torch.bfloat16, device=device)
+            moe = MegaMoEV2(
+                rank=0,
+                world_size=job["world_size"],
+                model_dim=job["model_dim"],
+                inter_dim=job["inter_dim"],
+                experts=job["experts_per_rank"] * job["world_size"],
+                topk=job["topk"],
+                quant=job["quant"],
+                max_tok_per_rank=job["mtpr"],
+                swiglu_limit=job["swiglu_limit"],
+                act=job["act"],
+                situ_beta=job["situ_beta"],
+                situ_linear_beta=job["situ_linear_beta"],
+                combine_wire=job["combine_wire"],
+                **_weights(job, device),
             )
+            moe.preload_aot_bundles()
         result["compile_time"] = time.time() - started
     except Exception as error:  # noqa: BLE001
         print(f"  [FAIL] {job['kernel_name']}: {type(error).__name__}: {error}")

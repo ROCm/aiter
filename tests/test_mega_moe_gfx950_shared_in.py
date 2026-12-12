@@ -28,7 +28,6 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
-    ROUTE_STAGED,
     nearest_token_bucket,
     select_fused_config,
 )
@@ -432,6 +431,9 @@ def _v2_stub(small_ready=1, large_ready=True):
         return torch.ones((4, 2), dtype=torch.bfloat16)
 
     stub._forward_route = forward_route
+    stub._small_m_runtime = lambda capacity: stub._small_m_runtimes[
+        stub._bundle_plan.small_m_mtprs.index(capacity)
+    ]
     return stub
 
 
@@ -446,7 +448,6 @@ def _v2_stub(small_ready=1, large_ready=True):
         ((ROUTE_LARGE_M, 16384), 1, True, True, "0", "dense"),
         ((ROUTE_LARGE_M, 16384), 1, False, True, None, "dense"),
         ((ROUTE_LARGE_M, 16384), 1, True, False, None, "dense"),
-        ((ROUTE_STAGED, 16384), 1, True, True, None, "dense"),
     ],
 )
 def test_forward_shared_dispatch(
@@ -472,7 +473,6 @@ def test_forward_shared_dispatch(
         shared,
         stream=None,
         slice_output=slice_output,
-        mask_invalid_slots=None,
         max_tokens=3,
     )
     if path == "small":
@@ -499,14 +499,13 @@ def test_forward_shared_without_rows(monkeypatch):
     shared = _shared(1, dense=lambda: pytest.fail("no rows: no dense launch"))
     out = mega_moe_v2.MegaMoEV2._forward_shared(
         stub,
-        (ROUTE_STAGED, 512),
+        (ROUTE_SMALL_M, 512),
         torch.zeros((0, 2), dtype=torch.bfloat16),
         None,
         None,
         shared,
         stream=None,
         slice_output=True,
-        mask_invalid_slots=None,
         max_tokens=0,
     )
     assert (
