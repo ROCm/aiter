@@ -38,11 +38,7 @@ from aiter.ops.triton.quant.fused_mxfp8_quant import (
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
-from aiter.ops.triton.utils.config_utils import (
-    load_config_json,
-    resolve_config_dir,
-    select_leq_config,
-)
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
@@ -508,29 +504,33 @@ def _k3_no_sink(num_heads, device):
     return torch.full((num_heads,), -1e30, dtype=torch.float32, device=device)
 
 
-@functools.cache
-def _k3_640_config():
-    """The fp8_k3_mla_640 launch tables of the running arch."""
-    cfg_dir = resolve_config_dir("attention", "SPARSE_MLA", backend="gluon")
-    return load_config_json(f"{cfg_dir}/DEFAULT.json")
+_K3_LAZY_TH = 8.0
+_K3_Q_IN_KERNEL = True
 
 
 @functools.cache
 def _k3_splits(row_programs, row_tiles):
-    """KV splits of the one-wave direct kernel: rounds x tiles per split, plus a
-    cost per split and per program past half the machine (weights in JSON)."""
-    m = _k3_640_config()["_k3_640_splits"]
-    p = m["wgs_per_cu"] * get_num_sms()
+    """KV split count for the one-wave direct kernel (4 resident workgroups per
+    CU): rounds x tiles per split, plus the fp32 partials / reduce per split and
+    a penalty for filling more than half the machine. Fitted on an MI455 decode
+    sweep (1-768 rows, 512-2048 keys, 12/24 heads): 2.6% mean regret."""
+    p = 4 * get_num_sms()
     t = max(1, row_tiles)
     return min(
-        (s for s in m["candidates"] if s == 1 or 2 * s <= t),
+        (
+            s
+            for s in (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32)
+            if s == 1 or 2 * s <= t
+        ),
         key=lambda s: -(-row_programs * s // p) * t / s
-        + (
-            m["split_cost"] * s * row_programs
-            + m["fill_cost"] * max(0, row_programs * s - p / 2)
-        )
-        / p,
+        + (10 * s * row_programs + 8 * max(0, row_programs * s - p / 2)) / p,
     )
+
+
+def _k3_plan(num_queries, num_heads, row_tiles):
+    """(BLOCK_H, KV split count) of a launch."""
+    block_h = 16 if num_heads <= 16 or (num_heads <= 32 and num_queries <= 8) else 32
+    return block_h, _k3_splits(num_queries * -(-num_heads // block_h), row_tiles)
 
 
 def _forward_k3_640(
@@ -554,12 +554,33 @@ def _forward_k3_640(
     if not arch.startswith("gfx1250"):
         raise ValueError(f"fp8_k3_mla_640 is gfx1250-only, got {arch}")
     nope, rope, rec = K3_MLA_640_NOPE, K3_MLA_640_ROPE, K3_MLA_640_REC
-    if q.dtype == torch.bfloat16 and q.shape[-1] == nope + rope:
-        q = k3_mla_640_q_pack(q[..., :nope], q[..., nope:])
+    # bf16 q, whole or as (q_nope, q_pe), is quantized inside the attention
+    # kernel: the record's bits without the pack launch.
+    q_pe = None
+    if isinstance(q, (tuple, list)):
+        q, q_pe = q
+    elif q.dtype == torch.bfloat16 and q.shape[-1] == nope + rope:
+        q, q_pe = q[..., :nope], q[..., nope:]
+    if q_pe is not None:
+        if (
+            q.dtype != torch.bfloat16
+            or q_pe.dtype != torch.bfloat16
+            or q.shape[-1] != nope
+            or q_pe.shape != (*q.shape[:-1], rope)
+            or q.stride(-1) != 1
+            or q_pe.stride(-1) != 1
+        ):
+            raise ValueError(
+                f"fp8_k3_mla_640 bf16 q is [N, H, {nope}] with q_pe [N, H, {rope}], "
+                "unit last stride"
+            )
+        if not _K3_Q_IN_KERNEL:
+            q, q_pe = k3_mla_640_q_pack(q, q_pe), None
     elif q.dtype != torch.uint8 or q.shape[-1] != rec or not q.is_contiguous():
         raise ValueError(
-            f"fp8_k3_mla_640 takes q as bf16 [N, H, {nope + rope}] or as packed "
-            f"contiguous uint8 [N, H, {rec}], got {q.dtype} {tuple(q.shape)}"
+            f"fp8_k3_mla_640 takes q as bf16 [N, H, {nope + rope}], as bf16 "
+            f"(q_nope, q_pe) or as packed contiguous uint8 [N, H, {rec}], got "
+            f"{q.dtype} {tuple(q.shape)}"
         )
     num_queries, num_heads, _ = q.shape
     cache = _k3_mla_640_cache(kv, "kv_buffer")
@@ -569,7 +590,8 @@ def _forward_k3_640(
     blk_rows = cache.stride(0) // rec
     rows = (num_blocks - 1) * blk_rows + block_size
     fp8 = torch.float8_e4m3fn
-    q_nope, kv_nope = q[..., :nope].view(fp8), cache[..., :nope].view(fp8)
+    kv_nope = cache[..., :nope].view(fp8)
+    q_nope = q if q_pe is not None else q[..., :nope].view(fp8)
     out = _check_out(out, q, nope)
     if return_lse and (skip_reduce or attn_sink is not None):
         raise ValueError(
@@ -601,18 +623,22 @@ def _forward_k3_640(
         max_blocks = block_table.shape[1]
         keys_per_row = keys_per_row or kv_indices.shape[1]
 
-    # Tiny decode is latency-bound: two 16-head workgroups per row beat one 32-head one.
-    launch = select_leq_config(
-        _k3_640_config()["_k3_640"], axes=("H", "Q"), H=num_heads, Q=num_queries
-    )
-    block_h, block_k = launch["BLOCK_H"], launch["BLOCK_K"]
+    # 16/32-head workgroups over 32-key tiles. Tiny decode is latency-bound:
+    # two 16-head workgroups per row finish sooner than one 32-head one.
+    block_k = 32
+    if keys_per_row is None:
+        keys_per_row = -(-kv_indices.shape[0] // max(1, num_queries))
+    row_tiles = max(0, int(keys_per_row)) // block_k
+    block_h, plan_splits = _k3_plan(num_queries, num_heads, row_tiles)
     heads_blocks = -(-num_heads // block_h)
     h_padded = heads_blocks * block_h
     if kv_splits is None:
-        if keys_per_row is None:
-            keys_per_row = -(-kv_indices.shape[0] // max(1, num_queries))
-        row_tiles = max(0, int(keys_per_row)) // block_k
-        kv_splits = _k3_splits(num_queries * heads_blocks, row_tiles)
+        kv_splits = plan_splits
+    # A second wave per workgroup gathers half of each tile and computes half
+    # of PV (same bits): twice the gathers in flight, while the waves fit.
+    num_warps = (
+        2 if 2 * num_queries * heads_blocks * kv_splits <= 4 * get_num_sms() else 1
+    )
     if kv_splits == 1:
         part_m = part_l = part_acc = out
         pm_strides, pa_strides = (0, 0, 0), (0, 0, 0, 0)
@@ -664,22 +690,25 @@ def _forward_k3_640(
         MAIN_BLOCK_SIZE=block_size,
         HAS_INVALID=bool(has_invalid),
         HAS_LSE=return_lse and kv_splits == 1,
-        NBUF=launch["NBUF"],
-        LAZY_TH=launch["LAZY_TH"],
+        NBUF=3,
+        LAZY_TH=_K3_LAZY_TH,
         IDENT_ROWS=blk_rows == block_size,
         REQ_TOPK=req_topk is not None,
-        num_warps=launch["num_warps"],
-        waves_per_eu=launch["waves_per_eu"],
+        num_warps=num_warps,
+        q_pe_ptr=q_pe,
+        qpe_stride_t=0 if q_pe is None else q_pe.stride(0),
+        qpe_stride_h=0 if q_pe is None else q_pe.stride(1),
+        Q_BF16=q_pe is not None,
+        waves_per_eu=1,
         num_ctas=1,
     )
     if kv_splits == 1:
         return (out, lse) if return_lse else out
     if skip_reduce:
         return part_acc[:, :kv_splits], part_m[:, :kv_splits], part_l[:, :kv_splits]
-    reduce = select_leq_config(
-        _k3_640_config()["_k3_640_reduce"], s_pad, prefix="S_LEQ_"
-    )
-    _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads)](
+    red_split = 2 if num_queries <= 16 else 1  # small T: more, shorter loads
+    red_d = nope // red_split
+    _pa_decode_sparse_reduce_gfx1250[(num_queries, num_heads, red_split)](
         part_m,
         part_l,
         part_acc,
@@ -697,15 +726,15 @@ def _forward_k3_640(
         nope,
         s_pad,
         BLOCK_H=1,
-        BLOCK_D=nope,
+        BLOCK_D=red_d,
         BLOCK_K=block_k,
         HAS_EXTRA=False,
         lse_ptr=lse,
         HAS_LSE=return_lse,
         ALL_SPLITS=True,
         live_splits=kv_splits,
-        num_warps=reduce["num_warps"],
-        waves_per_eu=reduce["waves_per_eu"],
+        num_warps=max(1, min(4 if s_pad >= 16 else 1, red_d // 32)),
+        waves_per_eu=4,
     )
     return (out, lse) if return_lse else out
 
@@ -1078,8 +1107,9 @@ def sparse_mla_fwd(
 
         kv_format: None infers the format as above. "fp8_k3_mla_640" names the
             Kimi-K3.1 record, whose shape alone would be ambiguous. q is then
-            bf16 [C, H, 576] (packed here) or the packed uint8 [C, H, 640] of
-            k3_mla_640_q_pack; kv_indices are record rows, block * block_size +
+            bf16 [C, H, 576] or the bf16 pair (q_nope [C, H, 512], q_pe [C, H,
+            64]), both quantized inside the kernel with k3_mla_640_q_pack's
+            bits, or the packed uint8 [C, H, 640] of k3_mla_640_q_pack; kv_indices are record rows, block * block_size +
             pos. One kernel serves decode and prefill; kv_splits=1 is the
             single pass. Takes kv_splits, skip_reduce, has_invalid, attn_sink,
             out, return_lse and keys_per_row; the other options are rejected.
@@ -1103,9 +1133,12 @@ def sparse_mla_fwd(
         (out, lse), out is
         [C, H, kv_lora_rank] bf16 (the latent V), lse is None unless return_lse.
     """
+    q_pair, q = q, q[0] if isinstance(q, (tuple, list)) else q
     if q.ndim != 3:
         raise ValueError(f"expected q=[C, H, d_qk], got {tuple(q.shape)}")
     num_queries, num_heads, d_qk = q.shape
+    if q_pair is not q and kv_format != "fp8_k3_mla_640":
+        raise ValueError("q as (q_nope, q_pe) is an fp8_k3_mla_640 option")
     if kv_format == "fp8_k3_mla_640":
         rejected = {
             "kv_scale": kv_scale,
@@ -1121,7 +1154,7 @@ def sparse_mla_fwd(
         indices = kv_indices if req_topk is None else kv_indptr
         _check_index_stream(kv_indptr, indices, num_queries, q.device)
         res = _forward_k3_640(
-            q,
+            q_pair,
             kv_buffer,
             kv_indptr,
             kv_indices,

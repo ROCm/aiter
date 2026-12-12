@@ -534,6 +534,7 @@ def _pa_decode_sparse_reduce(
     """
     t = gl.program_id(0)
     pid_h = gl.program_id(1)
+    d0 = gl.program_id(2) * BLOCK_D  # a third grid axis splits D (BLOCK_D < D)
 
     # Derive active segment count from kv_len (mirrors the main kernel).
     kv_start = gl.load(kv_indptr_ptr + t)
@@ -598,7 +599,9 @@ def _pa_decode_sparse_reduce(
     # --- TDM bulk-load partials into shared memory ---
     # acc_partial is [N, KV_SPLITS, H_padded, D]; we view the per-token slab
     # starting at head h_off_base as [KV_SPLITS, BLOCK_H, BLOCK_D].
-    acc_base = acc_partial_ptr + t * ap_stride_t + h_off_base * ap_stride_h
+    acc_base = (
+        acc_partial_ptr + t * ap_stride_t + h_off_base * ap_stride_h + d0 * ap_stride_d
+    )
     acc_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
         acc_base,
         [KV_SPLITS, BLOCK_H, BLOCK_D],
@@ -690,7 +693,7 @@ def _pa_decode_sparse_reduce(
     d_offs_out = gl.arange(0, BLOCK_D, layout=gl.SliceLayout(0, L_HD))
     gl.amd.cdna4.buffer_store(
         out_val.to(out_ptr.dtype.element_ty),
-        ptr=out_ptr + t * out_stride_t,
+        ptr=out_ptr + t * out_stride_t + d0 * out_stride_d,
         offsets=(
             h_offs_out_eff[:, None] * out_stride_h + d_offs_out[None, :] * out_stride_d
         ).to(gl.int32),
