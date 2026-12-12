@@ -55,6 +55,44 @@ def find_seq_idx(
 
 
 @triton.jit
+def key_prefix_len(
+    context_len,
+    q_block_local_idx,
+    seq_len,
+    BLOCK_Q,
+    BLOCK_M: tl.constexpr,
+    num_queries_per_kv,
+    CAUSAL: tl.constexpr,
+):
+    """Keys the query block can see: the causal prefix of its last query token
+    (capped by seq_len for a padded block), or all keys when not causal."""
+    if CAUSAL:
+        prefix_len = tl.minimum(
+            context_len
+            + q_block_local_idx * BLOCK_Q
+            + (BLOCK_M - 1) // num_queries_per_kv
+            + 1,
+            seq_len,
+        )
+    else:
+        prefix_len = seq_len
+    return prefix_len
+
+
+@triton.jit
+def key_unmasked_len(
+    context_len, q_block_local_idx, seq_len, BLOCK_Q, CAUSAL: tl.constexpr
+):
+    """Keys every query token of the query block sees: the causal prefix of its
+    first query token, or all keys when not causal."""
+    if CAUSAL:
+        unmasked_len = context_len + q_block_local_idx * BLOCK_Q + 1
+    else:
+        unmasked_len = seq_len
+    return unmasked_len
+
+
+@triton.jit
 def split_window_tiles(seq_len, query_len, TILE_SIZE, SLIDING_WINDOW: tl.constexpr):
     """First tile and tile count a sliding-window split carves for one sequence.
 
@@ -88,6 +126,7 @@ _kernel_unified_attention_2d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "SPLIT_UNMASKED_LOOP",
         "K_WIDTH",
+        "CAUSAL",
     ],
 )
 
@@ -106,6 +145,7 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "waves_per_eu",
         "num_stages",
         "ALL_DECODE",
+        "CAUSAL",
         "SHUFFLED_KV_CACHE",
         "IS_Q_FP8",
         "IS_KV_FP8",
@@ -138,6 +178,7 @@ class AttentionConfig:
     USE_SOFTCAP: tl.constexpr
     USE_SINKS: tl.constexpr
     SLIDING_WINDOW: tl.constexpr
+    CAUSAL: tl.constexpr
     ALL_DECODE: tl.constexpr
     SHUFFLED_KV_CACHE: tl.constexpr
     SPLIT_UNMASKED_LOOP: tl.constexpr
@@ -166,6 +207,7 @@ class AttentionConfig:
         USE_SOFTCAP,
         USE_SINKS,
         SLIDING_WINDOW,
+        CAUSAL,
         ALL_DECODE,
         SHUFFLED_KV_CACHE,
         SPLIT_UNMASKED_LOOP,
@@ -187,6 +229,7 @@ class AttentionConfig:
         self.USE_SOFTCAP = tl.constexpr(USE_SOFTCAP)
         self.USE_SINKS = tl.constexpr(USE_SINKS)
         self.SLIDING_WINDOW = tl.constexpr(SLIDING_WINDOW)
+        self.CAUSAL = tl.constexpr(CAUSAL)
         self.ALL_DECODE = tl.constexpr(ALL_DECODE)
         self.SHUFFLED_KV_CACHE = tl.constexpr(SHUFFLED_KV_CACHE)
         self.SPLIT_UNMASKED_LOOP = tl.constexpr(SPLIT_UNMASKED_LOOP)
@@ -623,22 +666,17 @@ class AttentionProgram:
                 qq_bias_ptr + query_pos[:, None] * qq_bias_stride_0
             )  # shape: [BLOCK_M]
 
-        # compute the length of the longest sequence prefix spanned by any
-        # query token in the current q_block (q_block_local_idx)
-        max_seq_prefix_len = (
-            context_len
-            + q_block_local_idx * cfg.BLOCK_Q
-            + (cfg.BLOCK_M - 1) // cfg.NUM_QUERIES_PER_KV
-            + 1
+        max_seq_prefix_len = key_prefix_len(
+            context_len,
+            q_block_local_idx,
+            seq_len,
+            cfg.BLOCK_Q,
+            cfg.BLOCK_M,
+            cfg.NUM_QUERIES_PER_KV,
+            cfg.CAUSAL,
         )
 
-        # adjust for potential padding in the last q_block by considering the
-        # actual sequence length
-        max_seq_prefix_len = tl.minimum(max_seq_prefix_len, seq_len)
-
-        # calculate the number of tiles that need to be processed to
-        # cover the longest sequence prefix (due to causal masking, tiles beyond
-        # this prefix can be skipped)
+        # the tiles that cover that prefix; causal masking skips the tiles past it
         num_tiles = cdiv_fn(max_seq_prefix_len, cfg.TILE_SIZE)
 
         # sliding window: skip the tiles outside the window
@@ -689,7 +727,9 @@ class AttentionProgram:
         unmasked_tile_end = tile_start
         if cfg.SPLIT_UNMASKED_LOOP:
             # every query of the block sees the whole tile below this key
-            min_query_key_limit = context_len + q_block_local_idx * cfg.BLOCK_Q + 1
+            min_query_key_limit = key_unmasked_len(
+                context_len, q_block_local_idx, seq_len, cfg.BLOCK_Q, cfg.CAUSAL
+            )
             unmasked_tile_end = tl.minimum(
                 min_query_key_limit // cfg.TILE_SIZE, tile_end
             )
@@ -731,12 +771,18 @@ class AttentionProgram:
 
     @triton.jit
     def causal_mask(self, seq_offset):
-        # distance of each key behind its query; negative keys are in the future
-        key_dist = self.context_len + self.query_pos[:, None] - seq_offset[None, :]
-        if self.cfg.SLIDING_WINDOW > 0:
-            # one unsigned compare covers both 0 <= key_dist and key_dist < window
-            return key_dist.to(tl.uint32, bitcast=True) < self.cfg.SLIDING_WINDOW
-        return key_dist >= 0
+        if self.cfg.CAUSAL:
+            # distance of each key behind its query; negative keys are in the future
+            key_dist = self.context_len + self.query_pos[:, None] - seq_offset[None, :]
+            if self.cfg.SLIDING_WINDOW > 0:
+                # one unsigned compare covers both 0 <= key_dist and key_dist < window
+                mask = key_dist.to(tl.uint32, bitcast=True) < self.cfg.SLIDING_WINDOW
+            else:
+                mask = key_dist >= 0
+        else:
+            # every key of the sequence; max_seq_prefix_len is seq_len here
+            mask = seq_offset[None, :] < self.max_seq_prefix_len
+        return mask
 
     @triton.jit
     def apply_mask_qk(self, S, seq_offset, seq_mask):
@@ -987,6 +1033,7 @@ def kernel_unified_attention(
     SHUFFLED_KV_CACHE: tl.constexpr = False,  # bool
     SPLIT_UNMASKED_LOOP: tl.constexpr = False,  # bool
     K_WIDTH: tl.constexpr = 0,  # int
+    CAUSAL: tl.constexpr = True,  # bool
     # Split-KV (3d grid)
     GRID_3D: tl.constexpr = False,  # bool, (q_block, kv_head, segment) grid
     NUM_SEGMENTS_PER_SEQ: tl.constexpr = 1,  # int
@@ -997,7 +1044,8 @@ def kernel_unified_attention(
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
 ):
-    """Paged causal attention, one program per (query block, kv head[, segment]).
+    """Paged attention, one program per (query block, kv head[, segment]); causal
+    unless CAUSAL=False, which lets every query token see all keys of its sequence.
 
     GRID_3D=False: grid (num_kv_heads, num_q_blocks).
     GRID_3D=True: grid (num_q_blocks, num_kv_heads, NUM_SEGMENTS_PER_SEQ); with more
@@ -1020,6 +1068,11 @@ def kernel_unified_attention(
         not SHUFFLED_KV_CACHE
         or (TILE_SIZE % K_WIDTH == 0 and BLOCK_SIZE % K_WIDTH == 0),
         "SHUFFLED_KV_CACHE needs TILE_SIZE and BLOCK_SIZE to be multiples of K_WIDTH",
+    )
+    # the launcher rejects a window for non-causal calls; keep -O from skipping it
+    tl.static_assert(
+        CAUSAL or SLIDING_WINDOW <= 0,
+        "non-causal attention does not support a sliding window",
     )
 
     if GRID_3D:
@@ -1045,6 +1098,7 @@ def kernel_unified_attention(
         USE_SOFTCAP,
         USE_SINKS,
         SLIDING_WINDOW,
+        CAUSAL,
         ALL_DECODE,
         SHUFFLED_KV_CACHE,
         SPLIT_UNMASKED_LOOP,
