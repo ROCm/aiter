@@ -10,6 +10,7 @@ from functools import cache, lru_cache
 import torch
 
 from csrc.opus_gemm.opus_gemm_common import (
+    _A16W16_4WAVE_GFX950_TAGS,
     GFX942_BF16WS_EXACT_N,
     GFX942_EVEN_LOOP_SPLITK_TAGS,
     GFX942_MAX_AUTO_SPLIT_K,
@@ -33,6 +34,19 @@ _WORKSPACE_DTYPES = {
 _GFX1250_FUSED_SPLITK_TAG = "a16w16_clusterlaunch_tdm_splitk_fuse"
 _GFX1250_CO_TAGS = frozenset(
     {"a16w16_4wave_co", "a16w16_4wave_wl_co", "a16w16_4wave_wlr_co"}
+)
+# gfx950 a16w16 4-wave (pre-built .co): direct and fp32 split-K workspace kids.
+GFX950_4WAVE_TAGS = _A16W16_4WAVE_GFX950_TAGS
+_GFX950_4WAVE_B_K = 64
+# gfx950 a16w16 launchers that AITER_CHECK an even K in gen_instances_gfx950.py.
+_GFX950_EVEN_K_TAGS = frozenset(
+    {
+        "a16w16",
+        "a16w16_persistent",
+        "a16w16_mono_tile",
+        "a16w16_flatmm",
+        "a16w16_flatmm_splitk",
+    }
 )
 
 
@@ -77,10 +91,7 @@ def _supports_a16w16_shape(
             return False
         return split_k <= (K + instance.B_K - 1) // instance.B_K
 
-    # gfx950 a16w16 pipelines in A16W16_K_TAIL_MASKED_TAGS zero the K tail of the
-    # A and B register fragments in the last K tile
-    # (opus_gemm_k_tail_mask_gfx950.cuh), so a partial last K tile is correct for
-    # them. Any other gfx950 tag still requires K % B_K == 0.
+    # gfx950 pipelines without a K-tail mask require whole K tiles.
     if a16w16_requires_k_aligned(instance) and K % instance.B_K != 0:
         return False
     # The split-barrier, persistent and mono_tile pipelines consume K tiles in
@@ -89,8 +100,15 @@ def _supports_a16w16_shape(
         k_tiles = (K + instance.B_K - 1) // instance.B_K
         if k_tiles < 2 or k_tiles % 2 != 0:
             return False
+    if instance.kernel_tag in _GFX950_EVEN_K_TAGS and K % 2 != 0:
+        return False
     if instance.kernel_tag == "a16w16_mono_tile":
         return N % instance.B_N == 0
+
+    if instance.kernel_tag in GFX950_4WAVE_TAGS:
+        # Any M, N and K (the last K tile is cut at K); the size limits (32-bit byte
+        # offsets, split-K workspace) are a16w16_4wave_kid_runs'.
+        return K >= 1
 
     if not instance.has_oob:
         return M % instance.B_M == 0 and N % instance.B_N == 0
@@ -176,6 +194,17 @@ def _plan_gfx950_split_k(
             break
         abi_split_k -= 1
     return abi_split_k
+
+
+def gfx950_4wave_k_tiles(K: int) -> int:
+    """K tiles of 64 a gfx950 4-wave kernel walks: ceil(K / 64), at least 2 (the
+    last one is cut at K)."""
+    return max(2, -(-K // _GFX950_4WAVE_B_K))
+
+
+def _plan_gfx950_4wave_split_k(*, K: int, requested: int) -> int:
+    """Mirror of the 4wave workspace launcher clamp: >= 2 K tiles per split."""
+    return min(max(1, requested), gfx950_4wave_k_tiles(K) // 2)
 
 
 def _plan_gfx1250_split_k(
@@ -339,10 +368,16 @@ def _build_a16w16_launch_plan(
             f"OPUS kid {resolved_kid} does not support output dtype " f"{output_dtype}"
         )
 
-    if instance.max_m is not None and M > instance.max_m:
-        raise ValueError(
-            f"OPUS kid {resolved_kid} requires M <= {instance.max_m}; got M={M}"
-        )
+    if instance.max_m is not None:
+        if instance.kernel_tag == "a16w16_4wave_ws" and batch * M > instance.max_m:
+            raise ValueError(
+                f"OPUS kid {resolved_kid}: split-K reduce requires "
+                f"batch * M <= {instance.max_m} (M={M}, batch={batch})"
+            )
+        if M > instance.max_m:
+            raise ValueError(
+                f"OPUS kid {resolved_kid} requires M <= {instance.max_m}; got M={M}"
+            )
 
     needs_workspace = instance.splitk_workspace_dtype is not None
     if instance.kernel_tag in _GFX1250_CO_TAGS and requested_split_k > 1:
@@ -412,6 +447,8 @@ def _build_a16w16_launch_plan(
                 cu_num=cu_num,
                 requested=requested_split_k,
             )
+        elif instance.kernel_tag == "a16w16_4wave_ws":
+            abi_split_k = _plan_gfx950_4wave_split_k(K=K, requested=requested_split_k)
         elif registry_arch == GFX950:
             abi_split_k = _plan_gfx950_split_k(
                 instance,
