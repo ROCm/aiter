@@ -499,11 +499,17 @@ def batched_silu_swiglu(pairs, *, swiglu, limit_f32, neg_limit_f32, range_conste
     return results
 
 
+def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int) -> int:
+    """K-tiles the compute-bound kernel stages per TDM super."""
+    return 1 if num_buffers == 4 and (tile_m == 256 or tile_n == 256) else 2
+
+
 __all__ = [
     "LOG2E",
     "SituV2Consts",
     "batched_silu_swiglu",
     "batched_situv2",
+    "compute_kernel_k_pair",
     "fclamp_f32",
     "fmin_f32",
     "fused_silu_swiglu_elem",
