@@ -449,9 +449,24 @@ def test_the_hook_hands_calls_back_while_legacys_variables_are_set(monkeypatch, 
         reread()
         with pytest.raises(ValueError, match="are both set"):
             paths.route_to_v2(call, "comm_fused")
-        for name in ("AITER_CONFIG_FMOE", envs.AITER_MOEV2_TUNED_TABLE):
-            monkeypatch.delenv(name)
+        monkeypatch.delenv("AITER_CONFIG_FMOE")
+        # A stale converted table: handed back before the row is looked up (reading
+        # the table would raise); raises with a user's table set.
+        stale = comm_fused.tuned_table.stale
+        monkeypatch.setattr(paths, "_warned_stale", set())
+        monkeypatch.setattr(
+            comm_fused.tuned_table, "stale", lambda **_: ("tuned_fmoe.csv (changed)",)
+        )
+        reread()
+        with pytest.raises(ValueError, match=r"\(changed\).*TABLE is set"):
+            paths.route_to_v2(call, "comm_fused")
+        monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE)
         monkeypatch.delenv(envs.AITER_MOEV2_TUNED_TABLE_MODE)
+        reread()
+        with caplog.at_level(logging.WARNING, logger="aiter"):
+            assert paths.route_to_v2(call, "comm_fused") is None
+        assert "tuned_fmoe.csv (changed)" in caplog.text and asked == []
+        monkeypatch.setattr(comm_fused.tuned_table, "stale", stale)
         reread()
         assert paths.route_to_v2(call, "comm_fused") is comm_fused.PATH
         assert asked == [(4, 4)]

@@ -44,7 +44,8 @@ new kernel:
   `tuned_fhmoe.csv`) are legacy's, and v2 reads a converted copy of them under
   `aiter/configs/moev2/`, which must equal a fresh conversion
   (`tests/moe_dispatch/convert_tables.py --check`; on a stale copy the legacy code
-  takes back the calls v2 would serve, with a warning naming the files). No CI
+  takes back the calls v2 would serve, with a warning naming the files, or the call
+  raises while `AITER_MOEV2_TUNED_TABLE` is set). No CI
   workflow regenerates it: run `convert_tables.py --update` yourself. You
   cannot ship a row only to v2.
 - **A row naming a family legacy does not know is a bug for default users.** Legacy
@@ -374,7 +375,8 @@ Legacy's one-off variables are read only during the migration (section 3.9).
   file; `sources.csv` there records each source file's sha256, and while a converted
   copy v2 would read is stale (`tuned_table.stale`: a legacy file changed, added or
   removed) the legacy entry points run the calls on the legacy code, warning once with
-  the files, so the two can never silently disagree; the main and FHMoE tables are
+  the files, so the two can never silently disagree (with `AITER_MOEV2_TUNED_TABLE`
+  set, which legacy does not read, the call raises instead); the main and FHMoE tables are
   checked unless the mode is `replace`, the AITER_FLYDSL_STAGE2_FP8=1 tables only while
   that is set, the swiglu_limit tables only for a call that reads them;
 - **the swiglu_limit tables**, for a clamped SiLU call (`ranking.clamps_silu`): legacy's
@@ -387,8 +389,8 @@ Legacy's one-off variables are read only during the migration (section 3.9).
   `power_configs/moev2/` (`python -m aiter.moev2.dispatch.power`, which the MoE tuner
   runs after a `--select power` tune), laid over the shipped tables as legacy lays them:
   a power row replaces the shipped rows of its shape, and of its `_tag` when the power
-  file has that column (blank and `0` both mean no tag). A missing or stale copy hands
-  the calls back to legacy, as a stale shipped copy does;
+  file has that column (blank, `0` and `0.0` all mean no tag). A missing or stale copy
+  hands the calls back to legacy, as a stale shipped copy does;
 - **the user's tables**: `AITER_MOEV2_TUNED_TABLE` (one or more files, plan files or
   legacy CSVs) with the required `AITER_MOEV2_TUNED_TABLE_MODE`: `replace` (the shipped
   tables are not read), `override` (one table in which the user's row of a key wins:

@@ -273,11 +273,16 @@ def select_row(problem, logs, found=None):
     the lines legacy logs. `found`: the key's `tuned_table.lookup`, if already looked
     up.
     """
+    return _selected(problem, logs, found).cells
+
+
+def _selected(problem, logs, found=None):
+    """`select_row`'s row as the `tuned_table.Found` of the table it comes from."""
     if found is None:
         found = tuned_table.lookup(problem)
-    cfg = found.cells
     if problem.extras.get("tuned_table") is not None:
-        return cfg
+        return found
+    selected = found
     keys = problem.log_keys()
     activation = problem.activation.activation
     limit_tag = tuned_table.limit_tag(problem)
@@ -291,7 +296,7 @@ def select_row(problem, logs, found=None):
                     "swiglu_limit; retune with non-split CK SiLU instances or a "
                     "gfx942 FlyDSL config whose pipeline clamps"
                 )
-            cfg = limited.cells
+            selected = limited
         else:
             line = (
                 f"[fused_moe] no row for {keys} with {limit_tag}; using default config"
@@ -306,16 +311,18 @@ def select_row(problem, logs, found=None):
     if not limit_tag and route_rows_switch:
         fp8_cfg, fp8_tier = tuned_table.stage2_fp8(problem)
         # A row of a smaller token tier does not replace a row of this tier.
-        if fp8_cfg is not None and (cfg is None or fp8_tier >= found.tier):
+        if fp8_cfg is not None and (
+            selected.cells is None or fp8_tier >= selected.tier
+        ):
             line = (
                 f"[fused_moe] {route_rows_switch}: using the stage2 FP8 row for "
                 f"{keys}"
             )
             logs.append((INFO, line))
-            cfg = fp8_cfg
+            selected = tuned_table.Found(cells=fp8_cfg, tier=fp8_tier, exact=True)
     pad = problem.layout.intermediate_pad
     if (
-        cfg is None
+        selected.cells is None
         and pad
         and problem.quant_type == QuantType.per_1x32
         and problem.w1.dtype == dtypes.fp4x2
@@ -329,13 +336,15 @@ def select_row(problem, logs, found=None):
             and AsmMoeMode(int(logical_cfg.get("flat", 0)))
             in (AsmMoeMode.NO_SORT, AsmMoeMode.EMSORT)
         ):
-            cfg = logical_cfg
+            selected = tuned_table.Found(
+                cells=logical_cfg, tier=problem.shape.m, exact=True
+            )
             line = (
                 f"[fused_moe] using the FLAT/EMSORT row tuned at inter_dim={logical} "
                 f"for {keys} with intermediate_pad={pad}"
             )
             logs.append((INFO, line))
-    return cfg
+    return selected
 
 
 # The gfx942 MXFP8 x MXFP4 SiTUv2 1-stage ASM kernel, which reads preshuffled weights.
@@ -857,11 +866,14 @@ def _resolve(
         note(message)
     logs = list(file_logs)
     if default_structure is not None:
-        cfg = None
+        cfg = selected = None
     elif row is None:
-        cfg = select_row(problem, logs, found)
+        selected = _selected(problem, logs, found)
+        cfg = selected.cells
     else:
+        # A tuner's row is keyed on the call's activation.
         cfg = dict(row)
+        selected = tuned_table.Found(cells=cfg, tier=problem.shape.m, exact=True)
     if cfg is None:
         note(f"tuned lookup: miss (tier {problem.shape.m})")
         matched = None
@@ -970,7 +982,7 @@ def _resolve(
     bypass_tuned_config = row is None and overrides.bypass_tuned()
     blockscale_pair = None
     if cfg is not None and not bypass_tuned_config:
-        cfg, blockscale_pair = gfx942_blockscale(problem, cfg, logs)
+        cfg, blockscale_pair = gfx942_blockscale(problem, cfg, logs, selected)
         if cfg is None:
             note(f"tuned row discarded: {logs[-1][1]}")
             matched = None
@@ -1011,7 +1023,7 @@ def _resolve(
         full_impl = None
     if full_impl is not None:
         rejection = matched[0].check_row(
-            problem, cfg, kernel_name1, fallback=blockscale_pair
+            problem, cfg, kernel_name1, fallback=blockscale_pair, exact=selected.exact
         )
         if rejection is not None:
             if rejection.warning is not None:

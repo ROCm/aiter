@@ -1218,7 +1218,9 @@ def test_the_cli_writes_winners_logs_every_structure_and_resumes(tmp_path, monke
 
     monkeypatch.setattr(cli, "Pool", NoPool)
     monkeypatch.setattr(cli, "tune", tune)
-    monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx950")
+    # A multi-target build (GPU_ARCHS) names another arch than the GPU's.
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx942")
     monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
     keys = tmp_path / "keys.csv"
     keys.write_text(

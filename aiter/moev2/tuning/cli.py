@@ -376,14 +376,14 @@ def main(argv=None):
     if not args.inputs and not args.keys_from:
         parser.error("no keys: give input CSVs or --keys-from")
 
-    from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
     from ..migration import fhmoe
 
     def log(line):
         print(f"[moev2 tune] {line}", file=sys.stderr, flush=True)
 
-    arch, cu_num = get_gfx(), get_cu_num()
+    arch, cu_num = get_gfx_runtime(), get_cu_num()
     filters = Filters.from_env()
     devices = (
         [d.strip() for d in args.devices.split(",") if d.strip()]
