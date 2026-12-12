@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
 import ast
+import importlib.util
 import inspect
 import itertools
+import os
 
 import pandas as pd
 import pytest
@@ -12,7 +14,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops import mha as mha_ops
 from aiter.ops.mha import fmha_fwd_bf16_opus_varlen_fwd
 from aiter.test_common import benchmark, run_perftest
@@ -668,6 +670,97 @@ def flash_attn_varlen_func_benchmark(
     )
 
 
+# Query heads of test_varlen_flash_attn_seq_padding, which takes no head count of its own.
+SEQ_PADDING_NHEADS = 8
+
+
+PAGED_KV_HEAD_CONFIGS = [(64, 8, 2), (96, 8, 2), (128, 8, 2), (256, 8, 8)]
+
+
+@pytest.mark.parametrize("dtype", [dtypes.fp16, dtypes.bf16])
+@pytest.mark.parametrize("d, nheads, nheads_k", PAGED_KV_HEAD_CONFIGS)
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize("seqlens_q", [[1, 5, 16], [1, 1, 1]])
+def test_flash_attn_varlen_func_paged_kv(
+    dtype, d, nheads, nheads_k, causal, return_lse, seqlens_q
+):
+    """block_table path must match the fp32 PyTorch reference.
+
+    Cache slots that the block table does not reference hold +/-100, so a
+    kernel that reads the wrong page or past a sequence end fails.
+    """
+    torch.random.manual_seed(0)
+    page_size = 128
+    seqlens_k = [300, 129, 16]
+    num_pages = [(s + page_size - 1) // page_size for s in seqlens_k]
+    total_pages = sum(num_pages) + 4
+    k = torch.randn(sum(seqlens_k), nheads_k, d, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
+    k_cache = torch.full(
+        (total_pages, page_size, nheads_k, d), 100.0, device="cuda", dtype=dtype
+    )
+    v_cache = torch.full_like(k_cache, -100.0)
+    pages = torch.randperm(total_pages, device="cuda", dtype=torch.int32)
+    block_table = torch.zeros(
+        len(seqlens_q), max(num_pages), device="cuda", dtype=torch.int32
+    )
+    page, start = 0, 0
+    for i, (n, s) in enumerate(zip(num_pages, seqlens_k)):
+        block_table[i, :n] = pages[page : page + n]
+        page += n
+        for j, p in enumerate(block_table[i, :n].tolist()):
+            lo, hi = start + j * page_size, min(start + (j + 1) * page_size, start + s)
+            k_cache[p, : hi - lo] = k[lo:hi]
+            v_cache[p, : hi - lo] = v[lo:hi]
+        start += s
+    cu_seqlens_q = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens_q)), dtype=torch.int32, device="cuda"
+    )
+    cu_seqlens_k = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens_k)), dtype=torch.int32, device="cuda"
+    )
+    q = torch.randn(sum(seqlens_q), nheads, d, device="cuda", dtype=dtype)
+
+    out = aiter.flash_attn_varlen_func(
+        q,
+        k_cache,
+        v_cache,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max(seqlens_q),
+        max(seqlens_k),
+        causal=causal,
+        return_lse=return_lse,
+        block_table=block_table,
+    )
+    if return_lse:
+        out, lse = out
+
+    seqs = [
+        (q[cq : cq + sq][None], k[ck : ck + sk][None], v[ck : ck + sk][None])
+        for cq, sq, ck, sk in zip(
+            cu_seqlens_q.tolist(), seqlens_q, cu_seqlens_k.tolist(), seqlens_k
+        )
+    ]
+
+    def ref(**kwargs):
+        return torch.cat(
+            [run_torch(*s, None, None, causal=causal, **kwargs)[0] for s in seqs]
+        )
+
+    out_ref = ref()
+    out_pt = ref(upcast=False, reorder_ops=True)
+    out_diff = (out - out_ref).abs().max().item()
+    out_tol = max(4 * (out_pt - out_ref).abs().max().item(), 0.01)
+    assert out_diff <= out_tol, f"forward diff {out_diff} exceeds tolerance {out_tol}"
+    if return_lse:
+        lse_ref = torch.cat(
+            [opus_ref_lse(qi, ki, causal)[0] for qi, ki, _ in seqs], dim=1
+        )
+        opus_check_lse("paged_kv", lse, lse_ref)
+
+
 @pytest.mark.parametrize("batch_size", [1, 4])
 @pytest.mark.parametrize("gqa_ratio", [1, 8])
 @pytest.mark.parametrize("deterministic", [True, False])
@@ -723,7 +816,7 @@ def test_varlen_flash_attn_seq_padding(
     """End-to-end check that CK group-mode varlen path respects padded tokens."""
     torch.random.manual_seed(0)
 
-    nheads = 8
+    nheads = SEQ_PADDING_NHEADS
     device = "cuda"
 
     assert nheads % gqa_ratio == 0
@@ -920,6 +1013,162 @@ def varlen_flash_attn_seq_padding_benchmark(
     )
 
 
+# gfx950 BF16 hd256 varlen self-attention, which flash_attn_varlen_func runs on mha_v4's THD rows:
+# ragged documents with one cu_seqlens tensor for Q and K, any GQA ratio, causal or not, and with
+# AITER_FMHA_V4_THD_KV_SPLITS each work-group's key walk in KV slices merged by lse_merge.
+# The default BSHD sweep gives Q and K different lengths, so it never reaches these rows; the
+# launched kernels are checked in the profiler trace.
+_THD_HD256_FWD_KERNEL = "fmha_fwd_hd256_bf16_varlen"
+_THD_KV_SPLIT_MERGE_KERNEL = "_lse_merge_kernel"
+_THD_KV_SPLITS_ENV = "AITER_FMHA_V4_THD_KV_SPLITS"
+# AITER_FMHA_V4_THD=0 turns the route off, and mha_v4 needs Triton, so without either the cases
+# below would not reach the THD rows.
+_THD_HD256_ENABLED = (
+    get_gfx() == "gfx950"
+    and os.environ.get("AITER_FMHA_V4_THD", "1") != "0"
+    and importlib.util.find_spec("triton") is not None
+)
+_THD_HD256_CASES = [
+    # (gqa_ratio, causal, kv_splits); kv_splits None leaves the default, one slice.
+    (1, False, None),
+    (1, True, None),
+    (6, False, None),
+    (6, True, None),
+    (6, True, 2),
+]
+
+
+def _launched_gpu_kernels(fn):
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        result = fn()
+        torch.cuda.synchronize()
+    names = {
+        e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA
+    }
+    return result, names
+
+
+@pytest.mark.skipif(
+    not _THD_HD256_ENABLED,
+    reason="gfx950 hd256 BF16 THD rows (off on other GPUs, without Triton, or with "
+    "AITER_FMHA_V4_THD=0)",
+)
+@pytest.mark.parametrize("gqa_ratio,causal,kv_splits", _THD_HD256_CASES)
+def test_flash_attn_varlen_func_thd_hd256(gqa_ratio, causal, kv_splits):
+    torch.random.manual_seed(0)
+    batch_size, seqlen, nheads, d = 3, 1024, 12, 256
+    nheads_k = nheads // gqa_ratio
+    dtype = dtypes.bf16
+    q = torch.randn(
+        batch_size, seqlen, nheads, d, device="cuda", dtype=dtype, requires_grad=True
+    )
+    k = torch.randn(
+        batch_size, seqlen, nheads_k, d, device="cuda", dtype=dtype, requires_grad=True
+    )
+    v = torch.randn(
+        batch_size, seqlen, nheads_k, d, device="cuda", dtype=dtype, requires_grad=True
+    )
+    # Ragged documents, the same for Q and K.
+    padding_mask = generate_random_padding_mask(
+        seqlen, batch_size, "cuda", mode="third"
+    )
+    (
+        q_unpad,
+        k_unpad,
+        v_unpad,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        q,
+        k,
+        v,
+        output_pad_fn,
+        dq_pad_fn,
+        dk_pad_fn,
+    ) = generate_qkv(q, k, v, padding_mask, padding_mask, qkvpacked=True)
+    assert cu_seqlens_k is cu_seqlens_q
+
+    saved_splits = os.environ.get(_THD_KV_SPLITS_ENV)
+    if kv_splits is None:
+        os.environ.pop(_THD_KV_SPLITS_ENV, None)
+    else:
+        os.environ[_THD_KV_SPLITS_ENV] = str(kv_splits)
+    try:
+        (out_unpad, _), kernels = _launched_gpu_kernels(
+            lambda: aiter.flash_attn_varlen_func(
+                q_unpad,
+                k_unpad,
+                v_unpad,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                max_seqlen_q,
+                max_seqlen_k,
+                causal=causal,
+                return_lse=True,
+            )
+        )
+    finally:
+        if saved_splits is None:
+            os.environ.pop(_THD_KV_SPLITS_ENV, None)
+        else:
+            os.environ[_THD_KV_SPLITS_ENV] = saved_splits
+    case = f"{gqa_ratio=} {causal=} {kv_splits=}"
+    attn_kernels = sorted(
+        n for n in kernels if "fmha" in n.lower() or "attn" in n.lower()
+    )
+    assert any(
+        _THD_HD256_FWD_KERNEL in n for n in kernels
+    ), f"{case}: expected the THD row {_THD_HD256_FWD_KERNEL}, launched {attn_kernels}"
+    merged = any(_THD_KV_SPLIT_MERGE_KERNEL in n for n in kernels)
+    assert merged == (
+        kv_splits is not None and kv_splits > 1
+    ), f"{case}: KV-split merge launched={merged}"
+
+    out = output_pad_fn(out_unpad)
+    dout = torch.randn_like(out)
+    dq_unpad, dk_unpad, dv_unpad = torch.autograd.grad(
+        out, (q_unpad, k_unpad, v_unpad), dout
+    )
+    dq, dk, dv = dq_pad_fn(dq_unpad), dk_pad_fn(dk_unpad), dk_pad_fn(dv_unpad)
+
+    out_ref, dq_ref, dk_ref, dv_ref = run_torch(
+        q, k, v, padding_mask, padding_mask, dout=dout, causal=causal
+    )
+    out_pt, dq_pt, dk_pt, dv_pt = run_torch(
+        q,
+        k,
+        v,
+        padding_mask,
+        padding_mask,
+        dout=dout,
+        causal=causal,
+        upcast=False,
+        reorder_ops=True,
+    )
+
+    out_diff = (out - out_ref).abs().max().item()
+    out_tol = max(4 * (out_pt - out_ref).abs().max().item(), 0.01)
+    print(f"THD {case}: out max diff {out_diff} (tolerance {out_tol})")
+    assert out_diff <= out_tol, f"{case}: forward diff {out_diff} exceeds {out_tol}"
+    mean_diff = (out - out_ref).abs().float().mean().item()
+    ref_mean_diff = (out_pt - out_ref).abs().float().mean().item()
+    assert (
+        mean_diff <= ref_mean_diff
+    ), f"{case}: forward mean diff {mean_diff} exceeds the torch bf16 reference {ref_mean_diff}"
+    for name, grad, grad_ref, grad_pt in (
+        ("dQ", dq, dq_ref, dq_pt),
+        ("dK", dk, dk_ref, dk_pt),
+        ("dV", dv, dv_ref, dv_pt),
+    ):
+        diff = (grad - grad_ref).abs().max().item()
+        tol = max(10 * (grad_pt - grad_ref).abs().max().item(), 0.01)
+        print(f"THD {case}: {name} max diff {diff} (tolerance {tol})")
+        assert diff <= tol, f"{case}: {name} diff {diff} exceeds {tol}"
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
@@ -964,6 +1213,7 @@ if __name__ == "__main__":
             (128, 128),
             (160, 160),
             (192, 192),
+            (256, 256),
         ],
         help="""Dimension of query and key. Default is None.
         e.g.: -qk_v 256,256""",
@@ -1028,8 +1278,8 @@ if __name__ == "__main__":
         "--gqa_ratio",
         type=int,
         nargs="+",
-        choices=[1, 8],
-        default=[1, 8],
+        choices=[1, 2, 4, 6, 8],
+        default=[1, 4, 8],
         help="""gqa ratio.
     e.g. -gr 1""",
     )
@@ -1108,6 +1358,9 @@ if __name__ == "__main__":
         ["mixed", "q_only", "k_only", "no_padding"],
         args.local,
     ):
+        # Its fixed head count cannot be grouped by every ratio -gr takes (6 does not divide 8).
+        if SEQ_PADDING_NHEADS % gqa_ratio:
+            continue
         ret = varlen_flash_attn_seq_padding_benchmark(
             args.batch_size,
             gqa_ratio,
@@ -1128,14 +1381,45 @@ if __name__ == "__main__":
     df_padding = pd.DataFrame(padding_collected)
     aiter.logger.info(f"mha_varlen_seq_padding summary:\n{df_padding}")
 
+    # The gfx950 hd256 BF16 THD rows, which the sweep above never reaches (CI runs this file
+    # as a script, so the pytest cases need this call to run there).
+    if (256, 256) in args.d_qk_v and "bf16" in args.dtype and _THD_HD256_ENABLED:
+        for gqa_ratio, causal, kv_splits in _THD_HD256_CASES:
+            test_flash_attn_varlen_func_thd_hd256(gqa_ratio, causal, kv_splits)
+
+    for dtype, heads, causal, return_lse, seqlens_q in itertools.product(
+        args.dtype,
+        PAGED_KV_HEAD_CONFIGS,
+        args.causal,
+        [False, True],
+        [[1, 5, 16], [1, 1, 1]],
+    ):
+        test_flash_attn_varlen_func_paged_kv(
+            dtypes.d_dtypes[dtype], *heads, causal, return_lse, seqlens_q
+        )
+
 
 # ---------------------------------------------------------------------------
 # Sink backward tests (mha_varlen_bwd with sink / d_sink)
+#
+# `sink` is a learnable per-head softmax offset -- one scalar per Q head, shared
+# by every sequence in the batch -- so it has shape [H], matching its gradient
+# d_sink, which the kernel accumulates into a single cell per head across all
+# batches. See the comment block above the sink tests in test_mha.py for the
+# derivation of the reference formula.
 # ---------------------------------------------------------------------------
 
 
-def _vsink_run_fwd(q, k, v, softmax_scale, causal):
-    """Run mha_fwd and return (out, lse)."""
+def _vsink_run_fwd(q, k, v, softmax_scale, causal, sink=None):
+    """
+    Run mha_fwd and return (out, lse).
+
+    When `sink` is given it is forwarded as `sink_ptr`, so the returned LSE is
+    log(exp(lse_without_sink) + exp(sink)) and `out` is normalised by that same
+    denominator -- the state the backward reference assumes. Passing a sink-free
+    LSE instead would make P_sink = exp(sink - lse) exceed 1, which no softmax
+    can produce.
+    """
     out, lse, _, _ = aiter.mha_fwd(
         q,
         k,
@@ -1148,6 +1432,7 @@ def _vsink_run_fwd(q, k, v, softmax_scale, causal):
         sink_size=0,
         return_softmax_lse=True,
         return_dropout_randval=False,
+        sink_ptr=sink,
     )
     return out, lse
 
@@ -1158,23 +1443,23 @@ def _vsink_reference_d_sink_varlen(dout, out, lse_group, sink, seqlens_q):
 
     dout       : [total_q, H, Dv]
     out        : [total_q, H, Dv]
-    lse_group  : [H, total_q]   – group-mode LSE (flattened across batches)
-    sink       : [B, H]
+    lse_group  : [H, total_q]   - group-mode LSE (flattened across batches)
+    sink       : [H]            - shared by every sequence in the batch
     seqlens_q  : list of per-batch sequence lengths
     returns d_sink : [H]
     """
-    nhead = sink.shape[1]
+    nhead = sink.shape[0]
     d_sink = torch.zeros(nhead, device=sink.device, dtype=torch.float32)
 
     offset = 0
-    for b, sq in enumerate(seqlens_q):
+    for sq in seqlens_q:
         dout_b = dout[offset : offset + sq].float()
         out_b = out[offset : offset + sq].float()
         lse_b = lse_group[:, offset : offset + sq]
 
         D_qh = (dout_b * out_b).sum(dim=-1)
         D_hq = D_qh.permute(1, 0)
-        p_sink = torch.exp(sink[b].float().unsqueeze(-1) - lse_b)
+        p_sink = torch.exp(sink.float().unsqueeze(-1) - lse_b)
         d_sink += (-p_sink * D_hq).sum(dim=-1)
         offset += sq
 
@@ -1182,6 +1467,7 @@ def _vsink_reference_d_sink_varlen(dout, out, lse_group, sink, seqlens_q):
 
 
 _VSINK_DTYPES = [dtypes.fp16, dtypes.bf16]
+_VSINK_RANGE = (-1.0, 1.0)
 
 
 @pytest.mark.parametrize("dtype", _VSINK_DTYPES)
@@ -1205,17 +1491,18 @@ def test_mha_varlen_bwd_sink_dsink(dtype):
     v = torch.randn(total_k, nhead, hdim_v, device=device, dtype=dtype)
     dout = torch.randn(total_q, nhead, hdim_v, device=device, dtype=dtype)
 
+    sink = torch.empty(nhead, device=device, dtype=torch.float32).uniform_(
+        *_VSINK_RANGE
+    )
+
     q_b = q.view(batch, seqlen, nhead, hdim)
     k_b = k.view(batch, seqlen, nhead, hdim)
     v_b = v.view(batch, seqlen, nhead, hdim_v)
-    out_b, lse_b = _vsink_run_fwd(q_b, k_b, v_b, softmax_scale, causal=False)
+    out_b, lse_b = _vsink_run_fwd(q_b, k_b, v_b, softmax_scale, causal=False, sink=sink)
 
     out = out_b.view(total_q, nhead, hdim_v)
     lse = lse_b.permute(1, 0, 2).reshape(nhead, total_q).contiguous()
 
-    sink = torch.empty(batch, nhead, device=device, dtype=torch.float32).uniform_(
-        30.0, 60.0
-    )
     d_sink = torch.zeros(nhead, device=device, dtype=torch.float32)
 
     dq, dk, dv, _ = aiter.mha_varlen_bwd(
@@ -1247,11 +1534,14 @@ def test_mha_varlen_bwd_sink_dsink(dtype):
     assert dv.shape == v.shape
 
     d_sink_ref = _vsink_reference_d_sink_varlen(dout, out, lse, sink, seqlens_q)
+    # See the matching assert in test_mha.py: with a physically reachable LSE
+    # the two sides differ only by fp32 accumulation order (~1e-6 relative),
+    # so the old rtol=0.02/atol=0.5 is no longer meaningful.
     torch.testing.assert_close(
         d_sink,
         d_sink_ref,
-        rtol=0.02,
-        atol=0.5,
+        rtol=1e-3,
+        atol=1e-3,
         msg="varlen d_sink mismatch vs reference",
     )
 
@@ -1266,7 +1556,6 @@ def test_mha_varlen_bwd_sink_variable_lengths(dtype):
 
     seqlens_q = [48, 80]
     seqlens_k = [48, 80]
-    batch = len(seqlens_q)
     max_seqlen_q = max(seqlens_q)
     max_seqlen_k = max(seqlens_k)
     total_q = sum(seqlens_q)
@@ -1288,13 +1577,19 @@ def test_mha_varlen_bwd_sink_variable_lengths(dtype):
     v = torch.randn(total_k, nhead, hdim_v, device=device, dtype=dtype)
     dout = torch.randn(total_q, nhead, hdim_v, device=device, dtype=dtype)
 
+    sink = torch.empty(nhead, device=device, dtype=torch.float32).uniform_(
+        *_VSINK_RANGE
+    )
+
     out_parts, lse_parts = [], []
     offset_q, offset_k = 0, 0
     for sq, sk in zip(seqlens_q, seqlens_k):
         q_b = q[offset_q : offset_q + sq].unsqueeze(0)
         k_b = k[offset_k : offset_k + sk].unsqueeze(0)
         v_b = v[offset_k : offset_k + sk].unsqueeze(0)
-        out_b, lse_b = _vsink_run_fwd(q_b, k_b, v_b, softmax_scale, causal=False)
+        out_b, lse_b = _vsink_run_fwd(
+            q_b, k_b, v_b, softmax_scale, causal=False, sink=sink
+        )
         out_parts.append(out_b.squeeze(0))
         lse_parts.append(lse_b.squeeze(0).permute(1, 0))
         offset_q += sq
@@ -1303,9 +1598,6 @@ def test_mha_varlen_bwd_sink_variable_lengths(dtype):
     out = torch.cat(out_parts, dim=0)
     lse = torch.cat(lse_parts, dim=0).permute(1, 0).contiguous()
 
-    sink = torch.empty(batch, nhead, device=device, dtype=torch.float32).uniform_(
-        30.0, 60.0
-    )
     d_sink = torch.zeros(nhead, device=device, dtype=torch.float32)
 
     _dq, _dk, _dv, _ = aiter.mha_varlen_bwd(
@@ -1337,8 +1629,8 @@ def test_mha_varlen_bwd_sink_variable_lengths(dtype):
     torch.testing.assert_close(
         d_sink,
         d_sink_ref,
-        rtol=0.02,
-        atol=0.5,
+        rtol=1e-3,
+        atol=1e-3,
         msg="varlen variable-length d_sink mismatch",
     )
 
@@ -1370,6 +1662,156 @@ _OPUS_D192_GROUP_CASES = [
 ]
 
 
+def _run_opus_group_case(
+    seqlens_q,
+    seqlens_kv,
+    nheads,
+    nheads_k,
+    kv_pad,
+    causal,
+    d_qk,
+    d_v,
+    window_size_left=-1,
+    q_pad=0,
+    sink=None,
+):
+    """Shared body: OPUS group/varlen forward with LSE, per group vs attention_ref.
+
+    `window_size_left` >= 0 adds the left-bounded causal window (D=128 only); -1 keeps
+    the unbounded mask. The window is per sequence, so each group's reference gets it
+    independently.
+
+    `q_pad` rounds each group's Q rows up to a multiple of it and passes the physical
+    offsets as seqstart_q_pad, the mirror of `kv_pad`. The two exercise different
+    offsets: KV padding only moves where K/V are READ, while Q padding also moves where
+    O and LSE are WRITTEN (q_batch_base / o_batch_base / lse_batch_base all derive from
+    seqstart_q_pad), so a kernel that confused the real and physical Q starts would place
+    every group's output rows wrong and only this covers it.
+
+    `sink` (fp32 [nheads]) adds a per-head attention sink. It joins every group's
+    softmax denominator, so the LSE reference is logaddexp(no-sink LSE, sink), and a
+    group with no keys gets O = 0 and LSE = sink.
+    """
+    assert len(seqlens_q) == len(seqlens_kv)
+
+    torch.manual_seed(0)
+    window_size = (window_size_left, 0) if window_size_left >= 0 else (-1, -1)
+    tag = (
+        f"opus-d{d_qk}-group"
+        + (f"-win{window_size_left}" if window_size_left >= 0 else "")
+        + ("-sink" if sink is not None else "")
+    )
+
+    def _cumsum(lengths):
+        return torch.tensor(
+            [0] + list(torch.tensor(lengths).cumsum(0).tolist()),
+            dtype=torch.int32,
+            device="cuda",
+        )
+
+    phys_kv = [
+        ((s + kv_pad - 1) // kv_pad) * kv_pad if kv_pad else s for s in seqlens_kv
+    ]
+    phys_q = [((s + q_pad - 1) // q_pad) * q_pad if q_pad else s for s in seqlens_q]
+    total_q = sum(phys_q)
+    cu_q = _cumsum(seqlens_q)
+    cu_q_pad = _cumsum(phys_q)
+    cu_k = _cumsum(seqlens_kv)
+    cu_k_pad = _cumsum(phys_kv)
+
+    q = torch.randn(total_q, nheads, d_qk, device="cuda", dtype=dtypes.bf16)
+    k = torch.randn(sum(phys_kv), nheads_k, d_qk, device="cuda", dtype=dtypes.bf16)
+    v = torch.randn(sum(phys_kv), nheads_k, d_v, device="cuda", dtype=dtypes.bf16)
+    if kv_pad:
+        for g, (real, phys) in enumerate(zip(seqlens_kv, phys_kv)):
+            gap = slice(int(cu_k_pad[g]) + real, int(cu_k_pad[g]) + phys)
+            k[gap] = float("nan")
+            v[gap] = float("nan")
+    if q_pad:
+        for g, (real, phys) in enumerate(zip(seqlens_q, phys_q)):
+            q[slice(int(cu_q_pad[g]) + real, int(cu_q_pad[g]) + phys)] = float("nan")
+
+    with torch.no_grad():
+        out, lse = fmha_fwd_bf16_opus_varlen_fwd(
+            q,
+            k,
+            v,
+            softmax_scale=d_qk**-0.5,
+            causal=causal,
+            seqstart_q=cu_q,
+            seqstart_k=cu_k,
+            seqstart_q_pad=cu_q_pad if q_pad else None,
+            seqstart_k_pad=cu_k_pad if kv_pad else None,
+            max_seqlen_q=max(seqlens_q),
+            max_seqlen_k=max(seqlens_kv),
+            return_lse=True,
+            window_size_left=window_size_left,
+            sink=sink,
+        )
+
+    assert tuple(lse.shape) == (nheads, total_q), f"lse shape {tuple(lse.shape)}"
+    # Only the real rows: under Q padding the gap rows of out/lse are never written, so
+    # they still hold whatever torch.empty left there and a blanket check would be noise.
+    for g in range(len(seqlens_q)):
+        rows = slice(int(cu_q_pad[g]), int(cu_q_pad[g]) + seqlens_q[g])
+        assert not torch.isnan(out[rows]).any(), "read into a padding gap"
+        assert not torch.isnan(lse[:, rows]).any(), "read into a padding gap"
+
+    max_diff = 0.0
+    for g in range(len(seqlens_q)):
+        ql = int(cu_q_pad[g])  # physical start, real length -- as for K/V below
+        qh = ql + seqlens_q[g]
+        kl = int(cu_k_pad[g])  # physical start, real length
+        kh = kl + seqlens_kv[g]
+        if seqlens_q[g] == 0:
+            # No query rows, so the group owns no output and there is nothing to
+            # compare. What matters is that it consumed no Q blocks and left the
+            # neighbouring groups' rows alone, which the other groups' checks cover.
+            continue
+        if seqlens_kv[g] == 0:
+            # Assert the contract exactly rather than through attention_ref, whose
+            # degenerate-shape behaviour is its own question.
+            assert torch.equal(
+                out[ql:qh], torch.zeros_like(out[ql:qh])
+            ), f"group {g} has no keys, out must be exactly 0"
+            if sink is None:
+                assert torch.isneginf(
+                    lse[:, ql:qh]
+                ).all(), f"group {g} has no keys, lse must be -inf"
+            else:
+                opus_check_lse(
+                    f"{tag} g{g} (no keys -> lse = sink)",
+                    lse[:, ql:qh],
+                    sink[:, None].expand(-1, qh - ql),
+                )
+            continue
+        qg = q[ql:qh].unsqueeze(0)
+        kg = k[kl:kh].unsqueeze(0)
+        vg = v[kl:kh].unsqueeze(0)
+        out_ref, _, _ = attention_ref(
+            qg, kg, vg, causal=causal, window_size=window_size, sink=sink
+        )
+        out_pt, _, _ = attention_ref(
+            qg,
+            kg,
+            vg,
+            causal=causal,
+            window_size=window_size,
+            sink=sink,
+            upcast=False,
+            reorder_ops=True,
+        )
+        tol = max(2 * (out_pt - out_ref).abs().max().item(), 0.01)
+        diff = (out[ql:qh].unsqueeze(0) - out_ref).abs().max().item()
+        max_diff = max(max_diff, diff)
+        assert diff <= tol, f"group {g} diff {diff} > tol {tol}"
+        lse_ref = opus_ref_lse(qg, kg, causal, window_size_left=window_size_left)[0]
+        if sink is not None:
+            lse_ref = torch.logaddexp(lse_ref, sink[:, None])
+        opus_check_lse(f"{tag} g{g}", lse[:, ql:qh], lse_ref)
+    print(f"[{tag}] max diff across groups: {max_diff}")
+
+
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize(
     "seqlens_q,seqlens_kv,nheads,nheads_k,kv_pad",
@@ -1385,84 +1827,481 @@ def test_fmha_fwd_bf16_opus_d192_v128_group(
     """OPUS D=192 group/varlen forward with LSE, per group against attention_ref."""
     if get_gfx() != "gfx950":
         pytest.skip("opus D=192 kernel requires gfx950")
-    assert len(seqlens_q) == len(seqlens_kv)
+    _run_opus_group_case(
+        seqlens_q, seqlens_kv, nheads, nheads_k, kv_pad, causal, 192, 128
+    )
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize(
+    "seqlens_q,seqlens_kv,nheads,nheads_k,kv_pad",
+    _OPUS_D192_GROUP_CASES,
+    ids=[
+        f"g{len(a)}_h{h}_hkv{hk}_pad{p}" + ("_emptykv" if 0 in b else "")
+        for (a, b, h, hk, p) in _OPUS_D192_GROUP_CASES
+    ],
+)
+def test_fmha_fwd_bf16_opus_d128_group(
+    seqlens_q, seqlens_kv, nheads, nheads_k, kv_pad, causal, monkeypatch
+):
+    """OPUS D=128 group/varlen forward with LSE, per group against attention_ref.
+
+    The same shape matrix as the D=192 test: the two kernels share the group-mode
+    contract (packed THD, KV padding, cross-attention, empty groups), so the cases
+    that pin it down are the same. Env-gated like the dense D=128 path.
+    """
+    if get_gfx() != "gfx950":
+        pytest.skip("opus D=128 kernel requires gfx950")
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _run_opus_group_case(
+        seqlens_q, seqlens_kv, nheads, nheads_k, kv_pad, causal, 128, 128
+    )
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize(
+    "seqlens_q,seqlens_kv,nheads,nheads_k,kv_pad",
+    _OPUS_D192_GROUP_CASES,
+    ids=[
+        f"g{len(a)}_h{h}_hkv{hk}_pad{p}" + ("_emptykv" if 0 in b else "")
+        for (a, b, h, hk, p) in _OPUS_D192_GROUP_CASES
+    ],
+)
+def test_fmha_fwd_bf16_opus_d64_group(
+    seqlens_q, seqlens_kv, nheads, nheads_k, kv_pad, causal, monkeypatch
+):
+    """OPUS D=64 group/varlen forward with LSE, per group against attention_ref.
+
+    The symmetric kernel one head dim down, on the same group-mode contract matrix
+    as D=128. Env-gated like the dense D=64 path.
+    """
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("opus D=64 kernel requires gfx950")
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _run_opus_group_case(
+        seqlens_q, seqlens_kv, nheads, nheads_k, kv_pad, causal, 64, 64
+    )
+
+
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize(
+    "seqlens_q,seqlens_kv,nheads,nheads_k,kv_pad",
+    _OPUS_D192_GROUP_CASES,
+    ids=[
+        f"g{len(a)}_h{h}_hkv{hk}_pad{p}" + ("_emptykv" if 0 in b else "")
+        for (a, b, h, hk, p) in _OPUS_D192_GROUP_CASES
+    ],
+)
+def test_fmha_fwd_bf16_opus_group_sink(
+    seqlens_q, seqlens_kv, nheads, nheads_k, kv_pad, causal, d, monkeypatch
+):
+    """OPUS symmetric group/varlen forward with a per-head attention sink.
+
+    Same contract matrix as the no-sink group tests: the sink must reach every group,
+    including the empty-KV ones, which end at O = 0 and LSE = sink. The logits are
+    swept over the heads so both "sink dominates" and "keys dominate" rows occur.
+    """
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("opus symmetric kernel requires gfx950")
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    sink = torch.linspace(-4.0, 12.0, nheads, device="cuda", dtype=torch.float32)
+    _run_opus_group_case(
+        seqlens_q, seqlens_kv, nheads, nheads_k, kv_pad, causal, d, d, sink=sink
+    )
+
+
+# Longer group-mode shapes for D=128, both mask modes. _OPUS_D192_GROUP_CASES pins the
+# structural edges (empty groups, KV padding, cross-attention, partial tails) with short
+# sequences; these add long sequences, large batches and mixed lengths.
+#   (q seqlens, kv seqlens, nheads, nheads_k, kv_pad)
+_OPUS_D128_GROUP_LONG_CASES = [
+    ([8400] * 4, [8400] * 4, 4, 4, 0),  # long, uniform
+    ([7500, 9400, 8100, 8900], [7500, 9400, 8100, 8900], 4, 4, 0),  # long, jagged
+    ([8400] * 16, [8400] * 16, 4, 4, 0),  # long, larger batch
+    ([16354], [16354], 4, 4, 0),  # one long sequence
+    ([512] * 7 + [16354], [512] * 7 + [16354], 4, 4, 0),  # one long among short
+    ([2048] * 32, [2048] * 32, 8, 2, 0),  # mid lengths, large batch, GQA
+    ([64] * 64, [64] * 64, 8, 2, 0),  # many tiny groups
+    ([1] * 64, [4096] * 64, 16, 4, 0),  # decode: one query row against a long context
+    ([4096] * 8, [512] * 8, 32, 8, 0),  # cross q>k, GQA 4:1
+    ([512] * 8, [4096] * 8, 16, 1, 0),  # cross q<k, MQA
+    (
+        [3000, 50, 12000, 700],
+        [3000, 50, 12000, 700],
+        8,
+        8,
+        0,
+    ),  # orders of magnitude apart
+    ([9000, 9000], [9000, 9000], 4, 4, 1024),  # long + KV padding
+]
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize(
+    "seqlens_q,seqlens_kv,nheads,nheads_k,kv_pad",
+    _OPUS_D128_GROUP_LONG_CASES,
+    ids=[
+        f"g{len(a)}_max{max(a)}_h{h}_hkv{hk}_pad{p}"
+        for (a, b, h, hk, p) in _OPUS_D128_GROUP_LONG_CASES
+    ],
+)
+def test_fmha_fwd_bf16_opus_d128_group_long(
+    seqlens_q, seqlens_kv, nheads, nheads_k, kv_pad, causal, monkeypatch
+):
+    """OPUS D=128 group/varlen with long sequences and large batches.
+
+    Separate from test_fmha_fwd_bf16_opus_d128_group, whose shapes are shared with the
+    D=192 test and span only a few Q blocks, so the flat grid, the group lookup and the
+    KV traversal are exercised there only at their smallest.
+    """
+    if get_gfx() != "gfx950":
+        pytest.skip("opus D=128 kernel requires gfx950")
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _run_opus_group_case(
+        seqlens_q, seqlens_kv, nheads, nheads_k, kv_pad, causal, 128, 128
+    )
+
+
+# Group mode crossed with the left-bounded causal window: the window is per sequence,
+# so a group shorter than the window must still mask on the diagonal and a group longer
+# than it must drop its early keys. Windows are only causal, hence no causal=False.
+#   (q seqlens, kv seqlens, nheads, nheads_k, kv_pad, window_size_left)
+_OPUS_D128_GROUP_SWA_CASES = [
+    # Window width against a fixed profile: the boundaries LOCAL's bound moves across.
+    ([64, 200, 500], [64, 200, 500], 8, 2, 0, 0),  # diagonal key only
+    ([64, 200, 500], [64, 200, 500], 8, 2, 0, 1),  # two keys per row
+    ([64, 200, 500], [64, 200, 500], 8, 2, 0, 63),  # inside one KV tile
+    ([64, 200, 500], [64, 200, 500], 8, 2, 0, 64),  # exactly one KV tile
+    ([64, 200, 500], [64, 200, 500], 8, 2, 0, 128),  # wider than the first group
+    ([64, 200, 500], [64, 200, 500], 8, 2, 0, 255),  # one row short of a Q block
+    ([64, 200, 500], [64, 200, 500], 8, 2, 0, 256),  # exactly a Q block
+    ([64, 200, 500], [64, 200, 500], 8, 2, 0, 4096),  # wider than every group
+    # Wide windows against groups long enough for them to actually bind -- against the
+    # 64/200/500 profile above every one of them would be wider than the whole group and
+    # collapse to plain causal.
+    ([2000, 3000], [2000, 3000], 8, 2, 0, 1536),
+    ([2000, 3000], [2000, 3000], 8, 2, 0, 1537),  # odd window: its bound falls mid-tile
+    ([2000, 3000], [2000, 3000], 8, 2, 0, 2048),
+    ([2000, 3000], [2000, 3000], 4, 4, 0, 1024),  # MHA
+    # Partial tails and odd lengths, where the window and the tail mask interact.
+    ([1023, 65], [1023, 65], 16, 4, 0, 100),  # odd lengths, partial tiles
+    ([1, 255, 257, 511], [1, 255, 257, 511], 8, 8, 0, 128),  # Q-block boundaries
+    ([513, 1025], [513, 1025], 4, 4, 0, 257),  # window straddles a block
+    # Structural shapes: these never reach LOCAL in the non-window group cases.
+    ([256, 256], [0, 256], 8, 2, 0, 64),  # empty group + window
+    ([256, 0, 256], [256, 256, 256], 8, 2, 0, 64),  # empty query group + window
+    ([200, 64, 700], [200, 64, 700], 8, 2, 256, 128),  # KV padded + window
+    ([100, 100], [0, 300], 8, 2, 64, 32),  # empty kv + KV padding + window
+    ([777], [777], 8, 2, 0, 128),  # single group
+    ([64] * 17, [64] * 17, 8, 8, 0, 32),  # many groups, all below the window
+    # Cross attention: the bottom-right alignment shifts where the window sits.
+    ([300, 77, 1024], [700, 200, 300], 4, 4, 0, 64),  # cross, mixed
+    ([128, 512], [512, 128], 8, 2, 0, 96),  # cross, one each way
+    ([1024, 8], [1, 8], 2, 1, 0, 16),  # 1024 queries vs a single key, MQA
+    ([1, 1, 1], [256, 512, 64], 16, 4, 0, 32),  # decode-shaped groups
+    # GQA / MQA / MHA fan-out under a window.
+    ([512, 1000], [512, 1000], 32, 8, 0, 128),  # GQA 4:1
+    ([512, 1000], [512, 1000], 16, 1, 0, 128),  # MQA
+    ([512, 1000], [512, 1000], 8, 8, 0, 128),  # MHA
+    # Long sequences, alone and beside short ones.
+    ([16354], [16354], 4, 4, 0, 256),  # one long sequence
+    ([512] * 7 + [16354], [512] * 7 + [16354], 4, 4, 0, 256),  # one long + short
+    ([8400] * 4, [8400] * 4, 4, 4, 0, 256),  # long, uniform
+]
+
+
+@pytest.mark.parametrize(
+    "seqlens_q,seqlens_kv,nheads,nheads_k,kv_pad,window_size_left",
+    _OPUS_D128_GROUP_SWA_CASES,
+    ids=[
+        f"g{len(a)}_h{h}_hkv{hk}_pad{p}_win{w}"
+        for (a, b, h, hk, p, w) in _OPUS_D128_GROUP_SWA_CASES
+    ],
+)
+def test_fmha_fwd_bf16_opus_d128_group_swa(
+    seqlens_q, seqlens_kv, nheads, nheads_k, kv_pad, window_size_left, monkeypatch
+):
+    """OPUS D=128 group/varlen with a sliding window.
+
+    Distinct from test_fmha_fwd_bf16_opus_d128_group because GROUP_MODE and LOCAL are
+    separate kernel instances: the group cases never select LOCAL, and the dense SWA
+    cases in test_mha.py never select GROUP_MODE. This is the only test that covers
+    both at once, where the per-sequence base and the window bound interact.
+    """
+    if get_gfx() != "gfx950":
+        pytest.skip("opus D=128 kernel requires gfx950")
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _run_opus_group_case(
+        seqlens_q,
+        seqlens_kv,
+        nheads,
+        nheads_k,
+        kv_pad,
+        causal=True,
+        d_qk=128,
+        d_v=128,
+        window_size_left=window_size_left,
+    )
+
+
+# Q-side padding: each group's Q rows rounded up, physical offsets in seqstart_q_pad.
+# The KV-padded cases above only move where K/V are read; this is the only coverage of
+# the offsets that move where O and LSE are WRITTEN.
+#   (q seqlens, kv seqlens, nheads, nheads_k, q_pad, window_size_left)
+_OPUS_D128_GROUP_QPAD_CASES = [
+    ([100, 300], [100, 300], 8, 2, 128, -1),  # pad < one Q block
+    ([100, 300], [100, 300], 8, 2, 128, 64),  # same, windowed
+    ([257, 513], [257, 513], 4, 4, 256, -1),  # pad == the Q block, partial tails
+    ([257, 513], [257, 513], 4, 4, 256, 128),  # same, windowed
+    ([1, 1000], [1, 1000], 16, 4, 512, -1),  # pad >> one group's real rows
+    ([700, 64, 900], [700, 64, 900], 8, 8, 256, 256),  # three groups, windowed
+    ([512, 0, 512], [512, 512, 512], 8, 2, 256, -1),  # empty query group + padding
+    ([300, 77], [900, 200], 4, 4, 128, -1),  # cross-attention + padding
+]
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize(
+    "seqlens_q,seqlens_kv,nheads,nheads_k,q_pad,window_size_left",
+    _OPUS_D128_GROUP_QPAD_CASES,
+    ids=[
+        f"g{len(a)}_qpad{p}_h{h}_hkv{hk}_win{w}"
+        for (a, b, h, hk, p, w) in _OPUS_D128_GROUP_QPAD_CASES
+    ],
+)
+def test_fmha_fwd_bf16_opus_d128_group_qpad(
+    seqlens_q,
+    seqlens_kv,
+    nheads,
+    nheads_k,
+    q_pad,
+    window_size_left,
+    causal,
+    monkeypatch,
+):
+    """OPUS D=128 group/varlen with Q-side padding (seqstart_q_pad).
+
+    The kernel derives q_batch_base, o_batch_base and lse_batch_base from seqstart_q_pad
+    but every length and mask bound from seqstart_q. Nothing else covers that split: a
+    kernel that used the real starts for the bases would write every group's rows at the
+    wrong offset, and with no padding the two arrays are equal so the bug would hide.
+    """
+    if get_gfx() != "gfx950":
+        pytest.skip("opus D=128 kernel requires gfx950")
+    if window_size_left >= 0 and not causal:
+        pytest.skip("a window needs causal")
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _run_opus_group_case(
+        seqlens_q,
+        seqlens_kv,
+        nheads,
+        nheads_k,
+        kv_pad=0,
+        causal=causal,
+        d_qk=128,
+        d_v=128,
+        window_size_left=window_size_left,
+        q_pad=q_pad,
+    )
+
+
+# ---------------------------------------------------------------------------
+# OPUS varlen dispatch. Everything above calls fmha_fwd_bf16_opus_varlen_fwd
+# directly, which proves the kernel computes the right thing but never executes
+# can_impl_fmha_fwd_bf16_opus_varlen -- the gate that decides whether a call
+# reaches that kernel at all. These go through the public entry point instead,
+# so the conditions the kernel relies on are the ones under test.
+# ---------------------------------------------------------------------------
+
+
+def _opus_varlen_dispatch_record(monkeypatch):
+    """Count calls reaching the OPUS varlen entry point from the public API."""
+    calls = {"n": 0}
+    real = mha_ops.fmha_fwd_bf16_opus_varlen_fwd
+
+    def spy(*args, **kwargs):
+        calls["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(mha_ops, "fmha_fwd_bf16_opus_varlen_fwd", spy)
+    return calls
+
+
+# (id, enabled, hdim, dtype, causal, window_size, expect_opus)
+_OPUS_VARLEN_DISPATCH_CASES = [
+    ("causal_window", True, 128, "bf16", True, (128, 0, 0), True),
+    ("causal_only", True, 128, "bf16", True, (-1, -1, 0), True),
+    ("no_mask", True, 128, "bf16", False, (-1, -1, 0), True),
+    ("hdim64_causal", True, 64, "bf16", True, (-1, -1, 0), True),
+    ("hdim64_no_mask", True, 64, "bf16", False, (-1, -1, 0), True),
+    # The gate's rejections. Each is a shape the kernel has no instance for, so
+    # reaching it would not be a slowdown but a wrong answer or a bad launch.
+    ("env_off", False, 128, "bf16", True, (128, 0, 0), False),
+    ("window_without_causal", True, 128, "bf16", False, (128, -1, 0), False),
+    ("right_window", True, 128, "bf16", True, (128, 64, 0), False),
+    ("right_zero_without_causal", True, 128, "bf16", False, (-1, 0, 0), False),
+    ("hdim64_window", True, 64, "bf16", True, (128, 0, 0), False),
+    ("fp16", True, 128, "fp16", True, (128, 0, 0), False),
+]
+
+
+@pytest.mark.parametrize(
+    "enabled,hdim,dtype_name,causal,window_size,expect_opus",
+    [c[1:] for c in _OPUS_VARLEN_DISPATCH_CASES],
+    ids=[c[0] for c in _OPUS_VARLEN_DISPATCH_CASES],
+)
+def test_flash_attn_varlen_func_opus_dispatch(
+    enabled, hdim, dtype_name, causal, window_size, expect_opus, monkeypatch
+):
+    """The public varlen entry point routes to OPUS exactly when the gate allows it.
+
+    The kernel has instances for three masks only, and LOCAL implies CAUSAL, so a
+    window without `causal` -- including a bare `window_size_right == 0`, which is a
+    right bound of its own -- has no instance to dispatch to. Those cases must land on
+    another backend rather than be computed as plain causal. The negative cases are the
+    point of this test: the positive ones only confirm the shape would otherwise qualify.
+    """
+    if get_gfx() != "gfx950":
+        pytest.skip("opus varlen kernels require gfx950")
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1" if enabled else "0")
+
+    seqlens = [256, 192, 320]
+    nheads, nheads_k = 8, 2
+    max_seqlen = max(seqlens)
+    # Keep the window under max_seqlen_k: the entry point folds a wider one away to -1,
+    # which would turn the windowed cases into plain causal before the gate sees them.
+    assert window_size[0] < max_seqlen
 
     torch.manual_seed(0)
-    d_qk, d_v = 192, 128
+    total = sum(seqlens)
+    cu_seqlens = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens)), device="cuda", dtype=torch.int32
+    )
+    dtype = dtypes.bf16 if dtype_name == "bf16" else dtypes.fp16
+    q = torch.randn(total, nheads, hdim, device="cuda", dtype=dtype)
+    k = torch.randn(total, nheads_k, hdim, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
 
-    def _cumsum(lengths):
-        return torch.tensor(
-            [0] + list(torch.tensor(lengths).cumsum(0).tolist()),
-            dtype=torch.int32,
-            device="cuda",
-        )
+    calls = _opus_varlen_dispatch_record(monkeypatch)
+    out = aiter.flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens,
+        cu_seqlens,
+        max_seqlen,
+        max_seqlen,
+        causal=causal,
+        window_size=window_size,
+    )
 
-    phys_kv = [
-        ((s + kv_pad - 1) // kv_pad) * kv_pad if kv_pad else s for s in seqlens_kv
-    ]
-    total_q = sum(seqlens_q)
-    cu_q = _cumsum(seqlens_q)
-    cu_k = _cumsum(seqlens_kv)
-    cu_k_pad = _cumsum(phys_kv)
+    assert calls["n"] == (1 if expect_opus else 0), (
+        f"opus varlen entry called {calls['n']} times, expected "
+        f"{1 if expect_opus else 0}"
+    )
+    # Whichever backend took it must still produce a usable answer -- a gate that
+    # rejects a shape is only correct if something else handles it.
+    assert out.shape == (total, nheads, hdim)
+    assert torch.isfinite(out).all()
 
-    q = torch.randn(total_q, nheads, d_qk, device="cuda", dtype=dtypes.bf16)
-    k = torch.randn(sum(phys_kv), nheads_k, d_qk, device="cuda", dtype=dtypes.bf16)
-    v = torch.randn(sum(phys_kv), nheads_k, d_v, device="cuda", dtype=dtypes.bf16)
-    if kv_pad:
-        for g, (real, phys) in enumerate(zip(seqlens_kv, phys_kv)):
-            gap = slice(int(cu_k_pad[g]) + real, int(cu_k_pad[g]) + phys)
-            k[gap] = float("nan")
-            v[gap] = float("nan")
 
+@pytest.mark.parametrize("windowed", [False, True])
+@pytest.mark.parametrize("d", [64, 128])
+def test_flash_attn_varlen_func_opus_sink_dispatch(d, windowed, monkeypatch):
+    """A sink reaches the OPUS symmetric kernel through the public entry point,
+    except together with a window: the sliding-window kernel does not read it, so
+    that call must land on a backend that applies both."""
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("opus varlen kernels require gfx950")
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+
+    seqlens = [256, 192, 320]
+    nheads, nheads_k = 8, 2
+    max_seqlen = max(seqlens)
+    window_size = (128, 0, 0) if windowed else (-1, -1, 0)
+
+    torch.manual_seed(0)
+    total = sum(seqlens)
+    cu_seqlens = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens)), device="cuda", dtype=torch.int32
+    )
+    q = torch.randn(total, nheads, d, device="cuda", dtype=dtypes.bf16)
+    k = torch.randn(total, nheads_k, d, device="cuda", dtype=dtypes.bf16)
+    v = torch.randn_like(k)
+    sink = torch.linspace(-4.0, 12.0, nheads, device="cuda", dtype=torch.float32)
+
+    calls = _opus_varlen_dispatch_record(monkeypatch)
     with torch.no_grad():
-        out, lse = fmha_fwd_bf16_opus_varlen_fwd(
+        out = aiter.flash_attn_varlen_func(
             q,
             k,
             v,
-            softmax_scale=d_qk**-0.5,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            causal=True,
+            window_size=window_size,
+            sink_ptr=sink,
+        )
+
+    expect = 0 if windowed else 1
+    assert (
+        calls["n"] == expect
+    ), f"opus varlen entry called {calls['n']} times, expected {expect}"
+    assert out.shape == (total, nheads, d)
+    assert torch.isfinite(out).all()
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("d", [64, 128])
+def test_flash_attn_varlen_func_opus_oversized_kv(d, causal, monkeypatch):
+    """One sequence whose K/V buffer is longer than cu_seqlens_k says, as in vLLM's
+    fixed-size chunked-context workspace. Group mode reads each sequence's length
+    from cu_seqlens, so the stale tail -- NaN here -- must never be attended."""
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("opus varlen kernels require gfx950")
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+
+    seqlen_q, seqlen_kv, buf_kv = 128, 300, 512
+    nheads, nheads_k = 8, 2
+    torch.manual_seed(0)
+    q = torch.randn(seqlen_q, nheads, d, device="cuda", dtype=dtypes.bf16)
+    k = torch.randn(buf_kv, nheads_k, d, device="cuda", dtype=dtypes.bf16)
+    v = torch.randn_like(k)
+    k[seqlen_kv:] = float("nan")
+    v[seqlen_kv:] = float("nan")
+    sink = torch.linspace(-4.0, 12.0, nheads, device="cuda", dtype=torch.float32)
+    cu_q = torch.tensor([0, seqlen_q], device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, seqlen_kv], device="cuda", dtype=torch.int32)
+
+    calls = _opus_varlen_dispatch_record(monkeypatch)
+    with torch.no_grad():
+        out = aiter.flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_q,
+            cu_k,
+            seqlen_q,
+            seqlen_kv,
             causal=causal,
-            seqstart_q=cu_q,
-            seqstart_k=cu_k,
-            seqstart_k_pad=cu_k_pad if kv_pad else None,
-            max_seqlen_q=max(seqlens_q),
-            max_seqlen_k=max(seqlens_kv),
-            return_lse=True,
+            sink_ptr=sink,
         )
+    assert calls["n"] == 1, "did not route to the OPUS varlen kernel"
+    assert not torch.isnan(out).any(), "attended the stale K/V tail"
 
-    assert tuple(lse.shape) == (nheads, total_q), f"lse shape {tuple(lse.shape)}"
-    assert not torch.isnan(out).any(), "read into the KV padding gap"
-    assert not torch.isnan(lse).any(), "read into the KV padding gap"
-
-    max_diff = 0.0
-    for g in range(len(seqlens_q)):
-        ql, qh = int(cu_q[g]), int(cu_q[g + 1])
-        kl = int(cu_k_pad[g])  # physical start, real length
-        kh = kl + seqlens_kv[g]
-        if seqlens_kv[g] == 0:
-            # Assert the contract exactly rather than through attention_ref, whose
-            # degenerate-shape behaviour is its own question.
-            assert torch.equal(
-                out[ql:qh], torch.zeros_like(out[ql:qh])
-            ), f"group {g} has no keys, out must be exactly 0"
-            assert torch.isneginf(
-                lse[:, ql:qh]
-            ).all(), f"group {g} has no keys, lse must be -inf"
-            continue
-        qg = q[ql:qh].unsqueeze(0)
-        kg = k[kl:kh].unsqueeze(0)
-        vg = v[kl:kh].unsqueeze(0)
-        out_ref, _, _ = attention_ref(qg, kg, vg, causal=causal)
-        out_pt, _, _ = attention_ref(
-            qg, kg, vg, causal=causal, upcast=False, reorder_ops=True
-        )
-        tol = max(2 * (out_pt - out_ref).abs().max().item(), 0.01)
-        diff = (out[ql:qh].unsqueeze(0) - out_ref).abs().max().item()
-        max_diff = max(max_diff, diff)
-        assert diff <= tol, f"group {g} diff {diff} > tol {tol}"
-        opus_check_lse(
-            f"opus-d192-group g{g}", lse[:, ql:qh], opus_ref_lse(qg, kg, causal)[0]
-        )
-    print(f"[opus-d192-group] max diff across groups: {max_diff}")
+    qg = q.unsqueeze(0)
+    kg = k[:seqlen_kv].unsqueeze(0)
+    vg = v[:seqlen_kv].unsqueeze(0)
+    out_ref, _, _ = attention_ref(qg, kg, vg, causal=causal, sink=sink)
+    out_pt, _, _ = attention_ref(
+        qg, kg, vg, causal=causal, sink=sink, upcast=False, reorder_ops=True
+    )
+    tol = max(2 * (out_pt - out_ref).abs().max().item(), 0.01)
+    diff = (out.unsqueeze(0) - out_ref).abs().max().item()
+    assert diff <= tol, f"diff {diff} > tol {tol}"
 
 
 # ---------------------------------------------------------------------------

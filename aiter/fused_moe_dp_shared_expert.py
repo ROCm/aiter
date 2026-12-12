@@ -3,6 +3,7 @@
 
 import functools
 import os
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -13,7 +14,7 @@ from aiter import ActivationType, QuantType, dtypes, logger
 
 # from aiter import get_torch_quant as get_quant
 from aiter import get_hip_quant as get_quant
-from aiter.fused_moe import moe_sorting
+from aiter.fused_moe import moe_sorting, swiglu
 from aiter.jit.core import (
     AITER_CSRC_DIR,
     AITER_ROOT_DIR,
@@ -164,6 +165,14 @@ def fused_moe_dp_share_expert(
     q_dtype_a = w1.dtype if w1.dtype != torch.uint32 else dtypes.fp8
     q_dtype_a = dtypes.fp4x2 if quant_type == QuantType.per_1x32 else q_dtype_a
 
+    if moe_buf is None:
+        moe_buf = torch.zeros_like(hidden_states, dtype=dtype)
+    if M == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup (get_2stage_cfgs) below: this path never reads `metadata`.
+        return moe_buf
+
     metadata = get_2stage_cfgs(
         get_padded_M(M),  # consider token_num > 1024 as prefill
         model_dim,
@@ -180,12 +189,7 @@ def fused_moe_dp_share_expert(
     )
 
     block_size_M = metadata.block_m if block_size_M is None else block_size_M
-
-    if moe_buf is None:
-        moe_buf = torch.zeros_like(hidden_states, dtype=dtype)
     moe_buf_dp = moe_buf[start:end]
-    if M == 0:
-        return moe_buf
     fused_moe_2stages(
         hidden_states_dp,
         w1,
@@ -447,8 +451,22 @@ def get_2stage_cfgs(
                 f"\n{token},{model_dim},{inter_dim},{expert},{topk},{activation},{dtype},{q_dtype_a},{q_dtype_ws},{q_type},{int(use_g1u1)},{int(doweight_stage1)}"
             )
         logger.info("\033[34m Start tuning fmoe")
-        os.system(
-            f"{PY} {AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py -i {untune_file} -o {tune_file} -o2 {profile_file} --last"
+        # No shell: the command has no shell features, and the list form keeps
+        # the required security scan's B605 (start_process_with_a_shell) gate
+        # green for every PR that touches this file.
+        subprocess.run(
+            [
+                PY,
+                f"{AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py",
+                "-i",
+                untune_file,
+                "-o",
+                tune_file,
+                "-o2",
+                profile_file,
+                "--last",
+            ],
+            check=False,
         )
 
     def FinalFunc():
@@ -762,7 +780,12 @@ def fused_moe_2stages(
     return moe_out
 
 
-def torch_moe_act(act_input, torch_act, inter_dim):
+def torch_moe_act(act_input, torch_act, inter_dim, activation=None):
+    if activation == ActivationType.Swiglu:
+        if act_input.shape[-1] != 2 * inter_dim:
+            raise NotImplementedError("ActivationType.Swiglu requires g1u1 weights")
+        gate, up = act_input.split([inter_dim, inter_dim], dim=-1)
+        return swiglu(gate, up)
     if act_input.shape[-1] == inter_dim:
         return torch_act(act_input)
     else:
@@ -896,7 +919,9 @@ def torch_moe(
 
             act_input = sub_tokens @ (w1[E_id].transpose(0, 1))
             act_out = (
-                torch_moe_act(act_input, torch_act, inter_dim).to(dtype).to(computeType)
+                torch_moe_act(act_input, torch_act, inter_dim, activation=activation)
+                .to(dtype)
+                .to(computeType)
             )
             if fc2_smooth_scale is not None:
                 act_out = act_out * (fc2_smooth_scale[E_id])

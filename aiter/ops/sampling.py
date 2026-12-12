@@ -20,6 +20,15 @@ def top_k_renorm_probs(
     maybe_top_k_arr: torch.Tensor | None,
     top_k_val: int,
 ) -> torch.Tensor:
+    """Filter each row of ``probs`` by top-k and renormalize in float32.
+
+    ``probs`` has shape ``[batch_size, vocab_size]``. If provided,
+    ``maybe_top_k_arr`` supplies one k per row and takes precedence over
+    ``top_k_val``; otherwise the scalar applies to every row. Both forms
+    support -1 and 0 to disable top-k, keeping the full vocabulary, as does
+    k >= vocab_size. Disabled rows are still renormalized. For positive k,
+    ties at the kth probability are retained.
+    """
     return top_k_renorm_probs_core(
         probs,
         maybe_top_k_arr,
@@ -176,6 +185,12 @@ def top_k_top_p_sampling_from_probs(
     top_p_val: float,
     deterministic: bool = False,
 ) -> torch.Tensor:
+    """Sample one token per row with joint top-k and top-p filtering.
+
+    ``maybe_top_k_arr`` / ``maybe_top_p_arr`` supply per-row values and take
+    precedence over the scalars. As in ``top_k_renorm_probs``, k = -1 or 0
+    (any k <= 0) disables top-k for that row, as does k >= vocab_size.
+    """
     if _topk_first_fast_path_applicable(probs, indices, maybe_top_k_arr, top_k_val):
         return _topk_first_fast_path(
             probs,

@@ -6,6 +6,7 @@ the model reads ~12 instead of all of them.  Conservative: when a type cannot be
 structurally it is INCLUDED, never dropped.
 """
 import ast, difflib, json, re, sys, pathlib, collections
+import subprocess
 from collections import OrderedDict
 
 TIER = ("aiter/jit/core.py", "aiter/__init__.py", "aiter/fused_moe.py",
@@ -1108,7 +1109,7 @@ def derive(files, title="", raw_diff=""):
     if re.search(r"cuda\.Stream|stream=|wait_stream", add):
         hit("async-stream", "G1 G1b")
     if any("flydsl" in p.lower() for p in paths):
-        hit("flydsl", "D10 D10b D12 C5")
+        hit("flydsl", "D10 D10b D12 D13 D14 C5")
     # KERNEL_PY lists the triton and gluon paths and stops there, so a FlyDSL kernel was a
     # kernel to `flydsl` (D10, D10b -- compile-result handling) and to nothing else: 95 of
     # 600 open PRs edit aiter/ops/flydsl/kernels/*.py and derive neither kernel family, so
@@ -1117,7 +1118,7 @@ def derive(files, title="", raw_diff=""):
     # `tl.load`/`tl.store` without a mask, and there is no tl in FlyDSL.
     if any("aiter/ops/flydsl/kernels/" in p and p.endswith(".py") and (f["add"] or f["del"])
            for p, f in files.items()):
-        hit("flydsl-kernel", "A1 A4 B8 D1 D8 D12 P6 C5")
+        hit("flydsl-kernel", "A1 A4 B8 D1 D8 D12 D13 D14 P6 C5")
     if any(d in p for p in paths for d in DOWNSTREAM):
         hit("downstream-op", "E4 E5 A2")   # A2 is the same shared-path condition
     if any("codegen" in p or p.startswith("csrc/cpp_itfs/") or p.endswith("Makefile")
@@ -1226,9 +1227,10 @@ UNREACHABLE_BY_DESIGN = {
     "D11": "evidence-backed: triage.py structabi writes struct_abi.txt in Step 1b",
 }
 
-ALL_RULES = ("A1 A2 A3 A4 B1 B2 B3 B4 B5 B6 B7 C1 C2 C3 C4 C5 D1 D1b D2 D3 D4 D5 D6 D7 D8 "
-             "D10 D10b E1 E2 E3 E4 E5 F1 G1 G1b P1 P2 P3 P4 P5 P6 HK1 HK2 HK3 "
-             "T1 T2 T3 T4 T5 T6 T8 D11 HK12 HK12b HK20 STEP4")
+ALL_RULES = ("A1 A2 A3 A4 B1 B2 B3 B4 B5 B6 B7 B8 C1 C2 C3 C4 C5 D1 D1b D2 D3 D4 D5 D6 D7 "
+             "D8 D10 D10b D13 D14 E1 E2 E3 E4 E5 F1 G1 G1b P1 P2 P3 P4 P5 P6 HK1 HK2 HK3 "
+             "T1 T2 T3 T4 T5 T6 T8 D11 D12 HK12 HK12b HK20 HK10 HK11 HK4 HK5 HK6 HK7 HK8 "
+             "HK9 STEP4")
 
 GUARD_NOISE = frozenset("""not is None True False and or in if else self len int float
 str bool tuple list dict set all any isinstance type return raise sizeof static_assert
@@ -2525,12 +2527,63 @@ def size_stats(meta):
     return lines, len(files)
 
 
+def _reviewer_identity(person):
+    return " ".join((person or "").strip().lstrip("@").split()).casefold()
+
+
 def _author_ids(meta):
-    """(login, name) of the PR author, however `gh pr view --json author` spelled it."""
-    a = meta.get("author") or {}
-    if isinstance(a, dict):
-        return (a.get("login") or "").strip(), (a.get("name") or "").strip()
-    return str(a).strip(), ""
+    """GitHub login and profile name, which may appear in Git history."""
+    author = meta.get("author") or {}
+    identities = ((author.get("login"), author.get("name"))
+                  if isinstance(author, dict) else (str(author),))
+    return {_reviewer_identity(identity) for identity in identities if identity}
+
+
+def reviewer_roster(meta, worktree):
+    author_ids = _author_ids(meta)
+    seen, roster = set(), []
+
+    def add(person):
+        name = (person or "").strip().lstrip("@")
+        identity = _reviewer_identity(name)
+        # Design questions need an independent human reviewer.
+        if (not identity or identity in author_ids or identity in seen
+                or identity in ("ghost", "invalid-email-address")
+                or "copilot" in identity or "bot" in identity or len(roster) >= 30):
+            return
+        seen.add(identity)
+        roster.append(name)
+
+    for review in meta.get("reviews") or []:
+        reviewer = review.get("author")
+        add(reviewer.get("login") if isinstance(reviewer, dict) else str(reviewer or ""))
+
+    def add_path_authors(paths):
+        log = subprocess.run(
+            ["git", "-C", str(worktree), "log", "--format=%an|%ae", "-n", "200", "--", *paths],
+            capture_output=True, encoding="utf-8", errors="replace", check=False,
+        )
+        for line in log.stdout.splitlines():
+            name, _, email = line.partition("|")
+            handle = re.fullmatch(
+                r"(?:\d+\+)?([A-Za-z0-9-]+)@users\.noreply\.github\.com", email.strip()
+            )
+            # Check the Git name even when the commit email also provides a handle.
+            if _reviewer_identity(name) not in author_ids:
+                add(handle.group(1) if handle else name)
+
+    paths = [f["path"] for f in meta.get("files") or [] if f.get("path")]
+    if worktree.is_dir() and paths:
+        add_path_authors(paths)
+        if not roster:
+            # New files and paths owned solely by the PR author have no eligible
+            # contributors in their own history. Look for peers in their parent directories.
+            parents = sorted({
+                str(pathlib.PurePosixPath(path).parent) for path in paths if "/" in path
+            })
+            if parents:
+                add_path_authors(parents)
+    return roster
 
 
 def _person_on_roster(person, reviewers_text):
@@ -2578,9 +2631,12 @@ def audit_design(design_text, card_text, reviewers_text, meta, diff_text):
     title = meta.get("title") or ""
     lines_n, files_n = size_stats(meta)
     over = lines_n > SIZE_BAR_LINES or files_n > SIZE_BAR_FILES
-    roster_empty = not any(
-        l.strip() and not l.lstrip().startswith("#")
-        for l in (reviewers_text or "").splitlines())
+    author_ids = _author_ids(meta)
+    eligible_roster = "\n".join(
+        line for line in (reviewers_text or "").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+        and _reviewer_identity(line.partition(" (git-log")[0]) not in author_ids
+    )
 
     d_txt = DESIGN_TXT.search(design_text or "")
     h_txt = HUMAN_TXT.search(design_text or "")
@@ -2657,7 +2713,7 @@ def audit_design(design_text, card_text, reviewers_text, meta, diff_text):
                 problems.append(("UNROUTED-NONE", h_card.group(1)[:60],
                                  "a NONE design takes `Human: N/A -- <reason>`, not a routing"))
         elif na:
-            if not roster_empty:
+            if eligible_roster:
                 problems.append(("UNROUTED-DESIGN", h_card.group(1)[:60],
                                  "reviewers.txt has people who worked on these paths -- "
                                  "route the decision, or record the design as NONE with its reason"))
@@ -2665,18 +2721,17 @@ def audit_design(design_text, card_text, reviewers_text, meta, diff_text):
                 problems.append(("NO-SUBSTANCE", na.group(1)[:50],
                                  "say why nobody could be routed"))
         else:
-            login, _name = _author_ids(meta)
             m = RECOMMEND.match(h_card.group(1).strip())
             if not m:
                 problems.append(("MALFORMED", h_card.group(1)[:60],
                                  "expected `Human: recommend <person> review <question>`"))
             else:
                 person, question = m.group(1).strip(), m.group(2).strip()
-                if login and login.lower() in person.lower():
+                if _reviewer_identity(person.partition(" (git-log")[0]) in author_ids:
                     problems.append(("SELF-ROUTED", person,
-                                     f"the PR author ({login}) is not the independent judge "
+                                     "the PR author is not the independent judge "
                                      "of their own design decision"))
-                if not _person_on_roster(person, reviewers_text):
+                elif not _person_on_roster(person, eligible_roster):
                     problems.append(("OFF-ROSTER", person,
                                      "not in reviewers.txt -- pick someone who has actually "
                                      "worked on these paths, or `N/A -- <reason>` if the "
@@ -2717,7 +2772,7 @@ if __name__ == "__main__":
                         "twins", "citest", "perfclaims",
                         "structabi", "commentonly", "card", "corefiles",
                         "kerneltest", "siblings", "guards", "refutations",
-                        "independent", "design"):
+                        "independent", "design", "reviewers"):
         print("usage: triage.py rules <diff> [title]\n"
               "       triage.py evidence <diff> <head-file>...\n"
               "       triage.py symbols <diff> <merge-target-root>\n"
@@ -2740,6 +2795,7 @@ if __name__ == "__main__":
               "       triage.py guards <diff>\n"
               "       triage.py refutations <refutations.txt> <diff> <card.md>\n"
               "       triage.py independent <independent.txt> <card.md>\n"
+              "       triage.py reviewers <pr_meta.json> <merge-target-root>\n"
               "       triage.py design <design.txt> <card.md> <reviewers.txt> <pr_meta.json> [diff]\n"
               "       triage.py card <card.md> <verdicts> <diagnostic> <answers> <diff> [late_findings]", file=sys.stderr)
         raise SystemExit(2)
@@ -2756,6 +2812,11 @@ if __name__ == "__main__":
         print("\n".join(out))
         sys.exit(0 if out[0].startswith(("INDEPENDENTLY REFUTED",
                                          "INDEPENDENT REFUTATION:")) else 1)
+    if mode == "reviewers":
+        meta = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+        for person in reviewer_roster(meta, pathlib.Path(sys.argv[3])):
+            print(person)
+        raise SystemExit(0)
     if mode == "design":
         # Fail closed on the inputs, like corefiles: a missing design.txt is a Step 7.8
         # that did not run, and a missing card is one that was never written.
