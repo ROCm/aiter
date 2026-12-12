@@ -451,9 +451,8 @@ def gemm_a16w16_out(
         raise RuntimeError("gemm_a16w16_out: the result was not written into out=")
 
 
-def _opus_reads_layout(operand: Tensor, k: int) -> bool:
-    """Whether the OPUS launcher accepts this 2D operand: K-contiguous rows
-    with an optional padded leading dimension. It raises on any other layout."""
+def _gemm_reads_rows(operand: Tensor, k: int) -> bool:
+    """Whether each row has contiguous K elements and a valid leading stride."""
     return operand.stride(-1) == 1 and operand.stride(0) >= k
 
 
@@ -499,19 +498,13 @@ def _gemm_a16w16(
     bpreshuffle = False
     if hasattr(B, "is_shuffled") and B.is_shuffled is True:
         bpreshuffle = True
-    if A.dim() >= 3:
-        try:
-            inp_view = A.view(-1, A.size(-1))
-            batched = True
-        except RuntimeError:
-            if not bpreshuffle:
-                return _into(out, F.linear(A, B, bias))
-            inp_view = A.reshape(-1, A.size(-1))
-            batched = True
-    else:
-        inp_view = A
-        batched = False
+    batched = A.dim() >= 3
+    # flatten shares storage when the batch strides allow it. A batch gap
+    # needs a packed input but still uses the requested accumulator dtype.
+    inp_view = A.flatten(0, -2) if batched else A
     m, k = inp_view.shape
+    if B.ndim != 2 or B.size(1) != k:
+        raise ValueError(f"gemm_a16w16: expected weight [N, {k}], got {tuple(B.shape)}")
     n = B.shape[0]
     use_bias = bias is not None
     otype = otype if otype is not None else inp_view.dtype
@@ -552,7 +545,7 @@ def _gemm_a16w16(
             cu_num=cu_num,
         )
         if config["libtype"] == "opus" and not (
-            _opus_reads_layout(inp_view, k) and _opus_reads_layout(B, k)
+            _gemm_reads_rows(inp_view, k) and _gemm_reads_rows(B, k)
         ):
             # Both backends read arbitrary strides, and an OPUS row implies no
             # scales and no bpreshuffle, which is all Triton requires.
@@ -565,7 +558,15 @@ def _gemm_a16w16(
     libtype = config["libtype"]
     solution_idx = config["solidx"]
     solfunc = solMap[libtype]
-    out_2d = None if out is None else out.view(-1, n)
+    out_2d = None
+    if out is not None:
+        try:
+            out_2d = out.view(m, n)
+        except RuntimeError:
+            if out.shape != (*A.shape[:-1], n):
+                raise
+            # A gap between batches prevents a flat view. Let the provider
+            # allocate its result and copy only the logical rows below.
     result = solfunc(
         inp_view,
         B,
@@ -588,6 +589,8 @@ def _gemm_a16w16(
         result = result.view(*A.shape[:-1], B.shape[0])
     if otype is not None and result.dtype != otype:
         result = result.to(otype)
+    if out is not None and out_2d is None:
+        result = out.copy_(result)
     save_shapes(
         m,
         n,
@@ -637,7 +640,14 @@ def skinny_gemm(
     assert not bpreshuffle, "bpreshuffle is not supported in skinny_gemm!"
     # The skinny kernels write the input dtype, so a caller's buffer of another
     # dtype takes the result by copy rather than as the kernels' output.
-    direct = out if out is not None and out.dtype == inp.dtype else None
+    # All three skinny bindings take pointers and dimensions without strides.
+    inp = inp.contiguous()
+    weights = weights.contiguous()
+    direct = (
+        out
+        if out is not None and out.dtype == inp.dtype and out.is_contiguous()
+        else None
+    )
     result = _result_buffer(
         direct, inp.shape[0], weights.shape[0], inp.dtype, inp.device
     )
@@ -774,8 +784,29 @@ def asm_gemm(
 ):
     kernelName = config.get("kernelName") if config else None
     splitK = config.get("splitK") if config else None
-    result = _result_buffer(out, inp.shape[0], weights.shape[0], otype, inp.device)
-    return gemm_a16w16_asm(inp, weights, result, bias, splitK, kernelName, bpreshuffle)
+    k = inp.shape[1]
+    if bpreshuffle:
+        # The physical 16x16 tiles must form a dense byte stream. A gap
+        # between logical rows can fall inside a packed tile.
+        weights = weights.contiguous()
+        if not _gemm_reads_rows(inp, k):
+            inp = inp.contiguous()
+    elif not (_gemm_reads_rows(inp, k) and _gemm_reads_rows(weights, k)):
+        return torch_gemm(
+            inp, weights, solidx, bias, otype, scale_a, scale_b, scale_c, out=out
+        )
+    direct = out if out is None or out.is_contiguous() else None
+    result = _result_buffer(direct, inp.shape[0], weights.shape[0], otype, inp.device)
+    result = gemm_a16w16_asm(
+        inp,
+        weights,
+        result,
+        bias.contiguous() if bias is not None else None,
+        splitK,
+        kernelName,
+        bpreshuffle,
+    )
+    return out.copy_(result) if out is not None and direct is None else result
 
 
 @functools.cache
@@ -819,10 +850,11 @@ def flydsl_gemm(
         policy = flydsl_config["policy"]
     else:
         policy = "ht" if flydsl_config["use_half_tile_interleaved"] else "ft"
+    direct = out if out is None or out.is_contiguous() else None
     result = flydsl_gemm_kernels.flydsl_hgemm(
         inp,
         weights,
-        out=out,
+        out=direct,
         bias=fused_bias,
         block_m=flydsl_config["block_m"],
         block_n=flydsl_config["block_n"],
@@ -845,7 +877,7 @@ def flydsl_gemm(
         result = result.to(bias.dtype) + bias if out is None else result.add_(bias)
     if otype is not None and result.dtype != otype:
         result = result.to(otype)
-    return result
+    return _into(out, result)
 
 
 def opus_gemm(
@@ -877,6 +909,7 @@ def opus_gemm(
             scale_c,
             bpreshuffle,
             config,
+            out=out,
         )
     assert (
         scale_a is None and scale_b is None and scale_c is None
@@ -885,18 +918,19 @@ def opus_gemm(
     splitK = int(config.get("splitK", 0)) if config is not None else 0
     m, _k = inp.shape
     n = weights.shape[0]
-    Y = _result_buffer(out, m, n, otype or inp.dtype, inp.device)
+    direct = out if out is None or out.is_contiguous() else None
+    Y = _result_buffer(direct, m, n, otype or inp.dtype, inp.device)
     _opus_launch(
         inp,
         weights,
         Y,
         kid=int(solidx),
-        bias=bias,
+        bias=bias.contiguous() if bias is not None else None,
         split_k=splitK,
         family="a16w16",
     )
     # The OPUS launcher already applies bias, including split-K reduction.
-    return Y
+    return _into(out, Y)
 
 
 def triton_gemm(
