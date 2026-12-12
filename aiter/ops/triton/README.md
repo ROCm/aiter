@@ -152,7 +152,7 @@ Tests use the same folders under `op_tests/triton_tests/`. Old flat imports
 | Split-K in one launch (the last split adds the partials) | `_tile_on_xcd` and `_sum_splits_on_xcd` in `_triton_kernels/common/splitk_reduce.py`, counters and partials from `utils/fused_splitk.py` |
 | Program ID and XCD remapping | `_triton_kernels/common/pid_preprocessing.py` |
 | Tile lookup for ragged batches | `_triton_kernels/common/segment_tile.py` |
-| Gluon helpers: sigmoid, MXFP scale, RoPE | `_gluon_kernels/common/utils.py` |
+| Gluon helpers: sigmoid, MXFP scale, RoPE, coalesced global-load layout of a shared layout | `_gluon_kernels/common/utils.py` |
 | gfx950 multi-GPU Gluon helpers: polls, error records, peer stores | `_gluon_kernels/common/comms_gfx950.py` |
 | IPC buffers of a gfx950 Gluon multi-GPU op | `comms/ipc_buffers.py::IpcCommBuffers` |
 | Architecture checks | `utils/_triton/arch_info.py::get_arch` |
