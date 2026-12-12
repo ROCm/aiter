@@ -694,6 +694,24 @@ class TestUpdateConfigFiles(unittest.TestCase):
             if os.path.exists(merged_path):
                 os.unlink(merged_path)
 
+    def test_missing_tag_merges_blank(self):
+        """Rows of a CSV without _tag merge untagged, not tagged "0"."""
+        tuner = _StubTuner.get()
+        header = ["gfx", "cu_num", "M", "N", "K", "us", "kernelName"]
+        f1 = self._write_csv(
+            "a.csv", header + ["_tag"], [[TEST_GFX, 304, 1, 1024, 512, 10.0, "k0", ""]]
+        )
+        f2 = self._write_csv(
+            "b.csv", header, [[TEST_GFX, 304, 2, 1024, 512, 10.0, "k0"]]
+        )
+        merged_path = tuner.update_config_files(f"{f1}{os.pathsep}{f2}", "test_tag")
+        try:
+            df = pd.read_csv(merged_path, dtype={"_tag": str}, keep_default_na=False)
+            self.assertEqual(df["_tag"].tolist(), ["", ""])
+        finally:
+            if os.path.exists(merged_path):
+                os.unlink(merged_path)
+
     def test_two_files_non_overlapping(self):
         """Two CSVs with different keys -> both rows in output."""
         tuner = _StubTuner.get()
