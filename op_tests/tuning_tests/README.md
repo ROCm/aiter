@@ -16,6 +16,7 @@ Minimal test suite for validating the aiter tuning infrastructure.
 | `test_online_tune.py` | 1 | No | `AITER_ONLINE_TUNE` decision logic, `mp_lock` synchronization, MainFunc CSV write, cfg_2stages reload |
 | `test_tune_pipeline.py` | 2 | Yes | End-to-end: run each tuner on small shapes (mp=1 + mp=default), verify output CSV; `--compare --update_improved`; `AITER_ONLINE_TUNE` e2e |
 | `test_asm_splitk_guard.py` | 1 | No | `GemmTuner.asm_gemm_all_solutions` SplitK semaphore grid guard |
+| `test_grouped_fmoe_tuner.py` | 1 | No | `GroupedFmoeTuner._run_candidate`: each candidate timed on its own row (the shape-memoized row lookup cleared), a8w4 candidates on fp8 activations |
 | `test_run_config.py` | 2 | Yes | Run --run_config on ALL existing tuned CSVs (configs + model_configs) |
 
 ## CI coverage
