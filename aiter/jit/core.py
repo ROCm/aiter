@@ -2412,6 +2412,26 @@ def _pybind_develop_hooks():
     return _pybind_develop_hooks_cache
 
 
+def _develop_device(args, kwargs, tensor_cls):
+    """Device of the first GPU tensor argument (list elements included), or -1.
+
+    develop=True C++ entries must guard to that device; the op gets that
+    device's current stream, as a torch op on those tensors would.
+    """
+    for a in (*args, *kwargs.values()) if kwargs else args:
+        if isinstance(a, tensor_cls):
+            device = a.get_device()
+            if device >= 0:
+                return device
+        elif isinstance(a, (list, tuple)):
+            for x in a:
+                if isinstance(x, tensor_cls):
+                    device = x.get_device()
+                    if device >= 0:
+                        return device
+    return -1
+
+
 def _develop_arg(a, convert, tensor_cls):
     """`a` as a develop=True pybind op takes it: a tensor converted, and so is
     every tensor of a list (a std::vector<aiter_tensor_t> argument)."""
@@ -2705,9 +2725,7 @@ def compile_ops(
                     log_args(func, *args, **kwargs)
                 # develop=True: torch.Tensor -> pybind aiter_tensor_t before C++ (activation, CAR, ...).
                 if develop:
-                    convert, tensor_cls, raw_stream, current_device = (
-                        _pybind_develop_hooks()
-                    )
+                    convert, tensor_cls, raw_stream, _ = _pybind_develop_hooks()
 
                     # Both .so files are loaded by now, so their real paths are
                     # known (a prebuilt module lives in the package dir, a JIT
@@ -2727,6 +2745,7 @@ def compile_ops(
                             ),
                         )
 
+                    device = _develop_device(args, kwargs, tensor_cls)
                     args = tuple(_develop_arg(a, convert, tensor_cls) for a in args)
                     if kwargs:
                         kwargs = {
@@ -2734,7 +2753,8 @@ def compile_ops(
                             for k, v in kwargs.items()
                         }
 
-                    module._set_current_hip_stream(raw_stream(current_device()))
+                    # -1 (no GPU tensor) selects the current device's stream.
+                    module._set_current_hip_stream(raw_stream(device))
                 return op(*args, **kwargs)
 
             @torch_compile_guard(device="cuda", gen_fake=gen_fake, calling_func_=func)
