@@ -7,6 +7,7 @@ import torch
 import triton
 
 from aiter.ops.triton._triton_kernels.attention.pa_mqa_logits_shared_pages import (
+    _pa_mqa_logits_shared_pages_decode_kernel,
     _pa_mqa_logits_shared_pages_kernel,
     _pa_mqa_logits_shared_pages_rows_kernel,
 )
@@ -22,11 +23,13 @@ SUPPORTED_HEAD_DIMS = (128, 256)
 
 
 @functools.cache
-def _launch_config() -> triton.Config | None:
+def _launch_config(
+    kernel_name: str = "_pa_mqa_logits_shared_pages_kernel",
+) -> triton.Config | None:
     config = get_tuned_kernel_config(
         "attention",
         "PA_MQA_LOGITS_SHARED_PAGES",
-        "_pa_mqa_logits_shared_pages_kernel",
+        kernel_name,
         _NO_CONFIG,
         warn_on_miss=False,
     )
@@ -111,11 +114,6 @@ def pa_mqa_logits_shared_pages(
             f"{arch_info.get_arch()}; add configs/<arch>/triton/attention/"
             "pa_mqa_logits_shared_pages/DEFAULT.json"
         )
-    block_r = config.kwargs["BLOCK_M"] // heads
-    tile = config.kwargs["TILE"]
-    tiles_per_program = config.kwargs["TILES_PER_PROGRAM"]
-    tiles = triton.cdiv(max_model_len, tile)
-    grid = (triton.cdiv(rows, block_r), triton.cdiv(tiles, tiles_per_program))
     args = (
         q_fp8.view(torch.uint8),
         kv_cache,
@@ -137,16 +135,42 @@ def pa_mqa_logits_shared_pages(
         "HEADS": heads,
         "HEAD_DIM": head_dim,
         "PAGE_SIZE": kv_cache.shape[1],
-        "BLOCK_R": block_r,
-        "TILE": tile,
-        "TILES_PER_PROGRAM": tiles_per_program,
         "READ_FNUZ": q_fp8.dtype == torch.float8_e4m3fnuz,
         "FN_AS_FNUZ": is_gfx942 and q_fp8.dtype == torch.float8_e4m3fn,
     }
+
+    block_r = config.kwargs["BLOCK_M"] // heads
+    decode_config = _launch_config("_pa_mqa_logits_shared_pages_decode_kernel")
+    if decode_config is not None and next_n <= 4 and rows <= 1024:
+        tile = decode_config.kwargs["TILE"]
+        tiles_per_program = decode_config.kwargs["TILES_PER_PROGRAM"]
+        tiles = triton.cdiv(max_model_len, tile)
+        grid = (rows, triton.cdiv(tiles, tiles_per_program))
+        _pa_mqa_logits_shared_pages_decode_kernel[grid](
+            *args,
+            **meta,
+            TILE=tile,
+            TILES_PER_PROGRAM=tiles_per_program,
+            DOT_M=max(heads, 16),
+            num_warps=decode_config.num_warps,
+            num_stages=decode_config.num_stages,
+        )
+        return out_logits
+
+    tile = config.kwargs["TILE"]
+    tiles_per_program = config.kwargs["TILES_PER_PROGRAM"]
+    tiles = triton.cdiv(max_model_len, tile)
+    grid = (triton.cdiv(rows, block_r), triton.cdiv(tiles, tiles_per_program))
+    shared_meta = {
+        **meta,
+        "BLOCK_R": block_r,
+        "TILE": tile,
+        "TILES_PER_PROGRAM": tiles_per_program,
+    }
     _pa_mqa_logits_shared_pages_kernel[grid](
-        *args, **meta, num_warps=config.num_warps, num_stages=config.num_stages
+        *args, **shared_meta, num_warps=config.num_warps, num_stages=config.num_stages
     )
     _pa_mqa_logits_shared_pages_rows_kernel[grid](
-        *args, **meta, DOT_M=max(heads, 16), num_warps=4
+        *args, **shared_meta, DOT_M=max(heads, 16), num_warps=4
     )
     return out_logits

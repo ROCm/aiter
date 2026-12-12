@@ -5,5 +5,11 @@
         "TILES_PER_PROGRAM": 8,
         "num_warps": 4,
         "num_stages": 2
+    },
+    "_pa_mqa_logits_shared_pages_decode_kernel": {
+        "TILE": 128,
+        "TILES_PER_PROGRAM": 4,
+        "num_warps": 4,
+        "num_stages": 2
     }
 }

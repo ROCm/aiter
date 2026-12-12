@@ -23,6 +23,10 @@ _pa_mqa_logits_shared_pages_kernel_repr = make_kernel_repr(
 _pa_mqa_logits_shared_pages_rows_kernel_repr = make_kernel_repr(
     "_pa_mqa_logits_shared_pages_rows_kernel", _REPR_KEYS
 )
+_pa_mqa_logits_shared_pages_decode_kernel_repr = make_kernel_repr(
+    "_pa_mqa_logits_shared_pages_decode_kernel",
+    [k for k in _REPR_KEYS if k != "BLOCK_R"],
+)
 
 
 @triton.jit
@@ -280,3 +284,86 @@ def _pa_mqa_logits_shared_pages_rows_kernel(
                             summed * scales,
                             valid,
                         )
+
+
+@triton.jit(
+    repr=_pa_mqa_logits_shared_pages_decode_kernel_repr,
+    do_not_specialize=["ROWS", "TABLE_ROW", "OUT_ROW", "REGIONS"],
+)
+def _pa_mqa_logits_shared_pages_decode_kernel(
+    Q,
+    KV,
+    W,
+    Lengths,
+    Table,
+    Output,
+    ROWS,
+    Q_BATCH: tl.constexpr,
+    Q_NEXT: tl.constexpr,
+    Q_HEAD: tl.constexpr,
+    W_ROW: tl.constexpr,
+    W_HEAD: tl.constexpr,
+    KV_PAGE: tl.constexpr,
+    TABLE_ROW,
+    TABLE_COL: tl.constexpr,
+    LENGTH_STRIDE: tl.constexpr,
+    OUT_ROW,
+    REGIONS,
+    NEXT_N: tl.constexpr,
+    HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    TILE: tl.constexpr,
+    TILES_PER_PROGRAM: tl.constexpr,
+    READ_FNUZ: tl.constexpr,
+    FN_AS_FNUZ: tl.constexpr,
+    DOT_M: tl.constexpr,
+):
+    """Score one query row per program across its own page table."""
+    row = tl.program_id(0)
+    first_tile = tl.program_id(1) * TILES_PER_PROGRAM
+    b = row // NEXT_N
+    length = _visible_keys(Lengths, b, row, True, LENGTH_STRIDE, REGIONS, NEXT_N)
+    d = tl.arange(0, HEAD_DIM)
+    h = tl.arange(0, DOT_M)
+    h_ok = h < HEADS
+
+    query = _load_fp8(
+        Q
+        + b.to(tl.int64) * Q_BATCH
+        + (row % NEXT_N) * Q_NEXT
+        + h[:, None] * Q_HEAD
+        + d[None, :],
+        h_ok[:, None],
+        READ_FNUZ,
+        FN_AS_FNUZ,
+    )
+    weights = tl.load(W + row.to(tl.int64) * W_ROW + h * W_HEAD, h_ok, 0.0)
+    out_row = Output + row.to(tl.int64) * OUT_ROW
+
+    for t in range(first_tile, first_tile + TILES_PER_PROGRAM):
+        if t * TILE < length:
+            region = t * TILE + tl.arange(0, TILE)
+            valid = region < length
+            pages = tl.load(
+                Table + b * TABLE_ROW + (region // PAGE_SIZE) * TABLE_COL,
+                valid,
+                other=0,
+            )
+            key = _load_fp8(
+                KV
+                + pages.to(tl.int64)[None, :] * KV_PAGE
+                + (region % PAGE_SIZE)[None, :] * HEAD_DIM
+                + d[:, None],
+                valid[None, :],
+                READ_FNUZ,
+                FN_AS_FNUZ,
+            )
+            dot = tl.dot(query, key, out_dtype=tl.float32)
+            if FN_AS_FNUZ:
+                dot = dot * 4.0
+            summed = tl.sum(tl.maximum(dot, 0.0) * weights[:, None], 0)
+            scales = _load_scales(
+                KV, pages, region, valid, KV_PAGE, PAGE_SIZE, HEAD_DIM
+            )
+            tl.store(out_row + region, summed * scales, valid)

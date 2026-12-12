@@ -273,3 +273,47 @@ def test_pa_mqa_logits_shared_pages_empty():
     )
 
     assert result is out
+
+
+@pytest.mark.parametrize("batch, next_n", [(1, 1), (1, 4), (32, 1), (64, 3), (256, 4)])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float8_e4m3fn,
+        pytest.param(
+            torch.float8_e4m3fnuz,
+            marks=pytest.mark.skipif(
+                arch_info.get_arch() != "gfx942", reason="e4m3fnuz is gfx942 only"
+            ),
+        ),
+    ],
+)
+@torch.inference_mode()
+def test_pa_mqa_logits_shared_pages_decode_distinct(batch, next_n, dtype):
+    inputs = make_inputs(batch, next_n, 8, 64, 512, "distinct", head_dim=128, dtype=dtype)
+    check(inputs, 512)
+
+
+@torch.inference_mode()
+def test_pa_mqa_logits_shared_pages_decode_graph_replay():
+    q, kv_cache, weights, lengths, block_tables = make_inputs(
+        32, 2, 8, 64, 1024, "distinct", head_dim=128
+    )
+    out = torch.full((64, 1024), float("-inf"), dtype=torch.float32, device="cuda")
+
+    def launch():
+        pa_mqa_logits_shared_pages(
+            q, kv_cache, weights, out, lengths, block_tables, 1024
+        )
+
+    launch()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    lengths.copy_(lengths // 2)
+    out.fill_(float("-inf"))
+    graph.replay()
+
+    ref = reference(q, kv_cache, weights, lengths, block_tables, 1024)
+    torch.testing.assert_close(out, ref, rtol=1e-3, atol=1e-2)
