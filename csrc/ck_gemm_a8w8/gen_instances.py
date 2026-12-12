@@ -226,15 +226,17 @@ template torch::Tensor
                             )
                         ).write_text(intsance)
 
-    def gen_lookup_dict(self, kernels_dict):
-        LOOKUP_head = """#pragma once
+    def gen_lookup_dict(self, kernels_dict, ab_type=None):
+        suffix = f"_{ab_type}" if ab_type else ""
+        macro = f"GENERATE_LOOKUP_TABLE{suffix}"
+        LOOKUP_head = f"""#pragma once
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024, Advanced Micro Devices, Inc. All rights reserved.
 
 #ifdef USE_ROCM
 
-#define GENERATE_LOOKUP_TABLE(ABTYPE, DTYPE, ETYPE)                                                                                      \\
-   {                                                                                                                             \\"""
+#define {macro}(ABTYPE, DTYPE, ETYPE)                                                                                      \\
+   {{                                                                                                                             \\"""
 
         LOOKUP_template = """
        {{{MNK},                                                                                                       \\
@@ -246,7 +248,7 @@ template torch::Tensor
 #endif // USE_ROCM
 """
         write_lookup_header(
-            os.path.join(self.working_path, "gemm_a8w8_lookup.h"),
+            os.path.join(self.working_path, f"gemm_a8w8_lookup{suffix.lower()}.h"),
             kernels_dict,
             LOOKUP_head,
             LOOKUP_template,
@@ -290,7 +292,7 @@ torch::Tensor
             )
             f.write(MAINFEST_end)
 
-    def gen_instances(self, kernels_dict):
+    def gen_instances(self, kernels_dict, lookup_dicts=None):
         if os.path.exists(self.impl_path):
             shutil.rmtree(self.impl_path)
         os.mkdir(self.impl_path)
@@ -301,16 +303,28 @@ torch::Tensor
         for k in kernels_dict.values():
             self.gen_instance(k)
 
-        self.gen_lookup_dict(kernels_dict)
+        if lookup_dicts is None:
+            self.gen_lookup_dict(kernels_dict)
+        else:
+            for ab_type, d in lookup_dicts.items():
+                self.gen_lookup_dict(d, ab_type)
         self.gen_manifest_head(kernels_dict)
 
 
-def get_tune_dict(tune_dict_csv):
-    if os.path.exists(tune_dict_csv):
-        return build_tune_dict(
-            pd.read_csv(tune_dict_csv), default_kernels_dict, kernels_list
-        )
-    return default_kernels_dict
+def get_tune_dicts(tune_dict_csv):
+    """Return one tune dict per CK A/B type, keyed by "I8" and "F8".
+
+    The CSV holds int8 and fp8 rows for the same (gfx, cu_num, M, N, K).
+    A shared key lets one row overwrite the other, so split on q_dtype_w.
+    """
+    if not os.path.exists(tune_dict_csv):
+        return {"I8": default_kernels_dict, "F8": default_kernels_dict}
+    df = pd.read_csv(tune_dict_csv)
+    is_i8 = df["q_dtype_w"] == "torch.int8"
+    return {
+        "I8": build_tune_dict(df[is_i8], default_kernels_dict, kernels_list),
+        "F8": build_tune_dict(df[~is_i8], default_kernels_dict, kernels_list),
+    }
 
 
 if __name__ == "__main__":
@@ -364,4 +378,7 @@ if __name__ == "__main__":
     if args.tune:
         codegen.gen_instances(kernels_list)
     else:
-        codegen.gen_instances(get_tune_dict(args.tune_file))
+        dicts = get_tune_dicts(args.tune_file)
+        codegen.gen_instances(
+            {(t, key): k for t, d in dicts.items() for key, k in d.items()}, dicts
+        )

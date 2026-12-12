@@ -3,7 +3,8 @@
 
 #include "gemm_a8w8_common.cuh"
 #include "gemm_a8w8_manifest.h"
-#include "gemm_a8w8_lookup.h"
+#include "gemm_a8w8_lookup_f8.h"
+#include "gemm_a8w8_lookup_i8.h"
 #include "gemm_dispatch_utils.h"
 #include <cmath>
 #include "py_itfs_common.h"
@@ -97,7 +98,10 @@ RowwiseKernel rowwise_dispatch(int M, int N, int K)
 
   static const auto lookup = []
   {
-    return RowwiseKernelMap{GENERATE_LOOKUP_TABLE(ABDataType, DDataType, EDataType)};
+    if constexpr(std::is_same_v<ABDataType, I8>)
+      return RowwiseKernelMap{GENERATE_LOOKUP_TABLE_I8(ABDataType, DDataType, EDataType)};
+    else
+      return RowwiseKernelMap{GENERATE_LOOKUP_TABLE_F8(ABDataType, DDataType, EDataType)};
   }();
 
   const int cu_num           = get_device_cu_num();
