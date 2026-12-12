@@ -13,6 +13,7 @@ restarted, and the remaining tasks go on. A handler raising `Restart(result)` re
 import multiprocessing
 import os
 import pickle
+import threading
 import time
 from dataclasses import dataclass
 from multiprocessing.connection import wait
@@ -20,6 +21,9 @@ from multiprocessing.connection import wait
 # s for a killed process to exit: one stuck in the driver (after a device fault) may
 # never exit, and is then left to die with the parent (daemon).
 KILL_WAIT = 10.0
+# Held while `start_spawned` changes the process-wide environment: pools started or
+# restarted from several threads must not see each other's devices.
+_ENV_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -46,16 +50,17 @@ def start_spawned(target, args, env):
     `HIP_VISIBLE_DEVICES` once."""
     context = multiprocessing.get_context("spawn")
     process = context.Process(target=target, args=args, daemon=True)
-    saved = {name: os.environ.get(name) for name in env}
-    try:
-        os.environ.update(env)
-        process.start()
-    finally:
-        for name, value in saved.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
+    with _ENV_LOCK:
+        saved = {name: os.environ.get(name) for name in env}
+        try:
+            os.environ.update(env)
+            process.start()
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
     return process
 
 

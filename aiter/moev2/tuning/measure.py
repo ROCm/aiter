@@ -108,13 +108,17 @@ def _nbytes(call, names=None):
 
 def copy_count(call, free_bytes, rotate_bytes=ROTATE_BYTES, max_copies=MAX_COPIES):
     """`(copies, with_weights)`: how many copies of `call` rotate, and whether the
-    weights are copied (only when every copy fits in half of `free_bytes`)."""
+    weights are copied. The copies beyond `call` fit in half of `free_bytes`, the
+    other half left for running: the weights are copied only when every copy fits,
+    else fewer copies share them."""
     whole = max(_nbytes(call), 1)
     copies = max(1, min(max_copies, math.ceil(rotate_bytes / whole)))
-    if (copies - 1) * whole <= free_bytes // 2:
+    budget = max(free_bytes, 0) // 2
+    if (copies - 1) * whole <= budget:
         return copies, True
     rest = max(whole - _nbytes(call, _WEIGHTS), 1)
-    return max(1, min(max_copies, math.ceil(rotate_bytes / rest))), False
+    copies = min(max_copies, math.ceil(rotate_bytes / rest), 1 + budget // rest)
+    return max(1, copies), False
 
 
 def rotations(call, copies, with_weights):

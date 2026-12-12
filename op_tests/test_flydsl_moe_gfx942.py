@@ -883,9 +883,12 @@ def _moev2_keeps(problem, csv):
     with patch.dict(os.environ, env, clear=True):
         tuned.clear_cache()
         try:
-            row = tuned_table.lookup(problem).cells
-            name = str(row["kernelName1"])
-            return WholeGraph().check_row(problem, row, name) is None
+            found = tuned_table.lookup(problem)
+            name = str(found.cells["kernelName1"])
+            rejection = WholeGraph().check_row(
+                problem, found.cells, name, exact=found.exact
+            )
+            return rejection is None
         finally:
             tuned.clear_cache()
 

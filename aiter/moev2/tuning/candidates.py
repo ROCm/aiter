@@ -21,9 +21,12 @@ from ..segments.base import Params
 # The legacy `TUNE_ONLY` names: the segments of the candidates each generator lists.
 # Legacy's default when unset ("flydslv2") is not kept: unset or empty tunes all. The
 # FHMoE, mxmoe and whole-graph candidates come from other legacy tuners, which read no
-# `TUNE_ONLY`: a `TUNE_ONLY` leaves them out.
+# `TUNE_ONLY`: a `TUNE_ONLY` leaves them out. A 2-stage ASM stage 1 runs only before
+# the CK stage 2, so "asm" tunes that stage 2 with it; a structure pairing the CK
+# stage 2 with another stage 1 stays filtered out by that stage 1.
+ASM_STAGE1 = ("asm.stage1", "asm.stage1_1x128", "asm.stage1_cktile")
 TUNE_ONLY_SEGMENTS = {
-    "asm": ("asm.stage1", "asm.stage1_1x128", "asm.stage1_cktile", "asm.fmoe_1stage"),
+    "asm": ASM_STAGE1 + ("asm.fmoe_1stage", "ck.gemm2"),
     "cktile": ("ck.gemm1", "ck.gemm2", "cktile.gemm1", "cktile.gemm2"),
     "flydsl": ("flydsl.gemm1", "flydsl.gemm1_q", "flydsl.gemm2"),
     "flydslv2": (
@@ -36,9 +39,7 @@ TUNE_ONLY_SEGMENTS = {
 }
 # The segments whose legacy lists `AITER_FMOE_TUNE_EXCLUDE_KERNELS` filters: the
 # 2-stage ASM stage 1 and the CK stage 2.
-EXCLUDE_SEGMENTS = frozenset(
-    TUNE_ONLY_SEGMENTS["asm"][:3] + ("ck.gemm2", "cktile.gemm2")
-)
+EXCLUDE_SEGMENTS = frozenset(ASM_STAGE1 + ("ck.gemm2", "cktile.gemm2"))
 
 
 @dataclass(frozen=True)

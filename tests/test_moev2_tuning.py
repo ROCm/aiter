@@ -134,6 +134,28 @@ def test_filters_from_the_legacy_tuner_env():
         tc.Filters.from_env({"TUNE_ONLY": "flydslv3"})
 
 
+def test_tune_only_asm_tunes_the_ck_stage_2_after_an_asm_stage_1():
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a8w8_pt
+
+    args = (64, 7168, 256, 256, 8, dtypes.bf16, dtypes.i8, dtypes.i8)
+    args += (QuantType.per_Tensor, True, ActivationType.Silu, False, 0, 0)
+    asm = tc.Filters.from_env({"TUNE_ONLY": "asm"})
+    with arch_sim.simulated_arch("gfx942"):
+        p = MoeProblem.from_legacy_key(
+            *args, is_shuffled=True, arch="gfx942", cu_num=304
+        )
+        found, skipped = tc.structures(p, a8w8_pt.SEGMENTS, asm)
+        every = {s.name: s for s in tc.structures(p, a8w8_pt.SEGMENTS)[0]}
+    name = "sort | quant.a1 | asm.stage1 | quant.inter | ck.gemm2"
+    assert [s.name for s in found] == [name]
+    assert found[0].candidates == every[name].candidates
+    assert skipped == {
+        "sort | quant.a1 | ck.gemm1 | quant.inter | ck.gemm2": "ck.gemm1: filtered out"
+    }
+
+
 def test_combinations_agree_on_block_m_and_nt():
     a = (Params(block_m=32, nt=False), Params(block_m=64, nt=True), Params(block_m=128))
     b = (Params(block_m=32, nt=True), Params(block_m=32), Params(block_m=64))
@@ -357,7 +379,15 @@ def test_rotating_copies_exceed_the_cache_and_share_weights_that_do_not_fit():
     x = torch.zeros(64 << 10, dtype=torch.uint8)
     call = {"hidden_states": x, "w1": w1, "w2": w1, "topk": 8}
     assert tm.copy_count(call, free_bytes=1 << 34) == (4, True)
-    assert tm.copy_count(call, free_bytes=1 << 20) == (tm.MAX_COPIES, False)
+    assert tm.copy_count(call, free_bytes=1 << 23) == (tm.MAX_COPIES, False)
+    # The copies sharing the weights fit in half of the free memory too.
+    assert tm.copy_count(call, free_bytes=1 << 20) == (9, False)
+    assert tm.copy_count(call, free_bytes=0) == (1, False)
+    big = {
+        "hidden_states": torch.empty(16384, 4096, dtype=torch.bfloat16, device="meta"),
+        "w1": torch.empty(32 << 20, dtype=torch.uint8, device="meta"),
+    }
+    assert tm.copy_count(big, free_bytes=64 << 20) == (1, False)
     calls = tm.rotations(call, 3, with_weights=False)
     assert calls[0] is call and len(calls) == 3
     assert all(c["w1"] is w1 and c["topk"] == 8 for c in calls)
@@ -461,6 +491,36 @@ def test_pool_workers_start_with_their_device(monkeypatch):
     monkeypatch.delenv("HIP_VISIBLE_DEVICES")
     with Pool(_toy, devices=("5",), timeout=60):
         assert started[-1] == "5" and "HIP_VISIBLE_DEVICES" not in os.environ
+
+
+def test_workers_started_from_several_threads_keep_their_device(monkeypatch):
+    import multiprocessing.context
+    import os
+    import threading
+    import time
+
+    from aiter.moev2.tuning.pool import start_spawned
+
+    started = []
+
+    def slow_start(process):
+        time.sleep(0.05)
+        started.append((process._args[0], os.environ.get("HIP_VISIBLE_DEVICES")))
+
+    monkeypatch.setattr(multiprocessing.context.SpawnProcess, "start", slow_start)
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0,1,2,3")
+    threads = [
+        threading.Thread(
+            target=start_spawned, args=(_toy, (d,), {"HIP_VISIBLE_DEVICES": d})
+        )
+        for d in "0123"
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(started) == [(d, d) for d in "0123"]
+    assert os.environ["HIP_VISIBLE_DEVICES"] == "0,1,2,3"
 
 
 class _DiesOnLoad:
