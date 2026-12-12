@@ -25,12 +25,22 @@ from aiter.test_common import (
 
 # rmsnorm() runs its whole-row kernels for bf16 rows of hidden <= 8192 (n % 8 == 0) on these archs, except rows that
 # are not whole 128-byte lines (n % 64 != 0 here) whose input (m * n * 2 bytes) fills the L2 (128 KiB per CU on
-# gfx950). One-wave rows (n <= 512) run four to a workgroup (row_rmsnorm_rows_kernel) once m >= 8 * the CU count;
+# gfx950). One-wave rows (n <= 512) run four to a workgroup (row_rmsnorm_rows_kernel) once m >= 8 * the CU count
+# (3 * the CU count on gfx942);
 # otherwise row_rmsnorm_kernel runs one row per workgroup: one 16-byte chunk per thread while m <= the CU count, above
 # it two where that takes fewer waves, the thread count rounded up to whole 64-lane waves. Must match rmsnorm() and
 # row_rmsnorm::launch in csrc/kernels/rmsnorm_quant_kernels.cu.
-ROW_KERNEL_GFX = ("gfx950",)
+ROW_KERNEL_GFX = ("gfx950", "gfx942")
 ROWS_MIN_ROWS_PER_CU = 8
+ROWS_MIN_ROWS_PER_CU_GFX942 = 3
+
+
+def rows_min_rows_per_cu():
+    return (
+        ROWS_MIN_ROWS_PER_CU_GFX942
+        if get_gfx_runtime() == "gfx942"
+        else ROWS_MIN_ROWS_PER_CU
+    )
 
 
 def cu_count():
@@ -53,7 +63,7 @@ def row_kernel_config(dtype, m, n):
     if n % 64 and m * n * 2 >= cu_num * (128 << 10):
         return None
     waves1, waves2 = -(-n // (8 * 64)), -(-n // (16 * 64))
-    if waves1 == 1 and m >= ROWS_MIN_ROWS_PER_CU * cu_num:
+    if waves1 == 1 and m >= rows_min_rows_per_cu() * cu_num:
         return "row_rmsnorm_rows_kernel", (4,), "4 rows x 64"
     cpt, nt = (2, waves2 * 64) if m > cu_num and waves2 < waves1 else (1, waves1 * 64)
     return "row_rmsnorm_kernel", (cpt, nt), f"{cpt} x {nt}"
@@ -591,12 +601,12 @@ def main():
         # rows near the bf16 maximum and tiny rows: one chunk per thread at 512, 3584 and 7168, two at 3584, and four
         # rows per workgroup at 512 and 264
         for m, n in ((8, 512), (8, 3584), (8, 7168), (1024, 3584)) + tuple(
-            (ROWS_MIN_ROWS_PER_CU * cu_count(), n) for n in (512, 264)
+            (rows_min_rows_per_cu() * cu_count(), n) for n in (512, 264)
         ):
             test_rmsnorm2d_extremes(m, n)
         # one-wave rows around the four-row threshold: one row per workgroup just below it, four from it on, also with
         # a partial last workgroup; 520 (two waves) stays on one row per workgroup
-        m_rows = ROWS_MIN_ROWS_PER_CU * cu_count()
+        m_rows = rows_min_rows_per_cu() * cu_count()
         rows += [
             test_rmsnorm2d(dtypes.bf16, m_rows + dm, n, strided)
             for n, dm, strided in itertools.product(
