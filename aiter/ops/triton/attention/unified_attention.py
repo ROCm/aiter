@@ -685,6 +685,9 @@ def unified_attention(
     v,
     out,
     cu_seqlens_q,
+    # upper bound on every sequence's query length; it must be at least the longest
+    # one. Short queries launch one query block per sequence, so an underestimate
+    # can leave query rows unwritten. This is not checked at runtime.
     max_seqlen_q,
     seqused_k,
     max_seqlen_k,
@@ -1286,6 +1289,21 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
         )
 
 
+def _gfx942_one_q_block(params: _UAParams, block_q: int) -> bool:
+    """One program per sequence when the query fits in one Triton block.
+
+    gfx942 only. The padded grid is ``num_tokens // BLOCK_Q + num_seqs``, and
+    the prologue index ``start // BLOCK_Q + seq`` assumes those empty slots.
+    q=1 is already one block through ``ALL_DECODE``. The constexpr stays off
+    on every other arch, including the gfx950 gluon kernel.
+    """
+    return (
+        DEVICE_ARCH == "gfx942"
+        and not params.all_decode
+        and int(params.max_seqlen_q) <= int(block_q)
+    )
+
+
 def _unified_attention_2d_triton(params: _UAParams):
     _reject_nvfp4_kv_on_triton(params)
     config = get_unified_attention_config("attn_2d", params, backend="triton")
@@ -1300,7 +1318,8 @@ def _unified_attention_2d_triton(params: _UAParams):
         assert (
             config["TILE_SIZE"] >= 32
         ), "For A8W8 Unified Attention with pre-shuffled KV cache, only TILE_SIZE >= 32 is supported"
-    if params.all_decode:
+    one_q_block = _gfx942_one_q_block(params, config["BLOCK_Q"])
+    if params.all_decode or one_q_block:
         total_num_q_blocks = params.num_seqs
     else:
         total_num_q_blocks = params.num_tokens // config["BLOCK_Q"] + params.num_seqs
@@ -1358,6 +1377,7 @@ def _unified_attention_2d_triton(params: _UAParams):
         query_start_len_ptr=params.cu_seqlens_q,
         num_seqs=params.num_seqs,
         ALL_DECODE=params.all_decode,
+        ONE_Q_BLOCK=one_q_block,
         SHUFFLED_KV_CACHE=params.shuffled_kv_cache,
         K_WIDTH=params.k_width,
         **config,
@@ -1381,7 +1401,8 @@ def _unified_attention_3d_triton(
     config["BLOCK_Q"] = config["BLOCK_M"] // params.num_queries_per_kv
     assert config["BLOCK_Q"] >= 1
 
-    if params.all_decode:
+    one_q_block = _gfx942_one_q_block(params, config["BLOCK_Q"])
+    if params.all_decode or one_q_block:
         total_num_q_blocks = params.num_seqs
     else:
         total_num_q_blocks = params.num_tokens // config["BLOCK_Q"] + params.num_seqs
@@ -1436,6 +1457,7 @@ def _unified_attention_3d_triton(
         query_start_len_ptr=params.cu_seqlens_q,
         num_seqs=params.num_seqs,
         ALL_DECODE=params.all_decode,
+        ONE_Q_BLOCK=one_q_block,
         SHUFFLED_KV_CACHE=params.shuffled_kv_cache,
         K_WIDTH=params.k_width,
         GRID_3D=True,
@@ -1957,11 +1979,18 @@ def _unified_attention_gfx950(
     BLOCK_Q = BLOCK_M // params.num_queries_per_kv
     assert BLOCK_Q >= 1
 
+    # every sequence fits one query block: launch exactly one per sequence.
+    # This trusts max_seqlen_q. An underestimate drops query rows (the
+    # previous grid covered them). Checking the lengths would sync the device.
+    one_q_block = not params.all_decode and params.max_seqlen_q <= BLOCK_Q
     if params.all_decode:
         total_query_blocks = params.num_seqs
         grid = (total_query_blocks, params.num_kv_heads)
     else:
-        total_query_blocks = params.num_tokens // BLOCK_Q + params.num_seqs
+        if one_q_block:
+            total_query_blocks = params.num_seqs
+        else:
+            total_query_blocks = params.num_tokens // BLOCK_Q + params.num_seqs
         grid = (params.num_kv_heads, total_query_blocks)
     if NUM_SEGMENTS > 1:
         grid = grid + (NUM_SEGMENTS,)
@@ -2033,6 +2062,7 @@ def _unified_attention_gfx950(
         USE_STORE_BUFFER_OP=USE_STORE_BUFFER_OP,
         num_warps=num_warps,
         ALL_DECODE=params.all_decode,
+        ONE_Q_BLOCK=one_q_block,
         CAUSAL=params.causal,
         # useful for debugging when needed
         REMOVE_INDIRECT_ACCESS=False,
