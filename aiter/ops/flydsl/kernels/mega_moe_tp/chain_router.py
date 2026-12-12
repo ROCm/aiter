@@ -100,10 +100,10 @@ def _buf_load(buf, index, width=1, elem=fx.Int32, soff=None, cm=0, mask=None):
     return v[0] if width == 1 else v
 
 
-def _buf_store(buf, index, value, elem=fx.Int32, width=1, mask=None):
-    """Store ``width`` ``elem`` at element ``index`` of ``buf`` (one buffer store); a lane ``mask`` excludes
-    stores nothing."""
-    buf_copy_store(buf, _masked(index, mask, elem), value, elem, width)
+def _buf_store(buf, index, value, elem=fx.Int32, width=1, mask=None, cm=0):
+    """Store ``width`` ``elem`` at element ``index`` of ``buf`` (one buffer store, cache policy ``cm``); a lane
+    ``mask`` excludes stores nothing."""
+    buf_copy_store(buf, _masked(index, mask, elem), value, elem, width, cm)
 
 
 def load_valid_rows(arg_valid):
