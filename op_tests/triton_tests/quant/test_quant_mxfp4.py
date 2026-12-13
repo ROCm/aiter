@@ -274,6 +274,28 @@ def test_dynamic_mxfp4_quant(M: int, N: int, dtype):
     torch.testing.assert_close(triton_out, torch_out)
 
 
+def test_dynamic_mxfp4_quant_preserves_the_raw_254_scale_endpoint():
+    """A block needing the exp2(-127) scale must not quantize to zero.
+
+    BF16 max rounds up to the raw E8M0 254 endpoint on the even path.
+    """
+    x = torch.full(
+        (2, 32), torch.finfo(torch.bfloat16).max, dtype=torch.bfloat16, device="cuda"
+    )
+    # At this scale, -2**126 maps to -0.5 while 1.0 legitimately rounds to zero.
+    x[1, 16::2] = -(2.0**126)
+    x[1, 17::2] = 1.0
+
+    # BF16 on gfx950 would otherwise pick Gluon and skip the Triton helper.
+    triton_out, triton_scale = dynamic_mxfp4_quant(x, backend="triton")
+    torch_out, torch_scale = torch_dynamic_mxfp4_quant(x)
+
+    assert torch.all(triton_scale == 254), "the endpoint case did not trigger"
+    assert torch.any(triton_out != 0), "the payload flushed to zero"
+    torch.testing.assert_close(triton_scale, torch_scale)
+    torch.testing.assert_close(triton_out, torch_out)
+
+
 @pytest.mark.parametrize(
     "M, N",
     [
