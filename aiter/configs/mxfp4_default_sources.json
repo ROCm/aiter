@@ -7,5 +7,6 @@
   "model_configs/q3vl_a4w4_blockscale_tuned_gemm.csv",
   "model_configs/qwen38_27b_a4w4_blockscale_tuned_gemm.csv",
   "model_configs/qwen38_2p4t_a4w4_blockscale_tuned_gemm.csv",
+  "model_configs/qwen38_flash_next_a4w4_blockscale_tuned_gemm.csv",
   "model_configs/qwen3_235b_a4w4_blockscale_tuned_gemm.csv"
 ]

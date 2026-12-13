@@ -47,6 +47,9 @@ def lookup_function(path):
         "logger": logging.getLogger("audit"),
         "AITER_CONFIGS": SimpleNamespace(AITER_CONFIG_GEMM_A4W4_FILE=str(path)),
         "AITER_LOG_TUNED_CONFIG": False,
+        # Builds FlyDSL AOT entries on a device; it cannot change which row the
+        # lookup returns, so the CPU audit stubs it out.
+        "warm_up_tuned_shape": lambda *args, **kwargs: False,
     }
     # Execute only the checked-out production getter, without device bootstrap.
     exec(  # noqa: S102
@@ -114,7 +117,7 @@ def main():
         "default_differences": 0,
         "gfx950_128_cu_exact_checks": sum(k[:2] == ("gfx950", 128) for k in expected),
         "legacy_cu_only_checks": 2,
-        "scope": "Production get_GEMM_config function executed with pandas and substituted device metadata; exact-key checks only, no GPU execution or padded-M validation.",
+        "scope": "Production get_GEMM_config function executed with pandas and substituted device metadata, with the FlyDSL AOT warm-up stubbed out; exact-key checks only, no GPU execution or padded-M validation.",
     }
     Path(args.output).write_text(json.dumps(record, indent=2) + "\n")
     print(json.dumps(record, indent=2))

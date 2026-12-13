@@ -1,22 +1,25 @@
 # MXFP4 tuning selection validation
 
-## Current merge-target compatibility (2026-11-25)
+## Current merge-target compatibility (2026-12-13)
 
 The current baseline is the merged main revision
-`162173e89c8b058901625bc7dd518fb9cf6f1438`. Its default has 3,011 keys,
-including 184 Qwen3-235B gfx950/128-CU keys added since the historical audit
-below. The default manifest now includes that table. Tests derive the expected
-sources from the checkout's model tree, excluding the opt-in profile tables.
+`641abec0c79d1c20eee2c7168b2b4012ee4d8471`. Its default has 3,045 keys,
+including the 34 Qwen3.8 Flash Next gfx950/128-CU keys and the 184 Qwen3-235B
+gfx950/128-CU keys added since the historical audit below. The default manifest
+now includes both tables. Tests derive the expected sources from the checkout's
+model tree, excluding the opt-in profile tables.
 
 `audit_merge_target.py` compares every key and executes the production
 `get_GEMM_config` function with pandas and substituted gfx/CU metadata: all
-3,011 exact queries match, including all 375 gfx950/128-CU queries. Two legacy
+3,045 exact queries match, including all 409 gfx950/128-CU queries. Two legacy
 256-CU-only checks retain their old selection on gfx950 and gfx1250 metadata.
-This audit does not execute GPU kernels or revalidate padded-M selection.
+The FlyDSL AOT warm-up `get_GEMM_config` calls is stubbed out, since it builds
+device entries and cannot change the selected row. This audit does not execute
+GPU kernels or revalidate padded-M selection.
 See `merge_target_results.json` for the source list and counts.
 
 ```bash
-python docs/mxfp4_tuning_validation/audit_merge_target.py --baseline-ref 162173e89 --output docs/mxfp4_tuning_validation/merge_target_results.json
+python docs/mxfp4_tuning_validation/audit_merge_target.py --baseline-ref 641abec0c --output docs/mxfp4_tuning_validation/merge_target_results.json
 ```
 
 The historical GPU and padded-M results below refer to their recorded baseline,
