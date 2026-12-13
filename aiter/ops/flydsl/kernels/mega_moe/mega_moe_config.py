@@ -2993,8 +2993,27 @@ def _tune_a4w4_large(
     if layout == V4_PRO_EP8_LAYOUT:
         return _tune_v4_pro_large(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
-        return _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
+        config = _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
+        if mtpr <= 1024:
+            config = _tune_v41_flash_ep8_a4w4_large_1024(config)
+        return config
     return config
+
+
+def _tune_v41_flash_ep8_a4w4_large_1024(config: MegaMoEConfig) -> MegaMoEConfig:
+    """A4W4 EP8 DeepSeek-V4.1-Flash large-input kernel at its smallest capacity (MTPR 1024, the decode instance: every
+    bucket is a decode one), on top of _tune_v41_flash_ep8_a4w4_large: the early GEMM2 workgroups leave GEMM1 after
+    4/16 of it, also on a launch the gate leaves on the base schedule (early_p_base 4, from 16). Schedule knobs only:
+    the outputs are bit for bit the same.
+
+    Measured on gfx950 (8 ranks, EPLB R=8, shared_in, recorded DEP8 decode routing): 372.4 -> 365.8 us a layer at
+    1008 rows a rank (-1.8%), -1.9% at 720, -0.9% at 780 uniform rows. The A8W4 tune (_tune_v41_flash_ep8_a8w4_large)
+    is not measured with it and keeps its own.
+    """
+    return replace(
+        config,
+        fused_stage2=replace(config.fused_stage2, early_p=4, early_p_base=4),
+    )
 
 
 def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
