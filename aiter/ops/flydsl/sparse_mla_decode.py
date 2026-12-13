@@ -323,6 +323,9 @@ def flydsl_sparse_mla_decode_fp8ds(
     scales and 64 bf16 RoPE values per record. Each 128-element Q latent block
     uses dual OCP E4M3 quantization (hi + lo / 32) scaled to the block amax.
     Require |softmax_scale| <= 1e16.
+    Assumes inference-range V magnitudes so unnormalized per-split FP32 numerator
+    sums stay finite before normalization (with num_splits=1 and extreme V near
+    2**121 across many equal-weight keys, the unnormalized sum can overflow to inf).
 
     Returns (out, lse); out is bf16 [T, H, 512] (or the supplied non-overlapping
     destination, which must not overlap inputs; only the first 512 columns

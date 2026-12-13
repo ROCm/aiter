@@ -6,6 +6,7 @@
 import argparse
 import itertools
 import math
+from statistics import median
 from unittest.mock import PropertyMock, patch
 
 import pandas as pd
@@ -517,8 +518,39 @@ def _negative_predicate(gen):
     assert reduce is reduce_again and reduce is not strict_reduce
 
 
+def _cold_hbm_rounds(candidates, flush_buf):
+    graphs = []
+    for fn in candidates.values():
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = fn()
+        graphs.append((graph, out))  # Keep captured outputs alive through replay.
+
+    round_medians = [[] for _ in graphs]
+    for rnd in range(5):
+        for timed, count in ((False, 5), (True, 30)):
+            events = [[] for _ in graphs]
+            for i, off in itertools.product(range(count), range(len(graphs))):
+                j = (rnd + i + off) % len(graphs)
+                flush_buf.fill_(1)
+                if timed:
+                    start = torch.cuda.Event(enable_timing=True)
+                    end = torch.cuda.Event(enable_timing=True)
+                    start.record()
+                graphs[j][0].replay()
+                if timed:
+                    end.record()
+                    events[j].append((start, end))
+            torch.cuda.synchronize()
+        for samples, pairs in zip(round_medians, events):
+            samples.append(
+                median(start.elapsed_time(end) * 1000 for start, end in pairs)
+            )
+    return dict(zip(candidates, round_medians))
+
+
 @benchmark()
-def bench_decode(tokens, heads, topk, triton_decode=None):
+def bench_decode(tokens, heads, topk, triton_decode=None, *, flush_buf=None):
     gen = torch.Generator(device="cuda").manual_seed(42)
     q = _q(tokens, heads, gen)
     kv = _cache(max(2048, topk), gen).unsqueeze(1)
@@ -527,12 +559,24 @@ def bench_decode(tokens, heads, topk, triton_decode=None):
     )
     out = torch.full((tokens, heads, 512), float("nan"), dtype=q.dtype, device=q.device)
     ref = run_torch(q, kv, idx)
+    cold_hbm = flush_buf is not None
     candidates = {
-        "flydsl": lambda: decode(q, kv, indices=idx, has_invalid=False, out=out)
+        ("flydsl_dense" if cold_hbm else "flydsl"): lambda: decode(
+            q, kv, indices=idx, has_invalid=False, out=out
+        ),
     }
+    if cold_hbm:
+        kv_indptr = torch.arange(tokens + 1, dtype=idx.dtype, device=q.device) * topk
+        kv_indices = idx.flatten().contiguous()
+        csr_out = torch.full_like(out, float("nan"))
+        candidates["flydsl_csr"] = lambda: decode(
+            q, kv, kv_indptr, kv_indices, has_invalid=False, out=csr_out
+        )
     if triton_decode is not None:
         # The gfx1250 Triton fused path miscomputes this short-topk shape.
-        triton_splits = 2 if heads == 96 and topk == 256 and tokens >= 32 else None
+        triton_splits = (
+            2 if heads == 96 and topk == 256 and (cold_hbm or tokens >= 32) else None
+        )
         candidates["triton"] = lambda: (
             triton_decode(
                 q[..., :512],
@@ -547,12 +591,25 @@ def bench_decode(tokens, heads, topk, triton_decode=None):
     ret = {"gfx": get_gfx_runtime()}
     flops = 2 * tokens * heads * topk * (576 + 512)
     nbytes = tokens * (heads * (576 + 512) * 2 + topk * (_RECORD_BYTES + 4))
+    if cold_hbm:
+        for name, fn in candidates.items():
+            ret[f"{name} err"] = _check(fn(), ref, name, return_lse=False)
+        assert torch.equal(out, csr_out), (tokens, heads, topk)
+        rounds = _cold_hbm_rounds(candidates, flush_buf)
     for name, fn in candidates.items():
-        got, us = run_perftest(fn, testGraph=True)
-        ret[f"{name} err"] = _check(got, ref, name, return_lse=False)
+        if cold_hbm:
+            samples = rounds[name]
+            us = median(samples)
+            ret[f"{name} [min-max] us"] = f"[{min(samples):.3f}-{max(samples):.3f}]"
+        else:
+            got, us = run_perftest(fn, testGraph=True)
+            ret[f"{name} err"] = _check(got, ref, name, return_lse=False)
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
+    if cold_hbm and "triton" in candidates:
+        ret["Dense vs Triton"] = ret["triton us"] / ret["flydsl_dense us"]
+        ret["CSR vs Triton"] = ret["triton us"] / ret["flydsl_csr us"]
     return ret
 
 
@@ -676,32 +733,42 @@ def test_negative_predicate():
 
 
 def main():
-    test_head_groups_auto_num_splits(2048, 32)
-    test_head_groups_auto_num_splits(256, 4)
-    test_head_groups_dispatch()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-b", "--batch", type=int, nargs="+")
+    parser.add_argument("--heads", type=int, nargs="+", choices=_HEADS, default=_HEADS)
+    parser.add_argument(
+        "--cold-hbm", action="store_true", help="Flush 512 MiB before each graph replay"
+    )
+    parser.add_argument(
+        "--skip-tests",
+        action="store_true",
+        help="Run only the benchmark and its checks",
+    )
+    args = parser.parse_args()
+    if not args.skip_tests:
+        test_head_groups_auto_num_splits(2048, 32)
+        test_head_groups_auto_num_splits(256, 4)
+        test_head_groups_dispatch()
     if get_gfx_runtime() not in _ARCHS:
         aiter.logger.warning(
             "Sparse MLA decode unsupported on %s; skipping", get_gfx_runtime()
         )
         return
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-b", "--batch", type=int, nargs="+", default=(1, 8, 32, 64))
-    parser.add_argument("--heads", type=int, nargs="+", choices=_HEADS, default=_HEADS)
-    args = parser.parse_args()
-    gen = torch.Generator(device="cuda").manual_seed(42)
-    for heads in args.heads:
-        _accuracy(heads, gen)
-        if heads in (64, 96, 128):
-            _head_groups_accuracy(heads, gen)
-    if 128 in args.heads:
-        _head_groups_empty(gen)
-        _head_groups_strided_graph(gen)
-    _high_scale_splitk()
-    _reducer_splits_and_holes(gen)
-    _empty(gen)
-    _strided_and_graph(gen)
-    _past_4gib(gen)
-    _negative_predicate(gen)
+    if not args.skip_tests:
+        gen = _gen()
+        for heads in args.heads:
+            _accuracy(heads, gen)
+            if heads in (64, 96, 128):
+                _head_groups_accuracy(heads, gen)
+        if 128 in args.heads:
+            _head_groups_empty(gen)
+            _head_groups_strided_graph(gen)
+        _high_scale_splitk()
+        _reducer_splits_and_holes(gen)
+        _empty(gen)
+        _strided_and_graph(gen)
+        _past_4gib(gen)
+        _negative_predicate(gen)
     try:
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
             triton_sparse_mla_decode_splitk,
@@ -711,14 +778,33 @@ def main():
             raise
         aiter.logger.warning("SGLang not installed; no head-to-head Triton results")
         triton_sparse_mla_decode_splitk = None
-    shapes = ((h, k) for h, k in _STAGE0 if h in args.heads)
-    rows = [
-        bench_decode(t, h, k, triton_sparse_mla_decode_splitk)
-        for t, (h, k) in itertools.product(args.batch, shapes)
-    ]
-    aiter.logger.info(
-        "Sparse MLA decode:\n%s", pd.DataFrame(rows).to_markdown(index=False)
+    flush_buf = (
+        torch.empty(128 * 1024 * 1024, dtype=torch.int32, device="cuda")
+        if args.cold_hbm
+        else None
     )
+    shapes = ((h, k) for h, k in _STAGE0 if h in args.heads)
+    batches = args.batch or (1, 8, 32, 64)
+    if args.cold_hbm:
+        # The PR's 14-shape table omits B=8 for H=16 and H=96.
+        cases = (
+            (t, h, k)
+            for h, k in shapes
+            for t in batches
+            if args.batch is not None or t != 8 or h in (12, 128)
+        )
+    else:
+        cases = ((t, h, k) for t, (h, k) in itertools.product(batches, shapes))
+    rows = [
+        bench_decode(t, h, k, triton_sparse_mla_decode_splitk, flush_buf=flush_buf)
+        for t, h, k in cases
+    ]
+    table = pd.DataFrame(rows).drop(columns="flush_buf", errors="ignore")
+    title = "Sparse MLA decode"
+    if args.cold_hbm:
+        table = table.drop(columns="triton_decode", errors="ignore")
+        title += " (cold-HBM HIPGraph; median and range of five round medians)"
+    aiter.logger.info("%s:\n%s", title, table.to_markdown(index=False))
 
 
 if __name__ == "__main__":
