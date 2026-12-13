@@ -293,8 +293,8 @@ def get_GEMM_A16W16_tuned_config(
 
 # FlyDSL HGEMM kernels that read a preshuffled B on gfx950, in order of
 # preference; the first one whose own validator accepts (M, N, K) is used.
-# The skinny (psk) kernels run M <= block_m and K % 256 == 0 and are the fastest
-# there. The full-tile (pft) kernels run any M but need stages - 1 K tiles: the
+# The skinny (psk) kernels run M <= block_m and K % 256 == 0 without a bias and
+# are the fastest there. The full-tile (pft) kernels run any M but need stages - 1 K tiles: the
 # 4-stage one K >= 192, the 2-stage one K >= 64, so together they serve every
 # K % 64 == 0. Only the fallback for a missing asm kernel uses these.
 _FLYDSL_BPRESHUFFLE_FALLBACK = (
@@ -312,6 +312,13 @@ def _flydsl_bpreshuffle_kernel_fits(
     """Whether a parsed preshuffled-B FlyDSL kernel runs (M, N, K), asked of the
     same validator its launch asserts with."""
     if params["policy"] == kernels.SKINNY_POLICY:
+        # A skinny kernel writes bf16 and `flydsl_gemm` adds the bias after that
+        # rounding, unlike asm and the full-tile kernel, which add it to the fp32
+        # accumulator: where the bias cancels most of the product the result
+        # loses everything below the product's bf16 step (bf16(257) - 256 = 0,
+        # not 1). FlyDSL's own tuner offers no skinny config with a bias either.
+        if bias:
+            return False
         from aiter.ops.flydsl.kernels.gemm_a16w16_skinny_gfx950 import (
             skinny_config_error,
         )

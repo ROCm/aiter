@@ -150,20 +150,43 @@ class TestBpreshuffleAsmMissFallsBackToFlydsl(unittest.TestCase):
     def test_asm_miss_checks_k_against_each_kernel(self):
         # psk needs K % 256 == 0; the 4-stage pft needs K >= 3 * 64 and the
         # 2-stage pft K >= 64, so every K % 64 == 0 still finds a kernel.
+        # (M, K): (unbiased pick, biased pick) -- a bias never takes psk.
+        pft4, pft2 = ("t128x128x64x4", "pft"), ("t128x128x64x2", "pft")
         cases = {
-            (8, 320): ("t128x128x64x4", "pft"),
-            (32, 320): ("t128x128x64x4", "pft"),
-            (8, 512): ("t8x16x64x3", "psk"),
-            (8, 128): ("t128x128x64x2", "pft"),
-            (33, 128): ("t128x128x64x2", "pft"),
-            (256, 64): ("t128x128x64x2", "pft"),
-            (33, 192): ("t128x128x64x4", "pft"),
+            (8, 320): (pft4, pft4),
+            (32, 320): (pft4, pft4),
+            (8, 512): (("t8x16x64x3", "psk"), pft4),
+            (8, 128): (pft2, pft2),
+            (33, 128): (pft2, pft2),
+            (256, 64): (pft2, pft2),
+            (33, 192): (pft4, pft4),
         }
-        for (M, K), (tile, policy) in cases.items():
-            for bias in (False, True):
+        for (M, K), picks in cases.items():
+            for bias, (tile, policy) in zip((False, True), picks):
                 with self.subTest(M=M, K=K, bias=bias):
                     config = self._config(M, has_kernel=0, K=K, bias=bias)
                     self._assert_flydsl(config, tile, policy)
+
+    def test_bias_never_takes_a_skinny_kernel(self):
+        # A skinny kernel rounds to bf16 before `flydsl_gemm` adds the bias, so
+        # a bias cancelling most of the product loses the result: A row
+        # [256, 1, 0, ..] . B row [1, 1, 0, ..] + bias -256 is 1, but
+        # bf16(257) + (-256) = 0. The full-tile kernel adds the bias to the fp32
+        # accumulator, as asm does. Every M a skinny kernel would serve unbiased
+        # (K=1536 and the K=512 of that case) goes to pft with a bias.
+        bf16 = torch.bfloat16
+        self.assertEqual(
+            (torch.tensor(257.0).to(bf16) + torch.tensor(-256.0, dtype=bf16)).item(),
+            0.0,
+        )
+        for K in (512, self.K):
+            for M in (1, 8, 9, 16, 17, 32):
+                with self.subTest(M=M, K=K):
+                    self.assertIn(
+                        "_psk_", self._config(M, has_kernel=0, K=K)["kernelName"]
+                    )
+                    config = self._config(M, has_kernel=0, K=K, bias=True)
+                    self._assert_flydsl(config, "t128x128x64x4", "pft")
 
     def test_asm_miss_without_flydsl_route_raises(self):
         # fp32 output, another arch, or no FlyDSL: nothing can take a
