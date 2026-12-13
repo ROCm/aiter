@@ -4509,6 +4509,26 @@ def test_mha_v4_packed_kv_splits_without_a_slicing_row():
         mha_v4_packed(*args, kv_splits=2)
 
 
+@skipif(get_gfx() != "gfx950", reason="gfx950 MHA v4 validation")
+def test_mha_v4_kv_splits_folds_per_tensor_operands_with_a_causal_row():
+    """Operands that fold key ranges into the batch keep doing so once they gain a causal row:
+    only packed K/V slice a dense call on it."""
+    torch.manual_seed(80)
+    q, k, v = (
+        torch.randn((1, 1024, 2, 128), device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    formats = (AttentionFormat.BF16,) * 3
+    lookup = mha_v4_module._mha_v4_dense_kv_tile
+
+    def with_causal_rows(operands, head_dim, mask=0):
+        return 64 if mask else lookup(operands, head_dim, mask)
+
+    folded = mha_v4(q, k, v, *formats, kv_splits=2)
+    with patched_attr(mha_v4_module, "_mha_v4_dense_kv_tile", with_causal_rows):
+        assert torch.equal(mha_v4(q, k, v, *formats, kv_splits=2), folded)
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
 @parametrize("recipe", ["mxfp4", "mxfp6", "mxfp8"])
 def test_mha_v4_mx_hd256_kv_splits_compile_parity(recipe):

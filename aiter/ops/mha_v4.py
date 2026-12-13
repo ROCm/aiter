@@ -2757,6 +2757,13 @@ def _auto_kv_splits(
     return mha_v4_kv_splits(*shape, ragged=ragged, q_format=q_format)
 
 
+def _kv_splits_fold(recipe: _RawRecipePlan, v_format: AttentionFormat) -> bool:
+    """Whether kv_splits folds key ranges into the batch for these per-tensor operands."""
+    return recipe.kind in _KV_SPLIT_RECIPES and (
+        recipe.kind != _RawRecipeKind.FP8 or _is_fp8_format(v_format)
+    )
+
+
 def _resolve_kv_splits(
     kv_splits: Union[int, str],  # noqa: UP007
     recipe: _RawRecipePlan,
@@ -2769,9 +2776,7 @@ def _resolve_kv_splits(
     key_lengths: bool,
     return_lse: bool,
 ) -> int:
-    capable = recipe.kind in _KV_SPLIT_RECIPES and (
-        recipe.kind != _RawRecipeKind.FP8 or _is_fp8_format(v_format)
-    )
+    capable = _kv_splits_fold(recipe, v_format)
     if kv_splits == "auto":
         # The ranges are merged by their LSE, so auto splits wherever the LSE gate admits these
         # operands rather than naming an arch: lifting that gate for an arch enables both.
@@ -3436,7 +3441,7 @@ def mha_v4(
         )
         slices = _KV_SPLITS_AT_LAUNCH if kv_splits == "auto" else kv_splits
         kv_splits = 1
-    elif kv_splits != 1 and not sparse:
+    elif kv_splits != 1 and not sparse and not _kv_splits_fold(recipe, v_format):
         # Operands with a causal row slice a dense call's keys on it instead of folding ranges
         # into the batch, which their packed K and V do not allow.
         operands = mha_v4_operands(
