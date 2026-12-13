@@ -9,9 +9,13 @@ from aiter.ops.triton.fusions.fused_qk_norm_rope_across_heads import (
     fused_qk_norm_rope_across_heads,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
-# Archs with a fused_qk_norm_rope_across_heads config.
-SUPPORTED_ARCHS = ("gfx1150", "gfx1151", "gfx1201")
+
+def _has_config() -> bool:
+    """Return whether the running architecture ships a config for this op."""
+    cfg_dir = resolve_config_dir("fusions", "FUSED_QK_NORM_ROPE_ACROSS_HEADS")
+    return load_config_json(f"{cfg_dir}/DEFAULT.json", required=False) is not None
 
 
 def torch_apply_rotary_emb(x, cos, sin):
@@ -101,7 +105,7 @@ _CASES = [
 def test_fused_qk_norm_rope_across_heads(
     B, S_q, S_k, heads, head_dim, rope, fused_qkv, dtype
 ):
-    if get_arch() not in SUPPORTED_ARCHS:
+    if not _has_config():
         pytest.skip(f"no fused_qk_norm_rope_across_heads config for {get_arch()}")
     q, k, wq, wk, cos, sin = generate_qk_norm_rope_inputs(
         B, S_q, S_k, heads, head_dim, dtype, rope, fused_qkv
