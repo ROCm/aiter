@@ -293,8 +293,9 @@ def _mxfp4_quant_op(
             amax, MAX_SCALE_E8M0, AMAX_FLOOR=1e-10
         )
 
-    # Compute quantized x
-    qx = x * quant_scale
+    # Compute quantized x. gfx950 flushes exp2(-127), so the raw E8M0 254
+    # endpoint has to be applied as exp2(-126) and 0.5 separately.
+    qx = mxfp4_apply_quant_scale(x, bs_e8m0, quant_scale)
     x_fp4 = _mxfp4_pack_op(
         qx,
         BLOCK_SIZE_N,
