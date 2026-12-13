@@ -258,13 +258,18 @@ def test_route_for_every_max_tokens(mtpr):
 
 
 def test_small_route_max_tokens():
-    """EP8 V4.1-Flash at capacity 1024: the small-input route up to 408 rows, the large-input kernel from 409."""
+    """EP8 V4.1-Flash at capacity 1024: the small-input route up to 408 rows, the large-input kernel from 409 (the
+    EP8 draft layout's entry: tests/test_mega_moe_v41_draft_layout.py)."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         SMALL_M_ROUTE_MAX_TOKENS,
+        V41_FLASH_EP8_DRAFT_LAYOUT,
         V41_FLASH_EP8_LAYOUT,
     )
 
-    assert SMALL_M_ROUTE_MAX_TOKENS == {(V41_FLASH_EP8_LAYOUT, 1024): 408}
+    assert SMALL_M_ROUTE_MAX_TOKENS == {
+        (V41_FLASH_EP8_LAYOUT, 1024): 408,
+        (V41_FLASH_EP8_DRAFT_LAYOUT, 1024): 576,
+    }
     world, epr, model_dim, inter_dim = V41_FLASH_EP8_LAYOUT
     shape = {
         "world_size": world,

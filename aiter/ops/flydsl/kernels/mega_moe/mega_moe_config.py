@@ -68,11 +68,12 @@ V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
 V41_FLASH_DRAFT_TOPK = 3
-# Its EP8 layout, 16 experts a rank: a fused layout of the small-input kernel only (SMALL_M_ONLY_LAYOUTS), up to
-# 1024 rows a rank (SMALL_M_LAYOUT_MAX_MTPR); larger calls keep the staged route.
+# Its EP8 layout, 16 experts a rank: a fused layout of both kernels. The small-input kernel reaches 1024 rows a rank
+# (SMALL_M_LAYOUT_MAX_MTPR) and takes the calls up to SMALL_M_ROUTE_MAX_TOKENS; larger ones take the large-input
+# kernel with the EP8 V4.1-Flash tune (_DRAFT_LARGE_TUNE_LAYOUTS).
 V41_FLASH_EP8_DRAFT_LAYOUT = (8, V41_FLASH_DRAFT_EXPERTS // 8, 5120, 2304)
 # The draft MoE on every expert-parallel width (1, 2, 4 or 8 ranks); the EP1 / EP2 / EP4 ones take the staged
-# route only. Every route of each returns BF16 rows (BF16_RETURN_LAYOUTS).
+# route only. Their staged and small-input routes return BF16 rows (BF16_RETURN_LAYOUTS).
 V41_FLASH_DRAFT_LAYOUTS = frozenset(
     (world, V41_FLASH_DRAFT_EXPERTS // world, 5120, 2304) for world in (1, 2, 4, 8)
 )
@@ -112,12 +113,14 @@ FUSED_LAYOUTS = frozenset(
 FUSED_QUANTS = ("a8w4", "a4w4")
 # (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel
 # (M3.1: its epilogue is SiLU only, its combine wire FP8 only): a call the small-input route cannot take goes staged.
-SMALL_M_ONLY_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT, M31_EP4_LAYOUT})
+SMALL_M_ONLY_LAYOUTS = frozenset({M31_EP4_LAYOUT})
 # (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
-# rank as BF16 rows on every route: the staged route's p2p_quant "auto" resolves to "none" at every MTPR, and the
-# small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is that of
-# the default (non-mega) MoE backend, whose MoRI combine returns BF16: every V4.1-Flash draft layout, whatever its
-# expert-parallel width.
+# rank as BF16 rows on the staged and small-input routes: the staged route's p2p_quant "auto" resolves to "none" at
+# every MTPR, and the small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's
+# precision is that of the default (non-mega) MoE backend, whose MoRI combine returns BF16: every V4.1-Flash draft
+# layout, whatever its expert-parallel width. The large-input kernel sends FP8 combine rows only (its output is BF16
+# all the same): the EP8 draft layout's calls above SMALL_M_ROUTE_MAX_TOKENS take it with FP8 rows (draft tokens,
+# which the target model verifies); an instance built with combine_wire="bf16" does not build it (staged above).
 BF16_RETURN_LAYOUTS = V41_FLASH_DRAFT_LAYOUTS
 K3_MODEL_DIM, K3_INTER_DIM = 3584, 3072
 # EPLB redundant-expert profiles (r32 / r64) share V4-Pro's shape and FP4
@@ -138,14 +141,23 @@ ROUTE_LARGE_M = "large_m"
 # Single-kernel small-input runtimes: power-of-two capacities up to this bound.
 SMALL_M_MAX_MTPR = 512
 DEFAULT_SMALL_M_MTPRS = (256, 512)
-# (layout, instance capacity) whose large-input kernel is faster than the small-input one from fewer than
-# SMALL_M_MAX_MTPR rows a rank: the small-input route's last max_tokens there (measured on gfx950).
-SMALL_M_ROUTE_MAX_TOKENS: dict = {(V41_FLASH_EP8_LAYOUT, 1024): 408}
+# (layout, instance capacity) whose large-input kernel is faster than the small-input one from fewer rows a rank
+# than the layout's small_m_max_mtpr: the small-input route's last max_tokens there (measured on gfx950). Elsewhere
+# the small-input route takes every call its runtimes can. The EP8 DSpark draft MoE at MTPR 1024 (A4W4, uniform
+# routing, us a layer over a 40-layer step, its 1024-token small-input runtime vs the large-input kernel): 516 rows
+# 158 vs 173, 576 171 vs 177, 640 190 vs 181, 704 222 vs 193, 768 211 vs 206, 912 237 vs 225, 1008 237 vs 211. At
+# larger capacities its small-input runtime keeps every call up to 1024 rows (MTPR 16384: 768 rows 211 vs 219, 896
+# 212 vs 248); the large-input kernel takes the larger ones (2048 rows 327 us, staged 525; 4096 480, staged 924).
+SMALL_M_ROUTE_MAX_TOKENS: dict = {
+    (V41_FLASH_EP8_LAYOUT, 1024): 408,
+    (V41_FLASH_EP8_DRAFT_LAYOUT, 1024): 576,
+}
 # Small-input capacities past SMALL_M_MAX_MTPR, per (world_size, experts_per_rank, model_dim, inter_dim). The EP8
-# DSpark draft MoE (16 experts a rank, topk 3) returns BF16 rows, which the large-input kernel cannot send (FP8
-# combine only, SMALL_M_ONLY_LAYOUTS): its 1024-token small-input runtime keeps the 513..1024-row calls (a DEP8
-# decode step of ~86..170 rows x 6 MTP tokens) off the staged route. The SH_SYNC area of the shared_in kernels is
-# sized for SMALL_M_MAX_MTPR; the draft layout has no shared_in.
+# DSpark draft MoE (16 experts a rank, topk 3): its 1024-token small-input runtime takes the 513-row and larger calls
+# (a DEP8 decode step of ~86..170 rows x 6 MTP tokens) up to SMALL_M_ROUTE_MAX_TOKENS, where it is faster than the
+# large-input kernel. Its 1024-token capacity is both a small- and a large-input one: select_fused_config(large_m=)
+# names the route. The SH_SYNC area of the shared_in kernels is sized for SMALL_M_MAX_MTPR; the draft layout has no
+# shared_in.
 SMALL_M_LAYOUT_MAX_MTPR = {V41_FLASH_EP8_DRAFT_LAYOUT: 1024}
 
 
@@ -887,7 +899,7 @@ def small_m_cu_supported(num_cu: int) -> bool:
 def small_m_route_max_tokens(mtpr: int, layout: tuple, a_dtype: str) -> int:
     """Largest max_tokens a routed instance gives the small-input route; more rows launch the large-input kernel."""
     layout = v41_flash_base_layout(*layout) or tuple(layout)
-    return SMALL_M_ROUTE_MAX_TOKENS.get((layout, mtpr), SMALL_M_MAX_MTPR)
+    return SMALL_M_ROUTE_MAX_TOKENS.get((layout, mtpr), small_m_max_mtpr(*layout))
 
 
 def small_m_mtprs_for(
@@ -3057,6 +3069,13 @@ def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
+# Large-input kernel of a V4.1-Flash DSpark draft layout: the tune of the V4.1-Flash layout of the same width and
+# dims, both quants, every capacity (the call has no shared expert, so the tune's in-kernel shared expert plan stays
+# off). Measured on gfx950 for the EP8 draft (A4W4, 8 ranks, MTPR 1024, uniform routing, 1008 rows a rank, a layer
+# alone): 190 us with this tune, 307 us with the untuned _large_m_config, 233 us on the 1024-token small-input runtime.
+_DRAFT_LARGE_TUNE_LAYOUTS = {V41_FLASH_EP8_DRAFT_LAYOUT: V41_FLASH_EP8_LAYOUT}
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -3066,15 +3085,15 @@ def _fused_config(
     model_dim: int,
     inter_dim: int,
     quant: str,
+    large_m: bool,
 ) -> MegaMoEConfig:
     layout = v41_flash_base_layout(
         world_size, experts_per_rank, model_dim, inter_dim
     ) or (world_size, experts_per_rank, model_dim, inter_dim)
     expert_waves = (experts_per_rank + 63) // 64
-    if mtpr in LARGE_M_MTPRS and mtpr > small_m_max_mtpr(
-        world_size, experts_per_rank, model_dim, inter_dim
-    ):
+    if large_m:
         config = _large_m_config(expert_waves)
+        layout = _DRAFT_LARGE_TUNE_LAYOUTS.get(layout, layout)
         if layout == V41_FLASH_EP4_LAYOUT:
             config = _tune_v41_flash_ep4_large(config, bucket)
         elif layout == V41_FLASH_EP2_LAYOUT:
@@ -3133,7 +3152,14 @@ def _fused_config(
         config = _tune_v41_flash_ep8_small_256_of_512(
             config,
             _fused_config(
-                512, mtpr, world_size, experts_per_rank, model_dim, inter_dim, quant
+                512,
+                mtpr,
+                world_size,
+                experts_per_rank,
+                model_dim,
+                inter_dim,
+                quant,
+                False,
             ),
             quant,
         )
@@ -3151,27 +3177,38 @@ def select_fused_config(
     model_dim: int = V4_MODEL_DIM,
     inter_dim: int = V4_INTER_DIM,
     quant: str = "a8w4",
+    large_m: bool | None = None,
 ) -> MegaMoEConfig:
     """Small-input (MTPR <= small_m_max_mtpr(layout)) or large-input (MTPR in LARGE_M_MTPRS)
     config of a fused_layout_supported() layout (default: EP8 DeepSeek-V4-Pro) and
     FUSED_QUANTS quant for ``tokens`` rows on a rank; an idle rank takes the 1-token
     config. The large-input route passes the call's EP-wide max_tokens, at least
     LARGE_M_MIN_TOKENS (or the capacity), so every rank of a launch selects the
-    same config."""
+    same config.
+
+    ``large_m``: the route whose config it is. None: the small-input one up to
+    small_m_max_mtpr(layout), the large-input one above. A capacity that is both (the
+    1024-token one of a SMALL_M_LAYOUT_MAX_MTPR layout) is a small-input one unless
+    ``large_m`` is True; a route the capacity does not have raises ValueError."""
     if quant not in FUSED_QUANTS:
         raise ValueError(f"quant={quant!r} must be one of {FUSED_QUANTS}")
     if mtpr <= 0 or mtpr & (mtpr - 1):
         raise ValueError(f"mtpr={mtpr} must be a positive power of two")
-    if mtpr > small_m_max_mtpr(
-        world_size, experts_per_rank, model_dim, inter_dim
-    ) and not large_m_layout_mtpr(
-        mtpr,
-        world_size=world_size,
-        experts_per_rank=experts_per_rank,
-        model_dim=model_dim,
-        inter_dim=inter_dim,
-    ):
-        raise ValueError(f"no small- or large-input config for mtpr={mtpr}")
+    small_max = small_m_max_mtpr(world_size, experts_per_rank, model_dim, inter_dim)
+    if large_m is None:
+        large_m = mtpr > small_max
+    if (
+        large_m
+        and not large_m_layout_mtpr(
+            mtpr,
+            world_size=world_size,
+            experts_per_rank=experts_per_rank,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+        )
+    ) or (not large_m and mtpr > small_max):
+        route = "large-input" if large_m else "small-input"
+        raise ValueError(f"no {route} config for mtpr={mtpr}")
     if not 0 <= tokens <= mtpr:
         raise ValueError(f"tokens={tokens} must be in [0, {mtpr}]")
     if not 0 < experts_per_rank <= 256:
@@ -3186,4 +3223,5 @@ def select_fused_config(
         model_dim,
         inter_dim,
         quant,
+        large_m,
     )

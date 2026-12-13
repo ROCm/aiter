@@ -6141,6 +6141,7 @@ class LargeMRuntime:
             model_dim=model_dim,
             inter_dim=inter_dim,
             quant=fused_quant(a_dtype),
+            large_m=True,
         ).fused_stage1.dedup_rows
 
     @classmethod
@@ -6204,6 +6205,7 @@ class LargeMRuntime:
             model_dim=model_dim,
             inter_dim=inter_dim,
             quant=fused_quant(a_dtype),
+            large_m=True,
         ).fused_stage2.comb_tok_wait
 
     # fmt: off
@@ -6547,7 +6549,7 @@ class LargeMRuntime:
     def _config_for(self, tokens: int) -> MegaMoEConfig:
         return select_fused_config(
             tokens, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
-            model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype),
+            model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype), large_m=True,
         )
 
     def _select_config(self, tokens: int) -> MegaMoEConfig:

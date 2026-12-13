@@ -28,8 +28,9 @@ route with -1 slots on both bound layers, a hot-expert small-input call whose co
 the staged route once (max_tokens=None), the large-input route, and a CUDA graph over both layers replayed
 against eager. DeepSeek-V4.1-Flash A8W4 and A4W4: the small-input route (uniform and hot-expert) and the
 large-input route; on A8W4 also forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the
-kernels where the plan takes it. The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the BF16 return of every
-route (configs) and its 1024-row small-input runtime on a hot-expert route, no rank sending FP8 rows.
+kernels where the plan takes it. The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the return format of each
+route (configs), its 1024-row small-input runtime on a hot-expert route (no rank sending FP8 rows) and its
+large-input route on a hot-expert route.
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite ci
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --bs-list 1,64,128
@@ -2315,9 +2316,11 @@ def _run_routes(args, rank, world, device):
 
 # --suite ci: rows a rank (8 ranks) of its calls, uneven with an idle rank. Their largest rank picks the
 # small-input route's 256-row runtime (64-token bucket), the large-input route (2048-token bucket) and, on the draft
-# MoE, its 1024-row small-input runtime.
+# MoE's 1024-token instance, its 1024-row small-input runtime (up to 576 rows) and its large-input route (1024-token
+# bucket).
 CI_SMALL_ROWS = (64, 1, 33, 0, 50, 64, 2, 17)
 CI_LARGE_ROWS = (2048, 600, 0, 1024, 2048, 7, 1536, 2048)
+CI_DRAFT_SMALL_ROWS = (576, 520, 3, 300, 0, 1, 560, 513)
 CI_DRAFT_ROWS = (1024, 520, 3, 700, 0, 1, 900, 640)
 CI_HOT_ROWS = (128, 96, 128, 0, 128, 77, 128, 128)
 
@@ -2450,9 +2453,10 @@ def _ci_v41_flash(ctx, args):
 
 
 def _ci_draft(ctx, args):
-    """The draft MoE's configs return BF16 rows on every route (staged p2p_quant "none", no aligned-pair Stage2,
-    no large-input kernel, small-input bf16_rows_always), then a hot-expert call on its 1024-row small-input
-    runtime: against the reference, and no rank sent FP8 rows."""
+    """The draft MoE's staged and small-input configs return BF16 rows (staged p2p_quant "none", no aligned-pair
+    Stage2, small-input bf16_rows_always) and its large-input configs FP8 rows; then a hot-expert call on its
+    1024-row small-input runtime (against the reference, no rank sent FP8 rows) and a hot-expert call on the
+    large-input route, against the reference."""
     moe = ctx.moe
     layout = (moe.world_size, moe.epr, moe.model_dim, moe.inter_dim)
     staged_quant = {e.config.p2p_quant for e in moe._bundle_plan.entries}
@@ -2462,19 +2466,28 @@ def _ci_draft(ctx, args):
         for runtime in moe._small_m_runtimes
         for c in runtime._configs.values()
     }
+    # The large-input call: rows past the small-input route's last max_tokens (576 at MTPR 1024, 1024 above).
+    large_rows = (
+        CI_DRAFT_ROWS
+        if max(CI_DRAFT_ROWS) > moe._bundle_plan.small_m_max_tokens
+        else CI_LARGE_ROWS
+    )
+    large_quant = moe._large_m.launch_config(max(large_rows)).p2p_quant
     _ci_report(
         ctx,
         layout in BF16_RETURN_LAYOUTS
         and staged_quant == {"none"}
         and not aligned
-        and not ctx.large_m
+        and ctx.large_m
+        and large_quant == "fp8_blockwise_1x32"
         and small_rows == {True},
         f"bf16_return layout={layout} staged_p2p_quant={sorted(staged_quant)} aligned_pair={aligned} "
-        f"large_m={ctx.large_m} small_m_bf16_rows_always={sorted(small_rows)}",
+        f"large_m={ctx.large_m} large_m_p2p_quant={large_quant} small_m_bf16_rows_always={sorted(small_rows)}",
     )
-    _ci_call(ctx, args, CI_DRAFT_ROWS, ROUTE_SMALL_M, args.seed + 6, hot=True)
+    _ci_call(ctx, args, CI_DRAFT_SMALL_ROWS, ROUTE_SMALL_M, args.seed + 6, hot=True)
     fp8_peers = _fp8_peers(moe, ctx.device)
     _ci_report(ctx, fp8_peers == 0, f"bf16_return fp8_peers={fp8_peers}")
+    _ci_call(ctx, args, large_rows, ROUTE_LARGE_M, args.seed + 9, hot=True)
 
 
 def _run_ci(args, rank, world, device):
