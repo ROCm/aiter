@@ -399,10 +399,16 @@ _MHA_V4_CAUSAL_LOAD = 1.5
 _MHA_V4_CAUSAL_ROUND_KEYS = 500
 _MHA_V4_CAUSAL_MERGE_KEYS = 375
 _MHA_V4_CAUSAL_MERGE_KEYS_PER_ROW = 0.015
-# The MXFP8 row (FP8 Q) walks a key 1.5 times slower than the MXFP4 row, so its rounds and merge
-# are worth that many fewer of its keys: at 128 to 256 work-groups two slices take 6-14% less
-# time than one for MXFP8 and none for MXFP4.
-_MHA_V4_CAUSAL_FP8_KEY_TIME = 1.5
+# How many times slower than the MXFP4 row each causal row walks a key, so its rounds and merge
+# are worth that many fewer of its keys. MXFP8 (FP8 Q): at 128 to 256 work-groups two slices take
+# 6-14% less time than one for MXFP8 and none for MXFP4. BF16, about its dense walk next to
+# MXFP4's: on MI355X (graph replay, 32 shapes of 8 to 1024 work-groups) the pick is 1.2% above
+# the best measured count on average, 8.9% at most, and never above the unsplit launch.
+_MHA_V4_CAUSAL_KEY_TIME = {
+    AttentionFormat.FP8_E4M3: 1.5,
+    AttentionFormat.FP8_E4M3_FNUZ: 1.5,
+    AttentionFormat.BF16: 4.0,
+}
 # The merge under a block holding every key, which masks nothing: a dense call's slices. Every
 # query tile then walks every key. With these keys the pick is never slower than the dense row
 # on MI355X (graph replay, hd256 MXFP4/6/8, 32 shapes of 8 to 1024 work-groups) and 1.0% above
@@ -2593,8 +2599,8 @@ def mha_v4_kv_splits(
 
     `causal` answers for a causal BSHD launch, whose row slices each work-group's key walk
     itself: a count has nothing to divide and costs no copy, `ragged` is not read, and
-    `q_format` only tells the MXFP8 row (FP8 Q), whose slower keys make the same rounds and
-    merge cheaper next to its walk. A grid that fits the CUs takes as long as its heaviest
+    `q_format` only tells how slowly the row walks a key: the MXFP8 (FP8 Q) and BF16 rows'
+    slower keys make the same rounds and merge cheaper next to their walk. A grid that fits the CUs takes as long as its heaviest
     work-group, the one that walks every key, and n slices cut that walk n times, down to the
     time the CUs need for all the work together. Slices past the CU count wait for a later
     round. The count with the least walk plus rounds plus merge wins, so a grid that already
@@ -2620,7 +2626,7 @@ def mha_v4_kv_splits(
             walk = key_length - min(query_length, key_length) / 2
             merge = _MHA_V4_CAUSAL_MERGE_KEYS
         shared = _MHA_V4_CAUSAL_LOAD * work_groups * walk / cus
-        key_time = _MHA_V4_CAUSAL_FP8_KEY_TIME if q_format in _FP8_FORMATS else 1.0
+        key_time = _MHA_V4_CAUSAL_KEY_TIME.get(q_format, 1.0)
         best, best_cost = 1, max(float(key_length), shared)
         for n in range(2, most + 1):
             cost = (

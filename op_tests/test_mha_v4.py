@@ -4241,35 +4241,44 @@ def test_mha_v4_hd256_causal_compile_parity(recipe):
 def test_mha_v4_causal_kv_splits_auto_follows_the_grid(
     batch, query_length, heads, key_length, splits
 ):
-    """The counts measured best, or within a few percent of it, on a 256-CU GPU."""
+    """The MXFP4 counts measured best, or within a few percent of it, on a 256-CU GPU."""
     with _patched_cu_count(256):
-        picked = mha_v4_kv_splits(batch, query_length, heads, key_length, causal=True)
+        picked = mha_v4_kv_splits(
+            batch,
+            query_length,
+            heads,
+            key_length,
+            q_format=AttentionFormat.MXFP4,
+            causal=True,
+        )
     assert picked == splits, picked
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
 @parametrize(
-    ("batch", "query_length", "heads", "key_length", "mxfp4", "mxfp8"),
+    ("batch", "query_length", "heads", "key_length", "mxfp4", "mxfp8", "bf16"),
     [
-        param(2, 4096, 5, 4096, 1, 2, id="160_work_groups"),
-        param(1, 2048, 16, 2048, 1, 2, id="128_work_groups_of_short_keys"),
-        param(1, 8192, 8, 8192, 1, 2, id="one_wave_of_long_keys"),
-        param(1, 4096, 6, 4096, 2, 3, id="96_work_groups"),
-        param(1, 4096, 16, 4096, 1, 1, id="one_wave"),
-        param(1, 4096, 5, 4096, 3, 3, id="80_work_groups"),
+        param(2, 4096, 5, 4096, 1, 2, 2, id="160_work_groups"),
+        param(1, 2048, 16, 2048, 1, 2, 3, id="128_work_groups_of_short_keys"),
+        param(1, 8192, 8, 8192, 1, 2, 2, id="one_wave_of_long_keys"),
+        param(1, 4096, 6, 4096, 2, 3, 4, id="96_work_groups"),
+        param(1, 4096, 16, 4096, 1, 1, 2, id="one_wave"),
+        param(1, 4096, 5, 4096, 3, 3, 4, id="80_work_groups"),
     ],
 )
-def test_mha_v4_causal_kv_splits_auto_slices_mxfp8_sooner(
-    batch, query_length, heads, key_length, mxfp4, mxfp8
+def test_mha_v4_causal_kv_splits_auto_slices_slower_rows_sooner(
+    batch, query_length, heads, key_length, mxfp4, mxfp8, bf16
 ):
-    """MXFP8 keys are slower, so a merge pays for itself on grids where MXFP4's does not."""
+    """MXFP8 and, more so, BF16 keys are slower, so a merge pays for itself on grids where
+    MXFP4's does not."""
     shape = (batch, query_length, heads, key_length)
+    formats = (AttentionFormat.MXFP4, AttentionFormat.FP8_E4M3, AttentionFormat.BF16)
     with _patched_cu_count(256):
         picked = [
             mha_v4_kv_splits(*shape, q_format=q_format, causal=True)
-            for q_format in (AttentionFormat.MXFP4, AttentionFormat.FP8_E4M3)
+            for q_format in formats
         ]
-    assert picked == [mxfp4, mxfp8], picked
+    assert picked == [mxfp4, mxfp8, bf16], picked
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
