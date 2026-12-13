@@ -218,7 +218,12 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
                             "name": "Aiter Test Gate",
                             "status": "completed",
                             "conclusion": "success",
-                        }
+                        },
+                        {
+                            "name": "Standard Test Results",
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
                     ]
                 },
             }
@@ -268,6 +273,118 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
         self.assertIn("cancelled", description)
         self.assertEqual(target_url, "https://example/run/401")
 
+    def test_gate_success_without_heavy_jobs_does_not_pass_status(self) -> None:
+        api = RequestAPI(
+            {
+                "pulls/9": pull(),
+                "pulls/9/files": [{"filename": "aiter/ops/matmul.py"}],
+                "pulls/9/reviews": [
+                    {
+                        "commit_id": "head0000000",
+                        "state": "APPROVED",
+                        "user": {"login": "bob"},
+                    }
+                ],
+                "actions/runs?head_sha=head0000000&per_page=100": {
+                    "workflow_runs": [
+                        {
+                            "id": 501,
+                            "name": "Aiter Test",
+                            "event": "pull_request",
+                            "status": "completed",
+                            "html_url": "https://example/run/501",
+                            "created_at": "2026-01-01T00:00:01Z",
+                        }
+                    ]
+                },
+                "actions/runs/501/jobs?per_page=100&page=1": {
+                    "jobs": [
+                        {
+                            "name": "Aiter Test Gate",
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                        {
+                            "name": "Standard Tests (1 GPU)",
+                            "status": "completed",
+                            "conclusion": "skipped",
+                        },
+                        {
+                            "name": "Standard Test Results",
+                            "status": "completed",
+                            "conclusion": "skipped",
+                        },
+                    ]
+                },
+            }
+        )
+        state, description, target_url, _ = status.evaluate_status(api, 9)
+        self.assertEqual(state, "pending")
+        self.assertIn("Waiting for Aiter heavy CI run", description)
+        self.assertEqual(target_url, "https://example/pr")
+
+    def test_empty_gate_success_does_not_hide_older_valid_success(self) -> None:
+        api = RequestAPI(
+            {
+                "pulls/10": pull(),
+                "pulls/10/files": [{"filename": "aiter/ops/matmul.py"}],
+                "pulls/10/reviews": [
+                    {
+                        "commit_id": "head0000000",
+                        "state": "APPROVED",
+                        "user": {"login": "bob"},
+                    }
+                ],
+                "actions/runs?head_sha=head0000000&per_page=100": {
+                    "workflow_runs": [
+                        {
+                            "id": 601,
+                            "name": "Aiter Test",
+                            "event": "pull_request",
+                            "status": "completed",
+                            "html_url": "https://example/run/601",
+                            "created_at": "2026-01-01T00:00:02Z",
+                        },
+                        {
+                            "id": 602,
+                            "name": "Aiter Test",
+                            "event": "pull_request_review",
+                            "status": "completed",
+                            "html_url": "https://example/run/602",
+                            "created_at": "2026-01-01T00:00:01Z",
+                        },
+                    ]
+                },
+                "actions/runs/601/jobs?per_page=100&page=1": {
+                    "jobs": [
+                        {
+                            "name": "Aiter Test Gate",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                },
+                "actions/runs/602/jobs?per_page=100&page=1": {
+                    "jobs": [
+                        {
+                            "name": "Aiter Test Gate",
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                        {
+                            "name": "Standard Test Results",
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                    ]
+                },
+            }
+        )
+        state, description, target_url, _ = status.evaluate_status(api, 10)
+        self.assertEqual(state, "success")
+        self.assertIn("passed", description)
+        self.assertEqual(target_url, "https://example/run/602")
+
     def test_gate_result_sets_success_or_failure(self) -> None:
         base = {
             "pulls/5": pull(),
@@ -301,7 +418,12 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
                             "name": "Aiter Test Gate",
                             "status": "completed",
                             "conclusion": "success",
-                        }
+                        },
+                        {
+                            "name": "Standard Test Results",
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
                     ]
                 },
             }
