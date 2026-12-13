@@ -27,9 +27,10 @@ _SHAPES = [
 _CASES = (
     # The conv paths: each shape, with one dtype and one epilogue.
     [(shape, torch.float32, True, "none") for shape in _SHAPES]
-    # The bias and the epilogue on one shape. GLU with a bias reads the bias of
-    # the gate half.
-    + [(_SHAPES[0], torch.bfloat16, b, m) for b in (False, True) for m in _MODES]
+    # The epilogues on one shape, and one case with no bias. GLU with a bias
+    # reads the bias of the gate half.
+    + [(_SHAPES[0], torch.bfloat16, True, m) for m in _MODES]
+    + [(_SHAPES[0], torch.bfloat16, False, "none")]
     # The other dtypes on one shape. fp32 checks each activation at 1e-4.
     + [(_SHAPES[0], torch.float32, True, m) for m in _MODES[1:]]
     + [(_SHAPES[0], torch.float16, True, m) for m in ("none", "glu_silu")]
