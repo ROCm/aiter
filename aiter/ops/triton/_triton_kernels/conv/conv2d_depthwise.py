@@ -14,6 +14,7 @@ _conv2d_depthwise_repr = make_kernel_repr(
         "BLOCK_H",
         "BLOCK_W",
         "HAS_BIAS",
+        "activation",
         "USE_ACTIVATION",
         "USE_GLU",
         "num_warps",
