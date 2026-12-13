@@ -40,13 +40,12 @@ Usage:
 Exits non-zero on any mismatch.
 """
 
-import argparse  # noqa: I001 (aiter is first party in the repository)
+import argparse
 import functools
 import sys
 
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.mxscale_preshuffle_kernels import (
     gemm_a8w8_mxfp8_rope_quant_gfx950,
     run_gemm_a8w8_mxfp8_gfx950,
@@ -584,8 +583,11 @@ def bench(dev, ms):
 
 
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
-        print(f"flydsl mxfp8 rope+quant epilogue unsupported on {get_gfx()}; skipping")
+    from aiter.jit.utils.chip_info import get_gfx
+
+    gfx = get_gfx()
+    if gfx not in SUPPORTED_GFX:
+        print(f"flydsl mxfp8 rope+quant epilogue unsupported on {gfx}; skipping")
         return
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
