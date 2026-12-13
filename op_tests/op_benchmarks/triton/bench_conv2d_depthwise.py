@@ -2,8 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """
-Benchmark for conv2d_depthwise against eager F.conv2d(groups=C), plain and with
-the SANA GLUMBConv GLU.
+Benchmark for conv2d_depthwise, plain and with the SANA GLUMBConv GLU.
 """
 
 import functools
@@ -28,7 +27,6 @@ from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
 )
 from op_tests.triton_tests.conv.test_conv2d_depthwise import (
     generate_conv2d_depthwise_inputs,
-    torch_conv2d_depthwise_eager,
 )
 
 arg_to_torch_dtype = {
@@ -37,7 +35,6 @@ arg_to_torch_dtype = {
     "fp32": torch.float32,
 }
 
-_PROVIDERS = ("triton", "eager")
 # (N, C, H, W, k, glu): SANA 1600M / 600M GLUMBConv conv_depth at 1024 px (plain
 # and GLU), Stable Cascade stage C and stage B ResBlock depthwise convs.
 _SHAPES = [
@@ -59,7 +56,7 @@ def get_benchmark_shapes(args):
     return _SHAPES
 
 
-def bench_fn_impl(N, C, H, W, k, glu, provider, metric, args, bencher):
+def bench_fn_impl(N, C, H, W, k, glu, metric, args, bencher):
     dtype = arg_to_torch_dtype[args.dtype]
     _p_gen = functools.partial(
         generate_conv2d_depthwise_inputs, N, C, H, W, k, k, dtype, True
@@ -71,15 +68,8 @@ def bench_fn_impl(N, C, H, W, k, glu, provider, metric, args, bencher):
     # x is read once; the output (C or C / 2 channels) is written once.
     mem = x.numel() * x.element_size() * (1.5 if glu else 2)
 
-    if provider == "triton":
-
-        def _run(x, weight, bias):
-            conv2d_depthwise(x, weight, bias, 1, pad, 1, None, gate)
-
-    else:
-
-        def _run(x, weight, bias):
-            torch_conv2d_depthwise_eager(x, weight, bias, 1, pad, 1, None, gate)
+    def _run(x, weight, bias):
+        conv2d_depthwise(x, weight, bias, 1, pad, 1, None, gate)
 
     ms = bencher.bench(_run)
     if metric == "time":
@@ -90,9 +80,8 @@ def bench_fn_impl(N, C, H, W, k, glu, provider, metric, args, bencher):
 
 
 def run_benchmark(args):
-    providers = _PROVIDERS if args.provider == "all" else (args.provider,)
     metrics = ("time", "bandwidth") if args.metric == "all" else (args.metric,)
-    line_vals = [f"{p}_{m}" for m in metrics for p in providers]
+    line_vals = [f"triton_{m}" for m in metrics]
 
     benchmark = triton.testing.Benchmark(
         x_names=["N", "C", "H", "W", "k", "glu"],
@@ -100,9 +89,7 @@ def run_benchmark(args):
         line_arg="provider",
         line_vals=line_vals,
         line_names=line_vals,
-        styles=[("red", "-"), ("blue", "-"), ("green", "-"), ("yellow", "-")][
-            : len(line_vals)
-        ],
+        styles=[("red", "-"), ("blue", "-")][: len(line_vals)],
         ylabel="",
         plot_name=get_caller_name_no_ext() + f"_{args.dtype}",
         args={},
@@ -113,8 +100,8 @@ def run_benchmark(args):
 
     @triton.testing.perf_report([benchmark])
     def bench_fn(N, C, H, W, k, glu, provider):
-        name, metric = provider.rsplit("_", 1)
-        return bench_fn_impl(N, C, H, W, k, glu, name, metric, args, bencher)
+        metric = provider.rsplit("_", 1)[1]
+        return bench_fn_impl(N, C, H, W, k, glu, metric, args, bencher)
 
     bench_fn.run(save_path="." if args.o else None, print_data=True)
 
@@ -130,13 +117,6 @@ def parse_args():
         help="One shape (stride 1, same padding); default: SANA and Stable Cascade shapes",
     )
     parser.add_argument("--glu", action="store_true", help="SANA GLU epilogue")
-    parser.add_argument(
-        "--provider",
-        type=str,
-        default="all",
-        choices=[*_PROVIDERS, "all"],
-        help="Triton kernel, eager F.conv2d, or both",
-    )
     parser.add_argument(
         "--dtype", type=str, default="bf16", choices=list(arg_to_torch_dtype)
     )

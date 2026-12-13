@@ -14,15 +14,6 @@ SUPPORTED_ARCHS = ("gfx1150", "gfx1151", "gfx1201")
 _ACT = {"silu": F.silu, "gelu": F.gelu}
 
 
-def torch_conv2d_depthwise_eager(
-    x, weight, bias, stride, padding, dilation, activation=None, glu_activation=None
-):
-    """Eager depthwise conv in the input dtype, then the activation or the SANA
-    GLUMBConv GLU. The benchmark baseline."""
-    y = F.conv2d(x, weight, bias, stride, padding, dilation, groups=x.shape[1])
-    return _apply_epilogue(y, activation, glu_activation)
-
-
 def torch_conv2d_depthwise_ref(
     x, weight, bias, stride, padding, dilation, activation=None, glu_activation=None
 ):
