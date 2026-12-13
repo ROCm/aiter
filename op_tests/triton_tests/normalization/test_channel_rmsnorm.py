@@ -7,11 +7,15 @@ import torch.nn.functional as F
 
 from aiter.ops.triton.normalization.channel_rmsnorm import channel_rmsnorm
 from aiter.ops.triton.utils._triton.arch_info import get_arch
-
-# Archs with a channel_rmsnorm config.
-SUPPORTED_ARCHS = ("gfx1150", "gfx1151", "gfx1201")
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 _ACT = {None: lambda t: t, "silu": F.silu, "gelu": F.gelu}
+
+
+def _has_config() -> bool:
+    """Return whether the running architecture ships a channel_rmsnorm config."""
+    cfg_dir = resolve_config_dir("normalization", "channel_rmsnorm")
+    return load_config_json(f"{cfg_dir}/DEFAULT.json", required=False) is not None
 
 
 def torch_channel_rmsnorm_ref(x, gamma, bias=None, activation=None, eps=1e-12):
@@ -54,7 +58,7 @@ def generate_channel_rmsnorm_inputs(shape, dtype, has_bias, device="cuda"):
 @pytest.mark.parametrize("has_bias", [False, True])
 @pytest.mark.parametrize("activation", [None, "silu"])
 def test_channel_rmsnorm(shape, dtype, has_bias, activation):
-    if get_arch() not in SUPPORTED_ARCHS:
+    if not _has_config():
         pytest.skip(f"no channel_rmsnorm config for {get_arch()}")
     x, gamma, bias = generate_channel_rmsnorm_inputs(shape, dtype, has_bias)
     ref = torch_channel_rmsnorm_ref(x, gamma, bias, activation)
@@ -71,7 +75,7 @@ def test_channel_rmsnorm(shape, dtype, has_bias, activation):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_channel_rmsnorm_zero_rows(dtype):
     """A zero channel vector gives zero, not NaN: the norm is bounded by eps."""
-    if get_arch() not in SUPPORTED_ARCHS:
+    if not _has_config():
         pytest.skip(f"no channel_rmsnorm config for {get_arch()}")
     x, gamma, _ = generate_channel_rmsnorm_inputs((1, 96, 1, 8, 8), dtype, False)
     x[:, :, :, 0, :] = 0
