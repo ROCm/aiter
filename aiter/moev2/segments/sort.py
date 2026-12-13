@@ -7,7 +7,14 @@ imports it with its helpers: the backend comes from the same environment variabl
 (Opus by default, CK with AITER_USE_CK_MOE_SORTING=1, FlyDSL with
 AITER_USE_FLYDSL_MOE_SORTING=1), and it also runs the local topk ids, the auxiliary
 outputs (the adaptive sort) and FLAT's unsorted input. Segment `sort` runs the plain
-sort through it; `hooks.set_sort_impl` replaces it there.
+sort through it, segment `sort.aux` the auxiliary sort of the MXFP4 kernels and segment
+`sort.flat` the pass-through of the 1-stage FLAT kernels; `hooks.set_sort_impl` replaces
+it there. `_fused_decode_sort_quant` is the decode sort fused with the MXFP4 activation
+quant (segment `sort.quant_a1`). Its legacy gate `_is_fused_decode_sort_quant_enabled`
+stays in aiter/fused_moe.py, where tests patch its globals; v2 checks a copy here, in
+two parts: what the call's tensors decide (`fused_decode_inputs`, which
+`hooks.disable_fused_decode_sort_quant` turns off) and what the problem and its plan
+decide (`fused_decode_config`).
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 `moe_sorting` and the helpers aiter.fused_moe imports from here are shared with the
@@ -19,18 +26,23 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 
 import functools
 import os
+from typing import NamedTuple
 
 import torch
 
 import aiter
-from aiter import dtypes, logger
+from aiter import QuantType, dtypes, logger, mxfp4_moe_sort_fwd
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.mxfp4_kname import parse_g2_kname_any
 from aiter.ops.moe_mxfp4_aux import _mxfp4_moe_sort_internal_is_supported
+from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 from aiter.presorted_moe import aux_sort_capacity
 
 from .. import hooks
-from ..dispatch.buf import Buf
+from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..execute.metadata import AsmMoeMode
+from ..problem import scale_spec
 from .base import Cap, Segment
 from .defaults import BLOCK_SIZE_M
 
@@ -39,6 +51,8 @@ _USE_FLYDSL_MOE_SORTING = os.environ.get("AITER_USE_FLYDSL_MOE_SORTING", "0") ==
 # Adaptive sort has no shape fallback, so output_aux is limited to generated shapes.
 _MOE_SORT_BACKEND = os.environ.get("AITER_MOE_SORT_BACKEND", "auto").lower()
 
+# The `output_aux` that asks for the Opus auxiliary sort (`_aux_uses_opus` may still
+# pick the fused one at block size 16).
 AUX_SORT_OPUS = "opus"
 
 
@@ -69,20 +83,168 @@ def _aux_uses_opus(output_aux, block_size, routed_rows=None, num_experts=None):
     return 3 * routed_rows >= 4 * num_experts  # crossover ~1.3 rows per expert
 
 
+# (num_experts, topk) pairs the HIP kernel is instantiated for; must stay in
+# sync with AITER_MXFP4_SORT_QUANT_ROUTES in moe_sorting_opus_kernels.cu.
+_FUSED_DECODE_SORT_QUANT_ROUTES = {(512, 10), (513, 11)}
+_FUSED_DECODE_SORT_QUANT_MAX_M = 128
+
+
+def fused_decode_inputs(hidden_states, topk_ids, topk_weights) -> bool:
+    """The legacy gate of the direct-scale HIP route-sort/quant kernel, the part that
+    reads the call's tensors (`CallFacts.decode_inputs`): bf16 activations of 1 to
+    `_FUSED_DECODE_SORT_QUANT_MAX_M` rows of 4096 values on a gfx950 runtime, int32
+    topk ids and fp32 weights, contiguous, one row per token, and the kernel not turned
+    off (`hooks.disable_fused_decode_sort_quant`). The activations are contiguous by the
+    time legacy checks it: it copies them first wherever the gate can pass."""
+    tokens = hidden_states.shape[0] if hidden_states.ndim == 2 else 0
+    if (
+        not (
+            1 <= tokens <= _FUSED_DECODE_SORT_QUANT_MAX_M
+            and hidden_states.shape[1] == 4096
+            and hidden_states.dtype == dtypes.bf16
+            and topk_ids.dtype == dtypes.i32
+            and topk_ids.ndim == 2
+            and topk_ids.shape[0] == tokens
+            and topk_ids.is_contiguous()
+            and topk_weights.dtype == dtypes.fp32
+            and topk_weights.is_contiguous()
+        )
+        or hooks.fused_decode_sort_quant_disabled()
+    ):
+        return False
+    try:
+        return get_gfx_runtime() == "gfx950"
+    except (KeyError, OSError, RuntimeError):
+        return False
+
+
+def fused_decode_config(
+    *,
+    global_experts: int,
+    topk: int,
+    block_m: int,
+    quant_type: QuantType,
+    q_dtype_a: torch.dtype,
+    q_dtype_w: torch.dtype,
+    activation: str,
+    is_g1u1: bool,
+    is_ep: bool,
+    need_local_topk_ids: bool,
+    run_1stage: bool,
+    stage1_is_flydsl: bool,
+    hidden_pad: int,
+    ksplit: int,
+) -> bool:
+    """The rest of that gate: the problem and its plan."""
+    return (
+        (global_experts, topk) in _FUSED_DECODE_SORT_QUANT_ROUTES
+        and block_m == 32
+        and quant_type == QuantType.per_1x32
+        and q_dtype_a == dtypes.fp4x2
+        and q_dtype_w == dtypes.fp4x2
+        and activation == "silu"
+        and is_g1u1
+        and not is_ep
+        and not need_local_topk_ids
+        and not run_1stage
+        and stage1_is_flydsl
+        and hidden_pad == 0
+        # ksplit > 1 makes fused_moe_2stages hand stage 1 unquantized BF16
+        # activations (the kernel quantizes inline), so prequantizing here
+        # would feed the wrong dtype.
+        and ksplit <= 1
+    )
+
+
+def _fused_decode_sort_quant(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    model_dim: int,
+    global_experts: int,
+    block_m: int,
+    moebuf_dtype: torch.dtype,
+    accumulate: bool,
+    compact_scale: bool = False,
+    num_local_tokens: torch.Tensor | None = None,
+):
+    """Return standard sorted metadata plus the pre-quantized stage-1 input."""
+    device = hidden_states.device
+    tokens = hidden_states.shape[0]
+    route_count = topk_ids.numel()
+    active_experts = min(global_experts, route_count)
+    max_sorted = (
+        (route_count + active_experts * (block_m - 1) + block_m - 1)
+        // block_m
+        * block_m
+    )
+    max_blocks = (max_sorted + block_m - 1) // block_m
+    sorted_ids = torch.empty(max_sorted, dtype=dtypes.i32, device=device)
+    sorted_weights = torch.empty(max_sorted, dtype=dtypes.fp32, device=device)
+    sorted_expert_ids = torch.empty(max_blocks, dtype=dtypes.i32, device=device)
+    num_valid_ids = torch.empty(2, dtype=dtypes.i32, device=device)
+    moe_buf = (
+        torch.empty((tokens, model_dim), dtype=moebuf_dtype, device=device)
+        if accumulate
+        else torch.empty((0, 0), dtype=moebuf_dtype, device=device)
+    )
+    activation_quant = torch.empty(
+        (tokens, model_dim // 2), dtype=dtypes.fp4x2, device=device
+    )
+    activation_scale_token = torch.empty(
+        (tokens, model_dim // 32), dtype=dtypes.fp8_e8m0, device=device
+    )
+    aiter.mxfp4_moe_sort_quant_fwd(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        moe_buf,
+        activation_quant,
+        activation_scale_token,
+        global_experts,
+        num_local_tokens,
+    )
+    activation_scale = activation_scale_token
+    if not compact_scale:
+        activation_scale = mxfp4_moe_sort_fwd(
+            activation_scale_token,
+            sorted_ids=sorted_ids,
+            num_valid_ids=num_valid_ids,
+            token_num=tokens,
+            cols=model_dim,
+        )
+    return (
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        moe_buf,
+        activation_quant,
+        activation_scale,
+    )
+
+
 def _moe_prepare_unsorted_input(
     topk_ids, topk_weights, model_dim, moebuf_dtype, num_local_tokens=None
 ):
     device = topk_ids.device
     M = topk_ids.shape[0]
-    # FLAT kernels zero their own output rows on-device and need an
-    # extra M*8-byte per-token coordination region appended to moe_buf.
-    # We over-allocate as a flat byte buffer and expose only the row part.
+    # FLAT/EMSORT kernels zero their own output rows on-device and publish a
+    # dispatch stamp just past the rows. The EMSORT stack zeroes O from 8 leader
+    # TGs (idy 504..511) and each leader writes its own 8-byte stamp slot, so the
+    # region is 8 slots x 8 bytes = 64 bytes. We over-allocate as a flat byte
+    # buffer and expose only the row part.
     #
-    # The trailing region does not need initialisation; the kernel
-    # tolerates arbitrary contents on the first reference per dispatch.
+    # The trailing region does not need initialisation: every slot is rewritten
+    # by a leader each dispatch before a waiter accepts it.
     elem_size = torch.empty(0, dtype=moebuf_dtype).element_size()
     row_bytes = M * model_dim * elem_size
-    flag_bytes = 8
+    flag_bytes = 64
     flat_buf = torch.empty(row_bytes + flag_bytes, dtype=torch.uint8, device=device)
     moe_buf = flat_buf[:row_bytes].view(moebuf_dtype).view(M, model_dim)
     topk_ids_i32 = (
@@ -199,6 +361,42 @@ def _adaptive_moe_sort(
     if emit_aux:
         return (*std, m_indices, reverse_sorted)
     return std
+
+
+def unsorted_routes_inputs(topk_ids, topk_weights, global_experts) -> bool:
+    """`CallFacts.unsorted_routes`: legacy's conditions on the call's routing tensors
+    for an MXMOE stage 1 that routes the call itself: int32 ids and fp32 weights,
+    contiguous, and no more routes than experts (both GEMM grids are sized for a block
+    per expert)."""
+    return (
+        topk_ids.numel() <= global_experts
+        and topk_ids.dtype == dtypes.i32
+        and topk_weights.dtype == dtypes.fp32
+        and topk_ids.is_contiguous()
+        and topk_weights.is_contiguous()
+    )
+
+
+def unsorted_routes(topk_ids, model_dim, dtype, output=None):
+    """The sort outputs, unfilled, for GEMM1 to write in place of the BM16 sort:
+    sorted block b is route b alone, so sorted_expert_ids is topk_ids itself.
+    Returns (sorted_token_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
+    moe_buf); GEMM1 also zeroes moe_buf, which a usable ``output`` stands in for.
+    """
+    device = topk_ids.device
+    M = topk_ids.shape[0]
+    rows = topk_ids.numel() * 16
+    if _adaptive_output_usable(output, M, model_dim, dtype, device):
+        moe_buf = output
+    else:
+        moe_buf = torch.empty((M, model_dim), dtype=dtype, device=device)
+    return (
+        torch.empty(rows, dtype=dtypes.i32, device=device),
+        torch.empty(rows, dtype=dtypes.fp32, device=device),
+        topk_ids.view(-1),
+        torch.empty(2, dtype=dtypes.i32, device=device),
+        moe_buf,
+    )
 
 
 @functools.cache
@@ -425,6 +623,51 @@ def _flydsl_moe_sorting(
     return ret
 
 
+def _flydsl_moe_sorting_onewg(topk_ids, topk_weights, num_experts, block_size):
+    """One-workgroup FlyDSL sort (E == 128, M <= 512, no output clearing); None when the shape is not covered.
+
+    The order of the (token, slot) pairs inside one expert is unspecified; see ``moe_sorting(unordered=True)``.
+    """
+    from aiter.ops.flydsl.kernels.moe_sorting_onewg import (
+        moe_sorting_onewg,
+        onewg_supported,
+    )
+
+    M, topk = topk_ids.shape
+    if not (
+        topk_ids.dtype == dtypes.i32
+        and topk_weights.dtype == dtypes.fp32
+        and topk_ids.is_cuda
+        and topk_weights.device == topk_ids.device
+        and topk_ids.is_contiguous()
+        and topk_weights.is_contiguous()
+        and onewg_supported(M, num_experts, topk, block_size)
+    ):
+        return None
+    device = topk_ids.device
+    # same capacity contract as _moe_sorting_impl / _flydsl_moe_sorting
+    max_num_tokens_padded = int(M * topk + num_experts * block_size - topk)
+    max_num_m_blocks = int((max_num_tokens_padded + block_size - 1) // block_size)
+    max_num_tokens_padded = max_num_m_blocks * block_size
+    sorted_ids = torch.empty(max_num_tokens_padded, dtype=dtypes.i32, device=device)
+    sorted_weights = torch.empty(
+        max_num_tokens_padded, dtype=dtypes.fp32, device=device
+    )
+    sorted_expert_ids = torch.empty(max_num_m_blocks, dtype=dtypes.i32, device=device)
+    num_valid_ids = torch.empty(2, dtype=dtypes.i32, device=device)
+    moe_sorting_onewg(
+        topk_ids,
+        topk_weights,
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        num_experts,
+        block_size,
+    )
+    return sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids
+
+
 def moe_sorting(
     topk_ids,
     topk_weights,
@@ -440,8 +683,36 @@ def moe_sorting(
     flat: AsmMoeMode | int = AsmMoeMode.SORTED,
     output_aux=False,
     output=None,
+    unordered=False,
 ):
+    """Sort ``topk_ids`` into the padded per-expert layout the MoE GEMMs consume.
+
+    ``unordered=True`` (with ``accumulate=False``, no EP mask, E == 128, M <= 512, gfx950) lets the sort use the
+    one-workgroup kernel; the order of the pairs inside an expert is then unspecified and may vary from run to
+    run (callers must give every (token, slot) pair its own output row), and every id must be in ``[0, E)``.
+    """
     asm_mode = AsmMoeMode(flat)
+    if (
+        unordered
+        and not accumulate
+        and dispatch_policy == 0
+        and not _USE_CK_MOE_SORTING
+        and expert_mask is None
+        and num_local_tokens is None
+        and not return_local_topk_ids
+        and not output_aux
+        and asm_mode.requires_host_sort
+    ):
+        # The caller does not depend on the row order inside an expert (every (token, slot) pair owns its own
+        # output row): E == 128 up to 512 tokens sorts in one workgroup, 2-3x faster than the multi-phase sorts.
+        sorted_out = _flydsl_moe_sorting_onewg(
+            topk_ids, topk_weights, num_experts, block_size
+        )
+        if sorted_out is not None:
+            return (
+                *sorted_out,
+                torch.empty((0, 0), dtype=moebuf_dtype, device=topk_ids.device),
+            )
     if (
         not _USE_CK_MOE_SORTING
         and _USE_FLYDSL_MOE_SORTING
@@ -506,8 +777,61 @@ def _empty_bf16(device):
     return torch.empty((0,), dtype=dtypes.bf16, device=device)
 
 
+class Sorted(NamedTuple):
+    """`run.values["sorted"]`: the sort's routing. `topk_ids`: the ids the stages read
+    (the rank-local ones where the sort wrote them); `moe_buf`: the sort's output buffer
+    (empty where no stage accumulates into it); `m_indices`, `reverse_sorted`: the
+    auxiliary outputs of `sort.aux`; `out`: the buffer the plan writes its output into
+    (`_sorted` sets it)."""
+
+    ids: torch.Tensor
+    weights: torch.Tensor
+    expert_ids: torch.Tensor
+    num_valid: torch.Tensor
+    topk_ids: torch.Tensor | None = None
+    moe_buf: torch.Tensor | None = None
+    m_indices: torch.Tensor | None = None
+    reverse_sorted: torch.Tensor | None = None
+    out: torch.Tensor | None = None
+
+
+def call_params(run) -> tuple[bool, bool]:
+    """`route_reduce` and `local_topk_ids` of `run`'s plan, which `resolver.for_call`
+    sets on every `per_1x32` 2-stage plan; other plans use neither."""
+    if run.c.quant_type != QuantType.per_1x32 or run.metadata.run_1stage:
+        return False, False
+    return run.plan.params["route_reduce"], run.plan.params["local_topk_ids"]
+
+
+def _sorted(run, routing):
+    """After the sort: legacy's statements up to its first stage; hands on `routing`
+    with `out`. A 2-stage plan writes its output into the sort's buffer, or into the
+    caller's output or a new one where the sort hands back none. A zero-token 2-stage
+    call is done here, before the tuned lookup (`after_sort`) and any launch, as
+    `fused_moe_2stages` returns; it hands on `out` itself."""
+    c = run.c
+    _opus_a8w4.check_route_bucket_metadata(run.metadata, routing.expert_ids, logger)
+    two_stage = not run.metadata.run_1stage
+    run.done = two_stage and run.token_num == 0
+    if run.after_sort is not None and not run.done:
+        run.after_sort()
+    out = routing.moe_buf
+    if two_stage and out.numel() == 0:
+        out = (
+            c["output"]
+            if c["output"] is not None
+            else torch.empty(
+                (run.token_num, c.model_dim), dtype=run.dtype, device=run.device
+            )
+        )
+    run.values["sorted"] = routing._replace(out=out)
+    if run.done:
+        run.values["out"] = out
+
+
 class Sort(Segment):
     name = "sort"
+    flat = False  # the FLAT pass-through (`SortFlat`)
     covers = (Op.SORT, Op.SORT)
     structure_params = frozenset({"block_m"})
     capabilities = (
@@ -519,10 +843,18 @@ class Sort(Segment):
                     "doweight_stage1",
                     "act_scales",
                     "a1_scale",
+                    "bias1",
+                    "bias2",
                 }
-            )
+            ),
+            pads=True,
+            extras=frozenset({"disable_inline_sort", "exclude_mxmoe", "tuned_table"}),
+            shared=True,
         ),
     )
+
+    def reads(self, p):
+        return ()
 
     def produces(self, p, params):
         return Buf("sorted", None, block_m=params.get("block_m"))
@@ -539,6 +871,176 @@ class Sort(Segment):
         num_local_tokens,
         dispatch_policy,
         output,
+        accumulate=True,
+        return_local_topk_ids=False,
+    ):
+        kwargs = {"return_local_topk_ids": True} if return_local_topk_ids else {}
+        return hooks.sort_impl(moe_sorting)(
+            topk_ids,
+            topk_weights,
+            num_experts,
+            model_dim,
+            moebuf_dtype,
+            block_size,
+            expert_mask,
+            num_local_tokens,
+            dispatch_policy,
+            accumulate=accumulate,
+            output=output,
+            **kwargs,
+        )
+
+    def execute(self, run, params):
+        c = run.c
+        route_reduce, local_topk_ids = call_params(run)
+        sorting_ret = self.run(
+            c["topk_ids"],
+            c["topk_weight"],
+            c.global_E,
+            c.model_dim,
+            c.dtype,
+            run.block_size_M,
+            c["expert_mask"],
+            c["num_local_tokens"],
+            c["moe_sorting_dispatch_policy"],
+            c["output"],
+            accumulate=not route_reduce,
+            return_local_topk_ids=local_topk_ids,
+        )
+        sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf = (
+            sorting_ret[:5]
+        )
+        _sorted(
+            run,
+            Sorted(
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                sorting_ret[5] if local_topk_ids else c["topk_ids"],
+                moe_buf,
+            ),
+        )
+
+
+class SortAux(Sort):
+    """The sort with the MXFP4 auxiliary outputs (`m_indices`, `reverse_sorted`)."""
+
+    name = "sort.aux"
+
+    def produces(self, p, params):
+        return Buf("sorted", None, "aux_sorted", block_m=params.get("block_m"))
+
+    def run(
+        self,
+        topk_ids,
+        topk_weights,
+        num_experts,
+        model_dim,
+        moebuf_dtype,
+        block_size,
+        expert_mask,
+        num_local_tokens,
+        output_aux,
+        accumulate,
+        output,
+        return_local_topk_ids=False,
+    ):
+        kwargs = {"return_local_topk_ids": True} if return_local_topk_ids else {}
+        return hooks.sort_impl(moe_sorting)(
+            topk_ids,
+            topk_weights,
+            num_experts,
+            model_dim,
+            moebuf_dtype,
+            block_size,
+            expert_mask,
+            num_local_tokens,
+            accumulate=accumulate,
+            output_aux=output_aux,
+            output=output,
+            **kwargs,
+        )
+
+    def execute(self, run, params):
+        c = run.c
+        metadata = run.metadata
+        stage2_kwargs = metadata.stage2.keywords
+        kernel_name2 = stage2_kwargs.get("kernelName2") or stage2_kwargs.get(
+            "kernelName", ""
+        )
+        g2 = parse_g2_kname_any(kernel_name2)
+        if c["expert_mask"] is not None and not g2["v2"]:
+            raise NotImplementedError(
+                f"MXMOE GEMM2 {kernel_name2!r} does not support expert-parallel; "
+                "use a flydsl_moe2_layout_ GEMM2."
+            )
+        route_reduce, local_topk_ids = call_params(run)
+        sorting_ret = self.run(
+            c["topk_ids"],
+            c["topk_weight"],
+            c.global_E,
+            c.model_dim,
+            c.dtype,
+            run.block_size_M,
+            c["expert_mask"],
+            c["num_local_tokens"],
+            output_aux=metadata.output_aux,
+            accumulate=g2["atomic"] and not route_reduce,
+            output=c["output"],
+            return_local_topk_ids=local_topk_ids,
+        )
+        (
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            moe_buf,
+            m_indices,
+            reverse_sorted,
+        ) = sorting_ret[:7]
+        _sorted(
+            run,
+            Sorted(
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                sorting_ret[7] if local_topk_ids else c["topk_ids"],
+                moe_buf,
+                m_indices,
+                reverse_sorted,
+            ),
+        )
+
+
+class SortFlat(Sort):
+    """The FLAT pass-through: the 1-stage FLAT kernels route in the kernel, so the topk
+    ids and weights go in the sorted slots and `moe_buf` has 8 spare bytes. Like the
+    legacy FLAT sort, it drops `expert_mask` (todo 5.25); a CUDA `num_local_tokens`
+    goes in the `num_valid_ids` slot.
+    """
+
+    name = "sort.flat"
+    reach = "tuned"
+    flat = True
+
+    def produces(self, p, params):
+        return Buf("sorted", None, "unsorted", block_m=params.get("block_m"))
+
+    def run(
+        self,
+        topk_ids,
+        topk_weights,
+        num_experts,
+        model_dim,
+        moebuf_dtype,
+        block_size,
+        expert_mask,
+        num_local_tokens,
+        dispatch_policy,
+        output,
+        flat=AsmMoeMode.NO_SORT,
     ):
         return hooks.sort_impl(moe_sorting)(
             topk_ids,
@@ -550,6 +1052,120 @@ class Sort(Segment):
             expert_mask,
             num_local_tokens,
             dispatch_policy,
-            accumulate=True,
+            flat=flat,
             output=output,
         )
+
+    def execute(self, run, params):
+        c = run.c
+        asm_mode = AsmMoeMode(run.metadata.flat)
+        requires_host_sort = asm_mode.requires_host_sort
+        flat = {} if requires_host_sort else {"flat": asm_mode}
+        sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf = (
+            self.run(
+                c["topk_ids"],
+                c["topk_weight"],
+                c.global_E,
+                c.model_dim,
+                c.dtype,
+                run.block_size_M,
+                c["expert_mask"],
+                c["num_local_tokens"],
+                c["moe_sorting_dispatch_policy"],
+                c["output"] if requires_host_sort else None,
+                **flat,
+            )
+        )
+        _sorted(
+            run,
+            Sorted(
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                c["topk_ids"],
+                moe_buf,
+            ),
+        )
+
+
+class SortQuantA1(Sort):
+    """The decode sort fused with the MXFP4 quantization of the activations
+    (`_fused_decode_sort_quant`): one launch for the sort and `quant.a1`. No path lists
+    it and the resolver never picks it: `resolver.for_call` puts it in place of both
+    where legacy's gate passes for the call (`fused_decode_inputs` and
+    `fused_decode_config`). GEMM1 reads its sorted routing, a side output."""
+
+    name = "sort.quant_a1"
+    covers = (Op.SORT, Op.QUANT_A1)
+
+    def reads(self, p):
+        return (CALL_INPUT,)
+
+    def produces(self, p, params):
+        return Buf("tokens", scale_spec(QuantType.per_1x32, dtypes.fp4x2))
+
+    def side_outputs(self, p, params):
+        return (super().produces(p, params),)
+
+    def run(
+        self,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        model_dim,
+        global_experts,
+        block_m,
+        moebuf_dtype,
+        accumulate,
+        num_local_tokens,
+    ):
+        return _fused_decode_sort_quant(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            model_dim=model_dim,
+            global_experts=global_experts,
+            block_m=block_m,
+            moebuf_dtype=moebuf_dtype,
+            accumulate=accumulate,
+            compact_scale=False,
+            num_local_tokens=num_local_tokens,
+        )
+
+    def execute(self, run, params):
+        c = run.c
+        (
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            moe_buf,
+            a1,
+            a1_scale,
+        ) = self.run(
+            c["hidden_states"],
+            c["topk_ids"],
+            c["topk_weight"],
+            c.model_dim,
+            c.global_E,
+            run.block_size_M,
+            c.dtype,
+            not call_params(run)[0],
+            c["num_local_tokens"],
+        )
+        _sorted(
+            run,
+            Sorted(
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                c["topk_ids"],
+                moe_buf,
+            ),
+        )
+        run.values["tokens"] = (a1, a1_scale)
+
+
+SORT_QUANT_A1 = SortQuantA1()
