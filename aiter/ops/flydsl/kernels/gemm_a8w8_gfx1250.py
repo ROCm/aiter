@@ -777,11 +777,9 @@ def launch_gemm_a8w8(
             ]
 
         # Non-quadrant two-bank cross-substep / cross-ktile LDS seed pipeline
-        # (even K_WS returns the seed ring to bank 0 each k-tile). mx128 splits
-        # byte scale loads from perm_b32 and gains across n_acc <= 12; ptpc has
-        # no K-loop scales and needs _BACK rows (wmma_m_rep >= 2) to hide the
-        # inter-ktile fence; mx32 packs opsel words directly and requires
-        # wmma_m_rep >= 2 and 6 <= n_acc <= 12.
+        # (even K_WS returns the seed ring to bank 0 each k-tile). PTPC can
+        # hide the fence with multiple accumulators or a longer K tile.
+        # MX32 needs both front and back rows to overlap packed scale loads.
         ROW_SEED_PIPE = (
             (not use_quadrant)
             and (K_WS % 2 == 0)
@@ -789,7 +787,7 @@ def launch_gemm_a8w8(
             and (
                 (wmma_m_rep >= 2 and 6 <= n_acc)
                 if mx32
-                else (wmma_m_rep >= 2 or is_mxscale)
+                else (mx128 or n_acc >= 2 or K_WS > 2)
             )
         )
 

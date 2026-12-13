@@ -340,3 +340,17 @@ def is_fallback_compute_candidate(kernel: WmmaKernelInstance) -> bool:
         kernel.cluster_m,
         kernel.cluster_n,
     ) in _FALLBACK_COMPUTE_CLUSTERS
+
+
+# Split-K and persistent variants always lose the fallback tie-break to sk1/ps1.
+# The short-K heuristic checks ps4 separately. Keep tuner IDs and order intact.
+FALLBACK_COMPUTE = tuple(
+    ki
+    for ki in kernels_list.values()
+    if is_compute_kernel(ki)
+    and ki.split_k == ki.persistent_n_tiles == 1
+    and is_fallback_compute_candidate(ki)
+)
+FALLBACK_GENERIC = tuple(
+    ki for ki in kernels_list.values() if not is_compute_kernel(ki) and ki.split_k == 1
+)

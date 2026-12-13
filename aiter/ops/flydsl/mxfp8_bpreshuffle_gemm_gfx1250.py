@@ -146,6 +146,12 @@ def check_persistent_n_tiles(
         )
 
 
+def _can_store_c_vmem(ldc: int, wave_rows: int, element_size: int) -> bool:
+    # Vector stores step by 16 bytes. The buffer descriptor holds a u32 byte count.
+    row_bytes = ldc * element_size
+    return row_bytes % 16 == 0 and wave_rows * row_bytes < 1 << 32
+
+
 def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     XQ: Tensor,
     WQ: Tensor,
@@ -318,6 +324,18 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     a_rows, K = XQ.shape
     M = Out.shape[0] if a_preshuffle else a_rows
     N = WQ.shape[0]
+    if Out.shape != (M, N) or Out.device != XQ.device:
+        raise ValueError(
+            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {N}) on {XQ.device}, "
+            f"got {tuple(Out.shape)} on {Out.device}"
+        )
+    # A one-row view may have an arbitrary unused row stride.
+    ldc = N if M == batch == 1 and not fuse_quant else Out.stride(0)
+    if Out.stride(1) != 1 or not N <= ldc < 1 << 31:
+        raise ValueError(
+            f"[FlyDSL gfx1250 mxfp8] Out needs non-overlapping contiguous rows "
+            f"and an int32 row stride, got strides={Out.stride()}"
+        )
     if K != WQ.shape[1]:
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] K mismatch: A.K={K} vs B.K={WQ.shape[1]}"
@@ -367,25 +385,22 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         )
 
     out_dtype = "bf16" if fuse_quant else _OUT_DTYPE_NAME.get(Out.dtype)
-    if fuse_quant:
-        ldc_q = Out.stride(0)
-        if (
-            Out.element_size() != 1
-            or Out.stride(1) != 1
-            or ldc_q % 32
-            or y_scale_out.element_size() != 1
-            or not y_scale_out.is_contiguous()
-            or y_scale_out.numel() != M * (ldc_q // 32)
-            or y_scale_out.data_ptr() % 8
-        ):
-            raise RuntimeError(
-                "[FlyDSL gfx1250 mxfp8] the fused-quant Out must be 1-byte e4m3 "
-                "with unit column stride and a row stride divisible by 32, and "
-                f"y_scale_out {M * (ldc_q // 32)} contiguous 8-byte-aligned e8m0 "
-                f"bytes; got Out {tuple(Out.shape)} {Out.dtype} "
-                f"stride={tuple(Out.stride())}, y_scale_out "
-                f"{tuple(y_scale_out.shape)} {y_scale_out.dtype}"
-            )
+    if fuse_quant and (
+        Out.element_size() != 1
+        or ldc % 32
+        or y_scale_out.element_size() != 1
+        or not y_scale_out.is_contiguous()
+        or y_scale_out.numel() != M * (ldc // 32)
+        or y_scale_out.data_ptr() % 8
+    ):
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] the fused-quant Out must be 1-byte e4m3 "
+            "with unit column stride and a row stride divisible by 32, and "
+            f"y_scale_out {M * (ldc // 32)} contiguous 8-byte-aligned e8m0 "
+            f"bytes; got Out {tuple(Out.shape)} {Out.dtype} "
+            f"stride={tuple(Out.stride())}, y_scale_out "
+            f"{tuple(y_scale_out.shape)} {y_scale_out.dtype}"
+        )
     if out_dtype is None:
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] unsupported out dtype {Out.dtype}; "
@@ -443,25 +458,16 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
                 "[FlyDSL gfx1250 mxfp8] rotate_n (_rn) needs single-stage A-scale "
                 f"relocation (got nb={nb}, K={K}, k_tiles_class={k_tiles_class})"
             )
-    if c_vmem_store and (Out.stride(1) != 1 or Out.stride(0) & 7):
+    # Both tuned and fallback kernels can request _cv. Use TDM for other pitches.
+    if c_vmem_store:
+        c_vmem_store = _can_store_c_vmem(ldc, tile_m // m_warp, Out.element_size())
+    # The row-wise split-K reduction uses 16-byte vector copies.
+    if split_k > 1 and ldc != N and (ldc & 7 or N & 7):
         raise RuntimeError(
-            "[FlyDSL gfx1250 mxfp8] c_vmem_store (_cv) needs contiguous Out rows "
-            f"with 16-byte-aligned stride(0), got strides={tuple(Out.stride())}"
+            f"[FlyDSL gfx1250 mxfp8] split_k>1 with padded Out rows needs "
+            f"N and stride(0) to be multiples of 8, got N={N}, "
+            f"stride(0)={ldc}"
         )
-    if split_k > 1:
-        if Out.stride(1) != 1:
-            raise RuntimeError(
-                "[FlyDSL gfx1250 mxfp8] split_k>1 needs contiguous Out rows, "
-                f"got strides={tuple(Out.stride())} for {M}x{N}"
-            )
-        # A padded row stride is reduced row-by-row, so each row start must keep
-        # the 16B alignment the vectorised copy needs.
-        if Out.stride(0) != N and (Out.stride(0) & 7 or N & 7):
-            raise RuntimeError(
-                f"[FlyDSL gfx1250 mxfp8] split_k>1 with padded Out rows needs "
-                f"N and stride(0) to be multiples of 8, got N={N}, "
-                f"stride(0)={Out.stride(0)}"
-            )
 
     check_persistent_n_tiles(
         persistent_n_tiles, N, tile_n, cluster_n, split_k, compute_bound
@@ -517,7 +523,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         )
 
     lda = XQ.stride(0)
-    ldc = Out.stride(0)
     _lazy_import()
     torch_stream = torch.cuda.current_stream(device=XQ.device)
     stream = _fx.Stream(torch_stream)

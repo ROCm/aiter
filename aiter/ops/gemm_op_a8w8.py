@@ -1961,27 +1961,18 @@ def _flydsl_mxfp8_fallback_kernel(
     tile_n must be a multiple of 32.
     """
     from ..ops.flydsl.gemm_tune.flydsl_gemm_mxfp8_128_bpreshuffle_wmma_common import (
+        FALLBACK_COMPUTE,
+        FALLBACK_GENERIC,
         compute_grid_ctas,
-        is_compute_kernel,
-        is_fallback_compute_candidate,
         kernel_fits_shape,
-        kernels_list,
     )
+    from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import compute_kernel_k_tiles_class
 
     # A-preshuffle packs adjacent row pairs, so an odd M has no valid pairing.
     if a_preshuffle and m % 2:
         return None
-    fits = [
-        ki
-        for ki in kernels_list.values()
-        if kernel_fits_shape(ki, m, n, k)
-        and (not is_compute_kernel(ki) or is_fallback_compute_candidate(ki))
-        and not (mx32 and (ki.a_preshuffle or ki.tile_n % 32))
-    ]
-    if not fits:
-        return None
     want_tm = min(256, max(16, 1 << (m - 1).bit_length()))
-    compute = [ki for ki in fits if is_compute_kernel(ki)]
+    compute = [ki for ki in FALLBACK_COMPUTE if kernel_fits_shape(ki, m, n, k)]
     if compute:
         cu = get_cu_num()
 
@@ -1994,42 +1985,44 @@ def _flydsl_mxfp8_fallback_kernel(
                 cost,
                 abs(x.tile_m - want_tm),
                 -(x.cluster_m * x.cluster_n),
-                x.persistent_n_tiles,
-                x.split_k,
                 -x.tile_n,
                 # mx32 prefers fewer LDS buffers, mx128 more.
                 x.num_buffers if mx32 else -x.num_buffers,
             )
 
         best = min(compute, key=key)
+        if not mx32 or best.num_buffers != 2:
+            return best
+
         # Short-K mx32 nb2: four tiles per CTA overlap the C store with the next
-        # tile's loads while the grid still fills every CU; from N=32768 the C
-        # store also goes through VMEM.
-        if (
-            mx32
-            and best.split_k == 1
-            and best.num_buffers == 2
-            and (k // best.tile_k <= 16)
-        ):
+        # tile's loads while the grid still fills every CU.
+        k_tiles = k // best.tile_k
+        if compute_kernel_k_tiles_class(k_tiles) == 0:
             ps4 = dataclasses.replace(best, persistent_n_tiles=4)
-            if ps4 in compute and compute_grid_ctas(ps4, m, n) >= 2 * cu:
-                if n >= 32768 and best.tile_n // best.n_warp == 128:
+            if (
+                kernel_fits_shape(ps4, m, n, k)
+                and compute_grid_ctas(ps4, m, n) >= 2 * cu
+            ):
+                if best.tile_n // best.n_warp == 128:
                     return dataclasses.replace(ps4, m_run_cap=4, c_vmem_store=True)
                 return ps4
         # Long-K mx32: four one-K-tile slots hide more TDM latency than two
         # two-K-tile slots once there are >= 4 tiles per CU to amortize them.
-        if (
-            mx32
-            and best.split_k == 1
-            and best.num_buffers == 2
-            and best.tile_n == 256
-            and k // best.tile_k >= 32
-        ):
+        elif best.tile_n == 256 and k_tiles >= 32:
             nb4 = dataclasses.replace(best, num_buffers=4)
             if nb4 in compute and compute_grid_ctas(nb4, m, n) >= 4 * cu:
                 return nb4
         return best
-    return min(fits, key=lambda x: (abs(x.tile_m - want_tm), -x.tile_n, -x.tile_k))
+    return min(
+        (
+            ki
+            for ki in FALLBACK_GENERIC
+            if not (mx32 and (ki.a_preshuffle or ki.tile_n % 32))
+            and kernel_fits_shape(ki, m, n, k)
+        ),
+        key=lambda x: (abs(x.tile_m - want_tm), -x.tile_n, -x.tile_k),
+        default=None,
+    )
 
 
 def gemm_a8w8_blockscale_bpreshuffle_fake(
@@ -3358,6 +3351,11 @@ def gemm_a8w8_mxfp8_bpreshuffle(
     gfx = get_gfx()
     if a_scale_preshuffled and not is_gfx1250_family(gfx):
         raise ValueError("a_scale_preshuffled is supported only on gfx1250")
+    if out is not None and (out.shape != (M, N) or out.device != XQ.device):
+        raise ValueError(
+            f"gemm_a8w8_mxfp8_bpreshuffle: out {tuple(out.shape)} on {out.device}, "
+            f"expected ({M}, {N}) on {XQ.device}"
+        )
     Y = torch.empty(M, N, dtype=dtype, device=XQ.device) if out is None else out
     if M == 0:
         return Y

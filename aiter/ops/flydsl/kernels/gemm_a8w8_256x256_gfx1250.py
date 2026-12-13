@@ -1132,18 +1132,17 @@ def launch_gemm_a8w8_256x256(
         # Rectangular 128x256 / 256x128 mx32 tiles pin A/B VGPRs and have >=256
         # spare VGPRs per SIMD (1 wave/SIMD); ping-ponging their seed banks across
         # even/odd K-steps removes Q2/Q3 WAR hazards with pinned a0/b0/scales.
-        # 128x128 leaves A/B unpinned and runs sub-wave grids where 2 banks regress.
-        # Two banks also let short/mid-K square tiles issue the next
-        # fragment loads early in Q3. Persistent 256x256 can spill here.
+        # Plain 32x32 short/mid-K squares can issue the next loads early in Q3.
+        # Keep 128x128 1x32 and persistent 256x256 on a single bank.
         rectangular = mx32 and (tile_m == 128) != (tile_n == 128)
         square = plain_32x32 and tile_m == tile_n == 256
-        # The four-slot CN4 mid-K profile loses throughput on cache-resident
-        # inputs with two banks. Keep its original single-bank schedule.
+        # The 256x256 four-slot CN4 mid-K profile loses throughput with two banks.
         dual_square = square and (
             k_tiles_class == 0
             or (k_tiles_class == 1 and (num_buffers == 2 or cluster_n < 4))
         )
-        SEED_BANKS = 2 if const_expr(rectangular or dual_square) else 1
+        dual_small = plain_32x32 and tile_m == tile_n == 128 and k_tiles_class <= 1
+        SEED_BANKS = 2 if const_expr(rectangular or dual_square or dual_small) else 1
 
         def _seed_bank(count, width):
             return [

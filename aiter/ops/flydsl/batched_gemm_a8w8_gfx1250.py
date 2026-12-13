@@ -40,6 +40,7 @@ from .kernels.gemm_common_gfx1250 import compute_kernel_k_pair
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     BASE_NAME_SUFFIX_RE,
     MX32_COMPUTE_WMMA_NAME_PREFIX,
+    compute_kernel_k_tiles_class,
     gemm_a8w8_launcher,
     is_compute_wmma_kernel_name,
     parse_mxfp8_32_wmma_kernel_name,
@@ -371,14 +372,13 @@ pick_bmm_mx32_kernel_name.cache_clear = _pick_bmm_mx32_cache_clear
 # Untuned prefill-sized M runs the compute-bound 256x256 kernel: it fills the
 # GPU with 256-row tiles, while decode-sized M keeps the generic batched kernel
 # and its tuned rows. N%1024==0 keeps the nb2 cm1_cn4 default; narrower N only
-# switches to the compute kernel when K > 2048 and the grid fills at least two
+# switches to the compute kernel outside the short-K class if the grid fills two
 # waves or an exact single wave (ctas >= 2*num_cu or ctas % num_cu == 0).
 _BMM_MX32_COMPUTE_MIN_M = 1024  # exclusive
 _BMM_MX32_COMPUTE_TILE_M = 256
 _BMM_MX32_COMPUTE_TILE_N, _BMM_MX32_COMPUTE_TILE_K = 256, 128
 _BMM_MX32_COMPUTE_NB, _BMM_MX32_COMPUTE_CN = 2, 4
 _BMM_MX32_COMPUTE_CM = 4
-_BMM_MX32_COMPUTE_EXTRA_MIN_K = 2048  # exclusive
 _BMM_MX32_COMPUTE_NAME = (
     f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{_BMM_MX32_COMPUTE_TILE_M}"
     f"x{_BMM_MX32_COMPUTE_TILE_N}x{_BMM_MX32_COMPUTE_TILE_K}"
@@ -419,7 +419,7 @@ def pick_bmm_mx32_compute_kernel_name(b: int, m: int, n: int, k: int) -> str | N
         if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
             return None
         return _BMM_MX32_COMPUTE_NAME
-    if k <= _BMM_MX32_COMPUTE_EXTRA_MIN_K:
+    if compute_kernel_k_tiles_class(k_tiles) == 0:
         return None
     num_cu = get_cu_num() or 256
     if not _bmm_grid_wave_ok(b * -(-m // tm) * (n // tn), num_cu):
