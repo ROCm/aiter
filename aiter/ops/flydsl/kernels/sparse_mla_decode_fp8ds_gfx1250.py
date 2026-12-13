@@ -798,7 +798,22 @@ def build_sparse_mla_decode_fp8ds_module(
     return launch
 
 
-def build_sparse_mla_decode_reduce_module(return_lse):
+def _reduce_den_scale(den):
+    # Exact power-of-two prescaling keeps the weighted sum in range without
+    # adding per-split rounding before the final normalization.
+    e_den = (den.bitcast(fx.Int32) >> 23) & 255
+    scale_exp = fx.Int32(253) - e_den
+    scale_exp = (scale_exp > 1).select(scale_exp, fx.Int32(1))
+    scale_exp = (scale_exp < 254).select(scale_exp, fx.Int32(254))
+    return (scale_exp << 23).bitcast(fx.Float32)
+
+
+def build_sparse_mla_decode_reduce_module(return_lse, variant="general"):
+    if variant in ("fast", "fast_small"):
+        return _build_wave32_reduce_module(return_lse, variant == "fast_small")
+    if variant != "general":
+        raise ValueError(f"unsupported sparse MLA reducer variant: {variant}")
+
     @flyc.kernel(
         name=f"sparse_mla_decode_reduce_l{int(return_lse)}",
         known_block_size=[128, 1, 1],
@@ -834,13 +849,7 @@ def build_sparse_mla_decode_reduce_module(return_lse):
                 den = den * alpha + (ms - anchor).exp2(fastmath="afn") * ds
         live = den > 0.0
         if live:
-            # Exact power-of-2 prescaling puts den * scale_pow2 in [0.5, 1.0):
-            # avoids weighted-sum overflow, 1-frac cancellation, and non-pow2 per-split rounding.
-            e_den = (den.bitcast(fx.Int32) >> 23) & 255
-            scale_exp = fx.Int32(253) - e_den
-            scale_exp = (scale_exp > 1).select(scale_exp, fx.Int32(1))
-            scale_exp = (scale_exp < 254).select(scale_exp, fx.Int32(254))
-            scale_pow2 = (scale_exp << 23).bitcast(fx.Float32)
+            scale_pow2 = _reduce_den_scale(den)
             inv_scaled_den = fx.Float32(1.0) / (den * scale_pow2)
             for sp in range(splits):
                 p = ph + fx.Int64(sp) * ps
@@ -887,6 +896,150 @@ def build_sparse_mla_decode_reduce_module(return_lse):
         kernel(PO, PL, OUT, LSE, heads, splits, stride_o, stride_oh).launch(
             grid=(fx.Int64(tokens), fx.Int64(heads), 1),
             block=(128, 1, 1),
+            stream=stream,
+        )
+
+    launch.compile_hints = {"waves_per_eu": 4, "fast_fp_math": False}
+    return launch
+
+
+def _build_wave32_reduce_module(return_lse, small):
+    width = 2 if small else 4
+    threads = 32 if small else 128
+    tiles = 8 if small else 1
+    variant = "fast_small" if small else "fast"
+
+    @flyc.kernel(
+        name=f"sparse_mla_decode_reduce_{variant}_l{int(return_lse)}",
+        known_block_size=[threads, 1, 1],
+    )
+    def kernel(
+        PO: fx.Pointer,
+        PL: fx.Pointer,
+        OUT: fx.Pointer,
+        LSE: fx.Pointer,
+        heads: fx.Int32,
+        splits: fx.Int32,
+        stride_o: fx.Int64,
+        stride_oh: fx.Int64,
+    ):
+        qi, h = fx.Int64(fx.block_idx.x), fx.Int64(fx.block_idx.y)
+        tid = fx.thread_idx.x
+        lane = tid & 31
+        if const_expr(small):
+            dv = fx.Int64(fx.block_idx.z) * 64 + fx.Int64(lane) * 2
+        else:
+            dv = fx.Int64(tid) * 4
+        ps = fx.Int64(heads)
+        ph = qi * fx.Int64(splits) * ps + h
+        neg_inf = fx.Float32(float("-inf"))
+        zero = fx.Float32(0.0)
+
+        valid = lane < splits
+        sp = valid.select(lane, fx.Int32(0))
+        stats = Vec(
+            fx.generic_load(
+                _global(buf_base_i64(PL) + (ph + fx.Int64(sp) * ps) * 8, T.f32, 8),
+                dtype=fx.Vector[fx.Float32, 2],
+            )
+        )
+        ms, ds = fx.Float32(stats[0]), fx.Float32(stats[1])
+        active = valid & (ds > zero)
+        ms, ds = active.select(ms, neg_inf), active.select(ds, zero)
+        m = ms
+        for offset in (16, 8, 4, 2, 1):
+            m = _fmax(m, m.shuffle_xor(offset, 32))
+        anchor = (m == neg_inf).select(zero, m)
+        e = (ms - anchor).exp2(fastmath="afn")
+        den = e * ds
+        for offset in (16, 8, 4, 2, 1):
+            den = den + den.shuffle_xor(offset, 32)
+        # Keep the live branch wave-uniform for ballot and readlane.
+        den = _uniform(den.bitcast(fx.Int32)).bitcast(fx.Float32)
+        live = den > zero
+        acc = Vec.filled(width, 0.0, fx.Float32)
+        if live:
+            scale_pow2 = _reduce_den_scale(den)
+            inv_scaled_den = fx.Float32(1.0) / (den * scale_pow2)
+            w = e * (ds * scale_pow2)
+            w_bits = w.bitcast(fx.Int32)
+            # Raw ballot forms wave-uniform masks; inactive PO is uninitialized.
+            active_mask = fx.Int32(rocdl.ballot(T.i32, _raw(active & (w > zero))))
+            valid_mask = fx.Int32(rocdl.ballot(T.i32, _raw(valid)))
+            po = buf_base_i64(PO) + (ph * KV_LORA_RANK + dv) * 4
+            split_bytes = ps * (KV_LORA_RANK * 4)
+
+            def load_partial(split):
+                return Vec(
+                    fx.generic_load(
+                        _global(po + fx.Int64(split) * split_bytes, T.f32, width * 4),
+                        dtype=fx.Vector[fx.Float32, width],
+                    )
+                )
+
+            def weight(split):
+                # Raw readlane broadcasts the requested split's register weight.
+                return fx.Int32(
+                    rocdl.readlane(T.i32, _raw(w_bits), _raw(split))
+                ).bitcast(fx.Float32)
+
+            def add_group(acc, base, count):
+                # Issue all loads before the ascending-order weighted sum.
+                partials = [load_partial(base + k) for k in range(count)]
+                for k in range_constexpr(count):
+                    acc = acc + partials[k] * Vec.filled(
+                        width, weight(base + k), fx.Float32
+                    )
+                return acc
+
+            if active_mask == valid_mask:
+                base = fx.Int32(0)
+                while base + 8 <= splits:
+                    acc = add_group(acc, base, 8)
+                    base = base + 8
+                if base + 4 <= splits:
+                    acc = add_group(acc, base, 4)
+                    base = base + 4
+                while base < splits:
+                    acc = acc + load_partial(base) * Vec.filled(
+                        width, weight(base), fx.Float32
+                    )
+                    base = base + 1
+            else:
+                mask = active_mask
+                while mask != 0:
+                    split = fx.Int32(fx.cttz(mask))
+                    acc = acc + load_partial(split) * Vec.filled(
+                        width, weight(split), fx.Float32
+                    )
+                    mask = mask & (mask - 1)
+            acc = acc * Vec.filled(width, inv_scaled_den, fx.Float32)
+        value = acc.to(fx.BFloat16)
+        ob = buf_base_i64(OUT) + (qi * stride_o + h * stride_oh + dv) * 2
+        fx.generic_store(_global(ob, T.i32, 4), value.bitcast(fx.Int32))
+        if const_expr(return_lse):  # noqa: SIM102
+            if dv == 0:
+                safe_den = live.select(den, fx.Float32(1.0))
+                lse = (m + fx.Float32(fx.log2(safe_den))) * _LN2
+                lb = buf_base_i64(LSE) + (qi * ps + h) * 4
+                fx.generic_store(_global(lb, T.f32, 4), live.select(lse, neg_inf))
+
+    @flyc.jit
+    def launch(
+        PO,
+        PL,
+        OUT,
+        LSE,
+        tokens: fx.Int32,
+        heads: fx.Int32,
+        splits: fx.Int32,
+        stride_o: fx.Int64,
+        stride_oh: fx.Int64,
+        stream: fx.Stream,
+    ):
+        kernel(PO, PL, OUT, LSE, heads, splits, stride_o, stride_oh).launch(
+            grid=(fx.Int64(tokens), fx.Int64(heads), tiles),
+            block=(threads, 1, 1),
             stream=stream,
         )
 

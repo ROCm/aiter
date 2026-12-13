@@ -205,6 +205,77 @@ def _high_scale_splitk():
     _check(got, run_torch(q, kv, idx), "split-K signed 3-split cancellation")
 
 
+def _reducer_splits_and_holes(gen):
+    kv = _cache(257, gen)
+    split_counts = (2, 3, 5, 7, 8, 11, 16, 17, 31, 32, 33, 64)
+    for tokens, heads in ((1, 12), (8, 64)):
+        q = _q(tokens, heads, gen)
+        for splits in split_counts:
+            # Every split gets a live tile, including the partial last tile.
+            indices = torch.randint(
+                0,
+                len(kv),
+                (tokens, 64 * (splits - 1) + 1),
+                device=q.device,
+                dtype=torch.int32,
+                generator=gen,
+            )
+            ref = run_torch(q, kv, indices)
+            for lse in (False, True):
+                got = decode(q, kv, indices=indices, num_splits=splits, return_lse=lse)
+                _check(got, ref, f"B={tokens}, H={heads}, S={splits}", lse)
+
+    for tokens, heads in ((1, 12), (4, 64)):
+        q = _q(tokens, heads, gen)
+        indices = torch.randint(
+            0,
+            len(kv),
+            (tokens, 32 * 64),
+            device=q.device,
+            dtype=torch.int32,
+            generator=gen,
+        )
+        storage = torch.full(
+            (heads, tokens, 516), float("nan"), dtype=q.dtype, device=q.device
+        )
+        out = storage.transpose(0, 1)[..., 2:514]
+        for name, hole in (
+            ("dense", slice(0, 0)),
+            ("only split 31", slice(0, 31 * 64)),
+            ("first split empty", slice(0, 64)),
+            ("middle splits empty", slice(12 * 64, 19 * 64)),
+            ("all splits empty", slice(None)),
+        ):
+            slots = indices.clone()
+            slots[:, hole] = -1
+            out.fill_(float("nan"))
+            got = decode(q, kv, indices=slots, num_splits=32, return_lse=True, out=out)
+            assert got[0] is out
+            _check(got, run_torch(q, kv, slots), f"B={tokens}, H={heads}, {name}")
+        assert storage[..., :2].isnan().all() and storage[..., 514:].isnan().all()
+
+    po = torch.full((1, 32, 1, 512), float("nan"), device="cuda", dtype=torch.float32)
+    pl = torch.zeros((1, 32, 1, 2), device=po.device, dtype=torch.float32)
+    # Slot 0 has ds == 0; slot 1 has ds > 0 but exp2(-1024) underflows.
+    pl[:, (1, 31), :, 1] = 1
+    po[:, 31] = 3
+    out = torch.empty((1, 1, 512), device=po.device, dtype=torch.bfloat16)
+    lse_out = torch.empty((1, 1), device=po.device, dtype=torch.float32)
+    target = sparse_mla_decode.get_rocm_arch()
+    args = tuple(map(sparse_mla_decode.ptr_arg, (po, pl, out, lse_out)))
+    stream = torch.cuda.current_stream()
+    for variant in ("fast", "fast_small"):
+        reduce = sparse_mla_decode._get_reduce(target, po.get_device(), True, variant)
+        pl[:, 1, :, 0] = -1024
+        sparse_mla_decode._run_compiled(reduce, *args, 1, 1, 32, 512, 512, stream)
+        assert torch.equal(out, torch.full_like(out, 3)), variant
+        assert torch.equal(lse_out, torch.zeros_like(lse_out)), variant
+        # Give the poisoned slot positive weight to prove NaNs are observable.
+        pl[:, 1, :, 0] = 0
+        sparse_mla_decode._run_compiled(reduce, *args, 1, 1, 32, 512, 512, stream)
+        assert out.isnan().all(), variant
+
+
 def _empty(gen):
     q = _q(2, 12, gen)
     kv = torch.empty((0, _RECORD_BYTES), dtype=torch.uint8, device="cuda")
@@ -438,6 +509,11 @@ def test_high_scale_splitk():
     _high_scale_splitk()
 
 
+def test_reducer_splits_and_holes():
+    _require_gfx()
+    _reducer_splits_and_holes(_gen())
+
+
 def test_empty():
     _require_gfx()
     _empty(_gen())
@@ -472,6 +548,7 @@ def main():
     for heads in args.heads:
         _accuracy(heads, gen)
     _high_scale_splitk()
+    _reducer_splits_and_holes(gen)
     _empty(gen)
     _strided_and_graph(gen)
     _past_4gib(gen)

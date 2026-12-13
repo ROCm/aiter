@@ -26,6 +26,7 @@ from .kernels.sparse_mla_decode_fp8ds_gfx1250 import (
 from .kernels.tensor_shim import _run_compiled, ptr_arg
 
 _ARCHS = ("gfx1250", "gfx1250-strict")
+_REDUCE_VARIANTS = ("fast", "fast_small", "general")
 _INDEX_DTYPES = (torch.int32, torch.int64)
 _D_QK = KV_LORA_RANK + QK_ROPE_HEAD_DIM
 
@@ -55,8 +56,8 @@ def _get_launcher(
 
 
 @functools.cache
-def _get_reduce(target, device, return_lse):
-    return build_sparse_mla_decode_reduce_module(return_lse)
+def _get_reduce(target, device, return_lse, variant):
+    return build_sparse_mla_decode_reduce_module(return_lse, variant)
 
 
 def _workspace(q, splits):
@@ -428,8 +429,14 @@ def flydsl_sparse_mla_decode_fp8ds(
             specialization_key=widths,
         )
         if split_k:
+            if num_splits > 32:
+                variant = "general"
+            elif 4 * tokens * heads < _device_cu_num(device):
+                variant = "fast_small"
+            else:
+                variant = "fast"
             _run_compiled(
-                _get_reduce(target, device, bool(return_lse)),
+                _get_reduce(target, device, bool(return_lse), variant),
                 ptr_arg(po),
                 ptr_arg(pl),
                 ptr_arg(out),
@@ -458,7 +465,8 @@ def flydsl_sparse_mla_decode_fp8ds_warmup(
     """Compile the requested variants on ``device`` before graph capture.
 
     Each dtype pair describes (slots, offsets/lengths); dense without lengths
-    uses the slots dtype for both. Split counts >1 share a specialization.
+    uses the slots dtype for both. Split counts >1 share a producer specialization;
+    all reducer grid variants are warmed independently.
     """
     dev = (
         torch.device("cuda", torch.cuda.current_device())
@@ -486,4 +494,27 @@ def flydsl_sparse_mla_decode_fp8ds_warmup(
         flydsl_sparse_mla_decode_fp8ds(
             q, kv, **kwargs, has_invalid=invalid, num_splits=splits, return_lse=lse
         )
+    with torch.cuda.device(dev):
+        stream = torch.cuda.current_stream(dev)
+        device = stream.device.index
+        target = get_rocm_arch()
+        # A real launch materializes the reducer callable before graph capture.
+        out = torch.empty((1, 1, KV_LORA_RANK), dtype=torch.bfloat16, device=dev)
+        po, pl = _workspace(out, 33)
+        pl.zero_()
+        lse_out = torch.empty((1, 1), dtype=torch.float32, device=dev)
+        for variant, lse in itertools.product(_REDUCE_VARIANTS, return_lse):
+            _run_compiled(
+                _get_reduce(target, device, bool(lse), variant),
+                ptr_arg(po),
+                ptr_arg(pl),
+                ptr_arg(out),
+                ptr_arg(lse_out if lse else out),
+                1,
+                1,
+                33 if variant == "general" else 2,
+                out.stride(0),
+                out.stride(1),
+                stream,
+            )
     torch.cuda.synchronize(dev)
