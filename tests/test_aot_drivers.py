@@ -336,7 +336,8 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
 
     def test_v41_flash_draft_profiles(self):
         """The DSpark draft MoE (128 experts, topk 3) on each V4.1-Flash EP width, at the prefill MTPRs; the EP8
-        one has both fused kernels (its replay builds the large-input kernel too), the others take the staged route.
+        one has both fused kernels with A4W4 (its replay builds the large-input kernel too), the others take the
+        staged route.
         """
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
@@ -371,16 +372,19 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
             {(job["world_size"], job["experts_per_rank"], 5120, 2304) for job in draft}
             & SMALL_M_ONLY_LAYOUTS
         )
+        # The EP8 A4W4 jobs build the large-input kernel; A8W4 keeps the small-input / staged routes.
         for job in draft:
             if job["world_size"] == 8:
-                self.assertTrue(
+                self.assertEqual(
                     large_m_layout_mtpr(
                         job["mtpr"],
                         world_size=8,
                         experts_per_rank=job["experts_per_rank"],
                         model_dim=job["model_dim"],
                         inter_dim=job["inter_dim"],
-                    )
+                        quant=job["quant"],
+                    ),
+                    job["quant"] == "a4w4",
                 )
 
     def test_v41_flash_ep8_profile(self):

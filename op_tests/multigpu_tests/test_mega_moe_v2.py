@@ -2316,11 +2316,9 @@ def _run_routes(args, rank, world, device):
 
 # --suite ci: rows a rank (8 ranks) of its calls, uneven with an idle rank. Their largest rank picks the
 # small-input route's 256-row runtime (64-token bucket), the large-input route (2048-token bucket) and, on the draft
-# MoE's 1024-token instance, its 1024-row small-input runtime (up to 576 rows) and its large-input route (1024-token
-# bucket).
+# MoE, its 1024-row small-input runtime.
 CI_SMALL_ROWS = (64, 1, 33, 0, 50, 64, 2, 17)
 CI_LARGE_ROWS = (2048, 600, 0, 1024, 2048, 7, 1536, 2048)
-CI_DRAFT_SMALL_ROWS = (576, 520, 3, 300, 0, 1, 560, 513)
 CI_DRAFT_ROWS = (1024, 520, 3, 700, 0, 1, 900, 640)
 CI_HOT_ROWS = (128, 96, 128, 0, 128, 77, 128, 128)
 
@@ -2454,9 +2452,13 @@ def _ci_v41_flash(ctx, args):
 
 def _ci_draft(ctx, args):
     """The draft MoE's staged and small-input configs return BF16 rows (staged p2p_quant "none", no aligned-pair
-    Stage2, small-input bf16_rows_always) and its large-input configs FP8 rows; then a hot-expert call on its
-    1024-row small-input runtime (against the reference, no rank sent FP8 rows) and a hot-expert call on the
-    large-input route, against the reference."""
+    Stage2, small-input bf16_rows_always).
+
+    Then a hot-expert call of up to 1024 rows on the 1024-row small-input runtime (against the reference, no rank
+    sent FP8 rows). With A4W4 above a 1024 capacity the large-input kernel is built too (its configs FP8 rows): a
+    hot-expert call of up to 2048 rows on the large-input route, against the reference. A8W4 and the 1024 capacity
+    build no large-input kernel (LARGE_M_LAYOUT_QUANTS, large_m_layout_mtpr).
+    """
     moe = ctx.moe
     layout = (moe.world_size, moe.epr, moe.model_dim, moe.inter_dim)
     staged_quant = {e.config.p2p_quant for e in moe._bundle_plan.entries}
@@ -2466,28 +2468,26 @@ def _ci_draft(ctx, args):
         for runtime in moe._small_m_runtimes
         for c in runtime._configs.values()
     }
-    # The large-input call: rows past the small-input route's last max_tokens (576 at MTPR 1024, 1024 above).
-    large_rows = (
-        CI_DRAFT_ROWS
-        if max(CI_DRAFT_ROWS) > moe._bundle_plan.small_m_max_tokens
-        else CI_LARGE_ROWS
+    large = args.quant == "a4w4" and args.max_tok_per_rank > 1024
+    large_quant = (
+        moe._large_m.launch_config(max(CI_LARGE_ROWS)).p2p_quant if large else None
     )
-    large_quant = moe._large_m.launch_config(max(large_rows)).p2p_quant
     _ci_report(
         ctx,
         layout in BF16_RETURN_LAYOUTS
         and staged_quant == {"none"}
         and not aligned
-        and ctx.large_m
-        and large_quant == "fp8_blockwise_1x32"
+        and bool(ctx.large_m) == large
+        and (not large or large_quant == "fp8_blockwise_1x32")
         and small_rows == {True},
         f"bf16_return layout={layout} staged_p2p_quant={sorted(staged_quant)} aligned_pair={aligned} "
         f"large_m={ctx.large_m} large_m_p2p_quant={large_quant} small_m_bf16_rows_always={sorted(small_rows)}",
     )
-    _ci_call(ctx, args, CI_DRAFT_SMALL_ROWS, ROUTE_SMALL_M, args.seed + 6, hot=True)
+    _ci_call(ctx, args, CI_DRAFT_ROWS, ROUTE_SMALL_M, args.seed + 6, hot=True)
     fp8_peers = _fp8_peers(moe, ctx.device)
     _ci_report(ctx, fp8_peers == 0, f"bf16_return fp8_peers={fp8_peers}")
-    _ci_call(ctx, args, large_rows, ROUTE_LARGE_M, args.seed + 9, hot=True)
+    if large:
+        _ci_call(ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 9, hot=True)
 
 
 def _run_ci(args, rank, world, device):
@@ -2499,6 +2499,7 @@ def _run_ci(args, rank, world, device):
         ("v41_flash", "a8w4", 8192, _ci_v41_flash),
         ("v41_flash", "a4w4", 8192, _ci_v41_flash),
         ("v41_flash_draft", "a8w4", 1024, _ci_draft),
+        ("v41_flash_draft", "a4w4", 8192, _ci_draft),
     ):
         net = NETWORKS[network]
         iargs = argparse.Namespace(

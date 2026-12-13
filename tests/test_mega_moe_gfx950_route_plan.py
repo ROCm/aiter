@@ -115,7 +115,11 @@ def test_m31_fused_layout():
     }
     assert tuple(shape.values()) in SMALL_M_ONLY_LAYOUTS
     assert not SMALL_M_ONLY_LAYOUTS & {(4, 96, 5120, 2304), (8, 48, 7168, 3072)}
-    assert not any(large_m_layout_mtpr(mtpr, **shape) for mtpr in LARGE_M_MTPRS)
+    assert not any(
+        large_m_layout_mtpr(mtpr, **shape, quant=quant)
+        for mtpr in LARGE_M_MTPRS
+        for quant in ("a8w4", "a4w4")
+    )
     for quant in ("a8w4", "a4w4"):
         for mtpr in (256, 512):
             for tokens in (1, 104, mtpr):
@@ -258,18 +262,13 @@ def test_route_for_every_max_tokens(mtpr):
 
 
 def test_small_route_max_tokens():
-    """EP8 V4.1-Flash at capacity 1024: the small-input route up to 408 rows, the large-input kernel from 409 (the
-    EP8 draft layout's entry: tests/test_mega_moe_v41_draft_layout.py)."""
+    """EP8 V4.1-Flash at capacity 1024: the small-input route up to 408 rows, the large-input kernel from 409."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         SMALL_M_ROUTE_MAX_TOKENS,
-        V41_FLASH_EP8_DRAFT_LAYOUT,
         V41_FLASH_EP8_LAYOUT,
     )
 
-    assert SMALL_M_ROUTE_MAX_TOKENS == {
-        (V41_FLASH_EP8_LAYOUT, 1024): 408,
-        (V41_FLASH_EP8_DRAFT_LAYOUT, 1024): 576,
-    }
+    assert SMALL_M_ROUTE_MAX_TOKENS == {(V41_FLASH_EP8_LAYOUT, 1024): 408}
     world, epr, model_dim, inter_dim = V41_FLASH_EP8_LAYOUT
     shape = {
         "world_size": world,

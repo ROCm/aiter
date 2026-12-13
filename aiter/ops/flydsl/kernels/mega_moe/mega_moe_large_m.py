@@ -68,11 +68,11 @@ from .mega_moe_config import (
     K26_MODEL_DIM,
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
-    SMALL_M_ONLY_LAYOUTS,
     MegaMoEConfig,
     fused_layout_supported,
     fused_quant,
     large_m_buckets,
+    large_m_layout_mtpr,
     large_m_runtime_knobs,
     select_fused_config,
 )
@@ -6141,7 +6141,6 @@ class LargeMRuntime:
             model_dim=model_dim,
             inter_dim=inter_dim,
             quant=fused_quant(a_dtype),
-            large_m=True,
         ).fused_stage1.dedup_rows
 
     @classmethod
@@ -6205,7 +6204,6 @@ class LargeMRuntime:
             model_dim=model_dim,
             inter_dim=inter_dim,
             quant=fused_quant(a_dtype),
-            large_m=True,
         ).fused_stage2.comb_tok_wait
 
     # fmt: off
@@ -6229,13 +6227,18 @@ class LargeMRuntime:
         if not fused_layout_supported(
             arch=get_gfx_runtime(), world_size=world_size, model_dim=model_dim, inter_dim=inter_dim,
             experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit),
-        ) or max_tok_per_rank not in LARGE_M_MTPRS or (
-            world_size, experts // world_size, model_dim, inter_dim
-        ) in SMALL_M_ONLY_LAYOUTS:
+        ) or not large_m_layout_mtpr(
+            max_tok_per_rank, world_size=world_size, experts_per_rank=experts // world_size,
+            model_dim=model_dim, inter_dim=inter_dim, quant=quant,
+        ):
             raise ValueError(
                 "the large-input path requires a fused layout on gfx950 (EP8 DeepSeek-V4-Pro or EP4 / EP2 / EP8 "
-                "DeepSeek-V4.1-Flash, swiglu_limit=10; EP8 Kimi-K2.6 A8W4 without a SwiGLU clamp; not a "
-                f"small-input-only layout) and a max_tok_per_rank in {LARGE_M_MTPRS}"
+                "DeepSeek-V4.1-Flash, swiglu_limit=10; EP8 DeepSeek-V4.1-Flash DSpark draft, A4W4, max_tok_per_rank above "
+                "1024; EP8 Kimi-K2.6 "
+                "A8W4 without a SwiGLU clamp; not a small-input-only layout) and a max_tok_per_rank in "
+                f"{LARGE_M_MTPRS}; got (world_size, experts_per_rank, model_dim, inter_dim) = "
+                f"{(world_size, experts // world_size, model_dim, inter_dim)}, quant={quant!r}, "
+                f"max_tok_per_rank={max_tok_per_rank}"
             )
         self.rank = int(rank)
         self.world_size = int(world_size)
@@ -6549,7 +6552,7 @@ class LargeMRuntime:
     def _config_for(self, tokens: int) -> MegaMoEConfig:
         return select_fused_config(
             tokens, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
-            model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype), large_m=True,
+            model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype),
         )
 
     def _select_config(self, tokens: int) -> MegaMoEConfig:

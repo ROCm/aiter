@@ -3,13 +3,13 @@
 """DeepSeek-V4.1-Flash DSpark draft MoE (128 experts, topk 3): its EP8 layout (16 experts a rank) on both fused
 routes, and the BF16 return of its staged and small-input routes -- no GPU needed.
 
-The EP8 layout is a fused layout of both kernels: calls up to SMALL_M_ROUTE_MAX_TOKENS rows a rank take the
-small-input route (its runtimes reach 1024 rows a rank, SMALL_M_LAYOUT_MAX_MTPR), larger ones the large-input route
-(staged on an instance without it, e.g. combine_wire="bf16"). The small-input configs are the 48-expert EP8 tune with
-a BF16 GEMM2 return on every rank (BF16_RETURN_LAYOUTS), and the staged route's p2p_quant "auto" resolves to "none"
-at every capacity. The large-input configs are the 48-expert EP8 V4.1-Flash large-input tune with FP8 combine rows
-(the output is BF16); the 1024-token capacity, both a small- and a large-input one, names its route with
-select_fused_config(large_m=). The draft MoE on 1, 2 or 4 ranks (128 / 64 / 32 experts a rank) has no fused route;
+The EP8 layout is a fused layout of both kernels with A4W4 (A8W4: the small-input kernel only, staged above, as
+before -- LARGE_M_LAYOUT_QUANTS): calls up to 1024 rows a rank take the small-input route (SMALL_M_LAYOUT_MAX_MTPR),
+larger ones (capacities from 2048) the large-input route (staged on an instance without it, e.g.
+combine_wire="bf16"); the 1024-token capacity builds no large-input kernel. The small-input configs are the 48-expert
+EP8 tune with a BF16 GEMM2 return on every rank (BF16_RETURN_LAYOUTS), and the staged route's p2p_quant "auto"
+resolves to "none" at every capacity. The large-input configs are the 48-expert EP8 V4.1-Flash large-input tune with
+FP8 combine rows (the output is BF16). The draft MoE on 1, 2 or 4 ranks (128 / 64 / 32 experts a rank) has no fused route;
 its staged route returns BF16 rows the same way. The target-model layouts keep their returns. The multi-GPU check
 (8 ranks: the return format of each route's configs, a hot-expert small-input call with no rank sending FP8 rows
 and a large-input call, each against the fp32 reference) is op_tests/multigpu_tests/test_mega_moe_v2.py --suite ci.
@@ -122,53 +122,42 @@ def test_layout_gate():
 
 
 def test_large_m_capacities():
-    """The draft layout has the large-input kernel at every large-input capacity, as the 48-expert layout of the
-    same dims. Its 1024-token capacity is a small-input one unless large_m=True names the large-input route; the
-    large-input configs send FP8 combine rows (the output is BF16)."""
+    """The draft layout has the A4W4 large-input kernel at the large-input capacities its small-input runtimes do not
+    reach (from 2048), as the 48-expert layout of the same dims; not at 1024 (the small-input runtime keeps every
+    call there) and never with A8W4 (LARGE_M_LAYOUT_QUANTS: not measured), as before. The large-input configs send
+    FP8 combine rows (the output is BF16)."""
     assert cfg.V41_FLASH_EP8_DRAFT_LAYOUT not in cfg.SMALL_M_ONLY_LAYOUTS
+    assert cfg.LARGE_M_LAYOUT_QUANTS == {cfg.V41_FLASH_EP8_DRAFT_LAYOUT: ("a4w4",)}
     for mtpr in LARGE_M_MTPRS:
-        assert large_m_layout_mtpr(mtpr, **DRAFT_SHAPE)
-        assert large_m_layout_mtpr(mtpr, **V41_FLASH_EP8_SHAPE)
+        above = mtpr > DRAFT_SMALL_MAX
+        assert large_m_layout_mtpr(mtpr, quant="a4w4", **DRAFT_SHAPE) == above
+        assert not large_m_layout_mtpr(mtpr, quant="a8w4", **DRAFT_SHAPE)
         for quant in ("a8w4", "a4w4"):
-            large = select_fused_config(
-                1, mtpr, quant=quant, large_m=True, **DRAFT_SHAPE
-            )
-            assert large.p2p_quant == "fp8_blockwise_1x32", (mtpr, quant)
-            assert not large.fused_stage1.bf16_rows_always, (mtpr, quant)
-            if mtpr > DRAFT_SMALL_MAX:
-                assert select_fused_config(1, mtpr, quant=quant, **DRAFT_SHAPE) == large
-                with pytest.raises(ValueError):
-                    select_fused_config(
-                        1, mtpr, quant=quant, large_m=False, **DRAFT_SHAPE
-                    )
-            else:
+            assert large_m_layout_mtpr(mtpr, quant=quant, **V41_FLASH_EP8_SHAPE)
+        if above:
+            large = select_fused_config(1, mtpr, quant="a4w4", **DRAFT_SHAPE)
+            assert large.p2p_quant == "fp8_blockwise_1x32", mtpr
+            assert not large.fused_stage1.bf16_rows_always, mtpr
+            with pytest.raises(ValueError):
+                select_fused_config(1, mtpr, quant="a8w4", **DRAFT_SHAPE)
+        else:
+            for quant in ("a8w4", "a4w4"):
                 small = select_fused_config(1, mtpr, quant=quant, **DRAFT_SHAPE)
                 assert small.p2p_quant == "none" and small.fused_stage1.bf16_rows_always
-                assert small == select_fused_config(
-                    1, mtpr, quant=quant, large_m=False, **DRAFT_SHAPE
-                )
-    assert not large_m_layout_mtpr(512, **DRAFT_SHAPE)
-    assert not large_m_layout_mtpr(512, **V41_FLASH_EP8_SHAPE)
-    with pytest.raises(ValueError):
-        select_fused_config(1, 512, large_m=True, **DRAFT_SHAPE)
-    with pytest.raises(ValueError):
-        select_fused_config(
-            1, 1024, large_m=True, **dict(zip(DRAFT_SHAPE, cfg.M31_EP4_LAYOUT))
-        )
+    for quant in ("a8w4", "a4w4"):
+        assert not large_m_layout_mtpr(512, quant=quant, **DRAFT_SHAPE)
+        assert not large_m_layout_mtpr(512, quant=quant, **V41_FLASH_EP8_SHAPE)
 
 
-@pytest.mark.parametrize("quant", ["a8w4", "a4w4"])
-@pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)
-def test_large_m_configs_are_the_ep8_tune(mtpr, quant):
-    """Every bucket a large-input runtime launches: the 48-expert EP8 V4.1-Flash large-input config, knob for knob
-    (_DRAFT_LARGE_TUNE_LAYOUTS), so the buckets of a capacity share one runtime (large_m_runtime_knobs).
+@pytest.mark.parametrize("mtpr", [m for m in LARGE_M_MTPRS if m > DRAFT_SMALL_MAX])
+def test_large_m_configs_are_the_ep8_tune(mtpr):
+    """Every bucket an A4W4 large-input runtime launches: the 48-expert EP8 V4.1-Flash large-input config, knob for
+    knob (_DRAFT_LARGE_TUNE_LAYOUTS), so the buckets of a capacity share one runtime (large_m_runtime_knobs).
     """
     knobs = set()
     for bucket in large_m_buckets(mtpr):
-        draft = select_fused_config(
-            bucket, mtpr, quant=quant, large_m=True, **DRAFT_SHAPE
-        )
-        target = select_fused_config(bucket, mtpr, quant=quant, **V41_FLASH_EP8_SHAPE)
+        draft = select_fused_config(bucket, mtpr, quant="a4w4", **DRAFT_SHAPE)
+        target = select_fused_config(bucket, mtpr, quant="a4w4", **V41_FLASH_EP8_SHAPE)
         assert draft == target, bucket
         knobs.add(large_m_runtime_knobs(draft))
     assert len(knobs) == 1
@@ -208,20 +197,25 @@ def test_instance_small_m_mtprs():
 @pytest.mark.parametrize("mtpr", [b for b in TOKEN_BUCKETS if b >= 16])
 @pytest.mark.parametrize("small", [(256, 512), (256, 512, 1024)], ids=["s512", "s1024"])
 @pytest.mark.parametrize("large", [True, False], ids=["large", "no_large"])
-def test_route_for_every_max_tokens(mtpr, small, large):
-    """As MegaMoEV2 builds it: the small-input route up to SMALL_M_ROUTE_MAX_TOKENS rows a rank (and its runtimes'
-    capacity), the large-input route above at a large-input capacity; staged above the small-input runtimes on an
-    instance without the large-input kernel (large=False: combine_wire="bf16")."""
-    has_large = large and large_m_layout_mtpr(mtpr, **DRAFT_SHAPE)
+@pytest.mark.parametrize("quant", ["a4w4", "a8w4"])
+def test_route_for_every_max_tokens(mtpr, small, large, quant):
+    """As MegaMoEV2 builds it: the small-input route up to 1024 rows a rank (and its runtimes' capacity), the A4W4
+    large-input route above at a large-input capacity from 2048; staged above the small-input runtimes on an instance
+    without the large-input kernel (large=False: combine_wire="bf16"; A8W4 always, as before).
+    """
+    a_dtype = "fp4" if quant == "a4w4" else "fp8"
+    has_large = large and large_m_layout_mtpr(mtpr, quant=quant, **DRAFT_SHAPE)
     plan = build_mega_moe_bundle_plan(
-        mtpr, small_m_mtprs=small, large_m=has_large, **DRAFT_SHAPE
+        mtpr, a_dtype=a_dtype, small_m_mtprs=small, large_m=has_large, **DRAFT_SHAPE
     )
-    assert plan.large_m == has_large == (large and mtpr in LARGE_M_MTPRS)
-    limit = small_m_route_max_tokens(mtpr, tuple(DRAFT_SHAPE.values()), "fp8")
+    assert plan.large_m == has_large
+    assert has_large == (
+        large and quant == "a4w4" and mtpr in LARGE_M_MTPRS and mtpr > DRAFT_SMALL_MAX
+    )
+    limit = small_m_route_max_tokens(mtpr, tuple(DRAFT_SHAPE.values()), a_dtype)
     assert plan.small_m_max_tokens == limit
-    # The 1024-token instance gives the large-input kernel its calls from 577 rows a rank; larger instances keep
-    # the small-input runtimes up to 1024 rows.
-    assert limit == (576 if mtpr == 1024 else DRAFT_SMALL_MAX)
+    # Every instance keeps the small-input runtimes up to 1024 rows.
+    assert limit == DRAFT_SMALL_MAX
     probes = {0, 1, 3, 255, 256, 257, 511, 512, 513, 520, 767, 768, 1023, 1024}
     probes |= {1025, LARGE_M_MIN_TOKENS, limit, limit + 1, mtpr - 1, mtpr}
     for max_tokens in sorted(probes):
