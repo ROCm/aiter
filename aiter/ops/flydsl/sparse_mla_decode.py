@@ -11,7 +11,7 @@ import math
 import torch
 from flydsl.runtime.device import get_rocm_arch
 
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_device
 
 from .kernels.kernels_common import LOG2E
 from .kernels.sparse_mla_decode_fp8ds_gfx1250 import (
@@ -34,12 +34,7 @@ _D_QK = KV_LORA_RANK + QK_ROPE_HEAD_DIM
 
 @functools.cache
 def _device_arch(device_index: int) -> str:
-    try:
-        from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
-
-        return get_gfx_runtime_for_device(device_index)
-    except ImportError:
-        return get_gfx_runtime()
+    return get_gfx_runtime_for_device(device_index)
 
 
 def _is_strict_target(arch: str, target: str) -> bool:
@@ -269,12 +264,7 @@ def flydsl_sparse_mla_decode_fp8ds_supported(
 
 @functools.cache
 def _device_cu_num(device_index: int) -> int:
-    try:
-        from aiter.jit.utils.chip_info import get_cu_num_device
-
-        return get_cu_num_device(device_index)
-    except ImportError:
-        return torch.cuda.get_device_properties(device_index).multi_processor_count
+    return get_cu_num_device(device_index)
 
 
 def auto_num_splits(
@@ -390,19 +380,19 @@ def flydsl_sparse_mla_decode_fp8ds(
             ctas_per_cu=ctas_per_cu,
         )
     split_k = num_splits > 1
-    target = get_rocm_arch()
-    strict = _is_strict_target(arch, target)
-    launcher = _get_launcher(
-        target,
-        strict,
-        device,
-        kernel_heads,
-        mode,
-        bool(has_invalid),
-        split_k,
-        bool(return_lse),
-    )
     with torch.cuda.device(q.device):
+        target = get_rocm_arch()
+        strict = _is_strict_target(arch, target)
+        launcher = _get_launcher(
+            target,
+            strict,
+            device,
+            kernel_heads,
+            mode,
+            bool(has_invalid),
+            split_k,
+            bool(return_lse),
+        )
         stream = torch.cuda.current_stream(q.device)
         if split_k:
             po, pl = _workspace(q, num_splits)

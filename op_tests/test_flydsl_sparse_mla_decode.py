@@ -676,6 +676,9 @@ def test_negative_predicate():
 
 
 def main():
+    test_head_groups_auto_num_splits(2048, 32)
+    test_head_groups_auto_num_splits(256, 4)
+    test_head_groups_dispatch()
     if get_gfx_runtime() not in _ARCHS:
         aiter.logger.warning(
             "Sparse MLA decode unsupported on %s; skipping", get_gfx_runtime()

@@ -411,7 +411,7 @@ def build_sparse_mla_decode_fp8ds_module(
         OUT: fx.Pointer,
         LSE: fx.Pointer,
         splits: fx.Int32,
-        head_group_args: tuple,
+        head_group_args,
         stride_q: fx.Int64,
         stride_qh: fx.Int64,
         stride_o: fx.Int64,
