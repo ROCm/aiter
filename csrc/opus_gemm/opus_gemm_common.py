@@ -3329,19 +3329,6 @@ def _gfx950_co_image_path(entry):
     return os.path.join(root, "gfx950", entry["image_dir"], entry["image"])
 
 
-_MXFP8_DIRECTION_PIPELINES = {
-    "mxfp8_nt": "NT",
-    "mxfp8_nn": "NN",
-    "mxfp8_tt": "TT",
-    "mxfp8_tn": "TN",
-}
-
-
-def mxfp8_direction(entry):
-    """Direction ("NT" / "NN" / "TT" / "TN") of a CO manifest entry, or None."""
-    return _MXFP8_DIRECTION_PIPELINES.get((entry or {}).get("pipeline"))
-
-
 def _load_gfx950_co_kernels(path, require_image=True):
     with open(path) as stream:
         document = json.load(stream)
@@ -3368,10 +3355,6 @@ def _load_gfx950_co_kernels(path, require_image=True):
         "prefetch_b_vgpr": "b_vgpr_co",
         "prefetch_b_vgpr_overlap": "b_vgpr_overlap_co",
         "pingpong_lds": "m_repeat_co",
-        "mxfp8_nt": "mxfp8_nt_4wave_co",
-        "mxfp8_nn": "mxfp8_nn_4wave_co",
-        "mxfp8_tt": "mxfp8_tt_4wave_co",
-        "mxfp8_tn": "mxfp8_tn_4wave_co",
     }
     for entry in entries.values():
         fields = (

@@ -550,6 +550,10 @@ def a8w8_mxfp8_kid_runs(
     limit = (1 << 31) - 1
     if max(M, N, K) > limit:
         return False
+    # A K that is not a multiple of 256: the kernels round it up to a K tile
+    # pair in int32.
+    if K % _MXFP8_K_ALIGN and K > limit - (_MXFP8_K_ALIGN - 1):
+        return False
     # The scales' row stride as launched (the zeroed groups of a ragged K included).
     groups = _a8w8_mxfp8_scale_groups(K)
     b_t = layout[1] == "N"

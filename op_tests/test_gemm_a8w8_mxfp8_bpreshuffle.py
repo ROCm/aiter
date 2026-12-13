@@ -622,6 +622,15 @@ def check_opus_rejects():
     big_k = not a8w8_mxfp8_kid_runs(kids[np_kid], 16, 16, (1 << 32) + 256, 0, "TN")
     assert big_k, "K past int32 accepted"
     rows.append({"case": "K=2^32+256 (TN)", "kid": np_kid, "rejected": big_k})
+    # A K that is not a multiple of 256 is rounded up to a K tile pair in int32.
+    persistent = next(kid for kid, inst in kids.items() if inst.co_variant == "")
+    for kid in (np_kid, persistent):
+        top_k = (1 << 31) - 128
+        runs = a8w8_mxfp8_kid_runs(kids[kid], 16, 16, top_k - 256, 0, "TN")
+        assert runs, f"kid {kid}: K=2^31-384 (TN) not accepted"
+        ragged = not a8w8_mxfp8_kid_runs(kids[kid], 16, 16, top_k, 0, "TN")
+        assert ragged, f"kid {kid}: K=2^31-128 accepted (K + 255 overflows int32)"
+        rows.append({"case": "K=2^31-128 (TN)", "kid": kid, "rejected": ragged})
     # splitk_reduce_kernel runs one row per grid.y block.
     tall_m = 65536
     tall = not a8w8_mxfp8_kid_runs(kids[sk], tall_m, 256, 512, 2)

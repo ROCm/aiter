@@ -4,7 +4,7 @@
 
 import os
 
-from opus_gemm_common import OpusGemmInstance, mxfp8_direction
+from opus_gemm_common import OpusGemmInstance
 
 from codegen.common import (
     WARP_SIZE,
@@ -3219,57 +3219,27 @@ def gen_bmm_mxscale_fused_instance(
     )
 
 
-def _bpreshuffle_arguments(direction="NT"):
-    """Host checks / kargs of a bpreshuffle kernel for an "NT", "NN", "TT" or "TN" layout.
-
-    The first letter is A, the second B (BLAS op): A T = stored [K,M] (M-contiguous),
-    B T = stored [N,K] (K-contiguous), B N = stored [K,N] (N-contiguous)."""
-    if direction == "NT":
-        matrix_check = 'XQ.is_contiguous() && WQ.is_contiguous() && Y.is_contiguous(), "matrix layout differs"'
-        sfa_stride_check = "x_scale.stride(1) == m"
-        sfb_check = ' && w_scale.is_contiguous(), "scale layout differs"'
-        stride_a, stride_b, stride_sfb = "k", "k", "k / 128"
-    else:
-        a_strides = ("1", "m") if direction[0] == "T" else ("k", "1")
-        b_strides = ("k", "1") if direction[1] == "T" else ("1", "n")
-        sfb_strides = ("k / 128", "1") if direction[1] == "T" else ("1", "n / 128")
-        stride_a = "m" if direction[0] == "T" else "k"
-        stride_b = "k" if direction[1] == "T" else "n"
-        stride_sfb = "k / 128" if direction[1] == "T" else "n / 128"
-        matrix_check = (
-            'Y.is_contiguous(), "matrix shape/output layout differs");\n'
-            f"    AITER_CHECK(XQ.stride(-2) == {a_strides[0]} && XQ.stride(-1) == {a_strides[1]} &&\n"
-            f"                WQ.stride(-2) == {b_strides[0]} && WQ.stride(-1) == {b_strides[1]},\n"
-            f'                "{direction} CO expects XQ strides ({a_strides[0]}, {a_strides[1]}) and WQ strides ({b_strides[0]}, {b_strides[1]}); got (",\n'
-            '                XQ.stride(-2), ", ", XQ.stride(-1), ") and (", WQ.stride(-2), ", ", WQ.stride(-1), ")"'
-        )
-        sfa_stride_check = "(k == 128 || x_scale.stride(1) == m)"
-        sfb_check = (
-            " &&\n"
-            f"                (n == 128 || w_scale.stride(0) == {sfb_strides[0]}) && (k == 128 || w_scale.stride(1) == {sfb_strides[1]}),\n"
-            f'                "{direction} CO expects E8M0 scales: x_scale [M,K/128] with column-major bytes (contiguous, as per_group_quant_hip(transpose_scale=True) emits, or a strides (1,M) view), w_scale [N/128,K/128] strides ({sfb_strides[0]}, {sfb_strides[1]})"'
-        )
-    return f"""
+_BPRESHUFFLE_ARGUMENTS = r"""
     AITER_CHECK((XQ.dim() == 2 || XQ.dim() == 3) && WQ.dim() == XQ.dim() && Y.dim() == XQ.dim() &&
                 (XQ.dim() == 2 || (XQ.size(0) == 1 && WQ.size(0) == 1 && Y.size(0) == 1)), "requires GEMM batch=1");
     const int64_t m = XQ.size(-2), n = WQ.size(-2), k = XQ.size(-1);
     AITER_CHECK(m > 0 && n > 0 && k > 0 && m <= INT32_MAX && n <= INT32_MAX && k <= INT32_MAX &&
                 WQ.size(-1) == k && Y.size(-2) == m && Y.size(-1) == n &&
-                {matrix_check});
-    const auto e8m0 = [](const aiter_tensor_t& tensor) {{
+                XQ.is_contiguous() && WQ.is_contiguous() && Y.is_contiguous(), "matrix layout differs");
+    const auto e8m0 = [](const aiter_tensor_t& tensor) {
         return tensor.dtype() == AITER_DTYPE_fp8_e8m0 || tensor.dtype() == AITER_DTYPE_u8;
-    }};
+    };
     AITER_CHECK(e8m0(x_scale) && e8m0(w_scale) && x_scale.dim() == 2 && w_scale.dim() == 2 &&
                 x_scale.size(0) == m && x_scale.size(1) == k / 128 &&
-                (x_scale.is_contiguous() || (x_scale.stride(0) == 1 && {sfa_stride_check})) &&
-                w_scale.size(0) == n / 128 && w_scale.size(1) == k / 128{sfb_check});
-    opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950 args{{}};
+                (x_scale.is_contiguous() || (x_scale.stride(0) == 1 && x_scale.stride(1) == m)) &&
+                w_scale.size(0) == n / 128 && w_scale.size(1) == k / 128 && w_scale.is_contiguous(), "scale layout differs");
+    opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950 args{};
     args.ptr_a = XQ.data_ptr(); args.ptr_b = WQ.data_ptr(); args.ptr_c = Y.data_ptr();
     args.m = m; args.n = n; args.k = k; args.batch = 1;
-    args.stride_a = {stride_a}; args.stride_b = {stride_b}; args.stride_c = n;
+    args.stride_a = k; args.stride_b = k; args.stride_c = n;
     args.stride_a_batch = m * k; args.stride_b_batch = n * k; args.stride_c_batch = int(uint64_t(m) * n);
     args.ptr_sfa = x_scale.data_ptr(); args.ptr_sfb = w_scale.data_ptr();
-    args.stride_sfa = m; args.stride_sfb = {stride_sfb};
+    args.stride_sfa = m; args.stride_sfb = k / 128;
     args.stride_sfa_batch = m * (k / 128); args.stride_sfb_batch = (n / 128) * (k / 128);
 """
 
@@ -3503,7 +3473,7 @@ struct {alias} : {entry["traits"]} {{}};
         host_header=host_header,
         name=k.name,
         workspace_extra=workspace_extra,
-        arguments=_bpreshuffle_arguments(mxfp8_direction(k.bpreshuffle_co) or "NT"),
+        arguments=_BPRESHUFFLE_ARGUMENTS,
         body=body,
     )
     write_if_changed(os.path.join(cg.impl_path, f"{k.name}.cuh"), source)
@@ -3591,7 +3561,10 @@ def gen_a8w8_mxfp8_co_instance(
         # The kernel runs ceil(K / {2 * k.B_K}) * 2 K tiles of 4 scale groups each. The groups past K / 32 multiply
         # whatever follows the operands' K bytes (the next row, or zero past the buffer range), so their scales must
         # be 0x00 (2^-127 each: the products underflow to 0): scales of a ragged K have every group of those tiles.
-        k_groups_code = f"""const int k_groups = K % {2 * k.B_K} == 0 ? K / 32 : (K + {2 * k.B_K - 1}) / {2 * k.B_K} * {2 * k.B_K // 32};
+        # The kernel and k_groups round such a K up to a K tile pair in int32.
+        k_groups_code = f"""AITER_CHECK(K % {2 * k.B_K} == 0 || K <= INT_MAX - {2 * k.B_K - 1},
+                "{k.name}: K=", K, " is not a multiple of {2 * k.B_K} and exceeds INT_MAX - {2 * k.B_K - 1}");
+    const int k_groups = K % {2 * k.B_K} == 0 ? K / 32 : (K + {2 * k.B_K - 1}) / {2 * k.B_K} * {2 * k.B_K // 32};
     AITER_CHECK(x_scale.size(-1) >= k_groups && w_scale.size(-1) >= k_groups,
                 "{k.name}: K=", K, " is not a multiple of {2 * k.B_K}: x_scale / w_scale need ", k_groups,
                 " columns, those past ceil(K / 32) = ", (K + 31) / 32, " on 0x00 (got ", x_scale.size(-1), " / ",
