@@ -3,13 +3,6 @@
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
-from aiter.ops.triton.utils._triton.arch_info import get_arch
-
-
-def fp4_wmma_m():
-    # gfx1250-strict has no v_wmma_scale_f32_32x16x128_f4, so use v_wmma_scale_f32_16x16x128_f8f6f4.
-    return 16 if get_arch() == "gfx1250-strict" else 32
-
 
 def create_store_layout(BLOCK_N, num_warps, elem_bits=16):
     """Blocked layout for a coalesced register store: 16-byte vectors along N."""

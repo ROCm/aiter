@@ -7,9 +7,9 @@ from triton.experimental import gluon
 from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
     create_store_layout,
     depreshuffle_b,
-    fp4_wmma_m,
     store_tile_from_registers,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 SCALE_GROUP_ELEMS = 32
@@ -76,13 +76,16 @@ def _build_gemm_afp4wfp4_preshuffle_layouts(
         warp_bases = [[1, 0], [0, 1], [2, 0]]
         reg_bases = []
 
+    # gfx1250-strict has no 32x16x128 FP4 WMMA, so it runs the 16x16x128 f8f6f4 one.
+    wmma_m = 16 if get_arch() == "gfx1250-strict" else 32
+
     # e2m1 uses instr_shape [16,16,64] for operands
     wmma_layout = gl.amd.AMDWMMALayout(
         version=3,
         transposed=True,
         warp_bases=warp_bases,
         reg_bases=reg_bases,
-        instr_shape=[fp4_wmma_m(), 16, 64],
+        instr_shape=[wmma_m, 16, 64],
         cga_layout=cga_layout,
     )
 
@@ -91,7 +94,7 @@ def _build_gemm_afp4wfp4_preshuffle_layouts(
         transposed=True,
         warp_bases=warp_bases,
         reg_bases=reg_bases,
-        instr_shape=[fp4_wmma_m(), 16, 128],
+        instr_shape=[wmma_m, 16, 128],
         cga_layout=cga_layout,
     )
 
