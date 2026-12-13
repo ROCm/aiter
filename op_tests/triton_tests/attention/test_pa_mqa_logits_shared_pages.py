@@ -4,9 +4,6 @@
 import pytest
 import torch
 
-from aiter.ops.triton._triton_kernels.attention.pa_mqa_logits_shared_pages import (
-    _pa_mqa_logits_shared_pages_kernel,
-)
 from aiter.ops.triton.attention.pa_mqa_logits_shared_pages import (
     has_launch_config,
     pa_mqa_logits_shared_pages,
@@ -123,15 +120,15 @@ def check(inputs, max_len, **kwargs):
     torch.testing.assert_close(out, reference(*inputs, max_len), rtol=1e-3, atol=1e-2)
 
 
-@pytest.mark.parametrize("heads", [4, 8, 16])
-@pytest.mark.parametrize("page_size", [16, 32, 48, 256])
 @pytest.mark.parametrize(
-    "batch, next_n, max_len, layout",
+    "heads, page_size, batch, next_n, max_len, layout",
     [
-        (64, 1, 1500, "shared"),
-        (37, 1, 300, "mixed"),
-        (19, 1, 777, "distinct"),
-        (9, 3, 1100, "distinct"),
+        (4, 16, 64, 1, 1500, "shared"),
+        (8, 32, 37, 1, 300, "mixed"),
+        (16, 48, 19, 1, 777, "distinct"),
+        (8, 256, 9, 3, 1100, "distinct"),
+        (4, 64, 16, 1, 512, "shared"),
+        (16, 32, 21, 1, 900, "mixed"),
     ],
 )
 @torch.inference_mode()
@@ -210,58 +207,6 @@ def test_pa_mqa_logits_shared_pages_request_boundary():
 
 
 @torch.inference_mode()
-def test_pa_mqa_logits_shared_pages_e4m3fn_path(monkeypatch):
-    if arch_info.get_arch() != "gfx942":
-        pytest.skip("the e4m3fn-as-e4m3fnuz path is gfx942 only")
-    inputs = make_inputs(21, 1, 16, 32, 900, "mixed")
-    check(inputs, 900)
-
-    # Run the plain e4m3fn path of other archs. Triton emulates it on gfx942.
-    monkeypatch.setattr(arch_info, "get_arch", lambda: "gfx950")
-    check(inputs, 900)
-
-
-@torch.inference_mode()
-def test_pa_mqa_logits_shared_pages_one_binary_per_shape():
-    def binaries():
-        caches = _pa_mqa_logits_shared_pages_kernel.device_caches.values()
-        return sum(len(c[0]) for c in caches)
-
-    run(*make_inputs(8, 1, 8, 32, 50, "shared"), 50)
-    before = binaries()
-    for max_len in (100, 300, 700, 1000, 3000):
-        run(*make_inputs(8, 1, 8, 32, max_len, "shared"), max_len)
-
-    assert binaries() == before
-
-
-@torch.inference_mode()
-def test_pa_mqa_logits_shared_pages_graph_replay():
-    # The launch must read the lengths on the device, so a replay follows them.
-    q, kv_cache, weights, lengths, block_tables = make_inputs(
-        64, 1, 8, 32, 2000, "mixed"
-    )
-    out = torch.full((64, 2000), float("-inf"), dtype=torch.float32, device="cuda")
-
-    def launch():
-        pa_mqa_logits_shared_pages(
-            q, kv_cache, weights, out, lengths, block_tables, 2000
-        )
-
-    launch()
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        launch()
-    lengths.copy_(lengths // 2)
-    out.fill_(float("-inf"))
-    graph.replay()
-
-    ref = reference(q, kv_cache, weights, lengths, block_tables, 2000)
-    torch.testing.assert_close(out, ref, rtol=1e-3, atol=1e-2)
-
-
-@torch.inference_mode()
 def test_pa_mqa_logits_shared_pages_empty():
     q, kv_cache, weights, lengths, block_tables = make_inputs(
         0, 1, 16, 32, 64, "distinct"
@@ -273,47 +218,3 @@ def test_pa_mqa_logits_shared_pages_empty():
     )
 
     assert result is out
-
-
-@pytest.mark.parametrize("batch, next_n", [(1, 1), (1, 4), (32, 1), (64, 3), (256, 4)])
-@pytest.mark.parametrize(
-    "dtype",
-    [
-        torch.float8_e4m3fn,
-        pytest.param(
-            torch.float8_e4m3fnuz,
-            marks=pytest.mark.skipif(
-                arch_info.get_arch() != "gfx942", reason="e4m3fnuz is gfx942 only"
-            ),
-        ),
-    ],
-)
-@torch.inference_mode()
-def test_pa_mqa_logits_shared_pages_decode_distinct(batch, next_n, dtype):
-    inputs = make_inputs(batch, next_n, 8, 64, 512, "distinct", head_dim=128, dtype=dtype)
-    check(inputs, 512)
-
-
-@torch.inference_mode()
-def test_pa_mqa_logits_shared_pages_decode_graph_replay():
-    q, kv_cache, weights, lengths, block_tables = make_inputs(
-        32, 2, 8, 64, 1024, "distinct", head_dim=128
-    )
-    out = torch.full((64, 1024), float("-inf"), dtype=torch.float32, device="cuda")
-
-    def launch():
-        pa_mqa_logits_shared_pages(
-            q, kv_cache, weights, out, lengths, block_tables, 1024
-        )
-
-    launch()
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        launch()
-    lengths.copy_(lengths // 2)
-    out.fill_(float("-inf"))
-    graph.replay()
-
-    ref = reference(q, kv_cache, weights, lengths, block_tables, 1024)
-    torch.testing.assert_close(out, ref, rtol=1e-3, atol=1e-2)

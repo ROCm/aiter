@@ -23,10 +23,6 @@ _pa_mqa_logits_shared_pages_kernel_repr = make_kernel_repr(
 _pa_mqa_logits_shared_pages_rows_kernel_repr = make_kernel_repr(
     "_pa_mqa_logits_shared_pages_rows_kernel", _REPR_KEYS
 )
-_pa_mqa_logits_shared_pages_decode_kernel_repr = make_kernel_repr(
-    "_pa_mqa_logits_shared_pages_decode_kernel",
-    [k for k in _REPR_KEYS if k != "BLOCK_R"],
-)
 
 
 @triton.jit
@@ -73,6 +69,58 @@ def _block_rows(row_start, Lengths, ROWS, LENGTH_STRIDE, REGIONS, NEXT_N, BLOCK_
     max_len = tl.max(limit, 0)
     lead_batch = tl.max(tl.where(limit == max_len, batch, 0), 0)
     return rows, row_ok, batch, limit, max_len, lead_batch
+
+
+@triton.jit
+def _score_kv_tile(
+    query,
+    weights,
+    KV,
+    Table,
+    Output_ptr,
+    out_mask,
+    batch_idx,
+    region,
+    valid,
+    d,
+    KV_PAGE: tl.constexpr,
+    TABLE_ROW,
+    TABLE_COL: tl.constexpr,
+    HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    TILE: tl.constexpr,
+    READ_FNUZ: tl.constexpr,
+    FN_AS_FNUZ: tl.constexpr,
+):
+    """Load one key tile from ``Table[batch_idx]``, score against ``query``, and store."""
+    pages = tl.load(
+        Table + batch_idx * TABLE_ROW + (region // PAGE_SIZE) * TABLE_COL,
+        valid,
+        other=0,
+    )
+    key = _load_fp8(
+        KV
+        + pages.to(tl.int64)[None, :] * KV_PAGE
+        + (region % PAGE_SIZE)[None, :] * HEAD_DIM
+        + d[:, None],
+        valid[None, :],
+        READ_FNUZ,
+        FN_AS_FNUZ,
+    )
+    dot = tl.dot(query, key, out_dtype=tl.float32)
+    if FN_AS_FNUZ:
+        dot = dot * 4.0
+    dot = tl.maximum(dot, 0.0) * weights[:, None]
+    if BLOCK_R > 1:
+        summed = tl.sum(tl.reshape(dot, (BLOCK_R, HEADS, TILE)), 1)
+        scales = _load_scales(KV, pages, region, valid, KV_PAGE, PAGE_SIZE, HEAD_DIM)
+        tl.store(Output_ptr + region[None, :], summed * scales[None, :], out_mask)
+    else:
+        summed = tl.sum(dot, 0)
+        scales = _load_scales(KV, pages, region, valid, KV_PAGE, PAGE_SIZE, HEAD_DIM)
+        tl.store(Output_ptr + region, summed * scales, out_mask)
 
 
 @triton.jit(
@@ -140,32 +188,27 @@ def _pa_mqa_logits_shared_pages_kernel(
         if t * TILE < max_len:
             region = t * TILE + tl.arange(0, TILE)
             valid = region < max_len
-            pages = tl.load(
-                Table + lead_batch * TABLE_ROW + (region // PAGE_SIZE) * TABLE_COL,
+            _score_kv_tile(
+                query,
+                weights,
+                KV,
+                Table,
+                out_rows,
+                row_ok[:, None] & (region[None, :] < limit[:, None]),
+                lead_batch,
+                region,
                 valid,
-                other=0,
-            )
-            key = _load_fp8(
-                KV
-                + pages.to(tl.int64)[None, :] * KV_PAGE
-                + (region % PAGE_SIZE)[None, :] * HEAD_DIM
-                + d[:, None],
-                valid[None, :],
+                d,
+                KV_PAGE,
+                TABLE_ROW,
+                TABLE_COL,
+                HEADS,
+                HEAD_DIM,
+                PAGE_SIZE,
+                BLOCK_R,
+                TILE,
                 READ_FNUZ,
                 FN_AS_FNUZ,
-            )
-            dot = tl.dot(query, key, out_dtype=tl.float32)
-            if FN_AS_FNUZ:
-                dot = dot * 4.0
-            dot = tl.maximum(dot, 0.0) * weights[:, None]
-            summed = tl.sum(tl.reshape(dot, (BLOCK_R, HEADS, TILE)), 1)
-            scales = _load_scales(
-                KV, pages, region, valid, KV_PAGE, PAGE_SIZE, HEAD_DIM
-            )
-            tl.store(
-                out_rows + region[None, :],
-                summed * scales[None, :],
-                row_ok[:, None] & (region[None, :] < limit[:, None]),
             )
 
 
@@ -245,20 +288,6 @@ def _pa_mqa_logits_shared_pages_rows_kernel(
                             Lengths, b, row, True, LENGTH_STRIDE, REGIONS, NEXT_N
                         )
                         valid = region < length
-                        pages = tl.load(
-                            Table + b * TABLE_ROW + (region // PAGE_SIZE) * TABLE_COL,
-                            valid,
-                            other=0,
-                        )
-                        key = _load_fp8(
-                            KV
-                            + pages.to(tl.int64)[None, :] * KV_PAGE
-                            + (region % PAGE_SIZE)[None, :] * HEAD_DIM
-                            + d[:, None],
-                            valid[None, :],
-                            READ_FNUZ,
-                            FN_AS_FNUZ,
-                        )
                         query = _load_fp8(
                             Q
                             + b.to(tl.int64) * Q_BATCH
@@ -272,98 +301,25 @@ def _pa_mqa_logits_shared_pages_rows_kernel(
                         weights = tl.load(
                             W + row.to(tl.int64) * W_ROW + h * W_HEAD, h_ok, 0.0
                         )
-                        dot = tl.dot(query, key, out_dtype=tl.float32)
-                        if FN_AS_FNUZ:
-                            dot = dot * 4.0
-                        summed = tl.sum(tl.maximum(dot, 0.0) * weights[:, None], 0)
-                        scales = _load_scales(
-                            KV, pages, region, valid, KV_PAGE, PAGE_SIZE, HEAD_DIM
-                        )
-                        tl.store(
-                            Output + row.to(tl.int64) * OUT_ROW + region,
-                            summed * scales,
+                        _score_kv_tile(
+                            query,
+                            weights,
+                            KV,
+                            Table,
+                            Output + row.to(tl.int64) * OUT_ROW,
                             valid,
+                            b,
+                            region,
+                            valid,
+                            d,
+                            KV_PAGE,
+                            TABLE_ROW,
+                            TABLE_COL,
+                            HEADS,
+                            HEAD_DIM,
+                            PAGE_SIZE,
+                            1,
+                            TILE,
+                            READ_FNUZ,
+                            FN_AS_FNUZ,
                         )
-
-
-@triton.jit(
-    repr=_pa_mqa_logits_shared_pages_decode_kernel_repr,
-    do_not_specialize=["ROWS", "TABLE_ROW", "OUT_ROW", "REGIONS"],
-)
-def _pa_mqa_logits_shared_pages_decode_kernel(
-    Q,
-    KV,
-    W,
-    Lengths,
-    Table,
-    Output,
-    ROWS,
-    Q_BATCH: tl.constexpr,
-    Q_NEXT: tl.constexpr,
-    Q_HEAD: tl.constexpr,
-    W_ROW: tl.constexpr,
-    W_HEAD: tl.constexpr,
-    KV_PAGE: tl.constexpr,
-    TABLE_ROW,
-    TABLE_COL: tl.constexpr,
-    LENGTH_STRIDE: tl.constexpr,
-    OUT_ROW,
-    REGIONS,
-    NEXT_N: tl.constexpr,
-    HEADS: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    PAGE_SIZE: tl.constexpr,
-    TILE: tl.constexpr,
-    TILES_PER_PROGRAM: tl.constexpr,
-    READ_FNUZ: tl.constexpr,
-    FN_AS_FNUZ: tl.constexpr,
-    DOT_M: tl.constexpr,
-):
-    """Score one query row per program across its own page table."""
-    row = tl.program_id(0)
-    first_tile = tl.program_id(1) * TILES_PER_PROGRAM
-    b = row // NEXT_N
-    length = _visible_keys(Lengths, b, row, True, LENGTH_STRIDE, REGIONS, NEXT_N)
-    d = tl.arange(0, HEAD_DIM)
-    h = tl.arange(0, DOT_M)
-    h_ok = h < HEADS
-
-    query = _load_fp8(
-        Q
-        + b.to(tl.int64) * Q_BATCH
-        + (row % NEXT_N) * Q_NEXT
-        + h[:, None] * Q_HEAD
-        + d[None, :],
-        h_ok[:, None],
-        READ_FNUZ,
-        FN_AS_FNUZ,
-    )
-    weights = tl.load(W + row.to(tl.int64) * W_ROW + h * W_HEAD, h_ok, 0.0)
-    out_row = Output + row.to(tl.int64) * OUT_ROW
-
-    for t in range(first_tile, first_tile + TILES_PER_PROGRAM):
-        if t * TILE < length:
-            region = t * TILE + tl.arange(0, TILE)
-            valid = region < length
-            pages = tl.load(
-                Table + b * TABLE_ROW + (region // PAGE_SIZE) * TABLE_COL,
-                valid,
-                other=0,
-            )
-            key = _load_fp8(
-                KV
-                + pages.to(tl.int64)[None, :] * KV_PAGE
-                + (region % PAGE_SIZE)[None, :] * HEAD_DIM
-                + d[:, None],
-                valid[None, :],
-                READ_FNUZ,
-                FN_AS_FNUZ,
-            )
-            dot = tl.dot(query, key, out_dtype=tl.float32)
-            if FN_AS_FNUZ:
-                dot = dot * 4.0
-            summed = tl.sum(tl.maximum(dot, 0.0) * weights[:, None], 0)
-            scales = _load_scales(
-                KV, pages, region, valid, KV_PAGE, PAGE_SIZE, HEAD_DIM
-            )
-            tl.store(out_row + region, summed * scales, valid)

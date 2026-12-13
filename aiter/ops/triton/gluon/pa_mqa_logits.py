@@ -57,6 +57,16 @@ def _sum_combine(a, b):
 
 
 @gluon.jit
+def _flush_e4m3fn_neg_zero(x, FN_AS_FNUZ: gl.constexpr):
+    if FN_AS_FNUZ:
+        # e4m3fn 0x80 (-0.0) is NaN in e4m3fnuz; flush to +0 before MFMA.
+        val = tl.where(x == 0x80, 0, x).to(tl.uint8).to(tl.float8e4b8, bitcast=True)
+    else:
+        val = x
+    return val
+
+
+@gluon.jit
 def _load_persistent_mqa_tile(cta_info, pid, next_n, ChunkK: gl.constexpr):
     row = gl.load(cta_info + pid * 4)
     start = gl.load(cta_info + pid * 4 + 1) * ChunkK
@@ -122,6 +132,8 @@ def _gluon_deepgemm_fp8_paged_mqa_logits(
     PERSISTENT: gl.constexpr = False,
     PERSISTENT_NEXT_N: gl.constexpr = 1,
     ContextLenStride: gl.constexpr = 1,
+    MASK_HEADS: gl.constexpr = False,
+    FN_AS_FNUZ: gl.constexpr = False,
 ):
     IS_GFX1250: gl.constexpr = ARCH == "gfx1250" or ARCH == "gfx1250-strict"
     if PERSISTENT:
@@ -232,25 +244,41 @@ def _gluon_deepgemm_fp8_paged_mqa_logits(
     # ===---------------------------------------------------
     # Pipeline Start
     # ===---------------------------------------------------
-    q = gl.amd.cdna3.buffer_load(
-        ptr=Q_buffer,
-        offsets=pid_batch * stride_q_batch
+    q_head_idx = pid_q_head * ChunkQ + gl.arange(
+        0, ChunkQ, layout=gl.SliceLayout(1, layout_q)
+    )
+    q_offsets = (
+        pid_batch * stride_q_batch
         + pid_next_n * stride_q_next_n
-        + (
-            (
-                pid_q_head * ChunkQ
-                + gl.arange(0, ChunkQ, layout=gl.SliceLayout(1, layout_q))
-            )
-            * stride_q_heads
-        )[:, None]
-        + gl.arange(0, HiddenDim, layout=gl.SliceLayout(0, layout_q))[None, :],
+        + (q_head_idx * stride_q_heads)[:, None]
+        + gl.arange(0, HiddenDim, layout=gl.SliceLayout(0, layout_q))[None, :]
     )
-    scale_weight = gl.amd.cdna3.buffer_load(
-        ptr=weights,
-        offsets=(pid_batch * next_n + pid_next_n) * stride_w_batch
-        + pid_q_head * ChunkQ
-        + gl.arange(0, ChunkQ, layout=layout_scale),
-    )
+    if MASK_HEADS:
+        q = gl.amd.cdna3.buffer_load(
+            ptr=Q_buffer,
+            offsets=q_offsets,
+            mask=(q_head_idx < heads_num)[:, None],
+        )
+    else:
+        q = gl.amd.cdna3.buffer_load(
+            ptr=Q_buffer,
+            offsets=q_offsets,
+        )
+    q = _flush_e4m3fn_neg_zero(q, FN_AS_FNUZ)
+
+    w_head_idx = pid_q_head * ChunkQ + gl.arange(0, ChunkQ, layout=layout_scale)
+    w_offsets = (pid_batch * next_n + pid_next_n) * stride_w_batch + w_head_idx
+    if MASK_HEADS:
+        scale_weight = gl.amd.cdna3.buffer_load(
+            ptr=weights,
+            offsets=w_offsets,
+            mask=w_head_idx < heads_num,
+        )
+    else:
+        scale_weight = gl.amd.cdna3.buffer_load(
+            ptr=weights,
+            offsets=w_offsets,
+        )
 
     # Bound the prologue prefetch in BOTH directions. The lower bound keeps
     # the residual_context look-back in range; the upper bounds -- the
@@ -359,7 +387,7 @@ def _gluon_deepgemm_fp8_paged_mqa_logits(
         ] * HiddenDim
     # The KV strides are 64-bit, so a cache past the 2 GiB buffer descriptor
     # range still addresses correctly. Global pointers, not buffer loads.
-    k_next = gl.load(KV_buffer + kv_offsets)
+    k_next = _flush_e4m3fn_neg_zero(gl.load(KV_buffer + kv_offsets), FN_AS_FNUZ)
     context_kv_scale_idx_next = tl.where(
         mask_kv_scale_next, context_kv_scale_idx_next, 0
     )
@@ -490,6 +518,8 @@ def _gluon_deepgemm_fp8_paged_mqa_logits(
             o = gl.amd.gfx1250.wmma(mfma_q, mfma_k, zero)
         else:
             o = gl.amd.cdna3.mfma(mfma_q, mfma_k, zero)
+        if FN_AS_FNUZ:
+            o = o * 4.0
         o = o * k_scale_f[None, :]
 
         #!=----------------------------
@@ -503,7 +533,7 @@ def _gluon_deepgemm_fp8_paged_mqa_logits(
             kv_offsets += kv_inblk_bytes
         elif KVBlockSize > 1:
             kv_offsets += (logical_kv_idx_next % KVBlockSize)[:, None] * HiddenDim
-        k_next = gl.load(KV_buffer + kv_offsets)
+        k_next = _flush_e4m3fn_neg_zero(gl.load(KV_buffer + kv_offsets), FN_AS_FNUZ)
         o = gl.maximum(o, 0.0)
         o = o * scale_weight[:, None]
 
@@ -545,6 +575,8 @@ def _gluon_deepgemm_fp8_paged_mqa_logits(
         o = gl.amd.gfx1250.wmma(mfma_q, mfma_k, zero)
     else:
         o = gl.amd.cdna3.mfma(mfma_q, mfma_k, zero)
+    if FN_AS_FNUZ:
+        o = o * 4.0
 
     o = o * k_scale_f[None, :]
     o = gl.maximum(o, 0.0)

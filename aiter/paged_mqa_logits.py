@@ -42,8 +42,7 @@ The ``context_len`` column only records which lengths a row was tuned over
 A batch size with no row uses the row of the largest tuned batch size below it;
 a shape with no row at all uses Gluon with ``ChunkK=256, WavePerEU=2``. A
 FlyDSL or Triton row the kernel cannot run uses that row's Gluon knobs, and
-those defaults when the row stored zeros. A ``float8_e4m3fn`` query on gfx942
-always goes to the Triton backend, the only one that reads it.
+those defaults when the row stored zeros. On gfx942, non-preshuffle Gluon also accepts ``float8_e4m3fn`` queries.
 """
 
 from __future__ import annotations
@@ -211,6 +210,26 @@ def flydsl_split_kv(batch_size: int, max_model_len: int, wg_per_cu: int, device)
     return max(1, min(pages, math.ceil(total_cu * wg_per_cu / batch_size)))
 
 
+def gluon_supports(q_fp8, kv_cache, weights, Preshuffle, KVBlockSize) -> bool:
+    """Whether Gluon ``deepgemm_fp8_paged_mqa_logits`` can serve this call."""
+    if q_fp8.dim() != 4:
+        return False
+    gfx = get_gfx_runtime()
+    if q_fp8.dtype == dtypes.fp8:
+        return True
+    # On gfx942, non-preshuffle Gluon also handles float8_e4m3fn for few heads (4/8/16).
+    from aiter.ops.triton.attention import pa_mqa_logits_shared_pages as shared
+
+    _, _, heads, head_dim = q_fp8.shape
+    return (
+        gfx == "gfx942"
+        and not Preshuffle
+        and q_fp8.dtype == torch.float8_e4m3fn
+        and heads in shared.SUPPORTED_HEADS
+        and head_dim in shared.SUPPORTED_HEAD_DIMS
+    )
+
+
 def triton_supports(q_fp8, kv_cache, weights, Preshuffle, KVBlockSize) -> bool:
     """Whether the Triton ``pa_mqa_logits_shared_pages`` kernel can serve this call."""
     if Preshuffle or q_fp8.dim() != 4:
@@ -338,12 +357,20 @@ def paged_mqa_logits(
     batch_size, next_n, heads, head_dim = q_fp8.shape
     args = (q_fp8, kv_cache, weights, Preshuffle, KVBlockSize)
     if q_fp8.dtype != dtypes.fp8:
-        if not triton_supports(*args):
+        if not gluon_supports(*args) and not triton_supports(*args):
             raise ValueError(
                 f"paged_mqa_logits: no backend takes a {q_fp8.dtype} query of "
                 f"shape {tuple(q_fp8.shape)} on {get_gfx_runtime()}"
             )
-        config = dict(TRITON_CONFIG)
+        # Prefer Triton shared-pages for large prefill chunks; use Gluon for decode.
+        if triton_supports(*args) and batch_size * next_n > 1024:
+            config = dict(TRITON_CONFIG)
+        elif gluon_supports(*args):
+            config = get_paged_mqa_logits_config(
+                batch_size, next_n, heads, head_dim, KVBlockSize, bool(Preshuffle)
+            )
+        else:
+            config = dict(TRITON_CONFIG)
     else:
         config = get_paged_mqa_logits_config(
             batch_size, next_n, heads, head_dim, KVBlockSize, bool(Preshuffle)

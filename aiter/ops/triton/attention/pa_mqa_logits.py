@@ -331,6 +331,8 @@ def _compile_deepgemm_fp8_paged_mqa_logits(
     Persistent: bool = False,
     NextN: int = 1,
     ContextLenStride: int = 1,
+    MaskHeads: bool = False,
+    FnAsFnuz: bool = False,
 ):
     gfx_version = get_gfx()
     assert gfx_version in _GLUON_PA_MQA_LOGITS_ARCHS
@@ -366,7 +368,11 @@ def _compile_deepgemm_fp8_paged_mqa_logits(
 
     # gfx942 uses the AMD fnuz e4m3 variant (*fp8e4b8); gfx950 and gfx1250 use
     # the OCP/IEEE e4m3 variant (*fp8e4nv), matching utils.types.get_fp8_dtypes.
-    gfx_fp8_pointer = "*fp8e4b8" if gfx_version == "gfx942" else "*fp8e4nv"
+    # When FnAsFnuz is set on gfx942, load e4m3fn bytes as *u8 so 0x80 (-0.0)
+    # can be flushed to 0 before bitcasting to fp8e4b8.
+    gfx_fp8_pointer = (
+        "*u8" if FnAsFnuz else ("*fp8e4b8" if gfx_version == "gfx942" else "*fp8e4nv")
+    )
 
     fn_signature = {
         "batch_size": "i32",
@@ -415,6 +421,12 @@ def _compile_deepgemm_fp8_paged_mqa_logits(
     if VarCtxOpt and triton_version >= Version("3.5.0"):
         fn_signature["UseBufferLoad"] = "constexpr"
     fn_signature["ContextLenStride"] = "constexpr"
+    extra_constexpr = {}
+    if not Preshuffle and triton_version >= Version("3.5.0"):
+        fn_signature["MASK_HEADS"] = "constexpr"
+        fn_signature["FN_AS_FNUZ"] = "constexpr"
+        extra_constexpr["MASK_HEADS"] = MaskHeads
+        extra_constexpr["FN_AS_FNUZ"] = FnAsFnuz
 
     effective_wave_per_eu = 1 if is_gfx1250 and not Preshuffle else WavePerEU
     effective_num_warps = 1 if is_gfx1250 and Preshuffle else 4
@@ -469,9 +481,10 @@ def _compile_deepgemm_fp8_paged_mqa_logits(
             ),
             **persistent_constexpr,
             "ContextLenStride": ContextLenStride,
+            **extra_constexpr,
         },
         attrs={
-            (2,): [["tt.divisibility", 16]],  # heads_num
+            **({} if MaskHeads else {(2,): [["tt.divisibility", 16]]}),  # heads_num
             (3,): [["tt.divisibility", 16], ["tt.pointer_range", 32]],  # Q_buffer
             (4,): [["tt.divisibility", 16]],  # stride_q_batch
             (5,): [["tt.divisibility", 16]],  # stride_q_next_n
@@ -508,7 +521,8 @@ def _compile_deepgemm_fp8_paged_mqa_logits(
             f"_persistent_n{NextN}" if Persistent else "_varctx" if VarCtxOpt else ""
         )
         stride_suffix = f"_S{ContextLenStride}" if ContextLenStride != 1 else ""
-        kernel_str = f"paged_mqa_logits{preshuffle_suffix}{varctx_suffix}{stride_suffix}_{ChunkQ}x{ChunkK}x{HiddenDim}_B{KVBlockSize}P{padded_str}W{WavePerEU}"
+        fn_suffix = "_fn" if FnAsFnuz else ""
+        kernel_str = f"paged_mqa_logits{preshuffle_suffix}{varctx_suffix}{stride_suffix}{fn_suffix}_{ChunkQ}x{ChunkK}x{HiddenDim}_B{KVBlockSize}P{padded_str}W{WavePerEU}"
         if VarCtxOpt and triton_version >= Version("3.5.0") and not UseBufferLoad:
             kernel_str += "_kv64"
         metadata_pth = f"{AITER_TRITON_CONFIGS_PATH}/paged_mqa_logits/aot/{kernel_str}"
@@ -779,7 +793,10 @@ def deepgemm_fp8_paged_mqa_logits(
         kv_cache[..., : KVBlockSize * hidden_dim],
         kv_cache[..., KVBlockSize * hidden_dim :],
     )
-    kv_cache_fp8 = kv_cache_fp8.view(dtypes.fp8)
+    fn_as_fnuz = (
+        not Preshuffle and get_gfx() == "gfx942" and q_fp8.dtype == torch.float8_e4m3fn
+    )
+    kv_cache_fp8 = kv_cache_fp8.view(torch.uint8 if fn_as_fnuz else dtypes.fp8)
     kv_cache_scale = kv_cache_scale.view(torch.float32)
 
     if VarCtxSchedule is not None and get_gfx() in ("gfx1250", "gfx1250-strict"):
@@ -803,8 +820,15 @@ def deepgemm_fp8_paged_mqa_logits(
 
     if enable_gluon_pa_mqa_logits:
         is_padded_mode = kv_cache_fp8.stride(0) % 16 == 0
+        is_gfx1250 = get_gfx() in ("gfx1250", "gfx1250-strict")
+        # Gluon layout_q requires ChunkQ >= ThreadsPerCTA / (HiddenDim / 16)
+        # so ValQMPerThread >= 1 (32 at D=128, 16 at D=256 on 64-wide CDNA).
+        min_chunk_q = (128 if is_gfx1250 else 256) // (hidden_dim // 16)
+        chunk_q = max(heads, min_chunk_q) if not Preshuffle else heads
+        mask_heads = chunk_q != heads
+        q_arg = q_fp8.view(torch.uint8) if fn_as_fnuz else q_fp8
         kernel = _compile_deepgemm_fp8_paged_mqa_logits(
-            ChunkQ=heads,
+            ChunkQ=chunk_q,
             ChunkK=ChunkK,
             Preshuffle=Preshuffle,
             KVBlockSize=KVBlockSize,
@@ -816,6 +840,8 @@ def deepgemm_fp8_paged_mqa_logits(
             Persistent=Persistent,
             NextN=next_n if Persistent else 1,
             ContextLenStride=ctx_stride,
+            MaskHeads=mask_heads,
+            FnAsFnuz=fn_as_fnuz,
         )
         if triton_version >= Version("3.5.0"):
             cdna_version = get_cdna_version()
@@ -823,7 +849,7 @@ def deepgemm_fp8_paged_mqa_logits(
                 batch_size,
                 next_n,
                 heads,
-                q_fp8,
+                q_arg,
                 q_fp8.stride(0),
                 q_fp8.stride(1),
                 q_fp8.stride(2),
@@ -846,7 +872,7 @@ def deepgemm_fp8_paged_mqa_logits(
                     else VarCtxSchedule if VarCtxOpt else SplitKV
                 ),
                 # constexpr
-                heads,
+                chunk_q,
                 ChunkK,
                 KVBlockSize,
                 hidden_dim,
@@ -858,6 +884,7 @@ def deepgemm_fp8_paged_mqa_logits(
                     else (Persistent, next_n if Persistent else 1)
                 ),
                 ctx_stride,
+                *((mask_heads, fn_as_fnuz) if not Preshuffle else ()),
             )
         else:  #  load AOT compiled gluon kernel
             assert triton_version < Version(

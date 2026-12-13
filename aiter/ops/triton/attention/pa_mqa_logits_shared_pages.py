@@ -7,7 +7,6 @@ import torch
 import triton
 
 from aiter.ops.triton._triton_kernels.attention.pa_mqa_logits_shared_pages import (
-    _pa_mqa_logits_shared_pages_decode_kernel,
     _pa_mqa_logits_shared_pages_kernel,
     _pa_mqa_logits_shared_pages_rows_kernel,
 )
@@ -139,24 +138,8 @@ def pa_mqa_logits_shared_pages(
         "FN_AS_FNUZ": is_gfx942 and q_fp8.dtype == torch.float8_e4m3fn,
     }
 
+    rows_config = _launch_config("_pa_mqa_logits_shared_pages_rows_kernel") or config
     block_r = config.kwargs["BLOCK_M"] // heads
-    decode_config = _launch_config("_pa_mqa_logits_shared_pages_decode_kernel")
-    if decode_config is not None and next_n <= 4 and rows <= 1024:
-        tile = decode_config.kwargs["TILE"]
-        tiles_per_program = decode_config.kwargs["TILES_PER_PROGRAM"]
-        tiles = triton.cdiv(max_model_len, tile)
-        grid = (rows, triton.cdiv(tiles, tiles_per_program))
-        _pa_mqa_logits_shared_pages_decode_kernel[grid](
-            *args,
-            **meta,
-            TILE=tile,
-            TILES_PER_PROGRAM=tiles_per_program,
-            DOT_M=max(heads, 16),
-            num_warps=decode_config.num_warps,
-            num_stages=decode_config.num_stages,
-        )
-        return out_logits
-
     tile = config.kwargs["TILE"]
     tiles_per_program = config.kwargs["TILES_PER_PROGRAM"]
     tiles = triton.cdiv(max_model_len, tile)
@@ -171,6 +154,10 @@ def pa_mqa_logits_shared_pages(
         *args, **shared_meta, num_warps=config.num_warps, num_stages=config.num_stages
     )
     _pa_mqa_logits_shared_pages_rows_kernel[grid](
-        *args, **shared_meta, DOT_M=max(heads, 16), num_warps=4
+        *args,
+        **shared_meta,
+        DOT_M=max(heads, 16),
+        num_warps=rows_config.num_warps,
+        num_stages=rows_config.num_stages,
     )
     return out_logits
