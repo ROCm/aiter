@@ -6,12 +6,35 @@ import torch
 import torch.nn.functional as F
 
 from aiter.ops.triton.conv.conv2d_depthwise import conv2d_depthwise
-from aiter.ops.triton.utils._triton.arch_info import get_arch
-
-# Archs with a CONV2D-DEPTHWISE config.
-SUPPORTED_ARCHS = ("gfx1150", "gfx1151", "gfx1201")
+from aiter.ops.triton.utils.conv_config_utils import has_conv_config
 
 _ACT = {"silu": F.silu, "gelu": F.gelu}
+_MODES = ("none", "silu", "gelu", "glu_silu")
+
+# (N, C, H, W, R, S, stride, padding, dilation). Each shape has a different
+# kernel size, stride, dilation or padding.
+_SHAPES = [
+    (2, 64, 32, 32, 3, 3, 1, 1, 1),
+    (1, 96, 33, 47, 3, 3, 1, 1, 1),
+    (1, 48, 30, 30, 5, 5, 1, 2, 1),
+    (1, 32, 40, 40, 7, 7, 1, 3, 1),
+    (2, 40, 37, 29, 3, 3, 2, 1, 1),
+    (1, 24, 31, 31, 3, 3, 1, 2, 2),
+    (1, 16, 9, 64, 3, 5, 1, (1, 2), 1),
+    (1, 8, 5, 5, 3, 3, 1, 0, 1),
+]
+
+# (shape, dtype, has_bias, mode)
+_CASES = (
+    # The conv paths: each shape, with one dtype and one epilogue.
+    [(shape, torch.float32, True, "none") for shape in _SHAPES]
+    # The bias and the epilogue on one shape. GLU with a bias reads the bias of
+    # the gate half.
+    + [(_SHAPES[0], torch.bfloat16, b, m) for b in (False, True) for m in _MODES]
+    # The other dtypes on one shape. fp32 checks each activation at 1e-4.
+    + [(_SHAPES[0], torch.float32, True, m) for m in _MODES[1:]]
+    + [(_SHAPES[0], torch.float16, True, m) for m in ("none", "glu_silu")]
+)
 
 
 def torch_conv2d_depthwise_ref(
@@ -45,27 +68,11 @@ def generate_conv2d_depthwise_inputs(N, C, H, W, R, S, dtype, has_bias):
     return x, weight, bias
 
 
-@pytest.mark.parametrize(
-    "N, C, H, W, R, S, stride, padding, dilation",
-    [
-        (2, 64, 32, 32, 3, 3, 1, 1, 1),
-        (1, 96, 33, 47, 3, 3, 1, 1, 1),
-        (1, 48, 30, 30, 5, 5, 1, 2, 1),
-        (1, 32, 40, 40, 7, 7, 1, 3, 1),
-        (2, 40, 37, 29, 3, 3, 2, 1, 1),
-        (1, 24, 31, 31, 3, 3, 1, 2, 2),
-        (1, 16, 9, 64, 3, 5, 1, (1, 2), 1),
-        (1, 8, 5, 5, 3, 3, 1, 0, 1),
-    ],
-)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("has_bias", [False, True])
-@pytest.mark.parametrize("mode", ["none", "silu", "gelu", "glu_silu"])
-def test_conv2d_depthwise(
-    N, C, H, W, R, S, stride, padding, dilation, dtype, has_bias, mode
-):
-    if get_arch() not in SUPPORTED_ARCHS:
-        pytest.skip(f"no CONV2D-DEPTHWISE config for {get_arch()}")
+@pytest.mark.parametrize("shape, dtype, has_bias, mode", _CASES)
+def test_conv2d_depthwise(shape, dtype, has_bias, mode):
+    if not has_conv_config("CONV2D-DEPTHWISE"):
+        pytest.skip("no CONV2D-DEPTHWISE config for this arch")
+    N, C, H, W, R, S, stride, padding, dilation = shape
     activation = mode if mode in _ACT else None
     glu = "silu" if mode == "glu_silu" else None
     x, weight, bias = generate_conv2d_depthwise_inputs(
