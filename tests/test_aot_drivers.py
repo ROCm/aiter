@@ -336,8 +336,8 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
 
     def test_v41_flash_draft_profiles(self):
         """The DSpark draft MoE (128 experts, topk 3) on each V4.1-Flash EP width, at the prefill MTPRs; the EP8
-        one has both fused kernels with A4W4 (its replay builds the large-input kernel too), the others take the
-        staged route.
+        one has the small-input kernel (its replay, combine_wire "auto", builds no large-input kernel: that is
+        opt-in, combine_wire="fp8"), the others take the staged route.
         """
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
@@ -372,18 +372,25 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
             {(job["world_size"], job["experts_per_rank"], 5120, 2304) for job in draft}
             & SMALL_M_ONLY_LAYOUTS
         )
-        # The EP8 A4W4 jobs build the large-input kernel; A8W4 keeps the small-input / staged routes.
+        # The EP8 jobs build no large-input kernel (main's routes, BF16 rows); only combine_wire="fp8" would,
+        # with A4W4.
         for job in draft:
             if job["world_size"] == 8:
-                self.assertEqual(
+                self.assertEqual(job["combine_wire"], "auto")
+                shape = {
+                    "world_size": 8,
+                    "experts_per_rank": job["experts_per_rank"],
+                    "model_dim": job["model_dim"],
+                    "inter_dim": job["inter_dim"],
+                    "quant": job["quant"],
+                }
+                self.assertFalse(
                     large_m_layout_mtpr(
-                        job["mtpr"],
-                        world_size=8,
-                        experts_per_rank=job["experts_per_rank"],
-                        model_dim=job["model_dim"],
-                        inter_dim=job["inter_dim"],
-                        quant=job["quant"],
-                    ),
+                        job["mtpr"], combine_wire=job["combine_wire"], **shape
+                    )
+                )
+                self.assertEqual(
+                    large_m_layout_mtpr(job["mtpr"], combine_wire="fp8", **shape),
                     job["quant"] == "a4w4",
                 )
 

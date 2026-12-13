@@ -68,9 +68,12 @@ class MegaMoEV2:
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
         # combine_wire="bf16": every route this instance builds sends its combine rows as BF16; a route that
-        # cannot is not built. "auto": each route's own choice (stage2_p2p_quant, the tuned configs).
-        if combine_wire not in ("auto", "bf16"):
-            raise ValueError(f"combine_wire must be 'auto' or 'bf16', got {combine_wire!r}")
+        # cannot is not built. "auto": each route's own choice (stage2_p2p_quant, the tuned configs). "fp8": as
+        # "auto", and the caller accepts FP8 combine rows where only the large-input kernel (FP8 combine only) can
+        # take a call: a layout whose routes return BF16 rows by default builds it too (the EP8 DSpark draft with
+        # A4W4 above a 1024 capacity, LARGE_M_FP8_OPT_IN_LAYOUTS); its staged and small-input routes are unchanged.
+        if combine_wire not in ("auto", "bf16", "fp8"):
+            raise ValueError(f"combine_wire must be 'auto', 'bf16' or 'fp8', got {combine_wire!r}")
         self.combine_wire = combine_wire
         if combine_wire == "bf16":
             if stage2_p2p_quant not in ("auto", "none"):
@@ -148,6 +151,7 @@ class MegaMoEV2:
                 model_dim=self.model_dim,
                 inter_dim=self.inter_dim,
                 quant=quant,
+                combine_wire=combine_wire,
             )
         )
         # The large-input kernel sends FP8 combine rows only: under "bf16" the calls it would take go staged.

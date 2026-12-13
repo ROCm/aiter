@@ -619,7 +619,7 @@ def test_template_routes(device, kw, route, dispatch):
 @pytest.mark.parametrize(
     "experts, topk, quant, small, above",
     [
-        (128, 3, "a4w4", (256, 512, 1024), "large_m:8192"),
+        (128, 3, "a4w4", (256, 512, 1024), "staged:8192"),
         (128, 3, "a8w4", (256, 512, 1024), "staged:8192"),
         (384, 6, "a8w4", (256, 512), "large_m:8192"),
     ],
@@ -630,8 +630,9 @@ def test_template_fused_routes_on_the_v41_flash_ep8_layouts(
 ):
     """The V4.1-Flash draft EP8 layout (16 experts a rank) and the target's (48 a rank,
     same dims): the small-input kernel up to 1024 rows a rank on the draft layout
-    (SMALL_M_LAYOUT_MAX_MTPR) and 512 on the target's; above it the large-input kernel,
-    except for the draft with A8W4 (LARGE_M_LAYOUT_QUANTS), which stays staged there."""
+    (SMALL_M_LAYOUT_MAX_MTPR) and 512 on the target's; above it the large-input kernel on
+    the target's, the staged route on the draft's with either quant (its large-input kernel
+    is opt-in, combine_wire="fp8", which the template does not take: main's routes)."""
     template = path.MegaMoEV2Template(
         _meta_weights(experts // 8, model=5120, inter=2304),
         world_size=8,

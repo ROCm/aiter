@@ -29,8 +29,8 @@ the staged route once (max_tokens=None), the large-input route, and a CUDA graph
 against eager. DeepSeek-V4.1-Flash A8W4 and A4W4: the small-input route (uniform and hot-expert) and the
 large-input route; on A8W4 also forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the
 kernels where the plan takes it. The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the return format of each
-route (configs), its 1024-row small-input runtime on a hot-expert route (no rank sending FP8 rows) and its
-large-input route on a hot-expert route.
+route (configs), its 1024-row small-input runtime on a hot-expert route (no rank sending FP8 rows) and, under the
+combine_wire="fp8" opt-in, its large-input route on a hot-expert route.
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite ci
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --bs-list 1,64,128
@@ -2455,9 +2455,10 @@ def _ci_draft(ctx, args):
     Stage2, small-input bf16_rows_always).
 
     Then a hot-expert call of up to 1024 rows on the 1024-row small-input runtime (against the reference, no rank
-    sent FP8 rows). With A4W4 above a 1024 capacity the large-input kernel is built too (its configs FP8 rows): a
-    hot-expert call of up to 2048 rows on the large-input route, against the reference. A8W4 and the 1024 capacity
-    build no large-input kernel (LARGE_M_LAYOUT_QUANTS, large_m_layout_mtpr).
+    sent FP8 rows). Under combine_wire="fp8" with A4W4 above a 1024 capacity the large-input kernel is built too (its
+    configs FP8 rows): a hot-expert call of up to 2048 rows on the large-input route, against the reference. By
+    default, with A8W4 and at the 1024 capacity no large-input kernel is built (LARGE_M_FP8_OPT_IN_LAYOUTS,
+    LARGE_M_LAYOUT_QUANTS, large_m_layout_mtpr).
     """
     moe = ctx.moe
     layout = (moe.world_size, moe.epr, moe.model_dim, moe.inter_dim)
@@ -2468,7 +2469,11 @@ def _ci_draft(ctx, args):
         for runtime in moe._small_m_runtimes
         for c in runtime._configs.values()
     }
-    large = args.quant == "a4w4" and args.max_tok_per_rank > 1024
+    large = (
+        args.combine_wire == "fp8"
+        and args.quant == "a4w4"
+        and args.max_tok_per_rank > 1024
+    )
     large_quant = (
         moe._large_m.launch_config(max(CI_LARGE_ROWS)).p2p_quant if large else None
     )
@@ -2494,12 +2499,13 @@ def _run_ci(args, rank, world, device):
     if world != 8:
         raise ValueError(f"--suite ci runs on 8 ranks, got {world}")
     failures = []
-    for network, quant, mtpr, check in (
-        ("v4_pro", "a8w4", 8192, _ci_v4_pro),
-        ("v41_flash", "a8w4", 8192, _ci_v41_flash),
-        ("v41_flash", "a4w4", 8192, _ci_v41_flash),
-        ("v41_flash_draft", "a8w4", 1024, _ci_draft),
-        ("v41_flash_draft", "a4w4", 8192, _ci_draft),
+    for network, quant, mtpr, wire, check in (
+        ("v4_pro", "a8w4", 8192, "auto", _ci_v4_pro),
+        ("v41_flash", "a8w4", 8192, "auto", _ci_v41_flash),
+        ("v41_flash", "a4w4", 8192, "auto", _ci_v41_flash),
+        ("v41_flash_draft", "a8w4", 1024, "auto", _ci_draft),
+        # The draft's large-input route is opt-in: combine_wire="fp8".
+        ("v41_flash_draft", "a4w4", 8192, "fp8", _ci_draft),
     ):
         net = NETWORKS[network]
         iargs = argparse.Namespace(
@@ -2513,7 +2519,7 @@ def _run_ci(args, rank, world, device):
                     world, net["experts"] // world, net["model_dim"], net["inter_dim"]
                 ),
                 "large_m_state_slots": 2,
-                "combine_wire": "auto",
+                "combine_wire": wire,
                 "redundant": 0,
                 "graph_layers": 2,
                 "graph_reps": 1,
@@ -2521,7 +2527,9 @@ def _run_ci(args, rank, world, device):
             }
         )
         ctx = _routes_instance(iargs, rank, world, device)
-        ctx.label = f"{network}/{quant}/mtpr{mtpr}"
+        ctx.label = f"{network}/{quant}/mtpr{mtpr}" + (
+            "" if wire == "auto" else f"/{wire}"
+        )
         check(ctx, iargs)
         _barrier()
         failures += ctx.failures
@@ -2760,9 +2768,10 @@ def main():
     )
     routes.add_argument(
         "--combine-wire",
-        choices=("auto", "bf16"),
+        choices=("auto", "bf16", "fp8"),
         default="auto",
-        help="MegaMoEV2(combine_wire=...); bf16 also checks no built route sends a non-BF16 combine row",
+        help="MegaMoEV2(combine_wire=...); bf16 also checks no built route sends a non-BF16 combine row; fp8 opts "
+        "the DSpark draft into its large-input route",
     )
     routes.add_argument("--alt-steps", type=int, default=600)
     routes.add_argument("--graph-layers", type=int, default=8)

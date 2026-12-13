@@ -6141,6 +6141,7 @@ class LargeMRuntime:
             model_dim=model_dim,
             inter_dim=inter_dim,
             quant=fused_quant(a_dtype),
+            combine_wire="fp8",
         ).fused_stage1.dedup_rows
 
     @classmethod
@@ -6204,6 +6205,7 @@ class LargeMRuntime:
             model_dim=model_dim,
             inter_dim=inter_dim,
             quant=fused_quant(a_dtype),
+            combine_wire="fp8",
         ).fused_stage2.comb_tok_wait
 
     # fmt: off
@@ -6228,13 +6230,14 @@ class LargeMRuntime:
             arch=get_gfx_runtime(), world_size=world_size, model_dim=model_dim, inter_dim=inter_dim,
             experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit),
         ) or not large_m_layout_mtpr(
+            # This runtime sends FP8 combine rows: it is the combine_wire="fp8" instance's large-input route.
             max_tok_per_rank, world_size=world_size, experts_per_rank=experts // world_size,
-            model_dim=model_dim, inter_dim=inter_dim, quant=quant,
+            model_dim=model_dim, inter_dim=inter_dim, quant=quant, combine_wire="fp8",
         ):
             raise ValueError(
                 "the large-input path requires a fused layout on gfx950 (EP8 DeepSeek-V4-Pro or EP4 / EP2 / EP8 "
                 "DeepSeek-V4.1-Flash, swiglu_limit=10; EP8 DeepSeek-V4.1-Flash DSpark draft, A4W4, max_tok_per_rank above "
-                "1024; EP8 Kimi-K2.6 "
+                "1024, opt-in: MegaMoEV2 builds it only under combine_wire='fp8'; EP8 Kimi-K2.6 "
                 "A8W4 without a SwiGLU clamp; not a small-input-only layout) and a max_tok_per_rank in "
                 f"{LARGE_M_MTPRS}; got (world_size, experts_per_rank, model_dim, inter_dim) = "
                 f"{(world_size, experts // world_size, model_dim, inter_dim)}, quant={quant!r}, "
@@ -6553,6 +6556,7 @@ class LargeMRuntime:
         return select_fused_config(
             tokens, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
             model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype),
+            combine_wire="fp8",
         )
 
     def _select_config(self, tokens: int) -> MegaMoEConfig:
