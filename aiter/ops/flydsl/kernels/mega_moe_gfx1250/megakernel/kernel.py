@@ -388,9 +388,12 @@ def make_megakernel(
     if not (STREAM and st_kw["XQ"]):
         G2E = 0
     # slots: while the plan is pending, a step of at least PREF_MIN_TOK tokens
-    # has every CTA but 0 read the first 256 KB of the W1 slice its first item
-    # most likely needs.
+    # (SLOTS_PREFETCH_MIN_TOK) has every CTA but 0 read the first 256 KB of
+    # the W1 slice its first item most likely needs.
     # (Off on a placed W1, whose slice is not at the unplaced address.)
+    from .config import SLOTS_PREFETCH_MIN_TOK
+
+    PREF_MIN_TOK = SLOTS_PREFETCH_MIN_TOK.get((H, I), SLOTS_PREFETCH_MIN_TOK[None])
     PREF_B = 0 if (COMPACT or b_placed1) else min(256 * 1024, int(tile_n) * (H // 2))
     # Every CTA of the grid must be resident: a 4-wave CTA puts one wave on
     # each SIMD, so ctas_per_cu CTAs need that many waves per EU, which caps
@@ -430,6 +433,7 @@ def make_megakernel(
             ("sl", SLOC, 0),
             ("ep", EARLY, 1),
             ("pf", PREF_B // 1024, min(256 * 1024, int(tile_n) * (H // 2)) // 1024),
+            ("pt", PREF_MIN_TOK if PREF_B else 32, 32),
             ("li", int(lds_interleave2), 0),
             ("ru", RED_UN, 2 if COMPACT else 1),
         )
@@ -474,6 +478,7 @@ def make_megakernel(
         PLAN_W=PLAN_W,
         POLL_SL=POLL_SLEEP,
         PREF_B=PREF_B,
+        PREF_MIN_TOK=PREF_MIN_TOK,
         RED_CH=RED_CH,
         RED_UN=RED_UN,
         RED_B64=RED_B64,
