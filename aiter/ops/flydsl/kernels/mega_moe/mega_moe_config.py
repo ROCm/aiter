@@ -846,8 +846,8 @@ def fused_layout_supported(
     it), on gfx950.
 
     The small-input kernel serves every such layout up to small_m_max_mtpr(layout)
-    rows a rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS
-    of the layouts outside SMALL_M_ONLY_LAYOUTS.
+    rows a rank on 256-CU parts, the large-input kernel the capacities and quants
+    large_m_layout_mtpr() admits.
     """
     layout = (world_size, model_dim, inter_dim, experts, topk)
     return (
