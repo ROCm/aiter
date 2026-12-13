@@ -12,14 +12,10 @@ routings and the single fp32 reference, and lands as its own row of the summary
 table -- perf and accuracy compared column by column. (true, false) does not
 exist: the compact plan's rows only find their tokens through the gemm2 scatter.
 
-``--shared_experts`` independently sets the local replica count (default 1).
-The default
-``--fuse_shared_routed_expert 0 --fuse_dispatch_shared_expert 1`` computes it
-beside dispatch, separately from the routed GEMMs. ``--fuse_shared_routed_expert
-1 --fuse_dispatch_shared_expert 0`` instead includes it in the routed GEMMs.
-With both switches zero, shared compute and dispatch use separate launches.
-``--shared_expert_compute_type`` selects a4w4 (default) or a8w8 for the shared
-expert only; ``-q`` continues to select the routed-expert quantization.
+``--fp8_shared_experts N`` runs N local A8W8/MXFP8 shared FFNs beside dispatch,
+separately from the routed GEMMs. ``--fused_shared_experts N`` instead includes
+N local MXFP4 shared replicas in the routed GEMMs. Both counts default to zero
+and are mutually exclusive; ``-q`` continues to select routed quantization.
 
 ``--routing`` decides how often each routed expert is picked; the top-k stays
 distinct per token either way. ``uniform`` (the default) draws it uniformly.
@@ -60,7 +56,8 @@ Launch (4x gfx1250; every env knob below is already the script's default):
     cd <dir not under /app>   # avoid the /app/triton namespace shadow
     torchrun --standalone --nproc_per_node=4 bench_mega_moe.py \
       -q a4w4_mxfp4 -e 384 -k 6 -hd 7168 -id 3072 --layers 61 \
-      --shared_experts 0 --stage1_fused false --stage2_fused true
+      --fp8_shared_experts 0 --fused_shared_experts 0 \
+      --stage1_fused false --stage2_fused true
     # --stage2_fused both adds the mori-combine baseline row that
     # speedup_vs_base and stage2_overlap_rate are measured against.
     # Set MORI_CCO_BC to a prebuilt libmori_cco_device.bc to skip CCO JIT.
@@ -77,8 +74,7 @@ Launch (4x gfx1250; every env knob below is already the script's default):
 
 Env / CLI: --layers --logits_tol --acc_verify --dispatch_backend
            --stage1_fused --stage2_fused --dispatch_wire --combine --combine_quant
-           -tpr -hd -id -e -k --fuse_shared_routed_expert
-           --fuse_dispatch_shared_expert --shared_expert_compute_type --shared_experts
+           -tpr -hd -id -e -k --fp8_shared_experts --fused_shared_experts
            --routing --zipf_s -q
            --data-init --seed --warmup --iters --prof_replays --rmsnorm_backend
 
@@ -1695,8 +1691,8 @@ def main():
         return
 
     E, hdim, idim, topk = args.expert, args.hidden, args.inter, args.topk
-    # Fusion switches change scheduling, never the model's shared-expert count.
-    n_shared = args.shared_experts
+    n_shared = args.fp8_shared_experts + args.fused_shared_experts
+    shared_compute_type = "a8w8" if args.fp8_shared_experts else "a4w4"
     ct, n_layers = args.token_per_rank, args.layers
     expert_balance = (
         os.environ.get("AITER_MOE_EXPERT_BALANCE", "False").lower() == "true"
@@ -1704,7 +1700,7 @@ def main():
     assert (
         E % dist_ctx.world == 0
     ), f"E={E} must be divisible by world_size={dist_ctx.world}"
-    if n_shared and args.fuse_shared_routed_expert:
+    if args.fused_shared_experts:
         # Shared rows remain in the grouped routed GEMMs, but their dispatch
         # must be a separate launch when dispatch/shared fusion is disabled.
         os.environ["AITER_MEGA_S1F"] = "0"
@@ -1731,9 +1727,8 @@ def main():
             f"rmsnorm_backend={args.rmsnorm_backend} "
             f"force_a8w4={os.environ['AITER_FORCE_A8W4']} "
             f"gate={spec['gate_mode'].name} shared_experts_per_rank={n_shared} "
-            f"fuse_shared_routed_expert={args.fuse_shared_routed_expert} "
-            f"fuse_dispatch_shared_expert={args.fuse_dispatch_shared_expert} "
-            f"shared_expert_compute_type={args.shared_expert_compute_type} "
+            f"fp8_shared_experts={args.fp8_shared_experts} "
+            f"fused_shared_experts={args.fused_shared_experts} "
             f"routing={args.routing}"
             f"{f' zipf_s={args.zipf_s}' if args.routing != 'uniform' else ''} "
             f"expert_balance={expert_balance} data_init={data_dist} "
@@ -1891,9 +1886,9 @@ def main():
             stage2_fused=stage2_fused,
             combine_quant=combine_quant,
             rmsnorm_backend=args.rmsnorm_backend,
-            fuse_shared_routed_expert=args.fuse_shared_routed_expert,
-            fuse_dispatch_shared_expert=args.fuse_dispatch_shared_expert,
-            shared_expert_compute_type=args.shared_expert_compute_type,
+            fuse_shared_routed_expert=bool(args.fused_shared_experts),
+            fuse_dispatch_shared_expert=bool(args.fp8_shared_experts),
+            shared_expert_compute_type=shared_compute_type,
         )
         pipe.setup(x0)
         if not profile_pass or profile_kernels:
@@ -1992,9 +1987,8 @@ def main():
                     "experts": E,
                     "topk": topk,
                     "shared_experts_per_rank": n_shared,
-                    "fuse_shared_routed_expert": args.fuse_shared_routed_expert,
-                    "fuse_dispatch_shared_expert": args.fuse_dispatch_shared_expert,
-                    "shared_expert_compute_type": args.shared_expert_compute_type,
+                    "fp8_shared_experts": args.fp8_shared_experts,
+                    "fused_shared_experts": args.fused_shared_experts,
                     "routing": args.routing,
                     "zipf_s": args.zipf_s if args.routing != "uniform" else None,
                     **(routing_load or {}),
@@ -2028,7 +2022,7 @@ def main():
     if args.acc_verify:
         auto_tol = args.logits_tol is None
         ref = RefModel(
-            w1_bf, w2_bf, sw1, sw2, spec, dev, args.shared_expert_compute_type
+            w1_bf, w2_bf, sw1, sw2, spec, dev, shared_compute_type
         )
         ref_out = ref.run(x0, ref_routings).float()
         for row in summary_rows:
@@ -2140,34 +2134,18 @@ def _parse_args(argv=None):
     )
     p.add_argument("-k", "--topk", type=int, default=6, help="top-k")
     p.add_argument(
-        "--fuse_shared_routed_expert",
+        "--fp8_shared_experts",
         type=int,
-        choices=(0, 1),
         default=0,
-        help="compute the local shared experts in the routed GEMM kernels "
-        "(1), or separately (0, default); does not change the expert count; "
-        "the fused schedule requires a4w4 for both shared and routed compute",
+        help="local A8W8/MXFP8 shared FFNs fused with dispatch, separately "
+        "from routed GEMMs (default 0); mutually exclusive with fused shared",
     )
     p.add_argument(
-        "--fuse_dispatch_shared_expert",
+        "--fused_shared_experts",
         type=int,
-        choices=(0, 1),
-        default=1,
-        help="compute the shared expert beside dispatch in the same kernel "
-        "(1, default), or in a separate launch (0)",
-    )
-    p.add_argument(
-        "--shared_expert_compute_type",
-        choices=("a4w4", "a8w8"),
-        default="a4w4",
-        help="shared-expert A/W quantization; does not change routed -q",
-    )
-    p.add_argument(
-        "--shared_experts",
-        type=int,
-        default=1,
-        help="local shared-expert replicas (default 1, 0 disables shared compute); "
-        "independent of the fusion switches",
+        default=0,
+        help="local MXFP4 shared replicas computed in the routed GEMMs "
+        "(default 0); mutually exclusive with FP8 shared",
     )
     p.add_argument(
         "--routing",
@@ -2283,25 +2261,11 @@ def _parse_args(argv=None):
         "Falls back to $COMBINE_QUANT.",
     )
     args = p.parse_args(argv)
-    if args.shared_experts < 0:
-        p.error("--shared_experts must be nonnegative")
-    if (
-        args.shared_experts
-        and args.fuse_shared_routed_expert
-        and args.fuse_dispatch_shared_expert
-    ):
-        p.error(
-            "shared/routed fusion and dispatch/shared fusion are alternative "
-            "schedules; set --fuse_dispatch_shared_expert 0 when enabling "
-            "--fuse_shared_routed_expert 1"
-        )
-    if (
-        args.shared_experts
-        and args.fuse_shared_routed_expert
-        and (
-            args.shared_expert_compute_type != "a4w4" or args.quant_type != "a4w4_mxfp4"
-        )
-    ):
+    if args.fp8_shared_experts < 0 or args.fused_shared_experts < 0:
+        p.error("shared-expert counts must be nonnegative")
+    if args.fp8_shared_experts and args.fused_shared_experts:
+        p.error("choose either --fp8_shared_experts or --fused_shared_experts")
+    if args.fused_shared_experts and args.quant_type != "a4w4_mxfp4":
         p.error("shared/routed fusion currently requires a4w4 for both experts")
     return args
 
