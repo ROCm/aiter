@@ -413,13 +413,15 @@ def _gluon_ref(x, w, b):
     return F.linear(x.float(), w.float(), None if b is None else b.float()).to(x.dtype)
 
 
-# One case for each tile of the gfx950 config. Together they run each dtype, and with and without bias.
+# One case for each tile of the gfx950 config, and the shortest K loop of the 256x256 tile.
+# Together they run each dtype, and with and without bias.
 @pytest.mark.parametrize(
     "M, N, K, dtype, bias",
     [
         (64, 2048, 1024, torch.bfloat16, False),  # 64x256 tile
         (128, 2048, 1024, torch.float16, True),  # 128x256 tile
         (4096, 4096, 8192, torch.bfloat16, True),  # 256x256 tile, long K loop
+        (1024, 1024, 256, torch.float16, False),  # 256x256 tile, one K loop iteration
     ],
 )
 def test_gemm_a16_w16_gluon_compute_bound(M: int, N: int, K: int, dtype, bias):

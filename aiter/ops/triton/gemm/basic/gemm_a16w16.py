@@ -243,6 +243,9 @@ def _gemm_a16w16_gluon_gfx950(
         BLOCK_M_SIDES,
         BLOCK_N_SIDES,
     )
+    from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
+        pid_grid_magic_number,
+    )
 
     M, K = x.shape
     N, _ = w.shape
@@ -276,7 +279,14 @@ def _gemm_a16w16_gluon_gfx950(
     )
 
     b = w.T  # the kernel loads B as (K, N) with K contiguous
-    grid_mn = triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N)
+    num_pid_m, num_pid_n = triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N)
+    grid_mn = num_pid_m * num_pid_n
+    # The tile mapping has no runtime division when each group of M tiles is full.
+    magic = pid_grid_magic_number(num_pid_m, num_pid_n, config["GROUP_SIZE_M"])
+    # Write-through C stores are faster only when each C row starts on a 128-byte line.
+    write_through = (
+        y.stride(0) * y.element_size()
+    ) % 128 == 0 and y.data_ptr() % 128 == 0
     # AITER_MFMA_SCHED=0 turns off the MFMA scheduler, for A/B runs.
     schedule_hint = (
         "" if os.environ.get("AITER_MFMA_SCHED", "1") == "0" else "mfma-schedule"
@@ -296,6 +306,7 @@ def _gemm_a16w16_gluon_gfx950(
         y.stride(0),
         y.stride(1),
         bias.stride(0) if bias is not None else 0,
+        magic or 0,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         BLOCK_K=BLOCK_K,
@@ -306,6 +317,8 @@ def _gemm_a16w16_gluon_gfx950(
         EVEN_M=M % BLOCK_M == 0,
         EVEN_N=N % BLOCK_N == 0,
         EVEN_K=K % (2 * BLOCK_K) == 0,
+        USE_MAGIC=magic is not None,
+        WRITE_THROUGH=write_through,
         num_warps=config["num_warps"],
         schedule_hint=schedule_hint,
     )
