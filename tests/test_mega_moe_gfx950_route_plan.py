@@ -1831,21 +1831,16 @@ def test_a4w4_fused_configs_unchanged(layout):
     sorted(name for name in _ROUTED_LAYOUTS if name.startswith("v41_flash_ep8")),
 )
 def test_v41ep8_a4w4_large_1024_gemm2_hand_over(layout):
-    """EP8 V4.1-Flash A4W4 at the large-input capacity of 1024 (with EPLB replicas too): every bucket is the
-    A4W4 decode tune with the early GEMM2 workgroups leaving GEMM1 after 4/16 of it on either schedule (early_p
-    3 -> 4, early_p_base 16 -> 4), nothing else changed. A8W4 and the larger capacities keep theirs.
+    """EP8 V4.1-Flash A4W4 at the large-input capacity of 1024 (with EPLB replicas too): every bucket's early GEMM2
+    workgroups leave GEMM1 after 4/16 of it on either schedule (early_p 3 -> 4, early_p_base 16 -> 4 from the
+    previous values). A8W4 and the larger capacities keep 5 / 16.
     """
-    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
-
     shape = _ROUTED_LAYOUTS[layout]
     for bucket in large_m_buckets(1024):
         config = select_fused_config(bucket, 1024, quant="a4w4", **shape)
-        tune = cfg._tune_v41_flash_ep8_a4w4_large(
-            cfg._tune_v41_flash_ep8_large(cfg._large_m_config(1), bucket), bucket, 1024
-        )
-        assert (tune.fused_stage2.early_p, tune.fused_stage2.early_p_base) == (3, 16)
-        assert config == replace(
-            tune, fused_stage2=replace(tune.fused_stage2, early_p=4, early_p_base=4)
+        assert (config.fused_stage2.early_p, config.fused_stage2.early_p_base) == (
+            4,
+            4,
         ), bucket
         a8w4 = select_fused_config(bucket, 1024, quant="a8w4", **shape)
         assert (a8w4.fused_stage2.early_p, a8w4.fused_stage2.early_p_base) == (5, 16)
@@ -1855,6 +1850,34 @@ def test_v41ep8_a4w4_large_1024_gemm2_hand_over(layout):
                 5,
                 16,
             )
+
+
+def test_v41ep8_a4w4_large_1024_only_the_hand_over_changed():
+    """Setting the two hand-over knobs of the A4W4 MTPR-1024 configs back to the previous literals (early_p 3,
+    early_p_base 16) reproduces the previous v41_flash_ep8 A4W4 digest: nothing else in the table changed.
+    """
+    shape = _ROUTED_LAYOUTS["v41_flash_ep8"]
+    table = {}
+    for mtpr in (256, 512):
+        for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
+            table[(mtpr, bucket)] = _knob_table(
+                select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+            )
+    for mtpr in _A4W4_DIGEST_LARGE_MTPRS["v41_flash_ep8"]:
+        for bucket in large_m_buckets(mtpr):
+            config = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+            if mtpr == 1024:
+                config = replace(
+                    config,
+                    fused_stage2=replace(
+                        config.fused_stage2, early_p=3, early_p_base=16
+                    ),
+                )
+            table[(mtpr, bucket)] = _knob_table(config)
+    digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
+    assert (
+        digest == "c96922441647d3128d9e249236c802f478279a7da331ea873f47aa5d3b1eb48d"
+    ), table
 
 
 @pytest.mark.parametrize("mtpr", (1024, 16384))
