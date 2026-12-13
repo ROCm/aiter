@@ -42,8 +42,8 @@ def conv2d_depthwise(
     Args:
         x (torch.Tensor): Input (N, C, H, W), NCHW with a contiguous last dim.
             fp32, fp16 or bf16.
-        weight (torch.Tensor): (C, 1, R, S), same dtype as x.
-        bias (Optional[torch.Tensor]): C elements, same dtype as x.
+        weight (torch.Tensor): (C, 1, R, S), contiguous, same dtype as x.
+        bias (Optional[torch.Tensor]): C elements, contiguous, same dtype as x.
         stride, padding, dilation (int or 2-tuple): As in ``F.conv2d``.
         activation (Optional[str]): Activation on the output, for example
             "silu" or "gelu". See ``_get_activation_from_str``.
@@ -70,17 +70,17 @@ def conv2d_depthwise(
     ), f"weight must be ({C}, 1, R, S) for a depthwise conv, got {tuple(weight.shape)}"
     assert weight.dtype == x.dtype, f"dtype mismatch: {weight.dtype} vs {x.dtype}"
     assert weight.device == x.device, "weight must be on the device of x"
+    assert weight.is_contiguous(), "weight must be contiguous"
     if bias is not None:
         assert bias.numel() == C, f"bias must have {C} elements, got {bias.numel()}"
         assert bias.dtype == x.dtype, f"dtype mismatch: {bias.dtype} vs {x.dtype}"
         assert bias.device == x.device, "bias must be on the device of x"
-        bias = bias.contiguous()
+        assert bias.is_contiguous(), "bias must be contiguous"
     assert not (
         activation and glu_activation
     ), "set activation or glu_activation, not both"
     if glu_activation:
         assert C % 2 == 0, f"GLU needs an even channel count, got {C}"
-    weight = weight.contiguous()
 
     R, S = weight.shape[2], weight.shape[3]
     sh, sw = _pair(stride)
