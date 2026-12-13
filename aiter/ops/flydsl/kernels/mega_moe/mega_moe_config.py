@@ -2354,7 +2354,7 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
 # Per-bucket small-input knobs of EP8 DeepSeek-V4.1-Flash (48 experts a rank) on top of _tune_v41_flash_ep8_small
 # (A8W4): bucket -> group -> field -> value; the buckets not listed keep that tune. None of them changes what the
 # ranks and launches exchange or what a tile computes (grid, producer CTAs, unit order), so the outputs are those of
-# the tune without them, bit for bit (op_tests/multigpu_tests/test_mega_moe_v41.py --check tables). Measured on
+# the tune without them, bit for bit (tests/test_mega_moe_v41_small_knobs.py keeps them to such knobs). Measured on
 # gfx950, 8 ranks, with decode routes of a DeepSeek-V4.1-Flash DEP8 service and uniform / Zipf / hot-expert routes
 # (CUDA-graph replays against the tune without the table in the same process): one CTA a CU at 8 and 16 tokens,
 # where a launch has few m-tiles; en_order 7 from 16 tokens (an expert's m-tiles read each weight tile together);
