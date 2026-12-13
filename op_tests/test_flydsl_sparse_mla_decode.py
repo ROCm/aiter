@@ -6,7 +6,7 @@
 import argparse
 import itertools
 import math
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import pandas as pd
 import pytest
@@ -578,6 +578,55 @@ def test_head_groups_auto_num_splits(topk, expected):
         sparse_mla_decode.auto_num_splits(1, topk, 192, waves_per_cta=4, ctas_per_cu=3)
         == expected
     )
+
+
+def test_head_groups_dispatch():
+    mla = sparse_mla_decode
+    arch = "gfx1250"
+    kv = torch.empty((1, _RECORD_BYTES), dtype=torch.uint8, device="cpu")
+    cases = [
+        (1, h, mode, None, 16, h // 16, "fast_small")
+        for h, mode in itertools.product((64, 96, 128), ("csr", "dense", "dense_len"))
+    ]
+    cases += [
+        (2, 128, "dense", None, 128, 1, "fast"),
+        (1, 12, "dense", None, 12, 1, "fast_small"),
+        (1, 128, "dense", 33, 16, 8, "general"),
+    ]
+    with (
+        patch.object(
+            torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True
+        ),
+        patch.object(torch.cuda, "device"),
+        patch.object(torch.cuda, "current_stream"),
+        patch.object(mla, "_device_arch", return_value=arch),
+        patch.object(mla, "_device_cu_num", return_value=192),
+        patch.object(mla, "get_rocm_arch", return_value=arch),
+        patch.object(mla, "_workspace", return_value=(None, None)),
+        patch.object(mla, "ptr_arg"),
+        patch.object(mla, "_get_launcher") as launch,
+        patch.object(mla, "_get_reduce") as reduce,
+        patch.object(mla, "_run_compiled") as run,
+    ):
+        for b, h, mode, splits, kernel_heads, groups, variant in cases:
+            q = torch.empty((b, h, 576), dtype=torch.bfloat16, device=kv.device)
+            slots = torch.zeros((b, 2048), dtype=torch.int32, device=kv.device)
+            if mode == "csr":
+                indptr = slots.new_tensor((0, 2048))
+                decode(q, kv, indptr, slots.flatten(), num_splits=splits)
+            else:
+                lengths = slots.new_full((b,), 2048) if mode == "dense_len" else None
+                decode(q, kv, indices=slots, topk_length=lengths, num_splits=splits)
+            launch.assert_called_with(
+                arch, False, q.get_device(), kernel_heads, mode, True, True, False
+            )
+            reduce.assert_called_with(arch, q.get_device(), False, variant)
+            producer, reducer = run.call_args_list
+            assert (
+                producer.args[0] is launch.return_value and producer.args[9] == groups
+            )
+            assert reducer.args[0] is reduce.return_value
+            run.reset_mock()
 
 
 @pytest.mark.parametrize("heads", (64, 96, 128))
