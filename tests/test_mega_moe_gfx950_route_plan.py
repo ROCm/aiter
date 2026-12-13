@@ -350,9 +350,9 @@ def test_unit_fresh_buckets(layout, quant):
 )
 def test_large_m_capacities_share_one_tune(layout, quant):
     """Every layout builds the large-input kernel at every LARGE_M_MTPRS capacity, each launching at a token bucket
-    the config the capacity of 16384 launches there (its tunes measured at 8192 / 16384 carry over unchanged), but
-    V4-Pro A8W4 at 32768, which takes the V4-Pro A4W4 tune. At 32768 every config sends a token row to a
-    destination once (dedup_rows): a route-major payload would not fit the symmetric heap.
+    the config the capacity of 16384 launches there (its tunes measured at 8192 / 16384 carry over unchanged). At
+    32768 every config sends a token row to a destination once (dedup_rows): a route-major payload would not fit
+    the symmetric heap.
     """
     shape = _ROUTED_LAYOUTS[layout]
     for mtpr in LARGE_M_MTPRS:
@@ -361,10 +361,6 @@ def test_large_m_capacities_share_one_tune(layout, quant):
             if mtpr == MAX_MTPR_CLASS:
                 assert config.fused_stage1.dedup_rows, bucket
             tuned = min(bucket, 16384)
-            if mtpr == MAX_MTPR_CLASS and layout == "v4_pro_ep8" and quant == "a8w4":
-                a4w4 = select_fused_config(tuned, 16384, quant="a4w4", **shape)
-                assert config == a4w4, bucket
-                continue
             reference = select_fused_config(tuned, 16384, quant=quant, **shape)
             decode = layout == "v41_flash_ep8" and bucket <= 1024
             free = mtpr == 1024
@@ -718,7 +714,7 @@ _FUSED_CASES = (
     (8192, 8192),
     (16384, 16384),
 )
-_FUSED_DIGEST = "075cbf37f58f054e8ed4661db54fb2b87cc7c29db374881911ec42b134b325cb"
+_FUSED_DIGEST = "5467b3295abc920a9fa0ad48950d9de80cb45f0ed949f74fb75dff10a33eabcd"
 
 
 def test_fused_configs_unchanged():
@@ -770,14 +766,17 @@ def test_staged_m_tile_follows_rank_rows(mtpr):
         assert moe.m_tile(mtpr, rows) == expected, rows
 
 
-def test_ep8_h7168_fused_configs():
-    """EP8 V4-Pro A8W4 small-input kernels keep every fused knob off and Kimi-K2.6's take the EP8 V4.1-Flash tune's
+def test_ep8_h7168_fused_configs(monkeypatch):
+    """EP8 V4-Pro A8W4 and Kimi-K2.6 small-input kernels take the EP8 V4.1-Flash tune's
     knobs without its per-bucket table and its A8W4 decode knobs (_tune_v41_flash_ep8_a8w4_small, the 256 bucket
-    of the 512-token runtime); below MAX_MTPR_CLASS their large-input kernels take one hidden-7168 tune, with
-    dedup rows.
+    of the 512-token runtime), with their own tables; at every capacity their large-input kernels take one
+    hidden-7168 tune (V4-Pro's with _with_v4_pro_a8w4_gemm_pipe), with dedup rows.
     """
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
 
+    # Without K2.6's own table (test_kimi_k26_small_m_bucket_knobs covers it); the finally below clears the cache.
+    monkeypatch.setattr(cfg, "_K26_EP8_SMALL_KNOBS", {})
+    cfg._fused_config.cache_clear()
     k26_cases = {
         (mtpr, tokens): select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
         for mtpr, tokens in _FUSED_CASES
@@ -805,21 +804,62 @@ def test_ep8_h7168_fused_configs():
         cfg._fused_config.cache_clear()
 
 
+def test_kimi_k26_small_m_bucket_knobs():
+    """EP8 Kimi-K2.6's per-bucket small-input table (_K26_EP8_SMALL_KNOBS) sets rank-local knobs only, so every
+    bucket keeps the launch protocol (direct done, tok_done counters, BF16 head rows) of the EP8 V4.1-Flash tune
+    without its table, and the knobs it sets are the table's."""
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+
+    tuned = {
+        (mtpr, b): select_fused_config(b, mtpr, **KIMI_K26_SHAPE)
+        for mtpr in (256, 512)
+        for b in FUSED_TOKEN_BUCKETS
+        if b <= mtpr
+    }
+    table = cfg._K26_EP8_SMALL_KNOBS
+    cfg._K26_EP8_SMALL_KNOBS = {}
+    cfg._fused_config.cache_clear()
+    try:
+        for (mtpr, b), config in tuned.items():
+            plain = select_fused_config(b, mtpr, **KIMI_K26_SHAPE)
+            assert config == cfg._with_bucket_knobs(plain, table.get(b)), (mtpr, b)
+            for field in (
+                "direct_done",
+                "tok_counters",
+                "tok_done",
+                "bf16_head_tokens",
+            ):
+                assert getattr(config.fused_stage1, field) == getattr(
+                    plain.fused_stage1, field
+                ), (mtpr, b, field)
+    finally:
+        cfg._K26_EP8_SMALL_KNOBS = table
+        cfg._fused_config.cache_clear()
+
+
 def _check_ep8_h7168_fused_configs(k26_cases):
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+
     for mtpr, tokens in _FUSED_CASES:
         config = select_fused_config(tokens, mtpr)
         knobs = (config.fused_stage1, config.fused_stage2)
         k26 = k26_cases[(mtpr, tokens)]
         assert k26 == select_fused_config(tokens, mtpr, **KIMI_K26_SHAPE)
         if mtpr in LARGE_M_MTPRS:
-            assert knobs == (k26.fused_stage1, k26.fused_stage2), (mtpr, tokens)
+            v4 = cfg._with_v4_pro_a8w4_gemm_pipe(k26)
+            assert knobs == (v4.fused_stage1, v4.fused_stage2), (mtpr, tokens)
             assert config.fused_stage1.dedup_rows, (mtpr, tokens)
         else:
-            assert knobs == (FusedStage1Knobs(), FusedStage2Knobs()), (mtpr, tokens)
             flash = select_fused_config(tokens, mtpr, **V41_FLASH_EP8_SHAPE)
             assert (k26.fused_stage1, k26.fused_stage2) == (
                 flash.fused_stage1,
                 flash.fused_stage2,
+            ), (mtpr, tokens)
+            bucket = nearest_token_bucket(max(tokens, 1), FUSED_TOKEN_BUCKETS)
+            table = cfg._V4_PRO_EP8_SMALL_KNOBS.get(bucket, {})
+            assert knobs == (
+                replace(flash.fused_stage1, **table.get("fused_stage1", {})),
+                replace(flash.fused_stage2, **table.get("fused_stage2", {})),
             ), (mtpr, tokens)
 
 
@@ -832,8 +872,8 @@ def test_kimi_k26_fused_layout():
 
 
 def test_kimi_k26_large_m_capacities():
-    """EP8 Kimi-K2.6 launches at every capacity's token bucket the config the capacity of 16384 launches there, but
-    at MAX_MTPR_CLASS without GEMM2 skip_pad: its per-m-block bytes overflow the A-scale LDS bytes at top-8.
+    """EP8 Kimi-K2.6 launches at every capacity's token bucket the config the capacity of 16384 launches there,
+    MAX_MTPR_CLASS included: with unit128 GEMM2 skip_pad keeps one class byte an m-tile, which fits at top-8.
     """
     for mtpr in LARGE_M_MTPRS:
         for bucket in large_m_buckets(mtpr):
@@ -843,10 +883,8 @@ def test_kimi_k26_large_m_capacities():
             )
             if mtpr == MAX_MTPR_CLASS:
                 assert config.fused_stage1.dedup_rows, bucket
-                assert not config.fused_stage2.skip_pad, bucket
-                tuned = replace(
-                    tuned, fused_stage2=replace(tuned.fused_stage2, skip_pad=False)
-                )
+            k2 = config.fused_stage2
+            assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
             assert config == tuned, (mtpr, bucket)
 
 
@@ -860,6 +898,8 @@ _LATE_KNOBS = (
     "order_tokens_max",
     "shared_fused_skew",
     "shared_comb_tile",
+    "unit128_pre",
+    "claim_pre",
     "stream_w",
     "free_launch",
     "early_counts",
@@ -873,6 +913,7 @@ _LATE_KNOBS = (
     "g1_pair_first",
     "sh_slice_w",
     "g1_cache_follow",
+    "g2_steal",
     "comb_fp8_flat",
     "wide_fp8",
     "n_major_halves",
@@ -892,6 +933,8 @@ _LATE_KNOBS = (
     "claim_under",
     "epi_vec",
     "epi_tight",
+    "khalf_pipe",
+    "xcd_n2",
 )
 
 
@@ -1116,14 +1159,15 @@ def test_small_m_ring_geometry(shape, quant):
 
 
 def test_ep4_dispatch_cus_cover_two_expert_waves():
-    """96 experts a rank are two 64-expert waves: twice the EP8 producers, capped at 224 (the buckets of the EP4
-    per-bucket table take its producer count)."""
+    """96 experts a rank are two 64-expert waves: twice the EP8 producers of the untuned kernel, capped at 224 (the
+    buckets of the EP4 per-bucket table take its producer count)."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         _V41_FLASH_EP4_SMALL_KNOBS,
+        _fixed_dispatch_cu,
     )
 
     for tokens in (1, 4, 8, 16, 32, 64, 128, 256, 512):
-        ep8 = select_fused_config(tokens, 512).stage1.num_dispatch_cu
+        ep8 = _fixed_dispatch_cu(tokens)
         ep4 = select_fused_config(
             tokens, 512, **V41_FLASH_EP4_SHAPE
         ).stage1.num_dispatch_cu
@@ -1170,9 +1214,9 @@ def test_small_m_token_rows_live_in_the_payload_arena(mtpr):
 
 
 def test_route_payload_sharing():
-    """The EP8 V4-Pro small-input and EP8 V4.1-Flash large-input runtimes end with an all-rank barrier, so they share
-    the instance's payload arena; the EP4 small- (tok_done) and large-input (comb_tok_wait) runtimes and EP8
-    V4-Pro's large-input one (comb_tok_wait) can end before their peers, so they keep their own.
+    """The EP8 V4.1-Flash large-input runtime ends with an all-rank barrier, so it shares the instance's payload
+    arena; the EP4 and EP8 V4-Pro small- (tok_done) and large-input (comb_tok_wait) runtimes can end before their
+    peers, so they keep their own.
     """
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import LargeMRuntime
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
@@ -1192,7 +1236,7 @@ def test_route_payload_sharing():
         "topk": 6,
     }
     for mtpr in DEFAULT_SMALL_M_MTPRS:
-        assert SmallMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep8)
+        assert not SmallMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep8)
         assert not SmallMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep4)
     for mtpr in LARGE_M_MTPRS:
         assert not LargeMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep8)
@@ -1641,7 +1685,7 @@ _EP4_PREFILL_STAGE2 = ("unit128", "unit128_a_look", "ret_merge")
 def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
     """A large-input call launches the config of its EP-wide max_tokens; the runtime's buffers and the routes'
     shared storage follow the capacity's config, so every bucket keeps its runtime knobs. A8W4 runs one config
-    per capacity but V4-Pro's at 32768 (the V4-Pro A4W4 tune), EP8 V4.1-Flash (below) and the EP4 / EP2 V4.1-Flash
+    per capacity but EP8 V4.1-Flash (below) and the EP4 / EP2 V4.1-Flash
     tunes, whose buckets up to 2048 tokens keep streamed W1 loads and GEMM2 claim groups of 8 (stage1.b_nt,
     fused_stage2.m_group) and which
     take their prefill knobs (merged return rows among them) from 4096 tokens, with their skew threshold and the
@@ -1654,7 +1698,7 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
         for bucket in large_m_buckets(mtpr):
             config = select_fused_config(bucket, mtpr, quant=quant, **shape)
             assert large_m_runtime_knobs(config) == large_m_runtime_knobs(capacity)
-            if quant == "a8w4" and (shape or mtpr < MAX_MTPR_CLASS):
+            if quant == "a8w4":
                 if shape in (V41_FLASH_EP4_SHAPE, V41_FLASH_EP2_SHAPE):
                     k1, k2 = capacity.fused_stage1, capacity.fused_stage2
                     same = replace(
