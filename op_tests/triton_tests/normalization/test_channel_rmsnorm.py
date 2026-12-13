@@ -1,15 +1,21 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import glob
+
 import pytest
 import torch
 import torch.nn.functional as F
 
-from aiter.ops.triton.normalization.channel_rmsnorm import channel_rmsnorm
+from aiter.ops.triton.normalization.channel_rmsnorm import (
+    _get_config,
+    channel_rmsnorm,
+)
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 _ACT = {None: lambda t: t, "silu": F.silu, "gelu": F.gelu}
+_DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 
 
 def _has_config() -> bool:
@@ -83,3 +89,37 @@ def test_channel_rmsnorm_zero_rows(dtype):
     out = channel_rmsnorm(x, gamma, None, "silu")
     assert not out.isnan().any()
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
+
+def _specialized_buckets():
+    """(C, dtype, S, config) of each bucket in this arch's specialized files."""
+    cfg_dir = resolve_config_dir("normalization", "channel_rmsnorm")
+    buckets = []
+    for path in sorted(glob.glob(f"{cfg_dir}/channel_rmsnorm-C=*.json")):
+        C = int(path.rsplit("C=", 1)[1].removesuffix(".json"))
+        for tag, table in load_config_json(path).items():
+            bounds = [int(k.removeprefix("S_LEQ_")) for k in table if k != "any"]
+            for key, config in table.items():
+                # S on the bound of the bucket, or past the last bound for "any".
+                if key == "any":
+                    S = max(bounds, default=0) + 64
+                else:
+                    S = int(key.removeprefix("S_LEQ_"))
+                buckets.append((C, _DTYPES[tag], S, config))
+    return buckets
+
+
+def test_channel_rmsnorm_specialized_configs():
+    """Each specialized bucket is the config read, and the result is correct."""
+    buckets = _specialized_buckets()
+    if not buckets:
+        pytest.skip(f"no specialized channel_rmsnorm config for {get_arch()}")
+    for C, dtype, S, config in buckets:
+        assert _get_config(C, S, dtype) == config, (C, dtype, S)
+        x, gamma, bias = generate_channel_rmsnorm_inputs((1, C, S), dtype, True)
+        ref = torch_channel_rmsnorm_ref(x, gamma, bias, "silu")
+        out = channel_rmsnorm(x, gamma, bias, "silu")
+        if dtype == torch.float32:
+            torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+        else:
+            torch.testing.assert_close(out, ref, rtol=2e-2, atol=5e-2)

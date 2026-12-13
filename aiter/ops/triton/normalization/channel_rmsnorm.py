@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
+
 import torch
 import triton
 
@@ -9,13 +11,51 @@ from aiter.ops.triton._triton_kernels.normalization.channel_rmsnorm import (
     _channel_rmsnorm_kernel,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
-from aiter.ops.triton.utils.config_utils import select_leq_config
+from aiter.ops.triton.utils.config_utils import (
+    USE_LRU_CACHE,
+    load_config_json,
+    resolve_config_dir,
+    select_leq_config,
+)
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 from aiter.ops.triton.utils.normalization_config_utils import get_normalization_config
 
 _LOGGER = AiterTritonLogger()
 
 __all__ = ["channel_rmsnorm"]
+
+_CONFIG_NAME = "channel_rmsnorm"
+_DTYPE_TAGS = {torch.float32: "fp32", torch.float16: "fp16", torch.bfloat16: "bf16"}
+
+
+@functools.lru_cache(maxsize=None if USE_LRU_CACHE else 0)
+def _get_specialized_table(C: int, dtype: torch.dtype, arch: str) -> dict | None:
+    """
+    ``S_LEQ_<n>`` table of ``channel_rmsnorm-C=<C>.json`` for the dtype, or
+    None with no file for C or no table for the dtype. Cached, so a launch
+    does not resolve the config directory again.
+    """
+    cfg_dir = resolve_config_dir("normalization", _CONFIG_NAME)
+    specialized = load_config_json(
+        f"{cfg_dir}/{_CONFIG_NAME}-C={C}.json", required=False
+    )
+    return None if specialized is None else specialized.get(_DTYPE_TAGS[dtype])
+
+
+def _get_config(C: int, S: int, dtype: torch.dtype) -> dict:
+    """
+    Launch config for C channels, S positions per sample and the input dtype.
+
+    A specialized file ``channel_rmsnorm-C=<C>.json`` has one table per dtype
+    tag, with ``S_LEQ_<n>`` buckets. With no file for C, or no table for the
+    dtype, the ``C_LEQ_<n>`` bucket of ``DEFAULT.json`` is used.
+    """
+    table = _get_specialized_table(C, dtype, get_arch())
+    if table is not None:
+        return select_leq_config(table, S, prefix="S_LEQ_")
+    return select_leq_config(
+        get_normalization_config(_CONFIG_NAME, get_arch()), C, prefix="C_LEQ_"
+    )
 
 
 def channel_rmsnorm(
@@ -80,9 +120,7 @@ def channel_rmsnorm(
     if out.numel() == 0:
         return out
 
-    config = select_leq_config(
-        get_normalization_config("channel_rmsnorm", get_arch()), C, prefix="C_LEQ_"
-    )
+    config = _get_config(C, S, x.dtype)
     block_c_max = config.pop("BLOCK_C_MAX")
     BLOCK_S = config.pop("BLOCK_S")
     one_pass = triton.next_power_of_2(C) <= block_c_max
