@@ -20,7 +20,7 @@ from chip_info import get_gfx
 # CK stage1 activation op values. swiglu (OAI swiglu_oai) maps to CK act value 3;
 # gelutanh (gelu_tanh_and_mul) maps to CK act value 4; value 2 is intentionally
 # skipped (reserved for a future activation variant).
-ACT_OP_MAP = {"gelu": 0, "silu": 1, "swiglu": 3, "gelutanh": 4}
+ACT_OP_MAP = {"gelu": 0, "silu": 1, "swiglu": 3, "gelutanh": 4, "relu2": 5}
 ACT_OP_NAME = {v: k for k, v in ACT_OP_MAP.items()}
 
 
@@ -370,18 +370,17 @@ bit4_list = ["I4", "i4", "FP4X2", "fp4x2"]
 QuantType_list = [3, 4]
 
 
-def get_gemm1_kernels_list(
+def get_kernels_tag(
     Adtype: str,
     Bdtype: str,
-    Cdtype: str,
-    Nswizzle: bool,
     QuantType: str,
-    ActOP: str,
-    MulRoutedWeight: bool,
     preshuffle: bool = False,
-    splitk: bool = False,
-) -> list:
-    arch = get_gfx()
+    arch: str | None = None,
+) -> str | None:
+    """The instance table for a data type combination, or None if CK has none."""
+    # arch overrides get_gfx(), which is only the last GPU_ARCHS entry.
+    if arch is None:
+        arch = get_gfx()
     if (
         Adtype in bit16_list
         and Bdtype in bit16_list
@@ -418,8 +417,25 @@ def get_gemm1_kernels_list(
             tag = "a4w4"
         else:
             tag = "a4w4_bns"
-
     else:
+        tag = None
+    return tag
+
+
+def get_gemm1_kernels_list(
+    Adtype: str,
+    Bdtype: str,
+    Cdtype: str,
+    Nswizzle: bool,
+    QuantType: str,
+    ActOP: str,
+    MulRoutedWeight: bool,
+    preshuffle: bool = False,
+    splitk: bool = False,
+    arch: str | None = None,
+) -> list:
+    tag = get_kernels_tag(Adtype, Bdtype, QuantType, preshuffle, arch)
+    if tag is None:
         raise ValueError(f"Unsupported data type combination: {Adtype}, {Bdtype}")
     kernels_list = {k: copy.deepcopy(v) for k, v in gemm1_kernels_dict[tag].items()}
     for kernel in kernels_list.values():
@@ -458,46 +474,10 @@ def get_gemm2_kernels_list(
     QuantType: str,
     MulRoutedWeight: bool,
     preshuffle: bool = False,
+    arch: str | None = None,
 ) -> list:
-    arch = get_gfx()
-
-    if (
-        Adtype in bit16_list
-        and Bdtype in bit16_list
-        and Adtype == Adtype  # noqa: PLR0124
-    ):
-        if arch == "gfx950":
-            tag = "a16w16_gfx950"
-        else:
-            tag = "a16w16"
-    elif (
-        Adtype in bit8_list
-        and Bdtype in bit8_list
-        and Adtype == Adtype  # noqa: PLR0124
-        and QuantType in QuantType_list
-    ):
-        tag = "a8w8blkscale"
-    elif (
-        Adtype in bit8_list
-        and Bdtype in bit8_list
-        and Adtype == Adtype  # noqa: PLR0124
-    ):
-        if arch == "gfx950":
-            tag = "a8w8_gfx950"
-        else:
-            tag = "a8w8"
-    elif (
-        Adtype in bit8_list
-        and Bdtype in bit4_list
-        and (Adtype == "F8" or Adtype == "f8")
-    ):
-        tag = "a8w4"
-    elif Adtype in bit4_list and Bdtype in bit4_list:
-        if preshuffle:
-            tag = "a4w4"
-        else:
-            tag = "a4w4_bns"
-    else:
+    tag = get_kernels_tag(Adtype, Bdtype, QuantType, preshuffle, arch)
+    if tag is None:
         raise ValueError(f"Unsupported data type combination: {Adtype}, {Bdtype}")
     kernels_list = {k: copy.deepcopy(v) for k, v in gemm2_kernels_dict[tag].items()}
     for kernel in kernels_list.values():

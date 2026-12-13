@@ -260,7 +260,7 @@ def _opus_select_variants(geometry, kids, kernel_profiles, footprints, m, n, mod
     return selected
 
 
-def opus_candidates(m, n, k, *, cu_num):
+def _opus_large_candidates(m, n, k, *, cu_num):
     """Calculate tile ranges and variants from shape and cached kernel resources."""
     from csrc.opus_gemm.opus_gemm_common import candidate_kids_for_shape, get_registry
 
@@ -428,6 +428,97 @@ def opus_candidates(m, n, k, *, cu_num):
     return [(kid, registry[kid]) for kid in sorted(selected)]
 
 
+def opus_candidates(m, n, k, *, cu_num):
+    """Use the small-shape search up to M=1024 and the native search above it."""
+    if m > 1024:
+        return _opus_large_candidates(m, n, k, cu_num=cu_num)
+
+    from csrc.opus_gemm.opus_gemm_common import candidate_kids_for_shape, get_registry
+
+    registry = get_registry("a8w8_blockscale_bpreshuffle", "gfx950", cu_num)
+    legal = candidate_kids_for_shape("gfx950", m, n, k, cu_num=cu_num)
+    selected, layouts = set(), defaultdict(list)
+    for kid in legal:
+        instance = registry[kid]
+        if instance.bpreshuffle_co is not None:
+            selected.add(kid)
+            continue
+        entry = instance.bpreshuffle_entry
+        split = entry.get("split_k", 1)
+        mt, nt = math.ceil(m / instance.B_M), math.ceil(n / instance.B_N)
+        padding = mt * instance.B_M * nt * instance.B_N / (m * n)
+        grid = mt * nt * split / max(cu_num, 1)
+        cost = (
+            0.25 * (padding - 1)
+            + 0.25 * max(0, 1 - grid)
+            + 8 / instance.B_M
+            + 8 / instance.B_N
+        )
+        layout = (
+            entry["pipeline"],
+            instance.B_K,
+            instance.T_M,
+            instance.T_N,
+            split,
+            instance.WG_PER_CU,
+        )
+        layouts[layout].append((cost, kid))
+    for layout, candidates in layouts.items():
+        pipeline, bk, wm, wn, split, _ = layout
+        if pipeline == "staged_b":
+            margin = 1.5
+        elif k > 1024:
+            margin = 1.4
+        else:
+            margin = 1.75 if pipeline == "direct_b" else 1.6
+        bound = margin * min(cost for cost, _ in candidates)
+        for cost, kid in candidates:
+            instance = registry[kid]
+            if cost > bound:
+                continue
+            bm, bn = instance.B_M, instance.B_N
+            if pipeline == "direct_b":
+                if bm > max(2 * m, 32):
+                    continue
+                if m >= 32 and (
+                    wm != 1
+                    or wn < 2
+                    or (wn == 2 and bk < 512 and bm < 128)
+                    or (wn == 4 and bk < 512 and bm < 48)
+                    or (wn == 4 and bm > 96 and bn != 128)
+                ):
+                    continue
+            elif pipeline == "staged_b":
+                if (
+                    bm > max(2 * m, 16)
+                    or bm > 64 * wm
+                    or (bm >= 64 and wm == 1)
+                    or (instance.cachectl_a, instance.cachectl_b) == (17, 2)
+                ):
+                    continue
+                panel = instance.max_k // (128 * split)
+                if instance.cachectl_a and 8 < panel < 64:
+                    continue
+            elif pipeline == "pingpong_lds":
+                if wm != 4 or bm < 128 or bn < 128:
+                    continue
+            else:
+                if bm < 64 or wn < 2:
+                    continue
+            selected.add(kid)
+    pipeline_counts = Counter(
+        (registry[kid].bpreshuffle_entry or {}).get("pipeline", "co")
+        for kid in selected
+    )
+    print(
+        f"[OPUS search] shape={(m, n, k)} legal={len(legal)} "
+        f"direct_b={pipeline_counts['direct_b']} staged_b={pipeline_counts['staged_b']} "
+        f"candidates={len(selected)}",
+        flush=True,
+    )
+    return [(kid, registry[kid]) for kid in sorted(selected)]
+
+
 def ensure_opus_kids_compiled(kids, *, cu_num):
     if not kids:
         return False
@@ -474,6 +565,46 @@ def run_gemm_opus(x, weight_shuffle, x_scale, w_scale, out, kid):
 # (kernelId records the backend in that table).
 KERNEL_ID_BASE_BMM = 3_000_000
 MXSCALE_KERNEL_ID = "mxfp8"
+# mxpsh rows of the table at nearby M, re-timed with every XCD order: the catalog
+# carries xcd_swizzle 0 / 4 only (a full 1 / 2 / 8 copy would 2.5x its ~5k candidates
+# a shape), and 1 (an (N tile, split)'s M tiles on one XCD) / 2 / 8 won decode rows.
+# Ids past the 4-wave ones; they serialize as MXSCALE_KERNEL_ID like any mxpsh row.
+KERNEL_ID_BASE_MXPSH_XCD = 7_000_000
+MXPSH_XCD_SEED_VALUES = (0, 1, 2, 4, 8)
+
+
+def mxpsh_xcd_candidates(m, n, k, w_scale_block, seeds, taken=()):
+    """kernelNames of the seed mxpsh rows with each xcd_swizzle of
+    MXPSH_XCD_SEED_VALUES that fit (M, N, K) and are not in ``taken`` (no xcd 1 for a
+    fused split-K seed)."""
+    import dataclasses
+
+    from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+        kernelInstance,
+        parse_kernel_name,
+    )
+
+    fits = next(
+        p.fits for p in PIPELINES_BY_W_SCALE_BLOCK[w_scale_block] if p.name == "mxpsh"
+    )
+    out, seen = [], set(taken)
+    for seed in seeds:
+        params = parse_kernel_name(seed)
+        if params is None:
+            continue
+        base = kernelInstance(**params)
+        for x in MXPSH_XCD_SEED_VALUES:
+            if x == 1 and base.fused_split_k:
+                # a fused split-K launch runs the 1-D fused_l2 grid, where the M-tile
+                # co-location of xcd_swizzle 1 does not apply: it would time as x0
+                continue
+            ki = dataclasses.replace(base, xcd_swizzle=x)
+            if ki.name not in seen and fits(ki, m, n, k):
+                seen.add(ki.name)
+                out.append(ki.name)
+    return out
+
+
 MXSCALE_BMM_KERNEL_ID = "bmm"
 
 
@@ -594,6 +725,22 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
                 return pipe.kernels_list[kernelId].name
         return None
 
+    def _clear_op_caches(self):
+        from aiter.ops import gemm_op_a8w8 as op
+
+        for cached in (
+            op._get_mxfp8_bpreshuffle_config,
+            op._load_mxfp8_bpreshuffle_tuned,
+            op._mxfp8_bpreshuffle_tuned_nk,
+            op.get_mxscale_bpreshuffle_config,
+            op._load_mxscale_bpreshuffle_tuned,
+            op._mxscale_bpreshuffle_tuned_nk,
+        ):
+            cached.cache_clear()
+        op._CKGEMM_CONFIG_CACHE.clear()
+        op._CKGEMM_HAS_GFX.clear()
+        op._MXSCALE_UNTUNED_REPORTED.clear()
+
     def _setup_specific_arguments(self):
         self.parser.add_argument(
             "--mxscale_table",
@@ -621,19 +768,6 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
         if args.libtype == "opus" and not self._mxscale_table:
             self.parser.error("OPUS tuning requires --mxscale_table")
         super().pre_process(args)
-
-    def _clear_op_caches(self):
-        from aiter.ops import gemm_op_a8w8 as op
-
-        if getattr(self, "_mxscale_table", False):
-            op.get_mxscale_bpreshuffle_config.cache_clear()
-            op._load_mxscale_bpreshuffle_tuned.cache_clear()
-            op._mxscale_bpreshuffle_tuned_nk.cache_clear()
-            op._MXSCALE_UNTUNED_REPORTED.clear()
-        else:
-            op._get_mxfp8_bpreshuffle_config.cache_clear()
-            op._load_mxfp8_bpreshuffle_tuned.cache_clear()
-            op._mxfp8_bpreshuffle_tuned_nk.cache_clear()
 
     def _restore_config_env(self, env_name, old_val, old_rebuild=0):
         super()._restore_config_env(env_name, old_val, old_rebuild)
@@ -675,6 +809,27 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
                 if not is_mxfp8:
                     pool.append(seed)
         return by_nk, pool
+
+    def _mxpsh_seeds(self):
+        """{(N, K, w_scale_block): [(M, mxpsh kernelName)]} of the tuned
+        gemm_a8w8_blockscale_bpreshuffle table, this arch and CU count."""
+        from aiter.jit.core import AITER_CONFIGS
+
+        path = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE_FILE
+        try:
+            df = with_mxscale_w_scale_block(pd.read_csv(path), path)
+        except (OSError, pd.errors.EmptyDataError):
+            return {}
+        df = df[
+            (df["gfx"] == self.get_gfx())
+            & (df["cu_num"] == self.get_cu_num())
+            & df["kernelName"].astype(str).str.startswith("flydsl_mxpsh_")
+        ]
+        seeds = {}
+        for r in df.itertuples():
+            key = (int(r.N), int(r.K), str(r.w_scale_block))
+            seeds.setdefault(key, []).append((int(r.M), str(r.kernelName)))
+        return seeds
 
     def _bmm_seeds(self):
         """{(N, K, w_scale_block): [(M, bmm kernelName)]} of the tuned
@@ -723,9 +878,28 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
         from aiter.ops.gemm_op_a8w8 import (
             gemm_a8w8_blockscale_bpreshuffle,
             gemm_a8w8_mxfp8_bpreshuffle,
+            get_mxscale_bpreshuffle_config,
         )
         from aiter.test_common import checkAllclose, run_perftest
 
+        if self._mxscale_table and self.get_gfx() == "gfx950":
+            configs = (
+                get_mxscale_bpreshuffle_config(
+                    int(row.M),
+                    int(row.N),
+                    int(row.K),
+                    getattr(row, "w_scale_block", W_SCALE_BLOCK),
+                )
+                for row in self.untunedf.itertuples()
+            )
+            ensure_opus_kids_compiled(
+                {
+                    int(config["kernelId"])
+                    for config in configs
+                    if config is not None and config["libtype"] == "opus"
+                },
+                cu_num=self.get_cu_num(),
+            )
         production_op = (
             gemm_a8w8_blockscale_bpreshuffle
             if self._mxscale_table
@@ -812,6 +986,11 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
         seeds = (
             self._bmm_seeds() if self._mxscale_table and args.libtype != "opus" else {}
         )
+        mxpsh_seeds = (
+            self._mxpsh_seeds()
+            if self._mxscale_table and gfx == "gfx950" and args.libtype != "opus"
+            else {}
+        )
         # This op's gfx950 1x32 table: bmm joins the mxpsh / 8-wave kernels too.
         self._bmm_1x32 = gfx == "gfx950" and not self._mxscale_table
         seeds_nk, seed_pool = self._bmm_seeds_mxfp8() if self._bmm_1x32 else ({}, [])
@@ -865,6 +1044,30 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
 
                     splits = parse_bmm_kernel_name(name)["splits"]
                     runs.append((KERNEL_ID_BASE_BMM + j, splits, name, run_bmm_flydsl))
+            if mxpsh_seeds:
+                from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+                    parse_kernel_name,
+                )
+
+                near_mx = sorted(
+                    {
+                        name
+                        for mm, name in mxpsh_seeds.get((N, K, block), ())
+                        if M / 2 <= mm <= M * 2
+                    }
+                )
+                taken = {r[2] for r in runs}
+                for j, name in enumerate(
+                    mxpsh_xcd_candidates(M, N, K, block, near_mx, taken)
+                ):
+                    runs.append(
+                        (
+                            KERNEL_ID_BASE_MXPSH_XCD + j,
+                            parse_kernel_name(name)["split_k"],
+                            name,
+                            run_gemm_flydsl,
+                        )
+                    )
             runs.extend(
                 (kid, 1, instance.name, run_gemm_opus) for kid, instance in opus
             )

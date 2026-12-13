@@ -898,6 +898,21 @@ def test_status_reports_the_stack_and_what_is_routable(monkeypatch):
     assert status["providers"][0]["name"] == "aklr"
 
 
+def test_status_reports_op_versions_declared_as_a_bare_name_set(monkeypatch):
+    # op_versions may be Collection[str] rather than Mapping[str, Collection[int]]
+    # -- a provider with nothing to say about versions, per the KernelProvider
+    # protocol. _described() must not assume .items() exists.
+    provider = _Provider("aklr")
+    provider.op_versions = {"test.add"}
+    monkeypatch.setattr(
+        plugin, "_entry_points", lambda: (_EntryPoint("aklr", provider),)
+    )
+
+    status = plugin.status()
+
+    assert status["providers"][0]["op_versions"] == ["test.add"]
+
+
 def test_explain_answers_without_executing(monkeypatch):
     provider = _Provider("aklr", _candidate("aklr"))
     plugin.configure(enable=("aklr",), source="test")
@@ -1114,7 +1129,13 @@ def test_status_lists_what_is_deprecated_and_when_it_goes(monkeypatch):
     def add(left: int, right: int = 1) -> int:
         return left + right
 
-    assert plugin.status()["deprecations"] == (
+    # AITER's own routed ops now declare superseded op versions of their own, so
+    # select the two subjects this test creates rather than asserting that the
+    # whole registry holds nothing else.
+    owned = ("test.add", "aklr")
+    assert tuple(
+        entry for entry in plugin.status()["deprecations"] if entry["subject"] in owned
+    ) == (
         {
             "kind": "op-version",
             "subject": "test.add",
