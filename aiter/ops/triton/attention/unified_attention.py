@@ -789,7 +789,14 @@ def unified_attention(
         shuffled_kv_cache: k and v use the pre-shuffled layout.
         skip_reduce: return the unmerged split-KV segments.
         backend: "triton" or "gluon". None selects Gluon where it is available.
+        equal_seqlen_q: every sequence has query length max_seqlen_q.
+        attn_work: host-computed causal query-key pair count for gfx1250 routing.
+        force_fp8_pv_on_fp4_kv_cache: run PV as an fp8 WMMA for an NVFP4 KV cache.
+        output_gate: [num_tokens, num_query_heads * head_size_v] sigmoid gate, or None.
+        output_rows: [R] int32 or int64 token indices so out[r] gets query token
+            output_rows[r] and out has R rows, or None.
         deterministic: batch-invariant decode, see below.
+        bidirectional_query_block: let every query token see all keys in its query block.
 
     Returns:
         out. With skip_reduce and a launch that splits the keys into segments,

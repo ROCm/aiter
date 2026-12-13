@@ -1730,6 +1730,33 @@ def test_unified_attn_non_causal(
     # Non-causal gluon calls run the Triton kernels; one shape checks that gate.
     if backend == "gluon" and (head_size, block_size, num_heads) != (64, 128, (8, 2)):
         pytest.skip("non-causal gluon calls run the Triton kernels")
+    _run_non_causal_case(
+        seq_lens=seq_lens,
+        num_heads=num_heads,
+        head_size=head_size,
+        block_size=block_size,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        use_q_descale=use_q_descale,
+        use_kv_descale=use_kv_descale,
+        backend=backend,
+        wrapper_fn=unified_attention,
+    )
+
+
+def _run_non_causal_case(
+    seq_lens: list[tuple[int, int]],
+    num_heads: tuple[int, int],
+    head_size: int,
+    block_size: int,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    use_q_descale: bool,
+    use_kv_descale: bool,
+    backend: str | None,
+    wrapper_fn,
+) -> None:
+    """Run one non-causal attention case through wrapper_fn and check it."""
     query_lens = [x[0] for x in seq_lens]
     kv_lens_list = [x[1] for x in seq_lens]
     (
@@ -1768,7 +1795,7 @@ def test_unified_attn_non_causal(
     )
 
     output.fill_(float("nan"))  # the kernels must write every row
-    unified_attention(
+    wrapper_fn(
         q=query,
         k=key_cache,
         v=value_cache,
@@ -1814,6 +1841,26 @@ def test_unified_attn_non_causal(
     # requests a causal result is at least 0.14 off.
     rel_bound = 5e-2 if q_dtype.itemsize == 1 else 2e-2
     _assert_request_rel_l2(output, ref_output, seq_lens, bound=rel_bound)
+
+
+@pytest.mark.parametrize("backend", ["triton", "gluon", None])
+@torch.inference_mode()
+def test_unified_attn_non_causal_public_wrapper(backend: str | None) -> None:
+    """The public unified_attention wrapper routes non-causal calls to Triton."""
+    seq_lens = [(4, 8704)] * 3 + [(4, 40)]
+    _skip_non_causal_verify_on_gfx1250(max(q for q, _ in seq_lens))
+    _run_non_causal_case(
+        seq_lens=seq_lens,
+        num_heads=(8, 2),
+        head_size=64,
+        block_size=128,
+        q_dtype=torch.bfloat16,
+        kv_dtype=e4m3_dtype,
+        use_q_descale=False,
+        use_kv_descale=True,
+        backend=backend,
+        wrapper_fn=public_unified_attention,
+    )
 
 
 @pytest.mark.parametrize(
