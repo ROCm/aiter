@@ -394,6 +394,11 @@ def _bmm_mx32_compute_name(nb: int, cn: int) -> str:
     )
 
 
+def _bmm_grid_wave_ok(ctas: int, num_cu: int) -> bool:
+    """Whether ``ctas`` fills at least two waves or an exact single wave."""
+    return ctas >= 2 * num_cu or (ctas >= num_cu and ctas % num_cu == 0)
+
+
 @functools.lru_cache(maxsize=1024)
 def pick_bmm_mx32_compute_kernel_name(b: int, m: int, n: int, k: int) -> str | None:
     """Compute-bound kernelName for an untuned prefill-sized batched mxfp8_32
@@ -417,8 +422,7 @@ def pick_bmm_mx32_compute_kernel_name(b: int, m: int, n: int, k: int) -> str | N
     if k <= _BMM_MX32_COMPUTE_EXTRA_MIN_K:
         return None
     num_cu = get_cu_num() or 256
-    ctas = b * -(-m // tm) * (n // tn)
-    if ctas < num_cu or (ctas < 2 * num_cu and ctas % num_cu != 0):
+    if not _bmm_grid_wave_ok(b * -(-m // tm) * (n // tn), num_cu):
         return None
     nb = 4
     if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
@@ -432,16 +436,17 @@ def gfx1250_fused_quant_accepts_row(
 ) -> bool:
     """Whether a gfx1250 bf16-tuned BMM row should also serve fused-quant.
 
-    Small decode tiles (tile_m <= 64) and full-wave exact-tile generic rows
-    keep the row; larger ragged-M or sub-wave generic rows and 256x256 nb2
-    compute rows with cn < 4 fall back to the runner's heuristic.
+    Tiny decode tiles (tile_m <= 16) and wave-balanced exact-tile generic rows
+    keep the row; larger ragged-M or underfilled generic rows (including M17..64
+    tiles tuned without the fused epilogue) and 256x256 nb2 compute rows with
+    cn < 4 fall back to the runner's heuristic.
     """
     bcfg = parse_bmm_mx32_kernel_name(name)
     if bcfg is not None:
         tm, tn = bcfg["tile_m"], bcfg["tile_n"]
-        if tm <= 64:
+        if tm <= 16:
             return True
-        return m % tm == 0 and b * (m // tm) * (n // tn) >= cu_num
+        return m % tm == 0 and _bmm_grid_wave_ok(b * (m // tm) * (n // tn), cu_num)
     if is_compute_wmma_kernel_name(name):
         ccfg = parse_mxfp8_32_wmma_kernel_name(name)
         return (

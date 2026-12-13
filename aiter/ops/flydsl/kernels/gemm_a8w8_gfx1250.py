@@ -415,7 +415,6 @@ def launch_gemm_a8w8(
                 if const_expr(a_scale_preshuffled):
                     sa_off0 = blk_m64 // 32 * k64
                     gSA = _gv(arg_scale_a, sa_off0, (sa_oob, i32_k), (k64, 1))
-                    atomSA, blkSA = _tdm1(gSA, SA_SHAPE, SA_SHAPE[1], a_mask)
                 else:
                     sa_off0 = blk_m64 * stride_ask64
                     if const_expr(batched):
@@ -423,7 +422,7 @@ def launch_gemm_a8w8(
                     gSA = _gv(
                         arg_scale_a, sa_off0, (sa_oob, i32_k // 32), (stride_ask64, 1)
                     )
-                    atomSA, blkSA = _tdm1(gSA, SA_SHAPE, SA_SHAPE[1], a_mask)
+                atomSA, blkSA = _tdm1(gSA, SA_SHAPE, SA_SHAPE[1], a_mask)
 
                 # Both B scale layouts hold N*K/1024 (32x32) or N*K/32 (n32k4)
                 # bytes per batch, one 32-row super-row after another.
@@ -481,65 +480,30 @@ def launch_gemm_a8w8(
             if wave == w:
                 fx.copy(atom, tg[None, kt_i32], ts[None, 0])
 
+        def _tcopy_2d(w, atom, blk, ptr, shape, kt_i32):
+            _tcopy(w, atom, blk, ptr, shape, (shape[1], 1), shape[0] * shape[1], kt_i32)
+
         def issue(s, kt):
             pa = _buf_ptr(s)
             ktb = fx.Int32(kt) if kt_base is None else fx.Int32(kt) + kt_base_i32
             _tcopy(W_A, atomA, blkA, pa, A_TILE, A_BOX_STRIDE, STAGE_A, ktb)
-            _tcopy(
-                W_B,
-                atomB,
-                blkB,
-                fx.add_offset(pa, STAGE_A),
-                B_TILE,
-                (B_LDS_ROW, 1),
-                (tile_n // 16) * B_LDS_ROW,
-                ktb,
-            )
+            _tcopy_2d(W_B, atomB, blkB, fx.add_offset(pa, STAGE_A), B_TILE, ktb)
             if const_expr(is_mxscale and not preload):
-                _tcopy(
-                    W_SA,
-                    atomSA,
-                    blkSA,
-                    fx.add_offset(pa, SA_OFF),
-                    SA_SHAPE,
-                    (SA_SHAPE[1], 1),
-                    SA_SHAPE[0] * SA_SHAPE[1],
-                    ktb,
-                )
-                _tcopy(
-                    W_SB,
-                    atomSB,
-                    blkSB,
-                    fx.add_offset(pa, SB_OFF),
-                    SB_SHAPE,
-                    (SB_SHAPE[1], 1),
-                    SB_SHAPE[0] * SB_SHAPE[1],
-                    ktb,
-                )
+                _tcopy_2d(W_SA, atomSA, blkSA, fx.add_offset(pa, SA_OFF), SA_SHAPE, ktb)
+                _tcopy_2d(W_SB, atomSB, blkSB, fx.add_offset(pa, SB_OFF), SB_SHAPE, ktb)
 
         panel_ptr = fx.add_offset(base_ptr, PANEL_OFF) if const_expr(preload) else None
 
         def preload_scales():
             # The panel holds the first preload_ks worth, i.e. rest tile 0.
             zero = fx.Int32(0)
-            _tcopy(
-                W_SA,
-                atomSA,
-                blkSA,
-                panel_ptr,
-                SA_TDM_SHAPE,
-                (SA_LDS_ROW, 1),
-                SA_TDM_SHAPE[0] * SA_LDS_ROW,
-                zero,
-            )
-            _tcopy(
+            _tcopy_2d(W_SA, atomSA, blkSA, panel_ptr, SA_TDM_SHAPE, zero)
+            _tcopy_2d(
                 W_SB,
                 atomSB,
                 blkSB,
                 fx.add_offset(panel_ptr, PANEL_A),
                 SB_TDM_SHAPE,
-                (SB_LDS_ROW, 1),
-                SB_TDM_SHAPE[0] * SB_LDS_ROW,
                 zero,
             )
             rocdl.s_wait_tensorcnt(0)
@@ -563,6 +527,15 @@ def launch_gemm_a8w8(
             else None
         )
 
+        def _load_frag16(buf, b0, stride, off0=0):
+            v = [
+                Vec(lds_load_b128(buf, b0 + (off0 + stride * j)))
+                for j in range_constexpr(4)
+            ]
+            v01 = v[0].shuffle(v[1], list(range(8)))
+            v23 = v[2].shuffle(v[3], list(range(8)))
+            return v01.shuffle(v23, list(range(16)))
+
         def load_a(buf, wm, ks):
             if const_expr(a_preshuffle):
                 b0 = a_pair_base
@@ -575,27 +548,14 @@ def launch_gemm_a8w8(
                 row = wmb + wm * 16 + lane16
                 b0 = fx.Int64(row * A_LDS_ROW + ks * WMMA_K + kgrp * 16)
                 off0 = 0
-            v = [
-                Vec(lds_load_b128(buf, b0 + (off0 + 32 * j)))
-                for j in range_constexpr(4)
-            ]
-            v01 = v[0].shuffle(v[1], list(range(8)))
-            v23 = v[2].shuffle(v[3], list(range(8)))
-            return v01.shuffle(v23, list(range(16)))
+            return _load_frag16(buf, b0, 32, off0)
 
         def load_b(buf, wn, ks):
             nbl = wnb // 16 + wn
             b0 = fx.Int64(
                 STAGE_A + nbl * B_LDS_ROW + ks * 2048 + kgrp * 256 + lane16 * 16
             )
-            v = [Vec(lds_load_b128(buf, b0 + 512 * j)) for j in range_constexpr(4)]
-            v01 = v[0].shuffle(v[1], list(range(8)))
-            v23 = v[2].shuffle(v[3], list(range(8)))
-            return v01.shuffle(v23, list(range(16)))
-
-        def _bcast_byte(byte):
-            w = byte.to(fx.Int32)
-            return fx.Int32(rocdl.perm_b32(w, w, 0))
+            return _load_frag16(buf, b0, 512)
 
         def _scale_ready(w):
             return w if const_expr(mx32) else fx.Int32(rocdl.perm_b32(w, w, 0))
@@ -711,60 +671,62 @@ def launch_gemm_a8w8(
             else:
                 fx.gemm(wmma_atom, c_frags[idx], wt, act, c_frags[idx])
 
-        DS_A = DS_B = 4
+        LDS_LOAD_B128 = 4  # ds_load_b128 ops per 16-dword WMMA fragment
         front_wm = (wmma_m_rep + 1) // 2
         _FRONT = list(range(front_wm))
         _BACK = list(range(front_wm, wmma_m_rep))
+
+        def _scale_pair(wm, wn, sa_k, sb_k):
+            if const_expr(not is_mxscale):
+                return None, None
+            return (
+                sa_k[wm // 2 if sa_opsel else wm],
+                sb_k[wn // 2 if sb_opsel else wn],
+            )
 
         def _mma_rows(wm_list, act, wt, sa_k, sb_k):
             for i in range_constexpr(len(wm_list)):
                 wm = wm_list[i]
                 for wn_raw in range_constexpr(wmma_n_rep):
                     wn = (wmma_n_rep - 1 - wn_raw) if (wm % 2 == 1) else wn_raw
-                    idx = wm * wmma_n_rep + wn
-                    _mma(
-                        idx,
-                        wm,
-                        wn,
-                        wt[wn],
-                        act[i],
-                        (
-                            sa_k[wm // 2 if sa_opsel else wm]
-                            if const_expr(is_mxscale)
-                            else None
-                        ),
-                        (
-                            sb_k[wn // 2 if sb_opsel else wn]
-                            if const_expr(is_mxscale)
-                            else None
-                        ),
-                    )
+                    sa_w, sb_w = _scale_pair(wm, wn, sa_k, sb_k)
+                    _mma(wm * wmma_n_rep + wn, wm, wn, wt[wn], act[i], sa_w, sb_w)
+
+        def _load_scales(buf, sbuf, ks):
+            if const_expr(is_mxscale):
+                return (
+                    [load_sb(buf, sbuf, wn, ks) for wn in range_constexpr(sb_loads)],
+                    [load_sa(buf, sbuf, wm, ks) for wm in range_constexpr(sa_loads)],
+                )
+            return None, None
 
         _BS_DS = (
-            wmma_n_rep * 4 + sb_loads + sa_loads if is_mxscale else wmma_n_rep * DS_B
+            wmma_n_rep * 4 + sb_loads + sa_loads
+            if is_mxscale
+            else wmma_n_rep * LDS_LOAD_B128
         )
 
         def _load_state(buf, sbuf, ks):
             wt = [_rmem(16, load_b(buf, wn, ks)) for wn in range_constexpr(wmma_n_rep)]
-            if const_expr(is_mxscale):
-                sb_k = [load_sb(buf, sbuf, wn, ks) for wn in range_constexpr(sb_loads)]
-                sa_k = [load_sa(buf, sbuf, wm, ks) for wm in range_constexpr(sa_loads)]
-                return wt, sb_k, sa_k
-            return wt, None, None
+            sb_k, sa_k = _load_scales(buf, sbuf, ks)
+            return wt, sb_k, sa_k
+
+        def _issue_prefetch(prefetch_kt):
+            rocdl.sched_barrier(0)
+            issue(prefetch_kt % num_buffers, prefetch_kt)
+            rocdl.sched_barrier(0)
 
         def _kstep(buf, sbuf, ks, state, nxt_ks, prefetch_kt=None):
             wt, sb_k, sa_k = state
             act_f = [_rmem(16, load_a(buf, wm, ks)) for wm in _FRONT]
             if const_expr(len(_BACK) > 0):
                 act_b = [_rmem(16, load_a(buf, wm, ks)) for wm in _BACK]
-                rocdl.s_wait_dscnt(len(_BACK) * DS_A)
+                rocdl.s_wait_dscnt(len(_BACK) * LDS_LOAD_B128)
             else:
                 rocdl.s_wait_dscnt(0)
             _mma_rows(_FRONT, act_f, wt, sa_k, sb_k)
             if const_expr(prefetch_kt is not None):
-                rocdl.sched_barrier(0)
-                issue(prefetch_kt % num_buffers, prefetch_kt)
-                rocdl.sched_barrier(0)
+                _issue_prefetch(prefetch_kt)
             if const_expr(len(_BACK) > 0):
                 rocdl.s_wait_dscnt(0)
                 _mma_rows(_BACK, act_b, wt, sa_k, sb_k)
@@ -782,38 +744,31 @@ def launch_gemm_a8w8(
                 state = _kstep(buf, sbuf, ks, state, nxt_ks, prefetch_kt=pk)
             _fr, _bk = front_wm * wmma_n_rep, len(_BACK) * wmma_n_rep
             for _ks in range_constexpr(K_WS):
-                rocdl.sched_dsrd((_BS_DS if _ks == 0 else 0) + front_wm * DS_A)
+                rocdl.sched_dsrd((_BS_DS if _ks == 0 else 0) + front_wm * LDS_LOAD_B128)
                 rocdl.sched_mfma(_fr)
-                rocdl.sched_dsrd(len(_BACK) * DS_A)
+                rocdl.sched_dsrd(len(_BACK) * LDS_LOAD_B128)
                 rocdl.sched_mfma(_bk)
                 if const_expr(_ks < K_WS - 1):
                     rocdl.sched_dsrd(_BS_DS)
             rocdl.sched_barrier(0)
 
         HALF_M, HALF_N = wmma_m_rep // 2, wmma_n_rep // 2
-        _NXT_DS = HALF_N * DS_B + (sb_loads + sa_loads if is_mxscale else 0)
+        _NXT_DS = HALF_N * LDS_LOAD_B128 + (sb_loads + sa_loads if is_mxscale else 0)
 
         def _emit_block(wm0, wn0, a_frags, b_frags, sa_k, sb_k):
             for i in range_constexpr(len(a_frags)):
                 wm = wm0 + i
                 for j in range_constexpr(len(b_frags)):
                     wn = wn0 + j
+                    sa_w, sb_w = _scale_pair(wm, wn, sa_k, sb_k)
                     _mma(
                         wm * wmma_n_rep + wn,
                         wm,
                         wn,
                         b_frags[j],
                         a_frags[i],
-                        (
-                            sa_k[wm // 2 if sa_opsel else wm]
-                            if const_expr(is_mxscale)
-                            else None
-                        ),
-                        (
-                            sb_k[wn // 2 if sb_opsel else wn]
-                            if const_expr(is_mxscale)
-                            else None
-                        ),
+                        sa_w,
+                        sb_w,
                     )
 
         def _load_b_half(buf, wn0, ks):
@@ -821,56 +776,35 @@ def launch_gemm_a8w8(
                 _rmem(16, load_b(buf, wn0 + wn, ks)) for wn in range_constexpr(HALF_N)
             ]
 
-        def _load_scales(buf, sbuf, ks):
-            if const_expr(is_mxscale):
-                return (
-                    [load_sb(buf, sbuf, wn, ks) for wn in range_constexpr(sb_loads)],
-                    [load_sa(buf, sbuf, wm, ks) for wm in range_constexpr(sa_loads)],
-                )
-            return None, None
-
         # Non-quadrant two-bank cross-substep / cross-ktile LDS seed pipeline
-        # (even K_WS returns the seed ring to bank 0 each k-tile). mx128 and
-        # ptpc split byte scale loads from perm_b32 and gain across n_acc <= 12;
-        # mx32 packs opsel words directly so small tiles (n_acc < 6 or
-        # wmma_m_rep < 2) lose to the inter-ktile fence before _BACK.
+        # (even K_WS returns the seed ring to bank 0 each k-tile). mx128 splits
+        # byte scale loads from perm_b32 and gains across n_acc <= 12; ptpc has
+        # no K-loop scales and needs _BACK rows (wmma_m_rep >= 2) to hide the
+        # inter-ktile fence; mx32 packs opsel words directly and requires
+        # wmma_m_rep >= 2 and 6 <= n_acc <= 12.
         ROW_SEED_PIPE = (
             (not use_quadrant)
             and (K_WS % 2 == 0)
-            and ((wmma_m_rep >= 2 and 6 <= n_acc <= 12) if mx32 else (n_acc <= 12))
+            and (n_acc <= 12)
+            and (
+                (wmma_m_rep >= 2 and 6 <= n_acc)
+                if mx32
+                else (wmma_m_rep >= 2 or is_mxscale)
+            )
         )
-        row_seed_a = (
-            [
-                [fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(front_wm)]
+
+        def _make_seed_bank(count, width, enabled=True):
+            if const_expr(not (ROW_SEED_PIPE and enabled)):
+                return None
+            return [
+                [fx.make_rmem_tensor(width, fx.Int32) for _ in range_constexpr(count)]
                 for _ in range_constexpr(2)
             ]
-            if const_expr(ROW_SEED_PIPE)
-            else None
-        )
-        row_seed_b = (
-            [
-                [fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(wmma_n_rep)]
-                for _ in range_constexpr(2)
-            ]
-            if const_expr(ROW_SEED_PIPE)
-            else None
-        )
-        row_seed_sb = (
-            [
-                [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(sb_loads)]
-                for _ in range_constexpr(2)
-            ]
-            if const_expr(ROW_SEED_PIPE and is_mxscale)
-            else None
-        )
-        row_seed_sa = (
-            [
-                [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(sa_loads)]
-                for _ in range_constexpr(2)
-            ]
-            if const_expr(ROW_SEED_PIPE and is_mxscale)
-            else None
-        )
+
+        row_seed_a = _make_seed_bank(front_wm, 16)
+        row_seed_b = _make_seed_bank(wmma_n_rep, 16)
+        row_seed_sb = _make_seed_bank(sb_loads, 1, is_mxscale)
+        row_seed_sa = _make_seed_bank(sa_loads, 1, is_mxscale)
 
         def _seed_row(buf, sbuf, ks, bank):
             for wn in range_constexpr(wmma_n_rep):
@@ -907,7 +841,7 @@ def launch_gemm_a8w8(
                     if const_expr(len(_BACK) > 0)
                     else None
                 )
-                rocdl.s_wait_dscnt(len(_BACK) * DS_A)
+                rocdl.s_wait_dscnt(len(_BACK) * LDS_LOAD_B128)
                 if const_expr(is_mxscale):
                     sb_k = [
                         _scale_ready(row_seed_sb[b_in][wn].load()[0])
@@ -922,9 +856,7 @@ def launch_gemm_a8w8(
                 rocdl.sched_barrier(0)
                 _mma_rows(_FRONT, row_seed_a[b_in], row_seed_b[b_in], sa_k, sb_k)
                 if const_expr(pk is not None):
-                    rocdl.sched_barrier(0)
-                    issue(pk % num_buffers, pk)
-                    rocdl.sched_barrier(0)
+                    _issue_prefetch(pk)
                 if const_expr(len(_BACK) > 0):
                     rocdl.s_wait_dscnt(0)
                 if const_expr(has_intra):
@@ -955,31 +887,27 @@ def launch_gemm_a8w8(
                 ]
 
                 if const_expr(is_mxscale):
-                    rocdl.s_wait_dscnt(DS_A * HALF_M + 2 * DS_B * HALF_N)
+                    rocdl.s_wait_dscnt(LDS_LOAD_B128 * (HALF_M + 2 * HALF_N))
                 rocdl.sched_barrier(0)
                 _emit_block(0, 0, a_top, b_left, sa_k, sb_k)
                 if const_expr(pf and QUAD_PREFETCH_EARLY):
-                    rocdl.sched_barrier(0)
-                    issue(prefetch_kt % num_buffers, prefetch_kt)
-                    rocdl.sched_barrier(0)
+                    _issue_prefetch(prefetch_kt)
                 a_bot = [
                     _rmem(16, load_a(buf, HALF_M + wm, ks))
                     for wm in range_constexpr(HALF_M)
                 ]
                 b_right = _load_b_half(buf, HALF_N, ks)
                 if const_expr(is_mxscale):
-                    rocdl.s_wait_dscnt(DS_A * HALF_M + DS_B * HALF_N)
+                    rocdl.s_wait_dscnt(LDS_LOAD_B128 * (HALF_M + HALF_N))
                 _emit_block(HALF_M, 0, a_bot, b_left, sa_k, sb_k)
                 if const_expr(pf and not QUAD_PREFETCH_EARLY):
-                    rocdl.sched_barrier(0)
-                    issue(prefetch_kt % num_buffers, prefetch_kt)
-                    rocdl.sched_barrier(0)
+                    _issue_prefetch(prefetch_kt)
                 if const_expr(nxt_ks is not None):
                     nxt_b_left = _load_b_half(buf, 0, nxt_ks)
                     nxt_sb_k, nxt_sa_k = _load_scales(buf, sbuf, nxt_ks)
                 if const_expr(is_mxscale):
                     rocdl.s_wait_dscnt(
-                        DS_B * HALF_N if const_expr(nxt_ks is None) else _BS_DS
+                        LDS_LOAD_B128 * HALF_N if const_expr(nxt_ks is None) else _BS_DS
                     )
                 _emit_block(0, HALF_N, a_top, b_right, sa_k, sb_k)
                 if const_expr(is_mxscale):
@@ -996,31 +924,25 @@ def launch_gemm_a8w8(
                 compute_ktile_row(buf, sbuf, prefetch_kt)
 
         def issue_ptpc_scale_loads():
-            gSA_base = fx.recast_iter(
-                fx.PointerType.get(fx.Float32.ir_type, arg_scale_a.address_space),
-                arg_scale_a,
-            )
-            gSB_base = fx.recast_iter(
-                fx.PointerType.get(fx.Float32.ir_type, arg_scale_b.address_space),
-                arg_scale_b,
-            )
-            sa_view = fx.Tensor(fx.make_view(gSA_base, fx.make_layout(i32_m, 1)))
-            sb_view = fx.Tensor(fx.make_view(gSB_base, fx.make_layout(i32_n, 1)))
-            sa_buf = fx.rocdl.make_buffer_tensor(
-                sa_view, max_size=False, num_records_bytes=i32_m * 4
-            )
-            sb_buf = fx.rocdl.make_buffer_tensor(
-                sb_view, max_size=False, num_records_bytes=i32_n * 4
-            )
-            sa_lay, sb_lay = (fx.make_layout(1, 1), fx.make_layout(4, 1))
-            sa_tiles = fx.logical_divide(sa_buf, sa_lay)
-            sb_tiles = fx.logical_divide(sb_buf, sb_lay)
+            def _make_scale_tiles(ptr, n_elems, lay):
+                base = fx.recast_iter(
+                    fx.PointerType.get(fx.Float32.ir_type, ptr.address_space), ptr
+                )
+                view = fx.Tensor(fx.make_view(base, fx.make_layout(n_elems, 1)))
+                buf = fx.rocdl.make_buffer_tensor(
+                    view, max_size=False, num_records_bytes=n_elems * 4
+                )
+                return fx.logical_divide(buf, lay)
+
+            sa_lay, sb_lay = fx.make_layout(1, 1), fx.make_layout(4, 1)
+            sa_tiles = _make_scale_tiles(arg_scale_a, i32_m, sa_lay)
+            sb_tiles = _make_scale_tiles(arg_scale_b, i32_n, sb_lay)
             sa_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
             sb_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
 
             def _issue(atom, tiles, lay, tile_idx):
                 r = fx.make_rmem_tensor(lay, fx.Float32)
-                fx.copy_atom_call(atom, fx.slice(tiles, (None, tile_idx)), r)
+                fx.copy(atom, fx.slice(tiles, (None, tile_idx)), r)
                 return r
 
             sa_r = [
@@ -1062,6 +984,7 @@ def launch_gemm_a8w8(
             issue(i, i)
         n_steady = K_TILES - (num_buffers - 1)
         scale_regs = None
+
         if const_expr(ROW_SEED_PIPE):
             pbuf0 = _buf_ptr(0)
             pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)
@@ -1100,8 +1023,7 @@ def launch_gemm_a8w8(
                 )
         else:
             for kt in range(n_steady):
-                s = kt % num_buffers
-                pbuf = _buf_ptr(s)
+                pbuf = _buf_ptr(kt % num_buffers)
                 buf = _bidx(pbuf)
                 pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)
                 compute_ktile(buf, _scale_buf(pbuf, kt), kt + (num_buffers - 1))
@@ -1109,8 +1031,7 @@ def launch_gemm_a8w8(
                     cluster.cluster_barrier()
             for j in range_constexpr(num_buffers - 1):
                 kt = n_steady + j
-                s = kt % num_buffers
-                pbuf = _buf_ptr(s)
+                pbuf = _buf_ptr(kt % num_buffers)
                 buf = _bidx(pbuf)
                 pipeline_fence(outstanding=(num_buffers - 2 - j), use_cluster=False)
                 if const_expr(not is_mxscale and j == num_buffers - 2):
