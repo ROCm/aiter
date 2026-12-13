@@ -3377,6 +3377,10 @@ void
     AITER_CHECK(K / {k.B_K} >= S, "{k.name}: K / {k.B_K} must be >= splitK (K=", K, " splitK=", S, ")");
     kargs.split_k = S;
     const int tm = (M + {bm} - 1) / {bm}, tn = (N + {bn} - 1) / {bn};
+    // grid = (tn, tm, batch * S): y and z within hipDeviceProp_t::maxGridSize.
+    AITER_CHECK(tm <= 65536 && (int64_t)batch * S <= 65536,
+                "{k.name}: launch grid needs ceil(M / {bm}) <= 65536 and batch * splitK <= 65536 (M=",
+                M, " batch=", batch, " splitK=", S, ")");
     if (S == 1) {{
         {kernel_func}<{traits}><<<dim3(tn, tm, batch), dim3(256), 0, stream>>>(kargs);
         return;

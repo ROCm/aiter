@@ -26,9 +26,10 @@ Local kids (``a4w4/gfx950/256``, plain; the CU128 table is empty, the heuristic
 is calibrated on CU256 only): 100-105 persistent, 110-115 one
 tile per block, 130 persistent without M/N boundary handling (the pre-compiled
 2x2 pipeline, ``gen_co/gfx950/a4w4``), 500-504 the JIT-built 1x4 small-tile pipeline
-(split-K through ``split_k`` and a Torch workspace; the fp32 partials must stay
-below 4 GiB, the range the shared split-K reduce kernel addresses, and
-batch * M <= 65535, one reduce block per output row). Launched
+(launch grid (tiles of N, tiles of M, batch * split_k): ceil(M / B_M) <= 65536 and
+batch * split_k <= 65536; split-K through ``split_k`` and a Torch workspace; the
+fp32 partials must stay below 4 GiB, the range the shared split-K reduce kernel
+addresses, and batch * M <= 65535, one reduce block per output row). Launched
 through ``opus_gemm`` / ``opus_bmm`` (``family="a4w4"``, ``layout="plain"``) or
 :func:`gemm_afp4wfp4_opus`.
 
@@ -61,6 +62,9 @@ _INT32_MAX = 2**31 - 1
 # splitk_reduce_kernel (splitk_reduce_gfx950.cuh) addresses the fp32 partials
 # through one 32-bit buffer range.
 _SPLITK_PARTIAL_BYTES_MAX = 2**32 - 1
+# HIP launch grid limit in y and z (hipDeviceProp_t::maxGridSize), which the
+# small-tile launches hold tiles of M and batch * split_k in.
+_GRID_DIM_MAX = 65536
 # ... and runs one grid.y block per output row (batch * M of them).
 _SPLITK_REDUCE_ROWS_MAX = 65535
 
@@ -103,6 +107,12 @@ def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
 
 
+def _small_grid_fits(B_M: int, M: int, batch: int, S: int) -> bool:
+    """Whether the small-tile launch grid (tiles of N, tiles of M, batch * S) of a
+    kid with B_M rows per tile stays within the grid limit in y and z."""
+    return _cdiv(M, B_M) <= _GRID_DIM_MAX and batch * S <= _GRID_DIM_MAX
+
+
 def _check_a4w4_shape(M: int, N: int, K: int, batch: int) -> None:
     """Reject a shape no a4w4 plain kid runs (the C++ entry repeats these checks)."""
     if M < 1 or batch < 1:
@@ -141,6 +151,12 @@ def _a4w4_plan(
         if K // inst.B_K < S:
             raise ValueError(
                 f"OPUS a4w4 kid {kid}: K / {inst.B_K} must be >= split_k={S}"
+            )
+        if not _small_grid_fits(inst.B_M, M, batch, S):
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: the launch grid needs ceil(M / {inst.B_M}) "
+                f"<= {_GRID_DIM_MAX} and batch * split_k <= {_GRID_DIM_MAX}, got "
+                f"M={M} batch={batch} split_k={S}; use a larger-tile kid"
             )
         if S == 1:
             return 1, 0

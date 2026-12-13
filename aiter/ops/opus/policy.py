@@ -40,7 +40,12 @@ from ..gemm_op_common import (
     with_mxscale_w_scale_block,
 )
 from ._arch import GFX942, GFX950, GFX1250
-from .gemm_op_a4w4 import _SPLITK_REDUCE_ROWS_MAX, _check_a4w4_shape
+from .gemm_op_a4w4 import (
+    _GRID_DIM_MAX,
+    _SPLITK_REDUCE_ROWS_MAX,
+    _check_a4w4_shape,
+    _small_grid_fits,
+)
 from .launch_plan import (
     A16W16LaunchPlan,
     _get_cached_a8w8_mxscale_bmm_plan,
@@ -1116,6 +1121,13 @@ def a4w4_heuristic_kid(
         raise ValueError(
             f"no OPUS a4w4 kid splits K={K} {S} ways on {gfx}/{cu_num} "
             "(a kid splits K at most K / 256 ways)"
+        )
+    # ... and its launch grid (tiles of N, tiles of M, batch * S) is limited in y / z.
+    smalls = {k: i for k, i in smalls.items() if _small_grid_fits(i.B_M, M, batch, S)}
+    if S > 1 and not smalls:
+        raise ValueError(
+            f"no OPUS a4w4 kid splits K for batch={batch} split_k={split_k}: the "
+            f"launch grid needs batch * split_k <= {_GRID_DIM_MAX}; do not split K"
         )
     if M <= 64:
         want = 500 if M <= 32 else 501

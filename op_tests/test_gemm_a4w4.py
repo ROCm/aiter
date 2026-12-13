@@ -775,6 +775,21 @@ def check_plain_python_contract():
     assert plan(503, 65537, 128, 512, 1, 0) == (1, 0)
     assert kids[pick(65535, 128, 512, 1, split_k=2)].kernel_tag == small
     pick(65537, 128, 512, 1)
+    # Small-tile launch grid (tiles of N, tiles of M, batch * split_k): y, z <= 65536.
+    grid = "launch grid needs"
+    assert plan(500, 65536 * 16, 8, 256, 1, 0) == (1, 0)
+    _raises(grid, plan, 500, 65536 * 16 + 1, 8, 256, 1, 0)
+    assert plan(500, 1, 8, 256, 65536, 0) == (1, 0)
+    _raises(grid, plan, 500, 1, 8, 256, 65537, 0)
+    assert plan(500, 1, 8, 512, 32768, 2)[0] == 2
+    _raises(grid, plan, 500, 1, 8, 512, 40000, 2)
+    _raises(grid, pick, 1, 8, 512, 40000, split_k=2)
+    # Unsplit, the heuristic leaves the small-tile kids out instead.
+    assert kids[pick(1, 8, 256, 65537)].kernel_tag != small
+    assert kids[pick(65536 * 64 + 1, 8, 256, 1)].kernel_tag != small
+    # Too many rows for kid 500 only: the pick is a kid whose grid fits.
+    m = 65536 * 16 + 1
+    assert plan(pick(m, 8, 256, 1), m, 8, 256, 1, 0) == (1, 0)
 
     # Operand dtype and id types, checked before the fp4x2 view / int().
     M, N, K = 32, 64, 256
