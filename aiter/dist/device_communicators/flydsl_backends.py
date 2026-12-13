@@ -747,6 +747,25 @@ class FlyDSLAllReduceRMSNorm:
 PULL_ENV = "AITER_FLY_AR_PULL"
 
 
+PULL_MXFP8_ENV = "AITER_FLY_AR_PULL_MXFP8"
+
+
+def pull_mxfp8_enabled() -> bool:
+    """Whether the pull engine also builds its MXFP8-output kernels (opt-in,
+    ``AITER_FLY_AR_PULL_MXFP8=1``: twice the cold JIT builds at startup). Off,
+    group-32 MXFP8 calls take the AR + RMSNorm and then the quant."""
+    import os
+
+    return os.environ.get(PULL_MXFP8_ENV, "").strip() == "1"
+
+
+def agree_pull_mxfp8(engine, group) -> None:
+    """The MXFP8 output only where every rank built its kernels (collective)."""
+    pull = engine._registered_engine
+    if pull is not None:
+        pull.mxfp8_enabled = all_ranks_agree(pull.mxfp8_loaded(), group)
+
+
 def _pull_digest(*, link: str, arch: str, window, ladders) -> int:
     """A number that is equal on two ranks exactly when they would build the
     same pull engine: same payload window, same rungs at every width."""
@@ -863,7 +882,7 @@ class FlyDSLPullAllReduceRMSNorm:
                     h for h in self._hiddens if engine.supports_hidden(h)
                 )
                 for hidden in self._hiddens:
-                    engine.preload(hidden)
+                    engine.preload(hidden, mxfp8=pull_mxfp8_enabled())
             except Exception:
                 logger.warning(
                     "%s disabled: compiling its kernels failed.",
@@ -875,6 +894,7 @@ class FlyDSLPullAllReduceRMSNorm:
             if engine is not None:
                 engine.close()
             return
+        agree_pull_mxfp8(engine, group)
         self._engine = engine
         self.disabled = False
         logger.info(
@@ -899,11 +919,17 @@ class FlyDSLPullAllReduceRMSNorm:
             return contextlib.nullcontext()
         return self._engine.capture()
 
-    def should_fly_pull_rms(self, inp, residual, weight) -> bool:
-        """Whether this call is served now. Never raises."""
+    def should_fly_pull_rms(self, inp, residual, weight, mxfp8=False) -> bool:
+        """Whether this call (``mxfp8``: ``fly_pull_rms_mxfp8``) is served now.
+        Never raises."""
         if self.disabled:
             return False
-        return self._engine.accepts(inp, residual, weight, gemma_norm=True)
+        return self._engine.accepts(inp, residual, weight, gemma_norm=True, mxfp8=mxfp8)
+
+    def fly_pull_rms_mxfp8(self, inp, residual, weight, eps):
+        """``(codes, scales, residual_out)``: the MXFP8 output. Only call when the
+        predicate said yes."""
+        return self._engine.allreduce_rmsnorm_mxfp8(inp, residual, weight, eps)
 
     def fly_pull_rms(self, inp, residual, weight, eps):
         """``(out, residual_out)``. Only call when the predicate said yes."""
