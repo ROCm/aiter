@@ -38,11 +38,12 @@ def build_shared128_fused(
         raise ValueError("role_mask must select shared (1), dispatch (2), or both (3)")
     selected_roles = role_mask
     if (
-        (world, hidden, inter, experts, route_k) != (4, 7168, 2048, 64, 8)
+        (world, hidden, inter, experts, route_k)
+        not in ((4, 7168, 2048, 64, 8), (4, 5120, 2304, 96, 6))
         or tokens < 4096
         or not 0 <= rank < world
     ):
-        raise ValueError("Unique communication requires EP4/T>=4096/H7168/E64/topk8")
+        raise ValueError("Unsupported EP4 unique-communication shared profile")
     shared_tokens = (tokens + 255) // 256 * 256
     mode = "sdma_uc48"
     strategy, expert_sched = "max-ilp", True
@@ -50,7 +51,7 @@ def build_shared128_fused(
     g1_b_align, g2_pair_align = 32768, 16384
     code_prefetch, prologue_prefetch = True, True
     g1_register_map, g2_register_map = 1, 0
-    g1_input_scope, g1_scale_hint = 2, 2
+    g1_input_scope, g1_scale_hint = 2, 2 if hidden == 7168 else -1
     g1_scale_first, g2_scale_first = True, True
     g2_output_owner = 3
     g2_dslead = 3
@@ -60,7 +61,7 @@ def build_shared128_fused(
     a_hint, b_hint = -1, 2
     option = {
         "cm": 1,
-        "cn": 8 if tokens in (4096, 6144) else 4,
+        "cn": (8 if tokens in (4096, 6144) else 4) if inter == 2048 else 1,
         "bm": 256,
         "bn": 256,
         "bk": 256,

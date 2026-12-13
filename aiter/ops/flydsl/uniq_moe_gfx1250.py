@@ -50,7 +50,7 @@ def supports_unique_comm(recipe, geometry):
             geometry.inter_dim,
             geometry.shared_experts_per_rank,
         )
-        == (4, 260, 9, 7168, 2048, 1)
+        in ((4, 260, 9, 7168, 2048, 1), (4, 388, 7, 5120, 2304, 1))
         and geometry.max_tokens_per_rank >= 4096
         and recipe.dispatch.value == "compact"
         and recipe.combine.value == "fused_scatter"
@@ -69,13 +69,14 @@ def supports_unique_comm(recipe, geometry):
 def unique_arena_layout(geometry):
     rows = geometry.world_size * geometry.max_tokens_per_rank
     hidden = geometry.model_dim
+    route_k = geometry.topk - geometry.shared_experts_per_rank
     # Keep the accepted arena ABI, including transport-reserved storage.
     return _ArenaLayout.of(
         [
             ("payload", rows * hidden // 2),
             ("scales", rows * hidden // 32),
-            ("ids", rows * 8 * 4),
-            ("weights", rows * 8 * 4),
+            ("ids", rows * route_k * 4),
+            ("weights", rows * route_k * 4),
             ("partial", rows * hidden * 2),
             ("flags", 3 * geometry.world_size * 8),
             ("sdma_staging", rows * hidden * 2),
@@ -98,7 +99,8 @@ class UniqueCommMoE:
             g.model_dim,
             g.inter_dim,
         )
-        self.experts, self.route_k = 64, 8
+        self.experts = g.experts // g.world_size - g.shared_experts_per_rank
+        self.route_k = g.topk - g.shared_experts_per_rank
         self.shared_tokens = (self.tokens + 255) // 256 * 256
         rows = self.tokens * g.world_size
         # Worst case: all eight routes of all origins arrive here. Each expert
@@ -146,6 +148,7 @@ class UniqueCommMoE:
         self.shared_compute_type = "a4w4"
         self.fuse_dispatch_shared = True
         self._shared_weights = None
+        self._shared_native_weights = None
         self._shared_kernel_config = {
             "rank": g.rank,
             "world": g.world_size,
@@ -263,6 +266,7 @@ class UniqueCommMoE:
         self.shared_compute_type = compute_type
         self.fuse_dispatch_shared = bool(fuse_dispatch)
         self._shared_weights = weights
+        self._shared_native_weights = None
         if compute_type == "a4w4" and fuse_dispatch:
             if not unchanged_default:
                 self.kernels["shared_dispatch"] = build_shared128_fused(
@@ -290,7 +294,30 @@ class UniqueCommMoE:
             self.shared_fp8_quant = build_shared_fp8_quant(
                 tokens=self.tokens, hidden=self.hidden
             )
+            if self.hidden == 5120:
+                from aiter.ops.flydsl.kernels.uniq_comm.quant_dual_mxfp import build_quant_dual
+
+                self.quant_dual = build_quant_dual(
+                    tokens=self.tokens, hidden=self.hidden,
+                    threads=512, tile_h=2560, prefetch=5,
+                )
             shared_builder = build_shared8_fused
+            if not fuse_dispatch and (self.hidden, self.inter) == (5120, 2304):
+                from aiter.ops.shuffle import shuffle_scale_n32k4, shuffle_weight
+                from aiter.ops.flydsl.kernels.uniq_comm.shared_mxfp8_gemm import build_shared8_native
+
+                w1, w2, s1, s2 = (value.view(torch.uint8) for value in weights)
+                w1 = w1.reshape(2, self.inter // 16, 16, self.hidden).permute(
+                    1, 0, 2, 3).contiguous().reshape(2 * self.inter, self.hidden)
+                s1 = s1.reshape(2, self.inter // 16, 16, self.hidden // 32).permute(
+                    1, 0, 2, 3).contiguous().reshape(2 * self.inter, self.hidden // 32)
+                self._shared_native_weights = (
+                    shuffle_weight(w1, layout=(16, 16)),
+                    shuffle_weight(w2.reshape(self.hidden, self.inter), layout=(16, 16)),
+                    shuffle_scale_n32k4(s1, experts_cnt=1),
+                    shuffle_scale_n32k4(s2.reshape(self.hidden, self.inter // 32), experts_cnt=1),
+                )
+                shared_builder = build_shared8_native
         if fuse_dispatch:
             self.kernels["shared_dispatch"] = shared_builder(
                 **self._shared_kernel_config
@@ -315,9 +342,10 @@ class UniqueCommMoE:
             values = []
             for value in (w1, w2, s1, s2):
                 raw = value.view(torch.uint8)
-                per_expert = raw.numel() // 65
+                per_expert = raw.numel() // (self.experts + 1)
                 flat = raw.reshape(-1)
-                values.append((flat[: 64 * per_expert], flat[64 * per_expert :]))
+                split = self.experts * per_expert
+                values.append((flat[:split], flat[split:]))
             self._weight_views = values
             self._weight_key = key
         return self._weight_views
@@ -342,6 +370,14 @@ class UniqueCommMoE:
         )
 
     def _quantize(self, x):
+        if self.shared_compute_type == "a8w8" and self.hidden == 5120:
+            _run_compiled(
+                self.quant_dual, ptr_arg(x, fx.BFloat16),
+                ptr_arg(self.q), ptr_arg(self.qs),
+                ptr_arg(self.shared_fp8_a1), ptr_arg(self.shared_fp8_s1),
+                ptr_arg(self.dispatch_ready_storage), current_stream_arg(),
+            )
+            return
         _run_compiled(
             self.quant_pack,
             ptr_arg(x),
@@ -388,6 +424,8 @@ class UniqueCommMoE:
                 self.shared_fp8_s2,
             )
             sw1, sw2, ss1, ss2 = self._shared_weights
+            if self._shared_native_weights is not None:
+                sw1, sw2, ss1, ss2 = self._shared_native_weights
         arguments = (
             # Scale words are recast to Int32 inside the copied GEMM body.
             # Keep their natural alignment in PointerJitArg instead of erasing

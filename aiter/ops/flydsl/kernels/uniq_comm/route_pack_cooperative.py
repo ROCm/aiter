@@ -10,6 +10,7 @@ completion waits and publication protocol.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl.expr import const_expr
 
 from aiter.ops.flydsl.kernels.tensor_shim import (
     buf_copy_load as load,
@@ -29,6 +30,7 @@ from .route_pack_histogram_overlap import (
     publish_complete_buckets,
 )
 from .route_pack_protocol import CPOL_DEV, _dev_release
+from .route_pack_prefix import scan_replicated_prefix_wide
 from .route_pack_radix_sources import cache_coarse_prefix
 from .route_pack_replicated_prefix_narrow import scan_replicated_prefix_narrow
 
@@ -37,9 +39,11 @@ def build_route_cooperative(
     *, rank, world, tokens, hidden, capacity, experts=64, route_k=8
 ):
     """Frozen M32 named-ASYNC route+pack with canonical M256 padding."""
-    if (world, hidden, experts, route_k) != (4, 7168, 64, 8) or tokens < 4096:
+    if (world, hidden, experts, route_k) not in (
+        (4, 7168, 64, 8), (4, 5120, 96, 6)
+    ) or tokens < 4096:
         raise ValueError(
-            "The retained route factory requires EP4/T>=4096/H7168/E64/topk8"
+            "Unsupported EP4 retained route+pack geometry"
         )
     if capacity != (world * tokens * route_k + experts * 255 + 255) // 256 * 256:
         raise ValueError(
@@ -62,9 +66,9 @@ def build_route_cooperative(
     count_vector = 8
     early_hist_flags = 774
     early_hist_gate = 838
-    end_base = 128
+    end_base = count_base + experts
     input_cpol = 20
-    metadata_entries = 706
+    metadata_entries = 706 if experts == 64 else 800
     output_banks = 8
     output_cpol = 17
     output_lds_lookahead = 2
@@ -79,7 +83,7 @@ def build_route_cooperative(
     replicated_prefix_scan_mode = 2
     replicated_prefix_vector_load = False
     reservation_words = 8
-    source_base = 192
+    source_base = end_base + experts
     source_radix = 8
     staging_entries = 30720
     tdm_pad = 4
@@ -87,7 +91,8 @@ def build_route_cooperative(
     ticket_base = 130
     # Larger entry spans can consume more registers. One WG per CU keeps the
     # cross-WG publication grid resident without changing its 64 producers.
-    workers = 512 if chunk_size <= 8192 else 256
+    workers = (512 if chunk_size <= 8192 else 256) if experts == 64 else 192
+    expert_slots = 1 << (experts - 1).bit_length()
 
     @flyc.kernel(
         name=f"uniq_route_pack_namedinput_async_i20_b8p2_liveprefix_m32_r{rank}",
@@ -174,22 +179,20 @@ def build_route_cooperative(
             poll_sleep,
         )
 
-        scan_replicated_prefix_narrow(
-            histogram,
-            prefix,
-            counts,
-            cursors,
-            starts,
-            ends,
-            metadata.ptr,
-            bid // (workers // experts),
-            workers // experts,
-            threads,
-            source_base,
-            replicated_prefix_prefetch,
-            replicated_prefix_scan_mode,
-            replicated_prefix_vector_load,
-        )
+        if const_expr(experts == 64):
+            scan_replicated_prefix_narrow(
+                histogram, prefix, counts, cursors, starts, ends, metadata.ptr,
+                bid // (workers // experts), workers // experts, threads,
+                source_base, replicated_prefix_prefetch,
+                replicated_prefix_scan_mode, replicated_prefix_vector_load,
+            )
+        else:
+            scan_replicated_prefix_wide(
+                histogram, prefix, counts, cursors, starts, ends, metadata.ptr,
+                bid // (workers // experts), workers // experts, threads,
+                source_base, experts, expert_slots, chunks,
+                replicated_prefix_prefetch,
+            )
         # This mode has no readers of prefix flags/gate during the launch.
         # Keep their serial-replay bookkeeping without a cross-WG wait.
         if (bid < prefix_workers) & (tid == 0):
@@ -330,10 +333,10 @@ def build_route_cooperative(
         "compile_hints": {"waves_per_eu": 8},
         "chunk_size": chunk_size,
         "bucket_entries": chunks * experts * chunk_size,
-        "histogram_entries": 4096,
-        "prefix_entries": 4096,
+        "histogram_entries": chunks * experts,
+        "prefix_entries": chunks * experts,
         "state_entries": 839,
-        "lds_bytes": 125704,
+        "lds_bytes": (metadata_entries + staging_entries) * 4,
         "workers": workers,
         "threads": 512,
         "pack_batch": 16,

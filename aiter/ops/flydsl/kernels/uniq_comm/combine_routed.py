@@ -58,10 +58,12 @@ def _mix_first_bf16(first, second):
 
 def build_routed_combine(*, world, tokens, hidden, experts, route_k):
     """One wave owns a token; missing rank contributions are exactly zero."""
-    if (world, hidden, experts, route_k) != (4, 7168, 64, 8) or tokens < 4096:
-        raise ValueError("Unique communication requires EP4/T>=4096/H7168/E64/topk8")
+    if (world, hidden, experts, route_k) not in (
+        (4, 7168, 64, 8), (4, 5120, 96, 6)
+    ) or tokens < 4096:
+        raise ValueError("Unsupported EP4 unique-communication combine profile")
     rows = 4
-    chunk_h = 1792
+    chunk_h = hidden // 4
     skip_empty = True
     tdm_output = True
     rank_batch = 4

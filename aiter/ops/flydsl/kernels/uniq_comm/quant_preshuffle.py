@@ -263,15 +263,15 @@ def _typed_quant_input(
 
 def build_quant_preshuffle(*, tokens, hidden):
     """Use a small LDS transpose to coalesce the additional shared-APRE stores."""
-    if tokens < 4096 or hidden != 7168:
-        raise ValueError("Unique communication requires T>=4096/H7168")
+    if tokens < 4096 or hidden not in (5120, 7168):
+        raise ValueError("Unique communication requires T>=4096/H5120 or H7168")
     shared_tokens = (tokens + 255) // 256 * 256
     threads = 512
-    small_tokens = tokens in (4096, 6144)
-    tile_h = 1792 if small_tokens else 3584
+    small_tokens = hidden == 7168 and tokens in (4096, 6144)
+    tile_h = 2560 if hidden == 5120 else 1792 if small_tokens else 3584
     unroll = True
     swizzle_lds = True
-    input_prefetch = 7
+    input_prefetch = 5 if hidden == 5120 else 7
     tile_rows = 16
     raw_scale = True
     data_cpol = True

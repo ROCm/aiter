@@ -329,7 +329,7 @@ def build_gemm_a8w4_tdm_task(
       directly follows one (a gfx1250 TDM hazard).
     """
     if (
-        K not in (2048, 7168)
+        K not in (2048, 2304, 5120, 7168)
         or (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers)
         != (256, 256, 256, 2, 2, 4)
         or not a_is_fp4
@@ -342,7 +342,7 @@ def build_gemm_a8w4_tdm_task(
         or stage1_act not in (0, 1)
         or stage1_quant_out != stage1_act
     ):
-        raise ValueError("Unique communication requires EP4/T8192/H7168/E64/topk8")
+        raise ValueError("Unsupported unique-communication M256 routed/shared GEMM")
     assert shared_scale_tdm_first in (0, 1)
     if shared_scale_tdm_first:
         assert inline_dense and n_experts == 1 and a_is_fp4 and a_preshuffled

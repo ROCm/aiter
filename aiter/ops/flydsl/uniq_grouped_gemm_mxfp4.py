@@ -34,11 +34,16 @@ def flydsl_grouped_gemm_a8w4_masked(
     if stage1_act not in (0, 1) or contiguous_m <= 0 or contiguous_m % 256:
         raise ValueError("Routed GEMM requires a positive M256-aligned capacity")
     first = bool(stage1_act)
-    if (N, K) != ((4096, 7168) if first else (7168, 2048)):
-        raise ValueError("Routed GEMM requires H7168/I2048")
+    profiles = {(4096, 7168): 64, (4608, 5120): 96} if first else {
+        (7168, 2048): 64, (5120, 2304): 96
+    }
+    n_experts = profiles.get((N, K))
+    if n_experts is None or m_tile_map.numel() != n_experts:
+        raise ValueError("Unsupported routed GEMM geometry or expert map")
     if not first and ep_row_map is None:
         raise ValueError("GEMM2 requires its routed row/weight map")
-    n_experts, tile_m, tile_n, tile_k = 64, 256, 256, 256
+    tile_m, tile_n, tile_k = 256, 256, 256
+    inter = N // 2 if first else K
     m_warp, n_warp, num_buffers = 2, 2, 4
     out_is_f16, a_is_fp4 = 0, 1
     stage1_quant_out = int(first)
@@ -54,7 +59,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         (a_scales, torch.uint8, contiguous_m * K // 32),
         (w_scales, torch.uint8, n_experts * N * K // 32),
         (m_tile_map, torch.int32, n_experts),
-        (quant_scale, torch.uint8, contiguous_m * 2048 // 32),
+        (quant_scale, torch.uint8, contiguous_m * inter // 32),
     )
     if not first:
         expected += ((ep_row_map, torch.int32, contiguous_m * 2),)
@@ -88,7 +93,11 @@ def flydsl_grouped_gemm_a8w4_masked(
     )
     route_spec = (n_experts, stage1_act, 0)
     quant_spec = (stage1_quant_out, 8)
-    tdm_spec = (4, 4, 1, 2, 0, 0)
+    # I2304 has eighteen N256 gate/up tiles (N4608). CN2 covers every
+    # tile with complete multicast clusters, preserving the CM4 pipeline.
+    cluster_n = 2 if first and inter == 2304 else 4
+    cluster_m = 4
+    tdm_spec = (cluster_n, cluster_m, 1, 2, 0, 0)
     ep_spec = (0, 0, 0, 0, 0, 0, 0)
     layout_spec = (0, 0, 0, 1, 256, 0, 1, 0, 1)
     launch_spec = (int(first), N, int(not first))

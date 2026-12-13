@@ -849,7 +849,8 @@ class DeviceMoEPipeline:
             if unique is None:
                 raise ValueError(
                     "Separate shared/routed compute requires the unique-comm "
-                    "EP4/T>=4096/H7168/I2048/E256/topk8/shared1 profile with "
+                    "EP4/T>=4096/shared1 profile with either "
+                    "H7168/I2048/E256/topk8 or H5120/I2304/E384/topk6, "
                     "stage1_fused=true, stage2_fused=true and FP4 dispatch"
                 )
             shared_weights = None

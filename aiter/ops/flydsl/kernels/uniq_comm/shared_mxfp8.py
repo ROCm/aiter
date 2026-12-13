@@ -133,13 +133,14 @@ def build_shared8_fused(
     *, rank, world, tokens, hidden, inter, experts, route_k, offsets, role_mask=3
 ):
     if (
-        (world, hidden, inter, experts, route_k) != (4, 7168, 2048, 64, 8)
+        (world, hidden, inter, experts, route_k)
+        not in ((4, 7168, 2048, 64, 8), (4, 5120, 2304, 96, 6))
         or tokens < 4096
         or not 0 <= rank < world
         or role_mask not in (1, 3)
     ):
         raise ValueError(
-            "MXFP8 shared dispatch requires EP4/T>=4096/H7168/I2048/E64/topk8"
+            "Unsupported EP4 MXFP8 shared/dispatch profile"
         )
     padded = (tokens + 255) // 256 * 256
     threads, waves, tile_m = 128, 4, 16
@@ -162,7 +163,7 @@ def build_shared8_fused(
     )
     grid_workers = shared_workers + (dispatch_workers if role_mask & 2 else 0)
     lds_bytes = tile_m * inter * 2
-    name = f"uniq_shared8_dispatch_t{tokens}_m16_s{shared_workers}_d{dispatch_workers}_roles{role_mask}"
+    name = f"uniq_shared8_dispatch_t{tokens}_h{hidden}_i{inter}_m16_s{shared_workers}_d{dispatch_workers}_roles{role_mask}"
 
     @flyc.jit
     def shared(

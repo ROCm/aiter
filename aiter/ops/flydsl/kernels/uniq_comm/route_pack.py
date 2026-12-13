@@ -18,7 +18,7 @@ ROUTE_PACK_NAME = "namedinput_async_i20_b8p2_liveprefix_m32"
 def supports_route_pack(*, world, tokens, hidden, experts, route_k, capacity):
     """Keep canonical M256 padding and the model's dimension/capacity ABI."""
     return (
-        (world, hidden, experts, route_k) == (4, 7168, 64, 8)
+        (world, hidden, experts, route_k) in ((4, 7168, 64, 8), (4, 5120, 96, 6))
         and tokens >= 4096
         and capacity == (world * tokens * route_k + experts * 255 + 255) // 256 * 256
     )
@@ -37,7 +37,7 @@ def build_route_pack(*, rank, world, tokens, hidden, experts, route_k, capacity)
         route_k=route_k,
         capacity=capacity,
     ):
-        raise ValueError("Retained route+pack requires EP4/T>=4096/H7168/E64/topk8")
+        raise ValueError("Unsupported EP4 retained route+pack profile")
     result = build_route_cooperative(
         rank=rank,
         world=world,

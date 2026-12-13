@@ -91,16 +91,17 @@ def build_reduce_scatter_rendezvous(
 ):
     """EP4/T>=4096/H7168 profile, including scatter-ready completion."""
     if (
-        (world, hidden, route_k) != (4, 7168, 8)
+        (world, hidden, route_k) not in ((4, 7168, 8), (4, 5120, 6))
         or tokens < 4096
         or not 0 <= rank < world
     ):
-        raise ValueError("Fused scatter profile requires EP4/T>=4096/H7168/topk8")
+        raise ValueError("Unsupported EP4 fused-scatter profile")
     if flag_offset <= 0 or flag_offset % 8 or partial_offset % 16:
         raise ValueError("Fused scatter needs aligned partials and ready flags")
     if not 0 < source_rows <= 0x7FFFFFFF:
         raise ValueError("Routed row indices must fit the signed int32 route ABI")
-    tile_m, chunk_h, group_parts, ring_stages, h_waves = 1, hidden, 4, 1, 7
+    h_waves = hidden // 1024
+    tile_m, chunk_h, group_parts, ring_stages = 1, hidden, 4, 1
     wave_h = chunk_h // h_waves
     small_tokens = tokens in (4096, 6144)
     # Accepted small-token grids need no empty WG. Other token counts
@@ -126,8 +127,8 @@ def build_reduce_scatter_rendezvous(
         live: fx.Array[fx.Int32, tile_m]
 
     @flyc.kernel(
-        name=("uniq_reduce_scatter_exact_m1hw7g4_readlane" if small_tokens
-              else "uniq_reduce_scatter_ready_m1hw7g4_readlane"),
+        name=(f"uniq_reduce_scatter_exact_m1hw{h_waves}g4_readlane" if small_tokens
+              else f"uniq_reduce_scatter_ready_m1hw{h_waves}g4_readlane"),
         known_block_size=(threads, 1, 1),
     )
     def kernel(

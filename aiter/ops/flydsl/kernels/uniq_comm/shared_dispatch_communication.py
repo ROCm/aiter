@@ -58,11 +58,12 @@ SYS_NT = (3 << 3) | 1
 
 def build_communication(*, rank, world, tokens, hidden, experts, route_k, offsets, dispatch_workers=128):
     if (
-        (world, hidden, experts, route_k) != (4, 7168, 64, 8)
+        (world, hidden, experts, route_k)
+        not in ((4, 7168, 64, 8), (4, 5120, 96, 6))
         or tokens < 4096
         or not 0 <= rank < world
     ):
-        raise ValueError("Unique communication requires EP4/T>=4096/H7168/E64/topk8")
+        raise ValueError("Unsupported EP4 unique-communication dispatch profile")
     stage_rows = 64
     chunk_rows = 512
     assert dispatch_workers > world - 1
@@ -86,6 +87,7 @@ def build_communication(*, rank, world, tokens, hidden, experts, route_k, offset
     vmem_scales = variant == "d50_vmem_scales_vector4"
     tasks = (tokens + stage_rows - 1) // stage_rows * metadata_parts
     payload_bytes, scale_bytes = hidden // 2, hidden // 32
+    metadata_vector = 4 if route_k % 4 == 0 else 2
     _sdma_fields = (
         (("payload", payload_bytes),)
         if vmem_scales
@@ -331,23 +333,23 @@ def build_communication(*, rank, world, tokens, hidden, experts, route_k, offset
                 first = task // metadata_parts * stage_rows
                 part = task % metadata_parts
                 count = fx.min(stage_rows, fx.Int32(tokens - first))
-                src_i = view(ids, fx.Int32, unit_elems=4, unit_stride=1)
-                src_w = view(weights, fx.Float32, unit_elems=4, unit_stride=1)
+                src_i = view(ids, fx.Int32, unit_elems=metadata_vector, unit_stride=1)
+                src_w = view(weights, fx.Float32, unit_elems=metadata_vector, unit_stride=1)
                 start = tid if peer_partition else tid + part * THREADS
                 stride = THREADS if peer_partition else THREADS * metadata_parts
-                for index in range(start, count * (route_k // 4), stride):
-                    row = first + index // (route_k // 4)
-                    slot = index % (route_k // 4) * 4
+                for index in range(start, count * (route_k // metadata_vector), stride):
+                    row = first + index // (route_k // metadata_vector)
+                    slot = index % (route_k // metadata_vector) * metadata_vector
                     origin = row * (route_k + 1) + slot
                     destination = (rank * tokens + row) * route_k + slot
                     gid = load(
-                        src_i, origin, fx.Int32, 4, cache_modifier=2 if source_ht else 0
+                        src_i, origin, fx.Int32, metadata_vector, cache_modifier=2 if source_ht else 0
                     )
                     weight = load(
                         src_w,
                         origin,
                         fx.Float32,
-                        4,
+                        metadata_vector,
                         cache_modifier=2 if source_ht else 0,
                     )
                     for target in range_constexpr(1 if peer_partition else world):
@@ -355,7 +357,7 @@ def build_communication(*, rank, world, tokens, hidden, experts, route_k, offset
                         out_i = view(
                             fx.Int64(window.lsa_ptr(destination_rank, offsets["ids"])),
                             fx.Int32,
-                            unit_elems=4,
+                            unit_elems=metadata_vector,
                             unit_stride=1,
                         )
                         out_w = view(
@@ -363,7 +365,7 @@ def build_communication(*, rank, world, tokens, hidden, experts, route_k, offset
                                 window.lsa_ptr(destination_rank, offsets["weights"])
                             ),
                             fx.Float32,
-                            unit_elems=4,
+                            unit_elems=metadata_vector,
                             unit_stride=1,
                         )
                         store(
@@ -371,7 +373,7 @@ def build_communication(*, rank, world, tokens, hidden, experts, route_k, offset
                             destination,
                             gid,
                             fx.Int32,
-                            4,
+                            metadata_vector,
                             # Only local metadata uses DEV; remote stores remain SYS.
                             cache_modifier=(
                                 18 if self_dev_ht and target == rank else SYS_NT
@@ -382,7 +384,7 @@ def build_communication(*, rank, world, tokens, hidden, experts, route_k, offset
                             destination,
                             weight,
                             fx.Float32,
-                            4,
+                            metadata_vector,
                             # Only local metadata uses DEV; remote stores remain SYS.
                             cache_modifier=(
                                 18 if self_dev_ht and target == rank else SYS_NT
