@@ -725,3 +725,160 @@ def pick_mxfp8_kernel_name_gfx950(M, N, K, w_scale_block="1x32"):
         "fp8", "fp8", M, N, K, MXFP8_ROW_SCALES_BY_W_SCALE_BLOCK[w_scale_block]
     )
     return None if ki is None else ki.name
+
+
+@functools.cache
+def _gemm_qquant_launcher(constexprs: tuple):
+    """launch_gemm_qquant with its Constexpr tail bound (see ``_bound_gemm_exe``)."""
+    from .kernels.gemm.mxscale_preshuffle import launch_gemm_qquant
+
+    exe = flyc.jit(launch_gemm_qquant.func)
+
+    @flyc.jit
+    def launch(
+        arg_c: fx.Pointer,
+        arg_a: fx.Pointer,
+        arg_b: fx.Pointer,
+        arg_scale_a: fx.Pointer,
+        arg_scale_b: fx.Pointer,
+        arg_qs: fx.Pointer,
+        arg_pos: fx.Pointer,
+        arg_freqs: fx.Pointer,
+        i32_m: fx.Int32,
+        i32_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        exe(
+            arg_c,
+            arg_a,
+            arg_b,
+            arg_scale_a,
+            arg_scale_b,
+            arg_qs,
+            arg_pos,
+            arg_freqs,
+            i32_m,
+            i32_n,
+            stream,
+            *constexprs,
+        )
+
+    launch.compile_hints.update(exe.compile_hints)
+    return launch
+
+
+def gemm_a8w8_mxfp8_rope_quant_gfx950(
+    XQ,
+    WQ,
+    x_scale,
+    w_scale,
+    positions,
+    freqs,
+    q8,
+    q_scale,
+    kernel_name,
+    prefetch_depth_override=None,
+):
+    """DeepSeek-V4.1 wq_b: ``q = XQ @ WQ^T`` (the a8w8 row-scale mxpsh GEMM of
+    ``run_gemm_a8w8_mxfp8_gfx950``) with the query RoPE and the per-32 ue8m0 fp8
+    quant in its epilogue: writes ``q8`` [M, N] fp8 e4m3fn and ``q_scale``
+    [M, N // 32] uint8, bitwise the served bf16 GEMM -> in-place query RoPE (the
+    trailing 64 dims of each 512-wide head, ``fused_k_norm_rope_flashmla``) ->
+    ``fp8_grid_quant`` chain, without the bf16 round trip and its two launches.
+
+    ``positions`` [M] int64, ``freqs`` [max_pos, 64] fp32 (cos, sin pairs, the
+    float view of the complex freqs_cis). ``kernel_name`` is an mxpsh name with
+    tile_n 128 and split_k 1 (the tuned row of the shape, or another tile).
+    ``prefetch_depth_override`` (>= 2) replaces the auto prefetch depth of a ``_pf``
+    name: the auto depth fills the LDS (8 at 64x128x128, K 1280), which is ~1 us
+    slower at decode M than depth 3; the output is bitwise the same at any depth.
+    """
+    from ..gemm_op_common import mxscale_w_scale_block
+    from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+        parse_kernel_name,
+        prefetch_depth,
+    )
+    from .kernels.tensor_shim import _run_compiled, ptr_arg
+
+    p = parse_kernel_name(kernel_name)
+    if p is None or (p["a_dtype"], p["b_dtype"]) != ("fp8", "fp8"):
+        raise ValueError(f"{kernel_name!r} is not an a8w8 mxpsh kernel")
+    if p["tile_n"] != 128 or p["split_k"] != 1:
+        raise ValueError(f"{kernel_name!r}: the q epilogue needs tile_n 128, split_k 1")
+    M, K = int(XQ.shape[0]), int(XQ.shape[-1])
+    N = int(WQ.shape[0])
+    if N % 512 != 0 or K % int(p["tile_k"]) != 0:
+        raise ValueError(f"shape M={M} N={N} K={K} does not fit {kernel_name}")
+    w_scale_block = mxscale_w_scale_block(tuple(w_scale.shape), N, K)
+    if w_scale_block not in ("1x32", "32x32"):
+        raise ValueError(f"w_scale block {w_scale_block}: 1x32 / 32x32 only")
+    for name, t in (
+        ("XQ", XQ),
+        ("WQ", WQ),
+        ("x_scale", x_scale),
+        ("w_scale", w_scale),
+        ("q8", q8),
+        ("q_scale", q_scale),
+        ("positions", positions),
+        ("freqs", freqs),
+    ):
+        if not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+        if t.device != XQ.device:
+            raise ValueError(f"{name} is on {t.device}, XQ on {XQ.device}")
+    for name, t in (
+        ("XQ", XQ),
+        ("WQ", WQ),
+        ("x_scale", x_scale),
+        ("w_scale", w_scale),
+        ("q8", q8),
+        ("q_scale", q_scale),
+    ):
+        if t.element_size() != 1:
+            raise ValueError(f"{name} must be a 1-byte dtype, got {t.dtype}")
+    assert q8.numel() == M * N and q_scale.numel() == M * (N // 32)
+    assert positions.dtype == torch.int64 and positions.numel() == M
+    assert freqs.dtype == torch.float32 and freqs.shape[-1] == 64
+    if M == 0:
+        return q8, q_scale
+    depth = 1
+    if p["prefetch"]:
+        depth = prefetch_depth(p["tile_m"], 128, p["tile_k"], N, K, 1, bool(p["b_nt"]))
+        if depth < 2:  # the tile has no legal prefetch depth here: plain pipeline
+            depth = 1
+        if prefetch_depth_override is not None:
+            depth = max(2, min(int(prefetch_depth_override), K // int(p["tile_k"])))
+    if depth < 2 or depth > K // int(p["tile_k"]):
+        raise ValueError(
+            f"{kernel_name!r} at K={K}: the q epilogue needs a prefetch (_pf) "
+            "kernel name with 2 <= depth <= K // tile_k"
+        )
+    constexprs = (
+        N,
+        K,
+        p["tile_m"],
+        128,
+        p["tile_k"],
+        p["waves_per_eu"],
+        p["xcd_swizzle"],
+        w_scale_block,
+        depth,
+        bool(p["b_nt"]) and depth > 1,
+    )
+    st = torch.cuda.current_stream()
+    _run_compiled(
+        _gemm_qquant_launcher(constexprs),
+        ptr_arg(q8),
+        ptr_arg(XQ),
+        ptr_arg(WQ),
+        ptr_arg(x_scale),
+        ptr_arg(w_scale),
+        ptr_arg(q_scale),
+        ptr_arg(positions),
+        ptr_arg(freqs),
+        M,
+        N,
+        fx.Stream(st.cuda_stream),
+        specialization_key=XQ.device,
+    )
+    return q8, q_scale
