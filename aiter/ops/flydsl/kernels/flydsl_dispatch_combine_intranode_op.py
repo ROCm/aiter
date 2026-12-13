@@ -285,6 +285,12 @@ class FlyDSLDispatchCombineConfig:
     gm_scheme: str = "fixedslot"
     gm_compact: bool = False
     gm_indexed_payload: bool = False
+    # CUDA device index of the op's buffers and inputs; None: ``rank``.
+    device: int | None = None
+
+    @property
+    def device_index(self) -> int:
+        return self.rank if self.device is None else self.device
 
     def __post_init__(self):
         if self.data_type is not None and (
@@ -466,9 +472,11 @@ class FlyDSLDispatchGroupMajorOp:
         compact=False,
         indexed_payload=False,
         payload_arena=None,
+        device=None,
     ):
         """``payload_arena``: a GroupMajorPayloadArena to view instead of allocating
-        the activation, scale, route-weight and source-map buffers."""
+        the activation, scale, route-weight and source-map buffers. ``device``: CUDA
+        device index of the buffers (None: ``rank``)."""
         assert world_size <= 8
         # Compact mode uses a count-first layout without per-expert reservations.
         self.compact = bool(compact)
@@ -493,7 +501,7 @@ class FlyDSLDispatchGroupMajorOp:
         self.scale_dim = scale_dim
         self.scale_type_size = scale_type_size
         self.scale_bytes = scale_dim * scale_type_size
-        self._dev = torch.device("cuda", rank)
+        self._dev = torch.device("cuda", rank if device is None else device)
         self.row_view = _token_view_dim_for(data_type, hidden_dim)
         (
             self.num_valid_max,
@@ -670,7 +678,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
         self._check_config()
         if config.tuning_table is None:
             self.load_tuning_config(config.tuning_config_path)
-        self._dev = torch.device("cuda", config.rank)
+        self._dev = torch.device("cuda", config.device_index)
         r = config.rank
 
         self._alloc_buffers()
@@ -762,6 +770,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 compact=config.gm_compact,
                 indexed_payload=config.gm_indexed_payload,
                 payload_arena=gm_payload_arena,
+                device=config.device_index,
             )
             # Fused dispatch and combine share one receive-count buffer.
             self._gm.total_recv = self.total_recv
@@ -1062,10 +1071,10 @@ class FlyDSLDispatchCombineIntraNodeOp:
             raise TypeError(f"{name} must be a torch.Tensor, got {type(t)}")
         if not t.is_cuda:
             raise ValueError(f"{name} must live on CUDA, got device={t.device}")
-        if t.device.index != self.cfg.rank:
+        if t.device.index != self.cfg.device_index:
             raise ValueError(
-                f"{name}.device={t.device} does not match cfg.rank={self.cfg.rank} "
-                f"(expected cuda:{self.cfg.rank})"
+                f"{name}.device={t.device} is not the op's device "
+                f"cuda:{self.cfg.device_index}"
             )
 
     def _check_dispatch_inputs(self, input, weights, scales, indices, packed_recv_x):

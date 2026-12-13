@@ -22,6 +22,16 @@ ranks), or MiniMax-M3.1 (--network m31) on 4 ranks, which has no large-input rou
 With --quant a4w4 the instance has the same routes; its fused routes write an FP8 GEMM1 output where the
 staged route writes FP4, so a fused route matches the staged one to --rtol (0.25), not bit for bit.
 
+--suite ci (the CI run, 8 ranks): one production instance at a time, in one process, each call against the fp32
+reference (0.08 relL2, 0.25 for A4W4) on uneven ranks with an idle one. DeepSeek-V4-Pro A8W4: the small-input
+route with -1 slots on both bound layers, a hot-expert small-input call whose combine reads FP8 and BF16 rows,
+the staged route once (max_tokens=None), the large-input route, and a CUDA graph over both layers replayed
+against eager. DeepSeek-V4.1-Flash A8W4 and A4W4: the small-input route (uniform and hot-expert) and the
+large-input route; on A8W4 also forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the
+kernels where the plan takes it. The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the BF16 return of every
+route (configs) and its 1024-row small-input runtime on a hot-expert route, no rank sending FP8 rows.
+
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite ci
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --bs-list 1,64,128
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --max-tok-per-rank 8192 \
         --expect-large-m --compare-main --bs-list 1,64,513,8192 --accuracy-max-bs 8192
@@ -70,6 +80,7 @@ from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+    BF16_RETURN_LAYOUTS,
     FUSED_TOKEN_BUCKETS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
@@ -77,6 +88,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     TOKEN_BUCKETS,
     FusedStage1Knobs,
     FusedStage2Knobs,
+    default_small_m_mtprs,
     fused_layout_supported,
     nearest_token_bucket,
     small_m_cu_supported,
@@ -113,6 +125,14 @@ NETWORKS = {
         "inter_dim": 2304,
         "experts": 384,
         "topk": 6,
+        "swiglu_limit": 10.0,
+    },
+    # The V4.1-Flash DSpark draft MoE (its shared expert computed apart).
+    "v41_flash_draft": {
+        "model_dim": 5120,
+        "inter_dim": 2304,
+        "experts": 128,
+        "topk": 3,
         "swiglu_limit": 10.0,
     },
     # Kimi-K2.6: SiLU without a SwiGLU clamp.
@@ -1328,6 +1348,15 @@ def _install_config_policy(moe, config_tokens, unify_fields):
 # ---- routes suite: the instance production builds ----------------------------
 
 
+def _small_route(moe, max_tokens):
+    """The route of a call of up to small_m_mtpr rows: the small-input one up to the layout's last small-input
+    max_tokens, the large-input kernel above it."""
+    plan = moe._bundle_plan
+    if plan.large_m and max_tokens > plan.small_m_max_tokens:
+        return ROUTE_LARGE_M
+    return ROUTE_SMALL_M
+
+
 def _routed(moe, x, weights, ids, max_tokens, expect=None):
     """forward() as production calls it: max_tokens, the call's rows on its largest
     EP rank, picks the route; ``expect`` checks which one."""
@@ -1430,7 +1459,7 @@ def _check_epoch_wrap_and_zero_rows(moe, bind, case, large_case, device):
         torch.cuda.synchronize()
         _barrier()
         for _ in range(4):
-            out = _routed(moe, xi, wi, ii, mt, ROUTE_SMALL_M)[:real]
+            out = _routed(moe, xi, wi, ii, mt, _small_route(moe, mt))[:real]
             mism += int((out != expect[:real]).any(dim=-1).sum().item())
             if large_expect is not None:
                 out = _large_forward(moe, *large_case[:3])[: large_case[4]]
@@ -1611,7 +1640,9 @@ def _routes_accuracy(ctx, args):
                 tpr, rank, ctx.x, ctx.w, ctx.ids, experts, pad
             )
             max_tokens = max(max(tpr), 1)
-            out_g = _routed(moe, xi, wi, ii, max_tokens, ROUTE_SMALL_M).clone()
+            out_g = _routed(
+                moe, xi, wi, ii, max_tokens, _small_route(moe, max_tokens)
+            ).clone()
             _barrier()
             out_m = _staged_forward(moe, xi, wi, ii).clone()
             _barrier()
@@ -1682,7 +1713,7 @@ def _routes_edges(ctx, args):
             continue
         xi, wi, ii = x[:n].clone(), w[:n].clone(), ids[:n].clone()
         ii[(torch.arange(n, device=device) % 5) < share] = hot
-        out = _routed(moe, xi, wi, ii, n, ROUTE_SMALL_M).clone()
+        out = _routed(moe, xi, wi, ii, n, _small_route(moe, n)).clone()
         _barrier()
         rel_ref = _rel_l2(out, _moe_reference(moe, xi, wi, ii, ctx.refw[0]))
         ok = rel_ref < args.rtol and _all_ranks(torch.isfinite(out).all(), device)
@@ -2282,6 +2313,212 @@ def _run_routes(args, rank, world, device):
         print("[RESULT] ALL PASS", flush=True)
 
 
+# --suite ci: rows a rank (8 ranks) of its calls, uneven with an idle rank. Their largest rank picks the
+# small-input route's 256-row runtime (64-token bucket), the large-input route (2048-token bucket) and, on the draft
+# MoE, its 1024-row small-input runtime.
+CI_SMALL_ROWS = (64, 1, 33, 0, 50, 64, 2, 17)
+CI_LARGE_ROWS = (2048, 600, 0, 1024, 2048, 7, 1536, 2048)
+CI_DRAFT_ROWS = (1024, 520, 3, 700, 0, 1, 900, 640)
+CI_HOT_ROWS = (128, 96, 128, 0, 128, 77, 128, 128)
+
+
+def _ci_inputs(ctx, rows, seed, hot=False):
+    """This rank's rows[rank] rows of a CI call; ``hot``: 3 of every 5 rows routed to experts [0, topk) (rank
+    0's)."""
+    n, net = rows[ctx.rank], ctx.net
+    x, w, ids = _make_inputs(
+        max(n, 1),
+        net["model_dim"],
+        net["experts"],
+        net["topk"],
+        ctx.rank,
+        seed,
+        ctx.device,
+        force_fanout_boundary=False,
+        inject_invalid_route=False,
+        force_padding_boundary=False,
+    )
+    x, w, ids = (t[:n].contiguous() for t in (x, w, ids))
+    if hot:
+        ids[(torch.arange(n, device=ctx.device) % 5) < 3] = torch.arange(
+            net["topk"], dtype=ids.dtype, device=ctx.device
+        )
+    return x, w, ids
+
+
+def _ci_report(ctx, ok, text):
+    if ctx.rank == 0:
+        print(f"[CI] {ctx.label} {text} {'PASS' if ok else 'FAIL'}", flush=True)
+    if not ok:
+        ctx.failures.append(f"{ctx.label} {text}")
+
+
+def _ci_check(ctx, args, label, out, x, w, ids, layer=0):
+    """``out`` against the fp32 reference of layer ``layer``: relL2 under --rtol, no corrupted row, finite."""
+    ref = _moe_reference(ctx.moe, x, w, ids, ctx.refw[layer])
+    rel, bad = _rel_l2(out, ref), _mismatched_rows(out, ref)
+    finite = _all_ranks(torch.isfinite(out).all(), ctx.device)
+    _ci_report(
+        ctx,
+        rel < args.rtol and not bad and finite,
+        f"{label} relL2_vs_ref={rel:.6f} mismatched_rows={bad} finite={finite}",
+    )
+
+
+def _ci_call(ctx, args, rows, route, seed, hot=False):
+    """forward(max_tokens=max(rows)), which must take ``route``, against the reference; returns its inputs and
+    output."""
+    x, w, ids = _ci_inputs(ctx, rows, seed, hot)
+    out = _routed(ctx.moe, x, w, ids, max(rows), route).clone()
+    _barrier()
+    _ci_check(ctx, args, f"{route} rows={list(rows)}", out, x, w, ids)
+    return x, w, ids, out
+
+
+def _ci_hot(ctx, args, seed):
+    """A hot-expert call on the small-input route: rank 0, holding the hot experts, sends FP8 rows to its
+    peers, so their combine reads both formats."""
+    _ci_call(ctx, args, CI_HOT_ROWS, ROUTE_SMALL_M, seed, hot=True)
+    fp8_peers = _fp8_peers(ctx.moe, ctx.device)
+    _ci_report(ctx, fp8_peers > 0, f"{ROUTE_SMALL_M} hot fp8_peers={fp8_peers}")
+
+
+def _ci_v4_pro(ctx, args):
+    """The small-input route with -1 slots on both bound layers, a hot-expert small-input call, the staged
+    route (max_tokens=None), the large-input route, then a CUDA graph over both layers against eager.
+    """
+    moe, rank, device = ctx.moe, ctx.rank, ctx.device
+    x, w, ids = _ci_inputs(ctx, CI_SMALL_ROWS, args.seed)
+    if rank % 2:
+        gen = torch.Generator(device=device).manual_seed(args.seed + rank)
+        ids[torch.rand(ids.shape, generator=gen, device=device) < 1 / 3] = -1
+    for layer in (0, 1):
+        ctx.bind(layer, layer)
+        out = moe.forward_small_m(x, w, ids, max_tokens=max(CI_SMALL_ROWS)).clone()
+        _barrier()
+        label = f"{ROUTE_SMALL_M} masked_slots layer={layer} rows={list(CI_SMALL_ROWS)}"
+        _ci_check(ctx, args, label, out, x, w, ids, layer)
+    ctx.bind(0, 0)
+    _ci_hot(ctx, args, args.seed + 7)
+    x, w, ids = _ci_inputs(ctx, CI_SMALL_ROWS, args.seed + 1)
+    out = moe.forward(x, w, ids).clone()
+    _barrier()
+    _ci_check(ctx, args, f"{ROUTE_STAGED} rows={list(CI_SMALL_ROWS)}", out, x, w, ids)
+    _ci_call(ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 2)
+    _routes_graph(ctx, args)
+
+
+def _ci_v41_flash(ctx, args):
+    """The small-input route (uniform, then hot-expert) and the large-input one; on the FP8 route also
+    forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the kernels on every rank
+    _shared_in_expected_fused names.
+    """
+    moe, rank, device = ctx.moe, ctx.rank, ctx.device
+    shared_in = (
+        _shared_in_expert(device, args.seed + 5) if _shared_in_applies(args) else None
+    )
+    for rows, route, seed in (
+        (CI_SMALL_ROWS, ROUTE_SMALL_M, args.seed + 3),
+        (CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 4),
+    ):
+        x, w, ids, out = _ci_call(ctx, args, rows, route, seed)
+        if shared_in is None:
+            continue
+        n = rows[rank]
+        s_ref, s_in = shared_in(x), shared_in(x)
+        ref = out + s_ref.dense() if n else out
+        fused = moe.forward(x, w, ids, max_tokens=max(rows), shared_in=s_in)[:n]
+        _barrier()
+        expect = _shared_in_expected_fused(moe, n, max(rows))
+        totals = torch.tensor(
+            [
+                int((fused.view(torch.int16) != ref.view(torch.int16)).sum().item()),
+                int(bool(n) and s_in.used_dense == expect),
+                int(expect),
+            ],
+            device=device,
+        )
+        dist.all_reduce(totals)
+        bad, wrong_path, kernel_ranks = (int(v) for v in totals.tolist())
+        _ci_report(
+            ctx,
+            bad == 0 and wrong_path == 0 and kernel_ranks > 0,
+            f"{route} shared_in rows={list(rows)} bad_elements={bad} kernel_ranks={kernel_ranks} "
+            f"wrong_path_ranks={wrong_path}",
+        )
+    _ci_hot(ctx, args, args.seed + 8)
+
+
+def _ci_draft(ctx, args):
+    """The draft MoE's configs return BF16 rows on every route (staged p2p_quant "none", no aligned-pair Stage2,
+    no large-input kernel, small-input bf16_rows_always), then a hot-expert call on its 1024-row small-input
+    runtime: against the reference, and no rank sent FP8 rows."""
+    moe = ctx.moe
+    layout = (moe.world_size, moe.epr, moe.model_dim, moe.inter_dim)
+    staged_quant = {e.config.p2p_quant for e in moe._bundle_plan.entries}
+    aligned = any(e.config.stage2.aligned_pair for e in moe._bundle_plan.entries)
+    small_rows = {
+        c.fused_stage1.bf16_rows_always
+        for runtime in moe._small_m_runtimes
+        for c in runtime._configs.values()
+    }
+    _ci_report(
+        ctx,
+        layout in BF16_RETURN_LAYOUTS
+        and staged_quant == {"none"}
+        and not aligned
+        and not ctx.large_m
+        and small_rows == {True},
+        f"bf16_return layout={layout} staged_p2p_quant={sorted(staged_quant)} aligned_pair={aligned} "
+        f"large_m={ctx.large_m} small_m_bf16_rows_always={sorted(small_rows)}",
+    )
+    _ci_call(ctx, args, CI_DRAFT_ROWS, ROUTE_SMALL_M, args.seed + 6, hot=True)
+    fp8_peers = _fp8_peers(moe, ctx.device)
+    _ci_report(ctx, fp8_peers == 0, f"bf16_return fp8_peers={fp8_peers}")
+
+
+def _run_ci(args, rank, world, device):
+    if world != 8:
+        raise ValueError(f"--suite ci runs on 8 ranks, got {world}")
+    failures = []
+    for network, quant, mtpr, check in (
+        ("v4_pro", "a8w4", 8192, _ci_v4_pro),
+        ("v41_flash", "a8w4", 8192, _ci_v41_flash),
+        ("v41_flash", "a4w4", 8192, _ci_v41_flash),
+        ("v41_flash_draft", "a8w4", 1024, _ci_draft),
+    ):
+        net = NETWORKS[network]
+        iargs = argparse.Namespace(
+            **{
+                **vars(args),
+                "network": network,
+                "quant": quant,
+                "rtol": 0.25 if quant == "a4w4" else 0.08,
+                "max_tok_per_rank": mtpr,
+                "small_m_mtprs": default_small_m_mtprs(
+                    world, net["experts"] // world, net["model_dim"], net["inter_dim"]
+                ),
+                "large_m_state_slots": 2,
+                "combine_wire": "auto",
+                "redundant": 0,
+                "graph_layers": 2,
+                "graph_reps": 1,
+                "graph_bs": max(CI_SMALL_ROWS),
+            }
+        )
+        ctx = _routes_instance(iargs, rank, world, device)
+        ctx.label = f"{network}/{quant}/mtpr{mtpr}"
+        check(ctx, iargs)
+        _barrier()
+        failures += ctx.failures
+        del ctx
+        torch.cuda.empty_cache()
+    if failures:
+        raise AssertionError("FAILED: " + ", ".join(failures))
+    if rank == 0:
+        print("[RESULT] ALL PASS", flush=True)
+
+
 def _run_sizes(args, rank, world, device):
     batch_sizes, rank_tokens = args.batch_sizes, args.rank_tokens_list
     network = _network(args, world)
@@ -2435,15 +2672,15 @@ def main():
     )
     parser.add_argument(
         "--suite",
-        choices=("size", "routes"),
+        choices=("size", "routes", "ci"),
         default="size",
         help="size: one pinned-route instance per batch size; routes: the production "
-        "instance, its route picked by max_tokens",
+        "instance, its route picked by max_tokens; ci: the CI checks (8 ranks)",
     )
     parser.add_argument("--network", choices=NETWORKS, default="v4_pro")
     parser.add_argument("--quant", choices=("a4w4", "a8w4"), default="a8w4")
     parser.add_argument(
-        "--seed", type=int, help="default 123 (size suite), 7 (routes suite)"
+        "--seed", type=int, help="default 123 (size suite), 7 (routes and ci suites)"
     )
     parser.add_argument(
         "--rtol",
@@ -2540,7 +2777,13 @@ def main():
     )
     args = parser.parse_args()
 
-    if args.suite == "routes":
+    if args.suite == "ci":
+        if get_gfx() != "gfx950":
+            print(f"[SKIP] the CI suite needs gfx950, got {get_gfx()}")
+            return
+        args.seed = 7 if args.seed is None else args.seed
+        run = _run_ci
+    elif args.suite == "routes":
         if get_gfx() != "gfx950":
             print(
                 f"[SKIP] the small- and large-input routes need gfx950, got {get_gfx()}"

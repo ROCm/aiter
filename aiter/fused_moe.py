@@ -966,14 +966,14 @@ def fused_moe_(
     # _fused_moe_impl; DECLINED hands it back.
     if moev2_paths.any_active("op"):
         call = dict(locals())
-        v2_path = moev2_paths.route_to_v2(call, "op")
-        if v2_path is not None:
-            with moev2_hooks.legacy_globals(
-                kernel_bench_callable, _fused_decode_sort_quant_disabled
-            ):
-                out = v2_path.run(call)
-            if out is not moev2_paths.DECLINED:
-                return out
+        # The call-cache key reads the legacy globals too.
+        with moev2_hooks.legacy_globals(
+            kernel_bench_callable, _fused_decode_sort_quant_disabled
+        ):
+            v2_path = moev2_paths.route_to_v2(call, "op")
+            out = moev2_paths.DECLINED if v2_path is None else v2_path.run(call)
+        if out is not moev2_paths.DECLINED:
+            return out
     stage2_scatter = None
     if ep_source_token_map is not None:
         stage2_scatter = Stage2ScatterContext(
@@ -1029,10 +1029,11 @@ def fused_moe_(
 
 
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic: the
-# validation and derived values, the get_2stage_cfgs key and the launches, in
-# aiter/moev2/execute/executor.py (prologue, run_two_stage, run_whole_graph) and
-# aiter/moev2/api.py (dispatch_key). Mirror changes there or coordinate with the moev2
-# owners (@qli88), then run the tests/moe_dispatch checks in aiter/moev2/README.md.
+# validation and derived values and the get_2stage_cfgs key in
+# aiter/moev2/execute/executor.py (prologue) and aiter/moev2/api.py (dispatch_key), the
+# rest in its segments (`execute`, `check_call`). Mirror changes there or coordinate
+# with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
+# aiter/moev2/README.md.
 def _fused_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1426,8 +1427,8 @@ def _fused_moe_impl(
         activation, beta, linear_beta, swiglu_limit
     )
 
-    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
-        metadata = (resolve or get_2stage_cfgs)(
+    def _lookup_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
+        return (resolve or get_2stage_cfgs)(
             get_padded_M(config_M),
             model_dim,
             inter_dim,
@@ -1465,6 +1466,9 @@ def _fused_moe_impl(
             has_global_scale=w1_global_scale is not None or w2_global_scale is not None,
             block_size_M=block_size_M,
         )
+
+    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
+        metadata = _lookup_metadata(disable_inline_sort, exclude_mxmoe, resolve)
         if (
             _stage2_override is not None
             and metadata.full_impl is not None
@@ -1472,7 +1476,7 @@ def _fused_moe_impl(
         ):
             # A staged call cannot run a whole-MoE row: ask for the two-stage
             # config such a row gives it, if it has one.
-            return _resolve_metadata(
+            metadata = _lookup_metadata(
                 disable_inline_sort, exclude_mxmoe, _staged_2stage_cfgs
             )
         return (
@@ -1614,6 +1618,14 @@ def _fused_moe_impl(
         presorted_moe_ignored("the selected MoE pipeline takes no BM=16 aux sort")
     asm_mode = AsmMoeMode(metadata.flat)
     if metadata.full_impl is not None:
+        if M == 0:
+            # No tokens (an idle data-parallel rank's dummy step): the lookup
+            # rounds 0 up to the 1-token row, whose whole-graph kernels plan
+            # for at least one token, so answer here as fused_moe_2stages does.
+            return _return_output(
+                torch.empty((0, model_dim), dtype=dtype, device=hidden_states.device),
+                output,
+            )
         request = FusedMoeRequest(
             hidden_states=hidden_states,
             w1=w1,
@@ -1804,6 +1816,35 @@ def _fused_moe_impl(
                     moe_buf.zero_()
             else:
                 moe_buf = torch.empty((0, 0), dtype=dtype, device=topk_ids.device)
+            local_topk_ids = None
+        elif (
+            stage1_func is _mxfp4_a4w4_stage1_fw
+            and _parse_mxfp4_g1_kname(metadata.stage1.keywords["kernelName1"])[
+                "unsorted"
+            ]
+            # Both GEMM grids are sized for at most one block per expert.
+            and M * topk <= global_E
+            and _atomic
+            and not _is_opus
+            and not runtime_stage2_reduce
+            and expert_mask is None
+            and num_local_tokens is None
+            and topk_ids.dtype == dtypes.i32
+            and topk_weight.dtype == dtypes.fp32
+            and topk_ids.is_contiguous()
+            and topk_weight.is_contiguous()
+        ):
+            # No sort launch: GEMM1 takes the routes unsorted, one block per
+            # route, and writes the sort outputs and the zeroed moe_buf.
+            sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf = (
+                moev2_sort.unsorted_routes(topk_ids, model_dim, dtype, output)
+            )
+            sort_m_indices = sorted_ids  # not read; non-None hands GEMM1 moe_buf
+            _stage1_extra_args = {
+                **(_stage1_extra_args or {}),
+                "topk_weights": topk_weight,
+                "sorted_weights_out": sorted_weights,
+            }
             local_topk_ids = None
         else:
             # BM16's adaptive sort already emits routes and zeroes the output
@@ -3570,7 +3611,11 @@ def get_2stage_cfgs(
                 f"separated weight layout; gate_mode={gate_mode.value!r} "
                 "is not supported."
             )
-        _RELU2_SUPPORTED_QUANT_TYPES = (QuantType.No, QuantType.per_1x32)
+        _RELU2_SUPPORTED_QUANT_TYPES = (
+            QuantType.No,
+            QuantType.per_1x32,
+            QuantType.per_Tensor,
+        )
         if q_type not in _RELU2_SUPPORTED_QUANT_TYPES:
             raise NotImplementedError(
                 "ActivationType.Relu2 only supports q_type in "
@@ -3607,6 +3652,21 @@ def get_2stage_cfgs(
                     "ActivationType.Relu2 CK-Tile path (q_type=per_1x32, "
                     "q_dtype_w=fp4x2) has no validated kernel instance for this "
                     f"configuration: {', '.join(_unsupported_reasons)}."
+                )
+        elif q_type == QuantType.per_Tensor:
+            _gfx = get_gfx_runtime()
+            if _gfx != "gfx950":
+                raise NotImplementedError(
+                    "ActivationType.Relu2 CK-Tile path (q_type=per_Tensor) is "
+                    f"only validated on gfx950; current arch={_gfx!r} has no "
+                    "validated ReLU2 per-tensor FP8 kernel instance."
+                )
+            if q_dtype_a != dtypes.fp8 or q_dtype_w != dtypes.fp8:
+                raise NotImplementedError(
+                    "ActivationType.Relu2 CK-Tile path (q_type=per_Tensor) only "
+                    f"supports FP8 activations and weights; q_dtype_a={q_dtype_a!r}, "
+                    f"q_dtype_w={q_dtype_w!r} has no validated ReLU2 per-tensor "
+                    "kernel instance (e.g. INT8 is not covered)."
                 )
     # Configs are keyed on (gfx, cu_num, ...) so archs that share a cu_num
     # (e.g. gfx950 vs gfx1250, both report 256 CU) don't collide. Legacy CSVs
@@ -3706,7 +3766,7 @@ def get_2stage_cfgs(
                 f"\n{token},{model_dim},{inter_dim},{expert},{topk},{activation},{dtype},{q_dtype_a},{q_dtype_ws},{q_type},{int(use_g1u1)},{int(doweight_stage1)}"
             )
         logger.info("\033[34m Start tuning fmoe")
-        os.system(
+        os.system(  # nosec B605
             f"{PY} {AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py -i {untune_file} -o {tune_file} -o2 {profile_file} --last"
         )
 
@@ -4205,6 +4265,7 @@ def get_2stage_cfgs(
     if blockscale_impl_row:
         from aiter.ops.flydsl.fused_moe_gfx942 import (
             BLOCK_SCALE_SORTED_CONFIG,
+            config_runs,
             row_config,
         )
 
@@ -4220,6 +4281,17 @@ def get_2stage_cfgs(
             and blockscale_ck_cfg is not None
             and row_config(cfg_name1).BLOCK_M > blockscale_ck_cfg["block_m"] == 16
             and model_dim % 512 == 0
+            # The 16-row pipeline has its own shape limits (e.g. inter_dim
+            # divisible by 256): keep the row where it cannot run the call.
+            and config_runs(
+                BLOCK_SCALE_SORTED_CONFIG,
+                token,
+                model_dim,
+                inter_dim,
+                expert,
+                topk,
+                QuantType.per_1x128,
+            )
         ):
             # The row's tile was tuned for its token count, but the count of
             # live rows is a device value the host cannot read: with few of
@@ -5360,7 +5432,8 @@ get_2stage_cfgs.cache_clear = _clear_dispatch_caches
 
 
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic in
-# aiter/moev2/execute/executor.py (run_two_stage). Mirror changes there or coordinate
+# its segments (`execute`: aiter/moev2/segments/stage.py, sort.py, quant.py and each
+# stage family's `stage1_args` / `stage2_args`). Mirror changes there or coordinate
 # with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
 # aiter/moev2/README.md.
 def fused_moe_2stages(
@@ -5428,6 +5501,11 @@ def fused_moe_2stages(
             if output is not None
             else torch.empty((token_num, model_dim), dtype=dtype, device=device)
         )
+    if token_num == 0:
+        # No tokens to route -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup (get_2stage_cfgs) below.
+        return moe_out
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
     config_situ_beta, config_situ_linear_beta, normalized_swiglu_limit = (
         _normalize_mxfp4_activation_params(activation, beta, linear_beta, swiglu_limit)
