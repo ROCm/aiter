@@ -41,7 +41,6 @@ from .protocol import (
     CTL_TALLY,
     FLAG_STRIDE,
     PREF_DEPTH,
-    PREF_MIN_TOK,
     RT_N,
     RUN_STRIDE,
     device_fn,
@@ -285,7 +284,7 @@ def prefetch_w1(kc):
     # an impossible value (global_prefetch hints measured no gain).
     e_p = bid // fx.Int32(NT1)
     n_p = bid - e_p * fx.Int32(NT1)
-    if pref & (tok >= fx.Int32(PREF_MIN_TOK)) & (e_p < fx.Int32(EPR)):
+    if pref & (tok >= fx.Int32(kc.PREF_MIN_TOK)) & (e_p < fx.Int32(EPR)):
         w1_base = fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, arg_w1)))
         rsrc_w1p = create_buffer_resource_from_addr(
             w1_base
