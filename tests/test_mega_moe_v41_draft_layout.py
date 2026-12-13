@@ -16,8 +16,10 @@ no rank sending FP8 rows and, under combine_wire="fp8", a large-input call, each
 op_tests/multigpu_tests/test_mega_moe_v2.py --suite ci.
 """
 
+import types
 from contextlib import contextmanager
 from dataclasses import fields, replace
+from unittest import mock
 
 import pytest
 
@@ -509,3 +511,128 @@ def test_direct_fixed_slot(mtpr):
     assert _use_direct_fixed_slot(8, 16, mtpr, cap, 32)
     assert _use_direct_fixed_slot(8, 48, mtpr, cap, 32)
     assert not _use_direct_fixed_slot(8, 17, mtpr, cap, 32)
+
+
+class _Stop(Exception):
+    """Ends a constructor at the decision under test, before it allocates."""
+
+
+def _mega_modules():
+    """mega_moe_v2 and mega_moe_large_m, importable on a CPU host (mori's stand-in where mori is not installed)."""
+    from mori_stand_in import install_mori_stand_in
+
+    install_mori_stand_in()
+    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_large_m, mega_moe_v2
+
+    return mega_moe_v2, mega_moe_large_m
+
+
+@pytest.mark.parametrize("wire", WIRES)
+def test_megamoev2_asks_with_its_combine_wire(wire):
+    """MegaMoEV2 hands its own combine_wire to the one decision site, so only an instance built with "fp8" gets
+    the draft's large-input kernel."""
+    v2, _ = _mega_modules()
+    seen = []
+
+    def decide(*args, **kwargs):
+        seen.append(kwargs)
+        raise _Stop
+
+    props = types.SimpleNamespace(multi_processor_count=256)
+    with mock.patch.object(v2, "large_m_layout_mtpr", decide), mock.patch.object(
+        v2, "get_gfx_runtime", return_value=DRAFT["arch"]
+    ), mock.patch.object(
+        v2.torch.cuda, "get_device_properties", return_value=props
+    ), pytest.raises(
+        _Stop
+    ):
+        v2.MegaMoEV2(
+            rank=0,
+            world_size=8,
+            model_dim=5120,
+            inter_dim=2304,
+            experts=128,
+            topk=3,
+            quant="a4w4",
+            w1=None,
+            w1_scale=None,
+            w2=None,
+            w2_scale=None,
+            max_tok_per_rank=8192,
+            swiglu_limit=10.0,
+            routed=True,
+            combine_wire=wire,
+        )
+    assert len(seen) == 1
+    assert seen[0]["combine_wire"] == wire and seen[0]["quant"] == "a4w4"
+
+
+@pytest.mark.parametrize("mtpr", [m for m in LARGE_M_MTPRS if m > DRAFT_SMALL_MAX])
+def test_large_runtime_is_the_fp8_wire(mtpr):
+    """LargeMRuntime sends FP8 combine rows, so it asks as the combine_wire="fp8" instance: its config look-ups
+    (indexed_payload, ends_all_ranks, _config_for) return the draft's opt-in large-input configs, which the default
+    wire refuses, and its constructor guard accepts the A4W4 draft from 2048."""
+    _, lm = _mega_modules()
+    shape = {"world_size": 8, "model_dim": 5120, "inter_dim": 2304, "experts": 128}
+    fp8 = select_fused_config(1, mtpr, quant="a4w4", combine_wire="fp8", **DRAFT_SHAPE)
+    assert lm.LargeMRuntime.indexed_payload(
+        max_tok_per_rank=mtpr, a_dtype="fp4", **shape
+    ) == (fp8.fused_stage1.dedup_rows)
+    assert lm.LargeMRuntime.ends_all_ranks(
+        max_tok_per_rank=mtpr, topk=3, a_dtype="fp4", **shape
+    ) == (not fp8.fused_stage2.comb_tok_wait)
+    runtime = object.__new__(lm.LargeMRuntime)
+    runtime.mtpr, runtime.world_size, runtime.epr = mtpr, 8, 16
+    runtime.model_dim, runtime.inter_dim, runtime._a_dtype = 5120, 2304, "fp4"
+    for tokens in (1, LARGE_M_MIN_TOKENS, mtpr):
+        assert runtime._config_for(tokens) == select_fused_config(
+            tokens, mtpr, quant="a4w4", combine_wire="fp8", **DRAFT_SHAPE
+        )
+    real, seen = lm.large_m_layout_mtpr, []
+
+    def decide(*args, **kwargs):
+        seen.append(kwargs)
+        assert real(*args, **kwargs)
+        raise _Stop
+
+    with mock.patch.object(
+        lm, "get_gfx_runtime", return_value=DRAFT["arch"]
+    ), mock.patch.object(lm, "large_m_layout_mtpr", decide), pytest.raises(_Stop):
+        lm.LargeMRuntime(
+            rank=0,
+            topk=3,
+            quant="a4w4",
+            w1=None,
+            w1_scale=None,
+            w2=None,
+            w2_scale=None,
+            max_tok_per_rank=mtpr,
+            swiglu_limit=10.0,
+            **shape,
+        )
+    assert len(seen) == 1 and seen[0]["combine_wire"] == "fp8"
+
+
+@pytest.mark.parametrize("quant, mtpr", [("a4w4", 1024), ("a8w4", 8192)])
+def test_large_runtime_refuses_the_draft_outside_the_opt_in(quant, mtpr):
+    """The draft at its 1024 capacity or with A8W4 has no large-input kernel under any wire: the guard refuses and
+    says the route is opt-in."""
+    _, lm = _mega_modules()
+    with mock.patch.object(
+        lm, "get_gfx_runtime", return_value=DRAFT["arch"]
+    ), pytest.raises(ValueError, match="opt-in"):
+        lm.LargeMRuntime(
+            rank=0,
+            world_size=8,
+            model_dim=5120,
+            inter_dim=2304,
+            experts=128,
+            topk=3,
+            quant=quant,
+            w1=None,
+            w1_scale=None,
+            w2=None,
+            w2_scale=None,
+            max_tok_per_rank=mtpr,
+            swiglu_limit=10.0,
+        )
