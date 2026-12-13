@@ -32,9 +32,9 @@ __all__ = [
     "sparse_mla_pp_supported",
 ]
 
-# slot * D and token * H * D are int32 element offsets
+# token * H * D is an int32 element offset; KV row ids are int32
 MAX_TOKENS = (1 << 31) // (NUM_HEADS * HEAD_DIM)
-MAX_KV_ROWS = (1 << 31) // HEAD_DIM
+MAX_KV_ROWS = 1 << 31
 # Two KV tiles per loop trip
 TOPK_MULTIPLE = 2 * BLOCK_K
 # (min top-k, min tokens): from which token count this kernel is at least 1.1x faster than

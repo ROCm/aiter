@@ -34,6 +34,7 @@ from functools import lru_cache
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, gpu, range_constexpr
 
 from aiter.ops.flydsl.kernels.kernels_common import LOG2E
@@ -327,27 +328,26 @@ def compile_sparse_mla_pp(has_sink=False, n_cu=N_CU, device=0):
             fx.rocdl.make_buffer_ptr(idx_ptr), _rowmajor(BLOCK_K, 1)
         )[ld_row, None]
         idx_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
-        # lane (r, g), pair p: 16-B chunk (half, p, g) of row idx[r]. Byte offsets fit
-        # uint32: the pool is below 2^31 bf16 elements.
+        # lane (r, g), pair p: 16-B chunk (half, p, g) of row idx[r]
         g_chunks = _rowmajor(2, QK_PAIRS, 4)
-        kv_rsrc = fx.rocdl.get_buffer_rsrc(fx.rocdl.make_buffer_ptr(kv_ptr))
         lane_bytes = fx.get_scalar(
             fx.crd2idx((half, 0, ld_chunk), g_chunks)
         ) * fx.Int32(VEC * 2)
         frag_ty = fx.Vector.make_type(4, fx.Int32)
+        kv_gptr = kv_ptr.llvm_ptr
+        # global loads, not buffer loads: a pool over 4 GiB needs 64-bit row addresses
+        kv_lane = fx.Int64(_llvm.ptrtoint(fx.Int64.ir_type, kv_gptr)) + fx.Int64(lane_bytes)
 
         def _row_loader(idx_v):
-            """pr -> the lane's 16 B of pair pr of row idx_v: one VGPR base per row and the
-            64-B pair offset in the buffer_load immediate (no per-load address VALU).
-            rocdl.raw_ptr_buffer_load: the buffer copy atom has no immediate offset."""
-            base = idx_v * fx.Int32(HEAD_DIM * 2) + lane_bytes
+            """pr -> the lane's 16 B of pair pr of row idx_v."""
+            base = kv_lane + fx.Int64(idx_v) * fx.Int64(HEAD_DIM * 2)
 
             def load(pr):
                 off = _py(fx.crd2idx((0, pr, 0), g_chunks)) * VEC * 2
-                raw = fx.rocdl.raw_ptr_buffer_load(
-                    frag_ty, kv_rsrc, base + fx.Int32(off), fx.Int32(0), aux=0,
-                )  # fmt: skip
-                return fx.Vector(raw).bitcast(fx.BFloat16)
+                addr = _llvm.inttoptr(kv_gptr.type, (base + fx.Int64(off)).ir_value())
+                return fx.Vector(_llvm.load(frag_ty, addr, alignment=16)).bitcast(
+                    fx.BFloat16
+                )
 
             return load
 

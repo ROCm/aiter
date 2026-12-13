@@ -916,8 +916,8 @@ def test_gfx942_pp_contract_rejected(case):
 @pytest.mark.parametrize(
     "tokens,kv_rows,topk,expected",
     [
-        (1024, (1 << 22) - 1, 2048, True),  # the largest pool: slot * 512 < 2^31
-        (1024, 1 << 22, 2048, False),
+        (1024, (1 << 31) - 1, 2048, True),  # the largest pool: int32 slot ids
+        (1024, 1 << 31, 2048, False),
         ((1 << 18) - 1, 4096, 32, True),  # the most tokens: token * 16 * 512 < 2^31
         (1 << 18, 4096, 32, False),
         (1024, 4096, (1 << 20) - 32, True),  # index span: T * topk * 4 <= 2^32 - 1
@@ -933,6 +933,24 @@ def test_gfx942_pp_supported_bounds(tokens, kv_rows, topk, expected):
     q = torch.empty(tokens, 16, KV_LORA, dtype=torch.bfloat16, device="meta")
     kv = torch.empty(kv_rows, KV_LORA, dtype=torch.bfloat16, device="meta")
     assert sparse_mla_pp_supported(q, kv, tokens * topk) is expected
+
+
+def test_gfx942_pp_kv_beyond_4gib():
+    """Rows of a bf16 [N, 512] pool past 2^22 start 4 GiB in; half the indices land there."""
+    _skip_unless_gfx942()
+    from aiter.ops.flydsl.sparse_mla_pp import sparse_mla_pp_fwd_flydsl
+
+    torch.manual_seed(0)
+    C, topk, sm = 320, 2048, KV_LORA**-0.5
+    kv = torch.empty((1 << 22) + 8192, KV_LORA, dtype=torch.bfloat16, device="cuda")
+    kv.normal_()
+    idx = torch.randint(
+        kv.shape[0] - 16384, kv.shape[0], (C * topk,), dtype=torch.int32, device="cuda"
+    )
+    ptr = torch.arange(C + 1, dtype=torch.int32, device="cuda") * topk
+    q = torch.randn(C, 16, KV_LORA, dtype=torch.bfloat16, device="cuda")
+    out = sparse_mla_pp_fwd_flydsl(q, kv, idx, softmax_scale=sm)
+    _check_close(out, reference(q, kv, idx, ptr, sm), "kv beyond 4 GiB")
 
 
 def test_gfx942_pp_fallback_zero_scale(monkeypatch):
