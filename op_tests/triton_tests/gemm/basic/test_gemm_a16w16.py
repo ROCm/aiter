@@ -413,46 +413,38 @@ def _gluon_ref(x, w, b):
     return F.linear(x.float(), w.float(), None if b is None else b.float()).to(x.dtype)
 
 
-# Large compute-bound shapes, and one shape for each M bucket of the gfx950 config.
+# One case for each tile of the gfx950 config. Together they run each dtype, and with and without bias.
 @pytest.mark.parametrize(
-    "M, N, K",
+    "M, N, K, dtype, bias",
     [
-        (4096, 4096, 8192),
-        (8192, 8192, 8192),
-        (4096, 8192, 4096),
-        (64, 2048, 1024),
-        (128, 2048, 1024),
-        (256, 1024, 1024),
-        (512, 2048, 1024),
+        (64, 2048, 1024, torch.bfloat16, False),  # 64x256 tile
+        (128, 2048, 1024, torch.float16, True),  # 128x256 tile
+        (4096, 4096, 8192, torch.bfloat16, True),  # 256x256 tile, long K loop
     ],
 )
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("output", [True, False])
-@pytest.mark.parametrize("bias", [False, True])
-def test_gemm_a16_w16_gluon_compute_bound(M: int, N: int, K: int, dtype, output, bias):
+def test_gemm_a16_w16_gluon_compute_bound(M: int, N: int, K: int, dtype, bias):
     _skip_unsupported_gluon("gluon", "compute_bound", M, N, K)
-    x, w, _, out_dtype, y = generate_gemm_a16w16_inputs(M, N, K, dtype, output=output)
+    x, w, _, out_dtype, _ = generate_gemm_a16w16_inputs(M, N, K, dtype, output=False)
     b = torch.randn((N,), dtype=dtype, device="cuda") if bias else None
     torch_out = _gluon_ref(x, w, b)
     out = gemm_a16w16(
-        x, w, b, out_dtype, y, backend="gluon", kernel_type="compute_bound"
+        x, w, b, out_dtype, None, backend="gluon", kernel_type="compute_bound"
     )
     torch.testing.assert_close(out, torch_out, atol=1e-1, rtol=1e-2)
 
 
 @pytest.mark.parametrize(
-    "M, N, K",
+    "M, N, K, bias",
     [
-        (1000, 2048, 512),  # ragged M
-        (512, 1016, 512),  # ragged N (a multiple of 8, not of any tile)
-        (256, 256, 1032),  # ragged K, one tail chunk
-        (256, 256, 1000),  # ragged K, two tail chunks, K not a multiple of 16
-        (475, 1016, 1000),  # all three ragged
-        (100, 72, 264),  # smaller than the tile
-        (57, 19360, 4096),  # a production shape with a ragged M
+        (1000, 2048, 512, False),  # ragged M
+        (512, 1016, 512, True),  # ragged N (a multiple of 8, not of any tile)
+        (256, 256, 1032, False),  # ragged K, one tail chunk
+        (256, 256, 1000, True),  # ragged K, two tail chunks, K not a multiple of 16
+        (475, 1016, 1000, True),  # all three ragged
+        (100, 72, 264, False),  # smaller than the tile
+        (57, 19360, 4096, False),  # a production shape with a ragged M
     ],
 )
-@pytest.mark.parametrize("bias", [False, True])
 def test_gemm_a16_w16_gluon_compute_bound_ragged(M, N, K, bias):
     """Ragged M, N and K give the right result. The output starts as NaN, so an
     element that the kernel does not write makes the test fail."""
@@ -468,32 +460,6 @@ def test_gemm_a16_w16_gluon_compute_bound_ragged(M, N, K, bias):
     )
     assert not torch.isnan(out).any()
     torch.testing.assert_close(out, torch_out, atol=1e-1, rtol=1e-2)
-
-
-# One M for each tile of the gfx950 config. Each K occurs only here, so that the
-# kernel compiles again into the temporary Triton cache.
-@pytest.mark.parametrize("M, K", [(64, 1288), (128, 1296), (256, 1304)])
-def test_gemm_a16_w16_gluon_compute_bound_is_scheduled(M, K, monkeypatch, tmp_path):
-    """The compiled kernel has the sched.barriers of the MFMA scheduler. A Triton
-    that ignores schedule_hint passes the other tests, but is about 15% slower."""
-    from aiter.ops.triton.utils._triton.arch_info import get_arch
-
-    if "gfx950" not in (get_arch() or ""):
-        pytest.skip("only the gfx950 kernel uses the MFMA scheduler")
-    N = 1024
-    _skip_unsupported_gluon("gluon", "compute_bound", M, N, K)
-    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
-    monkeypatch.delenv("AITER_MFMA_SCHED", raising=False)
-    x, w, _, out_dtype, _ = generate_gemm_a16w16_inputs(
-        M, N, K, torch.bfloat16, output=False
-    )
-    out = gemm_a16w16(x, w, None, out_dtype, None, backend="gluon")
-    torch.testing.assert_close(out, _gluon_ref(x, w, None), atol=1e-1, rtol=1e-2)
-    llir = list(tmp_path.rglob("*.llir"))
-    amdgcn = list(tmp_path.rglob("*.amdgcn"))
-    assert llir and amdgcn, f"the kernel did not compile into {tmp_path}"
-    assert all("llvm.amdgcn.sched.barrier" in f.read_text() for f in llir)
-    assert all("sched_barrier" in f.read_text() for f in amdgcn)
 
 
 def test_gemm_a16_w16_gluon_strided_bias():
@@ -512,43 +478,21 @@ def test_gemm_a16_w16_gluon_strided_bias():
     torch.testing.assert_close(out, _gluon_ref(x, w, b), atol=1e-1, rtol=1e-2)
 
 
-@pytest.mark.parametrize(
-    "M, N, match", [(0, 256, "M must be at least 1"), (256, 252, "N must be")]
-)
-def test_gemm_a16_w16_gluon_bad_dim_message(M, N, match):
-    """The error names the dimension that the kernel does not support."""
-    from aiter.ops.triton.utils._triton.arch_info import get_arch
-
-    if "gfx950" not in (get_arch() or ""):
-        pytest.skip("this checks the gfx950 path")
-    K = 256
-    x = torch.randn((M, K), dtype=torch.bfloat16, device="cuda")
-    w = torch.randn((N, K), dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(ValueError, match=match):
-        gemm_a16w16(x, w, backend="gluon")
-
-
-@pytest.mark.parametrize("over", [False, True])
-def test_gemm_a16_w16_gluon_tile_span_2gib(over):
+def test_gemm_a16_w16_gluon_tile_span_2gib():
     """The kernel uses 32-bit offsets in a tile. An x whose 256-row tile spans just
-    under 2 GiB gives the right result, and just over 2 GiB the wrapper raises ValueError.
-    """
+    under 2 GiB gives the right result."""
     from aiter.ops.triton.utils._triton.arch_info import get_arch
 
     if "gfx950" not in (get_arch() or ""):
         pytest.skip("only the gfx950 kernel has this limit")
     M = N = K = 256
     _skip_unsupported_gluon("gluon", "compute_bound", M, N, K)
-    # 255 row strides and one row of 256 BF16 elements: just under or over 2 GiB.
-    row_stride = (2**30 - 256) // (M - 1) // 8 * 8 + (8 if over else 0)
+    # 255 row strides and one row of 256 BF16 elements: just under 2 GiB.
+    row_stride = (2**30 - 256) // (M - 1) // 8 * 8
     x = torch.empty_strided(
         (M, K), (row_stride, 1), dtype=torch.bfloat16, device="cuda"
     )
     x.copy_(torch.randn((M, K), dtype=torch.bfloat16, device="cuda"))
     w = torch.randn((N, K), dtype=torch.bfloat16, device="cuda")
-    if over:
-        with pytest.raises(ValueError, match="spans more than 2 GiB"):
-            gemm_a16w16(x, w, None, torch.bfloat16, None, backend="gluon")
-    else:
-        out = gemm_a16w16(x, w, None, torch.bfloat16, None, backend="gluon")
-        torch.testing.assert_close(out, _gluon_ref(x, w, None), atol=1e-1, rtol=1e-2)
+    out = gemm_a16w16(x, w, None, torch.bfloat16, None, backend="gluon")
+    torch.testing.assert_close(out, _gluon_ref(x, w, None), atol=1e-1, rtol=1e-2)

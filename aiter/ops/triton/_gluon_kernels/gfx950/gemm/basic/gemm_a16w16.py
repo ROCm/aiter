@@ -51,6 +51,7 @@ def _gemm_a16w16_compute_bound_kernel(
     stride_bn,
     stride_cm,
     stride_cn,
+    stride_bias,
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
@@ -403,19 +404,21 @@ def _gemm_a16w16_compute_bound_kernel(
         # The kernel adds bias[N] in fp32 before the downcast. It loads the bias
         # here, so that the load latency overlaps the last MFMAs.
         offs_bias = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, mfmaLayout))
+        bias_l_ptrs = (
+            bias_ptr
+            + (pid_n * BLOCK_N).to(gl.int64) * stride_bias
+            + offs_bias * stride_bias
+        )
+        bias_r_ptrs = bias_l_ptrs + BLOCK_N // 2 * stride_bias
         if EVEN_N:
-            bias_l = gl.load(bias_ptr + pid_n * BLOCK_N + offs_bias).to(gl.float32)
-            bias_r = gl.load(bias_ptr + pid_n * BLOCK_N + BLOCK_N // 2 + offs_bias).to(
+            bias_l = gl.load(bias_l_ptrs).to(gl.float32)
+            bias_r = gl.load(bias_r_ptrs).to(gl.float32)
+        else:
+            bias_l = gl.load(bias_l_ptrs, mask=offs_bias < n_left, other=0).to(
                 gl.float32
             )
-        else:
-            bias_l = gl.load(
-                bias_ptr + pid_n * BLOCK_N + offs_bias, mask=offs_bias < n_left, other=0
-            ).to(gl.float32)
             bias_r = gl.load(
-                bias_ptr + pid_n * BLOCK_N + BLOCK_N // 2 + offs_bias,
-                mask=offs_bias + BLOCK_N // 2 < n_left,
-                other=0,
+                bias_r_ptrs, mask=offs_bias + BLOCK_N // 2 < n_left, other=0
             ).to(gl.float32)
 
     # Iteration iterMax - 2: the 4-region pattern of the main loop, without loads.

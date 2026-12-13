@@ -276,8 +276,6 @@ def _gemm_a16w16_gluon_gfx950(
     )
 
     b = w.T  # the kernel loads B as (K, N) with K contiguous
-    if bias is not None:
-        bias = bias.contiguous()  # the kernel reads bias with a stride of 1
     grid_mn = triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N)
     # AITER_MFMA_SCHED=0 turns off the MFMA scheduler, for A/B runs.
     schedule_hint = (
@@ -297,6 +295,7 @@ def _gemm_a16w16_gluon_gfx950(
         b.stride(1),
         y.stride(0),
         y.stride(1),
+        bias.stride(0) if bias is not None else 0,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         BLOCK_K=BLOCK_K,
