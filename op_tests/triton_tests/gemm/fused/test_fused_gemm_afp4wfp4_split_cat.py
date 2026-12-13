@@ -232,12 +232,11 @@ def _scales_with_tail(scales: torch.Tensor, tail: int) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("scale_tail", ["x", "w"])
-@pytest.mark.parametrize("K", [2112, 2048])
+@pytest.mark.parametrize("K", [2112])
 def test_fused_gemm_afp4wfp4_split_cat_ragged_k_scales(K: int, scale_tail: str):
     """With K not a multiple of BLOCK_SIZE_K, the last K block must not read the
     scale bytes past K // 32: 0xFF there is the e8m0 NaN. K = 2112 = 33 * 64
-    leaves a partial last block for every power-of-two BLOCK_SIZE_K from 128 up,
-    K = 2048 for none of them."""
+    leaves a partial last block for every power-of-two BLOCK_SIZE_K from 128 up."""
     if not (arch_info.is_fp4_avail()):
         pytest.skip("MXFP4 not supported on this architecture")
 

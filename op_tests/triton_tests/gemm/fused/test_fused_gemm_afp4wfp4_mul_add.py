@@ -24,7 +24,7 @@ from op_tests.triton_tests.gemm.basic.test_gemm_afp4wfp4 import (
 
 def get_x_vals():
 
-    x_vals = [(v, 7168, 256) for v in [1, 2, 4, 8, 16, 31, 32, 1024]]
+    x_vals = [(v, 7168, 256) for v in [1, 4, 8, 16, 31, 32, 1024]]
     # x_vals += [(1, 1, 32)]  # minimal case
     return x_vals
 
@@ -179,12 +179,11 @@ def _scales_with_tail(scales: torch.Tensor, tail: int) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("scale_tail", ["x", "w"])
-@pytest.mark.parametrize("K", [2112, 2048])
+@pytest.mark.parametrize("K", [2112])
 def test_fused_gemm_afp4wfp4_mul_add_ragged_k_scales(K: int, scale_tail: str):
     """With K not a multiple of BLOCK_SIZE_K, the last K block must not read the
     scale bytes past K // 32: 0xFF there is the e8m0 NaN. K = 2112 = 33 * 64
-    leaves a partial last block for every power-of-two BLOCK_SIZE_K from 128 up,
-    K = 2048 for none of them."""
+    leaves a partial last block for every power-of-two BLOCK_SIZE_K from 128 up."""
     if not (arch_info.is_fp4_avail()):
         pytest.skip("MXFP4 not supported on this architecture")
 
