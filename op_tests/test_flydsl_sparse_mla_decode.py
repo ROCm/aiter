@@ -143,6 +143,74 @@ def _accuracy(heads, gen):
         _equal(via_dense, via_padded_csr)
 
 
+def _head_groups_accuracy(heads, gen):
+    width = 256 if heads == 96 else 2048
+    q, kv = _q(1, heads, gen), _cache(257, gen)
+    slots = torch.randint(
+        0, len(kv), (1, width), dtype=torch.int32, device=q.device, generator=gen
+    )
+    slots[:, 64:128] = -1
+    iptr = torch.tensor([0, width], dtype=slots.dtype, device=q.device)
+    ref = run_torch(q, kv, slots)
+    for splits, lse in itertools.product((1, 32, None), (False, True)):
+        opts = {"num_splits": splits, "return_lse": lse}
+        csr = decode(q, kv, iptr, slots.flatten(), **opts)
+        dense = decode(q, kv, indices=slots, **opts)
+        dense_len = decode(q, kv, indices=slots, topk_length=iptr[1:], **opts)
+        _check(csr, ref, f"B=1, H={heads}, S={splits}", lse)
+        _equal(csr, dense)
+        _equal(csr, dense_len)
+
+
+def _head_groups_empty(gen):
+    q, kv = _q(1, 128, gen), _cache(1, gen)
+    iptr = torch.zeros(2, dtype=torch.int32, device=q.device)
+    slots = torch.zeros((1, 256), dtype=torch.int32, device=q.device)
+    for splits in (1, 4):
+        opts = {"num_splits": splits, "return_lse": True}
+        out, lse = decode(q, kv, iptr, slots.flatten()[:0], **opts)
+        assert torch.equal(out, torch.zeros_like(out))
+        assert torch.isneginf(lse).all()
+        _equal((out, lse), decode(q, kv, indices=slots, topk_length=iptr[:1], **opts))
+
+
+def _head_groups_strided_graph(gen):
+    q = torch.empty((1, 128, 580), dtype=torch.bfloat16, device="cuda")[..., 2:578]
+    q.copy_(_q(1, 128, gen))
+    kv = _cache(257, gen)
+    slots = torch.randint(
+        0, len(kv), (1, 256), dtype=torch.int64, device=q.device, generator=gen
+    )
+    iptr = torch.tensor([0, slots.numel()], dtype=slots.dtype, device=q.device)
+    storage = torch.full((2, 1, 128, 516), float("nan"), dtype=q.dtype, device=q.device)
+    csr_out, dense_out = storage[..., 2:514].unbind(0)
+    opts = {"num_splits": 4, "return_lse": True}
+    warmup(
+        heads=(128,),
+        index_modes=("csr", "dense"),
+        has_invalid=(True,),
+        num_splits=(4,),
+        return_lse=(True,),
+        index_dtypes=((torch.int64, torch.int64),),
+    )
+    graph = torch.cuda.CUDAGraph()
+    with (
+        patch(
+            "flydsl.compiler.compile", side_effect=AssertionError("JIT during capture")
+        ),
+        torch.cuda.graph(graph),
+    ):
+        csr = decode(q, kv, iptr, slots.flatten(), out=csr_out, **opts)
+        dense = decode(q, kv, indices=slots, out=dense_out, **opts)
+    for _ in range(2):
+        q.copy_(_q(1, 128, gen))
+        slots[0, 4] = (slots[0, 4] + 1) % len(kv)
+        graph.replay()
+        _check(csr, run_torch(q, kv, slots), "B=1, H=128, strided graph replay")
+        _equal(csr, dense)
+    assert storage[..., :2].isnan().all() and storage[..., 514:].isnan().all()
+
+
 def _high_scale_splitk():
     q = torch.zeros((1, 12, 576), dtype=torch.bfloat16, device="cuda")
     q[..., 512] = 1
@@ -504,6 +572,30 @@ def test_accuracy(heads):
     _accuracy(heads, _gen())
 
 
+@pytest.mark.parametrize("topk,expected", ((2048, 32), (256, 4)))
+def test_head_groups_auto_num_splits(topk, expected):
+    assert (
+        sparse_mla_decode.auto_num_splits(1, topk, 192, waves_per_cta=4, ctas_per_cu=3)
+        == expected
+    )
+
+
+@pytest.mark.parametrize("heads", (64, 96, 128))
+def test_head_groups_accuracy(heads):
+    _require_gfx()
+    _head_groups_accuracy(heads, _gen())
+
+
+def test_head_groups_empty():
+    _require_gfx()
+    _head_groups_empty(_gen())
+
+
+def test_head_groups_strided_graph():
+    _require_gfx()
+    _head_groups_strided_graph(_gen())
+
+
 def test_high_scale_splitk():
     _require_gfx()
     _high_scale_splitk()
@@ -547,6 +639,11 @@ def main():
     gen = torch.Generator(device="cuda").manual_seed(42)
     for heads in args.heads:
         _accuracy(heads, gen)
+        if heads in (64, 96, 128):
+            _head_groups_accuracy(heads, gen)
+    if 128 in args.heads:
+        _head_groups_empty(gen)
+        _head_groups_strided_graph(gen)
     _high_scale_splitk()
     _reducer_splits_and_holes(gen)
     _empty(gen)

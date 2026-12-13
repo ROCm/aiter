@@ -406,6 +406,7 @@ def build_sparse_mla_decode_fp8ds_module(
         OUT: fx.Pointer,
         LSE: fx.Pointer,
         splits: fx.Int32,
+        head_groups: fx.Int32,
         stride_q: fx.Int64,
         stride_qh: fx.Int64,
         stride_o: fx.Int64,
@@ -464,9 +465,15 @@ def build_sparse_mla_decode_fp8ds_module(
         else:
             head = w * 16 + h
             q_base = lds + q_off + w * (2 * _Q_HALF)
+        hg = fx.Int64(fx.block_idx.z)
+        head_global = hg * H + fx.Int64(head)
+        total_heads = fx.Int64(head_groups) * H
         h_ok = head < H
         h_safe = h_ok.select(head, fx.Int32(0))
-        q_head = buf_base_i64(Q) + (qi * stride_q + fx.Int64(h_safe) * stride_qh) * 2
+        q_head = (
+            buf_base_i64(Q)
+            + (qi * stride_q + (hg * H + fx.Int64(h_safe)) * stride_qh) * 2
+        )
         qaddr = q_base + h * _ROW + g * 16
         qscale_addr = q_base + h * _ROW + 512
         if const_expr(key_split):
@@ -710,15 +717,15 @@ def build_sparse_mla_decode_fp8ds_module(
         dv = fx.Int64(g * 8 + (w * 128 if key_split else 0))
         out_base = buf_base_i64(OUT)
         if const_expr(split_k):
-            lse_idx = (qi * fx.Int64(splits) + sp) * H + fx.Int64(head)
+            lse_idx = (qi * fx.Int64(splits) + sp) * total_heads + head_global
             if h_ok & live:
                 ob = out_base + (lse_idx * KV_LORA_RANK + dv) * 4
                 for d in range_constexpr(8 if key_split else 32):
                     fx.generic_store(_global(ob + d * 64, T.f32, 16), out[d] * inv)
         else:
-            lse_idx = qi * H + fx.Int64(head)
+            lse_idx = qi * total_heads + head_global
             if h_ok:
-                ob = out_base + (qi * stride_o + fx.Int64(head) * stride_oh + dv) * 2
+                ob = out_base + (qi * stride_o + head_global * stride_oh + dv) * 2
                 for d in range_constexpr(8 if key_split else 32):
                     v = (out[d] * inv).to(fx.BFloat16).bitcast(fx.Int32)
                     fx.generic_store(_global(ob + d * 32, T.i32, 4), v)
@@ -752,6 +759,7 @@ def build_sparse_mla_decode_fp8ds_module(
         LSE,
         tokens: fx.Int32,
         splits: fx.Int32,
+        head_groups: fx.Int32,
         stride_q: fx.Int64,
         stride_qh: fx.Int64,
         stride_o: fx.Int64,
@@ -773,6 +781,7 @@ def build_sparse_mla_decode_fp8ds_module(
             OUT,
             LSE,
             splits,
+            head_groups,
             stride_q,
             stride_qh,
             stride_o,
@@ -785,7 +794,7 @@ def build_sparse_mla_decode_fp8ds_module(
             idx_width,
             meta_width,
         ).launch(
-            grid=(fx.Int64(tokens), fx.Int64(splits), 1),
+            grid=(fx.Int64(tokens), fx.Int64(splits), fx.Int64(head_groups)),
             block=(threads, 1, 1),
             stream=stream,
         )

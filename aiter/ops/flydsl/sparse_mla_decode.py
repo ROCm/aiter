@@ -26,6 +26,7 @@ from .kernels.sparse_mla_decode_fp8ds_gfx1250 import (
 from .kernels.tensor_shim import _run_compiled, ptr_arg
 
 _ARCHS = ("gfx1250", "gfx1250-strict")
+_HEAD_GROUPED_COUNTS = (64, 96, 128)
 _REDUCE_VARIANTS = ("fast", "fast_small", "general")
 _INDEX_DTYPES = (torch.int32, torch.int64)
 _D_QK = KV_LORA_RANK + QK_ROPE_HEAD_DIM
@@ -372,12 +373,15 @@ def flydsl_sparse_mla_decode_fp8ds(
         stride_idx = indices.stride(0)
     device = q.get_device()
     arch = _device_arch(device)
+    kernel_heads, head_groups = heads, 1
+    if tokens == 1 and heads in _HEAD_GROUPED_COUNTS:
+        kernel_heads, head_groups = 16, heads // 16
     if num_splits is None:
         split_topk = (
             topk if expected_topk is None else max(1, min(topk, int(expected_topk)))
         )
-        waves_per_cta = 4 if heads <= 16 else heads // 16
-        ctas_per_cu = 3 if heads <= 16 else (2 if heads <= 64 else 1)
+        waves_per_cta = 4 if kernel_heads <= 16 else kernel_heads // 16
+        ctas_per_cu = 3 if kernel_heads <= 16 else (2 if kernel_heads <= 64 else 1)
         num_splits = auto_num_splits(
             tokens,
             split_topk,
@@ -392,7 +396,7 @@ def flydsl_sparse_mla_decode_fp8ds(
         target,
         strict,
         device,
-        heads,
+        kernel_heads,
         mode,
         bool(has_invalid),
         split_k,
@@ -415,6 +419,7 @@ def flydsl_sparse_mla_decode_fp8ds(
             ptr_arg(pl),
             tokens,
             num_splits,
+            head_groups,
             q.stride(0),
             q.stride(1),
             out.stride(0),
@@ -431,7 +436,7 @@ def flydsl_sparse_mla_decode_fp8ds(
         if split_k:
             if num_splits > 32:
                 variant = "general"
-            elif 4 * tokens * heads < _device_cu_num(device):
+            elif tokens * heads < _device_cu_num(device):
                 variant = "fast_small"
             else:
                 variant = "fast"
@@ -475,18 +480,21 @@ def flydsl_sparse_mla_decode_fp8ds_warmup(
     )
     if any(mode not in ("csr", "dense", "dense_len") for mode in index_modes):
         raise ValueError(f"unsupported sparse MLA decode index modes: {index_modes}")
+    if 16 not in heads and any(h in _HEAD_GROUPED_COUNTS for h in heads):
+        heads = (*heads, 16)
+    # Two tokens keep head_groups=1 so each requested producer is compiled.
     kv = torch.zeros((1, RECORD_BYTES), dtype=torch.uint8, device=dev)
     for h, mode, invalid, splits, lse, (idx_type, meta_type) in itertools.product(
         heads, index_modes, has_invalid, num_splits, return_lse, index_dtypes
     ):
-        q = torch.zeros((1, h, _D_QK), dtype=torch.bfloat16, device=dev)
-        slot = torch.zeros((1, 1), dtype=idx_type, device=dev)
+        q = torch.zeros((2, h, _D_QK), dtype=torch.bfloat16, device=dev)
+        slot = torch.zeros((2, 1), dtype=idx_type, device=dev)
         if mode == "csr":
-            iptr = torch.tensor([0, 1], dtype=meta_type, device=dev)
+            iptr = torch.arange(3, dtype=meta_type, device=dev)
             kwargs = {"kv_indptr": iptr, "kv_indices": slot.view(-1)}
         else:
             lengths = (
-                torch.ones(1, dtype=meta_type, device=dev)
+                torch.ones(2, dtype=meta_type, device=dev)
                 if mode == "dense_len"
                 else None
             )
