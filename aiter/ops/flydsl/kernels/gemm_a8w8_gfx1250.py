@@ -15,6 +15,7 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+    INST_PREFETCH,
     flush_lds_store,
     get_flush_lds_size,
     make_lds_copy_ops,
@@ -319,6 +320,7 @@ def launch_gemm_a8w8(
         + ("_aspre" if a_scale_preshuffled else "")
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_ktail" if k_tail else "")
+        + ("_ipf" if INST_PREFETCH else "")
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
@@ -1087,7 +1089,8 @@ def launch_gemm_a8w8(
         for i in range_constexpr(num_buffers - 1):
             issue(i, i)
         # Code another kernel evicted is refetched while the first loads land.
-        prefetch_kernel_code(num_waves, max_bytes=_PREFETCH_BYTES)
+        if const_expr(INST_PREFETCH):
+            prefetch_kernel_code(num_waves, max_bytes=_PREFETCH_BYTES)
         n_steady = K_TILES - (num_buffers - 1)
         for kt in range(n_steady):
             s = kt % num_buffers

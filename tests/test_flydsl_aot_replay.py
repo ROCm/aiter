@@ -355,6 +355,43 @@ def test_k512_sweep_row_replays_bf16_and_fp16(tmp_path, monkeypatch, m, n, geome
     assert len(keys) == 3  # BF16 sweep, generic BF16 layout fallback and FP16.
 
 
+@pytest.mark.parametrize("inst_prefetch", [True, False])
+def test_generic_a8w8_prefetches_its_code_only_with_inst_prefetch(
+    tmp_path, monkeypatch, inst_prefetch
+):
+    """AITER_FLYDSL_INST_PREFETCH=0 switches off the generic a8w8 kernel's code
+    prefetch, as it does the other gfx1250 kernels'."""
+    from aiter.aot.flydsl import gemm
+    from aiter.ops import gemm_op_a8w8
+    from aiter.ops.flydsl.kernels import gemm_a8w8_gfx1250
+
+    name = "flydsl_bpreshuffle_wmma_t16x64x1024_mw1_nw4_nb3_sk1_cm1_cn1"
+    path = tmp_path / "a8w8_bpreshuffle_tuned_gemm.csv"
+    path.write_text(
+        "gfx,cu_num,M,N,K,q_dtype_w,libtype,kernelName\n"
+        f"gfx1250,256,16,2112,7168,torch.float8_e4m3fn,flydsl,{name}\n"
+    )
+    row = {"libtype": "flydsl", "splitK": 0, "kernelName": name}
+    # The AOT worker sets the target FP8 dtype before importing aiter.
+    monkeypatch.setattr(gemm_op_a8w8.dtypes, "fp8", torch.float8_e4m3fn)
+    monkeypatch.setattr(gemm_op_a8w8, "_bpreshuffle_config", lambda *_: row)
+    # Read at trace time, so the replay below traces the kernel under each setting.
+    monkeypatch.setattr(gemm_a8w8_gfx1250, "INST_PREFETCH", inst_prefetch)
+    prefetches = []
+    prefetch = gemm_a8w8_gfx1250.prefetch_kernel_code
+    monkeypatch.setattr(
+        gemm_a8w8_gfx1250,
+        "prefetch_kernel_code",
+        lambda *args, **kwargs: (prefetches.append(args), prefetch(*args, **kwargs))[1],
+    )
+    jobs = gemm.parse_csv(str(path))
+    with dry_run("gfx1250", 256, python_ops=True), replay.identified_kernels() as keys:
+        for job in jobs:
+            gemm.replay(job)
+    assert keys  # The generic kernel was launched, so it was traced under this setting.
+    assert bool(prefetches) == inst_prefetch
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("with_out", [False, True])
 def test_mm_fallback_with_fp32_output_under_dry_run(dtype, with_out):
