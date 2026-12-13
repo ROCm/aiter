@@ -385,6 +385,7 @@ class TestConfigShapeCollision(unittest.TestCase):
         self.assertIn("9.5", model)
 
     def test_a4w4_tuner_reset_reads_candidate_after_frozen_baseline(self):
+        from aiter import utility as aiter_utility
         from aiter.ops import gemm_op_a4w4 as op
         from aiter.utility import mxfp4_tuning
 
@@ -411,6 +412,9 @@ class TestConfigShapeCollision(unittest.TestCase):
                 delattr(op.get_GEMM_config, attr)
         with (
             mock.patch.dict(sys.modules, {"aiter.utility.mxfp4_tuning": resolver}),
+            # AITER_CONFIG_GEMM_A4W4_FILE reaches the resolver as an attribute of
+            # aiter.utility, which the sys.modules entry above does not redirect.
+            mock.patch.object(aiter_utility, "mxfp4_tuning", resolver),
             mock.patch.dict(os.environ, {"AITER_CONFIG_GEMM_A4W4": str(baseline)}),
             mock.patch.object(op, "get_gfx", return_value="gfx950"),
             mock.patch.object(op, "get_cu_num", return_value=256),
