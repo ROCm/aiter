@@ -148,6 +148,7 @@ DEFAULT_SMALL_M_MTPRS = (256, 512)
 # 158 vs 173, 576 171 vs 177, 640 190 vs 181, 704 222 vs 193, 768 211 vs 206, 912 237 vs 225, 1008 237 vs 211. At
 # larger capacities its small-input runtime keeps every call up to 1024 rows (MTPR 16384: 768 rows 211 vs 219, 896
 # 212 vs 248); the large-input kernel takes the larger ones (2048 rows 327 us, staged 525; 4096 480, staged 924).
+# A8W4 takes the same thresholds (not measured on its own).
 SMALL_M_ROUTE_MAX_TOKENS: dict = {
     (V41_FLASH_EP8_LAYOUT, 1024): 408,
     (V41_FLASH_EP8_DRAFT_LAYOUT, 1024): 576,
