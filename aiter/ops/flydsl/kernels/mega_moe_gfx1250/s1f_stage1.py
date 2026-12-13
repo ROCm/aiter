@@ -148,8 +148,9 @@ _VOLATILE = 1 << 31
 #: storers), control words, piece counters and piece info.
 MB_NREC = 32
 MB_NPC = 64
-#: REC entry: header, row0, tile, -, 8 x u16 tokens (the gather's index
-#: group), then 8 x (meta, w) rowmap pairs. SM entry (per ring slot): header,
+#: REC entry: header, row0, tile, -, first index group, then 8 x (meta, w)
+#: rowmap pairs. For 32-bit indices the second group uses reserved bytes 96..111.
+#: SM entry (per ring slot): header,
 #: destination address, row0, the 8 pairs, then the storecnt word.
 MB_REC_B = 128
 MB_SM_B = 128
@@ -576,6 +577,12 @@ def s1f_produce(pc):
         pc.send_cap,
     )
     tid, topk, wave, win_base = pc.tid, pc.topk, pc.wave, pc.win_base
+    INDEX32 = pc.INDEX32
+    R_SHIFT = int(pc.R).bit_length() - 1
+    APRE_WIDE = (
+        int(APRE_SCALE_OFF) > 0x7FFFFFFF
+        or int(compact_cap) * int(scale_bytes) > 0x7FFFFFFF
+    )
     win_stride, wts_cap = pc.win_stride, pc.wts_cap
     slot_bytes = R * row_stride
     mb = s1f_producer_lds(run_rows=R, row_stride=row_stride)
@@ -855,14 +862,18 @@ def s1f_produce(pc):
                         fx.Int32(0),
                     ],
                 )
-                _vst4(
-                    rec + fx.Int32(16),
-                    [
-                        (toks[2 * i] & fx.Int32(0xFFFF))
-                        | (toks[2 * i + 1] << fx.Int32(16))
-                        for i in range_constexpr(R // 2)
-                    ],
-                )
+                if const_expr(INDEX32):
+                    _vst4(rec + fx.Int32(16), toks[:4])
+                    _vst4(rec + fx.Int32(96), toks[4:])
+                else:
+                    _vst4(
+                        rec + fx.Int32(16),
+                        [
+                            (toks[2 * i] & fx.Int32(0xFFFF))
+                            | (toks[2 * i + 1] << fx.Int32(16))
+                            for i in range_constexpr(R // 2)
+                        ],
+                    )
             if lane == fx.Int32(0):
                 _vst(ring + fx.Int32(MB_RSEQ), kb + m_ops)
             # ---- rowmap payload (meta, w): the loader moves it into
@@ -950,6 +961,15 @@ def s1f_produce(pc):
                         for i in range_constexpr(4)
                     ],
                 )
+                # CDNA5 ISA 10.11.3.2 / Tables 62, 66, 67: eight 32-bit
+                # gather indices occupy Group2 and Group3, with Group0 bit30 set.
+                if const_expr(INDEX32):
+                    e3 = _vld4(rec + fx.Int32(96))
+                    g3 = fx.Vector.from_elements(
+                        [arith.unwrap(_uniform(fx.Int32(e3[i]))) for i in range_constexpr(4)]
+                    )
+                else:
+                    g3 = z4
                 n = hdr & fx.Int32(15)
                 dest = (hdr >> fx.Int32(4)) & fx.Int32(15)
                 if (
@@ -963,7 +983,7 @@ def s1f_produce(pc):
                 sl = slot_lds(k)
                 g0 = fx.Vector.from_elements(
                     [
-                        TDM._i32(0x80000001),
+                        TDM._i32(0xC0000001 if INDEX32 else 0x80000001),
                         arith.unwrap(_uniform(sl)),
                         arith.unwrap(wire_lo),
                         arith.unwrap(wire_hi),
@@ -981,7 +1001,7 @@ def s1f_produce(pc):
                         TDM._i32(0),
                     ],
                 )
-                rocdl.tensor_load_to_lds(g0, g1, g2, z4, z8, cache_policy=gather_policy)
+                rocdl.tensor_load_to_lds(g0, g1, g2, g3, z8, cache_policy=gather_policy)
                 s_nop(0)
                 dva = win_base + fx.Int64(dest) * win_stride + fx.Int64(off_out_tok)
                 if const_expr(not APRE):
@@ -1150,22 +1170,41 @@ def s1f_produce(pc):
                         ) | (
                             fx.Int64(_uniform(fx.Int32(smv[1]))) & fx.Int64(0xFFFFFFFF)
                         )
-                        # Separate resources so each num_records stays
-                        # <= 0x7FFFFFFF (the masked-lane sentinel).
-                        pay_rs = create_buffer_resource_from_addr(
-                            reg_va.ir_value(),
-                            num_records_bytes=APRE_SCALE_OFF,
-                        )
-                        sc_va = reg_va + fx.Int64(APRE_SCALE_OFF)
-                        sc_rs = create_buffer_resource_from_addr(
-                            sc_va.ir_value(),
-                            num_records_bytes=compact_cap * scale_bytes,
-                        )
+                        # Keep masked offsets outside num_records. Wide arenas
+                        # use a 64-bit base per run and small relative offsets;
+                        # an eight-row run covers at most two M16 slabs.
+                        if const_expr(APRE_WIDE):
+                            pay_row_base = row0_s & fx.Int32(-16)
+                            pay_va = reg_va + fx.Int64(pay_row_base) * fx.Int64(
+                                payload_bytes
+                            )
+                            pay_rs = create_buffer_resource_from_addr(
+                                pay_va.ir_value(), num_records_bytes=32 * payload_bytes
+                            )
+                            sc_va = (
+                                reg_va
+                                + fx.Int64(APRE_SCALE_OFF)
+                                + fx.Int64(row0_s) * fx.Int64(scale_bytes)
+                            )
+                            sc_rs = create_buffer_resource_from_addr(
+                                sc_va.ir_value(), num_records_bytes=R * scale_bytes
+                            )
+                        else:
+                            pay_row_base = fx.Int32(0)
+                            pay_rs = create_buffer_resource_from_addr(
+                                reg_va.ir_value(),
+                                num_records_bytes=APRE_SCALE_OFF,
+                            )
+                            sc_va = reg_va + fx.Int64(APRE_SCALE_OFF)
+                            sc_rs = create_buffer_resource_from_addr(
+                                sc_va.ir_value(),
+                                num_records_bytes=compact_cap * scale_bytes,
+                            )
                         p_r = lane & fx.Int32(R - 1)
-                        p_c = lane >> fx.Int32(R.bit_length() - 1)
+                        p_c = lane >> fx.Int32(R_SHIFT)
                         p_row = row0_s + p_r
                         p_ok = p_r < n
-                        p_off = (p_row >> fx.Int32(4)) * fx.Int32(
+                        p_off = ((p_row - pay_row_base) >> fx.Int32(4)) * fx.Int32(
                             16 * payload_bytes
                         ) + (p_row & fx.Int32(15)) * fx.Int32(16)
                         p_lds = sl_s + p_r * fx.Int32(row_stride)
@@ -1185,6 +1224,10 @@ def s1f_produce(pc):
                             s_k = e - s_r * fx.Int32(SC_CHUNKS)
                             s_ok = s_r < n
                             s_r = s_ok.select(s_r, fx.Int32(0))
+                            if const_expr(APRE_WIDE):
+                                sc_row = s_r
+                            else:
+                                sc_row = row0_s + s_r
                             buffer_store(
                                 _lds_load_v4(
                                     sl_s
@@ -1193,7 +1236,7 @@ def s1f_produce(pc):
                                     + s_k * fx.Int32(16)
                                 ),
                                 sc_rs,
-                                (row0_s + s_r) * fx.Int32(scale_bytes)
+                                sc_row * fx.Int32(scale_bytes)
                                 + s_k * fx.Int32(16),
                                 mask=s_ok,
                                 cache_modifier=SCOPE_SYS,
@@ -1318,8 +1361,8 @@ def make_s1f_stage1(
     then ``stream``. Unused shared pointers may alias ``arg_a2``.
 
     ``inp_tok`` holds whole ``row_stride`` wire rows (payload | e8m0 | pad,
-    written by the sender quant), so one 16-bit-index TDM gather fetches an
-    op's rows.
+    written by the sender quant), so one TDM gather fetches an op's rows.
+    It uses 32-bit indices when max_tok_per_rank exceeds 65535.
 
     PRODUCER. The ``producers`` lowest role slots produce until the plan's run
     table is exhausted, then join the GEMM1 work. Four waves, LDS mailboxes
@@ -1446,8 +1489,6 @@ def make_s1f_stage1(
     # (pieces one block starts), so a counter slot is always free again by
     # the time W1 reuses it: W1's reuse wait never depends on itself.
     assert MB_NPC > MB_NREC + S + RBK, (MB_NPC, MB_NREC, S, RBK)
-    if int(max_tok_per_rank) > 0xFFFF:
-        raise ValueError("the producer gathers with 16-bit token indices")
     if R != 8 or npes > 16:
         raise ValueError("the producer is laid out for 8-row runs")
     if FM % R or FM & (FM - 1) or int(tile_m) % FM or not 1 <= SUB <= 4:
@@ -1478,12 +1519,10 @@ def make_s1f_stage1(
             raise ValueError(
                 f"an op's stores overflow the storecnt wait field ({OP_STORES} + 3 > 63)"
             )
-        # buffer_store drops a masked lane by rewriting its offset to
-        # 0x7FFFFFFF, which is only out of range when num_records stays at or
-        # below that sentinel. One resource for the whole region crosses it
-        # on the wide buckets, and every masked lane then stores for real.
-        if APRE_SCALE_OFF > 0x7FFFFFFF or compact_cap * scale_bytes > 0x7FFFFFFF:
-            raise ValueError("packed A offsets exceed the masked buffer_store sentinel")
+        # Wide regions rebase each run's resources; their masked offsets must
+        # still lie outside the two-slab payload / eight-row scale windows.
+        if max(32 * payload_bytes, R * scale_bytes) > 0x7FFFFFFF:
+            raise ValueError("packed A run exceeds the masked buffer_store sentinel")
     # storecnt waits a retiring storer can need: its flag stores, plus whole
     # younger ops (a storer holds at most two in flight).
     WAIT_STEPS = sorted(
@@ -1741,6 +1780,7 @@ def make_s1f_stage1(
             if slot_id < fx.Int32(P):
                 s1f_produce(
                     _PCtx(
+                        INDEX32=int(max_tok_per_rank) > 0xFFFF,
                         APRE=APRE,
                         APRE_SCALE_OFF=APRE_SCALE_OFF,
                         FSH=FSH,

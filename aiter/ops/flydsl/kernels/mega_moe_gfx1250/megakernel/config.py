@@ -12,9 +12,8 @@ import os
 from ..config import _WAVE_SIZE as WAVE
 from .protocol import (
     COMPACT_SCRATCH_MAX,
+    FLAG_STRIDE,
     SEG_BITS,
-    TALLY_MAX,
-    TALLY_MAXR,
     compact_scratch_bytes,
     ctl_arena_bytes,
     segs_pad,
@@ -22,8 +21,7 @@ from .protocol import (
 )
 
 #: AITER_MEGAKERNEL=1 runs steps whose receive bound is at most SLOTS_RECV
-#: tokens on slots and larger steps below COMPACT_MAX_TOKENS per rank on
-#: compact; larger steps run the staged path. A step's size is its receive
+#: tokens on slots and larger admitted steps on compact. A step's size is its receive
 #: bound per rank (``recv_token_bound``, else ``world * max_tokens_per_rank``),
 #: the same on every rank, so every rank picks the same path. The caps are
 #: receive bounds, not tokens per rank: slots' cost follows the rows a rank
@@ -52,7 +50,6 @@ SLOTS_RECV_PLACED = {
     (3584, 3072): 3072,  # Kimi-K3
     None: 1024,
 }
-COMPACT_MAX_TOKENS = 8192
 
 #: slots' GEMM tiles: the a4w4 CSV's decode row for this shape family. The
 #: staged optimum (t16x512x128 b2 GEMM1) is slower here: its m-tiles finish
@@ -197,15 +194,14 @@ def compact_reason(config) -> str | None:
     if not read_megakernel():
         return "AITER_MEGAKERNEL is off"
     geo = config.geometry
-    if geo.max_tokens_per_rank > 0xFFFF:
-        return "X1 holds a source's rows of an expert in 16 bits"
-    if geo.max_tokens_per_rank * config.topk > TALLY_MAX * TALLY_MAXR:
-        return "more routes per rank than the tally CTAs count"
     npes, epr = config.world_size, config.experts_per_rank
     segs = segs_pad(npes=npes, experts_per_rank=epr)
     if segs > (1 << SEG_BITS):
         return "too many (rank, expert) segments for a route slot"
-    if npes * segs * 4 > src_off(epr):
+    x1_bytes = npes * segs * 4
+    if geo.max_tokens_per_rank > 0xFFFF:
+        x1_bytes += npes * FLAG_STRIDE
+    if x1_bytes > src_off(epr):
         return "the X1 rows do not fit the control region"
     if compact_scratch_bytes(npes=npes, experts_per_rank=epr) > COMPACT_SCRATCH_MAX:
         return "compact's dispatch LDS does not fit the GEMM arena"
@@ -376,12 +372,11 @@ COMPACT_LARGE_ONLY = frozenset({(6144, 3072)})  # MiniMax-M3.1
 
 def compact_variants(config) -> list:
     """(recv_lo, recv_hi, tile, CTAs per CU) of each compact kernel: the rows
-    of COMPACT_TILES cut to the receive bounds compact serves, from past
-    slots' (or 0) to below COMPACT_MAX_TOKENS per rank, at most the
-    instance's. A step runs the kernel whose (recv_lo, recv_hi] holds its
+    of COMPACT_TILES cut to the instance's receive capacity, from past
+    slots' (or 0). A step runs the kernel whose (recv_lo, recv_hi] holds its
     bound."""
     lo = slots_recv_cap(config) if slots_reason(config) is None else 0
-    top = min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS - 1)
+    top = config.max_recv
     out = []
     for upto, tile, ctas in _compact_tiles(config):
         if lo >= top:
@@ -581,8 +576,8 @@ def stream_reason(config, tile, ctas_per_cu) -> str | None:
     if tm % fm or fm % STREAM_RUN_ROWS or (tm // fm) * npes > WAVE or npes > 16:
         return f"tile_m={tm} / {npes} ranks: flag tiles do not fit one poll"
     row = wire_row(config)
-    if row > 0xFFFF or config.geometry.max_tokens_per_rank > 0xFFFF:
-        return "the producer gathers 16-bit rows of a 16-bit width"
+    if row > 0xFFFF:
+        return "the producer gathers rows of a 16-bit width"
     lds = s1f_producer_lds(run_rows=STREAM_RUN_ROWS, row_stride=row)["end"]
     lds += stream_table_lds(config)
     if int(ctas_per_cu) * ((lds + 4096 + 2047) // 2048 * 2048) > 327680:

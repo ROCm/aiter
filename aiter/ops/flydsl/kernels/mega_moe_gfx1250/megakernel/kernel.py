@@ -47,6 +47,7 @@ from ..s1f_stage1 import (
 from . import dispatch_compact, dispatch_slots, protocol, shared
 from .protocol import (
     FLAG_SPAN,
+    FLAG_STRIDE,
     N_TICKET,
     NOTRAP_TIMEOUT_S,
     NOW_HZ,
@@ -177,8 +178,6 @@ def make_megakernel(
         raise ValueError("wire row must hold the payload and its e8m0 row")
     if CAP % TM:
         raise ValueError(f"cap={CAP} must be a multiple of tile_m={TM}")
-    if COMPACT and int(max_tok_per_rank) > 0xFFFF:
-        raise ValueError("X1 holds a source's rows of an expert in 16 bits")
     if G % WAVE or G % N_TICKET:
         raise ValueError(f"workers={G} must be a multiple of {WAVE} and {N_TICKET}")
     if npes > WAVE or E != npes * EPR:
@@ -213,14 +212,15 @@ def make_megakernel(
     REP_W = EPR_CH if COMPACT else max(1, EPR_CH // 2)
     SEGS_PAD = segs_pad(npes=npes, experts_per_rank=EPR)
     SEG_CNT_W = SREP_W = MAXR = T_MAX = None
+    WIDE_COUNTS = int(max_tok_per_rank) > 0xFFFF
+    X1_READY = npes * SEGS_PAD
     if COMPACT:
         SEG_CNT_W, SREP_W = _lay["seg_cnt"], _lay["srep"]
-        if npes * SEGS_PAD * 4 > src_off(EPR) or SEGS_PAD > (1 << SEG_BITS):
+        x1_bytes = npes * SEGS_PAD * 4 + (npes * FLAG_STRIDE if WIDE_COUNTS else 0)
+        if x1_bytes > src_off(EPR) or SEGS_PAD > (1 << SEG_BITS):
             raise ValueError("the X1 rows do not fit the control region")
         MAXR = int(max_tok_per_rank) * K
         T_MAX = min(TALLY_MAX, G - 1)
-        if MAXR > T_MAX * TALLY_MAXR:
-            raise ValueError("more routes per rank than the tally CTAs count")
     STREAM = bool(stream) and COMPACT
     st_kw = {}
     if STREAM:
@@ -492,6 +492,8 @@ def make_megakernel(
         TR_BASE=TR_BASE,
         T_CHUNK=TALLY_CHUNK,
         T_MAX=T_MAX,
+        WIDE_COUNTS=WIDE_COUNTS,
+        X1_READY=X1_READY,
         comb_slot_stride=comb_slot_stride,
         npes=npes,
         off_comb_inp=off_comb_inp,
