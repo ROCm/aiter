@@ -24,8 +24,8 @@ dispatch metadata. Unsupported recipes fail instead of falling back to another a
 - Whole documents in THD via `cu_seqlens`, causal or not, for all-BF16 operands at head dimension
   256 on GFX950: Q `[total, Hq, 256]` and K/V `[total, Hkv, 256]` for any `Hq % Hkv == 0`, one
   `cu_seqlens` for Q and K. Token offsets are 64-bit, so a pack may exceed 4 GiB.
-- BSHD causal mask via `causal`, per token or in blocks of `causal_block` tokens, for MXFP4, MXFP6
-  and MXFP8 operands at head dimension 256 on GFX950, with `seqlens_k` and `return_lse`.
+- BSHD causal mask via `causal`, per token or in blocks of `causal_block` tokens, for BF16, MXFP4,
+  MXFP6 and MXFP8 operands at head dimension 256 on GFX950, with `seqlens_k` and `return_lse`.
 - No backward, dropout, RNG state, or separate Q and K document lengths yet.
 
 Supported GFX950 recipes. Every recipe is available in both dense and sorted-sparse mode with the

@@ -1763,8 +1763,7 @@ def _causal_kv_tile(
     if kv_tile == 0:
         raise NotImplementedError(
             f"{get_gfx()} has no causal dense MHA v4 row for Q={q_format.name} "
-            f"K={k_format.name} V={v_format.name} at head dimension {head_dim}; BF16 "
-            "operands mask causally in THD (cu_seqlens)"
+            f"K={k_format.name} V={v_format.name} at head dimension {head_dim}"
         )
     return kv_tile
 
@@ -3349,8 +3348,8 @@ def mha_v4(
     keys [0, p]. ``causal_block`` widens that to whole blocks of that many tokens, keys
     [0, (p // causal_block + 1) * causal_block): a query sees all of its own block, as
     block-wise (chunked) causal models need. With ``seqlens_k``, Sk is each batch's own length.
-    A query before the first key sees nothing: its output is 0 and its LSE -inf. For MXFP4,
-    MXFP6 and MXFP8 operands at head dimension 256 on gfx950, without ``block_mask``.
+    A query before the first key sees nothing: its output is 0 and its LSE -inf. For BF16,
+    MXFP4, MXFP6 and MXFP8 operands at head dimension 256 on gfx950, without ``block_mask``.
     ``kv_splits`` here cuts each work-group's key walk into slices inside the one launch, as in
     THD. A count is at most K's key length over the KV tile, so a slice spans at least one tile
     of K, though shorter ``seqlens_k`` may leave it fewer keys to walk.
