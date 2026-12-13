@@ -1755,6 +1755,7 @@ def _run_non_causal_case(
     use_kv_descale: bool,
     backend: str | None,
     wrapper_fn,
+    window_size: tuple[int, int] | None = None,
 ) -> None:
     """Run one non-causal attention case through wrapper_fn and check it."""
     query_lens = [x[0] for x in seq_lens]
@@ -1772,7 +1773,7 @@ def _run_non_causal_case(
         max_query_len,
         max_kv_len,
         scale,
-        window_size,
+        default_window_size,
         block_tables,
         _maybe_quant_query,
         _query_scales,
@@ -1806,7 +1807,7 @@ def _run_non_causal_case(
         max_seqlen_k=max_kv_len,
         softmax_scale=scale,
         causal=False,
-        window_size=window_size,
+        window_size=default_window_size if window_size is None else window_size,
         block_table=block_tables,
         softcap=0,
         q_descale=q_descale,
@@ -1841,26 +1842,6 @@ def _run_non_causal_case(
     # requests a causal result is at least 0.14 off.
     rel_bound = 5e-2 if q_dtype.itemsize == 1 else 2e-2
     _assert_request_rel_l2(output, ref_output, seq_lens, bound=rel_bound)
-
-
-@pytest.mark.parametrize("backend", ["triton", "gluon", None])
-@torch.inference_mode()
-def test_unified_attn_non_causal_public_wrapper(backend: str | None) -> None:
-    """The public unified_attention wrapper routes non-causal calls to Triton."""
-    seq_lens = [(4, 8704)] * 3 + [(4, 40)]
-    _skip_non_causal_verify_on_gfx1250(max(q for q, _ in seq_lens))
-    _run_non_causal_case(
-        seq_lens=seq_lens,
-        num_heads=(8, 2),
-        head_size=64,
-        block_size=128,
-        q_dtype=torch.bfloat16,
-        kv_dtype=e4m3_dtype,
-        use_q_descale=False,
-        use_kv_descale=True,
-        backend=backend,
-        wrapper_fn=public_unified_attention,
-    )
 
 
 @pytest.mark.parametrize(
@@ -2000,84 +1981,39 @@ def test_unified_attn_non_causal_features(
 # sglang passes (sliding_window_size - 1, 0), which is (-1, 0) without a window
 @pytest.mark.parametrize("window_size", [(-1, -1), (-1, 0)])
 @pytest.mark.parametrize("query_len", [4, 1], ids=["verify", "decode"])
-@pytest.mark.parametrize("public_backend", [None, "triton", "gluon"])
+@pytest.mark.parametrize(
+    "wrapper_fn, backend",
+    [
+        (unified_attention, None),
+        (public_unified_attention, "triton"),
+        (public_unified_attention, "gluon"),
+        (public_unified_attention, None),
+    ],
+    ids=["direct", "public-triton", "public-gluon", "public-auto"],
+)
 @torch.inference_mode()
 def test_unified_attn_non_causal_no_window(
-    window_size: tuple[int, int], query_len: int, public_backend: str | None
+    window_size: tuple[int, int],
+    query_len: int,
+    wrapper_fn,
+    backend: str | None,
 ) -> None:
-    """The public router and direct wrapper accept both forms of no window."""
+    """Direct and public wrappers accept both no-window forms for non-causal calls."""
     _skip_non_causal_verify_on_gfx1250(query_len)
-    block_size = 128
     seq_lens = [(query_len, 8704)] * 3 + [(query_len, 40)]
-    (
-        query,
-        key_cache_orig,
-        value_cache_orig,
-        key_cache,
-        value_cache,
-        _,
-        output,
-        cu_query_lens,
-        kv_lens,
-        max_query_len,
-        max_kv_len,
-        scale,
-        _,
-        block_tables,
-        _,
-        _,
-        q_descale,
-        k_descale,
-        v_descale,
-        _,
-    ) = generate_data(
+    _run_non_causal_case(
         seq_lens=seq_lens,
-        num_blocks=len(seq_lens) * triton.cdiv(8704, block_size),
-        block_size=block_size,
-        head_size=64,
         num_heads=(8, 2),
+        head_size=64,
+        block_size=128,
+        q_dtype=torch.bfloat16,
         kv_dtype=e4m3_dtype,
-        out_dtype=torch.bfloat16,
-        device="cuda",
-    )
-
-    output.fill_(float("nan"))  # the kernels must write every row
-    attention = public_unified_attention if public_backend else unified_attention
-    attention(
-        q=query,
-        k=key_cache,
-        v=value_cache,
-        out=output,
-        cu_seqlens_q=cu_query_lens,
-        seqused_k=kv_lens,
-        max_seqlen_q=max_query_len,
-        max_seqlen_k=max_kv_len,
-        softmax_scale=scale,
-        causal=False,
+        use_q_descale=False,
+        use_kv_descale=True,
+        backend=backend,
+        wrapper_fn=wrapper_fn,
         window_size=window_size,
-        block_table=block_tables,
-        softcap=0,
-        q_descale=q_descale,
-        k_descale=k_descale,
-        v_descale=v_descale,
-        backend=public_backend,
     )
-
-    ref_output = ref_paged_attn(
-        query=query,
-        key_cache=key_cache_orig,
-        value_cache=value_cache_orig,
-        query_lens=[q for q, _ in seq_lens],
-        kv_lens=[kv for _, kv in seq_lens],
-        block_tables=block_tables,
-        scale=scale,
-        out_dtype=torch.bfloat16,
-        q_descale=q_descale,
-        k_descale=k_descale,
-        v_descale=v_descale,
-        causal=0,
-    )
-    _assert_request_rel_l2(output, ref_output, seq_lens)
 
 
 @pytest.mark.parametrize(

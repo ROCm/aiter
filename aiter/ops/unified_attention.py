@@ -3,9 +3,12 @@
 
 """Route unified attention between FlyDSL and Triton/Gluon backends."""
 
+import logging
 import os
 
 import torch
+
+logger = logging.getLogger("aiter")
 
 
 def _pa_decode_env() -> bool | None:
@@ -195,6 +198,12 @@ def unified_attention(
             raise RuntimeError(
                 "FlyDSL unified_attention backend is unavailable or does not support this configuration"
             )
+        logger.debug(
+            "FlyDSL unified_attention declined (causal=%s, max_seqlen_q=%s); "
+            "falling back to Triton/Gluon",
+            causal,
+            max_seqlen_q,
+        )
 
     from aiter.ops.triton.attention.unified_attention import (
         unified_attention as _triton_unified_attention,
