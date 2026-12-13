@@ -1,11 +1,29 @@
 {
   "fwd": {
     "dropout_or_fp32": {
-      "BLOCK_M": 128,
+      "BLOCK_M": 64,
+      "BLOCK_N": 16,
+      "PRELOAD_V": false,
+      "waves_per_eu": 1,
+      "num_warps": 4,
+      "num_ctas": 1,
+      "num_stages": 1
+    },
+    "fp32": {
+      "BLOCK_M": 32,
       "BLOCK_N": 32,
       "PRELOAD_V": false,
       "waves_per_eu": 1,
-      "num_warps": 8,
+      "num_warps": 2,
+      "num_ctas": 1,
+      "num_stages": 1
+    },
+    "fp32_dropout": {
+      "BLOCK_M": 32,
+      "BLOCK_N": 16,
+      "PRELOAD_V": false,
+      "waves_per_eu": 2,
+      "num_warps": 4,
       "num_ctas": 1,
       "num_stages": 2
     },
@@ -40,11 +58,29 @@
       "num_stages": 1
     },
     "pe_dropout_or_fp32": {
-      "BLOCK_M": 32,
+      "BLOCK_M": 64,
       "BLOCK_N": 16,
       "PRELOAD_V": true,
       "waves_per_eu": 2,
       "num_warps": 4,
+      "num_ctas": 1,
+      "num_stages": 1
+    },
+    "pe_fp32": {
+      "BLOCK_M": 64,
+      "BLOCK_N": 16,
+      "PRELOAD_V": true,
+      "waves_per_eu": 1,
+      "num_warps": 8,
+      "num_ctas": 1,
+      "num_stages": 2
+    },
+    "pe_fp32_dropout": {
+      "BLOCK_M": 64,
+      "BLOCK_N": 16,
+      "PRELOAD_V": true,
+      "waves_per_eu": 1,
+      "num_warps": 8,
       "num_ctas": 1,
       "num_stages": 2
     },
@@ -52,8 +88,8 @@
       "BLOCK_M": 64,
       "BLOCK_N": 32,
       "PRELOAD_V": false,
-      "waves_per_eu": 1,
-      "num_warps": 2,
+      "waves_per_eu": 2,
+      "num_warps": 4,
       "num_ctas": 1,
       "num_stages": 1
     }
