@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Compute-bound Gluon BF16/FP16 GEMM for gfx950, from ROCm/gfx950-gluon-tutorials (a16w16 v9).
+"""Compute-bound Gluon BF16/FP16 GEMM for gfx950, from ROCm/gfx950-gluon-tutorials (a16w16 v9,
+with the epilogue and the tile mapping of ROCm/gfx950-gluon-tutorials#71).
 
 The wrapper launches it with the MFMA scheduler of Triton (``schedule_hint``).
 """
@@ -13,6 +14,7 @@ from triton.experimental.gluon.language.amd import cdna4 as ttgl_cdna4
 from aiter.ops.triton._gluon_kernels.common.utils import offset_bases_to_blocked
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
     pid_grid,
+    pid_grid_magic,
     remap_xcd,
 )
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
@@ -32,11 +34,87 @@ _gemm_a16w16_compute_bound_repr = make_kernel_repr(
         "EVEN_M",
         "EVEN_N",
         "EVEN_K",
+        "USE_MAGIC",
+        "WRITE_THROUGH",
     ],
 )
 
 
-@gluon.jit(repr=_gemm_a16w16_compute_bound_repr)
+@gluon.constexpr_function
+def _tau_shape(QM, QN):
+    """[QM, 2, 2, ...]: the column index split into its bits, the most significant first."""
+    return [QM] + [2] * (QN.bit_length() - 1)
+
+
+@gluon.constexpr_function
+def _tau_perm(QN):
+    """The permute that undoes tau: C column bits (c64) c32 c16 c8 c4 c2 c1 come from
+    accumulator column bits (p64) p16 p8 p4 p32 p2 p1."""
+    nbits = QN.bit_length() - 1
+    src = {0: 0, 1: 1, 2: 5, 3: 2, 4: 3, 5: 4, 6: 6}
+    return [0] + [nbits - src[b] for b in reversed(range(nbits))]
+
+
+@gluon.constexpr_function
+def _c_store_layout(QM, QN):
+    """The MFMA accumulator layout of a (QM, QN) quadrant, with its N bits relabeled by tau.
+    The first three register bits are C columns 1, 2 and 4, so each lane stores 16 bytes.
+    """
+    reg_bases = [[0, 1], [0, 2], [0, 4]] + ([[0, 64]] if QN == 128 else [])
+    reg_bases += [[32 << i, 0] for i in range(QM.bit_length() - 6)]
+    return gl.DistributedLinearLayout(
+        reg_bases=reg_bases,
+        lane_bases=[[1, 0], [2, 0], [4, 0], [8, 0], [0, 8], [0, 16]],
+        warp_bases=[[0, 32], [16, 0]],
+        block_bases=[],
+        shape=[QM, QN],
+    )
+
+
+@gluon.jit
+def _unpermute_n(x, layout: gl.constexpr):
+    """T[m, n] -> T[m, tau(n)] on an accumulator quadrant. The bit permute only renames
+    registers, so with ``layout`` from _c_store_layout it compiles to no instructions.
+    """
+    QM: gl.constexpr = x.shape[0]
+    QN: gl.constexpr = x.shape[1]
+    y = gl.reshape(x, _tau_shape(QM, QN))
+    y = gl.permute(y, _tau_perm(QN))
+    y = gl.reshape(y, [QM, QN])
+    return gl.convert_layout(y, layout)
+
+
+@gluon.constexpr_function
+def _last_step_regclass(BLOCK_M, BLOCK_N, K_MAIN, BLOCK_K):
+    """The register class of the last K step's results. VGPR results need no AGPR copies
+    before the stores. The 256x256 tile with one main-loop iteration keeps AGPR results,
+    because there VGPR results spill more registers and are slower."""
+    if BLOCK_M * BLOCK_N == 256 * 256 and K_MAIN <= 4 * BLOCK_K:
+        return "a"
+    return "v"
+
+
+@gluon.jit
+def _store_quadrant(
+    acc, bias, c_base, offsets, mask, layout: gl.constexpr, WRITE_THROUGH: gl.constexpr
+):
+    """Adds the bias in fp32, converts to the C dtype and stores. Write-through stores
+    ('.wt') leave no dirty C lines in L2 after the kernel."""
+    c = _unpermute_n(acc, layout)
+    if bias is not None:
+        c = c + bias[None, :]
+    c = c.to(c_base.dtype.element_ty)
+    if WRITE_THROUGH:
+        gl.amd.cdna3.buffer_store(
+            ptr=c_base, offsets=offsets, stored_value=c, mask=mask, cache=".wt"
+        )
+    else:
+        gl.amd.cdna3.buffer_store(
+            ptr=c_base, offsets=offsets, stored_value=c, mask=mask
+        )
+
+
+@gluon.jit(repr=_gemm_a16w16_compute_bound_repr, do_not_specialize=["MAGIC"])
 def _gemm_a16w16_compute_bound_kernel(
     a_ptr,
     b_ptr,
@@ -52,6 +130,7 @@ def _gemm_a16w16_compute_bound_kernel(
     stride_cm,
     stride_cn,
     stride_bias,
+    MAGIC,
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
@@ -62,14 +141,24 @@ def _gemm_a16w16_compute_bound_kernel(
     EVEN_M: gl.constexpr,
     EVEN_N: gl.constexpr,
     EVEN_K: gl.constexpr,
+    USE_MAGIC: gl.constexpr,
+    WRITE_THROUGH: gl.constexpr,
 ):
     """C = A @ B (+ bias) for one BLOCK_M x BLOCK_N tile, in four quadrant
-    accumulators. EVEN_M, EVEN_N and EVEN_K select the paths for ragged shapes."""
+    accumulators. EVEN_M, EVEN_N and EVEN_K select the paths for ragged shapes.
+    With USE_MAGIC, the tile mapping uses the magic number MAGIC and no runtime division.
+    WRITE_THROUGH stores C write-through.
+    """
 
     pid = remap_xcd(gl.program_id(axis=0), GRID_MN, NUM_XCDS=NUM_XCDS)
-    pid_m, pid_n = pid_grid(
-        pid, gl.cdiv(M, BLOCK_M), gl.cdiv(N, BLOCK_N), GROUP_SIZE_M=GROUP_SIZE_M
-    )
+    if USE_MAGIC:
+        pid_m, pid_n = pid_grid_magic(
+            pid, gl.cdiv(N, BLOCK_N), MAGIC, GROUP_SIZE_M=GROUP_SIZE_M
+        )
+    else:
+        pid_m, pid_n = pid_grid(
+            pid, gl.cdiv(M, BLOCK_M), gl.cdiv(N, BLOCK_N), GROUP_SIZE_M=GROUP_SIZE_M
+        )
 
     # The shared layouts come from the dot-operand layouts, and the global-load
     # layouts come from the shared layouts.
@@ -113,6 +202,13 @@ def _gemm_a16w16_compute_bound_kernel(
     offs_ak = gl.arange(0, BLOCK_K, gl.SliceLayout(0, gLoadLayoutA))
 
     offs_bn = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, gLoadLayoutB))
+    # Load the B columns in the order tau(n): bits (n64) n16 n8 n4 n32 n2 n1 of n. Then the
+    # register bits n1, n2 and n32 of the accumulator are C columns 1, 2 and 4 (_unpermute_n).
+    offs_bn = (
+        (offs_bn & 0b1000011)
+        | ((offs_bn & 0b0011100) << 1)
+        | ((offs_bn & 0b0100000) >> 3)
+    )
     offs_bk = gl.arange(0, BLOCK_K, gl.SliceLayout(1, gLoadLayoutB))
 
     # The tile bases are 64-bit because a tile can start after element 2^31.
@@ -355,16 +451,9 @@ def _gemm_a16w16_compute_bound_kernel(
         a_base += BLOCK_K * stride_ak * 2
         b_base += BLOCK_K * stride_bk * 2
 
-    # Epilogue: store each quadrant after its last MFMA.
-
-    # Each thread stores 8 contiguous elements (16 bytes), and one warp spans
-    # the BLOCK_N // 2 columns of a quadrant.
-    STORE_CONTIG: gl.constexpr = 8
-    STORE_LANES_N: gl.constexpr = (BLOCK_N // 2) // STORE_CONTIG
-    STORE_LANES_M: gl.constexpr = 64 // STORE_LANES_N
-    gStoreLayoutC: gl.constexpr = gl.BlockedLayout(
-        [1, STORE_CONTIG], [STORE_LANES_M, STORE_LANES_N], [4, 1], [1, 0]
-    )
+    # Epilogue: the store layout is the accumulator layout with its N bits relabeled
+    # by tau, so each lane stores 8 consecutive C columns without an LDS round trip.
+    gStoreLayoutC: gl.constexpr = _c_store_layout(BLOCK_M // 2, BLOCK_N // 2)
 
     offs_cm = gl.arange(0, BLOCK_M // 2, gl.SliceLayout(1, gStoreLayoutC))
     offs_cn = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, gStoreLayoutC))
@@ -382,6 +471,10 @@ def _gemm_a16w16_compute_bound_kernel(
         # The columns left in C are a multiple of 8. The hint keeps one 16-byte
         # store per thread; it cannot go on N, because Triton drops argument hints.
         n_left = gl.multiple_of(N - pid_n * BLOCK_N, 8)
+    mask_tl = None
+    mask_tr = None
+    mask_bl = None
+    mask_br = None
     if not (EVEN_M and EVEN_N):
         # The ragged last tile stores only the rows and columns inside C.
         m_left = M - pid_m * BLOCK_M
@@ -400,102 +493,64 @@ def _gemm_a16w16_compute_bound_kernel(
         mask_bl = in_bot & in_left
         mask_br = in_bot & in_right
 
+    bias_l = None
+    bias_r = None
     if ADD_BIAS:
         # The kernel adds bias[N] in fp32 before the downcast. It loads the bias
         # here, so that the load latency overlaps the last MFMAs.
-        offs_bias = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, mfmaLayout))
         bias_l_ptrs = (
             bias_ptr
             + (pid_n * BLOCK_N).to(gl.int64) * stride_bias
-            + offs_bias * stride_bias
+            + offs_cn * stride_bias
         )
         bias_r_ptrs = bias_l_ptrs + BLOCK_N // 2 * stride_bias
         if EVEN_N:
             bias_l = gl.load(bias_l_ptrs).to(gl.float32)
             bias_r = gl.load(bias_r_ptrs).to(gl.float32)
         else:
-            bias_l = gl.load(bias_l_ptrs, mask=offs_bias < n_left, other=0).to(
-                gl.float32
-            )
+            bias_l = gl.load(bias_l_ptrs, mask=offs_cn < n_left, other=0).to(gl.float32)
             bias_r = gl.load(
-                bias_r_ptrs, mask=offs_bias + BLOCK_N // 2 < n_left, other=0
+                bias_r_ptrs, mask=offs_cn + BLOCK_N // 2 < n_left, other=0
             ).to(gl.float32)
 
-    # Iteration iterMax - 2: the 4-region pattern of the main loop, without loads.
-    acc_tl = gl.amd.cdna3.mfma(a_top, b_left, acc_tl, cd_regclass="a")
-    gl.amd.cdna4.async_copy.wait_group(5)
+    # Iterations iterMax - 2 and iterMax - 1, one quadrant at a time (tl, tr, bl, br).
+    # Each quadrant is stored before the next one starts, so the stores overlap the
+    # remaining MFMAs. The last K step writes VGPRs, so the stores need no AGPR copies.
+    LAST_CD: gl.constexpr = _last_step_regclass(BLOCK_M, BLOCK_N, K_MAIN, BLOCK_K)
     l_idx = (iterMax - 2) % 2
-    a_bot = smemA_bot.index(l_idx).load(dotOpLayoutA)
-
-    acc_bl = gl.amd.cdna3.mfma(a_bot, b_left, acc_bl, cd_regclass="a")
-    gl.amd.cdna4.async_copy.wait_group(4)
-    b_right = smemB_right.index(l_idx).load(dotOpLayoutB)
-
-    acc_tr = gl.amd.cdna3.mfma(a_top, b_right, acc_tr, cd_regclass="a")
-    gl.amd.cdna4.async_copy.wait_group(3)
     g_idx = 1 - l_idx
-    b_left = smemB_left.index(g_idx).load(dotOpLayoutB)
 
-    acc_br = gl.amd.cdna3.mfma(a_bot, b_right, acc_br, cd_regclass="a")
-    gl.amd.cdna4.async_copy.wait_group(2)
-    a_top = smemA_top.index(g_idx).load(dotOpLayoutA)
-
-    # Iteration iterMax - 1: each quadrant is stored one MFMA after its last MFMA.
     acc_tl = gl.amd.cdna3.mfma(a_top, b_left, acc_tl, cd_regclass="a")
-    gl.amd.cdna4.async_copy.wait_group(1)
-    a_bot = smemA_bot.index(g_idx).load(dotOpLayoutA)
-
-    acc_bl = gl.amd.cdna3.mfma(a_bot, b_left, acc_bl, cd_regclass="a")
-    gl.amd.cdna4.async_copy.wait_group(0)
-    b_right = smemB_right.index(g_idx).load(dotOpLayoutB)
-
-    if ADD_BIAS:
-        acc_tl = acc_tl + bias_l[None, :]
-    c_tl = acc_tl.to(c_ptr.dtype.element_ty)
-    c_tl = gl.convert_layout(c_tl, layout=gStoreLayoutC)
-    if EVEN_M and EVEN_N:
-        gl.amd.cdna3.buffer_store(ptr=c_base, offsets=c_tl_offsets, stored_value=c_tl)
-    else:
-        gl.amd.cdna3.buffer_store(
-            ptr=c_base, offsets=c_tl_offsets, stored_value=c_tl, mask=mask_tl
-        )
+    gl.amd.cdna4.async_copy.wait_group(2)
+    a_top_g = smemA_top.index(g_idx).load(dotOpLayoutA)
+    b_left_g = smemB_left.index(g_idx).load(dotOpLayoutB)
+    acc_tl = gl.amd.cdna3.mfma(a_top_g, b_left_g, acc_tl, cd_regclass=LAST_CD)
+    b_right = smemB_right.index(l_idx).load(dotOpLayoutB)
+    _store_quadrant(
+        acc_tl, bias_l, c_base, c_tl_offsets, mask_tl, gStoreLayoutC, WRITE_THROUGH
+    )
 
     acc_tr = gl.amd.cdna3.mfma(a_top, b_right, acc_tr, cd_regclass="a")
+    gl.amd.cdna4.async_copy.wait_group(0)
+    b_right_g = smemB_right.index(g_idx).load(dotOpLayoutB)
+    acc_tr = gl.amd.cdna3.mfma(a_top_g, b_right_g, acc_tr, cd_regclass=LAST_CD)
+    a_bot = smemA_bot.index(l_idx).load(dotOpLayoutA)
+    _store_quadrant(
+        acc_tr, bias_r, c_base, c_tr_offsets, mask_tr, gStoreLayoutC, WRITE_THROUGH
+    )
 
-    if ADD_BIAS:
-        acc_bl = acc_bl + bias_l[None, :]
-    c_bl = acc_bl.to(c_ptr.dtype.element_ty)
-    c_bl = gl.convert_layout(c_bl, layout=gStoreLayoutC)
-    if EVEN_M and EVEN_N:
-        gl.amd.cdna3.buffer_store(ptr=c_base, offsets=c_bl_offsets, stored_value=c_bl)
-    else:
-        gl.amd.cdna3.buffer_store(
-            ptr=c_base, offsets=c_bl_offsets, stored_value=c_bl, mask=mask_bl
-        )
+    acc_bl = gl.amd.cdna3.mfma(a_bot, b_left, acc_bl, cd_regclass="a")
+    a_bot_g = smemA_bot.index(g_idx).load(dotOpLayoutA)
+    acc_bl = gl.amd.cdna3.mfma(a_bot_g, b_left_g, acc_bl, cd_regclass=LAST_CD)
+    _store_quadrant(
+        acc_bl, bias_l, c_base, c_bl_offsets, mask_bl, gStoreLayoutC, WRITE_THROUGH
+    )
 
     acc_br = gl.amd.cdna3.mfma(a_bot, b_right, acc_br, cd_regclass="a")
-
-    if ADD_BIAS:
-        acc_tr = acc_tr + bias_r[None, :]
-    c_tr = acc_tr.to(c_ptr.dtype.element_ty)
-    c_tr = gl.convert_layout(c_tr, layout=gStoreLayoutC)
-    if EVEN_M and EVEN_N:
-        gl.amd.cdna3.buffer_store(ptr=c_base, offsets=c_tr_offsets, stored_value=c_tr)
-    else:
-        gl.amd.cdna3.buffer_store(
-            ptr=c_base, offsets=c_tr_offsets, stored_value=c_tr, mask=mask_tr
-        )
-
-    if ADD_BIAS:
-        acc_br = acc_br + bias_r[None, :]
-    c_br = acc_br.to(c_ptr.dtype.element_ty)
-    c_br = gl.convert_layout(c_br, layout=gStoreLayoutC)
-    if EVEN_M and EVEN_N:
-        gl.amd.cdna3.buffer_store(ptr=c_base, offsets=c_br_offsets, stored_value=c_br)
-    else:
-        gl.amd.cdna3.buffer_store(
-            ptr=c_base, offsets=c_br_offsets, stored_value=c_br, mask=mask_br
-        )
+    acc_br = gl.amd.cdna3.mfma(a_bot_g, b_right_g, acc_br, cd_regclass=LAST_CD)
+    _store_quadrant(
+        acc_br, bias_r, c_base, c_br_offsets, mask_br, gStoreLayoutC, WRITE_THROUGH
+    )
 
 
 _KERNEL_MAP = {"compute_bound": _gemm_a16w16_compute_bound_kernel}
