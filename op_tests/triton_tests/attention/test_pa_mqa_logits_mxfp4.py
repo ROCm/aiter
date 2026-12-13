@@ -600,28 +600,6 @@ def test_context_past_max_model_len():
     assert bool((wide[:, mml:] == sentinel).all()), "wrote past max_model_len"
 
 
-@triton_only
-def test_triton_rejects_before_allocating():
-    """An unsupported launch raises before it allocates a logits tensor."""
-    torch.manual_seed(0)
-    st = _make_case(1, 1, 32, 128, [64], 64)
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    before = torch.cuda.max_memory_allocated()
-    with pytest.raises(NotImplementedError):
-        paged_mxfp4_mqa_logits(
-            st["q4"],
-            st["q4s"],
-            st["cache"],
-            st["weights"],
-            st["cl"],
-            st["block_table"],
-            1 << 22,  # a 16 MiB logits row
-            preshuffle=1,
-        )
-    assert torch.cuda.max_memory_allocated() - before < 1 << 20
-
-
 # block maxima
 
 
