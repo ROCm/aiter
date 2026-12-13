@@ -562,6 +562,7 @@ def check_triton_only_arg_routing(dtype):
     }
 
     with _flydsl_ua_module() as fly_ua:
+
         def run(backend, **extra):
             with (
                 mock.patch.object(fly_ua, "unified_attention_flydsl") as fly,
@@ -578,11 +579,16 @@ def check_triton_only_arg_routing(dtype):
         for name, value in unsupported.items():
             fly, triton, result = run(None, **{name: value})
             assert not fly.called, f"{name}: auto routing called FlyDSL"
-            assert result is sentinel and triton.call_count == 1, f"{name}: no Triton call"
+            assert (
+                result is sentinel and triton.call_count == 1
+            ), f"{name}: no Triton call"
             assert triton.call_args.kwargs[name] is value, f"{name}: not forwarded"
 
             fly, triton, result = run("flydsl", **{name: value})
-            assert isinstance(result, RuntimeError) and name in str(result), (name, result)
+            assert isinstance(result, RuntimeError) and name in str(result), (
+                name,
+                result,
+            )
             assert not fly.called and not triton.called, f"{name}: flydsl did not raise"
 
         fly, triton, result = run(None, bidirectional_query_block=False)

@@ -2000,11 +2000,12 @@ def test_unified_attn_non_causal_features(
 # sglang passes (sliding_window_size - 1, 0), which is (-1, 0) without a window
 @pytest.mark.parametrize("window_size", [(-1, -1), (-1, 0)])
 @pytest.mark.parametrize("query_len", [4, 1], ids=["verify", "decode"])
+@pytest.mark.parametrize("public_backend", [None, "triton", "gluon"])
 @torch.inference_mode()
 def test_unified_attn_non_causal_no_window(
-    window_size: tuple[int, int], query_len: int
+    window_size: tuple[int, int], query_len: int, public_backend: str | None
 ) -> None:
-    """Non-causal attention takes both forms of "no window"."""
+    """The public router and direct wrapper accept both forms of no window."""
     _skip_non_causal_verify_on_gfx1250(query_len)
     block_size = 128
     seq_lens = [(query_len, 8704)] * 3 + [(query_len, 40)]
@@ -2041,7 +2042,8 @@ def test_unified_attn_non_causal_no_window(
     )
 
     output.fill_(float("nan"))  # the kernels must write every row
-    unified_attention(
+    attention = public_unified_attention if public_backend else unified_attention
+    attention(
         q=query,
         k=key_cache,
         v=value_cache,
@@ -2058,6 +2060,7 @@ def test_unified_attn_non_causal_no_window(
         q_descale=q_descale,
         k_descale=k_descale,
         v_descale=v_descale,
+        backend=public_backend,
     )
 
     ref_output = ref_paged_attn(
