@@ -3,6 +3,7 @@
 
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 from triton.language.target_info import is_hip_cdna4
 
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
@@ -217,18 +218,20 @@ def mxfp4_swizzled_scale_offsets(
 
 
 @triton.jit
+def _mxfp4_scale_exponent(amax):
+    """Return the unbiased E8M0 exponent of a block of FP32 values."""
+    # Add the rounding bias before extracting the exponent. A carry into
+    # FP32 infinity saturates to 127 rather than taking the usual -2 offset.
+    bits = amax.to(tl.uint32, bitcast=True) + 0x200000
+    exponent = ((bits >> 23) & 0xFF).to(tl.int32)
+    return tl.where(exponent == 255, 127, tl.maximum(exponent - 127 - 2, -127))
+
+
+@triton.jit
 def _mxfp4_scale_from_amax(amax):
     """Convert an FP32 absolute maximum to E8M0 and its reciprocal."""
-    amax = amax.to(tl.int32, bitcast=True)
-    amax = (amax + 0x200000).to(tl.uint32, bitcast=True) & 0xFF800000
-    amax = amax.to(tl.float32, bitcast=True)
-    scale_e8m0_unbiased = tl.log2(amax).floor() - 2
-    # A biased value of 255 is E8M0 NaN, so 254 is the largest finite scale.
-    scale_e8m0_unbiased = tl.clamp(scale_e8m0_unbiased, min=-127, max=127)
-
-    bs_e8m0 = scale_e8m0_unbiased.to(tl.uint8) + 127
-    quant_scale = tl.exp2(-scale_e8m0_unbiased)
-    return bs_e8m0, quant_scale
+    exponent = _mxfp4_scale_exponent(amax)
+    return (exponent + 127).to(tl.uint8), tl.exp2(-exponent.to(tl.float32))
 
 
 @triton.jit
@@ -267,7 +270,7 @@ def _mxfp4_quant_op(
     """
     Converts given x (in fp32) to mxfp4 format.
     x: [BLOCK_SIZE_M, BLOCK_SIZE_N], fp32
-    SCALING_MODE: 0 is "even" (_mxfp4_scale_from_amax), 1 is "ceil"
+    SCALING_MODE: 0 is "even" (_mxfp4_scale_exponent), 1 is "ceil"
     (_mxfp4_ceil_scale_from_amax), 2 is "roundup" (the same with the 1e-10
     amax floor of the HIP quant).
     USE_ASM: see _mxfp4_pack_op.
@@ -284,17 +287,19 @@ def _mxfp4_quant_op(
         tl.static_assert(
             MAX_SCALE_E8M0 == 254, "MAX_SCALE_E8M0 needs SCALING_MODE 1 or 2"
         )
-        bs_e8m0, quant_scale = _mxfp4_scale_from_amax(amax)
-    elif SCALING_MODE == 1:
-        bs_e8m0, quant_scale = _mxfp4_ceil_scale_from_amax(amax, MAX_SCALE_E8M0)
+        exponent = _mxfp4_scale_exponent(amax)
+        bs_e8m0 = (exponent + 127).to(tl.uint8)
+        # Apply the exponent directly: gfx950 flushes a materialized 2**-127.
+        qx = libdevice.ldexp(x.to(tl.float32), -exponent)
     else:
-        tl.static_assert(SCALING_MODE == 2)
-        bs_e8m0, quant_scale = _mxfp4_ceil_scale_from_amax(
-            amax, MAX_SCALE_E8M0, AMAX_FLOOR=1e-10
-        )
-
-    # Compute quantized x
-    qx = x * quant_scale
+        if SCALING_MODE == 1:
+            bs_e8m0, quant_scale = _mxfp4_ceil_scale_from_amax(amax, MAX_SCALE_E8M0)
+        else:
+            tl.static_assert(SCALING_MODE == 2)
+            bs_e8m0, quant_scale = _mxfp4_ceil_scale_from_amax(
+                amax, MAX_SCALE_E8M0, AMAX_FLOOR=1e-10
+            )
+        qx = x * quant_scale
     x_fp4 = _mxfp4_pack_op(
         qx,
         BLOCK_SIZE_N,
