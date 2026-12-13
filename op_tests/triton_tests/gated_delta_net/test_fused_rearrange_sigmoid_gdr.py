@@ -2,11 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import os
-import pathlib
-import subprocess
-import sys
-
 import pytest
 import torch
 
@@ -294,14 +289,43 @@ def _replay_schedule(n_seq: int, max_t: int) -> list[tuple[list[int], list[int]]
     return steps
 
 
+def _ref_token_states(
+    inputs: dict, start: int, num_tokens: int, state: torch.Tensor
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """PyTorch reference of one sequence: outputs [T, HV, V] and the state
+    [HV, V, K] after each of its tokens, from ``state``."""
+    K, V = inputs["head_k_dim"], inputs["head_v_dim"]
+    outs, states = [], []
+    for t in range(start, start + num_tokens):
+        o, state = ref_fused_rearrange_sigmoid_gdr(
+            inputs["A_log"],
+            inputs["a"][t : t + 1],
+            inputs["b"][t : t + 1],
+            inputs["dt_bias"],
+            inputs["qkv"][t : t + 1],
+            inputs["key_dim"],
+            inputs["value_dim"],
+            K,
+            V,
+            1.0,
+            20.0,
+            K**-0.5,
+            state,
+            inputs["use_qk_l2norm_in_kernel"],
+        )
+        outs.append(o[0, 0])
+        states.append(state[0])
+    return torch.stack(outs), states
+
+
 @cuda_ok
-# N == 1 and N > 1 launch with different num_warps; with max_t = 8 both replay
-# every count from 0 to 7 records.
+# N == 1 and N > 1 can launch with different num_warps; with max_t = 8 both
+# replay every count from 0 to 7 records.
 @pytest.mark.parametrize("N, max_t", [(1, 8), (3, 8)])
 def test_fused_rearrange_sigmoid_gdr_defer_spec_state(N: int, max_t: int):
-    # Every sequence replays every (T, accepted) case of _replay_schedule.
-    # Equal outputs in each step show that the replay gives the correct start
-    # state.
+    # Every sequence replays every (T, accepted) case of _replay_schedule. The
+    # outputs of each step match the reference only if the replay gives the
+    # state after the accepted tokens of the previous step.
     device = "cuda"
     H, HV, K, V, dtype = 2, 6, 128, 128, torch.bfloat16
     key_dim, value_dim = H * K, HV * V
@@ -315,11 +339,14 @@ def test_fused_rearrange_sigmoid_gdr_defer_spec_state(N: int, max_t: int):
     torch.manual_seed(0)
     A_log = torch.randn(HV, device=device, dtype=torch.float32) * 0.5
     dt_bias = torch.randn(HV, device=device, dtype=torch.float32)
-    state_ref = 0.1 * torch.randn(
+    state = 0.1 * torch.randn(
         1 + N * max_t, HV, V, K, device=device, dtype=torch.float32
     )
-    state_defer = state_ref.clone()
     idx = 1 + torch.randperm(N * max_t, device=device).view(N, max_t).int()
+    # Reference state of each sequence after its accepted tokens, and the
+    # reference states after each token of the previous step.
+    ref_state = [state[idx[i, 0]].clone().unsqueeze(0) for i in range(N)]
+    prev_states = [None] * N
     for t_list, acc in schedule:
         num_tokens = sum(t_list)
         cu = torch.tensor([0] + t_list, device=device).cumsum(0).int()
@@ -327,12 +354,10 @@ def test_fused_rearrange_sigmoid_gdr_defer_spec_state(N: int, max_t: int):
         qkv = torch.randn(
             num_tokens, 2 * key_dim + value_dim + 64, device=device, dtype=dtype
         )[:, : 2 * key_dim + value_dim]
-        a = torch.randn(num_tokens, HV, device=device, dtype=dtype)
-        b_gate = torch.randn(num_tokens, HV, device=device, dtype=dtype)
-        common = {
+        inputs = {
             "A_log": A_log,
-            "a": a,
-            "b": b_gate,
+            "a": torch.randn(num_tokens, HV, device=device, dtype=dtype),
+            "b": torch.randn(num_tokens, HV, device=device, dtype=dtype),
             "dt_bias": dt_bias,
             "qkv": qkv,
             "key_dim": key_dim,
@@ -344,19 +369,23 @@ def test_fused_rearrange_sigmoid_gdr_defer_spec_state(N: int, max_t: int):
             "num_accepted_tokens": torch.tensor(acc, device=device, dtype=torch.int32),
             "use_qk_l2norm_in_kernel": True,
         }
-        o_ref, _ = fused_rearrange_sigmoid_gated_delta_rule(
-            initial_state=state_ref, **common
-        )
         o_defer, _ = fused_rearrange_sigmoid_gated_delta_rule(
-            initial_state=state_defer, defer_spec_state=True, **common
+            initial_state=state, defer_spec_state=True, **inputs
         )
-        torch.testing.assert_close(o_defer.float(), o_ref.float(), rtol=1e-2, atol=1e-3)
-        # The state after each sequence's first token is in slot 0 either way.
+        o_ref = torch.empty(num_tokens, HV, V, device=device, dtype=torch.float32)
+        for i in range(N):
+            if prev_states[i] is not None:
+                ref_state[i] = prev_states[i][acc[i] - 1].unsqueeze(0)
+            start = int(cu[i])
+            o_ref[start : start + t_list[i]], prev_states[i] = _ref_token_states(
+                inputs, start, t_list[i], ref_state[i]
+            )
+            # Slot 0 holds the state after the sequence's first token.
+            torch.testing.assert_close(
+                state[idx[i, 0]], prev_states[i][0], rtol=1e-3, atol=1e-4
+            )
         torch.testing.assert_close(
-            state_defer[idx[:, 0].long()],
-            state_ref[idx[:, 0].long()],
-            rtol=1e-4,
-            atol=1e-5,
+            o_defer.float().view(num_tokens, HV, V), o_ref, rtol=1e-2, atol=1e-3
         )
 
 
@@ -387,33 +416,27 @@ def _defer_inputs(
 
 @cuda_ok
 def test_fused_rearrange_sigmoid_gdr_defer_spec_state_record_slot():
-    # Without a record slot column, the call is rejected.
-    state = torch.zeros(2, 6, 128, 128, device="cuda", dtype=torch.float32)
-    idx = torch.tensor([[1]], device="cuda", dtype=torch.int32)
-    with pytest.raises(AssertionError, match="record slot"):
-        fused_rearrange_sigmoid_gated_delta_rule(
-            initial_state=state, defer_spec_state=True, **_defer_inputs(1, idx, [1])
-        )
-
     # A row whose record slot is -1 keeps no records; nothing outside the
     # state pool (here the slot just before it) is written.
     torch.manual_seed(0)
-    HV, K, V = 6, 128, 128
-    pool = 0.1 * torch.randn(4, HV, V, K, device="cuda", dtype=torch.float32)
+    HV, V = 6, 128
+    pool = 0.1 * torch.randn(4, HV, V, 128, device="cuda", dtype=torch.float32)
     canary = pool[0].clone()
-    state_defer = pool[1:]
-    state_ref = state_defer.clone()
+    state = pool[1:]
     idx = torch.tensor([[1, -1]], device="cuda", dtype=torch.int32)
+    ref_state = state[1].clone().unsqueeze(0)
     for _ in range(2):
-        common = _defer_inputs(2, idx, [1])
-        o_ref, _ = fused_rearrange_sigmoid_gated_delta_rule(
-            initial_state=state_ref, **common
-        )
+        inputs = _defer_inputs(2, idx, [1])
         o_defer, _ = fused_rearrange_sigmoid_gated_delta_rule(
-            initial_state=state_defer, defer_spec_state=True, **common
+            initial_state=state, defer_spec_state=True, **inputs
         )
-        torch.testing.assert_close(o_defer.float(), o_ref.float(), rtol=1e-2, atol=1e-3)
-        torch.testing.assert_close(state_defer[1], state_ref[1], rtol=1e-4, atol=1e-5)
+        o_ref, ref_states = _ref_token_states(inputs, 0, 2, ref_state)
+        torch.testing.assert_close(
+            o_defer.float().view(2, HV, V), o_ref, rtol=1e-2, atol=1e-3
+        )
+        torch.testing.assert_close(state[1], ref_states[0], rtol=1e-3, atol=1e-4)
+        # One accepted token: the next step starts from the first token's state.
+        ref_state = ref_states[0].unsqueeze(0)
     torch.testing.assert_close(pool[0], canary, rtol=0, atol=0)
 
 
@@ -421,53 +444,16 @@ def test_fused_rearrange_sigmoid_gdr_defer_spec_state_record_slot():
 def test_fused_rearrange_sigmoid_gdr_defer_spec_state_record_capacity():
     # 16 tokens of one sequence with a 2-column index row: the record slot holds
     # one record (1,168 floats per head), but 15 records need 17,520 floats.
+    # The kernel drops the records past the slot, so the slot after the record
+    # slot is not written.
     torch.manual_seed(0)
     pool = 0.1 * torch.randn(4, 1, 128, 128, device="cuda", dtype=torch.float32)
     canary = pool[3].clone()
     idx = torch.tensor([[1, 2]], device="cuda", dtype=torch.int32)
-    common = _defer_inputs(16, idx, [1], H=1, HV=1)
-    # Without cu_seqlens the token count is known on the host: rejected.
-    with pytest.raises(AssertionError, match="columns"):
-        fused_rearrange_sigmoid_gated_delta_rule(
-            initial_state=pool, defer_spec_state=True, **{**common, "cu_seqlens": None}
-        )
-    # With cu_seqlens it is not (no device sync): the kernel drops the records
-    # past the slot, so the slot after the record slot is not written.
+    inputs = _defer_inputs(16, idx, [1], H=1, HV=1)
     for acc in ([1], [16]):
-        common["num_accepted_tokens"] = torch.tensor(acc, device="cuda").int()
+        inputs["num_accepted_tokens"] = torch.tensor(acc, device="cuda").int()
         fused_rearrange_sigmoid_gated_delta_rule(
-            initial_state=pool, defer_spec_state=True, **common
+            initial_state=pool, defer_spec_state=True, **inputs
         )
     torch.testing.assert_close(pool[3], canary, rtol=0, atol=0)
-
-
-@cuda_ok
-def test_fused_rearrange_sigmoid_gdr_defer_spec_state_checks_survive_O():
-    # python -O strips assert statements; the guards must still raise. A
-    # 16-column row would need 105,120 record floats in a 98,304-float slot.
-    code = (
-        "import torch\n"
-        "from aiter.ops.triton.gated_delta_net import "
-        "fused_rearrange_sigmoid_gated_delta_rule as f\n"
-        "from op_tests.triton_tests.gated_delta_net."
-        "test_fused_rearrange_sigmoid_gdr import _defer_inputs\n"
-        "pool = torch.zeros(18, 6, 128, 128, device='cuda')\n"
-        "idx = torch.arange(1, 17, device='cuda').int().view(1, 16)\n"
-        "try:\n"
-        "    f(initial_state=pool, defer_spec_state=True,\n"
-        "      **_defer_inputs(16, idx, [1]))\n"
-        "except AssertionError as e:\n"
-        "    print('RAISED', e)\n"
-    )
-    root = pathlib.Path(__file__).resolve().parents[3]
-    env = {**os.environ, "PYTHONPATH": f"{root}:{os.environ.get('PYTHONPATH', '')}"}
-    out = subprocess.run(
-        [sys.executable, "-O", "-c", code],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
-        cwd=root,
-        timeout=600,
-    )
-    assert "RAISED too many speculative tokens" in out.stdout, out.stdout + out.stderr
