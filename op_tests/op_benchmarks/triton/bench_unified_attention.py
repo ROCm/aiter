@@ -49,6 +49,15 @@ def default_benchmark_configs():
     return [(bs, nh, nh, sq, sk, head_dim, v_head_dim) for bs, nh, sq, sk in configs]
 
 
+def bidirectional_benchmark_configs():
+    return [
+        (batch, 32, 8, query_len, context, 128, 128)
+        for batch, query_len, context in itertools.product(
+            (1, 8, 32), (2, 4, 8), (128, 1024, 8192)
+        )
+    ]
+
+
 def quantize_to_fp8(tensor):
     """Per-tensor symmetric FP8 quantization. Returns (quantized, descale)."""
     abs_max = tensor.abs().amax().clamp(min=1e-9)
@@ -571,7 +580,13 @@ _UA_POOL_FIELDS = [
 
 
 def _make_unified_attention_fn(
-    window_size, shuffled_kv_cache, equal_seqlen_q, fp8_pv, backend, causal=True
+    window_size,
+    shuffled_kv_cache,
+    equal_seqlen_q,
+    fp8_pv,
+    backend,
+    bidirectional_query_block,
+    causal=True,
 ):
     """Parameterized unified_attention callable for RotatingBufferBench.bench.
 
@@ -620,6 +635,7 @@ def _make_unified_attention_fn(
             shuffled_kv_cache=shuffled_kv_cache,
             equal_seqlen_q=equal_seqlen_q,
             backend=backend,
+            bidirectional_query_block=bidirectional_query_block,
         )
 
     return kernel_fn
@@ -635,6 +651,8 @@ def _mode_label(args):
         parts.append("shuffled")
     if args.non_causal:
         parts.append("noncausal")
+    if args.bidirectional_query_block:
+        parts.append("bidirectional_query_block")
     return "_".join(parts) + "_fwd"
 
 
@@ -677,7 +695,11 @@ def run_benchmark(custom, args):
                 (batch_size, args.hq, hk, args.sq, sk, head_size, head_size_v)
             ]
         else:
-            x_vals_list = default_benchmark_configs()
+            x_vals_list = (
+                bidirectional_benchmark_configs()
+                if args.bidirectional_query_block
+                else default_benchmark_configs()
+            )
 
         x_vals_list = [(*v, decode_p) for v in x_vals_list]
 
@@ -776,6 +798,7 @@ def run_benchmark(custom, args):
             args.equal_seqlen_q,
             args.fp8_pv,
             args.backend,
+            args.bidirectional_query_block,
             causal=not args.non_causal,
         )
 
@@ -807,6 +830,7 @@ def run_benchmark(custom, args):
                 v_descale=sample["v_descale"],
                 output_scale=sample["output_scale"],
                 out_dtype=sample["output"].dtype,
+                bidirectional_query_block=args.bidirectional_query_block,
             )
             if args.kv_format != "a16w16" or args.fp8_output:
                 atol, rtol = 1.5e-1, 1.5e-1
@@ -850,6 +874,9 @@ def run_benchmark(custom, args):
                     valid = torch.clamp(sk - sq + 1 + idx, max=window).sum().item()
                     # Keys streamed from HBM = union of all query windows.
                     kv_read = min(sk, sq - 1 + window)
+                if args.bidirectional_query_block and not args.non_causal:
+                    valid += (sq**2 - sq) / 2
+                    kv_read = max(kv_read, sq)
                 flops += valid * HQ * (D_HEAD + D_HEAD_V) * 2.0
                 total_k += kv_read
 
@@ -961,6 +988,12 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=None,
         help="Sliding window size (default: disabled)",
+    )
+    parser.add_argument(
+        "-bidirectional_query_block",
+        action="store_true",
+        default=False,
+        help="Make all keys in each request query block visible to every query row",
     )
 
     parser.add_argument(

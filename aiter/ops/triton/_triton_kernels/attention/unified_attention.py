@@ -120,6 +120,7 @@ _kernel_unified_attention_2d_repr = make_kernel_repr(
         "USE_SOFTCAP",
         "USE_SINKS",
         "SLIDING_WINDOW",
+        "BIDIRECTIONAL_QUERY_BLOCK",
         "BLOCK_Q",
         "BLOCK_M",
         "ALL_DECODE",
@@ -179,6 +180,7 @@ class AttentionConfig:
     USE_SINKS: tl.constexpr
     SLIDING_WINDOW: tl.constexpr
     CAUSAL: tl.constexpr
+    BIDIRECTIONAL_QUERY_BLOCK: tl.constexpr
     ALL_DECODE: tl.constexpr
     SHUFFLED_KV_CACHE: tl.constexpr
     SPLIT_UNMASKED_LOOP: tl.constexpr
@@ -208,6 +210,7 @@ class AttentionConfig:
         USE_SINKS,
         SLIDING_WINDOW,
         CAUSAL,
+        BIDIRECTIONAL_QUERY_BLOCK,
         ALL_DECODE,
         SHUFFLED_KV_CACHE,
         SPLIT_UNMASKED_LOOP,
@@ -230,6 +233,7 @@ class AttentionConfig:
         self.USE_SINKS = tl.constexpr(USE_SINKS)
         self.SLIDING_WINDOW = tl.constexpr(SLIDING_WINDOW)
         self.CAUSAL = tl.constexpr(CAUSAL)
+        self.BIDIRECTIONAL_QUERY_BLOCK = tl.constexpr(BIDIRECTIONAL_QUERY_BLOCK)
         self.ALL_DECODE = tl.constexpr(ALL_DECODE)
         self.SHUFFLED_KV_CACHE = tl.constexpr(SHUFFLED_KV_CACHE)
         self.SPLIT_UNMASKED_LOOP = tl.constexpr(SPLIT_UNMASKED_LOOP)
@@ -673,7 +677,7 @@ class AttentionProgram:
             cfg.BLOCK_Q,
             cfg.BLOCK_M,
             cfg.NUM_QUERIES_PER_KV,
-            cfg.CAUSAL,
+            cfg.CAUSAL and not cfg.BIDIRECTIONAL_QUERY_BLOCK,
         )
 
         # the tiles that cover that prefix; causal masking skips the tiles past it
@@ -695,7 +699,11 @@ class AttentionProgram:
             # The union of allowed key positions for this Q-block is:
             # [context_len + qpos_lo - SLIDING_WINDOW + 1, context_len + qpos_hi]
             first_allowed_key = context_len + qpos_lo - cfg.SLIDING_WINDOW + 1
-            last_allowed_key = context_len + qpos_hi
+            if cfg.BIDIRECTIONAL_QUERY_BLOCK:
+                first_allowed_key = tl.minimum(first_allowed_key, context_len)
+            last_allowed_key = (
+                seq_len - 1 if cfg.BIDIRECTIONAL_QUERY_BLOCK else context_len + qpos_hi
+            )
             # Convert to tile indices and clamp
             tile_start = tl.maximum(0, first_allowed_key // cfg.TILE_SIZE)
             tile_end = tl.minimum((last_allowed_key // cfg.TILE_SIZE) + 1, num_tiles)
@@ -779,6 +787,10 @@ class AttentionProgram:
                 mask = key_dist.to(tl.uint32, bitcast=True) < self.cfg.SLIDING_WINDOW
             else:
                 mask = key_dist >= 0
+            if self.cfg.BIDIRECTIONAL_QUERY_BLOCK:
+                mask |= (seq_offset[None, :] >= self.context_len) & (
+                    seq_offset[None, :] < self.max_seq_prefix_len
+                )
         else:
             # every key of the sequence; max_seq_prefix_len is seq_len here
             mask = seq_offset[None, :] < self.max_seq_prefix_len
@@ -1015,6 +1027,7 @@ def kernel_unified_attention(
     USE_SOFTCAP: tl.constexpr,  # bool
     USE_SINKS: tl.constexpr,  # bool
     SLIDING_WINDOW: tl.constexpr,  # int
+    BIDIRECTIONAL_QUERY_BLOCK: tl.constexpr,  # bool
     stride_k_cache_0: tl.int64,  # int
     stride_k_cache_1: tl.int64,  # int
     stride_k_cache_2: tl.int64,  # int
@@ -1099,6 +1112,7 @@ def kernel_unified_attention(
         USE_SINKS,
         SLIDING_WINDOW,
         CAUSAL,
+        BIDIRECTIONAL_QUERY_BLOCK,
         ALL_DECODE,
         SHUFFLED_KV_CACHE,
         SPLIT_UNMASKED_LOOP,
