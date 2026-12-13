@@ -460,23 +460,47 @@ _EP_SENTINEL = 4096.0
 
 
 @pytest.mark.parametrize(
-    "m, n, k, act_dtype_str, n_expts_tot, n_expts_act, preshuffled",
+    "m, n, k, act_dtype_str, n_expts_tot, n_expts_act, preshuffled, persistent",
     [
-        (16, 1024, 1024, "mxfloat8_e4m3fn", 128, 4, True),  # decode
-        (1024, 1024, 1024, "mxfloat8_e4m3fn", 128, 4, True),  # prefill
-        (4096, 3072, 3072, "float8_e4m3fn", 128, 4, True),  # prefill, static scale
-        (300, 704, 800, "mxfloat8_e4m3fn", 8, 2, False),  # partial M and N tiles
+        (16, 1024, 1024, "mxfloat8_e4m3fn", 128, 4, True, False),  # decode
+        (1024, 1024, 1024, "mxfloat8_e4m3fn", 128, 4, True, False),  # prefill
+        # prefill, static scale
+        (4096, 3072, 3072, "float8_e4m3fn", 128, 4, True, False),
+        # partial M and N tiles
+        (300, 704, 800, "mxfloat8_e4m3fn", 8, 2, False, False),
+        # persistent decode: it has no fused epilogue, so fused=True also runs
+        # the standalone scatter
+        (256, 7168, 768, "mxfloat8_e4m3fn", 384, 6, True, True),
     ],
 )
 @pytest.mark.parametrize("row_pad", [0, 64])
 @pytest.mark.parametrize("backend", ["gluon", "triton"])
 def test_ep_scatter(
-    m, n, k, act_dtype_str, n_expts_tot, n_expts_act, preshuffled, row_pad, backend
+    m,
+    n,
+    k,
+    act_dtype_str,
+    n_expts_tot,
+    n_expts_act,
+    preshuffled,
+    persistent,
+    row_pad,
+    backend,
+    monkeypatch,
 ):
     """Fused and standalone EP delivery put each row at ``out[dst_row[m]]``."""
     if preshuffled and backend == "triton":
         preshuffled = False
     _skip_unless_supported(backend, preshuffled)
+    from aiter.ops.triton.moe import moe_op_gemm_a8w4 as wrapper
+
+    configs = []
+    get_config = wrapper.get_kernel_config_gluon
+    monkeypatch.setattr(
+        wrapper,
+        "get_kernel_config_gluon",
+        lambda *a, **kw: configs.append(get_config(*a, **kw)) or configs[-1],
+    )
     inputs = make_inputs(
         m, n, k, True, True, True, preshuffled, n_expts_tot, n_expts_act,
         act_dtype_str, preshuffled,
@@ -512,6 +536,9 @@ def test_ep_scatter(
         assert bool((store[:, n:] == _EP_SENTINEL).all())
         outs[fused] = store
     assert torch.equal(outs[True], outs[False])
+    if backend == "gluon":
+        # The case must stay on the kernel that its label names.
+        assert [c["persistent_iters"] > 1 for c in configs] == [persistent] * 2
 
 
 @pytest.mark.parametrize("y_rows, over", [(1024, False), (1025, True)])
