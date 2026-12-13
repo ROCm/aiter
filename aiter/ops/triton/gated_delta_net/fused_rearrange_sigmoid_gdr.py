@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 
 import torch
@@ -15,6 +16,21 @@ import triton
 from aiter.ops.triton._triton_kernels.gated_delta_net.decode.fused_rearrange_sigmoid_gdr import (
     fused_rearrange_sigmoid_gated_delta_rule_update_kernel,
 )
+from aiter.ops.triton.utils.config_utils import (
+    load_config_json,
+    resolve_config_dir,
+    select_leq_config,
+)
+
+
+@functools.cache
+def _defer_spec_state_config() -> dict:
+    """Deferred spec-decode launch table of this arch: ``BV`` and, per number
+    of sequences, ``num_warps`` and ``num_stages``. The deferred mode is bound
+    by its token loop, so it runs more, smaller programs than per-token mode.
+    """
+    cfg_dir = resolve_config_dir("attention", "FUSED_REARRANGE_SIGMOID_GDR")
+    return load_config_json(f"{cfg_dir}/DEFAULT.json")["defer_spec_state"]
 
 
 def _flydsl_gdr_enabled() -> bool:
@@ -284,14 +300,19 @@ def fused_rearrange_sigmoid_gated_delta_rule(
     V = head_v_dim
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
 
-    # The deferred mode is bound by the token loop, so it uses more, smaller
-    # programs. BV sets the record layout and must not change between steps.
     BK = triton.next_power_of_2(K)
-    BV = min(triton.next_power_of_2(V), 16 if defer_spec_state else 32)
+    if defer_spec_state:
+        # BV sets the record layout, so it must not change between steps: the
+        # config has one BV per arch, and only the launch is keyed by N.
+        defer_cfg = _defer_spec_state_config()
+        BV = min(triton.next_power_of_2(V), defer_cfg["BV"])
+        launch = select_leq_config(defer_cfg["launch"], N, prefix="N_LEQ_")
+        num_warps, num_stages = launch["num_warps"], launch["num_stages"]
+    else:
+        BV = min(triton.next_power_of_2(V), 32)
+        num_warps, num_stages = 4, 3
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
-    num_stages = 3
-    num_warps = 1 if defer_spec_state and N > 1 else 4
 
     if inplace_final_state and ssm_state_indices is None:
         raise ValueError(
