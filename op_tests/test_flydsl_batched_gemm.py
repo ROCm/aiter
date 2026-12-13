@@ -17,8 +17,7 @@ and the a8w8 path ``batched_gemm_a8w8_mxscale_bpreshuffle`` with each e8m0
 block the arch runs: 1x32 / 32x32 and 1x128 / 128x128 on gfx950 and gfx1250,
 plus gfx1250's 1x32 (n32k4-shuffled) weight scale. gfx950 also runs 1x32 /
 1x32 on FlyDSL's ``run_bmm_a8w8_mxfp8``, since the public entry runs it on
-opus untuned. A K that 128 does not divide runs only on 1x32 / 32x32 (a ragged
-last k-tile); DeepSeek-V4.1's shared-expert down projection has K = 576 at TP4.
+opus untuned.
 
 On gfx1250 (the mxfp8_32 GEMM) and gfx950 (the bmm) this file also checks
 the fused quant epilogue: ``y_scale_out`` must be byte-identical to
@@ -78,8 +77,35 @@ A8W8_BLOCKS = {
 }
 # Archs whose a8w8 GEMM also reads a 1x32 weight scale (n32k4-shuffled).
 A8W8_1X32_GFX = ["gfx1250"]
-# Archs whose a8w8 32x32 GEMM runs a ragged last k-tile (K not a multiple of 128).
-RAGGED_K_GFX = ["gfx1250"]
+# (rows, block) of the a8w8 weight scales whose GEMM runs a ragged last k-tile
+# (K not a multiple of 128), per arch.
+RAGGED_K_BLOCKS = {"gfx1250": ((32, 32),), "gfx950": ((32, 32), (1, 32))}
+# gfx950 bmm on a ragged K (b, m, n, k, kernelName, None for the heuristic): a
+# last MFMA step of 32 (K = 288), 64 and 96 K; split in K (_sk), B straight into
+# registers (_bd) and per-stage scales (_sps).
+RAGGED_K_CASES = (
+    (1, 6, 5120, 288, None),
+    (1, 2048, 5120, 288, None),
+    (1, 64, 5120, 288, "flydsl_bmm_mxfp8_mfma_t16x32x128_w1x1_nb2_sk3"),
+    (1, 64, 5120, 288, "flydsl_bmm_mxfp8_mfma_t128x128x128_w1x4_nb3_sk1_bd2"),
+    (1, 64, 5120, 288, "flydsl_bmm_mxfp8_mfma_t64x64x128_w2x2_nb2_sk1_sps"),
+    (2, 300, 1024, 576, "flydsl_bmm_mxfp8_mfma_t64x32x128_w4x1_nb2_sk5"),
+    (2, 64, 1024, 352, "flydsl_bmm_mxfp8_mfma_t16x32x128_w1x1_nb2_sk3"),
+)
+# gfx950 bmm persistent (_pst<p>: p whole tiles a workgroup on 256 CUs, the next
+# tile's loads issued under the current one's last K steps), and the same names
+# where the grid is not whole, which run one tile a workgroup: P=2 with B in
+# registers (wq_b at c2048, M 481..640), P=4 with B through LDS, a padded-M
+# lookup (M=400) and batch 2.
+PST2 = "flydsl_bmm_mxfp8_mfma_t160x256x128_w1x4_nb3_sk1_bd2_xcd8_pst2"
+PST4 = "flydsl_bmm_mxfp8_mfma_t128x128x128_w1x4_nb2_sk1_xcd_pst4"
+PERSIST_CASES = (
+    (1, 590, 32768, 1280, PST2),
+    (1, 640, 32768, 1280, PST2),
+    (1, 480, 32768, 1280, PST4),
+    (1, 400, 32768, 1280, PST2),
+    (2, 640, 4096, 1280, PST2),
+)
 # Archs whose a8w8 mxfp8_32 batched GEMM also runs the compute kernel.
 COMPUTE_GFX = ["gfx1250", "gfx1250-strict"]
 # (b, m, n, k, kernelName): ragged M, persistent N tiles with and without the
@@ -329,8 +355,8 @@ def test_batched_gemm(b, m, n, k, dtype, layout):
         return weights[rows]
 
     # A ragged K (not a multiple of 128) has no whole n32k4 scale group, so
-    # a8w4, a8w8_128 and the n32k4 1x32 scale do not run it; 32x32 does, on the
-    # archs in RAGGED_K_GFX.
+    # a8w4, a8w8_128 and the n32k4 1x32 scale do not run it; the blocks in
+    # RAGGED_K_BLOCKS do.
     ragged_k = k % 128 != 0
     if get_gfx_runtime() in A8W4_GFX and not ragged_k:
         w_bnk, refs["a8w4"] = weight(32)
@@ -363,9 +389,7 @@ def test_batched_gemm(b, m, n, k, dtype, layout):
 
     a8w8_blocks = A8W8_BLOCKS[get_gfx_runtime()] if layout == "mbn" else ()
     for rows, block in a8w8_blocks:
-        if ragged_k and (
-            rows != 32 or block != 32 or get_gfx_runtime() not in RAGGED_K_GFX
-        ):
+        if ragged_k and (rows, block) not in RAGGED_K_BLOCKS.get(get_gfx_runtime(), ()):
             continue
         name = f"a8w8_{rows}x{block}"
         w_blk, refs[name] = weight(min(rows, 32))
@@ -444,8 +468,10 @@ def check_batches(out, ref, msg):
 
 @benchmark()
 def test_batched_gemm_a8w8_compute(b, m, n, k, kernel_name, dtype=dtypes.bf16):
-    """The 32x32 batched GEMM on an explicit compute kernelName; the output starts
-    as NaN and every batch is checked against its own dequantized reference."""
+    """The 32x32 batched GEMM on an explicit kernelName (None: the heuristic's);
+    the output starts as NaN and every batch is checked against its own
+    dequantized reference. Runs gfx1250's COMPUTE_CASES and gfx950's
+    RAGGED_K_CASES and PERSIST_CASES."""
     torch.manual_seed(SEED)
     x8, xs8 = quant_act_e8m0(blockwise_randn(m, b, k, dtype=dtype), 32)
     w = blockwise_randn(b, n, k, dtype=dtype)
@@ -481,6 +507,32 @@ def test_batched_gemm_a8w8_compute(b, m, n, k, kernel_name, dtype=dtypes.bf16):
         "compute TB/s": nbytes / us / 1e6,
         "compute err": err,
     }
+
+
+def test_persist_dispatch():
+    """A _pst<p> name launches persistent exactly where every one of 256 CUs
+    gets p whole tiles of a batch-1 bf16 GEMM, and its one-tile config
+    elsewhere (another M through a padded lookup, batch 2, fused quant, a
+    different CU count). A ``_pst<p>_npl`` name keeps ``_npl`` (no kernarg
+    preload) on both."""
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops.flydsl import batched_gemm_a8w8_gfx950 as bmm_gfx950
+
+    on_256 = get_cu_num() == 256
+    for npl in ("", "_npl"):
+        name = PST2 + npl
+        plain = PST2[: PST2.rindex("_pst")] + npl
+        for b, m, n, fuse, persistent in (
+            (1, 481, 32768, False, on_256),
+            (1, 640, 32768, False, on_256),
+            (1, 480, 32768, False, False),  # 3 x 128 tiles
+            (1, 641, 32768, False, False),  # 5 x 128 tiles
+            (2, 640, 16384, False, False),  # 512 tiles over two batches
+            (1, 640, 32768, True, False),
+        ):
+            got = bmm_gfx950._persist_fallback(name, b, m, n, fuse)
+            assert got == (name if persistent else plain), (b, m, n, fuse, got)
+            assert bmm_gfx950.kernarg_preload(got) == (not npl), got
 
 
 def test_compute_operand_guards():
@@ -545,7 +597,7 @@ def test_woa_fused_quant_epilogue(b, m, n, k):
     Other shapes contribute nothing. gfx950 runs its bmm on the raw 32x32
     weight scale; it fuses one split, so the bf16 reference runs one too.
     """
-    if n % 32 or k % 128 or (b * n) % 32:
+    if n % 32 or k % _fused_quant_k() or (b * n) % 32:
         return 0, 0
     torch.manual_seed(SEED)
     o_mbn = blockwise_randn(m, b, k, dtype=dtypes.bf16)
@@ -597,6 +649,12 @@ def test_woa_fused_quant_epilogue(b, m, n, k):
     return scale_mismatch, fp8_mismatch
 
 
+def _fused_quant_k():
+    """K granularity of the fused quant check: gfx1250's n32k4 weight scale
+    needs whole 128-K groups, gfx950's bmm reads the raw 32x32 scale."""
+    return 32 if base_gfx_arch(get_gfx_runtime()) == "gfx950" else 128
+
+
 def _fused_quant_shapes(args, include_ragged_m):
     shapes = [(b, m, n, k) for b in args.batch for (m, n, k) in args.mnk]
     if include_ragged_m:
@@ -615,7 +673,7 @@ def _run_fused_quant(shapes):
     bad = 0
     ran = 0
     for b, m, n, k in shapes:
-        if n % 32 or k % 128 or (b * n) % 32:
+        if n % 32 or k % _fused_quant_k() or (b * n) % 32:
             continue
         scale_mismatch, fp8_mismatch = test_woa_fused_quant_epilogue(b, m, n, k)
         ran += 1
@@ -776,6 +834,17 @@ def main():
         ):
             gemm_rows.append(test_batched_gemm(b, m, n, k, dtype, layout))
         summarize("batched_gemm (a8w4 and a8w8, each vs its BF16 reference)", gemm_rows)
+
+    if arch == "gfx950" and not custom_shape:
+        summarize(
+            "gfx950 bmm on a ragged K vs its dequantized reference",
+            [test_batched_gemm_a8w8_compute(*case) for case in RAGGED_K_CASES],
+        )
+        test_persist_dispatch()
+        summarize(
+            "gfx950 persistent bmm (_pst) vs its dequantized reference",
+            [test_batched_gemm_a8w8_compute(*case) for case in PERSIST_CASES],
+        )
 
     if arch in ("gfx1250", "gfx950"):
         _run_fused_quant(_fused_quant_shapes(args, include_ragged_m=not custom_shape))

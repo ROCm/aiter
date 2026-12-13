@@ -7,6 +7,10 @@ import re
 import subprocess
 import sys
 
+# The siblings below are imported as top-level modules, which only resolves once
+# this directory is on sys.path. aiter.jit.core adds it, but chip_info is also
+# imported without jit.core (AITER_TRITON_ONLY=1, aiter.ops.triton).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from build_targets import (
     _LEGACY_CU_NUM_TO_GFX,  # noqa: F401 - preserve the legacy import path
     GFX_MAP,
@@ -143,9 +147,7 @@ def get_gfx_runtime() -> str:
 
             if torch.version.hip is None or not torch.cuda.is_available():
                 raise
-            gfx_arch = (
-                torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0].lower()
-            )
+            gfx_arch = get_gfx_runtime_for_device(0)
     supported = set(GFX_MAP.values())
     if gfx_arch not in supported:
         raise KeyError(
@@ -153,6 +155,18 @@ def get_gfx_runtime() -> str:
             f"Supported architectures: {sorted(supported)}"
         )
     return gfx_arch
+
+
+def get_gfx_runtime_for_device(device=None) -> str:
+    """Return the selected Torch device's exact runtime architecture.
+
+    None (or an unindexed CUDA device) follows the current device each call,
+    so this query must not use the node-wide get_gfx_runtime cache. Device
+    errors propagate. Build-time GPU_ARCHS does not affect this query.
+    """
+    import torch
+
+    return torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0].lower()
 
 
 def _parse_asic_revision(value: str) -> int:
@@ -660,6 +674,8 @@ def _get_pci_chip_id(device_id=None):
 
 
 MI308_CHIP_IDS = {0x74A2, 0x74A8, 0x74B6, 0x74BC}
+# MI325X and MI325X VF (SR-IOV guests); same gfx942 / 304 CU as MI300X (0x74A1).
+MI325X_CHIP_IDS = {0x74A5, 0x74B9}
 # MI300A is the gfx942 APU: 228 CUs and 6 XCCs, against MI300X's 304 and 8.
 MI300A_CHIP_IDS = {0x74A0}
 
