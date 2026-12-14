@@ -341,10 +341,11 @@ def compile_pa_decode_tile(
     of P CTAs (see ``compile_gfx1250_pa_decode``); plans must give every
     sequence at most P tasks. ``live_slots`` (gfx1250) bounds the plan slots
     that hold a task: multi-query FP8/BF16 plan-slot grids whose bound is at
-    most half the capacity, and multi-query BF16 plan-slot grids at any
-    bound, launch split-major (``Gfx1250Traits.split_major``), all KV heads
-    and query splits of a slot together. It orders the launch only; the
-    output does not depend on it.
+    most half the capacity, multi-query BF16 plan-slot grids at any bound,
+    and MXFP4 query-split plan-slot grids of at most MXFP4_GFX1250_ROWS rows
+    a CTA whose bound is at most half the capacity launch split-major
+    (``Gfx1250Traits.split_major``), all KV heads and query splits of a slot
+    together. It orders the launch only; the output does not depend on it.
 
     Pages past the sequence are pinned to block 0 and the unwritten tail of the
     last owned page is read as is. On gfx942/gfx950 with ``mask_unowned_kv``
@@ -1118,6 +1119,23 @@ def gfx1250_tile_traits(
         split_major = 8
     elif sparse_slots and query_splits == 1:
         split_major = 1
+    # MXFP4 plan-slot grids, those whose CTAs run two slots included, do so
+    # when at most half live and split into query tiles that run two CTAs a
+    # CU. Fuller grids gain nothing or lose slightly, and the splits of
+    # one-CTA-a-CU tiles (48 rows) lose. A fused grid holds one CTA per two
+    # slots, so its CTA count is what must be a multiple of 8.
+    mxfp4_ctas = (work_capacity + 1) // 2 if fuse_tasks > 1 else work_capacity
+    if (
+        mxfp4
+        and not plan_free
+        and not cluster_merge
+        and query_splits > 1
+        and query_length * query_group_size // query_splits <= MXFP4_GFX1250_ROWS
+        and live_slots is not None
+        and 2 * live_slots <= work_capacity < 2**16
+        and mxfp4_ctas % 8 == 0
+    ):
+        split_major = 8
     # Two-page FP8 steps pay off with one CTA per CU, or when CTAs run several
     # tiles; two-CTA grids of one-tile tasks lose overlap.
     wide_pages = one_cta_grid or (
@@ -1346,9 +1364,7 @@ def compile_gfx1250_pa_decode(t):
         raise NotImplementedError(
             "gfx1250 PA decode query/KV tiles exceed LDS capacity"
         )
-    if t.split_major and (
-        t.cluster_merge or t.direct_output or t.plan_free or t.fuse_tasks > 1
-    ):
+    if t.split_major and (t.cluster_merge or t.direct_output or t.plan_free):
         raise ValueError("split_major launches plan-slot grids only")
     if t in _GFX1250_PA_DECODE_CACHE:
         return _GFX1250_PA_DECODE_CACHE[t]
@@ -1418,8 +1434,9 @@ def compile_gfx1250_pa_decode(t):
         )
 
         def block_slot():
-            # The CTA's plan slot, sequence or cluster CTA; split-major grids
-            # put it on z, in groups of t.split_major slots on x.
+            # The CTA's plan slot (slot pair when fused), sequence or cluster
+            # CTA; split-major grids put it on z, in groups of t.split_major
+            # on x.
             slot = fx.Int32(gpu.block_id("z" if t.split_major else "x"))
             if const_expr(t.split_major > 1):
                 slot = slot * t.split_major + fx.Int32(gpu.block_id("x"))

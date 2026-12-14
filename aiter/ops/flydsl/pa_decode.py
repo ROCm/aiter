@@ -702,6 +702,9 @@ def _pa_decode_mxfp4(
             wave_pairs=wave_pairs,
             wave_dims=wave_dims,
             query_splits=splits if gfx1250 else None,
+            # A sequence's tasks take at most `partitions` slots; the length
+            # bound (block-table capacity without max_context_length) holds.
+            live_slots=num_seqs * partitions if gfx1250 else None,
         )
     pmax = psum = pout = output
     if not direct:

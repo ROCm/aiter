@@ -1591,9 +1591,10 @@ class Gfx1250Traits:
     # plan's live tasks need more CTAs than this.
     resident_ctas: int = 0
     # Split-major plan-slot grid (gfx1250_tile_traits). 0 launches slot-major,
-    # (capacity, KV heads * query splits, 1); n > 0 launches
-    # (n, KV heads * query splits, capacity / n): the head and query split
-    # stay on grid y and the plan slot is z * n + x.
+    # (CTAs, KV heads * query splits, 1), where CTAs is the capacity, or
+    # (capacity + 1) // 2 when a CTA runs two slots (fuse_tasks); n > 0
+    # launches (n, KV heads * query splits, CTAs / n): the head and query split
+    # stay on grid y and the CTA's slot index is z * n + x.
     split_major: int = 0
 
     WAVE = 32
