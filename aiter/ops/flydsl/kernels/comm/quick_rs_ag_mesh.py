@@ -31,7 +31,7 @@ dword whose two halves are the NaN ``0xFFFF`` goes out as ``0x7FFF7FFF``, which
 is still two NaNs, so it is never the sentinel; a rank adds its own share that
 way too. A NaN of the sum comes out as ``0x7FC0``, whatever its payloads.
 ``raw`` moves bytes of any dtype bit for bit: an all-ones dword goes out as 0
-with its bit set in an escape word, one per thread quartet, which the reader
+with its bit set in an escape word, one per thread octet, which the reader
 polls with the data.
 
 **Own share.** The reduce-scatter adds its own slice exactly by default. With
@@ -43,10 +43,14 @@ both ranks quantize the same groups.
 
 **Inbox.** One inbox and one colour array serve every kernel an engine
 builds, whatever its op, codec or halo variant. The inbox is ``BUFFERS``
-regions. Each region has one slot per (block, source), sized for the widest
+regions. Each region has one slot per (source, block), sized for the widest
 codec, so round ``r`` only ever touches region ``r % BUFFERS``. The colour of
 a block is its next round's region. It persists across launches, so any
 sequence of calls is legal: RS after RS, AG after AG, any interleaving.
+Source-major slots make one source's pushes into a region one run of
+consecutive slots. Block-major slots, which interleave the sources, made the
+kernels slower. The fanout runs at the rate the fabric takes pushes, and that 
+rate drops when the slots of the sources interleave.
 
 Why three regions suffice. Per block, a round is: pack, push, poll and re-arm.
 A peer finishes round ``r`` only with our push of ``r``, so it pushes
@@ -123,6 +127,8 @@ RS_AG_CODECS = ("bf16", "int4", "int5", "int6", "int8", "raw")
 RS_CODECS = tuple(c for c in RS_AG_CODECS if c != "raw")
 # Inbox regions; see the module docstring.
 BUFFERS = 3
+# World sizes whose fanout runs peer-major.
+PEER_MAJOR_WORLDS = (8,)
 # Every byte of an armed inbox.
 INBOX_FILL = LAMPORT_FILL_BYTE
 # The only inbox this build supports: gfx950 on xGMI.
@@ -135,9 +141,11 @@ GROUP_GRAIN = 32
 # The extent of a layout's outermost mode, which no index decodes past. Its
 # modulo is not folded (FlyDSL 0.5.5): a few VALU per decode.
 UNBOUNDED = 2**31 - 1
-# Threads that share one escape word of the ``raw`` codec, 4 bits each: the
-# word's top half stays zero, so it is never the sentinel.
-RAW_SHARE = 4
+# Threads that share one escape word of the ``raw`` codec, 4 bits each.
+RAW_SHARE = 8
+# The escape word of an octet whose 32 dwords are all ones: the last dword's
+# bit clear.
+RAW_ALL_ONES = 0x7FFFFFFF
 
 
 def rs_ag_codec(name: str, block: int):
@@ -150,7 +158,7 @@ def rs_ag_codec(name: str, block: int):
         return dataclasses.replace(table["fp16"], name="bf16")
     if name == "raw":
         # The four dense planes, then the escape plane: one i32 per thread
-        # quartet (``_raw_escape``). 4.25*block i32, 4352 B and 68 sectors at
+        # octet (``_raw_escape``). 4.125*block i32, 4224 B and 66 sectors at
         # block 256.
         return dataclasses.replace(
             table["fp16"], name="raw", rank_tile_i32=4 * block + block // RAW_SHARE
@@ -289,7 +297,7 @@ def make_quick_rs_ag_kernel(
     policy = _INBOX_POLICY[INBOX_MEMORY]
     payload_policy = policy["payload"]
     release_scope = policy["release"]
-    sector_fastest = policy["fanout"] != "peer"
+    sector_fastest = policy["fanout"] != "peer" and world_size not in PEER_MAJOR_WORLDS
     rearm_cm = lamport_rearm_modifier(INBOX_MEMORY)
     stripes = fanout_stripes(c.n_sectors, min(8, quads_per_block // n_push))
     slot = slot_i32(world_size, block)
@@ -337,11 +345,11 @@ def make_quick_rs_ag_kernel(
             ((rank_atoms, n_push), c.rank_tile_i32),
             ((c.rank_tile_i32, rank_atoms * c.rank_tile_i32), 1),
         )
-        # The inbox: (region, block, source) slots of the widest codec, each
+        # The inbox: (region, source, block) slots of the widest codec, each
         # holding this codec's rank-atom packets.
         wire_layout = fx.make_layout(
-            (BUFFERS, grid, world_size, rank_atoms, c.rank_tile_i32),
-            (grid * world_size * slot, world_size * slot, slot, c.rank_tile_i32, 1),
+            (BUFFERS, world_size, grid, rank_atoms, c.rank_tile_i32),
+            (world_size * grid * slot, grid * slot, slot, c.rank_tile_i32, 1),
         )
         allocator = fx.SharedAllocator()
         lds = allocator.allocate(PackStorage).peek()
@@ -422,7 +430,7 @@ def make_quick_rs_ag_kernel(
 
         def _wire_i32(buf, src, k, vec_idx=0):
             """i32 offset of *vec_idx* in packet *k* from *src* in region *buf*."""
-            coord = (buf, bid, fx.Int32(src), fx.Int32(k), fx.Int32(vec_idx))
+            coord = (buf, fx.Int32(src), bid, fx.Int32(k), fx.Int32(vec_idx))
             return fx.get_scalar(fx.crd2idx(coord, wire_layout))
 
         esc_lane = tid & fx.Int32(RAW_SHARE - 1)
@@ -431,17 +439,22 @@ def make_quick_rs_ag_kernel(
 
         def _raw_escape(atom):
             """``raw``: *atom*'s dwords with each all-ones one sent as 0, and
-            the quartet's escape word, bit ``4*q + j`` for dword ``j`` of
-            lane ``q``. Every lane of the quartet computes the same word."""
+            the octet's escape word, bit ``4*q + j`` for dword ``j`` of lane
+            ``q``. Every lane of the octet computes the same word. An octet
+            of all ones sends ``RAW_ALL_ONES`` and its dwords as 1."""
             ones = fx.Int32(LAMPORT_SENTINEL)
-            words, mask = [], fx.Int32(0)
+            hits, mask = [], fx.Int32(0)
             for j in range_constexpr(4):
                 hit = atom[j] == ones
-                words.append(hit.select(fx.Int32(0), atom[j]))
+                hits.append(hit)
                 mask = mask | hit.select(fx.Int32(1 << j), fx.Int32(0))
             esc = mask << (esc_lane * fx.Int32(4))
-            esc = esc | fx.Int32(gpu.shuffle_xor(esc, 1, WAVE))
-            esc = esc | fx.Int32(gpu.shuffle_xor(esc, 2, WAVE))
+            for d in range_constexpr(RAW_SHARE.bit_length() - 1):
+                esc = esc | fx.Int32(gpu.shuffle_xor(esc, 1 << d, WAVE))
+            all_ones = esc == ones
+            fill = all_ones.select(fx.Int32(1), fx.Int32(0))
+            words = [hits[j].select(fill, atom[j]) for j in range_constexpr(4)]
+            esc = all_ones.select(fx.Int32(RAW_ALL_ONES), esc)
             return tuple(words), esc
 
         def _quant(atom):
@@ -511,13 +524,22 @@ def make_quick_rs_ag_kernel(
             lamport_rearm_dwords(inbox, rearm, rearm_cm)
             polled = {}
             for i, key in enumerate(keys):
-                mask = got[5 * i + 4].shrui(esc_lane * fx.Int32(4))
+                esc = got[5 * i + 4]
+                mask = esc.shrui(esc_lane * fx.Int32(4))
                 words = [
                     ((mask & fx.Int32(1 << j)) != fx.Int32(0)).select(
                         fx.Int32(LAMPORT_SENTINEL), got[5 * i + j]
                     )
                     for j in range_constexpr(4)
                 ]
+                # The octet's last dword under ``RAW_ALL_ONES``: its lane's
+                # first dword is escaped, and came as 1 rather than 0.
+                last_ones = (
+                    (esc_lane == fx.Int32(RAW_SHARE - 1))
+                    & (esc == fx.Int32(RAW_ALL_ONES))
+                    & (got[5 * i] == fx.Int32(1))
+                )
+                words[3] = last_ones.select(fx.Int32(LAMPORT_SENTINEL), words[3])
                 polled[key] = (words, None)
             return polled
 
