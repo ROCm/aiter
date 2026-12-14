@@ -370,16 +370,17 @@ def build_sparse_mla_decode_fp8ds_module(
         w,
         idx_width: fx.Constexpr[int],
     ):
+        r_lane = lane // 4
+        member = lane % 4
+        grp_lane = w + r_lane * waves
+        slot_off = (grp_lane < 16).select(grp_lane * 4 + member, fx.Int32(0))
+        slots = slot_at(idx, stride_col, pos + fx.Int64(slot_off), pos, end, idx_width)
         for r in range_constexpr((16 + waves - 1) // waves):
             group = w + r * waves
             if group < 16:
                 first = group * 4
-                member = lane % 4
-                slots = slot_at(
-                    idx, stride_col, pos + fx.Int64(first + member), pos, end, idx_width
-                )
                 row = first + lane // 8
-                slot = _permute(lane // 8, slots)
+                slot = _permute(r * 4 + lane // 8, slots)
                 slot = (slot >= 0).select(slot, fallback)
                 offset = (lane % 8) * 16
                 src = kv + fx.Int64(slot) * RECORD_BYTES + fx.Int64(offset)

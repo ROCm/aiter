@@ -35,6 +35,12 @@ _STAGE0 = ((12, 2048), (96, 256), (16, 2048), (128, 2048))
 
 
 def _cache(n, gen):
+    if n > 32768:
+        out = torch.empty((n, _RECORD_BYTES), dtype=torch.uint8, device="cuda")
+        for start in range(0, n, 32768):
+            end = min(start + 32768, n)
+            out[start:end] = _cache(end - start, gen)
+        return out
     latent = (torch.randn(n, 512, device="cuda", generator=gen) * 0.5).to(
         torch.float8_e4m3fn
     )
@@ -48,6 +54,11 @@ def _cache(n, gen):
     )
 
 
+def _require(cond, detail):
+    if not cond:
+        raise AssertionError(detail)
+
+
 def _q(tokens, heads, gen, gain=1.0):
     return (
         torch.randn(tokens, heads, 576, device="cuda", generator=gen) * gain
@@ -56,6 +67,14 @@ def _q(tokens, heads, gen, gain=1.0):
 
 def run_torch(q, kv, indices, lengths=None, softmax_scale=_SCALE):
     raw = kv.reshape(-1, _RECORD_BYTES)
+    valid = indices >= 0
+    if lengths is not None:
+        valid &= torch.arange(indices.shape[1], device=q.device) < lengths[:, None]
+    ids = torch.where(valid, indices.long(), 0)
+    if raw.shape[0] > 0 and ids.numel() > 0 and raw.shape[0] > ids.numel():
+        uniq, inv = torch.unique(ids, return_inverse=True)
+        raw = raw[uniq]
+        ids = inv
     latent = (
         raw[:, :512]
         .contiguous()
@@ -68,10 +87,6 @@ def run_torch(q, kv, indices, lengths=None, softmax_scale=_SCALE):
     rope = raw[:, 528:].contiguous().view(torch.bfloat16).double()
     value = (latent * scale[..., None]).flatten(1)
     key = torch.cat((value, rope), dim=1)
-    valid = indices >= 0
-    if lengths is not None:
-        valid &= torch.arange(indices.shape[1], device=q.device) < lengths[:, None]
-    ids = torch.where(valid, indices.long(), 0)
     scores = (q.double() @ key[ids].transpose(1, 2)) * softmax_scale
     scores = scores.masked_fill(~valid[:, None, :], float("-inf"))
     lse = scores.logsumexp(dim=-1)
@@ -88,24 +103,24 @@ def _check(got, ref, name, return_lse=True):
     out, lse = got
     ref_out, ref_lse = ref
     err = checkAllclose(ref_out.float(), out.float(), rtol=2e-2, atol=1e-3, msg=name)
-    assert err == 0, (name, err)
+    _require(err == 0, (name, err))
     live = torch.isfinite(ref_lse)
-    assert torch.equal(out[~live], torch.zeros_like(out[~live])), name
+    _require(torch.equal(out[~live], torch.zeros_like(out[~live])), name)
     if live.any():
         # A mean over the batch can hide one wrong head or query row.
         delta = (out.double() - ref_out)[live].norm(dim=-1)
         ref_norm = ref_out[live].norm(dim=-1)
         denom = torch.where(ref_norm > 0, ref_norm, torch.ones_like(ref_norm))
         rel = delta / denom
-        assert rel.max() < 1e-2, (name, rel.max().item())
+        _require(rel.max() < 1e-2, (name, rel.max().item()))
     if return_lse:
-        assert torch.isneginf(lse[~live]).all(), name
+        _require(torch.isneginf(lse[~live]).all(), name)
         err_lse = checkAllclose(
             ref_lse.float(), lse, rtol=1e-4, atol=1e-3, msg=f"{name} LSE"
         )
-        assert err_lse == 0, (name, err_lse)
+        _require(err_lse == 0, (name, err_lse))
     else:
-        assert lse is None, name
+        _require(lse is None, name)
     return err
 
 
@@ -212,6 +227,43 @@ def _head_groups_strided_graph(gen):
         _check(csr, run_torch(q, kv, slots), "B=1, H=128, strided graph replay")
         _equal(csr, dense)
     assert storage[..., :2].isnan().all() and storage[..., 514:].isnan().all()
+
+    # B>1 short-K auto-dispatch routes H=96 to H=16 head groups with S=1.
+    q4 = torch.empty((4, 96, 580), dtype=torch.bfloat16, device="cuda")[..., 2:578]
+    q4.copy_(_q(4, 96, gen))
+    slots4 = torch.randint(
+        0, len(kv), (4, 128), dtype=torch.int32, device=q4.device, generator=gen
+    )
+    slots4[1, 64:] = -1
+    iptr4 = torch.arange(5, dtype=torch.int32, device=q4.device) * 128
+    storage4 = torch.full(
+        (2, 4, 96, 516), float("nan"), dtype=q4.dtype, device=q4.device
+    )
+    csr4_out, dense4_out = storage4[..., 2:514].unbind(0)
+    warmup(
+        heads=(96,),
+        index_modes=("csr", "dense"),
+        has_invalid=(True,),
+        num_splits=(1,),
+        return_lse=(True,),
+        index_dtypes=((torch.int32, torch.int32),),
+    )
+    graph4 = torch.cuda.CUDAGraph()
+    with (
+        patch(
+            "flydsl.compiler.compile", side_effect=AssertionError("JIT during capture")
+        ),
+        torch.cuda.graph(graph4),
+    ):
+        csr4 = decode(q4, kv, iptr4, slots4.flatten(), out=csr4_out, return_lse=True)
+        dense4 = decode(q4, kv, indices=slots4, out=dense4_out, return_lse=True)
+    for _ in range(2):
+        q4.copy_(_q(4, 96, gen))
+        slots4[0, 3] = (slots4[0, 3] + 1) % len(kv)
+        graph4.replay()
+        _check(csr4, run_torch(q4, kv, slots4), "B=4, H=96, short-K grouped graph")
+        _equal(csr4, dense4)
+    assert storage4[..., :2].isnan().all() and storage4[..., 514:].isnan().all()
 
 
 def _high_scale_splitk():
@@ -690,14 +742,64 @@ def _cold_hbm_rounds(candidates, flush_buf):
     )
 
 
+def _cold_unique_pool_rows(max_draws):
+    l2_bytes = getattr(torch.cuda.get_device_properties(0), "L2_cache_size", 0) or 0
+    min_rows = max(
+        1 << 20,
+        16 * max_draws,
+        math.ceil(4 * l2_bytes / _RECORD_BYTES) if l2_bytes else 0,
+    )
+    return 1 << (min_rows - 1).bit_length()
+
+
+def _build_shared_cold_pool(max_draws):
+    pool_rows = _cold_unique_pool_rows(max_draws)
+    pool_bytes = pool_rows * _RECORD_BYTES
+    # Conservative VRAM preflight: pool + 512 MiB flush + compact FP64 ref + graph workspaces.
+    est_bytes = pool_bytes + 512 * 1024 * 1024 + max_draws * 16384 + 512 * 1024 * 1024
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if est_bytes > int(free_bytes * 0.70) or (free_bytes - est_bytes) < (2 << 30):
+        raise RuntimeError(
+            f"Insufficient free VRAM ({free_bytes / (1 << 30):.2f} GiB) for "
+            f"cold-unique pool ({pool_rows} rows, est {est_bytes / (1 << 30):.2f} GiB)"
+        )
+    gen = torch.Generator(device="cuda").manual_seed(42)
+    return _cache(pool_rows, gen).unsqueeze(1)
+
+
 @benchmark()
-def bench_decode(tokens, heads, topk, triton_decode=None, *, flush_buf=None):
+def bench_decode(
+    tokens,
+    heads,
+    topk,
+    triton_decode=None,
+    *,
+    flush_buf=None,
+    shared_kv=None,
+    unique_indices=False,
+):
     gen = torch.Generator(device="cuda").manual_seed(42)
     q = _q(tokens, heads, gen)
-    kv = _cache(max(2048, topk), gen).unsqueeze(1)
-    idx = torch.randint(
-        0, kv.shape[0], (tokens, topk), dtype=torch.int32, device="cuda", generator=gen
+    kv = (
+        shared_kv
+        if shared_kv is not None
+        else _cache(max(2048, topk), gen).unsqueeze(1)
     )
+    if unique_indices:
+        draws = tokens * topk
+        _require(draws <= kv.shape[0], f"draws {draws} > pool rows {kv.shape[0]}")
+        idx = torch.randperm(
+            kv.shape[0], dtype=torch.int32, device="cuda", generator=gen
+        )[:draws].view(tokens, topk)
+    else:
+        idx = torch.randint(
+            0,
+            kv.shape[0],
+            (tokens, topk),
+            dtype=torch.int32,
+            device="cuda",
+            generator=gen,
+        )
     out = torch.full((tokens, heads, 512), float("nan"), dtype=q.dtype, device=q.device)
     ref = run_torch(q, kv, idx)
     cold_hbm = flush_buf is not None
@@ -727,20 +829,19 @@ def bench_decode(tokens, heads, topk, triton_decode=None, *, flush_buf=None):
             ).squeeze(0),
             None,
         )
-    ret = {"gfx": get_gfx_runtime()}
+    ret = {"gfx": get_gfx_runtime(), "pool_rows": kv.shape[0]}
     flops = 2 * tokens * heads * topk * (576 + 512)
     nbytes = tokens * (heads * (576 + 512) * 2 + topk * (_RECORD_BYTES + 4))
     if cold_hbm:
         for name, fn in candidates.items():
             ret[f"{name} err"] = _check(fn(), ref, name, return_lse=False)
-        assert torch.equal(out, csr_out), (tokens, heads, topk)
+        _require(torch.equal(out, csr_out), (tokens, heads, topk))
         rounds, replayed = _cold_hbm_rounds(candidates, flush_buf)
         for name, got in replayed.items():
             ret[f"{name} err"] = _check(got, ref, f"{name} replay", return_lse=False)
-        assert torch.equal(replayed["flydsl_dense"][0], replayed["flydsl_csr"][0]), (
-            tokens,
-            heads,
-            topk,
+        _require(
+            torch.equal(replayed["flydsl_dense"][0], replayed["flydsl_csr"][0]),
+            (tokens, heads, topk),
         )
     for name, fn in candidates.items():
         if cold_hbm:
@@ -830,6 +931,56 @@ def test_head_groups_dispatch():
             )
             assert reducer.args[0] is reduce.return_value
             run.reset_mock()
+
+        # Short-K (<=256) B>1 head-group S=1 dispatch scales with CU count and respects overrides.
+        short_cases = [
+            (96, 32, 96, 256, "dense", None, 16, 6, False),
+            (96, 32, 96, 256, "csr", None, 16, 6, False),
+            (96, 32, 96, 256, "dense_len", None, 16, 6, False),
+            (96, 64, 96, 256, "dense", None, 96, 1, False),
+            (192, 64, 96, 256, "dense", None, 16, 6, False),
+            (96, 32, 96, 256, "dense", 2, 96, 1, True),
+            (96, 32, 96, 512, "dense", None, 96, 1, True),
+        ]
+        for (
+            cu,
+            b,
+            h,
+            k,
+            mode,
+            splits,
+            kernel_heads,
+            groups,
+            expect_split,
+        ) in short_cases:
+            with patch.object(mla, "_device_cu_num", return_value=cu):
+                q = torch.empty((b, h, 576), dtype=torch.bfloat16, device=kv.device)
+                slots = torch.zeros((b, k), dtype=torch.int32, device=kv.device)
+                if mode == "csr":
+                    indptr = (
+                        torch.arange(b + 1, dtype=torch.int32, device=kv.device) * k
+                    )
+                    decode(q, kv, indptr, slots.flatten(), num_splits=splits)
+                else:
+                    lengths = slots.new_full((b,), k) if mode == "dense_len" else None
+                    decode(q, kv, indices=slots, topk_length=lengths, num_splits=splits)
+                launch.assert_called_with(
+                    arch,
+                    False,
+                    q.get_device(),
+                    kernel_heads,
+                    mode,
+                    True,
+                    expect_split,
+                    False,
+                )
+                assert len(run.call_args_list) == (2 if expect_split else 1)
+                producer = run.call_args_list[0]
+                assert (
+                    producer.args[0] is launch.return_value
+                    and producer.args[9] == groups
+                )
+                run.reset_mock()
 
 
 def test_refused_calls_cpu():
@@ -957,6 +1108,12 @@ def main():
         "--cold-hbm", action="store_true", help="Flush 512 MiB before each graph replay"
     )
     parser.add_argument(
+        "--pool-mode",
+        choices=("cold-unique", "small-flushed"),
+        default="cold-unique",
+        help="KV pool regime for --cold-hbm (default: large unique-gather pool)",
+    )
+    parser.add_argument(
         "--skip-tests",
         action="store_true",
         help="Run only the benchmark and its checks",
@@ -1005,23 +1162,48 @@ def main():
     batches = args.batch or (1, 8, 32, 64)
     if args.cold_hbm:
         # The PR's 14-shape table omits B=8 for H=16 and H=96.
-        cases = (
+        cases = [
             (t, h, k)
             for h, k in shapes
             for t in batches
             if args.batch is not None or t != 8 or h in (12, 128)
-        )
+        ]
     else:
-        cases = ((t, h, k) for t, (h, k) in itertools.product(batches, shapes))
+        cases = [(t, h, k) for t, (h, k) in itertools.product(batches, shapes)]
+    use_unique = args.cold_hbm and args.pool_mode == "cold-unique"
+    shared_kv = (
+        _build_shared_cold_pool(max((t * k for t, _, k in cases), default=2048))
+        if use_unique
+        else None
+    )
     rows = [
-        bench_decode(t, h, k, triton_sparse_mla_decode_splitk, flush_buf=flush_buf)
+        bench_decode(
+            t,
+            h,
+            k,
+            triton_sparse_mla_decode_splitk,
+            flush_buf=flush_buf,
+            shared_kv=shared_kv,
+            unique_indices=use_unique,
+        )
         for t, h, k in cases
     ]
-    table = pd.DataFrame(rows).drop(columns="flush_buf", errors="ignore")
+    table = pd.DataFrame(rows).drop(
+        columns=["flush_buf", "shared_kv", "unique_indices"], errors="ignore"
+    )
     title = "Sparse MLA decode"
     if args.cold_hbm:
         table = table.drop(columns="triton_decode", errors="ignore")
-        title += " (cold-HBM HIPGraph; median and range of five round medians)"
+        if use_unique:
+            title += (
+                " (large-pool unique-gather HIPGraph with 512 MiB pre-replay flush; "
+                "median and range of five round medians)"
+            )
+        else:
+            title += (
+                " (flushed 2048-row small-pool HIPGraph; "
+                "median and range of five round medians)"
+            )
     aiter.logger.info("%s:\n%s", title, table.to_markdown(index=False))
 
 

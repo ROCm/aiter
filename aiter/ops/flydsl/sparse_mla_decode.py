@@ -405,17 +405,27 @@ def flydsl_sparse_mla_decode_fp8ds(
         stride_idx = indices.stride(0)
     device = q.get_device()
     arch = _device_arch(device)
+    cu_num = _device_cu_num(device)
+    split_topk = topk if expected_topk is None else max(1, min(topk, expected_topk))
     kernel_heads, head_groups = heads, 1
     if tokens == 1 and heads in _HEAD_GROUPED_COUNTS:
         kernel_heads, head_groups = 16, heads // 16
+    elif (
+        num_splits is None
+        and heads in _HEAD_GROUPED_COUNTS
+        and split_topk <= 4 * BLOCK_N
+        and 1 < tokens < cu_num
+        and tokens * (heads // 16) <= 2 * cu_num
+    ):
+        # Short-K grouped S=1 fills CUs with lower-VGPR H=16 CTAs and skips Phase 2.
+        kernel_heads, head_groups, num_splits = 16, heads // 16, 1
     if num_splits is None:
-        split_topk = topk if expected_topk is None else max(1, min(topk, expected_topk))
         waves_per_cta = 4 if kernel_heads <= 16 else kernel_heads // 16
         ctas_per_cu = 3 if kernel_heads <= 16 else (2 if kernel_heads <= 64 else 1)
         num_splits = auto_num_splits(
             tokens,
             split_topk,
-            _device_cu_num(device),
+            cu_num,
             waves_per_cta=waves_per_cta,
             ctas_per_cu=ctas_per_cu,
         )
