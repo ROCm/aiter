@@ -73,6 +73,19 @@ struct SplitArgs {
 };
 static_assert(sizeof(SplitArgs) == 64);
 
+// Stream-K kernels run gridDim.x resident workgroups over the tile-major list
+// of (output tile, K tile) iterations. A workgroup that continues a tile
+// started by another one writes its FP32 partial tile to partials[blockIdx.x]
+// and raises flags[blockIdx.x]; the workgroup holding the tile's first K tile
+// adds those partials in K order, lowers the flags and stores the output.
+// flags start zeroed and are zero again after every launch.
+struct StreamKArgs {
+    Args base;
+    float* partials;
+    int32_t* flags;
+};
+static_assert(sizeof(StreamKArgs) == 72);
+
 struct SplitReduceArgs {
     const float* partials;
     hip_bfloat16* out;

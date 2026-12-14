@@ -35,6 +35,14 @@ class _SplitArgs(ct.Structure):
     ]
 
 
+class _StreamKArgs(ct.Structure):
+    _fields_ = [
+        ("base", _Args),
+        ("partials", ct.c_void_p),
+        ("flags", ct.c_void_p),
+    ]
+
+
 class _SplitReduceArgs(ct.Structure):
     _fields_ = [
         ("partials", ct.c_void_p),
@@ -50,6 +58,9 @@ Tile = tuple[int, int] | tuple[int, int, str]
 # FP32 split-K partials, one buffer per device and stream so that concurrent
 # streams never share one.
 _split_workspace: dict[tuple[int, int], torch.Tensor] = {}
+# Stream-K partial tiles and flags per device and stream. The flags are zero
+# again after every launch, so they are zeroed once when allocated.
+_stream_k_workspace: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
 # (largest M, tile) for shapes missing from the dispatch tables.
 _DEFAULT_TILES: tuple[tuple[int, Tile], ...] = (
@@ -89,6 +100,8 @@ def _manifest_tiles(path: Path, layout: str) -> dict[tuple[int, int, str], int]:
             variant += f"_st{entry['stages']}"
         if entry.get("split_k"):
             variant += "_sk"
+        if entry.get("stream_k"):
+            variant += "_pk"
         tiles[(entry["tile"][0], entry["tile"][1], variant)] = wm * wn * wk * 64
     return tiles
 
@@ -125,6 +138,22 @@ def _default_tile(m: int, n: int, k: int, layout: str) -> Tile:
         if m <= limit:
             return tile
     return _DEFAULT_TILES[-1][1]
+
+
+def _stream_k_buffers(device: torch.device, stream: int, floats: int, workgroups: int):
+    key = (device.index, stream)
+    partials, flags = _stream_k_workspace.get(key, (None, None))
+    if partials is None or partials.numel() < floats:
+        partials = torch.empty(floats, dtype=torch.float32, device=device)
+    if flags is None or flags.numel() < workgroups:
+        flags = torch.zeros(workgroups, dtype=torch.int32, device=device)
+    _stream_k_workspace[key] = (partials, flags)
+    return partials, flags
+
+
+@lru_cache(maxsize=None)
+def _cu_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 def _resolve_kernel(
@@ -206,6 +235,9 @@ def fp8_fp4_gemm_nt(
     output tile. They write FP32 partials to a cached per-stream workspace
     and a second kernel adds them in split order, so results are
     reproducible. With ``tile`` omitted the shape table supplies the split count.
+    Variants ending in ``_pk`` run stream-K: one resident workgroup per CU
+    takes an equal share of all (tile, K tile) iterations, and partial tiles
+    are added in K order inside the kernel, also reproducibly.
     """
     return _fp8_fp4_gemm(a, b, out, tile, "nt", splits)
 
@@ -334,6 +366,12 @@ def _fp8_fp4_gemm(
             launch_co(reduce, (-(-m * n // 4 // 256), 1, 1), (256, 1, 1), reduce_args, stream)
         elif splits == 1:
             launch_co(function, (grid_x, grid_y, 1), (block_size, 1, 1), _SplitArgs(args, None), stream)
+        elif symbol.endswith("_pk"):
+            # One resident workgroup per CU at most; never more than there is work.
+            workgroups = min(_cu_count(x.device.index), grid_x * grid_y * (k // 128))
+            partials, flags = _stream_k_buffers(x.device, stream, workgroups * tile_m * tile_n, workgroups)
+            stream_args = _StreamKArgs(args, partials.data_ptr(), flags.data_ptr())
+            launch_co(function, (workgroups, 1, 1), (block_size, 1, 1), stream_args, stream)
         else:
             launch_co(function, (grid_x, grid_y, 1), (block_size, 1, 1), args, stream)
     return out

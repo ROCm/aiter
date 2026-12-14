@@ -7,6 +7,7 @@
 ``"split_k"`` entries take ``SplitArgs`` and split K over ``gridDim.z``; their
 code object also holds ``<symbol>_reduce``, which sums the partials.
 ``"stages"`` sets the LDS ring depth (default 3).
+``"stream_k"`` entries take ``StreamKArgs`` and run a persistent stream-K grid.
 
 Entries with ``"pin"`` fix registers with [[clang::amdgpu_pin_*]], which only
 the amdgpu-pin-op-dst LLVM understands. Pass its bin directory with
@@ -56,6 +57,18 @@ void {symbol}_reduce(opus_a8w4_nt::SplitReduceArgs args) {{
 }}
 """
 
+_STREAMK_STUB = """#include "gfx950/opus_gemm_pipeline_a8w4_nt_gfx950.cuh"
+extern "C" __global__ __launch_bounds__({threads})
+void {symbol}(opus_a8w4_nt::StreamKArgs args) {{
+#if defined(__gfx950__)
+    using namespace opus_a8w4_nt_pipe;
+    gemm_stream_k<Traits<{bm}, {bn}, {wm}, {wn}, {wk}, {group_m}, {xcd}, {pin}, {late}, {nn}, false, {stages}, true>>(args);
+#else
+    (void)args;
+#endif
+}}
+"""
+
 _DECODE_STUB = """#include "gfx950/opus_gemm_pipeline_a8w4_nt_decode_gfx950.cuh"
 extern "C" __global__ __launch_bounds__(256)
 void {symbol}(opus_a8w4_nt::Args args) {{
@@ -85,6 +98,8 @@ def variant_of(entry: dict) -> str:
         variant += f"_st{entry['stages']}"
     if entry.get("split_k"):
         variant += "_sk"
+    if entry.get("stream_k"):
+        variant += "_pk"
     return variant
 
 
@@ -109,7 +124,9 @@ def source_of(entry: dict) -> str:
         raise ValueError("the a8w4 NT pipeline uses BK = 128")
     if entry.get("pin") not in (None, "quadrant"):
         raise ValueError(f"unknown pin layout {entry['pin']!r}")
-    stub = _SPLIT_STUB if entry.get("split_k") else _PIPE_STUB
+    if entry.get("stream_k") and (entry.get("split_k") or wk != 1 or entry.get("xcd_order") or entry.get("pin")):
+        raise ValueError("stream-K tiles need waves[2] == 1 and no split_k, xcd_order or pin")
+    stub = _STREAMK_STUB if entry.get("stream_k") else _SPLIT_STUB if entry.get("split_k") else _PIPE_STUB
     return stub.format(
         threads=wm * wn * wk * 64, symbol=symbol, bm=bm, bn=bn, wm=wm, wn=wn, wk=wk,
         group_m=entry.get("group_m", 16),

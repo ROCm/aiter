@@ -9,6 +9,7 @@
 // NN kernels get the same B transposed to [K, N/2] and skip shapes with N % 32.
 // A splits column marks a split-K kernel, launched with that many K ranges
 // and followed by its <symbol>_reduce kernel; the timing covers both.
+// Splits -1 marks a stream-K kernel, launched on min(CUs, iterations) workgroups.
 // shapes.txt:  "m n k [name,name,...]" per line. Without names every kernel runs.
 // Output: "RESULT,m,n,k,name,us,tflops,status".
 
@@ -132,7 +133,8 @@ struct Kernel {
     int bn = 0;
     int threads = 0;
     bool nn = false;
-    // Split-K kernels take SplitArgs; 0 for the plain Args kernels.
+    // Split-K kernels take SplitArgs, stream-K kernels (-1) StreamKArgs;
+    // 0 for the plain Args kernels.
     int splits = 0;
     hipFunction_t fn = nullptr;
     // <symbol>_reduce, which sums the split-K partials.
@@ -144,6 +146,13 @@ struct SplitArgs {
     float* partials;
 };
 static_assert(sizeof(SplitArgs) == 64);
+
+struct StreamKArgs {
+    Args base;
+    float* partials;
+    int32_t* flags;
+};
+static_assert(sizeof(StreamKArgs) == 72);
 
 struct SplitReduceArgs {
     const float* partials;
@@ -164,11 +173,36 @@ static int effective_splits(int requested, int k) {
 
 struct Workspace {
     float* partials = nullptr;
+    int32_t* flags = nullptr;
 };
+
+static int cu_count() {
+    static int cus = [] {
+        hipDeviceProp_t prop;
+        CHECK(hipGetDeviceProperties(&prop, 0));
+        return prop.multiProcessorCount;
+    }();
+    return cus;
+}
+
+// Resident stream-K workgroups: at most one per CU, never more than the work.
+static int stream_k_workgroups(const Kernel& kernel, int m, int n, int k) {
+    const int64_t total = int64_t((m + kernel.bm - 1) / kernel.bm) * ((n + kernel.bn - 1) / kernel.bn) * (k / 128);
+    return int(std::min<int64_t>(cu_count(), total));
+}
 
 static void launch(const Kernel& kernel, Args args, Workspace ws = {}) {
     const unsigned gx = (args.n + kernel.bn - 1) / kernel.bn;
     const unsigned gy = (args.m + kernel.bm - 1) / kernel.bm;
+    if(kernel.splits < 0) {
+        StreamKArgs sk{args, ws.partials, ws.flags};
+        size_t size = sizeof(sk);
+        void* extra[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &sk, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size,
+                         HIP_LAUNCH_PARAM_END};
+        const unsigned g = stream_k_workgroups(kernel, args.m, args.n, args.k);
+        CHECK(hipModuleLaunchKernel(kernel.fn, g, 1, 1, kernel.threads, 1, 1, 0, nullptr, nullptr, extra));
+        return;
+    }
     if(kernel.splits) {
         SplitArgs split{args, ws.partials};
         size_t size = sizeof(split);
@@ -246,7 +280,7 @@ int main(int argc, char** argv) {
             kernel.nn = layout == "nn";
             if(!modules.count(kernel.path)) CHECK(hipModuleLoad(&modules[kernel.path], kernel.path.c_str()));
             CHECK(hipModuleGetFunction(&kernel.fn, modules[kernel.path], kernel.symbol.c_str()));
-            if(kernel.splits)
+            if(kernel.splits > 0)
                 CHECK(hipModuleGetFunction(&kernel.reduce, modules[kernel.path], (kernel.symbol + "_reduce").c_str()));
 
             kernels.push_back(kernel);
@@ -266,7 +300,7 @@ int main(int argc, char** argv) {
         for(const auto& kernel : kernels) {
             if(kernel.nn && n % 32) continue;
             // Split-K partials take splits * M * N floats; skip shapes where that is absurd.
-            if(kernel.splits && size_t(effective_splits(kernel.splits, k)) * m * n * 4 > (size_t(4) << 30)) continue;
+            if(kernel.splits > 0 && size_t(effective_splits(kernel.splits, k)) * m * n * 4 > (size_t(4) << 30)) continue;
             if(names.empty() || names == "*" || ("," + names + ",").find("," + kernel.name + ",") != std::string::npos) {
                 selected.push_back(&kernel);
                 any_nn |= kernel.nn;
@@ -313,7 +347,13 @@ int main(int argc, char** argv) {
             Args kargs = args;
             if(kernel->nn) kargs.b = b_nn;
             Workspace ws;
-            if(kernel->splits) CHECK(hipMalloc(&ws.partials, size_t(effective_splits(kernel->splits, k)) * m * n * 4));
+            if(kernel->splits > 0) CHECK(hipMalloc(&ws.partials, size_t(effective_splits(kernel->splits, k)) * m * n * 4));
+            if(kernel->splits < 0) {
+                const int g = stream_k_workgroups(*kernel, m, n, k);
+                CHECK(hipMalloc(&ws.partials, size_t(g) * kernel->bm * kernel->bn * 4));
+                CHECK(hipMalloc(&ws.flags, size_t(g) * 4));
+                CHECK(hipMemset(ws.flags, 0, size_t(g) * 4));
+            }
             std::string status = "-";
             if(check) {
                 CHECK(hipMemset(c, 0xff, c_size * 2));
@@ -343,6 +383,7 @@ int main(int argc, char** argv) {
                         2.0 * m * n * k / us * 1e-6, status.c_str());
             std::fflush(stdout);
             if(ws.partials) CHECK(hipFree(ws.partials));
+            if(ws.flags) CHECK(hipFree(ws.flags));
         }
         CHECK(hipFree(a));
         CHECK(hipFree(b));

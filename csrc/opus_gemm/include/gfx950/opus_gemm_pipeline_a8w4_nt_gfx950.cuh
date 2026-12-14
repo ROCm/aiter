@@ -25,6 +25,7 @@
 //
 // SplitK additionally splits K across gridDim.z workgroups per tile. They
 // write FP32 partial sums, which split_reduce adds up, see SplitArgs.
+// StreamK runs a persistent grid instead, see gemm_stream_k.
 namespace opus_a8w4_nt_pipe {
 
 // Fixed physical registers for the fragments, accumulators and scales. The
@@ -100,7 +101,7 @@ static_assert(nn_rows_spread<1>() && nn_rows_spread<2>() && nn_rows_spread<4>() 
 
 template<int BM, int BN, int WM, int WN, int WK = 1, unsigned GM = 16, bool Xcd_ = false,
          class Pin_ = NoPin, bool LateBarrier_ = false, bool BNN_ = false, bool SplitK_ = false,
-         int Stages_ = 3>
+         int Stages_ = 3, bool StreamK_ = false>
 struct Traits {
     using Pin = Pin_;
     // Publish the next stage after C01 instead of C10, see late_step.
@@ -109,6 +110,8 @@ struct Traits {
     static constexpr bool BNN = BNN_;
     // gridDim.z splits K across workgroups, see SplitArgs.
     static constexpr bool SplitK = SplitK_;
+    // Persistent stream-K schedule, see gemm_stream_k.
+    static constexpr bool StreamK = StreamK_;
     // LDS ring depth. Step k prefetches tile k + Stages - 1.
     static constexpr int Stages = Stages_;
     static constexpr int Ahead = Stages - 1;
@@ -177,6 +180,7 @@ struct Traits {
     // The XCD order assumes a two-dimensional grid.
     static_assert(!SplitK || (!Xcd_ && !Pin::Enabled));
     static_assert(Stages >= 3 && (!LateBarrier || Stages == 3));
+    static_assert(!StreamK || (WK == 1 && !SplitK && !Xcd_ && !Pin::Enabled));
     static_assert(LdsBytes <= 160 * 1024 && PartialBytes <= LdsBytes);
     static_assert(GM > 0);
     // A stock compiler drops the attributes. Refuse to build an unpinned
@@ -256,8 +260,21 @@ OPUS_D void anchor(const F32x4 (&acc)[T::FragsM][T::FragsN]) {
 }
 
 
-template<class T>
-OPUS_D void gemm(Args args, float* partials = nullptr) {
+// A stream-K range: the output tile and its K tiles [k_begin, k_begin + k_tiles).
+struct TileWork {
+    unsigned tile_m, tile_n;
+    int k_begin, k_tiles;
+};
+
+// Where a wave's fragments sit in the output tile, for the stream-K hook.
+struct TileCoords {
+    int m0, n0, wave_m, wave_n, wave_mn, row, q, lane, group;
+};
+
+// Stream-K kernels pass the range in work and a hook that sees the
+// accumulators before the store and returns whether the tile is stored.
+template<class T, class Hook = std::nullptr_t>
+OPUS_D void gemm(Args args, float* partials = nullptr, TileWork work = {}, Hook&& hook = nullptr) {
     __shared__ __align__(16) uint8_t stages[T::LdsBytes];
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
     const int lane = threadIdx.x % 64;
@@ -271,6 +288,10 @@ OPUS_D void gemm(Args args, float* partials = nullptr) {
     constexpr unsigned GroupM = T::GroupM;
     unsigned tile_m = blockIdx.y;
     unsigned tile_n = blockIdx.x;
+    if constexpr(T::StreamK) {
+        tile_m = work.tile_m;
+        tile_n = work.tile_n;
+    }
     if constexpr(T::XcdOrder) {
         // Workgroups are dealt to the eight XCDs round robin. Give each XCD a
         // contiguous range of logical tiles so the bands below share its L2.
@@ -300,6 +321,10 @@ OPUS_D void gemm(Args args, float* partials = nullptr) {
         const int per_split = (k_tiles + gridDim.z - 1) / gridDim.z;
         k_begin = blockIdx.z * per_split;
         k_tiles = min(per_split, k_tiles - k_begin);
+    }
+    if constexpr(T::StreamK) {
+        k_begin = work.k_begin;
+        k_tiles = work.k_tiles;
     }
     const int steps = (k_tiles + T::WaveK - 1) / T::WaveK;
     const int a_bytes = min(T::BlockM, args.m - m0) * args.k;
@@ -742,6 +767,10 @@ OPUS_D void gemm(Args args, float* partials = nullptr) {
         }
     }
 
+    if constexpr(T::StreamK) {
+        if(!hook(acc, TileCoords{m0, n0, wave_m, wave_n, wave_mn, row, q, lane, group})) return;
+    }
+
     const bool aligned = (reinterpret_cast<uintptr_t>(args.out) & 7) == 0;
     const bool full = aligned && m0 <= args.m - T::BlockM && n0 <= args.n - T::BlockN;
     auto store = [&](auto is_full) {
@@ -810,6 +839,72 @@ OPUS_D void gemm(Args args, float* partials = nullptr) {
     }
     if(full) store(std::true_type{});
     else store(std::false_type{});
+}
+
+// Stream-K, see StreamKArgs. Workgroup g owns iterations
+// [total * g / G, total * (g + 1) / G). Only its first range can start inside
+// a tile, so it leaves at most one partial; only its last range can hold a
+// tile's first K tile without the rest, so it reduces at most one tile, and
+// only from workgroups g' > g, which publish before doing anything else.
+// All G workgroups are resident, so the wait always ends. Partials and flags
+// use SC1 loads and stores, which bypass the per-XCD L2 for coherence.
+template<class T>
+OPUS_D void gemm_stream_k(opus_a8w4_nt::StreamKArgs sk) {
+    static_assert(T::StreamK);
+    const Args& args = sk.base;
+    constexpr int Frags = T::FragsM * T::FragsN;
+    constexpr int TileFloats = T::BlockM * T::BlockN;
+    constexpr opus::number<16> Coherent{};
+    const int iters = args.k / T::BlockK;
+    const int tiles_n = (args.n + T::BlockN - 1) / T::BlockN;
+    const int64_t total = int64_t(tiles_n) * ((args.m + T::BlockM - 1) / T::BlockM) * iters;
+    auto range_begin = [&](int g) { return total * g / gridDim.x; };
+    auto slot = [&](int g) { return opus::make_gmem(sk.partials + int64_t(g) * TileFloats, TileFloats * sizeof(float)); };
+    auto index = [](const TileCoords& c, int f) { return ((c.wave_mn * Frags + f) * 64 + c.lane) * 4; };
+    const int g = blockIdx.x;
+    const int64_t begin = range_begin(g);
+    const int64_t end = range_begin(g + 1);
+    for(int64_t it = begin; it < end;) {
+        const int t = it / iters;
+        const int k0 = it % iters;
+        const int len = min(int64_t(iters - k0), end - it);
+        // The previous range may still be reading its staged output from LDS.
+        if(it != begin) __syncthreads();
+        const TileWork work{unsigned(t / tiles_n), unsigned(t % tiles_n), k0, len};
+        gemm<T>(args, nullptr, work, [&](auto& acc, const TileCoords& c) {
+            if(k0 > 0) {
+                auto part = slot(g);
+                opus::static_for<T::FragsM>([&](auto fm) {
+                    opus::static_for<T::FragsN>([&](auto fn) {
+                        constexpr int FM = decltype(fm)::value, FN = decltype(fn)::value;
+                        part.template store<4>(acc[FM][FN], index(c, FM * T::FragsN + FN), 0, Coherent);
+                    });
+                });
+                opus::s_waitcnt_vmcnt(opus::number<0>{});
+                __syncthreads();
+                if(threadIdx.x == 0) __hip_atomic_store(sk.flags + g, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                return false;
+            }
+            const int64_t tile_end = int64_t(t + 1) * iters;
+            for(int w = g + 1; len < iters && range_begin(w) < tile_end; ++w) {
+                if(threadIdx.x == 0) {
+                    while(__hip_atomic_load(sk.flags + w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == 0)
+                        __builtin_amdgcn_s_sleep(1);
+                    __hip_atomic_store(sk.flags + w, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+                __syncthreads();
+                auto part = slot(w);
+                opus::static_for<T::FragsM>([&](auto fm) {
+                    opus::static_for<T::FragsN>([&](auto fn) {
+                        constexpr int FM = decltype(fm)::value, FN = decltype(fn)::value;
+                        acc[FM][FN] += part.template load<4>(index(c, FM * T::FragsN + FN), 0, Coherent);
+                    });
+                });
+            }
+            return true;
+        });
+        it += len;
+    }
 }
 
 // out = BF16(sum over z of partials[z]), four consecutive outputs per thread,

@@ -6,7 +6,8 @@
 //   verify <code object> <symbol> <block_m> <block_n> <threads> [nt|nn] [splits]
 //
 // NN kernels read B as [K, N/2]. N is rounded up to a multiple of 32 for them.
-// A splits argument launches a split-K kernel with that many K ranges.
+// A splits argument launches a split-K kernel with that many K ranges; -1
+// launches a stream-K kernel, on min(CUs, iterations) and then on 7 workgroups.
 
 #include <algorithm>
 #include <cmath>
@@ -112,6 +113,8 @@ struct Kernel {
     bool nn;
     int splits;
     hipFunction_t reduce;
+    // Stream-K (splits == -1): workgroups to launch, 0 for min(CUs, iterations).
+    int stream_k_groups;
 };
 
 // [N, K/2] with K packed to [K, N/2] with N packed.
@@ -161,7 +164,30 @@ static size_t run_gemm(const Kernel& kernel, int m, int n, int k, Inputs inputs 
     const unsigned grid_y = (m + kernel.block_m - 1) / kernel.block_m;
     std::vector<hip_bfloat16> observed(size_t(m) * n);
     size_t split_mismatches = 0;
-    if (kernel.splits) {
+    if (kernel.splits < 0) {
+        // Two launches over the same workspace: the flags must be zero again
+        // and the K-order reduction must give identical bits.
+        hipDeviceProp_t prop;
+        hip_check(hipGetDeviceProperties(&prop, 0));
+        const int64_t total = int64_t(grid_x) * grid_y * (k / 128);
+        const int limit = kernel.stream_k_groups ? kernel.stream_k_groups : prop.multiProcessorCount;
+        const int groups = int(std::min<int64_t>(limit, total));
+        opus_a8w4_nt::StreamKArgs sk{params, device_buffer<float>(size_t(groups) * kernel.block_m * kernel.block_n),
+                                     device_buffer<int32_t>(groups)};
+        hip_check(hipMemset(sk.flags, 0, groups * sizeof(int32_t)));
+        size_t size = sizeof(sk);
+        void* extra[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &sk, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
+        std::vector<hip_bfloat16> first(observed.size());
+        for (int launch = 0; launch < 2; ++launch) {
+            hip_check(hipMemset(params.out, 0xff, observed.size() * sizeof(observed[0])));
+            hip_check(hipModuleLaunchKernel(kernel.function, groups, 1, 1, kernel.threads, 1, 1, 0, nullptr, nullptr, extra));
+            hip_check(hipMemcpy(launch ? observed.data() : first.data(), params.out,
+                                observed.size() * sizeof(observed[0]), hipMemcpyDeviceToHost));
+        }
+        split_mismatches = std::memcmp(first.data(), observed.data(), observed.size() * sizeof(observed[0])) != 0;
+        hip_check(hipFree(sk.partials));
+        hip_check(hipFree(sk.flags));
+    } else if (kernel.splits) {
         // Two launches over the same workspace must give identical bits.
         const int k_tiles = k / 128;
         const int per_split = (k_tiles + std::min(kernel.splits, k_tiles) - 1) / std::min(kernel.splits, k_tiles);
@@ -194,7 +220,7 @@ static size_t run_gemm(const Kernel& kernel, int m, int n, int k, Inputs inputs 
     }
 
     size_t errors = split_mismatches;
-    if (split_mismatches) std::fprintf(stderr, "split-K: the second launch differs from the first\n");
+    if (split_mismatches) std::fprintf(stderr, "split/stream-K: the second launch differs from the first\n");
     size_t direct_mismatches = 0;
     float worst = 0;
     double error_sq = 0;
@@ -273,15 +299,23 @@ int main(int argc, char** argv) {
     kernel.threads = std::atoi(argv[5]);
     kernel.nn = argc >= 7 && !std::strcmp(argv[6], "nn");
     kernel.splits = argc == 8 ? std::atoi(argv[7]) : 0;
-    if (kernel.splits)
+    if (kernel.splits > 0)
         hip_check(hipModuleGetFunction(&kernel.reduce, module, (std::string(argv[2]) + "_reduce").c_str()));
-    size_t errors = run_gemm(kernel, 16, 16, 128, Inputs::Basis) +
-                    run_gemm(kernel, 1, 16, 128) +
-                    run_gemm(kernel, 193, 144, 384) +
-                    run_gemm(kernel, 271, 272, 640) +
-                    run_gemm(kernel, 512, 512, 1024) +
-                    run_gemm(kernel, 143, 272, 7168) +
-                    run_gemm(kernel, 271, 272, 640, Inputs::SubnormalMix);
+    auto run_all = [&]() {
+        return run_gemm(kernel, 16, 16, 128, Inputs::Basis) +
+               run_gemm(kernel, 1, 16, 128) +
+               run_gemm(kernel, 193, 144, 384) +
+               run_gemm(kernel, 271, 272, 640) +
+               run_gemm(kernel, 512, 512, 1024) +
+               run_gemm(kernel, 143, 272, 7168) +
+               run_gemm(kernel, 271, 272, 640, Inputs::SubnormalMix);
+    };
+    size_t errors = run_all();
+    if (kernel.splits < 0) {
+        // Few workgroups: each one also runs whole tiles and two partial ones.
+        kernel.stream_k_groups = 7;
+        errors += run_all();
+    }
     hip_check(hipModuleUnload(module));
     std::printf("%s: %s\n", argv[2], errors ? "FAIL" : "PASS");
     return errors != 0;
