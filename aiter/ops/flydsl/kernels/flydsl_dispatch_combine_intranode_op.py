@@ -18,6 +18,7 @@ from flydsl.runtime.device import get_rocm_arch
 from mori.shmem import mori_shmem_create_tensor
 
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
+from aiter.ops.flydsl.aot_launch import aot_factory
 
 from ..communication_ops_host_utils import build_p2p_table
 from .communication_ops_utils import GeometryTuningTable
@@ -26,7 +27,7 @@ from .flydsl_dispatch_combine_intranode_kernel import (
     make_dispatch_jit,
 )
 from .kernels_common import ceildiv
-from .tensor_shim import _preload_compiled
+from .tensor_shim import _compile_and_keep, _preload_compiled
 
 # Reject unsupported token dtypes at construction, not deep in JIT codegen.
 _SUPPORTED_TOK_DTYPES = (
@@ -60,6 +61,22 @@ def _zeroed_sym(shape, dtype):
     t = mori_shmem_create_tensor(shape, dtype)
     t.zero_()
     return t
+
+
+@aot_factory("mega_moe_combine")
+@functools.cache
+def _fused_combine_launcher(**kwargs):
+    return make_combine_jit(**kwargs)
+
+
+def _make_combine_jit(**kwargs):
+    """``make_combine_jit(**kwargs)``. A combine after the fused GEMM2
+    (``skip_stage1``: MegaMoE's, which ``aiter.aot.flydsl.mega_moe``
+    prebuilds) is its AOT cache's launch handle instead: pass it to
+    ``_compile_and_keep`` or ``_preload_compiled`` only."""
+    if kwargs["skip_stage1"]:
+        return _fused_combine_launcher.lazy(**kwargs)
+    return make_combine_jit(**kwargs)
 
 
 # Launch-geometry tuned CSV lives under ``aiter/configs/`` and is resolved via
@@ -268,6 +285,12 @@ class FlyDSLDispatchCombineConfig:
     gm_scheme: str = "fixedslot"
     gm_compact: bool = False
     gm_indexed_payload: bool = False
+    # CUDA device index of the op's buffers and inputs; None: ``rank``.
+    device: int | None = None
+
+    @property
+    def device_index(self) -> int:
+        return self.rank if self.device is None else self.device
 
     def __post_init__(self):
         if self.data_type is not None and (
@@ -449,9 +472,11 @@ class FlyDSLDispatchGroupMajorOp:
         compact=False,
         indexed_payload=False,
         payload_arena=None,
+        device=None,
     ):
         """``payload_arena``: a GroupMajorPayloadArena to view instead of allocating
-        the activation, scale, route-weight and source-map buffers."""
+        the activation, scale, route-weight and source-map buffers. ``device``: CUDA
+        device index of the buffers (None: ``rank``)."""
         assert world_size <= 8
         # Compact mode uses a count-first layout without per-expert reservations.
         self.compact = bool(compact)
@@ -476,7 +501,7 @@ class FlyDSLDispatchGroupMajorOp:
         self.scale_dim = scale_dim
         self.scale_type_size = scale_type_size
         self.scale_bytes = scale_dim * scale_type_size
-        self._dev = torch.device("cuda", rank)
+        self._dev = torch.device("cuda", rank if device is None else device)
         self.row_view = _token_view_dim_for(data_type, hidden_dim)
         (
             self.num_valid_max,
@@ -653,7 +678,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
         self._check_config()
         if config.tuning_table is None:
             self.load_tuning_config(config.tuning_config_path)
-        self._dev = torch.device("cuda", config.rank)
+        self._dev = torch.device("cuda", config.device_index)
         r = config.rank
 
         self._alloc_buffers()
@@ -727,6 +752,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
         }
         for _attr, _src in _fx_srcs.items():
             setattr(self, _attr, fx.Int64(_src.data_ptr()))
+        self._fx_rank = fx.Int32(config.rank)
 
         self._gm = None
         if getattr(config, "enable_group_major", False):
@@ -744,6 +770,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 compact=config.gm_compact,
                 indexed_payload=config.gm_indexed_payload,
                 payload_arena=gm_payload_arena,
+                device=config.device_index,
             )
             # Fused dispatch and combine share one receive-count buffer.
             self._gm.total_recv = self.total_recv
@@ -1044,10 +1071,10 @@ class FlyDSLDispatchCombineIntraNodeOp:
             raise TypeError(f"{name} must be a torch.Tensor, got {type(t)}")
         if not t.is_cuda:
             raise ValueError(f"{name} must live on CUDA, got device={t.device}")
-        if t.device.index != self.cfg.rank:
+        if t.device.index != self.cfg.device_index:
             raise ValueError(
-                f"{name}.device={t.device} does not match cfg.rank={self.cfg.rank} "
-                f"(expected cuda:{self.cfg.rank})"
+                f"{name}.device={t.device} is not the op's device "
+                f"cuda:{self.cfg.device_index}"
             )
 
     def _check_dispatch_inputs(self, input, weights, scales, indices, packed_recv_x):
@@ -1388,7 +1415,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
         std = (self._fx_disp_tok_map, self._fx_disp_out_wts)
         compiled = cache.get(key)
         if compiled is None:
-            cache[key] = flyc.compile(
+            cache[key] = _compile_and_keep(
                 fn,
                 fx.Int64(inp_ptr),
                 *fixed,
@@ -1397,6 +1424,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 fx.Int64(prx_ptr),
                 *std,
                 cur_tok,
+                self._fx_rank,
                 stream,
             )
         else:
@@ -1408,6 +1436,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 prx_ptr,
                 *std,
                 cur_tok,
+                self._fx_rank,
                 stream,
             )
 
@@ -1514,8 +1543,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
         )
         fn = self._comb_jit_cache.get(key)
         if fn is None:
-            fn = make_combine_jit(
-                rank=cfg.rank,
+            fn = _make_combine_jit(
                 npes=cfg.world_size,
                 experts_per_token=cfg.num_experts_per_token,
                 hidden_dim=cfg.hidden_dim,
@@ -1524,8 +1552,8 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 warp_num_per_block=wpb,
                 data_type=c_dtype,
                 enable_weights=bool(enable_weights),
-                enable_std_moe=cfg.enable_std_moe,
-                zero_copy=cfg.zero_copy,
+                enable_std_moe=bool(cfg.enable_std_moe),
+                zero_copy=bool(cfg.zero_copy),
                 skip_stage1=bool(skip_stage1),
                 fp8_direct_cast=bool(fp8_dc),
                 blockwise_fp8_transport=bool(blockwise_fp8),
@@ -1663,8 +1691,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
         )
         fn = self._comb_jit_cache.get(key)
         if fn is None:
-            fn = make_combine_jit(
-                rank=cfg.rank,
+            fn = _make_combine_jit(
                 npes=cfg.world_size,
                 experts_per_token=cfg.num_experts_per_token,
                 hidden_dim=cfg.hidden_dim,
@@ -1673,8 +1700,8 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 warp_num_per_block=warp_num,
                 data_type=c_dtype,
                 enable_weights=bool(enable_weights),
-                enable_std_moe=cfg.enable_std_moe,
-                zero_copy=cfg.zero_copy,
+                enable_std_moe=bool(cfg.enable_std_moe),
+                zero_copy=bool(cfg.zero_copy),
                 skip_stage1=True,
                 fp8_direct_cast=bool(fp8_dc),
                 blockwise_fp8_transport=bool(blockwise_fp8),
@@ -1709,6 +1736,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
             fx.Int64(0),
             *std,
             _cur_tok,
+            self._fx_rank,
             torch.cuda.current_stream(),
         )
         self._comb_compiled_cache[key] = compiled

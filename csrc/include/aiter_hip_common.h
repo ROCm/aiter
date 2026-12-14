@@ -31,6 +31,17 @@
 #include AITER_EMBEDDED_HSA_HEADER
 #endif
 
+// ROCm 6.x HIP headers do not declare __syncwarp(); ROCm 7 does. Same lowering as the
+// ROCm 7 version: wavefront-scope release fence, wave barrier, acquire fence.
+#if defined(__HIPCC__) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR < 7
+__device__ __forceinline__ void __syncwarp()
+{
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+}
+#endif
+
 namespace aiter_detail {
 
 inline thread_local bool g_aiter_can_throw = false;
