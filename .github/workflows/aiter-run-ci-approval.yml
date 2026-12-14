@@ -1,0 +1,144 @@
+name: Aiter Run CI Approval
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    branches: [main]
+    types: [labeled, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aiter-run-ci-approval-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  approve:
+    if: >-
+      github.event.pull_request.base.ref == 'main' &&
+      ((github.event.action == 'labeled' && github.event.label.name == 'run-ci') ||
+       (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'run-ci')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Authorize run-ci label
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const RUN_CI_LABEL = 'run-ci';
+            const APPROVAL_CONTEXT = 'ci/aiter-run-ci-approved';
+
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const action = context.payload.action;
+            const eventHeadSha = pr.head.sha;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+
+            const live = (await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: pr.number,
+            })).data;
+
+            if (live.state !== 'open') {
+              core.info(`PR #${pr.number} is not open; skipping run-ci approval.`);
+              return;
+            }
+            if (live.head.sha !== eventHeadSha) {
+              core.info(`Label event head ${eventHeadSha} is stale; current head is ${live.head.sha}.`);
+              return;
+            }
+            if (!live.labels.some(label => label.name === RUN_CI_LABEL)) {
+              core.info(`${RUN_CI_LABEL} is no longer present; skipping run-ci approval.`);
+              return;
+            }
+
+            async function hasWriteAccess(login) {
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner,
+                  repo,
+                  username: login,
+                });
+                return ['admin', 'maintain', 'write'].includes(data.permission);
+              } catch (error) {
+                if (error.status !== 403 && error.status !== 404) {
+                  throw error;
+                }
+                return false;
+              }
+            }
+
+            async function removeRunCi(reason) {
+              core.warning(`${reason}; not approving run-ci.`);
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: pr.number,
+                  name: RUN_CI_LABEL,
+                });
+                core.info(`Removed ${RUN_CI_LABEL}: ${reason}.`);
+              } catch (error) {
+                if (error.status === 403) {
+                  await core.summary
+                    .addHeading('Aiter Run CI Approval')
+                    .addRaw(`${reason}; failed to remove \`${RUN_CI_LABEL}\` because the workflow token cannot write PR labels.\n`)
+                    .write();
+                }
+                if (error.status !== 404) {
+                  throw error;
+                }
+              }
+              await core.summary
+                .addHeading('Aiter Run CI Approval')
+                .addRaw(`${reason}; \`${RUN_CI_LABEL}\` was removed.\n`)
+                .write();
+            }
+
+            let approver = context.actor;
+            let description = `run-ci approved by @${approver}`;
+            let authorized;
+            let denial = '';
+
+            if (action === 'synchronize') {
+              await removeRunCi(`New commit pushed; ${RUN_CI_LABEL} requires fresh approval from a non-author write-access user`);
+              return;
+            } else {
+              const actorHasWriteAccess = await hasWriteAccess(approver);
+              const isSelfApproval = approver === live.user.login;
+              authorized = actorHasWriteAccess && !isSelfApproval;
+              description = `run-ci approved by write user @${approver}`;
+              if (!actorHasWriteAccess) {
+                denial = `@${approver} is not a write-access user`;
+              } else if (isSelfApproval) {
+                denial = `@${approver} cannot self-approve ${RUN_CI_LABEL}`;
+              }
+            }
+
+            if (!authorized) {
+              await removeRunCi(denial);
+              return;
+            }
+
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: live.head.sha,
+              state: 'success',
+              context: APPROVAL_CONTEXT,
+              description,
+              target_url: runUrl,
+            });
+
+            core.info(`Approved run-ci for ${live.head.sha} by @${approver}.`);
+            await core.summary
+              .addHeading('Aiter Run CI Approval')
+              .addRaw(`Approved \`${RUN_CI_LABEL}\` for \`${live.head.sha}\` by @${approver}.\n`)
+              .write();
