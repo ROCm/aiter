@@ -62,6 +62,8 @@ gfx942,80,240,512,5120,False,torch.bfloat16,torch.bfloat16,False,False,opus,4,0,
 gfx942,80,256,512,5120,False,torch.bfloat16,torch.bfloat16,False,False,opus,4,0,23.9315,opus_gemm_gfx942_splitk_legacy_512x128x128x64_2x4_16x16x16_0x0x0,0.0,56.08,339.57
 gfx942,80,384,512,5120,False,torch.bfloat16,torch.bfloat16,False,False,opus,4,6,30.9846,opus_gemm_gfx942_splitk_legacy_512x128x128x64_2x4_16x16x16_0x0x0,0.0,64.98,308.81
 gfx942,80,512,512,5120,False,torch.bfloat16,torch.bfloat16,False,False,opus,4,5,33.3705,opus_gemm_gfx942_splitk_legacy_512x128x128x64_2x4_16x16x16_0x0x0,0.0,80.44,329.93
+gfx942,80,544,512,5120,False,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,41.3808,native,0.0,68.92,274.78
+gfx942,80,576,512,5120,False,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,41.2823,native,0.0,73.15,284.16
 gfx942,80,1024,512,5120,False,torch.bfloat16,torch.bfloat16,False,False,opus,4,5,59.9589,opus_gemm_gfx942_splitk_legacy_512x128x128x64_2x4_16x16x16_0x0x0,0.0,89.54,279.81
 gfx942,80,1,1024,5120,False,torch.bfloat16,torch.float32,False,False,asm,1,5,12.5059,_ZN5aiter39bf16gemm_fp32bf16_tn_32x64_splitk_cleanE,0.0,0.84,839.45
 gfx942,80,2,1024,5120,False,torch.bfloat16,torch.float32,False,False,asm,1,5,12.5909,_ZN5aiter39bf16gemm_fp32bf16_tn_32x64_splitk_cleanE,0.0,1.67,834.76
