@@ -79,6 +79,7 @@ def _core_namespace(jit_dir):
         "Callable": object,
         "FileBaton": file_baton.FileBaton,
         "BatonDirNotWritableError": file_baton.BatonDirNotWritableError,
+        "NOT_WRITABLE_ERRNOS": file_baton.NOT_WRITABLE_ERRNOS,
         "JIT_LIB_EXT": ".so",
         "AITER_LOG_MORE": 0,
         "bd_dir": str(jit_dir / "build"),
@@ -203,6 +204,45 @@ def test_missing_build_dir_in_unwritable_jit_dir_names_module(jit_env, monkeypat
         _build(namespace)
 
     assert f"{jit_env}/build" in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "err, exc_type",
+    [
+        (errno.ENOSPC, OSError),
+        (errno.ENOTDIR, NotADirectoryError),
+        (errno.EIO, OSError),
+    ],
+)
+def test_makedirs_errors_other_than_not_writable_propagate_unchanged(
+    jit_env, monkeypatch, err, exc_type
+):
+    def refuse(path, *args, **kwargs):
+        raise exc_type(err, os.strerror(err), path)
+
+    namespace = _core_namespace(jit_env)
+    monkeypatch.setattr(os, "makedirs", refuse)
+
+    with pytest.raises(OSError) as info:
+        _build(namespace)
+
+    assert type(info.value) is exc_type
+    assert info.value.errno == err
+    assert not isinstance(info.value, PermissionError)
+
+
+@pytest.mark.parametrize("err", [errno.EACCES, errno.EPERM, errno.EROFS])
+def test_makedirs_not_writable_errors_are_relabelled(jit_env, monkeypatch, err):
+    def refuse(path, *args, **kwargs):
+        raise OSError(err, os.strerror(err), path)
+
+    namespace = _core_namespace(jit_env)
+    monkeypatch.setattr(os, "makedirs", refuse)
+
+    with pytest.raises(PermissionError, match="module_rmsnorm_quant") as info:
+        _build(namespace)
+
+    assert info.value.errno == err
 
 
 def _make_read_only(path):

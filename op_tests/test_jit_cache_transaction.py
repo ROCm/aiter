@@ -5,6 +5,7 @@
 import ast
 import builtins
 import contextlib
+import functools
 import importlib.util
 import json
 import multiprocessing
@@ -922,6 +923,9 @@ with open(os.path.join(args.output_dir, "generated.cpp"), "w") as output:
             "logger": self.logger,
             "bd_dir": self.bd_dir,
             "PY": sys.executable,
+            "functools": functools,
+            "BatonDirNotWritableError": baton_module.BatonDirNotWritableError,
+            "NOT_WRITABLE_ERRNOS": baton_module.NOT_WRITABLE_ERRNOS,
             "AITER_REBUILD": 0,
             "AITER_LOG_MORE": 0,
             "AITER_DISABLE_KERNARG_PRELOAD": True,
@@ -957,7 +961,15 @@ with open(os.path.join(args.output_dir, "generated.cpp"), "w") as output:
         }
         self.core = _load_functions(
             JIT_CACHE_PATH.parents[1] / "core.py",
-            ["build_module", "_stage_blob_sources", "rename_cpp_to_cu"],
+            [
+                "build_module",
+                "_stage_blob_sources",
+                "rename_cpp_to_cu",
+                "_atoi_flag",
+                "env_flag_atoi",
+                "_jit_dir_label",
+                "_jit_dir_not_writable",
+            ],
             namespace,
         )
 

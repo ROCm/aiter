@@ -24,7 +24,7 @@ class BatonDirNotWritableError(PermissionError):
 
 # errno values that mean "this directory will not take a new file", as opposed to
 # a transient failure such as ENOSPC.
-_NOT_WRITABLE_ERRNOS = (errno.EROFS, errno.EACCES, errno.EPERM)
+NOT_WRITABLE_ERRNOS = (errno.EROFS, errno.EACCES, errno.EPERM)
 
 
 class FileBaton:
@@ -72,7 +72,7 @@ class FileBaton:
         except FileExistsError:
             return False
         except OSError as e:
-            if e.errno in _NOT_WRITABLE_ERRNOS:
+            if e.errno in NOT_WRITABLE_ERRNOS:
                 raise BatonDirNotWritableError(
                     e.errno, e.strerror, self.lock_file_path
                 ) from e

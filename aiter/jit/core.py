@@ -24,7 +24,7 @@ sys.path.insert(0, f"{this_dir}/utils/")
 from build_targets import base_gfx_arch
 from chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
 from cpp_extension import _jit_compile, executable_path, get_hip_version
-from file_baton import BatonDirNotWritableError, FileBaton
+from file_baton import NOT_WRITABLE_ERRNOS, BatonDirNotWritableError, FileBaton
 from jit_cache import (
     atomic_copy,
     publish_blob_sources,
@@ -1565,7 +1565,11 @@ def build_module(
     try:
         os.makedirs(bd_dir, exist_ok=True)
     except OSError as e:
-        raise _jit_dir_not_writable(md_name, e) from e
+        # Only "this directory will not take a new entry" is relabelled; ENOSPC,
+        # ENOTDIR and the rest keep their type and errno.
+        if e.errno in NOT_WRITABLE_ERRNOS:
+            raise _jit_dir_not_writable(md_name, e) from e
+        raise
     lock_path = f"{bd_dir}/lock_{md_name}"
     startTS = time.perf_counter()
     target_name = f"{md_name}{JIT_LIB_EXT}" if not is_standalone else md_name
