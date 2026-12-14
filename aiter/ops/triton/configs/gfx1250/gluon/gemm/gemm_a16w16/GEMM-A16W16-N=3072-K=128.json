@@ -127,14 +127,15 @@
         "SPLIT_TAIL": 1
     },
     "M_LEQ_4096": {
-        "BLOCK_K": 32,
-        "BLOCK_M": 256,
-        "BLOCK_N": 256,
-        "NUM_BUFFERS": 3,
-        "kernel_type": "compute_bound",
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "BLOCK_K": 64,
+        "NUM_BUFFERS": 2,
         "num_warps": 4,
+        "kernel_type": "bandwidth_bound",
         "waves_per_eu": 0,
-        "SPLIT_TAIL": 1
+        "TDM_STORE": 1,
+        "num_ctas": 1
     },
     "M_LEQ_8192": {
         "BLOCK_K": 32,
