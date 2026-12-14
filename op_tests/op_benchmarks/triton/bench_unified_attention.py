@@ -914,12 +914,9 @@ def _variant_contexts(max_sk):
 
 
 def run_variant_count(args):
-    """Count the kernel variants that unified_attention compiles over a domain.
+    """Sweep 1 to -b requests, each -sq and each _variant_contexts(-sk).
 
-    The domain is 1 to -b requests, each query length in -sq, and
-    max_seqlen_k at each value of _variant_contexts(-sk). Each request reads
-    only its query length of keys, so the launches are short. Also logs the
-    device memory that the loaded variants use.
+    Log the compiled variants per kernel, the sweep time and their device memory.
     """
     fmt = KV_FORMATS[args.kv_format]
     hk = args.hk or args.hq
@@ -987,6 +984,7 @@ def run_variant_count(args):
                         ),
                     )
                 )
+                # Each request reads only query_len keys, so the launch is short.
                 pool["seqused_k"].fill_(query_len)
                 for max_seqlen_k in _variant_contexts(max_sk):
                     if max_seqlen_k < query_len:
