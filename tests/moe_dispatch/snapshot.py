@@ -195,12 +195,17 @@ def diff(expected, actual):
 
 def refresh_inputs():
     """Freeze the current merged runtime tuned tables as the snapshot inputs."""
-    from aiter.jit.core import AITER_CONFIGS
+    from moe_dispatch import arch_sim
 
-    sources = {
-        "AITER_CONFIG_FMOE": AITER_CONFIGS.AITER_CONFIG_FMOE_FILE,
-        "AITER_CONFIG_FHMOE": AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE,
-    }
+    # The merge takes every table under configs/ whatever the arch, but loading it asks
+    # for one, and the GPUs are hidden.
+    with arch_sim.simulated_arch(next(iter(arch_sim.ARCHS))):
+        from aiter.jit.core import AITER_CONFIGS
+
+        sources = {
+            "AITER_CONFIG_FMOE": AITER_CONFIGS.AITER_CONFIG_FMOE_FILE,
+            "AITER_CONFIG_FHMOE": AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE,
+        }
     INPUTS_DIR.mkdir(parents=True, exist_ok=True)
     for env_name, file_name in FROZEN_TABLES.items():
         data = pathlib.Path(sources[env_name]).read_bytes()

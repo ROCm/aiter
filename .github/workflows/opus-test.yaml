@@ -15,8 +15,6 @@ on:
       - '!docs/**'
       - '!LICENSE'
       - '!.gitignore'
-  pull_request_review:
-    types: [submitted]
 
   workflow_dispatch:
   schedule:
@@ -24,11 +22,14 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'pull_request_review' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
 
 jobs:
   ci-gate:
-    uses: ./.github/workflows/heavy-ci-gate.yaml
+    uses: ./.github/workflows/heavy-ci-gate.yaml # zizmor: ignore[self-repository]
     permissions:
       contents: read
       pull-requests: read
@@ -49,15 +50,20 @@ jobs:
   ci_config:
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && (!github.event.pull_request || github.event.pull_request.draft == false) }}
     needs: [ci-gate]
-    uses: ./.github/workflows/ci-config.yaml
+    uses: ./.github/workflows/ci-config.yaml # zizmor: ignore[self-repository]
 
   check-signal:
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && (!github.event.pull_request || github.event.pull_request.draft == false) }}
     needs: [ci-gate]
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Wait for Checks workflow
         run: ./.github/scripts/check_signal.sh
@@ -85,15 +91,16 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Docker login
         if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
         env:
-          DOCKER_USERNAME: ${{ secrets[needs.ci_config.outputs.docker_username_secret] }}
-          DOCKER_PASSWORD: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
+          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD }}
         run: |
           for attempt in 1 2 3; do
             if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; then
@@ -108,6 +115,9 @@ jobs:
           echo "Docker login failed after 3 attempts, continuing anyway"
           exit 0
       - name: Run the container
+        env:
+          DOCKER_IMAGE_NAME: ${{ env.DOCKER_IMAGE }}
+          WORKSPACE: ${{ github.workspace }}
         run: |
           set -ex
           echo "Starting container: aiter_opus_test"
@@ -125,10 +135,10 @@ jobs:
           --network=host \
           --group-add $(getent group render | cut -d: -f3) \
           --group-add $(getent group video | cut -d: -f3) \
-          -v "${{ github.workspace }}:/workspace" \
+          -v "${WORKSPACE}:/workspace" \
           -w /workspace \
           --name aiter_opus_test \
-          ${{ env.DOCKER_IMAGE }}
+          "${DOCKER_IMAGE_NAME}"
 
       - name: Show OPUS test environment
         run: |
@@ -172,7 +182,7 @@ jobs:
           bash -lc "set -o pipefail && ./op_tests/opus/run_tests.sh 2>&1 | tee latest_test.log"
 
       - name: Upload OPUS test logs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: opus-test-log-${{ matrix.runner }}
