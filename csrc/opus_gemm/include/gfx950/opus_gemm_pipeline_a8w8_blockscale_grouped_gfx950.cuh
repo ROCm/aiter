@@ -1400,10 +1400,11 @@ __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_til
     constexpr int OUT_ITERS = T::HALF_B_M * T::HALF_B_N / (T::BLOCK_SIZE * VEC_OUT);
     constexpr bool RMW = T::C_F32;
     constexpr int C_OOB = 0x7fffffff / sizeof(D_C);
+    // readfirstlane returns int: keep both halves unsigned, a sign-extended low half sets the high one.
     auto uniform_ptr = [](auto* p) {
         const auto bits = reinterpret_cast<uintptr_t>(p);
-        const auto lo = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(bits));
-        const auto hi = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(bits >> 32));
+        const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(bits));
+        const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<unsigned>(bits >> 32));
         return reinterpret_cast<decltype(p)>((static_cast<uint64_t>(hi) << 32) | lo);
     };
     D_C* const c_ptr = uniform_ptr(output.c);
