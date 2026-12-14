@@ -131,7 +131,8 @@ public entry, as FakeTensors, and `replay.py` calls that entry inside
 and launches them; every FlyDSL launch is compiled into the cache instead.
 
 - `gemm.py` replays one public entry per tuned table (`TABLES`):
-  `gemm_a8w8_bpreshuffle`, `gemm_a8w8_blockscale` and
+  `gemm_a8w8_bpreshuffle` (at an INT8 FlyDSL row also with a fused bias,
+  another 4-wave kernel of the same row), `gemm_a8w8_blockscale` and
   `gemm_a8w8_blockscale_bpreshuffle` with FP32 scales (each with bf16 and
   fp16 output, which their rows leave open; the first through its body
   `_gemm_a8w8_blockscale_native` and the second with `out=`, since the
@@ -141,7 +142,7 @@ and launches them; every FlyDSL launch is compiled into the cache instead.
   `gemm_a8w8_blockscale_bpreshuffle` with e8m0 scales,
   `batched_gemm_a8w8_mxscale_bpreshuffle` (and its `_fused_quant` entry,
   another kernel of the same row, at every row: it runs FlyDSL at an OPUS
-  row too), `gemm_a16w16` and `gemm_a4w4`.
+  row too), `gemm_a16w16`, `gemm_a4w4` and `gemm_a6w6`.
   A row tuned at M also serves the M down to the previous tuned M
   of its shape. On gfx1250 (`SCAN_ARCHS`) those M are identified first:
   replayed with each FlyDSL launch stopped at its cache key, so nothing
