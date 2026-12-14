@@ -6,10 +6,14 @@
   per-M heuristic picks;
 * the mxscale bpreshuffle lookup's N/K pre-check answers like the padded-M walk
   and reports an untuned weight shape once;
-* the nested custom op called through its undecorated body (gemm_a8w8_blockscale
-  -> gemm_a8w8_blockscale_bpreshuffle) returns what the registered torch.ops
-  dispatch returns (torch_compile_guard's _eager_body), and a rebound module
-  attribute still wins.
+* an 8-wave mxscale row is not run past its 32-bit bound (bmm's heuristic
+  runs instead);
+* the nested call (gemm_a8w8_blockscale -> gemm_a8w8_blockscale_bpreshuffle)
+  reaches the native body rather than the public spelling, which now routes
+  when no output buffer is named, and a rebound module attribute still wins.
+  The public spelling stays registered under its own name, so
+  `torch.ops.aiter.gemm_a8w8_blockscale_bpreshuffle` and `_eager_body` are
+  still there for callers that use them.
 
 The first two and the routing contract run on CPU; the numerical checks run
 on any GPU whose arch has the kernel and skip elsewhere.
@@ -133,6 +137,68 @@ def test_mxscale_config_precheck_matches_padded_walk(mxscale_table):
         assert gemm_op_a8w8.get_mxscale_bpreshuffle_config(m, n, k, block) == want
 
 
+@pytest.mark.parametrize("tile_m", [128, 256])
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_mxscale_compute_row_requires_full_m_tile(mxscale_table, tile_m, offset):
+    row = {
+        "libtype": "flydsl",
+        "kernelName": (
+            "flydsl_mxfp8_128_bpreshuffle_compute_wmma_"
+            f"t{tile_m}x128x128_mw2_nw2_nb4_sk1_cm1_cn4"
+        ),
+    }
+    mxscale_table.clear()
+    for tuned_m in (tile_m, 2 * tile_m):
+        mxscale_table[("gfx1250", 256, tuned_m, 7168, 8192, "128x128")] = row
+    m = tile_m + offset
+    # All three cases really hit a row: below the tile must be rejected,
+    # exactly one tile and a legal partial second tile must retain the hit.
+    found, _ = find_padded_m_row(
+        mxscale_table,
+        lambda pm: ("gfx1250", 256, pm, 7168, 8192, "128x128"),
+        m,
+        7168,
+        8192,
+    )
+    assert found is row
+    expected = None if offset < 0 else row
+    assert (
+        gemm_op_a8w8.get_mxscale_bpreshuffle_config(m, 7168, 8192, "128x128")
+        is expected
+    )
+
+
+@pytest.mark.parametrize("libtype", [None, "opus", "triton"])
+def test_mxscale_compute_guard_only_applies_to_flydsl_rows(mxscale_table, libtype):
+    # A lookup-only row need not describe a backend. Even a compute-looking
+    # name must not apply a FlyDSL safety rule to another backend's row.
+    row = {
+        "kernelName": (
+            "flydsl_mxfp8_128_bpreshuffle_compute_wmma_"
+            "t128x128x128_mw2_nw2_nb4_sk1_cm1_cn4"
+        )
+    }
+    if libtype is not None:
+        row["libtype"] = libtype
+    mxscale_table.clear()
+    mxscale_table[("gfx1250", 256, 128, 7168, 8192, "128x128")] = row
+    assert gemm_op_a8w8.get_mxscale_bpreshuffle_config(65, 7168, 8192, "128x128") is row
+
+
+@pytest.mark.parametrize(
+    "kernel_name",
+    [
+        "flydsl_mxfp8_128_bpreshuffle_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm1_cn4",
+        "other_flydsl_kernel",
+    ],
+)
+def test_mxscale_noncompute_rows_keep_padded_lookup(mxscale_table, kernel_name):
+    row = {"libtype": "flydsl", "kernelName": kernel_name}
+    mxscale_table.clear()
+    mxscale_table[("gfx1250", 256, 128, 7168, 8192, "128x128")] = row
+    assert gemm_op_a8w8.get_mxscale_bpreshuffle_config(65, 7168, 8192, "128x128") is row
+
+
 def test_mxscale_untuned_reported_once_per_weight_shape(mxscale_table, monkeypatch):
     warnings = []
     monkeypatch.setattr(
@@ -149,6 +215,46 @@ def test_mxscale_untuned_reported_once_per_weight_shape(mxscale_table, monkeypat
     assert all("untuned" in w for w in warnings)
 
 
+@pytest.mark.parametrize(
+    "m,n,k,runs",
+    [
+        (8192, 9856, 6144, "mxfp8"),
+        (108942, 9856, 6144, "mxfp8"),  # the last M the 8-wave kernel takes
+        (108943, 9856, 6144, "bmm"),  # M * N * 2 >= 2**31
+        (174763, 6144, 12288, "bmm"),
+    ],
+)
+def test_mxscale_8wave_row_past_its_32bit_bound_runs_bmm(monkeypatch, m, n, k, runs):
+    """The padded lookup sends every M above 8192 to an M = 8192 row: an 8-wave
+    row there must not take an M its 32-bit buffers cannot index, which runs
+    bmm's heuristic, as an untuned shape (main's kernel for these shapes)."""
+    from aiter.ops.flydsl import batched_gemm_a8w8, mxscale_preshuffle_kernels
+
+    name = "flydsl_mxfp8_8w_256x256x128_F8_F8_B16_1x4"
+    row = {"libtype": "flydsl", "kernelId": "mxfp8", "kernelName": name}
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *a: row)
+    calls = []
+    monkeypatch.setattr(
+        mxscale_preshuffle_kernels,
+        "run_gemm_a8w8_mxfp8_gfx950",
+        lambda *a: calls.append(("mxfp8", a[5])),
+    )
+    monkeypatch.setattr(
+        batched_gemm_a8w8,
+        "run_bmm_a8w8_mxfp8",
+        lambda *a, **kw: calls.append(("bmm", kw["kernel_name"])),
+    )
+    meta = {"device": "meta"}
+    gemm_op_a8w8._gemm_mxscale_bpreshuffle(
+        torch.empty(m, k, dtype=dtypes.fp8, **meta),
+        torch.empty(n, k, dtype=dtypes.fp8, **meta),
+        torch.empty(m, k // 32, dtype=dtypes.fp8_e8m0, **meta),
+        torch.empty(n, k // 32, dtype=dtypes.fp8_e8m0, **meta),
+        torch.empty(m, n, dtype=dtypes.bf16, **meta),
+    )
+    assert calls == [("mxfp8", name) if runs == "mxfp8" else ("bmm", None)]
+
+
 def test_blockscale_bpreshuffle_nested_body_and_rebind(monkeypatch):
     calls = []
 
@@ -156,9 +262,16 @@ def test_blockscale_bpreshuffle_nested_body_and_rebind(monkeypatch):
         calls.append((x_scale.dtype, w_scale.dtype))
         return torch.zeros(XQ.shape[0], WQ.shape[0], dtype=dtype)
 
+    # The public spelling stays registered under its own name -- the guard sits
+    # on it, not on the native body, so `torch.ops.aiter.<this name>` and
+    # `_eager_body` both survive the routing split.
     op = gemm_op_a8w8.gemm_a8w8_blockscale_bpreshuffle
     assert op._eager_body.__name__ == "gemm_a8w8_blockscale_bpreshuffle"
-    monkeypatch.setattr(op, "_eager_body", body)
+
+    # The nested group32 call targets the native body rather than the public
+    # spelling: with no buffer named the public one routes, and a provider
+    # serving it here would be a second dispatch of the op we are inside.
+    monkeypatch.setattr(gemm_op_a8w8, "_gemm_a8w8_blockscale_bpreshuffle_native", body)
     x = torch.zeros(4, 64, dtype=dtypes.fp8)
     w = torch.zeros(32, 64, dtype=dtypes.fp8)
     xs = torch.zeros(4, 2, dtype=torch.uint8)
@@ -173,7 +286,9 @@ def test_blockscale_bpreshuffle_nested_body_and_rebind(monkeypatch):
         rebound.append(True)
         return torch.ones(XQ.shape[0], WQ.shape[0], dtype=dtype)
 
-    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale_bpreshuffle", patched)
+    monkeypatch.setattr(
+        gemm_op_a8w8, "_gemm_a8w8_blockscale_bpreshuffle_native", patched
+    )
     y = gemm_op_a8w8.gemm_a8w8_blockscale(x, w, xs, ws, isBpreshuffled=True)
     assert rebound == [True] and len(calls) == 1
     assert bool((y == 1).all())
