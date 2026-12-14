@@ -78,6 +78,9 @@ def combine_sync(
     arrival; non-coordinator CTAs then return to shared work or exit. Only the
     coordinator waits for all local arrivals and joins peer ranks. Kernel
     completion orders the following combine reduce on the same stream.
+    On EP4, waves 1 and 2 prepare peer addresses while wave 0 waits for
+    arrivals. All waves snapshot the phase before wave 0 can advance it;
+    publication and polling then proceed independently, including self.
     The next launch on the same stream orders counter reset/reuse.
     """
     tid = fx.thread_idx.x
@@ -109,7 +112,9 @@ def combine_sync(
                 memory_order=fx.AtomicOrdering.Monotonic,
                 syncscope=fx.rocdl.SyncScope.AgentOneAs,
             )
-        workgroup_barrier()
+        split_waves = const_expr(peers == 4 and block_threads >= 3 * WAVE)
+        if const_expr(not split_waves):
+            workgroup_barrier()
         phase_ptr = fx.inttoptr(
             fx.PointerType.get(fx.Int64.ir_type, fx.AddressSpace.Global, 8),
             phase_address,
@@ -123,11 +128,27 @@ def combine_sync(
             )
         )
         window = cco.Window(arena)
-        for peer in range(tid, peers, block_threads):
-            address = fx.Int64(window.lsa_ptr(peer, barrier_offset)) + fx.Int64(
-                rank * 8
-            )
-            comm_ops.store_i64_global_system(address, phase)
+        if const_expr(split_waves):
+            lane = tid % WAVE
+            publish = (tid // WAVE == 1) & (lane < peers)
+            poll = (tid // WAVE == 2) & (lane < peers)
+            remote = fx.Int64(0)
+            local = fx.Int64(0)
+            if publish:
+                remote = fx.Int64(window.lsa_ptr(lane, barrier_offset)) + rank * 8
+            if poll:
+                local = fx.Int64(window.lsa_ptr(rank, barrier_offset)) + fx.Int64(
+                    lane * 8
+                )
+            workgroup_barrier()
+            if publish:
+                comm_ops.store_i64_global_system(remote, phase)
+        else:
+            for peer in range(tid, peers, block_threads):
+                address = fx.Int64(window.lsa_ptr(peer, barrier_offset)) + fx.Int64(
+                    rank * 8
+                )
+                comm_ops.store_i64_global_system(address, phase)
         if tid == 0:
             fx.generic_store(
                 phase_ptr,
@@ -135,11 +156,15 @@ def combine_sync(
                 memory_order=fx.AtomicOrdering.Monotonic,
                 syncscope=fx.rocdl.SyncScope.AgentOneAs,
             )
-        for peer in range(tid, peers, block_threads):
-            address = fx.Int64(window.lsa_ptr(rank, barrier_offset)) + fx.Int64(
-                peer * 8
-            )
-            comm_ops.spin_until_ge_i64(address, phase)
+        if const_expr(split_waves):
+            if poll:
+                comm_ops.spin_until_ge_i64(local, phase)
+        else:
+            for peer in range(tid, peers, block_threads):
+                address = fx.Int64(window.lsa_ptr(rank, barrier_offset)) + fx.Int64(
+                    peer * 8
+                )
+                comm_ops.spin_until_ge_i64(address, phase)
 
 
 # The cross-device xdb barrier is combine's own, not shared with dispatch's: it
