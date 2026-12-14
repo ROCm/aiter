@@ -46,6 +46,7 @@ from csrc.opus_gemm.opus_gemm_grouped_common import (
 
 from ...jit.core import compile_ops
 from ._arch import _device_arch_and_cu
+from ._grouped_launch import _run_on_device_of, _traced
 
 _GROUP_ALIGN = 128  # OPUS_A16W16_GROUP_ALIGN
 
@@ -85,41 +86,24 @@ def get_mk_alignment_for_contiguous_layout() -> int:
     return _GROUP_ALIGN
 
 
+# B_N -> its M-grouped kid. Descending kids, so the lowest kid of a B_N is the one kept.
+_M_KID_OF_B_N = {
+    k.B_N: kid
+    for kid, k in sorted(a16w16_m_grouped_kids.items(), reverse=True)
+    if k.kind == "m_grouped"
+}
+
+
 def _kid_for(n: int) -> int:
     """Pick B_N from the output width. The kernel chooses the M tile from each group's rows."""
     b_n = 256 if n >= 256 else 128
-    kid = next(
-        (
-            kid
-            for kid, k in sorted(a16w16_m_grouped_kids.items())
-            if k.kind == "m_grouped" and k.B_N == b_n
-        ),
-        None,
-    )
+    kid = _M_KID_OF_B_N.get(b_n)
     if kid is None:
         raise RuntimeError(
             f"no M-grouped a16w16 kid with B_N {b_n}: build its images with "
             "csrc/opus_gemm/gen_co/build_co.py --arch gfx950 --family a16w16_grouped"
         )
     return kid
-
-
-def _traced(t: torch.Tensor) -> bool:
-    """torch.compile / FakeTensor / meta tracing: the op records its call, no kernel runs."""
-    return (
-        torch.compiler.is_compiling()
-        or t.is_meta
-        or getattr(t, "fake_mode", None) is not None
-    )
-
-
-def _run_on_device_of(t: torch.Tensor, op, *args) -> None:
-    """op(*args) with the device of t current (the launcher uses its current stream)."""
-    if _traced(t):
-        op(*args)
-        return
-    with torch.cuda.device(t.device):
-        op(*args)
 
 
 def _check_m_grouped_layout(grouped_layout: torch.Tensor, groups: int) -> None:
@@ -256,17 +240,17 @@ _SEG_SHARE = 2
 _SEG_MIN = 8192
 
 
+# (B_M, B_N) -> its K-grouped kid. Descending kids, so the lowest kid of a tile is the one kept.
+_K_KID_OF_TILE = {
+    (k.B_M, k.B_N): kid
+    for kid, k in sorted(a16w16_k_grouped_kids.items(), reverse=True)
+}
+
+
 def _k_kid_for(m: int, n: int) -> int:
     """K-grouped kid: a 256 tile edge where the output is at least that wide."""
     tile = (256 if m >= 256 else 128, 256 if n >= 256 else 128)
-    kid = next(
-        (
-            kid
-            for kid, k in sorted(a16w16_k_grouped_kids.items())
-            if (k.B_M, k.B_N) == tile
-        ),
-        None,
-    )
+    kid = _K_KID_OF_TILE.get(tile)
     if kid is None:
         raise RuntimeError(
             f"no K-grouped a16w16 kid with tile {tile[0]}x{tile[1]}: build its images with "
@@ -368,15 +352,14 @@ def k_grouped_bf16_gemm_tn_contiguous(
     f32 = d.dtype == torch.float32
     if kid is None:
         kid = _k_kid_for(d.shape[1], d.shape[2])
-    # a meta tensor has no device to query (and launches nothing): any plan does
-    cu_num = 1 if a.device.type == "meta" else _device_arch_and_cu(a.device)[1]
     rows, groups = a.shape[0], d.shape[0]
     ld = max(a.stride(0), b.stride(0)) if a.dim() == b.dim() == 2 else 1
-    plan_seg, ws_numel = _k_grouped_plan(
-        kid, cu_num, rows, groups, d.shape[1], d.shape[2], ld, f32
-    )
     if seg_len is None:
-        seg_len = plan_seg
+        # a meta tensor has no device to query (and launches nothing): any plan does
+        cu_num = 1 if a.device.type == "meta" else _device_arch_and_cu(a.device)[1]
+        seg_len, ws_numel = _k_grouped_plan(
+            kid, cu_num, rows, groups, d.shape[1], d.shape[2], ld, f32
+        )
     else:
         k = a16w16_k_grouped_kids[kid]
         tiles = -(-d.shape[1] // k.B_M) * -(-d.shape[2] // k.B_N)
