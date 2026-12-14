@@ -634,8 +634,16 @@ def flydsl_a16w4_moe(
         or tiles.stage1_prefetch not in (1, 2, 3, 4)
     ):
         raise ValueError("tile pair does not divide the physical MoE dimensions")
+    # Routing only: the caller clears its own `out` and discards the sort's moe_buf, so
+    # the sort must not take over a pending addend (a rebound `_moe_sorting_impl` may).
     sorted_ids, sorted_weights, sorted_experts, cumsum, _ = moe_sorting(
-        topk_ids, topk_weights, experts, model_dim, hidden_states.dtype, tiles.block_m
+        topk_ids,
+        topk_weights,
+        experts,
+        model_dim,
+        hidden_states.dtype,
+        tiles.block_m,
+        accumulate=False,
     )
     sorted_size = sorted_experts.numel() * tiles.block_m
     if intermediate is None:
