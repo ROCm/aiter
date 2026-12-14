@@ -176,12 +176,22 @@ def report(path, verbose):
             k, _, v = kv.partition("=")
             if v.isdigit():
                 a["trig"][k] += int(v)
+        first_slow = next((t - w["launch"] for t, sl, _ in w["buckets"] if sl), None)
+        meas = w["buckets"][0][0] - w["launch"] if w["buckets"] else 0
+        bins = [0] * (int(dur // 5) + 1)
+        for t, _, _, rest in events_in(ev, w["launch"], w["done"], kinds=("EVICT",)):
+            m = re.match(r"pid \d+ \+(\d+) ms", rest)
+            if m:
+                bins[int((t - w["launch"]) // 5)] += int(m.group(1))
         print(f"    {hms(w['launch'])} r{w['round']} {w['spec']:<10} {dur:4.0f} s"
               f"  init {init.group(1) if init else '?':>5}+{init.group(2) if init else '?':<5}"
               f" slow {slow:2d}/{len(w['buckets']):<3d} mon {ms / dur / w['ws']:6.1f}"
               f"  self {'-' if self_rate is None else f'{self_rate:6.1f}'}"
               f"  car p50 {p50('car', [d for _, _, d in w['buckets']]):>7.0f} us"
               f"  evict [{trig or '-'}]")
+        print(f"        measuring from +{meas:.0f} s, first slow second "
+              f"{'-' if first_slow is None else f'+{first_slow:.0f} s'}; evicted ms per rank"
+              f" per 5 s from launch: " + " ".join(str(b // w["ws"]) for b in bins))
 
     print("\n  per spec:")
     print(f"    {'spec':<10} {'slow s':>9} {'mon ms/s/rank':>14} {'self ms/s/rank':>15}"
@@ -226,6 +236,9 @@ def report(path, verbose):
     print(f"\n  any GPU with >1 queue owner during the job: {len(all_owners)} snapshots"
           + (f", e.g. {all_owners[:3]}" if all_owners else ""))
     print("\n  reading:")
+    print("   * compare the eviction onset (s after launch) across specs: a fixed delay")
+    print("     independent of the spec points to a node-wide timer (e.g. compaction")
+    print("     deferral) rather than to the world size or placement")
     print("   * 8 slow, 4@4-7 and 4@0,1,4,5 healthy -> world size itself (eviction fan-out")
     print("     over IPC-shared buffers); 4@0,1,4,5 slow too -> spanning both NUMA nodes;")
     print("     4@4-7 slow -> the GPUs on the container's far NUMA node")

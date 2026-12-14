@@ -21,10 +21,19 @@ container's CPUs are all on NUMA node 0, while GPUs 4–7 sit on node 1.
 
 What is still unknown is **why** the queues are evicted at ws8 and not at ws4.
 
+Runs 49290458522 and 49297599253 (another node) were slow too. In every fresh ws8
+world the evictions start ~40 s after launch, about 16 s into the measurement,
+after a burst of ~900k migrated pages and direct compaction during init. While the
+evictions last, the vm counters show few migrations but steady `pgmigrate_fail`
+(~2,500 per 10 s). In the first version of the probe, ws2/ws4 worlds measured for
+only 10 s and ended ~20 s after launch, **before** that onset. So "ws8 only" may
+just mean "lives longer than ~40 s". This version measures every world for 40 s.
+
 ## Hypotheses for the trigger
 
 | | Hypothesis | Predicts in this experiment |
 |---|---|---|
+| T0 | Time, not size: a node-wide timer (e.g. proactive compaction resuming after its deferral) evicts any process group alive for more than ~40 s | every spec turns slow at the same onset, including `2` |
 | T1 | World size itself: with more ranks there are more IPC-shared buffers, and each eviction fans out to every rank that maps them | `8` slow; `4@4-7` and `4@0,1,4,5` healthy |
 | T2 | Spanning NUMA nodes or using the far node's GPUs | `4@0,1,4,5` or `4@4-7` slow as well |
 | T3 | THP: khugepaged collapse or THP splits migrate pages under the ranks' mappings | `8+nothp` healthy; triggers `userptr`/`svm`, unmap `mmu_notify_migrate` |
@@ -36,6 +45,7 @@ What is still unknown is **why** the queues are evicted at ws8 and not at ws4.
 - `probe.py` runs 3 rounds of fresh process groups, the way the tests spawn ranks.
   The world specs (`<ws>[@<gpus>][+<variant>]`) are
   `2 4 4@4-7 4@0,1,4,5 8 8+nothp 8+bind0`, and their order rotates each round.
+  Every world measures for 40 s.
   Each rank runs three host-synchronized ops, and per second the probe records
   p50/max latency: `local` (own GPU only), `car` (aiter custom all-reduce, 8 KB
   lamport path) and `rccl` (RCCL all-reduce, 8 KB). Each rank also subscribes to
@@ -58,7 +68,7 @@ What is still unknown is **why** the queues are evicted at ws8 and not at ws4.
 The job uses `aiter-revert-fast.yml` (`workflow_dispatch`, any ref, chosen runner),
 so no PR is needed. That workflow builds aiter from source, so modules are JIT-built on
 first use. The probe builds its modules before it times anything. A job takes
-about 15–20 min of probe time plus container setup.
+about 25 min of probe time plus container setup.
 
 ## Run
 

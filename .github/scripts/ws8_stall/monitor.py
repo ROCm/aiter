@@ -80,6 +80,18 @@ def vmstat():
     return out
 
 
+def free_huge():
+    """Free memory per NUMA node in blocks of >= 2 MB (order >= 9), in GB."""
+    out = {}
+    for line in (read("/proc/buddyinfo", "") or "").splitlines():
+        f = line.replace(",", "").split()
+        if len(f) < 15:
+            continue
+        pages = sum(int(c) << o for o, c in enumerate(f[4:]) if o >= 9)
+        out[f[1]] = out.get(f[1], 0) + pages * 4096 / 2**30
+    return " ".join(f"n{k}={v:.0f}G" for k, v in sorted(out.items()))
+
+
 def psi():
     parts = []
     for res in ("cpu", "memory", "io"):
@@ -102,6 +114,14 @@ def node_state(gpus, dev, label):
                 f"compaction_proactiveness={read('/proc/sys/vm/compaction_proactiveness', '?')} "
                 f"zone_reclaim_mode={read('/proc/sys/vm/zone_reclaim_mode', '?')} "
                 f"swappiness={read('/proc/sys/vm/swappiness', '?')}")
+    vm = " ".join(f"{k}={read('/proc/sys/vm/' + k, '?')}"
+                  for k in ("compact_unevictable_allowed", "extfrag_threshold",
+                            "min_free_kbytes", "watermark_scale_factor",
+                            "watermark_boost_factor"))
+    khp = " ".join(f"{k}={read('/sys/kernel/mm/transparent_hugepage/khugepaged/' + k, '?')}"
+                   for k in ("defrag", "scan_sleep_millisecs", "alloc_sleep_millisecs",
+                             "pages_to_scan", "max_ptes_none"))
+    log("NODE", f"vm {vm} | khugepaged {khp}")
     mem = {}
     for line in (read("/proc/meminfo", "") or "").splitlines():
         k, _, v = line.partition(":")
@@ -171,7 +191,8 @@ def main():
                 f"{label[g]}:{read(dev[g] + '/gpu_busy_percent', '?')}%/{current_sclk(dev[g])}"
                 if dev[g] else f"{label[g]}:?" for g in gpus)
             nproc = len(glob.glob("/sys/class/kfd/kfd/proc/*"))
-            log("HB", f"{gpu} | psi {psi()} | kfd_procs={nproc} | vm {dvm or '-'}")
+            log("HB", f"{gpu} | psi {psi()} | kfd_procs={nproc} | free>=2M {free_huge()}"
+                      f" | vm {dvm or '-'}")
             last_hb = t
         time.sleep(args.period)
 

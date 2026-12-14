@@ -7,7 +7,7 @@
 #
 # Env overrides: WS8_REF (branch to test), WS8_RUNNER, WS8_TESTS.
 # The workflow passes only the test list through, so the probe runs with the
-# defaults in probe.py (3 rounds of DEFAULT_WORLDS, ~15-20 min); change them on
+# defaults in probe.py (3 rounds of DEFAULT_WORLDS, 40 s each, ~25 min); change them on
 # the branch and push to vary the experiment.
 # One job at a time on purpose: aiter-revert-fast keeps one running and one
 # pending run per (ref, runner), so a third concurrent dispatch would cancel the

@@ -6,7 +6,8 @@ spawn new ranks per world size. A world spec is  <ws>[@<gpus>][+<variant>]:
   4@0,1,4,5   ranks on GPUs 0, 1, 4, 5
   8+nothp     transparent huge pages off for the ranks (prctl PR_SET_THP_DISABLE)
   8+bind0     the ranks' host memory bound to NUMA node 0 (set_mempolicy MPOL_BIND)
-The world order rotates every round, so drift in node state hits every spec alike.
+The world order rotates every round, so drift in node state hits every spec alike,
+and every world measures for the same --seconds.
 
 In each world every rank loops over three host-synchronized ops:
   local  z.add_(1) on the rank's own GPU: no cross-GPU dependency
@@ -348,10 +349,11 @@ def main():
     ap.add_argument("--rounds", type=int, default=int(os.environ.get("WS8_PROBE_ROUNDS", 3)))
     ap.add_argument("--worlds", default=os.environ.get("WS8_PROBE_WORLDS", DEFAULT_WORLDS),
                     help="space-separated world specs <ws>[@gpus][+nothp|+bind0]")
-    ap.add_argument("--seconds", type=float, default=10, help="per world below ws8")
-    ap.add_argument("--seconds8", type=float,
-                    default=float(os.environ.get("WS8_PROBE_SECONDS8", 30)),
-                    help="per ws8 world")
+    # the same for every world: in CI the evictions start ~40 s after a world's
+    # launch, so shorter worlds would look healthy just because they end sooner
+    ap.add_argument("--seconds", type=float,
+                    default=float(os.environ.get("WS8_PROBE_SECONDS", 40)),
+                    help="measured time per world (after ~10-25 s of init)")
     ap.add_argument("--nbytes", type=int, default=8192)
     ap.add_argument("--slow-us", type=float, default=1000)
     args = ap.parse_args()
@@ -375,8 +377,7 @@ def main():
             if max(gpus) >= ngpus:  # spec indices count visible GPUs
                 log("SKIP", f"w={spec} needs GPU {max(gpus)}, have {ngpus}")
                 continue
-            s, n, rate = run_world(spec, rnd, args.seconds8 if ws == 8 else args.seconds,
-                                   args.nbytes, args.slow_us)
+            s, n, rate = run_world(spec, rnd, args.seconds, args.nbytes, args.slow_us)
             t = totals.setdefault(spec, [0, 0, []])
             t[0], t[1] = t[0] + s, t[1] + n
             if rate is not None:
