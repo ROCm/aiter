@@ -51,6 +51,10 @@ route (configs) and its 1024-row small-input runtime on a hot-expert route, no r
     # mega_moe_config.V41_FLASH_FUSED_REDUNDANT), each route also checked across replica choices ([REPLICA]):
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network v41_flash --quant a4w4 \
         --redundant 16 --mtpr 16384 --check-time-acc
+    # EP8 V4-Pro / Kimi-K2.6 with R=32 redundant experts (416 physical, 52 a rank; R per network:
+    # mega_moe_config.EP8_FUSED_REDUNDANT):
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network kimi_k26 \
+        --redundant 32 --mtpr 16384 --check-time-acc
     # against a same-MTPR staged route, timing only:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes \
         --mtpr 256 --small-m-mtprs 256 --time-only --time-bs 140,168,196,224,252

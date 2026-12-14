@@ -163,10 +163,11 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         ]
         # V4-Pro (3 MTPRs x 3 EPLB profiles x 2 quants), Kimi-K3 (3 x 2),
         # V4.1-Flash EP4 / EP2 / EP8 (4 MTPRs x 2 quants each), their DSpark
-        # draft layers (3 MTPRs x 2 quants each), Kimi-K2.6 (3 MTPRs, a8w4) and
+        # draft layers (3 MTPRs x 2 quants each), Kimi-K2.6 (3 MTPRs x 3 EPLB
+        # profiles, a8w4) and
         # V4.1-Flash EP4 R=64 / EP2 R=32 (3 prefill MTPRs x 2 quants each) and
         # M3.1 EP4 (2 x 2); one job serves every rank.
-        self.assertEqual(len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 4)
+        self.assertEqual(len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 * 3 + 2 * 6 + 4)
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep4),
             sorted(

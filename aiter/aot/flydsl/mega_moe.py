@@ -101,9 +101,10 @@ V41_FLASH_EP2_EXPERTS_PER_RANKS = (192,)
 # DeepSeek-V4.1-Flash EP8 deployment profile (epr48, the EP4 shape and MTPRs).
 V41_FLASH_EP8_WORLD_SIZE = 8
 V41_FLASH_EP8_EXPERTS_PER_RANKS = (48,)
-# Kimi-K2.6 deployment profile (EP8 / epr48, topk8, d7168 / i2048, SiLU without a
-# SwiGLU clamp), a8w4 only.
-K26_EXPERTS_PER_RANKS = (48,)
+# Kimi-K2.6 deployment profiles (EP8, topk8, d7168 / i2048, SiLU without a SwiGLU
+# clamp), a8w4 only: r0, r32 and r64 redundant experts, like V4-Pro's (the fused
+# routes serve 384 + R experts, mega_moe_config.EP8_FUSED_REDUNDANT).
+K26_EXPERTS_PER_RANKS = (48, 52, 56)
 K26_TOPK = 8
 K26_MODEL_DIM = 7168
 K26_INTER_DIM = 2048

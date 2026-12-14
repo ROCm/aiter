@@ -162,7 +162,7 @@ def test_fused_layout_gate():
         ("world_size", 4),
         ("model_dim", 6144),
         ("inter_dim", 2048),
-        ("experts", 416),
+        ("experts", 424),
         ("topk", 8),
         ("quant", "a8w8"),
         ("swiglu_limit", 0.0),
@@ -184,6 +184,64 @@ _V41_FLASH = {
 
 def _v41_flash_shape(world, redundant):
     return dict(_V41_FLASH[world][1], experts_per_rank=(384 + redundant) // world)
+
+
+# EP8 DeepSeek-V4-Pro / Kimi-K2.6 R EPLB redundant experts the fused routes serve (EP8_FUSED_REDUNDANT).
+EP8_REDUNDANT = (8, 16, 32, 64)
+_EP8_EPLB = {
+    "v4_pro": (V4_PRO, (8, 48, 7168, 3072), ("a8w4", "a4w4")),
+    "kimi_k26": (
+        {
+            "arch": "gfx950",
+            "world_size": 8,
+            "model_dim": 7168,
+            "inter_dim": 2048,
+            "experts": 384,
+            "topk": 8,
+            "quant": "a8w4",
+            "swiglu_limit": 0.0,
+        },
+        (8, 48, 7168, 2048),
+        ("a8w4",),
+    ),
+}
+
+
+@pytest.mark.parametrize("network", tuple(_EP8_EPLB))
+def test_ep8_redundant_experts(network):
+    """EP8 V4-Pro / K2.6 with 384 + R experts take the fused routes for the served R only, with the R=0 configs."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import fused_base_layout
+
+    layout, base, quants = _EP8_EPLB[network]
+    world, base_epr, model_dim, inter_dim = base
+    served = {0, *EP8_REDUNDANT}
+    for redundant in range(-8, 80):
+        for quant in ("a8w4", "a4w4"):
+            kwargs = {**layout, "experts": 384 + redundant, "quant": quant}
+            assert fused_layout_supported(**kwargs) == (
+                redundant in served and quant in quants
+            ), (redundant, quant)
+    # Only the layout's own shape and topk join the family.
+    assert not fused_layout_supported(**{**layout, "experts": 416, "topk": 7})
+    assert fused_base_layout(8, 52, 7168, 1024) == (8, 52, 7168, 1024)
+    assert fused_base_layout(8, 51, *base[2:]) == (8, 51, *base[2:])
+    shape0 = {
+        "world_size": world,
+        "experts_per_rank": base_epr,
+        "model_dim": model_dim,
+        "inter_dim": inter_dim,
+    }
+    for redundant in EP8_REDUNDANT:
+        epr = (384 + redundant) // world
+        assert fused_base_layout(world, epr, model_dim, inter_dim) == base
+        shape = {**shape0, "experts_per_rank": epr}
+        for mtpr in (256, 512, *LARGE_M_MTPRS):
+            for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
+                for quant in quants:
+                    config = select_fused_config(bucket, mtpr, quant=quant, **shape)
+                    assert config == select_fused_config(
+                        bucket, mtpr, quant=quant, **shape0
+                    ), (redundant, mtpr, bucket, quant)
 
 
 @pytest.mark.parametrize("world", (8, 4, 2))

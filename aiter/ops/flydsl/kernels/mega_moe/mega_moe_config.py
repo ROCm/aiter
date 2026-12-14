@@ -83,6 +83,17 @@ V41_FLASH_FUSED_REDUNDANT = {
     V41_FLASH_EP4_LAYOUT: (0, 8, 16, 32, 64),
     V41_FLASH_EP2_LAYOUT: (0, 8, 16, 32),
 }
+# EPLB redundant experts R the fused routes serve per EP8 DeepSeek-V4-Pro / Kimi-K2.6 layout: 384 + R experts,
+# (384 + R) / 8 a rank, replicas taken as more local experts with the R=0 layout's tune (fused_base_layout). The
+# other R take the staged route.
+EP8_FUSED_REDUNDANT = {
+    V4_PRO_EP8_LAYOUT: (8, 16, 32, 64),
+    K26_EP8_LAYOUT: (8, 16, 32, 64),
+}
+K26_REDUNDANT_FUSED_LAYOUTS = tuple(
+    (8, K26_MODEL_DIM, K26_INTER_DIM, 384 + redundant, 8)
+    for redundant in EP8_FUSED_REDUNDANT[K26_EP8_LAYOUT]
+)
 # EP4 MiniMax-M3.1: (world_size, experts_per_rank, model_dim, inter_dim), top-4, SwiGLU-OAI clamped at 7.
 M31_EP4_LAYOUT = (4, 32, 6144, 3072)
 M31_FUSED_LAYOUT = (4, 6144, 3072, 4 * 32, 4)
@@ -98,6 +109,11 @@ FUSED_LAYOUTS = frozenset(
             for layout, redundants in V41_FLASH_FUSED_REDUNDANT.items()
             for redundant in redundants
         ),
+        *(
+            (8, V4_MODEL_DIM, V4_INTER_DIM, 384 + redundant, 6)
+            for redundant in EP8_FUSED_REDUNDANT[V4_PRO_EP8_LAYOUT]
+        ),
+        *K26_REDUNDANT_FUSED_LAYOUTS,
         (
             V41_FLASH_EP8_DRAFT_LAYOUT[0],
             *V41_FLASH_EP8_DRAFT_LAYOUT[2:],
@@ -121,7 +137,8 @@ SMALL_M_ONLY_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT, M31_EP4_LAYOUT})
 BF16_RETURN_LAYOUTS = V41_FLASH_DRAFT_LAYOUTS
 K3_MODEL_DIM, K3_INTER_DIM = 3584, 3072
 # EPLB redundant-expert profiles (r32 / r64) share V4-Pro's shape and FP4
-# prelude but have no per-bucket tuner of their own.
+# prelude but have no per-bucket staged-route tuner of their own (their fused
+# routes take V4-Pro's: EP8_FUSED_REDUNDANT).
 V4_EPLB_EXPERTS_PER_RANKS = (52, 56)
 # Compact route metadata dedicates ten bits to the global expert/group segment.
 # Under the EP8 protocol this admits 8 * 127 expert segments plus 8 group
@@ -193,8 +210,15 @@ def instance_small_m_mtprs(
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
 # listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7.
-_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0, M31_FUSED_LAYOUT: 7.0}
-_FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",)}
+_FUSED_SWIGLU_LIMITS = {
+    K26_FUSED_LAYOUT: 0.0,
+    **dict.fromkeys(K26_REDUNDANT_FUSED_LAYOUTS, 0.0),
+    M31_FUSED_LAYOUT: 7.0,
+}
+_FUSED_LAYOUT_QUANTS = {
+    K26_FUSED_LAYOUT: ("a8w4",),
+    **dict.fromkeys(K26_REDUNDANT_FUSED_LAYOUTS, ("a8w4",)),
+}
 _FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai"}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
@@ -813,6 +837,24 @@ def v41_flash_base_layout(
     return None
 
 
+def fused_base_layout(
+    world_size: int, experts_per_rank: int, model_dim: int, inter_dim: int
+) -> tuple[int, int, int, int]:
+    """The layout whose fused tune a layout takes: the R=0 layout of a V4.1-Flash (V41_FLASH_FUSED_REDUNDANT) or
+    EP8 V4-Pro / Kimi-K2.6 (EP8_FUSED_REDUNDANT) layout with R EPLB redundant experts, else the layout itself.
+    """
+    layout = (world_size, experts_per_rank, model_dim, inter_dim)
+    base = v41_flash_base_layout(*layout)
+    if base is not None:
+        return base
+    for base, redundants in EP8_FUSED_REDUNDANT.items():
+        if (world_size, model_dim, inter_dim) == (base[0], *base[2:]) and (
+            world_size * (experts_per_rank - base[1]) in redundants
+        ):
+            return base
+    return layout
+
+
 def fused_layout_supported(
     *,
     arch: str,
@@ -886,7 +928,7 @@ def small_m_cu_supported(num_cu: int) -> bool:
 
 def small_m_route_max_tokens(mtpr: int, layout: tuple, a_dtype: str) -> int:
     """Largest max_tokens a routed instance gives the small-input route; more rows launch the large-input kernel."""
-    layout = v41_flash_base_layout(*layout) or tuple(layout)
+    layout = fused_base_layout(*layout)
     return SMALL_M_ROUTE_MAX_TOKENS.get((layout, mtpr), SMALL_M_MAX_MTPR)
 
 
@@ -3067,9 +3109,7 @@ def _fused_config(
     inter_dim: int,
     quant: str,
 ) -> MegaMoEConfig:
-    layout = v41_flash_base_layout(
-        world_size, experts_per_rank, model_dim, inter_dim
-    ) or (world_size, experts_per_rank, model_dim, inter_dim)
+    layout = fused_base_layout(world_size, experts_per_rank, model_dim, inter_dim)
     expert_waves = (experts_per_rank + 63) // 64
     if mtpr in LARGE_M_MTPRS and mtpr > small_m_max_mtpr(
         world_size, experts_per_rank, model_dim, inter_dim
