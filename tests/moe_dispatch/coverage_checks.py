@@ -13,7 +13,10 @@ it, for each path that takes it:
 - reports the tuned rows that do not run (discarded or declined, by reason), one key per
   row (the `tuned` and `fhmoe` keys of the `base` variant);
 - fails on a segment whose `reach` does not hold (`coverage.segment_errors`); whether a
-  shipped tuned row runs it is checked only when every arch runs.
+  shipped tuned row runs it is checked only when every arch runs, a row counting where
+  some call runs it (`coverage.fact_variants`);
+- fails on a segment whose boundaries break the op chain's dependencies
+  (`coverage.boundary_errors`), checked once per segment and chain.
 
     python tests/moe_dispatch/coverage_checks.py --check [--arch gfx950] [-v]
 
@@ -49,9 +52,12 @@ def _legacy_runs(golden, key, fhmoe):
 
 def check_arch(arch, served, verbose=False):
     """`(errors, report lines, used)` for one simulated arch; `used`: the names of the
-    segments in the plan of some tuned row that runs."""
+    segments in the plan of some tuned row that some call runs."""
+    from dataclasses import replace
+
     from aiter.moev2 import api
     from aiter.moev2.dispatch import coverage, tuned
+    from aiter.moev2.dispatch.ops import chain
     from moe_dispatch import arch_sim, known_declines, snapshot
     from moe_dispatch.differential import captured_logs
 
@@ -61,6 +67,8 @@ def check_arch(arch, served, verbose=False):
     known = Counter()
     rows, bad_rows = Counter(), Counter()
     seen = set()
+    checked = set()
+    variants = {path.name: coverage.fact_variants(path.segments) for path in served}
     with arch_sim.simulated_arch(arch) as (gfx, cu_num), captured_logs():
         tuned._default_table()
         for key in snapshot.dispatch_keys(gfx, cu_num):
@@ -81,15 +89,24 @@ def check_arch(arch, served, verbose=False):
                     if not path.takes(problem):
                         continue
                     taken = True
+                    ops = chain(problem)
+                    for s in path.segments:
+                        if (s.name, ops) not in checked:
+                            found = coverage.boundary_errors(problem, s)
+                            if found is not None:
+                                checked.add((s.name, ops))
+                                errors += [f"{label}: {e}" for e in found]
                     kind, resolution = coverage.classify(problem, path.segments)
                     runs = kind == "plan" or _legacy_runs(golden, key, fhmoe)
                     matrix[path.name][kind, runs] += 1
-                    if (
-                        resolution is not None
-                        and resolution.plan is not None
-                        and resolution.plan.source == "tuned"
-                    ):
-                        used.update(c.segment.name for c in resolution.plan.segments)
+                    if is_row:
+                        for facts in variants[path.name]:
+                            used |= _tuned_segments(
+                                coverage.classify(
+                                    replace(problem, call=facts), path.segments
+                                )[1]
+                            )
+                    used |= _tuned_segments(resolution)
                     status = coverage.row_status(problem, resolution)
                     if is_row and status is not None:
                         rows[status != "used"] += 1
@@ -135,6 +152,15 @@ def check_arch(arch, served, verbose=False):
     for name, n in sorted(known.items()):
         lines.append(f"  known gaps: {name}: {n}")
     return errors, lines, used
+
+
+def _tuned_segments(resolution) -> set:
+    """The names of the segments of `resolution`'s plan if a tuned row made it."""
+    if resolution is None or resolution.plan is None:
+        return set()
+    if resolution.plan.source != "tuned":
+        return set()
+    return {c.segment.name for c in resolution.plan.segments}
 
 
 def _hibernating_tests():

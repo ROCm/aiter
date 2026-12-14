@@ -250,6 +250,19 @@ class MegaMoEInternode:
     Set it before CCO initialization, including an externally created
     communicator; changing it before a later forward does not add queues.
 
+    ``CCO_UNCACHED_WINDOW`` (default ``1``): the kernels treat the CCO window
+    as uncached and synchronize through it with L1-only acquires and
+    store-drain releases. This needs at least HIP runtime 7.14: earlier
+    runtimes place uncached VMM allocations in the cached pool (MORI known
+    issue 3). Beyond that, it also depends on the host's amdgpu driver, and
+    neither this operator nor ``mori.cco.window_uncached()`` (which checks
+    only the HIP runtime version) can verify it. With an older runtime, or if
+    forward hangs or returns wrong output on a host, set
+    ``CCO_UNCACHED_WINDOW=0`` before this package is imported: the kernels
+    then use system-scope fences. MORI reads the same
+    variable. See MORI's known issues 3 and 6
+    (https://github.com/ROCm/mori/blob/main/.claude/skills/known-issues/SKILL.md).
+
     Optional: ``FLYDSL_RUNTIME_ENABLE_CACHE=1`` enables the compilation cache.
     ``AITER_CONFIG_MEGAMOE_INTERNODE`` overrides the paired tune CSV; without
     it, the operator loads ``aiter/configs/mega_moe_internode_tuned.csv``.
