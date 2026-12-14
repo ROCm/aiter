@@ -28,6 +28,12 @@ def wait_vmcnt_and_barrier(vmcnt=0):
     rocdl.s_barrier()
 
 
+def wait_lds_and_barrier():
+    # s_barrier does not wait for the LDS reads and writes of the wave.
+    rocdl.s_waitcnt(lgkmcnt=0)
+    rocdl.s_barrier()
+
+
 def _global_sync_ptr(ptr, offset, dtype):
     """Naturally aligned global pointer for split-K tickets and signals."""
     size = dtype.width // 8
