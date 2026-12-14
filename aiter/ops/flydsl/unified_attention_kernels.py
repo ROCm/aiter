@@ -44,6 +44,8 @@ from .kernels.fmha_gfx950.pipeline import (
 from .kernels.fmha_gfx950.pipeline import (
     KV_SUBPAGE_SIZES as _SUBPAGE_SIZES,
 )
+from .kernels.fmha_gfx950_d64 import fp8_extend_gfx950 as _fp8_extend_gfx950
+from .kernels.fmha_gfx950_d64.fp8_extend_gfx950 import P_MAX_LOG2
 
 __all__ = ["flydsl_unified_attention", "packed_bn64_workgroups"]
 
@@ -681,12 +683,12 @@ def _as_1d_descale(d):
     ROCM_AITER_FA passes [num_seqs, num_kv_heads]) is narrowed to a [1] view of
     its one value. Passes None and other descales through untouched, so per-head
     ones stay declined."""
-    if d is not None and d.ndim == 0:
+    if d is None or (d.ndim == 1 and d.numel() == 1):
+        return d
+    if d.ndim == 0:
         return d.reshape(1)
-    if (
-        d is not None
-        and (d.ndim > 1 or d.numel() > 1)
-        and all(s == 0 or n == 1 for n, s in zip(d.shape, d.stride()))
+    if (d.ndim > 1 or d.numel() > 1) and all(
+        s == 0 or n == 1 for n, s in zip(d.shape, d.stride())
     ):
         return d.as_strided((1,), (1,))
     return d
@@ -955,6 +957,165 @@ def _fp8_extend_supported(
     return True, ""
 
 
+# The gate reads tensor metadata only (shapes, strides, dtypes, devices; never a
+# value), so its (ok, reason) is a pure function of the key built in
+# _fp8_extend_gate. It runs on every call and small shapes are host-bound.
+_FP8_EXTEND_GATE_MEMO: dict = {}
+_FP8_EXTEND_GATE_MEMO_MAX = 1024
+
+
+def _fp8_extend_gate(
+    q,
+    k,
+    v,
+    out,
+    cu_seqlens_q,
+    max_seqlen_q,
+    seqused_k,
+    causal,
+    window_size,
+    block_table,
+    softcap,
+    q_descale,
+    k_descale,
+    v_descale,
+    num_kv_heads,
+    block_size,
+    num_seqs,
+    q_scales,
+    alibi_slopes,
+    output_scale,
+    qq_bias,
+    sinks,
+    shuffled_kv_cache,
+    skip_reduce,
+    softmax_scale,
+    max_seqlen_k=0,
+):
+    """``_fp8_extend_supported`` memoised on every input it reads. A call whose key
+    cannot be built (None table, non-int scalars, unhashable window) runs the gate
+    unmemoised, which is always correct."""
+    args = (
+        q,
+        k,
+        v,
+        out,
+        cu_seqlens_q,
+        max_seqlen_q,
+        seqused_k,
+        causal,
+        window_size,
+        block_table,
+        softcap,
+        q_descale,
+        k_descale,
+        v_descale,
+        num_kv_heads,
+        block_size,
+        num_seqs,
+        q_scales,
+        alibi_slopes,
+        output_scale,
+        qq_bias,
+        sinks,
+        shuffled_kv_cache,
+        skip_reduce,
+        softmax_scale,
+        max_seqlen_k,
+    )
+    # An int hashes by value; a tensor-like scalar would hash by identity and could
+    # serve a stale decision after it changes, so only exact ints are keyed.
+    if (
+        block_table is None
+        or type(max_seqlen_q) is not int
+        or type(max_seqlen_k) is not int
+        or type(num_seqs) is not int
+        or type(block_size) is not int
+        or type(num_kv_heads) is not int
+    ):
+        return _fp8_extend_supported(*args)
+    try:
+        key = (
+            # The router's memoised runtime arch (tests patch it), so a device that
+            # changes arch is not served another's decision.
+            _device_of(q)[0],
+            bool(causal),
+            bool(shuffled_kv_cache),
+            bool(skip_reduce),
+            # window as the gate consumes it (None when unsupported); max_seqlen_*,
+            # num_seqs, block_size, num_kv_heads by value.
+            _fp8_extend_window(window_size),
+            max_seqlen_q,
+            max_seqlen_k,
+            num_seqs,
+            block_size,
+            num_kv_heads,
+            # softmax_scale and the feature arguments enter the gate only as these
+            # predicates.
+            softmax_scale is not None and bool(_is_valid_softmax_scale(softmax_scale)),
+            bool(softcap == 0)
+            and alibi_slopes is None
+            and qq_bias is None
+            and q_scales is None
+            and output_scale is None
+            and sinks is None,
+            # The per-tensor descales: dtype float32 and one element each.
+            q_descale is not None
+            and q_descale.dtype == torch.float32
+            and q_descale.numel() == 1
+            and k_descale is not None
+            and k_descale.dtype == torch.float32
+            and k_descale.numel() == 1
+            and v_descale is not None
+            and v_descale.dtype == torch.float32
+            and v_descale.numel() == 1,
+            # The gate's length-1-row decline: the heuristic (q.shape and the ints
+            # above are keyed) and the env, read per call because the tests patch it
+            # and, as in the gate, only when the heuristic fails.
+            not (num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1)
+            and os.environ.get("AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS", "1") == "0",
+            # Every tensor the gate inspects, by shape, strides (is_contiguous
+            # follows from both), dtype and device.
+            q.shape,
+            q.stride(),
+            q.dtype,
+            q.device,
+            k.shape,
+            k.stride(),
+            k.dtype,
+            k.device,
+            v.shape,
+            v.stride(),
+            v.dtype,
+            v.device,
+            out.shape,
+            out.stride(),
+            out.dtype,
+            out.device,
+            cu_seqlens_q.shape,
+            cu_seqlens_q.stride(),
+            cu_seqlens_q.dtype,
+            cu_seqlens_q.device,
+            seqused_k.shape,
+            seqused_k.stride(),
+            seqused_k.dtype,
+            seqused_k.device,
+            block_table.shape,
+            block_table.stride(),
+            block_table.dtype,
+            block_table.device,
+        )
+        hit = _FP8_EXTEND_GATE_MEMO.get(key)
+    except (TypeError, ValueError, AttributeError, RuntimeError):
+        return _fp8_extend_supported(*args)
+    if hit is None:
+        hit = _fp8_extend_supported(*args)
+        if len(_FP8_EXTEND_GATE_MEMO) >= _FP8_EXTEND_GATE_MEMO_MAX:
+            _FP8_EXTEND_GATE_MEMO.clear()
+        _FP8_EXTEND_GATE_MEMO[key] = hit
+    return hit
+
+
 def flydsl_fp8_extend(
     q,
     k,
@@ -977,24 +1138,22 @@ def flydsl_fp8_extend(
     already checked everything extend asserts (dtypes, strides, int32 metadata,
     one-element f32 descales), and its casts are no-ops here, so they only cost
     host time on a launch-bound path."""
-    from .kernels.fmha_gfx950_d64 import fp8_extend_gfx950
-    from .kernels.fmha_gfx950_d64.fp8_extend_gfx950 import P_MAX_LOG2
-
-    fp8_extend_gfx950.fp8_extend_attention(
+    _fp8_extend_gfx950.fp8_extend_attention(
         q,
         k,
         v,
         out,
         cu_seqlens_q,
         seqused_k,
-        block_table[:num_seqs],
+        block_table if block_table.shape[0] == num_seqs else block_table[:num_seqs],
         q_descale,
         k_descale,
         v_descale,
         float(softmax_scale),
         window=_fp8_extend_window(window_size),
         bias=P_MAX_LOG2,
-        # Opt-in exp-free softmax, for measurement; default keeps the exp path.
+        # Opt-in exp-free softmax, for measurement; default keeps the exp path. Read
+        # per call: the AOT replay and the tests switch it within one process.
         exp_free=os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "0") == "1",
         # Enables split-KV of length-1 rows.
         max_seqlen_k=int(max_seqlen_k),
@@ -1093,7 +1252,7 @@ def flydsl_unified_attention(
         # stays a decline (Triton/Gluon serves it).
         if q.dim() != 3 or (q.shape[-1] != 64 and window_size == (-1, -1)):
             return None
-        ok, _ = _fp8_extend_supported(
+        ok, _ = _fp8_extend_gate(
             q,
             k,
             v,
@@ -1144,7 +1303,8 @@ def flydsl_unified_attention(
             num_seqs,
             max_seqlen_k,
         )
-    block_table = block_table[:num_seqs]
+    if block_table.shape[0] != num_seqs:
+        block_table = block_table[:num_seqs]
     page_size = _PAGE_SIZE if shuffled_kv_cache else k.shape[1]
     num_query_heads = q.shape[1]
     group = num_query_heads // num_kv_heads

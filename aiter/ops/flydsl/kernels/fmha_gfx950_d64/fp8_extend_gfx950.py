@@ -1215,6 +1215,13 @@ def _split_buffers(device, n_rows, n_words, stream=None):
     # would otherwise share the partials and counters. Costs one workspace per stream
     # (~71-143 MB each at large shapes).
     # `stream`: the caller's raw handle of the current stream on `device`.
+    # Hit path first (small calls are host-bound): the entry exists and is big enough,
+    # so only the capture mark below applies.
+    ent = _split_bufs.get((getattr(device, "index", None), stream))
+    if ent is not None and ent[0].numel() >= n_rows and ent[1].numel() >= n_words:
+        if torch.cuda.is_current_stream_capturing():
+            ent[3] = True
+        return ent[0], ent[1]
     dev = torch.device(device)
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
     dev = torch.device("cuda", idx)
