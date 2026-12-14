@@ -82,7 +82,10 @@ def get_CKBatchedGEMM_config(
     K: int,
     device: int | None = None,
 ):
-    """Tuned row of the shape. device is a HIP ordinal and defaults to the current device."""
+    """Tuned row of the shape.
+
+    device is a torch device index and defaults to the current device.
+    """
     if not hasattr(get_CKBatchedGEMM_config, "ck_batched_gemm_dict"):
         print(
             "Loading CKBatchedGEMM config from:",

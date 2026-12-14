@@ -615,8 +615,8 @@ def get_CKGEMM_config(
 ):
     """Tuned row of the shape, or None.
 
-    device is a HIP ordinal and defaults to the current device. A row of the
-    full chip that serves a partition has fullChip set.
+    device is a torch device index and defaults to the current device. A row
+    of the full chip that serves a partition has fullChip set.
     """
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_FILE
@@ -699,7 +699,7 @@ def get_GEMM_config_with_quant_type(
 ):
     """Tuned row of the shape and q_dtype_w, or None.
 
-    device is a HIP ordinal and defaults to the current device.
+    device is a torch device index and defaults to the current device.
     """
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE
