@@ -16,11 +16,12 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.flydsl import qsa_paged
 from aiter.ops.flydsl.qsa_paged import (
     flydsl_qsa_paged_gqa,
     flydsl_qsa_paged_gqa_supported,
     qsa_indexer_block_ids,
+    qsa_indexer_row_bounded,
+    qsa_indexer_supported,
     span_bytes,
 )
 from aiter.ops.qsa import (
@@ -1421,29 +1422,29 @@ def check_qsa_rejections():
     page_elems = page_size * head_dim
     dense = torch.zeros(n_pages, page_size, 1, head_dim, dtype=torch.bfloat16)
     one_table = torch.zeros(1, 1, dtype=torch.int32)
-    if qsa_paged.qsa_indexer_supported(q, dense, one_table, (4,)) is not None:
+    if qsa_indexer_supported(q, dense, one_table, (4,)) is not None:
         raise AssertionError("a packed indexer cache was rejected")
     page_stride = page_elems + 256
     parent = torch.empty(n_pages, page_stride, dtype=torch.bfloat16)
     view = parent.as_strided(
         (n_pages, page_size, 1, head_dim), (page_stride, head_dim, head_dim, 1)
     )
-    if qsa_paged.qsa_indexer_supported(q, view, one_table, (4,)) is not None:
+    if qsa_indexer_supported(q, view, one_table, (4,)) is not None:
         raise AssertionError(f"padded page stride was rejected: {view.stride()}")
     bad = parent.as_strided(
         (n_pages, page_size, 1, head_dim), (page_elems + 4, head_dim, head_dim, 1)
     )
-    reason = qsa_paged.qsa_indexer_supported(q, bad, one_table, (4,))
+    reason = qsa_indexer_supported(q, bad, one_table, (4,))
     if reason is None or "multiples of 8" not in reason:
         raise AssertionError(f"misaligned page stride served: {reason}")
     wide = torch.empty(n_pages, page_size, 1, head_dim * 2, dtype=torch.bfloat16)
     strided_d = wide.as_strided(
         dense.shape, (wide.stride(0), wide.stride(1), wide.stride(2), 2)
     )
-    reason = qsa_paged.qsa_indexer_supported(q, strided_d, one_table, (4,))
+    reason = qsa_indexer_supported(q, strided_d, one_table, (4,))
     if reason is None or "unit D" not in reason:
         raise AssertionError(f"strided D was served: {reason}")
-    reason = qsa_paged.qsa_indexer_supported(
+    reason = qsa_indexer_supported(
         q, torch.zeros(1, 0, 1, head_dim, dtype=torch.bfloat16), one_table, (4,)
     )
     if reason is None or "page_size" not in reason:
@@ -1697,7 +1698,7 @@ def bench_qsa_flash_next_indexer(
     # Padded decode uses the row-bounded radix on the full width, eager
     # and captured. The graph column times replay of that same selector.
     n_columns = int(index_table.shape[1]) * int(page_size)
-    if qsa_paged.qsa_indexer_row_bounded(m, n_columns):
+    if qsa_indexer_row_bounded(m, n_columns):
         block_ids_g = torch.empty(m, idx.block_budget, dtype=dtypes.i32, device=device)
         indices_g = torch.empty(m, idx.index_width, dtype=dtypes.i32, device=device)
 
