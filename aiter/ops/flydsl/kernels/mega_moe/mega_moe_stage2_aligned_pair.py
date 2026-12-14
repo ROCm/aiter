@@ -10,13 +10,16 @@ two experts sequentially with one accumulator set, and scatters their weighted
 sum once.  The ordinary Stage2 kernel concurrently handles all residual rows.
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import Int8, T
 from flydsl.runtime.device import get_rocm_arch
 
-from ..mxfp4_gemm_common import _fabs_f32 as fabs_f32
+from aiter.ops.flydsl.aot_launch import aot_factory
+
 from ..mxfp4_gemm_common import lds_typed_ptr, lds_vec_load
 from ..tensor_shim import (
     _preload_compiled,
@@ -31,7 +34,8 @@ from .gemm2 import (
     kStages,
 )
 from .mega_moe_stage2 import (
-    _fp8_scale_for_leader,
+    Stage2Meta,
+    _fp8_quant_1x32,
     _stage2_lds_bytes,
 )
 
@@ -60,34 +64,24 @@ def _store_accumulator_tile(lds_base, accm, wave, lane, *, BM, BN):
 # fmt: off
 def _pair_routewise_half_scatter(lds_a, lds_b, n_block_idx, wave, lane, *,
     N_OUT, BM, BN, npes, topk, log2_max_tok, mask_max_tok, recv_cap,
-    comb_inp_nbytes, lds_packed_a_off, lds_packed_b_off,
-    lds_weight_a_off, lds_weight_b_off, lds_peer_off):
+    comb_inp_nbytes, meta):
 # fmt: on
-    """Quantize/scatter A and B independently with one half-wave each."""
+    """Quantize/scatter A and B independently with one half-wave each.
+
+    ``meta`` (Stage2Meta) holds expert A's route rows; expert B's follow them (rows BM..2 BM).
+    """
     token_nbytes = N_OUT + N_OUT // 32
     second_half = lane >= fx.Int32(32)
     half_lane = lane & fx.Int32(31)
     selected_lds = second_half.select(lds_b, lds_a)
-    packed_off = second_half.select(
-        fx.Int32(lds_packed_b_off), fx.Int32(lds_packed_a_off)
-    )
-    weight_off = second_half.select(
-        fx.Int32(lds_weight_b_off), fx.Int32(lds_weight_a_off)
-    )
+    # Expert B's route rows follow expert A's in each table.
+    half_off = second_half.select(fx.Int32(BM * 4), fx.Int32(0))
 
     for row_iter in range_constexpr(BM // 4):
         row = wave + fx.Int32(row_iter * 4)
-        row_byte_off = row * fx.Int32(4)
-        packed = fx.Int32(
-            fx.ptr_load(
-                lds_typed_ptr(packed_off + row_byte_off, T.i32, align=4)
-            )
-        )
-        weight = fx.Float32(
-            fx.ptr_load(
-                lds_typed_ptr(weight_off + row_byte_off, T.f32, align=4)
-            )
-        )
+        row_byte_off = half_off + row * fx.Int32(4)
+        packed = fx.Int32(fx.ptr_load(meta.packed.at_byte(row_byte_off)))
+        weight = fx.Float32(fx.ptr_load(meta.weight.at_byte(row_byte_off)))
         token = packed & 0x00FFFFFF
         slot = packed.shrui(fx.Int32(24)) & 0xFF
         dest_pe = token >> fx.Int32(log2_max_tok)
@@ -98,15 +92,7 @@ def _pair_routewise_half_scatter(lds_a, lds_b, n_block_idx, wave, lane, *,
             & (dest_pe < fx.Int32(npes))
         )
         safe_peer = valid.select(dest_pe, fx.Int32(0))
-        peer_base = fx.Int64(
-            fx.ptr_load(
-                lds_typed_ptr(
-                    fx.Int32(lds_peer_off) + safe_peer * fx.Int32(8),
-                    T.i64,
-                    align=8,
-                )
-            )
-        )
+        peer_base = meta.peer[safe_peer]
         payload_buf = ptr_buf_tensor(
             peer_base,
             fx.Int32,
@@ -132,51 +118,10 @@ def _pair_routewise_half_scatter(lds_a, lds_b, n_block_idx, wave, lane, *,
             fx.Float32(values_raw[q]) * weight
             for q in range_constexpr(ALIGNED_PAIR_SCATTER_VEC)
         ]
-        local_max = fabs_f32(values[0])
-        for q in range_constexpr(1, ALIGNED_PAIR_SCATTER_VEC):
-            local_max = local_max.maximumf(fabs_f32(values[q]))
-        max_bits = local_max.bitcast(fx.Int32)
-        for xor_lane in (1, 2):
-            if xor_lane < 32 // ALIGNED_PAIR_SCATTER_VEC:
-                remote_bits = rocdl.ds_bpermute(
-                    T.i32,
-                    (lane ^ fx.Int32(xor_lane)) * fx.Int32(4),
-                    max_bits,
-                )
-                local_max = local_max.maximumf(
-                    fx.Int32(remote_bits).bitcast(fx.Float32)
-                )
-                max_bits = local_max.bitcast(fx.Int32)
         scale_group_lanes = 32 // ALIGNED_PAIR_SCATTER_VEC
-        leader_lane = lane & fx.Int32(~(scale_group_lanes - 1))
-        scale_leader = active & (
-            (half_lane & fx.Int32(scale_group_lanes - 1)) == fx.Int32(0)
+        e8m0, payload, scale_leader = _fp8_quant_1x32(
+            values, lane, group_lane=half_lane, leader_gate=active
         )
-        leader_e8m0 = _fp8_scale_for_leader(scale_leader, local_max)
-        e8m0 = fx.Int32(
-            rocdl.ds_bpermute(
-                T.i32,
-                leader_lane * fx.Int32(4),
-                leader_e8m0,
-            )
-        )
-        block_scale = (e8m0 << 23).bitcast(fx.Float32)
-        packed_ty = T.vec(2, T.i16)
-        packed_words = []
-        for word in range_constexpr(ALIGNED_PAIR_SCATTER_VEC // 4):
-            packed_word = fx.full(2, 0, fx.Int16).ir_value()
-            for pair in range_constexpr(2):
-                value = word * 4 + pair * 2
-                packed_word = rocdl.cvt_scalef32_pk_fp8_f32(
-                    packed_ty,
-                    packed_word,
-                    values[value].ir_value(),
-                    values[value + 1].ir_value(),
-                    block_scale.ir_value(),
-                    pair,
-                )
-            packed_words.append(fx.Vector(packed_word).bitcast(fx.Int32)[0])
-        payload = fx.Vector.from_elements(packed_words, fx.Int32)
         payload_off = (valid & active).select(
             row_base + n_block_idx * fx.Int32(BN) + col,
             fx.Int32(comb_inp_nbytes),
@@ -217,8 +162,10 @@ def _pair_routewise_half_scatter(lds_a, lds_b, n_block_idx, wave, lane, *,
 
 
 # fmt: off
+@aot_factory("mega_moe_stage2_aligned_pair")
+@functools.cache
 def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
-    experts: int, topk: int, rank: int, npes: int, max_tok: int,
+    experts: int, topk: int, npes: int, max_tok: int,
     recv_cap: int, comb_inp_nbytes: int, BM: int = 32,
     SBM: int = 128, BN: int = 256, BK: int = 256, INTER_MAX: int = 8192,
     use_nt: bool = False, cu_num: int = 722, g2_bhoist=True,
@@ -269,7 +216,6 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
     if max_tok <= 0 or max_tok & (max_tok - 1):
         raise ValueError("max_tok must be a positive power of two")
     mask_max_tok = max_tok - 1
-    expert_offset = rank * experts
     total_experts = npes * experts
     total_segments = total_experts + npes
     k_bytes = inter_dim // a_pack
@@ -301,7 +247,7 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
         arg_expert_tile_end: fx.Int64, arg_count_matrix: fx.Int64,
         arg_pair_config: fx.Int64, arg_parity: fx.Int64,
         arg_p2p_comb_inp: fx.Int64, i32_max_m_blocks: fx.Int32,
-        i32_inter: fx.Int32, i32_hidden: fx.Int32):
+        i32_inter: fx.Int32, i32_hidden: fx.Int32, i32_rank: fx.Int32):
     # fmt: on
         tx = fx.thread_idx.x
         bx = fx.block_idx.x
@@ -310,6 +256,8 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         lds_compute = fx.Int32(fx.ptrtoint(lds.buf.ptr))
         lds_compute_b = lds_compute + fx.Int32(second_compute_off)
+        # Expert A's route rows, then expert B's: packed A | packed B | weight A | weight B.
+        meta = Stage2Meta(lds_compute, lds_packed_a_off, lds_weight_a_off, lds_peer_off)
 
         expert_tile_end = ptr_buf_tensor(arg_expert_tile_end, fx.Int32)
         count_matrix = ptr_buf_tensor(arg_count_matrix, fx.Int32)
@@ -317,7 +265,7 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
         parity_buf = ptr_buf_tensor(arg_parity, fx.Int32)
         active_parity = parity_buf[fx.Int32(0)]
         packed_pair = pair_config[
-            active_parity * fx.Int32(npes) + fx.Int32(rank)
+            active_parity * fx.Int32(npes) + i32_rank
         ]
         fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
         # Every lane loads the same entry; broadcasting a lane-0 SSA value
@@ -332,8 +280,6 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
         pair_enabled = fx.Int32(
             rocdl.readfirstlane(T.i32, pair_enabled_lane)
         )
-        global_a = fx.Int32(expert_offset) + pair_a_rt
-        global_b = fx.Int32(expert_offset) + pair_b_rt
         group_a_lane = fx.Int32(0)
         group_b_lane = fx.Int32(0)
         group_rows_lane = fx.Int32(0)
@@ -353,7 +299,7 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
                 prev_b, fx.Int32(0)
             )
             group_count = fx.Int32(0)
-            group_column = fx.Int32(total_experts + rank)
+            group_column = fx.Int32(total_experts) + i32_rank
             for source in range_constexpr(npes):
                 group_count = group_count + count_matrix[
                     fx.Int32(source * total_segments) + group_column
@@ -367,15 +313,7 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
         total_m_blocks = group_rows // fx.Int32(BM)
         peer_table = ptr_buf_tensor(arg_p2p_comb_inp, fx.Int64)
         if tx < fx.Int32(npes):
-            peer = peer_table[tx]
-            fx.ptr_store(
-                peer,
-                lds_typed_ptr(
-                    fx.Int32(lds_peer_off) + tx * fx.Int32(8),
-                    T.i64,
-                    align=8,
-                ),
-            )
+            fx.ptr_store(peer_table[tx], meta.peer + tx)
         fx.barrier()
 
         n_block = bx // fx.Int32(cu_num)
@@ -410,38 +348,10 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
                 packed_b = stids[m_row_b + tx]
                 weight_a = sweights[m_row_a + tx]
                 weight_b = sweights[m_row_b + tx]
-                fx.ptr_store(
-                    packed_a,
-                    lds_typed_ptr(
-                        fx.Int32(lds_packed_a_off) + tx * fx.Int32(4),
-                        T.i32,
-                        align=4,
-                    ),
-                )
-                fx.ptr_store(
-                    packed_b,
-                    lds_typed_ptr(
-                        fx.Int32(lds_packed_b_off) + tx * fx.Int32(4),
-                        T.i32,
-                        align=4,
-                    ),
-                )
-                fx.ptr_store(
-                    weight_a,
-                    lds_typed_ptr(
-                        fx.Int32(lds_weight_a_off) + tx * fx.Int32(4),
-                        T.f32,
-                        align=4,
-                    ),
-                )
-                fx.ptr_store(
-                    weight_b,
-                    lds_typed_ptr(
-                        fx.Int32(lds_weight_b_off) + tx * fx.Int32(4),
-                        T.f32,
-                        align=4,
-                    ),
-                )
+                fx.ptr_store(packed_a, meta.packed + tx)
+                fx.ptr_store(packed_b, meta.packed + fx.Int32(BM) + tx)
+                fx.ptr_store(weight_a, meta.weight + tx)
+                fx.ptr_store(weight_b, meta.weight + fx.Int32(BM) + tx)
 
         def run_pair(m_block):
             m_row_a = group_a + m_block * fx.Int32(BM)
@@ -458,8 +368,8 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
                 INTER_MAX=INTER_MAX, aStages=a_stages, a_dtype=a_dtype, SBM=BM,
                 g2_bhoist=g2_bhoist, g2_b2stage=g2_b2stage,
                 g2_ascale_pf=g2_ascale_pf, g2_deep_a_pipeline=g2_deep_a_pipeline,
-                expert_offset=expert_offset, explicit_m_row=m_row_a,
-                explicit_n_block=n_block, explicit_expert=global_a)
+                explicit_m_row=m_row_a, explicit_n_block=n_block,
+                explicit_expert=pair_a_rt)
             # fmt: on
 
             _store_accumulator_tile(
@@ -475,8 +385,8 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
                 INTER_MAX=INTER_MAX, aStages=a_stages, a_dtype=a_dtype, SBM=BM,
                 g2_bhoist=g2_bhoist, g2_b2stage=g2_b2stage,
                 g2_ascale_pf=g2_ascale_pf, g2_deep_a_pipeline=g2_deep_a_pipeline,
-                expert_offset=expert_offset, explicit_m_row=m_row_b,
-                explicit_n_block=n_block, explicit_expert=global_b)
+                explicit_m_row=m_row_b, explicit_n_block=n_block,
+                explicit_expert=pair_b_rt)
             _store_accumulator_tile(
                 lds_compute_b, acc_b, wave, lane, BM=BM, BN=BN
             )
@@ -485,11 +395,7 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
                 N_OUT=model_dim, BM=BM, BN=BN, npes=npes, topk=topk,
                 log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok,
                 recv_cap=recv_cap, comb_inp_nbytes=comb_inp_nbytes,
-                lds_packed_a_off=lds_packed_a_off,
-                lds_packed_b_off=lds_packed_b_off,
-                lds_weight_a_off=lds_weight_a_off,
-                lds_weight_b_off=lds_weight_b_off,
-                lds_peer_off=lds_peer_off,
+                meta=meta,
             )
             # fmt: on
 
@@ -526,7 +432,7 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
         arg_expert_tile_end: fx.Int64, arg_count_matrix: fx.Int64,
         arg_pair_config: fx.Int64, arg_parity: fx.Int64,
         arg_p2p_comb_inp: fx.Int64, i32_max_m_blocks: fx.Int32,
-        i32_inter: fx.Int32, i32_hidden: fx.Int32, stream: fx.Stream):
+        i32_inter: fx.Int32, i32_hidden: fx.Int32, i32_rank: fx.Int32, stream: fx.Stream):
     # fmt: on
         grid_x = fx.Int32(cu_num) * (i32_hidden // fx.Int32(BN))
         kernel(
@@ -544,6 +450,7 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
             i32_max_m_blocks,
             i32_inter,
             i32_hidden,
+            i32_rank,
         ).launch(
             grid=(grid_x, 1, 1),
             block=(256, 1, 1),
@@ -553,21 +460,14 @@ def compile_mega_moe_stage2_aligned_pair(*, model_dim: int, inter_dim: int,
     return launch
 
 
-_PAIR_LAUNCH_CACHE = {}
-
-
 # fmt: off
 def run_mega_moe_stage2_aligned_pair(arg_aq, arg_ascale, arg_bq, arg_bscale,
     arg_stids, arg_sweights, arg_expert_tile_end, arg_count_matrix,
     arg_pair_config, arg_parity, arg_p2p, row_capacity,
-    i32_inter, i32_hidden, stream, **compile_kw):
+    i32_inter, i32_hidden, stream, *, rank, **compile_kw):
 # fmt: on
     """Compile/cache and launch the aligned common-row Stage2 kernel."""
-    key = tuple(sorted(compile_kw.items()))
-    launch = _PAIR_LAUNCH_CACHE.get(key)
-    if launch is None:
-        launch = compile_mega_moe_stage2_aligned_pair(**compile_kw)
-        _PAIR_LAUNCH_CACHE[key] = launch
+    launch = compile_mega_moe_stage2_aligned_pair.lazy(**compile_kw)
     bm = int(compile_kw.get("BM", 64))
     max_m_blocks = (int(row_capacity) + bm - 1) // bm
     _run_compiled(
@@ -586,6 +486,7 @@ def run_mega_moe_stage2_aligned_pair(arg_aq, arg_ascale, arg_bq, arg_bscale,
         fx.Int32(max_m_blocks),
         fx.Int32(i32_inter),
         fx.Int32(i32_hidden),
+        fx.Int32(rank),
         stream,
     )
 
@@ -594,14 +495,10 @@ def run_mega_moe_stage2_aligned_pair(arg_aq, arg_ascale, arg_bq, arg_bscale,
 def preload_mega_moe_stage2_aligned_pair(arg_aq, arg_ascale, arg_bq, arg_bscale,
     arg_stids, arg_sweights, arg_expert_tile_end, arg_count_matrix,
     arg_pair_config, arg_parity, arg_p2p, row_capacity,
-    i32_inter, i32_hidden, stream, **compile_kw):
+    i32_inter, i32_hidden, stream, *, rank, **compile_kw):
 # fmt: on
     """Compile and load the aligned-pair Stage2 kernel without dispatching it."""
-    key = tuple(sorted(compile_kw.items()))
-    launch = _PAIR_LAUNCH_CACHE.get(key)
-    if launch is None:
-        launch = compile_mega_moe_stage2_aligned_pair(**compile_kw)
-        _PAIR_LAUNCH_CACHE[key] = launch
+    launch = compile_mega_moe_stage2_aligned_pair.lazy(**compile_kw)
     bm = int(compile_kw.get("BM", 64))
     max_m_blocks = (int(row_capacity) + bm - 1) // bm
     return _preload_compiled(
@@ -620,5 +517,6 @@ def preload_mega_moe_stage2_aligned_pair(arg_aq, arg_ascale, arg_bq, arg_bscale,
         fx.Int32(max_m_blocks),
         fx.Int32(i32_inter),
         fx.Int32(i32_hidden),
+        fx.Int32(rank),
         stream,
     )
