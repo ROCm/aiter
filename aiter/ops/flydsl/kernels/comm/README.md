@@ -366,9 +366,11 @@ adds it to the residual and runs the attention-residual (AttnRes) read of the re
 `(out, prefix)`: the normed read and `residual + all_reduce(inp)`, or `None` where the caller's all-reduce and read
 are faster; then the caller runs its own.
 
-- Up to 8 tokens (decode): `AllReduceAttnRes` (`fused_ar_attn_res.py`), one-shot.
-- From 29 tokens (prefill): `FusedARAttnRes` (`fused_ar_attn_res_prefill.py`), exact two-stage (reduce-scatter,
-  then the read in the all-gather pass), with the launch tuned for TP8 in the policy file.
+- Up to 8 tokens (decode): `AllReduceAttnRes`, one-shot. Kernel `fused_ar_attn_res.py` here, host class in
+  `aiter/ops/flydsl/fused_ar_attn_res.py`.
+- From 29 tokens (prefill): `FusedARAttnRes`, exact two-stage (reduce-scatter, then the read in the all-gather
+  pass), with the launch tuned for TP8 in the policy file. Kernel `fused_ar_attn_res_prefill.py` on top of
+  `ar_2stage.py` here, host classes in `aiter/ops/flydsl/fused_ar_attn_res_prefill.py` and `ar_2stage.py`.
 - `place`: `after_attention` (o_proj's sum, the read before the FFN) or `after_moe` (the shared experts' sum on top
   of the stream with the latent tail added, the next layer's attention read).
 
