@@ -213,16 +213,207 @@ def _worker(rank, world, init_method):
     return rows, FUSED_MAX_TOKENS
 
 
+# --bench: one fused call (CustomAllreduce.fused_allreduce_attn_res) against the unfused path it replaces, aiter's
+# custom all-reduce followed by aiter's Triton AttnRes read (attn_res_gate with the all-reduce folded in as
+# add_hidden), on the same inputs. Up to 8 tokens both arms run in a CUDA graph (decode); above, eagerly (prefill).
+# The fused arm is timed whether or not the policy fuses at that shape; the policy column says what the entry point
+# does there. us per call on the slowest rank, median over rounds, the two arms interleaved.
+BENCH_DEFAULT = [
+    (m, nvb, "after_attention")
+    for m in (1, 4, 8, 1024, 2048, 4000)
+    for nvb in (1, 3, 8)
+]
+
+
+def _read_shapes(args):
+    rows = []
+    for item in args.shapes or []:
+        parts = item.split(":")
+        rows.append(
+            (
+                int(parts[0]),
+                int(parts[1]),
+                parts[2] if len(parts) > 2 else "after_attention",
+            )
+        )
+    if args.csv:
+        import csv
+
+        with open(args.csv) as f:
+            for r in csv.DictReader(f):
+                rows.append(
+                    (
+                        int(r["tokens"]),
+                        int(r["nvb"]),
+                        r.get("place") or "after_attention",
+                    )
+                )
+    return rows or BENCH_DEFAULT
+
+
+def _bench_worker(rank, world, init_method, shapes, calls, rounds):
+    torch.cuda.set_device(rank)
+    dev = torch.device(f"cuda:{rank}")
+    dist.init_process_group(
+        "gloo", init_method=init_method, world_size=world, rank=rank
+    )
+    group = dist.group.WORLD
+    import aiter.ops.flydsl.attn_res_policy as policy
+    from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.ops.triton.fusions.attn_res import attn_res_gate
+
+    ca = CustomAllreduce(group, dev, max_size=1024 * 1024 * 1024)
+    takes = policy.fused_attn_res_takes
+    shared = torch.Generator().manual_seed(1000)
+    own = torch.Generator().manual_seed(2000 + rank)
+
+    def rnd(*shape, scale=1.0, gen=shared):
+        return (torch.randn(*shape, generator=gen) * scale).to(dev)
+
+    cw = rnd(H, scale=0.05).float()
+    ow = (1.0 + 0.1 * rnd(H)).float()
+    rows = []
+    for m, nvb, place in shapes:
+        inp = rnd(m, H, scale=2.0, gen=own).bfloat16()
+        residual = rnd(m, H, scale=4.0).bfloat16()
+        bank = rnd(m, NB, H, scale=4.0).bfloat16()
+        decision = takes(place, m, nvb, decode=m <= 8, arch=get_gfx(), world_size=world)
+
+        def main_arm(inp=inp, residual=residual, bank=bank, nvb=nvb):
+            ar = ca.custom_all_reduce(inp)
+            return attn_res_gate(
+                residual,
+                bank[:, :nvb],
+                cw,
+                1e-6,
+                add_hidden=ar,
+                output_rms_weight=ow,
+                output_rms_eps=1e-6,
+            )
+
+        def fused_arm(inp=inp, residual=residual, bank=bank, nvb=nvb, place=place):
+            return ca.fused_allreduce_attn_res(
+                inp, residual, bank, nvb, cw, ow, place=place
+            )
+
+        policy.fused_attn_res_takes = (
+            lambda *a, **k: True
+        )  # time the kernel at every shape
+        try:
+            ref, got = (
+                main_arm(),
+                fused_arm(),
+            )  # warm-up: builds and sets up before capture
+            torch.cuda.synchronize()
+            diff = (
+                float("nan")
+                if got is None
+                else (got[0].float() - ref[0].float()).abs().max().item()
+            )
+            arms = (
+                {"main": main_arm, "fused": fused_arm}
+                if got is not None
+                else {"main": main_arm}
+            )
+            runners = {}
+            for name, fn in arms.items():
+                if m <= 8:
+                    graph = torch.cuda.CUDAGraph()
+                    stream = torch.cuda.Stream()
+                    stream.wait_stream(torch.cuda.current_stream())
+                    with ca.capture(), torch.cuda.graph(graph, stream=stream):
+                        for _ in range(calls):
+                            fn()
+                    torch.cuda.current_stream().wait_stream(stream)
+                    runners[name] = graph.replay
+                else:
+
+                    def eager(fn=fn):
+                        for _ in range(calls):
+                            fn()
+
+                    runners[name] = eager
+            times = {name: [] for name in runners}
+            for _ in range(rounds):
+                for name, run in runners.items():
+                    torch.cuda.synchronize()
+                    dist.barrier(group=group)
+                    t0 = torch.cuda.Event(enable_timing=True)
+                    t1 = torch.cuda.Event(enable_timing=True)
+                    t0.record()
+                    run()
+                    t1.record()
+                    torch.cuda.synchronize()
+                    times[name].append(t0.elapsed_time(t1) * 1000.0 / calls)
+        finally:
+            policy.fused_attn_res_takes = takes
+        rows.append((m, nvb, place, decision, times, diff))
+    dist.barrier(group=group)
+    ca.close()
+    return rows
+
+
+def bench(args, init_method):
+    shapes = _read_shapes(args)
+    with Pool(processes=args.tp) as pool:
+        results = pool.starmap(
+            _bench_worker,
+            [
+                (r, args.tp, init_method, shapes, args.calls, args.rounds)
+                for r in range(args.tp)
+            ],
+        )
+    print(
+        f"| tokens | nvb | place | policy | main us | fused us | fused vs main | max abs diff |"
+        f"  (tp {args.tp}, H {H}, slowest rank, median of {args.rounds} rounds of {args.calls} calls)"
+    )
+    print("|---|---|---|---|---|---|---|---|")
+    for per_rank in zip(*results):
+        m, nvb, place, decision, _, diff = per_rank[0]
+
+        def slowest(name, per_rank=per_rank):
+            if name not in per_rank[0][4]:
+                return None
+            per_round = zip(*(r[4][name] for r in per_rank))
+            vals = sorted(max(v) for v in per_round)
+            return vals[len(vals) // 2]
+
+        t_main, t_fused = slowest("main"), slowest("fused")
+        fused_s = "-" if t_fused is None else f"{t_fused:.1f}"
+        change = "-" if t_fused is None else f"{(t_fused / t_main - 1) * 100:+.1f} %"
+        print(
+            f"| {m} | {nvb} | {place} | {'fused' if decision else 'None'} | {t_main:.1f} | {fused_s} |"
+            f" {change} | {diff:.4f} |"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
     parser.add_argument("--tp", type=int, default=8)
+    parser.add_argument(
+        "--bench",
+        action="store_true",
+        help="time the fused call against custom all-reduce + attn_res_gate instead of testing",
+    )
+    parser.add_argument(
+        "--shapes",
+        nargs="*",
+        help="bench shapes tokens:nvb[:place], e.g. 1:8 2048:3:after_moe",
+    )
+    parser.add_argument("--csv", help="bench shapes from a CSV with tokens,nvb[,place]")
+    parser.add_argument("--calls", type=int, default=20, help="bench: calls per round")
+    parser.add_argument("--rounds", type=int, default=15, help="bench: rounds")
     args = parser.parse_args()
     set_start_method("spawn", force=True)
     from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 
     init_method = get_distributed_init_method(get_ip(), get_open_port())
+    if args.bench:
+        bench(args, init_method)
+        return
     with Pool(processes=args.tp) as pool:
         results = pool.starmap(
             _worker, [(r, args.tp, init_method) for r in range(args.tp)]
