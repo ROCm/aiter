@@ -816,6 +816,7 @@ def flydsl_radix_topk_one_block(
     next_n: int = 1,
     plane_width: int | None = None,
     packed_rows: bool = False,
+    finite_only: bool = False,
 ) -> None:
     """Launch the one-block radix TopK kernel for one prefill or decode call.
 
@@ -823,9 +824,15 @@ def flydsl_radix_topk_one_block(
     the input's first row, while output indices remain relative to that start.
     ``plane_width`` defaults to the logits width; it bounds every row and
     selects the same kernel variant that an unpacked plane of that width uses.
+    ``finite_only`` never selects a nonfinite column (NaN, +inf, or -inf): a
+    row with fewer than k finite values returns those in column order, then
+    -1. Only rows of at most ``_COMPACT_CAPACITY`` columns have it.
     """
     if packed_rows and (not is_decode or row_starts is None):
         raise ValueError("packed rows require decode mode and row_starts")
+    width = logits.shape[1] if plane_width is None else plane_width
+    if finite_only and width > _COMPACT_CAPACITY:
+        raise ValueError(f"finite_only needs rows of at most {_COMPACT_CAPACITY}")
     if row_starts is None:
         if not is_decode:
             raise ValueError("row_starts is required for prefill")
@@ -848,7 +855,6 @@ def flydsl_radix_topk_one_block(
         return
 
     arch = get_gfx_runtime()
-    width = logits.shape[1] if plane_width is None else plane_width
     wave_size = get_warp_size(arch)
     stream = torch.cuda.current_stream(logits.device)
     short_rows = width <= _COMPACT_CAPACITY
@@ -882,6 +888,7 @@ def flydsl_radix_topk_one_block(
         arch=arch,
         packed_rows=packed_rows,
         sampled_bound=sampled_bound,
+        finite_only=finite_only,
     )
     run_topk_launcher(
         launcher,
