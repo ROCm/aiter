@@ -119,7 +119,7 @@ def _sa_panel_stages(num_buffers, k_tiles_class, persistent_n_tiles, rotate_n, k
             return 1
         return 4 if k_tiles_class == 0 else 8
     if num_buffers == 3:
-        return 4
+        return 4 if k_tiles_class == 0 else 8
     return 16 if kpair == 1 and k_tiles_class >= 1 else 1
 
 
@@ -273,18 +273,14 @@ def launch_gemm_a8w8_256x256(
         _HAS_SCHED_VGPR
         and (mx32 or (tile_m == tile_n == 128 and persistent_n_tiles == 1))
     )
-    plain_32x32 = (
+    base_32x32 = (
         b_scale_32x32
         and persistent_n_tiles == 1
         and split_k == 1
-        and not (
-            batched
-            or fuse_quant_out
-            or a_preshuffle
-            or a_scale_preshuffled
-            or out_is_f16
-        )
+        and not (a_preshuffle or a_scale_preshuffled or out_is_f16)
     )
+    plain_32x32 = base_32x32 and not (batched or fuse_quant_out)
+    small_32x32 = base_32x32 and tile_m == tile_n == 128
     SA_PANEL_STAGES = (
         _sa_panel_stages(
             num_buffers, k_tiles_class, persistent_n_tiles, rotate_n, KPAIR
@@ -294,13 +290,13 @@ def launch_gemm_a8w8_256x256(
     )
     # Mid-K 128x128 has four slots of two K-tiles. Read a whole
     # revolution of A and B scales (32 bytes per row) in one panel.
-    if plain_32x32 and tile_m == tile_n == 128 and k_tiles_class == 1:
+    if small_32x32 and k_tiles_class == 1:
         SA_PANEL_STAGES = num_buffers
     SA_PANEL_WIDTH = SA_PANEL_STAGES * (SUPER_K // 32)
     SA_PANEL_PAD = 4 if SA_PANEL_STAGES > 1 else 0
     SA_PANEL_ROW = SA_PANEL_WIDTH + SA_PANEL_PAD
     # A-scale panel slots; a panel is loaded (SA_RING - 1) panels ahead of use.
-    SA_RING = 2 if SA_PANEL_STAGES >= 16 else num_buffers
+    SA_RING = 2 if SA_PANEL_STAGES >= 8 else num_buffers
     # A panel spanning whole K-loop revolutions is read by every K-step of a
     # revolution, so its slot, base address and refill state are per revolution.
     SA_REV_PANEL = SA_PANEL_STAGES > 1 and SA_PANEL_STAGES % num_buffers == 0
@@ -1141,7 +1137,7 @@ def launch_gemm_a8w8_256x256(
             k_tiles_class == 0
             or (k_tiles_class == 1 and (num_buffers == 2 or cluster_n < 4))
         )
-        dual_small = plain_32x32 and tile_m == tile_n == 128 and k_tiles_class <= 1
+        dual_small = small_32x32 and k_tiles_class <= 1
         SEED_BANKS = 2 if const_expr(rectangular or dual_square or dual_small) else 1
 
         def _seed_bank(count, width):

@@ -783,7 +783,7 @@ def launch_gemm_a8w8(
         ROW_SEED_PIPE = (
             (not use_quadrant)
             and (K_WS % 2 == 0)
-            and (n_acc <= 12)
+            and (n_acc <= 20)
             and (
                 (wmma_m_rep >= 2 and 6 <= n_acc)
                 if mx32
@@ -974,6 +974,8 @@ def launch_gemm_a8w8(
                     accs[idx] = accs[idx] * sb[wn] * sa[wm]
             return accs
 
+        if const_expr(ROW_SEED_PIPE or n_acc >= 24):
+            rocdl.disable_xdl_arb_stall()
         if const_expr(preload):
             preload_scales()
         if const_expr(use_cluster):
