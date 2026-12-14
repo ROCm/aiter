@@ -2429,6 +2429,7 @@ def compile_ops(
     gen_fake: Callable[..., Any] | None = None,
     ffi_type: str = "pybind",
     develop: bool = False,
+    mutates_args: list[str] | str = "unknown",
     direct_eager: bool = False,
 ):
     def decorator(func):
@@ -2442,7 +2443,10 @@ def compile_ops(
                 return ctypes_caller(*args, **kwargs)
 
             @torch_compile_guard(
-                device="cuda", calling_func_=func, direct_eager=direct_eager
+                device="cuda",
+                calling_func_=func,
+                mutates_args=mutates_args,
+                direct_eager=direct_eager,
             )
             def ctypes_custom_wrapper(*args, **kwargs):
                 return ctypes_wrapper(*args, **kwargs)
@@ -2767,6 +2771,7 @@ def compile_ops(
                 device="cuda",
                 gen_fake=gen_fake,
                 calling_func_=func,
+                mutates_args=mutates_args,
                 direct_eager=direct_eager,
             )
             def custom_wrapper(*args, **kwargs):

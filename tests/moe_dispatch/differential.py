@@ -31,6 +31,7 @@ the PR.
 import argparse
 import contextlib
 import dataclasses
+import functools
 import json
 import os
 import pathlib
@@ -678,6 +679,24 @@ def _int_gap(x, y, noise):
     )
 
 
+def _without_v2_marker(launches):
+    """`launches` with `hooks.run_on_v2(fn, *args)` recorded as `fn(*args)`, as legacy
+    records it: v2 runs its whole-graph implementations under that marker."""
+    from aiter.moev2 import hooks
+
+    return [
+        (
+            (
+                name,
+                functools.partial(launch.args[0], *launch.args[1:], **launch.keywords),
+            )
+            if isinstance(launch, functools.partial) and launch.func is hooks.run_on_v2
+            else (name, launch)
+        )
+        for name, launch in launches
+    ]
+
+
 def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     """`{(stage, argument): problem}` between two `kernel_bench_callable` recordings.
 
@@ -715,6 +734,9 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     from aiter.moev2.segments.asm import fused_moe_1stage
     from aiter.moev2.shapes import get_inter_dim
 
+    legacy, v2 = _without_v2_marker(legacy), _without_v2_marker(v2)
+    if legacy2 is not None:
+        legacy2 = _without_v2_marker(legacy2)
     if [n for n, _ in legacy] != [n for n, _ in v2]:
         return {
             ("", ""): f"stages differ: {[n for n, _ in legacy]} vs {[n for n, _ in v2]}"
