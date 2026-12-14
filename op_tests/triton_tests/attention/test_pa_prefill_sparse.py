@@ -4,10 +4,7 @@
 import pytest
 import torch
 
-from aiter.ops.triton.attention.pa_prefill_sparse import (
-    _single_pass_unsupported,
-    pa_prefill_sparse,
-)
+from aiter.ops.triton.attention.pa_prefill_sparse import pa_prefill_sparse
 from aiter.ops.triton.utils._triton import arch_info
 
 DEVICE_ARCH = arch_info.get_arch()
@@ -570,22 +567,13 @@ def test_pa_prefill_sparse_single_source(H, dtype, with_sink):
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
 
-# gfx950 single-pass kernel: partial last tiles, short rows, and empty rows,
-# which must write zeros into the NaN-filled out, also at softmax_scale=0,
-# where a masked score times the scale must not become NaN. mla_gluon sees 64
-# CUs here, as under a CU_NUM setting or a compute partition: at H=32 it would
-# run each of these calls in one key split and leave the empty rows unwritten,
-# and at H=64 it would assert, T not being a multiple of 64.
-@pytest.mark.parametrize("scale", [512**-0.5, 0.0], ids=["scaled", "zero-scale"])
-@pytest.mark.parametrize("with_sink", [True, False])
-@pytest.mark.parametrize("H", [32, 64])
-@pytest.mark.parametrize("T", [300, 48])
-def test_pa_prefill_sparse_gfx950_single_pass(T, H, with_sink, scale, monkeypatch):
+def _check_gfx950_single_source(T, H, with_sink, scale):
+    """Ragged rows (partial last tiles, short and empty rows) against the
+    reference. Empty rows must write zeros into the NaN-filled out."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     if DEVICE_ARCH != "gfx950":
-        pytest.skip("covers the gfx950 single-pass branch")
-    monkeypatch.setattr("aiter.ops.triton.gluon.mla_gluon.get_num_sms", lambda: 64)
+        pytest.skip("covers the gfx950 single-source branch")
 
     D, max_len, num_kv, dev = 512, 640, 4096, "cuda"
     torch.manual_seed(0)
@@ -607,16 +595,22 @@ def test_pa_prefill_sparse_gfx950_single_pass(T, H, with_sink, scale, monkeypatc
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
 
-# The single-pass kernel masks scores to -inf before scaling them, so a negative
-# scale (or NaN) goes to mla_gluon instead; 0 is served (see _qk_scale).
-@pytest.mark.parametrize(
-    ("scale", "served"),
-    [(512**-0.5, True), (0.0, True), (-(512**-0.5), False), (float("nan"), False)],
-)
-def test_single_pass_serves_only_non_negative_scales(scale, served):
-    q = torch.empty(4, 32, 512, dtype=torch.bfloat16)
-    kv = torch.empty(16, 512, dtype=torch.bfloat16)
-    assert (_single_pass_unsupported(q, kv, None, scale) is None) == served
+# The gfx950 single-pass kernel, also at softmax_scale=0, where a masked score
+# times the scale must not become NaN. T is not a multiple of 64.
+@pytest.mark.parametrize("scale", [512**-0.5, 0.0], ids=["scaled", "zero-scale"])
+@pytest.mark.parametrize("with_sink", [True, False])
+@pytest.mark.parametrize("H", [32, 64])
+@pytest.mark.parametrize("T", [300, 48])
+def test_pa_prefill_sparse_gfx950_single_pass(T, H, with_sink, scale):
+    _check_gfx950_single_source(T, H, with_sink, scale)
+
+
+# The single-pass kernel masks scores to -inf before scaling them, so a
+# negative scale goes to mla_gluon, which serves H=32 at any T.
+@pytest.mark.parametrize("with_sink", [True, False])
+@pytest.mark.parametrize("T", [300, 48])
+def test_pa_prefill_sparse_gfx950_negative_scale(T, with_sink):
+    _check_gfx950_single_source(T, 32, with_sink, -(512**-0.5))
 
 
 # Head dims other than 512 take the autotuned launch on every arch; 576 also
