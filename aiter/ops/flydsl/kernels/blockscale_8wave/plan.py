@@ -41,6 +41,8 @@ Known limits (MI355X, B out of cache):
   fastest plan on 14 and are 1.03x off on 272x12288x14336. Out of cache the
   deep-K split still gains (1.27-1.33x on 256x6144x16384), but 128x3392x6144's
   32-row tiles turn 1.25x faster into 1.02-1.05x slower.
+- Mid M: where another plan beats the planner's with B out of cache but
+  loses with B in cache, or the reverse, the planner keeps its plan.
 - The skinny A-read rule gives up skinny wins on preshuffled B at K = 16384
   (N 3392-32768, 16-128 MiB of A reads: 1.04-1.20x), as a larger limit loses
   4-8x6144x16384 to its 4-split plan (0.82-0.96x); 2x6144x16384 keeps skinny
@@ -108,9 +110,7 @@ class SkinnyPlan:
 FULL_TILE = Plan()
 LIVE_ROWS = (32, 64, 128)
 MAX_SPLITS = 8
-# K tiles past which a split's shorter K walk is worth more than the partial
-# traffic it adds, and more than short tiles' extra parallelism (see
-# _narrow_splits and _short_rows).
+# K tiles past which K is deep at every M (see _deep_k).
 DEEP_K_TILES = 64
 # One ticket word per 128-byte line, NUM_CUS tiles a half; the kernel counts on
 # one half and zeroes the other, and the host alternates them per launch.
@@ -185,6 +185,22 @@ def _decode_narrow_splits(M: int, N: int, K: int) -> int:
     return s if s > 1 else 0
 
 
+def _deep_k(M: int, N: int, K: int) -> bool:
+    """Whether K is deep: long enough that a split's shorter K walk outweighs
+    its partial traffic and beats short tiles (see _narrow_splits and
+    _short_rows).
+
+    Past DEEP_K_TILES at every M. From M = 128, also at 0.45 K tiles a row or
+    more, unless 4 splits of the 256x128 grid fill every CU: the split then
+    has no idle CUs to gain over short tiles."""
+    k_tiles = K // TILE_K
+    return k_tiles > DEEP_K_TILES or (
+        M >= BLOCK_M
+        and 20 * k_tiles >= 9 * M
+        and _ceildiv(M, TILE_M) * _ceildiv(N, BLOCK_N) * 4 < NUM_CUS
+    )
+
+
 def _narrow_splits(M: int, N: int, K: int) -> int:
     """Split-K degree on top of 256x128 tiles, 1 when no split pays.
 
@@ -195,10 +211,14 @@ def _narrow_splits(M: int, N: int, K: int) -> int:
     M 72-112 over N 3392-6144 at K 6144 running 1.33-1.43x slower than the
     4-split plan those bounds allow.
 
-    Past DEEP_K_TILES the partial budget triples. The K walk is long enough
+    Deep K (_deep_k) triples the partial budget. The K walk is long enough
     there that the partials pay for themselves: the 0.3 budget held N
     2048-4096 at K 12288-16384 to 4 splits where 8 are 1.05-1.25x faster, and
     N 3392-4096 to 2 where 4 are 1.07-1.16x faster.
+
+    Below M = 128 (no short tiles), a budget that allows only 2 splits gets
+    4 where the grid and K allow them: the budget is too tight there, and 4
+    splits are faster than 2 with B both in and out of cache.
     """
     pairs = K // TILE_K // 2
     grid = _ceildiv(M, TILE_M) * _ceildiv(N, BLOCK_N)
@@ -208,8 +228,11 @@ def _narrow_splits(M: int, N: int, K: int) -> int:
     cost_us = 5.0 + 5.0 * grid * 2 / NUM_CUS
     if saved_us <= cost_us:
         return 1
-    budget = 0.9 if K // TILE_K > DEEP_K_TILES else 0.3
-    return _split_degree(grid, M, N, K, MAX_SPLITS, budget)
+    budget = 0.9 if _deep_k(M, N, K) else 0.3
+    s = _split_degree(grid, M, N, K, MAX_SPLITS, budget)
+    if s == 2 and M < BLOCK_M:
+        s = _split_degree(grid, M, N, K, 4, float("inf"))
+    return s
 
 
 def _splits(M: int, N: int, K: int) -> int:
@@ -247,7 +270,7 @@ def _short_rows(M: int, N: int, K: int) -> int:
       shortest grid that merely fits one round gave 32 rows where the 64-row
       grid already held 135-144 of the CUs (M 144-160 at N 5120-6144, M 288 at
       N 3392, K 4096-6144), which runs 1.13-1.20x slower.
-    - Past DEEP_K_TILES a split-K plan of at least 4 splits takes the shape
+    - At deep K (_deep_k) a split-K plan of at least 4 splits takes the shape
       instead: its 256-row tiles stream a quarter of the B per output row and
       the splits fill the CUs that the short tiles were there for. Short tiles
       ran 1.03-1.54x slower over M 144-512, N 2048-8192 at K 12288-16384.
@@ -258,7 +281,7 @@ def _short_rows(M: int, N: int, K: int) -> int:
         and _ceildiv(M, BLOCK_M) * _ceildiv(N, BLOCK_N) <= NUM_CUS
     ):
         return 0
-    if K // TILE_K > DEEP_K_TILES and _narrow_splits(M, N, K) >= 4:
+    if _deep_k(M, N, K) and _narrow_splits(M, N, K) >= 4:
         return 0
     n_blocks = _ceildiv(N, BLOCK_N)
     grid_32, grid_64 = (_ceildiv(M, rows) * n_blocks for rows in (32, 64))

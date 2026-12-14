@@ -666,6 +666,12 @@ PLANS = [
     ((32, 128, 8192, False), split(8, 32, 256)),
     ((200, 128, 4096, False), split(2, 256, 256)),
     ((17, 7168, 7168, False), split(4, 32)),  # 28 pairs: 4 splits, not 7 or 8
+    ((96, 3392, 4096, True), split(4, 128)),  # budget allows 2 splits: raised to 4
+    ((120, 3392, 6144, False), split(4, 128)),
+    ((128, 3392, 8192, True), split(8, 128)),  # 64 K tiles at M 128: deep K
+    ((136, 6144, 8192, False), split(4)),
+    ((144, 3392, 8192, True), short(32)),  # under 0.45 K tiles a row
+    ((128, 8192, 8192, True), short(32)),  # 4 splits fill every CU
     ((1, 7168, 7168, False), skinny(8, 7, 1)),  # the table's depth
     ((1, 8192, 7168, True), skinny(8, 4, 1)),
     ((16, 2048, 1024, False), skinny(8)),  # 128 16-column tiles
