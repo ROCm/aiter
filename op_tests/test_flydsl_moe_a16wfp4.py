@@ -1450,6 +1450,95 @@ def test_moe_gate_only_relu2_per_route(
     assert err == 0, err
 
 
+@_SKIP
+@pytest.mark.parametrize("tile_k", [128, 256])
+@pytest.mark.parametrize("k_wave", [1, 2, 4])
+@pytest.mark.parametrize("prefetch", [1, 2, 3, 4])
+def test_stage2_per_route_k_wave_and_prefetch(tile_k, k_wave, prefetch):
+    """Every stage-2 k_wave and prefetch depth the a16w4 kernel accepts: the
+    per-route rows match the reference, and prefetch leaves them bit-identical."""
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+
+    token, model_dim, inter_dim, experts, topk, tile_m = 33, 1024, 2048, 8, 4, 16
+    torch.manual_seed(7)
+    hidden = torch.randn((token, model_dim), dtype=torch.bfloat16, device="cuda")
+    w1, w1_scale, w1_ref = _pack_mxfp4_reference(
+        torch.randn(
+            (experts, inter_dim, model_dim), dtype=torch.bfloat16, device="cuda"
+        )
+        / 16
+    )
+    w2, w2_scale, w2_ref = _pack_mxfp4_reference(
+        torch.randn(
+            (experts, model_dim, inter_dim), dtype=torch.bfloat16, device="cuda"
+        )
+        / 32
+    )
+    routing_ids = (
+        torch.randn((token, experts), device="cuda").topk(topk).indices.to(torch.int32)
+    )
+    sorted_ids, _, sorted_experts, num_valid, _ = moe_sorting(
+        routing_ids,
+        torch.rand((token, topk), device="cuda"),
+        experts,
+        model_dim,
+        dtypes.bf16,
+        tile_m,
+    )
+    ids = (sorted_ids, sorted_experts, num_valid)
+    intermediate = flydsl_moe_stage1(
+        hidden,
+        w1,
+        *ids,
+        topk=topk,
+        tile_m=tile_m,
+        a_dtype="bf16",
+        b_dtype="fp4",
+        out_dtype="bf16",
+        act="relu2",
+        gate_mode="gate_only",
+        w1_scale=w1_scale,
+        tile_n=64,
+        tile_k=256,
+    )
+    outputs = []
+    for depth in (0, prefetch):
+        routes = torch.full(
+            (token * topk, model_dim), float("nan"), dtype=torch.bfloat16, device="cuda"
+        )
+        flydsl_moe_stage2(
+            intermediate,
+            w2,
+            *ids,
+            routes,
+            topk,
+            tile_m=tile_m,
+            a_dtype="bf16",
+            b_dtype="fp4",
+            mode="reduce",
+            w2_scale=w2_scale,
+            return_per_slot=True,
+            tile_n=64,
+            tile_k=tile_k,
+            k_wave=k_wave,
+            prefetch=depth,
+        )
+        outputs.append(routes)
+    torch.cuda.synchronize()
+    assert torch.equal(outputs[0].view(torch.int16), outputs[1].view(torch.int16))
+    local_ids = torch.arange(experts, device="cuda")
+    expected = _relu2_routes_reference(hidden, w1_ref, w2_ref, routing_ids, local_ids)
+    rms = expected.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+    err = checkAllclose(
+        expected / rms,
+        outputs[1].float() / rms,
+        rtol=1e-2,
+        atol=1e-2,
+        msg=f"stage-2 per-route k{tile_k} k_wave={k_wave} prefetch={prefetch}",
+    )
+    assert err == 0, err
+
+
 def test_relu2_routes_names_round_trip():
     """Every tuner candidate's kernel name gives back the stage kwargs it was
     built from (the tuner times, and the table returns, the parsed kwargs)."""
