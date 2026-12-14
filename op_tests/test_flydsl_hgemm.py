@@ -318,6 +318,11 @@ def _atol_rtol(k, split_k, k_waves, dtype):
     return 5e-2 * k_scale, 5e-2
 
 
+# The small-M kernels do not split K: they sum in FP32 and round once, as the references below do, so they may
+# differ from the reference by one BF16 rounding (below 0.4 %). Their bound is that, not the split-K one.
+SMALL_M_ATOL, SMALL_M_RTOL = 1e-2, 1e-2
+
+
 # Small-M policies (smw: one wave per column group, smbm: a 4x4x4 MFMA block), compiled for an exact M = 1..5. The
 # kernels run on a compact set of synthetic cases that covers every kernel path (K and N tails, smw stages 2 and a
 # 4-column tile, smbm with A in LDS and persistent over N) with each operand variant; the shipped rows are
@@ -457,7 +462,7 @@ def test_hgemm_small_m(m, n, k, name):
     w = torch.empty((n, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
     # Large next to A @ W.T (about sqrt(K)), so a dropped or misplaced bias falls far outside the tolerance.
     bias = torch.empty((n,), dtype=dtypes.bf16, device="cuda").uniform_(-1000, 1000)
-    atol, rtol = _atol_rtol(k, 1, 1, dtypes.bf16)
+    atol, rtol = SMALL_M_ATOL, SMALL_M_RTOL
     us = None
     for what, a, b in (
         ("packed A", wide[:, :k].contiguous(), None),
@@ -554,7 +559,7 @@ def check_small_m_layout_fallback():
     w = torch.empty((n, k + 64), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)[
         :, :k
     ]
-    atol, rtol = _atol_rtol(k, 1, 1, dtypes.bf16)
+    atol, rtol = SMALL_M_ATOL, SMALL_M_RTOL
     err = checkAllclose(
         run_torch(a, w, dtypes.bf16).float(),
         tgemm.mm(a, w).float(),
@@ -607,7 +612,7 @@ def check_small_m_unfused_bias():
         tuned_gemm.get_GEMM_A16W16_config.cache_clear()
     # the output is bf16, so the sum is rounded to bf16 as the dispatcher returns it
     ref = (run_torch(a, w, dtypes.bf16).float() + bias).to(dtypes.bf16).float()
-    atol, rtol = _atol_rtol(k, 1, 1, dtypes.bf16)
+    atol, rtol = SMALL_M_ATOL, SMALL_M_RTOL
     err = checkAllclose(
         ref,
         y.float(),
