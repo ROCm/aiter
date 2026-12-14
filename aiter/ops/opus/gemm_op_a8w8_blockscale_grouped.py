@@ -47,6 +47,7 @@ from csrc.opus_gemm.opus_gemm_a8w8_blockscale_grouped_common import (
 
 from ...jit.core import compile_ops
 from ._arch import _device_arch_and_cu
+from ._grouped_launch import _run_on_device_of, _traced
 
 _GROUP_ALIGN = 128  # OPUS_A8W8_BS_GROUP_ALIGN
 _K_GROUPED_ITEM_INTS = 5  # OPUS_A8W8_BS_K_GROUPED_ITEM_INTS
@@ -81,24 +82,6 @@ def _k_grouped_seg_plan(
     if rows <= seg:
         return 0, _K_GROUPED_ITEM_INTS * groups
     return seg, _K_GROUPED_ITEM_INTS * (rows // seg + groups) + groups * tiles
-
-
-def _traced(t: torch.Tensor) -> bool:
-    """torch.compile / FakeTensor / meta tracing: the op records its call, no kernel runs."""
-    return (
-        torch.compiler.is_compiling()
-        or t.is_meta
-        or getattr(t, "fake_mode", None) is not None
-    )
-
-
-def _run_on_device_of(t: torch.Tensor, op, *args) -> None:
-    """op(*args) with the device of t current (the launcher uses its current stream)."""
-    if _traced(t):
-        op(*args)
-        return
-    with torch.cuda.device(t.device):
-        op(*args)
 
 
 def _check_m_grouped_layout(grouped_layout: torch.Tensor, groups: int) -> None:
@@ -193,17 +176,17 @@ def _opus_gemm_a8w8_blockscale_grouped_launch_raw(
 ) -> torch.Tensor: ...
 
 
+# B_N -> the lowest registered M-grouped kid with that tile width
+_M_GROUPED_KID_OF_B_N: dict[int, int] = {}
+for _kid, _k in sorted(a8w8_blockscale_m_grouped_kids.items()):
+    _M_GROUPED_KID_OF_B_N.setdefault(_k.B_N, _kid)
+del _kid, _k
+
+
 def _kid_for(n: int) -> int:
     """M-grouped kid for output width n: B_N 256 when it divides n, else 128."""
     b_n = 256 if n % 256 == 0 else 128
-    kid = next(
-        (
-            kid
-            for kid, k in sorted(a8w8_blockscale_m_grouped_kids.items())
-            if k.B_N == b_n
-        ),
-        None,
-    )
+    kid = _M_GROUPED_KID_OF_B_N.get(b_n)
     if kid is None:
         raise RuntimeError(
             f"no M-grouped a8w8 blockscale kid with B_N {b_n}: build its images with "
@@ -212,7 +195,13 @@ def _kid_for(n: int) -> int:
     return kid
 
 
-def _launch(a, a_scale, b, b_scale, d, group, kid, masked):
+def _launch(a, a_scale, b, b_scale, d, group, kid, masked, check_layout=False):
+    """One M-grouped launch; b [G, N, K] and b_scale [G, ceil(N/128), K/128] (NT order)."""
+    if kid is None:
+        kid = _kid_for(b.shape[1])
+    # the consecutive-run contract is the contiguous layout's only (masked_m holds row counts)
+    if check_layout and not masked and not _traced(group):
+        _check_m_grouped_layout(group, b.shape[0])
     # contiguous: the plan kernel's rows / first row per group (int32 [2 G])
     workspace = torch.empty(
         0 if masked else 2 * b.shape[0], dtype=torch.int32, device=a.device
@@ -249,11 +238,7 @@ def m_grouped_fp8_blockscale_gemm_nt_contiguous(
     check_layout: True verifies that on the host first (one device-to-host synchronization;
     ValueError naming the row). Skipped under FakeTensor / meta tracing (no data to read).
     """
-    if kid is None:
-        kid = _kid_for(b.shape[1])
-    if check_layout and not _traced(grouped_layout):
-        _check_m_grouped_layout(grouped_layout, b.shape[0])
-    _launch(a, a_scale, b, b_scale, d, grouped_layout, kid, False)
+    _launch(a, a_scale, b, b_scale, d, grouped_layout, kid, False, check_layout)
 
 
 def m_grouped_fp8_blockscale_gemm_nn_contiguous(
@@ -270,10 +255,6 @@ def m_grouped_fp8_blockscale_gemm_nn_contiguous(
     b_scale [G, K/128, ceil(N/128)] (the weight of the NT GEMM and its scale, as stored).
 
     grouped_layout / check_layout: as m_grouped_fp8_blockscale_gemm_nt_contiguous."""
-    if kid is None:
-        kid = _kid_for(b.shape[2])
-    if check_layout and not _traced(grouped_layout):
-        _check_m_grouped_layout(grouped_layout, b.shape[0])
     _launch(
         a,
         a_scale,
@@ -283,6 +264,7 @@ def m_grouped_fp8_blockscale_gemm_nn_contiguous(
         grouped_layout,
         kid,
         False,
+        check_layout,
     )
 
 
@@ -298,8 +280,6 @@ def m_grouped_fp8_blockscale_gemm_nt_masked(
 ) -> None:
     """d[g, :masked_m[g]] = (a * a_scale)[g, :masked_m[g]] @ (b[g] * b_scale[g]).T.
     expected_m: kept for the DeepGEMM signature (the tiles follow masked_m)."""
-    if kid is None:
-        kid = _kid_for(b.shape[1])
     _launch(a, a_scale, b, b_scale, d, masked_m, kid, True)
 
 
@@ -384,15 +364,14 @@ def k_grouped_fp8_blockscale_gemm_tn_contiguous(
     if kid is None:
         kid = _k_kid()
     k = a8w8_blockscale_k_grouped_kids[kid]
-    # a meta tensor has no device to query (and launches nothing): any plan does
-    cu_num = 1 if a.device.type == "meta" else _device_arch_and_cu(a.device)[1]
     rows, groups = a.shape[0], d.shape[0]
     ld = max(a.stride(0), b.stride(0))
-    plan_seg, ws_numel = _k_grouped_seg_plan(
-        k.B_M, k.B_N, cu_num, rows, groups, d.shape[1], d.shape[2], ld, f32, 128
-    )
     if seg_len is None:
-        seg_len = plan_seg
+        # a meta tensor has no device to query (and launches nothing): any plan does
+        cu_num = 1 if a.device.type == "meta" else _device_arch_and_cu(a.device)[1]
+        seg_len, ws_numel = _k_grouped_seg_plan(
+            k.B_M, k.B_N, cu_num, rows, groups, d.shape[1], d.shape[2], ld, f32, 128
+        )
     else:
         tiles = -(-d.shape[1] // k.B_M) * -(-d.shape[2] // k.B_N)
         full = rows // seg_len if seg_len > 0 else 0

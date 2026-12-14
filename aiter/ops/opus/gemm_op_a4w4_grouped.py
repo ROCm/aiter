@@ -36,6 +36,7 @@ from csrc.opus_gemm.opus_gemm_grouped_common import a4w4_k_grouped_kids
 
 from ...jit.core import compile_ops
 from ._arch import _device_arch_and_cu
+from ._grouped_launch import _run_on_device_of, _traced
 
 _GROUP_ALIGN = 128  # OPUS_A4W4_K_GROUPED_ALIGN
 _SCALE_ROWS = 32  # OPUS_A4W4_K_GROUPED_SCALE_ROWS
@@ -103,24 +104,6 @@ def _opus_gemm_a4w4_k_grouped_launch_raw(
     kid: int,
     seg_len: int,
 ) -> torch.Tensor: ...
-
-
-def _traced(t: torch.Tensor) -> bool:
-    """torch.compile / FakeTensor / meta tracing: the op records its call, no kernel runs."""
-    return (
-        torch.compiler.is_compiling()
-        or t.is_meta
-        or getattr(t, "fake_mode", None) is not None
-    )
-
-
-def _run_on_device_of(t: torch.Tensor, op, *args) -> None:
-    """op(*args) with the device of t current (the launcher uses its current stream)."""
-    if _traced(t):
-        op(*args)
-        return
-    with torch.cuda.device(t.device):
-        op(*args)
 
 
 def _k_kid() -> int:
