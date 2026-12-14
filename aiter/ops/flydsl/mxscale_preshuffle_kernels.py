@@ -805,13 +805,36 @@ def gemm_a8w8_mxfp8_rope_quant_gfx950(
         raise ValueError(f"{kernel_name!r} is not an a8w8 mxpsh kernel")
     if p["tile_n"] != 128 or p["split_k"] != 1:
         raise ValueError(f"{kernel_name!r}: the q epilogue needs tile_n 128, split_k 1")
-    M, K = int(XQ.shape[0]), int(XQ.shape[-1])
+    # Operand shapes, before any pointer is taken: the kernel addresses XQ as [M, K],
+    # WQ (shuffle_weight keeps its logical [N, K] shape) as [N, K] with XQ's K, x_scale
+    # as [M, K // 32] and w_scale as [N, K // 32] (1x32) or [N // 32, K // 32] (32x32).
+    if XQ.ndim != 2 or WQ.ndim != 2:
+        raise ValueError(
+            f"XQ must be [M, K] and WQ [N, K], got {tuple(XQ.shape)} and "
+            f"{tuple(WQ.shape)}"
+        )
+    M, K = int(XQ.shape[0]), int(XQ.shape[1])
     N = int(WQ.shape[0])
-    if N % 512 != 0 or K % int(p["tile_k"]) != 0:
+    if int(WQ.shape[1]) != K:
+        raise ValueError(
+            f"WQ must be [N, K] with K = {K} (XQ's last dim), got {tuple(WQ.shape)}"
+        )
+    if N <= 0 or K <= 0 or N % 512 != 0 or K % int(p["tile_k"]) != 0:
         raise ValueError(f"shape M={M} N={N} K={K} does not fit {kernel_name}")
+    if w_scale.ndim != 2 or 0 in w_scale.shape:
+        raise ValueError(
+            f"w_scale must be a non-empty [N // rows, K // 32], got "
+            f"{tuple(w_scale.shape)}"
+        )
     w_scale_block = mxscale_w_scale_block(tuple(w_scale.shape), N, K)
     if w_scale_block not in ("1x32", "32x32"):
         raise ValueError(f"w_scale block {w_scale_block}: 1x32 / 32x32 only")
+    # the row scale of run_gemm_a8w8_mxfp8_gfx950's 1x32 activation block
+    if tuple(x_scale.shape) != (M, K // 32):
+        raise ValueError(
+            f"x_scale must be {(M, K // 32)} for XQ {tuple(XQ.shape)}, got "
+            f"{tuple(x_scale.shape)}"
+        )
     for name, t in (
         ("XQ", XQ),
         ("WQ", WQ),
@@ -836,9 +859,21 @@ def gemm_a8w8_mxfp8_rope_quant_gfx950(
     ):
         if t.element_size() != 1:
             raise ValueError(f"{name} must be a 1-byte dtype, got {t.dtype}")
-    assert q8.numel() == M * N and q_scale.numel() == M * (N // 32)
-    assert positions.dtype == torch.int64 and positions.numel() == M
-    assert freqs.dtype == torch.float32 and freqs.shape[-1] == 64
+    if q8.numel() != M * N or q_scale.numel() != M * (N // 32):
+        raise ValueError(
+            f"q8 must hold M * N = {M * N} and q_scale M * N // 32 = "
+            f"{M * (N // 32)} elements, got {q8.numel()} and {q_scale.numel()}"
+        )
+    if positions.dtype != torch.int64 or positions.numel() != M:
+        raise ValueError(
+            f"positions must be [M] int64 with M = {M}, got "
+            f"{tuple(positions.shape)} {positions.dtype}"
+        )
+    if freqs.dtype != torch.float32 or freqs.ndim == 0 or freqs.shape[-1] != 64:
+        raise ValueError(
+            f"freqs must be [max_pos, 64] float32, got "
+            f"{tuple(freqs.shape)} {freqs.dtype}"
+        )
     if M == 0:
         return q8, q_scale
     depth = 1

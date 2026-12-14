@@ -30,7 +30,8 @@ Cases:
 - ``test_graph``: the same call captured in a CUDA graph, replayed after the input
   changed;
 - ``test_refused``: the wrapper's ValueError paths (device, contiguity, dtype size,
-  kernel name, shape, prefetch ring), M = 0, and the inputs untouched.
+  kernel name, operand ranks and shapes -- x_scale [M, K // 32], WQ [N, K], w_scale,
+  outputs -- and prefetch ring), M = 0, and the inputs and outputs untouched.
 
 Usage:
     python op_tests/test_flydsl_mxfp8_rope_quant.py
@@ -355,8 +356,8 @@ def test_refused(dev, seed):
     m = 4
     name, depth = served_kernel(m)
     xq, x_scale, pos = make_inputs(m, dev, seed)
-    q8 = torch.empty((m, N), dtype=torch.uint8, device=dev)
-    qs = torch.empty((m, N // 32), dtype=torch.uint8, device=dev)
+    q8 = torch.full((m, N), 0xA5, dtype=torch.uint8, device=dev)
+    qs = torch.full((m, N // 32), 0xA5, dtype=torch.uint8, device=dev)
     before = [
         t.clone()
         for t in (
@@ -366,6 +367,8 @@ def test_refused(dev, seed):
             wq.view(torch.uint8),
             w_scale,
             freqs,
+            q8,
+            qs,
         )
     ]
 
@@ -499,10 +502,85 @@ def test_refused(dev, seed):
              x_scale=torch.zeros((m, k2 // 32), dtype=torch.uint8, device=dev),
              w_scale=torch.zeros((N // 32, k2 // 32), dtype=torch.uint8, device=dev)),
     )  # fmt: skip
-    # positions that are not int64 are refused too (an assert)
+    # operand ranks and shapes: refused before any pointer is taken (a launch would read
+    # x_scale / WQ / the outputs past their allocations)
+    kq = K // 32
+    z8 = torch.float8_e4m3fn
     _raises(
-        "positions int32", (AssertionError, ValueError), call(pos=pos.to(torch.int32))
+        "x_scale [1, K // 32] for 4 rows", V, call(x_scale=x_scale[:1].contiguous())
     )
+    _raises("x_scale one row short", V, call(x_scale=x_scale[: m - 1].contiguous()))
+    _raises(
+        "x_scale one row long",
+        V,
+        call(x_scale=torch.zeros((m + 1, kq), dtype=torch.uint8, device=dev)),
+    )
+    _raises(
+        "x_scale K // 32 - 1 columns",
+        V,
+        call(x_scale=torch.zeros((m, kq - 1), dtype=torch.uint8, device=dev)),
+    )
+    _raises(
+        "x_scale K // 32 + 1 columns",
+        V,
+        call(x_scale=torch.zeros((m, kq + 1), dtype=torch.uint8, device=dev)),
+    )
+    _raises(
+        "x_scale transposed shape",
+        V,
+        call(x_scale=torch.zeros((kq, m), dtype=torch.uint8, device=dev)),
+    )
+    _raises("x_scale 1-D", V, call(x_scale=x_scale.reshape(-1)))
+    _raises("x_scale 3-D", V, call(x_scale=x_scale.reshape(1, m, kq)))
+    _raises(
+        "wq K - 128 columns (w_scale unchanged)",
+        V,
+        call(wq=torch.zeros((N, K - 128), dtype=z8, device=dev)),
+    )
+    _raises(
+        "wq K - 128 columns and its w_scale",
+        V,
+        call(
+            wq=torch.zeros((N, K - 128), dtype=z8, device=dev),
+            w_scale=torch.zeros(
+                (N // 32, (K - 128) // 32), dtype=torch.uint8, device=dev
+            ),
+        ),
+    )
+    _raises(
+        "wq K + 128 columns",
+        V,
+        call(wq=torch.zeros((N, K + 128), dtype=z8, device=dev)),
+    )
+    _raises(
+        "wq N - 512 rows (w_scale and outputs of N)",
+        V,
+        call(wq=torch.zeros((N - 512, K), dtype=z8, device=dev)),
+    )
+    _raises(
+        "wq N - 512 rows and its w_scale (outputs of N)",
+        V,
+        call(
+            wq=torch.zeros((N - 512, K), dtype=z8, device=dev),
+            w_scale=torch.zeros(((N - 512) // 32, kq), dtype=torch.uint8, device=dev),
+        ),
+    )
+    _raises("wq 1-D", V, call(wq=wq.reshape(-1)))
+    _raises("wq 3-D", V, call(wq=wq.reshape(1, N, K)))
+    _raises("xq 1-D", V, call(xq=xq.reshape(-1)))
+    _raises("xq 3-D", V, call(xq=xq.reshape(1, m, K)))
+    _raises("w_scale 1-D", V, call(w_scale=w_scale.reshape(-1)))
+    _raises("w_scale 3-D", V, call(w_scale=w_scale.reshape(1, N // 32, kq)))
+    _raises(
+        "w_scale with an empty dim",
+        V,
+        call(w_scale=torch.zeros((0, kq), dtype=torch.uint8, device=dev)),
+    )
+    _raises("q8 one element short", V, call(q8=q8.reshape(-1)[:-1]))
+    _raises("q_scale one element short", V, call(qs=qs.reshape(-1)[:-1]))
+    _raises("positions one short", V, call(pos=pos[: m - 1].contiguous()))
+    # positions that are not int64 are refused too
+    _raises("positions int32", V, call(pos=pos.to(torch.int32)))
     # M = 0 launches nothing and returns the outputs
     e8 = torch.empty((0, N), dtype=torch.uint8, device=dev)
     es = torch.empty((0, N // 32), dtype=torch.uint8, device=dev)
@@ -523,10 +601,12 @@ def test_refused(dev, seed):
             wq.view(torch.uint8),
             w_scale,
             freqs,
+            q8,
+            qs,
         )
     ]
     if not all(torch.equal(a, b) for a, b in zip(before, after)):
-        fail("a refused call changed an input")
+        fail("a refused call changed an input or an output")
     # a call after the refusals is still right
     q8c, qsc, clean = run_fused(xq, wq, x_scale, w_scale, pos, freqs, name, depth)
     ref8, refs = unfused(xq, wq, x_scale, w_scale, pos, freqs, name)
