@@ -158,8 +158,9 @@ def get_GEMM_A16W16_tuned_config(
 ):
     """Return the tuned config for this GEMM, or None if no usable row exists.
 
-    Rows naming a FlyDSL kernel missing from the catalog, or an OPUS candidate
-    that no longer resolves, are skipped as if absent.
+    Rows naming a FlyDSL kernel missing from the catalog, an OPUS candidate
+    that no longer resolves, or a hipBLASLt solution index that names another
+    kernel in the installed hipBLASLt, are skipped as if absent.
     """
     cfg = get_GEMM_A16W16_config_()
     cu_num = get_cu_num() if cu_num is None else cu_num
@@ -236,7 +237,7 @@ def get_GEMM_A16W16_tuned_config(
             if config is not None and (
                 config["libtype"] == "hipblaslt"
                 and not _hipblaslt_solution_matches(
-                    int(config["solidx"]), str(config["kernelName"])
+                    int(config["solidx"]), str(config.get("kernelName", ""))
                 )
             ):
                 config = None

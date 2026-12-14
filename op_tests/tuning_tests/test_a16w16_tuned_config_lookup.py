@@ -95,9 +95,11 @@ class TestA16W16TunedConfigLookup(unittest.TestCase):
 
     def test_hipblaslt_row_without_kernel_name_is_used(self):
         """Rows without a kernel name cannot be checked and stay usable."""
-        for name in ("", "nan", "None"):
+        for name in ("", "nan", "None", None):
             with self.subTest(kernelName=name):
-                row = {"libtype": "hipblaslt", "solidx": 7, "kernelName": name}
+                row = {"libtype": "hipblaslt", "solidx": 7}
+                if name is not None:
+                    row["kernelName"] = name
                 tuned_config, _, lookup = self._hipblaslt_lookup(row, "other_k")
                 self.assertEqual(tuned_config, row)
                 lookup.assert_not_called()
