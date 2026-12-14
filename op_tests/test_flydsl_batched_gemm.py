@@ -92,6 +92,20 @@ RAGGED_K_CASES = (
     (2, 300, 1024, 576, "flydsl_bmm_mxfp8_mfma_t64x32x128_w4x1_nb2_sk5"),
     (2, 64, 1024, 352, "flydsl_bmm_mxfp8_mfma_t16x32x128_w1x1_nb2_sk3"),
 )
+# gfx950 bmm persistent (_pst<p>: p whole tiles a workgroup on 256 CUs, the next
+# tile's loads issued under the current one's last K steps), and the same names
+# where the grid is not whole, which run one tile a workgroup: P=2 with B in
+# registers (wq_b at c2048, M 481..640), P=4 with B through LDS, a padded-M
+# lookup (M=400) and batch 2.
+PST2 = "flydsl_bmm_mxfp8_mfma_t160x256x128_w1x4_nb3_sk1_bd2_xcd8_pst2"
+PST4 = "flydsl_bmm_mxfp8_mfma_t128x128x128_w1x4_nb2_sk1_xcd_pst4"
+PERSIST_CASES = (
+    (1, 590, 32768, 1280, PST2),
+    (1, 640, 32768, 1280, PST2),
+    (1, 480, 32768, 1280, PST4),
+    (1, 400, 32768, 1280, PST2),
+    (2, 640, 4096, 1280, PST2),
+)
 # Archs whose a8w8 mxfp8_32 batched GEMM also runs the compute kernel.
 COMPUTE_GFX = ["gfx1250", "gfx1250-strict"]
 # (b, m, n, k, kernelName): ragged M, persistent N tiles with and without the
@@ -457,7 +471,7 @@ def test_batched_gemm_a8w8_compute(b, m, n, k, kernel_name, dtype=dtypes.bf16):
     """The 32x32 batched GEMM on an explicit kernelName (None: the heuristic's);
     the output starts as NaN and every batch is checked against its own
     dequantized reference. Runs gfx1250's COMPUTE_CASES and gfx950's
-    RAGGED_K_CASES."""
+    RAGGED_K_CASES and PERSIST_CASES."""
     torch.manual_seed(SEED)
     x8, xs8 = quant_act_e8m0(blockwise_randn(m, b, k, dtype=dtype), 32)
     w = blockwise_randn(b, n, k, dtype=dtype)
@@ -493,6 +507,32 @@ def test_batched_gemm_a8w8_compute(b, m, n, k, kernel_name, dtype=dtypes.bf16):
         "compute TB/s": nbytes / us / 1e6,
         "compute err": err,
     }
+
+
+def test_persist_dispatch():
+    """A _pst<p> name launches persistent exactly where every one of 256 CUs
+    gets p whole tiles of a batch-1 bf16 GEMM, and its one-tile config
+    elsewhere (another M through a padded lookup, batch 2, fused quant, a
+    different CU count). A ``_pst<p>_npl`` name keeps ``_npl`` (no kernarg
+    preload) on both."""
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops.flydsl import batched_gemm_a8w8_gfx950 as bmm_gfx950
+
+    on_256 = get_cu_num() == 256
+    for npl in ("", "_npl"):
+        name = PST2 + npl
+        plain = PST2[: PST2.rindex("_pst")] + npl
+        for b, m, n, fuse, persistent in (
+            (1, 481, 32768, False, on_256),
+            (1, 640, 32768, False, on_256),
+            (1, 480, 32768, False, False),  # 3 x 128 tiles
+            (1, 641, 32768, False, False),  # 5 x 128 tiles
+            (2, 640, 16384, False, False),  # 512 tiles over two batches
+            (1, 640, 32768, True, False),
+        ):
+            got = bmm_gfx950._persist_fallback(name, b, m, n, fuse)
+            assert got == (name if persistent else plain), (b, m, n, fuse, got)
+            assert bmm_gfx950.kernarg_preload(got) == (not npl), got
 
 
 def test_compute_operand_guards():
@@ -799,6 +839,11 @@ def main():
         summarize(
             "gfx950 bmm on a ragged K vs its dequantized reference",
             [test_batched_gemm_a8w8_compute(*case) for case in RAGGED_K_CASES],
+        )
+        test_persist_dispatch()
+        summarize(
+            "gfx950 persistent bmm (_pst) vs its dequantized reference",
+            [test_batched_gemm_a8w8_compute(*case) for case in PERSIST_CASES],
         )
 
     if arch in ("gfx1250", "gfx950"):

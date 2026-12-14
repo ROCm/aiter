@@ -1078,6 +1078,13 @@ def test_engine_launches_what_fused_moe_launches(path_name, case, capture_max_to
         pytest.skip("needs a GPU")
     from moe_dispatch.gpu_differential import _make_call
 
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    # A path that declares its archs (a4w4: gfx950) does not claim the call elsewhere,
+    # so `prepare()` finds no plan: run the case only where the path runs.
+    archs = paths.registered()[path_name].supported_archs
+    if archs and get_gfx_runtime() not in archs:
+        pytest.skip(f"{path_name} runs on {' and '.join(sorted(archs))} only")
     call = _make_call(path_name, case)
     template, weights, side = _template_of(call)
     e = MoeEngine.create(
@@ -1106,6 +1113,13 @@ def test_an_inline_sort_row_is_prepared_as_it_runs():
     from moe_dispatch import differential
     from moe_dispatch.gpu_differential import _make_call
 
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    # The a4w4 path declares gfx950 only; elsewhere it claims nothing and `prepare()`
+    # finds no plan.
+    archs = paths.registered()["a4w4"].supported_archs
+    if archs and get_gfx_runtime() not in archs:
+        pytest.skip(f"a4w4 runs on {' and '.join(sorted(archs))} only")
     call = _make_call(
         "a4w4", (32, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp4")
     )
