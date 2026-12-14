@@ -305,7 +305,7 @@ def prepare_pa_decode_plan(
     with torch.cuda.device(query.device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("prepare_pa_decode_plan must run before graph capture")
-        kernel_causal = resolve_causal(causal, query_length)
+        kernel_causal = resolve_causal(causal, query_length, key_cache.dtype)
         properties = torch.cuda.get_device_properties(query.device)
         num_cu = properties.multi_processor_count
         limit = num_cu if max_partitions is None else max_partitions
@@ -472,7 +472,7 @@ def _parse_args(argv=None):
     parser.add_argument(
         "--non-causal",
         action="store_true",
-        help="Every query row sees the whole context (pa_decode causal=False).",
+        help="Use non-causal attention, with a two-sided window when specified.",
     )
     parser.add_argument(
         "--sink-dtype", choices=("none", "bf16", "fp16", "fp32"), default="none"

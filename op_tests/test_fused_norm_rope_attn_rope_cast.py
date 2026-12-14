@@ -17,6 +17,7 @@ import torch
 
 import aiter
 from aiter import (
+    FusedAttentionTailPlan,
     dtypes,
 )
 from aiter import (
@@ -1612,6 +1613,90 @@ def check_mid_batch_attention_capacity(tokens, heads, capacity, mode):
     )
 
 
+def check_h64_unused_split_flags():
+    # Exercise wrapper dispatch without requiring the wide KV pool for a compact tail.
+    kwargs, _ = two_source_inputs(64, "separate", "raw")
+    tokens = 582
+    kwargs["q"] = kwargs["q"][:1].expand(tokens, -1, -1)
+    compact = torch.empty(tokens - 512, 2, 64, 516, device="cuda")
+    module = "aiter.ops.fused_norm_rope_attn_rope_cast"
+    with (
+        patch(f"{module}._stream_split_flags") as lookup,
+        patch(f"{module}._fused_norm_rope_attn_rope_cast_fwd") as native,
+    ):
+        public_v41(**kwargs)
+        assert native.call_args.args[21] == 1
+        public_v41(**kwargs, num_splits=2, workspace=compact)
+        assert native.call_args.args[23] is None
+        lookup.assert_not_called()
+
+
+def check_h64_split_pair_reduce(tokens, mode, layout):
+    # Two-way H64 decode can reduce each CTA pair inside the attention kernel.
+    # It must match the separate reduction bit for bit and leave its flags zero.
+    kwargs, _ = two_source_inputs(64, layout, mode, wide=True)
+    selected = (torch.arange(tokens, device="cuda") + 5) % kwargs["q"].shape[0]
+    q = kwargs["q"]
+    kwargs["q"] = q.view(torch.uint8).index_select(0, selected).view(q.dtype)
+    kwargs["positions"] = kwargs["positions"].index_select(0, selected)
+    for source in ("prefix", "extend"):
+        ptr = kwargs[f"kv_indptr_{source}"].tolist()
+        ids = kwargs[f"kv_indices_{source}"]
+        rows = [ids[ptr[i] : ptr[i + 1]] for i in selected.tolist()]
+        ids, ptr = csr(rows, torch.int32, 2**31 - 1)
+        kwargs[f"kv_indices_{source}"] = ids
+        kwargs[f"kv_indptr_{source}"] = ptr
+    stats = torch.empty((tokens, 64), device="cuda")
+    kwargs.update(num_splits=2, max_logits=stats, lse=torch.empty_like(stats))
+    with patch(
+        "aiter.ops.fused_norm_rope_attn_rope_cast._stream_split_flags",
+        return_value=None,
+    ):
+        reference = [x.clone() for x in fused_v41(**kwargs)]
+    # 128-byte aligned flags with sentinels on both sides.
+    storage = torch.full(
+        (tokens * 32 + 64,), 0x5A5A5A5A, device="cuda", dtype=torch.int32
+    )
+    flags = storage[32:-32]
+    flags.zero_()
+
+    def check(outputs):
+        for value, ref in zip(outputs, reference):
+            torch.testing.assert_close(
+                value.view(torch.uint8), ref.view(torch.uint8), rtol=0, atol=0
+            )
+        assert not bool(flags.any())
+        assert bool((storage[:32] == 0x5A5A5A5A).all())
+        assert bool((storage[-32:] == 0x5A5A5A5A).all())
+
+    with patch(
+        "aiter.ops.fused_norm_rope_attn_rope_cast._fused_norm_rope_attn_rope_cast_fwd",
+        wraps=fused_v41_fwd,
+    ) as native:
+        for _ in range(3):
+            check(fused_v41(**kwargs, split_flags=flags))
+            assert native.call_args.args[23] is flags
+        # Default flags are cached per (device, stream).
+        check(fused_v41(**kwargs))
+        if tokens > 48:
+            assert native.call_args.args[23] is not None
+    outputs = fused_v41(**kwargs, split_flags=flags)
+    kwargs.update(out=outputs[0], out_scale=outputs[1], split_flags=flags)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fused_v41(**kwargs)
+    for _ in range(3):
+        for value in outputs:
+            value.view(torch.uint8).fill_(255)
+        graph.replay()
+        torch.cuda.synchronize()
+        check(outputs)
+    with _raises(RuntimeError, match="split_flags"):
+        fused_v41(**dict(kwargs, split_flags=flags[: tokens * 32 - 1]))
+    with _raises(RuntimeError, match="split_flags"):
+        fused_v41(**dict(kwargs, split_flags=flags.float()))
+
+
 def check_h64_large_prefill_capacity(tokens, capacity, mode, layout, valid_indices):
     # Spare CSR allocation must not turn padding into attended keys at the route boundary.
     _check_shared_kv_wave_boundary(
@@ -1638,7 +1723,7 @@ def check_native_split_integer_width_and_error_recovery(bad_splits):
     native = dict(kwargs)
     native.update(
         out=outputs[0],
-        out_scale=outputs[1],
+        out_scale=outputs[1].view(torch.uint8),
         max_logits=outputs[2],
         lse=outputs[3],
         q_norm=False,
@@ -1658,6 +1743,157 @@ def check_native_split_integer_width_and_error_recovery(bad_splits):
         torch.testing.assert_close(
             output.view(torch.uint8), reference.view(torch.uint8), rtol=0, atol=0
         )
+
+
+def check_wide_decode(heads, tokens, position_dtype):
+    args = make_benchmark_inputs(
+        tokens,
+        heads,
+        512,
+        128,
+        1024,
+        torch.bfloat16,
+        "unprepared",
+        "decode",
+        "separate",
+    )
+    device = args["q"].device
+    args["positions"] = args["positions"].flip(0).to(position_dtype)
+    # Keep the capture capacities fixed while varying the work per six queries.
+    lengths = (torch.arange(tokens, device=device) // 6 * 73) % 513
+    lengths[-1].clamp_min_(23)
+    indices = args["kv_indices_prefix"]
+    live = indices.reshape(tokens, 512)[
+        torch.arange(512, device=device) < lengths[:, None]
+    ]
+    indices[: live.numel()].copy_(live)
+    args["kv_indptr_prefix"][1:].copy_(lengths.cumsum(0))
+    expected = run_torch(args)
+
+    prefix = args["kv_indptr_prefix"]
+    extend = args["kv_indptr_extend"]
+    ends = prefix[-1:].clone(), extend[-1:].clone()
+    # Use compact KV for the independent oracle, before shifting the prefix IDs.
+    # At T=144 the 23 + 31 mixed-source row exercises SingleTileH64.
+    short_prefix_end = prefix[-2:-1] + 23
+    short_extend_end = extend[-2:-1] + 31
+    last = dict(
+        args,
+        q=args["q"][-1:],
+        positions=args["positions"][-1:],
+        kv_indptr_prefix=torch.cat((prefix[-2:-1], short_prefix_end)),
+        kv_indptr_extend=torch.cat((extend[-2:-1], short_extend_end)),
+    )
+    short_expected = run_torch(last)
+
+    # Above 640, a single length bin selects a different worker count and job mapping.
+    if tokens in (641, 768):
+        full_prefix = torch.arange(tokens + 1, device=device, dtype=prefix.dtype) * 512
+        full_extend = extend.clone()
+        full_expected = run_torch(dict(args, kv_indptr_prefix=full_prefix))
+
+    # The same rows start at byte 2**32 in the wide value buffer. Zero-valued
+    # low rows make an accidentally truncated byte offset observable.
+    first_row = 2**23
+    for key in ("unified_kv", "unified_kv_scale"):
+        compact = args[key]
+        wide = compact.new_empty((first_row + len(compact), compact.size(1)))
+        wide[: len(compact)].view(torch.uint8).fill_(
+            127 if key.endswith("scale") else 0
+        )
+        wide[first_row:].copy_(compact)
+        args[key] = wide
+    indices.add_(first_row)
+    out, scales = public_v41(**args)[:2]
+    _check_output(dequantize(out, scales), expected)
+    if 257 <= tokens <= 264 or 513 <= tokens <= 600:
+        bulk = 512 if tokens > 512 else 256
+        splits = 2 if tokens > 560 else 8 if 513 <= tokens <= 520 else 4
+        workspace = torch.empty(tokens - bulk, splits, 64, 516, device=device)
+        split_args = dict(args, num_splits=splits, workspace=workspace)
+        split_out, split_scales = public_v41(**split_args)[:2]
+        for direct, split in ((out, split_out), (scales, split_scales)):
+            torch.testing.assert_close(
+                direct[:bulk].view(torch.uint8), split[:bulk].view(torch.uint8)
+            )
+        _check_output(dequantize(split_out, split_scales)[bulk:], expected[bulk:])
+    elif tokens == 601:
+        workspace = torch.empty(tokens - 512, 2, 64, 516, device=device)
+        with _raises(RuntimeError, match="workspace"):
+            public_v41(**args, num_splits=2, workspace=workspace)
+
+    plan = None
+    direct = heads == 64 and (144 <= tokens <= 256 or 265 <= tokens <= 512)
+    if heads == 64:
+        pool = (args["unified_kv"], args["unified_kv_scale"])
+        ring = (args["kv"], args["kv_scale"])
+        inputs = (args["kv_indices_prefix"], args["kv_indices_extend"])
+        supported = FusedAttentionTailPlan.is_supported
+        assert supported(args["q"], pool, ring, *inputs) == (not direct)
+        if tokens == 528:
+            raw_pool = (pool[0].view(torch.uint8), pool[1])
+            raw_ring = (ring[0].view(torch.uint8), ring[1])
+            assert not supported(args["q"], raw_pool, ring, *inputs)
+            assert not supported(args["q"], pool, raw_ring, *inputs)
+            for key, value in (("unified_kv", raw_pool[0]), ("kv", raw_ring[0])):
+                with _raises(RuntimeError, match="expected FP8 values"):
+                    public_v41(**dict(args, **{key: value}))
+            args["kv_scale"] = ring[1].view(torch.uint8)
+            assert supported(args["q"], pool, (ring[0], args["kv_scale"]), *inputs)
+        assert not supported(args["q"], pool, None, *inputs)
+        assert not supported(args["q"], pool, (ring[0][::2], ring[1][::2]), *inputs)
+        if direct:
+            with _raises(ValueError, match="unsupported H64 tail plan size"):
+                FusedAttentionTailPlan(prefix, extend)
+        else:
+            plan = FusedAttentionTailPlan(prefix, extend)
+        if 521 <= tokens <= 640:
+            # Staged workers consume one whole query first, including padded queries.
+            workers = 512
+            offset = tokens - workers
+            count = plan.metadata[offset].item()
+            assert tokens <= count <= 2 * workers
+            records = plan.metadata[offset + 1 : offset + 1 + count].tolist()
+            assert sorted(records[:workers]) == list(range(workers))
+            tail_queries = {
+                code if code >= 0 else (~code) // 8 for code in records[workers:]
+            }
+            assert tail_queries == set(range(workers, tokens))
+    replay = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(replay):
+        if plan is not None:
+            plan.update(prefix, extend)
+        graph_out, graph_scale, _ = public_v41(**args, tail_plan=plan)
+
+    for prefix_end, extend_end, last_expected in (
+        (*ends, expected[-1:]),
+        (short_prefix_end, short_extend_end, short_expected),
+        (prefix[-2:-1], extend[-2:-1], torch.zeros_like(short_expected)),
+        (*ends, expected[-1:]),
+    ):
+        prefix[-1:].copy_(prefix_end)
+        extend[-1:].copy_(extend_end)
+        replay.replay()
+        if direct:
+            # Ordinary replay reads live CSR without a preparation node.
+            ordinary = public_v41(**args)[:2]
+            for captured, eager in zip((graph_out, graph_scale), ordinary):
+                assert torch.equal(captured.view(torch.uint8), eager.view(torch.uint8))
+        actual = dequantize(graph_out, graph_scale)
+        _check_output(actual[:-1], expected[:-1])
+        _check_output(actual[-1:], last_expected)
+
+    if tokens in (641, 768):
+        prefix.zero_()
+        extend.zero_()
+        replay.replay()
+        actual = dequantize(graph_out, graph_scale)
+        torch.testing.assert_close(actual, torch.zeros_like(actual), rtol=0, atol=0)
+
+        prefix.copy_(full_prefix)
+        extend.copy_(full_extend)
+        replay.replay()
+        _check_output(dequantize(graph_out, graph_scale), full_expected)
 
 
 def check_prefill_address_width(wide_view, rows, tokens, heads=64, topk=1024):
@@ -1774,7 +2010,9 @@ def check_softmax_scale_base2_range_and_error_recovery(api, direct):
             "lse": torch.empty(q.shape[:2], device=q.device),
         }
         out = fused_v41(**kwargs)
-        kwargs.update(out=out[0], out_scale=out[1])
+        kwargs.update(
+            out=out[0], out_scale=out[1].view(torch.uint8) if direct else out[1]
+        )
 
         def run(scale):
             if direct:
@@ -2515,7 +2753,7 @@ def check_raw_q_dtype_contract(direct):
             out_scale=torch.empty(
                 (len(q), q.shape[1] // 8, 128),
                 device=q.device,
-                dtype=torch.float8_e8m0fnu,
+                dtype=torch.uint8,
             ),
             max_logits=None,
             lse=None,
@@ -2538,17 +2776,214 @@ def check_public_support_query():
         rope_dim=kwargs["cos"].shape[-1] * 2,
         device=q.device,
     )
-    # The public entry must consult the exported query before launching.
+    assert not supports(64, 512, arch="gfx942")
     with patch.dict(
-        public_v41.__globals__,
-        {"is_fused_norm_rope_attn_rope_cast_supported": lambda *a, **kw: False},
-    ), _raises(ValueError, match="two-source FP8 attention requires"):
+        supports.__globals__, {"get_gfx_runtime_for_device": lambda device: next(archs)}
+    ):
+        # Unindexed calls must observe a change of the current device.
+        archs = iter(("gfx942", "gfx950"))
+        assert not supports(32, 512, device=torch.device("cuda"))
+        assert supports(32, 512, device=torch.device("cuda"))
+
+    assert not FusedAttentionTailPlan.is_supported(
+        torch.empty(264, 64, 512, dtype=torch.bfloat16, device="meta"),
+        None,
+        None,
+        None,
+        None,
+    )
+    # The public entry must consult the exported query before launching.
+    with (
+        patch.dict(
+            public_v41.__globals__,
+            {"is_fused_norm_rope_attn_rope_cast_supported": lambda *a, **kw: False},
+        ),
+        _raises(ValueError, match="two-source FP8 attention requires"),
+    ):
         public_v41(**kwargs)
+
+
+def check_tail_plan_tracing():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from aiter.ops.fused_norm_rope_attn_rope_cast import _h64_tail_plan_layout
+
+    _h64_tail_plan_layout.cache_clear()
+    with FakeTensorMode():
+        ptr = torch.empty(529, device="cuda", dtype=torch.int32)
+        plan = FusedAttentionTailPlan(ptr, ptr)
+        assert plan.splits == 4
+        assert plan.metadata.numel() > 0
+        assert plan.workspace.shape == (16, 4, 64, 516)
+
+    def buffers(ptr):
+        plan = FusedAttentionTailPlan(ptr, ptr)
+        return plan.metadata, plan.workspace
+
+    compiled = torch.compile(buffers, backend="eager", fullgraph=True)
+    for tokens in (528, 641):
+        ptr = torch.zeros(tokens + 1, device="cuda", dtype=torch.int32)
+        for actual, expected in zip(compiled(ptr), buffers(ptr)):
+            if expected is None:
+                assert actual is None
+            else:
+                assert actual.shape == expected.shape
+
+
+def _check_compiled_ring_view(q, pool, scales, prefix, extend):
+    def supports(storage):
+        ring = (storage[:, :512], scales[:4])
+        return FusedAttentionTailPlan.is_supported(q, pool, ring, prefix, extend)
+
+    compiled = torch.compile(supports, fullgraph=True)
+    raw = torch.empty(4 * 520 + 4, device=q.device, dtype=torch.float8_e4m3fn)
+    for stride, offset in ((512, 0), (512, 1), (512, 4), (516, 0), (520, 0), (512, 0)):
+        view = raw[offset : offset + 4 * stride].view(4, stride)
+        assert view.storage_offset() == offset
+        assert supports(view) == (stride == 512 and offset % 4 == 0)
+        assert compiled(view) == (stride == 512)
+
+
+def _check_dynamic_ring_rows(q, pool, ring, prefix, extend):
+    graphs = 0
+
+    def count_graph(gm, _):
+        nonlocal graphs
+        graphs += 1
+        return gm.forward
+
+    def select(values, scales):
+        if FusedAttentionTailPlan.is_supported(
+            q, pool, (values, scales), prefix, extend
+        ):
+            return q[:1]
+        return q[:0]
+
+    compiled = torch.compile(select, backend=count_graph, fullgraph=True, dynamic=True)
+    for rows in range(17, 29):
+        assert compiled(ring[0][:rows], ring[1][:rows]).shape[0] == 1
+    assert graphs == 1
+
+
+def _check_compiled_plan_alignment(args):
+    values = args["kv"]
+    rows, width = values.shape
+    storage = values.new_empty(rows * width + 1)
+    storage[:-1].view_as(values).copy_(values)
+    plan = FusedAttentionTailPlan(args["kv_indptr_prefix"], args["kv_indptr_extend"])
+
+    def forward(storage, column):
+        # Both column slices have the same shape and row stride (512).
+        plane = storage.unfold(0, width + 1, width)[:, column : column + width]
+        return public_v41(**dict(args, kv=plane), tail_plan=plan)
+
+    compiled = torch.compile(forward, fullgraph=True)
+    expected = public_v41(**args, tail_plan=plan)
+    for actual, ref in zip(compiled(storage, 0)[:2], expected[:2]):
+        torch.testing.assert_close(actual.view(torch.uint8), ref.view(torch.uint8))
+    with _raises(RuntimeError, match="kv: unaligned row base"):
+        compiled(storage, 1)
+
+
+def _check_dynamic_h32_forward(pool, *, compact=False):
+    graphs = []
+
+    def count_graph(gm, _):
+        graphs.append(gm)
+        return gm.forward
+
+    def forward(args):
+        return public_v41(**args)[:2]
+
+    compiled = torch.compile(forward, backend=count_graph, fullgraph=True, dynamic=True)
+    for t in (65, 76):
+        args = make_benchmark_inputs(
+            t, 32, 512, 128, 1024, torch.bfloat16, "unprepared", "decode", "separate"
+        )
+        for plane, key in zip(pool, ("unified_kv", "unified_kv_scale")):
+            plane[:1024].copy_(args[key])
+            args[key] = plane[: 1024 + t] if compact else plane
+        torch._dynamo.mark_dynamic(args["q"], 0, min=65, max=76)
+        for actual, expected in zip(compiled(args), forward(args)):
+            torch.testing.assert_close(
+                actual.view(torch.uint8), expected.view(torch.uint8)
+            )
+    assert len(graphs) == 1
+
+
+def check_wide_decode_tracing():
+    from aiter.ops.fused_norm_rope_attn_rope_cast import (
+        _h32_whole_tile_size,
+        _matches_wide_geometry,
+        _wide_decode_geometry,
+    )
+
+    rows = 2**23 + 1024
+    pool = (
+        torch.empty((rows, 512), device="cuda", dtype=torch.float8_e4m3fn),
+        torch.empty((rows, 16), device="cuda", dtype=torch.float8_e8m0fnu),
+    )
+    _check_dynamic_h32_forward(pool)
+    _check_dynamic_h32_forward(pool, compact=True)
+    compiled_forward = torch.compile(public_v41, fullgraph=True)
+
+    compiled_support = torch.compile(
+        FusedAttentionTailPlan.is_supported, fullgraph=True
+    )
+    for heads, sizes in ((32, (64, 65, 128, 129)), (64, (264, 528))):
+        for t in sizes:
+            args = make_benchmark_inputs(
+                t,
+                heads,
+                512,
+                128,
+                1024,
+                torch.bfloat16,
+                "unprepared",
+                "decode",
+                "separate",
+            )
+            for source, key in zip(pool, ("unified_kv", "unified_kv_scale")):
+                source[:1024].copy_(args[key])
+                args[key] = source
+            prefix, extend = args["kv_indices_prefix"], args["kv_indices_extend"]
+            if heads == 64:
+                ring = args["kv"], args["kv_scale"]
+                assert compiled_support(args["q"], pool, ring, prefix, extend)
+                assert not compiled_support(args["q"], pool, ring, prefix[:-1], extend)
+                if t == 264:
+                    _check_compiled_ring_view(args["q"], pool, ring[1], prefix, extend)
+                    _check_dynamic_ring_rows(args["q"], pool, ring, prefix, extend)
+                    _check_compiled_plan_alignment(args)
+            else:
+                ring = args["kv"], args["kv_scale"]
+                for prefix_delta, extend_delta in ((0, 0), (-1, 0), (0, -1)):
+                    p, e = t * 512 + prefix_delta, t * 128 + extend_delta
+                    selected = _h32_whole_tile_size(t) and _matches_wide_geometry(
+                        t, p, e, *pool, *ring
+                    )
+                    assert bool(selected) == bool(
+                        _wide_decode_geometry(32, t, p, e, rows, 512, 16, 512, 16)
+                    )
+                if t == 65:
+                    raw_out_scale = torch.empty(
+                        t, heads // 8, 128, dtype=torch.uint8, device="cuda"
+                    )
+                    with _raises(RuntimeError, match="out_scale: wrong dtype"):
+                        public_v41(**args, out_scale=raw_out_scale)
+                actual = compiled_forward(**args)
+                expected = public_v41(**args)
+                for result, ref in zip(actual[:2], expected[:2]):
+                    torch.testing.assert_close(
+                        result.view(torch.uint8), ref.view(torch.uint8)
+                    )
 
 
 def run_contract_checks():
     """Run every correctness case during the same direct invocation used by CI."""
     check_public_support_query()
+    check_tail_plan_tracing()
+    check_wide_decode_tracing()
     bf16_outputs = ("out", "out_scale", "max_logits", "lse")
     bf16_inputs = (
         "q",
@@ -2565,6 +3000,47 @@ def run_contract_checks():
     )
     checks = [
         (check_raw_q_dtype_contract, [("direct", [False, True])]),
+        (
+            check_wide_decode,
+            [
+                (
+                    "heads,tokens",
+                    [(32, t) for t in (64, 65, 128, 129)]
+                    + [
+                        (64, t)
+                        for t in (
+                            144,
+                            256,
+                            257,
+                            264,
+                            265,
+                            288,
+                            384,
+                            510,
+                            512,
+                            513,
+                            520,
+                            521,
+                            528,
+                            536,
+                            537,
+                            540,
+                            560,
+                            561,
+                            564,
+                            576,
+                            577,
+                            582,
+                            600,
+                            601,
+                            641,
+                            768,
+                        )
+                    ],
+                ),
+                ("position_dtype", [torch.int32, torch.int64]),
+            ],
+        ),
         (
             check_h64_short_split_boundary,
             [
@@ -3048,6 +3524,15 @@ def run_contract_checks():
                         1024,
                     ],
                 ),
+            ],
+        ),
+        (check_h64_unused_split_flags, []),
+        (
+            check_h64_split_pair_reduce,
+            [
+                ("layout", ["interleaved", "padded"]),
+                ("mode", ["raw", "rotated", "norm"]),
+                ("tokens", [48, 49, 64, 66, 96, 128, 200, 512]),
             ],
         ),
         (
