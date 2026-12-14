@@ -131,7 +131,8 @@ def test_dp_shared_expert_lookup_follows_the_current_device(monkeypatch):
         dp_moe.get_2stage_cfgs.cache_clear()
 
 
-def test_fused_moe_lookup_follows_the_current_device(monkeypatch):
+@pytest.mark.parametrize("lookup", ["get_2stage_cfgs", "_staged_2stage_cfgs"])
+def test_fused_moe_lookup_follows_the_current_device(monkeypatch, lookup):
     """One process on an MI300X (device 0) and an MI300X DPX partition (device 1)."""
     devices = {0: (304,), 1: MI300X_DPX}
     current = [0]
@@ -150,9 +151,9 @@ def test_fused_moe_lookup_follows_the_current_device(monkeypatch):
     args += (QuantType.No, True, ActivationType.Silu, False, 0, 0)
     fused_moe.get_2stage_cfgs.cache_clear()
     try:
-        assert fused_moe.get_2stage_cfgs(*args).block_m == 32
+        assert getattr(fused_moe, lookup)(*args).block_m == 32
         current[0] = 1
-        assert fused_moe.get_2stage_cfgs(*args).block_m == 64
+        assert getattr(fused_moe, lookup)(*args).block_m == 64
     finally:
         fused_moe.get_2stage_cfgs.cache_clear()
 

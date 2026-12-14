@@ -19,6 +19,7 @@ Actions sets for every step.
 """
 
 import datetime
+import http.client
 import json
 import math
 import os
@@ -30,6 +31,13 @@ import urllib.request
 WORKFLOW = "aiter-review-bot.yml"
 POLL_SECONDS = 120
 PAGE = 100
+SOCKET_TIMEOUT = 30
+# A read that stalls must not kill the watchdog: a 30s socket timeout did exactly that live
+# (2026-12-04, PR#9178) -- TimeoutError straight through _get, the job failed, and the run
+# read as a failure while the review it was watching published a green card. Retry a stalled
+# or truncated read; a POST is never retried, because a retried comment can land twice.
+RETRY_ATTEMPTS = 3
+RETRY_BACKOFF = 5
 
 
 def _minutes_between(start, end):
@@ -59,11 +67,22 @@ class GitHub:
             data=json.dumps(body).encode() if body is not None else None,
             headers={"authorization": "token %s" % (token or self._token),
                      "accept": "application/vnd.github+json"})
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return r.status, json.load(r) if r.status != 204 else None
-        except urllib.error.HTTPError as e:
-            return e.code, None
+        attempts = RETRY_ATTEMPTS if method == "GET" else 1
+        for n in range(attempts):
+            try:
+                with urllib.request.urlopen(req, timeout=SOCKET_TIMEOUT) as r:
+                    return r.status, json.load(r) if r.status != 204 else None
+            except urllib.error.HTTPError as e:
+                return e.code, None
+            except (OSError, http.client.HTTPException) as e:
+                # HTTPError is an OSError too, so it is caught above; what lands here is a
+                # transport failure (URLError, a socket timeout, a reset connection) or a
+                # response that dies mid-body (IncompleteRead is an HTTPException, not an
+                # OSError, so it reaches a retry only by being named here).
+                if n + 1 >= attempts:
+                    raise RuntimeError("%s %s failed after %d attempt(s): %s"
+                                       % (method, path, attempts, e)) from e
+                time.sleep(RETRY_BACKOFF)
 
     def _get(self, path):
         status, data = self._request(path)
@@ -72,7 +91,12 @@ class GitHub:
         return data
 
     def _post(self, path, body, token):
-        status, _ = self._request(path, method="POST", body=body, token=token)
+        # A transport failure here must not crash the watchdog: the alarm is the exit code, and
+        # the caller already warns when a post does not land. 0 is "did not land".
+        try:
+            status, _ = self._request(path, method="POST", body=body, token=token)
+        except RuntimeError:
+            return 0
         return status
 
     def jobs(self, repo, run_id):
