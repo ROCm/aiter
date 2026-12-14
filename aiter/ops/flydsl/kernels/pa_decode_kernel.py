@@ -1006,25 +1006,25 @@ def gfx1250_tile_traits(
     if query_splits is None and nvfp4:
         query_splits = nvfp4_query_splits(query_length, query_group_size)
     if query_splits is None:
-        # Split the measured spilling BF16 specialization into one Q tile
-        # per CTA. Other shapes retain fused queries and their KV reuse.
-        query_splits = (
-            4
-            if compute_dtype == "bf16"
-            and head_dim == 1024
-            and query_group_size == 16
-            and query_length == 4
-            and block_size == 128
-            and trans_v
-            and sliding_window == 0
-            else 1
-        )
+        # Fused query tiles reuse each KV tile; only BF16 D1024 tiles of more
+        # than 32 rows split, and only on sparse grids: their output
+        # accumulators no longer spill (Gfx1250Traits.bf16_seeded_pv), so
+        # page128 tiles too keep their rows fused once the CUs are busy.
+        query_splits = 1
         if (
-            query_splits == 1
-            and compute_dtype == "bf16"
+            compute_dtype == "bf16"
             and head_dim == 1024
-            and block_size == 64
             and query_length * query_group_size > 32
+            and (
+                block_size == 64
+                or (
+                    block_size == 128
+                    and query_group_size == 16
+                    and query_length == 4
+                    and trans_v
+                    and sliding_window == 0
+                )
+            )
         ):
             # A CTA of three or four D1024 query tiles reads each KV tile once
             # but runs its tiles in turn. When its CTAs leave CUs idle, CTAs
