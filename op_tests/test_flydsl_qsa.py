@@ -1196,6 +1196,9 @@ def check_invalid_pages_match_oracle():
         4, 600, missing, "indexer decode filled the budget from a missing page"
     )
     _indexer_with_missing_pages(
+        128, 600, missing, "indexer prefill filled the budget from a missing page"
+    )
+    _indexer_with_missing_pages(
         4,
         20480,
         tuple(range(30, 1280)),
