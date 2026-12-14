@@ -3824,20 +3824,24 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         uau._get_unified_attention_config_cached.cache_clear()
 
 
-# Sequence lengths that are not a tile multiple, so the last tile of each overhangs
-# its last page. The zero-padded block table names block 0 there, and block 0 holds
-# NaN. The 2D kernel must not read it.
-@pytest.mark.parametrize("block_size", [16, 64])
+# Block 0 pads the block table and holds NaN. With the gfx1250 configs and without the
+# page-id bound, each case reads it: a shuffled cache through a tile of several pages,
+# plain fp8 at page 64 through the 3 tiles that loop variant 2 always runs.
 @pytest.mark.parametrize(
-    "q_dtype, kv_dtype", [(torch.bfloat16, torch.bfloat16), (e4m3_dtype, e4m3_dtype)]
+    "shuffled_kv_cache, block_size, q_dtype, kv_dtype",
+    [
+        (True, 16, torch.bfloat16, torch.bfloat16),
+        (True, 16, e4m3_dtype, e4m3_dtype),
+        (True, 64, e4m3_dtype, e4m3_dtype),
+        (False, 64, e4m3_dtype, e4m3_dtype),
+    ],
 )
-@pytest.mark.parametrize("shuffled_kv_cache", [True, False])
 @torch.inference_mode()
 def test_unified_attn_2d_padded_block_table_gfx1250(
+    shuffled_kv_cache: bool,
     block_size: int,
     q_dtype: torch.dtype,
     kv_dtype: torch.dtype,
-    shuffled_kv_cache: bool,
 ) -> None:
     if not IS_DEVICE_ARCH_GFX12:
         pytest.skip("gfx1250 Gluon 2D kernel")
@@ -3846,6 +3850,7 @@ def test_unified_attn_2d_padded_block_table_gfx1250(
         SimpleNamespace(
             q_dtype=q_dtype,
             kv_cache_dtype=kv_dtype,
+            v_cache_dtype=kv_dtype,
             softcap=None,
             use_qq_bias=False,
             use_alibi_slopes=False,
