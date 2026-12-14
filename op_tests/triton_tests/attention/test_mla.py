@@ -782,7 +782,9 @@ def _run_tuned_unshuffled_decode(
     num_pages = (max_seqlen_kv + block_size - 1) // block_size
     # Full-length sequences cover every segment; short ones cover tails.
     lengths = [max_seqlen_kv, max_seqlen_kv - 37][:batch_size]
-    lengths += torch.randint(1, 4 * block_size, (batch_size - len(lengths),)).tolist()
+    lengths += torch.randint(
+        1, 4 * block_size, (batch_size - len(lengths),), device="cuda"
+    ).tolist()
     seq_lens_kv = torch.tensor(lengths, dtype=torch.int32, device="cuda")
     cu_seqlens_q = torch.arange(batch_size + 1, dtype=torch.int32, device="cuda")
     # Logical pages may reuse physical pages; the oracle follows the same table.

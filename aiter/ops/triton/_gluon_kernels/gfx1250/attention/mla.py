@@ -1985,6 +1985,26 @@ def _mla_process_q(
 
 
 @gluon.jit
+def _mla_split_fp8_q(q_lora, q_rope, FP8_MAX: gl.constexpr):
+    # Q = scale * (hi + lo), with one scale for both parts of each row.
+    lora_layout: gl.constexpr = gl.SliceLayout(1, q_lora.type.layout)
+    rope_layout: gl.constexpr = gl.SliceLayout(1, q_rope.type.layout)
+    amax = gl.maximum(
+        gl.max(gl.abs(q_lora.to(gl.float32)), axis=1),
+        gl.convert_layout(gl.max(gl.abs(q_rope.to(gl.float32)), axis=1), lora_layout),
+    )
+    scale = gl.maximum(amax, 1e-12) / FP8_MAX
+    inv_scale = 1.0 / scale
+    ql = q_lora.to(gl.float32) * inv_scale[:, None]
+    qr = q_rope.to(gl.float32) * gl.convert_layout(inv_scale, rope_layout)[:, None]
+    lora_hi = ql.to(gl.float8e4nv)
+    rope_hi = qr.to(gl.float8e4nv)
+    lora_lo = (ql - lora_hi.to(gl.float32)).to(gl.float8e4nv)
+    rope_lo = (qr - rope_hi.to(gl.float32)).to(gl.float8e4nv)
+    return lora_hi, rope_hi, lora_lo, rope_lo, scale
+
+
+@gluon.jit
 def _mla_compute_split_fp8_pv(
     pgm: MLAProgram, p, kv_lora_trans, acc, ROWSPLIT: gl.constexpr
 ):
@@ -2231,16 +2251,11 @@ def _mla_decode_fwd_kernel(
     if Q_FROM_LDS:
         gl.static_assert(QUERY_DTYPE != "nvfp4" and KV_CACHE_DTYPE != "nvfp4")
         gl.static_assert(not USE_LDS_PIPELINE)
-    # SPLIT_FP8: the bf16 query and P are each split into hi + lo FP8 parts
-    # (Q: one scale per row; P: a constant 256), so QK and PV run as FP8 x FP8
-    # WMMA without converting K/V to bf16, at the numerics of the bf16 path.
-    # Two-stage loop only.
-    # ROWSPLIT (H8 decode, one query token per sequence): rows 8-15 of the
-    # 16-row tile are padding, so they carry the lo parts of Q and P. One WMMA
-    # then does both split parts; S and the output fold rows r and r + 8.
+    # ROWSPLIT uses padding rows 8-15 for the lo parts of Q and P.
     if ROWSPLIT:
         gl.static_assert(SPLIT_FP8 and EARLY_PRIME and num_stages == 2)
         gl.static_assert(BLOCK_M == 16 and num_query_heads == 8 * num_kv_heads)
+    # Split Q and P into hi/lo FP8 parts for the two-stage WMMA loop.
     if SPLIT_FP8:
         gl.static_assert(QUERY_DTYPE == "bf16" and KV_CACHE_DTYPE == "fp8")
         gl.static_assert(num_stages == 2)
@@ -2446,25 +2461,9 @@ def _mla_decode_fwd_kernel(
         Q_lora = seq_len
         Q_rope = seq_len
     elif SPLIT_FP8:
-        # Q = s * (hi + lo): one per-row scale for both FP8 parts.
-        amax = gl.maximum(
-            gl.max(gl.abs(Q_lora_load.to(gl.float32)), axis=1),
-            gl.convert_layout(
-                gl.max(gl.abs(Q_rope_load.to(gl.float32)), axis=1),
-                gl.SliceLayout(1, cfg.Q_LORA_LOAD_LAYOUT),
-            ),
+        ql_hi, qr_hi, ql_lo, qr_lo, q_s = _mla_split_fp8_q(
+            Q_lora_load, Q_rope_load, FP8_MAX
         )
-        q_s = gl.maximum(amax, 1e-12) / FP8_MAX
-        inv_l = (1.0 / q_s)[:, None]
-        inv_r = gl.convert_layout(1.0 / q_s, gl.SliceLayout(1, cfg.Q_ROPE_LOAD_LAYOUT))[
-            :, None
-        ]
-        ql = Q_lora_load.to(gl.float32) * inv_l
-        qr = Q_rope_load.to(gl.float32) * inv_r
-        ql_hi = ql.to(gl.float8e4nv)
-        qr_hi = qr.to(gl.float8e4nv)
-        ql_lo = (ql - ql_hi.to(gl.float32)).to(gl.float8e4nv)
-        qr_lo = (qr - qr_hi.to(gl.float32)).to(gl.float8e4nv)
         sh_l = gl.allocate_shared_memory(
             gl.float8e4nv, [BLOCK_M, KV_LORA_RANK_LOAD], cfg.Q_LORA_SHARED_LAYOUT, ql_hi
         )
@@ -2675,24 +2674,9 @@ def _mla_decode_fwd_kernel(
             num_query_heads,
         )
         if SPLIT_FP8:
-            # Q = s * (hi + lo) in the WMMA operand layout, one scale per row.
-            q_s = (
-                gl.maximum(
-                    gl.maximum(
-                        gl.max(gl.abs(Q_lora.to(gl.float32)), axis=1),
-                        gl.max(gl.abs(Q_rope.to(gl.float32)), axis=1),
-                    ),
-                    1e-12,
-                )
-                / FP8_MAX
+            Q_lora, Q_rope, Q_lora_lo, Q_rope_lo, q_s = _mla_split_fp8_q(
+                Q_lora, Q_rope, FP8_MAX
             )
-            q_inv = (1.0 / q_s)[:, None]
-            ql = Q_lora.to(gl.float32) * q_inv
-            qr = Q_rope.to(gl.float32) * q_inv
-            Q_lora = ql.to(gl.float8e4nv)
-            Q_rope = qr.to(gl.float8e4nv)
-            Q_lora_lo = (ql - Q_lora.to(gl.float32)).to(gl.float8e4nv)
-            Q_rope_lo = (qr - Q_rope.to(gl.float32)).to(gl.float8e4nv)
             if ROWSPLIT:
                 q_row = gl.arange(
                     0, BLOCK_M, layout=gl.SliceLayout(1, cfg.Q_DOT_LAYOUT)
