@@ -1851,6 +1851,26 @@ def pa_decode(
                 split_ctas //= 2
             if splits == 4 and live_ctas * splits > split_ctas:
                 splits = 2
+        # An FP8 window that spans at most two KV tiles leaves each task at
+        # most one partly masked tile, so its split pays on fuller grids too:
+        # up to four split CTAs per CU (1.08-1.39x; eight per CU ran
+        # 0.97-1.00x). There a 64-row tile that cannot split four ways splits
+        # two ways, and a split cluster grid must stay resident.
+        if (
+            not is_bf16_kv
+            and live_ctas is not None
+            and sliding_window > 0
+            and sliding_window + query_length - 1 <= 2 * KV_COMPUTE_BLOCK
+        ):
+            split_ctas = 4 * num_compute_units
+            if splits == 4 and live_ctas * 4 > split_ctas:
+                splits = 2
+            if (
+                cluster_merge
+                and -(-num_seqs // cluster_seqs) * num_kv_heads * splits
+                > num_compute_units * 15 // 16
+            ):
+                splits = 1
         if live_ctas is not None and live_ctas * splits <= split_ctas:
             query_splits = splits
     if query_splits > 1:

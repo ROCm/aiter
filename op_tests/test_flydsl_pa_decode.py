@@ -1294,6 +1294,24 @@ _FP8_CASES = _COMMON_CASES + [
             "quant": "fused",
         },
     ),
+    # A windowed MTP4 grid with more live CTAs than CUs still splits its 64
+    # rows over 4 CTAs on gfx1250: the window leaves each task at most one
+    # partly masked tile. Sinks send it through the reducer; empty and short
+    # rows included.
+    (
+        "mtp4-g16-page128-window-split",
+        {
+            "query_length": 4,
+            "group_size": 16,
+            "block_size": 128,
+            "window": 257,
+            "sink_dtype": torch.float32,
+            "lengths": (0, 1, 257, 300, 1027, 2048) * 4,
+            "max_partitions": 8,
+            "capture": True,
+            "splits": 4,
+        },
+    ),
     (
         "mtp4-g16-page128-varied",
         {
