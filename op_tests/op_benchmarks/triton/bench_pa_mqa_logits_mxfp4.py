@@ -161,8 +161,8 @@ def run_benchmark(args):
                     "preshuffle": int(args.preshuffle),
                     "clean": int(args.clean_logits),
                     "us": round(us, 1),
-                    "tflops": round(flop / us / 1e6, 1),
-                    "uniq_tbs": round((tokens * per_token + store) / us * 1e-6, 2),
+                    "tflops": round(flop / us / 1e6, 6),
+                    "uniq_tbs": round((tokens * per_token + store) / us * 1e-6, 6),
                 }
             )
             del d
