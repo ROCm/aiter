@@ -636,6 +636,7 @@ def test_cache_state_updates_external_records(T):
                 ssm_state_indices=ind,
                 num_accepted_tokens=acc,
                 cache_state_updates=True,
+                pad_slot_guard=True,
                 replay_records=records if ext else None,
                 replay_record_rows=rows if ext else None,
                 config={"BV": D, "num_warps": 4},

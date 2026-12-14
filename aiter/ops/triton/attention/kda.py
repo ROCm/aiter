@@ -366,6 +366,8 @@ def fused_recurrent_kda(
         assert is_paged, "pad_slot_guard requires ssm_state_indices"
     if replay_records is not None:
         assert cache_state_updates and _ARCH != "gfx950", "replay_records: gfx1250 replay only"
+        # tokens past the last slot have slot 0; only the guard keeps their records inside the row
+        assert pad_slot_guard, "replay_records requires pad_slot_guard"
         assert replay_records.dtype == torch.float32 and replay_records.stride(-1) == 1
         assert replay_record_rows is not None and replay_record_rows.shape[0] >= N
 
