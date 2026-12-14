@@ -3371,6 +3371,29 @@ def _retarget_asm_activation(kernel_name, activation):
     return kernel_name
 
 
+def _asm_row_xbf16(cfg, kernel_name):
+    """Whether the 1-stage asm kernel of a tuned row reads bf16 input."""
+    if "xbf16" in cfg:
+        return bool(int(cfg["xbf16"]))
+    return "blockscaleBf16" in str(kernel_name)
+
+
+def _asm_row_call_unsupported(cfg, is_ep, input_dtype):
+    """What a call passes that the tuned 1-stage asm row's kernel cannot take.
+
+    The row key holds neither expert_mask nor the input dtype.
+    """
+    flat = AsmMoeMode(int(cfg.get("flat", AsmMoeMode.SORTED)))
+    if is_ep and not flat.requires_host_sort:
+        # Only the host sort maps global expert ids to local ones.
+        return "expert_mask (a FLAT kernel reads global expert ids)"
+    if input_dtype not in (None, dtypes.bf16) and _asm_row_xbf16(
+        cfg, cfg.get("kernelName1", "")
+    ):
+        return f"{input_dtype} input (the kernel reads bf16)"
+    return None
+
+
 # fmt: off
 fused_moe_1stage_dict = {
     "gfx942":
@@ -5490,7 +5513,18 @@ def get_2stage_cfgs(
                     "Incompatible runtime SiLU limit tuning row; retune with "
                     "non-split CK SiLU instances or *_silu_limit_* asm 1-stage kernels"
                 )
-            cfg = limit_cfg
+            limit_row_unsupported = limit_asm_1stage and _asm_row_call_unsupported(
+                limit_cfg, is_ep, input_dtype
+            )
+            if limit_row_unsupported:
+                limit_asm_1stage = False
+                logger.warning(
+                    f"[fused_moe] discarding the {limit_tag} row "
+                    f"{limit_cfg.get('kernelName1')!r} for {keys}: it cannot take "
+                    f"{limit_row_unsupported}; using default config"
+                )
+            else:
+                cfg = limit_cfg
         else:
             logger.info(
                 f"[fused_moe] no row for {keys} with {limit_tag}; using default config"
@@ -6061,10 +6095,7 @@ def get_2stage_cfgs(
                 "Tuned kernels are optimized for preshuffled weights (preshuffle_on). "
                 "Running with preshuffle_off may produce incorrect results."
             )
-        if "xbf16" in cfg:
-            run_1stage_xbf16 = run_1stage and bool(int(cfg["xbf16"]))
-        else:
-            run_1stage_xbf16 = run_1stage and "blockscaleBf16" in str(kernelName1)
+        run_1stage_xbf16 = run_1stage and _asm_row_xbf16(cfg, kernelName1)
         if "flat" in cfg:
             cfg_flat = AsmMoeMode(int(cfg["flat"])) if run_1stage else AsmMoeMode.SORTED
         else:
