@@ -17,23 +17,47 @@ import sys
 from pathlib import PurePosixPath as P
 
 OUT = {
-    c.lower()
-    for c in "gfx cu_num kernelId kernelName kernelName1 kernelName2 solidx us us1 us2 "
-    "tflops bw err_ratio errRatio err1 err2 splitK libtype ksplit block_m run_1stage".split()
+    "gfx",
+    "cu_num",
+    "kernelid",
+    "kernelname",
+    "kernelname1",
+    "kernelname2",
+    "solidx",
+    "us",
+    "us1",
+    "us2",
+    "tflops",
+    "bw",
+    "err_ratio",
+    "errratio",
+    "err1",
+    "err2",
+    "splitk",
+    "libtype",
+    "ksplit",
+    "block_m",
+    "run_1stage",
 }
 ALIAS = {
     "quanttype.per_128x128": "quanttype.per_1x128",  # the MoE tuner rewrites these
     "torch.float8_e4m3fnuz": "torch.float8_e4m3fn",
 }
 SKIP = ("paged_mqa_logits", "chunk_gdn_h_opt")  # tuned rows re-encode the input key
-TUNED, UNTUNED = (re.compile(rf"(?i)(^|[_-]){w}(?=[_-]|$)") for w in ("tuned", "untuned"))
+TUNED, UNTUNED = (
+    re.compile(rf"(?i)(^|[_-]){w}(?=[_-]|$)") for w in ("tuned", "untuned")
+)
 SAMPLE = 10
 
 
 def git(repo, *args):
     return subprocess.run(
-        ["git", "-C", repo, *args], check=True, capture_output=True,
-        text=True, encoding="utf-8", errors="replace",
+        ["git", "-C", repo, *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     ).stdout
 
 
@@ -61,7 +85,8 @@ def main(repo, base, head):
     diff = git(repo, "diff", "--no-ext-diff", "--no-renames", "--name-only", base, head)
     changed = {f for f in diff.split("\n") if f.lower().endswith(".csv")}
     files = changed | {
-        f for f in git(repo, "ls-tree", "-r", "--name-only", head).split("\n")
+        f
+        for f in git(repo, "ls-tree", "-r", "--name-only", head).split("\n")
         if f.lower().endswith(".csv")
     }
 
@@ -71,7 +96,9 @@ def main(repo, base, head):
         except subprocess.CalledProcessError:
             return [], []  # absent at this revision
         reader = csv.DictReader(io.StringIO(text))
-        return [h.strip() for h in reader.fieldnames or []], [(reader.line_num, r) for r in reader]
+        return [h.strip() for h in reader.fieldnames or []], [
+            (reader.line_num, r) for r in reader
+        ]
 
     untuned = {}
     for f in files:
@@ -86,27 +113,35 @@ def main(repo, base, head):
             out.append(f"NOT_CHECKED {t}: tuned rows re-encode the input key")
             continue
         if len(cands) != 1:
-            which = f"several untuned CSVs match ({', '.join(sorted(cands))})" if cands else (
-                "no untuned CSV matches the name")
-            out.append(f"UNPAIRED {t}: {which}; not checked")
+            which = (
+                f"several untuned CSVs match ({', '.join(sorted(cands))})"
+                if cands
+                else "no untuned CSV matches the name"
+            )
+            new = not cands and not rows(base, t)[0] and rows(head, t)[1]
+            tag = "NEW_TUNED_WITHOUT_UNTUNED" if new else "UNPAIRED"
+            out.append(f"{tag} {t}: {which}; not checked")
             continue
         u = cands[0]
         (uh, ub), (uh2, uhd), (th, tb), (th2, thd) = (
-            rows(rev, p) for p, rev in ((u, base), (u, head), (t, base), (t, head)))
+            rows(rev, p) for p, rev in ((u, base), (u, head), (t, base), (t, head))
+        )
         cols = [
-            c for c in (uh2 or uh)
-            if c.lower() not in OUT and c in (th2 or th)
+            c
+            for c in (uh2 or uh)
+            if c.lower() not in OUT
+            and c in (th2 or th)
             and any((r.get(c) or "").strip() for _, r in ub + uhd)
         ]
         if not cols:
             out.append(f"NOT_CHECKED {t} <-> {u}: no shared input column")
             continue
 
-        def keyed(rs, path):
+        def keyed(rs, path, key_cols=cols):
             found = {}
             for line, r in rs:
-                k = tuple(canon(r.get(c) or "") for c in cols)
-                cells = json.dumps({c: r.get(c) for c in cols})
+                k = tuple(canon(r.get(c) or "") for c in key_cols)
+                cells = json.dumps({c: r.get(c) for c in key_cols})
                 found.setdefault(k, (line, f"{path}:{line}: {cells}"))
             return found
 
@@ -119,17 +154,26 @@ def main(repo, base, head):
             ("UNTUNED_REMOVED_TUNED_KEPT", UB, (UB.keys() - UH.keys()) & TH.keys()),
         ):
             if ks:
-                out.append(f"{tag} {t} <-> {u} [key: {', '.join(cols)}]: {len(ks)} workloads")
-                out += [f"  {src[k][1]}" for k in sorted(ks, key=lambda k: src[k][0])[:SAMPLE]]
+                out.append(
+                    f"{tag} {t} <-> {u} [key: {', '.join(cols)}]: {len(ks)} workloads"
+                )
+                out += [
+                    f"  {src[k][1]}"
+                    for k in sorted(ks, key=lambda k: src[k][0])[:SAMPLE]
+                ]
                 if len(ks) > SAMPLE:
                     out.append(f"  ... {len(ks) - SAMPLE} more")
-    print("\n".join(out) or "No tuned/untuned row mismatches in the CSVs this PR changes.")
+    print(
+        "\n".join(out) or "No tuned/untuned row mismatches in the CSVs this PR changes."
+    )
 
 
 if __name__ == "__main__":
     try:
         main(*sys.argv[1:4])
     except Exception as exc:  # noqa: BLE001 -- fetch.sh records the skip
-        print(f"SKIPPED: tuning coverage could not run ({type(exc).__name__}: {exc}); "
-              "review these CSVs manually")
+        print(
+            f"SKIPPED: tuning coverage could not run ({type(exc).__name__}: {exc}); "
+            "review these CSVs manually"
+        )
         sys.exit(1)

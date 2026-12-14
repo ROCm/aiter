@@ -50,7 +50,7 @@ Open each cited file:line and check it; look for a guard, call site, test or doc
 use the already-merged implementation in `merge-target/` to judge whether it is a **pre-existing repo convention** rather than a defect of this PR;
 check the time order of the PR base vs the relevant commits — "the author got it wrong" and "the PR is stale" are two different things;
 confirm the trigger condition is actually reachable.
-For tuning-coverage (A5) findings, `{{WORK}}/tuning_coverage.txt` is a best-effort hint, not proof: check the cited row in `pr.diff` and `head/`. Kill the finding if the row was not changed by this PR, or if its counterpart exists in another tuned file the runtime merges or in a shared untuned input; keep it if the PR changed one side of a pair and not the other.
+For tuning-coverage (A5) findings, `{{WORK}}/tuning_coverage.txt` is a best-effort hint, not proof: check the cited row or file in `pr.diff` and `head/`. Kill the finding if the row was not changed by this PR, if it is an untuned-only mismatch (`UNTUNED_NOT_IN_TUNED` or `TUNED_REMOVED_UNTUNED_KEPT`), if its counterpart exists in another tuned file the runtime merges or in a shared untuned input, or if a `NEW_TUNED_WITHOUT_UNTUNED` file belongs to a family that has no untuned CSVs (such as `mega_moe_*`); keep it if the PR leaves tuned rows without untuned input coverage.
 
 **FlyDSL facts that kill a finding.** Each of these produced wrong findings on aiter FlyDSL PRs; check the finding against them:
 - `flyc.compile(exe, *args)` with live args already launches once; a finding asking for an extra `cf(*args)` on that path is wrong (it would launch twice).

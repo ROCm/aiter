@@ -56,14 +56,19 @@ so what follows is the map, not the manual.**
 A `SKIPPED:` artifact means that axis was **not checked** — say so rather than reading
 silence as clean. A forensic that ran and found nothing says so in words.
 
-**Tuning workload coverage (A5):** when a PR adds tuned rows for some shapes it should
-add the same rows to the paired untuned CSV, and when it removes rows on one side it should
-remove them on the other. `tuning_coverage.txt` is a hint for that judgement: it pairs
-tuned/untuned CSVs by file name, compares only the rows this PR adds or removes, and lists
-the four mismatch kinds (`TUNED_NOT_IN_UNTUNED`, `UNTUNED_NOT_IN_TUNED`,
-`TUNED_REMOVED_UNTUNED_KEPT`, `UNTUNED_REMOVED_TUNED_KEPT`). It does not model renames,
-moves between tuned files, runtime-merged tuned files or shared inputs, so confirm each
-line in `pr.diff` before firing. `UNPAIRED`/`NOT_CHECKED` lines are for you to judge, not
+**Tuning workload coverage (A5):** when a PR adds tuned rows (or a new non-empty tuned CSV)
+it should add the same rows to the paired untuned CSV, and when it removes untuned rows it
+should remove the matching tuned rows. An untuned row without a tuned row is expected: the
+untuned CSV lists every shape that was tuned, including shapes where nothing beat the
+default, padded-M lookup points, and shapes whose hipBLASLt tuned rows were removed.
+`tuning_coverage.txt` is a hint for that judgement: it pairs tuned/untuned CSVs by file
+name, compares only the rows this PR adds or removes, and flags newly added non-empty
+tuned CSVs without a matching untuned CSV as `NEW_TUNED_WITHOUT_UNTUNED`. Fire A5 only on
+`TUNED_NOT_IN_UNTUNED`, `UNTUNED_REMOVED_TUNED_KEPT`, and `NEW_TUNED_WITHOUT_UNTUNED`;
+`UNTUNED_NOT_IN_TUNED` and `TUNED_REMOVED_UNTUNED_KEPT` are context, not findings. It does
+not model renames, moves between tuned files, runtime-merged tuned files, shared inputs,
+or families that have no untuned CSVs at all (such as `mega_moe_*`), so confirm each line
+in `pr.diff` before firing. `UNPAIRED`/`NOT_CHECKED` lines are for you to judge, not
 findings. Never flag legacy rows the PR did not touch.
 
 **Read `$WORK/rules_expanded.txt` — it is the full text of exactly the rules in
