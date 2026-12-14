@@ -174,16 +174,16 @@ def test_refuses_what_it_cannot_run():
     (w1, w2), (_, w1s, _, w2s) = weights()
 
     def supported(**change):
-        args = dict(
-            hidden_states=x,
-            w1=w1,
-            w2=w2,
-            w1_scale=w1s,
-            w2_scale=w2s,
-            topk_ids=ids,
-            topk_weight=tw,
-            swiglu_limit=LIMIT,
-        )
+        args = {
+            "hidden_states": x,
+            "w1": w1,
+            "w2": w2,
+            "w1_scale": w1s,
+            "w2_scale": w2s,
+            "topk_ids": ids,
+            "topk_weight": tw,
+            "swiglu_limit": LIMIT,
+        }
         return moe_batch1_gfx942_supported(**{**args, **change})
 
     assert supported()
