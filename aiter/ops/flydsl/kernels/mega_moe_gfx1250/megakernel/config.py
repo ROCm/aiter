@@ -87,25 +87,16 @@ SLOTS_TILE_M64_TOKENS = {
     None: 256,
 }
 #: The same switch by rows an expert at the receive cap (tokens per rank x
-#: world x topk / experts, the fused shared experts counted in both), for
-#: shapes whose experts are sparser (Kimi-K3: 448 experts, top-16 + 2 shared):
-#: the 32-row tile runs a second m-tile for any expert past 32 rows, whatever
-#: the world size. 0 = by SLOTS_TILE_M64_TOKENS alone. Kimi-K3 (tokens per
-#: rank, rows an expert): EP8 simulated on 4 GPUs (-e 224, MoE alone, us a
-#: layer), 32 -> 64 rows: 64 (20) 96.7 -> 99.2, 96 (30) 110.8 -> 102.5, 128
-#: (40) 137.2 -> 106.4 (two-stage 126.0), 192 (60) 156.9 -> 121.5. EP4
-#: (-e 448): 192 (30) 181 -> 170; 160 (25) and 128 (20) unchanged, so the
-#: 64-row tile pays from about 26 rows.
+#: world x topk / experts, the fused shared experts counted in both), by
+#: (hidden, inter). 0 = by SLOTS_TILE_M64_TOKENS alone. Kimi-K3 has none: the
+#: tile is chosen per instance, from its receive cap (256 tokens per rank at
+#: EP8), so these rows must come from the real expert count. Its earlier
+#: 26 / 12-row thresholds were measured for 448 experts (896 is the real count).
 SLOTS_TILE_M64_ROWS = {
-    (3584, 3072): 26,  # Kimi-K3
     None: 0,
 }
-#: The 16-row tile's switch by rows an expert, likewise: an expert's rows must
-#: leave it room (its second m-tile is mostly empty past 16). Kimi-K3, EP8
-#: simulated, tokens per rank (rows an expert), us a layer, 16 -> 32 rows: 32
-#: (10) 89.6 -> 90.7, 48 (15) 102.8 -> 92.8, 64 (20) 123.1 -> 96.7.
+#: The 16-row tile's switch by rows an expert, likewise (see SLOTS_TILE_M64_ROWS).
 SLOTS_TILE_M32_ROWS = {
-    (3584, 3072): 12,  # Kimi-K3
     None: 0,
 }
 #: The 64-row tile's GEMM2 by (hidden, inter). MiniMax-M3.1, EP4, 256 tokens
@@ -143,18 +134,18 @@ SLOTS_PREFETCH_MIN_TOK = {
     None: 32,
 }
 #: The most rows an expert (tokens per rank x world x topk / experts, shared
-#: experts counted) a step may bring to slots, by (hidden, inter); 0 =
-#: SLOTS_RECV alone. Past it compact serves the step. Slots' fixed per-expert
-#: tiles read each expert's weights again for every m-tile, and past about 60
-#: rows it falls behind compact's 128-row tile (COMPACT_LARGE_ONLY). Kimi-K3,
-#: us a layer, MoE alone, slots -> compact (tokens per rank, rows an expert):
-#: EP8 simulated (-e 224, max_tpr = tokens per rank) 192 (60) 122.2 -> 122.6
-#: uniform and 182.5 -> 136.5 zipf, 224 (69) 142.4 -> 126.0, 256 (79) 159.0 ->
-#: 128.1; EP4 (-e 448) 320 (51) 184.1 -> 190.4 (it stays on slots), 384 (61)
-#: 198.0 -> 194.1, 448 (71) 239.0 -> 196.7. The cap is 180 tokens per rank at
-#: EP8 and 354 at EP4.
+#: experts counted) a step may bring to slots, by (hidden, inter,
+#: experts per rank); 0 = SLOTS_RECV alone. Past it compact serves the step.
+#: Slots' fixed per-expert tiles read each expert's weights again for every
+#: m-tile, and past about 20 rows at EP8 (112 + 2 shared replicas per rank) it
+#: falls behind compact's small tile (COMPACT_SMALL_ROWS_MAX). Kimi-K3 at EP8
+#: (896 experts), 4-GPU sim -e 448, max_tpr = tokens per rank, MoE alone, us a
+#: layer, 192 tokens per rank 170.5 (tile 64 on slots) -> 168.7, 256 176.9 ->
+#: 171.1, 320 191.4 (large) -> 174.2. The cap is 133 tokens per rank (21 rows).
+#: EP4 (224 + 2 per rank) keeps SLOTS_RECV alone: its 512-token slots step runs
+#: the 64-row tile, and the small compact tile is 2% slower at 320-512.
 SLOTS_ROWS_MAX = {
-    (3584, 3072): 56,  # Kimi-K3
+    (3584, 3072, 114): 21,  # Kimi-K3, EP8
     None: 0,
 }
 SLOTS_CTAS_PER_CU = 2
@@ -266,9 +257,18 @@ def _compact_tiles(config):
     bounded row: the next row serves their steps."""
     from ..s1f_ctl import iod_placement_reason
 
+    shape = (config.hidden_dim, config.geometry.inter_dim)
     rows = COMPACT_TILES
-    if (config.hidden_dim, config.geometry.inter_dim) in COMPACT_LARGE_ONLY:
+    if shape in COMPACT_LARGE_ONLY:
         rows = tuple(r for r in rows if r[0] is None)
+    small = COMPACT_SMALL_ROWS_MAX.get(
+        (*shape, config.experts_per_rank), COMPACT_SMALL_ROWS_MAX[None]
+    )
+    if small:
+        upto = small * config.geometry.experts // (config.world_size * config.topk)
+        rows = tuple(
+            r if r[0] is None else (min(int(r[0]), max(1, upto)), *r[1:]) for r in rows
+        )
     if iod_placement_reason() is None:
         return rows
     return tuple(r for r in rows if r[0] is None or _reads_placed(r[1]))
@@ -338,7 +338,8 @@ def slots_tokens(config) -> int:
         )
     per_rank = max(1, recv // config.world_size)
     rows = SLOTS_ROWS_MAX.get(
-        (config.hidden_dim, config.geometry.inter_dim), SLOTS_ROWS_MAX[None]
+        (config.hidden_dim, config.geometry.inter_dim, config.experts_per_rank),
+        SLOTS_ROWS_MAX[None],
     )
     if rows:
         per_rank = min(
@@ -408,12 +409,16 @@ assert len(COMPACT_TILES) <= COMPACT_MAX_KERNELS
 #: routed shared replica 163.0 -> 155.9 / 175.6 -> 160.7 and 180.5 -> 168.6 /
 #: 192.6 -> 171.6; FP8 shared (a 64 x 128 shared tile beside the small one)
 #: 166.7 -> 162.4 / 180.6 -> 168.4.
-#: Kimi-K3 (about tokens/3.2 rows an expert at EP8, tokens/6.3 at EP4) joins
-#: them for the steps SLOTS_ROWS_MAX leaves to compact: EP8 simulated, max_tpr
-#: = tokens per rank, us a layer, small tile -> large: 288 tokens per rank
-#: 160.0 -> 131.8, 320 160.5 -> 136.2, 384 168.9 -> 142.8, 480 203.9 -> 186.5,
-#: 512 207.1 -> 194.3.
-COMPACT_LARGE_ONLY = frozenset({(6144, 3072), (3584, 3072)})  # M3.1, Kimi-K3
+COMPACT_LARGE_ONLY = frozenset({(6144, 3072)})  # MiniMax-M3.1
+#: The most rows an expert the small compact tile serves, by (hidden, inter,
+#: experts per rank); the steps past it run the large tile. Kimi-K3 at EP8
+#: (see SLOTS_ROWS_MAX), 64 rows = 405 tokens per rank: 320 tokens 191.4 (large)
+#: -> 174.2 (small), 384 194.3 -> 186.9; 448 small 222.0 against large 199.4,
+#: so 405 is the cut. EP4 (224 + 2 per rank) keeps the tile from its bound.
+COMPACT_SMALL_ROWS_MAX = {
+    (3584, 3072, 114): 64,  # Kimi-K3, EP8
+    None: 0,
+}
 
 
 def compact_variants(config) -> list:
