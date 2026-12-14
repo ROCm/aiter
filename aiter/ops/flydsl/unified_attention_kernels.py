@@ -67,10 +67,12 @@ _PACKED_HEAD_DIMS = (128, 256)
 _KV_VEC_SIZE = 16
 
 
-# The block table is staged through a fixed LDS window of PAGED_BT_LDS_SIZE=2048
-# entries. Past that the stager writes only `local_tile < segment_tiles` slots
-# and silently drops the remaining page ids -- wrong output, not a fault -- so
-# the KV length must be capped here: 2048 pages * 64 tokens = 131072 tokens.
+# The default (unpacked) body stages the block table through a fixed LDS window of
+# PAGED_BT_LDS_SIZE=2048 entries. Past that the stager writes only
+# `local_tile < segment_tiles` slots and silently drops the remaining page ids --
+# wrong output, not a fault -- so its KV length is capped here: 2048 pages * 64
+# tokens = 131072 tokens. The packed BN64 body (_PACKED_BN64_GROUPS) reads page
+# ids straight from the table with s_buffer_load and has no such cap.
 _MAX_KV_TILES = 2048
 
 _FP8_DTYPE = torch.float8_e4m3fn
@@ -712,14 +714,13 @@ def _dispatch_mode_ok(window_size, block_table, skip_reduce) -> bool:
     return window_size == (-1, -1) and block_table is not None and not skip_reduce
 
 
-def _page_geometry_ok(block_size, max_seqlen_k, shuffled_kv_cache) -> bool:
+def _page_geometry_ok(block_size, max_seqlen_k, shuffled_kv_cache, packed) -> bool:
     """Structural page shape, not tunable: 64-token pages, or _SUBPAGE_SIZES on a
-    linear cache (_shapes_ok requires the packed body), and KV within the staged
-    block-table window."""
+    linear cache (_shapes_ok requires the packed body); the unpacked body also
+    needs KV within the staged block-table window."""
     pages = (_PAGE_SIZE,) if shuffled_kv_cache else (_PAGE_SIZE, *_SUBPAGE_SIZES)
-    return (
-        block_size in pages
-        and (max_seqlen_k + _PAGE_SIZE - 1) // _PAGE_SIZE <= _MAX_KV_TILES
+    return block_size in pages and (
+        packed or (max_seqlen_k + _PAGE_SIZE - 1) // _PAGE_SIZE <= _MAX_KV_TILES
     )
 
 
@@ -847,7 +848,13 @@ def _supported(
 
     return (
         _dispatch_mode_ok(window_size, block_table, skip_reduce)
-        and _page_geometry_ok(block_size, max_seqlen_k, shuffled_kv_cache)
+        and _page_geometry_ok(
+            block_size,
+            max_seqlen_k,
+            shuffled_kv_cache,
+            num_query_heads % num_kv_heads == 0
+            and num_query_heads // num_kv_heads in _PACKED_BN64_GROUPS,
+        )
         and _dtypes_ok(q, k, v, out, cu_seqlens_q, seqused_k, block_table)
         and _descales_ok(q_descale, k_descale, v_descale)
         and _geometry_ok(head_size, num_query_heads, num_kv_heads, shuffled_kv_cache)
