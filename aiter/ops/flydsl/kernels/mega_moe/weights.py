@@ -70,63 +70,98 @@ def check_forward_inputs(x_bf16, wts, topk_ids, *, max_rows, model_dim, topk, de
     return rows
 
 
+# The shared expert MegaMoEV2.forward(shared_in=) computes in the fused kernels (shared_in_limit_violation), on a
+# layout within the routed kernels' limits (mega_moe_config.fused_limit_violation): one expert of the routed
+# experts' inter_dim, no bias, the clamped SiLU-mul (act "silu", swiglu_limit > 0), E4M3 weights in the (16, 16)
+# preshuffle with 32x32-block E8M0 scales, and the group-32 MXFP8 pair of the call's rows.
+_SHARED_WEIGHT_NAMES = ("gate_up", "gate_up_scale", "down", "down_scale")
+
+
+def _bytes_violation(tensors, device):
+    """The first of ``tensors`` ((name, tensor, bytes, what)) the kernels cannot read as ``what`` (one-byte
+    elements, contiguous, 16-byte aligned, on ``device`` when given), as a message naming it; None if none.
+    """
+    for name, t, n, what in tensors:
+        if not isinstance(t, torch.Tensor):
+            return f"{name} is not a tensor"
+        if device is not None and t.device != device:
+            return f"{name} is on {t.device}, not {device}"
+        if t.element_size() != 1 or t.numel() != n:
+            return f"{name} holds {t.numel()} x {t.element_size()} B; the kernels read {what} ({n} B)"
+        if not t.is_contiguous() or t.data_ptr() % 16:
+            return f"{name} must be contiguous and 16-byte aligned"
+    return None
+
+
+def shared_in_limit_violation(
+    *, model_dim, inter_dim, act, swiglu_limit, weights=None, device=None
+) -> str | None:
+    """The in-kernel shared expert's limit (MegaMoEV2.forward(shared_in=)) a layout breaks, and with ``weights``
+    (gate_up, gate_up_scale, down, down_scale) one its weights break, as a message naming it; None when the fused
+    kernels compute it. Metadata only."""
+    if act != "silu" or swiglu_limit <= 0:
+        return (
+            f"act={act!r} swiglu_limit={swiglu_limit}: the shared expert's tiles run the clamped SiLU-mul only "
+            "(act 'silu', swiglu_limit > 0)"
+        )
+    if weights is None:
+        return None
+    sizes = (
+        (
+            2 * inter_dim * model_dim,
+            f"E4M3 [2 x {inter_dim}, {model_dim}] (the routed inter_dim)",
+        ),
+        (
+            (2 * inter_dim // 32) * (model_dim // 32),
+            f"32x32-block E8M0 scales [{2 * inter_dim // 32}, {model_dim // 32}]",
+        ),
+        (model_dim * inter_dim, f"E4M3 [{model_dim}, {inter_dim}]"),
+        (
+            (model_dim // 32) * (inter_dim // 32),
+            f"32x32-block E8M0 scales [{model_dim // 32}, {inter_dim // 32}]",
+        ),
+    )
+    return _bytes_violation(
+        [
+            (name, t, *size)
+            for name, t, size in zip(_SHARED_WEIGHT_NAMES, weights, sizes)
+        ],
+        device,
+    )
+
+
 class SharedExpertInput:
-    """The model's shared expert for one MegaMoEV2 call (``forward(shared_in=)``), and the way back to its
-    dense launches.
+    """The model's shared expert for one MegaMoEV2 call (``forward(shared_in=)``).
 
     ``x_fp8`` / ``x_scale``: the group-32 MXFP8 pair of the call's rows (E4M3 ``[rows, model_dim]``, row-major
     E8M0 ``[rows, model_dim / 32]``); ``gate_up`` / ``gate_up_scale``: the ``[gate | up]`` E4M3 weight
     ``[2 inter, model_dim]`` in the (16, 16) preshuffle and its 32x32-block E8M0 scales ``[2 inter / 32,
-    model_dim / 32]``; ``down`` / ``down_scale``: the same for ``[model_dim, inter]``. ``dense()`` returns the
-    shared expert's BF16 rows the usual way; a call that does not compute it in a MegaMoE kernel runs it
-    (``used_dense`` then tells the caller).
+    model_dim / 32]``; ``down`` / ``down_scale``: the same for ``[model_dim, inter]``.
     """
 
-    def __init__(self, x_fp8, x_scale, gate_up, gate_up_scale, down, down_scale, dense):
+    def __init__(self, x_fp8, x_scale, gate_up, gate_up_scale, down, down_scale):
         self.x_fp8, self.x_scale = x_fp8, x_scale
         self.gate_up, self.gate_up_scale = gate_up, gate_up_scale
         self.down, self.down_scale = down, down_scale
-        self._dense = dense
-        self.used_dense = False
 
-    def dense(self):
-        self.used_dense = True
-        return self._dense()
-
-    @staticmethod
-    def _readable(sizes, device) -> bool:
-        return all(
-            isinstance(t, torch.Tensor)
-            and (device is None or t.device == device)
-            and t.numel() == n
-            and t.element_size() == 1
-            and t.is_contiguous()
-            and t.data_ptr() % 16 == 0
-            for t, n in sizes
-        )
-
-    def weights_fit(self, model_dim: int, inter_dim: int, device=None) -> bool:
-        """Sizes, layout, alignment and (given ``device``) device of the weights a kernel reads (metadata only)."""
-        return self._readable(
+    def violation(self, rows, *, model_dim, inter_dim, act, swiglu_limit, device=None):
+        """shared_in_limit_violation of this shared expert, else the one the pair of a ``rows``-row call breaks."""
+        return shared_in_limit_violation(
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            act=act,
+            swiglu_limit=swiglu_limit,
+            weights=(self.gate_up, self.gate_up_scale, self.down, self.down_scale),
+            device=device,
+        ) or _bytes_violation(
             (
-                (self.gate_up, 2 * inter_dim * model_dim),
-                (self.gate_up_scale, (2 * inter_dim // 32) * (model_dim // 32)),
-                (self.down, model_dim * inter_dim),
-                (self.down_scale, (model_dim // 32) * (inter_dim // 32)),
+                ("x_fp8", self.x_fp8, rows * model_dim, f"E4M3 [{rows}, {model_dim}]"),
+                (
+                    "x_scale",
+                    self.x_scale,
+                    rows * (model_dim // 32),
+                    f"E8M0 [{rows}, {model_dim // 32}]",
+                ),
             ),
             device,
-        )
-
-    def fits(self, rows: int, model_dim: int, inter_dim: int, device=None) -> bool:
-        """``weights_fit`` and the same for the pair of a ``rows``-row call (metadata only)."""
-        return (
-            rows > 0
-            and self.weights_fit(model_dim, inter_dim, device)
-            and self._readable(
-                (
-                    (self.x_fp8, rows * model_dim),
-                    (self.x_scale, rows * (model_dim // 32)),
-                ),
-                device,
-            )
         )

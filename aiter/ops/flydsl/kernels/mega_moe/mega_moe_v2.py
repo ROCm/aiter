@@ -19,10 +19,8 @@ from ..tensor_shim import torch_stream
 from .dispatch import gemm1_output_nbytes
 from .mega_moe_config import (
     ROUTE_LARGE_M,
-    ROUTE_SMALL_M,
     instance_bundle_plan,
 )
-from .shared_expert import shared_in_enabled
 from .weights import check_bindable, contiguous_weights, weight_spec
 
 __all__ = ["MegaMoEV2"]
@@ -123,8 +121,8 @@ class MegaMoEV2:
         self._construction_weights = contiguous_weights((w1, w1_scale, w2, w2_scale))
         w1, w1_scale, w2, w2_scale = self._construction_weights
         self._weight_spec = weight_spec(self._construction_weights)
-        self._s1_w1 = w1.view(torch.uint8)
-        self._s1_w1_scale = w1_scale.view(torch.uint8)
+        self.w1 = w1.view(torch.uint8)
+        self.w1_scale = w1_scale.view(torch.uint8)
         self.w2 = w2
         self.w2_scale = w2_scale
         bf16_wire = combine_wire == "bf16"
@@ -247,24 +245,24 @@ class MegaMoEV2:
     # these directly between calls (ATOM does, per layer); bind_weights() checks
     # the binding first.
     @property
-    def _s1_w1(self):
+    def w1(self):
         return self._bound_w1
 
-    @_s1_w1.setter
-    def _s1_w1(self, value):
+    @w1.setter
+    def w1(self, value):
         self._bound_w1 = value
         for runtime in self._fused_runtimes():
-            runtime._s1_w1 = value
+            runtime.w1 = value
 
     @property
-    def _s1_w1_scale(self):
+    def w1_scale(self):
         return self._bound_w1_scale
 
-    @_s1_w1_scale.setter
-    def _s1_w1_scale(self, value):
+    @w1_scale.setter
+    def w1_scale(self, value):
         self._bound_w1_scale = value
         for runtime in self._fused_runtimes():
-            runtime._s1_w1_scale = value
+            runtime.w1_scale = value
 
     @property
     def w2(self):
@@ -325,8 +323,8 @@ class MegaMoEV2:
         for runtime in self._small_m_runtimes:
             runtime.w2_dispatch_table(w2, w2_scale)
         # The setters rebind every route.
-        self._s1_w1 = w1.view(torch.uint8)
-        self._s1_w1_scale = w1_scale.view(torch.uint8)
+        self.w1 = w1.view(torch.uint8)
+        self.w1_scale = w1_scale.view(torch.uint8)
         self.w2 = w2
         self.w2_scale = w2_scale
 
@@ -443,62 +441,27 @@ class MegaMoEV2:
         the route's capacity (the instance MTPR, or the small-input capacity the
         route took), of which rows past this rank's own are undefined.
 
-        ``shared_in`` (a weights.SharedExpertInput, an MXFP8 shared
-        expert): the output is ``routed + shared``, bit for bit
-        ``routed + shared_in.dense()`` on BF16 tensors. On the V4.1-Flash
-        main-model layouts the small-input kernel computes the shared expert
-        itself, and the large-input route without ``post_gemm2_rmsnorm`` runs
-        its dense launches into the call's output (a new tensor of this rank's
-        rows), to which its combine adds the routed sum; any other call runs
-        ``shared_in.dense()`` and adds it to the combine buffer
-        (``shared_in.used_dense``). AITER_MEGA_SHARED_IN=0 takes the dense path
-        everywhere.
-
-        ``post_gemm2_rms_weight`` / ``post_gemm2_rms_eps``: this layer's post-GEMM2 RMSNorm weight
-        (bf16 ``[model_dim]``, required with ``post_gemm2_rmsnorm``) and epsilon.
+        ``shared_in`` (a weights.SharedExpertInput, an MXFP8 shared expert): the
+        output is ``routed + shared``, the shared expert computed in the route's
+        kernel (the large-input route's tune may run its dense launches ahead of
+        the kernel instead; there the output is a new tensor) and added to the
+        routed sum by the combine. Bit for bit ``routed + dense shared expert``
+        on BF16 tensors where the dense tuned gate_up kernel's K split is one the
+        tiles reproduce (shared_expert.dense_gate_up_ksplit), else within its
+        rounding. A shared expert past the kernels' limits raises ValueError
+        (weights.shared_in_limit_violation).
         """
         out = self._moev2(x_bf16, wts, topk_ids, stream, slice_output, max_tokens, shared_in)
         if out is not None:
             return out
         route = self._route(int(x_bf16.shape[0]), max_tokens)
-        if shared_in is not None:
-            return self._forward_shared(
-                route, x_bf16, wts, topk_ids, shared_in, stream=stream, slice_output=slice_output,
-                max_tokens=max_tokens,
-            )
         return self._forward_route(
-            route, x_bf16, wts, topk_ids, stream=stream, slice_output=slice_output, max_tokens=max_tokens
+            route, x_bf16, wts, topk_ids, stream=stream, slice_output=slice_output, max_tokens=max_tokens,
+            shared_in=shared_in,
         )
 
-    def _forward_shared(self, route, x_bf16, wts, topk_ids, shared_in, *, stream, slice_output, max_tokens):
-        """forward(shared_in=): the routed call with the shared expert in a kernel where one takes it, else
-        ``shared_in.dense()`` added to the routed rows. Every launch runs on the caller's stream."""
-        rows = int(x_bf16.shape[0])
-        kind, capacity = route
-        launch_stream = torch_stream(stream)
-        # AITER_MEGA_SHARED_IN=0: dense everywhere. Read here only: it selects kernels, never changes one.
-        fused = shared_in_enabled()
-        with torch.cuda.stream(launch_stream):
-            if fused and kind == ROUTE_SMALL_M:
-                runtime = self._small_m_runtime(capacity)
-                if runtime.shared_in_ready(rows, shared_in):
-                    return runtime.forward(x_bf16, wts, topk_ids, slice_output=slice_output, shared_in=shared_in)
-            elif fused and kind == ROUTE_LARGE_M and slice_output and self._large_m.shared_in_ready(rows, shared_in):
-                return self._large_m.forward(
-                    x_bf16, wts, topk_ids, slice_output=True, max_tokens=max_tokens, shared_in=shared_in
-                )
-            # A rank without rows has no shared rows to add (and a dense launch of none may fail).
-            shared = shared_in.dense() if rows else None
-            out = self._forward_route(
-                route, x_bf16, wts, topk_ids, stream=None, slice_output=slice_output, max_tokens=max_tokens
-            )
-            # In place into the routed rows: the same rounding as ``out + shared``, and the combine buffer's
-            # view as without shared_in.
-            if shared is not None:
-                out[:rows].add_(shared)
-            return out
-
-    def _forward_route(self, route, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, max_tokens):
+    def _forward_route(self, route, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, max_tokens,
+        shared_in=None):
         """forward() on a given (route, capacity); tests pin a route through this,
         identically on every rank. ``max_tokens`` selects the large-input route's
         launch config. Every launch runs on the caller's stream."""
@@ -506,9 +469,11 @@ class MegaMoEV2:
         with torch.cuda.stream(torch_stream(stream)):
             if kind == ROUTE_LARGE_M:
                 return self._large_m.forward(
-                    x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens
+                    x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens, shared_in=shared_in
                 )
-            return self._small_m_runtime(capacity).forward(x_bf16, wts, topk_ids, slice_output=slice_output)
+            return self._small_m_runtime(capacity).forward(
+                x_bf16, wts, topk_ids, slice_output=slice_output, shared_in=shared_in
+            )
 
     def _moev2(self, x, wts, topk_ids, stream, slice_output, max_tokens, shared_in):
         """The output of the moev2 path that claims this call, or None to run here."""

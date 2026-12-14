@@ -73,8 +73,8 @@ def _out(log, rows):
 
 
 class _Small:
-    def __init__(self, log, mtpr, ready):
-        self.log, self.mtpr, self.ready = log, mtpr, ready
+    def __init__(self, log, mtpr):
+        self.log, self.mtpr = log, mtpr
 
     def forward(
         self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, shared_in=None
@@ -85,17 +85,13 @@ class _Small:
         )  # fmt: skip
         return _out(self.log, x_bf16.shape[0])
 
-    def shared_in_ready(self, tokens, shared):
-        self.log.append(("small_m.shared_in_ready", self.mtpr, tokens))
-        return self.ready
-
     def w2_dispatch_table(self, w2, w2_scale):
         self.log.append(("small_m.w2_dispatch_table", self.mtpr))
 
 
 class _Large:
-    def __init__(self, log, mtpr, ready):
-        self.log, self.mtpr, self.ready = log, mtpr, ready
+    def __init__(self, log, mtpr):
+        self.log, self.mtpr = log, mtpr
 
     def forward(
         self,
@@ -114,22 +110,12 @@ class _Large:
         )  # fmt: skip
         return _out(self.log, x_bf16.shape[0])
 
-    def shared_in_ready(self, tokens, shared):
-        self.log.append(("large_m.shared_in_ready", tokens))
-        return self.ready
-
 
 class _Shared:
-    """A `SharedExpertInput`: its dense launch recorded."""
+    """A `SharedExpertInput` (the runtimes take it as it is)."""
 
-    def __init__(self, log, rows):
-        self.log, self.rows = log, rows
-        self.used_dense = False
-
-    def dense(self):
-        self.log.append(("dense",))
-        self.used_dense = True
-        return torch.full((self.rows, MODEL), 0.5)
+    def __init__(self, rows):
+        self.rows = rows
 
 
 def _plan(mtpr, small=None, quant="a8w4", world=8):
@@ -151,18 +137,14 @@ def _plan(mtpr, small=None, quant="a8w4", world=8):
 class _Fake(legacy.MegaMoEV2):
     """An instance without the constructor: the routes record their calls."""
 
-    def __init__(
-        self, plan, quant="a8w4", ready=0, rank=0, ctor=None, model=MODEL, topk=TOPK
-    ):
+    def __init__(self, plan, quant="a8w4", rank=0, ctor=None, model=MODEL, topk=TOPK):
         self.log = []
         self._bundle_plan = plan
         self.mtpr, self.rank, self.dev = plan.mtpr, rank, torch.device("cpu")
         self.model_dim, self.inter_dim, self.topk = model, INTER, topk
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
-        self._small_m_runtimes = [
-            _Small(self.log, m, ready) for m in plan.small_m_mtprs
-        ]
-        self._large_m = _Large(self.log, plan.mtpr, ready) if plan.large_m else None
+        self._small_m_runtimes = [_Small(self.log, m) for m in plan.small_m_mtprs]
+        self._large_m = _Large(self.log, plan.mtpr) if plan.large_m else None
         self.ctor = ctor or {}
         self.combine_wire = self.ctor.get("combine_wire", "auto")
         if ctor:
@@ -204,7 +186,6 @@ def streams(monkeypatch):
     monkeypatch.setattr(torch.cuda, "stream", stream)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(path, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.delenv("AITER_MEGA_SHARED_IN", raising=False)
     return state
 
 
@@ -271,17 +252,16 @@ CASES = {
     "both, zero rows": ("both", {}, 0, {"max_tokens": 4}, False),
     "max_tokens below the rows": ("both", {}, 7, {"max_tokens": 6}, False),
     "max_tokens above the capacity": ("both", {}, 7, {"max_tokens": 2048}, False),
-    "shared, small, fused": ("both", {"ready": 1}, 7, {"max_tokens": 100}, True),
-    "shared, small, not ready": ("both", {}, 7, {"max_tokens": 100}, True),
-    "shared, large, fused": ("both", {"ready": True}, 7, {"max_tokens": 600}, True),
+    "shared, small": ("both", {}, 7, {"max_tokens": 100}, True),
+    "shared, large": ("both", {}, 7, {"max_tokens": 600}, True),
     "shared, large, full output": (
         "both",
-        {"ready": True},
+        {},
         7,
         {"max_tokens": 600, "slice_output": False},
         True,
     ),
-    "shared, large, not ready, caller stream": (
+    "shared, large, caller stream": (
         "both",
         {},
         7,
@@ -290,34 +270,18 @@ CASES = {
     ),
     "shared, small instance": ("small", {}, 5, {"max_tokens": 5}, True),
     "shared, zero rows": ("both", {}, 0, {"max_tokens": 4}, True),
-    "shared, AITER_MEGA_SHARED_IN=0": (
-        "both",
-        {"ready": 1},
-        7,
-        {"max_tokens": 100, "env": "0"},
-        True,
-    ),
-    "norm weight without the norm": (
-        "routed",
-        {},
-        7,
-        {"max_tokens": 600, "post_gemm2_rms_weight": torch.ones(MODEL).bfloat16()},
-        False,
-    ),
 }
 
 
 @pytest.mark.parametrize("name", list(CASES))
-def test_forward_matches_legacy(streams, monkeypatch, name):
+def test_forward_matches_legacy(streams, name):
     instance, ctor, tokens, kwargs, shared = CASES[name]
     kwargs = dict(kwargs)
-    if "env" in kwargs:
-        monkeypatch.setenv("AITER_MEGA_SHARED_IN", kwargs.pop("env"))
     x, wts, ids = _inputs(tokens)
 
     def call(mega):
         if shared:
-            kwargs["shared_in"] = _Shared(mega.log, tokens)
+            kwargs["shared_in"] = _Shared(tokens)
         return mega.forward(x, wts, ids, **kwargs)
 
     (ref, ref_log), (out, v2_log) = _both(
@@ -716,7 +680,6 @@ def _fake_module(built, small=None):
 
     return types.SimpleNamespace(
         MegaMoEV2=ctor,
-        shared_in_enabled=legacy.shared_in_enabled,
         fx=fx,
     )
 
@@ -800,7 +763,7 @@ def test_engine_runs_the_buckets_route(streams, device, monkeypatch, tokens, kin
     out = engine.forward(
         x, ids, wts, weights=layer_b, step=eng.StepInfo(max_tokens_across_ranks=agreed)
     )
-    assert mega._s1_w1.data_ptr() == layer_b.w1.data_ptr() and mega.w2 is layer_b.w2
+    assert mega.w1.data_ptr() == layer_b.w1.data_ptr() and mega.w2 is layer_b.w2
     launches = [s for s in mega.log if s[0] in ("small_m", "large_m")]
     assert len(launches) == 1 and launches[0][0] == kind
     expected = template.max_tokens(eng.bucket_of(agreed))
@@ -861,7 +824,7 @@ def test_small_engine_binds_and_runs(streams, device, monkeypatch, shared):
             x, ids, wts, weights=layer_b, step=eng.StepInfo(max_tokens_across_ranks=9)
         )
         assert out.shape == (5, MODEL)
-        assert mega._s1_w1.data_ptr() == layer_b.w1.data_ptr()
+        assert mega.w1.data_ptr() == layer_b.w1.data_ptr()
         launches = [s for s in mega.log if s[0] in ("small_m", "large_m")]
         assert [s[:2] for s in launches] == [("small_m", 256)]
         # The launch's top-k ids: the routed ones and, with fuse_shared_expert, the shared slot.

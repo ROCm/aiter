@@ -156,8 +156,7 @@ DEFAULT_SMALL_M_MTPRS = (256, 512)
 SMALL_M_ROUTE_MAX_TOKENS: dict = {(V41_FLASH_EP8_LAYOUT, 1024): 408}
 # Small-input capacities past SMALL_M_MAX_MTPR, per (world_size, experts_per_rank, model_dim, inter_dim). The EP8 /
 # EP4 / EP2 DSpark draft MoE (16 / 32 / 64 experts a rank, topk 3): its 1024-token small-input runtime takes the
-# 513..1024-row calls (a DEP8 decode step of ~86..170 rows x 6 MTP tokens). The SH_SYNC area of the shared_in
-# kernels is sized for SMALL_M_MAX_MTPR; the draft layouts have no shared_in.
+# 513..1024-row calls (a DEP8 decode step of ~86..170 rows x 6 MTP tokens).
 SMALL_M_LAYOUT_MAX_MTPR = {layout: 1024 for layout in V41_FLASH_DRAFT_LAYOUTS}
 
 
@@ -567,7 +566,7 @@ class Gemm1Knobs:
     # (skewed routing) picks the cached-weight bodies (False: also from mega_moe_small_m._CACHED_W_MIN_ROWS routed
     # rows, where the experts span enough m-tiles to reuse their weights).
     stream_w: bool = False
-    # Large-input kernel, shared_in (V4.1-Flash layouts, 8 waves): the kernel computes the shared expert itself, in
+    # Large-input kernel, shared_in (8 waves): the kernel computes the shared expert itself, in
     # workgroup-sized shared_expert tiles, instead of the dense launches ahead of it. () keeps the dense launches;
     # else (m-tile rows, GEMM1 unit activation columns, GEMM2 unit hidden columns, front consumers, units each
     # claims, front_gate, front producers, units each claims, plan consumers, units each claims, mid, units each
@@ -2420,7 +2419,8 @@ def _default_fused_config(
     too): one payload row a token and destination (dedup_rows) at every capacity, so the payload is npes x mtpr rows
     and fits the symmetric heap at 32768; no knob bound to a top-k or expert count (ret_merge, early_counts), and no
     skip_pad (its class bytes hold the m-blocks of few routes a rank). More than two 64-expert waves take 96 producer
-    CTAs (the EP2 tunes'), so the consumers keep most of the grid.
+    CTAs (the EP2 tunes'), so the consumers keep most of the grid. The kernel computes every shared_in row
+    (_fused_config's _default_shared_fused).
     Small-input: the EP8 DeepSeek-V4.1-Flash tune on 8 ranks, the EP4 one on fewer (the draft MoE's choice, run on 8,
     4, 2 and 1 ranks), 96 producer CTAs past two expert waves (the EP2 tune's), and tok_done only up to top-8 (its
     lane-fed peer bases decode at most 8 slots).
@@ -2451,8 +2451,58 @@ def _default_fused_config(
     return config
 
 
+def _default_shared_fused(config: MegaMoEConfig) -> tuple:
+    """The large-input shared_fused plan of a config whose layout has no shared_in tune (Gemm1Knobs.shared_fused):
+    the kernel computes every shared_in row (shared_kernel_16ths 16) in 64-row m-tiles of 256 activation / 512
+    hidden columns, the units claimed as in the EP8 V4.1-Flash prefill plan (_ep8_shared_fused at 2048 tokens) by
+    every consumer but the senders (the last ones) before the launch gate and before the plan wait, and by every
+    producer but the counts' one."""
+    k1 = config.gemm1_knobs
+    producers = config.gemm1.num_dispatch_cu
+    senders = max(
+        k1.ordered_senders if k1.ordered_rows else 0,
+        k1.presend_order[0] if k1.presend_order else 0,
+    )
+    consumers = 256 * config.gemm1.grid_mult - 1 - producers - senders
+    return (64, 256, 512, consumers, 1, 0, producers - 1, 1, consumers, 2, 0, 0, 0)
+
+
 @cache
 def _fused_config(
+    bucket: int,
+    mtpr: int,
+    world_size: int,
+    experts_per_rank: int,
+    model_dim: int,
+    inter_dim: int,
+    topk: int,
+    quant: str,
+) -> MegaMoEConfig:
+    config = _layout_fused_config(
+        bucket, mtpr, world_size, experts_per_rank, model_dim, inter_dim, topk, quant
+    )
+    v41_tune = (model_dim, inter_dim) == V41_FLASH_EP8_LAYOUT[2:] and (
+        world_size,
+        model_dim,
+        inter_dim,
+        world_size * experts_per_rank,
+        topk,
+    ) in TUNED_LAYOUTS
+    if not v41_tune and mtpr > small_m_max_mtpr(
+        world_size, experts_per_rank, model_dim, inter_dim
+    ):
+        # The large-input shared_in plans are tuned on V4.1-Flash's layouts (main and draft); every other layout,
+        # tuned or not, computes its shared expert with the default plan.
+        config = replace(
+            config,
+            gemm1_knobs=replace(
+                config.gemm1_knobs, shared_fused=_default_shared_fused(config)
+            ),
+        )
+    return config
+
+
+def _layout_fused_config(
     bucket: int,
     mtpr: int,
     world_size: int,

@@ -11,8 +11,7 @@ small-input routes 256 and 512 and the large-input route) and at 1024 with a fus
 shared expert (49 local experts); a V4.1-Flash one (1024) for `shared_in`, with the op
 test's FP8 shared expert. Hook cases run each forward with AITER_MOEV2=off twice and
 AITER_MOEV2=mega_moe_v2 once on every rank: v2 must run the call, make the same
-launches (the small- and large-input runtimes' calls and `shared_in`'s dense launch,
-with every argument: tensors by address, shape, dtype and strides; and the current
+launches (the small- and large-input runtimes' calls, with every argument: tensors by address, shape, dtype and strides; and the current
 stream) and return the same output (bitwise, or within the noise between the two legacy
 runs, reported). Errors must match. Engine cases run `MegaMoEV2Template` through
 `MoeEngine` for two layers against one instance driven as its callers drive it
@@ -48,7 +47,7 @@ SEED = 123
 # and replayed, legacy's too). Hook and engine options: "max" (max_tokens: a count;
 # default the largest rank's), "mask" (the last `mask` rows of each rank routed to -1),
 # "full" (slice_output=False), "stream" (a side stream), "shared_in" (the V4.1-Flash
-# shared expert), "env" (AITER_MEGA_SHARED_IN), "error" ("tokens": above the capacity;
+# shared expert), "error" ("tokens": above the capacity;
 # "dtype": fp32 tokens).
 UNEVEN = (0, 1, 5, 128, 17, 64, 3, 100)
 UNEVEN_LARGE = (0, 1, 300, 1024, 17, 640, 3, 999)
@@ -135,12 +134,6 @@ CASES = {
         "forward",
         {"shared_in": True, "stream": True},
     ),
-    "flash M=64 shared_in AITER_MEGA_SHARED_IN=0": (
-        "flash",
-        64,
-        "forward",
-        {"shared_in": True, "env": "0"},
-    ),
     "engine M=1, 100, 300": ("pro", (1, 100, 300), "engine", {}),
     "engine M=600, 1024": ("pro", (600, 1024), "engine", {}),
     "engine uneven": ("pro", (UNEVEN, UNEVEN_LARGE), "engine", {}),
@@ -222,7 +215,7 @@ class _Recorder:
 
 
 # Every launch of a call is one of its route runtime's calls.
-_RUNTIME_CALLS = ("forward", "shared_in_ready")
+_RUNTIME_CALLS = ("forward",)
 
 
 def _instrument(recorder, mega):
@@ -323,7 +316,13 @@ def _session(t, rank, device):
         plan = instances[name]._bundle_plan
         assert plan.small_m_mtprs == (256, 512) and plan.large_m, (name, plan)
     session = _Session(
-        t, rank, device, recorder, layers, instances, t._shared_in_expert(device, 5)
+        t,
+        rank,
+        device,
+        recorder,
+        layers,
+        instances,
+        t._shared_in_expert(device, 5, t.NETWORKS["v41_flash"])[0],
     )
     session.side_stream = torch.cuda.Stream()
     session.capture_stream = torch.cuda.Stream()
@@ -377,13 +376,6 @@ def _shared_route_reference(weights, ids, rank, routed_per_rank):
         torch.cat([weights.float(), ones], dim=1).contiguous(),
         torch.cat([shifted, column], dim=1).contiguous(),
     )
-
-
-def _shared_in(session, x):
-    """The V4.1-Flash shared expert of `x`, its dense launch recorded."""
-    shared = session.shared_in(x)
-    shared._dense = session.recorder.wrap("dense", shared._dense)
-    return shared
 
 
 def _run(session, mode, fn, graph=False):
@@ -465,7 +457,7 @@ def _hook_case(session, name, instance, tokens, variant, opts):
     if opts.get("full"):
         kwargs["slice_output"] = False
     if opts.get("shared_in"):
-        kwargs["shared_in"] = _shared_in(session, x)
+        kwargs["shared_in"] = session.shared_in(x)
     side = session.side_stream if opts.get("stream") else None
     if side is not None:
         kwargs["stream"] = side
@@ -478,13 +470,7 @@ def _hook_case(session, name, instance, tokens, variant, opts):
             side.wait_stream(torch.cuda.current_stream())
         return call()
 
-    env = (
-        session.t._env("AITER_MEGA_SHARED_IN", opts["env"])
-        if "env" in opts
-        else contextlib.nullcontext()
-    )
-    with env:
-        return _compare_modes(session, name, fn, variant == "graph")
+    return _compare_modes(session, name, fn, variant == "graph")
 
 
 def _compare_modes(session, name, fn, graph):
@@ -756,9 +742,7 @@ def _engine_case(session, name, instance, counts, opts):
             )
             layer_weights = session.layers[key]
             route = (x, weights, ids)
-            side = (
-                {"shared_in": _shared_in(session, x)} if opts.get("shared_in") else {}
-            )
+            side = {"shared_in": session.shared_in(x)} if opts.get("shared_in") else {}
             legacy = functools.partial(
                 _legacy_forward,
                 ref_instance,

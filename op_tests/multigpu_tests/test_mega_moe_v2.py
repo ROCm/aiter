@@ -46,7 +46,8 @@ rank sending FP8 rows.
     # reference:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network kimi_k3_route --quant a4w4 \
         --mtpr 32768 --check-time-acc --time-bs 16384,16385,32768
-    # V4.1-Flash's FP8 shared expert (shared_in) against routed + dense, bit for bit, and timed:
+    # an FP8 shared expert (shared_in) against routed + dense (bit for bit where the tiles reproduce the dense
+    # kernels, else within their rounding), and timed; a network past its limits raises ValueError:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --mtpr 4096 --shared-in-only
     # MiniMax-M3.1 EP4 (SwiGLU-OAI), every built route on a BF16 combine wire:
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network m31 --mtpr 1024 \
@@ -84,7 +85,6 @@ The routes suite takes the flags of the former test_mega_moe_small_m.py; its
 from __future__ import annotations
 
 import argparse
-import contextlib
 import os
 from itertools import pairwise
 from types import SimpleNamespace
@@ -108,7 +108,6 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     ROUTE_SMALL_M,
     default_small_m_mtprs,
     fused_layout_supported,
-    nearest_token_bucket,
     small_m_cu_supported,
 )
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
@@ -846,13 +845,13 @@ def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
 
 def _binding_state(moe):
     """Every bound weight view, dispatch table and layer slot of the operator and its runtimes."""
-    state = [moe._s1_w1, moe._s1_w1_scale, moe.w2, moe.w2_scale]
+    state = [moe.w1, moe.w1_scale, moe.w2, moe.w2_scale]
     if moe._large_m is not None:
         large = moe._large_m
-        state += [large._s1_w1, large._s1_w1_scale, large.w2, large.w2_scale]
+        state += [large.w1, large.w1_scale, large.w2, large.w2_scale]
         state.append(large._active_layer_slot)
     for runtime in moe._small_m_runtimes:
-        state += [runtime._s1_w1, runtime._s1_w1_scale, runtime.w2, runtime.w2_scale]
+        state += [runtime.w1, runtime.w1_scale, runtime.w2, runtime.w2_scale]
         state.append(runtime._g1_disp)
     return state
 
@@ -939,7 +938,7 @@ def _check_large_m_edges(
     # strided weight would be freed after the call, so bind_weights refuses one, as it refuses
     # weights of another layout or an out-of-range slot. A refusal changes no binding anywhere.
     bound = _binding_state(moe)
-    w1, w1_scale, w2, w2_scale = moe._s1_w1, moe._s1_w1_scale, moe.w2, moe.w2_scale
+    w1, w1_scale, w2, w2_scale = moe.w1, moe.w1_scale, moe.w2, moe.w2_scale
     large = moe._large_m
     refusals = [
         (
@@ -1096,7 +1095,7 @@ def _run_layer_slot_stress(
     if moe._large_m.state_slots < slots:
         raise AssertionError("large-M state arena is smaller than the stress")
 
-    w1_a, sw1_a = moe._s1_w1, moe._s1_w1_scale
+    w1_a, sw1_a = moe.w1, moe.w1_scale
     w2_a, sw2_a = moe.w2, moe.w2_scale
     # Layer B has its own pointers and doubles W2 (E8M0 exponent + 1), so a call that ran
     # on the other layer's weights is off by its whole norm; its reference is twice layer A's.
@@ -1916,16 +1915,15 @@ def _routes_timing(ctx, args):
             print(f"{line} (median of {args.time_trials}, max over ranks)", flush=True)
 
 
-def _shared_in_expert(device, seed):
-    """A V4.1-Flash-shaped FP8 shared expert: (16, 16)-preshuffled E4M3 [gate | up] and down weights with
-    32x32-block E8M0 scales, and its dense launches (group-32 MXFP8 GEMMs, clamped SiLU-mul).
-    """
+def _shared_in_expert(device, seed, net):
+    """An FP8 shared expert of ``net``'s dims: (16, 16)-preshuffled E4M3 [gate | up] and down weights with 32x32-block
+    E8M0 scales. Returns (``shared_in(x)``: its SharedExpertInput for the rows ``x``, ``dense(s)``: its dense
+    launches on ``s`` (group-32 MXFP8 GEMMs, clamped SiLU-mul))."""
     from aiter import silu_and_mul
     from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
     from aiter.ops.flydsl.kernels.mega_moe.weights import SharedExpertInput
     from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
 
-    net = NETWORKS["v41_flash"]
     model_dim, inter_dim, limit = (
         net["model_dim"],
         net["inter_dim"],
@@ -1961,28 +1959,6 @@ def _shared_in_expert(device, seed):
             x_scale = torch.empty(
                 (0, model_dim // 32), dtype=torch.uint8, device=device
             )
-
-        def dense():
-            gu = gemm_a8w8_blockscale(
-                x_fp8,
-                gate_up,
-                x_scale.view(e8),
-                gate_up_scale,
-                dtype=dtypes.bf16,
-                isBpreshuffled=True,
-            )
-            mid = torch.empty((x.shape[0], inter_dim), dtype=dtypes.bf16, device=device)
-            silu_and_mul(mid, gu, limit)
-            mid_fp8, mid_scale = per_1x32_mx_quant(mid, quant_mode="fp8")
-            return gemm_a8w8_blockscale(
-                mid_fp8,
-                down,
-                mid_scale.view(e8),
-                down_scale,
-                dtype=dtypes.bf16,
-                isBpreshuffled=True,
-            )
-
         return SharedExpertInput(
             x_fp8=x_fp8,
             x_scale=x_scale.view(e8),
@@ -1990,57 +1966,75 @@ def _shared_in_expert(device, seed):
             gate_up_scale=gate_up_scale,
             down=down,
             down_scale=down_scale,
-            dense=dense,
         )
 
-    return shared_in
+    def dense(s):
+        gu = gemm_a8w8_blockscale(
+            s.x_fp8,
+            gate_up,
+            s.x_scale.view(e8),
+            gate_up_scale,
+            dtype=dtypes.bf16,
+            isBpreshuffled=True,
+        )
+        mid = torch.empty(
+            (s.x_fp8.shape[0], inter_dim), dtype=dtypes.bf16, device=device
+        )
+        silu_and_mul(mid, gu, limit)
+        mid_fp8, mid_scale = per_1x32_mx_quant(mid, quant_mode="fp8")
+        return gemm_a8w8_blockscale(
+            mid_fp8,
+            down,
+            mid_scale.view(e8),
+            down_scale,
+            dtype=dtypes.bf16,
+            isBpreshuffled=True,
+        )
+
+    return shared_in, dense
 
 
-@contextlib.contextmanager
-def _env(name, value):
-    """``name`` set to ``value`` inside the block, restored (or unset) after it."""
-    prev = os.environ.get(name)
-    os.environ[name] = value
-    try:
-        yield
-    finally:
-        if prev is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = prev
+# forward(shared_in=) where the dense tuned gate_up kernel's K split is not one the tiles reproduce: the tiles' own
+# order, within the dense chain's rounding (relL2 of the shared expert alone, zero routing weights, against dense).
+_SHARED_IN_RTOL = 2e-2
 
 
-def _shared_in_expected_fused(moe, n, max_tokens):
-    """Whether forward(shared_in=) computes this rank's shared expert in a kernel (AITER_MEGA_SHARED_IN=1), from
-    the route and the dense tuned table rather than the runtimes' own shared_in_ready: the small-input route at a
-    bucket without tok_done where the dense gate_up / down kernels are ones the tiles reproduce, and the
-    large-input route."""
+def _mismatches(a, b):
+    return int((a.view(torch.int16) != b.view(torch.int16)).sum().item())
+
+
+def _shared_in_exact(moe, n):
+    """Whether forward(shared_in=) of ``n`` rows gives routed + dense bit for bit: the dense tuned gate_up kernel's
+    split is one the tiles reproduce (shared_expert.dense_gate_up_ksplit) and its down kernel unsplit.
+    """
     from aiter.ops.flydsl.kernels.mega_moe.shared_expert import (
-        dense_gate_up_ksplit,
+        SHARED_KSPLITS,
+        dense_kernel_ksplit,
     )
 
-    if n == 0:
-        return False
-    kind, capacity = moe._route(n, max_tokens)
-    if kind == ROUTE_LARGE_M:
-        return True
-    if kind != ROUTE_SMALL_M:
-        return False
-    runtime = moe._small_m_runtimes[moe._bundle_plan.small_m_mtprs.index(capacity)]
-    config = runtime._configs[nearest_token_bucket(n, FUSED_TOKEN_BUCKETS)]
-    return not config.gemm1_knobs.tok_done and bool(
-        dense_gate_up_ksplit(n, moe.model_dim, moe.inter_dim)
+    return (
+        dense_kernel_ksplit(n, 2 * moe.inter_dim, moe.model_dim) in SHARED_KSPLITS
+        and dense_kernel_ksplit(n, moe.model_dim, moe.inter_dim) == 1
     )
 
 
 def _routes_shared_in(ctx, args):
-    """V4.1-Flash shared_in: forward(shared_in=S) == forward() + S.dense() bit for bit on every route and rank
-    count (uneven and idle ranks), computed in the kernels where they take it; AITER_MEGA_SHARED_IN=0 runs it
-    dense. Every rank that should take the kernel path (_shared_in_expected_fused) must take it. Times the call
-    against routed + dense."""
+    """shared_in: forward(shared_in=S) == forward() + dense(S), and with zero routing weights == dense(S), on every
+    route and rank count (uneven and idle ranks), computed in the kernels: bit for bit where the tiles reproduce the
+    dense kernels (_shared_in_exact), else (the shared expert alone) within _SHARED_IN_RTOL. A network past the
+    shared expert's limits (shared_in_limit_violation) raises ValueError on every rank. Times the call against
+    routed + dense."""
+    from aiter.ops.flydsl.kernels.mega_moe.weights import shared_in_limit_violation
+
     moe, rank, world, device = ctx.moe, ctx.rank, ctx.world, ctx.device
     experts = ctx.net["experts"]
-    shared_in = _shared_in_expert(device, args.seed + 5)
+    shared_in, dense = _shared_in_expert(device, args.seed + 5, ctx.net)
+    violation = shared_in_limit_violation(
+        model_dim=moe.model_dim,
+        inter_dim=moe.inter_dim,
+        act=ctx.net.get("act", "silu"),
+        swiglu_limit=moe.swiglu_limit,
+    )
     rows_cases = [
         [8] * world,
         [64] * world,
@@ -2054,8 +2048,11 @@ def _routes_shared_in(ctx, args):
             [min(2048, moe.mtpr)] * world,
             ([min(4096, moe.mtpr), 0, 777, 3] * 2)[:world],
         ]
+    if violation is not None:
+        rows_cases = rows_cases[:1]
     ctx.bind(0, 0)
-    bad = fused_ranks = dense_ranks = expected_fused = wrong_path = 0
+    bad = exact_calls = close_calls = raised = 0
+    worst = 0.0
     for i, rows in enumerate(rows_cases):
         n, max_tokens = rows[rank], max(rows)
         x, w, ids = _make_inputs(
@@ -2071,39 +2068,56 @@ def _routes_shared_in(ctx, args):
             force_padding_boundary=False,
         )
         x, w, ids = x[:n].contiguous(), w[:n].contiguous(), ids[:n].contiguous()
-        expect = _shared_in_expected_fused(moe, n, max_tokens)
-        expected_fused += int(expect)
-        for env in ("1", "0"):
-            with _env("AITER_MEGA_SHARED_IN", env):
-                s_ref, s_in = shared_in(x), shared_in(x)
-                routed = moe.forward(x, w, ids, max_tokens=max_tokens)[:n]
-                ref = (routed + s_ref.dense()) if n else routed.clone()
-                out = moe.forward(x, w, ids, max_tokens=max_tokens, shared_in=s_in)[:n]
-            bad += int((out.view(torch.int16) != ref.view(torch.int16)).sum().item())
-            if n and env == "1":
-                fused_ranks += int(not s_in.used_dense)
-                wrong_path += int(s_in.used_dense == expect)
-            if n and env == "0":
-                dense_ranks += int(s_in.used_dense)
-    totals = torch.tensor(
-        [bad, fused_ranks, dense_ranks, expected_fused, wrong_path], device=device
-    )
+        if violation is not None:
+            try:
+                moe.forward(x, w, ids, max_tokens=max_tokens, shared_in=shared_in(x))
+            except ValueError:
+                raised += 1
+            continue
+        s_in = shared_in(x)
+        routed = moe.forward(x, w, ids, max_tokens=max_tokens)[:n].clone()
+        out = moe.forward(x, w, ids, max_tokens=max_tokens, shared_in=s_in)[:n].clone()
+        # With zero routing weights the output is the shared expert alone: a routed sum far larger than the shared
+        # expert's rows would round most of them away from the sum.
+        alone = moe.forward(
+            x, torch.zeros_like(w), ids, max_tokens=max_tokens, shared_in=s_in
+        )[:n]
+        if not n:
+            bad += _mismatches(out, routed)
+            continue
+        shared = dense(s_in)
+        if _shared_in_exact(moe, n):
+            exact_calls += 1
+            bad += _mismatches(out, routed + shared) + _mismatches(alone, shared)
+        else:
+            close_calls += 1
+            # Rank-local (ranks differ in which calls are exact): _rel_l2 is a collective.
+            err = alone.float() - shared.float()
+            rel = (err.norm() / shared.float().norm().clamp_min(1e-12)).item()
+            worst = max(worst, rel)
+            bad += int(rel > _SHARED_IN_RTOL)
+    totals = torch.tensor([bad, exact_calls, close_calls, raised], device=device)
     dist.all_reduce(totals)
-    bad, fused_ranks, dense_ranks, expected_fused, wrong_path = (
-        int(v) for v in totals.tolist()
-    )
-    nonzero = sum(1 for rows in rows_cases for v in rows if v)
-    ok = (
-        bad == 0
-        and dense_ranks == nonzero
-        and wrong_path == 0
-        and fused_ranks == expected_fused > 0
-    )
+    bad, exact_calls, close_calls, raised = (int(v) for v in totals.tolist())
+    worst_t = torch.tensor([worst], device=device)
+    dist.all_reduce(worst_t, op=dist.ReduceOp.MAX)
+    if violation is not None:
+        ok = raised == world
+        if rank == 0:
+            print(
+                f"[SHARED_IN] past the limits ({violation}): ValueError on {raised}/{world} ranks "
+                f"{'PASS' if ok else 'FAIL'}",
+                flush=True,
+            )
+        if not ok:
+            ctx.failures.append("shared_in")
+        return
+    ok = bad == 0
     if rank == 0:
         print(
-            f"[SHARED_IN] cases={len(rows_cases)} bad_elements={bad} "
-            f"fused_rank_calls={fused_ranks}/{expected_fused} expected wrong_path={wrong_path} "
-            f"dense_rank_calls(env 0)={dense_ranks}/{nonzero} {'PASS' if ok else 'FAIL'}",
+            f"[SHARED_IN] cases={len(rows_cases)} bit-exact rank calls={exact_calls} rank calls within "
+            f"{_SHARED_IN_RTOL} relL2={close_calls} (worst {worst_t.item():.2e}) failures={bad} "
+            f"{'PASS' if ok else 'FAIL'}",
             flush=True,
         )
     if not ok:
@@ -2131,10 +2145,10 @@ def _routes_shared_in(ctx, args):
             args.time_trials,
             device,
         )
-        dense = _time_replays(
+        routed_dense = _time_replays(
             lambda x=x, w=w, ids=ids, n=n: moe.forward(x, w, ids, max_tokens=n)
             # The dense path quantizes x itself, as the fused call's shared_in does.
-            + shared_in(x).dense(),
+            + dense(shared_in(x)),
             args.time_calls,
             args.time_trials,
             device,
@@ -2142,14 +2156,16 @@ def _routes_shared_in(ctx, args):
         if rank == 0:
             print(
                 f"[SHARED_IN_TIME] rows={n} route={moe._route(n, n)[0]} fused_us={fused:.1f} "
-                f"routed_plus_dense_us={dense:.1f} gain={100.0 * (dense - fused) / dense:+.2f}%",
+                f"routed_plus_dense_us={routed_dense:.1f} "
+                f"gain={100.0 * (routed_dense - fused) / routed_dense:+.2f}%",
                 flush=True,
             )
 
 
 def _shared_in_applies(args):
-    """The [SHARED_IN] check runs with V4.1-Flash's FP8 route (its shared expert's layout), not on --time-only."""
-    return args.network == "v41_flash" and args.quant == "a8w4" and not args.time_only
+    """The [SHARED_IN] check runs on every network (one past the shared expert's limits must raise), not on
+    --time-only."""
+    return not args.time_only
 
 
 def _run_routes(args, rank, world, device):
@@ -2655,7 +2671,7 @@ def main():
     routes.add_argument(
         "--shared-in-only",
         action="store_true",
-        help="v41_flash: only the shared_in check (bit-exact against routed + dense) and its timing",
+        help="only the shared_in check (against routed + dense) and its timing",
     )
     routes.add_argument(
         "--shared-in-time-bs", type=_int_list, default=[8, 64, 256, 512, 4096]
@@ -2684,9 +2700,7 @@ def main():
             )
             return
         if args.shared_in_only and not _shared_in_applies(args):
-            raise ValueError(
-                "--shared-in-only needs --network v41_flash --quant a8w4 without --time-only"
-            )
+            raise ValueError("--shared-in-only runs without --time-only")
         args.seed = 7 if args.seed is None else args.seed
         if args.rtol is None:
             args.rtol = 0.25 if args.quant == "a4w4" else 0.08

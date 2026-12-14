@@ -83,7 +83,6 @@ from .shared_expert import (
     dense_gate_up_ksplit,
     make_shared_gemm1,
     make_shared_gemm2,
-    shared_in_layout,
     shared_lds_bytes,
     shared_units,
     shared_variants,
@@ -92,6 +91,7 @@ from .weights import (
     check_bindable,
     check_forward_inputs,
     contiguous_weights,
+    shared_in_limit_violation,
     weight_spec,
 )
 
@@ -147,14 +147,44 @@ class DispatchSlot(IntEnum):
 
 DISPATCH_TABLE_SIZE = max(DispatchSlot) + 1
 # Words of the SH_SYNC area (int32): the GEMM1 and GEMM2 unit claim heads, then one GEMM1 count and one ready epoch
-# per 32-row m-tile.
+# per 32-row m-tile (_sh_ready).
 _SH_HEAD = 0
 _SH_HEAD2 = 1
 # GEMM1 units stay on the producer-free CUs' CTAs while those CTAs take them all in this many turns each.
 _SH_FREE_ROUNDS = 2
 _SH_CNT = 16
-_SH_READY = _SH_CNT + SMALL_M_MAX_MTPR // 32
-_SH_SYNC_WORDS = _SH_READY + SMALL_M_MAX_MTPR // 32
+
+
+def _sh_ready(mtpr):
+    """The first ready-epoch word of a capacity's SH_SYNC area: past a GEMM1 count per 32-row m-tile of its rows
+    (at least SMALL_M_MAX_MTPR's, so every capacity up to it keeps one layout)."""
+    return _SH_CNT + max(mtpr, SMALL_M_MAX_MTPR) // 32
+
+
+def _sh_sync_words(mtpr):
+    """Words of a capacity's SH_SYNC area: past the ready epochs, as many as the GEMM1 counts."""
+    return 2 * _sh_ready(mtpr) - _SH_CNT
+
+
+def _shared_ring(bm):
+    """The shared expert's (GEMM1 lookahead, stages, GEMM2 lookahead, stages) at ``bm``-row m-tiles: 128 rows take
+    the GEMM1 ring one weight step ahead over three stages (None: shared_expert's default).
+    """
+    return (1, 3, 2, 4) if bm == 128 else None
+
+
+def _plan_lds_bytes(experts_per_rank, npes, local_counts):
+    """LDS bytes of the small-input kernel past its pool: the work word and the plan tables (SharedStorage)."""
+    plan_chunks = (experts_per_rank + 63) // 64
+    return (
+        16
+        + 2 * plan_chunks * 64 * 4
+        + (plan_chunks * 64 * npes * 4 if local_counts else 0)
+    )
+
+
+# A small-input CTA's LDS: two CTAs a CU share its 160 KiB.
+_SMALL_M_CTA_LDS_BYTES = 80 * 1024
 
 
 def _quantize_row_mx(row_rsrc, lane, chunks, fz_scale_n_i32, fp4=False, tail_lanes=0):
@@ -1057,13 +1087,11 @@ def compile_mega_moe_small_m(
     # before the CTA's combine ticket; each kind is claimed from its own counter of the rank.
     assert shared_ksplit in (0, *SHARED_KSPLITS)
     if shared_ksplit:
-        assert swiglu_limit > 0 and not tok_done and NUM_WAVES == 4, "shared_in: clamped SwiGLU, no tok_done"
-        assert shared_in_layout(fuse_npes, experts_per_rank, model_dim, inter_dim), "shared_in: shared_in_layout layouts only"
+        assert act == "silu" and swiglu_limit > 0 and not tok_done and NUM_WAVES == 4, "shared_in: clamped SiLU, no tok_done"
     # g1_pair 2: the pair unit only in the kernel with the shared expert.
     g1_pair = bool(shared_ksplit) if g1_pair == 2 else bool(g1_pair)
     sh_bm, sh_g1_cols, sh_g2_cols = (int(v) for v in shared_tile)
-    # 128-row m-tiles: the GEMM1 ring one weight step ahead over three stages, which fits the CTA's LDS.
-    sh_ring = (1, 3, 2, 4) if sh_bm == 128 else None
+    sh_ring = _shared_ring(sh_bm)
     sh_n1, sh_n2 = shared_units(model_dim, inter_dim, sh_g1_cols, sh_g2_cols)
     # sh_prod_xcd (shared_ksplit): the producers are the first-half workgroups of XCDs 1 .. sh_prod_xcds (workgroup b
     # runs on XCD b % 8, CU b // 8 of it), so the other XCDs' CUs, where the shared GEMM1 units run, hold none.
@@ -1173,8 +1201,8 @@ def compile_mega_moe_small_m(
     # SharedStorage below).
     plan_chunks = (fz_epr + 63) // 64
     plan_src_words = plan_chunks * 64 * fz_npes if LOCAL_COUNTS else 4
-    lds_bytes = lds_pool_bytes + 16 + 2 * plan_chunks * 64 * 4 + (plan_src_words * 4 if LOCAL_COUNTS else 0)
-    assert grid_mult <= 2 and 2 * lds_bytes <= 160 * 1024, (grid_mult, lds_bytes)
+    lds_bytes = lds_pool_bytes + _plan_lds_bytes(fz_epr, fz_npes, LOCAL_COUNTS)
+    assert grid_mult <= 2 and lds_bytes <= _SMALL_M_CTA_LDS_BYTES, (grid_mult, lds_bytes)
     assert grid_mult == 1 or waves_per_eu_hint >= 2, "two CTAs a CU need two waves a SIMD"
     # Every launch ends in a cross-rank exchange, so a rank can only enter launch N+1 after every peer has
     # entered launch N (its plan waits for all sources) and finished launch N-1. All cross-rank buffers a launch
@@ -1550,14 +1578,14 @@ def compile_mega_moe_small_m(
                     sh_cnt = sh_sync + fx.Int64(_SH_CNT * 4) + fx.Int64(sh_m1) * fx.Int64(4)
                     if fx.Int32(comm_ops.atomic_add_agent(sh_cnt, fx.Int32(1))) == fx.Int32(sh_n1 - 1):
                         comm_ops.store_i32_global_agent_release(
-                            sh_sync + fx.Int64(_SH_READY * 4) + fx.Int64(sh_m1) * fx.Int64(4), launch_epoch)
+                            sh_sync + fx.Int64(_sh_ready(fz_mtpr) * 4) + fx.Int64(sh_m1) * fx.Int64(4), launch_epoch)
                         comm_ops.atomic_add_agent(sh_cnt, fx.Int32(-sh_n1))
 
             def _sh_g2_unit(sh_v):
                 sh_dn, sh_dns = (fx.Int64(comm_ops.wave_uniform_i64(a)) for a in sh_args[4:])
                 sh_m2 = sh_v // fx.Int32(sh_n2)
                 if tid == fx.Int32(0):
-                    comm_ops.wait_i32_until_equals(_sgpr_ptr(DispatchSlot.SH_SYNC) + fx.Int64(_SH_READY * 4)
+                    comm_ops.wait_i32_until_equals(_sgpr_ptr(DispatchSlot.SH_SYNC) + fx.Int64(_sh_ready(fz_mtpr) * 4)
                         + fx.Int64(sh_m2) * fx.Int64(4), launch_epoch)
                 fx.barrier()
                 # The activation went past L2 before the epoch: only this CU's L1 can be stale.
@@ -2373,12 +2401,11 @@ class SmallMRuntime:
         tok_done_block_n = {config.gemm2.block_n for config in self._configs.values() if config.gemm1_knobs.tok_done}
         assert len(tok_done_block_n) <= 1, f"tok_done buckets disagree on the GEMM2 block_n: {tok_done_block_n}"
         self._protocol = self._configs[1].gemm1_knobs
-        # shared_in (shared_in_layout's layouts only): the kernel variants that compute the shared expert too.
-        self._shared_in = self.swiglu_limit > 0 and shared_in_layout(
-            self.world_size, self.epr, self.model_dim, self.inter_dim
-        )
-        # The SH_SYNC area holds one GEMM1 count and ready word per 32-row m-tile of SMALL_M_MAX_MTPR rows.
-        assert not self._shared_in or self.mtpr <= SMALL_M_MAX_MTPR, "shared_in: SH_SYNC sized for SMALL_M_MAX_MTPR"
+        # shared_in (within shared_in_limit_violation's limits): the kernel variants that compute the shared expert
+        # too, and their workspace.
+        self._shared_in = shared_in_limit_violation(
+            model_dim=self.model_dim, inter_dim=self.inter_dim, act=self.act, swiglu_limit=self.swiglu_limit
+        ) is None
         # The combine reducers run at the end of the kernel on a fully resident grid, so they are not bounded by
         # one XCD's residency.
         self._reducers = _COMBINE_REDUCERS
@@ -2424,8 +2451,8 @@ class SmallMRuntime:
 
     def _build(self, w1, w1_scale):
         self.sort_block_m = 64
-        self._s1_w1 = w1.contiguous().view(torch.uint8)
-        self._s1_w1_scale = w1_scale.contiguous().view(torch.uint8)
+        self.w1 = w1.contiguous().view(torch.uint8)
+        self.w1_scale = w1_scale.contiguous().view(torch.uint8)
         op = self.comb_op._gm
         assert op is not None, "combine op was built without enable_group_major"
         self._g1_op = op
@@ -2492,7 +2519,7 @@ class SmallMRuntime:
         if self._shared_in:
             # shared_in (rank-local): the sync words and the shared expert's activation (m-tiles of up to 64 rows).
             sh_rows = ceildiv(self.mtpr, 64) * 64
-            workspace["sh_sync"] = zeros(_SH_SYNC_WORDS)
+            workspace["sh_sync"] = zeros(_sh_sync_words(self.mtpr))
             workspace["sh_act"] = zeros(sh_rows * self.inter_dim, torch.uint8)
             workspace["sh_act_scale"] = zeros(sh_rows * self.inter_dim // 32, torch.uint8)
         if self._protocol.tok_counters:
@@ -2597,8 +2624,8 @@ class SmallMRuntime:
         check_bindable((w1, w1_scale, w2, w2_scale), self._weight_spec)
         w1_bytes, w1_scale_bytes = w1.view(torch.uint8), w1_scale.view(torch.uint8)
         disp = self.w2_dispatch_table(w2, w2_scale)
-        self._s1_w1 = w1_bytes
-        self._s1_w1_scale = w1_scale_bytes
+        self.w1 = w1_bytes
+        self.w1_scale = w1_scale_bytes
         self.w2 = w2
         self.w2_scale = w2_scale
         self._g1_disp = disp
@@ -2649,10 +2676,27 @@ class SmallMRuntime:
             and self._g1_num_cu % 8 == 0 and producers % per_xcd == 0 and 0 < producers // per_xcd < 8)
 
     @staticmethod
-    def _shared_tile(config: MegaMoEConfig, rows: int) -> tuple:
-        """The shared expert's tile of a ``rows``-row call: the config's shared_tile from a tile's rows."""
-        tile = config.gemm1_knobs.shared_tile
-        return tuple(tile) if tile and rows >= tile[0] else default_shared_tile(rows)
+    def _shared_config(config: MegaMoEConfig) -> MegaMoEConfig:
+        """The config of a shared_in launch of ``config``'s bucket: its tok_done=False twin (shared_add needs the
+        reducers to wait for every flag). The ranks of a call pick their buckets apart, so the twin keeps the
+        runtime's protocol."""
+        if not config.gemm1_knobs.tok_done:
+            return config
+        return replace(config, gemm1_knobs=replace(config.gemm1_knobs, tok_done=False))
+
+    def _shared_tile(self, config: MegaMoEConfig, rows: int) -> tuple:
+        """The shared expert's tile of a ``rows``-row call: the config's shared_tile from a tile's rows where its
+        LDS fits two CTAs a CU beside the plan tables, else default_shared_tile."""
+        tile = tuple(config.gemm1_knobs.shared_tile)
+        if tile and rows >= tile[0] and self._shared_tile_fits(config, tile):
+            return tile
+        return default_shared_tile(rows)
+
+    def _shared_tile_fits(self, config: MegaMoEConfig, tile: tuple) -> bool:
+        pool = shared_lds_bytes(model_dim=self.model_dim, inter_dim=self.inter_dim, bm=tile[0], g1_cols=tile[1],
+            ring=_shared_ring(tile[0]))
+        return pool + _plan_lds_bytes(self.epr, self.world_size, config.gemm1_knobs.local_counts) <= (
+            _SMALL_M_CTA_LDS_BYTES)
 
     def _launch(self, config: MegaMoEConfig, run_tokens, x_bf16, topk_ids, wts, stream, *, preload=False,
         shared=None, shared_ksplit=0, shared_tile=()):
@@ -2667,8 +2711,8 @@ class SmallMRuntime:
                     shared.gate_up_scale, shared.down, shared.down_scale))
         # fmt: off
         (_preload_compiled if preload else _run_compiled)(
-            self._launcher(config, shared_ksplit, shared_tile), self._g1_out, self._g1_rx, self._s1_w1,
-            self._g1_scale_i32, self._s1_w1_scale, self._g1_osd, fx.Int64(self._g1_disp.data_ptr()), fx.Int32(run_tokens),
+            self._launcher(config, shared_ksplit, shared_tile), self._g1_out, self._g1_rx, self.w1,
+            self._g1_scale_i32, self.w1_scale, self._g1_osd, fx.Int64(self._g1_disp.data_ptr()), fx.Int32(run_tokens),
             fx.Int64(x_bf16.data_ptr()), fx.Int64(topk_ids.data_ptr()), fx.Int64(wts.data_ptr()),
             fx.Int64(self._g1_epoch_parity.data_ptr()), fx.Int64(self._g1_epoch_expected.data_ptr()),
             fx.Int32(self.rank), *sh_args, stream)
@@ -2682,45 +2726,36 @@ class SmallMRuntime:
         seen = set()
         for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= self.mtpr):
             config = self._select_config(bucket)
-            key = (config.gemm1, config.gemm2, config.gemm1_knobs, config.gemm2_knobs)
-            variants = [(0, ())]
-            if self._shared_in and not config.gemm1_knobs.tok_done:
+            variants = [(config, 0, ())]
+            if self._shared_in:
                 # Buckets that share a config may still take different shared_in tiles (by their rows).
-                variants += shared_variants(bucket, self.mtpr)
+                sh_config = self._shared_config(config)
+                sh_variants = shared_variants(bucket, self.mtpr)
                 tile = tuple(config.gemm1_knobs.shared_tile)
-                if tile:
-                    variants += [(split, tile) for split in SHARED_KSPLITS]
-            for shared_ksplit, tile in variants:
-                if (key, shared_ksplit, tile) in seen:
+                if tile and self._shared_tile_fits(config, tile):
+                    sh_variants += [(split, tile) for split in SHARED_KSPLITS]
+                variants += [(sh_config, split, sh_tile) for split, sh_tile in sh_variants]
+            for launch_config, shared_ksplit, tile in variants:
+                key = (launch_config.gemm1, launch_config.gemm2, launch_config.gemm1_knobs,
+                    launch_config.gemm2_knobs, shared_ksplit, tile)
+                if key in seen:
                     continue
-                seen.add((key, shared_ksplit, tile))
-                self._launch(config, 1, x_bf16, topk_ids, wts, stream, preload=True, shared_ksplit=shared_ksplit,
-                    shared_tile=tile)
-
-    def shared_in_ready(self, tokens: int, shared) -> int:
-        """The GEMM1 K split (SHARED_KSPLITS) with which this runtime's kernel computes ``shared`` (a
-        weights.SharedExpertInput) for a ``tokens``-row call, bit for bit ``routed + shared.dense()``; 0 when it
-        does not: not a shared_in_layout layout, the call's bucket takes tok_done, the tensors do not fit, or
-        the dense tuned table runs a split the tiles do not reproduce at that row count
-        (shared_expert.dense_gate_up_ksplit). AITER_MEGA_SHARED_IN is MegaMoEV2's switch, not read here."""
-        if not (self._shared_in and 0 < tokens <= self.mtpr):
-            return 0
-        config = self._configs[nearest_token_bucket(tokens, FUSED_TOKEN_BUCKETS)]
-        if config.gemm1_knobs.tok_done or not shared.fits(tokens, self.model_dim, self.inter_dim, self.dev):
-            return 0
-        return dense_gate_up_ksplit(tokens, self.model_dim, self.inter_dim)
+                seen.add(key)
+                self._launch(launch_config, 1, x_bf16, topk_ids, wts, stream, preload=True,
+                    shared_ksplit=shared_ksplit, shared_tile=tile)
 
     def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, shared_in=None):
-        """``shared_in``: a weights.SharedExpertInput this call computes in its kernel (``shared_in_ready`` must
-        hold); the output is then ``routed + shared`` (the combine buffer, as without it)."""
+        """``shared_in``: a weights.SharedExpertInput (ValueError past its limits, shared_in_limit_violation); the
+        kernel computes this rank's shared expert too (with the bucket's config, tok_done off) and the output is
+        ``routed + shared`` (the combine buffer, as without it). A rank without rows has none to add."""
         run_tokens = check_forward_inputs(
             x_bf16, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim, topk=self.topk, device=self.dev
         )
-        shared_ksplit = 0
         if shared_in is not None:
-            shared_ksplit = self.shared_in_ready(run_tokens, shared_in)
-            if not shared_ksplit:
-                raise ValueError("shared_in: this call cannot compute the shared expert (see shared_in_ready)")
+            violation = shared_in.violation(run_tokens, model_dim=self.model_dim, inter_dim=self.inter_dim,
+                act=self.act, swiglu_limit=self.swiglu_limit, device=self.dev)
+            if violation is not None:
+                raise ValueError(f"shared_in: {violation}")
         if run_tokens == 0:
             x_bf16, wts, topk_ids = self._idle_inputs
         if stream is None:
@@ -2731,8 +2766,13 @@ class SmallMRuntime:
         self._g1_disp = self.w2_dispatch_table(self.w2, self.w2_scale)
         # Ranks may use different token buckets in one call; an idle rank uses the 1-token bucket.
         config = self._select_config(max(run_tokens, 1))
-        self._launch(config, run_tokens, x_bf16, topk_ids, wts, stream, shared=shared_in, shared_ksplit=shared_ksplit,
-            shared_tile=self._shared_tile(config, run_tokens) if shared_ksplit else ())
+        if shared_in is not None and run_tokens:
+            config = self._shared_config(config)
+            self._launch(config, run_tokens, x_bf16, topk_ids, wts, stream, shared=shared_in,
+                shared_ksplit=dense_gate_up_ksplit(run_tokens, self.model_dim, self.inter_dim),
+                shared_tile=self._shared_tile(config, run_tokens))
+        else:
+            self._launch(config, run_tokens, x_bf16, topk_ids, wts, stream)
         out_tok = self.comb_op.combine_output(self.mtpr)
         return out_tok[:run_tokens] if slice_output else out_tok
 

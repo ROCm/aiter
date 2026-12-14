@@ -79,11 +79,6 @@ ENV_NOT_CODE = frozenset(
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
-        # MegaMoEV2.forward(shared_in=)'s dispatch: whether the shared
-        # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
-        # its own factory arguments (shared_ksplit, its tile, shared_add).
-        "AITER_MEGA_SHARED_IN",
-        "AITER_MEGA_SHARED_PLAN",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",

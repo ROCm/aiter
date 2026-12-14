@@ -106,20 +106,19 @@ from .shared_expert import (
     dense_gate_up_ksplit,
     make_shared_gemm1,
     make_shared_gemm2,
-    shared_in_layout,
     shared_lds_bytes,
-    shared_plan_enabled,
 )
 from .weights import (
     check_bindable,
     check_forward_inputs,
     contiguous_weights,
+    shared_in_limit_violation,
     weight_spec,
 )
 
-# GEMM1 K splits of the large-input kernel's shared expert (its preload builds each): a rank whose dense tuned kernel
-# runs another split there (the K-wave decode GEMM's 4, at a few hundred rows) takes the dense launches.
-LARGE_SHARED_KSPLITS = (1, 2)
+# GEMM1 K splits of the large-input kernel's shared expert (its preload builds each): the dense tuned gate_up kernels'
+# splits the tiles reproduce (the K-wave decode GEMM's 4 at a few hundred rows too); another runs unsplit.
+LARGE_SHARED_KSPLITS = (1, 2, 4)
 
 
 class DispatchSlot(IntEnum):
@@ -2622,7 +2621,7 @@ _BUFFER_OFFSET_ABI_BYTES = 1 << 31
 # fmt: off
 def derive_gemm2_unit_constants(*, model_dim, topk, npes, max_tok, experts, BM, BN, BK, NW=4,
     a_dtype="fp8", recv_cap=None, comb_inp_nbytes=None, g2_bf16_lds=False, p2p_quant_type="none",
-    publish=False, meta_rows=None):
+    meta_rows=None):
 # fmt: on
     """Validate one GEMM2 single-unit geometry and derive its LDS layout and transport sizes."""
     if NW not in (4, 8):
@@ -2646,7 +2645,7 @@ def derive_gemm2_unit_constants(*, model_dim, topk, npes, max_tok, experts, BM, 
     lds_weight_off = lds_packed_off + meta_rows * 4
     lds_peer_off = lds_weight_off + meta_rows * 4
     lds_flag_off = lds_peer_off + npes * 8
-    lds_bytes = lds_flag_off + (16 if publish else 0)
+    lds_bytes = lds_flag_off + 16
     _recv_cap = npes * max_tok if recv_cap is None else int(recv_cap)
     _row_nbytes = scatter_row_nbytes(model_dim, p2p_quant_type)
     _comb_inp_nbytes = max_tok * topk * _row_nbytes if comb_inp_nbytes is None else int(comb_inp_nbytes)
@@ -2699,24 +2698,23 @@ def ret_merge_offset(model_dim, bn, num_valid_max):
 def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, BK, NW=4, SBM=None,
     a_dtype="fp8", use_nt=True, INTER_MAX=8192, has_pad=False, g2_bhoist=True, g2_ascale_pf=True,
     recv_cap=None, comb_inp_nbytes=None, g2_bf16_lds=False, p2p_quant_type="none", p2p_cache_mod=2,
-    publish=False, p2p_row_nbytes=None, scale_stage_nbytes=0, a_dma_uniform=False, scale_close_sync=False,
-    epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False, u128=None, meta_batch=False, ret_merge=0,
-    unit_weights=False):
+    p2p_row_nbytes=None, scale_stage_nbytes=0, a_dma_uniform=False, scale_close_sync=False,
+    epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False, u128=None, meta_batch=False, ret_merge=0):
 # fmt: on
     """Build the single-unit (m_block, n_block) GEMM2 + weighted P2P scatter body.
 
-    ``publish=True`` (the fused kernel) adds the readiness side effects: m-block close + one remote
-    token arrival per valid routed row (``publish=False`` leaves them out).  Returns ``(_emit_gemm2_unit, consts)``.
+    The body has the fused kernel's readiness side effects: m-block close + one remote token arrival per valid
+    routed row. Returns ``(_emit_gemm2_unit, consts)``.
     The caller provides the LDS base (``SharedAllocator().allocate(...).peek()``) sized
     by ``consts["lds_bytes"]`` and must separate consecutive units with a block barrier.
-    ``scale_stage_nbytes > 0`` (publish only): each unit stages its FP8 row scales rank-locally and the
+    ``scale_stage_nbytes > 0``: each unit stages its FP8 row scales rank-locally and the
     m-block's closing unit sends each row's scales as whole 128-byte lines.
     ``scale_close_sync``: every wave of the closing unit drained its scale stores before a row's arrival count
     goes up (the arrival counts gate the Combine, not only a later barrier).
     ``g2_fold`` (16; BM64 with g2_as_lds and scale staging): a unit whose ``fold`` flag is set also computes, scatters,
     stages and (as the closer) publishes the first 16 rows of the next m-block, its expert's tail of at most 16 rows,
     whose own units are skipped.
-    The body's ``claim_ahead`` (publish only) is called before the unit's drain.
+    The body's ``claim_ahead`` is called before the unit's drain.
     ``u128 = (a_look, w_groups)`` (with g2_fold == BM == 64, SBM 128): the unit is the whole m-tile of an even
     m-block, both of its m-blocks (``fold`` always set): gemm2_compute_u128 runs the 128 rows, the epilogue takes the
     second m-block as the folded rows, and the first m-block's closing unit publishes both.
@@ -2731,7 +2729,7 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
     c = derive_gemm2_unit_constants(model_dim=model_dim, topk=topk, npes=npes,
         max_tok=max_tok, experts=experts, BM=BM, BN=BN, BK=BK, NW=NW, a_dtype=a_dtype,
         recv_cap=recv_cap, comb_inp_nbytes=comb_inp_nbytes, g2_bf16_lds=g2_bf16_lds,
-        p2p_quant_type=p2p_quant_type, publish=publish, meta_rows=BM + FOLD)
+        p2p_quant_type=p2p_quant_type, meta_rows=BM + FOLD)
     is_f8, aStages, KH_TILE_A = c["is_f8"], c["aStages"], c["KH_TILE_A"]
     if U128:
         # Two A buffers of SBM rows, then the m-tile's A scales, inside the epilogue's C region.
@@ -2751,7 +2749,7 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
     num_n_blocks_c = N_OUT // BN
     mg = None
     if ret_merge:
-        assert publish and scale_stage_nbytes and epi_lean and route_i8 and topk <= 6
+        assert scale_stage_nbytes and epi_lean and route_i8 and topk <= 6
         assert scale_stage_nbytes <= int(ret_merge[0])
         mg = RetMerge.at(ret_merge, npes=npes, mtpr=max_tok, model_dim=N_OUT, bn=BN)
 
@@ -2773,7 +2771,7 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
         # Bit k of the mask is slot k below the row's own slot, slot k + 1 from it on.
         return ntot, (low < s).select(low, s)
     if scale_stage_nbytes:
-        assert publish and p2p_quant_type == "fp8_blockwise_1x32"
+        assert p2p_quant_type == "fp8_blockwise_1x32"
         # Row scales: N_OUT // 32 bytes at N_OUT, sent as 16-byte groups up to the end of the row.
         scale_groups = (int(p2p_row_nbytes) - N_OUT) // 16
         assert num_n_blocks_c * (BN // 32) == 16 * num_n_blocks_c and num_n_blocks_c <= scale_groups <= 64
@@ -3106,13 +3104,12 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
                     fx.Int32(fx.Uint32(r_peer_u >> 32))]
                 return Vec.from_elements(words, fx.Int32)
 
-        if const_expr(publish):
-            num_n_blocks = fx.Int32(i32_hidden) // fx.Int32(BN)
-            pf_ret = _publish_tok_ready(lds_base_i32, tx_i32, m_block_idx, num_n_blocks, addr_close_ctr, addr_p2p_tok_ready, lane, wave,
-                addr_scale_stage, fold=fold, rows_rt=rows_rt, claim_ahead=None if ahead is not None else claim_ahead,
-                next_prep=next_prep, rank=rank, preload=u128_preload)
-            if const_expr(u128_pre is not None):
-                return pf_ret
+        num_n_blocks = fx.Int32(i32_hidden) // fx.Int32(BN)
+        pf_ret = _publish_tok_ready(lds_base_i32, tx_i32, m_block_idx, num_n_blocks, addr_close_ctr, addr_p2p_tok_ready, lane, wave,
+            addr_scale_stage, fold=fold, rows_rt=rows_rt, claim_ahead=None if ahead is not None else claim_ahead,
+            next_prep=next_prep, rank=rank, preload=u128_preload)
+        if const_expr(u128_pre is not None):
+            return pf_ret
 
     return _emit_gemm2_unit, c
 
@@ -3474,7 +3471,7 @@ def compile_mega_moe_large_m(
     # with compile-time situ_beta / situ_linear_beta (SiluQuantEpilogue), clamped at swiglu_limit.
     assert act in ("silu", "swigluoai", "situv2") and (act == "situv2" or (situ_beta, situ_linear_beta) == (1.0, 1.0))
     # gemm2_knobs / fused_combine are hashable (key, value) specs and part of the compile key.
-    # shared_ksplit (1 or 2, with shared_add; Gemm1Knobs.shared_fused): the kernel computes the shared expert of
+    # shared_ksplit (LARGE_SHARED_KSPLITS, with shared_add; Gemm1Knobs.shared_fused): the kernel computes the shared expert of
     # this rank's rows itself, with shared_expert's tiles at GEMM1 K split shared_ksplit (a workgroup a unit),
     # into the combine output. shared_plan = Gemm1Knobs.shared_fused (the tile and who claims its units
     # where). Rank-local.
@@ -3520,7 +3517,8 @@ def compile_mega_moe_large_m(
     assert WORK_SHARDS in (1, 2, 4, 8)
 
     SH = int(shared_ksplit)
-    assert SH in (0, 1, 2) and (not SH or (shared_add and swiglu_limit > 0 and NUM_WAVES == 8))
+    assert SH in (0, *LARGE_SHARED_KSPLITS) and (not SH or (shared_add and act == "silu" and swiglu_limit > 0
+        and NUM_WAVES == 8))
     (SH_BM, SH_G1_COLS, SH_G2_COLS, SH_FRONT, SH_FRONT_UNITS, SH_FRONT_GATE, SH_PROD, SH_PROD_UNITS, SH_PLAN,
         SH_PLAN_UNITS, SH_MID, SH_MID_UNITS, SH_LOOP) = (
         (int(v) for v in shared_plan[:13]) if SH else (64, 256, 512, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
@@ -3786,13 +3784,13 @@ def compile_mega_moe_large_m(
         _u128_kw = {**_emit_kw, "g2_fold": G2_BM, "u128": (int(G2_U128[1]), int(G2_U128[2]))}
     if G2_U128 and not G2_U128_MIX:
         _emit_kw = _u128_kw
-    _emit_gemm2_unit, _g2c = make_gemm2_unit_emitter(**_emit_kw, publish=True)
+    _emit_gemm2_unit, _g2c = make_gemm2_unit_emitter(**_emit_kw)
     if G2_NT_SINGLE:
-        _emit_gemm2_unit_nt, _g2c_nt = make_gemm2_unit_emitter(**{**_emit_kw, "use_nt": True}, publish=True)
+        _emit_gemm2_unit_nt, _g2c_nt = make_gemm2_unit_emitter(**{**_emit_kw, "use_nt": True})
         assert _g2c_nt["lds_bytes"] == _g2c["lds_bytes"]
     G2_LDS_BYTES = _g2c["lds_bytes"]
     if G2_U128_MIX:
-        _emit_gemm2_unit_u, _g2c_u = make_gemm2_unit_emitter(**_u128_kw, publish=True)
+        _emit_gemm2_unit_u, _g2c_u = make_gemm2_unit_emitter(**_u128_kw)
         G2_LDS_BYTES = max(G2_LDS_BYTES, _g2c_u["lds_bytes"])
     # GEMM1 and GEMM2 phase lifetimes never overlap inside a CTA: the pool is their max.
     lds_pool_bytes = max(lds_pool_bytes, G2_LDS_BYTES)
@@ -6421,10 +6419,11 @@ class LargeMRuntime:
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
-        # shared_in (V4.1-Flash main-model layouts only): the combine adds the routed sum to the shared expert.
-        self._shared_in = self.swiglu_limit > 0 and shared_in_layout(
-            self.world_size, self.epr, self.model_dim, self.inter_dim
-        )
+        self.act = act
+        # shared_in (within shared_in_limit_violation's limits): the combine adds the routed sum to the shared expert.
+        self._shared_in = shared_in_limit_violation(
+            model_dim=self.model_dim, inter_dim=self.inter_dim, act=self.act, swiglu_limit=self.swiglu_limit
+        ) is None
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
         self.dev = torch.device("cuda", rank if device is None else device)
         self.max_recv = self.world_size * self.mtpr
@@ -6481,8 +6480,8 @@ class LargeMRuntime:
 
     def _build_fused(self, w1, w1_scale):
         self.sort_block_m = 32
-        self._s1_w1 = w1.contiguous().view(torch.uint8)
-        self._s1_w1_scale = w1_scale.contiguous().view(torch.uint8)
+        self.w1 = w1.contiguous().view(torch.uint8)
+        self.w1_scale = w1_scale.contiguous().view(torch.uint8)
         op = self.comb_op._gm
         assert op is not None, "combine op was built without enable_group_major"
         self._g1_op = op
@@ -6690,8 +6689,8 @@ class LargeMRuntime:
         # Cached launches captured the previous weight pointers.
         self._launch_cache.clear()
         w1_bytes, w1_scale_bytes = w1.view(torch.uint8), w1_scale.view(torch.uint8)
-        self._s1_w1 = w1_bytes
-        self._s1_w1_scale = w1_scale_bytes
+        self.w1 = w1_bytes
+        self.w1_scale = w1_scale_bytes
         self.w2 = w2
         self.w2_scale = w2_scale
 
@@ -6772,8 +6771,8 @@ class LargeMRuntime:
             # for a (config, layer slot, weight pointers). Weights may have been reassigned since the last call
             # (see MegaMoEV2's weight attributes), so the pointers are part of the key.
             key = (
-                config, self._active_layer_slot, self._s1_w1.data_ptr(), self._s1_w1_scale.data_ptr(),
-                self.w2.data_ptr(), self.w2_scale.data_ptr(), comb_out is not None, sh_split, norm_args,
+                config, self._active_layer_slot, self.w1.data_ptr(), self.w1_scale.data_ptr(),
+                self.w2.data_ptr(), self.w2_scale.data_ptr(), comb_out is not None, sh_split,
             )
             bound = self._launch_cache.get(key)
             if bound is None:
@@ -6802,7 +6801,7 @@ class LargeMRuntime:
                 fused_kw["sh_args"] = sh_args
         # fmt: off
         self._g1_mega(
-            self._g1_out, self._g1_rx, self._s1_w1, self._g1_scale_i32, self._s1_w1_scale,
+            self._g1_out, self._g1_rx, self.w1, self._g1_scale_i32, self.w1_scale,
             op.tile_row_base, op.sorted_expert_ids, op.num_valid, self._g1_osd, fx.Int32(self._g1_nvm),
             fx.Int64(self._g1_disp.data_ptr()), fx.Int32(cur_tok), fx.Int64(x.data_ptr()),
             fx.Int64(topk_ids.data_ptr()), fx.Int64(wts.data_ptr()), fx.Int64(scales.data_ptr()),
@@ -6845,7 +6844,7 @@ class LargeMRuntime:
         # fmt: on
         op = self._g1_op
         head = (
-            self._g1_out, self._g1_rx, self._s1_w1, self._g1_scale_i32, self._s1_w1_scale,
+            self._g1_out, self._g1_rx, self.w1, self._g1_scale_i32, self.w1_scale,
             op.tile_row_base, op.sorted_expert_ids, op.num_valid, self._g1_osd, fx.Int32(self._g1_nvm),
             fx.Int64(self._g1_disp.data_ptr()),
         )
@@ -6862,31 +6861,30 @@ class LargeMRuntime:
             )
         return per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype)
 
-    def _run_joint(self, x, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens, comb_out=None,
-        shared=None, post_norm=None):
+    def _run_joint(self, x, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens, shared=None):
         if not 0 <= run_tokens <= self.mtpr:
             raise ValueError(f"run_tokens={run_tokens} outside [0, {self.mtpr}]")
         if not run_tokens <= max_tokens <= self.mtpr:
             raise ValueError(f"max_tokens={max_tokens} must be in [{run_tokens}, {self.mtpr}]")
         config = self.launch_config(max_tokens)
         self._active_config = config
+        out = comb_out = None
         if shared is not None:
-            # The dense launches write the rows (None), or this call's kernel computes them (shared_fused).
+            # The call's own output (slice_output=False: the capacity's rows, those past this rank's undefined),
+            # whose rows hold the shared expert's before the combine adds the routed sum: this call's kernel
+            # computes the first sh_rows of them (shared_fused), the dense launches ahead of it the others.
+            out = torch.empty((run_tokens if slice_output else self.mtpr, self.model_dim), dtype=torch.bfloat16,
+                device=self.dev)
+            comb_out = out[:run_tokens]
             sh_split = self._shared_fused_split(config, run_tokens)
-            if sh_split:
-                comb_out = torch.empty((run_tokens, self.model_dim), dtype=torch.bfloat16, device=self.dev)
-                sh_rows = self._shared_kernel_rows(config, run_tokens, sh_split)
-                if sh_rows < run_tokens:
-                    with torch.cuda.stream(torch_stream(stream)):
-                        self._shared_dense(shared, run_tokens, sh_rows, comb_out)
-                shared = (sh_split, shared, sh_rows)
-            else:
+            sh_rows = self._shared_kernel_rows(config, run_tokens, sh_split) if sh_split else 0
+            if sh_rows < run_tokens:
                 with torch.cuda.stream(torch_stream(stream)):
-                    comb_out = self._shared_dense(shared, run_tokens)
-                shared = None
+                    self._shared_dense(shared, run_tokens, sh_rows, comb_out)
+            shared = (sh_split, shared, sh_rows) if sh_split else None
         self._run_fused(x, wts, scales, topk_ids, stream, config, comb_out=comb_out, shared=shared)
-        if comb_out is not None:
-            return comb_out
+        if out is not None:
+            return out
         out_tok = self.comb_op.combine_output(self.mtpr)
         return out_tok[:run_tokens] if slice_output else out_tok
 
@@ -7014,7 +7012,7 @@ class LargeMRuntime:
         for config in self._bucket_configs:
             self._run_fused(x_q, wts, scales, topk_ids, stream, config, preload=True)
             if shared:
-                # The shared_in calls' kernel (shared_add), and with shared_fused its variants of either K split.
+                # The shared_in calls' kernel (shared_add), and with shared_fused its variants of each K split.
                 self._run_fused(x_q, wts, scales, topk_ids, stream, config, preload=True, comb_out=x_bf16)
                 if config.gemm1_knobs.shared_fused:
                     for sh_split in LARGE_SHARED_KSPLITS:
@@ -7025,18 +7023,21 @@ class LargeMRuntime:
         """``max_tokens``: the call's row count on its largest EP rank, identical on every rank; it selects the
         launch config.
 
-        ``shared_in``: a weights.SharedExpertInput for which ``shared_in_ready`` holds. The output is then a new
-        ``[rows, model_dim]`` tensor, ``routed + shared`` bit for bit ``routed + shared_in.dense()``: the shared
-        expert's dense launches (the model's own) write their BF16 rows into it on the launch stream, or with
-        Gemm1Knobs.shared_fused the persistent kernel computes them itself (_shared_fused_split), and its
-        combine adds the routed sum. With an FP8 route the kernel reads ``shared_in``'s MXFP8 rows of x (the same
-        bits as its own quant) instead of quantizing x again."""
+        ``shared_in``: a weights.SharedExpertInput (ValueError past its limits, shared_in_limit_violation). The
+        output is then a new tensor of this rank's rows (slice_output=False: of the capacity's), ``routed +
+        shared``: with Gemm1Knobs.shared_fused the persistent kernel computes the shared expert's rows itself
+        (_shared_fused_split, _shared_kernel_rows), the dense launches ahead of it on the launch stream the
+        others, and its combine adds the routed sum. With an FP8 route the kernel reads ``shared_in``'s MXFP8 rows
+        of x (the same bits as its own quant) instead of quantizing x again. A rank without rows has none to add."""
         run_tokens = check_forward_inputs(
             x_bf16, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim, topk=self.topk, device=self.dev
         )
         if shared_in is not None:
-            if not self.shared_in_ready(run_tokens, shared_in):
-                raise ValueError("shared_in: this call cannot take the shared expert (see shared_in_ready)")
+            violation = shared_in.violation(run_tokens, model_dim=self.model_dim, inter_dim=self.inter_dim,
+                act=self.act, swiglu_limit=self.swiglu_limit, device=self.dev)
+            if violation is not None:
+                raise ValueError(f"shared_in: {violation}")
+        if shared_in is not None and run_tokens:
             with torch.cuda.stream(torch_stream(stream)):
                 if self._a_dtype == "fp8":
                     x_q = shared_in.x_fp8.view(torch.float8_e4m3fn).view(run_tokens, self.model_dim)
@@ -7045,7 +7046,8 @@ class LargeMRuntime:
                     x_q = self._quant_x[:run_tokens]
                     scales = self._quant_scale[:run_tokens]
                     per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype, out=(x_q, scales))
-            return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, True, max_tokens, shared=shared_in)
+            return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens,
+                shared=shared_in)
         # The quant kernel runs on the launch stream, ahead of the persistent kernel
         # that reads its output, into the runtime's own buffers (no allocation).
         x_q = self._quant_x[:run_tokens]
@@ -7056,24 +7058,10 @@ class LargeMRuntime:
         return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens,
             post_norm=post_norm)
 
-    def shared_in_ready(self, tokens: int, shared) -> bool:
-        """Whether a ``tokens``-row call takes ``shared`` (a weights.SharedExpertInput) in its combine: a V4.1-Flash
-        main-model layout and the tensors in the layout the dense launches read (AITER_MEGA_SHARED_IN is MegaMoEV2's
-        switch, not read here)."""
-        return (
-            self._shared_in
-            and 0 < tokens <= self.mtpr
-            and shared.fits(tokens, self.model_dim, self.inter_dim, self.dev)
-        )
-
     def _shared_fused_split(self, config, tokens: int) -> int:
-        """The GEMM1 K split (1 or 2) with which ``config``'s kernel computes the shared expert of a ``tokens``-row
-        call (Gemm1Knobs.shared_fused), bit for bit the dense launches; 0: the dense launches run (the knob
-        is off, the config is not an 8-wave one, or the dense tuned table runs a split the tiles do not reproduce
-        at that row count)."""
-        if not config.gemm1_knobs.shared_fused or self._sh_workspace is None or config.gemm1.num_waves != 8:
-            return 0
-        if not shared_plan_enabled():
+        """The GEMM1 K split (LARGE_SHARED_KSPLITS, dense_gate_up_ksplit) with which ``config``'s kernel computes the
+        shared expert of a ``tokens``-row call (Gemm1Knobs.shared_fused); 0: the config runs the dense launches."""
+        if not config.gemm1_knobs.shared_fused:
             return 0
         return dense_gate_up_ksplit(tokens, self.model_dim, self.inter_dim, LARGE_SHARED_KSPLITS)
 
@@ -7090,10 +7078,10 @@ class LargeMRuntime:
             return tokens
         return rows
 
-    def _shared_dense(self, shared, rows, start=0, out=None):
+    def _shared_dense(self, shared, rows, start, out):
         """The shared expert's dense launches, the model's own: group-32 MXFP8 gate_up GEMM on (16, 16)-
-        preshuffled weights, clamped SiLU-mul, MXFP8 quant, down GEMM; returns the BF16 rows. ``start`` / ``out``:
-        only the rows from ``start``, into those rows of ``out``."""
+        preshuffled weights, clamped SiLU-mul, MXFP8 quant, down GEMM; the BF16 rows from ``start`` of the call's
+        ``rows`` into those rows of ``out``."""
         from aiter import silu_and_mul
         from aiter.ops.gemm_op_a8w8 import (
             gemm_a8w8_blockscale,
@@ -7111,15 +7099,10 @@ class LargeMRuntime:
         mid = torch.empty((rows, self.inter_dim), dtype=torch.bfloat16, device=self.dev)
         silu_and_mul(mid, gate_up, self.swiglu_limit)
         mid_q, mid_scale = per_1x32_mx_quant(mid, quant_mode="fp8")
-        if out is not None:
-            return gemm_a8w8_blockscale_bpreshuffle(
-                mid_q, shared.down.view(f8).view(self.model_dim, self.inter_dim), mid_scale.view(e8),
-                shared.down_scale.view(e8).view(self.model_dim // 32, self.inter_dim // 32),
-                dtype=torch.bfloat16, out=out[start:])
-        return gemm_a8w8_blockscale(
+        gemm_a8w8_blockscale_bpreshuffle(
             mid_q, shared.down.view(f8).view(self.model_dim, self.inter_dim), mid_scale.view(e8),
             shared.down_scale.view(e8).view(self.model_dim // 32, self.inter_dim // 32),
-            dtype=torch.bfloat16, isBpreshuffled=True)
+            dtype=torch.bfloat16, out=out[start:])
 
     __call__ = forward
 

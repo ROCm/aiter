@@ -3,8 +3,8 @@
 """Path `mega_moe_v2`: `MegaMoEV2.forward` (gfx950, EP).
 
 The plan is one segment, `mega_moe_v2`, over the instance: `forward` runs its steps in
-legacy's order (the call's fused route, the shared expert's handling, the launch
-stream, then the route's runtime), with the instance's own kernels. `claims`: a gfx950
+legacy's order (the call's fused route, the launch stream, then the route's runtime,
+with `shared_in` in its kernel), with the instance's own kernels. `claims`: a gfx950
 device; elsewhere the call stays legacy.
 
 `MegaMoEV2Template` serves the segment to `MoeEngine` with one instance and a caller's
@@ -26,7 +26,6 @@ from ..segments.mega_moe_v2 import (
     MegaMoEV2Segment,
     MegaV2Spec,
     _config,
-    _mega,
     structure,
 )
 
@@ -52,60 +51,29 @@ def forward(segment: MegaMoEV2Segment, call):
     """`MegaMoEV2.forward` over the segment, in its order (`call`: the hook's arguments
     by name)."""
     route = segment.route(int(call["x"].shape[0]), call["max_tokens"])
-    if call["shared_in"] is not None:
-        return _forward_shared(segment, route, call)
-    return _forward_route(segment, route, call, call["stream"])
+    return _forward_route(segment, route, call)
 
 
-def _forward_shared(segment, route, call):
-    """The shared expert in the route's kernel where it takes it, else its dense rows
-    added to the routed ones; every launch on the call's stream."""
+def _forward_route(segment, route, call):
+    """The route's launches (with `shared_in`, the shared expert in them) on the call's
+    stream."""
     cfg = _config()
     x, wts, ids, shared_in = call["x"], call["wts"], call["topk_ids"], call["shared_in"]
     slice_output = call["slice_output"]
-    rows = int(x.shape[0])
     kind, capacity = route
-    fused = _mega().shared_in_enabled()
     with torch.cuda.stream(_torch_stream(call["stream"])):
-        if fused and kind == cfg.ROUTE_SMALL_M:
-            runtime = segment.small_m(capacity)
-            if runtime.shared_in_ready(rows, shared_in):
-                return runtime.forward(
-                    x, wts, ids, slice_output=slice_output, shared_in=shared_in
-                )
-        elif (
-            fused
-            and kind == cfg.ROUTE_LARGE_M
-            and slice_output
-            and segment.large_m().shared_in_ready(rows, shared_in)
-        ):
+        if kind == cfg.ROUTE_LARGE_M:
             return segment.large_m().forward(
                 x,
                 wts,
                 ids,
-                slice_output=True,
+                slice_output=slice_output,
                 max_tokens=call["max_tokens"],
                 shared_in=shared_in,
             )
-        shared = shared_in.dense() if rows else None
-        out = _forward_route(segment, route, call, None)
-        if shared is not None:
-            out[:rows].add_(shared)
-        return out
-
-
-def _forward_route(segment, route, call, stream):
-    """The route's launches on `stream` (None: the current one)."""
-    cfg = _config()
-    x, wts, ids = call["x"], call["wts"], call["topk_ids"]
-    slice_output = call["slice_output"]
-    kind, capacity = route
-    with torch.cuda.stream(_torch_stream(stream)):
-        if kind == cfg.ROUTE_LARGE_M:
-            return segment.large_m().forward(
-                x, wts, ids, slice_output=slice_output, max_tokens=call["max_tokens"]
-            )
-        return segment.small_m(capacity).forward(x, wts, ids, slice_output=slice_output)
+        return segment.small_m(capacity).forward(
+            x, wts, ids, slice_output=slice_output, shared_in=shared_in
+        )
 
 
 def run(call):
