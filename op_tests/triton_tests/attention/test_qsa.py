@@ -955,6 +955,54 @@ def test_qsa_bf16_gqa_reference(heads, kv_heads, batch, query_tokens, page_size)
 
 
 @pytest.mark.parametrize("heads,kv_heads", _QWEN4_GQA_HEADS)
+@pytest.mark.parametrize("query_tokens", [1, 4], ids=["decode", "verify"])
+@pytest.mark.parametrize("page_size", [1, 16, 64])
+def test_qsa_bf16_gqa_prefetch_reference(
+    heads, kv_heads, query_tokens, page_size, monkeypatch
+):
+    from aiter.ops.triton.attention import qsa
+
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("the packaged prefetch configuration requires gfx942")
+    device = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if device.gcnArchName.split(":")[0] != "gfx942":
+        pytest.skip("the packaged prefetch configuration requires gfx942")
+
+    torch.manual_seed(321)
+    batch, context = 8, 8000
+    pages = batch * triton.cdiv(context, page_size)
+    q, selected, table, requests = _make_bf16_gqa_metadata(
+        batch, query_tokens, heads, page_size, context, pages
+    )
+    k = torch.randn(
+        pages, page_size, kv_heads, 256, dtype=torch.bfloat16, device="cuda"
+    )
+    v = torch.randn_like(k)
+    launches = []
+
+    def observe_prefetch(*args, **kwargs):
+        launches.append((kwargs["PREFETCH_INDICES"], kwargs["PRELOAD_WIDTH"]))
+
+    # Observe the real launch without replacing the kernel or stopping execution.
+    kernel = qsa._qsa_sparse_paged_gqa_kernel
+    kernel.add_pre_run_hook(observe_prefetch)
+    try:
+        # Use the shipped 80-CU config on any gfx942 CI GPU; keep its real ISA.
+        with qsa_config_device(monkeypatch):
+            actual = qsa.qsa_sparse_paged_gqa(q, k, v, selected, table, requests)
+            torch.cuda.synchronize()
+    finally:
+        kernel.pre_run_hooks.remove(observe_prefetch)
+
+    assert len(launches) == 1
+    prefetch, preload_width = launches[0]
+    assert prefetch is True
+    assert preload_width > 0
+    expected = _bf16_gqa_reference(q, k, v, selected, table, requests)
+    torch.testing.assert_close(actual.float(), expected, atol=3e-3, rtol=2e-2)
+
+
+@pytest.mark.parametrize("heads,kv_heads", _QWEN4_GQA_HEADS)
 @pytest.mark.parametrize("splits", [1, 2, 4, 8, 16, 32, 64])
 def test_qsa_bf16_gqa_splits_and_masks(heads, kv_heads, splits):
     from aiter.ops.triton.attention.qsa import qsa_sparse_paged_gqa
