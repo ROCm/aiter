@@ -6420,10 +6420,8 @@ class LargeMRuntime:
             raise ValueError("swiglu_limit must be non-negative")
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
         self.act = act
-        # shared_in (within shared_in_limit_violation's limits): the combine adds the routed sum to the shared expert.
-        self._shared_in = shared_in_limit_violation(
-            model_dim=self.model_dim, inter_dim=self.inter_dim, act=self.act, swiglu_limit=self.swiglu_limit
-        ) is None
+        # shared_in's workspace and kernel variants: none until prepare_shared_in().
+        self._shared_ready = False
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
         self.dev = torch.device("cuda", rank if device is None else device)
         self.max_recv = self.world_size * self.mtpr
@@ -6455,16 +6453,8 @@ class LargeMRuntime:
         # launch (_bind_fused_launch). MegaMoEV2 rebinds weights by assigning the weight attributes, not
         # through bind_weights(), so the key carries the pointers the cached launch captured.
         self._launch_cache = {}
-        # shared_fused (rank-local): the sync words and the shared expert's activation, in 64-row m-tiles.
+        # shared_fused's workspace (prepare_shared_in).
         self._sh_workspace = None
-        if self._shared_in and any(c.gemm1_knobs.shared_fused for c in self._bucket_configs):
-            sh_rows = ceildiv(self.mtpr, max(_SH_TILE_ROWS)) * max(_SH_TILE_ROWS)
-            self._sh_workspace = (
-                torch.zeros(_sh_tile_done(self.mtpr) + sh_rows // min(_SH_TILE_ROWS), dtype=torch.int32,
-                    device=self.dev),
-                torch.zeros(sh_rows * self.inter_dim, dtype=torch.uint8, device=self.dev),
-                torch.zeros(sh_rows * self.inter_dim // 32, dtype=torch.uint8, device=self.dev),
-            )
         self._active_layer_slot = 0
         self.w2 = w2
         self.w2_scale = w2_scale
@@ -6985,8 +6975,35 @@ class LargeMRuntime:
         }
         return gemm1, kw
 
+    def prepare_shared_in(self) -> None:
+        """Make this runtime serve forward(shared_in=), once: allocate the workspace of the shared_fused configs'
+        kernels (rank-local: the sync words and the shared expert's activation, in m-tiles of up to 128 rows) and have
+        preload_aot_bundle() load the shared_in kernels too. A forward with shared_in calls it; inside a graph capture
+        it cannot allocate (RuntimeError). ValueError past shared_in_limit_violation's limits."""
+        if self._shared_ready:
+            return
+        violation = shared_in_limit_violation(
+            model_dim=self.model_dim, inter_dim=self.inter_dim, act=self.act, swiglu_limit=self.swiglu_limit
+        )
+        if violation is not None:
+            raise ValueError(f"shared_in: {violation}")
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("shared_in is first used inside a graph capture: call prepare_shared_in() before it")
+        if any(c.gemm1_knobs.shared_fused for c in self._bucket_configs):
+            sh_rows = ceildiv(self.mtpr, max(_SH_TILE_ROWS)) * max(_SH_TILE_ROWS)
+            self._sh_workspace = (
+                torch.zeros(_sh_tile_done(self.mtpr) + sh_rows // min(_SH_TILE_ROWS), dtype=torch.int32,
+                    device=self.dev),
+                torch.zeros(sh_rows * self.inter_dim, dtype=torch.uint8, device=self.dev),
+                torch.zeros(sh_rows * self.inter_dim // 32, dtype=torch.uint8, device=self.dev),
+            )
+            # The launches may run on another stream than the one that zeroed the workspace.
+            torch.cuda.synchronize()
+        self._shared_ready = True
+
     def preload_aot_bundle(self):
-        """Load the quant and persistent kernels without GPU dispatch."""
+        """Load the quant and persistent kernels without GPU dispatch (after prepare_shared_in(): also the shared_in
+        calls' kernels)."""
         stream = fx.Stream(torch.cuda.current_stream().cuda_stream)
         # Two rows: a unit dimension would record a stride signature real inputs never match.
         rows = 2
@@ -6999,7 +7016,7 @@ class LargeMRuntime:
         )
         wts = torch.empty((rows, self.topk), dtype=torch.float32, device=self.dev)
         topk_ids = torch.empty((rows, self.topk), dtype=torch.int32, device=self.dev)
-        shared = self._shared_in
+        shared = self._shared_ready
         if shared:
             # The MXFP8 quant of the shared expert's SiLU-mul rows (shared_in's dense launches).
             mid = torch.empty((rows, self.inter_dim), dtype=torch.bfloat16, device=self.dev)
@@ -7037,6 +7054,7 @@ class LargeMRuntime:
                 act=self.act, swiglu_limit=self.swiglu_limit, device=self.dev)
             if violation is not None:
                 raise ValueError(f"shared_in: {violation}")
+            self.prepare_shared_in()
         if shared_in is not None and run_tokens:
             with torch.cuda.stream(torch_stream(stream)):
                 if self._a_dtype == "fp8":

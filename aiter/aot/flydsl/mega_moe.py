@@ -6,8 +6,10 @@
 """AOT pre-compilation for the MegaMoE A8W4 and A4W4 deployment profiles.
 
 Each job builds the runtime's own ``MegaMoEV2`` for a deployment profile and
-calls its ``preload_aot_bundles()``. The kernels take the rank at launch, so
-rank 0's instance builds the kernels of every rank. The runtime derives its
+calls its ``preload_aot_bundles()`` (after ``prepare_shared_in()`` for a
+profile whose calls pass ``shared_in``, so its shared-expert kernels too).
+The kernels take the rank at launch, so rank 0's instance builds the kernels
+of every rank. The runtime derives its
 fused routes, sizes its buffers and loads every production kernel of its
 small- and large-input routes itself; inside
 :func:`aiter.aot.flydsl.dry_run.dry_run` those kernels are compiled into the
@@ -162,12 +164,12 @@ def default_jobs(
     situ_beta=1.0,
     situ_linear_beta=1.0,
     combine_wire="auto",
-    post_gemm2_rmsnorm=False,
-    post_gemm2_rms_zero_centered=False,
-    w1_gate_up="interleaved",
+    shared_in=False,
 ):
     """One job per (max tokens per rank, experts per rank, quant); the kernels
-    take the rank at launch, so one job serves every rank."""
+    take the rank at launch, so one job serves every rank. ``shared_in``: the
+    profile's calls pass ``shared_in`` (its shared-expert kernels are built
+    too)."""
     shape_suffix = ""
     if (world_size, topk, model_dim, inter_dim) != (
         WORLD_SIZE,
@@ -200,9 +202,7 @@ def default_jobs(
             "situ_beta": situ_beta,
             "situ_linear_beta": situ_linear_beta,
             "combine_wire": combine_wire,
-            "post_gemm2_rmsnorm": post_gemm2_rmsnorm,
-            "post_gemm2_rms_zero_centered": post_gemm2_rms_zero_centered,
-            "w1_gate_up": w1_gate_up,
+            "shared_in": shared_in,
         }
         for mtpr in mtprs
         for experts_per_rank in experts_per_ranks
@@ -226,8 +226,10 @@ def production_jobs(
     layers' topk-3 instances on each of those EP widths
     (``V41_FLASH_DRAFT_MTPRS``), V4.1-Flash prefill with redundant experts
     (``v41_flash_redundant_mtprs``), Kimi-K2.6 (a8w4 in ``quants`` only),
-    MiniMax-M3.1 EP4 (``m31_mtprs``), Muse Spark (a4w4 in ``quants`` only,
-    ``muse_spark_mtprs``) and DeepSeek-R1 / V3.
+    MiniMax-M3.1 EP4 (``m31_mtprs``), DeepSeek-R1 / V3 and Muse Spark (a4w4 in
+    ``quants`` only, ``muse_spark_mtprs``). The V4.1-Flash target layers'
+    profiles pass ``shared_in`` (ATOM's ``attach_mega_shared_expert``); the
+    draft layers and the other models keep their shared expert apart.
 
     Used by the default build so every profile is AOT-covered and none
     triggers an online JIT compile at serving time.
@@ -261,6 +263,7 @@ def production_jobs(
             model_dim=V41_FLASH_MODEL_DIM,
             inter_dim=V41_FLASH_INTER_DIM,
             swiglu_limit=swiglu_limit,
+            shared_in=True,
         )
         jobs += default_jobs(
             V41_FLASH_DRAFT_MTPRS,
@@ -281,6 +284,7 @@ def production_jobs(
             model_dim=V41_FLASH_MODEL_DIM,
             inter_dim=V41_FLASH_INTER_DIM,
             swiglu_limit=swiglu_limit,
+            shared_in=True,
         )
     jobs += default_jobs(
         mtprs,
@@ -452,6 +456,8 @@ def compile_one_config(**job):
                 combine_wire=job["combine_wire"],
                 **_weights(job, device),
             )
+            if job["shared_in"]:
+                moe.prepare_shared_in()
             moe.preload_aot_bundles()
         result["compile_time"] = time.time() - started
     except Exception as error:  # noqa: BLE001
@@ -497,6 +503,11 @@ def main():
     # max tokens a rank above 1024).
     parser.add_argument(
         "--combine-wire", default="auto", choices=("auto", "bf16", "fp8")
+    )
+    parser.add_argument(
+        "--shared-in",
+        action="store_true",
+        help="the profile's calls pass shared_in: build its shared-expert kernels too",
     )
     parser.add_argument(
         "--quant",
@@ -553,6 +564,7 @@ def main():
             situ_beta=args.situ_beta,
             situ_linear_beta=args.situ_linear_beta,
             combine_wire=args.combine_wire,
+            shared_in=args.shared_in,
         )
     results = run_jobs_parallel(compile_one_config, jobs)
     failed = sum(result["compile_time"] is None for result in results)

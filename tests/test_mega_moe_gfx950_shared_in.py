@@ -393,6 +393,7 @@ def _small_runtime(configs):
         w2_scale=None,
         _idle_inputs=_inputs(1),
         w2_dispatch_table=lambda *a: None,
+        prepare_shared_in=lambda: None,
         _select_config=lambda rows: configs[
             nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS)
         ],
@@ -567,6 +568,7 @@ def test_large_route_takes_shared_in(
         _a_dtype="fp8",
         _g1_scale_dim=MODEL_DIM // 32,
         launch_config=lambda max_tokens: config,
+        prepare_shared_in=lambda: None,
         dense=[],
         fused=[],
     )
@@ -593,6 +595,74 @@ def test_large_route_takes_shared_in(
         LargeMRuntime.forward(
             stub, *_inputs(600), max_tokens=700, shared_in=_shared(599)
         )
+
+
+def test_shared_in_is_prepared_on_first_use(monkeypatch):
+    """A runtime holds no shared_in workspace and preloads no shared_in kernel until prepare_shared_in(), which the
+    first forward with shared_in calls; it then points every dispatch table at the workspace, in place.
+    """
+    monkeypatch.setattr(small.torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setattr(small.torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        small.torch.cuda, "current_stream", lambda: types.SimpleNamespace(cuda_stream=0)
+    )
+    monkeypatch.setattr(small.fx, "Stream", lambda s: s)
+    configs = _configs(512, 8, 48)
+    stub = _small_runtime(configs)
+    table = torch.zeros(small.DISPATCH_TABLE_SIZE, dtype=torch.int64)
+    stub.__dict__.update(
+        _shared_ready=False,
+        _g1_dispatch_workspace={},
+        _g1_disp_template=[0] * small.DISPATCH_TABLE_SIZE,
+        _g1_disp_by_w2={"w2": table},
+    )
+    for name in ("prepare_shared_in", "preload_aot_bundle"):
+        setattr(stub, name, types.MethodType(getattr(SmallMRuntime, name), stub))
+
+    def preloaded():
+        stub._launch.calls = []
+        SmallMRuntime.preload_aot_bundle(stub)
+        return {kw["shared_ksplit"] for *_, kw in stub._launch.calls}
+
+    assert preloaded() == {0} and not stub._g1_dispatch_workspace
+    SmallMRuntime.forward(stub, *_inputs(0), stream="s", shared_in=_shared(0))
+    workspace = stub._g1_dispatch_workspace
+    assert set(workspace) == {"sh_sync", "sh_act", "sh_act_scale"}
+    assert workspace["sh_act"].numel() == 512 * INTER_DIM
+    for slot in (DispatchSlot.SH_SYNC, DispatchSlot.SH_ACT, DispatchSlot.SH_ACT_SCALE):
+        ptr = workspace[slot.name.lower()].data_ptr()
+        assert stub._g1_disp_template[slot] == table[slot] == ptr
+    assert preloaded() == {0, *shared_expert.SHARED_KSPLITS}
+    stub.prepare_shared_in()
+    assert stub._g1_dispatch_workspace is workspace
+    # Large-input route: the workspace of its shared_fused kernels; none inside a graph capture.
+    config = select_fused_config(
+        16384,
+        16384,
+        world_size=4,
+        experts_per_rank=96,
+        model_dim=MODEL_DIM,
+        inter_dim=INTER_DIM,
+        quant="a8w4",
+    )
+    assert config.gemm1_knobs.shared_fused
+    stub = types.SimpleNamespace(
+        mtpr=16384,
+        model_dim=MODEL_DIM,
+        inter_dim=INTER_DIM,
+        act="silu",
+        swiglu_limit=7.0,
+        dev=CPU,
+        _bucket_configs=(config,),
+        _shared_ready=False,
+        _sh_workspace=None,
+    )
+    LargeMRuntime.prepare_shared_in(stub)
+    assert stub._shared_ready and stub._sh_workspace[1].numel() == 16384 * INTER_DIM
+    monkeypatch.setattr(small.torch.cuda, "is_current_stream_capturing", lambda: True)
+    stub = types.SimpleNamespace(**{**stub.__dict__, "_shared_ready": False})
+    with pytest.raises(RuntimeError, match="graph capture"):
+        LargeMRuntime.prepare_shared_in(stub)
 
 
 def test_megamoev2_passes_shared_in_to_the_route(monkeypatch):

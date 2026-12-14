@@ -2401,11 +2401,8 @@ class SmallMRuntime:
         tok_done_block_n = {config.gemm2.block_n for config in self._configs.values() if config.gemm1_knobs.tok_done}
         assert len(tok_done_block_n) <= 1, f"tok_done buckets disagree on the GEMM2 block_n: {tok_done_block_n}"
         self._protocol = self._configs[1].gemm1_knobs
-        # shared_in (within shared_in_limit_violation's limits): the kernel variants that compute the shared expert
-        # too, and their workspace.
-        self._shared_in = shared_in_limit_violation(
-            model_dim=self.model_dim, inter_dim=self.inter_dim, act=self.act, swiglu_limit=self.swiglu_limit
-        ) is None
+        # shared_in's workspace and kernel variants: none until prepare_shared_in().
+        self._shared_ready = False
         # The combine reducers run at the end of the kernel on a fully resident grid, so they are not bounded by
         # one XCD's residency.
         self._reducers = _COMBINE_REDUCERS
@@ -2516,12 +2513,6 @@ class SmallMRuntime:
             "send_cnt": zeros(self.experts + 1),
         }
         workspace["count_done"] = _zeroed_sym((2 * self.world_size,), torch.int32)
-        if self._shared_in:
-            # shared_in (rank-local): the sync words and the shared expert's activation (m-tiles of up to 64 rows).
-            sh_rows = ceildiv(self.mtpr, 64) * 64
-            workspace["sh_sync"] = zeros(_sh_sync_words(self.mtpr))
-            workspace["sh_act"] = zeros(sh_rows * self.inter_dim, torch.uint8)
-            workspace["sh_act_scale"] = zeros(sh_rows * self.inter_dim // 32, torch.uint8)
         if self._protocol.tok_counters:
             # Two parity halves of per-token GEMM2 completion counts, reached through each peer's FC_INP.
             workspace["tok_done"] = _zeroed_sym((2 * self.mtpr,), torch.int32)
@@ -2592,9 +2583,6 @@ class SmallMRuntime:
                 assert peer_tok - peer_inp == tok_off, "tok_done is not heap-symmetric"
             table[DispatchSlot.TOK_DONE_OFF] = tok_off
         table[DispatchSlot.TOKEN_ROWS], table[DispatchSlot.TOKEN_SCALES] = self._g1_token_offsets
-        if self._shared_in:
-            for slot in ("sh_sync", "sh_act", "sh_act_scale"):
-                table[DispatchSlot[slot.upper()]] = workspace[slot].data_ptr()
         self._g1_disp_template = table
         self._g1_disp = torch.tensor(table, dtype=torch.int64, device=self.dev)
         self._g1_disp_by_w2[(self.w2.data_ptr(), self.w2_scale.data_ptr())] = self._g1_disp
@@ -2612,6 +2600,35 @@ class SmallMRuntime:
             disp = torch.tensor(table, dtype=torch.int64, device=self.dev)
             self._g1_disp_by_w2[key] = disp
         return disp
+
+    def prepare_shared_in(self) -> None:
+        """Make this runtime serve forward(shared_in=), once: allocate shared_in's workspace (rank-local: the sync
+        words and the shared expert's activation, in m-tiles of up to 64 rows), point the dispatch tables at it, and
+        have preload_aot_bundle() load the shared_in variants too. A forward with shared_in calls it; inside a graph
+        capture it cannot allocate (RuntimeError). ValueError past shared_in_limit_violation's limits."""
+        if self._shared_ready:
+            return
+        violation = shared_in_limit_violation(
+            model_dim=self.model_dim, inter_dim=self.inter_dim, act=self.act, swiglu_limit=self.swiglu_limit
+        )
+        if violation is not None:
+            raise ValueError(f"shared_in: {violation}")
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("shared_in is first used inside a graph capture: call prepare_shared_in() before it")
+        workspace = self._g1_dispatch_workspace
+        sh_rows = ceildiv(self.mtpr, 64) * 64
+        workspace["sh_sync"] = torch.zeros(_sh_sync_words(self.mtpr), dtype=torch.int32, device=self.dev)
+        workspace["sh_act"] = torch.zeros(sh_rows * self.inter_dim, dtype=torch.uint8, device=self.dev)
+        workspace["sh_act_scale"] = torch.zeros(sh_rows * self.inter_dim // 32, dtype=torch.uint8, device=self.dev)
+        for slot in (DispatchSlot.SH_SYNC, DispatchSlot.SH_ACT, DispatchSlot.SH_ACT_SCALE):
+            ptr = workspace[slot.name.lower()].data_ptr()
+            self._g1_disp_template[slot] = ptr
+            # In place: a captured graph keeps the table it was captured with.
+            for disp in self._g1_disp_by_w2.values():
+                disp[slot] = ptr
+        # The launches may run on another stream than the one that zeroed the workspace.
+        torch.cuda.synchronize()
+        self._shared_ready = True
 
     def bind_weights(self, w1, w1_scale, w2, w2_scale) -> None:
         """Bind layer weights.
@@ -2719,15 +2736,15 @@ class SmallMRuntime:
         # fmt: on
 
     def preload_aot_bundle(self):
-        """Load the kernel of every token bucket this runtime selects, without GPU dispatch (with shared_in: also
-        the shared_in variants the buckets can take)."""
+        """Load the kernel of every token bucket this runtime selects, without GPU dispatch (after
+        prepare_shared_in(): also the shared_in variants the buckets can take)."""
         stream = fx.Stream(torch.cuda.current_stream().cuda_stream)
         x_bf16, wts, topk_ids = self._idle_inputs
         seen = set()
         for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= self.mtpr):
             config = self._select_config(bucket)
             variants = [(config, 0, ())]
-            if self._shared_in:
+            if self._shared_ready:
                 # Buckets that share a config may still take different shared_in tiles (by their rows).
                 sh_config = self._shared_config(config)
                 sh_variants = shared_variants(bucket, self.mtpr)
@@ -2756,6 +2773,7 @@ class SmallMRuntime:
                 act=self.act, swiglu_limit=self.swiglu_limit, device=self.dev)
             if violation is not None:
                 raise ValueError(f"shared_in: {violation}")
+            self.prepare_shared_in()
         if run_tokens == 0:
             x_bf16, wts, topk_ids = self._idle_inputs
         if stream is None:

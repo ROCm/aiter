@@ -337,8 +337,18 @@ class MegaMoEV2:
         self.select_layer_state(layer_slot)
 
 
+    def prepare_shared_in(self) -> None:
+        """Make every route serve forward(shared_in=): allocate its shared-expert workspace (rank-local, so ranks
+        need not call it together) and have preload_aot_bundles() load its shared_in kernels too. An instance
+        never called with shared_in holds neither. The first forward with shared_in calls it; that forward must not
+        be inside a graph capture (RuntimeError), else call this before the capture. ValueError past the shared
+        expert's limits (weights.shared_in_limit_violation)."""
+        for runtime in self._fused_runtimes():
+            runtime.prepare_shared_in()
+
     def preload_aot_bundles(self):
-        """Load the small- and large-input kernels this instance built.
+        """Load the small- and large-input kernels this instance built (after prepare_shared_in(): with their
+        shared_in kernels).
 
         Building an instance never preloads; without this call each kernel loads
         at its first launch."""
@@ -450,8 +460,11 @@ class MegaMoEV2:
         tuned gate_up kernel's K split is one the tiles reproduce and the dense
         down kernel is unsplit (shared_expert.dense_gate_up_ksplit), else within
         its rounding. A shared expert past the kernels' limits raises ValueError
-        (weights.shared_in_limit_violation).
+        (weights.shared_in_limit_violation). The first call with ``shared_in``
+        prepares the routes for it (prepare_shared_in).
         """
+        if shared_in is not None:
+            self.prepare_shared_in()
         out = self._moev2(x_bf16, wts, topk_ids, stream, slice_output, max_tokens, shared_in)
         if out is not None:
             return out

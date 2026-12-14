@@ -88,6 +88,9 @@ class _Small:
     def w2_dispatch_table(self, w2, w2_scale):
         self.log.append(("small_m.w2_dispatch_table", self.mtpr))
 
+    def prepare_shared_in(self):
+        pass
+
 
 class _Large:
     def __init__(self, log, mtpr):
@@ -109,6 +112,9 @@ class _Large:
              max_tokens, _value(shared_in))
         )  # fmt: skip
         return _out(self.log, x_bf16.shape[0])
+
+    def prepare_shared_in(self):
+        pass
 
 
 class _Shared:
