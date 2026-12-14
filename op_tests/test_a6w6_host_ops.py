@@ -169,7 +169,7 @@ def test_norm_quant(rows, add_one):
     import flydsl.expr as fx
 
     from aiter.ops.flydsl.a6w6_host_ops import a6w6_host_linear, norm_quant
-    from aiter.ops.flydsl.kernels.residual_norm_quant import compile_residual_norm_quant
+    from aiter.ops.flydsl.kernels.norm_quant import compile_norm_quant
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
     from aiter.ops.gemm_op_a6w6 import mxfp6_gemm_pack_size
 
@@ -184,13 +184,10 @@ def test_norm_quant(rows, add_one):
         for s in mxfp6_gemm_pack_size(rows, d)
     )
     _run_compiled(
-        compile_residual_norm_quant(d, eps, residual=False, add_one=add_one),
-        0,
+        compile_norm_quant(d, eps, add_one=add_one),
         x.data_ptr(),
-        0,
         mul.data_ptr(),
         add.data_ptr(),
-        0,
         want[0].data_ptr(),
         want[1].data_ptr(),
         rows,

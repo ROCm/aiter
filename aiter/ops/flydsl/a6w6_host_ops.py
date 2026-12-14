@@ -135,9 +135,9 @@ def a6w6_host_linear_to_a(
 
 @per_device_cache
 def _norm_quant(d, eps, add_one):
-    from .kernels.residual_norm_quant import compile_residual_norm_quant
+    from .kernels.norm_quant import compile_norm_quant
 
-    return compile_residual_norm_quant(d, eps, residual=False, add_one=add_one)
+    return compile_norm_quant(d, eps, add_one=add_one)
 
 
 def norm_quant(x, mul, add, *, eps, add_one=False):
@@ -156,15 +156,11 @@ def norm_quant(x, mul, add, *, eps, add_one=False):
     sizes = mxfp6_gemm_pack_size(rows, d)
     packed = torch.empty(sizes[0], dtype=torch.uint8, device=x.device)
     scale = torch.empty(sizes[1], dtype=torch.uint8, device=x.device)
-    # Without the residual, the launcher's x, gate and residual output stay null.
     _run_compiled(
         _norm_quant(d, float(eps), bool(add_one)),
-        0,
         x.data_ptr(),
-        0,
         mul.data_ptr(),
         add.data_ptr(),
-        0,
         packed.data_ptr(),
         scale.data_ptr(),
         rows,
