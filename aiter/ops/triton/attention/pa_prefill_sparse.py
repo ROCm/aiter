@@ -238,10 +238,9 @@ def pa_prefill_sparse(
             kv_indices_extend,
             kv_indptr_extend,
         )
-        # The single-pass kernel takes every call it serves, at any T:
-        # `mla_gluon` adds the sink once per key split, leaves rows without
-        # keys unwritten when it runs one split, and at H=64 asserts unless T
-        # is a multiple of 64 and gets rows with few keys wrong.
+        # The single-pass kernel takes every call it serves, at any T. At
+        # H=64, `mla_gluon` asserts unless T is a multiple of 64 and gets rows
+        # with few keys wrong.
         if _single_pass_unsupported(q, unified_kv, has_invalid, softmax_scale) is None:
             _single_pass_prefill(
                 q,
