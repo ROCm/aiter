@@ -2210,11 +2210,14 @@ def print_and_save_results(
 
     df = pd.DataFrame(results)
 
-    # Exclude metric columns and rope_total_flops from Int64 conversion
+    # Exclude metric columns and float-valued columns from Int64 conversion.
+    # routed_scaling_factor is a real float (1.5, 2.5). Any other numeric column
+    # is cast only when every value is a whole number, as the cast fails on 1.5.
     metric_cols = {"time", "throughput", "bandwidth"}
     cols = df.select_dtypes(include="number").columns.difference(
-        metric_cols | {"rope_total_flops"}
+        metric_cols | {"rope_total_flops", "routed_scaling_factor"}
     )
+    cols = [c for c in cols if (df[c].dropna() % 1 == 0).all()]
     df[cols] = df[cols].astype("Int64")
 
     unit = {"time": "ms", "throughput": "tflops", "bandwidth": "GBps"}
