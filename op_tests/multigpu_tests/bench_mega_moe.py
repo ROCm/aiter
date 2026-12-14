@@ -750,8 +750,10 @@ class DeviceMoEPipeline:
         fp8_shared_weights=None,
         max_tokens_per_rank=None,
         recv_token_bound=None,
+        moe_only=False,
     ):
         self.dist_ctx = dist_ctx
+        self.moe_only = moe_only
         self.E, self.hdim, self.idim, self.topk = E, hdim, idim, topk
         self.spec = spec
         self.n_layers = n_layers
@@ -891,7 +893,7 @@ class DeviceMoEPipeline:
     # ---- one graph-capturable layer + full chain (calls grouped together) ---- #
     def _layer_step(self, x, layer_idx):
         ids, wts = self.routings[layer_idx]
-        xn = _rmsnorm(x)  # keep the quantized activations in range across 61 layers
+        xn = x if self.moe_only else _rmsnorm(x)
         if self.n_layers != 1:
             # Later layers consume the previous output, so their shared inputs
             # cannot be prepared once outside this chained graph.
@@ -921,7 +923,7 @@ class DeviceMoEPipeline:
                 else {}
             ),
         )
-        return x + y  # residual
+        return y if self.moe_only else x + y
 
     def _pipeline(self, x0):
         x = x0
@@ -943,7 +945,10 @@ class DeviceMoEPipeline:
         if self.n_layers == 1:
             # A single-layer MoE receives FP8 shared activations from upstream.
             # Preparation is outside both the captured graph and its timing.
-            self._quantize_shared_input(_rmsnorm(self.x0_static))
+            normalized = _rmsnorm(self.x0_static)
+            self._quantize_shared_input(normalized)
+            if self.moe_only:
+                self.x0_static = normalized.contiguous()
         # warmup on a side stream: primes fused_moe lru_cache + allocator.
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
@@ -1594,6 +1599,7 @@ def main():
             fp8_shared_weights=fp8_shared_weights,
             max_tokens_per_rank=max_tokens_per_rank,
             recv_token_bound=global_tokens,
+            moe_only=args.moe_only,
         )
         pipe.setup(x0)
         if args.acc_verify and not profile_pass:
@@ -1694,6 +1700,7 @@ def main():
                     "hidden": hdim,
                     "intermediate": idim,
                     "layers": n_layers,
+                    "timing_scope": "moe_only" if args.moe_only else "full_layer",
                     "warmup": args.warmup,
                     "iters": args.iters,
                     "min_us": stats["min"],
@@ -1718,7 +1725,10 @@ def main():
     if args.acc_verify:
         auto_tol = args.logits_tol is None
         ref = RefModel(w1_bf, w2_bf, sw1, sw2, spec, dev, fp8_shared_weights)
-        ref_out = ref.run(x0, ref_routings).float()
+        if args.moe_only:
+            ref_out = ref.layer(x0.float(), *ref_routings[0]).to(dtypes.bf16).float()
+        else:
+            ref_out = ref.run(x0, ref_routings).float()
         for row in summary_rows:
             label = mode_label(row["stage1_fused"], row["stage2_fused"])
             tol = (
@@ -1848,6 +1858,12 @@ def _parse_args():
         "zipf/zipf_rank; 0 is uniform",
     )
     p.add_argument("--layers", type=int, default=61, help="number of MoE layers")
+    p.add_argument(
+        "--moe_only",
+        action="store_true",
+        help="With --layers 1, normalize before graph capture and omit the residual. "
+        "Timing still includes graph launch and synchronization.",
+    )
     # The shared ubench data-init knobs: --data-init, --scale-init and --seed.
     # default_dist=norm reproduces the historical N(0,1)*0.1 weights, which is
     # what the _ACC_TOL budget was calibrated against.
@@ -1933,6 +1949,8 @@ def _parse_args():
         "Falls back to $COMBINE_QUANT.",
     )
     args = p.parse_args()
+    if args.moe_only and args.layers != 1:
+        p.error("--moe_only requires --layers 1")
     if any(count <= 0 for count in args.token_per_rank):
         p.error("-tpr counts must be positive")
     if args.fp8_shared_experts < 0:
