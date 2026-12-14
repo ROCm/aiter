@@ -366,10 +366,15 @@ def _is_flydsl_radix_topk_one_block_call_supported(
     values_signature: _TensorSignature | None,
     is_decode: bool,
     arch: str,
+    plane_width: int | None = None,
+    finite_only: bool = False,
 ) -> bool:
     if arch not in _FLYDSL_TOPK_ONE_BLOCK_ARCHES:
         return False
-    if logits_signature[0][1] > _MAX_ROW_ELEMENTS:
+    width = logits_signature[0][1] if plane_width is None else plane_width
+    if width > _MAX_ROW_ELEMENTS:
+        return False
+    if finite_only and width > _COMPACT_CAPACITY:
         return False
     if not is_decode and row_starts_signature is None:
         return False
@@ -413,8 +418,14 @@ def _is_flydsl_radix_topk_one_block_supported(
     *,
     is_decode: bool = False,
     next_n: int = 1,
+    plane_width: int | None = None,
+    finite_only: bool = False,
 ) -> bool:
-    """Return whether the one-block radix kernel supports this call."""
+    """Return whether the one-block radix kernel supports this call.
+
+    ``finite_only`` requires rows of at most ``_COMPACT_CAPACITY`` columns. The
+    row width is ``plane_width`` when given (packed rows), else ``logits.shape[1]``.
+    """
     return _is_flydsl_radix_topk_one_block_call_supported(
         _tensor_signature(logits),
         None if row_starts is None else _tensor_signature(row_starts),
@@ -428,6 +439,8 @@ def _is_flydsl_radix_topk_one_block_supported(
         None if values is None else _tensor_signature(values),
         is_decode,
         get_gfx_runtime(),
+        plane_width,
+        finite_only,
     )
 
 
@@ -816,6 +829,7 @@ def flydsl_radix_topk_one_block(
     next_n: int = 1,
     plane_width: int | None = None,
     packed_rows: bool = False,
+    finite_only: bool = False,
 ) -> None:
     """Launch the one-block radix TopK kernel for one prefill or decode call.
 
@@ -823,6 +837,9 @@ def flydsl_radix_topk_one_block(
     the input's first row, while output indices remain relative to that start.
     ``plane_width`` defaults to the logits width; it bounds every row and
     selects the same kernel variant that an unpacked plane of that width uses.
+    ``finite_only`` never selects a nonfinite column (NaN, +inf, or -inf): a
+    row with fewer than k finite values returns those in column order, then
+    -1. Only rows of at most ``_COMPACT_CAPACITY`` columns have it.
     """
     if packed_rows and (not is_decode or row_starts is None):
         raise ValueError("packed rows require decode mode and row_starts")
@@ -844,11 +861,13 @@ def flydsl_radix_topk_one_block(
         next_n=next_n,
         width=plane_width,
     )
+    width = logits.shape[1] if plane_width is None else plane_width
+    if finite_only and width > _COMPACT_CAPACITY:
+        raise ValueError(f"finite_only needs rows of at most {_COMPACT_CAPACITY}")
     if num_rows == 0:
         return
 
     arch = get_gfx_runtime()
-    width = logits.shape[1] if plane_width is None else plane_width
     wave_size = get_warp_size(arch)
     stream = torch.cuda.current_stream(logits.device)
     short_rows = width <= _COMPACT_CAPACITY
@@ -882,6 +901,7 @@ def flydsl_radix_topk_one_block(
         arch=arch,
         packed_rows=packed_rows,
         sampled_bound=sampled_bound,
+        finite_only=finite_only,
     )
     run_topk_launcher(
         launcher,

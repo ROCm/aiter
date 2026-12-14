@@ -24,6 +24,7 @@ from ..kernels_common import atomic_add_i32, atomic_or_i32, pin_i32
 from ..tdm_ops_gfx1250 import make_tensor_descriptor_2d, tensor_load_2d, tensor_wait
 from ..tensor_shim import buf_scalar_load
 from .topk_common import (
+    _NEG_INF_KEY,
     _f32_to_ord,
     _load_f32x4,
     _row_length,
@@ -48,6 +49,9 @@ _SHORT_RADIX_SHIFTS = (
 )
 _SHORT_RADIX_MASKS = tuple((1 << bits) - 1 for bits in _SHORT_RADIX_BITS)
 _SHORT_HIGH_BUCKETS = 1 << _SHORT_RADIX_BITS[0]
+# -inf's short-row first-pass bucket. A finite_only build maps every nonfinite
+# score onto -inf's key, and no finite key shares this bucket.
+_NEG_INF_SHORT_BUCKET = _NEG_INF_KEY >> _SHORT_RADIX_SHIFTS[0]
 _MAX_ROW_ELEMENTS = ((1 << 32) - 1) // 4
 _COMPACT_CAPACITY = 4096
 # Keep two 1024-thread blocks resident by using half the per-CU LDS minus 2 KiB
@@ -238,6 +242,7 @@ def build_radix_topk_one_block_body(
     arch: str = "",
     row_cache: bool = False,
     sampled_bound: bool = True,
+    finite_only: bool = False,
 ):
     """Build the one-block selector shared by the row kernels.
 
@@ -252,9 +257,15 @@ def build_radix_topk_one_block_body(
     that passes run_one_block_body each next row. sampled_bound False builds
     without the sampled bound and so without the row cache, for rows all
     shorter than the sampled path takes: its code slows their two passes.
+    finite_only (short_rows only) never selects a nonfinite column (NaN, +inf,
+    or -inf): a row with fewer than k finite values returns those in column
+    order, then -1, and a row with at least k returns the top k as if the
+    nonfinites were -inf.
     """
     if k <= 0:
         raise ValueError("k must be positive")
+    if finite_only and not short_rows:
+        raise ValueError("finite_only is a short_rows build")
     if block_threads not in (256, 512, 1024):
         raise ValueError("block_threads must be 256, 512 or 1024")
     if wave_size not in (32, 64):
@@ -586,7 +597,10 @@ def build_radix_topk_one_block_body(
 
         # Key encoding and classification
         def ordered_key(value):
-            return _f32_to_ord(value) ^ sign_bit
+            key = _f32_to_ord(value) ^ sign_bit
+            if const_expr(finite_only):
+                key = fx.math.isfinite(value).select(key, fx.Int32(_NEG_INF_KEY))
+            return key
 
         def radix_bucket(key, shift, mask):
             return (key >> fx.Int32(shift)) & fx.Int32(mask)
@@ -616,12 +630,15 @@ def build_radix_topk_one_block_body(
 
         def write_selected_value(view, pos, col, key):
             if const_expr(write_values) and write_row_values:
-                # All NaNs share key -1, so reload only NaNs to preserve their
-                # sign/payload. Every normal value is rebuilt from its VGPR key.
-                if key == fx.Int32(-1):
-                    view[pos] = input_row[col]
-                else:
+                if const_expr(finite_only):
                     view[pos] = ordered_value(key)
+                else:
+                    # All NaNs share key -1, so reload only NaNs to preserve their
+                    # sign/payload. Every normal value is rebuilt from its VGPR key.
+                    if key == fx.Int32(-1):
+                        view[pos] = input_row[col]
+                    else:
+                        view[pos] = ordered_value(key)
 
         # FlyDSL tracks indexed stores as SSA writes: store helpers take writable
         # views explicitly; orchestration helpers capture the fixed kernel views.
@@ -1426,58 +1443,31 @@ def build_radix_topk_one_block_body(
             # Fusing the merge increases scan register pressure at 256 threads.
             if const_expr(block_threads == 256):
                 merge_histograms(histograms, short_bins_per_thread)
-            choose_threshold(
-                top_k,
-                _FIRST_ABOVE,
-                _FIRST_THRESHOLD,
-                histograms[0],
-                short_bins_per_thread,
-                metadata,
-                replicas=histograms[1:] if block_threads != 256 else (),
-            )
 
-            remaining_k = top_k - metadata[_FIRST_ABOVE]
-            prefix_threshold = metadata[_FIRST_THRESHOLD]
-            if metadata[_SELECTED_BUCKET_COUNT] == remaining_k:
-                # Fast exit after the first radix pass.
-                scatter_selection(prefix_threshold, remaining_k, 1)
-            else:
-                # Second radix pass.
-                clear_histograms((histograms[0],), short_bins_per_thread)
-                scan_lds_keys(
-                    lambda _col, key: accumulate_prefix_histogram(
-                        key,
-                        _SHORT_RADIX_SHIFTS[1],
-                        _SHORT_RADIX_MASKS[1],
-                        histograms[0],
-                        prefix_threshold,
-                    )
-                )
-                gpu.barrier()
+            def select_from_first_histogram():
                 choose_threshold(
-                    remaining_k,
-                    _SECOND_ABOVE,
-                    _SECOND_THRESHOLD,
+                    top_k,
+                    _FIRST_ABOVE,
+                    _FIRST_THRESHOLD,
                     histograms[0],
                     short_bins_per_thread,
                     metadata,
+                    replicas=histograms[1:] if block_threads != 256 else (),
                 )
 
-                remaining_k = remaining_k - metadata[_SECOND_ABOVE]
-                prefix_threshold = (
-                    prefix_threshold << fx.Int32(_SHORT_RADIX_BITS[1])
-                ) | metadata[_SECOND_THRESHOLD]
+                remaining_k = top_k - metadata[_FIRST_ABOVE]
+                prefix_threshold = metadata[_FIRST_THRESHOLD]
                 if metadata[_SELECTED_BUCKET_COUNT] == remaining_k:
-                    # Fast exit after the second radix pass.
-                    scatter_selection(prefix_threshold, remaining_k, 2)
+                    # Fast exit after the first radix pass.
+                    scatter_selection(prefix_threshold, remaining_k, 1)
                 else:
-                    # Third radix pass.
+                    # Second radix pass.
                     clear_histograms((histograms[0],), short_bins_per_thread)
                     scan_lds_keys(
                         lambda _col, key: accumulate_prefix_histogram(
                             key,
-                            _SHORT_RADIX_SHIFTS[2],
-                            _SHORT_RADIX_MASKS[2],
+                            _SHORT_RADIX_SHIFTS[1],
+                            _SHORT_RADIX_MASKS[1],
                             histograms[0],
                             prefix_threshold,
                         )
@@ -1485,18 +1475,64 @@ def build_radix_topk_one_block_body(
                     gpu.barrier()
                     choose_threshold(
                         remaining_k,
-                        _THIRD_ABOVE,
-                        _THIRD_THRESHOLD,
+                        _SECOND_ABOVE,
+                        _SECOND_THRESHOLD,
                         histograms[0],
                         short_bins_per_thread,
                         metadata,
                     )
 
-                    remaining_k = remaining_k - metadata[_THIRD_ABOVE]
+                    remaining_k = remaining_k - metadata[_SECOND_ABOVE]
                     prefix_threshold = (
-                        prefix_threshold << fx.Int32(_SHORT_RADIX_BITS[2])
-                    ) | metadata[_THIRD_THRESHOLD]
-                    scatter_selection(prefix_threshold, remaining_k, 3)
+                        prefix_threshold << fx.Int32(_SHORT_RADIX_BITS[1])
+                    ) | metadata[_SECOND_THRESHOLD]
+                    if metadata[_SELECTED_BUCKET_COUNT] == remaining_k:
+                        # Fast exit after the second radix pass.
+                        scatter_selection(prefix_threshold, remaining_k, 2)
+                    else:
+                        # Third radix pass.
+                        clear_histograms((histograms[0],), short_bins_per_thread)
+                        scan_lds_keys(
+                            lambda _col, key: accumulate_prefix_histogram(
+                                key,
+                                _SHORT_RADIX_SHIFTS[2],
+                                _SHORT_RADIX_MASKS[2],
+                                histograms[0],
+                                prefix_threshold,
+                            )
+                        )
+                        gpu.barrier()
+                        choose_threshold(
+                            remaining_k,
+                            _THIRD_ABOVE,
+                            _THIRD_THRESHOLD,
+                            histograms[0],
+                            short_bins_per_thread,
+                            metadata,
+                        )
+
+                        remaining_k = remaining_k - metadata[_THIRD_ABOVE]
+                        prefix_threshold = (
+                            prefix_threshold << fx.Int32(_SHORT_RADIX_BITS[2])
+                        ) | metadata[_THIRD_THRESHOLD]
+                        scatter_selection(prefix_threshold, remaining_k, 3)
+
+            fill_finite = zero > one
+            if const_expr(finite_only):
+                # Every nonfinite key sits in -inf's bucket; a 256-thread block
+                # has already merged its replicas.
+                neg_inf_bucket = fx.Int32(_NEG_INF_SHORT_BUCKET)
+                nonfinite = histograms[0][neg_inf_bucket]
+                if const_expr(block_threads != 256):
+                    for replica in range_constexpr(1, len(histograms)):
+                        nonfinite = nonfinite + histograms[replica][neg_inf_bucket]
+                finite_count = row_len - nonfinite
+                fill_finite = finite_count < top_k
+                if finite_count >= top_k:
+                    select_from_first_histogram()
+            else:
+                select_from_first_histogram()
+            return fill_finite
 
         def run_streaming_path(
             histograms,
@@ -2179,6 +2215,56 @@ def build_radix_topk_one_block_body(
             else:
                 write_direct_vector(row_indices, row_values)
 
+        def write_finite_columns(row_indices, row_values):
+            """finite_only: the row's finite columns in column order, then -1
+            up to k. Reached only by a row with at most k of them."""
+            row_vectors = (row_len + vec_width - one) // vec_width
+            running = zero
+            for step in range_constexpr(full_key_vector_steps):
+                if fx.Int32(step * block_threads) < row_vectors:
+                    if const_expr(step > 0):
+                        # The last scan's reads finish before this one writes.
+                        gpu.barrier()
+                    vector_idx = step * block_threads + tid
+                    active = vector_idx < row_vectors
+                    values = fx.full(_VEC, float("-inf"), fx.Float32)
+                    if vector_idx < full_vector_count:
+                        values = _load_f32x4(input_vector_tiles, vector_idx)
+                    else:
+                        if active:
+                            tail_vals = []
+                            for item in range_constexpr(_VEC):
+                                col = vector_idx * vec_width + item
+                                valid = col < row_len
+                                val = fx.Float32(float("-inf"))
+                                if valid:
+                                    val = input_row[col]
+                                tail_vals.append(val)
+                            values = fx.Vector.from_elements(
+                                tail_vals, dtype=fx.Float32
+                            )
+                    kept = []
+                    count = zero
+                    for item in range_constexpr(_VEC):
+                        col = vector_idx * vec_width + item
+                        keep = active & (col < row_len) & fx.math.isfinite(values[item])
+                        kept.append((keep, col, values[item], count))
+                        count = count + keep.select(one, zero)
+                    prefix, total = block_exclusive_sum(count)
+                    for keep, col, value, before in kept:
+                        if keep:
+                            pos = running + prefix + before
+                            row_indices[pos] = reported_index(col)
+                            if const_expr(write_values) and write_row_values:
+                                row_values[pos] = value
+                    running = running + total
+            for step in range_constexpr((k + block_threads - 1) // block_threads):
+                out_pos = step * block_threads + tid
+                if (out_pos < top_k) & (out_pos >= running):
+                    row_indices[out_pos] = fx.Int32(-1)
+                    if const_expr(write_values) and write_row_values:
+                        row_values[out_pos] = fx.Float32(float("-inf"))
+
         # Body control flow
         if const_expr(use_row_cache):
             # A row the sampled path takes fills the cache, unless the previous
@@ -2196,7 +2282,12 @@ def build_radix_topk_one_block_body(
                 if next_cached:
                     fill_row_cache(next_row_iter, next_row_len)
 
-        if const_expr(row_labels is None) and row_len <= top_k:
+        # A row with fewer than top_k finite scores, including a row no
+        # longer than top_k, is written by write_finite_columns once at the
+        # end of the body.
+        fill_finite = row_len <= top_k if const_expr(row_labels is None) else zero > one
+
+        if const_expr(not finite_only and row_labels is None) and row_len <= top_k:
             write_direct_output(row_indices, row_values)
 
         if row_len > top_k:
@@ -2208,7 +2299,10 @@ def build_radix_topk_one_block_body(
             gpu.barrier()
 
             if const_expr(short_rows):
-                run_cached_path(short_histograms)
+                if const_expr(finite_only):
+                    fill_finite = run_cached_path(short_histograms)
+                else:
+                    run_cached_path(short_histograms)
             else:
                 if row_len <= fx.Int32(_COMPACT_CAPACITY):
                     run_cached_path(short_histograms)
@@ -2240,6 +2334,10 @@ def build_radix_topk_one_block_body(
                             staged_local_indices,
                         )
 
+        if const_expr(finite_only):  # noqa: SIM102 - constexpr guard
+            if fill_finite:
+                write_finite_columns(row_indices, row_values)
+
     return SharedStorage, run_one_block_body
 
 
@@ -2257,6 +2355,7 @@ def build_radix_topk_one_block_module(
     packed_rows: bool = False,
     full_rows: bool = False,
     sampled_bound: bool = True,
+    finite_only: bool = False,
 ):
     """Build a prefill/decode kernel specialized for the row-length bounds.
 
@@ -2287,6 +2386,7 @@ def build_radix_topk_one_block_module(
         arch=arch,
         row_cache=persistent,
         sampled_bound=sampled_bound,
+        finite_only=finite_only,
     )
     # Named apart only where it changes the build, so the rest keep their names.
     unsampled = not sampled_bound and _sampled_bound_enabled(
@@ -2300,6 +2400,7 @@ def build_radix_topk_one_block_module(
         f"{'_packed' if packed_rows else ''}"
         f"{'_full' if full_rows else ''}"
         f"{'_unsampled' if unsampled else ''}"
+        f"{'_finite' if finite_only else ''}"
     )
 
     if persistent:

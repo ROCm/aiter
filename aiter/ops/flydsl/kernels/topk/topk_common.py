@@ -15,6 +15,8 @@ from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_atom
 _DPP_ROW_SHR = 0x110  # row_shr:n is _DPP_ROW_SHR | n
 _DPP_ROW_MASK = 0xF
 _DPP_BANK_MASK = 0xF
+# Descending key of -inf: `_f32_to_ord(-inf) ^ 0x80000000`.
+_NEG_INF_KEY = 0x007FFFFF
 
 
 def _f32_to_ord(val):

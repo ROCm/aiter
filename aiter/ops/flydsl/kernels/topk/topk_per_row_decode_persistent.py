@@ -11,6 +11,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 
 from ..kernels_common import atomic_add_i32, kernel_signature
 from .topk_common import (
+    _NEG_INF_KEY,
     _f32_to_ord,
     _load_f32x4,
     _row_length,
@@ -40,8 +41,6 @@ _SECOND_ABOVE = 2
 _SECOND_THRESHOLD = 3
 _THIRD_ABOVE = 4
 _THIRD_THRESHOLD = 5
-# Descending key of -inf: `_f32_to_ord(-inf) ^ 0x80000000`.
-_NEG_INF_KEY = 0x007FFFFF
 # -inf's first-pass bucket, the top `_RADIX_BITS` of its key (what
 # `high_bucket` takes). `_f32_to_ord` sends NaN to the top key, so no other
 # value shares it. `finite_only` remaps +inf and NaN onto -inf's descending
