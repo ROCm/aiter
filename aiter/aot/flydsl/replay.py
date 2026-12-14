@@ -32,9 +32,10 @@ A module provides
     tuned-config lookups at the given tables;
   - ``configure(parser)`` for options of its own, ``SCAN_ARCHS``, the archs
     whose jobs have their sizes identified, ``scan_sizes(job, low)``, the
-    sizes of a job's range to identify there (default: every one), and
-    ``REFUSALS``, the limits the runtime meets at sizes inside a row's range
-    (all below).
+    sizes of a job's range to identify there (default: every one),
+    ``probe_sizes(job, low)``, sizes of the range other archs replay besides
+    its ends and their bisection, and ``REFUSALS``, the limits the runtime
+    meets at sizes inside a row's range (all below).
 
 Its ``python -m`` entry is :func:`main`, and ``setup.py``'s build runs
 :func:`run_default`. Both run one process per target arch (``replay_env``),
@@ -473,9 +474,9 @@ def _bisect_entries(identify, entries: dict, low: int, high: int) -> None:
 def _entries_below(module: Any, job: dict, low: int) -> tuple[list[dict], bool]:
     """For a replay that only fills the AOT cache: the sizes from ``low`` up
     to the job's own that a build's replay would visit (the scan's on the
-    archs the module scans, else the bisection's), identified by the entries
-    they request, and one size replayed per set of entries the job's own
-    size did not build. That is every kernel a build's replay finds, at the
+    archs the module scans, else the bisection's and ``probe_sizes``'),
+    identified by the entries they request, and one size replayed per set of
+    entries the job's own size did not build. That is every kernel a build's replay finds, at the
     cost of the host code per size instead of a trace.
 
     A job whose own size requests no entry (a row of another backend, or one
@@ -503,6 +504,9 @@ def _entries_below(module: Any, job: dict, low: int) -> tuple[list[dict], bool]:
                 isinstance(entries[m], frozenset) and entries[m] for m in (low, high)
             ):
                 _bisect_entries(identify, entries, low, high)
+            probe_sizes = getattr(module, "probe_sizes", None)
+            for size in probe_sizes(job, low) if probe_sizes else ():
+                entries.setdefault(size, identify(size))
             for size in sorted(entries):
                 found.setdefault(entries[size], size)
     reached = isinstance(own, frozenset) and bool(own)
@@ -586,6 +590,11 @@ def _replay_batch(
         if high and low:
             kernels = {low_m: low, job["m"]: high}
             probes += _bisect(module, job, kernels, low_m, job["m"])
+        # Sizes where the module knows the kernel choice changes, which
+        # bisection misses when the two ends request the same kernels.
+        probe_sizes = getattr(module, "probe_sizes", None)
+        for size in probe_sizes(job, low_m) if probe_sizes else ():
+            probes.append(replay_job(module, {**job, "m": size}, probe=True)[0])
     return {
         "kernel_name": kernel_name,
         "compile_time": 0.0,
