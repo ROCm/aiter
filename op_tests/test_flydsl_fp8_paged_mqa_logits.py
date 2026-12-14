@@ -800,7 +800,7 @@ def test_fp8_paged_mqa_logits_scale_stream_contract():
             device="cuda",
         )
         ref = run_torch(
-            inp.q,
+            inp.q_fp8,
             inp.kv_cache_fp8,
             inp.weights,
             inp.context_lens,

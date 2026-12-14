@@ -80,9 +80,7 @@ def _make_case(
         torch.randn(pages, page_size, HEAD_DIM, device=device, generator=generator)
         * 0.25
     ).to(torch.float8_e4m3fn)
-    scales = torch.ones(
-        pages, page_size, device=device, generator=generator, dtype=torch.float32
-    )
+    scales = torch.ones(pages, page_size, device=device, dtype=torch.float32)
     weights = torch.randn(
         rows, HEADS, device=device, generator=generator, dtype=torch.float32
     )
