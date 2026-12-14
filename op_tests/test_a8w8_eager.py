@@ -8,9 +8,10 @@ _cktile, dynamic_per_token_scaled_quant), are registered with
 ``direct_eager=True``: on a plain eager call each runs its body without the
 torch.ops dispatch. This checks on GPU that the direct calls give the
 dispatched calls' bits, that every call the dispatch treats differently still
-dispatches, and times both. A dispatched call is a dispatcher event in the
-profiler, a direct one only a user annotation under the op's name. The "op"
-arm is the same call with the direct calls turned off
+dispatches, and times both. Both paths record a profiler event of the op's
+name; a direct call's carries the keyword input ``direct_eager``, which the
+profiler records with ``record_shapes``. The "op" arm is the same call with
+the direct calls turned off
 (`call_eager_bodies_directly(False)`), which is the path before this change.
 It also checks that `compile_ops` keeps a looked-up entry only for such ops.
 
@@ -101,18 +102,28 @@ def _dispatched(fn):
         return fn()
 
 
+def _direct(event):
+    """Whether a profiler event is a direct call's: marked direct_eager, or a
+    user annotation where torch records no inputs for a scope."""
+    marked = (getattr(event, "kwinputs", None) or {}).get("direct_eager")
+    return bool(marked) or getattr(event, "is_user_annotation", False)
+
+
 def _custom_op_calls(fn):
     """``fn()``, and how many custom-op calls the dispatcher saw while it ran;
     an exception ``fn`` raises is returned in place of its result."""
-    with profile(activities=[ProfilerActivity.CPU]) as prof:
+    with profile(activities=[ProfilerActivity.CPU], record_shapes=True) as prof:
         try:
             result = fn()
-        except (AssertionError, RuntimeError, ValueError, NotImplementedError) as e:
+        except (
+            AssertionError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+            NotImplementedError,
+        ) as e:
             result = e
-    calls = sum(
-        e.name in CUSTOM_OPS and not getattr(e, "is_user_annotation", False)
-        for e in prof.events()
-    )
+    calls = sum(e.name in CUSTOM_OPS and not _direct(e) for e in prof.events())
     return result, calls
 
 
@@ -161,7 +172,13 @@ def _same_outcome(fn, what):
     direct, calls = _custom_op_calls(fn)
     try:
         dispatched = _dispatched(fn)
-    except (AssertionError, RuntimeError, ValueError, NotImplementedError) as e:
+    except (
+        AssertionError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        NotImplementedError,
+    ) as e:
         dispatched = e
     if isinstance(direct, Exception) or isinstance(dispatched, Exception):
         assert type(direct) is type(dispatched), f"{what}: {direct!r} vs {dispatched!r}"
@@ -418,6 +435,15 @@ def check_gemm_args():
     with _routed({(m, n, k): CKTILE}):
         calls, exact = _same_outcome(lambda: _gemm(xq, wq, x_scale, w_scale), "CKTile")
     rows.append(_row("GEMM, CKTile row", calls, False, exact))
+    # The CKTile entry's stub calls the output `out`, its binding `Out`; the
+    # dispatch hands it over positionally, and so must a direct call.
+    calls, exact = _same_outcome(
+        lambda: gop.gemm_a8w8_bpreshuffle_cktile(
+            xq, wq, x_scale, w_scale, out=torch.empty(m, n, dtype=BF16, device="cuda")
+        ),
+        "CKTile entry, out=",
+    )
+    rows.append(_row("CKTile entry, out= by keyword", calls, False, exact))
     return rows
 
 
@@ -588,6 +614,29 @@ def check_rebound_ops():
         _row("quant, inner op replaced", quant_calls, False),
         _row("GEMM, inner op replaced", gemm_calls, False),
     ]
+
+
+def check_profiler_inputs():
+    """With record_shapes, a direct GEMM records the op and its CK entry as
+    the dispatch does, with the same input shapes, marked direct_eager."""
+    m, n, k = 64, 256, 512
+    xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
+    with (
+        _routed({(m, n, k): CK}),
+        profile(activities=[ProfilerActivity.CPU], record_shapes=True) as prof,
+    ):
+        _gemm(xq, wq, x_scale, w_scale)
+        _dispatched(lambda: _gemm(xq, wq, x_scale, w_scale))
+    shapes = {}
+    for op in CUSTOM_OPS[:2]:
+        events = [e for e in prof.events() if e.name == op]
+        direct = [e for e in events if _direct(e)]
+        dispatched = [e for e in events if not _direct(e)]
+        assert (len(direct), len(dispatched)) == (1, 1), (op, len(events))
+        assert not direct[0].is_user_annotation, f"{op}: recorded without inputs"
+        assert direct[0].input_shapes == dispatched[0].input_shapes, op
+        shapes[op] = direct[0].input_shapes
+    aiter.logger.info("profiler inputs of direct calls: %s", shapes)
 
 
 def check_entry_cache():
@@ -840,6 +889,7 @@ def main():
     paths += check_replaced_lookup()
     paths += check_rebound_ops()
     check_entry_cache()
+    check_profiler_inputs()
     paths += check_plugin_route()
     paths += check_compile()
     paths += check_no_recompile()

@@ -2455,14 +2455,17 @@ def compile_ops(
 
         elif ffi_type == "pybind":
             func.arg_checked = False
+
             # A direct_eager op keeps (module, bound entry) once loaded without
             # build arguments, reused while that module is still the registered
             # one, so a rebuild or a tuner clearing the registry looks the entry
-            # up again. Other ops look it up on every call.
+            # up again. Every other op takes main's path: bound stays None.
+            cacheable = direct_eager and gen_func is None
             bound = None
 
             @functools.wraps(func)
             def wrapper(*args, custom_build_args=None, **kwargs):
+                nonlocal bound
                 if (
                     bound is not None
                     and custom_build_args is None
@@ -2472,92 +2475,83 @@ def compile_ops(
                     module, op = bound
                     md_name = _md_name
                 else:
-                    module, op, md_name = lookup(args, kwargs, custom_build_args)
-                    if op is None:
+                    if custom_build_args is None:
+                        custom_build_args = {}
+                    md_name = _md_name
+                    try:
+                        module = None
+                        if gen_func is not None:
+                            custom_build_args.update(gen_func(*args, **kwargs))
+                        elif AITER_REBUILD and md_name not in rebuilded_list:
+                            rebuilded_list.append(md_name)
+                            raise ModuleNotFoundError("start rebuild")
+                        if module is None:
+                            md = custom_build_args.get("md_name", md_name)
+                            module = get_module(md)
+                    except ModuleNotFoundError:
+                        d_args = get_args_of_build(md_name)
+                        d_args.update(custom_build_args)
+
+                        md_name = custom_build_args.get("md_name", md_name)
+
+                        srcs = d_args["srcs"]
+                        flags_extra_cc = d_args["flags_extra_cc"]
+                        flags_extra_hip = d_args["flags_extra_hip"]
+                        blob_gen_cmd = d_args["blob_gen_cmd"]
+                        extra_include = d_args["extra_include"]
+                        extra_ldflags = d_args["extra_ldflags"]
+                        verbose = d_args["verbose"]
+                        is_python_module = d_args["is_python_module"]
+                        is_standalone = d_args["is_standalone"]
+                        torch_exclude = d_args["torch_exclude"]
+                        hipify = d_args.get("hipify", False)
+                        hip_clang_path = d_args.get("hip_clang_path", None)
+                        third_party = d_args.get("third_party", [])
+                        prev_hip_clang_path = None
+                        if hip_clang_path is not None and os.path.exists(
+                            hip_clang_path
+                        ):
+                            prev_hip_clang_path = os.environ.get("HIP_CLANG_PATH", None)
+                            os.environ["HIP_CLANG_PATH"] = hip_clang_path
+
+                        flags_extra_hip_per_source = d_args.get(
+                            "flags_extra_hip_per_source", {}
+                        )
+                        build_module(
+                            md_name,
+                            srcs,
+                            flags_extra_cc,
+                            flags_extra_hip,
+                            blob_gen_cmd,
+                            extra_include,
+                            extra_ldflags,
+                            verbose,
+                            is_python_module,
+                            is_standalone,
+                            torch_exclude,
+                            third_party,
+                            hipify,
+                            flags_extra_hip_per_source=flags_extra_hip_per_source,
+                        )
+
+                        if hip_clang_path is not None:
+                            if prev_hip_clang_path is not None:
+                                os.environ["HIP_CLANG_PATH"] = prev_hip_clang_path
+                            else:
+                                os.environ.pop("HIP_CLANG_PATH", None)
+
+                        if is_python_module:
+                            module = get_module(md_name)
+                        if md_name not in __mds:
+                            __mds[md_name] = module
+
+                    if isinstance(module, types.ModuleType):
+                        op = getattr(module, loadName)
+                    else:
                         return None
-                return call(module, op, md_name, args, kwargs)
+                    if cacheable and not custom_build_args:
+                        bound = (module, op)
 
-            def lookup(args, kwargs, custom_build_args):
-                nonlocal bound
-                cacheable = (
-                    direct_eager and gen_func is None and custom_build_args is None
-                )
-                if custom_build_args is None:
-                    custom_build_args = {}
-                md_name = _md_name
-                try:
-                    module = None
-                    if gen_func is not None:
-                        custom_build_args.update(gen_func(*args, **kwargs))
-                    elif AITER_REBUILD and md_name not in rebuilded_list:
-                        rebuilded_list.append(md_name)
-                        raise ModuleNotFoundError("start rebuild")
-                    if module is None:
-                        md = custom_build_args.get("md_name", md_name)
-                        module = get_module(md)
-                except ModuleNotFoundError:
-                    d_args = get_args_of_build(md_name)
-                    d_args.update(custom_build_args)
-
-                    md_name = custom_build_args.get("md_name", md_name)
-
-                    srcs = d_args["srcs"]
-                    flags_extra_cc = d_args["flags_extra_cc"]
-                    flags_extra_hip = d_args["flags_extra_hip"]
-                    blob_gen_cmd = d_args["blob_gen_cmd"]
-                    extra_include = d_args["extra_include"]
-                    extra_ldflags = d_args["extra_ldflags"]
-                    verbose = d_args["verbose"]
-                    is_python_module = d_args["is_python_module"]
-                    is_standalone = d_args["is_standalone"]
-                    torch_exclude = d_args["torch_exclude"]
-                    hipify = d_args.get("hipify", False)
-                    hip_clang_path = d_args.get("hip_clang_path", None)
-                    third_party = d_args.get("third_party", [])
-                    prev_hip_clang_path = None
-                    if hip_clang_path is not None and os.path.exists(hip_clang_path):
-                        prev_hip_clang_path = os.environ.get("HIP_CLANG_PATH", None)
-                        os.environ["HIP_CLANG_PATH"] = hip_clang_path
-
-                    flags_extra_hip_per_source = d_args.get(
-                        "flags_extra_hip_per_source", {}
-                    )
-                    build_module(
-                        md_name,
-                        srcs,
-                        flags_extra_cc,
-                        flags_extra_hip,
-                        blob_gen_cmd,
-                        extra_include,
-                        extra_ldflags,
-                        verbose,
-                        is_python_module,
-                        is_standalone,
-                        torch_exclude,
-                        third_party,
-                        hipify,
-                        flags_extra_hip_per_source=flags_extra_hip_per_source,
-                    )
-
-                    if hip_clang_path is not None:
-                        if prev_hip_clang_path is not None:
-                            os.environ["HIP_CLANG_PATH"] = prev_hip_clang_path
-                        else:
-                            os.environ.pop("HIP_CLANG_PATH", None)
-
-                    if is_python_module:
-                        module = get_module(md_name)
-                    if md_name not in __mds:
-                        __mds[md_name] = module
-
-                if not isinstance(module, types.ModuleType):
-                    return None, None, md_name
-                op = getattr(module, loadName)
-                if cacheable:
-                    bound = (module, op)
-                return module, op, md_name
-
-            def call(module, op, md_name, args, kwargs):
                 def check_args():
                     import inspect
                     import re

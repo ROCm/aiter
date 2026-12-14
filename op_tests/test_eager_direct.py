@@ -3,15 +3,17 @@
 """Direct eager calls of ``torch_compile_guard(direct_eager=True)`` ops.
 
 Such an op runs its body without the torch.ops dispatch only where the dispatch
-would just hand the body the same arguments. Each term of that decision has a
-case here that fails when the term is removed. The path a call took is read from
-the profiler: a dispatched op is a dispatcher event, a direct call only a user
-annotation under the op's name. The ops are toys on CPU tensors, so no GPU
-kernel runs. Run as a script, the file runs its cases through pytest.
+would just hand the body the call's arguments, and then hands them over bound
+as the dispatch binds them. Each term of that decision has a case here that
+fails when the term is removed. The path a call took is read from the
+profiler: both paths record an event of the op's name, and a direct call's
+carries the keyword input ``direct_eager``. The ops are toys on CPU tensors,
+so no GPU kernel runs. Run as a script, the file runs its cases through pytest.
 """
 
 import enum
 import functools
+import inspect
 import sys
 
 import pytest
@@ -81,19 +83,66 @@ def _routed_probe():
     return _direct_routed_probe
 
 
+CALLS = []
+
+
+def _recording_body(*args, **kwargs):
+    CALLS.append((args, kwargs))
+    return (args[0] if args else kwargs["x"]) * 1
+
+
+# A body that records how it is called; its schema comes from __signature__.
+_P = inspect.Parameter
+_recording_body.__name__ = _recording_body.__qualname__ = "_direct_args_probe"
+_recording_body.__signature__ = inspect.Signature(
+    [
+        _P("x", _P.POSITIONAL_OR_KEYWORD, annotation=torch.Tensor),
+        _P("w", _P.POSITIONAL_OR_KEYWORD, annotation=torch.Tensor | None, default=None),
+        _P("f", _P.POSITIONAL_OR_KEYWORD, annotation=float, default=1.0),
+        _P("i", _P.POSITIONAL_OR_KEYWORD, annotation=int, default=0),
+        _P("k", _P.KEYWORD_ONLY, annotation=int, default=3),
+    ],
+    return_annotation=torch.Tensor,
+)
+_args_probe = torch_compile_guard(direct_eager=True)(_recording_body)
+
 PROBES = ("aiter::_direct_probe", "aiter::_direct_off_probe")
 PROBES += ("aiter::_direct_bound_probe", "aiter::_direct_routed_probe")
+PROBES += ("aiter::_direct_args_probe",)
+
+
+def _direct(event):
+    """Whether a profiler event is a direct call's: marked direct_eager (the
+    profiler records the mark with record_shapes), or a user annotation where
+    torch records no inputs for a scope."""
+    marked = (getattr(event, "kwinputs", None) or {}).get("direct_eager")
+    return bool(marked) or getattr(event, "is_user_annotation", False)
 
 
 def _dispatches(fn):
     """``fn()``'s result, and how many times the dispatcher ran a probe op."""
-    with profile(activities=[ProfilerActivity.CPU]) as prof:
+    with profile(activities=[ProfilerActivity.CPU], record_shapes=True) as prof:
         result = fn()
-    calls = sum(
-        e.name in PROBES and not getattr(e, "is_user_annotation", False)
-        for e in prof.events()
-    )
+    calls = sum(e.name in PROBES and not _direct(e) for e in prof.events())
     return result, calls
+
+
+def _both_paths(fn):
+    """``fn()`` dispatched and direct: for each, its result or the exception it
+    raised, its count of dispatched probe calls, and the last body call that
+    ``_args_probe`` recorded during it."""
+    out = []
+    for direct in (False, True):
+        previous = torch_guard.call_eager_bodies_directly(direct)
+        CALLS.clear()
+        try:
+            result, calls = _dispatches(fn)
+        except RuntimeError as e:
+            result, calls = e, None
+        finally:
+            torch_guard.call_eager_bodies_directly(previous)
+        out.append((result, calls, CALLS[-1] if CALLS else None))
+    return out
 
 
 def _x():
@@ -110,11 +159,72 @@ def test_a_plain_call_runs_the_body_without_dispatch():
     assert torch.equal(y, x * 3)
 
 
-def test_the_direct_call_profiles_under_the_op_name():
-    with profile(activities=[ProfilerActivity.CPU]) as prof:
-        _direct_probe(_x())
-    names = [e.name for e in prof.events() if getattr(e, "is_user_annotation", 0)]
-    assert "aiter::_direct_probe" in names
+def test_the_direct_call_profiles_as_the_op_with_its_inputs():
+    x = _x()
+    with profile(activities=[ProfilerActivity.CPU], record_shapes=True) as prof:
+        _direct_probe(x, None, 2.0)
+        previous = torch_guard.call_eager_bodies_directly(False)
+        try:
+            _direct_probe(x, None, 2.0)
+        finally:
+            torch_guard.call_eager_bodies_directly(previous)
+    events = [e for e in prof.events() if e.name == "aiter::_direct_probe"]
+    direct = [e for e in events if _direct(e)]
+    dispatched = [e for e in events if not _direct(e)]
+    assert len(direct) == 1 and len(dispatched) == 1
+    if torch_guard._record_op:  # this torch records a scope's inputs
+        (d,), (o,) = direct, dispatched
+        assert not d.is_user_annotation and d.scope == o.scope
+        assert d.input_shapes == o.input_shapes == [[4], [], [], [], [], []]
+        assert d.concrete_inputs == o.concrete_inputs
+
+
+@pytest.mark.parametrize(
+    "args, kwargs",
+    [
+        ((), {"x": "x"}),  # every argument by keyword
+        (("x",), {"f": 2.0}),  # a keyword for a positional parameter
+        (("x", None, 2.0, 0), {}),  # a trailing default given positionally
+        (("x",), {"w": None, "f": 1.0, "i": 0}),  # only defaults, by keyword
+        (("x", None, 1.0, 5), {}),
+        (("x",), {"k": 7}),  # a keyword-only parameter
+        (("x", None, 2.0), {"k": 3}),  # a keyword-only default
+    ],
+)
+def test_the_body_gets_what_the_dispatch_hands_it(args, kwargs):
+    x = _x()
+    args = tuple(x if a == "x" else a for a in args)
+    kwargs = {k: x if v == "x" else v for k, v in kwargs.items()}
+    dispatched, direct = _both_paths(lambda: _args_probe(*args, **kwargs))
+    assert (dispatched[1], direct[1]) == (1, 0)
+    (a0, k0), (a1, k1) = dispatched[2], direct[2]
+    # The dispatch passes the same tensor objects and new but equal scalars.
+    assert len(a0) == len(a1) and all(map(_same_value, a0, a1)), (a0, a1)
+    assert k0.keys() == k1.keys() and all(map(_same_value, k0.values(), k1.values()))
+
+
+def _same_value(u, v):
+    if isinstance(u, torch.Tensor):
+        return u is v
+    return type(u) is type(v) and u == v
+
+
+@pytest.mark.parametrize(
+    "args, kwargs",
+    [
+        (("x",), {"bogus": 1}),  # not a parameter
+        (("x", None, 1.0, 0, 5), {}),  # too many positional arguments
+        (("x",), {"x": "x"}),  # given positionally and by keyword
+        ((), {}),  # x missing
+    ],
+)
+def test_a_call_the_schema_rejects_raises_as_the_dispatch_does(args, kwargs):
+    x = _x()
+    args = tuple(x if a == "x" else a for a in args)
+    kwargs = {k: x if v == "x" else v for k, v in kwargs.items()}
+    (e0, _, _), (e1, _, _) = _both_paths(lambda: _args_probe(*args, **kwargs))
+    assert isinstance(e0, RuntimeError) and isinstance(e1, RuntimeError)
+    assert str(e0) == str(e1)
 
 
 def test_an_op_that_does_not_opt_in_dispatches():
@@ -284,7 +394,10 @@ def test_the_split_follows_the_schema():
         frozenset({bool}),
         frozenset({torch.dtype, type(None)}),
     )
+    assert (args.npos, args.kwonly_at, args.tensor_at) == (6, (), (0, 1))
     assert _direct_bound_probe._eager_args.params == ("x", "k")
+    probe = _args_probe._eager_args
+    assert (probe.npos, probe.kwonly_at, probe.tensor_at) == (4, (4,), (0, 1))
 
 
 @pytest.fixture
