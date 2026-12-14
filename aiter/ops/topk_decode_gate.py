@@ -173,24 +173,12 @@ _ADAPTIVE_BANDS_BY_K_GROUP = {
     ("gfx950", 256): {
         True: {
             (512, 1024, 2048): (
-                # Bounds 16,385..20,000 (any buffer width) are not admitted.
-                # Against the kernels they now take (FlyDSL one-block up to
-                # 32,767 wide; single-launch split or one-block wider),
-                # adaptive is 1.05x faster in no cell at buffers <= 20,000
-                # wide (432 cells) and in 11 of 300 cells 32,768..262,144
-                # wide, at most 1.14x (0.92x the time overall); k 512 / 1024
-                # / 2048, 1-128 rows.
-                # Re-fitted against the post-#8877 single-launch split kernel
-                # the gate takes without it (bounds 262,145..524,288, 1-2
-                # rows: buffers 262,145..524,288 wide bounded at the width or
-                # the live length, 1,048,576 wide bounded at the live length):
-                # adaptive is 1.12-2.06x as fast in 56 of 60 cells. With the
-                # bound at the buffer width and rows far shorter than it
-                # (live <= width / 4) it is slower in 3 cells: k 1024 at 1
-                # row (0.96x) and k 2048 at 1 and 2 rows (0.99x, 0.90x).
-                # Kept whole as an exception to the not-slower clause above:
-                # dropping k 1024 at 1 row and k 2048 would remove those 3
-                # cells and 27 cells where adaptive is 1.12-2.06x as fast.
+                # No band for bounds 16,385..20,000: re-fitted against the
+                # kernels they now take, adaptive is >= 1.05x faster in only
+                # 11 of 732 cells, at most 1.14x (PR #9598).
+                # 524,288 band re-fitted (PR #9598): 1.12-2.06x in 56 of 60
+                # cells; kept although 3 short-row cells bounded at the buffer
+                # width are 0.90-0.99x.
                 (524_288, 524_288, 1, 2),
             ),
             (4096,): (
