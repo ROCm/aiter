@@ -184,13 +184,13 @@ _ADAPTIVE_BANDS_BY_K_GROUP = {
                 # the gate takes without it (bounds 262,145..524,288, 1-2
                 # rows: buffers 262,145..524,288 wide bounded at the width or
                 # the live length, 1,048,576 wide bounded at the live length):
-                # adaptive is 1.12-2.06x as fast in 56 of 60 cells, at every
-                # k and row count. The 4 cells below 1.05x (0.90-1.01x) are
-                # all rows far shorter than the bound (live <= width / 4)
-                # with the bound stated at the buffer width: the band is
-                # keyed by the bound, so no row or k split removes them
-                # without dropping the 56, and a caller that states the
-                # live length does not reach the band there.
+                # adaptive is 1.12-2.06x as fast in 56 of 60 cells. With the
+                # bound at the buffer width and rows far shorter than it
+                # (live <= width / 4) it is slower in 3 cells: k 1024 at 1
+                # row (0.96x) and k 2048 at 1 and 2 rows (0.99x, 0.90x).
+                # Kept whole as an exception to the not-slower clause above:
+                # dropping k 1024 at 1 row and k 2048 would remove those 3
+                # cells and 27 cells where adaptive is 1.12-2.06x as fast.
                 (524_288, 524_288, 1, 2),
             ),
             (4096,): (
