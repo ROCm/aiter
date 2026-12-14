@@ -9,6 +9,11 @@ import pytest
 import torch
 import triton
 
+from op_tests.triton_tests.utils.qsa_test_utils import (
+    _make_bf16_gqa_metadata,
+    qsa_config_device,
+)
+
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
@@ -904,32 +909,6 @@ def test_qsa_imports_without_a_gpu():
 _QWEN4_GQA_HEADS = [(16, 2), (8, 1), (4, 1)]
 
 
-def _make_bf16_gqa_metadata(batch, query_tokens, heads, page_size, context, pages):
-    """Make paged, causal selections shared by BF16 GQA tests and benchmarks."""
-    rows = batch * query_tokens
-    table_width = triton.cdiv(context, page_size)
-    table = torch.randperm(pages, device="cuda")[: batch * table_width]
-    table = table.reshape(batch, table_width).to(torch.int32)
-    requests = torch.arange(batch, dtype=torch.int32, device="cuda")
-    requests = requests.repeat_interleave(query_tokens)
-    q = torch.randn(rows, heads, 256, dtype=torch.bfloat16, device="cuda")
-    blocks = torch.rand(batch, context // 4, dtype=torch.float32, device="cuda")
-    blocks = blocks.argsort(dim=-1)[:, :512].to(torch.int32)
-    offsets = torch.arange(4, dtype=torch.int32, device="cuda")
-    selected = (blocks[:, :, None] * 4 + offsets).reshape(batch, -1)
-    selected = selected.repeat_interleave(query_tokens, dim=0)
-    tail = torch.full((rows, 3), -1, dtype=torch.int32, device="cuda")
-    selected = torch.cat((selected, tail), dim=1)
-    visible = (
-        context
-        - query_tokens
-        + 1
-        + torch.arange(query_tokens, dtype=torch.int32, device="cuda").repeat(batch)
-    )
-    selected.masked_fill_(selected >= visible[:, None], -1)
-    return q, selected, table, requests
-
-
 def _bf16_gqa_reference(q, k, v, selected, table, requests):
     """FP32 attention over the valid physical slots of each query."""
     out = torch.zeros(q.shape, dtype=torch.float32, device="cuda")
@@ -1070,3 +1049,141 @@ def test_qsa_bf16_gqa_untuned_shapes(heads, page_size, rows, width):
     actual = qsa_sparse_paged_gqa(q, k, v, selected, table, requests)
     expected = _bf16_gqa_reference(q, k, v, selected, table, requests)
     torch.testing.assert_close(actual.float(), expected, atol=3e-3, rtol=2e-2)
+
+
+class _QsaLaunchCaptured(Exception):
+    def __init__(self, grid, options):
+        super().__init__("QSA launch captured")
+        self.grid = grid
+        self.options = options
+
+
+class _CaptureQsaLaunch:
+    def __getitem__(self, grid):
+        def capture(*args, **options):
+            # Stop before either GPU kernel runs; only host dispatch is tested.
+            raise _QsaLaunchCaptured(grid, options)
+
+        return capture
+
+
+@pytest.fixture
+def _bf16_gqa_dispatch(monkeypatch):
+    from aiter.ops.triton.attention import qsa
+    from aiter.ops.triton.utils import config_utils
+
+    with qsa_config_device(monkeypatch):
+        monkeypatch.setattr(qsa, "get_cu_num", lambda: 80)
+        monkeypatch.setattr(qsa, "_qsa_sparse_paged_gqa_kernel", _CaptureQsaLaunch())
+        folder = config_utils.resolve_config_dir("attention", "QSA", backend="triton")
+        yield qsa, config_utils.load_config_json(f"{folder}/QSA-GQA-BF16.json")
+
+
+def _capture_gqa_dispatch(
+    qsa,
+    *,
+    rows=8,
+    heads=8,
+    kv_heads=1,
+    head_dim=256,
+    width=2051,
+    page_size=1,
+    dtype=torch.bfloat16,
+    cache_dtype=None,
+    kv_splits=None,
+):
+    q = torch.empty(rows, heads, head_dim, dtype=dtype, device="cuda")
+    k = torch.empty(
+        2, page_size, kv_heads, head_dim, dtype=cache_dtype or dtype, device="cuda"
+    )
+    v = torch.empty_like(k)
+    selected = torch.empty(rows, width, dtype=torch.int32, device="cuda")
+    table = torch.empty(1, 17, dtype=torch.int32, device="cuda")
+    requests = torch.empty(rows, dtype=torch.int32, device="cuda")
+    scales = {}
+    if cache_dtype == qsa.FP8_DTYPE:
+        scale = torch.empty(k.shape[:3], dtype=torch.float32, device="cuda")
+        scales = {"k_scale": scale, "v_scale": scale}
+    with pytest.raises(_QsaLaunchCaptured) as captured:
+        qsa.qsa_sparse_paged_gqa(
+            q, k, v, selected, table, requests, kv_splits=kv_splits, **scales
+        )
+    return captured.value
+
+
+@pytest.mark.parametrize(
+    "rows,heads,kv_heads,bucket,preload_width",
+    [
+        (8, 16, 2, "N_LEQ_20", 128),
+        (8, 8, 1, "N_LEQ_8", 128),
+        (8, 4, 1, "N_LEQ_8", 128),
+        (32, 8, 1, "N_LEQ_40", 256),
+    ],
+)
+def test_qsa_bf16_gqa_auto_dispatch(
+    rows, heads, kv_heads, bucket, preload_width, _bf16_gqa_dispatch
+):
+    qsa, config = _bf16_gqa_dispatch
+    launch = _capture_gqa_dispatch(qsa, rows=rows, heads=heads, kv_heads=kv_heads)
+    tile = config["tiles"][bucket]
+    for key in ("KV_SPLITS", "BLOCK_N", "num_warps", "num_stages", "waves_per_eu"):
+        assert launch.options[key] == tile[key]
+    assert launch.grid == (rows, kv_heads, tile["KV_SPLITS"])
+    assert launch.options["PREFETCH_INDICES"] is True
+    assert launch.options["PRELOAD_WIDTH"] == preload_width
+    assert launch.options["PAGE_TABLE_WIDTH"] == 17
+    assert launch.options["kpack"] == tile["kpack"]
+
+
+@pytest.mark.parametrize(
+    "splits,preload_width",
+    [(1, 0), (2, 0), (4, 0), (8, 512), (16, 256), (32, 128), (64, 64)],
+)
+def test_qsa_bf16_gqa_explicit_split_dispatch(
+    splits, preload_width, _bf16_gqa_dispatch
+):
+    qsa, config = _bf16_gqa_dispatch
+    launch = _capture_gqa_dispatch(qsa, kv_splits=splits)
+    assert launch.grid == (8, 1, splits)
+    assert launch.options["KV_SPLITS"] == splits
+    original_tile = qsa._kernel_config(8, 1, splits, 8)
+    for key, value in zip(
+        ("BLOCK_N", "num_warps", "num_stages", "waves_per_eu"), original_tile
+    ):
+        assert launch.options[key] == value
+    assert launch.options["PREFETCH_INDICES"] is (preload_width > 0)
+    assert launch.options["PRELOAD_WIDTH"] == preload_width
+    if preload_width:
+        assert launch.options["kpack"] == config["tiles"]["N_LEQ_8"]["kpack"]
+    else:
+        assert "kpack" not in launch.options
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"rows": 129},
+        {"heads": 12},
+        {"kv_heads": 2},
+        {"head_dim": 128},
+        {"width": 2048},
+        {"page_size": 8},
+        {"dtype": torch.float16},
+        {"dtype": torch.float32},
+    ],
+)
+def test_qsa_bf16_gqa_untuned_dispatch(change, _bf16_gqa_dispatch):
+    qsa, _ = _bf16_gqa_dispatch
+    launch = _capture_gqa_dispatch(qsa, **change)
+    assert launch.options["PREFETCH_INDICES"] is False
+    assert launch.options["PRELOAD_WIDTH"] == 0
+    assert "kpack" not in launch.options
+
+
+def test_qsa_bf16_gqa_dispatch_excludes_fp8(_bf16_gqa_dispatch):
+    qsa, _ = _bf16_gqa_dispatch
+    launch = _capture_gqa_dispatch(qsa, cache_dtype=qsa.FP8_DTYPE)
+    assert launch.options["KV_FP8"] is True
+    assert launch.options["PREFETCH_INDICES"] is False
+    assert launch.options["PRELOAD_WIDTH"] == 0
+    assert "kpack" not in launch.options

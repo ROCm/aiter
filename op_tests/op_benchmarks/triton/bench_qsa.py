@@ -44,6 +44,7 @@ from op_tests.op_benchmarks.triton.utils.benchmark_utils import get_caller_name_
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
 )
+from op_tests.triton_tests.utils.qsa_test_utils import _make_bf16_gqa_metadata
 
 # Qwen3.8-Flash-Next-120B model config
 BLOCK_SIZE = 64
@@ -529,8 +530,6 @@ def bench_gqa(args):
 
 def make_qwen4_gqa_pool(args, batch, query_tokens):
     """Build rotating selections into one large BF16 KV pool."""
-    from op_tests.triton_tests.attention.test_qsa import _make_bf16_gqa_metadata
-
     heads, kv_heads = 16 // args.tp_size, max(1, 2 // args.tp_size)
     page_bytes = 2 * args.page_size * kv_heads * 256 * 2
     pages = int(args.kv_pool_gib * 1024**3) // page_bytes
