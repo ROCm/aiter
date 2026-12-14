@@ -26,7 +26,7 @@ from aiter.ops.moe_limits import normalize_swiglu_limit
 from ..dispatch import call_cache
 from ..dispatch.plan import MoePlan
 from ..problem import CallFacts
-from ..segments.flydsl import _can_reroute_mxfp4_to_flydsl
+from ..segments.flydsl import _a16w4_w1_layout_unsupported, _can_reroute_mxfp4_to_flydsl
 from ..segments.mxmoe import _is_mxfp4_inline_sort
 from ..shapes import _is_row_major_2d, get_inter_dim
 from .metadata import MOEMetadata
@@ -310,6 +310,13 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
     if not (is_situv2 or is_swiglu_rerouted):
         return None
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
+    layout_why = (
+        _a16w4_w1_layout_unsupported(
+            c.activation, c.gate_mode, getattr(w1, "gate_up_interleave", None)
+        )
+        if is_situv2
+        else None
+    )
     for bad, why in (
         (
             get_gfx() not in ("gfx942", "gfx950"),
@@ -321,6 +328,7 @@ def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
             not (is_shuffled and c.isG1U1 and not c["doweight_stage1"]),
             "non-preshuffled / non-g1u1 weights or doweight_stage1=True",
         ),
+        (layout_why is not None, layout_why),
     ):
         if bad:
             return why
