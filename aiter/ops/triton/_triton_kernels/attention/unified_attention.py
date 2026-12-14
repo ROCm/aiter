@@ -1382,6 +1382,8 @@ def reduce_segments(
             segm_max_ptr + segm_offset, mask=segm_mask, other=float("-inf")
         )
         overall_max = tl.max(segm_max)
+        # a row with no visible key keeps sum 0, so its output stays 0, not NaN
+        overall_max = tl.where(overall_max > float("-inf"), overall_max, 0.0)
 
         # load and rescale segment exp sums
         segm_expsum = tl.load(segm_expsum_ptr + segm_offset, mask=segm_mask, other=0.0)
@@ -1420,6 +1422,8 @@ def reduce_segments(
             segm_max_ptr + segm_base + offs_all, mask=all_mask, other=float("-inf")
         )
         overall_max = tl.max(segm_max_all)
+        # a row with no visible key keeps sum 0, so its output stays 0, not NaN
+        overall_max = tl.where(overall_max > float("-inf"), overall_max, 0.0)
         segm_expsum_all = tl.load(
             segm_expsum_ptr + segm_base + offs_all, mask=all_mask, other=0.0
         )

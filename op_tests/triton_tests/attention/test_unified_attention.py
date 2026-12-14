@@ -3841,7 +3841,7 @@ def test_triton_unified_attn_deterministic_prefill_negative_scores(key_value) ->
         [(query[cached:], total, blocks)], key_cache, value_cache, window, None
     )[0]
     assert not whole.isnan().any()
-    assert torch.equal(whole, tail)
+    assert _same_bits(whole, tail)
 
 
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
@@ -3851,6 +3851,11 @@ def test_triton_unified_attn_deterministic_extend_rejects_unverified_dtypes() ->
         _call_deterministic_extend(k=kv8, v=kv8)
     with pytest.raises(NotImplementedError, match="bf16"):
         _call_deterministic_extend(shuffled_kv_cache=True)
+
+
+def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
+    # torch.equal treats +0 and -0 as equal; compare the bf16 bits instead
+    return torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
 def _prefill_batch(parts, key_cache, value_cache, window_size, sinks):
@@ -3962,12 +3967,12 @@ def test_triton_unified_attn_deterministic_prefill(
         cuts = sorted({1, total - 1, *rng.sample(range(1, total), min(4, total - 1))})
         for cached in cuts:
             tail = run([(q[cached:], total, blocks)])[0]
-            assert torch.equal(
+            assert _same_bits(
                 tail, whole[cached:]
             ), f"{total - cached} rows over {cached} cached differ from the whole prompt"
         ends = cuts + [total]
         chunks = [run([(q[a:b], b, blocks)])[0] for a, b in zip([0] + cuts, ends)]
-        assert torch.equal(torch.cat(chunks), whole), "the chunked prompt differs"
+        assert _same_bits(torch.cat(chunks), whole), "the chunked prompt differs"
         for bs in (2, 9, 33):
             mates = []
             for _ in range(bs - 1):
@@ -3977,7 +3982,7 @@ def test_triton_unified_attn_deterministic_prefill(
             pos = rng.randrange(bs)
             cached = rng.choice(cuts)
             parts = mates[:pos] + [(q[cached:], total, blocks)] + mates[pos:]
-            assert torch.equal(run(parts)[pos], whole[cached:]), (
+            assert _same_bits(run(parts)[pos], whole[cached:]), (
                 f"the prompt's last {total - cached} rows at position {pos} of {bs} "
                 "differ from the whole prompt"
             )
