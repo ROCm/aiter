@@ -9,7 +9,9 @@ output, the updated pool slots and the tracked chunk-boundary states against
 an fp32 token-by-token recurrence. Rows with has_initial_state False start from
 zero whatever their slot holds. Padding rows (slot -1) must write no pool slot
 or track row, and slots outside the batch must stay untouched. The split path
-(``AITER_GDN_SPLIT_PREFILL=1``) must reproduce the single kernel bit for bit.
+(``AITER_GDN_SPLIT_PREFILL=1``) must reproduce the single kernel bit for bit,
+on the stream the caller passes; with two GPUs, both paths must also hold on
+the second GPU of one process.
 """
 
 from __future__ import annotations
@@ -103,13 +105,13 @@ def split_path(enabled: bool, force: bool = False):
 def _nan_handoff():
     """NaN-fill the split path's hand-off, so that an element the serial kernel
     reads but the prep kernel leaves unwritten reaches o. Yields the list of
-    hand-off allocations."""
+    hand-off allocations, as the handle of the stream each is allocated on."""
     from aiter.ops.flydsl import gdn_fused_prefill as op
 
     alloc, calls = op._handoff_buffer, []
 
     def nan_buffer(numel, dtype, device):
-        calls.append(numel)
+        calls.append(torch.cuda.current_stream().cuda_stream)
         return alloc(numel, dtype, device).fill_(float("nan"))
 
     op._handoff_buffer = nan_buffer
@@ -448,6 +450,80 @@ def test_split_matches_fused(name, seq_lens, hg, h):
         assert torch.equal(track_split, track_ref), f"{tag}: split track differs"
 
 
+def test_split_launch_streams(name, seq_lens, hg, h):
+    """The split path runs on the stream passed in each form FlyDSL takes (a
+    torch stream, an fx.Stream, a raw handle; 0 and an empty fx.Stream are the
+    null stream) and allocates its hand-off on that stream, which orders the
+    hand-off's reuse after both kernels. o and the pool match the fp32
+    reference."""
+    import flydsl.expr as fx
+
+    fwd, _ = _load()
+    q, k, v, g, beta, cu, pool0, idx, track_idx = _make_inputs(
+        FusedShape(tuple(seq_lens), hg, h)
+    )
+    o_ref, final_ref, _ = run_torch_reference(
+        q, k, v, g, beta, cu, pool0, idx, track_idx
+    )
+    side = torch.cuda.Stream()
+    for label, stream, handle in (
+        ("0", 0, 0),
+        ("fx.Stream(None)", fx.Stream(None), 0),
+        ("fx.Stream(0)", fx.Stream(0), 0),
+        ("side stream", side, side.cuda_stream),
+        ("side stream handle", side.cuda_stream, side.cuda_stream),
+        ("fx.Stream(side handle)", fx.Stream(side.cuda_stream), side.cuda_stream),
+    ):
+        tag = f"{name} stream={label}"
+        pool = pool0.clone()
+        torch.cuda.synchronize()
+        with split_path(True, force=True), _nan_handoff() as calls:
+            o = fwd(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=pool,
+                cache_indices=idx,
+                cu_seqlens=cu,
+                stream=stream,
+            )
+        torch.cuda.synchronize()
+        assert calls == [handle] * 2, f"{tag}: hand-off allocated on {calls}"
+        _assert_accurate(
+            tag, *_seq_errors(o, o_ref, pool, final_ref, cu, idx, range(len(seq_lens)))
+        )
+
+
+def test_two_gpus(name, seq_lens, hg, h):
+    """One process running the op on two GPUs gets each GPU its own kernels,
+    on the single kernel and on the split path: cuda:0, then cuda:1 with
+    cuda:1 current, then cuda:1 with cuda:0 current, each against the fp32
+    reference on its GPU."""
+    fwd, _ = _load()
+    shape = FusedShape(tuple(seq_lens), hg, h)
+    for split in (False, True):
+        for gpu, current in ((0, 0), (1, 1), (1, 0)):
+            tag = f"{name} split={split} on cuda:{gpu}, cuda:{current} current"
+            with torch.cuda.device(gpu):
+                q, k, v, g, beta, cu, pool0, idx, track_idx = _make_inputs(shape)
+                o_ref, final_ref, _ = run_torch_reference(
+                    q, k, v, g, beta, cu, pool0, idx, track_idx
+                )
+            assert q.device == torch.device("cuda", gpu), f"{tag}: inputs on {q.device}"
+            pool = pool0.clone()
+            with torch.cuda.device(current), split_path(split, force=True):
+                o = fwd(
+                    q, k, v, g, beta, ssm_states=pool, cache_indices=idx, cu_seqlens=cu
+                )
+            torch.cuda.synchronize(gpu)
+            _assert_accurate(
+                tag,
+                *_seq_errors(o, o_ref, pool, final_ref, cu, idx, range(len(seq_lens))),
+            )
+
+
 def _run_contract_checks():
     fwd, supported = _load()
     q, k, v, g, beta, cu, pool, idx, _ = _make_inputs(SHAPES["qwen35_tp8_tail"])
@@ -522,6 +598,14 @@ def main():
     for name, shape in split_shapes.items():
         test_split_matches_fused(name, list(shape.seq_lens), shape.hg, shape.h)
     aiter.logger.info("split path matches fused on %d shapes", len(split_shapes))
+    probe = SHAPES["qwen35_tp8_tail"]
+    test_split_launch_streams(
+        "qwen35_tp8_tail", list(probe.seq_lens), probe.hg, probe.h
+    )
+    if torch.cuda.device_count() > 1:
+        test_two_gpus("qwen35_tp8_tail", list(probe.seq_lens), probe.hg, probe.h)
+    else:
+        aiter.logger.warning("one GPU visible; skipping the two-GPU check")
 
 
 if __name__ == "__main__":

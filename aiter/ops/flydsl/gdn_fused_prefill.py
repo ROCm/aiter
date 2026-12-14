@@ -29,6 +29,7 @@ import contextlib
 import functools
 import os
 
+import flydsl.expr as fx
 import torch
 
 from .kernels.gdr_prefill import compile_gdn_fused_prefill
@@ -133,16 +134,34 @@ def _split_kernels():
     return gdn_split_prefill
 
 
+@functools.cache
+def _launcher(factory, device: int, **params):
+    """``factory(**params)``'s launcher for GPU ``device``. FlyDSL loads a
+    launcher's kernel on the GPU of its first launch and ``_run_compiled``
+    keeps that handle in the launcher, so each GPU needs a launcher of its own;
+    the factory's cache, keyed without the device, would share one."""
+    return factory.__wrapped__(**params)
+
+
 def _handoff_buffer(numel: int, dtype: torch.dtype, device) -> torch.Tensor:
     """Uninitialized storage for the split path's hand-off."""
     return torch.empty(numel, dtype=dtype, device=device)
 
 
 def _torch_stream(stream) -> torch.cuda.Stream:
-    """A launch ``stream`` (a torch stream or a raw handle) as a torch stream."""
+    """A launch ``stream``, in any form FlyDSL takes (a torch stream, an
+    fx.Stream, a raw handle or an object with ``cuda_stream``), as a torch
+    stream. Handle 0, like an empty fx.Stream, is the null stream FlyDSL
+    launches on, torch's default stream: torch.cuda.ExternalStream(0) would
+    take a pool stream instead."""
+    if isinstance(stream, fx.Stream):
+        stream = 0 if stream.value is None else stream.value
     if isinstance(stream, torch.cuda.Stream):
         return stream
-    return torch.cuda.ExternalStream(getattr(stream, "cuda_stream", stream))
+    handle = getattr(stream, "cuda_stream", stream)
+    if handle == 0:
+        return torch.cuda.default_stream()
+    return torch.cuda.ExternalStream(handle)
 
 
 def _split_prefill(
@@ -163,31 +182,25 @@ def _split_prefill(
     has_track: bool,
     has_init_flag: bool,
     scale: float,
+    device: int,
     stream,
 ) -> bool:
-    """Run the batch as the split kernels. Returns False, launching nothing,
-    when the hand-off would not fit 32-bit buffer offsets."""
+    """Run the batch as the split kernels on GPU ``device`` and the current
+    ``stream``. Returns False, launching nothing, when the hand-off would not
+    fit 32-bit buffer offsets."""
     T, Hg = q.shape[1], q.shape[2]
     H = v.shape[2]
     N = cu.numel() - 1
     slots = split.handoff_slots(T, N)
     if slots * H * split.PK_HEAD * 2 >= _MAX_BYTES:
         return False
-    # The caching allocator orders a block only on the stream it is allocated
-    # on, so the hand-off is allocated on the launch stream.
-    on_launch_stream = (
-        contextlib.nullcontext()
-        if stream is None
-        else torch.cuda.stream(_torch_stream(stream))
-    )
-    with on_launch_stream:
-        pk = _handoff_buffer(slots * H * split.PK_HEAD, torch.bfloat16, q.device)
-        fac = _handoff_buffer(slots * H * split.FAC_HEAD, torch.float32, q.device)
-    if stream is None:
-        stream = torch.cuda.current_stream()
+    # On the current stream, which gdn_fused_prefill_fwd makes the launch
+    # stream: the caching allocator reuses the blocks only after both kernels.
+    pk = _handoff_buffer(slots * H * split.PK_HEAD, torch.bfloat16, q.device)
+    fac = _handoff_buffer(slots * H * split.FAC_HEAD, torch.float32, q.device)
     qf, kf = _flat(q, _KD), _flat(k, _KD)
     _run_compiled(
-        split.compile_gdn_split_prep(H=H, Hg=Hg, scale=scale),
+        _launcher(split.compile_gdn_split_prep, device, H=H, Hg=Hg, scale=scale),
         qf,
         kf,
         _flat(g, 1),
@@ -207,7 +220,9 @@ def _split_prefill(
         stream,
     )
     _run_compiled(
-        split.compile_gdn_split_serial(
+        _launcher(
+            split.compile_gdn_split_serial,
+            device,
             H=H,
             Hg=Hg,
             BV=_pick_bv(N, H, q.device),
@@ -342,7 +357,9 @@ def gdn_fused_prefill_fwd(
             rows start from a zero state and ignore their slot's contents; the
             final state is still written to the slot. None loads every slot.
         scale: attention scale, defaults to 128 ** -0.5.
-        stream: launch stream; defaults to the current stream.
+        stream: launch stream on q's device: a torch stream, an fx.Stream or a
+            raw handle (0 is the null stream); defaults to the current stream.
+            ``o`` and the op's temporaries are allocated on it.
 
     Returns:
         o: [1, T, H, 128] bf16, freshly allocated. Only the tokens of
@@ -357,6 +374,49 @@ def gdn_fused_prefill_fwd(
             f"g={g.dtype}, beta={beta.dtype}, ssm_states={tuple(ssm_states.shape)} "
             f"{ssm_states.dtype}; gate on gdn_fused_prefill_supported."
         )
+    # FlyDSL loads a kernel on the GPU of its first launch, and the caching
+    # allocator orders the reuse of a block only on the stream it was
+    # allocated on. So the rest runs on q's GPU with the launch stream
+    # current: the int32 metadata, o and the split path's hand-off are made on
+    # the stream the kernels use them on.
+    with torch.cuda.device(q.device), (
+        contextlib.nullcontext()
+        if stream is None
+        else torch.cuda.stream(_torch_stream(stream))
+    ):
+        return _prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            cu_seqlens=cu_seqlens,
+            track_state=track_state,
+            track_chunk_idx=track_chunk_idx,
+            has_initial_state=has_initial_state,
+            scale=scale,
+        )
+
+
+def _prefill(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    *,
+    ssm_states,
+    cache_indices,
+    cu_seqlens,
+    track_state,
+    track_chunk_idx,
+    has_initial_state,
+    scale,
+) -> torch.Tensor:
+    """:func:`gdn_fused_prefill_fwd` on supported operands, launched on the
+    current GPU and stream."""
     T, Hg = q.shape[1], q.shape[2]
     H = v.shape[2]
     N = cu_seqlens.numel() - 1
@@ -412,6 +472,7 @@ def gdn_fused_prefill_fwd(
     if N == 0:
         return o
     scale = _KD**-0.5 if scale is None else float(scale)
+    device, stream = torch.cuda.current_device(), torch.cuda.current_stream()
     if T >= _split_min_tokens(N, H) and _split_enabled():
         split = _split_kernels()
         if split is not None and _split_prefill(
@@ -431,13 +492,14 @@ def gdn_fused_prefill_fwd(
             has_track=has_track,
             has_init_flag=has_init_flag,
             scale=scale,
+            device=device,
             stream=stream,
         ):
             return o
-    if stream is None:
-        stream = torch.cuda.current_stream()
 
-    exe = compile_gdn_fused_prefill(
+    exe = _launcher(
+        compile_gdn_fused_prefill,
+        device,
         H=H,
         Hg=Hg,
         BV=_pick_bv(N, H, q.device),
