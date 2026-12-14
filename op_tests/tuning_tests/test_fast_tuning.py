@@ -853,6 +853,8 @@ class TestFmoeFlat1StageInputs(unittest.TestCase):
 
 class TestFmoeSwigluLimitAsm1Stage(unittest.TestCase):
     def test_limit_tunes_only_clamping_asm_kernels_against_clamped_reference(self):
+        import ctypes
+
         import torch
 
         from aiter import ActivationType, QuantType, dtypes
@@ -901,11 +903,15 @@ class TestFmoeSwigluLimitAsm1Stage(unittest.TestCase):
             self.assertEqual(task[8], {"swiglu_limit": 10.0})  # reference
             self.assertIs(task[12], gemm_moe_tune.limit_cosine_diff_compare)
 
-        seen = {}
+        seen = []
 
         def fake_op(*args, swiglu_limit=None, **kwargs):
-            seen["swiglu_limit"] = swiglu_limit
+            seen.append(ctypes.c_float(swiglu_limit).value)  # the op takes a C float
 
+        # A _silu_limit kernel resolves only with a non-zero, finite limit at the op,
+        # so a limit that float32 rounds to 0 or inf takes the nearest one, as
+        # fused_moe does.
+        limits = {10.0: 10.0, 1e50: torch.finfo(torch.float32).max, 1e-50: 2.0**-149}
         m, model_dim, topk = 2, 256, 3
         with (
             torch.device("cpu"),
@@ -914,13 +920,13 @@ class TestFmoeSwigluLimitAsm1Stage(unittest.TestCase):
             a1 = torch.zeros((m, model_dim), dtype=dtypes.bf16)
             topk_ids = torch.zeros((m, topk), dtype=dtypes.i32)
             topk_weights = torch.ones((m, topk), dtype=dtypes.fp32)
-            gemm_moe_tune.FmoeTuner.run_1stage_fmoe_fp8_blockscale_g1u1(
-                *(a1, a1, None, None, topk_ids, topk_weights, topk_ids, topk_ids),
-                *(None, None, None),
-                **tasks[0][5],
-            )
-        # A _silu_limit kernel resolves only with a non-zero limit at the op.
-        self.assertEqual(seen["swiglu_limit"], 10.0)
+            for limit in limits:
+                gemm_moe_tune.FmoeTuner.run_1stage_fmoe_fp8_blockscale_g1u1(
+                    *(a1, a1, None, None, topk_ids, topk_weights, topk_ids, topk_ids),
+                    *(None, None, None),
+                    **{**tasks[0][5], "swiglu_limit": limit},
+                )
+        self.assertEqual(seen, list(limits.values()))
 
 
 class TestParallelMxfp4Precompile(unittest.TestCase):

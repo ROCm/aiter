@@ -35,6 +35,7 @@ from aiter import (
 from aiter.fused_moe import (
     AsmMoeMode,
     _clamp_swiglu_gate_up,
+    _fp32_swiglu_limit,
     _moe_prepare_unsorted_input,
     _mxfp4_a4w4_stage1_fw,
     _mxfp4_a4w4_stage2_fw,
@@ -1819,7 +1820,7 @@ class FmoeTuner(TunerCommon):
             kernel_name,
             fc2_smooth_scale=fc2_smooth_scale,
             activation=activation,
-            swiglu_limit=float(swiglu_limit or 0.0),
+            swiglu_limit=_fp32_swiglu_limit(swiglu_limit),
         )
         return moe_buf
 
@@ -6282,7 +6283,7 @@ class FmoeTuner(TunerCommon):
                     _nf_a1 = _input if nf_is_xbf16 else _a1_qt
                     _act_int = int(act_type.value)
                     # _silu_limit kernels resolve only with a non-zero limit.
-                    _limit = float(self.swiglu_limit or 0.0)
+                    _limit = _fp32_swiglu_limit(self.swiglu_limit)
                     # Call aiter.fmoe_fp8_blockscale_g1u1 directly with the
                     # moe_buf returned by moe_sorting -- this matches the
                     # production fused_moe path (the wrapper-based call would
