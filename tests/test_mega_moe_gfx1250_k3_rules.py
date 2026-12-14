@@ -187,7 +187,7 @@ def _kernel(fits, tile=None):
     k = object.__new__(host.MegaKernel)
     k.layout = "compact"
     k.config = types.SimpleNamespace(experts_per_rank=226)
-    k.tile = tile or dict(tile_m=128, num_buffers=3, num_buffers2=4)
+    k.tile = tile or dict(tile_m=128, num_buffers=3, tile_k2=128, num_buffers2=4)
     k._launches = {}
     k._rung = 0
     k._ladder = None
@@ -223,13 +223,27 @@ def compile_with(monkeypatch):
 
 
 def test_pipeline_ladder_is_deepest_first_and_never_deeper():
-    k = _kernel(None, dict(tile_m=16, num_buffers=4, num_buffers2=2))
+    k = _kernel(None, dict(tile_m=16, num_buffers=4, tile_k2=128, num_buffers2=2))
     got = [(t["num_buffers"], t["num_buffers2"]) for t in k._pipeline_ladder()]
     assert got[0] == (4, 2)
     assert set(got) == {(a, 2) for a in (2, 3, 4)}
     assert [a + b for a, b in got] == sorted((a + b for a, b in got), reverse=True)
     assert len(set(got)) == len(got)
     assert all(t["tile_m"] == 16 for t in k._pipeline_ladder())
+
+
+def test_pipeline_ladder_then_halves_a_deep_gemm2_k_tile():
+    """The 16-row slots tile (GEMM2 512 x 256, 2 stages) at EP4 with 896
+    experts: its LDS is GEMM2's at the shallowest pipeline, so the ladder
+    goes on with 128-deep GEMM2 k-tiles, up to the same bytes in flight."""
+    k = _kernel(None, dict(tile_m=16, num_buffers=4, tile_k2=256, num_buffers2=2))
+    ladder = k._pipeline_ladder()
+    deep = [t for t in ladder if t["tile_k2"] == 256]
+    half = [t for t in ladder if t["tile_k2"] == 128]
+    assert ladder[: len(deep)] == deep and len(deep) == 3
+    assert max(t["num_buffers2"] for t in half) == 4
+    assert min(t["num_buffers2"] for t in half) == 2
+    assert half[-1]["num_buffers"] == 2 and half[-1]["num_buffers2"] == 2
 
 
 def test_line_up_takes_the_deepest_pipeline_that_fits(compile_with):
@@ -268,7 +282,7 @@ def test_other_compile_errors_are_not_swallowed(monkeypatch):
 
 
 def test_line_up_raises_when_the_shallowest_pipeline_does_not_fit(compile_with):
-    k = _kernel(None, dict(tile_m=16, num_buffers=3, num_buffers2=2))
+    k = _kernel(None, dict(tile_m=16, num_buffers=3, tile_k2=128, num_buffers2=2))
     compile_with(k, lambda t: False)
     with pytest.warns(UserWarning), pytest.raises(ValueError, match="do not fit"):
         k._line_up(lambda: k._launcher(3), ())

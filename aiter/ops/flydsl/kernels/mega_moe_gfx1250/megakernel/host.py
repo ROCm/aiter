@@ -258,19 +258,28 @@ class MegaKernel:
 
     def _pipeline_ladder(self) -> list:
         """This kernel's tile, then the same tile with shallower GEMM
-        pipelines, deepest first. A pipeline's depth only sets how many k-tiles
-        are in flight (the LDS a stage takes), not the order K is summed in,
-        so every entry computes the same bits."""
+        pipelines, deepest first; then, for a GEMM2 k-tile past 128, the same
+        with 128-deep GEMM2 k-tiles, deepest first (a tile whose LDS is
+        GEMM2's at its shallowest pipeline). The pipeline's depth and the
+        k-tile only set how much of K is in flight, not the order K is summed
+        in, so every entry computes the same bits."""
         if self._ladder is None:
             t = self.tile
-            nb, nb2 = int(t["num_buffers"]), int(t["num_buffers2"])
-            rest = sorted(
-                ((a, b) for a in range(nb, 1, -1) for b in range(nb2, 1, -1)),
-                key=lambda ab: (-(ab[0] + ab[1]), -ab[0]),
-            )
-            self._ladder = [t] + [
-                dict(t, num_buffers=a, num_buffers2=b) for a, b in rest[1:]
-            ]
+
+            def rungs(tile, nb2_top):
+                nb = int(tile["num_buffers"])
+                ab = sorted(
+                    ((a, b) for a in range(nb, 1, -1) for b in range(nb2_top, 1, -1)),
+                    key=lambda ab: (-(ab[0] + ab[1]), -ab[0]),
+                )
+                return [dict(tile, num_buffers=a, num_buffers2=b) for a, b in ab]
+
+            nb2 = int(t["num_buffers2"])
+            ladder = [t] + rungs(t, nb2)[1:]
+            k2 = int(t["tile_k2"])
+            if k2 > 128 and k2 % 128 == 0:
+                ladder += rungs(dict(t, tile_k2=128), nb2 * k2 // 128)
+            self._ladder = ladder
         return self._ladder
 
     def pipeline_tile(self) -> dict:
