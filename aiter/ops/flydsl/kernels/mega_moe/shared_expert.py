@@ -174,12 +174,10 @@ def dense_kernel_ksplit(rows, n, k):
     """The K split of the kernel AITER's dense group-32 MXFP8 GEMM on (16, 16)-preshuffled weights runs for
     ``rows x k -> n`` (32x32 weight scales): ``kernel_name_ksplit`` of the tuned row the dense launch takes
     (aiter.ops.gemm_op_a8w8.get_mxscale_bpreshuffle_config). 0: no tuned row (a heuristic kernel) or a kernel the
-    tiles are not known to reproduce (logged once a name). None: no AITER GEMM in this process.
+    tiles are not known to reproduce (logged once a name).
     """
-    try:
-        from aiter.ops.gemm_op_a8w8 import get_mxscale_bpreshuffle_config
-    except ImportError:
-        return None
+    from aiter.ops.gemm_op_a8w8 import get_mxscale_bpreshuffle_config
+
     row = get_mxscale_bpreshuffle_config(int(rows), int(n), int(k), "32x32")
     if row is None:
         return 0

@@ -443,12 +443,13 @@ class MegaMoEV2:
 
         ``shared_in`` (a weights.SharedExpertInput, an MXFP8 shared expert): the
         output is ``routed + shared``, the shared expert computed in the route's
-        kernel (the large-input route's tune may run its dense launches ahead of
-        the kernel instead; there the output is a new tensor) and added to the
-        routed sum by the combine. Bit for bit ``routed + dense shared expert``
-        on BF16 tensors where the dense tuned gate_up kernel's K split is one the
-        tiles reproduce (shared_expert.dense_gate_up_ksplit), else within its
-        rounding. A shared expert past the kernels' limits raises ValueError
+        kernel (a large-input tune may run its dense launches ahead of the
+        kernel instead) and added to the routed sum by the combine; on the
+        large-input route the output is a new tensor of the same rows. Bit for
+        bit ``routed + dense shared expert`` on BF16 tensors where the dense
+        tuned gate_up kernel's K split is one the tiles reproduce and the dense
+        down kernel is unsplit (shared_expert.dense_gate_up_ksplit), else within
+        its rounding. A shared expert past the kernels' limits raises ValueError
         (weights.shared_in_limit_violation).
         """
         out = self._moev2(x_bf16, wts, topk_ids, stream, slice_output, max_tokens, shared_in)

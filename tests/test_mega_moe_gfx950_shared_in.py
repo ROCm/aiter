@@ -165,7 +165,7 @@ def test_input_contract():
 
 @pytest.mark.parametrize(
     "gate_up, expected",
-    [(1, 1), (2, 2), (4, 4), (3, 1), (8, 1), (0, 1), (None, 1)],
+    [(1, 1), (2, 2), (4, 4), (3, 1), (8, 1), (0, 1)],
 )
 def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, expected):
     def split(rows, n, k):
