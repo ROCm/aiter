@@ -175,13 +175,19 @@ def test_gemm(dtype, M, N, K, layout, output, backend, shuffle):
     torch.testing.assert_close(a, b, atol=0.01, rtol=1e-2)
 
 
+@pytest.mark.parametrize(
+    ("M", "N", "K"),
+    [
+        (1795, 4096, 12288),
+        (1795, 4103, 4096),
+    ],
+)
 @pytest.mark.skipif(
     DEVICE_ARCH not in ("gfx950", "gfx1250", "gfx1250-strict"),
     reason="Gluon blockscale implementation requires gfx950 or gfx1250.",
 )
-def test_gemm_ragged_m_scale_prefetch():
-    """Exercise scale loads for a non-block-aligned M tile repeatedly."""
-    M, N, K = 1795, 4096, 12288
+def test_gemm_ragged_scale_prefetch(M, N, K):
+    """Exercise A- and B-scale loads for non-block-aligned tiles repeatedly."""
     x, weight, _, x_scale, _, w_scale, _ = generate_gemm_a8w8_blockscale_inputs(
         M,
         N,
@@ -201,8 +207,7 @@ def test_gemm_ragged_m_scale_prefetch():
             x, weight, x_scale, w_scale, torch.bfloat16, backend="gluon"
         )
         torch.cuda.synchronize()
-
-    torch.testing.assert_close(actual, expected, atol=0.01, rtol=1e-2)
+        torch.testing.assert_close(actual, expected, atol=0.01, rtol=1e-2)
 
 
 def test_legacy_gluon_import_path_warns():
