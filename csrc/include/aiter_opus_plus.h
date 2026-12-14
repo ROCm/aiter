@@ -1067,18 +1067,6 @@ constexpr int kLoadNT   = RT;
 constexpr int kStoreSC1 = RT;
 #endif
 
-// Lane `lane`'s value in every lane of a WS-lane wave (WS = WARP_SIZE; a smaller WS would split each hardware wave
-// into logical ones). wave_reduce without its broadcast leaves the sum valid in the wave's last lane; v_readlane
-// reads it as a wave-uniform scalar, where wave_reduce's own broadcast is a ds_bpermute on 64-lane waves.
-template <int WS>
-__device__ __forceinline__ float wave_bcast(float v, int lane)
-{
-    if constexpr(WS == WARP_SIZE)
-        return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), lane));
-    else
-        return aiter_dpp::shuffle(v, lane, WS);
-}
-
 } // namespace row_utils
 
 // HIP native type -> opus type mapping
