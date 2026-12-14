@@ -177,8 +177,10 @@ _ADAPTIVE_BANDS_BY_K_GROUP = {
                 # kernels they now take, adaptive is >= 1.05x faster in only
                 # 11 of 732 cells, at most 1.14x (PR #9598).
                 # 524,288 band re-fitted (PR #9598): 1.12-2.06x in 56 of 60
-                # cells; kept although 3 short-row cells bounded at the buffer
-                # width are 0.90-0.99x.
+                # cells; kept although, with the bound at the buffer width,
+                # short rows are 0.90-0.99x in 3 of 60 cells and 0.94-1.00x
+                # in 9 of 126 fixed-live-length cells; no k or row split
+                # meets the not-slower clause.
                 (524_288, 524_288, 1, 2),
             ),
             (4096,): (
