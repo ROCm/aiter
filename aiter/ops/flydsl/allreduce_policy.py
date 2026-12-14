@@ -430,7 +430,6 @@ SP_INT4_WINDOWS: dict[tuple[str, str, int], Window] = {
 # A mistyped key would silently disable the INT4 path; fail at import instead.
 for _key in SP_INT4_WINDOWS:
     check_platform(*_key)
-del _key
 
 
 def sp_int4_window(*, arch: str | None, link: str, world_size: int) -> Window | None:
