@@ -918,7 +918,8 @@ def run_variant_count(args):
 
     The domain is 1 to -b requests, each query length in -sq, and
     max_seqlen_k at each value of _variant_contexts(-sk). Each request reads
-    only its query length of keys, so the launches are short.
+    only its query length of keys, so the launches are short. Also logs the
+    device memory that the loaded variants use.
     """
     fmt = KV_FORMATS[args.kv_format]
     hk = args.hk or args.hq
@@ -962,6 +963,9 @@ def run_variant_count(args):
     previous_hook = triton.knobs.runtime.jit_post_compile_hook
     triton.knobs.runtime.jit_post_compile_hook = count_compile
     calls = 0
+    torch.cuda.synchronize()
+    free_before = torch.cuda.mem_get_info()[0]
+    reserved_before = torch.cuda.memory_reserved()
     start = time.perf_counter()
     try:
         for query_len in query_lens:
@@ -993,14 +997,21 @@ def run_variant_count(args):
     finally:
         triton.knobs.runtime.jit_post_compile_hook = previous_hook
     elapsed = time.perf_counter() - start
+    # Loaded kernels and their scratch memory are outside the PyTorch allocator.
+    kernel_mib = (
+        free_before
+        - torch.cuda.mem_get_info()[0]
+        - (torch.cuda.memory_reserved() - reserved_before)
+    ) / 2**20
 
     for name, count in sorted(compiles.items()):
         logger.info("%s: %d variants", name, count)
     logger.info(
-        "%d variants over %d launches in %.1f s",
+        "%d variants over %d launches in %.1f s, %.0f MiB of device memory",
         sum(compiles.values()),
         calls,
         elapsed,
+        kernel_mib,
     )
 
 
@@ -1100,9 +1111,9 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         "-count_variants",
         action="store_true",
         default=False,
-        help="Do not time. Count the kernel variants that unified_attention compiles "
-        "for 1 to -b requests, each query length in -sq, and max_seqlen_k at each "
-        "power of two up to -sk, one past it, and -sk",
+        help="Do not time. Count the kernel variants that unified_attention compiles, "
+        "and their device memory, for 1 to -b requests, each query length in -sq, "
+        "and max_seqlen_k at each power of two up to -sk, one past it, and -sk",
     )
 
     parser.add_argument(
