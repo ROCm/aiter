@@ -33,7 +33,7 @@ Contract:
 Large batches (fp4 activations, from ``bigm_min_tokens`` global tokens; default: the
 batches the small-batch engine cannot hold, e.g. beyond 2048 local tokens on 256 CUs; 0
 disables) run the big-M kernel (chunked, SDMA, per-batch tuned configs from
-configs/mega_moe_tp_bigm_tuned.csv) behind the same ``forward``; it needs MORI built with
+configs/mega_moe_tp_bigm_tuned.csv) behind the same ``forward``; it needs MORI v1.2.5+ with
 SDMA (importable, or its install directory in ``AITER_MORI_PATH``). ``max_local_tokens`` must
 then cover the largest batch (e.g. 8192 for 32768 tokens on tp4); the small-batch engine
 holds the batches below the threshold. ``prepare()`` sets the big-M path up (a collective:
@@ -112,6 +112,7 @@ import torch
 
 from aiter import ActivationType
 from aiter.jit.core import AITER_CONFIGS
+from aiter.moev2 import paths as moev2_paths
 
 from .kernels.mega_moe_tp import chain as _chain
 from .kernels.mega_moe_tp.bigm_compute import MegaMoeTPBigM, _kcopy
@@ -440,6 +441,9 @@ class MegaMoeTP:
         scale[, rows]), each [tp * m, ...] with rank r's rows at r * m. engine.tn_local
         (default True): only this rank's rows are written (the others are undefined);
         False: every rank's."""
+        res = self._moev2(x_local, topk_weights, topk_ids, out, tail, bf16)
+        if res is not None:
+            return res
         if self._big(self._local(x_local.shape[0])):
             # the small engine's input checks (up to max_local_tokens), then the big-M
             # kernel's input types (int32 ids, f32 weights, contiguous; no-ops if so)
@@ -475,6 +479,25 @@ class MegaMoeTP:
             y = eng(x, tw, ids)[:M]
             return y if out is None else out.copy_(y)
         return eng(x_local, topk_weights, topk_ids, out, tail=tail, bf16=bf16)
+
+    def _moev2(self, x_local, topk_weights, topk_ids, out, tail, bf16):
+        """The output of the moev2 path that claims this call, or None to run here."""
+        if not moev2_paths.any_active():
+            return None
+        call = {
+            "mtp": self,
+            "x": x_local,
+            "topk_weights": topk_weights,
+            "topk_ids": topk_ids,
+            "out": out,
+            "tail": tail,
+            "bf16": bf16,
+        }
+        v2_path = moev2_paths.route_to_v2(call, "mega_tp")
+        if v2_path is None:
+            return None
+        res = v2_path.run(call)
+        return None if res is moev2_paths.DECLINED else res
 
     def _local(self, rows: int) -> int:
         """local tokens of a forward of these input rows (ar: replicated, rows / tp per rank)"""

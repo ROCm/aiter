@@ -144,6 +144,7 @@ def _a8w8_bpreshuffle(job: dict) -> None:
         _empty(n, k, dtype=q_dtype),
         _empty(m, 1, dtype=dtypes.fp32),
         _empty(n, 1, dtype=dtypes.fp32),
+        _empty(n, dtype=dtypes.fp32) if job.get("bias") else None,
         dtype=_out_dtype(job["kernel_name"]),
     )
 
@@ -218,20 +219,38 @@ def _a8w8_mxfp8_bpreshuffle(job: dict) -> None:
 def _a8w8_blockscale_mxscale_bpreshuffle(job: dict) -> None:
     """E8M0 block scales on (16, 16)-preshuffled weights, with the x_scale
     block ``x_block``: 1x128 (blockscale, column-major bytes of the same shape)
-    or 1x32 (group32/MX)."""
-    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
+    or 1x32 (group32/MX). With ``scales_preshuffled`` (a 1x32 8-wave row,
+    :func:`_variants`), both scales in ``shuffle_scale``'s 1-D layout: the
+    row's 8-wave kernel as another kernel (scale_preshuffled)."""
+    from aiter.ops.gemm_op_a8w8 import (
+        gemm_a8w8_blockscale_bpreshuffle,
+        mxscale_bpreshuffle_8wave_kernel,
+    )
     from aiter.utility import dtypes
 
     m, n, k = job["m"], job["n"], job["k"]
-    rows, cols = _blocks(job["w_scale_block"], "128x128")
-    x_block = job["x_block"]
+    preshuffled = bool(job.get("scales_preshuffled"))
+    # The lookup at this M may name no 8-wave kernel (past its 32-bit
+    # indexing): the public GEMM refuses the layout there, so build none.
+    if preshuffled and not mxscale_bpreshuffle_8wave_kernel(m, n, k):
+        return
+    x, w = _empty(m, k, dtype=dtypes.fp8), _empty(n, k, dtype=dtypes.fp8)
+    if preshuffled:
+        pad = lambda rows: -(-rows // 256) * 256
+        x_scale = _empty(pad(m) * k // 32, dtype=dtypes.fp8_e8m0)
+        w_scale = _empty(pad(n) * k // 32, dtype=dtypes.fp8_e8m0)
+    else:
+        rows, cols = _blocks(job["w_scale_block"], "128x128")
+        x_scale = _empty(m, k // job["x_block"], dtype=dtypes.fp8_e8m0)
+        w_scale = _empty(-(-n // rows), k // cols, dtype=dtypes.fp8_e8m0)
     gemm_a8w8_blockscale_bpreshuffle(
-        _empty(m, k, dtype=dtypes.fp8),
-        _empty(n, k, dtype=dtypes.fp8),
-        _empty(m, k // x_block, dtype=dtypes.fp8_e8m0),
-        _empty(-(-n // rows), k // cols, dtype=dtypes.fp8_e8m0),
+        x,
+        w,
+        x_scale,
+        w_scale,
         dtype=dtypes.bf16,
         out=_empty(m, n, dtype=dtypes.bf16),  # skips the routed op, as above
+        scales_preshuffled=preshuffled,
     )
 
 
@@ -298,6 +317,26 @@ def _a4w4_blockscale(job: dict) -> None:
         _empty(-(-m // 256) * 256, k // 32, dtype=dtypes.fp8_e8m0),
         _empty(-(-n // 256) * 256, k // 32, dtype=dtypes.fp8_e8m0),
         dtype=dtypes.bf16,
+    )
+
+
+def _a6w6(job: dict) -> None:
+    """MXFP6 codes and scales as quant_mxfp6_gemm packs them: flat uint8
+    buffers of 256-row tiles."""
+    from aiter.ops.gemm_op_a6w6 import gemm_a6w6, mxfp6_gemm_pack_size
+    from aiter.utility import dtypes
+
+    m, n, k = job["m"], job["n"], job["k"]
+    a, a_scale = mxfp6_gemm_pack_size(m, k)
+    b, b_scale = mxfp6_gemm_pack_size(n, k)
+    gemm_a6w6(
+        _empty(a, dtype=dtypes.u8),
+        _empty(b, dtype=dtypes.u8),
+        _empty(a_scale, dtype=dtypes.u8),
+        _empty(b_scale, dtype=dtypes.u8),
+        m,
+        n,
+        k,
     )
 
 
@@ -382,6 +421,13 @@ TABLES = (
         ("gfx", "cu_num", "N", "K"),
         _a4w4_mxscale_bpreshuffle,
         all_rows=True,
+    ),
+    Table(
+        "a6w6_blockscale_tuned_gemm",
+        "AITER_CONFIG_GEMM_A6W6",
+        ("gfx", "cu_num", "N", "K"),
+        _a6w6,
+        kernel_prefix="flydsl_a6w6_",
     ),
 )
 _TABLES = {table.name: table for table in TABLES}
@@ -504,22 +550,37 @@ def _row_jobs(csv_path: str, probe: bool) -> list[dict]:
     return jobs
 
 
+def _unsplit_8wave(kernel_name: str) -> bool:
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import parse_mxfp8_8wave_kernel_name
+
+    parsed = parse_mxfp8_8wave_kernel_name(kernel_name)
+    return parsed is not None and parsed["n_split"] == 1
+
+
 def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
     """Caller-side choices a row leaves open: the x_scale block of an e8m0
     blockscale GEMM, which pairs with the weight's (1x128 blockscale with
     128x128 blocks, 1x32 group32 with 32x32 and 1x32 ones), the output
     dtype of an FP32-scale blockscale GEMM, whose rows serve bf16 and fp16
-    alike and whose FlyDSL kernels specialize on it, and the fused output
-    quant of a batched GEMM. That entry runs FlyDSL at every row, ``flydsl``
-    (one the table's own entry runs with FlyDSL) or not; any other row has
-    no variant."""
+    alike and whose FlyDSL kernels specialize on it, the fused output
+    quant of a batched GEMM, and the fused bias of an INT8 bpreshuffle GEMM,
+    which its 4-wave kernel compiles as a variant of its own. The fused quant
+    runs FlyDSL at every row, ``flydsl`` (one the table's own entry runs with
+    FlyDSL) or not; any other row has no variant. A 1x32 row of gfx950's
+    unsplit 8-wave kernel also takes both scales pre-shuffled
+    (``scales_preshuffled``), another kernel of the row."""
     if table.caller is _batched_a8w8_mxscale_bpreshuffle:
         return ([{}] if flydsl else []) + [{"fused_quant": True}]
     if not flydsl:
         return []
+    if table.caller is _a8w8_bpreshuffle and job["q_dtype_w"] == "torch.int8":
+        return [{}, {"bias": True}]
     if table.caller is _a8w8_blockscale_mxscale_bpreshuffle:
-        _, cols = _blocks(job["w_scale_block"], "128x128")
-        return [{"x_block": 128 if cols == 128 else 32}]
+        rows, cols = _blocks(job["w_scale_block"], "128x128")
+        variants = [{"x_block": 128 if cols == 128 else 32}]
+        if (rows, cols) == (1, 32) and _unsplit_8wave(job["kernel_name"]):
+            variants.append({"x_block": 32, "scales_preshuffled": True})
+        return variants
     if table.caller in (_a8w8_blockscale, _a8w8_blockscale_bpreshuffle):
         return [{"outdtype": f"torch.{name}"} for name in ("bfloat16", "float16")]
     return [{}]
@@ -645,6 +706,7 @@ def describe(job: dict) -> str:
             "w_scale_block",
             "x_block",
             "fused_quant",
+            "scales_preshuffled",
             "dtype",
             "outdtype",
             "bias",
