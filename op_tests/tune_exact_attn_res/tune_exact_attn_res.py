@@ -150,7 +150,7 @@ def eff_wpe(cfg):
 
 
 def src_id():
-    h = hashlib.sha1()
+    h = hashlib.sha1(usedforsecurity=False)
     for f in SRC_FILES:
         with open(os.path.join(TREE, f), "rb") as fh:
             h.update(f.encode() + b"\0" + fh.read())
@@ -430,7 +430,9 @@ class Worker:
                 os.path.join(self.isa_dir, "**", "*final_isa.s"), recursive=True
             ):
                 if os.path.getmtime(path) >= t0 - 1.0 and "by_key" not in path:
-                    name = hashlib.sha1(f"{key}|{prob}".encode()).hexdigest()[:12]
+                    name = hashlib.sha1(
+                        f"{key}|{prob}".encode(), usedforsecurity=False
+                    ).hexdigest()[:12]
                     with open(path) as src, open(
                         os.path.join(keep, name + ".s"), "w"
                     ) as dst:
