@@ -294,6 +294,12 @@
       "num_stages": 1,
       "waves_per_eu": 2
     },
+    "D_EQ_192.Q_EQ_8.BS_EQ_1.DT_bf16_bf16": {
+      "BLOCK_M": 16,
+      "num_warps": 2,
+      "num_stages": 1,
+      "waves_per_eu": 2
+    },
     "D_GEQ_512": {
       "BLOCK_M": 16,
       "num_warps": 4,
@@ -353,6 +359,14 @@
       "MIN_SEGMENTS": 8,
       "SEGMENTS_PER_CU": 4,
       "MAX_SEGMENTS": 128,
+      "SEGMENT_TILE_MAX": 64,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64
+    },
+    "D_EQ_192.Q_EQ_8.BS_EQ_1.DT_bf16_bf16": {
+      "MIN_SEGMENTS": 8,
+      "SEGMENTS_PER_CU": 16,
+      "MAX_SEGMENTS": 64,
       "SEGMENT_TILE_MAX": 64,
       "TILE_SIZE_MIN": 64,
       "TILE_SIZE_MAX": 64
