@@ -5,7 +5,7 @@
 
 Times fused two-stage ``combine_and_mix`` with a pre-folded weight across a token
 sweep and validates each shape against the float32 oracle. ``--packed`` also
-passes :func:`pack_gr_decode_weights` copies (read by the gfx942 decode path).
+passes :func:`pack_gr_decode_weights` copies (read by the MI308X decode path).
 ``--graph N`` times a CUDA graph of N calls over N weight sets instead of eager
 calls, so decode sizes measure the kernels rather than host launches.
 

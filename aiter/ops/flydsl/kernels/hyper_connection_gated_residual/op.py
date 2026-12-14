@@ -6,9 +6,9 @@
 The fused two-stage kernel uses ``K1`` for combine + grouped-RMSNorm + down GEMM
 + SiLU (:func:`~.k1.flydsl_k1_combine_norm_down`) and ``K2`` for the up GEMM +
 gated mean (:func:`~.k2.flydsl_up_gate_mix_norm`). K2 re-forms ``xn`` from
-stored ``r2``, so ``xn`` never touches HBM. On gfx942, folded decode calls
-(2-64 tokens, or up to :data:`~.splitk.SPLITK_MAX_M` with packed weights) take
-the split-K MFMA path in :mod:`.splitk` instead.
+stored ``r2``, so ``xn`` never touches HBM. On 80-CU gfx942 (MI308X), folded
+decode calls (2-64 tokens, or up to :data:`~.splitk.SPLITK_MAX_M` with packed
+weights) take the split-K MFMA path in :mod:`.splitk` instead.
 
 Every entry point accepts an optional ``stream``. All temporaries, including a
 merged/folded weight built on the fly, are created on that stream.
@@ -19,6 +19,7 @@ from __future__ import annotations
 import flydsl.expr as fx
 import torch
 
+from aiter.jit.utils.chip_info import get_cu_num
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from .common import (
@@ -50,6 +51,8 @@ from .splitk import (
 # Architectures whose folded decode takes the split-K path. MI300's XCDs do not
 # share L2, which is what the skinny path's cross-workgroup counter pays for.
 _SPLITK_ARCHS = ("gfx942",)
+# Its row limits were measured on MI308X only; other gfx942 parts are unmeasured.
+_SPLITK_CU_NUMS = (80,)
 
 
 def _merged_pad(width: int) -> int:
@@ -183,10 +186,11 @@ def _k1_then_k2(
         block_input = residual.new_empty(0, hidden // hc_count)
         inj_next = residual.new_empty(0, hc_count) if need_inj else None
         return r2, block_input, inj_next
-    # gfx942 decode: split-K MFMA kernels; the down GEMM needs (1 + w) folded.
+    # MI308X decode: split-K MFMA kernels; the down GEMM needs (1 + w) folded.
     if (
         fold_w
         and arch_name() in _SPLITK_ARCHS
+        and get_cu_num() in _SPLITK_CU_NUMS
         and splitk_decode_supported(
             tokens,
             hidden,
@@ -295,7 +299,7 @@ def flydsl_gr_two_stage_combine_and_mix(
     build it. ``fold_w=False`` (default) applies the affine inside K1.
 
     ``packed_weights`` is :func:`pack_gr_decode_weights` of the (folded)
-    ``w_down_merged`` and ``w_up``. Only the gfx942 decode path reads it: with
+    ``w_down_merged`` and ``w_up``. Only the MI308X decode path reads it: with
     ``fold_w=True`` that path takes 2-64 tokens, or 1 to
     :data:`~.splitk.SPLITK_MAX_M` tokens given ``packed_weights``, whose
     MFMA-ordered loads make it 15-20% faster on MI308X. The copies are as large

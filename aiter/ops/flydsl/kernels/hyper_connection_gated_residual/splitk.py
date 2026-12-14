@@ -630,6 +630,7 @@ def _gr_splitk_reduce_up(
     ]
     # Inject partials: in workgroup 0, thread t holds split t // HC, column t % HC.
     if const_expr(NEED_INJ):
+        assert SPLIT * HC <= threads, "the caller must not fuse this inject reduction"
         inj_ok = (bid == 0) & (tid < SPLIT * HC)
         ijv = [
             _load(
@@ -743,7 +744,6 @@ def _gr_splitk_reduce_up(
             _store(out, rows[i] * hs + ch, value.to(fx.BFloat16), fx.BFloat16)
 
 
-@flyc.jit
 def _launch(
     RES: fx.Tensor,
     Y: fx.Tensor,
@@ -835,6 +835,13 @@ def _launch(
             block=(64 * _UP_WAVES,),
             stream=stream,
         )
+
+
+@functools.cache
+def _device_launcher(device_index):
+    """A launcher per device: a FlyDSL artifact loads its module into the device
+    current at its first launch, and a JitFunction reuses its artifacts."""
+    return flyc.jit(_launch)
 
 
 def splitk_decode_supported(tokens, hidden, n_pad, hc_count, lowrank, need_inj, packed):
@@ -942,6 +949,9 @@ def flydsl_gr_splitk_decode(
     fuse = tokens * lowrank <= _FUSE_ELEMS
     waves = next(w for w in (4, 2, 1) if hs % (w * _WAVE_K) == 0) if fuse else 1
     split = hidden // (waves * _WAVE_K)
+    # The fused kernel holds one inject partial per thread of its workgroup 0.
+    if fuse and need_inj and split * hc_count > 64 * _UP_WAVES:
+        fuse, waves, split = False, 1, hidden // _WAVE_K
     mg = min(-(-tokens // _TILE), 2)
     w_dn, w_upk = (w_down_merged, w_up) if packed_weights is None else packed_weights
     r2 = torch.empty_like(residual) if combine else residual
@@ -975,7 +985,7 @@ def flydsl_gr_splitk_decode(
         float(eps),
     )
     _run_compiled(
-        _launch,
+        _device_launcher(dev.index),
         residual,
         block_output if combine else residual,
         injection if combine else residual,

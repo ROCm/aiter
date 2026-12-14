@@ -496,7 +496,7 @@ def _skinny_publication_stress(reps):
             _FAILURES.append(f"{label} replay")
 
 
-def _make_shape_inputs(tokens, hc_count, stream_dim, seed):
+def _make_shape_inputs(tokens, hc_count, stream_dim, seed, lowrank=LOWRANK):
     torch.manual_seed(seed)
     hidden = hc_count * stream_dim
 
@@ -508,8 +508,8 @@ def _make_shape_inputs(tokens, hc_count, stream_dim, seed):
         "block_output": _rand(tokens, stream_dim),
         "injection": _rand(tokens, hc_count),
         "norm_weight": _rand(stream_dim, scale=0.1),
-        "w_down": _rand(LOWRANK, hidden, scale=hidden**-0.5),
-        "w_up": _rand(hidden, LOWRANK, scale=LOWRANK**-0.5),
+        "w_down": _rand(lowrank, hidden, scale=hidden**-0.5),
+        "w_up": _rand(hidden, lowrank, scale=lowrank**-0.5),
         "w_inject": _rand(hc_count, hidden, scale=hidden**-0.5),
     }
 
@@ -642,11 +642,12 @@ def _run_counter_hc_isolation():
 
 
 def _run_splitk_decode():
-    """gfx942 folded decode takes split-K: 2-64 rows, or 1-128 with packed weights."""
-    if get_gfx() != "gfx942":
-        print("[skip] splitk_decode: gfx942 only")
-        return
+    """MI308X folded decode takes split-K: 2-64 rows, or 1-128 with packed weights."""
     from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import op
+
+    if get_gfx() != "gfx942" or op.get_cu_num() not in op._SPLITK_CU_NUMS:
+        print("[skip] splitk_decode: 80-CU gfx942 only")
+        return
 
     calls = []
     real = op.flydsl_gr_splitk_decode
@@ -746,6 +747,50 @@ def _splitk_case(tokens, packed, inject, calls, inp=None, label=None):
     if not all(torch.equal(o[1], x) and torch.equal(o[0], r2) for o in outs):
         print(f"[FAIL] {label}: replays differ")
         _FAILURES.append(f"{label} replay")
+
+
+def _run_splitk_wide_inject():
+    """Few wide-stream rows split K into more inject partials than the fused
+    reduce has threads (128 splits x 4 streams > 256); they must all be summed."""
+    inp = _make_shape_inputs(2, 4, 32768, seed=43, lowrank=32)
+    _run_combine_and_mix_shape(inp, 4, True, "splitk_wide_inject[HS=32768][R=32]")
+
+
+def _run_splitk_cross_device():
+    """A split-K shape compiled on one device launches on another in-process."""
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import op
+
+    if get_gfx() != "gfx942" or op.get_cu_num() not in op._SPLITK_CU_NUMS:
+        print("[skip] splitk_cross_device: 80-CU gfx942 only")
+        return
+    if torch.cuda.device_count() < 2:
+        print("[skip] splitk_cross_device: needs two visible devices")
+        return
+    for dev in (0, 1):
+        with torch.cuda.device(dev):
+            inp = _make_inputs(2, seed=44)
+            _run_combine_and_mix_shape(inp, HC, True, f"splitk_cross_device[{dev}]")
+
+
+def _run_splitk_cu_gating():
+    """Unmeasured gfx942 parts (e.g. 304-CU MI300X) keep the skinny/tiled paths."""
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import op
+
+    calls = []
+    real_decode, real_cu = op.flydsl_gr_splitk_decode, op.get_cu_num
+
+    def spy(*args, **kwargs):
+        calls.append(True)
+        return real_decode(*args, **kwargs)
+
+    op.flydsl_gr_splitk_decode, op.get_cu_num = spy, lambda: 304
+    try:
+        _run_combine_and_mix_shape(_make_inputs(4, seed=45), HC, True, "splitk_cu")
+    finally:
+        op.flydsl_gr_splitk_decode, op.get_cu_num = real_decode, real_cu
+    if calls:
+        print("[FAIL] splitk_cu: a 304-CU part took split-K")
+        _FAILURES.append("splitk_cu route")
 
 
 def _check_direct_k1(inp, merged, hc_count, r2, packed, label):
@@ -1536,6 +1581,9 @@ def main():
         _run_counter_hc_isolation()
         _run_counter_cache_bound()
     _run_splitk_decode()
+    _run_splitk_wide_inject()
+    _run_splitk_cross_device()
+    _run_splitk_cu_gating()
     _run_wide_stream_lds()
     _run_pipeline_depth()
     _run_stream_dim_validation()
