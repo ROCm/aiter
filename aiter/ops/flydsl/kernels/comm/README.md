@@ -363,23 +363,30 @@ call outside a graph capture, and declined during a capture.
 
 `CustomAllreduce.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow, place=...)` all-reduces a TP partial sum,
 adds it to the residual and runs the attention-residual (AttnRes) read of the result in one kernel. It returns
-`(out, prefix)`: the normed read and `residual + all_reduce(inp)`, or `None` where the caller's all-reduce and read
-are faster; then the caller runs its own.
+`(out, prefix)`: the normed read and `residual + all_reduce(inp)`, or `None` where the policy does not fuse; the
+caller then runs its own all-reduce and read. The point of the fusion: the read needs the summed row the all-reduce
+has just written, so fused it stays on chip instead of a second pass over HBM.
 
-- Up to 8 tokens (decode): `AllReduceAttnRes`, one-shot. Kernel `fused_ar_attn_res.py` here, host class in
-  `aiter/ops/flydsl/fused_ar_attn_res.py`.
-- From 29 tokens (prefill): `FusedARAttnRes`, exact two-stage (reduce-scatter, then the read in the all-gather
-  pass), with the launch tuned for TP8 in the policy file. Kernel `fused_ar_attn_res_prefill.py` on top of
-  `ar_2stage.py` here, host classes in `aiter/ops/flydsl/fused_ar_attn_res_prefill.py` and `ar_2stage.py`.
-- `place`: `after_attention` (o_proj's sum, the read before the FFN) or `after_moe` (the shared experts' sum on top
-  of the stream with the latent tail added, the next layer's attention read).
-
-When it runs is in `configs/comm/fused_allreduce_attn_res_ladders.json` (read by
-`allreduce_policy.fused_attn_res_takes`): per arch, link, world size, hidden size, place, decode or prefill, token range and the smallest number of valid blocks (nvb). The rules
-come from end-to-end runs of Kimi-K3 at TP8 on 8x MI355X against aiter main: a fused read saves a pass over the
-row, which grows with nvb, and the place after the MoE pays only where that saving beats the extra latent
-all-reduce it needs. From 4096 tokens neither place fuses: there the fused read was at parity with aiter main end to end. An arch or
-world size without rules never fuses.
+- **Decode, up to 8 tokens** (`fused_ar_attn_res.py` here, host class `AllReduceAttnRes` in
+  `aiter/ops/flydsl/fused_ar_attn_res.py`). The all-reduce is the Lamport one-shot of `one_shot_allreduce.py`: every
+  rank pushes its 16 B atoms to every peer and sums the received ones in rank order. A row is split over 8
+  workgroups, placed by XCD, and the read runs in the same kernel: the scores of the nvb + 1 candidates come from their
+  Gram matrix, built on the matrix core in one pass (mean(mix^2) = w^T G w), and the partials of a row are exchanged
+  between its workgroups as epoch-tagged words instead of through a grid barrier.
+- **Prefill, from 29 tokens** (`fused_ar_attn_res_prefill.py` on top of `ar_2stage.py` here, host classes
+  `FusedARAttnRes` and `FlyAR2Stage` in `aiter/ops/flydsl/`). The all-reduce is a port of aiter's exact two-stage
+  custom all-reduce: a reduce-scatter in rank order into each rank's tmp buffer, bit-exact with main. The read
+  replaces the all-gather: each rank reads the summed rows straight from their owner's tmp buffer, so the full sum
+  is never written to HBM. The launch (grid, waves, 8 knobs) is tuned for TP8 and comes from the policy file.
+- **Policy**: `configs/comm/fused_allreduce_attn_res_ladders.json`, read by `allreduce_policy.fused_attn_res_takes`,
+  keyed `(arch, link, world_size, hidden)`. Per place (`after_attention`: o_proj's sum and the read before the FFN;
+  `after_moe`: the shared experts' sum and the next layer's read), decode or prefill, it gives the token ranges and
+  the smallest number of valid blocks (nvb) where the fusion pays. The saving grows with nvb, and after the MoE it
+  must beat an extra all-reduce of the latent. From 4096 tokens neither place fuses (parity end to end). Only the
+  measured cell (gfx950, xgmi, TP8, hidden 7168) has an entry.
+- **Benchmark**: `python op_tests/multigpu_tests/test_flydsl_allreduce_attn_res.py --tp 8 --bench [--shapes 1:8
+  2048:3] [--csv shapes.csv]` times the fused call against the custom all-reduce + aiter's Triton `attn_res_gate`
+  (and SGLang's `attn_res_hip` when SGLang is installed).
 
 ## Environment variables
 

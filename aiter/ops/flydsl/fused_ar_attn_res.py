@@ -13,16 +13,13 @@ from aiter.ops.flydsl.kernels.comm.fused_ar_attn_res import (
 
 
 def geometry(num_tokens):
-    """(workgroups per row, waves per workgroup): one column slice per XCD (block % 8), so the cw / ow slices stay in
-    that XCD's L2. The same for every token count, so a row's sums run in the same order at any batch size and its
-    output does not depend on the batch (7 workgroups below 8 tokens changed rows by one bf16 ulp, at the same time).
+    """(workgroups per row, waves per workgroup). The same at every token count, so a row's sums run in the same
+    order and its output does not depend on the batch size.
     """
     return 8, 2
 
 
-# Largest batch the fused kernel serves. Against the SGLang production path on TP8 MI355X (image
-# v1.0.0-rocm720-mi35x-20261201: custom all-reduce + attn_res_hip, CUDA graph, H 7168) the fused kernel wins at
-# M = 4 and 8 for every nvb (by 0.4 to 5.7 us) and loses from M = 16 to 28 on (nvb 4 and 1 at 16, all nvb at 28).
+# Largest batch the fused kernel serves: above it the caller's all-reduce + read is faster (kernel level, TP8).
 FUSED_MAX_TOKENS = 8
 MAX_NVB = 8
 
@@ -124,9 +121,8 @@ class AllReduceAttnRes:
     weight ``cw`` (score projection times score-norm weight) and output-norm weight ``ow``. It returns
     ``(out, prefix)``: the normed read and the new residual ``residual + all_reduce(inp)``.
 
-    It runs the fused kernel, which keeps the sum in registers, up to ``FUSED_MAX_TOKENS`` tokens (and
-    H % 512 == 0, 1 <= nvb <= 8, gfx950); elsewhere it returns None and the caller runs its own all-reduce and
-    read, which is faster there than any all-reduce + read this class could run. ``fuses()`` gives the same answer
+    It runs the fused kernel up to ``FUSED_MAX_TOKENS`` tokens (and H % 512 == 0, 1 <= nvb <= 8, gfx950);
+    elsewhere it returns None and the caller runs its own all-reduce and read. ``fuses()`` gives the same answer
     without a call. The first fused call at a new M sets up that M's IPC inbox, a collective: every rank must make
     it, outside graph capture (a warm-up pass does).
     """
@@ -173,8 +169,7 @@ class AllReduceAttnRes:
     def __call__(self, inp, residual, bank, nvb, cw, ow, score_eps=1e-6, out_eps=1e-6):
         m = inp.shape[0]
         if not self.fuses(m, nvb):
-            # all-reduce + attn_res_gate here measured 2.7-6.6 us slower than SGLang's custom all-reduce +
-            # attn_res_hip at M 9-64 (PR #7157 review), so the caller keeps its own path
+            # the caller's own all-reduce + read is faster here
             return None
         self._check(inp, residual, bank, nvb, cw, ow)
         if (rows := self._rows.get(m)) is None:

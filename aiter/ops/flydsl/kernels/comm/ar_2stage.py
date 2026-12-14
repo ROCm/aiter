@@ -32,9 +32,8 @@ WORLD = 8
 WAVE = 64
 NB = 1024  # signal slots per rank (max workgroups)
 START_OFF, END_OFF, CNT_OFF = 0, NB * WORLD, 2 * NB * WORLD
-GBAR_OFF = (
-    2 * NB * WORLD + NB
-)  # grid-barrier counters of the fused kernel, one per slot (64)
+# grid-barrier counters of the fused kernel, one per slot (64)
+GBAR_OFF = 2 * NB * WORLD + NB
 # The cpq and p2d words below keep the addresses the fused kernel was tuned with, far from the barrier counters and
 # from each other: packing them right after the barrier counters measured 1.0-1.6 us slower per call at 1024-2048
 # tokens (TP8, MI355X, ABBA).

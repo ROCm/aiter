@@ -10,10 +10,9 @@
 #   mix     = sum_k w_k * B_k
 #   out     = bf16(mix * rsqrt(mean(mix^2) + out_eps) * ow)
 #
-# Each token row is split over NWG workgroups. The epilogue comes from attlas runs on a one-GPU proxy of this op:
-# the candidates' Gram matrix on the matrix core in the first pass (mean(mix^2) = w^T G w, no second pass), the
-# partials of a row exchanged as epoch-tagged words instead of through a grid barrier, workgroups placed by XCD.
-# AllReduceAttnRes runs it up to FUSED_MAX_TOKENS tokens and returns None above that.
+# Each token row is split over NWG workgroups, placed by XCD. The candidates' Gram matrix is built on the matrix core in
+# the first pass (mean(mix^2) = w^T G w, no second pass over the row), and the partials of a row are exchanged as
+# epoch-tagged words instead of through a grid barrier.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import arith
@@ -507,7 +506,7 @@ def build(
         if const_expr(NWG > 1):
             epoch_raw = fx.Int32(C.load_i32_global_agent(counter_addr))
 
-        # bf16 strides are even: halve them once (a signed // 2 per row cost 12 scalar ops before each bank load)
+        # bf16 strides are even: halve them once, not per row
         hstride_b = fx.Int32(bank_stride_b) >> fx.Int32(1)
         bank_half = t * (fx.Int32(bank_stride_t) >> fx.Int32(1))
         gacc = fx.Vector.from_elements([fx.Float32(0.0)] * 4, fx.Float32)
@@ -572,7 +571,7 @@ def build(
                     _to_sgpr_i64(buf_base_i64(ow_ptr)), T.f32, 16, NREC
                 )
                 out_buf = _buffer_ptr(_to_sgpr_i64(buf_base_i64(out_ptr)), T.i32, 16)
-                # pinned here so its kernarg s_load (a new 64 B line) is issued now, not sunk behind the 1st barrier
+                # pinned here so its kernarg load is issued now, not behind the first barrier
                 gaddr = _pin_s64(buf_base_i64(gpart_ptr))
                 # lane-only index math of the reduction and _finish, done while the loads are in flight
                 fidx = _finish_idx(lane, N_CAND, NG, HALFD, PERM)

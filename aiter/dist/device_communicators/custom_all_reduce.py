@@ -3918,24 +3918,20 @@ class CustomAllreduce:
         place: str = "after_attention",
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """The all-reduce of ``inp`` and the AttnRes read of the new residual in
-        one FlyDSL kernel, or None when the kernel does not take the shapes or
-        the measured policy says the caller's all-reduce and read are faster at
-        this ``place`` and size (``allreduce_policy.fused_attn_res_takes``); the caller then runs its
-        own all-reduce and read. Up to 8 tokens (decode) it is
-        ``AllReduceAttnRes``, from 29 tokens (prefill) the exact two-stage
-        ``FusedARAttnRes`` with the tuned launch of the policy file.
+        one FlyDSL kernel: ``AllReduceAttnRes`` up to 8 tokens (decode),
+        ``FusedARAttnRes`` from 29 (prefill). Returns ``(out, prefix)``, the
+        normed read and ``residual + all_reduce(inp)``, or None where the
+        policy (``allreduce_policy.fused_attn_res_takes``) does not fuse; the
+        caller then runs its own all-reduce and read. See ``AllReduceAttnRes``
+        for the arguments.
 
-        ``place`` is ``after_attention`` (o_proj's partial sum, the read before
-        the FFN) or ``after_moe`` (the shared experts' partial sum; ``residual``
-        is then the stream before it, with the latent tail already added, and
-        the read is the next layer's attention read).
+        ``place``: ``after_attention`` (o_proj's partial sum, the read before
+        the FFN) or ``after_moe`` (the shared experts' partial sum on top of the
+        stream with the latent tail added, the next layer's attention read).
 
-        Returns ``(out, prefix)``: the normed read and ``residual +
-        all_reduce(inp)``. See ``AllReduceAttnRes`` for the arguments. The
-        choice depends only on the shapes, ``nvb``, the GPU arch and this
-        group, so every rank makes the same one. The first fused call at a new
-        token count sets up an IPC inbox with every peer: all ranks make it,
-        outside graph capture (the warm-up run before capture does)."""
+        Every rank makes the same choice. The first fused call at a new token
+        count sets up IPC buffers with every peer: all ranks make it, outside
+        graph capture (a warm-up run does)."""
         if self.disabled or inp.dim() != 2:
             return None
         from aiter.jit.utils.chip_info import get_gfx

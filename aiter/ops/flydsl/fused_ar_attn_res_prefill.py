@@ -31,8 +31,8 @@ class FusedARAttnRes(FlyAR2Stage):
         """bank: [M, nvb, H] view (any row / block stride). One grid-barrier counter slot per NWG, so geometries
         can be interleaved (inside CUDA graphs too) without ever resetting a counter.
 
-        ps_round is on unless knobs sets it to 0: without it the read scores the unrounded fp32 prefix + S, and at
-        TP8 M 1024 nvb 8 (256 x 2) 11.2% of out is not correctly rounded (max error 0.036) against 0.018% (0.0156).
+        ps_round is on unless knobs sets it to 0: without it the read scores the unrounded fp32 prefix + S and
+        about 11% of out is off by one rounding.
         """
         M, H = inp.shape
         n = inp.numel()
