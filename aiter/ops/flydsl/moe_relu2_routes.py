@@ -16,7 +16,7 @@ lists the stage kwargs that differ from the stage functions' defaults) and the
 route pipeline's time in microseconds (sort, MXFP8 quant and both stages).
 
 The rows are picked by hand, timing the whole pipeline on routing captured from
-serving. TODO: tune them with ``gemm_moe_tune.py`` once its EP routing is no longer
+serving, with the expert weights out of cache as in a forward pass. TODO: tune them with ``gemm_moe_tune.py`` once its EP routing is no longer
 balanced: with every expert at ``token * topk / experts`` rows it favors block
 sizes that lose on the skewed routing of serving.
 """
