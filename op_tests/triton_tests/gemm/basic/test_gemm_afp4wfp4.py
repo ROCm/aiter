@@ -8,7 +8,7 @@ import torch
 import triton
 
 import aiter.ops.triton.gemm.basic.gemm_afp4wfp4 as gemm_afp4wfp4_module
-from aiter.ops.shuffle import shuffle_scale, shuffle_weight
+from aiter.ops.shuffle import shuffle_mxfp8fp4_scale, shuffle_scale, shuffle_weight
 from aiter.ops.triton._triton_kernels.gemm.basic.gemm_afp4wfp4 import (
     _get_config as _get_afp4wfp4_config,
 )
@@ -20,6 +20,7 @@ from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
     gemm_afp4wfp4_preshuffle,
 )
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.shuffle import shuffle_scale_gemm_128row
 from aiter.ops.triton.utils.types import str_to_torch_dtype
 from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
 
@@ -48,6 +49,7 @@ def generate_gemm_afp4wfp4_inputs(
     output=True,
     shuffle_weight_fg=False,
     shuffle_scales_fg=False,
+    scale_mode="n8k0",
 ):
     if shuffle_weight_fg:
         assert (
@@ -93,13 +95,21 @@ def generate_gemm_afp4wfp4_inputs(
         # stripe, so view it as (pad256(rows)//32, pad8(K//32)*32) -- taken off
         # the shuffled tensor's own shape, which is padded on both dims.
         # M < 32 stays un-shuffled (M, K//32) row-major.
+        # scale_mode picks the gfx1250 layout: "n32k4" (shuffle_mxfp8fp4_scale,
+        # 32-row stripes of 4 k-groups) or "128row" (shuffle_scale_gemm_128row).
+        shuffle = {
+            "n8k0": shuffle_scale,
+            "n32k4": shuffle_mxfp8fp4_scale,
+            "128row": shuffle_scale_gemm_128row,
+        }[scale_mode]
+        stripe_rows = 128 if scale_mode == "128row" else 32
         if M >= 32:
-            xs = shuffle_scale(x_scales[:M])
-            x_scales_shuffled = xs.view(-1, xs.shape[1] * 32)
+            xs = shuffle(x_scales[:M].contiguous())
+            x_scales_shuffled = xs.reshape(-1, (K // SCALE_GROUP_SIZE) * stripe_rows)
         else:
             x_scales_shuffled = x_scales[:M].contiguous()
-        ws = shuffle_scale(w_scales)
-        w_scales_shuffled = ws.view(-1, ws.shape[1] * 32)
+        ws = shuffle(w_scales.contiguous())
+        w_scales_shuffled = ws.reshape(-1, (K // SCALE_GROUP_SIZE) * stripe_rows)
     else:
         x_scales_shuffled = x_scales[:M]
         w_scales_shuffled = w_scales

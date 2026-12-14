@@ -495,6 +495,172 @@ def gemm_afp4wfp4_preshuffled_scales(
     return y
 
 
+def _sum_splits(y_pp, y):
+    # Adds the (splits, M, N) partials into y with the shared split-K reduce kernel.
+    num_splits, M, N = y_pp.shape
+    REDUCE_BLOCK_SIZE_M = 16
+    REDUCE_BLOCK_SIZE_N = 128 if y_pp.dtype != torch.float32 else 64
+    grid = (triton.cdiv(M, REDUCE_BLOCK_SIZE_M), triton.cdiv(N, REDUCE_BLOCK_SIZE_N))
+    _gemm_splitk_reduce_kernel[grid](
+        y_pp,
+        y,
+        None,
+        M,
+        N,
+        y_pp.stride(0),
+        y_pp.stride(1),
+        y_pp.stride(2),
+        y.stride(0),
+        y.stride(1),
+        REDUCE_BLOCK_SIZE_M,
+        REDUCE_BLOCK_SIZE_N,
+        num_splits,
+        triton.next_power_of_2(num_splits),
+        ADD_BIAS=False,
+        activation="",
+        use_activation=False,
+        KERNEL_NAME="_gemm_afp4wfp4_reduce_kernel",
+    )
+
+
+def _gemm_mxfp4_preshuffle_gfx1250(
+    x_fp4, w_preshuf, x_scales, w_scales, dtype, y, config, skip_reduce
+):
+    # Checks the gfx1250 Gluon config against the inputs, launches the kernel and, with
+    # split-K, the reduce. Returns y, or the fp32 (splits, M, N) partials with skip_reduce.
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp4 import (
+        SCALE_LAYOUTS,
+        cluster_shape,
+        gemm_mxfp4_preshuffle_gfx1250,
+        get_gemm_afp4wfp4_preshuffle_layouts,
+    )
+
+    M, K_bytes = x_fp4.shape
+    N = w_preshuf.shape[0] * 16
+    K_elems = 2 * K_bytes
+    block_m, block_n, block_k = (
+        config["BLOCK_SIZE_M"],
+        config["BLOCK_SIZE_N"],
+        config["BLOCK_SIZE_K"],
+    )
+    num_warps, num_ctas = config["num_warps"], config["num_ctas"]
+    scale_mode = config["SCALE_MODE"]
+    ctas_m, ctas_n = cluster_shape(num_ctas, block_m, block_n)
+    cta_m, cta_n = block_m // ctas_m, block_n // ctas_n
+
+    assert num_warps in (2, 4, 8), f"num_warps must be 2, 4 or 8, got {num_warps}"
+    assert block_k % 256 == 0, f"BLOCK_SIZE_K must be a multiple of 256, got {block_k}"
+    assert config["TDM_FUSION"] in (0, 1) and config["B2B_WMMA"] in (0, 1)
+    assert config["GROUP_SIZE_M"] >= 1
+    assert (
+        scale_mode in SCALE_LAYOUTS
+    ), f"SCALE_MODE must be one of {tuple(SCALE_LAYOUTS)}, got {scale_mode!r}"
+    stripe_rows = SCALE_LAYOUTS[scale_mode][0]
+    # The kernel takes a CTA's A scales as preshuffled iff it has 32+ rows.
+    assert M < 32 or cta_m >= 32, (
+        f"for M >= 32, each CTA needs 32 or more rows of BLOCK_SIZE_M={block_m}, "
+        f"which num_ctas={num_ctas} splits {ctas_m} ways"
+    )
+    assert M < 32 or cta_m % stripe_rows == 0, (
+        f"SCALE_MODE {scale_mode} needs a CTA tile of {stripe_rows}-row multiples, "
+        f"got {cta_m} rows"
+    )
+    assert cta_n % stripe_rows == 0, (
+        f"SCALE_MODE {scale_mode} needs a CTA tile of {stripe_rows}-column "
+        f"multiples, got {cta_n} columns"
+    )
+    assert scale_mode != "128row" or (
+        num_warps == 4 and cta_m >= 128 and cta_n >= 128
+    ), (
+        "SCALE_MODE 128row needs num_warps=4 and a CTA tile of 128x128 or more, "
+        f"so M >= 32; got num_warps={num_warps} and a {cta_m}x{cta_n} CTA tile"
+    )
+    assert w_scales.shape[1] == (K_elems // 32) * stripe_rows, (
+        f"w_scales shape {tuple(w_scales.shape)} is not SCALE_MODE {scale_mode}: "
+        f"expected (rows // {stripe_rows}, {(K_elems // 32) * stripe_rows})"
+    )
+    assert config["REGISTER_STORE"] in (
+        0,
+        1,
+        2,
+    ), f"REGISTER_STORE must be 0, 1 or 2, got {config['REGISTER_STORE']}"
+    assert (
+        config["REGISTER_STORE"] != 2 or num_ctas == 1
+    ), "REGISTER_STORE 2 needs num_ctas=1"
+
+    # Split-K: each split is a whole number of K tiles; the last split can be shorter.
+    # The splits write fp32 partials to a (splits, M, N) slab; the reduce adds them into y.
+    num_ksplit = config["NUM_KSPLIT"]
+    assert num_ksplit >= 1, f"NUM_KSPLIT must be 1 or more, got {num_ksplit}"
+    splitk_block_size = triton.cdiv(triton.cdiv(K_elems, num_ksplit), block_k) * block_k
+    num_ksplit = triton.cdiv(K_elems, splitk_block_size)
+    tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    if num_ksplit > 1:
+        c = torch.empty((num_ksplit, M, N), dtype=torch.float32, device=x_fp4.device)
+    else:
+        c = (
+            y
+            if y is not None
+            else torch.empty((M, N), dtype=dtype, device=x_fp4.device)
+        )
+
+    # The prologue fills NUM_BUFFERS slots: at most the K tiles of one split.
+    num_buffers = clamp_num_buffers(
+        config["NUM_BUFFERS"], splitk_block_size // block_k, prefetch_all=True
+    )
+    layouts = get_gemm_afp4wfp4_preshuffle_layouts(
+        num_warps, block_m, block_n, block_k, num_ctas, scale_mode
+    )
+    _LOGGER.info(
+        "GEMM_MXFP4_PRESHUFFLE_GFX1250: M=%d N=%d K=%d config=%s",
+        M,
+        N,
+        K_elems,
+        config,
+    )
+    gemm_mxfp4_preshuffle_gfx1250[(tiles * num_ksplit,)](
+        x_fp4,
+        w_preshuf,
+        c,
+        x_scales,
+        w_scales,
+        M,
+        N,
+        K_elems,
+        splitk_block_size,
+        x_fp4.stride(0),
+        x_fp4.stride(1),
+        w_preshuf.stride(0),
+        w_preshuf.stride(1),
+        c.stride(0) if num_ksplit > 1 else 0,
+        c.stride(-2),
+        c.stride(-1),
+        x_scales.stride(0),
+        x_scales.stride(1),
+        w_scales.stride(0),
+        w_scales.stride(1),
+        BLOCK_SIZE_M=block_m,
+        BLOCK_SIZE_N=block_n,
+        BLOCK_SIZE_K=block_k,
+        GROUP_SIZE_M=config["GROUP_SIZE_M"],
+        num_warps=num_warps,
+        NUM_BUFFERS=num_buffers,
+        num_ctas=num_ctas,
+        NUM_KSPLIT=num_ksplit,
+        TDM_FUSION=config["TDM_FUSION"],
+        REGISTER_STORE=config["REGISTER_STORE"],
+        SCALE_MODE=scale_mode,
+        B2B_WMMA=config["B2B_WMMA"],
+        **layouts,
+    )
+    if num_ksplit == 1 or skip_reduce:
+        return c
+    if y is None:
+        y = torch.empty((M, N), dtype=dtype, device=x_fp4.device)
+    _sum_splits(c, y)
+    return y
+
+
 def gemm_afp4wfp4_preshuffle(
     x_fp4: torch.Tensor,
     w_preshuf: torch.Tensor,
@@ -528,11 +694,23 @@ def gemm_afp4wfp4_preshuffle(
         w_scales (torch.Tensor): E8M0 per-group scale for w, one scale per 32
             elements in K: same shuffle_scale + stripe view as x_scales,
             i.e. (N_pad//32, (K//32)*32). Always shuffled, including M < 32.
+            On gfx1250 the layout of both scales is the config's SCALE_MODE:
+            "n8k0" is the shuffle_scale layout above, "n32k4" is
+            aiter.ops.shuffle.shuffle_mxfp8fp4_scale viewed as
+            (rows // 32, (K//32)*32), and "128row" is
+            aiter.ops.triton.utils.shuffle.shuffle_scale_gemm_128row,
+            (ceil(rows / 128), (K//32)*128). x_scales stay un-shuffled for M < 32.
         dtype (Optional[torch.dtype]): Output datatype (BF16 or FP16).
         y (Optional[torch.Tensor]): Pre-allocated output tensor with shape (M, N).
-        config (Optional[dict]): Kernel tuning parameters (BLOCK_SIZE_M, BLOCK_SIZE_N,
-            BLOCK_SIZE_K, GROUP_SIZE_M, NUM_KSPLIT, SPLITK_BLOCK_SIZE).
-        skip_reduce (Optional[bool]): skip reduction, y becomes (SPK, M, N) where SPK is determined by config
+        config (Optional[dict]): Kernel tuning parameters. Triton: BLOCK_SIZE_M,
+            BLOCK_SIZE_N, BLOCK_SIZE_K, GROUP_SIZE_M, NUM_KSPLIT. gfx1250 Gluon:
+            BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GROUP_SIZE_M, num_warps,
+            NUM_BUFFERS, num_ctas, NUM_KSPLIT (split-K, fp32 partials and a reduce),
+            TDM_FUSION (1: one fused TDM op for the four copies of a K tile),
+            REGISTER_STORE (0: TDM store, 1: buffer store, 2: coalesced buffer
+            store), SCALE_MODE and B2B_WMMA (back-to-back WMMA issue).
+        skip_reduce (Optional[bool]): skip reduction, y becomes (SPK, M, N) where SPK is
+            determined by config.
 
     Returns:
         y (torch.Tensor): Output with shape (M, N) or (SPK, M, N).
@@ -579,73 +757,9 @@ def gemm_afp4wfp4_preshuffle(
     )
 
     if use_gluon:
-        from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp4 import (
-            cluster_shape,
-            get_gemm_afp4wfp4_preshuffle_layouts,
+        return _gemm_mxfp4_preshuffle_gfx1250(
+            x_fp4, w_preshuf, x_scales, w_scales, dtype, y, config, skip_reduce
         )
-        from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp4 import (
-            gemm_mxfp4_preshuffle_gfx1250 as _gluon_gemm_mxfp4_preshuffle_gfx1250,
-        )
-
-        grid = lambda META: (
-            (
-                triton.cdiv(M, META["BLOCK_SIZE_M"])
-                * triton.cdiv(N, META["BLOCK_SIZE_N"])
-            ),
-        )
-        # gluon path does not support splitk; config has no NUM_KSPLIT / SPLITK_BLOCK_SIZE
-        if y is None:
-            y = torch.empty((M, N), dtype=dtype, device=x_fp4.device)
-
-        # The prologue advances the TDM descriptors NUM_BUFFERS times. A K tile is
-        # BLOCK_SIZE_K // 2 bytes.
-        k_tiles = triton.cdiv(K_bytes, config["BLOCK_SIZE_K"] // 2)
-        config["NUM_BUFFERS"] = clamp_num_buffers(
-            config["NUM_BUFFERS"], k_tiles, prefetch_all=True
-        )
-
-        num_ctas = config["num_ctas"]
-        ctas_m, _ = cluster_shape(
-            num_ctas, config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
-        )
-        # The kernel takes a CTA's A scales as preshuffled iff it has 32+ rows.
-        assert M < 32 or config["BLOCK_SIZE_M"] // ctas_m >= 32, (
-            f"for M >= 32, each CTA needs 32 or more rows of BLOCK_SIZE_M="
-            f"{config['BLOCK_SIZE_M']}, which num_ctas={num_ctas} splits {ctas_m} ways"
-        )
-
-        layouts = get_gemm_afp4wfp4_preshuffle_layouts(
-            config["num_warps"],
-            config["BLOCK_SIZE_M"],
-            config["BLOCK_SIZE_N"],
-            config["BLOCK_SIZE_K"],
-            num_ctas,
-        )
-
-        _gluon_gemm_mxfp4_preshuffle_gfx1250[grid](
-            x_fp4,
-            w_preshuf,
-            y,
-            x_scales,
-            w_scales,
-            M,
-            N,
-            K_elems,
-            x_fp4.stride(0),
-            x_fp4.stride(1),
-            w_preshuf.stride(0),
-            w_preshuf.stride(1),
-            y.stride(0),
-            y.stride(-2),
-            y.stride(-1),
-            x_scales.stride(0),
-            x_scales.stride(1),
-            w_scales.stride(0),
-            w_scales.stride(1),
-            **config,
-            **layouts,
-        )
-        return y
 
     if config["NUM_KSPLIT"] > 1:
         SPLITK_BLOCK_SIZE, BLOCK_SIZE_K, NUM_KSPLIT = get_splitk(
