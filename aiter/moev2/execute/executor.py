@@ -2,26 +2,34 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Run a resolved plan on one call.
 
-Statement for statement this is the part of the legacy `_fused_moe_impl` and
-`fused_moe_2stages` that the plan's segments reach, in the same order: the same
-validation, buffers, kernel launches and benchmark hooks.
+`prologue` is the validation and derived values of the legacy `_fused_moe_impl` up to
+its dispatch. `run` walks the plan as legacy runs the rest of `_fused_moe_impl` and
+`fused_moe_2stages`: the contiguous input, each segment's `check_call`, each segment's
+`execute` in plan order, then the output contract.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
 aiter/moev2/README.md.
 """
 
-import functools
-from dataclasses import dataclass, replace
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.fused_moe_registry import FusedMoeRequest
+from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.moe_limits import normalize_swiglu_limit
 
-from .. import hooks
+from ..dispatch import call_cache
+from ..dispatch.plan import MoePlan
+from ..problem import CallFacts
+from ..segments.flydsl import _can_reroute_mxfp4_to_flydsl
+from ..segments.mxmoe import _is_mxfp4_inline_sort
 from ..shapes import _is_row_major_2d, get_inter_dim
+from .metadata import MOEMetadata
 from .output import (
     _return_output,
     _validate_output_buffer_metadata,
@@ -31,7 +39,8 @@ from .output import (
 
 @dataclass
 class Call:
-    """A `fused_moe_` call after the legacy prologue (enums decoded, shapes derived)."""
+    """A `fused_moe_` call after the legacy prologue (enums decoded, shapes derived);
+    `derived`: the part its `call_cache.signature` determines."""
 
     args: dict
     activation: ActivationType
@@ -46,27 +55,92 @@ class Call:
     isG1U1: bool
     global_E: int
     dtype: torch.dtype
+    derived: "Derived | None" = None
 
     def __getitem__(self, name):
         return self.args[name]
 
 
-def prologue(call, quant_remap, *, prepare=True) -> Call:
+@dataclass(frozen=True)
+class Derived:
+    """The part of `prologue` that reads only what `call_cache.signature` keys, so the
+    calls of one signature share it. `swiglu_limit`: the normalized SiLU limit the call
+    runs with, None where it keeps its own."""
+
+    activation: ActivationType
+    swiglu_limit: float | None
+    quant_type: QuantType
+    gate_mode: GateMode
+    block_size_M: int | None
+    topk: int
+    E: int
+    model_dim: int
+    inter_dim: int
+    isG1U1: bool
+    dtype: torch.dtype
+
+
+def derive(call, quant_remap) -> Derived:
+    """The validation and derived values of `prologue` that read only keyed parts."""
+    activation = ActivationType(call["activation"])
+    swiglu_limit = call["swiglu_limit"]
+    normalized = None
+    if (
+        activation == ActivationType.Silu
+        and swiglu_limit is not None
+        and swiglu_limit != 0
+        and swiglu_limit != math.inf
+    ):
+        normalized = normalize_swiglu_limit(swiglu_limit)
+    quant_type = QuantType(call["quant_type"])
+    gate_mode = GateMode(call["gate_mode"])
+    block_size_M = call["block_size_M"]
+    # 0 means unset too: some callers (`CommFusedMoeRuntime.run`) come here directly.
+    if not block_size_M or block_size_M == -1:
+        block_size_M = None
+    w1, w2 = call["w1"], call["w2"]
+    _, topk = call["topk_ids"].shape
+    E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
+    assert w1.shape[1] in [
+        inter_dim,
+        inter_dim * 2,
+    ], f"Invalid MoE weight: {w1.shape=} {w2.shape=}"
+    isG1U1 = inter_dim != w1.shape[1]
+    dtype = call["hidden_states"].dtype if call["dtype"] is None else call["dtype"]
+    assert dtype in [
+        dtypes.fp16,
+        dtypes.bf16,
+    ], f"Fused_moe unsupported out dtype: {dtype}"
+    return Derived(
+        activation,
+        normalized,
+        quant_remap.get(quant_type, quant_type),
+        gate_mode,
+        block_size_M,
+        topk,
+        E,
+        model_dim,
+        inter_dim,
+        isG1U1,
+        dtype,
+    )
+
+
+def prologue(call, quant_remap, *, prepare=True, derived=None) -> Call:
     """The validation and derived values of `_fused_moe_impl`, up to dispatch.
 
     ``prepare=False`` builds a side-effect-free dispatch preview. A path that accepts the
     preview calls the full prologue before execution; a declined call reaches legacy
     without materializing a strided activation or validating its output buffer twice.
+    `derived`: the `derive` of a call with the same `call_cache.signature`, used in
+    place of deriving it again.
     """
-    activation = ActivationType(call["activation"])
-    quant_type = QuantType(call["quant_type"])
-    gate_mode = GateMode(call["gate_mode"])
-    block_size_M = call["block_size_M"]
-    if block_size_M == -1:
-        block_size_M = None
-    hidden_states, w1, w2 = call["hidden_states"], call["w1"], call["w2"]
-    M, topk = call["topk_ids"].shape
-    E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
+    if derived is None:
+        derived = derive(call, quant_remap)
+    if derived.swiglu_limit is not None:
+        call = {**call, "swiglu_limit": derived.swiglu_limit}
+    hidden_states = call["hidden_states"]
+    M = call["topk_ids"].shape[0]
     if (
         prepare
         and not hidden_states.is_contiguous()
@@ -74,202 +148,180 @@ def prologue(call, quant_remap, *, prepare=True) -> Call:
     ):
         hidden_states = hidden_states.contiguous()
         call = {**call, "hidden_states": hidden_states}
-
-    assert w1.shape[1] in [
-        inter_dim,
-        inter_dim * 2,
-    ], f"Invalid MoE weight: {w1.shape=} {w2.shape=}"
-    isG1U1 = inter_dim != w1.shape[1]
-    global_E = E
+    global_E = derived.E
     if call["expert_mask"] is not None:
         global_E = call["expert_mask"].numel()
-    dtype = hidden_states.dtype if call["dtype"] is None else call["dtype"]
-    assert dtype in [
-        dtypes.fp16,
-        dtypes.bf16,
-    ], f"Fused_moe unsupported out dtype: {dtype}"
     if prepare:
         output = call["output"]
         _validate_output_buffer_metadata(
-            output, (M, model_dim), dtype, hidden_states.device
+            output, (M, derived.model_dim), derived.dtype, hidden_states.device
         )
         _validate_output_buffer_no_overlap(output, hidden_states)
-    quant_type = quant_remap.get(quant_type, quant_type)
     return Call(
         call,
-        activation,
-        quant_type,
-        gate_mode,
-        block_size_M,
+        derived.activation,
+        derived.quant_type,
+        derived.gate_mode,
+        derived.block_size_M,
         M,
-        topk,
-        E,
-        model_dim,
-        inter_dim,
-        isG1U1,
+        derived.topk,
+        derived.E,
+        derived.model_dim,
+        derived.inter_dim,
+        derived.isG1U1,
         global_E,
-        dtype,
+        derived.dtype,
+        derived,
     )
 
 
-def run_whole_graph(c: Call, metadata, block_size_M, q_dtype_a):
-    request = FusedMoeRequest(
-        hidden_states=c["hidden_states"],
-        w1=c["w1"],
-        w2=c["w2"],
-        topk_weight=c["topk_weight"],
-        topk_ids=c["topk_ids"],
-        expert_mask=c["expert_mask"],
-        activation=c.activation,
-        quant_type=c.quant_type,
-        doweight_stage1=c["doweight_stage1"],
-        w1_scale=c["w1_scale"],
-        w2_scale=c["w2_scale"],
-        a1_scale=c["a1_scale"],
-        a2_scale=c["a2_scale"],
-        block_size_m=(int(block_size_M) if block_size_M is not None else None),
-        ksplit=metadata.ksplit,
-        num_local_tokens=c["num_local_tokens"],
-        moe_sorting_dispatch_policy=c["moe_sorting_dispatch_policy"],
-        dtype=c.dtype,
-        hidden_pad=c["hidden_pad"],
-        intermediate_pad=c["intermediate_pad"],
-        bias1=c["bias1"],
-        bias2=c["bias2"],
-        swiglu_limit=c["swiglu_limit"],
-        beta=c["beta"],
-        linear_beta=c["linear_beta"],
-        gate_mode=c.gate_mode,
-        q_dtype_a=q_dtype_a,
-        q_dtype_w=c["w1"].dtype,
-        w1_global_scale=c["w1_global_scale"],
-        w2_global_scale=c["w2_global_scale"],
-    )
-    full_call = functools.partial(metadata.full_impl, request)
-    hooks.record_kernel("whole_graph", full_call)
-    full_output = full_call()
-    return _return_output(full_output, c["output"])
+@dataclass
+class Run:
+    """One call's walk through its plan: what the segments' `execute` read and write.
 
+    `values`: the boundary values by `Buf` kind, each replaced by the segment that
+    produces that kind, as its primary or a side output: "sorted"
+    (`segments.sort.Sorted`), "tokens" and "inter" (the tensor and its scale, None
+    unquantized), "out" (the result). `facts`: the
+    `MoeProblem.call` the plan was made for. `after_sort`: what runs right after the
+    sort (`LocalDispatch.relookup`), or None. `held`: launches kept until the run
+    returns, so the buffers they bind live as long as in legacy, where they are locals
+    of `fused_moe_2stages`: the allocator then places later buffers as legacy does.
+    `block_size_M`: the caller's, else the plan's. `stage2_args`: what stage 1 took
+    for stage 2 (`segments.stage`). `done`: set by a segment that has the answer early
+    (a zero-token call, after the sort); the walk stops there. Before the first
+    segment, `c` may be replaced (a contiguous input); a segment may replace `metadata`
+    (`prequant`)."""
 
-def _e8m0_view(w, scale):
-    # Only one-byte packed scales may be reinterpreted as E8M0.
-    return (
-        scale.view(dtypes.fp8_e8m0)
-        if w.dtype in (dtypes.fp4x2, dtypes.fp8)
-        and scale is not None
-        and scale.element_size() == 1
-        else scale
-    )
+    c: Call
+    metadata: MOEMetadata
+    plan: MoePlan
+    q_dtype_a: torch.dtype
+    facts: CallFacts = field(default_factory=CallFacts)
+    after_sort: Callable | None = None
+    values: dict = field(default_factory=dict)
+    held: list = field(default_factory=list)
+    block_size_M: int | None = None
+    stage2_args: dict = field(default_factory=dict)
+    done: bool = False
 
+    @property
+    def token_num(self) -> int:
+        return self.c["hidden_states"].shape[0]
 
-def run_two_stage(c: Call, metadata, plan, q_dtype_a, after_sort=None):
-    """Sort, quantize, GEMM1, quantize, GEMM2: `_fused_moe_impl` + `fused_moe_2stages`.
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.c.dtype
 
-    `after_sort()` runs where `fused_moe_2stages` starts, after the sort.
-    """
-    if not c["hidden_states"].is_contiguous():
-        c = replace(
-            c, args={**c.args, "hidden_states": c["hidden_states"].contiguous()}
+    @property
+    def device(self) -> torch.device:
+        return self.c["hidden_states"].device
+
+    @property
+    def is_shuffled(self) -> bool:
+        return getattr(self.c["w1"], "is_shuffled", False) or getattr(
+            self.c["w2"], "is_shuffled", False
         )
+
+    @property
+    def stage1_func(self):
+        return getattr(self.metadata.stage1, "func", self.metadata.stage1)
+
+    @property
+    def stage2_func(self):
+        return getattr(self.metadata.stage2, "func", self.metadata.stage2)
+
+
+def run(c: Call, metadata, plan, q_dtype_a, facts=None, after_sort=None):
+    """Run `plan` on `c`: the contiguous input, each segment's `check_call`, then each
+    segment's `execute`, in plan order; returns the output."""
+    facts = CallFacts() if facts is None else facts
+    state = Run(c, metadata, plan, q_dtype_a, facts, after_sort)
+    hidden_states = c["hidden_states"]
+    if not hidden_states.is_contiguous() and not _is_mxfp4_inline_sort(metadata):
+        state.c = replace(
+            c, args={**c.args, "hidden_states": hidden_states.contiguous()}
+        )
+    # metadata.block_m from the CSV may be a float.
     block_size_M = metadata.block_m if c.block_size_M is None else c.block_size_M
-    if metadata.full_impl is not None:
-        return run_whole_graph(c, metadata, block_size_M, q_dtype_a)
-    # Ensure block_size_M is int (metadata.block_m from CSV may be float)
-    if block_size_M is not None:
-        block_size_M = int(block_size_M)
-    sort = plan.segment("sort").segment
-    quant_a1 = plan.segment("quant.a1").segment
-    quant_inter = plan.segment("quant.inter").segment
+    state.block_size_M = None if block_size_M is None else int(block_size_M)
+    for choice in plan.segments:
+        choice.segment.check_call(state)
+    check = call_cache.mode() == call_cache.CHECK
+    for i, choice in enumerate(plan.segments):
+        before = dict(state.values) if check else None
+        choice.segment.execute(state, choice.params)
+        if check:
+            _check_written(plan, i, before, state.values, state.done)
+        if state.done:
+            break
+    return _return_output(state.values["out"], state.c["output"])
 
-    hidden_states, w1, w2 = c["hidden_states"], c["w1"], c["w2"]
-    topk_ids, topk_weight = c["topk_ids"], c["topk_weight"]
-    num_local_tokens = c["num_local_tokens"]
-    output = c["output"]
-    doweight_stage1 = c["doweight_stage1"]
-    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_out = sort.run(
-        topk_ids,
-        topk_weight,
-        c.global_E,
-        c.model_dim,
-        c.dtype,
-        block_size_M,
-        c["expert_mask"],
-        num_local_tokens,
-        c["moe_sorting_dispatch_policy"],
-        output,
-    )
-    if after_sort is not None:
-        after_sort()
 
-    token_num, _ = hidden_states.shape
-    topk = c.topk
-    inter_dim = c.inter_dim
-    dtype = moe_out.dtype
-    device = hidden_states.device
-    if moe_out.numel() == 0:
-        moe_out = (
-            output
-            if output is not None
-            else torch.empty((token_num, c.model_dim), dtype=dtype, device=device)
+def _check_written(plan, i, before, after, done=False):
+    """Raise unless segment `i` of `plan` wrote exactly the `Buf` kinds the plan says
+    it hands on (`MoePlan.handed_on`; the last segment, the output), or, where it
+    ended the run (`done`), the output among them. Plans without boundaries, built by
+    hand, are not checked."""
+    if len(plan.boundaries) != len(plan.segments) - 1:
+        return
+    last = i == len(plan.segments) - 1
+    declared = {"out"} if last else {b.kind for b in plan.handed_on(i)}
+    written = {k for k, v in after.items() if k not in before or before[k] is not v}
+    if done and "out" in written:
+        return
+    if written != declared:
+        raise AssertionError(
+            f"{plan.segments[i].segment.name} wrote {sorted(written)}; "
+            f"its plan hands on {sorted(declared)}"
         )
-    a1, a1_scale = quant_a1.run(
-        c.quant_type, hidden_states, c["a1_scale"], q_dtype_a, num_local_tokens
+
+
+def a16w4_unsupported(c: Call, q_dtype_a) -> str | None:
+    """Why legacy `_fused_moe_impl` raises NotImplementedError for an a16w4 call (bf16
+    activations into MXFP4 weights, SiTUv2 or Swiglu re-routed to FlyDSL) before the
+    dispatch, or None."""
+    w1, w2 = c["w1"], c["w2"]
+    is_situv2 = (
+        c.quant_type == QuantType.per_1x32
+        and w1.dtype == dtypes.fp4x2
+        and q_dtype_a == dtypes.bf16
+        and c.activation == ActivationType.Situv2
     )
-    # Stage1 does not write slots with topk_ids == -1 or masked out by
-    # expert_mask, but dynamic per-tensor a2 quant reads the whole buffer,
-    # so stale memory in those slots can set the scale.
-    _a2_alloc = (
-        torch.zeros
-        if c.quant_type == QuantType.per_Tensor and c["a2_scale"] is None
-        else torch.empty
+    is_swiglu_rerouted = (
+        c.inter_dim % 256 != 0
+        and q_dtype_a == dtypes.bf16
+        and _can_reroute_mxfp4_to_flydsl(
+            model_dim=c.model_dim,
+            inter_dim=c.inter_dim,
+            dtype=c.dtype,
+            q_dtype_a=q_dtype_a,
+            q_dtype_w=w1.dtype,
+            q_type=c.quant_type,
+            activation=c.activation,
+            is_shuffled=getattr(w1, "is_shuffled", False)
+            and getattr(w2, "is_shuffled", False),
+            use_g1u1=c.isG1U1,
+            doweight_stage1=c["doweight_stage1"],
+            gate_mode=c.gate_mode,
+            gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+        )
     )
-    a2 = _a2_alloc(
-        (token_num, topk, inter_dim),
-        dtype=dtype,
-        device=device,
-    )
-    _stage1_call = functools.partial(
-        metadata.stage1,
-        a1,
-        w1,
-        w2,
-        sorted_ids,
-        sorted_expert_ids,
-        num_valid_ids,
-        None if metadata.fuse_quant else a2,
-        topk,
-        block_m=block_size_M,
-        a1_scale=a1_scale,
-        w1_scale=_e8m0_view(w1, c["w1_scale"]),
-        sorted_weights=sorted_weights if doweight_stage1 else None,
-    )
-    hooks.record_kernel("stage1", _stage1_call)
-    a2 = _stage1_call()
-    a2, a2_scale = quant_inter.run(
-        c.quant_type,
-        a2,
-        c["a2_scale"],
-        q_dtype_a,
-        num_local_tokens,
-        token_num,
-        topk,
-        inter_dim,
-    )
-    _stage2_call = functools.partial(
-        metadata.stage2,
-        a2,
-        w1,
-        w2,
-        sorted_ids,
-        sorted_expert_ids,
-        num_valid_ids,
-        moe_out,
-        topk,
-        w2_scale=_e8m0_view(w2, c["w2_scale"]),
-        a2_scale=a2_scale,
-        block_m=block_size_M,
-        sorted_weights=sorted_weights if not doweight_stage1 else None,
-    )
-    hooks.record_kernel("stage2", _stage2_call)
-    _stage2_call()
-    return _return_output(moe_out, output)
+    if not (is_situv2 or is_swiglu_rerouted):
+        return None
+    is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
+    for bad, why in (
+        (
+            get_gfx() not in ("gfx942", "gfx950"),
+            f"requires the FlyDSL kernel on CDNA gfx942/gfx950 (gfx={get_gfx()!r})",
+        ),
+        (c["bias1"] is not None or c["bias2"] is not None, "per-expert bias"),
+        (c["expert_mask"] is not None, "expert-parallel masking"),
+        (
+            not (is_shuffled and c.isG1U1 and not c["doweight_stage1"]),
+            "non-preshuffled / non-g1u1 weights or doweight_stage1=True",
+        ),
+    ):
+        if bad:
+            return why
+    return None
