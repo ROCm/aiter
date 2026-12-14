@@ -10,7 +10,8 @@ same on every rank and only the partial sums differ; every rank is graded. The C
 different nvb, so a call that reuses an earlier call's slots or flags fails. The public entry point
 CustomAllreduce.fused_allreduce_attn_res is checked the same way. A row must give the same bits at any batch size.
 
-    python op_tests/multigpu_tests/test_fused_ar_attn_res.py --tp 8
+    python op_tests/multigpu_tests/test_flydsl_allreduce_attn_res.py --tp 8
+    python op_tests/multigpu_tests/test_flydsl_allreduce_attn_res.py --tp 8 --bench [--shapes 1:8 2048:3] [--csv shapes.csv]
 """
 
 import argparse
