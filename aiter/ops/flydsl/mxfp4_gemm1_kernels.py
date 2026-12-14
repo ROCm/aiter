@@ -11,16 +11,7 @@ from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.mxfp4_kname import MXFP4_G1_VARIANTS
 
 
-@aot_factory(
-    "mxfp4_moe_gemm1",
-    sources=[
-        "kernels/mxfp4_gemm1.py",
-        "kernels/mxfp4_gemm_common.py",
-        "kernels/act.py",
-        "kernels/dpp_utils.py",
-        "kernels/layout_utils.py",
-    ],
-)
+@aot_factory("mxfp4_moe_gemm1")
 @functools.cache
 def _get_compiled_mxfp4_gemm1_port(
     BM,
@@ -44,6 +35,8 @@ def _get_compiled_mxfp4_gemm1_port(
     native_scale_layout=False,
     num_waves=4,
     k_wave=1,
+    bf16_act_quant=False,
+    unsorted_topk=0,
 ):
     from .kernels.mxfp4_gemm1 import compile_gemm1_a4w4_port
 
@@ -69,6 +62,8 @@ def _get_compiled_mxfp4_gemm1_port(
         native_scale_layout=native_scale_layout,
         num_waves=num_waves,
         k_wave=k_wave,
+        bf16_act_quant=bf16_act_quant,
+        unsorted_topk=unsorted_topk,
     )
 
 
@@ -150,10 +145,11 @@ def _assert_supported(
             f"flydsl mxfp4 gemm1 requires BN in (64, 128, 256), got {BN}"
         )
     if BN == 64 and not (
-        BM == 32 and a_dtype == "fp4" and out_dtype == "fp4" and not inline_quant
+        (BM == 32 and a_dtype == "fp4" and out_dtype == "fp4" and not inline_quant)
+        or (BM == 16 and inline_quant)
     ):
         raise NotImplementedError(
-            "flydsl mxfp4 GEMM1 BN64 is restricted to BM32 A4W4 non-inline"
+            "flydsl mxfp4 GEMM1 BN64 requires BM32 A4W4 non-inline or BM16 inline"
         )
     if num_waves not in (2, 4):
         raise NotImplementedError(
@@ -172,13 +168,17 @@ def _assert_supported(
             f"flydsl mxfp4 GEMM1 requires k_wave in (1, 2, 4), got {k_wave}"
         )
     if k_wave > 1:
-        if BM != 32:
-            raise NotImplementedError("k_wave > 1 is currently restricted to BM32")
-        if inline_quant:
-            raise NotImplementedError("k_wave > 1 does not support inline quantization")
-        if num_waves * k_wave > 8:
+        if BM == 32 and not inline_quant:
+            max_waves = 8
+        elif BM == 16 and inline_quant:
+            max_waves = 16
+        else:
             raise NotImplementedError(
-                f"k_wave creates too many waves: {num_waves} * {k_wave} > 8"
+                "k_wave > 1 requires BM32 without inline quantization or BM16 inline"
+            )
+        if num_waves * k_wave > max_waves:
+            raise NotImplementedError(
+                f"k_wave creates too many waves: {num_waves} * {k_wave} > {max_waves}"
             )
         k_tiles = D_HIDDEN // BK
         if k_tiles % k_wave != 0:
@@ -243,8 +243,19 @@ def flydsl_mxfp4_gemm1(
     stream=None,
     num_waves=4,
     k_wave=1,
+    bf16_act_quant=False,
+    topk_weights=None,
+    sorted_token_ids=None,
+    sorted_weights=None,
+    moe_buf=None,
 ):
-    """Launch GEMM1; v2 output keeps payload rows in expert-sorted order."""
+    """Launch GEMM1; v2 output keeps payload rows in expert-sorted order.
+
+    With ``topk_weights`` the routes are not sorted: ``sorted_expert_ids`` is
+    topk_ids, and GEMM1 writes ``sorted_token_ids``, ``sorted_weights`` and
+    ``cumsum_tensor`` (one BM block per route) and zeroes ``moe_buf``.
+    """
+    unsorted = topk_weights is not None
     _assert_supported(
         D_HIDDEN=D_HIDDEN,
         D_INTER=D_INTER,
@@ -291,6 +302,8 @@ def flydsl_mxfp4_gemm1(
         native_scale_layout,
         num_waves,
         k_wave,
+        bf16_act_quant,
+        topk if unsorted else 0,
     )
     grid = gemm1_grid(n_tokens, BM, NE=NE, TOPK=topk, INTER=D_INTER, BN=BN)
     _moe_kernels._run_compiled(
@@ -310,6 +323,10 @@ def flydsl_mxfp4_gemm1(
             hidden_states.data_ptr(),
             int(hidden_row_stride_bytes),
             0 if bias is None else bias.data_ptr(),
+            *(
+                t.data_ptr() if unsorted else 0
+                for t in (topk_weights, sorted_token_ids, sorted_weights, moe_buf)
+            ),
             torch.cuda.current_stream() if stream is None else stream,
         ),
     )
