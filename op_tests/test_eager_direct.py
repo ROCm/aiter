@@ -6,12 +6,13 @@ Such an op runs its body without the torch.ops dispatch only where the dispatch
 would just hand the body the same arguments. Each term of that decision has a
 case here that fails when the term is removed. The path a call took is read from
 the profiler: a dispatched op is a dispatcher event, a direct call only a user
-annotation under the op's name. Needs torch, not a built AITER: the ops are
-toys that run on CPU.
+annotation under the op's name. The ops are toys on CPU tensors, so no GPU
+kernel runs. Run as a script, the file runs its cases through pytest.
 """
 
 import enum
 import functools
+import sys
 
 import pytest
 
@@ -25,6 +26,11 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from aiter import plugin
 from aiter.jit.utils import torch_guard
 from aiter.jit.utils.torch_guard import torch_compile_guard
+
+if __name__ == "__main__":
+    # Ahead of the registrations below: pytest imports this file again, and
+    # torch_compile_guard does not register an op name a second time.
+    sys.exit(pytest.main(["-q", __file__]))
 
 SEEN = {}
 

@@ -12,6 +12,7 @@ dispatches, and times both. A dispatched call is a dispatcher event in the
 profiler, a direct one only a user annotation under the op's name. The "op"
 arm is the same call with the direct calls turned off
 (`call_eager_bodies_directly(False)`), which is the path before this change.
+It also checks that `compile_ops` keeps a looked-up entry only for such ops.
 
 Tensors are created with an explicit device: `torch.set_default_device` is a
 TorchFunctionMode, under which every call dispatches.
@@ -37,6 +38,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 import aiter
 import aiter.ops.gemm_op_a8w8 as gop
 from aiter import dtypes
+from aiter.jit import core as jit_core
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import call_eager_bodies_directly
 from aiter.ops import quant
@@ -588,6 +590,42 @@ def check_rebound_ops():
     ]
 
 
+def check_entry_cache():
+    """`compile_ops` keeps a looked-up entry only for an op registered with
+    direct_eager: after its first call dynamic_per_token_scaled_quant no longer
+    asks `get_module` for module_quant, while dynamic_per_tensor_quant, an op of
+    the same module that does not opt in, asks on every call, as on main."""
+    x = _rand(64, 512)
+    q = torch.empty(x.shape, dtype=FP8, device="cuda")
+    scale = torch.empty(1, dtype=dtypes.fp32, device="cuda")
+    _quant(x)
+    quant.dynamic_per_tensor_quant(q, x, scale)
+    real, asked = jit_core.get_module, []
+
+    def counting(md_name):
+        asked.append(md_name)
+        return real(md_name)
+
+    jit_core.get_module = counting
+    try:
+        for _ in range(2):
+            _quant(x)
+        opted = asked.count("module_quant")
+        for _ in range(2):
+            quant.dynamic_per_tensor_quant(q, x, scale)
+        other = asked.count("module_quant") - opted
+    finally:
+        jit_core.get_module = real
+    aiter.logger.info(
+        "entry cache: module_quant looked up %d times in 2 quants (direct_eager), "
+        "%d times in 2 calls of dynamic_per_tensor_quant (not opted in)",
+        opted,
+        other,
+    )
+    assert opted == 0, f"a direct_eager op looked its module up {opted} times"
+    assert other == 2, f"an op that does not opt in looked it up {other} times"
+
+
 def check_plugin_route():
     """The GEMM's route runs inside its body, so a direct call is routed as a
     dispatched one is: a provider that serves it runs, one that declines
@@ -801,6 +839,7 @@ def main():
     paths += check_modes()
     paths += check_replaced_lookup()
     paths += check_rebound_ops()
+    check_entry_cache()
     paths += check_plugin_route()
     paths += check_compile()
     paths += check_no_recompile()

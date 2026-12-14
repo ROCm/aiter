@@ -2455,9 +2455,10 @@ def compile_ops(
 
         elif ffi_type == "pybind":
             func.arg_checked = False
-            # (module, bound entry) once loaded without build arguments; reused
-            # while that module is still the registered one, so a rebuild or a
-            # tuner clearing the registry looks the entry up again.
+            # A direct_eager op keeps (module, bound entry) once loaded without
+            # build arguments, reused while that module is still the registered
+            # one, so a rebuild or a tuner clearing the registry looks the entry
+            # up again. Other ops look it up on every call.
             bound = None
 
             @functools.wraps(func)
@@ -2478,7 +2479,9 @@ def compile_ops(
 
             def lookup(args, kwargs, custom_build_args):
                 nonlocal bound
-                cacheable = gen_func is None and custom_build_args is None
+                cacheable = (
+                    direct_eager and gen_func is None and custom_build_args is None
+                )
                 if custom_build_args is None:
                     custom_build_args = {}
                 md_name = _md_name
