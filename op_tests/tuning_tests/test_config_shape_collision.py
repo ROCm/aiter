@@ -87,6 +87,20 @@ FAMILIES = _discover_registered_families(
 )
 
 
+# (env var, tuned name, untuned name) of the synthetic families below. Lookups
+# read the swiglu_limit family by exact _tag, the a8w8_blockscale one without.
+_A8W8_BLOCKSCALE_FAMILY = (
+    "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE",
+    "a8w8_blockscale_tuned_gemm",
+    "a8w8_blockscale_untuned_gemm",
+)
+_SWIGLU_LIMIT_FAMILY = (
+    "AITER_CONFIG_FMOE_SWIGLU_LIMIT",
+    "tuned_swiglu_limit_fmoe",
+    "untuned_swiglu_limit_fmoe",
+)
+
+
 def _cache_clear():
     # get_config_file is an lru_cache-wrapped method; clear via the class object.
     type(core.AITER_CONFIGS).get_config_file.cache_clear()
@@ -138,10 +152,17 @@ class TestConfigShapeCollision(unittest.TestCase):
 
     @staticmethod
     def _build_synthetic_family(
-        root, dup, *, with_model_file=True, canonical_raw=None, model_raw=None
+        root,
+        dup,
+        *,
+        with_model_file=True,
+        canonical_raw=None,
+        model_raw=None,
+        family=_A8W8_BLOCKSCALE_FAMILY,
     ):
         """Write a minimal isolated config tree for one family and return
-        (env_name, name). Uses the a8w8_blockscale family (untuned key = M,N,K).
+        (env_name, name). `family` names it, the a8w8_blockscale family by
+        default; its untuned key is M,N,K either way.
 
         `dup` makes the second row repeat the first row's key instead of using a
         distinct shape. `with_model_file` decides which resolution path that
@@ -151,12 +172,11 @@ class TestConfigShapeCollision(unittest.TestCase):
         is handed straight back. `canonical_raw` and `model_raw` override the
         canonical and model_configs file contents verbatim, for malformed input
         or cells written a particular way."""
-        name = "a8w8_blockscale_tuned_gemm"
-        env_name = "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE"
+        env_name, name, untuned_name = family
         cfg = os.path.join(root, "aiter", "configs")
         os.makedirs(os.path.join(cfg, "model_configs"), exist_ok=True)
         # untuned header drives the dedup key columns.
-        with open(os.path.join(cfg, "a8w8_blockscale_untuned_gemm.csv"), "w") as f:
+        with open(os.path.join(cfg, f"{untuned_name}.csv"), "w") as f:
             f.write("M,N,K\n")
         header = "gfx,cu_num,M,N,K,us\n"
         second_row = f"gfx950,256,{'1,64,128' if dup else '2,64,128'},20.0\n"
@@ -300,14 +320,20 @@ class TestConfigShapeCollision(unittest.TestCase):
 
     # ---- merge output: cells as written, numeric keys, numeric us ----
 
-    def _merge_synthetic(self, canonical_raw, model_raw):
+    def _merge_synthetic(
+        self, canonical_raw, model_raw, family=_A8W8_BLOCKSCALE_FAMILY
+    ):
         """Merge a synthetic family whose two tables are given verbatim.
         Returns (error or None, merged text or None, canonical text, model
         text); the sources are read back after any dedup rewrite."""
         tmp = tempfile.mkdtemp(prefix="aiter_cfg_merge_")
         try:
             env_name, name = self._build_synthetic_family(
-                tmp, dup=False, canonical_raw=canonical_raw, model_raw=model_raw
+                tmp,
+                dup=False,
+                canonical_raw=canonical_raw,
+                model_raw=model_raw,
+                family=family,
             )
             err = merged = None
             try:
@@ -351,11 +377,12 @@ class TestConfigShapeCollision(unittest.TestCase):
         self.assertIn("duplicate shape", err.lower())
 
     def test_merge_keys_tag_as_live_or_fallback(self):
-        """Lookups skip flydsl_fallback rows and serve every other row whatever
-        its _tag, so two live rows for one shape collide even when their labels
-        differ: here a label against the 0 the merge fills into a table without
-        the column. A fallback row may sit beside the live one. The lookup
-        compares the label exactly, so a padded "flydsl_fallback " is live."""
+        """In a family read without a tag, read_table skips flydsl_fallback rows
+        and serves every other row whatever its _tag, so two live rows for one
+        shape collide even when their labels differ: here a label against the 0
+        the merge fills into a table without the column. A fallback row may sit
+        beside the live one. read_table compares the label exactly, so a padded
+        "flydsl_fallback " is live."""
         model = "gfx,cu_num,M,N,K,us\ngfx950,256,1,64,128,20.0\n"
         for tag, collides in (
             ("fused_expert", True),
@@ -370,6 +397,29 @@ class TestConfigShapeCollision(unittest.TestCase):
                 if collides:
                     self.assertIn("duplicate shape", (err or "").lower())
                     self.assertIn("'_tag (fallback or live)']", err)
+                else:
+                    self.assertIsNone(err, err)
+
+    def test_merge_keys_tag_as_written_where_lookups_select_by_tag(self):
+        """fused_moe reads tuned_swiglu_limit_fmoe by exact _tag, one limit per
+        call. Rows of one shape tagged for different limits are each served for
+        their own limit, and a limit's row sits beside the row it replaced
+        (`<tag>;flydsl_fallback`). Only a repeated tag collides."""
+        model = "gfx,cu_num,M,N,K,us,_tag\ngfx950,256,1,64,128,20.0,swiglu_limit=5\n"
+        for tag, collides in (
+            ("swiglu_limit=7", False),
+            ("swiglu_limit=5;flydsl_fallback", False),
+            ("swiglu_limit=5", True),
+        ):
+            with self.subTest(tag=tag):
+                err, _, _, _ = self._merge_synthetic(
+                    f"gfx,cu_num,M,N,K,us,_tag\ngfx950,256,1,64,128,10.0,{tag}\n",
+                    model,
+                    family=_SWIGLU_LIMIT_FAMILY,
+                )
+                if collides:
+                    self.assertIn("duplicate shape", (err or "").lower())
+                    self.assertIn("'_tag']", err)
                 else:
                     self.assertIsNone(err, err)
 

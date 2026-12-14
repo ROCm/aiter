@@ -168,6 +168,12 @@ AITER_CONFIG_FMOE_SWIGLU_LIMIT = os.getenv(
     f"{AITER_ROOT_DIR}/aiter/configs/tuned_swiglu_limit_fmoe.csv",
 )
 
+# Tuned families whose lookups read rows by their exact _tag (read_table's `tag`
+# in aiter/moev2/dispatch/tuned.py): fused_moe reads the swiglu_limit table for
+# `swiglu_limit=N` and for `swiglu_limit=N;flydsl_fallback` only. The duplicate-
+# shape check keys these families on the raw _tag.
+_TAG_SELECTED_FAMILIES = frozenset({"tuned_swiglu_limit_fmoe"})
+
 AITER_CONFIG_FMOE_STAGE2_FP8 = os.getenv(
     "AITER_CONFIG_FMOE_STAGE2_FP8",
     f"{AITER_ROOT_DIR}/aiter/configs/tuned_stage2_fp8_fmoe.csv",
@@ -620,12 +626,13 @@ class AITER_CONFIG:
         comparable = merge_df.apply(as_numbers)
         # The key as it is compared, for the messages below.
         shown_keys = list(dedup_keys)
-        if has_tag:
-            # Lookups skip flydsl_fallback rows and serve every other row
-            # whatever its _tag, keeping the first per shape, so as a key the
-            # tag separates only those two kinds of row. get_cfg_2stages
-            # compares the label exactly, so a padded "flydsl_fallback " is a
-            # live row there and here.
+        if has_tag and merge_name not in _TAG_SELECTED_FAMILIES:
+            # read_table without a tag skips the rows tagged flydsl_fallback
+            # and serves every other row whatever its _tag, keeping the first
+            # per shape; the read for replaced rows takes only flydsl_fallback.
+            # So as a key the tag separates only those two kinds of row. Both
+            # reads compare the label exactly, so a padded "flydsl_fallback "
+            # is a live row there and here.
             comparable["_tag"] = merge_df["_tag"].astype(str).eq("flydsl_fallback")
             shown_keys[shown_keys.index("_tag")] = "_tag (fallback or live)"
         duplicated_mask = comparable.duplicated(subset=dedup_keys, keep=False)
@@ -653,9 +660,9 @@ class AITER_CONFIG:
             from aiter.utility.power_configs import power_merge_conflict
 
             # Group on the keys as the check above compared them: numeric cells
-            # as numbers, the tag as fallback or live. Rows it took for one
-            # shape must not fall into separate groups on 256 against 256.0 or
-            # on a label.
+            # as numbers, the tag as fallback or live where it was so compared.
+            # Rows it took for one shape must not fall into separate groups on
+            # 256 against 256.0 or on a label.
             conflict = power_merge_conflict(
                 dup_rows.assign(**{key: comparable[key] for key in dedup_keys}),
                 dedup_keys,
