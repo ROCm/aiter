@@ -609,7 +609,10 @@ def check_triton_only_arg_routing(dtype):
         assert isinstance(result, RuntimeError) and name in str(result), (name, result)
         assert not fly.called and not triton.called, f"{name}: flydsl did not raise"
 
-    fly, triton, result = run(None, bidirectional_query_block=False)
+    # 14 query rows leave the device idle, so auto routing would send them to
+    # Triton for occupancy; lift that rule to test only the flag.
+    with mock.patch.object(ua, "_flydsl_fills_device", return_value=True):
+        fly, triton, result = run(None, bidirectional_query_block=False)
     assert fly.called and not triton.called
     assert result is fly.return_value
 
