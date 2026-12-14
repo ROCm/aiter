@@ -36,3 +36,14 @@ def test_softmax(M, N, dtype):
         atol, rtol = 1e-5, 1e-5
 
     torch.testing.assert_close(y_triton, y_torch, atol=atol, rtol=rtol)
+
+
+def test_softmax_masked_first_block():
+    n_cols = 32769
+    x = torch.full((1, n_cols), float("-inf"), dtype=torch.float32, device="cuda")
+    x[0, -1] = 0.0
+
+    y_triton = softmax(x)
+    y_torch = torch.softmax(x, dim=-1)
+
+    torch.testing.assert_close(y_triton, y_torch, atol=0.0, rtol=0.0)

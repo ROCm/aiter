@@ -60,6 +60,38 @@ def test_cross_entropy_forward_basic(V, B_SQ, dtype):
     torch.testing.assert_close(loss_triton.float(), ref.float(), atol=1e-3, rtol=1e-3)
 
 
+def test_cross_entropy_forward_masked_first_block():
+    vocab_size = 32769
+    logits = torch.full(
+        (1, 1, vocab_size), float("-inf"), dtype=torch.float32, device="cuda"
+    )
+    logits[0, 0, -1] = 0.0
+    target = torch.tensor([[vocab_size - 1]], device="cuda")
+
+    loss_triton, grad_triton = cross_entropy_forward(
+        logits.clone(),
+        target,
+        label_smoothing=0.0,
+        reduce_loss=False,
+        dist_group=None,
+        ignore_idx=-100,
+    )
+
+    logits_ref = logits.clone().requires_grad_(True)
+    loss_ref = F.cross_entropy(logits_ref.reshape(1, vocab_size), target.reshape(1))
+    loss_ref.backward()
+
+    torch.testing.assert_close(
+        loss_triton.reshape(1), loss_ref.detach().reshape(1), atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        grad_triton.reshape(1, vocab_size),
+        logits_ref.grad.reshape(1, vocab_size),
+        atol=0.0,
+        rtol=0.0,
+    )
+
+
 # ls=0.0 (standard CE) is covered by test_cross_entropy_forward_basic; the
 # smoothing term is linear in ls, so one non-zero value is enough.
 @pytest.mark.parametrize("reduce_loss", [True, False])
