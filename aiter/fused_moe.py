@@ -116,6 +116,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _mxfp4_scale_u8,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
+    _stage1_inter_dim_pad,
     _stage2_honors_runtime_reduce_override,
     _stage2_runtime_uses_route_reduce,
     _stage2_scratch,
@@ -4834,35 +4835,9 @@ def get_2stage_cfgs(
             and q_dtype_w == dtypes.fp4x2
         )
         _s1_fp4q = is_flydsl1 and "_fp4" in kernelName1.split("_t")[-1]
-        # Given a pad, stage 1 may leave that many trailing columns of its uninitialized
-        # output unwritten, so it gets only the columns its stage 2 skips: the Opus stage
-        # 2 reads the unpadded width, the v1 FlyDSL one skips whole 128-column blocks of
-        # the last K tile it runs with (resolve_flydsl_stage2_tile_k), CK-Tile whole
-        # 128-column blocks, and the v2 layout, CK, bf16-activation v1 FlyDSL
-        # (a16w-mix) and biased v1 FlyDSL (_get_padding_for_flydsl) ones read every
-        # column. Stage 1 computes the others: zero from w1's zero padding, times w2's
-        # zero padding. For the v2 layout this stands until its stage 2 skips the
-        # padding (#7917).
-        if not intermediate_pad:
-            stage1_inter_dim_pad = 0
-        elif is_opus2:
-            stage1_inter_dim_pad = intermediate_pad
-        elif is_flydsl2 and not is_flydsl2_layout:
-            flydsl_moe_kernels = _get_flydsl_moe_kernels()
-            params2 = flydsl_moe_kernels.get_flydsl_kernel_params(kernelName2)
-            if params2 is None:
-                raise ValueError(f"Invalid FlyDSL GEMM2 kernel name: {kernelName2}")
-            if params2["a_dtype"] == "bf16" or has_stage2_bias:
-                stage1_inter_dim_pad = 0
-            else:
-                tile_k2 = flydsl_moe_kernels.resolve_flydsl_stage2_tile_k(
-                    inter_dim, params2["tile_k"], warn=False
-                )
-                stage1_inter_dim_pad = min(tile_k2, intermediate_pad // 128 * 128)
-        elif is_cktile2:
-            stage1_inter_dim_pad = intermediate_pad // 128 * 128
-        else:
-            stage1_inter_dim_pad = 0
+        stage1_inter_dim_pad = _stage1_inter_dim_pad(
+            kernelName2, inter_dim, intermediate_pad, has_stage2_bias
+        )
         if is_opus1:
             stage1_func = functools.partial(
                 _opus_a8w4_stage1_wrapper,

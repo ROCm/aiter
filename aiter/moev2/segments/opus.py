@@ -33,6 +33,7 @@ from ..dispatch.ops import Op
 from ..problem import ScaleSpec
 from .base import RowRejection
 from .defaults import BLOCK_SIZE_M, default_block_m
+from .flydsl import _stage1_inter_dim_pad
 from .mxfp4 import (
     a8w4_caps,
     mxfp4_row_rejection,
@@ -79,7 +80,12 @@ class _OpusStage1(Stage1):
             kernelName=params.kernel,
             activation=p.activation.activation,
             block_m=params.block_m,
-            inter_dim_pad=p.layout.intermediate_pad,
+            inter_dim_pad=_stage1_inter_dim_pad(
+                params.kernel2,
+                p.shape.inter_dim,
+                p.layout.intermediate_pad,
+                "bias2" in p.features,
+            ),
         )
 
     def metadata_fields(self, p, params):

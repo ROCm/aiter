@@ -41,6 +41,42 @@ def _get_flydsl_moe_kernels():
     return moe_kernels
 
 
+def _stage1_inter_dim_pad(kernelName2, inter_dim, intermediate_pad, has_stage2_bias):
+    """The trailing columns of `intermediate_pad` that stage 1 may leave unwritten.
+
+    Stage 1 leaves its uninitialized output unwritten in those columns, so it gets only
+    the columns its stage 2 skips: the Opus stage 2 reads the unpadded width, the v1
+    FlyDSL one skips whole 128-column blocks of the last K tile it runs with
+    (resolve_flydsl_stage2_tile_k), CK-Tile whole 128-column blocks, and the v2 layout,
+    CK, bf16-activation v1 FlyDSL (a16w-mix) and biased v1 FlyDSL
+    (_get_padding_for_flydsl) ones read every column. Stage 1 computes the others: zero
+    from w1's zero padding, times w2's zero padding. For the v2 layout this stands until
+    its stage 2 skips the padding (#7917).
+    """
+    if not intermediate_pad:
+        return 0
+    if _opus_a8w4.is_opus_a8w4_stage2_kernel(kernelName2):
+        return intermediate_pad
+    if not isinstance(kernelName2, str):
+        return 0
+    if kernelName2.startswith("flydsl_") and not kernelName2.startswith(
+        "flydsl_moe2_layout_"
+    ):
+        flydsl_moe_kernels = _get_flydsl_moe_kernels()
+        params2 = flydsl_moe_kernels.get_flydsl_kernel_params(kernelName2)
+        if params2 is None:
+            raise ValueError(f"Invalid FlyDSL GEMM2 kernel name: {kernelName2}")
+        if params2["a_dtype"] == "bf16" or has_stage2_bias:
+            return 0
+        tile_k2 = flydsl_moe_kernels.resolve_flydsl_stage2_tile_k(
+            inter_dim, params2["tile_k"], warn=False
+        )
+        return min(tile_k2, intermediate_pad // 128 * 128)
+    if kernelName2.startswith("cktile_"):
+        return intermediate_pad // 128 * 128
+    return 0
+
+
 def _is_flydsl_stage2(stage2: Callable) -> bool:
     func = getattr(stage2, "func", stage2)
     return func is _flydsl_stage2_wrapper or getattr(func, "_is_flydsl_stage2", False)
