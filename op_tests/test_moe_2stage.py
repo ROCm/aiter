@@ -3122,6 +3122,10 @@ def test_stage2_fp8_per_call():
     """fused_moe(stage2_fp8=True) gives one call the FP8 route output that
     AITER_FLYDSL_STAGE2_FP8=1 gives every call, at tuned rows behind both FlyDSL
     stage-1 families. A call without it keeps the default output."""
+    # Both cases are 256-CU tuned rows; the row lookup keys on the CU count.
+    if get_cu_num() != 256:
+        aiter.logger.info("skip stage2_fp8 per-call test on %d CUs", get_cu_num())
+        return
 
     def mxfp4_weight(E, rows, cols):
         codes = torch.randint(0, 256, (E, rows, cols // 2), device="cuda")
@@ -3214,7 +3218,7 @@ else:
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
     test_swiglu_mxfp4_untagged_layout_dispatch()
     test_swiglu_oai_flat_dispatch()
-    if get_gfx() == "gfx950":
+    if get_gfx_runtime() == "gfx950":
         test_stage2_fp8_kernel_name()
         test_stage2_fp8_per_call()
     # Skip unrelated tuned-CSV validation for an explicit CLI quant sweep.
