@@ -1846,7 +1846,8 @@ def test_cu_num_selects_the_jobs_of_a_device(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "name", ["qkv_front", "gdn_fused_prefill", "fmha_fp8", "unified_attention"]
+    "name",
+    ["qkv_front", "gdn_fused_prefill", "fmha_fp8", "unified_attention", "fp8_extend"],
 )
 def test_a_module_without_a_table_makes_its_jobs_for_the_cu_count(name):
     """Else ``--cu-num`` would drop every job, and a device with another CU
@@ -1858,6 +1859,22 @@ def test_a_module_without_a_table_makes_its_jobs_for_the_cu_count(name):
     largest = module.collect_jobs([], None)
     assert len(largest) == len(jobs)
     assert {job["cu_num"] for job in largest} == {module._CU_NUM}
+
+
+def test_fp8_extend_enrolls_one_job_per_launcher_key():
+    """The Muse key space: 2 KV-head counts x full/sliding window, exp_free off.
+    Replay each job and count the distinct kernels it requests."""
+    from aiter.aot.flydsl import fp8_extend
+
+    jobs = fp8_extend.default_jobs()
+    assert len(jobs) == 4
+    keys = set()
+    for job in jobs:
+        result, kernels = replay.replay_job(fp8_extend, job)
+        assert result["compile_time"] is not None and kernels, result
+        assert not result.get("other_backend") and not result.get("unsupported")
+        keys |= kernels
+    assert len(keys) == 4
 
 
 def test_the_planner_s_jobs_follow_the_cu_count():
