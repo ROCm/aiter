@@ -1233,11 +1233,24 @@ def _iter_csv_cases():
 
 
 def _csv_case_kernels(kwargs, extras):
-    """The kernels a tuned-CSV case exercises, keyed apart for padded variants."""
-    padded = bool(kwargs.get("intermediate_pad") or kwargs.get("hidden_pad"))
-    variant = "padded" if padded else "plain"
+    """The kernel launches a tuned-CSV case validates.
+
+    Keyed by stage and kernel name, plus what changes how the kernel is launched
+    for the same name: the padded variant, the activation and the bias flags
+    (per-expert bias is only enabled on Swiglu rows).
+    """
+    launch = (
+        (
+            "padded"
+            if kwargs.get("intermediate_pad") or kwargs.get("hidden_pad")
+            else "plain"
+        ),
+        str(kwargs.get("actType")),
+        bool(kwargs.get("disable_stage1_bias")),
+        bool(kwargs.get("disable_stage2_bias")),
+    )
     return {
-        (stage, name, variant)
+        (stage, name, launch)
         for stage, name in (
             ("stage1", extras.get("kernelName1", "")),
             ("stage2", extras.get("kernelName2", "")),
@@ -1246,27 +1259,33 @@ def _csv_case_kernels(kwargs, extras):
     }
 
 
-def _iter_kernel_cover_cases(cases):
-    """Keep only the tuned-CSV cases that run a kernel no earlier case ran.
+# Kernel launches a tuned-CSV case has validated in this run. Filled by the case
+# loop after a case returns a result, so a case skipped at run time (preflight
+# memory check, OOM) leaves its kernels for a later row of the CSV.
+_csv_validated_kernels = set()
 
-    Every stage-1 and stage-2 kernel in the tuned CSVs is still validated, plain
-    and padded, but once instead of at every token/shape row that selects it.
-    The full per-row validation runs with AITER_MOE_2STAGE_CI_PROFILE=full
-    (the nightly / workflow_dispatch MI35X job).
+
+def _iter_kernel_cover_cases(cases):
+    """Keep only the tuned-CSV cases that run a kernel no earlier case validated.
+
+    Every stage-1 and stage-2 kernel launch in the tuned CSVs (see
+    _csv_case_kernels) is still validated, but once instead of at every
+    token/shape row that selects it. The case loop pulls one case at a time and
+    records the kernels of each case that ran before pulling the next. The full
+    per-row validation runs with AITER_MOE_2STAGE_CI_PROFILE=full (the nightly /
+    workflow_dispatch MI35X job).
     """
-    covered = set()
     kept = dropped = 0
     for kwargs, extras in cases:
         kernels = _csv_case_kernels(kwargs, extras)
-        if kernels and kernels <= covered:
+        if kernels and kernels <= _csv_validated_kernels:
             dropped += 1
             continue
-        covered |= kernels
         kept += 1
         yield kwargs, extras
     aiter.logger.info(
-        "moe_2stage standard CI profile: %d tuned-CSV cases cover every kernel, "
-        "%d rows that repeat covered kernels are left to the full profile",
+        "moe_2stage standard CI profile: ran %d tuned-CSV cases, left %d rows "
+        "whose kernels were already validated to the full profile",
         kept,
         dropped,
     )
@@ -3704,6 +3723,7 @@ try:
             torch.cuda.empty_cache()
         if ret is None:
             continue
+        _csv_validated_kernels.update(_csv_case_kernels(kwargs, extras))
         ret.update(extras)
         df.append(ret)
         _write_bench_csv(df)
