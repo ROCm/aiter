@@ -355,10 +355,12 @@ def gemm_a4w4_fake(
 
 @functools.cache
 def _opus_a4w4_kid(name, gfx, cu_num):
-    from csrc.opus_gemm.opus_gemm_common import get_registry
+    from csrc.opus_gemm.opus_gemm_common import A4W4_BPRESHUFFLE_TAGS, get_registry
 
+    # gemm_a4w4 passes bpreshuffle operands: the layout="plain" kids of the same
+    # namespace are not valid tuned rows.
     for kid, inst in get_registry("a4w4", gfx, cu_num).items():
-        if inst.name == name:
+        if inst.name == name and inst.kernel_tag in A4W4_BPRESHUFFLE_TAGS:
             return kid, inst
     raise ValueError(f"Invalid tuned OPUS a4w4 kernel {name!r}")
 

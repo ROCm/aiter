@@ -11,6 +11,7 @@ from torch import Tensor
 
 from csrc.opus_gemm.opus_gemm_common import (
     A4W4_BPRESHUFFLE_TAGS,
+    A4W4_TAGS,
     KernelKey,
     OpusGemmInstance,
     get_kernel_instance,
@@ -86,6 +87,19 @@ def _resolve_contract(
             has_w_scale=has_w_scale,
         )
         return "a16w16", instance, _a16w16_family
+
+    if instance.kernel_tag in A4W4_TAGS:
+        _a4w4_family._validate_a4w4_public_contract(
+            kid=kid,
+            input_dtype=input_dtype,
+            weight_dtype=weight_dtype,
+            output_dtype=output_dtype,
+            layout=layout,
+            has_x_scale=has_x_scale,
+            has_w_scale=has_w_scale,
+            has_bias=has_bias,
+        )
+        return "a4w4", instance, _a4w4_family
 
     if instance.kernel_tag in A4W4_BPRESHUFFLE_TAGS:
         _a4w4_family._validate_a4w4_bpreshuffle_public_contract(
@@ -222,6 +236,25 @@ def _opus_dispatch(
             instance=instance,
         )
 
+    if family == "a4w4":
+        assert x_scale is not None and w_scale is not None
+        launch = (
+            family_module._launch_a4w4_gemm
+            if operation == "opus_gemm"
+            else family_module._launch_a4w4_bmm
+        )
+        return launch(
+            XQ,
+            WQ,
+            Y,
+            x_scale,
+            w_scale,
+            kid=kid,
+            split_k=split_k,
+            workspace=workspace,
+            route_arch=route_arch,
+        )
+
     if family == "a4w4_bpreshuffle":
         assert x_scale is not None and w_scale is not None
         launch = (
@@ -239,6 +272,7 @@ def _opus_dispatch(
             split_k=split_k,
             workspace=workspace,
             route_arch=route_arch,
+            route_cu_num=cu_num,
         )
 
     if family == "a8w8_mxscale_bmm":

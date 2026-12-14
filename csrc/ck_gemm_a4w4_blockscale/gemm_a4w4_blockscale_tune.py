@@ -129,7 +129,7 @@ def generate_data(m, n, k, seed, device="cuda", dtype=dtypes.bf16):
 def opus_candidates(M, N, K):
     """gfx950 OPUS a4w4 kids as {instance name: local kid}; tuned rows store both."""
     from aiter.ops.opus._arch import _device_arch_and_cu
-    from csrc.opus_gemm.opus_gemm_common import get_registry
+    from csrc.opus_gemm.opus_gemm_common import A4W4_BPRESHUFFLE_TAGS, get_registry
 
     if min(M, N, K) <= 0 or N % 16 or K % 256:
         return {}
@@ -138,7 +138,12 @@ def opus_candidates(M, N, K):
         registry = get_registry("a4w4", gfx, cu_num)
     except ValueError:  # no OPUS a4w4 table for this CU count (e.g. a CPX partition)
         return {}
-    return {inst.name: kid for kid, inst in sorted(registry.items())}
+    # The namespace also holds the layout="plain" kids, which gemm_a4w4 cannot run.
+    return {
+        inst.name: kid
+        for kid, inst in sorted(registry.items())
+        if inst.kernel_tag in A4W4_BPRESHUFFLE_TAGS
+    }
 
 
 def preshuffle_candidates(M, N, K, backends, split_k):

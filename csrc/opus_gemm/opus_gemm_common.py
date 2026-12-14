@@ -4,6 +4,7 @@
 
 import json
 import os
+import re
 import sys
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -32,6 +33,11 @@ _A4W4_BPRESHUFFLE_CO_TAGS = frozenset({"a4w4_mxfp4_nt_bpreshuffle_co"})
 A4W4_BPRESHUFFLE_TAGS = frozenset(
     {*_A4W4_BPRESHUFFLE_CO_TAGS, "a4w4_mxfp4_nt_bpreshuffle_small"}
 )
+# gfx950 MXFP4 x MXFP4 NT with row-major inputs (a4w4 family): the 2x2
+# pipeline is pre-compiled (.co, gen_co/gfx950/a4w4/), the small-tile pipeline is
+# built by the JIT.
+_A4W4_CO_TAGS = frozenset({"a4w4_mxfp4_nt_co"})
+A4W4_TAGS = frozenset({*_A4W4_CO_TAGS, "a4w4_mxfp4_nt_small"})
 # gfx950 a16w16 4-wave family: device code pre-built offline,
 # host launchers JIT-built. a16w16_4wave is the direct launcher, a16w16_4wave_ws
 # the fp32 split-K workspace + reduce launcher.
@@ -450,10 +456,10 @@ class OpusGemmInstance:
                 "wsf32" if self.splitk_workspace_dtype == "fp32_t" else "wsbf16"
             )
             parts.append(f"p{self.num_slots}w{self.wg_per_cu}")
-        elif self.kernel_tag in _A4W4_BPRESHUFFLE_CO_TAGS:
+        elif self.kernel_tag in _A4W4_CO_TAGS | _A4W4_BPRESHUFFLE_CO_TAGS:
             # Same name identity as the gfx1250 CO families (launcher symbol ==
-            # ELF entry point == .co filename): opus_gemm_gfx950_a4w4_mxfp4_nt_bpreshuffle_co_
-            # {B_M}x{B_N}x{B_K}[_{variant}].
+            # ELF entry point == .co filename):
+            # opus_gemm_gfx950_a4w4_mxfp4_nt[_bpreshuffle]_co_{B_M}x{B_N}x{B_K}[_{variant}].
             return "_".join(
                 [
                     self.name_root,
@@ -2749,6 +2755,52 @@ A4W4_BPRESHUFFLE_CO_JSON = os.path.join(
     os.path.dirname(__file__), "gen_co", "co_kernels_gfx950_a4w4_bpreshuffle.json"
 )
 A4W4_BPRESHUFFLE_CO_DIR = "gfx950/a4w4_bpreshuffle"
+# gfx950 a4w4 (layout="plain") .co kernels: own JSON, images in gen_co/<A4W4_CO_DIR>/.
+A4W4_CO_JSON = os.path.join(
+    os.path.dirname(__file__), "gen_co", "co_kernels_gfx950_a4w4.json"
+)
+A4W4_CO_DIR = "gfx950/a4w4"
+# Device source of those images, relative to include/ (the stub build_co.py
+# compiles includes it; codegen's PIPELINE_HEADER_MAP names it for the tag).
+A4W4_CO_PIPELINE_HEADER = "gfx950/opus_gemm_pipeline_a4w4_mxfp4_nt_gfx950.cuh"
+
+_CXX_COMMENT_OR_LITERAL = re.compile(
+    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""", re.DOTALL
+)
+_QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
+
+
+def co_source_sha256(header):
+    """sha256 of a pipeline's device source: ``header`` (relative to include/) and
+    every header it includes by quotes, with comments and whitespace removed so
+    that only a code change alters it. The <opus/...> headers are not covered.
+    build_co.py records it in build_info.json; op_tests/test_gemm_a4w4.py
+    recomputes it, so images older than their headers fail the test.
+    """
+    import hashlib
+
+    include = os.path.join(os.path.dirname(os.path.abspath(__file__)), "include")
+    texts, todo = {}, [os.path.normpath(header)]
+    while todo:
+        rel = todo.pop()
+        if rel in texts:
+            continue
+        with open(os.path.join(include, rel)) as f:
+            text = f.read()
+        for name in _QUOTED_INCLUDE.findall(text):
+            # Quoted includes resolve next to the including file, then in include/.
+            beside = os.path.normpath(os.path.join(os.path.dirname(rel), name))
+            todo.append(
+                beside if os.path.exists(os.path.join(include, beside)) else name
+            )
+        code = _CXX_COMMENT_OR_LITERAL.sub(
+            lambda m: " " if m.group(0).startswith("/") else m.group(0), text
+        )
+        texts[rel] = "".join(code.split())
+    digest = hashlib.sha256()
+    for rel in sorted(texts):
+        digest.update(f"{rel}\0{texts[rel]}\0".encode())
+    return digest.hexdigest()
 
 _CO_DTYPE_BYTES = {
     "bf16_t": 2,
@@ -2822,7 +2874,7 @@ def _validate_co_instance(kid, instance):
         raise ValueError(f"CO kid {kid} must not declare workspace storage")
 
 
-def _a4w4_bpreshuffle_co_instance_from_json(arch, entry):
+def _a4w4_co_instance_from_json(arch, entry):
     """Convert one gfx950 a4w4 JSON record to its host-launcher instance."""
     bm, bn, bk = entry["tile"]
     t_m, t_n = entry["wave_layout"]
@@ -2831,7 +2883,7 @@ def _a4w4_bpreshuffle_co_instance_from_json(arch, entry):
         f"co kid {entry['kid']}: launch_bounds[0]={lb_threads} must equal "
         f"block_size={entry['block_size']}"
     )
-    assert entry.get("variant", "") in A4W4_BPRESHUFFLE_CO_MODE, entry
+    assert entry.get("variant", "") in _A4W4_CO_MODE_OF_TAG[entry["tag"]], entry
     return OpusGemmInstance(
         entry["block_size"],
         bm,
@@ -2869,12 +2921,37 @@ def a4w4_bpreshuffle_co_traits_args(instance):
     return f"{instance.B_M}, {instance.B_N}, {mode}"
 
 
-_CO_FAMILY_TAGS = {"gfx1250": _A16W16_CO_TAGS, "gfx950": _A4W4_BPRESHUFFLE_CO_TAGS}
+# a4w4_mxfp4_nt_co variant -> traits MODE (0 persistent, 1 one tile
+# per block); "nob" is the persistent kernel without M/N boundary handling.
+A4W4_CO_MODE = {"": 0, "np": 1, "nob": 0}
+
+
+def a4w4_co_traits_args(instance):
+    """``opus_mxfp4_nt_traits`` arguments of one a4w4 CO kid (B_M, B_N, MODE, BOUNDARY)."""
+    boundary = "false" if instance.co_variant == "nob" else "true"
+    mode = A4W4_CO_MODE[instance.co_variant]
+    return f"{instance.B_M}, {instance.B_N}, {mode}, {boundary}"
+
+
+_A4W4_CO_MODE_OF_TAG = {
+    **{tag: A4W4_CO_MODE for tag in _A4W4_CO_TAGS},
+    **{tag: A4W4_BPRESHUFFLE_CO_MODE for tag in _A4W4_BPRESHUFFLE_CO_TAGS},
+}
+# Image directory (under gen_co/) of each gfx950 a4w4 .co kernel tag.
+_A4W4_CO_DIR_OF_TAG = {
+    **{tag: A4W4_CO_DIR for tag in _A4W4_CO_TAGS},
+    **{tag: A4W4_BPRESHUFFLE_CO_DIR for tag in _A4W4_BPRESHUFFLE_CO_TAGS},
+}
+
+_CO_FAMILY_TAGS = {
+    "gfx1250": _A16W16_CO_TAGS,
+    "gfx950": _A4W4_CO_TAGS | _A4W4_BPRESHUFFLE_CO_TAGS,
+}
 
 
 def co_image_path(path, instance):
     """Return the pre-built image corresponding to an instance JSON file."""
-    sub = A4W4_BPRESHUFFLE_CO_DIR if instance.kernel_tag in _A4W4_BPRESHUFFLE_CO_TAGS else instance.arch_prefix
+    sub = _A4W4_CO_DIR_OF_TAG.get(instance.kernel_tag, instance.arch_prefix)
     return os.path.join(os.path.dirname(path), sub, f"{instance.name}.co")
 
 
@@ -2903,7 +2980,7 @@ def _load_co_kernels(path, require_image=True, arch="gfx1250"):
                 raise ValueError(f"invalid local CO kid {kid}")
             assert kid not in instances, f"duplicate co kid {kid} in {path}"
             if arch == "gfx950":
-                instance = _a4w4_bpreshuffle_co_instance_from_json(arch, entry)
+                instance = _a4w4_co_instance_from_json(arch, entry)
             else:
                 instance = _co_instance_from_json(arch, entry)
                 _validate_co_instance(kid, instance)
@@ -2992,6 +3069,50 @@ a4w4_bpreshuffle_kernels_list = {
     },
     **a4w4_bpreshuffle_small_kernels_list,
 }
+# -- gfx950 a4w4 (MXFP4 x MXFP4 NT, 1x32 e8m0 scales) --------------
+# Plain row-major inputs, the layout of Triton gemm_afp4wfp4: A [M, K/2] and
+# B [N, K/2] fp4x2, scales [M, K/32] / [N, K/32] e8m0 (no shuffle_weight, no
+# e8m0_shuffle, no padding). Kids are local to the a4w4/gfx950/CU
+# namespace:
+#   100-105 persistent, 110-115 one tile per block, 130 persistent without M/N
+#   boundary handling: pre-compiled 2x2 pipeline (gen_co/gfx950/a4w4,
+#   co_kernels_gfx950_a4w4.json), tiles indexed 256x256, 256x128, 128x256, 128x128,
+#   192x256, 256x192;
+#   500-504: 1x4 small-tile pipeline (JIT), see A4W4_SMALL_CFGS.
+a4w4_co_kernels_list = _load_co_kernels(A4W4_CO_JSON, arch="gfx950")
+a4w4_co_kernels_declared = _load_co_kernels(
+    A4W4_CO_JSON, require_image=False, arch="gfx950"
+)
+
+# (B_M, B_N, D, KS): D = LDS ring depth, KS = waves splitting K in the block.
+A4W4_SMALL_CFGS = {
+    500: (16, 32, 4, 2),
+    501: (32, 32, 4, 2),
+    502: (32, 64, 4, 1),
+    503: (64, 64, 4, 1),
+    504: (64, 128, 4, 1),
+}
+
+
+def _a4w4_small(bm, bn, d, ks):
+    return OpusGemmInstance(
+        256, bm, bn, 256, 1, 4, 16, 16, 128, 16, 16, 4, 1, 1, 32,
+        "a4w4_mxfp4_nt_small", ["bf16_t"],
+        arch_prefix="gfx950", name_tag=f"a4w4_mxfp4_nt_rm_d{d}ks{ks}",
+    )
+
+
+a4w4_small_kernels_list = {
+    kid: _a4w4_small(*cfg) for kid, cfg in A4W4_SMALL_CFGS.items()
+}
+A4W4_SMALL_CFG_OF = {
+    a4w4_small_kernels_list[kid].name: cfg
+    for kid, cfg in A4W4_SMALL_CFGS.items()
+}
+assert not set(a4w4_co_kernels_declared) & set(a4w4_small_kernels_list)
+a4w4_kernels_list = {**a4w4_co_kernels_list, **a4w4_small_kernels_list}
+assert not set(a4w4_co_kernels_declared) & set(a4w4_bpreshuffle_co_kernels_declared)
+assert not set(a4w4_kernels_list) & set(a4w4_bpreshuffle_kernels_list)
 
 GFX1250_SPLITK_FUSE_KID_BASE = max(
     (*gfx1250_kernels_list, *gfx1250_clusterlaunch_kernels_list,
@@ -4271,7 +4392,16 @@ KERNEL_REGISTRY = {
         "gfx942": {cu: dict(gfx942_a8w8_kernels_list) for cu in (80, 228, 304)},
         "gfx950": {cu: dict(sorted(a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list.items())) for cu in (128, 256)},
     },
-    "a4w4": {"gfx950": {cu: dict(sorted(a4w4_bpreshuffle_kernels_list.items())) for cu in (128, 256)}},
+    # One (CU, local kid) namespace for both layouts. The layout="plain" kids are
+    # CU256 only: a4w4_heuristic_kid (aiter/ops/opus/policy.py) is calibrated there.
+    "a4w4": {
+        "gfx950": {
+            128: dict(sorted(a4w4_bpreshuffle_kernels_list.items())),
+            256: dict(
+                sorted({**a4w4_bpreshuffle_kernels_list, **a4w4_kernels_list}.items())
+            ),
+        }
+    },
 }
 
 
@@ -4288,6 +4418,7 @@ for _cat in (
     gfx942_kernels_list,
     gfx1250_a16w16_kernels_list,
     a4w4_bpreshuffle_kernels_list,
+    a4w4_kernels_list,
     a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list,
 ):
     for _kid, _inst in _cat.items():
@@ -4609,7 +4740,7 @@ OPUS_KERNEL_TAGS_BY_ARCH_FAMILY = {
         "a8w8_blockscale_bpreshuffle": frozenset(
             {"a8w8_blockscale_mxscale_gemm_bpreshuffle"}
         ),
-        "a4w4": A4W4_BPRESHUFFLE_TAGS,
+        "a4w4": A4W4_TAGS | A4W4_BPRESHUFFLE_TAGS,
     },
     "gfx942": {
         "a16w16": frozenset(
