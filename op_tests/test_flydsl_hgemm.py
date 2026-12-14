@@ -82,6 +82,12 @@ _TUNED = [
     (32, 2880, 2048, 32, 32, 64, 8, 2, 1, 2, 1, 0, False),
 ]
 _CONCURRENT_COPY_MNK = [(8192, 8192, 128)]
+# (block_m, block_n, m_waves, n_waves)
+_CONCURRENT_COPY_TILES = [(256, 256, 2, 4)]
+# Small 2x2 tile: a wave has few instructions between its LDS reads and the next
+# barrier. Then a tile where one C store pass has fewer rows than one M step.
+_CONCURRENT_COPY_SMALL_MNK = [(995, 3584, 7168)]
+_CONCURRENT_COPY_SMALL_TILES = [(64, 64, 2, 2), (64, 256, 2, 2)]
 # GLM-5.3 / K3.1 Pro indexer wq_b: N = 32 heads * 128, K = q_lora_rank.
 _PRESHUFFLE_MNK = [(m, 4096, k) for m in (6, 32, 512) for k in (1536, 2048)] + [
     (33, 80, 1536),
@@ -406,18 +412,19 @@ def test_hgemm(m, n, k, dtype, policy, split_k):
 
 
 @benchmark()
-def test_hgemm_concurrent_copy(m, n, k, dtype):
-    # The HTI tail LDS race shows only with exactly two K tiles (no main loop) and
-    # memory traffic from another stream. Without split-K the output is
+def test_hgemm_concurrent_copy(m, n, k, dtype, block_m, block_n, m_waves, n_waves):
+    # An HTI LDS race (a read before its load is complete, or after the next load)
+    # shows best with memory traffic from another stream. Two K tiles run the tail
+    # only; more K tiles run the main loop. Without split-K the output is
     # deterministic, so every launch must match the idle-GPU output bitwise.
     tile = {
-        "block_m": 256,
-        "block_n": 256,
-        "block_k": k // 2,
+        "block_m": block_m,
+        "block_n": block_n,
+        "block_k": 64,
         "stages": 2,
         "split_k": 1,
-        "m_waves": 2,
-        "n_waves": 4,
+        "m_waves": m_waves,
+        "n_waves": n_waves,
         "k_waves": 1,
         "group_m": 0,
     }
@@ -433,6 +440,7 @@ def test_hgemm_concurrent_copy(m, n, k, dtype):
         atol=atol,
         msg="flydsl: idle hgemm",
     )
+    assert err == 0, f"idle hgemm: {err:.2%} of elements outside tolerance"
 
     side_stream = torch.cuda.Stream()
     src = torch.empty(256 << 20, dtype=torch.uint8, device="cuda")
@@ -1794,6 +1802,7 @@ def main():
             else (
                 _default_mnk()
                 + _CONCURRENT_COPY_MNK
+                + _CONCURRENT_COPY_SMALL_MNK
                 + [row[:3] for row in _MEMORY_TILES]
                 + _TUNED_MEMORY_MNK
                 + _BAND_MNK
@@ -1902,8 +1911,13 @@ def main():
             rows.append(test_hgemm(m, n, k, dtype, policy, split_k))
         summarize(f"flydsl_hgemm {dtype}", rows)
         rows = [
-            test_hgemm_concurrent_copy(m, n, k, dtype)
-            for m, n, k in _CONCURRENT_COPY_MNK
+            test_hgemm_concurrent_copy(m, n, k, dtype, *tile)
+            for (m, n, k), tile in itertools.chain(
+                itertools.product(_CONCURRENT_COPY_MNK, _CONCURRENT_COPY_TILES),
+                itertools.product(
+                    _CONCURRENT_COPY_SMALL_MNK, _CONCURRENT_COPY_SMALL_TILES
+                ),
+            )
             if (m, n, k) in wanted
         ]
         summarize(f"flydsl_hgemm {dtype} with a concurrent copy", rows)
