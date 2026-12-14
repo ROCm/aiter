@@ -61,6 +61,7 @@ from aiter.jit.core import (
     get_asm_dir,
 )
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime, gfx_from_cu_num
+from aiter.ops.flydsl import moe_relu2_routes as relu2_routes
 from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
     GFX942_LDS_BYTES,
     a8w4_gfx942_stage1_lds_bytes,
@@ -99,6 +100,7 @@ from aiter.ops.moe_limits import (
 )
 from aiter.ops.quant import (
     fused_dynamic_mxfp8_quant_moe_sort,
+    per_1x32_f4_quant,
     per_1x32_f8_scale_f8_quant,
     per_1x32_i4_quant,
     per_1x32_mx_quant_hip,
@@ -275,6 +277,20 @@ def _ep_route_stats(token, expert, topk, ep, seed):
         int(local.numel()),
         int(torch.unique(local).numel()),
     )
+
+
+def _relu2_routes_ep_seed(token, expert, topk, ep, seed):
+    """The first routing seed from ``seed`` on that gives EP rank 0 a local route.
+
+    With few tokens, rank 0 may own none of them; such a rank skips the route
+    stages, so the ranks that time them are those with a local route.
+    """
+    if not ep:
+        return seed
+    for candidate in range(seed, seed + 1000):
+        if _ep_route_stats(token, expert, topk, ep, candidate)[1]:
+            return candidate
+    raise ValueError(f"no routing seed gives EP rank 0 a route at token={token}")
 
 
 def _v2_gen_ep(
@@ -855,6 +871,14 @@ def sorted_stage1_cosine_diff_compare(ref, res, msg="", printLog=True):
     # quantizes to all zeros remains valid and is still checked.
     valid = ~torch.isnan(ref.float()).all(dim=-1)
     return cosine_diff_compare(ref[valid], res[valid], msg=msg, printLog=printLog)
+
+
+def relu2_routes_compare(ref, res, msg="", printLog=True):
+    """Cosine diff of a ReLU² route stage's output over the rows its reference has:
+    NaN rows are routes to other EP ranks' experts or sort padding, which the
+    stages do not write."""
+    res = res.reshape(-1, ref.shape[-1])[: ref.shape[0]]
+    return sorted_stage1_cosine_diff_compare(ref, res, msg=msg, printLog=printLog)
 
 
 def tensor_compare_diagnostics(
@@ -1610,6 +1634,266 @@ class FmoeTuner(TunerCommon):
             xcd_swizzle=kparams.get("xcd_swizzle", 0),
             bias=bias,
         )
+
+    # Stage-1 tiles that make the route stage-2 inputs (valid at every routed shape).
+    RELU2_ROUTES_INPUT_TILES: ClassVar[dict] = {"tile_n": 128, "tile_k": 256}
+
+    @staticmethod
+    @functools.lru_cache(maxsize=1)
+    def _relu2_routes_weights(model_dim, inter_dim, expert, device):
+        """Gate-only MXFP4 W1 [E, inter, model] and W2 [E, model, inter] in the a16w4
+        preshuffle, which both activation types read, with their dequantized
+        values for the references."""
+        torch.manual_seed(0)
+        weights = {}
+        for name, (rows, cols) in (
+            ("w1", (inter_dim, model_dim)),
+            ("w2", (model_dim, inter_dim)),
+        ):
+            w = torch.randn((expert, rows, cols), dtype=dtypes.bf16, device=device)
+            packed, scale = per_1x32_f4_quant(w / 16, quant_dtype=dtypes.fp4x2)
+            packed = packed.view(expert, rows, cols // 2)
+            scale = scale.view(expert * rows, cols // 32)
+            weights[name] = shuffle_weight_a16w4(packed, 16, False)
+            weights[name + "_scale"] = shuffle_scale_a16w4(scale, expert, False)
+            weights[name + "_ref"] = (
+                fp4_utils.mxfp4_to_f32(packed).view(expert, rows, -1, 32)
+                * fp4_utils.e8m0_to_f32(scale).view(expert, rows, -1, 1)
+            ).view(expert, rows, cols)
+        return weights
+
+    @staticmethod
+    def _relu2_routes_sort(x, expert, topk, block_m, ep, ep_seed):
+        """(local_ids, sorted_ids, sorted_expert_ids, num_valid_ids) of the routing
+        the route stages are tuned on: random top-k over ``expert`` experts, or with
+        ``ep`` that of EP rank 0 over ``expert * ep`` (see _ep_route).
+        ``local_ids`` is -1 for routes to other ranks' experts."""
+        token = x.shape[0]
+        if ep:
+            _, topk_ids, local_ids, expert_mask, _ = _ep_route(
+                x, expert, topk, ep, ep_seed
+            )
+            num_experts = expert_mask.numel()
+        else:
+            scores = torch.randn((token, expert), device=x.device)
+            topk_ids = scores.topk(topk).indices.to(dtypes.i32)
+            local_ids, expert_mask, num_experts = topk_ids, None, expert
+        sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
+            topk_ids,
+            torch.ones((token, topk), dtype=dtypes.fp32, device=x.device),
+            num_experts,
+            x.shape[1],
+            x.dtype,
+            block_m,
+            expert_mask=expert_mask,
+            accumulate=False,
+        )
+        return local_ids, sorted_ids, sorted_expert_ids, num_valid_ids
+
+    @staticmethod
+    @functools.lru_cache(maxsize=1)
+    def generate_relu2_routes_data(
+        token,
+        model_dim,
+        inter_dim,
+        expert,
+        topk,
+        a_dtype,
+        block_m,
+        ep,
+        ep_seed,
+        device="cuda",
+    ):
+        """Inputs and fp32 references of the ReLU² route stages
+        (aiter.ops.flydsl.moe_relu2_routes) for one sort block size.
+
+        ``ref1`` is stage 1's output in its layout (sorted bf16 rows for a16w4,
+        token-major MXFP8 values for a8w4), ``ref2`` stage 2's per-route rows; rows
+        the stages do not write are NaN. Stage 2 reads stage 1's output at
+        RELU2_ROUTES_INPUT_TILES, checked against ``ref1`` here.
+        """
+        w = FmoeTuner._relu2_routes_weights(model_dim, inter_dim, expert, device)
+        torch.manual_seed(1)
+        x = torch.randn((token, model_dim), dtype=dtypes.bf16, device=device)
+        local_ids, sorted_ids, sorted_expert_ids, num_valid_ids = (
+            FmoeTuner._relu2_routes_sort(x, expert, topk, block_m, ep, ep_seed)
+        )
+
+        def mxfp8(values):
+            q, scale = per_1x32_f8_scale_f8_quant(
+                values, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
+            )
+            deq = q.float().view(-1, 32) * fp4_utils.e8m0_to_f32(scale).view(-1, 1)
+            return q.float(), deq.view(values.shape)
+
+        fp8 = a_dtype == "fp8"
+        a1, a1_scale, x_ref = x, None, x.float()
+        if fp8:
+            a1, a1_scale = fused_dynamic_mxfp8_quant_moe_sort(
+                x, sorted_ids, num_valid_ids, token, topk, block_size=block_m
+            )
+            x_ref = mxfp8(x)[1]
+
+        routes = local_ids.reshape(-1)
+        local = routes >= 0
+        inter = torch.zeros((token * topk, inter_dim), device=device)
+        for e in range(expert):
+            rows = torch.where(routes == e)[0]
+            if rows.numel():
+                gate = x_ref[rows // topk] @ w["w1_ref"][e].T
+                inter[rows] = gate.relu().square()
+        if fp8:
+            ref1, inter = mxfp8(inter)
+            ref1[~local] = float("nan")
+        else:
+            inter = inter.to(dtypes.bf16).float()
+            ref1 = _token_major_to_sorted_routes(
+                inter.view(token, topk, inter_dim),
+                sorted_ids,
+                num_valid_ids,
+                token,
+                mark_padding=True,
+            )
+        ref2 = torch.full((token * topk, model_dim), float("nan"), device=device)
+        for e in range(expert):
+            rows = torch.where(routes == e)[0]
+            if rows.numel():
+                ref2[rows] = inter[rows] @ w["w2_ref"][e].T
+
+        a2 = FmoeTuner.run_relu2_routes_stage1(
+            a1,
+            w["w1"],
+            sorted_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            a1_scale,
+            w["w1_scale"],
+            topk,
+            block_m,
+            a_dtype,
+            FmoeTuner.RELU2_ROUTES_INPUT_TILES,
+            with_scale=True,
+        )
+        a2, a2_scale = a2 if fp8 else (a2, None)
+        err = relu2_routes_compare(ref1, a2, printLog=False)
+        if not err < COS_DIFF_THRESHOLD:
+            raise ValueError(
+                f"ReLU² route stage 1 at {FmoeTuner.RELU2_ROUTES_INPUT_TILES} is "
+                f"off its reference (cosine diff {err:.3g}), {a_dtype} t{token} "
+                f"bm{block_m}"
+            )
+        return {
+            "a1": a1,
+            "a1_scale": a1_scale,
+            "w1": w["w1"],
+            "w1_scale": w["w1_scale"],
+            "w2": w["w2"],
+            "w2_scale": w["w2_scale"],
+            "sorted_ids": sorted_ids,
+            "sorted_expert_ids": sorted_expert_ids,
+            "num_valid_ids": num_valid_ids,
+            "a2": a2,
+            "a2_scale": a2_scale,
+            "routes": torch.empty(
+                (token * topk, model_dim), dtype=dtypes.bf16, device=device
+            ),
+            "ref1": ref1,
+            "ref2": ref2,
+        }
+
+    @staticmethod
+    def run_relu2_routes_stage1(
+        a1,
+        w1,
+        sorted_ids,
+        sorted_expert_ids,
+        num_valid_ids,
+        a1_scale,
+        w1_scale,
+        topk,
+        block_m,
+        a_dtype,
+        kwargs,
+        with_scale=False,
+    ):
+        fp8 = a_dtype == "fp8"
+        out = flydsl_moe_stage1(
+            a1,
+            w1,
+            sorted_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            topk=topk,
+            tile_m=block_m,
+            a_dtype=a_dtype,
+            b_dtype="fp4",
+            out_dtype=a_dtype,
+            act="relu2",
+            gate_mode="gate_only",
+            w1_scale=w1_scale,
+            **({"a1_scale": a1_scale, "fp8_scale_rule": "ceil448"} if fp8 else {}),
+            **kwargs,
+        )
+        # The MXFP8 scales are checked through stage 2, which reads them.
+        return out[0] if fp8 and not with_scale else out
+
+    @staticmethod
+    def run_relu2_routes_stage2(
+        a2,
+        w2,
+        sorted_ids,
+        sorted_expert_ids,
+        num_valid_ids,
+        a2_scale,
+        w2_scale,
+        routes,
+        topk,
+        block_m,
+        a_dtype,
+        kwargs,
+    ):
+        flydsl_moe_stage2(
+            a2,
+            w2,
+            sorted_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            routes,
+            topk,
+            tile_m=block_m,
+            a_dtype=a_dtype,
+            b_dtype="fp4",
+            mode="reduce",
+            w2_scale=w2_scale,
+            a2_scale=a2_scale,
+            return_per_slot=True,
+            **kwargs,
+        )
+        return routes
+
+    @staticmethod
+    def run_relu2_routes_ref(ref):
+        return ref
+
+    @staticmethod
+    def relu2_routes_x_quant_us(token, model_dim, expert, topk, block_m, ep, ep_seed):
+        """Time of the MXFP8 input quantization of the a8w4 route stages."""
+        from aiter.test_common import run_perftest
+
+        x = torch.randn((token, model_dim), dtype=dtypes.bf16, device="cuda")
+        _, sorted_ids, _, num_valid_ids = FmoeTuner._relu2_routes_sort(
+            x, expert, topk, block_m, ep, ep_seed
+        )
+        _, us = run_perftest(
+            fused_dynamic_mxfp8_quant_moe_sort,
+            x,
+            sorted_ids,
+            num_valid_ids,
+            token,
+            topk,
+            block_size=block_m,
+        )
+        return round(us, 4)
 
     @staticmethod
     def generate_v2_stage1_data(
@@ -4821,6 +5105,81 @@ class FmoeTuner(TunerCommon):
 
         return tasks_flydsl
 
+    def gen_flydsl_relu2_routes_task(self, info, ep=0, ep_seed=0):
+        """Tasks of the gate-only ReLU² route stages (aiter.ops.flydsl.moe_relu2_routes)
+        of a ``use_g1u1=0`` Relu2 row: a16w4 for bf16 ``q_dtype_a``, a8w4 for fp8.
+        Each candidate runs the kwargs its kernel name gives back."""
+        (
+            _gfx,
+            _cu_num,
+            token,
+            model_dim,
+            inter_dim,
+            expert,
+            topk,
+            _act_type,
+            dtype,
+            q_dtype_a,
+            q_dtype_w,
+            q_type,
+            _use_g1u1,
+            doweight_stage1,
+        ) = info
+        a_dtype = {dtypes.bf16: "bf16", dtypes.fp8: "fp8"}.get(q_dtype_a)
+        if (
+            a_dtype is None
+            or dtype != dtypes.bf16
+            or q_dtype_w != dtypes.fp4x2
+            or q_type != QuantType.per_1x32
+            or doweight_stage1
+        ):
+            raise ValueError(
+                "ReLU² route rows are bf16 or fp8 activations x MXFP4 per_1x32 "
+                f"weights with bf16 output and no doweight_stage1: {info}"
+            )
+        data_keys = ["sorted_ids", "sorted_expert_ids", "num_valid_ids"]
+        stages = (
+            (
+                relu2_routes.stage1_candidates,
+                FmoeTuner.run_relu2_routes_stage1,
+                ["a1", "w1", *data_keys, "a1_scale", "w1_scale"],
+                None,
+            ),
+            (
+                relu2_routes.stage2_candidates,
+                FmoeTuner.run_relu2_routes_stage2,
+                ["a2", "w2", *data_keys, "a2_scale", "w2_scale", "routes"],
+                ["routes"],
+            ),
+        )
+        tasks = []
+        for block_m in relu2_routes.block_ms(a_dtype):
+            gen_args = (token, model_dim, inter_dim, expert, topk, a_dtype, block_m)
+            for stage, (candidates, run, keys, output_keys) in enumerate(stages, 1):
+                for candidate in candidates(a_dtype, block_m, model_dim, inter_dim):
+                    name = relu2_routes.stage_name(stage, a_dtype, block_m, **candidate)
+                    kwargs = relu2_routes.stage_kwargs(name)[3]
+                    tasks.append(
+                        (
+                            (info, f"stage{stage}", name, block_m),
+                            FmoeTuner.generate_relu2_routes_data,
+                            (*gen_args, ep, ep_seed),
+                            run,
+                            (keys, topk, block_m, a_dtype, kwargs),
+                            {},
+                            FmoeTuner.run_relu2_routes_ref,
+                            ([f"ref{stage}"],),
+                            {},
+                            None,
+                            0.01,
+                            0.01,
+                            relu2_routes_compare,
+                            None,
+                            output_keys,
+                        )
+                    )
+        return tasks
+
     def gen_flydsl_v2_2stages_task(self, info, blockMs, ep=0, ep_seed=0):
         tasks = []
         (
@@ -5995,9 +6354,6 @@ class FmoeTuner(TunerCommon):
             ):
                 print(f"{q_type} is not supported on {get_gfx()}")
                 return []
-            if not use_g1u1:
-                print("no moe solution(g1u0) can tune for ", line)
-                continue
             act_type = eval(act_type)
             info = (
                 gfx,
@@ -6015,6 +6371,22 @@ class FmoeTuner(TunerCommon):
                 use_g1u1,
                 doweight_stage1,
             )
+            if not use_g1u1 and act_type == ActivationType.Relu2:
+                # Gate-only ReLU² experts run on the FlyDSL route stages only.
+                ep_seed = _relu2_routes_ep_seed(
+                    token, expert, topk, args.ep_size, args.ep_seed
+                )
+                if ep_seed != args.ep_seed:
+                    print(
+                        f"[ep] token={token}: routing seed {ep_seed} for a local route"
+                    )
+                tasks_ck.extend(
+                    self.gen_flydsl_relu2_routes_task(info, args.ep_size, ep_seed)
+                )
+                continue
+            if not use_g1u1:
+                print("no moe solution(g1u0) can tune for ", line)
+                continue
             ep = args.ep_size
             if ep:
                 if token < ep or token % ep:
@@ -6585,7 +6957,29 @@ class FmoeTuner(TunerCommon):
                 failedf = pd.DataFrame(ret, columns=self.columns)
                 self.failed = pd.concat([self.failed, failedf], axis=0)
                 continue
-            if q_type == QuantType.per_1x32 and q_dtype_w != dtypes.i4x2:
+            if act_type == ActivationType.Relu2 and not use_g1u1:
+                # The a8w4 route stages quantize their input to MXFP8 first; with
+                # it, a row's us compares with the bf16 row of its shape.
+                if q_dtype_a == dtypes.fp8:
+                    us_xq = {
+                        bm: FmoeTuner.relu2_routes_x_quant_us(
+                            token,
+                            model_dim,
+                            expert,
+                            topk,
+                            int(bm),
+                            args.ep_size,
+                            _relu2_routes_ep_seed(
+                                token, expert, topk, args.ep_size, args.ep_seed
+                            ),
+                        )
+                        for bm in profileDF["block_m"].unique()
+                    }
+                    print(f"  mxfp8 x quant benchmark per block_m: {us_xq}")
+                    profileDF["us1"] = profileDF["us1"] + profileDF["block_m"].map(
+                        us_xq
+                    )
+            elif q_type == QuantType.per_1x32 and q_dtype_w != dtypes.i4x2:
                 # For a4w4 (fp4 activation), a separate fp4-quant+sort step is needed
                 # between stage1 (bf16 output) and stage2 (fp4 input).  Benchmark its
                 # cost and add it to non-fused kernels so comparisons are fair.

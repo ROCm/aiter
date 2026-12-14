@@ -1450,6 +1450,80 @@ def test_moe_gate_only_relu2_per_route(
     assert err == 0, err
 
 
+def test_relu2_routes_names_round_trip():
+    """Every tuner candidate's kernel name gives back the stage kwargs it was
+    built from (the tuner times, and the table returns, the parsed kwargs)."""
+    from aiter.ops.flydsl import moe_relu2_routes as routes
+
+    defaults = {
+        "b_nt": 0,
+        "xcd_swizzle": 0,
+        "k_wave": 1,
+        "prefetch": 0,
+        "use_async_copy": False,
+    }
+    for a_dtype in ("bf16", "fp8"):
+        for block_m in routes.block_ms(a_dtype):
+            for stage, candidates in (
+                (1, routes.stage1_candidates),
+                (2, routes.stage2_candidates),
+            ):
+                names = set()
+                for kwargs in candidates(a_dtype, block_m, 8192, 4096):
+                    name = routes.stage_name(stage, a_dtype, block_m, **kwargs)
+                    parsed = routes.stage_kwargs(name)
+                    assert parsed[:3] == (stage, a_dtype, block_m), name
+                    assert {**defaults, **parsed[3]} == {**defaults, **kwargs}, name
+                    names.add(name)
+                assert names, (a_dtype, block_m, stage)
+    with pytest.raises(ValueError, match="unknown option"):
+        routes.stage_kwargs("flydsl_moe2_abf16_wfp4_bf16_t16x64x256_routes_w3")
+
+
+def test_relu2_routes_config(tmp_path, monkeypatch):
+    """The tuned table gives the row of the next tuned token count up (the
+    largest above it), and with ``allow_fp8`` the faster of bf16 and MXFP8."""
+    from aiter.ops.flydsl import moe_relu2_routes as routes
+
+    columns = (
+        "gfx,cu_num,token,model_dim,inter_dim,expert,topk,act_type,dtype,q_dtype_a,"
+        "q_dtype_w,q_type,use_g1u1,doweight_stage1,block_m,ksplit,us1,kernelName1,"
+        "err1,us2,kernelName2,err2,us,run_1stage,tflops,bw"
+    )
+    rows = [columns]
+    for token, a_dtype, block_m, us in (
+        (16, "bf16", 16, 30.0),
+        (256, "bf16", 32, 200.0),
+        (256, "fp8", 64, 150.0),
+    ):
+        kernels = [
+            routes.stage_name(stage, a_dtype, block_m, tile_n=128, tile_k=256)
+            for stage in (1, 2)
+        ]
+        q_dtype_a = "torch.bfloat16" if a_dtype == "bf16" else "torch.float8_e4m3fn"
+        rows.append(
+            f"{get_gfx_runtime()},{get_cu_num()},{token},1024,512,8,4,"
+            f"ActivationType.Relu2,torch.bfloat16,{q_dtype_a},"
+            f"torch.float4_e2m1fn_x2,QuantType.per_1x32,0,0,{block_m},0,{us / 2},"
+            f"{kernels[0]},0.0%,{us / 2},{kernels[1]},0.0%,{us},0,0,0"
+        )
+    table = tmp_path / "tuned.csv"
+    table.write_text("\n".join(rows) + "\n")
+    monkeypatch.setenv(routes.TABLE_ENV, str(table))
+    routes.clear_cache()
+    try:
+        config = routes.relu2_routes_config
+        assert config(4, 1024, 512, 8, 4, allow_fp8=True).block_m == 16
+        assert config(100, 1024, 512, 8, 4, allow_fp8=False).a_dtype == "bf16"
+        mxfp8 = config(100, 1024, 512, 8, 4, allow_fp8=True)
+        assert (mxfp8.a_dtype, mxfp8.block_m) == ("fp8", 64)
+        assert dict(mxfp8.stage1) == {"tile_n": 128, "tile_k": 256}
+        assert config(5000, 1024, 512, 8, 4, allow_fp8=False).block_m == 32
+        assert config(4, 2048, 512, 8, 4, allow_fp8=True) is None
+    finally:
+        routes.clear_cache()
+
+
 def test_stage2_k_wave_and_prefetch_are_a16w4_only():
     from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage2
 
