@@ -116,7 +116,12 @@ def test_whole_graph_recording_matches_legacy(monkeypatch):
     )
     metadata = SimpleNamespace(full_impl=impl, ksplit=0)
     run = SimpleNamespace(
-        c=call, metadata=metadata, block_size_M=None, q_dtype_a=None, values={}
+        c=call,
+        metadata=metadata,
+        token_num=1,
+        block_size_M=None,
+        q_dtype_a=None,
+        values={},
     )
     with hooks.set_kernel_bench_callable() as v2:
         WholeGraph().execute(run, None)

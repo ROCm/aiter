@@ -120,8 +120,9 @@ def aligned(frame, columns):
 def power_rows(config, power_files, merge_name, env_name):
     """``(rows, keys, sources)``: the rows of ``power_files`` that may replace a
     shipped row (stamped ``select=power``; duplicate shapes resolved as any merge
-    resolves them, or raising), the shape key columns a power row replaces the rows
-    of, and the files read; or None when there is no such row or no shape key."""
+    resolves them under AITER_SELECT=power, by energy, whatever AITER_SELECT is, or
+    raising), the shape key columns a power row replaces the rows of, and the files
+    read; or None when there is no such row or no shape key."""
     import pandas as pd
 
     from aiter.utility.tune_result import SELECT_COLUMN, row_select_mode
@@ -136,7 +137,9 @@ def power_rows(config, power_files, merge_name, env_name):
     power_df = pd.concat([df for _, df in pairs], ignore_index=True)
     # Same-condition duplicates inside power_configs/ auto-resolve like any
     # other merge; different conditions raise.
-    config._raise_on_duplicate_shapes(power_df, pairs, merge_name, env_name)
+    config._raise_on_duplicate_shapes(
+        power_df, pairs, merge_name, env_name, power_rank=True
+    )
     keys = config._shape_dedup_keys(power_df, merge_name)
     if not keys:
         return None

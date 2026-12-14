@@ -122,6 +122,7 @@ from aiter.utility.mp_tuner import (
     clear_inherited_rocprofiler_env,
     mp_tuner,
 )
+from aiter.utility.tune_result import row_tag
 from csrc.ck_gemm_moe_2stages_codegen.mxfp4_staged_search import (
     DEFAULT_SCREEN_TOPK,
     AccumulationMode,
@@ -6219,7 +6220,7 @@ class FmoeTuner(TunerCommon):
         if self.swiglu_limit_tag:
             # Rows tuned for another swiglu_limit share the keys; keep them as is.
             old_tags = (
-                old_tunedf["_tag"].fillna("").astype(str)
+                old_tunedf["_tag"].map(row_tag)
                 if "_tag" in old_tunedf.columns
                 else pd.Series("", index=old_tunedf.index)
             )
@@ -6244,7 +6245,7 @@ class FmoeTuner(TunerCommon):
         # the column replaces every shipped row of its shapes under
         # AITER_SELECT=power, and one with it the shipped rows of its own tag.
         if "_tag" in old_tunedf.columns and not self.swiglu_limit_tag:
-            old_tunedf = old_tunedf[old_tunedf["_tag"].fillna("") == ""].drop(
+            old_tunedf = old_tunedf[old_tunedf["_tag"].map(row_tag) == ""].drop(
                 columns=["_tag"]
             )
 

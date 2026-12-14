@@ -961,6 +961,7 @@ def test_the_search_times_near_ties_again_and_prefers_fewer_segments():
         assert why in warning and "rank by their level-2 times" in warning
         assert cli._summary(again).endswith(f"({search.UNCONFIRMED_NOTE}: see above)")
     assert search.UNCONFIRMED_NOTE not in cli._summary(outcomes)
+    assert cli._summary([]) == "no plan"
 
     def first_fails(task):
         timing = Timing(100.0, 0.01, 10, "graph")
@@ -1322,6 +1323,14 @@ def test_the_cli_writes_winners_logs_every_structure_and_resumes(tmp_path, monke
     assert cli.main([*argv[:4], " 3, 4,", *argv[5:]]) == 0
     assert len(tuned_keys) == 1 and out.read_text() == written
     assert log_file.read_text() == log_text
+    # A run killed mid-row: its unterminated last rows are dropped, the key tuned again.
+    plan_header = written[: written.index("\n") + 1]
+    log_rows = log_text[log_text.index("\n") + 1 :]
+    out.write_text(written[: len(plan_header) + 30])
+    log_file.write_text(log_text + log_rows[:30])
+    assert cli.main([*argv, "--top-k", "5"]) == 0
+    assert len(tuned_keys) == 2 and out.read_text() == written
+    assert log_file.read_text() == log_text + log_rows
 
     def unsupported(problem, path, evaluate, settings, filters, log):
         tuned_keys.append((problem, path, settings.top_k))
@@ -1333,7 +1342,7 @@ def test_the_cli_writes_winners_logs_every_structure_and_resumes(tmp_path, monke
     custom.write_text("a,b\n1,2\n")
     again = [str(keys), "-o", str(nothing), *argv[3:], "--log-file", str(custom)]
     assert cli.main(again) == 0 and cli.main(again) == 0
-    assert len(tuned_keys) == 3  # no winner, no row: tuned again
+    assert len(tuned_keys) == 4  # no winner, no row: tuned again
     assert read(nothing) == (list(tuned_plans.COLUMNS), [])
     assert custom.read_text() == "a,b\n1,2\n"
     columns, logged = read(tmp_path / "custom.csv.1")
@@ -1354,6 +1363,16 @@ def test_the_cli_writes_winners_logs_every_structure_and_resumes(tmp_path, monke
     other.write_text("token,path\n")
     with pytest.raises(ValueError, match="other columns than a v2 plan file"):
         cli.main([str(keys), "-o", str(other), "--devices", "0"])
+
+
+def test_a_plan_file_row_cut_short_raises_naming_its_line():
+    from aiter.moev2.dispatch import tuned_plans
+
+    header = ",".join(tuned_plans.COLUMNS)
+    with pytest.raises(
+        ValueError, match="plans.csv: the row ending on line 2 does not"
+    ):
+        tuned_plans.read_rows(f"{header}\n64,4096\n", "plans.csv")
 
 
 def _use_tables(monkeypatch, files=None, mode="override"):

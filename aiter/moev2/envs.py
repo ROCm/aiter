@@ -96,14 +96,15 @@ def _legacy_tuned_tables_set() -> tuple:
 
 def legacy_tuned_tables(fhmoe=False) -> tuple:
     """The names in `LEGACY_TUNED_TABLES` that are set (non-empty) and that the legacy
-    code reads for a call: `AITER_CONFIG_FMOE` always, `AITER_CONFIG_FMOE_STAGE2_FP8`
-    while AITER_FLYDSL_STAGE2_FP8=1, `AITER_CONFIG_FHMOE` for an FHMoE call (`fhmoe`).
+    code reads for a call: for a `fused_moe` call `AITER_CONFIG_FMOE`, and
+    `AITER_CONFIG_FMOE_STAGE2_FP8` while AITER_FLYDSL_STAGE2_FP8=1; for an FHMoE call
+    (`fhmoe`) `AITER_CONFIG_FHMOE` only (legacy FHMoE reads its own table alone).
     """
     reads = {
-        "AITER_CONFIG_FMOE": True,
+        "AITER_CONFIG_FMOE": not fhmoe,
         "AITER_CONFIG_FHMOE": fhmoe,
-        "AITER_CONFIG_FMOE_STAGE2_FP8": os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0")
-        == "1",
+        "AITER_CONFIG_FMOE_STAGE2_FP8": not fhmoe
+        and os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1",
     }
     return tuple(n for n in _legacy_tuned_tables_set() if reads[n])
 

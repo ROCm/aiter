@@ -5917,6 +5917,20 @@ def test_opus_param_space_follows_the_legacy_filters():
     assert gemm2.param_space(_a8w4(doweight=True)) == gemm2.param_space(p)
 
 
+def test_opus_gemm2_reads_the_intermediate_its_name_names():
+    from aiter.moev2.segments import mxfp4, opus
+
+    gemm2, p = opus.OpusGemm2(), _a8w4()
+    for name in sorted({q["kernel"] for q in gemm2.param_space(p)}):
+        for kernel1 in ("opus_moe1_x", "moe_ck2stages_gemm1_x"):
+            params = Params(kernel=name, kernel1=kernel1)
+            assert (
+                gemm2.reads_with(p, params)[1].fmt == mxfp4.mx_inter("fp8") == p.act_in
+            )
+            fp4 = Params(kernel=name.replace("_afp8_", "_afp4_", 1), kernel1=kernel1)
+            assert gemm2.reads_with(p, fp4)[1].fmt == mxfp4.mx_inter("fp4") != p.act_in
+
+
 def _fmoe_problem(
     activation=ActivationType.Silu,
     q=None,

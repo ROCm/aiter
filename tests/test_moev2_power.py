@@ -165,8 +165,9 @@ def test_a_stale_power_copy_hands_the_calls_back(monkeypatch):
     monkeypatch.setenv("AITER_SELECT", "power")
     tuned.clear_cache()
     assert tuned_table.stale() == ("power_configs/m_tuned_fmoe.csv (no v2 copy)",)
-    with pytest.raises(ValueError, match="no current v2 copy.*aiter.moev2.dispatch"):
-        tuned_table._default()
+    # The engine, which cannot hand back, reads the files the legacy code reads.
+    assert tuned_table._live(tuned_table.MAIN) == tuned_table.stale()
+    assert tuned_table._default() is tuned_table._live_tables(tuned_table.MAIN)[0]
     plain = tuned_table._shipped()[0]
     monkeypatch.delenv("AITER_SELECT")
     tuned.clear_cache()
@@ -288,3 +289,42 @@ def test_v2_lays_the_swiglu_limit_power_rows_over_their_tables_as_legacy_does(
     assert tables[tags[1]].cells[key]["block_m"] == laid[0]["block_m"]
     new = key[:2] + (str(int(text[2]) + 7919),) + key[3:]
     assert tables[tags[1]].cells.keys() == shipped[tags[1]][0].keys() | {new}
+
+
+def test_each_machine_converts_its_own_power_rows(monkeypatch):
+    """Legacy keys its rows on gfx and CU count, so the power rows of another machine
+    never reach this machine's lookups: convert leaves them out, into a copy of this
+    machine's, which another machine does not read."""
+    from moe_dispatch import arch_sim
+
+    blank_key, blank = _rows()["blank"]
+    theirs = _power_row(blank, gfx="gfx942", cu_num=304)
+    their_key = ("gfx942", "304") + blank_key[2:]
+    files = [_write(power.POWER / "m_tuned_fmoe.csv", [_power_row(blank), theirs])]
+    legacy = _legacy(files)
+    table = _v2(monkeypatch)
+    _same_as_legacy(table, legacy)
+    shipped = tuned_table._shipped()[0]
+    assert table.cells[blank_key] != shipped.cells[blank_key]
+    assert table.cells.get(their_key) == shipped.cells.get(their_key)
+    assert [p.name for p in power.CONVERTED.iterdir()] == ["gfx950_cu256"]
+    assert tuned_table.stale() == ()
+    with arch_sim.simulated_arch("gfx942"):
+        tuned.clear_cache()
+        assert tuned_table.stale() == ("power_configs/m_tuned_fmoe.csv (no v2 copy)",)
+    tuned.clear_cache()
+
+
+def test_convert_resolves_duplicate_power_rows_by_energy_whatever_aiter_select():
+    """The tuner converts after a power tune whatever AITER_SELECT is; duplicate power
+    rows resolve as legacy resolves them under AITER_SELECT=power: the source file keeps
+    the row of the lowest energy (us * watts), not the fastest."""
+    blank = _rows()["blank"][1]
+    fast = _power_row(blank, us=1.0, watts=900.0)
+    frugal = _power_row(blank, us=2.0, watts=100.0)
+    name = _write(power.POWER / "m_tuned_fmoe.csv", [fast, frugal])
+    with pytest.raises(RuntimeError, match=r"lowest package energy"):
+        power.convert(*_ARCH)
+    with open(name, newline="") as f:
+        assert [float(r["watts"]) for r in csv.DictReader(f)] == [100.0]
+    power.convert(*_ARCH)

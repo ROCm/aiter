@@ -464,5 +464,6 @@ PATH = paths.Path(
     segments=SEGMENTS,
     supported_archs=frozenset(ARCHS),
     takes=takes,
+    tuned_tables=paths.FHMOE,
 )
 paths.register(PATH)

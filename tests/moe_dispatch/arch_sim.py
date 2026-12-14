@@ -11,7 +11,9 @@ and the tuned tables (the shipped ones, or those it is given).
   module that bound them by name;
 - `aiter.dtypes.fp8` and the import-time copies of it in `fused_moe_1stage_dict` and
   the mega_moe recipe's `_DISPATCH_WIRE_SPECS`;
-- hardware probes that ask the compiled kernels about the real GPU (`PROBE_STUBS`).
+- hardware probes that ask the compiled kernels about the real GPU (`PROBE_STUBS`);
+- `FLYDSL_GPU_ARCH`, the arch FlyDSL reads itself (with the GPUs hidden, it may raise
+  without it).
 
 Probe stubs are a documented approximation: they answer from the shape alone, so a
 snapshot records dispatch logic, not the contents of each arch's kernel tables.
@@ -179,6 +181,19 @@ def _patched(obj, name, value):
 
 
 @contextlib.contextmanager
+def _env(name, value):
+    old = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if old is None:
+            del os.environ[name]
+        else:
+            os.environ[name] = old
+
+
+@contextlib.contextmanager
 def simulated_arch(name):
     import torch
 
@@ -237,6 +252,7 @@ def simulated_arch(name):
         stack.enter_context(_patched(_mega_recipe, "_DISPATCH_WIRE_SPECS", mega_wires))
         for probe, stub in PROBE_STUBS.items():
             stack.enter_context(_patched(aiter, probe, stub))
+        stack.enter_context(_env("FLYDSL_GPU_ARCH", gfx))
         clear_dispatch_caches()
         try:
             yield gfx, cu_num

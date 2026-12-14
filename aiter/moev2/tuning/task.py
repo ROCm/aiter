@@ -19,7 +19,17 @@ from .. import paths
 from ..dispatch import resolver
 from . import inputs as tuning_inputs
 from . import measure
-from .pool import Restart
+from .pool import Failed, Restart
+
+DEVICE_UNUSABLE = " (device unusable)"
+
+
+def lost(result) -> bool:
+    """Whether a run's failure says nothing about its plan: it timed out, its worker
+    died (`pool.Failed`), or it left the device unusable."""
+    return isinstance(result, Failed) or (
+        not result.ok and str(result.reason).endswith(DEVICE_UNUSABLE)
+    )
 
 
 @dataclass(frozen=True)
@@ -128,7 +138,7 @@ def run(task):
             ]
     if not all(r.ok for r in results) and not _device_usable():
         results = [
-            r if r.ok else measure.Result(f"{r.reason} (device unusable)")
+            r if r.ok else measure.Result(f"{r.reason}{DEVICE_UNUSABLE}")
             for r in results
         ]
         raise Restart(results if isinstance(task, Rivals) else results[0])

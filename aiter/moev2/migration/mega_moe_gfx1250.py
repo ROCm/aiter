@@ -231,7 +231,7 @@ def run(call):
 
 
 # AITER_MOEV2=mega_moe_gfx1250 until its multi-GPU differential passes on gfx1250.
-PATH = paths.Path(NAME, claims, run, entry="mega_gfx1250")
+PATH = paths.Path(NAME, claims, run, entry="mega_gfx1250", tuned_tables=None)
 paths.register(PATH)
 
 

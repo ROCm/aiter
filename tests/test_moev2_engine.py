@@ -885,6 +885,34 @@ def test_local_template_resolves_every_bucket(gfx950):
     assert (layout.shuffle, layout.gate_mode) == ("none", "separated")
 
 
+def test_the_engine_reads_legacys_table_while_its_variable_is_set(
+    gfx950, tmp_path, monkeypatch
+):
+    """With no legacy code to hand its calls back to, the engine reads the file the
+    legacy code reads (`tuned_table._live`) instead of failing."""
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.moev2.dispatch import tuned
+
+    def prepared():
+        AITER_CONFIGS.get_config_file.cache_clear()
+        tuned.clear_cache()
+        e = MoeEngine.create(LocalTemplate(_meta_weights(), topk=2), max_tokens=300)
+        e.prepare()
+        return e.explain(), e.template.digests()
+
+    explained, digests = prepared()
+    named = tmp_path / "tuned_fmoe.csv"
+    named.write_bytes(pathlib.Path(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE).read_bytes())
+    monkeypatch.setenv("AITER_CONFIG_FMOE", str(named))
+    try:
+        legacy_explained, legacy_digests = prepared()
+    finally:
+        monkeypatch.delenv("AITER_CONFIG_FMOE")
+        AITER_CONFIGS.get_config_file.cache_clear()
+        tuned.clear_cache()
+    assert legacy_explained == explained and legacy_digests != digests
+
+
 def test_local_template_resolves_as_the_path_dispatches(gfx950):
     template = LocalTemplate(_meta_weights(), topk=2)
     plan = template.resolve(64, graph_capture=False)

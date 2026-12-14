@@ -19,8 +19,10 @@ by legacy MoE calls): changes must keep legacy behavior
 module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 """
 
+import dataclasses
 import functools
 import os
+import re
 
 from aiter import ActivationType, dtypes
 from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
@@ -39,12 +41,16 @@ from .mxfp4 import (
     a8w4_caps,
     fused_inter,
     layout_gemm2_inter,
+    mx_inter,
     mxfp4_row_rejection,
     swiglu_bias,
     unquantized_layout_input,
     with_doweight,
 )
 from .stage import Stage1, Stage2
+
+# The activation dtype token of an Opus stage-2 name (`opus_moe2_[layout_]a<dtype>_w`).
+_ACTIVATION_TOKEN = re.compile(r"^opus_moe2_(?:layout_)?a(?P<a>[a-z0-9]+?)_w")
 
 
 def _opus_stage2_fp8_enabled():
@@ -240,12 +246,18 @@ class OpusGemm2(Stage2):
         return (Buf("sorted", None), Buf("inter", p.act_in))
 
     def reads_with(self, p, params):
-        """A layout name after a FlyDSL or Opus stage 1 reads the v2 layout (legacy
-        `skip_inter_quant`); after another stage 1 legacy quantizes the intermediate
-        as for any other name."""
+        """The intermediate in the format the name's activation token stands for
+        (`mx_inter`, as for a FlyDSL layout name). A layout name after a FlyDSL or Opus
+        stage 1 reads the v2 layout (legacy `skip_inter_quant`); after another stage 1
+        legacy quantizes the intermediate as for any other name."""
         sort, inter = self.reads(p)
+        kernel = params.get("kernel")
+        token = _ACTIVATION_TOKEN.match(kernel or "")
+        fmt = mx_inter(token["a"]) if token else None
+        if fmt is not None:
+            inter = dataclasses.replace(inter, fmt=fmt)
         if params.get("kernel1", "").startswith(("flydsl_", "opus_moe1_")):
-            return (sort, fused_inter(inter.fmt, params.get("kernel")))
+            return (sort, fused_inter(inter.fmt, kernel))
         return (sort, inter)
 
     def produces(self, p, params):

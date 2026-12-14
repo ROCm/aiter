@@ -26,7 +26,8 @@ tables with `--keys-from`; FHMoE keys with `--fhmoe-keys`), each on every regist
 path taking it; `--per-class N` keeps N keys per (entry, mode), spread over M
 (`sample`). Keys run in parallel, one device each (`--devices`). `--times FILE` keeps
 each measured key (JSON lines) and reuses it on the next run, so a long run can be
-stopped and resumed.
+stopped and resumed; a key a run of which was lost (timed out, its worker died, or
+the device left unusable: `task.lost`) is not kept, so the next run measures it again.
 """
 
 import argparse
@@ -52,7 +53,7 @@ from ..dispatch.tuned_plans import STRUCTURE_SEPARATOR
 from ..problem import FrozenMap
 from .measure import deploy_mode
 from .search import Settings, tune
-from .task import Task
+from .task import Task, lost
 
 # A region's hint names another structure only when it lowers the geomean by more.
 HINT_MARGIN = 0.01
@@ -77,6 +78,7 @@ class KeyTimes:
     tuned_us: float | None = None
     tuned_why: str | None = None
     error: str | None = None  # the measurement raised: nothing measured
+    lost: bool = False  # a run was lost (`task.lost`): not saved to --times
 
     @property
     def fastest_us(self) -> float | None:
@@ -392,6 +394,15 @@ def _rankable(problem, path) -> tuple:
 
 def measure_key(label, problem, path, evaluate, settings, filters, log=None):
     """`KeyTimes` of `problem` on `path`; `evaluate` runs tasks on one device."""
+    runs_lost = []
+
+    def watched(tasks):
+        results = evaluate(tasks)
+        for result in results:
+            runs = result if isinstance(result, (list, tuple)) else [result]
+            runs_lost.extend(r for r in runs if lost(r))
+        return results
+
     plans = _rankable(problem, path)
     names = [_names(p) for p in plans]
     tasks = [
@@ -407,17 +418,26 @@ def measure_key(label, problem, path, evaluate, settings, filters, log=None):
         for n in names
     ]
     default_us, default_why = {}, {}
-    for n, result in zip(names, evaluate(tasks)):
+    for n, result in zip(names, watched(tasks)):
         if result.ok:
             default_us[n] = result.e2e.median_us
         else:
             default_why[n] = result.reason
-    outcomes = tune(problem, path, evaluate, settings, filters, log)
+    outcomes = tune(problem, path, watched, settings, filters, log)
     win = next((o for o in outcomes if o.rank == 1), None)
     if win is None:
         why = outcomes[0].reason if outcomes else "nothing measured"
         return KeyTimes(
-            label, problem, path, plans, default_us, default_why, None, None, why
+            label,
+            problem,
+            path,
+            plans,
+            default_us,
+            default_why,
+            None,
+            None,
+            why,
+            lost=bool(runs_lost),
         )
     return KeyTimes(
         label,
@@ -428,6 +448,7 @@ def measure_key(label, problem, path, evaluate, settings, filters, log=None):
         default_why,
         tuple(win.structure),
         win.e2e.median_us,
+        lost=bool(runs_lost),
     )
 
 
@@ -664,6 +685,8 @@ def main(argv=None):
                 if args.times and STOPPING.is_set():
                     # Its last runs may have failed because the workers were killed.
                     log(f"{label} {path}: not saved: the run is stopping")
+                elif args.times and times.lost:
+                    log(f"{label} {path}: not saved: a run was lost, measured again")
                 elif args.times:
                     try:
                         with open(args.times, "a") as f:

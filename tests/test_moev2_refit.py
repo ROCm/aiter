@@ -405,6 +405,26 @@ def test_measure_key_times_each_default_plan_and_takes_the_winner(monkeypatch):
     monkeypatch.setattr(rr, "tune", lambda *a, **k: [Outcome((), reason="declined")])
     none = rr.measure_key("k", p, "a8w8_ptok", evaluate, rr.Settings(), None)
     assert (none.tuned, none.tuned_why, none.fastest_us) == (None, "declined", 10.0)
+    assert not key.lost and not none.lost
+    # A run lost to its worker or device, among the defaults or the search's.
+    from aiter.moev2.tuning.pool import Failed
+
+    def timed_out(tasks):
+        return [Failed("timed out after 600 s"), *evaluate(tasks)[1:]]
+
+    assert rr.measure_key("k", p, "a8w8_ptok", timed_out, rr.Settings(), None).lost
+
+    def searched(problem, path, evaluate, *rest):
+        evaluate(["search"])
+        return [Outcome((), reason="declined")]
+
+    def unusable(tasks):
+        if tasks == ["search"]:
+            return [Result(f"HIP fault{tuning_task.DEVICE_UNUSABLE}")]
+        return evaluate(tasks)
+
+    monkeypatch.setattr(rr, "tune", searched)
+    assert rr.measure_key("k", p, "a8w8_ptok", unusable, rr.Settings(), None).lost
 
 
 def test_the_cli_reports_every_key_on_its_own_device(tmp_path, monkeypatch, capsys):
@@ -522,3 +542,41 @@ def test_a_key_measured_while_the_run_stops_is_not_saved(tmp_path, monkeypatch):
     finally:
         rr.STOPPING.clear()
     assert not times.exists()
+
+
+def test_a_key_with_a_lost_run_is_not_saved(tmp_path, monkeypatch):
+    rows = tmp_path / "keys.csv"
+    fp8 = str(dtypes.fp8)
+    rows.write_text(
+        "token,model_dim,inter_dim,expert,topk,act_type,dtype,q_dtype_a,q_dtype_w,"
+        "q_type,use_g1u1,doweight_stage1\n"
+        f"32,7168,256,256,8,ActivationType.Silu,torch.bfloat16,{fp8},{fp8},"
+        "QuantType.per_Token,1,0\n"
+    )
+    # A multi-target build (GPU_ARCHS) names another arch than the GPU's.
+    monkeypatch.setattr("aiter.jit.utils.chip_info.get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr("aiter.jit.utils.chip_info.get_gfx", lambda: "gfx942")
+    monkeypatch.setattr("aiter.jit.utils.chip_info.get_cu_num", lambda: 256)
+
+    class FakePool:
+        def __init__(self, handler, devices, timeout):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("aiter.moev2.tuning.pool.Pool", FakePool)
+    lost = [True]
+
+    def measure(label, problem, path, evaluate, settings, filters, log):
+        key = _key(32, {CK: 20.0, ASM1: 10.0}, tuned_us=10.0, label=label)
+        return dataclasses.replace(key, problem=problem, path=path, lost=lost[0])
+
+    monkeypatch.setattr(rr, "measure_key", measure)
+    times = tmp_path / "times.jsonl"
+    argv = [str(rows), "--devices", "0", "--paths", "a8w8_ptok", "--times", str(times)]
+    assert rr.main(argv) == 0
+    assert not times.exists()
+    lost[0] = False
+    assert rr.main(argv) == 0
+    assert len(times.read_text().splitlines()) == 1

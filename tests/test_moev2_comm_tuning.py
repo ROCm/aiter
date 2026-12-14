@@ -357,6 +357,14 @@ def test_the_cli_reads_tp_keys_and_seeds_from_the_comm_fused_rows(tmp_path):
     assert cli.read_comm_keys([str(tp4)], "gfx950", 256, 8, "x") == []
     ((_, forced),) = cli.read_comm_keys([str(tp4)], "gfx950", 256, 8, "x", ["rs"])
     assert forced.add_shared  # not the TP4 entry's
+    broken = tmp_path / "broken.csv"
+    with open(broken, "w", newline="") as f:
+        writer = csv.DictWriter(f, list(row))
+        writer.writeheader()
+        tp_less = {k: v for k, v in entry.items() if k != "tp"}
+        writer.writerow({**row, "comm_fused_configs": json.dumps({"rs": tp_less})})
+    with pytest.raises(ValueError, match=r"broken.csv: .* token 64 is malformed"):
+        cli.read_seeds([str(broken)], _problem(64, "rs"), "gfx950", 256)
     assert cli.parse_axes(["window:tile_n=128,256", "direct:x=true"]) == {
         "window": {"tile_n": (128, 256)},
         "direct": {"x": (True,)},

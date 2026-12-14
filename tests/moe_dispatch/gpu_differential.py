@@ -115,6 +115,8 @@ _A8W8_PT_DEFAULT = (
     *((m, 4096, 14336, 8, 2, "Silu", False, "bf16", False, "fp8", _SWIGLU_0) for m in (4, 256)),
     # vLLM passes swiglu_limit=0.0 with Gelu too; legacy leaves it unnormalized there.
     *((m, 4096, 384, 128, 8, "Gelu", False, "bf16", False, "fp8", _SWIGLU_0) for m in (32, 512)),
+    # A clamped SiLU: CK stage 1 gets the limit at launch, as in legacy.
+    (64, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"swiglu_limit": 0.5}),
     # int8 (ASM stage 1 + CK stage 2), and the shape of the gfx942 cu80 int8 row.
     *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False, "i8") for m in (1, 64, 1024)),
     *((m, 4096, 384, 128, 8, "Gelu", False, "bf16", False, "i8") for m in (32,)),
@@ -204,6 +206,11 @@ _A8W8_PTOK_DEFAULT = (
     *((16, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"variant": v})
       for v in _GENERIC_VARIANTS),
     (300, 4096, 512, 64, 4, "Gelu", True, "bf16", False, "fp8", _SWIGLU_0),
+    # A clamped SiLU: CK stage 1 without split-K gets the limit at launch, also where
+    # the default is 1-stage ASM; at an inter_dim CK cannot clamp, both raise.
+    *((m, 4096, 384, 128, 8, "Silu", False, "bf16", False, "fp8", {"swiglu_limit": 0.5})
+      for m in (8, 512)),
+    (8, 4096, 320, 64, 4, "Silu", False, "bf16", False, "fp8", {"swiglu_limit": 0.5}),
     # Swiglu and GeluTanh: no 1-stage kernel, so CK stage 1 (ASM for int8) at every
     # token count; and the shape of the gfx942 cu80 MiniMax-M3 rows.
     *((m, 4096, 384, 128, 8, a, False, "bf16", False) for a in _SWIGLU_GELUTANH for m in (1, 64, 512)),
@@ -259,6 +266,10 @@ _A8W8_BLOCKSCALE_DEFAULT = (
     *((16, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"variant": v})
       for v in _GENERIC_VARIANTS),
     (2, 4096, 384, 128, 8, "Gelu", False, "bf16", False, "fp8", _SWIGLU_0),
+    # A clamped SiLU: CK stage 1 without split-K gets the limit at launch, also where
+    # the default is 1-stage ASM (op_tests' test_blockscale_swiglu_limit shape at m=1).
+    *((m, 7168, 256, 256, 8, "Silu", False, "bf16", False, "fp8", {"swiglu_limit": v})
+      for m, v in ((1, 1.0), (16, 0.5), (256, 0.5))),
     # FLAT 1-stage rows (unsorted topk, in-kernel routing). Not with expert_mask, which
     # the FLAT kernels ignore (todo 5.25).
     *((m, 4096, 1024, 288, 8, "Silu", False, "bf16", False) for m in (4,)),

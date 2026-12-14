@@ -386,7 +386,8 @@ Legacy's one-off variables are read only during the migration (section 3.9).
   writes them under `--swiglu_limit`;
 - **the power tables**, under AITER_SELECT=power: legacy's power tables
   (`aiter/configs/power_configs/`) converted for this machine to
-  `power_configs/moev2/` (`python -m aiter.moev2.dispatch.power`, which the MoE tuner
+  `power_configs/moev2/<gfx>_cu<cu_num>/` (`python -m aiter.moev2.dispatch.power`,
+  which each machine runs for its own rows, and the MoE tuner
   runs after a `--select power` tune), laid over the shipped tables as legacy lays them:
   a power row replaces the shipped rows of its shape, and of its `_tag` when the power
   file has that column (blank, `0` and `0.0` all mean no tag). A missing or stale copy
@@ -722,9 +723,14 @@ above is reached through them:
 - **What stays on legacy.** `AITER_ONLINE_TUNE=1` calls. v2 does not read legacy's own
   table variables (`AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE`,
   `AITER_CONFIG_FMOE_STAGE2_FP8`): a call made while one legacy would read for it is set
-  (the FHMoE one for an FHMoE call, the stage-2 FP8 one under AITER_FLYDSL_STAGE2_FP8=1)
-  goes back to legacy (warned once), and with `AITER_MOEV2_TUNED_TABLE` set as well, it
-  raises, whatever `AITER_MOEV2_TUNED_TABLE_MODE` is.
+  (for an FHMoE call only the FHMoE one; the stage-2 FP8 one under
+  AITER_FLYDSL_STAGE2_FP8=1) goes back to legacy (warned once), and with
+  `AITER_MOEV2_TUNED_TABLE` set as well, it raises, whatever
+  `AITER_MOEV2_TUNED_TABLE_MODE` is. Paths whose legacy code reads none of these tables
+  (`Path.tuned_tables=None`: the mega and gfx1250 grouped paths) never go back over them.
+  `MoeEngine` and `aiter.moev2.api`, which have no legacy code to go back to, read the
+  files legacy reads instead, for that group of tables (also while a converted copy is
+  stale), warned once.
 - **Legacy's debug variables.** Next to `AITER_MOE_FORCE` (not in this PR yet), which
   only v2 will read (the legacy code ignores it, so it has no legacy counterpart to
   match), v2 reads each of legacy's one-off variables where the matching choice is made,

@@ -106,6 +106,11 @@ def read_rows(text, name) -> list:
         )
     rows = []
     for row in reader:
+        if None in row or None in row.values():
+            raise ValueError(
+                f"{name}: the row ending on line {reader.line_num} does not have the "
+                "file's columns (a write cut short?): remove it"
+            )
         rows.append(row | {c: row.get(c) or "" for c in KEY_COLUMNS})
     return rows
 

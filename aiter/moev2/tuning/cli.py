@@ -13,9 +13,11 @@ does. A key is the call's key as dispatch looks it up, with the defaults of a pl
 from the row, else interleaved for fp8 activations), keyed in the FHMoE table
 (`--fhmoe-table`) where dispatch reads it (the DSV4 I384 contract), else in the main
 table. Rows with an empty `gfx` or `cu_num` are this GPU's. Each key is tuned on every registered path taking it. Keys already in the
-output file (with that path) are skipped, so a stopped run resumes; to retune a key,
-write another file. The output file gets each key's winner per path, nothing else; a
-key with no winner gets no row, so a resumed run tunes it again. Every structure
+output file (with that path) are skipped, so a stopped run resumes (an incomplete last
+row of the output or log file, from a run killed or failing mid-write, is dropped
+first); to retune a key, write another file. The output file gets each key's winner
+per path, nothing else; a key with no winner gets no row, so a resumed run tunes it
+again. Every structure
 measured (its time, rank and level-1 sum) and why the others did not run go to the
 log file (`--log-file`; default: the output's path with the suffix `.log.csv`),
 which nothing reads. A file there that is not such a log (other columns, unreadable)
@@ -132,7 +134,22 @@ def _new_file(output) -> bool:
     return not os.path.exists(output) or os.path.getsize(output) == 0
 
 
-def _done(output) -> set:
+def _drop_partial_row(name, log=print):
+    """Truncate `name` after its last complete line: a run killed, or whose write
+    failed, mid-row leaves an unterminated last row, which a resumed run would count as
+    done and append after."""
+    if _new_file(name):
+        return
+    data = pathlib.Path(name).read_bytes()
+    if data.endswith(b"\n"):
+        return
+    with open(name, "r+b") as f:
+        f.truncate(data.rfind(b"\n") + 1)
+    log(f"{name}: dropped its incomplete last row (a write cut short)")
+
+
+def _done(output, log=print) -> set:
+    _drop_partial_row(output, log)
     if _new_file(output):
         return set()
     with open(output, newline="") as f:
@@ -149,8 +166,9 @@ def _done(output) -> set:
 
 
 @contextlib.contextmanager
-def _open(name, columns):
+def _open(name, columns, log=print):
     """`name` opened to append rows of `columns`, with their header when new."""
+    _drop_partial_row(name, log)
     new = _new_file(name)
     pathlib.Path(name).parent.mkdir(parents=True, exist_ok=True)
     with open(name, "a", newline="") as out:
@@ -177,7 +195,7 @@ def _open_log(name, log):
         actual = f"{name}.{n}"
     if actual != name:
         log(f"{name} is not a log of these columns: logging to {actual}")
-    return _open(actual, LOG_COLUMNS)
+    return _open(actual, LOG_COLUMNS, log)
 
 
 def _append(writes):
@@ -243,20 +261,27 @@ def read_seeds(files, problem, arch, cu_num) -> list:
     seeds = {}
     for name in files:
         for row in _table_rows(name):
-            entry = _comm_configs(row).get(problem.comm)
-            if (
-                entry is None
-                or int(entry["tp"]) != problem.tp
-                or bool(entry["add_shared"]) != problem.add_shared
-                or not _same_key(row, problem.local, arch, cu_num)
-            ):
-                continue
-            seed = comm_search.Seed(
-                collective.spec_of_record(entry),
-                int(row["token"]),
-                str(entry["gpu_model"]).strip().lower(),
-                float(entry["us"]) if entry.get("us") is not None else None,
-            )
+            try:
+                entry = _comm_configs(row).get(problem.comm)
+                if (
+                    entry is None
+                    or int(entry["tp"]) != problem.tp
+                    or bool(entry["add_shared"]) != problem.add_shared
+                    or not _same_key(row, problem.local, arch, cu_num)
+                ):
+                    continue
+                seed = comm_search.Seed(
+                    collective.spec_of_record(entry),
+                    int(row["token"]),
+                    str(entry["gpu_model"]).strip().lower(),
+                    float(entry["us"]) if entry.get("us") is not None else None,
+                )
+            except (KeyError, TypeError, ValueError, AttributeError) as error:
+                raise ValueError(
+                    f"{name}: the comm_fused_configs of the row of token "
+                    f"{row.get('token')} is malformed ({type(error).__name__}: "
+                    f"{error})"
+                ) from error
             seeds.setdefault((seed.spec, seed.token, seed.gpu_model), seed)
     return list(seeds.values())
 
@@ -401,10 +426,10 @@ def main(argv=None):
         table = args.fhmoe_table or fhmoe._fhmoe_config_file()
     keys = read_keys(args.inputs + args.keys_from, arch, cu_num, table, log)
     settings = Settings(**{f: getattr(args, f) for f in vars(Settings())})
-    done = _done(args.output)
+    done = _done(args.output, log)
     log(f"{arch} cu{cu_num}: {len(keys)} keys, devices {devices}")
     pool = Pool(tuning_task.run, devices=devices, timeout=args.timeout)
-    with pool, _open(args.output, tuned_plans.COLUMNS) as out, _open_log(
+    with pool, _open(args.output, tuned_plans.COLUMNS, log) as out, _open_log(
         args.log_file, log
     ) as log_out:
 
@@ -439,7 +464,7 @@ def main(argv=None):
 def _summary(outcomes) -> str:
     win = next((o for o in outcomes if o.rank == 1), None)
     if win is None:
-        return f"no plan ({outcomes[0].reason})"
+        return f"no plan ({outcomes[0].reason})" if outcomes else "no plan"
     runner = ""
     if win.candidates and comm_search.RUNNER in win.candidates:
         runner = f" + {win.candidates[comm_search.RUNNER]['family']} runner"
@@ -470,7 +495,7 @@ def _main_comm(args, arch, cu_num, filters, devices, log):
     settings = comm_search.CommSettings(
         **{f: getattr(args, f) for f in vars(comm_search.CommSettings())}
     )
-    done = _done(args.output)
+    done = _done(args.output, log)
     log(
         f"{arch} cu{cu_num} {gpu_model}: {len(keys)} TP{args.tp} keys, "
         f"group {group_devices}"
@@ -504,7 +529,7 @@ def _main_comm(args, arch, cu_num, filters, devices, log):
                 teardown=collective.teardown,
             )
         )
-        out = stack.enter_context(_open(args.output, tuned_plans.COLUMNS))
+        out = stack.enter_context(_open(args.output, tuned_plans.COLUMNS, log))
         log_out = stack.enter_context(_open_log(args.log_file, log))
 
         def evaluate_local(tasks):

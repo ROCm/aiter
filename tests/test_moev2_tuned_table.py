@@ -16,6 +16,7 @@ import types
 
 import pytest
 
+from aiter.jit.core import AITER_CONFIGS
 from aiter.moev2 import envs, paths
 from aiter.moev2.dispatch import convert, resolver, tuned, tuned_plans, tuned_table
 from aiter.utility.tune_result import row_tag
@@ -109,6 +110,8 @@ def _gfx950(monkeypatch):
         yield
     monkeypatch.undo()
     tuned.clear_cache()
+    # Legacy's config files are cached per variable name, not value.
+    AITER_CONFIGS.get_config_file.cache_clear()
 
 
 def test_the_mode_is_required_and_known(monkeypatch):
@@ -212,6 +215,13 @@ def test_override_keeps_the_shipped_row_next_to_the_users_tuner_rows(
     _use(monkeypatch, [own], "override")
     found = tuned_table.lookup(_problem(_row(token=32768)))
     assert _kernel(found) == f"{_CK1}_own" and found.replaced == (None, None)
+
+
+def test_a_blank_kernel_name_falls_back_as_legacy_reads_it():
+    nan = float("nan")
+    assert tuned_table._falls_back({"kernelName1": nan, "kernelName2": nan})
+    ck = {"kernelName1": "moe_ck2stages_gemm1_x", "kernelName2": nan}
+    assert not tuned_table._falls_back(ck)
 
 
 def test_extend_falls_back_to_the_shipped_rows_first(tmp_path, monkeypatch):
@@ -390,7 +400,7 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
             tuned_table._shipped()
         assert tuned_table.stale() and tuned_table._shipped_fp8()
 
-    path = types.SimpleNamespace(entry="api")
+    path = types.SimpleNamespace(entry="api", tuned_tables=paths.FMOE)
     monkeypatch.setattr(tuned_table, "CONFIGS", configs)
     monkeypatch.setattr(tuned_table, "CONVERTED", configs / "moev2")
     monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
@@ -402,6 +412,7 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
         assert paths._unless_handed_back(path) is path
         (configs / "tuned_fmoe.csv").write_text(f"{_HEADER}\n{_row()}\n")
         stale_main(r"tuned_fmoe.csv \(changed\); regenerate them")
+        assert "tuned_fmoe.csv (changed)" in tuned_table._live(tuned_table.MAIN)
         # The calls go back to legacy, with one warning per stale state.
         # caplog listens on the root logger; aiter's logger does not propagate.
         monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
@@ -410,6 +421,9 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
         assert paths._unless_handed_back(path) is None
         warned = [r for r in caplog.records if "converted tuned tables" in r.message]
         assert len(warned) == 1 and "tuned_fmoe.csv (changed)" in warned[0].message
+        # A path whose legacy code reads no tuned table is never handed back.
+        untabled = types.SimpleNamespace(entry="mega_v2", tuned_tables=None)
+        assert paths._unless_handed_back(untabled) is untabled
         # With a user's table set, which legacy does not read, raises instead.
         user = _csv(tmp_path, "user.csv", [_row()])
         for mode in ("override", "extend"):
@@ -428,6 +442,7 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
         assert tuned_table.stale() == () and tuned_table._shipped()
         monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
         assert tuned_table.stale() == ("tuned_stage2_fp8_fmoe.csv (changed)",)
+        assert tuned_table.stale(fhmoe=True) == ()
         with pytest.raises(ValueError, match="tuned_stage2_fp8_fmoe.csv .changed."):
             tuned_table._shipped_fp8()
         monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8")
@@ -436,7 +451,7 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
         limit = f"{_HEADER},_tag\n{_row()},swiglu_limit=7\n"
         (configs / "tuned_swiglu_limit_fmoe.csv").write_text(limit)
         clear()
-        op = types.SimpleNamespace(entry="op")
+        op = types.SimpleNamespace(entry="op", tuned_tables=paths.FMOE)
         call = _op_call(swiglu_limit=7.0)
         assert tuned_table.stale() == () and paths._unless_handed_back(op) is op
         assert paths._unless_handed_back(op, {**call, "swiglu_limit": 0.0}) is op
@@ -602,7 +617,7 @@ def test_the_converted_swiglu_limit_tables_are_the_legacy_ones():
     assert sum(len(t.replaced) for t in tables.values()) == 16
 
 
-def test_limit_lookup_reads_the_rows_of_the_calls_limit(monkeypatch):
+def test_limit_lookup_reads_the_rows_of_the_calls_limit(monkeypatch, tmp_path):
     from moe_dispatch import arch_sim
 
     from aiter import ActivationType
@@ -630,9 +645,20 @@ def test_limit_lookup_reads_the_rows_of_the_calls_limit(monkeypatch):
             assert (
                 tuned_table.limit_tag(p) == "" and tuned_table.limit_lookup(p) is None
             )
-        monkeypatch.setenv(envs.LEGACY_SWIGLU_LIMIT_TABLE, "/limit.csv")
-        with pytest.raises(ValueError, match="AITER_CONFIG_FMOE_SWIGLU_LIMIT is set"):
-            tuned_table.limit_lookup(_limit_problem(5.0))
+        # With legacy's variable set, the calls that read the table are handed back;
+        # a caller that cannot hand back reads the file it names, as legacy does.
+        named = tmp_path / "limit.csv"
+        named.write_bytes(
+            pathlib.Path(AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE).read_bytes()
+        )
+        monkeypatch.setenv(envs.LEGACY_SWIGLU_LIMIT_TABLE, str(named))
+        AITER_CONFIGS.get_config_file.cache_clear()
+        tuned.clear_cache()
+        assert tuned_table._live(tuned_table.SWIGLU_LIMIT) == (
+            "AITER_CONFIG_FMOE_SWIGLU_LIMIT set",
+        )
+        assert tuned_table.limit_lookup(_limit_problem(5.0)) == found
+        assert tuned_table.limit_lookup(_limit_problem(7.0)).cells == seven
         assert tuned_table.limit_lookup(_limit_problem(None)) is None
 
 
@@ -642,23 +668,35 @@ def test_v2_hands_its_calls_back_while_legacys_variables_are_set(
     path = types.SimpleNamespace(
         entry="api", claims=lambda call: True, graduated_claims=None
     )
+    path.tuned_tables = paths.FMOE
+    fhmoe = types.SimpleNamespace(entry="fhmoe", tuned_tables=paths.FHMOE)
+    untabled = types.SimpleNamespace(entry="mega_tp", tuned_tables=None)
     monkeypatch.setattr(paths, "active", lambda: (path,))
     # caplog listens on the root logger; aiter's logger does not propagate.
     monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
     monkeypatch.setenv("AITER_MOEV2", "on")
     _use(monkeypatch)
     assert paths.route_to_v2({}) is path
-    monkeypatch.setenv("AITER_CONFIG_FMOE", "/t.csv")
+    shipped_digest = tuned_table.digest()
+    monkeypatch.setenv("AITER_CONFIG_FMOE", str(_csv(tmp_path, "m.csv", [_row()])))
+    AITER_CONFIGS.get_config_file.cache_clear()
     _use(monkeypatch)
     with caplog.at_level(logging.WARNING, logger="aiter"):
         assert paths.route_to_v2({}) is None
         assert paths.route_to_v2({}) is None
     warnings = [r for r in caplog.records if "AITER_CONFIG_FMOE set" in r.message]
     assert len(warnings) == 1
-    with pytest.raises(ValueError, match="AITER_CONFIG_FMOE is set, which v2 does"):
-        tuned_table.lookup(_problem(_row()))
-    with pytest.raises(ValueError, match="AITER_CONFIG_FMOE is set, which v2 does"):
-        tuned_table.digest()
+    # Legacy FHMoE reads only its own table; the mega paths read none.
+    assert paths._unless_handed_back(fhmoe, {}) is fhmoe
+    assert paths._unless_handed_back(untabled, {}) is untabled
+    # A caller that cannot hand back (`MoeEngine`, `aiter.moev2.api`) reads the file
+    # the legacy code reads, warned once.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="aiter"):
+        assert _kernel(tuned_table.lookup(_problem(_row()))) == f"{_CK1}_k"
+        assert tuned_table.digest() != shipped_digest
+        assert not tuned_table.lookup(_problem(_row(expert=48))).cells
+    assert caplog.text.count("as the legacy code does") == 1
     _use(monkeypatch, [_csv(tmp_path, "t.csv", [_row()])], "override")
     with pytest.raises(ValueError, match="are both set"):
         paths.route_to_v2({})
@@ -672,35 +710,38 @@ def test_v2_hands_its_calls_back_while_legacys_variables_are_set(
     with pytest.raises(ValueError, match="are both set"):
         tuned_table.lookup(_problem(_row()))
     monkeypatch.delenv("AITER_CONFIG_FMOE")
+    AITER_CONFIGS.get_config_file.cache_clear()
     _use(monkeypatch)
-    assert paths.route_to_v2({}) is path
+    assert paths.route_to_v2({}) is path and tuned_table.digest() == shipped_digest
     # The FHMoE and stage-2 FP8 variables: the calls the legacy code reads them for.
-    fhmoe = types.SimpleNamespace(entry="fhmoe", claims=lambda call: True)
-    fhmoe.graduated_claims = None
     named = dict(zip(_FHMOE_HEADER.split(","), _FHMOE_FP8_ROW.split(",")))
     table = _csv(tmp_path, "fhmoe.csv", [_FHMOE_FP8_ROW], _FHMOE_HEADER)
     dedicated = convert.problem_of(named, "gfx950", 256, str(table))
-    monkeypatch.setenv("AITER_CONFIG_FHMOE", "/f.csv")
+    shipped_main = tuned_table.lookup(_problem(_row())).cells
+    monkeypatch.setenv("AITER_CONFIG_FHMOE", str(table))
+    AITER_CONFIGS.get_config_file.cache_clear()
     _use(monkeypatch)
-    assert paths.route_to_v2({}) is path and tuned_table.digest()
-    assert tuned_table.lookup(_problem(_row())).cells is not None
+    assert paths.route_to_v2({}) is path and tuned_table.digest() != shipped_digest
+    assert tuned_table.lookup(_problem(_row())).cells == shipped_main
     assert paths._unless_handed_back(fhmoe, {}) is None
-    with pytest.raises(ValueError, match="AITER_CONFIG_FHMOE is set, which v2 does"):
-        tuned_table.lookup(dedicated)
+    assert _kernel(tuned_table.lookup(dedicated)) == named["kernelName1"]
     monkeypatch.delenv("AITER_CONFIG_FHMOE")
-    monkeypatch.setenv("AITER_CONFIG_FMOE_STAGE2_FP8", "/s.csv")
+    stage2 = _csv(tmp_path, "s.csv", [_row(kernel="fp8")])
+    monkeypatch.setenv("AITER_CONFIG_FMOE_STAGE2_FP8", str(stage2))
+    AITER_CONFIGS.get_config_file.cache_clear()
     _use(monkeypatch)
-    assert paths.route_to_v2({}) is path and tuned_table.digest()
+    assert paths.route_to_v2({}) is path and tuned_table.digest() == shipped_digest
     monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
     _use(monkeypatch)
     assert paths.route_to_v2({}) is None
-    with pytest.raises(ValueError, match="STAGE2_FP8 is set, which v2 does"):
-        tuned_table.stage2_fp8(_problem(_row()))
+    cells, _ = tuned_table.stage2_fp8(_problem(_row()))
+    assert cells["kernelName1"] == f"{_CK1}_fp8"
     for name in ("AITER_CONFIG_FMOE_STAGE2_FP8", "AITER_FLYDSL_STAGE2_FP8"):
         monkeypatch.delenv(name)
+    AITER_CONFIGS.get_config_file.cache_clear()
     _use(monkeypatch)
     # Legacy's swiglu_limit table variable: the calls that read that table only.
-    op = types.SimpleNamespace(entry="op")
+    op = types.SimpleNamespace(entry="op", tuned_tables=paths.FMOE)
     monkeypatch.setattr(paths, "_warned_legacy_tables", set())
     monkeypatch.setenv(envs.LEGACY_SWIGLU_LIMIT_TABLE, "/limit.csv")
     assert paths._unless_handed_back(op, _op_call()) is op
@@ -814,11 +855,14 @@ def test_the_stage2_fp8_rows_are_the_shipped_ones(tmp_path, monkeypatch):
     _use(monkeypatch, [_csv(tmp_path, "user.csv", [_row(kernel="u")])], "replace")
     assert tuned_table.stage2_fp8(_problem(_row(token=32768)))[0] == cells
     _use(monkeypatch)
-    monkeypatch.setenv("AITER_CONFIG_FMOE_STAGE2_FP8", "/f.csv")
+    # Legacy's variable set: the file it names, as legacy reads it.
+    named = _csv(tmp_path, "named.csv", [_row(token=32768, kernel="named")])
+    monkeypatch.setenv("AITER_CONFIG_FMOE_STAGE2_FP8", str(named))
     monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+    AITER_CONFIGS.get_config_file.cache_clear()
     tuned.clear_cache()
-    with pytest.raises(ValueError, match="AITER_CONFIG_FMOE_STAGE2_FP8 is set"):
-        tuned_table.stage2_fp8(_problem(_row(token=32768)))
+    cells, _ = tuned_table.stage2_fp8(_problem(_row(token=32768)))
+    assert cells["kernelName1"] == f"{_CK1}_named"
 
 
 def test_exact_cells_reads_the_exact_row_of_a_changed_key(tmp_path, monkeypatch):
