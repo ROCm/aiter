@@ -106,6 +106,11 @@ def _uncached_window() -> bool:
 # CCO windows are uncached (MORI's default since hipMemAllocationTypeUncached): stores to them
 # bypass L2, so in-kernel handoffs of window data need only a store drain on the writer and an
 # L1 drop on the reader. MORI PR 996 relies on the same (EpInterNodePublishStaging).
+# This needs at least HIP runtime 7.14 (earlier runtimes keep uncached VMM allocations cached)
+# and also depends on the host's amdgpu driver; nothing here checks it (see MORI known issues 3
+# and 6:
+# https://github.com/ROCm/mori/blob/main/.claude/skills/known-issues/SKILL.md). Where it does
+# not, these handoffs read stale data; set CCO_UNCACHED_WINDOW=0 before import. Read once.
 UNCACHED_WINDOW = _uncached_window()
 
 

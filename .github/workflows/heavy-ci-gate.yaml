@@ -37,10 +37,10 @@ jobs:
       review_decision: ${{ steps.gate.outputs.review_decision }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Checkout trusted gate script
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         continue-on-error: true
         with:
           repository: ${{ github.repository }}
