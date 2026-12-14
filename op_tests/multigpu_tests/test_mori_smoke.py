@@ -433,6 +433,13 @@ def case_cco_window(rank: int, world: int) -> None:
     assert torch.equal(got, want.expand(-1, slot)), "peer stores did not land"
     comm.barrier()
     comm.destroy()
+    if diag:
+        # The diag's torch symm_mem rendezvous can crash a rank at teardown; every check
+        # has passed by now, so skip the teardown.
+        dist.barrier()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 CASES = {

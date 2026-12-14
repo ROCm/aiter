@@ -145,6 +145,7 @@ def measured(binary: str) -> None:
 
 
 def main() -> int:
+    sys.stdout.reconfigure(line_buffering=True)  # keep order with the child's output
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "snap":
         with open(sys.argv[2], "w") as f:

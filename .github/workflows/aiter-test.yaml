@@ -1480,7 +1480,9 @@ jobs:
         timeout-minutes: 45
         continue-on-error: true
         run: |
-          set -uo pipefail
+          # Diagnostics only: keep going past any failure, and always keep the logs.
+          set +e -uo pipefail
+          trap 'cat mori_diag_runner.log mori_diag_host.log mori_diag_gpu.log mori_diag_[0-9].log >> latest_test.log 2>/dev/null' EXIT
           S=.github/scripts
           round() {  # round <n> <cases...>
             local r=$1
@@ -1490,7 +1492,9 @@ jobs:
             docker exec -w /workspace -e MORI_SMOKE_DIAG=1 aiter_test \
               timeout 10m python3 op_tests/multigpu_tests/test_mori_smoke.py --cases "$@" \
               > mori_diag_${r}.log 2>&1
-            echo "exit $?" | tee -a mori_diag_${r}.log
+            local rc=$?
+            echo "exit ${rc}" | tee -a mori_diag_${r}.log
+            [ "${rc}" = 0 ] || tail -n 80 mori_diag_${r}.log
             docker exec -w /workspace aiter_test python3 $S/mori_xgmi_check.py snap /tmp/xgmi_b.json
             echo "XGMI/PCIe counters during round ${r}:" >> mori_diag_${r}.log
             docker exec -w /workspace aiter_test python3 $S/mori_xgmi_check.py delta /tmp/xgmi_a.json /tmp/xgmi_b.json \
@@ -1521,7 +1525,7 @@ jobs:
           docker exec -w /workspace aiter_test bash $S/mori_gpu_diag.sh info > mori_diag_gpu.log 2>&1
           grep -vE "^\s*$" mori_diag_gpu.log | head -n 400
           round 5 cco_window
-          cat mori_diag_runner.log mori_diag_host.log mori_diag_gpu.log mori_diag_[0-9].log >> latest_test.log
+          exit 0
 
       - name: Mori smoke test
         timeout-minutes: 30
