@@ -898,7 +898,9 @@ parser.add_argument(
 parser.add_argument(
     "--stage2-fp8",
     action="store_true",
-    help="Call fused_moe with stage2_fp8=True (FP8 route output in stage 2).",
+    help="Call fused_moe with stage2_fp8=True (FP8 route output in stage 2). "
+    "Tuned-row cases then compile missing kernels on first use instead of "
+    "requiring the AOT cache.",
 )
 
 args = parser.parse_args()
@@ -1063,10 +1065,12 @@ def _iter_csv_cases():
             )
             continue
         kwargs["strict_accuracy"] = True
-        # Targeted configs and env-selected SiTUv2 modes have no pre-registered
-        # AOT cache entry, so let those cases compile on demand.
+        # Targeted configs, env-selected SiTUv2 modes and the stage 2s that
+        # --stage2-fp8 selects have no pre-registered AOT cache entry, so let
+        # those cases compile on demand.
         kwargs["check_aot_cache"] = (
             args.csv_filter is None
+            and not args.stage2_fp8
             and not post_reduce
             and kwargs["actType"] != aiter.ActivationType.Situv2
         )
