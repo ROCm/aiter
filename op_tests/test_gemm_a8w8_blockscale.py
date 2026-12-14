@@ -4,6 +4,7 @@
 import argparse
 import os
 import sys
+import threading
 
 # Add parent directory to path to ensure we use local aiter module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -20,6 +21,7 @@ from aiter import dtypes
 from aiter.benchmark_reporting import print_json_table
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops.gemm_op_a8w8 import (
+    gemm_a8w8_blockscale_bpreshuffle_cktile,
     gemm_a8w8_blockscale_ck,
     gemm_a8w8_blockscale_cktile,
     gemm_a8w8_blockscale_flydsl,
@@ -33,8 +35,8 @@ TEST_NUM_ITERS = 100
 
 
 @perftest(num_iters=TEST_NUM_ITERS)
-def run_torch(x, weight, x_scale, w_scale, dtype=dtypes.bf16):
-    block_shape_n, block_shape_k = block_shape
+def run_torch(x, weight, x_scale, w_scale, dtype=dtypes.bf16, scale_shape=block_shape):
+    block_shape_n, block_shape_k = scale_shape
     m, k = x.shape
     n = weight.shape[0]
     scale_n = (n + block_shape_n - 1) // block_shape_n
@@ -44,7 +46,7 @@ def run_torch(x, weight, x_scale, w_scale, dtype=dtypes.bf16):
     if w_scale.dtype == dtypes.fp8_e8m0:
         w_scale = fp4_utils.e8m0_to_f32(w_scale)
     x = x.to(x_scale.dtype).view(
-        m, k // block_shape[1], block_shape[1]
+        m, k // block_shape_k, block_shape_k
     ) * x_scale.unsqueeze(-1)
     x = x.view(m, k)
 
@@ -114,9 +116,11 @@ def test_gemm(
     scale_init="auto",
     seed=0,
     apre=False,
+    w_scale_block="128x128",
 ):
     ret = {}
-    block_shape_n, block_shape_k = block_shape
+    scale_shape = (32, 32) if w_scale_block == "32x32" else block_shape
+    block_shape_n, block_shape_k = scale_shape
     scale_m = m
     scale_n = (n + block_shape_n - 1) // block_shape_n
     scale_k = (k + block_shape_k - 1) // block_shape_k
@@ -144,7 +148,7 @@ def test_gemm(
         w_scale_raw = bench_init.fill_scale_e8m0(
             (scale_n, scale_k), scale_init, generator
         )
-    use_flydsl_fp8_scale = use_flydsl and ck_preshuffle
+    use_flydsl_fp8_scale = (use_flydsl or w_scale_block == "32x32") and ck_preshuffle
     if use_flydsl_fp8_scale:
         x_scale = x_scale_raw.view(dtypes.fp8_e8m0)
         w_scale = w_scale_raw.view(dtypes.fp8_e8m0)
@@ -152,15 +156,17 @@ def test_gemm(
         x_scale = fp4_utils.e8m0_to_f32(x_scale_raw)
         w_scale = fp4_utils.e8m0_to_f32(w_scale_raw)
 
-    a, _ = run_torch(x, weight, x_scale, w_scale, dtype)
+    a, _ = run_torch(x, weight, x_scale, w_scale, dtype, scale_shape)
 
     x_scale_t = x_scale.transpose(0, 1).contiguous().view(*x_scale.shape)
     gemm_weight = shuffle_weight(weight, layout=(16, 16)) if ck_preshuffle else weight
-    gemm_x_scale = x_scale_t if ck_preshuffle else x_scale
+    gemm_x_scale = x_scale_t if ck_preshuffle and block_shape_k == 128 else x_scale
     run_func = run_gemm_bpreshuffle if ck_preshuffle else run_gemm
     b, avg_b = run_func(x, gemm_weight, gemm_x_scale, w_scale, dtype)
 
     err_ck = checkAllclose(a, b, msg="ck", catastrophic_check=True)
+    if w_scale_block == "32x32":
+        assert err_ck <= 0.05, f"m={m} n={n} k={k}: 32x32 mismatch ratio {err_ck}"
     if ck_preshuffle and not use_flydsl_fp8_scale:
         x_scale_strided = x_scale.transpose(0, 1).contiguous().transpose(0, 1)
         b_strided = aiter.gemm_a8w8_blockscale_bpreshuffle(
@@ -170,6 +176,16 @@ def test_gemm(
             a,
             b_strided,
             msg="ck strided x_scale",
+            catastrophic_check=True,
+        )
+        # The routed op reaches CK-Tile only via tuned rows; check its default kernel.
+        b_cktile = gemm_a8w8_blockscale_bpreshuffle_cktile(
+            x, gemm_weight, x_scale_strided, w_scale, torch.empty_like(a)
+        )
+        checkAllclose(
+            a,
+            b_cktile,
+            msg="cktile strided x_scale",
             catastrophic_check=True,
         )
     ret["gfx"] = get_gfx()
@@ -283,6 +299,118 @@ def run_flydsl(
     out = torch.empty((m, n), dtype=dtype, device=x.device)
     return gemm_a8w8_blockscale_flydsl(
         x, weight, x_scale, w_scale, out, {"kernelName": kernel_name}, preshuffle_b
+    )
+
+
+def test_splitk_deterministic(
+    m, n, k, splitK, backend, kernel_name, preshuffle_b=False, repeats=20
+):
+    """A tuned split-K kernel gives the same bits on every call.
+
+    With more than two K batches the partials are reduced in K order instead of
+    added atomically into the output, whose result depends on arrival order.
+    """
+    scale_n = (n + block_shape[0] - 1) // block_shape[0]
+    scale_k = (k + block_shape[1] - 1) // block_shape[1]
+    torch.manual_seed(0)
+    x = (torch.randn((m, k), device="cuda") / 4).to(dtypes.fp8)
+    weight = (torch.randn((n, k), device="cuda") / 4).to(dtypes.fp8)
+    x_scale = torch.rand([m, scale_k], dtype=dtypes.fp32, device="cuda") + 0.5
+    w_scale = torch.rand([scale_n, scale_k], dtype=dtypes.fp32, device="cuda") + 0.5
+    if preshuffle_b:
+        weight = shuffle_weight(weight, layout=(16, 16))
+        x_scale = x_scale.transpose(0, 1).contiguous().view(*x_scale.shape)
+
+    def run(split):
+        out = torch.empty((m, n), dtype=dtypes.bf16, device="cuda")
+        if backend == "cktile":
+            return gemm_a8w8_blockscale_cktile(
+                x, weight, x_scale, w_scale, out, preshuffle_b, split, kernel_name
+            )
+        return gemm_a8w8_blockscale_ck(
+            x, weight, x_scale, w_scale, out, split, kernel_name
+        )
+
+    first = run(splitK)
+    mismatches = sum(not torch.equal(run(splitK), first) for _ in range(repeats))
+    err = checkAllclose(
+        run(0),
+        first,
+        msg=f"{backend} splitK={splitK} vs splitK=0",
+        rtol=1e-2,
+        atol=1e-2,
+        catastrophic_check=True,
+    )
+    print(
+        f"test_splitk_deterministic(m={m}, n={n}, k={k}, splitK={splitK}, "
+        f"{backend}, preshuffle_b={preshuffle_b}): "
+        f"mismatching calls={mismatches}/{repeats}, err={err:.4g}"
+    )
+    assert mismatches == 0, (
+        f"{backend} {kernel_name} splitK={splitK} (m={m}, n={n}, k={k}) differed "
+        f"from its first output on {mismatches}/{repeats} calls"
+    )
+    assert err < 0.05
+
+
+def test_splitk_concurrent_graphs(m, n, k, splitK, kernel_name, calls=8, replays=50):
+    """Graphs captured on one stream and replayed concurrently match eager.
+
+    PyTorch captures every graph on its default capture stream. The fused
+    split-K kernel counts arrivals per output tile, so two graphs that share
+    counters corrupt each other when their replays overlap.
+    """
+    scale_n = (n + block_shape[0] - 1) // block_shape[0]
+    scale_k = (k + block_shape[1] - 1) // block_shape[1]
+
+    def make_run(seed):
+        torch.manual_seed(seed)
+        x = (torch.randn((m, k), device="cuda") / 4).to(dtypes.fp8)
+        weight = (torch.randn((n, k), device="cuda") / 4).to(dtypes.fp8)
+        x_scale = torch.rand([m, scale_k], dtype=dtypes.fp32, device="cuda") + 0.5
+        w_scale = torch.rand([scale_n, scale_k], dtype=dtypes.fp32, device="cuda") + 0.5
+
+        def run():
+            out = torch.empty((m, n), dtype=dtypes.bf16, device="cuda")
+            return gemm_a8w8_blockscale_ck(
+                x, weight, x_scale, w_scale, out, splitK, kernel_name
+            )
+
+        return run
+
+    runs = [make_run(seed) for seed in (0, 1)]
+    refs = [run().clone() for run in runs]
+    graphs = []
+    for run in runs:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outs = [run() for _ in range(calls)]
+        graphs.append((graph, outs))
+    torch.cuda.synchronize()
+
+    mismatches = [0, 0]
+
+    def replay(i):
+        stream = torch.cuda.Stream()
+        graph, outs = graphs[i]
+        with torch.cuda.stream(stream):
+            for _ in range(replays):
+                graph.replay()
+                stream.synchronize()
+                mismatches[i] += sum(not torch.equal(o, refs[i]) for o in outs)
+
+    threads = [threading.Thread(target=replay, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print(
+        f"test_splitk_concurrent_graphs(m={m}, n={n}, k={k}, splitK={splitK}): "
+        f"mismatching outputs={sum(mismatches)}/{2 * calls * replays}"
+    )
+    assert sum(mismatches) == 0, (
+        f"{kernel_name} splitK={splitK} (m={m}, n={n}, k={k}): "
+        f"{sum(mismatches)} outputs of concurrently replayed graphs differ from eager"
     )
 
 
@@ -459,6 +587,15 @@ parser.add_argument(
         or --apre True False""",
 )
 parser.add_argument(
+    "--w-scale-block",
+    dest="w_scale_block",
+    choices=["128x128", "32x32"],
+    default="128x128",
+    help="""Weight scale block. 32x32 runs native E8M0 group32 scales (1x32
+    row-major x_scale) on the preshuffled weight.
+    e.g.: --w-scale-block 32x32""",
+)
+parser.add_argument(
     "--csv",
     type=str,
     default=None,
@@ -503,11 +640,22 @@ if len(data_init_list) != len(scale_init_list):
 init_pairs = list(zip(data_init_list, scale_init_list))
 
 if args.ck_preshuffle is None:
-    args.ck_preshuffle = [True] if args.flydsl else [True, False]
+    args.ck_preshuffle = (
+        [True] if args.flydsl or args.w_scale_block == "32x32" else [True, False]
+    )
 l_preshuffle = (
     args.ck_preshuffle if isinstance(args.ck_preshuffle, list) else [args.ck_preshuffle]
 )
 l_apre = args.apre if isinstance(args.apre, list) else [args.apre]
+if args.w_scale_block == "32x32" and (False in l_preshuffle or True in l_apre):
+    parser.error("--w-scale-block 32x32 needs --ck_preshuffle True and no --apre")
+if args.w_scale_block == "32x32" and get_gfx() not in (
+    "gfx950",
+    "gfx1250",
+    "gfx1250-strict",
+):
+    print(f"skip: native 32x32 E8M0 preshuffle is unsupported on {get_gfx()}")
+    sys.exit(0)
 
 df = []
 if args.csv is not None:
@@ -531,6 +679,7 @@ if args.csv is not None:
                             scale_init=scale_init,
                             seed=args.seed,
                             apre=apre,
+                            w_scale_block=args.w_scale_block,
                         )
                         df.append(ret)
 else:
@@ -551,6 +700,7 @@ else:
                                 scale_init=scale_init,
                                 seed=args.seed,
                                 apre=apre,
+                                w_scale_block=args.w_scale_block,
                             )
                             df.append(ret)
 
@@ -570,6 +720,32 @@ for splitK in [1, 2]:
 # Two K loops per split for the default CK-Tile tile, the shortest split it runs.
 for m, n, k, splitK in [(8, 256, 512, 1), (8, 256, 1024, 2), (32, 512, 2048, 3)]:
     test_splitk_correctness(m=m, n=n, k=k, splitK=splitK)
+
+if get_gfx() == "gfx950":
+    print("\nRunning split-K determinism checks ...")
+    _ck16x64 = "a8w8_blockscale_1x128x128_256x16x64x256_16x16_16x16_1x1_16x16x1_16x16x1_1x16x1x16_4_1x1_intrawave_v1"
+    _ck16x128 = "a8w8_blockscale_1x128x128_256x16x128x256_16x16_16x16_1x2_16x16x1_16x16x1_1x16x1x16_8_1x2_intrawave_v1"
+    _ck16x64k128 = "a8w8_blockscale_1x128x128_256x16x64x128_8x16_16x16_1x1_16x16x1_8x32x1_1x16x1x16_4_1x1_intrawave_v1"
+    _ck_v3 = "a8w8_blockscale_1x128x128_256x128x128x128_16x16_32x32_2x2_8x32x1_8x32x1_1x32x1x8_8_1x1_intrawave_v3"
+    _tile4w = "a8w8_blockscale_cktile_32x128x128_1x4x1_16x16x64_intrawave_0x1x0_4"
+    _tile8w = "a8w8_blockscale_cktile_192x256x128_4x2x1_16x16x128_intrawave_0x1x0_1"
+    # (M, N, K, splitK, backend, kernel): tuned gfx950 split-K rows plus a v3
+    # pipeline and an 8-wave CK-Tile kernel.
+    for m, n, k, splitK, backend, kernel_name in [
+        (1, 8192, 3072, 2, "ck", _ck16x128),
+        (6, 8192, 3072, 3, "ck", _ck16x64k128),
+        (1, 2048, 3072, 2, "ck", _ck16x64),
+        (64, 3072, 4096, 3, "ck", _ck16x64),
+        (64, 2048, 3072, 2, "ck", _ck_v3),
+        (6, 2048, 3072, 3, "cktile", _tile4w),
+        (16, 2048, 3072, 3, "cktile", _tile4w),
+        (64, 2048, 3072, 2, "cktile", _tile8w),
+        (64, 2048, 3072, 3, "cktile", _tile8w),
+    ]:
+        test_splitk_deterministic(m, n, k, splitK, backend, kernel_name)
+    # Preshuffled B: the CK-Tile K batches add into zeroed workspace slices.
+    test_splitk_deterministic(16, 2048, 3072, 2, "cktile", _tile4w, True)
+    test_splitk_concurrent_graphs(16, 34816, 5120, 2, _ck16x64)
 
 # Save results from benchmarks
 if args.output:
