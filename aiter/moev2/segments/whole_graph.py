@@ -252,6 +252,6 @@ class WholeGraph(Segment):
             w1_global_scale=c["w1_global_scale"],
             w2_global_scale=c["w2_global_scale"],
         )
-        full_call = functools.partial(metadata.full_impl, request)
+        full_call = functools.partial(hooks.run_on_v2, metadata.full_impl, request)
         hooks.record_kernel("whole_graph", full_call)
         run.values["out"] = full_call()
