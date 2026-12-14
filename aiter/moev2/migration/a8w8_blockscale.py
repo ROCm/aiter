@@ -9,7 +9,8 @@ clamping swiglu_limit (None, 0 and inf do not clamp), beta or linear_beta, HERD 
 deterministic mode or registered presort, outside AITER_ONLINE_TUNE. Today these resolve
 to 1-stage ASM `fmoe_fp8_blockscale_g1u1` (default, in its region), CK 2-stage (default
 elsewhere, with the 1x128 block_m and split-K; most tuned rows), ASM stage 1 + CK stage
-2, or a tuned 1-stage row (FLAT too); any other tuned row is declined back to the legacy
+2, a tuned 1-stage row (FLAT too) or the FlyDSL gfx942 whole graph (tuned rows, with
+legacy's fallback to the CK block-scale pair); any other tuned row is declined back to the legacy
 code, as is a 2-stage call whose second lookup after the sort raises or is declined.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
@@ -24,6 +25,7 @@ from ..segments.asm import AsmFmoe1Stage, AsmStage1Blockscale
 from ..segments.ck import CkGemm1, CkGemm2, blockscale_fp8
 from ..segments.quant import QuantA1, QuantInter
 from ..segments.sort import Sort, SortFlat
+from ..segments.whole_graph import WholeGraph
 from . import local
 
 NAME = "a8w8_blockscale"
@@ -36,6 +38,7 @@ SEGMENTS = (
     AsmStage1Blockscale(),
     QuantInter(),
     CkGemm2(),
+    WholeGraph(),
     AsmFmoe1Stage(),
 )
 

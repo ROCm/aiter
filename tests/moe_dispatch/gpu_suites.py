@@ -12,7 +12,9 @@ suites run for every path.
     python tests/moe_dispatch/gpu_suites.py --path a8w8_pt --compare  # off, then the path
 
 `--run` and `--compare` set AITER_MOEV2 themselves; a value in the caller's environment
-is ignored. They run with AITER_MOEV2_CALL_CACHE=check unless the caller sets it.
+is ignored. They run with AITER_MOEV2_CALL_CACHE=check and AITER_MOEV2_ENV_READ=call
+(the scripts change variables between calls, as legacy allows) unless the caller sets
+them.
 `--compare` runs each suite with `AITER_MOEV2=off` and with the path, writes
 the output to `--log-dir` (default: a new temporary directory), and fails where v2 fails
 and legacy passes. It also prints the checkAllclose outcomes of both runs and the checks
@@ -179,6 +181,7 @@ def _passes(suite, mode, log=None):
     env = os.environ.copy()
     env["AITER_MOEV2"] = mode
     env.setdefault("AITER_MOEV2_CALL_CACHE", "check")
+    env.setdefault("AITER_MOEV2_ENV_READ", "call")
     # A script's own directory heads its sys.path, so without this `aiter` would be
     # whatever is installed.
     env["PYTHONPATH"] = os.pathsep.join(
