@@ -1019,6 +1019,47 @@ def gfx1250_tile_traits(
             and sliding_window == 0
             else 1
         )
+        if (
+            query_splits == 1
+            and compute_dtype == "bf16"
+            and head_dim == 1024
+            and block_size == 64
+            and query_length * query_group_size > 32
+        ):
+            # A CTA of three or four D1024 query tiles reads each KV tile once
+            # but runs its tiles in turn. When its CTAs leave CUs idle, CTAs
+            # of 16 or 32 rows run the tiles side by side, each re-reading the
+            # KV through L2: 4-way while they fill at most half the CUs, 2-way
+            # while they fit. CTAs with work: the launched sequences, or the
+            # plan's tasks within the length bound (the caller's
+            # max_context_length, else the block-table width).
+            if direct_output and num_partitions == 1:
+                live_tasks = num_seqs
+            elif max_context_length is not None:
+                live_tasks = min(
+                    work_capacity,
+                    num_seqs
+                    * min(
+                        num_partitions,
+                        max(1, -(-max_context_length // KV_COMPUTE_BLOCK)),
+                    ),
+                )
+            else:
+                live_tasks = work_capacity
+            live_ctas = live_tasks * num_kv_heads
+            query_splits = next(
+                (
+                    splits
+                    for splits, bound in (
+                        (4, num_compute_units // 2),
+                        (2, num_compute_units),
+                    )
+                    if query_length % splits == 0
+                    and query_length * query_group_size // splits >= 16
+                    and live_ctas * splits <= bound
+                ),
+                1,
+            )
     grid_sequences = (
         num_seqs
         if direct_output and num_partitions == 1
