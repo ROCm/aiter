@@ -79,7 +79,7 @@ torch::Tensor
     )
 {{
     return gemm_a8w8_blockscale_slicek_impl<DDataType, EDataType,
-        {k.MRep}, {k.NRep}, {k.NWaves}, {k.Unroll}, {k.KSplit}>(
+        {k.MRep}, {k.NRep}, {k.NWaves}, {k.Unroll}>(
         XQ, WQ, x_scale, w_scale, Y, KBatch);
 }}
 """

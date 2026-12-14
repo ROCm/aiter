@@ -87,16 +87,13 @@ class KernelInstance:
 class SliceKInstance:
     """gfx950 small-M kernel (gemm_a8w8_blockscale_slicek.cuh): one
     (16 * MRep) x (16 * NRep) output tile per workgroup, K split over its
-    NWaves waves and reduced in LDS in wave order. KSplit = 2 adds a second
-    workgroup per tile; each rounds its half to BF16 and adds it atomically into
-    a zeroed output, which is order-independent (FP16 output runs KSplit = 1).
-    Both are deterministic, so these kernels take no splitK."""
+    NWaves waves and reduced in LDS in wave order. This is deterministic, so
+    these kernels take no splitK."""
 
     MRep: int
     NRep: int
     NWaves: int
     Unroll: int
-    KSplit: int
 
     supports_splitk = False
 
@@ -124,7 +121,7 @@ class SliceKInstance:
                 f"{self.MPerBLOCK}x{self.NPerBLOCK}x128",
                 f"{self.NWaves}w",
                 f"u{self.Unroll}",
-                f"ks{self.KSplit}",
+                "ks1",
             ]
         )
 
@@ -177,15 +174,14 @@ default_kernels_dict = {
 # are fixed. Only the variants the tuned CSVs use are listed, to keep the tune
 # build small.
 slicek_kernels_dict = {
-    #                  | MRep | NRep | NWaves | Unroll | KSplit |
-    19: SliceKInstance(    1,     1,      8,       2,       1  ),
-    20: SliceKInstance(    1,     1,     16,       2,       1  ),
-    21: SliceKInstance(    1,     1,     16,       4,       1  ),
-    22: SliceKInstance(    1,     1,     16,       4,       2  ),
-    23: SliceKInstance(    1,     2,      8,       2,       1  ),
-    24: SliceKInstance(    1,     2,     16,       2,       1  ),
-    25: SliceKInstance(    1,     4,     16,       2,       1  ),
-    26: SliceKInstance(    2,     2,     16,       2,       1  ),
+    #                  | MRep | NRep | NWaves | Unroll |
+    19: SliceKInstance(    1,     1,      8,       2  ),
+    20: SliceKInstance(    1,     1,     16,       2  ),
+    21: SliceKInstance(    1,     1,     16,       4  ),
+    23: SliceKInstance(    1,     2,      8,       2  ),
+    24: SliceKInstance(    1,     2,     16,       2  ),
+    25: SliceKInstance(    1,     4,     16,       2  ),
+    26: SliceKInstance(    2,     2,     16,       2  ),
 }
 # fmt: on
 assert not candidate_kernels_dict.keys() & slicek_kernels_dict.keys()

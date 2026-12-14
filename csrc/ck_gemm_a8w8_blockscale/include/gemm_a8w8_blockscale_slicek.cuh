@@ -5,10 +5,7 @@
 // Deterministic small-M a8w8 blockscale GEMM for gfx950 with intra-workgroup
 // slice-K: each workgroup owns one (16 * MRep) x (16 * NRep) output tile and
 // its NWaves waves take the 128-wide K blocks w, w + NWaves, ... Their FP32
-// partials are added in LDS in wave order, so no output atomics race. With
-// KSplit = 2 each K half is rounded to BF16 before one atomic add into a
-// zeroed output: r(r(a) + r(b)) is the same in either arrival order. FP16
-// output runs KSplit = 1, as a K half can overflow FP16 when the sum does not.
+// partials are added in LDS in wave order and the tile is stored once.
 
 #ifdef USE_ROCM
 
@@ -29,15 +26,7 @@ namespace aiter_slicek {
 using i32x8_t = int __attribute__((ext_vector_type(8)));
 using f32x4_t = float __attribute__((ext_vector_type(4)));
 
-__device__ inline void atomic_add_pair(ck::bhalf_t* p, float a, float b)
-{
-    using bf16x2_t = short __attribute__((ext_vector_type(2)));
-    bf16x2_t v{ck::bit_cast<short>(ck::type_convert<ck::bhalf_t>(a)),
-               ck::bit_cast<short>(ck::type_convert<ck::bhalf_t>(b))};
-    __builtin_amdgcn_global_atomic_fadd_v2bf16(reinterpret_cast<bf16x2_t*>(p), v);
-}
-
-template <int MRep, int NRep, int NWaves, int Unroll, int KSplit, typename EDataType>
+template <int MRep, int NRep, int NWaves, int Unroll, typename EDataType>
 __global__ __launch_bounds__(NWaves * 64) void kernel(const uint8_t* __restrict__ A,
                                                       const uint8_t* __restrict__ B,
                                                       const float* __restrict__ xs,
@@ -61,9 +50,6 @@ __global__ __launch_bounds__(NWaves * 64) void kernel(const uint8_t* __restrict_
     const int n0   = blockIdx.x * NT;
     const int m0   = blockIdx.y * MT;
     const int KB   = K >> 7;
-    const int KBs  = (KB + KSplit - 1) / KSplit;
-    const int kbb  = KSplit == 1 ? 0 : blockIdx.z * KBs;
-    const int kbe  = KSplit == 1 ? KB : min(KB, kbb + KBs);
     // 16x16x128 MFMA operand layout: lane holds row lane % 16, K bytes [32 * (lane / 16), +32).
     const int kq  = (lane >> 4) * 32;
     const int r16 = lane & 15;
@@ -100,7 +86,7 @@ __global__ __launch_bounds__(NWaves * 64) void kernel(const uint8_t* __restrict_
         for(int u = 0; u < Unroll; u++)
         {
             const int kb = kb0 + u * NWaves;
-            if(kb < kbe)
+            if(kb < KB)
             {
 #pragma unroll
                 for(int j = 0; j < NRep; j++)
@@ -117,7 +103,7 @@ __global__ __launch_bounds__(NWaves * 64) void kernel(const uint8_t* __restrict_
         for(int u = 0; u < Unroll; u++)
         {
             const int kb = kb0 + u * NWaves;
-            if(kb < kbe)
+            if(kb < KB)
             {
                 f32x4_t sx[MRep];
 #pragma unroll
@@ -141,7 +127,7 @@ __global__ __launch_bounds__(NWaves * 64) void kernel(const uint8_t* __restrict_
         }
     };
 
-    int kb0 = kbb + wave;
+    int kb0 = wave;
     load(kb0);
     // Stage x scales behind the first operand loads.
     for(int e = threadIdx.x; e < MT * KB; e += NWaves * 64)
@@ -155,7 +141,7 @@ __global__ __launch_bounds__(NWaves * 64) void kernel(const uint8_t* __restrict_
     {
         compute(kb0);
         kb0 += NWaves * Unroll;
-        if(kb0 >= kbe)
+        if(kb0 >= KB)
             break;
         load(kb0);
     }
@@ -178,50 +164,23 @@ __global__ __launch_bounds__(NWaves * 64) void kernel(const uint8_t* __restrict_
         m            = m0 + (ij / NRep) * 16 + (l >> 4) * 4 + v;
         return (int64_t)m * ldy + n0 + (ij % NRep) * 16 + (l & 15);
     };
-    if constexpr(KSplit == 1)
+    for(int e = threadIdx.x; e < E; e += NWaves * 64)
     {
-        for(int e = threadIdx.x; e < E; e += NWaves * 64)
-        {
-            float s = smem[e];
+        float s = smem[e];
 #pragma unroll
-            for(int w = 1; w < NWaves; w++)
-                s += smem[w * E + e];
-            int m;
-            const int64_t idx = out_index(e, m);
-            if(m < M)
-                Y[idx] = ck::type_convert<EDataType>(s);
-        }
-    }
-    else
-    {
-        static_assert(KSplit == 2, "more than two K partials would race in the output");
-        for(int e = threadIdx.x * 2; e < E; e += NWaves * 128)
-        {
-            float s0 = smem[e], s1 = smem[e + 1];
-#pragma unroll
-            for(int w = 1; w < NWaves; w++)
-            {
-                s0 += smem[w * E + e];
-                s1 += smem[w * E + e + 1];
-            }
-            int m;
-            const int64_t idx = out_index(e, m);
-            if(m < M)
-                atomic_add_pair(Y + idx, s0, s1);
-        }
+        for(int w = 1; w < NWaves; w++)
+            s += smem[w * E + e];
+        int m;
+        const int64_t idx = out_index(e, m);
+        if(m < M)
+            Y[idx] = ck::type_convert<EDataType>(s);
     }
 #endif
 }
 
 } // namespace aiter_slicek
 
-template <typename DDataType,
-          typename EDataType,
-          int MRep,
-          int NRep,
-          int NWaves,
-          int Unroll,
-          int KSplit>
+template <typename DDataType, typename EDataType, int MRep, int NRep, int NWaves, int Unroll>
 torch::Tensor gemm_a8w8_blockscale_slicek_impl(torch::Tensor& XQ,
                                                torch::Tensor& WQ,
                                                torch::Tensor& x_scale,
@@ -261,14 +220,8 @@ torch::Tensor gemm_a8w8_blockscale_slicek_impl(torch::Tensor& XQ,
                   "wave partials must fit in 64 KB of LDS");
     const size_t lds = sizeof(float) * std::max(16 * MRep * (K / 128), NWaves * MRep * NRep * 256);
     TORCH_CHECK(lds <= 64 * 1024, "slice-K blockscale kernel: K=", K, " is too large");
-    constexpr int KS = std::is_same_v<EDataType, ck::bhalf_t> ? KSplit : 1;
-    if constexpr(KS > 1)
-    {
-        HIP_CHECK_ERROR(hipMemset2DAsync(
-            Y.data_ptr(), Y.stride(0) * Y.element_size(), 0, N * Y.element_size(), M, stream));
-    }
-    const dim3 grid(N / (16 * NRep), (M + 16 * MRep - 1) / (16 * MRep), KS);
-    hipLaunchKernelGGL((aiter_slicek::kernel<MRep, NRep, NWaves, Unroll, KS, EDataType>),
+    const dim3 grid(N / (16 * NRep), (M + 16 * MRep - 1) / (16 * MRep));
+    hipLaunchKernelGGL((aiter_slicek::kernel<MRep, NRep, NWaves, Unroll, EDataType>),
                        grid,
                        dim3(NWaves * 64),
                        lds,
