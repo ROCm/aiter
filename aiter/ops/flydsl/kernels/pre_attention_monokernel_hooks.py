@@ -29,6 +29,7 @@ from flydsl.expr import const_expr, range_constexpr
 
 from .communication_ops_utils import (
     _to_ptr_global,
+    load_i64_acquire,
     spin_until_ge_i64,
     spin_until_reached_i32_agent,
 )
@@ -40,8 +41,9 @@ from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 # [3][src 8][dst 8] FP32, amax generation [3][src 8], arrival generation [src 8], four
 # counters per role, scale [3][dst 8] FP32, the coordinator's per-wave amax [4][8], V's
 # amax per destination from its tiles [8], per-channel exchange generation [src 8] and
-# counter, then per-workgroup amax [3][workgroups][8] from PEAKS and every source's
-# per-channel V maxima [src][world * channels] FP32 from Plan.pc_val.
+# counter, then per-workgroup amax [3][workgroups][8] from PEAKS, each an i64 of the
+# call's generation (31 bits) over the FP32's bits, and every source's per-channel V
+# maxima [src][world * channels] FP32 from Plan.pc_val.
 AMAX_VAL, AMAX_GEN, RECV_GEN, COUNTERS, SCALE, WAVE_AMAX, V_AMAX = (
     0,
     1024,
@@ -116,7 +118,7 @@ class Plan:
         )
         self.ctl = 2 * offset
         self.channels = heads * HEAD_DIM  # all V channels, every destination's
-        self.pc_val = max(32768, _align(PEAKS + 3 * workgroups * MAX_WORLD * 4))
+        self.pc_val = max(32768, _align(PEAKS + 3 * workgroups * MAX_WORLD * 8))
         self.ctl_bytes = _align(self.pc_val + world * self.channels * 4)
         self.window_bytes = self.ctl + self.ctl_bytes
         self.stage, offset = [], 0
@@ -207,27 +209,41 @@ def make_hooks(
             value = fx.max(value, fx.gpu.shuffle_xor(value, shift, 64))
         return value
 
-    def workgroup_peak(own, role, tid, d):
-        """Maximum over every workgroup's amax for destination d; thread t reads
-        workgroups t, t + THREADS, ..."""
-        if workgroups == THREADS:
-            return wave_max(
-                load_f32(
-                    own
-                    + (ctl + PEAKS)
-                    + ((role * workgroups + fx.Int64(tid)) * 8 + d) * 4
-                )
-            )
-        value = fx.Float32(0.0)
+    def peak_tag(generation):
+        # 31 bits, so that a peak's word stays non-negative under the arithmetic shift.
+        return fx.Int64(generation) & 0x7FFFFFFF
+
+    def peak_address(own, role, wg, d):
+        return own + (ctl + PEAKS) + ((role * workgroups + fx.Int64(wg)) * 8 + d) * 8
+
+    @flyc.jit
+    def await_tag(address, word, tag):
+        """``word``, loaded from ``address``, or a later load once it carries ``tag``."""
+        cur = fx.Int64(word)
+        while (cur >> fx.Int64(32)) != fx.Int64(tag):
+            cur = fx.Int64(load_i64_acquire(address))
+        return cur
+
+    def workgroup_peaks(own, role, tid, tag):
+        """Per destination, the maximum over every workgroup's amax; thread t reads
+        workgroups t, t + THREADS, ... All of a workgroup's words are loaded before any
+        is waited for, so they take one round trip."""
+        values = [fx.Float32(0.0)] * world
         for j in range(peak_loads):
             wg = tid + j * THREADS
-            live = wg < workgroups
-            wg = live.select(wg, fx.Int32(0))
-            peak = load_f32(
-                own + (ctl + PEAKS) + ((role * workgroups + fx.Int64(wg)) * 8 + d) * 4
-            )
-            value = fx.max(value, live.select(peak, fx.Float32(0.0)))
-        return wave_max(value)
+            live = None
+            if workgroups != THREADS:
+                live = wg < workgroups
+                wg = live.select(wg, fx.Int32(0))
+            addresses = [peak_address(own, role, wg, d) for d in range(world)]
+            words = [fx.Int64(load_i64_acquire(a)) for a in addresses]
+            for d in range(world):
+                word = await_tag(addresses[d], words[d], tag)
+                peak = fx.Int32(word).bitcast(fx.Float32)
+                if live is not None:
+                    peak = live.select(peak, fx.Float32(0.0))
+                values[d] = fx.max(values[d], peak)
+        return [wave_max(value) for value in values]
 
     def parity(generation):
         """Byte offset of this call's receive buffers in every rank's window."""
@@ -263,7 +279,7 @@ def make_hooks(
             _staging,
             _dc,
             _w,
-            _generation,
+            generation,
             _window,
             own,
             tid,
@@ -313,22 +329,22 @@ def make_hooks(
                         lane_peaks[d] = fx.max(lane_peaks[d], peak)
         if const_expr(kinds[role] == "tensor"):
             peaks = [wave_max(lane_peaks[d]) for d in range(world)]
-            if tid == 0:
-                for d in range_constexpr(world):
-                    fx.generic_store(
-                        gptr(
-                            own
-                            + (ctl + PEAKS)
-                            + ((role * workgroups + fx.Int64(bid)) * 8 + d) * 4,
-                            fx.Float32,
-                        ),
-                        peaks[d],
-                    )
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.barrier()
         if const_expr(kinds[role] == "tensor"):
             if tid == 0:
                 count(counters + AMAXED)
+                # Each peak and this call's tag in one atomic word, after the count and
+                # not waited for: the coordinator, on any XCD, takes a peak only once its
+                # word carries the tag, so neither the count nor a release orders them.
+                tag = peak_tag(generation) << 32
+                for d in range_constexpr(world):
+                    fx.generic_store(
+                        gptr(peak_address(own, role, bid, d), fx.Int64),
+                        tag | (fx.Int64(peaks[d].bitcast(fx.Int32)) & 0xFFFFFFFF),
+                        memory_order=fx.AtomicOrdering.Monotonic,
+                        syncscope=fx.rocdl.SyncScope.OneAs,
+                    )
 
     @flyc.jit
     def exchange_step(role, aux, args):
@@ -367,8 +383,7 @@ def make_hooks(
                     ordering=fx.AtomicOrdering.Acquire,
                     syncscope=fx.rocdl.SyncScope.Agent,
                 )
-                # A runtime `if` may not call methods of a list, hence the comprehension.
-                mine = [workgroup_peak(own, role, tid, d) for d in range(world)]
+                mine = workgroup_peaks(own, role, tid, peak_tag(generation))
                 if tid % 64 == 0:
                     for d in range_constexpr(world):
                         fx.generic_store(

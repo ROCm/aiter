@@ -29,6 +29,7 @@ from aiter.jit.utils.chip_info import get_cdna4_num_xcds, get_cu_num, get_gfx_ru
 from . import attention_a2a_intranode, pre_attention_monokernel_layout
 from .attention_a2a_intranode import PackedRoleResult
 from .attention_a2a_profiles import AttentionA2AProfile, attention_a2a_profile
+from .communication_ops_host_utils import _vote
 from .kernels import (
     attention_a2a_intranode_kernel,
     gemm_a6w6_4wave_host,
@@ -39,7 +40,7 @@ from .kernels import (
 from .kernels.gemm_a6w6_4wave_host import host_weight_order  # noqa: F401
 from .kernels.gemm_hooks import GemmHooks
 from .kernels.qk_prep import HEAD_DIM, Hadamard, PrepSpec
-from .kernels.tensor_shim import _run_compiled
+from .kernels.tensor_shim import _compile_only
 from .pre_attention_monokernel_layout import role_layouts
 
 # The host GEMMs by name; each host's own block sizes set the session's block counts.
@@ -81,8 +82,12 @@ def pre_attention_monokernel_unsupported(
         return f"gemm must be one of {GEMMS}, got {gemm!r}"
     if get_gfx_runtime() != "gfx950":
         return f"needs gfx950, got {get_gfx_runtime()}"
+    from ..communication import _mori_env
+
     try:
-        import mori.cco  # noqa: F401
+        # As the session finds it, also through AITER_MORI_PATH.
+        with _mori_env():
+            import mori.cco  # noqa: F401
     except ImportError:
         return "needs MORI with CCO"
     try:
@@ -129,6 +134,26 @@ def pre_attention_monokernel_unsupported(
         return f"K must be positive, got {K}"
     if rows <= 0 or rows % profile.pad_multiple:
         return f"rows per rank must be a positive multiple of {profile.pad_multiple}"
+    n = 3 * heads * HEAD_DIM
+    if gemm == "a6w6":
+        from aiter.ops.gemm_op_a6w6 import mxfp6_gemm_pack_size
+
+        a_bytes, b_bytes = (
+            mxfp6_gemm_pack_size(rows, K)[0],
+            mxfp6_gemm_pack_size(n, K)[0],
+        )
+    else:
+        a_bytes, b_bytes = rows * K, n * K
+    for what, nbytes in (
+        ("activations", a_bytes),
+        ("fused weight", b_bytes),
+        ("fused projection", rows * n * 2),
+    ):
+        # The host GEMMs' byte offsets are signed 32-bit, as their standalone ops check.
+        if nbytes >= 2**31:
+            return (
+                f"the {what} take {nbytes} bytes; the host GEMM addresses below 2**31"
+            )
     workgroups, xcds = get_cu_num(), get_cdna4_num_xcds()
     if workgroups % xcds:
         return f"{workgroups} CUs do not split over {xcds} XCDs"
@@ -169,7 +194,9 @@ class PreAttentionMonokernel:
     by call parity, and the control words), the cached staging buffer, the aux buffer and
     the projection scratch. Every rank of ``group`` constructs it with the same arguments
     and calls it in the same order on one stream. The group must be on one node; the
-    constructor checks that MORI reaches every peer by load/store.
+    constructor checks that MORI reaches every peer by load/store. A rank that fails to set
+    up the session, or to check or compile its first call, makes every rank raise: no rank
+    waits on a peer that gave up.
 
     Residency (the ``gemm_hooks`` contract): every workgroup of a call stays resident, one
     per CU, until the call ends, because the hooks spin on other workgroups' counters and on
@@ -261,8 +288,9 @@ class PreAttentionMonokernel:
 
         uid = [Communicator.get_unique_id() if rank == 0 else None]
         dist.broadcast_object_list(uid, src=dist.get_global_rank(group, 0), group=group)
-        # A construction that fails from here on releases this rank's communicator
-        # alone: the other ranks may be waiting in the barrier at the end.
+        self.group = group
+        self._compiled = None
+        # A construction that fails from here on releases this rank's communicator.
         try:
             # MORI builds the SDMA queues at communicator creation. Enabling SDMA
             # process-wide would also make MORI shmem (the A2A op) take queues and
@@ -280,116 +308,124 @@ class PreAttentionMonokernel:
                 reqs.gda_counter_count = 0
                 reqs.sdma_queue_count = 1
                 self.dev_comm = self.comm.create_dev_comm(reqs)
-            # Only MORI versions that report the queue count are checked here; with
-            # the others, the eligibility check refuses MORI_ENABLE_SDMA off.
-            if getattr(self.dev_comm, "sdma_num_queue", None) == 0:
-                raise ValueError(
-                    "pre-attention monokernel: the communicator has no SDMA queue, so "
-                    "the session's puts would move no bytes"
-                )
-            if self.dev_comm.lsa_size != world_size:
-                raise ValueError(
-                    f"pre-attention monokernel: the group must be on one node; MORI "
-                    f"reaches {self.dev_comm.lsa_size} of its {world_size} ranks by "
-                    f"load/store"
-                )
-            self.bytes = torch.as_tensor(
-                _DeviceBytes(self.win.local_ptr, plan.window_bytes), device=self.device
-            )
-            self.bytes.zero_()
-
-            # Each receive buffer is a tensor of its own, as the A2A op's are: consumers
-            # address a packed buffer from the start of its storage. One set per call
-            # parity.
-            def buffer(offset, nbytes):
-                return torch.as_tensor(
-                    _DeviceBytes(self.win.local_ptr + offset, nbytes),
+            # Past MORI's collective setup, every rank learns whether every rank got
+            # through before the barrier: a rank that failed must not be awaited there.
+            error = None
+            try:
+                # Only MORI versions that report the queue count are checked here; with
+                # the others, the eligibility check refuses MORI_ENABLE_SDMA off.
+                if getattr(self.dev_comm, "sdma_num_queue", None) == 0:
+                    raise ValueError(
+                        "pre-attention monokernel: the communicator has no SDMA queue, so "
+                        "the session's puts would move no bytes"
+                    )
+                if self.dev_comm.lsa_size != world_size:
+                    raise ValueError(
+                        f"pre-attention monokernel: the group must be on one node; MORI "
+                        f"reaches {self.dev_comm.lsa_size} of its {world_size} ranks by "
+                        f"load/store"
+                    )
+                self.bytes = torch.as_tensor(
+                    _DeviceBytes(self.win.local_ptr, plan.window_bytes),
                     device=self.device,
                 )
+                self.bytes.zero_()
 
-            self._payloads = [
-                [
-                    buffer(
-                        p * plan.parity_bytes + plan.recv_payload[role],
-                        layout.payload_bytes,
+                # Each receive buffer is a tensor of its own, as the A2A op's are: consumers
+                # address a packed buffer from the start of its storage. One set per call
+                # parity.
+                def buffer(offset, nbytes):
+                    return torch.as_tensor(
+                        _DeviceBytes(self.win.local_ptr + offset, nbytes),
+                        device=self.device,
                     )
-                    for role, layout in enumerate(self.layouts)
-                ]
-                for p in range(2)
-            ]
-            self._scales = [
-                [
-                    buffer(
-                        p * plan.parity_bytes + plan.recv_scale[role],
-                        layout.scale_bytes,
-                    )
-                    for role, layout in enumerate(self.layouts)
-                ]
-                for p in range(2)
-            ]
-            self.generation = 0
-            self.staging = torch.zeros(
-                plan.staging_bytes, dtype=torch.uint8, device=self.device
-            )
-            self.aux = torch.zeros(
-                plan.aux_bytes // 4, dtype=torch.float32, device=self.device
-            )
-            self.planar = torch.empty(
-                3 * rows * self.role_cols, dtype=torch.bfloat16, device=self.device
-            )
-            self.partials = torch.empty(
-                2 * rows * 3 * heads, dtype=torch.float32, device=self.device
-            )
 
-            kernels = HOSTS[gemm]
-            self.blocks_per_role = blocks_per_role = -(-rows // kernels.BLOCK_M) * (
-                self.role_cols // kernels.BLOCK_N
-            )
-            role_hook, first_block_hook, tile_hook = make_hooks(
-                rank,
-                world_size,
-                rows,
-                self.role_cols,
-                self.layouts,
-                plan,
-                blocks_per_role,
-                workgroups,
-                xcds,
-                row_factor=self.prep.row_factor,
-                head_dim=HEAD_DIM,
-            )
-            # Everything the hooks were built from that the GEMM's name does not
-            # cover; the prep's tags, the row-factor op's among them, are in the
-            # GEMM's name.
-            key = (
-                f"pam{_source_key()}{self.profile.name.replace('-', '')}m{rows}"
-                f"k{self.layouts[1].sequence}r{rank}w{world_size}c{workgroups}x{xcds}"
-                + (f"s{softmax_scale:g}" if softmax_scale is not None else "")
-            )
-            host = {
-                "xcd_swizzle": 8,
-                "num_cu": workgroups,
-                "num_xcds": xcds,
-                "prep": self.prep,
-                "roles": 3,
-                "role_cols": self.role_cols,
-                "hooks": GemmHooks(
-                    tile=tile_hook,
-                    first_block=first_block_hook,
-                    role_end=role_hook,
-                    key=key,
-                ),
-                "col_amax_offset": (
-                    plan.vpc if self.layouts[2].scale == "channel" else None
-                ),
-            }
-            if gemm == "a6w6":
-                self.launch = kernels.compile_a6w6_host_4w(
-                    K=-(-K // kernels.BLOCK_K) * kernels.BLOCK_K, **host
+                self._payloads = [
+                    [
+                        buffer(
+                            p * plan.parity_bytes + plan.recv_payload[role],
+                            layout.payload_bytes,
+                        )
+                        for role, layout in enumerate(self.layouts)
+                    ]
+                    for p in range(2)
+                ]
+                self._scales = [
+                    [
+                        buffer(
+                            p * plan.parity_bytes + plan.recv_scale[role],
+                            layout.scale_bytes,
+                        )
+                        for role, layout in enumerate(self.layouts)
+                    ]
+                    for p in range(2)
+                ]
+                self.generation = 0
+                self.staging = torch.zeros(
+                    plan.staging_bytes, dtype=torch.uint8, device=self.device
                 )
-            else:
-                self.launch = kernels.compile_int8_gemm_4w(K=K, **host)
-            torch.cuda.synchronize()
+                self.aux = torch.zeros(
+                    plan.aux_bytes // 4, dtype=torch.float32, device=self.device
+                )
+                self.planar = torch.empty(
+                    3 * rows * self.role_cols, dtype=torch.bfloat16, device=self.device
+                )
+                self.partials = torch.empty(
+                    2 * rows * 3 * heads, dtype=torch.float32, device=self.device
+                )
+
+                kernels = HOSTS[gemm]
+                self.blocks_per_role = blocks_per_role = -(-rows // kernels.BLOCK_M) * (
+                    self.role_cols // kernels.BLOCK_N
+                )
+                role_hook, first_block_hook, tile_hook = make_hooks(
+                    rank,
+                    world_size,
+                    rows,
+                    self.role_cols,
+                    self.layouts,
+                    plan,
+                    blocks_per_role,
+                    workgroups,
+                    xcds,
+                    row_factor=self.prep.row_factor,
+                    head_dim=HEAD_DIM,
+                )
+                # Everything the hooks were built from that the GEMM's name does not
+                # cover; the prep's tags, the row-factor op's among them, are in the
+                # GEMM's name.
+                key = (
+                    f"pam{_source_key()}{self.profile.name.replace('-', '')}m{rows}"
+                    f"k{self.layouts[1].sequence}r{rank}w{world_size}c{workgroups}x{xcds}"
+                    + (f"s{softmax_scale:g}" if softmax_scale is not None else "")
+                )
+                host = {
+                    "xcd_swizzle": 8,
+                    "num_cu": workgroups,
+                    "num_xcds": xcds,
+                    "prep": self.prep,
+                    "roles": 3,
+                    "role_cols": self.role_cols,
+                    "hooks": GemmHooks(
+                        tile=tile_hook,
+                        first_block=first_block_hook,
+                        role_end=role_hook,
+                        key=key,
+                    ),
+                    "col_amax_offset": (
+                        plan.vpc if self.layouts[2].scale == "channel" else None
+                    ),
+                }
+                if gemm == "a6w6":
+                    self.launch = kernels.compile_a6w6_host_4w(
+                        K=-(-K // kernels.BLOCK_K) * kernels.BLOCK_K, **host
+                    )
+                else:
+                    self.launch = kernels.compile_int8_gemm_4w(K=K, **host)
+                torch.cuda.synchronize()
+            except Exception as exc:  # noqa: BLE001
+                error = exc
+            _vote(group, error, action="set up the pre-attention monokernel")
             self.comm.barrier()
         except BaseException:
             self._release()
@@ -413,13 +449,46 @@ class PreAttentionMonokernel:
         ``prep.pack_tables`` packs them (with tables).
 
         The results alias this call's half of the receive buffers, which a peer refills two
-        calls later; consumers run on this stream before then.
+        calls later; consumers run on this stream before then. A call that raises before
+        its launch (a closed session, an operand or the current stream on another device, a
+        failed first compile) leaves the session as it was.
         """
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
                 "pre-attention monokernel: a call cannot be captured in a CUDA graph, as "
                 "its generation and receive parity advance on the host"
             )
+        if getattr(self, "comm", None) is None:
+            raise RuntimeError("pre-attention monokernel: the session is closed")
+        generation = self.generation + 1
+        operands = (x_q, x_scale, weight, columns, tables, weight_scale)
+        if self._compiled is None:
+            # A call waits on every peer: no rank launches the first call before every
+            # rank has checked it and compiled.
+            error = None
+            try:
+                args = self._launch_args(generation, *operands)
+                compiled = _compile_only(self.launch, *args)
+            except Exception as exc:  # noqa: BLE001
+                error = exc
+            _vote(
+                self.group,
+                error,
+                action="prepare the pre-attention monokernel's first call",
+            )
+            self._compiled = compiled
+        else:
+            args = self._launch_args(generation, *operands)
+        self._compiled(*args)
+        # Only a launched call moves the generation, and with it the receive parity, on.
+        self.generation = generation
+        return tuple(PackedRoleResult(self.payload(r), self.scale(r)) for r in range(3))
+
+    def _launch_args(
+        self, generation, x_q, x_scale, weight, columns, tables, weight_scale
+    ):
+        """The kernel's arguments for a call at ``generation``, after checking the
+        operands and the current stream."""
         rows, n = self.rows, 3 * self.role_cols
         prep = self.prep
         column_sets = (self.gemm != "a6w6") + prep.bias + len(prep.columns)
@@ -469,12 +538,16 @@ class PreAttentionMonokernel:
             columns = self.partials
         if not prep.tables:
             tables = columns
-        self.generation += 1
+        stream = torch.cuda.current_stream()
+        if stream.device != self.device:
+            raise ValueError(
+                f"pre-attention monokernel: the current stream is on {stream.device}, "
+                f"the session on {self.device}"
+            )
         scales = (x_scale.view(-1),) + (
             (weight_scale.view(-1),) if self.gemm == "a6w6" else ()
         )
-        _run_compiled(
-            self.launch,
+        return (
             x_q.view(-1),
             weight.view(-1),
             self.planar,
@@ -488,12 +561,11 @@ class PreAttentionMonokernel:
             self.staging.data_ptr(),
             self.dev_comm.ptr,
             self.win.handle,
-            self.generation,
+            generation,
             rows,
             n,
-            fx.Stream(torch.cuda.current_stream()),
+            fx.Stream(stream),
         )
-        return tuple(PackedRoleResult(self.payload(r), self.scale(r)) for r in range(3))
 
     def payload(self, role):
         """The role's receive payload of the last call, the A2A op's packed bytes."""

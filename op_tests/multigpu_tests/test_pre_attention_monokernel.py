@@ -4,14 +4,19 @@
 """Multi-rank correctness and timing for the pre-attention monokernel.
 
 One row per (world_size, profile, rows, heads, K, prep, gemm). Every row checks, on every
-rank and for two consecutive calls (both receive-buffer parities; with --wrap, the two calls
-that take a set of counters across their 32-bit wrap):
+rank and for four consecutive calls (both receive-buffer parities twice; with --wrap, the
+first two take a set of counters across their 32-bit wrap; the last two run on new
+activations whose amax differs, so that a scale left from the call before fails):
   - the fused projections against the host GEMM's standalone prep and maxima GEMMs, bit for
     bit;
   - Q's and K's row factors (the prep's row-factor op) against PyTorch;
   - every role's received payload and scale bytes against AttentionA2AIntraNodeOp's packed
     push of the same projections, bit for bit;
-then times one call. Before the worlds run, MORI_ENABLE_SDMA off must be refused.
+then times one call. A call on another device's stream, and one after close(), must be
+refused without moving the session on. Each world first checks that a setup failure, and a
+first-call compile failure, on one rank raise on every rank. Before the worlds run,
+MORI_ENABLE_SDMA off must be refused, a MORI that only AITER_MORI_PATH reaches accepted, and
+shapes past the host GEMM's 32-bit offsets refused.
 
 A world reruns, up to three times, when no rank reports an error and every rank that died
 by a signal was bootstrapping MORI (its shmem or a session's communicator), as in MORI's
@@ -152,6 +157,7 @@ def _build(profile_name, rows, heads, K, prep_name, gemm):
         amax_gemm = compile_int8_gemm_4w(
             K=K, xcd_swizzle=8, num_cu=cu, bias=prep.bias, amax=True
         )
+    inputs = SimpleNamespace(x_op=x_op, x_scale=x_scale)
     # Per column: the INT8 host's scales, the biases with a bias, then the prep's columns.
     fused_scales = None if gemm == "a6w6" else torch.cat(scales)
     columns = prep.pack_columns(fused_scales, torch.cat(biases), params, heads, n=3 * R)
@@ -189,27 +195,52 @@ def _build(profile_name, rows, heads, K, prep_name, gemm):
     role_columns.append(
         torch.cat(v_columns) if v_columns else torch.zeros(1, device=device)
     )
-    stream = fx.Stream(torch.cuda.current_stream())
-    for role in range(3):
-        w_op, w_scale = role_ops[role]
-        # The GEMMs read the tables only with a prep.
-        table_args = ((tables if tables is not None else role_columns[role]).view(-1),)
-        _run_compiled(
-            prep_gemm if role < 2 else amax_gemm,
-            x_op.view(-1),
-            w_op.view(-1),
-            outs[role],
-            *((x_scale, w_scale) if gemm == "a6w6" else (x_scale,)),
-            role_columns[role],
-            *table_args,
-            parts[role].view(-1),
-            rows,
-            R,
-            stream,
-        )
+
+    def reference():
+        stream = fx.Stream(torch.cuda.current_stream())
+        for role in range(3):
+            w_op, w_scale = role_ops[role]
+            # The GEMMs read the tables only with a prep.
+            table_args = (
+                (tables if tables is not None else role_columns[role]).view(-1),
+            )
+            _run_compiled(
+                prep_gemm if role < 2 else amax_gemm,
+                inputs.x_op.view(-1),
+                w_op.view(-1),
+                outs[role],
+                *((inputs.x_scale, w_scale) if gemm == "a6w6" else (inputs.x_scale,)),
+                role_columns[role],
+                *table_args,
+                parts[role].view(-1),
+                rows,
+                R,
+                stream,
+            )
+
+    def draw(seed, amplitude):
+        """New activations on this rank, scaled so that every role's amax moves, and the
+        standalone GEMMs' outputs for them."""
+        g = torch.Generator(device=device).manual_seed(seed + rank)
+        x = torch.randn(rows, K, device=device, generator=g, dtype=torch.bfloat16)
+        x = (x.float() * amplitude).to(torch.bfloat16)
+        if gemm == "a6w6":
+            inputs.x_op, inputs.x_scale = aiter.quant_mxfp6_gemm(x)
+        else:
+            inputs.x_op, inputs.x_scale = _quantize_rows(x)
+        reference()
+
+    reference()
 
     def call():
-        return mono(x_op, x_scale, fused, columns, tables, weight_scale=fused_scale)
+        return mono(
+            inputs.x_op,
+            inputs.x_scale,
+            fused,
+            columns,
+            tables,
+            weight_scale=fused_scale,
+        )
 
     # The A2A op's packed push of the standalone projections, as a framework builds it.
     per_tensor_qk = profile.codecs[0] in ("int8", "e4m3")
@@ -279,7 +310,7 @@ def _build(profile_name, rows, heads, K, prep_name, gemm):
             _exact(results[r].payload, ref[r].payload, f"{label} {'QKV'[r]} payload")
             _exact(results[r].scale, ref[r].scale, f"{label} {'QKV'[r]} scale")
 
-    return mono, call, check
+    return mono, call, check, draw
 
 
 def _agree(world_size, failure, label):
@@ -293,6 +324,69 @@ def _agree(world_size, failure, label):
         raise RuntimeError(f"{label}: failed on rank(s) {failed}")
 
 
+def _check_one_rank_failures():
+    """A failure on the last rank, in the session's setup or in its first call's compile,
+    raises on every rank, so no rank waits on a peer that gave up. After the failed first
+    compile, the retry runs as the first call: bit-exact, at generation 1."""
+    import contextlib
+    from unittest import mock
+
+    import aiter.ops.flydsl.pre_attention_monokernel as monokernel
+    from aiter.ops.flydsl.kernels import pre_attention_monokernel_hooks as hooks
+
+    rank, last = _CTX.rank, _CTX.world_size - 1
+    case = ("e4m3-e4m3", 1024, 16, 2048, "wan", "int8")
+
+    def inject(owner, name, what):
+        if rank != last:
+            return contextlib.nullcontext()
+        return mock.patch.object(owner, name, side_effect=RuntimeError(what))
+
+    def expect(error, own, action):
+        if rank == last:
+            assert error is not None and own in str(error), error
+        else:
+            peer = f"rank(s) [{last}] failed to {action}"
+            assert isinstance(error, RuntimeError) and peer in str(error), error
+
+    def setup_failure():
+        error = None
+        with inject(hooks, "make_hooks", "injected setup failure"):
+            try:
+                _build(*case)
+            except Exception as exc:  # noqa: BLE001
+                error = exc
+        _CTX.bootstrapping[rank] = 0
+        expect(error, "injected setup failure", "set up the pre-attention monokernel")
+
+    def compile_failure():
+        mono, _, check, _ = _build(*case)
+        error = None
+        with inject(monokernel, "_compile_only", "injected compile failure"):
+            try:
+                check("first call, compile failing on the last rank")
+            except Exception as exc:  # noqa: BLE001
+                error = exc
+        expect(
+            error,
+            "injected compile failure",
+            "prepare the pre-attention monokernel's first call",
+        )
+        assert mono.generation == 0, mono.generation
+        check("retry of the first call")
+        assert mono.generation == 1, mono.generation
+        mono.close()
+
+    for label, step in (("setup", setup_failure), ("compile", compile_failure)):
+        failure = None
+        try:
+            step()
+        except Exception as exc:  # noqa: BLE001
+            failure = exc
+            traceback.print_exc()
+        _agree(_CTX.world_size, failure, f"a {label} failure on the last rank")
+
+
 def _before_wrap(mono, counters):
     """Moves a new session on so that its next two calls take ``counters`` ("blocks": the
     GEMM's block counters, "workgroups": the per-workgroup counters) across 2**31."""
@@ -300,17 +394,47 @@ def _before_wrap(mono, counters):
     mono._skip_calls(-(-(2**31) // per_call) - 2)
 
 
+def _refused(mono, call, expected, label):
+    """``call`` raises ``expected`` before its launch and leaves the session as it was."""
+    generation = mono.generation
+    try:
+        call()
+    except expected:
+        pass
+    else:
+        raise AssertionError(f"{label}: the call was not refused")
+    assert mono.generation == generation, f"{label}: the refused call moved on"
+
+
+# A case's checked calls: two on the first activations (both receive parities), then one
+# each on new ones whose amax differs, so that a scale left from the call before fails.
+STEPS = (
+    ("call 1", None),
+    ("call 2", None),
+    ("call 3", (1000, 4.0)),
+    ("call 4", (2000, 0.25)),
+)
+
+
 @benchmark()
 def test_monokernel(world_size, profile, rows, heads, K, prep, gemm, wrap):
     label = f"{profile} rows={rows} heads={heads} K={K} {prep} {gemm} wrap={wrap}"
     mono = None
-    for step in ("call 1", "call 2"):
+    for step, new_inputs in STEPS:
         failure = None
         try:
             if mono is None:
-                mono, call, check = _build(profile, rows, heads, K, prep, gemm)
+                mono, call, check, draw = _build(profile, rows, heads, K, prep, gemm)
                 if wrap is not None:
                     _before_wrap(mono, wrap)
+            if step == "call 3":
+                other = (_CTX.rank + 1) % torch.cuda.device_count()
+                with torch.cuda.device(other):
+                    _refused(
+                        mono, call, ValueError, f"{label} on cuda:{other}'s stream"
+                    )
+            if new_inputs is not None:
+                draw(*new_inputs)
             check(step)
         except Exception as exc:  # noqa: BLE001
             failure = exc
@@ -318,6 +442,13 @@ def test_monokernel(world_size, profile, rows, heads, K, prep, gemm, wrap):
         _agree(world_size, failure, f"{label} {step}")
     _, us = run_perftest(call, num_iters=20, use_cuda_event=True)
     mono.close()
+    failure = None
+    try:
+        _refused(mono, call, RuntimeError, f"{label} after close")
+    except Exception as exc:  # noqa: BLE001
+        failure = exc
+        traceback.print_exc()
+    _agree(world_size, failure, f"{label} after close")
     flops = 2 * rows * 3 * heads * HEAD_DIM * K
     return {"gfx": get_gfx_runtime(), "us": us, "TFLOPS": flops / us / 1e6, "err": 0.0}
 
@@ -344,6 +475,7 @@ def _run_rank(rank, world_size, port, cases, results, bootstrapping):
         bootstrapping[rank] = 0
         rows = []
         with torch.inference_mode():
+            _check_one_rank_failures()
             for case in cases:
                 rows.append(test_monokernel(world_size, *case))
         results.put((rank, rows, None))
@@ -430,31 +562,85 @@ def _run_world(world_size, cases):
     raise RuntimeError(f"world {world_size}: ranks died in all {ATTEMPTS} attempts")
 
 
-def _check_sdma_refusal():
-    """MORI_ENABLE_SDMA off leaves the communicator without the SDMA queue the session's
-    puts need: the configuration is refused, not run with puts that move no bytes."""
+def _unsupported(**overrides):
     from aiter.ops.flydsl.pre_attention_monokernel import (
         pre_attention_monokernel_unsupported,
     )
 
-    saved = os.environ.get("MORI_ENABLE_SDMA")
+    case = {
+        "world_size": 2,
+        "rows": 1024,
+        "K": 2048,
+        "heads": 16,
+        "profile": "e4m3-e4m3",
+        "gemm": "int8",
+    }
+    return pre_attention_monokernel_unsupported(**{**case, **overrides})
+
+
+def _check_sdma_refusal():
+    """MORI_ENABLE_SDMA off leaves the communicator without the SDMA queue the session's
+    puts need: the configuration is refused, not run with puts that move no bytes. A CU
+    mask, which is refused first, is lifted for the check."""
+    from aiter.ops.flydsl.pre_attention_monokernel import _CU_MASK_ENV
+
+    names = ("MORI_ENABLE_SDMA", *_CU_MASK_ENV)
+    saved = {name: os.environ.pop(name, None) for name in names}
     try:
         for value in ("0", "off"):
             os.environ["MORI_ENABLE_SDMA"] = value
-            reason = pre_attention_monokernel_unsupported(
-                world_size=2,
-                rows=1024,
-                K=2048,
-                heads=16,
-                profile="e4m3-e4m3",
-                gemm="int8",
-            )
+            reason = _unsupported()
             assert reason is not None and "MORI_ENABLE_SDMA" in reason, (value, reason)
     finally:
-        if saved is None:
-            os.environ.pop("MORI_ENABLE_SDMA", None)
-        else:
-            os.environ["MORI_ENABLE_SDMA"] = saved
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _check_mori_path():
+    """A MORI that only AITER_MORI_PATH reaches is found, as the session finds it: the
+    check imports it under the shared ``_mori_env``."""
+    import builtins
+    import contextlib
+    from unittest import mock
+
+    from aiter.ops import communication
+
+    entered = []
+    real_import = builtins.__import__
+
+    @contextlib.contextmanager
+    def mori_env():
+        entered.append(True)
+        try:
+            yield
+        finally:
+            entered.pop()
+
+    def importer(name, *args, **kwargs):
+        if name.split(".")[0] == "mori" and not entered:
+            raise ImportError("MORI is reachable only through AITER_MORI_PATH")
+        return real_import(name, *args, **kwargs)
+
+    with (
+        mock.patch.object(communication, "_mori_env", mori_env),
+        mock.patch.object(builtins, "__import__", importer),
+    ):
+        reason = _unsupported()
+    assert reason is None, reason
+
+
+def _check_extents():
+    """Shapes whose operands the host GEMM cannot address with its signed 32-bit byte
+    offsets are refused before a session allocates them; Wan2.2's are not."""
+    for gemm in ("int8", "a6w6"):
+        shape = {"world_size": 8, "heads": 40, "K": 5120, "gemm": gemm}
+        reason = _unsupported(rows=139904, **shape)
+        assert reason is not None and "2**31" in reason, (gemm, reason)
+        reason = _unsupported(rows=9472, **shape)
+        assert reason is None, (gemm, reason)
 
 
 def main():
@@ -527,6 +713,8 @@ def main():
         aiter.logger.warning("the pre-attention monokernel needs gfx950; skipping")
         return 0
     _check_sdma_refusal()
+    _check_mori_path()
+    _check_extents()
     shapes = [tuple(int(v) for v in shape.split(",")) for shape in args.shapes]
     rows = []
     for world_size in args.world_sizes:
