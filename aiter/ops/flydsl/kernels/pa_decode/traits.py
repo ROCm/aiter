@@ -2049,6 +2049,9 @@ class Gfx1250Traits:
     def use_tdm(self):
         # Packed FP8 tiles retain the cache layout for TDM transfers. Other
         # per-token D128+ tiles also benefit from scalar address generation.
+        # So do per-tensor FP8 D512+ tiles: their cache layout is the
+        # per-token one, and per-lane 16-byte copies of such long rows spend
+        # the step on 64-bit gather addresses and hold them in VGPRs.
         # BF16 descriptors fit D64-512; row padding requires a power-of-two
         # interval <= 1024 bytes.
         return (
@@ -2056,6 +2059,7 @@ class Gfx1250Traits:
                 self.bf16
                 or self.packed_lds
                 or (self.per_token_kv and self.head_dim >= 128)
+                or (self.compute_dtype == "fp8" and self.head_dim >= 512)
             )
             and self.head_dim * self.elem_bytes <= 1024
             and self.head_dim & (self.head_dim - 1) == 0
