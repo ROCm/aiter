@@ -548,19 +548,26 @@ def _in_workers(args, environ):
             log = (tmp / f"{failed[0]}.log").read_text()
             print(f"worker {failed[0]} of {args.jobs} failed:\n{log[-6000:]}")
             return False
-        results = {}
-        for index in range(args.jobs):
-            for arch, (outcomes, problems, known) in json.loads(
-                (tmp / f"{index}.json").read_text()
-            ).items():
-                merged = results.setdefault(
-                    arch, ({name: {} for name in OUTCOMES}, [], Counter())
-                )
-                for name in OUTCOMES:
-                    merged[0][name].update(outcomes[name])
-                merged[1].extend(problems)
-                merged[2].update(known)
-        return results
+        return _merge(
+            json.loads((tmp / f"{index}.json").read_text())
+            for index in range(args.jobs)
+        )
+
+
+def _merge(parts):
+    """`{arch: (outcomes, problems, known)}` of all shards from `parts`, the
+    `{arch: [outcomes, problems, known]}` of each shard as its worker writes it."""
+    results = {}
+    for part in parts:
+        for arch, (outcomes, problems, known) in part.items():
+            merged = results.setdefault(
+                arch, ({name: {} for name in OUTCOMES}, [], Counter())
+            )
+            for name in OUTCOMES:
+                merged[0][name].update(outcomes[name])
+            merged[1].extend(problems)
+            merged[2].update(known)
+    return results
 
 
 @contextlib.contextmanager
