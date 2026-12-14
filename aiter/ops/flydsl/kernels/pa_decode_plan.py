@@ -376,7 +376,8 @@ def plan_pa_decode(
     requires four LDS bytes per sequence plus scan storage. Actual batch, task
     capacity, partition cap and window are runtime values; capacity only
     specializes the block size (64--1024), and the window whether it is enabled.
-    ``python -m aiter.aot.flydsl.pa_decode_plan`` precompiles every variant.
+    The first launch that finds no AOT entry builds every variant for this
+    device (``aiter.aot.flydsl.pa_decode_plan``, ``aot_warm_up``).
 
     ``workgroup_budget=None`` takes twice the CU count; pass
     ``pa_decode_default_workgroup_budget`` for the shape-aware default.
