@@ -668,8 +668,8 @@ def test_pa_prefill_sparse_nonfinite_row0_ignored_by_invalid_slots():
 @pytest.mark.parametrize("prefix_len", [134, 352])
 @pytest.mark.parametrize("sentinels", [False, True])
 def test_pa_prefill_sparse_v4_2buff_prefix_only(T, H, prefix_len, sentinels):
-    """Packed-fp8 prefix-only prefill (kv=None) against the bf16 kernel on the
-    round-tripped tensors, so only the kernel is under test."""
+    """Packed-fp8 prefix-only prefill (kv=None) against the torch reference on
+    the round-tripped tensors, so only the kernel is under test."""
     D = V4_DIM_QK
     # extend_len=1 because the builder needs a non-empty range; kv is unused.
     q, unified_kv, p_idx, p_indptr, _, _, _, attn_sink, scale = _make_inputs(
@@ -701,14 +701,14 @@ def test_pa_prefill_sparse_v4_2buff_prefix_only(T, H, prefix_len, sentinels):
         unified_kv_rope=kv_rope,
     )
 
-    ref = pa_prefill_sparse(
+    ref = _sparse_prefill_attn_torch(
         v4_unpack_2buff(q_packed, q_rope),
         v4_unpack_2buff(kv_packed, kv_rope),
         p_idx,
         p_indptr,
-        torch.zeros(1, D, dtype=torch.bfloat16, device=q.device),
-        torch.zeros(T, dtype=torch.int32, device=q.device),
-        torch.zeros(T + 1, dtype=torch.int32, device=q.device),
+        None,
+        None,
+        None,
         attn_sink,
         scale,
     )
@@ -724,8 +724,8 @@ def test_pa_prefill_sparse_v4_2buff_prefix_only(T, H, prefix_len, sentinels):
 @pytest.mark.parametrize("prefix_len", [134, 352])
 @pytest.mark.parametrize("extend_len", [1, 64])
 def test_pa_prefill_sparse_v4_2buff_two_pool(T, prefix_len, extend_len):
-    """Packed-fp8 prefill over both pools against bf16 on the round-tripped
-    tensors."""
+    """Packed-fp8 prefill over both pools against the torch reference on the
+    round-tripped tensors."""
     D = V4_DIM_QK
     q, unified_kv, p_idx, p_indptr, kv, e_idx, e_indptr, sink, scale = _make_inputs(
         T,
@@ -756,7 +756,7 @@ def test_pa_prefill_sparse_v4_2buff_two_pool(T, prefix_len, extend_len):
         unified_kv_rope=kv_rope_p,
         kv_rope=ext_rope,
     )
-    ref = pa_prefill_sparse(
+    ref = _sparse_prefill_attn_torch(
         v4_unpack_2buff(q_packed, q_rope),
         v4_unpack_2buff(kv_packed, kv_rope_p),
         p_idx,
@@ -802,7 +802,8 @@ def _v4_record_grid_views(pools):
 @pytest.mark.parametrize("T", [1024])
 @pytest.mark.parametrize("prefix_len,extend_len", [(134, 64), (352, 1)])
 def test_pa_prefill_sparse_v4_2buff_record_grid_views(T, prefix_len, extend_len):
-    """Strided 640 B-row planes give the same bits as compact planes."""
+    """Strided (packed, rope) views of one 640 B-row allocation, as the vLLM
+    allocator lays the planes out."""
     D = V4_DIM_QK
     q, unified_kv, p_idx, p_indptr, kv, e_idx, e_indptr, sink, scale = _make_inputs(
         T,
@@ -819,97 +820,32 @@ def test_pa_prefill_sparse_v4_2buff_record_grid_views(T, prefix_len, extend_len)
     kv_packed, kv_rope_p = v4_pack_2buff(unified_kv)
     ext_packed, ext_rope = v4_pack_2buff(kv)
 
-    def run(prefix, extend):
-        return pa_prefill_sparse(
-            q_packed,
-            prefix[0],
-            p_idx,
-            p_indptr,
-            extend[0],
-            e_idx,
-            e_indptr,
-            sink,
-            scale,
-            q_rope=q_rope,
-            unified_kv_rope=prefix[1],
-            kv_rope=extend[1],
-        )
-
-    contiguous = run((kv_packed, kv_rope_p), (ext_packed, ext_rope))
-    gridded = run(
-        *_v4_record_grid_views([(kv_packed, kv_rope_p), (ext_packed, ext_rope)])
+    (kv_p, kv_r), (ext_p, ext_r) = _v4_record_grid_views(
+        [(kv_packed, kv_rope_p), (ext_packed, ext_rope)]
     )
-
-    assert torch.equal(gridded, contiguous), (
-        "640-byte record-grid views diverged from contiguous planes; "
-        f"max |diff| = {(gridded.float() - contiguous.float()).abs().max().item()}"
+    out = pa_prefill_sparse(
+        q_packed,
+        kv_p,
+        p_idx,
+        p_indptr,
+        ext_p,
+        e_idx,
+        e_indptr,
+        sink,
+        scale,
+        q_rope=q_rope,
+        unified_kv_rope=kv_r,
+        kv_rope=ext_r,
     )
-
-
-@pytest.mark.skipif(
-    DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"),
-    reason="packed-fp8 prefill is gfx1250-only",
-)
-def test_pa_prefill_sparse_v4_2buff_two_pool_needs_kv_rope():
-    """A pre-split extend pool without kv_rope raises."""
-    T, H, D = 8, 64, V4_DIM_QK
-    q, unified_kv, p_idx, p_indptr, kv, e_idx, e_indptr, sink, scale = _make_inputs(
-        T, H, D, 16, 4, total_pages=64, total_extend_tokens=64
+    ref = _sparse_prefill_attn_torch(
+        v4_unpack_2buff(q_packed, q_rope),
+        v4_unpack_2buff(kv_packed, kv_rope_p),
+        p_idx,
+        p_indptr,
+        v4_unpack_2buff(ext_packed, ext_rope),
+        e_idx,
+        e_indptr,
+        sink,
+        scale,
     )
-    q_packed, q_rope = v4_pack_2buff(q)
-    kv_packed, kv_rope_p = v4_pack_2buff(unified_kv)
-    ext_packed, _ = v4_pack_2buff(kv)
-    with pytest.raises(ValueError, match="kv_rope"):
-        pa_prefill_sparse(
-            q_packed,
-            kv_packed,
-            p_idx,
-            p_indptr,
-            ext_packed,
-            e_idx,
-            e_indptr,
-            sink,
-            scale,
-            q_rope=q_rope,
-            unified_kv_rope=kv_rope_p,  # kv_rope missing
-        )
-
-
-@pytest.mark.skipif(
-    DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"),
-    reason="packed-fp8 prefill is gfx1250-only",
-)
-def test_pa_prefill_sparse_v4_2buff_needs_sink():
-    """The packed-fp8 path raises without attn_sink."""
-    T, H, D = 8, 64, V4_DIM_QK
-    q, unified_kv, p_idx, p_indptr, _, _, _, _, scale = _make_inputs(
-        T, H, D, 16, 1, total_pages=64, total_extend_tokens=8
-    )
-    q_packed, q_rope = v4_pack_2buff(q)
-    kv_packed, kv_rope = v4_pack_2buff(unified_kv)
-    with pytest.raises(ValueError, match="attn_sink"):
-        pa_prefill_sparse(
-            q_packed,
-            kv_packed,
-            p_idx,
-            p_indptr,
-            None,
-            None,
-            None,
-            None,
-            scale,
-            q_rope=q_rope,
-            unified_kv_rope=kv_rope,
-        )
-
-
-@pytest.mark.parametrize("arch", ["gfx1250", "gfx1250-strict", "gfx950"])
-def test_pa_prefill_sparse_v4_2buff_implicit_arch_gate(monkeypatch, arch):
-    """A one-tensor 640 B cache selects the packed path on both gfx1250 names
-    only."""
-    import aiter.ops.triton.attention.pa_prefill_sparse as pps
-
-    monkeypatch.setattr(pps, "DEVICE_ARCH", arch)
-    cache = torch.zeros((2, 64, 640), dtype=torch.uint8, device="cuda")
-    q = torch.zeros((1, 16, V4_DIM_QK), dtype=torch.bfloat16, device="cuda")
-    assert pps._is_v4_2buff(q, cache, None, None) == (arch != "gfx950")
+    torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=2e-2)

@@ -540,9 +540,6 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
         if not 0 <= hca["num_tokens"] <= t:
             raise RuntimeError(f"hca num_tokens {hca['num_tokens']} not in [0, {t}]")
         hca_n = int(hca["num_tokens"])
-        if hca_n == 0:
-            # No program writes an empty segment, so set its indptr here.
-            hca["dst_indptr"][:1].zero_()
     else:
         hca_t, hca_n = (kv_slot_mapping,) * 6, 0
     if copy_hcp:
@@ -550,8 +547,6 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
         off, n = int(hcp["token_offset"]), int(hcp["num_tokens"])
         if off < 0 or n < 0 or off + n > t:
             raise RuntimeError(f"hca prefill rows [{off}, {off + n}) not in [0, {t}]")
-        if n == 0:
-            hcp["dst_indptr"][:1].zero_()
         hcp_s = (n, off)
     else:
         hcp_t, hcp_s = (kv_slot_mapping,) * 6, (0, 0)

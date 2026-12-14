@@ -542,6 +542,9 @@ def _fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_kernel(
                     HCA_COMP_PAGE,
                     HCA_BLOCK,
                 )
+            elif (tok == 0) & (hca_num_tokens == 0):
+                # An empty segment has no token program; its indptr is [0].
+                tl.store(hca_dst_indptr_ptr, 0)
             return
     if COPY_HCA_KV_INDICES_PREFILL:  # noqa: SIM102 -- constexpr, prunes the branch
         if h == HCP_SLOT:
@@ -563,6 +566,8 @@ def _fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_kernel(
                     HCA_COMP_PAGE,
                     HCA_BLOCK,
                 )
+            elif (tok == 0) & (hcp_num_tokens == 0):
+                tl.store(hcp_dst_indptr_ptr, 0)
             return
     d = tl.arange(0, HEAD)
     half: tl.constexpr = ROPE // 2

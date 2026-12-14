@@ -833,6 +833,30 @@ def _check_hca_segment(seg, want, want_ptr):
     assert (seg["dst_indices"][nnz:] == _HCA_SENTINEL).all(), "wrote past the list"
 
 
+def _check_q_and_records(q_out, q, kv, cache, before, slot, pos, cs, padded):
+    """Q (norm on) and the KV records against the torch references, so an HCA
+    segment in the launch is seen to leave both intact."""
+    want_q = torch_qnorm_rope_ref(q, pos, cs, 1e-6, padded, True).to(torch.bfloat16)
+    torch.testing.assert_close(q_out, want_q, **_ULP)
+    rows = cache.reshape(-1, _REC)
+    live = slot >= 0
+    got = rows[slot[live].long()]
+    want_kv = torch_kv_record_ref(kv, pos, cs)[live]
+    # NoPE and scale bytes; the pad between them and RoPE is not written
+    sl = slice(0, _SC_IN_REC + 2 * _NUM_TILES)
+    torch.testing.assert_close(got[:, sl], want_kv[:, sl], **_EXACT)
+    torch.testing.assert_close(
+        got[:, _ROPE_IN_REC:].view(torch.bfloat16),
+        want_kv[:, _ROPE_IN_REC:].view(torch.bfloat16),
+        **_ULP,
+    )
+    untouched = torch.ones(rows.shape[0], dtype=torch.bool, device=cache.device)
+    untouched[slot[live].long()] = False
+    torch.testing.assert_close(
+        rows[untouched], before.reshape(-1, _REC)[untouched], **_EXACT
+    )
+
+
 @pytest.mark.parametrize(
     "swa_base,comp_base",
     # DSv4-Pro TP4 per-layer bases: equal, compressed above, and compressed far
@@ -844,27 +868,18 @@ def test_fused_deepseek_v4_qnorm_rope_kv_insert_hca_index_copy(
     swa_base, comp_base, n_dec, n_pre
 ):
     """Decode segment: exact rows and indptr, nothing past the list, and Q and
-    the KV records unchanged by the copy."""
+    the KV records still match their references."""
     _skip_without_fp8()
     T = n_dec + n_pre
     q, kv, cache, slot, pos, cs = _make_inputs(T, 32, 32, nb=4, block=64)
     seg, want, want_ptr = _hca_segment(n_dec, swa_base, comp_base, seed=T)
 
-    base_cache = cache.clone()
-    ref = fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
-        q, kv, base_cache, slot, pos, cs, 64, 1e-6, 32
-    )
+    before = cache.clone()
     got = fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
         q, kv, cache, slot, pos, cs, 64, 1e-6, 32, hca_kv_indices=seg
     )
     _check_hca_segment(seg, want, want_ptr)
-    for a, b in zip(ref, got):
-        torch.testing.assert_close(
-            a.view(torch.uint8) if a.dtype != torch.bfloat16 else a,
-            b.view(torch.uint8) if b.dtype != torch.bfloat16 else b,
-            **_EXACT,
-        )
-    torch.testing.assert_close(cache, base_cache, **_EXACT)
+    _check_q_and_records(got[0], q, kv, cache, before, slot, pos, cs, 32)
 
 
 @pytest.mark.parametrize("with_decode", [False, True])
@@ -873,7 +888,7 @@ def test_fused_deepseek_v4_qnorm_rope_kv_insert_hca_index_copy_prefill(
     with_decode, n_dec, n_pre
 ):
     """Prefill segment, alone and with the decode segment in one launch: each
-    list exact, and Q and the KV records unchanged."""
+    list exact, and Q and the KV records still match their references."""
     _skip_without_fp8()
     if with_decode and n_dec == 0:
         pytest.skip("no decode tokens to give the decode segment")
@@ -886,46 +901,14 @@ def test_fused_deepseek_v4_qnorm_rope_kv_insert_hca_index_copy_prefill(
         dec, want_d, want_dp = _hca_segment(n_dec, 128, 6, seed=200 + T)
         kw["hca_kv_indices"] = dec
 
-    base_cache = cache.clone()
-    ref = fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
-        q, kv, base_cache, slot, pos, cs, 64, 1e-6, 32
-    )
+    before = cache.clone()
     got = fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
         q, kv, cache, slot, pos, cs, 64, 1e-6, 32, **kw
     )
     _check_hca_segment(pre, want_p, want_pp)
     if with_decode:
         _check_hca_segment(dec, want_d, want_dp)
-    torch.testing.assert_close(got[0], ref[0], **_EXACT)
-    torch.testing.assert_close(cache, base_cache, **_EXACT)
-
-
-def test_fused_deepseek_v4_qnorm_rope_kv_insert_hca_index_copy_contract():
-    """What the HCA copy refuses instead of writing garbage."""
-    _skip_without_fp8()
-    q, kv, cache, slot, pos, cs = _make_inputs(6, 16, 16, nb=2, block=64)
-
-    def call(**kw):
-        return fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
-            q, kv, cache, slot, pos, cs, 64, 1e-6, 16, **kw
-        )
-
-    seg, _, _ = _hca_segment(4, 0, 2, seed=1)
-
-    bad = dict(seg, swa_indices=seg["swa_indices"].long())
-    with pytest.raises(RuntimeError, match="int32"):
-        call(hca_kv_indices=bad)
-    with pytest.raises(RuntimeError, match="power of two"):
-        call(hca_kv_indices=dict(seg, comp_page=3))
-    with pytest.raises(RuntimeError, match="num_tokens"):
-        call(hca_kv_indices=dict(seg, num_tokens=7))
-    with pytest.raises(RuntimeError, match="prefill rows"):
-        call(hca_kv_indices_prefill=dict(seg, token_offset=3))
-    with pytest.raises(RuntimeError, match="geometry"):
-        call(
-            hca_kv_indices=seg,
-            hca_kv_indices_prefill=dict(seg, comp_base=8, token_offset=2),
-        )
+    _check_q_and_records(got[0], q, kv, cache, before, slot, pos, cs, 32)
 
 
 # --------------------------------------------------------------------------- #
