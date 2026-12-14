@@ -34,6 +34,16 @@ if [[ -z "${GPU_ARCHS:-}" ]]; then
     fi
 fi
 
+# ws8-stall experiment (diagnostic branch): sample KFD queue evictions, queue
+# owners per GPU and node pressure in the background for the whole step. The
+# lines ("[gpumon] ...") go to stdout, so into the job log and latest_test.log.
+GPU_MONITOR_PID=""
+if [[ "${AITER_GPU_MONITOR:-1}" == "1" && -f .github/scripts/ws8_stall/monitor.py ]]; then
+    python3 -u .github/scripts/ws8_stall/monitor.py --heartbeat 10 &
+    GPU_MONITOR_PID=$!
+    trap 'if [[ -n "$GPU_MONITOR_PID" ]]; then kill "$GPU_MONITOR_PID" 2>/dev/null || true; fi' EXIT
+fi
+
 files=()
 failedFiles=()
 
