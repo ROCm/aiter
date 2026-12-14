@@ -131,17 +131,11 @@ def _raw_stream_patches() -> list:
     # FlyDSL launchers that pass the raw stream handle take torch's query for
     # it as tensor_shim resolved it at import, not through torch.cuda; without
     # that query they fall back to torch.cuda.current_stream().
-    import torch
-
     from aiter.ops.flydsl.kernels import tensor_shim
 
-    patches = []
-    # fp8_extend's launcher queries torch._C directly, not through tensor_shim.
-    if getattr(torch._C, "_cuda_getCurrentRawStream", None) is not None:
-        patches.append((torch._C, "_cuda_getCurrentRawStream", lambda _index: 0))
-    if tensor_shim._get_current_raw_stream is not None:
-        patches.append((tensor_shim, "_get_current_raw_stream", lambda _index: 0))
-    return patches
+    if tensor_shim._get_current_raw_stream is None:
+        return []
+    return [(tensor_shim, "_get_current_raw_stream", lambda _index: 0)]
 
 
 def _torch_guard_modules() -> list:

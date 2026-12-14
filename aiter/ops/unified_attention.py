@@ -30,11 +30,23 @@ def _device_of(q) -> tuple[str, int]:
     return _device_info(torch.cuda.current_device() if index is None else index)
 
 
-def _flydsl_may_serve(q, causal, max_seqlen_q, seqused_k) -> bool:
+def _fp8_extend_may_serve(q, k, out, window_size) -> bool:
+    """Cheap subset of the fp8_extend gate: calls that route there when the fmha
+    gate declines (D64, or a sliding window) with fp8 KV and bf16 out."""
+    return (
+        k.dtype == torch.float8_e4m3fn
+        and out.dtype == torch.bfloat16
+        and k.dim() == 4
+        and (q.shape[-1] == 64 or window_size != (-1, -1))
+    )
+
+
+def _flydsl_may_serve(q, k, out, causal, window_size, max_seqlen_q, seqused_k) -> bool:
     """Host-only pre-check for auto routing, before FlyDSL is imported.
 
     FlyDSL serves only fp8 e4m3fn on gfx950, so every other call skips it here.
-    Its gate also declines a causal batch that may hold decode rows.
+    The D128 gate declines a causal batch that may hold decode rows; the
+    fp8_extend route serves them (AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS=0 opts out).
     """
     if not q.is_cuda or q.dtype != torch.float8_e4m3fn or q.dim() != 3:
         return False
@@ -44,7 +56,12 @@ def _flydsl_may_serve(q, causal, max_seqlen_q, seqused_k) -> bool:
         return True
     # One length-1 row caps the total at (B - 1) * max_seqlen_q + 1.
     num_seqs = seqused_k.shape[0]
-    return num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1
+    if num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1:
+        return True
+    return (
+        _fp8_extend_may_serve(q, k, out, window_size)
+        and os.environ.get("AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS", "1") != "0"
+    )
 
 
 def _flydsl_fills_device(workgroups, q, k, causal, max_seqlen_q, seqused_k) -> bool:
@@ -131,13 +148,24 @@ def unified_attention(
     supports causal attention only. Returns ``out`` written in place; with
     ``skip_reduce`` the fallback may instead return unreduced segment buffers.
 
-    FlyDSL contract: q/k/v are float8_e4m3fn, out is bf16/f16, and the three
-    descales are float32 per-tensor values: one element, a 0-dim scalar, or one
-    scalar broadcast with ``expand``. Q/out are contiguous with equal row stride;
-    the block table is int32 with stride-1 last dim; K/V use the shuffled layout
-    or a linear one whose last dim is contiguous, with K and V sharing
-    16-byte-aligned page/token/head strides (e.g. K|V packed in one page). Pages
-    hold 64 tokens, or 16 or 32 on a linear cache with GQA group 4, 8 or 16.
+    FlyDSL contract: q/k/v are float8_e4m3fn and the three descales are float32
+    per-tensor values: one element, a 0-dim scalar, or one scalar broadcast with
+    ``expand``. Q/out are contiguous with equal row stride; the block table is
+    int32 with stride-1 last dim; K/V use the shuffled layout or a linear one
+    whose last dim is contiguous, with K and V sharing 16-byte-aligned
+    page/token/head strides (e.g. K|V packed in one page). Two kernels serve it:
+
+    - head_dim 128, full attention: out is bf16/f16. Pages hold 64 tokens, or 16
+      or 32 on a linear cache with GQA group 4, 8 or 16.
+    - fp8_extend (gfx950, causal, linear cache): head_dim 64, or head_dim 128 with
+      a sliding window (-1, -1) or (w - 1, 0) with w <= 2048. out is bf16. GQA
+      group 1, 2, 4, 8, 16 or 32. Pages hold 16 tokens or a multiple of 32.
+      Mixed batches with length-1 rows are served and split over KV;
+      AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS=0 declines them (they then go to
+      Triton/Gluon under ``backend=None``). AITER_FLYDSL_FP8_EXTEND_EXP_FREE=1
+      selects an exp-free softmax variant. Pure decode (max_seqlen_q == 1) is not
+      served by this kernel.
+
     Table entries past a sequence's pages may hold anything (e.g. -1 padding).
     AOT covers bf16 and f16 outputs for Hkv=4 with GQA group 4, 8 and 16 on the
     shuffled layout and on the dense and vLLM K|V-packed linear layouts (causal
@@ -222,7 +250,9 @@ def unified_attention(
         or (
             backend is None
             and not auto_decode_to_triton
-            and _flydsl_may_serve(q, causal, max_seqlen_q, seqused_k)
+            and _flydsl_may_serve(
+                q, k, out, causal, window_size, max_seqlen_q, seqused_k
+            )
         )
     ) and not flydsl_unsupported:
         # FlyDSL is absent in AITER_TRITON_ONLY and Windows installs, where this

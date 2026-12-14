@@ -21,7 +21,7 @@ import torch
 from flydsl.utils.env import runtime as _flydsl_runtime
 
 from aiter import logger
-from aiter.ops.unified_attention import _pa_decode_env
+from aiter.ops.unified_attention import _device_of, _pa_decode_env
 
 from .kernels.flash_attn_func_fp8_gfx950 import (
     _FP8_MAX_FLAT_ELEMS,
@@ -841,12 +841,11 @@ def _fp8_extend_supported(
     shuffled_kv_cache,
     skip_reduce,
     softmax_scale,
+    max_seqlen_k=0,
 ):
     """(ok, reason) for the Muse fp8_extend kernel (head_dim 64/128, sliding window)."""
-    if not is_flydsl_available(q.device.index):
-        return False, "flydsl unavailable"
-    # Same runtime-arch query as before, memoised per device index.
-    if _gpu_arch_cached(q.device.index or 0) != "gfx950":
+    # The router's memoised runtime arch query; None index is the current device.
+    if _device_of(q)[0] != "gfx950":
         return False, "not gfx950"
     if not causal:
         return False, "non-causal"
@@ -875,8 +874,21 @@ def _fp8_extend_supported(
         return False, "kv heads"
     if _fp8_extend_window(window_size) is None:
         return False, "window"
-    if block_size % 16 or k.shape[1] != block_size:
+    # The kernel loads one page id per pair of 16-row blocks, so a page of an odd
+    # number (> 1) of blocks would read the wrong page or head.
+    if k.shape[1] != block_size or not (
+        block_size == 16 or (block_size > 0 and block_size % 32 == 0)
+    ):
         return False, "page size"
+    if any(
+        t.device != q.device for t in (out, k, v, cu_seqlens_q, seqused_k, block_table)
+    ):
+        return False, "device"
+    # The kernel reads the table with an unchecked bound, so a short table must decline.
+    if block_table.dim() != 2 or block_table.shape[1] < -(
+        -int(max_seqlen_k) // block_size
+    ):
+        return False, "block table width"
     if k.stride() != v.stride() or k.stride(-1) != 1 or block_table.stride(1) != 1:
         return False, "kv strides"
     if (
@@ -932,12 +944,12 @@ def flydsl_fp8_extend(
 ):
     """Run the vendored fp8_extend kernel; returns ``out`` (written in place).
 
-    Calls the launcher directly rather than ``fp8_extend_host.extend``: the gate
+    Calls the launcher directly rather than through a checking wrapper: the gate
     already checked everything extend asserts (dtypes, strides, int32 metadata,
     one-element f32 descales), and its casts are no-ops here, so they only cost
     host time on a launch-bound path."""
     from .kernels.fmha_gfx950_d64 import fp8_extend_gfx950
-    from .kernels.fmha_gfx950_d64.fp8_extend_host import P_MAX_LOG2
+    from .kernels.fmha_gfx950_d64.fp8_extend_gfx950 import P_MAX_LOG2
 
     fp8_extend_gfx950.fp8_extend_attention(
         q,
@@ -955,14 +967,8 @@ def flydsl_fp8_extend(
         bias=P_MAX_LOG2,
         # Opt-in exp-free softmax, for measurement; default keeps the exp path.
         exp_free=os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "0") == "1",
-        q_is_fp8=True,
-        # Split-KV of length-1 rows; AITER_FLYDSL_FP8_EXTEND_SPLIT_KV=0 turns it off
-        # for A/B.
-        max_seqlen_k=(
-            int(max_seqlen_k)
-            if os.environ.get("AITER_FLYDSL_FP8_EXTEND_SPLIT_KV", "1") == "1"
-            else 0
-        ),
+        # Enables split-KV of length-1 rows.
+        max_seqlen_k=int(max_seqlen_k),
     )
     return out
 
@@ -1055,7 +1061,7 @@ def flydsl_unified_attention(
         kv_strides,
     ):
         # Only D64 or windowed calls try fp8_extend; a D128 full-window decline
-        # stays a decline so it falls back exactly as before. Run-only serves AOT
+        # stays a decline (Triton/Gluon serves it). Run-only serves AOT
         # artifacts only and fp8_extend has none: decline.
         if (
             _flydsl_runtime.run_only
@@ -1089,6 +1095,7 @@ def flydsl_unified_attention(
             shuffled_kv_cache,
             skip_reduce,
             softmax_scale,
+            max_seqlen_k,
         )
         if not ok:
             return None

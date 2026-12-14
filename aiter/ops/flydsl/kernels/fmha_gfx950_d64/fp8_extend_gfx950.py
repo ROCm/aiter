@@ -19,7 +19,7 @@ tile, with Q^T held in registers. P is FP8 e4m3, encoded against the running row
 maximum m with P(m) = 2^bias, and feeds the PV MFMA directly; the row sums come from
 the same P bytes, so keys whose P rounds to zero drop out of numerator and denominator.
 
-The BF16 query is cast to FP8 in-kernel, and P is either e4m3(exp2(s c + bias - m))
+The query is FP8 e4m3 with a per-tensor descale, and P is either e4m3(exp2(s c + bias - m))
 (exp2 + RNE e4m3), or, with `exp_free`, the e4m3 code 8 z + 56 for z = log2(P),
 computed by the QK MFMA (no exponential or FP8 conversion per element). With
 `exp_free`, codes below 8 are e4m3 subnormals and codes below 0.5 round to zero.
@@ -32,10 +32,10 @@ XOR-swizzled by row for conflict-free K and transposed V reads.
 
 import functools
 import math
-import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl._mlir.dialects import rocdl as _rocdl
@@ -43,7 +43,13 @@ from flydsl.expr import arith, range_constexpr
 from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.kernels import buffer_ops
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, _to_raw, buf_base_i64
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    _run_compiled,
+    _to_raw,
+    buf_base_i64,
+    current_raw_stream,
+)
+from aiter.utility.graph_alloc import persistent_alloc, relaxed_capture_mode
 
 PLANE = 64  # head dims per K / V plane (one 32x32x64 QK MFMA)
 NW = 4  # waves per workgroup
@@ -54,6 +60,8 @@ LOG2_448 = math.log2(448.0)  # P = 448 at the running maximum: the largest e4m3
 CODE_PER_OCTAVE = 8.0
 CODE_ONE = 56.0  # e4m3 code of 1.0
 MAX_CODE_BIAS = (126.0 - CODE_ONE) / CODE_PER_OCTAVE  # code 126 = 448
+# log2 of P at the running maximum (P is 256 there, as in FA3's FP8 path).
+P_MAX_LOG2 = 8.0
 NO_REF = -1.0e30  # reference of a column that has only seen masked keys
 
 
@@ -159,18 +167,19 @@ def _launcher(
     exp_free,
     gqa,
     hd,
-    q_is_fp8=False,
     nbuf=3,
+    device=0,
 ):
     # hk: KV heads; kv_s0 / kv_s1 / kv_sh: page, row and head strides of the cache
     # (bytes); logb: binary-search depth over the requests; ppb: 16-row blocks per page;
     # window: sliding window (0 = none), query p sees keys p - window + 1 .. p;
-    # exp_free: Mitchell codes (BF16 query) instead of exp2 + RNE e4m3 (FP8 query);
+    # exp_free: Mitchell codes instead of exp2 + RNE e4m3 for P;
     # gqa: query heads per KV head (a power of two <= 32, so a wave's 32 columns hold
     # 32 // gqa tokens x gqa heads); hd: head size (64 or 128);
-    # q_is_fp8: q is FP8 e4m3 whose per-tensor descale is the q_scale argument (true
-    # q = fp8 * q_scale); its bytes feed the QK MFMA unchanged.
     # nbuf: LDS stages; tile j + nbuf - 1 is DMA'd while tile j is computed.
+    # device: not read by the kernel; it keys the cache so each device gets its own
+    # launcher and compiled handle (_run_compiled caches the handle on the launcher,
+    # and a handle reused on another device does not launch).
     NBUF = nbuf
     BQ = NW * 32 // gqa  # query tokens per workgroup
     NPL = hd // PLANE  # K / V planes
@@ -280,12 +289,16 @@ def _launcher(
         ]
         # Non-empty splits of the row (the arrival count), from its tile range
         # [tw0, cdiv(seq_len, TILE)); slots past it, and skipped slots, do nothing.
+        # Clamped to the launched slots: the host sized split_tiles from max_seqlen_k,
+        # so a longer row would otherwise wait for arrivals that never come. The last
+        # slot then takes the tiles beyond its run (s_hi below).
         tw0 = fx.Int32(0)
         if fx.const_expr(window):
             tw0 = ctx - (window - 1)
             tw0 = (tw0 > 0).select(tw0, fx.Int32(0)) // TILE
         nsr = ((seq_len + TILE - 1) // TILE - tw0 + split_tiles - 1) // split_tiles
         nsr = (nsr > 1).select(nsr, fx.Int32(1))
+        nsr = (nsr < nsplit).select(nsr, nsplit)
         nsr = in_split.select(nsr, fx.Int32(1))
         nsr = skip.select(fx.Int32(0), nsr)
         live = ksp < nsr
@@ -321,11 +334,14 @@ def _launcher(
                 lo_full = fx.Int32(0)
             ns = nsr
             if fx.const_expr(dec_mode):
-                # split ksp takes tiles [t0 + ksp sp, + sp) of the row (t0 == tw0)
+                # split ksp takes tiles [t0 + ksp sp, + sp) of the row (t0 == tw0); the
+                # last launched split runs on to n_tiles, so a row longer than the
+                # host's bound is still covered
                 s_lo = t0 + ksp * split_tiles
                 s_hi = (s_lo + split_tiles < n_tiles).select(
                     s_lo + split_tiles, n_tiles
                 )
+                s_hi = (ksp == nsplit - 1).select(n_tiles, s_hi)
                 t0 = in_split.select(s_lo, t0)
                 n_tiles = in_split.select(s_hi, n_tiles)
             bt_row = seq * bt_s0
@@ -353,100 +369,40 @@ def _launcher(
             tok_b = wave_q * (32 // gqa) + col // gqa  # token within the block
             tok = local * BQ + tok_b
             head = h * gqa + col % gqa
-            q_res = None
-            if fx.const_expr(q_is_fp8):
-                # The FP8 bytes are the QK MFMA operand as given (no second rounding).
-                # c = q_descale k_descale 8 log2(e) scale splits into the E8M0 B scale
-                # 2^e, e = floor(log2 c), and the residual q_res = c 2^-e in [1, 2),
-                # applied to the raw scores in softmax_step.
-                # byte offsets (1 byte / element); loads 2 p, 2 p + 1 read plane p, 32
-                # dims (8 words) each lane half, planes 64 bytes apart
-                q_off = (tok_b * q_s0 + head * hd + hl * 32) // 4
-                qw = []
-                for i4 in range_constexpr(2 * NPL):
-                    v4 = _vec(
-                        buffer_ops.buffer_load(
-                            q_rs,
-                            q_off + 4 * i4 + (i4 // 2) * 8,
-                            vec_width=4,
-                            dtype=T.i32,
-                        ),
-                        4,
-                        fx.Int32,
-                    )
-                    qw.extend(_to_raw(v4[e]) for e in range(4))
-                c_t = arith.mulf(arith.mulf(k_descale, _f32(code_scale)), q_scale)
-                t_bits = arith.bitcast(T.i32, c_t)
-                e_q = arith.subi(
-                    arith.andi(arith.shrui(t_bits, _i32c(23)), _i32c(255)), _i32c(127)
-                )
-                e_q = arith.maxsi(arith.minsi(e_q, _i32c(126)), _i32c(-126))
-                q_res = arith.mulf(
-                    c_t,
-                    arith.bitcast(
-                        T.f32, arith.shli(arith.subi(_i32c(127), e_q), _i32c(23))
+            # q is FP8 e4m3 (true q = fp8 * q_scale); no BF16-q path exists here.
+            # The FP8 bytes are the QK MFMA operand as given (no second rounding).
+            # c = q_descale k_descale 8 log2(e) scale splits into the E8M0 B scale
+            # 2^e, e = floor(log2 c), and the residual q_res = c 2^-e in [1, 2),
+            # applied to the raw scores in softmax_step.
+            # byte offsets (1 byte / element); loads 2 p, 2 p + 1 read plane p, 32
+            # dims (8 words) each lane half, planes 64 bytes apart
+            q_off = (tok_b * q_s0 + head * hd + hl * 32) // 4
+            qw = []
+            for i4 in range_constexpr(2 * NPL):
+                v4 = _vec(
+                    buffer_ops.buffer_load(
+                        q_rs,
+                        q_off + 4 * i4 + (i4 // 2) * 8,
+                        vec_width=4,
+                        dtype=T.i32,
                     ),
+                    4,
+                    fx.Int32,
                 )
-                q_sb = arith.addi(_i32c(127), e_q)
-            else:
-                q_off = (tok_b * q_s0 + (head * hd + hl * 32) * 2) // 4
-                qd16: list = []
-                for i4 in range_constexpr(4 * NPL):
-                    # loads 4 p .. 4 p + 3 read plane p, PLANE dims (32 words) per plane
-                    v4 = _vec(
-                        buffer_ops.buffer_load(
-                            q_rs,
-                            q_off + 4 * i4 + (i4 // 4) * 16,
-                            vec_width=4,
-                            dtype=T.i32,
-                        ),
-                        4,
-                        fx.Int32,
-                    )
-                    qd16.extend(_to_raw(v4[e]) for e in range(4))
-                fq = []
-                for d in qd16:
-                    fq.append(arith.bitcast(T.f32, arith.shli(d, _i32c(16))))
-                    fq.append(arith.bitcast(T.f32, arith.andi(d, _i32c(-65536))))
-                # S in code units needs Q pre-multiplied by c = 8 log2(e) scale k_descale.
-                # Q is cast as fp8(clamp(q c 2^-e)) with the smallest integer
-                # e >= log2(c q_scale), so queries within the static q scale's FP8 range
-                # (|q| <= 448 q_scale) are not clipped, and the QK MFMA's E8M0 B scale 2^e
-                # restores c exactly.
-                c_q = arith.mulf(k_descale, _f32(code_scale))
-                t_bits = arith.bitcast(T.i32, arith.mulf(c_q, q_scale))
-                t_exp = arith.subi(
-                    arith.andi(arith.shrui(t_bits, _i32c(23)), _i32c(255)), _i32c(127)
-                )
-                t_frac = arith.andi(t_bits, _i32c(0x7FFFFF))
-                e_q = arith.select(
-                    arith.cmpi(arith.CmpIPredicate.ne, t_frac, _i32c(0)),
-                    arith.addi(t_exp, _i32c(1)),
-                    t_exp,
-                )
-                e_q = arith.maxsi(arith.minsi(e_q, _i32c(126)), _i32c(-126))
-                inv_q = arith.mulf(
-                    c_q,
-                    arith.bitcast(
-                        T.f32, arith.shli(arith.subi(_i32c(127), e_q), _i32c(23))
-                    ),
-                )
-                q_sb = arith.addi(_i32c(127), e_q)
-                fq = [
-                    arith.maximumf(
-                        arith.minimumf(arith.mulf(x, inv_q), _f32(448.0)), _f32(-448.0)
-                    )
-                    for x in fq
-                ]
-                qw = []
-                for w4 in range_constexpr(8 * NPL):
-                    e0 = 4 * w4
-                    hw = _rocdl.cvt_pk_fp8_f32(
-                        T.i32, fq[e0], fq[e0 + 1], llvm.mlir_poison(T.i32), False
-                    )
-                    qw.append(
-                        _rocdl.cvt_pk_fp8_f32(T.i32, fq[e0 + 2], fq[e0 + 3], hw, True)
-                    )
+                qw.extend(_to_raw(v4[e]) for e in range(4))
+            c_t = arith.mulf(arith.mulf(k_descale, _f32(code_scale)), q_scale)
+            t_bits = arith.bitcast(T.i32, c_t)
+            e_q = arith.subi(
+                arith.andi(arith.shrui(t_bits, _i32c(23)), _i32c(255)), _i32c(127)
+            )
+            e_q = arith.maxsi(arith.minsi(e_q, _i32c(126)), _i32c(-126))
+            q_res = arith.mulf(
+                c_t,
+                arith.bitcast(
+                    T.f32, arith.shli(arith.subi(_i32c(127), e_q), _i32c(23))
+                ),
+            )
+            q_sb = arith.addi(_i32c(127), e_q)
             qf = [
                 _to_raw(
                     fx.Vector.from_elements(
@@ -650,8 +606,8 @@ def _launcher(
                 # one MFMA per plane chained through the accumulator
                 s = []
                 for t in range_constexpr(nmt):
-                    # FP8 q: the offsets join after the residual scale, not as MFMA input
-                    acc = zero16 if fx.const_expr(q_is_fp8) else mref
+                    # the offsets join after the residual scale, not as MFMA input
+                    acc = zero16
                     for pl in range_constexpr(NPL):
                         acc = mfma(kfr[t][pl], qf[pl], acc, q_sb)
                     s.append(acc)
@@ -660,19 +616,18 @@ def _launcher(
                 for t in range_constexpr(nmt):
                     mt = wave if dec_mode else si * mts + t
                     x = _vec(s[t], 16)
-                    if fx.const_expr(q_is_fp8):
-                        x = [
-                            fx.Float32(
-                                llvm.call_intrinsic(
-                                    T.f32,
-                                    "llvm.fma.f32",
-                                    [_to_raw(x[r]), q_res, _to_raw(mref)],
-                                    [],
-                                    [],
-                                )
+                    x = [
+                        fx.Float32(
+                            llvm.call_intrinsic(
+                                T.f32,
+                                "llvm.fma.f32",
+                                [_to_raw(x[r]), q_res, _to_raw(mref)],
+                                [],
+                                [],
                             )
-                            for r in range(16)
-                        ]
+                        )
+                        for r in range(16)
+                    ]
                     if fx.const_expr(masked):
                         lim = qpos - j * TILE - 4 * hl - 32 * mt
                         for r in range_constexpr(16):
@@ -717,11 +672,7 @@ def _launcher(
                     thr = arith.select(
                         arith.ori(ini, fin), _f32(code_ref), _f32(NO_REF)
                     )
-                    mref = (
-                        arith.subf(_to_raw(mref), d8)
-                        if q_is_fp8
-                        else _to_raw(_vec(mref, 16) - fx.Float32(d8))
-                    )
+                    mref = arith.subf(_to_raw(mref), d8)
                     flat = [arith.subf(_to_raw(x), d8) for x in flat]
                     l_run = _scale_np(l_run, 2, alpha)
                     o_acc = [_scale_np(o, 16, alpha) for o in o_acc]
@@ -852,11 +803,7 @@ def _launcher(
 
             def run_tiles(dec_mode):
                 # code offset 0 until a column's first finite maximum sets its reference
-                init = (
-                    [zero16] * NDT
-                    + [_f32(0.0) if q_is_fp8 else zero16]
-                    + [_f32(NO_REF)]
-                )
+                init = [zero16] * NDT + [_f32(0.0)] + [_f32(NO_REF)]
                 init = init + [_to_raw(fx.full(2, 0.0, fx.Float32))] + ids0
                 # tiles counted from t0: [0, nlo) window-masked (rounded up to whole stage
                 # groups), [nlo, n_in) unmasked in groups of NBUF with static LDS stages then
@@ -942,12 +889,17 @@ def _launcher(
                 # every dirty line in the XCD's L2 (~300us at 128x131072). Instead the
                 # partials are stored write-through (sc0 sc1, cache_modifier=17) and
                 # vmcnt(0) waits for them to complete before the counter atomic, so
-                # only the partials are published.
+                # only the partials are published. The workgroup-scope release on the
+                # atomic is the IR-level ordering: a monotonic atomic would let LLVM sink
+                # the partial stores past it, and vmcnt(0) is an intrinsic, not an IR
+                # barrier. It adds no cache maintenance here (the stores already bypass
+                # the caches); the agent-scope visibility is vmcnt(0) above.
                 fx.rocdl.s_waitcnt(vmcnt=0)
                 old = fx.atomic_add(
                     cptr,
                     (lane == 0).select(fx.Int32(1), fx.Int32(0)),
-                    syncscope="agent",
+                    syncscope=fx.rocdl.SyncScope.Workgroup,
+                    ordering=fx.AtomicOrdering.Release,
                 )
                 old = _uniform(old)
                 if old == ns - 1:
@@ -1026,7 +978,7 @@ def _launcher(
                 l_d = arith.addf(_to_raw(lv_d[0]), _to_raw(lv_d[1]))
                 # P of a wave is 2^(mref / cpo) times the true weight; a wave whose
                 # keys were all masked (thr = NO_REF) has l = O = 0 and is excluded
-                mref_d = fin_d[NDT] if q_is_fp8 else _to_raw(_vec(fin_d[NDT], 16)[0])
+                mref_d = fin_d[NDT]
                 seen = arith.cmpf(
                     arith.CmpFPredicate.OGT, _to_raw(fin_d[NDT + 1]), _f32(-1.0e29)
                 )
@@ -1170,31 +1122,17 @@ _VARIANT_VGPRS = {
 _slots_cache: dict = {}
 
 
-def _raw_stream(idx: int) -> int:
-    """Raw handle of the current stream on device `idx`: torch's C entry point,
-    which skips the Stream object current_stream() builds on every call."""
-    import torch
-
-    raw = getattr(torch._C, "_cuda_getCurrentRawStream", None)
-    if raw is not None:
-        return raw(idx)
-    return torch.cuda.current_stream(idx).cuda_stream
-
-
 def _nbuf(head_size: int, exp_free: bool, window: int = 0) -> int:
     """LDS stages: 3 where they keep the variant's occupancy (D64 exact: 3 WGs x
     48 KB), else 2 (exp-free at 4 WGs / CU and D128 at 2 would be LDS-bound).
     Only full-attention calls (window <= 0) take 3: they gain ~5% on decode-row mixed
     batches (>300 us), while sliding-window calls regress 2-7% (the short key loop
-    pays the extra prologue stage); A/B vs NBUF=2, 2026-12-14.
-    AITER_FLYDSL_FP8_EXTEND_NBUF=2|3 overrides it for A/B."""
-    env = os.environ.get("AITER_FLYDSL_FP8_EXTEND_NBUF")
-    if env:
-        assert env in ("2", "3"), env
-        return int(env)
+    pays the extra prologue stage); A/B vs NBUF=2, 2026-12-14."""
     return 3 if head_size == 64 and not exp_free and window <= 0 else 2
 
 
+# (device, stream) -> [counters, partials, pinned, captured]. `pinned` keeps the
+# superseded buffers a graph capture used alive; uncaptured ones are freed.
 _split_bufs: dict = {}
 
 
@@ -1203,8 +1141,6 @@ def _split_slots(device, head_size: int, exp_free: bool) -> int:
     key = (device, head_size, bool(exp_free))
     s = _slots_cache.get(key)
     if s is None:
-        import torch
-
         v = _VARIANT_VGPRS[(head_size, bool(exp_free))]
         v = -(-v // _VGPR_GRANULE) * _VGPR_GRANULE
         s = torch.cuda.get_device_properties(device).multi_processor_count * (
@@ -1229,32 +1165,59 @@ def split_policy(max_seqlen_k: int, window: int = 0, unsplit: int = 0, slots: in
     return -(-tiles // sp), sp
 
 
+def _pow2(n: int) -> int:
+    return 1 << (max(n, 1) - 1).bit_length()
+
+
+def _new_split_buffers(device, rows, words):
+    # persistent_alloc: a buffer allocated inside a capture would come from the graph's
+    # private pool, which can hand its address to an intermediate the graph rewrites.
+    with persistent_alloc(device):
+        cnt = torch.empty(rows, dtype=torch.int32, device=device)
+        ws = torch.empty(words, dtype=torch.float32, device=device)
+    if not torch.cuda.is_current_stream_capturing():
+        cnt.zero_()
+        return cnt, ws
+    # A zero fill on the capturing stream is only recorded into the graph, which would
+    # leave the counters undefined for an eager call before the first replay. Fill them
+    # on a stream outside the capture so they are zero now; the kernel re-arms them
+    # after every call, so eager calls and replays can share them.
+    side = torch.cuda.Stream(device)
+    with relaxed_capture_mode(), torch.cuda.stream(side):
+        cnt.zero_()
+        side.synchronize()
+    return cnt, ws
+
+
 def _split_buffers(device, n_rows, n_words, stream=None):
     """Per-(device, stream) workspace and zero-initialised arrival counters, grown on
-    demand. The kernel re-arms each counter it uses, so they stay zero between calls;
-    superseded buffers are kept alive for graphs that captured them."""
-    import torch
-
+    demand to a power of two. The kernel re-arms each counter it uses, so they stay
+    zero between calls. A buffer that a graph capture used is kept alive when growth
+    replaces it; an uncaptured one is dropped. Calls and graph replays sharing a
+    stream's workspace must not overlap."""
     # Keyed by stream too: launches on two streams of one device run concurrently, and
     # would otherwise share the partials and counters. Costs one workspace per stream
     # (~71-143 MB each at large shapes).
     # `stream`: the caller's raw handle of the current stream on `device`.
     dev = torch.device(device)
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    dev = torch.device("cuda", idx)
     if stream is None:
         stream = torch.cuda.current_stream(idx).cuda_stream
     key = (idx, stream)
     ent = _split_bufs.get(key)
     if ent is None or ent[0].numel() < n_rows or ent[1].numel() < n_words:
-        old = [] if ent is None else ent[2] + [ent[0], ent[1]]
-        rows = max(n_rows, 0 if ent is None else ent[0].numel())
-        words = max(n_words, 0 if ent is None else ent[1].numel())
-        ent = (
-            torch.zeros(max(rows, 1), dtype=torch.int32, device=device),
-            torch.empty(max(words, 1), dtype=torch.float32, device=device),
-            old,
-        )
-        _split_bufs[key] = ent
+        rows = _pow2(max(n_rows, 0 if ent is None else ent[0].numel()))
+        words = _pow2(max(n_words, 0 if ent is None else ent[1].numel()))
+        cnt, ws = _new_split_buffers(dev, rows, words)
+        if ent is None:
+            ent = _split_bufs[key] = [cnt, ws, [], False]
+        else:
+            if ent[3]:
+                ent[2].append((ent[0], ent[1]))
+            ent[0], ent[1], ent[3] = cnt, ws, False
+    if torch.cuda.is_current_stream_capturing():
+        ent[3] = True
     return ent[0], ent[1]
 
 
@@ -1273,23 +1236,18 @@ def fp8_extend_attention(
     window: int = 0,
     bias: float = 0.0,
     exp_free: bool = False,
-    q_is_fp8: bool = False,
     max_seqlen_k: int = 0,
 ) -> None:
     """Causal extend attention: `out [tokens, gqa * kv_heads, head_size]` (BF16) over
     the paged FP8 cache (`k_cache` / `v_cache` `[pages, page, kv_heads, head_size]`
     views; head_size 64 or 128).
-    `q` is BF16, cast to FP8 e4m3 in-kernel with the mode's pre-scale (`q_scale`
-    included).
+    `q` is FP8 e4m3 and `q_scale` is its descale (true q = q * q_scale).
     `seq_lens` counts each request's cached plus new tokens; `q_scale`, `k_scale`,
     `v_scale` are one-element float32 tensors; `window` > 0 limits each query to its
     last `window` keys. P at the running maximum is 2^bias (bias <= log2(448), or
     <= 8.75 for exp_free codes). int32 metadata.
-    `q_is_fp8`: `q` is FP8 e4m3 and `q_scale` is its descale (true q = q * q_scale).
     `max_seqlen_k` > 0 (an upper bound on `seq_lens`) enables split-KV of
     single-token rows across workgroups, merged in-kernel."""
-    import torch
-
     assert 0.0 <= bias <= (MAX_CODE_BIAS if exp_free else LOG2_448)
     assert q.shape[2] in (64, 128)
     n = q.shape[0]
@@ -1316,7 +1274,7 @@ def fp8_extend_attention(
     dev_idx = q.device.index
     if dev_idx is None:
         dev_idx = torch.cuda.current_device()
-    stream = _raw_stream(dev_idx)
+    stream = current_raw_stream(dev_idx)
     cnt, ws = _split_buffers(q.device, bs * hk, nsw * ne * 64, stream)
     _run_compiled(
         _launcher(
@@ -1332,10 +1290,10 @@ def fp8_extend_attention(
             bool(exp_free),
             gqa,
             q.shape[2],
-            bool(q_is_fp8),
             _nbuf(q.shape[2], exp_free, window),
+            dev_idx,
         ),
-        q.view(torch.uint8) if q_is_fp8 else q,
+        q.view(torch.uint8),
         k_cache.view(torch.uint8),
         v_cache.view(torch.uint8),
         out,
