@@ -89,8 +89,10 @@ def perftest(
                     if pristine is None or not _is_oom(e):
                         raise
                 # The snapshot took what the call needed, so size it without one, as
-                # main does. Outside the except, so the failed call's frames are freed.
+                # main does, from the inputs as passed: the failed call may have written
+                # them. Outside the except, so the failed call's frames are freed.
                 if profile is None:
+                    restore_from_snapshot(args, kwargs, pristine)
                     pristine = None
                     torch.cuda.empty_cache()
                     profile = device_memory_profiling(func, *args, **kwargs)

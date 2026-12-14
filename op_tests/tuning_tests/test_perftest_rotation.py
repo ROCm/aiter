@@ -355,8 +355,8 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
                 self.assertEqual(len(top_level), deepcopies)
 
     def _size_with(self, fail):
-        """Run perftest with a sizing call that raises `fail(held)`, `held` being the
-        bytes allocated beyond the caller's own when it runs."""
+        """Run perftest with a sizing call that raises `fail(held, args)`, `held` being
+        the bytes allocated beyond the caller's own when it runs."""
         x = torch.ones(16384, device="cuda")
         out = torch.zeros_like(x)
         benchmark_cache.llc_flush_buffer(torch.cuda.current_device())
@@ -369,7 +369,7 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
         def sizing(func, *args, **kwargs):
             gc.collect()
             held.append(torch.cuda.memory_allocated() - baseline)
-            error = fail(held[-1])
+            error = fail(held[-1], args)
             if error is not None:
                 raise error
             return real(func, *args, **kwargs)
@@ -381,12 +381,13 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
             patch.object(test_common, "device_memory_profiling", side_effect=sizing),
         ):
             perftest(num_iters=8)(lambda x, out: out.copy_(x))(x, out)
+        self.assertTrue(torch.equal(x, torch.ones_like(x)))
         self.assertTrue(torch.equal(out, x))
         return held
 
     def test_sizing_call_oom_retries_without_the_snapshot(self):
         # The workspace fits only while no snapshot is held, as on main.
-        def fail(held):
+        def fail(held, args):
             if held:
                 return torch.cuda.OutOfMemoryError("HIP out of memory")
 
@@ -395,8 +396,18 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
         self.assertGreater(held[0], 0)
         self.assertEqual(held[1], 0)
 
+    def test_sizing_call_oom_retries_from_the_inputs_as_passed(self):
+        # A call that writes its input before the workspace allocation fails must
+        # not leave that write for the retry.
+        def fail(held, args):
+            if held:
+                args[0][0] += 1
+                return torch.cuda.OutOfMemoryError("HIP out of memory")
+
+        self.assertEqual(len(self._size_with(fail)), 2)
+
     def test_other_sizing_errors_are_not_retried(self):
-        def fail(held):
+        def fail(held, args):
             return RuntimeError("invalid argument")
 
         with self.assertRaisesRegex(RuntimeError, "invalid argument"):
