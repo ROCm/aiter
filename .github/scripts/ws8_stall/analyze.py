@@ -144,7 +144,7 @@ def report(path, verbose):
         for l in tests:
             print("    " + l.split("Time elapsed of ", 1)[1])
     for t, src, kind, rest in ev:
-        if src == "probe" and kind in ("SUMMARY", "SKIP"):
+        if src == "probe" and kind in ("SETUP", "SUMMARY", "SKIP"):
             print(f"  {hms(t)} {kind} {rest}")
 
     ws_list = worlds(ev)

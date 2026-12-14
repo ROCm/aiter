@@ -365,6 +365,10 @@ def main():
     custom_all_reduce.meta_size()
     quick_all_reduce.qr_max_size()
 
+    status = open("/proc/self/status").read()
+    thp = status.split("THP_enabled:")[1].split()[0] if "THP_enabled:" in status else "?"
+    log("SETUP", f"THP_enabled={thp} (0: THP off for the probe and its ranks, as with "
+        f"AITER_TEST_NO_THP=1 in aiter_test.sh; then +nothp changes nothing)")
     specs = args.worlds.split()
     for spec in specs:
         parse_spec(spec)  # fail fast on a typo

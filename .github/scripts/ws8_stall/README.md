@@ -29,7 +29,27 @@ evictions last, the vm counters show few migrations but steady `pgmigrate_fail`
 only 10 s and ended ~20 s after launch, **before** that onset. So "ws8 only" may
 just mean "lives longer than ~40 s". This version measures every world for 40 s.
 
-## Hypotheses for the trigger
+## Result: THP is the trigger (run 49318897595)
+
+| spec (3 rounds, interleaved) | slow s | evicted ms/s per rank | eviction triggers |
+|---|---|---|---|
+| `8` | 32/93 | 126 | svm=1269 userptr=373 |
+| `8+nothp` | **0/93** | **0.4** | none |
+| `8+bind0` | 58/100 | 131 | svm=1086 userptr=279 |
+| `2`, `4`, `4@4-7`, `4@0,1,4,5` | 1/132 | 2–20 | userptr |
+
+With THP off for the ranks (`prctl(PR_SET_THP_DISABLE)`), the KFD evictions
+disappear entirely. Binding host memory to NUMA node 0 changes nothing. The
+triggers are MMU-notifier invalidations of the ranks' GPU-mapped host memory
+(SVM and userptr ranges), presumably from khugepaged collapse and compaction of
+THP pages.
+
+`aiter_test.sh` on this branch now turns THP off for itself and every test it
+starts (`AITER_TEST_NO_THP=1`, the default here). That is a per-process setting,
+inherited across fork and exec, and it changes nothing on the node. The next run
+checks it on the real tests (see Run).
+
+## Hypotheses for the trigger (before the result)
 
 | | Hypothesis | Predicts in this experiment |
 |---|---|---|
@@ -75,6 +95,10 @@ about 25 min of probe time plus container setup.
 ```bash
 git push origin users/vpietila/ci-ws8-stall-probe
 .github/scripts/ws8_stall/dispatch.sh 2 ws8_stall_runs
+# check the mitigation on the tests that were slow (healthy: ~90, ~85, ~140 s;
+# slow jobs: 350-370, 420-435, 600-710 s)
+WS8_TESTS="op_tests/multigpu_tests/test_ar_add_lamport.py op_tests/multigpu_tests/test_custom_allreduce_lamport.py op_tests/multigpu_tests/test_custom_allreduce.py .github/scripts/ws8_stall/probe.py" \
+    .github/scripts/ws8_stall/dispatch.sh 2 ws8_stall_runs
 # re-download and analyze runs that already finished
 .github/scripts/ws8_stall/dispatch.sh fetch 49286965557 49290458522
 ```

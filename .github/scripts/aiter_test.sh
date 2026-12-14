@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# ws8-stall experiment: with THP "always" on the CI nodes, khugepaged/compaction
+# keep invalidating the ranks' GPU-mapped host memory, and each invalidation
+# evicts the process's KFD queues for >= 100 ms. Turn THP off for this script and
+# everything it starts (PR_SET_THP_DISABLE is inherited by children and kept
+# across exec); it changes nothing on the node. AITER_TEST_NO_THP=0 keeps THP.
+if [[ "${AITER_TEST_NO_THP:-1}" == "1" && -z "${_AITER_THP_OFF:-}" ]]; then
+    export _AITER_THP_OFF=1
+    exec python3 -c 'import ctypes, os, sys
+ctypes.CDLL(None).prctl(41, 1, 0, 0, 0)  # PR_SET_THP_DISABLE
+os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
+fi
+
 MULTIGPU=${MULTIGPU:-FALSE}
 SHARD_TOTAL=${SHARD_TOTAL:-5}
 SHARD_IDX=${SHARD_IDX:-0}
