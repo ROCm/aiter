@@ -9,8 +9,8 @@ _LAZY = {
     "MegaMoEBundlePlan": "mega_moe_config",
     "MegaMoEConfig": "mega_moe_config",
     "MegaMoEV2": "mega_moe_v2",
-    "Stage1Config": "mega_moe_config",
-    "Stage2Config": "mega_moe_config",
+    "Gemm1Config": "mega_moe_config",
+    "Gemm2Config": "mega_moe_config",
 }
 
 __all__ = list(_LAZY)

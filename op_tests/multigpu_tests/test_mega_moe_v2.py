@@ -552,7 +552,7 @@ def _check_replica_swap(
         exact = formats[0] == formats[1] == formats[2]
     elif route == ROUTE_LARGE_M:
         # Read after the calls: each selects its launch config from max_tokens.
-        merge = moe._large_m._active_config.fused_stage2.ret_merge
+        merge = moe._large_m._active_config.gemm2_knobs.ret_merge
         groups = [
             _ret_merge_groups(ids, epr, moe.experts, moe.rank, merge)
             for ids in physical
@@ -754,14 +754,14 @@ def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
             )
         runtime = moe._large_m
         config = runtime._active_config
-        if runtime._s1_op.indexed_payload != config.fused_stage1.dedup_rows:
+        if runtime._g1_op.indexed_payload != config.gemm1_knobs.dedup_rows:
             raise AssertionError(
                 "large-M payload must be indexed exactly when the dispatch dedups its rows"
             )
         if rank == 0:
             print(
                 "[LARGE-M] active=PASS payload="
-                f"{'indexed' if config.fused_stage1.dedup_rows else 'route-major'}",
+                f"{'indexed' if config.gemm1_knobs.dedup_rows else 'route-major'}",
                 flush=True,
             )
     _barrier()
@@ -853,7 +853,7 @@ def _binding_state(moe):
         state.append(large._active_layer_slot)
     for runtime in moe._small_m_runtimes:
         state += [runtime._s1_w1, runtime._s1_w1_scale, runtime.w2, runtime.w2_scale]
-        state.append(runtime._s1_disp)
+        state.append(runtime._g1_disp)
     return state
 
 
@@ -988,7 +988,7 @@ def _check_large_m_edges(
     # The kernel reads scales as E8M0 bytes: another 1-byte dtype is refused before any launch.
     x_q, x_scale = large.quantize(x)
     try:
-        large._run_fused_stage1(
+        large._run_fused(
             x_q,
             weights,
             x_scale.view(torch.float8_e4m3fn),
@@ -1184,20 +1184,20 @@ def _pair_order_hazard_producers(moe, ids, world):
     whose hottest local expert exceeds four payload chunks gets more than four
     producers, which moves some payload producers past the grouping set.
     """
-    stage1 = moe._large_m._active_config.stage1
-    if stage1.num_dispatch_cu <= 32:
+    gemm1 = moe._large_m._active_config.gemm1
+    if gemm1.num_dispatch_cu <= 32:
         return 0
     local_experts = moe.experts // world
     counts = torch.bincount(ids[ids >= 0].long(), minlength=moe.experts)
-    max_blocks = stage1.num_dispatch_cu // world
+    max_blocks = gemm1.num_dispatch_cu // world
     producers = [
-        min(max(-(-int(count) // stage1.payload_chunk_rows), 4), max_blocks)
+        min(max(-(-int(count) // gemm1.payload_chunk_rows), 4), max_blocks)
         for count in counts.view(world, local_experts).amax(dim=1).tolist()
     ]
     grouped = sum(producers)
     return sum(
         1
-        for slot in range(grouped, stage1.num_dispatch_cu)
+        for slot in range(grouped, gemm1.num_dispatch_cu)
         if slot // world < producers[slot % world]
     )
 
@@ -1372,13 +1372,13 @@ def _check_epoch_wrap_and_zero_rows(moe, bind, case, large_case, device):
         _barrier()
         for runtime in moe._small_m_runtimes:
             # The last launch's epoch (i32); the next launches cross the wrap.
-            runtime._s1_dispatch_workspace["launch_epoch"].fill_(
+            runtime._g1_dispatch_workspace["launch_epoch"].fill_(
                 (base + 2**31) % 2**32 - 2**31
             )
         if moe._large_m is not None:
             large = moe._large_m
             large._fused_comb_ctr_arena[:, 1].fill_(2**31 - 3)
-            large._s1_epoch_expected_arena.fill_(2**31 - 2 * moe.world_size)
+            large._g1_epoch_expected_arena.fill_(2**31 - 2 * moe.world_size)
         torch.cuda.synchronize()
         _barrier()
         for _ in range(4):
@@ -1471,7 +1471,7 @@ def _non_bf16_wire_routes(moe):
         f"small-input mtpr {rt.mtpr} bucket {bucket}"
         for rt in moe._small_m_runtimes
         for bucket, config in rt._configs.items()
-        if not (config.fused_stage1.bf16_rows_always or config.fused_stage1.tok_done)
+        if not (config.gemm1_knobs.bf16_rows_always or config.gemm1_knobs.tok_done)
     ]
     if moe._large_m is not None:
         bad += [
@@ -1823,9 +1823,9 @@ def _routes_m_tile(ctx, args):
         _barrier()
         launched = [h._active_config for h in holders if h._active_config is not None]
         expected = moe.m_tile(max_tokens, rows)
-        if len(launched) != 1 or launched[0].stage1.sort_block_m != expected:
+        if len(launched) != 1 or launched[0].gemm1.sort_block_m != expected:
             mism.append(
-                (max_tokens, rows, expected, [c.stage1.sort_block_m for c in launched])
+                (max_tokens, rows, expected, [c.gemm1.sort_block_m for c in launched])
             )
     total = torch.tensor(len(mism), device=device)
     dist.all_reduce(total)
@@ -2015,7 +2015,7 @@ def _shared_in_expected_fused(moe, n, max_tokens):
     the route and the dense tuned table rather than the runtimes' own shared_in_ready: the small-input route at a
     bucket without tok_done where the dense gate_up / down kernels are ones the tiles reproduce, and the
     large-input route."""
-    from aiter.ops.flydsl.kernels.mega_moe.v41_shared_expert import (
+    from aiter.ops.flydsl.kernels.mega_moe.shared_expert import (
         dense_gate_up_ksplit,
     )
 
@@ -2028,7 +2028,7 @@ def _shared_in_expected_fused(moe, n, max_tokens):
         return False
     runtime = moe._small_m_runtimes[moe._bundle_plan.small_m_mtprs.index(capacity)]
     config = runtime._configs[nearest_token_bucket(n, FUSED_TOKEN_BUCKETS)]
-    return not config.fused_stage1.tok_done and bool(
+    return not config.gemm1_knobs.tok_done and bool(
         dense_gate_up_ksplit(n, moe.model_dim, moe.inter_dim)
     )
 
@@ -2325,7 +2325,7 @@ def _ci_draft(ctx, args):
     moe = ctx.moe
     layout = (moe.world_size, moe.epr, moe.model_dim, moe.inter_dim)
     small_rows = {
-        c.fused_stage1.bf16_rows_always
+        c.gemm1_knobs.bf16_rows_always
         for runtime in moe._small_m_runtimes
         for c in runtime._configs.values()
     }

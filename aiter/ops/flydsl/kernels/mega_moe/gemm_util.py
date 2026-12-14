@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 FlyDSL Project Contributors
-"""A8W4/A4W4 GEMM utilities for MegaMoE v2 Stage1."""
+"""A8W4/A4W4 GEMM1 utilities of the fused MegaMoEV2 kernels."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -1096,7 +1096,7 @@ class SiluQuantEpilogue:
         assert evec in (2, 8)
         # FP4 output is only implemented in the evec==2 store branch; the evec==8
         # vectorized store (_store_quant_vec8) is FP8-only.  Force evec=2 for FP4
-        # so Stage1's evec=8 never routes FP4 to the FP8 store path (which would
+        # so GEMM1's evec=8 never routes FP4 to the FP8 store path (which would
         # write FP8 words into the Int8 FP4 buffer).
         self._evec = 2 if self._is_fp4 else evec
         # fused_v8: the fused kernels' evec 8 store pass (_store_quant_vec8_fused: a store cache policy, tile_rows);
@@ -1104,7 +1104,7 @@ class SiluQuantEpilogue:
         assert not (fused_v8 and self._evec == 8) or out_tensor is not None
         assert not lean or (fused_v8 and self._evec == 8)
         self._fused_v8 = fused_v8
-        # under: (..., thread 0's call before the staging pass's barrier), see FusedStage1Knobs.claim_under.
+        # under: (..., thread 0's call before the staging pass's barrier), see Gemm1Knobs.claim_under.
         self._under = under
         self._lean = bool(lean & 1)
         self._fast_silu = bool(lean & 2)

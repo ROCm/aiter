@@ -941,7 +941,7 @@ launches and preloads through this cache:
 
 | Cache | Launcher | How |
 |---|---|---|
-| `mega_moe_small_m_stage1`, `mega_moe_large_m_stage1` | `compile_mega_moe_stage1` of `mega_moe_small_m.py` and `mega_moe_large_m.py` | `aot_factory` |
+| `mega_moe_small_m`, `mega_moe_large_m` | `compile_mega_moe_small_m` of `mega_moe_small_m.py`, `compile_mega_moe_large_m` of `mega_moe_large_m.py` | `aot_factory` |
 | `mega_moe_mx_quant` | `quant.build_per_1x32_mx_quant_module` (`per_1x32_mx_quant`) | `aot_factory` |
 
 The runtime keeps the `lazy` handles where it kept launchers, and

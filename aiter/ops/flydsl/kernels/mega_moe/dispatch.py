@@ -51,20 +51,20 @@ def _dispatch_dtype(a_dtype: str) -> torch.dtype:
     return torch.float4_e2m1fn_x2 if a_dtype == "fp4" else torch.float8_e4m3fn
 
 
-def stage1_output_nbytes(rows, inter_dim):
+def gemm1_output_nbytes(rows, inter_dim):
     """Bytes of the FP8 GEMM1 output for ``rows`` routed rows and of its scale buffer."""
     prows = ceildiv(rows, 256) * 256
     pcols = ceildiv(inter_dim // 32, 8) * 8
     return rows * inter_dim, prows * pcols + inter_dim
 
 
-def stage1_output_buffers(rows, inter_dim, device, arena=None):
+def gemm1_output_buffers(rows, inter_dim, device, arena=None):
     """FP8 GEMM1 output ``[rows, inter_dim]`` and its scale buffer.
 
     ``arena``: (output bytes, scale bytes) uint8 tensors to view instead of
     allocating, shared by routes whose calls never overlap.
     """
-    out_bytes, osd_bytes = stage1_output_nbytes(rows, inter_dim)
+    out_bytes, osd_bytes = gemm1_output_nbytes(rows, inter_dim)
     if arena is None:
         out = torch.zeros(out_bytes, dtype=torch.uint8, device=device)
         osd = torch.zeros(osd_bytes, dtype=torch.uint8, device=device)

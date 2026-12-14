@@ -16,13 +16,13 @@ from ..flydsl_dispatch_combine_intranode_op import (
     GroupMajorPayloadArena,
 )
 from ..tensor_shim import torch_stream
-from .dispatch import stage1_output_nbytes
+from .dispatch import gemm1_output_nbytes
 from .mega_moe_config import (
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     instance_bundle_plan,
 )
-from .v41_shared_expert import v41_shared_enabled
+from .shared_expert import shared_in_enabled
 from .weights import check_bindable, contiguous_weights, weight_spec
 
 __all__ = ["MegaMoEV2"]
@@ -150,7 +150,7 @@ class MegaMoEV2:
                 bf16_wire=bf16_wire,
                 state_slots=self.large_m_state_slots,
                 payload_arena=self._payload_arena if self._large_m_shares_payload else None,
-                s1_output_arena=self._s1_output_arena,
+                g1_output_arena=self._g1_output_arena,
                 combine_input=self._combine_input,
                 device=self.dev.index,
                 **act_kw,
@@ -178,7 +178,7 @@ class MegaMoEV2:
                     max_tok_per_rank=m,
                     swiglu_limit=self.swiglu_limit,
                     payload_arena=self._payload_arena if m in self._small_m_shared else None,
-                    s1_output_arena=self._s1_output_arena,
+                    g1_output_arena=self._g1_output_arena,
                     combine_input=self._combine_input if m in self._small_m_shared else None,
                     bf16_wire=bf16_wire,
                     device=self.dev.index,
@@ -234,7 +234,7 @@ class MegaMoEV2:
             config = self._large_m.launch_config(max_tokens)
         else:
             config = self._small_m_runtime(capacity).launch_config(run_tokens)
-        return config.stage1.sort_block_m
+        return config.gemm1.sort_block_m
 
     def _fused_runtimes(self):
         # Weights are first bound while __init__ is still building the routes.
@@ -411,9 +411,9 @@ class MegaMoEV2:
                     capacities.append(capacity)
         self._payload_arena = GroupMajorPayloadArena(capacities) if capacities else None
         out_bytes, osd_bytes = (
-            max(sizes) for sizes in zip(*(stage1_output_nbytes(rows, self.inter_dim) for rows in route_rows))
+            max(sizes) for sizes in zip(*(gemm1_output_nbytes(rows, self.inter_dim) for rows in route_rows))
         )
-        self._s1_output_arena = (
+        self._g1_output_arena = (
             torch.zeros(out_bytes, dtype=torch.uint8, device=self.dev),
             torch.zeros(osd_bytes, dtype=torch.uint8, device=self.dev),
         )
@@ -443,7 +443,7 @@ class MegaMoEV2:
         the route's capacity (the instance MTPR, or the small-input capacity the
         route took), of which rows past this rank's own are undefined.
 
-        ``shared_in`` (a weights.SharedExpertInput, V4.1-Flash's FP8 shared
+        ``shared_in`` (a weights.SharedExpertInput, an MXFP8 shared
         expert): the output is ``routed + shared``, bit for bit
         ``routed + shared_in.dense()`` on BF16 tensors. On the V4.1-Flash
         main-model layouts the small-input kernel computes the shared expert
@@ -477,7 +477,7 @@ class MegaMoEV2:
         kind, capacity = route
         launch_stream = torch_stream(stream)
         # AITER_MEGA_SHARED_IN=0: dense everywhere. Read here only: it selects kernels, never changes one.
-        fused = v41_shared_enabled()
+        fused = shared_in_enabled()
         with torch.cuda.stream(launch_stream):
             if fused and kind == ROUTE_SMALL_M:
                 runtime = self._small_m_runtime(capacity)

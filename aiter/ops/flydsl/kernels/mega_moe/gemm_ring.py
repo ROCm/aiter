@@ -233,7 +233,7 @@ def make_ring_gemm1(
 ):
     """GEMM1 + ``act`` (gated_act_f32; ``situ``: SiTUv2's (beta, linear_beta)) + MXFP8 quant of one unit
     (``bm`` rows x ``tile_n // 2`` intermediate columns), traced in the kernel by the returned ``tile``; its
-    output m-tiles are ``tile_rows`` (default ``bm``) rows apart. ``tight`` (FusedStage1Knobs.epi_tight).
+    output m-tiles are ``tile_rows`` (default ``bm``) rows apart. ``tight`` (Gemm1Knobs.epi_tight).
     """
     tile_rows = tile_rows or bm
     n_wave = tile_n // nw

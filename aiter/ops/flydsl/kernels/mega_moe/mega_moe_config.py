@@ -218,7 +218,7 @@ def instance_small_m_mtprs(
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # The fused kernels' hard limits (fused_limit_violation):
 #   - world_size a power of two up to 8: the small-input producers split evenly over the destinations
-#     (num_dispatch_cu % npes, mega_moe_small_m.compile_mega_moe_stage1), the large-input presend / ordered sends
+#     (num_dispatch_cu % npes, mega_moe_small_m.compile_mega_moe_small_m), the large-input presend / ordered sends
 #     give each destination one wave of 8 (mega_moe_large_m.emit_presend_ordered).
 #   - 1..256 experts a rank: the small-input combine resets one expert counter a thread (256 threads), the
 #     large-input plan's 64-expert waves.
@@ -259,7 +259,7 @@ def fused_quant(a_dtype: str) -> str:
 
 
 @dataclass(frozen=True, slots=True)
-class Stage1Config:
+class Gemm1Config:
     sort_block_m: int
     tile_n: int
     num_waves: int
@@ -278,7 +278,7 @@ class Stage1Config:
 
 
 @dataclass(frozen=True, slots=True)
-class Stage2Config:
+class Gemm2Config:
     block_m: int
     block_n: int
     use_nt: bool
@@ -289,7 +289,7 @@ class Stage2Config:
 
 
 @dataclass(frozen=True, slots=True)
-class FusedStage1Knobs:
+class Gemm1Knobs:
     """Dispatch / plan / GEMM1 knobs only the fused (small- and large-input) kernels read.
 
     All off is the default fused kernel; the V4.1-Flash tunes
@@ -339,7 +339,7 @@ class FusedStage1Knobs:
     # With n_major: the columns run over two halves of a slice's m-tiles in turn, so GEMM2 finds the first half
     # complete while GEMM1 still runs the second.
     n_major_halves: bool = False
-    # Small-input fused kernel computing the V4.1-Flash shared expert (shared_in): its producer CTAs (0: stage1's
+    # Small-input fused kernel computing the shared expert (shared_in): its producer CTAs (0: the gemm1 config's
     # num_dispatch_cu). Fewer producers leave more CUs without one, where the shared GEMM1 units run during the
     # dispatch wait. Rank-local, as num_dispatch_cu.
     shared_dispatch_cu: int = 0
@@ -347,9 +347,9 @@ class FusedStage1Knobs:
     # XCDs whose CUs run the shared GEMM1 units hold no producer: the units' weight stream otherwise shares an
     # XCD's memory path with the producers' sends and slows the dispatch. Rank-local.
     shared_dispatch_xcd: bool = False
-    # Small-input fused kernel computing the V4.1-Flash shared expert: its (m-tile rows, activation columns of a
+    # Small-input fused kernel computing the shared expert: its (m-tile rows, activation columns of a
     # GEMM1 unit, hidden columns of a GEMM2 unit) for calls of at least a tile's rows (() or fewer rows:
-    # v41_shared_expert.v41_shared_tile). 128-row m-tiles read the shared weights half as often.
+    # shared_expert.default_shared_tile). 128-row m-tiles read the shared weights half as often.
     shared_tile: tuple = ()
     # Small-input fused kernel: a route takes its place among its own rank's routes to its expert from a rank-local
     # counter (no remote fetch-add per route), an expert's slots are grouped by source rank, and each source adds
@@ -559,7 +559,7 @@ class FusedStage1Knobs:
     # each expert per step, instead of one tile per step on the expert's lane (the slowest rank's plan gates every
     # rank's GEMM1).
     plan_spread: bool = False
-    # Large-input GEMM1 with streamed W1 (stage1.b_nt), xcd_n and fold_tail: on the launches claimed by XCD and
+    # Large-input GEMM1 with streamed W1 (gemm1.b_nt), xcd_n and fold_tail: on the launches claimed by XCD and
     # n-tile, a full tile of an expert with more than one m-tile loads W1 cached, so the XCD's other tiles of that
     # expert reread the stripe from L2 (a hot expert's W1 otherwise comes from DRAM once per m-tile).
     multi_tile_cached_w: bool = False
@@ -568,7 +568,7 @@ class FusedStage1Knobs:
     # rows, where the experts span enough m-tiles to reuse their weights).
     stream_w: bool = False
     # Large-input kernel, shared_in (V4.1-Flash layouts, 8 waves): the kernel computes the shared expert itself, in
-    # workgroup-sized v41_shared_expert tiles, instead of the dense launches ahead of it. () keeps the dense launches;
+    # workgroup-sized shared_expert tiles, instead of the dense launches ahead of it. () keeps the dense launches;
     # else (m-tile rows, GEMM1 unit activation columns, GEMM2 unit hidden columns, front consumers, units each
     # claims, front_gate, front producers, units each claims, plan consumers, units each claims, mid, units each
     # claims, loop): the first consumers claim GEMM1 units before the launch gate (0 units: all that are left;
@@ -602,7 +602,7 @@ class FusedStage1Knobs:
 
 
 @dataclass(frozen=True, slots=True)
-class FusedStage2Knobs:
+class Gemm2Knobs:
     """GEMM2 / combine knobs only the fused kernels read (all off: the default fused kernels)."""
 
     # Large-input fused kernel: the GEMM2 units are dealt to the 8 XCDs in chunks of this many; a CTA claims from
@@ -648,7 +648,7 @@ class FusedStage2Knobs:
     early_k: int = 0
     early_p: int = 8
     early_p_base: int = 0
-    # Large-input fused kernel (with early_k and a Stage1 mid_tail_rows): when the rank's tokens give its experts at
+    # Large-input fused kernel (with early_k and a GEMM1 mid_tail_rows): when the rank's tokens give its experts at
     # most mid_tail_rows rows on average, the early CTAs leave after early_p_mid/16 instead (0: off).
     early_p_mid: int = 0
     # With early_k: pick the early CTAs (and every CTA's GEMM1 claim shard) by workgroup id, so each XCD has the same
@@ -657,7 +657,7 @@ class FusedStage2Knobs:
     # Large-input fused kernel (BM64 1-stage, with a_dma_uniform): a GEMM2 unit copies its m-block's A scales for
     # every K-step into LDS once (LDS DMA past the A slots); the K-steps read them from LDS, not 2 loads per wave.
     ascale_lds: bool = False
-    # Large-input fused kernel (BM64, with skip_pad, ascale_lds, scale_stage and an equal Stage1 fold_tail): a GEMM2
+    # Large-input fused kernel (BM64, with skip_pad, ascale_lds, scale_stage and an equal GEMM1 fold_tail): a GEMM2
     # unit whose next m-block is its expert's tail of at most fold_tail rows also runs those rows (80-row unit, one
     # more MFMA row group and a 16-row epilogue pass); the tail's own units are dropped at their claim (0: off).
     fold_tail: int = 0
@@ -693,7 +693,7 @@ class FusedStage2Knobs:
     unit128_a_look: int = 0
     # With unit128: the K-step's MFMA groups by which the next step's W2 loads are all issued (0: spread over all).
     unit128_w_groups: int = 0
-    # With unit128 2 and the Stage1 skew_gate: only a rank whose plan takes the skewed schedule (an expert of at
+    # With unit128 2 and the GEMM1 skew_gate: only a rank whose plan takes the skewed schedule (an expert of at
     # least skew_min_tiles m-tiles) walks m-tiles with 128-row units; every other rank's GEMM2 claims walk m-blocks
     # as with unit128 0 (uniform routing: the 128-row unit of a partly filled m-tile ends the launch later).
     unit128_gate: bool = False
@@ -719,20 +719,18 @@ class FusedStage2Knobs:
 
 @dataclass(frozen=True, slots=True)
 class MegaMoEConfig:
-    stage1: Stage1Config
-    stage2: Stage2Config
+    gemm1: Gemm1Config
+    gemm2: Gemm2Config
     p2p_quant: str
     # Fused-kernel knobs of the small- and large-input kernels.
-    fused_stage1: FusedStage1Knobs = FusedStage1Knobs()
-    fused_stage2: FusedStage2Knobs = FusedStage2Knobs()
+    gemm1_knobs: Gemm1Knobs = Gemm1Knobs()
+    gemm2_knobs: Gemm2Knobs = Gemm2Knobs()
 
     def __post_init__(self):
-        sbm = self.stage1.sort_block_m
-        bm = self.stage2.block_m
+        sbm = self.gemm1.sort_block_m
+        bm = self.gemm2.block_m
         if bm > sbm or sbm % bm:
-            raise ValueError(
-                f"Stage2 block_m={bm} must divide Stage1 sort_block_m={sbm}"
-            )
+            raise ValueError(f"gemm2 block_m={bm} must divide gemm1 sort_block_m={sbm}")
         if self.p2p_quant not in SUPPORTED_P2P_QUANT_MODES:
             raise ValueError(f"unsupported p2p_quant={self.p2p_quant!r}")
 
@@ -936,7 +934,7 @@ def large_m_runtime_knobs(config: "MegaMoEConfig") -> tuple:
     """The knobs of a large-input config that size its runtime's buffers or set what the routes of an instance
     share (payload rows, pair order, scale staging, combine rows and end-of-launch barrier): every bucket of a
     layout's large-input tune keeps them."""
-    k1, k2 = config.fused_stage1, config.fused_stage2
+    k1, k2 = config.gemm1_knobs, config.gemm2_knobs
     return (
         config.p2p_quant,
         k1.dedup_rows,
@@ -1097,10 +1095,10 @@ def _small_m_block_m(bucket: int, world_size: int) -> int:
     return 32 if bucket * world_size <= 128 else 64
 
 
-def _small_m_stage1(bucket: int, block_m: int, expert_waves: int) -> Stage1Config:
+def _small_m_gemm1(bucket: int, block_m: int, expert_waves: int) -> Gemm1Config:
     # The ring GEMM cores: 256-wide GEMM1 units on 4 waves.
     grid_mult = max(1, bucket // 4) if bucket <= 16 else 3
-    return Stage1Config(
+    return Gemm1Config(
         sort_block_m=block_m,
         tile_n=256,
         num_waves=4,
@@ -1116,9 +1114,9 @@ def _small_m_stage1(bucket: int, block_m: int, expert_waves: int) -> Stage1Confi
     )
 
 
-def _small_m_stage2(block_m: int) -> Stage2Config:
+def _small_m_gemm2(block_m: int) -> Gemm2Config:
     # GEMM2 runs in the kernel's own grid on the ring GEMM cores' 256-wide tiles of the GEMM1 m-tiles.
-    return Stage2Config(
+    return Gemm2Config(
         block_m=block_m,
         block_n=256,
         use_nt=True,
@@ -1126,7 +1124,7 @@ def _small_m_stage2(block_m: int) -> Stage2Config:
 
 
 def _large_m_config(expert_waves: int = 1) -> MegaMoEConfig:
-    stage1 = Stage1Config(
+    gemm1 = Gemm1Config(
         sort_block_m=128,
         tile_n=512,
         num_waves=8,
@@ -1140,42 +1138,42 @@ def _large_m_config(expert_waves: int = 1) -> MegaMoEConfig:
         work_shards=4,
         payload_chunk_rows=384,
     )
-    stage2 = Stage2Config(
+    gemm2 = Gemm2Config(
         block_m=64,
         block_n=256,
         use_nt=False,
     )
-    return MegaMoEConfig(stage1=stage1, stage2=stage2, p2p_quant="fp8_blockwise_1x32")
+    return MegaMoEConfig(gemm1=gemm1, gemm2=gemm2, p2p_quant="fp8_blockwise_1x32")
 
 
 def _tune_v41_flash_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """EP4 DeepSeek-V4.1-Flash small-input kernel (96 experts per rank), measured on gfx950.
 
-    Knob meanings: FusedStage1Knobs / FusedStage2Knobs; the measurements behind each choice are in the PR.
+    Knob meanings: Gemm1Knobs / Gemm2Knobs; the measurements behind each choice are in the PR.
     """
     # Protocol knobs (direct done, the tok_done counters, BF16 head rows): the ranks of a launch may pick different
     # buckets, so every bucket sets the same values.
-    stage1 = replace(
-        config.fused_stage1,
+    gemm1 = replace(
+        config.gemm1_knobs,
         direct_done=8,
         tok_counters=True,
         bf16_head_tokens=4,
     )
     if bucket <= 4:
         # GEMM1 runs one round of tiles, so the GEMM2 epilogue and the combine's wait are the critical path.
-        stage1 = replace(stage1, g2_epi_lean=2, tok_done=True)
+        gemm1 = replace(gemm1, g2_epi_lean=2, tok_done=True)
     if bucket == 1:
         # Streamed W1 and head pointers in SGPRs: latency-bound K-loop.
         return replace(
             config,
-            stage1=replace(config.stage1, b_nt=3),
-            fused_stage1=replace(stage1, head_uniform=True),
+            gemm1=replace(config.gemm1, b_nt=3),
+            gemm1_knobs=replace(gemm1, head_uniform=True),
         )
-    config = replace(config, fused_stage1=stage1)
+    config = replace(config, gemm1_knobs=gemm1)
     if bucket == 512:
         # Early GEMM2 CTAs: the XGMI-bound GEMM2 scatter starts while GEMM1 still runs.
         return replace(
-            config, fused_stage2=replace(config.fused_stage2, early_k=2, early_p=8)
+            config, gemm2_knobs=replace(config.gemm2_knobs, early_k=2, early_p=8)
         )
     return config
 
@@ -1186,8 +1184,8 @@ def _unit_fresh(config: MegaMoEConfig, on: bool) -> MegaMoEConfig:
         return config
     return replace(
         config,
-        fused_stage1=replace(config.fused_stage1, unit_fresh=True),
-        fused_stage2=replace(config.fused_stage2, unit_fresh=True),
+        gemm1_knobs=replace(config.gemm1_knobs, unit_fresh=True),
+        gemm2_knobs=replace(config.gemm2_knobs, unit_fresh=True),
     )
 
 
@@ -1197,10 +1195,10 @@ def _epi_tight(config: MegaMoEConfig, on: bool) -> MegaMoEConfig:
         return config
     return replace(
         config,
-        fused_stage1=replace(
-            config.fused_stage1, epi_lean=config.fused_stage1.epi_lean | 16
+        gemm1_knobs=replace(
+            config.gemm1_knobs, epi_lean=config.gemm1_knobs.epi_lean | 16
         ),
-        fused_stage2=replace(config.fused_stage2, epi_vec=True),
+        gemm2_knobs=replace(config.gemm2_knobs, epi_vec=True),
     )
 
 
@@ -1212,7 +1210,7 @@ def _tune_v41_flash_ep4_large_base(config: MegaMoEConfig) -> MegaMoEConfig:
     so a launch of N rows runs the same schedule at any capacity >= N. The capacity only sizes buffers (pair-order
     buckets, row stamps, P2P rows), all inside the 32-bit buffer offsets up to 32768 (LargeMRuntime checks them).
 
-    Knob meanings: FusedStage1Knobs / FusedStage2Knobs; the measurements behind each choice are in the PR.
+    Knob meanings: Gemm1Knobs / Gemm2Knobs; the measurements behind each choice are in the PR.
     """
     # The dispatch is XGMI-bound: more producers, one row per destination, a presend while the plan runs, and early
     # GEMM2 CTAs keep the links busy; the tail-tile knobs cut padded GEMM rows; the lean / async knobs shorten the
@@ -1220,9 +1218,9 @@ def _tune_v41_flash_ep4_large_base(config: MegaMoEConfig) -> MegaMoEConfig:
     # bounded by the scale buffer (an unbounded masked read faults, e.g. EP2).
     return replace(
         config,
-        stage1=replace(config.stage1, b_nt=3),
-        fused_stage1=replace(
-            config.fused_stage1,
+        gemm1=replace(config.gemm1, b_nt=3),
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
             payload_min_blocks=8,
             batch_rows=True,
             short_tail_rows=32,
@@ -1249,8 +1247,8 @@ def _tune_v41_flash_ep4_large_base(config: MegaMoEConfig) -> MegaMoEConfig:
             early_clear=True,
             peer_hoist=True,
         ),
-        fused_stage2=replace(
-            config.fused_stage2,
+        gemm2_knobs=replace(
+            config.gemm2_knobs,
             xcd_chunk=32,
             row_align=128,
             scale_stage=True,
@@ -1275,7 +1273,7 @@ def _tune_v41_flash_ep4_large_base(config: MegaMoEConfig) -> MegaMoEConfig:
 PREFILL_MIN_BUCKET = 8192
 # The same for the EP4 layout itself.
 EP4_PREFILL_MIN_BUCKET = 4096
-# FusedStage1Knobs.shared_fused per bucket (A8W4: 96 producers, 40 ordered senders; A4W4: 64 producers).
+# Gemm1Knobs.shared_fused per bucket (A8W4: 96 producers, 40 ordered senders; A4W4: 64 producers).
 EP4_SHARED_PLANS = {
     4096: (64, 256, 512, 119, 1, 0, 95, 3, 119, 4, 0, 0, 0),
     8192: (64, 256, 512, 119, 2, 0, 95, 4, 119, 5, 0, 0, 0),
@@ -1283,7 +1281,7 @@ EP4_SHARED_PLANS = {
     32768: (64, 256, 512, 119, 2, 0, 95, 0, 119, 0, 0, 0, 0),
 }
 EP4_A4W4_SHARED_PLANS = {4096: (64, 256, 512, 151, 1, 0, 63, 2, 151, 2, 0, 0, 0)}
-# FusedStage1Knobs.shared_kernel_16ths per bucket (16: the kernel computes every row's shared expert).
+# Gemm1Knobs.shared_kernel_16ths per bucket (16: the kernel computes every row's shared expert).
 EP4_SHARED_KERNEL_16THS = {16384: 6, 32768: 6}
 
 
@@ -1315,18 +1313,18 @@ def _tune_v41_flash_ep4_large(
     config = _tune_v41_flash_ep4_large_base(config)
     config = replace(
         config,
-        fused_stage1=replace(
-            config.fused_stage1, xcd_n=True, ordered_rows=True, skew_gate=True
+        gemm1_knobs=replace(
+            config.gemm1_knobs, xcd_n=True, ordered_rows=True, skew_gate=True
         ),
-        fused_stage2=replace(
-            config.fused_stage2, early_p=7, early_p_base=config.fused_stage2.early_p
+        gemm2_knobs=replace(
+            config.gemm2_knobs, early_p=7, early_p_base=config.gemm2_knobs.early_p
         ),
     )
     if bucket >= 4096:
         config = replace(
             config,
-            stage1=replace(config.stage1, b_nt=0),
-            fused_stage2=replace(config.fused_stage2, m_group=16),
+            gemm1=replace(config.gemm1, b_nt=0),
+            gemm2_knobs=replace(config.gemm2_knobs, m_group=16),
         )
     if bucket >= (EP4_PREFILL_MIN_BUCKET if ep4 else PREFILL_MIN_BUCKET):
         # Link-bound launches (the return rows are 60% of the bytes a rank writes to its peers): a token's first
@@ -1336,8 +1334,8 @@ def _tune_v41_flash_ep4_large(
         # load round trips.
         config = replace(
             config,
-            fused_stage1=replace(
-                config.fused_stage1,
+            gemm1_knobs=replace(
+                config.gemm1_knobs,
                 hist_wave_groups=True,
                 plan_spread=True,
                 ordered_senders=40,
@@ -1350,8 +1348,8 @@ def _tune_v41_flash_ep4_large(
                 w_early=2,
                 trim_groups=True,
             ),
-            fused_stage2=replace(
-                config.fused_stage2, unit128=2, unit128_a_look=1, ret_merge=3
+            gemm2_knobs=replace(
+                config.gemm2_knobs, unit128=2, unit128_a_look=1, ret_merge=3
             ),
         )
     if ep4 and bucket >= EP4_PREFILL_MIN_BUCKET:
@@ -1364,9 +1362,9 @@ def _tune_v41_flash_ep4_large(
         # units are free only while the workgroups would wait for rows, the dense launches cost less a row beyond that.
         config = replace(
             config,
-            stage1=replace(config.stage1, num_dispatch_cu=96),
-            fused_stage1=replace(
-                config.fused_stage1,
+            gemm1=replace(config.gemm1, num_dispatch_cu=96),
+            gemm1_knobs=replace(
+                config.gemm1_knobs,
                 skew_den=32,
                 shared_fused=EP4_SHARED_PLANS.get(bucket, ()),
                 shared_kernel_16ths=EP4_SHARED_KERNEL_16THS.get(bucket, 16),
@@ -1382,12 +1380,10 @@ def _tune_v41_flash_ep2_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     # The EP4 tune and its launch protocol with 96 producer CTAs (the EP4 rule's 3 64-expert waves leave no
     # consumers).
     config = _tune_v41_flash_ep4_small(config, bucket)
-    config = replace(config, stage1=replace(config.stage1, num_dispatch_cu=96))
+    config = replace(config, gemm1=replace(config.gemm1, num_dispatch_cu=96))
     if bucket == 512:
         # Each of the 192 experts has about one m-tile, so no other tile rereads its weights: stream them.
-        config = replace(
-            config, fused_stage1=replace(config.fused_stage1, stream_w=True)
-        )
+        config = replace(config, gemm1_knobs=replace(config.gemm1_knobs, stream_w=True))
     return config
 
 
@@ -1426,15 +1422,15 @@ def _tune_v41_flash_ep2_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     config = _tune_v41_flash_ep4_large(
         config, max(bucket, PREFILL_MIN_BUCKET) if prefill else bucket, ep4=False
     )
-    config = replace(config, stage1=replace(config.stage1, num_dispatch_cu=96))
+    config = replace(config, gemm1=replace(config.gemm1, num_dispatch_cu=96))
     if prefill:
         config = replace(
             config,
-            fused_stage2=replace(
-                config.fused_stage2,
+            gemm2_knobs=replace(
+                config.gemm2_knobs,
                 ret_merge=EP2_RET_MERGE_ROWS,
                 early_p=(
-                    5 if bucket >= PREFILL_MIN_BUCKET else config.fused_stage2.early_p
+                    5 if bucket >= PREFILL_MIN_BUCKET else config.gemm2_knobs.early_p
                 ),
             ),
         )
@@ -1442,8 +1438,8 @@ def _tune_v41_flash_ep2_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
         shared = (64, 256, 512, 119, front, 0, 95, prod, 119, plan, mid, mid_units, 0)
         config = replace(
             config,
-            fused_stage1=replace(
-                config.fused_stage1,
+            gemm1_knobs=replace(
+                config.gemm1_knobs,
                 skew_den=32,
                 shared_fused=shared,
                 shared_kernel_16ths=16,
@@ -1464,11 +1460,11 @@ def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
         # The 1-token head schedule at 4 tokens too, whose grid is one CTA a CU as well.
         return replace(
             config,
-            fused_stage1=replace(config.fused_stage1, head_uniform=True),
+            gemm1_knobs=replace(config.gemm1_knobs, head_uniform=True),
         )
     if bucket == 512:
         # Later early-GEMM2 exit than EP4: twice the rows an expert keep GEMM1 longer on the critical path.
-        return replace(config, fused_stage2=replace(config.fused_stage2, early_p=12))
+        return replace(config, gemm2_knobs=replace(config.gemm2_knobs, early_p=12))
     return config
 
 
@@ -1487,9 +1483,9 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
     # comb_tok_wait lets a rank finish before its peers, so the runtime keeps its own payload arena.
     return replace(
         config,
-        stage1=replace(config.stage1, num_dispatch_cu=48 * expert_waves),
-        fused_stage1=replace(
-            config.fused_stage1,
+        gemm1=replace(config.gemm1, num_dispatch_cu=48 * expert_waves),
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
             merge_release=True,
             skip_payload_ready=True,
             dedup_rows=True,
@@ -1528,8 +1524,8 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
             claim_batch=True,
             w_early=2,
         ),
-        fused_stage2=replace(
-            config.fused_stage2,
+        gemm2_knobs=replace(
+            config.gemm2_knobs,
             row_align=128,
             scale_stage=True,
             a_dma_uniform=True,
@@ -1559,12 +1555,12 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
 # where a launch has few m-tiles; en_order 7 from 16 tokens (an expert's m-tiles read each weight tile together);
 # 32 producer CTAs at 32 tokens.
 _V41_FLASH_EP8_SMALL_KNOBS = {
-    8: {"stage1": {"grid_mult": 1}},
-    16: {"stage1": {"grid_mult": 1}, "fused_stage1": {"en_order": 7}},
-    32: {"stage1": {"num_dispatch_cu": 32}, "fused_stage1": {"en_order": 7}},
-    64: {"fused_stage1": {"en_order": 7}},
-    128: {"fused_stage1": {"en_order": 7}},
-    256: {"fused_stage1": {"en_order": 7}},
+    8: {"gemm1": {"grid_mult": 1}},
+    16: {"gemm1": {"grid_mult": 1}, "gemm1_knobs": {"en_order": 7}},
+    32: {"gemm1": {"num_dispatch_cu": 32}, "gemm1_knobs": {"en_order": 7}},
+    64: {"gemm1_knobs": {"en_order": 7}},
+    128: {"gemm1_knobs": {"en_order": 7}},
+    256: {"gemm1_knobs": {"en_order": 7}},
 }
 
 
@@ -1575,16 +1571,16 @@ _V41_FLASH_EP8_SMALL_KNOBS = {
 # without them, as the EP8 table; measured on gfx950, 4 ranks, the same kinds of routes.
 _V41_FLASH_EP4_SMALL_KNOBS = {
     32: {
-        "stage1": {"num_dispatch_cu": 32},
-        "fused_stage1": {"head_uniform": True, "en_order": 7},
+        "gemm1": {"num_dispatch_cu": 32},
+        "gemm1_knobs": {"head_uniform": True, "en_order": 7},
     },
     64: {
-        "stage1": {"num_dispatch_cu": 32},
-        "fused_stage1": {"head_uniform": True, "en_order": 7},
+        "gemm1": {"num_dispatch_cu": 32},
+        "gemm1_knobs": {"head_uniform": True, "en_order": 7},
     },
     128: {
-        "stage1": {"num_dispatch_cu": 96},
-        "fused_stage1": {"head_uniform": True, "en_order": 7},
+        "gemm1": {"num_dispatch_cu": 96},
+        "gemm1_knobs": {"head_uniform": True, "en_order": 7},
     },
 }
 
@@ -1592,8 +1588,8 @@ _V41_FLASH_EP4_SMALL_KNOBS = {
 # The V4.1-Flash hot-expert knobs (with en_order 7) EP8 V4-Pro, Kimi-K2.6 A8W4 and R1 / V3 take at 256 and 512
 # tokens.
 _EP8_SMALL_HOT = {
-    "fused_stage1": {"en_order": 7, "n_major": 2},
-    "fused_stage2": {"comb_fp8_flat": True, "wide_fp8": True},
+    "gemm1_knobs": {"en_order": 7, "n_major": 2},
+    "gemm2_knobs": {"comb_fp8_flat": True, "wide_fp8": True},
 }
 # Per-bucket small-input knobs of EP8 DeepSeek-V4-Pro A8W4 (48 experts a rank, top-6) on top of the EP8 V4.1-Flash
 # tune (whose BF16 head rows change the outputs of zipf and hot-expert routes from 64 tokens: fewer FP8 rounding
@@ -1602,20 +1598,20 @@ _EP8_SMALL_HOT = {
 # units than CTAs does not run them in a second round; at 512 tokens also g1_pair over n_major halves, which needs
 # early GEMM2 CTAs (early_k 2 / early_p 12).
 _V4_PRO_EP8_SMALL_KNOBS = {
-    1: {"fused_stage1": {"g2_steal": True}},
-    4: {"stage1": {"num_dispatch_cu": 96}, "fused_stage1": {"g2_steal": True}},
-    **{bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 64, 128)},
-    32: {"fused_stage1": {"en_order": 7, "g2_steal": True}},
+    1: {"gemm1_knobs": {"g2_steal": True}},
+    4: {"gemm1": {"num_dispatch_cu": 96}, "gemm1_knobs": {"g2_steal": True}},
+    **{bucket: {"gemm1_knobs": {"en_order": 7}} for bucket in (16, 64, 128)},
+    32: {"gemm1_knobs": {"en_order": 7, "g2_steal": True}},
     256: _EP8_SMALL_HOT,
     512: {
-        "fused_stage1": {
-            **_EP8_SMALL_HOT["fused_stage1"],
+        "gemm1_knobs": {
+            **_EP8_SMALL_HOT["gemm1_knobs"],
             "g1_pair": True,
             "n_major_halves": True,
             "g2_steal": True,
         },
-        "fused_stage2": {
-            **_EP8_SMALL_HOT["fused_stage2"],
+        "gemm2_knobs": {
+            **_EP8_SMALL_HOT["gemm2_knobs"],
             "comb_hot_reducers": 512,
             "early_k": 2,
             "early_p": 12,
@@ -1630,12 +1626,12 @@ _V4_PRO_EP8_SMALL_KNOBS = {
 # the table, bit for bit, and ranks of a launch may pick different buckets. 512 tokens run no early GEMM2 CTAs
 # (V4-Pro's 512 bucket keeps them for g1_pair).
 _K26_EP8_SMALL_KNOBS = {
-    **{bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
+    **{bucket: {"gemm1_knobs": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
     256: _EP8_SMALL_HOT,
     512: {
-        "fused_stage1": _EP8_SMALL_HOT["fused_stage1"],
-        "fused_stage2": {
-            **_EP8_SMALL_HOT["fused_stage2"],
+        "gemm1_knobs": _EP8_SMALL_HOT["gemm1_knobs"],
+        "gemm2_knobs": {
+            **_EP8_SMALL_HOT["gemm2_knobs"],
             "comb_hot_reducers": 512,
             "early_k": 0,
             "early_p": 8,
@@ -1648,15 +1644,15 @@ def _with_bucket_knobs(config: MegaMoEConfig, knobs: dict | None) -> MegaMoEConf
     """``config`` with one bucket's entry of a per-bucket knob table (group -> field -> value)."""
     if not knobs:
         return config
-    stage1 = replace(config.stage1, **knobs.get("stage1", {}))
+    gemm1 = replace(config.gemm1, **knobs.get("gemm1", {}))
     return replace(
         config,
-        stage1=stage1,
-        stage2=replace(
-            config.stage2, block_m=stage1.sort_block_m, **knobs.get("stage2", {})
+        gemm1=gemm1,
+        gemm2=replace(
+            config.gemm2, block_m=gemm1.sort_block_m, **knobs.get("gemm2", {})
         ),
-        fused_stage1=replace(config.fused_stage1, **knobs.get("fused_stage1", {})),
-        fused_stage2=replace(config.fused_stage2, **knobs.get("fused_stage2", {})),
+        gemm1_knobs=replace(config.gemm1_knobs, **knobs.get("gemm1_knobs", {})),
+        gemm2_knobs=replace(config.gemm2_knobs, **knobs.get("gemm2_knobs", {})),
     )
 
 
@@ -1672,12 +1668,12 @@ def _tune_v41_flash_draft_small(
     BF16_RETURN_LAYOUTS): MXFP8 activations, FP4 weights and a BF16 return.
 
     The 1024 bucket (the 1024-token runtime, SMALL_M_LAYOUT_MAX_MTPR) takes the 512 bucket's knobs (its early GEMM2
-    claim); its stage geometry (_small_m_stage1 / _small_m_stage2) is the 512 bucket's already.
+    claim); its tile geometry (_small_m_gemm1 / _small_m_gemm2) is the 512 bucket's already.
     """
     tune = _tune_v41_flash_ep8_small if world_size == 8 else _tune_v41_flash_ep4_small
     config = tune(config, min(bucket, SMALL_M_MAX_MTPR))
     return replace(
-        config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
+        config, gemm1_knobs=replace(config.gemm1_knobs, bf16_rows_always=True)
     )
 
 
@@ -1714,16 +1710,16 @@ def _tune_v41_flash_ep8_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     # comb_tok_wait off: a runtime whose ranks can end apart keeps its own route-major payload (GiBs per GPU).
     config = replace(
         config,
-        stage1=replace(config.stage1, b_nt=0),
-        fused_stage1=replace(
-            config.fused_stage1,
+        gemm1=replace(config.gemm1, b_nt=0),
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
             xcd_n=True,
             ordered_rows=True,
             skew_gate=True,
             big_tokens=3072,
         ),
-        fused_stage2=replace(
-            config.fused_stage2,
+        gemm2_knobs=replace(
+            config.gemm2_knobs,
             m_group=16,
             early_p=7,
             early_p_base=16,
@@ -1734,8 +1730,8 @@ def _tune_v41_flash_ep8_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
     if bucket >= EP8_PREFILL_MIN_BUCKET:
         config = replace(
             config,
-            fused_stage1=replace(
-                config.fused_stage1,
+            gemm1_knobs=replace(
+                config.gemm1_knobs,
                 plan_spread=True,
                 a_look=True,
                 final_a_align=True,
@@ -1746,12 +1742,12 @@ def _tune_v41_flash_ep8_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
                 w_early=2,
                 trim_groups=True,
             ),
-            fused_stage2=replace(config.fused_stage2, unit128=2, unit128_a_look=1),
+            gemm2_knobs=replace(config.gemm2_knobs, unit128=2, unit128_a_look=1),
         )
     config = replace(
         config,
-        fused_stage1=replace(
-            config.fused_stage1,
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
             shared_fused=_ep8_shared_fused(bucket, (2048, 4096, 8192)),
             # At 8192 the kernel computes 4/16 of the rows' shared expert, the dense launches the rest (1%).
             shared_kernel_16ths=4 if bucket == 8192 else 16,
@@ -1769,7 +1765,7 @@ def _tune_v41_flash_ep8_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
     """
     if bucket == 1:
         # Cached W1 (b_nt 0) instead of the EP4 1-token tune's streamed W1.
-        return replace(config, stage1=replace(config.stage1, b_nt=0))
+        return replace(config, gemm1=replace(config.gemm1, b_nt=0))
     if bucket in (256, 512):
         # Run-time per rank, so a launch without a hot expert keeps the m-tile schedule.
         # A rank with a hot expert (dozens of m-tiles) runs its units column by column, so the expert's tiles read
@@ -1784,8 +1780,8 @@ def _tune_v41_flash_ep8_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
         # At the 512 bucket every rank does, and the last workgroup publishes its flag before it zeroes the counters.
         return replace(
             config,
-            fused_stage1=replace(
-                config.fused_stage1,
+            gemm1_knobs=replace(
+                config.gemm1_knobs,
                 n_major=2,
                 g1_pair=pair,
                 g1_pair_first=pair,
@@ -1795,8 +1791,8 @@ def _tune_v41_flash_ep8_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
                 shared_dispatch_xcd=pair,
                 shared_tile=(128, 64, 128) if pair else (),
             ),
-            fused_stage2=replace(
-                config.fused_stage2,
+            gemm2_knobs=replace(
+                config.gemm2_knobs,
                 comb_fp8_flat=True,
                 wide_fp8=True,
                 comb_hot_reducers=512 if pair else 0,
@@ -1819,24 +1815,22 @@ def _tune_v41_flash_ep8_small_512(
     """
     config = replace(
         config,
-        fused_stage1=replace(
-            config.fused_stage1, local_counts=True, prod_cnt_first=True
-        ),
-        fused_stage2=replace(config.fused_stage2, g2_spread=True),
+        gemm1_knobs=replace(config.gemm1_knobs, local_counts=True, prod_cnt_first=True),
+        gemm2_knobs=replace(config.gemm2_knobs, g2_spread=True),
     )
     if bucket not in (256, 512):
         return config
     if quant == "a8w4":
         config = replace(
             config,
-            fused_stage2=replace(
-                config.fused_stage2, comb_reducers=512, comb_flag_first=True
+            gemm2_knobs=replace(
+                config.gemm2_knobs, comb_reducers=512, comb_flag_first=True
             ),
         )
     return replace(
         config,
-        fused_stage1=replace(
-            config.fused_stage1,
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
             epi_tight=27 if (bucket, quant) == (256, "a4w4") else 11,
             g1_cache_follow=True,
         ),
@@ -1851,8 +1845,8 @@ def _tune_v41_flash_ep8_a8w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
         return config
     return replace(
         config,
-        fused_stage1=replace(
-            config.fused_stage1,
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
             n_major=2,
             n_major_halves=True,
             # The FP8 pair unit, in the kernel with the shared expert only.
@@ -1864,8 +1858,8 @@ def _tune_v41_flash_ep8_a8w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
             shared_dispatch_xcd=True,
             shared_tile=(128, 64, 128),
         ),
-        fused_stage2=replace(
-            config.fused_stage2,
+        gemm2_knobs=replace(
+            config.gemm2_knobs,
             comb_fp8_flat=True,
             wide_fp8=True,
             comb_hot_reducers=512,
@@ -1889,28 +1883,28 @@ def _tune_v41_flash_ep8_small_256_of_512(
     if quant != "a4w4":
         return replace(
             config_512,
-            fused_stage1=replace(
-                config_512.fused_stage1,
-                en_order=config.fused_stage1.en_order,
+            gemm1_knobs=replace(
+                config_512.gemm1_knobs,
+                en_order=config.gemm1_knobs.en_order,
                 # The pair unit loses at 320 / 376 rows when every rank has a hot expert.
                 g1_pair=False,
                 g1_pair_first=False,
                 sh_slice_w=0,
             ),
         )
-    shared = config_512.fused_stage1
+    shared = config_512.gemm1_knobs
     return replace(
         config,
-        fused_stage1=replace(
-            config.fused_stage1,
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
             shared_dispatch_cu=shared.shared_dispatch_cu,
             shared_dispatch_xcd=shared.shared_dispatch_xcd,
             shared_tile=shared.shared_tile,
         ),
-        fused_stage2=replace(
-            config.fused_stage2,
-            comb_reducers=config_512.fused_stage2.comb_reducers,
-            comb_flag_first=config_512.fused_stage2.comb_flag_first,
+        gemm2_knobs=replace(
+            config.gemm2_knobs,
+            comb_reducers=config_512.gemm2_knobs.comb_reducers,
+            comb_flag_first=config_512.gemm2_knobs.comb_flag_first,
         ),
     )
 
@@ -1935,14 +1929,14 @@ def _tune_v41_flash_ep8_a4w4_large(
         # expert (a hot expert's counter held the launch gate) and the early workgroups leave GEMM1 after 5/16 of it.
         return replace(
             config,
-            fused_stage1=replace(
-                config.fused_stage1,
+            gemm1_knobs=replace(
+                config.gemm1_knobs,
                 payload_min_blocks=4,
                 hist_wave_groups=True,
                 shared_fused=_ep8_shared_fused(bucket, (4096,)),
                 shared_kernel_16ths=16,
             ),
-            fused_stage2=replace(config.fused_stage2, early_p=5),
+            gemm2_knobs=replace(config.gemm2_knobs, early_p=5),
         )
     # Up to 1024 rows an expert has about one m-tile, so every W1 stripe is read from DRAM once: streamed W1
     # (b_nt 3), and the plan's tile loop spread over the wave (a hot expert's tiles no longer hold every rank's GEMM1).
@@ -1950,9 +1944,9 @@ def _tune_v41_flash_ep8_a4w4_large(
     # the presend before the plan (presend_all_tokens): the 63 ordered senders needed until 100 us of a 350 us launch.
     config = replace(
         config,
-        stage1=replace(config.stage1, b_nt=3),
-        fused_stage1=replace(
-            config.fused_stage1,
+        gemm1=replace(config.gemm1, b_nt=3),
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
             plan_spread=True,
             multi_tile_cached_w=True,
             presend_all_tokens=1024,
@@ -1967,7 +1961,7 @@ def _tune_v41_flash_ep8_a4w4_large(
             w_early=2,
             trim_groups=True,
         ),
-        fused_stage2=replace(config.fused_stage2, meta_batch=True),
+        gemm2_knobs=replace(config.gemm2_knobs, meta_batch=True),
     )
     # The smallest capacity alone starts the combine per token (a knob of the runtime) and launches without the
     # handshake and the count round, which the count-in-LDS launch gate needs. Every capacity: two waves share a
@@ -1976,8 +1970,8 @@ def _tune_v41_flash_ep8_a4w4_large(
     senders = _ep8_decode_senders(mtpr, 40)
     config = replace(
         config,
-        fused_stage1=replace(
-            config.fused_stage1,
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
             free_launch=free,
             early_counts=free,
             exact_chunks=True,
@@ -2017,8 +2011,8 @@ def _tune_v41_flash_ep8_a4w4_large(
         # the skewed schedule runs those m-tiles as 128-row GEMM2 units (half the claims, closes and store drains
         # per row), and its early workgroups leave GEMM1 for GEMM2 after 5/16 of it. Other ranks keep the 64-row
         # walk.
-        fused_stage2=replace(
-            config.fused_stage2,
+        gemm2_knobs=replace(
+            config.gemm2_knobs,
             comb_tok_wait=free,
             # Four waves a token on the per-token combine: a token's reduce is one load round.
             comb_split=4 if free else 2,
@@ -2054,8 +2048,8 @@ def _tune_v41_flash_ep8_a8w4_large(
     # the bytes: 48 ordered senders, one row at a time.
     return replace(
         config,
-        fused_stage1=replace(
-            config.fused_stage1,
+        gemm1_knobs=replace(
+            config.gemm1_knobs,
             epi_lean=27,
             claim_under=2,
             presend_order=(senders, 1, 8) if senders else (),
@@ -2078,7 +2072,7 @@ def _tune_v41_flash_ep8_a8w4_large(
             ),
             shared_fused_skew=(0, 0) if mtpr <= 1024 else (),
         ),
-        fused_stage2=replace(config.fused_stage2, early_p=5, early_p_base=early_p_base),
+        gemm2_knobs=replace(config.gemm2_knobs, early_p=5),
     )
 
 
@@ -2089,8 +2083,8 @@ def _tune_v41_flash_ep4_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
         # Streamed weights (an expert has about one m-tile) and later early-GEMM2 exit: 436 -> 412 us.
         return replace(
             config,
-            fused_stage1=replace(config.fused_stage1, stream_w=True),
-            fused_stage2=replace(config.fused_stage2, early_p=6),
+            gemm1_knobs=replace(config.gemm1_knobs, stream_w=True),
+            gemm2_knobs=replace(config.gemm2_knobs, early_p=6),
         )
     return config
 
@@ -2104,15 +2098,15 @@ def _tune_v41_flash_ep4_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMo
         # 8192 rows the dense launches are as fast or faster).
         return replace(
             config,
-            stage1=replace(config.stage1, b_nt=0, num_dispatch_cu=64),
-            fused_stage1=replace(
-                config.fused_stage1,
+            gemm1=replace(config.gemm1, b_nt=0, num_dispatch_cu=64),
+            gemm1_knobs=replace(
+                config.gemm1_knobs,
                 shared_fused=EP4_A4W4_SHARED_PLANS.get(bucket, ()),
                 shared_kernel_16ths=16,
             ),
-            fused_stage2=replace(
-                config.fused_stage2,
-                early_p=5 if config.fused_stage1.ordered_rows else 2,
+            gemm2_knobs=replace(
+                config.gemm2_knobs,
+                early_p=5 if config.gemm1_knobs.ordered_rows else 2,
                 early_p_base=2,
             ),
         )
@@ -2125,7 +2119,7 @@ def _tune_v41_flash_ep2_a4w4_small(config: MegaMoEConfig, bucket: int) -> MegaMo
     """
     if bucket == 1:
         # Cached W1 (b_nt 0): 41.4 -> 39.6 us.
-        return replace(config, stage1=replace(config.stage1, b_nt=0))
+        return replace(config, gemm1=replace(config.gemm1, b_nt=0))
     return config
 
 
@@ -2138,18 +2132,18 @@ def _tune_v41_flash_ep2_a4w4_large(config: MegaMoEConfig, bucket: int) -> MegaMo
     # expert cost a shared_in call 0.3-2.4% with every plan tried: the dense launches stay there.
     config = replace(
         config,
-        fused_stage1=replace(config.fused_stage1, presend_experts=16),
-        fused_stage2=replace(config.fused_stage2, early_p=7),
+        gemm1_knobs=replace(config.gemm1_knobs, presend_experts=16),
+        gemm2_knobs=replace(config.gemm2_knobs, early_p=7),
     )
     if bucket == 32768:
         config = replace(
-            config, fused_stage1=replace(config.fused_stage1, shared_fused=())
+            config, gemm1_knobs=replace(config.gemm1_knobs, shared_fused=())
         )
     if bucket == 16384:
         # The kernel computes 6/16 of a shared_in call's rows, the dense launches the rest: 0-2% of such a call
         # (uniform routing lost 1-2% to the dense launches with every row in the kernel).
         config = replace(
-            config, fused_stage1=replace(config.fused_stage1, shared_kernel_16ths=6)
+            config, gemm1_knobs=replace(config.gemm1_knobs, shared_kernel_16ths=6)
         )
     return config
 
@@ -2180,7 +2174,7 @@ def _tune_a4w4_v4_pro_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig
     config = _tune_v41_flash_ep8_small(config, bucket)
     if bucket == 1:
         # Cached W1 (measured +2-3%).
-        config = replace(config, stage1=replace(config.stage1, b_nt=0))
+        config = replace(config, gemm1=replace(config.gemm1, b_nt=0))
     return config
 
 
@@ -2202,9 +2196,7 @@ def _tune_a4w4_large(
         return _tune_v4_pro_large(config, bucket)
     if layout == K3_EP8_LAYOUT:
         # The K-half-major GEMM1 pipe (outputs unchanged bit for bit).
-        return replace(
-            config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True)
-        )
+        return replace(config, gemm1_knobs=replace(config.gemm1_knobs, khalf_pipe=True))
     if layout in (V4_PRO_EP4_LAYOUT, V4_PRO_EP2_LAYOUT):
         return _tune_v4_pro_narrow_large(config, layout, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
@@ -2218,10 +2210,10 @@ def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
     """EP8 DeepSeek-V4-Pro A8W4 large-input knobs on top of _tune_ep8_h7168_large (outputs unchanged bit for bit)."""
     return replace(
         config,
-        fused_stage1=replace(
-            config.fused_stage1, khalf_pipe=True, xcd_n2=True, claim_pre=True
+        gemm1_knobs=replace(
+            config.gemm1_knobs, khalf_pipe=True, xcd_n2=True, claim_pre=True
         ),
-        fused_stage2=replace(config.fused_stage2, unit128_pre=True),
+        gemm2_knobs=replace(config.gemm2_knobs, unit128_pre=True),
     )
 
 
@@ -2249,10 +2241,10 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     config = _tune_v41_flash_ep4_large_base(config)
     config = replace(
         config,
-        stage1=replace(config.stage1, b_nt=0),
-        fused_stage1=replace(config.fused_stage1, fold_tail=0, mid_tail_rows=0),
-        fused_stage2=replace(
-            config.fused_stage2,
+        gemm1=replace(config.gemm1, b_nt=0),
+        gemm1_knobs=replace(config.gemm1_knobs, fold_tail=0, mid_tail_rows=0),
+        gemm2_knobs=replace(
+            config.gemm2_knobs,
             fold_tail=0,
             nt_single=False,
             ascale_lds=False,
@@ -2262,10 +2254,10 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     # Measured (A4W4, routes suite): 4 payload producers a destination at least, and GEMM2 CTAs leaving GEMM1
     # after 2/16 of its work from 8192 rows, gain 1-3% at 8192 / 16384 rows and match 8 / 4 elsewhere.
     config = replace(
-        config, fused_stage1=replace(config.fused_stage1, payload_min_blocks=4)
+        config, gemm1_knobs=replace(config.gemm1_knobs, payload_min_blocks=4)
     )
     if bucket >= 8192:
-        config = replace(config, fused_stage2=replace(config.fused_stage2, early_p=2))
+        config = replace(config, gemm2_knobs=replace(config.gemm2_knobs, early_p=2))
     return config
 
 
@@ -2277,7 +2269,7 @@ def _tune_v4_pro_narrow_large(
     """
     config = _tune_v4_pro_large(config, bucket)
     if layout == V4_PRO_EP2_LAYOUT:
-        config = replace(config, stage1=replace(config.stage1, num_dispatch_cu=96))
+        config = replace(config, gemm1=replace(config.gemm1, num_dispatch_cu=96))
     return config
 
 
@@ -2288,15 +2280,15 @@ def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """
     config = _tune_v41_flash_ep4_small(config, bucket)
     config = replace(
-        config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
+        config, gemm1_knobs=replace(config.gemm1_knobs, bf16_rows_always=True)
     )
     if bucket == 128:
         # The decode points (96-152 rows a rank): cached W1, and GEMM2 CTAs leaving GEMM1 after 2/16 of its work
         # so the GEMM2 scatter overlaps it: 1-8% at the c140 / c150 points.
         config = replace(
             config,
-            stage1=replace(config.stage1, b_nt=0),
-            fused_stage2=replace(config.fused_stage2, early_k=2, early_p=2),
+            gemm1=replace(config.gemm1, b_nt=0),
+            gemm2_knobs=replace(config.gemm2_knobs, early_k=2, early_p=2),
         )
     return config
 
@@ -2307,7 +2299,7 @@ def _tune_m31_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """
     config = _tune_v41_flash_ep8_small(config, bucket)
     return replace(
-        config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
+        config, gemm1_knobs=replace(config.gemm1_knobs, bf16_rows_always=True)
     )
 
 
@@ -2337,16 +2329,16 @@ EP2_DRAFT_BIG_TOKENS = 3072
 #   - 512 tokens: GEMM1 pair units with column halves (on the tune's early GEMM2 CTAs), GEMM2 stealing across XCDs
 #     and 512 hot-combine reducers.
 _R1_EP8_SMALL_KNOBS = {
-    **{bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
+    **{bucket: {"gemm1_knobs": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
     256: _EP8_SMALL_HOT,
     512: {
-        "fused_stage1": {
-            **_EP8_SMALL_HOT["fused_stage1"],
+        "gemm1_knobs": {
+            **_EP8_SMALL_HOT["gemm1_knobs"],
             "g1_pair": True,
             "n_major_halves": True,
             "g2_steal": True,
         },
-        "fused_stage2": {**_EP8_SMALL_HOT["fused_stage2"], "comb_hot_reducers": 512},
+        "gemm2_knobs": {**_EP8_SMALL_HOT["gemm2_knobs"], "comb_hot_reducers": 512},
     },
 }
 
@@ -2365,7 +2357,7 @@ def _tune_r1_ep8_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfi
     for bit.
     """
     config = _tune_ep8_h7168_large(config, expert_waves)
-    config = replace(config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True))
+    config = replace(config, gemm1_knobs=replace(config.gemm1_knobs, khalf_pipe=True))
     return _epi_tight(config, True)
 
 
@@ -2376,11 +2368,11 @@ def _tune_r1_ep8_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfi
 #   - at 256 and 512 tokens: the hot-expert knobs of _EP8_SMALL_HOT (n_major 2, flat FP8 combine loads, wide FP8
 #     stores), at 512 without its en_order.
 _K3_EP8_SMALL_KNOBS = {
-    **{bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
+    **{bucket: {"gemm1_knobs": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
     256: _EP8_SMALL_HOT,
     512: {
-        "fused_stage1": {"n_major": 2},
-        "fused_stage2": _EP8_SMALL_HOT["fused_stage2"],
+        "gemm1_knobs": {"n_major": 2},
+        "gemm2_knobs": _EP8_SMALL_HOT["gemm2_knobs"],
     },
 }
 
@@ -2402,13 +2394,13 @@ def _tune_kimi_k3_ep8_large(
     GEMM2 units that need it.
     """
     config = _tune_ep8_h7168_large(config, expert_waves)
-    config = replace(config, fused_stage1=replace(config.fused_stage1, xcd_n2=True))
+    config = replace(config, gemm1_knobs=replace(config.gemm1_knobs, xcd_n2=True))
     if mtpr < MAX_MTPR_CLASS:
         return config
     return replace(
         config,
-        fused_stage2=replace(
-            config.fused_stage2, skip_pad=False, unit128=0, unit128_a_look=0
+        gemm2_knobs=replace(
+            config.gemm2_knobs, skip_pad=False, unit128=0, unit128_a_look=0
         ),
     )
 
@@ -2437,13 +2429,13 @@ def _default_fused_config(
     if mtpr > small_m_max_mtpr(world_size, experts_per_rank, model_dim, inter_dim):
         config = _tune_v4_pro_large(_large_m_config(expert_waves), bucket)
         config = replace(
-            config, fused_stage2=replace(config.fused_stage2, skip_pad=False)
+            config, gemm2_knobs=replace(config.gemm2_knobs, skip_pad=False)
         )
     else:
         block_m = _small_m_block_m(bucket, world_size)
         config = MegaMoEConfig(
-            stage1=_small_m_stage1(bucket, block_m, expert_waves),
-            stage2=_small_m_stage2(block_m),
+            gemm1=_small_m_gemm1(bucket, block_m, expert_waves),
+            gemm2=_small_m_gemm2(block_m),
             p2p_quant="none",
         )
         tune = (
@@ -2452,10 +2444,10 @@ def _default_fused_config(
         config = tune(config, min(bucket, SMALL_M_MAX_MTPR))
         if topk > 8:
             config = replace(
-                config, fused_stage1=replace(config.fused_stage1, tok_done=False)
+                config, gemm1_knobs=replace(config.gemm1_knobs, tok_done=False)
             )
     if expert_waves > 2:
-        config = replace(config, stage1=replace(config.stage1, num_dispatch_cu=96))
+        config = replace(config, gemm1=replace(config.gemm1, num_dispatch_cu=96))
     return config
 
 
@@ -2495,8 +2487,8 @@ def _fused_config(
             if draft_ep2:
                 config = replace(
                     config,
-                    fused_stage1=replace(
-                        config.fused_stage1, big_tokens=EP2_DRAFT_BIG_TOKENS
+                    gemm1_knobs=replace(
+                        config.gemm1_knobs, big_tokens=EP2_DRAFT_BIG_TOKENS
                     ),
                 )
         elif layout == V41_FLASH_EP8_LAYOUT:
@@ -2512,7 +2504,7 @@ def _fused_config(
                 # Measured (routes suite): GEMM2 CTAs leaving GEMM1 after 8/16 of its work, not 2/16, gain 5-6% at
                 # 8192 / 16384 rows (the A8W4 GEMM1 is the longer one).
                 return replace(
-                    config, fused_stage2=replace(config.fused_stage2, early_p=8)
+                    config, gemm2_knobs=replace(config.gemm2_knobs, early_p=8)
                 )
             return config
         if quant == "a4w4":
@@ -2521,7 +2513,7 @@ def _fused_config(
                 # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768
                 # give more m-blocks than those bytes hold.
                 return replace(
-                    config, fused_stage2=replace(config.fused_stage2, skip_pad=False)
+                    config, gemm2_knobs=replace(config.gemm2_knobs, skip_pad=False)
                 )
             return config
         if layout in (K26_EP8_LAYOUT, V4_PRO_EP8_LAYOUT):
@@ -2536,8 +2528,8 @@ def _fused_config(
         return config
     block_m = _small_m_block_m(bucket, world_size)
     config = MegaMoEConfig(
-        stage1=_small_m_stage1(bucket, block_m, expert_waves),
-        stage2=_small_m_stage2(block_m),
+        gemm1=_small_m_gemm1(bucket, block_m, expert_waves),
+        gemm2=_small_m_gemm2(block_m),
         p2p_quant="none",
     )
     if layout == V41_FLASH_EP4_LAYOUT:
@@ -2604,8 +2596,8 @@ def large_m_bf16_wire(config: MegaMoEConfig) -> MegaMoEConfig:
     return replace(
         config,
         p2p_quant=P2P_QUANT_NONE,
-        fused_stage2=replace(
-            config.fused_stage2,
+        gemm2_knobs=replace(
+            config.gemm2_knobs,
             scale_stage=False,
             fold_tail=0,
             unit128=0,

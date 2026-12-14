@@ -33,7 +33,7 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
     mfma_amajor, async_a_copy, trb_rsrc, tib_rsrc, indirect_input, pair_k, narrow_final_a, tile_zero=False,
     row_map=None, w_early=False, m_groups=0, khalf=False, under=None):
 # fmt: on
-    # under: (thread 0's call before the last K-step barrier, ...), see FusedStage1Knobs.claim_under.
+    # under: (thread 0's call before the last K-step barrier, ...), see Gemm1Knobs.claim_under.
     # m_groups: only the tile's first m_groups 16-row groups hold real rows; the K-steps skip the others' A reads
     # and MFMAs (their outputs are those of zero accumulators).
     assert not m_groups or (pipe_weights and mfma_amajor and not pair_k and 0 < m_groups < M_REPEAT)

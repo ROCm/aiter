@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2025-2026 FlyDSL Project Contributors
-"""GEMM2 compute for fused MegaMoE v2 stage2."""
+"""GEMM2 compute of the fused MegaMoEV2 kernels."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx

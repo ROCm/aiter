@@ -36,9 +36,9 @@ SHAPES = {
 TABLES = {"ep8": "_V41_FLASH_EP8_SMALL_KNOBS", "ep4": "_V41_FLASH_EP4_SMALL_KNOBS"}
 # Knobs a table may set: scheduling, grid, cache policy and the GEMM2 epilogue / early exit.
 ALLOWED = {
-    "stage1": {"grid_mult", "num_dispatch_cu", "b_nt"},
-    "fused_stage1": {"g2_epi_lean", "head_uniform", "en_order"},
-    "fused_stage2": {"early_k"},
+    "gemm1": {"grid_mult", "num_dispatch_cu", "b_nt"},
+    "gemm1_knobs": {"g2_epi_lean", "head_uniform", "en_order"},
+    "gemm2_knobs": {"early_k"},
 }
 
 
@@ -68,7 +68,7 @@ def test_tables_set_only_schedule_knobs(layout):
         assert bucket in FUSED_TOKEN_BUCKETS and bucket <= cfg.SMALL_M_MAX_MTPR, bucket
         for group, knobs in entry.items():
             assert set(knobs) <= ALLOWED[group], (bucket, group, knobs)
-        assert 0 <= entry.get("fused_stage1", {}).get("en_order", 0) < 8
+        assert 0 <= entry.get("gemm1_knobs", {}).get("en_order", 0) < 8
 
 
 @pytest.mark.parametrize("mtpr", (256, 512))
@@ -84,12 +84,12 @@ def test_tables_change_only_their_buckets_and_knobs(layout, mtpr):
         if entry is None:
             assert tuned == base[bucket], bucket
             continue
-        for group in ("stage1", "fused_stage1", "fused_stage2"):
+        for group in ("gemm1", "gemm1_knobs", "gemm2_knobs"):
             a, b = getattr(base[bucket], group), getattr(tuned, group)
             for field in type(a).__dataclass_fields__:
                 expect = entry.get(group, {}).get(field, getattr(a, field))
                 assert getattr(b, field) == expect, (bucket, group, field)
-        assert tuned.stage2 == base[bucket].stage2, bucket
+        assert tuned.gemm2 == base[bucket].gemm2, bucket
         assert tuned.p2p_quant == base[bucket].p2p_quant, bucket
 
 
@@ -98,7 +98,7 @@ def test_tables_change_only_their_buckets_and_knobs(layout, mtpr):
 def test_buckets_share_one_protocol(layout, mtpr):
     protocols = set()
     for bucket in _buckets(mtpr):
-        k = select_fused_config(bucket, mtpr, **SHAPES[layout]).fused_stage1
+        k = select_fused_config(bucket, mtpr, **SHAPES[layout]).gemm1_knobs
         protocols.add(
             (
                 bool(k.direct_done),

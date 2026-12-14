@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""MegaMoEV2 ``shared_in`` (DeepSeek-V4.1-Flash's FP8 shared expert) on gfx950: which calls compute it in a kernel
+"""MegaMoEV2 ``shared_in`` (an MXFP8 shared expert computed in the kernels) on gfx950: which calls compute it in a kernel
 and which run it dense, the input contract and the AOT declarations -- no GPU needed.
 
 The kernels' numbers (bit for bit ``routed + shared_in.dense()``) are checked on GPUs by
-op_tests/test_mega_moe_v41_shared.py (the tiles against the dense launches, one GPU) and
+op_tests/test_mega_moe_shared_expert.py (the tiles against the dense launches, one GPU) and
 op_tests/multigpu_tests/test_mega_moe_v2.py --suite routes --network v41_flash (its [SHARED_IN] check).
 """
 
@@ -22,8 +22,7 @@ import torch
 
 from aiter.aot.flydsl import aot_cache
 from aiter.aot.flydsl.sources import AOT_CACHES, ENV_NOT_CODE
-from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2
-from aiter.ops.flydsl.kernels.mega_moe import v41_shared_expert as v41
+from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2, shared_expert
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
     ROUTE_LARGE_M,
@@ -77,16 +76,16 @@ def _shared(rows, *, dense=None, model_dim=MODEL_DIM, inter_dim=INTER_DIM, devic
     ],
 )
 def test_only_v41_flash_main_layouts(layout, expected):
-    assert v41.v41_shared_in_layout(*layout) is expected
+    assert shared_expert.shared_in_layout(*layout) is expected
 
 
 def test_env_switch(monkeypatch):
-    monkeypatch.delenv(v41.V41_SHARED_ENV, raising=False)
-    assert v41.v41_shared_enabled()
-    monkeypatch.setenv(v41.V41_SHARED_ENV, "0")
-    assert not v41.v41_shared_enabled()
-    monkeypatch.setenv(v41.V41_SHARED_ENV, "1")
-    assert v41.v41_shared_enabled()
+    monkeypatch.delenv(shared_expert.SHARED_IN_ENV, raising=False)
+    assert shared_expert.shared_in_enabled()
+    monkeypatch.setenv(shared_expert.SHARED_IN_ENV, "0")
+    assert not shared_expert.shared_in_enabled()
+    monkeypatch.setenv(shared_expert.SHARED_IN_ENV, "1")
+    assert shared_expert.shared_in_enabled()
 
 
 def test_input_contract():
@@ -130,9 +129,9 @@ def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, down, expecte
     def split(rows, n, k):
         return gate_up if (n, k) == (2 * INTER_DIM, MODEL_DIM) else down
 
-    monkeypatch.setattr(v41, "dense_kernel_ksplit", split)
-    assert v41.dense_gate_up_ksplit(48, MODEL_DIM, INTER_DIM) == expected
-    assert v41.dense_gate_up_ksplit(0, MODEL_DIM, INTER_DIM) == 0
+    monkeypatch.setattr(shared_expert, "dense_kernel_ksplit", split)
+    assert shared_expert.dense_gate_up_ksplit(48, MODEL_DIM, INTER_DIM) == expected
+    assert shared_expert.dense_gate_up_ksplit(0, MODEL_DIM, INTER_DIM) == 0
 
 
 @pytest.mark.parametrize(
@@ -165,13 +164,13 @@ def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, down, expecte
 def test_dense_split_names(monkeypatch, name, expected):
     import aiter.ops.gemm_op_a8w8 as gemm
 
-    assert v41.kernel_name_ksplit(name) == expected
+    assert shared_expert.kernel_name_ksplit(name) == expected
     monkeypatch.setattr(
         gemm, "get_mxscale_bpreshuffle_config", lambda *a: {"kernelName": name}
     )
-    assert v41.dense_kernel_ksplit(64, 2 * INTER_DIM, MODEL_DIM) == expected
+    assert shared_expert.dense_kernel_ksplit(64, 2 * INTER_DIM, MODEL_DIM) == expected
     monkeypatch.setattr(gemm, "get_mxscale_bpreshuffle_config", lambda *a: None)
-    assert v41.dense_kernel_ksplit(64, 2 * INTER_DIM, MODEL_DIM) == 0
+    assert shared_expert.dense_kernel_ksplit(64, 2 * INTER_DIM, MODEL_DIM) == 0
 
 
 def _v41_tuned_rows():
@@ -193,20 +192,20 @@ def _v41_tuned_rows():
 
 def test_v41_tuned_rows_are_ones_the_tiles_reproduce():
     """The small-input route computes the shared expert in its tiles for up to 512 rows a rank. A V4.1-Flash tuned
-    row there names a kernel family op_tests/test_mega_moe_v41_shared.py checks (gate_up unsplit or split-K in
+    row there names a kernel family op_tests/test_mega_moe_shared_expert.py checks (gate_up unsplit or split-K in
     SHARED_KSPLITS, down unsplit), or one the tiles do not reproduce (split 0), whose calls run dense. Each shape
     keeps at least one row the tiles reproduce, so that check still compares the tiles against a dense kernel.
     """
     rows = _v41_tuned_rows()
     shapes = {
-        (2 * INTER_DIM, MODEL_DIM): v41.SHARED_KSPLITS,
+        (2 * INTER_DIM, MODEL_DIM): shared_expert.SHARED_KSPLITS,
         (MODEL_DIM, INTER_DIM): (1,),
     }
     seen = {shape: 0 for shape in shapes}
     for row in rows:
         shape = (int(row["N"]), int(row["K"]))
         if shape in shapes and int(row["M"]) <= 512:
-            ksplit = v41.kernel_name_ksplit(row["kernelName"])
+            ksplit = shared_expert.kernel_name_ksplit(row["kernelName"])
             assert ksplit == 0 or ksplit in shapes[shape], row
             seen[shape] += ksplit != 0
     assert all(seen.values()), seen
@@ -214,13 +213,13 @@ def test_v41_tuned_rows_are_ones_the_tiles_reproduce():
 
 def test_tiles_fit_two_workgroups_a_cu():
     for rows in (1, 8, 127, 128, 512):
-        bm, g1_cols, g2_cols = v41.v41_shared_tile(rows)
+        bm, g1_cols, g2_cols = shared_expert.default_shared_tile(rows)
         assert bm == (64 if rows >= 128 else 32)
-        n1, n2 = v41.v41_shared_units(MODEL_DIM, INTER_DIM, g1_cols, g2_cols)
+        n1, n2 = shared_expert.shared_units(MODEL_DIM, INTER_DIM, g1_cols, g2_cols)
         assert n1 * g1_cols == INTER_DIM and n2 * g2_cols == MODEL_DIM
         # The small-input kernel keeps two workgroups a CU: its pool stays within half of 160 KiB.
         assert (
-            v41.v41_shared_lds_bytes(
+            shared_expert.shared_lds_bytes(
                 model_dim=MODEL_DIM, inter_dim=INTER_DIM, bm=bm, g1_cols=g1_cols
             )
             <= 64 << 10
@@ -233,16 +232,18 @@ def test_tiles_fit_two_workgroups_a_cu():
 def test_preloaded_variants_cover_the_calls():
     seen = set()
     for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= 512):
-        variants = v41.v41_shared_variants(bucket, 512)
+        variants = shared_expert.shared_variants(bucket, 512)
         for rows in range(1, 513):
             if nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS) == bucket:
                 assert {
-                    (1, v41.v41_shared_tile(rows)),
-                    (2, v41.v41_shared_tile(rows)),
+                    (1, shared_expert.default_shared_tile(rows)),
+                    (2, shared_expert.default_shared_tile(rows)),
                 } <= set(variants)
         seen |= set(variants)
     assert seen == {
-        (s, t) for s in v41.SHARED_KSPLITS for t in ((32, 64, 128), (64, 128, 256))
+        (s, t)
+        for s in shared_expert.SHARED_KSPLITS
+        for t in ((32, 64, 128), (64, 128, 256))
     }
 
 
@@ -261,7 +262,7 @@ def _small_stub(layout_ok=True, mtpr=512, world=8, epr=48):
         if b <= mtpr
     }
     return types.SimpleNamespace(
-        _v41_shared=layout_ok,
+        _shared_in=layout_ok,
         mtpr=mtpr,
         _configs=configs,
         model_dim=MODEL_DIM,
@@ -280,7 +281,7 @@ def test_small_route_takes_shared_in(monkeypatch):
     for rows in (1, 3, 8, 40, 192, 512):
         tok_done = stub._configs[
             nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS)
-        ].fused_stage1.tok_done
+        ].gemm1_knobs.tok_done
         expected = 0 if tok_done else (2 if 33 <= rows <= 64 else 1)
         assert ready(stub, rows, _shared(rows)) == expected, rows
     assert ready(stub, 8, _shared(7)) == 0  # x of another row count
@@ -289,27 +290,27 @@ def test_small_route_takes_shared_in(monkeypatch):
     assert ready(_small_stub(layout_ok=False), 8, _shared(8)) == 0
     # The switch is MegaMoEV2's (test_forward_shared_dispatch), not the runtime's.
     before = [ready(stub, rows, _shared(rows)) for rows in (8, 40, 192)]
-    monkeypatch.setenv(v41.V41_SHARED_ENV, "0")
+    monkeypatch.setenv(shared_expert.SHARED_IN_ENV, "0")
     assert [ready(stub, rows, _shared(rows)) for rows in (8, 40, 192)] == before
 
 
 def test_large_route_takes_shared_in(monkeypatch):
     stub = types.SimpleNamespace(
-        _v41_shared=True, mtpr=16384, model_dim=MODEL_DIM, inter_dim=INTER_DIM, dev=CPU
+        _shared_in=True, mtpr=16384, model_dim=MODEL_DIM, inter_dim=INTER_DIM, dev=CPU
     )
     ready = LargeMRuntime.shared_in_ready
     assert ready(stub, 600, _shared(600))
     assert not ready(stub, 600, _shared(601))
     assert not ready(stub, 0, _shared(1))
     assert not ready(
-        types.SimpleNamespace(**{**vars(stub), "_v41_shared": False}), 600, _shared(600)
+        types.SimpleNamespace(**{**vars(stub), "_shared_in": False}), 600, _shared(600)
     )
-    monkeypatch.setenv(v41.V41_SHARED_ENV, "0")
+    monkeypatch.setenv(shared_expert.SHARED_IN_ENV, "0")
     assert ready(stub, 600, _shared(600))
 
 
 def test_large_route_shared_fused(monkeypatch):
-    """FusedStage1Knobs.shared_fused: off in every tune (the dense launches + the combine add), and where a config
+    """Gemm1Knobs.shared_fused: off in every tune (the dense launches + the combine add), and where a config
     turns it on the kernel computes the shared expert for the row counts whose dense split its tiles reproduce.
     """
     from aiter.ops.flydsl.kernels.mega_moe import mega_moe_large_m as large
@@ -331,7 +332,7 @@ def test_large_route_shared_fused(monkeypatch):
                     (8, "a8w4", 1024),
                     (4, "a8w4", 16384),
                 ) or (world, mtpr) == (2, 16384)
-                assert bool(config.fused_stage1.shared_fused) == on, (
+                assert bool(config.gemm1_knobs.shared_fused) == on, (
                     world,
                     quant,
                     mtpr,
@@ -342,8 +343,8 @@ def test_large_route_shared_fused(monkeypatch):
 
     def config(plan, waves=8):
         return types.SimpleNamespace(
-            fused_stage1=types.SimpleNamespace(shared_fused=plan),
-            stage1=types.SimpleNamespace(num_waves=waves),
+            gemm1_knobs=types.SimpleNamespace(shared_fused=plan),
+            gemm1=types.SimpleNamespace(num_waves=waves),
         )
 
     off, on = config(()), config((64, 256, 512, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1))
@@ -353,14 +354,14 @@ def test_large_route_shared_fused(monkeypatch):
     split = LargeMRuntime._shared_fused_split
     assert [split(stub, on, rows) for rows in (648, 700, 720)] == [1, 2, 0]
     assert split(stub, off, 648) == 0
-    assert split(stub, config(on.fused_stage1.shared_fused, 4), 648) == 0
+    assert split(stub, config(on.gemm1_knobs.shared_fused, 4), 648) == 0
     assert split(types.SimpleNamespace(_sh_workspace=None), on, 648) == 0
 
     # shared_kernel_16ths: the kernel takes whole leading m-tiles, the dense launches the rest in the same K split.
     def part(k):
         return types.SimpleNamespace(
-            fused_stage1=types.SimpleNamespace(
-                shared_fused=on.fused_stage1.shared_fused, shared_kernel_16ths=k
+            gemm1_knobs=types.SimpleNamespace(
+                shared_fused=on.gemm1_knobs.shared_fused, shared_kernel_16ths=k
             )
         )
 
@@ -380,10 +381,10 @@ def test_large_route_shared_fused(monkeypatch):
     # A workgroup (8 waves) a unit, in the pool.
     for bm, g1_cols, g2_cols in ((64, 256, 512), (64, 128, 256), (32, 128, 256)):
         assert bm in large._SH_TILE_ROWS
-        n1, n2 = v41.v41_shared_units(MODEL_DIM, INTER_DIM, g1_cols, g2_cols)
+        n1, n2 = shared_expert.shared_units(MODEL_DIM, INTER_DIM, g1_cols, g2_cols)
         assert n1 * g1_cols == INTER_DIM and n2 * g2_cols == MODEL_DIM
         assert (
-            v41.v41_shared_lds_bytes(
+            shared_expert.shared_lds_bytes(
                 model_dim=MODEL_DIM,
                 inter_dim=INTER_DIM,
                 bm=bm,
@@ -454,9 +455,9 @@ def test_forward_shared_dispatch(
     monkeypatch, route, small_ready, large_ready, slice_output, env, path
 ):
     if env is None:
-        monkeypatch.delenv(v41.V41_SHARED_ENV, raising=False)
+        monkeypatch.delenv(shared_expert.SHARED_IN_ENV, raising=False)
     else:
-        monkeypatch.setenv(v41.V41_SHARED_ENV, env)
+        monkeypatch.setenv(shared_expert.SHARED_IN_ENV, env)
     monkeypatch.setattr(mega_moe_v2, "torch_stream", lambda stream: None)
     monkeypatch.setattr(
         mega_moe_v2.torch.cuda, "stream", lambda s: contextlib.nullcontext()
@@ -515,13 +516,13 @@ def test_forward_shared_without_rows(monkeypatch):
 
 
 def test_aot_caches_declare_the_shared_expert():
-    # The switch selects kernels and changes none: it must not key the stage1 entries (setting it would miss
+    # The switch selects kernels and changes none: it must not key the fused kernels' entries (setting it would miss
     # every prebuilt one), and the AOT source check accepts its read as not code.
-    assert v41.V41_SHARED_ENV in aot_cache._env_reads(v41.__file__)
-    assert v41.V41_SHARED_ENV in ENV_NOT_CODE
-    for name in ("mega_moe_small_m_stage1", "mega_moe_large_m_stage1"):
-        assert "kernels/mega_moe/v41_shared_expert.py" in AOT_CACHES[name]["sources"]
-        assert v41.V41_SHARED_ENV not in AOT_CACHES[name].get("env", ())
+    assert shared_expert.SHARED_IN_ENV in aot_cache._env_reads(shared_expert.__file__)
+    assert shared_expert.SHARED_IN_ENV in ENV_NOT_CODE
+    for name in ("mega_moe_small_m", "mega_moe_large_m"):
+        assert "kernels/mega_moe/shared_expert.py" in AOT_CACHES[name]["sources"]
+        assert shared_expert.SHARED_IN_ENV not in AOT_CACHES[name].get("env", ())
         assert not aot_cache._undeclared_env(
-            [v41.__file__], AOT_CACHES[name].get("env", ())
+            [shared_expert.__file__], AOT_CACHES[name].get("env", ())
         )

@@ -716,7 +716,7 @@ def _fake_module(built, small=None):
 
     return types.SimpleNamespace(
         MegaMoEV2=ctor,
-        v41_shared_enabled=legacy.v41_shared_enabled,
+        shared_in_enabled=legacy.shared_in_enabled,
         fx=fx,
     )
 

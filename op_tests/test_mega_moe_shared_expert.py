@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""MegaMoEV2 ``shared_in`` tiles (DeepSeek-V4.1-Flash's FP8 shared expert, v41_shared_expert.py) against the
+"""MegaMoEV2 ``shared_in`` tiles (the MXFP8 shared expert of shared_expert.py, DeepSeek-V4.1-Flash shapes) against the
 dense launches they replace, on one GPU: bit for bit.
 
 Dense (the model's chain): group-32 MXFP8 x -> gemm_a8w8_blockscale on the (16, 16)-preshuffled [gate | up]
@@ -25,7 +25,7 @@ import torch
 import aiter
 from aiter import dtypes, silu_and_mul
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.kernels.mega_moe import v41_shared_expert as v41
+from aiter.ops.flydsl.kernels.mega_moe import shared_expert
 from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
@@ -122,13 +122,13 @@ def _rows_to_frag(a, s, tiles, bm):
 
 
 def run_tile(which, ksplit, tile, tensors, rows):
-    """One standalone shared GEMM (v41_shared_expert.compile_v41_shared_test): ``which`` 1 GEMM1, 2 GEMM2."""
+    """One standalone shared GEMM (shared_expert.compile_shared_test): ``which`` 1 GEMM1, 2 GEMM2."""
     bm, g1_cols, g2_cols = tile[:3]
     nw = tile[3] if len(tile) > 3 else 4
     ring = tuple(tile[4:8]) if len(tile) > 4 else None
     key = (which, ksplit, tile)
     if key not in _launchers:
-        _launchers[key] = v41.compile_v41_shared_test(
+        _launchers[key] = shared_expert.compile_shared_test(
             which=which,
             model_dim=MODEL_DIM,
             inter_dim=INTER_DIM,
@@ -161,7 +161,7 @@ def _mismatches(a, b):
 
 
 @benchmark()
-def test_v41_shared_tiles(rows, tile):
+def test_shared_tiles(rows, tile):
     bm = tile[0]
     device = torch.device("cuda")
     gate_up, gate_up_scale, down, down_scale = shared_weights(device)
@@ -172,7 +172,7 @@ def test_v41_shared_tiles(rows, tile):
     x_q, x_scale, mid_q, mid_scale, ref = run_dense(
         x, gate_up, gate_up_scale, down, down_scale
     )
-    ksplit = v41.dense_gate_up_ksplit(rows, MODEL_DIM, INTER_DIM)
+    ksplit = shared_expert.dense_gate_up_ksplit(rows, MODEL_DIM, INTER_DIM)
     ret = {"gfx": get_gfx_runtime(), "ksplit": ksplit}
     if ksplit == 0:
         # These rows use the dense chain in production even within the small-input range.
@@ -214,12 +214,12 @@ def test_v41_shared_tiles(rows, tile):
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
-            "v41 shared tiles need gfx950; skipping on %s", get_gfx_runtime()
+            "shared-expert tiles need gfx950; skipping on %s", get_gfx_runtime()
         )
         return
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="MegaMoE V4.1-Flash shared-expert tiles",
+        description="MegaMoE shared-expert tiles (DeepSeek-V4.1-Flash shapes)",
     )
     parser.add_argument(
         "-m", "--rows", type=int, nargs="*", default=ROWS, help="row counts"
@@ -229,14 +229,14 @@ def main():
         "--tile",
         type=dtypes.str2tuple,
         nargs="*",
-        default=list(v41.SHARED_TILES),
+        default=list(shared_expert.SHARED_TILES),
         help="tiles (m-tile rows, GEMM1 unit columns, GEMM2 unit columns[, waves[, GEMM1 weight lookahead,\n"
         "GEMM1 ring stages, GEMM2 weight lookahead, GEMM2 ring stages]]), e.g. -t 32,64,128; the large-input\n"
         "kernel's 8-wave tile is -t 64,256,512,8",
     )
     args = parser.parse_args()
     results = [
-        test_v41_shared_tiles(rows, tuple(tile))
+        test_shared_tiles(rows, tuple(tile))
         for tile, rows in itertools.product(args.tile, args.rows)
     ]
     if args.rows == ROWS:
@@ -245,7 +245,7 @@ def main():
         ), "The default sweep must compare shared tiles against a dense kernel"
     df = pd.DataFrame(results)
     aiter.logger.info(
-        "v41 shared tiles vs dense (markdown):\n%s", df.to_markdown(index=False)
+        "shared-expert tiles vs dense (markdown):\n%s", df.to_markdown(index=False)
     )
 
 

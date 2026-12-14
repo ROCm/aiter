@@ -137,10 +137,10 @@ def test_ep4_ep2_ep1_drafts_take_the_ep4_tune(shape):
             for bucket in _buckets(mtpr):
                 config = select_fused_config(bucket, mtpr, quant=quant, topk=3, **shape)
                 assert (
-                    config.fused_stage1.bf16_rows_always and config.p2p_quant == "none"
+                    config.gemm1_knobs.bf16_rows_always and config.p2p_quant == "none"
                 )
                 # The EP4 tune's launch protocol (_tune_v41_flash_ep4_small).
-                k1 = config.fused_stage1
+                k1 = config.gemm1_knobs
                 assert (k1.direct_done, k1.tok_counters, k1.bf16_head_tokens) == (
                     8,
                     True,
@@ -162,7 +162,7 @@ def test_large_m_capacities_send_bf16_rows():
                         bucket, mtpr, quant=quant, topk=3, **shape
                     )
                     assert config.p2p_quant == "none", (shape, mtpr, bucket)
-                    assert large or config.fused_stage1.bf16_rows_always
+                    assert large or config.gemm1_knobs.bf16_rows_always
     for mtpr in LARGE_M_MTPRS:
         # The 48-expert layout of the same dims keeps every large-input capacity.
         assert large_m_layout_mtpr(mtpr, **V41_FLASH_EP8_SHAPE)
@@ -181,8 +181,8 @@ def test_ep2_draft_orders_rows_from_3072_tokens():
                     bucket, mtpr, quant=quant, topk=3, **DRAFT_EP2_SHAPE
                 )
                 target = select_fused_config(bucket, mtpr, quant=quant, **ep2)
-                assert draft.fused_stage1.big_tokens == cfg.EP2_DRAFT_BIG_TOKENS
-                assert target.fused_stage1.big_tokens == 12288
+                assert draft.gemm1_knobs.big_tokens == cfg.EP2_DRAFT_BIG_TOKENS
+                assert target.gemm1_knobs.big_tokens == 12288
 
 
 def test_small_m_max_mtpr():
@@ -251,7 +251,7 @@ def test_small_m_1024_configs():
         config = select_fused_config(bucket, 1024, topk=3, **DRAFT_SHAPE)
         ref = select_fused_config(min(bucket, 512), 512, topk=3, **DRAFT_SHAPE)
         assert config == ref, bucket
-        assert config.fused_stage1.bf16_rows_always and config.p2p_quant == "none"
+        assert config.gemm1_knobs.bf16_rows_always and config.p2p_quant == "none"
     for quant in ("a8w4", "a4w4"):
         assert select_fused_config(
             1024, 1024, quant=quant, topk=3, **DRAFT_SHAPE
@@ -269,19 +269,19 @@ def test_small_m_configs_are_the_ep8_tune_with_bf16_rows(mtpr):
     for bucket in _buckets(mtpr):
         draft = select_fused_config(bucket, mtpr, topk=3, **DRAFT_SHAPE)
         ref = base[bucket]
-        k1 = replace(ref.fused_stage1, bf16_rows_always=True)
-        assert draft.stage1 == ref.stage1, bucket
-        assert draft.stage2 == ref.stage2, bucket
+        k1 = replace(ref.gemm1_knobs, bf16_rows_always=True)
+        assert draft.gemm1 == ref.gemm1, bucket
+        assert draft.gemm2 == ref.gemm2, bucket
         assert draft.p2p_quant == ref.p2p_quant, bucket
-        assert draft.fused_stage2 == ref.fused_stage2, bucket
-        assert draft.fused_stage1 == k1, bucket
+        assert draft.gemm2_knobs == ref.gemm2_knobs, bucket
+        assert draft.gemm1_knobs == k1, bucket
 
 
 @pytest.mark.parametrize("mtpr", SMALL_MTPRS)
 def test_small_m_buckets_share_one_protocol(mtpr):
     protocols = set()
     for bucket in _buckets(mtpr):
-        k = select_fused_config(bucket, mtpr, topk=3, **DRAFT_SHAPE).fused_stage1
+        k = select_fused_config(bucket, mtpr, topk=3, **DRAFT_SHAPE).gemm1_knobs
         assert k.bf16_rows_always, bucket
         assert k.en_order == 0, bucket
         protocols.add(
@@ -312,14 +312,14 @@ def test_other_layouts_keep_their_returns(mtpr):
         for bucket in _buckets(mtpr):
             assert not select_fused_config(
                 bucket, mtpr, **shape
-            ).fused_stage1.bf16_rows_always
+            ).gemm1_knobs.bf16_rows_always
         for big in (1024, 16384):
             config = select_fused_config(large_m_buckets(big)[0], big, **shape)
             assert config.p2p_quant == "fp8_blockwise_1x32", (shape, big)
 
 
 def test_knob_defaults_off():
-    k = {f.name: f.default for f in fields(cfg.FusedStage1Knobs)}
+    k = {f.name: f.default for f in fields(cfg.Gemm1Knobs)}
     assert k["bf16_rows_always"] is False
     assert "fp8_rows_always" not in k
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""DeepSeek-V4.1-Flash shared expert on the ring GEMM cores (``shared_in``).
+"""An MXFP8 shared expert computed in the fused MegaMoE kernels on the ring GEMM cores (``shared_in``).
 
 The shared expert keeps the checkpoint's MXFP8 weights (E4M3 in the (16, 16) preshuffle,
 32x32-block E8M0 scales) and is computed apart from the MXFP4 routed experts. Its tiles here
@@ -19,8 +19,8 @@ library expands it, group amax floored at 1e-10, E8M0 = ceil_pow2(amax / 448)), 
 ``silu_and_mul`` + group-32 quant give bit for bit; it runs with FP32 denormals flushed, as that
 kernel does. The arithmetic helpers and the epilogue order follow ROCm/aiter#8491 (zhiding512).
 
-Only the V4.1-Flash layouts use this module (``v41_shared_in_layout``); an m-tile is 32 or 64 rows
-(``v41_shared_tile``).
+The layouts that run it are those of ``shared_in_layout`` (today the DeepSeek-V4.1-Flash main-model
+layouts); an m-tile is 32 or 64 rows (``default_shared_tile``).
 """
 
 import logging
@@ -58,21 +58,21 @@ from .mega_moe_config import (
 )
 
 __all__ = [
+    "SHARED_IN_ENV",
     "SHARED_KSPLITS",
     "SHARED_ROWS",
     "SHARED_TILES",
-    "V41_SHARED_ENV",
+    "default_shared_tile",
     "dense_gate_up_ksplit",
     "kernel_name_ksplit",
-    "make_v41_shared_gemm1",
-    "make_v41_shared_gemm2",
-    "v41_shared_enabled",
-    "v41_shared_in_layout",
-    "v41_shared_lds_bytes",
-    "v41_shared_plan_enabled",
-    "v41_shared_tile",
-    "v41_shared_units",
-    "v41_shared_variants",
+    "make_shared_gemm1",
+    "make_shared_gemm2",
+    "shared_in_enabled",
+    "shared_in_layout",
+    "shared_lds_bytes",
+    "shared_plan_enabled",
+    "shared_units",
+    "shared_variants",
 ]
 
 # Rows of a shared-expert m-tile (of the call's own rows): one of SHARED_TILE_ROWS (128: 8-wave units only, the
@@ -80,14 +80,14 @@ __all__ = [
 SHARED_ROWS = 32
 SHARED_TILE_ROWS = (32, 64, 128)
 # Default activation columns of a GEMM1 unit (its gate and up rows interleaved per wave) and hidden columns of a
-# GEMM2 unit: (128, 256), or for more and shorter units (64, 128) (v41_shared_tile picks them per call).
+# GEMM2 unit: (128, 256), or for more and shorter units (64, 128) (default_shared_tile picks them per call).
 _G1_COLS = 128
 _G2_COLS = 256
 _NW = 4
 # The one switch: "0" runs every shared_in call's shared expert dense (routed + shared_in.dense()). Only
 # MegaMoEV2's dispatch reads it: it selects kernels and never changes one (sources.py ENV_NOT_CODE), so it is not
 # part of any AOT entry's key.
-V41_SHARED_ENV = "AITER_MEGA_SHARED_IN"
+SHARED_IN_ENV = "AITER_MEGA_SHARED_IN"
 # Ring stages of the shared GEMMs: weights pf 128-K steps ahead, nbuf LDS stages.
 _PF1, _NB1 = 2, 4
 _PF2, _NB2 = 2, 4
@@ -106,27 +106,27 @@ _DPP_SWAP_2 = 0x4E  # quad_perm [2, 3, 0, 1]
 _OOB_UNIT8 = 1 << 27
 
 
-def v41_shared_enabled() -> bool:
+def shared_in_enabled() -> bool:
     """AITER_MEGA_SHARED_IN (default 1); read per call by MegaMoEV2.forward(shared_in=)."""
     return os.environ.get("AITER_MEGA_SHARED_IN", "1") != "0"
 
 
-def v41_shared_plan_enabled() -> bool:
+def shared_plan_enabled() -> bool:
     """AITER_MEGA_SHARED_PLAN (default 1); 0: the large-input route runs the shared expert's dense launches into the
     output (its combine adds the routed sum) where a config has a shared_fused plan. Selects kernels, changes none.
     """
     return os.environ.get("AITER_MEGA_SHARED_PLAN", "1") != "0"
 
 
-def v41_shared_in_layout(world_size, experts_per_rank, model_dim, inter_dim) -> bool:
-    """The V4.1-Flash main-model layouts (EP2 / EP4 / EP8, 384 + R experts): the only ones that compute
-    ``shared_in`` in the MegaMoE kernels. DSpark draft layouts and every other model run it dense.
+def shared_in_layout(world_size, experts_per_rank, model_dim, inter_dim) -> bool:
+    """Whether a layout computes ``shared_in`` in the MegaMoE kernels: the DeepSeek-V4.1-Flash main-model layouts
+    (EP2 / EP4 / EP8, 384 + R experts). DSpark draft layouts and every other model run it dense.
     """
     layout = (int(world_size), int(experts_per_rank), int(model_dim), int(inter_dim))
     return v41_flash_base_layout(*layout) is not None
 
 
-def v41_shared_units(model_dim, inter_dim, g1_cols=_G1_COLS, g2_cols=_G2_COLS):
+def shared_units(model_dim, inter_dim, g1_cols=_G1_COLS, g2_cols=_G2_COLS):
     """(GEMM1 units, GEMM2 units) of one m-tile."""
     return inter_dim // g1_cols, model_dim // g2_cols
 
@@ -140,18 +140,18 @@ _TILE_LARGE_FROM = 128
 SHARED_TILES = (_TILE_SMALL, _TILE_LARGE)
 
 
-def v41_shared_tile(rows):
+def default_shared_tile(rows):
     """The shared expert's tile for a ``rows``-row call (see _TILE_SMALL / _TILE_LARGE)."""
     return _TILE_LARGE if rows >= _TILE_LARGE_FROM else _TILE_SMALL
 
 
-def v41_shared_variants(bucket, mtpr):
+def shared_variants(bucket, mtpr):
     """(GEMM1 K split, tile) of the shared_in kernels a small-input token bucket may launch, for the AOT preload:
     the tiles of its rows (those nearest_token_bucket maps to it, at most ``mtpr``), each with either split (the
     dense tuned table, which picks the split per row count, is not read at prebuild time).
     """
     tiles = {
-        v41_shared_tile(rows)
+        default_shared_tile(rows)
         for rows in range(1, mtpr + 1)
         if nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS) == bucket
     }
@@ -160,7 +160,7 @@ def v41_shared_variants(bucket, mtpr):
 
 # Dense group-32 MXFP8 kernel families whose split-K <N> kernels add N partial sums of K-contiguous slices, each
 # accumulated from zero over its 128-K steps in ascending K with the 16x16x128 scaled MFMA (unsplit: N = 1): the
-# order the tiles reproduce. op_tests/test_mega_moe_v41_shared.py checks the tiles bit for bit against the dense
+# order the tiles reproduce. op_tests/test_mega_moe_shared_expert.py checks the tiles bit for bit against the dense
 # launches over the V4.1-Flash tuned rows. Another family or split syntax is not assumed to match (0).
 # The K splits GEMM1's tiles run: a partial sum accumulated from +0 is never -0, so ``0 + p0`` (the split-K
 # workspace's order) and ``p0`` (the K-wave kernel's) have the same bits.
@@ -245,7 +245,7 @@ def dense_gate_up_ksplit(rows, model_dim=5120, inter_dim=2304, splits=SHARED_KSP
     return gate_up if gate_up in splits and down == 1 else 0
 
 
-def v41_shared_lds_bytes(
+def shared_lds_bytes(
     *, model_dim, inter_dim, bm=SHARED_ROWS, g1_cols=_G1_COLS, nw=_NW, ring=None
 ):
     """LDS bytes the ``bm``-row shared GEMM1 / GEMM2 tiles of ``nw`` waves use from the start of the pool."""
@@ -444,7 +444,7 @@ def _scale_byte(word, q16):
     return (word >> (q16 * 8)) & fx.Int32(255)
 
 
-def make_v41_shared_gemm1(
+def make_shared_gemm1(
     *,
     model_dim,
     inter_dim,
@@ -461,7 +461,7 @@ def make_v41_shared_gemm1(
     """GEMM1 + SiLU-mul + MXFP8 of one unit (``bm`` rows x ``g1_cols`` activation columns, ``nw`` waves), traced by
     ``tile``.
 
-    Writes the m-tile's activation in the order ``make_v41_shared_gemm2`` copies it: per 16-row block
+    Writes the m-tile's activation in the order ``make_shared_gemm2`` copies it: per 16-row block
     and 128-K step two 1 KiB slots (``q``), and one scale dword per row and step (``qs``).
     """
     assert (
@@ -722,7 +722,7 @@ def make_v41_shared_gemm1(
     return tile
 
 
-def make_v41_shared_gemm2(
+def make_shared_gemm2(
     *,
     model_dim,
     inter_dim,
@@ -880,7 +880,7 @@ def make_v41_shared_gemm2(
     return tile
 
 
-def compile_v41_shared_test(
+def compile_shared_test(
     *,
     which,
     model_dim,
@@ -893,13 +893,13 @@ def compile_v41_shared_test(
     nw=_NW,
     ring=None,
 ):
-    """A standalone kernel of one shared GEMM (op_tests/test_mega_moe_v41_shared.py): one workgroup a unit.
+    """A standalone kernel of one shared GEMM (op_tests/test_mega_moe_shared_expert.py): one workgroup a unit.
 
     ``which`` 1: (x, xs, w, sw, q, qs, -, rows) -> GEMM1; 2: (q, qs, w, sw, out, -, -, rows) -> GEMM2.
     """
-    n1, n2 = v41_shared_units(model_dim, inter_dim, g1_cols, g2_cols)
+    n1, n2 = shared_units(model_dim, inter_dim, g1_cols, g2_cols)
     n_units = n1 if which == 1 else n2
-    pool_bytes = v41_shared_lds_bytes(
+    pool_bytes = shared_lds_bytes(
         model_dim=model_dim,
         inter_dim=inter_dim,
         bm=bm,
@@ -909,7 +909,7 @@ def compile_v41_shared_test(
     )
     pf1, nb1, pf2, nb2 = ring or (_PF1, _NB1, _PF2, _NB2)
     body = (
-        make_v41_shared_gemm1(
+        make_shared_gemm1(
             model_dim=model_dim,
             inter_dim=inter_dim,
             ksplit=ksplit,
@@ -921,7 +921,7 @@ def compile_v41_shared_test(
             nbuf=nb1,
         )
         if which == 1
-        else make_v41_shared_gemm2(
+        else make_shared_gemm2(
             model_dim=model_dim,
             inter_dim=inter_dim,
             bm=bm,
@@ -937,7 +937,7 @@ def compile_v41_shared_test(
         pool: fx.Array[fx.Int8, pool_bytes, 16]
 
     @flyc.kernel(
-        name=f"v41_shared_test_g{which}_sk{ksplit}_m{bm}_n{g1_cols}x{g2_cols}"
+        name=f"shared_test_g{which}_sk{ksplit}_m{bm}_n{g1_cols}x{g2_cols}"
         f"{'' if nw == _NW else f'_w{nw}'}"
         f"{'' if ring is None else '_r' + 'x'.join(str(v) for v in ring)}",
         known_block_size=[nw * 64, 1, 1],

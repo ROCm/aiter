@@ -166,7 +166,7 @@ def _fp8_quant_1x32_lean(vals, route_i8=False, tight=False):
 
 
 class _LdsTable:
-    """One typed table of Stage2Meta: ``t[i]`` loads row ``i``, ``t + i`` is its pointer (for ``fx.ptr_store``).
+    """One typed table of ScatterMeta: ``t[i]`` loads row ``i``, ``t + i`` is its pointer (for ``fx.ptr_store``).
 
     Addresses are i32 byte arithmetic from the pool base, as the GEMM2 helpers address LDS, so the backend
     folds the table offset into the ``ds_*`` immediate and pairs neighbouring tables (``ds_read2``); a typed
@@ -195,13 +195,13 @@ class _LdsTable:
         return fx.ptr_load(self + i)
 
 
-class Stage2Meta:
-    """Typed LDS views of the Stage2 epilogue's route metadata, which follows the GEMM2 compute region of
+class ScatterMeta:
+    """Typed LDS views of the GEMM2 epilogue's route metadata, which follows the GEMM2 compute region of
     one LDS pool: ``packed`` route ids (i32) and ``weight`` (f32) per tile row, the ``peer`` combine-input
     base table (i64 per rank) and, for a publishing kernel, the close ``flag`` word.
 
     The views hang off the pool's own base address (``ptrtoint`` of its SharedAllocator pointer), so no
-    access assumes the pool sits at LDS address 0. That i32 is the only IR value, so a Stage2Meta crosses
+    access assumes the pool sits at LDS address 0. That i32 is the only IR value, so a ScatterMeta crosses
     rewritten ``if``/loop regions like a scalar.
     """
 
@@ -245,7 +245,7 @@ class Stage2Meta:
     def rows_from(self, row0):
         """The same views with the per-row tables starting at tile row ``row0``."""
         packed_off, weight_off, peer_off, flag_off = self._offs
-        obj = object.__new__(Stage2Meta)
+        obj = object.__new__(ScatterMeta)
         obj._base = self._base
         obj._offs = (packed_off + row0 * 4, weight_off + row0 * 4, peer_off, flag_off)
         return obj
@@ -432,7 +432,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers.
 
-    ``meta`` (Stage2Meta) holds the tile's route rows and peer bases.
+    ``meta`` (ScatterMeta) holds the tile's route rows and peer bases.
     ``NW`` is the wave count: each wave owns ``BN // NW`` accumulator columns and
     scatters rows ``wave + row_iter * NW``.  ``store_cm`` is the cache policy of the
     BF16 row stores (2 = NT) and ``fp8_store_cm`` (default ``store_cm``) that of the
@@ -907,14 +907,14 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
 _P2P_ROW_NBYTES = {"none": lambda n: n * 2, "fp8_blockwise_1x32": lambda n: n + n // 32}
 
 
-def stage2_p2p_row_nbytes(model_dim, p2p_quant_type):
+def scatter_row_nbytes(model_dim, p2p_quant_type):
     """Receiver row stride for one (token, top-k slot) under the selected transport format."""
     if p2p_quant_type not in _P2P_ROW_NBYTES:
         raise ValueError(f"unsupported p2p_quant_type={p2p_quant_type!r}")
     return int(_P2P_ROW_NBYTES[p2p_quant_type](int(model_dim)))
 
 
-def _stage2_lds_bytes(BM, BN, BK, a_dtype, aStages, g2_bf16_lds=False):
+def _gemm2_lds_bytes(BM, BN, BK, a_dtype, aStages, g2_bf16_lds=False):
     is_f8 = a_dtype == "fp8"
     KH_TILE_A = BK // (1 if is_f8 else 2)
     slot_bytes = BM * KH_TILE_A

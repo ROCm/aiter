@@ -65,7 +65,7 @@ def _forward_shared(segment, route, call):
     slice_output = call["slice_output"]
     rows = int(x.shape[0])
     kind, capacity = route
-    fused = _mega().v41_shared_enabled()
+    fused = _mega().shared_in_enabled()
     with torch.cuda.stream(_torch_stream(call["stream"])):
         if fused and kind == cfg.ROUTE_SMALL_M:
             runtime = segment.small_m(capacity)
