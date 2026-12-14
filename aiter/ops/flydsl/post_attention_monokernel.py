@@ -42,6 +42,7 @@ XCD's L2 back between the quantize and the send; the peers' copies land in memor
 this rank's L2s, and the GEMM reads them only after its system-scope acquire of their flags.
 """
 
+import os
 import warnings
 
 import flydsl.expr as fx
@@ -120,6 +121,9 @@ class PostAttentionMonokernel:
 
     ``rows``: tokens per rank, a multiple of 256. ``heads_local``: the heads each rank
     attends, 128 channels each. ``out_features``: the projection's width, a multiple of 256.
+
+    Debug: AITER_A2A_SPIN_TIMEOUT_ITERS=N (default 0, off), as for the Attention A2A ops,
+    makes the GEMM's wait for a peer's flag trap after N polls instead of hanging.
     """
 
     def __init__(self, *, rank, world_size, rows, heads_local, out_features, group):
@@ -221,6 +225,9 @@ class PostAttentionMonokernel:
                 "a_tile_strides": (row_tiles, blocks * row_tiles),
                 "a_slice_tiles": heads_local,
                 "k_wait": world_size,
+                "spin_timeout_iters": int(
+                    os.environ.get("AITER_A2A_SPIN_TIMEOUT_ITERS", "0")
+                ),
             }
             self._gemms = {
                 (False, False): compile_a6w6_host_4w(**consumer),

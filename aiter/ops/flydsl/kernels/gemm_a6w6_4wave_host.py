@@ -33,7 +33,8 @@ from flydsl.expr.typing import Vector as Vec
 
 from aiter.jit.utils.chip_info import get_cdna4_num_xcds
 from aiter.ops.flydsl.kernels.communication_ops_utils import (
-    spin_until_reached_i32_system,
+    fence_system_acquire,
+    spin_until_reached_i32,
 )
 from aiter.ops.flydsl.kernels.gemm_a6w6_4wave import (
     B_OFFSET,
@@ -81,21 +82,23 @@ from aiter.ops.flydsl.kernels.qk_prep_epilogue import (
 
 
 @flyc.jit
-def _wait_all_slices(w, me, flags, target, wave_id):
+def _wait_all_slices(w, me, flags, target, wave_id, max_iters):
     """Consumer GEMM: wait, once per workgroup, until every other rank's slice flag reaches
     ``target``; the slowest rank, which sets the pace, finds them all set. Wave 0 polls with
-    plain system-scope loads and acquires once, one cache invalidation per workgroup rather
-    than one per flag and wave; the barrier holds the other waves until then."""
+    plain system-scope loads, then acquires once with a system-scope fence: one cache
+    invalidation per workgroup rather than one per flag and wave. The barrier holds the
+    other waves until then. ``max_iters`` > 0 traps after that many polls of one flag.
+    """
     if wave_id == fx.Int32(0):
         for c in range_constexpr(w):
             if fx.Int32(c) != fx.Int32(me):
-                spin_until_reached_i32_system(
-                    flags + fx.Int64(c) * fx.Int64(4), fx.Int32(target), acquire=False
+                spin_until_reached_i32(
+                    flags + fx.Int64(c) * fx.Int64(4),
+                    fx.Int32(target),
+                    system=True,
+                    max_iters=max_iters,
                 )
-        last = (fx.Int32(me) == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
-        spin_until_reached_i32_system(
-            flags + fx.Int64(last) * fx.Int64(4), fx.Int32(target), acquire=True
-        )
+        fence_system_acquire()
     fx.barrier()
 
 
@@ -153,6 +156,7 @@ def compile_a6w6_host_4w(
     load_nops: bool | None = None,
     residual_gate: bool = False,
     gate_ones: bool = False,
+    spin_timeout_iters: int = 0,
 ):
     """Compile, once per configuration, the launcher of one A6W6 host kernel.
 
@@ -182,7 +186,9 @@ def compile_a6w6_host_4w(
     once its slice has landed, monotonic across calls; the wait compares their difference
     to ``target``, so they may wrap at 2**32. Slice ``me``, this rank's own, written on its
     stream before the launch, is read ``self_delta`` bytes away from the others (the same
-    layout in another buffer; 0 reads it in place).
+    layout in another buffer; 0 reads it in place). ``spin_timeout_iters`` > 0 (debug)
+    makes the wait trap after that many polls of a flag, so a peer that skipped a call
+    fails the launch instead of leaving the GEMM holding every CU.
 
     ``out_a`` (one projection) also stores the output as the next A6W6 GEMM's MXFP6 A, bit
     for bit ``quant_mxfp6_gemm`` of the BF16 output (``mxfp6_a_store``), into two buffers
@@ -323,6 +329,7 @@ def compile_a6w6_host_4w(
         + ("_resgate" if residual_gate else "")
         + ("_g1" if gate_ones else "")
         + (f"_kw{k_wait}" if k_wait else "")
+        + (f"_to{spin_timeout_iters}" if k_wait and spin_timeout_iters else "")
         + name_suffix(
             roles=roles,
             role_cols=role_cols,
@@ -458,7 +465,12 @@ def compile_a6w6_host_4w(
         if const_expr(k_wait > 0):
             # Every slice has landed before the workgroup's first load.
             _wait_all_slices(
-                k_wait, slot("me"), slot("flags"), slot("target"), fx.Int32(wave_id)
+                k_wait,
+                slot("me"),
+                slot("flags"),
+                slot("target"),
+                fx.Int32(wave_id),
+                spin_timeout_iters,
             )
         for role in range_constexpr(roles):
             block0 = fx.Int32(fx.block_idx.x)
