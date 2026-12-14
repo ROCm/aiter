@@ -762,6 +762,7 @@ launches through this cache:
 | Cache | Launcher | How |
 |---|---|---|
 | `gemm_a16w16_gfx950` | the default HGEMM, one module-level launcher for every config | `bind_aot`; the `specialization_key` is the config items its constexpr param struct is made from, and the device |
+| `gemm_a16w16_splitk_reduce_gfx950` | the reduction of the BF16 partials of a workspace split-K launch of the default HGEMM | `aot_factory`, keyed by `split_k`; the `specialization_key` is the device |
 | `gemm_a16w16_band_gfx950`, `gemm_a16w16_skinny_gfx950` | band and skinny HGEMM | `aot_factory` |
 | `gemm_a8w8_fp8_8wave`, `gemm_a8w8_int8_4wave` | per-token-per-channel a8w8 | `aot_factory` |
 | `mixed_moe_gemm1`, `mixed_moe_gemm2`, `mixed_fhmoe_gemm1`, `mixed_fhmoe_gemm2` | MX 2-stage MoE and FHMoE | `aot_factory` |
