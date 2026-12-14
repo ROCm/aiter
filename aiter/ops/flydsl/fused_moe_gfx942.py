@@ -24,6 +24,7 @@ from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import (
     launch_compiled,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
+from aiter.ops.moe_batch1_gfx942 import moe_batch1_gfx942, moe_batch1_gfx942_supported
 
 
 def _decimal(text: str) -> bool:
@@ -1062,6 +1063,35 @@ def _run_batch1(
     has_num_local_tokens = num_local_tokens is not None
     if has_num_local_tokens and num_local_tokens.dtype != torch.int32:
         num_local_tokens = num_local_tokens.to(torch.int32)
+    if (
+        problem.batch == 1
+        and problem.quant_type == "ptpc"
+        and activation_str == "silu"
+        and not doweight_stage1
+        and moe_batch1_gfx942_supported(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_ids,
+            topk_weight,
+            swiglu_limit,
+        )
+    ):
+        # DeepSeek-V4.1-Flash TP4's token: exact fp8 x fp8 gate-up products and a
+        # Down that sums its routes in a fixed order, without atomics.
+        return moe_batch1_gfx942(
+            hidden_states,
+            w1,
+            w2,
+            topk_weight,
+            topk_ids,
+            w1_scale,
+            w2_scale,
+            swiglu_limit,
+            num_local_tokens,
+        )
     # Without a count the kernels never read this slot.
     count_arg = num_local_tokens if has_num_local_tokens else topk_ids
     gemm1_out = _gateup_output(hidden_states, problem)
