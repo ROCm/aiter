@@ -2593,8 +2593,10 @@ def _blockscale_limit_asm_row(kernel):
 
 
 @benchmark()
-def test_blockscale_swiglu_limit(token, swiglu_limit, asm_kernel=None):
+def test_blockscale_swiglu_limit(token, swiglu_limit, asm_kernel=None, call="bf16"):
     # asm_kernel: the kernel a limit-tagged 1-stage row names; else the CK path.
+    # call: "fp8" passes the quantized input and its scales; "ep" passes global
+    # expert ids with an expert_mask, local expert e being global expert 2e + 1.
     model_dim, inter_dim = _BLOCKSCALE_LIMIT_ASM_DIMS if asm_kernel else (256, 256)
     experts, topk = 8, 2
     torch.manual_seed(token)
@@ -2671,11 +2673,24 @@ def test_blockscale_swiglu_limit(token, swiglu_limit, asm_kernel=None):
     w1_sh = shuffle_weight(w1, layout=(16, 16))
     w2_sh = shuffle_weight(w2, layout=(16, 16))
     out = torch.empty(token, model_dim, dtype=dtypes.bf16)
+    x_in, ids_in, call_kwargs = x, ids, {}
+    if call == "fp8":
+        x_in, call_kwargs = xq, {"a1_scale": xs.view(token, -1)}
+    elif call == "ep":
+        expert_mask = torch.zeros(2 * experts, dtype=dtypes.i32)
+        expert_mask[1::2] = 1
+        ids_in, call_kwargs = 2 * ids + 1, {"expert_mask": expert_mask}
     with ExitStack() as stack:
         if asm_kernel:
             key = (get_padded_M(token), model_dim, inter_dim, experts, topk)
             key = _fmoe_row_key(*key, aiter.QuantType.per_1x128)
-            rows = {key: _blockscale_limit_asm_row(asm_kernel)}
+            row = _blockscale_limit_asm_row(asm_kernel)
+            # A FLAT kernel reads global expert ids and a blockscaleBf16 one bf16
+            # input; for such calls the row is discarded and CK applies the limit.
+            runs_asm = not (
+                (call == "ep" and row["flat"]) or (call == "fp8" and row["xbf16"])
+            )
+            rows = {key: row}
             stack.enter_context(_swiglu_limit_rows(swiglu_limit, rows))
             op = stack.enter_context(
                 mock.patch.object(
@@ -2685,22 +2700,26 @@ def test_blockscale_swiglu_limit(token, swiglu_limit, asm_kernel=None):
                 )
             )
         actual = fused_moe(
-            x,
+            x_in,
             w1_sh,
             w2_sh,
             weights,
-            ids,
+            ids_in,
             w1_scale=s1,
             w2_scale=s2,
             quant_type=aiter.QuantType.per_128x128,
             activation=aiter.ActivationType.Silu,
             swiglu_limit=swiglu_limit,
+            dtype=dtypes.bf16,
             output=out,
+            **call_kwargs,
         )
-    if asm_kernel:
+    if asm_kernel and runs_asm:
         # fused_moe_1stage passes the kernel name 13th.
         launch = (op.call_args.args[12], op.call_args.kwargs["swiglu_limit"])
         assert op.call_count == 1 and launch == (asm_kernel, swiglu_limit), launch
+    elif asm_kernel:
+        assert op.call_count == 0, op.call_args
     # 1-stage asm outputs differ element-wise from the two-stage reference with or
     # without a limit; compare them by logits only.
     msg = f"blockscale limit={swiglu_limit} {asm_kernel or 'ck'}"
@@ -2779,11 +2798,18 @@ def run_blockscale_limit_cases():
         # which picks a flat kernel for sorted inputs at model_dim 256 on gfx942.
         if limit is not None or token <= 32
     ]
-    if get_gfx() == "gfx950":
+    if get_gfx_runtime() == "gfx950":
         rows += [
             test_blockscale_swiglu_limit(token, limit, kernel)
             for kernel, token, limit in itertools.product(
                 _BLOCKSCALE_LIMIT_ASM_KERNELS, (1, 4), (1.0, 7.0)
+            )
+        ]
+        # The row key holds neither the input dtype nor expert_mask.
+        rows += [
+            test_blockscale_swiglu_limit(4, 7.0, kernel, call)
+            for kernel, call in itertools.product(
+                _BLOCKSCALE_LIMIT_ASM_KERNELS, ("fp8", "ep")
             )
         ]
         test_blockscale_swiglu_limit_kernel_guard()
