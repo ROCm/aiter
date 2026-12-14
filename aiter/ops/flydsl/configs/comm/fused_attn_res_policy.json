@@ -1,5 +1,5 @@
 {
-  "_doc": "When the fused all-reduce + AttnRes read (AllReduceAttnRes in decode, FusedARAttnRes in prefill) replaces aiter's all-reduce and a separate read. Places of a Kimi-K3 layer: after_attention (o_proj all-reduce, read before the FFN) and after_moe (the shared experts' all-reduce, read before the next layer's attention). Each rule: token range [min_tokens, max_tokens] (null = no bound) and the smallest number of valid blocks (nvb). Measured end to end on Kimi-K3, TP8, 8x MI355X against aiter main, 2026-12-12..14. prefill_config: the FusedARAttnRes launch tuned for TP8 (the one the end-to-end runs used).",
+  "_doc": "When the fused all-reduce + AttnRes read (AllReduceAttnRes in decode, FusedARAttnRes in prefill) replaces aiter's all-reduce and a separate read. Places of a Kimi-K3 layer: after_attention (o_proj all-reduce, read before the FFN) and after_moe (the shared experts' all-reduce, read before the next layer's attention). Each rule: token range [min_tokens, max_tokens] (null = no bound) and the smallest number of valid blocks (nvb). Measured end to end on Kimi-K3, TP8, 8x MI355X against aiter main, 2026-12-12..14. prefill_config: the FusedARAttnRes launch tuned for TP8 (the one the end-to-end runs used). From 4096 tokens neither place fuses: end to end the fused read was at parity with aiter main there (+0.3 / -0.6 / -0.6 % at 4096 / 8192 / 16384).",
   "gfx950": {
     "8": {
       "after_attention": {
@@ -18,7 +18,7 @@
           },
           {
             "min_tokens": 2048,
-            "max_tokens": null,
+            "max_tokens": 4095,
             "min_nvb": 3
           }
         ]

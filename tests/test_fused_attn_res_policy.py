@@ -28,7 +28,9 @@ def test_prefill_after_attention():
     assert takes("after_attention", 2047, 2, False)
     assert not takes("after_attention", 2048, 2, False)
     assert takes("after_attention", 2048, 3, False)
-    assert takes("after_attention", 16384, 3, False)
+    assert takes("after_attention", 4095, 8, False)
+    assert not takes("after_attention", 4096, 8, False)
+    assert not takes("after_attention", 16384, 8, False)
     assert not takes("after_attention", 28, 8, False)
 
 

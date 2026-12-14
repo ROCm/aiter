@@ -32,6 +32,7 @@ POLICY_CASES = (
     ("after_moe", 1024, 8, False),
     ("after_moe", 2048, 3, True),
     ("after_moe", 4096, 8, False),
+    ("after_attention", 4096, 8, False),
     ("after_moe", 4, 8, False),
 )
 
