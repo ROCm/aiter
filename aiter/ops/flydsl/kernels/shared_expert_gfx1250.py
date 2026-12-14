@@ -40,6 +40,8 @@ def build_shared_task(
         raise ValueError("shared task needs (M,N,K,tile_m,tile_n,tile_k,nb[,experts])")
     m, n, k, tm, tn, tk, nb = spec[:7]
     experts = spec[7] if len(spec) == 8 else 1
+    if tm == tn:
+        m_warp, n_warp = 2, 2
     if experts < 1:
         raise ValueError("shared tasks require a positive expert count")
     if (

@@ -828,7 +828,11 @@ class _Stage1Fusion:
             block_runs=block_runs,
             tdm_b_th=b_th,
             shared_up=(
-                shared_experts.spec(1, _S1F_VARIANTS[align_m][1])
+                shared_experts.spec(
+                    1,
+                    _S1F_VARIANTS[align_m][1],
+                    workers=_S1F_VARIANTS[align_m][1] * self.cu - producers,
+                )
                 if shared_experts is not None
                 else ()
             ),

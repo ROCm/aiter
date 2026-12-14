@@ -96,13 +96,21 @@ class SharedExperts:
         nb = min(nb, (k + tk - 1) // tk + 1)
         return (0, n, k, tm, tn, tk, nb, experts)
 
-    def spec(self, stage: int, occupancy: int) -> tuple:
-        """Return the final stage spec adjusted to the routed occupancy."""
+    def spec(self, stage: int, occupancy: int, *, workers: int = 0) -> tuple:
+        """Select shared-down by occupancy; only gate/up uses a worker budget."""
         if stage not in (1, 2):
             raise ValueError("shared expert stage must be 1 (gate/up) or 2 (down)")
         experts, m, hidden = self.output.shape
         inter = self.a2.shape[-1]
         n, k = (2 * inter, hidden) if stage == 1 else (hidden, inter)
+        # EP4 TPR64 benchmarks favored 32x32x256 for shared-down. Keep this
+        # hard-coded until a general tiling policy replaces it.
+        if stage == 2 and occupancy == 4:
+            return (0, n, k, 32, 32, 256, min(3, (k + 255) // 256 + 1), experts)
+        if stage == 1 and m <= 64 and experts * (n // 64) <= workers:
+            tile_k, buffers = (256, 4) if occupancy <= 2 else (128, 3)
+            buffers = min(buffers, (k + tile_k - 1) // tile_k + 1)
+            return (0, n, k, 64, 64, tile_k, buffers, experts)
         return self.shared_spec_for_occupancy((m, n, k, experts), occupancy)
 
     def buffers(self, stage: int) -> tuple[torch.Tensor, ...]:
