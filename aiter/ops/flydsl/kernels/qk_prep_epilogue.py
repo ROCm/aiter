@@ -18,6 +18,7 @@ from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.ops.flydsl.kernels.act import gelu_tanh
 from aiter.ops.flydsl.kernels.qk_prep import HEAD_DIM, _max_abs, _row_max, _vector
 from aiter.ops.flydsl.kernels.tensor_shim import (
     buf_copy_load,
@@ -491,8 +492,6 @@ class StoreCRows:
                 elif const_expr(self.amax):
                     self._store_row_max(scaled, tile, row)
                 if const_expr(self.gelu):
-                    from aiter.ops.flydsl.kernels.mxfp6_a_store import gelu_tanh
-
                     scaled = Vec.from_elements(
                         gelu_tanh([scaled[k] for k in range(8)]), fx.Float32
                     )
