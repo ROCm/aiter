@@ -298,45 +298,36 @@ def test_varlen_initial_state(state_v_first):
 
 @pytest.mark.parametrize("flash_kda", [False, True], ids=["default", "flash_kda"])
 @pytest.mark.parametrize("lens", [[5, 0, 3, 0, 4], [0, 100, 0, 257, 33]])
-def test_varlen_with_empty_sequences_matches_per_sequence_calls(
-    monkeypatch, flash_kda, lens
-):
+def test_varlen_with_empty_sequences_matches_fp32_gold(monkeypatch, flash_kda, lens):
     """Through the public wrapper, without ``cu_seqlens_cpu``: both pipelines
     then number the chunks with ``prepare_chunk_indices``.
 
     The chunks after an empty sequence must keep their own sequence, so each
-    sequence's output and final state equal a call on that sequence alone, and
-    an empty sequence hands its initial state back unchanged.
+    sequence's output and final state match the fp32 recurrence, and an empty
+    sequence hands its initial state back unchanged.
     """
     monkeypatch.setattr(_chunk_fwd, "AITER_FDA_ENABLE", flash_kda)
     H = 4
     args = make_inputs(1, sum(lens), H)
-    h0 = torch.randn(len(lens), H, K_DIM, K_DIM, device=device) * 0.1
-    bounds = [0, *itertools.accumulate(lens)]
-    cu_seqlens = torch.tensor(bounds, device=device, dtype=torch.long)
-    o, ht = chunk_kimi_delta_attn(
-        **_kimi_kwargs(
-            *args, cu_seqlens=cu_seqlens, initial_state=h0, output_final_state=True
-        )
+    h0 = (
+        torch.randn(len(lens), H, K_DIM, K_DIM, device=device, dtype=torch.float32)
+        * 0.1
     )
-    q, k, v, g, beta, A_log, dt_bias, scale = args
+    bounds = [0, *itertools.accumulate(lens)]
+    kw = {
+        "cu_seqlens": torch.tensor(bounds, device=device, dtype=torch.long),
+        "initial_state": h0,
+        "output_final_state": True,
+    }
+    o, ht = chunk_kimi_delta_attn(**_kimi_kwargs(*args, **kw))
+    # _kimi_kwargs passes the V-first state layout.
+    o_gold, ht_gold = fp32_gold(*args, state_v_first=True, **kw)
     for i, (bos, eos) in enumerate(itertools.pairwise(bounds)):
         if bos == eos:
             torch.testing.assert_close(ht[i], h0[i], rtol=0, atol=0)
             continue
-        one = [t[:, bos:eos].contiguous() for t in (q, k, v, g, beta)]
-        o_i, ht_i = chunk_kimi_delta_attn(
-            **_kimi_kwargs(
-                *one,
-                A_log,
-                dt_bias,
-                scale,
-                initial_state=h0[i : i + 1],
-                output_final_state=True,
-            )
-        )
-        assert rel_err(o[:, bos:eos], o_i) < 2e-2, f"output of sequence {i}"
-        assert rel_err(ht[i : i + 1], ht_i) < 2e-2, f"final state of sequence {i}"
+        assert rel_err(o[:, bos:eos], o_gold[:, bos:eos]) < 2e-2, f"output {i}"
+        assert rel_err(ht[i], ht_gold[i]) < 2e-2, f"final state {i}"
 
 
 def test_chunked_prefill_equivalence():

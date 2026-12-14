@@ -32,20 +32,16 @@ def prepare_chunk_indices(
     Building this reads ``cu_seqlens`` back to the host and ships a new tensor
     out, so it is cached on the argument identity; see ``tensor_cache``.
     """
-    lens = torch.diff(cu_seqlens)
-    counts = triton.cdiv(lens, chunk_size)
-    indices = torch.cat(
-        [
-            torch.arange(n, dtype=cu_seqlens.dtype, device=cu_seqlens.device)
-            for n in counts.tolist()
-        ]
-    )
-    # Numbering the sequences by counting first chunks would give the chunks
-    # after an empty sequence the empty one's id. output_size spares the
-    # device-to-host read that sizing the result would take.
+    # Built on the host from one read of cu_seqlens and uploaded once, so no
+    # PyTorch kernel runs on the device. Each chunk takes the id of its own
+    # sequence: counting first chunks would give the chunks after an empty
+    # sequence the empty one's id.
+    counts = triton.cdiv(torch.diff(cu_seqlens.cpu()), chunk_size)
     seq_ids = torch.repeat_interleave(
-        torch.arange(len(lens), dtype=cu_seqlens.dtype, device=cu_seqlens.device),
-        counts,
-        output_size=indices.numel(),
+        torch.arange(len(counts), device=counts.device), counts
     )
-    return torch.stack([seq_ids, indices], 1).to(cu_seqlens)
+    firsts = torch.repeat_interleave(torch.cumsum(counts, 0) - counts, counts)
+    chunk_ids = torch.arange(len(seq_ids), device=counts.device) - firsts
+    return torch.stack([seq_ids, chunk_ids], 1).to(
+        device=cu_seqlens.device, dtype=cu_seqlens.dtype
+    )
