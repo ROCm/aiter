@@ -31,6 +31,7 @@ def _transpose_tile(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
+    INT64_OFFSETS: tl.constexpr,
 ):
     """One tile of a matrix transpose; grid axis 0 is the tile index.
 
@@ -38,14 +39,19 @@ def _transpose_tile(
     tile to (N, M) output.
     With HAS_RESIDUAL, an (N, M) residual is added to the output; the add is in
     fp32 and rounds once.
+    Without INT64_OFFSETS, the element offsets are int32; the caller must make
+    sure that they fit.
     """
     pid = tl.program_id(0)
     num_n_blocks = tl.cdiv(N, BLOCK_N)
     pid_m = pid // num_n_blocks
     pid_n = pid % num_n_blocks
 
-    offs_m = tl.cast(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), tl.int64)
-    offs_n = tl.cast(pid_n * BLOCK_N + tl.arange(0, BLOCK_N), tl.int64)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    if INT64_OFFSETS:
+        offs_m = tl.cast(offs_m, tl.int64)
+        offs_n = tl.cast(offs_n, tl.int64)
 
     mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
 
@@ -98,6 +104,7 @@ def _transpose_2d_kernel(
         BLOCK_M,
         BLOCK_N,
         False,
+        True,
     )
 
 
