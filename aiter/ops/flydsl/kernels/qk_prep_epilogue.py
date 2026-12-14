@@ -291,10 +291,9 @@ class StoreCRows:
         self.columns_div = fx.logical_divide(columns_tensor, fx.make_layout(1, 1))
 
     @staticmethod
-    def load_count(source, bias, prep, gate=False):
-        """The most loads ``load_ops`` issues for a tile: with the prep's vectors and a
-        residual's gate."""
-        vectors = source.column_scales + bias + gate
+    def load_count(source, bias, prep):
+        """The most loads ``load_ops`` issues for a tile: with the prep's vectors."""
+        vectors = source.column_scales + bias
         vectors += len(prep.columns) if prep is not None else 0
         return source.ROW_LOADS + VECTOR_LOADS * vectors
 
