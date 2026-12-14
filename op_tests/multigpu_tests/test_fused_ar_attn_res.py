@@ -215,7 +215,8 @@ def _worker(rank, world, init_method):
 
 # --bench: one fused call (CustomAllreduce.fused_allreduce_attn_res) against the unfused path it replaces, aiter's
 # custom all-reduce followed by aiter's Triton AttnRes read (attn_res_gate with the all-reduce folded in as
-# add_hidden), on the same inputs. Up to 8 tokens both arms run in a CUDA graph (decode); above, eagerly (prefill).
+# add_hidden), on the same inputs; when SGLang is importable, also against custom all-reduce + SGLang's attn_res_hip,
+# the read Kimi-K3 runs in SGLang (the baseline of the PR description). Up to 8 tokens both arms run in a CUDA graph (decode); above, eagerly (prefill).
 # The fused arm is timed whether or not the policy fuses at that shape; the policy column says what the entry point
 # does there. us per call on the slowest rank, median over rounds, the two arms interleaved.
 BENCH_DEFAULT = [
@@ -264,6 +265,10 @@ def _bench_worker(rank, world, init_method, shapes, calls, rounds):
     from aiter.ops.triton.fusions.attn_res import attn_res_gate
 
     ca = CustomAllreduce(group, dev, max_size=1024 * 1024 * 1024)
+    try:
+        from sglang.kernels.ops.attention.attn_res_hip import attn_res_hip
+    except ImportError:
+        attn_res_hip = None
     takes = policy.fused_attn_res_takes
     shared = torch.Generator().manual_seed(1000)
     own = torch.Generator().manual_seed(2000 + rank)
@@ -292,6 +297,18 @@ def _bench_worker(rank, world, init_method, shapes, calls, rounds):
                 output_rms_eps=1e-6,
             )
 
+        out_hip = torch.empty_like(inp)
+        prefix_hip = torch.empty_like(inp)
+
+        def sglang_arm(
+            inp=inp, residual=residual, bank=bank, nvb=nvb, out=out_hip, pout=prefix_hip
+        ):
+            ar = ca.custom_all_reduce(inp)
+            attn_res_hip(
+                residual, bank, cw, ow, out, nvb, 1e-6, 1e-6, addend=ar, prefix_out=pout
+            )
+            return out, pout
+
         def fused_arm(inp=inp, residual=residual, bank=bank, nvb=nvb, place=place):
             return ca.fused_allreduce_attn_res(
                 inp, residual, bank, nvb, cw, ow, place=place
@@ -311,11 +328,12 @@ def _bench_worker(rank, world, init_method, shapes, calls, rounds):
                 if got is None
                 else (got[0].float() - ref[0].float()).abs().max().item()
             )
-            arms = (
-                {"main": main_arm, "fused": fused_arm}
-                if got is not None
-                else {"main": main_arm}
-            )
+            arms = {"main": main_arm}
+            if attn_res_hip is not None:
+                sglang_arm()
+                arms["sglang"] = sglang_arm
+            if got is not None:
+                arms["fused"] = fused_arm
             runners = {}
             for name, fn in arms.items():
                 if m <= 8:
@@ -365,10 +383,11 @@ def bench(args, init_method):
             ],
         )
     print(
-        f"| tokens | nvb | place | policy | main us | fused us | fused vs main | max abs diff |"
+        f"| tokens | nvb | place | policy | main (Triton read) us | main (SGLang read) us | fused us |"
+        f" fused vs Triton | fused vs SGLang | max abs diff |"
         f"  (tp {args.tp}, H {H}, slowest rank, median of {args.rounds} rounds of {args.calls} calls)"
     )
-    print("|---|---|---|---|---|---|---|---|")
+    print("|---|---|---|---|---|---|---|---|---|---|")
     for per_rank in zip(*results):
         m, nvb, place, decision, _, diff = per_rank[0]
 
@@ -379,12 +398,19 @@ def bench(args, init_method):
             vals = sorted(max(v) for v in per_round)
             return vals[len(vals) // 2]
 
-        t_main, t_fused = slowest("main"), slowest("fused")
-        fused_s = "-" if t_fused is None else f"{t_fused:.1f}"
-        change = "-" if t_fused is None else f"{(t_fused / t_main - 1) * 100:+.1f} %"
+        t_main, t_hip, t_fused = slowest("main"), slowest("sglang"), slowest("fused")
+
+        def us(t):
+            return "-" if t is None else f"{t:.1f}"
+
+        def vs(base, t_fused=t_fused):
+            if t_fused is None or base is None:
+                return "-"
+            return f"{(t_fused / base - 1) * 100:+.1f} %"
+
         print(
-            f"| {m} | {nvb} | {place} | {'fused' if decision else 'None'} | {t_main:.1f} | {fused_s} |"
-            f" {change} | {diff:.4f} |"
+            f"| {m} | {nvb} | {place} | {'fused' if decision else 'None'} | {us(t_main)} | {us(t_hip)} |"
+            f" {us(t_fused)} | {vs(t_main)} | {vs(t_hip)} | {diff:.4f} |"
         )
 
 
