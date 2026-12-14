@@ -67,6 +67,7 @@
       "any": {}
     },
     "bf16_fp8": {
+      "H_LEQ_7": {},
       "H_LEQ_8.B_LEQ_1.KV_LEQ_16384": {},
       "H_LEQ_8.B_LEQ_2.KV_LEQ_16384": {
         "PARTIAL_BF16": 1,
@@ -415,15 +416,6 @@
         "PARTIAL_BF16": 1,
         "Q_FROM_LDS": 0,
         "ROWSPLIT": 1,
-        "SPLIT_FP8": 1,
-        "num_stages": 2,
-        "num_warps": 1,
-        "waves_per_eu": 1
-      },
-      "H_LEQ_8": {
-        "EARLY_PRIME": 0,
-        "PARTIAL_BF16": 0,
-        "Q_FROM_LDS": 0,
         "SPLIT_FP8": 1,
         "num_stages": 2,
         "num_warps": 1,

@@ -1985,6 +1985,27 @@ def _mla_process_q(
 
 
 @gluon.jit
+def _mla_compute_split_fp8_pv(
+    pgm: MLAProgram, p, kv_lora_trans, acc, ROWSPLIT: gl.constexpr
+):
+    p256 = p * 256.0
+    p_hi = p256.to(gl.float8e4nv)
+    p_lo = (p256 - p_hi.to(gl.float32)).to(gl.float8e4nv)
+    if ROWSPLIT:
+        p_row = gl.arange(
+            0,
+            pgm.cfg.BLOCK_M,
+            layout=gl.SliceLayout(1, pgm.cfg.QK_WMMA_UNPACKED_LAYOUT),
+        )
+        p_c = gl.where((p_row < pgm.cfg.BLOCK_M // 2)[:, None], p_hi, p_lo)
+        acc = pgm.compute_pkv_lora_trans(p_c, kv_lora_trans, None, acc)
+    else:
+        acc = pgm.compute_pkv_lora_trans(p_hi, kv_lora_trans, None, acc)
+        acc = pgm.compute_pkv_lora_trans(p_lo, kv_lora_trans, None, acc)
+    return acc
+
+
+@gluon.jit
 def _mla_fold_row_halves(x, N: gl.constexpr):
     # Rows r and r + 8 of a 16-row tile are summed; both rows hold the sum.
     y = gl.sum(x.reshape([2, 8, N]), axis=0)
@@ -2815,20 +2836,9 @@ def _mla_decode_fwd_kernel(
             else:
                 kv_lora_trans = pgm.tdm_shared_load_kv_lora_trans(2, buffer_id)
                 if SPLIT_FP8:
-                    p256 = p * 256.0
-                    p_hi = p256.to(gl.float8e4nv)
-                    p_lo = (p256 - p_hi.to(gl.float32)).to(gl.float8e4nv)
-                    if ROWSPLIT:
-                        p_row = gl.arange(
-                            0,
-                            BLOCK_M,
-                            layout=gl.SliceLayout(1, cfg.QK_WMMA_UNPACKED_LAYOUT),
-                        )
-                        p_c = gl.where((p_row < BLOCK_M // 2)[:, None], p_hi, p_lo)
-                        acc = pgm.compute_pkv_lora_trans(p_c, kv_lora_trans, None, acc)
-                    else:
-                        acc = pgm.compute_pkv_lora_trans(p_hi, kv_lora_trans, None, acc)
-                        acc = pgm.compute_pkv_lora_trans(p_lo, kv_lora_trans, None, acc)
+                    acc = _mla_compute_split_fp8_pv(
+                        pgm, p, kv_lora_trans, acc, ROWSPLIT
+                    )
                 else:
                     acc = pgm.compute_pkv_lora_trans(
                         p, kv_lora_trans, kv_lora_scales, acc
@@ -2906,20 +2916,7 @@ def _mla_decode_fwd_kernel(
         else:
             kv_lora_trans = pgm.tdm_shared_load_kv_lora_trans(0, buffer_id)
             if SPLIT_FP8:
-                p256 = p * 256.0
-                p_hi = p256.to(gl.float8e4nv)
-                p_lo = (p256 - p_hi.to(gl.float32)).to(gl.float8e4nv)
-                if ROWSPLIT:
-                    p_row = gl.arange(
-                        0,
-                        BLOCK_M,
-                        layout=gl.SliceLayout(1, cfg.QK_WMMA_UNPACKED_LAYOUT),
-                    )
-                    p_c = gl.where((p_row < BLOCK_M // 2)[:, None], p_hi, p_lo)
-                    acc = pgm.compute_pkv_lora_trans(p_c, kv_lora_trans, None, acc)
-                else:
-                    acc = pgm.compute_pkv_lora_trans(p_hi, kv_lora_trans, None, acc)
-                    acc = pgm.compute_pkv_lora_trans(p_lo, kv_lora_trans, None, acc)
+                acc = _mla_compute_split_fp8_pv(pgm, p, kv_lora_trans, acc, ROWSPLIT)
             else:
                 acc = pgm.compute_pkv_lora_trans(p, kv_lora_trans, kv_lora_scales, acc)
 
