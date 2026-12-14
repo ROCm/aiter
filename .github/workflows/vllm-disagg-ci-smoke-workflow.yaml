@@ -105,7 +105,7 @@ jobs:
       image_ref: ${{ steps.base_image.outputs.image_ref }}
     steps:
       - name: Checkout AITER
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Sync submodules
         run: |
@@ -225,7 +225,7 @@ jobs:
             '
 
       - name: Upload AITER overlay wheels
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}
           path: |
@@ -260,7 +260,7 @@ jobs:
           echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
 
       - name: Checkout the vLLM harness
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: vllm-project/vllm
           ref: ${{ steps.vllm_ref.outputs.sha }}
@@ -510,7 +510,7 @@ jobs:
         run: grep -E '^SPUR_(CONTROLLER|ACCOUNTING)_ADDR=' /etc/environment >> "${GITHUB_ENV}"
 
       - name: Download AITER overlay wheels
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}
           path: ${{ env.AITER_WHEEL_ROOT }}/${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.case_slug }}
@@ -897,7 +897,7 @@ jobs:
 
       - name: Upload vLLM disagg smoke artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: vllm-disagg-${{ matrix.case_slug }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: ignore
