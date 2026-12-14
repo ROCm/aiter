@@ -224,3 +224,16 @@ gfx950,256,464,6416,4096,False,torch.bfloat16,torch.bfloat16,False,False,torch,0
 gfx950,256,480,6416,4096,False,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,41.8771,native,0.0,602.45,1496.08
 gfx950,256,496,6416,4096,False,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,40.4103,native,0.0,645.13,1558.71
 gfx950,256,512,6416,4096,False,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,40.6367,native,0.0,662.23,1558.3
+gfx942,304,1,4096,2048,False,torch.bfloat16,torch.bfloat16,False,False,skinny,3,0,22.1212,sol3,0.0000,0.76,758.98
+gfx942,304,2,4096,2048,False,torch.bfloat16,torch.bfloat16,False,False,skinny,3,0,24.0876,sol3,0.0000,1.39,697.53
+gfx942,304,3,4096,2048,False,torch.bfloat16,torch.bfloat16,False,False,skinny,3,0,22.5093,sol3,0.0000,2.24,746.98
+gfx942,304,4,4096,2048,False,torch.bfloat16,torch.bfloat16,False,False,skinny,3,0,23.2481,sol3,0.0000,2.89,723.78
+gfx942,304,5,4096,2048,False,torch.bfloat16,torch.bfloat16,False,False,skinny,3,0,23.2735,sol3,0.0000,3.60,723.51
+gfx942,304,6,4096,2048,False,torch.bfloat16,torch.bfloat16,False,False,skinny,3,0,21.8989,sol3,0.0000,4.60,769.49
+gfx942,304,7,4096,2048,False,torch.bfloat16,torch.bfloat16,False,False,skinny,3,0,22.7600,sol3,0.0000,5.16,740.92
+gfx942,304,8,4096,2048,False,torch.bfloat16,torch.bfloat16,False,False,skinny,3,0,21.8032,sol3,0.0000,6.16,773.99
+gfx942,304,9,4096,2048,False,torch.bfloat16,torch.bfloat16,False,False,skinny,3,0,28.0125,sol3,0.0000,5.39,602.87
+gfx942,304,10,4096,2048,False,torch.bfloat16,torch.bfloat16,False,False,skinny,3,0,24.0008,sol3,0.0000,6.99,704.15
+gfx942,304,11,4096,2048,False,torch.bfloat16,torch.bfloat16,False,False,skinny,3,0,22.8387,sol3,0.0000,8.08,740.51
+gfx942,304,12,4096,2048,False,torch.bfloat16,torch.bfloat16,False,False,skinny,3,0,23.8689,sol3,0.0000,8.43,709.07
+gfx942,304,13,4096,2048,False,torch.bfloat16,torch.bfloat16,False,False,skinny,3,0,22.4814,sol3,0.0000,9.70,753.38

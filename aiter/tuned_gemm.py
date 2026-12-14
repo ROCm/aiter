@@ -110,6 +110,21 @@ def is_skinny_default_shape(
     )
 
 
+SKINNY_SMALL_M_NK = ((4096, 2048),)
+
+
+def is_skinny_small_m_shape(M: int, N: int, K: int, dtype, gfx: str | None = None):
+    if isinstance(dtype, str):
+        dtype = eval(dtype)
+    gfx = get_gfx_runtime() if gfx is None else gfx
+    return (
+        gfx == "gfx942"
+        and dtype == dtypes.bf16
+        and 1 <= M <= 16
+        and (N, K) in SKINNY_SMALL_M_NK
+    )
+
+
 def get_GEMM_A16W16_tuned_config(
     M: int,
     N: int,
@@ -647,6 +662,8 @@ def skinny_gemm(
         ops.LLMM1(weights, inp, result, 4)
     if solidx == 2:
         ops.wv_splitk_small_fp16_bf16(weights, inp, result, inp.shape[0], get_cu_num())
+    elif solidx == 3:
+        ops.skinny_small_m_bf16(weights, inp.contiguous(), result)
     if bias is not None:
         result += bias
     if otype is not None and result.dtype != otype:
