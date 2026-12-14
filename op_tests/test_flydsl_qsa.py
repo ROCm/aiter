@@ -358,8 +358,11 @@ SUPPORTED_GFX = ["gfx942", "gfx950"]
 _FLASH_NEXT_GQA_RANKS = ((24, 2), (12, 1), (6, 1), (3, 1))
 # Flash-Next shapes as (requests, query rows per request, context). One row per
 # request is decode, 3 or 4 rows is MTP verification, and many rows of one
-# request is a prefill chunk. These are the shapes in
-# op_benchmarks/triton/bench_qsa.py, plus the 12000-token serving prompt.
+# request is a prefill chunk. The first group is op_benchmarks/triton/bench_qsa.py
+# plus the 12000-token serving prompt. The second is the earlier grid: L in
+# {2048, 8192, 32768}, one request of 1, 8, or 512 rows, and 4 requests of
+# 4 rows. A context of 512 fills about a quarter of the 2051 selection slots,
+# so top-k never drops a block; those points stay out of the default sweep.
 _FLASH_NEXT_SHAPES = (
     (1, 1, 4096),
     (1, 1, 16384),
@@ -374,6 +377,18 @@ _FLASH_NEXT_SHAPES = (
     (1, 1024, 4096),
     (1, 4096, 4096),
     (1, 12000, 12000),
+    (1, 1, 2048),
+    (1, 8, 2048),
+    (4, 4, 2048),
+    (1, 512, 2048),
+    (1, 1, 8192),
+    (1, 8, 8192),
+    (4, 4, 8192),
+    (1, 512, 8192),
+    (1, 1, 32768),
+    (1, 8, 32768),
+    (4, 4, 32768),
+    (1, 512, 32768),
 )
 # At most this many rows per request is decode, MTP included.
 _DECODE_ROWS = 8
