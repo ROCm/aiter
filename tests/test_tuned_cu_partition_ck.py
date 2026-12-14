@@ -182,8 +182,8 @@ def test_cpp_dispatch_gets_the_partitions(device, monkeypatch):
     calls = []
     module = types.SimpleNamespace(set_tuned_cu_fallback=lambda *a: calls.append(a))
     info = {0: ("gfx942", (152, 304)), 1: ("gfx942", (304,)), 2: ("gfx950", (64, 256))}
-    gpus = [types.SimpleNamespace(gfx=gfx) for gfx, _ in info.values()]
-    monkeypatch.setattr(chip_info, "_visible_gpus", lambda: gpus)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(info))
+    monkeypatch.setattr(chip_info, "get_gfx_runtime_for_device", lambda d: info[d][0])
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", lambda d: info[d][1])
     core._publish_tuned_cu_fallbacks(module)
     assert calls == [("gfx942", 152, 304), ("gfx950", 64, 256)]
@@ -229,7 +229,7 @@ def spx_and_dpx(monkeypatch):
             monkeypatch.setattr(module, "get_cu_num", lambda: 256)
             monkeypatch.setattr(
                 module,
-                "get_cu_num_custom_op",
+                "get_cu_num_device",
                 lambda d: SPX_AND_DPX[d][0],
                 raising=False,
             )

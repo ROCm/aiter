@@ -64,11 +64,8 @@ ENV_NOT_CODE = frozenset(
         "GPU_ARCHS",
         "AITER_GPU_ARCHS",
         "CU_NUM",
+        "AITER_FULL_CHIP_CU_NUM",
         "AITER_AOT_REPLAY",
-        # Which GPU chip_info describes; its arch and CU count are hashed.
-        "HIP_VISIBLE_DEVICES",
-        "CUDA_VISIBLE_DEVICES",
-        "ROCR_VISIBLE_DEVICES",
         # Which tuned rows a compute partition may use: what a row sets
         # reaches a kernel as a factory argument, which is its key.
         "AITER_TUNED_CU_FALLBACK",
@@ -101,6 +98,7 @@ _A16WMIX_MOE = (
     "kernels/mxfp4_gemm_common.py",
 )
 _GFX942_MOE = ("kernels/moe_gemm_2stage/gfx9_fp8",)
+_LAYERNORM = ("kernels/layernorm.py",)
 _MXSCALE_GEMM = (
     "gemm_a8w8_mxfp8_8wave.py",
     "gemm_tune/flydsl_gemm_mxscale_preshuffle_common.py",
@@ -182,11 +180,23 @@ AOT_CACHES = {
             "kernels/mfma_preshuffle_pipeline.py",
         ),
     },
+    "gemm_a6w6_4wave": {
+        "sources": (
+            "kernels/gemm_a8w8_8wave.py",
+            "kernels/mfma_preshuffle_pipeline.py",
+            "kernels/gemm_a6w6_4wave.py",
+        ),
+    },
     "gemm_a8w8_int8_4wave": {
         "sources": (
             "kernels/gemm_a8w8_8wave.py",
             "kernels/mfma_preshuffle_pipeline.py",
             "kernels/gemm_a8w8_int8_4wave.py",
+            "kernels/qk_prep_epilogue.py",
+            "kernels/qk_prep.py",
+            "kernels/dpp_utils.py",
+            "kernels/gemm_hooks.py",
+            "kernels/communication_ops_utils.py",
         ),
     },
     "mxscale_preshuffle_gemm": {
@@ -214,6 +224,10 @@ AOT_CACHES = {
             "kernels/quant_utils.py",
             "../../utility/mx_types.py",
         ),
+    },
+    "gemm_a8w8_mxfp8_kwave": {
+        # the MFMA / operand helpers come from the QKV front chain
+        "sources": ("kernels/mxfp8_gemm_kwave_decode.py", *_QKV_FRONT),
     },
     "gemm_a16w16_ring_gfx950": {},
     "gemm_a16w16_cat_x_ring_gfx950": {
@@ -268,6 +282,7 @@ AOT_CACHES = {
     "gemm_a16w16_tdm_gfx1250": {
         "sources": (
             "kernels/gemm_a16w16_tdm_gfx1250.py",
+            "kernels/act.py",
             "kernels/gemm_a16w16_gfx950_utils.py",
             "kernels/gemm_a16w16_kernel_gfx1250.py",
             "kernels/communication_ops_utils.py",
@@ -404,6 +419,11 @@ AOT_CACHES = {
         ),
     },
     "moe_scatter_copy_preshuffle_scale": {},
+    # Norm
+    "layernorm": {"sources": _LAYERNORM},
+    "layernorm_add": {"sources": _LAYERNORM},
+    "layernorm_smoothquant": {"sources": _LAYERNORM},
+    "layernorm_add_smoothquant": {"sources": _LAYERNORM},
     # Attention, GDN, conv3d
     "pa_decode_plan": {},
     "chunk_gated_delta_h": {

@@ -17,7 +17,7 @@ from ..jit.core import (
 from ..jit.utils.chip_info import (
     find_tuned_cu_row,
     get_cu_num,
-    get_cu_num_custom_op,
+    get_cu_num_device,
 )
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
@@ -112,7 +112,7 @@ def get_CKBatchedGEMM_config(
             )
             get_CKBatchedGEMM_config.has_gfx = False
     gfx = get_gfx()
-    cu_num = get_cu_num() if device is None else get_cu_num_custom_op(device)
+    cu_num = get_cu_num() if device is None else get_cu_num_device(device)
     tuned = get_CKBatchedGEMM_config.ck_batched_gemm_dict
     if get_CKBatchedGEMM_config.has_gfx:
         config = find_tuned_cu_row(

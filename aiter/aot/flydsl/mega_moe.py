@@ -119,7 +119,8 @@ V41_FLASH_DRAFT_MTPRS = (8192, 16384, 32768)
 # MiniMax-M3.1 EP4 deployment profile (epr32, top-4, d6144 / i3072, SwiGLU-OAI
 # clamped at 7). ATOM builds its capacity as max_num_batched_tokens a rank:
 # 512 (decode) and 16384 (the staged route plus the small-input route; M3.1 has
-# no large-input route).
+# no large-input route). ATOM asks for a BF16 combine wire: at 16384 that is
+# another staged Stage2 than the default FP8 one.
 M31_WORLD_SIZE = 4
 M31_EXPERTS_PER_RANKS = (32,)
 M31_TOPK = 4
@@ -128,6 +129,7 @@ M31_INTER_DIM = 3072
 M31_ACT = "swigluoai"
 M31_SWIGLU_LIMIT = 7.0
 M31_MTPRS = (512, 16384)
+M31_COMBINE_WIRE = "bf16"
 WORLD_SIZE = 8
 TOPK = 6
 MODEL_DIM = 7168
@@ -148,6 +150,7 @@ def default_jobs(
     act="silu",
     situ_beta=1.0,
     situ_linear_beta=1.0,
+    combine_wire="auto",
 ):
     """One job per (max tokens per rank, experts per rank, quant); the kernels
     take the rank at launch, so one job serves every rank."""
@@ -160,6 +163,7 @@ def default_jobs(
     ):
         shape_suffix = f"_w{world_size}_k{topk}_d{model_dim}_i{inter_dim}"
     act_suffix = "" if act == "silu" else f"_{act}"
+    act_suffix += "" if combine_wire == "auto" else f"_{combine_wire}wire"
     return [
         {
             "kernel_name": (
@@ -177,6 +181,7 @@ def default_jobs(
             "act": act,
             "situ_beta": situ_beta,
             "situ_linear_beta": situ_linear_beta,
+            "combine_wire": combine_wire,
         }
         for mtpr in mtprs
         for experts_per_rank in experts_per_ranks
@@ -274,6 +279,7 @@ def production_jobs(
         inter_dim=M31_INTER_DIM,
         swiglu_limit=M31_SWIGLU_LIMIT,
         act=M31_ACT,
+        combine_wire=M31_COMBINE_WIRE,
     )
     return jobs
 
@@ -363,6 +369,7 @@ def compile_one_config(**job):
                 act=job["act"],
                 situ_beta=job["situ_beta"],
                 situ_linear_beta=job["situ_linear_beta"],
+                combine_wire=job["combine_wire"],
                 routed=True,
                 **_weights(job, device),
             )
@@ -412,6 +419,7 @@ def main():
     )
     parser.add_argument("--situ-beta", type=float, default=1.0)
     parser.add_argument("--situ-linear-beta", type=float, default=1.0)
+    parser.add_argument("--combine-wire", default="auto", choices=("auto", "bf16"))
     parser.add_argument(
         "--quant",
         nargs="+",
@@ -464,6 +472,7 @@ def main():
             act=args.act,
             situ_beta=args.situ_beta,
             situ_linear_beta=args.situ_linear_beta,
+            combine_wire=args.combine_wire,
         )
     results = run_jobs_parallel(compile_one_config, jobs)
     failed = sum(result["compile_time"] is None for result in results)
