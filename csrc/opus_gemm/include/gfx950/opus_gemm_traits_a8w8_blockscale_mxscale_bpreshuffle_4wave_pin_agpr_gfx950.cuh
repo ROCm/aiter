@@ -142,12 +142,11 @@ template<class Base,
         opus_gemm_blockscale_mxscale_bpreshuffle_pin_matrix_view::tile,
     opus_gemm_blockscale_mxscale_bpreshuffle_pin_output Output =
         opus_gemm_blockscale_mxscale_bpreshuffle_pin_output::lds,
-    bool UnsignedThreadIndex = false, bool WideOutput = false, int GroupM = 0>
+    bool UnsignedThreadIndex = false, int GroupM = 0>
 struct opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits : Base {
     static constexpr auto MATRIX_VIEW = MatrixView;
     static constexpr auto OUTPUT = Output;
     static constexpr bool UNSIGNED_THREAD_INDEX = UnsignedThreadIndex;
-    static constexpr bool WIDE_OUTPUT = WideOutput;
     static constexpr int GROUPED_M = GroupM;
     static_assert(GroupM == 0 || GroupM == 4 || GroupM == 8 || GroupM == 16);
 };

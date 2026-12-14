@@ -447,21 +447,15 @@ __device__ __forceinline__ void opus_gemm_blockscale_mxscale_bpreshuffle_4wave_p
             return make_gmem(ptr + col * stride_b);
     }();
     auto g_c = [&] {
-        if constexpr (T::WIDE_OUTPUT) {
-            // The GEMM launch contract has batch=1. Keep the matrix base in
-            // 64 bits, and bound the 32-bit buffer offsets to this output tile.
-            const int rows_left = m - row;
-            const int tile_rows = rows_left < T::B_M ? rows_left : T::B_M;
-            const unsigned int tile_bytes =
-                static_cast<unsigned int>((static_cast<int64_t>(tile_rows - 1) * stride_c + T::B_N) * sizeof(D_C));
-            auto* ptr = reinterpret_cast<D_C*>(kargs.ptr_c) +
-                static_cast<int64_t>(batch_id) * stride_c_batch + static_cast<int64_t>(row) * stride_c + col;
-            return make_gmem(ptr, tile_bytes);
-        } else {
-            const unsigned int c_bytes = static_cast<unsigned int>(((m - row) * stride_c - col) * sizeof(D_C));
-            return make_gmem(
-                reinterpret_cast<D_C*>(kargs.ptr_c) + batch_id * stride_c_batch + row * stride_c + col, c_bytes);
-        }
+        // The GEMM launch contract has batch=1. Keep the matrix base in
+        // 64 bits, and bound the 32-bit buffer offsets to this output tile.
+        const int rows_left = m - row;
+        const int tile_rows = rows_left < T::B_M ? rows_left : T::B_M;
+        const unsigned int tile_bytes =
+            static_cast<unsigned int>((static_cast<int64_t>(tile_rows - 1) * stride_c + T::B_N) * sizeof(D_C));
+        auto* ptr = reinterpret_cast<D_C*>(kargs.ptr_c) +
+            static_cast<int64_t>(batch_id) * stride_c_batch + static_cast<int64_t>(row) * stride_c + col;
+        return make_gmem(ptr, tile_bytes);
     }();
     auto g_sfa = make_gmem(reinterpret_cast<const D_SF*>(kargs.ptr_sfa) + batch_id * stride_sfa_batch + row,
         static_cast<unsigned int>(stride_sfa_batch - row));

@@ -35,7 +35,6 @@ from csrc.opus_gemm.opus_gemm_common import (
     OPUS_KERNEL_TAGS_BY_ARCH_FAMILY,
     _load_co_kernels,
     a8w8_mxscale_bpreshuffle_supports_shape,
-    a8w8_mxscale_bpreshuffle_wide_twin,
     bpreshuffle_workspace_bytes,
     co_image_path,
     get_kernel_instance,
@@ -152,7 +151,7 @@ def _gfx950_device() -> torch.device:
     aiter_package_root = str(Path(aiter.__file__).resolve().parents[1])
     opus_dir = str(Path(__file__).resolve().parents[1] / "csrc" / "opus_gemm")
     cu_num = torch.cuda.get_device_properties(device).multi_processor_count
-    kids = {0, 6, 8, 13, 2566, 3547, 6979, 7504, 7918, 7987, 7991, 7997, 8279}
+    kids = {0, 2, 3, 4, 9, 2566, 3547, 6979, 7504, 7918, 7987, 7991, 7997, 8279}
     if _TABLE_SWEEP:
         # A process cannot load a rebuilt module, so the table's kids go in now.
         kids |= {
@@ -211,7 +210,7 @@ def _gfx950_mxscale_co_inputs(M, N, K, device):
     ("kid", "shape"),
     (
         (0, (256, 1024, 128)),  # Original out-of-bounds write reproducer.
-        (6, (10240, 1536, 7168)),  # Grouped-M tile order.
+        (3, (10240, 1536, 7168)),  # Grouped-M tile order.
     ),
 )
 def test_gfx950_mxscale_co_accepts_supported_shape(kid, shape, _gfx950_device):
@@ -288,8 +287,8 @@ def _mxscale_csv(tmp_path, monkeypatch):
     ("case", "shape", "kid", "expected_backend"),
     (
         ("jit", (1344, 768, 7168), 3547, "opus"),
-        ("co", (10240, 1536, 7168), 6, "opus"),
-        ("padded_m", (10239, 1536, 7168), 6, "opus"),
+        ("co", (10240, 1536, 7168), 3, "opus"),
+        ("padded_m", (10239, 1536, 7168), 3, "opus"),
         ("padded_m_opus", (1343, 768, 7168), 3547, "opus"),
         ("fp16", (256, 1024, 256), 0, "mxpsh"),
     ),
@@ -901,10 +900,10 @@ def _exact_mxscale_case(m, n, k, seed, device):
     [
         (0, 256, 384),  # 4wave_pin_agpr CO: an x_scale of three bytes at M = 1
         (0, 256, 2176),  # ... and a second scale panel
-        (6, 512, 384),  # 4wave_pin_agpr CO, grouped-M tile order
-        (8, 256, 2176),
-        (13, 256, 384),  # b_vgpr CO, short-K kernel
-        (13, 256, 2176),  # b_vgpr CO, normal kernel
+        (3, 512, 384),  # 4wave_pin_agpr CO, grouped-M tile order
+        (4, 256, 2176),
+        (9, 256, 384),  # b_vgpr CO, short-K kernel
+        (9, 256, 2176),  # b_vgpr CO, normal kernel
         (2566, 256, 384),  # m_repeat
         (2566, 256, 2048),
         (6979, 128, 768),  # direct_b, 4-row scale vectors
@@ -944,8 +943,8 @@ def test_gfx950_padded_m_kids_match_torch_at_any_m(kid, n, k, m, _gfx950_device)
         # A row's kernel runs every M the padded-M lookup sends it: above the row
         # below, odd, and one off its tile and 16-row boundaries.
         (0, 16384, 256, 384, (8193, 9217, 12287, 16369, 16383)),  # 4wave_pin_agpr
-        (6, 16384, 512, 384, (8193, 12289, 16367, 16383)),  # ... grouped-M order
-        (13, 16384, 256, 2176, (8193, 8255, 12001, 16383)),  # b_vgpr CO
+        (3, 16384, 512, 384, (8193, 12289, 16367, 16383)),  # ... grouped-M order
+        (9, 16384, 256, 2176, (8193, 8255, 12001, 16383)),  # b_vgpr CO
         (2566, 16384, 256, 2048, (8193, 9215, 16371, 16383)),  # m_repeat
         (3547, 4096, 128, 768, (2049, 3007, 4081, 4095)),  # b_vgpr_overlap
         (6979, 1024, 128, 768, (513, 767, 1009, 1023)),  # direct_b
@@ -992,28 +991,24 @@ def test_gfx950_tuned_row_runs_its_padded_m_range(
 
 
 @pytest.mark.parametrize(
-    "kid,runs,n,k",
+    "kid,n,k",
     [
-        # 4wave_pin_agpr CO with 32-bit Y offsets: its wide-output twin runs.
-        (5, 4, 8192, 384),
-        (8, 33, 7168, 384),
-        # b_vgpr CO: Y is offset per tile, so the kernel itself runs.
-        (13, 13, 7168, 384),
+        # Every CO offsets Y per tile, so the row's kernel itself runs.
+        (2, 8192, 384),  # 4wave_pin_agpr CO
+        (4, 7168, 384),  # ... grouped-M order
+        (9, 7168, 384),  # b_vgpr CO
     ],
 )
 def test_gfx950_m8192_row_runs_y_past_2gib(
-    kid, runs, n, k, _gfx950_device, _mxscale_csv, monkeypatch
+    kid, n, k, _gfx950_device, _mxscale_csv, monkeypatch
 ):
     """With N > 4096 every M above 8192 takes the M = 8192 row. At the first M
-    whose bf16 Y passes 2 GiB, an OPUS row still runs OPUS, exactly."""
+    whose bf16 Y passes 2 GiB, an OPUS row still runs its kid, exactly."""
     from aiter import dtypes
     from aiter.ops import gemm_op_a8w8 as op
     from aiter.ops import opus
 
     cu_num = torch.cuda.get_device_properties(_gfx950_device).multi_processor_count
-    assert a8w8_mxscale_bpreshuffle_wide_twin(GFX950, kid, cu_num=cu_num) == (
-        runs if runs != kid else None
-    )
     _mxscale_csv((8192, n, k), kid, cu_num)
     calls = []
     original = opus.opus_gemm
@@ -1037,7 +1032,7 @@ def test_gfx950_m8192_row_runs_y_past_2gib(
         out=y,
     )
     torch.cuda.synchronize(_gfx950_device)
-    assert calls == [runs], calls
+    assert calls == [kid], calls
     assert torch.equal(actual, reference), f"M={m}"
     assert (y_backing[m * n :] == -7.0).all().item(), f"M={m} wrote past Y"
 
@@ -1096,9 +1091,9 @@ def _table_sweep_ms(tuned_ms, steps, n):
 
 def _size_bound_fallback(instance, m, n, k, row_m):
     """True when the row's kernel rejects M only for a size bound it states -- a
-    Y past max_tensor_bytes (2 GiB for a non-wide CO), an A or B past 2 GiB, an M
-    past max_m -- while it accepts the row's own M. Alignment and every other
-    reason to reject stay failures."""
+    Y past max_tensor_bytes, an A or B past 2 GiB, an M past max_m -- while it
+    accepts the row's own M. Alignment and every other reason to reject stay
+    failures."""
     if a8w8_mxscale_bpreshuffle_supports_shape(instance, m, n, k):
         return False
     if m % instance.m_align or not a8w8_mxscale_bpreshuffle_supports_shape(
@@ -1176,9 +1171,6 @@ def test_gfx950_shipped_table_runs_its_padded_m_range(
         if 2 * m * n > 12e9 or m * k > 3e9:
             continue  # beyond what one GPU holds with the fp32 reference
         kid = int(config["kernelId"])
-        if not a8w8_mxscale_bpreshuffle_supports_shape(instance(kid), m, n, k):
-            # A Y past 2 GiB on a 32-bit pin_agpr CO runs its wide-output twin.
-            kid = a8w8_mxscale_bpreshuffle_wide_twin(GFX950, kid, cu_num=cu_num) or kid
         row_m = _padded_lookup_m(m, n, set(tuned_ms))
         tag = f"M={m} row M={row_m} kid={kid}"
         x, w, x_scale, w_scale, y, y_backing, reference = _exact_mxscale_case(
