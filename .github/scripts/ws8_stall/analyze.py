@@ -103,6 +103,27 @@ def report(path):
         if src == "probe" and kind in ("SUMMARY", "INIT"):
             print(f"  {hms(t)} {kind} {rest}")
 
+    # eviction load per probe world: evicted ms per second per rank
+    starts = [(t, rest) for t, src, kind, rest in ev if src == "probe" and kind == "WORLD"]
+    inits = [(t, rest) for t, src, kind, rest in ev if src == "probe" and kind == "INIT"]
+    if starts:
+        print("\n  evictions per probe world (WORLD launch -> results):")
+        per_ws = defaultdict(lambda: [0.0, 0, 0])
+        for t0, rest in starts:
+            m = re.match(r"round (\d+) ws(\d+)", rest)
+            t1 = next((t for t, r in inits if t > t0), None)
+            if not m or t1 is None:
+                continue
+            ws = int(m.group(2))
+            n, ms, _ = evict_summary(events_in(ev, t0, t1, kinds=("EVICT",)))
+            print(f"    {hms(t0)} round {m.group(1)} ws{ws}: {t1 - t0:4.0f} s, "
+                  f"{n:4d} evictions, {ms / (t1 - t0) / ws:6.1f} evicted ms/s per rank")
+            a = per_ws[ws]
+            a[0], a[1], a[2] = a[0] + (t1 - t0) * ws, a[1] + n, a[2] + ms
+        print("    overall: " + ", ".join(f"ws{ws} {ms / max(rs, 1):.1f} ms/s per rank "
+                                         f"({n} evictions)"
+                                         for ws, (rs, n, ms) in sorted(per_ws.items())))
+
     worlds, runs = windows(ev)
     if not worlds:
         print("  no probe output found")

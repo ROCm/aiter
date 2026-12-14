@@ -141,6 +141,9 @@ def run_world(ws, rnd, seconds, nbytes, slow_us):
         parts, is_slow, slow_local = [], False, []
         for k in KINDS:
             cells = [(r["stats"][k][b], r["rank"]) for r in res if b in r["stats"][k]]
+            if not cells:  # ops of ~1 s leave some seconds without a sample
+                parts.append(f"{k} -")
+                continue
             (p50, _, _), worst = max(cells, key=lambda c: c[0][0])
             mx = max(c[0][1] for c in cells)
             nops = min(c[0][2] for c in cells)
