@@ -8,46 +8,66 @@ microseconds. RCCL is affected as well. The slowdown comes in bursts of 1–7 mi
 a test's first ws8 phase, and it pushes the `Tests` step past its 2-hour limit. It did not
 reproduce on a local MI350X node with the same tests, test order and CPU pinning.
 
-## Hypotheses
+## What the first CI run showed (run 49286965557)
+
+The probe reproduced the slowdown: ws8 was slow in 123 of 126 seconds, while ws2 and
+ws4 were healthy. During ws8 the monitor counted ~2,300 KFD queue evictions of
+~200 ms each across all eight GPUs, about 174 evicted ms per second per rank, against
+0.2–1.1 ms/s at ws2/ws4. No GPU ever had a second queue owner, and the `local` op
+stayed mostly fast. So H1 (queue eviction) holds, H2 is ruled out, and H3 is unlikely.
+The node had `numa_balancing=0`, THP `always`, `compaction_proactiveness=20`,
+1.6 TB of page cache, and page migration bursts of up to 1M pages per 10 s. The
+container's CPUs are all on NUMA node 0, while GPUs 4–7 sit on node 1.
+
+What is still unknown is **why** the queues are evicted at ws8 and not at ws4.
+
+## Hypotheses for the trigger
 
 | | Hypothesis | Predicts in this experiment |
 |---|---|---|
-| H1 | KFD evicts the ranks' user queues; the restore is scheduled ~100 ms later | `EVICT` lines during slow windows; `local` op slow on the evicted ranks; vm deltas show the trigger (page migration, compaction, THP collapse) |
-| H2 | Another process (another container) uses the same GPUs and gets time-sliced with ours | `QUEUES` shows more than one owner on a GPU during slow windows, without evictions |
-| H3 | The cross-GPU path itself is slow (link/fabric/firmware state) | `car`/`rccl` slow while `local` is fast on every rank, with no evictions and no extra owners |
+| T1 | World size itself: with more ranks there are more IPC-shared buffers, and each eviction fans out to every rank that maps them | `8` slow; `4@4-7` and `4@0,1,4,5` healthy |
+| T2 | Spanning NUMA nodes or using the far node's GPUs | `4@0,1,4,5` or `4@4-7` slow as well |
+| T3 | THP: khugepaged collapse or THP splits migrate pages under the ranks' mappings | `8+nothp` healthy; triggers `userptr`/`svm`, unmap `mmu_notify_migrate` |
+| T4 | Host pages on the far NUMA node get migrated (compaction/proactive reclaim) | `8+bind0` healthy |
+| T5 | VRAM/GTT pressure | trigger `ttm` |
 
 ## What runs
 
+- `probe.py` runs 3 rounds of fresh process groups, the way the tests spawn ranks.
+  The world specs (`<ws>[@<gpus>][+<variant>]`) are
+  `2 4 4@4-7 4@0,1,4,5 8 8+nothp 8+bind0`, and their order rotates each round.
+  Each rank runs three host-synchronized ops, and per second the probe records
+  p50/max latency: `local` (own GPU only), `car` (aiter custom all-reduce, 8 KB
+  lamport path) and `rccl` (RCCL all-reduce, 8 KB). Each rank also subscribes to
+  its own KFD SMI events on its GPU (no privileges needed). These report every
+  queue eviction with its trigger (svm/userptr/ttm/...), the restore time, and
+  unmap-from-GPU and migration events with their triggers. `+nothp` sets
+  `PR_SET_THP_DISABLE` and `+bind0` sets `set_mempolicy(MPOL_BIND, node 0)` in each
+  rank before torch loads. Both are per-process settings, with no node-wide change.
 - `monitor.py` runs in the background for the whole test step (started by
-  `aiter_test.sh` on this branch). It logs node state once (driver, amdgpu
-  parameters, NUMA/THP/compaction settings, GPU NUMA nodes). After that it logs every
-  KFD queue eviction, every change in queue owners per GPU, and a 10 s heartbeat:
-  GPU busy %/SCLK, node PSI, and deltas of the page-migration, compaction and
-  reclaim counters. It only reads `/sys` and `/proc`. KFD sysfs is node-global, so
-  other containers' processes show up too.
-- `probe.py` runs 4 rounds of fresh ws2, ws4 and ws8 process groups, the way
-  the tests spawn ranks. Each rank runs three host-synchronized ops, and per
-  second it records p50/max latency: `local` (own GPU only), `car` (aiter custom
-  all-reduce, 8 KB lamport path) and `rccl` (RCCL all-reduce, 8 KB).
-- The job runs `probe.py`, then the three tests that showed the slowdown in CI
-  (`test_ar_add_lamport.py`, `test_custom_allreduce_lamport.py`,
-  `test_custom_allreduce.py`), then `probe.py` again. That takes about 30 min on a healthy node (including container setup) and
-  under an hour on a slow one, well within the 120 min job limit.
-- `analyze.py` reads a job log and, for every slow probe window, lists the
-  monitor events inside it. It also compares the eviction rate in slow and
-  healthy time.
+  `aiter_test.sh` on this branch). It logs node state once, then every KFD queue
+  eviction node-wide, every change in queue owners per GPU, and a 10 s heartbeat
+  with GPU busy %/SCLK, PSI and the page-migration, compaction, THP and
+  reclaim counters. It only reads `/sys` and `/proc`.
+- `analyze.py` reads a job log and prints a per-world table and a per-spec
+  summary: slow seconds, evicted ms/s per rank as the monitor sees it and as the
+  ranks report it, and the eviction triggers. It then lists the slow windows with
+  their evictions by GPU (`-v` adds the heartbeats). It also reads logs from the
+  first version of the probe.
 
 The job uses `aiter-revert-fast.yml` (`workflow_dispatch`, any ref, chosen runner),
 so no PR is needed. That workflow builds aiter from source, so modules are JIT-built on
-first use. The probe builds its modules before it times anything.
+first use. The probe builds its modules before it times anything. A job takes
+about 15–20 min of probe time plus container setup.
 
 ## Run
 
 ```bash
-git push -u origin users/vpietila/ci-ws8-stall-probe
-.github/scripts/ws8_stall/dispatch.sh 3 ws8_stall_runs
+git push origin users/vpietila/ci-ws8-stall-probe
+.github/scripts/ws8_stall/dispatch.sh 2 ws8_stall_runs
+# re-download and analyze runs that already finished
+.github/scripts/ws8_stall/dispatch.sh fetch 49286965557 49290458522
 ```
 
-About half of the CI jobs are slow, so 3 runs give an ~88 % chance of catching at
-least one slow job. A run with no slow windows is still useful: it gives the eviction
-rate and queue owners on a healthy node, to compare against.
+The workflow passes only the test list through, so change the probe defaults
+(`DEFAULT_WORLDS`, rounds, seconds) on the branch to vary the experiment.

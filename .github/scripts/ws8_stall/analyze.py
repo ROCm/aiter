@@ -1,11 +1,12 @@
 """Analyze a ws8-stall experiment job log (monitor.py + probe.py output).
 
     gh api repos/ROCm/aiter/actions/jobs/<job_id>/logs > job.log
-    python3 analyze.py job.log [job2.log ...]
+    python3 analyze.py [-v] job.log [job2.log ...]
 
-For each log: node state, test times, the probe's slow windows, and for each
-window the monitor events inside it (evictions, extra queue owners, node
-pressure, page-migration counters), contrasted with the probe's healthy time.
+For each log: node state, test times, then per probe world spec (e.g. 8, 4@4-7,
+8+nothp) the slow fraction, the eviction load seen by the monitor and by the
+ranks themselves (with the KFD trigger), and the slow windows. -v adds the
+monitor heartbeats around each slow window.
 """
 
 import re
@@ -14,6 +15,8 @@ from collections import defaultdict
 
 LINE = re.compile(r"^(?:\S+Z )?\[(gpumon|probe)\] (\d\d):(\d\d):(\d\d)\.(\d+) (\S+) (.*)$")
 GH_TS = re.compile(r"^\S+Z ")
+# new format "round R w=<spec>", old format "round R ws<N>"
+WORLD = re.compile(r"round (\d+) (?:w=(\S+)|ws(\d+))")
 
 
 def secs(h, m, s, ms):
@@ -23,6 +26,14 @@ def secs(h, m, s, ms):
 def hms(t):
     t %= 86400
     return f"{int(t // 3600):02d}:{int(t % 3600 // 60):02d}:{t % 60:06.3f}"
+
+
+def world_of(rest):
+    m = WORLD.match(rest)
+    if not m:
+        return None
+    spec = m.group(2) or m.group(3)
+    return int(m.group(1)), spec, int(re.match(r"\d+", spec).group())
 
 
 def parse(path):
@@ -35,31 +46,14 @@ def parse(path):
             ev.append((secs(h, mi, s, ms), src, kind, rest))
         else:
             other.append(GH_TS.sub("", line))
+    # times are UTC time of day; unwrap a job that crosses midnight
+    day, last = 0, None
+    for i, e in enumerate(ev):
+        if last is not None and e[0] + day < last - 43200:
+            day += 86400
+        last = e[0] + day
+        ev[i] = (last,) + e[1:]
     return ev, other
-
-
-def windows(ev):
-    """Probe buckets grouped into (ws, round) worlds and runs of SLOW seconds."""
-    worlds = defaultdict(list)
-    for t, src, kind, rest in ev:
-        if src == "probe" and kind == "BUCKET":
-            m = re.match(r"round (\d+) ws(\d+) t\+(\d+)s (\S+) \| (.*)$", rest)
-            if m:
-                worlds[(int(m.group(2)), int(m.group(1)))].append(
-                    (t, m.group(4) == "SLOW", m.group(5)))
-    runs = []
-    for (ws, rnd), bs in sorted(worlds.items(), key=lambda kv: kv[1][0][0]):
-        cur = None
-        for t, slow, detail in bs:
-            if slow and cur and t - cur["end"] <= 1.5:
-                cur["end"] = t
-                cur["details"].append(detail)
-            elif slow:
-                cur = {"ws": ws, "round": rnd, "start": t, "end": t, "details": [detail]}
-                runs.append(cur)
-            else:
-                cur = None
-    return worlds, runs
 
 
 def events_in(ev, t0, t1, src="gpumon", kinds=None):
@@ -88,7 +82,57 @@ def extra_owners(evs):
     return out
 
 
-def report(path):
+def worlds(ev):
+    """One record per probe world: launch, results time, buckets, INIT and KFD lines."""
+    out, cur = [], {}
+    for t, src, kind, rest in ev:
+        if src != "probe":
+            continue
+        w = world_of(rest)
+        if not w:
+            continue
+        rnd, spec, ws = w
+        if kind == "WORLD":
+            # a second probe run in the job restarts at round 1: a new record
+            cur[(rnd, spec)] = {"round": rnd, "spec": spec, "ws": ws, "launch": t,
+                                "done": None, "init": "", "kfd": [], "buckets": []}
+            out.append(cur[(rnd, spec)])
+            continue
+        r = cur.get((rnd, spec))
+        if r is None:
+            continue
+        if kind == "INIT":
+            r["done"], r["init"] = t, rest
+        elif kind == "KFD":
+            r["kfd"].append(WORLD.sub("", rest, count=1).strip())
+        elif kind == "BUCKET":
+            m = re.search(r"t\+(\d+)s (\S+) \| (.*)$", rest)
+            if m:
+                r["buckets"].append((t, m.group(2) == "SLOW", m.group(3)))
+    return [r for r in out if r["done"] is not None]
+
+
+def slow_runs(w):
+    runs, cur = [], None
+    for t, slow, detail in w["buckets"]:
+        if slow and cur and t - cur["end"] <= 1.5:
+            cur["end"] = t
+            cur["details"].append(detail)
+        elif slow:
+            cur = {"w": w, "start": t, "end": t, "details": [detail]}
+            runs.append(cur)
+        else:
+            cur = None
+    return runs
+
+
+def p50(kind, details):
+    vals = [float(m.group(1)) for d in details
+            for m in [re.search(rf"{kind} p50 (\d+)", d)] if m]
+    return max(vals) if vals else float("nan")
+
+
+def report(path, verbose):
     ev, other = parse(path)
     print(f"===== {path}")
     for t, src, kind, rest in ev:
@@ -100,83 +144,103 @@ def report(path):
         for l in tests:
             print("    " + l.split("Time elapsed of ", 1)[1])
     for t, src, kind, rest in ev:
-        if src == "probe" and kind in ("SUMMARY", "INIT"):
+        if src == "probe" and kind in ("SUMMARY", "SKIP"):
             print(f"  {hms(t)} {kind} {rest}")
 
-    # eviction load per probe world: evicted ms per second per rank
-    starts = [(t, rest) for t, src, kind, rest in ev if src == "probe" and kind == "WORLD"]
-    inits = [(t, rest) for t, src, kind, rest in ev if src == "probe" and kind == "INIT"]
-    if starts:
-        print("\n  evictions per probe world (WORLD launch -> results):")
-        per_ws = defaultdict(lambda: [0.0, 0, 0])
-        for t0, rest in starts:
-            m = re.match(r"round (\d+) ws(\d+)", rest)
-            t1 = next((t for t, r in inits if t > t0), None)
-            if not m or t1 is None:
-                continue
-            ws = int(m.group(2))
-            n, ms, _ = evict_summary(events_in(ev, t0, t1, kinds=("EVICT",)))
-            print(f"    {hms(t0)} round {m.group(1)} ws{ws}: {t1 - t0:4.0f} s, "
-                  f"{n:4d} evictions, {ms / (t1 - t0) / ws:6.1f} evicted ms/s per rank")
-            a = per_ws[ws]
-            a[0], a[1], a[2] = a[0] + (t1 - t0) * ws, a[1] + n, a[2] + ms
-        print("    overall: " + ", ".join(f"ws{ws} {ms / max(rs, 1):.1f} ms/s per rank "
-                                         f"({n} evictions)"
-                                         for ws, (rs, n, ms) in sorted(per_ws.items())))
-
-    worlds, runs = windows(ev)
-    if not worlds:
+    ws_list = worlds(ev)
+    if not ws_list:
         print("  no probe output found")
         return
+
+    print("\n  worlds in run order (mon = evicted ms/s per rank seen by the monitor from"
+          " launch to results; self = the ranks' own KFD events):")
+    per_spec = defaultdict(lambda: {"slow": 0, "n": 0, "rank_s": 0.0, "mon_ms": 0,
+                                    "self": [], "trig": defaultdict(int)})
+    for w in ws_list:
+        dur = w["done"] - w["launch"]
+        _, ms, _ = evict_summary(events_in(ev, w["launch"], w["done"], kinds=("EVICT",)))
+        slow = sum(s for _, s, _ in w["buckets"])
+        self_rate = next((float(m.group(1)) for k in w["kfd"]
+                          for m in [re.match(r"evicted ([\d.]+) ms/s", k)] if m), None)
+        trig = next((m.group(1) for k in w["kfd"]
+                     for m in [re.search(r"\| evict ([^|]*)\|", k)] if m), "").strip()
+        init = re.search(r"init ([\d.]+)s first-op ([\d.]+)s", w["init"])
+        a = per_spec[w["spec"]]
+        a["slow"] += slow
+        a["n"] += len(w["buckets"])
+        a["rank_s"] += dur * w["ws"]
+        a["mon_ms"] += ms
+        if self_rate is not None:
+            a["self"].append(self_rate)
+        for kv in trig.split():
+            k, _, v = kv.partition("=")
+            if v.isdigit():
+                a["trig"][k] += int(v)
+        print(f"    {hms(w['launch'])} r{w['round']} {w['spec']:<10} {dur:4.0f} s"
+              f"  init {init.group(1) if init else '?':>5}+{init.group(2) if init else '?':<5}"
+              f" slow {slow:2d}/{len(w['buckets']):<3d} mon {ms / dur / w['ws']:6.1f}"
+              f"  self {'-' if self_rate is None else f'{self_rate:6.1f}'}"
+              f"  car p50 {p50('car', [d for _, _, d in w['buckets']]):>7.0f} us"
+              f"  evict [{trig or '-'}]")
+
+    print("\n  per spec:")
+    print(f"    {'spec':<10} {'slow s':>9} {'mon ms/s/rank':>14} {'self ms/s/rank':>15}"
+          "  eviction triggers")
+    for spec, a in per_spec.items():
+        selfr = f"{sum(a['self']) / len(a['self']):.1f}" if a["self"] else "-"
+        trig = " ".join(f"{k}={v}" for k, v in sorted(a["trig"].items())) or "-"
+        print(f"    {spec:<10} {a['slow']:>4}/{a['n']:<4} "
+              f"{a['mon_ms'] / max(a['rank_s'], 1):>14.1f} {selfr:>15}  {trig}")
+
+    kfd = [(w, k) for w in ws_list for k in w["kfd"]]
+    if kfd:
+        print("\n  KFD lines (first per spec; -v for all):")
+        seen = set()
+        for w, k in kfd:
+            key = (w["spec"], "unavailable" in k)
+            if key in seen and not verbose:
+                continue
+            seen.add(key)
+            print(f"    r{w['round']} {w['spec']}: {k}")
+
+    runs = [r for w in ws_list for r in slow_runs(w)]
     slow_t = sum(r["end"] - r["start"] + 1 for r in runs)
     print(f"\n  slow windows: {len(runs)} ({slow_t:.0f} s of probe time)")
     for r in runs:
         t0, t1 = r["start"], r["end"] + 1
         n, ms, gpus = evict_summary(events_in(ev, t0 - 2, t1 + 2, kinds=("EVICT",)))
         owners = extra_owners(events_in(ev, t0 - 60, t1, kinds=("QUEUES",)))
-        hbs = events_in(ev, t0 - 10, t1 + 10, kinds=("HB",))
         local_slow = sorted({x for d in r["details"]
                              for x in re.findall(r"local-slow ranks \[([^\]]*)\]", d)})
-        car = max(float(re.search(r"car p50 (\d+)", d).group(1)) for d in r["details"])
-        rccl = max(float(re.search(r"rccl p50 (\d+)", d).group(1)) for d in r["details"])
-        print(f"  - {hms(t0)}..{hms(t1)} ws{r['ws']} round {r['round']} "
-              f"({t1 - t0:.0f} s): worst p50 car {car:.0f} us, rccl {rccl:.0f} us; "
-              f"local-op slow ranks: {local_slow or 'none'}")
-        print(f"      evictions in window: {n} events, {ms} ms total, by GPU {gpus or '-'}")
-        print(f"      >1 queue owner on a GPU (last 60 s): {owners[-3:] or 'none'}")
-        for t, _, _, rest in hbs:
-            print(f"      HB {hms(t)} {rest.split('|', 1)[1].strip()}")
+        g = " ".join(f"{k}:{v}" for k, v in sorted(gpus.items())) or "-"
+        print(f"  - {hms(t0)} {r['w']['spec']:<10} r{r['w']['round']} {t1 - t0:3.0f} s"
+              f"  car {p50('car', r['details']):>7.0f} rccl {p50('rccl', r['details']):>7.0f} us"
+              f"  evict {n} ({ms} ms) by GPU {g}"
+              + (f"  local-slow {local_slow}" if local_slow else "")
+              + (f"  >1 owner {owners[-2:]}" if owners else ""))
+        if verbose:
+            for t, _, _, rest in events_in(ev, t0 - 10, t1 + 10, kinds=("HB",)):
+                print(f"      HB {hms(t)} {rest.split('|', 1)[1].strip()}")
 
-    # contrast: eviction rate while the probe's ws8 worlds were healthy vs slow
-    ok_t, ok_n, ok_ms = 0.0, 0, 0
-    for (ws, rnd), bs in worlds.items():
-        for t, slow, _ in bs:
-            if not slow:
-                n, ms, _ = evict_summary(events_in(ev, t, t + 1, kinds=("EVICT",)))
-                ok_t, ok_n, ok_ms = ok_t + 1, ok_n + n, ok_ms + ms
-    sl_n = sl_ms = 0
-    for r in runs:
-        n, ms, _ = evict_summary(events_in(ev, r["start"], r["end"] + 1, kinds=("EVICT",)))
-        sl_n, sl_ms = sl_n + n, sl_ms + ms
-    print(f"\n  evictions per probe-second: healthy {ok_n / max(ok_t, 1):.2f} "
-          f"({ok_ms / max(ok_t, 1):.1f} ms/s), slow {sl_n / max(slow_t, 1):.2f} "
-          f"({sl_ms / max(slow_t, 1):.1f} ms/s)")
     all_owners = extra_owners(events_in(ev, 0, 1e9, kinds=("QUEUES",)))
-    print(f"  any GPU with >1 queue owner during the job: {len(all_owners)} snapshots"
+    print(f"\n  any GPU with >1 queue owner during the job: {len(all_owners)} snapshots"
           + (f", e.g. {all_owners[:3]}" if all_owners else ""))
     print("\n  reading:")
-    print("   * slow windows with evictions at ~their rate -> KFD eviction (look at vm deltas")
-    print("     for the trigger: pgmigrate/compact/thp_collapse/numa)")
-    print("   * slow windows with >1 queue owner and no evictions -> GPU shared with another")
-    print("     process (time slicing)")
-    print("   * local-op slow on some ranks -> those GPUs' queues stalled; car/rccl slow but")
-    print("     local fast everywhere -> the cross-GPU path (link/fabric) is slow")
-    print("   * no slow windows -> this job landed on a healthy node; rerun")
+    print("   * 8 slow, 4@4-7 and 4@0,1,4,5 healthy -> world size itself (eviction fan-out")
+    print("     over IPC-shared buffers); 4@0,1,4,5 slow too -> spanning both NUMA nodes;")
+    print("     4@4-7 slow -> the GPUs on the container's far NUMA node")
+    print("   * 8+nothp or 8+bind0 healthy while 8 is slow -> that is the trigger and the")
+    print("     mitigation (THP collapse/split, or host pages on the far NUMA node)")
+    print("   * eviction trigger: userptr/svm = MMU notifier on host memory (migration,")
+    print("     compaction, THP); ttm = VRAM/GTT pressure; unmap mmu_notify_migrate = migration")
+    print("   * >1 queue owner and no evictions -> GPU shared with another process")
 
 
 def main():
-    for p in sys.argv[1:]:
-        report(p)
+    args = sys.argv[1:]
+    verbose = "-v" in args
+    for p in [a for a in args if a != "-v"]:
+        report(p, verbose)
 
 
 if __name__ == "__main__":

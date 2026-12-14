@@ -24,8 +24,10 @@ import time
 
 VMSTAT_KEYS = (
     "pgmigrate_success", "pgmigrate_fail", "numa_pages_migrated", "numa_hint_faults",
-    "compact_stall", "compact_success", "compact_daemon_wake", "thp_collapse_alloc",
-    "thp_split_page", "pgscan_kswapd", "pgscan_direct", "allocstall_normal",
+    "compact_stall", "compact_success", "compact_daemon_wake",
+    "compact_daemon_migrate_scanned", "compact_migrate_scanned", "compact_isolated",
+    "thp_collapse_alloc", "thp_fault_alloc", "thp_fault_fallback", "thp_split_page",
+    "thp_migration_success", "thp_migration_split", "pgscan_kswapd", "pgscan_direct", "allocstall_normal",
     "allocstall_movable", "pswpout", "workingset_refault_anon",
 )
 
