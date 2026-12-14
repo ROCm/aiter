@@ -221,6 +221,7 @@ class TestDispatchRecordsWhatTheRowSays(unittest.TestCase):
             "aiter.ops.flydsl.mxscale_preshuffle_kernels",
             "aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave",
             "aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave",
+            "aiter.ops.flydsl.gemm_a8w8_mxfp8_kwave",
             "aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250",
             "aiter.ops.opus",
         ):
@@ -238,6 +239,7 @@ class TestDispatchRecordsWhatTheRowSays(unittest.TestCase):
             ),
             ("aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave", "run_gemm_a8w8_mxfp8_4wave"),
             ("aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave", "run_gemm_a8w8_mxfp8_8wave"),
+            ("aiter.ops.flydsl.gemm_a8w8_mxfp8_kwave", "run_gemm_a8w8_mxfp8_kwave"),
             (
                 "aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250",
                 "run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250",
@@ -554,6 +556,7 @@ class TestProbeRecordsTheKernelTheRunnerLaunches(unittest.TestCase):
             "aiter.ops.flydsl.mxscale_preshuffle_kernels",
             "aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave",
             "aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave",
+            "aiter.ops.flydsl.gemm_a8w8_mxfp8_kwave",
             "aiter.ops.flydsl.batched_gemm_a8w8",
             "aiter.ops.opus",
         ):
@@ -561,10 +564,15 @@ class TestProbeRecordsTheKernelTheRunnerLaunches(unittest.TestCase):
                 importlib.import_module(module)
             except ImportError as error:
                 self.skipTest(f"{module} is not importable: {error}")
-        from aiter.ops.flydsl import gemm_a8w8_mxfp8_4wave, mxscale_preshuffle_kernels
+        from aiter.ops.flydsl import (
+            gemm_a8w8_mxfp8_4wave,
+            gemm_a8w8_mxfp8_kwave,
+            mxscale_preshuffle_kernels,
+        )
 
         self.kernels = mxscale_preshuffle_kernels
         self.four_wave = gemm_a8w8_mxfp8_4wave.make_mxfp8_4wave_kernel_name(True)
+        self.k_wave = gemm_a8w8_mxfp8_kwave.make_mxfp8_kwave_kernel_name(16, 16, 4, 3)
         self.launched = []
         self.recorded = []
         self.addCleanup(mock.patch.stopall)
@@ -578,15 +586,21 @@ class TestProbeRecordsTheKernelTheRunnerLaunches(unittest.TestCase):
             "run_gemm_a8w8_mxfp8_4wave",
             lambda *a, **k: self.launched.append("4wave"),
         ).start()
+        mock.patch.object(
+            gemm_a8w8_mxfp8_kwave,
+            "run_gemm_a8w8_mxfp8_kwave",
+            lambda *a, **k: self.launched.append("kwave"),
+        ).start()
         mock.patch.object(op, "get_gfx", lambda: "gfx950").start()
+        mock.patch("aiter.jit.utils.chip_info.get_cu_num", lambda: 256).start()
         mock.patch.object(
             dispatch_verification,
             "record_selection",
             lambda family, **s: self.recorded.append((family, s)),
         ).start()
 
-    def run_runner(self, family, n, kernel_name):
-        m, k = 16, 512
+    def run_runner(self, family, n, kernel_name, k=512):
+        m = 16
         xq, wq, x_scale, w_scale, out = operands(m, n, k, "1x32")
         with tune._recording_backends(family):
             self.kernels.run_gemm_a8w8_mxfp8_gfx950(
@@ -627,6 +641,26 @@ class TestProbeRecordsTheKernelTheRunnerLaunches(unittest.TestCase):
             ],
         )
         self.assertEqual(self.launched, ["4wave"])
+
+    def test_a_kwave_name_that_fits_records_the_kwave_kernel(self):
+        for family, selection in (
+            (
+                tune.MXSCALE_FAMILY,
+                {"libtype": "flydsl", "kernelName": self.k_wave, "kernelId": "mxfp8"},
+            ),
+            (tune.MXFP8_FAMILY, {"libtype": "flydsl", "kernelName": self.k_wave}),
+        ):
+            with self.subTest(family=family):
+                self.launched.clear()
+                self.recorded.clear()
+                recorded = self.run_runner(family, 512, self.k_wave, k=5120)
+                self.assertEqual(recorded, [(family, selection)])
+                self.assertEqual(self.launched, ["kwave"])
+
+    def test_a_kwave_name_that_does_not_fit_records_the_mxpsh_tile(self):
+        recorded = self.run_runner(tune.MXFP8_FAMILY, 512, self.k_wave, k=512)
+        self.assertEqual(self.launched, ["mxpsh"])
+        self.assertTrue(recorded[0][1]["kernelName"].startswith("flydsl_mxpsh_"))
 
     def test_the_row_that_the_runner_replaces_is_a_wrong_selection(self):
         row = {
