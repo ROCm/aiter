@@ -4,7 +4,7 @@
 """Latency benchmark for the two-stage HC Gated-Residual operator.
 
 Times fused two-stage ``combine_and_mix`` with a pre-folded weight across a token
-sweep and validates each shape against the float32 oracle. On gfx1200/gfx1201
+sweep and validates each shape against the float32 oracle. On gfx1201
 (RDNA4), also compares the single-launch persistent kernel against the
 two-kernel chain on the Qwen4-35B-A3B shape, toggling the same
 ``AITER_GR_SKINNY_FUSED`` routing switch (via ``k1._SKINNY_FUSED`` directly).
@@ -27,7 +27,7 @@ from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import (
     merge_gr_two_stage_weight,
 )
 
-RDNA_ARCHES = ("gfx1200", "gfx1201")
+RDNA_ARCHES = ("gfx1201",)
 HC, HS, LOWRANK = 4, 2560, 320
 HIDDEN = HC * HS
 EPS = 1e-6

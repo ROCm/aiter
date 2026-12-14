@@ -50,7 +50,8 @@ _MFMA_BF16 = {
 }
 
 # RDNA4: wave32 and no MFMA, so only the skinny (GEMV) decode path runs.
-_SKINNY_ONLY_ARCHES = ("gfx1200", "gfx1201")
+# Restricted to gfx1201 until gfx1200 hardware validation is available.
+_SKINNY_ONLY_ARCHES = ("gfx1201",)
 
 
 def arch_name(device=None) -> str:

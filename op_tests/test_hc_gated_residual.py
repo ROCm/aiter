@@ -41,7 +41,7 @@ from aiter.test_common import checkAllclose
 HC, HS, LOWRANK = 4, 2560, 320
 EPS = 1e-6
 # RDNA4 runs only the skinny decode path; the MFMA-tiled cases are skipped there.
-RDNA_ARCHES = ("gfx1200", "gfx1201")
+RDNA_ARCHES = ("gfx1201",)
 
 _FAILURES = []
 
@@ -1756,7 +1756,7 @@ def _run_fused_gating():
 
 
 def _main_rdna(args):
-    """The skinny-decode subset of main() for gfx1200/gfx1201."""
+    """The skinny-decode subset of main() for gfx1201."""
     from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.k1 import (
         DECODE_MAX_M,
     )
@@ -1816,12 +1816,12 @@ def main():
     )
     args = parser.parse_args()
 
-    arch = get_gfx()
+    arch = get_gfx_runtime()
     rdna = arch in RDNA_ARCHES
     if arch not in ("gfx950", "gfx942") and not rdna:
         print(
             f"[skip] two-stage HC gated-residual requires gfx950/gfx942 FlyDSL "
-            f"(skinny decode only on gfx1200/gfx1201), got {arch}"
+            f"(skinny decode only on {RDNA_ARCHES}), got {arch}"
         )
         return 0
     if rdna:
