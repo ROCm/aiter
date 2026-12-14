@@ -1236,15 +1236,18 @@ def _csv_case_kernels(kwargs, extras):
     """The kernel launches a tuned-CSV case validates.
 
     Keyed by stage and kernel name, plus what changes how the kernel is launched
-    for the same name: the padded variant, the activation and the bias flags
-    (per-expert bias is only enabled on Swiglu rows).
+    for the same name: the dtype and quant triple, the pad geometry (the
+    stored-width retry and the grid-rounding pad are different launches), the
+    activation and the bias flags (per-expert bias is only enabled on Swiglu
+    rows).
     """
     launch = (
-        (
-            "padded"
-            if kwargs.get("intermediate_pad") or kwargs.get("hidden_pad")
-            else "plain"
-        ),
+        str(kwargs.get("dtype")),
+        str(kwargs.get("qType")),
+        str(kwargs.get("AQDType")),
+        str(kwargs.get("WQDType")),
+        int(kwargs.get("hidden_pad") or 0),
+        int(kwargs.get("intermediate_pad") or 0),
         str(kwargs.get("actType")),
         bool(kwargs.get("disable_stage1_bias")),
         bool(kwargs.get("disable_stage2_bias")),
@@ -1273,20 +1276,27 @@ def _iter_kernel_cover_cases(cases):
     token/shape row that selects it. The case loop pulls one case at a time and
     records the kernels of each case that ran before pulling the next. The full
     per-row validation runs with AITER_MOE_2STAGE_CI_PROFILE=full (the nightly /
-    workflow_dispatch MI35X job).
+    workflow_dispatch MI35X job), so the filter is only used on gfx950.
     """
-    kept = dropped = 0
+    validated = unvalidated = dropped = 0
     for kwargs, extras in cases:
         kernels = _csv_case_kernels(kwargs, extras)
         if kernels and kernels <= _csv_validated_kernels:
             dropped += 1
             continue
-        kept += 1
         yield kwargs, extras
+        # The case loop has run this case; it recorded its kernels on success.
+        if kernels and kernels <= _csv_validated_kernels:
+            validated += 1
+        else:
+            unvalidated += 1
     aiter.logger.info(
-        "moe_2stage standard CI profile: ran %d tuned-CSV cases, left %d rows "
-        "whose kernels were already validated to the full profile",
-        kept,
+        "moe_2stage standard CI profile: %d tuned-CSV cases validated %d kernel "
+        "launches, %d kept cases recorded no result, %d rows whose kernel "
+        "launches were already validated are left to the full profile",
+        validated,
+        len(_csv_validated_kernels),
+        unvalidated,
         dropped,
     )
 
@@ -3622,7 +3632,8 @@ else:
     # Skip unrelated tuned-CSV validation for an explicit CLI quant sweep.
     if not args.no_flydsl_csv and args.quant is None:
         _csv_cases = _iter_csv_cases()
-        if ci_profile == "standard" and not args.csv_filter:
+        # Only where the nightly full profile re-runs every row (MI35X).
+        if ci_profile == "standard" and not args.csv_filter and get_gfx() == "gfx950":
             _csv_cases = _iter_kernel_cover_cases(_csv_cases)
         _case_iters.append(
             _iter_with_env(
