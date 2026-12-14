@@ -53,6 +53,9 @@ PACKED_V = ("mxfp4_fp6_p", "mxfp6_fp6_p")
 requires_gfx950 = pytest.mark.skipif(
     get_gfx() != "gfx950", reason="the MXFP4 and MXFP6 packers are gfx950 kernels"
 )
+requires_gfx950_lds = pytest.mark.skipif(
+    get_gfx() != "gfx950", reason="the hd256 tilt factor kernel needs 128 KiB of LDS"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -326,7 +329,9 @@ def _assert_operator(got, want, k_format, v_format):
     assert abs(scale - 1) < 0.012, f"tilt operator scale {scale}"
 
 
-@pytest.mark.parametrize("head_dim", [HEAD_DIM, 256])
+@pytest.mark.parametrize(
+    "head_dim", [HEAD_DIM, pytest.param(256, marks=requires_gfx950_lds)]
+)
 @pytest.mark.parametrize("v_format", ["e4m3", "bf16"])
 @pytest.mark.parametrize("k_format", ["e4m3", "int8", "bf16", "mxfp8"])
 def test_tilt_planes_decode_to_the_truncated_block_covariance(
@@ -944,7 +949,7 @@ def _compiled(fn):
         pytest.param("mxfp6", "mxfp6_fp6_p", HEAD_DIM, marks=requires_gfx950),
         pytest.param("mxfp4", "mxfp4_fp6_p", HEAD_DIM, marks=requires_gfx950),
         pytest.param("e4m3", "mxfp6_fp6_p", HEAD_DIM, marks=requires_gfx950),
-        ("bf16", "bf16", 256),
+        pytest.param("bf16", "bf16", 256, marks=requires_gfx950_lds),
         pytest.param("mxfp8", "e4m3", 256, marks=requires_gfx950),
         pytest.param("mxfp6", "mxfp6_fp6_p", 256, marks=requires_gfx950),
         pytest.param("mxfp4", "mxfp4_fp6_p", 256, marks=requires_gfx950),
