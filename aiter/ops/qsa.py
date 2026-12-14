@@ -28,10 +28,10 @@ from aiter.ops.triton.attention.qsa import (
 
 try:
     from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
-        PAGE_SIZE as _FLYDSL_PAGE_SIZE,
+        qsa_paged_mqa_logits_flydsl,
     )
     from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
-        qsa_paged_mqa_logits_flydsl,
+        supports as _flydsl_scores,
     )
 
     _HAS_FLYDSL = True
@@ -82,11 +82,7 @@ def qsa_paged_mqa_logits(
         and _HAS_FLYDSL
         and compressed_k_scale is None
         and q.shape[0] > 256
-        and q.stride(2) == 1
-        and compressed_k_cache.stride(3) == 1
-        and page_table.stride(1) == 1
-        and q.shape[2] >= 16
-        and compressed_k_cache.shape[1] == _FLYDSL_PAGE_SIZE
+        and _flydsl_scores(q, compressed_k_cache, page_table, compress_ratio)
     ):
         divisor = q.shape[2] ** 0.5 if score_divisor is None else score_divisor
         columns = page_table.shape[1] * compressed_k_cache.shape[1]
