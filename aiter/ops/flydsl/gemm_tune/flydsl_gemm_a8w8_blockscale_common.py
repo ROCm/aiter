@@ -3,23 +3,21 @@
 
 """Tune space for the FlyDSL FP8 blockscale GEMMs: gfx950 and gfx942 8-wave.
 
-Kernel names carry the arch: flydsl_blockscale_8w_gfx950_* (IDs 0/1) and
-flydsl_blockscale_8w_gfx942_* (IDs 2/3), then the tile and the B layout.
-
-IDs 0 and 1 are the gfx950 8-wave kernel. Its tile, half-M pipeline, raw DMA,
-PID swizzle and permlane epilogue are fixed. The preshuffle bit distinguishes
-the two weight layouts: ID 0 is plain B and ID 1 is preshuffled B. Kernel
-names omit the fixed pipeline and DMA flags. The historical B16 names also
-serve FP16 calls; the output tensor specializes the epilogue, with separate
-runtime/AOT cache entries for the two dtypes.
+IDs 0 and 1 are the gfx950 8-wave kernel, flydsl_blockscale_8w_*. Its tile,
+half-M pipeline, raw DMA, PID swizzle and permlane epilogue are fixed. The
+preshuffle bit distinguishes the two weight layouts: ID 0 is plain B and ID 1
+is preshuffled B. Kernel names omit the fixed pipeline and DMA flags. The
+historical B16 names also serve FP16 calls; the output tensor specializes the
+epilogue, with separate runtime/AOT cache entries for the two dtypes.
 
 IDs 2 and 3 are the gfx942 8-wave 2x4-LDS pf1 kernel
-(kernels/gemm_a8w8_blockscale_8wave_gfx942.py): a 256x256 tile, eight waves
-on a 2x4 (M x N) grid, A and B staged through 64 KiB of LDS with a one-stage
-load lead. ID 2 is plain B and ID 3 preshuffled B. It reads FP8 E4M3FNUZ and
-writes BF16 or FP16, rounded to nearest even as IDs 0/1 do; like theirs, its
-B16 names serve both. It needs N % 16 == 0, K % 128 == 0 and K >= 128, and
-takes any M >= 1: partial M/N tiles are range checked.
+(kernels/gemm_a8w8_blockscale_8wave_gfx942.py), flydsl_blockscale_8w_2x4lds_pf1_*:
+a 256x256 tile, eight waves on a 2x4 (M x N) grid, A and B staged through
+64 KiB of LDS with a one-stage load lead. ID 2 is plain B and ID 3 preshuffled
+B. It reads FP8 E4M3FNUZ and writes BF16 or FP16, rounded to nearest even as
+IDs 0/1 do; like theirs, its B16 names serve both. It needs N % 16 == 0,
+K % 128 == 0 and K >= 128, and takes any M >= 1: partial M/N tiles are range
+checked.
 
 kernelInstance(preshuffle_b, gfx) names the arch explicitly. No FlyDSL
 compiler imports are needed to read this table.
@@ -30,8 +28,8 @@ from dataclasses import dataclass
 TILE_M = 256
 TILE_N = 256
 TILE_K = 128
-KERNEL_PREFIX = "flydsl_blockscale_8w_gfx950_"
-GFX942_KERNEL_PREFIX = "flydsl_blockscale_8w_gfx942_"
+KERNEL_PREFIX = "flydsl_blockscale_8w_"
+GFX942_KERNEL_PREFIX = "flydsl_blockscale_8w_2x4lds_pf1_"
 
 
 @dataclass(frozen=True)

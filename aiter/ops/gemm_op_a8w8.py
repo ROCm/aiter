@@ -257,15 +257,6 @@ def gemm_a8w8_bpreshuffle_flydsl(
     return Out
 
 
-# Name prefixes of the FP32-scale FlyDSL blockscale kernels
-# (flydsl/gemm_tune/flydsl_gemm_a8w8_blockscale_common.py): the gfx950 8-wave
-# kernel (IDs 0/1) and the gfx942 8-wave kernel (IDs 2/3).
-_FLYDSL_BLOCKSCALE_PREFIXES = (
-    "flydsl_blockscale_8w_gfx950_",
-    "flydsl_blockscale_8w_gfx942_",
-)
-
-
 def gemm_a8w8_blockscale_flydsl(
     XQ: Tensor,
     WQ: Tensor,
@@ -2268,7 +2259,7 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
                 w_scale=w_scale,
                 family="a8w8_blockscale_bpreshuffle",
             )
-        elif libtype == "flydsl" and kernelName.startswith(_FLYDSL_BLOCKSCALE_PREFIXES):
+        elif libtype == "flydsl" and kernelName.startswith("flydsl_blockscale_8w_"):
             return gemm_a8w8_blockscale_flydsl(
                 XQ, WQ, x_scale, w_scale, Y, config, isBpreshuffled=True
             )
