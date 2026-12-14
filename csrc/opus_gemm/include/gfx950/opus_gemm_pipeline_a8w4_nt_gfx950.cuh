@@ -11,9 +11,10 @@
 // MFMA outputs, split into four quadrants. The quadrants of tile k run as
 // C00(k) C10(k) C01(k) C11(k), and the LDS reads of tile k+1 fill the gaps
 // that the quadrants leave in the register file: B0 after C10, A0 after C01,
-// A1/B1 under C00(k+1). The LDS ring has three stages. Tile k+2 is copied in
-// two halves under C10(k) and C01(k), so a single barrier per step both
-// publishes tile k+1 and retires the stage of tile k-1.
+// A1/B1 under C00(k+1). The LDS ring has Stages stages, three by default.
+// Tile k+Stages-1 is copied in two halves under C10(k) and C01(k), so a
+// single barrier per step both publishes tile k+1 and retires the stage of
+// tile k-1. A deeper ring keeps more tiles in flight per workgroup.
 //
 // WaveK > 1 splits K inside the workgroup. Each stage then holds WaveK
 // consecutive K tiles, wave group g consumes tile g and the partial sums are
@@ -98,7 +99,8 @@ static_assert(nn_rows_spread<1>() && nn_rows_spread<2>() && nn_rows_spread<4>() 
               nn_rows_spread<8>() && nn_rows_spread<16>());
 
 template<int BM, int BN, int WM, int WN, int WK = 1, unsigned GM = 16, bool Xcd_ = false,
-         class Pin_ = NoPin, bool LateBarrier_ = false, bool BNN_ = false, bool SplitK_ = false>
+         class Pin_ = NoPin, bool LateBarrier_ = false, bool BNN_ = false, bool SplitK_ = false,
+         int Stages_ = 3>
 struct Traits {
     using Pin = Pin_;
     // Publish the next stage after C01 instead of C10, see late_step.
@@ -107,6 +109,9 @@ struct Traits {
     static constexpr bool BNN = BNN_;
     // gridDim.z splits K across workgroups, see SplitArgs.
     static constexpr bool SplitK = SplitK_;
+    // LDS ring depth. Step k prefetches tile k + Stages - 1.
+    static constexpr int Stages = Stages_;
+    static constexpr int Ahead = Stages - 1;
     static constexpr int BlockM = BM;
     static constexpr int BlockN = BN;
     static constexpr int BlockK = 128;
@@ -128,7 +133,7 @@ struct Traits {
     static constexpr int BBytes = BN * 64;
     static constexpr int TileBytes = ABytes + BBytes + (PanelsA + PanelsB) * PanelBytes;
     static constexpr int StageBytes = WK * TileBytes;
-    static constexpr int LdsBytes = 3 * StageBytes;
+    static constexpr int LdsBytes = Stages * StageBytes;
     // One DMA issue moves 1 KiB: 8 rows of A or 16 rows of B.
     static constexpr int IssuesA = BM / 8;
     static constexpr int IssuesB = BN / 16;
@@ -141,6 +146,9 @@ struct Traits {
     static constexpr int Slots = SlotsA + SlotsB;
     static constexpr int Half0 = Slots / 2;
     static constexpr int ScaleIssues = WK * (PanelsA + PanelsB);
+    // DMA issues of one whole tile that every wave has made, a lower bound
+    // for the vmcnt of each tile still in flight.
+    static constexpr int TileIssues = Slots + ScaleIssues / Waves;
     static constexpr int ScaleWordsA = (FragsM + 3) / 4;
     static constexpr int ScaleWordsB = (FragsN + 3) / 4;
     static constexpr int PartialBytes = WK == 1 ? 0 : WK * GroupWaves * FragsM * FragsN * 64 * 16;
@@ -168,6 +176,7 @@ struct Traits {
     static_assert(!BNN || (BN >= 32 && BN <= 512));
     // The XCD order assumes a two-dimensional grid.
     static_assert(!SplitK || (!Xcd_ && !Pin::Enabled));
+    static_assert(Stages >= 3 && (!LateBarrier || Stages == 3));
     static_assert(LdsBytes <= 160 * 1024 && PartialBytes <= LdsBytes);
     static_assert(GM > 0);
     // A stock compiler drops the attributes. Refuse to build an unpinned
@@ -504,12 +513,24 @@ OPUS_D void gemm(Args args, float* partials = nullptr) {
         __builtin_amdgcn_sched_barrier(0);
     };
 
+    // Fill Ahead stages, then wait for tile 0 only.
     init_stage(0, stages);
-    if(steps > 1) {
-        init_stage(1, stages + T::StageBytes);
-        opus::s_waitcnt_vmcnt(opus::number<T::Slots + T::ScaleIssues / T::Waves>{});
+    if constexpr(T::Stages == 3) {
+        if(steps > 1) {
+            init_stage(1, stages + T::StageBytes);
+            opus::s_waitcnt_vmcnt(opus::number<T::TileIssues>{});
+        } else {
+            opus::s_waitcnt_vmcnt(opus::number<0>{});
+        }
     } else {
-        opus::s_waitcnt_vmcnt(opus::number<0>{});
+        opus::static_for<T::Ahead - 1>([&](auto i) {
+            constexpr int Tile = decltype(i)::value + 1;
+            if(steps > Tile) init_stage(Tile, stages + Tile * T::StageBytes);
+        });
+        opus::static_for<T::Ahead>([&](auto i) {
+            constexpr int Later = T::Ahead - 1 - decltype(i)::value;
+            if(min(steps, T::Ahead) - 1 == Later) opus::s_waitcnt_vmcnt(opus::number<Later * T::TileIssues>{});
+        });
     }
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_sched_barrier(0);
@@ -530,11 +551,19 @@ OPUS_D void gemm(Args args, float* partials = nullptr) {
     }
 
     int next_slot = 1;
+    // by < Stages, so one wrap suffices.
+    auto advance = [](int slot, int by) {
+        if constexpr(T::Stages == 3) {
+            if(by == 1) return slot == 2 ? 0 : slot + 1;
+        }
+        slot += by;
+        return slot >= T::Stages ? slot - T::Stages : slot;
+    };
     // C10 and C01 run from registers while both halves of step+2 are issued.
     // One barrier then publishes step+1, which C11 and C00 read.
     auto late_step = [&](auto has_future, int st, const OPUS_LDS_ADDR char* __restrict__ next) {
         constexpr bool HasFuture = decltype(has_future)::value;
-        const int future_slot = next_slot == 2 ? 0 : next_slot + 1;
+        const int future_slot = advance(next_slot, 1);
         auto* future = stages + future_slot * T::StageBytes;
         wait_reads();
         if constexpr(HasFuture) {
@@ -582,24 +611,28 @@ OPUS_D void gemm(Args args, float* partials = nullptr) {
         __builtin_amdgcn_sched_barrier(0);
         next_slot = future_slot;
     };
-    auto step = [&](auto has_future, int st, const OPUS_LDS_ADDR char* __restrict__ next) {
+    // Step st computes tile st and publishes tile st+1. Later is the number of
+    // whole tiles after st+1 that are still in flight; with a future, the
+    // first half of tile st+Ahead joins them.
+    auto step = [&](auto has_future, auto later, int st, const OPUS_LDS_ADDR char* __restrict__ next) {
         constexpr bool HasFuture = decltype(has_future)::value;
-        const int future_slot = next_slot == 2 ? 0 : next_slot + 1;
+        constexpr int Later = decltype(later)::value;
+        const int future_slot = advance(next_slot, T::Ahead - 1);
         auto* future = stages + future_slot * T::StageBytes;
         wait_reads();
 
-        // The first half of step+2 flies while every wave publishes step+1.
+        // The first half of step+Ahead flies while every wave publishes step+1.
         if constexpr(HasFuture) {
-            prefetch_half(N0{}, st + 2, future);
+            prefetch_half(N0{}, st + T::Ahead, future);
             mma(N1{}, N0{});
             schedule_quadrant<QuadMfmas, 0, T::Half0>();
             anchor<T, 1, 0>(acc);
             __builtin_amdgcn_sched_barrier(0);
-            opus::s_waitcnt_vmcnt(opus::number<T::Half0>{});
+            opus::s_waitcnt_vmcnt(opus::number<Later * T::TileIssues + T::Half0>{});
         } else {
             mma(N1{}, N0{});
             anchor<T, 1, 0>(acc);
-            opus::s_waitcnt_vmcnt(opus::number<0>{});
+            opus::s_waitcnt_vmcnt(opus::number<Later * T::TileIssues>{});
         }
         __builtin_amdgcn_s_barrier();
         __builtin_amdgcn_sched_barrier(0);
@@ -610,7 +643,7 @@ OPUS_D void gemm(Args args, float* partials = nullptr) {
         read_scales(next, wa, wb);
         read_b(N0{}, next);
         if constexpr(HasFuture) {
-            prefetch_half(N1{}, st + 2, future);
+            prefetch_half(N1{}, st + T::Ahead, future);
             mma(N0{}, N1{});
             schedule_quadrant<QuadMfmas, ReadsB + ReadsScale, T::Slots - T::Half0>();
         } else {
@@ -621,7 +654,7 @@ OPUS_D void gemm(Args args, float* partials = nullptr) {
         __builtin_amdgcn_sched_barrier(0);
         // The scale producer may branch. Keep it out of the quadrant groups.
         if constexpr(HasFuture) {
-            prefetch_scales(st + 2, future);
+            prefetch_scales(st + T::Ahead, future);
             __builtin_amdgcn_sched_barrier(0);
         }
 
@@ -637,14 +670,19 @@ OPUS_D void gemm(Args args, float* partials = nullptr) {
         mma(N0{}, N0{});
         schedule_quadrant<QuadMfmas, ReadsA + ReadsB>();
         __builtin_amdgcn_sched_barrier(0);
-        next_slot = future_slot;
+        next_slot = T::Ahead == 2 ? future_slot : advance(next_slot, 1);
     };
-    auto run_step = [&](auto has_future, int st) {
+    auto run_step = [&](auto has_future, auto later, int st) {
         if constexpr(T::LateBarrier) late_step(has_future, st, tile_view(next_slot));
-        else step(has_future, st, tile_view(next_slot));
+        else step(has_future, later, st, tile_view(next_slot));
     };
-    for(int st = 0; st + 2 < steps; ++st) run_step(std::true_type{}, st);
-    if(steps > 1) run_step(std::false_type{}, steps - 2);
+    for(int st = 0; st + T::Ahead < steps; ++st)
+        run_step(std::true_type{}, opus::number<T::Ahead - 2>{}, st);
+    // The last Ahead - 1 steps drain the ring, with fewer tiles behind each.
+    opus::static_for<T::Ahead - 1>([&](auto i) {
+        constexpr int Later = T::Ahead - 2 - decltype(i)::value;
+        if(steps > 1 + Later) run_step(std::false_type{}, opus::number<Later>{}, steps - 2 - Later);
+    });
 
     opus::s_waitcnt_lgkmcnt(opus::number<0>{});
     __builtin_amdgcn_sched_barrier(0);
@@ -657,10 +695,10 @@ OPUS_D void gemm(Args args, float* partials = nullptr) {
     constexpr int Frags = T::FragsM * T::FragsN;
     if constexpr(T::WaveK > 1) {
         constexpr int GroupBytes = T::GroupWaves * Frags * 64 * 16;
-        // Slot (steps + 1) % 3 was never filled (steps < 3) or was retired
+        // The slot of tile steps-2 was never filled (steps < 2) or was retired
         // by the barrier of the last step, so only the readers need a barrier.
         constexpr bool OneSlot = T::WaveK * GroupBytes <= T::StageBytes;
-        const int slot = OneSlot ? (steps + 1) % 3 : 0;
+        const int slot = OneSlot ? (steps + T::Stages - 2) % T::Stages : 0;
         if constexpr(!OneSlot) __syncthreads();
         auto* partial = reinterpret_cast<OPUS_LDS_ADDR F32x4*>(
             opus::make_smem(stages + slot * T::StageBytes).ptr);

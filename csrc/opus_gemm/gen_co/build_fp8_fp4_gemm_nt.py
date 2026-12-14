@@ -6,6 +6,7 @@
 ``"layout": "nn"`` entries read B as [K, N/2] instead of [N, K/2].
 ``"split_k"`` entries take ``SplitArgs`` and split K over ``gridDim.z``; their
 code object also holds ``<symbol>_reduce``, which sums the partials.
+``"stages"`` sets the LDS ring depth (default 3).
 
 Entries with ``"pin"`` fix registers with [[clang::amdgpu_pin_*]], which only
 the amdgpu-pin-op-dst LLVM understands. Pass its bin directory with
@@ -26,7 +27,7 @@ extern "C" __global__ __launch_bounds__({threads})
 void {symbol}(opus_a8w4_nt::Args args) {{
 #if defined(__gfx950__)
     using namespace opus_a8w4_nt_pipe;
-    gemm<Traits<{bm}, {bn}, {wm}, {wn}, {wk}, {group_m}, {xcd}, {pin}, {late}, {nn}>>(args);
+    gemm<Traits<{bm}, {bn}, {wm}, {wn}, {wk}, {group_m}, {xcd}, {pin}, {late}, {nn}, false, {stages}>>(args);
 #else
     (void)args;
 #endif
@@ -38,7 +39,7 @@ extern "C" __global__ __launch_bounds__({threads})
 void {symbol}(opus_a8w4_nt::SplitArgs args) {{
 #if defined(__gfx950__)
     using namespace opus_a8w4_nt_pipe;
-    gemm<Traits<{bm}, {bn}, {wm}, {wn}, {wk}, {group_m}, {xcd}, {pin}, {late}, {nn}, true>>(
+    gemm<Traits<{bm}, {bn}, {wm}, {wn}, {wk}, {group_m}, {xcd}, {pin}, {late}, {nn}, true, {stages}>>(
         args.base, args.partials);
 #else
     (void)args;
@@ -80,6 +81,8 @@ def variant_of(entry: dict) -> str:
 
     if entry.get("pin"):
         variant += "_pin"
+    if entry.get("stages", 3) != 3:
+        variant += f"_st{entry['stages']}"
     if entry.get("split_k"):
         variant += "_sk"
     return variant
@@ -114,6 +117,7 @@ def source_of(entry: dict) -> str:
         pin="QuadrantPin<ScalePin::None>" if entry.get("pin") else "NoPin",
         late="true" if entry.get("late_barrier") else "false",
         nn="true" if layout == "nn" else "false",
+        stages=entry.get("stages", 3),
     )
 
 

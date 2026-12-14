@@ -24,6 +24,10 @@
     {"tile": [32, 64, 128], "waves": [1, 2, 2], "split_k": true},
     {"tile": [64, 64, 128], "waves": [2, 2, 1], "split_k": true},
     {"tile": [128, 128, 128], "waves": [2, 2, 1], "split_k": true},
+    {"tile": [128, 128, 128], "waves": [2, 2, 2]},
+    {"tile": [128, 128, 128], "waves": [2, 4, 1], "stages": 4},
+    {"tile": [128, 128, 128], "waves": [2, 4, 1], "stages": 4, "split_k": true},
+    {"tile": [128, 128, 128], "waves": [4, 2, 1], "stages": 4},
 
     {"tile": [32, 32, 128], "waves": [1, 1, 4], "layout": "nn"},
     {"tile": [32, 32, 128], "waves": [1, 1, 4], "xcd_order": true, "layout": "nn"},
@@ -50,6 +54,10 @@
     {"tile": [256, 256, 128], "waves": [2, 2, 1], "late_barrier": true, "layout": "nn"},
     {"tile": [256, 256, 128], "waves": [2, 4, 1], "layout": "nn"},
     {"tile": [256, 256, 128], "waves": [2, 4, 1], "group_m": 4, "xcd_order": true, "layout": "nn"},
+    {"tile": [128, 128, 128], "waves": [4, 2, 1], "stages": 4, "layout": "nn"},
+    {"tile": [128, 128, 128], "waves": [4, 2, 1], "stages": 4, "split_k": true, "layout": "nn"},
+    {"tile": [64, 256, 128], "waves": [2, 4, 1], "stages": 4, "layout": "nn"},
+    {"tile": [64, 256, 128], "waves": [2, 4, 1], "stages": 4, "split_k": true, "layout": "nn"},
     {"tile": [32, 256, 128], "waves": [1, 4, 1], "split_k": true, "layout": "nn"},
     {"tile": [64, 256, 128], "waves": [2, 4, 1], "split_k": true, "layout": "nn"},
     {"tile": [128, 256, 128], "waves": [2, 4, 1], "split_k": true, "layout": "nn"}

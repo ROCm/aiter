@@ -85,6 +85,8 @@ def _manifest_tiles(path: Path, layout: str) -> dict[tuple[int, int, str], int]:
 
         if entry.get("pin"):
             variant += "_pin"
+        if entry.get("stages", 3) != 3:
+            variant += f"_st{entry['stages']}"
         if entry.get("split_k"):
             variant += "_sk"
         tiles[(entry["tile"][0], entry["tile"][1], variant)] = wm * wn * wk * 64
