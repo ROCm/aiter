@@ -144,13 +144,19 @@ def live_token_mask(inputs, pad_slot_id=PAD_SLOT_ID):
 
 def check_against_reference(inputs, msg, activation="silu", **kwargs):
     """Run kernel and reference on separate state copies; return the error."""
-    reference_state = inputs["conv_states"].clone()
-    reference = run_torch(
-        **{**inputs, "conv_states": reference_state}, activation=activation
-    )
     state = inputs["conv_states"].clone()
     out = causal_conv1d_prefill_flydsl_fn(
         **{**inputs, "conv_states": state}, activation=activation, **kwargs
+    )
+    return reference_error(inputs, out, state, msg, activation)
+
+
+def reference_error(inputs, out, state, msg, activation="silu"):
+    """Mismatch ratio of a kernel's output (live tokens) and updated state
+    against the fp32 reference run on another copy of ``inputs``' state."""
+    reference_state = inputs["conv_states"].clone()
+    reference = run_torch(
+        **{**inputs, "conv_states": reference_state}, activation=activation
     )
     tol = 1e-2 if inputs["x"].dtype != torch.float32 else 1e-4
     return max(
@@ -232,8 +238,9 @@ VEC_CASES = [
 
 
 def check_vec_matches_base():
-    """AITER_CONV1D_PREFILL_VEC=1 gives the base kernel's outputs and states bit
-    for bit, and the vectorized kernel ran on every case it supports."""
+    """AITER_CONV1D_PREFILL_VEC=1 matches the fp32 reference and gives the base
+    kernel's outputs and states bit for bit, and the vectorized kernel ran on
+    every case it supports."""
     vec_launches = causal_conv1d_prefill_vec.create_causal_conv1d_prefill_vec_kernel
     for lens, dim, width, dtype, stride, initial, extra in VEC_CASES:
         inputs = make_inputs(
@@ -262,9 +269,18 @@ def check_vec_matches_base():
             assert ran == expected, f"{lens}: vectorized kernel ran {ran} times"
             results.append((out, state))
         (ref, ref_state), (out, state) = results
+        err = reference_error(inputs, out, state, f"vec {lens}", activation)
+        assert err <= _TOL_ERR_RATIO, f"{lens}: mismatch ratio {err:.3e}"
         live = live_token_mask(inputs)
-        assert torch.equal(out[:, live], ref[:, live]), f"{lens}: output differs"
-        assert torch.equal(state, ref_state), f"{lens}: conv_states differ"
+        # Integer views compare bits (torch.equal takes -0.0 == +0.0); they also
+        # take NaN == NaN, so a store both kernels skipped is checked apart.
+        assert not out[:, live].isnan().any(), f"{lens}: output not written"
+        assert torch.equal(
+            out[:, live].view(torch.int16), ref[:, live].view(torch.int16)
+        ), f"{lens}: output differs"
+        assert torch.equal(
+            state.view(torch.int16), ref_state.view(torch.int16)
+        ), f"{lens}: conv_states differ"
 
 
 def silu_mismatches(margin):
