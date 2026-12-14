@@ -192,6 +192,31 @@ class TestVerdict(unittest.TestCase):
         with self.assertRaises(ValueError):
             accept(out, ref, 1.0, u_out=UB, depth=-1)
 
+    def test_reference_dtype_is_fp32_or_fp64(self):
+        _, _, ref, mag, good = _gemm(8, 32, 512)
+        for dtype in (torch.float32, torch.float64):
+            v = accept(good, ref.to(dtype), mag, **_kw(512))
+            self.assertTrue(v.passed, dtype)
+        for dtype in (torch.bfloat16, torch.float16, torch.int32):
+            with self.subTest(dtype=dtype), self.assertRaisesRegex(
+                ValueError, "float32 or float64"
+            ):
+                accept(good, ref.to(dtype), mag, **_kw(512))
+
+    def test_rounded_reference_is_an_error_not_a_reject(self):
+        """The kernel is within one fp32 step of the reference. The two round to
+        adjacent bf16 values when the reference is rounded first. The bound
+        cannot hold a full bf16 step, so ``accept`` refuses that reference."""
+        ref = torch.tensor([1.0 + 2.0**-8 - 2.0**-20])
+        out = torch.tensor([1.0 + 2.0**-8 + 2.0**-20]).bfloat16()
+        self.assertEqual(ref.bfloat16().item(), 1.0)
+        self.assertEqual(out.item(), 1.0 + 2.0**-7)
+        self.assertTrue(accept(out, ref, 1.0, **_kw(1)).passed)
+        rounded = ref.bfloat16()
+        self.assertFalse(accept(out, rounded.float(), 1.0, **_kw(1)).passed)
+        with self.assertRaisesRegex(ValueError, "float32 or float64"):
+            accept(out, rounded, 1.0, **_kw(1))
+
     def test_u_out_table(self):
         self.assertEqual(u_out_for(torch.bfloat16), 2.0**-8)
         self.assertEqual(u_out_for(torch.float32), 2.0**-24)

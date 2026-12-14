@@ -10,9 +10,10 @@ absolute error in the unit of the output. The candidate passes when
 ``|out_i - ref_i| <= b_i`` for every element. One element outside the bound
 rejects the candidate. A fraction of elements is never tolerated.
 
-* ``ref`` is the reference in fp32 before its last rounding. Do not round it to
-  the output dtype first. An fp32 reference has its own error, so use fp64 for
-  the reference when you can.
+* ``ref`` is the reference in fp32 or fp64 before its last rounding. Do not round
+  it to the output dtype first. ``accept`` raises ``ValueError`` for any other
+  dtype, because a rounded reference cannot get its lost bits back. An fp32
+  reference has its own error, so use fp64 for the reference when you can.
 * ``scale`` is the sum of the absolute terms of ``ref``. For a GEMM it is
   ``|A| @ |B|.T``. A number or a tensor that broadcasts to ``out`` is valid.
   The tensor-wide maximum of ``|A| @ |B|.T`` is enough when the row magnitudes
@@ -58,6 +59,7 @@ from typing import NamedTuple
 import torch
 
 U_OUT = {torch.float32: 2.0**-24, torch.bfloat16: 2.0**-8}
+_REF_DTYPES = (torch.float32, torch.float64)
 _FP32_ULP = 2.0**-24
 _BF16_ULP = 2.0**-8
 
@@ -130,6 +132,12 @@ def accept(
         raise ValueError(f"shape mismatch: {tuple(out.shape)}, {tuple(ref.shape)}")
     if ref.numel() == 0:
         raise ValueError("empty tensors have no verdict")
+    if ref.dtype not in _REF_DTYPES:
+        raise ValueError(
+            f"ref must be float32 or float64, got {ref.dtype}. Pass the reference "
+            "from before its rounding to the output dtype: a rounded reference "
+            "makes a correct kernel fail by up to one output ulp."
+        )
     out, ref = out.float(), ref.float()
     scale = torch.as_tensor(scale, dtype=torch.float32, device=out.device)
     if bool((scale < 0).any()):
