@@ -421,6 +421,25 @@ def test_g2_key_names_the_v2_stage2_build_arguments(monkeypatch):
     assert dict(zip(s12.G2_KEY, key, strict=True)) == built
 
 
+def test_a_stage1_body_reading_the_launch_grid_is_not_fused():
+    """Inside the fused kernel the launch grid is the fused one, so a stage-1 body
+    that reads `gpu.grid_dim` there would remap its tiles wrong: its build fails.
+    Block ids read through the hooks still work."""
+    import flydsl.expr as fx
+    from flydsl.expr import gpu
+
+    from aiter.ops.flydsl.kernels import mixed_moe_gemm_2stage_common as C
+    from aiter.ops.flydsl.kernels import moe_fused_s12 as s12
+
+    for read in (lambda: gpu.grid_dim.x, lambda: fx.grid_dim.y):
+        with pytest.raises(RuntimeError, match="launch grid inside the fused kernel"):
+            s12._emit_stage1(read, {})
+        assert not C._FUSED_S12_HOOKS
+    seen = []
+    s12._emit_stage1(lambda: seen.append(C._block_id("y")), {"bid": {"x": 1, "y": 3}})
+    assert seen == [3] and not C._FUSED_S12_HOOKS
+
+
 @pytest.mark.parametrize("mode", ["off", "a8w4"])
 @pytest.mark.parametrize("case,family,launches,exact", _GPU_CASES)
 def test_switch_on_gives_the_switch_off_output(

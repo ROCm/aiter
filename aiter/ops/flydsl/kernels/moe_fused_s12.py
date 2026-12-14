@@ -208,6 +208,30 @@ def _allocate(alloc, storage):
     return alloc.allocate(storage).peek()
 
 
+class _FusedLaunchGrid:
+    def __getattr__(self, axis):
+        raise RuntimeError(
+            "a stage-1 body read the launch grid inside the fused kernel, where it is "
+            "the fused grid; read it through mixed_moe_gemm_2stage_common's hooks"
+        )
+
+
+def _emit_stage1(emit1, hooks, *args):
+    """Trace a stage-1 body into the fused kernel, with `hooks` set for it.
+
+    A read of `gpu.grid_dim` (or `fx.grid_dim`) in the body fails the build.
+    """
+    C._FUSED_S12_HOOKS.clear()
+    C._FUSED_S12_HOOKS.update(hooks)
+    grid_dim = gpu.grid_dim
+    gpu.grid_dim = fx.grid_dim = _FusedLaunchGrid()
+    try:
+        emit1(*args)
+    finally:
+        gpu.grid_dim = fx.grid_dim = grid_dim
+        C._FUSED_S12_HOOKS.clear()
+
+
 def _s1_candidate(m1):
     """A stage-1 launch whose output goes straight to stage 2.
 
@@ -355,14 +379,14 @@ def _build(id1, id2, occ):
         alloc = fx.SharedAllocator(static=False)
         lds_hi = [0]
         if bid < n1:
-            C._FUSED_S12_HOOKS.clear()
-            C._FUSED_S12_HOOKS.update(
-                bid={"x": bid % gx1, "y": bid // gx1},
-                wt=True,
-                s1_done=s1_done,
-                alloc=alloc,
-            )
-            emit1(
+            _emit_stage1(
+                emit1,
+                {
+                    "bid": {"x": bid % gx1, "y": bid // gx1},
+                    "wt": True,
+                    "s1_done": s1_done,
+                    "alloc": alloc,
+                },
                 a1_out,
                 a1_x,
                 a1_w,
@@ -386,7 +410,6 @@ def _build(id1, id2, occ):
                 f1_lbr,
                 f1_lim,
             )
-            C._FUSED_S12_HOOKS.clear()
             _lds_rewind(alloc, lds_hi, False)
         else:
             r = bid - n1
@@ -621,14 +644,14 @@ def _build_v2(id1, key2, occ):
         alloc = fx.SharedAllocator(static=False)
         lds_hi = [0]
         if bid < n1:
-            C._FUSED_S12_HOOKS.clear()
-            C._FUSED_S12_HOOKS.update(
-                bid={"x": bid % gx1, "y": bid // gx1},
-                wt=True,
-                s1_done=s1_done,
-                alloc=alloc,
-            )
-            emit1(
+            _emit_stage1(
+                emit1,
+                {
+                    "bid": {"x": bid % gx1, "y": bid // gx1},
+                    "wt": True,
+                    "s1_done": s1_done,
+                    "alloc": alloc,
+                },
                 a1_out,
                 a1_x,
                 a1_w,
@@ -652,7 +675,6 @@ def _build_v2(id1, key2, occ):
                 f1_lbr,
                 f1_lim,
             )
-            C._FUSED_S12_HOOKS.clear()
             _lds_rewind(alloc, lds_hi, False)
         else:
             lds = _allocate(alloc, storage2)
