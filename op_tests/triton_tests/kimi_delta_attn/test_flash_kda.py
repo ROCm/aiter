@@ -299,12 +299,12 @@ def test_varlen_initial_state(state_v_first):
 @pytest.mark.parametrize("flash_kda", [False, True], ids=["default", "flash_kda"])
 @pytest.mark.parametrize("lens", [[5, 0, 3, 0, 4], [0, 100, 0, 257, 33]])
 def test_varlen_with_empty_sequences_matches_fp32_gold(monkeypatch, flash_kda, lens):
-    """Through the public wrapper, without ``cu_seqlens_cpu``: both pipelines
-    then number the chunks with ``prepare_chunk_indices``.
+    """The test calls the public wrapper without ``cu_seqlens_cpu``. Both
+    pipelines then number the chunks with ``prepare_chunk_indices``.
 
-    The chunks after an empty sequence must keep their own sequence, so each
-    sequence's output and final state match the fp32 recurrence, and an empty
-    sequence hands its initial state back unchanged.
+    The chunks after an empty sequence must keep their own sequence id. Each
+    sequence's output and final state must match the fp32 recurrence. An empty
+    sequence must return its initial state unchanged.
     """
     monkeypatch.setattr(_chunk_fwd, "AITER_FDA_ENABLE", flash_kda)
     H = 4

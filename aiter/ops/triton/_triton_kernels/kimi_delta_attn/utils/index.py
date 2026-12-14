@@ -34,8 +34,8 @@ def prepare_chunk_indices(
     """
     # Built on the host from one read of cu_seqlens and uploaded once, so no
     # PyTorch kernel runs on the device. Each chunk takes the id of its own
-    # sequence: counting first chunks would give the chunks after an empty
-    # sequence the empty one's id.
+    # sequence. A cumulative count of first chunks would give the chunks after
+    # an empty sequence the id of the empty sequence.
     counts = triton.cdiv(torch.diff(cu_seqlens.cpu()), chunk_size)
     seq_ids = torch.repeat_interleave(
         torch.arange(len(counts), device=counts.device), counts
