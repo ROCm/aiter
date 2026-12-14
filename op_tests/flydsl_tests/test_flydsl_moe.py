@@ -507,6 +507,12 @@ def test_flydsl_stage2_a4w4_sorted_rows_match_token_major_rows(token, tile_m, bl
             a_sorted_tokens=token,
             **kw,
         )
+    # The token-major rows in a pitched view are refused too.
+    padded = torch.zeros((token, topk, inter_dim), dtype=torch.uint8, device="cuda")
+    pitched = padded[:, :, : inter_dim // 2]
+    pitched.copy_(a2_q.view(token, topk, -1))
+    with pytest.raises(ValueError, match="dense"):
+        flydsl_moe_stage2(inter_states=pitched.view(torch.float4_e2m1fn_x2), **kw)
 
 
 @pytest.mark.parametrize("token", [1, 37, 300])

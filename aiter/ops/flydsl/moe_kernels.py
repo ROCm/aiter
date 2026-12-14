@@ -2614,13 +2614,6 @@ def _flydsl_moe_stage2_impl(
                 f"position ({sorted_token_ids.shape[0]}), got "
                 f"shape={tuple(inter_states.shape)}"
             )
-        # The kernel steps from row to row by inter_dim; padded rows would be
-        # read from the wrong offsets.
-        if not inter_states.is_contiguous():
-            raise ValueError(
-                "a_sorted_tokens needs a dense intermediate (contiguous rows), got "
-                f"strides={inter_states.stride()}"
-            )
         token_num = int(a_sorted_tokens)
         x_rows = inter_states.shape[0]
     else:
@@ -2631,6 +2624,13 @@ def _flydsl_moe_stage2_impl(
             )
         token_num = inter_states.shape[0]
         x_rows = inter_states.shape[0] * inter_states.shape[1]
+    # The kernel steps from row to row by inter_dim; padded rows would be read
+    # from the wrong offsets.
+    if not inter_states.is_contiguous():
+        raise ValueError(
+            "stage2 needs a dense intermediate (contiguous rows), got "
+            f"strides={inter_states.stride()}"
+        )
     E = w2.shape[0]
     model_dim = w2.shape[1]
     inter_dim = inter_states.shape[-1]
