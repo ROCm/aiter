@@ -107,7 +107,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _OPUS_GEMM_DIR = os.path.dirname(_HERE)  # csrc/opus_gemm
@@ -889,7 +889,7 @@ class A4W4Family(NamedTuple):
     traits_args: Callable  # instance -> template arguments of its traits
     kernarg_bytes: int  # sizeof of the pipeline's kargs struct
     # Pipeline header build_info.json records the source hash of (None: not recorded).
-    hashed_header: Optional[str]
+    hashed_header: str | None
 
 
 A4W4_FAMILIES = {
