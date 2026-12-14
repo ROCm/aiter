@@ -793,10 +793,8 @@ class AttentionProgram:
         # m_j : (BLOCK_M,)
         m_j = tl.maximum(M, tl.max(S, axis=1))
 
-        # With a sliding window a tile can mask a row entirely, leaving the max at
-        # -inf. Subtract 0 then to avoid NaN, but keep -inf as the running max: a
-        # masked tile must not change the softmax state, or a row would round
-        # differently depending on whether its prompt was split before that tile.
+        # A sliding window can mask all keys of a row in a tile. Subtract 0 to avoid
+        # NaN, but keep the max at -inf so that the masked tile changes no state.
         m_safe = tl.where(m_j > float("-inf"), m_j, 0.0)
 
         # P : (BLOCK_M, TILE_SIZE)

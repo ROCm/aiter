@@ -169,18 +169,9 @@ _DETERMINISTIC_MAX_SEQLEN_K = 2048
 # Archs where deterministic decode was run and verified (gfx950: the Gluon decode
 # grid; gfx942: the Triton kernels). gfx1250's unsplit 3D path has not run yet.
 _DETERMINISTIC_ARCHS = ("gfx950", "gfx942")
-# Deterministic prefill (max_seqlen_q > 1) runs the Triton 2d kernel with this one
-# config for every batch: a row's tiles and reduction order then follow only its own
-# position. Verified on gfx950 with bf16 q and KV (heads 64 and 128, with and
-# without sinks, sliding window 128 and full attention).
+# Archs where deterministic prefill (max_seqlen_q > 1) was run and verified, with bf16.
+# It uses one config for every batch, the attn_2d_deterministic table.
 _DETERMINISTIC_PREFILL_ARCHS = ("gfx950",)
-_DETERMINISTIC_PREFILL_CONFIG = {
-    "BLOCK_M": 128,
-    "TILE_SIZE": 64,
-    "SPLIT_UNMASKED_LOOP": False,
-    "num_warps": 4,
-    "num_stages": 2,
-}
 
 
 def unified_attention_deterministic_supported(prefill: bool = False) -> bool:
@@ -775,11 +766,11 @@ def unified_attention(
     and the KV split are then chosen from the model's shapes and dtypes only,
     never from the batch (sequence count, longest KV length, CU occupancy), and
     the KV range is not split. Decode (max_seqlen_q == 1) is supported on gfx950
-    and gfx942. Prefill (max_seqlen_q > 1) is supported on gfx950 on the Triton
-    backend: it is also chunk- and cache-invariant (a query's output does not
-    depend on where its prompt was split or how much of it was cached). A batch
-    whose longest query has one token runs the decode kernel, so an extend batch
-    passes max_seqlen_q >= 2 even when every query has one token.
+    and gfx942. Prefill (max_seqlen_q > 1) is supported on gfx950, with bf16 and
+    the Triton backend. Prefill is also chunk-invariant and cache-invariant: the
+    output of a query does not change when its prompt is split or partly cached.
+    A batch with max_seqlen_q == 1 runs the decode kernel. Thus an extend batch
+    must set max_seqlen_q >= 2, also when each query has one token.
     """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
     if not causal:
@@ -1366,10 +1357,10 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
 
 def _unified_attention_2d_triton(params: _UAParams):
     _reject_nvfp4_kv_on_triton(params)
+    op = "attn_2d"
     if params.deterministic and not params.all_decode:
-        config = dict(_DETERMINISTIC_PREFILL_CONFIG)
-    else:
-        config = get_unified_attention_config("attn_2d", params, backend="triton")
+        op = "attn_2d_deterministic"
+    config = get_unified_attention_config(op, params, backend="triton")
     if params.bidirectional_query_block:
         config["SPLIT_UNMASKED_LOOP"] = False
     config["BLOCK_M"] = max(
