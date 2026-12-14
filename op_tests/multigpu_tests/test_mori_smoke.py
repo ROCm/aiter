@@ -318,9 +318,10 @@ def _cco_window_diag(rank, world, buf, own, window, peers, symm_mem, mem) -> Non
     """MORI_SMOKE_DIAG=1: gather the views of every buffer on every rank, print on rank 0."""
     props = torch.cuda.get_device_properties(rank)
     d = {"rank": rank, "dev": torch.cuda.current_device()}
-    d["pci"] = "%04x:%02x:%02x" % tuple(
+    dom, bus, slot = (
         getattr(props, k, -1) for k in ("pci_domain_id", "pci_bus_id", "pci_device_id")
     )
+    d["pci"] = f"{dom:04x}:{bus:02x}:{slot:02x}"
     d["buf"] = hex(buf.data_ptr())
     d["win_local"] = hex(window.local_ptr)
     d["buf_info"] = _hip_ptr_info(buf.data_ptr())

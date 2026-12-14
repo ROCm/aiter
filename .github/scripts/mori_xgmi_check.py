@@ -43,7 +43,9 @@ def snapshot() -> dict:
         ("pcie", ["amd-smi", "metric", "--pcie", "--json"]),
     ):
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            r = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=120, check=False
+            )
             out[key] = json.loads(r.stdout)
         except Exception as e:  # noqa: BLE001
             out[key] = {"error": str(e)}
@@ -126,11 +128,13 @@ def reported() -> None:
 
 def measured(binary: str) -> None:
     print("---- HIP link type and P2P attributes")
-    subprocess.run([binary, "matrix"], timeout=120)
+    subprocess.run([binary, "matrix"], timeout=120, check=False)
     print("---- peer reads (256 MiB x 8 per peer), with the counters that moved")
     for t in TESTS:
         s0 = snapshot()
-        r = subprocess.run([binary, *t], capture_output=True, text=True, timeout=600)
+        r = subprocess.run(
+            [binary, *t], capture_output=True, text=True, timeout=600, check=False
+        )
         s1 = snapshot()
         print((r.stdout + r.stderr).rstrip() or f"{' '.join(t)}: no output")
         moved = sorted(deltas(s0, s1), key=lambda x: -abs(x[1]))[:8]
@@ -146,7 +150,8 @@ def main() -> int:
         with open(sys.argv[2], "w") as f:
             json.dump(snapshot(), f)
     elif cmd == "delta":
-        a, b = (json.load(open(p)) for p in sys.argv[2:4])
+        with open(sys.argv[2]) as fa, open(sys.argv[3]) as fb:
+            a, b = json.load(fa), json.load(fb)
         d = deltas(a, b)
         for p, v, u in d:
             print(f"  {p}: +{v} {u}")
