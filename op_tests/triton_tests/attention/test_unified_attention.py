@@ -3808,6 +3808,43 @@ def test_triton_unified_attn_deterministic_extend_rejects_gluon() -> None:
 
 
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+def test_triton_unified_attn_deterministic_extend_rejects_position_biases() -> None:
+    with pytest.raises(NotImplementedError, match="alibi_slopes and qq_bias"):
+        _call_deterministic_extend(
+            alibi_slopes=torch.ones(8, dtype=torch.float32, device="cuda")
+        )
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("key_value", [-0.5, -32.0])
+@torch.inference_mode()
+def test_triton_unified_attn_deterministic_prefill_negative_scores(key_value) -> None:
+    """A row whose visible scores are all negative, with no sinks, must not change
+    when an earlier tile is fully masked by the window: the masked tile may not
+    move the running max (it once went to 0, giving other rounding, or NaN)."""
+    device, block_size, sliding_window = "cuda", 16, 128
+    total, cached = 193, 191
+    num_blocks = 1024 // block_size
+    torch.manual_seed(0)
+    query = torch.ones(total, 64, 64, dtype=torch.bfloat16, device=device)
+    key_cache = torch.full(
+        (num_blocks, block_size, 8, 64), key_value, dtype=torch.bfloat16, device=device
+    )
+    key_cache += 0.01 * torch.randn_like(key_cache)
+    value_cache = torch.randn_like(key_cache)
+    blocks = torch.arange(num_blocks, dtype=torch.int32, device=device)
+    window = (sliding_window - 1, 0)
+    whole = _prefill_batch(
+        [(query, total, blocks)], key_cache, value_cache, window, None
+    )[0][cached:]
+    tail = _prefill_batch(
+        [(query[cached:], total, blocks)], key_cache, value_cache, window, None
+    )[0]
+    assert not whole.isnan().any()
+    assert torch.equal(whole, tail)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
 def test_triton_unified_attn_deterministic_extend_rejects_unverified_dtypes() -> None:
     kv8 = torch.empty(4, 16, 8, 64, dtype=torch.bfloat16, device="cuda").to(e4m3_dtype)
     with pytest.raises(NotImplementedError, match="bf16"):

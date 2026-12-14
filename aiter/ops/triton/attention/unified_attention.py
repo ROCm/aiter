@@ -792,10 +792,18 @@ def unified_attention(
                     f"(max_seqlen_q > 1) on {', '.join(_DETERMINISTIC_PREFILL_ARCHS)} "
                     f"only, got {DEVICE_ARCH}"
                 )
-            if backend not in (None, "triton") or bidirectional_query_block:
+            if (
+                backend is not None and backend.lower() != "triton"
+            ) or bidirectional_query_block:
                 raise NotImplementedError(
                     "unified_attention(deterministic=True) runs prefill on the "
                     "Triton backend, without bidirectional_query_block"
+                )
+            if alibi_slopes is not None or qq_bias is not None:
+                # their score terms follow where the prompt was split
+                raise NotImplementedError(
+                    "unified_attention(deterministic=True) supports prefill without "
+                    "alibi_slopes and qq_bias"
                 )
             if (
                 q.dtype != torch.bfloat16
