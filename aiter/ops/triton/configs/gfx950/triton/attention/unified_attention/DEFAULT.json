@@ -11,7 +11,9 @@
     "attn_3d": [
       "D",
       "Q",
+      "SW",
       "BS",
+      "KV",
       "DT"
     ],
     "reduce": [
@@ -20,7 +22,9 @@
     "kv_split": [
       "D",
       "Q",
+      "SW",
       "BS",
+      "KV",
       "DT"
     ]
   },
@@ -32,6 +36,25 @@
       "waves_per_eu": 1,
       "TILE_SIZE_MIN": 64,
       "TILE_SIZE_MAX": 64
+    },
+    "D_EQ_192.Q_GEQ_1024.SW.BS_EQ_1.DT_bf16_bf16": {
+      "BLOCK_M": 128,
+      "num_warps": 4,
+      "num_stages": 2,
+      "waves_per_eu": 1,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64
+    },
+    "D_EQ_192.Q_GEQ_1024.BS_EQ_1.DT_bf16_bf16": {
+      "BLOCK_M": 128,
+      "num_warps": 4,
+      "num_stages": 3,
+      "waves_per_eu": 1,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64,
+      "SPLIT_UNMASKED_LOOP": true,
+      "HEAD_SIZE_LO": 128,
+      "HEAD_SIZE_HI": 64
     },
     "D_LEQ_128.Q_LEQ_1.SW": {
       "BLOCK_M": 16,
@@ -292,9 +315,31 @@
       "BLOCK_M": 16,
       "num_warps": 2,
       "num_stages": 1,
+      "waves_per_eu": 2,
+      "HEAD_SIZE_LO": 128,
+      "HEAD_SIZE_HI": 64
+    },
+    "D_EQ_192.Q_LEQ_1.SW.BS_EQ_1.DT_bf16_bf16": {
+      "BLOCK_M": 16,
+      "num_warps": 2,
+      "num_stages": 1,
       "waves_per_eu": 2
     },
     "D_EQ_192.Q_EQ_8.BS_EQ_1.DT_bf16_bf16": {
+      "BLOCK_M": 16,
+      "num_warps": 2,
+      "num_stages": 1,
+      "waves_per_eu": 2
+    },
+    "D_EQ_192.Q_EQ_8.BS_EQ_1.KV_GEQ_32768.DT_bf16_bf16": {
+      "BLOCK_M": 64,
+      "num_warps": 2,
+      "num_stages": 1,
+      "waves_per_eu": 2,
+      "HEAD_SIZE_LO": 128,
+      "HEAD_SIZE_HI": 64
+    },
+    "D_EQ_192.Q_EQ_8.SW.BS_EQ_1.DT_bf16_bf16": {
       "BLOCK_M": 16,
       "num_warps": 2,
       "num_stages": 1,
@@ -364,6 +409,22 @@
       "TILE_SIZE_MAX": 64
     },
     "D_EQ_192.Q_EQ_8.BS_EQ_1.DT_bf16_bf16": {
+      "MIN_SEGMENTS": 8,
+      "SEGMENTS_PER_CU": 16,
+      "MAX_SEGMENTS": 64,
+      "SEGMENT_TILE_MAX": 64,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64
+    },
+    "D_EQ_192.Q_EQ_8.BS_EQ_1.KV_GEQ_32768.DT_bf16_bf16": {
+      "MIN_SEGMENTS": 1,
+      "SEGMENTS_PER_CU": 16,
+      "MAX_SEGMENTS": 256,
+      "SEGMENT_TILE_MIN": 64,
+      "TILE_SIZE_MIN": 32,
+      "TILE_SIZE_MAX": 32
+    },
+    "D_EQ_192.Q_EQ_8.SW.BS_EQ_1.DT_bf16_bf16": {
       "MIN_SEGMENTS": 8,
       "SEGMENTS_PER_CU": 16,
       "MAX_SEGMENTS": 64,
