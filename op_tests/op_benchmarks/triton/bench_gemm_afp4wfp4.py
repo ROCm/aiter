@@ -68,21 +68,12 @@ def bench_gemm_fn(
     rot_bufs = bencher.build_pool([_p_gen], [_out_vals_keys])
 
     if compute_bound:
-        reason = gemm_afp4wfp4_module._pingpong_env_unsupported()
-        if reason is not None:
-            raise RuntimeError(f"compute_bound kernel cannot run here: {reason}")
         # Explicit config: the gfx950 Gluon compute_bound (ping-pong) kernel, with
         # the tile of the gluon config.
-        config, _ = _get_config(M, N, K // 2, preshuffle, backend="gluon")
+        config, _ = _get_config(M, N, K // 2, True, backend="gluon")
         config["kernel_type"] = "compute_bound"
         b = rot_bufs[0]
-        if preshuffle:
-            unsupported = gemm_afp4wfp4_module._preshuffle_pingpong_unsupported
-            gemm_fn = gemm_afp4wfp4_preshuffle
-        else:
-            unsupported = gemm_afp4wfp4_module._pingpong_unsupported
-            gemm_fn = triton_gemm_afp4wfp4
-        reason = unsupported(
+        reason = gemm_afp4wfp4_module._preshuffle_pingpong_unsupported(
             b[x_key], b[w_key], b["x_scales"], b["w_scales"], b["y"], c_dtype, config
         )
         if reason is not None:
@@ -90,7 +81,7 @@ def bench_gemm_fn(
                 f"compute_bound kernel cannot run M={M} N={N} K={K}: {reason}"
             )
         kernel_fn = functools.partial(
-            gemm_fn, dtype=c_dtype, config=config, backend="gluon"
+            gemm_afp4wfp4_preshuffle, dtype=c_dtype, config=config, backend="gluon"
         )
     elif preshuffle:
         kernel_fn = functools.partial(
@@ -243,10 +234,13 @@ def parse_args(args: list[str] | None = None):
         "--compute-bound",
         action="store_true",
         help="Use the gfx950 Gluon compute_bound kernel through an explicit config "
-        '(kernel_type="compute_bound"), also with --shuffle/--preshuffle. Fails if '
-        "the inputs cannot use it.",
+        '(kernel_type="compute_bound"). Needs --shuffle/--preshuffle. Fails if the '
+        "inputs cannot use it.",
     )
-    return get_ff_args(parser, args=args)
+    parsed, defaults = get_ff_args(parser, args=args)
+    if parsed.compute_bound and not parsed.preshuffle:
+        parser.error("--compute-bound needs --shuffle/--preshuffle")
+    return parsed, defaults
 
 
 def main(args: list[str] | None = None) -> None:

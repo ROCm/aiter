@@ -2,9 +2,6 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 
-import functools
-import importlib.metadata
-
 import torch
 import triton
 
@@ -45,114 +42,32 @@ _GLUON_DEFAULT_ARCHS = (
 )
 
 
-@functools.cache
-def _pingpong_compiler_ok() -> bool:
-    # The ping-pong schedule depends on compiler scheduling and synchronization, so
-    # only the Triton builds it was validated on are allowed (exact package version).
-    validated = ("3.8.0+amd.rocm7.2.0.git7cb7b059", "3.8.0+gitc8305ccc")
-    try:
-        from triton.experimental.gluon.language.amd import (  # noqa: F401
-            warp_pipeline_stage,
-        )
-
-        return importlib.metadata.version("triton") in validated
-    except ImportError:  # also importlib.metadata.PackageNotFoundError
-        return False
-
-
 def _pingpong_env_unsupported():
-    """Return why this device or Triton build cannot run the ping-pong kernel, or None."""
+    """Return why the ping-pong kernel is not used on this device, or None."""
     if arch_info.get_arch() != "gfx950":
         return "arch"
-    if not _pingpong_compiler_ok():
-        return "Triton build not validated"
     try:
         num_xcds = get_num_xcds(default=None)
     except (RuntimeError, OSError):
         return "unknown XCD count"
-    if num_xcds != 8:  # validated on the full device only, not in partition modes
-        return "partition mode"
-    return None
-
-
-def _pingpong_unsupported(x, w, x_scales, w_scales, y, dtype, config):
-    """Return why the gfx950 ping-pong kernel cannot run these inputs, or None.
-
-    w is the (N, K//2) weight. The kernel needs M % 16 == 0, N % 16 == 0, K % 256 == 0,
-    contiguous x and w, scales contiguous along M and N, a bf16 y, 16-byte aligned
-    tensors below 2 GiB and a 256x256x256 tile with 8 warps and no split-K.
-    """
-    reason = _pingpong_env_unsupported()
-    if reason is not None:
-        return reason
-    blocks = (config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"], config["BLOCK_SIZE_K"])
-    if (
-        blocks != (256, 256, 256)
-        or config.get("num_warps") != 8
-        or config.get("NUM_KSPLIT", 1) != 1
-    ):
-        return "config"
-    M, K = x.shape
-    N = w.shape[0]
-    if min(M, N, K) <= 0 or M % 16 or N % 16 or K % 128:
-        return "shape"
-    if dtype != torch.bfloat16 or (
-        y is not None and (y.dtype != torch.bfloat16 or tuple(y.shape) != (M, N))
-    ):
-        return "output dtype or shape"
-    if any(t.element_size() != 1 for t in (x, w, x_scales, w_scales)):
-        return "input dtype"
-    if (
-        tuple(w.shape) != (N, K)
-        or tuple(x_scales.shape) != (M, K // 16)
-        or tuple(w_scales.shape) != (N, K // 16)
-    ):
-        return "input shape"
-    if x.stride() != (K, 1) or w.stride() != (K, 1):
-        return "x or w not contiguous"
-    if x_scales.stride(0) != 1 or w_scales.stride(0) != 1:
-        return "scales not contiguous along M and N"
-    strides = [(x_scales.stride(1), M), (w_scales.stride(1), N)]
-    tensors = [x, w, x_scales, w_scales]
-    if y is None:
-        if 2 * M * N >= 2**31:
-            return "output above 2 GiB"
-    else:
-        if y.stride(1) != 1:
-            return "y inner stride"
-        strides.append((y.stride(0), N))
-        tensors.append(y)
-    if any(s % 16 or s < low for s, low in strides):
-        return "outer stride"
-    if any(t.data_ptr() % 16 for t in tensors):
-        return "alignment"
-    if any(t.untyped_storage().nbytes() >= 2**31 for t in tensors):
-        return "tensor above 2 GiB"
+    if num_xcds != 8:  # the configs were measured with 8 XCDs only
+        return "not 8 XCDs"
     return None
 
 
 @torch.compiler.disable
-def _gemm_afp4wfp4_pingpong(
-    x, b, x_scales, w_scales, dtype, y, config, preshuffled=False
-):
-    """Launch a gfx950 ping-pong kernel. b is the (K//2, N) view of w. With
-    preshuffled, b is the (N//16, 16*K//2) preshuffled weight, and the kernel
-    reads a row of b as a block of 16 columns. Inductor cannot compile a Gluon
-    kernel, so torch.compile runs this function eagerly."""
+def _gemm_afp4wfp4_pingpong(x, w, x_scales, w_scales, dtype, y, config):
+    """Launch the gfx950 ping-pong kernel. w is the (N//16, 16*K//2) preshuffled
+    weight, and the kernel reads a row of w as a block of 16 columns. Inductor
+    cannot compile a Gluon kernel, so torch.compile runs this function eagerly."""
     from aiter.ops.triton._gluon_kernels.gfx950.gemm.basic.gemm_afp4wfp4 import (
-        _KERNEL_MAP,
         _PRESHUFFLE_KERNEL_MAP,
     )
 
+    kernel = _PRESHUFFLE_KERNEL_MAP["compute_bound"]
     M, K = x.shape
-    if preshuffled:
-        kernel = _PRESHUFFLE_KERNEL_MAP["compute_bound"]
-        N = 16 * b.shape[0]
-        stride_bk, stride_bn = b.stride(1), b.stride(0)
-    else:
-        kernel = _KERNEL_MAP["compute_bound"]
-        N = b.shape[1]
-        stride_bk, stride_bn = b.stride(0), b.stride(1)
+    N = 16 * w.shape[0]
+    stride_bk, stride_bn = w.stride(1), w.stride(0)
     if y is None:
         y = torch.empty((M, N), dtype=dtype, device=x.device)
     grid = (
@@ -160,7 +75,7 @@ def _gemm_afp4wfp4_pingpong(
     )
     kernel[grid](
         x,
-        b,
+        w,
         y,
         x_scales,
         w_scales,
@@ -181,9 +96,9 @@ def _gemm_afp4wfp4_pingpong(
         BLOCK_SIZE_N=config["BLOCK_SIZE_N"],
         BLOCK_SIZE_K=config["BLOCK_SIZE_K"],
         GROUP_SIZE_M=config["GROUP_SIZE_M"],
-        NUM_WARPS=8,
+        NUM_WARPS=config["num_warps"],
         NUM_XCDS=get_num_xcds(),
-        num_warps=8,
+        num_warps=config["num_warps"],
         # The schedule needs all 256 registers of each wave as VGPRs.
         llvm_fn_attrs="amdgpu-agpr-alloc=0",
     )
@@ -192,20 +107,30 @@ def _gemm_afp4wfp4_pingpong(
 
 def _preshuffle_pingpong_unsupported(x, w, x_scales, w_scales, y, dtype, config):
     """Return why the gfx950 preshuffled ping-pong kernel cannot run these inputs,
-    or None.
+    or None. When it returns a reason, the caller uses the triton path.
 
-    w is the (N//16, 16*K//2) preshuffled weight. The scales are the
-    (rows//32, K) views of shuffle_scale. The kernel needs:
+    K is x.shape[1], the packed size in bytes. w is the (N//16, 16*K) view of
+    shuffle_weight, and the scales are the (rows//32, 2*K) views of
+    shuffle_scale. The kernel runs only with:
+    - a gfx950 device with 8 XCDs, because the configs were measured only there;
+    - the validated config: a 256x256x256 tile with 8 warps and no split-K;
     - M >= 32, because x_scales are shuffled only from M = 32;
-    - K % 256 == 0 and a bf16 y;
-    - contiguous x and w, and scales contiguous along K;
-    - row strides that are multiples of 16 elements and below 2**31;
-    - 16-byte aligned tensors below 2 GiB;
-    - a 256x256x256 tile with 8 warps and no split-K.
+    - K % 128 == 0, because the kernel has no K tail;
+    - 1-byte x, w and scales with the shapes above;
+    - a bf16 y with shape (M, N);
+    - x, w and scales with stride 1 along K, and y with stride 1 along N;
+    - row strides that are multiples of 16 elements, at least the row length
+      and below 2**31;
+    - 16-byte aligned x, w and scales, because the direct-to-LDS copies need
+      them;
+    - a 16-byte aligned y, so that the stores of y are 8 B wide;
+    - tensors below 2 GiB, because the buffer offsets are 32-bit.
     """
     reason = _pingpong_env_unsupported()
     if reason is not None:
         return reason
+    # 128x256x256 also passed GPU correctness tests with an explicit launch, but
+    # the wrapper enables only 256x256x256.
     blocks = (config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"], config["BLOCK_SIZE_K"])
     if (
         blocks != (256, 256, 256)
@@ -233,11 +158,16 @@ def _preshuffle_pingpong_unsupported(x, w, x_scales, w_scales, y, dtype, config)
         or w_scales.shape[0] < triton.cdiv(N, 32)
     ):
         return "input shape"
-    if x.stride() != (K, 1) or w.stride() != (16 * K, 1):
-        return "x or w not contiguous"
+    if x.stride(1) != 1 or w.stride(1) != 1:
+        return "x or w not contiguous along K"
     if x_scales.stride(1) != 1 or w_scales.stride(1) != 1:
         return "scales not contiguous along K"
-    strides = [(x_scales.stride(0), 2 * K), (w_scales.stride(0), 2 * K)]
+    strides = [
+        (x.stride(0), K),
+        (w.stride(0), 16 * K),
+        (x_scales.stride(0), 2 * K),
+        (w_scales.stride(0), 2 * K),
+    ]
     tensors = [x, w, x_scales, w_scales]
     if y is None:
         if 2 * M * N >= 2**31:
@@ -362,10 +292,7 @@ def gemm_afp4wfp4_(
         dtype (Optional[torch.dtype]): Output datatype (BF16 or FP16).
         y (Optional[torch.Tensor]): Pre-allocated output tensor with shape (M, N).
         config (Optional[dict]): Kernel tuning parameters (BLOCK_SIZE_M, BLOCK_SIZE_N,
-            BLOCK_SIZE_K, GROUP_SIZE_M, NUM_KSPLIT, SPLITK_BLOCK_SIZE). With
-            backend="gluon" on gfx950, kernel_type="compute_bound" selects the 8-wave
-            ping-pong kernel for inputs that meet its limits (_pingpong_unsupported).
-            Other inputs use the default Gluon kernel.
+            BLOCK_SIZE_K, GROUP_SIZE_M, NUM_KSPLIT, SPLITK_BLOCK_SIZE).
         skip_reduce (Optional[bool]): skip reduction, y becomes (SPK, M, N) where SPK is determined by config
 
     Returns:
@@ -398,12 +325,10 @@ def gemm_afp4wfp4_(
             "gfx1250 gluon MXFP4 goes through gemm_afp4wfp4_preshuffle."
         )
         from aiter.ops.triton._gluon_kernels.gfx950.gemm.basic.gemm_afp4wfp4 import (
-            _KERNEL_MAP,
+            _gemm_afp4wfp4_kernel as _gluon_gemm_afp4wfp4_gfx950_kernel,
         )
 
-        # compute_bound launches in _gemm_afp4wfp4_pingpong. The inputs that it
-        # cannot take use the bandwidth_bound kernel.
-        impl = _KERNEL_MAP["bandwidth_bound"]
+        impl = _gluon_gemm_afp4wfp4_gfx950_kernel
     else:
         impl = _triton_gemm_afp4wfp4_kernel
 
@@ -420,19 +345,6 @@ def gemm_afp4wfp4_(
             config, _ = _get_config(M, N, K)
     else:
         config = deserialize_str(config)
-
-    kernel_type = config.pop("kernel_type", "bandwidth_bound")
-    assert kernel_type in (
-        "bandwidth_bound",
-        "compute_bound",
-    ), f"Unknown kernel_type '{kernel_type}', must be 'bandwidth_bound' or 'compute_bound'"
-    if backend == "gluon" and kernel_type == "compute_bound":
-        reason = _pingpong_unsupported(x, w.T, x_scales, w_scales, y, dtype, config)
-        if reason is None:
-            return _gemm_afp4wfp4_pingpong(x, w, x_scales, w_scales, dtype, y, config)
-        _LOGGER.info(
-            "GEMM_AFP4WFP4: compute_bound uses the default gluon kernel: %s", reason
-        )
 
     if backend == "gluon":
         # The gluon kernel rounds SPLITK_BLOCK_SIZE up to a BLOCK_SIZE_K
@@ -743,7 +655,8 @@ def gemm_afp4wfp4_preshuffle(
     Weight matrix and scales are stored in optimized layout for improved performance.
 
     Args:
-        x (torch.Tensor): FP4 E2M1 input matrix with shape (M, K//2).
+        x (torch.Tensor): FP4 E2M1 input matrix with shape (M, K//2). K must
+            be a multiple of 256.
         w (torch.Tensor): FP4 E2M1 weight matrix with shape (N//16, K*16),
             preshuffled via aiter.ops.shuffle.shuffle_weight_gfx1250 (or
             equivalently shuffle_weight(layout=(16, 16)) reshaped to
@@ -770,11 +683,18 @@ def gemm_afp4wfp4_preshuffle(
         backend (Optional[str]): "triton" or "gluon". The default is "gluon" on
             gfx1250 and "triton" on gfx950. gfx1250 runs only the gluon kernel.
             On gfx950, "gluon" uses a gluon config: kernel_type "compute_bound"
-            selects the 8-wave ping-pong kernel. That kernel runs only on the
-            validated Triton builds and on a full device (8 XCDs). It needs
-            M >= 32, K % 256 == 0, a bf16 output and the other limits of
-            _preshuffle_pingpong_unsupported. The other kernel types and
-            inputs use the triton kernel with its own config.
+            selects the 8-wave ping-pong kernel. That kernel needs Triton 3.8 or
+            later; with an older Triton, the call fails. The call uses it only
+            with all of these:
+            - a device with 8 XCDs;
+            - the validated config: a 256x256x256 tile, 8 warps, no split-K;
+            - M >= 32;
+            - x, w and scales with stride 1 along K;
+            - a bf16 y with shape (M, N) and stride 1 along N;
+            - the stride, alignment and size limits of
+              _preshuffle_pingpong_unsupported.
+            Other calls use the triton kernel with the triton config. The
+            triton kernel also accepts other strides, fp16 output and M < 32.
 
     Returns:
         y (torch.Tensor): Output with shape (M, N) or (SPK, M, N).
@@ -817,16 +737,12 @@ def gemm_afp4wfp4_preshuffle(
             )
             if reason is None:
                 return _gemm_afp4wfp4_pingpong(
-                    x_fp4,
-                    w_preshuf,
-                    x_scales,
-                    w_scales,
-                    dtype,
-                    y,
-                    gluon_config,
-                    preshuffled=True,
+                    x_fp4, w_preshuf, x_scales, w_scales, dtype, y, gluon_config
                 )
-            _LOGGER.info(
+            # A compute_bound config other than the validated one is a config
+            # error, so warn.
+            log = _LOGGER.warning if reason == "config" else _LOGGER.info
+            log(
                 "GEMM_AFP4WFP4_PRESHUFFLE: compute_bound uses the triton kernel: %s",
                 reason,
             )

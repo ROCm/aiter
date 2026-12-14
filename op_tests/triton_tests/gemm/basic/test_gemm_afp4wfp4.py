@@ -2,8 +2,6 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 import functools
 import json
-import importlib
-import sys
 
 import pytest
 import torch
@@ -14,7 +12,6 @@ from aiter.ops.shuffle import shuffle_scale, shuffle_weight
 from aiter.ops.triton._triton_kernels.gemm.basic.gemm_afp4wfp4 import (
     _get_config as _get_afp4wfp4_config,
 )
-from aiter.ops.triton.gemm.basic import gemm_afp4wfp4 as gemm_afp4wfp4_module
 from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
     gemm_afp4wfp4 as triton_gemm_afp4wfp4,
 )
@@ -540,22 +537,6 @@ def test_gemm_mxfp4_preshuffled_gfx1250(
     triton.testing.assert_close(torch_out, triton_out)
 
 
-# gfx950 Gluon ping-pong kernel (config kernel_type "compute_bound"). The shapes have
-# partial M and N tiles, one K step and odd numbers of K steps.
-PINGPONG_SHAPES = [
-    (16, 256, 256),
-    (128, 3072, 1536),
-    (512, 3072, 1536),
-    (256, 256, 512),
-    (512, 768, 1024),
-    (1024, 1024, 4096),
-    (256, 256, 768),
-    (256, 256, 1280),
-    (272, 528, 1024),
-    (48, 304, 2816),
-]
-
-
 class _LaunchCount:
     """Counts the launches of a Gluon or Triton kernel and runs the kernel."""
 
@@ -568,23 +549,21 @@ class _LaunchCount:
         return self.kernel[grid]
 
 
-def _install_launch_counters(monkeypatch):
+@pytest.fixture
+def gluon_launches(monkeypatch):
+    if DEVICE_ARCH != "gfx950":
+        pytest.skip("The gfx950 Gluon kernels need gfx950.")
     from aiter.ops.triton._gluon_kernels.gfx950.gemm.basic import (
         gemm_afp4wfp4 as kernel_module,
     )
 
-    kernel_map = kernel_module._KERNEL_MAP
     preshuffle_map = kernel_module._PRESHUFFLE_KERNEL_MAP
     launches = {
-        "default": _LaunchCount(kernel_map["bandwidth_bound"]),
-        "pingpong": _LaunchCount(kernel_map["compute_bound"]),
         "preshuffle_pingpong": _LaunchCount(preshuffle_map["compute_bound"]),
         "triton_preshuffle": _LaunchCount(
             gemm_afp4wfp4_module._triton_gemm_afp4wfp4_preshuffle_kernel
         ),
     }
-    monkeypatch.setitem(kernel_map, "bandwidth_bound", launches["default"])
-    monkeypatch.setitem(kernel_map, "compute_bound", launches["pingpong"])
     monkeypatch.setitem(
         preshuffle_map, "compute_bound", launches["preshuffle_pingpong"]
     )
@@ -596,211 +575,12 @@ def _install_launch_counters(monkeypatch):
     return launches
 
 
-@pytest.fixture
-def gluon_launches(monkeypatch):
-    if DEVICE_ARCH != "gfx950":
-        pytest.skip("The gfx950 Gluon kernels need gfx950.")
-    return _install_launch_counters(monkeypatch)
-
-
-def _skip_unless_pingpong():
-    # The same check as the wrapper's dispatch: arch, Triton build and XCD count.
-    reason = gemm_afp4wfp4_module._pingpong_env_unsupported()
-    if reason is not None:
-        pytest.skip(f"The ping-pong kernel cannot run here: {reason}.")
-
-
-def _pingpong_inputs(M, N, K):
-    x, w, _, x_scales, w_scales, _, _, _, _ = generate_gemm_afp4wfp4_inputs(
-        M, N, K, torch.bfloat16, output=False
-    )
-    config, _ = _get_afp4wfp4_config(M, N, K // 2, backend="gluon")
-    config["kernel_type"] = "compute_bound"
-    return x, w, x_scales, w_scales, config
-
-
-@pytest.mark.parametrize("M, N, K", PINGPONG_SHAPES)
-def test_gemm_afp4wfp4_gluon_pingpong(M, N, K, gluon_launches):
-    _skip_unless_pingpong()
-    x, w, x_scales, w_scales, config = _pingpong_inputs(M, N, K)
-    torch_out = run_torch(x, w, x_scales, w_scales, torch.bfloat16)
-
-    # A NaN-filled y with a padded row stride: every element must be written in place.
-    y_pad = torch.full((M, N + 16), float("nan"), dtype=torch.bfloat16, device="cuda")
-    y = y_pad[:, :N]
-    out = triton_gemm_afp4wfp4(
-        x, w, x_scales, w_scales, torch.bfloat16, y, config=config, backend="gluon"
-    )
-    again = triton_gemm_afp4wfp4(
-        x, w, x_scales, w_scales, torch.bfloat16, config=config, backend="gluon"
-    )
-
-    assert gluon_launches["pingpong"].count == 2, "the ping-pong kernel did not run"
-    assert gluon_launches["default"].count == 0
-    assert out.data_ptr() == y.data_ptr()
-    assert not torch.isnan(out).any(), "output has unwritten elements"
-    assert torch.isnan(y_pad[:, N:]).all(), "the kernel wrote outside y"
-    torch.testing.assert_close(out, torch_out, atol=1e-2, rtol=0)
-    assert torch.equal(out, again), "two runs differ"
-
-
-@pytest.mark.parametrize(
-    "M, N, K, case",
-    [
-        (256, 256, 288, "K % 256 != 0"),
-        (304, 512, 512, "fp16 output"),
-        (256, 256, 512, "row-major scales"),
-        (300, 512, 512, "M % 16 != 0"),
-    ],
-)
-def test_gemm_afp4wfp4_gluon_pingpong_fallback(M, N, K, case, gluon_launches):
-    _skip_unless_pingpong()
-    x, w, x_scales, w_scales, config = _pingpong_inputs(M, N, K)
-    dtype = torch.float16 if case == "fp16 output" else torch.bfloat16
-    if case == "row-major scales":
-        x_scales = x_scales.contiguous()
-    torch_out = run_torch(x, w, x_scales, w_scales, dtype)
-
-    out = triton_gemm_afp4wfp4(
-        x, w, x_scales, w_scales, dtype, config=config, backend="gluon"
-    )
-
-    assert gluon_launches["pingpong"].count == 0
-    assert gluon_launches["default"].count == 1
-    torch.testing.assert_close(out, torch_out, atol=1e-2, rtol=0)
-
-
-def test_gemm_afp4wfp4_pingpong_selection(monkeypatch):
-    _skip_unless_pingpong()
-    M, N, K = 256, 256, 512
-    x, w, x_scales, w_scales, config = _pingpong_inputs(M, N, K)
-
-    def reason(**changes):
-        args = {
-            "x": x,
-            "w": w,
-            "x_scales": x_scales,
-            "w_scales": w_scales,
-            "y": None,
-            "dtype": torch.bfloat16,
-            "config": config,
-        }
-        args.update(changes)
-        return gemm_afp4wfp4_module._pingpong_unsupported(**args)
-
-    padded_x = torch.zeros((M, K // 2 + 16), dtype=torch.uint8, device="cuda")
-    misaligned_x = torch.zeros(M * K // 2 + 16, dtype=torch.uint8, device="cuda")
-    misaligned_x = misaligned_x[1 : 1 + M * K // 2].view(M, K // 2)
-
-    assert reason() is None
-    assert reason(dtype=torch.float16) == "output dtype or shape"
-    assert (
-        reason(x_scales=x_scales.contiguous()) == "scales not contiguous along M and N"
-    )
-    assert reason(x=padded_x[:, : K // 2]) == "x or w not contiguous"
-    assert reason(x=misaligned_x) == "alignment"
-    assert reason(config=dict(config, NUM_KSPLIT=2)) == "config"
-    assert reason(config=dict(config, BLOCK_SIZE_M=128)) == "config"
-    assert reason(config=dict(config, num_warps=4)) == "config"
-
-    monkeypatch.setattr(gemm_afp4wfp4_module, "get_num_xcds", lambda default=8: 4)
-    assert reason() == "partition mode"
-    monkeypatch.setattr(gemm_afp4wfp4_module, "_pingpong_compiler_ok", lambda: False)
-    assert reason() == "Triton build not validated"
-    monkeypatch.setattr(arch_info, "get_arch", lambda: "gfx1250")
-    assert reason() == "arch"
-
-
-def test_gemm_afp4wfp4_gluon_default_unchanged(gluon_launches):
-    if DEVICE_ARCH != "gfx950":
-        pytest.skip("The gfx950 Gluon kernels need gfx950.")
-    M, N, K = 256, 256, 512
-    x, w, x_scales, w_scales, config = _pingpong_inputs(M, N, K)
-    torch_out = run_torch(x, w, x_scales, w_scales, torch.bfloat16)
-
-    # No kernel_type: the default Gluon kernel. kernel_type with backend="triton": Triton.
-    gluon_out = triton_gemm_afp4wfp4(
-        x, w, x_scales, w_scales, torch.bfloat16, backend="gluon"
-    )
-    triton_out = triton_gemm_afp4wfp4(
-        x, w, x_scales, w_scales, torch.bfloat16, config=config, backend="triton"
-    )
-
-    assert gluon_launches["default"].count == 1
-    assert gluon_launches["pingpong"].count == 0
-    torch.testing.assert_close(gluon_out, torch_out, atol=1e-2, rtol=0)
-    torch.testing.assert_close(triton_out, torch_out, atol=1e-2, rtol=0)
-
-
-def test_gemm_afp4wfp4_gluon_pingpong_compile(gluon_launches):
-    _skip_unless_pingpong()
-    M, N, K = 256, 256, 512
-    x, w, x_scales, w_scales, config = _pingpong_inputs(M, N, K)
-    fn = functools.partial(
-        triton_gemm_afp4wfp4, dtype=torch.bfloat16, config=config, backend="gluon"
-    )
-
-    # The wrapper serializes its config with json.dumps, which is a graph break, so the
-    # test does not use fullgraph=True.
-    eager = fn(x, w, x_scales, w_scales)
-    compiled = torch.compile(fn)(x, w, x_scales, w_scales)
-
-    assert gluon_launches["pingpong"].count == 2
-    assert torch.equal(compiled, eager)
-
-
-def test_gemm_afp4wfp4_gluon_unvalidated_triton_build(monkeypatch):
-    # On a Triton build without warp_pipeline_stage (Triton 3.6), the kernel module
-    # must import, and the compute_bound dispatch must use the default Gluon kernel.
-    if DEVICE_ARCH != "gfx950":
-        pytest.skip("The gfx950 Gluon kernels need gfx950.")
-    name = "aiter.ops.triton._gluon_kernels.gfx950.gemm.basic.gemm_afp4wfp4"
-    # Import the real module first, so that monkeypatch restores it after the test.
-    importlib.import_module(name)
-    package = importlib.import_module(name.rsplit(".", 1)[0])
-    amd = importlib.import_module("triton.experimental.gluon.language.amd")
-    monkeypatch.delattr(amd, "warp_pipeline_stage", raising=False)
-    monkeypatch.setattr(gemm_afp4wfp4_module, "_pingpong_compiler_ok", lambda: False)
-    monkeypatch.delitem(sys.modules, name)
-    monkeypatch.delattr(package, name.rsplit(".", 1)[1])
-    kernel_module = importlib.import_module(name)
-    launches = _install_launch_counters(monkeypatch)
-    x, w, x_scales, w_scales, config = _pingpong_inputs(256, 256, 512)
-
-    out = triton_gemm_afp4wfp4(
-        x, w, x_scales, w_scales, torch.bfloat16, config=config, backend="gluon"
-    )
-
-    assert kernel_module.warp_pipeline_stage is None
-    assert launches["default"].count == 1
-    assert launches["pingpong"].count == 0
-    torch.testing.assert_close(
-        out, run_torch(x, w, x_scales, w_scales, torch.bfloat16), atol=1e-2, rtol=0
-    )
-
-
-def test_gemm_afp4wfp4_pingpong_unknown_xcd_count(monkeypatch, gluon_launches):
-    _skip_unless_pingpong()
-
-    def no_chip_info(default=8):  # device_info.get_num_xcds without chip_info
-        if default is None:
-            raise RuntimeError("chip_info cannot be imported")
-        return default
-
-    monkeypatch.setattr(gemm_afp4wfp4_module, "get_num_xcds", no_chip_info)
-    with pytest.raises(pytest.skip.Exception):
-        _skip_unless_pingpong()
-    x, w, x_scales, w_scales, config = _pingpong_inputs(256, 256, 512)
-
-    out = triton_gemm_afp4wfp4(
-        x, w, x_scales, w_scales, torch.bfloat16, config=config, backend="gluon"
-    )
-
-    assert gluon_launches["pingpong"].count == 0
-    assert gluon_launches["default"].count == 1
-    torch.testing.assert_close(
-        out, run_torch(x, w, x_scales, w_scales, torch.bfloat16), atol=1e-2, rtol=0
-    )
+def _skip_unless_pingpong(monkeypatch):
+    # Report 8 XCDs, so that the ping-pong kernel runs on every gfx950. The mock
+    # tests the kernel, not the dispatch on a partitioned GPU with fewer XCDs.
+    if arch_info.get_arch() != "gfx950":
+        pytest.skip("The ping-pong kernel needs gfx950.")
+    monkeypatch.setattr(gemm_afp4wfp4_module, "get_num_xcds", lambda default=8: 8)
 
 
 # gfx950 Gluon preshuffled ping-pong kernel (gemm_afp4wfp4_preshuffle with
@@ -820,12 +600,13 @@ PRESHUFFLE_PINGPONG_SHAPES = [
 ]
 
 
-def _preshuffle_inputs(M, N, K):
+def _preshuffle_inputs(M, N, K, layout="TN"):
     x, w, w_ps, x_scales, w_scales, xs_ps, ws_ps, _, _ = generate_gemm_afp4wfp4_inputs(
         M,
         N,
         K,
         torch.bfloat16,
+        layout=layout,
         output=False,
         shuffle_weight_fg=True,
         shuffle_scales_fg=True,
@@ -844,13 +625,11 @@ def _preshuffle_pingpong_config():
 def _assert_only_triton_preshuffle(launches):
     assert launches["triton_preshuffle"].count == 1
     assert launches["preshuffle_pingpong"].count == 0
-    assert launches["default"].count == 0
-    assert launches["pingpong"].count == 0
 
 
 @pytest.mark.parametrize("M, N, K", PRESHUFFLE_PINGPONG_SHAPES)
-def test_gemm_afp4wfp4_preshuffle_gluon_pingpong(M, N, K, gluon_launches):
-    _skip_unless_pingpong()
+def test_gemm_afp4wfp4_preshuffle_gluon_pingpong(M, N, K, gluon_launches, monkeypatch):
+    _skip_unless_pingpong(monkeypatch)
     x, w, w_ps, x_scales, w_scales, xs_ps, ws_ps = _preshuffle_inputs(M, N, K)
     config = _preshuffle_pingpong_config()
     torch_out = run_torch(x, w, x_scales, w_scales, torch.bfloat16)
@@ -870,8 +649,6 @@ def test_gemm_afp4wfp4_preshuffle_gluon_pingpong(M, N, K, gluon_launches):
 
     assert gluon_launches["preshuffle_pingpong"].count == 2
     assert gluon_launches["triton_preshuffle"].count == 0
-    assert gluon_launches["default"].count == 0
-    assert gluon_launches["pingpong"].count == 0
     assert out.data_ptr() == y.data_ptr()
     assert not torch.isnan(out).any(), "output has unwritten elements"
     assert torch.isnan(y_pad[M:]).all(), "the kernel wrote outside y"
@@ -879,25 +656,9 @@ def test_gemm_afp4wfp4_preshuffle_gluon_pingpong(M, N, K, gluon_launches):
     torch.testing.assert_close(out, torch_out, atol=1e-2, rtol=0)
     assert torch.equal(out, again), "two runs differ"
 
-    if M % 16 == 0:
-        # The unshuffled ping-pong kernel gives the same bits: the fp32 sums of
-        # these inputs are exact, so the K order of the MFMAs does not matter.
-        _, _, _, _, plain_config = _pingpong_inputs(M, N, K)
-        plain = triton_gemm_afp4wfp4(
-            x,
-            w,
-            x_scales,
-            w_scales,
-            torch.bfloat16,
-            config=plain_config,
-            backend="gluon",
-        )
-        assert gluon_launches["pingpong"].count == 1
-        assert torch.equal(out, plain)
 
-
-def test_gemm_afp4wfp4_preshuffle_gluon_pingpong_compile(gluon_launches):
-    _skip_unless_pingpong()
+def test_gemm_afp4wfp4_preshuffle_gluon_pingpong_compile(gluon_launches, monkeypatch):
+    _skip_unless_pingpong(monkeypatch)
     M, N, K = 256, 256, 512
     x, _, w_ps, _, _, xs_ps, ws_ps = _preshuffle_inputs(M, N, K)
     fn = functools.partial(
@@ -922,32 +683,36 @@ def test_gemm_afp4wfp4_preshuffle_gluon_pingpong_compile(gluon_launches):
         (16, 256, 512, "M < 32"),
         (256, 256, 768, "fp16 output"),
         (256, 256, 512, "bandwidth_bound"),
-        (256, 256, 512, "x not contiguous"),
-        (256, 256, 512, "Triton build not validated"),
-        (256, 256, 512, "partition mode"),
+        (256, 256, 512, "x row stride"),
+        (256, 256, 512, "not 8 XCDs"),
+        (300, 256, 512, "NN"),
+        (300, 256, 512, "NT"),
     ],
 )
 def test_gemm_afp4wfp4_preshuffle_gluon_fallback(
     M, N, K, case, gluon_launches, monkeypatch
 ):
-    _skip_unless_pingpong()
-    x, w, w_ps, x_scales, w_scales, xs_ps, ws_ps = _preshuffle_inputs(M, N, K)
+    _skip_unless_pingpong(monkeypatch)
+    layout = case if case in ("NN", "NT") else "TN"
+    x, w, w_ps, x_scales, w_scales, xs_ps, ws_ps = _preshuffle_inputs(M, N, K, layout)
     dtype = torch.float16 if case == "fp16 output" else torch.bfloat16
     config = _preshuffle_pingpong_config()
     if case == "bandwidth_bound":
         # The bandwidth_bound entry of a gfx950 gluon config file.
         config, _ = _get_afp4wfp4_config(2048, 4096, 8192 // 2, True, backend="gluon")
         assert config["kernel_type"] == "bandwidth_bound"
-    elif case == "x not contiguous":
-        x_pad = torch.zeros((M, K // 2 + 16), dtype=torch.uint8, device="cuda")
+    elif case == "x row stride":
+        # The row stride of x is not a multiple of 16 bytes.
+        x_pad = torch.zeros((M, K // 2 + 8), dtype=torch.uint8, device="cuda")
         x_pad[:, : K // 2] = x
         x = x_pad[:, : K // 2]
-    elif case == "Triton build not validated":
-        monkeypatch.setattr(
-            gemm_afp4wfp4_module, "_pingpong_compiler_ok", lambda: False
-        )
-    elif case == "partition mode":
+    elif case == "not 8 XCDs":
         monkeypatch.setattr(gemm_afp4wfp4_module, "get_num_xcds", lambda default=8: 4)
+    elif case in ("NN", "NT"):
+        # NN and NT give an M-contiguous x, and NT an N-contiguous w before the
+        # shuffle. M = 300 also gives a partial M tile.
+        assert x.stride() == (1, M)
+        assert case == "NN" or w.stride() == (1, N)
     torch_out = run_torch(x, w, x_scales, w_scales, dtype)
 
     out = gemm_afp4wfp4_preshuffle(
@@ -1000,9 +765,9 @@ def test_gemm_afp4wfp4_preshuffle_gluon_config(M, N, K, kernel_type):
     ],
 )
 def test_gemm_afp4wfp4_preshuffle_gluon_config_dispatch(
-    M, N, K, pingpong, gluon_launches
+    M, N, K, pingpong, gluon_launches, monkeypatch
 ):
-    _skip_unless_pingpong()
+    _skip_unless_pingpong(monkeypatch)
     x, w, w_ps, x_scales, w_scales, xs_ps, ws_ps = _preshuffle_inputs(M, N, K)
     torch_out = run_torch(x, w, x_scales, w_scales, torch.bfloat16)
 
@@ -1012,8 +777,6 @@ def test_gemm_afp4wfp4_preshuffle_gluon_config_dispatch(
 
     assert gluon_launches["preshuffle_pingpong"].count == int(pingpong)
     assert gluon_launches["triton_preshuffle"].count == int(not pingpong)
-    assert gluon_launches["default"].count == 0
-    assert gluon_launches["pingpong"].count == 0
     torch.testing.assert_close(out, torch_out, atol=1e-2, rtol=0)
 
 
@@ -1024,8 +787,7 @@ def test_gemm_afp4wfp4_preshuffle_default_backend_unchanged(
     # that a gluon config gives to the ping-pong kernel.
     M, N, K = 4096, 4096, 8192
     x, w, w_ps, x_scales, w_scales, xs_ps, ws_ps = _preshuffle_inputs(M, N, K)
-    # The gluon branch checks the ping-pong limits first, also on a Triton build
-    # that cannot run the ping-pong kernel.
+    # For this shape, the gluon branch always calls _preshuffle_pingpong_unsupported.
     monkeypatch.setattr(
         gemm_afp4wfp4_module,
         "_preshuffle_pingpong_unsupported",
@@ -1045,10 +807,10 @@ def test_gemm_afp4wfp4_preshuffle_default_backend_unchanged(
 
 
 @pytest.mark.parametrize("pad", [0x00, 0xFF])
-def test_gemm_afp4wfp4_preshuffle_gluon_scale_padding(pad, gluon_launches):
+def test_gemm_afp4wfp4_preshuffle_gluon_scale_padding(pad, gluon_launches, monkeypatch):
     # The scales of rows past M and N are padding. A poisoned pad (0xFF is NaN
     # in E8M0) must not change the output.
-    _skip_unless_pingpong()
+    _skip_unless_pingpong(monkeypatch)
     M, N, K = 272, 528, 1024
     x, _, w_ps, x_scales, w_scales, xs_ps, ws_ps = _preshuffle_inputs(M, N, K)
     config = _preshuffle_pingpong_config()
@@ -1087,8 +849,75 @@ def test_gemm_afp4wfp4_preshuffle_gluon_scale_padding(pad, gluon_launches):
     assert torch.equal(out, expected)
 
 
+@pytest.mark.parametrize("pad", [16, 1024])
+def test_gemm_afp4wfp4_preshuffle_gluon_x_scale_stride(
+    pad, gluon_launches, monkeypatch
+):
+    # x scales with rows padded to a multiple of 16 bytes use the ping-pong
+    # kernel. A poisoned pad (0xFF is NaN in E8M0) must not change the output.
+    _skip_unless_pingpong(monkeypatch)
+    M, N, K = 272, 528, 1024
+    x, w, w_ps, x_scales, w_scales, xs_ps, ws_ps = _preshuffle_inputs(M, N, K)
+    config = _preshuffle_pingpong_config()
+    rows, cols = xs_ps.shape
+    buf = torch.full((rows, cols + pad), 0xFF, dtype=torch.uint8, device="cuda")
+    buf[:, :cols] = xs_ps
+    xs_padded = buf[:, :cols]
+
+    expected = gemm_afp4wfp4_preshuffle(
+        x, w_ps, xs_ps, ws_ps, torch.bfloat16, config=config, backend="gluon"
+    )
+    out = gemm_afp4wfp4_preshuffle(
+        x, w_ps, xs_padded, ws_ps, torch.bfloat16, config=config, backend="gluon"
+    )
+
+    assert gluon_launches["preshuffle_pingpong"].count == 2
+    assert gluon_launches["triton_preshuffle"].count == 0
+    assert not torch.isnan(out).any()
+    assert torch.equal(out, expected)
+    torch.testing.assert_close(
+        out, run_torch(x, w, x_scales, w_scales, torch.bfloat16), atol=1e-2, rtol=0
+    )
+
+
+@pytest.mark.parametrize("pad", [16, 1024])
+def test_gemm_afp4wfp4_preshuffle_gluon_xw_row_stride(pad, gluon_launches, monkeypatch):
+    # x and w with rows padded to a multiple of 16 bytes use the ping-pong
+    # kernel. The pad bytes (0xFF is -6.0 in E2M1) must not change the output.
+    _skip_unless_pingpong(monkeypatch)
+    M, N, K = 300, 528, 1280  # partial M and N tiles, 5 K steps
+    x, w, w_ps, x_scales, w_scales, xs_ps, ws_ps = _preshuffle_inputs(M, N, K)
+    config = _preshuffle_pingpong_config()
+
+    def padded(t):
+        rows, cols = t.shape
+        buf = torch.full((rows, cols + pad), 0xFF, dtype=torch.uint8, device="cuda")
+        buf[:, :cols] = t
+        return buf[:, :cols]
+
+    expected = gemm_afp4wfp4_preshuffle(
+        x, w_ps, xs_ps, ws_ps, torch.bfloat16, config=config, backend="gluon"
+    )
+    out = gemm_afp4wfp4_preshuffle(
+        padded(x),
+        padded(w_ps),
+        xs_ps,
+        ws_ps,
+        torch.bfloat16,
+        config=config,
+        backend="gluon",
+    )
+
+    assert gluon_launches["preshuffle_pingpong"].count == 2
+    assert gluon_launches["triton_preshuffle"].count == 0
+    assert torch.equal(out, expected)
+    torch.testing.assert_close(
+        out, run_torch(x, w, x_scales, w_scales, torch.bfloat16), atol=1e-2, rtol=0
+    )
+
+
 def test_gemm_afp4wfp4_preshuffle_pingpong_selection(monkeypatch):
-    _skip_unless_pingpong()
+    _skip_unless_pingpong(monkeypatch)
     M, N, K = 256, 256, 512
     x, w, w_ps, x_scales, _, xs_ps, ws_ps = _preshuffle_inputs(M, N, K)
     config = _preshuffle_pingpong_config()
@@ -1106,7 +935,10 @@ def test_gemm_afp4wfp4_preshuffle_pingpong_selection(monkeypatch):
         args.update(changes)
         return gemm_afp4wfp4_module._preshuffle_pingpong_unsupported(**args)
 
-    padded_x = torch.zeros((M, K // 2 + 16), dtype=torch.uint8, device="cuda")
+    def padded(t, pad):  # a view with the shape of t and pad bytes after each row
+        rows, cols = t.shape
+        return torch.zeros((rows, cols + pad), dtype=t.dtype, device="cuda")[:, :cols]
+
     misaligned_x = torch.zeros(M * K // 2 + 16, dtype=torch.uint8, device="cuda")
     misaligned_x = misaligned_x[1 : 1 + M * K // 2].view(M, K // 2)
     y_pad = torch.empty((M, N + 8), dtype=torch.bfloat16, device="cuda")
@@ -1118,7 +950,13 @@ def test_gemm_afp4wfp4_preshuffle_pingpong_selection(monkeypatch):
     assert reason(y=y_pad[:, : N - 16]) == "output dtype or shape"
     assert reason(w=w) == "input shape"  # an unshuffled weight
     assert reason(x_scales=x_scales) == "input shape"  # unshuffled scales
-    assert reason(x=padded_x[:, : K // 2]) == "x or w not contiguous"
+    # Rows padded to a multiple of 16 bytes are accepted. Other row strides
+    # and an M-contiguous x are not.
+    assert reason(x=padded(x, 16), w=padded(w_ps, 16)) is None
+    assert reason(x=padded(x, 8)) == "outer stride"
+    assert reason(w=padded(w_ps, 8)) == "outer stride"
+    assert reason(x=x[:1].expand(M, K // 2)) == "outer stride"  # row stride 0
+    assert reason(x=x.T.contiguous().T) == "x or w not contiguous along K"
     assert reason(w_scales=ws_ps.T.contiguous().T) == "scales not contiguous along K"
     assert reason(x=misaligned_x) == "alignment"
     assert reason(x=x.view(torch.int16)) == "input dtype"
@@ -1152,10 +990,15 @@ def test_gemm_afp4wfp4_preshuffle_pingpong_selection(monkeypatch):
     assert reason(config=dict(config, BLOCK_SIZE_M=128)) == "config"
     assert reason(config=dict(config, num_warps=4)) == "config"
 
+    def no_chip_info(default=8):  # device_info.get_num_xcds without chip_info
+        if default is None:
+            raise RuntimeError("chip_info cannot be imported")
+        return default
+
+    monkeypatch.setattr(gemm_afp4wfp4_module, "get_num_xcds", no_chip_info)
+    assert reason() == "unknown XCD count"
     monkeypatch.setattr(gemm_afp4wfp4_module, "get_num_xcds", lambda default=8: 4)
-    assert reason() == "partition mode"
-    monkeypatch.setattr(gemm_afp4wfp4_module, "_pingpong_compiler_ok", lambda: False)
-    assert reason() == "Triton build not validated"
+    assert reason() == "not 8 XCDs"
     monkeypatch.setattr(arch_info, "get_arch", lambda: "gfx1250")
     assert reason() == "arch"
 
