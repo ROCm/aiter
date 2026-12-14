@@ -182,6 +182,13 @@ _DETERMINISTIC_PREFILL_CONFIG = {
 }
 
 
+def unified_attention_deterministic_supported(prefill: bool = False) -> bool:
+    """Whether unified_attention(deterministic=True) is supported on this device:
+    decode (max_seqlen_q == 1), or with prefill=True also max_seqlen_q > 1."""
+    archs = _DETERMINISTIC_PREFILL_ARCHS if prefill else _DETERMINISTIC_ARCHS
+    return DEVICE_ARCH in archs
+
+
 def _is_gluon_available():
     return any(supported in DEVICE_ARCH for supported in _GLUON_SUPPORTED_ARCHS)
 

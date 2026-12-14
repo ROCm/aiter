@@ -3788,6 +3788,19 @@ def test_triton_unified_attn_deterministic_extend_rejects_unverified_arch(
         _call_deterministic_extend()
 
 
+def test_triton_unified_attn_deterministic_supported(monkeypatch) -> None:
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    for arch, decode, prefill in (
+        ("gfx950", True, True),
+        ("gfx942", True, False),
+        ("gfx1250", False, False),
+    ):
+        monkeypatch.setattr(ua, "DEVICE_ARCH", arch)
+        assert ua.unified_attention_deterministic_supported() is decode
+        assert ua.unified_attention_deterministic_supported(prefill=True) is prefill
+
+
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
 def test_triton_unified_attn_deterministic_extend_rejects_gluon() -> None:
     with pytest.raises(NotImplementedError, match="Triton backend"):
