@@ -3824,10 +3824,8 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         uau._get_unified_attention_config_cached.cache_clear()
 
 
-# A captured launch keeps its kernel, grid and scalar arguments, `num_seqs`
-# among them; replays only see new data in the captured buffers. The replay
-# must match an eager call on that data, for every `num_seqs` class (== 1,
-# divisible by 16, other) and for context lengths other than the captured ones.
+# A graph replay must match an eager call on the same data.
+# Test each num_seqs class (1, multiple of 16, other) with new context lengths.
 @pytest.mark.parametrize("num_seqs", [1, 13, 16, 56])
 @pytest.mark.parametrize("query_len", [1, 9])
 @pytest.mark.parametrize("sliding_window", [None, 512])
