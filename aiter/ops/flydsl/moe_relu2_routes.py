@@ -238,23 +238,25 @@ def relu2_routes_config(
     experts: int,
     topk: int,
     *,
-    allow_fp8: bool,
+    a_dtypes: tuple[str, ...],
 ) -> RouteConfig | None:
     """Tuned route config for ``token`` tokens routed ``topk`` ways over
     ``experts`` local experts, or None when the table has no row for the shape.
 
-    With ``allow_fp8`` (experts trained with MXFP8 activations), the faster of
-    the bf16 and MXFP8 rows; the MXFP8 row's time includes the input quantization.
-    The table is ``$AITER_CONFIG_FLYDSL_RELU2_ROUTES``, else the shipped one.
+    ``a_dtypes`` are the activation types the caller accepts: ``("bf16",)`` or
+    ``("fp8",)`` forces one, ``("bf16", "fp8")`` takes the faster row (the MXFP8
+    row's time includes the input quantization). MXFP8 changes the inputs of both
+    GEMMs, so accept it only for experts trained with MXFP8 activations or on the
+    user's request. The table is ``$AITER_CONFIG_FLYDSL_RELU2_ROUTES``, else the
+    shipped one.
     """
     from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
+    if not a_dtypes or not set(a_dtypes) <= {"bf16", "fp8"}:
+        raise ValueError(f"a_dtypes must be bf16 and/or fp8, got {a_dtypes!r}")
     table = _load(os.environ.get(TABLE_ENV) or str(DEFAULT_TABLE))
     shape = (get_gfx_runtime(), get_cu_num(), model_dim, inter_dim, experts, topk)
-    configs = [
-        _tier(table.get((*shape, a_dtype), []), token)
-        for a_dtype in (("bf16", "fp8") if allow_fp8 else ("bf16",))
-    ]
+    configs = [_tier(table.get((*shape, a_dtype), []), token) for a_dtype in a_dtypes]
     configs = [c for c in configs if c is not None]
     return min(configs, key=lambda c: c.us) if configs else None
 
