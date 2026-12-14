@@ -815,6 +815,35 @@ def _fp8_extend_window(window_size):
     return None
 
 
+# The launcher keys AOT builds for fp8_extend (aiter/aot/flydsl/fp8_extend.py):
+# the Muse head_dim 64 / GQA 8 shapes, K|V-packed 16-token pages, exact softmax.
+_AOT_EXTEND_KV_HEADS = (4, 2)
+_AOT_EXTEND_WINDOWS = (0, 2048)
+_AOT_EXTEND_SOFTMAX_SCALE = 64**-0.5 * 5.4730064863875
+# logb = max(8, num_seqs.bit_length()) is compile-time: AOT builds only the
+# bucket of fewer than 256 sequences.
+_AOT_EXTEND_MAX_SEQS = 255
+
+
+def _fp8_extend_aot_built(q, k, softmax_scale, window_size, num_seqs) -> bool:
+    """Whether the launcher key of this call is one the AOT build compiles, so a
+    run-only process can serve it from the prebuilt cache. Mirrors the key fields
+    of ``fp8_extend_gfx950._launcher``; other calls decline rather than miss."""
+    window = _fp8_extend_window(window_size)
+    hk = k.shape[2]
+    return (
+        q.shape[-1] == 64
+        and window in _AOT_EXTEND_WINDOWS
+        and hk in _AOT_EXTEND_KV_HEADS
+        and q.shape[1] == 8 * hk
+        and num_seqs <= _AOT_EXTEND_MAX_SEQS
+        and k.shape[1] == 16
+        and tuple(k.stride()[:3]) == (hk * 16 * 128, 128, 16 * 128)
+        and float(softmax_scale) == _AOT_EXTEND_SOFTMAX_SCALE
+        and os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "0") != "1"
+    )
+
+
 def _fp8_extend_supported(
     q,
     k,
@@ -1061,13 +1090,8 @@ def flydsl_unified_attention(
         kv_strides,
     ):
         # Only D64 or windowed calls try fp8_extend; a D128 full-window decline
-        # stays a decline (Triton/Gluon serves it). Run-only serves AOT
-        # artifacts only and fp8_extend has none: decline.
-        if (
-            _flydsl_runtime.run_only
-            or q.dim() != 3
-            or (q.shape[-1] != 64 and window_size == (-1, -1))
-        ):
+        # stays a decline (Triton/Gluon serves it).
+        if q.dim() != 3 or (q.shape[-1] != 64 and window_size == (-1, -1)):
             return None
         ok, _ = _fp8_extend_supported(
             q,
@@ -1098,6 +1122,11 @@ def flydsl_unified_attention(
             max_seqlen_k,
         )
         if not ok:
+            return None
+        # Run-only serves prebuilt artifacts only: decline a key AOT did not build.
+        if _flydsl_runtime.run_only and not _fp8_extend_aot_built(
+            q, k, softmax_scale, window_size, num_seqs
+        ):
             return None
         return flydsl_fp8_extend(
             q,

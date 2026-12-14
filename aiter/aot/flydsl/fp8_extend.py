@@ -14,8 +14,11 @@ layers (window 0) and sliding layers (window 2048), FP8 e4m3 query and K|V-packe
 ``unified_attention(..., backend="flydsl")`` on FakeTensors inside
 :func:`aiter.aot.flydsl.dry_run.dry_run` (see ``replay.py``), so the router's own
 host code picks the key; a gate change that strands a job fails the build.
-The batch-size bucket (``logb``), split-KV and decode rows are runtime-only for
-one compiled kernel, so one job per key suffices.
+Split-KV and decode rows are runtime-only, so one job per key suffices. The
+batch-size bucket ``logb`` is compile-time (``max(8, num_seqs.bit_length())``):
+the jobs (2 sequences) cover fewer than 256 sequences only, and a larger batch
+compiles another kernel that run-only mode declines (the runtime gate follows
+this in ``_fp8_extend_aot_built``).
 
 Usage:
     python -m aiter.aot.flydsl.fp8_extend

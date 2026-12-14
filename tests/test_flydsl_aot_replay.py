@@ -1877,6 +1877,40 @@ def test_fp8_extend_enrolls_one_job_per_launcher_key():
     assert len(keys) == 4
 
 
+def test_fp8_extend_run_only_gate_serves_enrolled_keys_only(monkeypatch):
+    """Run-only serves the keys the jobs enroll and declines any other."""
+    from aiter.aot.flydsl import fp8_extend
+    from aiter.ops.flydsl import unified_attention_kernels as kernels
+
+    monkeypatch.delenv("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", raising=False)
+
+    def call(job=None, *, num_seqs=2, scale=fp8_extend._SOFTMAX_SCALE, hkv=None):
+        job = job or fp8_extend.default_jobs()[0]
+        hkv = hkv or job["num_kv_heads"]
+        fp8 = torch.float8_e4m3fn
+        # vLLM's K|V-packed page, as the replay builds it.
+        kv = torch.empty(8, hkv, 16, 128, dtype=fp8, device="meta")
+        k = kv[..., :64].permute(0, 2, 1, 3)
+        q = torch.empty(8, hkv * 8, 64, dtype=fp8, device="meta")
+        return kernels._fp8_extend_aot_built(q, k, scale, job["window_size"], num_seqs)
+
+    for job in fp8_extend.default_jobs():
+        assert call(job)
+    job = fp8_extend.default_jobs()[0]
+    assert not call(job, num_seqs=256)  # another logb bucket
+    assert not call(job, scale=0.5)
+    assert not call(job, hkv=8)
+    assert not kernels._fp8_extend_aot_built(
+        torch.empty(8, 32, 64, device="meta"),
+        torch.empty(8, 16, 4, 128, device="meta")[..., :64],
+        fp8_extend._SOFTMAX_SCALE,
+        (1023, 0),  # window 1024 is not enrolled
+        2,
+    )
+    monkeypatch.setenv("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "1")
+    assert not call(job)
+
+
 def test_the_planner_s_jobs_follow_the_cu_count():
     from aiter.aot.flydsl import pa_decode_plan
 
