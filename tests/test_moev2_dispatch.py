@@ -547,7 +547,7 @@ def _v2_reads(monkeypatch, main=None, fp8=None, raw=False):
         return held
 
     if main is not None:
-        monkeypatch.setattr(tuned_table, "_active", lambda: (table(main),))
+        monkeypatch.setattr(tuned_table, "_active", lambda fhmoe=False: (table(main),))
     if fp8 is not None:
         monkeypatch.setattr(tuned_table, "_shipped_fp8", lambda: (table(fp8), ""))
         monkeypatch.setattr(tuned_table, "_default_fp8", lambda: table(fp8))

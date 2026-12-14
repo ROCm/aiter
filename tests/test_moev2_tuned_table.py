@@ -709,14 +709,22 @@ def test_v2_hands_its_calls_back_while_legacys_variables_are_set(
             read()
     with pytest.raises(ValueError, match="are both set"):
         tuned_table.lookup(_problem(_row()))
+    # Legacy FHMoE does not read AITER_CONFIG_FMOE: its calls read the user's table.
+    named = dict(zip(_FHMOE_HEADER.split(","), _FHMOE_FP8_ROW.split(",")))
+    table = _csv(tmp_path, "fhmoe.csv", [_FHMOE_FP8_ROW], _FHMOE_HEADER)
+    dedicated = convert.problem_of(named, "gfx950", 256, str(table))
+    _use(monkeypatch, [table], "override")
+    assert paths._unless_handed_back(fhmoe, {}) is fhmoe
+    assert _kernel(tuned_table.lookup(dedicated)) == named["kernelName1"]
+    key = tuned_plans.key_values(dedicated)[: len(tuned_plans.LOCAL_KEY_COLUMNS)]
+    assert dict(zip(tuned_plans.LOCAL_KEY_COLUMNS, key)) in tuned_table.fhmoe_keys()
+    with pytest.raises(ValueError, match="are both set"):
+        tuned_table.lookup(_problem(_row()))
     monkeypatch.delenv("AITER_CONFIG_FMOE")
     AITER_CONFIGS.get_config_file.cache_clear()
     _use(monkeypatch)
     assert paths.route_to_v2({}) is path and tuned_table.digest() == shipped_digest
     # The FHMoE and stage-2 FP8 variables: the calls the legacy code reads them for.
-    named = dict(zip(_FHMOE_HEADER.split(","), _FHMOE_FP8_ROW.split(",")))
-    table = _csv(tmp_path, "fhmoe.csv", [_FHMOE_FP8_ROW], _FHMOE_HEADER)
-    dedicated = convert.problem_of(named, "gfx950", 256, str(table))
     shipped_main = tuned_table.lookup(_problem(_row())).cells
     monkeypatch.setenv("AITER_CONFIG_FHMOE", str(table))
     AITER_CONFIGS.get_config_file.cache_clear()

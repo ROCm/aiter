@@ -993,9 +993,10 @@ def _check_variables(fhmoe=False):
 
 
 @cached
-def _active() -> tuple:
-    """The tables a key is looked up in, in order."""
-    _check_variables()
+def _active(fhmoe=False) -> tuple:
+    """The tables a key of a call is looked up in, in order (`fhmoe`: an FHMoE call,
+    for `_check_variables`)."""
+    _check_variables(fhmoe)
     files, mode = envs.tuned_table()
     if not files:
         return (_default(),)
@@ -1014,7 +1015,7 @@ def _cells(cells, fallback, problem, key) -> tuple:
     no row)."""
     found = cells.get(key)
     token = problem.shape.m
-    if problem.extras.get("tuned_table") is not None:
+    if _dedicated(problem):
         return found, token, found is not None
     if found is not None:
         return found, token, True
@@ -1053,7 +1054,7 @@ def _merged_cells(tables, problem, key) -> tuple:
     hit = exact(key)
     if hit is not None:
         return (*hit, token, True)
-    if problem.extras.get("tuned_table") is not None:
+    if _dedicated(problem):
         return None
     hit = agnostic(key)
     if hit is not None:
@@ -1071,15 +1072,19 @@ def _merged_cells(tables, problem, key) -> tuple:
     return None
 
 
+def _dedicated(problem) -> bool:
+    """Whether `problem` is a call of the FHMoE path (it names a dedicated table)."""
+    return problem.extras.get("tuned_table") is not None
+
+
 def lookup(problem) -> Found:
     """`problem`'s rows in the tables as one table (`_merged_cells`; the user's row of a
     key wins in override mode), with the tuner's rows of the first table that has any
     for the exact key. The tuner's rows are not looked up for a problem with a
     collective or a tail (the tuner tunes neither) and leave out comm_fused rows.
     Raises when a table cannot be read."""
-    _check_variables(fhmoe=problem.extras.get("tuned_table") is not None)
     key = tuned_plans.key_values(problem)
-    tables = _active()
+    tables = _active(_dedicated(problem))
     tuner = ()
     if problem.parallel is None and problem.tail is None:
         for table in tables:
@@ -1171,7 +1176,7 @@ def exact_cells(problem, **values):
     key = list(tuned_plans.key_values(problem)[:_LOCAL])
     for column, value in values.items():
         key[tuned_plans.LOCAL_KEY_COLUMNS.index(column)] = str(value)
-    for table in _active():
+    for table in _active(_dedicated(problem)):
         cells = table.cells.get(tuple(key))
         if cells is not None:
             return dict(cells)
@@ -1223,10 +1228,9 @@ def comm_tokens(local, tp, comm, add_shared, gpu_model) -> tuple:
 @cached
 def fhmoe_keys() -> tuple:
     """The FHMoE keys (dicts over `tuned_plans.LOCAL_KEY_COLUMNS`) of the tables."""
-    _check_variables(fhmoe=True)
     keys = {
         k[:_LOCAL]: None
-        for table in _active()
+        for table in _active(fhmoe=True)
         for k in [*table.cells, *table.tuner]
         if any(k[_MAIN:_LOCAL])
     }
