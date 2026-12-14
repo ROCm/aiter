@@ -3807,6 +3807,15 @@ def test_triton_unified_attn_deterministic_extend_rejects_gluon() -> None:
         _call_deterministic_extend(backend="gluon")
 
 
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+def test_triton_unified_attn_deterministic_extend_rejects_unverified_dtypes() -> None:
+    kv8 = torch.empty(4, 16, 8, 64, dtype=torch.bfloat16, device="cuda").to(e4m3_dtype)
+    with pytest.raises(NotImplementedError, match="bf16"):
+        _call_deterministic_extend(k=kv8, v=kv8)
+    with pytest.raises(NotImplementedError, match="bf16"):
+        _call_deterministic_extend(shuffled_kv_cache=True)
+
+
 def _prefill_batch(parts, key_cache, value_cache, window_size, sinks):
     """One extend per part: (q rows, kv_len, block-table row); max_seqlen_q >= 2."""
     device = key_cache.device

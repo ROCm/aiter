@@ -171,7 +171,8 @@ _DETERMINISTIC_MAX_SEQLEN_K = 2048
 _DETERMINISTIC_ARCHS = ("gfx950", "gfx942")
 # Deterministic prefill (max_seqlen_q > 1) runs the Triton 2d kernel with this one
 # config for every batch: a row's tiles and reduction order then follow only its own
-# position. Verified on gfx950 (bf16, head 64, sinks, sliding window 128 and full).
+# position. Verified on gfx950 with bf16 q and KV (heads 64 and 128, with and
+# without sinks, sliding window 128 and full attention).
 _DETERMINISTIC_PREFILL_ARCHS = ("gfx950",)
 _DETERMINISTIC_PREFILL_CONFIG = {
     "BLOCK_M": 128,
@@ -795,6 +796,16 @@ def unified_attention(
                 raise NotImplementedError(
                     "unified_attention(deterministic=True) runs prefill on the "
                     "Triton backend, without bidirectional_query_block"
+                )
+            if (
+                q.dtype != torch.bfloat16
+                or k.dtype != torch.bfloat16
+                or v.dtype != torch.bfloat16
+                or shuffled_kv_cache
+            ):
+                raise NotImplementedError(
+                    "unified_attention(deterministic=True) supports prefill with "
+                    "bf16 q and an unshuffled bf16 KV cache only"
                 )
             # The Gluon prefill kernels' results follow a row's place in its
             # query block, which follows the batch.
