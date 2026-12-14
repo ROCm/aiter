@@ -1667,7 +1667,9 @@ def test_chunk_opt_vk_prefill_metadata_does_not_add_specializations(monkeypatch)
         bounds = [0, *itertools.accumulate(seq_lens)]
         T, N = bounds[-1], len(seq_lens)
         q = torch.randn(1, T, H, D, dtype=dtype, device=device)
-        k = F.normalize(torch.randn(1, T, H, D, device=device), p=2, dim=-1).to(dtype)
+        k = F.normalize(
+            torch.randn(1, T, H, D, dtype=torch.float32, device=device), p=2, dim=-1
+        ).to(dtype)
         v = torch.randn(1, T, H, D, dtype=dtype, device=device)
         g = F.logsigmoid(torch.rand(1, T, H, dtype=dtype, device=device))
         beta = torch.rand(1, T, H, dtype=dtype, device=device).sigmoid()
