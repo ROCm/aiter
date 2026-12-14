@@ -193,6 +193,31 @@ def test_provided_output_keeps_raw_validation(invalid, monkeypatch):
         mha.fmha_fwd_fp8_varlen_asm(q, k, v, s, s, s, cu_q, cu_k, mq, mk, out=out)
 
 
+@pytest.mark.parametrize(
+    "seq_q,seq_k",
+    [
+        ([0, 0, 0], [0, 8192]),  # shorter cu_seqlens_k (prep reads index 2)
+        ([0, 0], [0, 8192, 16384]),  # longer cu_seqlens_k
+        ([[0, 0]], [[0, 8192]]),  # not 1-D
+        ([0], [0]),  # no sequence
+    ],
+)
+def test_invalid_sequence_metadata_keeps_raw_validation(seq_q, seq_k, monkeypatch):
+    """Sequence metadata the raw kernel rejects gets the same error with or without a split: the split builds its own
+    cu_seqlens, and its prep kernel reads cu_seqlens_k at every index of cu_seqlens_q.
+    """
+    q, k, v, s, _, _, mq, mk = _inputs(1, 64, 16384)
+    cu_q = torch.tensor(seq_q, device=q.device, dtype=torch.int32)
+    cu_k = torch.tensor(seq_k, device=q.device, dtype=torch.int32)
+    errors = []
+    for mode in ("0", "2"):
+        monkeypatch.setenv("AITER_FMHA_FP8_SPLIT_KV", mode)
+        with pytest.raises(RuntimeError, match="cu_seqlens") as error:
+            mha.fmha_fwd_fp8_varlen_asm(q, k, v, s, s, s, cu_q, cu_k, mq, mk)
+        errors.append(str(error.value))
+    assert errors[0] == errors[1]
+
+
 def test_empty_query_keeps_raw_dispatch(monkeypatch):
     """An empty q launches no prep program, so the split cu_seqlens would never be written."""
     _, k, v, s, _, cu_k, _, mk = _inputs(1, 64, 16384)
