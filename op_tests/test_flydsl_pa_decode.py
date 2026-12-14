@@ -2219,6 +2219,8 @@ _MXFP4_GFX1250_CASES = [
     # Cluster runs split a length bound below the context (16 one-tile runs
     # of 4096 tokens): the cluster's last CTA also runs the tiles past the
     # runs. Only tokens past 4096 carry V, so a dropped tail outputs 0.
+    # Both take wave dims: MTP4's 3 x 16 cluster CTAs, 4 query splits each,
+    # fit the CUs, so its positions split into 16-row CTAs.
     *[
         (
             f"mxfp4-{mode}-runs-short-bound",
@@ -2230,7 +2232,8 @@ _MXFP4_GFX1250_CASES = [
                 "pattern": "pool",
                 "pool": partial(_tail_pool, (8192, 6000, 4500), query_length, 32),
                 "cluster": 16,
-                "dims": query_length == 1,
+                "splits": query_length,
+                "dims": True,
                 "ref_mean_min": 0.1,
             },
         )
@@ -3042,6 +3045,15 @@ def _run_pa_decode_case(case, device, monkeypatch):
     def spy_tile(**kwargs):
         if case["query_splits"]:
             kwargs["query_splits"] = case["query_splits"]
+            # Wave dims run one 16-row M-tile a CTA; the host takes them for
+            # its own 16-row splits, not for larger forced ones.
+            rows = (
+                kwargs["query_length"]
+                // case["query_splits"]
+                * kwargs["query_group_size"]
+            )
+            if rows > 16:
+                kwargs["wave_dims"] = False
         compile_kwargs.append(kwargs)
         return compile_tile(**kwargs)
 

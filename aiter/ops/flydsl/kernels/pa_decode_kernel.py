@@ -146,12 +146,33 @@ MXFP4_GFX1250_STRICT_REFUSAL = (
 )
 
 
-def mxfp4_gfx1250_query_splits(query_length, query_group_size):
+def mxfp4_gfx1250_query_splits(
+    query_length,
+    query_group_size,
+    *,
+    num_compute_units=0,
+    num_seqs=0,
+    num_kv_heads=1,
+    live_tasks=0,
+    plan_free=False,
+    cluster_merge=0,
+):
     """Default gfx1250 MXFP4 query splits: each 16-row M-tile adds its Q,
     scores and outputs to the registers, so split MTP positions until a CTA
     holds at most MXFP4_GFX1250_ROWS rows. Its M-tiles share the tile's V
-    dequantization."""
-    return next(
+    dequantization.
+
+    Given ``num_compute_units`` and the call's grid (``num_seqs`` and
+    ``num_kv_heads``; ``plan_free``, a ``cluster_merge`` size, or the plan's
+    ``live_tasks`` for the reducer), MTP calls whose CTAs leave CUs idle
+    split further, to one 16-row M-tile a CTA, while those CTAs fit: idle CUs
+    run the splits side by side, each re-reading the KV and dequantizing its
+    V (G16 x MTP4 at B1 x 8k: 6.1 -> 4.5 us; B16 x 1k: 5.1 -> 4.1 us). Busy
+    grids keep the shared dequantization (B64 x 32k: 4 splits 0.67x). A
+    sequence (plan-free) or a cluster task a CTA splits within the CUs; the
+    reducer's tasks within half of them (G8 x MTP4 at B1 x 32k, 128 tasks
+    split in 2, ran 2% slower with cold KV)."""
+    splits = next(
         (
             splits
             for splits in (1, 2, 4)
@@ -160,6 +181,23 @@ def mxfp4_gfx1250_query_splits(query_length, query_group_size):
         ),
         max(s for s in (1, 2, 4) if query_length % s == 0),
     )
+    if not num_compute_units:
+        return splits
+    if plan_free:
+        ctas, bound = num_seqs * num_kv_heads, num_compute_units
+    elif cluster_merge:
+        ctas, bound = num_seqs * cluster_merge * num_kv_heads, num_compute_units
+    else:
+        ctas, bound = live_tasks * num_kv_heads, num_compute_units // 2
+    one_tile = next(
+        (
+            s
+            for s in (1, 2, 4)
+            if query_length % s == 0 and query_length // s * query_group_size <= 16
+        ),
+        splits,
+    )
+    return one_tile if one_tile > splits and ctas * one_tile <= bound else splits
 
 
 def mxfp4_gfx1250_resident_ctas(rows, num_compute_units):
@@ -1012,7 +1050,31 @@ def gfx1250_tile_traits(
             # One CTA for 33-64 rows: wave pairs split the rows, not the CTA.
             query_splits = 1
         if query_splits is None:
-            query_splits = mxfp4_gfx1250_query_splits(query_length, query_group_size)
+            # As pa_decode's MXFP4 path: the plan's live tasks are its
+            # partitions within the length bound and the MTP window.
+            tiles = work_capacity
+            if max_context_length is not None:
+                tiles = max(1, -(-max_context_length // KV_COMPUTE_BLOCK))
+                if sliding_window > 0:
+                    tiles = min(
+                        tiles,
+                        (sliding_window + query_length - 2 + KV_COMPUTE_BLOCK - 1)
+                        // KV_COMPUTE_BLOCK
+                        + 1,
+                    )
+            query_splits = mxfp4_gfx1250_query_splits(
+                query_length,
+                query_group_size,
+                num_compute_units=num_compute_units,
+                num_seqs=num_seqs,
+                num_kv_heads=num_kv_heads,
+                live_tasks=min(
+                    work_capacity,
+                    num_seqs * min(num_partitions, work_capacity, tiles),
+                ),
+                plan_free=plan_free,
+                cluster_merge=cluster_merge,
+            )
     if query_splits is None and nvfp4:
         query_splits = nvfp4_query_splits(query_length, query_group_size)
     if query_splits is None:

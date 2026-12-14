@@ -34,6 +34,7 @@ from .kernels.pa_decode_kernel import (
     MERGE_HEAD_DIM,
     MERGE_PARTITIONS,
     MXFP4_GFX1250_MAX_ROWS,
+    MXFP4_GFX1250_ROWS,
     MXFP4_GFX1250_STRICT_REFUSAL,
     compile_pa_decode_tile,
     gfx1250_tile_traits,
@@ -581,6 +582,27 @@ def _pa_decode_mxfp4(
         ):
             splits, rows = 1, query_length * group
             resident_ctas = mxfp4_gfx1250_resident_ctas(rows, num_compute_units)
+    # Split MTP whose CTAs leave CUs idle runs 16-row CTAs while they fit
+    # (mxfp4_gfx1250_query_splits): a sequence a CTA without a plan, a task a
+    # CTA in clusters of up to CLUSTER_PARTITIONS (those fit unshrunk), else
+    # the plan's live tasks on the reducer.
+    if gfx1250 and rows <= MXFP4_GFX1250_ROWS:
+        splits = mxfp4_gfx1250_query_splits(
+            query_length,
+            group,
+            num_compute_units=num_compute_units,
+            num_seqs=num_seqs,
+            num_kv_heads=num_kv_heads,
+            live_tasks=min(capacity, num_seqs * partitions),
+            plan_free=direct,
+            cluster_merge=(
+                min(partitions, CLUSTER_PARTITIONS)
+                if same_strides and 2 <= partitions <= CLUSTER_GROUPED_PARTITIONS
+                else 0
+            ),
+        )
+        rows = query_length * group // splits
+        resident_ctas = mxfp4_gfx1250_resident_ctas(rows, num_compute_units)
     cluster_size = min(partitions, CLUSTER_PARTITIONS)
     cluster_ctas = max(capacity, -(-2 * num_compute_units // num_kv_heads))
     if rows > 32:
