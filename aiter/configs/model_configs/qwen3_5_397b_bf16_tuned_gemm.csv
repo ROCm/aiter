@@ -184,3 +184,5 @@ gfx942,80,224,768,4096,False,torch.bfloat16,torch.bfloat16,False,False,torch,0,0
 gfx942,80,240,768,4096,False,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,68.9500,native,0.0,21.90,125.11
 gfx942,80,72,3072,4096,False,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,93.2930,native,0.0,19.42,280.81
 gfx942,80,96,4096,512,False,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,15.5580,native,0.0,25.88,326.46
+gfx942,80,232,768,4096,False,torch.bfloat16,torch.bfloat16,False,False,opus,4,6,24.679,opus_gemm_gfx942_splitk_legacy_512x128x128x64_2x4_16x16x16_0x0x0,0.0,59.14,346.38
+gfx942,80,88,4096,512,False,torch.bfloat16,torch.bfloat16,False,False,opus,1,0,10.1592,opus_gemm_gfx942_p1_256x64x64x64_2x2_16x16x16_0x0x0,0.0,36.33,492.69
