@@ -26,9 +26,11 @@ own ``SUPPORTED_DTYPES``, because gating on ``in DTYPE_MAP`` would let the
 16-bit kernel accept ``"fp8"`` and build a kernel that reads its inputs at the
 wrong width.
 
-What is NOT here is the dtype-specific body of each kernel: the attention
-cores, softmax, the gemms, the prologue/epilogue and the host entry points.
-The buffer managers are shared separately, from ``fmha_buffer_managers``.
+What is NOT here is the attention machinery itself -- the PV+QK gemm, softmax, the
+prologue, both compute cores and the gemm's free-WMMA-slot scheduler -- which both
+siblings share from ``fmha_fwd_prefill_m32x8_core``, nor the dtype-specific remainder
+of each kernel. The buffer managers are shared separately, from
+``fmha_buffer_managers``.
 """
 
 import functools
@@ -60,6 +62,7 @@ WAVE_SIZE = 32  # gfx1250 kernels run wave32
 NUM_WAVES = 8  # "m32x8" -- 8 waves per threadgroup
 BLOCK_SIZE = WAVE_SIZE * NUM_WAVES  # 256 threads
 WMMA_M = 16  # query rows per WMMA tile (the "m16" in m32x8)
+WMMA_N = 16  # kv rows per WMMA tile (the S^T=K@Q^T output's n_block-direction axis)
 # What one WMMA occupies the SIMD for. It issues in 1 cycle and holds the pipe for the
 # rest, which is the shadow anything placed in the gap after it runs under.
 WMMA_ISSUE_CYCLES = 8
