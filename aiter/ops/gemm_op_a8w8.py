@@ -3452,7 +3452,8 @@ def _load_mxfp8_bpreshuffle_tuned(tuned_file: str) -> dict:
 def _get_mxfp8_bpreshuffle_config(
     M: int, N: int, K: int, w_scale_block: str = _MXFP8_W_SCALE_BLOCK
 ):
-    """(libtype, kernelName, splitK) serving this shape and w_scale block.
+    """(libtype, kernelName, splitK, kid) serving this shape and w_scale block;
+    kid is the OPUS kid of a libtype "opus" result, else None.
 
     A FlyDSL tuned row wins (exact M, else a padded M, the walk
     get_CKGEMM_config makes); an untuned shape uses the FlyDSL heuristic.
@@ -3484,16 +3485,13 @@ def _get_mxfp8_bpreshuffle_config(
         )
     if gfx == "gfx950":
         if config is not None and config["libtype"] == "flydsl":
-            return "flydsl", str(config["kernelName"]), int(config["splitK"])
-        if (
-            config is not None
-            and config["libtype"] == "opus"
-            and _opus_mxfp8_kid(
+            return "flydsl", str(config["kernelName"]), int(config["splitK"]), None
+        if config is not None and config["libtype"] == "opus":
+            kid = _opus_mxfp8_kid(
                 M, N, K, str(config["kernelName"]), int(config["splitK"])
             )
-            is not None
-        ):
-            return "opus", str(config["kernelName"]), int(config["splitK"])
+            if kid is not None:
+                return "opus", str(config["kernelName"]), int(config["splitK"]), kid
         from .flydsl.mxscale_preshuffle_kernels import pick_mxfp8_kernel_name_gfx950
 
         name = pick_mxfp8_kernel_name_gfx950(M, N, K)
@@ -3501,9 +3499,10 @@ def _get_mxfp8_bpreshuffle_config(
             f"[gfx950] gemm_a8w8_mxfp8_bpreshuffle untuned M={M}, N={N}, K={K}, "
             f"w_scale {w_scale_block}; falling back to flydsl kernel '{name}'."
         )
-        return "flydsl", name, 1 if name is None else int(name.rsplit("_sk", 1)[1])
+        split_k = 1 if name is None else int(name.rsplit("_sk", 1)[1])
+        return "flydsl", name, split_k, None
     if config is not None and config["libtype"] == "flydsl":
-        return "flydsl", str(config["kernelName"]), 1
+        return "flydsl", str(config["kernelName"]), 1, None
     name = _mxfp8_32_fallback_kernel_name(M, N, K)
     if name is None:
         raise RuntimeError(
@@ -3513,7 +3512,7 @@ def _get_mxfp8_bpreshuffle_config(
         f"[gfx1250] gemm_a8w8_mxfp8_bpreshuffle untuned M={M}, N={N}, K={K}; "
         f"falling back to flydsl kernel '{name}'."
     )
-    return "flydsl", name, 1
+    return "flydsl", name, 1, None
 
 
 def gemm_a8w8_mxfp8_bpreshuffle_fake(
@@ -3580,7 +3579,7 @@ def gemm_a8w8_mxfp8_bpreshuffle(
     w_scale_block = _MXFP8_W_SCALE_BLOCK
     if gfx == "gfx950" and w_scale.dim() == 2:
         w_scale_block = mxscale_w_scale_block(tuple(w_scale.shape), N, K)
-    libtype, kernel_name, split_k = _get_mxfp8_bpreshuffle_config(
+    libtype, kernel_name, split_k, opus_kid = _get_mxfp8_bpreshuffle_config(
         M, N, K, w_scale_block
     )
     if gfx == "gfx950":
@@ -3599,7 +3598,7 @@ def gemm_a8w8_mxfp8_bpreshuffle(
                     XQ.contiguous(),
                     WQ.contiguous(),
                     dense,
-                    kid=_opus_mxfp8_kid(M, N, K, kernel_name, split_k=split_k),
+                    kid=opus_kid,
                     family="a8w8_mxfp8_bpreshuffle",
                     layout="bpreshuffle",
                     x_scale=x_scale,

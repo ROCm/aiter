@@ -196,7 +196,7 @@ def test_gemm(m, n, k, dtype=dtypes.bf16):
         dtype,
     )
     err = checkAllclose(ref, out.float(), msg=f"M={m} N={n} K={k}: ")
-    libtype, kernel_name, splitk = _get_mxfp8_bpreshuffle_config(m, n, k)
+    libtype, kernel_name, splitk, _ = _get_mxfp8_bpreshuffle_config(m, n, k)
     return {
         "libtype": libtype,
         "splitK": splitk,
@@ -497,7 +497,12 @@ def test_opus_route(m, n, k, kid, split_k):
         launched.append((kwargs["kid"], kwargs["split_k"]))
         return real_opus_gemm(*args, **kwargs)
 
-    gemm_op_a8w8._get_mxfp8_bpreshuffle_config = lambda *_: ("opus", name, split_k)
+    gemm_op_a8w8._get_mxfp8_bpreshuffle_config = lambda M, N, K, *_: (
+        "opus",
+        name,
+        split_k,
+        gemm_op_a8w8._opus_mxfp8_kid(M, N, K, name, split_k),
+    )
     opus_pkg.opus_gemm = spy
     try:
         out, us = run_gemm(xq, b, x_scale, w_scale)
@@ -530,7 +535,12 @@ def check_opus_route_fallbacks():
         return real_opus_gemm(*args, **kwargs)
 
     rows = []
-    gemm_op_a8w8._get_mxfp8_bpreshuffle_config = lambda *_: ("opus", inst.name, 1)
+    gemm_op_a8w8._get_mxfp8_bpreshuffle_config = lambda M, N, K, *_: (
+        "opus",
+        inst.name,
+        1,
+        gemm_op_a8w8._opus_mxfp8_kid(M, N, K, inst.name, 1),
+    )
     opus_pkg.opus_gemm = spy
     try:
         for case, m, want in (
