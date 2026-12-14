@@ -141,7 +141,8 @@ from aiter.moev2.segments.mxmoe import (  # noqa: F401
 from aiter.moev2.segments.opus import _opus_stage2_fp8_enabled
 
 # Re-exported for existing imports. Tests and benchmarks that override the sort flags or
-# helpers must patch aiter.moev2.segments.sort, which every caller below reads.
+# helpers must patch aiter.moev2.segments.sort, which every caller below reads (except a
+# rebinding of `_moe_sorting_impl` here, see `moe_sorting`).
 from aiter.moev2.segments.sort import (  # noqa: F401
     _FUSED_DECODE_SORT_QUANT_MAX_M,
     _FUSED_DECODE_SORT_QUANT_ROUTES,
@@ -159,7 +160,6 @@ from aiter.moev2.segments.sort import (  # noqa: F401
     _moe_prepare_unsorted_input,
     _moe_sorting_impl,
     _mxfp4_aux_instance_supported,
-    moe_sorting,
 )
 from aiter.moev2.shapes import (  # noqa: F401
     _PADDED_M_TIERS,
@@ -207,6 +207,29 @@ from aiter.presorted_moe import (  # noqa: F401  register_presorted_moe is publi
 )
 
 _SILU_VALUE = int(ActivationType.Silu)
+
+_SORT_IMPL = _moe_sorting_impl
+
+
+def moe_sorting(*args, **kwargs):
+    """`aiter.moev2.segments.sort.moe_sorting`. Code written before the sort moved there
+    rebinds `aiter.fused_moe._moe_sorting_impl`; that still takes effect, with a warning,
+    for the legacy callers of this function, not inside a v2 call (#9070). It is not a
+    supported API."""
+    if _moe_sorting_impl is not _SORT_IMPL and not moev2_hooks.on_v2():
+        _warn_sort_impl_rebound()
+        kwargs["impl"] = _moe_sorting_impl
+    return moev2_sort.moe_sorting(*args, **kwargs)
+
+
+@functools.cache
+def _warn_sort_impl_rebound():
+    logger.warning(
+        "aiter.fused_moe._moe_sorting_impl is rebound. This is not a supported API: it "
+        "takes effect only for the legacy MoE path (not with AITER_MOEV2) and will be "
+        "removed when aiter.moev2 replaces that path. See "
+        "https://github.com/ROCm/aiter/issues/9070 for the supported alternative."
+    )
 
 
 def swiglu_limit_tag(swiglu_limit):
@@ -5219,10 +5242,12 @@ def get_2stage_cfgs(
         _min_split_k = 2 if swiglu_mxfp4_bf16_cktile else 1
         _split_k = max(int(ksplit), _min_split_k)
         _cktile_block_m = 16 if token < 2048 else 32 if token < 16384 else 64
+        # CK-Tile skips the last n_pad_zeros rows of w1: only up's pad on "standard"
+        _n_pad_halves = 2 if use_g1u1 and not swiglu_mxfp4_bf16_cktile else 1
         return MOEMetadata(
             functools.partial(
                 cktile_moe_stage1,
-                n_pad_zeros=intermediate_pad // 64 * 64 * (2 if use_g1u1 else 1),
+                n_pad_zeros=intermediate_pad // 64 * 64 * _n_pad_halves,
                 k_pad_zeros=hidden_pad // 128 * 128,
                 activation=activation,
                 split_k=_split_k,
