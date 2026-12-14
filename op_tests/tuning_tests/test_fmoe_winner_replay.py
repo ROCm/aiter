@@ -114,7 +114,7 @@ class TestFmoeWinnerReplay(unittest.TestCase):
 
         from aiter import ActivationType, QuantType, dtypes
         from aiter.fused_moe import AsmMoeMode
-        from aiter.tuning.moe import fused_moe
+        from aiter.tuning.moe import fused_moe, inputs
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
 
         cls.ActivationType = ActivationType
@@ -125,6 +125,7 @@ class TestFmoeWinnerReplay(unittest.TestCase):
         cls.torch = torch
         cls.gemm_moe_tune = gemm_moe_tune
         cls.fused_moe = fused_moe
+        cls.inputs = inputs
         cls.shape = cls.make_shape(token=32)
         cls.other_shape = cls.make_shape(token=64)
 
@@ -203,6 +204,10 @@ class TestFmoeWinnerReplay(unittest.TestCase):
                 self.args.profile_file = ""
             with (
                 mock.patch.object(self.fused_moe, "AITER_ROOT_DIR", root),
+                # The shapes are gfx950's; _is_a8w4_g942 reads the real GPU.
+                mock.patch.object(
+                    self.inputs, "get_gfx_runtime", return_value="gfx950"
+                ),
                 mock.patch.dict(os.environ, env, clear=True),
                 mock.patch("aiter.test_common.run_perftest", fake_perftest),
                 mock.patch.object(torch, "randn"),

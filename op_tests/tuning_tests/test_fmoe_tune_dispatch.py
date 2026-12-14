@@ -96,7 +96,7 @@ class TestFmoeTuneDispatch(unittest.TestCase):
 
         from aiter import ActivationType, QuantType, dtypes
         from aiter.fused_moe import AsmMoeMode
-        from aiter.tuning.moe import fused_moe
+        from aiter.tuning.moe import fused_moe, inputs
         from aiter.tuning.moe.backends import (
             asm_1stage,
             asm_stage1,
@@ -113,6 +113,7 @@ class TestFmoeTuneDispatch(unittest.TestCase):
         cls.torch = torch
         cls.gemm_moe_tune = gemm_moe_tune
         cls.fused_moe = fused_moe
+        cls.inputs = inputs
         cls.backends_common = common
         cls.backend_asm_stage1 = asm_stage1
         cls.backend_asm_1stage = asm_1stage
@@ -693,6 +694,8 @@ class TestFmoeTuneDispatch(unittest.TestCase):
             mock.patch.object(
                 self.backend_asm_1stage, "get_gfx", return_value="gfx950"
             ),
+            # _is_a8w4_g942 reads the real GPU, not get_gfx().
+            mock.patch.object(self.inputs, "get_gfx_runtime", return_value="gfx950"),
             mock.patch.object(self.fused_moe, "mp_tuner", fake_mp),
             mock.patch.dict(os.environ, cleaned, clear=True),
             contextlib.redirect_stdout(io.StringIO()),
