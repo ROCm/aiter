@@ -32,57 +32,20 @@ WORLD = 8
 WAVE = 64
 NB = 1024  # signal slots per rank (max workgroups)
 START_OFF, END_OFF, CNT_OFF = 0, NB * WORLD, 2 * NB * WORLD
-GBAR_OFF = 2 * NB * WORLD + NB  # grid-barrier counter of the fused kernel
-# per-row ready flags of the fused kernel's pipe mode: [slot][owner rank][owned row], pushed by the owner
-ROWF_OFF, ROWF_SLOTS, ROWF_ROWS = GBAR_OFF + 64, 16, 4096
-# per-slot "reduce-scatter done" arrival counters of the fused kernel's sync1 mode
-DONE_OFF = ROWF_OFF + ROWF_SLOTS * WORLD * ROWF_ROWS
-# per-logical-row "gathered" flags of the fused kernel's ag mode: [slot][row], set by a local copier workgroup
-AGF_OFF, AGF_SLOTS, AGF_ROWS = DONE_OFF + 64, 16, 16384
-# per-(reduce-scatter workgroup, part, source rank) copy-in ready flags of the fused kernel's cpin mode
-CPF_OFF, CPF_WGS, CPF_Q = AGF_OFF + AGF_SLOTS * AGF_ROWS, 512, 16
+GBAR_OFF = (
+    2 * NB * WORLD + NB
+)  # grid-barrier counters of the fused kernel, one per slot (64)
+# The cpq and p2d words below keep the addresses the fused kernel was tuned with, far from the barrier counters and
+# from each other: packing them right after the barrier counters measured 1.0-1.6 us slower per call at 1024-2048
+# tokens (TP8, MI355X, ABBA).
+CHQ_MAX = 16
 # cpq (in-kernel chunked copy-in): per-slot call epoch, per-(slot, chunk) local arrival counters, per-(slot, chunk,
 # source rank) chunk-ready flags pushed by the source's last copier
-CHE_OFF = CPF_OFF + CPF_WGS * CPF_Q * WORLD
-CHQ_MAX = 16
+CHE_OFF = 869504
 CHC_OFF = CHE_OFF + 64
 CHF_OFF = CHC_OFF + 64 * CHQ_MAX
-# own (per-owner readiness instead of the end sync + grid barrier): per-slot call counter, per-(slot, chunk, source
-# rank) chunk-ready flags of own's cpq, per-(slot, owner rank, reduce-scatter workgroup) "reduce-scatter done" flags
-# pushed by the owner, per-(slot, bpre helper) "bank partials done" flags
-OWN_RS, OWN_H = 256, 1024
-OWN_SLOTS = 256  # slots of the own=2/4 counters (own=1/3's flag arrays: 64)
-SCNT_OFF = CHF_OFF + 64 * CHQ_MAX * WORLD
-OCHF_OFF = SCNT_OFF + OWN_SLOTS
-OWNF_OFF = OCHF_OFF + OWN_SLOTS * CHQ_MAX * WORLD
-HF_OFF = OWNF_OFF + 64 * WORLD * OWN_RS
-# gs (gather stream on top of own): per-(slot, copier workgroup) progress word epoch * 1024 + chunks done
-GP_OFF = HF_OFF + 64 * OWN_H
-# ts (diagnostic): per-workgroup s_memrealtime stamps of the fused kernel, [workgroup][8 events] i64 (word offset even)
-TS_OFF, TS_EV = GP_OFF + 64 * OWN_RS, 8
-# own=2: per-(slot, owner rank) reduce-scatter arrival counters (remote atomics by the owner's reduce-scatter
-# workgroups), per-slot helper arrival counter, per-(slot, chunk) gs copier arrival counters
-OCNT_OFF = TS_OFF + NB * TS_EV * 2
-HCNT_OFF = OCNT_OFF + OWN_SLOTS * WORLD
-GCNT_OFF, GCNT_Q = HCNT_OFF + OWN_SLOTS, 1024
-# gsd: per-slot work-grab counter of the gs copiers (dynamic chunk items)
-GRAB_OFF = GCNT_OFF + OWN_SLOTS * GCNT_Q
-# rsd: per-slot work-grab counter of the reduce-scatter workgroups (dynamic iteration items)
-RGRAB_OFF = GRAB_OFF + OWN_SLOTS
-# own's cpq chunk arrival counters (own slots; reset by the last copier of a chunk)
-OCHC_OFF = RGRAB_OFF + OWN_SLOTS
-# ovl: per-(slot, owner rank) threshold arrival counters on every rank (remote atomics: a reduce-scatter workgroup of
-# the owner adds 1 once all its items below the last ovl chunks are complete)
-ATH_OFF = OCHC_OFF + OWN_SLOTS * CHQ_MAX
-# pm (production form of own=2/4's dynamic-work counters): two banks per slot of the gsd / rsd grab counters and the
-# gs per-chunk counters, picked by the call epoch's parity; call e zeroes bank (e + 1) % 2 (last used by call e - 1,
-# finished on this rank), so every call counts from zero whatever its M
-PGRAB_OFF = ATH_OFF + OWN_SLOTS * WORLD
-PRGRAB_OFF = PGRAB_OFF + OWN_SLOTS * 2
-PGCNT_OFF = PRGRAB_OFF + OWN_SLOTS * 2
-# p2d (dynamic phase-2 rows of the fused kernel): per-slot (grab counter, done counter), local, zeroed by the last
-# workgroup of every call
-P2D_OFF = PGCNT_OFF + OWN_SLOTS * 2 * GCNT_Q
+# p2d (dynamic phase-2 rows): per-slot (grab counter, done counter), local, zeroed by the last workgroup of a call
+P2D_OFF = 1937600
 FLAG_WORDS = P2D_OFF + 64 * 2
 
 
