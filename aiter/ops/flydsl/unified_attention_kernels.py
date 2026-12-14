@@ -56,8 +56,9 @@ def is_flydsl_available(device_index: int) -> bool:
 # _SUBPAGE_SIZES pages (vLLM ROCM_AITER_FA's 16), each tile then spanning several.
 _PAGE_SIZE = 64
 
-# Head dim is fixed by the kernel (it raises on anything else).
+# Head dims the kernel builds: 128 everywhere, 256 only on the packed BN64 body over the linear cache.
 _HEAD_DIM = 128
+_PACKED_HEAD_DIMS = (128, 256)
 
 # Vectorization width of the shuffled 5D KV cache: 16 fp8 elements = one
 # 128-bit dwordx4.
@@ -164,6 +165,7 @@ def _get_kernel(
     interleaved: bool = False,
     kv_strides: tuple | None = None,
     kv_page_size: int = _PAGE_SIZE,
+    head_dim: int = _HEAD_DIM,
 ):
     """Cache only build-time specializations, not runtime batch/sequence sizes.
 
@@ -185,7 +187,7 @@ def _get_kernel(
     )
     return build_flash_attn_dualwave_swp_fp8_module(
         num_heads=num_heads,
-        head_dim=_HEAD_DIM,
+        head_dim=head_dim,
         num_kv_heads=num_kv_heads,
         causal=causal,
         varlen=True,
@@ -463,7 +465,7 @@ def _shapes_ok(
     if k.shape[0] != v.shape[0]:
         return False
     if not shuffled_kv_cache and (
-        k.shape[2:] != (num_kv_heads, _HEAD_DIM)
+        k.shape[2:] != (num_kv_heads, q.shape[2])
         or k.shape[1] not in (_PAGE_SIZE, *_SUBPAGE_SIZES)
     ):
         return False
@@ -668,9 +670,19 @@ def _as_1d_descale(d):
     return d
 
 
-def _geometry_ok(head_size, num_query_heads, num_kv_heads) -> bool:
-    """Fixed head dim and integral GQA (cu_seqlens length is owned by _shapes_ok)."""
-    return head_size == _HEAD_DIM and num_query_heads % num_kv_heads == 0
+def _geometry_ok(
+    head_size, num_query_heads, num_kv_heads, shuffled_kv_cache=False
+) -> bool:
+    """Supported head dim and integral GQA (cu_seqlens length is owned by _shapes_ok)."""
+    if num_query_heads % num_kv_heads:
+        return False
+    if head_size == _HEAD_DIM:
+        return True
+    return (
+        head_size in _PACKED_HEAD_DIMS
+        and not shuffled_kv_cache
+        and num_query_heads // num_kv_heads in _PACKED_BN64_GROUPS
+    )
 
 
 def _no_unsupported_features(
@@ -739,7 +751,7 @@ def _supported(
         and _page_geometry_ok(block_size, max_seqlen_k, shuffled_kv_cache)
         and _dtypes_ok(q, k, v, out, cu_seqlens_q, seqused_k, block_table)
         and _descales_ok(q_descale, k_descale, v_descale)
-        and _geometry_ok(head_size, num_query_heads, num_kv_heads)
+        and _geometry_ok(head_size, num_query_heads, num_kv_heads, shuffled_kv_cache)
         and _no_unsupported_features(
             softcap, alibi_slopes, qq_bias, q_scales, output_scale
         )
@@ -861,6 +873,7 @@ def flydsl_unified_attention(
     ):
         return None
     block_table = block_table[:num_seqs]
+    head_size = q.shape[2]
     page_size = _PAGE_SIZE if shuffled_kv_cache else k.shape[1]
     num_query_heads = q.shape[1]
     group = num_query_heads // num_kv_heads
@@ -961,6 +974,7 @@ def flydsl_unified_attention(
             packed_bn64=packed_bn64,
             kv_strides=kv_strides,
             kv_page_size=page_size,
+            head_dim=head_size,
             **bn64_key,
         )
         q_flat, out_flat = _as_i8(q).reshape(-1), out.reshape(-1)
@@ -974,7 +988,7 @@ def flydsl_unified_attention(
             out_flat,
             num_seqs,
             int(max_seqlen_q),
-            num_kv_heads * _HEAD_DIM if kv_strides is None else kv_strides[1],
+            num_kv_heads * head_size if kv_strides is None else kv_strides[1],
             q.stride(0),
             softmax_scale=float(softmax_scale),
             seq_len_kv=int(max_seqlen_k),
