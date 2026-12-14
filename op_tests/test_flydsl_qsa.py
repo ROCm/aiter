@@ -2680,7 +2680,7 @@ def main():
         "--kv-page-size",
         type=int,
         nargs="*",
-        default=[64],
+        default=[64, 16],
         help="Page size of the Flash-Next K and V caches, in tokens.",
     )
     parser.add_argument(
