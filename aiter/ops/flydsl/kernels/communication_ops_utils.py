@@ -70,6 +70,7 @@ __all__ = [
     "spin_until_ge_i32_system",
     "spin_until_ge_i64",
     "spin_until_gt_i32",
+    "spin_until_reached_i32",
     "spin_until_reached_i32_agent",
     "spin_until_shifted_eq_i64",
     "store_i32_global_agent_release",
@@ -465,28 +466,43 @@ def spin_until_ge_i32_agent(addr_i64, val, *, sleep=True):
     return cur
 
 
+def _load_i32_counter(addr_i64, system, acquire):
+    if system:
+        return fx.Int32(load_i32_global_system(addr_i64, acquire=acquire))
+    return fx.Int32(load_i32_global_agent(addr_i64))
+
+
+@flyc.jit
+def spin_until_reached_i32(
+    addr_i64, target, *, system=False, acquire=False, max_iters=0
+):
+    """Spin until the i32 counter at ``addr_i64`` reaches ``target``, for a counter that is
+    never reset and wraps at 2**32 as ``target`` does: the wait compares their difference,
+    which stays within 2**31 of the target. The counter is agent-visible, or with ``system``
+    system-visible (one that a peer or a copy engine writes), where ``acquire`` makes every
+    poll an acquire. ``max_iters`` > 0 (compile-time, debug) traps the device after that
+    many polls, so a missing producer fails instead of hanging; 0 emits no counter."""
+    target = fx.Int32(target)
+    cur = _load_i32_counter(addr_i64, system, acquire)
+    if fx.const_expr(max_iters > 0):
+        polls = fx.Int32(0)
+        while cur - target < fx.Int32(0):
+            polls = polls + fx.Int32(1)
+            if polls >= fx.Int32(max_iters):
+                _device_trap()
+            fx.rocdl.s_sleep(1)
+            cur = _load_i32_counter(addr_i64, system, acquire)
+    else:
+        while cur - target < fx.Int32(0):
+            # FlyDSL has no typed sleep API; this wrapper emits s_sleep in the ISA.
+            fx.rocdl.s_sleep(1)
+            cur = _load_i32_counter(addr_i64, system, acquire)
+
+
 @flyc.jit
 def spin_until_reached_i32_agent(addr_i64, target):
-    """Spin until the agent-visible i32 counter at ``addr_i64`` reaches ``target``, for a
-    counter that is never reset and wraps at 2**32 as ``target`` does: the wait compares
-    their difference, which stays within 2**31 of the target."""
-    target = fx.Int32(target)
-    cur = fx.Int32(load_i32_global_agent(addr_i64))
-    while cur - target < fx.Int32(0):
-        # FlyDSL has no typed sleep API; this wrapper emits s_sleep in the ISA.
-        fx.rocdl.s_sleep(1)
-        cur = fx.Int32(load_i32_global_agent(addr_i64))
-
-
-@flyc.jit
-def spin_until_reached_i32_system(addr_i64, target, *, acquire=False):
-    """``spin_until_reached_i32_agent`` for a system-visible counter, one that a peer or a
-    copy engine writes; ``acquire`` makes every poll an acquire."""
-    target = fx.Int32(target)
-    cur = fx.Int32(load_i32_global_system(addr_i64, acquire=acquire))
-    while cur - target < fx.Int32(0):
-        fx.rocdl.s_sleep(1)
-        cur = fx.Int32(load_i32_global_system(addr_i64, acquire=acquire))
+    """``spin_until_reached_i32`` on an agent-visible counter."""
+    spin_until_reached_i32(addr_i64, target)
 
 
 @flyc.jit
