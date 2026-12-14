@@ -14,6 +14,11 @@ for every ``.py`` below it. The file that creates a cache is always one of
 its sources, and so are ``COMMON_SOURCES``; ``COMMON_ENV`` are inputs of every
 cache.
 
+``WARM_UP_MODULES`` lists the replay modules no build runs (other than the
+GEMM one, whose tuned shapes the runtime warms up one by one), with the caches
+each fills: the first launch that finds no entry of one on disk runs that
+replay for the device (``aiter/ops/flydsl/aot_warm_up.py``).
+
 A file or a variable that is missing here invalidates nothing. A prebuild and
 ``tests/test_flydsl_aot_launch.py`` raise for the omissions they can see: a
 declared file under ``kernels/`` that imports an undeclared one, and a
@@ -72,6 +77,7 @@ ENV_NOT_CODE = frozenset(
         # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
         # its own factory arguments (v41_shared, its tile, shared_add).
         "AITER_MEGA_SHARED_IN",
+        "AITER_MEGA_SHARED_PLAN",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -88,6 +94,7 @@ _A16WMIX_MOE = (
     "kernels/mxfp4_gemm_common.py",
 )
 _GFX942_MOE = ("kernels/moe_gemm_2stage/gfx9_fp8",)
+_LAYERNORM = ("kernels/layernorm.py",)
 _MXSCALE_GEMM = (
     "gemm_a8w8_mxfp8_8wave.py",
     "gemm_tune/flydsl_gemm_mxscale_preshuffle_common.py",
@@ -169,11 +176,23 @@ AOT_CACHES = {
             "kernels/mfma_preshuffle_pipeline.py",
         ),
     },
+    "gemm_a6w6_4wave": {
+        "sources": (
+            "kernels/gemm_a8w8_8wave.py",
+            "kernels/mfma_preshuffle_pipeline.py",
+            "kernels/gemm_a6w6_4wave.py",
+        ),
+    },
     "gemm_a8w8_int8_4wave": {
         "sources": (
             "kernels/gemm_a8w8_8wave.py",
             "kernels/mfma_preshuffle_pipeline.py",
             "kernels/gemm_a8w8_int8_4wave.py",
+            "kernels/qk_prep_epilogue.py",
+            "kernels/qk_prep.py",
+            "kernels/dpp_utils.py",
+            "kernels/gemm_hooks.py",
+            "kernels/communication_ops_utils.py",
         ),
     },
     "mxscale_preshuffle_gemm": {
@@ -194,7 +213,17 @@ AOT_CACHES = {
         ),
     },
     "gemm_a8w8_mxfp8_4wave": {
-        "sources": ("kernels/mxfp8_gemm_4wave.py",),
+        "sources": (
+            "kernels/mxfp8_gemm_4wave.py",
+            # the fused-quant epilogue (batched wo_a)
+            "kernels/dpp_utils.py",
+            "kernels/quant_utils.py",
+            "../../utility/mx_types.py",
+        ),
+    },
+    "gemm_a8w8_mxfp8_kwave": {
+        # the MFMA / operand helpers come from the QKV front chain
+        "sources": ("kernels/mxfp8_gemm_kwave_decode.py", *_QKV_FRONT),
     },
     "gemm_a16w16_ring_gfx950": {},
     "gemm_a16w16_cat_x_ring_gfx950": {
@@ -249,6 +278,7 @@ AOT_CACHES = {
     "gemm_a16w16_tdm_gfx1250": {
         "sources": (
             "kernels/gemm_a16w16_tdm_gfx1250.py",
+            "kernels/act.py",
             "kernels/gemm_a16w16_gfx950_utils.py",
             "kernels/gemm_a16w16_kernel_gfx1250.py",
             "kernels/communication_ops_utils.py",
@@ -300,6 +330,7 @@ AOT_CACHES = {
     },
     "mxmoe_gemm2": {
         "sources": (
+            "kernels/mxmoe_dispatcher.py",
             "kernels/mxmoe_gemm_v2.py",
             "kernels/mxfp4_gemm_common.py",
             "kernels/dpp_utils.py",
@@ -370,12 +401,25 @@ AOT_CACHES = {
     "moe_topids_to_rows": {},
     "moe_topids_to_rows_lds": {},
     "moe_contiguous_psum_remap": {
-        "sources": ("kernels/moe_route_maps.py",),
+        "sources": (
+            "kernels/dpp_utils.py",
+            "kernels/moe_route_maps.py",
+            "kernels/topk/topk_common.py",
+        ),
     },
     "moe_route_psum_fused": {
-        "sources": ("kernels/moe_route_maps.py",),
+        "sources": (
+            "kernels/dpp_utils.py",
+            "kernels/moe_route_maps.py",
+            "kernels/topk/topk_common.py",
+        ),
     },
     "moe_scatter_copy_preshuffle_scale": {},
+    # Norm
+    "layernorm": {"sources": _LAYERNORM},
+    "layernorm_add": {"sources": _LAYERNORM},
+    "layernorm_smoothquant": {"sources": _LAYERNORM},
+    "layernorm_add_smoothquant": {"sources": _LAYERNORM},
     # Attention, GDN, conv3d
     "pa_decode_plan": {},
     "chunk_gated_delta_h": {
@@ -508,4 +552,48 @@ AOT_CACHES = {
             "kernels/flydsl_dispatch_combine_intranode_kernel.py",
         ),
     },
+}
+
+# The replay modules under ``aiter/aot/flydsl`` that no build runs (a build
+# runs the MoE replays and ``common.AOT_MODULES``), other than those whose
+# tuned shapes are warmed up at their lookups
+# (``common.SHAPE_WARM_UP_MODULES``: GEMM). Each is run the first time
+# a process needs what it builds, for its device
+# (``aiter/ops/flydsl/aot_warm_up.py``):
+#
+# * ``caches``: the AOT caches it fills. The first launch that finds no entry
+#   of one on disk runs it.
+# * ``table``: the ``AITER_CONFIGS`` attribute naming the tuned table it
+#   replays the rows of. Without one it replays its own job list, which has
+#   jobs for ``archs`` (kernel families) only.
+# * ``jit``: it fills FlyDSL's own cache, for an op that has no AOT cache; the
+#   op asks for it itself.
+WARM_UP_MODULES = {
+    "pa_decode_plan": {
+        "caches": ("pa_decode_plan",),
+        "archs": ("gfx942", "gfx950", "gfx1250"),
+    },
+    "chunk_gdn_h": {
+        "caches": ("chunk_gated_delta_h",),
+        "table": "AITER_CONFIG_GDN_K5_OPT_FILE",
+    },
+    "gdn_fused_prefill": {"caches": ("gdn_fused_prefill",), "archs": ("gfx950",)},
+    "fmha_fp8": {"caches": ("flash_attn_fp8_gfx950",), "archs": ("gfx950",)},
+    "conv": {
+        "caches": (
+            "conv3d_implicit_gfx950",
+            "conv3d_implicit_gfx1250",
+            "conv3d_transpose_ncdhw_ndhwc",
+        ),
+        "table": "AITER_CONFIG_CONV3D_BF16_FILE",
+    },
+    "qkv_front": {
+        "caches": (
+            "qkv_chain_cooperative",
+            "qkv_reduce_insert",
+            "mxfp8_gemm_decode_splitk",
+        ),
+        "archs": ("gfx950",),
+    },
+    "unified_attention": {"caches": (), "jit": True, "archs": ("gfx950",)},
 }

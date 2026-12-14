@@ -1013,9 +1013,10 @@ class FlyQuickAllReduceRMSNorm:
         gemma_norm: bool = False,
         out=None,
         residual_out=None,
+        mxfp8: bool = False,
     ) -> bool:
-        """Whether ``allreduce_rmsnorm`` would serve this call now (``out`` / ``residual_out`` are the
-        caller's destinations, if any). Never raises.
+        """Whether ``allreduce_rmsnorm`` (``mxfp8``: ``allreduce_rmsnorm_mxfp8``) would serve this call now
+        (``out`` / ``residual_out`` are the caller's destinations, if any). Never raises.
 
         The mesh and the ring serve any call their geometry has a build for. A
         registered schedule serves only ``gemma_norm`` calls recorded inside
@@ -1023,9 +1024,9 @@ class FlyQuickAllReduceRMSNorm:
         cover."""
         eng = self._registered_engine
         if eng is None:
-            return True
+            return not mxfp8
         return bool(gemma_norm) and eng.accepts(
-            inp, residual_in, weight, out, residual_out
+            inp, residual_in, weight, out, residual_out, mxfp8=mxfp8
         )
 
     # -- engine construction -------------------------------------------------
@@ -1559,6 +1560,14 @@ class FlyQuickAllReduceRMSNorm:
             None,
         )
 
+    def allreduce_rmsnorm_mxfp8(self, inp, residual_in, weight, eps, *, stream=None):
+        """``(codes, scales, residual_out)``: Gemma ``allreduce_rmsnorm``'s output as group-32 MXFP8 (E4M3 codes,
+        row-major E8M0 scales), in the same launch. The registered (``pull``) schedule only; check ``accepts(...,
+        gemma_norm=True, mxfp8=True)`` first."""
+        return self._registered_engine.allreduce_rmsnorm_mxfp8(
+            inp, residual_in, weight, eps, stream=stream
+        )
+
     def allreduce_rmsnorm_mxfp4(
         self,
         inp,
@@ -1663,7 +1672,14 @@ class FlyQuickAllReduceRMSNorm:
         }
         return [key for key in self._by_cfg if key in picked]
 
-    def preload(self, hidden: int, *, payload_range=None, mxfp4: bool = False) -> None:
+    def preload(
+        self,
+        hidden: int,
+        *,
+        payload_range=None,
+        mxfp4: bool = False,
+        mxfp8: bool = False,
+    ) -> None:
         """Build hidden dim and JIT-compile its engine binaries and load them
         onto the device, without launching any of them.
 
@@ -1677,11 +1693,14 @@ class FlyQuickAllReduceRMSNorm:
         it with the same widths in the same order. The compile itself is local.
         ``FlyDSLAllReduceRMSNorm`` calls it via ``preload_fly_engines`` to keep
         the JIT and the module load off the first real call, which may be
-        inside a HIP graph capture.
+        inside a HIP graph capture. ``mxfp8``: the registered (``pull``) schedule
+        also builds its MXFP8-output kernels (``allreduce_rmsnorm_mxfp8``).
         """
         hidden = int(hidden)
         if self._registered_engine is not None:
-            self._registered_engine.preload(hidden, payload_range=payload_range)
+            self._registered_engine.preload(
+                hidden, payload_range=payload_range, mxfp8=mxfp8
+            )
             return
         self._build_hidden(hidden, mxfp4)
         if payload_range is None:
