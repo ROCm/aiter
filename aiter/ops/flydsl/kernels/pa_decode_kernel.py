@@ -1283,12 +1283,14 @@ def compile_gfx1250_pa_decode(t):
     elif t.quant_output and (
         not (t.direct_output or t.cluster_merge)
         or t.merge_partitions
-        or t.query_splits != 1
+        or (t.query_splits != 1 and t.compute_dtype != "fp8")
         or t.cluster_seqs != 1
     ):
+        # A query split gives a CTA whole query positions (tokens); the FP8
+        # K/V epilogues place them at the split's first position.
         raise ValueError(
             'quant_dtype "fp8" requires the direct or cluster_merge output, one '
-            "query split and one sequence per cluster"
+            "query split unless the K/V are FP8, and one sequence per cluster"
         )
     if not (t.store_output or t.quant_output):
         raise ValueError("store_output=False requires quant_dtype")

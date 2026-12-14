@@ -76,11 +76,15 @@ def _store_quantized(ctx, mem, merge, final, state_stride=None, scale=None):
             [fx.Float32(inv if scale is None else inv * scale)], dtype=fx.Float32
         ).broadcast_to(8)
         row = row + ctx.lane16
+        output_row = row
+        if const_expr(t.query_splits > 1):
+            # A query split's rows start at its first query position.
+            output_row = ctx.query_begin * t.query_group_size + row
         tiles.append(
             (
                 row,
                 [(final[i] * norm).to(t.q_dtype) for _, i in chunks],
-                [merge.output_offset(row, d + ctx.half * 8) for d, _ in chunks],
+                [merge.output_offset(output_row, d + ctx.half * 8) for d, _ in chunks],
             )
         )
     ctx.quant.store_cta(

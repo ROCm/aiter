@@ -453,7 +453,8 @@ class Gfx1250OutputQuant:
 
     A token is one query position of a sequence: ``query_group_size`` rows of
     ``head_dim`` values. pa_decode fuses the quant only for one KV head, so a
-    CTA or a cluster owns every row of its tokens. Owners round their final
+    CTA or a cluster owns every row of its tokens; a query split (FP8 K/V)
+    gives each CTA whole query positions. Owners round their final
     values to the output dtype in registers, so the FP8 bytes and descale
     equal the separate per-token quant of the stored output.
 
@@ -591,8 +592,14 @@ class Gfx1250OutputQuant:
             leader = (row % g == 0) & (lane < 16) & (part == 0)
             if const_expr(valid[i] is not None):
                 leader = leader & valid[i]
+            first = seq * t.query_length
+            if const_expr(t.query_splits > 1):
+                # A query split's tokens start at its first query position.
+                first = first + fx.Int32(gpu.block_id("y")) % t.query_splits * (
+                    t.query_length // t.query_splits
+                )
             self._finish(
-                seq * t.query_length + token,
+                first + token,
                 leader,
                 token_max,
                 valid[i],

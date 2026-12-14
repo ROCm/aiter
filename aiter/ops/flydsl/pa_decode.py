@@ -195,16 +195,20 @@ def _fuses_quant_output(
     tokens, so the one-partition direct and the cluster-merge outputs quantize
     in their epilogue. More KV heads spread a token over separate CTAs (grid
     y); the last-arriver merge, clusters shared by several sequences
-    (``cluster_seqs > 1``) and query-split tiles are not fused.
+    (``cluster_seqs > 1``) and the query-split tiles of other K/V formats are
+    not fused. A query split gives each CTA whole query positions, so FP8 K/V
+    tiles still hold every row of their tokens.
     """
-    return bool(
+    if not (
         tile_options["num_kv_heads"] == 1
         and (
             (tile_options["direct_output"] and tile_options["num_partitions"] == 1)
             or (cluster_merge and cluster_seqs == 1)
         )
-        and gfx1250_tile_traits(**tile_options).query_splits == 1
-    )
+    ):
+        return False
+    traits = gfx1250_tile_traits(**tile_options)
+    return traits.query_splits == 1 or traits.compute_dtype == "fp8"
 
 
 def launch_pa_decode_ps_reduce(
@@ -1773,6 +1777,62 @@ def pa_decode(
         and bound_tiles <= 4 * cluster_merge
     )
     run_tiles = -(-bound_tiles // cluster_merge) if cluster_runs else 0
+    # A gfx1250 FP8 MTP tile runs all query rows of its KV head in one CTA,
+    # 2-4 16-row M-tiles in turn per KV tile. Grids that leave CUs idle split
+    # them into CTAs of at least 16 rows. Each split re-reads the KV through
+    # L2, which pays only while the live CTAs times the splits fit on the CUs
+    # (on busy grids the split ran 0.62x). Live CTAs are the launched grid of
+    # direct and cluster outputs, or the plan's tasks within the length bound
+    # for the reducer; without a bound the host cannot see them. Within that
+    # budget a split cluster grid stays resident: clusters x splits <= CU /
+    # cluster_merge. The choice ignores the FP8 output quant, so a quantized
+    # call keeps the BF16 rows of the plain one; split tiles quantize their
+    # whole query positions in the epilogue as unsplit ones do. Two tiles
+    # lose: unwindowed sinks with plain V on page128 MTP4 g16 tiles at batch 1
+    # (0.86-0.95x; windowed ones gain), and per-tensor plain-V D256 page64
+    # tiles under cold KV (0.83-0.95x; per-token ones gain 1.08-1.17x).
+    query_splits = 1
+    if (
+        arch in ("gfx1250", "gfx1250-strict")
+        and not (is_bf16_kv or nvfp4)
+        and query_length > 1
+        and head_dim <= 512
+        and not (
+            sinks is not None
+            and sliding_window == 0
+            and not trans_v
+            and block_size == 128
+            and query_length == 4
+            and query_group_size == 16
+        )
+        and not (
+            not per_token_kv and not trans_v and head_dim == 256 and block_size == 64
+        )
+    ):
+        split_rows = query_length * query_group_size
+        splits = (
+            4
+            if split_rows >= 64 and query_length % 4 == 0
+            else 2 if split_rows >= 32 and query_length % 2 == 0 else 1
+        )
+        if direct_output:
+            live_ctas = num_seqs * num_kv_heads
+        elif cluster_merge:
+            live_ctas = (
+                -(-num_seqs // cluster_seqs)
+                * cluster_seqs
+                * cluster_merge
+                * num_kv_heads
+            )
+        elif max_context_length is not None:
+            live_ctas = min(work_plan.capacity, num_seqs * max_partitions)
+            live_ctas *= num_kv_heads
+        else:
+            live_ctas = None
+        if live_ctas is not None and live_ctas * splits <= num_compute_units:
+            query_splits = splits
+    if query_splits > 1:
+        tile_options["query_splits"] = query_splits
     # Unfused plans write the BF16 output as usual and quantize it after with
     # the standalone per-token kernel, which is exactly the unfused path.
     quant_after_output = (

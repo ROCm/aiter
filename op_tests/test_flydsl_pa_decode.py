@@ -1277,6 +1277,23 @@ _FP8_CASES = _COMMON_CASES + [
         "mtp4-g16-page128-direct",
         {"query_length": 4, "group_size": 16, "block_size": 128, "quant": "fused"},
     ),
+    # A sparse MTP4 cluster grid splits its 64 rows over 4 CTAs on gfx1250;
+    # each split still holds whole query positions and fuses the FP8 output,
+    # empty and padded rows included.
+    (
+        "mtp4-g16-page128-cluster-split",
+        {
+            "query_length": 4,
+            "group_size": 16,
+            "block_size": 128,
+            "lengths": (0, 1, 257, 1027, 2048),
+            "max_partitions": 8,
+            "capture": True,
+            "cluster": 8,
+            "splits": 4,
+            "quant": "fused",
+        },
+    ),
     (
         "mtp4-g16-page128-varied",
         {
