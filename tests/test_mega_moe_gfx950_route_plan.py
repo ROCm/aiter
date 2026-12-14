@@ -17,6 +17,7 @@ pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
 install_mori_stand_in()
 
 import hashlib
+import types
 from dataclasses import astuple, fields, replace
 
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
@@ -2084,3 +2085,267 @@ def test_m_tile_without_max_tokens_is_the_staged_route():
         expected = select_mega_moe_config(rows, 8192).stage1.sort_block_m
         assert moe.m_tile(None, rows) == expected, rows
     assert moe.m_tile() == select_mega_moe_config(8192, 8192).stage1.sort_block_m
+
+
+# MegaMoEV2's post-GEMM2 RMSNorm and w1_gate_up: constructor rules, argument checks and how a call's norm reaches
+# each route.
+
+
+def _muse_norm_job(world=8, mtpr=2048):
+    from aiter.aot.flydsl import mega_moe as aot
+
+    (job,) = (
+        job
+        for job in aot.production_jobs()
+        if job["post_gemm2_rmsnorm"]
+        and (job["world_size"], job["mtpr"]) == (world, mtpr)
+    )
+    return job
+
+
+def _build_muse(device, world=8, mtpr=2048, **overrides):
+    """The production Muse Spark instance of a job (norm, separated W1), built dry, with constructor
+    ``overrides``."""
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    job = _muse_norm_job(world, mtpr)
+    return MegaMoEV2(
+        **{**aot._moe_kwargs(job), **overrides}, **aot._weights(job, device)
+    )
+
+
+@pytest.fixture
+def dry():
+    """The AOT dry-run context (FakeTensors on a logical cuda:0) and its device."""
+    import torch
+
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    device = torch.device("cuda", 0)
+    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
+        yield device
+
+
+def test_mega_moe_v2_refuses_an_unknown_w1_gate_up(dry):
+    with pytest.raises(ValueError, match="w1_gate_up must be"):
+        _build_muse(dry, w1_gate_up="gate_first")
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        ({}, "post_gemm2_rmsnorm: the small-input route"),
+        (
+            {"post_gemm2_rmsnorm": False, "post_gemm2_rms_zero_centered": False},
+            "w1_gate_up='separated': the small-input route",
+        ),
+    ],
+)
+def test_norm_and_separated_w1_refuse_small_input_capacities(dry, overrides, match):
+    """Neither the post-GEMM2 norm nor the separated W1 has a small-input route: asking for its capacities is an error
+    (not silently dropped)."""
+    with pytest.raises(ValueError, match=match):
+        _build_muse(dry, small_m_mtprs=(256,), **overrides)
+
+
+def test_norm_instance_shape(dry):
+    """A norm instance builds no small-input route, holds the unit dispatch weights its staged route sends, and runs
+    combine with one block a CU of 8 warps."""
+    import torch
+
+    moe = _build_muse(dry)
+    assert moe._bundle_plan.small_m_mtprs == ()
+    assert moe._small_m_runtimes == []
+    assert moe._bundle_plan.large_m and moe._large_m is not None
+    assert moe._unit_wts.shape == (moe.mtpr, moe.topk)
+    assert moe._unit_wts.dtype == torch.float32
+    assert (
+        moe.comb_cfg.combine_block_num
+        == torch.cuda.get_device_properties(moe.dev).multi_processor_count
+    )
+    assert moe.comb_cfg.combine_warp_num_per_block == 8
+
+
+def test_bind_weights_refuses_w1_tags_against_the_layout(dry):
+    """bind_weights checks the gate/up tags as the constructor does, before it rebinds anything."""
+    from aiter.aot.flydsl import mega_moe as aot
+
+    moe = _build_muse(dry)
+    job = _muse_norm_job()
+    interleaved = aot._weights(dict(job, w1_gate_up="interleaved"), dry)
+    with pytest.raises(ValueError, match="w1 is tagged gate_up_interleave=True"):
+        moe.bind_weights(**interleaved)
+    # The matching order still binds.
+    moe.bind_weights(**aot._weights(job, dry))
+
+
+def test_select_fused_config_has_no_small_input_config_on_a_large_input_only_layout():
+    for world in MUSE_SPARK_WORLDS:
+        shape = _muse_spark_shape(world)
+        for mtpr in (256, 512):
+            with pytest.raises(ValueError, match="large-input-only layout"):
+                select_fused_config(mtpr, mtpr, quant="a4w4", **shape)
+        assert select_fused_config(2048, 2048, quant="a4w4", **shape) is not None
+
+
+def _norm_stub(mtpr=2048, topk=8, model_dim=64):
+    """A norm instance without its constructor (CPU): the state the argument checks and the route dispatch read."""
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    moe = object.__new__(MegaMoEV2)
+    moe.post_gemm2_rmsnorm, moe.post_gemm2_rms_zero_centered = True, True
+    moe.mtpr, moe.topk, moe.model_dim = mtpr, topk, model_dim
+    moe.dev = torch.device("cpu")
+    moe._unit_wts = torch.ones(mtpr, topk)
+    moe._bundle_plan = _plan(mtpr, small=(), large=True)
+    return moe
+
+
+def test_post_norm_arguments_are_checked_before_any_launch():
+    """A rank that raised after its dispatch would leave its peers waiting: every refusal comes first."""
+    import torch
+
+    moe = _norm_stub()
+    weight = torch.ones(moe.model_dim, dtype=torch.bfloat16)
+    assert moe._post_norm(weight, 1e-5) == (weight, 1e-5)
+    assert moe._post_norm(weight, 1)[1] == 1.0
+    bad_weights = [
+        ("is required", None),
+        ("contiguous bfloat16", weight.float()),
+        (
+            "contiguous bfloat16",
+            torch.ones(2 * moe.model_dim, dtype=torch.bfloat16)[::2],
+        ),
+        ("must have shape", torch.ones(moe.model_dim + 1, dtype=torch.bfloat16)),
+        (
+            "must have shape",
+            torch.ones(moe.model_dim, dtype=torch.bfloat16, device="meta"),
+        ),
+    ]
+    for match, bad in bad_weights:
+        with pytest.raises(ValueError, match=match):
+            moe._post_norm(bad, 1e-6)
+    with pytest.raises(ValueError, match="contiguous bfloat16"):
+        moe._post_norm([1.0] * moe.model_dim, 1e-6)
+    for eps in (0, -1e-6, float("nan")):
+        with pytest.raises(ValueError, match="eps must be positive"):
+            moe._post_norm(weight, eps)
+    # Without the norm, a weight is a mistake and none is the call.
+    moe.post_gemm2_rmsnorm = False
+    assert moe._post_norm(None, 1e-6) is None
+    with pytest.raises(ValueError, match="needs post_gemm2_rmsnorm=True"):
+        moe._post_norm(weight, 1e-6)
+
+
+def test_staged_post_norm_sends_unit_weights_and_combines_with_the_routers():
+    import torch
+
+    moe = _norm_stub()
+    weight = torch.ones(moe.model_dim, dtype=torch.bfloat16)
+    wts = torch.rand(5, moe.topk)
+    sent, norm = moe._staged_post_norm(wts, 5, (weight, 1e-5))
+    assert sent.shape == (5, moe.topk) and bool((sent == 1).all())
+    assert sent.data_ptr() == moe._unit_wts.data_ptr()
+    assert norm[0] is weight and norm[1] == 1e-5 and norm[2] is wts
+    # Without the norm the router weights are the dispatch weights.
+    assert moe._staged_post_norm(wts, 5, None) == (wts, None)
+    for bad in (
+        wts.double(),
+        torch.rand(5, 2 * moe.topk)[:, ::2],
+        torch.rand(4, moe.topk),
+        torch.rand(5, moe.topk, device="meta"),
+    ):
+        with pytest.raises(ValueError):
+            moe._staged_post_norm(bad, 5, (weight, 1e-5))
+
+
+class _Recorder:
+    """Records the calls of the method it replaces."""
+
+    def __init__(self, result="out"):
+        self.calls, self.result = [], result
+
+    def __call__(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        return self.result
+
+
+def test_norm_reaches_every_route(monkeypatch):
+    """forward() and forward_prequant() hand the call's (weight, eps) to the route they pick: the staged route
+    through _forward_route / _run_joint (its dispatch weights unit, its combine weights the router's), the
+    large-input route as its post_norm keyword, shared_in or not; and without a weight they refuse before any
+    launch."""
+    import contextlib
+
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2
+
+    monkeypatch.setattr(mega_moe_v2, "torch_stream", lambda stream: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+    moe = _norm_stub()
+    weight = torch.ones(moe.model_dim, dtype=torch.bfloat16)
+    rows = 5
+    x = torch.zeros(rows, moe.model_dim, dtype=torch.bfloat16)
+    x_q, scales = torch.zeros(rows, moe.model_dim // 2, dtype=torch.uint8), None
+    wts = torch.rand(rows, moe.topk)
+    ids = torch.zeros(rows, moe.topk, dtype=torch.int32)
+    norm = {"post_gemm2_rms_weight": weight, "post_gemm2_rms_eps": 1e-5}
+
+    # forward(): the route picked by max_tokens, with _post_norm()'s tuple.
+    moe._forward_route = forward_route = _Recorder()
+    for max_tokens, route in ((None, ROUTE_STAGED), (2048, ROUTE_LARGE_M)):
+        forward_route.calls.clear()
+        assert moe.forward(x, wts, ids, max_tokens=max_tokens, **norm) == "out"
+        ((args, kwargs),) = forward_route.calls
+        assert args[0] == (route, 2048) and kwargs["post_norm"] == (weight, 1e-5)
+    # shared_in: the dense path adds its rows to the routed ones, the norm still on the routed call.
+    shared = torch.ones(rows, moe.model_dim, dtype=torch.bfloat16)
+    moe._large_m = types.SimpleNamespace(shared_in_ready=lambda *_: False)
+    forward_route.result = torch.zeros(moe.mtpr, moe.model_dim, dtype=torch.bfloat16)
+    forward_route.calls.clear()
+    out = moe.forward(
+        x,
+        wts,
+        ids,
+        max_tokens=2048,
+        shared_in=types.SimpleNamespace(dense=lambda: shared),
+        **norm,
+    )
+    assert forward_route.calls[0][1]["post_norm"] == (weight, 1e-5)
+    assert bool((out[:rows] == 1).all()) and not bool(out[rows:].any())
+    # A norm instance's calls need a weight; nothing launches without one.
+    forward_route.calls.clear()
+    with pytest.raises(ValueError, match="post_gemm2_rms_weight is required"):
+        moe.forward(x, wts, ids, max_tokens=2048)
+    with pytest.raises(ValueError, match="post_gemm2_rms_weight is required"):
+        moe.forward_prequant(x_q, scales, wts, ids, max_tokens=2048)
+    assert not forward_route.calls
+
+    # _launch_route(): the large-input route's keyword is there with the norm and absent without it.
+    moe._large_m = large = types.SimpleNamespace(forward=_Recorder())
+    moe._launch_route(
+        (ROUTE_LARGE_M, 2048), x, wts, ids, True, None, None, 2048, (weight, 1e-5)
+    )
+    moe._launch_route((ROUTE_LARGE_M, 2048), x, wts, ids, True, None, None, 2048, None)
+    assert large.forward.calls[0][1]["post_norm"] == (weight, 1e-5)
+    assert "post_norm" not in large.forward.calls[1][1]
+
+    # forward_prequant(): staged through _run_joint, large-input as the keyword.
+    moe._run_joint = run_joint = _Recorder()
+    assert moe.forward_prequant(x_q, scales, wts, ids, **norm) == "out"
+    ((args, kwargs),) = run_joint.calls
+    sent = args[2]
+    assert sent.data_ptr() == moe._unit_wts.data_ptr() and sent.shape == (
+        rows,
+        moe.topk,
+    )
+    assert kwargs["post_norm"][:2] == (weight, 1e-5) and kwargs["post_norm"][2] is wts
+    moe._large_m = types.SimpleNamespace(forward_prequant=_Recorder())
+    assert moe.forward_prequant(x_q, scales, wts, ids, max_tokens=2048, **norm) == "out"
+    ((args, kwargs),) = moe._large_m.forward_prequant.calls
+    assert kwargs["post_norm"] == (weight, 1e-5)
