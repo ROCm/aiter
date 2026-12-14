@@ -33,6 +33,7 @@ from .mxfp4_gemm_common import (
     _umod,
     bq_bytes_for,
     bscale_bytes_for,
+    global_typed_ptr,
     k_half_for,
     kas_per_chunk_dw_for,
     kbs_per_expert_dw_for,
@@ -98,6 +99,8 @@ def _gemm1_body(
     k_wave=1,
     epi_splits=1,
     k_stages=kStages,
+    bf16_act_quant=False,
+    unsorted_topk=0,
 ):
     # A-code tile bytes/row: fp4 packs 2 codes/byte (BK/2); fp8 is 1 B/elem (BK).
     KH_TILE = BK if a_dtype == "fp8" else BK // 2
@@ -199,7 +202,14 @@ def _gemm1_body(
     cached_row_inline = None
     if const_expr(inline_quant):
         rcls = wave_n * fx.Int32(4) + lane_div_16
-        cached_row_inline = _global_i32_at(arg_mind, m_row + rcls)
+        if const_expr(unsorted_topk):
+            # Block b is route b alone, in row 0. Row i32_ntok is past the
+            # hidden buffer, so the other rows load zeros, like sort padding.
+            cached_row_inline = (rcls == fx.Int32(0)).select(
+                m_block_idx // fx.Int32(unsorted_topk), i32_ntok
+            )
+        else:
+            cached_row_inline = _global_i32_at(arg_mind, m_row + rcls)
     elif const_expr(num_waves == 2):
         for load_group in range_constexpr(2):
             idx = (
@@ -741,7 +751,9 @@ def _gemm1_body(
         # the split-64 fp8 read).
         r = fx.Int32(SUB * 16) + r_in_chunk
         mask_r = _lds_swizzle_mask(r)
-        row_off = fx.Int32(slot * (BM * KH_TILE)) + r * fx.Int32(KH_TILE)
+        row_off = (
+            aq_group_base + fx.Int32(slot * (BM * KH_TILE)) + r * fx.Int32(KH_TILE)
+        )
         if const_expr(a_dtype == "fp8"):
             blk_byte = (
                 fx.Int32(B128_IDX * 128)
@@ -1049,7 +1061,8 @@ def _gemm1_body(
                     )
 
                 issue_b_load_j(b[K_C_LOCAL], K_C, 0)
-                issue_b_load_j(b[K_C_LOCAL], K_C, 1)
+                if const_expr(N_REPS > 1):
+                    issue_b_load_j(b[K_C_LOCAL], K_C, 1)
                 if const_expr(prefetch_hidden):
                     scale_accum = _inline_quant_core_batch(
                         [(1, 0, h_v1)], K_C_LOCAL, scale_accum
@@ -1061,7 +1074,7 @@ def _gemm1_body(
                 if const_expr(N_REPS > 2):
                     issue_b_load_j(b[K_C_LOCAL], K_C, 2)
                     issue_b_load_j(b[K_C_LOCAL], K_C, 3)
-                inline_quant_pack_write(K_C_LOCAL, scale_accum)
+                inline_quant_pack_write(K_C, scale_accum)
             else:
                 issue_a_load_lds(K_C_LOCAL, K_C)
                 if const_expr(not _relax_prologue):
@@ -1339,10 +1352,11 @@ def _gemm1_body(
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
                 swiglu_limit=swiglu_limit,
+                swiglu_alpha_first=bf16_act_quant,
             )
-            if const_expr(out_dtype == "fp8"):
+            if const_expr(out_dtype == "fp8" or bf16_act_quant):
                 # Match the existing two-stage path: activation is materialized
-                # as BF16 before the inter-stage MXFP8 quantization.
+                # as BF16 before the inter-stage MX quantization.
                 result = [value.to(fx.BFloat16).to(fx.Float32) for value in result]
 
             local_max = _fabs_f32(result[0])
@@ -1597,8 +1611,17 @@ def compile_gemm1_a4w4_port(
     native_scale_layout=False,
     num_waves=4,
     k_wave=1,
+    bf16_act_quant=False,
+    unsorted_topk=0,
 ):
-    """Compile GEMM1 with expert-sorted output."""
+    """Compile GEMM1 with expert-sorted output.
+
+    ``unsorted_topk`` (the top-k, 0 = off): the routes are not sorted. Sorted
+    block b is route b alone, with expert ``sorted_expert_ids[b]`` (topk_ids
+    itself), and the kernel writes the sort outputs GEMM2 reads (sorted token
+    ids, sorted weights, cumsum) and zeroes GEMM2's atomic output.
+    """
+    assert not unsorted_topk or inline_quant, "unsorted routes need inline quant"
     try:
         _assert_supported(
             D_HIDDEN=D_HIDDEN,
@@ -1694,8 +1717,18 @@ def compile_gemm1_a4w4_port(
         name_suffix += f"_kw{k_wave}"
     if epi_splits > 1:
         name_suffix += f"_es{epi_splits}"
+    if bf16_act_quant:
+        name_suffix += "_bf16q"
+    if unsorted_topk:
+        name_suffix += f"_unsorted{unsorted_topk}"
 
     block_threads = num_waves * k_wave * 64
+    # Unsorted: dword stores per thread that zero the D_HIDDEN bf16 per token.
+    zero_iters = (
+        -(-(D_HIDDEN // 2) // (unsorted_topk * NUM_N_BLOCKS * block_threads))
+        if unsorted_topk
+        else 0
+    )
 
     @fx.struct
     class SharedStorage:
@@ -1719,6 +1752,10 @@ def compile_gemm1_a4w4_port(
         arg_hidden: fx.Int64,
         i32_hidden_row_stride_bytes: fx.Int32,
         arg_bias: fx.Int64,
+        arg_topk_weights: fx.Int64,
+        arg_sorted_ids: fx.Int64,
+        arg_sorted_weights: fx.Int64,
+        arg_out: fx.Int64,
     ):
         lds_raw_ptr = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
         tx = gpu.thread_id("x")
@@ -1727,8 +1764,11 @@ def compile_gemm1_a4w4_port(
         bx_i32 = fx.Int32(bx)
         lane = tx_i32 % 64
         wave = rocdl.readfirstlane(T.i32, tx_i32 // 64)
-        cumsum0 = _global_i32_at(arg_cumsum, fx.Int32(0))
-        total_m_blocks = cumsum0 // fx.Int32(BM)
+        if const_expr(unsorted_topk):
+            total_m_blocks = i32_ntok * fx.Int32(unsorted_topk)
+        else:
+            cumsum0 = _global_i32_at(arg_cumsum, fx.Int32(0))
+            total_m_blocks = cumsum0 // fx.Int32(BM)
         bound = total_m_blocks * fx.Int32(NUM_N_BLOCKS)
 
         NXCD = 8
@@ -1750,6 +1790,35 @@ def compile_gemm1_a4w4_port(
             return m_block * fx.Int32(NUM_N_BLOCKS) + n_block
 
         if bx_i32 < bound:
+            if const_expr(unsorted_topk):
+                # In place of the sort launch: block b's rows (route b, then
+                # padding as the sort writes it) and cumsum, plus a zeroed output.
+                b = bx_i32 // fx.Int32(NUM_N_BLOCKS)
+                if (bx_i32 % fx.Int32(NUM_N_BLOCKS) == fx.Int32(0)) & (
+                    tx_i32 < fx.Int32(BM)
+                ):
+                    row0 = tx_i32 == fx.Int32(0)
+                    route = (b // fx.Int32(unsorted_topk)) | (
+                        (b % fx.Int32(unsorted_topk)) << fx.Int32(24)
+                    )
+                    weight = global_typed_ptr(arg_topk_weights, T.f32)[b]
+                    row = b * fx.Int32(BM) + tx_i32
+                    global_typed_ptr(arg_sorted_ids, T.i32)[row] = row0.select(
+                        route, i32_ntok
+                    )
+                    global_typed_ptr(arg_sorted_weights, T.f32)[row] = row0.select(
+                        weight, fx.Float32(0.0)
+                    )
+                if bx_i32 + tx_i32 == fx.Int32(0):
+                    cumsum = global_typed_ptr(arg_cumsum, T.i32)
+                    cumsum[0] = total_m_blocks * fx.Int32(BM)
+                    cumsum[1] = i32_ntok
+                for i in range_constexpr(zero_iters):
+                    dw = (fx.Int32(i) * bound + bx_i32) * fx.Int32(
+                        block_threads
+                    ) + tx_i32
+                    if dw < i32_ntok * fx.Int32(D_HIDDEN // 2):
+                        global_typed_ptr(arg_out, T.i32)[dw] = fx.Int32(0)
             if const_expr(xcd_swizzle > 0):
                 tile = _xcd(bx_i32)
             else:
@@ -1794,6 +1863,8 @@ def compile_gemm1_a4w4_port(
                 k_wave=k_wave,
                 epi_splits=epi_splits,
                 k_stages=k_stages,
+                bf16_act_quant=bf16_act_quant,
+                unsorted_topk=unsorted_topk,
             )
 
     @flyc.jit
@@ -1812,6 +1883,10 @@ def compile_gemm1_a4w4_port(
         arg_hidden: fx.Int64,
         i32_hidden_row_stride_bytes: fx.Int32,
         arg_bias: fx.Int64,
+        arg_topk_weights: fx.Int64,
+        arg_sorted_ids: fx.Int64,
+        arg_sorted_weights: fx.Int64,
+        arg_out: fx.Int64,
         stream: fx.Stream,
     ):
         grid_x = fx.Int64(i32_grid)
@@ -1829,6 +1904,10 @@ def compile_gemm1_a4w4_port(
             arg_hidden,
             i32_hidden_row_stride_bytes,
             arg_bias,
+            arg_topk_weights,
+            arg_sorted_ids,
+            arg_sorted_weights,
+            arg_out,
         ).launch(
             grid=(grid_x, 1, 1),
             block=(block_threads, 1, 1),
