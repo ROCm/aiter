@@ -836,10 +836,9 @@ def gemm_a16w16_gfx950_kernel(
                 for block_k_iter in range_constexpr(k_mma_iters_per_wave):
                     k_iter = k_slice * k_mma_iters_per_wave + block_k_iter
                     compute_k_chunk(k_iter)
-        # A 256-wide tile with two stages keeps the default schedule: these
-        # hints change its time by -8% to +8%, by shape.
+        # Keep the default schedule for existing 256-wide kernels.
         if const_expr(
-            (block_n in (192, 224, 320) or (block_n == 256 and stages >= 3))
+            block_n in (192, 224, 320)
             and block_k == 64
             and k_waves == 1
             and not is_split_k
@@ -1521,34 +1520,11 @@ def gemm_a16w16_gfx950(
         tiled_mma,
         param,
     )
-    if const_expr(param.block_n in (192, 224, 320) and not param.is_split_k):
-        waves_per_eu = (
-            1
-            if const_expr(param.block_m >= 288)
-            else (
-                2
-                if const_expr(param.block_n == 320)
-                else (
-                    4
-                    if const_expr(
-                        (param.block_m, param.block_n) in ((192, 192), (224, 192))
-                    )
-                    else 3
-                )
-            )
-        )
-        kernel_call.launch(
-            grid=(num_pid_m * num_pid_n, split_k, 1),
-            block=(param.block_threads, 1, 1),
-            stream=stream,
-            value_attrs={"rocdl.waves_per_eu": waves_per_eu},
-        )
-    else:
-        kernel_call.launch(
-            grid=(num_pid_m * num_pid_n, split_k, 1),
-            block=(param.block_threads, 1, 1),
-            stream=stream,
-        )
+    kernel_call.launch(
+        grid=(num_pid_m * num_pid_n, split_k, 1),
+        block=(param.block_threads, 1, 1),
+        stream=stream,
+    )
 
 
 gemm_a16w16_gfx950.compile_hints = {

@@ -1579,6 +1579,8 @@ class TestFlydslRingTunerCandidates(unittest.TestCase):
         return [dict(self.FT), ring_config(4, 1, 4), ring_splitk_config(4, 10, 5)]
 
     def _catalog(self, **kw):
+        from aiter.ops.flydsl import gemm_kernels
+
         tune = self._tune()
         tune.get_flydsl_bf16_catalog.cache_clear()
         self.addCleanup(tune.get_flydsl_bf16_catalog.cache_clear)
@@ -1587,6 +1589,7 @@ class TestFlydslRingTunerCandidates(unittest.TestCase):
                 tune, "get_flydsl_a16w16_configs", return_value=self._configs()
             ),
             mock.patch.object(tune, "get_gfx_runtime", return_value="gfx950"),
+            mock.patch.object(gemm_kernels, "get_gfx_runtime", return_value="gfx950"),
         ):
             return tune.get_flydsl_bf16_catalog(
                 64, 1536, 30720, torch.bfloat16, False, torch.bfloat16, **kw
