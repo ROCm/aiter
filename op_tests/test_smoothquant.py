@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import contextlib
 import itertools
 import json
 import sys
@@ -465,6 +466,8 @@ def test_smoothquant_shapes():
             ((6, n), lambda b: b.view(2, 4, n), 0),
             ((6, 1, n), lambda b: b[:6, None, :n], 16),  # padded [6, 1, n]
             ((6, n), lambda b: b[:, :n], 16),  # padded, two rows more
+            ((6, n), lambda b: b, 16),  # the whole wider buffer
+            ((6, n), lambda b: b.view(2, 4, n + 16), 16),
         ]:
             buf, ys = buffers(8, qdtype, pad)
             aiter.smoothquant_fwd(view(buf).view(qdtype), x.view(shape), xscale[0], ys)
@@ -518,6 +521,96 @@ def test_smoothquant_shapes():
             assert what in msg, msg
         torch.cuda.synchronize()
         assert _is_sentinel(buf, qdtype).all() and ys.isnan().all()
+
+
+def test_smoothquant_strides():
+    """The kernel walks its operands as dense memory: a strided ``input`` or
+    ``x_scale`` gives the result of its contiguous copy, and an ``out`` whose
+    row elements are not adjacent or a strided ``y_scale`` raises ValueError
+    untouched."""
+    m, n, topk, expert = 8, 256, 2, 4
+    sq, moe = aiter.smoothquant_fwd, aiter.moe_smoothquant_fwd
+    for dtype, qdtype in itertools.product(
+        [dtypes.fp16, dtypes.bf16], [dtypes.i8, dtypes.fp8]
+    ):
+        x = _rand((m, n), dtype, 20)
+        xscale = _rand((expert, n), dtypes.fp32, 21)
+        ids = torch.arange(m * topk, dtype=dtypes.i32, device="cuda").view(m, topk)
+        ids = ids % expert
+        x_t = x.t().contiguous().t()
+        x_step = torch.stack([x, -x], dim=-1).view(m, 2 * n)[:, ::2]
+        xs_step = torch.stack([xscale, -xscale], dim=-1).view(expert, 2 * n)[:, ::2]
+        assert not (x_t.is_contiguous() or x_step.is_contiguous())
+        assert not xs_step.is_contiguous() and not xs_step[0].is_contiguous()
+        ref = x.float() * xscale[0]
+        moe_ref = (x.float().unsqueeze(0) * xscale[ids.long().t()]).reshape(-1, n)
+        for what, xi, xs in [
+            ("transposed input", x_t, xscale),
+            ("input [:, ::2]", x_step, xscale),
+            ("x_scale [:, ::2]", x, xs_step),
+        ]:
+            buf, ys = _tier_buffers(m, n, qdtype)
+            sq(buf[:-1].view(qdtype), xi, xs[0], ys[:-1])
+            _check_tier(f"smoothquant_fwd {what}", buf, ys, qdtype, ref)
+            buf, ys = _tier_buffers(m * topk, n, qdtype)
+            moe(buf[:-1].view(qdtype), xi, xs, ids, ys[:-1])
+            _check_tier(f"moe_smoothquant_fwd {what}", buf, ys, qdtype, moe_ref)
+
+        rows = m * topk
+        buf = torch.empty((rows, 2 * n), dtype=dtypes.i8, device="cuda")
+        ys = torch.empty((rows, 2), dtype=dtypes.fp32, device="cuda")
+        _fill_sentinel(buf, ys, qdtype)
+        q = buf.view(qdtype)
+        q_t = q.view(2 * n, rows).t()[:, :n]  # [rows, n] with stride (1, rows)
+        yc = ys.view(-1)
+        for args, what in [
+            ((sq, q_t[:m], x, xscale[0], yc), "out must hold 8 rows"),
+            ((sq, q[:m, ::2], x, xscale[0], yc), "out must hold 8 rows"),
+            ((sq, q[:m, :n], x, xscale[0], ys[:m, :1]), "y_scale must be contiguous"),
+            ((moe, q_t, x, xscale, ids, yc), f"out must hold {rows} rows"),
+            ((moe, q[:, ::2], x, xscale, ids, yc), f"out must hold {rows} rows"),
+            ((moe, q[:, :n], x, xscale, ids, yc), "out must be contiguous"),
+            ((moe, q.view(-1, n), x, xscale, ids, ys[:, :1]), "y_scale must be contig"),
+        ]:
+            msg = _raises(ValueError, *args)
+            assert what in msg, msg
+        torch.cuda.synchronize()
+        assert _is_sentinel(buf, qdtype).all() and ys.isnan().all()
+
+
+def test_smoothquant_other_device():
+    """Tensors on a device that is not the current one are quantized on their
+    own device's current stream; skipped with a single GPU."""
+    if torch.cuda.device_count() < 2:
+        return
+    m, n, topk, expert = 4, 128, 2, 4
+    dev = torch.device("cuda:1")
+    assert torch.cuda.current_device() == 0
+    x = _rand((m, n), dtypes.bf16, 30).to(dev)
+    xscale = _rand((expert, n), dtypes.fp32, 31).to(dev)
+    ids = (torch.arange(m * topk, dtype=dtypes.i32, device=dev) % expert).view(m, topk)
+    ref = x.float() * xscale[0]
+    moe_ref = (x.float().unsqueeze(0) * xscale[ids.long().t()]).reshape(-1, n)
+    side = {d: torch.cuda.Stream(device=d) for d in (0, 1)}
+    # default streams, then a non-default current stream on either device
+    for cur0, cur1 in [(None, None), (side[0], None), (None, side[1])]:
+        for qdtype in (dtypes.i8, dtypes.fp8):
+            out = torch.zeros((m * topk, n), dtype=qdtype, device=dev)
+            ys = torch.zeros((m * topk, 1), dtype=dtypes.fp32, device=dev)
+            with contextlib.ExitStack() as stack:
+                if cur1 is not None:  # makes cuda:1 current, so switch back
+                    stack.enter_context(torch.cuda.stream(cur1))
+                    stack.enter_context(torch.cuda.device(0))
+                if cur0 is not None:
+                    stack.enter_context(torch.cuda.stream(cur0))
+                assert torch.cuda.current_device() == 0
+                aiter.smoothquant_fwd(out[:m], x, xscale[0], ys[:m])
+                torch.cuda.synchronize(dev)
+                _check_quant("smoothquant_fwd on cuda:1", out[:m], ys[:m], ref)
+                aiter.moe_smoothquant_fwd(out, x, xscale, ids, ys)
+                torch.cuda.synchronize(dev)
+                _check_quant("moe_smoothquant_fwd on cuda:1", out, ys, moe_ref)
+                assert torch.cuda.current_device() == 0
 
 
 def test_smoothquant_dtype_errors():
@@ -997,6 +1090,8 @@ if __name__ == "__main__":
     test_smoothquant_dtype_errors()
     test_smoothquant_empty()
     test_smoothquant_shapes()
+    test_smoothquant_strides()
+    test_smoothquant_other_device()
     test_smoothquant_unsupported()
     test_smoothquant_tiers_2d()
     test_smoothquant_tiers_moe()

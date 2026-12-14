@@ -53,13 +53,17 @@ def _smoothquant_operands(
     x_scale: Tensor,
     y_scale: Tensor,
     topk_ids: Tensor | None = None,
-) -> tuple[Tensor, Tensor] | None:
+) -> tuple[Tensor, Tensor, Tensor] | None:
     """Check the arguments of a smoothquant interface and return ``input`` as
-    [tokens, n] and the rows of ``out`` to write as [rows, n] (rows is tokens,
-    times topk when ``topk_ids`` is given); None when there is no row to
-    quantize. Like the CK kernels these interfaces replaced, ``input`` is
+    [tokens, n], the rows of ``out`` to write as [rows, n] (rows is tokens,
+    times topk when ``topk_ids`` is given) and a dense ``x_scale``; None when
+    there is no row to quantize. Like the CK kernels these interfaces replaced, ``input`` is
     taken as ``numel / n`` rows whatever its shape, and ``out`` and
-    ``y_scale`` may be larger than what is written."""
+    ``y_scale`` may be larger than what is written: smoothquant_fwd writes the
+    first n elements of each row of ``out`` (its last dim, at least n wide),
+    moe_smoothquant_fwd takes ``out`` as flat rows of n. The kernel walks
+    ``input``, ``x_scale`` and ``y_scale`` as dense memory, so a strided input
+    or x_scale is copied and a strided y_scale is refused."""
     # The HIP kernel aborts the process on any other input / out dtype (or
     # takes a uint8 out for fp4), so refuse here.
     if input.dtype not in (dtypes.fp16, dtypes.bf16):
@@ -98,20 +102,56 @@ def _smoothquant_operands(
         rows = topk_ids.numel()
         if rows == 0:
             return None
-    try:
-        out_rows = out.view(-1, n)
-    except RuntimeError:
-        out_rows = None
+    # Rows of out: flat rows of n for moe (and for a 1D out), else the first n
+    # elements of each last-dim row. Their elements must be adjacent.
+    out_rows = None
+    if out.dim() == 2 and out.shape[1] == n:
+        if out.stride(1) == 1:
+            out_rows = out
+    elif out.dim() > 0:
+        width = n if topk_ids is not None or out.dim() < 2 else out.shape[-1]
+        if width >= n and out.stride(-1) == 1:
+            try:
+                out_rows = out.view(-1, width)
+            except RuntimeError:
+                pass
+            if out_rows is not None and width != n:
+                out_rows = out_rows[:, :n]
     if out_rows is None or out_rows.shape[0] < rows:
         raise ValueError(
             f"{name}: out must hold {rows} rows of {n} elements, got shape "
             f"{tuple(out.shape)} with stride {tuple(out.stride())}"
         )
+    if out_rows.shape[0] != rows:
+        out_rows = out_rows[:rows]
     if y_scale.numel() < rows:
         raise ValueError(
             f"{name}: y_scale must hold {rows} elements, got {y_scale.numel()}"
         )
-    return input.reshape(tokens, n), out_rows[:rows]
+    if not y_scale.is_contiguous():
+        raise ValueError(
+            f"{name}: y_scale must be contiguous, got stride "
+            f"{tuple(y_scale.stride())}"
+        )
+    if not input.is_contiguous():
+        input = input.contiguous()
+    if input.dim() != 2:
+        input = input.reshape(tokens, n)
+    if not x_scale.is_contiguous():
+        x_scale = x_scale.contiguous()
+    return input, out_rows, x_scale
+
+
+def _smoothquant_launch(out: Tensor, input: Tensor, *args) -> None:
+    """Run the HIP kernel on the device of ``input``: the kernel is launched
+    on the current stream of the current device, so that device is made
+    current when it is not."""
+    device = input.device
+    if device.index == torch.cuda.current_device():
+        smooth_per_token_scaled_quant(out, input, *args)
+    else:
+        with torch.cuda.device(device):
+            smooth_per_token_scaled_quant(out, input, *args)
 
 
 def smoothquant_fwd(
@@ -124,8 +164,8 @@ def smoothquant_fwd(
     operands = _smoothquant_operands("smoothquant_fwd", out, input, x_scale, y_scale)
     if operands is None:
         return
-    rows_in, rows_out = operands
-    smooth_per_token_scaled_quant(rows_out, rows_in, y_scale, x_scale)
+    rows_in, rows_out, x_scale = operands
+    _smoothquant_launch(rows_out, rows_in, y_scale, x_scale)
 
 
 def moe_smoothquant_fwd(
@@ -143,7 +183,7 @@ def moe_smoothquant_fwd(
     )
     if operands is None:
         return
-    rows_in, rows_out = operands
+    rows_in, rows_out, x_scale = operands
     tokens, n = rows_in.shape
     topk = topk_ids.shape[1]
     if not rows_out.is_contiguous():
@@ -154,7 +194,7 @@ def moe_smoothquant_fwd(
     # input as [tokens, topk, n] without a copy, out as the [tokens, topk, n]
     # view of its [topk, tokens, n] memory: the kernel then writes slot k of
     # token t, and its scale, at row k * tokens + t.
-    smooth_per_token_scaled_quant(
+    _smoothquant_launch(
         rows_out.view(topk, tokens, n).transpose(0, 1),
         rows_in.unsqueeze(1).expand(-1, topk, -1),
         y_scale,
