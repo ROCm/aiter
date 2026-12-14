@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 import argparse
+import copy
 import itertools
 import os
 
@@ -29,6 +30,8 @@ const bool KVec8 = {KVec8};
 CK_MOE_STAGE{Stage}_GEMM_DEFINE({BlockSize}, {MPerBlock}, {NPerBlock}, {KPerBlock}, {MWaves}, {NWaves}, V{PipelineVer})
 """
 
+KERNEL_TEMPLATE_ARGS = "{A0DataType}, {B0DataType}, {AccDataType}, {EDataType}, {CDEElementOp}, V{PipelineVer}, {BlockSize}, {MPerBlock}, {NPerBlock}, {KPerBlock}, {MWaves}, {NWaves}, {Nswizzle}, {Quant} == static_cast<int>(QuantType::per_Tensor), {MulRoutedWeight}, {ActOP}{RuntimeSwigluLimitArg}"
+
 
 LOOKUP_head = """#pragma once
 // SPDX-License-Identifier: MIT
@@ -40,12 +43,24 @@ LOOKUP_head = """#pragma once
 
 LOOKUP_template = """
        {{"{kernel_tag}",                                                                                                       \\
-        ck_moe_stage{Stage}_gemm<{A0DataType}, {B0DataType}, {AccDataType}, {EDataType}, {CDEElementOp}, V{PipelineVer}, {BlockSize}, {MPerBlock}, {NPerBlock}, {KPerBlock}, {MWaves}, {NWaves}, {Nswizzle}, {Quant} == static_cast<int>(QuantType::per_Tensor), {MulRoutedWeight}, {ActOP}{RuntimeSwigluLimitArg}{PadKArg}>}},                       \\"""
+        ck_moe_stage{Stage}_gemm<{TemplateArgs}{PadKArg}>}},                       \\"""
 
 LOOKUP_end = """
    }
 
 """
+
+PADK_LOOKUP_head = """#pragma once
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#include "gemm_moe_ck2stages_lookup.h"
+
+#define GENERATE_PADK_LOOKUP_TABLE()                                                                                 \\
+   {                                                                                                                 \\"""
+
+PADK_LOOKUP_template = """
+       {{&ck_moe_stage{Stage}_gemm<{TemplateArgs}>,                                                                    \\
+        {{{NPerBlock}, {KPerBlock}, &ck_moe_stage{Stage}_gemm<{TemplateArgs}, true>}}}},                                \\"""
 
 
 gemm1_heuristic_dispatch_head = """#pragma once
@@ -1083,6 +1098,10 @@ def generate_instance_and_lookUpTable_head(working_path, runtime_swiglu_limit=Fa
         )
         f_lookup.write(LOOKUP_head)
 
+    f_padk_lookup = os.path.join(working_path, "gemm_moe_ck2stages_padk_lookup.h")
+    with open(f_padk_lookup, "w") as f_padk:
+        f_padk.write(PADK_LOOKUP_head)
+
     f_gemm1_heuristic_dispatch = os.path.join(
         working_path, "ck2stages_moe_stage1_heuristic_dispatch.hpp"
     )
@@ -1104,6 +1123,10 @@ def generate_instance_and_lookUpTable_end(working_path):
     f_lookUpTable = os.path.join(working_path, "gemm_moe_ck2stages_lookup.h")
     with open(f_lookUpTable, "a") as f_lookup:
         f_lookup.write(LOOKUP_end)
+
+    f_padk_lookup = os.path.join(working_path, "gemm_moe_ck2stages_padk_lookup.h")
+    with open(f_padk_lookup, "a") as f_padk:
+        f_padk.write(LOOKUP_end)
 
     f_gemm1_heuristic_dispatch = os.path.join(
         working_path, "ck2stages_moe_stage1_heuristic_dispatch.hpp"
@@ -1129,6 +1152,16 @@ GFX942_ONLY_BEGIN = (
     " || defined(__gfx9_4_generic__)\n"
 )
 GFX942_ONLY_END = "#endif\n"
+
+# Tables where every kernel gets a PadK twin. ck_moe_stage1 and ck_moe_stage2 swap the twin in
+# when N or K is not a multiple of the kernel's tile.
+PADK_TWIN_TAGS = ("a16w16", "a16w16_gfx950")
+
+
+def padk_twin(kernel):
+    twin = copy.copy(kernel)
+    twin.PadK = True
+    return twin
 
 
 def _instance_arches():
@@ -1211,10 +1244,24 @@ class ck_moe_2stage_gemm_codegen:
             }
         else:
             gfx942_only = set()
+        twin_bases = set()
+        if tag in PADK_TWIN_TAGS:
+            names = {k.name for k in kernel_list}
+            for kernel in [k for k in kernel_list if not k.PadK]:
+                twin = padk_twin(kernel)
+                twin_bases.add(kernel.name)
+                if twin.name in names:
+                    continue
+                kernel_list.append(twin)
+                if kernel.name in gfx942_only:
+                    gfx942_only.add(twin.name)
 
         f_lookUpTable = os.path.join(self.working_path, "gemm_moe_ck2stages_lookup.h")
+        f_padk_lookup = os.path.join(
+            self.working_path, "gemm_moe_ck2stages_padk_lookup.h"
+        )
 
-        with open(f_lookUpTable, "a") as f_lookup:
+        with open(f_lookUpTable, "a") as f_lookup, open(f_padk_lookup, "a") as f_padk:
             for kernel in kernel_list:
                 ## generate instance
                 os.makedirs(os.path.join(self.working_path, "instances"), exist_ok=True)
@@ -1277,18 +1324,12 @@ class ck_moe_2stage_gemm_codegen:
                         f_ins.write(stage_instance)
 
                 ## generate lookUpTable
-                lookup_ele = LOOKUP_template.format(
-                    PadKArg=(
-                        ", true, true"
-                        if kernel.KVec8
-                        else ", true" if kernel.PadK else ""
-                    ),
+                template_args = KERNEL_TEMPLATE_ARGS.format(
                     RuntimeSwigluLimitArg=(
                         ", AITER_CK_MOE_RUNTIME_SWIGLU_LIMIT"
                         if kernel.stage == 1
                         else ""
                     ),
-                    kernel_tag=kernel.name,
                     A0DataType=self.a_dtype,
                     B0DataType=self.b_dtype,
                     AccDataType="F32" if self.a_dtype != "I8" else "I32",
@@ -1297,7 +1338,6 @@ class ck_moe_2stage_gemm_codegen:
                     Nswizzle=str(self.nswizzle).lower(),
                     Quant=self.quant_type,
                     ActOP=ACT_OP_MAP[self.activation] if kernel.stage == 1 else 0,
-                    Stage=kernel.stage,
                     BlockSize=kernel.BLOCK_SIZE,
                     MPerBlock=kernel.MPerBlock,
                     NPerBlock=kernel.NPerBlock,
@@ -1309,7 +1349,27 @@ class ck_moe_2stage_gemm_codegen:
                         self.mul_routed_weight_stage == kernel.stage
                     ).lower(),
                 )
-                f_lookup.write(lookup_ele)
+                f_lookup.write(
+                    LOOKUP_template.format(
+                        kernel_tag=kernel.name,
+                        Stage=kernel.stage,
+                        TemplateArgs=template_args,
+                        PadKArg=(
+                            ", true, true"
+                            if kernel.KVec8
+                            else ", true" if kernel.PadK else ""
+                        ),
+                    )
+                )
+                if kernel.name in twin_bases:
+                    f_padk.write(
+                        PADK_LOOKUP_template.format(
+                            Stage=kernel.stage,
+                            NPerBlock=kernel.NPerBlock,
+                            KPerBlock=kernel.KPerBlock,
+                            TemplateArgs=template_args,
+                        )
+                    )
 
         f_gemm1_heuristic_dispatch = os.path.join(
             self.working_path, "ck2stages_moe_stage1_heuristic_dispatch.hpp"
