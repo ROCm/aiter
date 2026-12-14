@@ -14,7 +14,8 @@ import functools
 import torch
 from torch import Tensor
 
-from .aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
+
 from .kernels.tensor_shim import (
     _run_compiled,
     current_stream_arg,

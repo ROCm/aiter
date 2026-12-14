@@ -15,7 +15,7 @@ export CLANG_TOOLCHAIN_PROGRAM_TIMEOUT="${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT:-300}"
 #
 # The wheel prebuilds the MoE tables only. The FlyDSL kernels of a tuned GEMM
 # shape are built here, on the runner's device, the first time a test looks
-# the shape up (aiter/ops/flydsl/aot_warm_up.py; on unless
+# the shape up (aiter/aot/flydsl/aot_warm_up.py; on unless
 # AITER_FLYDSL_AOT_WARM_UP=0, which this script must not set): the launch
 # that follows loads those entries from disk, and so re-traces and compares
 # them like any other.
