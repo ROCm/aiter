@@ -86,12 +86,14 @@ def tensor_model_parallel_fused_allreduce_attn_res(
     ow: torch.Tensor,
     score_eps: float = 1e-6,
     out_eps: float = 1e-6,
+    place: str = "after_attention",
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """All-reduce + AttnRes read in one kernel over the TP group, or None when
-    no fused kernel takes the inputs (see GroupCoordinator.fused_allreduce_attn_res)."""
+    no fused kernel takes the inputs or the policy says it does not pay at this
+    place (see GroupCoordinator.fused_allreduce_attn_res)."""
     _assert_no_custom_group("tensor_model_parallel_fused_allreduce_attn_res")
     return get_tp_group().fused_allreduce_attn_res(
-        input_, residual, bank, nvb, cw, ow, score_eps, out_eps
+        input_, residual, bank, nvb, cw, ow, score_eps, out_eps, place
     )
 
 

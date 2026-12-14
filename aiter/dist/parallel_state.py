@@ -965,6 +965,7 @@ class GroupCoordinator:
         ow: torch.Tensor,
         score_eps: float = 1e-6,
         out_eps: float = 1e-6,
+        place: str = "after_attention",
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """All-reduce this rank's partial input_ [M, H] over the group and run
         the attention-residual (AttnRes) read on the new residual, in one
@@ -974,8 +975,9 @@ class GroupCoordinator:
         the blocks (rows 0..nvb valid), cw and ow [H] fp32 the score and
         output-norm weights. Returns (out, prefix): the normed read and
         residual + all_reduce(input_). Returns None when no fused kernel takes
-        the inputs (today: gfx950, M <= 8, 1 <= nvb <= 8, H % 512 == 0); the
-        caller then runs its own all-reduce and read.
+        the inputs or the measured policy (aiter.ops.flydsl.attn_res_policy)
+        says it does not pay at this place ("after_attention" or "after_moe"),
+        token count and nvb; the caller then runs its own all-reduce and read.
 
         Whether it returns None depends only on the shapes, nvb, the GPU arch
         and this group, so every rank makes the same choice; the kernel and the
@@ -988,7 +990,7 @@ class GroupCoordinator:
         fused = getattr(self.device_communicator, "fused_allreduce_attn_res", None)
         if fused is None:
             return None
-        return fused(input_, residual, bank, nvb, cw, ow, score_eps, out_eps)
+        return fused(input_, residual, bank, nvb, cw, ow, score_eps, out_eps, place)
 
     def fused_allreduce_rmsnorm(
         self,
