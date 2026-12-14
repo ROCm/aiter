@@ -360,6 +360,9 @@ def main():
         "--initial-state", type=int, nargs="*", choices=[0, 1], default=[1]
     )
     args = parser.parse_args()
+    # CI runs this file as a script (.github/scripts/aiter_test.sh), not
+    # through pytest.
+    test_single_sequence_index_views()
 
     rows = []
     for dtype, batch, shape, layout, initial in itertools.product(
