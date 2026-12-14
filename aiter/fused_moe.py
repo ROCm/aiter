@@ -209,6 +209,7 @@ from aiter.presorted_moe import (  # noqa: F401  register_presorted_moe is publi
 )
 
 _SILU_VALUE = int(ActivationType.Silu)
+_SWIGLU_STEP_VALUE = int(ActivationType.SwigluStep)
 
 _SORT_IMPL = _moe_sorting_impl
 
@@ -447,7 +448,7 @@ def fused_moe(
     ``w + 1`` is applied.
 
     """
-    if activation == ActivationType.SwigluStep:
+    if activation.value == _SWIGLU_STEP_VALUE:
         require_swiglustep_limit(swiglu_limit)
     if herd_topk and (w1_global_scale is not None or w2_global_scale is not None):
         raise ValueError("herd_topk does not support NVFP4 global scales")
