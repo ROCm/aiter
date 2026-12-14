@@ -8,6 +8,7 @@ CompactMegaSet."""
 from __future__ import annotations
 
 import os
+import warnings
 
 from .config import (
     SLOTS_CTAS_PER_CU,
@@ -21,6 +22,7 @@ from .config import (
     slots_tile,
     stream_layout,
     stream_reason,
+    stream_seg_cols,
     stream_tile_cap,
     wire_row,
 )
@@ -142,6 +144,11 @@ class MegaKernel:
         # (a weight can stay unplaced on one rank alone), so a barrier taken
         # per launcher could be entered by some ranks only.
         self._lined_up = False
+        # Which entry of ``_pipeline_ladder`` the kernel is built with: 0 is the
+        # configured tile, a later one a shallower pipeline that fits the CU's
+        # LDS (see ``_line_up``).
+        self._rung = 0
+        self._ladder = None
 
     def serves(self, recv_token_bound) -> bool:
         """Whether a step with this receive bound runs the megakernel: the
@@ -199,7 +206,7 @@ class MegaKernel:
         tile), or (). A tile that does not fit the CU's LDS beside this
         kernel's arena falls back to the first of ``SH_FALLBACK_TILES`` that
         does."""
-        key = (stage1_act, placed, shared)
+        key = (stage1_act, placed, shared, self._rung)
         if key not in self._launches:
             tiles = [tuple(shared[3])] if shared else [None]
             tiles += [t for t in SH_FALLBACK_TILES if shared and t != tiles[0]]
@@ -245,8 +252,30 @@ class MegaKernel:
             b_placed2=placed[2],
             loc_group2=placed[3],
             shared_experts=shared,
-            **dict({"producers": STREAM_PRODUCERS}, **self.tile),
+            seg_cols=stream_seg_cols(config) if self.stream else 4,
+            **dict({"producers": STREAM_PRODUCERS}, **self.pipeline_tile()),
         )
+
+    def _pipeline_ladder(self) -> list:
+        """This kernel's tile, then the same tile with shallower GEMM
+        pipelines, deepest first. A pipeline's depth only sets how many k-tiles
+        are in flight (the LDS a stage takes), not the order K is summed in,
+        so every entry computes the same bits."""
+        if self._ladder is None:
+            t = self.tile
+            nb, nb2 = int(t["num_buffers"]), int(t["num_buffers2"])
+            rest = sorted(
+                ((a, b) for a in range(nb, 1, -1) for b in range(nb2, 1, -1)),
+                key=lambda ab: (-(ab[0] + ab[1]), -ab[0]),
+            )
+            self._ladder = [t] + [
+                dict(t, num_buffers=a, num_buffers2=b) for a, b in rest[1:]
+            ]
+        return self._ladder
+
+    def pipeline_tile(self) -> dict:
+        """The tile this kernel is built with now (see ``_line_up``)."""
+        return self._pipeline_ladder()[self._rung]
 
     def _activation(self):
         """(the builder's stage-1 epilogue code: 1 silu, 2 swiglu, 3 SiTUv2;
@@ -265,17 +294,48 @@ class MegaKernel:
         )
         return stage1_act, sl
 
-    def _line_up(self, launch, args) -> None:
+    def _line_up(self, relaunch, args):
         """Every rank compiles its own kernel (the rank is baked in), seconds
         apart: line the ranks up before the first launch, so its waits do not
         start long before a peer's kernel does. Once per kernel, at its first
         forward or its warmup -- a point every rank reaches together. A
-        launcher for another placement compiles at its own first launch."""
+        launcher for another placement compiles at its own first launch.
+
+        ``relaunch`` returns the launcher for the current ``_rung``. The CU's
+        LDS (GEMM arena plus control words, 2 CTAs a CU or 4) is checked when
+        the kernel is traced, here. The control words grow with the experts a
+        rank holds (EPR_PAD: Kimi-K3 at EP4 holds 226, padded to 256) and the
+        deepest tiles are sized to just fit a rank with fewer, so a kernel
+        that does not fit takes the next, shallower entry of
+        ``_pipeline_ladder``. Every rank has the same geometry, so every rank
+        takes the same rung. Raises the LDS error when the last one does not
+        fit either. Returns the launcher that compiled."""
         from ...tensor_shim import _preload_compiled
 
-        _preload_compiled(launch, *args)
+        ladder = self._pipeline_ladder()
+        while True:
+            launch = relaunch()
+            try:
+                _preload_compiled(launch, *args)
+                break
+            except ValueError as err:
+                if "do not fit one CU" not in str(err) or self._rung + 1 >= len(
+                    ladder
+                ):
+                    raise
+                t, nxt = ladder[self._rung], ladder[self._rung + 1]
+                warnings.warn(
+                    f"megakernel {self.layout} (tile_m={t['tile_m']}, "
+                    f"{self.config.experts_per_rank} experts a rank): GEMM "
+                    f"pipelines {t['num_buffers']}/{t['num_buffers2']} do not "
+                    f"fit the CU's LDS; trying "
+                    f"{nxt['num_buffers']}/{nxt['num_buffers2']}",
+                    stacklevel=2,
+                )
+                self._rung += 1
         self.res.arena._communicator.barrier()
         self._lined_up = True
+        return launch
 
     def warmup(self, recv_token_bound=None) -> None:
         """Compile the kernel for unplaced weights and line the ranks up for
@@ -322,7 +382,19 @@ class MegaKernel:
             *(ptr(buf) for _ in range(9)),
             fx.Stream(torch.cuda.current_stream()),
         )
-        self._line_up(self._launcher(stage1_act), args)
+        try:
+            self._line_up(lambda: self._launcher(stage1_act), args)
+        except ValueError as err:
+            if "do not fit one CU" not in str(err):
+                raise
+            # No pipeline depth fits: every rank got here alike, so every rank
+            # runs this kernel's steps on the staged path.
+            self.enabled = False
+            warnings.warn(
+                f"megakernel {self.layout} (tile_m={self.tile['tile_m']}) is off, "
+                f"its steps run the staged path: {err}",
+                stacklevel=2,
+            )
 
     def forward(
         self,
@@ -442,7 +514,9 @@ class MegaKernel:
             fx.Stream(torch.cuda.current_stream()),
         )
         if not self._lined_up:
-            self._line_up(launch, args)
+            launch = self._line_up(
+                lambda: self._launcher(stage1_act, placed, shared), args
+            )
         _run_compiled(launch, *args)
         if tracing:
             self._traced += 1

@@ -17,6 +17,7 @@ from .protocol import (
     TALLY_MAXR,
     compact_scratch_bytes,
     ctl_arena_bytes,
+    epr_pad,
     segs_pad,
     src_off,
 )
@@ -138,14 +139,20 @@ SLOTS_PREFETCH_MIN_TOK = {
 #: experts per rank); 0 = SLOTS_RECV alone. Past it compact serves the step.
 #: Slots' fixed per-expert tiles read each expert's weights again for every
 #: m-tile, and past about 20 rows at EP8 (112 + 2 shared replicas per rank) it
-#: falls behind compact's small tile (COMPACT_SMALL_ROWS_MAX). Kimi-K3 at EP8
-#: (896 experts), 4-GPU sim -e 448, max_tpr = tokens per rank, MoE alone, us a
-#: layer, 192 tokens per rank 170.5 (tile 64 on slots) -> 168.7, 256 176.9 ->
-#: 171.1, 320 191.4 (large) -> 174.2. The cap is 133 tokens per rank (21 rows).
-#: EP4 (224 + 2 per rank) keeps SLOTS_RECV alone: its 512-token slots step runs
-#: the 64-row tile, and the small compact tile is 2% slower at 320-512.
+#: falls behind compact's small tile (COMPACT_SMALL_ROWS_MAX). Kimi-K3 at real
+#: 2-node EP8 (896 experts), compact on its packed STREAM table
+#: (STREAM_SEG_PACK), MoE alone, us a layer, slots / compact small tile:
+#: routed only (112 experts a rank, top-16): 160 tokens per rank 164.1 /
+#: 170.5, 176 169.3 / 171.9, 184 172.6 / 171.0, 192 176.4 / 172.6, 256 227.9 /
+#: 174.9: 26 rows = 182 tokens per rank (the 2048-token SLOTS_RECV alone, 256,
+#: ran slots 30% slower at 256). With 2 shared replicas a rank (114, top-18):
+#: 160 171.7 / 176.3, 168 173.9 / 174.5, 176 176.7 / 175.6, 184 181.6 / 176.7,
+#: 256 240.8 / 182.6: 27 rows = 171. EP4 (224 + 2 per rank) keeps SLOTS_RECV
+#: alone: its 512-token slots step runs the 64-row tile, and the small compact
+#: tile is 2% slower at 320-512.
 SLOTS_ROWS_MAX = {
-    (3584, 3072, 114): 21,  # Kimi-K3, EP8
+    (3584, 3072, 112): 26,  # Kimi-K3, EP8 routed only
+    (3584, 3072, 114): 27,  # Kimi-K3, EP8 with 2 shared replicas a rank
     None: 0,
 }
 SLOTS_CTAS_PER_CU = 2
@@ -411,16 +418,19 @@ assert len(COMPACT_TILES) <= COMPACT_MAX_KERNELS
 #: 166.7 -> 162.4 / 180.6 -> 168.4.
 COMPACT_LARGE_ONLY = frozenset({(6144, 3072)})  # MiniMax-M3.1
 #: The most rows an expert the small compact tile serves, by (hidden, inter,
-#: experts per rank); the steps past it run the large tile. Kimi-K3 at EP8
-#: (see SLOTS_ROWS_MAX), 64 rows = 405 tokens per rank: 320 tokens 191.4 (large)
-#: -> 174.2 (small), 384 194.3 -> 186.9; 448 small 222.0 against large 199.4,
-#: so 405 is the cut. EP4 (224 + 2 per rank) keeps the tile from its bound.
+#: experts per rank); the steps past it run the large tile. Kimi-K3 at real
+#: 2-node EP8 (see SLOTS_ROWS_MAX), small / large, us a layer: routed only:
+#: 320 tokens per rank 177.8 / 193.5, 384 190.8 / 198.9, 400 201.7 / 196.5,
+#: 416 202.3 / 198.3, 448 217.9 / 198.2, 512 253.0 / 205.0: 56 rows = 392
+#: tokens per rank (the 512 of COMPACT_TILES alone ran the small tile 23%
+#: slower at 512). With 2 shared replicas: 320 185.3 / 203.1, 384 200.4 /
+#: 207.2, 400 206.6 / 207.8, 416 209.6 / 209.0, 448 232.2 / 212.2: 64 rows =
+#: 405. EP4 (224 + 2 per rank) keeps the tile from its bound.
 COMPACT_SMALL_ROWS_MAX = {
-    (3584, 3072, 114): 64,  # Kimi-K3, EP8
+    (3584, 3072, 112): 56,  # Kimi-K3, EP8 routed only
+    (3584, 3072, 114): 64,  # Kimi-K3, EP8 with 2 shared replicas a rank
     None: 0,
 }
-
-
 def compact_variants(config) -> list:
     """(recv_lo, recv_hi, tile, CTAs per CU) of each compact kernel: the rows
     of COMPACT_TILES cut to the receive bounds compact serves, from past
@@ -435,7 +445,7 @@ def compact_variants(config) -> list:
             break
         hi = top if upto is None else min(top, config.world_size * int(upto))
         if hi > lo:
-            out.append((lo, hi, dict(tile), int(ctas)))
+            out.append((lo, hi, dict(tile), ctas))
             lo = hi
     # STREAM packs the plan, which leaves the large tile room for a third
     # stage (EP4, 2048 tokens per rank).
@@ -631,8 +641,15 @@ def stream_reason(config, tile, ctas_per_cu) -> str | None:
     if row > 0xFFFF or config.geometry.max_tokens_per_rank > 0xFFFF:
         return "the producer gathers 16-bit rows of a 16-bit width"
     lds = s1f_producer_lds(run_rows=STREAM_RUN_ROWS, row_stride=row)["end"]
-    lds += stream_table_lds(config)
-    if int(ctas_per_cu) * ((lds + 4096 + 2047) // 2048 * 2048) > 327680:
+    if stream_seg_cols(config) == 3:
+        # The kernel's own check (kernel.py): the producer's LDS past its
+        # 128-aligned ring, plus the control words beside the arena.
+        lds = (lds + 127) // 128 * 128 + stream_table_lds(config)
+        need = (lds + 64 + epr_pad(config.experts_per_rank) * 4 + 2047) // 2048
+    else:
+        lds += stream_table_lds(config)
+        need = (lds + 4096 + 2047) // 2048
+    if int(ctas_per_cu) * need * 2048 > 327680:
         return f"the producer ring ({lds} B) does not fit {ctas_per_cu} CTAs per CU"
     return None
 
@@ -643,9 +660,41 @@ def stream_npos(config) -> int:
     return _pow2_at_least(config.world_size * config.experts_per_rank, 128)
 
 
+#: (hidden, inter) whose STREAM segment table packs a position's row count and
+#: segment into one word (count | segment << 16: a source's rows of an expert
+#: are 16-bit, X1's, and a segment is below 2^15), three columns instead of
+#: four. The producers copy the table into LDS past their ring; at Kimi-K3's
+#: real EP8 (896 or 912 positions, 1024 padded) the four columns left the
+#: small compact tile's 4 CTAs a CU 1280 B short of STREAM, and it ran the
+#: dispatch without it. A packed table is checked against the kernel's
+#: control words instead of a 4 KB guard. Real 2-node EP8, 320 tokens per
+#: rank, us a layer, without STREAM -> packed STREAM: routed only 206.4 ->
+#: 178.4, with 2 shared replicas 212.5 -> 185.5.
+STREAM_SEG_PACK = {
+    (3584, 3072): 1,  # Kimi-K3
+    None: 0,
+}
+
+
+def stream_seg_cols(config) -> int:
+    """Columns of the STREAM segment table: 3 when STREAM_SEG_PACK packs it
+    and the producers' 16-byte copy covers three columns evenly, else 4."""
+    npos = stream_npos(config)
+    pack = STREAM_SEG_PACK.get(
+        (config.hidden_dim, config.geometry.inter_dim), STREAM_SEG_PACK[None]
+    )
+    if (
+        pack
+        and 3 * npos % (16 * WAVE) == 0
+        and config.world_size * config.experts_per_rank < 1 << 15
+    ):
+        return 3
+    return 4
+
+
 def stream_table_lds(config) -> int:
     """Bytes of a producer's LDS copy of the segment table."""
-    return (4 * stream_npos(config) + 32) * 4
+    return (stream_seg_cols(config) * stream_npos(config) + 32) * 4
 
 
 def stream_layout(*, npes, experts_per_rank, max_tok_per_rank, row, tile_cap):

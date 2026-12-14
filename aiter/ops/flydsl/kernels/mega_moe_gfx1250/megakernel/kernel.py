@@ -110,6 +110,7 @@ def make_megakernel(
     lds_interleave2=0,
     weight_th=None,
     shared_experts=(),
+    seg_cols=4,
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -151,6 +152,9 @@ def make_megakernel(
 
     ``lds_interleave2``: GEMM2's builder ``lds_soa_load_interleave`` (config.STREAM_TILES
     sets it per shape).
+
+    ``seg_cols`` (STREAM): columns of the segment table, 4 or 3 (the row
+    count and segment packed into one word, config.stream_seg_cols).
 
     ``weight_th``: the weight TDM loads' (GEMM1, GEMM2) temporal hint; None
     takes config.WEIGHT_TDM_TH's by shape (config.slots_tile sets it per step
@@ -248,6 +252,12 @@ def make_megakernel(
         mb = s1f_producer_lds(run_rows=STREAM_RUN_ROWS, row_stride=ROW)
         TBL_OFF = (mb["end"] + 127) // 128 * 128
         NPOS2 = lay_s["npos"]
+        SEG_COLS = int(seg_cols)
+        if SEG_COLS not in (3, 4) or (
+            SEG_COLS == 3
+            and (3 * NPOS2 % (16 * WAVE) or npes * EPR >= 1 << 15)
+        ):
+            raise ValueError(f"seg_cols={SEG_COLS} does not fit {npes * EPR} positions")
         RBK = s1f_block_runs(max_tok_per_rank)
         # GEMM1 claimed per XCC (protocol.gemm_queue): faster with two
         # n-tiles an XCC (DSR1 4096 tpr -12 us); three (Pro) read a little
@@ -298,12 +308,13 @@ def make_megakernel(
             SEND_N=lay_s["send_n"],
             NPOS=npes * EPR,
             NPOS2=NPOS2,
+            SEG_COLS=SEG_COLS,
             SF=S1F_SHARED_FIRST if S1F_SHARED_FIRST < EPR else 0,
             TBL_OFF=TBL_OFF,
             WIRE_B=int(max_tok_per_rank) * ROW,
             ST_LAY=lay_s,
         )
-        PROD_LDS = TBL_OFF + (4 * NPOS2 + 32) * 4
+        PROD_LDS = TBL_OFF + (SEG_COLS * NPOS2 + 32) * 4
     TR_BASE = CTL_WORDS  # i64 stamps [G][TR_N] after the control words
     RT_BASE = TR_BASE + 2 * G * TR_N  # i64 [RT_N][4] per-route stamps
     # Shared experts' counters (megakernel.shared) past the route stamps.
@@ -435,6 +446,7 @@ def make_megakernel(
             ("pf", PREF_B // 1024, min(256 * 1024, int(tile_n) * (H // 2)) // 1024),
             ("pt", PREF_MIN_TOK if PREF_B else 32, 32),
             ("li", int(lds_interleave2), 0),
+            ("sc", st_kw["SEG_COLS"] if STREAM else 4, 4),
             ("ru", RED_UN, 2 if COMPACT else 1),
         )
         if val != default
