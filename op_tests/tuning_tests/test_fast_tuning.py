@@ -804,19 +804,23 @@ class TestFlydslV2Stage1Candidates(unittest.TestCase):
         does not divide, and compile_mixed_moe_gemm1 raises on the candidate
         after dispatch. k_wave 2 leaves 1280, which it divides."""
         from aiter import ActivationType, QuantType, dtypes
+        from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
         from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
 
         tuner = gemm_moe_tune.FmoeTuner.__new__(gemm_moe_tune.FmoeTuner)
         shape = ("gfx950", 256, 1, 2560, 640, 513, 11, ActivationType.Silu)
         quant = (dtypes.bf16, dtypes.fp4x2, dtypes.fp4x2, QuantType.per_1x32, 1, 0)
-        tile_k_256 = [
-            task[0][2]
-            for task in tuner.gen_flydsl_v2_2stages_task(shape + quant, [32])
-            if task[0][1] == "stage1" and "x256_" in task[0][2]
-        ]
+        k_waves_at_tile_k_256 = []
+        for task in tuner.gen_flydsl_v2_2stages_task(shape + quant, [32]):
+            if task[0][1] != "stage1":
+                continue
+            params = get_flydsl_kernel_params(task[0][2])
+            self.assertIsNotNone(params, task[0][2])
+            if params["tile_k"] == 256:
+                k_waves_at_tile_k_256.append(params["k_wave"])
 
-        self.assertEqual([name for name in tile_k_256 if "_kw4" in name], [])
-        self.assertTrue(any("_kw2" in name for name in tile_k_256))
+        self.assertNotIn(4, k_waves_at_tile_k_256)
+        self.assertIn(2, k_waves_at_tile_k_256)
 
 
 class TestParallelMxfp4Precompile(unittest.TestCase):
