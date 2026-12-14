@@ -20,7 +20,11 @@ count, on both ranks (and on gfx950, the two codecs bitwise equal):
     NCCL): other dtypes, unsupported widths, too many rows, overlapping
     input and output, tensors off the communicator's GPU (CPU, a CUDA input
     with a CPU output, the other rank's GPU); a direct call with such tensors
-    raises before it launches, and the next call is still right.
+    raises before it launches, and the next call is still right;
+  construction is collective and refuses what cannot work: two ranks that pass
+    a different hidden, max_rows or hw_cvt both raise ValueError (no rank
+    waits), and a GPU that is not gfx950 raises RuntimeError on both ranks,
+    before anything is allocated; the next construction still works.
 With --bench, also times one call, graph-captured, against NCCL and the bf16
 custom reduce-scatter.
 
@@ -30,6 +34,7 @@ Usage: python test_quant_reduce_scatter.py [-r ROWS ...] [--hidden H ...] [--ben
 import argparse
 import os
 from multiprocessing import Pool, set_start_method
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -37,6 +42,7 @@ import torch.distributed as dist
 from aiter import test_common
 from aiter.dist import parallel_state as ps
 from aiter.dist import utils as dist_utils
+from aiter.dist.device_communicators import quant_reduce_scatter as qrs_module
 from aiter.dist.device_communicators.quant_reduce_scatter import QuantReduceScatter
 
 set_start_method("spawn", force=True)
@@ -80,6 +86,43 @@ def errors(out, parts, rank, rows):
     zero_ok = bool((out[zero] == 0).all())
     finite = bool(torch.isfinite(out.float()).all())
     return e_max, e_rms, zero_ok, finite
+
+
+def check_refused_construction(ca, rank):
+    """Constructions that must raise, on both ranks and without a hang, and
+    leave the communicator without a QuantReduceScatter (the main one is built
+    after this). A construction that is wrongly accepted is dropped again so
+    the later cases still run."""
+    bad = []
+    pool = ca._pool
+
+    def attempt(label, exc, **kw):
+        try:
+            QuantReduceScatter(ca, **kw)
+            bad.append(f"{label}: constructed instead of raising {exc.__name__}")
+        except exc:
+            pass
+        except (TypeError, ValueError, RuntimeError) as e:  # the wrong error
+            bad.append(f"{label}: raised {type(e).__name__}, not {exc.__name__}")
+        buf = pool._buffers.pop(qrs_module._KEY, None)
+        if buf is not None:
+            buf.close()
+
+    # the two ranks differ in one parameter each: layout-setting parameters
+    attempt("max_rows differs", ValueError, hidden=5120, max_rows=64 * (1 + rank))
+    attempt("hidden differs", ValueError, hidden=(4096, 5120)[rank], max_rows=64)
+    attempt("hw_cvt differs", ValueError, hidden=5120, max_rows=64, hw_cvt=rank == 0)
+    # an argument invalid on one rank only: both ranks still raise, neither waits
+    attempt("invalid hidden on one rank", ValueError, hidden=(3000, 5120)[rank])
+    # not gfx950 (both ranks report gfx942)
+    with mock.patch.object(
+        qrs_module,
+        "get_gfx_runtime_for_device",
+        lambda device=None: "gfx942",
+        create=True,
+    ):
+        attempt("gfx942", RuntimeError, hidden=5120, max_rows=64)
+    return bad
 
 
 def check_rows(group, qrs, rows, hidden, seed, graphs):
@@ -174,6 +217,7 @@ def rank_main(rank, world, init_method, row_counts, hiddens, bench):
     dist.all_reduce(torch.zeros(1, device="cuda"), group=group.device_group)
     torch.cuda.synchronize()
     ca = group.device_communicator.ca_comm
+    refused = check_refused_construction(ca, rank)
     # one staging buffer for the widest case: every (hidden, rows) below fits
     qrs = QuantReduceScatter(ca, hidden=max(hiddens), max_rows=max(row_counts))
 
@@ -271,6 +315,9 @@ def rank_main(rank, world, init_method, row_counts, hiddens, bench):
         bad.append(f"call after the refused ones: e_max {e_max:.4f}")
     results.append(
         {"case": (h, "off-gpu", 7), "e_max": e_max, "e_rms": e_rms, "bad": bad}
+    )
+    results.append(
+        {"case": (h, "construction", 0), "e_max": 0.0, "e_rms": 0.0, "bad": refused}
     )
 
     torch.cuda.synchronize()

@@ -8,6 +8,12 @@ combine under attention DP 2 + expert parallel 2: each rank holds its partial
 of all 2R rows, [2R, H] bf16, and gets the sum of both ranks' partials for its
 own R rows, [R, H] bf16 (rank r owns rows [r*R, (r+1)*R)).
 
+Supported on gfx950 (MI350X/MI355X) only, where it was measured; construction
+refuses any other GPU. The software fp6 codec the kernel compiles for other
+targets is not a fast path: on an MI308X (gfx942) pair a review measured it
+about 10x slower than AITER's bf16 custom reduce-scatter (21.86 vs 2.21 us at
+R=108, H=5120; 93.85 vs 11.80 us at R=768), so it is not offered there.
+
 At decode sizes (R in the tens to hundreds, H 5120) a bf16 reduce-scatter
 between two GPUs is bound by their xGMI link, so only fewer bytes make it
 faster. Each rank quantizes only the rows its peer owns, to FP6 (OCP e2m3,
@@ -30,6 +36,8 @@ same signals runs on the compute stream can hang or read a slot being
 rewritten.
 
     qrs = QuantReduceScatter(ca_comm, hidden=5120, max_rows=1024)
+    Collective: both ranks construct it, with the same hidden, max_rows and
+    hw_cvt (each rank reads the peer's staging buffer at its own layout).
     qrs.supports(inp, out) -> bool   whether the call can take this path
     qrs(inp, out)                    inp [2R, H] bf16 (not modified), out [R, H]
     It registers no buffers, so it needs no capture of its own: capture it in
@@ -38,23 +46,30 @@ rewritten.
 
 import torch
 
+from ...jit.utils.chip_info import get_gfx_runtime_for_device
 from ...ops.quant_reduce_scatter import two_rank_quant_reduce_scatter
 from .custom_all_reduce import IPCBufferPool
 
 _HIDDENS = (4096, 5120, 7168, 8192)
+_ARCH = "gfx950"
 _KEY = "quant_reduce_scatter"
 _CODE_BYTES, _SCALE_BYTES = 768, 32  # per 1024 values
 
 
 class QuantReduceScatter:
     """ca_comm: an enabled 2-rank aiter CustomAllreduce on the IPC buffer pool
-    transport. hidden, max_rows: the staging buffer holds max_rows rows of
-    hidden values (a call with another hidden in 4096/5120/7168/8192 fits when
-    its rows x hidden do). hw_cvt: gfx950's hardware fp6 converts (the software
-    codec elsewhere); False forces the software codec. Both ranks must use
-    the same hw_cvt (the two codecs lay out the codes differently). One instance per
-    CustomAllreduce: its staging buffer is that pool's entry
-    "quant_reduce_scatter", freed with the pool."""
+    transport, on a gfx950 GPU. hidden, max_rows: the staging buffer holds
+    max_rows rows of hidden values (a call with another hidden in
+    4096/5120/7168/8192 fits when its rows x hidden do). hw_cvt: gfx950's
+    hardware fp6 converts; False forces the software codec (the two codecs lay
+    out the codes differently). One instance per CustomAllreduce: its staging
+    buffer is that pool's entry "quant_reduce_scatter", freed with the pool.
+
+    Construction is collective: both ranks must call it with the same hidden,
+    max_rows and hw_cvt, because a rank reads the peer's staging buffer at its
+    own layout. The ranks exchange them once, through the pool's key-value
+    store, and both raise ValueError if they differ. It raises RuntimeError on
+    both ranks, before allocating anything, when a GPU is not gfx950."""
 
     def __init__(
         self, ca_comm, hidden: int = 5120, max_rows: int = 1024, hw_cvt: bool = True
@@ -65,10 +80,6 @@ class QuantReduceScatter:
             raise ValueError(
                 f"QuantReduceScatter is for 2 ranks, not {ca_comm.world_size}"
             )
-        if hidden not in _HIDDENS:
-            raise ValueError(f"hidden must be one of {_HIDDENS}, not {hidden}")
-        if max_rows < 1:
-            raise ValueError(f"max_rows must be >= 1, not {max_rows}")
         pool = ca_comm._pool
         if not isinstance(pool, IPCBufferPool):
             raise TypeError(
@@ -76,6 +87,28 @@ class QuantReduceScatter:
             )
         if _KEY in pool:
             raise ValueError("this CustomAllreduce already has a QuantReduceScatter")
+        # Exchange what the ranks must agree on before any rank raises on its
+        # own arguments, so a rank is never left waiting for a peer that raised.
+        arch = get_gfx_runtime_for_device(ca_comm.device)
+        mine = (arch, hidden, max_rows, hw_cvt)
+        theirs = pool.all_gather_object(mine)[1 - ca_comm.rank]
+        if mine[1:] != theirs[1:]:
+            raise ValueError(
+                "QuantReduceScatter must be constructed with the same hidden, "
+                "max_rows and hw_cvt on both ranks; this rank has "
+                f"hidden={hidden}, max_rows={max_rows}, hw_cvt={hw_cvt}, its peer "
+                f"hidden={theirs[1]}, max_rows={theirs[2]}, hw_cvt={theirs[3]}"
+            )
+        if arch != _ARCH or theirs[0] != _ARCH:
+            raise RuntimeError(
+                f"QuantReduceScatter supports {_ARCH} only (this rank {arch}, its "
+                f"peer {theirs[0]}); it was not measured elsewhere, where the "
+                "software fp6 codec is much slower than a bf16 reduce-scatter"
+            )
+        if hidden not in _HIDDENS:
+            raise ValueError(f"hidden must be one of {_HIDDENS}, not {hidden}")
+        if max_rows < 1:
+            raise ValueError(f"max_rows must be >= 1, not {max_rows}")
         self.ca = ca_comm
         self.max_rows = max_rows
         self.hw_cvt = hw_cvt
