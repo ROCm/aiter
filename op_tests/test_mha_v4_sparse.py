@@ -1622,7 +1622,12 @@ def test_mha_v4_sparse_skipping_lut_holds_as_tile_count_grows(recipe_name):
 # 0.9999999 at 2 tiles; the pre-rebuild dense objects still match exactly).
 # test_mha_v4_sparse_all_true_mask_matches_dense keeps comparing them by cosine. Drop this once the
 # sparse objects are rebuilt from the same source.
-_BITWISE_STALE_SPARSE = frozenset({"i8fp8", "mxfp8"} if get_gfx() == "gfx950" else ())
+# The gfx942 i8fp8 dense object (#9603) seeds its QK accumulator with a constant offset that the
+# sparse build has no VGPRs for, so its scaled max rounds once differently (cosine 0.9999967 at 2
+# tiles; the pre-#9603 dense object matches exactly).
+_BITWISE_STALE_SPARSE = frozenset(
+    {"gfx950": {"i8fp8", "mxfp8"}, "gfx942": {"i8fp8"}}.get(get_gfx(), ())
+)
 
 
 @parametrize(
