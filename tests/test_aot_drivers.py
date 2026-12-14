@@ -261,8 +261,9 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
                     job["inter_dim"],
                     job["act"],
                     job["swiglu_limit"],
+                    job["combine_wire"],
                 ),
-                (4, 32, 4, 3072, "swigluoai", 7.0),
+                (4, 32, 4, 3072, "swigluoai", 7.0, "bf16"),
             )
             # The replay builds the fused small-input route, so its kernels are preloaded.
             self.assertTrue(

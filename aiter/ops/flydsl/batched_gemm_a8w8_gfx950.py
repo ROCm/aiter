@@ -37,6 +37,7 @@ from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .aot_launch import aot_factory
 from .kernels.bmm_a8w8_mxscale_gfx950 import (
+    PERSIST_WGS,
     SCALE_BLOCKS,
     W_SCALE_ROWS,
     bmm_config_name,
@@ -50,6 +51,7 @@ from .kernels.tensor_shim import (
     check_e8m0,
     current_raw_stream,
     ptr_arg,
+    set_kernarg_preload,
 )
 
 BMM_MFMA_NAME_PREFIX = "flydsl_bmm_mxfp8_mfma"
@@ -60,16 +62,28 @@ _BMM_KERNEL_NAME_RE = re.compile(
     r"_w(?P<m_warp>\d+)x(?P<n_warp>\d+)_nb(?P<num_buffers>\d+)_sk(?P<splits>\d+)"
     r"(?:_bd(?P<b_ahead>\d+))?(?P<b_nt>_nt)?"
     r"(?P<xcd_order>_xcd(?P<xcd_swizzle>[1-9]\d*)?)?"
-    r"(?P<per_stage>_sps)?$"
+    r"(?P<per_stage>_sps)?(?:_pst(?P<persist>[1-9]\d*))?$"
 )
+_NPL = "_npl"
+
+
+def _split_npl(name: str) -> tuple[str, bool]:
+    """(the name without a trailing ``_npl``, whether its launches use kernarg
+    preload): the one place a bmm row's ``_npl`` is read. It is a launch option,
+    not a kernel argument, so it stays out of the launch config, whose keys bind
+    the kernel's signature (and check_bmm_config's, bmm_config_name's)."""
+    if name.endswith(_NPL):
+        return name[: -len(_NPL)], False
+    return name, True
 
 
 @functools.cache
 def _launch_config(name: str) -> MappingProxyType | None:
     """Launch arguments of a kernelName, parsed once per name (read-only), or
     None if the name breaks a rule of its own (xcd_swizzle_runs). Whether they
-    run at a shape is check_bmm_config's call."""
-    match = _BMM_KERNEL_NAME_RE.fullmatch(name)
+    run at a shape is check_bmm_config's call. A ``_npl`` name has its base
+    name's arguments (see _split_npl)."""
+    match = _BMM_KERNEL_NAME_RE.fullmatch(_split_npl(name)[0])
     if match is None:
         return None
     groups = match.groupdict()
@@ -78,7 +92,9 @@ def _launch_config(name: str) -> MappingProxyType | None:
     xcd_order = groups.pop("xcd_order")
     xcd_swizzle = groups.pop("xcd_swizzle")
     per_stage = groups.pop("per_stage")
+    persist = groups.pop("persist")
     cfg = {key: int(value) for key, value in groups.items()}
+    cfg["persist"] = int(persist or 0)
     cfg["b_direct"] = b_ahead is not None
     cfg["b_ahead"] = int(b_ahead or 1)
     cfg["b_nt"] = b_nt is not None
@@ -88,6 +104,14 @@ def _launch_config(name: str) -> MappingProxyType | None:
     if not xcd_swizzle_runs(cfg["xcd_swizzle"], cfg["xcd_order"], cfg["splits"]):
         return None
     return MappingProxyType(cfg)
+
+
+def kernarg_preload(name: str | None) -> bool:
+    """Whether a tuned row's launches use kernarg preload: all but a ``_npl`` row
+    (where a same-process A/B measured it slower). Read off the row's own name,
+    so the kernel its launch falls back to (persistent grid, fused quant) keeps
+    the row's choice."""
+    return not name or _split_npl(name)[1]
 
 
 def parse_bmm_kernel_name(name: str) -> dict | None:
@@ -211,7 +235,9 @@ def bmm_candidate_names(
     M), the heuristic pick, and their K splits from half to double that run
     it. ``scale_args`` are check_bmm_config's. Split K keeps its own tile
     order, so a split variant drops the seed's xcd_order and xcd_swizzle (a
-    split ``_xcd`` name runs the same kernel as the plain one)."""
+    split ``_xcd`` name runs the same kernel as the plain one). An unsplit
+    variant that puts a whole 2+ tiles on every CU is also timed persistent
+    (``_pst<p>``)."""
     runs = functools.partial(bmm_config_runs, b, n, k, scale_args)
     names = set(seeds)
     try:
@@ -220,6 +246,7 @@ def bmm_candidate_names(
         pass
     out = set()
     for cfg in filter(None, map(parse_bmm_kernel_name, names)):
+        cfg["persist"] = 0  # a seed's tile count changes with M: re-derived below
         base = cfg["splits"]
         for splits in {base, *(s for s in _SPLITS if base / 2 <= s <= base * 2)}:
             variant = {**cfg, "splits": splits}
@@ -227,10 +254,20 @@ def bmm_candidate_names(
                 variant.update(xcd_order=False, xcd_swizzle=0)
             if runs(variant):
                 out.add(bmm_kernel_name(**variant))
-        for swizzle in (0, *_XCD_SWIZZLES):
+        persistent = None
+        for swizzle in (cfg["xcd_swizzle"], 0, *_XCD_SWIZZLES):
             variant = {**cfg, "splits": 1, "xcd_order": True, "xcd_swizzle": swizzle}
             if runs(variant):
                 out.add(bmm_kernel_name(**variant))
+                persistent = persistent or variant
+        # 2+ tiles a CU: also persistent, the next tile's loads issued under
+        # the current tile's last K steps. It maps its own tiles to XCDs, so
+        # one swizzle (the seed's, if it runs) names it; that one is what a
+        # padded-M lookup falls back to.
+        if persistent:
+            persistent = {**persistent, "persist": _persist_tiles(persistent, b, m, n)}
+            if persistent["persist"] > 1 and runs(persistent):
+                out.add(bmm_kernel_name(**persistent))
     return sorted(out)
 
 
@@ -288,7 +325,8 @@ def _constexprs(
     name: str, n: int, k: int, b: int, *scale_args, fuse_quant_out: bool = False
 ) -> tuple:
     """A kernel's Constexpr arguments in parameter order, the key of its
-    compiled launcher. ``scale_args`` are the _SCALE_PARAMS values."""
+    compiled launcher together with the kernarg-preload flag (``_launch``).
+    ``scale_args`` are the _SCALE_PARAMS values."""
     bound = inspect.signature(launch_bmm_a8w8_mxscale.func).bind(
         *(None,) * _RUNTIME_PARAMS,
         n,
@@ -304,9 +342,10 @@ def _constexprs(
 
 @aot_factory("bmm_a8w8_mxscale_gfx950")
 @functools.cache
-def _bound_launcher(constexprs: tuple):
+def _bound_launcher(constexprs: tuple, preload: bool = True):
     """launch_bmm_a8w8_mxscale with its Constexprs bound, so that every
-    parameter left is a runtime argument the AOT cache can export."""
+    parameter left is a runtime argument the AOT cache can export.
+    ``preload`` adds the kernarg-preload hint (False for a ``_npl`` row)."""
 
     @flyc.jit
     def launch_bmm(
@@ -333,18 +372,25 @@ def _bound_launcher(constexprs: tuple):
             *constexprs,
         )
 
-    # The call inlines while tracing; keep the kernel's compile hints.
-    launch_bmm.compile_hints.update(launch_bmm_a8w8_mxscale.compile_hints)
-    return launch_bmm
+    # The call inlines while tracing; keep the kernel's compile hints, with a copy
+    # of its llvm_options (the hints merge shallowly: set_kernarg_preload below
+    # must not reach the kernel's own dict, which every launcher copies).
+    hints = dict(launch_bmm_a8w8_mxscale.compile_hints)
+    if "llvm_options" in hints:
+        hints["llvm_options"] = dict(hints["llvm_options"])
+    launch_bmm.compile_hints.update(hints)
+    # Decode-size launches are a few microseconds: the first kernarg s_load wait
+    # is a measurable part of them (DSv4.1 decode rows -1.6% median, up to -5.5%).
+    return set_kernarg_preload(launch_bmm) if preload else launch_bmm
 
 
-def _launch(tensors, m, stream, constexprs: tuple) -> None:
+def _launch(tensors, m, stream, constexprs: tuple, preload: bool = True) -> None:
     """The one call into the kernel, shared by the runtime and AOT paths so
     both build the same cache entry. ``tensors`` are Out, XQ, WQ, x_scale,
     w_scale, split-K partials and counters; only their addresses reach the
     kernel. Under compile-only (AOT) it builds the entry without launching."""
     _run_compiled(
-        _bound_launcher.lazy(constexprs),
+        _bound_launcher.lazy(constexprs, preload),
         *map(ptr_arg, tensors),
         m,
         stream,
@@ -364,14 +410,19 @@ def compile_bmm_a8w8_mxfp8_gfx950(
 ) -> None:
     """Compile ``kernel_name`` for ``[B, N, K]`` with 1 x x_scale_k x_scale
     blocks (column-major if x_scale_transposed) and w_scale_n x w_scale_k
-    w_scale blocks, as run_bmm_a8w8_mxfp8_gfx950 would launch it. M is a
-    runtime argument, so this serves every M. Call it under
+    w_scale blocks, as run_bmm_a8w8_mxfp8_gfx950 would launch it, with the
+    name's kernarg preload (``_npl``). M is a runtime argument, so this serves
+    every M -- except for a persistent ``_pst<p>`` name, which serves only the
+    M whose grid is exactly ``cu_num * p`` tiles at batch 1; any other M runs
+    the name without ``_pst``, a separate entry. Call it under
     ``aiter.aot.flydsl.common.compile_only_env``."""
     constexprs = _constexprs(
         kernel_name, n, k, b, x_scale_k, w_scale_n, w_scale_k, x_scale_transposed
     )
     placeholder = torch.empty(0, dtype=torch.uint8)
-    _launch((placeholder,) * 7, 1, fx.Stream(0), constexprs)
+    _launch(
+        (placeholder,) * 7, 1, fx.Stream(0), constexprs, kernarg_preload(kernel_name)
+    )
 
 
 def run_bmm_a8w8_mxfp8_gfx950(
@@ -485,11 +536,13 @@ def run_bmm_a8w8_mxfp8_gfx950(
     if kernel_name and _launch_config(kernel_name) is None:
         _warn_unrecognised(kernel_name)
         kernel_name = None
+    preload = kernarg_preload(kernel_name)
     if fuse and not kernel_name and m > _FUSED_LARGE_M:
         kernel_name = _FUSED_LARGE_M_KERNEL  # no flydsl row: see _FUSED_LARGE_M
     name = kernel_name or pick_bmm_kernel_name(b, m, n, k, *scale_args)
     if fuse:
         name = _fused_quant_name(name, b, m, n, k, scale_args)
+    name = _persist_fallback(name, b, m, n, fuse)
     cfg = _require_config(name)
     stream = current_raw_stream(XQ.device)
     partials = counters = Out
@@ -514,8 +567,34 @@ def run_bmm_a8w8_mxfp8_gfx950(
         m,
         fx.Stream(stream),
         _constexprs(name, n, k, b, *scale_args, fuse_quant_out=fuse),
+        preload,
     )
     return Out
+
+
+def _persist_tiles(cfg, b: int, m: int, n: int) -> int:
+    """Tiles per workgroup of cfg's persistent launch at this shape, or 0 where
+    its grid is not whole: batch 1 and PERSIST_WGS (= cu_num) workgroups of
+    the same number of tiles each."""
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    tiles = ceildiv(m, cfg["tile_m"]) * (n // cfg["tile_n"]) * b
+    if b != 1 or get_cu_num() != PERSIST_WGS or tiles % PERSIST_WGS:
+        return 0
+    return tiles // PERSIST_WGS
+
+
+def _persist_fallback(name: str, b: int, m: int, n: int, fuse: bool) -> str:
+    """A ``_pst<p>`` row runs persistent only where its grid is whole and the
+    output bf16 (a padded-M lookup can hand the row another M); elsewhere the
+    same tile config one tile a workgroup (a ``_npl`` row keeps its ``_npl``)."""
+    cfg = _launch_config(name)
+    if cfg is None or not cfg["persist"]:
+        return name
+    if not fuse and _persist_tiles(cfg, b, m, n) == cfg["persist"]:
+        return name
+    base, preload = _split_npl(name)
+    return base[: base.rindex("_pst")] + ("" if preload else _NPL)
 
 
 _FUSED_LARGE_M = 1024
@@ -540,7 +619,7 @@ def _fused_quant_name(name: str, b: int, m: int, n: int, k: int, scale_args) -> 
         _require_config(name),
         _require_config(pick_bmm_kernel_name(b, m, n, k, *scale_args)),
     ):
-        cfg = {**cfg, "splits": 1}
+        cfg = {**cfg, "splits": 1, "persist": 0}
         if not xcd_swizzle_runs(cfg["xcd_swizzle"], cfg["xcd_order"], 1):
             cfg["xcd_swizzle"] = 0
         if cfg["tile_n"] % 32 == 0 and bmm_config_runs(b, n, k, scale, cfg):
