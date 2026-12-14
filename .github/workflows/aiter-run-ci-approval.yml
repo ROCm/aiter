@@ -23,7 +23,7 @@ jobs:
     permissions:
       contents: read
       issues: write
-      pull-requests: read
+      pull-requests: write
       statuses: write
     steps:
       - name: Authorize run-ci label
@@ -86,6 +86,12 @@ jobs:
                 });
                 core.info(`Removed ${RUN_CI_LABEL}: ${reason}.`);
               } catch (error) {
+                if (error.status === 403) {
+                  await core.summary
+                    .addHeading('Aiter Run CI Approval')
+                    .addRaw(`${reason}; failed to remove \`${RUN_CI_LABEL}\` because the workflow token cannot write PR labels.\n`)
+                    .write();
+                }
                 if (error.status !== 404) {
                   throw error;
                 }
