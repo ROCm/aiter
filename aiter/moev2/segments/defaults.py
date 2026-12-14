@@ -13,7 +13,7 @@ import functools
 import os
 
 from aiter import QuantType
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
 BLOCK_SIZE_M = 32
 
@@ -52,7 +52,7 @@ def default_block_m(quant_type, token, topk, expert, inter_dim, model_dim):
         quant_type == QuantType.No
         and expert >= 128
         and inter_dim <= 1024
-        and get_gfx() == "gfx942"
+        and get_gfx_runtime() == "gfx942"
         and get_cu_num() == 80
     ):
         # MI308X: 128-row tiles are mostly padding; 64 pays off from ~40 rows/expert
