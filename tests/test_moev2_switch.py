@@ -269,22 +269,28 @@ def test_op_entry_path_sees_the_legacy_fused_decode_sort_quant_switch(monkeypatc
 
     seen = []
 
+    def claims(call):
+        # Routing computes the call-cache key, which reads the switch.
+        seen.append(("route", hooks.fused_decode_sort_quant_disabled()))
+        return True
+
     def run(call):
         seen.append(hooks.fused_decode_sort_quant_disabled())
         return torch.zeros(2, 8, dtype=torch.bfloat16)
 
-    paths.register(paths.Path("a4w4", lambda call: True, run, entry="op"))
+    paths.register(paths.Path("a4w4", claims, run, entry="op"))
     _set(monkeypatch, "a4w4")
     monkeypatch.setattr(legacy, "_fused_decode_sort_quant_disabled", True)
     legacy.fused_moe(*_cpu_moe_args())
-    assert seen == [True]
+    assert seen == [("route", True), True]
+    seen.clear()
     assert not hooks.fused_decode_sort_quant_disabled()
     # Unset in legacy, the switch leaves the v2 hook as the caller set it.
     monkeypatch.setattr(legacy, "_fused_decode_sort_quant_disabled", False)
     legacy.fused_moe(*_cpu_moe_args())
     with hooks.disable_fused_decode_sort_quant():
         legacy.fused_moe(*_cpu_moe_args())
-    assert seen == [True, False, True]
+    assert seen == [("route", False), False, ("route", True), True]
 
 
 def test_torch_compile_traces_the_hooks_with_a_path_active(monkeypatch):

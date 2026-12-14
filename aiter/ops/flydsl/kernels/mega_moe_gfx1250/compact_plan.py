@@ -79,6 +79,88 @@ def compact_plan_blocks(routes: int) -> int:
     return max(1, min(PLAN_MAX_BLOCKS, -(-routes // _LDS_ROUTE_CAP)))
 
 
+#: LDS limit used when no device can be queried (CPU-side planning, tests).
+COMPACT_PLAN_LDS_FALLBACK = 160 * 1024
+
+
+@functools.cache
+def compact_plan_lds_limit() -> int:
+    """Dynamic LDS one ``tdm_compact_plan`` workgroup may allocate: the device's
+    ``shared_memory_per_block`` (327680 B on MI455X / gfx1250). A launch above it
+    is rejected by ``hipModuleLaunchKernel`` with ``hipErrorInvalidValue``
+    (EP16 decode at tile 16: 430624 B). Falls back to 160 KiB without a device."""
+    import torch
+
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        limit = int(getattr(props, "shared_memory_per_block", 0) or 0)
+        if limit > 0:
+            return limit
+    return COMPACT_PLAN_LDS_FALLBACK
+
+
+def compact_plan_lds_bytes(
+    *,
+    npes: int,
+    experts_per_rank: int,
+    compact_cap: int,
+    max_routes: int,
+    tile_m: int,
+    plan_blocks: int = PLAN_BLOCKS,
+    emit_runs: bool = True,
+    s1f: bool = True,
+    use_sparse: bool = False,
+) -> int:
+    """Upper bound on the dynamic LDS (bytes) ``compile_tdm_compact_plan``
+    allocates for these parameters. Mirrors its ``smem.allocate`` calls and
+    their alignments; keep it in sync with that function. The dominant term is
+    ``t2e`` (``ceil(compact_cap / tile_m) * 4``), so a 16-row tile at EP16 can
+    overflow ``compact_plan_lds_limit()`` while a 32-row tile fits."""
+
+    def _al(off: int, a: int) -> int:
+        return (off + a - 1) // a * a
+
+    npes = int(npes)
+    epr = int(experts_per_rank)
+    segs = npes * epr
+    hist_dwords = _align32(segs)
+    max_routes = max(1, int(max_routes))
+    route_vec = 4 if max_routes % 4 == 0 else (2 if max_routes % 2 == 0 else 1)
+    plan_blocks = max(1, int(plan_blocks))
+    per_block = -(-max_routes // plan_blocks)
+    chunk_cap = -(-per_block // route_vec) * route_vec
+    merge_routes = chunk_cap <= _LDS_ROUTE_CAP
+    stage_send = emit_runs and merge_routes
+    n_chunks = (segs + WAVE - 1) // WAVE
+    bnd_n = npes + 1
+    tile_cap = (int(compact_cap) + int(tile_m) - 1) // int(tile_m)
+
+    off = 0
+    off = _al(off, 128) + hist_dwords * 4  # hist
+    off = _al(off, 16) + segs * 4  # total
+    off = _al(off, 16) + segs * 4  # pref
+    off = _al(off, 128) + npes * hist_dwords * 4  # matrix
+    if merge_routes:
+        off = _al(off, 16) + chunk_cap * 4  # routes
+    if use_sparse:  # pack + recv (opt-in only)
+        off = _al(off, 128) + hist_dwords * 4
+        off = _al(off, 128) + npes * hist_dwords * 4
+    if emit_runs:
+        for _ in range(4):  # sendpos, ccl, rcnt, rexcl
+            off = _al(off, 16) + segs * 4
+        off = _al(off, 16) + n_chunks * 4  # ctot
+        off = _al(off, 16) + 4 * 4  # misc
+        if s1f:
+            off = _al(off, 16) + tile_cap * 4  # t2e  (dominant at tile 16)
+            off = _al(off, 16) + epr * bnd_n * 4  # bnd
+        if stage_send:
+            off = _al(off, 16) + chunk_cap * 4  # send
+            if plan_blocks > 1:
+                off = _al(off, 16) + segs * 4  # lpos
+                off = _al(off, 16) + segs * 4  # bcnt
+    return off
+
+
 def compact_plan_waves(*, npes: int, max_routes: int) -> int:
     """Waves for ``tdm_compact_plan``. Must be >= ``npes`` (one warp TDM-stores each peer).
 
