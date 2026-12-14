@@ -26,7 +26,7 @@ def _weights(n, k, g):
     return w, packed, scale, bias
 
 
-def _launch(k, m, n, a, a_scale, w, w_scale, bias, *extra, out=None, **options):
+def _launch(k, m, n, a, a_scale, w, w_scale, bias, runtime=None, out=None, **options):
     """The host GEMM launched by hand, as its callers did before the ops existed."""
     import flydsl.expr as fx
 
@@ -35,8 +35,9 @@ def _launch(k, m, n, a, a_scale, w, w_scale, bias, *extra, out=None, **options):
 
     if out is None:
         out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device="cuda")
+    kernel = compile_a6w6_host_4w(K=k, num_cu=get_cu_num(), bias=True, **options)
     _run_compiled(
-        compile_a6w6_host_4w(K=k, num_cu=get_cu_num(), bias=True, **options),
+        kernel,
         a.view(-1),
         w.view(-1),
         out.view(-1),
@@ -45,7 +46,7 @@ def _launch(k, m, n, a, a_scale, w, w_scale, bias, *extra, out=None, **options):
         bias,
         bias[:1],
         bias[:1],
-        *extra,
+        *(kernel.slots(**runtime) if runtime else ()),
         m,
         n,
         fx.Stream(torch.cuda.current_stream()),
@@ -96,8 +97,7 @@ def test_linear(shape):
         packed,
         scale,
         bias,
-        residual.data_ptr(),
-        gate.data_ptr(),
+        {"residual": residual.data_ptr(), "gate": gate.data_ptr()},
         residual_gate=True,
     )
     _same(got, want, "gated residual")
@@ -113,8 +113,7 @@ def test_linear(shape):
         packed,
         scale,
         bias,
-        residual.data_ptr(),
-        0,
+        {"residual": residual.data_ptr()},
         residual_gate=True,
         gate_ones=True,
     )
@@ -150,8 +149,7 @@ def test_linear_to_a(shape, gelu):
         packed,
         scale,
         bias,
-        want[0].data_ptr(),
-        want[1].data_ptr(),
+        {"a_packed": want[0].data_ptr(), "a_scales": want[1].data_ptr()},
         out=bias[:1],
         out_a=True,
         gelu=gelu,

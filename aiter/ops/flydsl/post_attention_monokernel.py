@@ -7,7 +7,7 @@ After attention each rank holds the output of its local heads for every rank's t
 call quantizes it to MXFP6 for the output projection, sends every peer its tokens' rows on
 the copy engines and runs the projection as one persistent A6W6 GEMM, launched behind the
 send, whose workgroups wait on the device for every peer's rows and start once they have all
-landed (``compile_a6w6_host_4w(k_wait=W, k_wait_all=True)``): the output all-to-all and the
+landed (``compile_a6w6_host_4w(k_wait=W)``): the output all-to-all and the
 projection's own quantize are gone. It returns the projection of this rank's tokens, bias included,
 ``[rows, out_features]`` BF16, or with a residual and a gate ``bf16(residual + gate *
 projection)`` from the GEMM's epilogue.
@@ -19,7 +19,7 @@ rows. Chunk p goes to rank p as K slice ``rank`` of its projection input, so sli
 rank's input holds rank c's heads, in the output all-to-all's head order (head
 ``c * heads_local + h``): the weight is the projection's own in the host's row order
 (``host_weight_order``). The GEMM reads this rank's own slice where the quantize wrote it
-(``a_self_delta``).
+(its ``self_delta``).
 
 Protocol: call n (from 1) runs on the caller's stream as the quantize into the source buffer
 of n's parity; the send (``post_attention_monokernel_send``), which posts every peer its
@@ -199,8 +199,8 @@ class PostAttentionMonokernel:
                 for p in range(2)
             ]
             self._flags = buffer(flags, 4 * world_size).view(torch.int32)
-            # a_self_delta: from slice ``rank`` of a receive buffer to the source's of the
-            # same parity, for the codes and the scales alike.
+            # The GEMM's self_delta: from slice ``rank`` of a receive buffer to the source's of
+            # the same parity, for the codes and the scales alike.
             self._self_delta = source
             self._writeback = compile_l2_writeback(xcds=xcds)
             self._send = compile_post_attention_send(
@@ -221,10 +221,6 @@ class PostAttentionMonokernel:
                 "a_tile_strides": (row_tiles, blocks * row_tiles),
                 "a_slice_tiles": heads_local,
                 "k_wait": world_size,
-                # One wait per workgroup for every slice: the slowest rank, which sets the
-                # pace, finds them all in, and per-slice acquires cost ~100 us at Wan's shape.
-                "k_wait_all": True,
-                "a_self_delta": True,
             }
             self._gemms = {
                 (False, False): compile_a6w6_host_4w(**consumer),
@@ -305,11 +301,16 @@ class PostAttentionMonokernel:
         )
         out = torch.empty((rows, n), dtype=torch.bfloat16, device=self.device)
         a, a_scale = self._recv[parity]
-        epilogue = ()
+        epilogue = {}
         if residual is not None:
-            epilogue = (residual.data_ptr(), 0 if gate is None else gate.data_ptr())
+            epilogue["residual"] = residual.data_ptr()
+            if gate is not None:
+                epilogue["gate"] = gate.data_ptr()
+        gemm = self._gemms[
+            (residual is not None, residual is not None and gate is None)
+        ]
         _run_compiled(
-            self._gemms[(residual is not None, residual is not None and gate is None)],
+            gemm,
             a,
             weight.view(-1),
             out.view(-1),
@@ -318,11 +319,13 @@ class PostAttentionMonokernel:
             bias,
             bias[:1],
             bias[:1],
-            self._flags.data_ptr(),
-            call,
-            self.rank,
-            *epilogue,
-            self._self_delta,
+            *gemm.slots(
+                flags=self._flags.data_ptr(),
+                target=call,
+                me=self.rank,
+                self_delta=self._self_delta,
+                **epilogue,
+            ),
             rows,
             n,
             stream,

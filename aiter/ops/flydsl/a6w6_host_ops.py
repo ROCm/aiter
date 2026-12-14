@@ -93,17 +93,12 @@ def a6w6_host_linear(
         _run_compiled(_gemm(in_features), *operands, rows, n, stream)
         return out
     _check("residual", residual, torch.bfloat16, rows * n, a.device)
+    epilogue = {"residual": residual.data_ptr()}
     if gate is not None:
         _check("gate", gate, torch.float32, n, a.device)
-    _run_compiled(
-        _gemm(in_features, residual_gate=True, gate_ones=gate is None),
-        *operands,
-        residual.data_ptr(),
-        0 if gate is None else gate.data_ptr(),
-        rows,
-        n,
-        stream,
-    )
+        epilogue["gate"] = gate.data_ptr()
+    gemm = _gemm(in_features, residual_gate=True, gate_ones=gate is None)
+    _run_compiled(gemm, *operands, *gemm.slots(**epilogue), rows, n, stream)
     return out
 
 
@@ -119,8 +114,9 @@ def a6w6_host_linear_to_a(
     sizes = mxfp6_gemm_pack_size(rows, n)
     packed = torch.empty(sizes[0], dtype=torch.uint8, device=a.device)
     scale = torch.empty(sizes[1], dtype=torch.uint8, device=a.device)
+    gemm = _gemm(in_features, out_a=True, gelu=gelu, out_c=False)
     _run_compiled(
-        _gemm(in_features, out_a=True, gelu=gelu, out_c=False),
+        gemm,
         a.view(-1),
         weight.view(-1),
         bias[:1],
@@ -129,8 +125,7 @@ def a6w6_host_linear_to_a(
         bias,
         bias[:1],
         bias[:1],
-        packed.data_ptr(),
-        scale.data_ptr(),
+        *gemm.slots(a_packed=packed.data_ptr(), a_scales=scale.data_ptr()),
         rows,
         n,
         fx.Stream(torch.cuda.current_stream()),
