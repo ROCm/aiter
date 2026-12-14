@@ -653,6 +653,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
             (XQ.dtype, WQ.dtype, x_scale.dtype, w_scale.dtype),
         )
         if plan is not None and Out.dtype == torch.bfloat16:
+            _observe_launch(kernel_name)
             return run_gemm_a8w8_mxfp8_kwave(
                 XQ, WQ, x_scale, w_scale, Out, plan, w_scale_block
             )
