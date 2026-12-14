@@ -341,10 +341,10 @@ def compile_pa_decode_tile(
     of P CTAs (see ``compile_gfx1250_pa_decode``); plans must give every
     sequence at most P tasks. ``live_slots`` (gfx1250) bounds the plan slots
     that hold a task: multi-query FP8/BF16 plan-slot grids whose bound is at
-    most half the capacity launch split-major
-    (``Gfx1250Traits.split_major``), every KV head's and query split's live
-    slots first. It orders the launch only; the output does not depend on
-    it.
+    most half the capacity, and multi-query BF16 plan-slot grids at any
+    bound, launch split-major (``Gfx1250Traits.split_major``), all KV heads
+    and query splits of a slot together. It orders the launch only; the
+    output does not depend on it.
 
     Pages past the sequence are pinned to block 0 and the unwritten tail of the
     last owned page is read as is. On gfx942/gfx950 with ``mask_unowned_kv``
@@ -1082,34 +1082,42 @@ def gfx1250_tile_traits(
     one_cta_grid = grid_ctas <= num_compute_units
     # Plans pack live tasks into the low slots, and a slot-major grid
     # dispatches x first: the empty slots of KV head 0 (or query split 0)
-    # queue ahead of every later head's live CTAs. Plan-slot grids at most
-    # half live launch split-major instead, the live CTAs of all heads
-    # first; fuller grids keep the slot-major order. One-query grids keep it
-    # too: their short tiles gain little from the order and some lose on
-    # some GPUs. The slot axis (z) stays within its 16-bit extent
-    # conservatively.
-    sparse_slots = (
-        live_slots is not None
-        and compute_dtype in ("fp8", "bf16")
+    # queue ahead of every later head's live CTAs, and query split 0 runs
+    # over every slot before split 1 rereads the same KV. Split-major plan-slot
+    # grids dispatch all heads and query splits of a slot together instead.
+    # Multi-query FP8 grids do so when at most half live (fuller ones gain
+    # nothing or lose); multi-query BF16 grids at any fill: their query splits
+    # then share each slot's KV in L2, and varlen grids are sparser than the
+    # host's bound. One-query grids keep the slot-major order: their short
+    # tiles gain little from it and some lose on some GPUs. The slot axis (z)
+    # stays within its 16-bit extent conservatively.
+    slot_grid = (
+        compute_dtype in ("fp8", "bf16")
         and not direct_output
         and not cluster_merge
         and fuse_tasks == 1
         and query_length > 1
         and num_kv_heads * query_splits > 1
-        and 2 * live_slots <= work_capacity < 2**16
+        and work_capacity < 2**16
+    )
+    sparse_slots = (
+        slot_grid and live_slots is not None and 2 * live_slots <= work_capacity
     )
     # Block ids b and b + 8 run on one XCD, so a slot-major grid whose
     # capacity is a multiple of 8 runs every head and query split of slot s
     # on one XCD (the query splits of a slot read the same KV). Groups of 8
     # slots on x keep that placement and change only the dispatch order.
-    # Other capacities spread one-split grids slot by slot; their
-    # query-split grids stay slot-major.
+    # Other capacities spread sparse one-split grids slot by slot; their
+    # query-split and fuller grids stay slot-major.
     split_major = 0
-    if sparse_slots:
-        if work_capacity % 8 == 0:
-            split_major = 8
-        elif query_splits == 1:
-            split_major = 1
+    if (
+        slot_grid
+        and work_capacity % 8 == 0
+        and (sparse_slots or compute_dtype == "bf16")
+    ):
+        split_major = 8
+    elif sparse_slots and query_splits == 1:
+        split_major = 1
     # Two-page FP8 steps pay off with one CTA per CU, or when CTAs run several
     # tiles; two-CTA grids of one-tile tasks lose overlap.
     wide_pages = one_cta_grid or (
