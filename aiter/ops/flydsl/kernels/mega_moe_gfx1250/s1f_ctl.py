@@ -545,19 +545,29 @@ class _Stage1Fusion:
         """LDS of the widest stage-1 plan launch for ``align_m``."""
         lds = self._plan_lds.get(int(align_m))
         if lds is None:
-            from .compact_plan import PLAN_MAX_BLOCKS, compact_plan_lds_bytes
+            from .compact_plan import (
+                PLAN_MAX_BLOCKS,
+                compact_hist_layout,
+                compact_plan_lds_bytes,
+            )
             from .s1f_stage1 import s1f_flag_m
 
             config, geo = self.d.config, self.d.compact
+            _, _, use_sparse = compact_hist_layout(
+                npes=config.world_size,
+                experts_per_rank=config.experts_per_rank,
+                max_routes=geo.max_routes,
+            )
             lds = max(
                 compact_plan_lds_bytes(
                     npes=config.world_size,
                     experts_per_rank=config.experts_per_rank,
+                    compact_cap=self.plan_cap(),
                     max_routes=geo.max_routes,
+                    tile_m=s1f_flag_m(align_m),
                     plan_blocks=blocks,
                     s1f=True,
-                    compact_cap=self.plan_cap(),
-                    tile_m=s1f_flag_m(align_m),
+                    use_sparse=use_sparse,
                 )
                 for blocks in range(1, PLAN_MAX_BLOCKS + 1)
             )

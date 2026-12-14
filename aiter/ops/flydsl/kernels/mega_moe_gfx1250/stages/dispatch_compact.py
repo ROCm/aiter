@@ -177,9 +177,10 @@ def _s1f_plan_lds_tile(
     The S1F plan keeps one t2e entry per flag tile (``s1f_flag_m`` rows) of the
     arena, so at EP16 decode (arena 16 x 16384 rows) a 16-row tile needs ~420 KiB
     and the launch fails with hipErrorInvalidValue; 32 rows fit. The estimate
-    mirrors what ``_plan_for`` compiles: the plan's flag tile, the arena cap
-    (bounded by the widest tile), the sparse layout, and every workgroup count
-    the step can launch (the LDS is not monotonic in it). Only the S1F plan
+    mirrors what ``_plan_for`` compiles: the plan's flag tile, its row cap (the
+    arena's, bounded by the S1F receive cap as ``_Stage1Fusion.plan_cap`` bounds
+    it, at the widest tile), the sparse layout, and every workgroup count the
+    step can launch (the LDS is not monotonic in it). Only the S1F plan
     allocates t2e, so with S1F off the tile is left alone.
     """
     from ..compact_plan import (
@@ -189,7 +190,7 @@ def _s1f_plan_lds_tile(
         compact_plan_lds_limit,
         compact_row_capacity,
     )
-    from ..s1f_ctl import _S1F_VARIANTS, read_s1f_mode
+    from ..s1f_ctl import _S1F_VARIANTS, read_s1f_mode, s1f_max_recv
     from ..s1f_stage1 import s1f_flag_m
 
     if not read_s1f_mode():
@@ -205,8 +206,10 @@ def _s1f_plan_lds_tile(
     # rank capacity both bound; the plan runs compact_plan_blocks(routes) groups.
     step_tokens = max(1, min(int(config.max_tokens_per_rank), int(bound)))
     max_blocks = compact_plan_blocks(step_tokens * topk)
+    # A stage-1 plan sizes t2e for the rows of the S1F receive cap, not the
+    # arena's (plan_cap); a step past that cap runs the S1F=0 plan, without t2e.
     cap = compact_row_capacity(
-        max_recv=config.max_recv,
+        max_recv=min(int(config.max_recv), s1f_max_recv(npes, topk)),
         topk=topk,
         experts_per_rank=epr,
         tile_m=max(_S1F_VARIANTS),

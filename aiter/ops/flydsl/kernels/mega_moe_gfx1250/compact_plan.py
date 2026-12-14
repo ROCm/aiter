@@ -115,7 +115,8 @@ def compact_plan_lds_bytes(
 ) -> int:
     """Upper bound on the dynamic LDS (bytes) ``compile_tdm_compact_plan``
     allocates for these parameters. Mirrors its ``smem.allocate`` calls and
-    their alignments; keep it in sync with that function. The dominant term is
+    their alignments; keep it in sync with that function (it raises when its
+    allocator differs). The dominant term is
     ``t2e`` (``ceil(compact_cap / tile_m) * 4``), so a 16-row tile at EP16 can
     overflow ``compact_plan_lds_limit()`` while a 32-row tile fits."""
 
@@ -144,9 +145,12 @@ def compact_plan_lds_bytes(
     off = _al(off, 128) + npes * hist_dwords * 4  # matrix
     if merge_routes:
         off = _al(off, 16) + chunk_cap * 4  # routes
-    if use_sparse:  # pack + recv (opt-in only)
-        off = _al(off, 128) + hist_dwords * 4
-        off = _al(off, 128) + npes * hist_dwords * 4
+    if use_sparse:  # pack + recv (opt-in only), rows of the sparse layout
+        row_dwords = compact_hist_layout(
+            npes=npes, experts_per_rank=epr, max_routes=max_routes
+        )[0]
+        off = _al(off, 128) + row_dwords * 4
+        off = _al(off, 128) + npes * row_dwords * 4
     if emit_runs:
         for _ in range(4):  # sendpos, ccl, rcnt, rexcl
             off = _al(off, 16) + segs * 4
@@ -377,8 +381,8 @@ class _PlanGeometry(NamedTuple):
 def _plan_geometry(
     *, npes: int, experts_per_rank: int, max_routes: int, plan_blocks: int
 ) -> _PlanGeometry:
-    """The sizes the plan's LDS tables follow: one source for the kernel and
-    for ``compact_plan_lds_bytes``."""
+    """The sizes the plan's LDS tables follow (``compact_plan_lds_bytes``
+    mirrors the allocations made from them)."""
     segs = int(npes) * int(experts_per_rank)
     row_dwords, _, use_sparse = compact_hist_layout(
         npes=npes, experts_per_rank=experts_per_rank, max_routes=max_routes
@@ -406,58 +410,6 @@ def _plan_geometry(
         merge_routes=chunk_cap <= _LDS_ROUTE_CAP,
         n_chunks=(segs + WAVE - 1) // WAVE,
     )
-
-
-def compact_plan_lds_bytes(
-    *,
-    npes: int,
-    experts_per_rank: int,
-    max_routes: int,
-    plan_blocks: int = PLAN_BLOCKS,
-    emit_runs: bool = False,
-    s1f: bool = False,
-    compact_cap: int = 0,
-    tile_m: int = 1,
-) -> int:
-    """Dynamic LDS ``tdm_compact_plan`` allocates, in its allocation order.
-
-    The stage-1 tables are what grow: ``s1f`` keeps one word per destination
-    m-tile of ``compact_cap`` rows, so the plan's LDS follows the row bound it
-    is compiled with, not the step it runs.
-    """
-    g = _plan_geometry(
-        npes=npes,
-        experts_per_rank=experts_per_rank,
-        max_routes=max(1, int(max_routes)),
-        plan_blocks=int(plan_blocks),
-    )
-    emit_runs = bool(emit_runs) or bool(s1f)
-    sizes = [
-        (g.hist_dwords * 4, 128),
-        (g.segs * 4, 16),
-        (g.segs * 4, 16),
-        (int(npes) * g.hist_dwords * 4, 128),
-    ]
-    if g.merge_routes:
-        sizes.append((g.chunk_cap * 4, 16))
-    if g.use_sparse:
-        sizes += [(g.row_dwords * 4, 128), (int(npes) * g.row_dwords * 4, 128)]
-    if emit_runs:
-        sizes += [(g.segs * 4, 16)] * 4 + [(g.n_chunks * 4, 16), (4 * 4, 16)]
-        if s1f:
-            tile_cap = compact_tile_capacity(compact_cap=compact_cap, tile_m=tile_m)
-            sizes += [
-                (tile_cap * 4, 16),
-                (int(experts_per_rank) * (int(npes) + 1) * 4, 16),
-            ]
-        if g.merge_routes:
-            sizes.append((g.chunk_cap * 4, 16))
-            if int(plan_blocks) > 1:
-                sizes += [(g.segs * 4, 16)] * 2
-    off = 0
-    for size, align in sizes:
-        off = (off + align - 1) // align * align + size
-    return off
 
 
 @functools.cache
@@ -677,12 +629,13 @@ def compile_tdm_compact_plan(
     lds_bytes = compact_plan_lds_bytes(
         npes=npes,
         experts_per_rank=epr,
+        compact_cap=compact_cap,
         max_routes=max_routes,
+        tile_m=tile_m,
         plan_blocks=plan_blocks,
         emit_runs=emit_runs,
         s1f=s1f,
-        compact_cap=compact_cap,
-        tile_m=tile_m,
+        use_sparse=use_sparse,
     )
     if lds_bytes > PLAN_LDS_BYTES:
         tiles = (
