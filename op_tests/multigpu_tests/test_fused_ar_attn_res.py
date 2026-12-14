@@ -5,8 +5,10 @@ The fused kernel runs up to FUSED_MAX_TOKENS tokens; above that the op returns N
 all-reduce + read, which the test checks too. Every call gets new inputs, so a kernel that reads a peer's data
 from an earlier call fails; the same holds for CUDA-graph replays. The reference reduces in fp32 over the ranks,
 rounds the sum and the prefix to bf16 as the op does, and runs the read in fp64. Fused calls: the prefix bit for
-bit, the read within 0.03 of the reference. The public entry point CustomAllreduce.fused_allreduce_attn_res is
-checked the same way.
+bit, the read within 0.03 of the reference. As in tensor parallelism, the weights, the residual and the bank are the
+same on every rank and only the partial sums differ; every rank is graded. The CUDA graph holds several calls with
+different nvb, so a call that reuses an earlier call's slots or flags fails. The public entry point
+CustomAllreduce.fused_allreduce_attn_res is checked the same way.
 
     python op_tests/multigpu_tests/test_fused_ar_attn_res.py --tp 8
 """
@@ -21,8 +23,9 @@ H = 7168
 NB = 9
 TOL = 3e-2
 CASES_M = (1, 3, 8, 9, 28, 32)
-CASES_NVB = (1, 5, 8)
-GRAPH_M = (8,)
+CASES_NVB = tuple(range(1, 9))
+GRAPH_M = (1, 8)
+GRAPH_NVB = (1, 5, 8)  # one call each, captured in one graph
 FACADE_M = (1, 8, 9)
 # The facade from the policy file (attn_res_policy): (place, tokens, nvb, fused?)
 POLICY_CASES = (
@@ -66,16 +69,18 @@ def _worker(rank, world, init_method):
         world_size=world,
         hidden=H,
     )
-    gen = torch.Generator().manual_seed(1000 + rank)
+    # shared: the same stream on every rank (weights, residual, bank); own: this rank's partial sums
+    shared = torch.Generator().manual_seed(1000)
+    own = torch.Generator().manual_seed(2000 + rank)
 
-    def rnd(*shape, scale=1.0):
+    def rnd(*shape, scale=1.0, gen=shared):
         return (torch.randn(*shape, generator=gen) * scale).to(dev)
 
     cw = rnd(H, scale=0.05).float()
     ow = (1.0 + 0.1 * rnd(H)).float()
 
     def fresh(m, inp, residual, bank):
-        inp.copy_(rnd(m, H, scale=2.0))
+        inp.copy_(rnd(m, H, scale=2.0, gen=own))
         residual.copy_(rnd(m, H, scale=4.0))
         bank.copy_(rnd(m, NB, H, scale=4.0))
         parts = inp.float().cpu()
@@ -146,43 +151,50 @@ def _worker(rank, world, init_method):
         exact = torch.equal(got[1], ref_prefix)
         rows.append((tag, e_out, exact, e_out <= TOL and exact))
     for m in GRAPH_M:
-        nvb = 8
-        inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
-        residual = torch.empty_like(inp)
-        bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
-        fresh(m, inp, residual, bank)
-        op(inp, residual, bank, nvb, cw, ow)
+        calls = []
+        for nvb in GRAPH_NVB:
+            inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+            residual = torch.empty_like(inp)
+            bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+            fresh(m, inp, residual, bank)
+            op(inp, residual, bank, nvb, cw, ow)  # warm up: build before capture
+            calls.append((nvb, inp, residual, bank))
         torch.cuda.synchronize()
         dist.barrier(group=group)
         graph = torch.cuda.CUDAGraph()
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with ca.capture(), torch.cuda.graph(graph, stream=stream):
-            got = op(inp, residual, bank, nvb, cw, ow)
+            outs = [
+                op(inp, residual, bank, nvb, cw, ow)
+                for nvb, inp, residual, bank in calls
+            ]
         torch.cuda.current_stream().wait_stream(stream)
-        branch = "fused"
         for replay in range(3):
-            s = fresh(m, inp, residual, bank)
-            got[0].fill_(float("nan"))
+            sums = [fresh(m, inp, residual, bank) for _, inp, residual, bank in calls]
+            for got in outs:
+                got[0].fill_(float("nan"))
             torch.cuda.synchronize()
             dist.barrier(group=group)
             graph.replay()
             torch.cuda.synchronize()
-            rows.append(
-                check(
-                    f"M={m} nvb={nvb} {branch} graph replay {replay}",
-                    got,
-                    s,
-                    inp,
-                    residual,
-                    bank,
-                    nvb,
+            for (nvb, inp, residual, bank), got, s in zip(calls, outs, sums):
+                rows.append(
+                    check(
+                        f"M={m} nvb={nvb} fused graph replay {replay}"
+                        f" (call {GRAPH_NVB.index(nvb) + 1} of {len(GRAPH_NVB)})",
+                        got,
+                        s,
+                        inp,
+                        residual,
+                        bank,
+                        nvb,
+                    )
                 )
-            )
     dist.barrier(group=group)
     op.close()
     ca.close()
-    return (rows, FUSED_MAX_TOKENS) if rank == 0 else None
+    return rows, FUSED_MAX_TOKENS
 
 
 def main():
@@ -199,7 +211,18 @@ def main():
         results = pool.starmap(
             _worker, [(r, args.tp, init_method) for r in range(args.tp)]
         )
-    rows, max_fused = next(r for r in results if r is not None)
+    # every rank graded: a case passes when it passes on all ranks; the error shown is the largest over the ranks
+    max_fused = results[0][1]
+    rows = []
+    for per_rank in zip(*(r[0] for r in results)):
+        tag = per_rank[0][0]
+        e_out = max(r[1] for r in per_rank)
+        exact = all(r[2] for r in per_rank)
+        ok = all(r[3] for r in per_rank)
+        bad = [k for k, r in enumerate(per_rank) if not r[3]]
+        rows.append(
+            (tag + (f" (fails on ranks {bad})" if bad else ""), e_out, exact, ok)
+        )
     print(
         f"| case (FUSED_MAX_TOKENS = {max_fused}, tp {args.tp}) | out max_abs | prefix exact | pass |"
     )

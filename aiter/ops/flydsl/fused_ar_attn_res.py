@@ -335,7 +335,7 @@ def _row_max(x):
 
 
 def _finish(
-    F, FD, lane, wbuf, scbuf, N_CAND, NG, HALFD, INV_H, PERM, idxs, SCORE_EPS, OUT_EPS
+    F, FD, lane, wbuf, N_CAND, NG, HALFD, INV_H, PERM, idxs, SCORE_EPS, OUT_EPS
 ):
     """wave 0: lane l holds value l of [dot_0..dot_{N-1}, G in circulant order] in F, and lanes l < N hold G_ll in
     FD; the softmax weights times the output scale rsqrt(w^T G w / H + eps) go to wbuf. No branches.
@@ -445,7 +445,6 @@ def build(
         part: fx.Array[fx.Float32, N_PART, 16]
         xpose: fx.Array[fx.Int32, NWAVES * WAVE * XROW, 16]
         weight: fx.Array[fx.Float32, N_CAND + 1, 16]
-        scale: fx.Array[fx.Float32, 1, 16]
 
     @flyc.kernel(name=f"attnres_fuse_kernel_m{M}_v{nvb}_h{hidden}")
     def attnres_fuse_kernel(
@@ -459,7 +458,6 @@ def build(
         out_ptr: fx.Int64,
         ow_ptr: fx.Int64,
         gpart_ptr: fx.Int64,
-        gsq_ptr: fx.Int64,
         peer_ptrs: fx.Int64,
         colors_ptr: fx.Int64,
         rank: fx.Int32,
@@ -495,7 +493,6 @@ def build(
         part = sh.part.ptr
         xp = sh.xpose.ptr
         wbuf = sh.weight.ptr
-        scbuf = sh.scale.ptr
 
         inp_buf = _buffer_ptr(_to_sgpr_i64(buf_base_i64(inp_ptr)), T.i32, 16, NREC)
         peers = _load_peers(peer_ptrs, WS)
@@ -786,7 +783,6 @@ def build(
                     tot_d,
                     lane,
                     wbuf,
-                    scbuf,
                     N_CAND,
                     NG,
                     HALFD,
@@ -829,7 +825,6 @@ def build(
                     dsum,
                     lane,
                     wbuf,
-                    scbuf,
                     N_CAND,
                     NG,
                     HALFD,
@@ -882,7 +877,6 @@ def build(
         out_ptr: fx.Int64,
         ow_ptr: fx.Int64,
         gpart_ptr: fx.Int64,
-        gsq_ptr: fx.Int64,
         peer_ptrs: fx.Int64,
         colors_ptr: fx.Int64,
         rank: fx.Int32,
@@ -900,7 +894,6 @@ def build(
             out_ptr,
             ow_ptr,
             gpart_ptr,
-            gsq_ptr,
             peer_ptrs,
             colors_ptr,
             rank,
@@ -996,8 +989,7 @@ class _FusedRows:
             dtype=torch.int64,
             device=self.device,
         )
-        gsq = torch.zeros(self.M * self.nwg, dtype=torch.float32, device=self.device)
-        return spec["launch"], gpart, gsq
+        return spec["launch"], gpart
 
     def run(self, inp, residual, bank, nvb, cw, ow, out2, eps):
         if (entry := self._by_key.get((nvb, eps))) is None:
@@ -1006,7 +998,7 @@ class _FusedRows:
                     f"AllReduceAttnRes: M={self.M} nvb={nvb} eps={eps} was not warmed up before graph capture"
                 )
             self._by_key[(nvb, eps)] = entry = self._prepare(self._build(nvb, eps), nvb)
-        launch, gpart, gsq = entry
+        launch, gpart = entry
         launch(
             bank.stride(0),
             bank.stride(1),
@@ -1018,7 +1010,6 @@ class _FusedRows:
             out2.data_ptr(),
             ow.data_ptr(),
             gpart.data_ptr(),
-            gsq.data_ptr(),
             int(self._eng._gpu_peer_ptrs),
             int(self._eng._colors),
             self.rank,
