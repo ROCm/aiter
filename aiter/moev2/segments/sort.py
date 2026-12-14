@@ -497,7 +497,7 @@ def _moe_sorting_impl(
         aux_reverse_sorted = torch.empty(M * topk, dtype=dtypes.i32, device=device)
 
     if use_opus:
-        ws_size = aiter.moe_sorting_opus_get_workspace_size(
+        ws_size = aiter.moe_sorting_opus_workspace_bytes(
             M, num_experts, topk, dispatch_policy, topk_ids.get_device()
         )
         workspace = (

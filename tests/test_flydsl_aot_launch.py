@@ -810,46 +810,48 @@ def test_gfx942_moe_keeps_no_buffer_or_device_value_of_a_dry_run(monkeypatch):
         quant._max_workgroups.cache_clear()
 
 
-def test_gfx942_moe_keeps_no_sort_workspace_size_of_a_dry_run(monkeypatch):
-    """The block-scale 32/64-row pipelines keep the Opus sort's workspace size
-    per shape. An AOT dry run answers that query itself (0: it launches no
-    sort); a size first asked for there must not be kept, or the real sort of
-    the same shape would get no workspace, and a dry run takes its own answer
-    even when a real call kept one."""
+def test_opus_sort_keeps_no_workspace_size_of_a_dry_run(monkeypatch):
+    """The Opus sort's workspace size is kept per shape and device, for the MoE
+    sort, the gfx942 block-scale 32/64-row pipelines and the NVFP4 fallback. An
+    AOT dry run answers that query itself (0: it launches no sort); a size first
+    asked for there must not be kept, or the real sort of the same shape would
+    get no workspace, and a dry run takes its own answer even when a real call
+    kept one."""
     import aiter
-    from aiter.ops.flydsl import fused_moe_gfx942
+    from aiter.ops import moe_sorting_opus
 
     answer = [4096]
     asked = []
 
-    def workspace_size(batch, experts, topk, policy, device_index):
-        asked.append((batch, experts, topk, policy, device_index))
+    def workspace_size(tokens, experts, topk, policy, device_id):
+        asked.append((tokens, experts, topk, policy, device_id))
         return answer[0]
 
     monkeypatch.setattr(aiter, "moe_sorting_opus_get_workspace_size", workspace_size)
-    fused_moe_gfx942._kept_sort_workspace_bytes.cache_clear()
-    shape = (2048, 128, 8, 0)
+    moe_sorting_opus._kept_workspace_bytes.cache_clear()
+    workspace_bytes = aiter.moe_sorting_opus_workspace_bytes
+    shape = (2048, 128, 8, 0, 0)
     try:
         answer[0] = 0
         monkeypatch.setenv("COMPILE_ONLY", "1")
-        assert fused_moe_gfx942._sort_workspace_bytes(*shape) == 0
+        assert workspace_bytes(*shape) == 0
         monkeypatch.delenv("COMPILE_ONLY")
         answer[0] = 4096
-        assert (
-            fused_moe_gfx942._sort_workspace_bytes(*shape) == 4096
-        )  # not the dry run's
-        assert fused_moe_gfx942._sort_workspace_bytes(*shape) == 4096
+        assert workspace_bytes(*shape) == 4096  # not the dry run's
+        assert workspace_bytes(*shape) == 4096
         assert len(asked) == 2  # kept for the device
         answer[0] = 0
         monkeypatch.setenv("COMPILE_ONLY", "1")
-        assert fused_moe_gfx942._sort_workspace_bytes(*shape) == 0  # the dry run's own
+        assert workspace_bytes(*shape) == 0  # the dry run's own
         monkeypatch.delenv("COMPILE_ONLY")
-        assert (
-            fused_moe_gfx942._sort_workspace_bytes(*shape) == 4096
-        )  # still the kept one
-        assert asked == [(2048, 128, 8, 0, 0)] * 3
+        assert workspace_bytes(*shape) == 4096  # still the kept one
+        assert asked == [shape] * 3
+        # The current device may change between calls.
+        assert workspace_bytes(2048, 128, 8, 0, -1) == 0
+        assert workspace_bytes(2048, 128, 8, 0, -1) == 0
+        assert asked[3:] == [(2048, 128, 8, 0, -1)] * 2
     finally:
-        fused_moe_gfx942._kept_sort_workspace_bytes.cache_clear()
+        moe_sorting_opus._kept_workspace_bytes.cache_clear()
 
 
 def test_failed_launch_build_logs_each_key(monkeypatch, tmp_path):

@@ -651,25 +651,6 @@ def _quant_per_tensor(
     return xq, amax[:1]
 
 
-def _device_sort_workspace_bytes(batch, experts, topk, device_index):
-    return aiter.moe_sorting_opus_get_workspace_size(
-        batch, experts, topk, 0, device_index
-    )
-
-
-_kept_sort_workspace_bytes = lru_cache(maxsize=4096)(_device_sort_workspace_bytes)
-
-
-def _sort_workspace_bytes(batch, experts, topk, device_index):
-    """The Opus sort's workspace size for the device, asked once per shape.
-    An AOT dry run answers this query itself (it launches no sort), so under
-    COMPILE_ONLY the size is neither kept nor read from what a real call kept:
-    a kept dry-run answer would leave a real sort without its workspace."""
-    if env.compile.compile_only:
-        return _device_sort_workspace_bytes(batch, experts, topk, device_index)
-    return _kept_sort_workspace_bytes(batch, experts, topk, device_index)
-
-
 def _sort_block_scale(
     topk_ids, topk_weight, problem, block_m, num_local_tokens, moe_buf=None
 ):
@@ -687,8 +668,8 @@ def _sort_block_scale(
     num_valid_ids = torch.empty(2, dtype=torch.int32, device=device)
     route_rows = torch.empty(blocks * block_m, dtype=torch.int32, device=device)
     loc_ids = torch.empty(rows, dtype=torch.int32, device=device)
-    workspace_bytes = _sort_workspace_bytes(
-        problem.batch, problem.experts, problem.topk, topk_ids.get_device()
+    workspace_bytes = aiter.moe_sorting_opus_workspace_bytes(
+        problem.batch, problem.experts, problem.topk, 0, topk_ids.get_device()
     )
     aiter.moe_sorting_opus_fwd(
         topk_ids,
