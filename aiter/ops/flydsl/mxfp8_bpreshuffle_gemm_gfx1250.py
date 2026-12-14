@@ -19,9 +19,8 @@ import re
 import torch
 from torch import Tensor
 
-_launch_gemm_a8w8 = None
-_launch_gemm_a8w8_compute_bound = None
-_compile_splitk_reduce = None
+from .aot_launch import aot_factory
+
 _run_compiled = None
 _ptr_arg = None
 _fx = None
@@ -48,26 +47,50 @@ def _fused_splitk_ok(tile_m, cluster_m, cluster_n, split_k, compute_bound) -> bo
     )
 
 
-def _lazy_import():
-    global _launch_gemm_a8w8, _launch_gemm_a8w8_compute_bound
-    global _compile_splitk_reduce, _run_compiled, _ptr_arg, _fx
-    if _launch_gemm_a8w8 is not None:
-        return
-    import flydsl.expr as fx_mod
-
-    from .kernels.gemm_a8w8_256x256_gfx1250 import (
-        launch_gemm_a8w8_256x256,
-    )
+# AOT launcher factories, shared with the plain bpreshuffle and the batched
+# wrappers. The kernel launchers take their Constexprs as launch arguments, so
+# a factory takes none and every launch passes them in specialization_key. A
+# factory imports its kernel module, so a launch served from the AOT cache
+# (``factory.lazy()``) never does.
+@aot_factory("gemm_a8w8_gfx1250")
+@functools.cache
+def gemm_a8w8_launcher():
     from .kernels.gemm_a8w8_gfx1250 import launch_gemm_a8w8
+
+    return launch_gemm_a8w8
+
+
+@aot_factory("gemm_a8w8_256x256_gfx1250")
+@functools.cache
+def _gemm_a8w8_compute_bound_launcher():
+    from .kernels.gemm_a8w8_256x256_gfx1250 import launch_gemm_a8w8_256x256
+
+    return launch_gemm_a8w8_256x256
+
+
+@aot_factory("gemm_a8w8_splitk_reduce_gfx1250")
+@functools.cache
+def splitk_reduce_launcher(split_k: int, out_dtype_str: str, partial_dtype_str: str):
     from .kernels.gemm_a8w8_splitk_reduce_gfx1250 import (
         compile_gemm_a8w8_splitk_reduce,
     )
+
+    return compile_gemm_a8w8_splitk_reduce(
+        split_k=split_k,
+        out_dtype_str=out_dtype_str,
+        partial_dtype_str=partial_dtype_str,
+    )
+
+
+def _lazy_import():
+    global _run_compiled, _ptr_arg, _fx
+    if _run_compiled is not None:
+        return
+    import flydsl.expr as fx_mod
+
     from .kernels.tensor_shim import _run_compiled as run_compiled
     from .kernels.tensor_shim import ptr_arg
 
-    _launch_gemm_a8w8 = launch_gemm_a8w8
-    _launch_gemm_a8w8_compute_bound = launch_gemm_a8w8_256x256
-    _compile_splitk_reduce = compile_gemm_a8w8_splitk_reduce
     _run_compiled = run_compiled
     _ptr_arg = ptr_arg
     _fx = fx_mod
@@ -147,6 +170,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     scale_block: int = BLOCK_K,
     w_scale_32x32: bool = False,
     batch: int = 1,
+    y_scale_out: Tensor | None = None,
 ) -> Tensor:
     """Run the gfx1250 WMMA mxfp8_128 / mxfp8_32 bpreshuffle GEMM.
 
@@ -166,8 +190,20 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     ``batch > 1`` (compute mxfp8_32, split_k 1): the operands are batch 0 of
     ``[M, batch, K]`` XQ / x_scale, ``[batch, N, K]`` WQ / w_scale and
     ``[M, batch, N]`` Out.
+
+    ``y_scale_out`` (compute mxfp8_32, split_k 1, no persistent tiles): the
+    epilogue quantizes C to group-32 MXFP8 instead of writing bf16. Out is then
+    the e4m3 C and ``y_scale_out`` its row-major ``[M, Out.stride(0) // 32]``
+    e8m0 scale.
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
+    fuse_quant = y_scale_out is not None
+    # Constexpr launch arguments: the AOT cache compares them by value, where
+    # False and 0 differ.
+    a_preshuffle = bool(a_preshuffle)
+    a_scale_preshuffled = bool(a_scale_preshuffled)
+    w_scale_32x32 = bool(w_scale_32x32)
+    persistent_n_tiles = int(persistent_n_tiles)
     mx32 = scale_block == MX32_BLOCK_K
     if not mx32 and scale_block != BLOCK_K:
         raise RuntimeError(
@@ -188,6 +224,18 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         raise RuntimeError(
             "[FlyDSL gfx1250 mxfp8] batch > 1 needs a compute mxfp8_32 kernel "
             "with split_k=1 and row-major A and A scale"
+        )
+    if fuse_quant and not (
+        compute_bound
+        and mx32
+        and int(split_k) == 1
+        and int(persistent_n_tiles) == 1
+        and not a_preshuffle
+        and not a_scale_preshuffled
+    ):
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] y_scale_out needs a compute mxfp8_32 kernel "
+            "with split_k=1, no persistent tiles and row-major A and A scale"
         )
 
     if XQ.dim() != 2 or WQ.dim() != 2:
@@ -242,7 +290,26 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             f"[FlyDSL gfx1250 mxfp8] K={K} not a multiple of tile_k={tile_k}"
         )
 
-    out_dtype = _OUT_DTYPE_NAME.get(Out.dtype)
+    out_dtype = "bf16" if fuse_quant else _OUT_DTYPE_NAME.get(Out.dtype)
+    if fuse_quant:
+        ldc_q = Out.stride(0)
+        if (
+            Out.element_size() != 1
+            or Out.stride(1) != 1
+            or ldc_q % 32
+            or y_scale_out.element_size() != 1
+            or not y_scale_out.is_contiguous()
+            or y_scale_out.numel() != M * (ldc_q // 32)
+            or y_scale_out.data_ptr() % 8
+        ):
+            raise RuntimeError(
+                "[FlyDSL gfx1250 mxfp8] the fused-quant Out must be 1-byte e4m3 "
+                "with unit column stride and a row stride divisible by 32, and "
+                f"y_scale_out {M * (ldc_q // 32)} contiguous 8-byte-aligned e8m0 "
+                f"bytes; got Out {tuple(Out.shape)} {Out.dtype} "
+                f"stride={tuple(Out.stride())}, y_scale_out "
+                f"{tuple(y_scale_out.shape)} {y_scale_out.dtype}"
+            )
     if out_dtype is None:
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] unsupported out dtype {Out.dtype}; "
@@ -356,10 +423,9 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     _lazy_import()
     torch_stream = torch.cuda.current_stream(device=XQ.device)
     stream = _fx.Stream(torch_stream)
-    fused = fused_splitk and _fused_splitk_ok(
+    fused = bool(fused_splitk) and _fused_splitk_ok(
         tile_m, cluster_m, cluster_n, split_k, compute_bound
     )
-    bounded_m = bool(M % tile_m)
     if fused:
         # One contiguous plane per split of an output tile, holding only the
         # peer rows -- the local stripe never leaves LDS.  Round M up for the
@@ -410,25 +476,28 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     # the JitFunction re-derives its specialization on the host every launch.
     runtime_args, constexpr_args = launch_args[:12], launch_args[12:]
     if compute_bound:
-        specialization = constexpr_args + (
+        # A launch of one workgroup is no cluster: it runs the plain kernel.
+        use_cluster = cluster_m * cluster_n * (split_k if fused else 1) > 1
+        specialization = (*constexpr_args[:7], use_cluster, *constexpr_args[8:]) + (
             scale_block,
             split_k,
             a_preshuffle,
             persistent_n_tiles,
             fused,
-            bounded_m,
             a_scale_preshuffled,
             compute_kernel_k_tiles_class(num_k_tiles),
             w_scale_32x32,
             batch > 1,
         )
         _run_compiled(
-            _launch_gemm_a8w8_compute_bound,
+            _gemm_a8w8_compute_bound_launcher.lazy(),
             *runtime_args,
-            _ptr_arg(Out),
+            _ptr_arg(y_scale_out) if fuse_quant else _ptr_arg(Out),
+            cluster_m,
             *specialization,
             batch,
-            specialization_key=specialization,
+            fuse_quant,
+            specialization_key=specialization + (fuse_quant,),
         )
     else:
         specialization = constexpr_args + (
@@ -441,7 +510,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             w_scale_32x32,
         )
         _run_compiled(
-            _launch_gemm_a8w8,
+            gemm_a8w8_launcher.lazy(),
             *launch_args,
             scale_block,
             split_k,
@@ -458,9 +527,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     if partials is not None and not fused:
         dense = ldc == N
         _run_compiled(
-            _compile_splitk_reduce(
-                split_k=split_k, out_dtype_str=out_dtype, partial_dtype_str="f32"
-            ),
+            splitk_reduce_launcher.lazy(split_k, out_dtype, "f32"),
             _ptr_arg(partials),
             _ptr_arg(Out),
             M * N if dense else N,
@@ -547,8 +614,9 @@ def cluster_m_grid_ok(M: int, tile_m: int, cluster_m: int) -> bool:
 
 
 def resolve_cluster_m(M: int, tile_m: int, cluster_m: int) -> int | None:
+    """The tuned cluster_m if it tiles M, else the largest power of two that does."""
     for cm in range(max(1, int(cluster_m)), 0, -1):
-        if cluster_m_grid_ok(M, tile_m, cm):
+        if (cm == cluster_m or not cm & (cm - 1)) and cluster_m_grid_ok(M, tile_m, cm):
             return cm
     return None
 
@@ -640,14 +708,15 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     a_scale_preshuffled: bool = False,
     w_scale_32x32: bool = False,
     batch: int = 1,
+    y_scale_out: Tensor | None = None,
 ) -> Tensor:
     """Decode a tuned mxfp8_32 kernelName and run it.
 
     x_scale is row-major by default, or 32x4 shuffled with
     ``a_scale_preshuffled=True`` and an ``_aspre`` kernelName suffix.
     w_scale is 32x4 shuffled, or row-major 32x32 blocks with
-    ``w_scale_32x32``; WQ is 16x16 preshuffled. ``batch``: see
-    ``_run_mxfp8_bpreshuffle_gemm_a8_gfx1250``.
+    ``w_scale_32x32``; WQ is 16x16 preshuffled. ``batch`` and
+    ``y_scale_out``: see ``_run_mxfp8_bpreshuffle_gemm_a8_gfx1250``.
     """
     cfg = dict(_resolved_wmma_config(kernel_name, Out.shape[0], True, True))
     if cfg["a_preshuffle"]:
@@ -678,4 +747,5 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         a_scale_preshuffled=a_scale_preshuffled,
         w_scale_32x32=w_scale_32x32,
         batch=batch,
+        y_scale_out=y_scale_out,
     )
