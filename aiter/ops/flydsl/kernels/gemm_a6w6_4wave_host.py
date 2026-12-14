@@ -24,6 +24,8 @@ per workgroup; or ``roles`` column blocks of one fused weight (Q/K/V), persisten
 another: a block's prologue starts after the previous block's epilogue.
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
@@ -80,11 +82,10 @@ from aiter.ops.flydsl.kernels.qk_prep_epilogue import (
 
 @flyc.jit
 def _wait_all_slices(w, me, flags, target, wave_id):
-    """Consumer GEMM (``k_wait_all``): wait, once per workgroup, until every other rank's slice
-    flag reaches ``target``; the slowest rank, which sets the pace, finds them all set. Wave 0
-    polls with plain system-scope loads and acquires once (one cache invalidation per
-    workgroup rather than one per flag and wave: those cost ~40 us at Wan's output
-    projection); the barrier holds the other waves until then."""
+    """Consumer GEMM: wait, once per workgroup, until every other rank's slice flag reaches
+    ``target``; the slowest rank, which sets the pace, finds them all set. Wave 0 polls with
+    plain system-scope loads and acquires once, one cache invalidation per workgroup rather
+    than one per flag and wave; the barrier holds the other waves until then."""
     if wave_id == fx.Int32(0):
         for c in range_constexpr(w):
             if fx.Int32(c) != fx.Int32(me):
@@ -98,21 +99,18 @@ def _wait_all_slices(w, me, flags, target, wave_id):
     fx.barrier()
 
 
-@flyc.jit
-def _wait_a_slice(t, k1, w, me, flags, target, block, block0):
-    """Consumer GEMM: at the first K tile of slice ``c = t // k1``, wait until the slice has
-    landed, i.e. the Int32 flag at ``flags + 4 c`` reaches ``target``, unless the slice is
-    this rank's own (``c % w == me``). Every lane polls, as the tile's loads that follow are
-    every lane's. Only a workgroup's first block waits: it has seen every slice land before
-    its later blocks."""
-    # Runtime branches: Python's ``and`` cannot combine FlyDSL booleans.
-    if block == block0:  # noqa: SIM102
-        if t % fx.Int32(k1) == fx.Int32(0):
-            c = t // fx.Int32(k1)
-            if c % fx.Int32(w) != fx.Int32(me):
-                spin_until_reached_i32_system(
-                    flags + fx.Int64(c) * fx.Int64(4), fx.Int32(target), acquire=True
-                )
+def _slot_args(runtime, **named):
+    """The kernel's six slot arguments (h0..h5) for a build's runtime arguments: ``runtime``
+    holds each one's name and slot, ``named`` their values."""
+    names = [name for name, _ in runtime]
+    if sorted(named) != sorted(names):
+        raise TypeError(
+            f"this build takes {', '.join(names)}; got {', '.join(sorted(named))}"
+        )
+    slots = [0] * 6
+    for name, slot in runtime:
+        slots[slot] = named[name]
+    return tuple(slots)
 
 
 def host_weight_order(n):
@@ -154,9 +152,7 @@ def compile_a6w6_host_4w(
     out_c: bool = True,
     load_nops: bool | None = None,
     residual_gate: bool = False,
-    k_wait_all: bool = False,
     gate_ones: bool = False,
-    a_self_delta: bool = False,
 ):
     """Compile, once per configuration, the launcher of one A6W6 host kernel.
 
@@ -179,24 +175,31 @@ def compile_a6w6_host_4w(
     another, and ``a_slice_tiles`` = K1: tile (m, t) at ``m * row_stride + (t // K1) *
     k_stride + t % K1``. A slice can arrive from elsewhere as one contiguous copy.
 
-    ``k_wait`` = W > 0 makes the GEMM a consumer of its A (one projection, persistent):
-    before it loads the first K tile of slice c (K tile c * K1), every wave of a workgroup's
-    first block waits until the Int32 flag at ``flags + 4 c`` reaches ``target``, unless
-    ``c % W == me`` (this rank's own slice, written on its stream before the launch). The
-    flags are system-scope words a producer sets once the slice has landed, monotonic
-    across calls; the wait compares their difference to ``target``, so they may wrap at
-    2**32. Launch with ``launch(..., flags, target, me, c_m, c_n, stream)``.
+    ``k_wait`` = W > 0 makes the GEMM the consumer of an A that W ranks send, one K slice
+    each (one projection, persistent): A holds exactly W slices of K1 tiles, slice c from
+    rank c. Before its first load, each workgroup waits until every other rank's Int32 flag
+    at ``flags + 4 c`` reaches ``target``. The flags are system-scope words a producer sets
+    once its slice has landed, monotonic across calls; the wait compares their difference
+    to ``target``, so they may wrap at 2**32. Slice ``me``, this rank's own, written on its
+    stream before the launch, is read ``self_delta`` bytes away from the others (the same
+    layout in another buffer; 0 reads it in place).
 
     ``out_a`` (one projection) also stores the output as the next A6W6 GEMM's MXFP6 A, bit
-    for bit ``quant_mxfp6_gemm`` of the BF16 output (``mxfp6_a_store``), at two zeroed
-    buffers sized as ``quant_mxfp6_gemm`` sizes them for ``[c_m, c_n]``: launch with
-    ``launch(..., [flags, target, me,] a_packed, a_scales, c_m, c_n, stream)``. ``gelu``
-    applies the tanh-approximate GELU after the bias; ``out_c=False`` skips the BF16 C.
+    for bit ``quant_mxfp6_gemm`` of the BF16 output (``mxfp6_a_store``), into two buffers
+    sized as ``quant_mxfp6_gemm`` sizes them for ``[c_m, c_n]`` (``a_packed``,
+    ``a_scales``); it writes no guard tile or padding row, which no A6W6 GEMM reads.
+    ``gelu`` applies the tanh-approximate GELU after the bias; ``out_c=False`` skips the
+    BF16 C.
 
     ``residual_gate`` (one plain projection): ``C = bf16(res + gate * y)``, ``y`` the output
-    (bias included) rounded to BF16, ``gate`` an FP32 column vector after the bias in
-    ``Columns`` and ``res`` BF16 [c_m, c_n]: launch with ``launch(..., [flags, target, me,]
-    residual, c_m, c_n, stream)``. ``residual`` may be ``C`` (in place).
+    (bias included) rounded to BF16, ``gate`` an FP32 column vector (``gate``, or ones with
+    ``gate_ones``) and ``res`` BF16 [c_m, c_n] (``residual``, which may be ``C``).
+
+    With any of ``k_wait``, ``out_a`` and ``residual_gate`` the launcher takes the six slot
+    arguments of the kernel: ``launch(A, B, C, A_scale, B_scale, Columns, Tables,
+    Partials, *launch.slots(**runtime), c_m, c_n, stream)``, ``runtime`` the arguments
+    named above (``flags``, ``target``, ``me``, ``self_delta``, ``a_packed``, ``a_scales``,
+    ``residual``, ``gate``) that the build takes.
     """
     if K % BLOCK_K or K < BLOCK_K:
         raise ValueError(f"K must be a positive multiple of {BLOCK_K}, got {K}")
@@ -217,10 +220,6 @@ def compile_a6w6_host_4w(
         # GEMMs, MI355X). Checked by scanning the ISA of the plain, out_a, gelu, out_c=False
         # and k_wait builds for VALU writes within 5 instructions of an A/B load.
         load_nops = roles > 1 or prep is not None or hooks is not None
-    if a_self_delta and (not k_wait or out_a):
-        raise ValueError("a_self_delta is for the consumer (k_wait), without out_a")
-    if k_wait_all and not k_wait:
-        raise ValueError("k_wait_all needs k_wait")
     if gate_ones and not residual_gate:
         raise ValueError("gate_ones needs residual_gate")
     # The maxima would be of the output before GELU and the residual, not of the stored output.
@@ -260,11 +259,31 @@ def compile_a6w6_host_4w(
     K1 = a_slice_tiles
     if K % (BLOCK_K * K1):
         raise ValueError(f"K {K} is not a whole number of {K1}-tile slices")
+    if k_wait and K_TILES // K1 != k_wait:
+        raise ValueError(
+            f"the consumer reads one K slice per rank: K {K} holds {K_TILES // K1} "
+            f"slices of {K1} tiles, k_wait is {k_wait}"
+        )
+    # The runtime arguments each option takes, in the order the docstring names them, and
+    # the slot (h0..h5) each goes to; two options that need one slot do not build together.
+    runtime = []
+    if k_wait:
+        runtime += [("flags", 4), ("target", 5), ("me", 3), ("self_delta", 0)]
+    if out_a:
+        runtime += [("a_packed", 0), ("a_scales", 1)]
+    if residual_gate:
+        runtime += [("residual", 2)] + ([] if gate_ones else [("gate", 1)])
+    slot_of = {}
+    for name, slot in runtime:
+        taken = [n for n, s in slot_of.items() if s == slot]
+        if taken:
+            raise ValueError(f"{taken[0]} and {name} need the same slot, h{slot}")
+        slot_of[name] = slot
 
     def a_offset(unit, self_delta=None, me=None):
         """Byte offset of K tile t of A (and of its scales, with the scale tile's bytes).
-        ``self_delta`` (a_self_delta): slice ``me`` reads ``self_delta`` bytes away (this rank's
-        own slice in place, at the same layout in another buffer)."""
+        ``self_delta`` (the consumer's): slice ``me`` reads ``self_delta`` bytes away (this
+        rank's own slice in place, at the same layout in another buffer)."""
         if K1 == 1 and self_delta is None:
             return A_T_TILES * unit
 
@@ -302,9 +321,7 @@ def compile_a6w6_host_4w(
         + ("" if load_nops else "_nn")
         + ("_resgate" if residual_gate else "")
         + ("_g1" if gate_ones else "")
-        + ("_self" if a_self_delta else "")
-        + ("_kwall" if k_wait_all else "")
-        + (f"_kw{k_wait}f" if k_wait else "")
+        + (f"_kw{k_wait}" if k_wait else "")
         + name_suffix(
             roles=roles,
             role_cols=role_cols,
@@ -343,6 +360,9 @@ def compile_a6w6_host_4w(
         n_blocks = ceildiv(c_n, BLOCK_N)
         hook_args = (h0, h1, h2, h3, h4, h5)
 
+        def slot(name):
+            return hook_args[slot_of[name]] if name in slot_of else None
+
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         stage_ptrs = [lds.stage_0.ptr, lds.stage_1.ptr, lds.stage_2.ptr]
 
@@ -364,16 +384,15 @@ def compile_a6w6_host_4w(
             amax=amax,
             planar_cols=role_cols if roles > 1 else 0,
             gelu=gelu,
-            a_out=StoreAMxfp6(h0, h1, c_m, c_n, lane_id) if out_a else None,
+            a_out=(
+                StoreAMxfp6(slot("a_packed"), slot("a_scales"), c_m, c_n, lane_id)
+                if out_a
+                else None
+            ),
             c_out=out_c,
-            residual=h2 if residual_gate else None,
-            gate=h1 if residual_gate and not gate_ones else None,
+            residual=slot("residual"),
+            gate=slot("gate"),
         )
-
-        def wait_slice(t, block, block0):
-            """k_wait: block until K tile t's A slice has landed (h3 = me, h4 = flags, h5 =
-            target); in the workgroup's first block only."""
-            _wait_a_slice(fx.Int32(t), K1, k_wait, h3, h4, h5, block, block0)
 
         def block_coords(block, role):
             if const_expr(roles > 1):
@@ -432,9 +451,11 @@ def compile_a6w6_host_4w(
         # The runtime loops stay in the kernel body, where FlyDSL rewrites them; the
         # helpers below hold none. A non-persistent grid runs one block per workgroup.
         grid = fx.Int32(num_cu) if const_expr(persistent) else fx.Int32(fx.grid_dim.x)
-        if const_expr(k_wait_all):
-            # Consumer, waiting once: every slice has landed before the workgroup's first load.
-            _wait_all_slices(k_wait, h3, h4, h5, fx.Int32(wave_id))
+        if const_expr(k_wait > 0):
+            # Every slice has landed before the workgroup's first load.
+            _wait_all_slices(
+                k_wait, slot("me"), slot("flags"), slot("target"), fx.Int32(wave_id)
+            )
         for role in range_constexpr(roles):
             block0 = fx.Int32(fx.block_idx.x)
             if const_expr(roles > 1):
@@ -458,7 +479,7 @@ def compile_a6w6_host_4w(
                         a_row * TILE_BYTES,
                         lane_id,
                         load_nops,
-                        t_bytes=a_offset(TILE_BYTES, h0 if a_self_delta else None, h3),
+                        t_bytes=a_offset(TILE_BYTES, slot("self_delta"), slot("me")),
                     ),
                     G2SOperand(
                         B,
@@ -480,7 +501,7 @@ def compile_a6w6_host_4w(
                     lane_id,
                     True,  # scale loads keep their nops: see load_nops
                     t_bytes=(
-                        a_offset(SCALE_TILE_BYTES, h0 if a_self_delta else None, h3),
+                        a_offset(SCALE_TILE_BYTES, slot("self_delta"), slot("me")),
                         SCALE_TILE_BYTES,
                     ),
                 )
@@ -493,24 +514,12 @@ def compile_a6w6_host_4w(
                 # column vectors.
                 apply_prep = role < roles - 1 if roles > 1 else None
 
-                def tile_vmem(
-                    t, stage, g2s=g2s, g2s_scales=g2s_scales, block=block, block0=block0
-                ):
-                    ops = (
+                def tile_vmem(t, stage, g2s=g2s, g2s_scales=g2s_scales):
+                    return (
                         g2s[0].ops(t, stage)
                         + g2s[1].ops(t, stage)
                         + g2s_scales.ops(t, stage)
                     )
-                    if const_expr(k_wait > 0 and not k_wait_all):
-                        # Consumer: K tile t's A slice must have landed before its loads.
-                        # The schedule has a slot for each load, so the wait takes the
-                        # first load's.
-                        def wait_then_load(t=t, first=ops[0]):
-                            wait_slice(t, block, block0)
-                            first()
-
-                        ops = [wait_then_load] + ops[1:]
-                    return ops
 
                 def k_tile(
                     accs,
@@ -738,7 +747,7 @@ def compile_a6w6_host_4w(
         ).launch(grid=(num_cu, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
 
     @flyc.jit
-    def launch_gemm_consumer(
+    def launch_gemm_slots(
         A: fx.Tensor,
         B: fx.Tensor,
         C: fx.Tensor,
@@ -747,54 +756,16 @@ def compile_a6w6_host_4w(
         Columns: fx.Tensor,
         Tables: fx.Tensor,
         Partials: fx.Tensor,
-        flags: fx.Int64,
-        target: fx.Int64,
-        me: fx.Int64,
+        h0: fx.Int64,
+        h1: fx.Int64,
+        h2: fx.Int64,
+        h3: fx.Int64,
+        h4: fx.Int64,
+        h5: fx.Int64,
         c_m: fx.Int32,
         c_n: fx.Int32,
         stream: fx.Stream,
     ):
-        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
-        grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
-        zero = fx.Int64(0)
-        kernel_gemm(
-            A,
-            B,
-            C,
-            A_scale,
-            B_scale,
-            Columns,
-            Tables,
-            Partials,
-            c_m,
-            c_n,
-            zero,
-            zero,
-            zero,
-            zero,
-            me,
-            flags,
-            target,
-            value_attrs=value_attrs,
-        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
-
-    @flyc.jit
-    def launch_gemm_out_a(
-        A: fx.Tensor,
-        B: fx.Tensor,
-        C: fx.Tensor,
-        A_scale: fx.Tensor,
-        B_scale: fx.Tensor,
-        Columns: fx.Tensor,
-        Tables: fx.Tensor,
-        Partials: fx.Tensor,
-        a_packed: fx.Int64,
-        a_scales: fx.Int64,
-        c_m: fx.Int32,
-        c_n: fx.Int32,
-        stream: fx.Stream,
-    ):
-        zero = fx.Int64(0)
         grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
         if const_expr(persistent):
             grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
@@ -809,244 +780,23 @@ def compile_a6w6_host_4w(
             Partials,
             c_m,
             c_n,
-            zero,
-            a_packed,
-            a_scales,
-            zero,
-            zero,
-            zero,
-            zero,
+            fx.Int64(0),
+            h0,
+            h1,
+            h2,
+            h3,
+            h4,
+            h5,
             value_attrs=value_attrs,
         ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
 
-    @flyc.jit
-    def launch_gemm_consumer_out_a(
-        A: fx.Tensor,
-        B: fx.Tensor,
-        C: fx.Tensor,
-        A_scale: fx.Tensor,
-        B_scale: fx.Tensor,
-        Columns: fx.Tensor,
-        Tables: fx.Tensor,
-        Partials: fx.Tensor,
-        flags: fx.Int64,
-        target: fx.Int64,
-        me: fx.Int64,
-        a_packed: fx.Int64,
-        a_scales: fx.Int64,
-        c_m: fx.Int32,
-        c_n: fx.Int32,
-        stream: fx.Stream,
-    ):
-        zero = fx.Int64(0)
-        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
-        grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
-        kernel_gemm(
-            A,
-            B,
-            C,
-            A_scale,
-            B_scale,
-            Columns,
-            Tables,
-            Partials,
-            c_m,
-            c_n,
-            zero,
-            a_packed,
-            a_scales,
-            zero,
-            me,
-            flags,
-            target,
-            value_attrs=value_attrs,
-        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
-
-    @flyc.jit
-    def launch_gemm_residual(
-        A: fx.Tensor,
-        B: fx.Tensor,
-        C: fx.Tensor,
-        A_scale: fx.Tensor,
-        B_scale: fx.Tensor,
-        Columns: fx.Tensor,
-        Tables: fx.Tensor,
-        Partials: fx.Tensor,
-        residual: fx.Int64,
-        gate: fx.Int64,
-        c_m: fx.Int32,
-        c_n: fx.Int32,
-        stream: fx.Stream,
-    ):
-        zero = fx.Int64(0)
-        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
-        if const_expr(persistent):
-            grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
-        kernel_gemm(
-            A,
-            B,
-            C,
-            A_scale,
-            B_scale,
-            Columns,
-            Tables,
-            Partials,
-            c_m,
-            c_n,
-            zero,
-            zero,
-            gate,
-            residual,
-            zero,
-            zero,
-            zero,
-            value_attrs=value_attrs,
-        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
-
-    @flyc.jit
-    def launch_gemm_consumer_residual(
-        A: fx.Tensor,
-        B: fx.Tensor,
-        C: fx.Tensor,
-        A_scale: fx.Tensor,
-        B_scale: fx.Tensor,
-        Columns: fx.Tensor,
-        Tables: fx.Tensor,
-        Partials: fx.Tensor,
-        flags: fx.Int64,
-        target: fx.Int64,
-        me: fx.Int64,
-        residual: fx.Int64,
-        gate: fx.Int64,
-        c_m: fx.Int32,
-        c_n: fx.Int32,
-        stream: fx.Stream,
-    ):
-        zero = fx.Int64(0)
-        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
-        grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
-        kernel_gemm(
-            A,
-            B,
-            C,
-            A_scale,
-            B_scale,
-            Columns,
-            Tables,
-            Partials,
-            c_m,
-            c_n,
-            zero,
-            zero,
-            gate,
-            residual,
-            me,
-            flags,
-            target,
-            value_attrs=value_attrs,
-        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
-
-    @flyc.jit
-    def launch_gemm_consumer_self(
-        A: fx.Tensor,
-        B: fx.Tensor,
-        C: fx.Tensor,
-        A_scale: fx.Tensor,
-        B_scale: fx.Tensor,
-        Columns: fx.Tensor,
-        Tables: fx.Tensor,
-        Partials: fx.Tensor,
-        flags: fx.Int64,
-        target: fx.Int64,
-        me: fx.Int64,
-        self_delta: fx.Int64,
-        c_m: fx.Int32,
-        c_n: fx.Int32,
-        stream: fx.Stream,
-    ):
-        zero = fx.Int64(0)
-        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
-        grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
-        kernel_gemm(
-            A,
-            B,
-            C,
-            A_scale,
-            B_scale,
-            Columns,
-            Tables,
-            Partials,
-            c_m,
-            c_n,
-            zero,
-            self_delta,
-            zero,
-            zero,
-            me,
-            flags,
-            target,
-            value_attrs=value_attrs,
-        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
-
-    @flyc.jit
-    def launch_gemm_consumer_residual_self(
-        A: fx.Tensor,
-        B: fx.Tensor,
-        C: fx.Tensor,
-        A_scale: fx.Tensor,
-        B_scale: fx.Tensor,
-        Columns: fx.Tensor,
-        Tables: fx.Tensor,
-        Partials: fx.Tensor,
-        flags: fx.Int64,
-        target: fx.Int64,
-        me: fx.Int64,
-        residual: fx.Int64,
-        gate: fx.Int64,
-        self_delta: fx.Int64,
-        c_m: fx.Int32,
-        c_n: fx.Int32,
-        stream: fx.Stream,
-    ):
-        zero = fx.Int64(0)
-        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
-        grid_x = (grid_x > num_cu).select(fx.Int32(num_cu), grid_x)
-        kernel_gemm(
-            A,
-            B,
-            C,
-            A_scale,
-            B_scale,
-            Columns,
-            Tables,
-            Partials,
-            c_m,
-            c_n,
-            zero,
-            self_delta,
-            gate,
-            residual,
-            me,
-            flags,
-            target,
-            value_attrs=value_attrs,
-        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
-
-    if k_wait > 0 and a_self_delta:
-        if residual_gate:
-            launcher = launch_gemm_consumer_residual_self
-        else:
-            launcher = launch_gemm_consumer_self
-    elif k_wait > 0 and residual_gate:
-        launcher = launch_gemm_consumer_residual
-    elif k_wait > 0:
-        launcher = launch_gemm_consumer_out_a if out_a else launch_gemm_consumer
-    elif residual_gate:
-        launcher = launch_gemm_residual
-    elif out_a:
-        launcher = launch_gemm_out_a
+    if roles > 1:
+        launcher = launch_gemm_roles
+    elif runtime:
+        launcher = launch_gemm_slots
+        launcher.slots = functools.partial(_slot_args, tuple(runtime))
     else:
-        launcher = launch_gemm_roles if roles > 1 else launch_gemm
+        launcher = launch_gemm
     # LLVM otherwise aligns a loop only when that takes at most 4 bytes of padding, which
     # leaves the K loop's alignment to the code before it; this kernel's time moves by up
     # to 2 % with it.

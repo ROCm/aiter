@@ -4,8 +4,9 @@
 """The A6W6 host's slice-packed A (``a_tile_strides``, ``a_slice_tiles``) and consumer mode (``k_wait``).
 
 Every variant must match the plain host on the same operands bit for bit: A packed per
-K slice of 1 or 5 tiles and laid end to end, and the consumer that waits per K tile for a flag,
-with the flags set before the launch and set late from the host while the kernel waits.
+K slice of 1 or 5 tiles and laid end to end, and the consumer of one slice per rank, with
+the flags set before the launch and set late from the host, one at a time, while the kernel
+waits: it must not finish before the last. A K of another slice count is refused.
 """
 
 import threading
@@ -42,7 +43,7 @@ def _slices(x, k1):
     )
 
 
-def _run(kernel, a, b, a_scale, b_scale, m, n, *consumer):
+def _run(kernel, a, b, a_scale, b_scale, m, n, **runtime):
     import flydsl.expr as fx
 
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
@@ -59,7 +60,7 @@ def _run(kernel, a, b, a_scale, b_scale, m, n, *consumer):
         torch.ones(n, device="cuda"),
         dummy,
         dummy,
-        *consumer,
+        *(kernel.slots(**runtime) if runtime else ()),
         m,
         n,
         fx.Stream(torch.cuda.current_stream()),
@@ -97,48 +98,55 @@ def test_slice_packed_and_consumer_match_plain(shape, k1):
         sliced.view(torch.int16), plain.view(torch.int16)
     ), "slice-packed A differs"
 
-    for wait_all in (False, True):
-        consumer = compile_a6w6_host_4w(
-            K=k,
-            num_cu=cu,
-            a_tile_strides=strides,
-            a_slice_tiles=k1,
-            k_wait=W,
-            k_wait_all=wait_all,
-        )
-        me, target = 3, 7
-        flags = torch.full((slices,), target, dtype=torch.int32, device="cuda")
-        ready = _run(
-            consumer, sa, b, sa_scale, b_scale, m, n, flags.data_ptr(), target, me
-        )
-        assert torch.equal(
-            ready.view(torch.int16), plain.view(torch.int16)
-        ), f"consumer (flags set, all={wait_all}) differs"
+    consumer_options = {
+        "K": k,
+        "num_cu": cu,
+        "a_tile_strides": strides,
+        "a_slice_tiles": k1,
+        "k_wait": W,
+    }
+    if slices != W:
+        # The consumer waits for one flag per rank and reads one slice per rank.
+        with pytest.raises(ValueError, match="one K slice per rank"):
+            compile_a6w6_host_4w(**consumer_options)
+        return
+    consumer = compile_a6w6_host_4w(**consumer_options)
+    me, target = 3, 7
+    flags = torch.full((W,), target, dtype=torch.int32, device="cuda")
+    common = {"target": target, "me": me, "self_delta": 0}
+    ready = _run(
+        consumer, sa, b, sa_scale, b_scale, m, n, flags=flags.data_ptr(), **common
+    )
+    assert torch.equal(
+        ready.view(torch.int16), plain.view(torch.int16)
+    ), "consumer (flags set) differs"
+    with pytest.raises(TypeError, match="this build takes"):
+        consumer.slots(flags=flags.data_ptr(), target=target, me=me)
 
-        # Flags in pinned host memory, set by a host thread while the kernel waits (a flag kernel on
-        # another stream could not run: the persistent consumer holds every CU).
-        late = torch.zeros(slices, dtype=torch.int32, pin_memory=True)
+    # Flags in pinned host memory, set by a host thread one at a time while the kernel waits
+    # (a flag kernel on another stream could not run: the persistent consumer holds every
+    # CU). The kernel must not finish before the last peer's flag.
+    late = torch.zeros(W, dtype=torch.int32, pin_memory=True)
+    released = []
 
-        def release(late=late, target=target):
-            time.sleep(0.2)
-            for t in range(slices):
-                late[t] = target
+    def release(late=late, target=target):
+        for c in (c for c in range(W) if c != me):
+            time.sleep(0.05)
+            late[c] = target
+        released.append(time.perf_counter())
 
-        th = threading.Thread(target=release)
-        th.start()
-        t0 = time.perf_counter()
-        waited = _run(
-            consumer, sa, b, sa_scale, b_scale, m, n, late.data_ptr(), target, me
-        )
-        torch.cuda.synchronize()
-        elapsed = time.perf_counter() - t0
-        th.join()
-        assert torch.equal(
-            waited.view(torch.int16), plain.view(torch.int16)
-        ), f"consumer (late, all={wait_all}) differs"
-        assert (
-            elapsed > 0.15
-        ), f"the consumer (all={wait_all}) did not wait for its flags ({elapsed:.3f} s)"
+    th = threading.Thread(target=release)
+    th.start()
+    waited = _run(
+        consumer, sa, b, sa_scale, b_scale, m, n, flags=late.data_ptr(), **common
+    )
+    torch.cuda.synchronize()
+    done = time.perf_counter()
+    th.join()
+    assert torch.equal(
+        waited.view(torch.int16), plain.view(torch.int16)
+    ), "consumer (late flags) differs"
+    assert done > released[0], "the consumer finished before the last peer's flag"
 
 
 def _a_masks(m, n, packed_bytes, scale_bytes):
@@ -185,8 +193,7 @@ def _run_out_a(kernel, a, b, a_scale, b_scale, bias, m, n, a_packed, a_scales):
         bias.float(),
         dummy,
         dummy,
-        a_packed.data_ptr(),
-        a_scales.data_ptr(),
+        *kernel.slots(a_packed=a_packed.data_ptr(), a_scales=a_scales.data_ptr()),
         m,
         n,
         fx.Stream(torch.cuda.current_stream()),
@@ -354,7 +361,7 @@ def test_residual_gate(shape, consumer):
             k_wait=W,
             residual_gate=True,
         )
-        flags = torch.full((k // (128 * k1),), 7, dtype=torch.int32, device="cuda")
+        flags = torch.full((W,), 7, dtype=torch.int32, device="cuda")
         _run_compiled(
             kern,
             sa,
@@ -365,11 +372,14 @@ def test_residual_gate(shape, consumer):
             cols,
             dummy,
             dummy,
-            flags.data_ptr(),
-            7,
-            3,
-            c.data_ptr(),
-            gate.data_ptr(),
+            *kern.slots(
+                flags=flags.data_ptr(),
+                target=7,
+                me=3,
+                self_delta=0,
+                residual=c.data_ptr(),
+                gate=gate.data_ptr(),
+            ),
             m,
             n,
             st,
@@ -386,8 +396,7 @@ def test_residual_gate(shape, consumer):
             cols,
             dummy,
             dummy,
-            c.data_ptr(),
-            gate.data_ptr(),
+            *kern.slots(residual=c.data_ptr(), gate=gate.data_ptr()),
             m,
             n,
             st,
@@ -415,8 +424,7 @@ def test_residual_gate(shape, consumer):
             cols,
             dummy,
             dummy,
-            c1.data_ptr(),
-            0,
+            *kern.slots(residual=c1.data_ptr()),
             m,
             n,
             st,
@@ -431,7 +439,7 @@ def test_residual_gate(shape, consumer):
 @pytest.mark.parametrize("gated", [False, True])
 @torch.no_grad()
 def test_consumer_reads_own_slice_in_place(gated):
-    """``a_self_delta``: the consumer reads slice ``me`` from another buffer of the same layout
+    """``self_delta``: the consumer reads slice ``me`` from another buffer of the same layout
     (codes then scales), ``self_delta`` bytes away; the shared buffer's copy of it is never read.
     """
     import flydsl.expr as fx
@@ -465,24 +473,21 @@ def test_consumer_reads_own_slice_in_place(gated):
     st = fx.Stream(torch.cuda.current_stream())
 
     def run(a_buf, s_buf, self_delta):
-        kw = {
-            "K": k,
-            "num_cu": cu,
-            "bias": True,
-            "a_tile_strides": strides,
-            "a_slice_tiles": k1,
-            "k_wait": W,
-            "k_wait_all": True,
-            "residual_gate": gated,
-        }
-        if self_delta is not None:
-            kw["a_self_delta"] = True
+        kern = compile_a6w6_host_4w(
+            K=k,
+            num_cu=cu,
+            bias=True,
+            a_tile_strides=strides,
+            a_slice_tiles=k1,
+            k_wait=W,
+            residual_gate=gated,
+        )
         out = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
-        extra = (res.data_ptr(), gate.data_ptr()) if gated else ()
-        if self_delta is not None:
-            extra = extra + (self_delta,)
+        epilogue = (
+            {"residual": res.data_ptr(), "gate": gate.data_ptr()} if gated else {}
+        )
         _run_compiled(
-            compile_a6w6_host_4w(**kw),
+            kern,
             a_buf,
             b.view(-1),
             out.view(-1),
@@ -491,10 +496,13 @@ def test_consumer_reads_own_slice_in_place(gated):
             cols,
             dummy,
             dummy,
-            flags.data_ptr(),
-            7,
-            me,
-            *extra,
+            *kern.slots(
+                flags=flags.data_ptr(),
+                target=7,
+                me=me,
+                self_delta=self_delta,
+                **epilogue,
+            ),
             m,
             n,
             st,
@@ -502,7 +510,7 @@ def test_consumer_reads_own_slice_in_place(gated):
         torch.cuda.synchronize()
         return out
 
-    want = run(local[:nb], local[nb:], None)
+    want = run(local[:nb], local[nb:], 0)
     got = run(shared[:nb], shared[nb:], delta)
     assert torch.equal(
         got.view(torch.int16), want.view(torch.int16)
