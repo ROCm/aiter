@@ -31,6 +31,7 @@ from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import (
     gr_grouped_rmsnorm,
     gr_mix,
     merge_gr_two_stage_weight,
+    pack_gr_decode_weights,
 )
 from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.common import (
     merge_down_inject,
@@ -641,7 +642,7 @@ def _run_counter_hc_isolation():
 
 
 def _run_splitk_decode():
-    """MI308X folded decode of 2-64 rows takes split-K."""
+    """MI308X folded decode takes split-K: 2-64 rows, or 1-128 with packed weights."""
     from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import op
 
     if get_gfx() != "gfx942" or op.get_cu_num() not in op._SPLITK_CU_NUMS:
@@ -652,36 +653,65 @@ def _run_splitk_decode():
     real = op.flydsl_gr_splitk_decode
 
     def spy(*args, **kwargs):
-        calls.append(True)
+        calls.append(kwargs.get("packed_weights") is not None)
         return real(*args, **kwargs)
 
     op.flydsl_gr_splitk_decode = spy
     try:
-        # 1 and 65 rows stay off split-K; 17 leaves a partial tile.
-        for tokens in (1, 2, 3, 17, 64, 65):
-            for inject in (True, False):
-                _splitk_case(tokens, inject, calls)
+        # 1 and 65 rows take split-K only with packed weights; 17 leaves a
+        # partial tile; 128 is the largest packed M.
+        for tokens in (1, 2, 3, 17, 64, 65, 128):
+            for packed in (False, True):
+                for inject in (True, False):
+                    _splitk_case(tokens, packed, inject, calls)
         inp = _make_inputs(2, seed=41)
         inp["norm_weight"] = inp["norm_weight"].float()
-        _splitk_case(2, True, calls, inp=inp, label="splitk[f32 norm]")
+        _splitk_case(2, True, True, calls, inp=inp, label="splitk[f32 norm]")
         # M * lowrank <= 512 fuses the reduce into the up kernel.
-        for tokens in (2, 4):
-            for inject in (True, False):
+        for tokens, inject in ((2, True), (2, False), (4, True), (4, False)):
+            for packed in (False, True):
                 inp = _make_shape_inputs(tokens, HC, HS, seed=46, lowrank=128)
                 inp["w_inject"] = inp["w_inject"] if inject else None
-                label = f"splitk_fused[M={tokens}][inj={inject:d}]"
-                _splitk_case(tokens, inject, calls, inp=inp, label=label)
+                label = f"splitk_fused[M={tokens}][packed={packed:d}][inj={inject:d}]"
+                _splitk_case(tokens, packed, inject, calls, inp=inp, label=label)
     finally:
         op.flydsl_gr_splitk_decode = real
 
+    inp = _make_inputs(4, seed=42)
+    merged = _merged(inp, True)
+    down, up = pack_gr_decode_weights(merged, inp["w_up"], HC)
+    for name, bad in {
+        "swapped": (up, down),
+        "one": (down,),
+        "strided": (down, up.transpose(0, 1)),
+    }.items():
+        _expect_value_error(
+            f"splitk_packed[{name}]",
+            lambda bad=bad: flydsl_gr_two_stage_combine_and_mix(
+                inp["residual"],
+                inp["block_output"],
+                inp["injection"],
+                inp["norm_weight"],
+                inp["w_down"],
+                inp["w_up"],
+                inp["w_inject"],
+                HC,
+                EPS,
+                w_down_merged=merged,
+                fold_w=True,
+                packed_weights=bad,
+            ),
+        )
 
-def _splitk_case(tokens, inject, calls, inp=None, label=None):
-    label = label or f"splitk[M={tokens}][inj={inject:d}]"
+
+def _splitk_case(tokens, packed, inject, calls, inp=None, label=None):
+    label = label or f"splitk[M={tokens}][packed={packed:d}][inj={inject:d}]"
     inp = inp or _make_inputs(tokens, with_inject=inject, seed=40)
     merged = merge_gr_two_stage_weight(inp["w_down"], inp["w_inject"], HC)
     merged = fold_norm_weight(merged, inp["norm_weight"], HC)
+    pw = pack_gr_decode_weights(merged, inp["w_up"], HC) if packed else None
     args = (inp["w_down"], inp["w_up"], inp["w_inject"], HC, EPS)
-    kwargs = {"w_down_merged": merged, "fold_w": True}
+    kwargs = {"w_down_merged": merged, "fold_w": True, "packed_weights": pw}
     del calls[:]
 
     def run():
@@ -699,8 +729,8 @@ def _splitk_case(tokens, inject, calls, inp=None, label=None):
         inp["residual"], inp["norm_weight"], *args, **kwargs
     )
     torch.cuda.synchronize()
-    routed = 2 <= tokens <= 64
-    if len(calls) != 2 * routed:
+    routed = packed or 2 <= tokens <= 64
+    if calls != [packed, packed] * routed:
         print(f"[FAIL] {label}: split-K calls {calls}")
         _FAILURES.append(f"{label} route")
     r2_ref, x_ref, inj_ref = _ref(inp, "combine_and_mix")

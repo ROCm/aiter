@@ -25,6 +25,7 @@ from .reference import (
     gr_mix,
     gr_mix_body,
 )
+from .splitk import pack_gr_decode_weights
 
 __all__ = [
     "flydsl_gr_two_stage_combine",
@@ -39,4 +40,5 @@ __all__ = [
     "gr_mix",
     "gr_mix_body",
     "merge_gr_two_stage_weight",
+    "pack_gr_decode_weights",
 ]

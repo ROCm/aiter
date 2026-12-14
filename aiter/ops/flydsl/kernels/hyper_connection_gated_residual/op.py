@@ -7,7 +7,8 @@ The fused two-stage kernel uses ``K1`` for combine + grouped-RMSNorm + down GEMM
 + SiLU (:func:`~.k1.flydsl_k1_combine_norm_down`) and ``K2`` for the up GEMM +
 gated mean (:func:`~.k2.flydsl_up_gate_mix_norm`). K2 re-forms ``xn`` from
 stored ``r2``, so ``xn`` never touches HBM. On 80-CU gfx942 (MI308X), folded
-decode calls (2-64 tokens) take the split-K MFMA path in :mod:`.splitk` instead.
+decode calls (2-64 tokens, or 1-128 with packed weights) take the split-K MFMA
+path in :mod:`.splitk` instead.
 
 Every entry point accepts an optional ``stream``. All temporaries, including a
 merged/folded weight built on the fly, are created on that stream.
@@ -41,7 +42,11 @@ from .k1 import (
     validate_k1_inputs,
 )
 from .k2 import _up_gate_mix_norm, _validate_w_up
-from .splitk import flydsl_gr_splitk_decode, splitk_decode_supported
+from .splitk import (
+    check_packed_weights,
+    flydsl_gr_splitk_decode,
+    splitk_decode_supported,
+)
 
 # Architectures whose folded decode takes the split-K path. MI300's XCDs do not
 # share L2, which is what the skinny path's cross-workgroup counter pays for.
@@ -135,6 +140,7 @@ def _validate_mix_inputs(
     lowrank,
     hc_count,
     need_inj,
+    packed_weights=None,
 ):
     """Validate every tensor before dispatch so skinny and tiled paths agree."""
     validate_k1_inputs(
@@ -146,6 +152,8 @@ def _validate_mix_inputs(
             f"w_down_merged has {merged.shape[0]} rows; the inject columns need "
             f"lowrank + hc_count = {lowrank + hc_count}"
         )
+    if packed_weights is not None:
+        check_packed_weights(packed_weights, merged, w_up)
 
 
 def _k1_then_k2(
@@ -161,6 +169,7 @@ def _k1_then_k2(
     need_inj: bool,
     stream: int,
     fold_w: bool = False,
+    packed_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Fully-fused two-stage: K1 (combine+norm+down) then K2 (up + gated mean),
     with ``xn`` re-formed from ``r2`` inside K2.
@@ -189,6 +198,7 @@ def _k1_then_k2(
             hc_count,
             lowrank,
             need_inj,
+            packed_weights is not None,
         )
     ):
         return flydsl_gr_splitk_decode(
@@ -203,6 +213,7 @@ def _k1_then_k2(
             eps,
             need_inj,
             stream,
+            packed_weights=packed_weights,
         )
     # The skinny path avoids row padding. Limit it to DECODE_MAX_M because each
     # lane holds one accumulator per row; shapes its builders cannot tile use
@@ -275,6 +286,7 @@ def flydsl_gr_two_stage_combine_and_mix(
     w_down_merged: torch.Tensor | None = None,
     fold_w: bool = False,
     stream: torch.cuda.Stream | None = None,
+    packed_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Combine a pending block output, then mix (the fused two-stage kernel).
 
@@ -285,6 +297,12 @@ def flydsl_gr_two_stage_combine_and_mix(
     the per-element affine; pass a pre-folded ``w_down_merged`` (see
     :func:`fold_norm_weight`) to keep the fold off the timed path, or let this
     build it. ``fold_w=False`` (default) applies the affine inside K1.
+
+    ``packed_weights`` is :func:`pack_gr_decode_weights` of the (folded)
+    ``w_down_merged`` and ``w_up``. Only the MI308X decode path reads it: with
+    ``fold_w=True`` that path takes 2-64 tokens, or 1-128 tokens given
+    ``packed_weights``, whose MFMA-ordered loads make it 15-20% faster on
+    MI308X. The copies are as large as the weights they pack.
     """
     require_supported_arch()
     lowrank = w_down.shape[0]
@@ -304,6 +322,7 @@ def flydsl_gr_two_stage_combine_and_mix(
             lowrank,
             hc_count,
             need_inj,
+            packed_weights,
         )
         return _k1_then_k2(
             residual,
@@ -318,6 +337,7 @@ def flydsl_gr_two_stage_combine_and_mix(
             need_inj,
             stream,
             fold_w=fold_w,
+            packed_weights=packed_weights,
         )
 
 
@@ -332,11 +352,13 @@ def flydsl_gr_two_stage_mix(
     w_down_merged: torch.Tensor | None = None,
     fold_w: bool = False,
     stream: torch.cuda.Stream | None = None,
+    packed_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """No pending combine: normalize ``residual`` directly, then mix.
 
     Returns ``(residual, block_input, inj_next)``. The kernels skip the combine,
     so no block output or injection is read and no ``r2`` copy is written.
+    ``packed_weights`` is as in :func:`flydsl_gr_two_stage_combine_and_mix`.
     """
     require_supported_arch()
     lowrank = w_down.shape[0]
@@ -347,7 +369,16 @@ def flydsl_gr_two_stage_mix(
             w_down, w_inject, w_down_merged, norm_weight, hc_count, fold_w
         )
         _validate_mix_inputs(
-            residual, None, None, norm_weight, w_up, merged, lowrank, hc_count, need_inj
+            residual,
+            None,
+            None,
+            norm_weight,
+            w_up,
+            merged,
+            lowrank,
+            hc_count,
+            need_inj,
+            packed_weights,
         )
         _r2, block_input, inj_next = _k1_then_k2(
             residual,
@@ -362,6 +393,7 @@ def flydsl_gr_two_stage_mix(
             need_inj,
             stream,
             fold_w=fold_w,
+            packed_weights=packed_weights,
         )
     return residual, block_input, inj_next
 

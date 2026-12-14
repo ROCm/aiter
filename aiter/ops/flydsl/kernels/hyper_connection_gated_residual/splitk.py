@@ -25,6 +25,11 @@ dispatch: every workgroup re-reduces the few partials itself.
 are not rounded to BF16 on the way into it: results match the float32 oracle
 to BF16 accuracy, not bit-for-bit. The down weight must have ``(1 + w)``
 folded in (:func:`~.op.fold_norm_weight`).
+
+Weights are read in place or, faster, from MFMA-ordered copies made once by
+:func:`pack_gr_decode_weights` (the layout of
+:func:`aiter.ops.flydsl.hc_mix.pack_hc_weights`): each wave then loads 1 KB
+contiguous per K window instead of sixteen 64-byte row segments.
 """
 
 import functools
@@ -44,6 +49,8 @@ _TILE = 16
 # Rows routed here: at 1 row the skinny path and above 64 the tiled path are as
 # fast or faster on MI308X.
 SPLITK_ROWS = (2, 64)
+# Rows routed here given packed weights, which beat both paths up to 128 rows.
+SPLITK_PACKED_ROWS = (1, 128)
 # K elements per down wave: eight 32-wide windows, every load issued up front.
 _WAVE_K = 256
 # Column tiles per down wave.
@@ -160,7 +167,7 @@ def _gr_splitk_down(
     RES: fx.Tensor,  # [M, K] bf16
     Y: fx.Tensor,  # [M, HS] bf16, read iff COMBINE
     INJ: fx.Tensor,  # [M, HC] bf16 with row stride INJ_STRIDE, read iff COMBINE
-    W: fx.Tensor,  # [NP, K] bf16, (1 + w) folded in
+    W: fx.Tensor,  # [NP, K] bf16 (MFMA-packed iff PACKED), (1 + w) folded in
     R2: fx.Tensor,  # [M, K] bf16, written iff COMBINE
     P: fx.Tensor,  # [SPLIT, M, NP] f32
     SQ: fx.Tensor,  # [SPLIT, STEPS, M] f32, STEPS = K / SPLIT / 32
@@ -173,6 +180,7 @@ def _gr_splitk_down(
     WAVES: fx.Constexpr[int],
     INJ_STRIDE: fx.Constexpr[int],
     COMBINE: fx.Constexpr[bool],
+    PACKED: fx.Constexpr[bool],
 ):
     """Grid (NP / 32, SPLIT, m groups); WAVES waves split each K chunk."""
     tid = fx.Int32(gpu.thread_id("x"))
@@ -238,7 +246,13 @@ def _gr_splitk_down(
     yvs = [[None] * steps for _ in range_constexpr(MG)]
     for ki in range_constexpr(steps):
         for c in range_constexpr(_CPW):
-            bvs[c][ki] = _load(w, ns[c] * K + k0 + ki * 32 + kg, 8, fx.BFloat16)
+            if const_expr(PACKED):
+                off = (
+                    tiles[c] * (K // 32) + sp * chunk_steps + w0 + ki
+                ) * 512 + lane * 8
+            else:
+                off = ns[c] * K + k0 + ki * 32 + kg
+            bvs[c][ki] = _load(w, off, 8, fx.BFloat16)
         for t in range_constexpr(MG):
             rvs[t][ki] = _load(
                 res,
@@ -412,7 +426,7 @@ def _gr_splitk_reduce(
     _store(pk, row * NP + n, out.to(fx.BFloat16), fx.BFloat16)
 
 
-def _up_operands(wu, nw, nt, lane, K, HC, LOWRANK, W_LEN, NW_F32):
+def _up_operands(wu, nw, nt, lane, K, HC, LOWRANK, W_LEN, NW_F32, PACKED):
     """B fragments, (1 + w) and the output column of an up wave.
 
     Output columns interleave the streams: ``HC`` adjacent lanes hold the
@@ -424,7 +438,11 @@ def _up_operands(wu, nw, nt, lane, K, HC, LOWRANK, W_LEN, NW_F32):
     ch = col // HC
     wrow = st * hs + ch
     bvs = [
-        _load(wu, wrow * LOWRANK + ki * 32 + lane // 16 * 8, 8, fx.BFloat16)
+        (
+            _load(wu, (nt * (LOWRANK // 32) + ki) * 512 + lane * 8, 8, fx.BFloat16)
+            if PACKED
+            else _load(wu, wrow * LOWRANK + ki * 32 + lane // 16 * 8, 8, fx.BFloat16)
+        )
         for ki in range(LOWRANK // 32)
     ]
     widx = ch if W_LEN != K else wrow
@@ -448,7 +466,7 @@ def _a_window(base, rpad, row, ki, lane):
 @flyc.kernel
 def _gr_splitk_up(
     PK: fx.Tensor,  # [M, NP] bf16; low-rank activations in columns [0, LOWRANK)
-    WU: fx.Tensor,  # [K, LOWRANK] bf16
+    WU: fx.Tensor,  # [K, LOWRANK] bf16 (stream-interleaved and MFMA-packed iff PACKED)
     R2: fx.Tensor,  # [M, K] bf16
     RR: fx.Tensor,  # [M, HC] f32
     NW: fx.Tensor,  # [W_LEN] bf16 or f32
@@ -461,6 +479,7 @@ def _gr_splitk_up(
     W_LEN: fx.Constexpr[int],
     MG: fx.Constexpr[int],
     NW_F32: fx.Constexpr[bool],
+    PACKED: fx.Constexpr[bool],
 ):
     """Grid (K / 64, m groups); each wave owns one 16-column output tile."""
     tid = fx.Int32(gpu.thread_id("x"))
@@ -475,7 +494,7 @@ def _gr_splitk_up(
     nw = fx.rocdl.make_buffer_tensor(NW, max_size=False)
     out = fx.rocdl.make_buffer_tensor(O, max_size=False)
     bvs, onepw, st, ch, wrow = _up_operands(
-        wu, nw, nt, lane, K, HC, LOWRANK, W_LEN, NW_F32
+        wu, nw, nt, lane, K, HC, LOWRANK, W_LEN, NW_F32, PACKED
     )
     rows = [
         row0 + t * _TILE + lane // 16 * 4 + i
@@ -542,7 +561,7 @@ def _gr_splitk_up(
 def _gr_splitk_reduce_up(
     P: fx.Tensor,  # [SPLIT, M, NP] f32
     SQ: fx.Tensor,  # [SPLIT, STEPS, M] f32
-    WU: fx.Tensor,  # [K, LOWRANK] bf16
+    WU: fx.Tensor,  # [K, LOWRANK] bf16 (stream-interleaved and MFMA-packed iff PACKED)
     R2: fx.Tensor,  # [M, K] bf16
     NW: fx.Tensor,  # [W_LEN] bf16 or f32
     O: fx.Tensor,  # [M, HS] bf16
@@ -556,6 +575,7 @@ def _gr_splitk_reduce_up(
     STEPS: fx.Constexpr[int],
     W_LEN: fx.Constexpr[int],
     NW_F32: fx.Constexpr[bool],
+    PACKED: fx.Constexpr[bool],
     NEED_INJ: fx.Constexpr[bool],
     EPS: fx.Constexpr[float],
 ):
@@ -583,7 +603,7 @@ def _gr_splitk_reduce_up(
     pk = fx.rocdl.make_buffer_tensor(PK, max_size=False)
     p_oob = fx.Int32(SPLIT * M * NP)
     bvs, onepw, st, ch, wrow = _up_operands(
-        wu, nw, nt, lane, K, HC, LOWRANK, W_LEN, NW_F32
+        wu, nw, nt, lane, K, HC, LOWRANK, W_LEN, NW_F32, PACKED
     )
     rows = [lane // 16 * 4 + i for i in range_constexpr(4)]
     r2vs = [
@@ -751,6 +771,7 @@ def _launch(
     W_LEN: fx.Constexpr[int],
     NW_F32: fx.Constexpr[bool],
     COMBINE: fx.Constexpr[bool],
+    PACKED: fx.Constexpr[bool],
     NEED_INJ: fx.Constexpr[bool],
     EPS: fx.Constexpr[float],
     stream: fx.Stream,
@@ -774,6 +795,7 @@ def _launch(
         WAVES,
         INJ_STRIDE,
         COMBINE,
+        PACKED,
     ).launch(
         grid=(NP // (_TILE * _CPW), SPLIT, mgroups), block=(64 * WAVES,), stream=stream
     )
@@ -797,6 +819,7 @@ def _launch(
             steps,
             W_LEN,
             NW_F32,
+            PACKED,
             NEED_INJ,
             EPS,
         ).launch(
@@ -807,7 +830,7 @@ def _launch(
             P, SQ, PK, RR, M, HC, K // HC, NP, LOWRANK, SPLIT, steps, EPS
         ).launch(grid=(M, NP // 64), block=(64,), stream=stream)
         _gr_splitk_up(
-            PK, WU, r2, RR, NW, O, M, K, HC, NP, LOWRANK, W_LEN, MG, NW_F32
+            PK, WU, r2, RR, NW, O, M, K, HC, NP, LOWRANK, W_LEN, MG, NW_F32, PACKED
         ).launch(
             grid=(K // (_TILE * _UP_WAVES), mgroups),
             block=(64 * _UP_WAVES,),
@@ -822,14 +845,14 @@ def _device_launcher(device_index):
     return flyc.jit(_launch)
 
 
-def splitk_decode_supported(tokens, hidden, n_pad, hc_count, lowrank, need_inj):
+def splitk_decode_supported(tokens, hidden, n_pad, hc_count, lowrank, need_inj, packed):
     """Whether :func:`flydsl_gr_splitk_decode` should handle this call.
 
-    The caller has already checked ``hidden / hc_count`` against
-    :data:`~.common.STREAM_DIM_ALIGN`, so every stream splits into whole
-    :data:`_WAVE_K` chunks.
+    ``packed`` is whether packed weights are given. The caller has already
+    checked ``hidden / hc_count`` against :data:`~.common.STREAM_DIM_ALIGN`, so
+    every stream splits into whole :data:`_WAVE_K` chunks.
     """
-    lo, hi = SPLITK_ROWS
+    lo, hi = SPLITK_PACKED_ROWS if packed else SPLITK_ROWS
     return (
         lo <= tokens <= hi
         and hc_count in (1, 2, 4)
@@ -839,6 +862,61 @@ def splitk_decode_supported(tokens, hidden, n_pad, hc_count, lowrank, need_inj):
         and 0 < lowrank <= 512
         and n_pad >= lowrank + (hc_count if need_inj else 0)
     )
+
+
+def pack_gr_decode_weights(w_down_merged, w_up, hc_count):
+    """MFMA-ordered copies of the folded merged down weight and the up weight.
+
+    Build once after weight loading and pass as ``packed_weights``. Uses the
+    layout of :func:`aiter.ops.flydsl.hc_mix.pack_hc_weights`; the up weight's
+    rows are interleaved across streams first.
+    """
+    n_pad, hidden = w_down_merged.shape
+    lowrank = w_up.shape[1]
+    if (
+        w_down_merged.dtype != torch.bfloat16
+        or w_up.dtype != torch.bfloat16
+        or w_up.shape != (hidden, lowrank)
+        or n_pad % 16
+        or hidden % 32
+        or lowrank % 32
+        or hidden % hc_count
+    ):
+        raise ValueError(
+            "pack_gr_decode_weights needs bf16 [n_pad, hidden] and [hidden, lowrank] "
+            "weights with n_pad % 16 == 0 and hidden, lowrank % 32 == 0"
+        )
+
+    def pack(w):
+        n, k = w.shape
+        return w.reshape(n // 16, 16, k // 32, 4, 8).permute(0, 2, 3, 1, 4).contiguous()
+
+    interleaved = (
+        w_up.reshape(hc_count, hidden // hc_count, lowrank)
+        .permute(1, 0, 2)
+        .reshape(hidden, lowrank)
+    )
+    return pack(w_down_merged), pack(interleaved)
+
+
+def check_packed_weights(packed_weights, w_down_merged, w_up):
+    """Reject packed copies whose shape or device does not match the weights."""
+    n_pad, hidden = w_down_merged.shape
+    lowrank = w_up.shape[1]
+    want = (
+        (n_pad // 16, hidden // 32, 4, 16, 8),
+        (hidden // 16, lowrank // 32, 4, 16, 8),
+    )
+    if len(packed_weights) != 2 or any(
+        t.shape != s
+        or t.dtype != torch.bfloat16
+        or t.device != w_up.device
+        or not t.is_contiguous()
+        for t, s in zip(packed_weights, want)
+    ):
+        raise ValueError(
+            "packed_weights must be pack_gr_decode_weights(w_down_merged, w_up, hc_count)"
+        )
 
 
 def flydsl_gr_splitk_decode(
@@ -853,11 +931,14 @@ def flydsl_gr_splitk_decode(
     eps,
     need_inj,
     stream,
+    packed_weights=None,
 ):
     """Returns ``(r2, block_input, inj_next)``; see the module docstring.
 
     Inputs are validated by the caller and ``stream`` is the raw current stream.
-    ``w_down_merged`` has ``(1 + norm_weight)`` folded in.
+    ``w_down_merged`` has ``(1 + norm_weight)`` folded in; ``packed_weights`` is
+    :func:`pack_gr_decode_weights` of the same weights, or ``None`` to read
+    them in place.
     """
     tokens, hidden = residual.shape
     n_pad = w_down_merged.shape[0]
@@ -873,6 +954,7 @@ def flydsl_gr_splitk_decode(
     if fuse and need_inj and split * hc_count > 64 * _UP_WAVES:
         fuse, waves, split = False, 1, hidden // _WAVE_K
     mg = min(-(-tokens // _TILE), 2)
+    w_dn, w_upk = (w_down_merged, w_up) if packed_weights is None else packed_weights
     r2 = torch.empty_like(residual) if combine else residual
     partial = torch.empty(split, tokens, n_pad, dtype=torch.float32, device=dev)
     sq = torch.empty(
@@ -899,6 +981,7 @@ def flydsl_gr_splitk_decode(
         nw.numel(),
         nw_f32,
         combine,
+        packed_weights is not None,
         bool(need_inj),
         float(eps),
     )
@@ -907,9 +990,9 @@ def flydsl_gr_splitk_decode(
         residual,
         block_output if combine else residual,
         injection if combine else residual,
-        w_down_merged,
+        w_dn,
         nw.contiguous(),
-        w_up,
+        w_upk,
         r2,
         partial,
         sq,
