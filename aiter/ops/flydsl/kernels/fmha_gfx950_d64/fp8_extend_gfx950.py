@@ -25,12 +25,14 @@ computed by the QK MFMA (no exponential or FP8 conversion per element). With
 `exp_free`, codes below 8 are e4m3 subnormals and codes below 0.5 round to zero.
 
 K/V tiles are LDS-DMA'd one 16-row block per instruction through per-block buffer
-descriptors, so rows past a request read as zero. Two LDS stages, with 16-byte chunks
+descriptors, so rows past a request read as zero. `nbuf` LDS stages (see `_nbuf`),
+with 16-byte chunks
 XOR-swizzled by row for conflict-free K and transposed V reads.
 """
 
 import functools
 import math
+import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -47,7 +49,6 @@ PLANE = 64  # head dims per K / V plane (one 32x32x64 QK MFMA)
 NW = 4  # waves per workgroup
 TILE = 128  # keys per tile
 PAGE = 16  # rows per LDS-DMA block
-NBUF = 2  # LDS stages
 LOG2E = 1.4426950408889634
 LOG2_448 = math.log2(448.0)  # P = 448 at the running maximum: the largest e4m3
 CODE_PER_OCTAVE = 8.0
@@ -159,6 +160,7 @@ def _launcher(
     gqa,
     hd,
     q_is_fp8=False,
+    nbuf=3,
 ):
     # hk: KV heads; kv_s0 / kv_s1 / kv_sh: page, row and head strides of the cache
     # (bytes); logb: binary-search depth over the requests; ppb: 16-row blocks per page;
@@ -168,6 +170,8 @@ def _launcher(
     # 32 // gqa tokens x gqa heads); hd: head size (64 or 128);
     # q_is_fp8: q is FP8 e4m3 whose per-tensor descale is the q_scale argument (true
     # q = fp8 * q_scale); its bytes feed the QK MFMA unchanged.
+    # nbuf: LDS stages; tile j + nbuf - 1 is DMA'd while tile j is computed.
+    NBUF = nbuf
     BQ = NW * 32 // gqa  # query tokens per workgroup
     NPL = hd // PLANE  # K / V planes
     NDT = hd // 32  # 32-dim output tiles
@@ -335,6 +339,10 @@ def _launcher(
             blk_rows = q_len - local * BQ
             blk_rows = (blk_rows < BQ).select(blk_rows, fx.Int32(BQ))
             blk_rows = (blk_rows > 0).select(blk_rows, fx.Int32(0))
+            # The clamp lowers to v_med3 (no scalar form); a VGPR bound puts the Q and
+            # O descriptors in VGPRs and every access in a readfirstlane waterfall.
+            # The value derives from pid and scalar loads only, so it is wave-uniform.
+            blk_rows = _uniform(blk_rows)
             blk_tok = fx.Int64(q_start) + fx.Int64(local * BQ)
             q_base = buf_base_i64(q)
             q_rs = buffer_ops.create_buffer_resource_from_addr(
@@ -666,11 +674,11 @@ def _launcher(
                             for r in range(16)
                         ]
                     if fx.const_expr(masked):
-                        lim = qpos - j * TILE - 4 * hl
+                        lim = qpos - j * TILE - 4 * hl - 32 * mt
                         for r in range_constexpr(16):
-                            kr = fx.Int32(32 * mt + 8 * (r // 4) + r % 4)
+                            kr = fx.Int32(8 * (r // 4) + r % 4)
                             ok = kr <= lim
-                            if fx.const_expr(window):
+                            if fx.const_expr(window and masked != "causal"):
                                 ok = ok & (kr >= lim - (window - 1))
                             flat.append(_to_raw(ok.select(x[r], ninf)))
                     else:
@@ -730,7 +738,6 @@ def _launcher(
                         [flat[2 * i], flat[2 * i + 1]]
                         for i in range_constexpr(len(flat) // 2)
                     ]
-                    fx.rocdl.sched_barrier(0)
                     for t in range_constexpr(nmt):
                         ps = []
                         for r in range_constexpr(0, 16, 2):
@@ -796,12 +803,17 @@ def _launcher(
                 )
                 return o_new, mref, thr, l_run
 
-            def tile_barrier():
-                # Tile j's DMAs were issued one iteration ago and are the oldest VMEM ops
-                # in flight: wait for them, then a bare s_barrier (gpu.barrier's release
-                # fence would also wait for the DMAs just issued).
+            # VMEM ops a step issues: page-id loads, then K/V DMAs (2 blocks x planes)
+            step_vm = nid + 4 * NPL
+
+            def tile_barrier(vm=(NBUF - 2) * step_vm):
+                # Tile j's DMAs were issued NBUF - 1 steps ago; the NBUF - 2 steps since
+                # issued step_vm ops each, so vmcnt(vm) retires exactly tile j's (in the
+                # prologue one more page-id load trails, which only over-waits). Then a
+                # bare s_barrier (gpu.barrier's release fence would also wait for the
+                # DMAs just issued).
                 fx.rocdl.sched_barrier(0)
-                fx.rocdl.s_waitcnt(vmcnt=0)
+                fx.rocdl.s_waitcnt(vmcnt=vm)
                 _rocdl.s_barrier()
                 fx.rocdl.sched_barrier(0)
 
@@ -823,7 +835,6 @@ def _launcher(
                     issue_dma(ja + NBUF - 1, nst * STAGE, ids, nst)
                     stage_off = stage * STAGE
                     sc = stage
-                fx.rocdl.sched_barrier(0)
                 for si in range_constexpr(1 if dec_mode else nsub):
                     o_acc, mref, thr, l_run = softmax_step(
                         ja, stage_off, si, o_acc, mref, thr, l_run, masked, sc, dec_mode
@@ -877,7 +888,9 @@ def _launcher(
                     fin = yield step(j, st, None, False, dec_mode)
                 for jj, st in range(0, nt - n_in, 1, init=list(fin)):  # type: ignore[call-overload]
                     j = n_in + fx.Int32(arith.index_cast(T.i32, _to_raw(jj)))
-                    fin2 = yield step(j, st, None, True, dec_mode)
+                    fin2 = yield step(
+                        j, st, None, "causal" if window else True, dec_mode
+                    )
                 return fin2
 
             o_base = buf_base_i64(out)
@@ -1019,7 +1032,7 @@ def _launcher(
                 )
                 mv = arith.select(seen, _to_raw(mref_d), _f32(1.0e30))
                 # all waves are past their last LDS read and the trailing DMAs are drained
-                tile_barrier()
+                tile_barrier(0)
                 if wave != 0:
                     slot = wave - 1
                     vals = [mv, l_d] + [
@@ -1155,6 +1168,33 @@ _VARIANT_VGPRS = {
     (128, True): 256,
 }
 _slots_cache: dict = {}
+
+
+def _raw_stream(idx: int) -> int:
+    """Raw handle of the current stream on device `idx`: torch's C entry point,
+    which skips the Stream object current_stream() builds on every call."""
+    import torch
+
+    raw = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+    if raw is not None:
+        return raw(idx)
+    return torch.cuda.current_stream(idx).cuda_stream
+
+
+def _nbuf(head_size: int, exp_free: bool, window: int = 0) -> int:
+    """LDS stages: 3 where they keep the variant's occupancy (D64 exact: 3 WGs x
+    48 KB), else 2 (exp-free at 4 WGs / CU and D128 at 2 would be LDS-bound).
+    Only full-attention calls (window <= 0) take 3: they gain ~5% on decode-row mixed
+    batches (>300 us), while sliding-window calls regress 2-7% (the short key loop
+    pays the extra prologue stage); A/B vs NBUF=2, 2026-12-14.
+    AITER_FLYDSL_FP8_EXTEND_NBUF=2|3 overrides it for A/B."""
+    env = os.environ.get("AITER_FLYDSL_FP8_EXTEND_NBUF")
+    if env:
+        assert env in ("2", "3"), env
+        return int(env)
+    return 3 if head_size == 64 and not exp_free and window <= 0 else 2
+
+
 _split_bufs: dict = {}
 
 
@@ -1189,7 +1229,7 @@ def split_policy(max_seqlen_k: int, window: int = 0, unsplit: int = 0, slots: in
     return -(-tiles // sp), sp
 
 
-def _split_buffers(device, n_rows, n_words):
+def _split_buffers(device, n_rows, n_words, stream=None):
     """Per-(device, stream) workspace and zero-initialised arrival counters, grown on
     demand. The kernel re-arms each counter it uses, so they stay zero between calls;
     superseded buffers are kept alive for graphs that captured them."""
@@ -1198,9 +1238,12 @@ def _split_buffers(device, n_rows, n_words):
     # Keyed by stream too: launches on two streams of one device run concurrently, and
     # would otherwise share the partials and counters. Costs one workspace per stream
     # (~71-143 MB each at large shapes).
+    # `stream`: the caller's raw handle of the current stream on `device`.
     dev = torch.device(device)
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    key = (idx, torch.cuda.current_stream(idx).cuda_stream)
+    if stream is None:
+        stream = torch.cuda.current_stream(idx).cuda_stream
+    key = (idx, stream)
     ent = _split_bufs.get(key)
     if ent is None or ent[0].numel() < n_rows or ent[1].numel() < n_words:
         old = [] if ent is None else ent[2] + [ent[0], ent[1]]
@@ -1269,7 +1312,12 @@ def fp8_extend_attention(
         nsplit = 1
     nsw = bs * hk * nsplit if nsplit > 1 else 0
     ne = 2 + 16 * (q.shape[2] // 32)
-    cnt, ws = _split_buffers(q.device, bs * hk, nsw * ne * 64)
+    # One raw current-stream query serves the workspace key and the launch.
+    dev_idx = q.device.index
+    if dev_idx is None:
+        dev_idx = torch.cuda.current_device()
+    stream = _raw_stream(dev_idx)
+    cnt, ws = _split_buffers(q.device, bs * hk, nsw * ne * 64, stream)
     _run_compiled(
         _launcher(
             hk,
@@ -1285,6 +1333,7 @@ def fp8_extend_attention(
             gqa,
             q.shape[2],
             bool(q_is_fp8),
+            _nbuf(q.shape[2], exp_free, window),
         ),
         q.view(torch.uint8) if q_is_fp8 else q,
         k_cache.view(torch.uint8),
@@ -1307,5 +1356,5 @@ def fp8_extend_attention(
         int(nsplit),
         int(split_tiles),
         int(nsw + nqb * hk),
-        fx.Stream(torch.cuda.current_stream(q.device).cuda_stream),
+        fx.Stream(stream),
     )

@@ -50,9 +50,9 @@ def unified_attention_flydsl(
     q_device_index = q.device.index
     if q_device_index is None:
         q_device_index = torch.cuda.current_device()
-    with torch.cuda.device(q_device_index):
-        if not is_flydsl_available(q_device_index):
-            return None
+    # Memoised arch lookup by explicit index; no device context needed.
+    if not is_flydsl_available(q_device_index):
+        return None
 
     # shuffled_kv_cache is already normalized by the router: rank 5 <=> shuffled.
     if k.dim() == 5:

@@ -476,16 +476,20 @@ def check_split_workspace_per_stream(dtype):
     # context is long enough to split.
     with mock.patch.object(sys.modules[__name__], "D", 64):
         for seed in (11, 12):
-            case = make_case(query_lens, kv_lens, dtype, seed=seed)
+            # fp8_extend serves only bf16 output, so the sweep dtype does not apply.
+            case = make_case(query_lens, kv_lens, dtypes.bf16, seed=seed)
             wants.append(reference(case, query_lens, kv_lens))
             apply_layout(case, "linear")
             cases.append(case)
-    env = mock.patch.dict(os.environ, {"AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS": "1"})
-    env.start()
-    try:
-        _run_split_streams(ext, cases, wants)
-    finally:
-        env.stop()
+    _run_split_streams(ext, cases, wants)
+    # "0" restores the decline of a batch that may hold length-1 rows.
+    with mock.patch.dict(os.environ, {"AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS": "0"}):
+        try:
+            ua.unified_attention(**cases[0], backend="flydsl")
+        except RuntimeError as error:
+            assert "does not support" in str(error), error
+        else:
+            raise AssertionError("decode rows off did not decline")
 
 
 def _run_split_streams(ext, cases, wants):

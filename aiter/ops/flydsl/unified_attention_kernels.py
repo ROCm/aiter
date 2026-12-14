@@ -21,7 +21,6 @@ import torch
 from flydsl.utils.env import runtime as _flydsl_runtime
 
 from aiter import logger
-from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.ops.unified_attention import _pa_decode_env
 
 from .kernels.flash_attn_func_fp8_gfx950 import (
@@ -846,7 +845,8 @@ def _fp8_extend_supported(
     """(ok, reason) for the Muse fp8_extend kernel (head_dim 64/128, sliding window)."""
     if not is_flydsl_available(q.device.index):
         return False, "flydsl unavailable"
-    if get_gfx_runtime_for_device(q.device.index or 0) != "gfx950":
+    # Same runtime-arch query as before, memoised per device index.
+    if _gpu_arch_cached(q.device.index or 0) != "gfx950":
         return False, "not gfx950"
     if not causal:
         return False, "non-causal"
@@ -899,14 +899,16 @@ def _fp8_extend_supported(
         return False, "num_seqs"
     if cu_seqlens_q.shape[0] != num_seqs + 1:
         return False, "cu_seqlens_q length"
-    # Pure decode stays with the decode kernels even when mixed batches opt in.
+    # Pure decode stays with the decode kernels; only mixed batches reach here.
     if max_seqlen_q == 1:
         return False, "decode"
     # Length-1 rows are correct (blk_rows clamp zero-fills, q-blocks past a row's
-    # end exit) but run one WG per (seq, kv head) with no split-KV, so the gate
-    # declines them unless AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS=1 opts in.
-    if os.environ.get("AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS", "0") != "1" and not (
-        num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1
+    # end exit) and split over KV on long contexts, so they are served by default;
+    # AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS=0 declines them.
+    # The env is read per call (tests patch it), but only when the heuristic fails.
+    if (
+        not (num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1)
+        and os.environ.get("AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS", "1") == "0"
     ):
         return False, "possible length-1 rows"
     return True, ""
@@ -928,10 +930,16 @@ def flydsl_fp8_extend(
     num_seqs,
     max_seqlen_k=0,
 ):
-    """Run the vendored fp8_extend kernel; returns ``out`` (written in place)."""
-    from .kernels.fmha_gfx950_d64.fp8_extend_host import extend
+    """Run the vendored fp8_extend kernel; returns ``out`` (written in place).
 
-    extend(
+    Calls the launcher directly rather than ``fp8_extend_host.extend``: the gate
+    already checked everything extend asserts (dtypes, strides, int32 metadata,
+    one-element f32 descales), and its casts are no-ops here, so they only cost
+    host time on a launch-bound path."""
+    from .kernels.fmha_gfx950_d64 import fp8_extend_gfx950
+    from .kernels.fmha_gfx950_d64.fp8_extend_host import P_MAX_LOG2
+
+    fp8_extend_gfx950.fp8_extend_attention(
         q,
         k,
         v,
@@ -943,11 +951,12 @@ def flydsl_fp8_extend(
         k_descale,
         v_descale,
         float(softmax_scale),
-        _fp8_extend_window(window_size),
-        q_descale=q_descale,
+        window=_fp8_extend_window(window_size),
+        bias=P_MAX_LOG2,
         # Opt-in exp-free softmax, for measurement; default keeps the exp path.
         exp_free=os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "0") == "1",
-        # Split-KV of length-1 rows (only reachable with decode rows enabled); off
+        q_is_fp8=True,
+        # Split-KV of length-1 rows; AITER_FLYDSL_FP8_EXTEND_SPLIT_KV=0 turns it off
         # for A/B.
         max_seqlen_k=(
             int(max_seqlen_k)
@@ -1008,14 +1017,17 @@ def flydsl_unified_attention(
     k_descale = _as_1d_descale(k_descale)
     v_descale = _as_1d_descale(v_descale)
 
+    # _supported requires head dim _HEAD_DIM (_geometry_ok), so a rank-3 q of any
+    # other head dim skips it and its stride analysis, straight to fp8_extend.
+    fp8_extend_only = q.dim() == 3 and q.shape[-1] != _HEAD_DIM
     kv_strides = (
         None
-        if shuffled_kv_cache
+        if shuffled_kv_cache or fp8_extend_only
         else _linear_kv_strides(k, v, num_kv_heads, q.shape[-1])
     )
     # vLLM may pad the table with extra rows; launchers take exactly num_seqs rows.
     # A short table is declined by _supported, so slice only after it passes.
-    if not _supported(
+    if fp8_extend_only or not _supported(
         q,
         k,
         v,
