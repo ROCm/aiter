@@ -20,13 +20,13 @@ aiter/moev2/README.md.
 """
 
 import functools
-import math
 import os
 from dataclasses import dataclass, field, replace
 
 from aiter import ActivationType, QuantType, dtypes, logger, presorted_moe
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.moe_limits import activation_clamp
 
 from .. import api, paths
 from ..dispatch import call_cache, overrides, resolver, tuned
@@ -57,7 +57,6 @@ _UNCACHED = (call_cache.OFF, None, None)
 
 # `fused_moe_` arguments no local path supports yet.
 _UNSUPPORTED_ARGS = (
-    "quant_dtype_a2",
     "ep_source_token_map",
     "w1_global_scale",
     "w2_global_scale",
@@ -76,22 +75,13 @@ CK_ACTIVATION_KINDS = tuple(a.name.lower() for a in CK_ACTIVATIONS)
 SEPARATED = (GateMode.SEPARATED,)
 
 
-def clamps(swiglu_limit) -> bool:
-    """None, 0 (vLLM's spelling) and inf are no clamp, as `fused_moe_` reads them for
-    Silu. Legacy ignores a finite limit with Gelu; paths without `act_params` decline
-    such a call.
-    """
-    return swiglu_limit is not None and swiglu_limit != 0 and swiglu_limit != math.inf
-
-
-def runs_silu_limit(swiglu_limit, activation) -> bool:
-    """A SiLU call with a positive finite limit, which the paths with `silu_limit` run
-    (legacy raises for a negative or NaN one)."""
-    try:
-        limit = float(swiglu_limit)
-    except (TypeError, ValueError):
-        return False
-    return activation == ActivationType.Silu and math.isfinite(limit) and limit > 0
+def call_problem(call):
+    """The dispatch key of a `fused_moe_` call, as a `MoeProblem`, from a preview of
+    its prologue (nothing is prepared or copied)."""
+    args, kwargs, _ = api.dispatch_key(
+        executor.prologue(call, quant_remap, prepare=False)
+    )
+    return api.problem_from_key(args, kwargs)
 
 
 def activation_dtype(call):
@@ -173,21 +163,22 @@ def why_not(
     act_params=False,
     pads=False,
     g1u0=False,
-    silu_limit=False,
 ):
     """Why a local path does not claim the `fused_moe_` call, or None if it does.
 
     Cheap checks on the arguments; `run` may still decline a claimed call. Claimed: a
     quant type in `quant_types` (and the same `quant_type_a`, if given), an activation
-    in `activations` and a gate mode in `gate_modes`, no `quant_dtype_a2`, global
-    scales, scatter, HERD routing, deterministic mode or registered presort, outside
-    AITER_ONLINE_TUNE, on `archs`, with 3D `w1`/`w2` of one of `weight_dtypes`, not
-    relaid for the gfx942 a8w4 kernel, and, unless `g1u0`, `w1` holding gate and up
-    (g1u1); int8 weights only without doweight_stage1. A caller-chosen `quant_dtype_a`,
-    bias tensors, a clamping `swiglu_limit` (with `silu_limit`, a SiLU one:
-    `runs_silu_limit`), `beta`/`linear_beta` and padding only where allowed. With
-    `act_dtypes`, the activation format of the call (`activation_dtype`) must be one of
-    them (paths that share a weight format split it by activation format).
+    in `activations` and a gate mode in `gate_modes`, no global scales, scatter, HERD
+    routing, deterministic mode or registered presort, outside AITER_ONLINE_TUNE, on
+    `archs`, with 3D `w1`/`w2` of one of `weight_dtypes`, not relaid for the gfx942
+    a8w4 kernel, and, unless `g1u0`, `w1` holding gate and up (g1u1); int8 weights only
+    without doweight_stage1. A caller-chosen `quant_dtype_a`, bias tensors,
+    `beta`/`linear_beta` and padding only where allowed; any valid `swiglu_limit`
+    (`moe_limits.activation_clamp`; the segments decline a clamp they do not apply),
+    not a negative or NaN one. With `act_dtypes`, the
+    activation format of the call (`activation_dtype`) must be one of them (paths that
+    share a weight format split it by activation format). A `quant_dtype_a2` is taken
+    everywhere and, as in legacy, read only by the segments that honor it.
     """
     if overrides.online_tune():
         return "AITER_ONLINE_TUNE=1"
@@ -213,15 +204,11 @@ def why_not(
     for name in unsupported:
         if call[name] is not None:
             return f"{name} is set"
-    limit = call["swiglu_limit"]
-    if (
-        not act_params
-        and clamps(limit)
-        and not (
-            silu_limit and runs_silu_limit(limit, ActivationType(call["activation"]))
-        )
-    ):
-        return f"swiglu_limit={limit} clamps"
+    limit, activation = call["swiglu_limit"], ActivationType(call["activation"])
+    try:
+        activation_clamp(activation, limit)
+    except (TypeError, ValueError):
+        return f"swiglu_limit={limit!r}"
     if not pads and (call["hidden_pad"] or call["intermediate_pad"]):
         return "hidden_pad / intermediate_pad"
     gate_mode = GateMode(call["gate_mode"])
@@ -298,12 +285,11 @@ def key_args_supported(
     pads=False,
     g1u0=False,
     shared=None,
-    silu_limit=False,
 ) -> bool:
     """False for keys with arguments or a layout the path does not support (see
-    `why_not`, whose `archs`, `bias`, `pads`, `silu_limit` and scatter rule it checks
-    too; which bias and padding run is left to the segments' `Cap`s). `shared`: the
-    placement of the shared expert the path runs (None: no shared expert)."""
+    `why_not`, whose `archs`, `bias`, `pads` and scatter rules it checks too; which
+    bias, padding and activation clamp run is left to the segments' `Cap`s). `shared`:
+    the placement of the shared expert the path runs (None: no shared expert)."""
     activation = problem.activation
     placement = None if problem.shared is None else problem.shared.placement
     return (
@@ -311,32 +297,15 @@ def key_args_supported(
         and placement == shared
         # A dedicated tuned table comes only with `fhmoe_`.
         and (shared is not None or problem.extras.get("tuned_table") is None)
-        # Legacy excludes MXMOE only after an MXMOE stage 1 (per_1x32).
-        and (
-            problem.quant_type == QuantType.per_1x32
-            or problem.extras.get("exclude_mxmoe") is None
-        )
         and "scatter" not in problem.features
         and (bias or not problem.features & {"bias1", "bias2"})
         and (pads or not (problem.layout.hidden_pad or problem.layout.intermediate_pad))
         and (g1u0 or problem.layout.g1u1)
         and activation.kind in activations
         and problem.gate_mode in gate_modes
-        and problem.inter is None
         and (
             act_params
-            or (
-                (
-                    not clamps(activation.swiglu_limit)
-                    or (
-                        silu_limit
-                        and runs_silu_limit(
-                            activation.swiglu_limit, activation.activation
-                        )
-                    )
-                )
-                and (activation.situ_beta, activation.situ_linear_beta) == (1.0, 1.0)
-            )
+            or (activation.situ_beta, activation.situ_linear_beta) == (1.0, 1.0)
         )
         and not (
             problem.w1.dtype == dtypes.i8 and "doweight_stage1" in problem.features

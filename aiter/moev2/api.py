@@ -377,7 +377,10 @@ def fused_moe(
     post_gemm2_rms_eps: float = 1e-6,
     post_gemm2_rms_zero_centered: bool = False,
 ):
-    """Same contract as `aiter.fused_moe.fused_moe`, served by aiter.moev2."""
+    """Same contract as `aiter.fused_moe.fused_moe`, served by aiter.moev2. That
+    includes `swiglu_limit`: for SiLU, None, 0 and inf do not clamp; for Swiglu, None
+    and 0 clamp at 7.0 and inf does not; other activations and g1u0 calls ignore it
+    (`aiter.ops.moe_limits.activation_clamp`)."""
     if herd_topk and (w1_global_scale is not None or w2_global_scale is not None):
         raise ValueError("herd_topk does not support NVFP4 global scales")
     for path, path_call in claiming_paths(dict(locals())):

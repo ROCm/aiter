@@ -930,7 +930,7 @@ print(json.dumps({"gfx950": differential.compare("gfx950", shard=shard)}))
 def test_the_shards_together_check_what_the_serial_run_checks():
     """`differential.py --check --jobs N` merges the results of N worker processes,
     each checking one shard of the keys: the merged results must equal the serial
-    run's, outcome, problem and known-decline count alike."""
+    run's, outcome, problem, known-decline and intended-difference count alike."""
     from moe_dispatch import differential
 
     left_out = "per_1x32 calls with activation scales or num_local_tokens (5.103)"
@@ -952,10 +952,11 @@ def test_the_shards_together_check_what_the_serial_run_checks():
         results[run] = json.loads(stdout.splitlines()[-1])
     serial = results.pop("serial")["gfx950"]
     shards = list(results.values())
-    outcomes, problems, known = differential._merge(shards)["gfx950"]
+    outcomes, problems, known, intended = differential._merge(shards)["gfx950"]
     assert outcomes == serial[0]
     assert sorted(problems) == sorted(serial[1])
     assert known == serial[2]
+    assert intended == serial[3]
     labels = [
         {label for by_label in shard["gfx950"][0].values() for label in by_label}
         for shard in shards
@@ -967,12 +968,12 @@ def test_the_shards_together_check_what_the_serial_run_checks():
     assert any("known_declines.py does not list it" in p for p in serial[1])
 
 
-def _shard(claimed, problems=(), known=None):
+def _shard(claimed, problems=(), known=None, intended=None):
     from moe_dispatch.differential import OUTCOMES
 
     outcomes = {name: {} for name in OUTCOMES}
     outcomes["claimed"] = claimed
-    return {"gfx942": [outcomes, list(problems), known or {}]}
+    return {"gfx942": [outcomes, list(problems), known or {}, intended or {}]}
 
 
 @pytest.fixture
@@ -1007,13 +1008,14 @@ def test_main_reports_the_merged_results_of_its_workers(workers, capsys):
 
     argv = ["--check", "--arch", "gfx942", "--jobs", "2"]
     workers += [
-        _shard({"a": "a8w8_pt"}, known={"an entry": 1}),
-        _shard({"b": "a16w16"}, known={"an entry": 2}),
+        _shard({"a": "a8w8_pt"}, known={"an entry": 1}, intended={"a design": 4}),
+        _shard({"b": "a16w16"}, known={"an entry": 2}, intended={"a design": 1}),
     ]
     assert differential.main(argv) == 0
     out = capsys.readouterr().out
     assert "gfx942: 2 claimed by v2 (a16w16=1, a8w8_pt=1)" in out
     assert ", 0 problems\n" in out and "     3 an entry\n" in out
+    assert "  5 claimed differing from legacy by design:\n         5 a design\n" in out
     workers[1] = _shard({"b": "a16w16"}, ["b [a16w16] log lines differ"])
     assert differential.main(argv) == 1
     out = capsys.readouterr().out

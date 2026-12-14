@@ -4,8 +4,9 @@
 
 CPU (`--check`): for every key of the legacy snapshot that a registered v2 path claims,
 the v2 plan (in the snapshot record format) must equal the legacy golden record, and the
-log lines v2 dispatch emits must equal the ones `get_2stage_cfgs` emits for the key. There
-is no allowlist for claimed keys: the revamp keeps today's behavior, and a bug fix lands
+log lines v2 dispatch emits must equal the ones `get_2stage_cfgs` emits for the key. A
+claimed key may differ only where v2 differs by design, as `intended_differences.py`
+lists (checked on GPU against the torch reference instead); otherwise a bug fix lands
 in the legacy code first, with the snapshot regenerated. A key a path takes and declines
 although legacy runs it must be listed in `known_declines.py`.
 
@@ -190,6 +191,8 @@ _LEGACY_2STAGE = {
     "CK 2-stage a16w4": ("fused_moe.ck_moe_stage1",),
     "CK 2-stage g1u0": ("fused_moe.ck_moe_stage1",),
     "ASM stage 1 + CK stage 2 g1u0": ("fused_moe.asm_stage1",),
+    "FlyDSL 2-stage, interleaved gate/up": ("fused_moe._flydsl_stage1_wrapper",),
+    "CK-Tile or CK 2-stage, interleaved gate/up": (_CKTILE, "fused_moe.ck_moe_stage1"),
     # A bypassed tuned row turns the MXMOE fallback off (AITER_BYPASS_TUNE_CONFIG).
     "the next branch (a tuned row is bypassed)": (
         "fused_moe._flydsl_stage1_wrapper",
@@ -338,8 +341,9 @@ _LEGACY_RUNS = ("one_stage", "two_stage", "declined")
 
 
 def compare(arch, check_logs=True, live=False, shard=None):
-    """`(outcomes, problems, known)`: `{outcome: {label: path name}}` for each of
-    `OUTCOMES`, a list of strings, and the count of declines per `known_declines.py`
+    """`(outcomes, problems, known, intended)`: `{outcome: {label: path name}}` for each
+    of `OUTCOMES`, a list of strings, the count of declines per `known_declines.py`
+    entry, and the count of claimed keys that differ per `intended_differences.py`
     entry. `live`: generate the legacy records instead of reading golden/. `shard`:
     `(index, count)` to check only every count-th distinct key from the index-th; the
     shards of all indexes together check every key.
@@ -351,8 +355,14 @@ def compare(arch, check_logs=True, live=False, shard=None):
     the legacy records are generated). Every decline of a key legacy runs must be in
     `known_declines.py`.
     """
-    from aiter.moev2 import paths
-    from moe_dispatch import arch_sim, known_declines, record, snapshot
+    from aiter.moev2 import api, paths
+    from moe_dispatch import (
+        arch_sim,
+        intended_differences,
+        known_declines,
+        record,
+        snapshot,
+    )
 
     if live:
         import logging
@@ -373,8 +383,22 @@ def compare(arch, check_logs=True, live=False, shard=None):
     claimed = outcomes["claimed"]
     one_stage, two_stage = outcomes["one_stage"], outcomes["two_stage"]
     problems = []
-    known = Counter()
+    known, intended = Counter(), Counter()
     seen = set()
+
+    def check_intended(label, path, key, differences):
+        if not differences:
+            return
+        try:
+            problem = api.problem_from_key(key.args, key.call_kwargs())
+        except Exception:  # noqa: BLE001 - key_checks.py reports these
+            problem = None
+        limit = key.call_kwargs().get("swiglu_limit")
+        entry = problem and intended_differences.find(problem, limit)
+        if entry is None:
+            problems.extend(differences)
+        else:
+            intended[entry.name] += 1
 
     def check_known(label, path, declined):
         problem, reason = declined
@@ -396,9 +420,13 @@ def compare(arch, check_logs=True, live=False, shard=None):
     with arch_sim.simulated_arch(arch) as (gfx, cu_num):
         keys = snapshot.dispatch_keys(gfx, cu_num)
         # Load legacy's tuned tables once up front so no key's logs include their load
-        # lines: one key per variant, as the swiglu_limit table loads for a limit only.
+        # lines: one key per variant, quant type and activation, as the swiglu_limit
+        # table loads for a SiLU limit of a quant type that reads it only.
         with captured_logs():
-            for key in {key.variant: key for key in reversed(keys)}.values():
+            firsts = {
+                (key.variant, key.args[8], key.args[10]): key for key in reversed(keys)
+            }
+            for key in firsts.values():
                 _legacy_logs(key)
         for key in keys:
             label = key.label()
@@ -432,28 +460,31 @@ def compare(arch, check_logs=True, live=False, shard=None):
                     if stage1 is None:
                         one_stage[label] = path.name
                         if not expected.get("run_1stage"):
-                            problems.append(
+                            difference = (
                                 f"{label} [{path.name}] declined ({reason}) but legacy "
                                 f"runs it 2-stage: {json.dumps(expected, sort_keys=True)}"
                             )
+                            check_intended(label, path, key, [difference])
                             continue
                     else:
                         two_stage[label] = path.name
                         got = expected.get("stage1")
                         got = got.get("fn") if isinstance(got, dict) else got
                         if expected.get("run_1stage") or got not in stage1:
-                            problems.append(
+                            difference = (
                                 f"{label} [{path.name}] declined ({reason}) but legacy "
                                 f"does not run {stage1}: "
                                 f"{json.dumps(expected, sort_keys=True)}"
                             )
+                            check_intended(label, path, key, [difference])
                             continue
                     check_known(label, path, declined)
                     continue
+                differences = []
                 if check_logs:
                     legacy_logs = _legacy_logs(key)
                     if v2_logs != legacy_logs:
-                        problems.append(
+                        differences.append(
                             f"{label} [{path.name}] log lines differ\n"
                             f"    legacy: {legacy_logs}\n"
                             f"    v2:     {v2_logs}"
@@ -462,16 +493,18 @@ def compare(arch, check_logs=True, live=False, shard=None):
                     problems.append(
                         f"{label}: claimed by {claimed[label]} and {path.name}"
                     )
+                    problems.extend(differences)
                     continue
                 claimed[label] = path.name
                 got = plan if isinstance(plan, dict) else record.normalize(plan)
                 expected = as_v2_record(snapshot.resolve_same_as_base(golden, label))
                 if got != expected:
-                    problems.append(
+                    differences.append(
                         f"{label} [{path.name}]\n"
                         f"    legacy: {json.dumps(expected, sort_keys=True)}\n"
                         f"    v2:     {json.dumps(got, sort_keys=True)}"
                     )
+                check_intended(label, path, key, differences)
             fhmoe_label = f"{label}|fhmoe"
             for path in fhmoe_paths:
                 if any(fhmoe_label in by_label for by_label in outcomes.values()):
@@ -485,7 +518,7 @@ def compare(arch, check_logs=True, live=False, shard=None):
                     with captured_logs():
                         declined = v2_decline(path, key, fhmoe=True)
                     check_known(fhmoe_label, path, declined)
-    return outcomes, problems, known
+    return outcomes, problems, known, intended
 
 
 def main(argv=None):
@@ -542,11 +575,11 @@ def main(argv=None):
     unmatched = {entry.name for entry in known_declines.KNOWN}
     for arch in archs:
         if results is None:
-            outcomes, problems, known = compare(
+            outcomes, problems, known, intended = compare(
                 arch, check_logs=not args.no_logs, live=bool(args.env)
             )
         else:
-            outcomes, problems, known = results[arch]
+            outcomes, problems, known, intended = results[arch]
         unmatched -= set(known)
 
         def summary(by_label):
@@ -563,6 +596,9 @@ def main(argv=None):
             f"  {runs} declined where legacy runs, {sum(known.values())} of them known:"
         )
         for name, n in sorted(known.items()):
+            print(f"    {n:6d} {name}")
+        print(f"  {sum(intended.values())} claimed differing from legacy by design:")
+        for name, n in sorted(intended.items()):
             print(f"    {n:6d} {name}")
         for line in problems[:40]:
             print("  " + line)
@@ -613,18 +649,20 @@ def _in_workers(args, environ):
 
 
 def _merge(parts):
-    """`{arch: (outcomes, problems, known)}` of all shards from `parts`, the
-    `{arch: [outcomes, problems, known]}` of each shard as its worker writes it."""
+    """`{arch: (outcomes, problems, known, intended)}` of all shards from `parts`, the
+    `{arch: [outcomes, problems, known, intended]}` of each shard as its worker writes
+    it."""
     results = {}
     for part in parts:
-        for arch, (outcomes, problems, known) in part.items():
+        for arch, (outcomes, problems, known, intended) in part.items():
             merged = results.setdefault(
-                arch, ({name: {} for name in OUTCOMES}, [], Counter())
+                arch, ({name: {} for name in OUTCOMES}, [], Counter(), Counter())
             )
             for name in OUTCOMES:
                 merged[0][name].update(outcomes[name])
             merged[1].extend(problems)
             merged[2].update(known)
+            merged[3].update(intended)
     return results
 
 
@@ -824,6 +862,41 @@ def _unrepeatable_stage1(launch):
     return None
 
 
+def _same_flydsl_limit(launch, where, x, y, call):
+    """Whether `x` and `y`, the `swiglu_limit` of FlyDSL or MXMOE stage-1 `launch`, are
+    one bound to its kernels (`runtime_swiglu_limit`: Swiglu's None is 7.0; None, 0 and
+    inf are no SiLU clamp)."""
+    from aiter import ActivationType
+    from aiter.moev2.segments.flydsl import _flydsl_stage1_wrapper
+    from aiter.moev2.segments.mxmoe import _mxfp4_a4w4_stage1_fw
+    from aiter.ops.flydsl.moe_kernels import runtime_swiglu_limit
+
+    if where != "swiglu_limit" or launch.func not in (
+        _flydsl_stage1_wrapper,
+        _mxfp4_a4w4_stage1_fw,
+    ):
+        return False
+    swiglu = call.get("activation") == ActivationType.Swiglu
+    act = "swiglu" if swiglu else "silu"
+    return runtime_swiglu_limit(x, act) == runtime_swiglu_limit(y, act)
+
+
+def grouped_entry_kwargs(kwargs):
+    """`kwargs` of a `grouped_moe_gfx1250._grouped_a8w4_tdm_moe` call with its
+    `swiglu_limit` as the bound it clamps at (None and 0: Swiglu's 7.0, else none)."""
+    import math
+
+    from aiter import ActivationType
+
+    if "swiglu_limit" not in kwargs:
+        return kwargs
+    limit = kwargs["swiglu_limit"]
+    if not limit:
+        swiglu = kwargs.get("activation") == ActivationType.Swiglu
+        limit = 7.0 if swiglu else math.inf
+    return {**kwargs, "swiglu_limit": float(limit)}
+
+
 def _int_gap(x, y, noise):
     """Why integer `x` (legacy) and `y` (v2) are not close, or None: within twice
     `noise` (how far legacy's two runs differ on the same argument), at least 1."""
@@ -858,8 +931,9 @@ def _without_v2_marker(launches):
 def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     """`{(stage, argument): problem}` between two `kernel_bench_callable` recordings.
 
-    Same stages, same functions, the same keywords in the same order, equal non-tensor
-    arguments, and tensors over what the kernels define. Sorted order is compared independently of the order of the rows
+    Same stages, same functions, the same keywords (in any order), equal non-tensor
+    arguments (a FlyDSL or MXMOE stage 1's `swiglu_limit` as the bound it reads,
+    `_same_flydsl_limit`), and tensors over what the kernels define. Sorted order is compared independently of the order of the rows
     inside an expert (`_sort_view`): the sort layout exactly (`sorted_expert_ids`,
     `num_valid_ids`, the padding positions, the expert of each row), and every buffer in
     sorted order row by row, each run's rows taken in (token, slot) order: the sort
@@ -1062,7 +1136,7 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
         if a.func != b.func:
             problems[name, ""] = f"{name}: {a.func} vs {b.func}"
             continue
-        if len(a.args) != len(b.args) or list(a.keywords) != list(b.keywords):
+        if len(a.args) != len(b.args) or set(a.keywords) != set(b.keywords):
             problems[name, ""] = f"{name}: arguments differ: {a} vs {b}"
             continue
         pairs = [(i, x, y) for i, (x, y) in enumerate(zip(a.args, b.args))]
@@ -1111,7 +1185,7 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
         pairs = expanded
         for where, x, y in pairs:
             if not isinstance(x, torch.Tensor) or not isinstance(y, torch.Tensor):
-                if x != y:
+                if x != y and not _same_flydsl_limit(a, where, x, y, call):
                     problems[name, where] = f"{name}[{where}]: {x!r} vs {y!r}"
                 continue
             if x.data_ptr() in skip:
