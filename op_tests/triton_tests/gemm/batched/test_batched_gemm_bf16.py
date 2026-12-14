@@ -183,6 +183,21 @@ def skip_unless_compute_bound(b, m, n, k):
         pytest.skip(
             "the configs of this device do not route the shape to compute_bound"
         )
+    return config
+
+
+def test_batched_gemm_bf16_compute_bound_explicit_config():
+    b, m, n, k = 128, 512, 128, 512
+    config = skip_unless_compute_bound(b, m, n, k)
+    original = config.copy()
+    x, weight, _, _ = generate_batched_gemm_a16w16_inputs(
+        b, m, n, k, torch.bfloat16, output=False, add_bias=False
+    )
+    expected = run_torch(x, weight)
+    for _ in range(2):
+        result = batched_gemm_bf16(x, weight, config=config, backend="gluon")
+        assert config == original
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("b, m, n, k", COMPUTE_BOUND_SHAPES)
@@ -216,15 +231,12 @@ def test_batched_gemm_bf16_compute_bound(b, m, n, k, token_major, output):
 def test_batched_gemm_bf16_compute_bound_fallback(case, monkeypatch):
     """On a compute_bound route, calls that use bandwidth_bound or direct stores are correct."""
     b, m, n, k = 16, 512, 1024, 4096
-    skip_unless_compute_bound(b, m, n, k)
+    config = skip_unless_compute_bound(b, m, n, k)
     if case == "partial_m":
         b, m = 128, 2048 - 64
         n, k = 512, 128
         skip_unless_compute_bound(b, m, n, k)
     if case == "small_m":
-        config, _ = get_gemm_config(
-            "BATCHED_GEMM-A16W16", m, n, k, B=b, backend="gluon"
-        )
         m = config["CTAS_M"] * config["BLOCK_SIZE_M"] - 64
         skip_unless_compute_bound(b, m, n, k)
     if case == "no_tdm_store":

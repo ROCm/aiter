@@ -40,18 +40,14 @@ def _tdm_aligned(t, dims):
 
 
 def _check_compute_bound_config(config):
-    if (
-        config["BLOCK_SIZE_M"] not in (128, 256)
-        or config["BLOCK_SIZE_N"] not in (64, 128, 256)
-        or config["BLOCK_SIZE_K"] != 128
-        or config["num_warps"] != 4
-    ):
-        raise ValueError(
-            "compute_bound needs a BLOCK_SIZE_M of 128 or 256, a BLOCK_SIZE_N of "
-            "64, 128 or 256, a BLOCK_SIZE_K of 128 and 4 warps"
-        )
-    if config["CTAS_M"] not in (1, 2, 4) or config["CTAS_N"] not in (1, 2, 4):
-        raise ValueError("compute_bound needs CTAS_M and CTAS_N of 1, 2 or 4")
+    """Check layout and pipeline requirements for explicit configs."""
+    for key in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "CTAS_M", "CTAS_N"):
+        size = config[key]
+        if size <= 0 or size & (size - 1):
+            raise ValueError(f"compute_bound needs {key} to be a positive power of two")
+    # Each half of the K tile must hold a 16x16x32 WMMA instruction.
+    if config["BLOCK_SIZE_K"] < 64:
+        raise ValueError("compute_bound needs BLOCK_SIZE_K >= 64")
     if config["NUM_BUFFERS"] not in (1, 2) or config["NUM_KSPLIT"] != 1:
         raise ValueError("compute_bound needs NUM_BUFFERS of 1 or 2 and no split-K")
 
@@ -88,6 +84,8 @@ def _batched_gemm_bf16_compute_bound(XQ, WQ, YQ, config, tdm_store):
     block_k = config["BLOCK_SIZE_K"]
     ctas_m, ctas_n = config["CTAS_M"], config["CTAS_N"]
     num_warps = config["num_warps"]
+    if num_warps != 4:
+        raise ValueError("compute_bound requires num_warps=4")
     num_k_tiles = K // block_k
     num_buffers = min(config["NUM_BUFFERS"], num_k_tiles)
     if num_buffers == 1 and num_k_tiles > 1:
@@ -173,6 +171,7 @@ def batched_gemm_bf16(
         config (Optional[dict]): Kernel tuning parameters. [gluon only] For
             compute_bound, BLOCK_SIZE_M and BLOCK_SIZE_N are the tile of one CTA,
             and CTAS_M x CTAS_N CTAs make one cluster that multicasts operands.
+            The compute_bound pipeline requires four warps per CTA.
         kernel_type (str): [gluon only] Kernel variant ("bandwidth_bound",
             "compute_bound"). The "kernel_type" of the config has priority.
             compute_bound runs BF16 without bias, with K-contiguous inputs, an
@@ -229,6 +228,13 @@ def batched_gemm_bf16(
             _KERNEL_MAP,
         )
 
+        explicit_config = config is not None
+        if config is None:
+            config, _ = get_gemm_config(
+                "BATCHED_GEMM-A16W16", M, N, K, B=B, backend="gluon"
+            )
+        if config.get("kernel_type") is not None:
+            kernel_type = config["kernel_type"]
         assert (
             kernel_type in _KERNEL_MAP
         ), f"Unknown kernel_type '{kernel_type}', must be one of {list(_KERNEL_MAP.keys())}"
@@ -238,15 +244,6 @@ def batched_gemm_bf16(
             tuple(WQ.shape),
             kernel_type,
         )
-
-        if config is None:
-            config, _ = get_gemm_config(
-                "BATCHED_GEMM-A16W16", M, N, K, B=B, backend="gluon"
-            )
-
-        kernel_type_from_config = config.pop("kernel_type", None)
-        if kernel_type_from_config is not None:
-            kernel_type = kernel_type_from_config
 
         fp8_yq = YQ is not None and YQ.element_size() == 1
         if YQ is None:
@@ -262,7 +259,8 @@ def batched_gemm_bf16(
         )
 
         if kernel_type == "compute_bound":
-            _check_compute_bound_config(config)
+            if explicit_config:
+                _check_compute_bound_config(config)
             unsupported = _compute_bound_unsupported(XQ, WQ, YQ, bias, config)
             if unsupported is None:
                 m_main = M - M % (config["CTAS_M"] * config["BLOCK_SIZE_M"])
