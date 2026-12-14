@@ -8,6 +8,11 @@ import torch
 from torch import Tensor
 
 from .dispatch import _opus_dispatch
+from .gemm_op_a8w4_nt import (
+    fp8_fp4_gemm_nn,
+    fp8_fp4_gemm_nt,
+    pack_fp8_fp4_gemm_nt_scales,
+)
 
 
 def opus_gemm(
@@ -103,7 +108,10 @@ def gemm_a16w16_opus(
 
 
 __all__ = [
+    "fp8_fp4_gemm_nn",
+    "fp8_fp4_gemm_nt",
     "gemm_a16w16_opus",
     "opus_bmm",
     "opus_gemm",
+    "pack_fp8_fp4_gemm_nt_scales",
 ]
