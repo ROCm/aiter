@@ -215,9 +215,115 @@ def case_cco_sdma(rank: int, world: int) -> None:
     comm.destroy()
 
 
+def _diff_stats(got: torch.Tensor, want: int) -> dict:
+    """Where and how an int32 view differs from `want`: counts per 256 B / 4 KB / 2 MB."""
+    bad = got != want
+    n = int(bad.sum())
+    if n == 0:
+        return {"bad": 0}
+    idx = bad.nonzero().flatten()
+    out = {"bad": n, "of": got.numel(), "first_B": hex(int(idx[0]) * 4)}
+    out["last_B"] = hex(int(idx[-1]) * 4)
+    for name, ints in (("256B", 64), ("4KB", 1024), ("2MB", 1 << 19)):
+        per = bad[: got.numel() // ints * ints].view(-1, ints).sum(1)
+        out[name] = (
+            f"{int((per == ints).sum())} full/{int(((per > 0) & (per < ints)).sum())} part/{per.numel()}"
+        )
+    vals, cnts = torch.unique(got[bad], return_counts=True)
+    top = sorted(zip(cnts.tolist(), vals.tolist()), reverse=True)[:5]
+    out["top"] = [(hex(v & 0xFFFFFFFF), c) for c, v in top]
+    i0 = int(idx[0])
+    out["head"] = [hex(v & 0xFFFFFFFF) for v in got[i0 : i0 + 4].tolist()]
+    return out
+
+
+def _hip_ptr_info(ptr: int) -> dict:
+    """hipMemGetAddressRange and the VMM allocation behind `ptr` (diagnostics only)."""
+    import ctypes
+
+    hip = ctypes.CDLL("libamdhip64.so")
+    base, size = ctypes.c_void_p(), ctypes.c_size_t()
+    rc = hip.hipMemGetAddressRange(
+        ctypes.byref(base), ctypes.byref(size), ctypes.c_void_p(ptr)
+    )
+    info = {"rc": rc, "range": hex(base.value or 0), "size": hex(size.value)}
+    info["data_off"] = hex(ptr - (base.value or 0))
+
+    # hipMemAllocationProp: type, handle type, location {type, id}, win32 ptr, flags
+    class Prop(ctypes.Structure):
+        _fields_ = [
+            ("type", ctypes.c_int),
+            ("htype", ctypes.c_int),
+            ("ltype", ctypes.c_int),
+            ("lid", ctypes.c_int),
+            ("win32", ctypes.c_void_p),
+            ("flags", ctypes.c_uint32),
+        ]
+
+    h = ctypes.c_void_p()
+    if hip.hipMemRetainAllocationHandle(ctypes.byref(h), ctypes.c_void_p(ptr)) == 0:
+        p = Prop()
+        if hip.hipMemGetAllocationPropertiesFromHandle(ctypes.byref(p), h) == 0:
+            info["alloc"] = f"type {p.type:#x} htype {p.htype} dev {p.lid}"
+        hip.hipMemRelease(h)
+    return info
+
+
+def _cco_window_diag(rank, world, buf, own, window, peers, symm_mem) -> None:
+    """MORI_SMOKE_DIAG=1: gather the views of every buffer on every rank, print on rank 0."""
+    d = {"rank": rank, "dev": torch.cuda.current_device()}
+    d["buf"] = hex(buf.data_ptr())
+    d["win_local"] = hex(window.local_ptr)
+    d["buf_info"] = _hip_ptr_info(buf.data_ptr())
+    d["win_info"] = _hip_ptr_info(window.local_ptr)
+    d["mori"] = {p: _diff_stats(v, p) for p, v in enumerate(peers)}
+    d["own_dev"] = _diff_stats(own, rank)
+    d["own_host"] = _diff_stats(own.cpu(), rank)
+    time.sleep(1.0)
+    torch.cuda.synchronize()
+    d["mori_1s"] = {p: _diff_stats(v, p) for p, v in enumerate(peers)}
+    try:
+        if hasattr(symm_mem, "enable_symm_mem_for_group"):
+            symm_mem.enable_symm_mem_for_group(dist.group.WORLD.group_name)
+        hdl = symm_mem.rendezvous(buf, dist.group.WORLD)
+        tv = {p: hdl.get_buffer(p, (own.numel(),), torch.int32) for p in range(world)}
+        d["torch"] = {p: _diff_stats(v, p) for p, v in tv.items()}
+        torch.cuda.synchronize()
+        d["mori_after_torch"] = {p: _diff_stats(v, p) for p, v in enumerate(peers)}
+    except Exception as e:  # noqa: BLE001 (diagnostics only)
+        d["torch"] = f"rendezvous failed: {e!r}"
+    allinfo = [None] * world
+    dist.all_gather_object(allinfo, d)
+    if rank == 0:
+        for r in allinfo:
+            print(
+                f"[diag r{r['rank']}] dev {r['dev']} buf {r['buf']} win {r['win_local']}"
+            )
+            print(f"[diag r{r['rank']}]   buf_info {r['buf_info']}")
+            print(f"[diag r{r['rank']}]   win_info {r['win_info']}")
+            print(
+                f"[diag r{r['rank']}]   own_dev {r['own_dev']} own_host {r['own_host']}"
+            )
+            for key in ("mori", "mori_1s", "torch", "mori_after_torch"):
+                v = r.get(key)
+                if isinstance(v, dict):
+                    bad = {p: s for p, s in v.items() if s["bad"]}
+                    print(
+                        f"[diag r{r['rank']}]   {key}: "
+                        + (str(bad) if bad else "all ok")
+                    )
+                elif v is not None:
+                    print(f"[diag r{r['rank']}]   {key}: {v}")
+        sys.stdout.flush()
+    dist.barrier()
+
+
 def case_cco_window(rank: int, world: int) -> None:
     import torch.distributed._symmetric_memory as symm_mem
 
+    diag = os.environ.get("MORI_SMOKE_DIAG") == "1"
+    if diag:  # ccoMemImport dataOffset and ccoWindowRegister slotOffset
+        os.environ.setdefault("MORI_SHMEM_LOG_LEVEL", "trace")
     # as comm_fused_moe_host: allocate, then create the communicator, then register
     nbytes = 6 << 20
     buf = symm_mem.empty((nbytes,), dtype=torch.uint8, device="cuda")
@@ -234,9 +340,16 @@ def case_cco_window(rank: int, world: int) -> None:
     ]
     torch.cuda.synchronize()
     comm.barrier()
+    if diag:
+        _cco_window_diag(rank, world, buf, own, window, peers, symm_mem)
     # load: every peer's buffer
     for peer, got in enumerate(peers):
-        assert torch.all(got == peer), f"load from rank {peer} differs"
+        if not torch.all(got == peer):
+            print(
+                f"[rank {rank}] load from rank {peer}: {_diff_stats(got, peer)}",
+                flush=True,
+            )
+            raise AssertionError(f"load from rank {peer} differs")
     torch.cuda.synchronize()
     comm.barrier()
     # store: slot `rank` of every peer's buffer
