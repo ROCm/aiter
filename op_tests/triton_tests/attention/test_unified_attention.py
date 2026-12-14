@@ -966,16 +966,23 @@ def test_triton_unified_attn(
 
 
 @pytest.mark.parametrize("num_segments", [None, 4])
-@torch.inference_mode()
 def test_triton_unified_attn_window_masked_row(num_segments, monkeypatch):
-    """With a window, later rows of a query block see no key in its first tiles.
-    That must not set their row max: every logit is -128, so the output is all 1.
-    None: the 2D kernel (a window always routes there); else a forced KV split."""
+    _check_masked_initial_tiles(num_segments, monkeypatch, use_qq_bias=False)
+
+
+@pytest.mark.parametrize("num_segments", [None, 4])
+def test_triton_unified_attn_global_qq_bias_masked_row(num_segments, monkeypatch):
+    _check_masked_initial_tiles(num_segments, monkeypatch, use_qq_bias=True)
+
+
+@torch.inference_mode()
+def _check_masked_initial_tiles(num_segments, monkeypatch, use_qq_bias):
+    """Fully masked initial tiles must not set the max for later logits of -128."""
+    module = sys.modules[unified_attention.__module__]
+    monkeypatch.setattr(
+        module, "use_2d_kernel", lambda params, backend="triton": num_segments is None
+    )
     if num_segments is not None:
-        module = sys.modules[unified_attention.__module__]
-        monkeypatch.setattr(
-            module, "use_2d_kernel", lambda params, backend="triton": False
-        )
         monkeypatch.setattr(
             module, "_split_launch_config", lambda config: (num_segments, 16)
         )
@@ -988,6 +995,12 @@ def test_triton_unified_attn_window_masked_row(num_segments, monkeypatch):
     )
     value_cache = torch.ones_like(key_cache)
     output = torch.empty_like(query)
+    qq_bias = None
+    if use_qq_bias:
+        qq_bias = torch.zeros((seq_len, seq_len), dtype=torch.float32, device="cuda")
+        # These rows see only keys 64..119, all in the first of four segments.
+        qq_bias[192:256, :64] = float("-inf")
+        qq_bias[192:256, 120:] = float("-inf")
     unified_attention(
         q=query,
         k=key_cache,
@@ -999,7 +1012,8 @@ def test_triton_unified_attn_window_masked_row(num_segments, monkeypatch):
         max_seqlen_k=seq_len,
         softmax_scale=head_size**-0.5,
         causal=True,
-        window_size=(window - 1, 0),
+        window_size=(-1, -1) if use_qq_bias else (window - 1, 0),
+        qq_bias=qq_bias,
         block_table=torch.arange(num_blocks, dtype=torch.int32, device="cuda")[None],
         softcap=0,
         q_descale=None,
