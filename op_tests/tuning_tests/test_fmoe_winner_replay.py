@@ -727,6 +727,200 @@ class TestFmoeWinnerReplay(unittest.TestCase):
         self.assertRow(out.iloc[1], two_stage(3.0, 3.0, "b_s1", "b_s2"))
         self.assertTimed([])
 
+    def second_pass(self, results, later):
+        """``results`` after FmoeTuner's second pass on routings 1 and 2.
+
+        later(kernel, routing) is the time of a retimed kernel on that routing.
+        """
+        from aiter.utility.tune_result import TuneResult
+
+        tasks = [(r[0], lambda **kwargs: None, ()) for r in results]
+
+        def fake_mp(sent, *args, **kwargs):
+            return [
+                TuneResult(t[0], later(t[0][2], t[1].keywords["routing_seed"]), 0.0)
+                for t in sent
+            ]
+
+        env = {k: v for k, v in os.environ.items() if k != "TUNE_MOE_ROUTING_SEED"}
+        self.tuner._outside_retime = frozenset()
+        self.tuner._nt1_first_pass = frozenset()
+        with (
+            mock.patch.object(self.fused_moe, "mp_tuner", fake_mp),
+            mock.patch.dict(os.environ, env, clear=True),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            return self.tuner._retime_on_routings(
+                tasks, [TuneResult(*r) for r in results], self.args, 3
+            )
+
+    def close_and_far_configs(self):
+        # bm32 and bm64 are close (100 and 101 us); bm128 is 9% behind.
+        return [
+            self.cand("stage1", "a", 50.0),
+            self.cand("stage2", "b", 50.0),
+            self.cand("stage1", "a64", 50.5, bm=64),
+            self.cand("stage2", "b64", 50.5, bm=64),
+            self.cand("stage1", "c", 54.5, bm=128),
+            self.cand("stage2", "d", 54.5, bm=128),
+        ]
+
+    def test_a_config_outside_the_second_pass_cannot_win(self):
+        # Routings 1 and 2 are 15% slower for every kernel, so the mean of
+        # bm32 is 110 us; bm128 keeps its routing-0 109 us and must not win.
+        results = self.close_and_far_configs()
+        first = {r[0][2]: r[1] for r in results}
+        merged = self.second_pass(results, lambda name, _: first[name] * 1.15)
+        self.assertWinner(merged, two_stage(55.0, 55.0, kernel1="a", kernel2="b"))
+
+    def test_the_second_pass_keeps_the_nt1_pair_of_a_non_ck_kernel(self):
+        # The second pass drops both CK stage1 kernels (15 us, past 8% of
+        # asm_a) and the nt=0 CK stage2; asm_a still pairs with the nt=1 one.
+        results = [
+            self.cand("stage1", "asm_a", 10.0),
+            self.cand("stage1", "asm_b", 10.3),
+            self.cand("stage1", CK1 + "_a", 15.0),
+            self.cand("stage1", CK1 + "_a", 15.0, nt=1),
+            self.cand("stage2", CK2 + "_a", 15.0),
+            self.cand("stage2", CK2 + "_b", 9.0, nt=1),
+        ]
+        first = {r[0][2]: r[1] for r in results}
+        merged = self.second_pass(results, lambda name, _: first[name])
+        self.assertWinner(
+            merged, two_stage(10.0, 9.0, kernel1="asm_a", kernel2=CK2 + "_b", nt=1)
+        )
+
+    def test_a_failed_nt1_retime_does_not_remove_a_valid_non_ck_pair(self):
+        # The nt=1 CK kernel close to the non-CK ones is the stage's only
+        # nt=1 kernel and fails on routing 1. The pairing plan made on
+        # routing 0 (non-CK copy + the other stage's nt=1 CK, 19 us) stands;
+        # the nt=0 pair (25 us) is outside.
+        cases = {
+            "stage1": (
+                [
+                    self.cand("stage1", "asm_a", 10.0),
+                    self.cand("stage1", "asm_b", 10.3),
+                    self.cand("stage1", CK1 + "_a", 15.0),
+                    self.cand("stage1", CK1 + "_a", 10.2, nt=1),
+                    self.cand("stage2", CK2 + "_a", 15.0),
+                    self.cand("stage2", CK2 + "_b", 9.0, nt=1),
+                ],
+                CK1 + "_a",
+                two_stage(10.0, 9.0, kernel1="asm_a", kernel2=CK2 + "_b", nt=1),
+            ),
+            "stage2": (
+                [
+                    self.cand("stage1", CK1 + "_a", 15.0),
+                    self.cand("stage1", CK1 + "_b", 9.0, nt=1),
+                    self.cand("stage2", "s2_a", 10.0),
+                    self.cand("stage2", "s2_b", 10.3),
+                    self.cand("stage2", CK2 + "_a", 15.0),
+                    self.cand("stage2", CK2 + "_a", 10.2, nt=1),
+                ],
+                CK2 + "_a",
+                two_stage(9.0, 10.0, kernel1=CK1 + "_b", kernel2="s2_a", nt=1),
+            ),
+        }
+        for stage, (results, failing, expected) in cases.items():
+            with self.subTest(failing_stage=stage):
+                first = {r[0][2]: r[1] for r in results}
+                merged = self.second_pass(
+                    results,
+                    lambda name, _, f=failing, t=first: -1 if name == f else t[name],
+                )
+                self.assertIn(-1, [r[1] for r in merged])
+                self.assertWinner(merged, expected)
+
+    def test_a_copy_of_a_candidate_that_fails_later_cannot_win(self):
+        # asm_a is generated twice. The 100 us copy is retimed and fails on
+        # routing 1; the 109 us copy is outside the 8% and must stay out,
+        # though a retimed result has the same tag.
+        results = [
+            self.asm("asm_a", 100.0),
+            self.asm("asm_b", 101.0),
+            self.asm("asm_a", 109.0),
+        ]
+        merged = self.second_pass(
+            results, lambda name, _: -1 if name == "asm_a" else 116.0
+        )
+        self.assertEqual([r[1] for r in merged], [-1, 111.0, 109.0])
+        self.assertWinner(
+            merged, two_stage(111.0, 0, kernel1="asm_b", kernel2=None, run_1stage=1)
+        )
+
+    def test_the_second_pass_keeps_each_block_m_that_pays_a_block_m_cost(self):
+        # The bm64 kernel is twice as fast as the bm32 one (0.5 against 1),
+        # but the step post_process adds costs 7 at bm64 and 2 at bm32, so
+        # bm32 wins. The second pass must not drop bm32 on kernel times.
+        # s1_bm64_b is close to s1_bm64, so there is a second pass.
+        from aiter.fused_moe import moe_sorting
+        from aiter.ops.quant import (
+            fused_dynamic_mxfp4_quant_moe_sort,
+            fused_dynamic_mxfp8_quant_moe_sort,
+        )
+
+        cost = {32: 2.0, 64: 7.0}
+        per_1x32 = self.QuantType.per_1x32
+        fp4, fp8 = self.dtypes.fp4x2, self.dtypes.fp8
+
+        def pairs(shape):
+            return [
+                self.cand("stage1", "s1_bm32", 1.0, shape=shape),
+                self.cand("stage1", "s1_bm64", 0.5, bm=64, shape=shape),
+                self.cand("stage1", "s1_bm64_b", 0.52, bm=64, shape=shape),
+                self.cand("stage2", "s2_bm32", 1.0, shape=shape),
+                self.cand("stage2", "s2_bm64", 1.0, bm=64, shape=shape),
+            ]
+
+        def replay(results, expected, timed, block_m):
+            first = {r[0][2]: r[1] for r in results}
+            merged = self.second_pass(results, lambda name, _: first[name])
+            self.assertWinner(
+                merged,
+                expected,
+                timed=[timed] * 2,
+                timed_us=lambda func, args, kwargs: cost[block_m(args, kwargs)],
+            )
+
+        with self.subTest("moe_sorting, with a FLAT candidate"):
+            no_sort = self.AsmMoeMode.NO_SORT.value
+            results = [
+                self.asm("asm_sorted_bm32", 1.0),
+                self.asm("asm_sorted_bm64", 0.5, bm=64),
+                self.asm("asm_flat", 4.0, flat=no_sort),
+            ]
+            expected = two_stage(
+                3.0, 0, kernel1="asm_sorted_bm32", kernel2=None, run_1stage=1
+            )
+            replay(results, expected, moe_sorting, lambda args, _: args[5])
+        pair = two_stage(3.0, 1.0, kernel1="s1_bm32", kernel2="s2_bm32")
+        with self.subTest("a4w4 quant + sort"):
+            shape = self.make_shape(32, fp4, fp4, per_1x32)
+            replay(
+                pairs(shape),
+                pair,
+                fused_dynamic_mxfp4_quant_moe_sort,
+                lambda _, kwargs: kwargs["block_size"],
+            )
+        with (
+            self.subTest("gfx942 a8w4 x quant"),
+            mock.patch.object(self.fused_moe, "_is_a8w4_g942", return_value=True),
+            mock.patch("aiter.fused_moe.moe_sorting", return_value=(None,) * 5),
+        ):
+            shape = self.make_shape(32, fp8, fp4, per_1x32)
+            replay(
+                pairs(shape),
+                pair,
+                fused_dynamic_mxfp8_quant_moe_sort,
+                lambda _, kwargs: kwargs["block_size"],
+            )
+
+    def test_close_configs_failing_on_another_routing_leave_no_winner(self):
+        merged = self.second_pass(self.close_and_far_configs(), lambda *_: -1)
+        out = self.replay(merged)
+        self.assertEqual(len(out), 0)
+        self.assertEqual(len(self.tuner.failed), 1)
+
     def test_h_no_valid_candidate_records_a_failure(self):
         results = [
             self.cand("stage1", "s1", 1.0, err=0.5),

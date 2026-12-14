@@ -112,6 +112,34 @@ class TestRoutingScore(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.score(-1)
 
+    def test_env_seed_draws_the_routing_of_the_same_number(self):
+        with mock.patch.dict(os.environ, {"TUNE_MOE_ROUTING_SEED": "10"}):
+            self.assertTrue(self.torch.equal(self.score(0), self.score(10)))
+
+    def test_distinct_routings_skip_the_one_that_repeats_routing_0(self):
+        from aiter.tuning.moe.routing import distinct_routings
+
+        cases = [
+            (None, 10, 3, (), [10, 11, 12]),
+            ("100", 10, 3, (), [10, 11, 12]),
+            ("10", 10, 3, (), [11, 12, 13]),
+            ("11", 10, 3, (), [10, 12, 13]),
+            ("1", 1, 2, (), [2, 3]),
+            (None, 10, 3, (10,), [11, 12, 13]),
+            (None, 1, 0, (), []),
+        ]
+        for env_seed, start, count, taken, expected in cases:
+            with (
+                self.subTest(env_seed=env_seed, start=start, taken=taken),
+                mock.patch.dict(os.environ, {}),
+            ):
+                os.environ.pop("TUNE_MOE_ROUTING_SEED", None)
+                if env_seed is not None:
+                    os.environ["TUNE_MOE_ROUTING_SEED"] = env_seed
+                self.assertEqual(distinct_routings(start, count, taken), expected)
+        with self.assertRaises(ValueError):
+            distinct_routings(0, 2)
+
 
 @unittest.skipUnless(
     importlib.util.find_spec("torch") is not None, "the fmoe tuner needs torch"

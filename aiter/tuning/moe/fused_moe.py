@@ -119,6 +119,13 @@ from aiter.tuning.moe.reference import (
     torch_moe_blockscale,
     torch_moe_test,
 )
+from aiter.tuning.moe.retime import (
+    RETIME_ROUTINGS,
+    merge,
+    plan,
+    with_routing,
+)
+from aiter.tuning.moe.routing import TUNE_MOE_EXPERT_BALANCE, distinct_routings
 from aiter.utility import fp4_utils
 from aiter.utility.base_tuner import TunerCommon
 from aiter.utility.mp_tuner import mp_tuner
@@ -152,7 +159,17 @@ def _candidate_dump_tag(
     )
 
 
-def _dump_prefilter_candidates(profile_df, args, stage_tag):
+def _quant_by_block_m(shape):
+    """True when post_process adds to the unfused configs of ``shape`` an
+    activation quant timed per block_m: the a4w4 quant + sort and the gfx942
+    a8w4 x quant."""
+    q_dtype_a, q_dtype_w, q_type = shape[9:12]
+    if q_type != QuantType.per_1x32 or q_dtype_w == dtypes.i4x2:
+        return False
+    return q_dtype_a == dtypes.fp4x2 or _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w)
+
+
+def _dump_prefilter_candidates(profile_df, args, stage_tag, outside_retime=None):
     root = os.environ.get("AITER_TUNE_CANDIDATE_DUMP_DIR")
     if not root:
         return
@@ -162,6 +179,10 @@ def _dump_prefilter_candidates(profile_df, args, stage_tag):
     invalid_time = out["us"].isin([float("inf"), float("-inf"), -1])
     out.loc[invalid_time, "filter_reason"] = "invalid_time"
     out.loc[(out["err"] > args.errRatio) & ~invalid_time, "filter_reason"] = "err_ratio"
+    if outside_retime is not None:
+        out.loc[outside_retime & (out["filter_reason"] == ""), "filter_reason"] = (
+            "outside_retime"
+        )
     Path(root).mkdir(parents=True, exist_ok=True)
     out.to_csv(Path(root) / f"{stage_tag}.csv", index=False)
 
@@ -355,6 +376,15 @@ class FmoeTuner(TunerCommon):
             "logits_diff of run_config) of a candidate's output against the "
             "torch reference; candidates above it are not written.",
         )
+        self.parser.add_argument(
+            "--retime-routings",
+            type=int,
+            default=None,
+            help="Random routings a close candidate is timed on: every candidate "
+            "is timed on routing 0, those within 8%% of the best again on the "
+            f"others, and the lowest mean wins (default {RETIME_ROUTINGS}; 1 times "
+            "routing 0 only). Default fmoe tuner only, not with --ep-size.",
+        )
 
     def parse_args(self) -> argparse.Namespace:
         args = super().parse_args()
@@ -394,6 +424,17 @@ class FmoeTuner(TunerCommon):
                 "--ep-size applies to the default fmoe tuner, --mxfp4-flydsl "
                 "and --e2e_tune only, not --grouped-gemm"
             )
+        args.retime_routings = getattr(args, "retime_routings", None)
+        if args.retime_routings is not None:
+            if args.retime_routings < 1:
+                self.parser.error("--retime-routings must be >= 1")
+            if args.retime_routings > 1 and (
+                args.ep_size or args.grouped_gemm or args.mxfp4_flydsl or args.e2e_tune
+            ):
+                self.parser.error(
+                    "--retime-routings applies to the default fmoe tuner only, not "
+                    "--ep-size / --grouped-gemm / --mxfp4-flydsl / --e2e_tune"
+                )
         if getattr(args, "fast_scan", False) and not self.SUPPORTS_FAST_SCAN:
             self.parser.error("--fast-scan requires --mxfp4-flydsl")
         if not hasattr(args, "fast_scan"):
@@ -974,6 +1015,8 @@ class FmoeTuner(TunerCommon):
         args,
     ):
         self._require_supported_fast_scan(args)
+        self._outside_retime = frozenset()
+        self._nt1_first_pass = frozenset()
         mp_num = args.mp
         blockMs = [16, 32, 64, 128]
         keys = self.keys
@@ -1164,8 +1207,8 @@ class FmoeTuner(TunerCommon):
         rets = []
         if len(all_tasks) > 0:
             ### shape_grouped should be False as multiple stages.
-            # fast_mode here means "return every candidate"; it is the only
-            # timing pass, so it picks the winner.
+            # fast_mode here means "return every candidate"; these times, with
+            # the close candidates' retimes on more routings, pick the winner.
             rets = mp_tuner(
                 all_tasks,
                 in_data,
@@ -1197,12 +1240,84 @@ class FmoeTuner(TunerCommon):
                     print(f"  task {i}: {stage} {kname} blockM={blockM} -> {reason}")
             else:
                 print(f"\n[tune] all {len(rets)} tasks completed successfully")
+            routings = self._retime_routings(args)
+            if routings > 1:
+                rets = self._retime_on_routings(all_tasks, rets, args, routings)
 
         if not rets:
             print("no shape to tune or no solution found")
             return []
         else:
             return rets
+
+    def _retime_routings(self, args):
+        """Routings the close candidates are timed on (1: routing 0 only)."""
+        routings = getattr(args, "retime_routings", None)
+        routings = RETIME_ROUTINGS if routings is None else routings
+        if routings == 1:
+            return 1
+        if args.ep_size:
+            reason = "--ep-size tunes on its --ep-seed routing"
+        elif TUNE_MOE_EXPERT_BALANCE:
+            reason = "TUNE_MOE_EXPERT_BALANCE routes every routing the same way"
+        elif self.policy_for(args).measures_power:
+            reason = "the power policy samples watts on routing 0 only"
+        else:
+            return routings
+        print(f"[tune] timing routing 0 only: {reason}")
+        return 1
+
+    def _retime_on_routings(self, tasks, rets, args, routings):
+        """``rets`` with the close candidates' times averaged over ``routings``.
+
+        Sets ``_outside_retime``: the positions in the returned list that
+        post_process must not pick, as their time is from routing 0 only. A
+        candidate generated twice has the same tag at two positions, only one
+        of them retimed. Sets ``_nt1_first_pass``: the (shape key, stage) with
+        a valid nt=1 candidate on routing 0, which plan paired the other
+        kernels with even if that candidate fails on a later routing.
+        """
+        picked, outside = plan(rets, args.errRatio, quant_by_block_m=_quant_by_block_m)
+        if not picked:
+            return rets
+        self._outside_retime = frozenset(outside)
+        self._nt1_first_pass = frozenset(
+            (tuple(info[0]), info[1])
+            for info, us, err in rets
+            if len(info) > 6
+            and int(info[6]) == 1
+            and us not in (float("inf"), float("-inf"), -1)
+            and err <= args.errRatio
+        )
+        seeds = distinct_routings(1, routings - 1)
+        extra = [with_routing(tasks[i], seed) for seed in seeds for i in picked]
+        print(
+            f"\n[tune] timing {len(picked)} of {len(rets)} candidates on "
+            f"{len(seeds)} more routings ({', '.join(map(str, seeds))}); "
+            f"{len(outside)} outside the close configs cannot win"
+        )
+        extra_rets = mp_tuner(
+            extra,
+            [(len(extra), ())],
+            args.mp,
+            True,
+            False,
+            timeout=args.timeout,
+            verbose=args.verbose,
+            policy=self.policy_for(args),
+            final_timing=True,
+            default_device="cuda",
+        )
+        merged = merge(rets, picked, extra_rets)
+        for i in picked:
+            tag, us, err = merged[i]
+            if us == float("inf") or us == -1 or err > args.errRatio:
+                _, stage, kname, blockM, *_extra = tag
+                print(
+                    f"  task {i}: {stage} {kname} blockM={blockM} fails on another "
+                    f"routing (us={us}, err={err})"
+                )
+        return merged
 
     def result_to_csv(self, results, file, concat=False):
         old_tunedf = self.get_tuned_gemm_list(file)
@@ -1282,11 +1397,12 @@ class FmoeTuner(TunerCommon):
             )
 
     @staticmethod
-    def _pair_nt_agnostic(profileDF, kernel_col):
+    def _pair_nt_agnostic(profileDF, kernel_col, swept):
         # Only the CK 2-stage instances read the hint; the rest are measured
         # once, so give them a copy on the nt=1 side of the merge. With the
-        # sweep off there is no such side and the copy would survive as a tie.
-        if not (profileDF["nt"] == 1).any():
+        # sweep off (``swept`` False) there is no such side and the copy would
+        # survive as a tie.
+        if not swept:
             return profileDF
         agnostic = profileDF[
             ~profileDF[kernel_col].astype(str).str.startswith("moe_ck2stages")
@@ -1309,9 +1425,11 @@ class FmoeTuner(TunerCommon):
                 args.profile_file = ranked_file
                 print(f"power ranking will be written to {args.profile_file}")
 
+        outside_retime = getattr(self, "_outside_retime", frozenset())
+        nt1_first_pass = getattr(self, "_nt1_first_pass", frozenset())
         ##group results by info[0](key)
         grouped_rets = defaultdict(list)
-        for el in results:
+        for pos, el in enumerate(results):
             info, us, max_err_ratio = el
             grouped_rets[tuple(info[0])].append(
                 (
@@ -1320,6 +1438,7 @@ class FmoeTuner(TunerCommon):
                     max_err_ratio,
                     getattr(el, "watts", float("nan")),
                     getattr(el, "power_sample", ""),
+                    pos in outside_retime,
                 )
             )
         grouped_results = grouped_rets.items()
@@ -1344,7 +1463,9 @@ class FmoeTuner(TunerCommon):
             import re
 
             profileDF = []
-            for tail, us, err, watts, power_sample in rets:
+            outside_rows = []
+            for tail, us, err, watts, power_sample, outside in rets:
+                outside_rows.append(outside)
                 stage = tail[0]
                 kernelName = tail[1]
                 block_m = tail[2]
@@ -1431,25 +1552,40 @@ class FmoeTuner(TunerCommon):
                 use_g1u1,
                 doweight_stage1,
             )
-            _dump_prefilter_candidates(profileDF, args, dump_tag)
+            outside_mask = pd.Series(outside_rows, index=profileDF.index, dtype=bool)
+            _dump_prefilter_candidates(profileDF, args, dump_tag, outside_mask)
             if args.verbose:
                 invalid_time = profileDF["us"].isin([float("inf"), float("-inf"), -1])
                 passed = profileDF["err"] <= args.errRatio
-                eligible = passed & ~invalid_time
+                eligible = passed & ~invalid_time & ~outside_mask
                 print(
                     "  candidate summary: "
                     f"generated={len(profileDF)} passed={int(passed.sum())} "
                     f"timed={int((~invalid_time).sum())} "
+                    f"outside_retime={int(outside_mask.sum())} "
                     f"filtered={int((~eligible).sum())}"
                 )
 
             ## remove invalid candidate
-            profileDF = profileDF[
+            valid = (
                 (profileDF["us"] != float("-inf"))
                 & (profileDF["us"] != float("inf"))
                 & (profileDF["us"] != -1)
                 & (profileDF["err"] <= args.errRatio)
-            ]
+            )
+            # Decided on routing 0, as retime.plan does: the second pass can
+            # drop or fail the stage's only nt=1 kernels and keep the copies'
+            # partners on the other stage.
+            nt_swept = {
+                stage: (key, stage) in nt1_first_pass
+                or bool(
+                    (
+                        valid & (profileDF["stage"] == stage) & (profileDF["nt"] == 1)
+                    ).any()
+                )
+                for stage in ("stage1", "stage2")
+            }
+            profileDF = profileDF[valid & ~outside_mask]
             # a16w16 stage1 writes a SORTED intermediate that only the a16w16
             # stage2 reads, and CK stage2 cannot read it; both share BF16
             # QuantType.No keys, so dedup and pair them on separate sides.
@@ -1488,7 +1624,9 @@ class FmoeTuner(TunerCommon):
                     "power_sample": "power_sample1",
                 }
             )
-            stage1_profileDF = self._pair_nt_agnostic(stage1_profileDF, "kernelName1")
+            stage1_profileDF = self._pair_nt_agnostic(
+                stage1_profileDF, "kernelName1", nt_swept["stage1"]
+            )
             stage2_profileDF = profileDF[profileDF["stage"] == "stage2"].drop(
                 columns=["stage", "ksplit", "flat"]
             )
@@ -1503,7 +1641,9 @@ class FmoeTuner(TunerCommon):
                     "power_sample": "power_sample2",
                 }
             )
-            stage2_profileDF = self._pair_nt_agnostic(stage2_profileDF, "kernelName2")
+            stage2_profileDF = self._pair_nt_agnostic(
+                stage2_profileDF, "kernelName2", nt_swept["stage2"]
+            )
             if (stage1_profileDF.shape[0] == 0 and stage2_profileDF.shape[0] != 0) or (
                 stage1_profileDF.shape[0] != 0 and stage2_profileDF.shape[0] == 0
             ):
