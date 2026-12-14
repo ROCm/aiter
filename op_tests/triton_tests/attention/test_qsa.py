@@ -133,16 +133,29 @@ def test_qsa_verification_is_causal_and_matches_individual_queries(k, start):
         )
 
 
+def _assert_groups_are_reference_topk(groups, scores, visible, label):
+    """Each row's `[block_topk]` ids are the top-k of its FP32 reference scores:
+    exactly `min(block_topk, visible)` distinct groups, none below the k-th."""
+    block_topk = groups.shape[1]
+    for row in range(groups.shape[0]):
+        row_visible = int(visible[row])
+        keep = min(block_topk, row_visible)
+        selected = groups[row][groups[row] >= 0]
+        assert selected.numel() == keep, (label, row, selected.numel(), keep)
+        assert selected.unique().numel() == keep, (label, row)
+        row_scores = scores[row, :row_visible]
+        threshold = row_scores.topk(keep).values[-1]
+        assert (
+            row_scores[selected.long()] >= threshold - 1e-3 * threshold.abs()
+        ).all(), (label, row)
+
+
 @pytest.mark.parametrize("shards", [2, 4])
-def test_qsa_row_sharded_groups_match_whole_batch(shards):
-    """Selecting groups per row shard and expanding the gathered rows must
-    reproduce the whole-batch selection exactly. Shards stay above 256 rows,
-    so every call uses the same scorer as the whole batch."""
-    from aiter.ops.qsa import (
-        qsa_expand_block_indices,
-        qsa_select_paged_groups,
-        qsa_select_paged_tokens,
-    )
+def test_qsa_row_sharded_groups_match_reference(shards):
+    """A call over one row range selects what the FP32 reference ranks for those
+    rows, so ranks may score their own shard of a prefill batch. Shards stay
+    above 256 rows, so every call uses the same scorer as the whole batch."""
+    from aiter.ops.qsa import qsa_select_paged_groups
 
     torch.manual_seed(7)
     block, ratio, budget, start, rows = 16, 4, 2048, 2000, 1500
@@ -158,25 +171,23 @@ def test_qsa_row_sharded_groups_match_whole_batch(shards):
         kv_heads=1,
         start=start,
     )
-    args = (s["compressed"], s["tables"])
-    whole = qsa_select_paged_tokens(
+    scores, visible = _reference(
         s["index_q"],
-        *args,
+        s["compressed"],
+        s["tables"],
         s["requests"],
         s["positions"],
         s["lengths"],
-        budget,
-        ratio,
-        max_seq_len=start + rows,
     )
 
     chunk = -(-rows // shards)
-    parts, widths = [], set()
+    widths, selected_cols = set(), set()
     for begin in range(0, rows, chunk):
         local = slice(begin, min(begin + chunk, rows))
         groups, width = qsa_select_paged_groups(
             s["index_q"][local],
-            *args,
+            s["compressed"],
+            s["tables"],
             s["requests"][local],
             s["positions"][local],
             s["lengths"],
@@ -184,35 +195,27 @@ def test_qsa_row_sharded_groups_match_whole_batch(shards):
             ratio,
             max_seq_len=start + rows,
         )
-        parts.append(groups)
         widths.add(width)
-    assert widths == {whole.shape[1]}
-    sharded = qsa_expand_block_indices(
-        torch.cat(parts),
-        s["positions"],
-        s["lengths"],
-        s["requests"],
-        ratio,
-        budget,
-        output_width=whole.shape[1],
-    )
-    assert torch.equal(sharded, whole)
+        selected_cols.add(groups.shape[1])
+        _assert_groups_are_reference_topk(
+            groups, scores[local], visible[local], f"shard@{begin}"
+        )
+    # Every rank must agree on the width it expands to, or the gathered rows
+    # cannot be concatenated.
+    assert len(widths) == 1
+    assert len(selected_cols) == 1
+    assert widths == {selected_cols.pop() * ratio + ratio - 1}
 
 
 @pytest.mark.parametrize("rows", [1100, 1500])
-def test_qsa_multi_chunk_selection_matches_unchunked(rows):
-    """Chunked scoring must write each chunk at its own row offset.
+def test_qsa_multi_chunk_selection_matches_reference(rows):
+    """Scoring in several chunks must write each chunk at its own row offset.
 
-    The workspace default puts all 1500 rows of the shard test in one chunk, so
-    nonzero row offsets and a partial final chunk are only reachable with a
-    small `logits_workspace_bytes`. Groups and expanded tokens must then match
-    an unchunked call exactly.
+    The workspace default puts both batches in a single chunk, so nonzero row
+    offsets and a partial final chunk are only reachable with a small
+    `logits_workspace_bytes`.
     """
-    from aiter.ops.qsa import (
-        _selection_widths,
-        qsa_select_paged_groups,
-        qsa_select_paged_tokens,
-    )
+    from aiter.ops.qsa import _selection_widths, qsa_select_paged_groups
 
     torch.manual_seed(11)
     block, ratio, budget, start, pages = 16, 4, 2048, 2000, 256
@@ -228,37 +231,34 @@ def test_qsa_multi_chunk_selection_matches_unchunked(rows):
         kv_heads=1,
         start=start,
     )
-    args = (s["index_q"], s["compressed"], s["tables"])
-    tail = (s["requests"], s["positions"], s["lengths"], budget, ratio)
     # The scored width is bucketed to a power of two, so derive the budget from
     # it rather than from the page table's raw column count.
     scored_columns, _, _ = _selection_widths(
         s["compressed"], s["tables"], budget, ratio, start + rows
     )
-    workspace = 400 * scored_columns * 4
-
     # 400 rows per chunk: 1100 -> 400 + 400 + 300, 1500 -> 400 + 400 + 400 + 300.
-    chunked_groups, chunked_width = qsa_select_paged_groups(
-        *args,
-        *tail,
+    groups, width = qsa_select_paged_groups(
+        s["index_q"],
+        s["compressed"],
+        s["tables"],
+        s["requests"],
+        s["positions"],
+        s["lengths"],
+        budget,
+        ratio,
         max_seq_len=start + rows,
-        logits_workspace_bytes=workspace,
+        logits_workspace_bytes=400 * scored_columns * 4,
     )
-    whole_groups, whole_width = qsa_select_paged_groups(
-        *args, *tail, max_seq_len=start + rows
+    scores, visible = _reference(
+        s["index_q"],
+        s["compressed"],
+        s["tables"],
+        s["requests"],
+        s["positions"],
+        s["lengths"],
     )
-
-    assert chunked_width == whole_width
-    assert torch.equal(chunked_groups, whole_groups)
-    assert torch.equal(
-        qsa_select_paged_tokens(
-            *args,
-            *tail,
-            max_seq_len=start + rows,
-            logits_workspace_bytes=workspace,
-        ),
-        qsa_select_paged_tokens(*args, *tail, max_seq_len=start + rows),
-    )
+    _assert_groups_are_reference_topk(groups, scores, visible, "chunked")
+    assert width == groups.shape[1] * ratio + ratio - 1
 
 
 @pytest.mark.parametrize("rows", [512, 1024])
