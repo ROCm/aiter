@@ -8,7 +8,7 @@ rounds the sum and the prefix to bf16 as the op does, and runs the read in fp64.
 bit, the read within 0.03 of the reference. As in tensor parallelism, the weights, the residual and the bank are the
 same on every rank and only the partial sums differ; every rank is graded. The CUDA graph holds several calls with
 different nvb, so a call that reuses an earlier call's slots or flags fails. The public entry point
-CustomAllreduce.fused_allreduce_attn_res is checked the same way.
+CustomAllreduce.fused_allreduce_attn_res is checked the same way. A row must give the same bits at any batch size.
 
     python op_tests/multigpu_tests/test_fused_ar_attn_res.py --tp 8
 """
@@ -119,6 +119,22 @@ def _worker(rank, world, init_method):
                         nvb,
                     )
                 )
+    # Batch invariance: the rows of a batch of k give the same bits as the same rows inside a batch of
+    # FUSED_MAX_TOKENS (a row's sums must not depend on the batch size).
+    nvb, mb = 8, FUSED_MAX_TOKENS
+    inp = torch.empty(mb, H, dtype=torch.bfloat16, device=dev)
+    residual = torch.empty_like(inp)
+    bank = torch.empty(mb, NB, H, dtype=torch.bfloat16, device=dev)
+    fresh(mb, inp, residual, bank)
+    full = op(inp, residual, bank, nvb, cw, ow)[0].clone()
+    for k in range(1, mb):
+        got = op(inp[:k].clone(), residual[:k].clone(), bank[:k].clone(), nvb, cw, ow)
+        torch.cuda.synchronize()
+        same = torch.equal(got[0], full[:k])
+        diff = (got[0].float() - full[:k].float()).abs().max().item()
+        rows.append(
+            (f"M={k} nvb={nvb} rows equal to the same rows of M={mb}", diff, same, same)
+        )
     # The public entry point: CustomAllreduce.fused_allreduce_attn_res runs the fused kernel where it takes the
     # shapes and returns None elsewhere, so the caller keeps its own all-reduce + read.
     for m in FACADE_M:

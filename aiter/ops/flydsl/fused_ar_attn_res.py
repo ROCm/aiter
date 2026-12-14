@@ -62,13 +62,11 @@ BIG_ATOM = 0x07FFF800  # x16 B = 0x7FFF8000 > NREC; x32 B still < 2^32
 
 
 def geometry(num_tokens):
-    """(workgroups per row, waves per workgroup): the best of a full 2D sweep of the TP8 kernel per token count."""
-    if num_tokens < 8:
-        return 7, 2
-    return (
-        8,
-        2,
-    )  # one column slice per XCD (block % 8): cw / ow slices stay in that XCD's L2
+    """(workgroups per row, waves per workgroup): one column slice per XCD (block % 8), so the cw / ow slices stay in
+    that XCD's L2. The same for every token count, so a row's sums run in the same order at any batch size and its
+    output does not depend on the batch (7 workgroups below 8 tokens changed rows by one bf16 ulp, at the same time).
+    """
+    return 8, 2
 
 
 def _dpp_sum(v):
