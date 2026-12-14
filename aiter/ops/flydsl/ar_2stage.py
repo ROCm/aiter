@@ -1,15 +1,12 @@
 # SPDX-License-Identifier: MIT
-"""Host side of the exact two-stage all-reduce: IPC buffers, flags and launches. Kernel: kernels/comm/ar_2stage.py."""
+"""IPC buffers and flags of the exact two-stage all-reduce, the base of FusedARAttnRes. Layout: kernels/comm/ar_2stage.py."""
 
-import flydsl.compiler as flyc
 import torch
 
 from aiter.ops.flydsl.kernels.comm.ar_2stage import (
     FLAG_WORDS,
     WORLD,
-    build,
 )
-from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 
 
 class FlyAR2Stage:
@@ -64,30 +61,6 @@ class FlyAR2Stage:
         self.tmp_tab = self.heap_tmp.p2p_table(self.tmp)
         self.flag_tab = self.heap_flag.p2p_table(self.flags)
         self._launch = {}
-
-    def all_reduce(self, inp, out, nwg, nwaves):
-        n = inp.numel()
-        assert (
-            n <= self.max_numel
-            and n % (self.world * 8) == 0
-            and inp.dtype == torch.bfloat16
-        )
-        self.inbuf[:n].copy_(inp.view(-1))  # copy-in, as main's eager path
-        key = (n, int(nwg), int(nwaves))
-        args = (
-            self.in_tab,
-            self.tmp_tab,
-            self.flag_tab,
-            out,
-            current_stream_arg(inp.device),
-        )
-        if (cf := self._launch.get(key)) is None:
-            # compile once per geometry: a plain call of a @flyc.jit function re-traces it (ms of host time)
-            cf = flyc.compile(build(n // 8, nwg, nwaves, self.rank, self.world), *args)
-            self._launch[key] = cf
-        else:
-            cf(*args)
-        return out
 
     def close(self):
         for h in self._heaps:
