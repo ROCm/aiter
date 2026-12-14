@@ -271,12 +271,14 @@ def create_causal_conv1d_prefill_vec_kernel(
         indices: fx.Tensor,
         initial: fx.Tensor,
         out: fx.Tensor,
-        batch: fx.Int32,
-        max_len: fx.Int32,
+        batch: fx.Int64,
+        max_len: fx.Int64,
         x_stride: fx.Int32,
         out_stride: fx.Int32,
         stream: fx.Stream,
     ):
+        # batch and max_len are 64-bit, as in the base launcher, so the grid
+        # sum below cannot wrap; _vec_supported bounds the token strides.
         causal_conv1d_prefill_vec_kernel(
             x, w, bias, state, starts, indices, initial, out, x_stride, out_stride
         ).launch(
