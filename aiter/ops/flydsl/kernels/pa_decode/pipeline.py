@@ -2869,6 +2869,20 @@ class Gfx1250Pipeline:
         for token_i, state in range(begin, end, t.TOKENS, init=initial):
             token_base = fx.Int32(token_i)
             buffer = ((token_base - begin) // t.TOKENS) % t.buffers
+            if const_expr(t.tdm_step_page):
+                # The next stage's page: its table load completes behind
+                # this step's wait and barrier.
+                next_base = token_base + t.TOKENS
+                next_safe = (next_base < ctx.planned_context).select(
+                    next_base, fx.Int32(0)
+                )
+                table = fx.recast_iter(fx.Int32, ctx.block_tables_ptr)
+                ctx.tdm_next_page = fx.Int32(
+                    table[
+                        ctx.planned_seq * ctx.max_blocks_per_seq
+                        + next_safe // t.block_size
+                    ]
+                )
             self._wait_stage(token_base, begin, end)
             gpu.barrier()
             kv_off = t.q_bytes + buffer * t.kv_stride
@@ -2878,6 +2892,8 @@ class Gfx1250Pipeline:
                     (token_base != begin) if t.early_second_stage else True
                 ):
                     self.mem.stage_kv(token_base + t.TOKENS, 1 - buffer)
+            if const_expr(t.tdm_step_page):
+                ctx.tdm_next_page = None
             vnorm = fx.Float32(1.0)
             vfactor = fx.Float32(1.0 if t.bf16 else 1.0 / t.FP8_MAX)
             # Two-page FP8 steps keep each half (waves 0-1, waves 2-3) a

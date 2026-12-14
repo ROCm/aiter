@@ -1821,6 +1821,27 @@ class Gfx1250Traits:
         )
 
     @property
+    def tdm_step_page(self):
+        # Double-buffered padded TDM steps lie within one page (steps start at
+        # multiples of TOKENS, which divides the page size): K and V share one
+        # table lookup, and the loop issues it for the next step before the
+        # current step's wait and barrier, instead of two lookups that each
+        # wait before their copy. Transposed-V tiles with at most 1 KiB of
+        # query-tile head bytes gain; plain-V FP8 tiles and BF16 tiles with
+        # more (D256 with four query tiles, D512 with two) measured 2-3%
+        # slower with it.
+        return (
+            self.use_tdm
+            and self.compute_dtype in ("fp8", "bf16")
+            and not self.packed_lds
+            and not self.bf16_packed
+            and self.trans_v
+            and self.buffers == 2
+            and self.block_size % self.TOKENS == 0
+            and self.m_tiles * self.head_dim * self.elem_bytes <= 1024
+        )
+
+    @property
     def async_query_stage(self):
         # Such tiles with several M-tiles stage one 16-row query tile at a
         # time. Copy the next one into LDS as soon as QK has read the current

@@ -2047,16 +2047,36 @@ class Gfx1250Memory:
         # Collective rank-3 atoms cannot apply row padding to their wave offset
         # with the installed lowering, so each wave owns a single-wave atom.
         absolute = token_base + ctx.warp * 16
-        safe_token = (
-            absolute
-            if full_tile
-            else (absolute < ctx.planned_context).select(absolute, fx.Int32(0))
-        )
-        page = fx.Int32(
-            table[ctx.planned_seq * ctx.max_blocks_per_seq + safe_token // t.block_size]
-        )
-        off = (fx.Int64(page) * ctx.n_kv + ctx.kv_h) * t.head_dim * t.block_size
-        page_token = safe_token % t.block_size
+        if const_expr(t.tdm_step_page):
+            # K and V of the step share one page; the main loop may have
+            # looked it up already (ctx.tdm_next_page).
+            page = getattr(ctx, "tdm_next_page", None)
+            if const_expr(page is None):
+                safe_base = (token_base < ctx.planned_context).select(
+                    token_base, fx.Int32(0)
+                )
+                page = fx.Int32(
+                    table[
+                        ctx.planned_seq * ctx.max_blocks_per_seq
+                        + safe_base // t.block_size
+                    ]
+                )
+            off = (fx.Int64(page) * ctx.n_kv + ctx.kv_h) * t.head_dim * t.block_size
+            page_token = absolute % t.block_size
+        else:
+            safe_token = (
+                absolute
+                if full_tile
+                else (absolute < ctx.planned_context).select(absolute, fx.Int32(0))
+            )
+            page = fx.Int32(
+                table[
+                    ctx.planned_seq * ctx.max_blocks_per_seq
+                    + safe_token // t.block_size
+                ]
+            )
+            off = (fx.Int64(page) * ctx.n_kv + ctx.kv_h) * t.head_dim * t.block_size
+            page_token = safe_token % t.block_size
         valid = fx.max(
             fx.Int32(0), fx.min(fx.Int32(16), ctx.planned_context - absolute)
         )
@@ -2081,17 +2101,20 @@ class Gfx1250Memory:
             v_tokens, v_rows = t.TOKENS, t.head_dim // t.NWARP
             v_d = ctx.warp * v_rows
             v_dst = v_d * t.v_stride
-            safe_token = (token_base < ctx.planned_context).select(
-                token_base, fx.Int32(0)
-            )
-            page = fx.Int32(
-                table[
-                    ctx.planned_seq * ctx.max_blocks_per_seq
-                    + safe_token // t.block_size
-                ]
-            )
-            off = (fx.Int64(page) * ctx.n_kv + ctx.kv_h) * t.head_dim * t.block_size
-            page_token = safe_token % t.block_size
+            if const_expr(t.tdm_step_page):
+                page_token = token_base % t.block_size
+            else:
+                safe_token = (token_base < ctx.planned_context).select(
+                    token_base, fx.Int32(0)
+                )
+                page = fx.Int32(
+                    table[
+                        ctx.planned_seq * ctx.max_blocks_per_seq
+                        + safe_token // t.block_size
+                    ]
+                )
+                off = (fx.Int64(page) * ctx.n_kv + ctx.kv_h) * t.head_dim * t.block_size
+                page_token = safe_token % t.block_size
             valid = fx.max(
                 fx.Int32(0),
                 fx.min(fx.Int32(v_tokens), ctx.planned_context - token_base),
