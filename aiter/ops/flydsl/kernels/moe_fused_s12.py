@@ -97,7 +97,6 @@ G2_KEY = (
     "g2_prefetch_ids",
     "use_valid_token_count",
     "g2_scatter_lds_pairs",
-    "K_VALID",
 )  # mxmoe_dispatcher.get_g2's cache key, in order
 
 _orig_mk_run = mk._run_compiled
@@ -548,7 +547,6 @@ def _build_v2(id1, key2, occ):
         g2_prefetch_ids=k["g2_prefetch_ids"],
         use_valid_token_count=k["use_valid_token_count"],
         g2_scatter_lds_pairs=k["g2_scatter_lds_pairs"],
-        K_VALID=k["K_VALID"],
         _composition=_Composed,
     )
     emit1, grid1, tile2, storage2 = m1["emit"], m1["grid"], comp.tile, comp.storage

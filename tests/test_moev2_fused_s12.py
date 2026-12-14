@@ -404,6 +404,23 @@ def test_the_gpu_rows_make_the_launches_the_gpu_test_expects(
     assert ran == launches
 
 
+def test_g2_key_names_the_v2_stage2_build_arguments(monkeypatch):
+    """`_build_v2` rebuilds the v2-layout stage 2 from its `get_g2` cache key, read
+    by the names in `G2_KEY`: they must be the build's arguments, in key order."""
+    from aiter.ops.flydsl.kernels import moe_fused_s12 as s12
+    from aiter.ops.flydsl.kernels import mxmoe_dispatcher as mxd
+
+    built = {}
+    monkeypatch.setattr(mxd, "G2_CACHE", {})
+    monkeypatch.setattr(
+        mxd, "compile_gemm2_a4w4_port", lambda **kw: built.update(kw) or "launch"
+    )
+    monkeypatch.setattr(mxd, "bind_aot", lambda launch, *args: launch)
+    mxd.get_g2(32, 256, 256, True, 8192, "reduce", 640, "fp8", topk=7, SBM=32)
+    (key,) = mxd.G2_CACHE
+    assert dict(zip(s12.G2_KEY, key, strict=True)) == built
+
+
 @pytest.mark.parametrize("mode", ["off", "a8w4"])
 @pytest.mark.parametrize("case,family,launches,exact", _GPU_CASES)
 def test_switch_on_gives_the_switch_off_output(

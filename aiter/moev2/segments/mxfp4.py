@@ -494,19 +494,13 @@ class _FlydslStage1(Stage1):
         return {"tuned": True}
 
     def build(self, p, params):
-        stage1 = functools.partial(
+        return functools.partial(
             _flydsl_stage1_wrapper,
             kernelName=params.kernel,
             activation=p.activation.activation,
             inter_dim_pad=p.layout.intermediate_pad,
             model_dim_pad=p.layout.hidden_pad,
         )
-        if params.get("tuned", False):
-            # Legacy sets it for tuned rows only, not for its untuned fallbacks.
-            stage1.keywords["stage2_skips_inter_pad"] = str(params.kernel2).startswith(
-                "flydsl_moe2_layout_"
-            )
-        return stage1
 
     def metadata_fields(self, p, params):
         return {"has_bias": swiglu_bias(p, tuned=params.get("tuned", False))}
@@ -745,7 +739,6 @@ class FlydslLayoutGemm2(Stage2):
             model_dim=s.model_dim,
             inter_dim=s.inter_dim,
             num_experts=s.experts,
-            inter_dim_pad=p.layout.intermediate_pad,
         )
 
     def metadata_fields(self, p, params):
