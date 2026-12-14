@@ -126,13 +126,8 @@ class G2SOperand:
         tile_row_offset,
         lane_id,
         nop=False,
-        t_bytes=None,
     ):
-        """``t_bytes``: bytes from one K tile of the operand to the next (default one tile:
-        the packed layout's tiles of a row block are adjacent), or a function of the K tile
-        giving its byte offset."""
         self.nop = nop
-        self.t_bytes = TILE_BYTES if t_bytes is None else t_bytes
         self.imm = [q * 1024 - self.CENTER for q in range(LOADS_PER_REGION)]
         assert all(-4096 <= i < 4096 for i in self.imm)
         self.base = fx.Int64(fx.ptrtoint(fx.get_iter(tensor)))
@@ -143,8 +138,9 @@ class G2SOperand:
         ]
         self.voffset = tile_row_offset + wave_off + lane_id * 16
 
-    def ops(self, t, stage):
-        """One op per load; the first also points M0 at ``stage``."""
+    def ops(self, offset, stage):
+        """One op per load of the K tile ``offset`` bytes into the operand (past the row
+        block's offset); the first also points M0 at ``stage``."""
 
         def op(q):
             if const_expr(q == 0):
@@ -152,10 +148,7 @@ class G2SOperand:
             _lds_dma(
                 "global_load_lds_dwordx4",
                 self.voffset,
-                self.base
-                + fx.Int64(
-                    self.t_bytes(t) if callable(self.t_bytes) else t * self.t_bytes
-                ),
+                self.base + fx.Int64(offset),
                 self.imm[q],
                 self.nop,
             )
@@ -180,15 +173,9 @@ class G2SScales:
         b_row,
         lane_id,
         nop=False,
-        t_bytes=None,
     ):
-        """``a_row``/``b_row``: the operand's first scale tile, in tiles; ``t_bytes``: bytes
-        from one K tile's scales to the next, per operand (default one scale tile each).
-        """
+        """``a_row``/``b_row``: the operand's first scale tile, in tiles."""
         self.nop = nop
-        self.t_bytes = (
-            (SCALE_TILE_BYTES, SCALE_TILE_BYTES) if t_bytes is None else t_bytes
-        )
         self.bases = (
             fx.Int64(fx.ptrtoint(fx.get_iter(a_scale))),
             fx.Int64(fx.ptrtoint(fx.get_iter(b_scale))),
@@ -204,19 +191,17 @@ class G2SScales:
             b_row * SCALE_TILE_BYTES + lane_off,
         )
 
-    def ops(self, t, stage):
+    def ops(self, offsets, stage):
+        """The A and the B scale loads of a K tile, ``offsets`` bytes into each operand's
+        scales (past the row block's); the first also points M0 at ``stage``."""
+
         def op(k):
             if const_expr(k == 0):
                 _set_m0(self.m0[stage])
             _lds_dma(
                 "global_load_lds_dword",
                 self.voffsets[k],
-                self.bases[k]
-                + fx.Int64(
-                    self.t_bytes[k](t)
-                    if callable(self.t_bytes[k])
-                    else t * self.t_bytes[k]
-                ),
+                self.bases[k] + fx.Int64(offsets[k]),
                 -SCALE_TILE_BYTES if k == 0 else 0,
                 self.nop,
             )
@@ -431,7 +416,9 @@ def compile_a6w6_gemm_4w(
         def tile_vmem(t, stage):
             """Tile ``t``'s VMEM ops into ``stage``: A, B, then the scales."""
             return (
-                g2s[0].ops(t, stage) + g2s[1].ops(t, stage) + g2s_scales.ops(t, stage)
+                g2s[0].ops(t * TILE_BYTES, stage)
+                + g2s[1].ops(t * TILE_BYTES, stage)
+                + g2s_scales.ops((t * SCALE_TILE_BYTES, t * SCALE_TILE_BYTES), stage)
             )
 
         def read_a(stage, i):

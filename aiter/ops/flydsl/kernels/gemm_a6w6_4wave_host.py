@@ -281,11 +281,12 @@ def compile_a6w6_host_4w(
         slot_of[name] = slot
 
     def a_offset(unit, self_delta=None, me=None):
-        """Byte offset of K tile t of A (and of its scales, with the scale tile's bytes).
-        ``self_delta`` (the consumer's): slice ``me`` reads ``self_delta`` bytes away (this
-        rank's own slice in place, at the same layout in another buffer)."""
+        """The byte offset of K tile t of A (of its scales, with the scale tile's bytes) as a
+        function of t. ``self_delta`` (the consumer's): slice ``me`` reads ``self_delta``
+        bytes away (this rank's own slice in place, at the same layout in another buffer).
+        """
         if K1 == 1 and self_delta is None:
-            return A_T_TILES * unit
+            return lambda t: t * (A_T_TILES * unit)
 
         def offset(t):
             if isinstance(t, int) and self_delta is None:
@@ -448,6 +449,9 @@ def compile_a6w6_host_4w(
             scales = (values.pop(0), values.pop(0))
             return accs, a_ops, b_ops, scales
 
+        a_tiles = a_offset(TILE_BYTES, slot("self_delta"), slot("me"))
+        a_scale_tiles = a_offset(SCALE_TILE_BYTES, slot("self_delta"), slot("me"))
+
         # The runtime loops stay in the kernel body, where FlyDSL rewrites them; the
         # helpers below hold none. A non-persistent grid runs one block per workgroup.
         grid = fx.Int32(num_cu) if const_expr(persistent) else fx.Int32(fx.grid_dim.x)
@@ -479,7 +483,6 @@ def compile_a6w6_host_4w(
                         a_row * TILE_BYTES,
                         lane_id,
                         load_nops,
-                        t_bytes=a_offset(TILE_BYTES, slot("self_delta"), slot("me")),
                     ),
                     G2SOperand(
                         B,
@@ -500,10 +503,6 @@ def compile_a6w6_host_4w(
                     b_row,
                     lane_id,
                     True,  # scale loads keep their nops: see load_nops
-                    t_bytes=(
-                        a_offset(SCALE_TILE_BYTES, slot("self_delta"), slot("me")),
-                        SCALE_TILE_BYTES,
-                    ),
                 )
                 # The wave's tile of the block; WaveTile maps its lanes.
                 tile = store_c.tile(
@@ -516,9 +515,11 @@ def compile_a6w6_host_4w(
 
                 def tile_vmem(t, stage, g2s=g2s, g2s_scales=g2s_scales):
                     return (
-                        g2s[0].ops(t, stage)
-                        + g2s[1].ops(t, stage)
-                        + g2s_scales.ops(t, stage)
+                        g2s[0].ops(a_tiles(t), stage)
+                        + g2s[1].ops(t * TILE_BYTES, stage)
+                        + g2s_scales.ops(
+                            (a_scale_tiles(t), t * SCALE_TILE_BYTES), stage
+                        )
                     )
 
                 def k_tile(
