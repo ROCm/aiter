@@ -53,6 +53,8 @@ from aiter.moev2.problem import (
 from aiter.moev2.segments.base import Cap, Params, Segment, UntunedFallback
 from aiter.presorted_moe import register_presorted_moe
 
+pytestmark = pytest.mark.usefixtures("exact_tuned_cu_lookup")
+
 _HERE = pathlib.Path(__file__).resolve().parent
 _REPO = _HERE.parent
 sys.path.insert(0, str(_HERE))
@@ -4014,6 +4016,22 @@ def test_fhmoe_leaves_calls_with_a_registered_presort_to_legacy(monkeypatch):
     monkeypatch.delenv("AITER_ONLINE_TUNE")
     monkeypatch.setattr(fhmoe, "get_gfx_runtime", lambda: "gfx942")
     assert fhmoe.why_not(call) == "arch gfx942"
+
+
+def test_paths_leave_calls_on_a_partition_with_the_full_chip_fallback_to_legacy(
+    monkeypatch,
+):
+    from aiter.moev2.migration import a8w8_pt, fhmoe, local
+
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
+    call, fhmoe_call = _per_tensor_op_call(), _fhmoe_claims_call(monkeypatch)
+    reason = "a compute partition whose tuned lookup falls back to the full chip"
+    monkeypatch.setattr(local, "get_tuned_cu_nums", lambda cu_num: (80, 320))
+    assert a8w8_pt.why_not(call) == reason
+    assert fhmoe.why_not(fhmoe_call) == reason
+    monkeypatch.setattr(local, "get_tuned_cu_nums", lambda cu_num: (80,))
+    assert a8w8_pt.why_not(call) is None
+    assert fhmoe.why_not(fhmoe_call) is None
 
 
 def test_shape_helpers_moved_verbatim():

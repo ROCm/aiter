@@ -331,6 +331,7 @@ STATE = (
     "online_tune",
     "explain",
     "presort_registered",
+    "partition_cu_fallback",
     "legacy_grouped_gfx1250",
     "gfx942_a8w4_layout",
 )
@@ -397,6 +398,7 @@ def _state(call, env):
         env.online_tune,
         env.explain,
         getattr(presorted_moe._PRESORTED_MOE, "aux", None) is not None,
+        _local().partition_cu_fallback(),
         _local().legacy_grouped_gfx1250(call),
         _local().gfx942_a8w4_layout(call),
     )

@@ -28,6 +28,8 @@ from aiter.moev2.engine import (
 from aiter.moev2.problem import ParallelSpec
 from aiter.moev2.segments.base import MemoryNeed, Segment
 
+pytestmark = pytest.mark.usefixtures("exact_tuned_cu_lookup")
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 _EP = types.SimpleNamespace(world_size=1, input_replication=1)
