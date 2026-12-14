@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
@@ -354,6 +355,26 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(k_waves),
         int(bool(post_gemm2_rmsnorm)),
     )
+    shared = stage2_scatter.shared_experts if stage2_scatter is not None else None
+    # GEMM2 knows its routed LDS budget only while building the kernel.
+    shared_spec = (
+        tuple(shared.spec(2, occupancy) for occupancy in (1, 2, 4))
+        if shared is not None
+        else ()
+    )
+    shared_args = tuple(
+        ptr_arg(t) for t in (shared.buffers(2)[:5] if shared else (out,) * 5)
+    )
+    sync = (
+        stage2_scatter.gemm2_combine_sync
+        if enable_ep_scatter and persistent_workers
+        else None
+    )
+    sync_spec = ()
+    sync_args = (ptr_arg(out), ptr_arg(out))
+    if sync is not None:
+        sync_spec = (int(sync.rank), int(sync.barrier_offset))
+        sync_args = (ptr_arg(sync.arrivals), ptr_arg(sync.phase))
     expert_tile_map_ptr = ptr_arg(
         m_expert_tile_map if m_expert_tile_map is not None else m_tile_map
     )
@@ -367,8 +388,8 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
     )
-    _run_compiled(
-        launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
+    launcher = launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm
+    launch_args = (
         ptr_arg(out, out_dtype),
         ptr_arg(a),
         ptr_arg(w),
@@ -392,14 +413,41 @@ def flydsl_grouped_gemm_a8w4_masked(
         *layout_spec,
         expert_tile_map_ptr,
         *moe_spec,
-        specialization_key=(
-            gemm_spec,
-            route_spec,
-            quant_spec,
-            tdm_spec,
-            ep_spec,
-            layout_spec,
-            moe_spec,
-        ),
+        shared_spec,
+        *shared_args,
+        fx.Int32(shared.x.shape[0] if shared is not None else 0),
+        sync_spec,
+        *sync_args,
     )
+    specialization_key = (
+        gemm_spec,
+        route_spec,
+        quant_spec,
+        tdm_spec,
+        ep_spec,
+        layout_spec,
+        moe_spec,
+        shared_spec,
+        sync_spec,
+    )
+    if sync is not None:
+        from aiter.jit.utils.chip_info import get_cu_num
+
+        # The coordinator must not block unscheduled workers. Check residency
+        # with this kernel's exact register/LDS use, without launching it.
+        residency_key = (out.device, out_dtype, specialization_key)
+        verified = getattr(launcher, "_grid_resident_specs", set())
+        if residency_key not in verified:
+            compiled = flyc.compile(launcher, *launch_args, compile_only=True)
+            capacity = compiled.max_blocks_per_cu() * get_cu_num()
+            if persistent_workers > capacity:
+                raise ValueError(
+                    f"combine sync has {persistent_workers} workers but this "
+                    f"compiled kernel supports only {capacity} resident CTAs"
+                )
+            verified.add(residency_key)
+            launcher._grid_resident_specs = verified
+    _run_compiled(launcher, *launch_args, specialization_key=specialization_key)
+    if sync is not None:
+        sync.consumed = True
     return out
