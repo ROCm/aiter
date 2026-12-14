@@ -244,7 +244,7 @@ def _worker(rank, world, init_method, hidden=H):
 
 # --bench: one fused call (CustomAllreduce.fused_allreduce_attn_res) against the unfused path it replaces, aiter's
 # custom all-reduce followed by aiter's Triton AttnRes read (attn_res_gate with the all-reduce folded in as
-# add_hidden), on the same inputs; when SGLang is importable, also against custom all-reduce + SGLang's attn_res_hip,
+# add_hidden), on the same inputs (--graph: a CUDA graph at every size, as a decode batch runs); when SGLang is importable, also against custom all-reduce + SGLang's attn_res_hip,
 # the read Kimi-K3 runs in SGLang (the baseline of the PR description). Up to 8 tokens both arms run in a CUDA graph (decode); above, eagerly (prefill).
 # The fused arm is timed whether or not the policy fuses at that shape; the policy column says what the entry point
 # does there. us per call on the slowest rank, median over rounds, the two arms interleaved.
@@ -281,7 +281,9 @@ def _read_shapes(args):
     return rows or BENCH_DEFAULT
 
 
-def _bench_worker(rank, world, init_method, shapes, calls, rounds, hidden=H):
+def _bench_worker(
+    rank, world, init_method, shapes, calls, rounds, hidden=H, graph=False
+):
     global H
     H = hidden
     torch.cuda.set_device(rank)
@@ -381,7 +383,7 @@ def _bench_worker(rank, world, init_method, shapes, calls, rounds, hidden=H):
                 arms["fused"] = fused_arm
             runners = {}
             for name, fn in arms.items():
-                if m <= 8:
+                if m <= 8 or graph:
                     graph = torch.cuda.CUDAGraph()
                     stream = torch.cuda.Stream()
                     stream.wait_stream(torch.cuda.current_stream())
@@ -424,14 +426,23 @@ def bench(args, init_method):
         results = pool.starmap(
             _bench_worker,
             [
-                (r, args.tp, init_method, shapes, args.calls, args.rounds, args.hidden)
+                (
+                    r,
+                    args.tp,
+                    init_method,
+                    shapes,
+                    args.calls,
+                    args.rounds,
+                    args.hidden,
+                    args.graph,
+                )
                 for r in range(args.tp)
             ],
         )
     print(
         f"| tokens | nvb | place | policy | main (Triton read) us | main (SGLang read) us | fused us |"
         f" fused vs Triton | fused vs SGLang | max abs diff |"
-        f"  (tp {args.tp}, H {args.hidden}, slowest rank, median of {args.rounds} rounds of {args.calls} calls)"
+        f"  (tp {args.tp}, H {args.hidden}, {'CUDA graph' if args.graph else 'graph up to 8 tokens, eager above'}, slowest rank, median of {args.rounds} rounds of {args.calls} calls)"
     )
     print("|---|---|---|---|---|---|---|---|---|---|")
     for per_rank in zip(*results):
@@ -481,6 +492,11 @@ def main():
     parser.add_argument("--csv", help="bench shapes from a CSV with tokens,nvb[,place]")
     parser.add_argument("--calls", type=int, default=20, help="bench: calls per round")
     parser.add_argument("--rounds", type=int, default=15, help="bench: rounds")
+    parser.add_argument(
+        "--graph",
+        action="store_true",
+        help="bench: CUDA graph at every size (default: graph up to 8 tokens, eager above, as decode and prefill run)",
+    )
     args = parser.parse_args()
     set_start_method("spawn", force=True)
     from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
