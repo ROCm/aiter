@@ -7,8 +7,9 @@
 compressed K. Rows up to 512 blocks use the fused emit kernel; longer rows
 use tiled BLOCK_N=32 BF16 MFMA scoring. Padded decode (more than 20000
 columns and at most 64 rows) selects with the row-bounded radix on the
-full width. Prefill keeps the allocation width and uses the stable decode
-radix. A packed table at or under 20000 columns uses that radix too.
+full width. Prefill keeps the allocation width and uses the stable
+one-block radix up to 4096 columns on gfx950, and the stable decode radix
+otherwise. A packed table at or under 20000 columns uses the decode radix too.
 Batches averaging at least two query rows per request (prefill, mixed
 prefill and decode, MTP decode) score 16 rows by 64 columns per workgroup,
 and a prefill workgroup walks four column tiles; MTP with 4 heads scores 4
@@ -64,7 +65,10 @@ from .kernels.topk.topk_per_row_decode_persistent import (
     build_topk_per_row_decode_one_workgroup_module,
 )
 from .topk.topk_per_row import (
+    _COMPACT_CAPACITY,
+    _FLYDSL_TOPK_ONE_BLOCK_ARCHES,
     _ONE_WORKGROUP_MAX_ROW_WIDTH,
+    flydsl_radix_topk_one_block,
     flydsl_top_k_per_row_decode,
 )
 
@@ -301,7 +305,7 @@ def _pack_missing_pages(out, page_table, token_to_req, context_lens, k_cache):
     """Drop ids on a missing page from ``out`` and pack the rest before -1.
 
     For the selectors that can pick a ``-inf`` column when fewer than 512
-    are finite; emit and the one-workgroup radix never do."""
+    are finite; emit and the one-workgroup and one-block radixes never do."""
     page_size = int(k_cache.shape[1])
     _run_compiled(
         _pack_plan(page_size, get_warp_size(_qsa_arch())),
@@ -349,9 +353,9 @@ def qsa_indexer_score_and_select(
     the widest visible row. The score buffer stays the width of the
     table, and the selector sees that prefix. A padded table with at
     most 64 rows and at most 20000 live columns uses the one-workgroup
-    decode radix. More than 64 rows use the stable decode radix at any
-    width. Otherwise a packed table uses the stable decode radix below
-    32768 columns and streaming radix (``tie='low'``) at or above that.
+    decode radix. More than 64 rows use the stable one-block radix up to
+    4096 columns on gfx950 and the stable decode radix otherwise. Otherwise a
+    packed table uses the stable decode radix below 32768 columns and streaming radix (``tie='low'``) at or above that.
     ``row_bounded``
     runs the one-workgroup decode radix on the full width instead: it
     stops at each row's ``row_lens``, so it needs no readback of the
@@ -572,9 +576,10 @@ def _score_and_select_rows(
     # The prefix is contiguous in each row (stride 1). Narrowing it is what
     # lets a padded allocation take the short-row selector: that dispatch
     # reads the tensor width, not row_lens. One workgroup per row is the
-    # decode shape (at most 64 rows). A prefill takes the decode radix at any
-    # width and stops at each row's row_lens. The streaming selector is the
-    # other path for a wide table.
+    # decode shape (at most 64 rows). A prefill of at most 4096 columns on
+    # gfx950 takes the 256-thread one-block radix; any other prefill takes the
+    # decode radix at any width. Both stop at each row's row_lens. The
+    # streaming selector is the other path for a wide table.
     scored = (
         scores if select_columns == n_columns else scores.narrow(1, 0, select_columns)
     )
@@ -587,6 +592,27 @@ def _score_and_select_rows(
         and batch_rows <= _DECODE_MAX_ROWS
     )
     if (
+        batch_rows > _DECODE_MAX_ROWS
+        and select_columns <= _COMPACT_CAPACITY
+        and arch in _FLYDSL_TOPK_ONE_BLOCK_ARCHES
+    ):
+        # Decode mode with next_n=1 reads row_lens as each row's length, so no
+        # row_starts buffer is needed.
+        flydsl_radix_topk_one_block(
+            scored,
+            None,
+            row_lens,
+            out,
+            None,
+            m,
+            scored.stride(0),
+            scored.stride(1),
+            k=_K,
+            stable=True,
+            is_decode=True,
+            finite_only=True,
+        )
+    elif (
         one_workgroup
         or batch_rows > _DECODE_MAX_ROWS
         or (not narrowed and select_columns < _STREAM_SELECT_MIN_COLUMNS)
@@ -851,8 +877,8 @@ def qsa_indexer_block_ids(
     scores with a BLOCK_N=32 MFMA writer. A block on a missing page is
     dropped and the kept ids stay packed in front of ``-1``, so a short
     context does not fill the budget with that page: emit and the
-    one-workgroup radix skip it, and a separate pack follows the split
-    and streaming selectors.     ``scores`` is an optional fp32
+    one-workgroup and one-block radixes skip it, and a separate pack follows
+    the split and streaming selectors.     ``scores`` is an optional fp32
     ``[M, n_columns]`` workspace for that writer, with a unit column
     stride. ``n_columns`` is ``page_table.shape[1] * page_size``. When
     ``M`` is more than one, the row stride is at least ``n_columns``.
@@ -863,7 +889,8 @@ def qsa_indexer_block_ids(
     per workgroup. Padded decode (more than 20000 columns and at most 64
     rows) selects with the one-workgroup radix on the full width and stops
     at each row's visible length. Prefill (more than 64 rows) keeps the
-    allocation width and uses the stable decode radix. A packed table at
+    allocation width and uses the stable one-block radix up to 4096 columns
+    on gfx950, and the stable decode radix otherwise. A packed table at
     or under 20000 columns uses that radix as well.
     Expand+tail is still separate. An empty context, cache, or page table
     writes ``-1`` and does not launch. A page table with fewer request
