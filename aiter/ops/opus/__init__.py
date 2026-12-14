@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from .dispatch import _opus_dispatch
+from .gemm_op_a4w4_grouped import k_grouped_mxfp4_gemm_tn_contiguous
 
 
 def opus_gemm(
@@ -122,6 +123,7 @@ def gemm_a16w16_layout_opus(
 __all__ = [
     "gemm_a16w16_layout_opus",
     "gemm_a16w16_opus",
+    "k_grouped_mxfp4_gemm_tn_contiguous",
     "opus_bmm",
     "opus_gemm",
 ]
