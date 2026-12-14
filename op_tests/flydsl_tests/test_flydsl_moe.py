@@ -497,6 +497,16 @@ def test_flydsl_stage2_a4w4_sorted_rows_match_token_major_rows(token, tile_m, bl
             a_sorted_tokens=token,
             **{**kw, "a_dtype": "bf16"},
         )
+    # Padded rows: the same values in a pitched view.
+    padded = torch.zeros((sti.shape[0], inter_dim), dtype=torch.uint8, device="cuda")
+    pitched = padded[:, : inter_dim // 2]
+    pitched.copy_(sorted_q)
+    with pytest.raises(ValueError, match="dense"):
+        flydsl_moe_stage2(
+            inter_states=pitched.view(torch.float4_e2m1fn_x2),
+            a_sorted_tokens=token,
+            **kw,
+        )
 
 
 @pytest.mark.parametrize("token", [1, 37, 300])
