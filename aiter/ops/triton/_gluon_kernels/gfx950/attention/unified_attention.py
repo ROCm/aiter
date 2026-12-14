@@ -54,6 +54,7 @@ ASYNC_COPY_SUPPORTS_DISTRIBUTED = _async_copy_accepts_distributed_layout()
 _MAX_PROPAGATE_NAN_ALL = gl.constexpr(PropagateNan.ALL)
 # log2 of the FP8 P headroom: P at the row max is 2^8, as in FP8 FlashAttention-3
 FP8_P_HEADROOM_LOG2 = gl.constexpr(8.0)
+FP8_P_HEADROOM = gl.constexpr(2.0**FP8_P_HEADROOM_LOG2.value)
 
 
 @gluon.jit
@@ -1507,10 +1508,14 @@ class AttentionProgram:
         # Delaying the scaling fixes certain compilation issues
         m_ij = gl.maximum(M, gl.max(S, axis=1) * self.SM_scale)
         m_ij = gl.where(m_ij > float("-inf"), m_ij, 0.0)
+        # FP8 P headroom as in softmax_part0 (the sink's share of L too)
+        p_offset = m_ij
+        if self.cfg.DOT_FP8:
+            p_offset = m_ij - FP8_P_HEADROOM_LOG2
         if self.cfg.USE_EXPLICIT_FMA:
-            p = gl.exp2(gl.fma(S, self.SM_scale, -m_ij[:, None]))
+            p = gl.exp2(gl.fma(S, self.SM_scale, -p_offset[:, None]))
         else:
-            p = gl.exp2(S * self.SM_scale - m_ij[:, None])
+            p = gl.exp2(S * self.SM_scale - p_offset[:, None])
         alpha = gl.exp2(M - m_ij)
         return p, alpha, m_ij
 
@@ -1614,10 +1619,10 @@ class AttentionProgram:
         # row-max, so it needs whatever scale the softmax used.
         if not cfg.USE_SINKS:
             M = M * self.SM_scale
-            # L carries the FP8 P headroom; fold it into M so the partials keep
-            # the meaning L * 2^M = sum of exp2(S * scale)
-            if cfg.DOT_FP8:
-                M = M - FP8_P_HEADROOM_LOG2
+        # L carries the FP8 P headroom; fold it into M so the partials keep
+        # the meaning L * 2^M = sum of exp2(S * scale)
+        if cfg.DOT_FP8:
+            M = M - FP8_P_HEADROOM_LOG2
         # no visible key in this split: keep the guarded 0 out of the reduce max
         M = gl.where(L > 0.0, M, float("-inf"))
         layout: gl.constexpr = cfg.pv_layout
@@ -2096,6 +2101,8 @@ def _unified_attention_gluon_kernel(
         NUM_SPLITS,
     )
 
+    # L of the sink alone (M = the sink logit), with the FP8 P headroom
+    sink_l: gl.constexpr = FP8_P_HEADROOM if cfg.DOT_FP8 else 1.0
     if NUM_SPLITS > 1 and pgm.tile_start >= pgm.tile_end:
         # past this block's causal or window edge, but reduce_segments still
         # reads it
@@ -2121,7 +2128,7 @@ def _unified_attention_gluon_kernel(
                     ).to(dtype=gl.float32)
                     * cfg.RCP_LN2
                 )
-                empty_l = gl.where(empty_m > float("-inf"), 1.0, 0.0)
+                empty_l = gl.where(empty_m > float("-inf"), sink_l, 0.0)
             pgm.store_partial(
                 empty_m,
                 empty_l,
@@ -2193,7 +2200,7 @@ def _unified_attention_gluon_kernel(
             )
 
     L = gl.full(
-        [BLOCK_M], 1.0, dtype=gl.float32, layout=gl.SliceLayout(1, cfg.pv_layout)
+        [BLOCK_M], sink_l, dtype=gl.float32, layout=gl.SliceLayout(1, cfg.pv_layout)
     )
 
     gl.static_assert(

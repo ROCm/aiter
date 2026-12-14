@@ -19,6 +19,20 @@ def fast_exp(x):
 
 
 @triton.jit
+def fp8_p_headroom_log2(v):
+    """log2 of the headroom P gets when the PV dot casts it to `v`'s FP8 dtype,
+    which flushes values far below 1 (e4m3: below 2^-10): P at the row max is 2^8
+    (2^7 for e4m3fnuz, whose max is 240), as in FP8 FlashAttention-3. L and acc
+    carry the same factor, which cancels in acc / L. 0 when `v` is not FP8."""
+    if v.dtype == tl.float8e4b8:
+        return 7.0
+    elif v.dtype.is_fp8():
+        return 8.0
+    else:
+        return 0.0
+
+
+@triton.jit
 def cdiv_fn(x, y):
     return (x + y - 1) // y
 
@@ -781,8 +795,8 @@ class AttentionProgram:
         # the entire row. In this case we need to set m_j 0 to avoid NaN
         m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
 
-        # P : (BLOCK_M, TILE_SIZE)
-        P = tl.math.exp2(S - m_j[:, None])
+        # P : (BLOCK_M, TILE_SIZE), with the FP8 headroom (V has Q's dtype)
+        P = tl.math.exp2(S - (m_j - fp8_p_headroom_log2(self.q))[:, None])
 
         # l_j : (BLOCK_M,)
         l_j = tl.sum(P, axis=1)
@@ -882,6 +896,9 @@ class AttentionProgram:
             + segm_idx
         )
         row_mask = self.query_mask_0 & self.query_mask_1
+        # L carries the FP8 P headroom; fold it into M so the partials keep the
+        # meaning L * 2^M = sum of exp2(S)
+        M = M - fp8_p_headroom_log2(self.q)
         tl.store(segm_max_ptr + segm_offset, M, mask=row_mask)
         tl.store(segm_expsum_ptr + segm_offset, L, mask=row_mask)
 
@@ -1149,7 +1166,8 @@ def kernel_unified_attention(
     block_table_offset = seq_idx * block_table_stride
 
     M = initial_row_max(cfg, sink_ptr, query_offset_1, query_mask_1, segm_idx)
-    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
+    # L of the sink alone (M = the sink logit), with the FP8 P headroom
+    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32) * tl.math.exp2(fp8_p_headroom_log2(Q))
     acc = tl.zeros([BLOCK_M, V_HEAD_SIZE_PADDED], dtype=tl.float32)
 
     if NUM_SEGMENTS_PER_SEQ == 1:

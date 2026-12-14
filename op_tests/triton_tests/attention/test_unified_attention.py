@@ -1050,18 +1050,26 @@ def test_triton_unified_attn_qq_bias_padded_query_rows(
 
 @pytest.mark.parametrize("query_len, num_heads", [(1, (8, 1)), (2048, (64, 8))])
 @pytest.mark.parametrize("octaves", [11, 12])
+@pytest.mark.parametrize("sink", [None, "far", "above"])
+@pytest.mark.parametrize("backend", ["gluon", "triton"])
 @torch.inference_mode()
-def test_gluon_unified_attn_fp8_far_keys(
-    query_len: int, num_heads: tuple[int, int], octaves: int
+def test_unified_attn_fp8_far_keys(
+    query_len: int,
+    num_heads: tuple[int, int],
+    octaves: int,
+    sink: str | None,
+    backend: str,
 ) -> None:
     """FP8 Q and KV where every 256th key is at the row max and the others are
     `octaves` below it: each far P is under e4m3's smallest subnormal unless P
-    has headroom, but together the far keys hold 6-11% of the softmax mass.
-    Covers the split-KV (decode) grid, where the splits that hold a key at the
-    max flush, and the 2D (prefill) grid. On the split-KV grid it also checks the
-    `skip_reduce` partials: a shift common to all splits cancels in the output,
-    but not in the merged log-sum-exp M + log2(L)."""
-    if DEVICE_ARCH != "gfx950" or not _is_gluon_available():
+    has headroom, but together the far keys hold 5-11% of the softmax mass.
+    With a sink at the far keys' logit or an octave above the key max, where
+    it sets the row max. Covers the split-KV (decode) grid, where
+    the splits that hold a key at the max flush, and the 2D (prefill) grid. On
+    the split-KV grid it also checks the `skip_reduce` partials: a shift common
+    to all splits cancels in the output, but not in the merged log-sum-exp
+    M + log2(L)."""
+    if backend == "gluon" and (DEVICE_ARCH != "gfx950" or not _is_gluon_available()):
         pytest.skip("gfx950 Gluon FP8 kernel only")
     kv_len, block_size, head_size, stride = 8192, 64, 64, 256
     num_blocks = kv_len // block_size
@@ -1087,6 +1095,13 @@ def test_gluon_unified_attn_fp8_far_keys(
     query[..., 0] = 1.0
     query = query.to(e4m3_dtype)
     scale = octaves * math.log(2.0)
+    sinks = None
+    if sink is not None:
+        # natural units, as the scores (`scale` at the key max, 0 elsewhere)
+        sink_logit = {"far": 0.0, "above": scale + math.log(2.0)}[sink]
+        sinks = torch.full(
+            (num_heads[0],), sink_logit, dtype=torch.float32, device="cuda"
+        )
     one = torch.ones(1, dtype=torch.float32, device="cuda")
     output = torch.empty(
         query_len, num_heads[0], head_size, dtype=torch.bfloat16, device="cuda"
@@ -1110,8 +1125,9 @@ def test_gluon_unified_attn_fp8_far_keys(
             q_descale=one,
             k_descale=one,
             v_descale=one,
+            sinks=sinks,
             skip_reduce=skip_reduce,
-            backend="gluon",
+            backend=backend,
         )
 
     run(skip_reduce=False)
@@ -1124,6 +1140,7 @@ def test_gluon_unified_attn_fp8_far_keys(
         block_tables=block_tables[None],
         scale=scale,
         out_dtype=torch.float32,
+        sinks=sinks,
     )
     assert ref_output[..., 1].min() > 0.05
     torch.testing.assert_close(
@@ -1140,7 +1157,10 @@ def test_gluon_unified_attn_fp8_far_keys(
         m = segm_max.amax(dim=-1, keepdim=True)
         lse = m[..., 0] + torch.log2((segm_expsum * torch.exp2(segm_max - m)).sum(-1))
         n_max = kv_len // stride
-        ref_lse = math.log2(n_max * 2.0**octaves + (kv_len - n_max))
+        ref_sum = n_max * 2.0**octaves + (kv_len - n_max)
+        if sinks is not None:
+            ref_sum += 2.0 ** (sink_logit / math.log(2.0))
+        ref_lse = math.log2(ref_sum)
         torch.testing.assert_close(
             lse, torch.full_like(lse, ref_lse), atol=1e-3, rtol=0
         )
