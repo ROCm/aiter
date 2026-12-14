@@ -269,7 +269,8 @@ def get_exclude_ops():
     """Return the JIT modules a PREBUILD_KERNELS build skips.
 
     0: no prebuild, every module is JIT-built at first use.
-    1: all but _tune and MHA; keeps fmha_v3 fwd and six mha_varlen_fwd variants.
+    1: all but _tune and MHA; keeps fmha_v3 fwd and the req_md_names
+       mha_varlen_fwd variants.
     2: all but _tune and _bwd (inference).
     3: module_fmha_v3* only.
     4: all but _tune, plus the level 1 mha_varlen_fwd variants. Like 1 and 2,
