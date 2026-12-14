@@ -499,9 +499,16 @@ def _gemm_a16w16(
     if hasattr(B, "is_shuffled") and B.is_shuffled is True:
         bpreshuffle = True
     batched = A.dim() >= 3
-    # flatten shares storage when the batch strides allow it. A batch gap
-    # needs a packed input but still uses the requested accumulator dtype.
-    inp_view = A.flatten(0, -2) if batched else A
+    use_torch = False
+    inp_view = A
+    if batched:
+        try:
+            inp_view = A.view(A.shape[:-1].numel(), A.size(-1))
+        except RuntimeError:
+            inp_view = A.flatten(0, -2)
+            if not bpreshuffle:
+                # Preserve the Torch path for batches with gaps between rows.
+                use_torch = True
     m, k = inp_view.shape
     if B.ndim != 2 or B.size(1) != k:
         raise ValueError(f"gemm_a16w16: expected weight [N, {k}], got {tuple(B.shape)}")
@@ -522,13 +529,16 @@ def _gemm_a16w16(
     from aiter.ops.opus._arch import SUPPORTED_OPUS_ARCHES, _device_arch_and_cu
 
     try:
-        gfx, cu_num = _device_arch_and_cu(inp_view.device)
+        arch = None if use_torch else _device_arch_and_cu(inp_view.device)
     except RuntimeError:
         # The arch lookup rejects non-GPU tensors; those keep the Torch fallback.
         if inp_view.is_cuda:
             raise
+        arch = None
+    if arch is None:
         config = {"libtype": "torch", "solidx": 0}
     else:
+        gfx, cu_num = arch
         if gfx not in SUPPORTED_OPUS_ARCHES:
             gfx = get_gfx_runtime()
             cu_num = get_cu_num()
@@ -851,6 +861,12 @@ def flydsl_gemm(
     else:
         policy = "ht" if flydsl_config["use_half_tile_interleaved"] else "ft"
     direct = out if out is None or out.is_contiguous() else None
+    if (
+        direct is not None
+        and policy == flydsl_gemm_kernels.RING_POLICY
+        and direct.data_ptr() % 16
+    ):
+        direct = None
     result = flydsl_gemm_kernels.flydsl_hgemm(
         inp,
         weights,

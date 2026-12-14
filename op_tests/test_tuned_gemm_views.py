@@ -219,23 +219,35 @@ def test_asm_keeps_shuffled_weight_bytes_in_order(monkeypatch, row_padding):
     assert torch.all((storage[:, k:] if row_padding else storage[:, 1::2]) == -17)
 
 
-@pytest.mark.parametrize("use_out", [False, True])
-def test_gapped_activation_preserves_fp32_accumulator(use_out):
+@pytest.mark.parametrize("destination", ["allocated", "flat", "batched"])
+def test_gapped_activation_preserves_fp32_accumulator(monkeypatch, destination):
     # 257 is exact in FP32. Rounding the GEMM to BF16 first gives 256.
-    storage = torch.ones((2, 3, 2), dtype=torch.bfloat16)
-    x = storage[:, :2]
-    w = torch.tensor([[256, 1]], dtype=x.dtype)
-    expected = torch.full((2, 2, 1), 257.0)
-    out = torch.empty_like(expected) if use_out else None
-    actual = gemm.tgemm.mm(x, w, otype=torch.float32, out=out)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    x = torch.ones((2, 3, 2), dtype=torch.bfloat16)[:, :2]
+    w = torch.tensor([[256, -99, 1, -99], [256, -99, 1, -99]], dtype=x.dtype)[:, ::2]
+    bias = torch.arange(4, dtype=x.dtype)[::2]
+    expected = x.float() @ w.float().T + bias.float()
+    storage = torch.full((2, 3, 3), -17.0)
+    out = None
+    if destination == "flat":
+        out = storage.view(6, 3)[:4, :2]
+    elif destination == "batched":
+        out = storage[:, :2, :2]
+    monkeypatch.setattr(
+        gemm, "get_GEMM_A16W16_config", lambda **kw: pytest.fail("unexpected dispatch")
+    )
+    monkeypatch.setattr(_arch, "_device_arch_and_cu", lambda device: ("gfx1250", 96))
+    actual = gemm.tgemm.mm(x, w, bias=bias, otype=torch.float32, out=out)
+    torch.testing.assert_close(actual.view_as(expected), expected, rtol=0, atol=0)
+    if out is not None:
+        assert out.data_ptr() == actual.data_ptr()
+        assert torch.count_nonzero(storage != -17) == expected.numel()
 
 
 def test_skinny_honors_padded_destination_and_weight(monkeypatch):
     import aiter
 
     m, n, k = 4, 64, 128
-    x = torch.arange(2 * 3 * k).remainder(7).bfloat16().view(2, 3, k)[:, :2]
+    x = torch.arange(m * k).remainder(7).bfloat16().view(2, 2, k)
     w = torch.arange(n * (k + 8)).view(n, k + 8).remainder(5).bfloat16()[:, :k]
     storage = torch.full((m, n + 1), -17, dtype=x.dtype)
     out = storage[:, :n]
@@ -286,7 +298,7 @@ def test_flydsl_gfx950_padded_fp32_output(monkeypatch, native):
         monkeypatch.setattr(gemm._get_flydsl_gemm_kernels(), "flydsl_hgemm", launch)
     device = "cuda" if native else "cpu"
     n, k = (6144, 2048) if native else (16, 32)
-    x = torch.ones((2, 3, k), device=device, dtype=torch.bfloat16)[:, :2]
+    x = torch.ones((2, 2, k), device=device, dtype=torch.bfloat16)
     w = torch.ones((n, k), device=device, dtype=x.dtype)
     cfg = {
         "libtype": "flydsl",
@@ -298,3 +310,31 @@ def test_flydsl_gfx950_padded_fp32_output(monkeypatch, native):
     out = store[:, :n]
     assert gemm.tgemm.mm(x, w, otype=torch.float32, out=out) is out
     assert torch.all(out == k) and torch.all(store[:, n] == -17)
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_flydsl_ring_output_alignment(monkeypatch, offset):
+    x = torch.ones(8, 32, dtype=torch.bfloat16)
+    w = torch.ones(16, 32, dtype=x.dtype)
+    w.is_shuffled = True
+    storage = torch.full((x.size(0) * w.size(0) + 1,), -17, dtype=x.dtype)
+    out = storage[offset : offset + x.size(0) * w.size(0)].view(8, 16)
+    cfg = {
+        "libtype": "flydsl",
+        "solidx": 11,
+        "kernelName": "flydsl_hgemm_abf16_wbf16_bf16_t32x16x64x3_ks1_w1x4x1_bias0_ktail0_gm0_prg_gfx950",
+    }
+    calls = []
+
+    def launch(a, b, *, out, policy, bpreshuffle, **kw):
+        assert policy == "rg" and bpreshuffle
+        assert out is None or out.data_ptr() % 16 == 0
+        calls.append(out is None)
+        return torch.full((8, 16), 31, dtype=a.dtype) if out is None else out.fill_(31)
+
+    monkeypatch.setattr(_arch, "_device_arch_and_cu", lambda device: ("gfx950", 256))
+    monkeypatch.setattr(gemm, "get_GEMM_A16W16_config", lambda **kw: cfg)
+    monkeypatch.setattr(gemm._get_flydsl_gemm_kernels(), "flydsl_hgemm", launch)
+    result = gemm.tgemm.mm(x, w, out=out)
+    assert calls == [bool(offset)] and result is out
+    assert torch.all(out == 31) and storage[0 if offset else -1] == -17
