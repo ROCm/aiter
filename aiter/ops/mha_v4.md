@@ -12,19 +12,21 @@ dispatch metadata. Unsupported recipes fail instead of falling back to another a
 - Each sparse and Sol-Attn row declares the KV tiles per sequence it can traverse (`lut_max`);
   the launcher refuses longer sequences instead of overrunning a staged LUT.
 - Grouped-query ratios `1, 2, 4, 8, 16`.
-- Per-batch key lengths via `seqlens_k`, on every dense GFX950 row. Entries clamp to the padded
-  key extent, and a null pointer lets one object serve dense and varlen. Sorted sparse and GFX942
-  reject it.
-- Log-sum-exp via `return_lse` on GFX950, wherever the selected manifest row declares `lse`, which
-  today is every dense, sparse and Sol-Attn row. GFX942 rejects it until its exported value is
-  measured. The value is the log-sum-exp of the *quantized* scores, so its error tracks the row max at each
+- Per-batch key lengths via `seqlens_k`, on every dense GFX950 row and the dense `BF16 Q/K` rows
+  of GFX942. Entries clamp to the padded key extent, and a null pointer lets one object serve calls
+  with and without them. Every other GFX942 recipe and the sorted-sparse path reject it.
+- Log-sum-exp via `return_lse` wherever the selected manifest row declares `lse`. On GFX950 and
+  GFX942 that is every row.
+  The value is the log-sum-exp of the *quantized* scores, so its error tracks the row max at each
   format's score precision (~0.001 nats for BF16 Q/K, 36 for MXFP6, 153 for MXFP4, against 1418
   nats of range): safe for merging same-recipe ring chunks, wrong as an absolute quantity or across
   mixed recipes.
 - Whole documents in THD via `cu_seqlens`, causal or not, for all-BF16 operands at head dimension
   256 on GFX950: Q `[total, Hq, 256]` and K/V `[total, Hkv, 256]` for any `Hq % Hkv == 0`, one
   `cu_seqlens` for Q and K. Token offsets are 64-bit, so a pack may exceed 4 GiB.
-- No backward, dropout, RNG state, BSHD causal mask, or separate Q and K document lengths yet.
+- BSHD causal mask via `causal`, per token or in blocks of `causal_block` tokens, for MXFP4, MXFP6
+  and MXFP8 operands at head dimension 256 on GFX950, with `seqlens_k` and `return_lse`.
+- No backward, dropout, RNG state, or separate Q and K document lengths yet.
 
 Supported GFX950 recipes. Every recipe is available in both dense and sorted-sparse mode with the
 same V packing and scale modes, and every Sol-Attn row uses that packing too.
@@ -42,7 +44,7 @@ same V packing and scale modes, and every Sol-Attn row uses that packing too.
 | MXFP6 | MXFP4 | dense, sparse, Sol-Attn |
 | MXFP4 | MXFP4 | dense, sparse, Sol-Attn |
 
-GFX942 ships per-tensor FP8/FP8 and INT8/FP8, dense and sparse. It has no Sol-Attn rows.
+GFX942 ships BF16/BF16, BF16/FP8, and per-tensor FP8/FP8 and INT8/FP8, each in all three modes.
 
 MXFP4 Q/K requires MXFP4 V. The FP8-V variant is retired.
 
@@ -155,6 +157,28 @@ like the dense key ranges; a slice keeps at least 256 keys of the longest docume
 partials are FP32. On a row declaring `pair_split`, a causal pair's 2-5 slices run on one more
 work-group than slices when that fits the device's CUs, which the launcher passes in.
 
+Pass `causal` without `cu_seqlens` to mask BSHD operands:
+
+```python
+output = mha_v4(
+    query,  # [batch, Sq, Hq, 256]
+    key,  # [batch, Sk, Hkv, 256]
+    value,
+    *(AttentionFormat.MXFP4,) * 3,
+    causal=True,
+    causal_block=1,  # tokens per block; a query sees all of its own block
+    kv_splits="auto",
+)
+```
+
+The mask is aligned to the bottom right, as flash-attn's: the queries are the last `Sq` positions
+of the keys (of each batch's `seqlens_k`, when given), so query `i` stands at key position
+`p = i + Sk - Sq` and sees keys `[0, (p // causal_block + 1) * causal_block)`. A query before the
+first key outputs 0 with an LSE of `-inf`. The manifest's `mode` 0 rows with `mask` 1 serve it.
+They start their heaviest query tiles first, and `kv_splits` slices each work-group's key walk
+inside the one launch on rows declaring `kv_range`: the operands are packed per tile, so key
+ranges cannot be folded into the batch as for the per-tensor recipes. The partials are BF16.
+
 ## Packed Layouts
 
 MX producers return contiguous raw buffers when the ASM layout is not representable as an ordinary
@@ -199,7 +223,8 @@ Raw callers pass an optional boolean `block_mask`:
 - geometry `block_tile`, defaulting to the recipe's own: on gfx950 256x64 for BF16 and BF16/FP8
   Q/K and 256x128 for the rest, on gfx942 256x64 throughout;
 - gfx950 also ships 64x64 sparse and Sol-Attn rows for FP8, INT8/FP8, BF16, BF16/FP8, MXFP8,
-  FP8/MXFP6, MXFP6, MXFP6/MXFP4, MXFP4 (the MX V rows in FP6-P order) and MXFP6/FP8.
+  FP8/MXFP6, MXFP6, MXFP6/MXFP4, MXFP4 (the MX V rows in FP6-P order) and MXFP6/FP8;
+- gfx942 ships 64x64 sparse and Sol-Attn rows for FP8, INT8/FP8, BF16 and BF16/FP8.
 
 The geometry is a property of the manifest row, so the rows no longer agree on one KV tile per
 arch. Ask `mha_v4_block_tile(mha_v4_operands(...), mode)` or `mha_v4_block_tiles(...)` with the
@@ -297,10 +322,11 @@ require byte-level checks at aligned and ragged sequence lengths, eager/fullgrap
 churn, and downstream-consumer coverage. Kernel performance changes require the relevant retained
 model captures and balanced multi-GPU target-shape benchmarks.
 
-`_VARLEN_CAPABLE_QV` is a claim about the deployed dense objects, keyed on `(q_format, v_format)`
-alone -- a new object for an already-claimed pair inherits the claim without being rebuilt, and
-answers stay plausible because the feature is simply ignored. The suite disassembles every claimed
-row rather than trusting the table. LSE is claimed per row instead, by the manifest's `lse` column.
+`_KEY_LENGTHS_CAPABLE_QV` is a claim about the deployed dense objects, keyed on
+`(q_format, v_format)` alone -- a new object for an already-claimed pair inherits the claim without
+being rebuilt, and answers stay plausible because the feature is simply ignored. The suite
+disassembles every claimed row rather than trusting the table. LSE is claimed per row instead, by
+the manifest's `lse` column.
 
 Key implementation locations:
 

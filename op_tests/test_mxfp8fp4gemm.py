@@ -611,9 +611,10 @@ def test_gemm(
 def main():
     # Whole-op arch gate goes HERE, not inside test_gemm: @benchmark always
     # returns the call-args dict, so an in-fn `return` still emits an args-only row.
-    if get_gfx() not in SUPPORTED_GFX:
+    if get_gfx() not in SUPPORTED_GFX or not aiter.is_gfx1250_asm_supported():
         aiter.logger.warning(
-            "mxfp8fp4 gemm (a8w8/a8w4) unsupported on %s; skipping", get_gfx()
+            "mxfp8fp4 gemm (a8w8/a8w4) requires gfx1250 B0+, got %s; skipping",
+            get_gfx(),
         )
         return
 
