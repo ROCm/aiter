@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Adapted from https://github.com/sgl-project/sglang/pull/49704
+# Vendored from vllm-project/vllm#69191 (rocm_fp8_extend, d4ed640220); modified for
+# aiter: FP8 query with descale, split-KV decode rows, sliding window, D128,
+# graph-safe workspace.
 """Causal FP8 extend (prefill) attention on gfx950 in FlyDSL: head size 64 or 128,
 GQA a power of two up to 32.
 
@@ -13,11 +15,11 @@ The head is handled in 64-dim planes: K and V tiles are stored per plane, QK cha
 one MFMA per plane and PV runs one 32-dim output tile per 32 dims.
 
 One workgroup is 128 // gqa query tokens x one KV head (128 query columns) on 4
-waves (16 tokens at gqa 8). The
-kernel works in transposed form on 32x32x64 scaled FP8 MFMAs: S^T = K Q^T per 128-key
-tile, with Q^T held in registers. P is FP8 e4m3, encoded against the running row
-maximum m with P(m) = 2^bias, and feeds the PV MFMA directly; the row sums come from
-the same P bytes, so keys whose P rounds to zero drop out of numerator and denominator.
+waves (16 tokens at gqa 8). The kernel works in transposed form on 32x32x64 scaled FP8
+MFMAs: S^T = K Q^T per 128-key tile, with Q^T held in registers. P is FP8 e4m3,
+encoded against the running row maximum m with P(m) = 2^bias, and feeds the PV MFMA
+directly; the row sums come from the same P bytes, so keys whose P rounds to zero drop
+out of numerator and denominator.
 
 The query is FP8 e4m3 with a per-tensor descale, and P is either e4m3(exp2(s c + bias - m))
 (exp2 + RNE e4m3), or, with `exp_free`, the e4m3 code 8 z + 56 for z = log2(P),
@@ -38,16 +40,20 @@ import flydsl.expr as fx
 import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl._mlir.dialects import rocdl as _rocdl
 from flydsl.expr import arith, range_constexpr
 from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.kernels import buffer_ops
+from aiter.ops.flydsl.kernels.communication_ops_utils import wave_uniform_i32
+from aiter.ops.flydsl.kernels.kernels_common import LOG2E, ceildiv
 from aiter.ops.flydsl.kernels.tensor_shim import (
     _run_compiled,
     _to_raw,
     buf_base_i64,
+    buf_copy_load,
+    buf_copy_store,
     current_raw_stream,
+    ptr_buf_tensor,
 )
 from aiter.utility.graph_alloc import persistent_alloc, relaxed_capture_mode
 
@@ -55,7 +61,6 @@ PLANE = 64  # head dims per K / V plane (one 32x32x64 QK MFMA)
 NW = 4  # waves per workgroup
 TILE = 128  # keys per tile
 PAGE = 16  # rows per LDS-DMA block
-LOG2E = 1.4426950408889634
 LOG2_448 = math.log2(448.0)  # P = 448 at the running maximum: the largest e4m3
 CODE_PER_OCTAVE = 8.0
 CODE_ONE = 56.0  # e4m3 code of 1.0
@@ -63,10 +68,6 @@ MAX_CODE_BIAS = (126.0 - CODE_ONE) / CODE_PER_OCTAVE  # code 126 = 448
 # log2 of P at the running maximum (P is 256 there, as in FA3's FP8 path).
 P_MAX_LOG2 = 8.0
 NO_REF = -1.0e30  # reference of a column that has only seen masked keys
-
-
-def _f32(v):
-    return arith.constant(float(v), type=T.f32)
 
 
 def _i32c(v):
@@ -81,27 +82,44 @@ def _cat(a, b, n, dt=fx.Int32):
     return _to_raw(_vec(a, n, dt).shuffle(_vec(b, n, dt), list(range(2 * n))))
 
 
+# Raw op: no stable wrapper for v_permlane32_swap (not in fx.rocdl.__all__ at flydsl
+# 0.5.x). The stable alternative, fx.gpu.shuffle_xor, goes through ds_bpermute/ds_swizzle.
+# Used only by the rescale branch.
 def _allreduce32(x_f32):
     """Max of x over lanes l and l ^ 32: permlane32_swap(x, x) returns {own, partner}
     in some order per lane."""
-    i32 = ir.IntegerType.get_signless(32)
+    i32 = fx.Int32.ir_type
     pair = ir.Type.parse("!llvm.struct<(i32, i32)>")
-    raw = arith.bitcast(T.i32, _to_raw(x_f32))
-    sw = _rocdl.permlane32_swap(pair, raw, raw, False, True)
-    a = arith.bitcast(T.f32, llvm.extractvalue(i32, sw, [0]))
-    b = arith.bitcast(T.f32, llvm.extractvalue(i32, sw, [1]))
-    return arith.maximumf(a, b)
+    raw = fx.Float32(x_f32).bitcast(fx.Int32).ir_value()
+    sw = fx.rocdl.permlane32_swap(pair, raw, raw, False, True)
+    a = fx.Int32(llvm.extractvalue(i32, sw, [0])).bitcast(fx.Float32)
+    b = fx.Int32(llvm.extractvalue(i32, sw, [1])).bitcast(fx.Float32)
+    return fx.max(a, b)
+
+
+# Raw op: fx.rocdl.exp2 is the bare v_exp_f32 (not in fx.rocdl.__all__); fx.math.exp2
+# lowers to llvm.exp2 with denormal handling, extra VALU on a VALU-issue-bound loop, and
+# Numeric.exp2 is deprecated.
+def _exp2(x):
+    return fx.Float32(fx.rocdl.exp2(fx.Float32.ir_type, fx.Float32(x).ir_value()))
 
 
 def _cvt_u8(x_f32, byte, old):
     """v_cvt_pk_u8_f32: byte `byte` of old <- saturate_u8(round(x))."""
+    # Raw intrinsic: no fx or fx.rocdl wrapper for v_cvt_pk_u8_f32 (checked at flydsl
+    # 0.5.x). exp_free needs this exact instruction: it rounds and saturates the float
+    # code 8 log2(P) + 56 to an e4m3 byte, with no exp2 or fp8 conversion per score.
     return llvm.call_intrinsic(
         T.i32, "llvm.amdgcn.cvt.pk.u8.f32", [x_f32, _i32c(byte), old], [], []
     )
 
 
 def _mul_legacy(a, b):
-    """v_mul_legacy_f32: a target intrinsic, so it is not packed into v_pk_mul_f32,
+    """Raw intrinsic: no fx op for v_mul_legacy_f32. A Float32 multiply is packed into
+    v_pk_mul_f32 and the hazard recognizer does not see it read fresh MFMA accumulators;
+    the target intrinsic avoids both.
+
+    v_mul_legacy_f32: a target intrinsic, so it is not packed into v_pk_mul_f32,
     and the hazard recognizer sees it (it may read fresh MFMA accumulators)."""
     return llvm.call_intrinsic(T.f32, "llvm.amdgcn.fmul.legacy", [a, b], [], [])
 
@@ -117,16 +135,19 @@ def _scale_np(vec_raw, n, a):
 
 
 def _tree_max(vals):
-    """Max of a list of raw f32 (pairwise; the compiler folds it into v_max3)."""
+    """Max of a list of f32 (pairwise; the compiler folds it into v_max3)."""
     vals = list(vals)
     while len(vals) > 1:
-        nxt = [arith.maximumf(vals[i], vals[i + 1]) for i in range(0, len(vals) - 1, 2)]
+        nxt = [fx.max(vals[i], vals[i + 1]) for i in range(0, len(vals) - 1, 2)]
         if len(vals) % 2:
             nxt.append(vals[-1])
         vals = nxt
     return vals[0]
 
 
+# Raw LLVM alias-scope metadata: fx has no alias/noalias attribute on loads, and
+# generic_load and the LDS copy atoms accept none. The scopes let the backend wait for
+# the DMA of the stage being read only (one vmcnt(0) less per dynamic-stage loop).
 def _scope_kwargs(scopes, sc):
     """Alias / noalias scopes for an access to LDS stage sc (None: no metadata)."""
     if sc is None:
@@ -139,6 +160,10 @@ def _scope_kwargs(scopes, sc):
     }
 
 
+# Raw inline asm: no fx scalar clamp. fx.max/fx.min on a wave-uniform i32 lower to
+# v_med3_i32 in a VGPR, which moves the K/V descriptor bound into a VGPR and the DMA
+# into a readfirstlane waterfall (the blk_rows clamp measured 127 -> 17
+# v_readfirstlane after being made uniform). s_max_i32/s_min_i32 keep it in an SGPR.
 def _sclamp16(x):
     """clamp(x, 0, 16) for a wave-uniform i32 on the scalar unit."""
     return llvm.InlineAsmOp(
@@ -147,10 +172,6 @@ def _sclamp16(x):
         "s_max_i32 $0, $1, 0\n\ts_min_i32 $0, $0, 16",
         "=&s,s,~{scc}",
     ).result
-
-
-def _uniform(x):
-    return fx.Int32(_rocdl.readfirstlane(T.i32, _to_raw(fx.Int32(x))))
 
 
 @functools.lru_cache(maxsize=64)
@@ -167,19 +188,20 @@ def _launcher(
     exp_free,
     gqa,
     hd,
-    nbuf=3,
-    device=0,
+    nbuf,
+    device,
 ):
-    # hk: KV heads; kv_s0 / kv_s1 / kv_sh: page, row and head strides of the cache
-    # (bytes); logb: binary-search depth over the requests; ppb: 16-row blocks per page;
-    # window: sliding window (0 = none), query p sees keys p - window + 1 .. p;
-    # exp_free: Mitchell codes instead of exp2 + RNE e4m3 for P;
-    # gqa: query heads per KV head (a power of two <= 32, so a wave's 32 columns hold
-    # 32 // gqa tokens x gqa heads); hd: head size (64 or 128);
-    # nbuf: LDS stages; tile j + nbuf - 1 is DMA'd while tile j is computed.
-    # device: not read by the kernel; it keys the cache so each device gets its own
-    # launcher and compiled handle (_run_compiled caches the handle on the launcher,
-    # and a handle reused on another device does not launch).
+    """hk: KV heads; kv_s0 / kv_s1 / kv_sh: page, row and head strides of the cache
+    (bytes); logb: binary-search depth over the requests; ppb: 16-row blocks per page;
+    window: sliding window (0 = none), query p sees keys p - window + 1 .. p;
+    exp_free: Mitchell codes instead of exp2 + RNE e4m3 for P;
+    gqa: query heads per KV head (a power of two <= 32, so a wave's 32 columns hold
+    32 // gqa tokens x gqa heads); hd: head size (64 or 128);
+    nbuf: LDS stages; tile j + nbuf - 1 is DMA'd while tile j is computed.
+    device: not read by the kernel; it keys the cache so each device gets its own
+    launcher and compiled handle (_run_compiled caches the handle on the launcher,
+    and a handle reused on another device does not launch).
+    """
     NBUF = nbuf
     BQ = NW * 32 // gqa  # query tokens per workgroup
     NPL = hd // PLANE  # K / V planes
@@ -230,7 +252,7 @@ def _launcher(
     ):
         pid = fx.block_idx.x
         tid = fx.thread_idx.x
-        wave = _uniform(tid // 64)
+        wave = wave_uniform_i32(tid // 64)
         lane = tid % 64
         col = lane % 32
         hl = lane // 32
@@ -244,18 +266,14 @@ def _launcher(
         qb = nqb - 1 - pid // hk
         ksp = (ps // hk) % nsplit
 
-        cu_r = buffer_ops.create_buffer_resource(cuq, max_size=True)
-        sl_r = buffer_ops.create_buffer_resource(seqlens, max_size=True)
+        cu_t = fx.rocdl.make_buffer_tensor(cuq)
+        sl_t = fx.rocdl.make_buffer_tensor(seqlens)
         bt_r = buffer_ops.create_buffer_resource(table, max_size=True)
-        sc_r = [
-            buffer_ops.create_buffer_resource(x, max_size=True) for x in (qd, kd, vd)
-        ]
-        ws_r = buffer_ops.create_buffer_resource(ws, max_size=True)
+        sc_t = [fx.rocdl.make_buffer_tensor(x) for x in (qd, kd, vd)]
+        ws_v = ptr_buf_tensor(buf_base_i64(ws), fx.Float32)
 
-        def sload(r, i):
-            return fx.Int32(
-                buffer_ops.buffer_load(r, i, vec_width=1, dtype=T.i32, is_scalar=True)
-            )
+        def sload(t, i):
+            return fx.rocdl.s_buffer_load(fx.get_iter(t), i)
 
         # request owning q-block qb in the grid numbering cu_q[s] // BQ + s
         lo = fx.Int32(0)
@@ -263,14 +281,14 @@ def _launcher(
         for _ in range_constexpr(logb):
             mid = (lo + hi) // 2
             go = lo < hi
-            val = sload(cu_r, mid) // BQ + mid
+            val = sload(cu_t, mid) // BQ + mid
             lo = (go & (val <= qb)).select(mid + 1, lo)
             hi = (go & (val > qb)).select(mid, hi)
         seq = lo - 1
         seq = (seq > 0).select(seq, fx.Int32(0))
         seq = in_split.select(ps // hk // nsplit, seq)
-        q_start = sload(cu_r, seq)
-        q_len = sload(cu_r, seq + 1) - q_start
+        q_start = sload(cu_t, seq)
+        q_len = sload(cu_t, seq + 1) - q_start
         local = in_split.select(fx.Int32(0), qb - (q_start // BQ + seq))
         # A slot not serving its row (a split slot of a non-decode row, or the
         # q-block of a decode row when the split slots take it) runs as a q-block
@@ -282,11 +300,9 @@ def _launcher(
         # every key tile four ways (32 keys each); the partial softmax states are
         # merged through LDS at the end. Workgroup-uniform.
         dec = valid & (q_len == 1)
-        seq_len = sload(sl_r, seq)
+        seq_len = sload(sl_t, seq)
         ctx = seq_len - q_len
-        q_scale, k_descale, v_descale = [
-            arith.bitcast(T.f32, _to_raw(sload(r, 0))) for r in sc_r
-        ]
+        q_scale, k_descale, v_descale = [sload(r, 0).bitcast(fx.Float32) for r in sc_t]
         # Non-empty splits of the row (the arrival count), from its tile range
         # [tw0, cdiv(seq_len, TILE)); slots past it, and skipped slots, do nothing.
         # Clamped to the launched slots: the host sized split_tiles from max_seqlen_k,
@@ -296,7 +312,7 @@ def _launcher(
         if fx.const_expr(window):
             tw0 = ctx - (window - 1)
             tw0 = (tw0 > 0).select(tw0, fx.Int32(0)) // TILE
-        nsr = ((seq_len + TILE - 1) // TILE - tw0 + split_tiles - 1) // split_tiles
+        nsr = ceildiv(ceildiv(seq_len, TILE) - tw0, split_tiles)
         nsr = (nsr > 1).select(nsr, fx.Int32(1))
         nsr = (nsr < nsplit).select(nsr, nsplit)
         nsr = in_split.select(nsr, fx.Int32(1))
@@ -311,7 +327,7 @@ def _launcher(
 
         def body(dec_mode):
             blk_end = (local * BQ + BQ < q_len).select(local * BQ + BQ, q_len)
-            n_tiles = (ctx + blk_end + TILE - 1) // TILE
+            n_tiles = ceildiv(ctx + blk_end, TILE)
             n_tiles = valid.select(n_tiles, fx.Int32(0))
             # tiles below `interior` are visible to every query of the block: no masks
             interior = (ctx + local * BQ + 1) // TILE
@@ -328,7 +344,7 @@ def _launcher(
                 lo_page = lo_key // PAGE
                 lo_full = ctx + blk_end - window
                 lo_full = (lo_full > 0).select(lo_full, fx.Int32(0))
-                lo_full = (lo_full + TILE - 1) // TILE
+                lo_full = ceildiv(lo_full, TILE)
             else:
                 t0 = fx.Int32(0)
                 lo_full = fx.Int32(0)
@@ -358,18 +374,21 @@ def _launcher(
             # The clamp lowers to v_med3 (no scalar form); a VGPR bound puts the Q and
             # O descriptors in VGPRs and every access in a readfirstlane waterfall.
             # The value derives from pid and scalar loads only, so it is wave-uniform.
-            blk_rows = _uniform(blk_rows)
+            blk_rows = wave_uniform_i32(blk_rows)
             blk_tok = fx.Int64(q_start) + fx.Int64(local * BQ)
             q_base = buf_base_i64(q)
-            q_rs = buffer_ops.create_buffer_resource_from_addr(
-                _to_raw(q_base + blk_tok * fx.Int64(q_s0)),
-                num_records_bytes=_to_raw(fx.Int64(blk_rows) * fx.Int64(q_s0)),
+            q_v = ptr_buf_tensor(
+                q_base + blk_tok * fx.Int64(q_s0),
+                fx.Int32,
+                unit_elems=4,
+                unit_stride=1,
+                num_records_bytes=fx.Int64(blk_rows) * fx.Int64(q_s0),
             )
             wave_q = fx.Int32(0) if dec_mode else wave
             tok_b = wave_q * (32 // gqa) + col // gqa  # token within the block
             tok = local * BQ + tok_b
             head = h * gqa + col % gqa
-            # q is FP8 e4m3 (true q = fp8 * q_scale); no BF16-q path exists here.
+            # q is FP8 e4m3 (true q = fp8 * q_scale).
             # The FP8 bytes are the QK MFMA operand as given (no second rounding).
             # c = q_descale k_descale 8 log2(e) scale splits into the E8M0 B scale
             # 2^e, e = floor(log2 c), and the residual q_res = c 2^-e in [1, 2),
@@ -379,30 +398,17 @@ def _launcher(
             q_off = (tok_b * q_s0 + head * hd + hl * 32) // 4
             qw = []
             for i4 in range_constexpr(2 * NPL):
-                v4 = _vec(
-                    buffer_ops.buffer_load(
-                        q_rs,
-                        q_off + 4 * i4 + (i4 // 2) * 8,
-                        vec_width=4,
-                        dtype=T.i32,
-                    ),
-                    4,
-                    fx.Int32,
+                v4 = buf_copy_load(
+                    q_v, q_off + 4 * i4 + (i4 // 2) * 8, fx.Int32, unit_elems=4
                 )
                 qw.extend(_to_raw(v4[e]) for e in range(4))
-            c_t = arith.mulf(arith.mulf(k_descale, _f32(code_scale)), q_scale)
-            t_bits = arith.bitcast(T.i32, c_t)
-            e_q = arith.subi(
-                arith.andi(arith.shrui(t_bits, _i32c(23)), _i32c(255)), _i32c(127)
-            )
-            e_q = arith.maxsi(arith.minsi(e_q, _i32c(126)), _i32c(-126))
-            q_res = arith.mulf(
-                c_t,
-                arith.bitcast(
-                    T.f32, arith.shli(arith.subi(_i32c(127), e_q), _i32c(23))
-                ),
-            )
-            q_sb = arith.addi(_i32c(127), e_q)
+            c_t = k_descale * fx.Float32(code_scale) * q_scale
+            t_bits = c_t.bitcast(fx.Int32)
+            e_q = ((t_bits >> 23) & 255) - 127
+            e_q = fx.max(fx.min(e_q, fx.Int32(126)), fx.Int32(-126))
+            # raw: both feed the hot loop's raw operand lists (fma intrinsic, MFMA scale)
+            q_res = _to_raw(c_t * ((fx.Int32(127) - e_q) << 23).bitcast(fx.Float32))
+            q_sb = _to_raw(fx.Int32(127) + e_q)
             qf = [
                 _to_raw(
                     fx.Vector.from_elements(
@@ -417,6 +423,7 @@ def _launcher(
             v_base = buf_base_i64(v)
 
             # one alias scope per LDS stage: reads of stage s wait only for the DMA into s
+            # (raw alias-scope metadata, see _scope_kwargs)
             _scopes = ir.Attribute.parse(
                 "["
                 + ", ".join(
@@ -431,15 +438,21 @@ def _launcher(
             def _scope_kw(sc):
                 return _scope_kwargs(_sc, sc)
 
+            # LDS offsets are hand-written, not a composed swizzle layout: the XOR swizzle
+            # must agree between the DMA lane map (swz_w, swz_wk), the K reads (swz_k) and
+            # the transposed V reads (swz_v), and buffer-to-LDS DMA fixes lane l at
+            # M0 + 16 l, so a layout form would have to keep that per-lane address.
+            # idx2crd-based layouts in hot loops regressed 9-38% elsewhere in aiter.
+            # Deferred.
             # loader: wave w fills rows 16 (2 w + n) .. + 15 of a tile's K and V; lane ->
             # row 16 n + lane // 4, physical chunk lane % 4 holding logical chunk
             # (lane % 4) ^ swizzle(row). K rows use the swz_k formula of the K reads below,
             # V rows swizzle for the transposed V reads.
             swz_w = ((lane // 8) + 2 * (lane // 32)) % 4
-            lc_w = fx.Int32(arith.xori(_to_raw(lane % 4), _to_raw(swz_w)))
+            lc_w = (lane % 4) ^ swz_w
             row_w = lane // 4
             swz_wk = (row_w + row_w // 4) % 4
-            lc_wk = fx.Int32(arith.xori(_to_raw(lane % 4), _to_raw(swz_wk)))
+            lc_wk = (lane % 4) ^ swz_wk
             # The head offset goes into the descriptor base: in the cache layout the head
             # stride exceeds the row stride, and the per-block bound covers rows only.
             voff_b = ((lane // 4) * s1w + lc_w * 4) * 4
@@ -447,6 +460,9 @@ def _launcher(
             h_off = fx.Int64(h) * fx.Int64(kv_sh)
 
             def pages(tile):
+                # Kept on buffer_ops: tile_barrier's vmcnt((NBUF - 2) * step_vm) counts
+                # exactly these loads (one buffer_load_dword per id); the fx.copy form
+                # was not verified to keep the count and the immediates.
                 # Page ids of this wave's two 16-row blocks of `tile`, clamped to the
                 # request; vector loads with a uniform address (a scalar load after LDS
                 # DMAs gets a conservative vmcnt(0)). Blocks 2 k and 2 k + 1 share a page
@@ -466,7 +482,7 @@ def _launcher(
                     )
                 return ids
 
-            wave_lds = _uniform(wave * 2048)
+            wave_lds = wave_uniform_i32(wave * 2048)
 
             def issue_dma(tile, stage_off, ids, sc):
                 # LDS DMA: lane l of instruction (K or V, block n) lands at M0 + 16 l.
@@ -477,9 +493,9 @@ def _launcher(
                     # 2 k + 1 is the next 16 rows of the same page
                     pi = tile * 8 + wave * 2
                     pc = (pi < last_page).select(pi, last_page)
-                    o0 = fx.Int64(_uniform(ids[0])) * fx.Int64(kv_s0) + fx.Int64(
-                        (pc % ppb) * (PAGE * kv_s1)
-                    )
+                    o0 = fx.Int64(wave_uniform_i32(ids[0])) * fx.Int64(
+                        kv_s0
+                    ) + fx.Int64((pc % ppb) * (PAGE * kv_s1))
                     sub_off = [o0, o0 + fx.Int64(PAGE * kv_s1)]
                 for n in range_constexpr(2):
                     nv = seq_len - (tile * 8 + wave * 2 + n) * PAGE
@@ -495,6 +511,10 @@ def _launcher(
                         # plane pl: the rows' bytes PLANE pl .., stored as its own
                         # [TILE, PLANE] tile
                         for n in range_constexpr(2):
+                            # Kept on buffer_ops: the descriptor is built per DMA block
+                            # from a runtime base and bound; the stable make_buffer_ptr
+                            # + get_buffer_rsrc path goes through a different pointer
+                            # construction and was not compared against this ISA.
                             rs = buffer_ops.create_buffer_resource_from_addr(
                                 _to_raw(
                                     base
@@ -502,7 +522,7 @@ def _launcher(
                                     + (
                                         sub_off[n]
                                         if ppb > 1
-                                        else fx.Int64(_uniform(ids[n]))
+                                        else fx.Int64(wave_uniform_i32(ids[n]))
                                         * fx.Int64(kv_s0)
                                     )
                                 ),
@@ -511,7 +531,11 @@ def _launcher(
                             dst = wave_lds + (
                                 stage_off + (ui * NPL + pl) * (TILE * PLANE) + n * 1024
                             )
-                            _rocdl.raw_ptr_buffer_load_lds(
+                            # Raw op: the stable LDS-DMA atoms (fx.rocdl.BufferCopyLDS128b)
+                            # add their own vmcnt wait; tile_barrier replaces it with an
+                            # exact count (step_vm). Lane l lands at M0 + 16 l from the
+                            # wave-uniform wave_lds base.
+                            fx.rocdl.raw_ptr_buffer_load_lds(
                                 rs,
                                 fx.to_llvm_ptr(lptr + fx.Int64(dst)),
                                 _i32c(16),
@@ -525,9 +549,7 @@ def _launcher(
             # swz_k(row) = (row + row // 4) % 4, as the loader's swz_wk
             swz_k = (col + col // 4) % 4
             k_rd = [
-                col * PLANE
-                + fx.Int32(arith.xori(_to_raw(fx.Int32(2) * hl + u), _to_raw(swz_k)))
-                * 16
+                col * PLANE + ((fx.Int32(2) * hl + u) ^ swz_k) * 16
                 for u in range_constexpr(2)
             ]
             # transposed V reads: lane (G, i) of read r addresses key
@@ -541,14 +563,13 @@ def _launcher(
             v_rd = [
                 (NPL + dt // 2) * (TILE * PLANE)
                 + key0 * PLANE
-                + fx.Int32(arith.xori(_to_raw(2 * (dt % 2) + gq % 2), _to_raw(swz_v)))
-                * 16
+                + ((2 * (dt % 2) + gq % 2) ^ swz_v) * 16
                 + (li % 2) * 8
                 for dt in range_constexpr(NDT)
             ]
 
-            zero16 = _to_raw(fx.full(16, 0.0, fx.Float32))
-            zero4 = _to_raw(fx.full(4, 0.0, fx.Float32))
+            zero16 = _to_raw(fx.Vector.filled(16, 0.0, fx.Float32))
+            zero4 = _to_raw(fx.Vector.filled(4, 0.0, fx.Float32))
             # Row sums on one 16x16x128 MFMA per 64 keys: lane l's 32 P bytes are read as
             # column l % 16, k-group l // 16, so the group parity is the column half; A row
             # i keeps (ones) only the groups of parity (i // 4) % 2, which puts column
@@ -560,6 +581,10 @@ def _launcher(
                 )
             )
 
+            # Raw MFMA: the stable path is fx.make_mma_atom(fx.rocdl.cdna4.MFMA_Scale(...))
+            # + fx.gemm(..., scale_a=, scale_b=) over rmem fragments. Not adopted: the
+            # kernel is VALU-issue-bound and the atom form was not compared against this
+            # main-loop ISA.
             def mfma16(a, b, acc):
                 return fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
                     T.vec(4, T.f32), [a, b, acc, 0, 0, 0, s127, 0, s127]
@@ -584,6 +609,9 @@ def _launcher(
                     mt = wave if dec_mode else si * mts + t
                     kp = []
                     for pl in range_constexpr(NPL):
+                        # Raw llvm.load: fx.generic_load takes no alias_scopes/noalias_scopes
+                        # (see _scope_kwargs); alignment=16 keeps the 16-byte vector LDS
+                        # read.
                         parts = [
                             llvm.load(
                                 T.vec(4, T.i32),
@@ -616,18 +644,7 @@ def _launcher(
                 for t in range_constexpr(nmt):
                     mt = wave if dec_mode else si * mts + t
                     x = _vec(s[t], 16)
-                    x = [
-                        fx.Float32(
-                            llvm.call_intrinsic(
-                                T.f32,
-                                "llvm.fma.f32",
-                                [_to_raw(x[r]), q_res, _to_raw(mref)],
-                                [],
-                                [],
-                            )
-                        )
-                        for r in range(16)
-                    ]
+                    x = [fx.math.fma(x[r], q_res, mref) for r in range(16)]
                     if fx.const_expr(masked):
                         lim = qpos - j * TILE - 4 * hl - 32 * mt
                         for r in range_constexpr(16):
@@ -635,47 +652,42 @@ def _launcher(
                             ok = kr <= lim
                             if fx.const_expr(window and masked != "causal"):
                                 ok = ok & (kr >= lim - (window - 1))
-                            flat.append(_to_raw(ok.select(x[r], ninf)))
+                            flat.append(ok.select(x[r], ninf))
                     else:
-                        flat.extend(_to_raw(x[r]) for r in range(16))
+                        flat.extend(x[r] for r in range(16))
                 mx = _tree_max(flat)
-                need = arith.cmpf(arith.CmpFPredicate.OGT, mx, _to_raw(thr))
-                vote = fx.Int64(_rocdl.ballot(T.i64, need))
+                need = mx > fx.Float32(thr)
+                # Raw op: no stable ballot wrapper (fx.rocdl.ballot is outside
+                # fx.rocdl.__all__ at flydsl 0.5.x). The vote lets the whole wave skip
+                # the rare rescale.
+                vote = fx.Int64(fx.rocdl.ballot(T.i64, need.ir_value()))
                 # rare: llvm.expect(false) lets block placement move the rescale out of
-                # line, so the common path falls through
+                # line, so the common path falls through; llvm.intr_expect has no fx
+                # wrapper.
                 hit = fx.Boolean(
                     llvm.intr_expect(
                         _to_raw(vote != fx.Int64(0)),
-                        arith.constant(0, type=ir.IntegerType.get_signless(1)),
+                        fx.Boolean(False).ir_value(),
                     )
                 )
                 if hit:
                     # Shift by d = new max - reference (code units). A column that
                     # has only seen masked keys (thr = NO_REF) takes its first finite
                     # maximum as the reference, in either direction.
-                    mxa = _allreduce32(_to_raw(mx))
-                    ini = arith.cmpf(
-                        arith.CmpFPredicate.OGT, _to_raw(thr), _f32(-1.0e29)
+                    mxa = _allreduce32(mx)
+                    ini = fx.Float32(thr) > fx.Float32(-1.0e29)
+                    fin = mxa > fx.Float32(-1.0e29)
+                    d8 = mxa - fx.Float32(code_ref)
+                    d8 = ini.select(
+                        fx.max(d8, fx.Float32(0.0)), fin.select(d8, fx.Float32(0.0))
                     )
-                    fin = arith.cmpf(arith.CmpFPredicate.OGT, mxa, _f32(-1.0e29))
-                    d8 = arith.subf(mxa, _f32(code_ref))
-                    d8 = arith.select(
-                        ini,
-                        arith.maximumf(d8, _f32(0.0)),
-                        arith.select(fin, d8, _f32(0.0)),
-                    )
-                    alpha = arith.select(
-                        ini,
-                        fx.rocdl.exp2(T.f32, arith.mulf(d8, _f32(-1.0 / cpo))),
-                        _f32(1.0),
-                    )
-                    thr = arith.select(
-                        arith.ori(ini, fin), _f32(code_ref), _f32(NO_REF)
-                    )
-                    mref = arith.subf(_to_raw(mref), d8)
-                    flat = [arith.subf(_to_raw(x), d8) for x in flat]
-                    l_run = _scale_np(l_run, 2, alpha)
-                    o_acc = [_scale_np(o, 16, alpha) for o in o_acc]
+                    alpha = ini.select(_exp2(d8 * (-1.0 / cpo)), fx.Float32(1.0))
+                    thr = (ini | fin).select(fx.Float32(code_ref), fx.Float32(NO_REF))
+                    mref = fx.Float32(mref) - d8
+                    flat = [x - d8 for x in flat]
+                    alpha_raw = alpha.ir_value()
+                    l_run = _scale_np(l_run, 2, alpha_raw)
+                    o_acc = [_scale_np(o, 16, alpha_raw) for o in o_acc]
                 words = []
                 if fx.const_expr(exp_free):
                     fx.rocdl.sched_barrier(0)
@@ -690,22 +702,27 @@ def _launcher(
                         for i in range_constexpr(len(flat) // 2)
                     ]
                     for t in range_constexpr(nmt):
-                        ps = []
+                        pv = []
                         for r in range_constexpr(0, 16, 2):
                             z = zs[t * 8 + r // 2]
-                            ps.append(_to_raw(fx.rocdl.exp2(T.f32, _to_raw(z[0]))))
-                            ps.append(_to_raw(fx.rocdl.exp2(T.f32, _to_raw(z[1]))))
+                            pv.append(_to_raw(_exp2(z[0])))
+                            pv.append(_to_raw(_exp2(z[1])))
                         for w4 in range_constexpr(4):
-                            lo_w = _rocdl.cvt_pk_fp8_f32(
+                            # Raw op: Float32.to(Float8E4M3FN) converts one value per
+                            # instruction; v_cvt_pk_fp8_f32 packs two scores per
+                            # instruction into one half of a dword and keeps the other
+                            # half through the old operand. Not in fx.rocdl.__all__. The
+                            # poison operand is a don't-care (fx has no poison value).
+                            lo_w = fx.rocdl.cvt_pk_fp8_f32(
                                 T.i32,
-                                ps[4 * w4],
-                                ps[4 * w4 + 1],
+                                pv[4 * w4],
+                                pv[4 * w4 + 1],
                                 llvm.mlir_poison(T.i32),
                                 False,
                             )
                             words.append(
-                                _rocdl.cvt_pk_fp8_f32(
-                                    T.i32, ps[4 * w4 + 2], ps[4 * w4 + 3], lo_w, True
+                                fx.rocdl.cvt_pk_fp8_f32(
+                                    T.i32, pv[4 * w4 + 2], pv[4 * w4 + 3], lo_w, True
                                 )
                             )
                 if fx.const_expr(dec_mode):
@@ -736,8 +753,12 @@ def _launcher(
                                 + v_rd[dt]
                                 + (64 * ks + 32 * (r // 2) + 16 * (r % 2)) * PLANE
                             )
+                            # Raw op: the stable transposed LDS read
+                            # (fx.rocdl.cdna4.LDSReadTrans8_64b copy atom) cannot carry
+                            # alias scopes; this issues ds_read_b64_tr_b8 directly so the
+                            # stage-scoped waits still apply.
                             rd.append(
-                                _rocdl.ds_read_tr8_b64(
+                                fx.rocdl.ds_read_tr8_b64(
                                     T.vec(2, T.i32),
                                     fx.to_llvm_ptr(lptr + fx.Int64(off)),
                                     **_scope_kw(sc),
@@ -748,10 +769,8 @@ def _launcher(
                 # The row sum is carried as a pair (element 1 stays 0): as a lone scalar
                 # in the loop state, register allocation spills at 4 waves / SIMD.
                 lv = _vec(l_run, 2)
-                l_new = arith.addf(_to_raw(lv[0]), _to_raw(_vec(lt, 4)[0]))
-                l_run = _to_raw(
-                    fx.Vector.from_elements([fx.Float32(l_new), lv[1]], fx.Float32)
-                )
+                l_new = lv[0] + _vec(lt, 4)[0]
+                l_run = _to_raw(fx.Vector.from_elements([l_new, lv[1]], fx.Float32))
                 return o_new, mref, thr, l_run
 
             # VMEM ops a step issues: page-id loads, then K/V DMAs (2 blocks x planes)
@@ -763,9 +782,14 @@ def _launcher(
                 # prologue one more page-id load trails, which only over-waits). Then a
                 # bare s_barrier (gpu.barrier's release fence would also wait for the
                 # DMAs just issued).
+                # fx.rocdl.sched_barrier(0) is not exported in fx.rocdl.__all__ at flydsl
+                # 0.5.x; it keeps the scheduler from moving the DMA/MFMA groups across
+                # the barrier, and no stable equivalent exists. The bare s_barrier below
+                # is likewise raw: fx.gpu.barrier adds workgroup fences that would also
+                # wait for the DMAs just issued.
                 fx.rocdl.sched_barrier(0)
                 fx.rocdl.s_waitcnt(vmcnt=vm)
-                _rocdl.s_barrier()
+                fx.rocdl.s_barrier()
                 fx.rocdl.sched_barrier(0)
 
             def step(j, st, stage, masked, dec_mode=False):
@@ -790,6 +814,9 @@ def _launcher(
                     o_acc, mref, thr, l_run = softmax_step(
                         ja, stage_off, si, o_acc, mref, thr, l_run, masked, sc, dec_mode
                     )
+                # Loop state is passed as raw SSA values on purpose: the row sum is a
+                # vec2 and the accumulators vec16 so the allocator does not spill at 4
+                # waves/SIMD; typed re-wrapping per iteration was not re-measured.
                 return (
                     [_to_raw(x) for x in o_acc]
                     + [_to_raw(mref), _to_raw(thr), _to_raw(l_run)]
@@ -803,8 +830,11 @@ def _launcher(
 
             def run_tiles(dec_mode):
                 # code offset 0 until a column's first finite maximum sets its reference
-                init = [zero16] * NDT + [_f32(0.0)] + [_f32(NO_REF)]
-                init = init + [_to_raw(fx.full(2, 0.0, fx.Float32))] + ids0
+                init = [zero16] * NDT + [
+                    _to_raw(fx.Float32(0.0)),
+                    _to_raw(fx.Float32(NO_REF)),
+                ]
+                init = init + [_to_raw(fx.Vector.filled(2, 0.0, fx.Float32))] + ids0
                 # tiles counted from t0: [0, nlo) window-masked (rounded up to whole stage
                 # groups), [nlo, n_in) unmasked in groups of NBUF with static LDS stages then
                 # the rest with dynamic stages, [n_in, nt) causal-masked
@@ -815,35 +845,38 @@ def _launcher(
                 if fx.const_expr(window):
                     nlo = lo_full - t0
                     nlo = (nlo > 0).select(nlo, fx.Int32(0))
-                    nlo = (nlo + NBUF - 1) // NBUF * NBUF
+                    nlo = ceildiv(nlo, NBUF) * NBUF
                     nlo = (nlo < nt).select(nlo, nt)
                     n_in = (n_in > nlo).select(n_in, nlo)
                     for jj, st in range(0, nlo, 1, init=init):  # type: ignore[call-overload]
-                        j = fx.Int32(arith.index_cast(T.i32, _to_raw(jj)))
+                        j = fx.Int32(jj)
                         fin_lo = yield step(j, st, None, True, dec_mode)
                     init = list(fin_lo)
                 else:
                     nlo = fx.Int32(0)
                 ngr = (n_in - nlo) // NBUF
                 for gi, st in range(0, ngr, 1, init=init):  # type: ignore[call-overload]
-                    j0 = nlo + fx.Int32(arith.index_cast(T.i32, _to_raw(gi))) * NBUF
+                    j0 = nlo + fx.Int32(gi) * NBUF
                     for u in range_constexpr(NBUF - 1):
                         st = step(j0 + u, st, u, False, dec_mode)
                     fin0 = yield step(j0 + NBUF - 1, st, NBUF - 1, False, dec_mode)
                 for jj, st in range(nlo + ngr * NBUF, n_in, 1, init=list(fin0)):  # type: ignore[call-overload]
-                    j = fx.Int32(arith.index_cast(T.i32, _to_raw(jj)))
+                    j = fx.Int32(jj)
                     fin = yield step(j, st, None, False, dec_mode)
                 for jj, st in range(0, nt - n_in, 1, init=list(fin)):  # type: ignore[call-overload]
-                    j = n_in + fx.Int32(arith.index_cast(T.i32, _to_raw(jj)))
+                    j = n_in + fx.Int32(jj)
                     fin2 = yield step(
                         j, st, None, "causal" if window else True, dec_mode
                     )
                 return fin2
 
             o_base = buf_base_i64(out)
-            o_rs = buffer_ops.create_buffer_resource_from_addr(
-                _to_raw(o_base + blk_tok * fx.Int64(o_s0 * 2)),
-                num_records_bytes=_to_raw(fx.Int64(blk_rows) * fx.Int64(o_s0 * 2)),
+            o_v = ptr_buf_tensor(
+                o_base + blk_tok * fx.Int64(o_s0 * 2),
+                fx.BFloat16,
+                unit_elems=4,
+                unit_stride=1,
+                num_records_bytes=fx.Int64(blk_rows) * fx.Int64(o_s0 * 2),
             )
             o_row = tok_b * o_s0 + head * hd + hl * 4
 
@@ -854,8 +887,12 @@ def _launcher(
                         seg = ov.shuffle(
                             ov, [4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3]
                         ).to(fx.BFloat16)
-                        buffer_ops.buffer_store(
-                            _to_raw(seg), o_rs, o_row + 32 * dt + 8 * i
+                        buf_copy_store(
+                            o_v,
+                            o_row + 32 * dt + 8 * i,
+                            seg,
+                            fx.BFloat16,
+                            unit_elems=4,
                         )
 
             # combine record per lane: offset, row sum, then 16 NDT output values;
@@ -863,8 +900,10 @@ def _launcher(
             NE = 2 + 16 * NDT
 
             def cmb_ptr(slot, e):
-                return fx.to_llvm_ptr(
-                    lptr + fx.Int64(((slot * NE + e) * 64 + lane) * 4)
+                p = lptr + fx.Int64(((slot * NE + e) * 64 + lane) * 4)
+                # words are 4-byte aligned; lptr's 16 would over-claim for the access
+                return fx.recast_iter(
+                    fx.PointerType.get(fx.Float32.ir_type, p.memspace, 4), p
                 )
 
             def split_merge(m_t, l_t, o_t, ns):
@@ -878,8 +917,12 @@ def _launcher(
                     for r in range(16)
                 ]
                 for e in range_constexpr(NE):
-                    buffer_ops.buffer_store(
-                        pvals[e], ws_r, rec_off + e * 64, cache_modifier=17
+                    buf_copy_store(
+                        ws_v,
+                        rec_off + e * 64,
+                        fx.Float32(pvals[e]),
+                        fx.Float32,
+                        cache_modifier=17,
                     )
                 cptr = fx.inttoptr(
                     fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4),
@@ -901,7 +944,7 @@ def _launcher(
                     syncscope=fx.rocdl.SyncScope.Workgroup,
                     ordering=fx.AtomicOrdering.Release,
                 )
-                old = _uniform(old)
+                old = wave_uniform_i32(old)
                 if old == ns - 1:
                     fx.memory_fence(
                         ordering=fx.AtomicOrdering.Acquire, syncscope="agent"
@@ -915,45 +958,26 @@ def _launcher(
                         )
                     ] + [zero16] * NDT
                     for jj, mst in range(0, ns, 1, init=init_m):  # type: ignore[call-overload]
-                        j = fx.Int32(arith.index_cast(T.i32, _to_raw(jj)))
+                        j = fx.Int32(jj)
                         roff = r_base + j * (NE * 64)
                         rv = [
-                            buffer_ops.buffer_load(
-                                ws_r, roff + e * 64, vec_width=1, dtype=T.f32
-                            )
+                            buf_copy_load(ws_v, roff + e * 64, fx.Float32)
                             for e in range_constexpr(NE)
                         ]
                         ml = _vec(mst[0], 2)
-                        m_a = _to_raw(ml[0])
-                        m_n = arith.minimumf(m_a, rv[0])
-                        fa = fx.rocdl.exp2(
-                            T.f32, arith.mulf(arith.subf(m_n, m_a), _f32(1.0 / cpo))
-                        )
-                        fb = fx.rocdl.exp2(
-                            T.f32, arith.mulf(arith.subf(m_n, rv[0]), _f32(1.0 / cpo))
-                        )
-                        l_n = arith.addf(
-                            arith.mulf(_to_raw(ml[1]), fa), arith.mulf(rv[1], fb)
-                        )
-                        nst = [
-                            _to_raw(
-                                fx.Vector.from_elements(
-                                    [fx.Float32(m_n), fx.Float32(l_n)], fx.Float32
-                                )
-                            )
-                        ]
+                        m_a = ml[0]
+                        m_n = fx.min(m_a, rv[0])
+                        fa = _exp2((m_n - m_a) * (1.0 / cpo))
+                        fb = _exp2((m_n - rv[0]) * (1.0 / cpo))
+                        l_n = ml[1] * fa + rv[1] * fb
+                        nst = [_to_raw(fx.Vector.from_elements([m_n, l_n], fx.Float32))]
                         for dt in range_constexpr(NDT):
                             ov = _vec(mst[1 + dt], 16)
                             nst.append(
                                 _to_raw(
                                     fx.Vector.from_elements(
                                         [
-                                            fx.Float32(
-                                                arith.addf(
-                                                    arith.mulf(_to_raw(ov[r]), fa),
-                                                    arith.mulf(rv[2 + 16 * dt + r], fb),
-                                                )
-                                            )
+                                            ov[r] * fa + rv[2 + 16 * dt + r] * fb
                                             for r in range(16)
                                         ],
                                         fx.Float32,
@@ -961,8 +985,8 @@ def _launcher(
                                 )
                             )
                         fin_m = yield nst
-                    l_f = _to_raw(_vec(fin_m[0], 2)[1])
-                    store_out(list(fin_m[1 : 1 + NDT]), arith.divf(v_descale, l_f))
+                    l_f = _vec(fin_m[0], 2)[1]
+                    store_out(list(fin_m[1 : 1 + NDT]), v_descale / l_f)
                     # re-arm for the next call; every split has arrived, so no race
                     fx.generic_store(
                         cptr,
@@ -975,75 +999,60 @@ def _launcher(
                 fin_d = run_tiles(True)
                 o_d = list(fin_d[0:NDT])
                 lv_d = _vec(fin_d[NDT + 2], 2)
-                l_d = arith.addf(_to_raw(lv_d[0]), _to_raw(lv_d[1]))
+                l_d = lv_d[0] + lv_d[1]
                 # P of a wave is 2^(mref / cpo) times the true weight; a wave whose
                 # keys were all masked (thr = NO_REF) has l = O = 0 and is excluded
-                mref_d = fin_d[NDT]
-                seen = arith.cmpf(
-                    arith.CmpFPredicate.OGT, _to_raw(fin_d[NDT + 1]), _f32(-1.0e29)
-                )
-                mv = arith.select(seen, _to_raw(mref_d), _f32(1.0e30))
+                mref_d = fx.Float32(fin_d[NDT])
+                seen = fx.Float32(fin_d[NDT + 1]) > fx.Float32(-1.0e29)
+                mv = seen.select(mref_d, fx.Float32(1.0e30))
                 # all waves are past their last LDS read and the trailing DMAs are drained
                 tile_barrier(0)
                 if wave != 0:
                     slot = wave - 1
                     vals = [mv, l_d] + [
-                        _to_raw(_vec(o_d[dt], 16)[r])
-                        for dt in range(NDT)
-                        for r in range(16)
+                        _vec(o_d[dt], 16)[r] for dt in range(NDT) for r in range(16)
                     ]
                     for e in range_constexpr(NE):
-                        llvm.store(vals[e], cmb_ptr(slot, e))
+                        fx.generic_store(cmb_ptr(slot, e), vals[e])
                 fx.gpu.barrier()
                 if wave == 0:
                     ms = [mv]
                     ls = [l_d]
                     os_ = [
-                        [_to_raw(_vec(o_d[dt], 16)[r]) for r in range(16)]
-                        for dt in range(NDT)
+                        [_vec(o_d[dt], 16)[r] for r in range(16)] for dt in range(NDT)
                     ]
                     parts = []
                     for w in range_constexpr(NW - 1):
-                        rec = [llvm.load(T.f32, cmb_ptr(w, e)) for e in range(NE)]
+                        rec = [
+                            fx.generic_load(cmb_ptr(w, e), dtype=fx.Float32)
+                            for e in range(NE)
+                        ]
                         parts.append(rec)
                     ms += [p[0] for p in parts]
                     m_lo = ms[0]
                     for x in ms[1:]:
-                        m_lo = arith.minimumf(m_lo, x)
-                    fs = [
-                        fx.rocdl.exp2(
-                            T.f32, arith.mulf(arith.subf(m_lo, x), _f32(1.0 / cpo))
-                        )
-                        for x in ms
-                    ]
-                    l_t = arith.mulf(ls[0], fs[0])
+                        m_lo = fx.min(m_lo, x)
+                    fs = [_exp2((m_lo - x) * (1.0 / cpo)) for x in ms]
+                    l_t = ls[0] * fs[0]
                     for w in range_constexpr(NW - 1):
-                        l_t = arith.addf(l_t, arith.mulf(parts[w][1], fs[w + 1]))
+                        l_t = l_t + parts[w][1] * fs[w + 1]
                     o_t = []
                     for dt in range_constexpr(NDT):
                         elems = []
                         for r in range_constexpr(16):
-                            acc_e = arith.mulf(os_[dt][r], fs[0])
+                            acc_e = os_[dt][r] * fs[0]
                             for w in range_constexpr(NW - 1):
-                                acc_e = arith.addf(
-                                    acc_e,
-                                    arith.mulf(parts[w][2 + 16 * dt + r], fs[w + 1]),
-                                )
-                            elems.append(fx.Float32(acc_e))
+                                acc_e = acc_e + parts[w][2 + 16 * dt + r] * fs[w + 1]
+                            elems.append(acc_e)
                         o_t.append(_to_raw(fx.Vector.from_elements(elems, fx.Float32)))
                     if ns == 1:
-                        store_out(o_t, arith.divf(v_descale, l_t))
+                        store_out(o_t, v_descale / l_t)
                     if ns > 1:
                         split_merge(m_lo, l_t, o_t, ns)
             else:
                 fin_p = run_tiles(False)
                 lsum = _vec(fin_p[NDT + 2], 2)
-                store_out(
-                    list(fin_p[0:NDT]),
-                    arith.divf(
-                        v_descale, arith.addf(_to_raw(lsum[0]), _to_raw(lsum[1]))
-                    ),
-                )
+                store_out(list(fin_p[0:NDT]), v_descale / (lsum[0] + lsum[1]))
 
         if live:
             if dec:
@@ -1076,6 +1085,10 @@ def _launcher(
         grid: fx.Int32,
         stream: fx.Stream,
     ):
+        # Raw attribute: the stable route is the waves_per_eu compile hint
+        # (flyc.compile[{"waves_per_eu": n}]), which is set by the caller of
+        # flyc.compile, while this launcher is dispatched through _run_compiled and the
+        # AOT replay, which pass no hints; the attribute travels with the kernel here.
         kernel(
             q,
             k,
@@ -1127,7 +1140,7 @@ def _nbuf(head_size: int, exp_free: bool, window: int = 0) -> int:
     48 KB), else 2 (exp-free at 4 WGs / CU and D128 at 2 would be LDS-bound).
     Only full-attention calls (window <= 0) take 3: they gain ~5% on decode-row mixed
     batches (>300 us), while sliding-window calls regress 2-7% (the short key loop
-    pays the extra prologue stage); A/B vs NBUF=2, 2026-12-14."""
+    pays the extra prologue stage)."""
     return 3 if head_size == 64 and not exp_free and window <= 0 else 2
 
 
@@ -1142,7 +1155,7 @@ def _split_slots(device, head_size: int, exp_free: bool) -> int:
     s = _slots_cache.get(key)
     if s is None:
         v = _VARIANT_VGPRS[(head_size, bool(exp_free))]
-        v = -(-v // _VGPR_GRANULE) * _VGPR_GRANULE
+        v = ceildiv(v, _VGPR_GRANULE) * _VGPR_GRANULE
         s = torch.cuda.get_device_properties(device).multi_processor_count * (
             _VGPR_BUDGET // v
         )
@@ -1155,14 +1168,14 @@ def split_policy(max_seqlen_k: int, window: int = 0, unsplit: int = 0, slots: in
     window bounds the keys a decode row reads. Splitting pays only while the
     unsplit grid (`unsplit` WGs) leaves the `slots` resident workgroups under-filled;
     measured, it loses on grids of 1.5 rounds or more."""
-    tiles = -(-max(int(max_seqlen_k), 1) // TILE)
+    tiles = ceildiv(max(int(max_seqlen_k), 1), TILE)
     if window > 0:
-        tiles = min(tiles, -(-window // TILE) + 1)
+        tiles = min(tiles, ceildiv(window, TILE) + 1)
     if slots > 0 and unsplit >= SPLIT_GATE * slots:
         return 1, max(tiles, 1)
     f = SPLIT_WIDE if slots > 0 and unsplit * 8 < slots else SPLIT_NARROW
-    sp = max(SPLIT_MIN_TILES, -(-tiles // f))
-    return -(-tiles // sp), sp
+    sp = max(SPLIT_MIN_TILES, ceildiv(tiles, f))
+    return ceildiv(tiles, sp), sp
 
 
 def _pow2(n: int) -> int:
@@ -1189,6 +1202,9 @@ def _new_split_buffers(device, rows, words):
     return cnt, ws
 
 
+# Not aiter.utility.graph_alloc.capture_scoped_cache: the workspace size varies per call
+# (grown to powers of two) and the kernel re-arms its own counters, so eager calls and
+# graph replays share one buffer.
 def _split_buffers(device, n_rows, n_words, stream=None):
     """Per-(device, stream) workspace and zero-initialised arrival counters, grown on
     demand to a power of two. The kernel re-arms each counter it uses, so they stay
@@ -1248,8 +1264,11 @@ def fp8_extend_attention(
     <= 8.75 for exp_free codes). int32 metadata.
     `max_seqlen_k` > 0 (an upper bound on `seq_lens`) enables split-KV of
     single-token rows across workgroups, merged in-kernel."""
-    assert 0.0 <= bias <= (MAX_CODE_BIAS if exp_free else LOG2_448)
-    assert q.shape[2] in (64, 128)
+    max_bias = MAX_CODE_BIAS if exp_free else LOG2_448
+    if not 0.0 <= bias <= max_bias:
+        raise ValueError(f"bias {bias} outside [0, {max_bias}]")
+    if q.shape[2] not in (64, 128):
+        raise ValueError(f"head_size {q.shape[2]} unsupported; expected 64 or 128")
     n = q.shape[0]
     hk = k_cache.shape[2]
     bs = seq_lens.numel()
