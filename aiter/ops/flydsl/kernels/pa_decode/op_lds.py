@@ -1540,12 +1540,13 @@ class Gfx1250Memory:
             words.extend([frag[i] for i in range_constexpr(4)])
         return fx.Vector.from_elements(words, dtype=fx.Int32)
 
-    def async_copy(self, global_base, global_offset, shared_offset):
+    def async_copy(self, global_base, global_offset, shared_offset, inst_offset=0):
+        # ``inst_offset`` advances the global and the LDS address alike.
         src = create_llvm_ptr(global_base + fx.Int64(global_offset), address_space=1)
         dst = create_llvm_ptr(
             fx.Int64(fx.ptrtoint(self.base)) + fx.Int64(shared_offset), address_space=3
         )
-        fx.rocdl.global_load_async_to_lds_b128(src, dst, 0)
+        fx.rocdl.global_load_async_to_lds_b128(src, dst, inst_offset)
 
     def tdm_copy(
         self,
@@ -1605,13 +1606,21 @@ class Gfx1250Memory:
         fx.copy(atom, tg[None, 0], ts[None, 0])
 
     @flyc.jit
-    def stage_tdm(self, token_base, kv_off, full_tile=False, cached_page=None):
+    def stage_tdm(
+        self,
+        token_base,
+        kv_off,
+        full_tile=False,
+        cached_page=None,
+        keys=True,
+        values=True,
+    ):
         if const_expr(self.t.packed_lds):
             self.stage_packed_tdm(token_base, kv_off, full_tile, cached_page)
         elif const_expr(self.t.bf16_page16_packed):
             self.stage_bf16_page16(token_base, kv_off, full_tile)
         else:
-            self.stage_padded_tdm(token_base, kv_off, full_tile)
+            self.stage_padded_tdm(token_base, kv_off, full_tile, keys, values)
 
     @flyc.jit
     def stage_bf16_page16(self, token_base, kv_off, full_tile):
@@ -2031,7 +2040,7 @@ class Gfx1250Memory:
                 )
 
     @flyc.jit
-    def stage_padded_tdm(self, token_base, kv_off, full_tile):
+    def stage_padded_tdm(self, token_base, kv_off, full_tile, keys=True, values=True):
         ctx, t = self.ctx, self.t
         table = fx.recast_iter(fx.Int32, ctx.block_tables_ptr)
         # Explicit wave slices keep the hardware padding local to each copy.
@@ -2051,16 +2060,19 @@ class Gfx1250Memory:
         valid = fx.max(
             fx.Int32(0), fx.min(fx.Int32(16), ctx.planned_context - absolute)
         )
-        self.tdm_copy(
-            ctx.key_cache_ptr,
-            off + page_token * t.chunk,
-            kv_off + ctx.warp * 16 * t.q_stride,
-            (16, t.head_dim // t.chunk, t.chunk),
-            (t.chunk, t.block_size * t.chunk, 1),
-            (None if full_tile else valid, None, None),
-            t.head_dim,
-            t.q_stride // t.elem_bytes,
-        )
+        if const_expr(keys):
+            self.tdm_copy(
+                ctx.key_cache_ptr,
+                off + page_token * t.chunk,
+                kv_off + ctx.warp * 16 * t.q_stride,
+                (16, t.head_dim // t.chunk, t.chunk),
+                (t.chunk, t.block_size * t.chunk, 1),
+                (None if full_tile else valid, None, None),
+                t.head_dim,
+                t.q_stride // t.elem_bytes,
+            )
+        if const_expr(not values):
+            return
         if const_expr(t.block_size == 16):
             v_tokens, v_rows = 16, t.head_dim
             v_dst = ctx.warp * 16 * t.elem_bytes
@@ -2107,25 +2119,52 @@ class Gfx1250Memory:
                 t.v_stride // t.elem_bytes,
             )
 
+    def _dma_page(self, table, absolute, step_pages):
+        """Page and token a vector-DMA copy reads for ``absolute`` (token 0
+        past the context). ``step_pages`` holds a step_page_stage step's page,
+        then token 0's page for a partial step."""
+        ctx, t = self.ctx, self.t
+        if const_expr(step_pages is not None and len(step_pages) == 1):
+            return step_pages[0], absolute
+        valid = absolute < ctx.planned_context
+        safe_token = valid.select(absolute, fx.Int32(0))
+        if const_expr(step_pages is not None):
+            return valid.select(step_pages[0], step_pages[1]), safe_token
+        page = fx.Int32(
+            table[ctx.planned_seq * ctx.max_blocks_per_seq + safe_token // t.block_size]
+        )
+        return page, safe_token
+
     @flyc.jit
-    def stage_vector_dma(self, token_base, kv_off):
+    def stage_vector_dma(
+        self, token_base, kv_off, full_tile=False, keys=True, values=True
+    ):
         ctx, t = self.ctx, self.t
         table = fx.recast_iter(fx.Int32, ctx.block_tables_ptr)
         key_base = buf_base_i64(ctx.key_cache_ptr)
         value_base = buf_base_i64(ctx.value_cache_ptr)
+        step_pages = None
+        if const_expr(t.step_page_stage):
+            # Steps start at multiples of TOKENS, which divides the page size.
+            row = ctx.planned_seq * ctx.max_blocks_per_seq
+            if const_expr(full_tile):
+                step_pages = (fx.Int32(table[row + token_base // t.block_size]),)
+            else:
+                safe_base = (token_base < ctx.planned_context).select(
+                    token_base, fx.Int32(0)
+                )
+                step_pages = (
+                    fx.Int32(table[row + safe_base // t.block_size]),
+                    fx.Int32(table[row]),
+                )
         # K cache has contiguous 16-byte head-dimension chunks.
-        for i in range_constexpr(t.TOKENS * t.head_dim // t.chunk // t.BLOCK_THREADS):
+        for i in range_constexpr(
+            t.TOKENS * t.head_dim // t.chunk // t.BLOCK_THREADS if keys else 0
+        ):
             chunk = ctx.tid + i * t.BLOCK_THREADS
             token = chunk // (t.head_dim // t.chunk)
             d = (chunk % (t.head_dim // t.chunk)) * t.chunk
-            absolute = token_base + token
-            safe_token = (absolute < ctx.planned_context).select(absolute, fx.Int32(0))
-            page = fx.Int32(
-                table[
-                    ctx.planned_seq * ctx.max_blocks_per_seq
-                    + safe_token // t.block_size
-                ]
-            )
+            page, safe_token = self._dma_page(table, token_base + token, step_pages)
             off = (
                 (fx.Int64(page) * ctx.n_kv + ctx.kv_h) * t.head_dim * t.block_size
                 + fx.Int64(d // t.chunk) * t.block_size * t.chunk
@@ -2138,18 +2177,13 @@ class Gfx1250Memory:
             )
 
         # Both supported V layouts have contiguous 16-byte token chunks.
-        for i in range_constexpr(t.head_dim * (t.TOKENS // t.chunk) // t.BLOCK_THREADS):
+        for i in range_constexpr(
+            t.head_dim * (t.TOKENS // t.chunk) // t.BLOCK_THREADS if values else 0
+        ):
             chunk = ctx.tid + i * t.BLOCK_THREADS
             d = chunk // (t.TOKENS // t.chunk)
             token = (chunk % (t.TOKENS // t.chunk)) * t.chunk
-            absolute = token_base + token
-            safe_token = (absolute < ctx.planned_context).select(absolute, fx.Int32(0))
-            page = fx.Int32(
-                table[
-                    ctx.planned_seq * ctx.max_blocks_per_seq
-                    + safe_token // t.block_size
-                ]
-            )
+            page, safe_token = self._dma_page(table, token_base + token, step_pages)
             page_token = safe_token % t.block_size
             off = (fx.Int64(page) * ctx.n_kv + ctx.kv_h) * t.head_dim * t.block_size
             if const_expr(t.trans_v):
@@ -2246,9 +2280,10 @@ class Gfx1250Memory:
             self.stage_page_tdm(base, kv_off, False, page)
 
     @flyc.jit
-    def stage_kv(self, token_base, buffer):
+    def stage_kv(self, token_base, buffer, keys=True, values=True):
         # Constant full-tile extents keep the hot TDM descriptor path scalar.
         # The tail retains clamped extents and safe owned-page addresses.
+        # ``keys``/``values`` select halves of a split_kv_stage step.
         if const_expr(self.t.page128_pair):
             if token_base + self.t.TOKENS <= self.ctx.planned_context:
                 self.stage_page128_pair(token_base, buffer, True)
@@ -2256,12 +2291,12 @@ class Gfx1250Memory:
                 self.stage_page128_pair(token_base, buffer, False)
             return
         if token_base + self.t.TOKENS <= self.ctx.planned_context:
-            self.stage_kv_impl(token_base, buffer, True)
+            self.stage_kv_impl(token_base, buffer, True, keys, values)
         else:
-            self.stage_kv_impl(token_base, buffer, False)
+            self.stage_kv_impl(token_base, buffer, False, keys, values)
 
     @flyc.jit
-    def stage_kv_impl(self, token_base, buffer, full_tile):
+    def stage_kv_impl(self, token_base, buffer, full_tile, keys=True, values=True):
         ctx, t = self.ctx, self.t
         kv_off = t.q_bytes + buffer * t.kv_stride
         table = fx.recast_iter(fx.Int32, ctx.block_tables_ptr)
@@ -2288,9 +2323,11 @@ class Gfx1250Memory:
                     if (t.async_page or t.page16_async_scales) and not t.page16_wide
                     else None
                 ),
+                keys,
+                values,
             )
         else:
-            self.stage_vector_dma(token_base, kv_off)
+            self.stage_vector_dma(token_base, kv_off, full_tile, keys, values)
 
         if const_expr(t.async_page and full_tile and t.per_token_kv):
             # One wave copies four FP32 scales per lane directly into LDS.
@@ -2421,6 +2458,43 @@ class Gfx1250Memory:
                             vscale,
                             fx.Float32,
                         )
+
+    @flyc.jit
+    def stage_query_async(self, tile):
+        """Copy BF16 query tile ``tile`` into the one-tile Q region.
+
+        Wave w copies rows w, w + NWARP, ... whole: each copy moves WAVE
+        contiguous 16-byte chunks, and one address pair per row with
+        immediate offsets (equal in both memories) covers the row. Rows past
+        ``rows`` keep earlier rows, whose scores are masked.
+        """
+        ctx, t = self.ctx, self.t
+        query_base = buf_base_i64(ctx.query_ptr)
+        for k in range_constexpr(16 // t.NWARP):
+            row = ctx.warp + t.NWARP * k
+            flat = tile * 16 + row
+            qoff = (
+                (
+                    fx.Int64(ctx.planned_seq) * t.query_length
+                    + ctx.query_begin
+                    + flat // t.query_group_size
+                )
+                * ctx.stride_q_row
+                + (ctx.kv_h * t.query_group_size + flat % t.query_group_size)
+                * ctx.stride_q_head
+                + ctx.lane * t.chunk
+            )
+            shared = row * t.q_stride + ctx.lane * 16
+            if const_expr((tile + 1) * 16 > t.rows):
+                if flat < t.rows:
+                    self._copy_query_row(query_base, qoff, shared)
+            else:
+                self._copy_query_row(query_base, qoff, shared)
+
+    def _copy_query_row(self, query_base, qoff, shared):
+        t = self.t
+        for j in range_constexpr(t.head_dim * t.elem_bytes // (t.WAVE * 16)):
+            self.async_copy(query_base, qoff * t.elem_bytes, shared, j * t.WAVE * 16)
 
     @flyc.jit
     def stage_query(self, first_tile=0):

@@ -1801,6 +1801,51 @@ class Gfx1250Traits:
         )
 
     @property
+    def step_page_stage(self):
+        # Single-buffered BF16 D1024 steps lie within one page: load its id
+        # once before the asynchronous copies, not before each 16-byte copy,
+        # where each table load also waits behind the previous copy.
+        return (
+            self.bf16
+            and not self.bf16_packed
+            and not self.per_token_kv
+            and self.buffers == 1
+            and not self.use_tdm
+            and self.block_size % self.TOKENS == 0
+        )
+
+    @property
+    def async_query_stage(self):
+        # Such tiles with several M-tiles stage one 16-row query tile at a
+        # time. Copy the next one into LDS as soon as QK has read the current
+        # one, instead of loading it behind a barrier when its M-tile starts.
+        return (
+            self.step_page_stage
+            and self.q_tiles != self.m_tiles
+            and self.query_dtype == "bf16"
+        )
+
+    @property
+    def split_kv_stage(self):
+        # One LDS buffer holds a step's K and V. Copy the next step's K once
+        # every wave has read K (and its first query tile with it) and its V
+        # after PV, overlapping the copies with PV and the next QK. TDM
+        # tiles (D512 with three or four query tiles) and the query-staging
+        # tiles above gain; single-M-tile D1024 tiles lose 1-3%.
+        return (
+            self.bf16
+            and not self.bf16_packed
+            and not self.per_token_kv
+            and self.buffers == 1
+            and (self.use_tdm or self.async_query_stage)
+        )
+
+    @property
+    def stage_v_copies(self):
+        # Asynchronous 16-byte V copies each thread issues per vector-DMA stage.
+        return self.head_dim * (self.TOKENS // self.chunk) // self.BLOCK_THREADS
+
+    @property
     def q_stride(self):
         return self.head_dim * self.elem_bytes + 16
 

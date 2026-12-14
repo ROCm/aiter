@@ -2754,7 +2754,15 @@ class Gfx1250Pipeline:
         and asynchronous scale copies only accompany whole stages.
         """
         t = self.t
-        if const_expr(t.early_second_stage):
+        if const_expr(t.split_kv_stage):
+            # K (and an asynchronous first query tile) were copied before V.
+            # The first M-tile waits for V before its maximum barrier.
+            if const_expr(t.use_tdm):
+                tdm_ops.tensor_wait(1)
+            else:
+                # The counter holds at most 63 copies, the last of them V's.
+                fx.rocdl.s_wait_asynccnt(min(t.stage_v_copies, 63))
+        elif const_expr(t.early_second_stage):
             if (token_base == begin) & (begin + t.TOKENS < end):
                 tdm_ops.tensor_wait(t.stage_tdm_ops)
                 if const_expr(t.async_page or t.page16_async_scales or t.page16_wide):
@@ -2795,6 +2803,9 @@ class Gfx1250Pipeline:
         early_query = t.q_tiles == t.m_tiles and t.head_dim <= 256
         if const_expr(early_query):
             q_tiles = self.mem.load_query()
+        if const_expr(t.async_query_stage):
+            # Copied ahead of K and V: the first step waits for it with K.
+            self.mem.stage_query_async(0)
         self.mem.stage_kv(begin, fx.Int32(0))
         if const_expr(
             t.cluster_runs or (t.cluster_steps and t.cluster_merge < CLUSTER_PARTITIONS)
@@ -2952,7 +2963,12 @@ class Gfx1250Pipeline:
                 page_v_operands = self.mem.page_v_operands(kv_off)
             next_state = []
             for m in range_constexpr(t.m_tiles):
-                if const_expr(t.q_tiles != t.m_tiles):
+                if const_expr(t.async_query_stage):
+                    if const_expr(m > 0):
+                        # Only this tile's query copies are outstanding.
+                        fx.rocdl.s_wait_asynccnt(0)
+                        gpu.barrier()
+                elif const_expr(t.q_tiles != t.m_tiles):
                     self.mem.stage_query(m)
                     gpu.barrier()
                 q_tile = m if t.q_tiles == t.m_tiles else 0
@@ -3056,7 +3072,24 @@ class Gfx1250Pipeline:
                         local_max,
                         fx.Float32,
                     )
+                if const_expr(t.split_kv_stage and m == 0):
+                    # This barrier publishes the step's V before PV reads it.
+                    if const_expr(t.use_tdm):
+                        tdm_ops.tensor_wait(0)
+                    else:
+                        fx.rocdl.s_wait_asynccnt(0)
                 gpu.barrier()
+                if const_expr(t.split_kv_stage and m + 1 == t.m_tiles):
+                    # Every wave has read the step's K: copy the next K.
+                    if token_base + t.TOKENS < end:
+                        self.mem.stage_kv(
+                            token_base + t.TOKENS, fx.Int32(0), values=False
+                        )
+                        if const_expr(t.async_query_stage):
+                            self.mem.stage_query_async(0)
+                elif const_expr(t.async_query_stage):
+                    # Every wave has read this query tile: copy the next one.
+                    self.mem.stage_query_async(m + 1)
                 maxima = self.mem.load(
                     t.stats_offset + ctx.lane16 * t.NWARP * 4, fx.Float32, t.NWARP
                 )
@@ -3264,9 +3297,15 @@ class Gfx1250Pipeline:
                 # barrier, which every wave reaches after these reads. The next
                 # iteration's barrier likewise retires them before a double
                 # buffer is reused; single-buffer staging still needs one here.
-                if const_expr(t.buffers == 1 and m + 1 == t.m_tiles):
+                # Split stages read V before the P barrier and copy it after.
+                if const_expr(
+                    t.buffers == 1 and m + 1 == t.m_tiles and not t.split_kv_stage
+                ):
                     gpu.barrier()
-            if const_expr(t.buffers == 1):  # noqa: SIM102
+            if const_expr(t.split_kv_stage):
+                if token_base + t.TOKENS < end:
+                    self.mem.stage_kv(token_base + t.TOKENS, fx.Int32(0), keys=False)
+            elif const_expr(t.buffers == 1):  # noqa: SIM102
                 if token_base + t.TOKENS < end:
                     self.mem.stage_kv(token_base + t.TOKENS, fx.Int32(0))
             if const_expr(t.packed_lds):
