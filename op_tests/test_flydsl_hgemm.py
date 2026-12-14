@@ -546,6 +546,49 @@ def check_small_m_rejects():
     aiter.logger.info("small-M rejects: %s", ", ".join(rejected))
 
 
+def check_small_m_large_b():
+    """B is addressed with 32-bit element offsets: the wrapper raises from 2**31 elements, the dispatcher's layout check
+    falls back there and the catalog offers no small-M config; below it, the Kimi-K3 lm_head (N 163840, K 7168,
+    2.19 GiB, a byte offset above 2**31) runs and matches the reference."""
+    from aiter.ops.flydsl.gemm_a16w16_policy import get_flydsl_small_m_configs
+    from aiter.ops.flydsl.kernels.gemm_a16w16_small_m import (
+        SMALL_M_MAX_B_ELEMENTS,
+        small_m_layout_supported,
+    )
+
+    m, _, _, name = _small_m_cases()[0]
+    torch.manual_seed(SEED)
+    k = 1024
+    a = torch.empty((m, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+    big = torch.empty(
+        (SMALL_M_MAX_B_ELEMENTS // k, k), dtype=dtypes.bf16, device="cuda"
+    )
+    assert not small_m_layout_supported(a, big), "a 2**31-element B must fall back"
+    try:
+        _small_m_call(name, a, big)
+        raise AssertionError("a 2**31-element B must be rejected")
+    except ValueError:
+        pass
+    del big
+    assert not get_flydsl_small_m_configs(1, SMALL_M_MAX_B_ELEMENTS // k, k)
+    n, k = 163840, 7168
+    a = torch.empty((m, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+    w = torch.empty((n, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+    y = _small_m_call(name, a, w)
+    ref = torch.mm(a.float(), w.float().t()).to(dtypes.bf16).float()
+    err = checkAllclose(
+        ref,
+        y.float(),
+        rtol=SMALL_M_RTOL,
+        atol=SMALL_M_ATOL,
+        msg=f"small-M lm_head M={m} N={n} K={k}",
+    )
+    assert err == 0, f"lm_head shape: {err:.2%} of elements outside tolerance"
+    aiter.logger.info(
+        "small-M large B: 2**31 elements rejected; lm_head %d x %d runs", n, k
+    )
+
+
 def check_small_m_layout_fallback():
     """A small-M row met with a B its kernels cannot read (strided rows) must fall back, not raise."""
     from aiter.tuned_gemm import tgemm
@@ -2129,6 +2172,7 @@ def _run_small_m_checks(all_rows=False):
         )
     check_small_m_shipped_rows()
     check_small_m_rejects()
+    check_small_m_large_b()
     check_small_m_exact_m()
     check_small_m_layout_fallback()
     check_small_m_unfused_bias()

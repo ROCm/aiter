@@ -159,6 +159,11 @@ def small_m_config_error(m: int, n: int, k: int, arch: str, config: dict) -> str
     return None
 
 
+# B is addressed with 32-bit element offsets (row * row stride + column): from 2**31 elements a load would wrap and
+# read the wrong row with no error.
+SMALL_M_MAX_B_ELEMENTS = 2**31
+
+
 def small_m_layout_supported(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -168,7 +173,8 @@ def small_m_layout_supported(
     """Whether the operands' layouts are ones the small-M kernels accept.
 
     A row-major with a unit column stride (any row stride of at least K), B and
-    ``out`` packed, bias contiguous and of A's dtype. A tuned row is chosen
+    ``out`` packed and B below ``SMALL_M_MAX_B_ELEMENTS``, bias contiguous and
+    of A's dtype. A tuned row is chosen
     from shape and dtype alone, so a caller uses this to fall back instead of
     raising on other layouts.
     """
@@ -177,7 +183,7 @@ def small_m_layout_supported(
     m, k = a.shape
     if a.stride(1) != 1 or (m > 1 and a.stride(0) < k):
         return False
-    if b.stride() != (k, 1):
+    if b.stride() != (k, 1) or b.numel() >= SMALL_M_MAX_B_ELEMENTS:
         return False
     if bias is not None and (not bias.is_contiguous() or bias.dtype != a.dtype):
         return False
@@ -465,7 +471,8 @@ def compile_small_m_wave(
     has_tail = k % k_tile != 0
     # Preserve the proven one-row-wave launch geometry: row groups in X and
     # output columns in Y. Multi-row waves keep columns in X.
-    use_column_grid_y = mp == 1
+    # One row block: columns go on grid y, which holds at most 65535 blocks, so a wider N (the lm_head) stays on x.
+    use_column_grid_y = mp == 1 and n // np <= 65535
     # The DPP reduction leaves the sum in the last lane.
     store_lane = WAVE_SIZE - 1
     # K tiles loaded before they are accumulated: stages 0 is one.
@@ -1016,6 +1023,11 @@ def _validate(a, b, c, bias) -> tuple[int, int, int]:
         bias.shape != (n,) or bias.dtype != a.dtype or bias.device != a.device
     ):
         raise ValueError(f"`bias` must be a ({n},) tensor of A's dtype and device")
+    if b.numel() >= SMALL_M_MAX_B_ELEMENTS:
+        raise ValueError(
+            f"small-M GEMM addresses B with 32-bit offsets: N x K = {n} x {k} "
+            f"must be below 2**31 elements"
+        )
     if not small_m_layout_supported(a, b, bias, c):
         raise ValueError(
             "small-M GEMM needs A row-major with a unit column stride and a row "

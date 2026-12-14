@@ -29,6 +29,7 @@ from .kernels.gemm_a16w16_small_m import (
     SMALL_M_ARCHS,
     SMALL_M_BLOCK_MFMA_POLICY,
     SMALL_M_FIELDS,
+    SMALL_M_MAX_B_ELEMENTS,
     SMALL_M_MAX_M,
     SMALL_M_STAGES,
     SMALL_M_WAVE_POLICY,
@@ -394,7 +395,11 @@ def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
     B only for a weight of at least 8 MiB.
     """
     arch = get_gfx_runtime()
-    if not 1 <= m <= SMALL_M_MAX_M or arch not in SMALL_M_ARCHS:
+    if (
+        not 1 <= m <= SMALL_M_MAX_M
+        or arch not in SMALL_M_ARCHS
+        or n * k >= SMALL_M_MAX_B_ELEMENTS
+    ):
         return []
     configs = []
 
