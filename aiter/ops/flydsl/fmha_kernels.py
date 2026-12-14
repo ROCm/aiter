@@ -8,6 +8,10 @@ arch and dtype: gfx950 fp8 to ``kernels/fmha_gfx950``, gfx1250 bf16/f16 to the
 m32x8 prefill kernel, anything else ``None`` so the caller falls through to
 CK/Triton.
 
+``flydsl_mha_batch_prefill`` serves ``mha_batch_prefill_func`` on gfx950 for the
+bf16/f16 and fp8 per-tensor linear-KV configurations that would otherwise reach CK
+(``kernels/batch_prefill_gfx950.py``), and returns ``None`` for the rest.
+
 ``flydsl_flash_attn_func`` (gfx1201 / RDNA4) wraps the
 `flash_attn_func_gfx1201` kernel with:
   - Build cache keyed by shape, dtype, masking, and tuning parameters.
@@ -70,6 +74,7 @@ __all__ = [
     "flydsl_flash_attn_func",
     "flydsl_flash_attn_varlen_bwd",
     "flydsl_flash_attn_varlen_fwd",
+    "flydsl_mha_batch_prefill",
 ]
 
 _FP8_DTYPES = (torch.float8_e4m3fn,)
@@ -969,6 +974,245 @@ def flydsl_flash_attn_paged_fwd(
         sink=sink,
         **_descale_kwargs,
     )
+
+
+_BATCH_PREFILL_GFX950_DTYPES = (torch.bfloat16, torch.float16, torch.float8_e4m3fn)
+_INT32_MAX = (1 << 31) - 1
+
+
+def flydsl_mha_batch_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_page_indices: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    *,
+    softmax_scale: float,
+    causal: bool = False,
+    dropout_p: float = 0.0,
+    logits_soft_cap: float = 0.0,
+    window_size=(-1, -1),
+    alibi_slopes=None,
+    return_lse: bool = False,
+    return_attn_probs: bool = False,
+    out: torch.Tensor | None = None,
+    kv_last_page_lens: torch.Tensor | None = None,
+    block_table=None,
+    seqlen_k=None,
+    q_descale=None,
+    k_descale=None,
+    v_descale=None,
+    kv_block_descale=None,
+    sink_ptr=None,
+    sink_size: int = 0,
+):
+    """gfx950 FlyDSL path of ``mha_batch_prefill_func`` for what would otherwise reach CK.
+
+    Serves bf16/f16 Q/K/V, or fp8 (e4m3fn) Q/K/V with per-tensor ``q/k/v_descale`` and a
+    bf16 output; linear K/V (``[slots, Hk, D]`` at page size 1 or
+    ``[pages, page_size, Hk, D]``), the SGLang 1D page table, head dim 64/128/256 with
+    ``hd_v == hd_q``, GQA, causal (bottom-right) or full attention, ``return_lse``, and
+    the tanh ``logits_soft_cap``. Returns the output (and the ``[Hq, total_q]``
+    natural-log LSE with ``return_lse``), or None so the caller keeps its ASM/CK
+    dispatch: for any other option, and for what the ASM kernels serve without a soft cap
+    (bf16 hd128 page-128 causal without LSE, fp8 hd256 page-64 with a power-of-two GQA
+    ratio). Never raises on an unsupported configuration.
+    ``AITER_DISABLE_FLYDSL_BATCH_PREFILL=1`` always returns None.
+    """
+    if int(os.environ.get("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "0")):
+        return None
+    from ...jit.utils.chip_info import get_cu_num_device, get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx950":
+        return None
+    # Options the kernel does not implement fall through rather than being dropped.
+    # CK applies only a cap > 0, as tanh unless it was built with
+    # CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT=1 (softsign).
+    softcap = float(logits_soft_cap) if logits_soft_cap > 0.0 else 0.0
+    if (
+        dropout_p > 0.0
+        or (
+            softcap
+            and int(os.environ.get("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "0"))
+        )
+        or alibi_slopes is not None
+        or return_attn_probs
+        or sink_ptr is not None
+        or sink_size > 0
+        or block_table is not None
+        or seqlen_k is not None
+        or kv_block_descale is not None
+    ):
+        return None
+    # CK reads a window side at least max_seqlen_k as unbounded; causal sets its right side.
+    left, right = window_size[0], window_size[1]
+    if not (left < 0 or left >= max_seqlen_k):
+        return None
+    if not causal and not (right < 0 or right >= max_seqlen_k):
+        return None
+    if (
+        q.dtype not in _BATCH_PREFILL_GFX950_DTYPES
+        or k.dtype != q.dtype
+        or v.dtype != q.dtype
+    ):
+        return None
+    # fp8 takes all three per-tensor descales (fp32 on the device, CK reads the first
+    # value), bf16/f16 none.
+    fp8 = q.dtype == torch.float8_e4m3fn
+    descales = (q_descale, k_descale, v_descale)
+    if any((d is None) == fp8 for d in descales):
+        return None
+    if fp8 and any(
+        d.dtype != torch.float32 or d.device != q.device or d.numel() == 0
+        for d in descales
+    ):
+        return None
+    if q.dim() != 3 or k.dim() not in (3, 4) or v.dim() != k.dim():
+        return None
+    if k.dim() == 4 and k.size(1) == 1:
+        k, v = k.squeeze(1), v.squeeze(1)
+    total_q, num_heads, head_dim = q.shape
+    if head_dim not in (64, 128, 256) or k.shape[1:] != v.shape[1:]:
+        return None
+    if k.size(-1) != head_dim:
+        return None
+    num_kv_heads = k.size(-2)
+    if num_kv_heads == 0 or num_heads % num_kv_heads:
+        return None
+    page_size = 1 if k.dim() == 3 else k.size(1)
+    if page_size > 1 and kv_last_page_lens is None:
+        return None
+    # The C++ dispatch sends these to ASM. The bf16 kernel has no LSE, and at
+    # max_seqlen_q == 1 the dispatch drops causal and reaches CK instead.
+    gqa = num_heads // num_kv_heads
+    if not softcap and (
+        (
+            q.dtype == torch.bfloat16
+            and head_dim == 128
+            and page_size == 128
+            and causal
+            and max_seqlen_q != 1
+            and not return_lse
+        )
+        or (fp8 and head_dim == 256 and page_size == 64 and gqa & (gqa - 1) == 0)
+    ):
+        return None
+
+    if k.dim() == 3:
+        k_strides = (k.stride(0), 0, k.stride(1))
+        v_strides = (v.stride(0), 0, v.stride(1))
+    else:
+        k_strides = (k.stride(0), k.stride(1), k.stride(2))
+        v_strides = (v.stride(0), v.stride(1), v.stride(2))
+    # 16-byte Q/K/V loads and LDS DMA; i32 strides.
+    if any(t.stride(-1) != 1 or t.data_ptr() % 16 for t in (q, k, v)):
+        return None
+    qkv_strides = (q.stride(0), q.stride(1)) + k_strides + v_strides
+    if any(s % (16 // q.element_size()) or s > _INT32_MAX for s in qkv_strides):
+        return None
+    out_dtype = torch.bfloat16 if fp8 else q.dtype
+    if out is not None and (
+        out.shape != q.shape
+        or out.dtype != out_dtype
+        or out.device != q.device
+        or out.stride(-1) != 1
+        or out.data_ptr() % 8
+        # 8-byte O stores.
+        or any(s % 4 or s > _INT32_MAX for s in out.stride()[:2])
+    ):
+        return None
+    metadata = [cu_seqlens_q, kv_indptr, kv_page_indices]
+    if page_size > 1:
+        metadata.append(kv_last_page_lens)
+    if any(
+        t.dtype != torch.int32
+        or t.dim() != 1
+        or not t.is_contiguous()
+        or t.device != q.device
+        for t in metadata
+    ):
+        return None
+    batch = cu_seqlens_q.numel() - 1
+    if batch < 0 or kv_indptr.numel() < batch + 1:
+        return None
+    if page_size > 1 and kv_last_page_lens.numel() < batch:
+        return None
+    # A workgroup reads a page id and gathers its first K tile before it checks its
+    # length, so an empty page table would be read out of bounds.
+    if kv_page_indices.numel() == 0:
+        return None
+    if out is None:
+        out = q.new_empty((total_q, num_heads, head_dim), dtype=out_dtype)
+    lse = q.new_empty((num_heads, total_q), dtype=torch.float32) if return_lse else None
+    res = (out, lse) if return_lse else out
+    if total_q == 0 or batch == 0:
+        return res
+    if max_seqlen_k == 0:
+        # As CK: no key at all gives O = 0 and LSE = +inf.
+        out.zero_()
+        if return_lse:
+            lse.fill_(float("inf"))
+        return res
+    # Imported here, not at module level, so a FlyDSL API change that breaks this
+    # kernel does not also break importing the other FlyDSL attention paths.
+    from .kernels.batch_prefill_gfx950 import build_batch_prefill
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+    # CK's batch prefill switch: fewer 128-row blocks than 80% of the CUs fall back to
+    # 64-row tiles. At head_dim 256 a 128-row workgroup needs 290 registers, and 64 rows
+    # is faster on every measured shape.
+    blocks_128 = batch * num_heads * ((max_seqlen_q + 127) // 128)
+    small = blocks_128 < 0.8 * get_cu_num_device(q.device.index)
+    block_m = 128 if head_dim <= 128 and not small else 64
+    # fp8 at head dim >= 128 takes 128-key tiles: at 64 rows they let it use the 16x16x128
+    # f8f6f4 MFMA, 20-27% faster than the 16x16x32 fp8 one.
+    block_n = 128 if fp8 and head_dim >= 128 else block_m
+    exe = build_batch_prefill(
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        bool(causal),
+        float(softmax_scale),
+        q.dtype,
+        block_m,
+        block_n,
+        bool(return_lse),
+        softcap,
+    )
+    # Unread pointers (the page-1 kernel's last-page lengths, the LSE without
+    # return_lse, the descales without fp8) take any pointer.
+    last = kv_last_page_lens if page_size > 1 else kv_indptr
+    _run_compiled(
+        exe,
+        ptr_arg(q),
+        ptr_arg(k),
+        ptr_arg(v),
+        ptr_arg(out),
+        ptr_arg(cu_seqlens_q),
+        ptr_arg(kv_indptr),
+        ptr_arg(kv_page_indices),
+        ptr_arg(last),
+        q.stride(0),
+        q.stride(1),
+        *k_strides,
+        *v_strides,
+        out.stride(0),
+        out.stride(1),
+        (max_seqlen_q + block_m - 1) // block_m,
+        ptr_arg(lse if return_lse else out),
+        total_q,
+        *(ptr_arg(d if fp8 else out) for d in descales),
+        batch,
+        current_stream_arg(q.device),
+        # Every tensor goes in as a raw pointer and the build is keyed by its constexprs;
+        # only the device is left for the compiled handle.
+        specialization_key=q.device.index,
+    )
+    return res
 
 
 def flydsl_flash_attn_batch_fwd(
