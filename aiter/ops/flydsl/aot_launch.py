@@ -7,7 +7,7 @@ changing their call sites.
 A launcher factory opts in once, and every ``_run_compiled(exe, ...)`` of the
 launcher it returns then goes through the cache::
 
-    @aot_factory("moe_gfx942_gemm", sources=["kernels/moe_gemm_2stage/gfx9_fp8"])
+    @aot_factory("moe_gfx942_gemm")
     @functools.cache
     def _get_compiled_kernel(N, K, ...):
         return compile_gemm(...)
@@ -16,7 +16,8 @@ launcher it returns then goes through the cache::
 it returns a handle that ``_run_compiled`` launches from the cache, so a hit
 never runs the factory (whose ``@flyc.kernel`` definitions alone take a few
 hundred ms in a fresh process). The factory runs only to build an entry or to
-fall back to the JIT. Pass the handle to ``_run_compiled`` only.
+fall back to the JIT. Pass the handle to ``tensor_shim``'s ``_run_compiled``,
+``_preload_compiled`` or ``_compile_and_keep`` only.
 
 A factory whose launcher is built inside a wrapper binds it where it is built::
 
@@ -24,6 +25,10 @@ A factory whose launcher is built inside a wrapper binds it where it is built::
     def sorted_sum(TOPK, N, output_padding_bytes=0):
         ...
         bind_aot(launch, _SORTED_SUM_AOT_CACHE, (TOPK, N, output_padding_bytes))
+
+and one not cached by its arguments returns ``lazy_launcher(cache, key,
+build)``, a handle like ``factory.lazy``'s whose ``build()`` runs only to
+build an entry or to fall back to the JIT.
 
 The cache key is the factory's arguments, so the factory's arguments must
 determine the launcher, which ``functools.cache`` on the factory already
@@ -61,11 +66,12 @@ from .aot_cache import (
     FlyDSLAotCache,
     _JitKernel,
     _normalize_key,
+    _prebuilding,
     _UsageError,
     aot_cache_mode,
 )
 
-__all__ = ["aot_factory", "bind_aot"]
+__all__ = ["aot_factory", "bind_aot", "lazy_launcher", "preload_bound"]
 
 _ATTR = "_aiter_aot"
 
@@ -220,6 +226,46 @@ def bind_aot(exe, cache: FlyDSLAotCache, key, make_exe=None):
     return exe
 
 
+def preload_bound(exe, args, specialization_key=None):
+    """Load the entry of a bound launcher into this process without launching
+    it, for ``tensor_shim._preload_compiled`` and a caller that keeps the
+    function it gets and calls it directly.
+
+    Returns the loaded function, which takes the launcher's arguments (a
+    torch stream too); later launches of the key through ``_run_compiled``
+    use it as well. None if ``exe`` is not bound, in a prebuild (which builds
+    entries by launching: ``_run_compiled``), while ``COMPILE_ONLY`` is on
+    for another reason (a preload of another thread: the entry is built,
+    not loaded), or when the key has no entry and the process may not build it
+    (``FlyDSLAotCache._runtime_build_refused``): the key then takes the JIT
+    path, where the caller preloads or compiles it.
+    """
+    binding = getattr(exe, _ATTR, None)
+    if not binding or _prebuilding():
+        return None
+    # FlyDSLAotCache keys launch arguments by their FlyDSL type (see
+    # _AotBinding); the function it returns takes a torch stream as is.
+    if args and isinstance(args[-1], torch.cuda.Stream):
+        args = (*args[:-1], fx.Stream(args[-1]))
+    if specialization_key is None:
+        key = binding.key
+    elif specialization_key in binding.unkeyable:
+        return None
+    else:
+        key = (binding.key, specialization_key)
+    try:
+        return binding.cache.preload(key, binding.make_exe, *args)
+    except _UsageError as e:
+        if specialization_key is None:
+            raise
+        logger.error(
+            f"[FlyDSL AOT] {binding.cache.name}: {e} in specialization_key; "
+            f"launching it through the JIT path"
+        )
+        binding.unkeyable.add(specialization_key)
+        return None
+
+
 class _LazyLauncher:
     """A launcher not built yet, for ``_run_compiled`` only."""
 
@@ -229,14 +275,55 @@ class _LazyLauncher:
         setattr(self, _ATTR, binding)
 
 
-def aot_factory(name: str, *, sources=(), env=()):
+class _BuildOnce:
+    """``build()``, called at most once: the JIT path keeps its compiled
+    function in the launcher, so a key must have one launcher."""
+
+    __slots__ = ("build", "exe", "lock")
+
+    def __init__(self, build):
+        self.build = build
+        self.exe = None
+        self.lock = threading.Lock()
+
+    def __call__(self):
+        if self.exe is None:
+            with self.lock:
+                if self.exe is None:
+                    self.exe = self.build()
+        return self.exe
+
+
+def lazy_launcher(cache: FlyDSLAotCache, key, build, *, device: int | None = None):
+    """A handle that launches the launcher ``build()`` returns through
+    ``cache`` under ``key``, without calling ``build`` when the cache has the
+    entry: ``factory.lazy`` for a factory not cached by its arguments.
+
+    ``key`` must determine the launcher, as for ``bind_aot``; ``build`` runs
+    at most once per handle, to build the entry or to fall back to the JIT.
+    The JIT launcher holds one device's compiled function, so the handle is
+    for the CUDA device ``device`` (default: the current one): handles of
+    two devices share the entry on disk, never a JIT launcher.
+    Under ``AITER_FLYDSL_AOT_CACHE=0``, or for a key the cache cannot key on
+    disk, returns ``build()``.
+    """
+    if aot_cache_mode() == "0" or not _storable(cache, key):
+        return build()
+    if device is None and torch.cuda.is_available():
+        device = torch.cuda.current_device()
+    key = (key, torch.device("cuda", device))
+    build = _BuildOnce(build)
+    return _LazyLauncher(_AotBinding(cache, key, build, build))
+
+
+def aot_factory(name: str, *, sources=None, env=None):
     """Decorate a launcher factory so that the launchers it returns launch
     through a ``FlyDSLAotCache`` named ``name``, keyed by its arguments.
 
-    ``sources`` are the files those launchers are built from, besides the one
-    of the factory and the common ones, and ``env`` the environment variables
-    their code reads
-    (see ``FlyDSLAotCache``).
+    What the cache is built from (source files, environment variables) is
+    declared under ``name`` in ``aiter/aot/flydsl/sources.py``; ``sources``
+    and ``env`` are for a cache that is not in that table (see
+    ``FlyDSLAotCache``).
 
     Place it above ``functools.cache``. Under ``AITER_FLYDSL_AOT_CACHE=0`` it
     returns the factory itself, with ``lazy`` the factory.
