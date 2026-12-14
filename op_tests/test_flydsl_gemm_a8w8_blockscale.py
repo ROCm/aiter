@@ -611,7 +611,7 @@ _PLAN_TABLE = {
         (256, 128, 64, 8),
         (256, 128, 64, 4),
         (256, 128, 128, 4),
-        # M = 128: 32-row tiles beat its 2-split plan by 1.38x
+        # M = 128: 32-row tiles, faster than its split plan
         *[(32, 128, 32)] * 3,
         (64, 128, 64),
         (128, 128, 128),
@@ -635,7 +635,7 @@ _PLAN_TABLE = {
         *[(256, 128, 32, 4)] * 3,
         *[(256, 128, 64, 4)] * 2,
         *[(256, 128, 128, 4)] * 2,
-        # 128 K tiles: short tiles yield to the 4-split plan (1.15-1.50x)
+        # 128 K tiles (deep K): short tiles yield to the 4-split plan
         *[(256, 128, 256, 4)] * 2,
         (128, 128, 128),
         (256, 128, 256),

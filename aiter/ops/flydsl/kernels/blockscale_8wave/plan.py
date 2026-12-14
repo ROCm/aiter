@@ -18,47 +18,37 @@ applies:
 | 256x128, unsplit, live rows | M <= 64, the 256x128 grid fills more than half a round | the grid already fills the CUs; a split would only add the fold |
 | narrow 256x128 (split-K when it pays) | M > 64, 256x256 tiles fill at most half the CUs, the 256x128 grid fits one round | twice the WGs of 256x256 tiles |
 | 256x256, split-K | M <= 256, the grid under half a round | the K tiles saved on the longest WG outweigh the partial write and fold |
-| mixed grid | K >= 4096, a partial last round that fits one round of 256x128 tiles | the partial last round runs as 256x128 tiles, about 0.8 of a full tile's time |
+| mixed grid | K >= 4096, a partial last round that fits one round of 256x128 tiles | the partial last round runs as 256x128 tiles, shorter than full tiles |
 | 256x256, live rows 32 / 64 / 128 | otherwise; M <= 128 skips the padding rows | the default; padding rows issue no MFMA |
 
 The 256x256 and 256x128 bodies take N % 256 <= 128 tails in a half-N body
 (TAIL_HN), and N <= 128 runs the half-N body throughout.
 
-Known limits (MI355X, B out of cache):
-- Mid M (65-512) at N = 3392-6144 launches 54-135 WGs on 256 CUs, and CK and
-  asm hold most of those tuned rows. Timed against them head to head (not
-  against the us their rows record, which is 15-25% pessimistic): over
-  3392x6144 the narrow split-K plan wins M 72-160 except 96 and 128
-  (1.11-1.36x, CK 1.38x ahead at 128), while over 6144x16384 asm wins M 72-320
-  except 256 (up to 1.54x at 160) and FlyDSL takes 256 and 384 by 1.13-1.16x.
-  M = 160 at K = 16384 was the short-tile gate, since fixed; M = 128 at both N
-  now takes 32-row tiles, which were 1.24-1.38x faster than its split plan.
-- Of 140 timed mid-M shapes (M 65-512, N 2048-8192, K 4096-16384) the planner
-  is within 3% of the fastest plan the kernel compiles on 137, and 1.09x off
-  at worst (1x6144x16384, the skinny limit below). Short tiles and the narrow
-  split budget were set on those shapes with B in cache, so they are a fit,
-  not a prediction; 15 held-out shapes (N 2560-12288, K 5120-14336) take the
-  fastest plan on 14 and are 1.03x off on 272x12288x14336. Out of cache the
-  deep-K split still gains (1.27-1.33x on 256x6144x16384), but 128x3392x6144's
-  32-row tiles turn 1.25x faster into 1.02-1.05x slower.
+Known limits:
+- Mid M (65-512) leaves most CUs idle under every plan; on some of those
+  shapes tuned CK or asm instances are faster, and the tuned configs route
+  them there.
+- The short-tile and split-K thresholds are fitted to timed shapes (M 65-512,
+  N 2048-8192, K 1536-16384), not derived; outside that range they
+  extrapolate.
 - Mid M: where another plan beats the planner's with B out of cache but
   loses with B in cache, or the reverse, the planner keeps its plan.
-- The skinny A-read rule gives up skinny wins on preshuffled B at K = 16384
-  (N 3392-32768, 16-128 MiB of A reads: 1.04-1.20x), as a larger limit loses
-  4-8x6144x16384 to its 4-split plan (0.82-0.96x); 2x6144x16384 keeps skinny
-  at 0.96x.
-- Plain B at N > 16384 and M <= 2 runs the tile plan: 1.10x faster than
-  skinny with B out of cache, 0.95x with it in cache (1-2x32768x6144).
-- TAIL_HN costs about 0.8% on 20464x3392x6144 against a full-width tail tile;
-  the mixed grid's runtime M-tile split about 0.3% warm against a split
-  compiled per M (it keeps one kernel for every M).
-- 64x24576x16384 preshuffled runs unsplit 256x128 tiles at 0.97x of
-  256x256 tiles split twice; 64x32896x4096 fills only 129 of the CUs.
-- 608x65536x1536 preshuffled: M groups of 2 over its 3 M tiles leave the last
-  group half full. Groups of 4 are 1.07-1.13x faster there but slower over
-  178 sampled shapes.
-- Thresholds were timed on MI355X. MI350X (256 CUs, lower clock) runs the same
-  plans untimed; other CU counts are rejected (see VALIDATED_CU_NUM).
+- The skinny A-read limit (SKINNY_A_MIB) gives up some skinny wins on
+  preshuffled B at K = 16384, so that 4-8x6144x16384 keep their faster
+  4-split plan.
+- Plain B at N > 16384 and M <= 2 runs the tile plan: faster than skinny
+  with B out of cache, slower with it in cache.
+- TAIL_HN is slightly slower than a full-width tail tile, and the mixed
+  grid's runtime M-tile split slightly slower than one compiled per M; both
+  keep one kernel for every N tail and M.
+- Shapes just past the narrow limits run a slightly slower plan
+  (64x24576x16384: unsplit 256x128 tiles instead of 256x256 tiles split
+  twice) or leave CUs idle (64x32896x4096: 129 WGs).
+- group_m = 2 (variant.py) leaves the last M group half full on 3 M tiles
+  (608x65536x1536); group_m = 4 suits that shape but is slower on most.
+- Thresholds are fitted on MI355X. MI350X (256 CUs, lower clock) runs the
+  same plans without its own fit; other CU counts are rejected (see
+  VALIDATED_CU_NUM).
 """
 
 import functools
@@ -206,15 +196,11 @@ def _narrow_splits(M: int, N: int, K: int) -> int:
 
     A split pays when the K tiles it saves the longest WG (~0.93 us each)
     outweigh the partial write, ticket and fold (~5 us, plus ~5 us more as the
-    split grid approaches all CUs). The degree is then the one the M <= 64 path
-    picks, which the grid and the partial traffic bound: capping it at 2 left
-    M 72-112 over N 3392-6144 at K 6144 running 1.33-1.43x slower than the
-    4-split plan those bounds allow.
+    split grid approaches all CUs). The degree is then the most splits the
+    grid and the partial traffic allow, as on the M <= 64 path.
 
-    Deep K (_deep_k) triples the partial budget. The K walk is long enough
-    there that the partials pay for themselves: the 0.3 budget held N
-    2048-4096 at K 12288-16384 to 4 splits where 8 are 1.05-1.25x faster, and
-    N 3392-4096 to 2 where 4 are 1.07-1.16x faster.
+    Deep K (_deep_k) triples the partial budget: the K walk is long enough
+    there that the partials pay for themselves.
 
     Below M = 128 (no short tiles), a budget that allows only 2 splits gets
     4 where the grid and K allow them: the budget is too tight there, and 4
@@ -266,14 +252,11 @@ def _short_rows(M: int, N: int, K: int) -> int:
 
     A shorter tile buys WGs on the idle CUs and pays a pass over B for them,
     so it only wins while the CUs are idle:
-    - 32 rows need the 64-row grid to leave half the CUs idle. Taking the
-      shortest grid that merely fits one round gave 32 rows where the 64-row
-      grid already held 135-144 of the CUs (M 144-160 at N 5120-6144, M 288 at
-      N 3392, K 4096-6144), which runs 1.13-1.20x slower.
+    - 32 rows need the 64-row grid to leave half the CUs idle: once 64-row
+      tiles hold most CUs, 32-row tiles add B passes for few extra CUs.
     - At deep K (_deep_k) a split-K plan of at least 4 splits takes the shape
       instead: its 256-row tiles stream a quarter of the B per output row and
-      the splits fill the CUs that the short tiles were there for. Short tiles
-      ran 1.03-1.54x slower over M 144-512, N 2048-8192 at K 12288-16384.
+      the splits fill the CUs that the short tiles were there for.
     """
     if not (
         M >= BLOCK_M
@@ -306,9 +289,9 @@ def _mixed(M: int, N: int, K: int) -> bool:
     A full-tile grid of more than one round whose last round is partial
     (20464x3392x6144: 1120 WGs = 4.375 rounds) runs its last round with most
     CUs idle. A mixed grid keeps 256x256 tiles on the M tiles that fill whole
-    rounds and runs the rest as 256x128 tiles (about 0.8 of a full tile's
-    time), dispatched last, when they fit one round. Long K only: validated at
-    K = 6144, untimed below K = 4096.
+    rounds and runs the rest as 256x128 tiles (shorter than full tiles),
+    dispatched last, when they fit one round. Long K only (K >= 4096):
+    shorter K is outside the fitted range.
     """
     m_tiles, n_tiles = _ceildiv(M, TILE_M), _ceildiv(N, TILE_N)
     grid = m_tiles * n_tiles
@@ -318,7 +301,7 @@ def _mixed(M: int, N: int, K: int) -> bool:
     return 1 <= r1 < m_tiles and (m_tiles - r1) * _ceildiv(N, BLOCK_N) <= NUM_CUS
 
 
-# (N, K) -> (waves, depth) overrides for the timed decode shapes.
+# (N, K) -> (waves, depth) overrides for specific decode shapes.
 SKINNY_TABLE = {
     # 1x7168x7168: all 7 K blocks of a wave in flight.
     (7168, 7168): (8, 7),
