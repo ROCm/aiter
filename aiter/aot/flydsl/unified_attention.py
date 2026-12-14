@@ -43,9 +43,8 @@ _OUT_DTYPES = ("bf16", "f16")
 _KV_LAYOUTS = ("dense", "packed", "shuffled")
 _PAGE = 64
 _VEC = 16  # 5D-shuffled vectorization width
-# Query length of the prefill jobs. Above 2 so that a ragged batch (fewer rows than
-# a uniform one) still has more rows than (B - 1) * S + 1 and passes the router's
-# no-decode proof for causal batches.
+# Query length of the prefill jobs: several rows per sequence, so the replay takes
+# the prefill key rather than the single-row decode path.
 _PREFILL_SEQLEN_Q = 4
 _FAKE_NUM_BLOCKS = 8
 
@@ -68,29 +67,60 @@ def _key_jobs(num_kv_heads, group, causal, layout, page, kv_lens, cu_num) -> lis
     ``cu_num`` CUs: every output dtype, rescale threshold, batch_chunks bucket
     and interleaved hint."""
     # The router's own bucket set: every key it can select needs an artifact.
-    from aiter.ops.flydsl.unified_attention_kernels import _SCAN_LANES, _buckets_for
+    from aiter.ops.flydsl.unified_attention_kernels import (
+        _SCAN_LANES,
+        _buckets_for,
+        _interleaved,
+        _split_plan,
+    )
 
     shuffled = layout == "shuffled"
     name = (
         f"flydsl_unified_attn_c{int(causal)}_{{dtype}}_g{group}_shuf{int(shuffled)}"
-        "_thr{thr:g}_bc{chunks}_il{il}"
+        "_thr{thr:g}_bc{chunks}_il{il}{split}"
         + ("_kvpacked" if layout == "packed" else "")
         + (f"_hkv{num_kv_heads}" if num_kv_heads != _NUM_KV_HEADS else "")
         + (f"_p{page}" if page != _PAGE else "")
     )
     jobs = []
+    seen = set()
     for out_dtype in _OUT_DTYPES:
         for threshold, kv_len in kv_lens.items():
             for chunks in _buckets_for(causal):
                 # Rank-major order is causal only; the router never sets it otherwise.
                 for uniform in (True, False) if causal else (False,):
+                    num_seqs = chunks * _SCAN_LANES - 1
+                    # A uniform batch fills q at _PREFILL_SEQLEN_Q per sequence; one
+                    # row fewer is ragged, with the same grid.
+                    total_q = _PREFILL_SEQLEN_Q * num_seqs - (0 if uniform else 1)
+                    # The router's own rules pick the hint and the split count, so
+                    # the job's key is the one a call requests, run-only or not.
+                    il = _interleaved(
+                        num_kv_heads, causal, total_q, _PREFILL_SEQLEN_Q, num_seqs
+                    )
+                    s_cap = 1
+                    if out_dtype == "bf16":
+                        _, s_cap = _split_plan(
+                            num_kv_heads,
+                            num_kv_heads * group,
+                            _HEAD_DIM,
+                            total_q,
+                            _PREFILL_SEQLEN_Q,
+                            kv_len,
+                            num_seqs,
+                        )
+                    key = (out_dtype, threshold, chunks, il, s_cap)
+                    if key in seen:
+                        continue
+                    seen.add(key)
                     jobs.append(
                         {
                             "kernel_name": name.format(
                                 dtype=out_dtype,
                                 thr=threshold,
                                 chunks=chunks,
-                                il=int(uniform),
+                                il=int(il),
+                                split=f"_s{s_cap}" if s_cap > 1 else "",
                             ),
                             "gfx": AOT_ARCH_DEFAULT,
                             "cu_num": cu_num,
@@ -103,7 +133,7 @@ def _key_jobs(num_kv_heads, group, causal, layout, page, kv_lens, cu_num) -> lis
                             "shuffled_kv_cache": shuffled,
                             "max_seqlen_k": kv_len,
                             # Largest batch of the bucket: need = ceil((B + 1) / 64) == chunks.
-                            "num_seqs": chunks * _SCAN_LANES - 1,
+                            "num_seqs": num_seqs,
                             "uniform": uniform,
                         }
                     )
