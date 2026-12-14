@@ -4,13 +4,13 @@
 
 import pytest
 
-from aiter.ops.flydsl.attn_res_policy import fused_attn_res_takes
+from aiter.ops.flydsl.allreduce_policy import fused_attn_res_takes
+
+CELL = {"arch": "gfx950", "link": "xgmi", "world_size": 8, "hidden": 7168}
 
 
 def takes(place, m, nvb, decode):
-    return fused_attn_res_takes(
-        place, m, nvb, decode=decode, arch="gfx950", world_size=8
-    )
+    return fused_attn_res_takes(place, m, nvb, decode=decode, **CELL)
 
 
 @pytest.mark.parametrize("m", [1, 2, 4, 8])
@@ -42,13 +42,18 @@ def test_prefill_after_moe():
     assert not takes("after_moe", 4096, 8, False)
 
 
-def test_other_arch_or_world_never_fuses():
-    assert not fused_attn_res_takes(
-        "after_attention", 4, 8, decode=True, arch="gfx942", world_size=8
-    )
-    assert not fused_attn_res_takes(
-        "after_attention", 4, 8, decode=True, arch="gfx950", world_size=4
-    )
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"arch": "gfx942"},
+        {"world_size": 4},
+        {"link": "pcie"},
+        {"hidden": 4096},
+    ],
+)
+def test_other_cell_or_width_never_fuses(other):
+    ok = fused_attn_res_takes("after_attention", 4, 8, decode=True, **{**CELL, **other})
+    assert not ok  # nosec B101
 
 
 def test_unknown_place():

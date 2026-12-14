@@ -53,6 +53,16 @@ The fused tables (``FUSED_FAMILY_POLICIES``, ``fused_allreduce_ladders.json``)
 have the same two levels, keyed by the hidden width as well, and
 ``AITER_FLY_AR_FUSED_<ALG>_{MIN,MAX}_BYTES`` move their windows.
 
+**Fused all-reduce + AttnRes read**
+
+``fused_allreduce_attn_res_ladders.json``, keyed ``(arch, link, world_size,
+hidden)`` like the RMSNorm ladders, says where the fused kernel replaces the
+all-reduce and a separate AttnRes read: per place in the layer, decode or
+prefill, a token range and the smallest number of valid blocks (nvb)
+(``fused_attn_res_takes``), plus the prefill launch
+(``fused_attn_res_prefill_config``). A cell or width without an entry never
+fuses.
+
 **Pull (fused, Gemma only)**
 
 The exact bf16 ``pull`` schedule reads the ranks' CUDA-graph-registered inputs
@@ -1706,3 +1716,66 @@ def resolve_fused_policy(
         world_size=world_size,
     )
     return apply_env_overrides(row, prefix=FUSED_ENV_PREFIX)
+
+
+# ---------------------------------------------------------------------------
+# Fused all-reduce + AttnRes read
+# ---------------------------------------------------------------------------
+
+ATTN_RES_PLACES = ("after_attention", "after_moe")
+ATTN_RES_LADDERS_JSON = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "configs",
+    "comm",
+    "fused_allreduce_attn_res_ladders.json",
+)
+
+
+@functools.cache
+def _attn_res_table() -> dict:
+    """``(arch, link, world_size, hidden)`` -> that width's rules and prefill launch."""
+    with open(ATTN_RES_LADDERS_JSON) as f:
+        spec = json.load(f)
+    table = {}
+    for p in spec["platforms"]:
+        for hidden, entry in p["hidden"].items():
+            table[(p["arch"], p["link"], int(p["world_size"]), int(hidden))] = entry
+    return table
+
+
+def fused_attn_res_takes(
+    place: str,
+    num_tokens: int,
+    nvb: int,
+    *,
+    decode: bool,
+    arch: str,
+    link: str,
+    world_size: int,
+    hidden: int,
+) -> bool:
+    """Whether the fused all-reduce + AttnRes kernel runs for this call; the
+    same answer on every rank of the group."""
+    if place not in ATTN_RES_PLACES:
+        raise ValueError(f"place must be one of {ATTN_RES_PLACES}, got {place!r}")
+    entry = _attn_res_table().get((arch, link, world_size, hidden), {})
+    for rule in entry.get(place, {}).get("decode" if decode else "prefill", []):
+        top = rule["max_tokens"]
+        if (
+            rule["min_tokens"] <= num_tokens
+            and (top is None or num_tokens <= top)
+            and nvb >= rule["min_nvb"]
+        ):
+            return True
+    return False
+
+
+def fused_attn_res_prefill_config(
+    *, arch: str, link: str, world_size: int, hidden: int
+) -> dict | None:
+    """The tuned FusedARAttnRes launch (nwg, nwaves, wpe, data_mem, knobs), or None."""
+    return (
+        _attn_res_table()
+        .get((arch, link, world_size, hidden), {})
+        .get("prefill_config")
+    )

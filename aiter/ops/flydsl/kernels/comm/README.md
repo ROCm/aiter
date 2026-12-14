@@ -374,8 +374,8 @@ are faster; then the caller runs its own.
 - `place`: `after_attention` (o_proj's sum, the read before the FFN) or `after_moe` (the shared experts' sum on top
   of the stream with the latent tail added, the next layer's attention read).
 
-When it runs is in `configs/comm/fused_attn_res_policy.json` (read by `attn_res_policy.fused_attn_res_takes`): per
-arch, world size, place, decode or prefill, token range and the smallest number of valid blocks (nvb). The rules
+When it runs is in `configs/comm/fused_allreduce_attn_res_ladders.json` (read by
+`allreduce_policy.fused_attn_res_takes`): per arch, link, world size, hidden size, place, decode or prefill, token range and the smallest number of valid blocks (nvb). The rules
 come from end-to-end runs of Kimi-K3 at TP8 on 8x MI355X against aiter main: a fused read saves a pass over the
 row, which grows with nvb, and the place after the MoE pays only where that saving beats the extra latent
 all-reduce it needs. From 4096 tokens neither place fuses: there the fused read was at parity with aiter main end to end. An arch or

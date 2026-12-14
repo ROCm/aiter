@@ -975,7 +975,7 @@ class GroupCoordinator:
         the blocks (rows 0..nvb valid), cw and ow [H] fp32 the score and
         output-norm weights. Returns (out, prefix): the normed read and
         residual + all_reduce(input_). Returns None when no fused kernel takes
-        the inputs or the measured policy (aiter.ops.flydsl.attn_res_policy)
+        the inputs or the measured policy (aiter.ops.flydsl.allreduce_policy.fused_attn_res_takes)
         says it does not pay at this place ("after_attention" or "after_moe"),
         token count and nvb; the caller then runs its own all-reduce and read.
 

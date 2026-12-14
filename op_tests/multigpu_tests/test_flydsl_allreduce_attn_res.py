@@ -28,7 +28,7 @@ CASES_NVB = tuple(range(1, 9))
 GRAPH_M = (1, 8)
 GRAPH_NVB = (1, 5, 8)  # one call each, captured in one graph
 FACADE_M = (1, 8, 9)
-# The facade from the policy file (attn_res_policy): (place, tokens, nvb, fused?)
+# The facade from the policy file (allreduce_policy.fused_attn_res_takes): (place, tokens, nvb, fused?)
 POLICY_CASES = (
     ("after_attention", 1024, 1, True),
     ("after_attention", 2048, 2, False),
@@ -260,7 +260,7 @@ def _bench_worker(rank, world, init_method, shapes, calls, rounds):
         "gloo", init_method=init_method, world_size=world, rank=rank
     )
     group = dist.group.WORLD
-    import aiter.ops.flydsl.attn_res_policy as policy
+    import aiter.ops.flydsl.allreduce_policy as policy
     from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
     from aiter.jit.utils.chip_info import get_gfx
     from aiter.ops.triton.fusions.attn_res import attn_res_gate
@@ -284,7 +284,16 @@ def _bench_worker(rank, world, init_method, shapes, calls, rounds):
         inp = rnd(m, H, scale=2.0, gen=own).bfloat16()
         residual = rnd(m, H, scale=4.0).bfloat16()
         bank = rnd(m, NB, H, scale=4.0).bfloat16()
-        decision = takes(place, m, nvb, decode=m <= 8, arch=get_gfx(), world_size=world)
+        decision = takes(
+            place,
+            m,
+            nvb,
+            decode=m <= 8,
+            arch=get_gfx(),
+            link=policy.detect_link(),
+            world_size=world,
+            hidden=H,
+        )
 
         def main_arm(inp=inp, residual=residual, bank=bank, nvb=nvb):
             ar = ca.custom_all_reduce(inp)

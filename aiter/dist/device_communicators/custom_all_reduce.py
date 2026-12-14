@@ -3920,7 +3920,7 @@ class CustomAllreduce:
         """The all-reduce of ``inp`` and the AttnRes read of the new residual in
         one FlyDSL kernel, or None when the kernel does not take the shapes or
         the measured policy says the caller's all-reduce and read are faster at
-        this ``place`` and size (``attn_res_policy``); the caller then runs its
+        this ``place`` and size (``allreduce_policy.fused_attn_res_takes``); the caller then runs its
         own all-reduce and read. Up to 8 tokens (decode) it is
         ``AllReduceAttnRes``, from 29 tokens (prefill) the exact two-stage
         ``FusedARAttnRes`` with the tuned launch of the policy file.
@@ -3939,20 +3939,21 @@ class CustomAllreduce:
         if self.disabled or inp.dim() != 2:
             return None
         from aiter.jit.utils.chip_info import get_gfx
-        from aiter.ops.flydsl.attn_res_policy import (
-            fused_attn_res_prefill_config,
-            fused_attn_res_takes,
-        )
+        from aiter.ops.flydsl import allreduce_policy as fly_policy
 
         m, hidden = int(inp.shape[0]), int(inp.shape[1])
-        arch = get_gfx()
+        arch, link = get_gfx(), fly_policy.detect_link()
         decode = m <= 8
-        if not fused_attn_res_takes(
-            place, m, nvb, decode=decode, arch=arch, world_size=self.world_size
-        ):
+        cell = {
+            "arch": arch,
+            "link": link,
+            "world_size": self.world_size,
+            "hidden": hidden,
+        }
+        if not fly_policy.fused_attn_res_takes(place, m, nvb, decode=decode, **cell):
             return None
         if not decode:
-            cfg = fused_attn_res_prefill_config(arch=arch, world_size=self.world_size)
+            cfg = fly_policy.fused_attn_res_prefill_config(**cell)
             if cfg is None or m % self.world_size or hidden % 512:
                 return None
             pf = self._fly_attn_res_pf.get(hidden)
