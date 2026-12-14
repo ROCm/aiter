@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 import importlib
+import sys
 import types
 from collections.abc import Callable
 from typing import Any, NamedTuple, Union, get_args, get_origin
@@ -50,6 +51,13 @@ def call_eager_bodies_directly(enabled: bool) -> bool:
     previous setting; tests turn it off to compare with the dispatch."""
     global _eager_direct
     previous = _eager_direct
+    # core.py imports this file as the top-level module torch_guard and the op
+    # modules import aiter.jit.utils.torch_guard: two module objects, each
+    # with its own switch, and compile_ops registers through the first.
+    for name in ("torch_guard", "aiter.jit.utils.torch_guard"):
+        module = sys.modules.get(name)
+        if module is not None:
+            module._eager_direct = enabled
     _eager_direct = enabled
     return previous
 

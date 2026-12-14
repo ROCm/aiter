@@ -13,6 +13,7 @@ so no GPU kernel runs. Run as a script, the file runs its cases through pytest.
 
 import enum
 import functools
+import importlib.util
 import inspect
 import sys
 
@@ -83,6 +84,29 @@ def _routed_probe():
     return _direct_routed_probe
 
 
+@functools.cache
+def _copy_probe():
+    """torch_guard.py loaded as the top-level module torch_guard, the module
+    object compile_ops registers its entries through (core.py puts its
+    directory on sys.path), and a probe op registered through it on first use.
+    Without a built AITER nothing has loaded that copy yet, so it is loaded."""
+    copy = sys.modules.get("torch_guard")
+    if copy is None:
+        spec = importlib.util.spec_from_file_location(
+            "torch_guard", torch_guard.__file__
+        )
+        copy = importlib.util.module_from_spec(spec)
+        sys.modules["torch_guard"] = copy
+        spec.loader.exec_module(copy)
+    assert copy is not torch_guard
+
+    @copy.torch_compile_guard(direct_eager=True)
+    def _direct_copy_probe(x: torch.Tensor) -> torch.Tensor:
+        return x + 3
+
+    return copy, _direct_copy_probe
+
+
 CALLS = []
 
 
@@ -108,7 +132,7 @@ _args_probe = torch_compile_guard(direct_eager=True)(_recording_body)
 
 PROBES = ("aiter::_direct_probe", "aiter::_direct_off_probe")
 PROBES += ("aiter::_direct_bound_probe", "aiter::_direct_routed_probe")
-PROBES += ("aiter::_direct_args_probe",)
+PROBES += ("aiter::_direct_args_probe", "aiter::_direct_copy_probe")
 
 
 def _direct(event):
@@ -239,6 +263,22 @@ def test_the_switch_turns_the_direct_call_off():
     finally:
         torch_guard.call_eager_bodies_directly(previous)
     assert calls == 1
+
+
+def test_the_switch_reaches_the_ops_of_both_module_copies():
+    copy, probe = _copy_probe()
+    x = _x()
+    assert _dispatches(lambda: probe(x))[1] == 0
+    for switch in (torch_guard, copy):
+        previous = switch.call_eager_bodies_directly(False)
+        try:
+            calls = [
+                _dispatches(lambda op=op: op(x))[1] for op in (_direct_probe, probe)
+            ]
+        finally:
+            switch.call_eager_bodies_directly(previous)
+        assert calls == [1, 1], switch.__name__
+    assert _dispatches(lambda: probe(x))[1] == 0
 
 
 def test_torch_compile_records_the_op():

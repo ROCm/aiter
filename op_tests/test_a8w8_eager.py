@@ -205,16 +205,19 @@ def _check_quant(x, q, scale, what):
     assert not off.any(), f"{what}: {int(off.sum())} values more than a step off"
 
 
-def _host_us(fn, iters=50):
-    """Host time of one call in us, over ``iters`` calls queued back to back."""
-    fn()
+def _host_us(fn, iters=50, runs=10):
+    """Host time of one call in us: the median over ``runs`` runs of ``iters``
+    calls queued back to back, after one run discarded. Each run starts on an
+    idle device, so a long kernel does not fill the queue and block the host."""
+    samples = []
+    for _ in range(runs + 1):
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        for _ in range(iters):
+            fn()
+        samples.append((time.perf_counter() - start) / iters * 1e6)
     torch.cuda.synchronize()
-    start = time.perf_counter()
-    for _ in range(iters):
-        fn()
-    elapsed = time.perf_counter() - start
-    torch.cuda.synchronize()
-    return elapsed / iters * 1e6
+    return statistics.median(samples[1:])
 
 
 # Each arm is timed four times, in ABBA order twice, so that neither arm is
@@ -618,7 +621,9 @@ def check_rebound_ops():
 
 def check_profiler_inputs():
     """With record_shapes, a direct GEMM records the op and its CK entry as
-    the dispatch does, with the same input shapes, marked direct_eager."""
+    the dispatch does, with the same input shapes, marked direct_eager. With
+    the direct calls turned off, the CK entry, which `compile_ops` registers
+    through its own copy of torch_guard, dispatches as well."""
     m, n, k = 64, 256, 512
     xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
     with (
@@ -632,7 +637,11 @@ def check_profiler_inputs():
         events = [e for e in prof.events() if e.name == op]
         direct = [e for e in events if _direct(e)]
         dispatched = [e for e in events if not _direct(e)]
-        assert (len(direct), len(dispatched)) == (1, 1), (op, len(events))
+        found = [
+            (getattr(e, "kwinputs", None), e.cpu_parent and e.cpu_parent.name)
+            for e in events
+        ]
+        assert (len(direct), len(dispatched)) == (1, 1), (op, found)
         assert not direct[0].is_user_annotation, f"{op}: recorded without inputs"
         assert direct[0].input_shapes == dispatched[0].input_shapes, op
         shapes[op] = direct[0].input_shapes
