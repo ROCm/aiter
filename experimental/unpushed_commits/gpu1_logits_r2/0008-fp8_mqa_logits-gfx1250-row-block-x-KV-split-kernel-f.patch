@@ -1,0 +1,1131 @@
+From d6ff99c0186a26ed927dd015804bcc99615c587a Mon Sep 17 00:00:00 2001
+From: omuhamma <omar.muhammad@amd.com>
+Date: Thu, 26 Nov 2026 01:13:15 +0000
+Subject: [PATCH 8/9] fp8_mqa_logits gfx1250: row-block x KV-split kernel for
+ 32 heads x 128
+
+Replaces the row-group kernel for every row count of the 32 x 128 indexer.
+Warps along query rows share each TDM K tile (+ kv scales) in an LDS ring;
+the QK WMMA is batched over warps with K broadcast, and 16/32-key steps are
+software pipelined with sched_barrier (WMMA j | LDS loads j+1 | epilogue j-1).
+Small row counts get a KV split; row blocks run longest-first; stores are
+unmasked inside every row's window.
+
+Head-sum path by shape (launch table, shape-only):
+- KV > 4096 and >= 32 rows: matrix core. An exact power-of-two scale per
+  (row, head) through the WMMA A-scale bounds |s * c| <= 1, so relu is the
+  clamp of the fp16 conversion; a batched fp16 WMMA with block-diagonal
+  w hi/lo rows sums the heads. Error is the same fp16 class as the PR's
+  matrix-core path (vs fp64, max-abs/row-max ~3e-4; ~1-2% higher worst-case
+  and RMS than the previous kernel on the measured shapes).
+- KV <= 4096, or < 32 rows: exact fp32 VALU head sum (int-max relu, pk_fma),
+  ~4e-5 like the previous fp32 path.
+A logit never depends on the launch shape, so all call modes agree bit for bit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../gfx1250/attention/fp8_mqa_logits.py       | 632 +++++++++++-------
+ aiter/ops/triton/attention/fp8_mqa_logits.py  |  63 +-
+ .../attention/fp8_mqa_logits/DEFAULT.json     | 248 ++++---
+ 3 files changed, 571 insertions(+), 372 deletions(-)
+
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
+index 1e985777c..fbc466c36 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
+@@ -37,7 +37,6 @@ def relu_f32(x):
+     return _relu_f32_dual_gfx1250(x)
+ 
+ 
+-
+ @gluon.jit
+ def _load_kv_scales_block(
+     base_ptr,
+@@ -758,16 +757,138 @@ def _gluon_fp8_mqa_logits_kernel(
+         )
+ 
+ 
+-_gluon_fp8_mqa_logits_rowgroup_kernel_repr = make_kernel_repr(
+-    "_gluon_fp8_mqa_logits_rowgroup_kernel",
++@gluon.constexpr_function
++def _bases3(n, unit, dim):
++    """log2(n) rank-3 linear-layout bases stepping `unit` along `dim`."""
++    out = []
++    i = 1
++    while i < int(n):
++        out.append([int(unit) * i if d == int(dim) else 0 for d in range(3)])
++        i *= 2
++    return out
++
++
++@gluon.jit
++def _iota3(N: gl.constexpr, layout: gl.constexpr, DIM: gl.constexpr):
++    """arange(N) along DIM of a rank-3 `layout`, expanded to rank 3."""
++    if DIM == 0:
++        return gl.arange(0, N, layout=gl.SliceLayout(1, gl.SliceLayout(2, layout)))[
++            :, None, None
++        ]
++    elif DIM == 1:
++        return gl.arange(0, N, layout=gl.SliceLayout(0, gl.SliceLayout(2, layout)))[
++            None, :, None
++        ]
++    else:
++        return gl.arange(0, N, layout=gl.SliceLayout(0, gl.SliceLayout(1, layout)))[
++            None, None, :
++        ]
++
++
++@gluon.jit
++def _head_leaves(s, ROWS: gl.constexpr, N: gl.constexpr):
++    """[ROWS * 32, N] WMMA accumulator -> 16 tensors [ROWS, 2, N], one per in-lane head.
++
++    Row m = r * 32 + t * 16 + h * 8 + j is head t * 16 + h * 8 + j of query row r;
++    j and t are in registers, h is the lane half. All steps only rename registers.
++    """
++    x = gl.reshape(s, [ROWS, 2, 2, 8, N])
++    x = gl.permute(x, [0, 2, 4, 1, 3])
++    x = gl.reshape(x, [ROWS, 2, N, 2, 2, 2, 2])
++    a0, a1 = gl.split(x)
++    a00, a01 = gl.split(a0)
++    a10, a11 = gl.split(a1)
++    b0, b1 = gl.split(a00)
++    b2, b3 = gl.split(a01)
++    b4, b5 = gl.split(a10)
++    b6, b7 = gl.split(a11)
++    c0, c1 = gl.split(b0)
++    c2, c3 = gl.split(b1)
++    c4, c5 = gl.split(b2)
++    c6, c7 = gl.split(b3)
++    c8, c9 = gl.split(b4)
++    c10, c11 = gl.split(b5)
++    c12, c13 = gl.split(b6)
++    c14, c15 = gl.split(b7)
++    return c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15
++
++
++@gluon.jit
++def _head_sum_fp32(s, wl, ROWS: gl.constexpr, N: gl.constexpr):
++    """sum_h relu(s[r * 32 + h, n]) * w[r, h] in fp32 -> [ROWS, N].
++
++    relu on the fp32 bits (v_max_i32, no canonicalize), two fma chains (v_pk_fma_f32),
++    cross-lane-half add; the order is fixed by head index.
++    """
++    s = gl.maximum(s.to(gl.int32, bitcast=True), 0).to(gl.float32, bitcast=True)
++    sl = _head_leaves(s, ROWS, N)
++    a = sl[0] * wl[0]
++    b = sl[1] * wl[1]
++    for h in gl.static_range(2, 16, 2):
++        a = gl.fma(sl[h], wl[h], a)
++        b = gl.fma(sl[h + 1], wl[h + 1], b)
++    return gl.sum(a + b, axis=1)
++
++
++@gluon.jit
++def _head_sum_mma(s, w_bd, BM: gl.constexpr):
++    """Batched f16 WMMA head sum of scores pre-scaled into [-1, 1] -> [NW * BM, N].
++
++    relu is the [0, 1] clamp, folded into v_cvt_pk_f16_f32. Output rows [0, BM) per warp
++    hold the w_hi sums, rows [BM, 2 BM) the w_lo sums.
++    """
++    NW: gl.constexpr = s.shape[0]
++    N: gl.constexpr = s.shape[2]
++    hs_l: gl.constexpr = w_bd.type.layout.parent
++    p = gl.minimum(gl.maximum(s.to(gl.float16), 0.0), 1.0)
++    p = gl.convert_layout(
++        p, gl.DotOperandLayout(operand_index=1, parent=hs_l, k_width=8)
++    )
++    hs = gl.amd.gfx1250.wmma(w_bd, p, gl.zeros([NW, 16, N], gl.float32, hs_l))
++    red = gl.sum(gl.reshape(hs, [NW, 16 // BM, BM, N]), axis=1)
++    return gl.reshape(red, [NW * BM, N])
++
++
++@gluon.jit
++def _epilogue(
++    s, kvs, cb, head, dst, BM: gl.constexpr, MMA: gl.constexpr, STORE: gl.constexpr
++):
++    """Head sum of a [NW, BM * 32, SUB_N] score step, * kv scale, store at key kv0 + cb.
++
++    head = (w_bd, w_leaves, out_scale), dst = (lo, hi, f_lo, f_hi, base, offs, ptrs).
++    STORE: 0 buffer store (unmasked if the step is inside every row's window),
++    1 global store, 2 packed.
++    """
++    w_bd, wl, out_sc = head
++    if MMA:
++        red = _head_sum_mma(s, w_bd, BM)
++    else:
++        rows: gl.constexpr = s.shape[0] * BM
++        n: gl.constexpr = s.shape[2]
++        red = _head_sum_fp32(gl.reshape(s, [rows * 32, n]), wl, rows, n)
++    red = red * out_sc * kvs[None, :]
++    lo, hi, f_lo, f_hi, o_base, o_offs, o_ptrs = dst
++    if STORE == 2:
++        gl.store(o_ptrs + cb, red, mask=(cb >= lo) & (cb < hi))
++    elif STORE == 0:
++        if (cb >= f_lo) & (cb <= f_hi):
++            gl.amd.cdna4.buffer_store(red, ptr=o_base + cb, offsets=o_offs)
++        else:
++            mask = (cb >= lo) & (cb < hi)
++            gl.amd.cdna4.buffer_store(red, ptr=o_base + cb, offsets=o_offs, mask=mask)
++    else:
++        gl.store(o_base + cb + o_offs, red, mask=(cb >= lo) & (cb < hi))
++
++
++_gluon_fp8_mqa_logits_rowsplit_kernel_repr = make_kernel_repr(
++    "_gluon_fp8_mqa_logits_rowsplit_kernel",
+     [
+-        "NUM_HEADS",
+-        "HEAD_SIZE",
+-        "BLOCK_M",
+-        "BLOCK_KV",
++        "BM",
+         "NUM_WARPS",
+-        "WARPS_M",
+-        "USE_BUFFER_LOAD",
++        "BLOCK_KV",
++        "SUB_N",
++        "NUM_BUFFERS",
++        "HEADSUM_MMA",
+         "USE_BUFFER_STORE",
+         "EXACT_ROWS",
+         "PACKED",
+@@ -775,277 +896,276 @@ _gluon_fp8_mqa_logits_rowgroup_kernel_repr = make_kernel_repr(
+ )
+ 
+ 
+-@gluon.jit(repr=_gluon_fp8_mqa_logits_rowgroup_kernel_repr)
+-def _gluon_fp8_mqa_logits_rowgroup_kernel(
+-    Q_ptr,
+-    KV_ptr,
+-    kv_scales_ptr,
+-    weights_ptr,
++@gluon.jit(repr=_gluon_fp8_mqa_logits_rowsplit_kernel_repr)
++def _gluon_fp8_mqa_logits_rowsplit_kernel(
++    Q_ptr,  # fp8e4m3 [seq_len, 32, 128], unit stride along the head dim
++    KV_ptr,  # fp8e4m3 [seq_len_kv, 128], unit column stride
++    kv_scales_ptr,  # fp32 [seq_len_kv], contiguous
++    weights_ptr,  # fp32 [seq_len, 32]
+     cu_start_ptr,
+     cu_end_ptr,
+-    logits_ptr,
++    logits_ptr,  # fp32 [seq_len, seq_len_kv]; flat when PACKED
+     out_offsets_ptr,
+     seq_len: gl.int32,
+     seq_len_kv: gl.int32,
+-    NUM_HEADS: gl.constexpr,
+-    HEAD_SIZE: gl.constexpr,
+     stride_q_s: gl.int32,
+-    stride_q_h: gl.constexpr,
+-    stride_q_d: gl.constexpr,
++    stride_q_h: gl.int32,
+     stride_kv_s: gl.int32,
+-    stride_kv_d: gl.constexpr,
+     stride_w_s: gl.int32,
+-    stride_w_h: gl.constexpr,
++    stride_w_h: gl.int32,
+     stride_logits_s: gl.int32,
+-    stride_logits_k: gl.int32,
+-    BLOCK_M: gl.constexpr,
+-    BLOCK_KV: gl.constexpr,
+-    NUM_WARPS: gl.constexpr,
+-    WARPS_M: gl.constexpr,
+-    USE_BUFFER_LOAD: gl.constexpr,
++    num_kv_splits: gl.int32,
++    BM: gl.constexpr,  # query rows per warp
++    NUM_WARPS: gl.constexpr,  # warps along rows, all sharing every K tile
++    BLOCK_KV: gl.constexpr,  # keys per TDM tile
++    SUB_N: gl.constexpr,  # keys per pipeline step
++    NUM_BUFFERS: gl.constexpr,  # LDS ring depth in tiles
++    HEADSUM_MMA: gl.constexpr,  # fp16 head sum on the matrix core, else fp32 VALU
+     USE_BUFFER_STORE: gl.constexpr,
+     EXACT_ROWS: gl.constexpr = False,
+     PACKED: gl.constexpr = False,
+-    NUM_KV_BUFFERS: gl.constexpr = 2,
+-    HEADSUM_WMMA: gl.constexpr = False,  # weighted head sum as a second (fp16) WMMA against block-diagonal weights
+-    KV_PIPE: gl.constexpr = False,  # refill the slot read one tile ago before the wait (NUM_KV_BUFFERS >= 3)
+-    KVS_PREFETCH: gl.constexpr = False,  # load the next tile's kv scales one iteration ahead
+ ):
+-    block_id = gl.num_programs(0) - gl.program_id(axis=0) - 1
+-    row0 = gl.minimum(block_id * BLOCK_M, seq_len - BLOCK_M)
+-    if not USE_BUFFER_STORE:
+-        stride_logits_s = stride_logits_s.to(gl.int64)
+-
+-    WARP_SIZE: gl.constexpr = 32
+-    WARPS_N: gl.constexpr = NUM_WARPS // WARPS_M
+-    BM_ROWS: gl.constexpr = BLOCK_M * NUM_HEADS
+-    WB_N: gl.constexpr = [[0, 1], [0, 2], [0, 4]]
+-    WB_M: gl.constexpr = [
+-        [NUM_HEADS // 16, 0],
+-        [2 * (NUM_HEADS // 16), 0],
+-        [4 * (NUM_HEADS // 16), 0],
+-    ]
+-    if WARPS_N == 1:
+-        if WARPS_M == 1:
+-            warp_bases: gl.constexpr = []
+-        elif WARPS_M == 2:
+-            warp_bases: gl.constexpr = [WB_M[0]]
+-        elif WARPS_M == 4:
+-            warp_bases: gl.constexpr = [WB_M[0], WB_M[1]]
+-        else:
+-            warp_bases: gl.constexpr = [WB_M[0], WB_M[1], WB_M[2]]
+-    elif WARPS_N == 2:
+-        if WARPS_M == 1:
+-            warp_bases: gl.constexpr = [WB_N[0]]
+-        elif WARPS_M == 2:
+-            warp_bases: gl.constexpr = [WB_N[0], WB_M[0]]
+-        else:
+-            warp_bases: gl.constexpr = [WB_N[0], WB_M[0], WB_M[1]]
+-    elif WARPS_N == 4:
+-        if WARPS_M == 1:
+-            warp_bases: gl.constexpr = [WB_N[0], WB_N[1]]
+-        else:
+-            warp_bases: gl.constexpr = [WB_N[0], WB_N[1], WB_M[0]]
+-    else:
+-        gl.static_assert(WARPS_N == 8 and WARPS_M == 1, "WARPS_N 8 needs WARPS_M 1")
+-        warp_bases: gl.constexpr = [WB_N[0], WB_N[1], WB_N[2]]
+-    if NUM_HEADS == 32:
+-        reg_bases: gl.constexpr = [[1, 0]]
+-    elif NUM_HEADS == 64:
+-        reg_bases: gl.constexpr = [[1, 0], [2, 0]]
+-    else:
+-        reg_bases: gl.constexpr = []
+-    mfma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
++    """Row-block x KV-split logits for 32 heads x 128.
++
++    Program (m, s) owns BM * NUM_WARPS query rows and the s-th share of the BLOCK_KV
++    tiles of their union key range; TDM brings each K tile and its scales to LDS.
++    The WMMA is batched over warps ([NUM_WARPS, BM * 32, SUB_N]). Each SUB_N-key step,
++    fenced by sched_barrier, runs WMMA S_j, the LDS loads of step j + 1 and the epilogue
++    and store of S_{j-1}.
++
++    HEADSUM_MMA: the WMMA A-scale multiplies row (r, h) by c = 2^-E with
++    2^E >= 448 * |q_h|_1 >= |s|, so s * c is in [-1, 1] and relu is the clamp of the f16
++    conversion; a batched fp16 WMMA with block-diagonal w / c (hi + lo rows) sums the
++    heads. Otherwise the head sum is exact fp32 on the VALU. Either way a logit does not
++    depend on the launch shape, so all call modes agree bit for bit.
++    """
++    H: gl.constexpr = 32
++    D: gl.constexpr = 128
++    NW: gl.constexpr = NUM_WARPS
++    ROWS: gl.constexpr = BM * NW
++    MW: gl.constexpr = BM * H  # WMMA rows per warp
++    mma: gl.constexpr = gl.amd.AMDWMMALayout(
+         version=3,
+         transposed=False,
+         instr_shape=[16, 16, 128],
+-        warp_bases=warp_bases,
+-        reg_bases=reg_bases,
+-    )
+-    dot_a_layout: gl.constexpr = gl.DotOperandLayout(
+-        operand_index=0, parent=mfma_layout, k_width=16
++        rank=3,
++        warp_bases=_bases3(NW, 1, 0),
++        reg_bases=_bases3(MW // 16, 1, 1) + _bases3(SUB_N // 16, 1, 2),
+     )
+-    dot_b_layout: gl.constexpr = gl.DotOperandLayout(
+-        operand_index=1, parent=mfma_layout, k_width=16
+-    )
+-    Q_INNER: gl.constexpr = HEAD_SIZE // 16
+-    layout_q: gl.constexpr = gl.BlockedLayout(
+-        size_per_thread=[1, 16],
+-        threads_per_warp=[WARP_SIZE // Q_INNER, Q_INNER],
+-        warps_per_cta=[NUM_WARPS, 1],
+-        order=[1, 0],
+-    )
+-    SPT_N: gl.constexpr = max(1, BLOCK_KV // (WARP_SIZE * NUM_WARPS))
+-    store_layout: gl.constexpr = gl.BlockedLayout(
+-        size_per_thread=[1, SPT_N],
+-        threads_per_warp=[1, WARP_SIZE],
+-        warps_per_cta=[1, NUM_WARPS],
+-        order=[1, 0],
++    dot_a: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mma, k_width=16)
++    dot_b: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mma, k_width=16)
++    # one K sub-tile, loaded once and broadcast over the warps
++    k_l: gl.constexpr = gl.SliceLayout(0, dot_b)
++    hs_l: gl.constexpr = gl.amd.AMDWMMALayout(
++        version=3,
++        transposed=False,
++        instr_shape=[16, 16, 32],
++        rank=3,
++        warp_bases=_bases3(NW, 1, 0),
++        reg_bases=_bases3(SUB_N // 16, 1, 2),
+     )
++    dot_w: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=hs_l, k_width=8)
++    STORE: gl.constexpr = 2 if PACKED else (0 if USE_BUFFER_STORE else 1)
++
++    # reversed row-block order: with causal rows the longest key ranges start first
++    pid_m = gl.num_programs(0) - 1 - gl.program_id(0)
++    pid_s = gl.program_id(1)
++    row0 = pid_m * ROWS
++    if seq_len >= ROWS:
++        # the last block overlaps its neighbour and writes the same bits again
++        row0 = gl.minimum(row0, seq_len - ROWS)
++
++    # union key range and the window every row covers (scalar loads -> SGPRs)
++    u_start = seq_len_kv
++    u_end = 0
++    lo_max = 0
++    hi_min = seq_len_kv
++    for r in gl.static_range(ROWS):
++        rr = gl.minimum(row0 + r, seq_len - 1)
++        s_r = gl.maximum(gl.load(cu_start_ptr + rr), 0)
++        e_r = gl.minimum(gl.load(cu_end_ptr + rr), seq_len_kv)
++        ok = (e_r > s_r) & (row0 + r < seq_len)
++        u_start = gl.where(ok, gl.minimum(u_start, s_r), u_start)
++        u_end = gl.where(ok, gl.maximum(u_end, e_r), u_end)
++        lo_max = gl.maximum(lo_max, s_r)
++        hi_min = gl.minimum(hi_min, gl.where(row0 + r < seq_len, e_r, -1))
++    u_start = gl.minimum(u_start, u_end)
++    n_tiles = gl.cdiv(u_end - u_start, BLOCK_KV)
++    tiles_per_split = gl.cdiv(n_tiles, num_kv_splits)
++    t_begin = pid_s * tiles_per_split
++    n_my = gl.maximum(gl.minimum(t_begin + tiles_per_split, n_tiles) - t_begin, 0)
++    kv0 = u_start + t_begin * BLOCK_KV  # first key of this program
++
++    # Q [NW, MW, D] straight into the WMMA A layout
++    q_b = _iota3(NW, dot_a, 0)
++    q_m = _iota3(MW, dot_a, 1)
++    q_d = _iota3(D, dot_a, 2)
++    q_row = gl.minimum(row0 + q_b * BM + q_m // H, seq_len - 1).to(gl.int64)
++    mfma_q = gl.load(Q_ptr + q_row * stride_q_s + (q_m % H) * stride_q_h + q_d)
++
++    if HEADSUM_MMA:
++        # eb = biased exponent of 1/c = 2^E, per (row, head)
++        l1 = gl.sum(gl.abs(mfma_q.to(gl.float32)), axis=2) * 448.0
++        lb = l1.to(gl.int32, bitcast=True)
++        eb = ((lb >> 23) & 255) + ((lb & 0x7FFFFF) != 0).to(gl.int32)
++        eb = gl.where(l1 > 0.0, gl.minimum(eb, 200), 127)
++        sc_l: gl.constexpr = gl.amd.gfx1250.get_wmma_scale_layout(
++            dot_a, [NW, MW, D // 32]
++        )
++        q_sc = gl.convert_layout(254 - eb, gl.SliceLayout(2, sc_l))[:, :, None]
++        q_sc = (q_sc + gl.zeros([NW, MW, D // 32], gl.int32, sc_l)).to(gl.uint8)
+ 
+-    m_q = gl.arange(0, BM_ROWS, layout=gl.SliceLayout(1, layout_q))
+-    d_q = gl.arange(0, HEAD_SIZE, layout=gl.SliceLayout(0, layout_q))
+-    q = gl.amd.cdna4.buffer_load(
+-        ptr=Q_ptr,
+-        offsets=(row0 + m_q // NUM_HEADS)[:, None] * stride_q_s
+-        + (m_q % NUM_HEADS)[:, None] * stride_q_h
+-        + d_q[None, :] * stride_q_d,
+-        cache=".cg",
++        # block-diagonal [NW, 16, MW] w / c: row r = w_hi of query row r, BM + r = w_lo
++        wbd_l: gl.constexpr = gl.BlockedLayout(
++            [1, 1, 8], [1, 2, 16], [NW, 1, 1], [2, 1, 0]
++        )
++        w_i = _iota3(16, wbd_l, 1)
++        w_j = _iota3(MW, wbd_l, 2)
++        w_r = w_j // H
++        w_row = gl.minimum(row0 + _iota3(NW, wbd_l, 0) * BM + w_r, seq_len - 1)
++        w = gl.load(weights_ptr + w_row * stride_w_s + (w_j % H) * stride_w_h)
++        e_w = gl.convert_layout(eb, gl.SliceLayout(1, wbd_l))[:, None, :]
++        w = w * (e_w << 23).to(gl.float32, bitcast=True) + (w_i * 0).to(gl.float32)
++        # normalize each query row by its own max power of two (launch independent)
++        w4 = gl.reshape(w, [NW, 16, BM, H])
++        w_rexp = (gl.max(gl.abs(w4), axis=3).to(gl.int32, bitcast=True) >> 23) & 255
++        w_rexp = gl.maximum(w_rexp, 1)
++        w4 = w4 * ((254 - w_rexp) << 23).to(gl.float32, bitcast=True)[:, :, :, None]
++        w = gl.convert_layout(gl.reshape(w4, [NW, 16, MW]), wbd_l)
++        w_hi = w.to(gl.float16)
++        w_lo = (w - w_hi.to(gl.float32)).to(gl.float16)
++        zero_h = gl.zeros_like(w_hi)
++        w_bd = gl.where(w_i == w_r, w_hi, gl.where(w_i == w_r + BM, w_lo, zero_h))
++        w_bd = gl.convert_layout(w_bd, dot_w)
++        wl = 0
++
++        # key / row index tensors in the layout _head_sum_mma returns
++        z = gl.zeros([NW, 16, SUB_N], gl.int32, hs_l)
++        cols = z + _iota3(SUB_N, hs_l, 2)
++        rows = z + _iota3(NW, hs_l, 0) * BM + _iota3(16, hs_l, 1) % BM
++        cols = gl.max(gl.reshape(cols, [NW, 16 // BM, BM, SUB_N]), 1)
++        rows = gl.max(gl.reshape(rows, [NW, 16 // BM, BM, SUB_N]), 1)
++        col_r = gl.reshape(cols, [ROWS, SUB_N])
++        row_r = gl.reshape(rows, [ROWS, SUB_N])
++    else:
++        q_sc = 0
++        w_bd = 0
++        m_b = _iota3(NW, mma, 0)
++        m_m = _iota3(MW, mma, 1)
++        z = gl.zeros([NW, MW, SUB_N], gl.int32, mma)
++        w_row = gl.minimum(row0 + m_b * BM + m_m // H, seq_len - 1)
++        w = gl.load(weights_ptr + w_row * stride_w_s + (m_m % H) * stride_w_h)
++        w, _w = gl.broadcast(w, z.to(gl.float32))
++        wl = _head_leaves(gl.reshape(w, [ROWS * H, SUB_N]), ROWS, SUB_N)
++        cols = gl.reshape(z + _iota3(SUB_N, mma, 2), [ROWS * H, SUB_N])
++        rows = gl.reshape(z + m_b * BM + m_m // H, [ROWS * H, SUB_N])
++        col_r = gl.max(_head_leaves(cols, ROWS, SUB_N)[0], axis=1)
++        row_r = gl.max(_head_leaves(rows, ROWS, SUB_N)[0], axis=1)
++    RL: gl.constexpr = col_r.type.layout
++    if HEADSUM_MMA:
++        rexp = gl.reshape(gl.max(w_rexp, axis=1), [ROWS])
++        rexp = gl.convert_layout(rexp, gl.SliceLayout(1, RL))
++        out_sc = (rexp << 23).to(gl.float32, bitcast=True)[:, None]
++    else:
++        out_sc = 1.0
++
++    # output addressing; lo / hi / f_lo / f_hi compare with the step's first key - kv0
++    grow = row0 + row_r
++    growc = gl.minimum(grow, seq_len - 1)
++    if EXACT_ROWS:
++        lo = gl.maximum(gl.load(cu_start_ptr + growc), 0)
++        hi = gl.minimum(gl.load(cu_end_ptr + growc), seq_len_kv)
++        f_lo = lo_max - kv0
++        f_hi = hi_min - kv0 - SUB_N
++    else:
++        lo = gl.zeros_like(growc) + u_start
++        hi = gl.zeros_like(growc) + u_end
++        f_lo = u_start - kv0
++        f_hi = gl.where(hi_min >= 0, u_end - kv0 - SUB_N, -(1 << 30))
++    hi = gl.where(grow < seq_len, hi, lo)
++    lo = lo - kv0 - col_r
++    hi = hi - kv0 - col_r
++    o_ptrs = logits_ptr
++    if PACKED:
++        o_ptrs = logits_ptr + (gl.load(out_offsets_ptr + growc).to(gl.int64) - lo)
++        o_base = logits_ptr
++        o_offs = col_r
++    else:
++        o_base = logits_ptr + row0.to(gl.int64) * stride_logits_s + kv0
++        o_offs = row_r * stride_logits_s + col_r
++    dst = (lo, hi, f_lo, f_hi, o_base, o_offs, o_ptrs)
++    head = (w_bd, wl, out_sc)
++
++    # TDM descriptors and the LDS ring; TDM fills zeros past seq_len_kv
++    k_sl: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
++        [[D, 16]], [BLOCK_KV, D], [1, 0]
+     )
+-    mfma_q = gl.convert_layout(q, dot_a_layout)
+-    m_w = gl.arange(0, BM_ROWS, layout=gl.SliceLayout(1, mfma_layout))
+-    w = gl.amd.cdna4.buffer_load(
+-        ptr=weights_ptr,
+-        offsets=(
+-            (row0 + m_w // NUM_HEADS) * stride_w_s + (m_w % NUM_HEADS) * stride_w_h
+-        )[:, None],
+-        cache=".cg",
++    s_sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
++    k_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
++        base=KV_ptr + kv0.to(gl.int64) * stride_kv_s,
++        shape=(seq_len_kv - kv0, D),
++        strides=(stride_kv_s, 1),
++        block_shape=(BLOCK_KV, D),
++        layout=k_sl,
+     )
+-
+-    if HEADSUM_WMMA:
+-        gl.static_assert(WARPS_M == 1, "HEADSUM_WMMA: the head sum runs over the rows of S, which must stay in one warp")
+-        gl.static_assert(2 * BLOCK_M <= 16, "HEADSUM_WMMA: rows [0, BLOCK_M) hold w_hi, [BLOCK_M, 2 BLOCK_M) w_lo")
+-        hs_layout: gl.constexpr = gl.amd.AMDWMMALayout(
+-            version=3, transposed=False, instr_shape=[16, 16, 32], warp_bases=warp_bases
+-        )
+-        dot_w_layout: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=hs_layout, k_width=8)
+-        dot_p_layout: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=hs_layout, k_width=8)
+-        wbd_layout: gl.constexpr = gl.BlockedLayout(
+-            size_per_thread=[1, 8], threads_per_warp=[2, 16], warps_per_cta=[NUM_WARPS, 1], order=[1, 0]
+-        )
+-        i_w = gl.arange(0, 16, layout=gl.SliceLayout(1, wbd_layout))[:, None]
+-        j_w = gl.arange(0, BM_ROWS, layout=gl.SliceLayout(0, wbd_layout))[None, :]
+-        r_w = j_w // NUM_HEADS
+-        w_full = gl.load(weights_ptr + (row0 + r_w) * stride_w_s + (j_w % NUM_HEADS) * stride_w_h + i_w * 0)
+-        # fp16 range: S = q.k of e4m3 values is at most 128 * 448^2 = 2.6e7, so the Q.K WMMA runs scaled by 2^-9
+-        # (max 50176 < 65504), and the weights are normalized by the power of two of their max; the output gets the
+-        # exact power of two 2^(e + 9) back. The weights are split into fp16 hi + lo rows, so they stay ~fp32.
+-        w_bits = gl.max(gl.max(gl.abs(w_full), 1), 0).to(gl.int32, bitcast=True)
+-        w_exp = (w_bits >> 23) & 255
+-        w_full = w_full * ((254 - w_exp) << 23).to(gl.float32, bitcast=True)
+-        hs_out_scale = ((w_exp + 9) << 23).to(gl.float32, bitcast=True)
+-        q_sc_layout: gl.constexpr = gl.amd.gfx1250.get_wmma_scale_layout(
+-            dot_a_layout, [BM_ROWS, HEAD_SIZE // 32], 32
+-        )
+-        q_sc = gl.full([BM_ROWS, HEAD_SIZE // 32], 118, gl.uint8, layout=q_sc_layout)
+-        w_hi = w_full.to(gl.float16)
+-        w_lo = (w_full - w_hi.to(gl.float32)).to(gl.float16)
+-        w_bd = gl.where(i_w == r_w, w_hi, gl.where(i_w == r_w + BLOCK_M, w_lo, gl.zeros_like(w_hi)))
+-        w_bd = gl.convert_layout(w_bd, dot_w_layout)
+-    union_start = seq_len_kv
+-    union_end = 0
+-    for r in gl.static_range(0, BLOCK_M):
+-        s = gl.maximum(gl.load(cu_start_ptr + row0 + r), 0)
+-        e = gl.minimum(gl.load(cu_end_ptr + row0 + r), seq_len_kv)
+-        union_start = gl.where(e > s, gl.minimum(union_start, s), union_start)
+-        union_end = gl.where(e > s, gl.maximum(union_end, e), union_end)
+-    union_start = gl.minimum(union_start, union_end)
+-
+-    kv_loader = MQATDMKVLoader.initialize(
+-        KV_ptr,
+-        union_start,
+-        seq_len_kv,
+-        stride_kv_s,
+-        stride_kv_d,
+-        BLOCK_KV,
+-        HEAD_SIZE,
+-        NUM_WARPS,
+-        WARP_SIZE,
+-        NUM_KV_BUFFERS,
++    s_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
++        base=kv_scales_ptr + kv0,
++        shape=(seq_len_kv - kv0,),
++        strides=(1,),
++        block_shape=(BLOCK_KV,),
++        layout=s_sl,
+     )
+-    rows_st = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, store_layout))
+-    keys_st = gl.arange(0, BLOCK_KV, layout=gl.SliceLayout(0, store_layout))
+-    store_offsets = (
+-        rows_st[:, None] * stride_logits_s + keys_st[None, :] * stride_logits_k
++    k_smem = gl.allocate_shared_memory(
++        KV_ptr.type.element_ty, [NUM_BUFFERS, BLOCK_KV, D], layout=k_sl
+     )
+-    if EXACT_ROWS:
+-        row_start = gl.maximum(gl.load(cu_start_ptr + row0 + rows_st), 0)
+-        row_end = gl.minimum(gl.load(cu_end_ptr + row0 + rows_st), seq_len_kv)
+-    if PACKED:
+-        packed_base = gl.load(out_offsets_ptr + row0 + rows_st)
+-        if USE_BUFFER_STORE:
+-            packed_base = packed_base.to(gl.int32) - row_start
+-        else:
+-            packed_base = packed_base.to(gl.int64) - row_start
+-    kv_scales_ptr = kv_scales_ptr + union_start
+-    out_base = logits_ptr
+-    logits_ptr = logits_ptr + row0 * stride_logits_s + union_start * stride_logits_k
+-    span = union_end - union_start
+-    num_full_tiles = span // BLOCK_KV
+-
+-    gl.static_assert(not KV_PIPE or NUM_KV_BUFFERS >= 3, "KV_PIPE needs NUM_KV_BUFFERS >= 3")
+-    # KV_PIPE: the loop issues tile i + NUM_KV_BUFFERS - 1, so the prologue issues one tile fewer
+-    for b in gl.static_range(NUM_KV_BUFFERS - (1 if KV_PIPE else 0)):
+-        kv_loader.load_to_shared(b * BLOCK_KV, buffer_id=b, USE_BUFFER_LOAD=USE_BUFFER_LOAD)
+-    buf_cur: gl.int32 = 0
+-    kv_off: gl.int32 = 0
+-    if KVS_PREFETCH:
+-        kvs_next = gl.load(kv_scales_ptr + keys_st, mask=keys_st < span, other=0.0)
+-    for i in tl.range(0, num_full_tiles + 1):
+-        if KV_PIPE:  # refill the slot read one tile ago; the previous tile's store barrier covers the WAR
+-            kv_loader.load_to_shared(
+-                kv_off + (NUM_KV_BUFFERS - 1) * BLOCK_KV,
+-                buffer_id=(buf_cur + NUM_KV_BUFFERS - 1) % NUM_KV_BUFFERS,
+-                USE_BUFFER_LOAD=USE_BUFFER_LOAD,
+-            )
+-        mfma_k = kv_loader.load_from_shared(
+-            wait_count=NUM_KV_BUFFERS - 1, target_layout=dot_b_layout, buffer_id=buf_cur
++    s_smem = gl.allocate_shared_memory(gl.float32, [NUM_BUFFERS, BLOCK_KV], layout=s_sl)
++    for b in gl.static_range(NUM_BUFFERS):
++        gl.amd.gfx1250.tdm.async_load(
++            k_desc, [b * BLOCK_KV, 0], k_smem.index(b), pred=b < n_my
+         )
+-        if not KV_PIPE:
+-            kv_loader.load_to_shared(
+-                kv_off + NUM_KV_BUFFERS * BLOCK_KV, buffer_id=buf_cur, USE_BUFFER_LOAD=USE_BUFFER_LOAD
+-            )
+-        if KVS_PREFETCH:
+-            kvs_cur = kvs_next
+-            nxt = kv_off + BLOCK_KV + keys_st
+-            kvs_next = gl.load(kv_scales_ptr + nxt, mask=nxt < span, other=0.0)
+-        acc = gl.zeros([BM_ROWS, BLOCK_KV], dtype=gl.float32, layout=mfma_layout)
+-        if HEADSUM_WMMA:
+-            sc = gl.amd.gfx1250.wmma_scaled(mfma_q, q_sc, "e4m3", mfma_k, None, "e4m3", acc)
+-            p = sc.to(gl.float16)
+-            p = gl.maximum(p, gl.zeros_like(p))
+-            p_dot = gl.convert_layout(p, dot_p_layout)
+-            hs = gl.amd.gfx1250.wmma(w_bd, p_dot, gl.zeros([16, BLOCK_KV], dtype=gl.float32, layout=hs_layout))
+-            # rows [0, BLOCK_M) hold the w_hi sums, [BLOCK_M, 2 BLOCK_M) the w_lo sums, the rest are 0
+-            red = gl.sum(gl.reshape(hs, [16 // BLOCK_M, BLOCK_M, BLOCK_KV]), 0)
+-            red = red * hs_out_scale
+-        else:
+-            sc = gl.amd.gfx1250.wmma(mfma_q, mfma_k, acc)
+-            sc = relu_f32(sc) * w
+-            red = gl.sum(gl.reshape(sc, [BLOCK_M, NUM_HEADS, BLOCK_KV]), 1)
+-        red = gl.convert_layout(red, store_layout)
+-        keymask = keys_st < (span - kv_off)
+-        if KVS_PREFETCH:
+-            kvs = kvs_cur
+-        else:
+-            kvs = gl.load(kv_scales_ptr + kv_off + keys_st, mask=keymask, other=0.0)
+-        red = red * kvs[None, :]
+-        if EXACT_ROWS:
+-            col = union_start + kv_off + keys_st
+-            inrow = (col[None, :] >= row_start[:, None]) & (
+-                col[None, :] < row_end[:, None]
+-            )
+-            if PACKED:
+-                _store_logits_block(
+-                    out_base,
+-                    packed_base[:, None] + col[None, :],
+-                    red,
+-                    USE_BUFFER_STORE,
+-                    mask=inrow,
++        gl.amd.gfx1250.tdm.async_load(
++            s_desc, [b * BLOCK_KV], s_smem.index(b), pred=b < n_my
++        )
++    # two TDM ops per tile: tile 0 has landed when 2 * (NUM_BUFFERS - 1) remain
++    gl.amd.gfx1250.tdm.async_wait(2 * (NUM_BUFFERS - 1))
++
++    kvs_l: gl.constexpr = gl.SliceLayout(0, RL)
++    k_bcast = gl.zeros([NW, D, SUB_N], KV_ptr.type.element_ty, dot_b)
++    k_cur = k_smem.index(0).slice(0, SUB_N).permute([1, 0]).load(layout=k_l)
++    s_prev = gl.zeros([NW, MW, SUB_N], gl.float32, mma)
++    kvs_prev = gl.zeros([SUB_N], gl.float32, kvs_l)
++    cb_prev = -(1 << 30)  # the first step's epilogue stores nothing
++    for i in range(n_my):
++        buf = i % NUM_BUFFERS
++        for sn in gl.static_range(BLOCK_KV // SUB_N):
++            gl.amd.hint.sched_barrier()
++            k3, _k = gl.broadcast(gl.expand_dims(k_cur, 0), k_bcast)
++            acc = gl.zeros([NW, MW, SUB_N], gl.float32, mma)
++            if HEADSUM_MMA:
++                s_cur = gl.amd.gfx1250.wmma_scaled(
++                    mfma_q, q_sc, "e4m3", k3, None, "e4m3", acc
+                 )
+             else:
+-                _store_logits_block(
+-                    logits_ptr, store_offsets, red, USE_BUFFER_STORE, mask=inrow
++                s_cur = gl.amd.gfx1250.wmma(mfma_q, k3, acc)
++            kvs_cur = s_smem.index(buf).slice(sn * SUB_N, SUB_N).load(layout=kvs_l)
++            if (sn + 1) * SUB_N < BLOCK_KV:
++                k_next = k_smem.index(buf).slice((sn + 1) * SUB_N, SUB_N)
++            else:
++                # tile i + 1 has landed; refill this slot with tile i + NUM_BUFFERS
++                gl.amd.gfx1250.tdm.async_wait(2 * (NUM_BUFFERS - 2))
++                nb = i + NUM_BUFFERS
++                gl.amd.gfx1250.tdm.async_load(
++                    k_desc, [nb * BLOCK_KV, 0], k_smem.index(buf), pred=nb < n_my
+                 )
+-        else:
+-            _store_logits_block(
+-                logits_ptr,
+-                store_offsets,
+-                red,
+-                USE_BUFFER_STORE,
+-                mask=(keymask[None, :] & (rows_st[:, None] >= 0)),
+-            )
+-        kv_off += BLOCK_KV
+-        logits_ptr += BLOCK_KV * stride_logits_k
+-        buf_cur = (buf_cur + 1) % NUM_KV_BUFFERS
+-    kv_loader.wait(0)
++                gl.amd.gfx1250.tdm.async_load(
++                    s_desc, [nb * BLOCK_KV], s_smem.index(buf), pred=nb < n_my
++                )
++                k_next = k_smem.index((i + 1) % NUM_BUFFERS).slice(0, SUB_N)
++            k_cur = k_next.permute([1, 0]).load(layout=k_l)
++            _epilogue(s_prev, kvs_prev, cb_prev, head, dst, BM, HEADSUM_MMA, STORE)
++            s_prev = s_cur
++            kvs_prev = kvs_cur
++            cb_prev = i * BLOCK_KV + sn * SUB_N
++    gl.amd.hint.sched_barrier()
++    _epilogue(s_prev, kvs_prev, cb_prev, head, dst, BM, HEADSUM_MMA, STORE)
++    gl.amd.gfx1250.tdm.async_wait(0)
+diff --git a/aiter/ops/triton/attention/fp8_mqa_logits.py b/aiter/ops/triton/attention/fp8_mqa_logits.py
+index 05b0bee62..4d31c6421 100644
+--- a/aiter/ops/triton/attention/fp8_mqa_logits.py
++++ b/aiter/ops/triton/attention/fp8_mqa_logits.py
+@@ -29,7 +29,7 @@ if TRITON_GE_36:
+         elif arch in ("gfx1250", "gfx1250-strict"):
+             from aiter.ops.triton._gluon_kernels.gfx1250.attention.fp8_mqa_logits import (
+                 _gluon_fp8_mqa_logits_kernel,
+-                _gluon_fp8_mqa_logits_rowgroup_kernel,
++                _gluon_fp8_mqa_logits_rowsplit_kernel,
+             )
+     except Exception:  # noqa: BLE001
+         _gluon_fp8_mqa_logits_kernel = None
+@@ -362,14 +362,32 @@ def fp8_mqa_logits(
+             grid = ((seq_len + block_m - 1) // block_m, num_kv_splits)
+         else:
+             cfg = _gfx1250_launch_config(seq_len_kv, num_heads, head_size)
+-            rg = cfg.get("rowgroup")
+-            if rg and seq_len >= max(rg["BLOCK_M"], rg["MIN_ROWS"]):
+-                _gluon_fp8_mqa_logits_rowgroup_kernel[
+-                    (triton.cdiv(seq_len, rg["BLOCK_M"]),)
+-                ](
++            rs = cfg.get("rowsplit")
++            if rs and stride_q_d == 1 and stride_kv_d == 1:
++                # 32 x 128: row-block x KV-split kernel for every row count. The launch
++                # depends on the shape only and a logit does not depend on the launch,
++                # so all call modes agree bit for bit.
++                rcfg = rs["small"] if seq_len < rs["SMALL_ROWS"] else rs
++                rows_per_block = rcfg["BM"] * rcfg["NUM_WARPS"]
++                n_blocks = triton.cdiv(seq_len, rows_per_block)
++                kv_tiles = triton.cdiv(seq_len_kv, rcfg["BLOCK_KV"])
++                num_kv_splits = max(
++                    1,
++                    min(
++                        triton.cdiv(rs["TARGET_PROGRAMS"], n_blocks),
++                        triton.cdiv(kv_tiles, rcfg["MIN_TILES_PER_SPLIT"]),
++                    ),
++                )
++                kv_scales_flat = kv_scales.reshape(-1).contiguous()
++                # buffer stores are re-based per row block
++                rs_buffer_store = (
++                    not packed
++                    and rows_per_block * stride_logits_s + seq_len_kv <= INT32_MAX
++                )
++                _gluon_fp8_mqa_logits_rowsplit_kernel[(n_blocks, num_kv_splits)](
+                     Q,
+                     KV,
+-                    kv_scales,
++                    kv_scales_flat,
+                     weights,
+                     cu_starts,
+                     cu_ends,
+@@ -377,35 +395,24 @@ def fp8_mqa_logits(
+                     out_offsets,
+                     seq_len=seq_len,
+                     seq_len_kv=seq_len_kv,
+-                    NUM_HEADS=num_heads,
+-                    HEAD_SIZE=head_size,
+                     stride_q_s=stride_q_s,
+                     stride_q_h=stride_q_h,
+-                    stride_q_d=stride_q_d,
+                     stride_kv_s=stride_kv_s,
+-                    stride_kv_d=stride_kv_d,
+                     stride_w_s=stride_w_s,
+                     stride_w_h=stride_w_h,
+                     stride_logits_s=stride_logits_s,
+-                    stride_logits_k=stride_logits_k,
+-                    BLOCK_M=rg["BLOCK_M"],
+-                    BLOCK_KV=rg["BLOCK_KV"],
+-                    NUM_WARPS=rg["NUM_WARPS"],
+-                    WARPS_M=rg["WARPS_M"],
+-                    USE_BUFFER_LOAD=use_buffer_load,
+-                    USE_BUFFER_STORE=use_buffer_store,
++                    num_kv_splits=num_kv_splits,
++                    BM=rcfg["BM"],
++                    NUM_WARPS=rcfg["NUM_WARPS"],
++                    BLOCK_KV=rcfg["BLOCK_KV"],
++                    SUB_N=rcfg["SUB_N"],
++                    NUM_BUFFERS=rcfg["NUM_BUFFERS"],
++                    HEADSUM_MMA=bool(rcfg["HEADSUM_MMA"]),
++                    USE_BUFFER_STORE=rs_buffer_store,
+                     EXACT_ROWS=clean_logits or packed,
+                     PACKED=packed,
+-                    NUM_KV_BUFFERS=rg["NUM_KV_BUFFERS"],
+-                    HEADSUM_WMMA=bool(rg["HEADSUM_WMMA"]),
+-                    KV_PIPE=bool(rg["KV_PIPE"]),
+-                    KVS_PREFETCH=bool(rg["KVS_PREFETCH"]),
+-                    num_warps=rg["NUM_WARPS"],
+-                    waves_per_eu=(
+-                        rg["waves_per_eu_exact"]
+-                        if (clean_logits or packed)
+-                        else rg["waves_per_eu"]
+-                    ),
++                    num_warps=rcfg["NUM_WARPS"],
++                    waves_per_eu=rcfg["waves_per_eu"],
+                 )
+                 return logits
+             loop_variant = cfg["LOOP_VARIANT"]
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/attention/fp8_mqa_logits/DEFAULT.json b/aiter/ops/triton/configs/gfx1250/gluon/attention/fp8_mqa_logits/DEFAULT.json
+index 03a8cf1b1..c10fc316b 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/attention/fp8_mqa_logits/DEFAULT.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/attention/fp8_mqa_logits/DEFAULT.json
+@@ -6,18 +6,27 @@
+             "LOOP_VARIANT": 0,
+             "NUM_CHAINS": 4,
+             "waves_per_eu": 0,
+-            "rowgroup": {
+-                "BLOCK_M": 4,
+-                "BLOCK_KV": 256,
+-                "NUM_WARPS": 8,
+-                "WARPS_M": 2,
++            "rowsplit": {
++                "BM": 2,
++                "NUM_WARPS": 4,
++                "BLOCK_KV": 128,
++                "SUB_N": 16,
++                "NUM_BUFFERS": 2,
+                 "waves_per_eu": 0,
+-                "MIN_ROWS": 2048,
+-                "waves_per_eu_exact": 0,
+-                "HEADSUM_WMMA": 0,
+-                "NUM_KV_BUFFERS": 2,
+-                "KV_PIPE": 0,
+-                "KVS_PREFETCH": 0
++                "MIN_TILES_PER_SPLIT": 4,
++                "SMALL_ROWS": 32,
++                "TARGET_PROGRAMS": 4096,
++                "small": {
++                    "BM": 1,
++                    "NUM_WARPS": 4,
++                    "BLOCK_KV": 128,
++                    "SUB_N": 32,
++                    "NUM_BUFFERS": 3,
++                    "waves_per_eu": 0,
++                    "MIN_TILES_PER_SPLIT": 2,
++                    "HEADSUM_MMA": 0
++                },
++                "HEADSUM_MMA": 0
+             }
+         },
+         "KV_LEQ_2048": {
+@@ -26,18 +35,27 @@
+             "LOOP_VARIANT": 0,
+             "NUM_CHAINS": 4,
+             "waves_per_eu": 1,
+-            "rowgroup": {
+-                "BLOCK_M": 4,
+-                "BLOCK_KV": 256,
+-                "NUM_WARPS": 8,
+-                "WARPS_M": 2,
++            "rowsplit": {
++                "BM": 2,
++                "NUM_WARPS": 4,
++                "BLOCK_KV": 128,
++                "SUB_N": 16,
++                "NUM_BUFFERS": 2,
+                 "waves_per_eu": 0,
+-                "MIN_ROWS": 2048,
+-                "waves_per_eu_exact": 0,
+-                "HEADSUM_WMMA": 0,
+-                "NUM_KV_BUFFERS": 2,
+-                "KV_PIPE": 0,
+-                "KVS_PREFETCH": 0
++                "MIN_TILES_PER_SPLIT": 4,
++                "SMALL_ROWS": 32,
++                "TARGET_PROGRAMS": 4096,
++                "small": {
++                    "BM": 1,
++                    "NUM_WARPS": 4,
++                    "BLOCK_KV": 128,
++                    "SUB_N": 32,
++                    "NUM_BUFFERS": 3,
++                    "waves_per_eu": 0,
++                    "MIN_TILES_PER_SPLIT": 2,
++                    "HEADSUM_MMA": 0
++                },
++                "HEADSUM_MMA": 0
+             }
+         },
+         "KV_LEQ_4096": {
+@@ -46,18 +64,27 @@
+             "LOOP_VARIANT": 0,
+             "NUM_CHAINS": 4,
+             "waves_per_eu": 1,
+-            "rowgroup": {
+-                "BLOCK_M": 4,
+-                "BLOCK_KV": 256,
++            "rowsplit": {
++                "BM": 2,
+                 "NUM_WARPS": 4,
+-                "WARPS_M": 1,
+-                "waves_per_eu": 3,
+-                "MIN_ROWS": 2048,
+-                "waves_per_eu_exact": 2,
+-                "HEADSUM_WMMA": 0,
+-                "NUM_KV_BUFFERS": 2,
+-                "KV_PIPE": 0,
+-                "KVS_PREFETCH": 0
++                "BLOCK_KV": 128,
++                "SUB_N": 16,
++                "NUM_BUFFERS": 2,
++                "waves_per_eu": 0,
++                "MIN_TILES_PER_SPLIT": 4,
++                "SMALL_ROWS": 32,
++                "TARGET_PROGRAMS": 4096,
++                "small": {
++                    "BM": 1,
++                    "NUM_WARPS": 4,
++                    "BLOCK_KV": 128,
++                    "SUB_N": 32,
++                    "NUM_BUFFERS": 3,
++                    "waves_per_eu": 0,
++                    "MIN_TILES_PER_SPLIT": 2,
++                    "HEADSUM_MMA": 0
++                },
++                "HEADSUM_MMA": 0
+             }
+         },
+         "KV_LEQ_8192": {
+@@ -66,18 +93,27 @@
+             "LOOP_VARIANT": 0,
+             "NUM_CHAINS": 2,
+             "waves_per_eu": 0,
+-            "rowgroup": {
+-                "BLOCK_M": 4,
+-                "BLOCK_KV": 256,
++            "rowsplit": {
++                "BM": 2,
+                 "NUM_WARPS": 4,
+-                "WARPS_M": 1,
+-                "waves_per_eu": 3,
+-                "MIN_ROWS": 2048,
+-                "waves_per_eu_exact": 3,
+-                "HEADSUM_WMMA": 1,
+-                "NUM_KV_BUFFERS": 3,
+-                "KV_PIPE": 1,
+-                "KVS_PREFETCH": 1
++                "BLOCK_KV": 128,
++                "SUB_N": 16,
++                "NUM_BUFFERS": 2,
++                "waves_per_eu": 4,
++                "MIN_TILES_PER_SPLIT": 2,
++                "SMALL_ROWS": 32,
++                "TARGET_PROGRAMS": 4096,
++                "small": {
++                    "BM": 1,
++                    "NUM_WARPS": 4,
++                    "BLOCK_KV": 128,
++                    "SUB_N": 32,
++                    "NUM_BUFFERS": 3,
++                    "waves_per_eu": 0,
++                    "MIN_TILES_PER_SPLIT": 2,
++                    "HEADSUM_MMA": 0
++                },
++                "HEADSUM_MMA": 1
+             }
+         },
+         "KV_LEQ_16384": {
+@@ -86,18 +122,27 @@
+             "LOOP_VARIANT": 0,
+             "NUM_CHAINS": 0,
+             "waves_per_eu": 0,
+-            "rowgroup": {
+-                "BLOCK_M": 4,
+-                "BLOCK_KV": 256,
++            "rowsplit": {
++                "BM": 2,
+                 "NUM_WARPS": 4,
+-                "WARPS_M": 1,
+-                "waves_per_eu": 3,
+-                "MIN_ROWS": 2048,
+-                "waves_per_eu_exact": 3,
+-                "HEADSUM_WMMA": 1,
+-                "NUM_KV_BUFFERS": 3,
+-                "KV_PIPE": 1,
+-                "KVS_PREFETCH": 1
++                "BLOCK_KV": 128,
++                "SUB_N": 16,
++                "NUM_BUFFERS": 2,
++                "waves_per_eu": 4,
++                "MIN_TILES_PER_SPLIT": 4,
++                "SMALL_ROWS": 32,
++                "TARGET_PROGRAMS": 4096,
++                "small": {
++                    "BM": 1,
++                    "NUM_WARPS": 4,
++                    "BLOCK_KV": 128,
++                    "SUB_N": 32,
++                    "NUM_BUFFERS": 3,
++                    "waves_per_eu": 0,
++                    "MIN_TILES_PER_SPLIT": 2,
++                    "HEADSUM_MMA": 0
++                },
++                "HEADSUM_MMA": 1
+             }
+         },
+         "KV_LEQ_32768": {
+@@ -106,18 +151,27 @@
+             "LOOP_VARIANT": 0,
+             "NUM_CHAINS": 0,
+             "waves_per_eu": 0,
+-            "rowgroup": {
+-                "BLOCK_M": 4,
+-                "BLOCK_KV": 256,
++            "rowsplit": {
++                "BM": 2,
+                 "NUM_WARPS": 4,
+-                "WARPS_M": 1,
+-                "waves_per_eu": 3,
+-                "MIN_ROWS": 2048,
+-                "waves_per_eu_exact": 3,
+-                "HEADSUM_WMMA": 1,
+-                "NUM_KV_BUFFERS": 3,
+-                "KV_PIPE": 1,
+-                "KVS_PREFETCH": 1
++                "BLOCK_KV": 128,
++                "SUB_N": 16,
++                "NUM_BUFFERS": 2,
++                "waves_per_eu": 4,
++                "MIN_TILES_PER_SPLIT": 4,
++                "SMALL_ROWS": 32,
++                "TARGET_PROGRAMS": 4096,
++                "small": {
++                    "BM": 1,
++                    "NUM_WARPS": 4,
++                    "BLOCK_KV": 128,
++                    "SUB_N": 32,
++                    "NUM_BUFFERS": 3,
++                    "waves_per_eu": 0,
++                    "MIN_TILES_PER_SPLIT": 2,
++                    "HEADSUM_MMA": 0
++                },
++                "HEADSUM_MMA": 1
+             }
+         },
+         "KV_LEQ_65536": {
+@@ -126,18 +180,27 @@
+             "LOOP_VARIANT": 0,
+             "NUM_CHAINS": 0,
+             "waves_per_eu": 0,
+-            "rowgroup": {
+-                "BLOCK_M": 4,
+-                "BLOCK_KV": 256,
++            "rowsplit": {
++                "BM": 2,
+                 "NUM_WARPS": 4,
+-                "WARPS_M": 1,
+-                "waves_per_eu": 3,
+-                "MIN_ROWS": 2048,
+-                "waves_per_eu_exact": 3,
+-                "HEADSUM_WMMA": 1,
+-                "NUM_KV_BUFFERS": 3,
+-                "KV_PIPE": 1,
+-                "KVS_PREFETCH": 1
++                "BLOCK_KV": 128,
++                "SUB_N": 16,
++                "NUM_BUFFERS": 2,
++                "waves_per_eu": 4,
++                "MIN_TILES_PER_SPLIT": 4,
++                "SMALL_ROWS": 32,
++                "TARGET_PROGRAMS": 4096,
++                "small": {
++                    "BM": 1,
++                    "NUM_WARPS": 4,
++                    "BLOCK_KV": 128,
++                    "SUB_N": 32,
++                    "NUM_BUFFERS": 3,
++                    "waves_per_eu": 0,
++                    "MIN_TILES_PER_SPLIT": 2,
++                    "HEADSUM_MMA": 0
++                },
++                "HEADSUM_MMA": 1
+             }
+         },
+         "any": {
+@@ -146,18 +209,27 @@
+             "LOOP_VARIANT": 1,
+             "NUM_CHAINS": 8,
+             "waves_per_eu": 1,
+-            "rowgroup": {
+-                "BLOCK_M": 4,
+-                "BLOCK_KV": 256,
++            "rowsplit": {
++                "BM": 2,
+                 "NUM_WARPS": 4,
+-                "WARPS_M": 1,
+-                "waves_per_eu": 3,
+-                "MIN_ROWS": 2048,
+-                "waves_per_eu_exact": 2,
+-                "HEADSUM_WMMA": 0,
+-                "NUM_KV_BUFFERS": 2,
+-                "KV_PIPE": 0,
+-                "KVS_PREFETCH": 0
++                "BLOCK_KV": 128,
++                "SUB_N": 16,
++                "NUM_BUFFERS": 2,
++                "waves_per_eu": 4,
++                "MIN_TILES_PER_SPLIT": 4,
++                "SMALL_ROWS": 32,
++                "TARGET_PROGRAMS": 4096,
++                "small": {
++                    "BM": 1,
++                    "NUM_WARPS": 4,
++                    "BLOCK_KV": 128,
++                    "SUB_N": 32,
++                    "NUM_BUFFERS": 3,
++                    "waves_per_eu": 0,
++                    "MIN_TILES_PER_SPLIT": 2,
++                    "HEADSUM_MMA": 0
++                },
++                "HEADSUM_MMA": 1
+             }
+         }
+     },
+-- 
+2.43.0
+

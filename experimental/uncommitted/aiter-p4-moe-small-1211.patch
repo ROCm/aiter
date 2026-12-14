@@ -1,0 +1,515 @@
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/fusions/attn_res.py b/aiter/ops/triton/_gluon_kernels/gfx1250/fusions/attn_res.py
+index e78d5fb85..c1156392e 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/fusions/attn_res.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/fusions/attn_res.py
+@@ -47,6 +47,8 @@ def _issue_plain(
+     PS: gl.constexpr,
+     PW: gl.constexpr,
+     smem_layout: gl.constexpr,
++    RS: gl.constexpr = (0,),
++    RG: gl.constexpr = (1,),
+ ):
+     # Columns >= HIDDEN are out of bounds for TDM and arrive as zeros.
+     desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+@@ -58,16 +60,19 @@ def _issue_plain(
+             delta_ptr, [T, HIDDEN], [stride_delta_m, 1], [1, BD], smem_layout
+         )
+         gl.amd.gfx1250.tdm.async_load(desc, [tok, 0], dbuf.index(slot))
+-    # Blocks: one [NBP, PW[i]] TDM tile per column piece, rows >= n arrive as zeros.
+-    for i in gl.static_range(len(PW) * (NUM_BLOCKS > 0)):
+-        desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+-            blocks_ptr + tok.to(gl.int64) * stride_block_m,
+-            [NUM_BLOCKS, HIDDEN],
+-            [HIDDEN, 1],
+-            [NBP, PW[i]],
+-            smem_layout,
+-        )
+-        gl.amd.gfx1250.tdm.async_load(desc, [0, PS[i]], bbuf[i].index(slot))
++    # Blocks: one [RG[g], PW[i]] TDM tile per row group and column piece, rows >= n are zeros.
++    for g in gl.static_range(len(RG) * (NUM_BLOCKS > 0)):
++        for i in gl.static_range(len(PW)):
++            desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
++                blocks_ptr + tok.to(gl.int64) * stride_block_m + RS[g] * HIDDEN,
++                [NUM_BLOCKS - RS[g], HIDDEN],
++                [HIDDEN, 1],
++                [RG[g], PW[i]],
++                smem_layout,
++            )
++            gl.amd.gfx1250.tdm.async_load(
++                desc, [0, PS[i]], bbuf[g * len(PW) + i].index(slot)
++            )
+ 
+ 
+ @gluon.jit(repr=_plain_repr)
+@@ -106,12 +111,16 @@ def _attn_res_kernel(
+     NUM_WARPS: gl.constexpr,
+     EARLY: gl.constexpr,  # NSLOT=1 only: free the slot after pass B and issue token k + 1 there
+     UB: gl.constexpr = 0,  # 1: no explicit CTA barriers (compiler-inserted ones only)
++    RS: gl.constexpr = (0,),  # block rows in power-of-two groups: start rows ...
++    RG: gl.constexpr = (1,),  # ... and row counts (the last group may pass NUM_BLOCKS)
++    RELOAD_W: gl.constexpr = 0,  # 1: weights re-read per token, not held in VGPRs
+ ):
+     pid = gl.program_id(0)
+     grid = gl.num_programs(0)
+     n_tok = gl.cdiv(T - pid, grid)  # this CTA owns tokens pid, pid + grid, ...
+ 
+-    L: gl.constexpr = 1 + HAS_DELTA + (NUM_BLOCKS > 0) * len(PW)  # TDM ops per token
++    # TDM ops per token
++    L: gl.constexpr = 1 + HAS_DELTA + (NUM_BLOCKS > 0) * len(PW) * len(RG)
+     # [rows, C] chunk: a lane holds EPL contiguous columns of every row; waves tile the columns.
+     layout: gl.constexpr = gl.BlockedLayout([NBP, EPL], [1, 32], [1, NUM_WARPS], [1, 0])
+     smem_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
+@@ -125,9 +134,12 @@ def _attn_res_kernel(
+         if HAS_DELTA
+         else pbuf
+     )
+-    bbuf = ()  # per piece: [slot, NBP, PW]
+-    for i in gl.static_range(len(PW) * (NUM_BLOCKS > 0)):
+-        bbuf += (gl.allocate_shared_memory(dtype, [NSLOT, NBP, PW[i]], smem_layout),)
++    bbuf = ()  # per row group and piece: [slot, RG, PW]
++    for g in gl.static_range(len(RG) * (NUM_BLOCKS > 0)):
++        for i in gl.static_range(len(PW)):
++            bbuf += (
++                gl.allocate_shared_memory(dtype, [NSLOT, RG[g], PW[i]], smem_layout),
++            )
+ 
+     if NSLOT == 2:
+         _issue_plain(
+@@ -151,13 +163,15 @@ def _attn_res_kernel(
+             PS,
+             PW,
+             smem_layout,
++            RS,
++            RG,
+         )
+ 
+     cols = gl.arange(0, C, layout=gl.SliceLayout(0, layout))[None, :]
+     rows = gl.arange(0, NBP, layout=gl.SliceLayout(1, layout))[:, None]
+     w = ()  # norm_weight * qk_weight, per chunk
+     ow = ()  # output norm weight, per chunk
+-    for c in gl.static_range(NCH):
++    for c in gl.static_range(NCH * (1 - RELOAD_W)):
+         cc = c * C + cols
+         if NUM_BLOCKS > 0:
+             wc = gl.load(norm_weight_ptr + cc, mask=cc < HIDDEN, other=0.0).to(
+@@ -197,6 +211,8 @@ def _attn_res_kernel(
+             PS,
+             PW,
+             smem_layout,
++            RS,
++            RG,
+         )
+     for k in range(n_tok):
+         tok64 = (pid + k * grid).to(gl.int64)
+@@ -228,6 +244,8 @@ def _attn_res_kernel(
+                 PS,
+                 PW,
+                 smem_layout,
++                RS,
++                RG,
+             )
+             gl.amd.gfx1250.tdm.async_wait(0)
+         elif k + 1 < n_tok:
+@@ -253,6 +271,8 @@ def _attn_res_kernel(
+                 PS,
+                 PW,
+                 smem_layout,
++                RS,
++                RG,
+             )
+             gl.amd.gfx1250.tdm.async_wait(L)
+         else:
+@@ -264,8 +284,11 @@ def _attn_res_kernel(
+         p = ()
+         dot_p = gl.zeros([1, C], gl.float32, layout)
+         sq_p = gl.zeros([1, C], gl.float32, layout)
+-        dot_b = gl.zeros([NBP, C], gl.float32, layout)
+-        sq_b = gl.zeros([NBP, C], gl.float32, layout)
++        dot_b = ()
++        sq_b = ()
++        for g in gl.static_range(len(RG)):
++            dot_b += (gl.zeros([RG[g], C], gl.float32, layout),)
++            sq_b += (gl.zeros([RG[g], C], gl.float32, layout),)
+         for i in gl.static_range(len(PW)):
+             for j in gl.static_range(min(PW[i], NCH * C - PS[i]) // C):
+                 cc = PS[i] + j * C + cols
+@@ -292,28 +315,48 @@ def _attn_res_kernel(
+                 pc = pc.to(gl.float32)
+                 p += (pc,)
+                 if NUM_BLOCKS > 0:
+-                    v = (
+-                        bbuf[i]
+-                        .index(slot)
+-                        .slice(j * C, C, 1)
+-                        .load(layout)
+-                        .to(gl.float32)
+-                    )
+-                    dot_p = gl.fma(pc, w[PS[i] // C + j], dot_p)
++                    if RELOAD_W:
++                        wcur = gl.load(
++                            norm_weight_ptr + cc, mask=cc < HIDDEN, other=0.0
++                        ).to(gl.float32)
++                        if qk_weight_ptr is not None:
++                            wcur = wcur * gl.load(
++                                qk_weight_ptr + cc, mask=cc < HIDDEN, other=0.0
++                            ).to(gl.float32)
++                    else:
++                        wcur = w[PS[i] // C + j]
++                    dot_p = gl.fma(pc, wcur, dot_p)
+                     sq_p = gl.fma(pc, pc, sq_p)
+-                    dot_b = gl.fma(v, w[PS[i] // C + j], dot_b)
+-                    sq_b = gl.fma(v, v, sq_b)
++                    nd = ()
++                    ns = ()
++                    for g in gl.static_range(len(RG)):
++                        v = (
++                            bbuf[g * len(PW) + i]
++                            .index(slot)
++                            .slice(j * C, C, 1)
++                            .load(layout)
++                            .to(gl.float32)
++                        )
++                        nd += (gl.fma(v, wcur, dot_b[g]),)
++                        ns += (gl.fma(v, v, sq_b[g]),)
++                    dot_b = nd
++                    sq_b = ns
+ 
+         if NUM_BLOCKS > 0:
+             # One cross-wave exchange per statistic, then the whole softmax is lane-local.
+             logit_p = gl.sum(dot_p, axis=1, keep_dims=True) * gl.rsqrt(
+                 gl.sum(sq_p, axis=1, keep_dims=True) * (1.0 / HIDDEN) + eps
+             )
+-            logit_b = gl.sum(dot_b, axis=1, keep_dims=True) * gl.rsqrt(
+-                gl.sum(sq_b, axis=1, keep_dims=True) * (1.0 / HIDDEN) + eps
+-            )
+-            if NBP > NUM_BLOCKS:
+-                logit_b = gl.where(rows < NUM_BLOCKS, logit_b, float("-inf"))
++            # Per-group row logits into the [NBP, 1] column (padding rows -inf).
++            logit_b = gl.full([NBP, 1], float("-inf"), gl.float32, layout)
++            for g in gl.static_range(len(RG)):
++                lg = gl.sum(dot_b[g], axis=1, keep_dims=True) * gl.rsqrt(
++                    gl.sum(sq_b[g], axis=1, keep_dims=True) * (1.0 / HIDDEN) + eps
++                )
++                for r in gl.static_range(min(RG[g], NUM_BLOCKS - RS[g])):
++                    logit_b = gl.where(
++                        rows == RS[g] + r, gl.amd.slice(lg, [1, 1], [r, 0]), logit_b
++                    )
+             m = gl.maximum(gl.max(logit_b, axis=0, keep_dims=True), logit_p)
+             e_p = gl.exp(logit_p - m)
+             e_b = gl.exp(logit_b - m)
+@@ -328,22 +371,23 @@ def _attn_res_kernel(
+             for j in gl.static_range(min(PW[i], NCH * C - PS[i]) // C):
+                 mc = p[PS[i] // C + j]
+                 if NUM_BLOCKS > 0:
+-                    v = (
+-                        bbuf[i]
+-                        .index(slot)
+-                        .slice(j * C, C, 1)
+-                        .load(layout)
+-                        .to(gl.float32)
+-                    )
+                     mc = mc * e_p
+-                    for r in gl.static_range(
+-                        NUM_BLOCKS
+-                    ):  # lane-local FMA chain over the rows
+-                        mc = gl.fma(
+-                            gl.amd.slice(v, [1, C], [r, 0]),
+-                            gl.amd.slice(e_b, [1, 1], [r, 0]),
+-                            mc,
++                    for g in gl.static_range(len(RG)):
++                        v = (
++                            bbuf[g * len(PW) + i]
++                            .index(slot)
++                            .slice(j * C, C, 1)
++                            .load(layout)
++                            .to(gl.float32)
+                         )
++                        for r in gl.static_range(
++                            min(RG[g], NUM_BLOCKS - RS[g])
++                        ):  # lane-local FMA chain over the rows
++                            mc = gl.fma(
++                                gl.amd.slice(v, [1, C], [r, 0]),
++                                gl.amd.slice(e_b, [1, 1], [RS[g] + r, 0]),
++                                mc,
++                            )
+                 if APPLY_OUTPUT_NORM:
+                     sq_o = gl.fma(mc, mc, sq_o)
+                 mixed += (mc,)
+@@ -373,6 +417,8 @@ def _attn_res_kernel(
+                     PS,
+                     PW,
+                     smem_layout,
++                    RS,
++                    RG,
+                 )
+         if APPLY_OUTPUT_NORM:
+             rstd = gl.rsqrt(
+@@ -383,7 +429,14 @@ def _attn_res_kernel(
+         for c in gl.static_range(NCH):
+             oc = mixed[c]
+             if APPLY_OUTPUT_NORM:
+-                oc = oc * rstd * ow[c]
++                if RELOAD_W:
++                    oc = oc * rstd * gl.load(
++                        output_norm_weight_ptr + c * C + cols,
++                        mask=c * C + cols < HIDDEN,
++                        other=0.0,
++                    ).to(gl.float32)
++                else:
++                    oc = oc * rstd * ow[c]
+             if QUANT_MAX > 0:
+                 # Round to bf16 first, like the unquantized output would be.
+                 oc = oc.to(dtype).to(gl.float32)
+diff --git a/aiter/ops/triton/_triton_kernels/moe/situ_and_mul.py b/aiter/ops/triton/_triton_kernels/moe/situ_and_mul.py
+new file mode 100644
+index 000000000..3b9d6e513
+--- /dev/null
++++ b/aiter/ops/triton/_triton_kernels/moe/situ_and_mul.py
+@@ -0,0 +1,77 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Triton kernel for SiTU-and-mul on [gate | up] bf16 rows (vLLM situ_and_mul, bit for bit)."""
++
++import triton
++import triton.language as tl
++
++from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
++
++_situ_and_mul_repr = make_kernel_repr(
++    "_situ_and_mul_kernel", ["CLAMP_UP", "BLOCK_M", "BLOCK_D"]
++)
++
++
++@triton.jit
++def _tanh_sw(x, SKIP_BIG: tl.constexpr):
++    # The software tanhf of the vLLM kernel's build (gfx1250 v_tanh_f32 rounds differently).
++    # SKIP_BIG: the exp branch only runs when some |x| of the tile is >= 0.625.
++    y = tl.abs(x)
++    x2 = x * x
++    p = tl.fma(x2, -0.005700020585209131, 0.02063407190144062)
++    p = tl.fma(x2, p, -0.053737930953502655)
++    p = tl.fma(x2, p, 0.13331416249275208)
++    p = tl.fma(x2, p, -0.3333328068256378)
++    z = tl.fma(x2, y * p, y)
++    if not SKIP_BIG or tl.max(y) >= 0.625:
++        e = tl.extra.hip.libdevice.exp(y + y)
++        big = tl.fma(tl.extra.hip.libdevice.fast_dividef(1.0, 1.0 + e), -2.0, 1.0)
++        z = tl.where(y < 0.625, z, big)
++    z = z.to(tl.int32, bitcast=True)
++    return ((z & 0x7FFFFFFF) | (x.to(tl.int32, bitcast=True) & -0x80000000)).to(
++        tl.float32, bitcast=True
++    )
++
++
++@triton.jit(repr=_situ_and_mul_repr)
++def _situ_and_mul_kernel(
++    x_ptr,
++    out_ptr,
++    M,
++    D,
++    stride_x,
++    stride_out,
++    half_beta,
++    inv_beta,
++    linear_beta,
++    inv_linear_beta,
++    CLAMP_UP: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++):
++    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
++    cols = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
++    mask = (rows < M)[:, None] & (cols < D)[None, :]
++    x_off = rows.to(tl.int64)[:, None] * stride_x + cols[None, :]
++    g = tl.load(x_ptr + x_off, mask=mask, other=0.0).to(tl.float32)
++    u = tl.load(x_ptr + x_off + D, mask=mask, other=0.0).to(tl.float32)
++    # Same operation order as vLLM's kernel: (beta/2 * tanh(g/beta)) * (1 + tanh(g/2)).
++    gate = (half_beta * _tanh_sw(g * inv_beta, True)) * (1.0 + _tanh_sw(g * 0.5, False))
++    if CLAMP_UP:
++        u = linear_beta * _tanh_sw(u * inv_linear_beta, True)
++    # One rounding of gate * u to bf16, as the vLLM kernel's v_fma_mixlo_bf16.
++    pb = tl.inline_asm_elementwise(
++        "v_fma_mixlo_bf16 $0, $1, $2, neg(0)",
++        "=v,v,v",
++        [gate, u],
++        dtype=tl.int32,
++        is_pure=True,
++        pack=1,
++    )
++    out_off = rows.to(tl.int64)[:, None] * stride_out + cols[None, :]
++    tl.store(
++        out_ptr + out_off,
++        pb.to(tl.int16).to(tl.bfloat16, bitcast=True),
++        mask=mask,
++    )
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/fusions/attn_res/DEFAULT.json b/aiter/ops/triton/configs/gfx1250/gluon/fusions/attn_res/DEFAULT.json
+index 1d2e9a618..7199e8d23 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/fusions/attn_res/DEFAULT.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/fusions/attn_res/DEFAULT.json
+@@ -57,6 +57,9 @@
+             "n3b": {"nslot": 1, "early": 1, "num_warps": 4, "cpc": 2, "ub": 1},
+             "n4f": {"nslot": 1, "early": 1, "num_warps": 4, "cpc": 2, "ub": 1},
+             "n4b": {"nslot": 1, "early": 1, "num_warps": 4, "cpc": 2, "ub": 1},
++            "n5b": {"nslot": 1, "early": 1, "num_warps": 8, "cpc": 2, "ub": 1, "whole": 1},
++            "n6b": {"nslot": 1, "early": 1, "num_warps": 8, "cpc": 2, "ub": 1, "whole": 1,
++                    "reload_w": 1, "wpe": 4},
+             "h": {"ub": 1}
+         }
+     },
+diff --git a/aiter/ops/triton/gluon/attn_res_gluon.py b/aiter/ops/triton/gluon/attn_res_gluon.py
+index 0e26dd14e..43b5e719b 100644
+--- a/aiter/ops/triton/gluon/attn_res_gluon.py
++++ b/aiter/ops/triton/gluon/attn_res_gluon.py
+@@ -52,6 +52,10 @@ def _out(prefix, quant_dtype, out=None, out_scale=None):
+     return out, out_scale, float(torch.finfo(quant_dtype).max)
+ 
+ 
++# Plain-kernel block rows in power-of-two groups (no padding rows); else one next_pow2 tile.
++_ROW_GROUPS = {5: (4, 1), 6: (4, 2)}
++
++
+ def _pieces(nch, chunk):
+     ps, pw, start = [], [], 0
+     for bit in reversed(range(nch.bit_length())):
+@@ -399,10 +403,14 @@ def attn_res(
+         prefix.device.index
+     )["max_shared_mem"]
+     nbp, bd, (ps, pw) = _block_tiles(num_blocks, H, nch, chunk, lds_max)
++    if c.get("whole"):
++        ps, pw = [0], [bd]  # one full-width block tile per row group
++    rg = _ROW_GROUPS.get(num_blocks, (nbp,))
++    rs = [sum(rg[:g]) for g in range(len(rg))]
+     lds = (
+         nslot
+         * 2
+-        * ((1 + (delta is not None)) * bd + (nbp * sum(pw) if num_blocks else 0))
++        * ((1 + (delta is not None)) * bd + (sum(rg) * sum(pw) if num_blocks else 0))
+     )
+     cpc = cpc or max(1, min(4, lds_max // lds))
+     grid = min(
+@@ -443,7 +451,11 @@ def attn_res(
+         NUM_WARPS=num_warps,
+         EARLY=early,
+         UB=ub,
++        RS=tuple(rs),
++        RG=tuple(rg),
++        RELOAD_W=c.get("reload_w", 0),
+         num_warps=num_warps,
++        waves_per_eu=c.get("wpe", 0),
+     )
+     return out if scale is None else (out, scale)
+ 
+diff --git a/aiter/ops/triton/moe/situ_and_mul.py b/aiter/ops/triton/moe/situ_and_mul.py
+new file mode 100644
+index 000000000..85bb30fbb
+--- /dev/null
++++ b/aiter/ops/triton/moe/situ_and_mul.py
+@@ -0,0 +1,64 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""SiTU-and-mul (Kimi SituGLU) on [..., gate | up], bit-identical to vLLM's situ_and_mul."""
++
++from __future__ import annotations
++
++import numpy as np
++import torch
++import triton
++
++from aiter.ops.triton._triton_kernels.moe.situ_and_mul import _situ_and_mul_kernel
++
++__all__ = ["situ_and_mul"]
++
++
++def situ_and_mul(
++    x: torch.Tensor,
++    beta: float = 4.0,
++    linear_beta: float | None = 25.0,
++    out: torch.Tensor | None = None,
++    block_m: int = 1,
++    block_d: int = 512,
++    num_warps: int = 1,
++) -> torch.Tensor:
++    """beta*tanh(g/beta)*sigmoid(g) * (linear_beta*tanh(u/linear_beta) or u).
++
++    x [..., 2d] bf16 with unit stride in the last dim (gate columns first). The math is
++    vLLM's situ_and_mul_kernel in the same fp32 order (sigmoid(g) = (1 + tanh(g/2)) / 2), so
++    the output bits match. linear_beta None or <= 0 passes up through.
++    """
++    assert x.dtype == torch.bfloat16 and x.stride(-1) == 1 and x.shape[-1] % 2 == 0
++    d = x.shape[-1] // 2
++    x2 = x.reshape(-1, 2 * d) if x.dim() != 2 else x
++    m = x2.shape[0]
++    if out is None:
++        out = torch.empty(x.shape[:-1] + (d,), dtype=x.dtype, device=x.device)
++    out2 = out.view(-1, d)
++    if m == 0:
++        return out
++    beta32 = np.float32(beta)
++    clamp_up = linear_beta is not None and linear_beta > 0
++    lb32 = np.float32(linear_beta if clamp_up else 1.0)
++    consts = (
++        float(np.float32(0.5) * beta32),
++        float(np.float32(1.0) / beta32),
++        float(lb32),
++        float(np.float32(1.0) / lb32),
++    )
++    grid = (triton.cdiv(m, block_m), triton.cdiv(d, block_d))
++    _situ_and_mul_kernel[grid](
++        x2,
++        out2,
++        m,
++        d,
++        x2.stride(0),
++        out2.stride(0),
++        *consts,
++        CLAMP_UP=clamp_up,
++        BLOCK_M=block_m,
++        BLOCK_D=block_d,
++        num_warps=num_warps,
++    )
++    return out
+diff --git a/op_tests/triton_tests/moe/test_situ_and_mul.py b/op_tests/triton_tests/moe/test_situ_and_mul.py
+new file mode 100644
+index 000000000..126935f5b
+--- /dev/null
++++ b/op_tests/triton_tests/moe/test_situ_and_mul.py
+@@ -0,0 +1,37 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++import pytest
++import torch
++
++from aiter.ops.triton.moe.situ_and_mul import situ_and_mul
++
++
++def _ref(x, beta, linear_beta):
++    d = x.shape[-1] // 2
++    g, u = x[..., :d].double(), x[..., d:].double()
++    gate = beta * torch.tanh(g / beta) * torch.sigmoid(g)
++    if linear_beta is not None:
++        u = linear_beta * torch.tanh(u / linear_beta)
++    return gate * u
++
++
++@pytest.mark.parametrize("M, d", [(1, 1536), (37, 768), (7681, 1536)])
++@pytest.mark.parametrize("linear_beta", [25.0, None])
++def test_situ_and_mul(M, d, linear_beta):
++    x = torch.randn((M, 2 * d), dtype=torch.float32, device="cuda") * 3
++    x = x.to(torch.bfloat16)
++    out = situ_and_mul(x, 4.0, linear_beta)
++    ref = _ref(x, 4.0, linear_beta)
++    torch.testing.assert_close(out.double(), ref, atol=1e-2, rtol=1e-2)
++
++
++def test_situ_and_mul_every_bf16():
++    # every bf16 value as gate and as up
++    v = torch.arange(65536, device="cuda").to(torch.int16).view(torch.bfloat16)
++    x = torch.cat([v.view(256, 256), v.view(256, 256).t().contiguous()], 1)
++    out = situ_and_mul(x)
++    ok = torch.isfinite(out.float())
++    torch.testing.assert_close(
++        out.double()[ok], _ref(x, 4.0, 25.0)[ok], atol=1e-2, rtol=1e-2
++    )

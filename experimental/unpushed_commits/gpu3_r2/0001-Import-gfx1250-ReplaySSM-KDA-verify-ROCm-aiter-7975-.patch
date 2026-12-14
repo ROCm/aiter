@@ -1,0 +1,1714 @@
+From 8d0c67ad3a1947dbf8928e5c5dab9eca71e8539d Mon Sep 17 00:00:00 2001
+From: omuhamma <omar.muhammad@amd.com>
+Date: Wed, 25 Nov 2026 22:02:39 +0000
+Subject: [PATCH 1/4] Import gfx1250 ReplaySSM KDA verify (ROCm/aiter#7975
+ @9c0c33ec) onto main
+
+Copied the five ReplaySSM files from feat/gfx1250-replayssm-kda-verify
+without the stacked #7916 decode changes. Adapted to main / Triton 3.9:
+- fast_launch moved to aiter.ops.triton.utils.fast_launch (#8061); also
+  fixes the stale import in main's kda_gating.py.
+- gl.cumsum is absent in this Triton; use gl.associative_scan.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../gfx1250/attention/kda_replayssm.py        | 970 ++++++++++++++++++
+ aiter/ops/triton/attention/kda_gating.py      |   2 +-
+ aiter/ops/triton/attention/kda_replayssm.py   | 221 ++++
+ .../attention/kda_replayssm/DEFAULT.json      |   7 +
+ .../triton/bench_kda_replayssm.py             |  98 ++
+ .../attention/test_kda_replayssm.py           | 344 +++++++
+ 6 files changed, 1641 insertions(+), 1 deletion(-)
+ create mode 100644 aiter/ops/triton/_gluon_kernels/gfx1250/attention/kda_replayssm.py
+ create mode 100644 aiter/ops/triton/attention/kda_replayssm.py
+ create mode 100644 aiter/ops/triton/configs/gfx1250/gluon/attention/kda_replayssm/DEFAULT.json
+ create mode 100644 op_tests/op_benchmarks/triton/bench_kda_replayssm.py
+ create mode 100644 op_tests/triton_tests/attention/test_kda_replayssm.py
+
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/kda_replayssm.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/kda_replayssm.py
+new file mode 100644
+index 000000000..fa7b0f57f
+--- /dev/null
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/kda_replayssm.py
+@@ -0,0 +1,970 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
++
++from triton.experimental import gluon
++from triton.experimental.gluon import language as gl
++
++from aiter.ops.triton._gluon_kernels.common.utils import softplus
++from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
++
++_replayssm_repr = make_kernel_repr(
++    "_replayssm_kda_fwd_cta_kernel", ["BH", "BT", "TPW_K", "WARPS", "FUSED"]
++)
++
++
++@gluon.jit
++def _kda_add(a, b):
++    return a + b
++
++
++@gluon.jit
++def _kda_cumsum0(x):
++    """Inclusive prefix sum over axis 0 (gl.cumsum is absent on Triton 3.9)."""
++    return gl.associative_scan(x, 0, _kda_add)
++
++
++@gluon.jit
++def _kda_cm_in(x):
++    """[R, 2, C, 4] -> [R, C, 8] (or [2, C, 4] -> [C, 8]): slot 4h + e of lane j is column 64h + 4j + e."""
++    if len(x.shape) == 4:
++        return gl.reshape(gl.permute(x, [0, 2, 1, 3]), [x.shape[0], x.shape[2], 8])
++    else:
++        return gl.reshape(gl.permute(x, [1, 0, 2]), [x.shape[1], 8])
++
++
++@gluon.jit
++def _kda_cm_out(x, L: gl.constexpr):
++    """Inverse of `_kda_cm_in` for [R, C, 8] -> [R, 2, C, 4] in layout L."""
++    y = gl.reshape(x, [x.shape[0], x.shape[1], 2, 4])
++    return gl.convert_layout(gl.permute(y, [0, 2, 1, 3]), L)
++
++
++@gluon.jit
++def _kda_split8(x, L: gl.constexpr):
++    """[R, C, 8] or [C, 8] (last axis in-thread) -> its 8 slices, in layout L."""
++    if x.shape[len(x.shape) - 1] == 4:
++        x = _kda_cm_in(x)
++    if len(x.shape) == 3:
++        a, b = gl.split(gl.reshape(x, [x.shape[0], x.shape[1], 4, 2]))
++        a0, a1 = gl.split(gl.reshape(a, [x.shape[0], x.shape[1], 2, 2]))
++        b0, b1 = gl.split(gl.reshape(b, [x.shape[0], x.shape[1], 2, 2]))
++    else:
++        a, b = gl.split(gl.reshape(x, [x.shape[0], 4, 2]))
++        a0, a1 = gl.split(gl.reshape(a, [x.shape[0], 2, 2]))
++        b0, b1 = gl.split(gl.reshape(b, [x.shape[0], 2, 2]))
++    x0, x4 = gl.split(a0)
++    x2, x6 = gl.split(a1)
++    x1, x5 = gl.split(b0)
++    x3, x7 = gl.split(b1)
++    return (
++        gl.convert_layout(x0, L),
++        gl.convert_layout(x1, L),
++        gl.convert_layout(x2, L),
++        gl.convert_layout(x3, L),
++        gl.convert_layout(x4, L),
++        gl.convert_layout(x5, L),
++        gl.convert_layout(x6, L),
++        gl.convert_layout(x7, L),
++    )
++
++
++@gluon.jit
++def _kda_join8(x0, x1, x2, x3, x4, x5, x6, x7, L: gl.constexpr):
++    """Inverse of `_kda_split8` for [R, C] slices -> [R, C, 8] in layout L."""
++    a = gl.join(gl.join(x0, x4), gl.join(x2, x6))
++    b = gl.join(gl.join(x1, x5), gl.join(x3, x7))
++    x = gl.join(a, b)
++    return gl.convert_layout(gl.reshape(x, [x0.shape[0], x0.shape[1], 8]), L)
++
++
++@gluon.jit
++def _kda_lanesum16(p):
++    """Sum over the 16 lanes of a DPP row (the K lanes), left in every lane."""
++    p = gl.inline_asm_elementwise(
++        "v_add_f32_dpp $0, $1, $1 row_xmask:1 row_mask:0xf bank_mask:0xf",
++        "=v,v",
++        [p],
++        dtype=gl.float32,
++        is_pure=True,
++        pack=1,
++    )
++    p = gl.inline_asm_elementwise(
++        "v_add_f32_dpp $0, $1, $1 row_xmask:2 row_mask:0xf bank_mask:0xf",
++        "=v,v",
++        [p],
++        dtype=gl.float32,
++        is_pure=True,
++        pack=1,
++    )
++    p = gl.inline_asm_elementwise(
++        "v_add_f32_dpp $0, $1, $1 row_xmask:4 row_mask:0xf bank_mask:0xf",
++        "=v,v",
++        [p],
++        dtype=gl.float32,
++        is_pure=True,
++        pack=1,
++    )
++    p = gl.inline_asm_elementwise(
++        "v_add_f32_dpp $0, $1, $1 row_xmask:8 row_mask:0xf bank_mask:0xf",
++        "=v,v",
++        [p],
++        dtype=gl.float32,
++        is_pure=True,
++        pack=1,
++    )
++    return p
++
++
++# Transpose-reduce of 8 per-lane row partials over a 16-lane DPP row:
++# bank-masked DPP adds halve the live rows per step (rows 0-3 | 4-7 by
++# lane bit 3, then by bit 2), v_bfi picks by lane bit 1 (m = -1 where set),
++# and lane j ends with the full sum of row j >> 1 (14 DPP adds + 2 bfi
++# instead of 32 butterfly adds).
++
++
++@gluon.jit
++def _kda_rowsum8(p, m):
++    """Row sums over the 16 K lanes, left in every lane (drop-in for `_kda_lanesum16`)."""
++    return gl.inline_asm_elementwise(
++        (
++            "v_add_f32_dpp $0, $8, $8 row_xmask:8 row_mask:0xf bank_mask:0x3\n"
++            "v_add_f32_dpp $0, $12, $12 row_xmask:8 row_mask:0xf bank_mask:0xc\n"
++            "v_add_f32_dpp $1, $9, $9 row_xmask:8 row_mask:0xf bank_mask:0x3\n"
++            "v_add_f32_dpp $1, $13, $13 row_xmask:8 row_mask:0xf bank_mask:0xc\n"
++            "v_add_f32_dpp $2, $10, $10 row_xmask:8 row_mask:0xf bank_mask:0x3\n"
++            "v_add_f32_dpp $2, $14, $14 row_xmask:8 row_mask:0xf bank_mask:0xc\n"
++            "v_add_f32_dpp $3, $11, $11 row_xmask:8 row_mask:0xf bank_mask:0x3\n"
++            "v_add_f32_dpp $3, $15, $15 row_xmask:8 row_mask:0xf bank_mask:0xc\n"
++            "v_add_f32_dpp $4, $0, $0 row_xmask:4 row_mask:0xf bank_mask:0x5\n"
++            "v_add_f32_dpp $4, $2, $2 row_xmask:4 row_mask:0xf bank_mask:0xa\n"
++            "v_add_f32_dpp $5, $1, $1 row_xmask:4 row_mask:0xf bank_mask:0x5\n"
++            "v_add_f32_dpp $5, $3, $3 row_xmask:4 row_mask:0xf bank_mask:0xa\n"
++            "v_bfi_b32 $7, $16, $4, $5\n"
++            "v_bfi_b32 $6, $16, $5, $4\n"
++            "v_add_f32_dpp $7, $7, $6 row_xmask:2 row_mask:0xf bank_mask:0xf\n"
++            "v_add_f32_dpp $7, $7, $7 row_xmask:1 row_mask:0xf bank_mask:0xf\n"
++        )
++        + "v_mov_b32_dpp $0, $7 row_share:0 row_mask:0xf bank_mask:0xf\n"
++        "v_mov_b32_dpp $1, $7 row_share:2 row_mask:0xf bank_mask:0xf\n"
++        "v_mov_b32_dpp $2, $7 row_share:4 row_mask:0xf bank_mask:0xf\n"
++        "v_mov_b32_dpp $3, $7 row_share:6 row_mask:0xf bank_mask:0xf\n"
++        "v_mov_b32_dpp $4, $7 row_share:8 row_mask:0xf bank_mask:0xf\n"
++        "v_mov_b32_dpp $5, $7 row_share:10 row_mask:0xf bank_mask:0xf\n"
++        "v_mov_b32_dpp $6, $7 row_share:12 row_mask:0xf bank_mask:0xf\n"
++        "v_mov_b32_dpp $7, $7 row_share:14 row_mask:0xf bank_mask:0xf\n",
++        "=&v,=&v,=&v,=&v,=&v,=&v,=&v,=&v,v,v,v,v,v,v,v,v,v,v,v,v,v,v,v,v",
++        [p, m],
++        dtype=gl.float32,
++        is_pure=True,
++        pack=8,
++    )
++
++
++@gluon.jit
++def _kda_rowsum8_t(p, m):
++    """Row sums over the 16 K lanes: lane j's last row slot holds row j >> 1."""
++    return gl.inline_asm_elementwise(
++        (
++            "v_add_f32_dpp $0, $8, $8 row_xmask:8 row_mask:0xf bank_mask:0x3\n"
++            "v_add_f32_dpp $0, $12, $12 row_xmask:8 row_mask:0xf bank_mask:0xc\n"
++            "v_add_f32_dpp $1, $9, $9 row_xmask:8 row_mask:0xf bank_mask:0x3\n"
++            "v_add_f32_dpp $1, $13, $13 row_xmask:8 row_mask:0xf bank_mask:0xc\n"
++            "v_add_f32_dpp $2, $10, $10 row_xmask:8 row_mask:0xf bank_mask:0x3\n"
++            "v_add_f32_dpp $2, $14, $14 row_xmask:8 row_mask:0xf bank_mask:0xc\n"
++            "v_add_f32_dpp $3, $11, $11 row_xmask:8 row_mask:0xf bank_mask:0x3\n"
++            "v_add_f32_dpp $3, $15, $15 row_xmask:8 row_mask:0xf bank_mask:0xc\n"
++            "v_add_f32_dpp $4, $0, $0 row_xmask:4 row_mask:0xf bank_mask:0x5\n"
++            "v_add_f32_dpp $4, $2, $2 row_xmask:4 row_mask:0xf bank_mask:0xa\n"
++            "v_add_f32_dpp $5, $1, $1 row_xmask:4 row_mask:0xf bank_mask:0x5\n"
++            "v_add_f32_dpp $5, $3, $3 row_xmask:4 row_mask:0xf bank_mask:0xa\n"
++            "v_bfi_b32 $7, $16, $4, $5\n"
++            "v_bfi_b32 $6, $16, $5, $4\n"
++            "v_add_f32_dpp $7, $7, $6 row_xmask:2 row_mask:0xf bank_mask:0xf\n"
++            "v_add_f32_dpp $7, $7, $7 row_xmask:1 row_mask:0xf bank_mask:0xf\n"
++        ),
++        "=&v,=&v,=&v,=&v,=&v,=&v,=&v,=&v,v,v,v,v,v,v,v,v,v,v,v,v,v,v,v,v",
++        [p, m],
++        dtype=gl.float32,
++        is_pure=True,
++        pack=8,
++    )
++
++
++@gluon.jit
++def _kda_dot8m(
++    S0,
++    S1,
++    S2,
++    S3,
++    S4,
++    S5,
++    S6,
++    S7,
++    x0,
++    x1,
++    x2,
++    x3,
++    x4,
++    x5,
++    x6,
++    x7,
++    m,
++    MODE: gl.constexpr,
++):
++    p = S0 * x0[None, :]
++    p = gl.fma(S1, x1[None, :], p)
++    p = gl.fma(S2, x2[None, :], p)
++    p = gl.fma(S3, x3[None, :], p)
++    p = gl.fma(S4, x4[None, :], p)
++    p = gl.fma(S5, x5[None, :], p)
++    p = gl.fma(S6, x6[None, :], p)
++    p = gl.fma(S7, x7[None, :], p)
++    if MODE == 0:
++        return _kda_lanesum16(p)
++    elif MODE == 1:
++        return _kda_rowsum8(p, m)
++    else:
++        return _kda_rowsum8_t(p, m)
++
++
++@gluon.jit
++def _kda_dot8(S0, S1, S2, S3, S4, S5, S6, S7, x0, x1, x2, x3, x4, x5, x6, x7):
++    """Row sums of S * x: an fma chain over the blocks, then across lanes."""
++    p = S0 * x0[None, :]
++    p = gl.fma(S1, x1[None, :], p)
++    p = gl.fma(S2, x2[None, :], p)
++    p = gl.fma(S3, x3[None, :], p)
++    p = gl.fma(S4, x4[None, :], p)
++    p = gl.fma(S5, x5[None, :], p)
++    p = gl.fma(S6, x6[None, :], p)
++    p = gl.fma(S7, x7[None, :], p)
++    return gl.sum(p, axis=1)
++
++
++@gluon.jit
++def _kda_upd8(S0, S1, S2, S3, S4, S5, S6, S7, u, x0, x1, x2, x3, x4, x5, x6, x7):
++    """S += u x^T, block by block."""
++    if len(u.shape) == 1:
++        u = u[:, None]
++    return (
++        gl.fma(u, x0[None, :], S0),
++        gl.fma(u, x1[None, :], S1),
++        gl.fma(u, x2[None, :], S2),
++        gl.fma(u, x3[None, :], S3),
++        gl.fma(u, x4[None, :], S4),
++        gl.fma(u, x5[None, :], S5),
++        gl.fma(u, x6[None, :], S6),
++        gl.fma(u, x7[None, :], S7),
++    )
++
++
++@gluon.jit
++def _kda_tok_load(
++    q,
++    k,
++    v,
++    a,
++    b,
++    bos,
++    t0,
++    T,
++    i_h,
++    i_hv,
++    o_t,
++    o_kt,
++    o_vt,
++    H: gl.constexpr,
++    HV: gl.constexpr,
++    K: gl.constexpr,
++    V: gl.constexpr,
++    stride_a_token: gl.constexpr,
++    stride_b_token: gl.constexpr,
++    stride_b_head: gl.constexpr,
++):
++    """Raw token tiles of chunk t0 (q, k, v, a, b), masked past T."""
++    m_t = (t0 + o_t) < T
++    tok = bos + t0 + o_t
++    m_tk = m_t[:, None] & (o_kt < K)[None, :]
++    m_tv = m_t[:, None] & (o_vt < V)[None, :]
++    r_q = gl.load(
++        q + (tok * H + i_h)[:, None] * K + o_kt[None, :], mask=m_tk, other=0.0
++    )
++    r_k = gl.load(
++        k + (tok * H + i_h)[:, None] * K + o_kt[None, :], mask=m_tk, other=0.0
++    )
++    r_v = gl.load(
++        v + (tok * HV + i_hv)[:, None] * V + o_vt[None, :], mask=m_tv, other=0.0
++    )
++    r_x = gl.load(
++        a + tok[:, None] * stride_a_token + i_hv * K + o_kt[None, :],
++        mask=m_tk,
++        other=0.0,
++    )
++    if b.dtype.element_ty == gl.float16:
++        # A predicated half load is miscompiled on this toolchain.
++        # Clamp unused rows to a valid token and use an unmasked load.
++        r_b = gl.load(
++            b + gl.where(m_t, tok, bos) * stride_b_token + i_hv * stride_b_head
++        )
++    else:
++        r_b = gl.load(
++            b + tok * stride_b_token + i_hv * stride_b_head, mask=m_t, other=0.0
++        )
++    return r_q, r_k, r_v, r_x, r_b
++
++
++@gluon.jit
++def _kda_tok_math(
++    r_q,
++    r_k,
++    r_v,
++    r_x,
++    r_b,
++    b_dtb,
++    b_Alog,
++    scale,
++    LOWER_BOUND,
++    s_eg,
++    s_kn,
++    s_qn,
++    s_v,
++    s_beta,
++    BT: gl.constexpr,
++    V: gl.constexpr,
++    LT: gl.constexpr,
++    USE_QK_L2NORM_IN_KERNEL: gl.constexpr,
++    USE_LOWER_BOUND: gl.constexpr,
++):
++    """Gates, beta and normalised q/k of one chunk into the token LDS; returns (k, g) for the appends."""
++    b_q = r_q.to(gl.float32)
++    b_k = r_k.to(gl.float32)
++    b_v = r_v.to(gl.float32)
++    x = r_x.to(gl.float32) + b_dtb[None, :]
++    b_b = r_b.to(gl.float32)
++    b_beta = 1.0 / (1.0 + gl.exp(-b_b))
++    if USE_LOWER_BOUND:
++        b_g = LOWER_BOUND * (1.0 / (1.0 + gl.exp(-(gl.exp(b_Alog) * x))))
++    else:
++        b_g = -gl.exp(b_Alog) * softplus(x)
++    if USE_QK_L2NORM_IN_KERNEL:
++        b_q = b_q * gl.rsqrt(gl.sum(b_q * b_q, axis=1) + 1e-6)[:, None]
++        b_k = b_k * gl.rsqrt(gl.sum(b_k * b_k, axis=1) + 1e-6)[:, None]
++    b_q = b_q * scale
++    zv = gl.zeros([BT, V], gl.float32, LT)
++    s_eg.store(gl.exp(b_g))
++    s_kn.store(b_k)
++    s_qn.store(b_q)
++    s_v.store(b_v)
++    s_beta.store(b_beta[:, None] + zv)
++    return b_k, b_g
++
++
++@gluon.jit
++def _kda_tok_append(
++    buf_k,
++    buf_g,
++    b_k,
++    b_g,
++    slot,
++    base,
++    t0,
++    T,
++    i_hv,
++    o_t,
++    o_kt,
++    stride_bufk_slot: gl.constexpr,
++    stride_bufk_pos: gl.constexpr,
++    stride_bufk_hv: gl.constexpr,
++    stride_bufg_slot: gl.constexpr,
++    stride_bufg_pos: gl.constexpr,
++    stride_bufg_hv: gl.constexpr,
++    K: gl.constexpr,
++):
++    m_tk = ((t0 + o_t) < T)[:, None] & (o_kt < K)[None, :]
++    pos = base + t0 + o_t
++    gl.store(
++        buf_k
++        + slot * stride_bufk_slot
++        + pos[:, None] * stride_bufk_pos
++        + i_hv * stride_bufk_hv
++        + o_kt[None, :],
++        b_k.to(buf_k.dtype.element_ty),
++        mask=m_tk,
++    )
++    gl.store(
++        buf_g
++        + slot * stride_bufg_slot
++        + pos[:, None] * stride_bufg_pos
++        + i_hv * stride_bufg_hv
++        + o_kt[None, :],
++        b_g.to(buf_g.dtype.element_ty),
++        mask=m_tk,
++    )
++
++
++@gluon.jit
++def _kda_tok_loop(
++    S0,
++    S1,
++    S2,
++    S3,
++    S4,
++    S5,
++    S6,
++    S7,
++    s_eg,
++    s_kn,
++    s_qn,
++    s_v,
++    s_beta,
++    o,
++    buf_u,
++    bos,
++    t0,
++    n_t,
++    slot,
++    base,
++    i_hv,
++    o_v,
++    o_k0,
++    m_k0,
++    m_b1,
++    o_vo,
++    m_o,
++    stride_bufu_slot: gl.constexpr,
++    stride_bufu_pos: gl.constexpr,
++    stride_bufu_hv: gl.constexpr,
++    HV: gl.constexpr,
++    V: gl.constexpr,
++    BT: gl.constexpr,
++    KB: gl.constexpr,
++    NB: gl.constexpr,
++    LK: gl.constexpr,
++    LV: gl.constexpr,
++    LK2: gl.constexpr,
++    SH1: gl.constexpr,
++    SH2: gl.constexpr,
++):
++    """The serial token recurrence over n_t tokens of one chunk (token LDS already published)."""
++    for i_t in range(n_t):
++        g0, g1, g2, g3, g4, g5, g6, g7 = _kda_split8(
++            s_eg.reinterpret(gl.float32, [BT, 2, KB, 4], SH2).index(i_t).load(LK2), LK
++        )
++        k0, k1, k2, k3, k4, k5, k6, k7 = _kda_split8(
++            s_kn.reinterpret(gl.float32, [BT, 2, KB, 4], SH2).index(i_t).load(LK2), LK
++        )
++        S0 = S0 * g0[None, :]
++        S1 = S1 * g1[None, :]
++        S2 = S2 * g2[None, :]
++        S3 = S3 * g3[None, :]
++        S4 = S4 * g4[None, :]
++        S5 = S5 * g5[None, :]
++        S6 = S6 * g6[None, :]
++        S7 = S7 * g7[None, :]
++        b_hk = _kda_dot8m(
++            S0, S1, S2, S3, S4, S5, S6, S7, k0, k1, k2, k3, k4, k5, k6, k7, m_b1, 1
++        )
++        b_vn = (
++            s_v.reinterpret(gl.float32, [BT, V], SH1).index(i_t).load(LV)[:, None]
++            - b_hk
++        ) * s_beta.reinterpret(gl.float32, [BT, V], SH1).index(i_t).load(LV)[:, None]
++        S0, S1, S2, S3, S4, S5, S6, S7 = _kda_upd8(
++            S0, S1, S2, S3, S4, S5, S6, S7, b_vn, k0, k1, k2, k3, k4, k5, k6, k7
++        )
++        # o = S_t q on the updated state: one contraction live at a time.
++        q0, q1, q2, q3, q4, q5, q6, q7 = _kda_split8(
++            s_qn.reinterpret(gl.float32, [BT, 2, KB, 4], SH2).index(i_t).load(LK2), LK
++        )
++        tt = bos + t0 + i_t
++        if o.dtype.element_ty == gl.float32:
++            # Use a compiler reduction for full-width output stores.
++            b_o = _kda_dot8(
++                S0, S1, S2, S3, S4, S5, S6, S7, q0, q1, q2, q3, q4, q5, q6, q7
++            )
++            gl.store(o + (tt * HV + i_hv) * V + o_v, b_o)
++        else:
++            b_o = _kda_dot8m(
++                S0, S1, S2, S3, S4, S5, S6, S7, q0, q1, q2, q3, q4, q5, q6, q7, m_b1, 2
++            )
++            gl.store(
++                o + (tt * HV + i_hv) * V + o_vo, b_o.to(o.dtype.element_ty), mask=m_o
++            )
++        gl.store(
++            buf_u
++            + slot * stride_bufu_slot
++            + (base + t0 + i_t) * stride_bufu_pos
++            + i_hv * stride_bufu_hv
++            + o_v[:, None]
++            + o_k0[None, :],
++            b_vn.to(buf_u.dtype.element_ty),
++            mask=m_k0,
++        )
++    return S0, S1, S2, S3, S4, S5, S6, S7
++
++
++@gluon.jit(repr=_replayssm_repr)
++def _replayssm_kda_fwd_cta_kernel(
++    q,
++    k,
++    v,
++    a,
++    b,
++    A_log,
++    dt_bias,
++    o,
++    ckpt,
++    buf_k,
++    buf_u,
++    buf_g,
++    write_pos,
++    slot_idx,
++    cu_seqlens,
++    scale,
++    LOWER_BOUND,
++    T_MAX,
++    CAP,
++    H: gl.constexpr,
++    HV: gl.constexpr,
++    K: gl.constexpr,
++    V: gl.constexpr,
++    BH: gl.constexpr,
++    BT: gl.constexpr,
++    stride_ckpt_slot: gl.constexpr,
++    stride_bufk_slot: gl.constexpr,
++    stride_bufk_pos: gl.constexpr,
++    stride_bufk_hv: gl.constexpr,
++    stride_bufu_slot: gl.constexpr,
++    stride_bufu_pos: gl.constexpr,
++    stride_bufu_hv: gl.constexpr,
++    stride_bufg_slot: gl.constexpr,
++    stride_bufg_pos: gl.constexpr,
++    stride_bufg_hv: gl.constexpr,
++    stride_a_token: gl.constexpr,
++    stride_b_token: gl.constexpr,
++    stride_b_head: gl.constexpr,
++    USE_QK_L2NORM_IN_KERNEL: gl.constexpr,
++    USE_LOWER_BOUND: gl.constexpr,
++    TPW_K: gl.constexpr,
++    WARPS: gl.constexpr,
++    FUSED: gl.constexpr,
++):
++    TPW_V: gl.constexpr = 32 // TPW_K
++    RPT: gl.constexpr = V // (TPW_V * WARPS)
++    # State [V, K]: lane owns RPT rows x K/TPW_K contiguous columns.
++    # Held as 8 column blocks S_0..S_7 (see L3 below); a lane owns RPT rows
++    # of one column of each block, so every contraction is an fma chain over
++    # the blocks (row pairs pack) followed by a 16-lane DPP-row reduction.
++    LS: gl.constexpr = gl.BlockedLayout([RPT, 1], [TPW_V, TPW_K], [WARPS, 1], [1, 0])
++    LK: gl.constexpr = gl.SliceLayout(0, LS)
++    LV: gl.constexpr = gl.SliceLayout(1, LS)
++    KB: gl.constexpr = TPW_K
++    NB: gl.constexpr = K // TPW_K
++    # `_kda_lanesum16` needs the K lanes to be one 16-lane DPP row, and the
++    # block helpers are written for 8 blocks.
++    gl.static_assert(TPW_K == 16)
++    gl.static_assert(NB == 8)
++    # Block c is the interleaved column set {j * NB + c}: lane j's NB columns
++    # are contiguous in memory and LDS, so they load as vectors and split.
++    L3: gl.constexpr = gl.BlockedLayout(
++        [RPT, 1, NB], [TPW_V, TPW_K, 1], [WARPS, 1, 1], [2, 1, 0]
++    )
++    # State column map: the 4-D view [V, 2, KB, 4] puts K column 64h + 4j + e in lane j,
++    # so each b128 of the ckpt load / flush store is contiguous across the 16 K lanes.
++    L4: gl.constexpr = gl.BlockedLayout(
++        [RPT, 2, 1, 4], [TPW_V, 1, TPW_K, 1], [WARPS, 1, 1, 1], [3, 1, 2, 0]
++    )
++    LK2: gl.constexpr = gl.SliceLayout(0, L4)
++    SH2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
++    # Record tile [BH, K]: 2 rows x 4 contiguous columns per thread, 8 lanes down
++    # a column, no replication -- vector loads, and the row cumsum is in-warp.
++    # (One column per thread made 32 scalar loads per thread, each element twice.)
++    LR: gl.constexpr = gl.BlockedLayout([2, 4], [8, 4], [1, WARPS], [1, 0])
++    # Token tile [BT, K]: rows split over warps, row reductions in-warp.
++    LT: gl.constexpr = gl.BlockedLayout([1, K // 32], [1, 32], [WARPS, 1], [1, 0])
++    SH: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
++    SH1: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
++
++    i_nh = gl.program_id(0)
++    i_n = i_nh // HV
++    i_hv = i_nh % HV
++    i_h = i_hv // (HV // H)
++
++    # All metadata loads are issued before the exits: slot_idx[i_n] is in
++    # bounds for every program and write_pos[max(slot, 0)] is too.
++    bos = gl.load(cu_seqlens + i_n).to(gl.int64)
++    eos = gl.load(cu_seqlens + i_n + 1).to(gl.int64)
++    slot = gl.load(slot_idx + i_n).to(gl.int64)
++    wp = gl.load(write_pos + gl.maximum(slot, 0)).to(gl.int32)
++    T = (eos - bos).to(gl.int32)
++    if T == 0:
++        return
++    if slot < 0:
++        return
++    o_sp = gl.arange(0, 32 * WARPS, layout=gl.BlockedLayout([1], [32], [WARPS], [0]))
++    gl.inline_asm_elementwise(
++        "s_setprio 2\nv_mov_b32 $0, $1",
++        "=v,v",
++        [o_sp],
++        dtype=gl.int32,
++        is_pure=False,
++        pack=1,
++    )
++    # Clamp the prefill sentinel (see `_replayssm_kda_fwd_kernel`).
++    h = gl.maximum(wp, 0)
++    do_flush = h + 2 * T_MAX > CAP
++    base = gl.where(do_flush, 0, h).to(gl.int64)
++
++    # ---- 0. every load that does not need the state, then the ckpt --------
++    # Records and chunk-0 token tiles are issued first and the 64 KB ckpt
++    # last, so the record cumsum and the token-side math run while the
++    # ckpt is in flight (loads retire in order).  One barrier then
++    # publishes both LDS sets.
++    o_hr = gl.arange(0, BH, layout=gl.SliceLayout(1, LR))
++    o_kr = gl.arange(0, K, layout=gl.SliceLayout(0, LR))
++    h_ld = h
++    m_r = (o_hr < h_ld)[:, None] & (o_kr < K)[None, :]
++    t_g = gl.load(
++        buf_g
++        + slot * stride_bufg_slot
++        + o_hr[:, None] * stride_bufg_pos
++        + i_hv * stride_bufg_hv
++        + o_kr[None, :],
++        mask=m_r,
++        other=0.0,
++    ).to(gl.float32)
++    t_k = gl.load(
++        buf_k
++        + slot * stride_bufk_slot
++        + o_hr[:, None] * stride_bufk_pos
++        + i_hv * stride_bufk_hv
++        + o_kr[None, :],
++        mask=m_r,
++        other=0.0,
++    ).to(gl.float32)
++    # The u records need no cumsum: 8 contiguous values per thread, no replication.
++    LU: gl.constexpr = gl.BlockedLayout(
++        [1, 8], [32 * 8 // V, V // 8], [WARPS, 1], [1, 0]
++    )
++    o_hu = gl.arange(0, BH, layout=gl.SliceLayout(1, LU))
++    o_vr = gl.arange(0, V, layout=gl.SliceLayout(0, LU))
++    t_u = gl.load(
++        buf_u
++        + slot * stride_bufu_slot
++        + o_hu[:, None] * stride_bufu_pos
++        + i_hv * stride_bufu_hv
++        + o_vr[None, :],
++        mask=(o_hu < h_ld)[:, None] & (o_vr < V)[None, :],
++        other=0.0,
++    )
++    o_t = gl.arange(0, BT, layout=gl.SliceLayout(1, LT))
++    o_kt = gl.arange(0, K, layout=gl.SliceLayout(0, LT))
++    o_vt = gl.arange(0, V, layout=gl.SliceLayout(0, LT))
++    b_Alog = gl.load(A_log + i_hv).to(gl.float32)
++    b_dtb = gl.load(dt_bias + i_hv * K + o_kt).to(gl.float32)
++    if FUSED:
++        r_q, r_k, r_v, r_x, r_b = _kda_tok_load(
++            q,
++            k,
++            v,
++            a,
++            b,
++            bos,
++            0,
++            T,
++            i_h,
++            i_hv,
++            o_t,
++            o_kt,
++            o_vt,
++            H,
++            HV,
++            K,
++            V,
++            stride_a_token,
++            stride_b_token,
++            stride_b_head,
++        )
++    o_v4 = gl.arange(
++        0, V, layout=gl.SliceLayout(1, gl.SliceLayout(2, gl.SliceLayout(3, L4)))
++    )
++    o_h4 = gl.arange(
++        0, 2, layout=gl.SliceLayout(0, gl.SliceLayout(2, gl.SliceLayout(3, L4)))
++    )
++    o_j4 = gl.arange(
++        0, KB, layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(3, L4)))
++    )
++    o_e4 = gl.arange(
++        0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(2, L4)))
++    )
++    # Rows j >= h load as zeros: g = 0 leaves the sums alone, u = 0 drops them.
++    # Gates are log-decays (<= 0): every weight exp(C - C_j) is in (0, 1].
++    b_ctot = gl.sum(t_g, axis=0)
++    t_kw = t_k * gl.exp(b_ctot[None, :] - _kda_cumsum0(t_g))
++    s_kw = gl.allocate_shared_memory(gl.float32, [BH, K], SH, t_kw)
++    s_u = gl.allocate_shared_memory(t_u.dtype, [BH, V], SH, t_u)
++    s_dec = gl.allocate_shared_memory(gl.float32, [K], SH1, gl.exp(b_ctot))
++    p_ckpt_hv = (
++        ckpt
++        + slot * stride_ckpt_slot
++        + i_hv * V * K
++        + o_v4[:, None, None, None] * K
++        + o_h4[None, :, None, None] * (K // 2)
++        + o_j4[None, None, :, None] * 4
++        + o_e4[None, None, None, :]
++    )
++    b_ck = gl.load(p_ckpt_hv)
++    o_v = gl.arange(0, V, layout=LV)
++    o_k0 = gl.arange(0, KB, layout=LK) * 0
++    m_k0 = (gl.arange(0, KB, layout=LK) == 0)[None, :] & (o_v >= 0)[:, None]
++    o_j = gl.arange(0, KB, layout=LK)
++    m_b1 = gl.where((o_j // 2) % 2 == 1, -1, 0)[None, :] + gl.zeros(
++        [V, KB], gl.int32, LS
++    )
++    # After a transpose-reduce, row slot RPT-1 of lane j holds row (j >> 1) of its 8-row group.
++    o_vo = (o_v - o_v % RPT)[:, None] + (o_j // 2)[None, :]
++    m_o = ((o_v % RPT) == RPT - 1)[:, None] & ((o_j % 2) == 0)[None, :]
++
++    s_eg = gl.allocate_shared_memory(gl.float32, [BT, K], SH)
++    s_kn = gl.allocate_shared_memory(gl.float32, [BT, K], SH)
++    s_qn = gl.allocate_shared_memory(gl.float32, [BT, K], SH)
++    s_v = gl.allocate_shared_memory(gl.float32, [BT, V], SH)
++    s_beta = gl.allocate_shared_memory(gl.float32, [BT, V], SH)
++    if FUSED:
++        a_k, a_g = _kda_tok_math(
++            r_q,
++            r_k,
++            r_v,
++            r_x,
++            r_b,
++            b_dtb,
++            b_Alog,
++            scale,
++            LOWER_BOUND,
++            s_eg,
++            s_kn,
++            s_qn,
++            s_v,
++            s_beta,
++            BT,
++            V,
++            LT,
++            USE_QK_L2NORM_IN_KERNEL,
++            USE_LOWER_BOUND,
++        )
++    gl.barrier()
++    gl.inline_asm_elementwise(
++        "s_setprio 0\nv_mov_b32 $0, $1",
++        "=v,v",
++        [o_sp],
++        dtype=gl.int32,
++        is_pure=False,
++        pack=1,
++    )
++    if FUSED:
++        # Appends.  Every thread's replay record loads were consumed into LDS
++        # before the barrier, so overwriting rows a flush replayed is safe.
++        _kda_tok_append(
++            buf_k,
++            buf_g,
++            a_k,
++            a_g,
++            slot,
++            base,
++            0,
++            T,
++            i_hv,
++            o_t,
++            o_kt,
++            stride_bufk_slot,
++            stride_bufk_pos,
++            stride_bufk_hv,
++            stride_bufg_slot,
++            stride_bufg_pos,
++            stride_bufg_hv,
++            K,
++        )
++    # ---- 1. rebuild S_h -------------------------------------------------
++    S0, S1, S2, S3, S4, S5, S6, S7 = _kda_split8(b_ck.to(gl.float32), LS)
++    d0, d1, d2, d3, d4, d5, d6, d7 = _kda_split8(
++        s_dec.reinterpret(gl.float32, [2, KB, 4], SH2).load(LK2), LK
++    )
++    S0 = S0 * d0[None, :]
++    S1 = S1 * d1[None, :]
++    S2 = S2 * d2[None, :]
++    S3 = S3 * d3[None, :]
++    S4 = S4 * d4[None, :]
++    S5 = S5 * d5[None, :]
++    S6 = S6 * d6[None, :]
++    S7 = S7 * d7[None, :]
++    n_rep = gl.minimum(h, BH)
++    for j in range(n_rep):
++        w0, w1, w2, w3, w4, w5, w6, w7 = _kda_split8(
++            s_kw.reinterpret(gl.float32, [BH, 2, KB, 4], SH2).index(j).load(LK2), LK
++        )
++        b_uj = s_u.reinterpret(t_u.dtype, [BH, V], SH1).index(j).load(LV).to(gl.float32)
++        S0, S1, S2, S3, S4, S5, S6, S7 = _kda_upd8(
++            S0, S1, S2, S3, S4, S5, S6, S7, b_uj, w0, w1, w2, w3, w4, w5, w6, w7
++        )
++    if do_flush:
++        gl.store(
++            p_ckpt_hv,
++            _kda_cm_out(_kda_join8(S0, S1, S2, S3, S4, S5, S6, S7, L3), L4).to(
++                ckpt.dtype.element_ty
++            ),
++        )
++
++    # ---- 2. this step's tokens, BT at a time --------------------------------
++    t_lo = 0
++    if FUSED:
++        S0, S1, S2, S3, S4, S5, S6, S7 = _kda_tok_loop(
++            S0,
++            S1,
++            S2,
++            S3,
++            S4,
++            S5,
++            S6,
++            S7,
++            s_eg,
++            s_kn,
++            s_qn,
++            s_v,
++            s_beta,
++            o,
++            buf_u,
++            bos,
++            0,
++            gl.minimum(T, BT),
++            slot,
++            base,
++            i_hv,
++            o_v,
++            o_k0,
++            m_k0,
++            m_b1,
++            o_vo,
++            m_o,
++            stride_bufu_slot,
++            stride_bufu_pos,
++            stride_bufu_hv,
++            HV,
++            V,
++            BT,
++            KB,
++            NB,
++            LK,
++            LV,
++            LK2,
++            SH1,
++            SH2,
++        )
++        t_lo = BT
++    for t0 in range(t_lo, T, BT):
++        # Token-side math needs no state: once per CTA, then shared via LDS.
++        r_q, r_k, r_v, r_x, r_b = _kda_tok_load(
++            q,
++            k,
++            v,
++            a,
++            b,
++            bos,
++            t0,
++            T,
++            i_h,
++            i_hv,
++            o_t,
++            o_kt,
++            o_vt,
++            H,
++            HV,
++            K,
++            V,
++            stride_a_token,
++            stride_b_token,
++            stride_b_head,
++        )
++        gl.barrier()  # the previous chunk is done reading the token LDS
++        a_k, a_g = _kda_tok_math(
++            r_q,
++            r_k,
++            r_v,
++            r_x,
++            r_b,
++            b_dtb,
++            b_Alog,
++            scale,
++            LOWER_BOUND,
++            s_eg,
++            s_kn,
++            s_qn,
++            s_v,
++            s_beta,
++            BT,
++            V,
++            LT,
++            USE_QK_L2NORM_IN_KERNEL,
++            USE_LOWER_BOUND,
++        )
++        _kda_tok_append(
++            buf_k,
++            buf_g,
++            a_k,
++            a_g,
++            slot,
++            base,
++            t0,
++            T,
++            i_hv,
++            o_t,
++            o_kt,
++            stride_bufk_slot,
++            stride_bufk_pos,
++            stride_bufk_hv,
++            stride_bufg_slot,
++            stride_bufg_pos,
++            stride_bufg_hv,
++            K,
++        )
++        gl.barrier()
++        S0, S1, S2, S3, S4, S5, S6, S7 = _kda_tok_loop(
++            S0,
++            S1,
++            S2,
++            S3,
++            S4,
++            S5,
++            S6,
++            S7,
++            s_eg,
++            s_kn,
++            s_qn,
++            s_v,
++            s_beta,
++            o,
++            buf_u,
++            bos,
++            t0,
++            gl.minimum(T - t0, BT),
++            slot,
++            base,
++            i_hv,
++            o_v,
++            o_k0,
++            m_k0,
++            m_b1,
++            o_vo,
++            m_o,
++            stride_bufu_slot,
++            stride_bufu_pos,
++            stride_bufu_hv,
++            HV,
++            V,
++            BT,
++            KB,
++            NB,
++            LK,
++            LV,
++            LK2,
++            SH1,
++            SH2,
++        )
+diff --git a/aiter/ops/triton/attention/kda_gating.py b/aiter/ops/triton/attention/kda_gating.py
+index b3bd246dc..c078491d9 100644
+--- a/aiter/ops/triton/attention/kda_gating.py
++++ b/aiter/ops/triton/attention/kda_gating.py
+@@ -19,8 +19,8 @@ from aiter.ops.triton._gluon_kernels.gfx1250.attention.kda_gating import (
+     get_kda_gating_config,
+     kda_gating_kernel,
+ )
+-from aiter.ops.triton._triton_kernels.kimi_delta_attn.fast_launch import fast_launch
+ from aiter.ops.triton.utils._triton import arch_info
++from aiter.ops.triton.utils.fast_launch import fast_launch
+ from aiter.ops.triton.utils.logger import AiterTritonLogger
+ 
+ _LOGGER = AiterTritonLogger()
+diff --git a/aiter/ops/triton/attention/kda_replayssm.py b/aiter/ops/triton/attention/kda_replayssm.py
+new file mode 100644
+index 000000000..328bd6ccc
+--- /dev/null
++++ b/aiter/ops/triton/attention/kda_replayssm.py
+@@ -0,0 +1,221 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Checkpoint replay and fused KDA verification on gfx1250."""
++
++import functools
++
++import torch
++import triton
++
++from aiter.ops.triton._gluon_kernels.gfx1250.attention.kda_replayssm import (
++    _replayssm_kda_fwd_cta_kernel,
++)
++from aiter.ops.triton.utils._triton.arch_info import get_arch
++from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
++from aiter.ops.triton.utils.fast_launch import fast_launch
++
++_launch = fast_launch(_replayssm_kda_fwd_cta_kernel)
++
++
++@functools.lru_cache(maxsize=8)
++def _config(arch, cu_num):
++    # Include the CU count to keep device-specific config trees separate.
++    path = resolve_config_dir("attention", "kda_replayssm", backend="gluon")
++    config = load_config_json(f"{path}/DEFAULT.json")
++    if config["TPW_K"] != 16 or config["num_warps"] != 8:
++        raise ValueError("ReplaySSM requires 16 K lanes and 8 warps")
++    return config
++
++
++def replayssm_sigmoid_gating_delta_rule(
++    q,
++    k,
++    v,
++    a,
++    b,
++    A_log,
++    dt_bias,
++    ckpt,
++    buf_k,
++    buf_u,
++    buf_g,
++    write_pos,
++    slot_idx,
++    cu_seqlens,
++    max_query_len,
++    o=None,
++    scale=None,
++    use_qk_l2norm_in_kernel=False,
++    lower_bound=None,
++):
++    """Replay committed state and process a variable-length KDA token batch.
++
++    q/k have shape [1, tokens, H, 128]. v/a have shape
++    [1, tokens, HV, 128], b has shape [1, tokens, HV], and HV is a
++    multiple of H. A_log and dt_bias contain HV and HV*128 FP32 values.
++    Activations may use BF16, FP16 or FP32. K and V must both be 128.
++
++    ckpt is FP32 [slots, HV, 128, 128]. buf_k, buf_u and buf_g are
++    [slots, HV, capacity, 128] records. k/u records may use BF16, FP16
++    or FP32; g records use FP32. The last record dimension is contiguous.
++    write_pos is int32 [slots], slot_idx is int32 [requests], and
++    cu_seqlens is int32 [requests+1]. All tensors use the current GPU.
++
++    The caller supplies valid sequence bounds, distinct live slots and
++    cursors in [-1, capacity-max_query_len]. Each sequence has at most
++    max_query_len tokens. capacity must be at least 2*max_query_len,
++    and the padded history tile must fit 64 rows. A negative slot or
++    empty sequence writes nothing. Slot zero is valid.
++
++    This call updates ckpt only on flush and appends k/u/g records.
++    It does not commit tokens or advance write_pos. Return output with
++    shape [1, tokens, HV, 128]. o may have that shape or omit dimension
++    zero. Skipped output rows keep their supplied values; without o,
++    those rows are undefined. This entry requires gfx1250.
++    """
++    arch = get_arch()
++    if arch not in ("gfx1250", "gfx1250-strict"):
++        raise NotImplementedError("ReplaySSM KDA requires gfx1250")
++    if q.ndim != 4 or q.shape[0] != 1 or not q.is_cuda:
++        raise ValueError("q must be a GPU tensor with shape [1, tokens, H, K]")
++    _, tokens, H, K = q.shape
++    if v.ndim != 4 or v.shape[:2] != (1, tokens):
++        raise ValueError("v must have shape [1, tokens, HV, V]")
++    HV, V = v.shape[2:]
++    if K != 128 or V != 128 or H <= 0 or HV <= 0 or HV % H:
++        raise NotImplementedError("ReplaySSM supports K=V=128 and HV divisible by H")
++    if not isinstance(max_query_len, int) or max_query_len < 1:
++        raise ValueError("max_query_len must be a positive integer")
++    if (
++        k.shape != q.shape
++        or a.shape != (1, tokens, HV, K)
++        or b.shape != (1, tokens, HV)
++    ):
++        raise ValueError("k, a and b shapes must match the token and head counts")
++    floating = (torch.bfloat16, torch.float16, torch.float32)
++    if any(x.dtype not in floating for x in (q, k, v, a, b, buf_k, buf_u)):
++        raise ValueError("activations and k/u records must use BF16, FP16 or FP32")
++    if any(x.dtype != torch.float32 for x in (A_log, dt_bias, ckpt, buf_g)):
++        raise ValueError("gates, checkpoint and g records must use FP32")
++    if ckpt.ndim != 4 or ckpt.shape[1:] != (HV, V, K):
++        raise ValueError("ckpt must have shape [slots, HV, V, K]")
++    slots = ckpt.shape[0]
++    if slots == 0 or ckpt.stride()[1:] != (V * K, K, 1):
++        raise ValueError("ckpt needs at least one slot and contiguous head matrices")
++    if buf_k.ndim != 4:
++        raise ValueError("records must have shape [slots, HV, capacity, 128]")
++    cap = buf_k.shape[2]
++    if cap < 2 * max_query_len:
++        raise ValueError("record capacity must be at least 2*max_query_len")
++    BH = max(16, triton.next_power_of_2(cap - max_query_len))
++    if BH > 64:
++        raise NotImplementedError("ReplaySSM supports history tiles up to 64 rows")
++    if any(
++        x.shape != (slots, HV, cap, K) or x.stride(-1) != 1
++        for x in (buf_k, buf_u, buf_g)
++    ):
++        raise ValueError("record shapes or inner strides do not match the checkpoint")
++    if A_log.numel() != HV or dt_bias.numel() != HV * K:
++        raise ValueError("A_log and dt_bias must contain HV and HV*K values")
++    if not A_log.is_contiguous() or not dt_bias.is_contiguous():
++        raise ValueError("A_log and dt_bias must be contiguous")
++    if (
++        cu_seqlens.ndim != 1
++        or slot_idx.ndim != 1
++        or cu_seqlens.numel() != slot_idx.numel() + 1
++    ):
++        raise ValueError("sequence bounds and slot indices must be one-dimensional")
++    if write_pos.shape != (slots,):
++        raise ValueError("write_pos must contain one cursor per slot")
++    if any(
++        x.dtype != torch.int32 or not x.is_contiguous()
++        for x in (write_pos, slot_idx, cu_seqlens)
++    ):
++        raise ValueError("metadata must use contiguous int32 tensors")
++    tensors = (
++        q,
++        k,
++        v,
++        a,
++        b,
++        A_log,
++        dt_bias,
++        ckpt,
++        buf_k,
++        buf_u,
++        buf_g,
++        write_pos,
++        slot_idx,
++        cu_seqlens,
++    )
++    if q.device.index != torch.cuda.current_device() or any(
++        x.device != q.device for x in tensors
++    ):
++        raise ValueError("all tensors must use the current GPU")
++    out = q.new_empty((1, tokens, HV, V)) if o is None else o
++    if out.shape == (tokens, HV, V):
++        out = out.unsqueeze(0)
++    if (
++        out.shape != (1, tokens, HV, V)
++        or out.device != q.device
++        or out.dtype not in floating
++        or not out.is_contiguous()
++    ):
++        raise ValueError(
++            "o must be a contiguous floating-point output on the input GPU"
++        )
++    if slot_idx.numel() == 0:
++        return out
++    q, k, v, a = (x.contiguous() for x in (q, k, v, a))
++    properties = torch.cuda.get_device_properties(q.device)
++    cfg = _config(arch, properties.multi_processor_count)
++    BT = min(triton.next_power_of_2(max_query_len), cfg["max_token_tile"])
++    _launch[(slot_idx.numel() * HV,)](
++        q=q,
++        k=k,
++        v=v,
++        a=a,
++        b=b,
++        A_log=A_log,
++        dt_bias=dt_bias,
++        o=out,
++        ckpt=ckpt,
++        buf_k=buf_k,
++        buf_u=buf_u,
++        buf_g=buf_g,
++        write_pos=write_pos,
++        slot_idx=slot_idx,
++        cu_seqlens=cu_seqlens,
++        scale=K**-0.5 if scale is None else scale,
++        LOWER_BOUND=0.0 if lower_bound is None else lower_bound,
++        T_MAX=max_query_len,
++        CAP=cap,
++        H=H,
++        HV=HV,
++        K=K,
++        V=V,
++        BH=BH,
++        BT=BT,
++        stride_ckpt_slot=ckpt.stride(0),
++        stride_bufk_slot=buf_k.stride(0),
++        stride_bufk_pos=buf_k.stride(2),
++        stride_bufk_hv=buf_k.stride(1),
++        stride_bufu_slot=buf_u.stride(0),
++        stride_bufu_pos=buf_u.stride(2),
++        stride_bufu_hv=buf_u.stride(1),
++        stride_bufg_slot=buf_g.stride(0),
++        stride_bufg_pos=buf_g.stride(2),
++        stride_bufg_hv=buf_g.stride(1),
++        stride_a_token=a.stride(1),
++        stride_b_token=b.stride(1),
++        stride_b_head=b.stride(2),
++        USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
++        USE_LOWER_BOUND=lower_bound is not None,
++        TPW_K=cfg["TPW_K"],
++        WARPS=cfg["num_warps"],
++        FUSED=cfg["fused_loads"],
++        num_warps=cfg["num_warps"],
++        waves_per_eu=cfg["waves_per_eu"],
++    )
++    return out
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/attention/kda_replayssm/DEFAULT.json b/aiter/ops/triton/configs/gfx1250/gluon/attention/kda_replayssm/DEFAULT.json
+new file mode 100644
+index 000000000..a6d3a35a3
+--- /dev/null
++++ b/aiter/ops/triton/configs/gfx1250/gluon/attention/kda_replayssm/DEFAULT.json
+@@ -0,0 +1,7 @@
++{
++  "TPW_K": 16,
++  "num_warps": 8,
++  "waves_per_eu": 8,
++  "max_token_tile": 8,
++  "fused_loads": true
++}
+diff --git a/op_tests/op_benchmarks/triton/bench_kda_replayssm.py b/op_tests/op_benchmarks/triton/bench_kda_replayssm.py
+new file mode 100644
+index 000000000..f502775de
+--- /dev/null
++++ b/op_tests/op_benchmarks/triton/bench_kda_replayssm.py
+@@ -0,0 +1,98 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Measure the full ReplaySSM entry with standard and captured timers."""
++
++import argparse
++import statistics
++
++import torch
++from triton.testing import do_bench
++
++from aiter import logger
++from aiter.ops.triton.attention.kda_replayssm import replayssm_sigmoid_gating_delta_rule
++from op_tests.triton_tests.attention.test_kda_replayssm import make_inputs
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--requests", type=int, default=128)
++    parser.add_argument("--live", type=int, default=None)
++    parser.add_argument("--pool", type=int, nargs="+", default=[1, 16])
++    parser.add_argument(
++        "--timer", choices=["both", "do_bench", "graph_event"], default="both"
++    )
++    args = parser.parse_args()
++    live = args.requests if args.live is None else args.live
++    if not 0 < live <= args.requests or any(n < 1 for n in args.pool):
++        parser.error("live must be within requests and pools must be positive")
++    inputs, _ = make_inputs(args.requests, "spec_verify", pad_rows=0)
++    for key in ("q", "k", "v", "a", "b"):
++        inputs[key] = inputs[key][:, : live * 5]
++    inputs["slot_idx"][live:] = -1
++    inputs["cu_seqlens"][live:] = live * 5
++    for size in args.pool:
++        states = [
++            {
++                **inputs,
++                **{k: inputs[k].clone() for k in ("ckpt", "buf_k", "buf_u", "buf_g")},
++            }
++            for _ in range(size)
++        ]
++        outputs = [
++            torch.zeros((live * 5, 12, 128), device="cuda", dtype=torch.bfloat16)
++            for _ in states
++        ]
++        cursor = 0
++
++        def run(states=states, outputs=outputs, size=size):
++            nonlocal cursor
++            i = cursor % size
++            cursor += 1
++            return replayssm_sigmoid_gating_delta_rule(
++                **states[i],
++                o=outputs[i],
++                use_qk_l2norm_in_kernel=True,
++                lower_bound=-5.0
++            )
++
++        for _ in range(16):
++            run()
++        torch.cuda.synchronize()
++        if args.timer in ("both", "do_bench"):
++            us = do_bench(run, warmup=25, rep=100, return_mode="median") * 1000
++            logger.warning(
++                "requests=%s live=%s pool=%s timer=do_bench latency_us=%.3f",
++                args.requests,
++                live,
++                size,
++                us,
++            )
++        if args.timer in ("both", "graph_event"):
++            graph = torch.cuda.CUDAGraph()
++            with torch.cuda.graph(graph):
++                for _ in range(64):
++                    run()
++            for _ in range(3):
++                graph.replay()
++            samples = []
++            for _ in range(9):
++                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
++                    enable_timing=True
++                )
++                start.record()
++                graph.replay()
++                end.record()
++                end.synchronize()
++                samples.append(start.elapsed_time(end) * 1000 / 64)
++            logger.warning(
++                "requests=%s live=%s pool=%s timer=graph_event latency_us=%.3f",
++                args.requests,
++                live,
++                size,
++                statistics.median(samples),
++            )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/op_tests/triton_tests/attention/test_kda_replayssm.py b/op_tests/triton_tests/attention/test_kda_replayssm.py
+new file mode 100644
+index 000000000..1b9914bc5
+--- /dev/null
++++ b/op_tests/triton_tests/attention/test_kda_replayssm.py
+@@ -0,0 +1,344 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++from aiter.ops.triton.attention.kda_replayssm import replayssm_sigmoid_gating_delta_rule
++from aiter.ops.triton.utils._triton.arch_info import get_arch
++
++pytestmark = pytest.mark.skipif(
++    get_arch() not in ("gfx1250", "gfx1250-strict"), reason="gfx1250 only"
++)
++
++TP = 8
++H = 96 // TP  # local KDA heads, HV == H
++K = V = 128
++PROJ = H * K
++FUSED_IN = 4 * PROJ + H + K  # in_proj's fused output [q | k | v | g | b | f_a]: 6284
++CAP = 16  # ATOM_REPLAYSSM_CACHE_LEN's default, at least twice the verify window
++LOWER_BOUND = -5.0  # linear_attn_config.gate_lower_bound
++DEVICE = "cuda"
++T_MAX = {"spec_verify": 5, "decode": 1}  # replayssm_max_query_len: num_spec + 1
++
++
++def kda_gate(a, A_log, dt_bias, lower_bound):
++    """The per-K-channel log-decay for a: [..., HV, K]."""
++    x = a.float() + dt_bias.float().view(-1, K)
++    if lower_bound is not None:
++        return lower_bound * torch.sigmoid(A_log.float().exp()[:, None] * x)
++    return -A_log.float().exp()[:, None] * F.softplus(x, threshold=20.0)
++
++
++def ref_replayssm_kda(
++    q,
++    k,
++    v,
++    a,
++    b,
++    A_log,
++    dt_bias,
++    ckpt,
++    buf_k,
++    buf_u,
++    buf_g,
++    write_pos,
++    slot_idx,
++    cu_seqlens,
++    max_query_len,
++    scale=None,
++    use_qk_l2norm=True,
++    lower_bound=None,
++):
++    """Same arguments as the ATOM entry point; none is modified.
++
++    Returns o [T_tot, HV, V] (rows of skipped requests are 0), the updated copies of ckpt, buf_k, buf_u and buf_g,
++    and which of them it wrote: flushed [num_slots] and record [num_slots, CAP].
++    """
++    ckpt, buf_k, buf_u, buf_g = (t.clone() for t in (ckpt, buf_k, buf_u, buf_g))
++    _, T_tot, Hq, Kd = q.shape
++    HV, Vd = v.shape[2], v.shape[3]
++    cap = buf_k.shape[2]
++    scale = Kd**-0.5 if scale is None else scale
++    o = torch.zeros(T_tot, HV, Vd, dtype=q.dtype, device=q.device)
++    flushed = torch.zeros(ckpt.shape[0], dtype=torch.bool, device=q.device)
++    record = torch.zeros(ckpt.shape[0], cap, dtype=torch.bool, device=q.device)
++    head_of = torch.arange(HV, device=q.device) // (HV // Hq)
++    for n in range(slot_idx.numel()):
++        bos, eos = int(cu_seqlens[n]), int(cu_seqlens[n + 1])
++        slot = int(slot_idx[n])
++        if eos == bos or slot < 0:
++            continue
++        h = max(int(write_pos[slot]), 0)
++        flush = h + 2 * max_query_len > cap
++        base = 0 if flush else h
++        # Rebuild the state from the checkpoint and the h committed records: [HV, V, K], V first
++        S = ckpt[slot].float()
++        for j in range(h):
++            S = S * buf_g[slot, :, j].float().exp()[:, None, :]
++            S = (
++                S
++                + buf_u[slot, :, j].float()[:, :, None]
++                * buf_k[slot, :, j].float()[:, None, :]
++            )
++        if flush:
++            ckpt[slot] = S.to(ckpt.dtype)
++            flushed[slot] = True
++        for t in range(eos - bos):
++            i = bos + t
++            qt, kt, vt = (
++                q[0, i, head_of].float(),
++                k[0, i, head_of].float(),
++                v[0, i].float(),
++            )
++            g = kda_gate(a[0, i], A_log, dt_bias, lower_bound)  # [HV, K]
++            beta = torch.sigmoid(b[0, i].float())  # [HV]
++            if use_qk_l2norm:
++                qt = qt * torch.rsqrt((qt * qt).sum(-1, keepdim=True) + 1e-6)
++                kt = kt * torch.rsqrt((kt * kt).sum(-1, keepdim=True) + 1e-6)
++            qt = qt * scale
++            S = S * g.exp()[:, None, :]
++            u = (vt - (S @ kt[:, :, None]).squeeze(-1)) * beta[:, None]
++            S = S + u[:, :, None] * kt[:, None, :]
++            o[i] = (S @ qt[:, :, None]).squeeze(-1).to(o.dtype)
++            pos = base + t
++            buf_k[slot, :, pos] = kt.to(buf_k.dtype)
++            buf_u[slot, :, pos] = u.to(buf_u.dtype)
++            buf_g[slot, :, pos] = g.to(buf_g.dtype)
++            record[slot, pos] = True
++    return o, ckpt, buf_k, buf_u, buf_g, flushed, record
++
++
++def make_inputs(m, mode, pad_rows=1, seed=0, *, t=None, cap=CAP, dtype=torch.bfloat16):
++    gen = torch.Generator(device=DEVICE).manual_seed(seed)
++
++    def randn(*shape, scale=1.0):
++        return (
++            torch.randn(*shape, generator=gen, device=DEVICE, dtype=torch.float32)
++            * scale
++        )
++
++    bf16 = dtype
++    T = T_MAX[mode] if t is None else t
++    rows = m + pad_rows
++    T_tot = rows * T
++    num_slots = 2 * m + 3
++    # causal_conv1d_update's q, k, v and f_b_proj's gate, each "t (h d) -> 1 t h d"
++    q, k, v, gate = (randn(1, T_tot, H, K).to(bf16) for _ in range(4))
++    # beta is a column slice of the fused in_proj output
++    beta = randn(T_tot, FUSED_IN).to(bf16)[:, 4 * PROJ : 4 * PROJ + H].unsqueeze(0)
++    A_log = (
++        torch.empty(H, device=DEVICE, dtype=torch.float32)
++        .uniform_(1.0, 16.0, generator=gen)
++        .log()
++    )
++    dt_bias = randn(PROJ, scale=0.5)
++    ckpt = randn(num_slots, H, V, K, scale=0.1)  # ssm_state: fp32, [slot, HV, V, K]
++    # Records as the kernel writes them: L2-normalised k, u, and a log-decay g in (lower_bound, 0)
++    buf_k = F.normalize(randn(num_slots, H, cap, K), dim=-1).to(bf16)
++    buf_u = randn(num_slots, H, cap, V, scale=0.1).to(bf16)
++    buf_g = LOWER_BOUND * torch.sigmoid(randn(num_slots, H, cap, K))
++    slots = torch.randperm(num_slots, generator=gen, device=DEVICE)[:m]
++    # The cursor stays within -1 (just after prefill) .. cap - T; past cap - 2T the forward flushes.
++    write_pos = torch.randint(
++        -1, cap - T + 1, (num_slots,), generator=gen, device=DEVICE, dtype=torch.int32
++    )
++    cursors = torch.tensor(
++        [-1, 0, cap - 2 * T, cap - 2 * T + 1, cap - T], dtype=torch.int32, device=DEVICE
++    )
++    write_pos[slots] = cursors[torch.arange(m, device=DEVICE) % cursors.numel()]
++    slot_idx = torch.cat(
++        [slots.to(torch.int32), slots.new_full((pad_rows,), -1).to(torch.int32)]
++    )
++    cu_seqlens = torch.arange(0, (rows + 1) * T, T, dtype=torch.int32, device=DEVICE)
++    inputs = {
++        "q": q,
++        "k": k,
++        "v": v,
++        "a": gate,
++        "b": beta,
++        "A_log": A_log,
++        "dt_bias": dt_bias,
++        "ckpt": ckpt,
++        "buf_k": buf_k,
++        "buf_u": buf_u,
++        "buf_g": buf_g,
++        "write_pos": write_pos,
++        "slot_idx": slot_idx,
++        "cu_seqlens": cu_seqlens,
++        "max_query_len": T,
++    }
++    return inputs, m * T
++
++
++# m reaches max-num-seqs, 128 at c128; decode is the off-recipe ATOM_ENABLE_REPLAYSSM=1 case
++CASES = [("spec_verify", m) for m in (1, 8, 32, 128)] + [
++    ("decode", m) for m in (1, 8, 32)
++]
++
++
++@pytest.mark.parametrize("mode,m", CASES)
++def test_replayssm_kda_fwd(mode, m):
++    inp, live = make_inputs(m, mode)
++    ref_o, ref_ckpt, ref_bk, ref_bu, ref_bg, flushed, record = ref_replayssm_kda(
++        **inp, use_qk_l2norm=True, lower_bound=LOWER_BOUND
++    )
++
++    state = {name: inp[name].clone() for name in ("ckpt", "buf_k", "buf_u", "buf_g")}
++    write_pos = inp["write_pos"].clone()
++    out = torch.zeros(inp["q"].shape[1], H, V, dtype=torch.bfloat16, device=DEVICE)
++    replayssm_sigmoid_gating_delta_rule(
++        inp["q"],
++        inp["k"],
++        inp["v"],
++        inp["a"],
++        inp["b"],
++        inp["A_log"],
++        inp["dt_bias"],
++        ckpt=state["ckpt"],
++        buf_k=state["buf_k"],
++        buf_u=state["buf_u"],
++        buf_g=state["buf_g"],
++        write_pos=write_pos,
++        slot_idx=inp["slot_idx"],
++        cu_seqlens=inp["cu_seqlens"],
++        max_query_len=inp["max_query_len"],
++        o=out,
++        use_qk_l2norm_in_kernel=True,
++        lower_bound=LOWER_BOUND,
++    )
++
++    torch.testing.assert_close(out[:live], ref_o[:live], atol=2e-3, rtol=2e-2)
++    torch.testing.assert_close(state["ckpt"], ref_ckpt, atol=1e-5, rtol=1e-4)
++    torch.testing.assert_close(state["buf_k"], ref_bk, atol=1e-3, rtol=1e-2)
++    torch.testing.assert_close(state["buf_u"], ref_bu, atol=2e-3, rtol=2e-2)
++    torch.testing.assert_close(state["buf_g"], ref_bg, atol=1e-5, rtol=1e-5)
++    # What the kernel does not write stays as it was; the cursor only moves in replayssm_commit
++    assert torch.equal(state["ckpt"][~flushed], inp["ckpt"][~flushed])
++    for name in ("buf_k", "buf_u", "buf_g"):
++        assert torch.equal(
++            state[name].transpose(1, 2)[~record], inp[name].transpose(1, 2)[~record]
++        )
++    assert torch.equal(write_pos, inp["write_pos"])
++    assert torch.equal(out[live:], torch.zeros_like(out[live:]))
++
++
++def _clone_state(inputs):
++    return {
++        **inputs,
++        **{name: inputs[name].clone() for name in ("ckpt", "buf_k", "buf_u", "buf_g")},
++    }
++
++
++def _check_transition(inputs, out):
++    expected = ref_replayssm_kda(**inputs, use_qk_l2norm=True, lower_bound=LOWER_BOUND)
++    metadata = {
++        key: inputs[key].clone() for key in ("write_pos", "slot_idx", "cu_seqlens")
++    }
++    result = replayssm_sigmoid_gating_delta_rule(
++        **inputs, o=out, use_qk_l2norm_in_kernel=True, lower_bound=LOWER_BOUND
++    )
++    assert result.data_ptr() == out.data_ptr()
++    torch.testing.assert_close(out, expected[0], atol=2e-3, rtol=2e-2)
++    for key, want, atol, rtol in zip(
++        ("ckpt", "buf_k", "buf_u", "buf_g"),
++        expected[1:5],
++        (1e-5, 1e-3, 2e-3, 1e-5),
++        (1e-4, 1e-2, 2e-2, 1e-5),
++    ):
++        torch.testing.assert_close(inputs[key], want, atol=atol, rtol=rtol)
++    for key, want in metadata.items():
++        assert torch.equal(inputs[key], want)
++
++
++@pytest.mark.parametrize("live", [109, 128])
++@pytest.mark.parametrize("seed", [0, 7])
++def test_verify_two_transitions(live, seed):
++    inputs, _ = make_inputs(128, "spec_verify", pad_rows=0, seed=seed)
++    if live < 128:
++        for key in ("q", "k", "v", "a", "b"):
++            inputs[key] = inputs[key][:, : live * 5]
++        inputs["slot_idx"][live:] = -1
++        inputs["cu_seqlens"][live:] = live * 5
++    out = torch.zeros((live * 5, H, V), device=DEVICE, dtype=inputs["v"].dtype)
++    _check_transition(inputs, out)
++    inputs["q"] = inputs["q"] * 0.8
++    _check_transition(inputs, out)
++
++
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
++@pytest.mark.parametrize("t,cap", [(1, 16), (5, 16), (12, 32)])
++def test_dtypes_and_chunks(dtype, t, cap):
++    inputs, _ = make_inputs(
++        8, "spec_verify", pad_rows=0, seed=11, t=t, cap=cap, dtype=dtype
++    )
++    out = torch.zeros((8 * t, H, V), device=DEVICE, dtype=dtype)
++    _check_transition(inputs, out)
++    _check_transition(inputs, out)
++
++
++def test_capture_and_side_stream():
++    inputs, _ = make_inputs(8, "spec_verify", pad_rows=0)
++    captured = _clone_state(inputs)
++    eager = _clone_state(inputs)
++    out = torch.zeros((40, H, V), device=DEVICE, dtype=torch.bfloat16)
++    eager_out = torch.zeros_like(out)
++    stream = torch.cuda.Stream()
++    stream.wait_stream(torch.cuda.current_stream())
++    with torch.cuda.stream(stream):
++        replayssm_sigmoid_gating_delta_rule(
++            **captured, o=out, use_qk_l2norm_in_kernel=True, lower_bound=LOWER_BOUND
++        )
++    torch.cuda.current_stream().wait_stream(stream)
++    # Restore state after compiling. Capture records the call but does not execute it.
++    for key in ("ckpt", "buf_k", "buf_u", "buf_g"):
++        captured[key].copy_(inputs[key])
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        replayssm_sigmoid_gating_delta_rule(
++            **captured, o=out, use_qk_l2norm_in_kernel=True, lower_bound=LOWER_BOUND
++        )
++    graph.replay()
++    replayssm_sigmoid_gating_delta_rule(
++        **eager, o=eager_out, use_qk_l2norm_in_kernel=True, lower_bound=LOWER_BOUND
++    )
++    torch.cuda.synchronize()
++    torch.testing.assert_close(out, eager_out, atol=0, rtol=0)
++    for key in ("ckpt", "buf_k", "buf_u", "buf_g"):
++        torch.testing.assert_close(captured[key], eager[key], atol=0, rtol=0)
++
++
++def test_reject_short_record_capacity():
++    inputs, _ = make_inputs(1, "spec_verify", pad_rows=0)
++    inputs["max_query_len"] = 9
++    with pytest.raises(ValueError, match="capacity"):
++        replayssm_sigmoid_gating_delta_rule(**inputs)
++
++
++def test_slot_zero_output_allocation():
++    inputs, _ = make_inputs(1, "spec_verify", pad_rows=0, seed=3)
++    inputs["slot_idx"].fill_(0)
++    expected = ref_replayssm_kda(**inputs, use_qk_l2norm=True, lower_bound=LOWER_BOUND)
++    result = replayssm_sigmoid_gating_delta_rule(
++        **inputs, use_qk_l2norm_in_kernel=True, lower_bound=LOWER_BOUND
++    )
++    assert result.shape == (1, 5, H, V)
++    torch.testing.assert_close(result[0], expected[0], atol=2e-3, rtol=2e-2)
++
++
++def test_all_skipped_requests_leave_buffers_unchanged():
++    inputs, _ = make_inputs(8, "spec_verify", pad_rows=0)
++    inputs["slot_idx"].fill_(-1)
++    before = {
++        key: value.clone()
++        for key, value in inputs.items()
++        if isinstance(value, torch.Tensor)
++    }
++    out = torch.full((40, H, V), 7.0, device=DEVICE, dtype=torch.bfloat16)
++    replayssm_sigmoid_gating_delta_rule(
++        **inputs, o=out, use_qk_l2norm_in_kernel=True, lower_bound=LOWER_BOUND
++    )
++    assert torch.all(out == 7.0)
++    for key, value in before.items():
++        assert torch.equal(inputs[key], value), key
+-- 
+2.43.0
+

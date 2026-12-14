@@ -1,0 +1,665 @@
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/moe_op_gemm_a8w4.py b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/moe_op_gemm_a8w4.py
+index b090bffd3..8e4e8b292 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/moe_op_gemm_a8w4.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/moe_op_gemm_a8w4.py
+@@ -3102,6 +3102,8 @@ def _moe_gemm_a8w4_prefill_omar(
+     # K loop that loads x in XG row groups, each just before its WMMAs (a row group is
+     # dead once its WMMAs of that K half are issued). 0 = off; 4 is supported.
+     XG: gl.constexpr = 0,
++    # XG: a tile with at most BLOCK_M // XG real rows runs row group 0 only (else 2 groups).
++    XG_QUARTER: gl.constexpr = False,
+     # Scheduling hint in the K loop: issue all LDS loads of a K half before the
+     # WMMAs of the half before it (the loads then land under those WMMAs).
+     PIN_LOADS: gl.constexpr = False,
+@@ -5160,7 +5162,146 @@ def _moe_gemm_a8w4_prefill_omar(
+                 )
+                 # A tile with at most half its rows real (an expert's short last tile)
+                 # runs a half-size K loop: one branch per tile, none inside the loops.
+-                if M - BLOCK_M * block_id <= 2 * XG_ROWS:
++                if XG_QUARTER and M - BLOCK_M * block_id <= XG_ROWS:
++                    for k in range(num_k_iter):
++                        # Same pipeline with row group 0 only.
++                        cur = k % NUM_BUFFERS
++                        nxt = (k + 1) % NUM_BUFFERS
++                        xg_c = k % XG_XMOD
++                        xg_n = (k + 1) % XG_XMOD
++                        xs_cur = k % XS_MOD
++                        xs_nxt = (k + 1) % XS_MOD
++                        wb_w, wb_ws = _omar_load_w_half(
++                            w_buffer.index(cur * 2 + 1),
++                            w_scales_buffer.index(cur),
++                            1,
++                            BLOCK_N,
++                            BLOCK_K,
++                            MX_SCALE_BLOCK_K,
++                            PRESHUFFLED,
++                            SWIZZLE_MX_SCALE,
++                            PRESHUFFLE_FACTOR,
++                            SPLIT_SCALE_KWIDTH,
++                            DOT_LAYOUT_W,
++                            W_SCALES_HALF_LAYOUT,
++                        )
++                        acc0 = gl.amd.gfx1250.wmma_scaled(
++                            xc_x, xc_xs, "e4m3", wa_w, wa_ws, "e2m1", acc0
++                        )
++                        xc_x, xc_xs = _omar_load_x_group(
++                            XG_X.index(xg_c),
++                            XS_HALF_SRC.index(xs_cur),
++                            1,
++                            0,
++                            XG_ROWS,
++                            BLOCK_K,
++                            MX_SCALE_BLOCK_K,
++                            DOT_LAYOUT_X,
++                            XG_XS_LAYOUT,
++                        )
++                        acc0 = gl.amd.gfx1250.wmma_scaled(
++                            xc_x, xc_xs, "e4m3", wb_w, wb_ws, "e2m1", acc0
++                        )
++                        # Every read of slot cur is issued: refill it with tile k + NUM_BUFFERS
++                        # (disabled for the last tiles), then wait for tile k + 1.
++                        issue_now = k < num_k_iter - NUM_BUFFERS
++                        if FOLD_TAIL:
++                            if fold_on & issue_now:
++                                if GATHER_IDX_LDS:
++                                    gt_now = gt_buffer.reshape((FOLD_TAIL,)).load(
++                                        layout=T_X_GATHER_IDX_LAYOUT
++                                    )
++                                else:
++                                    gt_now = offs_t
++                                gl.amd.gfx1250.tdm.async_gather(
++                                    xt_desc, gt_now, xt_buffer.index(cur)
++                                )
++                                xt_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
++                                    xt_desc,
++                                    add_offsets=[0, BLOCK_K],
++                                    clamp_bounds=CLAMP_BOUNDS,
++                                )
++                                xst_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
++                                    xst_desc,
++                                    add_offsets=[0, MX_SCALE_BLOCK_K],
++                                    clamp_bounds=CLAMP_BOUNDS,
++                                )
++                        if GatherIndx is None:
++                            gi_now = off_x_m
++                        elif GATHER_IDX_LDS:
++                            gi_now = gi_buffer.reshape((BLOCK_M,)).load(
++                                layout=X_GATHER_IDX_LAYOUT
++                            )
++                        else:
++                            gi_now = offs_x_m
++                        _omar_issue_stage(
++                            x_desc,
++                            w_desc,
++                            w_scales_desc,
++                            x_scales_desc,
++                            gi_now,
++                            off_x_m,
++                            off_w_n,
++                            off_w_n_scale,
++                            XG_X.index(xg_c),
++                            w_buffer.index(cur * 2),
++                            w_buffer.index(cur * 2 + 1),
++                            w_scales_buffer.index(cur),
++                            XG_X.index(xg_c),
++                            issue_now,
++                            GatherIndx is not None,
++                            W_BOX_K,
++                            IS_W1,
++                            IS_W2,
++                            False,
++                            not X_RES,
++                            FUSE_W_SCALES and SPLIT_K_PIPELINE,
++                            IS_W3,
++                        )
++                        x_desc, w_desc, w_scales_desc, x_scales_desc = (
++                            _omar_advance_stage(
++                                x_desc,
++                                w_desc,
++                                w_scales_desc,
++                                x_scales_desc,
++                                BLOCK_K,
++                                PACKED_BLOCK_K_W,
++                                PACKED_MX_BLOCK,
++                                MX_SCALE_BLOCK_K,
++                                CLAMP_BOUNDS,
++                            )
++                        )
++                        if k >= num_k_iter - NUM_BUFFERS:
++                            # No tile was requested: every load in flight belongs to a tile
++                            # the loop still needs.
++                            gl.amd.gfx1250.tdm.async_wait(0)
++                        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 1) * TDM_OPS_TILE)
++                        wa_w, wa_ws = _omar_load_w_half(
++                            w_buffer.index(nxt * 2),
++                            w_scales_buffer.index(nxt),
++                            0,
++                            BLOCK_N,
++                            BLOCK_K,
++                            MX_SCALE_BLOCK_K,
++                            PRESHUFFLED,
++                            SWIZZLE_MX_SCALE,
++                            PRESHUFFLE_FACTOR,
++                            SPLIT_SCALE_KWIDTH,
++                            DOT_LAYOUT_W,
++                            W_SCALES_HALF_LAYOUT,
++                        )
++                        xc_x, xc_xs = _omar_load_x_group(
++                            XG_X.index(xg_n),
++                            XS_HALF_SRC.index(xs_nxt),
++                            0,
++                            0,
++                            XG_ROWS,
++                            BLOCK_K,
++                            MX_SCALE_BLOCK_K,
++                            DOT_LAYOUT_X,
++                            XG_XS_LAYOUT,
++                        )
++                elif M - BLOCK_M * block_id <= 2 * XG_ROWS:
+                     for k in range(num_k_iter):
+                         # Same pipeline with row groups 0 and 1 only.
+                         cur = k % NUM_BUFFERS
+@@ -6854,7 +6995,16 @@ def _moe_gemm_a8w4_prefill_omar(
+                 gl.float32, [BLOCK_M // EPI_ROWS, EPI_ROWS, BLOCK_N], EPI_CHUNK_LAYOUT
+             )
+             # One 2-D view of all chunks for the store; .index() needs the chunked shape.
+-            if XG:
++            if XG and XG_QUARTER:
++                # Row groups past the expert's last row are never read back: no store.
++                xg_rows_here = M - BLOCK_M * block_id
++                acc_buf.index(0).store(acc0)
++                if xg_rows_here > EPI_ROWS:
++                    acc_buf.index(1).store(acc1)
++                if xg_rows_here > 2 * EPI_ROWS:
++                    acc_buf.index(2).store(acc2)
++                    acc_buf.index(3).store(acc3)
++            elif XG:
+                 acc_buf.index(0).store(acc0)
+                 acc_buf.index(1).store(acc1)
+                 acc_buf.index(2).store(acc2)
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=12448-K=7168.json b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=12448-K=7168.json
+index f83f9438a..13fd73d16 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=12448-K=7168.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=12448-K=7168.json
+@@ -114,7 +114,8 @@
+         "NUM_BUFFERS": 4,
+         "num_warps": 4,
+         "kernel_type": "compute_bound",
+-        "waves_per_eu": 0
++        "waves_per_eu": 0,
++        "SPLIT_TAIL": 1
+     },
+     "M_LEQ_8192": {
+         "BLOCK_M": 256,
+@@ -123,7 +124,8 @@
+         "NUM_BUFFERS": 4,
+         "num_warps": 4,
+         "kernel_type": "compute_bound",
+-        "waves_per_eu": 0
++        "waves_per_eu": 0,
++        "SPLIT_TAIL": 1
+     },
+     "any": {
+         "BLOCK_M": 256,
+@@ -132,7 +134,8 @@
+         "NUM_BUFFERS": 4,
+         "num_warps": 4,
+         "kernel_type": "compute_bound",
+-        "waves_per_eu": 0
++        "waves_per_eu": 0,
++        "SPLIT_TAIL": 1
+     },
+     "M_LEQ_8": {
+         "BLOCK_M": 16,
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=16896-K=7168.json b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=16896-K=7168.json
+index 6ecb3a9b9..44f429d46 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=16896-K=7168.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=16896-K=7168.json
+@@ -117,13 +117,14 @@
+         "TDM_STORE": 1
+     },
+     "M_LEQ_4096": {
+-        "BLOCK_K": 128,
+         "BLOCK_M": 256,
+-        "BLOCK_N": 128,
+-        "NUM_BUFFERS": 3,
+-        "kernel_type": "compute_bound",
++        "BLOCK_N": 256,
++        "BLOCK_K": 64,
++        "NUM_BUFFERS": 4,
+         "num_warps": 4,
+-        "waves_per_eu": 0
++        "kernel_type": "compute_bound",
++        "waves_per_eu": 0,
++        "SPLIT_TAIL": 1
+     },
+     "M_LEQ_8192": {
+         "BLOCK_K": 64,
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=1792-K=3584.json b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=1792-K=3584.json
+index b4983661a..fd723374b 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=1792-K=3584.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=1792-K=3584.json
+@@ -143,30 +143,27 @@
+         "BLOCK_M": 256,
+         "BLOCK_N": 128,
+         "BLOCK_K": 64,
+-        "NUM_BUFFERS": 4,
++        "NUM_BUFFERS": 5,
+         "num_warps": 4,
+-        "waves_per_eu": 1,
+-        "GROUP_SIZE_M": 8,
+-        "kernel_type": "compute_bound"
++        "kernel_type": "compute_bound",
++        "waves_per_eu": 1
+     },
+     "M_LEQ_8192": {
+         "BLOCK_M": 256,
+         "BLOCK_N": 128,
+         "BLOCK_K": 64,
+-        "NUM_BUFFERS": 4,
++        "NUM_BUFFERS": 5,
+         "num_warps": 4,
+-        "waves_per_eu": 1,
+-        "GROUP_SIZE_M": 8,
+-        "kernel_type": "compute_bound"
++        "kernel_type": "compute_bound",
++        "waves_per_eu": 1
+     },
+     "any": {
+         "BLOCK_M": 256,
+         "BLOCK_N": 128,
+         "BLOCK_K": 64,
+-        "NUM_BUFFERS": 4,
++        "NUM_BUFFERS": 5,
+         "num_warps": 4,
+-        "waves_per_eu": 1,
+-        "GROUP_SIZE_M": 8,
+-        "kernel_type": "compute_bound"
++        "kernel_type": "compute_bound",
++        "waves_per_eu": 1
+     }
+ }
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=3072-K=128.json b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=3072-K=128.json
+index 881528a33..f62116a1e 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=3072-K=128.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=3072-K=128.json
+@@ -108,52 +108,58 @@
+         "waves_per_eu": 1
+     },
+     "M_LEQ_1024": {
+-        "BLOCK_K": 32,
+         "BLOCK_M": 128,
+         "BLOCK_N": 128,
+-        "NUM_BUFFERS": 3,
+-        "kernel_type": "compute_bound",
++        "BLOCK_K": 64,
++        "NUM_BUFFERS": 2,
+         "num_warps": 4,
+-        "waves_per_eu": 1
++        "kernel_type": "bandwidth_bound",
++        "waves_per_eu": 0,
++        "TDM_STORE": 1,
++        "num_ctas": 1
+     },
+     "M_LEQ_2048": {
+-        "BLOCK_K": 32,
+         "BLOCK_M": 128,
+-        "BLOCK_N": 256,
+-        "NUM_BUFFERS": 3,
+-        "kernel_type": "compute_bound",
++        "BLOCK_N": 128,
++        "BLOCK_K": 64,
++        "NUM_BUFFERS": 2,
+         "num_warps": 4,
+-        "waves_per_eu": 1,
+-        "SPLIT_TAIL": 1
++        "kernel_type": "bandwidth_bound",
++        "waves_per_eu": 0,
++        "TDM_STORE": 1,
++        "num_ctas": 1
+     },
+     "M_LEQ_4096": {
+-        "BLOCK_K": 32,
+-        "BLOCK_M": 256,
+-        "BLOCK_N": 256,
+-        "NUM_BUFFERS": 3,
+-        "kernel_type": "compute_bound",
++        "BLOCK_M": 128,
++        "BLOCK_N": 128,
++        "BLOCK_K": 64,
++        "NUM_BUFFERS": 2,
+         "num_warps": 4,
++        "kernel_type": "bandwidth_bound",
+         "waves_per_eu": 0,
+-        "SPLIT_TAIL": 1
++        "TDM_STORE": 1,
++        "num_ctas": 1
+     },
+     "M_LEQ_8192": {
+-        "BLOCK_K": 32,
+-        "BLOCK_M": 256,
+-        "BLOCK_N": 256,
+-        "NUM_BUFFERS": 3,
+-        "kernel_type": "compute_bound",
++        "BLOCK_M": 128,
++        "BLOCK_N": 128,
++        "BLOCK_K": 64,
++        "NUM_BUFFERS": 2,
+         "num_warps": 4,
+-        "waves_per_eu": 1,
+-        "SPLIT_TAIL": 1
++        "kernel_type": "bandwidth_bound",
++        "waves_per_eu": 0,
++        "TDM_STORE": 1,
++        "num_ctas": 1
+     },
+     "any": {
+-        "BLOCK_K": 32,
+-        "BLOCK_M": 256,
+-        "BLOCK_N": 256,
+-        "NUM_BUFFERS": 3,
+-        "kernel_type": "compute_bound",
++        "BLOCK_M": 128,
++        "BLOCK_N": 128,
++        "BLOCK_K": 64,
++        "NUM_BUFFERS": 2,
+         "num_warps": 4,
+-        "waves_per_eu": 1,
+-        "SPLIT_TAIL": 1
++        "kernel_type": "bandwidth_bound",
++        "waves_per_eu": 0,
++        "TDM_STORE": 1,
++        "num_ctas": 1
+     }
+ }
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=3072-K=7168.json b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=3072-K=7168.json
+index 61a9ce266..d70f68a59 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=3072-K=7168.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=3072-K=7168.json
+@@ -125,16 +125,14 @@
+         "waves_per_eu": 2
+     },
+     "M_LEQ_2048": {
+-        "BLOCK_M": 128,
+-        "BLOCK_N": 256,
+-        "BLOCK_K": 128,
+-        "kernel_type": "bandwidth_bound",
+-        "NUM_BUFFERS": 2,
+-        "num_warps": 2,
+-        "waves_per_eu": 2,
+-        "num_ctas": 4,
+-        "GROUP_SIZE_M": 8,
+-        "TDM_STORE": 1
++        "BLOCK_M": 256,
++        "BLOCK_N": 128,
++        "BLOCK_K": 64,
++        "NUM_BUFFERS": 5,
++        "num_warps": 4,
++        "kernel_type": "compute_bound",
++        "waves_per_eu": 0,
++        "SPLIT_TAIL": 1
+     },
+     "M_LEQ_4096": {
+         "BLOCK_K": 64,
+@@ -160,9 +158,9 @@
+     },
+     "M_LEQ_8192": {
+         "BLOCK_M": 256,
+-        "BLOCK_N": 128,
+-        "BLOCK_K": 128,
+-        "NUM_BUFFERS": 3,
++        "BLOCK_N": 256,
++        "BLOCK_K": 64,
++        "NUM_BUFFERS": 4,
+         "num_warps": 4,
+         "kernel_type": "compute_bound",
+         "waves_per_eu": 1,
+@@ -170,9 +168,9 @@
+     },
+     "any": {
+         "BLOCK_M": 256,
+-        "BLOCK_N": 128,
+-        "BLOCK_K": 128,
+-        "NUM_BUFFERS": 3,
++        "BLOCK_N": 256,
++        "BLOCK_K": 64,
++        "NUM_BUFFERS": 4,
+         "num_warps": 4,
+         "kernel_type": "compute_bound",
+         "waves_per_eu": 1,
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=3584-K=7168.json b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=3584-K=7168.json
+index 2399cac0a..0af09e74f 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=3584-K=7168.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=3584-K=7168.json
+@@ -108,16 +108,13 @@
+         "waves_per_eu": 2
+     },
+     "M_LEQ_2048": {
+-        "BLOCK_M": 128,
+-        "BLOCK_N": 256,
++        "BLOCK_M": 256,
++        "BLOCK_N": 128,
+         "BLOCK_K": 128,
+-        "kernel_type": "bandwidth_bound",
+         "NUM_BUFFERS": 3,
+         "num_warps": 4,
+-        "waves_per_eu": 0,
+-        "num_ctas": 1,
+-        "GROUP_SIZE_M": 0,
+-        "TDM_STORE": 1
++        "kernel_type": "compute_bound",
++        "waves_per_eu": 1
+     },
+     "M_LEQ_4096": {
+         "BLOCK_M": 256,
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=4608-K=1536.json b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=4608-K=1536.json
+index c899f90e7..bb6ca28c4 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=4608-K=1536.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=4608-K=1536.json
+@@ -132,12 +132,12 @@
+         "SPLIT_TAIL": 1
+     },
+     "M_LEQ_4096": {
+-        "BLOCK_K": 128,
+-        "BLOCK_M": 128,
++        "BLOCK_M": 256,
+         "BLOCK_N": 256,
+-        "NUM_BUFFERS": 3,
+-        "kernel_type": "compute_bound",
++        "BLOCK_K": 64,
++        "NUM_BUFFERS": 4,
+         "num_warps": 4,
++        "kernel_type": "compute_bound",
+         "waves_per_eu": 0,
+         "SPLIT_TAIL": 1
+     },
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=5184-K=7168.json b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=5184-K=7168.json
+index 56546d53f..bf0b8ea9c 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=5184-K=7168.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=5184-K=7168.json
+@@ -134,21 +134,24 @@
+         "waves_per_eu": 1
+     },
+     "M_LEQ_2048": {
+-        "BLOCK_M": 128,
+-        "BLOCK_N": 128,
+-        "BLOCK_K": 128,
++        "BLOCK_M": 256,
++        "BLOCK_N": 256,
++        "BLOCK_K": 64,
+         "NUM_BUFFERS": 4,
+         "num_warps": 4,
+-        "kernel_type": "compute_bound"
++        "kernel_type": "compute_bound",
++        "waves_per_eu": 1,
++        "SPLIT_TAIL": 1
+     },
+     "M_LEQ_4096": {
+-        "BLOCK_K": 128,
+         "BLOCK_M": 256,
+-        "BLOCK_N": 128,
+-        "NUM_BUFFERS": 3,
+-        "kernel_type": "compute_bound",
++        "BLOCK_N": 256,
++        "BLOCK_K": 64,
++        "NUM_BUFFERS": 4,
+         "num_warps": 4,
+-        "waves_per_eu": 0
++        "kernel_type": "compute_bound",
++        "waves_per_eu": 1,
++        "SPLIT_TAIL": 1
+     },
+     "M_LEQ_8192": {
+         "BLOCK_K": 64,
+@@ -157,7 +160,8 @@
+         "NUM_BUFFERS": 4,
+         "kernel_type": "compute_bound",
+         "num_warps": 4,
+-        "waves_per_eu": 1
++        "waves_per_eu": 1,
++        "SPLIT_TAIL": 1
+     },
+     "any": {
+         "BLOCK_K": 64,
+@@ -166,6 +170,7 @@
+         "NUM_BUFFERS": 4,
+         "kernel_type": "compute_bound",
+         "num_warps": 4,
+-        "waves_per_eu": 1
++        "waves_per_eu": 1,
++        "SPLIT_TAIL": 1
+     }
+ }
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=7168-K=8448.json b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=7168-K=8448.json
+index db8922b60..ed5552f42 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=7168-K=8448.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=7168-K=8448.json
+@@ -126,7 +126,8 @@
+         "NUM_BUFFERS": 4,
+         "kernel_type": "compute_bound",
+         "num_warps": 4,
+-        "waves_per_eu": 0
++        "waves_per_eu": 0,
++        "SPLIT_TAIL": 1
+     },
+     "any": {
+         "BLOCK_K": 64,
+@@ -135,6 +136,7 @@
+         "NUM_BUFFERS": 4,
+         "kernel_type": "compute_bound",
+         "num_warps": 4,
+-        "waves_per_eu": 0
++        "waves_per_eu": 0,
++        "SPLIT_TAIL": 1
+     }
+ }
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=896-K=7168.json b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=896-K=7168.json
+index 46d452763..f94d9c9a9 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=896-K=7168.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a16w16/GEMM-A16W16-N=896-K=7168.json
+@@ -154,23 +154,23 @@
+         "waves_per_eu": 2
+     },
+     "M_LEQ_8192": {
+-        "BLOCK_K": 128,
+         "BLOCK_M": 256,
+         "BLOCK_N": 128,
+-        "NUM_BUFFERS": 3,
+-        "kernel_type": "compute_bound",
++        "BLOCK_K": 64,
++        "NUM_BUFFERS": 5,
+         "num_warps": 4,
+-        "waves_per_eu": 0,
++        "kernel_type": "compute_bound",
++        "waves_per_eu": 1,
+         "SPLIT_TAIL": 1
+     },
+     "any": {
+-        "BLOCK_K": 128,
+         "BLOCK_M": 256,
+         "BLOCK_N": 128,
+-        "NUM_BUFFERS": 3,
+-        "kernel_type": "compute_bound",
++        "BLOCK_K": 64,
++        "NUM_BUFFERS": 5,
+         "num_warps": 4,
+-        "waves_per_eu": 0,
++        "kernel_type": "compute_bound",
++        "waves_per_eu": 1,
+         "SPLIT_TAIL": 1
+     }
+ }
+diff --git a/aiter/ops/triton/moe/moe_op_gemm_a8w4.py b/aiter/ops/triton/moe/moe_op_gemm_a8w4.py
+index 4c37398fe..08a424f40 100644
+--- a/aiter/ops/triton/moe/moe_op_gemm_a8w4.py
++++ b/aiter/ops/triton/moe/moe_op_gemm_a8w4.py
+@@ -365,6 +365,7 @@ def _omar_auto_options(
+         "unified_k_loop": False,
+         "gather_idx_lds": False,
+         "xg": 0,
++        "xg_quarter": False,
+         "loop_epilogue": False,
+         "fold_tail": 0,
+         "persist_n": False,
+@@ -439,6 +440,8 @@ def _omar_auto_options(
+     if not row_groups:
+         return opts
+     opts.update(unified_k_loop=True, gather_idx_lds=True, xg=4, loop_epilogue=True)
++    # A tuned entry's "xg_quarter": tiles of at most a quarter real rows run one row group.
++    opts["xg_quarter"] = bool(config.get("xg_quarter", 0))
+     # No fold (fold_tail): slower under real K3.1 routing (graph, T=6912: 815 vs 785 us).
+     return opts
+ 
+@@ -518,6 +521,7 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
+         "w_cache_modifier": w_cache_modifier,
+         "waves_per_eu": 0,
+         "persistent_iters": persistent_iters,
++        "xg_quarter": cfg.get("xg_quarter", 0),
+         "num_ctas": num_ctas,
+         "ctas_per_cga": ctas_per_cga,
+     }
+@@ -655,6 +659,8 @@ def moe_gemm_a8w4(
+     # "omar" only, with unified_k_loop and x_scale_resident=1. K loop that loads x in
+     # 4 row groups, each just before its WMMAs. 0 = off, 4 = on.
+     xg: int = 0,
++    # "omar" only, with xg: a tile with at most a quarter of its rows real runs one row group.
++    xg_quarter: bool = False,
+     # "omar" only. K-loop scheduling hint: the LDS loads of a K half go out before
+     # the WMMAs of the half before it.
+     pin_loads: bool = False,
+@@ -1049,6 +1055,7 @@ def moe_gemm_a8w4(
+             unified_k_loop = auto["unified_k_loop"]
+             gather_idx_lds = auto["gather_idx_lds"]
+             xg = auto["xg"]
++            xg_quarter = auto["xg_quarter"]
+             loop_epilogue = auto["loop_epilogue"]
+             fold_tail = auto["fold_tail"]
+             persist_n = auto["persist_n"]
+@@ -1129,6 +1136,7 @@ def moe_gemm_a8w4(
+                 # 0 = one store, 2 = two half-tile stores, 4 = four quarter-tile stores.
+                 "Y_SPLIT": 2 if y_split is True else int(y_split),
+                 "XG": int(xg),
++                "XG_QUARTER": xg_quarter,
+                 "FOLD_RES": int(fold_res) if persist_n else 0,
+                 "PN_RING": bool(pn_ring) and bool(persist_n),
+                 "FOLD_TDM_X": bool(fold_tdm_x)
+@@ -1562,8 +1570,8 @@ def moe_a8w4_forward(
+     hidden_states [T, D] bf16, router_logits [T, E] fp32 or bf16, bias [E] fp32,
+     weights from prepare_moe_a8w4_weights. Returns [T, D] bf16. No host syncs: safe to
+     capture in a CUDA graph and replay with new inputs."""
+-    # Row tile from the mean rows per expert: 16 below 4 rows (decode kernel), else 32..128
+-    # (measured crossover, graph: T=192 169 vs 174 us, T=256 186 vs 177 us).
++    # Row tile from the mean rows per expert: 16 below 4 rows (decode kernel), else 32..128, 64 up to 128 rows
++    # (graph: T=192 169 vs 174 us, T=256 186 vs 177 us; real routing T=3903 595 vs 639 us at 64 vs 128).
+     rows = router_logits.shape[0] * top_k // router_logits.shape[1]
+     # pow2_scale: the routing launch also quantizes the activations (few rows per routing program)
+     fuse_quant = pow2_scale and router_logits.shape[0] <= _ROUTING_QUANT_MAX_TOKENS
+@@ -1573,7 +1581,7 @@ def moe_a8w4_forward(
+         bias=e_score_correction_bias,
+         renorm=True,
+         routed_scaling_factor=routed_scaling_factor,
+-        block_m=(16 if rows < 4 else max(32, min(triton.next_power_of_2(rows), 128))),
++        block_m=(16 if rows < 4 else max(32, min(triton.next_power_of_2(rows), 64 if rows <= 128 else 128))),
+         low_id_ties=True,
+         hidden=hidden_states if fuse_quant else None,
+     )

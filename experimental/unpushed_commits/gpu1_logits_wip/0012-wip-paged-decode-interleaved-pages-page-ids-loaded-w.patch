@@ -1,0 +1,106 @@
+From bc182ee12f31d79b8d787235a20115256f963912 Mon Sep 17 00:00:00 2001
+From: omuhamma <omar.muhammad@amd.com>
+Date: Thu, 26 Nov 2026 17:01:54 +0000
+Subject: [PATCH 12/12] wip: paged decode: interleaved pages, page ids loaded
+ with ctx
+
+---
+ .../gfx1250/attention/fp8_mqa_logits.py       | 26 +++++++++++++------
+ aiter/ops/triton/attention/fp8_mqa_logits.py  |  1 +
+ 2 files changed, 19 insertions(+), 8 deletions(-)
+
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
+index 5896f2cdc..46b4a2d8b 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
+@@ -1309,6 +1309,7 @@ def _gluon_fp8_paged_mqa_logits_kernel(
+     stride_bt: gl.int32,
+     stride_logits: gl.int32,
+     max_blocks: gl.int32,
++    num_blocks: gl.int32,
+     max_model_len: gl.int32,
+     num_kv_splits: gl.int32,
+     NEXT_N: gl.constexpr,
+@@ -1343,6 +1344,15 @@ def _gluon_fp8_paged_mqa_logits_kernel(
+ 
+     b = gl.program_id(0)
+     pid_s = gl.program_id(1)
++    # program s takes pages s, s + S, s + 2 S, ...: its first page ids do not depend on
++    # ctx, so their loads overlap the ctx load (clamped: entries past ctx may be stale)
++    bt_row = block_tables_ptr + b.to(gl.int64) * stride_bt
++    pages = ()
++    for j in gl.static_range(NUM_BUFFERS):
++        t = gl.minimum(pid_s + j * num_kv_splits, max_blocks - 1)
++        pages = pages + (
++            gl.minimum(gl.maximum(gl.load(bt_row + t), 0), num_blocks - 1),
++        )
+     if CTX_PER_ROW:
+         ctx = 0
+         for n in gl.static_range(NEXT_N):
+@@ -1351,9 +1361,7 @@ def _gluon_fp8_paged_mqa_logits_kernel(
+         ctx = gl.load(ctx_ptr + b)
+     ctx = gl.minimum(gl.maximum(ctx, 0), max_model_len)
+     n_tiles = gl.cdiv(ctx, PAGE)
+-    tiles_per_split = gl.cdiv(n_tiles, num_kv_splits)
+-    t0 = pid_s * tiles_per_split
+-    n_my = gl.maximum(gl.minimum(t0 + tiles_per_split, n_tiles) - t0, 0)
++    n_my = gl.cdiv(gl.maximum(n_tiles - pid_s, 0), num_kv_splits)
+ 
+     if n_my > 0:  # splits past the context do nothing
+         # pages to LDS first: a page id, then its TDM descriptors
+@@ -1363,9 +1371,8 @@ def _gluon_fp8_paged_mqa_logits_kernel(
+         s_sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
+         k_smem = gl.allocate_shared_memory(gl.float8e4nv, [NUM_BUFFERS, PAGE, D], k_sl)
+         s_smem = gl.allocate_shared_memory(gl.float32, [NUM_BUFFERS, PAGE], s_sl)
+-        bt_row = block_tables_ptr + b.to(gl.int64) * stride_bt
+         for j in gl.static_range(NUM_BUFFERS):
+-            page = gl.load(bt_row + gl.minimum(t0 + j, max_blocks - 1))
++            page = pages[j]
+             kd, sd = _page_descs(
+                 kv_val_ptr, kv_scale_ptr, page, stride_blk, PAGE, k_sl, s_sl
+             )
+@@ -1391,7 +1398,7 @@ def _gluon_fp8_paged_mqa_logits_kernel(
+             row_ctx = gl.load(ctx_ptr + b * NEXT_N + row_c)
+         else:
+             row_ctx = ctx - NEXT_N + row_c + 1
+-        kv0 = t0 * PAGE
++        kv0 = pid_s * PAGE  # keys are kv0 + cb, cb = i * S * PAGE + step offset
+         # store keys [kv0 + cb + col] < row_ctx of real rows; compare the step base cb directly
+         hi = gl.where(row_r < NEXT_N, gl.minimum(row_ctx, ctx), 0) - kv0 - col_r
+         o_base = logits_ptr + (b * NEXT_N).to(gl.int64) * stride_logits + kv0
+@@ -1417,7 +1424,10 @@ def _gluon_fp8_paged_mqa_logits_kernel(
+                     # page i + 1 has landed; refill this slot with page i + NUM_BUFFERS
+                     gl.amd.gfx1250.tdm.async_wait(2 * (NUM_BUFFERS - 2))
+                     nb = i + NUM_BUFFERS
+-                    page = gl.load(bt_row + gl.minimum(t0 + nb, max_blocks - 1))
++                    t = gl.minimum(pid_s + nb * num_kv_splits, max_blocks - 1)
++                    page = gl.minimum(
++                        gl.maximum(gl.load(bt_row + t), 0), num_blocks - 1
++                    )
+                     kd, sd = _page_descs(
+                         kv_val_ptr, kv_scale_ptr, page, stride_blk, PAGE, k_sl, s_sl
+                     )
+@@ -1432,7 +1442,7 @@ def _gluon_fp8_paged_mqa_logits_kernel(
+                 _paged_store(s_prev, kvs_prev, cb_prev, wl, col_r, hi, o_base, o_offs)
+                 s_prev = s_cur
+                 kvs_prev = kvs_cur
+-                cb_prev = i * PAGE + sn * SUB_N
++                cb_prev = i * num_kv_splits * PAGE + sn * SUB_N
+         gl.amd.hint.sched_barrier()
+         _paged_store(s_prev, kvs_prev, cb_prev, wl, col_r, hi, o_base, o_offs)
+         gl.amd.gfx1250.tdm.async_wait(0)
+diff --git a/aiter/ops/triton/attention/fp8_mqa_logits.py b/aiter/ops/triton/attention/fp8_mqa_logits.py
+index 59cd7fedb..405df3539 100644
+--- a/aiter/ops/triton/attention/fp8_mqa_logits.py
++++ b/aiter/ops/triton/attention/fp8_mqa_logits.py
+@@ -525,6 +525,7 @@ def fp8_paged_mqa_logits(
+         stride_bt=block_tables.stride(0),
+         stride_logits=out.stride(0),
+         max_blocks=block_tables.shape[1],
++        num_blocks=num_blocks,
+         max_model_len=max_model_len,
+         num_kv_splits=splits,
+         NEXT_N=next_n,
+-- 
+2.43.0
+

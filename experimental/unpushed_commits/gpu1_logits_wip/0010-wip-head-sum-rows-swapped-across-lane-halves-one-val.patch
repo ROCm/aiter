@@ -1,0 +1,91 @@
+From cd2610f1aa8f22dcc1660fdd74cd3f05703b3d74 Mon Sep 17 00:00:00 2001
+From: omuhamma <omar.muhammad@amd.com>
+Date: Thu, 26 Nov 2026 16:56:02 +0000
+Subject: [PATCH 10/12] wip: head-sum rows swapped across lane halves (one
+ value per lane)
+
+---
+ .../gfx1250/attention/fp8_mqa_logits.py       | 28 +++++++++++--------
+ .../attention/test_fp8_mqa_logits.py          |  2 ++
+ 2 files changed, 19 insertions(+), 11 deletions(-)
+
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
+index 5ce5964eb..f820191be 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
+@@ -866,20 +866,22 @@ def _head_sum_mma(s, w_bd):
+ 
+ @gluon.jit
+ def _hs_rows(x, BM: gl.constexpr, SUM: gl.constexpr):
+-    """[NW, 16, N] head-sum output -> [NW * BM, N]: row r = hi row r + lo row 8 + r.
++    """[NW, 16, N] head-sum output -> [NW * BM, N], one value per lane.
+ 
+-    Rows j < 8 sit in register j of lanes 0-15, rows 8 + j in register j of lanes 16-31:
+-    keep registers [0, BM), then one cross-lane-half add (SUM) or max (index tensors).
++    Output row i = h * 8 + 2 g + l (h: lane half, 2 g + l: register) holds the w_hi (l = 0)
++    or w_lo (l = 1) sum of query row 2 g + h: keep g < BM / 2, add hi + lo in-lane (SUM)
++    or take their max (index tensors).
+     """
+     NW: gl.constexpr = x.shape[0]
+     N: gl.constexpr = x.shape[2]
+-    G: gl.constexpr = 8 // BM
+-    x = gl.permute(gl.reshape(x, [NW, 2, G, BM, N]), [0, 1, 3, 4, 2])
++    HG: gl.constexpr = BM // 2
++    G: gl.constexpr = 4 // HG
++    x = gl.permute(gl.reshape(x, [NW, 2, G, HG, 2, N]), [0, 1, 3, 4, 5, 2])
+     for _ in gl.static_range(G.bit_length() - 1):
+-        x, _odd = gl.split(gl.reshape(x, [NW, 2, BM, N, x.shape[4] // 2, 2]))
+-    x = gl.reshape(x, [NW, 2, BM, N])
+-    x = gl.sum(x, axis=1) if SUM else gl.max(x, axis=1)
+-    return gl.reshape(x, [NW * BM, N])
++        x, _odd = gl.split(gl.reshape(x, [NW, 2, HG, 2, N, x.shape[5] // 2, 2]))
++    x = gl.reshape(x, [NW, 2, HG, 2, N])
++    x = gl.sum(x, axis=3) if SUM else gl.max(x, axis=3)
++    return gl.reshape(gl.permute(x, [0, 2, 1, 3]), [NW * BM, N])
+ 
+ 
+ @gluon.jit
+@@ -1039,6 +1041,7 @@ def _gluon_fp8_mqa_logits_rowsplit_kernel(
+         mfma_q = gl.load(Q_ptr + q_row * stride_q_s + (q_m % H) * stride_q_h + q_d)
+ 
+         if HEADSUM_MMA:
++            gl.static_assert(BM % 2 == 0 and BM <= 8, "HEADSUM_MMA: even BM <= 8")
+             # eb = biased exponent of 1/c = 2^E, per (row, head)
+             l1 = gl.sum(gl.abs(mfma_q.to(gl.float32)), axis=2) * 448.0
+             lb = l1.to(gl.int32, bitcast=True)
+@@ -1070,14 +1073,17 @@ def _gluon_fp8_mqa_logits_rowsplit_kernel(
+             w_hi = w.to(gl.float16)
+             w_lo = (w - w_hi.to(gl.float32)).to(gl.float16)
+             zero_h = gl.zeros_like(w_hi)
+-            w_bd = gl.where(w_i == w_r, w_hi, gl.where(w_i == w_r + 8, w_lo, zero_h))
++            hs_row = 2 * ((w_i % 8) // 2) + w_i // 8
++            w_bd = gl.where(w_i % 2 == 0, w_hi, w_lo)
++            w_bd = gl.where((hs_row == w_r) & ((w_i % 8) // 2 < BM // 2), w_bd, zero_h)
+             w_bd = gl.convert_layout(w_bd, dot_w)
+             wl = 0
+ 
+             # key / row index tensors in the layout _head_sum_mma returns
+             z = gl.zeros([NW, 16, SUB_N], gl.int32, hs_l)
+             cols = z + _iota3(SUB_N, hs_l, 2)
+-            rows = z + _iota3(NW, hs_l, 0) * BM + _iota3(16, hs_l, 1) % 8
++            i = _iota3(16, hs_l, 1)
++            rows = z + _iota3(NW, hs_l, 0) * BM + 2 * ((i % 8) // 2) + i // 8
+             col_r = _hs_rows(cols, BM, False)
+             row_r = _hs_rows(rows, BM, False)
+         else:
+diff --git a/op_tests/triton_tests/attention/test_fp8_mqa_logits.py b/op_tests/triton_tests/attention/test_fp8_mqa_logits.py
+index 72610410f..79e5b9108 100644
+--- a/op_tests/triton_tests/attention/test_fp8_mqa_logits.py
++++ b/op_tests/triton_tests/attention/test_fp8_mqa_logits.py
+@@ -564,6 +564,8 @@ def test_fp8_mqa_logits_rowsplit_launch_independent(
+     base_cfg = mod._gfx1250_launch_config(keys, 32, 128)
+     outs = []
+     for launch in _ROWSPLIT_LAUNCHES:
++        if headsum_mma and launch[0] % 2:
++            continue  # the matrix-core head sum needs an even BM
+         for target in (1, 4096):
+             cfg = dict(base_cfg)
+             rs = dict(
+-- 
+2.43.0
+

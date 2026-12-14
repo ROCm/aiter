@@ -1,0 +1,13 @@
+diff --git a/op_tests/triton_tests/kimi_delta_attn/test_flash_kda.py b/op_tests/triton_tests/kimi_delta_attn/test_flash_kda.py
+index c5daa5d5b..05f1fa0b7 100644
+--- a/op_tests/triton_tests/kimi_delta_attn/test_flash_kda.py
++++ b/op_tests/triton_tests/kimi_delta_attn/test_flash_kda.py
+@@ -1094,7 +1094,7 @@ def test_positional_call_keeps_skipped_storage(monkeypatch):
+ 
+ @pytest.mark.parametrize("w_dtype", [torch.bfloat16, torch.float32])
+ @pytest.mark.parametrize("gluon_k2", [False, True])
+-@pytest.mark.parametrize("lens", [[1112] * 3, [2136, 4608, 300]])
++@pytest.mark.parametrize("lens", [[512] * 4, [2136, 4608, 300]])
+ def test_norm_matches_fp32_reference(lens, gluon_k2, w_dtype):
+     """The fused output norm against rmsnorm(o) * w * sigmoid(gate) in fp32."""
+     if gluon_k2 and not _flash_kda._gluon_k2_usable(FLASH_KDA_CHUNK, K_DIM, K_DIM):

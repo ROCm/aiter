@@ -1,0 +1,178 @@
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse.py
+index bc979e3e3..b07a49c19 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse.py
+@@ -510,7 +510,7 @@ def _pa_decode_sparse_reduce(
+     ap_stride_h: gl.constexpr,
+     ap_stride_d: gl.constexpr,
+     out_stride_t: gl.constexpr,
+-    out_stride_h: gl.constexpr,
++    out_stride_h,  # runtime: a head-major output's head stride grows with N
+     out_stride_d: gl.constexpr,
+     H: gl.constexpr,
+     D: gl.constexpr,
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py
+index 4a0295e79..5be3513ec 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py
+@@ -128,6 +128,32 @@ def _gather(j, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs):
+     tdm.async_gather(tail, row, tail_bufs.index(nb))
+ 
+ 
++@gluon.jit
++def _issue_tile(
++    jn, pend, slot_bufs, slot_desc, tile_start, num_iters, kv_desc, tail_desc,
++    kv_bufs, tail_bufs, bt_row, max_blocks, blk_rows, num_slots,
++    SLOT_L: gl.constexpr, BS: gl.constexpr, IDENT_ROWS: gl.constexpr,
++    LANE_MAP: gl.constexpr, REQ_TOPK: gl.constexpr,
++):  # fmt: skip
++    """Slot load of tile jn + 1 (+ REQ_TOPK) and the gather of tile jn."""
++    NSLOT: gl.constexpr = slot_bufs.shape[0]
++    BLOCK_K: gl.constexpr = slot_bufs.shape[2]
++    if REQ_TOPK:
++        row = _req_rows(pend, max_blocks, blk_rows, BS, SLOT_L)
++        pend = _req_lookup(slot_bufs.index((jn + 1) % NSLOT), bt_row, max_blocks, BS)
++    else:
++        row = _slot_rows(
++            slot_bufs.index(jn % NSLOT), blk_rows, num_slots, SLOT_L, BS,
++            IDENT_ROWS, LANE_MAP,
++        )  # fmt: skip
++    jf = jn + 1 + REQ_TOPK
++    tdm.async_load(
++        slot_desc, [0, (tile_start + jf) * BLOCK_K], slot_bufs.index(jf % NSLOT)
++    )
++    _gather(jn, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs)
++    return pend
++
++
+ @gluon.jit
+ def _q_load(nope_row, pe_row, h0, stride_h, pe_stride_h, H: gl.constexpr, BLOCK_H: gl.constexpr):
+     """bf16 Q as nine [BLOCK_H, 64] groups (eight NoPE, one RoPE), issued early."""
+@@ -209,7 +235,7 @@ def _pa_decode_sparse_fp8(
+     max_blocks,
+     topk_stride,
+     q_stride_t: gl.constexpr,
+-    q_stride_h: gl.constexpr,
++    q_stride_h,  # runtime: a head-major q's head stride grows with the token count
+     mp_stride_t: gl.constexpr,
+     mp_stride_k: gl.constexpr,
+     mp_stride_h: gl.constexpr,
+@@ -218,7 +244,7 @@ def _pa_decode_sparse_fp8(
+     ap_stride_h: gl.constexpr,
+     ap_stride_d: gl.constexpr,
+     out_stride_t: gl.constexpr,
+-    out_stride_h: gl.constexpr,
++    out_stride_h,  # runtime, as q_stride_h
+     out_stride_d: gl.constexpr,
+     H: gl.constexpr,
+     KV_SPLITS: gl.constexpr,
+@@ -237,6 +263,7 @@ def _pa_decode_sparse_fp8(
+     qpe_stride_t=0,
+     qpe_stride_h=0,
+     Q_BF16: gl.constexpr = False,
++    LATE_GATHER: gl.constexpr = False,
+ ):
+     """fp8_k3_mla_640 sparse MLA, one wave per (query, head block, KV split).
+ 
+@@ -393,6 +420,7 @@ def _pa_decode_sparse_fp8(
+                 IDENT_ROWS, LANE_MAP,
+             )  # fmt: skip
+         _gather(j, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs)
++    pend = 0
+     if REQ_TOPK:
+         pend = _req_lookup(
+             slot_bufs.index(NBUF - 1), bt_row, max_blocks, MAIN_BLOCK_SIZE
+@@ -433,21 +461,12 @@ def _pa_decode_sparse_fp8(
+         tdm.async_wait(2)
+         if NW > 1:  # all shares of tile i landed; tile i - 1 and its table are free
+             gl.barrier()
+-        jn = i + NBUF - 1
+-        if REQ_TOPK:
+-            row = _req_rows(pend, max_blocks, blk_rows, MAIN_BLOCK_SIZE, SLOT_L)
+-            nxt = slot_bufs.index((jn + 1) % NSLOT)
+-            pend = _req_lookup(nxt, bt_row, max_blocks, MAIN_BLOCK_SIZE)
+-        else:
+-            row = _slot_rows(
+-                slot_bufs.index(jn % NSLOT), blk_rows, num_slots, SLOT_L,
+-                MAIN_BLOCK_SIZE, IDENT_ROWS, LANE_MAP,
++        if not LATE_GATHER:
++            pend = _issue_tile(
++                i + NBUF - 1, pend, slot_bufs, slot_desc, tile_start, num_iters,
++                kv_desc, tail_desc, kv_bufs, tail_bufs, bt_row, max_blocks, blk_rows,
++                num_slots, SLOT_L, MAIN_BLOCK_SIZE, IDENT_ROWS, LANE_MAP, REQ_TOPK,
+             )  # fmt: skip
+-        jf = jn + 1 + REQ_TOPK
+-        tdm.async_load(
+-            slot_desc, [0, (tile_start + jf) * BLOCK_K], slot_bufs.index(jf % NSLOT)
+-        )
+-        _gather(jn, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs)
+ 
+         kbuf = kv_bufs.index(i % NBUF)
+         tbuf = tail_bufs.index(i % NBUF)
+@@ -460,6 +479,12 @@ def _pa_decode_sparse_fp8(
+         kr_sc = sbuf.slice(16, 4, dim=1).load(KS_L)
+         s = gl.amd.gfx1250.wmma_scaled(q_r, q_r_sc, "e4m3", kr, kr_sc, "e4m3", s)
+         s = qk_scale * s
++        if LATE_GATHER:  # past QK the TDM queue has drained: fewer issue stalls
++            pend = _issue_tile(
++                i + NBUF - 1, pend, slot_bufs, slot_desc, tile_start, num_iters,
++                kv_desc, tail_desc, kv_bufs, tail_bufs, bt_row, max_blocks, blk_rows,
++                num_slots, SLOT_L, MAIN_BLOCK_SIZE, IDENT_ROWS, LANE_MAP, REQ_TOPK,
++            )  # fmt: skip
+         if HAS_INVALID:
+             slot = slot_bufs.index(i % NSLOT).reshape([BLOCK_K]).load(SLOT_L)
+             k = (tile_start + i) * BLOCK_K + gl.arange(0, BLOCK_K, layout=SLOT_L)
+diff --git a/aiter/ops/triton/attention/sparse_mla.py b/aiter/ops/triton/attention/sparse_mla.py
+index ad7a00a6f..5f3f81023 100644
+--- a/aiter/ops/triton/attention/sparse_mla.py
++++ b/aiter/ops/triton/attention/sparse_mla.py
+@@ -576,11 +576,11 @@ def _forward_k3_640(
+             )
+         if not _K3_Q_IN_KERNEL:
+             q, q_pe = k3_mla_640_q_pack(q, q_pe), None
+-    elif q.dtype != torch.uint8 or q.shape[-1] != rec or not q.is_contiguous():
++    elif q.dtype != torch.uint8 or q.shape[-1] != rec or q.stride(-1) != 1:
+         raise ValueError(
+             f"fp8_k3_mla_640 takes q as bf16 [N, H, {nope + rope}], as bf16 "
+-            f"(q_nope, q_pe) or as packed contiguous uint8 [N, H, {rec}], got "
+-            f"{q.dtype} {tuple(q.shape)}"
++            f"(q_nope, q_pe) or as packed uint8 [N, H, {rec}] with unit last "
++            f"stride, got {q.dtype} {tuple(q.shape)}"
+         )
+     num_queries, num_heads, _ = q.shape
+     cache = _k3_mla_640_cache(kv, "kv_buffer")
+@@ -697,6 +697,7 @@ def _forward_k3_640(
+         qpe_stride_t=0 if q_pe is None else q_pe.stride(0),
+         qpe_stride_h=0 if q_pe is None else q_pe.stride(1),
+         Q_BF16=q_pe is not None,
++        LATE_GATHER=kv_splits == 1,  # one-split (prefill) launches: 1-2.5% faster, same bits
+         waves_per_eu=1,
+         num_ctas=1,
+     )
+diff --git a/op_tests/triton_tests/attention/test_sparse_mla_k3_640.py b/op_tests/triton_tests/attention/test_sparse_mla_k3_640.py
+index 27b738164..9af942daa 100644
+--- a/op_tests/triton_tests/attention/test_sparse_mla_k3_640.py
++++ b/op_tests/triton_tests/attention/test_sparse_mla_k3_640.py
+@@ -293,3 +293,22 @@ def test_lse(kv_splits):
+     assert torch.equal(lse == float("-inf"), dead) and (out[dead] == 0).all()
+     assert ((lse - ref_lse)[~dead].abs() <= 2e-4 * mag[~dead] + 1e-5).all()
+     assert torch.equal(out, run(q, cache, indptr, indices, **kw)[0])
++
++
++def test_late_gather_same_bits(monkeypatch):
++    """One-split launches issue the next gather after QK: the bits of the loop-top issue."""
++    from aiter.ops.triton.attention import sparse_mla as sm
++
++    lens = [min(i + 1, 2048) for i in range(300)]
++    q, cache, indptr, indices, ref = make_case(len(lens), 24, lens, seed=7)
++    late = run(q, cache, indptr, indices, kv_splits=1)[0]
++    kern = sm._pa_decode_sparse_fp8_gfx1250
++
++    class Early:
++        def __getitem__(self, grid):
++            return lambda *a, **kw: kern[grid](*a, **{**kw, "LATE_GATHER": False})
++
++    monkeypatch.setattr(sm, "_pa_decode_sparse_fp8_gfx1250", Early())
++    early = run(q, cache, indptr, indices, kv_splits=1)[0]
++    assert torch.equal(late.view(torch.int16), early.view(torch.int16))
++    assert_attn_close(late, ref)

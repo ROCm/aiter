@@ -1,0 +1,101 @@
+From 219380a7f57ab6217baa777d251d7e36e52b85d1 Mon Sep 17 00:00:00 2001
+From: omuhamma <omar.muhammad@amd.com>
+Date: Thu, 26 Nov 2026 01:13:15 +0000
+Subject: [PATCH 9/9] fp8_mqa_logits tests: small-row bit identity and
+ launch-shape independence
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../attention/test_fp8_mqa_logits.py          | 72 ++++++++++++++++++-
+ 1 file changed, 71 insertions(+), 1 deletion(-)
+
+diff --git a/op_tests/triton_tests/attention/test_fp8_mqa_logits.py b/op_tests/triton_tests/attention/test_fp8_mqa_logits.py
+index 15d77e2d1..874756b6d 100644
+--- a/op_tests/triton_tests/attention/test_fp8_mqa_logits.py
++++ b/op_tests/triton_tests/attention/test_fp8_mqa_logits.py
+@@ -480,7 +480,20 @@ def _modes_reference(q, kv, scales, weights, starts, ends):
+     return out, inside
+ 
+ 
+-@pytest.mark.parametrize("rows,keys", [(2048, 1025), (2051, 3001), (4097, 777)])
++@pytest.mark.parametrize(
++    "rows,keys",
++    [
++        (2048, 1025),
++        (2051, 3001),
++        (4097, 777),
++        # small row counts run with a KV split; odd sizes exercise the masked edges
++        (1, 4097),
++        (5, 3001),
++        (37, 777),
++        (130, 5000),
++        (300, 9000),
++    ],
++)
+ @torch.inference_mode()
+ def test_fp8_mqa_logits_modes_bit_identical(rows, keys):
+     q, kv, scales, weights, starts, ends = _modes_case(rows, keys, rows + keys)
+@@ -513,3 +526,60 @@ def test_fp8_mqa_logits_modes_bit_identical(rows, keys):
+         dense[row_ids, starts[row_ids] + columns],
+     )
+     assert torch.isnan(packed[:4]).all() and torch.isnan(packed[-4:]).all()
++
++
++# BM, NUM_WARPS, BLOCK_KV, SUB_N, NUM_BUFFERS, MIN_TILES_PER_SPLIT
++_ROWSPLIT_KEYS = (
++    "BM",
++    "NUM_WARPS",
++    "BLOCK_KV",
++    "SUB_N",
++    "NUM_BUFFERS",
++    "MIN_TILES_PER_SPLIT",
++)
++_ROWSPLIT_LAUNCHES = [
++    (1, 1, 128, 32, 3, 1),
++    (1, 4, 128, 32, 3, 2),
++    (2, 4, 128, 16, 2, 4),
++    (2, 2, 64, 32, 4, 1),
++]
++
++
++@pytest.mark.parametrize("rows,keys", [(3, 1500), (67, 2049), (1029, 3001)])
++@pytest.mark.parametrize("clean_logits", [False, True])
++@pytest.mark.parametrize("headsum_mma", [0, 1])
++@torch.inference_mode()
++def test_fp8_mqa_logits_rowsplit_launch_independent(
++    monkeypatch, rows, keys, clean_logits, headsum_mma
++):
++    """gfx1250 32 x 128: every row-split launch shape returns the same bits."""
++    import aiter.ops.triton.attention.fp8_mqa_logits as mod
++
++    if mod.arch not in ("gfx1250", "gfx1250-strict"):
++        pytest.skip("gfx1250 row-split kernel")
++    q, kv, scales, weights, starts, ends = _modes_case(rows, keys, 7 * rows + keys)
++    base_cfg = mod._gfx1250_launch_config(keys, 32, 128)
++    outs = []
++    for launch in _ROWSPLIT_LAUNCHES:
++        for target in (1, 4096):
++            cfg = dict(base_cfg)
++            rs = dict(
++                base_cfg["rowsplit"],
++                TARGET_PROGRAMS=target,
++                waves_per_eu=0,
++                HEADSUM_MMA=headsum_mma,
++            )
++            rs.update(zip(_ROWSPLIT_KEYS, launch))
++            rs["SMALL_ROWS"] = 0
++            cfg["rowsplit"] = rs
++            monkeypatch.setattr(mod, "_gfx1250_launch_config", lambda *a, _c=cfg: _c)
++            outs.append(
++                fp8_mqa_logits(
++                    q, kv, scales, weights, starts, ends, clean_logits=clean_logits
++                )
++            )
++    _, inside = _modes_reference(q, kv, scales, weights, starts, ends)
++    for out in outs[1:]:
++        assert torch.equal(out[inside], outs[0][inside])
++        if clean_logits:
++            assert torch.equal(out, outs[0])
+-- 
+2.43.0
+

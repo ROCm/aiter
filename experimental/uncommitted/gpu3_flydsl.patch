@@ -1,0 +1,467 @@
+diff --git a/aiter/ops/flydsl/grouped_gemm_mxfp4.py b/aiter/ops/flydsl/grouped_gemm_mxfp4.py
+index f812a2499..f1ce7ed6c 100644
+--- a/aiter/ops/flydsl/grouped_gemm_mxfp4.py
++++ b/aiter/ops/flydsl/grouped_gemm_mxfp4.py
+@@ -149,13 +149,16 @@ def flydsl_grouped_gemm_a8w4_masked(
+     gemm_stage=None,
+     m_align=0,
+     k_waves=1,
++    m_skip=0,
+ ):
+     """Launch a contiguous-M grouped GEMM, optionally with persistent workers.
+ 
+     A positive persistent_workers bounds the grid independently of the routing
+     buffer capacity. Workers traverse the live device-side tile range.
+     Preshuffled MXFP4 A uses logical (M/16, K/128, 4, 16, 32) tiles, with the
+-    innermost 32 FP4 values packed into 16 bytes.
++    innermost 32 FP4 values packed into 16 bytes. ``m_skip`` (a8w4 only) skips
++    LDS reads and WMMAs on an expert's padding rows: 1 per wave, 2 also per
++    16-row block; the result is unchanged.
+     """
+     if a_preshuffled and row_major_ascale:
+         raise ValueError("A-preshuffled GEMM requires M16K4 activation scales")
+@@ -315,6 +318,7 @@ def flydsl_grouped_gemm_a8w4_masked(
+         int(a_preshuffled),
+         int(m_align),
+         k_waves,
++        int(m_skip),
+     )
+     _run_compiled(
+         launch_gemm_a8w4_tdm,
+diff --git a/aiter/ops/flydsl/grouped_moe_gfx1250.py b/aiter/ops/flydsl/grouped_moe_gfx1250.py
+index 24e684bfd..cb5e1d8cf 100644
+--- a/aiter/ops/flydsl/grouped_moe_gfx1250.py
++++ b/aiter/ops/flydsl/grouped_moe_gfx1250.py
+@@ -358,6 +358,108 @@ def _widest_grouped_tile(
+     return widest or None
+ 
+ 
++# Prefill variant (AITER_FLYDSL_MOE_PREFILL / prefill_variant): a8w4 tiles keyed
++# by the mean routed rows per expert, a T- and E-independent measure. m_skip
++# drops WMMA work on expert padding rows (1: whole waves, 2: 16-row blocks).
++_PF64 = {
++    "tile_m": 64,
++    "tile_n": 256,
++    "tile_k": 128,
++    "m_warp": 1,
++    "n_warp": 2,
++    "nb": 3,
++    "skip": 2,
++}
++_PF64_W4 = {**_PF64, "n_warp": 4}
++_PF128 = {
++    "tile_m": 128,
++    "tile_n": 256,
++    "tile_k": 256,
++    "m_warp": 2,
++    "n_warp": 2,
++    "nb": 2,
++    "skip": 1,
++}
++# (lowest rows per expert, GEMM1 tiles, GEMM2 tiles), ascending. 128-row tiles
++# read each expert's weights fewer times but waste work on an expert's partly
++# filled last tile; the mean rows per expert overstates most experts' rows when
++# routing is skewed, so 128-row tiles start only where they also win under
++# Zipf routing (and again past the 64-row band just above 128 rows). Both
++# GEMMs share one row alignment, so they share tile_m.
++_PREFILL_TILES = (
++    (16.0, _PF64, _PF64_W4),
++    (40.0, _PF64, _PF64),
++    # Neither tile family beats the CSV/default tiles on both routings and in
++    # both sustained and per-launch timing here (128-row GEMM2 costs ~2% under
++    # Zipf per launch); _PREFILL_FORCED trades that for the GEMM1 gain.
++    (75.0, None, None),
++    (132.0, _PF64, _PF64),
++    (155.0, _PF128, _PF128),
++)
++# (model_dim, inter_dim) pairs the table was measured on (Kimi-K3.1 TP4); the
++# auto mode leaves other shapes on their CSV rows, AITER_FLYDSL_MOE_PREFILL=1
++# applies the table to any shape whose dims tile evenly.
++_PREFILL_AUTO_SHAPES = ((3584, 768),)
++# AITER_FLYDSL_MOE_PREFILL=1 / prefill_variant=True also fill the bands auto
++# leaves on the CSV rows with the tiles that win under uniform routing.
++_PREFILL_FORCED = {75.0: (_PF128, _PF128)}
++# A forced variant below the table still needs real prefill-sized experts.
++_PREFILL_FORCE_MIN_ROWS = 8.0
++# Knobs the CSV rows set that the prefill tiles reset to the defaults.
++_PREFILL_RESET = {
++    "cluster_m": 1,
++    "cluster_n": 1,
++    "cluster_m2": 1,
++    "cluster_n2": 1,
++    "persistent_workers": 0,
++    "persistent_workers2": 0,
++    "k_waves1": 1,
++    "k_waves2": 1,
++    "next_stage_prefetch": 0,
++    "tdm_as_in_prologue": 0,
++    "rolled_drain": 0,
++    "waves_per_tensor_tdm": 2,
++    "waves_per_tensor_tdm2": 2,
++    "tdm_b_th": 0,
++    "lds_soa_load_interleave": 0,
++}
++
++
++def _prefill_tiles(requested, *, rows_per_expert, is_a8w4, plain, dims):
++    """Return the prefill-variant tile kwargs, or None to keep the CSV tiles."""
++    if requested is None:
++        env = os.environ.get("AITER_FLYDSL_MOE_PREFILL", "").strip()
++        if env not in ("", "0", "1"):
++            raise ValueError("AITER_FLYDSL_MOE_PREFILL must be 0 or 1")
++        requested = None if env == "" else env == "1"
++    if requested is False or not (is_a8w4 and plain) or not _PREFILL_TILES:
++        return None
++    if requested is None and dims not in _PREFILL_AUTO_SHAPES:
++        return None
++    chosen = None
++    for lo, g1, g2 in _PREFILL_TILES:
++        if rows_per_expert >= lo:
++            chosen = _PREFILL_FORCED.get(lo, (g1, g2)) if requested else (g1, g2)
++    if chosen is None:
++        if not requested or rows_per_expert < _PREFILL_FORCE_MIN_ROWS:
++            return None
++        chosen = _PREFILL_TILES[0][1:]
++    g1, g2 = chosen
++    if g1 is None:
++        return None
++    model_dim, inter_dim = dims
++    n1, k1, n2, k2 = 2 * inter_dim, model_dim, model_dim, inter_dim
++    if n1 % g1["tile_n"] or k1 % g1["tile_k"] or n2 % g2["tile_n"] or k2 % g2["tile_k"]:
++        return None  # the shape does not tile evenly; keep the CSV tiles
++    kw = dict(_PREFILL_RESET)
++    for t, sfx, skip in ((g1, "", "m_skip1"), (g2, "2", "m_skip2")):
++        for k in ("tile_m", "tile_n", "tile_k", "m_warp", "n_warp"):
++            kw[k + sfx] = t[k]
++        kw["num_buffers" + sfx] = t["nb"]
++        kw[skip] = t["skip"]
++    return kw
++
++
+ def _use_grouped_gemm_enabled() -> bool:
+     env_enabled = os.environ.get("AITER_USE_GROUPED_GEMM", "0") in _TRUTHY_ENV
+     is_gfx1250 = get_gfx() in ("gfx1250", "gfx1250-strict")
+@@ -754,6 +856,8 @@ def _grouped_a8w4_tdm_moe(
+     persistent_workers2=0,
+     k_waves1=1,
+     k_waves2=1,
++    m_skip1=0,
++    m_skip2=0,
+     tiles_configured=False,
+     data_format="a8w4",
+     expert_mask=None,
+@@ -1415,6 +1519,7 @@ def _grouped_a8w4_tdm_moe(
+             lds_soa_load_interleave=lds_soa_load_interleave,
+             rolled_drain=rolled_drain,
+             k_waves=k_waves1,
++            m_skip=m_skip1,
+             row_major_ascale=int(_row_major_ascale),
+             a_row_stride_bytes=_a1_wire_stride,
+             a_scale_row_stride_bytes=_a1_wire_stride,
+@@ -1461,6 +1566,7 @@ def _grouped_a8w4_tdm_moe(
+             lds_soa_load_interleave=lds_soa_load_interleave,
+             rolled_drain=rolled_drain,
+             k_waves=k_waves1,
++            m_skip=m_skip1,
+             row_major_ascale=int(_row_major_ascale),
+             a_row_stride_bytes=_a1_wire_stride,
+             a_scale_row_stride_bytes=_a1_wire_stride,
+@@ -1513,6 +1619,7 @@ def _grouped_a8w4_tdm_moe(
+         lds_soa_load_interleave=lds_soa_load_interleave,
+         rolled_drain=rolled_drain,
+         k_waves=k_waves2,
++        m_skip=m_skip2,
+         **_ep_gemm2_kwargs,
+     )
+ 
+@@ -1602,6 +1709,7 @@ def _grouped_a8w4_tdm_moe(
+                         row_major_ascale=int(_row_major_ascale),
+                         rolled_drain=rolled_drain,
+                         k_waves=k_waves1,
++                        m_skip=m_skip1,
+                         **_situ_kw,
+                     ),
+                 )
+@@ -1646,6 +1754,7 @@ def _grouped_a8w4_tdm_moe(
+                         row_major_ascale=int(_row_major_ascale),
+                         rolled_drain=rolled_drain,
+                         k_waves=k_waves1,
++                        m_skip=m_skip1,
+                         **_situ_kw,
+                     ),
+                 )
+@@ -1686,6 +1795,7 @@ def _grouped_a8w4_tdm_moe(
+                     lds_soa_load_interleave=lds_soa_load_interleave,
+                     rolled_drain=rolled_drain,
+                     k_waves=k_waves2,
++                    m_skip=m_skip2,
+                 ),
+             )
+         )
+@@ -1772,9 +1882,17 @@ def grouped_gemm_gfx1250_a8w4(
+     herd_topk: int = 0,
+     herd_routed_scaling_factor: float = 1.0,
+     output: torch.Tensor | None = None,
++    prefill_variant: bool | None = None,
+ ):
+     """Grouped a8w4/a4w4 MoE on the TDM batched GEMM (gfx1250).
+ 
++    ``prefill_variant`` selects the prefill tiling (see ``_prefill_tiles``):
++    True forces it for any prefill-sized step and any shape that tiles evenly,
++    including the band auto leaves on the CSV rows (``_PREFILL_FORCED``, a win
++    under uniform routing only); False keeps the CSV/default tiles; None
++    (default) defers to ``AITER_FLYDSL_MOE_PREFILL`` (0/1), and when that is
++    unset to the auto table, measured on uniform and Zipf routing.
++
+     ``w1`` MUST be GUGU: gate/up row-interleaved ([g0,u0,g1,u1,...]), i.e. what
+     ``moe_shuffle_weight(..., is_guinterleave=True, gate_up=True)`` produces.
+     The TDM kernel reads that layout unconditionally -- passing GGUU (separated
+@@ -2034,6 +2152,9 @@ def grouped_gemm_gfx1250_a8w4(
+             # 0) means unset, i.e. no split.
+             _tdm_kw["k_waves1"] = max(1, _as_int(cfg_row.get("split_k1"), 1))
+             _tdm_kw["k_waves2"] = max(1, _as_int(cfg_row.get("split_k2"), 1))
++            # Optional columns: skip WMMA work on padding rows (prefill tiles).
++            _tdm_kw["m_skip1"] = _as_int(cfg_row.get("m_skip1"), 0)
++            _tdm_kw["m_skip2"] = _as_int(cfg_row.get("m_skip2"), 0)
+             # Follow the matched CSV bucket, including padded token counts
+             # (for example, 6144 -> 8192), just like the other kernel knobs.
+             _tdm_kw["a_preshuffle"] = _as_int(cfg_row.get("a_preshuffle"), 0)
+@@ -2049,6 +2170,18 @@ def grouped_gemm_gfx1250_a8w4(
+                     cfg_row.get("persistent_workers2"), 0
+                 )
+ 
++        # Prefill tiles replace the CSV row; the AITER_TDM_* overrides below
++        # still win over both.
++        _pf = _prefill_tiles(
++            prefill_variant,
++            rows_per_expert=token_num * topk / E,
++            is_a8w4=is_grouped_a8w4,
++            plain=stage2_scatter is None and expert_mask is None and not herd_topk,
++            dims=(model_dim, inter_dim),
++        )
++        if _pf is not None:
++            _tdm_kw.update(_pf)
++
+         # Env overrides for tuning (present-check so any set value wins over CSV /
+         # defaults). Stage2 (*2) falls back to the stage1 value when unset. Set
+         # AITER_TDM_TILE_M / _TILE_N / _TILE_K / _NUM_BUFFERS (+ *_M2/_N2/_K2/
+diff --git a/aiter/ops/flydsl/kernels/mxfp4_preshuffle_gfx1250_tdm.py b/aiter/ops/flydsl/kernels/mxfp4_preshuffle_gfx1250_tdm.py
+index 8101b7e8f..4c0994f85 100644
+--- a/aiter/ops/flydsl/kernels/mxfp4_preshuffle_gfx1250_tdm.py
++++ b/aiter/ops/flydsl/kernels/mxfp4_preshuffle_gfx1250_tdm.py
+@@ -5,6 +5,7 @@
+ 
+ import os
+ from collections import namedtuple
++from itertools import groupby
+ 
+ import flydsl.compiler as flyc
+ import flydsl.expr as fx
+@@ -168,6 +169,11 @@ EP_SCALE_BLOCK = COMBINE_SCALE_BLOCK
+ WN_PER_MX_BLOCK_EP = 2
+ 
+ 
++def _group_runs(order):
++    """Group consecutive ``(row, col)`` pairs by row: ``[(row, [col, ...])]``."""
++    return [(row, [c for _, c in grp]) for row, grp in groupby(order, lambda t: t[0])]
++
++
+ def _pack_bytes_i32(byte_vals):
+     """Pack up to four i8 IR values into one i32, first value in the low byte."""
+     assert 1 <= len(byte_vals) <= 4, len(byte_vals)
+@@ -232,6 +238,7 @@ def build_gemm_a8w4_tdm_task(
+     defer_c_wait=0,
+     tdm_snop=0,
+     k_waves=1,
++    m_skip=0,
+ ):
+     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
+ 
+@@ -618,6 +625,7 @@ def build_gemm_a8w4_tdm_task(
+     _prefence += "_ab2"
+     _kwaves = f"_kw{k_waves}" if k_waves > 1 else ""
+     _malign = f"_ma{m_align}" if m_align else ""
++    _mskip = f"_mskip{m_skip}" if m_skip else ""
+     _kname = (
+         f"mxfp4_tdm_{_afp}{_a_layout}"
+         f"_t{tile_m}x{tile_n}x{tile_k}_w{m_warp}x{n_warp}"
+@@ -630,7 +638,7 @@ def build_gemm_a8w4_tdm_task(
+         f"{_interleaved_lds_load}{_persistent}{_drain}"
+         f"_et{int(tdm_early_timeout)}{_wmma_2x4}"
+         f"{_prefence}_earlyacc"
+-        f"{_malign}{_kwaves}"
++        f"{_malign}{_kwaves}{_mskip}"
+     )
+ 
+     # Compile the static path directly, preserving its launch ABI and the
+@@ -1276,6 +1284,24 @@ def build_gemm_a8w4_tdm_task(
+ 
+         wmb = wave_m * warp_tile_m
+         wnb = wave_n * warp_tile_n
++        # m_skip: a wave whose rows all lie past this expert's valid rows skips
++        # its LDS reads and WMMAs; it still issues its TDM loads and barriers.
++        assert not (m_skip and a_is_fp4), "m_skip is a8w4-only"
++
++        def if_live(fn):
++            if const_expr(m_skip):
++                if wmb < mn_oob:
++                    fn()
++            else:
++                fn()
++
++        def if_row_live(wm, fn):
++            # m_skip=2 also skips 16-row WMMA blocks past the valid rows.
++            if const_expr(m_skip >= 2 and wmma_m_rep > 1):
++                if wmb + wm * 16 < mn_oob:
++                    fn()
++            else:
++                fn()
+ 
+         # Keep stage/lane bases separate from the constant DS load offsets.
+         lds_a_lane_off = (
+@@ -1507,8 +1533,8 @@ def build_gemm_a8w4_tdm_task(
+                         for wn in range_constexpr(wn_base, wn_end):
+                             mma_order.append((i, wn))
+             mma_end = len(mma_order) if end_mma is None else end_mma
+-            for mma_index in range_constexpr(start_mma, mma_end):
+-                i, wn = mma_order[mma_index]
++
++            def emit_mma(i, wn):
+                 wm = wm_list[i]
+                 idx = wm * wmma_n_rep + wn
+                 scale_a = sb_k[wn if a_is_fp4 else wn // 2]
+@@ -1541,6 +1567,17 @@ def build_gemm_a8w4_tdm_task(
+                         scale_b=scale_b,
+                     )
+ 
++            # Consecutive WMMAs of one 16-row block form a run; m_skip=2 guards
++            # each run with one scalar branch on the block's first row.
++            runs = _group_runs(mma_order[start_mma:mma_end])
++            for i, wns in runs:
++
++                def emit_run(i=i, wns=wns):
++                    for wn in wns:
++                        emit_mma(i, wn)
++
++                if_row_live(wm_list[i], emit_run)
++
+         DS_A = 2 if a_is_fp4 else 4
+         # FP4 WMMA spans N32: load_b joins two halves, each with two b128 reads.
+         DS_B = 4 if a_is_fp4 else 2
+@@ -1637,7 +1674,10 @@ def build_gemm_a8w4_tdm_task(
+                     )
+             elif const_expr(not interleaved_lds_load):
+                 for wm in range_constexpr(wmma_m_rep):
+-                    slot.a[wm].store(load_a(lds_addr.a, wm, ksl))
++                    if_row_live(
++                        wm,
++                        lambda wm=wm: slot.a[wm].store(load_a(lds_addr.a, wm, ksl)),
++                    )
+                 for wn in range_constexpr(wmma_n_rep):
+                     slot.b[wn].store(load_b(lds_addr.b, wn, ksl))
+             else:
+@@ -1706,7 +1746,7 @@ def build_gemm_a8w4_tdm_task(
+                         )
+ 
+             if const_expr(pre_fence_mma > 0):
+-                emit_mma_range(0, pre_fence_mma)
++                if_live(lambda: emit_mma_range(0, pre_fence_mma))
+                 # Close the prefix region before the pipeline fence. The
+                 # suffix hints must not count these WMMAs a second time.
+                 rocdl.sched_mfma(pre_fence_mma)
+@@ -1727,18 +1767,24 @@ def build_gemm_a8w4_tdm_task(
+                 rocdl.s_barrier_signal(-1)
+             if const_expr(fence_mma > 0):
+                 rocdl.sched_barrier(0)
+-                emit_mma_range(pre_fence_mma, pre_fence_mma + fence_mma)
++                if_live(
++                    lambda: emit_mma_range(pre_fence_mma, pre_fence_mma + fence_mma)
++                )
+                 rocdl.sched_mfma(fence_mma)
+                 rocdl.sched_barrier(0)
+             if const_expr(has_barrier):
+                 rocdl.s_barrier_wait(-1)
+             if const_expr(issue_fn is not None):
+                 issue_fn()
+-            if const_expr(load_nxt_fn is not None and not reuse_cur_rmem):
+-                load_nxt_fn()
+-            emit_mma_range(pre_fence_mma + fence_mma, n_acc)
+-            if const_expr(reuse_cur_rmem):
+-                load_nxt_fn()
++
++            def _body():
++                if const_expr(load_nxt_fn is not None and not reuse_cur_rmem):
++                    load_nxt_fn()
++                emit_mma_range(pre_fence_mma + fence_mma, n_acc)
++                if const_expr(reuse_cur_rmem):
++                    load_nxt_fn()
++
++            if_live(_body)
+ 
+         def compute_ktile(
+             buf,
+@@ -1844,7 +1890,11 @@ def build_gemm_a8w4_tdm_task(
+                     rocdl.sched_mfma(tail_mfma)
+ 
+             if const_expr(not rmem_preloaded):
+-                load_lds_data(rmem_slots[0], lds_addr, 0, kt, interleaved_lds_load)
++                if_live(
++                    lambda: load_lds_data(
++                        rmem_slots[0], lds_addr, 0, kt, interleaved_lds_load
++                    )
++                )
+             for ksl in range_constexpr(kws):
+                 is_last = ksl + 1 == kws
+                 carries = is_last and next_stage_lds_addr is not None
+@@ -2936,6 +2986,7 @@ def launch_gemm_a8w4_tdm(
+     a_preshuffled: Constexpr[int] = 0,
+     m_align: Constexpr[int] = 0,
+     k_waves: Constexpr[int] = 1,
++    m_skip: Constexpr[int] = 0,
+ ):
+     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
+ 
+@@ -3000,6 +3051,7 @@ def launch_gemm_a8w4_tdm(
+         a_preshuffled=a_preshuffled,
+         m_align=m_align,
+         k_waves=k_waves,
++        m_skip=m_skip,
+     )
+ 
+     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
+diff --git a/op_tests/flydsl_tests/test_flydsl_grouped_gemm.py b/op_tests/flydsl_tests/test_flydsl_grouped_gemm.py
+index f4c63822b..c5ebce94e 100644
+--- a/op_tests/flydsl_tests/test_flydsl_grouped_gemm.py
++++ b/op_tests/flydsl_tests/test_flydsl_grouped_gemm.py
+@@ -1047,6 +1047,31 @@ def test_grouped_a8w4_situv2_matches_torch_ref():
+     )
+ 
+ 
++# The prefill tiles change only the tiling and skip work on padding rows, so the
++# result must be bitwise equal to the default tiles. 512 and 4096 tokens give 32
++# and 256 rows per expert, one per prefill tile family.
++@pytest.mark.parametrize("tokens", [512, 4096])
++def test_grouped_a8w4_prefill_variant_matches_default(tokens, monkeypatch):
++    monkeypatch.setenv("AITER_FORCE_A8W4", "1")
++    shape = {
++        "experts": 128,
++        "tokens": tokens,
++        "topk": 8,
++        "model_dim": 1024,
++        "inter_dim": 512,
++        "data_format": "a8w4",
++        "activation": ActivationType.Situv2,
++        "use_bias": False,
++        "seed": 3,
++    }
++    monkeypatch.setenv("AITER_FLYDSL_MOE_PREFILL", "0")
++    baseline, reference, _, _ = _run_grouped_via_fused_moe(**shape)
++    monkeypatch.setenv("AITER_FLYDSL_MOE_PREFILL", "1")
++    result, _, _, _ = _run_grouped_via_fused_moe(**shape)
++    assert _logits_diff(result, reference) < LOGITS_DIFF_TOL
++    torch.testing.assert_close(result, baseline, rtol=0, atol=0)
++
++
+ # A 256x256x256 tile pins each A/B prefetch slot to 128 VGPRs. An a4w4 1x4
+ # wave grid needs 16*8 + 2*16 = 160 per slot, as tuned prefill rows select,
+ # and must build with compiler allocation instead of asserting.

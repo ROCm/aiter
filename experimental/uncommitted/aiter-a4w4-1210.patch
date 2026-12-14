@@ -1,0 +1,697 @@
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/moe_op_gemm_a4w4.py b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/moe_op_gemm_a4w4.py
+index 3c748adb6..b0b439930 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/moe_op_gemm_a4w4.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/moe_op_gemm_a4w4.py
+@@ -12,7 +12,7 @@ from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
+     pid_grid,
+     remap_xcd,
+ )
+-from aiter.ops.triton._triton_kernels.moe.activations import _swiglu
++from aiter.ops.triton._triton_kernels.moe.activations import _situ, _swiglu
+ from aiter.ops.triton.utils._triton.arch_info import get_arch
+ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+ 
+@@ -26,6 +26,7 @@ _MOE_GEMM_A4W4_REPR_KEYS = [
+     "NUM_BUFFERS",
+     "HAS_MX_OUT",
+     "EP_SCATTER",
++    "APPLY_SITU",
+ ]
+ 
+ _MOE_GEMM_A4W4_PREFILL_REPR_KEYS = _MOE_GEMM_A4W4_REPR_KEYS + [
+@@ -647,6 +648,10 @@ def _moe_gemm_a4w4_prefill(
+     # 0 disables. Costs no LDS, unlike raising NUM_BUFFERS, which would
+     # cost a whole workgroup per CU on both prefill GEMMs.
+     L2_PREFETCH_DISTANCE: gl.constexpr = 0,
++    # SiTU on interleaved (gate, up) pairs instead of SwiGLU (reduction N == 2).
++    APPLY_SITU: gl.constexpr = False,
++    situ_beta=4.0,
++    situ_linear_beta=25.0,
+ ):
+     MX_PACK_DIVISOR: gl.constexpr = 32
+     gl.static_assert(
+@@ -1256,7 +1261,10 @@ def _moe_gemm_a4w4_prefill(
+         acc = acc + bias[None, :]
+ 
+     # apply activation function
+-    if APPLY_SWIGLU:
++    if APPLY_SITU:
++        out = _situ(acc, situ_beta, situ_linear_beta)
++        out = gl.convert_layout(out, WMMA_LAYOUT)
++    elif APPLY_SWIGLU:
+         out = _swiglu(acc, alpha, limit, ADD_RESIDUAL)
+         out = gl.convert_layout(out, WMMA_LAYOUT)
+         gl.static_assert(
+@@ -1491,6 +1499,10 @@ def _moe_gemm_a4w4_decode(
+     EP_SCATTER: gl.constexpr = False,
+     # Row extent of the combine window, so an out-of-range index is droppable.
+     Y_ROWS=0,
++    # SiTU on interleaved (gate, up) pairs instead of SwiGLU (reduction N == 2).
++    APPLY_SITU: gl.constexpr = False,
++    situ_beta=4.0,
++    situ_linear_beta=25.0,
+ ):
+     MX_PACK_DIVISOR: gl.constexpr = 32
+     gl.static_assert(
+@@ -2091,7 +2103,10 @@ def _moe_gemm_a4w4_decode(
+         acc = acc + bias[None, :]
+ 
+     # apply activation function
+-    if APPLY_SWIGLU:
++    if APPLY_SITU:
++        out = _situ(acc, situ_beta, situ_linear_beta)
++        out = gl.convert_layout(out, WMMA_LAYOUT)
++    elif APPLY_SWIGLU:
+         out = _swiglu(acc, alpha, limit, ADD_RESIDUAL)
+         out = gl.convert_layout(out, WMMA_LAYOUT)
+         gl.static_assert(
+diff --git a/aiter/ops/triton/_triton_kernels/moe/moe_op_gemm_a8w4.py b/aiter/ops/triton/_triton_kernels/moe/moe_op_gemm_a8w4.py
+index d258311b7..72b8710c6 100644
+--- a/aiter/ops/triton/_triton_kernels/moe/moe_op_gemm_a8w4.py
++++ b/aiter/ops/triton/_triton_kernels/moe/moe_op_gemm_a8w4.py
+@@ -569,3 +569,29 @@ def _omar_block_order(
+     n = tl.sum(keep.to(tl.int32), 0)
+     tl.store(OutMap + pos, pm, mask=keep)
+     tl.store(OutMap + offs, -1, mask=(offs >= n) & (offs < n_map))
++
++
++@triton.jit
++def _omar_half_block_map(
++    PidMap,
++    Hist,
++    OutMap,
++    n_map,
++    HALF_M: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    # One program: HALF_M-row block list from the 2 * HALF_M-row list (order kept).
++    offs = tl.arange(0, BLOCK)
++    pm = tl.load(PidMap + offs, mask=offs < n_map, other=-1)
++    valid = pm >= 0
++    expt = pm & 0xFFFF
++    blk = (pm >> 16) * 2
++    rows = tl.load(Hist + expt, mask=valid, other=0)
++    two = valid & (rows > (blk + 1) * HALF_M)
++    cnt = valid.to(tl.int32) + two.to(tl.int32)
++    pos = tl.cumsum(cnt, 0) - cnt
++    tl.store(OutMap + pos, (blk << 16) | expt, mask=valid)
++    tl.store(OutMap + pos + 1, ((blk + 1) << 16) | expt, mask=two)
++    n = tl.sum(cnt, 0)
++    offs2 = tl.arange(0, 2 * BLOCK)
++    tl.store(OutMap + offs2, -1, mask=(offs2 >= n) & (offs2 < 2 * n_map))
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/moe/a4w4/DEFAULT.json b/aiter/ops/triton/configs/gfx1250/gluon/moe/a4w4/DEFAULT.json
+index c985a77cd..709d3478d 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/moe/a4w4/DEFAULT.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/moe/a4w4/DEFAULT.json
+@@ -2500,5 +2500,341 @@
+         "block_k": 256,
+         "num_buffers": 3,
+         "num_warps": 4
++    },
++    "bm16_n1536_k3584_tiny": {
++        "block_n": 128,
++        "block_k": 512,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm16_n3584_k768_tiny": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm16_n1536_k3584_small": {
++        "block_n": 128,
++        "block_k": 512,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm16_n3584_k768_small": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm16_n1536_k3584_medium": {
++        "block_n": 128,
++        "block_k": 512,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm16_n3584_k768_medium": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm16_n1536_k3584_medium2": {
++        "block_n": 128,
++        "block_k": 512,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm16_n3584_k768_medium2": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm16_n1536_k3584_large": {
++        "block_n": 128,
++        "block_k": 512,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm16_n3584_k768_large": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm16_n1536_k3584_xlarge": {
++        "block_n": 128,
++        "block_k": 512,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm16_n3584_k768_xlarge": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm32_n1536_k3584_tiny": {
++        "block_n": 128,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm32_n3584_k768_tiny": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm32_n1536_k3584_small": {
++        "block_n": 128,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm32_n3584_k768_small": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm32_n1536_k3584_medium": {
++        "block_n": 128,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm32_n3584_k768_medium": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm32_n1536_k3584_medium2": {
++        "block_n": 128,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm32_n3584_k768_medium2": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm32_n1536_k3584_large": {
++        "block_n": 128,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm32_n3584_k768_large": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm32_n1536_k3584_xlarge": {
++        "block_n": 128,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm32_n3584_k768_xlarge": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm64_n1536_k3584_tiny": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm64_n3584_k768_tiny": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm64_n1536_k3584_small": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm64_n3584_k768_small": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm64_n1536_k3584_medium": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm64_n3584_k768_medium": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm64_n1536_k3584_medium2": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm64_n3584_k768_medium2": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm64_n1536_k3584_large": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm64_n3584_k768_large": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm64_n1536_k3584_xlarge": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm64_n3584_k768_xlarge": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm128_n1536_k3584_tiny": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm128_n3584_k768_tiny": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm128_n1536_k3584_small": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm128_n3584_k768_small": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm128_n1536_k3584_medium": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm128_n3584_k768_medium": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm128_n1536_k3584_medium2": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm128_n3584_k768_medium2": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm128_n1536_k3584_large": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm128_n3584_k768_large": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm128_n1536_k3584_xlarge": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
++    },
++    "bm128_n3584_k768_xlarge": {
++        "block_n": 256,
++        "block_k": 256,
++        "num_buffers": 2,
++        "num_warps": 4,
++        "xcd_swizzle": 8
+     }
+ }
+\ No newline at end of file
+diff --git a/aiter/ops/triton/moe/moe_op_gemm_a4w4.py b/aiter/ops/triton/moe/moe_op_gemm_a4w4.py
+index 15c512fbe..3b4fae146 100644
+--- a/aiter/ops/triton/moe/moe_op_gemm_a4w4.py
++++ b/aiter/ops/triton/moe/moe_op_gemm_a4w4.py
+@@ -14,6 +14,7 @@ from aiter.ops.triton._gluon_kernels.gfx1250.moe.moe_op_gemm_a4w4 import (
+ )
+ from aiter.ops.triton._triton_kernels.moe.moe_op_gemm_a4w4 import _moe_gemm_a4w4
+ from aiter.ops.triton.moe.moe_routing.routing import RoutingData
++from aiter.ops.triton.moe.moe_routing.routing_gluon import routing_sigmoid
+ from aiter.ops.triton.moe.reduce import (
+     EpCombineScatter,
+     reduce_grouped,
+@@ -203,7 +204,6 @@ def m2bucket(m):
+ 
+ def get_kernel_config_gluon(m, n, k, routing_data):
+     block_m = routing_data.block_m
+-    num_xcds = 1
+ 
+     arch = get_arch()
+     bucket = m2bucket(m)
+@@ -212,6 +212,8 @@ def get_kernel_config_gluon(m, n, k, routing_data):
+     if key not in tuned:
+         key = f"bm{block_m}_any"
+     cfg = tuned[key]
++    # tuned entries may group consecutive row blocks per XCD
++    num_xcds = cfg.get("xcd_swizzle", 1)
+     block_n, block_k, num_buffers, num_warps = (
+         cfg["block_n"],
+         cfg["block_k"],
+@@ -316,6 +318,10 @@ def moe_gemm_a4w4(
+     # directly and that separate launch over the intermediate disappears.
+     # GEMM1-style only -- requires split_k == 1 and no scatter_indx.
+     out_mx_quant: bool = False,
++    # gluon only: SiTU on interleaved (gate, up) pairs instead of SwiGLU.
++    apply_situ: bool = False,
++    situ_beta: float = 4.0,
++    situ_linear_beta: float = 25.0,
+ ):
+     """
+     Y[:, :] = 0.
+@@ -389,7 +395,13 @@ def moe_gemm_a4w4(
+             or x_scales.stride(0) % 16 != 0
+         )
+ 
+-    if apply_swiglu and split_k > 1:
++    if apply_situ:
++        assert use_gluon and not apply_swiglu, "apply_situ: gluon only, no SwiGLU"
++        apply_swiglu_matmul = False
++        reduction_n_matmul = 2
++        apply_swiglu_reduction = False
++        reduction_n_reduction = 1
++    elif apply_swiglu and split_k > 1:
+         apply_swiglu_matmul = False
+         reduction_n_matmul = 1
+         apply_swiglu_reduction = True
+@@ -554,6 +566,9 @@ def moe_gemm_a4w4(
+             DstRow=dst_row,
+             EP_SCATTER=fused_ep_scatter,
+             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
++            APPLY_SITU=apply_situ,
++            situ_beta=situ_beta,
++            situ_linear_beta=situ_linear_beta,
+             num_warps=config["num_warps"],
+         )
+     elif use_gluon:
+@@ -669,6 +684,9 @@ def moe_gemm_a4w4(
+             DstRow=dst_row,
+             EP_SCATTER=fused_ep_scatter,
+             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
++            APPLY_SITU=apply_situ,
++            situ_beta=situ_beta,
++            situ_linear_beta=situ_linear_beta,
+             num_ctas=config["num_ctas"],
+             num_warps=config["num_warps"],
+         )
+@@ -769,6 +787,63 @@ def moe_gemm_a4w4(
+     return y_final
+ 
+ 
++def moe_a4w4_forward(
++    hidden_states,
++    router_logits,
++    weights,
++    *,
++    top_k=16,
++    e_score_correction_bias=None,
++    routed_scaling_factor=1.0,
++    situ_beta=4.0,
++    situ_linear_beta=25.0,
++):
++    """Routed MoE layer on gfx1250 with MXFP4 activations: the moe_a8w4_forward chain
++    (sigmoid(+bias) top-k with renorm, lower expert id on ties) with MXFP4 instead of
++    MXFP8 for the GEMM1 input and the SiTU output. Not numerically equal to the a8w4
++    chain. weights: the prepare_moe_a8w4_weights / FlyDSL-layout views (same bytes).
++    hidden_states [T, D] bf16, router_logits [T, E] fp32 or bf16. Returns [T, D] bf16.
++    No host syncs (CUDA-graph safe)."""
++    # Row tile from the mean rows per expert (K3.1 TP4 measured: 64 up to ~100 rows).
++    rows = router_logits.shape[0] * top_k // router_logits.shape[1]
++    block_m = 16 if rows < 4 else (32 if rows < 32 else (64 if rows <= 100 else 128))
++    rd, gather_indx, scatter_indx = routing_sigmoid(
++        router_logits,
++        top_k,
++        bias=e_score_correction_bias,
++        renorm=True,
++        routed_scaling_factor=routed_scaling_factor,
++        block_m=block_m,
++        low_id_ties=True,
++    )[:3]
++    xq, xs = mxfp4_quant(hidden_states)
++    y1, y1s = moe_gemm_a4w4(
++        xq,
++        weights["w13"],
++        xs,
++        weights["w13_scale"],
++        routing_data=rd,
++        gather_indx=gather_indx,
++        swizzle_mx_scale="GFX1250_SCALE",
++        preshuffle_weights=True,
++        out_mx_quant=True,
++        apply_situ=True,
++        situ_beta=situ_beta,
++        situ_linear_beta=situ_linear_beta,
++    )
++    return moe_gemm_a4w4(
++        y1,
++        weights["w2"],
++        y1s,
++        weights["w2_scale"],
++        routing_data=rd,
++        scatter_indx=scatter_indx,
++        gammas=rd.gate_scal,
++        swizzle_mx_scale="GFX1250_SCALE",
++        preshuffle_weights=True,
++    )
++
++
+ # -----------------------------------------------------------------------------
+ # Reference Implementation
+ # -----------------------------------------------------------------------------
+diff --git a/aiter/ops/triton/moe/moe_op_gemm_a8w4.py b/aiter/ops/triton/moe/moe_op_gemm_a8w4.py
+index 4c37398fe..56307ecf1 100644
+--- a/aiter/ops/triton/moe/moe_op_gemm_a8w4.py
++++ b/aiter/ops/triton/moe/moe_op_gemm_a8w4.py
+@@ -29,7 +29,8 @@ from aiter.ops.triton._triton_kernels.moe.moe_op_gemm_a8w4 import (
+     _moe_gemm_a8w4 as _moe_gemm_a8w4_triton,
+ )
+ from aiter.ops.triton._triton_kernels.moe.moe_op_gemm_a8w4 import _omar_block_order
+-from aiter.ops.triton.moe.moe_routing.routing import RoutingData
++from aiter.ops.triton._triton_kernels.moe.moe_op_gemm_a8w4 import _omar_half_block_map
++from aiter.ops.triton.moe.moe_routing.routing import ExptData, RoutingData
+ from aiter.ops.triton.moe.moe_routing.routing_gluon import routing_sigmoid
+ from aiter.ops.triton.moe.quant_moe import downcast_to_mxfp8_rows
+ from aiter.ops.triton.moe.reduce import (
+@@ -480,6 +481,45 @@ def _omar_block_order_map(routing_data, block_m, fold, lpt_order):
+     return out_map
+ 
+ 
++_OMAR_HALF_MAPS = {}
++
++
++def _omar_half_routing(routing_data):
++    """RoutingData of the same rows in block_m / 2 row tiles (GEMM2, rows in place).
++    Launch list built on the GPU from the routing's (no host sync, order kept, rest -1),
++    in a per-device buffer that the next call overwrites (stream-ordered)."""
++    ed = routing_data.expt_data
++    pid_map = ed.block_pid_map
++    n_map = pid_map.shape[0]
++    bufs = _OMAR_HALF_MAPS.setdefault(pid_map.device, [])
++    if not bufs or bufs[-1].shape[0] < 2 * n_map:
++        bufs.append(
++            torch.empty(
++                max(triton.next_power_of_2(2 * n_map), 1 << 15),
++                dtype=torch.int32,
++                device=pid_map.device,
++            )
++        )
++    out_map = bufs[-1][: 2 * n_map]
++    _omar_half_block_map[(1,)](
++        pid_map,
++        ed.hist,
++        out_map,
++        n_map,
++        HALF_M=routing_data.block_m // 2,
++        BLOCK=triton.next_power_of_2(max(n_map, 16)),
++        num_warps=8,
++    )
++    return RoutingData(
++        routing_data.block_m // 2,
++        routing_data.gate_scal,
++        routing_data.expt_hist,
++        routing_data.n_expts_tot,
++        routing_data.n_expts_act,
++        ExptData(ed.hist, ed.token_offs_raw, ed.token_offs_pad, out_map),
++    )
++
++
+ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
+     ctas_per_cga = get_gluon_a8w4_ctas_per_cga(m)
+     num_ctas = ctas_per_cga[0] * ctas_per_cga[1]
+@@ -665,6 +705,8 @@ def moe_gemm_a8w4(
+     tail_config: dict | None = None,
+     # "omar" only, with persist_n: the TDM ring runs across N tiles (next N tile requested in the K loop).
+     pn_ring: bool = False,
++    # "omar" only: block_n instead of the tuned config's (0 = tuned).
++    omar_block_n: int = 0,
+ ):
+     """
+     Y[:, :] = 0.
+@@ -716,6 +758,8 @@ def moe_gemm_a8w4(
+     # compute optimization flags
+     if use_gluon:
+         config = get_kernel_config_gluon(M, N, K, routing_data, out_mx_quant)
++        if omar_block_n and prefill_variant == "omar":
++            config["block_n"] = omar_block_n
+         if (
+             prefill_variant == "omar"
+             and omar_auto
+@@ -1555,6 +1599,7 @@ def moe_a8w4_forward(
+     situ_beta=4.0,
+     situ_linear_beta=25.0,
+     pow2_scale=True,
++    gemm2_half_m=False,
+ ):
+     """Routed MoE layer on gfx1250: sigmoid(+bias) top-k routing with renorm (ties keep
+     the lower expert id, as biased_grouped_topk), MXFP8 activations (pow2_scale=True is
+@@ -1601,18 +1646,22 @@ def moe_a8w4_forward(
+         prefill_variant="omar",
+         omar_auto=True,
+     )
++    # gemm2_half_m: GEMM2 in 64 x 256 tiles under a 128-row routing (2 WG per WGP);
++    # faster in situ up to ~112 rows per expert (T=3903 -32, 6272 -8 us), not at 6953+.
++    half = gemm2_half_m and rd.block_m == 128 and rows <= 112
+     return moe_gemm_a8w4(
+         y1,
+         weights["w2"],
+         y1s,
+         weights["w2_scale"],
+-        routing_data=rd,
++        routing_data=_omar_half_routing(rd) if half else rd,
+         scatter_indx=scatter_indx,
+         gammas=rd.gate_scal,
+         swizzle_mx_scale="GFX1250_SCALE",
+         preshuffled=True,
+         prefill_variant="omar",
+         omar_auto=True,
++        omar_block_n=256 if half else 0,
+     )
+ 
+ 

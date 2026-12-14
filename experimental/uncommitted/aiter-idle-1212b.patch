@@ -1,0 +1,422 @@
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a16w16.py b/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a16w16.py
+index 2bdcbd46b..ab8c9fec3 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a16w16.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a16w16.py
+@@ -1406,6 +1406,54 @@ def _gemm_a16w16_compute_bound_kernel(
+             )
+ 
+ 
++@functools.cache
++def create_tile_layouts(
++    BLOCK_M,
++    BLOCK_N,
++    BLOCK_K,
++    LAYOUT,
++    num_warps,
++    ctas_per_cga=(1, 1),
++    elem_bits=16,
++    store_c=False,
++    sliced_k=False,
++):
++    """Cached bandwidth_bound/compute_bound layouts (50-470 us of host time a call)."""
++    wmma_layout, operand_a, operand_b = create_wmma_layouts(
++        num_warps, ctas_per_cga=ctas_per_cga
++    )
++    shared_a, shared_b = create_shared_layouts(
++        BLOCK_M,
++        BLOCK_N,
++        BLOCK_K,
++        LAYOUT,
++        elem_bits,
++        ctas_per_cga=ctas_per_cga,
++        cga_a=operand_a.cga_layout,
++        cga_b=operand_b.cga_layout,
++    )
++    shared_c = None
++    if store_c:
++        shared_c = create_shared_layout_c(
++            BLOCK_M, BLOCK_N, ctas_per_cga, wmma_layout.cga_layout
++        )
++    red_smem = red_reg = None
++    if sliced_k:
++        wmma_layout, operand_a, operand_b, red_smem, red_reg = (
++            create_sliced_k_layouts(num_warps, BLOCK_M, BLOCK_N, ctas_per_cga)
++        )
++    return (
++        shared_a,
++        shared_b,
++        wmma_layout,
++        operand_a,
++        operand_b,
++        shared_c,
++        red_smem,
++        red_reg,
++    )
++
++
+ @functools.cache
+ def create_cluster_layouts(
+     BLOCK_M, BLOCK_N, BLOCK_K, LAYOUT, num_warps, CLUSTER_M, CLUSTER_N, elem_bits=16
+diff --git a/aiter/ops/triton/gemm/basic/gemm_a16w16.py b/aiter/ops/triton/gemm/basic/gemm_a16w16.py
+index 87da9cef6..33a8f775e 100644
+--- a/aiter/ops/triton/gemm/basic/gemm_a16w16.py
++++ b/aiter/ops/triton/gemm/basic/gemm_a16w16.py
+@@ -33,6 +33,9 @@ from aiter.plugin import route as _route
+ 
+ _LOGGER = AiterTritonLogger()
+ 
++# Launch plans of direct_launch=True calls, one per argument signature.
++_DIRECT_PLANS = {}
++
+ 
+ _GLUON_SUPPORTED_ARCHS = (
+     "gfx1250",
+@@ -85,6 +88,7 @@ def gemm_a16w16_fake_tensor(
+     backend: str | None = None,
+     persistent: bool = False,
+     add_residual: bool = False,
++    direct_launch: bool = False,
+ ) -> torch.Tensor:
+     M, K = x.shape
+     N, _ = w.shape
+@@ -113,6 +117,7 @@ def gemm_a16w16_(
+     backend: str | None = None,
+     persistent: bool = False,
+     add_residual: bool = False,
++    direct_launch: bool = False,
+ ) -> torch.Tensor:
+     """
+     Computes 16 bit matrix multiplication Y = X @ W^T
+@@ -138,12 +143,13 @@ def gemm_a16w16_(
+         persistent (bool): Use the persistent kernel, NUM_SMS workgroups
+         add_residual (bool): [gluon only] Y += X @ W^T in fp32 (one rounding); needs y
+             and no bias/activation.
++        direct_launch (bool): [gluon only] repeat calls run the cached compiled kernel.
+ 
+     Returns:
+         torch.Tensor: Output with shape (M, N) or (NUM_KSPLIT, M, N) if skip_reduce=True.
+     """
+     # A call that sets backend gets that backend. Other calls go to the routed op.
+-    if backend is None and not add_residual:
++    if backend is None and not add_residual and not direct_launch:
+         result = _gemm_a16w16_routed(
+             x,
+             w,
+@@ -174,6 +180,7 @@ def gemm_a16w16_(
+         backend,
+         persistent,
+         add_residual,
++        direct_launch,
+     )
+ 
+ 
+@@ -243,6 +250,7 @@ def _gemm_a16w16_native(
+     backend: str | None,
+     persistent: bool,
+     add_residual: bool = False,
++    direct_launch: bool = False,
+ ) -> torch.Tensor:
+     """Runs the kernels of gemm_a16w16_. config is the serialized string."""
+     config = deserialize_str(config) if config is not None else None
+@@ -499,6 +507,55 @@ def _gemm_a16w16_native(
+         return y
+ 
+     if backend == "gluon":
++        plan_key = None
++        if direct_launch and config is None and not persistent:
++            plan_key = (
++                tuple(x.shape),
++                tuple(w.shape),
++                x.stride(),
++                w.stride(),
++                x.dtype,
++                w.dtype,
++                dtype,
++                None if y is None else y.stride(),
++                activation,
++                skip_reduce,
++                kernel_type,
++                add_residual,
++            ) + tuple(
++                (
++                    None
++                    if t is None
++                    else (
++                        t.dtype,
++                        t.data_ptr() % 16 == 0,
++                        t.untyped_storage().size() < 2**31,
++                    )
++                )
++                for t in (x, w, y, bias)
++            )
++            plan = _DIRECT_PLANS.get(plan_key)
++            if plan is not None:
++                ck, grid, allargs = plan
++                if y is None:
++                    y = torch.empty(
++                        (x.shape[0], w.shape[0]), dtype=dtype, device=x.device
++                    )
++                allargs = [x, w.T, y, bias] + allargs[4:]
++                stream = torch.cuda.current_stream().cuda_stream
++                ck.run(
++                    grid[0],
++                    grid[1],
++                    1,
++                    stream,
++                    ck.function,
++                    ck.packed_metadata,
++                    ck.launch_metadata(grid, stream, *allargs),
++                    triton.knobs.runtime.launch_enter_hook,
++                    triton.knobs.runtime.launch_exit_hook,
++                    *allargs,
++                )
++                return y
+         assert (
+             _is_gluon_available()
+         ), f"Gluon backend requires one of {_GLUON_SUPPORTED_ARCHS}, got '{get_arch()}'"
+@@ -506,11 +563,8 @@ def _gemm_a16w16_native(
+         from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
+             _KERNEL_MAP,
+             create_cluster_layouts,
+-            create_shared_layout_c,
+-            create_shared_layouts,
+-            create_sliced_k_layouts,
+             create_store_layout,
+-            create_wmma_layouts,
++            create_tile_layouts,
+         )
+ 
+         assert (
+@@ -657,32 +711,32 @@ def _gemm_a16w16_native(
+             else:
+                 assert not sliced_k, "SLICED_K needs kernel_type='compute_bound'"
+             ctas_per_cga = cluster_shape(num_ctas, BLOCK_M, BLOCK_N)
+-            wmma_layout, operand_a, operand_b = create_wmma_layouts(
+-                num_warps, ctas_per_cga=ctas_per_cga
+-            )
+-            shared_a, shared_b = create_shared_layouts(
++            # SLICED_K swaps the WMMA layouts; LDS rings and C staging stay 2-D
++            (
++                shared_a,
++                shared_b,
++                wmma_layout,
++                operand_a,
++                operand_b,
++                shared_c,
++                red_smem,
++                red_reg,
++            ) = create_tile_layouts(
+                 BLOCK_M,
+                 BLOCK_N,
+                 BLOCK_K,
+                 layout,
++                num_warps,
++                tuple(ctas_per_cga),
+                 x.element_size() * 8,
+-                ctas_per_cga=ctas_per_cga,
+-                cga_a=operand_a.cga_layout,
+-                cga_b=operand_b.cga_layout,
++                kernel_type == "compute_bound" or bool(bw_options.get("TDM_STORE")),
++                bool(bw_options.get("SLICED_K")),
+             )
+-            if kernel_type == "compute_bound" or bw_options.get("TDM_STORE"):
+-                bw_options["SHARED_LAYOUT_C"] = create_shared_layout_c(
+-                    BLOCK_M, BLOCK_N, ctas_per_cga, wmma_layout.cga_layout
+-                )
+-            if bw_options.get("SLICED_K"):
+-                # the LDS rings and the C staging keep the 2-D layouts above
+-                (
+-                    wmma_layout,
+-                    operand_a,
+-                    operand_b,
+-                    bw_options["RED_SMEM"],
+-                    bw_options["RED_REG"],
+-                ) = create_sliced_k_layouts(num_warps, BLOCK_M, BLOCK_N, ctas_per_cga)
++            if shared_c is not None:
++                bw_options["SHARED_LAYOUT_C"] = shared_c
++            if red_smem is not None:
++                bw_options["RED_SMEM"] = red_smem
++                bw_options["RED_REG"] = red_reg
+ 
+         grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N), 1)
+ 
+@@ -704,12 +758,15 @@ def _gemm_a16w16_native(
+             if tail is not None:
+                 num_full, split_m, split_n = tail
+                 grid = (num_full + (grid[0] - num_full) * split_m * split_n, 1)
+-                sub_a, sub_b = create_shared_layouts(
++                sub_a, sub_b, _, _, _, sub_c, _, _ = create_tile_layouts(
+                     BLOCK_M // split_m,
+                     BLOCK_N // split_n,
+                     BLOCK_K,
+                     layout,
++                    num_warps,
++                    (1, 1),
+                     x.element_size() * 8,
++                    True,
+                 )
+                 extra_kwargs.update(
+                     TAIL_SPLIT_M=split_m,
+@@ -717,9 +774,7 @@ def _gemm_a16w16_native(
+                     NUM_FULL=num_full,
+                     SHARED_LAYOUT_A_TAIL=sub_a,
+                     SHARED_LAYOUT_B_TAIL=sub_b,
+-                    SHARED_LAYOUT_C_TAIL=create_shared_layout_c(
+-                        BLOCK_M // split_m, BLOCK_N // split_n
+-                    ),
++                    SHARED_LAYOUT_C_TAIL=sub_c,
+                 )
+ 
+         # compute_bound's epilogue, picked by the config entry's "REGISTER_STORE":
+@@ -754,7 +809,7 @@ def _gemm_a16w16_native(
+         if add_residual:
+             extra_kwargs["ADD_RESIDUAL"] = True
+ 
+-        _KERNEL_MAP[kernel_type][grid](
++        launch_args = (
+             x,
+             w,
+             y,
+@@ -768,6 +823,8 @@ def _gemm_a16w16_native(
+             w.stride(1),
+             y.stride(0),
+             y.stride(1),
++        )
++        launch_kwargs = dict(
+             BLOCK_M=BLOCK_M,
+             BLOCK_N=BLOCK_N,
+             BLOCK_K=BLOCK_K,
+@@ -787,6 +844,22 @@ def _gemm_a16w16_native(
+             waves_per_eu=waves_per_eu,
+             **extra_kwargs,
+         )
++        kernel = _KERNEL_MAP[kernel_type]
++        ck = kernel[grid](*launch_args, **launch_kwargs)
++        if plan_key is not None:
++            n = len(launch_args)
++            _DIRECT_PLANS[plan_key] = (
++                ck,
++                (grid[0], grid[1]),
++                [
++                    (
++                        launch_args[i]
++                        if i < n
++                        else launch_kwargs.get(name, kernel.params[i].default)
++                    )
++                    for i, name in enumerate(kernel.arg_names)
++                ],
++            )
+ 
+         return y
+ 
+@@ -890,6 +963,7 @@ def gemm_a16w16(
+     backend: str | None = None,
+     persistent: bool = False,
+     add_residual: bool = False,
++    direct_launch: bool = False,
+ ):
+     """
+     Computes 16 bit matrix multiplication Y = X @ W^T
+@@ -917,4 +991,5 @@ def gemm_a16w16(
+         backend,
+         persistent,
+         add_residual,
++        direct_launch,
+     )
+diff --git a/aiter/ops/triton/gemm/batched/batched_gemm_bf16.py b/aiter/ops/triton/gemm/batched/batched_gemm_bf16.py
+index 37e9a1edb..d43e11938 100644
+--- a/aiter/ops/triton/gemm/batched/batched_gemm_bf16.py
++++ b/aiter/ops/triton/gemm/batched/batched_gemm_bf16.py
+@@ -102,8 +102,7 @@ def batched_gemm_bf16(
+             _is_gluon_available()
+         ), f"Gluon backend requires one of {_GLUON_SUPPORTED_ARCHS}, got '{get_arch()}'"
+         from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
+-            create_shared_layouts,
+-            create_wmma_layouts,
++            create_tile_layouts,
+         )
+         from aiter.ops.triton._gluon_kernels.gfx1250.gemm.batched.batched_gemm_bf16 import (
+             _KERNEL_MAP,
+@@ -201,9 +200,16 @@ def batched_gemm_bf16(
+                 f"WQ must be contiguous in at least one of K/N dims, got strides {WQ.stride()}"
+             )
+ 
+-        wmma_layout, operand_a, operand_b = create_wmma_layouts(num_warps)
+-        shared_a, shared_b = create_shared_layouts(
+-            BLOCK_M, BLOCK_N, BLOCK_K, layout, XQ.element_size() * 8
++        shared_a, shared_b, wmma_layout, operand_a, operand_b, _, _, _ = (
++            create_tile_layouts(
++                BLOCK_M,
++                BLOCK_N,
++                BLOCK_K,
++                layout,
++                num_warps,
++                (1, 1),
++                XQ.element_size() * 8,
++            )
+         )
+ 
+         out_tensor = YQ if NUM_KSPLIT == 1 else y_pp
+diff --git a/aiter/ops/triton/gluon/attn_res_gluon.py b/aiter/ops/triton/gluon/attn_res_gluon.py
+index 0e26dd14e..ecbaaf58b 100644
+--- a/aiter/ops/triton/gluon/attn_res_gluon.py
++++ b/aiter/ops/triton/gluon/attn_res_gluon.py
+@@ -16,6 +16,10 @@ from aiter.ops.triton.utils.config_utils import (
+ )
+ 
+ 
++# LDS bytes per device: get_device_properties is a hipGetDeviceProperties call
++_LDS_MAX = {}
++
++
+ def _config(key, T=0, residual_added=False):
+     cfg = load_config_json(
+         f"{resolve_config_dir('fusions', 'ATTN_RES', backend='gluon')}/DEFAULT.json"
+@@ -178,9 +182,12 @@ def attn_res_produce(
+     epl = 32 // num_warps
+     chunk = 32 * epl * num_warps
+     nch = triton.cdiv(H, chunk)
+-    lds_max = triton.runtime.driver.active.utils.get_device_properties(
+-        prefix.device.index
+-    )["max_shared_mem"]
++    lds_max = _LDS_MAX.get(prefix.device.index) or _LDS_MAX.setdefault(
++        prefix.device.index,
++        triton.runtime.driver.active.utils.get_device_properties(
++            prefix.device.index
++        )["max_shared_mem"],
++    )
+     nbp, bd, (ps, pw) = _block_tiles(num_blocks, H, nch, chunk, lds_max)
+     lds = (
+         nslot
+@@ -281,9 +288,12 @@ def attn_res_consume(
+     ps, pw = _pieces(nch, chunk)
+     pbd = triton.next_power_of_2(H)
+     cpc = c["cpc"] if delta is not None else c["cpc_no_delta"]
+-    lds_max = triton.runtime.driver.active.utils.get_device_properties(
+-        prefix.device.index
+-    )["max_shared_mem"]
++    lds_max = _LDS_MAX.get(prefix.device.index) or _LDS_MAX.setdefault(
++        prefix.device.index,
++        triton.runtime.driver.active.utils.get_device_properties(
++            prefix.device.index
++        )["max_shared_mem"],
++    )
+     assert cpc * nslot * ((1 + (delta is not None)) * 2 + 4) * pbd <= lds_max, "LDS"
+     grid = min(
+         T, cpc * torch.cuda.get_device_properties(prefix.device).multi_processor_count
+@@ -395,9 +405,12 @@ def attn_res(
+     epl = 32 // num_warps
+     chunk = 32 * epl * num_warps
+     nch = triton.cdiv(H, chunk)
+-    lds_max = triton.runtime.driver.active.utils.get_device_properties(
+-        prefix.device.index
+-    )["max_shared_mem"]
++    lds_max = _LDS_MAX.get(prefix.device.index) or _LDS_MAX.setdefault(
++        prefix.device.index,
++        triton.runtime.driver.active.utils.get_device_properties(
++            prefix.device.index
++        )["max_shared_mem"],
++    )
+     nbp, bd, (ps, pw) = _block_tiles(num_blocks, H, nch, chunk, lds_max)
+     lds = (
+         nslot

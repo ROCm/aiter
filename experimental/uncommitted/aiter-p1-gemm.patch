@@ -1,0 +1,130 @@
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a16w16.py b/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a16w16.py
+index 2bdcbd46b..d23c65b90 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a16w16.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a16w16.py
+@@ -1274,6 +1274,7 @@ def _gemm_a16w16_compute_bound_kernel(
+     SHARED_LAYOUT_B_TAIL: gl.constexpr = None,
+     SHARED_LAYOUT_C_TAIL: gl.constexpr = None,
+     ADD_RESIDUAL: gl.constexpr = False,
++    NUM_XCDS: gl.constexpr = 1,
+ ):
+     """Local-load pipelining across K-tiles.
+ 
+@@ -1310,6 +1311,14 @@ def _gemm_a16w16_compute_bound_kernel(
+         )
+ 
+     pid = gl.program_id(axis=0)
++    if NUM_XCDS > 1:
++        # Programs go round-robin to the XCDs: give each XCD a contiguous run of whole tiles.
++        if TAIL_SPLIT_M * TAIL_SPLIT_N == 1:
++            full = gl.num_programs(0) // NUM_XCDS * NUM_XCDS
++        else:
++            full = NUM_FULL // NUM_XCDS * NUM_XCDS
++        if pid < full:
++            pid = pid % NUM_XCDS * (full // NUM_XCDS) + pid // NUM_XCDS
+     if (TAIL_SPLIT_M * TAIL_SPLIT_N == 1) or (pid < NUM_FULL):
+         pid_m, pid_n = _tile_coords(pid, M, N, BLOCK_M, BLOCK_N, GROUP_SIZE_M)
+         _compute_bound_tile(
+diff --git a/aiter/ops/triton/_triton_kernels/gated_delta_net/prefill/causal_conv1d_fwd_split_qkv.py b/aiter/ops/triton/_triton_kernels/gated_delta_net/prefill/causal_conv1d_fwd_split_qkv.py
+index a10ab2a37..da25fea15 100644
+--- a/aiter/ops/triton/_triton_kernels/gated_delta_net/prefill/causal_conv1d_fwd_split_qkv.py
++++ b/aiter/ops/triton/_triton_kernels/gated_delta_net/prefill/causal_conv1d_fwd_split_qkv.py
+@@ -959,6 +959,7 @@ def _causal_conv1d_fwd_split_qkv_window_kernel(
+     SEQ_VEC: tl.constexpr,
+ ):
+     """Width-4 causal conv1d with split q/k/v for channel-contiguous x, window kept in registers"""
++    tl.static_assert(BC <= 64, "the head-token mask of a run has 64 bits")
+     BT: tl.constexpr = R * BC
+     NCB: tl.constexpr = (2 * KD + VD) // BD
+     pid = tl.program_id(0)
+@@ -1047,11 +1048,14 @@ def _causal_conv1d_fwd_split_qkv_window_kernel(
+             y = _window_row(xs, i, w0, w1, w2, w3, bias, HAS_BIAS, SILU)
+             tl.store(o_base + ((rows + i) * W)[:, None] + cl[None, :], y.to(odt))
+     else:
+-        # Bit i of run r marks a head token (done by the head programs)
+-        bits = tl.zeros([R], dtype=tl.int32)
++        # Bit i of run r marks a head token (done by the head programs); BC <= 64
++        bits = tl.zeros([R], dtype=tl.int64)
++        seven = tl.full([R], 7, tl.int64)
+         for s in range(s_lm, s_hi):
+-            d = tl.load(qsl_ptr + s) - (t0 + rows)
+-            m = tl.where(d >= 0, 7 << tl.minimum(d, 31), 7 >> tl.minimum(-d, 31))
++            d = (tl.load(qsl_ptr + s) - (t0 + rows)).to(tl.int64)
++            m = tl.where(
++                d >= 0, seven << tl.minimum(d, 63), seven >> tl.minimum(-d, 63)
++            )
+             bits = bits | tl.where((d > -3) & (d < BC), m, 0)
+         for i in tl.static_range(BC):
+             y = _window_row(xs, i, w0, w1, w2, w3, bias, HAS_BIAS, SILU)
+diff --git a/aiter/ops/triton/gated_delta_net/causal_conv1d_prefill.py b/aiter/ops/triton/gated_delta_net/causal_conv1d_prefill.py
+index 0b5327d95..4bc46de3f 100644
+--- a/aiter/ops/triton/gated_delta_net/causal_conv1d_prefill.py
++++ b/aiter/ops/triton/gated_delta_net/causal_conv1d_prefill.py
+@@ -389,6 +389,7 @@ def _window_config(x, weight, conv_states, k_dim, v_dim, pad_slot_id) -> dict |
+     ):
+         return None
+     config = get_conv_config(_WINDOW_CONFIG_NAME, M=cu_seqlen)
++    assert config["BC"] <= 64, f"window conv BC must be <= 64, got {config['BC']}"
+     # Shrink BD until it divides q, k and v; keep R * BD
+     while (k_dim % config["BD"] or v_dim % config["BD"]) and config["BD"] > 64:
+         config["BD"] //= 2
+diff --git a/aiter/ops/triton/gemm/basic/gemm_a16w16.py b/aiter/ops/triton/gemm/basic/gemm_a16w16.py
+index 87da9cef6..ca5473c41 100644
+--- a/aiter/ops/triton/gemm/basic/gemm_a16w16.py
++++ b/aiter/ops/triton/gemm/basic/gemm_a16w16.py
+@@ -753,6 +753,8 @@ def _gemm_a16w16_native(
+         )
+         if add_residual:
+             extra_kwargs["ADD_RESIDUAL"] = True
++        if kernel_type == "compute_bound" and config.get("NUM_XCDS", 1) > 1:
++            extra_kwargs["NUM_XCDS"] = config["NUM_XCDS"]
+ 
+         _KERNEL_MAP[kernel_type][grid](
+             x,
+diff --git a/op_tests/triton_tests/gated_delta_net/test_causal_conv1d_prefill.py b/op_tests/triton_tests/gated_delta_net/test_causal_conv1d_prefill.py
+index 549df8168..8e08d0d04 100644
+--- a/op_tests/triton_tests/gated_delta_net/test_causal_conv1d_prefill.py
++++ b/op_tests/triton_tests/gated_delta_net/test_causal_conv1d_prefill.py
+@@ -337,6 +337,42 @@ def test_window_block_d_dispatch(monkeypatch, dim, halved):
+         assert config is None
+ 
+ 
++@pytest.mark.parametrize(
++    "R,BC,BD",
++    [*itertools.product([1, 2], [2, 8, 32, 64], [64, 128]), (4, 16, 128), (8, 32, 128)],
++)
++def test_window_config_writes_every_row(monkeypatch, R, BC, BD):
++    # Every window config writes every q/k/v element (outputs pre-filled with NaN).
++    monkeypatch.setenv("AITER_CONV1D_SPLIT_QKV_WINDOW", "1")
++    if not conv_prefill.has_conv_config(conv_prefill._WINDOW_CONFIG_NAME):
++        pytest.skip("no window config on this arch")
++    config = dict(R=R, BC=BC, BD=BD, ORDER=2, SEQ_VEC=256, num_warps=4)
++    monkeypatch.setattr(conv_prefill, "get_conv_config", lambda *a, **k: dict(config))
++    empty = torch.empty
++    monkeypatch.setattr(
++        torch,
++        "empty",
++        lambda *a, **k: (
++            empty(*a, **k).fill_(float("nan"))
++            if k.get("dtype", torch.float32).is_floating_point
++            else empty(*a, **k)
++        ),
++    )
++    seqlens = [63, 64, 65, 127, 128, 129, 255, 257, 1, 2, 3, 30, 5, 6600]
++    _check(seqlens, [True, False] * 7)
++
++
++def test_window_config_rejects_wide_runs(monkeypatch):
++    # Runs of more than 64 rows do not fit the kernel's 64-bit head-token mask.
++    monkeypatch.setenv("AITER_CONV1D_SPLIT_QKV_WINDOW", "1")
++    if not conv_prefill.has_conv_config(conv_prefill._WINDOW_CONFIG_NAME):
++        pytest.skip("no window config on this arch")
++    config = dict(R=1, BC=128, BD=64, ORDER=2, SEQ_VEC=256, num_warps=4)
++    monkeypatch.setattr(conv_prefill, "get_conv_config", lambda *a, **k: dict(config))
++    with pytest.raises(AssertionError, match="BC must be <= 64"):
++        _check([700, 33], [True, False])
++
++
+ def test_token_contiguous_x_uses_2d_kernel(monkeypatch):
+     # x with unit token stride is not for the sliding-window kernel.
+     spy = _LaunchSpy(conv_prefill._causal_conv1d_fwd_split_qkv_window_kernel)

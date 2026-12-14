@@ -1,0 +1,54 @@
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse.py
+index bc979e3e3..b07a49c19 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse.py
+@@ -510,7 +510,7 @@ def _pa_decode_sparse_reduce(
+     ap_stride_h: gl.constexpr,
+     ap_stride_d: gl.constexpr,
+     out_stride_t: gl.constexpr,
+-    out_stride_h: gl.constexpr,
++    out_stride_h,  # runtime: a head-major output's head stride grows with N
+     out_stride_d: gl.constexpr,
+     H: gl.constexpr,
+     D: gl.constexpr,
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py
+index 4a0295e79..2d2013a24 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py
+@@ -209,7 +209,7 @@ def _pa_decode_sparse_fp8(
+     max_blocks,
+     topk_stride,
+     q_stride_t: gl.constexpr,
+-    q_stride_h: gl.constexpr,
++    q_stride_h,  # runtime: a head-major q's head stride grows with the token count
+     mp_stride_t: gl.constexpr,
+     mp_stride_k: gl.constexpr,
+     mp_stride_h: gl.constexpr,
+@@ -218,7 +218,7 @@ def _pa_decode_sparse_fp8(
+     ap_stride_h: gl.constexpr,
+     ap_stride_d: gl.constexpr,
+     out_stride_t: gl.constexpr,
+-    out_stride_h: gl.constexpr,
++    out_stride_h,  # runtime, as q_stride_h
+     out_stride_d: gl.constexpr,
+     H: gl.constexpr,
+     KV_SPLITS: gl.constexpr,
+diff --git a/aiter/ops/triton/attention/sparse_mla.py b/aiter/ops/triton/attention/sparse_mla.py
+index ad7a00a6f..51db444b4 100644
+--- a/aiter/ops/triton/attention/sparse_mla.py
++++ b/aiter/ops/triton/attention/sparse_mla.py
+@@ -576,11 +576,11 @@ def _forward_k3_640(
+             )
+         if not _K3_Q_IN_KERNEL:
+             q, q_pe = k3_mla_640_q_pack(q, q_pe), None
+-    elif q.dtype != torch.uint8 or q.shape[-1] != rec or not q.is_contiguous():
++    elif q.dtype != torch.uint8 or q.shape[-1] != rec or q.stride(-1) != 1:
+         raise ValueError(
+             f"fp8_k3_mla_640 takes q as bf16 [N, H, {nope + rope}], as bf16 "
+-            f"(q_nope, q_pe) or as packed contiguous uint8 [N, H, {rec}], got "
+-            f"{q.dtype} {tuple(q.shape)}"
++            f"(q_nope, q_pe) or as packed uint8 [N, H, {rec}] with unit last "
++            f"stride, got {q.dtype} {tuple(q.shape)}"
+         )
+     num_queries, num_heads, _ = q.shape
+     cache = _k3_mla_640_cache(kv, "kv_buffer")

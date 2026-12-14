@@ -1,0 +1,425 @@
+From da3a85992b4726fb957c72ca462f1f7e49867625 Mon Sep 17 00:00:00 2001
+From: Omar Muhammad <omar.muhammad@amd.com>
+Date: Tue, 17 Nov 2026 21:40:48 +0000
+Subject: [PATCH 4/9] [Triton/Gluon] gfx1250 fp8_mqa_logits: row-group kernel
+ for every call mode, table for 32x128 only
+
+aiter main requires fp8_mqa_logits to return the same bits in every call mode
+(allocated logits, out= caller buffer, packed out_offsets, clean_logits True/False).
+The row-group kernel only replaced the clean_logits=False path and sums the heads
+in a different order than the single-row kernel, so modes disagreed.
+
+- Kernel choice depends on the shape only: the row-group kernel serves every mode
+  once seq_len >= max(BLOCK_M, 2048); below that, one workgroup per row is as fast
+  or faster, so every mode stays on the single-row kernel.
+- Row-group kernel: EXACT_ROWS stores only each row's [start, end) window (with
+  -inf outside it for clean_logits) and PACKED writes row r at out_offsets[r]; the
+  unmasked union store stays for allocated / caller-buffer clean_logits=False calls.
+  Exact-row variants cap waves_per_eu at 2 so they do not spill.
+- The tuned table (and so the row-group kernel) applies to 32 heads x head size 128,
+  the Kimi-K3.1 DSA indexer it was tuned for; other shapes keep the fixed launch.
+- Drop the table's enable_fp_fusion: the launch already passes it (duplicate kwarg).
+- New test_fp8_mqa_logits_rowgroup.py: all modes bit-identical at 32x128.
+---
+ .../gfx1250/attention/fp8_mqa_logits.py       | 129 +++++++++++++++---
+ aiter/ops/triton/attention/fp8_mqa_logits.py  |  52 ++++---
+ .../attention/test_fp8_mqa_logits_rowgroup.py |  71 ++++++++++
+ 3 files changed, 214 insertions(+), 38 deletions(-)
+ create mode 100644 op_tests/triton_tests/attention/test_fp8_mqa_logits_rowgroup.py
+
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
+index f8d3f680c..dd544441e 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
+@@ -778,14 +778,31 @@ def _gluon_fp8_mqa_logits_kernel(
+ # ---------------------------------------------------------------------------
+ _gluon_fp8_mqa_logits_rowgroup_kernel_repr = make_kernel_repr(
+     "_gluon_fp8_mqa_logits_rowgroup_kernel",
+-    ["NUM_HEADS", "HEAD_SIZE", "BLOCK_M", "BLOCK_KV", "NUM_WARPS", "WARPS_M",
+-     "USE_BUFFER_LOAD", "USE_BUFFER_STORE"],
++    [
++        "NUM_HEADS",
++        "HEAD_SIZE",
++        "BLOCK_M",
++        "BLOCK_KV",
++        "NUM_WARPS",
++        "WARPS_M",
++        "USE_BUFFER_LOAD",
++        "USE_BUFFER_STORE",
++        "EXACT_ROWS",
++        "PACKED",
++    ],
+ )
+ 
+ 
+ @gluon.jit(repr=_gluon_fp8_mqa_logits_rowgroup_kernel_repr)
+ def _gluon_fp8_mqa_logits_rowgroup_kernel(
+-    Q_ptr, KV_ptr, kv_scales_ptr, weights_ptr, cu_start_ptr, cu_end_ptr, logits_ptr,
++    Q_ptr,
++    KV_ptr,
++    kv_scales_ptr,
++    weights_ptr,
++    cu_start_ptr,
++    cu_end_ptr,
++    logits_ptr,
++    out_offsets_ptr,  # int32/int64 [seq_len]: each row's start when PACKED
+     seq_len: gl.int32,
+     seq_len_kv: gl.int32,
+     NUM_HEADS: gl.constexpr,
+@@ -805,7 +822,12 @@ def _gluon_fp8_mqa_logits_rowgroup_kernel(
+     WARPS_M: gl.constexpr,
+     USE_BUFFER_LOAD: gl.constexpr,
+     USE_BUFFER_STORE: gl.constexpr,
++    EXACT_ROWS: gl.constexpr = False,
++    PACKED: gl.constexpr = False,
+ ):
++    # Without EXACT_ROWS a block writes the union of its rows' key ranges; with it
++    # (clean_logits, packed) each row writes only its own [start, end). The values
++    # are the same either way, so every call mode returns identical bits.
+     block_id = gl.num_programs(0) - gl.program_id(axis=0) - 1
+     row0 = gl.minimum(block_id * BLOCK_M, seq_len - BLOCK_M)
+     if not USE_BUFFER_STORE:
+@@ -817,7 +839,11 @@ def _gluon_fp8_mqa_logits_rowgroup_kernel(
+     # warp bases in WMMA-tile units: first along keys, then along rows (one row =
+     # NUM_HEADS // 16 tiles of M), so a row's heads stay inside one warp.
+     WB_N: gl.constexpr = [[0, 1], [0, 2], [0, 4]]
+-    WB_M: gl.constexpr = [[NUM_HEADS // 16, 0], [2 * (NUM_HEADS // 16), 0], [4 * (NUM_HEADS // 16), 0]]
++    WB_M: gl.constexpr = [
++        [NUM_HEADS // 16, 0],
++        [2 * (NUM_HEADS // 16), 0],
++        [4 * (NUM_HEADS // 16), 0],
++    ]
+     if WARPS_N == 1:
+         if WARPS_M == 1:
+             warp_bases: gl.constexpr = []
+@@ -847,20 +873,31 @@ def _gluon_fp8_mqa_logits_rowgroup_kernel(
+     else:
+         reg_bases: gl.constexpr = []
+     mfma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
+-        version=3, transposed=False, instr_shape=[16, 16, 128], warp_bases=warp_bases,
++        version=3,
++        transposed=False,
++        instr_shape=[16, 16, 128],
++        warp_bases=warp_bases,
+         reg_bases=reg_bases,
+     )
+-    dot_a_layout: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma_layout, k_width=16)
+-    dot_b_layout: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma_layout, k_width=16)
++    dot_a_layout: gl.constexpr = gl.DotOperandLayout(
++        operand_index=0, parent=mfma_layout, k_width=16
++    )
++    dot_b_layout: gl.constexpr = gl.DotOperandLayout(
++        operand_index=1, parent=mfma_layout, k_width=16
++    )
+     Q_INNER: gl.constexpr = HEAD_SIZE // 16
+     layout_q: gl.constexpr = gl.BlockedLayout(
+-        size_per_thread=[1, 16], threads_per_warp=[WARP_SIZE // Q_INNER, Q_INNER],
+-        warps_per_cta=[NUM_WARPS, 1], order=[1, 0],
++        size_per_thread=[1, 16],
++        threads_per_warp=[WARP_SIZE // Q_INNER, Q_INNER],
++        warps_per_cta=[NUM_WARPS, 1],
++        order=[1, 0],
+     )
+     SPT_N: gl.constexpr = max(1, BLOCK_KV // (WARP_SIZE * NUM_WARPS))
+     store_layout: gl.constexpr = gl.BlockedLayout(
+-        size_per_thread=[1, SPT_N], threads_per_warp=[1, WARP_SIZE],
+-        warps_per_cta=[1, NUM_WARPS], order=[1, 0],
++        size_per_thread=[1, SPT_N],
++        threads_per_warp=[1, WARP_SIZE],
++        warps_per_cta=[1, NUM_WARPS],
++        order=[1, 0],
+     )
+ 
+     m_q = gl.arange(0, BM_ROWS, layout=gl.SliceLayout(1, layout_q))
+@@ -868,14 +905,17 @@ def _gluon_fp8_mqa_logits_rowgroup_kernel(
+     q = gl.amd.cdna4.buffer_load(
+         ptr=Q_ptr,
+         offsets=(row0 + m_q // NUM_HEADS)[:, None] * stride_q_s
+-        + (m_q % NUM_HEADS)[:, None] * stride_q_h + d_q[None, :] * stride_q_d,
++        + (m_q % NUM_HEADS)[:, None] * stride_q_h
++        + d_q[None, :] * stride_q_d,
+         cache=".cg",
+     )
+     mfma_q = gl.convert_layout(q, dot_a_layout)
+     m_w = gl.arange(0, BM_ROWS, layout=gl.SliceLayout(1, mfma_layout))
+     w = gl.amd.cdna4.buffer_load(
+         ptr=weights_ptr,
+-        offsets=((row0 + m_w // NUM_HEADS) * stride_w_s + (m_w % NUM_HEADS) * stride_w_h)[:, None],
++        offsets=(
++            (row0 + m_w // NUM_HEADS) * stride_w_s + (m_w % NUM_HEADS) * stride_w_h
++        )[:, None],
+         cache=".cg",
+     )
+ 
+@@ -889,13 +929,35 @@ def _gluon_fp8_mqa_logits_rowgroup_kernel(
+     union_start = gl.minimum(union_start, union_end)
+ 
+     kv_loader = MQATDMKVLoader.initialize(
+-        KV_ptr, union_start, seq_len_kv, stride_kv_s, stride_kv_d,
+-        BLOCK_KV, HEAD_SIZE, NUM_WARPS, WARP_SIZE, 2,
++        KV_ptr,
++        union_start,
++        seq_len_kv,
++        stride_kv_s,
++        stride_kv_d,
++        BLOCK_KV,
++        HEAD_SIZE,
++        NUM_WARPS,
++        WARP_SIZE,
++        2,
+     )
+     rows_st = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, store_layout))
+     keys_st = gl.arange(0, BLOCK_KV, layout=gl.SliceLayout(0, store_layout))
+-    store_offsets = rows_st[:, None] * stride_logits_s + keys_st[None, :] * stride_logits_k
++    store_offsets = (
++        rows_st[:, None] * stride_logits_s + keys_st[None, :] * stride_logits_k
++    )
++    if EXACT_ROWS:
++        row_start = gl.maximum(gl.load(cu_start_ptr + row0 + rows_st), 0)
++        row_end = gl.minimum(gl.load(cu_end_ptr + row0 + rows_st), seq_len_kv)
++    if PACKED:
++        # column c of row r goes to out_offsets[r] + c - start(r); 32-bit buffer-store
++        # offsets whenever the whole buffer fits (the wrapper sets USE_BUFFER_STORE so)
++        packed_base = gl.load(out_offsets_ptr + row0 + rows_st)
++        if USE_BUFFER_STORE:
++            packed_base = packed_base.to(gl.int32) - row_start
++        else:
++            packed_base = packed_base.to(gl.int64) - row_start
+     kv_scales_ptr = kv_scales_ptr + union_start
++    out_base = logits_ptr
+     logits_ptr = logits_ptr + row0 * stride_logits_s + union_start * stride_logits_k
+     span = union_end - union_start
+     num_full_tiles = span // BLOCK_KV
+@@ -905,8 +967,12 @@ def _gluon_fp8_mqa_logits_rowgroup_kernel(
+     buf_cur: gl.int32 = 0
+     kv_off: gl.int32 = 0
+     for i in tl.range(0, num_full_tiles + 1):
+-        mfma_k = kv_loader.load_from_shared(wait_count=1, target_layout=dot_b_layout, buffer_id=buf_cur)
+-        kv_loader.load_to_shared(kv_off + 2 * BLOCK_KV, buffer_id=buf_cur, USE_BUFFER_LOAD=USE_BUFFER_LOAD)
++        mfma_k = kv_loader.load_from_shared(
++            wait_count=1, target_layout=dot_b_layout, buffer_id=buf_cur
++        )
++        kv_loader.load_to_shared(
++            kv_off + 2 * BLOCK_KV, buffer_id=buf_cur, USE_BUFFER_LOAD=USE_BUFFER_LOAD
++        )
+         acc = gl.zeros([BM_ROWS, BLOCK_KV], dtype=gl.float32, layout=mfma_layout)
+         sc = gl.amd.gfx1250.wmma(mfma_q, mfma_k, acc)
+         sc = relu_f32(sc) * w
+@@ -915,8 +981,31 @@ def _gluon_fp8_mqa_logits_rowgroup_kernel(
+         keymask = keys_st < (span - kv_off)
+         kvs = gl.load(kv_scales_ptr + kv_off + keys_st, mask=keymask, other=0.0)
+         red = red * kvs[None, :]
+-        _store_logits_block(logits_ptr, store_offsets, red, USE_BUFFER_STORE,
+-                            mask=(keymask[None, :] & (rows_st[:, None] >= 0)))
++        if EXACT_ROWS:
++            col = union_start + kv_off + keys_st
++            inrow = (col[None, :] >= row_start[:, None]) & (
++                col[None, :] < row_end[:, None]
++            )
++            if PACKED:
++                _store_logits_block(
++                    out_base,
++                    packed_base[:, None] + col[None, :],
++                    red,
++                    USE_BUFFER_STORE,
++                    mask=inrow,
++                )
++            else:
++                _store_logits_block(
++                    logits_ptr, store_offsets, red, USE_BUFFER_STORE, mask=inrow
++                )
++        else:
++            _store_logits_block(
++                logits_ptr,
++                store_offsets,
++                red,
++                USE_BUFFER_STORE,
++                mask=(keymask[None, :] & (rows_st[:, None] >= 0)),
++            )
+         kv_off += BLOCK_KV
+         logits_ptr += BLOCK_KV * stride_logits_k
+         buf_cur = 1 - buf_cur
+diff --git a/aiter/ops/triton/attention/fp8_mqa_logits.py b/aiter/ops/triton/attention/fp8_mqa_logits.py
+index edc3c7566..0aecacf75 100644
+--- a/aiter/ops/triton/attention/fp8_mqa_logits.py
++++ b/aiter/ops/triton/attention/fp8_mqa_logits.py
+@@ -96,7 +96,13 @@ def _gfx942_tile_fits_lds(
+     return lds_bytes <= 0.9 * _GFX942_CU_LDS_BYTES
+ 
+ 
+-def _gfx1250_launch_config(seq_len_kv: int) -> dict:
++# The row-group kernel runs seq_len // BLOCK_M workgroups. Below 2048 rows (~2 per CU
++# on gfx1250's 256 CUs) one workgroup per row is as fast or faster for every row
++# layout measured (1024 rows: 0.64x-1.18x for the row-group), so it starts there.
++_ROWGROUP_MIN_ROWS = 2048
++
++
++def _gfx1250_launch_config(seq_len_kv: int, num_heads: int, head_size: int) -> dict:
+     """gfx1250 launch parameters for this call, from the tuned table.
+ 
+     configs/gfx1250/gluon/attention/fp8_mqa_logits/DEFAULT.json buckets by KV length
+@@ -104,20 +110,23 @@ def _gfx1250_launch_config(seq_len_kv: int) -> dict:
+     per-row [start, end) ranges. Without the table, keep the previous fixed launch.
+     A row may carry a "rowgroup" entry (BLOCK_M, BLOCK_KV, NUM_WARPS, WARPS_M,
+     waves_per_eu): the row-group kernel, used when the chunk has >= BLOCK_M rows.
++    The table was tuned for 32 heads x head size 128 (the Kimi-K3.1 DSA indexer); other
++    shapes keep the fixed launch.
+     """
+-    cfg = dict(
+-        BLOCK_KV=128,
+-        NUM_WARPS=4,
+-        LOOP_VARIANT=1,
+-        NUM_CHAINS=8,
+-        waves_per_eu=1,
+-        enable_fp_fusion=False,
+-    )
++    cfg = {
++        "BLOCK_KV": 128,
++        "NUM_WARPS": 4,
++        "LOOP_VARIANT": 1,
++        "NUM_CHAINS": 8,
++        "waves_per_eu": 1,
++    }
+     cfg_dir = resolve_config_dir("attention", "FP8_MQA_LOGITS", backend="gluon")
+     table = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False)
+-    if table:
++    if table and (num_heads, head_size) == (32, 128):
+         keyed = sorted(
+-            (int(k.split("_")[-1]), v) for k, v in table.items() if k.startswith("KV_LEQ_")
++            (int(k.split("_")[-1]), v)
++            for k, v in table.items()
++            if k.startswith("KV_LEQ_")
+         )
+         row = next((v for bound, v in keyed if seq_len_kv <= bound), table.get("any"))
+         if row:
+@@ -379,11 +388,12 @@ def fp8_mqa_logits(
+             }
+             grid = ((seq_len + block_m - 1) // block_m, num_kv_splits)
+         else:
+-            cfg = _gfx1250_launch_config(seq_len_kv)
++            cfg = _gfx1250_launch_config(seq_len_kv, num_heads, head_size)
+             rg = cfg.get("rowgroup")
+-            # The row-group kernel walks the union of a block's row ranges and writes
+-            # it whole, so it needs clean_logits=False (out-of-window = unspecified).
+-            if rg and seq_len >= rg["BLOCK_M"] and not clean_logits and not packed:
++            # The row-group kernel serves every call mode of a shape (so all modes
++            # return the same bits); exact per-row stores for clean_logits / packed,
++            # the union of a block's row ranges otherwise (out-of-window unspecified).
++            if rg and seq_len >= max(rg["BLOCK_M"], _ROWGROUP_MIN_ROWS):
+                 # Row-group kernel: BLOCK_M rows share each K tile (see the kernel).
+                 _gluon_fp8_mqa_logits_rowgroup_kernel[
+                     (triton.cdiv(seq_len, rg["BLOCK_M"]),)
+@@ -395,6 +405,7 @@ def fp8_mqa_logits(
+                     cu_starts,
+                     cu_ends,
+                     logits,
++                    out_offsets,
+                     seq_len=seq_len,
+                     seq_len_kv=seq_len_kv,
+                     NUM_HEADS=num_heads,
+@@ -414,8 +425,15 @@ def fp8_mqa_logits(
+                     WARPS_M=rg["WARPS_M"],
+                     USE_BUFFER_LOAD=use_buffer_load,
+                     USE_BUFFER_STORE=use_buffer_store,
++                    EXACT_ROWS=clean_logits or packed,
++                    PACKED=packed,
+                     num_warps=rg["NUM_WARPS"],
+-                    waves_per_eu=rg["waves_per_eu"],
++                    # the per-row masks need registers; keep exact-row variants unspilled
++                    waves_per_eu=(
++                        min(rg["waves_per_eu"], 2)
++                        if (clean_logits or packed)
++                        else rg["waves_per_eu"]
++                    ),
+                 )
+                 return logits
+             loop_variant = cfg["LOOP_VARIANT"]
+@@ -426,8 +444,6 @@ def fp8_mqa_logits(
+             # This kernel has no BLOCK_M: it walks one query row per program.
+             block_m = 1
+             other = {"LOOP_VARIANT": loop_variant}
+-            if cfg["enable_fp_fusion"]:
+-                other["enable_fp_fusion"] = True
+             grid = ((seq_len + block_m - 1) // block_m,)
+ 
+         _gluon_fp8_mqa_logits_kernel[grid](
+diff --git a/op_tests/triton_tests/attention/test_fp8_mqa_logits_rowgroup.py b/op_tests/triton_tests/attention/test_fp8_mqa_logits_rowgroup.py
+new file mode 100644
+index 000000000..01a623dd5
+--- /dev/null
++++ b/op_tests/triton_tests/attention/test_fp8_mqa_logits_rowgroup.py
+@@ -0,0 +1,71 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
++"""gfx1250 fp8_mqa_logits at 32 heads x 128 (the tuned table): row counts that take the
++row-group kernel must match a reference, and every call mode must return the same bits.
++"""
++
++import pytest
++import torch
++
++from aiter.ops.triton.attention.fp8_mqa_logits import fp8_mqa_logits
++from aiter.ops.triton.utils._triton import arch_info
++
++E4M3 = torch.float8_e4m3fn
++
++
++def _case(rows, keys, seed):
++    g = torch.Generator(device="cuda").manual_seed(seed)
++    q = torch.randn(rows, 32, 128, device="cuda", generator=g).to(E4M3)
++    kv = torch.randn(keys, 128, device="cuda", generator=g).to(E4M3)
++    scales = torch.rand(keys, device="cuda", generator=g) + 0.5
++    weights = torch.randn(rows, 32, device="cuda", generator=g)
++    starts = torch.randint(0, keys // 2 + 1, (rows,), device="cuda", generator=g)
++    span = torch.randint(0, keys + 1, (rows,), device="cuda", generator=g)
++    ends = torch.minimum(starts + span, torch.full_like(starts, keys))
++    return q, kv, scales, weights, starts.int(), ends.int()
++
++
++def _reference(q, kv, scales, weights, starts, ends):
++    s = torch.einsum("rhd,kd->rhk", q.float(), kv.float()).relu()
++    out = (s * weights[:, :, None]).sum(1) * scales[None, :]
++    cols = torch.arange(kv.shape[0], device="cuda")
++    inside = (cols[None, :] >= starts[:, None]) & (cols[None, :] < ends[:, None])
++    return out, inside
++
++
++@pytest.mark.skipif(
++    not arch_info.get_arch().startswith("gfx1250"), reason="gfx1250 tuned path"
++)
++@pytest.mark.parametrize("rows,keys", [(2048, 1025), (2051, 3001), (4097, 777)])
++@torch.inference_mode()
++def test_rowgroup_modes_bit_identical(rows, keys):
++    q, kv, scales, weights, starts, ends = _case(rows, keys, rows + keys)
++    ref, inside = _reference(q, kv, scales, weights, starts, ends)
++
++    dense = fp8_mqa_logits(q, kv, scales, weights, starts, ends, clean_logits=False)
++    err = (dense[inside] - ref[inside]).abs().max() / ref[inside].abs().max()
++    assert err < 1e-3, f"max-abs relative error {err:.2e}"
++
++    clean = fp8_mqa_logits(q, kv, scales, weights, starts, ends, clean_logits=True)
++    assert torch.equal(clean[inside], dense[inside])
++    assert torch.isneginf(clean[~inside]).all()
++
++    out = torch.full((rows, keys), float("nan"), device="cuda")
++    fp8_mqa_logits(q, kv, scales, weights, starts, ends, clean_logits=False, out=out)
++    assert torch.equal(out[inside], dense[inside])
++
++    lens = (ends - starts).clamp(min=0).long()
++    offsets = torch.zeros_like(lens)
++    offsets[1:] = lens.cumsum(0)[:-1]
++    packed = torch.full((int(lens.sum()) + 8,), float("nan"), device="cuda")
++    fp8_mqa_logits(
++        q, kv, scales, weights, starts, ends, out=packed[4:-4], out_offsets=offsets
++    )
++    row_ids = torch.repeat_interleave(torch.arange(rows, device="cuda"), lens)
++    first = lens.cumsum(0) - lens
++    columns = torch.arange(int(lens.sum()), device="cuda") - first[row_ids]
++    assert torch.equal(
++        packed[4:-4][offsets[row_ids] + columns],
++        dense[row_ids, starts[row_ids] + columns],
++    )
++    assert torch.isnan(packed[:4]).all() and torch.isnan(packed[-4:]).all()
+-- 
+2.43.0
+

@@ -1,0 +1,335 @@
+From 80494149d2b15270ee47d17b64f2489724af9ae6 Mon Sep 17 00:00:00 2001
+From: omuhamma <omar.muhammad@amd.com>
+Date: Thu, 26 Nov 2026 01:02:59 +0000
+Subject: [PATCH 3/4] [gfx1250] KDA decode: tune buckets for Kimi-K3.1 serving
+ shapes
+
+Sweeps at 12/24 heads (and 8-64 for the power-of-2 check), 1-256 requests,
+T=1..5 (in-kernel gate, lower bound, paged state):
+- T>1, >=384 seq-heads: BV64 SK16, 4 warps, TDM state load + store
+  (was BV32 SK16, 1 warp, registers): 1.21-1.50x.
+- T>1, <384 seq-heads (new): BV32 SK16, 2 warps, TDM load + store
+  (was BV32 SK8, 2 warps, registers): 1.4-1.9x.
+- T=1, >512 seq-heads (new): BV16 SK16, 1 warp, TDM load: 1.1-1.35x.
+- T=1, 256-512: BV32 SK16, 2 warps, TDM load.
+- fused_t1 (vLLM's one-token conv + recurrence + RMSNorm entry), from 384
+  seq-heads: SK8, register state store, max-ilp: 1.05-1.16x; below that the
+  fused bucket stays.
+- fused_seq_heads_lt_768 (fused T>1, latency-bound): two TDM store buffers:
+  1.04-1.08x.
+H24 N128 T5: 122.8 -> 86 us (92% of the measured 15.5 TB/s copy rate).
+gfx1250-strict, which shares the kernel, keeps its own buckets.
+cache_state_updates keeps the register store unless the caller pins TDM.
+test_kda_k31_shapes.py checks outputs and every per-row state at these
+shapes, and the fused_t1 bucket against the previous fused one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../gfx1250/attention/kda_decode.py           |  12 +-
+ aiter/ops/triton/attention/kda.py             |   4 +
+ .../gluon/attention/kda_decode/DEFAULT.json   |  52 +++++-
+ .../attention/test_kda_k31_shapes.py          | 161 ++++++++++++++++++
+ 4 files changed, 221 insertions(+), 8 deletions(-)
+ create mode 100644 op_tests/triton_tests/attention/test_kda_k31_shapes.py
+
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/kda_decode.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/kda_decode.py
+index 71333bbb9..4a3e02f2d 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/kda_decode.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/kda_decode.py
+@@ -1002,18 +1002,28 @@ def get_kda_config(
+     num_seq_heads = num_seqs * HV
+     aligned = K % 32 == 0 and V % 32 == 0
+     if fused:
+-        bucket = "fused"
++        # gfx1250-strict shares this kernel but has no gfx1250-only buckets.
++        if avg_T == 1 and num_seq_heads >= 256 and "fused_t1" in tuned:
++            bucket = "fused_t1"
++        elif num_seq_heads < 768 and "fused_seq_heads_lt_768" in tuned:
++            bucket = "fused_seq_heads_lt_768"  # latency-bound: overlap the stores
++        else:
++            bucket = "fused"
+     elif avg_T > 1:
+         if aligned and num_seq_heads >= 3072 and V % 128 == 0:
+             bucket = "t_gt1_seq_heads_geq_3072"
+         elif aligned and num_seq_heads >= 384:
+             bucket = "t_gt1_seq_heads_geq_384"
++        elif aligned and "t_gt1_seq_heads_lt_384" in tuned:
++            bucket = "t_gt1_seq_heads_lt_384"
+         elif K % 16 == 0:
+             bucket = "t_gt1_default"
+         else:
+             bucket = "default"
+     elif aligned and 256 <= num_seq_heads <= 512:
+         bucket = "t1_seq_heads_256_to_512"
++    elif aligned and num_seq_heads > 512 and "t1_seq_heads_gt_512" in tuned:
++        bucket = "t1_seq_heads_gt_512"
+     else:
+         bucket = "default"
+     config = dict(tuned[bucket])
+diff --git a/aiter/ops/triton/attention/kda.py b/aiter/ops/triton/attention/kda.py
+index d5fe1101d..516ccedc3 100644
+--- a/aiter/ops/triton/attention/kda.py
++++ b/aiter/ops/triton/attention/kda.py
+@@ -218,9 +218,13 @@ def fused_recurrent_kda(
+         state_ref is not None and state_ref.dtype == torch.bfloat16 and T > 1
+     )
+     bucket_T = max(avg_T, 2) if bf16_resident else avg_T
++    user_config = config or {}
+     config = get_kda_config(
+         bucket_T, N, HV, K, V, overrides=config, fused=use_conv or use_rms_gate
+     )
++    if cache_state_updates and "use_tdm_store" not in user_config:
++        # A tuned bucket's TDM store does not apply to the compact record path.
++        config["use_tdm_store"] = False
+     BV = config["BV"]
+     SK = config["SK"]
+     num_warps = config["num_warps"]
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/attention/kda_decode/DEFAULT.json b/aiter/ops/triton/configs/gfx1250/gluon/attention/kda_decode/DEFAULT.json
+index 6ab750da8..3af4a09c3 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/attention/kda_decode/DEFAULT.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/attention/kda_decode/DEFAULT.json
+@@ -9,23 +9,54 @@
+     "tdm_store_bufs": 1,
+     "sched_strategy": "max-ilp"
+   },
+-  "t_gt1_seq_heads_geq_3072": {
++  "fused_t1": {
++    "BV": 128,
++    "SK": 8,
++    "num_warps": 4,
++    "num_buffers": 2,
++    "use_tdm_load": true,
++    "sched_strategy": "max-ilp"
++  },
++  "fused_seq_heads_lt_768": {
+     "BV": 128,
+     "SK": 16,
+     "num_warps": 4,
+-    "num_buffers": 2
++    "num_buffers": 2,
++    "use_tdm_load": true,
++    "use_tdm_store": true,
++    "tdm_store_bufs": 2,
++    "sched_strategy": "max-ilp"
++  },
++  "t_gt1_seq_heads_geq_3072": {
++    "BV": 64,
++    "SK": 16,
++    "num_warps": 4,
++    "num_buffers": 2,
++    "use_tdm_load": true,
++    "use_tdm_store": true
+   },
+   "t_gt1_seq_heads_geq_384": {
++    "BV": 64,
++    "SK": 16,
++    "num_warps": 4,
++    "num_buffers": 2,
++    "use_tdm_load": true,
++    "use_tdm_store": true
++  },
++  "t_gt1_seq_heads_lt_384": {
+     "BV": 32,
+     "SK": 16,
+-    "num_warps": 1,
+-    "num_buffers": 2
++    "num_warps": 2,
++    "num_buffers": 2,
++    "use_tdm_load": true,
++    "use_tdm_store": true
+   },
+   "t1_seq_heads_256_to_512": {
+-    "BV": 16,
+-    "SK": 32,
++    "BV": 32,
++    "SK": 16,
+     "num_warps": 2,
+-    "num_buffers": 2
++    "num_buffers": 2,
++    "use_tdm_load": true
+   },
+   "t_gt1_default": {
+     "BV": 32,
+@@ -38,5 +69,12 @@
+     "SK": 32,
+     "num_warps": 4,
+     "num_buffers": 2
++  },
++  "t1_seq_heads_gt_512": {
++    "BV": 16,
++    "SK": 16,
++    "num_warps": 1,
++    "num_buffers": 2,
++    "use_tdm_load": true
+   }
+ }
+diff --git a/op_tests/triton_tests/attention/test_kda_k31_shapes.py b/op_tests/triton_tests/attention/test_kda_k31_shapes.py
+new file mode 100644
+index 000000000..f0f4aa0da
+--- /dev/null
++++ b/op_tests/triton_tests/attention/test_kda_k31_shapes.py
+@@ -0,0 +1,161 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""fused_recurrent_kda at Kimi-K3.1 serving shapes (12 / 24 local heads, 32-128
++requests, plain decode and 4-draft verify), which select the tuned gfx1250
++buckets (TDM state load/store), against the plain FP32 recurrence."""
++
++import pytest
++import torch
++
++from aiter.ops.triton.attention.kda import fused_recurrent_kda
++from aiter.ops.triton.utils._triton.arch_info import get_arch
++
++pytestmark = pytest.mark.skipif(
++    get_arch() not in ("gfx1250", "gfx1250-strict"), reason="gfx1250 tuned buckets"
++)
++K = V = 128
++LB = -5.0
++DEV = "cuda"
++
++
++def _ref(S, q, k, v, a, b, A_log, dt_bias):
++    """S [H, V, K]; inputs [T, H, *]; returns o [T, H, V] and the state after each token."""
++    kf = k.float() * torch.rsqrt((k.float() ** 2).sum(-1, keepdim=True) + 1e-6)
++    qf = (
++        q.float() * torch.rsqrt((q.float() ** 2).sum(-1, keepdim=True) + 1e-6) * K**-0.5
++    )
++    g = LB * torch.sigmoid(
++        A_log.exp().view(1, -1, 1) * (a.float() + dt_bias.view(1, -1, K))
++    )
++    beta = torch.sigmoid(b.float())
++    outs, states = [], []
++    for t in range(q.shape[0]):
++        S = S * g[t].exp()[:, None, :]
++        vn = (v[t].float() - torch.einsum("hvk,hk->hv", S, kf[t])) * beta[t][:, None]
++        S = S + vn[:, :, None] * kf[t][:, None, :]
++        outs.append(torch.einsum("hvk,hk->hv", S, qf[t]))
++        states.append(S)
++    return torch.stack(outs), states
++
++
++@pytest.mark.parametrize("H", [12, 24])
++@pytest.mark.parametrize("N", [32, 64, 128])
++@pytest.mark.parametrize("T", [1, 5])
++def test_k31_paged(H, N, T):
++    torch.manual_seed(H * 1000 + N * 10 + T)
++    tok = N * T
++    q, k, v, a = (
++        torch.randn(1, tok, H, K, device=DEV, dtype=torch.bfloat16) for _ in range(4)
++    )
++    b = torch.randn(1, tok, H, device=DEV, dtype=torch.bfloat16)
++    A_log = torch.log(torch.empty(H, device=DEV).uniform_(1, 16))
++    dt_bias = torch.randn(H * K, device=DEV)
++    slots = N * T + 8
++    pool = torch.randn(slots, H, V, K, device=DEV) * 0.1
++    ref_pool = pool.clone()
++    perm = (torch.randperm(slots - 1, device=DEV)[: N * T] + 1).int()
++    idx = perm.view(N, T) if T > 1 else perm
++    acc = (
++        torch.randint(1, T + 1, (N,), device=DEV, dtype=torch.int32) if T > 1 else None
++    )
++    cu = torch.arange(0, tok + 1, T, device=DEV, dtype=torch.int32)
++    out = torch.empty_like(v)
++    fused_recurrent_kda(
++        q=q,
++        k=k,
++        v=v,
++        g=a,
++        beta=b,
++        A_log=A_log,
++        dt_bias=dt_bias,
++        initial_state=pool,
++        inplace_final_state=True,
++        cu_seqlens=cu,
++        ssm_state_indices=idx,
++        num_accepted_tokens=acc,
++        use_qk_l2norm_in_kernel=True,
++        use_gate_in_kernel=True,
++        use_beta_sigmoid_in_kernel=True,
++        lower_bound=LB,
++        pad_slot_guard=True,
++        out=out,
++    )
++    touched = torch.zeros(slots, dtype=torch.bool, device=DEV)
++    for n in range(N):
++        row = idx[n].tolist() if T > 1 else [int(idx[n])]
++        seed = row[int(acc[n]) - 1] if T > 1 else row[0]
++        s, e = n * T, (n + 1) * T
++        ro, states = _ref(
++            ref_pool[seed],
++            q[0, s:e],
++            k[0, s:e],
++            v[0, s:e],
++            a[0, s:e],
++            b[0, s:e],
++            A_log,
++            dt_bias,
++        )
++        err = (out[0, s:e].float() - ro).norm() / ro.norm()
++        assert err < 1e-2, f"o[{n}] err {err:.2e}"
++        for t in range(T):
++            got = pool[row[t]]
++            serr = (got - states[t]).norm() / states[t].norm()
++            assert serr < 1e-4, f"state[{n},{t}] err {serr:.2e}"
++            touched[row[t]] = True
++    assert torch.equal(pool[~touched], ref_pool[~touched]), "wrote outside its slots"
++
++
++@pytest.mark.parametrize("H", [12, 24])
++@pytest.mark.parametrize("N", [32, 128])
++def test_k31_fused_decode_bucket(H, N):
++    """The tuned fused one-token bucket matches the long-standing fused one
++    (conv + recurrence + gated RMSNorm, vLLM's entry)."""
++    from aiter.ops.triton.attention.kda import fused_recurrent_kda_packed_decode
++
++    torch.manual_seed(H + N)
++    mixed = torch.randn(N, 3 * H * K, device=DEV, dtype=torch.bfloat16)
++    g = torch.randn(N, H, K, device=DEV, dtype=torch.bfloat16)
++    b = torch.randn(N, H, device=DEV, dtype=torch.bfloat16)
++    og = torch.randn(N, H, V, device=DEV, dtype=torch.bfloat16)
++    A_log = torch.log(torch.empty(H, device=DEV).uniform_(1, 16))
++    dt_bias = torch.randn(H * K, device=DEV)
++    cw = (torch.randn(3, 4, H * K, device=DEV) * 0.3).bfloat16()
++    nw = torch.rand(V, device=DEV, dtype=torch.bfloat16) + 0.5
++    pool = torch.randn(N + 4, H, V, K, device=DEV) * 0.1
++    cs = (torch.randn(N + 4, 3 * H * K, 3, device=DEV) * 0.3).bfloat16()
++    idx = (torch.randperm(N + 3, device=DEV)[:N] + 1).int()
++    old = {
++        "BV": 128,
++        "SK": 16,
++        "num_warps": 4,
++        "num_buffers": 2,
++        "use_tdm_load": True,
++        "use_tdm_store": True,
++        "tdm_store_bufs": 1,
++        "sched_strategy": "max-ilp",
++    }
++    res = []
++    for cfg in (None, old):
++        p, c = pool.clone(), cs.clone()
++        out = torch.empty(N, H, V, device=DEV, dtype=torch.bfloat16)
++        fused_recurrent_kda_packed_decode(
++            mixed,
++            g,
++            b,
++            A_log,
++            dt_bias,
++            LB,
++            p,
++            idx,
++            c,
++            cw,
++            og,
++            nw,
++            1e-5,
++            out,
++            config=cfg,
++        )
++        res.append((out.float(), p, c))
++    torch.testing.assert_close(res[0][0], res[1][0], atol=2e-2, rtol=2e-2)
++    torch.testing.assert_close(res[0][1], res[1][1], atol=1e-5, rtol=1e-4)
++    assert torch.equal(res[0][2], res[1][2])
+-- 
+2.43.0
+

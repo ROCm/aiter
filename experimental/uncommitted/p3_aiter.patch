@@ -1,0 +1,376 @@
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py
+index 4a0295e79..29427e479 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py
+@@ -128,6 +128,32 @@ def _gather(j, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs):
+     tdm.async_gather(tail, row, tail_bufs.index(nb))
+ 
+ 
++@gluon.jit
++def _issue_tile(
++    jn, pend, slot_bufs, slot_desc, tile_start, num_iters, kv_desc, tail_desc,
++    kv_bufs, tail_bufs, bt_row, max_blocks, blk_rows, num_slots,
++    SLOT_L: gl.constexpr, BS: gl.constexpr, IDENT_ROWS: gl.constexpr,
++    LANE_MAP: gl.constexpr, REQ_TOPK: gl.constexpr,
++):  # fmt: skip
++    """Slot load of tile jn + 1 (+ REQ_TOPK) and the gather of tile jn."""
++    NSLOT: gl.constexpr = slot_bufs.shape[0]
++    BLOCK_K: gl.constexpr = slot_bufs.shape[2]
++    if REQ_TOPK:
++        row = _req_rows(pend, max_blocks, blk_rows, BS, SLOT_L)
++        pend = _req_lookup(slot_bufs.index((jn + 1) % NSLOT), bt_row, max_blocks, BS)
++    else:
++        row = _slot_rows(
++            slot_bufs.index(jn % NSLOT), blk_rows, num_slots, SLOT_L, BS,
++            IDENT_ROWS, LANE_MAP,
++        )  # fmt: skip
++    jf = jn + 1 + REQ_TOPK
++    tdm.async_load(
++        slot_desc, [0, (tile_start + jf) * BLOCK_K], slot_bufs.index(jf % NSLOT)
++    )
++    _gather(jn, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs)
++    return pend
++
++
+ @gluon.jit
+ def _q_load(nope_row, pe_row, h0, stride_h, pe_stride_h, H: gl.constexpr, BLOCK_H: gl.constexpr):
+     """bf16 Q as nine [BLOCK_H, 64] groups (eight NoPE, one RoPE), issued early."""
+@@ -237,6 +263,7 @@ def _pa_decode_sparse_fp8(
+     qpe_stride_t=0,
+     qpe_stride_h=0,
+     Q_BF16: gl.constexpr = False,
++    LATE_GATHER: gl.constexpr = False,
+ ):
+     """fp8_k3_mla_640 sparse MLA, one wave per (query, head block, KV split).
+ 
+@@ -393,6 +420,7 @@ def _pa_decode_sparse_fp8(
+                 IDENT_ROWS, LANE_MAP,
+             )  # fmt: skip
+         _gather(j, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs)
++    pend = 0
+     if REQ_TOPK:
+         pend = _req_lookup(
+             slot_bufs.index(NBUF - 1), bt_row, max_blocks, MAIN_BLOCK_SIZE
+@@ -433,21 +461,12 @@ def _pa_decode_sparse_fp8(
+         tdm.async_wait(2)
+         if NW > 1:  # all shares of tile i landed; tile i - 1 and its table are free
+             gl.barrier()
+-        jn = i + NBUF - 1
+-        if REQ_TOPK:
+-            row = _req_rows(pend, max_blocks, blk_rows, MAIN_BLOCK_SIZE, SLOT_L)
+-            nxt = slot_bufs.index((jn + 1) % NSLOT)
+-            pend = _req_lookup(nxt, bt_row, max_blocks, MAIN_BLOCK_SIZE)
+-        else:
+-            row = _slot_rows(
+-                slot_bufs.index(jn % NSLOT), blk_rows, num_slots, SLOT_L,
+-                MAIN_BLOCK_SIZE, IDENT_ROWS, LANE_MAP,
++        if not LATE_GATHER:
++            pend = _issue_tile(
++                i + NBUF - 1, pend, slot_bufs, slot_desc, tile_start, num_iters,
++                kv_desc, tail_desc, kv_bufs, tail_bufs, bt_row, max_blocks, blk_rows,
++                num_slots, SLOT_L, MAIN_BLOCK_SIZE, IDENT_ROWS, LANE_MAP, REQ_TOPK,
+             )  # fmt: skip
+-        jf = jn + 1 + REQ_TOPK
+-        tdm.async_load(
+-            slot_desc, [0, (tile_start + jf) * BLOCK_K], slot_bufs.index(jf % NSLOT)
+-        )
+-        _gather(jn, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs)
+ 
+         kbuf = kv_bufs.index(i % NBUF)
+         tbuf = tail_bufs.index(i % NBUF)
+@@ -460,6 +479,12 @@ def _pa_decode_sparse_fp8(
+         kr_sc = sbuf.slice(16, 4, dim=1).load(KS_L)
+         s = gl.amd.gfx1250.wmma_scaled(q_r, q_r_sc, "e4m3", kr, kr_sc, "e4m3", s)
+         s = qk_scale * s
++        if LATE_GATHER:  # past QK the TDM queue has drained: fewer issue stalls
++            pend = _issue_tile(
++                i + NBUF - 1, pend, slot_bufs, slot_desc, tile_start, num_iters,
++                kv_desc, tail_desc, kv_bufs, tail_bufs, bt_row, max_blocks, blk_rows,
++                num_slots, SLOT_L, MAIN_BLOCK_SIZE, IDENT_ROWS, LANE_MAP, REQ_TOPK,
++            )  # fmt: skip
+         if HAS_INVALID:
+             slot = slot_bufs.index(i % NSLOT).reshape([BLOCK_K]).load(SLOT_L)
+             k = (tile_start + i) * BLOCK_K + gl.arange(0, BLOCK_K, layout=SLOT_L)
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/moe_op_gemm_a8w4.py b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/moe_op_gemm_a8w4.py
+index b090bffd3..ae678a125 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/moe/moe_op_gemm_a8w4.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/moe/moe_op_gemm_a8w4.py
+@@ -3111,6 +3111,8 @@ def _moe_gemm_a8w4_prefill_omar(
+     # Keep the gather row indices in LDS and re-read them for each gather: they
+     # take one register per row otherwise.
+     GATHER_IDX_LDS: gl.constexpr = False,
++    # XG: a tile with at most BLOCK_M / XG real rows runs a row-group-0-only K loop (same bits)
++    XG1_TAIL: gl.constexpr = False,
+     T_SHARED_LAYOUT_X: gl.constexpr = None,
+     T_SHARED_LAYOUT_X_SCALES: gl.constexpr = None,
+     T_X_GATHER_IDX_LAYOUT: gl.constexpr = None,
+@@ -5160,7 +5162,147 @@ def _moe_gemm_a8w4_prefill_omar(
+                 )
+                 # A tile with at most half its rows real (an expert's short last tile)
+                 # runs a half-size K loop: one branch per tile, none inside the loops.
+-                if M - BLOCK_M * block_id <= 2 * XG_ROWS:
++                # A tile with at most a quarter of its rows real runs row group 0 only.
++                if XG1_TAIL and M - BLOCK_M * block_id <= XG_ROWS:
++                    for k in range(num_k_iter):
++                        # Same pipeline with row group 0 only.
++                        cur = k % NUM_BUFFERS
++                        nxt = (k + 1) % NUM_BUFFERS
++                        xg_c = k % XG_XMOD
++                        xg_n = (k + 1) % XG_XMOD
++                        xs_cur = k % XS_MOD
++                        xs_nxt = (k + 1) % XS_MOD
++                        wb_w, wb_ws = _omar_load_w_half(
++                            w_buffer.index(cur * 2 + 1),
++                            w_scales_buffer.index(cur),
++                            1,
++                            BLOCK_N,
++                            BLOCK_K,
++                            MX_SCALE_BLOCK_K,
++                            PRESHUFFLED,
++                            SWIZZLE_MX_SCALE,
++                            PRESHUFFLE_FACTOR,
++                            SPLIT_SCALE_KWIDTH,
++                            DOT_LAYOUT_W,
++                            W_SCALES_HALF_LAYOUT,
++                        )
++                        acc0 = gl.amd.gfx1250.wmma_scaled(
++                            xc_x, xc_xs, "e4m3", wa_w, wa_ws, "e2m1", acc0
++                        )
++                        xc_x, xc_xs = _omar_load_x_group(
++                            XG_X.index(xg_c),
++                            XS_HALF_SRC.index(xs_cur),
++                            1,
++                            0,
++                            XG_ROWS,
++                            BLOCK_K,
++                            MX_SCALE_BLOCK_K,
++                            DOT_LAYOUT_X,
++                            XG_XS_LAYOUT,
++                        )
++                        acc0 = gl.amd.gfx1250.wmma_scaled(
++                            xc_x, xc_xs, "e4m3", wb_w, wb_ws, "e2m1", acc0
++                        )
++                        # Every read of slot cur is issued: refill it with tile k + NUM_BUFFERS
++                        # (disabled for the last tiles), then wait for tile k + 1.
++                        issue_now = k < num_k_iter - NUM_BUFFERS
++                        if FOLD_TAIL:
++                            if fold_on & issue_now:
++                                if GATHER_IDX_LDS:
++                                    gt_now = gt_buffer.reshape((FOLD_TAIL,)).load(
++                                        layout=T_X_GATHER_IDX_LAYOUT
++                                    )
++                                else:
++                                    gt_now = offs_t
++                                gl.amd.gfx1250.tdm.async_gather(
++                                    xt_desc, gt_now, xt_buffer.index(cur)
++                                )
++                                xt_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
++                                    xt_desc,
++                                    add_offsets=[0, BLOCK_K],
++                                    clamp_bounds=CLAMP_BOUNDS,
++                                )
++                                xst_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
++                                    xst_desc,
++                                    add_offsets=[0, MX_SCALE_BLOCK_K],
++                                    clamp_bounds=CLAMP_BOUNDS,
++                                )
++                        if GatherIndx is None:
++                            gi_now = off_x_m
++                        elif GATHER_IDX_LDS:
++                            gi_now = gi_buffer.reshape((BLOCK_M,)).load(
++                                layout=X_GATHER_IDX_LAYOUT
++                            )
++                        else:
++                            gi_now = offs_x_m
++                        _omar_issue_stage(
++                            x_desc,
++                            w_desc,
++                            w_scales_desc,
++                            x_scales_desc,
++                            gi_now,
++                            off_x_m,
++                            off_w_n,
++                            off_w_n_scale,
++                            XG_X.index(xg_c),
++                            w_buffer.index(cur * 2),
++                            w_buffer.index(cur * 2 + 1),
++                            w_scales_buffer.index(cur),
++                            XG_X.index(xg_c),
++                            issue_now,
++                            GatherIndx is not None,
++                            W_BOX_K,
++                            IS_W1,
++                            IS_W2,
++                            False,
++                            not X_RES,
++                            FUSE_W_SCALES and SPLIT_K_PIPELINE,
++                            IS_W3,
++                        )
++                        x_desc, w_desc, w_scales_desc, x_scales_desc = (
++                            _omar_advance_stage(
++                                x_desc,
++                                w_desc,
++                                w_scales_desc,
++                                x_scales_desc,
++                                BLOCK_K,
++                                PACKED_BLOCK_K_W,
++                                PACKED_MX_BLOCK,
++                                MX_SCALE_BLOCK_K,
++                                CLAMP_BOUNDS,
++                            )
++                        )
++                        if k >= num_k_iter - NUM_BUFFERS:
++                            # No tile was requested: every load in flight belongs to a tile
++                            # the loop still needs.
++                            gl.amd.gfx1250.tdm.async_wait(0)
++                        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 1) * TDM_OPS_TILE)
++                        wa_w, wa_ws = _omar_load_w_half(
++                            w_buffer.index(nxt * 2),
++                            w_scales_buffer.index(nxt),
++                            0,
++                            BLOCK_N,
++                            BLOCK_K,
++                            MX_SCALE_BLOCK_K,
++                            PRESHUFFLED,
++                            SWIZZLE_MX_SCALE,
++                            PRESHUFFLE_FACTOR,
++                            SPLIT_SCALE_KWIDTH,
++                            DOT_LAYOUT_W,
++                            W_SCALES_HALF_LAYOUT,
++                        )
++                        xc_x, xc_xs = _omar_load_x_group(
++                            XG_X.index(xg_n),
++                            XS_HALF_SRC.index(xs_nxt),
++                            0,
++                            0,
++                            XG_ROWS,
++                            BLOCK_K,
++                            MX_SCALE_BLOCK_K,
++                            DOT_LAYOUT_X,
++                            XG_XS_LAYOUT,
++                        )
++                elif M - BLOCK_M * block_id <= 2 * XG_ROWS:
+                     for k in range(num_k_iter):
+                         # Same pipeline with row groups 0 and 1 only.
+                         cur = k % NUM_BUFFERS
+diff --git a/aiter/ops/triton/attention/sparse_mla.py b/aiter/ops/triton/attention/sparse_mla.py
+index ad7a00a6f..06a466bd6 100644
+--- a/aiter/ops/triton/attention/sparse_mla.py
++++ b/aiter/ops/triton/attention/sparse_mla.py
+@@ -697,6 +697,7 @@ def _forward_k3_640(
+         qpe_stride_t=0 if q_pe is None else q_pe.stride(0),
+         qpe_stride_h=0 if q_pe is None else q_pe.stride(1),
+         Q_BF16=q_pe is not None,
++        LATE_GATHER=kv_splits == 1,  # one-split (prefill) launches: 1-2.5% faster, same bits
+         waves_per_eu=1,
+         num_ctas=1,
+     )
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/moe/routing/DEFAULT.json b/aiter/ops/triton/configs/gfx1250/gluon/moe/routing/DEFAULT.json
+index 6be35022d..2ac159a5b 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/moe/routing/DEFAULT.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/moe/routing/DEFAULT.json
+@@ -2,8 +2,9 @@
+   "8": {"decode": 1, "num_warps": 8, "R": 8, "nc64": false},
+   "128": {"decode": 2, "num_warps": 4, "R": 4, "sort_warps": 16},
+   "256": {"decode": 2, "num_warps": 4, "R": 4, "sort_warps": 32},
+-  "1024": {"decode": 3, "num_warps": 4, "R": 4, "sort_warps": 8, "cb": 64, "qpt": 4},
+-  "4096": {"decode": 3, "num_warps": 4, "R": 4, "sort_warps": 16, "cb": 128, "qpt": 16},
+-  "16384": {"decode": 3, "num_warps": 4, "R": 4, "sort_warps": 16, "cb": 256, "qpt": 16},
++  "1024": {"decode": 3, "num_warps": 4, "R": 4, "sort_warps": 8, "cb": 64, "qpt": 1},
++  "4096": {"decode": 3, "num_warps": 4, "R": 4, "sort_warps": 16, "cb": 128, "qpt": 1},
++  "8192": {"decode": 3, "num_warps": 4, "R": 4, "sort_warps": 16, "cb": 256, "qpt": 2},
++  "16384": {"decode": 3, "num_warps": 4, "R": 4, "sort_warps": 16, "cb": 256, "qpt": 4},
+   "1048576": {"num_warps": 16, "R": 16, "min_rows": 1, "max_progs": 256, "min_progs": 256}
+ }
+diff --git a/aiter/ops/triton/moe/moe_op_gemm_a8w4.py b/aiter/ops/triton/moe/moe_op_gemm_a8w4.py
+index 4c37398fe..63a226817 100644
+--- a/aiter/ops/triton/moe/moe_op_gemm_a8w4.py
++++ b/aiter/ops/triton/moe/moe_op_gemm_a8w4.py
+@@ -641,6 +641,8 @@ def moe_gemm_a8w4(
+     # "omar" only, SiTU + MXFP8 direct store. The epilogue runs as a loop over
+     # 16-row chunks staged in LDS (smaller kernel).
+     loop_epilogue: bool = False,
++    # "omar" only, with xg: tiles with at most block_m / xg real rows run row group 0 only.
++    xg1_tail: bool = False,
+     # "omar" only, with split_k_pipeline. Load x from global memory straight into
+     # registers instead of through a TDM gather and LDS.
+     x_direct: bool = False,
+@@ -1118,6 +1120,7 @@ def moe_gemm_a8w4(
+                 "X_ASYNC_COPY": x_async_copy,
+                 "UNIFIED_K_LOOP": unified_k_loop,
+                 "GATHER_IDX_LDS": gather_idx_lds,
++                "XG1_TAIL": bool(xg1_tail),
+                 "LOOP_EPILOGUE": bool(loop_epilogue),
+                 # loop_epilogue = True means 16-row chunks; an int gives the rows.
+                 "LOOP_EPILOGUE_ROWS": (
+diff --git a/op_tests/triton_tests/attention/test_sparse_mla_k3_640.py b/op_tests/triton_tests/attention/test_sparse_mla_k3_640.py
+index 27b738164..9af942daa 100644
+--- a/op_tests/triton_tests/attention/test_sparse_mla_k3_640.py
++++ b/op_tests/triton_tests/attention/test_sparse_mla_k3_640.py
+@@ -293,3 +293,22 @@ def test_lse(kv_splits):
+     assert torch.equal(lse == float("-inf"), dead) and (out[dead] == 0).all()
+     assert ((lse - ref_lse)[~dead].abs() <= 2e-4 * mag[~dead] + 1e-5).all()
+     assert torch.equal(out, run(q, cache, indptr, indices, **kw)[0])
++
++
++def test_late_gather_same_bits(monkeypatch):
++    """One-split launches issue the next gather after QK: the bits of the loop-top issue."""
++    from aiter.ops.triton.attention import sparse_mla as sm
++
++    lens = [min(i + 1, 2048) for i in range(300)]
++    q, cache, indptr, indices, ref = make_case(len(lens), 24, lens, seed=7)
++    late = run(q, cache, indptr, indices, kv_splits=1)[0]
++    kern = sm._pa_decode_sparse_fp8_gfx1250
++
++    class Early:
++        def __getitem__(self, grid):
++            return lambda *a, **kw: kern[grid](*a, **{**kw, "LATE_GATHER": False})
++
++    monkeypatch.setattr(sm, "_pa_decode_sparse_fp8_gfx1250", Early())
++    early = run(q, cache, indptr, indices, kv_splits=1)[0]
++    assert torch.equal(late.view(torch.int16), early.view(torch.int16))
++    assert_attn_close(late, ref)
+diff --git a/op_tests/triton_tests/moe/test_moe_gemm_a8w4.py b/op_tests/triton_tests/moe/test_moe_gemm_a8w4.py
+index 21607f434..db7183d15 100644
+--- a/op_tests/triton_tests/moe/test_moe_gemm_a8w4.py
++++ b/op_tests/triton_tests/moe/test_moe_gemm_a8w4.py
+@@ -406,3 +406,39 @@ def test_routing_sigmoid_decode(n_tokens, ties):
+         outs.append([rd.gate_scal, rd.expt_hist, rd.topk_ids, ed.token_offs_raw, ed.token_offs_pad, ed.block_pid_map, *rest])
+     for a, b in zip(*outs):
+         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
++
++
++@pytest.mark.parametrize("n_tokens", [300, 2048])
++def test_omar_xg1_tail_same_bits(n_tokens):
++    # GEMM1 (gather, SiTU, MXFP8 out): tiles with at most a quarter of their rows real
++    # run row group 0 only (xg1_tail); the output must not move by a bit.
++    from aiter.ops.triton.moe.quant_moe import downcast_to_mxfp8_rows
++
++    if get_arch() not in ("gfx1250", "gfx1250-strict"):
++        pytest.skip("gfx1250 only")
++    E, D, inter, dev = 64, 3584, 768, "cuda"
++    torch.manual_seed(0)
++    weights = prepare_moe_a8w4_weights(
++        torch.randint(0, 256, (E, 2 * inter, D // 2), dtype=torch.uint8, device=dev),
++        torch.randint(119, 122, (E, 2 * inter, D // 32), dtype=torch.uint8, device=dev),
++        torch.randint(0, 256, (E, D, inter // 2), dtype=torch.uint8, device=dev),
++        torch.randint(119, 122, (E, D, inter // 32), dtype=torch.uint8, device=dev),
++    )
++    x = torch.randn((n_tokens, D), device=dev).to(torch.bfloat16)
++    logits = torch.randn((n_tokens, E), device=dev)
++    logits[:, : E // 2] -= 3.0  # half the experts get short tiles
++    rd, gi, _ = routing_sigmoid(logits, 16, renorm=True, block_m=128, low_id_ties=True)
++    xq, xs = downcast_to_mxfp8_rows(x, torch.float8_e4m3fn, pow2_scale=True)
++    outs = []
++    for xg1_tail in (False, True):
++        outs.append(
++            moe_gemm_a8w4(
++                xq, weights["w13"], xs, weights["w13_scale"], routing_data=rd,
++                gather_indx=gi, swizzle_mx_scale="GFX1250_SCALE", preshuffled=True,
++                apply_situ=True, situ_beta=4.0, situ_linear_beta=25.0, out_mx_quant=True,
++                x_scale_tdm=True, prefill_variant="omar", omar_auto=True, xg1_tail=xg1_tail,
++            )
++        )  # fmt: skip
++    assert int(((rd.expt_hist % 128 > 0) & (rd.expt_hist % 128 <= 32)).sum()) > 0
++    for a, b in zip(*outs):
++        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))

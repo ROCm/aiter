@@ -1,0 +1,466 @@
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/fusions/attn_res.py b/aiter/ops/triton/_gluon_kernels/gfx1250/fusions/attn_res.py
+index e78d5fb85..2814dabb6 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/fusions/attn_res.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/fusions/attn_res.py
+@@ -47,6 +47,8 @@ def _issue_plain(
+     PS: gl.constexpr,
+     PW: gl.constexpr,
+     smem_layout: gl.constexpr,
++    RS: gl.constexpr = (0,),
++    RG: gl.constexpr = (1,),
+ ):
+     # Columns >= HIDDEN are out of bounds for TDM and arrive as zeros.
+     desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+@@ -58,16 +60,19 @@ def _issue_plain(
+             delta_ptr, [T, HIDDEN], [stride_delta_m, 1], [1, BD], smem_layout
+         )
+         gl.amd.gfx1250.tdm.async_load(desc, [tok, 0], dbuf.index(slot))
+-    # Blocks: one [NBP, PW[i]] TDM tile per column piece, rows >= n arrive as zeros.
+-    for i in gl.static_range(len(PW) * (NUM_BLOCKS > 0)):
+-        desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+-            blocks_ptr + tok.to(gl.int64) * stride_block_m,
+-            [NUM_BLOCKS, HIDDEN],
+-            [HIDDEN, 1],
+-            [NBP, PW[i]],
+-            smem_layout,
+-        )
+-        gl.amd.gfx1250.tdm.async_load(desc, [0, PS[i]], bbuf[i].index(slot))
++    # Blocks: one [RG[g], PW[i]] TDM tile per row group and column piece, rows >= n are zeros.
++    for g in gl.static_range(len(RG) * (NUM_BLOCKS > 0)):
++        for i in gl.static_range(len(PW)):
++            desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
++                blocks_ptr + tok.to(gl.int64) * stride_block_m + RS[g] * HIDDEN,
++                [NUM_BLOCKS - RS[g], HIDDEN],
++                [HIDDEN, 1],
++                [RG[g], PW[i]],
++                smem_layout,
++            )
++            gl.amd.gfx1250.tdm.async_load(
++                desc, [0, PS[i]], bbuf[g * len(PW) + i].index(slot)
++            )
+ 
+ 
+ @gluon.jit(repr=_plain_repr)
+@@ -106,12 +111,17 @@ def _attn_res_kernel(
+     NUM_WARPS: gl.constexpr,
+     EARLY: gl.constexpr,  # NSLOT=1 only: free the slot after pass B and issue token k + 1 there
+     UB: gl.constexpr = 0,  # 1: no explicit CTA barriers (compiler-inserted ones only)
++    RS: gl.constexpr = (0,),  # block rows in power-of-two groups: start rows ...
++    RG: gl.constexpr = (1,),  # ... and row counts (the last group may pass NUM_BLOCKS)
++    RELOAD_W: gl.constexpr = 0,  # 1: weights re-read per token, not held in VGPRs
++    REREAD_B: gl.constexpr = 0,  # 1: a barrier between the passes, so pass B re-reads the blocks
+ ):
+     pid = gl.program_id(0)
+     grid = gl.num_programs(0)
+     n_tok = gl.cdiv(T - pid, grid)  # this CTA owns tokens pid, pid + grid, ...
+ 
+-    L: gl.constexpr = 1 + HAS_DELTA + (NUM_BLOCKS > 0) * len(PW)  # TDM ops per token
++    # TDM ops per token
++    L: gl.constexpr = 1 + HAS_DELTA + (NUM_BLOCKS > 0) * len(PW) * len(RG)
+     # [rows, C] chunk: a lane holds EPL contiguous columns of every row; waves tile the columns.
+     layout: gl.constexpr = gl.BlockedLayout([NBP, EPL], [1, 32], [1, NUM_WARPS], [1, 0])
+     smem_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
+@@ -125,9 +135,12 @@ def _attn_res_kernel(
+         if HAS_DELTA
+         else pbuf
+     )
+-    bbuf = ()  # per piece: [slot, NBP, PW]
+-    for i in gl.static_range(len(PW) * (NUM_BLOCKS > 0)):
+-        bbuf += (gl.allocate_shared_memory(dtype, [NSLOT, NBP, PW[i]], smem_layout),)
++    bbuf = ()  # per row group and piece: [slot, RG, PW]
++    for g in gl.static_range(len(RG) * (NUM_BLOCKS > 0)):
++        for i in gl.static_range(len(PW)):
++            bbuf += (
++                gl.allocate_shared_memory(dtype, [NSLOT, RG[g], PW[i]], smem_layout),
++            )
+ 
+     if NSLOT == 2:
+         _issue_plain(
+@@ -151,13 +164,15 @@ def _attn_res_kernel(
+             PS,
+             PW,
+             smem_layout,
++            RS,
++            RG,
+         )
+ 
+     cols = gl.arange(0, C, layout=gl.SliceLayout(0, layout))[None, :]
+     rows = gl.arange(0, NBP, layout=gl.SliceLayout(1, layout))[:, None]
+     w = ()  # norm_weight * qk_weight, per chunk
+     ow = ()  # output norm weight, per chunk
+-    for c in gl.static_range(NCH):
++    for c in gl.static_range(NCH * (1 - RELOAD_W)):
+         cc = c * C + cols
+         if NUM_BLOCKS > 0:
+             wc = gl.load(norm_weight_ptr + cc, mask=cc < HIDDEN, other=0.0).to(
+@@ -197,6 +212,8 @@ def _attn_res_kernel(
+             PS,
+             PW,
+             smem_layout,
++            RS,
++            RG,
+         )
+     for k in range(n_tok):
+         tok64 = (pid + k * grid).to(gl.int64)
+@@ -228,6 +245,8 @@ def _attn_res_kernel(
+                 PS,
+                 PW,
+                 smem_layout,
++                RS,
++                RG,
+             )
+             gl.amd.gfx1250.tdm.async_wait(0)
+         elif k + 1 < n_tok:
+@@ -253,6 +272,8 @@ def _attn_res_kernel(
+                 PS,
+                 PW,
+                 smem_layout,
++                RS,
++                RG,
+             )
+             gl.amd.gfx1250.tdm.async_wait(L)
+         else:
+@@ -264,8 +285,11 @@ def _attn_res_kernel(
+         p = ()
+         dot_p = gl.zeros([1, C], gl.float32, layout)
+         sq_p = gl.zeros([1, C], gl.float32, layout)
+-        dot_b = gl.zeros([NBP, C], gl.float32, layout)
+-        sq_b = gl.zeros([NBP, C], gl.float32, layout)
++        dot_b = ()
++        sq_b = ()
++        for g in gl.static_range(len(RG)):
++            dot_b += (gl.zeros([RG[g], C], gl.float32, layout),)
++            sq_b += (gl.zeros([RG[g], C], gl.float32, layout),)
+         for i in gl.static_range(len(PW)):
+             for j in gl.static_range(min(PW[i], NCH * C - PS[i]) // C):
+                 cc = PS[i] + j * C + cols
+@@ -292,28 +316,48 @@ def _attn_res_kernel(
+                 pc = pc.to(gl.float32)
+                 p += (pc,)
+                 if NUM_BLOCKS > 0:
+-                    v = (
+-                        bbuf[i]
+-                        .index(slot)
+-                        .slice(j * C, C, 1)
+-                        .load(layout)
+-                        .to(gl.float32)
+-                    )
+-                    dot_p = gl.fma(pc, w[PS[i] // C + j], dot_p)
++                    if RELOAD_W:
++                        wcur = gl.load(
++                            norm_weight_ptr + cc, mask=cc < HIDDEN, other=0.0
++                        ).to(gl.float32)
++                        if qk_weight_ptr is not None:
++                            wcur = wcur * gl.load(
++                                qk_weight_ptr + cc, mask=cc < HIDDEN, other=0.0
++                            ).to(gl.float32)
++                    else:
++                        wcur = w[PS[i] // C + j]
++                    dot_p = gl.fma(pc, wcur, dot_p)
+                     sq_p = gl.fma(pc, pc, sq_p)
+-                    dot_b = gl.fma(v, w[PS[i] // C + j], dot_b)
+-                    sq_b = gl.fma(v, v, sq_b)
++                    nd = ()
++                    ns = ()
++                    for g in gl.static_range(len(RG)):
++                        v = (
++                            bbuf[g * len(PW) + i]
++                            .index(slot)
++                            .slice(j * C, C, 1)
++                            .load(layout)
++                            .to(gl.float32)
++                        )
++                        nd += (gl.fma(v, wcur, dot_b[g]),)
++                        ns += (gl.fma(v, v, sq_b[g]),)
++                    dot_b = nd
++                    sq_b = ns
+ 
+         if NUM_BLOCKS > 0:
+             # One cross-wave exchange per statistic, then the whole softmax is lane-local.
+             logit_p = gl.sum(dot_p, axis=1, keep_dims=True) * gl.rsqrt(
+                 gl.sum(sq_p, axis=1, keep_dims=True) * (1.0 / HIDDEN) + eps
+             )
+-            logit_b = gl.sum(dot_b, axis=1, keep_dims=True) * gl.rsqrt(
+-                gl.sum(sq_b, axis=1, keep_dims=True) * (1.0 / HIDDEN) + eps
+-            )
+-            if NBP > NUM_BLOCKS:
+-                logit_b = gl.where(rows < NUM_BLOCKS, logit_b, float("-inf"))
++            # Per-group row logits into the [NBP, 1] column (padding rows -inf).
++            logit_b = gl.full([NBP, 1], float("-inf"), gl.float32, layout)
++            for g in gl.static_range(len(RG)):
++                lg = gl.sum(dot_b[g], axis=1, keep_dims=True) * gl.rsqrt(
++                    gl.sum(sq_b[g], axis=1, keep_dims=True) * (1.0 / HIDDEN) + eps
++                )
++                for r in gl.static_range(min(RG[g], NUM_BLOCKS - RS[g])):
++                    logit_b = gl.where(
++                        rows == RS[g] + r, gl.amd.slice(lg, [1, 1], [r, 0]), logit_b
++                    )
+             m = gl.maximum(gl.max(logit_b, axis=0, keep_dims=True), logit_p)
+             e_p = gl.exp(logit_p - m)
+             e_b = gl.exp(logit_b - m)
+@@ -321,6 +365,9 @@ def _attn_res_kernel(
+             e_p = e_p * rden
+             e_b = e_b * rden
+ 
++        if REREAD_B:
++            # Without it the compiler keeps pass A's block values live for pass B.
++            gl.barrier()
+         # Pass B: mix with the final weights (blocks re-read from LDS) and output-norm sum.
+         mixed = ()
+         sq_o = gl.zeros([1, C], gl.float32, layout)
+@@ -328,22 +375,23 @@ def _attn_res_kernel(
+             for j in gl.static_range(min(PW[i], NCH * C - PS[i]) // C):
+                 mc = p[PS[i] // C + j]
+                 if NUM_BLOCKS > 0:
+-                    v = (
+-                        bbuf[i]
+-                        .index(slot)
+-                        .slice(j * C, C, 1)
+-                        .load(layout)
+-                        .to(gl.float32)
+-                    )
+                     mc = mc * e_p
+-                    for r in gl.static_range(
+-                        NUM_BLOCKS
+-                    ):  # lane-local FMA chain over the rows
+-                        mc = gl.fma(
+-                            gl.amd.slice(v, [1, C], [r, 0]),
+-                            gl.amd.slice(e_b, [1, 1], [r, 0]),
+-                            mc,
++                    for g in gl.static_range(len(RG)):
++                        v = (
++                            bbuf[g * len(PW) + i]
++                            .index(slot)
++                            .slice(j * C, C, 1)
++                            .load(layout)
++                            .to(gl.float32)
+                         )
++                        for r in gl.static_range(
++                            min(RG[g], NUM_BLOCKS - RS[g])
++                        ):  # lane-local FMA chain over the rows
++                            mc = gl.fma(
++                                gl.amd.slice(v, [1, C], [r, 0]),
++                                gl.amd.slice(e_b, [1, 1], [RS[g] + r, 0]),
++                                mc,
++                            )
+                 if APPLY_OUTPUT_NORM:
+                     sq_o = gl.fma(mc, mc, sq_o)
+                 mixed += (mc,)
+@@ -373,6 +421,8 @@ def _attn_res_kernel(
+                     PS,
+                     PW,
+                     smem_layout,
++                    RS,
++                    RG,
+                 )
+         if APPLY_OUTPUT_NORM:
+             rstd = gl.rsqrt(
+@@ -383,7 +433,14 @@ def _attn_res_kernel(
+         for c in gl.static_range(NCH):
+             oc = mixed[c]
+             if APPLY_OUTPUT_NORM:
+-                oc = oc * rstd * ow[c]
++                if RELOAD_W:
++                    oc = oc * rstd * gl.load(
++                        output_norm_weight_ptr + c * C + cols,
++                        mask=c * C + cols < HIDDEN,
++                        other=0.0,
++                    ).to(gl.float32)
++                else:
++                    oc = oc * rstd * ow[c]
+             if QUANT_MAX > 0:
+                 # Round to bf16 first, like the unquantized output would be.
+                 oc = oc.to(dtype).to(gl.float32)
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/topk/topk_prefill.py b/aiter/ops/triton/_gluon_kernels/gfx1250/topk/topk_prefill.py
+index 359abc215..ed74bfce3 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/topk/topk_prefill.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/topk/topk_prefill.py
+@@ -100,14 +100,19 @@ def _chain(p, V: gl.constexpr, base=0):
+ 
+ 
+ @gluon.jit
+-def _compact(x, thr, base, idx, lst, flag, wid, fval, CAPW: gl.constexpr):
++def _compact(
++    x, thr, base, idx, lst, flag, wid, fval, CAPW: gl.constexpr, WARP_JUNK: gl.constexpr = False
++):
+     """Append x > thr as (x, idx) to the warp's LDS list in (lane, value) order; overflow max-es fval into flag."""
+     m = x > thr
+     slot, nb = _chain(m.to(gl.int32), x.shape[1], base + wid * CAPW)  # absolute slots
+     nb = nb - gl.max(wid, axis=1) * CAPW
+     lane = gl.arange(0, nb.shape[0], layout=nb.type.layout) % 32
+     ent = x.to(gl.uint32, bitcast=True).to(gl.int64) | (idx.to(gl.int64) << 32)
+-    junk = lst.shape[0] // 2 - 64 + lane[:, None]  # a lane's slot for values not kept
++    if WARP_JUNK:  # one junk slot per warp: the values not kept write one LDS address
++        junk = lst.shape[0] // 2 - 64 + wid
++    else:
++        junk = lst.shape[0] // 2 - 64 + lane[:, None]  # a lane's slot for values not kept
+     dst = gl.where(m, gl.minimum(slot, wid * CAPW + (CAPW - 1)), junk)
+     lst64 = lst.reinterpret(
+         gl.int64, [lst.shape[0] // 2], gl.SwizzledSharedLayout(1, 1, 1, [0])
+@@ -553,6 +558,7 @@ def _prune_redo(
+     W: gl.constexpr,
+     CAPW: gl.constexpr,
+     SLACK: gl.constexpr,
++    WARP_JUNK: gl.constexpr = False,
+ ):
+     """A list overflowed on chunk ch: prune the lists (T rises), the overflowed warps redo ch from global memory."""
+     seg_ptr, sm, wid, rb, L, out_row = ctx
+@@ -590,6 +596,7 @@ def _prune_redo(
+             wid[:, None],
+             1 << 30,
+             CAPW,
++            WARP_JUNK,
+         ),
+         tkey,
+     )
+@@ -612,6 +619,7 @@ def _stream(
+     CAPW: gl.constexpr,
+     SLACK: gl.constexpr,
+     IL: gl.constexpr,
++    WARP_JUNK: gl.constexpr = False,
+ ):
+     """Append the row's x > float(tkey) to the warp lists -> (list length, tkey, lossy redo)."""
+     ring, lst, _h, _h2, _s, _s2, _s3, _s4, flag = sm
+@@ -637,7 +645,9 @@ def _stream(
+         )  # read with the chunk (one LDS round trip)
+         x, idx = _load_chunk(ring, ch, L, rb, LX, IL)
+         if fl == ch - 1:  # a list overflowed on the previous chunk
+-            cnt, tkey = _prune_redo(ctx, cnt, prev, tkey, ch - 1, LX, K, W, CAPW, SLACK)
++            cnt, tkey = _prune_redo(
++                ctx, cnt, prev, tkey, ch - 1, LX, K, W, CAPW, SLACK, WARP_JUNK
++            )
+             tt = gl.where(tkey >= 0x80000000, tkey ^ 0x80000000, ~tkey).to(
+                 gl.float32, bitcast=True
+             )
+@@ -646,11 +656,15 @@ def _stream(
+             # reloaded: not kept live across the prune
+             x, idx = _load_chunk(ring, ch, L, rb, LX, IL)
+         prev = cnt
+-        cnt = _compact(x, tt, cnt[:, None], idx, lst, flag, wid[:, None], ch, CAPW)
++        cnt = _compact(
++            x, tt, cnt[:, None], idx, lst, flag, wid[:, None], ch, CAPW, WARP_JUNK
++        )
+     gl.amd.gfx1250.tdm.async_wait(0)
+     gl.barrier()
+     if gl.max(flag.load(gl.BlockedLayout([1], [32], [W], [0])), axis=0) == NCH - 1:
+-        cnt, tkey = _prune_redo(ctx, cnt, prev, tkey, NCH - 1, LX, K, W, CAPW, SLACK)
++        cnt, tkey = _prune_redo(
++            ctx, cnt, prev, tkey, NCH - 1, LX, K, W, CAPW, SLACK, WARP_JUNK
++        )
+         gl.barrier()
+     return (
+         cnt,
+@@ -688,6 +702,7 @@ def _topk_prefill_kernel(
+     RANK_SIGMAS: gl.constexpr,
+     IL: gl.constexpr,
+     num_warps: gl.constexpr,
++    WARP_JUNK: gl.constexpr = False,  # list appends: one junk slot per warp, not per lane (same lists)
+ ):
+     W: gl.constexpr = num_warps
+     ROWS: gl.constexpr = 32 * W
+@@ -922,6 +937,7 @@ def _topk_prefill_kernel(
+                 CAPW,
+                 SLACK,
+                 IL,
++                WARP_JUNK,
+             )
+             if CAPW > 512:
+                 # decode lists: rows whose lists fit 512 slots per warp reduce with 8 slots per lane
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/attention/topk_prefill/DEFAULT.json b/aiter/ops/triton/configs/gfx1250/gluon/attention/topk_prefill/DEFAULT.json
+index 8ab41db98..998051371 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/attention/topk_prefill/DEFAULT.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/attention/topk_prefill/DEFAULT.json
+@@ -11,6 +11,7 @@
+     "SAMPLE_BISECT": true,
+     "TWO_LEVEL_MIN_LEN": 0,
+     "RANK_SIGMAS": 5.0,
++    "WARP_JUNK": true,
+     "DECODE": {
+         "MAX_ROWS": 256,
+         "CAPW": 1016,
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/fusions/attn_res/DEFAULT.json b/aiter/ops/triton/configs/gfx1250/gluon/fusions/attn_res/DEFAULT.json
+index 1d2e9a618..23fdef210 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/fusions/attn_res/DEFAULT.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/fusions/attn_res/DEFAULT.json
+@@ -43,6 +43,11 @@
+             "n3b": {"nslot": 1, "early": 1, "num_warps": 4, "cpc": 2, "ub": 1},
+             "n4f": {"nslot": 1, "early": 1, "num_warps": 4, "cpc": 2, "ub": 1},
+             "n4b": {"nslot": 1, "early": 1, "num_warps": 4, "cpc": 2, "ub": 1},
++            "n5b": {"nslot": 1, "early": 1, "num_warps": 8, "cpc": 2, "ub": 1, "whole": 1},
++            "n6b": {"nslot": 1, "early": 1, "num_warps": 8, "cpc": 2, "ub": 1, "whole": 1,
++                    "reload_w": 1, "wpe": 4},
++            "n7b": {"nslot": 1, "early": 1, "num_warps": 8, "cpc": 2, "ub": 1, "whole": 1,
++                    "reload_w": 1, "wpe": 4, "reread_b": 1, "rg": [4, 2, 1]},
+             "consb": {"cpc_no_delta": 3},
+             "h": {"ub": 1}
+         },
+@@ -57,6 +62,13 @@
+             "n3b": {"nslot": 1, "early": 1, "num_warps": 4, "cpc": 2, "ub": 1},
+             "n4f": {"nslot": 1, "early": 1, "num_warps": 4, "cpc": 2, "ub": 1},
+             "n4b": {"nslot": 1, "early": 1, "num_warps": 4, "cpc": 2, "ub": 1},
++            "n5b": {"nslot": 1, "early": 1, "num_warps": 8, "cpc": 2, "ub": 1, "whole": 1},
++            "n6b": {"nslot": 1, "early": 1, "num_warps": 8, "cpc": 2, "ub": 1, "whole": 1,
++                    "reload_w": 1, "wpe": 4},
++            "n7b": {"nslot": 1, "early": 1, "num_warps": 8, "cpc": 2, "ub": 1, "whole": 1,
++                    "reload_w": 1, "wpe": 4, "reread_b": 1, "rg": [4, 2, 1]},
++            "n7f": {"nslot": 1, "early": 1, "num_warps": 8, "cpc": 2, "ub": 1, "whole": 1,
++                    "reload_w": 1, "wpe": 4, "reread_b": 1, "rg": [4, 2, 1]},
+             "h": {"ub": 1}
+         }
+     },
+diff --git a/aiter/ops/triton/gluon/attn_res_gluon.py b/aiter/ops/triton/gluon/attn_res_gluon.py
+index 0e26dd14e..c6cc5388a 100644
+--- a/aiter/ops/triton/gluon/attn_res_gluon.py
++++ b/aiter/ops/triton/gluon/attn_res_gluon.py
+@@ -52,6 +52,10 @@ def _out(prefix, quant_dtype, out=None, out_scale=None):
+     return out, out_scale, float(torch.finfo(quant_dtype).max)
+ 
+ 
++# Plain-kernel block rows in power-of-two groups (no padding rows); else one next_pow2 tile.
++_ROW_GROUPS = {5: (4, 1), 6: (4, 2)}
++
++
+ def _pieces(nch, chunk):
+     ps, pw, start = [], [], 0
+     for bit in reversed(range(nch.bit_length())):
+@@ -399,10 +403,14 @@ def attn_res(
+         prefix.device.index
+     )["max_shared_mem"]
+     nbp, bd, (ps, pw) = _block_tiles(num_blocks, H, nch, chunk, lds_max)
++    if c.get("whole"):
++        ps, pw = [0], [bd]  # one full-width block tile per row group
++    rg = tuple(c["rg"]) if "rg" in c else _ROW_GROUPS.get(num_blocks, (nbp,))
++    rs = [sum(rg[:g]) for g in range(len(rg))]
+     lds = (
+         nslot
+         * 2
+-        * ((1 + (delta is not None)) * bd + (nbp * sum(pw) if num_blocks else 0))
++        * ((1 + (delta is not None)) * bd + (sum(rg) * sum(pw) if num_blocks else 0))
+     )
+     cpc = cpc or max(1, min(4, lds_max // lds))
+     grid = min(
+@@ -443,7 +451,12 @@ def attn_res(
+         NUM_WARPS=num_warps,
+         EARLY=early,
+         UB=ub,
++        RS=tuple(rs),
++        RG=tuple(rg),
++        RELOAD_W=c.get("reload_w", 0),
++        REREAD_B=c.get("reread_b", 0),
+         num_warps=num_warps,
++        waves_per_eu=c.get("wpe", 0),
+     )
+     return out if scale is None else (out, scale)
+ 
+diff --git a/aiter/ops/triton/topk_prefill.py b/aiter/ops/triton/topk_prefill.py
+index 4c6b1fa3b..91adb6fe1 100644
+--- a/aiter/ops/triton/topk_prefill.py
++++ b/aiter/ops/triton/topk_prefill.py
+@@ -73,6 +73,7 @@ def _prefill_kwargs(
+         "S2_MIN": cfg["TWO_LEVEL_MIN_LEN"],
+         "RANK_SIGMAS": cfg["RANK_SIGMAS"],
+         "IL": dcfg["INTERLEAVE"],
++        "WARP_JUNK": cfg.get("WARP_JUNK", False),
+         "waves_per_eu": dcfg["WAVES_PER_EU"],
+     }
+ 

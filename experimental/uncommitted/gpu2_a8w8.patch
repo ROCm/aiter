@@ -1,0 +1,929 @@
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a8w8_k9p.py b/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a8w8_k9p.py
+index 75ec0d176..f874ac171 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a8w8_k9p.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a8w8_k9p.py
+@@ -1,7 +1,7 @@
+-"""Persistent Gluon FP8 PTPC a8w8 GEMM for gfx1250 (k9p, experimental, not wired into the wrapper yet).
++"""Persistent Gluon FP8 PTPC a8w8 GEMM for gfx1250 (k9p). gemm_a8w8(..., use_k9p=...) dispatches it.
+ 
+-y = (x @ w.T) * x_scale * w_scale, x [M, K] fp8, w [N, K] fp8 with the K tail (from K/2) pre-negated
+-(gemm_a8w8_negate_w_k_tail), fp32 row/column scales, bf16 out. No bias.
++y = (x @ w.T) * x_scale * w_scale (+ bias), x [M, K] fp8, w [N, K] fp8 with the K tail (from K/2) pre-negated
++(gemm_a8w8_negate_w_k_tail), fp32 row/column scales, optional column bias, bf16 out.
+ 
+ Layout: cluster tile BM x BN = 2 x 2 sub-tiles, each its own cluster tensor (TDM descriptor, LDS ring, accumulator).
+ One wave per SIMD (4 warps); a wave holds 4 quadrant accumulators c00 c01 c10 c11.
+@@ -10,11 +10,15 @@ register sets: half 0 computes on X while loading Y, half 1 computes on Y while
+ Inside a half, 4 groups of 16 WMMAs; each group loads the other set's slab whose last reader is >= 2 groups back:
+     G1 c00 = a0 b0 | a0'   G2 c01 = a0 b1 | b1'   G3 c11 = a1 b1 | b0'   G4 c10 = a1 b0 | a1'
+ Per stage: tdm wait + CTA barrier in half 0 (RAW of stage i+1; its s_wait_dscnt 0 also makes the warp-0 cluster
+-arrive safe), cluster arrive after half-1 G3, cluster wait + TDM refill of slot i at the end.
++arrive safe), cluster arrive at the start of half 1, cluster wait + TDM refill of slot i at the end.
+ The TDM ring runs across tiles: the last NB stages of a tile load the first NB stages of the next tile.
+-Truncation-bias fix: the accumulators are negated at stage K/2/BK and the final sign goes into x_scale.
++Per tile: one K loop plus the NB transition stages (small code that stays in the instruction cache). At stage K/2/BK
++the loop negates each accumulator just before its first WMMA (truncation-bias fix, the final sign goes into x_scale);
++the transition stages use the next tile's descriptors.
++Epilogue: the next tile's scales are buffer-loaded before the stores (the stores would delay them).
+ """
+ 
++import functools
+ import math
+ 
+ import triton
+@@ -31,16 +35,12 @@ NB = gl.constexpr(4)  # LDS ring slots
+ 
+ @gluon.jit
+ def _ld_a(buf, slot, kh: gl.constexpr, L: gl.constexpr):
+-    return gl.amd.cdna4.async_copy.load_shared_relaxed(
+-        buf.index(slot).slice(kh * 64, 64, 1), L
+-    )
++    return gl.amd.cdna4.async_copy.load_shared_relaxed(buf.index(slot).slice(kh * 64, 64, 1), L)
+ 
+ 
+ @gluon.jit
+ def _ld_b(buf, slot, kh: gl.constexpr, L: gl.constexpr):
+-    return gl.amd.cdna4.async_copy.load_shared_relaxed(
+-        buf.index(slot).slice(kh * 64, 64, 1).permute([1, 0]), L
+-    )
++    return gl.amd.cdna4.async_copy.load_shared_relaxed(buf.index(slot).slice(kh * 64, 64, 1).permute([1, 0]), L)
+ 
+ 
+ @gluon.jit
+@@ -54,18 +54,10 @@ def _issue(da0, da1, db0, db1, ab0, ab1, bb0, bb1, slot):
+             (db1, bb1.index(slot), 8),
+         ]
+     )
+-    da0 = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+-        da0, add_offsets=[0, 128], clamp_bounds=False
+-    )
+-    da1 = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+-        da1, add_offsets=[0, 128], clamp_bounds=False
+-    )
+-    db0 = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+-        db0, add_offsets=[0, 128], clamp_bounds=False
+-    )
+-    db1 = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+-        db1, add_offsets=[0, 128], clamp_bounds=False
+-    )
++    da0 = gl.amd.gfx1250.tdm.update_tensor_descriptor(da0, add_offsets=[0, 128], clamp_bounds=False)
++    da1 = gl.amd.gfx1250.tdm.update_tensor_descriptor(da1, add_offsets=[0, 128], clamp_bounds=False)
++    db0 = gl.amd.gfx1250.tdm.update_tensor_descriptor(db0, add_offsets=[0, 128], clamp_bounds=False)
++    db1 = gl.amd.gfx1250.tdm.update_tensor_descriptor(db1, add_offsets=[0, 128], clamp_bounds=False)
+     return da0, da1, db0, db1
+ 
+ 
+@@ -90,25 +82,35 @@ def _half(
+     ARRIVE: gl.constexpr,
+     NUM_CTAS: gl.constexpr,
+     AW: gl.constexpr,
++    neg=False,
+ ):
+     """64 WMMAs on (a0 a1 b0 b1) while loading K half lkh of slot lslot into the other register set.
++    neg (runtime): negate each accumulator just before its first WMMA (the K/2 sign change).
+ 
+-    sched_barriers after G2 and G4 pin the groups. ARRIVE: cluster arrive after G3.
++    sched_barriers after G2 and G4 pin the groups. ARRIVE: cluster arrive before G1.
+     AW = 4: tdm wait (stage i+1) after G4. AW = 6: as 4, with G4's load moved into G3. AW = 0: no wait.
+     """
++    if ARRIVE and NUM_CTAS > 1:
++        gl.amd.gfx1250.cluster.arrive()
++        gl.amd.hint.sched_barrier()
++    if neg:
++        c00 = -c00
+     c00 = gl.amd.gfx1250.wmma(a0, b0, c00)
+     na0 = _ld_a(ab0, lslot, lkh, OPA)
++    if neg:
++        c01 = -c01
+     c01 = gl.amd.gfx1250.wmma(a0, b1, c01)
+     nb1 = _ld_b(bb1, lslot, lkh, OPB)
+     gl.amd.hint.sched_barrier()
++    if neg:
++        c11 = -c11
+     c11 = gl.amd.gfx1250.wmma(a1, b1, c11)
+     nb0 = _ld_b(bb0, lslot, lkh, OPB)
+     if AW == 6:
+         na1 = _ld_a(ab1, lslot, lkh, OPA)
+         gl.amd.hint.sched_barrier()
+-    if ARRIVE and NUM_CTAS > 1:
+-        gl.amd.gfx1250.cluster.arrive()
+-        gl.amd.hint.sched_barrier()
++    if neg:
++        c10 = -c10
+     c10 = gl.amd.gfx1250.wmma(a1, b0, c10)
+     if AW == 6:
+         gl.amd.hint.sched_barrier()
+@@ -146,6 +148,7 @@ def _stage(
+     OPB: gl.constexpr,
+     NUM_CTAS: gl.constexpr,
+     AW: gl.constexpr,
++    neg=False,
+ ):
+     """One LDS stage (slot SLOT): half 0 on X, half 1 on Y, then refill slot SLOT with stage i + NB."""
+     NSLOT: gl.constexpr = (SLOT + 1) % NB
+@@ -169,6 +172,7 @@ def _stage(
+         0,
+         NUM_CTAS,
+         AW,
++        neg,
+     )
+     c00, c01, c10, c11, x0, x1, y0, y1 = _half(
+         c00,
+@@ -256,6 +260,7 @@ def _descs(
+ def _scales(
+     a_scale_ptr,
+     b_scale_ptr,
++    bias_ptr,
+     qm,
+     qn,
+     M,
+@@ -263,12 +268,18 @@ def _scales(
+     SM: gl.constexpr,
+     SN: gl.constexpr,
+     WL: gl.constexpr,
++    ADD_BIAS: gl.constexpr,
+ ):
++    """Row scales, column scales and the column bias (the column scales when there is no bias) of a quadrant."""
++    # buffer loads with masks folded by the hardware (no exec branches / cluster loads)
+     offs_m = qm * SM + gl.arange(0, SM, layout=gl.SliceLayout(1, WL))
+     offs_n = qn * SN + gl.arange(0, SN, layout=gl.SliceLayout(0, WL))
+-    a_s = gl.load(a_scale_ptr + offs_m, mask=offs_m < M, other=0.0)
+-    b_s = gl.load(b_scale_ptr + offs_n, mask=offs_n < N, other=0.0)
+-    return a_s, b_s
++    a_s = gl.amd.gfx1250.buffer_load(a_scale_ptr, offs_m, mask=offs_m < M, other=0.0)
++    b_s = gl.amd.gfx1250.buffer_load(b_scale_ptr, offs_n, mask=offs_n < N, other=0.0)
++    bias = b_s
++    if ADD_BIAS:
++        bias = gl.amd.gfx1250.buffer_load(bias_ptr, offs_n, mask=offs_n < N, other=0.0).to(gl.float32)
++    return a_s, b_s, bias
+ 
+ 
+ @gluon.jit
+@@ -276,6 +287,7 @@ def _store_q(
+     acc,
+     a_s,
+     b_s,
++    bias,
+     c_ptr,
+     qm,
+     qn,
+@@ -285,34 +297,20 @@ def _store_q(
+     stride_cn,
+     SM: gl.constexpr,
+     SN: gl.constexpr,
+-    NUM_CTAS: gl.constexpr,
+-    WL: gl.constexpr,
+     STORE_LAYOUT: gl.constexpr,
++    ADD_BIAS: gl.constexpr,
+ ):
+-    """Scale, cast and store one quadrant (coalesced store through a layout conversion)."""
+-    P._scale_and_store(
+-        None,
+-        acc,
+-        a_s[:, None],
+-        b_s[None, :],
+-        b_s[None, :],
+-        c_ptr,
+-        qm,
+-        qn,
+-        M,
+-        N,
+-        stride_cm,
+-        stride_cn,
+-        SM,
+-        SN,
+-        NUM_CTAS,
+-        WL,
+-        None,
+-        2,
+-        STORE_LAYOUT,
+-        None,
+-        False,
+-    )
++    """Scale, add the bias, cast and store one quadrant (coalesced buffer store through a layout conversion)."""
++    c = acc * a_s[:, None] * b_s[None, :]
++    if ADD_BIAS:
++        c = c + bias[None, :]
++    c = gl.convert_layout(c.to(c_ptr.type.element_ty), STORE_LAYOUT)
++    c_base = c_ptr + (qm * SM).to(gl.int64) * stride_cm + (qn * SN).to(gl.int64) * stride_cn
++    r = gl.arange(0, SM, layout=gl.SliceLayout(1, STORE_LAYOUT))
++    k = gl.arange(0, SN, layout=gl.SliceLayout(0, STORE_LAYOUT))
++    offs = stride_cm * r[:, None] + stride_cn * k[None, :]
++    mask = (qm * SM + r[:, None] < M) & (qn * SN + k[None, :] < N)
++    gl.amd.gfx1250.buffer_store(c, c_base, offs, mask=mask)
+ 
+ 
+ @gluon.jit
+@@ -353,9 +351,10 @@ def _tile_k(
+     NUM_CTAS: gl.constexpr,
+     AW: gl.constexpr,
+ ):
+-    """All K stages of one tile (loops unrolled by NB: static slots). The last NB stages refill the ring with the
+-    first NB stages of tile nt."""
+-    for it in range(0, num_first // NB):
++    """All K stages of one tile: one loop (unrolled by NB: static slots, accumulators negated at stage K/2), then NB
++    stages that refill the ring with the first NB stages of tile nt. Two stage-group copies keep the code small."""
++    for it in range(num_main // NB):
++        neg = it == num_first // NB
+         for u in gl.static_range(NB):
+             c00, c01, c10, c11, x0, x1, y0, y1, da0, da1, db0, db1 = _stage(
+                 c00,
+@@ -379,65 +378,16 @@ def _tile_k(
+                 OPB,
+                 NUM_CTAS,
+                 AW,
++                neg if u == 0 else False,
+             )
+-    # second half of K: the weight is negated there, so negate the accumulators once
+-    c00 = -c00
+-    c01 = -c01
+-    c10 = -c10
+-    c11 = -c11
+-    for it in range(num_first // NB, num_main // NB):
+-        for u in gl.static_range(NB):
+-            c00, c01, c10, c11, x0, x1, y0, y1, da0, da1, db0, db1 = _stage(
+-                c00,
+-                c01,
+-                c10,
+-                c11,
+-                x0,
+-                x1,
+-                y0,
+-                y1,
+-                da0,
+-                da1,
+-                db0,
+-                db1,
+-                ab0,
+-                ab1,
+-                bb0,
+-                bb1,
+-                u,
+-                OPA,
+-                OPB,
+-                NUM_CTAS,
+-                AW,
+-            )
+-    npm, npn, na0, na1, nb0, nb1 = _descs(
++    npm, npn, da0, da1, db0, db1 = _descs(
+         a_ptr, b_ptr, nt, num_pid_m, M, N, K, stride_am, stride_bn, BM, BN, SL_A, SL_B
+     )
+-    for d in gl.static_range(NB):
+-        c00, c01, c10, c11, x0, x1, y0, y1, na0, na1, nb0, nb1 = _stage(
+-            c00,
+-            c01,
+-            c10,
+-            c11,
+-            x0,
+-            x1,
+-            y0,
+-            y1,
+-            na0,
+-            na1,
+-            nb0,
+-            nb1,
+-            ab0,
+-            ab1,
+-            bb0,
+-            bb1,
+-            d,
+-            OPA,
+-            OPB,
+-            NUM_CTAS,
+-            AW,
++    for u in gl.static_range(NB):
++        c00, c01, c10, c11, x0, x1, y0, y1, da0, da1, db0, db1 = _stage(
++            c00, c01, c10, c11, x0, x1, y0, y1, da0, da1, db0, db1, ab0, ab1, bb0, bb1, u, OPA, OPB, NUM_CTAS, AW
+         )
+-    return c00, c01, c10, c11, x0, x1, y0, y1, na0, na1, nb0, nb1, npm, npn
++    return c00, c01, c10, c11, x0, x1, y0, y1, da0, da1, db0, db1, npm, npn
+ 
+ 
+ @gluon.jit
+@@ -447,14 +397,15 @@ def gemm_a8w8_k9p_kernel(
+     c_ptr,
+     a_scale_ptr,
+     b_scale_ptr,
+-    M: gl.constexpr,
++    bias_ptr,
++    M,
+     N,
+     K,
+     stride_am: gl.constexpr,
+     stride_bn: gl.constexpr,
+     stride_cm: gl.constexpr,
+     first_stages: gl.constexpr,
+-    num_tiles: gl.constexpr,
++    num_tiles,
+     BM: gl.constexpr,
+     BN: gl.constexpr,
+     SL_A: gl.constexpr,
+@@ -467,6 +418,7 @@ def gemm_a8w8_k9p_kernel(
+     B2B: gl.constexpr,
+     AW: gl.constexpr,
+     GRID: gl.constexpr,
++    ADD_BIAS: gl.constexpr,
+ ):
+     if B2B:
+         P._enable_b2b_wmma()
+@@ -485,9 +437,9 @@ def gemm_a8w8_k9p_kernel(
+     bb1 = gl.allocate_shared_memory(b_ptr.type.element_ty, [NB, SN, BK], SL_B)
+     for s in gl.static_range(NB):
+         da0, da1, db0, db1 = _issue(da0, da1, db0, db1, ab0, ab1, bb0, bb1, s)
+-    as0, bs0 = _scales(a_scale_ptr, b_scale_ptr, pid_m * 2, pid_n * 2, M, N, SM, SN, WL)
+-    as1, bs1 = _scales(
+-        a_scale_ptr, b_scale_ptr, pid_m * 2 + 1, pid_n * 2 + 1, M, N, SM, SN, WL
++    as0, bs0, bi0 = _scales(a_scale_ptr, b_scale_ptr, bias_ptr, pid_m * 2, pid_n * 2, M, N, SM, SN, WL, ADD_BIAS)
++    as1, bs1, bi1 = _scales(
++        a_scale_ptr, b_scale_ptr, bias_ptr, pid_m * 2 + 1, pid_n * 2 + 1, M, N, SM, SN, WL, ADD_BIAS
+     )
+     gl.amd.gfx1250.tdm.async_wait(NB - 1)
+     x0 = _ld_a(ab0, 0, 0, OPA)
+@@ -542,11 +494,18 @@ def gemm_a8w8_k9p_kernel(
+             AW,
+         )
+ 
+-        # ---- epilogue: the final sign of the truncation-bias fix goes into the row scale
++        # ---- epilogue: load the next tile's scales first (the stores would delay them), then store this tile;
++        # the final sign of the truncation-bias fix goes into the row scale
++        nas0, nbs0, nbi0 = _scales(a_scale_ptr, b_scale_ptr, bias_ptr, npm * 2, npn * 2, M, N, SM, SN, WL, ADD_BIAS)
++        nas1, nbs1, nbi1 = _scales(
++            a_scale_ptr, b_scale_ptr, bias_ptr, npm * 2 + 1, npn * 2 + 1, M, N, SM, SN, WL, ADD_BIAS
++        )
++        gl.amd.hint.sched_barrier()
+         _store_q(
+             c00,
+             -as0,
+             bs0,
++            bi0,
+             c_ptr,
+             pid_m * 2,
+             pid_n * 2,
+@@ -556,14 +515,14 @@ def gemm_a8w8_k9p_kernel(
+             1,
+             SM,
+             SN,
+-            NUM_CTAS,
+-            WL,
+             STORE_LAYOUT,
++            ADD_BIAS,
+         )
+         _store_q(
+             c01,
+             -as0,
+             bs1,
++            bi1,
+             c_ptr,
+             pid_m * 2,
+             pid_n * 2 + 1,
+@@ -573,14 +532,14 @@ def gemm_a8w8_k9p_kernel(
+             1,
+             SM,
+             SN,
+-            NUM_CTAS,
+-            WL,
+             STORE_LAYOUT,
++            ADD_BIAS,
+         )
+         _store_q(
+             c10,
+             -as1,
+             bs0,
++            bi0,
+             c_ptr,
+             pid_m * 2 + 1,
+             pid_n * 2,
+@@ -590,14 +549,14 @@ def gemm_a8w8_k9p_kernel(
+             1,
+             SM,
+             SN,
+-            NUM_CTAS,
+-            WL,
+             STORE_LAYOUT,
++            ADD_BIAS,
+         )
+         _store_q(
+             c11,
+             -as1,
+             bs1,
++            bi1,
+             c_ptr,
+             pid_m * 2 + 1,
+             pid_n * 2 + 1,
+@@ -607,21 +566,17 @@ def gemm_a8w8_k9p_kernel(
+             1,
+             SM,
+             SN,
+-            NUM_CTAS,
+-            WL,
+             STORE_LAYOUT,
++            ADD_BIAS,
+         )
+         pid_m = npm
+         pid_n = npn
+-        as0, bs0 = _scales(
+-            a_scale_ptr, b_scale_ptr, pid_m * 2, pid_n * 2, M, N, SM, SN, WL
+-        )
+-        as1, bs1 = _scales(
+-            a_scale_ptr, b_scale_ptr, pid_m * 2 + 1, pid_n * 2 + 1, M, N, SM, SN, WL
+-        )
++        as0, bs0, bi0 = nas0, nbs0, nbi0
++        as1, bs1, bi1 = nas1, nbs1, nbi1
+     gl.amd.gfx1250.tdm.async_wait(0)
+ 
+ 
++@functools.cache
+ def make_layouts(BM, BN, num_ctas, ctas_m, warps_n=2, num_warps=4, pad=128):
+     SM, SN = BM // 2, BN // 2
+     cm = ctas_m
+@@ -638,43 +593,66 @@ def make_layouts(BM, BN, num_ctas, ctas_m, warps_n=2, num_warps=4, pad=128):
+     )
+     opa = gl.DotOperandLayout(0, wl, k_width=16)
+     opb = gl.DotOperandLayout(1, wl, k_width=16)
+-    sla = gl.PaddedSharedLayout.with_identity_for(
+-        [[pad, 16]], [SM, BK.value], [1, 0], opa.cga_layout
+-    )
++    sla = gl.PaddedSharedLayout.with_identity_for([[pad, 16]], [SM, BK.value], [1, 0], opa.cga_layout)
+     slb = gl.PaddedSharedLayout.with_identity_for(
+         [[pad, 16]], [SN, BK.value], [1, 0], [[n, k] for k, n in opb.cga_layout]
+     )
+     cta_n = SN // cn
+     vec = min(8, cta_n)
+     threads_n = min(32, cta_n // vec)
+-    store = gl.BlockedLayout(
+-        [1, vec], [32 // threads_n, threads_n], [num_warps, 1], [1, 0], cga
+-    )
++    store = gl.BlockedLayout([1, vec], [32 // threads_n, threads_n], [num_warps, 1], [1, 0], cga)
+     return dict(SL_A=sla, SL_B=slb, WL=wl, OPA=opa, OPB=opb, STORE_LAYOUT=store)
+ 
+ 
+-def gemm_a8w8_k9p(x, w, x_scale, w_scale, y, cfg, num_cu=256):
+-    """x [M, K] fp8, w [N, K] fp8 (K tail pre-negated), x_scale [M, 1], w_scale [1, N] fp32, y [M, N] bf16.
++def k9p_supported(K):
++    """K/2 must be a multiple of NB * BK (the accumulators change sign at K/2, inside the K loop: >= 2 * NB stages)."""
++    stages = (K // 2) // BK.value
++    return K % (2 * BK.value) == 0 and stages % NB.value == 0 and stages >= 2 * NB.value
++
++
++def tile_efficiency(M, N, BM, BN, num_ctas, num_cu):
++    """Useful share of the work: M * N over (rounds of num_cu // num_ctas clusters) * BM * BN."""
++    clusters = max(num_cu // num_ctas, 1)
++    rounds = triton.cdiv(triton.cdiv(M, BM) * triton.cdiv(N, BN), clusters)
++    return M * N / (rounds * clusters * BM * BN)
+ 
+-    cfg: BLOCK_M, BLOCK_N (cluster tile), num_ctas, CTAS_M, AW (4 or 6), B2B (0/1).
++
++def select_k9p_config(M, N, num_cu, candidates):
++    """candidates: [BLOCK_M, BLOCK_N, num_ctas, CTAS_M, gain] rows; each gives a CTA a 256 x 256 tile and gain is
++    its speed relative to the 16-CTA cluster at equal tile efficiency.
++
++    Returns (cfg, score): the candidate with the best tile efficiency * gain, ties to the larger cluster.
++    """
++
++    def score(c):
++        return tile_efficiency(M, N, c[0], c[1], c[2], num_cu) * c[4]
++
++    bm, bn, nc, cm, _ = best = max(candidates, key=lambda c: (score(c), c[2]))
++    return {"BLOCK_M": bm, "BLOCK_N": bn, "num_ctas": nc, "CTAS_M": cm}, score(best)
++
++
++def gemm_a8w8_k9p(x, w, x_scale, w_scale, y, cfg, num_cu=256, bias=None):
++    """x [M, K] fp8, w [N, K] fp8 (K tail pre-negated), x_scale [M, 1], w_scale [1, N] fp32, y [M, N] bf16,
++    bias [N] (optional, unit stride).
++
++    cfg: BLOCK_M, BLOCK_N (cluster tile), num_ctas, CTAS_M, AW (4 or 6, default 6), B2B (0/1, default 1).
+     """
+     M, K = x.shape
+     N = w.shape[0]
+     BM, BN, nc = cfg["BLOCK_M"], cfg["BLOCK_N"], cfg["num_ctas"]
+-    bk, nb = BK.value, NB.value
+-    assert (
+-        K % (2 * bk) == 0 and ((K // 2) // bk) % nb == 0
+-    ), "K/2 must be a multiple of NB * BK"
++    bk = BK.value
++    assert k9p_supported(K), "K/2 must be a multiple of NB * BK"
+     assert y.stride(1) == 1 and x.stride(1) == 1 and w.stride(1) == 1
+     lay = make_layouts(BM, BN, nc, cfg["CTAS_M"])
+     tiles = triton.cdiv(M, BM) * triton.cdiv(N, BN)
+     grid = min(tiles, num_cu // nc)
+-    return gemm_a8w8_k9p_kernel[(grid,)](
++    gemm_a8w8_k9p_kernel[(grid,)](
+         x,
+         w,
+         y,
+         x_scale,
+         w_scale,
++        bias,
+         M,
+         N,
+         K,
+@@ -689,12 +667,9 @@ def gemm_a8w8_k9p(x, w, x_scale, w_scale, y, cfg, num_cu=256):
+         B2B=cfg.get("B2B", 1),
+         AW=cfg.get("AW", 6),
+         GRID=grid,
++        ADD_BIAS=bias is not None,
+         num_warps=4,
+         num_ctas=nc,
+-        **lay
++        **lay,
+     )
+-
+-
+-def launch(x, w, xs, ws, y, cfg, *unused):
+-    """Harness entry point (bench9 / verify9 / compile9)."""
+-    return gemm_a8w8_k9p(x, w, xs, ws, y, cfg)
++    return y
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a8w8/GEMM-A8W8-N=12448-K=7168.json b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a8w8/GEMM-A8W8-N=12448-K=7168.json
+index ea9ad82ad..6d5818272 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a8w8/GEMM-A8W8-N=12448-K=7168.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a8w8/GEMM-A8W8-N=12448-K=7168.json
+@@ -198,7 +198,15 @@
+         "CTAS_M": 0,
+         "SCALE_TDM": 1,
+         "PRE_NEG": 1,
+-        "B2B_WMMA": 1
++        "B2B_WMMA": 1,
++        "K9P": [
++            [1024, 1024, 16, 4, 1.0],
++            [1024, 512, 8, 4, 1.0],
++            [512, 1024, 8, 2, 1.0],
++            [512, 512, 4, 2, 0.95]
++        ],
++        "K9P_GAIN": 1.05,
++        "K9P_GAIN_PERSISTENT": 0.95
+     },
+     "M_LEQ_8192": {
+         "BLOCK_M": 1024,
+@@ -218,7 +226,15 @@
+         "CTAS_M": 0,
+         "SCALE_TDM": 1,
+         "PRE_NEG": 1,
+-        "B2B_WMMA": 1
++        "B2B_WMMA": 1,
++        "K9P": [
++            [1024, 1024, 16, 4, 1.0],
++            [1024, 512, 8, 4, 1.0],
++            [512, 1024, 8, 2, 1.0],
++            [512, 512, 4, 2, 0.95]
++        ],
++        "K9P_GAIN": 1.05,
++        "K9P_GAIN_PERSISTENT": 0.95
+     },
+     "any": {
+         "BLOCK_M": 1024,
+@@ -238,6 +254,13 @@
+         "CTAS_M": 0,
+         "SCALE_TDM": 1,
+         "PRE_NEG": 1,
+-        "B2B_WMMA": 0
++        "B2B_WMMA": 0,
++        "K9P": [
++            [1024, 1024, 16, 4, 1.0],
++            [1024, 512, 8, 4, 1.0],
++            [512, 1024, 8, 2, 1.0],
++            [512, 512, 4, 2, 0.95]
++        ],
++        "K9P_GAIN": 1.15
+     }
+ }
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a8w8/GEMM-A8W8-N=6288-K=7168.json b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a8w8/GEMM-A8W8-N=6288-K=7168.json
+index ea5f5d32e..a2d4f54a8 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a8w8/GEMM-A8W8-N=6288-K=7168.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a8w8/GEMM-A8W8-N=6288-K=7168.json
+@@ -198,7 +198,14 @@
+         "CTAS_M": 0,
+         "SCALE_TDM": 1,
+         "PRE_NEG": 1,
+-        "B2B_WMMA": 0
++        "B2B_WMMA": 0,
++        "K9P": [
++            [1024, 1024, 16, 4, 1.0],
++            [1024, 512, 8, 4, 1.0],
++            [512, 1024, 8, 2, 1.0],
++            [512, 512, 4, 2, 0.95]
++        ],
++        "K9P_GAIN": 1.15
+     },
+     "M_LEQ_8192": {
+         "BLOCK_M": 1024,
+@@ -218,7 +225,14 @@
+         "CTAS_M": 0,
+         "SCALE_TDM": 1,
+         "PRE_NEG": 1,
+-        "B2B_WMMA": 0
++        "B2B_WMMA": 0,
++        "K9P": [
++            [1024, 1024, 16, 4, 1.0],
++            [1024, 512, 8, 4, 1.0],
++            [512, 1024, 8, 2, 1.0],
++            [512, 512, 4, 2, 0.95]
++        ],
++        "K9P_GAIN": 1.15
+     },
+     "any": {
+         "BLOCK_M": 1024,
+@@ -238,6 +252,13 @@
+         "CTAS_M": 0,
+         "SCALE_TDM": 1,
+         "PRE_NEG": 1,
+-        "B2B_WMMA": 0
++        "B2B_WMMA": 0,
++        "K9P": [
++            [1024, 1024, 16, 4, 1.0],
++            [1024, 512, 8, 4, 1.0],
++            [512, 1024, 8, 2, 1.0],
++            [512, 512, 4, 2, 0.95]
++        ],
++        "K9P_GAIN": 1.15
+     }
+ }
+diff --git a/aiter/ops/triton/gemm/basic/gemm_a8w8.py b/aiter/ops/triton/gemm/basic/gemm_a8w8.py
+index 6e608a047..e6a2fb595 100644
+--- a/aiter/ops/triton/gemm/basic/gemm_a8w8.py
++++ b/aiter/ops/triton/gemm/basic/gemm_a8w8.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+ 
++import os
++
+ import torch
+ import triton
+ 
+@@ -134,6 +136,54 @@ def _launch_ptpc_persistent(
+     return c
+ 
+ 
++def _k9p_config(M, N, config, num_cus, use_k9p, has_bias):
++    """The k9p config for this call, or None for the current kernel.
++
++    The bucket's "K9P" rows are the k9p candidates (select_k9p_config). By default k9p runs when its score
++    (tile efficiency * candidate gain) times "K9P_GAIN" (k9p's measured speed over the bucket's kernel at equal
++    efficiency) beats the bucket kernel's tile efficiency; "K9P_GAIN_PERSISTENT" replaces "K9P_GAIN" when the
++    persistent kernel runs (whole M tiles).
++    use_k9p, else AITER_GEMM_A8W8_K9P=0/1, forces it off or on.
++    """
++    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a8w8_k9p import (
++        select_k9p_config,
++        tile_efficiency,
++    )
++
++    if use_k9p is None and os.environ.get("AITER_GEMM_A8W8_K9P") in ("0", "1"):
++        use_k9p = os.environ["AITER_GEMM_A8W8_K9P"] == "1"
++    if use_k9p is False or "K9P" not in config:
++        return None
++    cfg, score = select_k9p_config(M, N, num_cus, config["K9P"])
++    if use_k9p:
++        return cfg
++    persistent = config["kernel_type"] == "compute_bound_persistent" and M % config["BLOCK_M"] == 0 and not has_bias
++    gain = config["K9P_GAIN_PERSISTENT"] if persistent else config["K9P_GAIN"]
++    current = tile_efficiency(M, N, config["BLOCK_M"], config["BLOCK_N"], config["num_ctas"], num_cus)
++    return cfg if score * gain > current else None
++
++
++def _k9p_supported(x, w, x_scale, w_scale, bias, y, w_k_tail_negated) -> bool:
++    """The k9p kernel: pre-negated K tail starting at K/2, unit inner, scale and bias strides."""
++    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a8w8_k9p import (
++        k9p_supported,
++    )
++
++    M, K = x.shape
++    N = w.shape[0]
++    return (
++        w_k_tail_negated
++        and (bias is None or _scale_stride(bias, N) == 1)
++        and k9p_supported(K)
++        and gemm_a8w8_neg_k_start(K) == K // 2
++        and x_scale.dtype == torch.float32
++        and w_scale.dtype == torch.float32
++        and _scale_stride(x_scale, M) == 1
++        and _scale_stride(w_scale, N) == 1
++        and (y is None or y.stride(1) == 1)
++    )
++
++
+ def _gemm_a8w8_ptpc_gfx1250(
+     x: torch.Tensor,
+     w: torch.Tensor,
+@@ -145,10 +195,12 @@ def _gemm_a8w8_ptpc_gfx1250(
+     config: dict | None,
+     skip_reduce: bool,
+     w_k_tail_negated: bool = False,
++    use_k9p: bool | None = None,
+ ) -> torch.Tensor:
+     """Launch the gfx1250 Gluon PTPC kernel: x is (M, K) FP8 and w is (N, K) FP8.
+ 
+     w_k_tail_negated: w comes from gemm_a8w8_negate_w_k_tail.
++    use_k9p: force the k9p kernel on or off where it supports the call and the bucket lists "K9P"; see _k9p_config.
+     """
+     from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a8w8 import (
+         _KERNEL_MAP,
+@@ -165,6 +217,18 @@ def _gemm_a8w8_ptpc_gfx1250(
+ 
+     if config is None:
+         config, _ = get_gemm_config("GEMM-A8W8", M, N, K, backend="gluon")
++    if _k9p_supported(x, w, x_scale, w_scale, bias, y, w_k_tail_negated):
++        num_cus = torch.cuda.get_device_properties(x.device).multi_processor_count
++        k9p_cfg = _k9p_config(M, N, config, num_cus, use_k9p, bias is not None)
++        if k9p_cfg is not None:
++            from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a8w8_k9p import (
++                gemm_a8w8_k9p,
++            )
++
++            if y is None:
++                y = torch.empty((M, N), dtype=dtype, device=x.device)
++            _LOGGER.info("GEMM_A8W8 [gluon/gfx1250]: x=%s w=%s kernel=k9p", tuple(x.shape), tuple(w.shape))
++            return gemm_a8w8_k9p(x, w, x_scale, w_scale, y, k9p_cfg, num_cus, bias)
+     if bias is not None and config["NUM_KSUB"] == 2 and config["BLOCK_K"] == 256:
+         # The two-sub-step K loop at BLOCK_K 256 has no VGPRs left for the bias (it spills):
+         # run the one-step pipelined loop at BLOCK_K 128 instead.
+@@ -392,6 +456,7 @@ def gemm_a8w8(
+     skip_reduce: bool | None = False,
+     backend: str = "triton",
+     w_k_tail_negated: bool = False,
++    use_k9p: bool | None = None,
+ ):
+     """
+     Computes 8 bit matrix multiplication Y = (X @ W^T) * (x_scale * w_scale) with optional bias.
+@@ -416,6 +481,10 @@ def gemm_a8w8(
+         w_k_tail_negated (bool): w comes from gemm_a8w8_negate_w_k_tail. Only for the
+             gluon backend on gfx1250. The kernel then needs no pass over x for the
+             FP8 WMMA truncation fix.
++        use_k9p (Optional[bool]): gfx1250 gluon only. True/False forces the persistent k9p
++            kernel on/off where it supports the call (w_k_tail_negated) and the config
++            bucket lists "K9P". None uses the env var AITER_GEMM_A8W8_K9P (0/1), then the bucket's
++            default (k9p where its tile efficiency wins).
+ 
+     Returns:
+         torch.Tensor: Output with shape (M, N) or (NUM_KSPLIT, M, N) if skip_reduce=True.
+@@ -456,8 +525,10 @@ def gemm_a8w8(
+                 config,
+                 skip_reduce,
+                 w_k_tail_negated,
++                use_k9p,
+             )
+     assert not w_k_tail_negated, "w_k_tail_negated needs the gluon backend on gfx1250"
++    assert not use_k9p, "use_k9p needs the gluon backend on gfx1250"
+ 
+     w = w.T
+ 
+diff --git a/op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py b/op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py
+index 8f0a44228..afaca8251 100644
+--- a/op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py
++++ b/op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py
+@@ -286,6 +286,45 @@ def test_gemm_fp8_ptpc_gluon_gfx1250_w_negated(m, n, k, has_bias):
+     torch.testing.assert_close(a, b, atol=0.02, rtol=1e-2)
+ 
+ 
++@pytest.mark.parametrize("m, n", [(2304, 6288), (4160, 5184), (6922, 12448)])
++@pytest.mark.parametrize("has_bias", [True, False])
++@pytest.mark.parametrize("use_k9p", [True, False, None])
++def test_gemm_fp8_ptpc_gluon_gfx1250_k9p(m, n, has_bias, use_k9p):
++    """k9p (use_k9p=True), the default dispatch (None) and the other kernels (False)."""
++    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
++        pytest.skip("The Gluon PTPC kernel requires gfx1250.")
++
++    torch.cuda.empty_cache()
++    out_dtype = str_to_torch_dtype["bf16"]
++    x, weight, _, x_scale, w_scale, bias, y = generate_gemm_a8w8_inputs(
++        M=m,
++        N=n,
++        K=7168,
++        in_dtype=e4m3_type,
++        out_dtype=out_dtype,
++        layout="TN",
++        output=True,
++    )
++    if not has_bias:
++        bias = None
++
++    a = run_torch(x, weight, x_scale, w_scale, bias, out_dtype)
++    b = triton_gemm_a8w8(
++        x,
++        gemm_a8w8_negate_w_k_tail(weight),
++        x_scale,
++        w_scale,
++        bias,
++        out_dtype,
++        y,
++        backend="gluon",
++        w_k_tail_negated=True,
++        use_k9p=use_k9p,
++    )
++
++    torch.testing.assert_close(a, b, atol=0.02, rtol=1e-2)
++
++
+ @pytest.mark.parametrize(
+     "out_dtype, m, n, k, layout, output",
+     [
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a8w8/GEMM-A8W8-N=5184-K=7168.json b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a8w8/GEMM-A8W8-N=5184-K=7168.json
+new file mode 100644
+index 000000000..ea57f89c0
+--- /dev/null
++++ b/aiter/ops/triton/configs/gfx1250/gluon/gemm/gemm_a8w8/GEMM-A8W8-N=5184-K=7168.json
+@@ -0,0 +1,104 @@
++{
++    "DEFAULT_FALLBACK": true,
++    "M_LEQ_2048": {
++        "BLOCK_M": 256,
++        "BLOCK_N": 256,
++        "BLOCK_K": 128,
++        "NUM_BUFFERS": 3,
++        "num_warps": 4,
++        "WARPS_N": 2,
++        "kernel_type": "compute_bound",
++        "num_ctas": 1,
++        "GROUP_SIZE_M": 0,
++        "FUSED_LOAD": 0,
++        "REGISTER_STORE": 2,
++        "waves_per_eu": 0,
++        "NUM_KSPLIT": 1,
++        "NUM_KSUB": 1,
++        "CTAS_M": 0,
++        "SCALE_TDM": 1,
++        "PRE_NEG": 0,
++        "B2B_WMMA": 0
++    },
++    "M_LEQ_4096": {
++        "BLOCK_M": 256,
++        "BLOCK_N": 256,
++        "BLOCK_K": 128,
++        "NUM_BUFFERS": 3,
++        "num_warps": 4,
++        "WARPS_N": 2,
++        "kernel_type": "compute_bound",
++        "num_ctas": 1,
++        "GROUP_SIZE_M": 0,
++        "FUSED_LOAD": 0,
++        "REGISTER_STORE": 2,
++        "waves_per_eu": 0,
++        "NUM_KSPLIT": 1,
++        "NUM_KSUB": 1,
++        "CTAS_M": 0,
++        "SCALE_TDM": 1,
++        "PRE_NEG": 0,
++        "B2B_WMMA": 0,
++        "K9P": [
++            [1024, 1024, 16, 4, 1.0],
++            [1024, 512, 8, 4, 1.0],
++            [512, 1024, 8, 2, 1.0],
++            [512, 512, 4, 2, 0.95]
++        ],
++        "K9P_GAIN": 1.15
++    },
++    "M_LEQ_8192": {
++        "BLOCK_M": 256,
++        "BLOCK_N": 256,
++        "BLOCK_K": 128,
++        "NUM_BUFFERS": 3,
++        "num_warps": 4,
++        "WARPS_N": 2,
++        "kernel_type": "compute_bound",
++        "num_ctas": 1,
++        "GROUP_SIZE_M": 0,
++        "FUSED_LOAD": 0,
++        "REGISTER_STORE": 2,
++        "waves_per_eu": 0,
++        "NUM_KSPLIT": 1,
++        "NUM_KSUB": 1,
++        "CTAS_M": 0,
++        "SCALE_TDM": 1,
++        "PRE_NEG": 0,
++        "B2B_WMMA": 0,
++        "K9P": [
++            [1024, 1024, 16, 4, 1.0],
++            [1024, 512, 8, 4, 1.0],
++            [512, 1024, 8, 2, 1.0],
++            [512, 512, 4, 2, 0.95]
++        ],
++        "K9P_GAIN": 1.15
++    },
++    "any": {
++        "BLOCK_M": 256,
++        "BLOCK_N": 256,
++        "BLOCK_K": 128,
++        "NUM_BUFFERS": 3,
++        "num_warps": 4,
++        "WARPS_N": 2,
++        "kernel_type": "compute_bound",
++        "num_ctas": 1,
++        "GROUP_SIZE_M": 0,
++        "FUSED_LOAD": 0,
++        "REGISTER_STORE": 2,
++        "waves_per_eu": 0,
++        "NUM_KSPLIT": 1,
++        "NUM_KSUB": 1,
++        "CTAS_M": 0,
++        "SCALE_TDM": 1,
++        "PRE_NEG": 0,
++        "B2B_WMMA": 0,
++        "K9P": [
++            [1024, 1024, 16, 4, 1.0],
++            [1024, 512, 8, 4, 1.0],
++            [512, 1024, 8, 2, 1.0],
++            [512, 512, 4, 2, 0.95]
++        ],
++        "K9P_GAIN": 1.15
++    }
++}

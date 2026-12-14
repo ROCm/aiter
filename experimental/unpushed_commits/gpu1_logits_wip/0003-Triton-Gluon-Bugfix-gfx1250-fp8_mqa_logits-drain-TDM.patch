@@ -1,0 +1,28 @@
+From e7c576b2734967b7a2452745b5dae32c35ac74ef Mon Sep 17 00:00:00 2001
+From: omuhamma <omar.muhammad@amd.com>
+Date: Tue, 17 Nov 2026 00:53:03 +0000
+Subject: [PATCH 03/12] [Triton/Gluon] [Bugfix] gfx1250 fp8_mqa_logits: drain
+ TDM loads before the pipelined loop exits
+
+mqa_logits_loop_pipelined could leave TDM loads in flight when the kernel
+returned; wait for them (s_wait_tensorcnt 0) at the end of the loop.
+---
+ .../triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py   | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
+index 94771df0c..f8d3f680c 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
+@@ -566,6 +566,8 @@ def mqa_logits_loop_pipelined(
+     _store_logits_block(
+         logits_ptr, store_offsets, scores_next, USE_BUFFER_STORE, mask=mask
+     )
++    # Drain outstanding TDM loads before the kernel exits.
++    kv_loader.wait(0)
+ 
+ 
+ _gluon_fp8_mqa_logits_kernel_repr = make_kernel_repr(
+-- 
+2.43.0
+

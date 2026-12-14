@@ -1,0 +1,165 @@
+From a0d008a3badec4cd9b35a6479c5ed5ea6a747812 Mon Sep 17 00:00:00 2001
+From: omuhamma <omar.muhammad@amd.com>
+Date: Thu, 26 Nov 2026 16:47:17 +0000
+Subject: [PATCH 09/12] fp8_mqa_logits tests: small-row bit identity,
+ launch-shape independence, paged decode
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../attention/test_fp8_mqa_logits.py          | 129 +++++++++++++++++-
+ 1 file changed, 127 insertions(+), 2 deletions(-)
+
+diff --git a/op_tests/triton_tests/attention/test_fp8_mqa_logits.py b/op_tests/triton_tests/attention/test_fp8_mqa_logits.py
+index 15d77e2d1..72610410f 100644
+--- a/op_tests/triton_tests/attention/test_fp8_mqa_logits.py
++++ b/op_tests/triton_tests/attention/test_fp8_mqa_logits.py
+@@ -2,7 +2,10 @@
+ import pytest
+ import torch
+ 
+-from aiter.ops.triton.attention.fp8_mqa_logits import fp8_mqa_logits
++from aiter.ops.triton.attention.fp8_mqa_logits import (
++    fp8_mqa_logits,
++    fp8_paged_mqa_logits,
++)
+ from aiter.ops.triton.utils.types import get_fp8_dtypes
+ 
+ e5m2_type, e4m3_type = get_fp8_dtypes()
+@@ -480,7 +483,20 @@ def _modes_reference(q, kv, scales, weights, starts, ends):
+     return out, inside
+ 
+ 
+-@pytest.mark.parametrize("rows,keys", [(2048, 1025), (2051, 3001), (4097, 777)])
++@pytest.mark.parametrize(
++    "rows,keys",
++    [
++        (2048, 1025),
++        (2051, 3001),
++        (4097, 777),
++        # small row counts run with a KV split; odd sizes exercise the masked edges
++        (1, 4097),
++        (5, 3001),
++        (37, 777),
++        (130, 5000),
++        (300, 9000),
++    ],
++)
+ @torch.inference_mode()
+ def test_fp8_mqa_logits_modes_bit_identical(rows, keys):
+     q, kv, scales, weights, starts, ends = _modes_case(rows, keys, rows + keys)
+@@ -513,3 +529,112 @@ def test_fp8_mqa_logits_modes_bit_identical(rows, keys):
+         dense[row_ids, starts[row_ids] + columns],
+     )
+     assert torch.isnan(packed[:4]).all() and torch.isnan(packed[-4:]).all()
++
++
++# BM, NUM_WARPS, BLOCK_KV, SUB_N, NUM_BUFFERS, MIN_TILES_PER_SPLIT
++_ROWSPLIT_KEYS = (
++    "BM",
++    "NUM_WARPS",
++    "BLOCK_KV",
++    "SUB_N",
++    "NUM_BUFFERS",
++    "MIN_TILES_PER_SPLIT",
++)
++_ROWSPLIT_LAUNCHES = [
++    (1, 1, 128, 32, 3, 1),
++    (1, 4, 128, 32, 3, 2),
++    (2, 4, 128, 16, 2, 4),
++    (2, 2, 64, 32, 4, 1),
++]
++
++
++@pytest.mark.parametrize("rows,keys", [(3, 1500), (67, 2049), (1029, 3001)])
++@pytest.mark.parametrize("clean_logits", [False, True])
++@pytest.mark.parametrize("headsum_mma", [0, 1])
++@torch.inference_mode()
++def test_fp8_mqa_logits_rowsplit_launch_independent(
++    monkeypatch, rows, keys, clean_logits, headsum_mma
++):
++    """gfx1250 32 x 128: every row-split launch shape returns the same bits."""
++    import aiter.ops.triton.attention.fp8_mqa_logits as mod
++
++    if mod.arch not in ("gfx1250", "gfx1250-strict"):
++        pytest.skip("gfx1250 row-split kernel")
++    q, kv, scales, weights, starts, ends = _modes_case(rows, keys, 7 * rows + keys)
++    base_cfg = mod._gfx1250_launch_config(keys, 32, 128)
++    outs = []
++    for launch in _ROWSPLIT_LAUNCHES:
++        for target in (1, 4096):
++            cfg = dict(base_cfg)
++            rs = dict(
++                base_cfg["rowsplit"],
++                TARGET_PROGRAMS=target,
++                waves_per_eu=0,
++                HEADSUM_MMA=headsum_mma,
++            )
++            rs.update(zip(_ROWSPLIT_KEYS, launch))
++            rs["SMALL_ROWS"] = 0
++            cfg["rowsplit"] = rs
++            monkeypatch.setattr(mod, "_gfx1250_launch_config", lambda *a, _c=cfg: _c)
++            outs.append(
++                fp8_mqa_logits(
++                    q, kv, scales, weights, starts, ends, clean_logits=clean_logits
++                )
++            )
++    _, inside = _modes_reference(q, kv, scales, weights, starts, ends)
++    for out in outs[1:]:
++        assert torch.equal(out[inside], outs[0][inside])
++        if clean_logits:
++            assert torch.equal(out, outs[0])
++
++
++@pytest.mark.parametrize(
++    "batch,next_n,ctx",
++    [(1, 1, 100), (2, 5, 3000), (3, 4, 777), (5, 2, 64), (4, 8, 1500)],
++)
++@pytest.mark.parametrize("ctx_per_row", [False, True])
++@torch.inference_mode()
++def test_fp8_paged_mqa_logits(batch, next_n, ctx, ctx_per_row):
++    import aiter.ops.triton.attention.fp8_mqa_logits as mod
++
++    if mod.arch not in ("gfx1250", "gfx1250-strict"):
++        pytest.skip("gfx1250 paged kernel")
++    g = torch.Generator(device="cuda").manual_seed(batch * 1000 + ctx)
++    bs, max_model_len = 64, 4096
++    pages = (ctx + bs - 1) // bs
++    num_blocks = batch * pages + 3
++    kv = torch.randn(num_blocks, bs, 128, device="cuda", generator=g).to(e4m3_type)
++    scales = torch.rand(num_blocks, bs, device="cuda", generator=g) + 0.5
++    cache = torch.cat(
++        [
++            kv.view(torch.uint8).reshape(num_blocks, -1),
++            scales.view(torch.uint8).reshape(num_blocks, -1),
++        ],
++        1,
++    ).view(num_blocks, bs, 1, 132)
++    perm = torch.randperm(num_blocks, device="cuda", generator=g)
++    block_tables = perm[: batch * pages].reshape(batch, pages).int()
++    q = torch.randn(batch, next_n, 32, 128, device="cuda", generator=g).to(e4m3_type)
++    weights = torch.randn(batch * next_n, 32, device="cuda", generator=g)
++    row_ctx = (ctx - next_n + 1 + torch.arange(next_n, device="cuda")).repeat(batch)
++    if ctx_per_row:
++        row_ctx = (
++            row_ctx - torch.randint(0, 40, row_ctx.shape, device="cuda", generator=g)
++        ).clamp(min=0)
++        context_lens = row_ctx.int().reshape(batch, next_n)
++    else:
++        context_lens = torch.full((batch,), ctx, dtype=torch.int32, device="cuda")
++    out = torch.full((batch * next_n, max_model_len), float("nan"), device="cuda")
++    fp8_paged_mqa_logits(
++        q, cache, weights, context_lens, block_tables, max_model_len, out=out
++    )
++    keys = kv[block_tables.long()].reshape(batch, -1, 128).float()
++    sc = scales[block_tables.long()].reshape(batch, -1)
++    s = torch.einsum("bnhd,bkd->bnhk", q.float(), keys).relu()
++    ref = (s * weights.view(batch, next_n, 32, 1)).sum(2) * sc[:, None, :]
++    ref = ref.reshape(batch * next_n, -1)
++    inside = torch.arange(ref.shape[1], device="cuda")[None, :] < row_ctx[:, None]
++    got = out[:, : ref.shape[1]]
++    assert torch.isnan(got[~inside]).all() and torch.isnan(out[:, ref.shape[1] :]).all()
++    err = (got[inside] - ref[inside]).abs().max() / ref[inside].abs().max()
++    assert err < 1e-3, f"max-abs relative error {err:.2e}"
+-- 
+2.43.0
+

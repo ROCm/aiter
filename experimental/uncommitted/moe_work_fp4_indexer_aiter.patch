@@ -1,0 +1,367 @@
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
+index b359029b2..ef4124fde 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/fp8_mqa_logits.py
+@@ -940,6 +940,20 @@ def _join_keys(p0, p1, p2, last, V: gl.constexpr):
+     return gl.reshape(x, [x.shape[0], x.shape[1] * V])
+ 
+ 
++@gluon.jit
++def _page_ids(bt_row, tile, max_blocks, PPT: gl.constexpr, il: gl.constexpr):
++    """Block-table entries of paged K tile `tile`, its PPT pages (every lane all)."""
++    return gl.load(bt_row + gl.minimum(tile * PPT + gl.arange(0, PPT, il), max_blocks - 1))
++
++
++@gluon.jit
++def _page_tile_gather(vdesc, sdesc, ids, num_pages, k_dst, s_dst, pred):
++    """TDM gathers of a paged K tile's pages: their values, then their scale rows."""
++    ids = gl.where(pred, gl.minimum(gl.maximum(ids, 0), num_pages - 1), 0)
++    gl.amd.gfx1250.tdm.async_gather(vdesc, ids, k_dst)
++    gl.amd.gfx1250.tdm.async_gather(sdesc, ids, s_dst)
++
++
+ @gluon.jit
+ def _rel_k_scales(s_buf, f_buf, NW: gl.constexpr):
+     """A landed tile's e8m0 dwords in place: bytes - m + 127, and 2^(m - 127) to f_buf."""
+@@ -1021,6 +1035,13 @@ def _gluon_mqa_logits_rowsplit_kernel(
+     q_scales_ptr=None,  # MXFP4: uint8 e8m0 [seq_len, 32, 4]; kv_scales uint8 [seq_len_kv, 4]
+     KV_FP4: gl.constexpr = False,  # MXFP4 Q and K (packed e2m1, D = 64 bytes)
+     KERNEL_NAME: gl.constexpr = None,  # compiled name (None: the fp8 kernel's)
++    PAGE: gl.constexpr = 0,  # > 0: KV is a block-flat cache of PAGE-key pages
++    NEXT_N: gl.constexpr = 1,  # paged: a program takes one request's NEXT_N rows
++    block_tables_ptr=None,  # paged: int32 [requests, max_blocks]
++    stride_bt=None,
++    max_blocks=None,
++    num_pages=None,
++    stride_page=None,  # paged: bytes per cache page (values, then scales)
+ ):
+     """32 x 128 logits: program (m, s) takes BM * NUM_WARPS rows, the s-th KV share."""
+     H: gl.constexpr = 32
+@@ -1078,10 +1099,16 @@ def _gluon_mqa_logits_rowsplit_kernel(
+     # reversed row-block order: with causal rows the longest key ranges start first
+     pid_m = gl.num_programs(0) - 1 - gl.program_id(0)
+     pid_s = gl.program_id(1)
+-    row0 = pid_m * ROWS
+-    if seq_len >= ROWS:
+-        # the last block overlaps its neighbour and writes the same bits again
+-        row0 = gl.minimum(row0, seq_len - ROWS)
++    if PAGE > 0:  # request pid_m's rows; the block's other rows are padding
++        gl.static_assert(ROWS >= NEXT_N and BLOCK_KV % PAGE == 0, "paged tiles")
++        row0 = pid_m * NEXT_N
++        seq_len = row0 + NEXT_N
++        bt_row = block_tables_ptr + pid_m.to(gl.int64) * stride_bt
++    else:
++        row0 = pid_m * ROWS
++        if seq_len >= ROWS:
++            # the last block overlaps its neighbour and writes the same bits again
++            row0 = gl.minimum(row0, seq_len - ROWS)
+ 
+     # union key range and the window every row covers (scalar loads -> SGPRs)
+     u_start = seq_len_kv
+@@ -1090,7 +1117,10 @@ def _gluon_mqa_logits_rowsplit_kernel(
+     hi_min = seq_len_kv
+     for r in gl.static_range(ROWS):
+         rr = gl.minimum(row0 + r, seq_len - 1)
+-        s_r = gl.maximum(gl.load(cu_start_ptr + rr), 0)
++        if PAGE > 0:
++            s_r = 0
++        else:
++            s_r = gl.maximum(gl.load(cu_start_ptr + rr), 0)
+         e_r = gl.minimum(gl.load(cu_end_ptr + rr), seq_len_kv)
+         ok = (e_r > s_r) & (row0 + r < seq_len)
+         u_start = gl.where(ok, gl.minimum(u_start, s_r), u_start)
+@@ -1206,7 +1236,10 @@ def _gluon_mqa_logits_rowsplit_kernel(
+         grow = row0 + row_r
+         growc = gl.minimum(grow, seq_len - 1)
+         if EXACT_ROWS:
+-            lo = gl.maximum(gl.load(cu_start_ptr + growc), 0)
++            if PAGE > 0:
++                lo = gl.zeros_like(growc)
++            else:
++                lo = gl.maximum(gl.load(cu_start_ptr + growc), 0)
+             hi = gl.minimum(gl.load(cu_end_ptr + growc), seq_len_kv)
+             f_lo = lo_max - kv0
+             f_hi = hi_min - kv0 - GN
+@@ -1237,13 +1270,14 @@ def _gluon_mqa_logits_rowsplit_kernel(
+         )
+         s_sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
+         # MXFP4: kv_scales is an int32 view, a key's 4 e8m0 bytes one dword
+-        s_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+-            base=kv_scales_ptr + kv0,
+-            shape=(seq_len_kv - kv0,),
+-            strides=(1,),
+-            block_shape=(BLOCK_KV,),
+-            layout=s_sl,
+-        )
++        if PAGE == 0:
++            s_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
++                base=kv_scales_ptr + kv0,
++                shape=(seq_len_kv - kv0,),
++                strides=(1,),
++                block_shape=(BLOCK_KV,),
++                layout=s_sl,
++            )
+         k_smem = gl.allocate_shared_memory(
+             KV_ptr.type.element_ty,
+             [NUM_BUFFERS * KT, BLOCK_KV // V, KW],
+@@ -1256,31 +1290,68 @@ def _gluon_mqa_logits_rowsplit_kernel(
+             f_smem = gl.allocate_shared_memory(
+                 gl.float32, [NUM_BUFFERS, BLOCK_KV], layout=s_sl
+             )
+-        k_descs = ()  # keys kv0 + V * j + t, for each residue t (WIDE: all t in a row)
+-        for t in gl.static_range(KT):
+-            k_descs = k_descs + (
+-                gl.amd.gfx1250.tdm.make_tensor_descriptor(
+-                    base=KV_ptr + (kv0 + t).to(gl.int64) * stride_kv_s,
+-                    shape=(gl.maximum(gl.cdiv(seq_len_kv - kv0 - t, V), 0), KW),
+-                    strides=(V * stride_kv_s, 1),
+-                    block_shape=(BLOCK_KV // V, KW),
+-                    layout=k_sl,
+-                ),
++        if PAGE > 0:
++            # a tile is PPT pages: one gather of their values, one of their scales
++            gl.static_assert(KT == 1, "paged tiles: KEY_VEC 1, or wide rows")
++            PPT: gl.constexpr = BLOCK_KV // PAGE
++            il: gl.constexpr = gl.BlockedLayout([PPT], [32], [NW], [0])
++            g_sl: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
++                [[KW, 16]], [PPT, PAGE * D], [1, 0]
++            )
++            gs_sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
++            vdesc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
++                base=KV_ptr,
++                shape=(num_pages, PAGE * D),
++                strides=(stride_page, 1),
++                block_shape=(PPT, PAGE * D),
++                layout=g_sl,
+             )
+-        for b in gl.static_range(NUM_BUFFERS):
+-            for tv in gl.static_range(
+-                KT
+-            ):  # tile b, keys V * j + tv, into slot KT * b + tv
++            sdesc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
++                base=KV_ptr + PAGE * D,
++                shape=(num_pages, PAGE * 4),
++                strides=(stride_page, 1),
++                block_shape=(PPT, PAGE * 4),
++                layout=gs_sl,
++            )
++            t0 = kv0 // BLOCK_KV  # the program's first tile
++            for b in gl.static_range(NUM_BUFFERS):
++                _page_tile_gather(
++                    vdesc,
++                    sdesc,
++                    _page_ids(bt_row, t0 + b, max_blocks, PPT, il),
++                    num_pages,
++                    k_smem.index(b).reinterpret(gl.uint8, [PPT, PAGE * D], g_sl),
++                    s_smem.index(b).reinterpret(gl.uint8, [PPT, PAGE * 4], gs_sl),
++                    b < n_my,
++                )
++            # the next refill's page ids, a tile ahead of their use
++            pg_nxt = _page_ids(bt_row, t0 + NUM_BUFFERS, max_blocks, PPT, il)
++        else:
++            k_descs = ()  # keys kv0 + V * j + t, for each residue t (WIDE: all t in a row)
++            for t in gl.static_range(KT):
++                k_descs = k_descs + (
++                    gl.amd.gfx1250.tdm.make_tensor_descriptor(
++                        base=KV_ptr + (kv0 + t).to(gl.int64) * stride_kv_s,
++                        shape=(gl.maximum(gl.cdiv(seq_len_kv - kv0 - t, V), 0), KW),
++                        strides=(V * stride_kv_s, 1),
++                        block_shape=(BLOCK_KV // V, KW),
++                        layout=k_sl,
++                    ),
++                )
++            for b in gl.static_range(NUM_BUFFERS):
++                for tv in gl.static_range(
++                    KT
++                ):  # tile b, keys V * j + tv, into slot KT * b + tv
++                    gl.amd.gfx1250.tdm.async_load(
++                        k_descs[tv],
++                        [b * (BLOCK_KV // V), 0],
++                        k_smem.index(KT * b + tv),
++                        pred=b < n_my,
++                    )
+                 gl.amd.gfx1250.tdm.async_load(
+-                    k_descs[tv],
+-                    [b * (BLOCK_KV // V), 0],
+-                    k_smem.index(KT * b + tv),
+-                    pred=b < n_my,
++                    s_desc, [b * BLOCK_KV], s_smem.index(b), pred=b < n_my
+                 )
+-            gl.amd.gfx1250.tdm.async_load(
+-                s_desc, [b * BLOCK_KV], s_smem.index(b), pred=b < n_my
+-            )
+-        # KT + 1 TDM ops per tile: tile 0 has landed when (KT + 1) (NUM_BUFFERS - 1) remain
++        # KT + 1 TDM ops per tile (a page): tile 0 has landed when TDM_OPS (NUM_BUFFERS - 1) remain
+         TDM_OPS: gl.constexpr = KT + 1
+         gl.amd.gfx1250.tdm.async_wait(TDM_OPS * (NUM_BUFFERS - 1))
+ 
+@@ -1365,16 +1436,32 @@ def _gluon_mqa_logits_rowsplit_kernel(
+                         _rel_k_scales(s_smem.index(nx), f_smem.index(nx), NW)
+                         ks_nx = _k_scales(s_smem.index(nx), 0, SUB_N, V, ks_l)
+                     nb = i + NUM_BUFFERS
+-                    for tv in gl.static_range(KT):
++                    if PAGE > 0:
++                        _page_tile_gather(
++                            vdesc,
++                            sdesc,
++                            pg_nxt,
++                            num_pages,
++                            k_smem.index(buf).reinterpret(
++                                gl.uint8, [PPT, PAGE * D], g_sl
++                            ),
++                            s_smem.index(buf).reinterpret(
++                                gl.uint8, [PPT, PAGE * 4], gs_sl
++                            ),
++                            nb < n_my,
++                        )
++                        pg_nxt = _page_ids(bt_row, t0 + nb + 1, max_blocks, PPT, il)
++                    else:
++                        for tv in gl.static_range(KT):
++                            gl.amd.gfx1250.tdm.async_load(
++                                k_descs[tv],
++                                [nb * (BLOCK_KV // V), 0],
++                                k_smem.index(KT * buf + tv),
++                                pred=nb < n_my,
++                            )
+                         gl.amd.gfx1250.tdm.async_load(
+-                            k_descs[tv],
+-                            [nb * (BLOCK_KV // V), 0],
+-                            k_smem.index(KT * buf + tv),
+-                            pred=nb < n_my,
++                            s_desc, [nb * BLOCK_KV], s_smem.index(buf), pred=nb < n_my
+                         )
+-                    gl.amd.gfx1250.tdm.async_load(
+-                        s_desc, [nb * BLOCK_KV], s_smem.index(buf), pred=nb < n_my
+-                    )
+                 if K_EARLY:  # the next K is in flight during this step's WMMAs
+                     gl.amd.hint.sched_barrier()
+                     k3, _k = gl.broadcast(gl.expand_dims(k_cur, 0), k_bcast)
+diff --git a/aiter/ops/triton/attention/mqa_logits_mxfp4.py b/aiter/ops/triton/attention/mqa_logits_mxfp4.py
+index 81093f10c..845f846bc 100644
+--- a/aiter/ops/triton/attention/mqa_logits_mxfp4.py
++++ b/aiter/ops/triton/attention/mqa_logits_mxfp4.py
+@@ -21,6 +21,7 @@ from aiter.ops.triton.utils.config_utils import (
+ _ARCHS = ("gfx1250", "gfx1250-strict")
+ _PREFILL_NAME = "_gluon_mxfp4_mqa_logits_kernel"
+ _PAGED_NAME = "_gluon_mxfp4_paged_mqa_logits_kernel"
++_PAGED_ROWS_NAME = "_gluon_mxfp4_paged_mqa_logits_rowsplit_kernel"
+ # buffer stores re-base per row block: offsets below this stay 32-bit
+ _INT32_MAX = 2**31 - 1
+ 
+@@ -238,6 +239,66 @@ def mxfp4_paged_mqa_logits(
+     cache = kv_cache.reshape(num_blocks, -1)
+     ctx = context_lens.reshape(-1)
+     cfg = select_leq_config(_launch_table()["paged"], next_n, prefix="NEXT_N_LEQ_")
++    rs = cfg.get("rowsplit")
++    if rs and rs["BLOCK_KV"] % block_size == 0 and rs["BM"] * rs["NUM_WARPS"] >= next_n:
++        # a request's rows a program: the row-group kernel over the cache's pages
++        rowsplit, _ = _kernels()
++        rows = batch * next_n
++        if ctx.numel() == rows:
++            ends = ctx
++        else:  # row n of request b sees ctx - next_n + n + 1 keys
++            n = torch.arange(1 - next_n, 1, device=q.device, dtype=torch.int32)
++            ends = (ctx[:, None] + n).clamp_min(0).reshape(-1)
++        tiles = triton.cdiv(max(1, max_model_len), rs["BLOCK_KV"])
++        splits = max(1, min(triton.cdiv(rs["TARGET_PROGRAMS"], batch), tiles))
++        mma = bool(rs["HEADSUM_MMA"])
++        rowsplit[(batch, splits)](
++            q.view(rows, 32, 64),
++            cache,
++            cache.view(torch.int32),
++            weights,
++            None,
++            ends,
++            out,
++            None,
++            seq_len=rows,
++            seq_len_kv=max_model_len,
++            stride_q_s=32 * 64,
++            stride_q_h=64,
++            stride_kv_s=64,
++            stride_w_s=weights.stride(0),
++            stride_w_h=weights.stride(1),
++            stride_logits_s=out.stride(0),
++            num_kv_splits=splits,
++            split_num=1,
++            split_den=splits,
++            BM=rs["BM"],
++            NUM_WARPS=rs["NUM_WARPS"],
++            BLOCK_KV=rs["BLOCK_KV"],
++            SUB_N=rs["SUB_N"],
++            NUM_BUFFERS=rs["NUM_BUFFERS"],
++            HEADSUM_MMA=mma,
++            USE_BUFFER_STORE=rs["BM"] * rs["NUM_WARPS"] * out.stride(0)
++            + max_model_len
++            <= _INT32_MAX,
++            EXACT_ROWS=True,
++            KEY_VEC=rs["KEY_VEC"],
++            K_EARLY=mma and bool(rs["K_EARLY"]),
++            K_WIDE=bool(rs.get("K_WIDE", 0)) and rs["KEY_VEC"] > 1,
++            q_scales_ptr=q_scale.view(rows, 32, 4),
++            KV_FP4=True,
++            KERNEL_NAME=_PAGED_ROWS_NAME,
++            PAGE=block_size,
++            NEXT_N=next_n,
++            block_tables_ptr=block_tables,
++            stride_bt=block_tables.stride(0),
++            max_blocks=block_tables.shape[1],
++            num_pages=num_blocks,
++            stride_page=cache.stride(0),
++            num_warps=rs["NUM_WARPS"],
++            waves_per_eu=rs["waves_per_eu"],
++        )
++        return out
+     # a request's rows a program, BM of them a warp
+     bm = min(cfg["BM"], next_n)
+     nw = max(1, triton.next_power_of_2(next_n) // bm)
+diff --git a/aiter/ops/triton/configs/gfx1250-strict/gluon/attention/mxfp4_mqa_logits/DEFAULT.json b/aiter/ops/triton/configs/gfx1250-strict/gluon/attention/mxfp4_mqa_logits/DEFAULT.json
+index 029bb4ba2..03425c3df 100644
+--- a/aiter/ops/triton/configs/gfx1250-strict/gluon/attention/mxfp4_mqa_logits/DEFAULT.json
++++ b/aiter/ops/triton/configs/gfx1250-strict/gluon/attention/mxfp4_mqa_logits/DEFAULT.json
+@@ -134,7 +134,19 @@
+             "BM": 2,
+             "TARGET_PROGRAMS": 1024,
+             "NUM_BUFFERS": 4,
+-            "SUB_N": 32
++            "SUB_N": 32,
++            "rowsplit": {
++                "BM": 2,
++                "NUM_WARPS": 4,
++                "BLOCK_KV": 64,
++                "SUB_N": 16,
++                "NUM_BUFFERS": 4,
++                "HEADSUM_MMA": 1,
++                "KEY_VEC": 4,
++                "K_EARLY": 1,
++                "waves_per_eu": 4,
++                "TARGET_PROGRAMS": 1024
++            }
+         }
+     }
+ }
+diff --git a/aiter/ops/triton/configs/gfx1250/gluon/attention/mxfp4_mqa_logits/DEFAULT.json b/aiter/ops/triton/configs/gfx1250/gluon/attention/mxfp4_mqa_logits/DEFAULT.json
+index 029bb4ba2..03425c3df 100644
+--- a/aiter/ops/triton/configs/gfx1250/gluon/attention/mxfp4_mqa_logits/DEFAULT.json
++++ b/aiter/ops/triton/configs/gfx1250/gluon/attention/mxfp4_mqa_logits/DEFAULT.json
+@@ -134,7 +134,19 @@
+             "BM": 2,
+             "TARGET_PROGRAMS": 1024,
+             "NUM_BUFFERS": 4,
+-            "SUB_N": 32
++            "SUB_N": 32,
++            "rowsplit": {
++                "BM": 2,
++                "NUM_WARPS": 4,
++                "BLOCK_KV": 64,
++                "SUB_N": 16,
++                "NUM_BUFFERS": 4,
++                "HEADSUM_MMA": 1,
++                "KEY_VEC": 4,
++                "K_EARLY": 1,
++                "waves_per_eu": 4,
++                "TARGET_PROGRAMS": 1024
++            }
+         }
+     }
+ }

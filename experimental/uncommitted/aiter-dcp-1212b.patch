@@ -1,0 +1,557 @@
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse.py
+index bc979e3e3..b07a49c19 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse.py
+@@ -510,7 +510,7 @@ def _pa_decode_sparse_reduce(
+     ap_stride_h: gl.constexpr,
+     ap_stride_d: gl.constexpr,
+     out_stride_t: gl.constexpr,
+-    out_stride_h: gl.constexpr,
++    out_stride_h,  # runtime: a head-major output's head stride grows with N
+     out_stride_d: gl.constexpr,
+     H: gl.constexpr,
+     D: gl.constexpr,
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py
+index 4a0295e79..5be3513ec 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/attention/pa_decode_sparse_fp8.py
+@@ -128,6 +128,32 @@ def _gather(j, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs):
+     tdm.async_gather(tail, row, tail_bufs.index(nb))
+ 
+ 
++@gluon.jit
++def _issue_tile(
++    jn, pend, slot_bufs, slot_desc, tile_start, num_iters, kv_desc, tail_desc,
++    kv_bufs, tail_bufs, bt_row, max_blocks, blk_rows, num_slots,
++    SLOT_L: gl.constexpr, BS: gl.constexpr, IDENT_ROWS: gl.constexpr,
++    LANE_MAP: gl.constexpr, REQ_TOPK: gl.constexpr,
++):  # fmt: skip
++    """Slot load of tile jn + 1 (+ REQ_TOPK) and the gather of tile jn."""
++    NSLOT: gl.constexpr = slot_bufs.shape[0]
++    BLOCK_K: gl.constexpr = slot_bufs.shape[2]
++    if REQ_TOPK:
++        row = _req_rows(pend, max_blocks, blk_rows, BS, SLOT_L)
++        pend = _req_lookup(slot_bufs.index((jn + 1) % NSLOT), bt_row, max_blocks, BS)
++    else:
++        row = _slot_rows(
++            slot_bufs.index(jn % NSLOT), blk_rows, num_slots, SLOT_L, BS,
++            IDENT_ROWS, LANE_MAP,
++        )  # fmt: skip
++    jf = jn + 1 + REQ_TOPK
++    tdm.async_load(
++        slot_desc, [0, (tile_start + jf) * BLOCK_K], slot_bufs.index(jf % NSLOT)
++    )
++    _gather(jn, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs)
++    return pend
++
++
+ @gluon.jit
+ def _q_load(nope_row, pe_row, h0, stride_h, pe_stride_h, H: gl.constexpr, BLOCK_H: gl.constexpr):
+     """bf16 Q as nine [BLOCK_H, 64] groups (eight NoPE, one RoPE), issued early."""
+@@ -209,7 +235,7 @@ def _pa_decode_sparse_fp8(
+     max_blocks,
+     topk_stride,
+     q_stride_t: gl.constexpr,
+-    q_stride_h: gl.constexpr,
++    q_stride_h,  # runtime: a head-major q's head stride grows with the token count
+     mp_stride_t: gl.constexpr,
+     mp_stride_k: gl.constexpr,
+     mp_stride_h: gl.constexpr,
+@@ -218,7 +244,7 @@ def _pa_decode_sparse_fp8(
+     ap_stride_h: gl.constexpr,
+     ap_stride_d: gl.constexpr,
+     out_stride_t: gl.constexpr,
+-    out_stride_h: gl.constexpr,
++    out_stride_h,  # runtime, as q_stride_h
+     out_stride_d: gl.constexpr,
+     H: gl.constexpr,
+     KV_SPLITS: gl.constexpr,
+@@ -237,6 +263,7 @@ def _pa_decode_sparse_fp8(
+     qpe_stride_t=0,
+     qpe_stride_h=0,
+     Q_BF16: gl.constexpr = False,
++    LATE_GATHER: gl.constexpr = False,
+ ):
+     """fp8_k3_mla_640 sparse MLA, one wave per (query, head block, KV split).
+ 
+@@ -393,6 +420,7 @@ def _pa_decode_sparse_fp8(
+                 IDENT_ROWS, LANE_MAP,
+             )  # fmt: skip
+         _gather(j, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs)
++    pend = 0
+     if REQ_TOPK:
+         pend = _req_lookup(
+             slot_bufs.index(NBUF - 1), bt_row, max_blocks, MAIN_BLOCK_SIZE
+@@ -433,21 +461,12 @@ def _pa_decode_sparse_fp8(
+         tdm.async_wait(2)
+         if NW > 1:  # all shares of tile i landed; tile i - 1 and its table are free
+             gl.barrier()
+-        jn = i + NBUF - 1
+-        if REQ_TOPK:
+-            row = _req_rows(pend, max_blocks, blk_rows, MAIN_BLOCK_SIZE, SLOT_L)
+-            nxt = slot_bufs.index((jn + 1) % NSLOT)
+-            pend = _req_lookup(nxt, bt_row, max_blocks, MAIN_BLOCK_SIZE)
+-        else:
+-            row = _slot_rows(
+-                slot_bufs.index(jn % NSLOT), blk_rows, num_slots, SLOT_L,
+-                MAIN_BLOCK_SIZE, IDENT_ROWS, LANE_MAP,
++        if not LATE_GATHER:
++            pend = _issue_tile(
++                i + NBUF - 1, pend, slot_bufs, slot_desc, tile_start, num_iters,
++                kv_desc, tail_desc, kv_bufs, tail_bufs, bt_row, max_blocks, blk_rows,
++                num_slots, SLOT_L, MAIN_BLOCK_SIZE, IDENT_ROWS, LANE_MAP, REQ_TOPK,
+             )  # fmt: skip
+-        jf = jn + 1 + REQ_TOPK
+-        tdm.async_load(
+-            slot_desc, [0, (tile_start + jf) * BLOCK_K], slot_bufs.index(jf % NSLOT)
+-        )
+-        _gather(jn, row, num_iters, kv_desc, tail_desc, kv_bufs, tail_bufs)
+ 
+         kbuf = kv_bufs.index(i % NBUF)
+         tbuf = tail_bufs.index(i % NBUF)
+@@ -460,6 +479,12 @@ def _pa_decode_sparse_fp8(
+         kr_sc = sbuf.slice(16, 4, dim=1).load(KS_L)
+         s = gl.amd.gfx1250.wmma_scaled(q_r, q_r_sc, "e4m3", kr, kr_sc, "e4m3", s)
+         s = qk_scale * s
++        if LATE_GATHER:  # past QK the TDM queue has drained: fewer issue stalls
++            pend = _issue_tile(
++                i + NBUF - 1, pend, slot_bufs, slot_desc, tile_start, num_iters,
++                kv_desc, tail_desc, kv_bufs, tail_bufs, bt_row, max_blocks, blk_rows,
++                num_slots, SLOT_L, MAIN_BLOCK_SIZE, IDENT_ROWS, LANE_MAP, REQ_TOPK,
++            )  # fmt: skip
+         if HAS_INVALID:
+             slot = slot_bufs.index(i % NSLOT).reshape([BLOCK_K]).load(SLOT_L)
+             k = (tile_start + i) * BLOCK_K + gl.arange(0, BLOCK_K, layout=SLOT_L)
+diff --git a/aiter/ops/triton/_gluon_kernels/gfx1250/topk/topk_prefill.py b/aiter/ops/triton/_gluon_kernels/gfx1250/topk/topk_prefill.py
+index 359abc215..622ec7231 100644
+--- a/aiter/ops/triton/_gluon_kernels/gfx1250/topk/topk_prefill.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx1250/topk/topk_prefill.py
+@@ -503,9 +503,20 @@ def _list_reduce(
+                 lst.gather(gl.reshape(2 * slot + 1, [ROWS * NH]), 0), [ROWS, NH]
+             )
+             # buffer store: the mask becomes an out-of-range offset (a masked global store branches)
++            orow, vrow, has_values = out_row
+             gl.amd.gfx1250.buffer_store(
+-                lidx, out_row, sg + gl.minimum(se, need_eq), mask=keep
++                lidx, orow, sg + gl.minimum(se, need_eq), mask=keep
+             )
++            if has_values:  # the selected values, from the list's value words
++                lval = gl.reshape(
++                    lst.gather(gl.reshape(2 * slot, [ROWS * NH]), 0), [ROWS, NH]
++                )
++                gl.amd.gfx1250.buffer_store(
++                    lval.to(gl.float32, bitcast=True),
++                    vrow[0],
++                    sg + gl.minimum(se, need_eq),
++                    mask=keep,
++                )
+         else:  # in place: a warp reads these slots before it writes any at or below them
+             ent = gl.reshape(lst64.gather(gl.reshape(slot, [ROWS * NH]), 0), [ROWS, NH])
+             dst = (sg - gb) + gl.minimum(se, need_eq) - gl.minimum(eb, need_eq)
+@@ -667,6 +678,8 @@ def _topk_prefill_kernel(
+     out_ptr,
+     stride0,
+     out_stride0,
++    val_ptr,
++    val_stride0,
+     K: gl.constexpr,
+     NBUF: gl.constexpr,
+     CAPW: gl.constexpr,
+@@ -688,6 +701,7 @@ def _topk_prefill_kernel(
+     RANK_SIGMAS: gl.constexpr,
+     IL: gl.constexpr,
+     num_warps: gl.constexpr,
++    HAS_VALUES: gl.constexpr = False,
+ ):
+     W: gl.constexpr = num_warps
+     ROWS: gl.constexpr = 32 * W
+@@ -710,11 +724,19 @@ def _topk_prefill_kernel(
+     ks = gl.load(ks_ptr + row)
+     L = gl.maximum(gl.load(ke_ptr + row), ks) - ks
+     out_row = out_ptr + row.to(gl.int64) * out_stride0
++    # HAS_VALUES: every index store also stores logits[row, ks + index] (vrow: values, logits row)
++    vrow = (
++        val_ptr + row.to(gl.int64) * val_stride0,
++        logits_ptr + row.to(gl.int64) * stride0 + ks,
++    )
+ 
+     if L <= K:
+         i = gl.arange(0, K, layout=OL)
+         gl.store(out_row + i, gl.where(i < L, i, -1))
++        if HAS_VALUES:
++            gl.store(vrow[0] + i, gl.load(vrow[1] + i, mask=i < L), mask=i < L)
+     else:
++        ov = (out_row, vrow, HAS_VALUES)
+         seg_ptr = logits_ptr + row.to(gl.int64) * stride0 + ks
+         # LDS: ring 32 KB, lists + scratch 32 KB (64 KB for the decode CAPW), histogram 8 KB (the slot after the ring; classify's with the last)
+         gl.static_assert(NBIN == CH)
+@@ -915,7 +937,7 @@ def _topk_prefill_kernel(
+                 rb,
+                 wid,
+                 tk,
+-                out_row,
++                ov,
+                 LX,
+                 K,
+                 W,
+@@ -927,15 +949,15 @@ def _topk_prefill_kernel(
+                 # decode lists: rows whose lists fit 512 slots per warp reduce with 8 slots per lane
+                 if gl.max(cnt, axis=0) <= 512:
+                     n, tkey = _list_reduce(
+-                        sm, cnt, coarse, tkey, out_row, True, K, K, W, CAPW, 8
++                        sm, cnt, coarse, tkey, ov, True, K, K, W, CAPW, 8
+                     )
+                 else:
+                     n, tkey = _list_reduce(
+-                        sm, cnt, coarse, tkey, out_row, True, K, K, W, CAPW, 16
++                        sm, cnt, coarse, tkey, ov, True, K, K, W, CAPW, 16
+                     )
+             else:
+                 n, tkey = _list_reduce(
+-                    sm, cnt, coarse, tkey, out_row, True, K, K, W, CAPW, 8
++                    sm, cnt, coarse, tkey, ov, True, K, K, W, CAPW, 8
+                 )
+             fb = lossy
+             go = L < 0
+@@ -964,7 +986,9 @@ def _topk_prefill_kernel(
+                     slot, wt = _chain(p.to(gl.int32), VPT)
+                     wp, tot = _warp_exchange(scr3, wt, wid, LV, W)
+                     g = found + wp[:, None] + slot
+-                    gl.store(out_row + n + g, idx, mask=p & (g < tneed))
++                    gl.store(ov[0] + n + g, idx, mask=p & (g < tneed))
++                    if HAS_VALUES:
++                        gl.store(vrow[0] + n + g, x, mask=p & (g < tneed))
+                     found = found + tot
+                     ch = ch + 1
+                 gl.amd.gfx1250.tdm.async_wait(0)
+@@ -992,7 +1016,7 @@ def _topk_prefill_kernel(
+                 src,
+                 ks,
+                 L,
+-                out_row,
++                ov,
+                 ring_h.slice(NBUF - 1, 2).reinterpret(gl.int32, [2 * CH], SL),
+                 lst.slice(
+                     0, 8192
+@@ -1126,7 +1150,11 @@ def _select_out(
+     pre, tot, _ = _ranks(gt.to(gl.int32) + (eq.to(gl.int32) << 12), L2D, LANES)
+     eq_rank = eq_base + (pre >> 12)
+     slot = base_slot + gl.where(gt, gt_base + (pre & 0xFFF), n_gt + eq_rank)
+-    gl.store(out_row + slot, idx, mask=gt | (eq & (eq_rank < need)))
++    orow, vrow, has_values = out_row
++    gl.store(orow + slot, idx, mask=gt | (eq & (eq_rank < need)))
++    if has_values:
++        m = gt | (eq & (eq_rank < need))
++        gl.store(vrow[0] + slot, gl.load(vrow[1] + idx, mask=m), mask=m)
+     return gt_base + (tot & 0xFFF), eq_base + (tot >> 12)
+ 
+ 
+@@ -1416,7 +1444,12 @@ def _classify_row(
+     copy_fill = (inbin == need) | tied
+     j = gl.arange(0, K, layout=OL)
+     src = gl.where(j < above, j, K + j - above)
+-    gl.store(out_row + j, buf.gather(src, 0) & _IDX_MASK, mask=(j < above) | copy_fill)
++    orow, vrow, has_values = out_row
++    jdx = buf.gather(src, 0) & _IDX_MASK
++    gl.store(orow + j, jdx, mask=(j < above) | copy_fill)
++    if has_values:
++        m = (j < above) | copy_fill
++        gl.store(vrow[0] + j, gl.load(vrow[1] + jdx, mask=m), mask=m)
+     if copy_fill == 0:
+         if (bhi - blo < 8) & (inbin <= SPAN_NC):
+             _refine_span(
+@@ -1535,6 +1568,8 @@ def _topk_classify_kernel(
+     out_ptr,
+     stride0,
+     out_stride0,
++    val_ptr,
++    val_stride0,
+     K: gl.constexpr,
+     VPT: gl.constexpr,
+     NUM_CHUNKS: gl.constexpr,
+@@ -1546,6 +1581,7 @@ def _topk_classify_kernel(
+     LO_NUM: gl.constexpr,
+     ZERO_AGG: gl.constexpr,
+     num_warps: gl.constexpr,
++    HAS_VALUES: gl.constexpr = False,
+ ):
+     ROWS: gl.constexpr = 32 * num_warps
+     OL: gl.constexpr = gl.BlockedLayout([max(K // ROWS, 1)], [32], [num_warps], [0])
+@@ -1554,15 +1590,21 @@ def _topk_classify_kernel(
+     ks = gl.load(ks_ptr + row)
+     L = gl.maximum(gl.load(ke_ptr + row), ks) - ks
+     out_row = out_ptr + row.to(gl.int64) * out_stride0
++    vrow = (
++        val_ptr + row.to(gl.int64) * val_stride0,
++        logits_ptr + row.to(gl.int64) * stride0 + ks,
++    )
+     if L <= K:
+         i = gl.arange(0, K, layout=OL)
+         gl.store(out_row + i, gl.where(i < L, i, -1))
++        if HAS_VALUES:
++            gl.store(vrow[0] + i, gl.load(vrow[1] + i, mask=i < L), mask=i < L)
+     else:
+         _classify_row(
+             (logits_ptr + row.to(gl.int64) * stride0, None, False),
+             ks,
+             L,
+-            out_row,
++            (out_row, vrow, HAS_VALUES),
+             gl.allocate_shared_memory(gl.int32, [4096], SL),
+             gl.allocate_shared_memory(gl.int32, [BUF], SL),
+             K,
+diff --git a/aiter/ops/triton/_triton_kernels/quant/fused_mxfp8_quant.py b/aiter/ops/triton/_triton_kernels/quant/fused_mxfp8_quant.py
+index 8eb61e109..34e362ace 100644
+--- a/aiter/ops/triton/_triton_kernels/quant/fused_mxfp8_quant.py
++++ b/aiter/ops/triton/_triton_kernels/quant/fused_mxfp8_quant.py
+@@ -298,6 +298,7 @@ _k3_mla_640_pack_repr = make_kernel_repr(
+     [
+         "BLOCK_SIZE",
+         "HAS_SLOTS",
++        "ROWS",
+     ],
+ )
+ 
+@@ -311,36 +312,44 @@ def _k3_mla_640_pack_kernel(
+     stride_nope,
+     stride_rope,
+     blk_stride,
++    rope_inner,
++    stride_rope_outer,
++    n_rows,
+     BLOCK_SIZE: tl.constexpr,
+     HAS_SLOTS: tl.constexpr,
+     NOPE: tl.constexpr = 512,
+     ROPE: tl.constexpr = 64,
+     REC: tl.constexpr = 640,
++    ROWS: tl.constexpr = 1,
+ ):
+-    """One program per row: quantize NoPE and RoPE, write one record."""
+-    row = tl.program_id(0).to(tl.int64)
+-    slot = row
+-    if HAS_SLOTS:
+-        slot = tl.load(slot_ptr + row)
+-        if slot < 0:
+-            return
+-    dst = dst_ptr + (slot // BLOCK_SIZE) * blk_stride + (slot % BLOCK_SIZE) * REC
+-    c = tl.arange(0, ROPE)
+-    g = tl.arange(0, NOPE // ROPE)
+-    off = g[:, None] * ROPE + c[None, :]
+-    x = tl.load(nope_ptr + row * stride_nope + off).to(tl.float32)
+-    e, inv = _mxfp8_quant_op(x, QUANT_AXIS=1)
+-    tl.store(dst + off, (x * inv).to(tl.float8e4nv).to(tl.uint8, bitcast=True))
+-    tl.store(
+-        dst + NOPE + ROPE + g[:, None] * 2 + tl.arange(0, 2)[None, :],
+-        tl.broadcast_to(e, (NOPE // ROPE, 2)),
+-    )
+-    r = tl.load(rope_ptr + row * stride_rope + c).to(tl.float32)
+-    er, inv_r = _mxfp8_quant_op(r, QUANT_AXIS=0)
+-    tl.store(dst + NOPE + c, (r * inv_r).to(tl.float8e4nv).to(tl.uint8, bitcast=True))
+-    n_sc: tl.constexpr = 2 * NOPE // ROPE
+-    tail = tl.where(c < n_sc + 2, tl.broadcast_to(er, (ROPE,)), 0).to(tl.uint8)
+-    tl.store(dst + NOPE + ROPE + c, tail, mask=c >= n_sc)
++    """ROWS rows a program: quantize NoPE and strided RoPE into one record each."""
++    for i in tl.static_range(ROWS):
++        row = tl.program_id(0).to(tl.int64) * ROWS + i
++        slot = row
++        if HAS_SLOTS:
++            slot = tl.load(slot_ptr + row, mask=row < n_rows, other=-1)
++        if (slot >= 0) & (row < n_rows):
++            dst = dst_ptr + (slot // BLOCK_SIZE) * blk_stride
++            dst += (slot % BLOCK_SIZE) * REC
++            c = tl.arange(0, ROPE)
++            g = tl.arange(0, NOPE // ROPE)
++            off = g[:, None] * ROPE + c[None, :]
++            x = tl.load(nope_ptr + row * stride_nope + off).to(tl.float32)
++            e, inv = _mxfp8_quant_op(x, QUANT_AXIS=1)
++            tl.store(dst + off, (x * inv).to(tl.float8e4nv).to(tl.uint8, bitcast=True))
++            tl.store(
++                dst + NOPE + ROPE + g[:, None] * 2 + tl.arange(0, 2)[None, :],
++                tl.broadcast_to(e, (NOPE // ROPE, 2)),
++            )
++            rope_row = (row // rope_inner) * stride_rope_outer
++            rope_row += (row % rope_inner) * stride_rope
++            r = tl.load(rope_ptr + rope_row + c).to(tl.float32)
++            er, inv_r = _mxfp8_quant_op(r, QUANT_AXIS=0)
++            rq = (r * inv_r).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
++            tl.store(dst + NOPE + c, rq)
++            n_sc: tl.constexpr = 2 * NOPE // ROPE
++            tail = tl.where(c < n_sc + 2, tl.broadcast_to(er, (ROPE,)), 0).to(tl.uint8)
++            tl.store(dst + NOPE + ROPE + c, tail, mask=c >= n_sc)
+ 
+ 
+ _k3_mla_640_gather_repr = make_kernel_repr(
+diff --git a/aiter/ops/triton/attention/sparse_mla.py b/aiter/ops/triton/attention/sparse_mla.py
+index ad7a00a6f..5f3f81023 100644
+--- a/aiter/ops/triton/attention/sparse_mla.py
++++ b/aiter/ops/triton/attention/sparse_mla.py
+@@ -576,11 +576,11 @@ def _forward_k3_640(
+             )
+         if not _K3_Q_IN_KERNEL:
+             q, q_pe = k3_mla_640_q_pack(q, q_pe), None
+-    elif q.dtype != torch.uint8 or q.shape[-1] != rec or not q.is_contiguous():
++    elif q.dtype != torch.uint8 or q.shape[-1] != rec or q.stride(-1) != 1:
+         raise ValueError(
+             f"fp8_k3_mla_640 takes q as bf16 [N, H, {nope + rope}], as bf16 "
+-            f"(q_nope, q_pe) or as packed contiguous uint8 [N, H, {rec}], got "
+-            f"{q.dtype} {tuple(q.shape)}"
++            f"(q_nope, q_pe) or as packed uint8 [N, H, {rec}] with unit last "
++            f"stride, got {q.dtype} {tuple(q.shape)}"
+         )
+     num_queries, num_heads, _ = q.shape
+     cache = _k3_mla_640_cache(kv, "kv_buffer")
+@@ -697,6 +697,7 @@ def _forward_k3_640(
+         qpe_stride_t=0 if q_pe is None else q_pe.stride(0),
+         qpe_stride_h=0 if q_pe is None else q_pe.stride(1),
+         Q_BF16=q_pe is not None,
++        LATE_GATHER=kv_splits == 1,  # one-split (prefill) launches: 1-2.5% faster, same bits
+         waves_per_eu=1,
+         num_ctas=1,
+     )
+diff --git a/aiter/ops/triton/quant/fused_mxfp8_quant.py b/aiter/ops/triton/quant/fused_mxfp8_quant.py
+index 395ccca47..f39b44aae 100644
+--- a/aiter/ops/triton/quant/fused_mxfp8_quant.py
++++ b/aiter/ops/triton/quant/fused_mxfp8_quant.py
+@@ -404,6 +404,9 @@ def k3_mla_640_concat_and_cache(
+         nope.stride(0),
+         rope.stride(0),
+         cache.stride(0),
++        T,
++        0,
++        T,
+         BLOCK_SIZE=cache.shape[1],
+         HAS_SLOTS=True,
+         num_warps=1,
+@@ -411,13 +414,25 @@ def k3_mla_640_concat_and_cache(
+ 
+ 
+ def k3_mla_640_q_pack(
+-    q_nope: torch.Tensor, q_pe: torch.Tensor, out: torch.Tensor | None = None
++    q_nope: torch.Tensor,
++    q_pe: torch.Tensor,
++    out: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+-    """Pack bf16 q_nope [..., 512] and q_pe [..., 64] into uint8 [..., 640] records."""
++    """Pack bf16 q_nope [..., 512] and q_pe [..., 64] (3-D: in place) to [..., 640]."""
+     lead = q_nope.shape[:-1]
+     rows = q_nope.numel() // K3_MLA_640_NOPE
+     nope = _k3_rows(q_nope, rows, K3_MLA_640_NOPE, "q_nope")
+-    rope = _k3_rows(q_pe, rows, K3_MLA_640_ROPE, "q_pe")
++    if (
++        q_pe.dim() == 3
++        and q_pe.shape == (*lead, K3_MLA_640_ROPE)
++        and q_pe.dtype == torch.bfloat16
++        and q_pe.stride(2) == 1
++    ):
++        rope, inner, outer = q_pe, q_pe.shape[1], q_pe.stride(0)
++        rope_stride = q_pe.stride(1)
++    else:
++        rope = _k3_rows(q_pe, rows, K3_MLA_640_ROPE, "q_pe")
++        inner, outer, rope_stride = max(rows, 1), 0, rope.stride(0)
+     if out is None:
+         out = torch.empty(
+             (*lead, K3_MLA_640_REC), dtype=torch.uint8, device=q_nope.device
+@@ -432,16 +447,21 @@ def k3_mla_640_q_pack(
+             f"{out.dtype} {tuple(out.shape)}"
+         )
+     if rows:
+-        _k3_mla_640_pack_kernel[(rows,)](
++        # Two rows a program: 33 -> 30 us at 167K rows (gfx1250), bit-identical.
++        _k3_mla_640_pack_kernel[(triton.cdiv(rows, 2),)](
+             nope,
+             rope,
+             out,
+             out,
+             nope.stride(0),
+-            rope.stride(0),
++            rope_stride,
+             K3_MLA_640_REC,
++            inner,
++            outer,
++            rows,
+             BLOCK_SIZE=1,
+             HAS_SLOTS=False,
++            ROWS=2,
+             num_warps=1,
+         )
+     return out
+diff --git a/aiter/ops/triton/topk_prefill.py b/aiter/ops/triton/topk_prefill.py
+index 4c6b1fa3b..0f069e258 100644
+--- a/aiter/ops/triton/topk_prefill.py
++++ b/aiter/ops/triton/topk_prefill.py
+@@ -86,6 +86,7 @@ def top_k_per_row_prefill(
+     short_rows_classify: bool = True,
+     route_few: bool = True,
+     zero_agg: bool = False,
++    values: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """Top-k indices of each row ``logits[r, row_starts[r]:row_ends[r]]``, unordered; NaN lowest, -0 == +0.
+ 
+@@ -97,12 +98,16 @@ def top_k_per_row_prefill(
+     short_rows_classify: launch widths <= CLASSIFY.MAX_WIDTH take the classify kernel.
+     route_few: rows with few distinct values take the classify algorithm.
+     zero_agg: classify histograms add a lane's exact zeros with one atomic (same results).
++    values: optional float32 [rows, >= k] output, the logits at the indices (padding: unset).
+     """
+     cfg = _config()
+     cap = cfg["NUM_WARPS"] * (cfg["CAPW"] - 32) - cfg["SLACK"]
+     assert k & (k - 1) == 0 and k <= cap, f"k must be a power of two <= {cap}"
+     assert logits.dtype == torch.float32 and logits.dim() == 2
+     assert indices.dtype == torch.int32 and indices.stride(1) == 1
++    if values is not None:
++        assert values.dtype == torch.float32 and values.stride(1) == 1
++        assert values.shape[0] == indices.shape[0] and values.shape[1] >= k
+     rows, width = logits.shape
+     assert width < 1 << 24, "rows longer than 2**24 - 1 entries are not supported"
+     if rows == 0:
+@@ -118,8 +123,11 @@ def top_k_per_row_prefill(
+             indices,
+             logits.stride(0),
+             indices.stride(0),
++            logits if values is None else values,
++            0 if values is None else values.stride(0),
+             **_classify_kwargs(k, max(width, k)),
+             ZERO_AGG=zero_agg,
++            HAS_VALUES=values is not None,
+         )
+         return indices
+     _topk_prefill_kernel[(rows,)](
+@@ -129,8 +137,11 @@ def top_k_per_row_prefill(
+         indices,
+         logits.stride(0),
+         indices.stride(0),
++        logits if values is None else values,
++        0 if values is None else values.stride(0),
+         **_prefill_kwargs(
+             k, width, route_few, zero_agg, rows <= cfg["DECODE"]["MAX_ROWS"]
+         ),
++        HAS_VALUES=values is not None,
+     )
+     return indices
+diff --git a/op_tests/triton_tests/attention/test_sparse_mla_k3_640.py b/op_tests/triton_tests/attention/test_sparse_mla_k3_640.py
+index 27b738164..9af942daa 100644
+--- a/op_tests/triton_tests/attention/test_sparse_mla_k3_640.py
++++ b/op_tests/triton_tests/attention/test_sparse_mla_k3_640.py
+@@ -293,3 +293,22 @@ def test_lse(kv_splits):
+     assert torch.equal(lse == float("-inf"), dead) and (out[dead] == 0).all()
+     assert ((lse - ref_lse)[~dead].abs() <= 2e-4 * mag[~dead] + 1e-5).all()
+     assert torch.equal(out, run(q, cache, indptr, indices, **kw)[0])
++
++
++def test_late_gather_same_bits(monkeypatch):
++    """One-split launches issue the next gather after QK: the bits of the loop-top issue."""
++    from aiter.ops.triton.attention import sparse_mla as sm
++
++    lens = [min(i + 1, 2048) for i in range(300)]
++    q, cache, indptr, indices, ref = make_case(len(lens), 24, lens, seed=7)
++    late = run(q, cache, indptr, indices, kv_splits=1)[0]
++    kern = sm._pa_decode_sparse_fp8_gfx1250
++
++    class Early:
++        def __getitem__(self, grid):
++            return lambda *a, **kw: kern[grid](*a, **{**kw, "LATE_GATHER": False})
++
++    monkeypatch.setattr(sm, "_pa_decode_sparse_fp8_gfx1250", Early())
++    early = run(q, cache, indptr, indices, kv_splits=1)[0]
++    assert torch.equal(late.view(torch.int16), early.view(torch.int16))
++    assert_attn_close(late, ref)
