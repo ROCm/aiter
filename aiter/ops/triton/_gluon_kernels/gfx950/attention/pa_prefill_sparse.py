@@ -93,13 +93,14 @@ def _pa_prefill_sparse(
     kv_ptr,  # [S, 512] bf16
     idx_ptr,  # [nnz] int32, slots into kv
     indptr_ptr,  # [T + 1] int32
-    sink_ptr,  # [HEAD_GROUPS * H] fp32, read only if HAS_SINK
+    sink_ptr,  # [HEAD_GROUPS * H], read as fp32 only if HAS_SINK
     o_ptr,  # [T, HEAD_GROUPS * H, 512] bf16
     stride_qt,
     stride_qh,
     stride_kv,
     stride_ot,
     stride_oh,
+    stride_sink,
     qk_scale,  # fp32(scale) * fp32(log2(e))
     H: gl.constexpr,
     HEAD_GROUPS: gl.constexpr,
@@ -146,7 +147,7 @@ def _pa_prefill_sparse(
         q_ptr += hg.to(gl.int64) * H * stride_qh
         o_ptr += hg.to(gl.int64) * H * stride_oh
         if HAS_SINK:
-            sink_ptr += hg * H
+            sink_ptr += hg * H * stride_sink
     beg = gl.load(indptr_ptr + r)
     n = gl.load(indptr_ptr + r + 1) - beg
     last = gl.maximum(n - 1, 0)
@@ -200,7 +201,7 @@ def _pa_prefill_sparse(
         gl.barrier()  # all reads of the tile end before the next copy
     h = gl.arange(0, H, layout=gl.SliceLayout(1, mfma_l))
     if HAS_SINK:
-        sink_l2 = gl.load(sink_ptr + h) * 1.44269504089
+        sink_l2 = gl.load(sink_ptr + h * stride_sink).to(gl.float32) * 1.44269504089
         m_f = gl.maximum(m, sink_l2)
         alpha_f = gl.exp2(m - m_f)
         l_f = l * alpha_f + gl.exp2(sink_l2 - m_f)

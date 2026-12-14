@@ -432,8 +432,6 @@ def _single_pass_prefill(
     groups = H // _GROUP_HEADS
     cfg = _single_pass_config()
     _LOGGER.info("PA_PREFILL_SPARSE gfx950 single-pass T=%d H=%d", T, H)
-    if attn_sink is not None:
-        attn_sink = attn_sink.to(torch.float32).contiguous()
     _pa_prefill_sparse_gfx950[(T * groups,)](
         q,
         unified_kv,
@@ -446,6 +444,7 @@ def _single_pass_prefill(
         unified_kv.stride(0),
         out.stride(0),
         out.stride(1),
+        attn_sink.stride(0) if attn_sink is not None else 0,
         _qk_scale(float(softmax_scale)),
         H=_GROUP_HEADS,
         HEAD_GROUPS=groups,

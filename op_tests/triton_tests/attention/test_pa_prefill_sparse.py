@@ -592,8 +592,11 @@ def test_pa_prefill_sparse_gfx950_single_pass(T, H, with_sink, scale, monkeypatc
     q = torch.randn(T, H, D, dtype=torch.bfloat16, device=dev)
     kv = torch.randn(num_kv, D, dtype=torch.bfloat16, device=dev)
     # Sinks near the rows' log-denominators, so that a wrong sink moves the
-    # output past the tolerance.
-    sink = torch.randn(H, dtype=torch.float32, device=dev) + 5 if with_sink else None
+    # output past the tolerance. A strided view: the kernel reads the sink
+    # with its stride.
+    sink = None
+    if with_sink:
+        sink = (torch.randn(2 * H, dtype=torch.float32, device=dev) + 5)[::2]
     _, indptr, indices = _ragged_rows(T, max_len, num_kv, dev)
 
     ref = _sparse_prefill_attn_torch(
