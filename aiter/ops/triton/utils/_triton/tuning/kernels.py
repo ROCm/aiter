@@ -82,6 +82,9 @@ class KernelSpec:
     cta_split: Callable | None = None
     # True: a path without tl.dot takes BLOCK_SIZE_M/N below space.MIN_DOT_TILE
     vector_tiles: bool = False
+    # keys that must have one value in every bucket of a shape file (layouts of tensors that the
+    # caller prepares once, for example the scale layout of preshuffled weights)
+    file_keys: tuple = ()
 
     def default_backend(self, arch):
         return "gluon" if arch in self.gluon_default_archs else "triton"
@@ -988,6 +991,7 @@ def mxfp4_cta_split(config):
     ),
     backend_kwarg=False,
     bounds=(4, 8, 16, 31, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192),
+    file_keys=("SCALE_MODE",),
 )
 def gemm_afp4wfp4_preshuffle(shape, backend):
     import torch
@@ -1000,17 +1004,24 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
     )
 
     M, N, K = shape["M"], shape["N"], shape["K"]
-    x, _, w, _, _, x_scales, w_scales, _, y = generate_gemm_afp4wfp4_inputs(
-        M,
-        N,
-        K,
-        torch.bfloat16,
-        output=True,
-        shuffle_scales_fg=True,
-        shuffle_weight_fg=True,
-    )
+    # The scales in every SCALE_MODE layout: a candidate takes the layout its config names.
+    scale_modes = ("n8k0", "n32k4", "128row") if backend == "gluon" else ("n8k0",)
+    scales = {}
+    for scale_mode in scale_modes:
+        x, _, w, _, _, x_scales, w_scales, _, y = generate_gemm_afp4wfp4_inputs(
+            M,
+            N,
+            K,
+            torch.bfloat16,
+            output=True,
+            shuffle_scales_fg=True,
+            shuffle_weight_fg=True,
+            scale_mode=scale_mode,
+        )
+        scales[scale_mode] = (x_scales, w_scales)
 
-    def call(config, x, w, x_scales, w_scales, y):
+    def call(config, x, w, y):
+        x_scales, w_scales = scales[config.get("SCALE_MODE", "n8k0")]
         return gemm(x, w, x_scales, w_scales, dtype=torch.bfloat16, y=y, config=config)
 
     def should_skip(config):
@@ -1036,10 +1047,24 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             return True  # the TDM kernel needs 256-wide K tiles that divide K
         if config["num_warps"] not in (2, 4, 8):
             return True  # the only warp layouts the kernel has
-        k_tiles = K // block_k
+        stripe_rows = 128 if config["SCALE_MODE"] == "128row" else 32
+        if (M >= 32 and cta_m % stripe_rows) or cta_n % stripe_rows:
+            return True  # scales come in stripes of stripe_rows rows per CTA
+        if config["SCALE_MODE"] == "128row" and (
+            config["num_warps"] != 4 or cta_m < 128 or cta_n < 128
+        ):
+            return True  # 128row: 4 warps and a CTA tile of 128x128 or more
+        num_ksplit = config["NUM_KSPLIT"]
+        if config["num_ctas"] > 1 and config["REGISTER_STORE"] == 2:
+            return True  # the coalesced store runs on one CTA
+        if num_ksplit > 1 and K // block_k < num_ksplit:
+            return True  # fewer K tiles than splits: the wrapper runs fewer splits
+        if config["GROUP_SIZE_M"] > 1 and M <= block_m:
+            return True  # one row of tiles: grouping changes nothing
+        k_tiles = K // block_k // num_ksplit
         return config["NUM_BUFFERS"] > k_tiles  # the wrapper clamps it there anyway
 
-    return call, (x, w, x_scales, w_scales, y), should_skip
+    return call, (x, w, y), should_skip
 
 
 @kernel(
