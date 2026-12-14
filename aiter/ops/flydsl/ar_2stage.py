@@ -21,7 +21,10 @@ class FlyAR2Stage:
         self.device = device
         self.max_numel = int(max_numel)
         self.world = int(world)
-        assert 2 <= self.world <= WORLD, "the flag layout has TP8 slots"
+        if not 2 <= self.world <= WORLD:
+            raise ValueError(
+                f"FlyAR2Stage: world size 2..{WORLD} (the flag layout has TP8 slots), got {self.world}"
+            )
         from aiter.ops.flydsl.ipc_heap import IpcHeap
 
         def heap(memory):

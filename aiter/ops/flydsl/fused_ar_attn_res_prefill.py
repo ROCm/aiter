@@ -2,6 +2,7 @@
 """Host side of the fused prefill all-reduce + AttnRes read. Kernel and algorithm: kernels/comm/fused_ar_attn_res_prefill.py."""
 
 import flydsl.compiler as flyc
+import torch
 
 from aiter.ops.flydsl.ar_2stage import FlyAR2Stage
 from aiter.ops.flydsl.kernels.comm.fused_ar_attn_res_prefill import (
@@ -34,15 +35,18 @@ class FusedARAttnRes(FlyAR2Stage):
         ps_round is on unless knobs sets it to 0: without it the read scores the unrounded fp32 prefix + S and
         about 11% of out is off by one rounding.
         """
+        self._check(inp, prefix, bank, cw, ow, out, pout)
         M, H = inp.shape
         n = inp.numel()
-        assert n <= self.max_numel and M % self.world == 0
         kn = {k: int(v) for k, v in {"ps_round": 1, **(knobs or {})}.items() if int(v)}
         if not kn.get("cpq"):  # cpq copies the input in the kernel
             self.inbuf[:n].copy_(inp.view(-1))
         slots = self.__dict__.setdefault("_gslot", {})
         if int(nwg) not in slots:
-            assert len(slots) < 64, "grid-barrier slots exhausted"
+            if len(slots) >= 64:
+                raise ValueError(
+                    "FusedARAttnRes: grid-barrier slots exhausted (64 geometries)"
+                )
             slots[int(nwg)] = len(slots)
         gb = slots[int(nwg)]
         key = (
@@ -94,3 +98,49 @@ class FusedARAttnRes(FlyAR2Stage):
         else:
             cf(*args)
         return out, pout
+
+    def _check(self, inp, prefix, bank, cw, ow, out, pout):
+        """Host-only checks: the kernel takes raw pointers, so a wrong dtype, layout or size would read or write
+        out of place without an error."""
+        if inp.dim() != 2:
+            raise ValueError(
+                f"FusedARAttnRes: inp must be [M, H], got {tuple(inp.shape)}"
+            )
+        m, h = inp.shape
+        if m % self.world or h % 512 or inp.numel() > self.max_numel:
+            raise ValueError(
+                f"FusedARAttnRes: M % {self.world} == 0, H % 512 == 0 and M * H <= {self.max_numel} needed, "
+                f"got M={m} H={h}"
+            )
+        bf16, f32 = torch.bfloat16, torch.float32
+        for name, t, dtype, shape in (
+            ("inp", inp, bf16, (m, h)),
+            ("prefix", prefix, bf16, (m, h)),
+            ("out", out, bf16, (m, h)),
+            ("pout", pout, bf16, (m, h)),
+            ("cw", cw, f32, (h,)),
+            ("ow", ow, f32, (h,)),
+        ):
+            if t.dtype != dtype or tuple(t.shape) != shape or not t.is_contiguous():
+                raise ValueError(
+                    f"FusedARAttnRes: {name} must be a contiguous {dtype} tensor of shape {shape}, "
+                    f"got {t.dtype} {tuple(t.shape)} contiguous={t.is_contiguous()}"
+                )
+            if t.device != inp.device:
+                raise ValueError(
+                    f"FusedARAttnRes: {name} is on {t.device}, inp on {inp.device}"
+                )
+        if (
+            bank.dtype != bf16
+            or bank.dim() != 3
+            or bank.shape[0] < m
+            or bank.shape[2] != h
+            or bank.stride(2) != 1
+            or bank.stride(0) % 2
+            or bank.stride(1) % 2
+            or bank.device != inp.device
+        ):
+            raise ValueError(
+                f"FusedARAttnRes: bank must be a bf16 [>= {m}, nvb, {h}] view with unit stride on H and even strides "
+                f"on {inp.device}, got {bank.dtype} {tuple(bank.shape)} strides {bank.stride()} on {bank.device}"
+            )
