@@ -20,7 +20,11 @@ import torch
 
 from .. import logger
 from ..jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG, ENABLE_CK
-from ..jit.utils.chip_info import get_gfx_list, get_gfx_runtime, get_gpu_model
+from ..jit.utils.chip_info import (
+    get_gfx_list,
+    get_gfx_runtime_for_device,
+    get_gpu_model,
+)
 from ..utility.dispatch_verification import record_selection
 
 # The hardware a tuned row is valid for, in tuned-CSV column order.
@@ -31,7 +35,7 @@ TUNING_HARDWARE_FIELDS = ("gfx", "gpu_model", "cu_num")
 def get_tuning_hardware(device_id: int = 0) -> dict[str, str | int]:
     """Cached and shared: do not mutate."""
     return {
-        "gfx": get_gfx_runtime(),
+        "gfx": get_gfx_runtime_for_device(device_id),
         "gpu_model": get_gpu_model(device_id),
         "cu_num": torch.cuda.get_device_properties(device_id).multi_processor_count,
     }

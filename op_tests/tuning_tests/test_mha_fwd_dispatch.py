@@ -286,6 +286,63 @@ class TestMhaFwdTable(_Table):
         self.assertIn("does not exist", logs.output[0])
 
 
+TWO_DEVICES = {
+    0: ("gfx942:sramecc+:xnack-", "AMD Instinct MI325X", 304),
+    1: ("gfx950", "AMD Instinct MI355X", 256),
+}
+
+
+class TestMhaFwdHardware(unittest.TestCase):
+    """A host can hold GPUs of different archs: each device keys on its own."""
+
+    def setUp(self):
+        policy.get_tuning_hardware.cache_clear()
+        self.addCleanup(policy.get_tuning_hardware.cache_clear)
+        # The node-wide arch cache holds the first device's arch.
+        patch = mock.patch(
+            "aiter.jit.utils.chip_info._detect_native", return_value=["gfx942"]
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _properties(self, device_id):
+        arch, _, cu_num = TWO_DEVICES[device_id]
+        return mock.Mock(gcnArchName=arch, multi_processor_count=cu_num)
+
+    def _two_devices(self):
+        """Two devices of different gfx."""
+        return mock.patch.multiple(
+            "torch.cuda",
+            get_device_properties=mock.Mock(side_effect=self._properties),
+            get_device_name=mock.Mock(side_effect=lambda i: TWO_DEVICES[i][1]),
+        )
+
+    def test_the_second_device_keys_on_its_own_gfx(self):
+        with self._two_devices():
+            self.assertEqual(
+                policy.get_tuning_hardware(0),
+                {"gfx": "gfx942", "gpu_model": "mi325x", "cu_num": 304},
+            )
+            self.assertEqual(
+                policy.get_tuning_hardware(1),
+                {"gfx": "gfx950", "gpu_model": "mi355x", "cu_num": 256},
+            )
+
+    def test_the_lookup_cells_follow_the_device(self):
+        with (
+            self._two_devices(),
+            mock.patch.object(
+                policy, "get_gfx_list", return_value=["gfx942", "gfx950"]
+            ),
+        ):
+            self.assertEqual(
+                policy._mha_fwd_local_hardware(0), ("gfx942", "mi325x", "304")
+            )
+            self.assertEqual(
+                policy._mha_fwd_local_hardware(1), ("gfx950", "mi355x", "256")
+            )
+
+
 class TestMhaFwdLookup(_Table):
     def test_an_empty_table_returns_before_reading_the_hardware_or_the_key(self):
         self.use([])
