@@ -35,7 +35,9 @@ the rounding order of the sum shows) and all zeros:
 * after ``compile_sp`` (which launches nothing and leaves its tensors alone)
   both modes capture into one CUDA graph, and every replay with new inputs
   equals an eager run of the same inputs bit for bit; capturing on an engine
-  that has not passed the preflight is refused;
+  that has not passed the preflight is refused, also when the capture is open
+  only on the stream passed to the call (a torch stream, a FlyDSL ``Stream``
+  or a raw handle) or on the engine's device while another device is current;
 * ``compile_sp``, and the first eager call without it, is a collective
   preflight: when one rank's tensors are invalid, or valid but of another size
   or mode than its peers', or a build or its residency check fails on one rank
@@ -580,6 +582,68 @@ def _cold_capture_refused(fly, tp: int, device) -> bool:
     return False
 
 
+def _capture_elsewhere_refused(fly, rank: int, tp: int, device) -> dict:
+    """A capture that the calling thread's current stream does not show is
+    refused too, before any vote or module load: one open on the stream passed
+    to the call (a torch stream, a FlyDSL ``Stream`` of it, its raw handle)
+    while another stream is current, and one open on the engine's device while
+    another device is current (``compile_sp``). The engine has not passed the
+    preflight and stays so. Whether each case was refused, by case."""
+    import torch.distributed as dist
+    from flydsl.expr.typing import Stream
+
+    from aiter.ops.flydsl import quick_allreduce as host
+
+    full = torch.zeros(
+        (_GRAPH_ROWS, _REFUSE_HIDDEN), dtype=torch.bfloat16, device=device
+    )
+    shard = torch.empty(
+        (_GRAPH_ROWS // tp, _REFUSE_HIDDEN), dtype=torch.bfloat16, device=device
+    )
+    capture = torch.cuda.Stream(device=device)
+    idle = torch.cuda.Stream(device=device)
+    other = torch.device(f"cuda:{(rank + 1) % tp}")
+    # (call, what is current inside the capture)
+    cases = {
+        "stream_torch": (
+            lambda: fly.reduce_scatter(full, shard, stream=capture),
+            lambda: torch.cuda.stream(idle),
+        ),
+        "stream_flydsl": (
+            lambda: fly.all_gather(shard, full, stream=Stream(capture)),
+            lambda: torch.cuda.stream(idle),
+        ),
+        "stream_handle": (
+            lambda: fly.reduce_scatter(full, shard, stream=capture.cuda_stream),
+            lambda: torch.cuda.stream(idle),
+        ),
+        "other_device": (
+            lambda: fly.compile_sp(full, shard),
+            lambda: torch.cuda.device(other),
+        ),
+    }
+    res = {}
+    for case, (call, current) in cases.items():
+        res[case] = False
+        with ExitStack() as stack:
+            votes = stack.enter_context(mock.patch.object(dist, "all_gather_object"))
+            loads = stack.enter_context(mock.patch.object(host, "preload_launcher"))
+            try:
+                with (
+                    torch.cuda.graph(torch.cuda.CUDAGraph(), stream=capture),
+                    current(),
+                ):
+                    call()
+            except Exception as exc:  # noqa: BLE001 -- its text is checked
+                res[case] = (
+                    not fly._sp_ready
+                    and not votes.called
+                    and not loads.called
+                    and "compile_sp" in _chain_text(exc)
+                )
+    return res
+
+
 def _op_rows(op: str, rows: int, tp: int) -> tuple[int, int]:
     """(input rows, output rows) of *op* on a *rows*-row full tensor."""
     return {"ar": (rows, rows), "rs": (rows, rows // tp), "ag": (rows // tp, rows)}[op]
@@ -836,6 +900,9 @@ def _run_rank_extras(rank: int, tp: int, init_method: str) -> dict:
                         ladder=_sp_ladder(_PINNED_CAP),
                     )
                 )
+            )
+            res["capture_elsewhere_refused"] = _capture_elsewhere_refused(
+                cold, rank, tp, device
             )
             res["cold_capture_refused"] = _cold_capture_refused(cold, tp, device)
             dist.barrier()
@@ -1461,6 +1528,9 @@ def _assert_extras(ranks, *, world_size) -> None:
                 )
         if not res["cold_capture_refused"]:
             fails.append(f"{where}: capture without compile_sp was not refused")
+        for case, refused in res["capture_elsewhere_refused"].items():
+            if not refused:
+                fails.append(f"{where}: a capture open on {case} was not refused")
     if fails:
         raise AssertionError("; ".join(fails))
 

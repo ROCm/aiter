@@ -1242,7 +1242,36 @@ class FlyQuickAllReduce:
             raise ValueError("FlyQuickAllReduce requires non-overlapping input/output")
         return full_bytes
 
-    def _sp_preflight(self, kind, inp, out) -> None:
+    def _capture_open(self, stream) -> bool:
+        """Whether a CUDA graph capture is open on the calling thread's current
+        stream, on the current stream of this engine's device, or on the stream
+        a launch with *stream* runs on. *stream* is resolved as
+        ``_launch_args`` and FlyDSL's ``Stream`` resolve it: ``None`` is the
+        current stream of this engine's device, a ``Stream`` its value, an int
+        a raw handle (0 the null stream), anything else its ``cuda_stream``."""
+        if torch.cuda.is_current_stream_capturing():
+            return True
+        with torch.cuda.device(self._device_index):
+            targets = [torch.cuda.current_stream()]
+            raw = stream.value if isinstance(stream, Stream) else stream
+            if isinstance(raw, torch.cuda.Stream):
+                targets.append(raw)
+            elif stream is not None:
+                handle = 0 if raw is None else raw
+                if not isinstance(handle, int):
+                    handle = handle.cuda_stream
+                targets.append(
+                    torch.cuda.ExternalStream(handle, device=self.device)
+                    if handle
+                    else torch.cuda.default_stream()
+                )
+            for target in targets:
+                with torch.cuda.stream(target):
+                    if torch.cuda.is_current_stream_capturing():
+                        return True
+        return False
+
+    def _sp_preflight(self, kind, inp, out, stream=None) -> None:
         """Collective: build and load both single-phase modes and agree on the
         call, before any rank launches one.
 
@@ -1258,11 +1287,13 @@ class FlyQuickAllReduce:
 
         *kind* is ``"compile_sp"`` or the mode of the eager launch that runs
         this; *inp* and *out* are that call's tensors, checked as it checks
-        them (``compile_sp`` passes ``full`` and ``shard``). It loads modules,
-        which a CUDA graph capture cannot do, so it is refused there before any
-        vote; every rank must be outside a capture.
+        them (``compile_sp`` passes ``full`` and ``shard``), and *stream* the
+        launch's (``None`` for ``compile_sp``). It loads modules, which a CUDA
+        graph capture cannot do, so it is refused before any vote while a
+        capture is open on that stream or on a current stream
+        (``_capture_open``); every rank must be outside a capture.
         """
-        if torch.cuda.is_current_stream_capturing():
+        if self._capture_open(stream):
             raise RuntimeError(
                 f"FlyQuickAllReduce: {kind} needs the single-phase preflight, "
                 "which loads kernels and agrees the configuration across ranks "
@@ -1321,7 +1352,7 @@ class FlyQuickAllReduce:
         # either: it guards the all-reduce's small-message accuracy cost, and a
         # sequence-parallel caller picks this kernel for its layout.
         if not self._sp_ready:
-            self._sp_preflight(mode, inp, out)
+            self._sp_preflight(mode, inp, out, stream)
         eng = self._sp_engine()
         full_bytes = self._check_sp_payload(mode, inp, out, eng.tile_bytes)
         self._launch_eng(
@@ -1355,7 +1386,8 @@ class FlyQuickAllReduce:
         Until ``compile_sp`` has passed on every rank, the first eager call
         runs it with these tensors, which makes that call a collective (every
         rank makes it, in the same mode and with the same sizes), and a call
-        under CUDA graph capture is refused.
+        is refused while ``stream``, or the current stream of the calling
+        thread or of this engine's device, is capturing a CUDA graph.
         """
         self._run_sp(MODE_RS, inp, out, stream)
 
@@ -1390,6 +1422,8 @@ class FlyQuickAllReduce:
         earlier pass). The exception types differ between ranks, so do not
         branch on the type. Later shapes are checked on their own rank only,
         the checks that depend on addresses (overlap, alignment) included, so
-        they must agree across ranks as well. Refused under CUDA graph capture.
+        they must agree across ranks as well. Refused while the current stream
+        of the calling thread or of this engine's device is capturing a CUDA
+        graph.
         """
         self._sp_preflight("compile_sp", full, shard)
