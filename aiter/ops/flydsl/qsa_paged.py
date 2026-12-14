@@ -228,12 +228,11 @@ def _indexer_uses_prefill_scorer(
     return not (arch.startswith("gfx942") and n_heads == 8)
 
 
-_ROWS_SCORER_TILES_PER_WG = 4
 _ROWS_SCORER_MULTI_TILE_MIN_ROWS_PER_REQUEST = 16
-_ROWS_SCORER_MIN_WORKGROUPS = 128
-_ROWS_SCORER_TWO_TILE_MIN_ROWS = 128
-_ROWS_SCORER_FOUR_TILE_MIN_ROWS = 512
-_ROWS_SCORER_MULTI_TILE_MIN_WORK = 512
+# One unit of work is a 16-row, 64-column tile times the indexer heads: 8 heads
+# do twice the MFMA work per tile, so they reach each step at half the tiles.
+_ROWS_SCORER_TWO_TILE_MIN_WORK = 8192
+_ROWS_SCORER_FOUR_TILE_MIN_WORK = 16384
 
 
 def _indexer_rows_scorer_layout(
@@ -245,10 +244,13 @@ def _indexer_rows_scorer_layout(
 ) -> tuple[bool, int]:
     """``(fold_heads, tiles_per_wg)`` for a row-scorer launch.
 
-    Long prefill walks four column tiles per workgroup to reuse Q and the row
-    setup. Smaller batches give that reuse up to keep enough independent
-    workgroups on the GPU. Padded decode is row-bounded and has no
-    host-visible live width, so it keeps one tile per workgroup.
+    A workgroup walks more column tiles to reuse Q and the row setup, but only
+    once the batch has enough work to keep the GPU full: 1 tile below
+    ``_ROWS_SCORER_TWO_TILE_MIN_WORK`` (row tiles x column tiles x heads), 2
+    below ``_ROWS_SCORER_FOUR_TILE_MIN_WORK``, otherwise 4. The thresholds
+    are measured on gfx950 (256 CUs) at 4 and 8 indexer heads. Padded decode is
+    row-bounded and has no host-visible live width, so it keeps one tile per
+    workgroup.
 
     MTP instead folds four heads into the MFMA M axis: a tile is four rows,
     and one column tile per workgroup keeps the machine full.
@@ -260,23 +262,13 @@ def _indexer_rows_scorer_layout(
 
     row_tiles = ceildiv(rows, 16)
     col_tiles = ceildiv(live_columns, _ROWS_BLOCK_N)
-    tile_work = row_tiles * col_tiles
-    tiles_per_wg = 1
-    if (
-        rows >= _ROWS_SCORER_TWO_TILE_MIN_ROWS
-        or tile_work >= _ROWS_SCORER_MULTI_TILE_MIN_WORK
-    ):
+    tile_work = row_tiles * col_tiles * n_heads
+    if tile_work >= _ROWS_SCORER_FOUR_TILE_MIN_WORK:
+        tiles_per_wg = 4
+    elif tile_work >= _ROWS_SCORER_TWO_TILE_MIN_WORK:
         tiles_per_wg = 2
-    if (
-        rows >= _ROWS_SCORER_FOUR_TILE_MIN_ROWS
-        and tile_work >= _ROWS_SCORER_MULTI_TILE_MIN_WORK
-    ):
-        tiles_per_wg = _ROWS_SCORER_TILES_PER_WG
-    while (
-        tiles_per_wg > 1
-        and row_tiles * ceildiv(col_tiles, tiles_per_wg) < _ROWS_SCORER_MIN_WORKGROUPS
-    ):
-        tiles_per_wg //= 2
+    else:
+        tiles_per_wg = 1
     return False, tiles_per_wg
 
 
