@@ -26,7 +26,9 @@ from flydsl.expr import (
     gpu,
     range_constexpr,
 )
+from flydsl.expr.typing import T
 
+from aiter.ops.flydsl.kernels.dpp_utils import dpp_xor_i32
 from aiter.ops.flydsl.kernels.kernels_common import div_nonneg, kernel_signature
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64, buf_copy_atom
 from aiter.ops.flydsl.kernels.topk.topk_common import _warp_inclusive_prefix_i32
@@ -109,6 +111,23 @@ def _compressed_span(qpos, slen):
 
 def _neg_inf():
     return Float32(float("-inf"))
+
+
+def _row_group_reduce(value, group: int, op):
+    """``op`` of an Int32 over each aligned run of ``group`` lanes, up to 16.
+
+    The butterfly is DPP within a 16-lane row, so it never leaves registers.
+    """
+    offset = group // 2
+    while offset:
+        value = op(value, Int32(dpp_xor_i32(value, offset)))
+        offset //= 2
+    return value
+
+
+def _wave_uniform(value):
+    """An Int32 every lane already agrees on, moved to a scalar register."""
+    return Int32(fx.rocdl.readfirstlane(T.i32, value))
 
 
 def _block_exclusive_count(flag, tid, wave_size, num_waves, wave_totals):
@@ -708,8 +727,6 @@ def build_qsa_indexer_prefill_scores_module(
     class SharedStorage:
         q: fx.Array[BFloat16, _layout_elems(q_shape, q_stride), 16]
         k: fx.Array[BFloat16, _layout_elems(k_shape, k_stride), 16]
-        visible: fx.Array[Int32, block_m, 16]
-        req: fx.Array[Int32, block_m, 16]
         live: fx.Array[Int32, block_n, 16]
 
     @flyc.kernel(
@@ -790,8 +807,6 @@ def build_qsa_indexer_prefill_scores_module(
         storage = fx.SharedAllocator().allocate(SharedStorage).peek()
         q_lds = storage.q.view(fx.make_layout(q_shape, q_stride))
         k_lds = storage.k.view(fx.make_layout(k_shape, k_stride))
-        visible_lds = storage.visible.view(fx.make_layout(block_m, 1))
-        req_lds = storage.req.view(fx.make_layout(block_m, 1))
         live_lds = storage.live.view(fx.make_layout(block_n, 1))
         qk_mma = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, qk_k, BFloat16))
         # One atom per wave. Its M and N projections are the lane's row and
@@ -818,226 +833,260 @@ def build_qsa_indexer_prefill_scores_module(
         qk_b = fx.make_rmem_tensor(fx.make_layout(qk_vec, 1), BFloat16)
         qk_c = fx.make_rmem_tensor(fx.make_layout(4, 1), Float32)
 
-        if tid < Int32(block_m):
-            row = row_tile * Int32(block_m) + tid
-            row_live = row < rows
-            safe_row = row_live.select(row, zero)
-            req = token_to_req[safe_row]
-            req_live = row_live & (req >= zero) & (req < n_req)
-            safe_req = req_live.select(req, zero)
-            qpos = query_positions[safe_row]
-            slen = context_lens[safe_req]
-            visible = fx.min(_compressed_span(qpos, slen), n_columns)
-            visible = req_live.select(visible, zero)
-            visible_lds[tid] = visible
-            req_lds[tid] = req_live.select(req, Int32(-1))
-            if (tile0 == zero) & row_live:
-                row_lens[row] = visible
+        # Q does not depend on the row metadata, so its loads go out first and
+        # overlap the token_to_req -> context_lens chain below.
+        q_parts = []
+        for qpart_q in range_constexpr(q_vectors_per_thread):
+            qlinear_q = tid + Int32(qpart_q * block_threads)
+            qrow_local_q = div_nonneg(qlinear_q, Int32(n_heads * vec_chunks))
+            qrem_q = qlinear_q - qrow_local_q * Int32(n_heads * vec_chunks)
+            qhead_q = div_nonneg(qrem_q, Int32(vec_chunks))
+            qd_chunk_q = qrem_q - qhead_q * Int32(vec_chunks)
+            qrow_q = row_tile * Int32(block_m) + qrow_local_q
+            qsafe_row_q = (qrow_q < rows).select(qrow_q, zero)
+            qs_row_q = fx.logical_divide(
+                fx.slice(q_buf, (qsafe_row_q, qhead_q, None)), vec_layout
+            )
+            qs_src_q = fx.slice(qs_row_q, (None, qd_chunk_q))
+            qs_frag_q = fx.make_fragment_like(qs_src_q)
+            fx.copy(g_copy, qs_src_q, qs_frag_q)
+            q_parts.append(
+                (
+                    qrow_local_q,
+                    qhead_q,
+                    qd_chunk_q * Int32(vec),
+                    fx.Vector(fx.memref_load_vec(qs_frag_q)),
+                )
+            )
+
+        # The tile's first row is always in range, and in a request-major
+        # batch its request is the tile's lowest. Its first K tile's page
+        # entries are loaded now as well; the peeled tile below uses them
+        # when that guess holds.
+        spec_raw = token_to_req[row_tile * Int32(block_m)]
+        spec_live = (spec_raw >= zero) & (spec_raw < n_req)
+        spec_req = spec_live.select(spec_raw, Int32(-1))
+        spec_safe = spec_live.select(spec_raw, zero)
+        spec_phys = []
+        for part_s in range_constexpr(k_vectors_per_thread):
+            col_s = div_nonneg(tid + Int32(part_s * block_threads), Int32(vec_chunks))
+            score_col_s = tile0 * Int32(block_n) + col_s
+            # n_columns is the page table's width in columns.
+            safe_col_s = (score_col_s < n_columns).select(score_col_s, zero)
+            spec_phys.append(page_table[spec_safe, div_nonneg(safe_col_s, page)])
+
+        # Every wave loads all block_m rows' metadata itself, lane l taking
+        # row l % block_m, so each 16-lane DPP row holds the whole tile. The
+        # tile values are then DPP reductions and a row's values are a lane
+        # shuffle: no LDS round trip and no barrier.
+        row = row_tile * Int32(block_m) + lane % Int32(block_m)
+        row_live = row < rows
+        safe_row = row_live.select(row, zero)
+        req = token_to_req[safe_row]
+        req_live = row_live & (req >= zero) & (req < n_req)
+        safe_req = req_live.select(req, zero)
+        qpos = query_positions[safe_row]
+        slen = context_lens[safe_req]
+        visible = fx.min(_compressed_span(qpos, slen), n_columns)
+        visible = req_live.select(visible, zero)
+        row_req = req_live.select(req, Int32(-1))
+        if (tid < Int32(block_m)) & (tile0 == zero) & row_live:
+            row_lens[row] = visible
+        # Every wave reduces the same rows, so these and every branch on them
+        # below are workgroup-uniform.
+        tile_visible = _wave_uniform(_row_group_reduce(visible, block_m, fx.max))
+        req_lo = _wave_uniform(
+            _row_group_reduce(req_live.select(req, n_req), block_m, fx.min)
+        )
+        req_hi = _wave_uniform(_row_group_reduce(row_req, block_m, fx.max))
+        spec_visible = _wave_uniform(
+            _row_group_reduce(
+                (row_req == spec_req).select(visible, zero), block_m, fx.max
+            )
+        )
+
+        # Q is staged once per row tile and reused by every request and tile
+        # this workgroup scores: its mask is any live request, not this one.
+        # The fill stays a thread-linear copy of the whole (row, head, d)
+        # tile, eight bf16 at a time. partition_A is the MFMA A fragment each
+        # lane later reads from this LDS, so it does not name this store:
+        # storing through it would skip elements that fragment does not own
+        # and would retile the global load. A tile no row can see stages Q
+        # too, so the loads above are consumed outside any branch.
+        # All the row shuffles go out before the first store, so their LDS
+        # round trips overlap.
+        q_live = [
+            Int32(gpu.shuffle_idx(row_req, part[0], Int32(64))) >= zero
+            for part in q_parts
+        ]
+        for qpart_q in range_constexpr(q_vectors_per_thread):
+            qrow_local_q, qhead_q, qd0_q, qs_vec_q = q_parts[qpart_q]
+            qreq_live_q = q_live[qpart_q]
+            for iq_q in range_constexpr(vec):
+                qv_q = qreq_live_q.select(qs_vec_q[iq_q].to(Float32), Float32(0.0))
+                q_lds[qrow_local_q, qhead_q, qd0_q + Int32(iq_q)] = qv_q.to(BFloat16)
         gpu.barrier()
-        # Every lane reads the same block_m entries, so these and every branch on
-        # them below are workgroup-uniform.
-        tile_visible = zero
-        req_lo = n_req
-        req_hi = Int32(-1)
-        for r in range_constexpr(block_m):
-            v = visible_lds[Int32(r)]
-            rq = req_lds[Int32(r)]
-            tile_visible = fx.max(v, tile_visible)
-            req_lo = ((rq >= zero) & (rq < req_lo)).select(rq, req_lo)
-            req_hi = fx.max(rq, req_hi)
+
+        # The rows this lane's C values belong to never change, so their
+        # request and width are read once.
+        if const_expr(fold_heads):
+            # The four C values are the four heads of one row.
+            out_rows = [Int32(fx.idx2crd(fx.get_scalar(c_m[0]), fold)[0].unpack())]
+        else:
+            out_rows = [Int32(fx.get_scalar(c_m[i])) for i in range_constexpr(4)]
+        out_reqs = [Int32(gpu.shuffle_idx(row_req, r, Int32(64))) for r in out_rows]
+        out_visible = [Int32(gpu.shuffle_idx(visible, r, Int32(64))) for r in out_rows]
+
+        def score_tile(cur, tile_t, req_visible, phys_parts, scores_out):
+            """Gather K tile ``tile_t`` of request ``cur``, score its rows.
+
+            ``phys_parts`` are this thread's page entries when already loaded.
+            ``scores_out`` is ``scores``, passed in: the rewriter does not see
+            a closure name stored to inside a dynamic ``if``.
+            """
+            for part_t in range_constexpr(k_vectors_per_thread):
+                linear_t = tid + Int32(part_t * block_threads)
+                col_t = div_nonneg(linear_t, Int32(vec_chunks))
+                d_chunk_t = linear_t - col_t * Int32(vec_chunks)
+                score_col_t = tile_t * Int32(block_n) + col_t
+                # req_visible is within n_columns and the context.
+                col_live_t = score_col_t < req_visible
+                safe_col_t = col_live_t.select(score_col_t, zero)
+                logical_page_t = div_nonneg(safe_col_t, page)
+                off_t = safe_col_t - logical_page_t * page
+                if const_expr(phys_parts is None):
+                    phys_t = page_table[cur, logical_page_t]
+                else:
+                    phys_t = phys_parts[part_t]
+                phys_live_t = (phys_t >= zero) & (phys_t < n_cache_blocks)
+                safe_phys_t = phys_live_t.select(phys_t, zero)
+                col_live_t = col_live_t & phys_live_t
+                if const_expr(wide_cache):
+                    k_row_t = _k_page_row(
+                        k_base,
+                        safe_phys_t,
+                        off_t,
+                        page_elems64,
+                        token_elems64,
+                        head_elems64,
+                        zero,
+                        row_ptr_ty,
+                        vec_layout,
+                    )
+                else:
+                    k_row_t = fx.logical_divide(
+                        fx.slice(k_buf, (safe_phys_t, off_t, zero, None)),
+                        vec_layout,
+                    )
+                k_src_t = fx.slice(k_row_t, (None, d_chunk_t))
+                k_frag_t = fx.make_fragment_like(k_src_t)
+                fx.copy(k_copy, k_src_t, k_frag_t)
+                k_vec_t = fx.Vector(fx.memref_load_vec(k_frag_t))
+                d0_t = d_chunk_t * Int32(vec)
+                for i_t in range_constexpr(vec):
+                    kv_t = col_live_t.select(k_vec_t[i_t].to(Float32), Float32(0.0))
+                    k_lds[col_t, d0_t + Int32(i_t)] = kv_t.to(BFloat16)
+                # Every d_chunk of a column stores the same flag.
+                live_lds[col_t] = col_live_t.select(one, zero)
+            gpu.barrier()
+
+            # This wave's 16 columns against the tile: 16 rows per head, or
+            # 4 rows x 4 heads in one chain when folded. K's column is the B
+            # atom's N. The score column is the C atom's N. Both are this
+            # lane's column.
+            n_row_t = wave * Int32(16) + k_col
+            out_n_t = wave * Int32(16) + atom_n
+            accs_t = []
+            for head_t in range_constexpr(mfma_chains):
+                acc4_t = fx.Vector.filled(4, 0.0, Float32)
+                a_head_t = a_head if const_expr(fold_heads) else head_t
+                for ks_t in range_constexpr(k_steps):
+                    dk_t = Int32(ks_t * qk_k)
+                    a_vec_t = fx.Vector.from_elements(
+                        [
+                            q_lds[
+                                a_row,
+                                a_head_t,
+                                dk_t + Int32(fx.get_scalar(a_k[i_t])),
+                            ]
+                            for i_t in range_constexpr(qk_vec)
+                        ],
+                        BFloat16,
+                    )
+                    b_vec_t = fx.Vector.from_elements(
+                        [
+                            k_lds[
+                                n_row_t,
+                                dk_t + Int32(fx.get_scalar(a_k[i_t])),
+                            ]
+                            for i_t in range_constexpr(qk_vec)
+                        ],
+                        BFloat16,
+                    )
+                    acc4_t = fx.Vector(
+                        _qk_mfma(qk_mma, qk_a, qk_b, qk_c, a_vec_t, b_vec_t, acc4_t)
+                    )
+                accs_t.append(acc4_t)
+
+            out_col_t = tile_t * Int32(block_n) + out_n_t
+            # A visible column on an invalid page scored a zeroed K; it must
+            # not tie into the top-512.
+            page_live_t = live_lds[n_row_t] != zero
+            for o_t in range_constexpr(len(out_rows)):
+                row_t = row_tile * Int32(block_m) + out_rows[o_t]
+                score_t = Float32(0.0)
+                if const_expr(fold_heads):
+                    for i_t in range_constexpr(4):
+                        score_t = score_t + fx.max(accs_t[0][i_t], Float32(0.0))
+                else:
+                    for head_t in range_constexpr(n_heads):
+                        score_t = score_t + fx.max(accs_t[head_t][o_t], Float32(0.0))
+                # Rows of other requests are written by their own iteration.
+                mine_t = out_reqs[o_t] == cur
+                if mine_t & (row_t < rows) & (out_col_t < n_columns):
+                    live_t = (out_col_t < out_visible[o_t]) & page_live_t
+                    # ``scores`` must keep a dynamic row stride: a static
+                    # layout, use_32bit_stride=True, or an Int32 linear index
+                    # would wrap.
+                    scores_out[row_t, out_col_t] = live_t.select(
+                        score_t * score_scale, _neg_inf()
+                    )
+            # The next tile or request overwrites k_lds and live_lds.
+            gpu.barrier()
 
         # As in the one-row scorer: skip tiles no row of this block can see.
         if tile0 * Int32(block_n) < tile_visible:
-            # Q is staged once per row tile and reused by every request and tile
-            # this workgroup scores: its mask is any live request, not this one.
-            # The fill stays a thread-linear copy of the whole (row, head, d)
-            # tile, eight bf16 at a time. partition_A is the MFMA A fragment each
-            # lane later reads from this LDS, so it does not name this store:
-            # storing through it would skip elements that fragment does not own
-            # and would retile the global load.
-            for qpart_q in range_constexpr(q_vectors_per_thread):
-                qlinear_q = tid + Int32(qpart_q * block_threads)
-                qrow_local_q = div_nonneg(qlinear_q, Int32(n_heads * vec_chunks))
-                qrem_q = qlinear_q - qrow_local_q * Int32(n_heads * vec_chunks)
-                qhead_q = div_nonneg(qrem_q, Int32(vec_chunks))
-                qd_chunk_q = qrem_q - qhead_q * Int32(vec_chunks)
-                qrow_q = row_tile * Int32(block_m) + qrow_local_q
-                qrow_live_q = qrow_q < rows
-                qsafe_row_q = qrow_live_q.select(qrow_q, zero)
-                qreq_live_q = req_lds[qrow_local_q] >= zero
-                qs_row_q = fx.logical_divide(
-                    fx.slice(q_buf, (qsafe_row_q, qhead_q, None)), vec_layout
-                )
-                qs_src_q = fx.slice(qs_row_q, (None, qd_chunk_q))
-                qs_frag_q = fx.make_fragment_like(qs_src_q)
-                fx.copy(g_copy, qs_src_q, qs_frag_q)
-                qs_vec_q = fx.Vector(fx.memref_load_vec(qs_frag_q))
-                qd0_q = qd_chunk_q * Int32(vec)
-                for iq_q in range_constexpr(vec):
-                    qv_q = qreq_live_q.select(qs_vec_q[iq_q].to(Float32), Float32(0.0))
-                    q_lds[qrow_local_q, qhead_q, qd0_q + Int32(iq_q)] = qv_q.to(
-                        BFloat16
-                    )
-            gpu.barrier()
+            # The guessed request's first tile, on the prefetched page entries.
+            peeled = (
+                spec_live
+                & (spec_req == req_lo)
+                & (tile0 * Int32(block_n) < spec_visible)
+            )
+            if peeled:
+                score_tile(spec_req, tile0, spec_visible, spec_phys, scores)
+            lo_end = fx.min(
+                div_nonneg(spec_visible + Int32(block_n - 1), Int32(block_n)),
+                tile0 + tiles_per_wg,
+            )
+            # A tile of one request on one column tile is now done, and skips
+            # the per-request reduce below.
+            rest_lo = (peeled & (tile0 + one >= lo_end)).select(req_lo + one, req_lo)
             # Names assigned in this loop are its own: a name it shares with
             # the code above would become an scf.for iter_arg.
-            for cur_req in range(req_lo, req_hi + one, one):
+            for cur_req in range(rest_lo, req_hi + one, one):
                 cur = Int32(cur_req)
-                req_visible = zero
-                for r_r in range_constexpr(block_m):
-                    v_r = (req_lds[Int32(r_r)] == cur).select(
-                        visible_lds[Int32(r_r)], zero
+                req_visible = _wave_uniform(
+                    _row_group_reduce(
+                        (row_req == cur).select(visible, zero), block_m, fx.max
                     )
-                    req_visible = fx.max(v_r, req_visible)
-                if tile0 * Int32(block_n) < req_visible:
-                    tile_end = div_nonneg(
-                        req_visible + Int32(block_n - 1), Int32(block_n)
-                    )
-                    tile_end = fx.min(tile_end, tile0 + tiles_per_wg)
-                    # The tile loop's names carry _t, for the same reason.
-                    for cur_tile in range(tile0, tile_end, one):
-                        tile_t = Int32(cur_tile)
-                        for part_t in range_constexpr(k_vectors_per_thread):
-                            linear_t = tid + Int32(part_t * block_threads)
-                            col_t = div_nonneg(linear_t, Int32(vec_chunks))
-                            d_chunk_t = linear_t - col_t * Int32(vec_chunks)
-                            score_col_t = tile_t * Int32(block_n) + col_t
-                            # req_visible is within n_columns and the context.
-                            col_live_t = score_col_t < req_visible
-                            safe_col_t = col_live_t.select(score_col_t, zero)
-                            logical_page_t = div_nonneg(safe_col_t, page)
-                            off_t = safe_col_t - logical_page_t * page
-                            phys_t = page_table[cur, logical_page_t]
-                            phys_live_t = (phys_t >= zero) & (phys_t < n_cache_blocks)
-                            safe_phys_t = phys_live_t.select(phys_t, zero)
-                            col_live_t = col_live_t & phys_live_t
-                            if const_expr(wide_cache):
-                                k_row_t = _k_page_row(
-                                    k_base,
-                                    safe_phys_t,
-                                    off_t,
-                                    page_elems64,
-                                    token_elems64,
-                                    head_elems64,
-                                    zero,
-                                    row_ptr_ty,
-                                    vec_layout,
-                                )
-                            else:
-                                k_row_t = fx.logical_divide(
-                                    fx.slice(k_buf, (safe_phys_t, off_t, zero, None)),
-                                    vec_layout,
-                                )
-                            k_src_t = fx.slice(k_row_t, (None, d_chunk_t))
-                            k_frag_t = fx.make_fragment_like(k_src_t)
-                            fx.copy(k_copy, k_src_t, k_frag_t)
-                            k_vec_t = fx.Vector(fx.memref_load_vec(k_frag_t))
-                            d0_t = d_chunk_t * Int32(vec)
-                            for i_t in range_constexpr(vec):
-                                kv_t = col_live_t.select(
-                                    k_vec_t[i_t].to(Float32), Float32(0.0)
-                                )
-                                k_lds[col_t, d0_t + Int32(i_t)] = kv_t.to(BFloat16)
-                            # Every d_chunk of a column stores the same flag.
-                            live_lds[col_t] = col_live_t.select(one, zero)
-                        gpu.barrier()
-
-                        # This wave's 16 columns against the tile: 16 rows per
-                        # head, or 4 rows x 4 heads in one chain when folded.
-                        # K's column is the B atom's N. The score column is
-                        # the C atom's N. Both are this lane's column.
-                        n_row_t = wave * Int32(16) + k_col
-                        out_n_t = wave * Int32(16) + atom_n
-                        accs_t = []
-                        for head_t in range_constexpr(mfma_chains):
-                            acc4_t = fx.Vector.filled(4, 0.0, Float32)
-                            a_head_t = a_head if const_expr(fold_heads) else head_t
-                            for ks_t in range_constexpr(k_steps):
-                                dk_t = Int32(ks_t * qk_k)
-                                a_vec_t = fx.Vector.from_elements(
-                                    [
-                                        q_lds[
-                                            a_row,
-                                            a_head_t,
-                                            dk_t + Int32(fx.get_scalar(a_k[i_t])),
-                                        ]
-                                        for i_t in range_constexpr(qk_vec)
-                                    ],
-                                    BFloat16,
-                                )
-                                b_vec_t = fx.Vector.from_elements(
-                                    [
-                                        k_lds[
-                                            n_row_t,
-                                            dk_t + Int32(fx.get_scalar(a_k[i_t])),
-                                        ]
-                                        for i_t in range_constexpr(qk_vec)
-                                    ],
-                                    BFloat16,
-                                )
-                                acc4_t = fx.Vector(
-                                    _qk_mfma(
-                                        qk_mma,
-                                        qk_a,
-                                        qk_b,
-                                        qk_c,
-                                        a_vec_t,
-                                        b_vec_t,
-                                        acc4_t,
-                                    )
-                                )
-                            accs_t.append(acc4_t)
-
-                        out_col_t = tile_t * Int32(block_n) + out_n_t
-                        # A visible column on an invalid page scored a zeroed K;
-                        # it must not tie into the top-512.
-                        page_live_t = live_lds[n_row_t] != zero
-                        if const_expr(fold_heads):
-                            # The four C values are the four heads of one row.
-                            row_local_t = Int32(
-                                fx.idx2crd(fx.get_scalar(c_m[0]), fold)[0].unpack()
-                            )
-                            row_t = row_tile * Int32(block_m) + row_local_t
-                            score_t = Float32(0.0)
-                            for i_t in range_constexpr(4):
-                                score_t = score_t + fx.max(accs_t[0][i_t], Float32(0.0))
-                            # Rows of other requests are written by their own
-                            # iteration.
-                            mine_t = req_lds[row_local_t] == cur
-                            if mine_t & (row_t < rows) & (out_col_t < n_columns):
-                                live_t = (
-                                    out_col_t < visible_lds[row_local_t]
-                                ) & page_live_t
-                                # ``scores`` must keep a dynamic row stride:
-                                # a static layout, use_32bit_stride=True, or
-                                # an Int32 linear index would wrap.
-                                scores[row_t, out_col_t] = live_t.select(
-                                    score_t * score_scale, _neg_inf()
-                                )
-                        else:
-                            for i_t in range_constexpr(4):
-                                row_local_t = Int32(fx.get_scalar(c_m[i_t]))
-                                row_t = row_tile * Int32(block_m) + row_local_t
-                                score_t = Float32(0.0)
-                                for head_t in range_constexpr(n_heads):
-                                    score_t = score_t + fx.max(
-                                        accs_t[head_t][i_t], Float32(0.0)
-                                    )
-                                # Rows of other requests are written by their
-                                # own iteration.
-                                mine_t = req_lds[row_local_t] == cur
-                                if mine_t & (row_t < rows) & (out_col_t < n_columns):
-                                    live_t = (
-                                        out_col_t < visible_lds[row_local_t]
-                                    ) & page_live_t
-                                    # ``scores`` must keep a dynamic row stride:
-                                    # a static layout, use_32bit_stride=True, or
-                                    # an Int32 linear index would wrap.
-                                    scores[row_t, out_col_t] = live_t.select(
-                                        score_t * score_scale, _neg_inf()
-                                    )
-                        # The next tile or request overwrites k_lds and live_lds.
-                        gpu.barrier()
+                )
+                tile_lo = (peeled & (cur == req_lo)).select(tile0 + one, tile0)
+                tile_end = fx.min(
+                    div_nonneg(req_visible + Int32(block_n - 1), Int32(block_n)),
+                    tile0 + tiles_per_wg,
+                )
+                for cur_tile in range(tile_lo, tile_end, one):
+                    score_tile(cur, Int32(cur_tile), req_visible, None, scores)
 
     @flyc.jit
     def launch_qsa_indexer_prefill_scores(
