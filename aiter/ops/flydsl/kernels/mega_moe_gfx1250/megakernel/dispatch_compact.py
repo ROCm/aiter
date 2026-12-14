@@ -618,7 +618,7 @@ def stream_segtable(kc):
     rotated by rank inside; then the segment's rows, cut at flag tiles into
     runs of at most R_RUN rows."""
     EPR, FM, FSH, NPOS, NPOS2 = kc.EPR, kc.FM, kc.FSH, kc.NPOS, kc.NPOS2
-    R, SEGS_PAD, SF = kc.R_RUN, kc.SEGS_PAD, kc.SF
+    R, SEGS_PAD, SEG_COLS, SF = kc.R_RUN, kc.SEGS_PAD, kc.SEG_COLS, kc.SF
     i32_rows, l_m = kc.i32_rows, kc.l_m
     l_scan, l_sb, lane = kc.l_scan, kc.l_sb, kc.lane
     npes, rank, tid, wave = kc.npes, kc.rank, kc.tid, kc.wave
@@ -676,7 +676,9 @@ def stream_segtable(kc):
     for q in range_constexpr(Q):
         p, valid, seg, sb, c, nr = ents[q]
         vals = (fx.Int32(valid.select(run0, fx.Int32(0x7FFFFFFF))), sb, c, seg)
-        for k_ in range_constexpr(4):
+        if const_expr(SEG_COLS == 3):
+            vals = (vals[0], sb, c | (seg << fx.Int32(16)))
+        for k_ in range_constexpr(SEG_COLS):
             buffer_store(
                 vals[k_],
                 rsrc_segt,
@@ -685,7 +687,9 @@ def stream_segtable(kc):
             )
         run0 = run0 + nr
     if tid == fx.Int32(0):
-        buffer_store(all_runs, rsrc_segt, fx.Int32(4 * NPOS2), cache_modifier=SCOPE_DEV)
+        buffer_store(
+            all_runs, rsrc_segt, fx.Int32(SEG_COLS * NPOS2), cache_modifier=SCOPE_DEV
+        )
 
 
 @device_fn
@@ -737,6 +741,7 @@ def stream_produce(kc):
     S1F's producer pipeline over this rank's runs, decoded from the segment
     table (copied into LDS past the producer's ring)."""
     EPR, FM, FSH, GATE_R, NPOS2 = kc.EPR, kc.FM, kc.FSH, kc.GATE_R, kc.NPOS2
+    SEG_COLS = kc.SEG_COLS
     R, RBK, ROW, SEGCAP, TBL_OFF = kc.R_RUN, kc.RBK, kc.ROW, kc.SEGCAP, kc.TBL_OFF
     CAP, H, K, MAXR, npes, rank = kc.CAP, kc.H, kc.K, kc.MAXR, kc.npes, kc.rank
     ar, gen, lane, par, tid, wave = kc.ar, kc.gen, kc.lane, kc.par, kc.tid, kc.wave
@@ -747,7 +752,7 @@ def stream_produce(kc):
     )
     tb = ar + fx.Int32(TBL_OFF)
     # Every load in flight before the first LDS store.
-    NV = 4 * NPOS2 // (4 * 4 * WAVE)
+    NV = SEG_COLS * NPOS2 // (4 * 4 * WAVE)
     vs = []
     for c in range_constexpr(NV):
         vs.append(
@@ -761,7 +766,7 @@ def stream_produce(kc):
                 )
             )
         )
-    n_runs = _uniform(_load_i32_dev(rsrc_segt, fx.Int32(4 * NPOS2)))
+    n_runs = _uniform(_load_i32_dev(rsrc_segt, fx.Int32(SEG_COLS * NPOS2)))
     for c in range_constexpr(NV):
         _vst4(
             tb + (tid + fx.Int32(c * 4 * WAVE)) * fx.Int32(16),
@@ -784,7 +789,11 @@ def stream_produce(kc):
         k = qq - _vld(tb + pos * fx.Int32(4))
         sb = _vld(tb + (pos + fx.Int32(NPOS2)) * fx.Int32(4))
         c = _vld(tb + (pos + fx.Int32(2 * NPOS2)) * fx.Int32(4))
-        seg = _vld(tb + (pos + fx.Int32(3 * NPOS2)) * fx.Int32(4))
+        if const_expr(SEG_COLS == 3):
+            seg = c >> fx.Int32(16)
+            c = c & fx.Int32(0xFFFF)
+        else:
+            seg = _vld(tb + (pos + fx.Int32(3 * NPOS2)) * fx.Int32(4))
         dest = seg // fx.Int32(EPR)
         fl = fx.Int32(FM) - (sb & fx.Int32(FM - 1))
         fl = fx.Int32((c < fl).select(c, fl))
