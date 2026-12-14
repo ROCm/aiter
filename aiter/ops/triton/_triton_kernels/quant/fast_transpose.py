@@ -15,6 +15,54 @@ _transpose_packed_fp4_kernel_repr = make_kernel_repr(
 )
 
 
+@triton.jit
+def _transpose_tile(
+    IN_ptr,
+    OUT_ptr,
+    RES_ptr,
+    M,
+    N,
+    stride_in_m,
+    stride_in_n,
+    stride_out_n,
+    stride_out_m,
+    stride_res_n,
+    stride_res_m,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+):
+    """One tile of a matrix transpose; grid axis 0 is the tile index.
+
+    Reads a BLOCK_M x BLOCK_N tile from (M, N) input and writes the transposed
+    tile to (N, M) output.
+    With HAS_RESIDUAL, an (N, M) residual is added to the output; the add is in
+    fp32 and rounds once.
+    """
+    pid = tl.program_id(0)
+    num_n_blocks = tl.cdiv(N, BLOCK_N)
+    pid_m = pid // num_n_blocks
+    pid_n = pid % num_n_blocks
+
+    offs_m = tl.cast(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), tl.int64)
+    offs_n = tl.cast(pid_n * BLOCK_N + tl.arange(0, BLOCK_N), tl.int64)
+
+    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+
+    in_ptrs = IN_ptr + offs_m[:, None] * stride_in_m + offs_n[None, :] * stride_in_n
+    vals = tl.load(in_ptrs, mask=mask)
+
+    if HAS_RESIDUAL:
+        res_ptrs = (
+            RES_ptr + offs_n[None, :] * stride_res_n + offs_m[:, None] * stride_res_m
+        )
+        res = tl.load(res_ptrs, mask=mask)
+        vals = (vals.to(tl.float32) + res.to(tl.float32)).to(vals.dtype)
+
+    out_ptrs = OUT_ptr + offs_n[None, :] * stride_out_n + offs_m[:, None] * stride_out_m
+    tl.store(out_ptrs, vals, mask=mask)
+
+
 @triton.jit(repr=_transpose_2d_kernel_repr)
 def _transpose_2d_kernel(
     IN_ptr,
@@ -35,21 +83,22 @@ def _transpose_2d_kernel(
     Whether the transposed write is staged through LDS is compiler-determined;
     the benchmark against ``t().contiguous()`` measures the net effect.
     """
-    pid = tl.program_id(0)
-    num_n_blocks = tl.cdiv(N, BLOCK_N)
-    pid_m = pid // num_n_blocks
-    pid_n = pid % num_n_blocks
-
-    offs_m = tl.cast(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), tl.int64)
-    offs_n = tl.cast(pid_n * BLOCK_N + tl.arange(0, BLOCK_N), tl.int64)
-
-    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-
-    in_ptrs = IN_ptr + offs_m[:, None] * stride_in_m + offs_n[None, :] * stride_in_n
-    vals = tl.load(in_ptrs, mask=mask)
-
-    out_ptrs = OUT_ptr + offs_n[None, :] * stride_out_n + offs_m[:, None] * stride_out_m
-    tl.store(out_ptrs, vals, mask=mask)
+    _transpose_tile(
+        IN_ptr,
+        OUT_ptr,
+        None,
+        M,
+        N,
+        stride_in_m,
+        stride_in_n,
+        stride_out_n,
+        stride_out_m,
+        0,
+        0,
+        BLOCK_M,
+        BLOCK_N,
+        False,
+    )
 
 
 @triton.jit(repr=_transpose_packed_fp4_kernel_repr)
