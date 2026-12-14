@@ -959,7 +959,9 @@ args = parser.parse_args()
 ci_profile = os.environ.get("AITER_MOE_2STAGE_CI_PROFILE", "default").lower()
 if ci_profile == "standard":
     # Standard CI keeps the representative-token sweep but must not disable the
-    # FlyDSL/Opus CSV validation path; that would silently weaken the check.
+    # FlyDSL/Opus CSV validation path; that would silently weaken the check. It
+    # validates every tuned kernel once (_iter_kernel_cover_cases) instead of
+    # every CSV row; the full profile still runs every row.
     args.tokenNum = _STANDARD_MOE_2STAGE_TOKENS
 # Outside the "standard" profile, preserve whatever argparse already parsed:
 # the historical full-sweep default when "-t"/"--tokenNum" is omitted, or the
@@ -1228,6 +1230,46 @@ def _iter_csv_cases():
             row, kwargs, kernel_name1, seen_stored_rows
         ):
             yield padded_kwargs, extras
+
+
+def _csv_case_kernels(kwargs, extras):
+    """The kernels a tuned-CSV case exercises, keyed apart for padded variants."""
+    padded = bool(kwargs.get("intermediate_pad") or kwargs.get("hidden_pad"))
+    variant = "padded" if padded else "plain"
+    return {
+        (stage, name, variant)
+        for stage, name in (
+            ("stage1", extras.get("kernelName1", "")),
+            ("stage2", extras.get("kernelName2", "")),
+        )
+        if name
+    }
+
+
+def _iter_kernel_cover_cases(cases):
+    """Keep only the tuned-CSV cases that run a kernel no earlier case ran.
+
+    Every stage-1 and stage-2 kernel in the tuned CSVs is still validated, plain
+    and padded, but once instead of at every token/shape row that selects it.
+    The full per-row validation runs with AITER_MOE_2STAGE_CI_PROFILE=full
+    (the nightly / workflow_dispatch MI35X job).
+    """
+    covered = set()
+    kept = dropped = 0
+    for kwargs, extras in cases:
+        kernels = _csv_case_kernels(kwargs, extras)
+        if kernels and kernels <= covered:
+            dropped += 1
+            continue
+        covered |= kernels
+        kept += 1
+        yield kwargs, extras
+    aiter.logger.info(
+        "moe_2stage standard CI profile: %d tuned-CSV cases cover every kernel, "
+        "%d rows that repeat covered kernels are left to the full profile",
+        kept,
+        dropped,
+    )
 
 
 _PER1X32_BF16_FP4 = (aiter.QuantType.per_1x32, dtypes.bf16, dtypes.fp4x2)
@@ -3560,9 +3602,12 @@ else:
     test_swiglu_oai_flat_dispatch()
     # Skip unrelated tuned-CSV validation for an explicit CLI quant sweep.
     if not args.no_flydsl_csv and args.quant is None:
+        _csv_cases = _iter_csv_cases()
+        if ci_profile == "standard" and not args.csv_filter:
+            _csv_cases = _iter_kernel_cover_cases(_csv_cases)
         _case_iters.append(
             _iter_with_env(
-                _iter_csv_cases(),
+                _csv_cases,
                 AITER_SITUV2_A8W4="1",
                 AITER_SITUV2_A4W4=None,
             )

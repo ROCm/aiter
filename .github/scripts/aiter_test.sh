@@ -361,7 +361,7 @@ for file in "${sharded_files[@]}"; do
                 test_cmd=(timeout 75m env AITER_MOE_2STAGE_CI_PROFILE=full python3 "$file")
             else
                 {
-                    echo "Running $file with the standard MoE CI profile: representative token sweep (CSV/FlyDSL validation still runs)"
+                    echo "Running $file with the standard MoE CI profile: representative token sweep, every tuned CSV kernel validated once"
                 } | tee -a latest_test.log
                 test_cmd=(timeout 60m env AITER_MOE_2STAGE_CI_PROFILE=standard python3 "$file")
             fi
