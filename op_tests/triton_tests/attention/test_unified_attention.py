@@ -3752,29 +3752,176 @@ def test_triton_unified_attn_deterministic_rejects_unverified_arch(
         )
 
 
-def test_triton_unified_attn_deterministic_rejects_extend() -> None:
+def _call_deterministic_extend(**overrides):
     q = torch.empty(4, 8, 64, dtype=torch.bfloat16, device="cuda")
     kv = torch.empty(4, 16, 8, 64, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(NotImplementedError, match="decode only"):
-        unified_attention(
-            q=q,
-            k=kv,
-            v=kv,
-            out=torch.empty_like(q),
-            cu_seqlens_q=torch.tensor([0, 4], dtype=torch.int32, device="cuda"),
-            max_seqlen_q=4,
-            seqused_k=torch.tensor([4], dtype=torch.int32, device="cuda"),
-            max_seqlen_k=4,
-            softmax_scale=0.125,
-            causal=True,
-            window_size=(-1, -1),
-            block_table=torch.zeros(1, 1, dtype=torch.int32, device="cuda"),
-            softcap=0,
-            q_descale=None,
-            k_descale=None,
-            v_descale=None,
-            deterministic=True,
+    kwargs = {
+        "q": q,
+        "k": kv,
+        "v": kv,
+        "out": torch.empty_like(q),
+        "cu_seqlens_q": torch.tensor([0, 4], dtype=torch.int32, device="cuda"),
+        "max_seqlen_q": 4,
+        "seqused_k": torch.tensor([4], dtype=torch.int32, device="cuda"),
+        "max_seqlen_k": 4,
+        "softmax_scale": 0.125,
+        "causal": True,
+        "window_size": (-1, -1),
+        "block_table": torch.zeros(1, 1, dtype=torch.int32, device="cuda"),
+        "softcap": 0,
+        "q_descale": None,
+        "k_descale": None,
+        "v_descale": None,
+        "deterministic": True,
+    }
+    kwargs.update(overrides)
+    unified_attention(**kwargs)
+
+
+def test_triton_unified_attn_deterministic_extend_rejects_unverified_arch(
+    monkeypatch,
+) -> None:
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx942")
+    with pytest.raises(NotImplementedError, match="prefill .* on gfx950 only"):
+        _call_deterministic_extend()
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+def test_triton_unified_attn_deterministic_extend_rejects_gluon() -> None:
+    with pytest.raises(NotImplementedError, match="Triton backend"):
+        _call_deterministic_extend(backend="gluon")
+
+
+def _prefill_batch(parts, key_cache, value_cache, window_size, sinks):
+    """One extend per part: (q rows, kv_len, block-table row); max_seqlen_q >= 2."""
+    device = key_cache.device
+    lens = [q.shape[0] for q, _, _ in parts]
+    cu = torch.tensor([0] + lens, dtype=torch.int32, device=device).cumsum(0)
+    cu = cu.to(torch.int32)
+    max_blocks = max(b.numel() for _, _, b in parts)
+    block_tables = torch.zeros(len(parts), max_blocks, dtype=torch.int32, device=device)
+    for i, (_, _, b) in enumerate(parts):
+        block_tables[i, : b.numel()] = b
+    query = torch.cat([q for q, _, _ in parts])
+    output = torch.empty_like(query)
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu,
+        seqused_k=torch.tensor(
+            [n for _, n, _ in parts], dtype=torch.int32, device=device
+        ),
+        max_seqlen_q=max(2, max(lens)),
+        max_seqlen_k=max(n for _, n, _ in parts),
+        softmax_scale=query.shape[-1] ** -0.5,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        sinks=sinks,
+        deterministic=True,
+    )
+    return output.split(lens)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize(
+    "num_heads,head_size,sliding_window,use_sinks",
+    [
+        ((64, 8), 64, None, True),
+        ((64, 8), 64, 128, True),
+        ((32, 8), 128, None, False),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_deterministic_prefill(
+    num_heads, head_size, sliding_window, use_sinks
+) -> None:
+    """With deterministic=True a prompt's rows are the same bits however the prompt
+    is extended: whole, over a cached prefix of any length, in chunks cut anywhere,
+    or beside batchmates of other lengths (including one-token extends)."""
+    rng = random.Random(0)
+    torch.manual_seed(0)
+    device, block_size = "cuda", 16
+    num_query_heads, num_kv_heads = num_heads
+    num_blocks = 2 * 8192 // block_size
+    key_cache = torch.randn(
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        head_size,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    value_cache = torch.randn_like(key_cache)
+    sinks = (
+        torch.randn(num_query_heads, dtype=torch.float32, device=device)
+        if use_sinks
+        else None
+    )
+    window_size = (sliding_window - 1, 0) if sliding_window else (-1, -1)
+
+    def prompt(n):
+        blocks = torch.randint(
+            0,
+            num_blocks,
+            ((n + block_size - 1) // block_size,),
+            dtype=torch.int32,
+            device=device,
         )
+        q = torch.randn(
+            n, num_query_heads, head_size, dtype=torch.bfloat16, device=device
+        )
+        return q, blocks
+
+    def run(parts):
+        return _prefill_batch(parts, key_cache, value_cache, window_size, sinks)
+
+    for total in (7, 129, 1031, 4097):
+        q, blocks = prompt(total)
+        whole = run([(q, total, blocks)])[0]
+        ref = ref_paged_attn(
+            query=q,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            query_lens=[total],
+            kv_lens=[total],
+            block_tables=blocks.unsqueeze(0),
+            scale=head_size**-0.5,
+            out_dtype=torch.bfloat16,
+            sliding_window=sliding_window,
+            sinks=sinks,
+        )
+        torch.testing.assert_close(whole, ref, atol=2e-2, rtol=2e-2)
+        cuts = sorted({1, total - 1, *rng.sample(range(1, total), min(4, total - 1))})
+        for cached in cuts:
+            tail = run([(q[cached:], total, blocks)])[0]
+            assert torch.equal(
+                tail, whole[cached:]
+            ), f"{total - cached} rows over {cached} cached differ from the whole prompt"
+        ends = cuts + [total]
+        chunks = [run([(q[a:b], b, blocks)])[0] for a, b in zip([0] + cuts, ends)]
+        assert torch.equal(torch.cat(chunks), whole), "the chunked prompt differs"
+        for bs in (2, 9, 33):
+            mates = []
+            for _ in range(bs - 1):
+                n = rng.choice((1, 2, rng.randrange(1, 2048)))
+                mq, mb = prompt(n)
+                mates.append((mq, n, mb))
+            pos = rng.randrange(bs)
+            cached = rng.choice(cuts)
+            parts = mates[:pos] + [(q[cached:], total, blocks)] + mates[pos:]
+            assert torch.equal(run(parts)[pos], whole[cached:]), (
+                f"the prompt's last {total - cached} rows at position {pos} of {bs} "
+                "differ from the whole prompt"
+            )
 
 
 @pytest.mark.parametrize(
