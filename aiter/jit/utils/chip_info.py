@@ -506,8 +506,9 @@ def get_tuned_cu_nums(
     fallback off, so a partition uses only its own CU count. It is read at
     the first lookup of each device.
 
-    device is a torch device index and defaults to the current device. When all visible GPUs have the same CU counts, a lookup
-    does not query the device.
+    device is a torch device index and defaults to the current device. When
+    all visible GPUs have the same CU counts, a lookup does not query the
+    device.
 
     The CU counts are the inner loop of a lookup. For each shape that a table
     tries, in its own order (exact shape, then padded or nearest shapes), the
