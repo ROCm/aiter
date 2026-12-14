@@ -544,6 +544,8 @@ class AITER_CONFIG:
 
         # Numeric columns compare as numbers, so 256 and 256.0 are one shape.
         comparable = merge_df.apply(as_numbers)
+        # The key as it is compared, for the messages below.
+        shown_keys = list(dedup_keys)
         if has_tag:
             # Lookups skip flydsl_fallback rows and serve every other row
             # whatever its _tag, keeping the first per shape, so as a key the
@@ -551,6 +553,7 @@ class AITER_CONFIG:
             # compares the label exactly, so a padded "flydsl_fallback " is a
             # live row there and here.
             comparable["_tag"] = merge_df["_tag"].astype(str).eq("flydsl_fallback")
+            shown_keys[shown_keys.index("_tag")] = "_tag (fallback or live)"
         duplicated_mask = comparable.duplicated(subset=dedup_keys, keep=False)
         if not duplicated_mask.any():
             return
@@ -559,7 +562,7 @@ class AITER_CONFIG:
         dup_rows = merge_df[duplicated_mask].sort_values(dedup_keys)
         dup_header = (
             f"Found {dup_count} duplicate shape entries during merge of "
-            f"'{merge_name}' (dedup key: {dedup_keys}).\n"
+            f"'{merge_name}' (dedup key: {shown_keys}).\n"
         )
         env_hint = (
             f"To use only specific tables, set {env_name or 'the matching AITER_CONFIG_* env var'} "

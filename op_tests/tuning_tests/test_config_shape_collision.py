@@ -384,6 +384,7 @@ class TestConfigShapeCollision(unittest.TestCase):
                 )
                 if collides:
                     self.assertIn("duplicate shape", (err or "").lower())
+                    self.assertIn("'_tag (fallback or live)']", err)
                 else:
                     self.assertIsNone(err, err)
 
