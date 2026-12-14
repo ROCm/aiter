@@ -396,13 +396,16 @@ def test_check_platform_refuses_an_unsupported_key(key):
 
 @pytest.mark.parametrize("key", sorted(policy.SP_INT4_WINDOWS))
 def test_each_window_has_the_engine_the_single_phase_modes_need(key):
-    # FlyQuickAllReduce._sp_engine runs them on a super_tile=1 engine at the
+    # FlyQuickAllReduce._sp_engine runs them on the super_tile=1 engine at the
     # default block, on an uncached inbox; a window for a platform without
-    # them would only fail when compile_sp runs on that platform.
+    # them would only fail when compile_sp runs on that platform. The engines
+    # are the ones the constructor builds from the mesh ladder: _engine_caps
+    # adds a super_tile=1 engine at every block a rung names.
     from aiter.ops.flydsl.allreduce_host_shared import _resolve_inbox_flags
     from aiter.ops.flydsl.kernels.comm.allreduce_shared import BLOCK
+    from aiter.ops.flydsl.quick_allreduce import ALGORITHMS, FlyQuickAllReduce
 
-    _, link, world_size = key
-    rungs = policy.MESH_ST_LADDER[key]
-    assert any(r.super_tile == 1 and r.block == BLOCK for r in rungs)
+    arch, link, world_size = key
+    rungs = ALGORITHMS["mesh"].st_ladder(world_size=world_size, link=link, arch=arch)
+    assert (1, BLOCK) in FlyQuickAllReduce._engine_caps(rungs)
     assert _resolve_inbox_flags("auto", world_size, link)[1] == "uncached"
