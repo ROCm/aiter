@@ -1392,6 +1392,22 @@ _BF16_CASES = _COMMON_CASES + [
             "cluster_steps": False,
         },
     ),
+    # A sparse BF16 MTP4 page64 grid splits its 32 rows over 2 CTAs on
+    # gfx1250, so its FP8 output takes the standalone quant; empty and padded
+    # rows included.
+    (
+        "mtp4-g8-page64-split",
+        {
+            "query_length": 4,
+            "group_size": 8,
+            "block_size": 64,
+            "lengths": (0, 1, 257, 1027),
+            "max_partitions": 8,
+            "capture": True,
+            "splits": 2,
+            "quant": "fallback",
+        },
+    ),
     # The spilling D1024/G16/MTP4 page128 tile splits its query rows over four
     # CTAs on gfx1250, so its FP8 output takes the standalone quant.
     (
@@ -2619,6 +2635,8 @@ def _check_pipe_policy(pa, case, arch, compile_kwargs):
         assert compile_kwargs[-1]["cluster_steps"] == case["cluster_steps"]
     if case["cluster_runs"] is not None and arch == "gfx1250":
         assert compile_kwargs[-1]["cluster_runs"] == case["cluster_runs"]
+    if case["splits"] is not None and arch == "gfx1250":
+        assert compile_kwargs[-1].get("query_splits", 1) == case["splits"]
     if case["pipe"]:
         schedule_kwargs = dict(compile_kwargs[-1])
         schedule_kwargs.pop("architecture", None)

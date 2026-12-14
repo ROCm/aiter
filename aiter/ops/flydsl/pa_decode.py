@@ -1791,22 +1791,38 @@ def pa_decode(
     # lose: unwindowed sinks with plain V on page128 MTP4 g16 tiles at batch 1
     # (0.86-0.95x; windowed ones gain), and per-tensor plain-V D256 page64
     # tiles under cold KV (0.83-0.95x; per-token ones gain 1.08-1.17x).
+    # BF16 MTP tiles with transposed V split the same way on page64 caches and
+    # at head dims 256-512 (D1024 keeps its own split; page128 tiles below
+    # D256 gain nothing: 1.03x, down to 0.78x). Their split rows are
+    # bit-identical to unsplit ones, and their FP8 output quant runs after the
+    # output. A 64-row BF16 tile that cannot split four ways splits two ways
+    # (1.31-1.41x). A 32-row tile below D256 splits only while the split grid
+    # fills at most half the CUs: on a full grid it ran 0.90-0.99x, where
+    # D256-D512 ones gain.
     query_splits = 1
     if (
         arch in ("gfx1250", "gfx1250-strict")
-        and not (is_bf16_kv or nvfp4)
         and query_length > 1
         and head_dim <= 512
-        and not (
-            sinks is not None
-            and sliding_window == 0
-            and not trans_v
-            and block_size == 128
-            and query_length == 4
-            and query_group_size == 16
-        )
-        and not (
-            not per_token_kv and not trans_v and head_dim == 256 and block_size == 64
+        and (
+            (
+                not (is_bf16_kv or nvfp4)
+                and not (
+                    sinks is not None
+                    and sliding_window == 0
+                    and not trans_v
+                    and block_size == 128
+                    and query_length == 4
+                    and query_group_size == 16
+                )
+                and not (
+                    not per_token_kv
+                    and not trans_v
+                    and head_dim == 256
+                    and block_size == 64
+                )
+            )
+            or (is_bf16_kv and trans_v and (block_size == 64 or head_dim >= 256))
         )
     ):
         split_rows = query_length * query_group_size
@@ -1829,7 +1845,13 @@ def pa_decode(
             live_ctas *= num_kv_heads
         else:
             live_ctas = None
-        if live_ctas is not None and live_ctas * splits <= num_compute_units:
+        split_ctas = num_compute_units
+        if is_bf16_kv and live_ctas is not None:
+            if split_rows < 64 and head_dim < 256:
+                split_ctas //= 2
+            if splits == 4 and live_ctas * splits > split_ctas:
+                splits = 2
+        if live_ctas is not None and live_ctas * splits <= split_ctas:
             query_splits = splits
     if query_splits > 1:
         tile_options["query_splits"] = query_splits
