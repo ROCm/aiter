@@ -964,8 +964,9 @@ def test_qsa_bf16_gqa_prefetch_reference(
 
     if not torch.cuda.is_available() or not torch.version.hip:
         pytest.skip("the packaged prefetch configuration requires gfx942")
-    device = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if device.gcnArchName.split(":")[0] != "gfx942":
+    from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
+
+    if get_gfx_runtime_for_device() != "gfx942":
         pytest.skip("the packaged prefetch configuration requires gfx942")
 
     torch.manual_seed(321)
