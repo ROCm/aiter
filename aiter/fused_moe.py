@@ -4843,7 +4843,9 @@ def get_2stage_cfgs(
         # column. Stage 1 computes the others: zero from w1's zero padding, times w2's
         # zero padding. For the v2 layout this stands until its stage 2 skips the
         # padding (#7917).
-        if is_opus2:
+        if not intermediate_pad:
+            stage1_inter_dim_pad = 0
+        elif is_opus2:
             stage1_inter_dim_pad = intermediate_pad
         elif is_flydsl2 and not is_flydsl2_layout:
             flydsl_moe_kernels = _get_flydsl_moe_kernels()
@@ -4854,7 +4856,7 @@ def get_2stage_cfgs(
                 stage1_inter_dim_pad = 0
             else:
                 tile_k2 = flydsl_moe_kernels.resolve_flydsl_stage2_tile_k(
-                    inter_dim, params2["tile_k"]
+                    inter_dim, params2["tile_k"], warn=False
                 )
                 stage1_inter_dim_pad = min(tile_k2, intermediate_pad // 128 * 128)
         elif is_cktile2:
