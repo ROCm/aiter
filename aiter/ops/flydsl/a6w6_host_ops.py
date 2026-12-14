@@ -15,10 +15,31 @@ output. Every op runs on the current stream.
 import flydsl.expr as fx
 import torch
 
-from aiter.jit.utils.chip_info import get_cu_num
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
 from .kernels.kernels_common import per_device_cache
 from .kernels.tensor_shim import _run_compiled
+
+
+def a6w6_host_ops_unsupported(*, in_features=None, norm_features=None):
+    """Why these ops cannot run here, or None. ``in_features``: a projection's input width
+    (``a6w6_host_linear``, ``a6w6_host_linear_to_a``); ``norm_features``: the width of the
+    rows ``norm_quant`` normalizes. Callers fall back to the unfused ops on a reason."""
+    from .kernels.gemm_a6w6_4wave import BLOCK_K
+    from .kernels.norm_quant import CHUNK
+
+    if get_gfx_runtime() != "gfx950":
+        return f"needs gfx950, got {get_gfx_runtime()}"
+    if in_features is not None and (in_features <= 0 or in_features % BLOCK_K):
+        return (
+            f"in_features must be a positive multiple of {BLOCK_K}, got {in_features}"
+        )
+    if norm_features is not None and (norm_features <= 0 or norm_features % CHUNK):
+        return (
+            f"norm_quant's rows must be a positive multiple of {CHUNK} wide, got "
+            f"{norm_features}"
+        )
+    return None
 
 
 def _check(name, tensor, dtype, numel, device):
