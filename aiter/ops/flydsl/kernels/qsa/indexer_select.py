@@ -906,25 +906,19 @@ def build_qsa_indexer_prefill_scores_module(
         )
 
         # Q is staged once per row tile and reused by every request and tile
-        # this workgroup scores: its mask is any live request, not this one.
+        # this workgroup scores. It is stored as loaded: an MFMA output row
+        # depends only on its own A row, and a row with no live request (or
+        # past ``rows``, which reads row 0) is never written to ``scores``.
         # The fill stays a thread-linear copy of the whole (row, head, d)
         # tile, eight bf16 at a time. partition_A is the MFMA A fragment each
         # lane later reads from this LDS, so it does not name this store:
         # storing through it would skip elements that fragment does not own
         # and would retile the global load. A tile no row can see stages Q
         # too, so the loads above are consumed outside any branch.
-        # All the row shuffles go out before the first store, so their LDS
-        # round trips overlap.
-        q_live = [
-            Int32(gpu.shuffle_idx(row_req, part[0], Int32(64))) >= zero
-            for part in q_parts
-        ]
         for qpart_q in range_constexpr(q_vectors_per_thread):
             qrow_local_q, qhead_q, qd0_q, qs_vec_q = q_parts[qpart_q]
-            qreq_live_q = q_live[qpart_q]
             for iq_q in range_constexpr(vec):
-                qv_q = qreq_live_q.select(qs_vec_q[iq_q].to(Float32), Float32(0.0))
-                q_lds[qrow_local_q, qhead_q, qd0_q + Int32(iq_q)] = qv_q.to(BFloat16)
+                q_lds[qrow_local_q, qhead_q, qd0_q + Int32(iq_q)] = qs_vec_q[iq_q]
         gpu.barrier()
 
         # The rows this lane's C values belong to never change, so their
@@ -983,9 +977,11 @@ def build_qsa_indexer_prefill_scores_module(
                 fx.copy(k_copy, k_src_t, k_frag_t)
                 k_vec_t = fx.Vector(fx.memref_load_vec(k_frag_t))
                 d0_t = d_chunk_t * Int32(vec)
+                # Stored as loaded. An output column depends only on its own K
+                # column, and a column that is not live is overwritten with
+                # -inf below, so a masked column needs no zeroed K.
                 for i_t in range_constexpr(vec):
-                    kv_t = col_live_t.select(k_vec_t[i_t].to(Float32), Float32(0.0))
-                    k_lds[col_t, d0_t + Int32(i_t)] = kv_t.to(BFloat16)
+                    k_lds[col_t, d0_t + Int32(i_t)] = k_vec_t[i_t]
                 # Every d_chunk of a column stores the same flag.
                 live_lds[col_t] = col_live_t.select(one, zero)
             gpu.barrier()
