@@ -6,11 +6,14 @@ import functools as _functools
 import math
 import operator as _operator
 import os as _os
+import warnings as _warnings
 from collections import namedtuple as _namedtuple
 from dataclasses import dataclass as _dataclass
+from dataclasses import field as _field
 from numbers import Real as _Real
 from typing import Any
 
+import numpy as _np
 import torch
 import triton
 import triton.language as tl
@@ -678,6 +681,12 @@ def pa_ps_fwd_asm(
 # ---------------------------------------------------------------------------
 # pa_decode_bf16_asm (gfx1250) -- persistent / split-KV paged-attention decode.
 #
+# kv_layout="default" (below) is the tq16 kernel on the tiled page-256 cache;
+# kv_layout="head_major" (the section after pa_decode_bf16_asm) runs the
+# head-major page-256 cache kernels with GPU / host persistent metadata,
+# the sliding-window verify kernels and the fused RMSNorm * sigmoid(gate)
+# epilogue. Both are reached through the same public functions.
+#
 # Wraps the SP3 kernel PA_DECODE_D64_1TG_4W_PS (head_dim=64, page_size=256,
 # gqa=8).  FP8 Q **and** FP8 paged KV cache, bf16 output, **per-tensor** scalar
 # dequant scales for Q/K/V (distinct from the per-token/per-block scale tensors
@@ -996,12 +1005,12 @@ def pa_decode_bf16(
     kv_indices: torch.Tensor,
     context_lens: torch.Tensor,
     softmax_scale: float,
-    kv_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor | None,
     gqa: int = 8,
     mtp: int = 0,
-    query_scale: torch.Tensor | None = None,
-    key_scale: torch.Tensor | None = None,
-    value_scale: torch.Tensor | None = None,
+    query_scale: torch.Tensor | float | None = None,
+    key_scale: torch.Tensor | float | None = None,
+    value_scale: torch.Tensor | float | None = None,
     qo_indptr: torch.Tensor | None = None,
     work_indptr: torch.Tensor | None = None,
     work_info: torch.Tensor | None = None,
@@ -1010,14 +1019,93 @@ def pa_decode_bf16(
     sink: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     backend: str | None = None,
+    *,
+    kv_layout: str = "default",
+    window_left: int = -1,
+    gate: torch.Tensor | None = None,
+    gate_eps: float = 1e-5,
+    metadata: "PaDecodeBf16Metadata | None" = None,
 ) -> torch.Tensor:
     """Paged-attention fp8 decode -- the neutral name for this op.
 
     Arguments and output are those of the routed contract; see
     :func:`_pa_decode_bf16_routed`. ``backend`` pins the implementation and
     bypasses routing when given.
+
+    The keyword-only parameters select the head_major kernels; any
+    non-default value bypasses routing (the routed contract covers the
+    default layout only):
+      * ``kv_layout``: ``"default"`` (the tiled ``K[pages, Hkv, 4, 256, 16]``
+        cache) or ``"head_major"`` (256-token pages, every KV head's 16 KiB
+        contiguous in WMMA fragment order, V transposed; one ``kv_cache
+        [pages, 2, Hkv, 16384]`` fp8 buffer per layer passed as the views
+        ``K = kv_cache[:, 0]``, ``V = kv_cache[:, 1]``). head_major takes
+        ``Q [B * q_len, Hkv * 8, 64]`` (or ``[B, q_len, Hkv, 8, 64]``) with
+        ``q_len = mtp + 1``: ``mtp=0`` decode, ``mtp=7`` q_len-8 speculative
+        verify (per-row causal mask). ``qo_indptr``/``work_*``/``split_*``
+        must be None. With ``window_left >= 0`` (and ``mtp=7``, no
+        ``metadata``) the sliding-window verify kernels run (``kv_indptr`` =
+        the request starts in ``kv_indices`` in 256-token pages, or
+        ``arange(B) * row_stride`` for a block table); otherwise ``kv_indptr``
+        must be None and the persistent kernels run on ``metadata`` (built
+        here on the host when None: a sync).
+      * ``window_left``: -1 (full attention) or the window (head_major only).
+      * ``gate``/``gate_eps``: head_major's fused epilogue
+        ``out = bf16(o * rsqrt(mean(o^2) + gate_eps) * sigmoid(gate))`` per
+        64-wide head row (``gate`` bf16 ``[B * q_len, Hkv * 8 * 64]`` with a
+        contiguous last dimension and a 16-byte-multiple row stride below
+        16 MiB); None: the plain attention output.
+      * ``metadata``: see below.
+
+    kv_layout="head_major" (gfx1250; byte layout: pa_decode_bf16_kv_offsets)::
+
+        kv_cache = aiter.pa_decode_bf16_kv_cache(num_pages, Hkv, "cuda")
+        aiter.pa_decode_bf16_write_kv(k, v, kv_cache, slot_mapping)
+        K, V = kv_cache[:, 0], kv_cache[:, 1]
+        # full-attention layers: persistent kernels, GPU metadata (once per step)
+        m = aiter.get_pa_decode_bf16_metadata(None, 8, Hkv, max_batch=B)
+        aiter.update_pa_decode_bf16_metadata_(m, context_lens)
+        out = aiter.pa_decode_bf16(q, K, V, kv_indices, context_lens, 0.125, None,
+                                   mtp=7, kv_layout="head_major", metadata=m,
+                                   gate=g)
+        # sliding-window verify layers: no metadata, kv_indptr in pages
+        out = aiter.pa_decode_bf16(q, K, V, kv_indices, context_lens, 0.125,
+                                   page_indptr, mtp=7, kv_layout="head_major",
+                                   window_left=2047, gate=g)
+
+    head_major specifics:
+      * ``metadata``: :func:`get_pa_decode_bf16_metadata` for these lengths,
+        q_len and Hkv (refreshed in place with
+        :func:`update_pa_decode_bf16_metadata_`); it carries the work list,
+        split buffers, merge counters, the chunk-unit kv_indptr (pass
+        ``kv_indptr=None``) and the launch settings (``fuse_mode``,
+        ``timeout_us``, ``check``, ``records``, ``use_q8``, ``use_h2``,
+        ``cluster``: change them with ``dataclasses.replace``). Requests past
+        the metadata's batch (CUDA-graph padding) get no work. A metadata built
+        with ``window_left >= 0`` is valid only for launches with that window.
+        No allocation and no sync with ``metadata`` and ``out`` given and
+        by-value scales (CUDA-graph safe).
+      * scales: ``query_scale``/``key_scale``/``value_scale`` as Python floats
+        (graph-safe) or 1-element tensors (read on the host: a GPU tensor
+        syncs); None = 1. ``softmax_scale`` by value. Logit = softmax_scale *
+        query_scale * key_scale * (q . k); ``sink`` (fp32 ``[Hkv * 8]``) is in
+        the same units.
+      * sliding window (``window_left >= 0``, ``metadata=None``, ``mtp=7``):
+        every request is computed (graph padding requests need length 0 or a
+        valid page table); the kernel follows the batch
+        (:func:`pa_decode_bf16_swa_kernel`); ``pa_decode_bf16_asm(...,
+        kernelName=<its knl_name>)`` pins one (bitwise the same output).
     """
     _check_backend("pa_decode_bf16", backend, ("asm",))
+    if _pa_decode_bf16_head_major_layout(
+        kv_layout, window_left, gate, gate_eps, metadata
+    ):
+        return _pa_decode_bf16_head_major(
+            Q, K, V, kv_indices, context_lens, softmax_scale, kv_indptr, gqa, mtp,
+            query_scale, key_scale, value_scale, qo_indptr, work_indptr, work_info,
+            split_o, split_lse, sink, out, None, window_left, gate, gate_eps,
+            metadata,
+        )  # fmt: skip
     if backend is None:
         return _pa_decode_bf16_routed(
             Q,
@@ -1071,12 +1159,12 @@ def pa_decode_bf16_asm(
     kv_indices: torch.Tensor,
     context_lens: torch.Tensor,
     softmax_scale: float,
-    kv_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor | None,
     gqa: int = 8,
     mtp: int = 0,
-    query_scale: torch.Tensor | None = None,
-    key_scale: torch.Tensor | None = None,
-    value_scale: torch.Tensor | None = None,
+    query_scale: torch.Tensor | float | None = None,
+    key_scale: torch.Tensor | float | None = None,
+    value_scale: torch.Tensor | float | None = None,
     qo_indptr: torch.Tensor | None = None,
     work_indptr: torch.Tensor | None = None,
     work_info: torch.Tensor | None = None,
@@ -1085,14 +1173,33 @@ def pa_decode_bf16_asm(
     sink: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     kernelName: str | None = None,
+    *,
+    kv_layout: str = "default",
+    window_left: int = -1,
+    gate: torch.Tensor | None = None,
+    gate_eps: float = 1e-5,
+    metadata: "PaDecodeBf16Metadata | None" = None,
 ) -> torch.Tensor:
-    """The historical spelling of :func:`pa_decode_bf16`. Signature unchanged.
+    """The historical spelling of :func:`pa_decode_bf16`. Signature unchanged
+    up to ``kernelName``; the keyword-only parameters are those of
+    :func:`pa_decode_bf16` and bypass routing when not default.
 
     An ordinary call routes: the ``_asm`` is a historical artifact of there
     having been no neutral spelling, not a caller asking for that backend.
     ``kernelName`` is the exception -- it pins one asm kernel, which no
-    provider has, so passing it bypasses routing.
+    provider has, so passing it bypasses routing. With kv_layout="head_major"
+    it pins a sliding-window kernel by its csv knl_name (see
+    :func:`pa_decode_bf16_swa_kernel`).
     """
+    if _pa_decode_bf16_head_major_layout(
+        kv_layout, window_left, gate, gate_eps, metadata
+    ):
+        return _pa_decode_bf16_head_major(
+            Q, K, V, kv_indices, context_lens, softmax_scale, kv_indptr, gqa, mtp,
+            query_scale, key_scale, value_scale, qo_indptr, work_indptr, work_info,
+            split_o, split_lse, sink, out, kernelName, window_left, gate, gate_eps,
+            metadata,
+        )  # fmt: skip
     if kernelName is None:
         return _pa_decode_bf16_routed(
             Q,
@@ -1137,6 +1244,1354 @@ def pa_decode_bf16_asm(
         out,
         kernelName,
     )
+
+
+# ---------------------------------------------------------------------------
+# pa_decode_bf16, kv_layout="head_major" (gfx1250): decode (mtp=0, q_len 1) and
+# speculative verify (mtp=7, q_len 8) on a page-256 KV cache with contiguous KV heads,
+# optionally fusing out = head_RMSNorm(o) * sigmoid(gate) into the output stores.
+# Kernels: csv rows with head_major 1, selected by knl_name.
+#   * Full attention: persistent kernels (main / q8 / h2) on metadata that gives each
+#     workgroup a list of work items (one request, all KV heads, a range of 64-token
+#     chunks); split requests are merged in the same launch. Metadata is built on the
+#     GPU (graph-capturable, once per step) or on the host (reference; the only one
+#     for the Hkv 2 pair-aware schedule). Cluster launch of 16 workgroups unless the
+#     stream is CU-masked or AITER_PA_DECODE_BF16_CLUSTER=0.
+#   * Sliding-window verify (window_left >= 0, no metadata): swa_rs / swa_rv / swa_plain.
+# Wait mode assumes every workgroup is resident; if other streams hold CUs a merger
+# gives up after `timeout_us` and the group's completion merges instead (counted in
+# the status words; check=True / AITER_PA_DECODE_BF16_CHECK=1 warns).
+# ---------------------------------------------------------------------------
+_PA_HM_GQA = 8
+_PA_HM_CHUNK = 64  # work items split at 64-token chunks (4 per 256-token page)
+_PA_HM_ITEM_PAGES = 12.0  # chunks charged per extra item of a worker (decode)
+_PA_HM_ITEM_PAGES_VERIFY = 16.0  # same, verify (q_len 8)
+_PA_HM_H2_STALL = 8.0  # h2: lockstep stall per extra item of a worker pair
+_PA_HM_H2_SLOTS = 5  # h2: LDS ring slots of each half
+# Cluster launch size (grid padded with empty workers); 0 via env or cluster=0: plain launches.
+_PA_HM_CLUSTER = 16
+_PA_HM_COUNTER_BYTES = 64  # per reduce group (<= one per request)
+# Wait-mode poll limit per merger (a normal wait is < 20 us). After it the merger leaves its
+# share to the group's completion: correct output, slower launch.
+_PA_HM_TIMEOUT_US = 2000
+_PA_HM_STATUS_WORDS = 4  # timed-out mergers, 3 fallback-merge counters
+_PA_HM_MODES = {"last": 0, "wait": 1, "off": 2}
+# KV cache [pages, 2, kv_heads, 16384]: one KV head's K (or V) block of a page
+_PA_HM_PAGE = 256
+_PA_HM_HEAD_BYTES = _PA_HM_PAGE * 64
+# Sliding-window objects plain / row split / row split 256 VGPRs (pa_decode_bf16_hm_swa_asm's codes
+# 0 / 1 / 2) by csv knl_name (kernelName of pa_decode_bf16_asm, pa_decode_bf16_swa_kernel).
+_PA_HM_SWA_KERNELS = tuple(
+    f"_ZN5aiter{len(stem)}{stem}E"
+    for stem in (
+        "pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_swa",
+        "pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa",
+        "pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa_v256",
+    )
+)
+_PA_HM_Q8_SLOTS = 6  # q8 ring slots (the validated value)
+_PA_HM_RECORD_DWORDS = 16  # q8 first-item record per grid worker (kernarg 0x78)
+_PA_HM_INFO_WORDS = 32  # info words at the end of the metadata buffer
+_PA_HM_GPU_MAX = 1024  # GPU metadata: at most 1024 requests and 1024 grid workers
+_PA_HM_EPS = 1e-5  # the fused epilogue's default eps
+_PA_HM_COUNTERS: dict = {}
+_PA_HM_CUS: dict = {}
+
+
+@compile_ops(
+    "module_pa_decode_bf16_asm",
+    fc_name="pa_decode_bf16_hm_metadata",
+    ffi_type="ctypes",
+)
+def _pa_decode_bf16_hm_metadata(
+    dst: torch.Tensor,
+    context_lens: torch.Tensor,
+    staging: torch.Tensor,
+    info: torch.Tensor,
+    q_len: int,
+    window_left: int,
+    workers: int,
+    max_batch: int,
+    grid_workers: int,
+    item_pages: float,
+    stall_pages: float,
+    kv_heads: int,
+) -> int: ...
+
+
+@compile_ops(
+    "module_pa_decode_bf16_asm",
+    fc_name="pa_decode_bf16_hm_metadata_gpu",
+    ffi_type="ctypes",
+)
+def _pa_decode_bf16_hm_metadata_gpu(
+    dst: torch.Tensor,
+    context_lens: torch.Tensor,
+    num_requests: torch.Tensor | None,
+    q_len: int,
+    window_left: int,
+    workers: int,
+    pad: int,
+    max_batch: int,
+    grid_workers: int,
+    item_pages: float,
+    row_stride: int,
+) -> int: ...
+
+
+@compile_ops(
+    "module_pa_decode_bf16_asm",
+    fc_name="pa_decode_bf16_hm_asm",
+    ffi_type="ctypes",
+)
+def _pa_decode_bf16_hm_asm(
+    Q: torch.Tensor,
+    K: torch.Tensor,
+    V: torch.Tensor,
+    context_lens: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    work_indptr: torch.Tensor,
+    work_info: torch.Tensor,
+    split_o: torch.Tensor,
+    split_lse: torch.Tensor,
+    reduce_indptr: torch.Tensor,
+    reduce_partial_map: torch.Tensor,
+    request_table: torch.Tensor,
+    counters: torch.Tensor,
+    records: torch.Tensor | None,
+    out: torch.Tensor,
+    sinks: torch.Tensor | None,
+    status: torch.Tensor | None,
+    gate: torch.Tensor | None,
+    q_len: int,
+    kv_heads: int,
+    window_left: int,
+    ring_slots: int,
+    q8_slots: int,
+    pipe: int,
+    fuse_mode: int,
+    use_q8: int,
+    timeout_us: int,
+    use_h2: int,
+    h2_slots: int,
+    cluster: int,
+    softmax_scale: float,
+    q_scale: float,
+    k_scale: float,
+    v_scale: float,
+    eps: float,
+) -> int: ...
+
+
+@compile_ops(
+    "module_pa_decode_bf16_asm",
+    fc_name="pa_decode_bf16_hm_swa_asm",
+    ffi_type="ctypes",
+)
+def _pa_decode_bf16_hm_swa_asm(
+    Q: torch.Tensor,
+    K: torch.Tensor,
+    V: torch.Tensor,
+    context_lens: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    out: torch.Tensor,
+    gate: torch.Tensor | None,
+    q_len: int,
+    kv_heads: int,
+    window_left: int,
+    object: int,
+    softmax_scale: float,
+    q_scale: float,
+    k_scale: float,
+    v_scale: float,
+    eps: float,
+) -> int: ...
+
+
+def pa_decode_bf16_counters(
+    device: torch.device | int | None = None, batch: int = 1, reset: bool = False
+) -> torch.Tensor:
+    """Shared fused-reduce counter workspace of a device (64 B per request), zeroed once.
+
+    Every persistent head_major launch leaves its counters zero (also when mergers time out), so
+    launches that run one after another (also inside CUDA graphs) reuse the buffer. Launches that may
+    run concurrently (other streams) need their own buffer (get_pa_decode_bf16_metadata(...,
+    counters=...)). reset=True zeroes it again (e.g. after a launch was aborted). The buffer grows on
+    demand; metadata built earlier keeps its own reference.
+    """
+    if device is None or isinstance(device, int):
+        device = torch.device(
+            "cuda", torch.cuda.current_device() if device is None else device
+        )
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    need = max(batch, 1) * _PA_HM_COUNTER_BYTES // 4
+    buf = _PA_HM_COUNTERS.get(index)
+    if buf is None or buf.numel() < need:
+        if torch.cuda.is_current_stream_capturing():
+            # a capture-time allocation is zeroed only on replay and may reuse graph-private memory
+            raise RuntimeError(
+                "pa_decode_bf16_counters: the shared counter buffer cannot be created or grown "
+                "during CUDA graph capture; build the metadata (get_pa_decode_bf16_metadata) "
+                "before capturing"
+            )
+        buf = torch.zeros(
+            max(need, 4096), dtype=torch.int32, device=torch.device("cuda", index)
+        )
+        _PA_HM_COUNTERS[index] = buf
+    elif reset:
+        buf.zero_()
+    return buf
+
+
+@_dataclass
+class PaDecodeBf16Metadata:
+    """Persistent schedule of :func:`pa_decode_bf16` with kv_layout="head_major": metadata, split
+    buffers, counters and launch settings.
+
+    Built by get_pa_decode_bf16_metadata for up to max_batch requests and max_workers workers;
+    update_pa_decode_bf16_metadata_ rewrites it in place (same device tensors and launch
+    configuration, so captured CUDA graphs stay valid).
+
+    generator: "gpu" (tables computed on the device, no host work; num_items / split_rows / groups /
+        max_pieces / balanced / pages / batch are then unknown on the host, see
+        pa_decode_bf16_metadata_info) or "host" (reference C++ generator, pinned staging buffer and
+        one async copy; the only one for the pair-aware Hkv 2 fill).
+    Device tensors (int32 unless noted; views of one buffer, each 64-byte aligned):
+        work_indptr [grid_workers + 1] (num_workers workers, then empty padding workers),
+        work_info [max_batch + grid_workers, 8] (aiter PaWorkInfo), reduce_indptr [max_batch + 1],
+        reduce_final_map [max_batch, 2], reduce_partial_map [max_batch + grid_workers],
+        request_table [max_batch, 4] ({group, pieces, reduce_indptr[group], mergers}),
+        records [grid_workers, 16] (q8 first-item records; None: same output, ~0.5 % slower),
+        kv_indptr [max_batch + 1] (64-token chunks: 4 x cumsum(ceil(len / 256)), or 4 b row_stride
+        in block-table mode), info [32] (status, split rows, items, groups, ...);
+        counters (shared, zero between launches), split_o fp16 [rows, kv_heads * 8, 64],
+        split_lse fp32 [rows, kv_heads * 8].
+    window_left: -1: items cover whole contexts (valid for any launch window); >= 0: only the
+        visible pages (valid only for launches with that window).
+    Schedule: num_workers (auto_workers: re-picked by host updates, <= max_workers), pipe (-1:
+        pipelined verify loop when the grid is <= CUs), ring_slots, use_q8, use_h2 (stall_pages:
+        its pair-aware charge, h2_slots: its ring), q8_slots, cluster (0 = plain launch),
+        row_stride (GPU block-table mode, 0: flattened kv_indices).
+    Launch settings (change with dataclasses.replace):
+        fuse_mode: "wait" (needs a merger in every group; GPU schedules always allow it; falls back
+            to "last" when the workers cannot all be resident), "last", or "off" (timing only).
+        timeout_us: wait-mode poll limit per merger (default 2000); after it the group's completion
+            merges the whole group (correct, slower; counted in `status`).
+        check: None = env AITER_PA_DECODE_BF16_CHECK; True: sync after the launch, warn about
+            timed-out mergers and non-zero counters (then zeroed); not CUDA-graph safe.
+    status: int32 [4] status words of this metadata's launches (see pa_decode_bf16_status).
+    last_launch: {"mode", "q8", "h2", "cluster", "epilogue"} of the latest launch.
+    """
+
+    work_indptr: torch.Tensor
+    work_info: torch.Tensor
+    reduce_indptr: torch.Tensor
+    reduce_final_map: torch.Tensor
+    reduce_partial_map: torch.Tensor
+    request_table: torch.Tensor
+    counters: torch.Tensor
+    split_o: torch.Tensor
+    split_lse: torch.Tensor
+    q_len: int
+    kv_heads: int
+    num_workers: int
+    pipe: int
+    ring_slots: int
+    use_q8: bool
+    fuse_mode: str
+    item_pages: float
+    num_items: int
+    split_rows: int
+    groups: int
+    max_pieces: int
+    balanced: bool
+    status: torch.Tensor | None = None
+    use_h2: bool = False
+    stall_pages: float = 0.0
+    h2_slots: int = _PA_HM_H2_SLOTS
+    cluster: int = 0
+    last_launch: dict | None = None
+    window_left: int = -1
+    pages: int = 0
+    batch: int = 0
+    max_batch: int = 0
+    max_workers: int = 0
+    auto_workers: bool = False
+    kv_indptr: torch.Tensor | None = None
+    records: torch.Tensor | None = None
+    info: torch.Tensor | None = None
+    q8_slots: int = 0
+    generator: str = "host"
+    row_stride: int = 0
+    timeout_us: int = _PA_HM_TIMEOUT_US
+    check: bool | None = None
+    _wait_ok: bool = _field(default=False, repr=False)
+    _buffer: torch.Tensor | None = _field(default=None, repr=False)
+    _staging: torch.Tensor | None = _field(default=None, repr=False)
+    _info: torch.Tensor | None = _field(default=None, repr=False)
+    _pad: int = _field(default=1, repr=False)  # build-time grid padding (GPU generator)
+
+
+def _pa_hm_cus(device: torch.device) -> int:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    cus = _PA_HM_CUS.get(index)
+    if cus is None:
+        cus = torch.cuda.get_device_properties(index).multi_processor_count
+        _PA_HM_CUS[index] = cus
+    return cus
+
+
+def _pa_hm_lens(context_lens) -> torch.Tensor:
+    """context_lens as a contiguous int32 CPU tensor (a GPU tensor is copied: a device sync)."""
+    return torch.as_tensor(context_lens, dtype=torch.int32, device="cpu").contiguous()
+
+
+def _pa_hm_pages(lens: torch.Tensor, q_len: int, window_left: int):
+    """64-token KV chunks the work items cover per request (int64 numpy array): chunks first ..
+    ceil(len / 64) - 1, first = max(0, len - q_len - window_left) // 64 (the first chunk of row 0's
+    window, the earliest of the query rows) or 0 without a window."""
+    n = lens.numpy().astype(_np.int64)
+    pages = (n + _PA_HM_CHUNK - 1) // _PA_HM_CHUNK
+    if window_left >= 0:
+        pages -= _np.maximum(n - q_len - window_left, 0) // _PA_HM_CHUNK
+    return pages
+
+
+def _pa_hm_layout(max_batch: int, grid_workers: int) -> dict:
+    """int32 offsets of the metadata buffer (asm_pa_decode_bf16.cu meta_layout: every array 64-byte aligned)."""
+
+    def up(x):
+        return -(-x // 16) * 16
+
+    cap = max_batch + grid_workers
+    sizes = (
+        ("work_indptr", grid_workers + 1),
+        ("work_info", 8 * cap),
+        ("reduce_indptr", max_batch + 1),
+        ("reduce_final_map", 2 * max_batch),
+        ("reduce_partial_map", cap),
+        ("request_table", 4 * max_batch),
+        ("records", _PA_HM_RECORD_DWORDS * grid_workers),
+        ("kv_indptr", max_batch + 1),
+        ("info", _PA_HM_INFO_WORDS),
+    )
+    out, at = {}, 0
+    for name, n in sizes:
+        out[name] = (at, n)
+        at = up(at + n) if name != "info" else at + n
+    out["total"] = at
+    return out
+
+
+def _pa_hm_schedule(
+    pages: int,
+    batch: int,
+    q_len: int,
+    kv_heads: int,
+    cus: int,
+    window_left: int = -1,
+) -> dict:
+    """Default schedule for `pages` KV chunks (those the items cover) of `batch` requests
+    (see pa_decode_bf16_schedule)."""
+    ppc, short = pages / cus, pages < 128 * batch
+    half = max(1, cus // 2)
+    q8 = h2 = True
+    pipe = -1 if kv_heads == 4 else 0
+    if kv_heads == 4:
+        workers = cus if ppc >= 8 else half
+        q8 = q_len == 8 and not (short or ppc < 24)
+    elif q_len == 8 and (short or ppc < 64):
+        workers = half if ppc < 2 else cus if ppc < 8 else 2 * cus
+        h2, pipe = False, -1
+    else:
+        workers = 2 * cus if ppc >= 32 else cus if ppc >= 2 else half
+    h2 = h2 and kv_heads == 2 and q_len == 8 and (workers + 1) // 2 <= cus
+    return {
+        "num_workers": workers,
+        "pipe": pipe,
+        "ring_slots": 5 if kv_heads == 4 else 4,
+        "item_pages": (_PA_HM_ITEM_PAGES_VERIFY if q_len > 1 else _PA_HM_ITEM_PAGES),
+        "stall_pages": _PA_HM_H2_STALL if h2 else 0.0,
+        "use_q8": q8 and kv_heads == 4 and q_len == 8,
+        "use_h2": h2,
+    }
+
+
+def _pa_hm_max_workers(
+    q_len: int, kv_heads: int, cus: int, window_left: int = -1
+) -> int:
+    """Largest default worker count over all lengths."""
+    return 2 * cus if kv_heads == 2 else cus
+
+
+def pa_decode_bf16_schedule(
+    context_lens,
+    q_len: int,
+    kv_heads: int,
+    num_cu: int | None = None,
+    window_left: int = -1,
+) -> dict:
+    """Default persistent head_major schedule over the 64-token KV chunks ("pages" below) the work
+    items cover (whole contexts, or with window_left >= 0 only the window chunks). ppc = pages per
+    CU, short = fewer than 128 pages per request (every window-2047 layer). Hkv 4: CUs workers (CUs /
+    2 under 8 pages per CU), pipelined verify loop, 5 ring slots; verify on the q8 object unless short
+    or ppc < 24 (then the main object's Q4P loop). Hkv 2: pipe 0, 4 slots; verify on the h2 object
+    with 2x CUs workers unless short or ppc < 64, else the main object (pipe auto) with CUs / 2 (ppc <
+    2), CUs (ppc < 8) or 2x CUs workers; decode 2x CUs workers from 32 pages per CU, CUs / 2 under 2,
+    else CUs. Metadata charge per extra item of a worker: 16 pages for verify, 12 for decode;
+    h2 adds the pair-aware stall charge of 8 pages. context_lens None: long contexts (the GPU
+    generator's default)."""
+    cus = num_cu or _pa_hm_cus(torch.device("cuda", torch.cuda.current_device()))
+    if context_lens is None:
+        return _pa_hm_schedule(1 << 30, 1, q_len, kv_heads, cus, window_left)
+    lens = _pa_hm_lens(context_lens)
+    pages = _pa_hm_pages(lens, q_len, window_left)
+    return _pa_hm_schedule(
+        int(pages.sum()), lens.numel(), q_len, kv_heads, cus, window_left
+    )
+
+
+def _pa_hm_fill(meta: PaDecodeBf16Metadata, lens: torch.Tensor, workers: int) -> None:
+    """Host generator: the metadata of `lens` (int32 CPU) into meta's pinned staging buffer (after its
+    previous copy finished), copied to meta's device buffer (one async copy on the current stream);
+    updates the host fields."""
+    _pa_decode_bf16_hm_metadata(
+        meta._buffer,
+        lens,
+        meta._staging,
+        meta._info,
+        meta.q_len,
+        meta.window_left,
+        workers,
+        meta.max_batch,
+        meta.work_indptr.numel() - 1,
+        meta.item_pages,
+        meta.stall_pages,
+        meta.kv_heads,
+    )
+    items, split_rows, groups, _, max_pieces, mergers, _, balanced, pages = (
+        meta._info.tolist()
+    )
+    waves = 2 if meta.use_h2 else 8 if meta.use_q8 else meta.q_len * meta.kv_heads // 2
+    fuse = "wait" if mergers and max_pieces * waves <= 65535 else "last"
+    if meta.fuse_mode == "wait" and fuse != "wait":
+        # not expected with the built-in generators (contiguous fills always have a merger)
+        raise RuntimeError(
+            "pa_decode_bf16 metadata: these lengths need last-arrival mode, the metadata was built "
+            "for wait mode (launches captured with it would be wrong); build a new metadata"
+        )
+    meta.fuse_mode = meta.fuse_mode or fuse
+    meta._wait_ok = fuse == "wait"
+    meta.num_workers, meta.batch, meta.pages = workers, lens.numel(), pages
+    meta.num_items, meta.split_rows, meta.groups = items, split_rows, groups
+    meta.max_pieces, meta.balanced = max_pieces, bool(balanced)
+
+
+def _pa_hm_fill_gpu(
+    meta: PaDecodeBf16Metadata, lens: torch.Tensor, num_requests
+) -> None:
+    """GPU generator: one workgroup on the current stream reads `lens` (int32 on meta's device) and
+    writes the tables (graph-capturable, no host sync)."""
+    if num_requests is not None:
+        num_requests = torch.as_tensor(
+            num_requests, dtype=torch.int32, device=meta._buffer.device
+        )
+    _pa_decode_bf16_hm_metadata_gpu(
+        meta._buffer,
+        lens,
+        num_requests,
+        meta.q_len,
+        meta.window_left,
+        meta.num_workers,
+        meta._pad,  # the allocated grid's padding, not the (replaceable) launch cluster
+        meta.max_batch,
+        meta.work_indptr.numel() - 1,
+        meta.item_pages,
+        meta.row_stride,
+    )
+    meta.batch = lens.numel()
+
+
+def _pa_hm_gpu_lens(context_lens, device) -> torch.Tensor:
+    if isinstance(context_lens, torch.Tensor) and context_lens.is_cuda:
+        if context_lens.dtype != torch.int32 or not context_lens.is_contiguous():
+            raise ValueError(
+                "pa_decode_bf16 metadata: the GPU generator needs a contiguous int32 context_lens"
+            )
+        return context_lens
+    return torch.as_tensor(context_lens, dtype=torch.int32).to(device).contiguous()
+
+
+def get_pa_decode_bf16_metadata(
+    context_lens,
+    q_len: int,
+    kv_heads: int,
+    num_workers: int | None = None,
+    item_pages: float | None = None,
+    pipe: int | None = None,
+    ring_slots: int | None = None,
+    device: torch.device | None = None,
+    counters: torch.Tensor | None = None,
+    use_h2: bool | None = None,
+    stall_pages: float | None = None,
+    cluster: int | None = None,
+    window_left: int = -1,
+    max_batch: int | None = None,
+    max_workers: int | None = None,
+    use_q8: bool | None = None,
+    generator: str | None = None,
+    row_stride: int = 0,
+    num_requests: torch.Tensor | None = None,
+) -> PaDecodeBf16Metadata:
+    """Persistent schedule for :func:`pa_decode_bf16` with kv_layout="head_major" (``metadata=``).
+
+    context_lens: [batch] KV lengths incl. the q_len new tokens (>= q_len): a list, a CPU int tensor
+                  or a GPU tensor. None (GPU generator only): no lengths yet (an empty schedule;
+                  max_batch required), the schedule of long contexts.
+    q_len       : 1 (decode, mtp=0) or 8 (speculative verify, mtp=7).
+    kv_heads    : 2 or 4 (KV heads of the layer, K.shape[1]).
+    generator   : "gpu" (default when it applies): the tables are computed on the device by a
+                  one-workgroup kernel (update_pa_decode_bf16_metadata_ with a device context_lens:
+                  no host work, no sync, capturable in a CUDA graph; ~10 us per step for all
+                  layers of the step). The worker count, objects and fuse mode ("wait") are fixed
+                  at build time (from these lengths, or long contexts for None). It applies when
+                  max_batch and the grid are <= 1024 (generator None falls back to "host" beyond
+                  that, or for stall_pages > 0 / a non-integral item_pages); Hkv 2 verify runs the h2 object on the plain
+                  balanced fill (stall_pages 0: ~1 % slower than the host's pair-aware fill, ~7 %
+                  faster than the main object). "host": the reference C++ generator (pinned staging
+                  buffer + one async copy per update; a GPU context_lens is copied to the host: a
+                  sync), every schedule. Both write the same tables bit for bit where both apply.
+    window_left : -1 (default): items cover whole contexts (the metadata is valid for launches with
+                  any window). >= 0: items cover only the pages the query rows can see (from the first
+                  page of row 0's window); the default schedule counts those pages, and the metadata is
+                  valid only for launches with the same window_left (the launch checks it).
+                  Sliding-window verify layers run without metadata (pa_decode_bf16 with
+                  window_left >= 0 and metadata=None).
+    num_workers / pipe / ring_slots / item_pages: None = pa_decode_bf16_schedule defaults.
+                  item_pages <= 0 gives aiter's get_pa_metadata_v1 split points (num_heads_k=1,
+                  num_heads_per_head_k=8, kv_granularity=block_size=64) on the 64-token chunks.
+    max_batch   : request capacity for update_pa_decode_bf16_metadata_ (None: this batch).
+    max_workers : metadata-worker capacity: the launch grid holds max_workers workers (the unused
+                  ones are empty). None: num_workers when given; else, with max_batch given and the
+                  host generator, the default schedule's largest worker count for (q_len, kv_heads)
+                  so that every update can re-pick the worker count for its lengths; else this
+                  call's count.
+    counters    : fused-reduce counters (>= 64 B per request, zero); None = the shared
+                  per-device buffer of pa_decode_bf16_counters.
+    use_h2      : Hkv 2 verify on the h2 object (two metadata workers per workgroup; host
+                  generator: pair-aware metadata, GPU generator: the plain balanced fill); None = the
+                  default schedule's choice (with num_workers given: whenever Hkv 2, q_len 8,
+                  ceil(max_workers / 2) <= CUs), env AITER_PA_DECODE_BF16_H2=0 disables. It runs in
+                  wait mode.
+    use_q8      : Hkv 4 verify on the q8 object (pipelined loop only); None = the default
+                  schedule's choice (with num_workers given: always). False: the main object.
+    stall_pages : pair-aware charge of the h2 metadata (host generator; None: 8 with use_h2,
+                  else 0).
+    cluster     : cluster launch size (None: env AITER_PA_DECODE_BF16_CLUSTER, default 16; 0 = plain
+                  launches). work_indptr is padded with empty workers to a multiple of it; the launch
+                  is plain on a CU-masked stream (a cluster launch there may never start). A cluster
+                  launch waits for whole free shader engines, so a kernel running concurrently on
+                  another stream delays it; use cluster=0 when PA overlaps such kernels. The grid
+                  padding is fixed at build time: dataclasses.replace(m, cluster=...) changes only
+                  the launch (a cluster that does not divide the grid launches plainly).
+    row_stride  : GPU generator only: > 0 = block-table mode, kv_indptr[b] = 4 b row_stride, i.e. the
+                  launches take kv_indices = a [max_batch, row_stride] page-256 block table (flattened);
+                  0 = kv_indices holds request b's pages at kv_indptr[b] / 4 = the cumsum of
+                  ceil(len / 256). 4 max_batch row_stride must fit in int32; a request with more
+                  than row_stride pages makes the update write an empty schedule (status 1).
+    num_requests: GPU generator: optional device int32 [1] bounding the batch (CUDA-graph padding);
+                  without it the first length <= 0 ends the batch.
+    """
+    fn = "get_pa_decode_bf16_metadata"
+    if q_len not in (1, 8):
+        raise ValueError(f"{fn}: q_len must be 1 or 8, got {q_len}")
+    if kv_heads not in (2, 4):
+        raise ValueError(f"{fn}: kv_heads must be 2 or 4, got {kv_heads}")
+    window_left = int(window_left)
+    if window_left < -1:
+        raise ValueError(f"{fn}: window_left must be >= -1, got {window_left}")
+    if generator not in (None, "gpu", "host"):
+        raise ValueError(f"{fn}: generator must be 'gpu' or 'host', got {generator}")
+    if device is None:
+        device = (
+            context_lens.device
+            if isinstance(context_lens, torch.Tensor) and context_lens.is_cuda
+            else torch.device("cuda", torch.cuda.current_device())
+        )
+    cus = _pa_hm_cus(device)
+    if not torch.cuda.is_current_stream_capturing():
+        pa_decode_bf16_kv_offsets(device)
+    if context_lens is None:
+        if generator == "host" or max_batch is None:
+            raise ValueError(
+                f"{fn}: context_lens None needs the GPU generator and max_batch"
+            )
+        generator, lens, batch = "gpu", None, 0
+        sched = pa_decode_bf16_schedule(None, q_len, kv_heads, cus, window_left)
+    else:
+        if (
+            generator == "gpu"
+            and isinstance(context_lens, torch.Tensor)
+            and context_lens.is_cuda
+            and num_workers is not None
+        ):
+            lens = None  # explicit schedule: no host copy of the lengths
+            batch = context_lens.numel()
+            sched = pa_decode_bf16_schedule(None, q_len, kv_heads, cus, window_left)
+        else:
+            lens = _pa_hm_lens(context_lens)
+            batch = lens.numel()
+            if batch < 1:
+                raise ValueError(f"{fn}: empty batch")
+            pages = _pa_hm_pages(lens, q_len, window_left)
+            sched = _pa_hm_schedule(
+                int(pages.sum()), batch, q_len, kv_heads, cus, window_left
+            )
+    capacity = max_batch is not None
+    max_batch = batch if max_batch is None else int(max_batch)
+    if max_batch < max(batch, 1):
+        raise ValueError(f"{fn}: max_batch {max_batch} < batch {batch}")
+    workers = int(num_workers or sched["num_workers"])
+    if num_workers is not None:  # explicit worker count: fixed object rules
+        sched.update(
+            pipe=-1 if kv_heads == 4 else 0,
+            use_q8=kv_heads == 4 and q_len == 8,
+            use_h2=True,
+        )
+    if cluster is None:
+        cluster = int(
+            _os.environ.get("AITER_PA_DECODE_BF16_CLUSTER", str(_PA_HM_CLUSTER)) or 0
+        )
+    cluster = int(cluster) if int(cluster) > 1 else 0
+    if cluster > 16:
+        raise ValueError(f"{fn}: cluster must be 0 or 2..16, got {cluster}")
+    if generator is None:
+        # GPU unless it needs the pair-aware fill or exceeds the GPU generator's capacity
+        # (row_stride / num_requests exist only there: keep "gpu" so its checks report it)
+        mw = max(int(max_workers or workers), workers)
+        grid = -(-mw // cluster) * cluster if cluster else mw
+        ip = None if item_pages is None else float(item_pages)
+        gpu_fits = (
+            max_batch <= _PA_HM_GPU_MAX
+            and grid <= _PA_HM_GPU_MAX
+            and (ip is None or ip <= 0 or ip == int(ip))
+        )
+        gpu_only = context_lens is None or row_stride or num_requests is not None
+        generator = "gpu" if not stall_pages and (gpu_fits or gpu_only) else "host"
+    if generator == "gpu":
+        if stall_pages:
+            raise ValueError(
+                f"{fn}: the GPU generator has no pair-aware Hkv 2 (stall_pages > 0) metadata; "
+                "use generator='host'"
+            )
+        stall_pages = 0.0  # h2 runs on the plain balanced fill
+        if max_workers is None:
+            max_workers = workers
+    elif row_stride or num_requests is not None:
+        raise ValueError(f"{fn}: row_stride / num_requests need the GPU generator")
+    if max_workers is None:
+        max_workers = (
+            _pa_hm_max_workers(q_len, kv_heads, cus, window_left)
+            if num_workers is None and capacity
+            else workers
+        )
+    max_workers = max(int(max_workers), workers)
+    if generator == "gpu":
+        workers = max_workers  # a captured grid keeps its worker count
+    pipe = sched["pipe"] if pipe is None else int(pipe)
+    ring_slots = sched["ring_slots"] if ring_slots is None else int(ring_slots)
+    item_pages = sched["item_pages"] if item_pages is None else float(item_pages)
+    h2_ok = kv_heads == 2 and q_len == 8 and (max_workers + 1) // 2 <= cus
+    if use_h2 is None:
+        use_h2 = (
+            sched["use_h2"]
+            and h2_ok
+            and _os.environ.get("AITER_PA_DECODE_BF16_H2", "1") not in ("", "0")
+        )
+    use_h2 = bool(use_h2) and h2_ok
+    if stall_pages is None:
+        stall_pages = _PA_HM_H2_STALL if use_h2 else 0.0
+    stall_pages = float(stall_pages) if use_h2 and item_pages > 0 else 0.0
+    # main / q8 objects: the grid is the (padded) worker count; h2 pads its own grid
+    grid_workers = (
+        -(-max_workers // cluster) * cluster if cluster and not use_h2 else max_workers
+    )
+    if generator == "gpu":
+        if max_batch > _PA_HM_GPU_MAX or grid_workers > _PA_HM_GPU_MAX:
+            raise ValueError(
+                f"{fn}: the GPU generator takes at most {_PA_HM_GPU_MAX} requests and "
+                f"grid workers, got {max_batch} / {grid_workers}; use generator='host'"
+            )
+        if item_pages > 0 and item_pages != int(item_pages):
+            raise ValueError(f"{fn}: the GPU generator needs an integral item_pages")
+        if int(row_stride) < 0:
+            raise ValueError(f"{fn}: row_stride must be >= 0")
+        if 4 * max_batch * int(row_stride) > 2**31 - 1:
+            raise ValueError(
+                f"{fn}: 4 * max_batch * row_stride must fit in int32 (chunk indices), got "
+                f"{max_batch} x {row_stride}"
+            )
+    pipelined = q_len > 1 and (pipe != 0 if pipe >= 0 else grid_workers <= cus)
+    use_q8 = (sched["use_q8"] if use_q8 is None else bool(use_q8)) and pipelined
+    use_q8 = use_q8 and kv_heads == 4 and q_len == 8
+    heads = kv_heads * _PA_HM_GQA
+    # a worker holds at most two split items (its first and its last), every split item q_len rows
+    rows = max(1, q_len * min(2 * max_workers, max_batch + max_workers))
+    if rows * heads * 64 * 4 > 1 << 31:
+        raise ValueError(
+            f"{fn}: up to {rows} split rows x {heads} heads exceed the 2 GiB split limit; use "
+            "fewer workers or a smaller batch"
+        )
+    if counters is None:
+        counters = pa_decode_bf16_counters(device, max_batch)
+    elif counters.numel() * counters.element_size() < max_batch * _PA_HM_COUNTER_BYTES:
+        raise ValueError(f"{fn}: counters need 64 bytes per request")
+    cap = max_batch + grid_workers
+    lay = _pa_hm_layout(max_batch, grid_workers)
+    buf = torch.zeros(lay["total"], dtype=torch.int32, device=device)
+
+    def part(name):
+        at, n = lay[name]
+        return buf[at : at + n]
+
+    meta = PaDecodeBf16Metadata(
+        work_indptr=part("work_indptr"),
+        work_info=part("work_info").view(cap, 8),
+        reduce_indptr=part("reduce_indptr"),
+        reduce_final_map=part("reduce_final_map").view(max_batch, 2),
+        reduce_partial_map=part("reduce_partial_map"),
+        request_table=part("request_table").view(max_batch, 4),
+        counters=counters,
+        split_o=torch.empty(rows, heads, 64, dtype=torch.float16, device=device),
+        split_lse=torch.empty(rows, heads, dtype=torch.float32, device=device),
+        q_len=q_len,
+        kv_heads=kv_heads,
+        num_workers=workers,
+        pipe=pipe,
+        ring_slots=ring_slots,
+        use_q8=use_q8,
+        fuse_mode="wait" if generator == "gpu" else "",
+        item_pages=item_pages,
+        num_items=-1 if generator == "gpu" else 0,
+        split_rows=-1 if generator == "gpu" else 0,
+        groups=-1 if generator == "gpu" else 0,
+        max_pieces=-1 if generator == "gpu" else 0,
+        balanced=False,
+        status=torch.zeros(_PA_HM_STATUS_WORDS, dtype=torch.int32, device=device),
+        use_h2=use_h2,
+        stall_pages=stall_pages,
+        h2_slots=_PA_HM_H2_SLOTS,
+        cluster=cluster,
+        window_left=window_left,
+        max_batch=max_batch,
+        max_workers=max_workers,
+        auto_workers=num_workers is None and generator == "host",
+        kv_indptr=part("kv_indptr"),
+        records=part("records").view(grid_workers, _PA_HM_RECORD_DWORDS),
+        info=part("info"),
+        q8_slots=_PA_HM_Q8_SLOTS,
+        generator=generator,
+        row_stride=int(row_stride),
+        _wait_ok=generator == "gpu",
+        _buffer=buf,
+        _staging=(
+            torch.empty(buf.numel(), dtype=torch.int32, device="cpu", pin_memory=True)
+            if generator == "host"
+            else None
+        ),
+        _info=torch.zeros(9, dtype=torch.int32, device="cpu"),
+        _pad=cluster if cluster and not use_h2 else 1,
+    )
+    if generator == "host":
+        _pa_hm_fill(meta, lens, workers)
+    elif context_lens is not None:
+        _pa_hm_fill_gpu(meta, _pa_hm_gpu_lens(context_lens, device), num_requests)
+    return meta
+
+
+def update_pa_decode_bf16_metadata_(
+    metadata: PaDecodeBf16Metadata,
+    context_lens,
+    num_requests: torch.Tensor | None = None,
+) -> PaDecodeBf16Metadata:
+    """Rewrites `metadata` in place for new context_lens, same q_len / kv_heads / window_left /
+    charges / launch configuration. No device allocation (for a device context_lens), so launches
+    captured in a CUDA graph on this metadata read the new metadata when replayed after the update
+    (replay on the stream that ran the update, or order the streams; requests past the new batch get
+    no work).
+      GPU generator: context_lens = device int32 [<= max_batch] (the PA launches' context_lens
+        buffer; the first length <= 0 ends the batch, num_requests (device int32 [1]) bounds it too).
+        One kernel on the current stream, no host work and no sync: call it once per step before
+        the step's PA launches, or capture it in the step's graph. Lengths < q_len give an empty
+        schedule (info[0] != 0, pa_decode_bf16_metadata_info).
+      Host generator: context_lens = [batch <= max_batch], a list or a CPU int tensor (no device
+        sync; a GPU tensor is copied: a sync). With the default schedule (num_workers None at build
+        time) the worker count is re-picked for the new lengths (<= max_workers, the rest of the grid
+        stays empty workers). The metadata is generated into the pinned staging buffer (after
+        waiting for its previous copy) and copied to the same device tensors with one asynchronous
+        copy on the current stream.
+    Returns `metadata`."""
+    fn = "update_pa_decode_bf16_metadata_"
+    if metadata.generator == "gpu":
+        lens = _pa_hm_gpu_lens(context_lens, metadata._buffer.device)
+        if not 1 <= lens.numel() <= metadata.max_batch:
+            raise ValueError(
+                f"{fn}: {lens.numel()} lengths not in [1, max_batch {metadata.max_batch}]"
+            )
+        _pa_hm_fill_gpu(metadata, lens, num_requests)
+        return metadata
+    lens = _pa_hm_lens(context_lens)
+    if not 1 <= lens.numel() <= metadata.max_batch:
+        raise ValueError(
+            f"{fn}: batch {lens.numel()} not in [1, max_batch {metadata.max_batch}]"
+        )
+    workers = metadata.num_workers
+    if metadata.auto_workers:
+        pages = int(_pa_hm_pages(lens, metadata.q_len, metadata.window_left).sum())
+        sched = _pa_hm_schedule(
+            pages,
+            lens.numel(),
+            metadata.q_len,
+            metadata.kv_heads,
+            _pa_hm_cus(metadata._buffer.device),
+            metadata.window_left,
+        )
+        workers = min(metadata.max_workers, sched["num_workers"])
+    _pa_hm_fill(metadata, lens, workers)
+    return metadata
+
+
+def pa_decode_bf16_metadata_info(metadata: PaDecodeBf16Metadata) -> dict:
+    """The device info words of the last update (syncs the current stream): status (0 ok; the GPU
+    generator writes an empty schedule and 1 = bad lengths / arguments, 4 = capacity), split_rows,
+    items, groups, max_items (largest items per worker), balanced (the cost-aware fill was chosen).
+    """
+    torch.cuda.current_stream().synchronize()
+    w = metadata.info[:6].tolist()
+    return {
+        "status": w[0],
+        "split_rows": w[1],
+        "items": w[2],
+        "groups": w[3],
+        "max_items": w[4],
+        "balanced": bool(w[5]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# head_major KV cache: 256-token pages, every KV head contiguous. One KV buffer per layer:
+#
+#   kv_cache [num_pages, 2, kv_heads, 16384] float8_e4m3fn (2 * kv_heads * 16 KiB per page), passed to
+#   pa_decode_bf16 as K = kv_cache[:, 0], V = kv_cache[:, 1]
+#     page e holds tokens 256 n .. 256 n + 255 of the request whose n-th page it is;
+#     kv_cache[e, 0, h] = K of KV head h, kv_cache[e, 1, h] = V of KV head h, each 4 chunks of 64
+#     tokens x 4096 bytes (chunk j = tokens 64 j .. 64 j + 63 of the page, at byte 4096 j).
+#     Byte of K[token t of the page][head h][dim d] = kv_cache[e, 0, h].view(-1)[k_off[t, d]],
+#     V likewise with v_off (pa_decode_bf16_kv_offsets):
+#     t = 64 j + tau, tau = 16 tt + r, c = d // 32,
+#       hh = (d % 32) // 16, i = d % 16:  k_off = 4096 j + (2 tt + c) * 512 + 16 (r + 16 hh) + i
+#       (16-byte rows = the WMMA A operand: token 16 tt + lane % 16, dims 32 c + 16 (lane // 16) + 0..15);
+#       ch = tau // 16, dd = d // 16, n16 = d % 16, hv = (tau % 16) // 8, k = tau % 8:
+#       v_off = 4096 j + (2 dd + ch // 2) * 512 + 16 (n16 + 16 hv) + 8 (ch % 2) + k  (V transposed:
+#       16-byte rows of 8 + 8 tokens of one dim).
+#   Unused tokens of a page (the tail of a request's last page) may hold anything, also NaN.
+#   kv_indices: one int32 per 256-token page, request b's ceil(len_b / 256) pages in order at
+#   kv_indices[kv_indptr[b] / 4 ..] (persistent kernels: kv_indptr of the metadata, in 64-token chunks;
+#   sliding-window kernels: the kv_indptr argument, in pages), or a [batch, row_stride] page-256 block table.
+# Writers: pa_decode_bf16_write_kv (reference, torch: new tokens' K / V by slot_mapping, slot =
+# page * 256 + token), pa_decode_bf16_from_paged (a page-64 cache converted: migration, tests).
+# ---------------------------------------------------------------------------
+_PA_HM_OFFSETS: dict = {}
+
+
+def pa_decode_bf16_kv_offsets(device=None):
+    """(k_off, v_off): int64 [256, 64] byte offsets of K / V [token t of the page][dim d] inside one
+    KV head's 16 KiB block (kv_cache[page, 0, h] for K, kv_cache[page, 1, h] for V) of the
+    head_major cache, see the layout comment above. Cached per device; a CUDA device's tables are
+    built outside CUDA-graph capture (pa_decode_bf16_kv_cache and get_pa_decode_bf16_metadata
+    build them for their device), a first call during capture raises."""
+    device = torch.device("cpu") if device is None else torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    key = str(device)
+    if key not in _PA_HM_OFFSETS:
+        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            # a capture-time build is only recorded: the cached tensors would stay unset
+            raise RuntimeError(
+                "pa_decode_bf16_kv_offsets: the offset tables of a device cannot be built "
+                "during CUDA graph capture; create the cache (pa_decode_bf16_kv_cache) or call "
+                "pa_decode_bf16_kv_offsets(device) before capturing"
+            )
+        t = torch.arange(_PA_HM_PAGE, dtype=torch.int64, device=device).view(-1, 1)
+        d = torch.arange(64, dtype=torch.int64, device=device).view(1, -1)
+        j, tau = t // 64, t % 64
+        tt, r, c, hh, i = tau // 16, tau % 16, d // 32, (d % 32) // 16, d % 16
+        k_off = 4096 * j + (2 * tt + c) * 512 + 16 * (r + 16 * hh) + i
+        ch, dd, n16, hv, k = tau // 16, d // 16, d % 16, (tau % 16) // 8, tau % 8
+        v_off = (
+            4096 * j
+            + (2 * dd + ch // 2) * 512
+            + 16 * (n16 + 16 * hv)
+            + 8 * (ch % 2)
+            + k
+        )
+        _PA_HM_OFFSETS[key] = (k_off, v_off)
+    return _PA_HM_OFFSETS[key]
+
+
+def pa_decode_bf16_kv_cache(
+    num_pages: int, kv_heads: int, device=None, fill: int | None = None
+) -> torch.Tensor:
+    """A head_major KV cache [num_pages, 2, kv_heads, 16384] float8_e4m3fn (2 * kv_heads * 16 KiB per
+    256-token page). pa_decode_bf16 takes it as K = kv_cache[:, 0], V = kv_cache[:, 1]. fill:
+    optional byte value (e.g. 0x7f = FP8 NaN) for every byte; None leaves it uninitialized.
+    """
+    shape = (int(num_pages), 2, int(kv_heads), _PA_HM_HEAD_BYTES)
+    if fill is None:
+        cache = torch.empty(shape, dtype=dtypes.fp8, device=device)
+    else:
+        cache = torch.full(shape, int(fill), dtype=torch.uint8, device=device).view(
+            dtypes.fp8
+        )
+    if cache.is_cuda and not torch.cuda.is_current_stream_capturing():
+        pa_decode_bf16_kv_offsets(
+            cache.device
+        )  # the writer's tables, before any capture
+    return cache
+
+
+def _pa_hm_fp8(x: torch.Tensor, scale) -> torch.Tensor:
+    if x.dtype == dtypes.fp8:
+        if scale is not None:
+            raise ValueError("pa_decode_bf16_write_kv: fp8 input takes no scale")
+        return x
+    x = x.float()
+    if scale is not None:
+        x = x / scale
+    fmax = torch.finfo(dtypes.fp8).max
+    return x.clamp(-fmax, fmax).to(dtypes.fp8)
+
+
+def pa_decode_bf16_write_kv(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_scale: torch.Tensor | float | None = None,
+    v_scale: torch.Tensor | float | None = None,
+) -> None:
+    """Reference KV-cache writer for the head_major layout (torch; correctness over speed, no device
+    sync, CUDA-graph capturable).
+
+    key, value  : [num_tokens, kv_heads, 64] (or [num_tokens, kv_heads * 64]) bf16 / fp16 / fp32,
+                  quantized here as clamp(x / scale, +-448).to(float8_e4m3fn) (scale None = 1, the
+                  per-tensor scale the kernel's key_scale / value_scale undo; the clamp keeps
+                  out-of-range values finite), or float8_e4m3fn (stored as is).
+    kv_cache    : [num_pages, 2, kv_heads, 16384] float8_e4m3fn (pa_decode_bf16_kv_cache).
+    slot_mapping: [num_tokens] int, slot = page * 256 + token in the page (< num_pages * 256);
+                  negative slots (padding) are skipped.
+    Other bytes of the cache are not touched. Under CUDA-graph capture the cache's device must
+    already have its offset tables (see pa_decode_bf16_kv_offsets).
+    """
+    if (
+        kv_cache.dtype != dtypes.fp8
+        or kv_cache.dim() != 4
+        or kv_cache.shape[1] != 2
+        or kv_cache.shape[3] != _PA_HM_HEAD_BYTES
+        or not kv_cache.is_contiguous()
+    ):
+        raise ValueError(
+            "pa_decode_bf16_write_kv: kv_cache must be contiguous fp8 [pages, 2, kv_heads, 16384]"
+        )
+    hkv = kv_cache.shape[2]
+    n = slot_mapping.numel()
+    if n == 0 or kv_cache.shape[0] == 0:  # no slot can be valid in a zero-page cache
+        return
+    k8 = _pa_hm_fp8(key.reshape(n, hkv, 64), k_scale).view(torch.uint8)
+    v8 = _pa_hm_fp8(value.reshape(n, hkv, 64), v_scale).view(torch.uint8)
+    k_off, v_off = pa_decode_bf16_kv_offsets(kv_cache.device)
+    slot = slot_mapping.to(device=kv_cache.device, dtype=torch.int64).view(n)
+    valid = slot >= 0
+    s = slot.clamp(min=0)
+    page_bytes = 2 * hkv * _PA_HM_HEAD_BYTES
+    head = torch.arange(hkv, device=kv_cache.device, dtype=torch.int64).view(1, hkv, 1)
+    base = (s // _PA_HM_PAGE * page_bytes).view(n, 1, 1) + head * _PA_HM_HEAD_BYTES
+    t = s % _PA_HM_PAGE
+    k_idx = base + k_off[t].view(n, 1, 64)
+    v_idx = base + hkv * _PA_HM_HEAD_BYTES + v_off[t].view(n, 1, 64)
+    idx = torch.cat([k_idx, v_idx], dim=1)  # [n, 2 hkv, 64]
+    val = torch.cat([k8, v8], dim=1)
+    flat = kv_cache.view(torch.uint8).view(-1)
+    # Skipped tokens rewrite the bytes of the first valid token with its own values (or, without
+    # any valid token, slot 0's bytes with their current values): duplicates carry equal values,
+    # so one index_put_ without a host sync is deterministic.
+    # Index with a 1-element tensor: a 0-dim GPU index becomes .item(), a host sync that breaks
+    # CUDA-graph capture.
+    first = torch.argmax(valid.to(torch.int32)).view(1)
+    h = head.view(hkv, 1) * _PA_HM_HEAD_BYTES
+    slot0 = torch.cat(
+        [
+            h + k_off[0].view(1, 64),
+            h + hkv * _PA_HM_HEAD_BYTES + v_off[0].view(1, 64),
+        ]
+    )
+    any_valid = valid.any()
+    keep_idx = torch.where(any_valid, idx.index_select(0, first).squeeze(0), slot0)
+    keep_val = torch.where(
+        any_valid, val.index_select(0, first).squeeze(0), flat[keep_idx]
+    )
+    m = valid.view(n, 1, 1)
+    idx = torch.where(m, idx, keep_idx.unsqueeze(0))
+    val = torch.where(m, val, keep_val.unsqueeze(0))
+    flat.index_put_((idx.reshape(-1),), val.reshape(-1))
+
+
+def pa_decode_bf16_from_paged(
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    context_lens,
+    kv_indptr,
+    kv_indices,
+    page_ids=None,
+    num_pages: int | None = None,
+    fill: int = 0x7F,
+):
+    """Converts the requests of a page-64 cache (key_cache / value_cache [pages, 64, kv_heads, 64]
+    fp8, request b's pages kv_indices[kv_indptr[b]:kv_indptr[b + 1]]) into a new head_major cache
+    (tests, migration). Every 64-token page is copied whole (also its unused tail), the unused chunks
+    of the new pages hold `fill` (0x7f = FP8 NaN). page_ids: physical 256-token page of every new page
+    in request order (None: 0, 1, ..); num_pages: cache size (None: max id + 1).
+    Returns (kv_cache, kv_indices [int32, one per 256-token page], page_indptr [batch + 1]).
+    """
+    lens = [int(x) for x in _pa_hm_lens(context_lens).tolist()]
+    indptr = [int(x) for x in torch.as_tensor(kv_indptr).tolist()]
+    device = key_cache.device
+    n256 = [-(-n // _PA_HM_PAGE) for n in lens]
+    page_indptr = [0]
+    for n in n256:
+        page_indptr.append(page_indptr[-1] + n)
+    if page_ids is None:
+        page_ids = torch.arange(page_indptr[-1], dtype=torch.int32)
+    page_ids = torch.as_tensor(page_ids, dtype=torch.int32).cpu()
+    if page_ids.numel() != page_indptr[-1]:
+        raise ValueError(
+            f"pa_decode_bf16_from_paged: {page_ids.numel()} page_ids for {page_indptr[-1]} pages"
+        )
+    if num_pages is None:
+        num_pages = int(page_ids.max()) + 1 if page_ids.numel() else 1
+    hkv = key_cache.shape[2]
+    kv_cache = pa_decode_bf16_kv_cache(num_pages, hkv, device, fill)
+    src = torch.as_tensor(kv_indices).to(device=device, dtype=torch.int64)
+    for b, n in enumerate(lens):
+        n64 = -(-n // 64)
+        pages64 = src[indptr[b] : indptr[b] + n64]
+        tok = torch.arange(n64 * 64, device=device)
+        slots = page_ids[page_indptr[b] : page_indptr[b + 1]].to(
+            device=device, dtype=torch.int64
+        )
+        slots = slots[tok // _PA_HM_PAGE] * _PA_HM_PAGE + tok % _PA_HM_PAGE
+        k = (
+            key_cache.view(torch.uint8)[pages64]
+            .reshape(n64 * 64, hkv, 64)
+            .view(dtypes.fp8)
+        )
+        v = (
+            value_cache.view(torch.uint8)[pages64]
+            .reshape(n64 * 64, hkv, 64)
+            .view(dtypes.fp8)
+        )
+        pa_decode_bf16_write_kv(k, v, kv_cache, slots)
+    return (
+        kv_cache,
+        page_ids.to(device=device),
+        torch.tensor(page_indptr, dtype=torch.int32, device=device),
+    )
+
+
+def _pa_hm_scale(fn: str, name: str, x) -> float:
+    """A by-value kernel scale: None -> 0.0 (the kernel's default: 1/8 for softmax_scale, else 1),
+    a Python number or a 1-element tensor (read on the host)."""
+    if x is None:
+        return 0.0
+    if isinstance(x, torch.Tensor):
+        if x.numel() != 1:
+            raise ValueError(f"{fn}: {name} must be a float or a 1-element tensor")
+        x = x.item()
+    x = float(x)
+    if not (math.isfinite(x) and x > 0):
+        raise ValueError(f"{fn}: {name} must be finite and > 0, got {x}")
+    return x
+
+
+def _pa_hm_gate(fn: str, gate, query: torch.Tensor, eps) -> tuple:
+    """(gate as a 2-D or 3-D bf16 view, eps) for the fused epilogue; (None, eps) without a gate."""
+    eps = float(_PA_HM_EPS if eps is None else eps)
+    if not (math.isfinite(eps) and eps >= 0):
+        raise ValueError(f"{fn}: gate_eps must be finite and >= 0, got {eps}")
+    if gate is None:
+        return None, eps
+    if gate.dtype != torch.bfloat16 or gate.device != query.device:
+        raise ValueError(f"{fn}: gate must be bf16 on the device of the query")
+    if gate.dim() == 3 and gate.stride(1) == 64 and gate.stride(2) == 1:
+        gate = gate.flatten(1) if gate.shape[0] else gate
+    return gate, eps
+
+
+def _pa_decode_bf16_head_major_layout(
+    kv_layout, window_left, gate, gate_eps, metadata
+) -> bool:
+    """True for kv_layout "head_major"; for "default" the head_major-only arguments must keep their
+    defaults."""
+    if kv_layout == "head_major":
+        return True
+    if kv_layout != "default":
+        raise ValueError(
+            f"pa_decode_bf16: kv_layout must be 'default' or 'head_major', got {kv_layout!r}"
+        )
+    if (
+        window_left != -1
+        or gate is not None
+        or gate_eps != _PA_HM_EPS
+        or metadata is not None
+    ):
+        raise ValueError(
+            "pa_decode_bf16: window_left / gate / gate_eps / metadata need kv_layout='head_major'"
+        )
+    return False
+
+
+def _pa_hm_swa_object(fn: str, kernel_name: str) -> int:
+    if kernel_name not in _PA_HM_SWA_KERNELS:
+        raise ValueError(
+            f"{fn}: kernelName must be a sliding-window kernel {_PA_HM_SWA_KERNELS}, got {kernel_name!r}"
+        )
+    return _PA_HM_SWA_KERNELS.index(kernel_name)
+
+
+def pa_decode_bf16_swa_kernel(
+    batch: int, kv_heads: int = 4, num_cu: int | None = None
+) -> str:
+    """knl_name of the sliding-window kernel pa_decode_bf16 (kv_layout="head_major",
+    window_left >= 0, mtp=7, no metadata) runs for `batch` requests (N = batch * kv_heads, CUs):
+    the row-split kernel (..._2tg_8w_qlen8_msk1_swa: two workgroups per request and KV head, one
+    per CU) while 2 N <= CUs, the row-split 256-VGPR kernel (..._swa_v256: two workgroups per CU)
+    while 8 N <= 5 CUs, else the plain kernel (..._1tg_8w_qlen8_msk1_swa: one workgroup per request
+    and KV head). Hkv 4 on 256 CUs: B <= 32 row split, 33..40 v256, >= 41 plain. Every kernel gives
+    the same output bitwise; pass the name as pa_decode_bf16_asm(..., kernelName=...) to pin one.
+    """
+    cus = num_cu or _pa_hm_cus(torch.device("cuda", torch.cuda.current_device()))
+    n = batch * kv_heads
+    return _PA_HM_SWA_KERNELS[1 if 2 * n <= cus else 2 if 8 * n <= 5 * cus else 0]
+
+
+def _pa_decode_bf16_head_major(
+    Q, K, V, kv_indices, context_lens, softmax_scale, kv_indptr, gqa, mtp, query_scale,
+    key_scale, value_scale, qo_indptr, work_indptr, work_info, split_o, split_lse, sink, out,
+    kernelName, window_left, gate, gate_eps, metadata,
+) -> torch.Tensor:  # fmt: skip
+    """pa_decode_bf16 with kv_layout="head_major" (see :func:`pa_decode_bf16`)."""
+    fn = "pa_decode_bf16(kv_layout='head_major')"
+    require_gfx1250_asm("pa_decode_bf16_asm")
+    if gqa != _PA_HM_GQA:
+        raise ValueError(f"{fn}: gqa must be 8, got {gqa}")
+    if any(
+        t is not None for t in (qo_indptr, work_indptr, work_info, split_o, split_lse)
+    ):
+        raise ValueError(
+            f"{fn}: qo_indptr / work_indptr / work_info / split_o / split_lse must be None "
+            "(the persistent schedule and its split buffers are in `metadata`)"
+        )
+    q_len = int(mtp) + 1
+    if q_len not in (1, 8):
+        raise ValueError(
+            f"{fn}: mtp must be 0 (decode) or 7 (q_len 8 verify), got {mtp}"
+        )
+    if K.dim() != 3:
+        raise ValueError(
+            f"{fn}: K / V must be kv_cache[:, 0] / kv_cache[:, 1] of a [pages, 2, kv_heads, 16384] cache"
+        )
+    kv_heads = K.shape[1]
+    heads = kv_heads * _PA_HM_GQA
+    if Q.shape[-1] != 64 or Q.numel() % (heads * 64) or not Q.is_contiguous():
+        raise ValueError(
+            f"{fn}: Q must be contiguous [B * q_len, kv_heads * 8, 64] (or [B, q_len, kv_heads, 8, 64])"
+        )
+    query = Q.view(-1, heads, 64)
+    window_left = int(window_left)
+    gate, eps = _pa_hm_gate(fn, gate, query, gate_eps)
+    if out is None:
+        out = torch.empty(Q.shape, dtype=torch.bfloat16, device=Q.device)
+    elif (
+        out.dtype != torch.bfloat16
+        or out.numel() != Q.numel()
+        or not out.is_contiguous()
+    ):
+        raise ValueError(f"{fn}: out must be contiguous bf16 with Q's shape")
+    output = out.view(query.shape)
+    scales = [
+        _pa_hm_scale(fn, name, x)
+        for name, x in (
+            ("softmax_scale", softmax_scale),
+            ("query_scale", query_scale),
+            ("key_scale", key_scale),
+            ("value_scale", value_scale),
+        )
+    ]
+    if metadata is None and window_left >= 0 and q_len == 8:
+        # sliding-window verify: no metadata, the window from context_lens in the kernel
+        if kv_indptr is None:
+            raise ValueError(
+                f"{fn}: the sliding-window kernels need kv_indptr (in 256-token pages)"
+            )
+        if sink is not None:
+            raise ValueError(f"{fn}: the sliding-window kernels take no sink")
+        code = -1 if kernelName is None else _pa_hm_swa_object(fn, kernelName)
+        _pa_decode_bf16_hm_swa_asm(
+            query, K, V, context_lens, kv_indptr, kv_indices, output, gate, q_len, kv_heads,
+            window_left, code, *scales, eps,
+        )  # fmt: skip
+        return out
+    if kernelName is not None:
+        raise ValueError(
+            f"{fn}: kernelName pins a sliding-window kernel only (window_left >= 0, mtp=7, no "
+            "metadata); the persistent kernels follow the metadata (use_q8 / use_h2)"
+        )
+    if kv_indptr is not None:
+        raise ValueError(
+            f"{fn}: kv_indptr must be None for the persistent kernels (the metadata holds the "
+            "request starts in 64-token chunks)"
+        )
+    if metadata is None:  # tests / debugging: host metadata for this call (a sync)
+        with torch.cuda.device(Q.device):
+            metadata = get_pa_decode_bf16_metadata(
+                context_lens, q_len, kv_heads, device=Q.device, window_left=window_left,
+                generator="host",
+            )  # fmt: skip
+            # the pinned staging buffer is released with this metadata: let its copy finish first
+            torch.cuda.current_stream(Q.device).synchronize()
+    if metadata.q_len != q_len or metadata.kv_heads != kv_heads:
+        raise ValueError(
+            f"{fn}: metadata built for q_len {metadata.q_len} / kv_heads {metadata.kv_heads}, "
+            f"launched with q_len {q_len} (mtp + 1) / kv_heads {kv_heads}"
+        )
+    if metadata.window_left >= 0 and metadata.window_left != window_left:
+        raise ValueError(
+            f"{fn}: metadata built for window_left {metadata.window_left} "
+            f"(its items skip the pages outside that window), launched with {window_left}"
+        )
+    if metadata.batch > context_lens.numel():
+        raise ValueError(f"{fn}: metadata built for more requests than context_lens")
+    mode = metadata.fuse_mode
+    if mode not in _PA_HM_MODES:
+        raise ValueError(
+            f"{fn}: metadata.fuse_mode must be wait / last / off, got {mode}"
+        )
+    if mode == "wait" and not metadata._wait_ok:
+        raise ValueError(f"{fn}: wait mode needs a merger in every group")
+    check = metadata.check
+    if check is None:
+        check = _os.environ.get("AITER_PA_DECODE_BF16_CHECK", "0") not in ("", "0")
+    before = metadata.status.tolist() if check and metadata.status is not None else None
+    code = _pa_decode_bf16_hm_asm(
+        query,
+        K,
+        V,
+        context_lens,
+        metadata.kv_indptr,
+        kv_indices,
+        metadata.work_indptr,
+        metadata.work_info,
+        metadata.split_o,
+        metadata.split_lse,
+        metadata.reduce_indptr,
+        metadata.reduce_partial_map,
+        metadata.request_table,
+        metadata.counters,
+        metadata.records,
+        output,
+        sink,
+        metadata.status,
+        gate,
+        q_len,
+        kv_heads,
+        window_left,
+        metadata.ring_slots,
+        metadata.q8_slots,
+        metadata.pipe,
+        _PA_HM_MODES[mode],
+        1 if metadata.use_q8 else 0,
+        int(metadata.timeout_us),
+        -1 if metadata.use_h2 else 0,
+        metadata.h2_slots,
+        metadata.cluster,
+        *scales,
+        eps,
+    )
+    names = {v: k for k, v in _PA_HM_MODES.items()}
+    metadata.last_launch = {
+        "mode": names[code & 3],
+        "q8": bool(code & 4),
+        "h2": bool(code & 8),
+        "cluster": (code >> 8) & 31,
+        "epilogue": gate is not None,
+    }
+    if check:
+        _pa_hm_check(metadata, before)
+    return out
+
+
+def pa_decode_bf16_status(metadata: PaDecodeBf16Metadata, reset: bool = False) -> dict:
+    """Status of the launches of `metadata` so far (syncs the current stream):
+    timed_out_mergers (wait-mode mergers that stopped polling: not every workgroup was
+    resident), fallback_merges (whole-group merges that replaced their shares:
+    [by a merger ready after a timeout, by the group's last F add, by a worker's exit check]),
+    counter_groups_nonzero (reduce groups whose 64-byte counters are not zero: 0 between
+    launches). reset=True zeroes the status words."""
+    torch.cuda.current_stream().synchronize()
+    words = metadata.status.tolist() if metadata.status is not None else [0] * 4
+    groups = metadata.groups
+    if groups < 0:  # GPU generator: the group count of the last update is on the device
+        groups = int(metadata.info[3].item())
+    ctr = metadata.counters.reshape(-1).view(torch.uint8)
+    ctr = ctr[
+        : min(max(groups, 1), ctr.numel() // _PA_HM_COUNTER_BYTES)
+        * _PA_HM_COUNTER_BYTES
+    ]
+    nonzero = int((ctr.view(-1, _PA_HM_COUNTER_BYTES) != 0).any(dim=1).sum().item())
+    if reset and metadata.status is not None:
+        metadata.status.zero_()
+    return {
+        "timed_out_mergers": words[0],
+        "fallback_merges": words[1:4],
+        "counter_groups_nonzero": nonzero,
+    }
+
+
+def _pa_hm_check(metadata: PaDecodeBf16Metadata, before) -> None:
+    st = pa_decode_bf16_status(metadata)
+    timed_out = st["timed_out_mergers"] - (before[0] if before else 0)
+    merges = [
+        a - b for a, b in zip(st["fallback_merges"], before[1:4] if before else [0] * 3)
+    ]
+    if timed_out or any(merges):
+        _warnings.warn(
+            f"pa_decode_bf16: {timed_out} wait-mode mergers timed out in this launch (not "
+            f"every workgroup was resident: CUs held by other streams or a CU mask?); the output "
+            f"is correct ({sum(merges)} whole-group fallback merges) but the launch was slow. "
+            f"Use fuse_mode='last' or fewer workers if this persists.",
+            RuntimeWarning,
+            stacklevel=4,
+        )
+    if st["counter_groups_nonzero"]:
+        _warnings.warn(
+            f"pa_decode_bf16: {st['counter_groups_nonzero']} reduce-group counters left "
+            "non-zero (aborted launch?); zeroing them",
+            RuntimeWarning,
+            stacklevel=4,
+        )
+        metadata.counters.zero_()
 
 
 def pa_reduce_v1(
@@ -2113,7 +3568,10 @@ def _mla_opus_enabled() -> bool:
 
 
 def _mla_ps1_asm_enabled() -> bool:
-    return env_flag_atoi("AITER_MLA_DECODE_PS1_ASM", "1")
+    # The exported PS1 code objects target gfx1250 B0. On A0, keep the same
+    # FlyDSL PS1 plan but JIT the kernel instead of asking the runtime to
+    # translate the B0 code object (#7781).
+    return env_flag_atoi("AITER_MLA_DECODE_PS1_ASM", "1") and is_gfx1250_asm_supported()
 
 
 _MLA_SHAPE_DTYPES = {
@@ -2313,7 +3771,8 @@ def _mla_decode_launch_plan(
     """mla_decode_fwd's persistent gate: the head plan and the split bound.
 
     It runs on every eager step, so it reads the env flags as raw strings and
-    leaves parsing, the arch and both C++ rules to one cache lookup.
+    leaves parsing, the arch and both C++ rules to one cache lookup. PS1 code
+    objects additionally use the process-wide gfx1250 stepping gate.
     """
     env = _os.environ
     return _mla_decode_launch_plan_cached(
@@ -2331,7 +3790,7 @@ def _mla_decode_launch_plan(
         env.get("AITER_ENABLE_EXPERIMENTAL", ""),
         env.get("AITER_MLA_DECODE_PS1_FLYDSL", ""),
         env.get("AITER_MLA_USE_OPUS", ""),
-        env.get("AITER_MLA_DECODE_PS1_ASM", "1"),
+        "1" if _mla_ps1_asm_enabled() else "0",
     )
 
 
