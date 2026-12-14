@@ -9,12 +9,13 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import as_ir_value as as_mlir_value
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.fmha_gfx950.pipeline import (
     DualwaveFp8KernelContext,
+    _splitk_ws_row_dwords,
     _store_lse,
 )
 
@@ -219,28 +220,24 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
                 self.lane < 32,
             )
 
+    def _splitk_ws_row(self, q_row, q_head):
+        """Workspace row of (this split, token q_tok_base + q_row, head): [total_q][splits][Hq], see op_combine."""
+        traits = self.traits
+        tok = self.q_tok_base + q_row
+        return (
+            tok * traits.NUM_KV_SPLITS + fx.Int64(self.split_idx)
+        ) * traits.NUM_HEADS_Q + q_head
+
     def store_splitk_partial_o(self, v_o, m_row, l_row, q_row):
         m_row = fx.Float32(m_row) * self.c_logit_scale
-        split_z = self.batch_idx * self.traits.NUM_KV_SPLITS + self.split_idx
-        o_part_row_base = (
-            (split_z * self.traits.NUM_HEADS_Q + self.q_head_idx) * self.seq_len_v
-            + q_row
-        ) * (self.traits.HEAD_DIM_V // 2)
-        grid_z = fx.Index(gpu.grid_dim.z)
-        mrow_base = (
-            grid_z
-            * self.traits.NUM_HEADS_Q
-            * self.seq_len_v
-            * (self.traits.HEAD_DIM_V // 2)
-        )
-        lrow_base = mrow_base + grid_z * self.traits.NUM_HEADS_Q * self.seq_len_v
-        ml_row_idx = (
-            split_z * self.traits.NUM_HEADS_Q + self.q_head_idx
-        ) * self.seq_len_v + q_row
+        row_dw = _splitk_ws_row_dwords(self.traits.HEAD_DIM_V)
+        o_row_base = self._splitk_ws_row(q_row, self.q_head_idx) * row_dw
+        ml_idx = o_row_base + self.traits.HEAD_DIM_V // 2
 
         @flyc.jit
         def _store_splitk_partial_if_qrow():
-            if q_row < self.seq_len_v:
+            # Bound by the sequence's own length: its row slots end where the next sequence's begin.
+            if q_row < self.seqlen_q_v:
                 for dc in range_constexpr(self.traits.D_CHUNKS):
                     for g in range_constexpr(2):
                         dw_col = (
@@ -249,39 +246,66 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
                         )
                         self.ws_store_quad_i32(
                             self._packed_o_128_dwords(v_o, dc, g),
-                            o_part_row_base + dw_col,
+                            o_row_base + dw_col,
                         )
                 if self.lane < 32:
-                    self.ws_store_f32(m_row, mrow_base + ml_row_idx)
-                    self.ws_store_f32(l_row, lrow_base + ml_row_idx)
+                    self.ws_store_f32(m_row, ml_idx)
+                    self.ws_store_f32(l_row, ml_idx + 1)
 
         _store_splitk_partial_if_qrow()
+
+    def store_bn64_partial(self, v_o, q_row, nsm, l_row):
+        """conventional_bn64 split-KV partial: normalized O (bf16 pairs), m = -nsm and l, in the layout
+        op_combine reads ([total_q][splits][Hq] rows addressed by global token, see _splitk_ws_row).
+
+        l is the sum of P = exp2(scale * s + nsm), so -nsm (fp8 headroom included) is l's log2 reference and the
+        combine's exp2(m_s - m_max) * l_s weights splits on one scale. An empty split leaves l = 0, which the
+        combine skips; its finite -nsm (-3e38) never wins the max. Live splits (< s_rt) also write s_rt into the
+        row's first pad dword, the marker combine reduces by; dead splits store nothing.
+        """
+        traits = self.traits
+        dv2 = traits.HEAD_DIM_V // 2
+        row_dw = _splitk_ws_row_dwords(traits.HEAD_DIM_V)
+        # Helpers copy the context before init_q_row sets the packed row's head.
+        o_row_base = self._splitk_ws_row(q_row, self.ctx_ref.q_head_row) * row_dw
+        ml_idx = o_row_base + dv2
+        m_ref = fx.Float32(0.0) - fx.Float32(nsm)
+        if const_expr(traits.CAUSAL):
+            # Rows of a q-block straddling a BLOCK_N tile boundary can see no key in the last split; their masked
+            # P is not exactly 0, so force l=0 so combine skips them.
+            sees_key = fx.Int32(q_row) + self.delta_i32 >= fx.Int32(
+                self.split_t0 * traits.BLOCK_N
+            )
+            l_row = sees_key.select(fx.Float32(l_row), self.c_zero_f)
+
+        @flyc.jit
+        def _store_if_row():
+            # The sequence's own length, not max_seqlen_q: rows past it would land in the next sequence's slots.
+            if (q_row < self.seqlen_q_v) & self.split_live:
+                for dc in range_constexpr(traits.D_CHUNKS):
+                    for g in range_constexpr(2):
+                        dw_col = (
+                            dc * (traits.D_CHUNK // 2) + (2 * g + self.lane_div_32) * 4
+                        )
+                        self.ws_store_quad_i32(
+                            self._packed_o_128_dwords(v_o, dc, g), o_row_base + dw_col
+                        )
+                if self.lane < 32:
+                    self.ws_store_f32(m_ref, ml_idx)
+                    self.ws_store_f32(l_row, ml_idx + 1)
+                    self.ws_store_i32(self.split_n, ml_idx + 2)
+
+        _store_if_row()
 
     def store_empty_split(self):
         @flyc.jit
         def _store_empty_split():
             if self.max_num_tiles < self.split_t0 + 4:
                 q_row_e = self.q_start + self.wave_q_offset + self.lane_mod_32
-                split_z_e = self.batch_idx * self.traits.NUM_KV_SPLITS + self.split_idx
-                o_row_base_e = (
-                    (split_z_e * self.traits.NUM_HEADS_Q + self.q_head_idx)
-                    * self.seq_len_v
-                    + q_row_e
-                ) * (self.traits.HEAD_DIM_V // 2)
-                grid_z_e = fx.Index(gpu.grid_dim.z)
-                mrow_base_e = (
-                    grid_z_e
-                    * self.traits.NUM_HEADS_Q
-                    * self.seq_len_v
-                    * (self.traits.HEAD_DIM_V // 2)
-                )
-                lrow_base_e = (
-                    mrow_base_e + grid_z_e * self.traits.NUM_HEADS_Q * self.seq_len_v
-                )
-                ml_row_e = (
-                    split_z_e * self.traits.NUM_HEADS_Q + self.q_head_idx
-                ) * self.seq_len_v + q_row_e
-                if q_row_e < self.seq_len_v:
+                row_dw = _splitk_ws_row_dwords(self.traits.HEAD_DIM_V)
+                o_row_base_e = self._splitk_ws_row(q_row_e, self.q_head_idx) * row_dw
+                ml_idx_e = o_row_base_e + self.traits.HEAD_DIM_V // 2
+                if q_row_e < self.seqlen_q_v:
                     c_zero_i = fx.Int32(0)
                     for dc in range_constexpr(self.traits.D_CHUNKS):
                         for g in range_constexpr(2):
@@ -294,7 +318,7 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
                                 o_row_base_e + dw_col,
                             )
                     if self.lane < 32:
-                        self.ws_store_f32(fx.Float32(-1e30), mrow_base_e + ml_row_e)
-                        self.ws_store_f32(self.c_zero_f, lrow_base_e + ml_row_e)
+                        self.ws_store_f32(fx.Float32(-1e30), ml_idx_e)
+                        self.ws_store_f32(self.c_zero_f, ml_idx_e + 1)
 
         _store_empty_split()

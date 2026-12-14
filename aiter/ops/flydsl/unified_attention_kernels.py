@@ -11,6 +11,7 @@ the caller falls back to the Triton wrapper (Gluon on gfx950).
 
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 
 import torch
@@ -33,6 +34,7 @@ from .kernels.flash_attn_func_fp8_gfx950 import (
 from .kernels.fmha_gfx950.flash_attn_fp8_gfx950 import (
     build_flash_attn_dualwave_swp_fp8_module,
 )
+from .kernels.fmha_gfx950.op_combine import dualwave_splitk_workspace_elems
 from .kernels.fmha_gfx950.pipeline import (
     BN64_BLOCK_M,
     bn64_num_workgroups,
@@ -84,6 +86,49 @@ _AOT_NUM_KV_HEADS = 4
 # (Hkv, GQA group) of the causal K|V-packed sub-page keys AOT builds: vLLM
 # ROCM_AITER_FA's prefill for Qwen3-VL, Qwen3, Qwen3-Next and Qwen3.5 per GPU.
 _AOT_SUBPAGE_HEADS = ((8, 4), (4, 8), (4, 16), (1, 8))
+
+# Packed BN64 split-KV (bf16 output, query rows > 1). Each q-block's KV tiles are split evenly into S parts;
+# S is a power of two from the tiles-per-split target x, which aims to fill _SPLIT_FILL_WGS workgroups
+# (_SPLIT_FILL_WGS / num_wgs), is capped so a split keeps at least _SPLIT_MIN_TILES 64-token tiles, and is
+# floored so a split holds at most _SPLIT_MAX_TILES tiles. Fit on forced-split oracle data for single-sequence
+# extend and causal prefill; the min-tiles floor bounds the per-split partial and combine
+# overhead. Decode (one row per sequence) keeps the single-pass body.
+_SPLIT_FILL_WGS = 512
+_SPLIT_MIN_TILES = 12
+_SPLIT_MAX_TILES = 256
+_SPLIT_ROUND_BIAS = 0.35
+_SPLIT_S_MAX = 16
+
+
+def _packed_kv_splits(
+    num_wgs: int, max_seqlen_k: int, max_seqlen_q: int, total_q: int, num_seqs: int
+) -> int:
+    if max_seqlen_q == 1:
+        return 1
+    tiles = max_seqlen_k / _PAGE_SIZE
+    x = max(
+        min(_SPLIT_FILL_WGS / num_wgs, tiles / _SPLIT_MIN_TILES),
+        tiles / _SPLIT_MAX_TILES,
+    )
+    if x <= 0:
+        return 1
+    s = 2 ** math.floor(math.log2(x) + _SPLIT_ROUND_BIAS)
+    return max(1, min(_SPLIT_S_MAX, s))
+
+
+def _cap_splits_for_workspace(
+    splits: int, total_q: int, num_q_heads: int, head_dim: int
+) -> int:
+    # Writers use a 32-bit byte voffset and the C ABI passes the shape as i32.
+    s = 1
+    while (
+        s * 2 <= splits
+        and dualwave_splitk_workspace_elems(total_q, num_q_heads, s * 2, head_dim) * 4
+        <= 2**32
+    ):
+        s *= 2
+    return s
+
 
 # Lanes per wave in packed BN64's cu_seqlens_q scan.
 _SCAN_LANES = 64
@@ -149,6 +194,16 @@ def _kernel(*key, **variant):
     return _get_kernel(*key, **variant)
 
 
+# Rank-major order choice for packed BN64: "auto" applies the uniform-causal, Hkv < 4 rule at launch; "0"/"1"
+# force it. Module attributes, not env reads, so tests override them with monkeypatch.setattr.
+_XCD_INTERLEAVE = "auto"
+
+# Test-only: a nonzero value raises the split-KV grid's S_cap above the host's s so dead split workgroups exist
+# (0 = S_cap is s); _WS_NAN_FILL NaN-fills the workspace before launch, proving unused rows are never read.
+_SPLIT_SCAP_FORCE = 0
+_WS_NAN_FILL = False
+
+
 # Packed BN64 adds batch_chunks and interleaved to the key, so it is several times
 # the base config space; a thrash would retrace (~75 ms per flyc.compile).
 @lru_cache(maxsize=512)
@@ -166,6 +221,7 @@ def _get_kernel(
     kv_strides: tuple | None = None,
     kv_page_size: int = _PAGE_SIZE,
     head_dim: int = _HEAD_DIM,
+    num_kv_splits: int = 1,
 ):
     """Cache only build-time specializations, not runtime batch/sequence sizes.
 
@@ -198,7 +254,7 @@ def _get_kernel(
         rescale_threshold=rescale_threshold,
         block_m=block_m,
         batch_interleave_group=1,
-        num_kv_splits=1,
+        num_kv_splits=num_kv_splits,
         kv_strides=kv_strides,
         kv_page_size=kv_page_size,
         **variant,
@@ -570,6 +626,46 @@ def _packed_kv_strides(num_kv_heads, head_size, page_size):
         2 * head_size,
         page_size * 2 * head_size if num_kv_heads > 1 else head_size,
     )
+
+
+def _split_plan(
+    num_kv_heads,
+    num_query_heads,
+    head_size,
+    total_q,
+    max_seqlen_q,
+    max_seqlen_k,
+    num_seqs,
+):
+    """(splits, s_cap) of a packed bf16 prefill or extend call; splits == 1 is the
+    single-pass key. The router and AOT both call this, so the enrolled key is the
+    one the router selects."""
+    group = num_query_heads // num_kv_heads
+    # Real q-blocks only: the grid's spare slots (one per sequence) exit at once.
+    num_wgs = num_kv_heads * -(-total_q // (BN64_BLOCK_M // group))
+    splits = _packed_kv_splits(num_wgs, max_seqlen_k, max_seqlen_q, total_q, num_seqs)
+    splits = _cap_splits_for_workspace(splits, total_q, num_query_heads, head_size)
+    s_cap = splits
+    if splits > 1:
+        s_cap = max(
+            splits,
+            _cap_splits_for_workspace(
+                _SPLIT_SCAP_FORCE, total_q, num_query_heads, head_size
+            ),
+        )
+    return splits, s_cap
+
+
+def _interleaved(num_kv_heads, causal, total_q, max_seqlen_q, num_seqs) -> bool:
+    """The rank-major launch-order hint. A batch filling q at max_seqlen_q per
+    sequence is uniform: rank-major order is longest-first across it. Host ints
+    only; the kernel re-checks, so a ragged replay of a captured graph stays
+    correct. Hkv >= 4 keeps launch order: interleave measured slower there
+    (h24k4 vextend geomean 0.877). AOT calls this too, so its jobs carry the
+    keys the router selects."""
+    if _XCD_INTERLEAVE != "auto":
+        return _XCD_INTERLEAVE == "1"
+    return num_kv_heads < 4 and causal and total_q == max_seqlen_q * num_seqs
 
 
 def _aot_built(num_kv_heads, group, page_size, kv_strides, causal, decode) -> bool:
@@ -958,12 +1054,37 @@ def flydsl_unified_attention(
             )
         bn64_key = {
             "batch_chunks": batch_chunks,
-            # A batch filling q at max_seqlen_q per sequence is uniform: rank-major order
-            # is longest-first across it. Host ints only; the kernel re-checks, so a
-            # ragged replay of a captured graph stays correct.
-            "interleaved": bool(causal) and q.shape[0] == int(max_seqlen_q) * num_seqs,
+            "interleaved": _interleaved(
+                num_kv_heads, bool(causal), int(q.shape[0]), int(max_seqlen_q), num_seqs
+            ),
         }
         bn64_args = {"total_q": int(q.shape[0])}
+        # The split choice must not depend on run_only: AOT replays this host code
+        # and enrolls whichever key it picks, so run-only requests the same key.
+        if out_dtype_str == "bf16" and max_seqlen_q > 1:
+            splits, s_cap = _split_plan(
+                num_kv_heads,
+                num_query_heads,
+                head_size,
+                int(q.shape[0]),
+                int(max_seqlen_q),
+                int(max_seqlen_k),
+                num_seqs,
+            )
+            if splits > 1:
+                # Grid y is S_cap; host policy: every tile runs s splits (s_rt = s).
+                bn64_key["num_kv_splits"] = s_cap
+                bn64_args["kv_splits"] = splits
+                workspace = torch.empty(
+                    dualwave_splitk_workspace_elems(
+                        int(q.shape[0]), num_query_heads, s_cap, head_size
+                    ),
+                    dtype=torch.float32,
+                    device=q.device,
+                )
+                if _WS_NAN_FILL:
+                    workspace.fill_(float("nan"))
+                bn64_args["workspace"] = workspace
 
     with torch.cuda.device(q.device.index):
         kernel = _kernel(

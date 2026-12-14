@@ -13,8 +13,10 @@ from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.fmha_gfx950.pipeline import (
+    _bn64_compact_grid,
     _cu_load,
     _make_ws_rsrc,
+    _splitk_ws_row_dwords,
     _store_lse,
 )
 
@@ -64,39 +66,94 @@ class DualwaveSplitKCombineContext:
         self.batch_size_v = fx.Index(self.batch_size)
 
     def init_thread_mapping(self, combine_rows_per_block, combine_lanes_per_row):
+        """Rows are (token, head) with the head fastest: a token's heads are adjacent in the workspace and in O.
+
+        Token mode (the compact grid) covers every packed token of the batch from grid x alone, so the grid
+        depends on total_q only and a captured graph combines every row of a ragged replay; the sequence is
+        never needed. Otherwise one sequence per grid y covers seq_len tokens.
+        """
         traits = self.traits
+        self.token_mode = _bn64_compact_grid(traits)
+        self.rows_per_block = combine_rows_per_block
         self.tid = fx.Index(gpu.thread_idx.x)
         self.blk = fx.Int64(fx.block_idx.x)
-        self.batch_idx = fx.Int64(fx.block_idx.y)
         self.col = (self.tid % combine_lanes_per_row) * 4
-        rows_per_batch = self.seq_len_v * traits.NUM_HEADS_Q
         row_raw = self.blk * combine_rows_per_block + self.tid // combine_lanes_per_row
         threads_in_use = combine_rows_per_block * combine_lanes_per_row
-        self.row = (self.tid < threads_in_use).select(row_raw, rows_per_batch)
-        self.row_valid = self.row < rows_per_batch
-        self.q_head_idx = self.row // self.seq_len_v
-        self.seq_idx = self.row % self.seq_len_v
+        if const_expr(self.token_mode):
+            self.batch_idx = None
+            self.row = (self.tid < threads_in_use).select(row_raw, fx.Int64(0))
+            self.row_valid = self.tid < threads_in_use
+        else:
+            self.batch_idx = fx.Int64(fx.block_idx.y)
+            rows_per_batch = self.seq_len_v * traits.NUM_HEADS_Q
+            self.row = (self.tid < threads_in_use).select(row_raw, rows_per_batch)
+            self.row_valid = self.row < rows_per_batch
+        self.q_head_idx = self.row % traits.NUM_HEADS_Q
+        self.seq_idx = self.row // traits.NUM_HEADS_Q
 
     def init_workspace(self):
+        """One descriptor over the workspace rows this block reads.
+
+        Row (token, split, head) is [HEAD_DIM_V // 2 dwords of O, m, l, 2 pad] at
+        ((token * splits + split) * Hq + head), token = cu_seqlens_q[b] + r, so the layout depends on total_q only.
+        The descriptor starts at the block's first token (ws_tok_rel is relative to it), which keeps byte offsets
+        small however large the workspace. Needs init_descriptors first.
+        """
         traits = self.traits
-        z_total = self.batch_size_v * traits.NUM_KV_SPLITS
-        self.ws_opart_per_split_elems = (
-            traits.NUM_HEADS_Q * self.seq_len_v * traits.HEAD_DIM_V // 2
+        self.ws_row_dwords = _splitk_ws_row_dwords(traits.HEAD_DIM_V)
+        seq_row_bytes = (
+            traits.NUM_KV_SPLITS * traits.NUM_HEADS_Q * self.ws_row_dwords * 4
         )
-        self.ws_ml_per_split_elems = traits.NUM_HEADS_Q * self.seq_len_v
-        self.ws_opart_per_split_bytes = self.ws_opart_per_split_elems * 4
-        self.ws_ml_per_split_bytes = self.ws_ml_per_split_elems * 4
-        self.ws_mrow_abs_bytes = z_total * self.ws_opart_per_split_bytes
-        self.ws_lrow_abs_bytes = (
-            self.ws_mrow_abs_bytes + z_total * self.ws_ml_per_split_bytes
+        if const_expr(self.token_mode):
+            # The block's rows span at most rows_per_block // Hq + 2 tokens.
+            span = self.rows_per_block // traits.NUM_HEADS_Q + 2
+            self.ws_tok_rel = self.seq_idx - self.tok_base
+            nrec_tokens = fx.Index(span)
+        else:
+            self.ws_tok_rel = self.seq_idx
+            nrec_tokens = self.seqlen_q_b
+        self.ws_rsrc = _make_ws_rsrc(
+            fx.Int64(fx.ptrtoint(fx.get_iter(self.WS))),
+            self.tok_base * seq_row_bytes,
+            nrec_tokens * seq_row_bytes,
         )
-        self.local_ml_idx = self.q_head_idx * self.seq_len_v + self.seq_idx
-        self.local_o_base = (
-            (self.q_head_idx * self.seq_len_v + self.seq_idx) * traits.HEAD_DIM_V // 2
-        )
-        self.ws_base_i64 = fx.Int64(fx.ptrtoint(fx.get_iter(self.WS)))
+        self.ws_ml_dword = traits.HEAD_DIM_V // 2
+
+    def ws_row(self, split_i):
+        traits = self.traits
+        return (
+            self.ws_tok_rel * traits.NUM_KV_SPLITS + split_i
+        ) * traits.NUM_HEADS_Q + self.q_head_idx
 
     def init_descriptors(self):
+        if const_expr(self.token_mode):
+            _cuq_div = fx.logical_divide(
+                fx.rocdl.make_buffer_tensor(self.CuSeqQ), fx.make_layout(1, 1)
+            )
+            _cu_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
+            _cu_v1i32 = Vec.make_type(1, fx.Int32)
+            traits = self.traits
+            # First token of this block's rows (wave-uniform); O and LSE are addressed by absolute token.
+            self.tok_base = (self.blk * self.rows_per_block) // traits.NUM_HEADS_Q
+            self.q_tok_base = fx.Index(0)
+            # Only tokens inside [cu_q[0], cu_q[B]) belong to a sequence.
+            tok_lo = _cu_load(_cuq_div, fx.Index(0), _cu_atom, _cu_v1i32)
+            tok_hi = _cu_load(_cuq_div, self.batch_size_v, _cu_atom, _cu_v1i32)
+            self.row_valid = (
+                self.row_valid & (self.seq_idx >= tok_lo) & (self.seq_idx < tok_hi)
+            )
+            span = self.rows_per_block // traits.NUM_HEADS_Q + 2
+            self.o_nrec_bytes = span * self.stride_o_n_v * 2
+            self.o_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                as_mlir_value(
+                    fx.Int64(fx.ptrtoint(fx.get_iter(self.O)))
+                    + fx.Int64(self.tok_base * self.stride_o_n_v * 2)
+                ),
+                num_records_bytes=as_mlir_value(fx.Int64(self.o_nrec_bytes)),
+            )
+            self.load_atom_64 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), fx.Int32)
+            return
         if const_expr(self.traits.VARLEN):
             _cuq_div = fx.logical_divide(
                 fx.rocdl.make_buffer_tensor(self.CuSeqQ), fx.make_layout(1, 1)
@@ -106,10 +163,14 @@ class DualwaveSplitKCombineContext:
             q_tok_base = _cu_load(_cuq_div, self.batch_idx, _cu_atom, _cu_v1i32)
             q_tok_end = _cu_load(_cuq_div, self.batch_idx + 1, _cu_atom, _cu_v1i32)
             self.q_tok_base = q_tok_base
+            self.tok_base = q_tok_base
             self.seqlen_q_b = q_tok_end - q_tok_base
             batch_byte_off = q_tok_base * self.stride_o_n_v * 2
             nrec_bytes = (q_tok_end - q_tok_base) * self.stride_o_n_v * 2
         else:
+            self.q_tok_base = self.batch_idx * self.seq_len_v
+            self.tok_base = self.q_tok_base
+            self.seqlen_q_b = self.seq_len_v
             per_batch_elems = self.seq_len_v * self.stride_o_n_v
             batch_byte_off = self.batch_idx * per_batch_elems * 2
             nrec_bytes = per_batch_elems * 2
@@ -122,51 +183,74 @@ class DualwaveSplitKCombineContext:
         )
         self.load_atom_64 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), fx.Int32)
 
-    def workspace_resource(self, byte_offset, nrec_bytes):
-        return _make_ws_rsrc(self.ws_base_i64, byte_offset, nrec_bytes)
-
-    def split_z(self, split_i):
-        return self.batch_idx * self.traits.NUM_KV_SPLITS + split_i
-
-    def opart_resource(self, split_z):
-        return self.workspace_resource(
-            split_z * self.ws_opart_per_split_bytes, self.ws_opart_per_split_bytes
-        )
-
-    def mrow_resource(self, split_z):
-        return self.workspace_resource(
-            self.ws_mrow_abs_bytes + split_z * self.ws_ml_per_split_bytes,
-            self.ws_ml_per_split_bytes,
-        )
-
-    def lrow_resource(self, split_z):
-        return self.workspace_resource(
-            self.ws_lrow_abs_bytes + split_z * self.ws_ml_per_split_bytes,
-            self.ws_ml_per_split_bytes,
-        )
-
 
 class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
     def __init__(self, ctx):
         super().__init__(ctx)
 
+    def load_marker(self):
+        """Runtime split count of this row: every live split writes it into pad dword ml+2, and split 0 is always
+        live. Rows outside the batch read nothing (masked load returns 0) and reduce nothing.
+        """
+        # The buffer_loads in this class are scalar runtime-offset loads into the split-KV workspace descriptor.
+        # The marker load relies on the masked-load zero for rows outside the batch, so none of them has a
+        # layout-tensor form.
+        marker = buffer_ops.buffer_load(
+            self.ws_rsrc,
+            as_mlir_value(
+                fx.Int32(self.ws_row(0) * self.ws_row_dwords + self.ws_ml_dword + 2)
+            ),
+            vec_width=1,
+            dtype=T.i32,
+            mask=as_mlir_value(self.row_valid),
+        )
+        return fx.Int32(marker)
+
+    def load_ml(self, split_i):
+        ml_idx = self.ws_row(split_i) * self.ws_row_dwords + self.ws_ml_dword
+        m_f32 = buffer_ops.buffer_load(
+            self.ws_rsrc, as_mlir_value(fx.Int32(ml_idx)), vec_width=1, dtype=T.f32
+        )
+        l_f32 = buffer_ops.buffer_load(
+            self.ws_rsrc, as_mlir_value(fx.Int32(ml_idx + 1)), vec_width=1, dtype=T.f32
+        )
+        return m_f32, l_f32
+
+    def combine_live_splits(self):
+        """Token mode: both passes run marker trips, so dead splits (>= marker, up to S_cap) cost no loads or math.
+
+        Same split order as the unrolled path, and a dead split's -3e38 / l = 0 never changed its max or sums, so
+        the result is bit-identical to it. The second pass reloads m, l (cache hits) instead of carrying S_cap of
+        them."""
+        marker = self.load_marker()
+        acc0, den0 = self.init_accumulators()
+
+        @flyc.jit
+        def _reduce(marker, acc0, den0):
+            m_max = fx.Float32(-3e38)
+            m_res = m_max
+            for i, carry in range(fx.Int32(0), marker, fx.Int32(1), init=[m_max]):
+                m_i, _ = self.load_ml(fx.Int64(fx.Int32(i)))
+                m_res = yield [fx.maxnumf(fx.Float32(carry[0]), fx.Float32(m_i))]
+            m_max = fx.Float32(m_res[0] if isinstance(m_res, (list, tuple)) else m_res)
+            acc_den = [acc0, den0]
+            for i, carry in range(fx.Int32(0), marker, fx.Int32(1), init=[acc0, den0]):
+                split_i = fx.Int64(fx.Int32(i))
+                m_i, l_i = self.load_ml(split_i)
+                acc_den = yield list(
+                    self.accumulate_split(
+                        carry[0], carry[1], split_i, m_i, l_i, m_max.ir_value()
+                    )
+                )
+            return m_max.ir_value(), acc_den[0], acc_den[1]
+
+        return _reduce(marker, acc0, den0)
+
     def load_ml_rows(self):
         m_s = []
         l_s = []
         for i in range_constexpr(self.traits.NUM_KV_SPLITS):
-            split_z_i = self.split_z(i)
-            m_f32 = buffer_ops.buffer_load(
-                self.mrow_resource(split_z_i),
-                as_mlir_value(fx.Int32(self.local_ml_idx)),
-                vec_width=1,
-                dtype=T.f32,
-            )
-            l_f32 = buffer_ops.buffer_load(
-                self.lrow_resource(split_z_i),
-                as_mlir_value(fx.Int32(self.local_ml_idx)),
-                vec_width=1,
-                dtype=T.f32,
-            )
+            m_f32, l_f32 = self.load_ml(i)
             m_s.append(m_f32)
             l_s.append(l_f32)
         return m_s, l_s
@@ -181,17 +265,17 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
         return as_mlir_value(self.c_zero_v4f32), as_mlir_value(self.c_zero_f)
 
     def accumulate_split(self, acc, den, split_i, m_i, l_i, m_max):
-        orsrc_i = self.opart_resource(self.split_z(split_i))
-        local_o_idx_i = self.local_o_base + self.col // 2
+        local_o_idx_i = self.ws_row(split_i) * self.ws_row_dwords + self.col // 2
 
         @flyc.jit
         def _accum_split(acc, den):
-            if fx.Float32(l_i) > 0.0:
+            # Reject non-finite l too: 0 * inf would turn the row into NaN.
+            if (fx.Float32(l_i) > 0.0) & (fx.Float32(l_i) < float("inf")):
                 w = fx.math.exp2(fx.Float32(m_i - m_max), fastmath="afn").ir_value()
                 wl = w * l_i
                 den = den + wl
                 o2_raw = buffer_ops.buffer_load(
-                    orsrc_i,
+                    self.ws_rsrc,
                     as_mlir_value(fx.Int32(local_o_idx_i)),
                     vec_width=2,
                     dtype=T.i32,
@@ -220,15 +304,16 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
         return Vec.from_elements([lo, hi], fx.Int32)
 
     def store_lse(self, m_max, den):
-        # row_valid only bounds seq_idx by max_seqlen_q; varlen batches are shorter.
+        # Without token mode row_valid only bounds seq_idx by max_seqlen_q; varlen batches are shorter.
         in_range = self.row_valid
-        if const_expr(self.traits.VARLEN):
+        if const_expr(self.traits.VARLEN and not self.token_mode):
             in_range = in_range & (self.seq_idx < self.seqlen_q_b)
         _store_lse(self, self.seq_idx, m_max, den, in_range, self.col == 0)
 
     def store_output(self, o_pack):
+        o_tok = self.seq_idx - self.tok_base if self.token_mode else self.seq_idx
         o_global = (
-            self.seq_idx * self.stride_o_n_v
+            o_tok * self.stride_o_n_v
             + self.q_head_idx * self.traits.HEAD_DIM_V
             + self.col
         )
@@ -242,13 +327,11 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
         )
 
 
-def dualwave_splitk_workspace_elems(
-    batch_size, num_heads, seq_len, num_kv_splits, head_dim=128
-):
-    """fp32 elements needed for the split-K workspace: O_partial + Mrow + Lrow.
+def dualwave_splitk_workspace_elems(total_q, num_heads, num_kv_splits, head_dim=128):
+    """fp32 elements needed for the split-K workspace: one row per (token, split, head).
 
-    O_partial is stored as kernel-native 16-bit (bf16/fp16), two columns per
-    fp32 slot; Mrow/Lrow stay fp32.
+    A row is the kernel-native 16-bit O partial (two columns per fp32 slot), then m, l and two pad
+    elements (pipeline._splitk_ws_row_dwords). total_q is the packed token count (q.shape[0], or
+    batch * seq_len when dense); max_seqlen_q does not enter, so the size is fixed across a graph's replays.
     """
-    rows = batch_size * num_kv_splits * num_heads * seq_len
-    return rows * (head_dim // 2) + 2 * rows
+    return total_q * num_kv_splits * num_heads * _splitk_ws_row_dwords(head_dim)
