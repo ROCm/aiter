@@ -358,7 +358,6 @@ def _build(id1, id2, occ):
             C._FUSED_S12_HOOKS.clear()
             C._FUSED_S12_HOOKS.update(
                 bid={"x": bid % gx1, "y": bid // gx1},
-                grid={"x": gx1, "y": gy1},
                 wt=True,
                 s1_done=s1_done,
                 alloc=alloc,
@@ -625,7 +624,6 @@ def _build_v2(id1, key2, occ):
             C._FUSED_S12_HOOKS.clear()
             C._FUSED_S12_HOOKS.update(
                 bid={"x": bid % gx1, "y": bid // gx1},
-                grid={"x": gx1, "y": gy1},
                 wt=True,
                 s1_done=s1_done,
                 alloc=alloc,
