@@ -45,6 +45,7 @@ from .gemm_op_a4w4 import (
     _SPLITK_REDUCE_ROWS_MAX,
     _check_a4w4_shape,
     _small_grid_fits,
+    _tile_ranges_fit,
 )
 from .launch_plan import (
     A16W16LaunchPlan,
@@ -1110,6 +1111,13 @@ def a4w4_heuristic_kid(
             f"no OPUS a4w4 kernels are registered for {gfx} with {cu_num} CUs: the "
             "family is built and its heuristic calibrated for gfx950 CU256 only"
         )
+    # A kid addresses one tile of A / B / C through a 32-bit buffer range.
+    kids = {k: i for k, i in kids.items() if _tile_ranges_fit(i.B_M, i.B_N, N, K)}
+    if not kids:
+        raise ValueError(
+            f"no OPUS a4w4 kid addresses N={N} K={K} on {gfx}/{cu_num}: one tile of "
+            "the operands is over the 2 GiB buffer range of every kid"
+        )
     S = max(1, split_k)
     # A small-tile kid splits K at most K / B_K ways.
     smalls = {
@@ -1173,6 +1181,10 @@ def a4w4_heuristic_kid(
         cost = 2.0 + -(-blocks // cu_num) * (inst.B_M + inst.B_N) * k_per * slope
         if cost < best_cost:
             best, best_cost = kid, cost
+    if best is None and smalls:
+        # Only an uncalibrated small-tile kid is left (e.g. the others do not
+        # address this N / K): the smallest tile.
+        best = min(smalls)
     if best is None:
         raise ValueError(
             f"no OPUS a4w4 plain kernel applies to M={M} N={N} K={K} split_k={split_k}"

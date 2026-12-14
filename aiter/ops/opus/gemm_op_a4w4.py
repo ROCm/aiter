@@ -22,6 +22,12 @@ Any M >= 1; N % 8 == 0; K % 256 == 0; M, N, K below 2^31 - 255 (the kernels
 index with int32). Output bf16 [M, N] (or [batch, M, N]). Python rejects any other
 shape before a kid is selected or launched (:func:`_check_a4w4_shape`).
 
+Each kid also addresses one tile of A / B / C through a 32-bit buffer range with
+int offsets, so a kid with a B_M x B_N tile needs max(B_M, B_N) * K / 2 < 2^31
+and 2 * B_M * N < 2^31 bytes (:func:`_tile_ranges_fit`; e.g. K <= 2^24 - 256 and
+N <= 2^22 - 8 on a 256x256 tile). The heuristic leaves a kid that does not fit
+out; an explicit kid raises.
+
 Local kids (``a4w4/gfx950/256``, plain; the CU128 table is empty, the heuristic
 is calibrated on CU256 only): 100-105 persistent, 110-115 one
 tile per block, 130 persistent without M/N boundary handling (the pre-compiled
@@ -107,6 +113,25 @@ def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
 
 
+def _tile_ranges_fit(B_M: int, B_N: int, N: int, K: int) -> bool:
+    """Whether a kid with a B_M x B_N tile addresses its operands at this N, K.
+
+    The kernels bind one tile of A (B_M rows of K / 2 bytes), B (B_N rows) and C
+    (B_M rows of N bf16) to a buffer descriptor with a 32-bit byte range, and index
+    it with int offsets that span the full tile even where M / N end inside it.
+    """
+    return max(B_M, B_N) * (K // 2) <= _INT32_MAX and 2 * B_M * N <= _INT32_MAX
+
+
+def _tile_ranges_error(kid: int, B_M: int, B_N: int, N: int, K: int) -> str:
+    return (
+        f"OPUS a4w4 kid {kid}: one {B_M}x{B_N} tile of the operands is over the "
+        f"2 GiB buffer range the kernel addresses (needs max(B_M, B_N) * K / 2 <= "
+        f"{_INT32_MAX} and 2 * B_M * N <= {_INT32_MAX}, got N={N} K={K}); use a "
+        "smaller-tile kid"
+    )
+
+
 def _small_grid_fits(B_M: int, M: int, batch: int, S: int) -> bool:
     """Whether the small-tile launch grid (tiles of N, tiles of M, batch * S) of a
     kid with B_M rows per tile stays within the grid limit in y and z."""
@@ -146,6 +171,8 @@ def _a4w4_plan(
         )
     if split_k < 0:
         raise ValueError(f"OPUS a4w4 split_k must be >= 0, got {split_k}")
+    if not _tile_ranges_fit(inst.B_M, inst.B_N, N, K):
+        raise ValueError(_tile_ranges_error(kid, inst.B_M, inst.B_N, N, K))
     if inst.kernel_tag == "a4w4_mxfp4_nt_small":
         S = max(1, split_k)
         if K // inst.B_K < S:
@@ -191,6 +218,34 @@ def _a4w4_plan(
 # ---- Execution adapters (opus_gemm / opus_bmm, gemm_afp4wfp4_opus) -----------
 
 
+def _prepare_a4w4_launch(
+    kid: int,
+    ws_numel: int,
+    workspace: Tensor | None,
+    device: torch.device,
+) -> tuple[Tensor | None, torch.cuda.device]:
+    """Launch preparation shared by every a4w4 layout, after its own planning.
+
+    Returns the fp32 split-K workspace to pass to the raw entry (``None`` when
+    the plan needs none, a fresh one when the caller gave none) and the context
+    that selects ``device`` for the launch.
+    """
+    if ws_numel == 0:
+        workspace = None
+    elif workspace is None:
+        workspace = torch.empty(ws_numel, dtype=torch.float32, device=device)
+    elif (
+        workspace.dtype != torch.float32
+        or not workspace.is_contiguous()
+        or workspace.numel() < ws_numel
+    ):
+        raise ValueError(
+            f"OPUS a4w4 kid {kid} needs a contiguous fp32 workspace of "
+            f">= {ws_numel} elements, got {workspace.dtype} {tuple(workspace.shape)}"
+        )
+    return workspace, torch.cuda.device(device)
+
+
 def _launch_a4w4_bmm(
     XQ: Tensor,
     WQ: Tensor,
@@ -220,20 +275,8 @@ def _launch_a4w4_bmm(
         batch,
         int(split_k),
     )
-    if ws_numel == 0:
-        workspace = None
-    elif workspace is None:
-        workspace = torch.empty(ws_numel, dtype=torch.float32, device=XQ.device)
-    elif (
-        workspace.dtype != torch.float32
-        or not workspace.is_contiguous()
-        or workspace.numel() < ws_numel
-    ):
-        raise ValueError(
-            f"OPUS a4w4 kid {kid} needs a contiguous fp32 workspace of "
-            f">= {ws_numel} elements, got {workspace.dtype} {tuple(workspace.shape)}"
-        )
-    with torch.cuda.device(XQ.device):
+    workspace, on_device = _prepare_a4w4_launch(kid, ws_numel, workspace, XQ.device)
+    with on_device:
         _opus_gemm_a4w4_launch_raw(
             XQ, WQ, Y, x_scale, w_scale, workspace, int(kid), abi_split_k
         )
@@ -255,6 +298,32 @@ def _launch_a4w4_gemm(
     return Y
 
 
+def _check_a4w4_dtypes(
+    kid: int,
+    input_dtype: torch.dtype,
+    weight_dtype: torch.dtype,
+    output_dtype: torch.dtype,
+) -> None:
+    """The operand / output dtype rule every a4w4 layout shares."""
+    if input_dtype != dtypes.fp4x2 or weight_dtype != dtypes.fp4x2:
+        raise ValueError(
+            f"OPUS a4w4 kid {kid} requires fp4x2 XQ/WQ; got "
+            f"{input_dtype}/{weight_dtype}"
+        )
+    if output_dtype != torch.bfloat16:
+        raise ValueError(f"OPUS a4w4 kid {kid} requires bf16 Y; got {output_dtype}")
+
+
+def _check_a4w4_scales_and_bias(
+    has_x_scale: bool, has_w_scale: bool, has_bias: bool
+) -> None:
+    """The scale-presence and bias rule every a4w4 layout shares."""
+    if not (has_x_scale and has_w_scale):
+        raise ValueError("OPUS a4w4 requires x_scale and w_scale")
+    if has_bias:
+        raise ValueError("OPUS family a4w4 does not support bias")
+
+
 def _validate_a4w4_public_contract(
     *,
     kid: int,
@@ -267,22 +336,13 @@ def _validate_a4w4_public_contract(
     has_bias: bool,
 ) -> None:
     """Immutable per-kid contract checked (and cached) by ``dispatch._resolve_contract``."""
-    if input_dtype != dtypes.fp4x2 or weight_dtype != dtypes.fp4x2:
-        raise ValueError(
-            f"OPUS a4w4 kid {kid} requires fp4x2 XQ/WQ; got "
-            f"{input_dtype}/{weight_dtype}"
-        )
-    if output_dtype != torch.bfloat16:
-        raise ValueError(f"OPUS a4w4 kid {kid} requires bf16 Y; got {output_dtype}")
+    _check_a4w4_dtypes(kid, input_dtype, weight_dtype, output_dtype)
     if layout != "plain":
         raise ValueError(
             f"OPUS kid {kid} is an a4w4 row-major kid and requires "
             f"layout='plain'; got {layout!r}"
         )
-    if not (has_x_scale and has_w_scale):
-        raise ValueError("OPUS a4w4 requires x_scale and w_scale")
-    if has_bias:
-        raise ValueError("OPUS family a4w4 does not support bias")
+    _check_a4w4_scales_and_bias(has_x_scale, has_w_scale, has_bias)
 
 
 def _as_int(name: str, value) -> int:

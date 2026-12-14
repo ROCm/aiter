@@ -790,6 +790,25 @@ def check_plain_python_contract():
     # Too many rows for kid 500 only: the pick is a kid whose grid fits.
     m = 65536 * 16 + 1
     assert plan(pick(m, 8, 256, 1), m, 8, 256, 1, 0) == (1, 0)
+    # One tile of A / B / C is one 32-bit buffer range with int offsets:
+    # max(B_M, B_N) * K / 2 and 2 * B_M * N stay below 2^31, per kid.
+    span = "2 GiB buffer range"
+    for kid, inst in sorted(kids.items()):
+        k_max = (2**31 - 1) // max(inst.B_M, inst.B_N) * 2 // 256 * 256
+        n_max = (2**31 - 1) // (2 * inst.B_M) // 256 * 256
+        assert plan(kid, 256, 256, k_max, 1, 0) == (1, 0)
+        assert plan(kid, 256, n_max, 256, 1, 0) == (1, 0)
+        _raises(span, plan, kid, 256, 256, k_max + 256, 1, 0)
+        _raises(span, plan, kid, 256, n_max + 256, 256, 1, 0)
+    # 256 * (K / 2) = 2^33 (kid 100) / 128 * (K / 2) = 2^32 (kid 103) wrapped the
+    # A range to 0.
+    _raises(span, plan, 100, 128, 8, 2**26, 1, 0)
+    _raises(span, plan, 103, 128, 8, 2**26, 1, 0)
+    # The heuristic leaves the kids that do not fit out, down to the smallest tile.
+    for N, K in [(8, 2**25), (8, 2**26), (2**23, 256), (2**25, 256)]:
+        assert plan(pick(128, N, K, 1), 128, N, K, 1, 0) == (1, 0)
+    _raises(span, pick, 128, 8, 2**29, 1)
+    _raises(span, pick, 128, 2**27, 256, 1)
 
     # Operand dtype and id types, checked before the fp4x2 view / int().
     M, N, K = 32, 64, 256

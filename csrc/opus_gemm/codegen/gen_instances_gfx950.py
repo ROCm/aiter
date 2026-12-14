@@ -3268,7 +3268,19 @@ _A4W4_KARGS = """
     kargs.stride_sfb = sf_cols_b;
     kargs.stride_sfa_batch = (long long)sf_rows_a * sf_cols_a;
     kargs.stride_sfb_batch = (long long)sf_rows_b * sf_cols_b;
-    auto stream = aiter::getCurrentHIPStream();"""
+    auto stream = aiter::getCurrentHIPStream();
+    // The kernel binds one tile of A / B / C to a buffer descriptor with a 32-bit
+    // byte range and indexes it with int offsets over the full tile.
+    AITER_CHECK((int64_t){tile_max} * (K / 2) <= INT32_MAX && (int64_t)2 * {bm} * N <= INT32_MAX,
+                "{name}: one {bm}x{bn} tile of the operands is over the 2 GiB buffer range the kernel "
+                "addresses (needs {tile_max} * K / 2 <= ", INT32_MAX, " and 2 * {bm} * N <= ", INT32_MAX,
+                ", got N=", N, " K=", K, ")");"""
+
+
+def _a4w4_kargs(k, kargs_name, bm, bn):
+    return _A4W4_KARGS.format(
+        kargs_name=kargs_name, name=k.name, bm=bm, bn=bn, tile_max=max(bm, bn)
+    )
 
 
 def _record_a4w4_host(cg, k):
@@ -3308,7 +3320,7 @@ def gen_a4w4_co_instance(
     grid = (
         "tiles" if k.co_variant == "np" else "std::min(tiles, (int)get_num_cu_func())"
     )
-    kargs_code = _A4W4_KARGS.format(kargs_name=kargs_name)
+    kargs_code = _a4w4_kargs(k, kargs_name, k.B_M, k.B_N)
     INSTANCE_IMPL = f"""{instance_impl_preamble()}
 #include "{traits_header}"
 #if !defined(__HIP_DEVICE_COMPILE__) && !defined(__HIPCC_RTC__)
@@ -3357,7 +3369,7 @@ def gen_a4w4_small_instance(
 
     bm, bn, d, ks = A4W4_SMALL_CFG_OF[k.name]
     traits = f"{traits_name}<{bm}, {bn}, {d}, {ks}>"
-    kargs_code = _A4W4_KARGS.format(kargs_name=kargs_name)
+    kargs_code = _a4w4_kargs(k, kargs_name, bm, bn)
     INSTANCE_IMPL = f"""{instance_impl_preamble()}
 #ifdef OPUS_FUSED_HOST_TU
 #include "{traits_header}"
