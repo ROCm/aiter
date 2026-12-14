@@ -1133,18 +1133,18 @@ def test_gemm_afp8wfp8_preshuffle(M, N, K, scale_layout, x_preshuffled):
     preshuffle_check(y, preshuffle_reference(x, w, xs, ws))
 
 
-PRESHUFFLE_CLUSTER_CONFIG = dict(
-    BLOCK_SIZE_M=1024,
-    BLOCK_SIZE_N=1024,
-    BLOCK_SIZE_K=128,
-    num_warps=4,
-    NUM_BUFFERS=3,
-    num_ctas=16,
-    GROUP_M=8,
-    B2B_WMMA=1,
-    NUM_KSUB=1,
-    EPI_SPLIT=1,
-)
+PRESHUFFLE_CLUSTER_CONFIG = {
+    "BLOCK_SIZE_M": 1024,
+    "BLOCK_SIZE_N": 1024,
+    "BLOCK_SIZE_K": 128,
+    "num_warps": 4,
+    "NUM_BUFFERS": 3,
+    "num_ctas": 16,
+    "GROUP_M": 8,
+    "B2B_WMMA": 1,
+    "NUM_KSUB": 1,
+    "EPI_SPLIT": 1,
+}
 
 
 @_requires_gluon_preshuffle
