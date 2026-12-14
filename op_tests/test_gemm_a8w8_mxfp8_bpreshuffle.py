@@ -49,7 +49,13 @@ from aiter.ops import shuffle
 from aiter.ops.gemm_op_a8w8 import _get_mxfp8_bpreshuffle_config
 from aiter.ops.quant import per_group_quant_hip
 from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale, shuffle_weight
-from aiter.test_common import assertAllclose, benchmark, checkAllclose, perftest, run_perftest
+from aiter.test_common import (
+    assertAllclose,
+    benchmark,
+    checkAllclose,
+    perftest,
+    run_perftest,
+)
 
 # Shapes for a gfx950 without tuned rows: DeepSeek-V3 dense projections, ragged M included.
 DEFAULT_MNK_GFX950 = [
@@ -493,6 +499,8 @@ def kwave_table_cases():
 
 def summarize(title, rows):
     aiter.logger.info(f"{title} summary:\n{pd.DataFrame(rows).to_markdown()}")
+
+
 # (scale block, kernelName without _fsk, N, K): the generic kernel at split_k 2/4/8,
 # a one-row tile, clusters along M and N next to the K-split cluster, and the _cp4
 # and _qe_nlb modes of the K3 rows. The last six have no row-stripe epilogue (split_k
