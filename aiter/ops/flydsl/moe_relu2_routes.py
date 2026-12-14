@@ -136,6 +136,11 @@ def _load(path: str) -> dict[tuple, list[tuple[int, RouteConfig]]]:
     return table
 
 
+# MXFP8 rounds the inputs of both GEMMs: with both types accepted, take it only
+# when its row is this much faster than bf16's, not on a tie.
+FP8_MIN_GAIN = 0.01
+
+
 def _tier(tokens: set[int], token: int) -> int | None:
     """The smallest token count in the table >= ``token`` (else the largest)."""
     if not tokens:
@@ -157,8 +162,9 @@ def relu2_routes_config(
     ``experts`` local experts, or None when the table has no row for the shape.
 
     ``a_dtypes`` are the activation types the caller accepts: ``("bf16",)`` or
-    ``("fp8",)`` forces one, ``("bf16", "fp8")`` takes the faster row at the token
-    tier (the MXFP8 row's time includes the input quantization). MXFP8 changes the inputs of both
+    ``("fp8",)`` forces one, ``("bf16", "fp8")`` takes MXFP8 at the token tier
+    only when its row is at least ``FP8_MIN_GAIN`` faster than bf16's (the MXFP8
+    row's time includes the input quantization). MXFP8 changes the inputs of both
     GEMMs, so accept it only for experts trained with MXFP8 activations or on the
     user's request. The table is ``$AITER_CONFIG_FLYDSL_RELU2_ROUTES``, else the
     shipped one; edits to a table already read need ``clear_cache()``.
@@ -187,8 +193,11 @@ def _config(
     # token count are compared.
     rows = [r for a_dtype in a_dtypes for r in table.get((*shape, a_dtype), [])]
     tier = _tier({t for t, _ in rows}, token)
-    configs = [c for t, c in rows if t == tier]
-    return min(configs, key=lambda c: c.us) if configs else None
+    configs = {c.a_dtype: c for t, c in rows if t == tier}
+    bf16, fp8 = configs.get("bf16"), configs.get("fp8")
+    if bf16 is None or fp8 is None:
+        return bf16 or fp8
+    return fp8 if fp8.us < bf16.us * (1 - FP8_MIN_GAIN) else bf16
 
 
 def clear_cache():
