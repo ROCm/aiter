@@ -176,6 +176,7 @@ class _Fake(legacy.MegaMoEV2):
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
         self._s1_fixed_slot = plan.fixed_slot_dispatch
         self.post_gemm2_rmsnorm, self.w1_gate_up_separated = False, False
+        self.post_gemm2_rms_per_expert = False
         self._small_m_runtimes = [
             _Small(self.log, m, ready) for m in plan.small_m_mtprs
         ]

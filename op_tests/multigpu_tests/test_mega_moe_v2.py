@@ -86,6 +86,10 @@ An instance without the large-input route at a LARGE_M_MTPRS capacity fails, unl
     # V4-Pro A8W4, whose large-input tune prefetches the next GEMM2 unit's route rows (unit128_pre):
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network v4_pro --quant a8w4 \
         --w1-gate-up interleaved
+    # Ergo's per-expert norm, sum_k w_k * bf16(rms_norm(y_k) * gain[e_k]) with a global fp32
+    # [experts, model_dim] gain, on the large-input route alone (the staged route lacks it):
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network ergo --quant a8w4 \
+        --combine-wire bf16 --per-expert-norm
 
 The routes suite takes the flags of the former test_mega_moe_small_m.py; its
 --mtpr and --slots are aliases of --max-tok-per-rank and --large-m-state-slots.
@@ -207,6 +211,23 @@ NETWORKS = {
         "topk": 4,
         "swiglu_limit": 7.0,
         "act": "swigluoai",
+    },
+    # Amazon Ergo EP8 (gate-only ReLU2 experts; pass --w1-gate-up separated) and its unclamped-SiLU I=2048
+    # timing proxy, a8w4.
+    "ergo": {
+        "model_dim": 8192,
+        "inter_dim": 4096,
+        "experts": 256,
+        "topk": 8,
+        "swiglu_limit": 0.0,
+        "act": "relu2",
+    },
+    "ergo_proxy_i2048": {
+        "model_dim": 8192,
+        "inter_dim": 2048,
+        "experts": 256,
+        "topk": 8,
+        "swiglu_limit": 0.0,
     },
     # Muse Spark EP8 / EP4: unclamped SwiGLU, post-GEMM2 RMSNorm (--suite norm).
     "muse_spark": {
@@ -435,9 +456,12 @@ def _quantize_weights(
     device,
     logical_ids=None,
     w1_gate_up="interleaved",
+    act="silu",
 ):
     """``w1_gate_up`` "separated": W1 as the staged MoE holds it, AITER's 16x16 shuffle of
-    the [gate; up] rows, with the interleaved scale shuffle (MegaMoEV2 w1_gate_up)."""
+    the [gate; up] rows, with the interleaved scale shuffle (MegaMoEV2 w1_gate_up). ``act``
+    "relu2": a gate-only W1 of inter_dim rows (separated)."""
+    w1_rows = inter_dim if act == "relu2" else 2 * inter_dim
     # --redundant: slot i draws logical expert logical_ids[i]'s weights, so replicas are copies.
     seeds = [seed + 1000 + rank]
     if logical_ids is not None:
@@ -455,11 +479,11 @@ def _quantize_weights(
 
     quantize = aiter.get_torch_quant(aiter.QuantType.per_1x32)
 
-    w1 = draw((2 * inter_dim, model_dim))
+    w1 = draw((w1_rows, model_dim))
     w1.mul_(model_dim**-0.25)
     w1_q, w1_scale = quantize(w1, quant_dtype=dtypes.fp4x2)
-    w1_q = w1_q.view(local_experts, 2 * inter_dim, model_dim // 2)
-    w1_scale_ref = w1_scale.view(local_experts, 2 * inter_dim, model_dim // 32)
+    w1_q = w1_q.view(local_experts, w1_rows, model_dim // 2)
+    w1_scale_ref = w1_scale.view(local_experts, w1_rows, model_dim // 32)
     del w1
     if w1_gate_up == "separated":
         w1_kernel = shuffle_weight(w1_q, (16, 16)).contiguous()
@@ -658,7 +682,9 @@ def _reference(
 ):
     """fp32 MoE output; ``quantize`` = (input, hidden) formats ("fp8" / "fp4") emulates the op's MX rounding of
     its input and of the GEMM1 activation output. ``post_norm`` = (gain, eps): the output is
-    ``sum_k w_k * rms_norm(gain * y_k)`` over the valid slots k."""
+    ``sum_k w_k * rms_norm(gain * y_k)`` over the valid slots k; with a [experts, model_dim] gain
+    ``sum_k w_k * bf16(rms_norm(y_k) * gain[e_k])`` (per expert). ``act`` "relu2": W1 holds the
+    gate rows alone and the hidden is relu(gate)^2."""
     x_all, token_counts = _all_gather_variable(x)
     weights_all, _ = _all_gather_variable(route_weights, token_counts)
     ids_all, _ = _all_gather_variable(ids, token_counts)
@@ -680,15 +706,20 @@ def _reference(
         rows, slots = positions[:, 0], positions[:, 1]
         local_id = expert - expert_start
         w1 = _dequant_expert(
-            w1_q[local_id], w1_scale[local_id], 2 * inter_dim, model_dim
+            w1_q[local_id],
+            w1_scale[local_id],
+            inter_dim if act == "relu2" else 2 * inter_dim,
+            model_dim,
         )
         w2 = _dequant_expert(w2_q[local_id], w2_scale[local_id], model_dim, inter_dim)
         inp = x_all[rows].float()
         if quantize:
             inp = _mx_round(inp, quantize[0])
         gate = inp @ w1[:inter_dim].T
-        up = inp @ w1[inter_dim:].T
-        if act == "situv2":
+        up = None if act == "relu2" else inp @ w1[inter_dim:].T
+        if act == "relu2":
+            hidden = F.relu(gate).square()
+        elif act == "situv2":
             # SiTUv2 (Kimi-K3 hidden_act="situ"), matching SGLang SituAndMul and
             # the operator's no-clamp situv2 epilogue: tanh self-saturates.
             gate = situ_beta * torch.tanh(gate / situ_beta) * torch.sigmoid(gate)
@@ -719,9 +750,15 @@ def _reference(
     if post_norm is not None:
         dist.all_reduce(routes)
         gain, eps = post_norm
-        local = routes[start : start + x.shape[0]] * gain
-        normed = local * torch.rsqrt(local.square().mean(-1, keepdim=True) + eps)
-        valid = ids_all[start : start + x.shape[0]] >= 0
+        local_ids = ids_all[start : start + x.shape[0]]
+        if gain.dim() == 2:
+            local = routes[start : start + x.shape[0]]
+            normed = local * torch.rsqrt(local.square().mean(-1, keepdim=True) + eps)
+            normed = (normed * gain[local_ids.clamp(min=0)]).bfloat16().float()
+        else:
+            local = routes[start : start + x.shape[0]] * gain
+            normed = local * torch.rsqrt(local.square().mean(-1, keepdim=True) + eps)
+        valid = local_ids >= 0
         coef = torch.where(valid, weights_all[start : start + x.shape[0]], 0.0)
         return (normed * coef[..., None]).sum(1)
     dist.all_reduce(partial)
@@ -1100,10 +1137,12 @@ def _check_large_m_edges(
         "quant": "a4w4" if moe._a_dtype == "fp4" else "a8w4",
         "swiglu_limit": moe.swiglu_limit,
     }
-    if not fused_layout_supported(**layout) or fused_layout_supported(
+    if not fused_layout_supported(act=moe.act, **layout) or fused_layout_supported(
         act="situv2", **layout
     ):
-        raise AssertionError("the large/small-input paths must be gated to SiLU")
+        raise AssertionError(
+            "the large/small-input paths must be gated to the layout's act"
+        )
     # The small-input kernel shards its work over 8 XCDs: a 4-XCD (128-CU) part is not eligible.
     if not small_m_cu_supported(256) or small_m_cu_supported(128):
         raise AssertionError("the small-input path must be gated to 8-XCD parts")
@@ -1573,6 +1612,7 @@ def _routes_instance(args, rank, world, device):
             args.seed + 17 * i,
             device,
             logical_ids=_slot_experts(net, rank, epr),
+            act=net.get("act", "silu"),
         )
         for i in range(2)
     ]
@@ -1649,8 +1689,8 @@ def _non_bf16_wire_routes(moe):
         for bucket, config in rt._configs.items()
         if not (config.fused_stage1.bf16_rows_always or config.fused_stage1.tok_done)
     ]
-    if moe._large_m is not None:
-        bad.append("large-input (FP8 combine only)")
+    if moe._large_m is not None and not moe._large_m.bf16_rows:
+        bad.append("large-input (FP8 combine rows)")
     return bad
 
 
@@ -2433,8 +2473,11 @@ def _run_routes(args, rank, world, device):
 
 
 def _norm_instance(args, rank, world, device):
-    """Norm instance and three (weight, eps) norms, the same on every rank; norm1 changes only eps."""
+    """Norm instance and three (weight, eps) norms, the same on every rank; norm1 changes only eps.
+    Zero-centered bf16 weights, or with ``--per-expert-norm`` fp32 [experts, model_dim] gains around 1.
+    """
     net = NETWORKS[args.network]
+    per_expert = args.per_expert_norm
     packed = _quantize_weights(
         net["model_dim"],
         net["inter_dim"],
@@ -2443,20 +2486,20 @@ def _norm_instance(args, rank, world, device):
         args.seed,
         device,
         w1_gate_up=args.w1_gate_up,
+        act=net.get("act", "silu"),
     )
     generator = torch.Generator(device=device).manual_seed(args.seed)
+    gain_shape = (
+        (net["experts"], net["model_dim"]) if per_expert else (net["model_dim"],)
+    )
     gains = [
-        (
-            0.25
-            * torch.randn(
-                net["model_dim"],
-                dtype=torch.float32,
-                device=device,
-                generator=generator,
-            )
-        ).to(torch.bfloat16)
+        0.25
+        * torch.randn(
+            gain_shape, dtype=torch.float32, device=device, generator=generator
+        )
         for _ in range(2)
     ]
+    gains = [g + 1.0 if per_expert else g.to(torch.bfloat16) for g in gains]
     norms = [(gains[0], 1e-6), (gains[0], 3e5), (gains[1], 1e-5)]
     moe = MegaMoEV2(
         rank=rank,
@@ -2471,7 +2514,8 @@ def _norm_instance(args, rank, world, device):
         small_m_mtprs=(),
         routed=True,
         post_gemm2_rmsnorm=True,
-        post_gemm2_rms_zero_centered=True,
+        post_gemm2_rms_zero_centered=not per_expert,
+        post_gemm2_rms_per_expert=per_expert,
         w1_gate_up=args.w1_gate_up,
         combine_wire=args.combine_wire,
         **net,
@@ -2480,14 +2524,21 @@ def _norm_instance(args, rank, world, device):
 
 
 def _run_norm(args, rank, world, device):
-    """Post-GEMM2 RMSNorm: both routes against the fp32 reference."""
+    """Post-GEMM2 RMSNorm: both routes against the fp32 reference (``--per-expert-norm``: the
+    large-input route alone)."""
     moe, packed, net, norms = _norm_instance(args, rank, world, device)
     large_m = moe._large_m is not None
+    per_expert = moe.post_gemm2_rms_per_expert
+    routes = (
+        ("large_m",)
+        if per_expert
+        else ("staged", "large_m") if large_m else ("staged",)
+    )
     if rank == 0:
         print(
             f"[SETUP] network={args.network} quant={args.quant} mtpr={moe.mtpr} "
             f"w1_gate_up={args.w1_gate_up} large_m={large_m} world={world} "
-            f"combine_wire={moe.combine_wire}",
+            f"combine_wire={moe.combine_wire} per_expert_norm={per_expert}",
             flush=True,
         )
     if not large_m and moe.mtpr in LARGE_M_MTPRS and not moe.large_m_dropped:
@@ -2539,7 +2590,7 @@ def _run_norm(args, rank, world, device):
                         packed[4:],
                         post_norm=(weight, eps),
                     )
-                for route in ("staged", "large_m") if large_m else ("staged",):
+                for route in routes:
                     if route == "large_m":
                         out = _routed(
                             moe,
@@ -2885,6 +2936,8 @@ def _run_sizes(args, rank, world, device):
     ):
         raise ValueError("--config-tokens must be between zero and max-tok-per-rank")
     local_experts = network["experts"] // world
+    # A gate-only relu2 W1 exists only in the separated layout.
+    w1_gate_up = "separated" if network.get("act") == "relu2" else "interleaved"
     packed = _quantize_weights(
         network["model_dim"],
         network["inter_dim"],
@@ -2893,6 +2946,8 @@ def _run_sizes(args, rank, world, device):
         args.seed,
         device,
         logical_ids=_slot_experts(network, rank, local_experts),
+        w1_gate_up=w1_gate_up,
+        act=network.get("act", "silu"),
     )
     if args.redundant and (
         args.force_fanout_boundary
@@ -2962,6 +3017,7 @@ def _run_sizes(args, rank, world, device):
                 # Pin the plan: the staged route unless --expect-large-m.
                 routed=args.expect_large_m,
                 small_m_mtprs=(),
+                w1_gate_up=w1_gate_up,
                 **{k: v for k, v in network.items() if k != "logical_experts"},
             )
         moe = shared_moe
@@ -3141,6 +3197,11 @@ def main():
         choices=("separated", "interleaved"),
         default="separated",
         help="MegaMoEV2 w1_gate_up; separated is the staged MoE's W1, as Muse Spark serves it",
+    )
+    norm.add_argument(
+        "--per-expert-norm",
+        action="store_true",
+        help="post_gemm2_rms_per_expert: fp32 [experts, model_dim] gains, large-input route only",
     )
     args = parser.parse_args()
     if args.quant is None:

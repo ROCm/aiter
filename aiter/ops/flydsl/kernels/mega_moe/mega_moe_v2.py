@@ -25,6 +25,7 @@ from ..tensor_shim import torch_stream
 from .dispatch import DISPATCH_TABLE_SIZE, DispatchSlot
 from .mega_moe_config import (
     INDEXED_PAYLOAD_MIN_MTPR,
+    LARGE_M_BF16_ROW_LAYOUTS,
     LARGE_M_ONLY_LAYOUTS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
@@ -78,7 +79,8 @@ class MegaMoEV2:
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
         large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None, routed: bool = False,
         combine_wire: str = "auto", device: int | None = None, post_gemm2_rmsnorm: bool = False,
-        post_gemm2_rms_zero_centered: bool = False, w1_gate_up: str = "interleaved"):
+        post_gemm2_rms_zero_centered: bool = False, w1_gate_up: str = "interleaved",
+        post_gemm2_rms_per_expert: bool = False):
     # fmt: on
         """``post_gemm2_rmsnorm``: forward() returns ``sum_k w_k * rms_norm(weight * y_k)``, each expert
         output ``y_k`` scaled by the bf16 ``post_gemm2_rms_weight`` the call passes (by ``1 + weight`` with
@@ -89,13 +91,21 @@ class MegaMoEV2:
         "separated" (all gate stripes then all up stripes, AITER's 16x16 ``shuffle_weight`` of the
         ``[gate; up]`` rows, as the staged MoE kernels hold them). The small-input route reads
         "interleaved" only. ``w1_scale`` is always ``shuffle_scale_a16w4(..., gate_up=True)``; see
-        ``_check_w1_tags``."""
+        ``_check_w1_tags``.
+
+        ``act="relu2"``: the gate-only ReLU² expert MLP, ``down(relu(gate(x))^2)``. ``w1`` is ``[E, inter_dim,
+        K]``, passed as w1_gate_up="separated" (its two row halves stand in for gate and up), and ``w1_scale``
+        the same gate_up=True scale shuffle of its ``[E, inter_dim, K // 32]`` scales. No small-input route.
+
+        ``post_gemm2_rms_per_expert`` (with ``post_gemm2_rmsnorm``): ``sum_k w_k * bf16(rms_norm(y_k) *
+        weight[e_k])``, ``weight`` fp32 ``[experts, model_dim]`` indexed by global expert and applied after the
+        norm (Ergo's expert output norm). Large-input route only: a call routed elsewhere is refused."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
         # combine_wire="bf16": every route this instance builds sends its combine rows as BF16; a route that
         # cannot is not built. "auto": each route's own choice (stage2_p2p_quant, the tuned configs). "fp8": as
-        # "auto", and the caller accepts FP8 combine rows where only the large-input kernel (FP8 combine only) can
-        # take a call: a layout whose routes return BF16 rows by default builds it too (the EP8 DSpark draft with
+        # "auto", and the caller accepts FP8 combine rows where only the large-input kernel (FP8 combine rows but on
+        # LARGE_M_BF16_ROW_LAYOUTS) can take a call: a layout whose routes return BF16 rows by default builds it too (the EP8 DSpark draft with
         # A4W4 above a 1024 capacity, LARGE_M_FP8_OPT_IN_LAYOUTS); its staged and small-input routes are unchanged.
         if combine_wire not in ("auto", "bf16", "fp8"):
             raise ValueError(f"combine_wire must be 'auto', 'bf16' or 'fp8', got {combine_wire!r}")
@@ -106,6 +116,8 @@ class MegaMoEV2:
             stage2_p2p_quant = "none"
         if w1_gate_up not in ("interleaved", "separated"):
             raise ValueError(f"MegaMoEV2 w1_gate_up must be 'interleaved' or 'separated', got {w1_gate_up!r}")
+        if act == "relu2" and w1_gate_up != "separated":
+            raise ValueError("act='relu2' reads its gate-only W1 as w1_gate_up='separated'")
         self.w1_gate_up_separated = w1_gate_up == "separated"
         self._check_w1_tags(w1, w1_scale)
         if experts % world_size != 0:
@@ -136,8 +148,8 @@ class MegaMoEV2:
         self.act = act
         self.situ_beta = float(situ_beta)
         self.situ_linear_beta = float(situ_linear_beta)
-        if self.act not in ("silu", "situv2", "swigluoai"):
-            raise ValueError(f"MegaMoEV2 act must be 'silu', 'situv2' or 'swigluoai', got {self.act!r}")
+        if self.act not in ("silu", "situv2", "swigluoai", "relu2"):
+            raise ValueError(f"MegaMoEV2 act must be 'silu', 'situv2', 'swigluoai' or 'relu2', got {self.act!r}")
         if self.act == "situv2" and (self.situ_beta <= 0.0 or self.situ_linear_beta <= 0.0):
             raise ValueError("situv2 requires positive situ_beta / situ_linear_beta")
         self._initial_fanout_masks = tuple(int(mask) for mask in fanout_masks)
@@ -157,6 +169,9 @@ class MegaMoEV2:
         # takes no staged route (MegaMoEBundlePlan.fused_only).
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
+        self.post_gemm2_rms_per_expert = bool(post_gemm2_rms_per_expert)
+        if self.post_gemm2_rms_per_expert and (not self.post_gemm2_rmsnorm or self.post_gemm2_rms_zero_centered):
+            raise ValueError("post_gemm2_rms_per_expert needs post_gemm2_rmsnorm, not zero-centered")
         if self.post_gemm2_rmsnorm:
             if small_m_mtprs:
                 raise ValueError("post_gemm2_rmsnorm: the small-input route has no post-GEMM2 RMSNorm")
@@ -168,6 +183,8 @@ class MegaMoEV2:
             if small_m_mtprs:
                 raise ValueError("w1_gate_up='separated': the small-input route reads interleaved W1")
             small_m_mtprs = ()
+        if self.act == "relu2" and self.swiglu_limit:
+            raise ValueError("act='relu2' takes no swiglu_limit")
         small_m_mtprs = instance_small_m_mtprs(
             small_m_mtprs, routed, self.world_size, self.epr, self.model_dim, self.inter_dim
         )
@@ -197,9 +214,15 @@ class MegaMoEV2:
                 combine_wire=combine_wire,
             )
         )
-        # The large-input kernel sends FP8 combine rows only: under "bf16" the calls it would take go staged
-        # (FUSED_ONLY_LAYOUTS raise in build_mega_moe_bundle_plan instead).
-        self.large_m_dropped = large_m and combine_wire == "bf16"
+        # The large-input kernel sends FP8 combine rows, and BF16 rows on the LARGE_M_BF16_ROW_LAYOUTS layouts:
+        # elsewhere under "bf16" the calls it would take go staged (FUSED_ONLY_LAYOUTS raise in
+        # build_mega_moe_bundle_plan instead).
+        large_m_bf16 = combine_wire == "bf16" and (
+            self.world_size, self.epr, self.model_dim, self.inter_dim
+        ) in LARGE_M_BF16_ROW_LAYOUTS
+        self.large_m_dropped = large_m and combine_wire == "bf16" and not large_m_bf16
+        if self.post_gemm2_rms_per_expert and not (large_m and not self.large_m_dropped):
+            raise ValueError("post_gemm2_rms_per_expert runs on the large-input route only, which this instance lacks")
         if self.post_gemm2_rmsnorm and large_m and not self.large_m_dropped:
             # Refuse here: a bucket's config with comb_split / ret_merge fails only at its first call.
             for bucket in large_m_buckets(self.mtpr):
@@ -304,6 +327,8 @@ class MegaMoEV2:
                 act=self.act,
                 situ_beta=self.situ_beta,
                 situ_linear_beta=self.situ_linear_beta,
+                post_gemm2_rms_per_expert=self.post_gemm2_rms_per_expert,
+                bf16_rows=large_m_bf16,
             )
         self._small_m_runtimes = []
         if self._bundle_plan.small_m_mtprs:
@@ -1434,6 +1459,8 @@ class MegaMoEV2:
             return self._small_m_runtime(capacity).forward(
                 x_bf16, wts, topk_ids, slice_output=slice_output
             )
+        if self.post_gemm2_rms_per_expert:
+            raise ValueError("post_gemm2_rms_per_expert: this call's max_tokens routes it off the large-input route")
         run_tokens = check_forward_inputs(
             x_bf16, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim,
             topk=self.topk, device=self.dev,
@@ -1568,6 +1595,16 @@ class MegaMoEV2:
             return None
         if weight is None:
             raise ValueError("post_gemm2_rms_weight is required: post_gemm2_rmsnorm=True")
+        if self.post_gemm2_rms_per_expert:
+            shape = (self.experts, self.model_dim)
+            if not isinstance(weight, torch.Tensor) or weight.dtype != torch.float32 or not weight.is_contiguous():
+                raise ValueError("per-expert post_gemm2_rms_weight must be a contiguous float32 tensor")
+            if tuple(weight.shape) != shape or weight.device != self.dev:
+                raise ValueError(f"per-expert post_gemm2_rms_weight must have shape {shape} on {self.dev}")
+            eps = float(eps)
+            if not eps > 0:
+                raise ValueError("post_gemm2_rms_eps must be positive")
+            return weight, eps
         if not isinstance(weight, torch.Tensor) or weight.dtype != torch.bfloat16 or not weight.is_contiguous():
             raise ValueError("post_gemm2_rms_weight must be a contiguous bfloat16 tensor")
         if tuple(weight.shape) != (self.model_dim,) or weight.device != self.dev:

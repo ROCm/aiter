@@ -2486,6 +2486,7 @@ def _norm_stub(mtpr=2048, topk=8, model_dim=64):
 
     moe = object.__new__(MegaMoEV2)
     moe.post_gemm2_rmsnorm, moe.post_gemm2_rms_zero_centered = True, True
+    moe.post_gemm2_rms_per_expert = False
     moe.mtpr, moe.topk, moe.model_dim = mtpr, topk, model_dim
     moe.dev = torch.device("cpu")
     moe._unit_wts = torch.ones(mtpr, topk)

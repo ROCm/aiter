@@ -63,7 +63,7 @@ from .gemm2 import (
     u128_a_scale_bytes,
     u128_pf_words,
 )
-from .gemm_util import situv2_name_suffix
+from .gemm_util import situv2_name_suffix, w1_rows
 from .mega_moe_config import (
     FUSED_QUANTS,
     K26_INTER_DIM,
@@ -3153,15 +3153,19 @@ LARGE_M_G2_CHUNK_DEFAULT = 3
 
 def large_m_kernel_specs(
     config, *, model_dim, inter_dim, topk, npes, mtpr, experts_per_rank, num_valid_max, post_norm=False,
-    post_norm_zero_centered=False,
+    post_norm_zero_centered=False, post_norm_per_expert=False, bf16_rows=False,
 ):
     """The fused Stage2 and Combine specs of the large-input kernel (part of its compile key).
 
     A fused knob (FusedStage1Knobs / FusedStage2Knobs) enters a spec only when it differs from its default, so
     the EP8 DeepSeek-V4-Pro (all-knobs-off) specs and kernel names stay as they were. ``post_norm`` /
     ``post_norm_zero_centered``: the Combine's post-GEMM2 RMSNorm (LargeMRuntime post_gemm2_rmsnorm /
-    post_gemm2_rms_zero_centered).
+    post_gemm2_rms_zero_centered); ``post_norm_per_expert``: its per-expert form (LargeMRuntime
+    post_gemm2_rmsnorm="per_expert"). ``bf16_rows``: GEMM2 rows travel to the Combine as BF16 (p2p_quant "none")
+    instead of FP8 1x32 blocks.
     """
+    if post_norm_per_expert and not post_norm:
+        raise ValueError("post_norm_per_expert is a post_norm mode")
     s1, stage2 = config.stage1, config.stage2
     k1, k2 = config.fused_stage1, config.fused_stage2
     if post_norm and not post_norm_supported(config):
@@ -3176,11 +3180,16 @@ def large_m_kernel_specs(
         raise ValueError(f"model_dim={model_dim} is not divisible by fused Stage2 BN={s2_bn}")
     p2p_quant = config.p2p_quant
     assert p2p_quant == "fp8_blockwise_1x32", p2p_quant
+    if bf16_rows:
+        # The FP8-only knobs: the scale staging, the lean (vectorized FP8) epilogue and the rows built on it.
+        if k2.scale_stage or k2.epi_lean or k2.route_i8 or k2.ret_merge:
+            raise ValueError("bf16_rows excludes scale_stage, epi_lean, route_i8 and ret_merge")
+        p2p_quant = "none"
     g2_bhoist, g2_ascale_pf, _sp, _gn, _m01, _bf = _resolve_g2_knobs(
         stage2.b_hoist, stage2.ascale_prefetch, stage2.spatial_partition, False, False
     )
-    # The P2P rows are FP8 with one E8M0 scale per 32 values.
-    row_nbytes = stage2_p2p_row_nbytes(model_dim, "fp8_blockwise_1x32")
+    # The P2P rows are FP8 with one E8M0 scale per 32 values, or BF16.
+    row_nbytes = stage2_p2p_row_nbytes(model_dim, p2p_quant)
     if k2.row_align:
         row_nbytes = ceildiv(row_nbytes, int(k2.row_align)) * int(k2.row_align)
     # fmt: off
@@ -3440,6 +3449,10 @@ def large_m_kernel_specs(
         c_spec += (("post_norm", True),)
         if post_norm_zero_centered:
             c_spec += (("post_norm_zero_centered", True),)
+        if post_norm_per_expert:
+            c_spec += (("post_norm_per_expert", True),)
+    if bf16_rows:
+        c_spec += (("bf16_rows", True),)
     # fmt: on
     return s2_spec, c_spec
 
@@ -3468,9 +3481,9 @@ def compile_mega_moe_stage1(
     v41_shared: int = 0, v41_shared_plan: tuple = (), w1_gate_up_separated: bool = False,
     act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
 ):
-    # act: the GEMM1 epilogue's gated activation, SiLU or SiTUv2 (Kimi-K3) with compile-time situ_beta /
-    # situ_linear_beta (SiluQuantEpilogue).
-    assert act in ("silu", "situv2") and (act == "situv2" or (situ_beta, situ_linear_beta) == (1.0, 1.0))
+    # act: the GEMM1 epilogue's activation, SiLU, SiTUv2 (Kimi-K3) with compile-time situ_beta / situ_linear_beta
+    # (SiluQuantEpilogue) or the gate-only ReLU2 (Ergo).
+    assert act in ("silu", "situv2", "relu2") and (act == "situv2" or (situ_beta, situ_linear_beta) == (1.0, 1.0))
     # fused_stage2 / fused_combine are hashable (key, value) specs and part of the compile key.
     # v41_shared (1 or 2, with shared_add; FusedStage1Knobs.shared_fused): the kernel computes the shared expert of
     # this rank's rows itself, with v41_shared_expert's tiles at GEMM1 K split v41_shared (a workgroup a unit),
@@ -3488,8 +3501,8 @@ def compile_mega_moe_stage1(
     assert 1 <= waves_per_eu_hint <= 4
     assert tile_n % NUM_WAVES == 0
     n_per_wave = tile_n // NUM_WAVES
-    assert (2 * inter_dim) % tile_n == 0, "2*inter_dim must tile evenly by tile_n"
-    N_TILES = (2 * inter_dim) // tile_n
+    assert w1_rows(inter_dim, act) % tile_n == 0, "W1's rows must tile evenly by tile_n"
+    N_TILES = w1_rows(inter_dim, act) // tile_n
     GRID_MULT_VALUES = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32)
     assert grid_mult in GRID_MULT_VALUES, "grid_mult out of range"
     grid_epoch_slot = GRID_MULT_VALUES.index(grid_mult)
@@ -3870,6 +3883,14 @@ def compile_mega_moe_stage1(
     C_NORM_ZERO_CENTERED = bool(_c.get("post_norm_zero_centered", False))
     if C_NORM and shared_add:
         raise ValueError("post_norm excludes shared_add")
+    # post_norm_per_expert: out = sum_k w_k * bf16(rms_norm(y_k) * g[e_k]), g the fp32 [experts, model_dim] gains
+    # at c_norm_gain indexed by the route's global expert (Ergo's expert output norm, each route rounded to BF16
+    # before its weight).
+    C_NORM_PE = bool(_c.get("post_norm_per_expert", False))
+    assert not C_NORM_PE or (C_NORM and not C_NORM_ZERO_CENTERED)
+    # bf16_rows: the route rows are BF16 (8 bytes, 4 values, a lane step) without scales.
+    C_BF16 = bool(_c.get("bf16_rows", False))
+    assert not (C_BF16 and C_ROUTE_I8)
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
     fz_cap, fz_mtpr = int(fuse_cap), int(fuse_mtpr)
@@ -3914,7 +3935,7 @@ def compile_mega_moe_stage1(
         f"_pc{payload_chunk_rows}"
         f"{f'_pmb{payload_min_blocks}' if payload_min_blocks else ''}"
         f"{swiglu_suffix}"
-        f"{situv2_name_suffix(situ_beta, situ_linear_beta) if act == 'situv2' else ''}"
+        f"{'' if act == 'silu' else situv2_name_suffix(situ_beta, situ_linear_beta) if act == 'situv2' else '_' + act}"
         f"_s2bm{S2_BM}bn{S2_BN}nw{S2_NW}c{G2_CHUNK}_{S2_KEY}_combu{C_U}"
         f"{'_afp4' if a_fp4 else ''}"
         f"{'_sha' if shared_add else ''}"
@@ -3963,7 +3984,26 @@ def compile_mega_moe_stage1(
         dn = r // gm
         return m0 + (r - dn * gm), dn
 
+    def _c_load_route(c_rsrc, c_srsrc, c_ec, c_lane, u):
+        """(values, scale byte) of lane step c_ec + 64 u of a route row: one FP8 i32 and its block's scale (the
+        leader lane of each 8-lane group reads it, masked), or two BF16 i32 and no scale."""
+        if const_expr(C_BF16):
+            kw = {"soffset_bytes": u * 512} if u > 0 else {}
+            return buffer_load(c_rsrc, c_ec * fx.Int32(2), vec_width=2, dtype=T.i32, cache_modifier=C_LOAD_CACHE,
+                **kw), None
+        kw = {"soffset_bytes": u * 256} if u > 0 else {}
+        word = buffer_load(c_rsrc, c_ec, vec_width=1, dtype=T.i32, cache_modifier=C_LOAD_CACHE, **kw)
+        sc_b = buffer_load(c_srsrc, (c_ec + fx.Int32(u * 64)) // fx.Int32(8), vec_width=1, dtype=T.i8,
+            mask=(c_lane & fx.Int32(7)) == fx.Int32(0), cache_modifier=C_LOAD_CACHE)
+        return word, fx.Uint8(sc_b).to(fx.Uint32).bitcast(fx.Int32)
+
     def _c_decode(c_word, c_sc_raw, c_lane, c_valid_k):
+        if const_expr(C_BF16):
+            # An invalid slot's row is never written this launch: zero its words.
+            words = Vec(c_word)
+            words = Vec.from_elements(
+                [c_valid_k.select(fx.Int32(words[i]), fx.Int32(0)) for i in range_constexpr(2)], fx.Int32)
+            return words.bitcast(fx.BFloat16).to(fx.Float32)
         # Every lane must run it (ds_bpermute).
         sc_b = fx.Int32(ds_bpermute(T.i32, (c_lane & fx.Int32(~7)) * fx.Int32(4), c_sc_raw))
         sc_b = c_valid_k.select(sc_b, fx.Int32(0))
@@ -3985,21 +4025,28 @@ def compile_mega_moe_stage1(
             g = g + Vec.filled(4, 1.0, fx.Float32)
         return g
 
+    def _c_expert_gain(c_gain_rsrc, c_eid, c_ec):
+        # Columns 4 c_ec .. 4 c_ec + 3 of expert c_eid's fp32 gain row (c_eid clamped valid by the caller).
+        return Vec(buffer_load(c_gain_rsrc, c_eid * fx.Int32(model_dim) + c_ec * fx.Int32(4), vec_width=4,
+            dtype=T.i32)).bitcast(fx.Float32)
+
     def _c_norm_coefs(c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, c_wts_addr, c_eps):
-        # 0 for an invalid slot, whose weight may be NaN.
+        # 0 for an invalid slot, whose weight may be NaN. Per expert: (1 / rms, w) a slot, the weight applied
+        # after the route's BF16 rounding.
         sumsq = [fx.Float32(0.0) for _ in range(C_TOPK)]
         for j in range_constexpr(C_N_I32 // 64):
             c_ec = c_lane + fx.Int32(j * 64)
             words = []
             sc_raw = []
             for c_k in range_constexpr(C_TOPK):
-                words.append(buffer_load(c_rsrcs[c_k], c_ec, vec_width=1, dtype=T.i32, cache_modifier=C_LOAD_CACHE))
-                sc_b = buffer_load(c_srsrcs[c_k], c_ec // fx.Int32(8), vec_width=1, dtype=T.i8,
-                    mask=(c_lane & fx.Int32(7)) == fx.Int32(0), cache_modifier=C_LOAD_CACHE)
-                sc_raw.append(fx.Uint8(sc_b).to(fx.Uint32).bitcast(fx.Int32))
-            g = _c_gain(c_gain_rsrc, c_ec)
+                word, sc = _c_load_route(c_rsrcs[c_k], c_srsrcs[c_k], c_ec, c_lane, 0)
+                words.append(word)
+                sc_raw.append(sc)
+            g = None if C_NORM_PE else _c_gain(c_gain_rsrc, c_ec)
             for c_k in range_constexpr(C_TOPK):
-                z = _c_decode(words[c_k], sc_raw[c_k], c_lane, c_valid[c_k]) * g
+                z = _c_decode(words[c_k], sc_raw[c_k], c_lane, c_valid[c_k])
+                if const_expr(not C_NORM_PE):
+                    z = z * g
                 zz = z * z
                 sumsq[c_k] = sumsq[c_k] + ((zz[0] + zz[1]) + (zz[2] + zz[3]))
         coefs = []
@@ -4008,24 +4055,22 @@ def compile_mega_moe_stage1(
             for sh in range_constexpr(6):
                 s = s + s.shuffle_xor(32 >> sh, 64)
             w = load_at(AddrBuffer(c_wts_addr), c_tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Float32, 1)
-            coef = w * fmath.rsqrt(s * fx.Float32(1.0 / model_dim) + c_eps)
-            coefs.append(c_valid[c_k].select(coef, fx.Float32(0.0)))
+            rs = fmath.rsqrt(s * fx.Float32(1.0 / model_dim) + c_eps)
+            if const_expr(C_NORM_PE):
+                coefs.append((rs, c_valid[c_k].select(w, fx.Float32(0.0))))
+            else:
+                coefs.append(c_valid[c_k].select(w * rs, fx.Float32(0.0)))
         return coefs
 
-    def _c_accum_step(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs=None, c_gain_rsrc=None):
+    def _c_accum_step(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs=None, c_gain_rsrc=None,
+                      c_eids=None):
         vals = [[] for _ in range(U)]
         sc_raw = [[] for _ in range(U)]
         for c_k in range_constexpr(C_TOPK):
             for u in range_constexpr(U):
-                kw = {"soffset_bytes": u * 256} if u > 0 else {}
-                vals[u].append(
-                    buffer_load(c_rsrcs[c_k], c_ec, vec_width=1, dtype=T.i32, cache_modifier=C_LOAD_CACHE, **kw)
-                )
-                # Only the leader lane of each 8-lane group reads the scale byte (masked load);
-                # the value is broadcast to the group after every VMEM load is issued.
-                sc_b = buffer_load(c_srsrcs[c_k], (c_ec + fx.Int32(u * 64)) // fx.Int32(8), vec_width=1,
-                    dtype=T.i8, mask=(c_lane & fx.Int32(7)) == fx.Int32(0), cache_modifier=C_LOAD_CACHE)
-                sc_raw[u].append(fx.Uint8(sc_b).to(fx.Uint32).bitcast(fx.Int32))
+                word, sc = _c_load_route(c_rsrcs[c_k], c_srsrcs[c_k], c_ec, c_lane, u)
+                vals[u].append(word)
+                sc_raw[u].append(sc)
         c_shared = []
         if const_expr(SH):
             # The shared rows with the route loads (one batch); written through by this rank's workgroups (another
@@ -4035,12 +4080,35 @@ def compile_mega_moe_stage1(
                     cache_modifier=_SC0_SC1_CACHE, **({"soffset_bytes": u * 512} if u > 0 else {})))
         for u in range_constexpr(U):
             c_acc = Vec.filled(4, 0.0, fx.Float32)
+            if const_expr(C_NORM_PE):
+                for c_k in range_constexpr(C_TOPK):
+                    rs, w = c_coefs[c_k]
+                    eid = c_valid[c_k].select(c_eids[c_k], fx.Int32(0))
+                    y = _c_decode(vals[u][c_k], sc_raw[u][c_k], c_lane, c_valid[c_k]) * rs
+                    y = y * _c_expert_gain(c_gain_rsrc, eid, c_ec + fx.Int32(u * 64))
+                    c_acc = c_acc + y.to(fx.BFloat16).to(fx.Float32) * w
+                skw = {"soffset_bytes": u * 512} if u > 0 else {}
+                buffer_store(c_acc.to(fx.BFloat16).bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
+                    cache_modifier=C_STORE_CACHE, **skw)
+                continue
             if const_expr(C_NORM):
                 for c_k in range_constexpr(C_TOPK):
                     c_acc = c_acc + _c_decode(vals[u][c_k], sc_raw[u][c_k], c_lane, c_valid[c_k]) * c_coefs[c_k]
                 c_acc = c_acc * _c_gain(c_gain_rsrc, c_ec + fx.Int32(u * 64))
                 skw = {"soffset_bytes": u * 512} if u > 0 else {}
                 buffer_store(c_acc.to(fx.BFloat16).bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
+                    cache_modifier=C_STORE_CACHE, **skw)
+                continue
+            if const_expr(C_BF16):
+                for c_k in range_constexpr(C_TOPK):
+                    c_acc = c_acc + _c_decode(vals[u][c_k], sc_raw[u][c_k], c_lane, c_valid[c_k])
+                skw = {"soffset_bytes": u * 512} if u > 0 else {}
+                c_res = c_acc.to(fx.BFloat16)
+                if const_expr(shared_add):
+                    c_mine = c_shared[u] if SH else buffer_load(
+                        c_out_rsrc, c_ec * fx.Int32(2), vec_width=2, dtype=T.i32, **skw)
+                    c_res = (c_res.to(fx.Float32) + Vec(c_mine).bitcast(fx.BFloat16).to(fx.Float32)).to(fx.BFloat16)
+                buffer_store(c_res.bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
                     cache_modifier=C_STORE_CACHE, **skw)
                 continue
             if const_expr(C_ROUTE_I8):
@@ -6075,12 +6143,12 @@ def compile_mega_moe_stage1(
                 else:
                     for c_ec in range(c_lane, fx.Int32(C_MAIN_END), 64 * C_U):
                         _c_accum_step(
-                            c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc
+                            c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc, c_eids
                         )
                     if const_expr(C_MAIN_END < C_N_I32):
                         for c_ec in range(c_lane + fx.Int32(C_MAIN_END), fx.Int32(C_N_I32), 64):
                             _c_accum_step(
-                                c_ec, 1, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc
+                                c_ec, 1, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc, c_eids
                             )
             if const_expr(SH):  # noqa: SIM102
                 # Every workgroup ends on one claim past the blocks: the one that draws the last of them (every
@@ -6246,9 +6314,10 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
         a_dtype=a_dtype, w1_gate_up_separated=bool(w1_gate_up_separated),
         **({"shared_add": True} if shared_add else {}),
         **({"v41_shared": int(v41_shared), "v41_shared_plan": tuple(v41_shared_plan)} if v41_shared else {}),
-        # (Passed only for SiTUv2: the SiLU kernels keep their cache keys.)
-        **({"act": act, "situ_beta": float(situ_beta), "situ_linear_beta": float(situ_linear_beta)}
-           if act != "silu" else {}),
+        # (The betas are passed only for SiTUv2: the SiLU and ReLU2 kernels keep their cache keys.)
+        **({"act": act} if act != "silu" else {}),
+        **({"situ_beta": float(situ_beta), "situ_linear_beta": float(situ_linear_beta)}
+           if act == "situv2" else {}),
     )
     fused = (fx.Int64(int(mtile_ctr)), *[fx.Int64(int(v)) for v in s2_args], *[fx.Int64(int(v)) for v in c_args[:5]])
     norm = (fx.Int64(int(c_args[5])), fx.Float32(float(c_args[6])))
@@ -6383,7 +6452,8 @@ class LargeMRuntime:
         state_slots: int = 1, payload_arena=None, s1_output_arena=None, combine_input=None,
         quant_buffers=None, device: int | None = None, post_gemm2_rmsnorm: bool = False,
         post_gemm2_rms_zero_centered: bool = False, w1_gate_up_separated: bool = False, act: str = "silu",
-        situ_beta: float = 1.0, situ_linear_beta: float = 1.0):
+        situ_beta: float = 1.0, situ_linear_beta: float = 1.0, post_gemm2_rms_per_expert: bool = False,
+        bf16_rows: bool = False):
     # fmt: on
         """``payload_arena`` / ``s1_output_arena`` / ``combine_input`` / ``quant_buffers``:
         storage shared by the routes of one MegaMoEV2 (see GroupMajorPayloadArena,
@@ -6394,7 +6464,17 @@ class LargeMRuntime:
         ``post_gemm2_rmsnorm`` / ``post_gemm2_rms_zero_centered``: MegaMoEV2's post-GEMM2 RMSNorm, whose
         (weight, eps) each forward() passes as ``post_norm``; GEMM2 rows travel unweighted.
 
-        ``w1_gate_up_separated``: ``w1`` holds each expert's gate rows then its up rows (see BWeightLoader._stripe)."""
+        ``w1_gate_up_separated``: ``w1`` holds each expert's gate rows then its up rows (see BWeightLoader._stripe).
+
+        ``act``: "silu" (SwiGLU, clamped by swiglu_limit) or the gate-only "relu2" (``w1`` [E, inter_dim, K] as
+        AITER's 16x16 ``shuffle_weight``, see SiluQuantEpilogue).
+
+        ``post_gemm2_rms_per_expert`` (with post_gemm2_rmsnorm): the norm's weight is fp32 [experts, model_dim],
+        one row per global expert, applied after the norm, each route rounded to BF16 before its router weight.
+        ``bf16_rows``: GEMM2 rows go back to their source rank as BF16 instead of FP8 1x32 blocks."""
+        if act not in ("silu", "situv2", "relu2"):
+            raise ValueError(f"LargeMRuntime act must be 'silu', 'situv2' or 'relu2', got {act!r}")
+        self.act = act
         if quant not in FUSED_QUANTS:
             raise ValueError(f"LargeMRuntime supports quant in {FUSED_QUANTS}")
         if experts % world_size != 0:
@@ -6405,9 +6485,9 @@ class LargeMRuntime:
             arch=get_gfx_runtime(), world_size=world_size, model_dim=model_dim, inter_dim=inter_dim,
             experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit), act=act,
         ) or not large_m_layout_mtpr(
-            # This runtime sends FP8 combine rows: it is the combine_wire="fp8" instance's large-input route.
+            # FP8 combine rows are the combine_wire="fp8" instance's large-input route, BF16 rows the "bf16" one's.
             max_tok_per_rank, world_size=world_size, experts_per_rank=experts // world_size,
-            model_dim=model_dim, inter_dim=inter_dim, quant=quant, combine_wire="fp8",
+            model_dim=model_dim, inter_dim=inter_dim, quant=quant, combine_wire="bf16" if bf16_rows else "fp8",
         ):
             raise ValueError(
                 "the large-input path requires a fused layout on gfx950 (EP8 DeepSeek-V4-Pro or EP4 / EP2 / EP8 "
@@ -6450,6 +6530,10 @@ class LargeMRuntime:
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
+        self.post_gemm2_rms_per_expert = bool(post_gemm2_rms_per_expert)
+        if self.post_gemm2_rms_per_expert and (not self.post_gemm2_rmsnorm or post_gemm2_rms_zero_centered):
+            raise ValueError("post_gemm2_rms_per_expert needs post_gemm2_rmsnorm, not zero-centered")
+        self.bf16_rows = bool(bf16_rows)
         # shared_in (V4.1-Flash main-model layouts only): the combine adds the routed sum to the shared expert.
         # The shared_in combine has no post-GEMM2 RMSNorm: a norm instance runs shared_in dense.
         self._v41_shared = (
@@ -6998,6 +7082,7 @@ class LargeMRuntime:
             config, model_dim=self.model_dim, inter_dim=self.inter_dim, topk=self.topk,
             npes=self.world_size, mtpr=self.mtpr, experts_per_rank=self.epr, num_valid_max=int(self._s1_nvm),
             post_norm=self.post_gemm2_rmsnorm, post_norm_zero_centered=self.post_gemm2_rms_zero_centered,
+            post_norm_per_expert=self.post_gemm2_rms_per_expert, bf16_rows=self.bf16_rows,
         )
         if dict(s2_spec)["max_g2_m_blocks"] > self._fused_max_blocks:
             raise ValueError("fused counter arena is smaller than the Stage2 m-block count")
@@ -7175,10 +7260,10 @@ class LargeMRuntime:
     __call__ = forward
 
     def _build_stage2_invariants(self):
-        # The P2P rows are FP8 with one E8M0 scale per 32 values (fp8_blockwise_1x32).
+        # The P2P rows are FP8 with one E8M0 scale per 32 values (fp8_blockwise_1x32), or BF16 (bf16_rows).
         comb_cfg = self.comb_cfg
         k = int(comb_cfg.num_experts_per_token)
-        row_nbytes = int(comb_cfg.hidden_dim) + int(comb_cfg.hidden_dim) // 32
+        row_nbytes = stage2_p2p_row_nbytes(int(comb_cfg.hidden_dim), "none" if self.bf16_rows else "fp8_blockwise_1x32")
         self._g2_inv = {
             "model_dim": int(comb_cfg.hidden_dim), "experts": int(comb_cfg.num_experts_per_rank), "topk": k,
             "rank": int(comb_cfg.rank), "npes": int(comb_cfg.world_size),

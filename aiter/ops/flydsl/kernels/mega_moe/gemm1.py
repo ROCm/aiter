@@ -21,6 +21,7 @@ from .gemm_util import (
     MfmaScaleGU,
     SiluQuantEpilogue,
     TileScheduler,
+    w1_rows,
     wait_lds_barrier,
 )
 
@@ -379,9 +380,13 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     """
     assert row_map is None or async_a_copy
     assert not khalf or (pipe_weights and not pair_k)
+    # relu2 (gate-only, W1 [E, inter_dim, K]): the tiles walk W1 as a gated layer of inter_dim // 2 whose
+    # gate and up halves are its rows [0, inter_dim // 2) and [inter_dim // 2, inter_dim).
+    w_inter = inter_dim // 2 if act == "relu2" else inter_dim
+    w1_gate_up_separated = w1_gate_up_separated or act == "relu2"
     sched = TileScheduler(
         expert_rsrc=expert_rsrc,
-        inter_dim=inter_dim,
+        inter_dim=w_inter,
         experts_per_rank=experts_per_rank,
     )
     n_wave_base = wave_id * fx.Int32(n_per_wave)
@@ -400,7 +405,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         num_acc_n=num_acc_n,
         model_dim=model_dim,
         cache_modifier=b_cache_modifier,
-        inter_dim=inter_dim,
+        inter_dim=w_inter,
         w1_gate_up_separated=w1_gate_up_separated,
     )
     b_scale = BScaleLoader(scale_rsrc=sw_rsrc, num_acc_n=num_acc_n, model_dim=model_dim)
@@ -548,13 +553,13 @@ def compile_gemm1(
     assert num_waves > 1
     assert 1 <= waves_per_eu_hint <= 4
     assert tile_n % num_waves == 0
-    assert (2 * inter_dim) % tile_n == 0
+    assert w1_rows(inter_dim, act) % tile_n == 0
     assert tile_k == 256 and model_dim % tile_k == 0
     assert a_dtype in ("fp4", "fp8")
     assert out_dtype in ("fp4", "fp8")
 
     n_per_wave = tile_n // num_waves
-    n_tiles = (2 * inter_dim) // tile_n
+    n_tiles = w1_rows(inter_dim, act) // tile_n
     m_repeat = sort_block_m // 16
     num_acc_n = n_per_wave // 16
     assert num_acc_n % 2 == 0 and m_repeat % 2 == 0
@@ -663,7 +668,7 @@ def gemm1_kernel(
         raise ValueError("num_valid must be a non-negative multiple of sort_block_m")
     if num_valid == 0:
         return out, out_scale
-    n_tiles = (2 * int(inter_dim)) // int(tile_n)
+    n_tiles = w1_rows(int(inter_dim), act) // int(tile_n)
     total_work = (num_valid // int(sort_block_m)) * n_tiles
     grid_x = min(total_work, int(num_cu) * int(grid_mult))
     launch = compile_gemm1(

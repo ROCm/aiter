@@ -101,6 +101,11 @@ MUSE_SPARK_EP4_LAYOUT = (
     MUSE_SPARK_MODEL_DIM,
     MUSE_SPARK_INTER_DIM,
 )
+# Amazon Ergo EP8: 256 experts, top-8, hidden 8192, gate-only ReLU2 experts of I=4096 (act "relu2"), A8W4. The
+# I=2048 unclamped-SiLU layout is its timing proxy: Ergo's GEMM1 FLOPs with half its GEMM2.
+ERGO_FUSED_LAYOUT = (8, 8192, 4096, 256, 8)
+ERGO_PROXY_FUSED_LAYOUT = (8, 8192, 2048, 256, 8)
+ERGO_FUSED_LAYOUTS = frozenset({ERGO_FUSED_LAYOUT, ERGO_PROXY_FUSED_LAYOUT})
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
@@ -146,6 +151,7 @@ FUSED_LAYOUTS = frozenset(
         ),
         M31_FUSED_LAYOUT,
         K3_FUSED_LAYOUT,
+        *ERGO_FUSED_LAYOUTS,
     }
 )
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
@@ -153,8 +159,11 @@ FUSED_LAYOUTS = frozenset(
 FUSED_QUANTS = ("a8w4", "a4w4")
 # M3.1 has no large-input kernel: a call it cannot take goes staged.
 SMALL_M_ONLY_LAYOUTS = frozenset({M31_EP4_LAYOUT})
-# Muse Spark has no small-input kernel.
-LARGE_M_ONLY_LAYOUTS = frozenset({MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT})
+# Muse Spark and Ergo have no small-input kernel.
+LARGE_M_ONLY_LAYOUTS = frozenset(
+    {MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT}
+    | {(8, 32, 8192, inter) for inter in (2048, 4096)}
+)
 # (world_size, experts_per_rank, model_dim, inter_dim) -> the FUSED_QUANTS whose large-input kernel is built (every
 # FUSED_QUANTS quant elsewhere). The EP8 DSpark draft MoE's large-input route was measured with A4W4, its deployed
 # quant; A8W4 keeps the small-input route up to 1024 rows a rank and the staged route above, under every wire.
@@ -164,6 +173,10 @@ LARGE_M_LAYOUT_QUANTS = {V41_FLASH_EP8_DRAFT_LAYOUT: ("a4w4",)}
 # so it is built only for an instance that asks for FP8 combine rows (combine_wire="fp8", large_m_layout_mtpr). By
 # default ("auto", or "bf16") the calls it would take go staged, as before.
 LARGE_M_FP8_OPT_IN_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT})
+# (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose large-input kernel sends BF16 rows
+# under combine_wire="bf16" (its configs without the FP8-only Stage2 knobs, large_m_kernel_specs bf16_rows):
+# Ergo, whose serving precision policy takes BF16 into every cross-rank reduction.
+LARGE_M_BF16_ROW_LAYOUTS = frozenset({(8, 32, 8192, inter) for inter in (2048, 4096)})
 # (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
 # rank as BF16 rows on every route by default: the staged route's p2p_quant "auto" resolves to "none" at every MTPR,
 # and the small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is
@@ -266,13 +279,19 @@ _FUSED_SWIGLU_LIMITS = {
     MUSE_SPARK_FUSED_LAYOUT: 0.0,
     MUSE_SPARK_EP4_FUSED_LAYOUT: 0.0,
     K3_FUSED_LAYOUT: 0.0,
+    **{layout: 0.0 for layout in ERGO_FUSED_LAYOUTS},
 }
 _FUSED_LAYOUT_QUANTS = {
     K26_FUSED_LAYOUT: ("a8w4",),
     MUSE_SPARK_FUSED_LAYOUT: ("a4w4",),
     MUSE_SPARK_EP4_FUSED_LAYOUT: ("a4w4",),
+    **{layout: ("a8w4",) for layout in ERGO_FUSED_LAYOUTS},
 }
-_FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai", K3_FUSED_LAYOUT: "situv2"}
+_FUSED_ACTS = {
+    M31_FUSED_LAYOUT: "swigluoai",
+    K3_FUSED_LAYOUT: "situv2",
+    ERGO_FUSED_LAYOUT: "relu2",
+}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
