@@ -1,3 +1,4 @@
+import functools
 import warnings
 from typing import Literal
 
@@ -22,7 +23,10 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
 )
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.device_info import get_num_xcds
-from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
+from aiter.ops.triton.utils.tuned_config_utils import (
+    autotune_configs,
+    get_tuned_kernel_config,
+)
 
 FWD_PREFILL_AUTOTUNE_KEYS = [
     "IS_CAUSAL",
@@ -381,8 +385,9 @@ def _attn_fwd_inner(
         else:
             qk = tl.dot(q, k, acc=qk)
         if FP8_AS_FP16:
-            # q_descale holds q_descale * k_descale here, see attn_fwd
-            qk_scaled = qk * (SM_SCALE * q_descale)
+            # One factor at a time, as in the IS_FP8 branch: q_descale * k_descale
+            # can overflow fp32 where qk * q_descale * k_descale does not.
+            qk_scaled = qk * q_descale * k_descale * SM_SCALE
         else:
             qk_scaled = qk * SM_SCALE
 
@@ -1004,10 +1009,11 @@ def attn_fwd(
     else:
         q_descale, k_descale, v_descale = 1.0, 1.0, 1.0
     if FP8_AS_FP16:
-        # q, k and v reach the dot as fp16 without descale: q_descale * k_descale
-        # joins the SM_SCALE multiply, v_descale scales the output. The product is
-        # taken in fp32, as the IS_FP8 branch does, so fp16 descales do not overflow.
-        q_descale = q_descale.to(tl.float32) * k_descale.to(tl.float32)
+        # q, k and v reach the dot as fp16 without descale: q_descale and k_descale
+        # scale the scores, v_descale scales the output. In fp32, as the IS_FP8
+        # branch does, so fp16 descales do not overflow.
+        q_descale = q_descale.to(tl.float32)
+        k_descale = k_descale.to(tl.float32)
 
     # figure out masking pattern
     (
@@ -1530,6 +1536,22 @@ def _fp8_to_fp16_kv_bshd(
         )
 
 
+# An arch without a published entry gets the tile the gfx11 entries publish. The
+# kernel has no loop, so num_stages has no effect and the entries do not set it.
+_FP8_TO_FP16_KV_FALLBACK = triton.Config({"BLOCK_S": 64}, num_warps=4)
+
+
+@functools.cache
+def _fp8_to_fp16_kv_config() -> triton.Config:
+    """Resolved once per process: an arch without an entry warns on every lookup."""
+    return get_tuned_kernel_config(
+        "attention",
+        "FP8_TO_FP16_KV",
+        "_fp8_to_fp16_kv_bshd",
+        _FP8_TO_FP16_KV_FALLBACK,
+    )
+
+
 def _fp8_to_fp16_kv(
     k: torch.Tensor, v: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1543,7 +1565,8 @@ def _fp8_to_fp16_kv(
     vo = torch.empty(
         (batch, seqlen, nheads, head_dim_v), dtype=torch.float16, device=v.device
     )
-    BLOCK_S = 64
+    config = _fp8_to_fp16_kv_config()
+    BLOCK_S = config.kwargs["BLOCK_S"]
     grid = (nheads, triton.cdiv(seqlen, BLOCK_S), 2 * batch)
     _fp8_to_fp16_kv_bshd[grid](
         k,
@@ -1560,6 +1583,7 @@ def _fp8_to_fp16_kv(
         batch,
         BLOCK_S=BLOCK_S,
         BLOCK_D=triton.next_power_of_2(max(head_dim_k, head_dim_v)),
+        num_warps=config.num_warps,
     )
     return ko, vo
 
