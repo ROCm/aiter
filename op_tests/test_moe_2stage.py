@@ -3152,31 +3152,41 @@ def test_stage2_fp8_per_call():
         "quant_type": aiter.QuantType.per_1x32,
         "activation": aiter.ActivationType.Silu,
     }
-    for M, E, topk, model_dim, inter_dim, kn2 in cases:
-        tuned = "flydsl_moe2_layout_" + kn2
-        torch.manual_seed(0)
-        w1, w1_scale = mxfp4_weight(E, 2 * inter_dim, model_dim)
-        w2, w2_scale = mxfp4_weight(E, model_dim, inter_dim)
-        hidden = torch.randn((M, model_dim), dtype=dtypes.bf16, device="cuda")
-        topk_ids = torch.rand((M, E), device="cuda").topk(topk, dim=1).indices
-        topk_weights = torch.softmax(torch.randn((M, topk), device="cuda"), dim=1)
-        args = (hidden, w1, w2, topk_weights, topk_ids.to(torch.int32))
-        kwargs = {"w1_scale": w1_scale, "w2_scale": w2_scale, "gate_mode": "separated"}
+    # The baseline is the default numerics: with AITER_FLYDSL_STAGE2_FP8=1 the
+    # default call writes FP8 route rows at a reduce row too, and with
+    # AITER_MXFP4_INTERMEDIATE=1 MXFP4 ones. The reference sets the first itself.
+    with ExitStack() as stack:
+        for var in ("AITER_FLYDSL_STAGE2_FP8", "AITER_MXFP4_INTERMEDIATE"):
+            stack.enter_context(override_env(var, None))
+        for M, E, topk, model_dim, inter_dim, kn2 in cases:
+            tuned = "flydsl_moe2_layout_" + kn2
+            torch.manual_seed(0)
+            w1, w1_scale = mxfp4_weight(E, 2 * inter_dim, model_dim)
+            w2, w2_scale = mxfp4_weight(E, model_dim, inter_dim)
+            hidden = torch.randn((M, model_dim), dtype=dtypes.bf16, device="cuda")
+            topk_ids = torch.rand((M, E), device="cuda").topk(topk, dim=1).indices
+            topk_weights = torch.softmax(torch.randn((M, topk), device="cuda"), dim=1)
+            args = (hidden, w1, w2, topk_weights, topk_ids.to(torch.int32))
+            kwargs = {
+                "w1_scale": w1_scale,
+                "w2_scale": w2_scale,
+                "gate_mode": "separated",
+            }
 
-        default = fused_moe(*args, **kwargs, **enums)
-        fp8 = fused_moe(*args, **kwargs, **enums, stage2_fp8=True)
-        assert torch.equal(fused_moe(*args, **kwargs, **enums), default), tuned
-        with override_env("AITER_FLYDSL_STAGE2_FP8", "1"):
-            env = _fused_moe_impl(
-                *args,
-                **kwargs,
-                **{k: v.value for k, v in enums.items()},
-                _metadata_transform=functools.partial(run_fp8_kernel, tuned),
-            )
-        assert torch.equal(fp8, env), tuned
-        assert not torch.equal(fp8, default), tuned
-        diff = (fp8.float() - default.float()).norm() / default.float().norm()
-        assert diff < 0.05, (tuned, diff)
+            default = fused_moe(*args, **kwargs, **enums)
+            fp8 = fused_moe(*args, **kwargs, **enums, stage2_fp8=True)
+            assert torch.equal(fused_moe(*args, **kwargs, **enums), default), tuned
+            with override_env("AITER_FLYDSL_STAGE2_FP8", "1"):
+                env = _fused_moe_impl(
+                    *args,
+                    **kwargs,
+                    **{k: v.value for k, v in enums.items()},
+                    _metadata_transform=functools.partial(run_fp8_kernel, tuned),
+                )
+            assert torch.equal(fp8, env), tuned
+            assert not torch.equal(fp8, default), tuned
+            diff = (fp8.float() - default.float()).norm() / default.float().norm()
+            assert diff < 0.05, (tuned, diff)
     aiter.logger.info("moe_2stage: stage2_fp8 per-call regression test passed")
 
 
