@@ -37,8 +37,14 @@ def _device_arch(device_index: int) -> str:
     return get_gfx_runtime_for_device(device_index)
 
 
-def _is_strict_target(arch: str, target: str) -> bool:
-    return arch == "gfx1250-strict" or target.split(":", 1)[0] == "gfx1250-strict"
+def _compiler_target_for_arch(arch: str) -> str | None:
+    if arch not in _ARCHS:
+        return None
+    try:
+        target = get_rocm_arch()
+    except RuntimeError:
+        return None
+    return target if target.split(":", 1)[0].lower() == arch else None
 
 
 @functools.cache
@@ -68,6 +74,8 @@ def _is_cache(kv, device):
     if not (
         torch.is_tensor(kv)
         and kv.layout == torch.strided
+        and not kv.is_neg()
+        and not kv.is_conj()
         and kv.device == device
         and kv.element_size() == 1
     ):
@@ -88,6 +96,8 @@ def _is_index(x, device, ndim):
     return (
         torch.is_tensor(x)
         and x.layout == torch.strided
+        and not x.is_neg()
+        and not x.is_conj()
         and x.device == device
         and x.ndim == ndim
         and x.dtype in _INDEX_DTYPES
@@ -111,7 +121,7 @@ def _is_nonoverlapping_out_view(x, tokens, heads):
         for d, s in (
             (tokens, x.stride(0)),
             (heads, x.stride(1)),
-            (KV_LORA_RANK, x.stride(2)),
+            (x.shape[2], x.stride(2)),
         )
         if d > 1
     ]
@@ -194,10 +204,17 @@ def flydsl_sparse_mla_decode_fp8ds_supported(
     a 16-byte-aligned base. Index tensors are int32 or int64 on Q's device.
     See the decode entrypoint for the CSR and dense index-value contracts.
     """
-    del has_invalid, return_lse, expected_topk
+    if type(has_invalid) is not bool or type(return_lse) is not bool:
+        return False
+    if expected_topk is not None and (
+        type(expected_topk) is not int or expected_topk < 1
+    ):
+        return False
     if not (
         torch.is_tensor(q)
         and q.layout == torch.strided
+        and not q.is_neg()
+        and not q.is_conj()
         and q.is_cuda
         and q.dtype == torch.bfloat16
         and q.ndim == 3
@@ -213,7 +230,9 @@ def flydsl_sparse_mla_decode_fp8ds_supported(
         or not _is_head_view(q)
     ):
         return False
-    if _device_arch(q.get_device()) not in _ARCHS or not _is_cache(kv_buffer, q.device):
+    if _compiler_target_for_arch(_device_arch(q.get_device())) is None or not _is_cache(
+        kv_buffer, q.device
+    ):
         return False
     if not (
         isinstance(softmax_scale, (int, float))
@@ -229,6 +248,8 @@ def flydsl_sparse_mla_decode_fp8ds_supported(
     if out is not None and not (
         torch.is_tensor(out)
         and out.layout == torch.strided
+        and not out.is_neg()
+        and not out.is_conj()
         and out.dtype == q.dtype
         and out.device == q.device
         and out.ndim == 3
@@ -256,8 +277,17 @@ def flydsl_sparse_mla_decode_fp8ds_supported(
         )
     ):
         return False
+    if (
+        kv_buffer.numel() == 0
+        and tokens > 0
+        and indices is not None
+        and topk_length is None
+        and not has_invalid
+        and indices.shape[1] > 0
+    ):
+        return False
     return out is None or not any(
-        t is not None and _overlaps(out, t, (tokens, heads, KV_LORA_RANK))
+        t is not None and _overlaps(out, t)
         for t in (q, kv_buffer, kv_indptr, kv_indices, indices, topk_length)
     )
 
@@ -317,15 +347,21 @@ def flydsl_sparse_mla_decode_fp8ds(
 
     Provide CSR offsets [T+1] and flat slots, or keyword ``indices`` [T, K]
     and optional ``topk_length`` [T] (only the specified prefix of each row is
-    used). CSR offsets must be nondecreasing and in bounds. Slot IDs are
-    signed-int32-range global record indices, with -1 holes allowed when
-    ``has_invalid`` is true. KV holds 512 OCP E4M3 bytes, four f32 power-of-two
-    scales and 64 bf16 RoPE values per record. Each 128-element Q latent block
-    uses dual OCP E4M3 quantization (hi + lo / 32) scaled to the block amax.
-    Require |softmax_scale| <= 1e16.
-    Assumes inference-range V magnitudes so unnormalized per-split FP32 numerator
-    sums stay finite before normalization (with num_splits=1 and extreme V near
-    2**121 across many equal-weight keys, the unnormalized sum can overflow to inf).
+    used). Device index contents are not scanned by the host predicate; callers
+    must uphold: CSR offsets are nonnegative, nondecreasing, and <=
+    ``kv_indices.numel()``; every live slot ID is a signed-int32-range index
+    satisfying ``0 <= slot < kv_rows`` (where ``kv_rows = kv_buffer.numel() // 656``);
+    ``-1`` holes appear only when ``has_invalid`` is true; an empty KV cache
+    (``kv_rows == 0``) is valid only when no live slot is referenced. KV holds
+    512 OCP E4M3 bytes, four f32 power-of-two scales and 64 bf16 RoPE values
+    per record (contents are trusted, not inspected on host). Each 128-element
+    Q latent block uses dual OCP E4M3 quantization (hi + lo / 32) scaled to the
+    block amax. Require |softmax_scale| <= 1e16 and, if set, positive integer
+    ``expected_topk``.
+    Assumes inference-range Q/K/V and ``softmax_scale`` so both base-2 softmax
+    logits (``score * LOG2E``) and unnormalized per-split FP32 numerator sums
+    stay finite before normalization (extreme scores near FLT_MAX / LOG2E or
+    extreme V near 2**121 across many equal-weight keys can overflow FP32).
 
     Returns (out, lse); out is bf16 [T, H, 512] (or the supplied non-overlapping
     destination, which must not overlap inputs; only the first 512 columns
@@ -340,8 +376,11 @@ def flydsl_sparse_mla_decode_fp8ds(
         softmax_scale,
         indices=indices,
         topk_length=topk_length,
+        expected_topk=expected_topk,
         num_splits=num_splits,
+        has_invalid=has_invalid,
         out=out,
+        return_lse=return_lse,
     ):
         raise ValueError("unsupported flydsl_sparse_mla_decode_fp8ds call")
     tokens, heads, _ = q.shape
@@ -370,9 +409,7 @@ def flydsl_sparse_mla_decode_fp8ds(
     if tokens == 1 and heads in _HEAD_GROUPED_COUNTS:
         kernel_heads, head_groups = 16, heads // 16
     if num_splits is None:
-        split_topk = (
-            topk if expected_topk is None else max(1, min(topk, int(expected_topk)))
-        )
+        split_topk = topk if expected_topk is None else max(1, min(topk, expected_topk))
         waves_per_cta = 4 if kernel_heads <= 16 else kernel_heads // 16
         ctas_per_cu = 3 if kernel_heads <= 16 else (2 if kernel_heads <= 64 else 1)
         num_splits = auto_num_splits(
@@ -384,17 +421,19 @@ def flydsl_sparse_mla_decode_fp8ds(
         )
     split_k = num_splits > 1
     with torch.cuda.device(q.device):
-        target = get_rocm_arch()
-        strict = _is_strict_target(arch, target)
+        target = _compiler_target_for_arch(arch)
+        if target is None:
+            raise ValueError("unsupported flydsl_sparse_mla_decode_fp8ds target")
+        strict = arch == "gfx1250-strict"
         launcher = _get_launcher(
             target,
             strict,
             device,
             kernel_heads,
             mode,
-            bool(has_invalid),
+            has_invalid,
             split_k,
-            bool(return_lse),
+            return_lse,
         )
         stream = torch.cuda.current_stream(q.device)
         if split_k:
@@ -471,8 +510,17 @@ def flydsl_sparse_mla_decode_fp8ds_warmup(
         if device is None
         else torch.device(device)
     )
+    if dev.type != "cuda":
+        raise ValueError(f"unsupported sparse MLA decode device: {dev}")
+    dev_index = torch.cuda.current_device() if dev.index is None else dev.index
+    if _compiler_target_for_arch(_device_arch(dev_index)) is None:
+        raise ValueError(f"unsupported sparse MLA decode target for device {dev}")
     if any(mode not in ("csr", "dense", "dense_len") for mode in index_modes):
         raise ValueError(f"unsupported sparse MLA decode index modes: {index_modes}")
+    if any(type(v) is not bool for v in has_invalid) or any(
+        type(v) is not bool for v in return_lse
+    ):
+        raise ValueError("has_invalid and return_lse warmup entries must be bool")
     if 16 not in heads and any(h in _HEAD_GROUPED_COUNTS for h in heads):
         heads = (*heads, 16)
     # Two tokens keep head_groups=1 so each requested producer is compiled.
@@ -498,7 +546,9 @@ def flydsl_sparse_mla_decode_fp8ds_warmup(
     with torch.cuda.device(dev):
         stream = torch.cuda.current_stream(dev)
         device = stream.device.index
-        target = get_rocm_arch()
+        target = _compiler_target_for_arch(_device_arch(device))
+        if target is None:
+            raise ValueError(f"unsupported sparse MLA decode target for device {dev}")
         # A real launch materializes the reducer callable before graph capture.
         out = torch.empty((1, 1, KV_LORA_RANK), dtype=torch.bfloat16, device=dev)
         po, pl = _workspace(out, 33)
@@ -506,7 +556,7 @@ def flydsl_sparse_mla_decode_fp8ds_warmup(
         lse_out = torch.empty((1, 1), dtype=torch.float32, device=dev)
         for variant, lse in itertools.product(_REDUCE_VARIANTS, return_lse):
             _run_compiled(
-                _get_reduce(target, device, bool(lse), variant),
+                _get_reduce(target, device, lse, variant),
                 ptr_arg(po),
                 ptr_arg(pl),
                 ptr_arg(out),

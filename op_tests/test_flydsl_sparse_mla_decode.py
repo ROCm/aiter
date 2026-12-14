@@ -94,7 +94,9 @@ def _check(got, ref, name, return_lse=True):
     if live.any():
         # A mean over the batch can hide one wrong head or query row.
         delta = (out.double() - ref_out)[live].norm(dim=-1)
-        rel = delta / ref_out[live].norm(dim=-1)
+        ref_norm = ref_out[live].norm(dim=-1)
+        denom = torch.where(ref_norm > 0, ref_norm, torch.ones_like(ref_norm))
+        rel = delta / denom
         assert rel.max() < 1e-2, (name, rel.max().item())
     if return_lse:
         assert torch.isneginf(lse[~live]).all(), name
@@ -362,9 +364,51 @@ def _empty(gen):
         )
     out, lse = decode(q[:0], kv, iptr[:1], ids, num_splits=16, return_lse=True)
     assert out.shape == (0, 12, 512) and lse.shape == (0, 12)
+    empty_out = torch.empty((0, 12, 512), dtype=q.dtype, device=q.device)
+    with patch.object(sparse_mla_decode, "_run_compiled") as run:
+        got_out, got_lse = decode(
+            q[:0],
+            kv,
+            indices=ids.reshape(0, 8),
+            out=empty_out,
+            num_splits=4,
+            return_lse=False,
+        )
+    assert got_out is empty_out and got_lse is None and run.call_count == 0
     dense = torch.full((2, 129), -1, dtype=torch.int32, device="cuda")
     out, lse = decode(q, kv, indices=dense, num_splits=1, return_lse=True)
     assert torch.equal(out, torch.zeros_like(out)) and torch.isneginf(lse).all()
+
+    # Exact zero-valued live row (finite LSE, zero reference norm).
+    zero_kv = torch.zeros((1, _RECORD_BYTES), dtype=torch.uint8, device="cuda")
+    zero_kv[:, 512:528].view(torch.float32).fill_(1.0)
+    zero_idx = torch.zeros((1, 1), dtype=torch.int32, device="cuda")
+    for splits in (1, 2):
+        got = decode(
+            q[:1], zero_kv, indices=zero_idx, num_splits=splits, return_lse=True
+        )
+        _check(got, run_torch(q[:1], zero_kv, zero_idx), f"zero-norm live S={splits}")
+
+    # Negative and out-of-range topk_length clamping + 4-D KV layout parity.
+    kv4 = _cache(17, gen)
+    slots = torch.randint(
+        0, 17, (2, 8), dtype=torch.int32, device="cuda", generator=gen
+    )
+    clamped_lens = torch.tensor([-5, 99], dtype=torch.int32, device="cuda")
+    ref_clamped = run_torch(q, kv4, slots, clamped_lens)
+    got_2d = decode(
+        q, kv4, indices=slots, topk_length=clamped_lens, num_splits=2, return_lse=True
+    )
+    got_4d = decode(
+        q,
+        kv4.view(17, 1, 1, _RECORD_BYTES),
+        indices=slots,
+        topk_length=clamped_lens,
+        num_splits=2,
+        return_lse=True,
+    )
+    _check(got_2d, ref_clamped, "clamped topk_length")
+    _equal(got_2d, got_4d)
 
 
 def _strided_and_graph(gen):
@@ -421,18 +465,47 @@ def _past_4gib(gen):
     first = 2**32 // _RECORD_BYTES - 32
     pool = torch.empty((first + n, _RECORD_BYTES), dtype=torch.uint8, device="cuda")
     pool[first:].copy_(kv)
-    idx = torch.arange(n, dtype=torch.int32, device="cuda").view(1, n)
-    for heads, splits in itertools.product((12, 128), (1, 4)):
-        q = _q(1, heads, gen)
+    base_idx = torch.arange(n, dtype=torch.int32, device="cuda").view(1, n)
+    for tokens, heads, splits in (
+        (1, 12, 1),
+        (1, 12, 4),
+        (1, 128, 1),
+        (1, 128, 4),
+        (2, 128, 4),
+    ):
+        q = _q(tokens, heads, gen)
+        idx = base_idx.expand(tokens, n).contiguous()
         opts = {"has_invalid": False, "num_splits": splits, "return_lse": True}
         small = decode(q, kv, indices=idx, **opts)
         _equal(small, decode(q, pool, indices=idx + first, **opts))
-        _check(small, run_torch(q, kv, idx), f"past 4 GiB: H={heads}, splits={splits}")
+        _check(
+            small,
+            run_torch(q, kv, idx),
+            f"past 4 GiB: B={tokens}, H={heads}, splits={splits}",
+        )
+
+
+def _assert_refused(q, kv, args=(), kwargs=None):
+    kwargs = {} if kwargs is None else kwargs
+    assert not supported(q, kv, *args, **kwargs), (args, kwargs)
+    tracked = [
+        t
+        for t in (q, kv, *args, *kwargs.values())
+        if torch.is_tensor(t) and t.layout == torch.strided
+    ]
+    snaps = [t.clone() for t in tracked]
+    with patch.object(sparse_mla_decode, "_run_compiled") as run:
+        with pytest.raises(ValueError):
+            decode(q, kv, *args, **kwargs)
+        assert run.call_count == 0
+    for t, snap in zip(tracked, snaps):
+        assert torch.equal(t, snap)
 
 
 def _negative_predicate(gen):
     q, kv = _q(2, 12, gen), _cache(16, gen)
     idx = torch.zeros((2, 8), dtype=torch.int32, device="cuda")
+    sentinel = torch.full((2, 12, 512), 7.5, dtype=q.dtype, device=q.device)
     assert supported(q, kv, indices=idx)
     out = torch.empty((32, 3, 518), dtype=q.dtype, device=q.device).transpose(0, 1)[
         ..., 2:516
@@ -440,29 +513,51 @@ def _negative_predicate(gen):
     assert out.shape == (3, 32, 514) and out.stride() == (518, 1554, 1)
     assert supported(_q(3, 32, gen), kv, indices=idx[:1].expand(3, -1), out=out)
 
-    buf = torch.empty((4, 12, 576), dtype=q.dtype, device=q.device)
+    buf = torch.zeros((4, 12, 576), dtype=q.dtype, device=q.device)
     assert supported(buf[::2], kv, indices=idx, out=buf[1::2, :, :512])
-    buf = torch.empty((2, 12, 1088), dtype=q.dtype, device=q.device)
+    buf = torch.zeros((2, 12, 1088), dtype=q.dtype, device=q.device)
     assert supported(buf[:, :, :576], kv, indices=idx, out=buf[:, :, 576:])
-    buf = torch.empty((3, 12, 576), dtype=q.dtype, device=q.device)
-    assert not supported(buf[:-1], kv, indices=idx, out=buf[1:, :, :512])
-    out = torch.empty((2, 12, 512), dtype=q.dtype, device=q.device)
+    buf = torch.zeros((3, 12, 576), dtype=q.dtype, device=q.device)
+    _assert_refused(buf[:-1], kv, kwargs={"indices": idx, "out": buf[1:, :, :512]})
+    out = torch.zeros((2, 12, 512), dtype=q.dtype, device=q.device)
     kv_alias = (
         out.view(torch.uint8).flatten()[: 16 * _RECORD_BYTES].view(16, _RECORD_BYTES)
     )
-    assert not supported(q, kv_alias, indices=idx, out=out)
+    _assert_refused(q, kv_alias, kwargs={"indices": idx, "out": out})
 
     iptr = torch.arange(3, dtype=torch.int64, device=q.device) * idx.shape[1]
     slots = idx.flatten().long()
     assert supported(q, kv, iptr, slots)
-    assert not supported(q, kv, iptr, slots.to_sparse())
+    _assert_refused(q, kv, args=(iptr, slots.to_sparse()))
     # A dtype view requires an aligned storage offset; slice the storage instead.
-    byte_buf = torch.empty(slots.numel() * 8 + 1, dtype=torch.uint8, device=q.device)
+    byte_buf = torch.zeros(slots.numel() * 8 + 1, dtype=torch.uint8, device=q.device)
     misaligned = torch.empty(0, dtype=torch.int64, device=q.device).set_(
         byte_buf.untyped_storage()[1:], 0, slots.shape
     )
     assert misaligned.data_ptr() % 8 != 0
-    assert not supported(q, kv, iptr, misaligned)
+    _assert_refused(q, kv, args=(iptr, misaligned))
+    q_mis = torch.zeros((2, 12, 578), dtype=q.dtype, device=q.device)[..., 1:577]
+    out_mis = torch.zeros((2, 12, 514), dtype=q.dtype, device=q.device)[..., 1:513]
+    out_guard_overlap = torch.zeros(
+        12 * 512 + 2, dtype=q.dtype, device=q.device
+    ).as_strided((1, 12, 514), (6144, 512, 1))
+    _assert_refused(q[:1], kv, kwargs={"indices": idx[:1], "out": out_guard_overlap})
+    # Lazy-negative views must be rejected before raw-pointer extraction.
+    _assert_refused(torch._neg_view(q), kv, kwargs={"indices": idx, "out": sentinel})
+    _assert_refused(
+        q, kv, kwargs={"indices": torch._neg_view(idx + 1), "out": sentinel}
+    )
+    _assert_refused(q, kv, kwargs={"indices": idx, "out": torch._neg_view(sentinel)})
+    _assert_refused(q, kv, args=(torch._neg_view(iptr), slots))
+    _assert_refused(q, kv, args=(iptr, torch._neg_view(slots)))
+    _assert_refused(
+        q, kv, kwargs={"indices": idx, "topk_length": torch._neg_view(iptr[1:])}
+    )
+    # Empty KV allocation with guaranteed live dense slots (has_invalid=False).
+    empty_kv = torch.empty((0, _RECORD_BYTES), dtype=torch.uint8, device=q.device)
+    _assert_refused(
+        q, empty_kv, kwargs={"indices": idx, "has_invalid": False, "out": sentinel}
+    )
 
     for bad_q, bad_kv in (
         (q.cpu(), kv),
@@ -470,52 +565,88 @@ def _negative_predicate(gen):
         (q[:, :11], kv),
         (q[..., :-1], kv),
         (q[..., ::2], kv),
+        (q_mis, kv),
         (q, kv[:, :655]),
-        (q, torch.empty((16, 657), dtype=torch.uint8, device="cuda")[:, 1:]),
+        (q, torch.zeros((16, 657), dtype=torch.uint8, device="cuda")[:, 1:]),
     ):
-        assert not supported(bad_q, bad_kv, indices=idx)
-    out_overlap = torch.empty((1, 12, 512), dtype=q.dtype, device=q.device).as_strided(
+        _assert_refused(bad_q, bad_kv, kwargs={"indices": idx})
+    out_overlap = torch.zeros((1, 12, 512), dtype=q.dtype, device=q.device).as_strided(
         (2, 12, 512), (0, 512, 1)
     )
     for kwargs in (
-        {"indices": idx.float()},
-        {"indices": idx.flatten()},
-        {"indices": idx[:1]},
-        {"indices": idx.cpu()},
-        {"indices": idx, "topk_length": idx.flatten().float()},
-        {"indices": idx, "topk_length": idx[0, :1]},
-        {"indices": idx, "num_splits": 0},
+        {"indices": idx.float(), "out": sentinel},
+        {"indices": idx.flatten(), "out": sentinel},
+        {"indices": idx[:1], "out": sentinel},
+        {"indices": idx.cpu(), "out": sentinel},
+        {"indices": idx, "topk_length": idx.flatten().float(), "out": sentinel},
+        {"indices": idx, "topk_length": idx[0, :1], "out": sentinel},
+        {"indices": idx, "num_splits": 0, "out": sentinel},
+        {"indices": idx, "num_splits": 65536, "out": sentinel},
+        {"indices": idx, "num_splits": True, "out": sentinel},
+        {"indices": idx, "expected_topk": 0, "out": sentinel},
+        {"indices": idx, "expected_topk": float("inf"), "out": sentinel},
+        {"indices": idx, "expected_topk": True, "out": sentinel},
+        {"indices": idx, "has_invalid": "False", "out": sentinel},
+        {"indices": idx, "return_lse": "False", "out": sentinel},
         {"indices": idx, "out": q[..., :510]},
         {"indices": idx, "out": q.float()},
+        {"indices": idx, "out": out_mis},
         {"indices": idx, "out": out_overlap},
-        {"indices": idx, "softmax_scale": 1e38},
-        {"indices": idx, "softmax_scale": True},
+        {"indices": idx, "softmax_scale": 1e38, "out": sentinel},
+        {"indices": idx, "softmax_scale": float("nan"), "out": sentinel},
+        {"indices": idx, "softmax_scale": True, "out": sentinel},
         {"indices": idx, "kv_indptr": idx.flatten(), "kv_indices": idx.flatten()},
         {"kv_indptr": idx[0], "kv_indices": idx.flatten()},
         {},
     ):
-        assert not supported(q, kv, **kwargs)
-    with patch.object(sparse_mla_decode, "_device_arch", return_value="gfx950"):
-        assert not supported(q, kv, indices=idx)
+        _assert_refused(q, kv, kwargs=kwargs)
+
+    # Architecture and compiler-target compatibility checks (including warmup).
+    for dev_arch, comp_target in (
+        ("gfx950", "gfx950"),
+        ("gfx1250", "gfx950"),
+        ("gfx1250", "gfx1250-strict"),
+        ("gfx1250-strict", "gfx1250"),
+    ):
+        with (
+            patch.object(sparse_mla_decode, "_device_arch", return_value=dev_arch),
+            patch.object(sparse_mla_decode, "get_rocm_arch", return_value=comp_target),
+        ):
+            _assert_refused(q, kv, kwargs={"indices": idx, "out": sentinel})
+            with patch.object(sparse_mla_decode, "_run_compiled") as run:
+                with pytest.raises(ValueError):
+                    warmup(device=q.device, heads=(), return_lse=(False,))
+                assert run.call_count == 0
     with (
         patch.object(sparse_mla_decode, "_device_arch", return_value="gfx1250-strict"),
         patch.object(
             sparse_mla_decode,
             "get_rocm_arch",
-            side_effect=("gfx1250", "gfx1250-strict", "gfx1250"),
+            side_effect=(
+                "gfx1250-strict",
+                "gfx1250-strict",
+                "gfx1250-strict:xnack-",
+                "gfx1250-strict:xnack-",
+                "gfx1250-strict",
+                "gfx1250-strict",
+            ),
         ),
         patch.object(sparse_mla_decode, "_run_compiled") as run,
     ):
         for _ in range(3):
             decode(q, kv, indices=idx, num_splits=2)
-    assert sparse_mla_decode._is_strict_target("gfx1250", "gfx1250-strict:xnack-")
-    assert sparse_mla_decode._is_strict_target("gfx1250-strict", "gfx1250")
-    assert not sparse_mla_decode._is_strict_target("gfx1250", "gfx1250")
-    launch, reduce, strict_launch, strict_reduce, launch_again, reduce_again = (
+    launch, reduce, xnack_launch, xnack_reduce, launch_again, reduce_again = (
         call.args[0] for call in run.call_args_list
     )
-    assert launch is launch_again and launch is not strict_launch
-    assert reduce is reduce_again and reduce is not strict_reduce
+    assert launch is launch_again and launch is not xnack_launch
+    assert reduce is reduce_again and reduce is not xnack_reduce
+
+    # Confirm the next valid GPU call still produces the exact reference output.
+    _check(
+        decode(q, kv, indices=idx, num_splits=2, return_lse=True, out=sentinel),
+        run_torch(q, kv, idx),
+        "post-refusal recovery",
+    )
 
 
 def _cold_hbm_rounds(candidates, flush_buf):
@@ -526,9 +657,16 @@ def _cold_hbm_rounds(candidates, flush_buf):
             out = fn()
         graphs.append((graph, out))  # Keep captured outputs alive through replay.
 
+    # Poison captured outputs before replay so post-timing checks prove replay wrote them.
+    for _, (out_tensor, _) in graphs:
+        out_tensor.fill_(float("nan"))
+
     round_medians = [[] for _ in graphs]
     for rnd in range(5):
         for timed, count in ((False, 5), (True, 30)):
+            if timed:
+                for _, (out_tensor, _) in graphs:
+                    out_tensor.fill_(float("nan"))
             events = [[] for _ in graphs]
             for i, off in itertools.product(range(count), range(len(graphs))):
                 j = (rnd + i + off) % len(graphs)
@@ -546,7 +684,10 @@ def _cold_hbm_rounds(candidates, flush_buf):
             samples.append(
                 median(start.elapsed_time(end) * 1000 for start, end in pairs)
             )
-    return dict(zip(candidates, round_medians))
+    return (
+        dict(zip(candidates, round_medians)),
+        dict(zip(candidates, (out for _, out in graphs))),
+    )
 
 
 @benchmark()
@@ -573,10 +714,8 @@ def bench_decode(tokens, heads, topk, triton_decode=None, *, flush_buf=None):
             q, kv, kv_indptr, kv_indices, has_invalid=False, out=csr_out
         )
     if triton_decode is not None:
-        # The gfx1250 Triton fused path miscomputes this short-topk shape.
-        triton_splits = (
-            2 if heads == 96 and topk == 256 and (cold_hbm or tokens >= 32) else None
-        )
+        # The gfx1250 Triton fused path miscomputes this short-topk shape at B >= 32.
+        triton_splits = 2 if heads == 96 and topk == 256 and tokens >= 32 else None
         candidates["triton"] = lambda: (
             triton_decode(
                 q[..., :512],
@@ -595,7 +734,14 @@ def bench_decode(tokens, heads, topk, triton_decode=None, *, flush_buf=None):
         for name, fn in candidates.items():
             ret[f"{name} err"] = _check(fn(), ref, name, return_lse=False)
         assert torch.equal(out, csr_out), (tokens, heads, topk)
-        rounds = _cold_hbm_rounds(candidates, flush_buf)
+        rounds, replayed = _cold_hbm_rounds(candidates, flush_buf)
+        for name, got in replayed.items():
+            ret[f"{name} err"] = _check(got, ref, f"{name} replay", return_lse=False)
+        assert torch.equal(replayed["flydsl_dense"][0], replayed["flydsl_csr"][0]), (
+            tokens,
+            heads,
+            topk,
+        )
     for name, fn in candidates.items():
         if cold_hbm:
             samples = rounds[name]
@@ -686,6 +832,77 @@ def test_head_groups_dispatch():
             run.reset_mock()
 
 
+def test_refused_calls_cpu():
+    mla = sparse_mla_decode
+    q = torch.ones((2, 12, 576), dtype=torch.bfloat16)
+    kv = torch.zeros((4, _RECORD_BYTES), dtype=torch.uint8)
+    idx = torch.zeros((2, 8), dtype=torch.int32)
+    sentinel = torch.full((2, 12, 512), 3.5, dtype=torch.bfloat16)
+    iptr = torch.tensor([0, 8, 16], dtype=torch.int32)
+    slots = idx.flatten()
+    guard_overlap = torch.zeros(12 * 512 + 2, dtype=torch.bfloat16).as_strided(
+        (1, 12, 514), (6144, 512, 1)
+    )
+    empty_kv = torch.empty((0, _RECORD_BYTES), dtype=torch.uint8)
+    with (
+        patch.object(
+            torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True
+        ),
+        patch.object(mla, "_device_arch", return_value="gfx1250"),
+        patch.object(mla, "get_rocm_arch", return_value="gfx1250"),
+    ):
+        for args, kwargs in (
+            ((), {"indices": torch._neg_view(idx + 1), "out": sentinel}),
+            ((), {"indices": idx, "out": torch._neg_view(sentinel)}),
+            ((torch._neg_view(iptr), slots), {"out": sentinel}),
+            ((iptr, torch._neg_view(slots)), {"out": sentinel}),
+            ((), {"indices": idx, "expected_topk": float("inf"), "out": sentinel}),
+            ((), {"indices": idx, "expected_topk": 0, "out": sentinel}),
+            ((), {"indices": idx, "expected_topk": torch.tensor([1]), "out": sentinel}),
+            ((), {"indices": idx, "has_invalid": "False", "out": sentinel}),
+            (
+                (),
+                {"indices": idx, "has_invalid": torch.tensor([0, 1]), "out": sentinel},
+            ),
+            ((), {"indices": idx, "return_lse": "False", "out": sentinel}),
+            ((), {"indices": idx, "return_lse": torch.tensor([0, 1]), "out": sentinel}),
+            ((), {"indices": idx, "num_splits": 65536, "out": sentinel}),
+            ((), {"indices": idx, "softmax_scale": float("nan"), "out": sentinel}),
+        ):
+            _assert_refused(q, kv, args=args, kwargs=kwargs)
+        _assert_refused(
+            torch._neg_view(q), kv, kwargs={"indices": idx, "out": sentinel}
+        )
+        _assert_refused(q[:1], kv, kwargs={"indices": idx[:1], "out": guard_overlap})
+        pool = torch.zeros((2, 12, 1088), dtype=torch.bfloat16)
+        _assert_refused(
+            pool[..., 512:], kv, kwargs={"indices": idx, "out": pool[..., :514]}
+        )
+        _assert_refused(
+            q, empty_kv, kwargs={"indices": idx, "has_invalid": False, "out": sentinel}
+        )
+        for bad_target in ("gfx950", "gfx1250-strict"):
+            with patch.object(mla, "get_rocm_arch", return_value=bad_target):
+                _assert_refused(q, kv, kwargs={"indices": idx, "out": sentinel})
+                with patch.object(mla, "_run_compiled") as run:
+                    with pytest.raises(ValueError):
+                        warmup(device="cuda:0", heads=(), return_lse=(False,))
+                    assert run.call_count == 0
+        # Confirm a valid call still dispatches after all refused calls.
+        assert supported(q, kv, indices=idx, out=sentinel)
+        with (
+            patch.object(torch.cuda, "device"),
+            patch.object(torch.cuda, "current_stream"),
+            patch.object(mla, "_device_cu_num", return_value=192),
+            patch.object(mla, "ptr_arg"),
+            patch.object(mla, "_get_launcher") as launch,
+            patch.object(mla, "_run_compiled") as run,
+        ):
+            got_out, got_lse = decode(q, kv, indices=idx, num_splits=1, out=sentinel)
+            assert got_out is sentinel and got_lse is None
+            assert run.call_count == 1 and run.call_args.args[0] is launch.return_value
+
+
 @pytest.mark.parametrize("heads", (64, 96, 128))
 def test_head_groups_accuracy(heads):
     _require_gfx()
@@ -749,6 +966,7 @@ def main():
         test_head_groups_auto_num_splits(2048, 32)
         test_head_groups_auto_num_splits(256, 4)
         test_head_groups_dispatch()
+        test_refused_calls_cpu()
     if get_gfx_runtime() not in _ARCHS:
         aiter.logger.warning(
             "Sparse MLA decode unsupported on %s; skipping", get_gfx_runtime()
