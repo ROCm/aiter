@@ -63,7 +63,8 @@ __device__ __forceinline__ T move_dpp(const T& input)
 
 // Keep the cross-lane steps that produced `input` ahead of any branch that
 // follows. The ROCm 7.1 compiler can sink the last steps of a reduction (the
-// row_xmask:15 DPP and the permlanex16) into a branch that only some lanes take,
+// row_xmask:15 DPP and the permlanex16 of wave_reduce, multithread_reduce and
+// multithread_reduce_max_dpp) into a branch that only some lanes take,
 // such as `if(lane_id == wave_size - 1)` or `if(threadIdx.x == 0)`; those lanes
 // then read lanes that are inactive there and combine partial values. The empty
 // asm emits no instruction, and the compiler cannot move it into a branch.
@@ -526,6 +527,7 @@ __device__ __forceinline__ float multithread_reduce_max_dpp(float v)
 #else
         _ASM_DPP_MAX_CHAIN(v, _ASM_DPP_MAX_16);
         v = fmaxf(v, warp_permlanex16(v));
+        v = aiter_dpp::pin(v);
 #endif
     }
 #if defined(__GFX9__) // row_bcast is gfx9-only; WARP_SIZE is 32 elsewhere
