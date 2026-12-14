@@ -25,8 +25,6 @@ on:
     # Selection skips unrelated changes; the result check is reported for every PR.
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
     branches: [main]
-  pull_request_review:
-    types: [submitted]
   workflow_dispatch:
     inputs:
       report:
@@ -40,11 +38,14 @@ concurrency:
   # all its jobs skip. Each push to main gets a group of its own, so no merge
   # cancels the run of an earlier one.
   group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && !contains(fromJSON('["ci:triton-300x", "ci:triton-355"]'), github.event.label.name) && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'pull_request_review' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
 
 jobs:
   ci-gate:
-    uses: ./.github/workflows/heavy-ci-gate.yaml
+    uses: ./.github/workflows/heavy-ci-gate.yaml # zizmor: ignore[self-repository]
     permissions:
       contents: read
       pull-requests: read
@@ -62,19 +63,24 @@ jobs:
   ci_config:
     needs: [ci-gate, split_triton_tests]
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.split_triton_tests.outputs.selected_count != '0' }}
-    uses: ./.github/workflows/ci-config.yaml
+    uses: ./.github/workflows/ci-config.yaml # zizmor: ignore[self-repository]
 
   check-signal:
     needs: [ci-gate, split_triton_tests]
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.split_triton_tests.outputs.selected_count != '0' }}
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Wait for Checks workflow
         # Only PRs wait for the pre-checks. Runs on main test main as it is.
-        if: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_review' }}
+        if: ${{ github.event_name == 'pull_request' }}
         run: ./.github/scripts/check_signal.sh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -97,8 +103,9 @@ jobs:
       needs_mi300x: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') || steps.select.outputs.needs_mi300x == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:triton-300x') }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # Compare the event's merge commit with its base parent.
           fetch-depth: 2
 
@@ -128,7 +135,7 @@ jobs:
           echo "shards=[${shards}]" >> "$GITHUB_OUTPUT"
 
       - name: Upload test shard lists as artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: triton_shards
           path: triton_shard_*.list
@@ -137,7 +144,7 @@ jobs:
   prepare_triton_wheel:
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.split_triton_tests.outputs.selected_count != '0' }}
     needs: [ci-gate, split_triton_tests, check-signal, ci_config]
-    uses: ./.github/workflows/prepare-triton-wheel.yaml
+    uses: ./.github/workflows/prepare-triton-wheel.yaml # zizmor: ignore[self-repository]
     with:
       docker-image: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       artifact-name: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
@@ -161,8 +168,9 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 1
           submodules: 'recursive'
 
@@ -201,7 +209,7 @@ jobs:
 
       - name: Download test shard lists
         id: download_triton_shards
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 15
         with:
           name: triton_shards
@@ -213,7 +221,7 @@ jobs:
       - name: Restore Triton wheel cache
         id: restore_triton_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -223,7 +231,7 @@ jobs:
       - name: Download Triton wheel artifact
         if: steps.restore_triton_wheel.outputs.cache-hit != 'true'
         id: download_triton_wheel
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -255,8 +263,8 @@ jobs:
       - name: Docker login
         if: ${{ !github.event.pull_request || !github.event.pull_request.head.repo.fork }}
         env:
-          DOCKER_USERNAME: ${{ secrets[needs.ci_config.outputs.docker_username_secret] }}
-          DOCKER_PASSWORD: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
+          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD }}
         run: |
           for attempt in 1 2 3; do
             if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; then
@@ -273,12 +281,17 @@ jobs:
 
       - name: Export test file list for this shard as env
         id: set_shard_files
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
-          TRITON_TEST=$(cat triton_shard_${{ matrix.shard }}.list)
+          TRITON_TEST=$(cat "triton_shard_${SHARD}.list")
           echo "$TRITON_TEST"
           echo "TRITON_TEST=$TRITON_TEST" >> $GITHUB_ENV
 
       - name: Run the container
+        env:
+          DOCKER_IMAGE_NAME: ${{ env.DOCKER_IMAGE }}
+          WORKSPACE: ${{ github.workspace }}
         run: |
           set -ex
           echo "Starting container: triton_test"
@@ -295,10 +308,10 @@ jobs:
           -e TRITON_WHEEL_DIR=/workspace/triton_wheels \
           --group-add $(getent group render | cut -d: -f3) \
           --group-add $(getent group video | cut -d: -f3) \
-          -v "${{ github.workspace }}:/workspace" \
+          -v "${WORKSPACE}:/workspace" \
           -w /workspace \
           --name triton_test \
-          ${{ env.DOCKER_IMAGE }}
+          "${DOCKER_IMAGE_NAME}"
 
       - name: Setup Aiter and Triton
         timeout-minutes: 20
@@ -338,7 +351,7 @@ jobs:
           fi
 
       - name: Upload test logs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         # Not success(): a shard that trips the autotuning gate is exactly the
         # run whose log is worth keeping, and success() skips the upload for
         # it -- so the evidence only ever existed in the live Actions log,
@@ -377,13 +390,14 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 1
           submodules: 'recursive'
 
       - name: Download test shard lists
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 15
         with:
           name: triton_shards
@@ -395,7 +409,7 @@ jobs:
       - name: Restore Triton wheel cache
         id: restore_triton_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -405,7 +419,7 @@ jobs:
       - name: Download Triton wheel artifact
         if: steps.restore_triton_wheel.outputs.cache-hit != 'true'
         id: download_triton_wheel
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -419,8 +433,8 @@ jobs:
       - name: Docker login
         if: ${{ !github.event.pull_request || !github.event.pull_request.head.repo.fork }}
         env:
-          DOCKER_USERNAME: ${{ secrets[needs.ci_config.outputs.docker_username_secret] }}
-          DOCKER_PASSWORD: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
+          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD }}
         run: |
           for attempt in 1 2 3; do
             if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; then
@@ -437,12 +451,17 @@ jobs:
 
       - name: Export test file list for this shard as env
         id: set_shard_files
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
-          TRITON_TEST=$(cat triton_shard_${{ matrix.shard }}.list)
+          TRITON_TEST=$(cat "triton_shard_${SHARD}.list")
           echo "$TRITON_TEST"
           echo "TRITON_TEST=$TRITON_TEST" >> $GITHUB_ENV
 
       - name: Run the container
+        env:
+          DOCKER_IMAGE_NAME: ${{ env.DOCKER_IMAGE }}
+          WORKSPACE: ${{ github.workspace }}
         run: |
           set -ex
           echo "Starting container: triton_test"
@@ -459,10 +478,10 @@ jobs:
           -e TRITON_WHEEL_DIR=/workspace/triton_wheels \
           --group-add $(getent group render | cut -d: -f3) \
           --group-add $(getent group video | cut -d: -f3) \
-          -v "${{ github.workspace }}:/workspace" \
+          -v "${WORKSPACE}:/workspace" \
           -w /workspace \
           --name triton_test \
-          ${{ env.DOCKER_IMAGE }}
+          "${DOCKER_IMAGE_NAME}"
 
       - name: Setup Aiter and Triton
         run: |
@@ -509,7 +528,7 @@ jobs:
           fi
 
       - name: Upload test logs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         # Not success(): a shard that trips the autotuning gate is exactly the
         # run whose log is worth keeping, and success() skips the upload for
         # it -- so the evidence only ever existed in the live Actions log,
@@ -582,8 +601,9 @@ jobs:
       issues: write
     steps:
       - name: Checkout the watchers list
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           sparse-checkout: .github/triton-nightly-watchers.txt
           sparse-checkout-cone-mode: false
 
