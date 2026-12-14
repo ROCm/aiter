@@ -5,6 +5,7 @@ import contextlib
 import functools
 import logging
 import os
+import re
 import sys
 
 # from ..dist.utils import get_open_port, get_distributed_init_method, get_ip
@@ -139,15 +140,32 @@ def _mori():
 
 # The values of MORI_ENABLE_SDMA that MORI reads as off.
 _SDMA_OFF = ("", "0", "false", "no", "off")
+# The first HIP runtime that keeps MORI's uncached VMM allocations out of the cached pool.
+_UNCACHED_WINDOW_HIP = (7, 14)
 
 
 def sdma_env_refusal():
-    """Why the environment would leave a MORI communicator without SDMA queues, or None."""
+    """Why the environment would leave a monokernel session's MORI communicator without SDMA
+    queues or give it a cached window, or None.
+
+    The sessions' transfers need an uncached window (stores bypass L2). MORI's window is
+    cached with ``CCO_UNCACHED_WINDOW=0``, and on HIP runtimes before 7.14, which place its
+    uncached VMM allocations in the cached pool (MORI's known issue 3). The amdgpu driver's
+    side cannot be checked from here."""
     sdma = os.environ.get("MORI_ENABLE_SDMA")
     if sdma is not None and sdma.strip().lower() in _SDMA_OFF:
         return (
             f"MORI_ENABLE_SDMA={sdma!r} gives the communicator no SDMA queue, so the "
             "session's puts would move no bytes"
+        )
+    if os.environ.get("CCO_UNCACHED_WINDOW", "1") == "0":
+        return "CCO_UNCACHED_WINDOW=0 makes MORI's window cached; the session needs it uncached"
+    hip = torch.version.hip or ""
+    version = tuple(int(v) for v in re.findall(r"\d+", hip)[:2])
+    if version and version < _UNCACHED_WINDOW_HIP:
+        return (
+            f"HIP runtime {hip} places MORI's uncached window in the cached pool; the "
+            "session needs HIP 7.14 or later"
         )
     return None
 
@@ -312,9 +330,12 @@ class SdmaWindow:
     the copy engines (``mori.cco.device.flydsl``'s ``Sdma.put``, with ``dev_comm.ptr`` and
     ``win.handle``) and store to it by load/store (``Window.lsa_ptr``).
 
-    The window is MORI's memory, uncached (stores bypass L2), zeroed on construction;
-    ``bytes`` is all of it and ``buffer`` a part as a tensor of its own. Like every MORI
-    window it is a VMM allocation (see the note above ``_mori_env``).
+    The window is MORI's memory, zeroed on construction; ``bytes`` is all of it and
+    ``buffer`` a part as a tensor of its own. Like every MORI window it is a VMM allocation
+    (see the note above ``_mori_env``). It is uncached (stores bypass L2) unless MORI falls
+    back to its cached pool, which the sessions refuse where it is known to
+    (``sdma_env_refusal``); a session that writes what the copy engines read still writes
+    the L2s back first, for the cases that cannot be checked.
 
     Every rank of ``group`` constructs it with the same ``nbytes``, in the same order;
     ``owner`` names the session in errors. A construction that fails releases this rank's

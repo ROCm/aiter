@@ -10,16 +10,18 @@ Thread p (p != rank) posts, on peer p's SDMA queue: chunk p's codes and then its
 from this rank's source buffer of the call's parity into slice ``rank`` of peer p's receive
 buffer of that parity, and then a 4-byte copy of the call number into peer p's flag word for
 this rank, which peer p's consumer GEMM waits for (``compile_a6w6_host_4w(k_wait=W)``). The
-engine runs a queue in order, so the flag lands after the data, as a MORI signal lands after
-its copies (MORI 1.2.5's own signals count into the sender's pool, so they cannot tell the
-peer). Nothing waits for the copies: the stream goes on to the GEMM.
+engine runs a queue in order, so the flag lands after the data. A MORI local signal counts
+into the sender's own slots, so it cannot tell the peer. The MORI 1.2.5 release's remote
+signal (``Sdma.put(remote_signal=True)``, an atomic on the peer's slot for this sender behind
+the copy) could replace the flag copy and the call number words, but the 1.2.5 development
+builds some images ship (1.2.5.dev7) do not have it. Nothing waits for the copies: the
+stream goes on to the GEMM.
 
-Every buffer is in the session's MORI window (``SdmaWindow``). The copy engines read memory,
-not the L2s, and the window may be cached: with ``CCO_UNCACHED_WINDOW=0``, and on ROCm 7.2.x,
-whose VMM path gives MORI's uncached windows coarse-grained memory. So before the send,
-``compile_l2_writeback``'s kernel writes every XCD's L2 back, as the pre-attention monokernel
-does before its puts, and the send releases its call number word at system scope before it
-posts the copy that reads it.
+Every buffer is in the session's MORI window (``SdmaWindow``), uncached where that can be
+checked (``sdma_env_refusal``). The copy engines read memory, not the L2s, so in case the
+window is cached anyway, ``compile_l2_writeback``'s kernel writes every XCD's L2 back before
+the send, as the pre-attention monokernel does before its puts, and the send releases its
+call number word at system scope before it posts the copy that reads it.
 """
 
 import flydsl.compiler as flyc
@@ -103,24 +105,16 @@ def compile_post_attention_send(
 
 @per_device_cache
 def compile_l2_writeback(*, xcds):
-    """Launcher ``(stream)`` of one system-scope release per workgroup, one workgroup per XCD
-    (the dispatcher deals a kernel's workgroups to the XCDs round robin). buffer_wbl2 acts on
-    the whole L2 of the issuing XCD, whichever kernel dirtied its lines, so this writes back
-    what the kernels before it left in the L2s, for the copy engines, which read memory. The
-    Attention A2A path flushes its payloads the same way (``make_attention_a2a_flush_kernel``).
-    """
+    """Launcher ``(stream)`` of the Attention A2A path's L2 flush
+    (``make_attention_a2a_flush_kernel``), one workgroup per XCD (the dispatcher deals a
+    kernel's workgroups to the XCDs round robin): it writes back what the kernels before it
+    left in the L2s, for the copy engines, which read memory."""
+    from .attention_a2a_intranode_kernel import make_attention_a2a_flush_kernel
 
-    @flyc.kernel(
-        name=f"post_attention_l2_writeback_x{xcds}", known_block_size=[THREADS, 1, 1]
-    )
-    def kernel():
-        fx.memory_fence(
-            ordering=fx.AtomicOrdering.Release,
-            syncscope=fx.rocdl.SyncScope.OneAs,
-        )
+    flush = make_attention_a2a_flush_kernel()
 
     @flyc.jit
     def launch(stream: fx.Stream):
-        kernel().launch(grid=(xcds, 1, 1), block=(THREADS, 1, 1), stream=stream)
+        flush().launch(grid=(xcds, 1, 1), block=(64, 1, 1), stream=stream)
 
     return launch

@@ -36,10 +36,11 @@ each peer posted after its GEMM for n had seen this rank's flag for n, which the
 copied after the data of n: by then nothing reads the source of n, nor the call number word
 the flags of n copied.
 
-Memory: every buffer is in the session's MORI window, which may be cached (see
-``post_attention_monokernel_send``). The copy engines read memory, so a kernel writes every
-XCD's L2 back between the quantize and the send; the peers' copies land in memory behind
-this rank's L2s, and the GEMM reads them only after its system-scope acquire of their flags.
+Memory: every buffer is in the session's MORI window, uncached where that can be checked (a
+configuration known to make it cached is refused). The copy engines read memory, so in case
+it is cached anyway a kernel writes every XCD's L2 back between the quantize and the send;
+the peers' copies land in memory behind this rank's L2s, and the GEMM reads them only after
+its system-scope acquire of their flags.
 """
 
 import os
