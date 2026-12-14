@@ -20,7 +20,8 @@ read. Outputs and states are bit for bit that kernel's. What differs:
   than FAST_TIE_MARGIN fp32 ulps from a bf16 rounding tie and |acc| is in
   (FAST_ABS_MIN, FAST_ABS_MAX); otherwise the thread's whole vector takes the
   exact expression. ``create_silu_check_kernel`` counts the inputs where
-  bf16(fast-with-fallback) != bf16(exact) over all 2^32 fp32 bit patterns.
+  bf16(fast-with-fallback) != bf16(exact) over all 2^32 fp32 bit patterns,
+  each alone in its vector so no other lane's fallback masks it.
 
 With 8 channels a thread the exact SiLU (about 31 VALU instructions an
 element) bounds the kernel, hence the fast form.
@@ -297,17 +298,22 @@ def create_causal_conv1d_prefill_vec_kernel(
 @functools.lru_cache(maxsize=8)
 def create_silu_check_kernel(margin=FAST_TIE_MARGIN, iters=8, block=256):
     """Launcher of a kernel that, per thread, counts the inputs among ``iters``
-    x VEC consecutive fp32 bit patterns from ``base`` where
-    bf16(fast-with-fallback) != bf16(exact) bitwise (NaN payloads included)."""
+    consecutive fp32 bit patterns from ``base`` where
+    bf16(fast-with-fallback) != bf16(exact) bitwise (NaN payloads included).
+
+    Each pattern fills all VEC lanes, so the vector falls back exactly when
+    that pattern's own lane asks to; another pattern's fallback cannot hide a
+    wrong fast result. Zero mismatches then cover any mix of channels in the
+    conv kernel, whose vector keeps the fast form only when every lane would."""
 
     @flyc.kernel(known_block_size=[block, 1, 1])
     def silu_check_kernel(counts: fx.Tensor, base: fx.Int32):
         tid = fx.block_idx.x * block + fx.thread_idx.x
         mism = fx.Int32(0)
         for it in range_constexpr(iters):
-            b0 = base + (tid * iters + it) * VEC
+            bits = base + tid * iters + it
             acc = fx.Vector.from_elements(
-                [fx.Int32(b0 + i) for i in range_constexpr(VEC)], dtype=fx.Int32
+                [fx.Int32(bits) for _ in range_constexpr(VEC)], dtype=fx.Int32
             ).bitcast(fx.Float32)
             exact = _silu_exact(acc)
             y, nbad = _silu_fast(acc, margin=margin)
@@ -321,7 +327,8 @@ def create_silu_check_kernel(margin=FAST_TIE_MARGIN, iters=8, block=256):
             got = fx.Vector.from_elements(
                 [fx.BFloat16(y[i]) for i in range_constexpr(VEC)], dtype=fx.BFloat16
             ).bitcast(fx.Int16)
-            mism = mism + (ref != got).select(1, 0).reduce("add")
+            lanes = (ref != got).select(1, 0).reduce("add")
+            mism = mism + (lanes != 0).select(fx.Int32(1), fx.Int32(0))
         counts[tid] = mism
 
     @flyc.jit

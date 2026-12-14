@@ -269,9 +269,10 @@ def check_vec_matches_base():
 
 def silu_mismatches(margin):
     """Inputs among all 2^32 fp32 bit patterns where the vectorized kernel's
-    bf16(fast SiLU with its fallback) != bf16(exact SiLU)."""
-    per, iters, block, vec = 1 << 28, 8, 256, causal_conv1d_prefill_vec.VEC
-    nblocks = per // (iters * block * vec)
+    bf16(fast SiLU with its fallback) != bf16(exact SiLU), each pattern
+    checked alone (broadcast to every lane of its vector)."""
+    per, iters, block = 1 << 28, 8, 256
+    nblocks = per // (iters * block)
     counts = torch.zeros(nblocks * block, dtype=torch.int32)
     launch = causal_conv1d_prefill_vec.create_silu_check_kernel(margin, iters, block)
     mismatches = 0
