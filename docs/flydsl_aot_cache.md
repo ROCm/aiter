@@ -1079,7 +1079,34 @@ passing: `qkv_front` (4, 1 and 3 entries); `gemm` on the MiniMax-M3 rows
 that select the ring and 4-wave kernels (40 jobs: 5 ring, 9 cat-x ring, 3
 4-wave entries); `conv` on the `qwenimage_vae_gfx1250` table (64 entries).
 
-### 5.10 gfx942: FP8 block-scale whole MoE
+### 5.10 gfx942 / gfx950: LayerNorm
+
+| Cache | Launcher | How |
+|---|---|---|
+| `layernorm` | `kernels/layernorm.py:build_layernorm_module`, launched by `layernorm.py:layernorm_rows` for `layer_norm` and `layernorm2d_fwd` | `aot_factory` on `_layernorm_launcher(n, dtype_str, eps, x_bias)`; `specialization_key` is the device |
+| `layernorm_add` | `kernels/layernorm.py:build_fused_add_layernorm_module`, launched by `layernorm.py:layernorm_add_rows` for `layernorm2d_fwd_with_add` | `aot_factory` on `_layernorm_add_launcher(n, dtype_str, eps, x_bias)`; `specialization_key` is the device |
+| `layernorm_smoothquant` | `kernels/layernorm.py:build_layernorm_smoothquant_module`, launched by `layernorm.py:layernorm_smoothquant_rows` for `layernorm2d_fwd_with_smoothquant` | `aot_factory` on `_layernorm_smoothquant_launcher(n, dtype_str, eps, x_bias, quant)`; `specialization_key` is the device |
+| `layernorm_add_smoothquant` | `kernels/layernorm.py:build_fused_add_layernorm_smoothquant_module`, launched by `layernorm.py:layernorm_smoothquant_rows` for `layernorm2d_fwd_with_add_smoothquant` | `aot_factory` on `_layernorm_add_smoothquant_launcher(n, dtype_str, eps, x_bias, quant)`; `specialization_key` is the device |
+
+The row length, the dtype, `eps`, whether there is an `x_bias` operand and,
+for the smoothquant kernels, the output type (`quant`: `"i8"` or `"fp8"`) are
+compile-time constants of the kernels, so each combination is one entry; the
+row count and each tensor's row stride are launch arguments. Every operand
+is a bare pointer, so a launcher knows no layout or dtype: the wrappers check
+that each of the `[M, N]` rows is contiguous, the parameters contiguous `[N]`
+and the dtypes the ones the key names (an fp8 output is written as bytes)
+before they launch.
+No replay prebuilds them: there is no table of the row lengths models use,
+so the first process to launch one builds it (§4).
+
+Validated on gfx950 (MI355X) and gfx942 (MI308X), FlyDSL 0.5.5. Plain: twelve
+entries (`n` 1000, 4096, 4100; fp16 and bf16; with and without `x_bias`).
+Fused: sixty entries (the same `n`, dtypes and `x_bias`; `layernorm_add`, and
+the two smoothquant caches with an int8 and an fp8 output). In both cases the
+first process builds every entry, a second builds none, `verify` passes, and
+the outputs of the build, the hit, `verify` and mode `0` are bitwise equal.
+
+### 5.11 gfx942: FP8 block-scale whole MoE
 
 The `flydsl_gfx942_fp8_blockscale` backend
 (`fused_moe_fp8_blockscale_gfx942.py`) launches four kernels, each through a
@@ -1237,7 +1264,7 @@ path's). Issue 4 is in the JIT path and remains.
   (§4); tuning the shape adds it to the prebuild.
 - The gfx942 whole-MoE launchers (`moe_gfx942_gemm`,
   `moe_gfx942_sorted_sum`, `moe_gfx942_absmax`, `moe_gfx942_quant_per_tensor`
-  and the `moe_gfx942_fp8_blockscale_*` caches of §5.10) are prebuilt for the
+  and the `moe_gfx942_fp8_blockscale_*` caches of §5.11) are prebuilt for the
   shapes of their tuned rows (`impl__flydsl_*`), which `aiter.aot.flydsl.moe`
   replays. Any other shape is built by the first process that launches it.
 - Only the launchers in §5 are converted: those of the AOT replays on gfx942
@@ -1245,7 +1272,8 @@ path's). Issue 4 is in the JIT path and remains.
   planner, the GDN
   prefill kernels, conv3d, the gfx950 FP8 attention and the gfx950
   intranode MegaMoE), the GEMMs and grouped MoE of gfx1250 (§5.8), and the
-  QKV front, ring HGEMMs and gfx1250 conv3d (§5.9). Other FlyDSL kernels,
+  QKV front, ring HGEMMs and gfx1250 conv3d (§5.9), and LayerNorm, plain
+  and fused (§5.10). Other FlyDSL kernels,
   e.g. the gfx1250, TP and internode MegaMoE, the other attention kernels,
   the a8w4 `comm_fused_moe` and the FlyDSL all-reduce, still trace and
   compile on their first call in each process. The gfx1250 attention kernels need a replay
