@@ -3912,11 +3912,14 @@ class CustomAllreduce:
         ow: torch.Tensor,
         score_eps: float = 1e-6,
         out_eps: float = 1e-6,
+        place: str = "after_attention",
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """The decode all-reduce of ``inp`` and the AttnRes read of the new
         residual in one FlyDSL kernel (``AllReduceAttnRes``), or None when that
-        kernel does not take the shapes; the caller then runs its own
-        all-reduce and read.
+        kernel does not take the shapes or the measured policy says the
+        caller's all-reduce and read are faster at this ``place``
+        (``after_attention`` or ``after_moe``, see ``attn_res_policy``); the
+        caller then runs its own all-reduce and read.
 
         Returns ``(out, prefix)``: the normed read and ``residual +
         all_reduce(inp)``. See ``AllReduceAttnRes`` for the arguments. The
@@ -3925,6 +3928,18 @@ class CustomAllreduce:
         token count sets up an IPC inbox with every peer: all ranks make it,
         outside graph capture (the warm-up run before capture does)."""
         if self.disabled or inp.dim() != 2:
+            return None
+        from aiter.jit.utils.chip_info import get_gfx
+        from aiter.ops.flydsl.attn_res_policy import fused_attn_res_takes
+
+        if not fused_attn_res_takes(
+            place,
+            int(inp.shape[0]),
+            nvb,
+            decode=True,
+            arch=get_gfx(),
+            world_size=self.world_size,
+        ):
             return None
         hidden = int(inp.shape[1])
         op = self._fly_attn_res.get(hidden)
