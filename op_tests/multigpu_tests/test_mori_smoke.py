@@ -269,6 +269,20 @@ def _hip_ptr_info(ptr: int) -> dict:
     return info
 
 
+def _read_gbps(src: torch.Tensor, reps: int = 20) -> float:
+    """GB/s of copying `src` into a local buffer."""
+    dst = torch.empty_like(src)
+    dst.copy_(src)
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        dst.copy_(src)
+    torch.cuda.synchronize()
+    return round(
+        src.numel() * src.element_size() * reps / (time.perf_counter() - t0) / 1e9, 1
+    )
+
+
 def _cco_window_diag(rank, world, buf, own, window, peers, symm_mem) -> None:
     """MORI_SMOKE_DIAG=1: gather the views of every buffer on every rank, print on rank 0."""
     d = {"rank": rank, "dev": torch.cuda.current_device()}
@@ -292,6 +306,12 @@ def _cco_window_diag(rank, world, buf, own, window, peers, symm_mem) -> None:
         d["mori_after_torch"] = {p: _diff_stats(v, p) for p, v in enumerate(peers)}
     except Exception as e:  # noqa: BLE001 (diagnostics only)
         d["torch"] = f"rendezvous failed: {e!r}"
+        tv = {}
+    # read bandwidth per peer: a view mapped to host memory instead of peer VRAM is far slower
+    dist.barrier()
+    d["bw_mori"] = {p: _read_gbps(v) for p, v in enumerate(peers)}
+    dist.barrier()
+    d["bw_torch"] = {p: _read_gbps(v) for p, v in tv.items()}
     allinfo = [None] * world
     dist.all_gather_object(allinfo, d)
     if rank == 0:
@@ -303,6 +323,9 @@ def _cco_window_diag(rank, world, buf, own, window, peers, symm_mem) -> None:
             print(f"[diag r{r['rank']}]   win_info {r['win_info']}")
             print(
                 f"[diag r{r['rank']}]   own_dev {r['own_dev']} own_host {r['own_host']}"
+            )
+            print(
+                f"[diag r{r['rank']}]   GB/s mori {r['bw_mori']} torch {r['bw_torch']}"
             )
             for key in ("mori", "mori_1s", "torch", "mori_after_torch"):
                 v = r.get(key)

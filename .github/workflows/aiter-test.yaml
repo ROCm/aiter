@@ -1465,17 +1465,23 @@ jobs:
             hipcc -O3 --offload-arch=gfx950 .github/scripts/vmm_peer_probe.cpp -o /tmp/vmm_peer_probe &&
               for o in 1 3; do /tmp/vmm_peer_probe $o 0 2; done
           ' 2>&1 | tee mori_diag_env.log
+          docker exec -w /workspace aiter_test bash .github/scripts/mori_gpu_diag.sh info > mori_diag_gpu.log 2>&1
+          grep -vE "^\s*$" mori_diag_gpu.log | head -n 400
           for r in 1 2 3 4; do
             cases="shmem ep cco_sdma cco_window"
             case $r in 2|3) cases="cco_window" ;; esac
             echo "==== diag round ${r}: ${cases}"
+            docker exec -w /workspace aiter_test bash .github/scripts/mori_gpu_diag.sh snap /tmp/xgmi_a.json
             docker exec -w /workspace -e MORI_SMOKE_DIAG=1 aiter_test \
               timeout 10m python3 op_tests/multigpu_tests/test_mori_smoke.py --cases ${cases} \
               > mori_diag_${r}.log 2>&1
             echo "exit $?"
+            docker exec -w /workspace aiter_test bash .github/scripts/mori_gpu_diag.sh snap /tmp/xgmi_b.json
+            echo "XGMI traffic during round ${r}:"
+            docker exec -w /workspace aiter_test bash .github/scripts/mori_gpu_diag.sh delta /tmp/xgmi_a.json /tmp/xgmi_b.json | tee -a mori_diag_${r}.log | head -n 150
             grep -E "^\[diag|load from rank|mori smoke FAILED|^  (shmem|ep|cco_sdma|cco_window) |ccoMemImport|ccoWindowRegister|data offset|Error|error" mori_diag_${r}.log | head -150
           done
-          cat mori_diag_env.log mori_diag_*.log >> latest_test.log
+          cat mori_diag_env.log mori_diag_gpu.log mori_diag_[0-9].log >> latest_test.log
 
       - name: Mori smoke test
         timeout-minutes: 30
