@@ -128,10 +128,13 @@ SLOTS_WEIGHT_TDM_TOKENS = {
 #: = tokens per rank, MoE alone, us a layer), prefetch on -> off: EP8 32
 #: tokens per rank 72.6 -> 67.9, 64 81.5 -> 76.1, 160 91.7 -> 86.8, 192 95.0
 #: -> 90.2; on wins from 256 (95.2 against 99.1); EP4 32 88.6 -> 83.9, 64
-#: 91.3 -> 87.3. Kimi-K3 keeps 32 (EP8 simulated, 128 tokens per rank 105.8
-#: against 108.0 off).
+#: 91.3 -> 87.3. Kimi-K3 on real 2-node EP8 (routed only, same units): 32
+#: tokens per rank 144.7 -> 143.0 off, 64 150.6 -> 147.0, 128 155.4 -> 152.3,
+#: 160 163.5 -> 161.3; flat at 8, 16 and from 192 (compact takes over). EP4
+#: (-e 448): 32 140.5 -> 138.4, 64 147.0 -> 142.2, 128 151.1 -> 147.2.
 SLOTS_PREFETCH_MIN_TOK = {
     (6144, 3072): 224,  # MiniMax-M3.1
+    (3584, 3072): 224,  # Kimi-K3
     None: 32,
 }
 #: The most rows an expert (tokens per rank x world x topk / experts, shared
