@@ -620,6 +620,7 @@ jobs:
           labeled_event = (
               os.environ["IS_PR_EVENT"] == "true"
               and os.environ.get("EVENT_ACTION") == "labeled"
+              and os.environ.get("LABEL_NAME") != "run-ci"
           )
           run_mi35x = not labeled_event
           run_mi300x = os.environ["GITHUB_REF"] == "refs/heads/main" or (
@@ -726,7 +727,7 @@ jobs:
             exit 0
           fi
 
-          if [ "${EVENT_ACTION}" = "labeled" ] && [ "${LABEL_NAME}" != "ci:multi-gpu" ]; then
+          if [ "${EVENT_ACTION}" = "labeled" ] && [ "${LABEL_NAME}" != "ci:multi-gpu" ] && [ "${LABEL_NAME}" != "run-ci" ]; then
             echo "run_multigpu_tests=false" >> "$GITHUB_OUTPUT"
             echo "reason=non_multigpu_label" >> "$GITHUB_OUTPUT"
             echo "Aiter multi-GPU tests are skipped for label '${LABEL_NAME}'." >> "$GITHUB_STEP_SUMMARY"
@@ -752,7 +753,7 @@ jobs:
     if: >-
       needs.ci-gate.outputs.should_run == 'true' &&
       needs.detect_aiter_test_scope.outputs.run_tests == 'true' &&
-      (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x')
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x' || github.event.label.name == 'run-ci')
     name: Standard Tests (1 GPU)
     needs: [detect_aiter_test_scope, ci-gate, build_aiter_wheels, split_aiter_tests, prepare_triton_wheel, ci_config]
     env:
@@ -1179,7 +1180,7 @@ jobs:
       always() &&
       needs.ci-gate.outputs.should_run == 'true' &&
       needs.detect_aiter_test_scope.outputs.run_tests == 'true' &&
-      (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x')
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x' || github.event.label.name == 'run-ci')
     name: Standard Test Results
     runs-on: ubuntu-latest
     needs: [detect_aiter_test_scope, ci-gate, split_aiter_tests, standard]
@@ -1579,7 +1580,7 @@ jobs:
       !cancelled() &&
       needs.ci-gate.outputs.should_run == 'true' &&
       needs.detect_aiter_test_scope.outputs.run_tests == 'true' &&
-      github.event.action != 'labeled' &&
+      (github.event.action != 'labeled' || github.event.label.name == 'run-ci') &&
       github.event_name != 'schedule'
     runs-on: ubuntu-latest
     needs: [detect_aiter_test_scope, ci-gate, standard]
