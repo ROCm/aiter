@@ -237,11 +237,42 @@ def _diff_stats(got: torch.Tensor, want: int) -> dict:
     return out
 
 
+def _libhip():
+    """The libamdhip64 torch already loaded (a 2nd copy would be a separate runtime)."""
+    import ctypes
+
+    with open("/proc/self/maps") as f:
+        paths = [ln.split()[-1] for ln in f if "libamdhip64.so" in ln]
+    return ctypes.CDLL(paths[0] if paths else "libamdhip64.so")
+
+
+def _mem_used() -> dict:
+    """VRAM and GTT in use per DRM card, MiB (an evicted peer import moves VRAM to GTT)."""
+    out = {}
+    for d in sorted(os.listdir("/sys/class/drm")):
+        dev = f"/sys/class/drm/{d}/device"
+        try:
+            with open(f"{dev}/mem_info_vram_used") as f:
+                vram = int(f.read()) >> 20
+            with open(f"{dev}/mem_info_gtt_used") as f:
+                gtt = int(f.read()) >> 20
+        except (OSError, ValueError):
+            continue
+        out[os.path.basename(os.path.realpath(dev))] = (vram, gtt)
+    return out
+
+
+def _mem_delta(a: dict, b: dict) -> str:
+    return " ".join(
+        f"{k}:{b[k][0] - a[k][0]:+d}/{b[k][1] - a[k][1]:+d}" for k in b if k in a
+    )
+
+
 def _hip_ptr_info(ptr: int) -> dict:
     """hipMemGetAddressRange and the VMM allocation behind `ptr` (diagnostics only)."""
     import ctypes
 
-    hip = ctypes.CDLL("libamdhip64.so")
+    hip = _libhip()
     base, size = ctypes.c_void_p(), ctypes.c_size_t()
     rc = hip.hipMemGetAddressRange(
         ctypes.byref(base), ctypes.byref(size), ctypes.c_void_p(ptr)
@@ -283,9 +314,13 @@ def _read_gbps(src: torch.Tensor, reps: int = 20) -> float:
     )
 
 
-def _cco_window_diag(rank, world, buf, own, window, peers, symm_mem) -> None:
+def _cco_window_diag(rank, world, buf, own, window, peers, symm_mem, mem) -> None:
     """MORI_SMOKE_DIAG=1: gather the views of every buffer on every rank, print on rank 0."""
+    props = torch.cuda.get_device_properties(rank)
     d = {"rank": rank, "dev": torch.cuda.current_device()}
+    d["pci"] = "%04x:%02x:%02x" % tuple(
+        getattr(props, k, -1) for k in ("pci_domain_id", "pci_bus_id", "pci_device_id")
+    )
     d["buf"] = hex(buf.data_ptr())
     d["win_local"] = hex(window.local_ptr)
     d["buf_info"] = _hip_ptr_info(buf.data_ptr())
@@ -315,9 +350,15 @@ def _cco_window_diag(rank, world, buf, own, window, peers, symm_mem) -> None:
     allinfo = [None] * world
     dist.all_gather_object(allinfo, d)
     if rank == 0:
+        with open("/proc/self/maps") as f:
+            hip = {ln.split()[-1] for ln in f if "libamdhip64.so" in ln}
+        print(f"[diag] libamdhip64 {sorted(hip)} torch {torch.__version__}")
+        # VRAM/GTT MiB per card: comm created -> window registered -> peers read
+        print(f"[diag] mem register {_mem_delta(mem[0], mem[1])}")
+        print(f"[diag] mem read     {_mem_delta(mem[1], _mem_used())}")
         for r in allinfo:
             print(
-                f"[diag r{r['rank']}] dev {r['dev']} buf {r['buf']} win {r['win_local']}"
+                f"[diag r{r['rank']}] dev {r['dev']} pci {r['pci']} buf {r['buf']} win {r['win_local']}"
             )
             print(f"[diag r{r['rank']}]   buf_info {r['buf_info']}")
             print(f"[diag r{r['rank']}]   win_info {r['win_info']}")
@@ -354,6 +395,10 @@ def case_cco_window(rank: int, world: int) -> None:
     own.fill_(rank)
     torch.cuda.synchronize()
     comm = _cco_init(rank, world, FLAT_VA_RANK_STRIDE)
+    mem = []
+    if diag:
+        comm.barrier()
+        mem.append(_mem_used())
     # one window per comm, as aiter: a 2nd can fail hipMemSetAccess on ROCm 7.0-7.2
     window = comm.register_external_window(buf.data_ptr(), nbytes)
     base = window.local_ptr - rank * FLAT_VA_RANK_STRIDE
@@ -364,7 +409,8 @@ def case_cco_window(rank: int, world: int) -> None:
     torch.cuda.synchronize()
     comm.barrier()
     if diag:
-        _cco_window_diag(rank, world, buf, own, window, peers, symm_mem)
+        mem.append(_mem_used())
+        _cco_window_diag(rank, world, buf, own, window, peers, symm_mem, mem)
     # load: every peer's buffer
     for peer, got in enumerate(peers):
         if not torch.all(got == peer):

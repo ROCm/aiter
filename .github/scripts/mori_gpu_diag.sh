@@ -1,8 +1,8 @@
 #!/bin/bash
-# Experiment: GPU state around the mori cco_window diagnostics (run inside the test container).
-#   mori_gpu_diag.sh info             driver, firmware, ECC/RAS, bad pages, XGMI/PCIe errors, topology
-#   mori_gpu_diag.sh snap <file>      amd-smi xgmi --json snapshot (cumulative link read/write)
-#   mori_gpu_diag.sh delta <a> <b>    per-link change between two snapshots
+# Experiment: GPU and host state around the mori cco_window diagnostics.
+#   mori_gpu_diag.sh info   driver, firmware, ECC/RAS, bad pages, XGMI/PCIe errors, topology
+#   mori_gpu_diag.sh host   virtualization, kernel options and amdgpu build (known issue 1),
+#                           IOMMU, ROCm/HIP build (known issues 2, 3)
 set -u
 SMI=$(command -v amd-smi || echo /opt/rocm/bin/amd-smi)
 
@@ -15,7 +15,7 @@ run() {  # run <title> <cmd...>; never fails the caller
 case "${1:-}" in
 info)
   run "amd-smi version" "$SMI" version
-  run "amd-smi static (driver, vbios, board, ras, partition)" "$SMI" static --driver --vbios --board --ras --partition
+  run "amd-smi static (asic, driver, vbios, board, ras, partition)" "$SMI" static --asic --driver --vbios --board --ras --partition
   run "amd-smi firmware" "$SMI" firmware
   run "amd-smi metric --ecc" "$SMI" metric --ecc
   run "amd-smi metric --ecc-blocks" "$SMI" metric --ecc-blocks
@@ -26,8 +26,9 @@ info)
   run "amd-smi process" "$SMI" process
   run "amd-smi topology" "$SMI" topology
   run "amd-smi xgmi" "$SMI" xgmi
+  run "rocm-smi --showtopotype" rocm-smi --showtopotype
   run "rocm-smi --showrasinfo all" rocm-smi --showrasinfo all
-  echo "---- KFD topology: GPU nodes and their io_links"
+  echo "---- KFD topology: GPU nodes and their io_links (type 11 = XGMI, 2 = PCIe)"
   for n in /sys/class/kfd/kfd/topology/nodes/*; do
     g=$(cat "$n/gpu_id" 2>/dev/null)
     [ -z "$g" ] || [ "$g" = 0 ] && continue
@@ -40,44 +41,39 @@ info)
   echo "---- dmesg (amdgpu, last 60)"
   (dmesg 2>&1 | grep -iE "amdgpu|kfd|xgmi|ras|ecc|retire" | tail -n 60) || true
   ;;
-snap)
-  "$SMI" xgmi --json > "$2" 2>&1
-  ;;
-delta)
-  python3 - "$2" "$3" <<'EOF'
-import json, sys
-
-def leaves(x, path=()):
-    """Numeric leaves; {"value": v, "unit": u} counts as one leaf."""
-    if isinstance(x, dict):
-        if "value" in x and not isinstance(x["value"], (dict, list)):
-            yield path, x["value"], x.get("unit", "")
-            return
-        for k, v in x.items():
-            yield from leaves(v, path + (str(k),))
-    elif isinstance(x, list):
-        for i, v in enumerate(x):
-            key = str(v.get("gpu", v.get("bdf", i))) if isinstance(v, dict) else str(i)
-            yield from leaves(v, path + (key,))
-    elif isinstance(x, (int, float)) and not isinstance(x, bool):
-        yield path, x, ""
-
-try:
-    a, b = (json.load(open(p)) for p in sys.argv[1:3])
-except Exception as e:  # noqa: BLE001
-    print(f"xgmi delta unavailable: {e}")
-    sys.exit(0)
-before = {p: (v, u) for p, v, u in leaves(a)}
-changed = 0
-for p, v, u in leaves(b):
-    if p in before and isinstance(before[p][0], (int, float)) and v != before[p][0]:
-        changed += 1
-        print(f"  {'/'.join(p)}: +{v - before[p][0]} {u}")
-print(f"  ({changed} counters changed)")
-EOF
+host)
+  echo "---- kernel and virtualization"
+  uname -a
+  echo "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+  echo "dmi: $(cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name 2>/dev/null | tr '\n' ' ')"
+  echo "virt: $(systemd-detect-virt 2>/dev/null) cpu hypervisor flag: $(grep -cw hypervisor /proc/cpuinfo)"
+  run "AMD PCI functions (0x75a0/0x75a3 PF, 0x75b0/0x75b3 VF)" lspci -nn -d 1002:
+  echo "---- known issue 1: kernel options (both =y: fine; otherwise it depends on the amdgpu build)"
+  for f in "/boot/config-$(uname -r)" /proc/config.gz; do
+    [ -e "$f" ] && { echo "$f:"; zcat -f "$f" | grep -E 'CONFIG_(DMABUF_MOVE_NOTIFY|PCI_P2PDMA|HSA_AMD_P2P|IOMMU_DEFAULT_[A-Z_]+)[= ]'; }
+  done
+  echo "---- known issue 1: amdgpu build"
+  echo "version $(cat /sys/module/amdgpu/version 2>/dev/null) srcversion $(cat /sys/module/amdgpu/srcversion 2>/dev/null)"
+  modinfo amdgpu 2>/dev/null | grep -E '^(filename|version|srcversion|vermagic):'
+  dkms status 2>/dev/null | grep -i amdgpu
+  for f in /usr/src/amdgpu-*/amd/amdgpu/amdgpu_dma_buf.c; do
+    [ -f "$f" ] && { echo "$f:"; awk '/^static int amdgpu_dma_buf_pin\(/,/^}/' "$f"; }
+  done
+  echo "---- IOMMU per AMD GPU"
+  for d in /sys/bus/pci/devices/*; do
+    [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1002 ] && [ "$(cut -c1-6 "$d/class" 2>/dev/null)" = 0x1200 ] || continue
+    echo "$(basename "$d") $(cat "$d/device") iommu_group $(cat "$d/iommu_group/type" 2>/dev/null || echo none)"
+  done
+  echo "---- dmesg (iommu, SR-IOV, virtualization; last 40)"
+  (dmesg 2>&1 | grep -iE "iommu|sriov|sr-iov|virtual function|pf2vf|vf2pf|amdgpu.*virt|hypervisor" | tail -n 40) || true
+  echo "---- known issues 2, 3: ROCm and HIP runtime (7.0-7.2.x: VMM sub-buffer access bug, uncached VMM in coarse pool)"
+  echo "rocm $(cat /opt/rocm/.info/version 2>/dev/null)"
+  command -v hipconfig >/dev/null && echo "hip $(hipconfig --version 2>/dev/null)"
+  ls -l /opt/rocm/lib/libamdhip64.so* 2>/dev/null
+  python3 -c "import torch, os; d = os.path.dirname(torch.__file__) + '/lib'; print('torch', torch.__version__, 'hip', torch.version.hip, 'bundled', [f for f in os.listdir(d) if 'amdhip' in f])" 2>/dev/null
   ;;
 *)
-  echo "usage: $0 info | snap <file> | delta <a> <b>"
+  echo "usage: $0 info | host"
   exit 2
   ;;
 esac

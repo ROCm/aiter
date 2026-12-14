@@ -1448,40 +1448,56 @@ jobs:
 
       - name: Mori cco_window diagnostics
         # Experiment, reports only: cco_window fails "load from rank N differs" on this
-        # host with the flush on or off. Dump each rank's view of every buffer (mori flat
-        # VA, owner, host copy, torch symm_mem), the allocation offsets, and the host's
-        # kernel and VMM peer placement.
-        timeout-minutes: 30
+        # host with the flush on or off. Smoke rounds first, while the GPUs are clean,
+        # each dumping every rank's view of the buffer (mori flat VA, owner, host copy,
+        # torch symm_mem), offsets and VRAM/GTT placement. Then the host: virtualization,
+        # XGMI as reported and as measured, and the known-issues checks. Then cco_window
+        # once more, after the probes freed uncached VMM memory.
+        timeout-minutes: 45
         continue-on-error: true
         run: |
           set -uo pipefail
-          echo "== runner"; uname -a; cat /sys/module/amdgpu/version 2>/dev/null || echo "amdgpu version: n/a"
-          for f in /boot/config-$(uname -r) /proc/config.gz; do
-            [ -e "$f" ] && { echo "$f:"; (zcat -f "$f" | grep -E 'CONFIG_(DMABUF_MOVE_NOTIFY|PCI_P2PDMA|HSA_AMD_P2P)[= ]'); }
-          done
-          docker exec -w /workspace aiter_test bash -c '
-            echo "== container"; uname -r; cat /sys/module/amdgpu/version 2>/dev/null; cat /opt/rocm/.info/version 2>/dev/null
-            python3 -c "import torch, mori; print(\"torch\", torch.__version__, \"mori\", mori.__version__)"
-            hipcc -O3 --offload-arch=gfx950 .github/scripts/vmm_peer_probe.cpp -o /tmp/vmm_peer_probe &&
-              for o in 1 3; do /tmp/vmm_peer_probe $o 0 2; done
-          ' 2>&1 | tee mori_diag_env.log
-          docker exec -w /workspace aiter_test bash .github/scripts/mori_gpu_diag.sh info > mori_diag_gpu.log 2>&1
-          grep -vE "^\s*$" mori_diag_gpu.log | head -n 400
-          for r in 1 2 3 4; do
-            cases="shmem ep cco_sdma cco_window"
-            case $r in 2|3) cases="cco_window" ;; esac
-            echo "==== diag round ${r}: ${cases}"
-            docker exec -w /workspace aiter_test bash .github/scripts/mori_gpu_diag.sh snap /tmp/xgmi_a.json
+          S=.github/scripts
+          round() {  # round <n> <cases...>
+            local r=$1
+            shift
+            echo "==== diag round ${r}: $*"
+            docker exec -w /workspace aiter_test python3 $S/mori_xgmi_check.py snap /tmp/xgmi_a.json
             docker exec -w /workspace -e MORI_SMOKE_DIAG=1 aiter_test \
-              timeout 10m python3 op_tests/multigpu_tests/test_mori_smoke.py --cases ${cases} \
+              timeout 10m python3 op_tests/multigpu_tests/test_mori_smoke.py --cases "$@" \
               > mori_diag_${r}.log 2>&1
-            echo "exit $?"
-            docker exec -w /workspace aiter_test bash .github/scripts/mori_gpu_diag.sh snap /tmp/xgmi_b.json
-            echo "XGMI traffic during round ${r}:"
-            docker exec -w /workspace aiter_test bash .github/scripts/mori_gpu_diag.sh delta /tmp/xgmi_a.json /tmp/xgmi_b.json | tee -a mori_diag_${r}.log | head -n 150
-            grep -E "^\[diag|load from rank|mori smoke FAILED|^  (shmem|ep|cco_sdma|cco_window) |ccoMemImport|ccoWindowRegister|data offset|Error|error" mori_diag_${r}.log | head -150
-          done
-          cat mori_diag_env.log mori_diag_gpu.log mori_diag_[0-9].log >> latest_test.log
+            echo "exit $?" | tee -a mori_diag_${r}.log
+            docker exec -w /workspace aiter_test python3 $S/mori_xgmi_check.py snap /tmp/xgmi_b.json
+            echo "XGMI/PCIe counters during round ${r}:" >> mori_diag_${r}.log
+            docker exec -w /workspace aiter_test python3 $S/mori_xgmi_check.py delta /tmp/xgmi_a.json /tmp/xgmi_b.json \
+              >> mori_diag_${r}.log 2>&1
+            grep -E "^\[diag|load from rank|mori smoke FAILED|^  (shmem|ep|cco_sdma|cco_window) |ccoMemImport|ccoWindowRegister|data offset|Error|error|counters changed" \
+              mori_diag_${r}.log | head -n 150
+          }
+          round 1 cco_window
+          round 2 shmem ep cco_sdma cco_window
+          round 3 cco_window
+          round 4 shmem ep cco_sdma cco_window
+          echo "==== runner"
+          bash $S/mori_gpu_diag.sh host > mori_diag_runner.log 2>&1
+          cat mori_diag_runner.log
+          docker exec -w /workspace aiter_test bash -c '
+            S=.github/scripts
+            echo "==== container"
+            bash $S/mori_gpu_diag.sh host
+            python3 -c "import torch, mori; print(\"torch\", torch.__version__, \"mori\", mori.__version__)"
+            echo "==== known issue 1: VMM peer placement probe, every GPU as owner"
+            hipcc -O3 --offload-arch=gfx950 $S/vmm_peer_probe.cpp -o /tmp/vmm_peer_probe &&
+              for o in 0 1 2 3 4 5 6 7; do p=0; [ $o = 0 ] && p=1; /tmp/vmm_peer_probe $o $p 2; done
+            echo "==== XGMI: reported, then measured"
+            hipcc -O3 --offload-arch=gfx950 $S/mori_p2p_bw.cpp -o /tmp/mori_p2p_bw &&
+              python3 $S/mori_xgmi_check.py check /tmp/mori_p2p_bw
+          ' > mori_diag_host.log 2>&1
+          cat mori_diag_host.log
+          docker exec -w /workspace aiter_test bash $S/mori_gpu_diag.sh info > mori_diag_gpu.log 2>&1
+          grep -vE "^\s*$" mori_diag_gpu.log | head -n 400
+          round 5 cco_window
+          cat mori_diag_runner.log mori_diag_host.log mori_diag_gpu.log mori_diag_[0-9].log >> latest_test.log
 
       - name: Mori smoke test
         timeout-minutes: 30
