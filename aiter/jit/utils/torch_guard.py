@@ -3,10 +3,15 @@
 import importlib
 import types
 from collections.abc import Callable
-from typing import Any, Union, get_args, get_origin
+from typing import Any, NamedTuple, Union, get_args, get_origin
 
 from packaging import version
 from packaging.version import Version
+
+try:
+    import torch as _torch
+except ImportError:  # documentation builds import this module without torch
+    _torch = None
 
 aiter_lib = None
 _host_scalar_ops_real = False
@@ -33,6 +38,19 @@ def run_python_ops_for_real(enabled: bool) -> bool:
     global _python_ops_real
     previous = _python_ops_real
     _python_ops_real = enabled
+    return previous
+
+
+_eager_direct = True
+
+
+def call_eager_bodies_directly(enabled: bool) -> bool:
+    """Let ops registered with ``direct_eager=True`` run their body without the
+    torch.ops dispatch on a plain eager call (on by default). Returns the
+    previous setting; tests turn it off to compare with the dispatch."""
+    global _eager_direct
+    previous = _eager_direct
+    _eager_direct = enabled
     return previous
 
 
@@ -233,12 +251,149 @@ def generate_schema(func, mutates_args: list[str] | str = "unknown") -> str:
     return schema
 
 
+# Tensor types whose ops dispatch only as a plain tensor's would: torch.Tensor and
+# subclasses that leave __torch_dispatch__ alone. Filled in as types are seen.
+_plain_tensor_types: dict[type, bool] = {}
+
+
+def _plain_tensor_type(cls: type) -> bool:
+    ok = _plain_tensor_types.get(cls)
+    if ok is None:
+        ok = issubclass(cls, _torch.Tensor) and (
+            cls.__torch_dispatch__ is _torch.Tensor.__torch_dispatch__
+        )
+        _plain_tensor_types[cls] = ok
+    return ok
+
+
+def plain_eager(tensors: tuple) -> bool:
+    """Whether dispatching a call on ``tensors`` (None entries ignored) would
+    hand them to the op's own body: no dispatch mode, torch-function mode,
+    functorch transform or jit trace is active, every tensor is a plain one on
+    a CPU or GPU device (a meta tensor goes to the op's fake), and autograd
+    would record nothing. A subclass that overrides only ``__torch_function__``
+    is caught by ``_has_torch_function``."""
+    C = _torch._C
+    if (
+        C._len_torch_dispatch_stack()
+        or C._are_functorch_transforms_active()
+        or C._is_tracing()
+        or C._has_torch_function(tensors)
+    ):
+        return False
+    known = _plain_tensor_types.get
+    grad = C.is_grad_enabled()
+    for t in tensors:
+        if t is None:
+            continue
+        if not (known(type(t)) or _plain_tensor_type(type(t))):
+            return False
+        if not (t.is_cuda or t.is_cpu) or (grad and t.requires_grad):
+            return False
+    return True
+
+
+class EagerArgs(NamedTuple):
+    """How a registered op's schema treats its arguments, for a caller that
+    runs the op's body (``_eager_body``) directly instead of dispatching.
+
+    Dispatch converts some scalars before the body sees them: an int for a
+    float parameter arrives as a float, an ``IntEnum`` or a bool for an int as
+    an int, an int for a bool as a bool, a one-element tensor as a number, and
+    a float for an int is rejected. ``exact`` holds, for each scalar
+    parameter, the types that arrive unchanged.
+    """
+
+    name: str  # "aiter::<op>", the name the dispatcher profiles the op under
+    tensors: tuple[str, ...]  # tensor parameters, in signature order
+    scalars: tuple[str, ...]  # all other parameters, in signature order
+    exact: tuple[frozenset[type], ...]
+    defaults: tuple  # what the body uses for an omitted scalar
+    params: tuple[str, ...]  # every parameter, in signature order
+
+    def exact_scalars(self, kwargs: dict) -> bool:
+        """Whether every scalar of a call with keyword arguments ``kwargs``
+        reaches the body as the op would pass it."""
+        return all(
+            map(
+                frozenset.__contains__,
+                self.exact,
+                map(type, map(kwargs.get, self.scalars, self.defaults)),
+            )
+        )
+
+    def plain_call(self, args: tuple, kwargs: dict) -> bool:
+        """Whether dispatching ``op(*args, **kwargs)`` would only call the body
+        with these same arguments: its tensors are `plain_eager` and its
+        scalars `exact_scalars`."""
+        call = dict(zip(self.params, args))
+        if kwargs:
+            call.update(kwargs)
+        return plain_eager(tuple(map(call.get, self.tensors))) and self.exact_scalars(
+            call
+        )
+
+
+# Default of a parameter that has none: its type is in no `exact` set.
+_REQUIRED = object()
+
+
+def _eager_args(schema, sig) -> EagerArgs | None:
+    """``EagerArgs`` of an op registered with ``schema`` for a body with
+    signature ``sig``. None when a parameter is missing from the schema, or
+    when torch does not expose the real argument types (without them a
+    ScalarType parameter reads as an int)."""
+    exact_of_kind = {
+        "FloatType": frozenset((float,)),
+        "IntType": frozenset((int,)),
+        "SymIntType": frozenset((int,)),
+        "BoolType": frozenset((bool,)),
+        "StringType": frozenset((str,)),
+        "ScalarTypeType": frozenset((_torch.dtype,)),
+    }
+    arguments = {argument.name: argument for argument in schema.arguments}
+    tensors, scalars, exact, defaults = [], [], [], []
+    for name, param in sig.parameters.items():
+        real_type = getattr(arguments.get(name), "real_type", None)
+        if real_type is None:
+            return None
+        optional = real_type.kind() == "OptionalType"
+        base = real_type.getElementType() if optional else real_type
+        if base.kind() == "TensorType":
+            tensors.append(name)
+            continue
+        types = exact_of_kind.get(base.kind(), frozenset())
+        scalars.append(name)
+        exact.append(types | {type(None)} if optional else types)
+        defaults.append(_REQUIRED if param.default is param.empty else param.default)
+    return EagerArgs(
+        schema.name,
+        tuple(tensors),
+        tuple(scalars),
+        tuple(exact),
+        tuple(defaults),
+        tuple(sig.parameters),
+    )
+
+
 def torch_compile_guard(
     mutates_args: list[str] | str = "unknown",
     device: str = "cpu",
     calling_func_: Callable[..., Any] | None = None,
     gen_fake: Callable[..., Any] | None = None,
+    direct_eager: bool = False,
 ):
+    """Register ``func`` as the custom op ``aiter::<name>`` and return a
+    wrapper that dispatches to it, so ``torch.compile`` records one opaque op.
+
+    With ``direct_eager``, the wrapper calls ``func`` itself, without the
+    dispatch, when nothing is compiling and ``EagerArgs.plain_call`` shows the
+    dispatch would only hand ``func`` the same arguments. A profiler then sees
+    a scope of the op's name instead of the op. The ops registered here have no
+    autograd formula and their dispatch bumps no version counter, so the direct
+    call leaves out nothing else. ``call_eager_bodies_directly`` turns it off.
+    """
+
     def decorator(func):
         # In core.py, we calling wrapper, but actually we need use aiter.op func
         calling_func = calling_func_ if calling_func_ is not None else func
@@ -338,10 +493,23 @@ def torch_compile_guard(
         loadName = calling_func.__name__
         # A bound C++ function arrives through calling_func_; its func is a stub.
         python_body = calling_func_ is None
+        # EagerArgs of an op registered here with direct_eager, else None.
+        direct = None
 
         def wrapper_custom(*args, **kwargs):
             if python_body and _python_ops_real:
                 return func(*args, **kwargs)
+            if (
+                direct is not None
+                and not torch.compiler.is_compiling()
+                and _eager_direct
+                and direct.plain_call(args, kwargs)
+            ):
+                if not torch.autograd._profiler_enabled():
+                    return func(*args, **kwargs)
+                # What the dispatcher would have recorded the call under.
+                with torch.autograd.profiler.record_function(direct.name):
+                    return func(*args, **kwargs)
             result = (
                 getattr(torch.ops.aiter, f"{loadName}")(*args, **kwargs)
                 if input_is_tensor
@@ -415,9 +583,16 @@ def torch_compile_guard(
             aiter_lib._register_fake(f"{loadName}", fake_func)
             # The op dispatches to this very body, so a caller already running
             # inside another aiter custom op may call it directly and skip the
-            # second torch.ops dispatch. Set only when this decorator registered
-            # the op: a pre-existing registration may run a different body.
+            # second torch.ops dispatch, and another caller may where
+            # _eager_args shows the dispatch would pass the same arguments. Set
+            # only when this decorator registered the op: a pre-existing
+            # registration may run a different body.
             wrapper_custom._eager_body = func
+            wrapper_custom._eager_args = _eager_args(
+                getattr(torch.ops.aiter, loadName).default._schema, sig
+            )
+            if direct_eager:
+                direct = wrapper_custom._eager_args
 
         return _as_public(wrapper_custom)
 

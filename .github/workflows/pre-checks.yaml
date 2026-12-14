@@ -47,6 +47,25 @@ jobs:
         # it -- a third-party import in aiter/plugin turns this red.
         run: python3 -m pytest -q tests/test_plugin.py tests/test_plugin_cli.py tests/test_plugin_contracts.py tests/test_plugin_discovery.py tests/test_plugin_overhead.py
 
+  eager-direct:
+    name: Direct Eager Op Calls
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+      - name: Set up Python environment
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        # CPU torch, in a job of its own: the provider-interface job above runs
+        # without torch on purpose. The test's toy ops need no AITER build.
+        run: |
+          pip3 install pytest==8.3.4
+          pip3 install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+      - name: Run the direct eager op call tests
+        run: python3 -m pytest -q tests/test_eager_direct.py
+
   heavy-ci-gate:
     name: Heavy CI Gate Script
     runs-on: ubuntu-latest

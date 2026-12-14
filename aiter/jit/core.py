@@ -2429,6 +2429,7 @@ def compile_ops(
     gen_fake: Callable[..., Any] | None = None,
     ffi_type: str = "pybind",
     develop: bool = False,
+    direct_eager: bool = False,
 ):
     def decorator(func):
         loadName = fc_name if fc_name is not None else func.__name__
@@ -2440,7 +2441,9 @@ def compile_ops(
             def ctypes_wrapper(*args, **kwargs):
                 return ctypes_caller(*args, **kwargs)
 
-            @torch_compile_guard(device="cuda", calling_func_=func)
+            @torch_compile_guard(
+                device="cuda", calling_func_=func, direct_eager=direct_eager
+            )
             def ctypes_custom_wrapper(*args, **kwargs):
                 return ctypes_wrapper(*args, **kwargs)
 
@@ -2448,10 +2451,30 @@ def compile_ops(
 
         elif ffi_type == "pybind":
             func.arg_checked = False
+            # (module, bound entry) once loaded without build arguments; reused
+            # while that module is still the registered one, so a rebuild or a
+            # tuner clearing the registry looks the entry up again.
+            bound = None
 
             @functools.wraps(func)
             def wrapper(*args, custom_build_args=None, **kwargs):
+                if (
+                    bound is not None
+                    and custom_build_args is None
+                    and not AITER_REBUILD
+                    and __mds.get(_md_name) is bound[0]
+                ):
+                    module, op = bound
+                    md_name = _md_name
+                else:
+                    module, op, md_name = lookup(args, kwargs, custom_build_args)
+                    if op is None:
+                        return None
+                return call(module, op, md_name, args, kwargs)
 
+            def lookup(args, kwargs, custom_build_args):
+                nonlocal bound
+                cacheable = gen_func is None and custom_build_args is None
                 if custom_build_args is None:
                     custom_build_args = {}
                 md_name = _md_name
@@ -2520,11 +2543,14 @@ def compile_ops(
                     if md_name not in __mds:
                         __mds[md_name] = module
 
-                if isinstance(module, types.ModuleType):
-                    op = getattr(module, loadName)
-                else:
-                    return None
+                if not isinstance(module, types.ModuleType):
+                    return None, None, md_name
+                op = getattr(module, loadName)
+                if cacheable:
+                    bound = (module, op)
+                return module, op, md_name
 
+            def call(module, op, md_name, args, kwargs):
                 def check_args():
                     import inspect
                     import re
@@ -2737,7 +2763,12 @@ def compile_ops(
                     module._set_current_hip_stream(raw_stream(current_device()))
                 return op(*args, **kwargs)
 
-            @torch_compile_guard(device="cuda", gen_fake=gen_fake, calling_func_=func)
+            @torch_compile_guard(
+                device="cuda",
+                gen_fake=gen_fake,
+                calling_func_=func,
+                direct_eager=direct_eager,
+            )
             def custom_wrapper(*args, **kwargs):
                 return wrapper(*args, **kwargs)
 

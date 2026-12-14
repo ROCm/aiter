@@ -1,0 +1,335 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Direct eager calls of ``torch_compile_guard(direct_eager=True)`` ops.
+
+Such an op runs its body without the torch.ops dispatch only where the dispatch
+would just hand the body the same arguments. Each term of that decision has a
+case here that fails when the term is removed. The path a call took is read from
+the profiler: a dispatched op is a dispatcher event, a direct call only a user
+annotation under the op's name. Needs torch, not a built AITER: the ops are
+toys that run on CPU.
+"""
+
+import enum
+import functools
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch.overrides import TorchFunctionMode
+from torch.profiler import ProfilerActivity, profile
+from torch.utils._python_dispatch import TorchDispatchMode
+
+from aiter import plugin
+from aiter.jit.utils import torch_guard
+from aiter.jit.utils.torch_guard import torch_compile_guard
+
+SEEN = {}
+
+
+def _probe_fake(x, w=None, f=1.0, i=0, b=False, d=None):
+    return torch.empty_like(x)
+
+
+# A fake of its own, so a call that reached the fake leaves SEEN empty.
+@torch_compile_guard(gen_fake=_probe_fake, direct_eager=True)
+def _direct_probe(
+    x: torch.Tensor,
+    w: torch.Tensor | None = None,
+    f: float = 1.0,
+    i: int = 0,
+    b: bool = False,
+    d: torch.dtype | None = None,
+) -> torch.Tensor:
+    SEEN.update(f=f, i=i, b=b, d=d)
+    return x * f if w is None else x * w * f
+
+
+@torch_compile_guard()
+def _direct_off_probe(x: torch.Tensor) -> torch.Tensor:
+    return x + 1
+
+
+def _bound_stub(x: torch.Tensor, k: int = 1) -> torch.Tensor: ...
+
+
+# The shape compile_ops gives a bound C++ entry: the schema comes from the stub.
+@torch_compile_guard(calling_func_=_bound_stub, direct_eager=True)
+def _direct_bound_probe(x, k=1):
+    return x * k
+
+
+@functools.cache
+def _routed_probe():
+    """A routed probe op, registered on first use: a route registered while this
+    module imports would join the routes plugin._reset_for_testing keeps for
+    the rest of the session."""
+
+    @torch_compile_guard(direct_eager=True)
+    @plugin.route(op="_direct_routed_probe")
+    def _direct_routed_probe(x: torch.Tensor) -> torch.Tensor:
+        return x + 2
+
+    return _direct_routed_probe
+
+
+PROBES = ("aiter::_direct_probe", "aiter::_direct_off_probe")
+PROBES += ("aiter::_direct_bound_probe", "aiter::_direct_routed_probe")
+
+
+def _dispatches(fn):
+    """``fn()``'s result, and how many times the dispatcher ran a probe op."""
+    with profile(activities=[ProfilerActivity.CPU]) as prof:
+        result = fn()
+    calls = sum(
+        e.name in PROBES and not getattr(e, "is_user_annotation", False)
+        for e in prof.events()
+    )
+    return result, calls
+
+
+def _x():
+    return torch.arange(4, dtype=torch.float32)
+
+
+def test_a_plain_call_runs_the_body_without_dispatch():
+    x = _x()
+    y, calls = _dispatches(lambda: _direct_probe(x, None, 2.0))
+    assert calls == 0
+    assert torch.equal(y, x * 2)
+    y, calls = _dispatches(lambda: _direct_bound_probe(x, 3))
+    assert calls == 0
+    assert torch.equal(y, x * 3)
+
+
+def test_the_direct_call_profiles_under_the_op_name():
+    with profile(activities=[ProfilerActivity.CPU]) as prof:
+        _direct_probe(_x())
+    names = [e.name for e in prof.events() if getattr(e, "is_user_annotation", 0)]
+    assert "aiter::_direct_probe" in names
+
+
+def test_an_op_that_does_not_opt_in_dispatches():
+    _, calls = _dispatches(lambda: _direct_off_probe(_x()))
+    assert calls == 1
+
+
+def test_the_switch_turns_the_direct_call_off():
+    previous = torch_guard.call_eager_bodies_directly(False)
+    try:
+        _, calls = _dispatches(lambda: _direct_probe(_x()))
+    finally:
+        torch_guard.call_eager_bodies_directly(previous)
+    assert calls == 1
+
+
+def test_torch_compile_records_the_op():
+    targets = []
+
+    def backend(gm, example_inputs):
+        targets.extend(str(node.target) for node in gm.graph.nodes)
+        return gm.forward
+
+    torch._dynamo.reset()
+    x = _x()
+    y = torch.compile(lambda t: _direct_probe(t, None, 2.0), backend=backend)(x)
+    assert torch.equal(y, x * 2)
+    assert "aiter._direct_probe" in targets
+
+
+def test_switching_after_compile_does_not_recompile():
+    torch._dynamo.reset()
+    compiled = torch.compile(lambda t: _direct_probe(t), backend="eager")
+    compiled(_x())
+    previous = torch_guard.call_eager_bodies_directly(not torch_guard._eager_direct)
+    try:
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            compiled(_x())
+    finally:
+        torch_guard.call_eager_bodies_directly(previous)
+
+
+def test_a_dispatch_mode_sees_the_op():
+    seen = []
+
+    class Record(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            seen.append(str(func))
+            return func(*args, **(kwargs or {}))
+
+    with Record():
+        _direct_probe(_x())
+    assert "aiter._direct_probe.default" in seen
+
+
+def test_a_torch_function_mode_keeps_the_dispatch():
+    class Passthrough(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            return func(*args, **(kwargs or {}))
+
+    with Passthrough():
+        _, calls = _dispatches(lambda: _direct_probe(_x()))
+    assert calls == 1
+
+
+def test_fake_tensors_reach_the_fake():
+    SEEN.clear()
+    with FakeTensorMode():
+        y = _direct_probe(torch.empty(4))
+    assert isinstance(y, FakeTensor) and not SEEN
+    # Outside their mode too: a FakeTensor overrides __torch_dispatch__.
+    y = _direct_probe(y)
+    assert isinstance(y, FakeTensor) and not SEEN
+
+
+def test_a_meta_tensor_reaches_the_fake():
+    SEEN.clear()
+    y, calls = _dispatches(lambda: _direct_probe(torch.empty(4, device="meta")))
+    assert calls == 1 and y.is_meta and not SEEN
+
+
+def test_a_tensor_with_its_own_torch_function_keeps_the_dispatch():
+    class Logged(torch.Tensor):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            return super().__torch_function__(func, types, args, kwargs or {})
+
+    _, calls = _dispatches(lambda: _direct_probe(_x().as_subclass(Logged)))
+    assert calls == 1
+
+
+def test_vmap_keeps_the_dispatch():
+    plain = []
+    torch.vmap(lambda t: plain.append(torch_guard.plain_eager((t,))) or t)(
+        torch.ones(2, 3)
+    )
+    assert plain == [False]
+
+
+def test_jit_trace_records_the_op():
+    traced = torch.jit.trace(lambda t: _direct_probe(t, None, 2.0), (_x(),))
+    assert "aiter::_direct_probe" in str(traced.graph)
+
+
+def test_autograd_keeps_the_dispatch_unless_grad_is_off():
+    w = torch.nn.Parameter(torch.ones(4))
+    _, calls = _dispatches(lambda: _direct_probe(_x(), w))
+    assert calls == 1
+    with torch.no_grad():
+        _, calls = _dispatches(lambda: _direct_probe(_x(), w))
+    assert calls == 0
+    with torch.inference_mode():
+        _, calls = _dispatches(lambda: _direct_probe(_x(), w))
+    assert calls == 0
+
+
+class _Tile(enum.IntEnum):
+    M32 = 32
+
+
+@pytest.mark.parametrize(
+    "name, value, arrives_as",
+    [
+        ("f", 2, float),  # an int for a float
+        ("f", torch.tensor(0.5), float),  # a one-element tensor
+        ("i", _Tile.M32, int),  # an IntEnum
+        ("i", True, int),  # a bool for an int
+        ("b", 1, bool),  # an int for a bool
+        ("i", 2.0, None),  # a float for an int: rejected
+    ],
+)
+def test_a_scalar_dispatch_would_convert_keeps_the_dispatch(name, value, arrives_as):
+    SEEN.clear()
+    if arrives_as is None:
+        with pytest.raises(RuntimeError):
+            _direct_probe(_x(), **{name: value})
+        return
+    _, calls = _dispatches(lambda: _direct_probe(_x(), **{name: value}))
+    assert calls == 1 and type(SEEN[name]) is arrives_as
+    # Positionally too: the call binds its arguments by the signature.
+    order = ("x", "w", "f", "i", "b", "d")
+    call = [_x(), None, 1.0, 0, False, None]
+    call[order.index(name)] = value
+    _, calls = _dispatches(lambda: _direct_probe(*call))
+    assert calls == 1 and type(SEEN[name]) is arrives_as
+
+
+def test_exact_scalars_reach_the_body_unchanged():
+    SEEN.clear()
+    call = {"f": 1.5, "i": 2, "b": True, "d": torch.bfloat16}
+    _, calls = _dispatches(lambda: _direct_probe(_x(), **call))
+    assert calls == 0
+    assert {k: (type(v), v) for k, v in SEEN.items()} == {
+        k: (type(v), v) for k, v in call.items()
+    }
+
+
+def test_the_split_follows_the_schema():
+    args = _direct_probe._eager_args
+    assert args.name == "aiter::_direct_probe"
+    assert args.params == ("x", "w", "f", "i", "b", "d")
+    assert args.tensors == ("x", "w")
+    assert args.scalars == ("f", "i", "b", "d")
+    assert args.exact == (
+        frozenset({float}),
+        frozenset({int}),
+        frozenset({bool}),
+        frozenset({torch.dtype, type(None)}),
+    )
+    assert _direct_bound_probe._eager_args.params == ("x", "k")
+
+
+@pytest.fixture
+def provider():
+    """A provider that serves _direct_routed_probe with -1s while ``serve``,
+    and the probe, routed only while the fixture lasts."""
+
+    class Provider:
+        name = "eager-direct-test"
+        api_versions = (plugin.API_VERSION,)
+        op_versions = ("_direct_routed_probe",)
+        serve = True
+
+        def select(self, op, args, kwargs):
+            if not self.serve:
+                return None
+            return plugin.KernelCandidate(
+                provider=self.name,
+                kernel_id="minus-ones",
+                artifact_digest="sha256:0",
+                run=lambda x: torch.full_like(x, -1.0),
+            )
+
+    class EntryPoint:
+        name = Provider.name
+
+        def load(self):
+            return instance
+
+    instance = Provider()
+    entry_points = plugin._entry_points
+    plugin._entry_points = lambda: (EntryPoint(),)
+    plugin._reset_for_testing()
+    try:
+        yield instance, _routed_probe()
+    finally:
+        plugin._entry_points = entry_points
+        plugin._reset_for_testing()
+
+
+def test_a_routed_op_decides_its_route_once_on_the_direct_call(provider):
+    provider, probe = provider
+    x = _x()
+    plugin.configure(enable=(provider.name,), source="test_eager_direct")
+    y, calls = _dispatches(lambda: probe(x))
+    assert calls == 0 and bool((y == -1).all())
+    assert plugin.last_decision().route == "provider"
+    provider.serve = False
+    y, calls = _dispatches(lambda: probe(x))
+    assert calls == 0 and torch.equal(y, x + 2)
+    assert plugin.last_decision().route == "native"
+    plugin.configure(enable=(), source="test_eager_direct")
+    y, calls = _dispatches(lambda: probe(x))
+    assert calls == 0 and torch.equal(y, x + 2)

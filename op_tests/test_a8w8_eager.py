@@ -1,18 +1,20 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Eager fast paths of `gemm_a8w8_bpreshuffle` and `per_token_quant_hip`.
+"""Direct eager calls of `gemm_a8w8_bpreshuffle` and `per_token_quant_hip`.
 
-Outside torch.compile, a bpreshuffle GEMM that runs a CK kernel and a dynamic
-per-token quant call their pybind entries directly instead of the
-aiter::gemm_a8w8_bpreshuffle(_ck) and aiter::per_token_quant_hip /
-dynamic_per_token_scaled_quant custom ops. They must give the custom ops' bits,
-and every call those ops may treat differently must still reach them. Which
-path ran is read from the profiler: each custom-op call is a dispatcher event,
-and the fast paths record none.
+Both ops, and the inner ops their bodies call (gemm_a8w8_bpreshuffle_ck and
+_cktile, dynamic_per_token_scaled_quant), are registered with
+``direct_eager=True``: on a plain eager call each runs its body without the
+torch.ops dispatch. This checks on GPU that the direct calls give the
+dispatched calls' bits, that every call the dispatch treats differently still
+dispatches, and times both. A dispatched call is a dispatcher event in the
+profiler, a direct one only a user annotation under the op's name. The "op"
+arm is the same call with the direct calls turned off
+(`call_eager_bodies_directly(False)`), which is the path before this change.
 
 Tensors are created with an explicit device: `torch.set_default_device` is a
-TorchFunctionMode, under which every call takes the custom ops.
+TorchFunctionMode, under which every call dispatches.
 """
 
 import argparse
@@ -36,14 +38,22 @@ import aiter
 import aiter.ops.gemm_op_a8w8 as gop
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.torch_guard import call_eager_bodies_directly
 from aiter.ops import quant
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 BF16, FP16, FP8, I8 = dtypes.bf16, dtypes.fp16, dtypes.fp8, dtypes.i8
 SUPPORTED_GFX = ["gfx942", "gfx950"]
-CUSTOM_OPS = ("aiter::gemm_a8w8_bpreshuffle", "aiter::per_token_quant_hip")
+CUSTOM_OPS = (
+    "aiter::gemm_a8w8_bpreshuffle",
+    "aiter::gemm_a8w8_bpreshuffle_ck",
+    "aiter::gemm_a8w8_bpreshuffle_cktile",
+    "aiter::per_token_quant_hip",
+    "aiter::dynamic_per_token_scaled_quant",
+)
 CK = {"libtype": "ck", "splitK": 0}
+CKTILE = {"libtype": "cktile", "splitK": 0}
 CONFIGS = {"ck row": CK, "no row": None}
 
 
@@ -55,7 +65,7 @@ def _rand(*shape, dtype=BF16, scale=1.0):
 def _routed(rows):
     """Serve the (M, N, K) of ``rows`` from ``rows``, None meaning no tuned row.
 
-    Installed over `get_GEMM_config_with_quant_type`, which both paths call
+    Installed over `get_GEMM_config_with_quant_type`, which the op body calls
     through the module on every call; other shapes keep the tuned lookup.
     """
     real = gop.get_GEMM_config_with_quant_type
@@ -73,35 +83,43 @@ def _routed(rows):
         gop.get_GEMM_config_with_quant_type = real
 
 
+@contextlib.contextmanager
+def _dispatching():
+    """Calls inside take every op through the torch.ops dispatch."""
+    previous = call_eager_bodies_directly(False)
+    try:
+        yield
+    finally:
+        call_eager_bodies_directly(previous)
+
+
+def _dispatched(fn):
+    """``fn()`` with the direct calls turned off."""
+    with _dispatching():
+        return fn()
+
+
 def _custom_op_calls(fn):
     """``fn()``, and how many custom-op calls the dispatcher saw while it ran;
     an exception ``fn`` raises is returned in place of its result."""
     with profile(activities=[ProfilerActivity.CPU]) as prof:
         try:
             result = fn()
-        except (AssertionError, RuntimeError, ValueError) as e:
+        except (AssertionError, RuntimeError, ValueError, NotImplementedError) as e:
             result = e
-    return result, sum(e.name in CUSTOM_OPS for e in prof.events())
+    calls = sum(
+        e.name in CUSTOM_OPS and not getattr(e, "is_user_annotation", False)
+        for e in prof.events()
+    )
+    return result, calls
 
 
 def _gemm(xq, wq, x_scale, w_scale, **kwargs):
     return gop.gemm_a8w8_bpreshuffle(xq, wq, x_scale, w_scale, **kwargs)
 
 
-def _gemm_op(xq, wq, x_scale, w_scale, dtype=BF16):
-    """The custom-op path, called through the dispatcher."""
-    return torch.ops.aiter.gemm_a8w8_bpreshuffle(
-        xq, wq, x_scale, w_scale, None, dtype, False
-    )
-
-
 def _quant(x, quant_dtype=FP8, **kwargs):
     return quant.per_token_quant_hip(x, quant_dtype=quant_dtype, **kwargs)
-
-
-def _quant_op(x, quant_dtype=FP8, num_rows=None):
-    """The custom-op path, called through the dispatcher."""
-    return torch.ops.aiter.per_token_quant_hip(x, None, quant_dtype, num_rows, 1)
 
 
 def _weight(n, k):
@@ -111,7 +129,7 @@ def _weight(n, k):
 
 
 def _inputs(m, n, k):
-    xq, x_scale = _quant_op(_rand(m, k))
+    xq, x_scale = _quant(_rand(m, k))
     wq, w_scale, w = _weight(n, k)
     return xq, wq, x_scale, w_scale, w
 
@@ -122,17 +140,32 @@ def _gemm_reference(xq, w, x_scale, w_scale, dtype):
 
 
 def _check_bits(y, op_call, what):
-    """``y`` must be the custom op's bits wherever its kernel is reproducible;
-    returns whether the bits were compared."""
-    samples = [op_call() for _ in range(2)]
+    """``y`` must be the dispatched call's bits wherever its kernel is
+    reproducible; returns whether the bits were compared."""
+    samples = [_dispatched(op_call) for _ in range(2)]
     if torch.equal(samples[0], samples[1]) and not torch.equal(y, samples[0]):
         # Two agreeing samples do not make a kernel reproducible.
-        samples += [op_call() for _ in range(4)]
+        samples += [_dispatched(op_call) for _ in range(4)]
     exact = all(torch.equal(s, samples[0]) for s in samples[1:])
     if exact:
         differ = int((y != samples[0]).sum())
-        assert differ == 0, f"{what}: {differ} elements differ from the custom op"
+        assert differ == 0, f"{what}: {differ} elements differ from the dispatch"
     return exact
+
+
+def _same_outcome(fn, what):
+    """``fn()`` direct and dispatched: the same exception, or the same bits.
+    Returns the direct call's custom-op calls and whether bits were compared."""
+    direct, calls = _custom_op_calls(fn)
+    try:
+        dispatched = _dispatched(fn)
+    except (AssertionError, RuntimeError, ValueError, NotImplementedError) as e:
+        dispatched = e
+    if isinstance(direct, Exception) or isinstance(dispatched, Exception):
+        assert type(direct) is type(dispatched), f"{what}: {direct!r} vs {dispatched!r}"
+        assert str(direct) == str(dispatched), f"{what}: {direct} vs {dispatched}"
+        return calls, None
+    return calls, _check_bits(direct, fn, what)
 
 
 def _same_quant(a, b):
@@ -166,18 +199,20 @@ def _host_us(fn, iters=50):
 
 
 # Each arm is timed four times, in ABBA order twice, so that neither arm is
-# always the one timed first; the tables report the medians.
+# always the one timed first; the tables report the medians. The "op" arm runs
+# with the direct calls turned off, the "eager" arm with them on.
 TIMING_ORDER = ("op", "eager", "eager", "op") * 2
 
 
-def _time(candidates, what):
+def _time(fn, what):
     """Median device us (`run_perftest`) and host us (`_host_us`) per call of
-    each arm of ``candidates`` over `TIMING_ORDER`; each device time is logged."""
-    runs = {name: ([], []) for name in candidates}
+    ``fn`` in each arm over `TIMING_ORDER`; each device time is logged."""
+    runs = {"op": ([], []), "eager": ([], [])}
     for name in TIMING_ORDER:
         device, host = runs[name]
-        device.append(run_perftest(candidates[name])[1])
-        host.append(_host_us(candidates[name]))
+        with _dispatching() if name == "op" else contextlib.nullcontext():
+            device.append(run_perftest(fn)[1])
+            host.append(_host_us(fn))
     aiter.logger.info(
         "%s: device us per run %s",
         what,
@@ -191,33 +226,33 @@ def _time(candidates, what):
 
 def _row(case, calls, custom_op, bitwise=None):
     """A row of the path table: the call reached a custom op iff ``custom_op``."""
-    path = "custom op" if calls else "fast path"
-    assert bool(calls) == custom_op, f"{case}: took the {path}"
+    path = "custom op" if calls else "direct"
+    assert bool(calls) == custom_op, f"{case}: took the {path} path"
     return {"case": case, "path": path, "custom-op calls": calls, "bitwise": bitwise}
 
 
 @benchmark()
 def test_gemm(m, n, k, dtype, config):
-    """The GEMM fast path against the custom op, for a CK row or no row."""
+    """The direct GEMM against the dispatched one, for a CK row or no row."""
     xq, wq, x_scale, w_scale, w = _inputs(m, n, k)
-    candidates = {
-        "op": lambda: _gemm_op(xq, wq, x_scale, w_scale, dtype),
-        "eager": lambda: _gemm(xq, wq, x_scale, w_scale, dtype=dtype),
-    }
+
+    def call():
+        return _gemm(xq, wq, x_scale, w_scale, dtype=dtype)
+
     ref = _gemm_reference(xq, w, x_scale, w_scale, dtype)
     flops = 2 * m * n * k
     nbytes = (m * k + n * k) * xq.element_size() + m * n * ref.element_size()
     ret = {"gfx": get_gfx_runtime()}
     with _routed({(m, n, k): CONFIGS[config]}):
-        y, calls = _custom_op_calls(candidates["eager"])
-        assert calls == 0, f"{m}x{n}x{k}: the call reached the custom op"
+        y, calls = _custom_op_calls(call)
+        assert calls == 0, f"{m}x{n}x{k}: the call reached a custom op"
         assert y.dtype == dtype and y.shape == (m, n)
-        ret["bitwise"] = _check_bits(y, candidates["op"], f"GEMM {m}x{n}x{k}")
-        for name, fn in candidates.items():
-            err = checkAllclose(ref.float(), fn().float(), msg=f"{name}: ")
+        ret["bitwise"] = _check_bits(y, call, f"GEMM {m}x{n}x{k}")
+        for name, out in (("op", _dispatched(call)), ("eager", call())):
+            err = checkAllclose(ref.float(), out.float(), msg=f"{name}: ")
             assert err == 0, f"{name}: {err:.2%} of elements off the reference"
             ret[f"{name} err"] = err
-        timed = _time(candidates, f"GEMM {m}x{n}x{k} {dtype} {config}")
+        timed = _time(call, f"GEMM {m}x{n}x{k} {dtype} {config}")
         for name, (us, host_us) in timed.items():
             ret[f"{name} us"] = us
             ret[f"{name} host us"] = host_us
@@ -228,23 +263,22 @@ def test_gemm(m, n, k, dtype, config):
 
 @benchmark()
 def test_quant(shape, in_dtype, quant_dtype):
-    """The quant fast path against the custom op."""
+    """The direct quant against the dispatched one."""
     x = _rand(*shape, dtype=in_dtype, scale=3.0)
-    candidates = {
-        "op": lambda: _quant_op(x, quant_dtype),
-        "eager": lambda: _quant(x, quant_dtype=quant_dtype),
-    }
-    (q, scale), calls = _custom_op_calls(candidates["eager"])
-    assert calls == 0, f"{shape}: the call reached the custom op"
+
+    def call():
+        return _quant(x, quant_dtype=quant_dtype)
+
+    (q, scale), calls = _custom_op_calls(call)
+    assert calls == 0, f"{shape}: the call reached a custom op"
     assert q.dtype == quant_dtype and q.shape == x.shape
     assert scale.dtype == dtypes.fp32 and scale.shape == (*shape[:-1], 1)
-    assert _same_quant((q, scale), candidates["op"]()), "not the custom op's bits"
+    assert _same_quant((q, scale), _dispatched(call)), "not the dispatch's bits"
     nbytes = x.numel() * (x.element_size() + q.element_size())
     ret = {"gfx": get_gfx_runtime()}
-    for name, fn in candidates.items():
-        q, scale = fn()
-        _check_quant(x, q, scale, name)
-    timed = _time(candidates, f"quant {shape} {in_dtype} -> {quant_dtype}")
+    for name, out in (("op", _dispatched(call)), ("eager", call())):
+        _check_quant(x, *out, name)
+    timed = _time(call, f"quant {shape} {in_dtype} -> {quant_dtype}")
     for name, (us, host_us) in timed.items():
         ret[f"{name} us"] = us
         ret[f"{name} host us"] = host_us
@@ -252,24 +286,66 @@ def test_quant(shape, in_dtype, quant_dtype):
     return ret
 
 
-def check_first_calls():
-    """The first call of each op in a process runs the custom op, which loads
-    its module; the calls after it take the fast path."""
+def _first_calls():
+    """`check_first_calls`'s child: the first GEMMs of a process are an XQ with
+    no rows and a CKTile row, then a CK row three times, then a quant. The
+    inputs' own quant is the process's first quant."""
     xq, wq, x_scale, w_scale, _ = _inputs(64, 256, 512)
-    x = _rand(64, 512)
-    rows = []
-    with _routed({(64, 256, 512): CK}):
-        for i in range(1, 4):
-            _, calls = _custom_op_calls(lambda: _gemm(xq, wq, x_scale, w_scale))
-            rows.append(_row(f"GEMM, call {i} of the process", calls, i == 1))
-    for i in range(1, 4):
-        _, calls = _custom_op_calls(lambda: _quant(x))
-        rows.append(_row(f"quant, call {i} of the process", calls, i == 1))
-    return rows
+    tq, twq, tx_scale, tw_scale, _ = _inputs(2112, 2560, 3072)
+    calls = [
+        ("an XQ with no rows", lambda: _gemm(xq[:0], wq, x_scale[:0], w_scale)),
+        ("a CKTile row", lambda: _gemm(tq, twq, tx_scale, tw_scale)),
+    ]
+    calls += [
+        (f"a CK row, call {i}", lambda: _gemm(xq, wq, x_scale, w_scale))
+        for i in range(1, 4)
+    ]
+    calls += [("a quant", lambda: _quant(_rand(64, 512))[0])]
+    steps = []
+    with _routed({(64, 256, 512): CK, (2112, 2560, 3072): CKTILE}):
+        for case, fn in calls:
+            y, n = _custom_op_calls(fn)
+            assert not isinstance(y, Exception), f"{case}: {y}"
+            steps.append({"case": case, "calls": n, "shape": list(y.shape)})
+    print(json.dumps(steps))
+
+
+def _child(entry, env=None):
+    """The last stdout line of ``test_a8w8_eager.<entry>()`` run in a new
+    process, as JSON, and the child's stderr."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    code = (
+        f"import sys; sys.path.insert(0, {here!r}); "
+        f"import test_a8w8_eager as t; t.{entry}()"
+    )
+    child = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert child.returncode == 0, child.stderr[-4000:]
+    return (
+        json.loads(child.stdout.strip().splitlines()[-1]),
+        child.stdout + child.stderr,
+    )
+
+
+def check_first_calls():
+    """In a new process every call is direct from the first one on, while the
+    modules are still to be loaded: an XQ with no rows (answered before any
+    kernel), a CKTile row, CK rows and a quant."""
+    steps, _ = _child("_first_calls")
+    assert steps[0]["shape"] == [0, 256], steps[0]
+    return [
+        _row(f"first calls of a process, {s['case']}", s["calls"], False) for s in steps
+    ]
 
 
 def _logged_calls():
-    """`check_argument_logging`'s child: a quant and a GEMM, three times."""
+    """`check_argument_logging`'s child: a GEMM and a quant, three times."""
     xq, wq, x_scale, w_scale, _ = _inputs(64, 256, 512)
     x = _rand(64, 512)
     calls = []
@@ -281,180 +357,123 @@ def _logged_calls():
 
 
 def check_argument_logging():
-    """With AITER_LOG_MORE=2 set at start, which logs every op's arguments, each
-    call takes the custom op."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    code = (
-        f"import sys; sys.path.insert(0, {here!r}); "
-        "import test_a8w8_eager as t; t._logged_calls()"
-    )
-    child = subprocess.run(
-        [sys.executable, "-c", code],
-        env={**os.environ, "AITER_LOG_MORE": "2"},
-        capture_output=True,
-        text=True,
-        timeout=600,
-        check=False,
-    )
-    assert child.returncode == 0, child.stderr[-4000:]
-    calls = json.loads(child.stdout.strip().splitlines()[-1])
+    """With AITER_LOG_MORE=2 set at start, which logs the arguments of every
+    bound C++ call, the direct calls still log them, every time."""
+    calls, output = _child("_logged_calls", env={**os.environ, "AITER_LOG_MORE": "2"})
+    gemm_logs = output.count("calling gemm_a8w8_bpreshuffle_ck(")
+    quant_logs = output.count("calling dynamic_per_token_scaled_quant(")
+    # _inputs' own quant logs once more.
+    assert gemm_logs == 3 and quant_logs == 4, (gemm_logs, quant_logs)
     return [
-        _row(f"AITER_LOG_MORE=2, {('quant', 'GEMM')[i % 2]} call {i // 2 + 1}", c, True)
+        _row(
+            f"AITER_LOG_MORE=2, {('quant', 'GEMM')[i % 2]} call {i // 2 + 1}", c, False
+        )
         for i, c in enumerate(calls)
     ]
 
 
-def _first_gemms():
-    """`check_first_gemms`'s child: GEMMs that run no CK kernel open the
-    process (an XQ with no rows, then a CKTile row), then a CK row, three times."""
-    from aiter.jit import core
-
-    def loaded():
-        return "module_gemm_a8w8_bpreshuffle" in core.__mds
-
-    xq, wq, x_scale, w_scale, _ = _inputs(64, 256, 512)
-    tq, twq, tx_scale, tw_scale, _ = _inputs(2112, 2560, 3072)
-    gemms = [
-        ("an XQ with no rows", lambda: _gemm(xq[:0], wq, x_scale[:0], w_scale)),
-        ("a CKTile row", lambda: _gemm(tq, twq, tx_scale, tw_scale)),
-    ]
-    gemms += [
-        (f"a CK row, call {i}", lambda: _gemm(xq, wq, x_scale, w_scale))
-        for i in range(1, 4)
-    ]
-    before = loaded()
-    steps = []
-    rows = {(64, 256, 512): CK, (2112, 2560, 3072): {"libtype": "cktile", "splitK": 0}}
-    with _routed(rows):
-        for case, fn in gemms:
-            y, calls = _custom_op_calls(fn)
-            assert not isinstance(y, Exception), f"{case}: {y}"
-            ck = gop._eager_a8w8_ck
-            entry = "unresolved" if ck is None else "resolved" if ck else "off"
-            steps.append(
-                {
-                    "case": case,
-                    "calls": calls,
-                    "shape": list(y.shape),
-                    "loaded": loaded(),
-                    "entry": entry,
-                }
-            )
-    print(json.dumps({"loaded before": before, "steps": steps}))
-
-
-def check_first_gemms():
-    """A process whose first GEMMs run no CK kernel (an idle data-parallel
-    rank's empty dummy step, a CKTile row) keeps the CK module unloaded and the
-    fast path unresolved, not off: its first CK-row call loads the module
-    through the custom op, and the calls after it take the fast path."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    code = (
-        f"import sys; sys.path.insert(0, {here!r}); "
-        "import test_a8w8_eager as t; t._first_gemms()"
-    )
-    child = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        timeout=600,
-        check=False,
-    )
-    assert child.returncode == 0, child.stderr[-4000:]
-    out = json.loads(child.stdout.strip().splitlines()[-1])
-    assert not out["loaded before"], "the CK module was loaded before any GEMM"
-    no_rows, cktile, *ck_calls = out["steps"]
-    assert no_rows["shape"] == [0, 256], no_rows
-    for step in (no_rows, cktile):
-        assert not step["loaded"] and step["entry"] == "unresolved", step
-    for step in ck_calls:
-        assert step["entry"] == "resolved", step
-    return [
-        _row(f"first GEMMs of a process, {step['case']}", step["calls"], i < 3)
-        for i, step in enumerate(out["steps"])
-    ]
-
-
-def check_gemm_declines():
-    """GEMM calls the custom op treats differently reach it."""
+def check_gemm_args():
+    """GEMM calls the op body rejects or treats specially: direct and
+    dispatched give the same error or the same bits, and a call the dispatch
+    handles differently (autograd) still dispatches."""
     m, n, k = 64, 256, 512
     xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
     rows = []
     with _routed({(m, n, k): CK}):
-        bias = torch.zeros(n, device="cuda")
-        for case, kwargs, error in (
-            ("bias", {"bias": bias}, "bias"),
-            ("float32 output", {"dtype": torch.float32}, "not supported"),
-        ):
-            err, calls = _custom_op_calls(
-                lambda kwargs=kwargs: _gemm(xq, wq, x_scale, w_scale, **kwargs)
-            )
-            assert error in str(err), f"{case}: not rejected by the custom op"
-            rows.append(_row(f"GEMM, {case}", calls, True))
-        err, calls = _custom_op_calls(lambda: _gemm(xq.to(BF16), wq, x_scale, w_scale))
-        assert "must match" in str(err), "BF16 XQ: not rejected by the custom op"
-        rows.append(_row("GEMM, BF16 XQ with an FP8 WQ", calls, True))
+        cases = [
+            ("FP8 bias", lambda: _gemm(xq, wq, x_scale, w_scale, bias=w_scale[:, 0])),
+            (
+                "float32 output",
+                lambda: _gemm(xq, wq, x_scale, w_scale, dtype=torch.float32),
+            ),
+            ("BF16 XQ, FP8 WQ", lambda: _gemm(xq.to(BF16), wq, x_scale, w_scale)),
+            ("FP8 XQ, BF16 WQ", lambda: _gemm(xq, wq.to(BF16), x_scale, w_scale)),
+            ("3-D XQ", lambda: _gemm(xq.view(4, m // 4, k), wq, x_scale, w_scale)),
+            ("an XQ with no rows", lambda: _gemm(xq[:0], wq, x_scale[:0], w_scale)),
+        ]
+        for case, fn in cases:
+            calls, exact = _same_outcome(fn, f"GEMM, {case}")
+            rows.append(_row(f"GEMM, {case}", calls, False, exact))
 
         ws = w_scale.clone().requires_grad_(True)
         _, calls = _custom_op_calls(lambda: _gemm(xq, wq, x_scale, ws))
         rows.append(_row("GEMM, w_scale requires grad", calls, True))
         with torch.no_grad():
             y, calls = _custom_op_calls(lambda: _gemm(xq, wq, x_scale, ws))
-        exact = _check_bits(y, lambda: _gemm_op(xq, wq, x_scale, w_scale), "no_grad")
+        exact = _check_bits(y, lambda: _gemm(xq, wq, x_scale, w_scale), "no_grad")
         rows.append(_row("GEMM, under no_grad", calls, False, exact))
 
-        # An XQ with no rows (an idle data-parallel rank's dummy step) is
-        # answered by the custom op before its tuned lookup.
-        assert gop._eager_a8w8_ck is not None, "GEMM fast path not resolved"
-        assert (
-            gop._a8w8_bpreshuffle_eager(xq[:0], wq, x_scale[:0], w_scale, None, BF16)
-            is None
-        ), "GEMM, no rows: taken by the fast path"
-
-    # The custom op zero-pads XQ to a K-padded weight's K.
+    # The op body zero-pads XQ to a K-padded weight's K.
     wq_pad, w_scale_pad, _ = _weight(n, k + 128)
     with _routed({(m, n, k): CK}):
-        y, calls = _custom_op_calls(lambda: _gemm(xq, wq_pad, x_scale, w_scale_pad))
-        exact = _check_bits(
-            y, lambda: _gemm_op(xq, wq_pad, x_scale, w_scale_pad), "K-padded weight"
+        calls, exact = _same_outcome(
+            lambda: _gemm(xq, wq_pad, x_scale, w_scale_pad), "K-padded weight"
         )
-    rows.append(_row("GEMM, K-padded weight", calls, True, exact))
+    rows.append(_row("GEMM, K-padded weight", calls, False, exact))
 
     m, n, k = 2112, 2560, 3072
     xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
-    with _routed({(m, n, k): {"libtype": "cktile", "splitK": 0}}):
-        y, calls = _custom_op_calls(lambda: _gemm(xq, wq, x_scale, w_scale))
-        exact = _check_bits(y, lambda: _gemm_op(xq, wq, x_scale, w_scale), "CKTile")
-    rows.append(_row("GEMM, CKTile row", calls, True, exact))
+    with _routed({(m, n, k): CKTILE}):
+        calls, exact = _same_outcome(lambda: _gemm(xq, wq, x_scale, w_scale), "CKTile")
+    rows.append(_row("GEMM, CKTile row", calls, False, exact))
     return rows
 
 
-def check_quant_declines():
-    """Quant calls the custom op treats differently reach it."""
+def check_int8_bias():
+    """An INT8 GEMM with a bias (#8498 fuses it on gfx950): direct and
+    dispatched run the same body. On gfx950 they give the same bits within the
+    reference's tolerance; elsewhere both raise the body's NotImplementedError."""
+    m, n, k = 64, 256, 512
+    x = _rand(m, k)
+    w = _rand(n, k, scale=k**-0.5)
+    xq, x_scale = aiter.pertoken_quant(x, quant_dtype=I8)
+    wq, w_scale = aiter.pertoken_quant(w, quant_dtype=I8)
+    wq = shuffle_weight(wq, layout=(16, 16))
+    bias = _rand(n, dtype=torch.float32)
+    calls, exact = _same_outcome(
+        lambda: _gemm(xq, wq, x_scale, w_scale, bias=bias), "INT8 with a bias"
+    )
+    if get_gfx_runtime() == "gfx950":
+        assert exact is not None, "INT8 with a bias raised on gfx950"
+        y = _gemm(xq, wq, x_scale, w_scale, bias=bias)
+        wf = aiter.pertoken_quant(w, quant_dtype=I8)[0].float()
+        ref = (xq.float() * x_scale) @ (wf * w_scale).t() + bias
+        err = checkAllclose(ref, y.float(), rtol=1e-2, atol=1e-2, msg="INT8 bias: ")
+        assert err == 0, f"INT8 with a bias: {err:.2%} of elements off the reference"
+    return [_row("GEMM, INT8 with a bias", calls, False, exact)]
+
+
+def check_quant_args():
+    """Quant calls the op body rejects or treats specially."""
     x = _rand(64, 512)
-    err, calls = _custom_op_calls(lambda: _quant(x, scale=torch.ones(1, device="cuda")))
-    assert "static per token quant" in str(err), "static scale not rejected"
-    rows = [_row("quant, static scale", calls, True)]
+    calls, _ = _same_outcome(
+        lambda: _quant(x, scale=torch.ones(1, device="cuda")), "static scale"
+    )
+    rows = [_row("quant, static scale", calls, False)]
     xg = x.clone().requires_grad_(True)
     _, calls = _custom_op_calls(lambda: _quant(xg))
     rows.append(_row("quant, x requires grad", calls, True))
     with torch.no_grad():
         out, calls = _custom_op_calls(lambda: _quant(xg))
-    assert _same_quant(out, _quant_op(x)), "under no_grad: not the custom op's bits"
+    assert _same_quant(out, _dispatched(lambda: _quant(x))), "under no_grad"
     rows.append(_row("quant, under no_grad", calls, False, True))
 
     num_rows = torch.tensor([100], dtype=torch.int32, device="cuda")
     x = _rand(256, 2560)
     (q, s), calls = _custom_op_calls(lambda: _quant(x, num_rows=num_rows))
-    q_op, s_op = _quant_op(x, num_rows=num_rows)
+    q_op, s_op = _dispatched(lambda: _quant(x, num_rows=num_rows))
     assert _same_quant((q[:100], s[:100]), (q_op[:100], s_op[:100]))
     rows.append(_row("quant, num_rows", calls, False, True))
+    # A bool for an int parameter: the dispatch converts it, so it dispatches.
+    out, calls = _custom_op_calls(lambda: _quant(x, num_rows_factor=True))
+    assert _same_quant(out, _dispatched(lambda: _quant(x, num_rows_factor=1)))
+    rows.append(_row("quant, a bool for num_rows_factor", calls, True, True))
     return rows
 
 
 def check_modes():
-    """Under dispatch or function modes and fake tensors both ops reach their
-    custom ops."""
+    """Under dispatch or function modes, with fake tensors and on the meta
+    device both ops reach their custom ops."""
     m, n, k = 64, 256, 512
     xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
     x = _rand(m, k)
@@ -497,12 +516,22 @@ def check_modes():
         yf, calls = _custom_op_calls(lambda: _gemm(qf, wf, sf, wsf))
         assert isinstance(yf, FakeTensor)
         rows.append(_row("fake tensors outside their mode, GEMM", calls, True))
+        # Meta tensors reach the fakes too, not the kernels.
+        xm = torch.empty(m, k, dtype=BF16, device="meta")
+        (qm, sm), calls = _custom_op_calls(lambda: _quant(xm))
+        assert qm.is_meta and tuple(sm.shape) == (m, 1)
+        rows.append(_row("meta tensors, quant", calls, True))
+        wm = torch.empty(n, k, dtype=FP8, device="meta")
+        wsm = torch.empty(n, 1, dtype=dtypes.fp32, device="meta")
+        ym, calls = _custom_op_calls(lambda: _gemm(qm, wm, sm, wsm))
+        assert ym.is_meta and tuple(ym.shape) == (m, n)
+        rows.append(_row("meta tensors, GEMM", calls, True))
     return rows
 
 
 def check_replaced_lookup():
-    """A function installed over `get_GEMM_config_with_quant_type` is asked on
-    every call, and its answer is never cached."""
+    """A function installed over `get_GEMM_config_with_quant_type` is asked
+    once on every direct call, and its answer is never cached."""
     m, n, k = 128, 256, 1024
     xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
     asked = []
@@ -519,16 +548,16 @@ def check_replaced_lookup():
             y, calls = _custom_op_calls(lambda: _gemm(xq, wq, x_scale, w_scale))
             assert asked == [(m, n, k)] * i
             rows.append(_row(f"replaced lookup, call {i}", calls, False))
-        assert torch.equal(y, _gemm_op(xq, wq, x_scale, w_scale))
-        assert len(asked) == 3, "the custom op asks the replaced lookup too"
+        assert torch.equal(y, _dispatched(lambda: _gemm(xq, wq, x_scale, w_scale)))
+        assert len(asked) == 3, "the dispatched call asks the replaced lookup too"
     finally:
         gop.get_GEMM_config_with_quant_type = real
     return rows
 
 
 def check_rebound_ops():
-    """With an inner op replaced, the outer custom op calls the replacement, so
-    the fast path, which would stand in for the original, declines."""
+    """With an inner op replaced, the direct body calls the replacement: it
+    looks the inner op up through its module on every call."""
     m, n, k = 64, 256, 512
     xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
     x = _rand(m, k)
@@ -554,21 +583,20 @@ def check_rebound_ops():
         quant.dynamic_per_token_scaled_quant = dq
     assert called == ["quant", "ck"], called
     return [
-        _row("quant, inner op replaced", quant_calls, True),
-        _row("GEMM, inner op replaced", gemm_calls, True),
+        _row("quant, inner op replaced", quant_calls, False),
+        _row("GEMM, inner op replaced", gemm_calls, False),
     ]
 
 
 def check_plugin_route():
-    """While a kernel plugin is enabled, every GEMM goes through the route of
-    `gemm_a8w8_bpreshuffle`: a provider that serves it runs, one that declines
-    leaves it to the custom op. The quant is not routed and keeps its fast
-    path. With none enabled, the GEMM fast path takes the call again."""
+    """The GEMM's route runs inside its body, so a direct call is routed as a
+    dispatched one is: a provider that serves it runs, one that declines
+    leaves it to the native path, and with none enabled the route runs the
+    native path at once. The route decides once, in one place."""
     from aiter import plugin
 
     m, n, k = 128, 256, 1024
     xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
-    x = _rand(m, k)
 
     def run(XQ, WQ, x_scale, w_scale, bias, dtype, check):
         return torch.full((XQ.shape[0], WQ.shape[0]), 7.0, dtype=dtype, device="cuda")
@@ -606,21 +634,18 @@ def check_plugin_route():
             y, calls = _custom_op_calls(lambda: _gemm(xq, wq, x_scale, w_scale))
             assert bool((y == 7).all()), "the provider did not run"
             assert plugin.last_decision().route == "provider"
-            rows.append(_row("GEMM, plugin serves the call", calls, True))
+            rows.append(_row("GEMM, plugin serves the call", calls, False))
             provider.serve = False
             y, calls = _custom_op_calls(lambda: _gemm(xq, wq, x_scale, w_scale))
             assert plugin.last_decision().route == "native"
             exact = _check_bits(
-                y, lambda: _gemm_op(xq, wq, x_scale, w_scale), "plugin declines"
+                y, lambda: _gemm(xq, wq, x_scale, w_scale), "plugin declines"
             )
-            rows.append(_row("GEMM, plugin enabled, declines", calls, True, exact))
-            q, calls = _custom_op_calls(lambda: _quant(x))
-            assert _same_quant(q, _quant_op(x)), "quant, plugin enabled"
-            rows.append(_row("quant, plugin enabled", calls, False, True))
+            rows.append(_row("GEMM, plugin enabled, declines", calls, False, exact))
             plugin.configure(enable=(), source="test_a8w8_eager")
             y, calls = _custom_op_calls(lambda: _gemm(xq, wq, x_scale, w_scale))
             exact = _check_bits(
-                y, lambda: _gemm_op(xq, wq, x_scale, w_scale), "nothing enabled"
+                y, lambda: _gemm(xq, wq, x_scale, w_scale), "nothing enabled"
             )
             rows.append(_row("GEMM, plugin with nothing enabled", calls, False, exact))
     finally:
@@ -647,8 +672,7 @@ def check_compile():
     torch._dynamo.reset()
     with _routed({(m, n, k): CK}):
         y = torch.compile(fn, backend=backend, fullgraph=True)(x, wq, w_scale)
-        xq, x_scale = _quant_op(x)
-        assert torch.equal(y, _gemm_op(xq, wq, x_scale, w_scale))
+        assert torch.equal(y, _dispatched(lambda: fn(x, wq, w_scale)))
     ops = sum(
         t in ("aiter.gemm_a8w8_bpreshuffle", "aiter.per_token_quant_hip")
         for t in targets
@@ -657,23 +681,9 @@ def check_compile():
     return [_row("torch.compile, custom ops in the graph", ops, True)]
 
 
-def check_cold_compile():
-    """A first traced call must not resolve pybind modules during tracing."""
-    ck, q = gop._eager_a8w8_ck, quant._eager_quant
-    gop._eager_a8w8_ck = quant._eager_quant = None
-    try:
-        rows = check_compile()
-        assert gop._eager_a8w8_ck is None, "GEMM resolved its module during tracing"
-        assert quant._eager_quant is None, "quant resolved its module during tracing"
-    finally:
-        gop._eager_a8w8_ck, quant._eager_quant = ck, q
-    rows[0]["case"] = "torch.compile, cold first call keeps module resolution eager"
-    return rows
-
-
-def check_no_recompile_after_resolution():
-    """Code compiled before the fast paths resolve their pybind modules holds no
-    guard on them: resolving them eagerly afterwards does not recompile it."""
+def check_no_recompile():
+    """Compiled code holds no guard on the switch of the direct calls: turning
+    them off after compiling does not recompile it."""
     m, n, k = 256, 512, 1024
     x = _rand(m, k)
     wq, w_scale, _ = _weight(n, k)
@@ -682,25 +692,19 @@ def check_no_recompile_after_resolution():
         xq, x_scale = _quant(x)
         return _gemm(xq, wq, x_scale, w_scale)
 
-    ck, q = gop._eager_a8w8_ck, quant._eager_quant
-    gop._eager_a8w8_ck = quant._eager_quant = None
     torch._dynamo.reset()
-    try:
-        with _routed({(m, n, k): CK}):
-            compiled = torch.compile(fn, backend="eager", fullgraph=True)
-            compiled(x, wq, w_scale)
-            fn(x, wq, w_scale)
-            assert gop._eager_a8w8_ck and quant._eager_quant, "modules not resolved"
-            with torch._dynamo.config.patch(error_on_recompile=True):
-                y, calls = _custom_op_calls(lambda: compiled(x, wq, w_scale))
-    finally:
-        gop._eager_a8w8_ck, quant._eager_quant = ck, q
-    assert not isinstance(y, Exception), f"recompiled after module resolution: {y}"
-    return [_row("torch.compile, call after eager module resolution", calls, True)]
+    with _routed({(m, n, k): CK}):
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        compiled(x, wq, w_scale)
+        with _dispatching(), torch._dynamo.config.patch(error_on_recompile=True):
+            y, calls = _custom_op_calls(lambda: compiled(x, wq, w_scale))
+    assert not isinstance(y, Exception), f"recompiled: {y}"
+    return [_row("torch.compile, call after turning the direct calls off", calls, True)]
 
 
 def check_cuda_graph():
-    """Both fast paths captured in a CUDA graph replay to the custom ops' bits."""
+    """Both direct calls captured in a CUDA graph replay to the dispatched
+    calls' bits."""
     m, n, k = 2112, 8192, 2560
     x = _rand(m, k)
     wq, w_scale, _ = _weight(n, k)
@@ -723,10 +727,10 @@ def check_cuda_graph():
             x.copy_(_rand(m, k))
             graph.replay()
             torch.cuda.synchronize()
-            q_op, s_op = _quant_op(x)
+            q_op, s_op = _dispatched(lambda: _quant(x))
             assert _same_quant((q, s), (q_op, s_op)), "replay: quant differs"
             exact = _check_bits(
-                y, lambda q=q_op, s=s_op: _gemm_op(q, wq, s, w_scale), "replay"
+                y, lambda q=q_op, s=s_op: _gemm(q, wq, s, w_scale), "replay"
             )
             rows.append(_row(f"CUDA graph, replay {i}", calls, False, exact))
         graph.reset()
@@ -741,12 +745,12 @@ def summarize(name, rows):
 def main():
     gfx = get_gfx_runtime()
     if gfx not in SUPPORTED_GFX:
-        aiter.logger.warning("a8w8 eager fast paths: %s not covered", gfx)
+        aiter.logger.warning("a8w8 direct eager calls: %s not covered", gfx)
         return
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="eager fast paths of gemm_a8w8_bpreshuffle and "
-        "per_token_quant_hip vs the custom ops",
+        description="direct eager calls of gemm_a8w8_bpreshuffle and "
+        "per_token_quant_hip vs the dispatch",
     )
     parser.add_argument(
         "-d",
@@ -776,35 +780,33 @@ def main():
     )
     args = parser.parse_args()
 
-    # First, while this process has run neither op yet.
     paths = check_first_calls()
 
     df = [
         test_gemm(m, n, k, dtype, config)
         for (m, n, k), dtype, config in itertools.product(args.mnk, args.dtype, CONFIGS)
     ]
-    summarize("gemm_a8w8_bpreshuffle eager fast path vs custom op", df)
+    summarize("gemm_a8w8_bpreshuffle direct eager call vs dispatch", df)
     df = [
         test_quant(shape, in_dtype, quant_dtype)
         for shape, in_dtype, quant_dtype in itertools.product(
             [(2112, 2560), (1, 3072), (4, 33, 2560)], args.dtype, [FP8, I8]
         )
     ]
-    summarize("per_token_quant_hip eager fast path vs custom op", df)
+    summarize("per_token_quant_hip direct eager call vs dispatch", df)
 
-    paths += check_gemm_declines()
-    paths += check_quant_declines()
+    paths += check_gemm_args()
+    paths += check_int8_bias()
+    paths += check_quant_args()
     paths += check_modes()
     paths += check_replaced_lookup()
     paths += check_rebound_ops()
     paths += check_plugin_route()
     paths += check_compile()
-    paths += check_cold_compile()
-    paths += check_no_recompile_after_resolution()
+    paths += check_no_recompile()
     paths += check_cuda_graph()
     paths += check_argument_logging()
-    paths += check_first_gemms()
-    summarize("a8w8 eager path checks", paths)
+    summarize("a8w8 direct eager call checks", paths)
 
 
 if __name__ == "__main__":
