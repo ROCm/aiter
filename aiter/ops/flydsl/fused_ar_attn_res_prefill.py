@@ -10,7 +10,7 @@ Exact: bf16 on the wire, fp32 accumulation in rank order, as aiter cross_device_
             (M % WORLD == 0, so a row is whole on one rank); ps = prefix + S, online softmax over the nvb blocks with
             a two-row bank prefetch, output RMSNorm. S is never written to HBM.
 
-Tuning knobs (exact TP4 search, op_tests/tune_exact_attn_res; every knob default off, knob off = the build above):
+Tuning knobs (every knob default off, knob off = the build above):
   pf         bank prefetch depth of the online loop (0 = auto: 2 if APT <= 4 else 1). Same bits.
   rs_direct  phase 1 without the LDS stage: every thread loads its pack from all WORLD inputs and sums them itself in
              rank order 0..WORLD-1 (the order of the LDS version), so no barrier per step. Same bits.
