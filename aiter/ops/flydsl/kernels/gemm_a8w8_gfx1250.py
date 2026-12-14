@@ -707,6 +707,8 @@ def launch_gemm_a8w8(
         )
 
         def _load_state(buf, sbuf, ks):
+            if const_expr(ks is None):
+                return None
             wt = [_rmem(16, load_b(buf, wn, ks)) for wn in range_constexpr(wmma_n_rep)]
             sb_k, sa_k = _load_scales(buf, sbuf, ks)
             return wt, sb_k, sa_k
@@ -716,25 +718,34 @@ def launch_gemm_a8w8(
             issue(prefetch_kt % num_buffers, prefetch_kt)
             rocdl.sched_barrier(0)
 
+        # Includes 2-D GEMM with batch one.
+        bmm_32x32 = batched and b_scale_32x32 and not out_is_f16
+        # Single rows have no back half to hide the refill.
+        ROW_PREFETCH_EARLY = bmm_32x32 and wmma_m_rep == 1 and n_acc <= 2
+        # Short K with two accumulators favors an explicit LDS wait.
+        ROW_OVERLAP_LDS = ROW_PREFETCH_EARLY and (n_acc == 1 or K_WS >= 8)
+
         def _kstep(buf, sbuf, ks, state, nxt_ks, prefetch_kt=None):
             wt, sb_k, sa_k = state
             act_f = [_rmem(16, load_a(buf, wm, ks)) for wm in _FRONT]
+            if const_expr(ROW_PREFETCH_EARLY and prefetch_kt is not None):
+                _issue_prefetch(prefetch_kt)
             if const_expr(len(_BACK) > 0):
                 act_b = [_rmem(16, load_a(buf, wm, ks)) for wm in _BACK]
                 rocdl.s_wait_dscnt(len(_BACK) * LDS_LOAD_B128)
-            else:
+            elif const_expr(not ROW_OVERLAP_LDS):
                 rocdl.s_wait_dscnt(0)
+            if const_expr(ROW_PREFETCH_EARLY):
+                next_state = _load_state(buf, sbuf, nxt_ks)
             _mma_rows(_FRONT, act_f, wt, sa_k, sb_k)
+            if const_expr(ROW_PREFETCH_EARLY):
+                return next_state
             if const_expr(prefetch_kt is not None):
                 _issue_prefetch(prefetch_kt)
             if const_expr(len(_BACK) > 0):
                 rocdl.s_wait_dscnt(0)
                 _mma_rows(_BACK, act_b, wt, sa_k, sb_k)
-            return (
-                _load_state(buf, sbuf, nxt_ks)
-                if const_expr(nxt_ks is not None)
-                else None
-            )
+            return _load_state(buf, sbuf, nxt_ks)
 
         def compute_ktile_row(buf, sbuf, prefetch_kt):
             state = _load_state(buf, sbuf, 0)
@@ -872,7 +883,17 @@ def launch_gemm_a8w8(
                     _mma_rows(_BACK, act_b, row_seed_b[b_in], sa_k, sb_k)
                     rocdl.sched_barrier(0)
 
-        QUAD_PREFETCH_EARLY = (not is_mxscale) and K_WS >= 2
+        # Quadrants completed before issuing the refill.
+        QUAD_PREFETCH_AFTER = 1 if not is_mxscale and K_WS >= 2 else 2
+        if const_expr(
+            bmm_32x32
+            and not fuse_quant_out
+            and (
+                (num_buffers == 2 and wmma_m_rep >= K_WS)
+                or (num_buffers == 3 and n_acc == 64 and m_warp == n_warp == 2)
+            )
+        ):
+            QUAD_PREFETCH_AFTER = 0
 
         def compute_ktile_quad(buf, sbuf, prefetch_kt):
             b_left = _load_b_half(buf, 0, 0)
@@ -887,8 +908,10 @@ def launch_gemm_a8w8(
                 if const_expr(is_mxscale):
                     rocdl.s_wait_dscnt(LDS_LOAD_B128 * (HALF_M + 2 * HALF_N))
                 rocdl.sched_barrier(0)
+                if const_expr(pf and QUAD_PREFETCH_AFTER == 0):
+                    _issue_prefetch(prefetch_kt)
                 _emit_block(0, 0, a_top, b_left, sa_k, sb_k)
-                if const_expr(pf and QUAD_PREFETCH_EARLY):
+                if const_expr(pf and QUAD_PREFETCH_AFTER == 1):
                     _issue_prefetch(prefetch_kt)
                 a_bot = [
                     _rmem(16, load_a(buf, HALF_M + wm, ks))
@@ -898,7 +921,7 @@ def launch_gemm_a8w8(
                 if const_expr(is_mxscale):
                     rocdl.s_wait_dscnt(LDS_LOAD_B128 * (HALF_M + HALF_N))
                 _emit_block(HALF_M, 0, a_bot, b_left, sa_k, sb_k)
-                if const_expr(pf and not QUAD_PREFETCH_EARLY):
+                if const_expr(pf and QUAD_PREFETCH_AFTER == 2):
                     _issue_prefetch(prefetch_kt)
                 if const_expr(nxt_ks is not None):
                     nxt_b_left = _load_b_half(buf, 0, nxt_ks)

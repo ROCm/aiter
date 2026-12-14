@@ -581,6 +581,17 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     if compute_bound:
         # A launch of one workgroup is no cluster: it runs the plain kernel.
         use_cluster = cluster_m * cluster_n * (split_k if fused else 1) > 1
+        # Split short K only for the 256x256 four-buffer scale panel.
+        if (
+            w_scale_32x32
+            and tile_m == tile_n == 256
+            and nb == 4
+            and batch == split_k == persistent_n_tiles == 1
+            and not (a_preshuffle or a_scale_preshuffled or out_is_f16 or fuse_quant)
+            and 8 < num_k_tiles <= 16
+            and ((M + tile_m - 1) // tile_m) * (N // tile_n) >= 256
+        ):
+            k_tiles_class = -1
         specialization = (*constexpr_args[:7], use_cluster, *constexpr_args[8:]) + (
             scale_block,
             split_k,

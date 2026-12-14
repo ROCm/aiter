@@ -173,7 +173,8 @@ def launch_gemm_a8w8_256x256(
     columns, gated in the wrapper to ``b_scale_32x32``); M is unrestricted (a
     multiple of 2 when ``a_preshuffle``); K must be divisible by 128 and at
     least 512 per split. ``k_tiles_class`` buckets the K-tiles per split:
-    0 for <= 16, 1 for <= 64, 2 above; long K loops keep the early merge
+    0 for <= 16 (-1 for 9-16 on large 256x256 nb4 grids), 1 for <= 64,
+    2 above. Long K loops keep the early merge
     timeout on A/B and the plain K-loop schedule, which run faster there.
     ``b_scale_32x32``: the mxfp8_32 B scale is row-major ``[N/32, K/32]``.
     ``batched``: A ``[M, batch, K]``, A scale ``[M, batch, K/32]``, B and its
@@ -281,6 +282,7 @@ def launch_gemm_a8w8_256x256(
     )
     plain_32x32 = base_32x32 and not (batched or fuse_quant_out)
     small_32x32 = base_32x32 and tile_m == tile_n == 128
+    square = plain_32x32 and tile_m == tile_n == 256
     SA_PANEL_STAGES = (
         _sa_panel_stages(
             num_buffers, k_tiles_class, persistent_n_tiles, rotate_n, KPAIR
@@ -292,6 +294,9 @@ def launch_gemm_a8w8_256x256(
     # revolution of A and B scales (32 bytes per row) in one panel.
     if small_32x32 and k_tiles_class == 1:
         SA_PANEL_STAGES = num_buffers
+    elif square and num_buffers == 4 and k_tiles_class == -1:
+        # Small grids and single-panel K lose throughput with 32-byte loads.
+        SA_PANEL_STAGES = 8
     SA_PANEL_WIDTH = SA_PANEL_STAGES * (SUPER_K // 32)
     SA_PANEL_PAD = 4 if SA_PANEL_STAGES > 1 else 0
     SA_PANEL_ROW = SA_PANEL_WIDTH + SA_PANEL_PAD
@@ -1131,10 +1136,9 @@ def launch_gemm_a8w8_256x256(
         # Plain 32x32 short/mid-K squares can issue the next loads early in Q3.
         # Keep 128x128 1x32 and persistent 256x256 on a single bank.
         rectangular = mx32 and (tile_m == 128) != (tile_n == 128)
-        square = plain_32x32 and tile_m == tile_n == 256
         # The 256x256 four-slot CN4 mid-K profile loses throughput with two banks.
         dual_square = square and (
-            k_tiles_class == 0
+            k_tiles_class <= 0
             or (k_tiles_class == 1 and (num_buffers == 2 or cluster_n < 4))
         )
         dual_small = small_32x32 and k_tiles_class <= 1
