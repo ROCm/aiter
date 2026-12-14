@@ -197,8 +197,10 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
             torch.save(data, path)
             routes = moe._load_e2e_routes(path, shapes)
             for key, (ids, weights) in data.items():
-                torch.testing.assert_close(routes[key][0], ids, rtol=0, atol=0)
-                torch.testing.assert_close(routes[key][1], weights, rtol=0, atol=0)
+                torch.testing.assert_close(routes[key][0], ids.cpu(), rtol=0, atol=0)
+                torch.testing.assert_close(
+                    routes[key][1], weights.cpu(), rtol=0, atol=0
+                )
                 self.assertTrue(routes[key][0].is_contiguous())
             key = (512, 385, 7)
             ids, weights = data.pop(key)
@@ -388,7 +390,8 @@ class TestGfx942FlydslTuningFilter(unittest.TestCase):
                 torch.save({key: (ids, weights, value)}, path)
                 i, w, live = moe._load_e2e_routes(path, shapes)[key]
                 self.assertEqual(live, expected)
-                self.assertTrue(torch.equal(ids, i) and torch.equal(weights, w))
+                torch.testing.assert_close(i, ids.cpu(), rtol=0, atol=0)
+                torch.testing.assert_close(w, weights.cpu(), rtol=0, atol=0)
             for invalid in (-1, 33, 1.5, True, torch.tensor([1.0, 2.0])):
                 with self.subTest(invalid=invalid):
                     torch.save({key: (ids, weights, invalid)}, path)
