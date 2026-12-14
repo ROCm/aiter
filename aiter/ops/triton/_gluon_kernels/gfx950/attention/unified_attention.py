@@ -1323,6 +1323,7 @@ class AttentionProgram:
         output_stride_1,
         split_idx=0,
         NUM_SPLITS: gl.constexpr = 1,
+        segm_tiles_ptr=None,
     ):
         num_tiles = (max_seq_prefix_len + cfg.TILE_SIZE - 1) // cfg.TILE_SIZE
         tile_start = 0
@@ -1373,7 +1374,10 @@ class AttentionProgram:
         # block of a sequence agrees on the split boundaries
         if NUM_SPLITS > 1:
             seq_len = context_len + cur_batch_query_len
-            if cfg.SLIDING_WINDOW > 0:
+            if segm_tiles_ptr is not None:
+                tiles_per_split = gl.load(segm_tiles_ptr)
+                split_start = split_idx * tiles_per_split
+            elif cfg.SLIDING_WINDOW > 0:
                 # only the window's tiles: no row sees a key before row 0's first
                 kv_lo = gl.maximum(context_len - cfg.SLIDING_WINDOW + 1, 0)
                 tile_lo = kv_lo // cfg.TILE_SIZE
@@ -1954,6 +1958,7 @@ def _unified_attention_gluon_kernel(
     partial_m_ptr=None,  # [num_tokens, num_query_heads, NUM_SPLITS]
     partial_l_ptr=None,  # [num_tokens, num_query_heads, NUM_SPLITS]
     partial_acc_ptr=None,  # [num_tokens, num_query_heads, NUM_SPLITS, head_size]
+    segm_tiles_ptr=None,
     PRELOAD_PAGES: gl.constexpr = 0,
     PRELOAD_TABLE_STRIDE: gl.constexpr = 0,
     USE_EXPLICIT_FMA: gl.constexpr = False,
@@ -2107,6 +2112,7 @@ def _unified_attention_gluon_kernel(
         output_stride_1,
         split_idx,
         NUM_SPLITS,
+        segm_tiles_ptr,
     )
 
     if NUM_SPLITS > 1 and pgm.tile_start >= pgm.tile_end:
