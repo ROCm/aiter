@@ -1876,6 +1876,66 @@ class FmoeTuner(TunerCommon):
         return ref
 
     @staticmethod
+    def relu2_routes_verified(ordered, key, args):
+        """``ordered`` from its first stage-1/stage-2 pair that matches ``ref2`` run
+        end to end. The tasks time and check each stage on its own, stage 2 on
+        stage-1 output at RELU2_ROUTES_INPUT_TILES, so a stage-1 tile's MXFP8
+        scales, which only stage 2 reads, are first checked here."""
+        token, model_dim, inter_dim, expert, topk = key[2:7]
+        ep_seed = _relu2_routes_ep_seed(token, expert, topk, args.ep_size, args.ep_seed)
+        data = {}
+        for i, (_, row) in enumerate(ordered.iterrows()):
+            _, a_dtype, block_m, stage1 = relu2_routes.stage_kwargs(row["kernelName1"])
+            stage2 = relu2_routes.stage_kwargs(row["kernelName2"])[3]
+            if (a_dtype, block_m) not in data:
+                data[a_dtype, block_m] = FmoeTuner.generate_relu2_routes_data(
+                    token,
+                    model_dim,
+                    inter_dim,
+                    expert,
+                    topk,
+                    a_dtype,
+                    block_m,
+                    args.ep_size,
+                    ep_seed,
+                )
+            d = data[a_dtype, block_m]
+            ids = (d["sorted_ids"], d["sorted_expert_ids"], d["num_valid_ids"])
+            a2 = FmoeTuner.run_relu2_routes_stage1(
+                d["a1"],
+                d["w1"],
+                *ids,
+                d["a1_scale"],
+                d["w1_scale"],
+                topk,
+                block_m,
+                a_dtype,
+                stage1,
+                with_scale=True,
+            )
+            a2, a2_scale = a2 if a_dtype == "fp8" else (a2, None)
+            routes = FmoeTuner.run_relu2_routes_stage2(
+                a2,
+                d["w2"],
+                *ids,
+                a2_scale,
+                d["w2_scale"],
+                torch.empty_like(d["routes"]),
+                topk,
+                block_m,
+                a_dtype,
+                stage2,
+            )
+            err = relu2_routes_compare(d["ref2"], routes, printLog=False)
+            if err < COS_DIFF_THRESHOLD:
+                return ordered.iloc[i:]
+            print(
+                f"  {row['kernelName1']} / {row['kernelName2']} is off ref2 end to "
+                f"end (cosine diff {err:.3g}); trying the next pair"
+            )
+        return ordered.iloc[:0]
+
+    @staticmethod
     def relu2_routes_x_quant_us(token, model_dim, expert, topk, block_m, ep, ep_seed):
         """Time of the MXFP8 input quantization of the a8w4 route stages."""
         from aiter.test_common import run_perftest
@@ -7441,7 +7501,13 @@ class FmoeTuner(TunerCommon):
                 tmpprofileDF.to_csv(args.profile_file, index=False)
             # The first preferred row: lowest us in latency mode (same as
             # idxmin), lowest energy in power mode.
-            best_one = policy.sort_frame(ranked).iloc[0].copy()
+            ordered = policy.sort_frame(ranked)
+            if act_type == ActivationType.Relu2 and not use_g1u1:
+                ordered = FmoeTuner.relu2_routes_verified(ordered, key, args)
+                if ordered.empty:
+                    print(f"No ReLU² route pair for {key} matches ref2; no row")
+                    continue
+            best_one = ordered.iloc[0].copy()
             latency_one = ranked.loc[
                 pd.to_numeric(ranked["us"], errors="coerce").idxmin()
             ]

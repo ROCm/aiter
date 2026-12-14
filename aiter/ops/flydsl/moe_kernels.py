@@ -1970,7 +1970,7 @@ def _flydsl_moe_stage1_impl(
             fused_shared_w1=fused_shared_w1,
             fused_shared_w1_scale=fused_shared_w1_scale,
             shared_inter_bf16=shared_inter_bf16,
-            gate_only=_gate_only,
+            gate_mode="gate_only" if _gate_only else "separated",
             **_a16w4_shared_tile(shared_tile, 1),
         )
         return inter_sorted

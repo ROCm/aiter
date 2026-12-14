@@ -1483,7 +1483,7 @@ def test_relu2_routes_names_round_trip():
 def test_relu2_routes_config(tmp_path, monkeypatch):
     """The tuned table gives the row of the next tuned token count up (the
     largest above it), of the one activation type asked for, or the faster of
-    bf16 and MXFP8 when both are."""
+    bf16 and MXFP8 at that token count when both are."""
     from aiter.ops.flydsl import moe_relu2_routes as routes
 
     columns = (
@@ -1496,6 +1496,7 @@ def test_relu2_routes_config(tmp_path, monkeypatch):
         (16, "bf16", 16, 30.0),
         (256, "bf16", 32, 200.0),
         (256, "fp8", 64, 150.0),
+        (4096, "bf16", 32, 900.0),
     ):
         kernels = [
             routes.stage_name(stage, a_dtype, block_m, tile_n=128, tile_k=256)
@@ -1523,6 +1524,8 @@ def test_relu2_routes_config(tmp_path, monkeypatch):
         # Forced MXFP8 below its fastest tier: the 256-token row, not bf16's.
         assert config(4, 1024, 512, 8, 4, a_dtypes=fp8).a_dtype == "fp8"
         assert config(5000, 1024, 512, 8, 4, a_dtypes=bf16).block_m == 32
+        # MXFP8 has no 4096-token row; its 256-token time is not comparable.
+        assert config(5000, 1024, 512, 8, 4, a_dtypes=both).a_dtype == "bf16"
         assert config(4, 2048, 512, 8, 4, a_dtypes=both) is None
         with pytest.raises(ValueError):
             config(4, 1024, 512, 8, 4, a_dtypes=("fp4",))

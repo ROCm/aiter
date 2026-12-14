@@ -180,11 +180,10 @@ def flydsl_a16w4_gemm1(
     shared_tile_k=None,
     shared_k_wave=None,
     fused_shared_w1_scale=None,
-    gate_only=False,
 ):
     """a16w4/a16wi4/a16w16 fused stage1: gate+up GEMM + SiLU -> bf16 intermediate.
 
-    ``gate_only=True`` with ``act="relu2"``: W1 is ``[E, D_INTER, D_HIDDEN]`` (no up
+    ``gate_mode="gate_only"`` with ``act="relu2"``: W1 is ``[E, D_INTER, D_HIDDEN]`` (no up
     projection, same N-major preshuffle: ``shuffle_weight_a16w4(w1, 16, False)`` /
     ``shuffle_scale_a16w4(s, E, False)``) and the epilogue is ``relu(gate)^2``.
 
@@ -204,7 +203,8 @@ def flydsl_a16w4_gemm1(
     Tile config: ``tile_m/n/k`` -> BM/TILE_N/TILE_K, ``waves_per_eu`` ->
     rocdl.waves_per_eu, ``b_nt`` -> W-load cache modifier (0=cached, 2=nt),
     ``xcd_swizzle`` -> XCD/HBM grid remap, ``k_wave`` -> intra-block slice-K ({1,2,4}).
-    ``k_batch``/``gate_mode`` accepted for parity (only k_batch=1/separated supported).
+    ``k_batch`` accepted for parity (only k_batch=1 supported); ``gate_mode`` is
+    ``"separated"`` or ``"gate_only"``.
     Tiles are CSV/registry-driven and always supplied by the caller; ``b_nt`` is
     the W-load cache modifier (0=cached, 2=nt), taken as-is (nt when unset).
 
@@ -228,11 +228,11 @@ def flydsl_a16w4_gemm1(
             "a16w4 gemm1 only supports gate_mode='separated' or 'gate_only', "
             f"got {gate_mode!r}"
         )
-    gate_only = bool(gate_only) or gate_mode == "gate_only"
+    gate_only = gate_mode == "gate_only"
     if gate_only != (act == "relu2"):
         raise ValueError(
             "the gate-only a16w4 gemm1 is act='relu2' (and relu2 is gate-only); "
-            f"got gate_only={gate_only}, act={act!r}"
+            f"got gate_mode={gate_mode!r}, act={act!r}"
         )
     if act == "silu_clamped" and not float(swiglu_limit) > 0.0:
         raise ValueError("silu_clamped requires swiglu_limit > 0")

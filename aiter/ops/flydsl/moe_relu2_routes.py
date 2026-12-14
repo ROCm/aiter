@@ -139,6 +139,8 @@ def stage2_candidates(a_dtype: str, block_m: int, model_dim: int, inter_dim: int
                 continue
             # k_wave and prefetch are a16w4 only.
             for k_wave in (1, 2) if bf16 else (1,):
+                if inter_dim % (k_wave * tile_k):
+                    continue
                 for prefetch in (0, 2) if bf16 else (0,):
                     for b_nt in (0, 2):
                         for xcd_swizzle in (0, 1, 4) if bf16 else (0, 4):
@@ -220,14 +222,12 @@ def _load(path: str) -> dict[tuple, list[tuple[int, RouteConfig]]]:
     return table
 
 
-def _tier(rows: list[tuple[int, RouteConfig]], token: int) -> RouteConfig | None:
-    """The row of the smallest tuned token count >= ``token`` (else the largest)."""
-    if not rows:
+def _tier(tokens: set[int], token: int) -> int | None:
+    """The smallest tuned token count >= ``token`` (else the largest)."""
+    if not tokens:
         return None
-    for tuned_token, config in rows:
-        if tuned_token >= token:
-            return config
-    return rows[-1][1]
+    above = [t for t in tokens if t >= token]
+    return min(above) if above else max(tokens)
 
 
 def relu2_routes_config(
@@ -269,8 +269,11 @@ def _config(
         raise ValueError(f"a_dtypes must be bf16 and/or fp8, got {a_dtypes!r}")
     table = _load(path)
     shape = (get_gfx_runtime(), get_cu_num(), model_dim, inter_dim, experts, topk)
-    configs = [_tier(table.get((*shape, a_dtype), []), token) for a_dtype in a_dtypes]
-    configs = [c for c in configs if c is not None]
+    # One token tier for all accepted types, so that only rows timed at the same
+    # token count are compared.
+    rows = [r for a_dtype in a_dtypes for r in table.get((*shape, a_dtype), [])]
+    tier = _tier({t for t, _ in rows}, token)
+    configs = [c for t, c in rows if t == tier]
     return min(configs, key=lambda c: c.us) if configs else None
 
 
