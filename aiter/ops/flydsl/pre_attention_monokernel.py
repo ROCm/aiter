@@ -18,7 +18,6 @@ GEMM (``"int8"``) or the MXFP6 A6W6 4-wave GEMM (``"a6w6"``).
 
 import hashlib
 import os
-import re
 import warnings
 
 import flydsl.expr as fx
@@ -49,11 +48,6 @@ HOSTS = {"int8": gemm_a8w8_int8_4wave, "a6w6": gemm_a6w6_4wave_host}
 GEMMS = tuple(HOSTS)
 # A CU mask can leave workgroups of the persistent kernel without a CU.
 _CU_MASK_ENV = ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
-# Workgroups on every XCD read control words that others store in the MORI window, so the
-# window must be uncached. MORI caches it with CCO_UNCACHED_WINDOW=0, and on HIP runtimes
-# before 7.14, which place its uncached VMM allocations in the cached pool (MORI's known
-# issue 3).
-_UNCACHED_WINDOW_HIP = (7, 14)
 
 
 def _resolve_profile(profile):
@@ -113,15 +107,6 @@ def pre_attention_monokernel_unsupported(
     refusal = sdma_env_refusal()
     if refusal is not None:
         return refusal
-    if os.environ.get("CCO_UNCACHED_WINDOW", "1") == "0":
-        return "CCO_UNCACHED_WINDOW=0 makes MORI's window cached; the session needs it uncached"
-    hip = torch.version.hip or ""
-    version = tuple(int(v) for v in re.findall(r"\d+", hip)[:2])
-    if version and version < _UNCACHED_WINDOW_HIP:
-        return (
-            f"HIP runtime {hip} places MORI's uncached window in the cached pool; the "
-            "session needs HIP 7.14 or later"
-        )
     if heads % world_size:
         return f"{heads} heads do not split over {world_size} ranks"
     host = HOSTS[gemm]
