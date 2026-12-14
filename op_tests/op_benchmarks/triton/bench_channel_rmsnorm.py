@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""
-Benchmark for channel_rmsnorm (RMS norm over dim 1 + activation) against the
-eager diffusers WanRMS_norm + SiLU.
-"""
+"""Benchmark channel RMS norm with an optional activation."""
 
 import functools
 import sys
@@ -28,7 +25,6 @@ from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
 )
 from op_tests.triton_tests.normalization.test_channel_rmsnorm import (
     generate_channel_rmsnorm_inputs,
-    torch_channel_rmsnorm_ref,
 )
 
 arg_to_torch_dtype = {
@@ -37,7 +33,6 @@ arg_to_torch_dtype = {
     "fp32": torch.float32,
 }
 
-_PROVIDERS = ("triton", "eager")
 # (N, C, T, H, W) inputs of WanRMS_norm in the Wan2.1 (C <= 384) and Wan2.2 VAE decoders.
 _WAN_SHAPES = [
     (1, 96, 4, 480, 832),
@@ -58,7 +53,7 @@ def get_benchmark_shapes(args):
     return _WAN_SHAPES
 
 
-def bench_channel_rmsnorm_fn(N, C, T, H, W, provider, metric, args, bencher):
+def bench_channel_rmsnorm_fn(N, C, T, H, W, metric, args, bencher):
     dtype = arg_to_torch_dtype[args.dtype]
     activation = None if args.activation == "none" else args.activation
     _p_gen = functools.partial(
@@ -69,15 +64,8 @@ def bench_channel_rmsnorm_fn(N, C, T, H, W, provider, metric, args, bencher):
     # The kernel reads x once and writes the output once.
     mem = 2 * x.numel() * x.element_size()
 
-    if provider == "triton":
-
-        def _run(x, gamma, bias):
-            channel_rmsnorm(x, gamma, bias, activation)
-
-    else:
-
-        def _run(x, gamma, bias):
-            torch_channel_rmsnorm_ref(x, gamma, bias, activation)
+    def _run(x, gamma, bias):
+        channel_rmsnorm(x, gamma, bias, activation)
 
     ms = bencher.bench(_run)
     if metric == "time":
@@ -88,9 +76,8 @@ def bench_channel_rmsnorm_fn(N, C, T, H, W, provider, metric, args, bencher):
 
 
 def run_benchmark(args):
-    providers = _PROVIDERS if args.provider == "all" else (args.provider,)
     metrics = ("time", "bandwidth") if args.metric == "all" else (args.metric,)
-    line_vals = [f"{p}_{m}" for m in metrics for p in providers]
+    line_vals = [f"triton_{m}" for m in metrics]
 
     benchmark = triton.testing.Benchmark(
         x_names=["N", "C", "T", "H", "W"],
@@ -98,9 +85,7 @@ def run_benchmark(args):
         line_arg="provider",
         line_vals=line_vals,
         line_names=line_vals,
-        styles=[("red", "-"), ("blue", "-"), ("green", "-"), ("yellow", "-")][
-            : len(line_vals)
-        ],
+        styles=[("red", "-"), ("blue", "-")][: len(line_vals)],
         ylabel="",
         plot_name=get_caller_name_no_ext() + f"_{args.dtype}_{args.activation}",
         args={},
@@ -111,8 +96,8 @@ def run_benchmark(args):
 
     @triton.testing.perf_report([benchmark])
     def bench_fn(N, C, T, H, W, provider):
-        name, metric = provider.rsplit("_", 1)
-        return bench_channel_rmsnorm_fn(N, C, T, H, W, name, metric, args, bencher)
+        metric = provider.removeprefix("triton_")
+        return bench_channel_rmsnorm_fn(N, C, T, H, W, metric, args, bencher)
 
     bench_fn.run(save_path="." if args.o else None, print_data=True)
 
@@ -126,13 +111,6 @@ def parse_args():
         default=None,
         metavar=("N", "C", "T", "H", "W"),
         help="One input shape; default: the Wan VAE decoder shapes",
-    )
-    parser.add_argument(
-        "--provider",
-        type=str,
-        default="all",
-        choices=[*_PROVIDERS, "all"],
-        help="Triton kernel, eager PyTorch, or both",
     )
     parser.add_argument(
         "--activation",

@@ -8,7 +8,15 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _channel_rmsnorm_repr = make_kernel_repr(
     "_channel_rmsnorm_kernel",
-    ["BLOCK_C", "BLOCK_S", "ONE_PASS", "HAS_BIAS", "USE_ACTIVATION", "num_warps"],
+    [
+        "BLOCK_C",
+        "BLOCK_S",
+        "ONE_PASS",
+        "HAS_BIAS",
+        "USE_ACTIVATION",
+        "activation",
+        "num_warps",
+    ],
 )
 
 

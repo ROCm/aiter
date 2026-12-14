@@ -77,9 +77,9 @@ def channel_rmsnorm(
     Args:
         x (torch.Tensor): Contiguous input with shape (N, C, ...), for example
             (N, C, T, H, W). fp32, fp16 or bf16.
-        gamma (torch.Tensor): Scale with C elements, for example shape
+        gamma (torch.Tensor): Contiguous scale with C elements, for example shape
             (C, 1, 1, 1). Same dtype as x.
-        bias (Optional[torch.Tensor]): Bias with C elements. Same dtype as x.
+        bias (Optional[torch.Tensor]): Contiguous bias with C elements. Same dtype as x.
         activation (Optional[str]): Activation after the norm, for example
             "silu". See ``_get_activation_from_str``.
         eps (float): Lower bound of the L2 norm.
@@ -105,8 +105,8 @@ def channel_rmsnorm(
         assert bias.numel() == C, f"bias must have {C} elements, got {bias.numel()}"
         assert bias.dtype == x.dtype, f"dtype mismatch: {bias.dtype} vs {x.dtype}"
         assert bias.device == x.device, "bias must be on the device of x"
-        bias = bias.contiguous()
-    gamma = gamma.contiguous()
+        assert bias.is_contiguous(), "bias must be contiguous"
+    assert gamma.is_contiguous(), "gamma must be contiguous"
 
     _LOGGER.info(
         "CHANNEL_RMSNORM: x=%s dtype=%s activation=%s",

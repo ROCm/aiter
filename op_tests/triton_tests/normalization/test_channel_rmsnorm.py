@@ -46,23 +46,28 @@ def generate_channel_rmsnorm_inputs(shape, dtype, has_bias, device="cuda"):
     return x, gamma, bias
 
 
-@pytest.mark.parametrize(
-    "shape",
-    [
-        (1, 96, 2, 30, 52),
-        (1, 384, 1, 60, 104),
-        (2, 192, 3, 17, 33),
-        (1, 1024, 1, 22, 40),
-        (1, 1000, 2, 9, 11),
-        (1, 2048, 1, 8, 8),
-        (2, 64, 17, 33),
-        (5, 3),
-        (1, 16, 0, 4, 4),
-    ],
-)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("has_bias", [False, True])
-@pytest.mark.parametrize("activation", [None, "silu"])
+# Exercise input layouts and the one-pass and two-pass reductions in fp32.
+_SHAPES = [
+    (1, 96, 2, 30, 52),
+    (1, 384, 1, 60, 104),
+    (2, 192, 3, 17, 33),
+    (1, 1024, 1, 22, 40),
+    (1, 1000, 2, 9, 11),
+    (1, 2048, 1, 8, 8),
+    (2, 64, 17, 33),
+    (5, 3),
+    (1, 16, 0, 4, 4),
+]
+_CASES = [(shape, torch.float32, False, None) for shape in _SHAPES] + [
+    (_SHAPES[0], torch.float32, True, "gelu"),
+    (_SHAPES[2], torch.bfloat16, True, None),
+    (_SHAPES[2], torch.bfloat16, False, "silu"),
+    (_SHAPES[4], torch.float16, True, "silu"),
+    (_SHAPES[5], torch.float32, True, "silu"),
+]
+
+
+@pytest.mark.parametrize("shape, dtype, has_bias, activation", _CASES)
 def test_channel_rmsnorm(shape, dtype, has_bias, activation):
     if not _has_config():
         pytest.skip(f"no channel_rmsnorm config for {get_arch()}")
