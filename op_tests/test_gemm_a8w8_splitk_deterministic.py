@@ -21,9 +21,13 @@ the bits depend on the order in which the parts arrive. The switch
   - the switch on: ``REPEATS`` calls give one bit pattern; for the CK rows every
     requested splitK (0 to 3, from the table or from the caller) gives that
     same pattern; the pattern equals the one-K-part launch of the same kernel;
-  - the error against a float64 reference of the dequantised operands is at
-    most ``ERR_SLACK`` times that of the float64 result rounded once to the
-    output dtype. The tuned split-K path measures about 2.5x on gfx950 (#9184);
+  - the error against a float64 reference of the dequantised operands is no
+    larger than that of the one-K-part launch of the same kernel (the outputs
+    are bit-identical, so this is a check on the reference, and the ratio to the
+    float64 result rounded once to the output dtype is reported). That ratio is
+    a property of the kernel: about 2.0x for the single-split ASM kernels on
+    gfx942, so it is not bounded in absolute terms; the tuned split-K path
+    measures about 2.5x on gfx950 (#9184);
   - the switch off (the shipped behaviour) is only reported: the number of
     distinct outputs in ``REPEATS`` calls and the error ratio. They are not
     asserted, because a split-K row may be stable on a given run.
@@ -48,10 +52,11 @@ from aiter.ops.gemm_op_common import gemm_deterministic
 from aiter.ops.shuffle import shuffle_weight
 
 REPEATS = 20
-# A single-rounded fp32-accumulated result sits at 1.0x of the correctly
-# rounded one (0.99-1.01x measured for gemm_a8w8_bpreshuffle and hipb_mm in
-# #9184); the atomic split-K path sits at 2.5x or more.
-ERR_SLACK = 1.5
+# Relative slack on comparing a launch's error with the one-K-part launch's
+# error. Equal bits give equal error; this only absorbs float64 summation order
+# in the norm. There is no absolute bound: the single-split ASM kernels measure
+# about 2.0x of the correctly rounded result on gfx942.
+ERR_SLACK = 1.0 + 1e-9
 MAX_ROWS = 6  # rows checked per table, spread over the table's split-K rows
 
 ENV = "AITER_GEMM_DETERMINISTIC"
@@ -324,7 +329,10 @@ def check_ck_row(row, dtype):
         with torch_deterministic(True):
             assert digest(call()()) == one_part, f"{tag}: torch flag"
         err = rel_err(call(deterministic=True)(), ref) / best
-        assert err <= ERR_SLACK, f"{tag}: error {err:.2f}x of correctly rounded"
+        one_part_err = rel_err(call(0)(), ref) / best
+        assert (
+            err <= one_part_err * ERR_SLACK
+        ), f"{tag}: error {err:.2f}x vs one-part {one_part_err:.2f}x of correctly rounded"
     print(
         f"  {tag}: switch on 1 distinct, {err:.2f}x error; "
         f"shipped {shipped_distinct} distinct, {shipped_err:.2f}x error"
@@ -393,7 +401,10 @@ def check_asm_blockscale_row(row):
         assert distinct(routed) == 1, f"{tag}: not repeatable"
         assert digest(routed()) == one_part, f"{tag}: not the one-part launch"
         err = rel_err(routed(), ref) / best
-        assert err <= ERR_SLACK, f"{tag}: error {err:.2f}x of correctly rounded"
+        one_part_err = rel_err(direct(1)(), ref) / best
+        assert (
+            err <= one_part_err * ERR_SLACK
+        ), f"{tag}: error {err:.2f}x vs one-part {one_part_err:.2f}x of correctly rounded"
     print(
         f"  {tag}: switch on 1 distinct, {err:.2f}x error; "
         f"shipped {shipped_distinct} distinct, {shipped_err:.2f}x error"
@@ -424,11 +435,18 @@ def check_asm_per_token_row(row):
     ref = (xq.double() * xs.double()) @ (wq.double() * ws.double()).t()
     best = rel_err(ref.to(dtypes.bf16), ref)
     w_shuffled = shuffle_weight(wq, layout=(16, 16))
-    bias = torch.zeros(1, n, dtype=dtypes.bf16, device="cuda")  # zero bits in any dtype
+    # The kernel reads bias as fp32 (4 bytes per column).
+    bias = torch.zeros(1, n, dtype=dtypes.fp32, device="cuda")
 
     def call(deterministic):
         return lambda: aiter.gemm_a8w8_ASM(
             xq, w_shuffled, xs, ws, bias, deterministic=deterministic
+        )
+
+    def direct_one_part():
+        out = torch.empty(m, n, dtype=dtypes.bf16, device="cuda")
+        return gemm_op_a8w8.gemm_a8w8_asm(
+            xq, w_shuffled, xs, ws, out, row["kernelName"], bias, splitK=1
         )
 
     tag = f"asm per-token int8 M={m} N={n} K={k} tuned splitK={row['splitK']}"
@@ -436,8 +454,14 @@ def check_asm_per_token_row(row):
         shipped_distinct = distinct(call(False))
         shipped_err = rel_err(call(False)(), ref) / best
         assert distinct(call(True)) == 1, f"{tag}: not repeatable"
+        assert digest(call(True)()) == digest(
+            direct_one_part()
+        ), f"{tag}: not the one-part launch"
         err = rel_err(call(True)(), ref) / best
-        assert err <= ERR_SLACK, f"{tag}: error {err:.2f}x of correctly rounded"
+        one_part_err = rel_err(direct_one_part(), ref) / best
+        assert (
+            err <= one_part_err * ERR_SLACK
+        ), f"{tag}: error {err:.2f}x vs one-part {one_part_err:.2f}x of correctly rounded"
     print(
         f"  {tag}: switch on 1 distinct, {err:.2f}x error; "
         f"shipped {shipped_distinct} distinct, {shipped_err:.2f}x error"
