@@ -12,6 +12,8 @@ CustomAllreduce.fused_allreduce_attn_res is checked the same way. A row must giv
 
     python op_tests/multigpu_tests/test_flydsl_allreduce_attn_res.py --tp 8
     python op_tests/multigpu_tests/test_flydsl_allreduce_attn_res.py --tp 8 --bench [--shapes 1:8 2048:3] [--csv shapes.csv]
+    add --hidden H for another hidden size (a multiple of 512; the policy fuses only at 7168, so another width
+    tests the kernels directly and the entry point returns None)
 """
 
 import argparse
@@ -20,7 +22,7 @@ import torch
 import torch.distributed as dist
 from torch.multiprocessing import Pool, set_start_method
 
-H = 7168
+H = 7168  # --hidden; the policy has rules for 7168 (Kimi-K3) only, other widths never fuse there
 NB = 9
 TOL = 3e-2
 CASES_M = (1, 3, 8, 9, 28, 32)
@@ -52,7 +54,9 @@ def _reference(parts_sum, residual, bank, nvb, cw, ow, eps=1e-6):
     return out, prefix
 
 
-def _worker(rank, world, init_method):
+def _worker(rank, world, init_method, hidden=H):
+    global H
+    H = hidden
     torch.cuda.set_device(rank)
     dev = torch.device(f"cuda:{rank}")
     dist.init_process_group(
@@ -60,7 +64,21 @@ def _worker(rank, world, init_method):
     )
     group = dist.group.WORLD
     from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.ops.flydsl import allreduce_policy as policy
     from aiter.ops.flydsl.fused_ar_attn_res import FUSED_MAX_TOKENS, AllReduceAttnRes
+
+    def policy_fuses(place, m, nvb):
+        return policy.fused_attn_res_takes(
+            place,
+            m,
+            nvb,
+            decode=m <= 8,
+            arch=get_gfx(),
+            link=policy.detect_link(),
+            world_size=world,
+            hidden=H,
+        )
 
     ca = CustomAllreduce(group, dev)
     op = AllReduceAttnRes(
@@ -84,9 +102,13 @@ def _worker(rank, world, init_method):
         inp.copy_(rnd(m, H, scale=2.0, gen=own))
         residual.copy_(rnd(m, H, scale=4.0))
         bank.copy_(rnd(m, NB, H, scale=4.0))
-        parts = inp.float().cpu()
-        dist.all_reduce(parts, op=dist.ReduceOp.SUM, group=group)
-        return parts.to(dev)
+        # the kernel sums in fp32 in rank order 0..world-1; a reduction in another order can round differently
+        parts = [torch.empty(m, H) for _ in range(world)]
+        dist.all_gather(parts, inp.float().cpu(), group=group)
+        total = parts[0]
+        for p in parts[1:]:
+            total = total + p
+        return total.to(dev)
 
     def check(tag, got, parts_sum, inp, residual, bank, nvb):
         if not op.fuses(inp.shape[0], nvb):
@@ -147,7 +169,10 @@ def _worker(rank, world, init_method):
         got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow)
         torch.cuda.synchronize()
         tag = f"M={m} nvb={nvb} CustomAllreduce.fused_allreduce_attn_res"
-        rows.append(check(tag, got, s, inp, residual, bank, nvb))
+        if policy_fuses("after_attention", m, nvb):
+            rows.append(check(tag, got, s, inp, residual, bank, nvb))
+        else:
+            rows.append((tag + " returns None (policy)", 0.0, True, got is None))
     # The policy: prefill through FusedARAttnRes where it pays, None elsewhere, at both places of a layer.
     for place, m, nvb, fused in POLICY_CASES:
         inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
@@ -156,6 +181,9 @@ def _worker(rank, world, init_method):
         s = fresh(m, inp, residual, bank)
         got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow, place=place)
         torch.cuda.synchronize()
+        fused = (
+            fused and H == 7168
+        )  # the table is the 7168 entry; other widths have none
         tag = f"M={m} nvb={nvb} {place} policy {'fused' if fused else 'None'}"
         if not fused:
             rows.append((tag, 0.0, True, got is None))
@@ -253,7 +281,9 @@ def _read_shapes(args):
     return rows or BENCH_DEFAULT
 
 
-def _bench_worker(rank, world, init_method, shapes, calls, rounds):
+def _bench_worker(rank, world, init_method, shapes, calls, rounds, hidden=H):
+    global H
+    H = hidden
     torch.cuda.set_device(rank)
     dev = torch.device(f"cuda:{rank}")
     dist.init_process_group(
@@ -271,6 +301,7 @@ def _bench_worker(rank, world, init_method, shapes, calls, rounds):
     except ImportError:
         attn_res_hip = None
     takes = policy.fused_attn_res_takes
+    prefill_config = policy.fused_attn_res_prefill_config
     shared = torch.Generator().manual_seed(1000)
     own = torch.Generator().manual_seed(2000 + rank)
 
@@ -324,6 +355,10 @@ def _bench_worker(rank, world, init_method, shapes, calls, rounds):
                 inp, residual, bank, nvb, cw, ow, place=place
             )
 
+        # an untuned width runs the prefill launch tuned for 7168
+        policy.fused_attn_res_prefill_config = lambda **k: prefill_config(
+            **k
+        ) or prefill_config(**{**k, "hidden": 7168})
         policy.fused_attn_res_takes = (
             lambda *a, **k: True
         )  # time the kernel at every shape
@@ -376,6 +411,7 @@ def _bench_worker(rank, world, init_method, shapes, calls, rounds):
                     times[name].append(t0.elapsed_time(t1) * 1000.0 / calls)
         finally:
             policy.fused_attn_res_takes = takes
+            policy.fused_attn_res_prefill_config = prefill_config
         rows.append((m, nvb, place, decision, times, diff))
     dist.barrier(group=group)
     ca.close()
@@ -388,14 +424,14 @@ def bench(args, init_method):
         results = pool.starmap(
             _bench_worker,
             [
-                (r, args.tp, init_method, shapes, args.calls, args.rounds)
+                (r, args.tp, init_method, shapes, args.calls, args.rounds, args.hidden)
                 for r in range(args.tp)
             ],
         )
     print(
         f"| tokens | nvb | place | policy | main (Triton read) us | main (SGLang read) us | fused us |"
         f" fused vs Triton | fused vs SGLang | max abs diff |"
-        f"  (tp {args.tp}, H {H}, slowest rank, median of {args.rounds} rounds of {args.calls} calls)"
+        f"  (tp {args.tp}, H {args.hidden}, slowest rank, median of {args.rounds} rounds of {args.calls} calls)"
     )
     print("|---|---|---|---|---|---|---|---|---|---|")
     for per_rank in zip(*results):
@@ -430,6 +466,9 @@ def main():
     )
     parser.add_argument("--tp", type=int, default=8)
     parser.add_argument(
+        "--hidden", type=int, default=H, help="hidden size, a multiple of 512"
+    )
+    parser.add_argument(
         "--bench",
         action="store_true",
         help="time the fused call against custom all-reduce + attn_res_gate instead of testing",
@@ -452,7 +491,7 @@ def main():
         return
     with Pool(processes=args.tp) as pool:
         results = pool.starmap(
-            _worker, [(r, args.tp, init_method) for r in range(args.tp)]
+            _worker, [(r, args.tp, init_method, args.hidden) for r in range(args.tp)]
         )
     # every rank graded: a case passes when it passes on all ranks; the error shown is the largest over the ranks
     max_fused = results[0][1]
@@ -467,7 +506,7 @@ def main():
             (tag + (f" (fails on ranks {bad})" if bad else ""), e_out, exact, ok)
         )
     print(
-        f"| case (FUSED_MAX_TOKENS = {max_fused}, tp {args.tp}) | out max_abs | prefix exact | pass |"
+        f"| case (FUSED_MAX_TOKENS = {max_fused}, tp {args.tp}, H {args.hidden}) | out max_abs | prefix exact | pass |"
     )
     print("|---|---|---|---|")
     for tag, e_out, exact, ok in rows:
