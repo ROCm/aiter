@@ -1623,6 +1623,9 @@ class CustomAllreduce:
         # AllReduceAttnRes per hidden size, built at the first call
         # (fused_allreduce_attn_res); building it is local, not a collective.
         self._fly_attn_res = {}
+        # FusedARAttnRes (prefill) per hidden size, built at the first prefill
+        # call; it exchanges IPC handles, which every rank's same call makes.
+        self._fly_attn_res_pf = {}
 
         # Rows a source the gfx1250 DCP merge takes, 0 where it does not run
         # (see custom_dcp_merge).
@@ -3914,12 +3917,18 @@ class CustomAllreduce:
         out_eps: float = 1e-6,
         place: str = "after_attention",
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """The decode all-reduce of ``inp`` and the AttnRes read of the new
-        residual in one FlyDSL kernel (``AllReduceAttnRes``), or None when that
-        kernel does not take the shapes or the measured policy says the
-        caller's all-reduce and read are faster at this ``place``
-        (``after_attention`` or ``after_moe``, see ``attn_res_policy``); the
-        caller then runs its own all-reduce and read.
+        """The all-reduce of ``inp`` and the AttnRes read of the new residual in
+        one FlyDSL kernel, or None when the kernel does not take the shapes or
+        the measured policy says the caller's all-reduce and read are faster at
+        this ``place`` and size (``attn_res_policy``); the caller then runs its
+        own all-reduce and read. Up to 8 tokens (decode) it is
+        ``AllReduceAttnRes``, from 29 tokens (prefill) the exact two-stage
+        ``FusedARAttnRes`` with the tuned launch of the policy file.
+
+        ``place`` is ``after_attention`` (o_proj's partial sum, the read before
+        the FFN) or ``after_moe`` (the shared experts' partial sum; ``residual``
+        is then the stream before it, with the latent tail already added, and
+        the read is the next layer's attention read).
 
         Returns ``(out, prefix)``: the normed read and ``residual +
         all_reduce(inp)``. See ``AllReduceAttnRes`` for the arguments. The
@@ -3930,18 +3939,58 @@ class CustomAllreduce:
         if self.disabled or inp.dim() != 2:
             return None
         from aiter.jit.utils.chip_info import get_gfx
-        from aiter.ops.flydsl.attn_res_policy import fused_attn_res_takes
+        from aiter.ops.flydsl.attn_res_policy import (
+            fused_attn_res_prefill_config,
+            fused_attn_res_takes,
+        )
 
+        m, hidden = int(inp.shape[0]), int(inp.shape[1])
+        arch = get_gfx()
+        decode = m <= 8
         if not fused_attn_res_takes(
-            place,
-            int(inp.shape[0]),
-            nvb,
-            decode=True,
-            arch=get_gfx(),
-            world_size=self.world_size,
+            place, m, nvb, decode=decode, arch=arch, world_size=self.world_size
         ):
             return None
-        hidden = int(inp.shape[1])
+        if not decode:
+            cfg = fused_attn_res_prefill_config(arch=arch, world_size=self.world_size)
+            if cfg is None or m % self.world_size or hidden % 512:
+                return None
+            pf = self._fly_attn_res_pf.get(hidden)
+            if pf is None:
+                try:
+                    from aiter.ops.flydsl.fused_ar_attn_res_prefill import (
+                        FusedARAttnRes,
+                    )
+                except ImportError:  # FlyDSL is optional; the same on every rank
+                    return None
+                pf = self._fly_attn_res_pf[hidden] = FusedARAttnRes(
+                    self.group,
+                    self.device,
+                    self.rank,
+                    16384 * hidden,
+                    world=self.world_size,
+                    data_mem=cfg["data_mem"],
+                )
+            if inp.numel() > pf.max_numel:
+                return None
+            out = torch.empty_like(inp)
+            prefix = torch.empty_like(inp)
+            pf.fused(
+                inp.contiguous(),
+                residual.contiguous(),
+                bank[:, :nvb],
+                cw.float().contiguous(),
+                ow.float().contiguous(),
+                out,
+                prefix,
+                cfg["nwg"],
+                cfg["nwaves"],
+                score_eps,
+                out_eps,
+                cfg["knobs"],
+                cfg["wpe"],
+            )
+            return out, prefix
         op = self._fly_attn_res.get(hidden)
         if op is None:
             try:
@@ -4642,6 +4691,9 @@ class CustomAllreduce:
         for op in getattr(self, "_fly_attn_res", {}).values():
             _close_quietly(op)
         self._fly_attn_res = {}
+        for op in getattr(self, "_fly_attn_res_pf", {}).values():
+            _close_quietly(op)
+        self._fly_attn_res_pf = {}
         if getattr(self, "_ptr", 0):
             try:
                 self._ops_dispose(self._ptr)

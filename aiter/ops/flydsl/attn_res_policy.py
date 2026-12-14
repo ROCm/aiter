@@ -36,3 +36,8 @@ def fused_attn_res_takes(
         ):
             return True
     return False
+
+
+def fused_attn_res_prefill_config(*, arch: str, world_size: int) -> dict | None:
+    """The tuned FusedARAttnRes launch (nwg, nwaves, wpe, data_mem, knobs) for this arch and world size, or None."""
+    return _rules().get(arch, {}).get(str(world_size), {}).get("prefill_config")

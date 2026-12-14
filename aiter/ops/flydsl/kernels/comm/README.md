@@ -359,6 +359,25 @@ listed widths at startup. Any other supported width is still built on its first
 call outside a graph capture, and declined during a capture.
 
 
+## Fused all-reduce + AttnRes read (Kimi-K3)
+
+`CustomAllreduce.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow, place=...)` all-reduces a TP partial sum,
+adds it to the residual and runs the attention-residual (AttnRes) read of the result in one kernel. It returns
+`(out, prefix)`: the normed read and `residual + all_reduce(inp)`, or `None` where the caller's all-reduce and read
+are faster; then the caller runs its own.
+
+- Up to 8 tokens (decode): `AllReduceAttnRes` (`fused_ar_attn_res.py`), one-shot.
+- From 29 tokens (prefill): `FusedARAttnRes` (`fused_ar_attn_res_prefill.py`), exact two-stage (reduce-scatter,
+  then the read in the all-gather pass), with the launch tuned for TP8 in the policy file.
+- `place`: `after_attention` (o_proj's sum, the read before the FFN) or `after_moe` (the shared experts' sum on top
+  of the stream with the latent tail added, the next layer's attention read).
+
+When it runs is in `configs/comm/fused_attn_res_policy.json` (read by `attn_res_policy.fused_attn_res_takes`): per
+arch, world size, place, decode or prefill, token range and the smallest number of valid blocks (nvb). The rules
+come from end-to-end runs of Kimi-K3 at TP8 on 8x MI355X against aiter main: a fused read saves a pass over the
+row, which grows with nvb, and the place after the MoE pays only where that saving beats the extra latent
+all-reduce it needs. An arch or world size without rules never fuses.
+
 ## Environment variables
 
 ### Enable the FlyDSL kernels

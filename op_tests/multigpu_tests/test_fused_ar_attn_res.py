@@ -24,6 +24,16 @@ CASES_M = (1, 3, 8, 9, 28, 32)
 CASES_NVB = (1, 5, 8)
 GRAPH_M = (8,)
 FACADE_M = (1, 8, 9)
+# The facade from the policy file (attn_res_policy): (place, tokens, nvb, fused?)
+POLICY_CASES = (
+    ("after_attention", 1024, 1, True),
+    ("after_attention", 2048, 2, False),
+    ("after_attention", 2048, 3, True),
+    ("after_moe", 1024, 8, False),
+    ("after_moe", 2048, 3, True),
+    ("after_moe", 4096, 8, False),
+    ("after_moe", 4, 8, False),
+)
 
 
 def _reference(parts_sum, residual, bank, nvb, cw, ow, eps=1e-6):
@@ -115,6 +125,25 @@ def _worker(rank, world, init_method):
         torch.cuda.synchronize()
         tag = f"M={m} nvb={nvb} CustomAllreduce.fused_allreduce_attn_res"
         rows.append(check(tag, got, s, inp, residual, bank, nvb))
+    # The policy: prefill through FusedARAttnRes where it pays, None elsewhere, at both places of a layer.
+    for place, m, nvb, fused in POLICY_CASES:
+        inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+        residual = torch.empty_like(inp)
+        bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+        s = fresh(m, inp, residual, bank)
+        got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow, place=place)
+        torch.cuda.synchronize()
+        tag = f"M={m} nvb={nvb} {place} policy {'fused' if fused else 'None'}"
+        if not fused:
+            rows.append((tag, 0.0, True, got is None))
+            continue
+        if got is None:
+            rows.append((tag + " returned None", float("nan"), False, False))
+            continue
+        ref_out, ref_prefix = _reference(s, residual, bank, nvb, cw, ow)
+        e_out = (got[0].double() - ref_out).abs().max().item()
+        exact = torch.equal(got[1], ref_prefix)
+        rows.append((tag, e_out, exact, e_out <= TOL and exact))
     for m in GRAPH_M:
         nvb = 8
         inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
