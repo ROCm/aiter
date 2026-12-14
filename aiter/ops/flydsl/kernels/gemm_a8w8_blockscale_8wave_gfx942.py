@@ -21,7 +21,8 @@ B operands are read once per K tile; A packet p is read in stage p. Each packet
 of the next K tile is loaded during this tile and written to LDS one stage
 later (one-stage load lead, "pf1"). Waves 4-7 trail waves 0-3 by one barrier,
 and each compute phase runs at s_setprio 3. ScaleA uses per-lane buffer loads;
-ScaleB uses scalar buffer loads (tensor_shim.buf_scalar_load) into SGPRs.
+ScaleB uses scalar buffer loads (gemm_a8w8_blockscale_utils.s_buffer_load_dword)
+into SGPRs.
 
 Names and helpers follow the gfx950 8-wave kernel
 (gemm_a8w8_blockscale_8wave_gfx950.py). Global A/B loads go through
@@ -40,8 +41,8 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.ops.flydsl.kernels.gemm_a8w8_blockscale_utils import s_buffer_load_dword
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
-from aiter.ops.flydsl.kernels.tensor_shim import buf_scalar_load
 
 
 def _buffer_resource(tensor, num_records_bytes):
@@ -347,18 +348,18 @@ def compile_gemm_fp8_blockscale_gfx942(
 
         def load_scale_b(slot, ki):
             # The two ScaleB values (quadrant_n 0/1) of K tile ki, into SGPRs.
-            # buf_scalar_load emits rocdl.ptr.s.buffer.load, which LLVM tracks
-            # without the extra waits of the legacy intrinsic. The three hints
-            # below keep the ISA of the former inline-asm loads.
+            # s_buffer_load_dword emits rocdl.ptr.s.buffer.load, which LLVM
+            # tracks without the extra waits of the legacy intrinsic. The three
+            # hints below keep the ISA of the former inline-asm loads.
             for quadrant_n in range_constexpr(2):
                 if const_expr(quadrant_n == 1):
                     # Keep the second address add between the loads: back to
                     # back they form an SMEM clause, which needs an s_nop when
                     # one load's result SGPR is the other's offset SGPR.
                     rocdl.sched_barrier(0)
-                # buf_scalar_load takes a dword index; LLVM folds this >> 2 into
-                # its * 4, keeping the byte address math.
-                scale = buf_scalar_load(
+                # s_buffer_load_dword takes a dword index; LLVM folds this >> 2
+                # into its * 4, keeping the byte address math.
+                scale = s_buffer_load_dword(
                     scaleB, (scaleB_offsets[quadrant_n] + ki * 4) >> 2
                 )
                 # No fx op pins a side-effect-free load in place: without a

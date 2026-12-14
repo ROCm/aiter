@@ -24,8 +24,8 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Float8E4M3FN, Float32, T
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.ops.flydsl.kernels.gemm_a8w8_blockscale_utils import s_buffer_load_dword
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
-from aiter.ops.flydsl.kernels.tensor_shim import buf_scalar_load
 
 
 def _lds_byte_ptr(ptr, byte_offset):
@@ -365,8 +365,8 @@ def compile_gemm_fp8_blockscale_gfx950(
 
         def load_scale_b_buffer(ki):
             offset = bid_y * scaleB_elems + ki
-            scale_l = buf_scalar_load(scaleB, offset)
-            scale_r = buf_scalar_load(scaleB, offset + scaleA_stride)
+            scale_l = s_buffer_load_dword(scaleB, offset)
+            scale_r = s_buffer_load_dword(scaleB, offset + scaleA_stride)
             # Keep both SMEM loads ahead of this phase's A DMA. Left free, the
             # scheduler sinks them to the lgkmcnt wait: 1.2% slower on gfx950.
             rocdl.sched_barrier(0)
