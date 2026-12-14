@@ -161,7 +161,7 @@ def compile_mixed_moe_gemm1_common(
     ``"nearest"`` (default) rounds the block amax to the nearest power of two and
     takes 8 exponent steps of headroom; ``"ceil448"`` is the OCP / vLLM
     ``kMxfp8Dynamic`` rule ``2^ceil(log2(amax / 448))`` (the two differ when the amax
-    mantissa is in (1.5, 1.75]). Only the fp8 output quant reads it.
+    mantissa is in [1.5, 1.75]). Only the fp8 output quant reads it.
     """
     if fp8_scale_rule not in ("nearest", "ceil448"):
         raise ValueError(
@@ -301,7 +301,8 @@ def compile_mixed_moe_gemm1_common(
     sk_tag = f"_sk{k_batch}" if is_splitk else ""
     kw_tag = f"_kw{k_wave}" if k_wave > 1 else ""
     go_tag = "_go" if mock_gate_only else ("_gonly" if gate_only else "")
-    sc_tag = "_sc448" if fp8_scale_rule == "ceil448" else ""
+    # The rule only exists in the fp8 output quant; keep one name per kernel.
+    sc_tag = "_sc448" if need_fp8 and fp8_scale_rule == "ceil448" else ""
     gui_tag = "_gui" if gate_up_interleave else ""
     as1_tag = "_as1" if a_scale_one else ""
     xcd_tag = f"_xcd{xcd_swizzle}" if xcd_swizzle > 0 else ""

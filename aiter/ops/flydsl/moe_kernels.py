@@ -2574,6 +2574,10 @@ def _flydsl_moe_stage2_impl(
                     f"elements, got {tuple(out.shape)} for topk={topk}, "
                     f"model_dim={model_dim}"
                 )
+            if out.dtype != torch.bfloat16:
+                raise ValueError(
+                    f"return_per_slot writes bf16 rows, got an out of {out.dtype}"
+                )
             M_logical = out.numel() // (int(topk) * model_dim)
         else:
             M_logical = int(out.shape[0])

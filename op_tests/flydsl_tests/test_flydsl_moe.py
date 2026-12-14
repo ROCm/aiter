@@ -1181,6 +1181,9 @@ def test_flydsl_a8w4_stage1_k_wave_matches_k_wave_1(tile_m, tile_n, k_wave):
         for kw in (1, k_wave)
     ]
     torch.cuda.synchronize()
+    # Bit-exact for this data: the fp8 x fp4 products (6 significant bits, e8m0
+    # block scales) sum exactly in f32, so splitting K over waves cannot change
+    # the result. The overrun this guards against gives garbage, not rounding.
     assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
 
 

@@ -230,7 +230,6 @@ def _tier(rows: list[tuple[int, RouteConfig]], token: int) -> RouteConfig | None
     return rows[-1][1]
 
 
-@functools.lru_cache(maxsize=4096)
 def relu2_routes_config(
     token: int,
     model_dim: int,
@@ -248,13 +247,27 @@ def relu2_routes_config(
     row's time includes the input quantization). MXFP8 changes the inputs of both
     GEMMs, so accept it only for experts trained with MXFP8 activations or on the
     user's request. The table is ``$AITER_CONFIG_FLYDSL_RELU2_ROUTES``, else the
-    shipped one.
+    shipped one; edits to a table already read need ``clear_cache()``.
     """
+    path = os.environ.get(TABLE_ENV) or str(DEFAULT_TABLE)
+    return _config(path, token, model_dim, inter_dim, experts, topk, tuple(a_dtypes))
+
+
+@functools.lru_cache(maxsize=4096)
+def _config(
+    path: str,
+    token: int,
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    a_dtypes: tuple[str, ...],
+) -> RouteConfig | None:
     from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
     if not a_dtypes or not set(a_dtypes) <= {"bf16", "fp8"}:
         raise ValueError(f"a_dtypes must be bf16 and/or fp8, got {a_dtypes!r}")
-    table = _load(os.environ.get(TABLE_ENV) or str(DEFAULT_TABLE))
+    table = _load(path)
     shape = (get_gfx_runtime(), get_cu_num(), model_dim, inter_dim, experts, topk)
     configs = [_tier(table.get((*shape, a_dtype), []), token) for a_dtype in a_dtypes]
     configs = [c for c in configs if c is not None]
@@ -264,4 +277,4 @@ def relu2_routes_config(
 def clear_cache():
     """Re-read the table on the next lookup."""
     _load.cache_clear()
-    relu2_routes_config.cache_clear()
+    _config.cache_clear()
