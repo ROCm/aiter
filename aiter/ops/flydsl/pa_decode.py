@@ -1915,6 +1915,13 @@ def pa_decode(
     wide_kv_addressing = cache_extent >= 2**31
     kv_buffer_u32 = cache_extent < 2**32
 
+    # A sequence's tasks take at most this call's partition bound of slots,
+    # whose context bound only a caller's max_context_length makes tight.
+    live_slots = (
+        num_seqs * max_partitions
+        if arch in ("gfx1250", "gfx1250-strict") and max_context_length is not None
+        else None
+    )
     with torch.cuda.device(dev):
         compiled = compile_pa_decode_tile(
             architecture=arch,
@@ -1927,6 +1934,7 @@ def pa_decode(
             cluster_seqs=cluster_seqs,
             cluster_steps=cluster_steps,
             cluster_runs=cluster_runs,
+            live_slots=live_slots,
             **(
                 {
                     "quant_dtype": "mxfp8" if quant_mx else "fp8",

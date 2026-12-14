@@ -1590,6 +1590,11 @@ class Gfx1250Traits:
     # (mxfp4_gfx1250_resident_ctas): a CTA runs two slots only when the
     # plan's live tasks need more CTAs than this.
     resident_ctas: int = 0
+    # Split-major plan-slot grid (gfx1250_tile_traits). 0 launches slot-major,
+    # (capacity, KV heads * query splits, 1); n > 0 launches
+    # (n, KV heads * query splits, capacity / n): the head and query split
+    # stay on grid y and the plan slot is z * n + x.
+    split_major: int = 0
 
     WAVE = 32
     NWARP = 4

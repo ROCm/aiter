@@ -275,6 +275,7 @@ def compile_pa_decode_tile(
     wave_partials: bool = False,
     wave_pairs: bool = False,
     wave_dims: bool = False,
+    live_slots: int | None = None,
 ):
     """Select and cache a PA-decode kernel and launch wrapper.
 
@@ -338,7 +339,12 @@ def compile_pa_decode_tile(
     partials for the shared reducer, which applies sinks once. A positive
     ``cluster_merge`` P instead merges each sequence's tasks within a cluster
     of P CTAs (see ``compile_gfx1250_pa_decode``); plans must give every
-    sequence at most P tasks.
+    sequence at most P tasks. ``live_slots`` (gfx1250) bounds the plan slots
+    that hold a task: multi-query FP8/BF16 plan-slot grids whose bound is at
+    most half the capacity launch split-major
+    (``Gfx1250Traits.split_major``), every KV head's and query split's live
+    slots first. It orders the launch only; the output does not depend on
+    it.
 
     Pages past the sequence are pinned to block 0 and the unwritten tail of the
     last owned page is read as is. On gfx942/gfx950 with ``mask_unowned_kv``
@@ -406,6 +412,7 @@ def compile_pa_decode_tile(
                 wave_partials=wave_partials,
                 wave_pairs=wave_pairs,
                 wave_dims=wave_dims,
+                live_slots=live_slots,
             )
         )
     if nvfp4:
@@ -978,13 +985,15 @@ def gfx1250_tile_traits(
     wave_partials: bool = False,
     wave_pairs: bool = False,
     wave_dims: bool = False,
+    live_slots: int | None = None,
 ) -> Gfx1250Traits:
     """Select the gfx1250 tile ``compile_pa_decode_tile`` compiles.
 
     Arguments are those of ``compile_pa_decode_tile``; host-known grid bounds
     choose step widths and staging. Selection neither validates nor compiles.
     MXFP4 KV (``kv_dtype=dtypes.fp4x2``) takes ``direct_output`` as its
-    plan-free form (``plan_free``).
+    plan-free form (``plan_free``). ``live_slots`` bounds the plan slots that
+    hold a task (None: no bound).
     """
     kv_fx, query_fx = pa_fx_dtypes(kv_dtype, query_dtype)
     nvfp4 = nvfp4_kv(kv_dtype, kv_scale_dtype)
@@ -1071,6 +1080,36 @@ def gfx1250_tile_traits(
     )
     grid_ctas = grid_sequences * num_kv_heads * query_splits
     one_cta_grid = grid_ctas <= num_compute_units
+    # Plans pack live tasks into the low slots, and a slot-major grid
+    # dispatches x first: the empty slots of KV head 0 (or query split 0)
+    # queue ahead of every later head's live CTAs. Plan-slot grids at most
+    # half live launch split-major instead, the live CTAs of all heads
+    # first; fuller grids keep the slot-major order. One-query grids keep it
+    # too: their short tiles gain little from the order and some lose on
+    # some GPUs. The slot axis (z) stays within its 16-bit extent
+    # conservatively.
+    sparse_slots = (
+        live_slots is not None
+        and compute_dtype in ("fp8", "bf16")
+        and not direct_output
+        and not cluster_merge
+        and fuse_tasks == 1
+        and query_length > 1
+        and num_kv_heads * query_splits > 1
+        and 2 * live_slots <= work_capacity < 2**16
+    )
+    # Block ids b and b + 8 run on one XCD, so a slot-major grid whose
+    # capacity is a multiple of 8 runs every head and query split of slot s
+    # on one XCD (the query splits of a slot read the same KV). Groups of 8
+    # slots on x keep that placement and change only the dispatch order.
+    # Other capacities spread one-split grids slot by slot; their
+    # query-split grids stay slot-major.
+    split_major = 0
+    if sparse_slots:
+        if work_capacity % 8 == 0:
+            split_major = 8
+        elif query_splits == 1:
+            split_major = 1
     # Two-page FP8 steps pay off with one CTA per CU, or when CTAs run several
     # tiles; two-CTA grids of one-tile tasks lose overlap.
     wide_pages = one_cta_grid or (
@@ -1125,6 +1164,7 @@ def gfx1250_tile_traits(
             if fuse_tasks > 1
             else 0
         ),
+        split_major=split_major,
     )
 
 
@@ -1298,6 +1338,10 @@ def compile_gfx1250_pa_decode(t):
         raise NotImplementedError(
             "gfx1250 PA decode query/KV tiles exceed LDS capacity"
         )
+    if t.split_major and (
+        t.cluster_merge or t.direct_output or t.plan_free or t.fuse_tasks > 1
+    ):
+        raise ValueError("split_major launches plan-slot grids only")
     if t in _GFX1250_PA_DECODE_CACHE:
         return _GFX1250_PA_DECODE_CACHE[t]
 
@@ -1364,6 +1408,14 @@ def compile_gfx1250_pa_decode(t):
         quant = (Gfx1250OutputMxQuant if t.quant_mx else Gfx1250OutputQuant)(
             t, quantized_output, output_scale
         )
+
+        def block_slot():
+            # The CTA's plan slot, sequence or cluster CTA; split-major grids
+            # put it on z, in groups of t.split_major slots on x.
+            slot = fx.Int32(gpu.block_id("z" if t.split_major else "x"))
+            if const_expr(t.split_major > 1):
+                slot = slot * t.split_major + fx.Int32(gpu.block_id("x"))
+            return slot
 
         def zero_output(seq, dst):
             # Empty sequences have no attention mass; clear this CTA's rows.
@@ -1461,7 +1513,7 @@ def compile_gfx1250_pa_decode(t):
             # fits one round of resident CTAs, else slots 2 b and 2 b + 1.
             # Scalar loads return out of order, so all of them issue before
             # any is used.
-            fuse_block = fx.Int32(gpu.block_id("x"))
+            fuse_block = block_slot()
             pair = fuse_block * 2
             last_tasks = fx.ptr_load(
                 fx.add_offset(fx.recast_iter(fx.Int32, reduce_info), sequences * 2 - 2),
@@ -1528,7 +1580,7 @@ def compile_gfx1250_pa_decode(t):
             # The fused grid runs only plan slots, never the paths below.
             return
 
-        task_slot = fx.Int32(gpu.block_id("x"))
+        task_slot = block_slot()
         if const_expr(t.cluster_merge):
             # Cluster s runs sequence s's tasks on its leading CTAs. Their
             # tiles follow from the context length and task count exactly as
@@ -1679,9 +1731,7 @@ def compile_gfx1250_pa_decode(t):
                 info = fx.recast_iter(fx.Int32, pmax)
                 count = fx.Int32(info[task_slot * 2 + 1])
                 if const_expr(t.quant_output):
-                    count = (fx.Int32(gpu.block_id("x")) < sequences).select(
-                        count, fx.Int32(0)
-                    )
+                    count = (block_slot() < sequences).select(count, fx.Int32(0))
                 # A trailing empty sequence's start can equal capacity. Its dummy
                 # task read must stay in bounds even though no compute consumes it.
                 task_slot = (count > 0).select(
@@ -1772,7 +1822,7 @@ def compile_gfx1250_pa_decode(t):
                 Gfx1250Pipeline(ctx).run()
         elif const_expr(t.direct_output):
             if const_expr(t.quant_output):
-                block = fx.Int32(gpu.block_id("x"))
+                block = block_slot()
                 if block < sequences:
                     zero_output(direct_seq, pout)
                 else:
@@ -1823,7 +1873,7 @@ def compile_gfx1250_pa_decode(t):
                 )
                 merge.run(seq, part, first * waves, count * waves, capacity)
             elif const_expr(t.quant_output):
-                pad_row = fx.Int32(gpu.block_id("x")) - sequences * t.cluster_merge
+                pad_row = block_slot() - sequences * t.cluster_merge
                 if pad_row >= 0:
                     if pad_row < quant_rows - sequences * t.query_length:
                         pad_output(pad_row)
@@ -1913,7 +1963,11 @@ def compile_gfx1250_pa_decode(t):
                 else None
             ),
         ).launch(
-            grid=(grid_x, kv_heads * t.query_splits, 1),
+            grid=(
+                (t.split_major, kv_heads * t.query_splits, grid_x // t.split_major)
+                if t.split_major
+                else (grid_x, kv_heads * t.query_splits, 1)
+            ),
             block=(t.BLOCK_THREADS, 1, 1),
             stream=stream,
             cluster=(

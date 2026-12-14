@@ -2663,6 +2663,7 @@ def _check_pipe_policy(pa, case, arch, compile_kwargs):
         schedule_kwargs.pop("cluster_seqs", None)
         schedule_kwargs.pop("cluster_steps", None)
         schedule_kwargs.pop("cluster_runs", None)
+        schedule_kwargs.pop("live_slots", None)
         traits = PaDecodeTraits.create(PaDecodeSchedule.select(**schedule_kwargs))
         assert traits.D256_PIPE == (arch == "gfx950")
         if traits.D256_PIPE:
