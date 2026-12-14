@@ -75,8 +75,30 @@ jobs:
               }
             }
 
+            function runCiDenialComment(reason) {
+              let reasonText = reason;
+              if (reason.includes('cannot self-approve')) {
+                reasonText = `PR authors cannot approve their own \`${RUN_CI_LABEL}\` request.`;
+              } else if (reason.includes('is not a write-access user')) {
+                reasonText = `Only users with write, maintain, or admin repository permission can approve \`${RUN_CI_LABEL}\`.`;
+              } else if (reason.startsWith('New commit pushed')) {
+                reasonText = `A new commit was pushed, so any previous \`${RUN_CI_LABEL}\` approval no longer applies to the current SHA.`;
+              }
+
+              return [
+                '### Heavy CI was not approved',
+                '',
+                `I removed \`${RUN_CI_LABEL}\` so GPU-heavy CI will not start without a valid approval.`,
+                '',
+                `Reason: ${reasonText}`,
+                '',
+                `Next step: a write-access maintainer who is not the PR author can add \`${RUN_CI_LABEL}\` again to approve heavy CI for the current commit.`,
+              ].join('\n');
+            }
+
             async function removeRunCi(reason) {
               core.warning(`${reason}; not approving run-ci.`);
+              const commentBody = runCiDenialComment(reason);
               try {
                 await github.rest.issues.removeLabel({
                   owner,
@@ -96,6 +118,12 @@ jobs:
                   throw error;
                 }
               }
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: pr.number,
+                body: commentBody,
+              });
               await core.summary
                 .addHeading('Aiter Run CI Approval')
                 .addRaw(`${reason}; \`${RUN_CI_LABEL}\` was removed.\n`)
