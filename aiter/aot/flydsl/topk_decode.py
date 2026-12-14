@@ -36,13 +36,13 @@ _NEXT_N = 1
 _K = 2048
 
 
-def default_jobs() -> list[dict]:
+def default_jobs(cu_num: int = _CU_NUM) -> list[dict]:
     """The one fixed counts-off sampled specialization."""
     return [
         {
             "kernel_name": f"sampled_topk_gfx950_k{_K}",
             "gfx": AOT_ARCH_DEFAULT,
-            "cu_num": _CU_NUM,
+            "cu_num": cu_num,
             "rows": _ROWS,
             "width": _WIDTH,
             "next_n": _NEXT_N,
@@ -71,8 +71,8 @@ def describe(job: dict) -> str:
     )
 
 
-def collect_jobs(_csv_paths: list[str], _args: argparse.Namespace | None) -> list:
-    return default_jobs()
+def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list:
+    return default_jobs(_replay.job_cu_num(args, _CU_NUM))
 
 
 def main() -> None:
