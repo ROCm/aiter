@@ -41,6 +41,11 @@ transport over a matrix of pinned ``super_tile``/``block``; and
 ``test_quick_allreduce_pinned_codec`` -- the ring with its wire formats
 pinned per lap: all-INT4 at TP8, and one lap lossless to isolate the other;
 and the mesh on its opt-in INT5 and INT6 wire formats at TP4 and TP8.
+It also runs, at every requested world size, the checks that a default run does
+once at the smallest one because they do not depend on the world size (zero
+bytes, first call in capture, for both the plain and the fused all-reduce), and
+the production dispatch with one rank skewed (``AITER_FLY_AR=0`` on the last
+rank).
 
 Every row also checks that all ranks wrote bit-identical output: each rank
 decodes every chunk from the same packets, its own included -- its own from the
@@ -3818,6 +3823,12 @@ def _summarize(name: str, rows: list[dict]) -> None:
         )
 
 
+def _smallest_world(tps, extended: bool) -> list[int]:
+    """The world sizes a check that does not depend on the world size runs at:
+    the smallest requested one, or every one with ``--extended``."""
+    return list(tps) if extended else [min(tps)]
+
+
 def _verify(args, tps, algos, dts, link) -> None:
     # Payloads, and the production window when there is one, per schedule.
     plans = {
@@ -3956,7 +3967,9 @@ def _verify(args, tps, algos, dts, link) -> None:
         "flydsl quick allreduce zero bytes",
         [
             test_quick_allreduce_zero_bytes(tp, algorithm, "ar")
-            for tp, algorithm in itertools.product(tps, algos)
+            for tp, algorithm in itertools.product(
+                _smallest_world(tps, args.extended), algos
+            )
             if _ships(tp, algorithm, link)
         ],
     )
@@ -3994,13 +4007,17 @@ def _verify(args, tps, algos, dts, link) -> None:
         "flydsl quick allreduce production dispatch",
         [test_quick_allreduce_dispatch(tp) for tp in tps],
     )
-    _summarize(
-        "flydsl quick allreduce dispatch with one rank skewed",
-        [test_quick_allreduce_dispatch_skewed_rank(tp) for tp in tps],
-    )
+    if args.extended:
+        _summarize(
+            "flydsl quick allreduce dispatch with one rank skewed",
+            [test_quick_allreduce_dispatch_skewed_rank(tp) for tp in tps],
+        )
     _summarize(
         "flydsl quick allreduce first call in capture",
-        [test_quick_allreduce_first_call_in_capture(tp) for tp in tps],
+        [
+            test_quick_allreduce_first_call_in_capture(tp)
+            for tp in _smallest_world(tps, args.extended)
+        ],
     )
 
 
@@ -4093,12 +4110,17 @@ def _verify_fused(tps, algos, extended: bool) -> None:
         "flydsl quick allreduce rmsnorm zero bytes",
         [
             test_quick_allreduce_zero_bytes(tp, algorithm, "ar_rmsnorm")
-            for tp, algorithm in itertools.product(tps, algos)
+            for tp, algorithm in itertools.product(
+                _smallest_world(tps, extended), algos
+            )
         ],
     )
     _summarize(
         "flydsl quick allreduce rmsnorm first call in capture",
-        [test_quick_allreduce_rmsnorm_first_call_in_capture(tp) for tp in tps],
+        [
+            test_quick_allreduce_rmsnorm_first_call_in_capture(tp)
+            for tp in _smallest_world(tps, extended)
+        ],
     )
     _summarize(
         "flydsl quick allreduce rmsnorm host-side geometry checks",
@@ -4949,7 +4971,9 @@ def main():
         action="store_true",
         help="Also run what production never selects: the legacy fixed\n"
         "shipping shapes, the block sweep, the pinned-codec ring and the\n"
-        "pinned-geometry fp16 transport matrix.",
+        "pinned-geometry fp16 transport matrix. Also run, at every world\n"
+        "size, the checks a default run does only at the smallest one (zero\n"
+        "bytes, first call in capture), and the dispatch with one rank skewed.",
     )
     parser.add_argument(
         "--operation",

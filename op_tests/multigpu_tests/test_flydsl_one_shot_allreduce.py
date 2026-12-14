@@ -46,8 +46,11 @@ NaN pattern it uses as a sentinel.
 
 ``--extended`` adds what production does not run: spot checks of pinned
 configurations no shipped rung uses, at every world size, and the spot-check
-shapes on the production engine too. For the fused one-shot it adds the pinned
-split builds and a large ``eps``.
+shapes on the production engine too, and the production dispatch with one rank
+skewed (``AITER_FLY_AR=0`` on the last rank). For the fused one-shot it adds the
+pinned split builds, a large ``eps`` and the INT4 regime of the production
+dispatch (the quantized backend is the quick all-reduce's, which has its own
+test).
 
 ``--operation`` picks the kernel: ``ar`` the plain all-reduce, ``ar_rmsnorm``
 the fused one. verify runs both unless one is named. The fused suites
@@ -601,14 +604,13 @@ def _run_rank(
     init_method: str,
     engine_kw: dict,
     cases: list[tuple],
-    timing: tuple[int, int],
     window: tuple[int, int] | None = None,
 ) -> dict:
     """One rank of one verify spawn: every case, then the run-ahead loop.
 
     A case is ``(tokens, hidden)``. The engine is built once, so every case
-    shares its compiled rungs and IPC inboxes. *timing* is ``(reps, rounds)``
-    for ``fab.time_graphs``. *window* is the payload range production dispatch
+    shares its compiled rungs and IPC inboxes. Nothing is timed; the bench
+    scenario does that. *window* is the payload range production dispatch
     routes to this engine, if any; the result then carries the rungs the
     engine itself says that range selects.
     """
@@ -617,7 +619,6 @@ def _run_rank(
     cpu_group = _init_dist(rank, tp, init_method, stock=False).cpu_group
     eng = _engine(rank, tp, cpu_group, device, engine_kw)
     production_cfgs = None if window is None else eng.cfgs_for(*window)
-    reps, rounds = timing
 
     rows = []
     try:
@@ -640,9 +641,6 @@ def _run_rank(
                 torch.cuda.synchronize()
                 res = _worst(res, _metrics(out, ref, tp, cpu_group, exact))
             nbytes = inp.numel() * inp.element_size()
-            res["us"] = fab.time_graphs(
-                {"flydsl": g}, cpu_group, reps=reps, rounds=rounds
-            )["flydsl"]
             res["variant"] = eng.variant(nbytes)
             res["cfg"] = eng._pick_cfg(nbytes)
             del g
@@ -1229,7 +1227,6 @@ def _ranks(key: tuple) -> list[dict]:
             key[0],
             engine_kw=dict(key[1]),
             cases=_CASES[key],
-            timing=_TIMING,
             window=_WINDOWS.get(key),
         )
     return _RESULTS[key]
@@ -1337,19 +1334,11 @@ def test_one_shot_allreduce(
                 "the rank-order reference"
             )
     _check(f"tp={tp} {tokens}x{hidden} {engine_kw}", fails)
-    nbytes = tokens * hidden * 2
-    # (tp - 1) adds per element.
-    flops = tokens * hidden * (tp - 1)
-    # The slowest rank is when the collective finishes.
-    us = max(r["us"] for r in rows)
     return {
         "gfx": ARCH,
         "variant": rows[0]["variant"],
         "sqnr_db": min(r["sqnr_db"] for r in rows),
         "bit_identical": not any(r["lanes_differing"] for r in rows),
-        "flydsl us": us,
-        "flydsl TFLOPS": flops / us / 1e6,
-        "flydsl TB/s": nbytes / us / 1e6,
         "flydsl err": max(r["err"] for r in rows),
     }
 
@@ -3282,10 +3271,11 @@ def _verify(args, tps, dts, configs, given, link) -> None:
             "flydsl one-shot allreduce production dispatch",
             [test_one_shot_allreduce_dispatch(tp) for tp in tps],
         )
-        _summarize(
-            "flydsl one-shot allreduce dispatch with one rank skewed",
-            [test_one_shot_allreduce_dispatch_skewed_rank(tp) for tp in tps],
-        )
+        if args.extended:
+            _summarize(
+                "flydsl one-shot allreduce dispatch with one rank skewed",
+                [test_one_shot_allreduce_dispatch_skewed_rank(tp) for tp in tps],
+            )
         _summarize(
             "flydsl one-shot allreduce first call in capture",
             [test_one_shot_allreduce_first_call_in_capture(tp) for tp in tps],
@@ -3363,7 +3353,7 @@ def _verify_fused(tps, extended: bool) -> None:
         [
             test_fused_allreduce_rmsnorm_dispatch(tp, regime)
             for tp in tps
-            for regime in ("NONE", "INT4")
+            for regime in (("NONE", "INT4") if extended else ("NONE",))
         ],
     )
 
@@ -3843,8 +3833,9 @@ def main():
         "--extended",
         action="store_true",
         help="verify: also run what production does not: the spot-check\n"
-        "configurations at every world size, and the spot-check shapes on the\n"
-        "shipped ladder.",
+        "configurations at every world size, the spot-check shapes on the\n"
+        "shipped ladder, the dispatch with one rank skewed, and the INT4\n"
+        "regime of the fused dispatch.",
     )
     parser.add_argument(
         "--operation",
