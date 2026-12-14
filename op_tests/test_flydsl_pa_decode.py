@@ -70,7 +70,7 @@ def test_pa_decode_gfx1250_window_bound_near_int32_limit(device):
         sliding_window=window,
         causal=False,
     )
-    _check_output(output, torch.ones_like(output))
+    _check_output(output, torch.ones_like(output, dtype=torch.float32))
 
 
 @pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e4m3fn])
