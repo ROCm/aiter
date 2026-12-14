@@ -38,6 +38,17 @@ Restore one: `git checkout <base> && git apply experimental/uncommitted/<name>.p
 | `p3_aiter.patch` | 12/11 p3: sparse MLA late gather, MoE XG1 tail, routing qpt table | `02e3fd103e` 2026-12-10 gfx1250 AR + AttnRes: no VGPR spills past 4 GPUs | 7 |
 | `pr8043.patch` | flash-kda-950 test edit | `27b89478cc` 2026-11-30 FlashKDA gfx950 K2: use shared_memory_descriptor.reinterpret | 1 |
 
+
+### 1b. Patches added in a second pass (standalone clones outside the main repos)
+
+| Patch | What | Base commit | Files |
+|---|---|---|---:|
+| `moe_work_aiter_g1.patch` | 11/28 MoE a8w4 experiment clone g1 (a8w4 GEMM, activations, quant_moe, tuned fmoe CSVs) | `4bab55b95` 2026-11-28 | 7 |
+| `moe_work_aiter_g1_clean.patch` | 11/28 MoE a8w4 clone g1, cleaned variant | `4bab55b95` 2026-11-28 | 7 |
+| `moe_work_aiter_g2.patch` | 11/28 MoE a8w4 clone g2 (adds reduce changes) | `4bab55b95` 2026-11-28 | 7 |
+| `moe_work_aiter_route.patch` | 11/28 MoE a8w4 routing clone | `4bab55b95` 2026-11-28 | 6 |
+| `kwork_gpu3_flydsl_scratch_wt_exp.patch` | 11/25 FlyDSL grouped MXFP4 MoE scratch | `76f19a045` 2026-11-25 | 3 |
+
 Do not enable the 12/11 GEMM XCD remap: it faulted GPU 3.
 
 ## 2. Local-only commits kept in this branch history
