@@ -2068,6 +2068,7 @@ def _fused_moe_impl(
             deterministic=deterministic,
             output=output,
             _stage2_override=_stage2_override,
+            _config_shape=_config_shape,
             routing_num_experts=global_E,
             prequantized_a1=prequantized_a1,
             prequantized_a1_scale=prequantized_a1_scale,
@@ -4456,6 +4457,9 @@ def get_2stage_cfgs(
         and q_type == QuantType.per_1x32
         and q_dtype_w == dtypes.fp4x2
         and q_dtype_a == dtypes.fp8
+        and not has_stage1_bias
+        and not has_stage2_bias
+        and not has_stage2_scatter
         and cfg is not None
         and not bypass_tuned_config
         and (
@@ -5619,6 +5623,7 @@ def fused_moe_2stages(
     _stage2_extra_args: dict | None = None,
     output=None,
     _stage2_override: Callable | None = None,
+    _config_shape: tuple[int, int] | None = None,
     routing_num_experts: int | None = None,
     prequantized_a1: torch.Tensor | None = None,
     prequantized_a1_scale: torch.Tensor | None = None,
@@ -5657,12 +5662,15 @@ def fused_moe_2stages(
     if _metadata is not None:
         metadata = _metadata
     else:
+        _cfg_M, _cfg_topk = (
+            (token_num, topk) if _config_shape is None else _config_shape
+        )
         metadata = get_2stage_cfgs(
-            get_padded_M(token_num),  # consider token_num > 1024 as prefill
+            get_padded_M(_cfg_M),  # consider token_num > 1024 as prefill
             model_dim,
             inter_dim,
             E,
-            topk,
+            _cfg_topk,
             dtype,
             q_dtype_a,
             q_dtype_w,
@@ -5753,7 +5761,22 @@ def fused_moe_2stages(
         and dtype in (dtypes.bf16, dtypes.fp16)
         and w1.dtype == dtypes.fp4x2
         and (
-            q_dtype_a in (dtypes.bf16, dtypes.fp16)
+            (
+                q_dtype_a in (dtypes.bf16, dtypes.fp16)
+                and (
+                    activation
+                    in (
+                        ActivationType.Swiglu,
+                        ActivationType.Situv2,
+                        ActivationType.Relu2,
+                    )
+                    or gate_mode == GateMode.INTERLEAVE
+                    or (
+                        activation == ActivationType.Silu
+                        and get_gfx_runtime() == "gfx942"
+                    )
+                )
+            )
             or (q_dtype_a == dtypes.fp4x2 and metadata.ksplit > 1 and is_shuffled)
         )
     ):
@@ -6022,7 +6045,21 @@ def fused_moe_2stages(
         and dtype in (dtypes.bf16, dtypes.fp16)
         and w1.dtype == dtypes.fp4x2
         and (
-            q_dtype_a in (dtypes.bf16, dtypes.fp16)
+            (
+                q_dtype_a in (dtypes.bf16, dtypes.fp16)
+                and (
+                    activation
+                    in (
+                        ActivationType.Swiglu,
+                        ActivationType.Situv2,
+                        ActivationType.Relu2,
+                    )
+                    or (
+                        activation == ActivationType.Silu
+                        and get_gfx_runtime() == "gfx942"
+                    )
+                )
+            )
             or (metadata.ksplit > 1 and is_shuffled)
         )
     ):

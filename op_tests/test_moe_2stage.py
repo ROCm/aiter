@@ -3522,6 +3522,8 @@ def run_gfx942_mxfp4_a16w4_cases():
             (16, 512, 2048),
         )
     ]
+    rows.append(test_gfx942_mxfp4_a16w4(aiter.ActivationType.Situv2, 256, 512, None))
+    rows.append(test_gfx942_mxfp4_a16w4(aiter.ActivationType.Swiglu, 256, 16384, None))
     aiter.logger.info(
         "gfx942 MXFP4 a16w4 summary (markdown):\n%s",
         pd.DataFrame(rows).to_markdown(index=False),

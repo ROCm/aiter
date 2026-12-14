@@ -814,12 +814,11 @@ def _gfx942_mxfp4_a16w4_unsupported_reasons(
     has_stage2_bias,
     is_ep,
     has_stage2_scatter=False,
-    expert,
+    expert=None,
     model_dim,
     inter_dim,
 ) -> list[str]:
     """Return reasons a gfx942 MXFP4 call cannot use the FlyDSL a16w4 backend."""
-    w1_bytes = int(expert) * int(inter_dim) * int(model_dim)
     return [
         why
         for bad, why in (
@@ -872,10 +871,6 @@ def _gfx942_mxfp4_a16w4_unsupported_reasons(
             (
                 inter_dim % 128 != 0,
                 f"inter_dim={inter_dim} (must be a multiple of 128)",
-            ),
-            (
-                w1_bytes > 0xFFFFFFFF,
-                f"packed W1 size {w1_bytes} bytes exceeds 32-bit buffer limit (0xFFFFFFFF)",
             ),
         )
         if bad

@@ -4064,3 +4064,122 @@ def test_shape_is_frozen():
         s.m = 3
     assert ActSpec("silu").activation == ActivationType.Silu
     assert WeightLayout("16x16", "separated").g1u1
+
+
+def test_moev2_sort_alignment_and_a16wmix_runtime_limits(monkeypatch):
+    import functools
+    from types import SimpleNamespace
+
+    from aiter.moev2.segments import flydsl as flydsl_seg
+    from aiter.moev2.segments import sort as sort_mod
+
+    class _Call:
+        def __init__(self, out):
+            self.global_E, self.model_dim, self.dtype = 4, 4, torch.bfloat16
+            self._d = {
+                "topk_ids": None,
+                "topk_weight": None,
+                "expert_mask": None,
+                "num_local_tokens": None,
+                "moe_sorting_dispatch_policy": 0,
+                "output": out,
+            }
+
+        def __getitem__(self, k):
+            return self._d[k]
+
+    buf = torch.empty(17, dtype=torch.bfloat16)
+    odd_out, even_out = buf[1:].view(4, 4), buf[:16].view(4, 4)
+    assert odd_out.data_ptr() % 4 == 2 and even_out.data_ptr() % 4 == 0
+
+    seen = []
+    monkeypatch.setattr(
+        sort_mod.Sort,
+        "run",
+        lambda self, *a, **kw: (
+            seen.append(("Sort", a[9])),
+            (None, None, None, None, torch.zeros(4, 4, dtype=torch.bfloat16)),
+        )[1],
+    )
+    monkeypatch.setattr(
+        sort_mod.SortAux,
+        "run",
+        lambda self, *a, **kw: (
+            seen.append(("SortAux", kw["output"])),
+            (
+                None,
+                None,
+                None,
+                None,
+                torch.zeros(4, 4, dtype=torch.bfloat16),
+                None,
+                None,
+            ),
+        )[1],
+    )
+    monkeypatch.setattr(sort_mod, "call_params", lambda run: (False, False))
+    monkeypatch.setattr(
+        sort_mod, "parse_g2_kname_any", lambda name: {"atomic": True, "v2": True}
+    )
+    monkeypatch.setattr(
+        sort_mod,
+        "_sorted",
+        lambda run, routing: run.values.__setitem__("sorted", routing),
+    )
+
+    for out in (odd_out, even_out):
+        run = SimpleNamespace(
+            c=_Call(out),
+            block_size_M=16,
+            after_sort=None,
+            values={},
+            metadata=SimpleNamespace(
+                output_aux=1,
+                stage2=functools.partial(
+                    flydsl_seg._flydsl_stage2_wrapper,
+                    kernelName="flydsl_moe2_abf16_wfp4_bf16_t16x128x128_atomic",
+                ),
+            ),
+        )
+        sort_mod.Sort().execute(run, {})
+        sort_mod.SortAux().execute(run, {})
+
+    assert seen[0] == ("Sort", None)
+    assert seen[1] == ("SortAux", None)
+    assert seen[2][0] == "Sort" and seen[2][1] is even_out
+    assert seen[3][0] == "SortAux" and seen[3][1] is even_out
+
+    kn1 = "flydsl_moe1_abf16_wfp4_bf16_t32x128x128"
+    with pytest.raises(ValueError, match="block_size_M=16"):
+        flydsl_seg._check_a16wmix_runtime_limits(
+            kn1,
+            block_size_M=16,
+            block_m=32,
+            M=64,
+            topk=4,
+            global_E=8,
+            model_dim=512,
+            inter_dim=256,
+        )
+    with pytest.raises(NotImplementedError, match="input tensor size"):
+        flydsl_seg._check_a16wmix_runtime_limits(
+            kn1,
+            block_size_M=None,
+            block_m=32,
+            M=1 << 20,
+            topk=1,
+            global_E=8,
+            model_dim=2048,
+            inter_dim=256,
+        )
+    with pytest.raises(NotImplementedError, match="intermediate tensor size"):
+        flydsl_seg._check_a16wmix_runtime_limits(
+            kn1,
+            block_size_M=None,
+            block_m=32,
+            M=1 << 18,
+            topk=8,
+            global_E=8,
+            model_dim=512,
+            inter_dim=1024,
+        )

@@ -811,10 +811,6 @@ def test_fallback_cross_activation_match_validates_layout(
             {"has_activation_scales": True, "_has_input_activation_scales": True},
             "activation scales",
         ),
-        (
-            {"expert": 256, "model_dim": 6144, "inter_dim": 4096},
-            "32-bit buffer limit",
-        ),
         ({"inter_dim": 192}, "inter_dim"),
         ({"model_dim": 384}, "model_dim"),
         ({"activation": ActivationType.Gelu}, "activation"),

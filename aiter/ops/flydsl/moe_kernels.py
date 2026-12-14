@@ -1906,6 +1906,10 @@ def _flydsl_moe_stage1_impl(
 
         if b_dtype in ("fp4", "int4") and w1_scale is None:
             raise ValueError(f"FlyDSL a16w-{b_dtype} stage1 requires w1_scale")
+        if w1.device != dev or (w1_scale is not None and w1_scale.device != dev):
+            raise ValueError(
+                f"FlyDSL a16w-{b_dtype} stage1 weights/scales must be on {dev}"
+            )
         _act = "situv2" if act in ("situv2", "situ") else act
         sorted_size = int(sorted_expert_ids.shape[0]) * int(tile_m)
         _alloc = torch.zeros if inter_dim_pad > 0 else torch.empty
@@ -2559,6 +2563,12 @@ def _flydsl_moe_stage2_impl(
                 gemm2_out.zero_()
         if b_dtype in ("fp4", "int4") and w2_scale is None:
             raise ValueError(f"FlyDSL a16w-{b_dtype} stage2 requires w2_scale")
+        if w2.device != inter_states.device or (
+            w2_scale is not None and w2_scale.device != inter_states.device
+        ):
+            raise ValueError(
+                f"FlyDSL a16w-{b_dtype} stage2 weights/scales must be on {inter_states.device}"
+            )
         flydsl_a16w4_gemm2(
             inter_sorted_bf16=inter_states,
             w2_u8=w2.view(torch.uint8).contiguous(),
