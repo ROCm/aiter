@@ -34,7 +34,6 @@ from .kernels.pa_decode_kernel import (
     MERGE_HEAD_DIM,
     MERGE_PARTITIONS,
     MXFP4_GFX1250_MAX_ROWS,
-    MXFP4_GFX1250_ROWS,
     MXFP4_GFX1250_STRICT_REFUSAL,
     compile_pa_decode_tile,
     gfx1250_tile_traits,
@@ -557,6 +556,7 @@ def _pa_decode_mxfp4(
     rows = query_length * group // splits
     resident_ctas = mxfp4_gfx1250_resident_ctas(rows, num_compute_units)
     partitions = 1 if direct else min(work_plan.max_partitions, capacity, seq_tiles)
+    whole = False
     # Split 41-64-row MTP (G16 x MTP4) runs whole, one CTA of 3-4 M-tiles a
     # CU dequantizing V once rather than once a split, when its clusters fit
     # one round with at least 8 tiles a CTA (B64 x 8k: 17.5 -> 15.9 us;
@@ -580,13 +580,15 @@ def _pa_decode_mxfp4(
             and num_seqs * num_kv_heads <= num_compute_units * 15 // 16
             and seq_tiles >= 8 * whole_size
         ):
-            splits, rows = 1, query_length * group
+            splits, rows, whole = 1, query_length * group, True
             resident_ctas = mxfp4_gfx1250_resident_ctas(rows, num_compute_units)
-    # Split MTP whose CTAs leave CUs idle runs 16-row CTAs while they fit
-    # (mxfp4_gfx1250_query_splits): a sequence a CTA without a plan, a task a
-    # CTA in clusters of up to CLUSTER_PARTITIONS (those fit unshrunk), else
-    # the plan's live tasks on the reducer.
-    if gfx1250 and rows <= MXFP4_GFX1250_ROWS:
+    # MTP whose CTAs leave CUs idle runs one-M-tile CTAs (at most 16 rows)
+    # while they fit (mxfp4_gfx1250_query_splits): a sequence a CTA without a
+    # plan, a task a CTA in clusters of up to CLUSTER_PARTITIONS (those fit
+    # unshrunk), else the plan's live tasks on the reducer. Positions that 1,
+    # 2 or 4 splits leave above 32 rows (G16 x MTP3/MTP6, G8 / G12 x MTP5)
+    # split too; tasks the rule above runs whole stay whole.
+    if gfx1250 and not whole:
         splits = mxfp4_gfx1250_query_splits(
             query_length,
             group,

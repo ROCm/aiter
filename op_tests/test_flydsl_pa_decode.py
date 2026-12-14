@@ -2035,7 +2035,8 @@ _MXFP4_GFX1250_CASES = [
                 "lengths": (0, 1, query_length, 255, 256, 257, 1027),
             },
         )
-        # MTP5 x G8 / G12: one split of 40 / 60 rows, the last M-tile part-filled.
+        # These idle grids split positions into one-M-tile CTAs: MTP3 x G16
+        # into 3 CTAs of 16 rows, MTP5 x G8 / G12 into 5 of 8 / 12 rows.
         for query_length, group in (
             (2, 16),
             (3, 16),
@@ -2046,6 +2047,21 @@ _MXFP4_GFX1250_CASES = [
             (5, 8),
             (5, 12),
         )
+    ],
+    # Splits past 4 on idle grids: G16 x MTP6 / MTP8 in 16-row CTAs (6 and 8
+    # splits of 5-CTA clusters fit the CUs at 6 sequences).
+    *[
+        (
+            f"mxfp4-mtp{query_length}-g16-split{query_length}",
+            {
+                **_MXFP4_BASE,
+                "query_dtype": torch.bfloat16,
+                "query_length": query_length,
+                "splits": query_length,
+                "lengths": (0, 1, query_length, 255, 257, 1027),
+            },
+        )
+        for query_length in (6, 8)
     ],
     *[
         (
@@ -2371,7 +2387,8 @@ _MXFP4_INVALID_CASES = [
     # A windowed plan is refused with one partition (served without it) and more.
     ("windowed-plan-1", ValueError, "sliding_window must match work_plan"),
     ("windowed-plan-2", ValueError, "sliding_window must match work_plan"),
-    # gfx1250 only: 5 positions x 16 heads exceed a CTA's 64 rows (5 has no split),
+    # gfx1250 only: 5 positions x 16 heads exceed a CTA's 64 rows on every grid
+    # (the default 1, 2 or 4 splits leave 80; idle CUs do not lift the refusal),
     # and a windowed plan must match the query length.
     ("rows-over-64", NotImplementedError, "at most 64 query rows"),
     ("windowed-plan-query-length", ValueError, "query_length must match work_plan"),

@@ -165,13 +165,21 @@ def mxfp4_gfx1250_query_splits(
     Given ``num_compute_units`` and the call's grid (``num_seqs`` and
     ``num_kv_heads``; ``plan_free``, a ``cluster_merge`` size, or the plan's
     ``live_tasks`` for the reducer), MTP calls whose CTAs leave CUs idle
-    split further, to one 16-row M-tile a CTA, while those CTAs fit: idle CUs
-    run the splits side by side, each re-reading the KV and dequantizing its
-    V (G16 x MTP4 at B1 x 8k: 6.1 -> 4.5 us; B16 x 1k: 5.1 -> 4.1 us). Busy
-    grids keep the shared dequantization (B64 x 32k: 4 splits 0.67x). A
-    sequence (plan-free) or a cluster task a CTA splits within the CUs; the
-    reducer's tasks within half of them (G8 x MTP4 at B1 x 32k, 128 tasks
-    split in 2, ran 2% slower with cold KV)."""
+    split further, to one M-tile (at most 16 rows) a CTA over the fewest of
+    1 to 8 splits, while those CTAs fit: idle CUs run the splits side by
+    side, each re-reading the KV and dequantizing its V (G16 x MTP4 at B1 x
+    8k: 6.1 -> 4.5 us; B16 x 1k: 5.1 -> 4.1 us). Positions that 1, 2 or 4
+    splits leave above 32 rows split as well (G16 x MTP3 at B1 x 8k into 3
+    CTAs: 7.3 -> 5.2 us; G12 x MTP5 into 5 of 12 rows: 7.0 -> 4.0 us at B1 x
+    1k), and so does G16 x MTP8 (8 splits at B1 x 8k with a 4k window: 6.7
+    -> 5.5 us). Busy grids keep the shared dequantization (B64 x 32k: 4
+    splits 0.67x). A sequence (plan-free) or a cluster task a CTA splits
+    within the CUs; the reducer's tasks within half of them (G8 x MTP4 at B1
+    x 32k, 128 tasks split in 2, ran 2% slower with cold KV). Twice the CUs
+    is too many: G16 x MTP8 with 4 KV heads at B1 x 8k (512 CTAs of 8
+    splits) ran 6.8 -> 7.4 us with cold KV. Calls whose default split holds
+    more than MXFP4_GFX1250_MAX_ROWS rows (G16 x MTP5) are refused on every
+    grid, so they never split here."""
     splits = next(
         (
             splits
@@ -181,7 +189,10 @@ def mxfp4_gfx1250_query_splits(
         ),
         max(s for s in (1, 2, 4) if query_length % s == 0),
     )
-    if not num_compute_units:
+    if (
+        not num_compute_units
+        or query_length // splits * query_group_size > MXFP4_GFX1250_MAX_ROWS
+    ):
         return splits
     if plan_free:
         ctas, bound = num_seqs * num_kv_heads, num_compute_units
@@ -192,7 +203,7 @@ def mxfp4_gfx1250_query_splits(
     one_tile = next(
         (
             s
-            for s in (1, 2, 4)
+            for s in range(1, 9)
             if query_length % s == 0 and query_length // s * query_group_size <= 16
         ),
         splits,
@@ -1288,11 +1299,12 @@ def compile_gfx1250_pa_decode(t):
     2 b + 1's holds no mass), others run one after the other. Otherwise CTA b
     runs slot b alone.
     """
-    if t.query_splits not in (range(1, 9) if t.nvfp4 else (1, 2, 4)) or (
+    if t.query_splits not in (range(1, 9) if t.nvfp4 or t.mxfp4 else (1, 2, 4)) or (
         t.query_length % t.query_splits
     ):
         raise ValueError(
-            "query_splits must divide query_length and be 1, 2 or 4 (NVFP4: 1 to 8)"
+            "query_splits must divide query_length and be 1, 2 or 4 "
+            "(NVFP4 and MXFP4: 1 to 8)"
         )
     if t.compute_dtype not in ("fp8", "bf16", "nvfp4", "mxfp4"):
         raise ValueError(f"Unsupported gfx1250 PA compute dtype: {t.compute_dtype}")
