@@ -211,23 +211,6 @@ def _tensor_spec(tensor, token=None) -> TensorSpec:
     attrs = tuple(
         (name, spec_of(extra[name])) for name in sorted(TENSOR_ATTRS) if name in extra
     )
-    return _tensor_spec_of(
-        shape,
-        stride,
-        str(tensor.dtype),
-        tensor.device.type,
-        dim,
-        align,
-        attrs,
-        pad,
-        lead,
-    )
-
-
-@functools.lru_cache(maxsize=4096)
-def _tensor_spec_of(
-    shape, stride, dtype, device, dim, align, attrs, pad, lead
-) -> TensorSpec:
     # Innermost first; size-1 dims (other than the token dim) have no stride
     # of their own and go outermost. At one token the token dim is taken as
     # the outer dimension, strided only past the extent of those inside it.
@@ -248,7 +231,16 @@ def _tensor_spec_of(
     if dim is not None:
         shape = shape[:dim] + (None,) + shape[dim + 1 :]
     return TensorSpec(
-        shape, tuple(strides), tuple(order), dtype, device, dim, align, attrs, pad, lead
+        shape,
+        tuple(strides),
+        tuple(order),
+        str(tensor.dtype),
+        tensor.device.type,
+        dim,
+        align,
+        attrs,
+        pad,
+        lead,
     )
 
 
@@ -356,29 +348,23 @@ class CallSignature:
         return f"{self.entry}({args}) [M={self.m}; {device}]"
 
 
-class Binder:
-    """Binds a call to every parameter of the entry by name, defaults
-    applied (cheaper than ``inspect.Signature.bind``)."""
-
-    def __init__(self, fn, skip_self: bool = False):
-        params = list(inspect.signature(fn).parameters.values())
-        if skip_self:
-            params = params[1:]
-        self.names = tuple(p.name for p in params)
-        self.positional = tuple(
-            p.name
-            for p in params
-            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-        )
-        self.defaults = {p.name: p.default for p in params if p.default is not p.empty}
-
-    def bind(self, args, kwargs) -> dict:
-        if len(args) > len(self.positional):
-            raise Unreplayable("positional arguments past the named ones")
-        given = {**self.defaults, **dict(zip(self.positional, args)), **kwargs}
-        bound = {name: given.pop(name) for name in self.names if name in given}
-        bound.update(sorted(given.items()))
-        return bound
+def bind(signature: inspect.Signature, args, kwargs) -> dict:
+    """A call's arguments by parameter name, defaults applied; those of a
+    ``**kwargs`` parameter by their own names (the replay passes them all
+    by keyword)."""
+    call = signature.bind(*args, **kwargs)
+    call.apply_defaults()
+    bound = {}
+    for name, value in call.arguments.items():
+        kind = signature.parameters[name].kind
+        if kind is inspect.Parameter.VAR_KEYWORD:
+            bound.update(sorted(value.items()))
+        elif kind is inspect.Parameter.VAR_POSITIONAL:
+            if value:
+                raise Unreplayable("positional arguments past the named ones")
+        else:
+            bound[name] = value
+    return bound
 
 
 def _is_set(value) -> bool:

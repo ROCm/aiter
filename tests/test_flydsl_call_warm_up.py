@@ -992,3 +992,23 @@ def test_an_instance_replay_builds_each_absent_entry_once_then_checks(
     assert ok == lands
     assert sorted(only for _, only in calls if only) == [[["c", "a"]], [["c", "b"]]]
     assert {m for m, _ in calls} == {None}
+
+
+def test_a_call_binds_by_name_with_defaults_and_its_extra_keywords():
+    import inspect
+
+    from aiter.aot.flydsl.call_signature import Unreplayable, bind
+
+    def entry(a, b=2, *rest, c=3, **extra):
+        pass
+
+    signature = inspect.signature(entry)
+    assert bind(signature, (1,), {"z": 5, "y": 4}) == {
+        "a": 1,
+        "b": 2,
+        "c": 3,
+        "y": 4,
+        "z": 5,
+    }
+    with pytest.raises(Unreplayable):
+        bind(signature, (1, 2, 9), {})

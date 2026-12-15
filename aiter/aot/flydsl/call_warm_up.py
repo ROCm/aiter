@@ -37,8 +37,8 @@ except ImportError:  # an older torch
     from torch.compiler import is_compiling as _compiling
 
 from .call_signature import (
-    Binder,
     CallSignature,
+    bind,
     capture,
     covers,
     replayable,
@@ -173,7 +173,7 @@ def _declare(name: str, fn, kind: str, declared: dict) -> Entry:
 
 
 class _Local(threading.local):
-    # call: innermost frame [outer frame, (Entry, Binder) or None for an
+    # call: innermost frame [outer frame, (Entry, Signature) or None for an
     # instance's constructor or method, args, kwargs, warm-up state: None
     # until settled, or the instance's _Pending].
     call = None
@@ -758,11 +758,11 @@ def _may_replay(entry: Entry, signature: CallSignature) -> bool:
 def _capture(site: tuple, args: tuple, kwargs: dict):
     """The signature of the entry call, or ``_NOT_WARMED_UP``. (The wrappers
     push no frame under torch.compile.)"""
-    entry, binder = site
+    entry, parameters = site
     if not _enabled():
         return _NOT_WARMED_UP
     try:
-        bound = binder.bind(args, kwargs)
+        bound = bind(parameters, args, kwargs)
         device = _device_info(_call_device(entry, bound))
         return capture(entry.name, entry, bound, device, max_m())
     except Exception as error:  # noqa: BLE001  the call goes on without it
@@ -807,7 +807,7 @@ def replayed_entry(name: str, **declared):
 
     def wrap(fn):
         entry = _declare(name, fn, "call", declared)
-        site = (entry, Binder(fn))
+        site = (entry, inspect.signature(fn))
 
         @functools.wraps(fn)
         def call(*args, **kwargs):
@@ -847,7 +847,9 @@ def replayed_instance(name: str, **declared):
     def wrap(cls):
         init = cls.__init__
         entry = _declare(name, init, "instance", declared)
-        site = (entry, Binder(init, skip_self=True))
+        init_signature = inspect.signature(init)
+        without_self = list(init_signature.parameters.values())[1:]
+        site = (entry, init_signature.replace(parameters=without_self))
 
         @functools.wraps(init)
         def __init__(self, *args, **kwargs):
