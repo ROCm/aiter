@@ -30,7 +30,7 @@ the head_major checks that need no PA kernel: layout, writers, host metadata, th
 the argument refusals; on any gfx1250 (also A0) the GPU metadata tables too.
 head_major Checks
   * layout: the K / V byte offsets of a head block are permutations of its 16384 bytes and follow
-    the documented formulas; writer round trip (bf16 with scale and clamp to +-448, fp8 input, slot
+    the documented formulas; writer round trip (bf16 with scale and clamp to the fp8 max, fp8 input, slot
     -1 skipped, other bytes untouched, no valid slot); pa_decode_bf16_from_paged places every
     token of a page-64 cache at the layout's bytes;
   * host metadata: the work items of every request partition its (window) chunks exactly, kv_indptr =
@@ -1617,6 +1617,8 @@ def check_writer(kv_heads):
     gen = torch.Generator(device="cuda").manual_seed(5)
     pages = 6
     k_off, v_off = aiter.pa_decode_bf16_kv_offsets("cuda")
+    # the writer clamps to the fp8 max: 448 (e4m3fn), 240 (e4m3fnuz, gfx942)
+    fmax = torch.finfo(FP8).max
     for dtype in (torch.bfloat16, FP8):
         cache = aiter.pa_decode_bf16_kv_cache(pages, kv_heads, "cuda", fill=0x55)
         before = cache.view(torch.uint8).clone()
@@ -1626,11 +1628,11 @@ def check_writer(kv_heads):
         k = torch.randn((n, kv_heads, DIM), generator=gen, device="cuda") * 200
         v = torch.randn((n, kv_heads, DIM), generator=gen, device="cuda") * 200
         if dtype == FP8:
-            k8, v8 = k.clamp(-448, 448).to(FP8), v.clamp(-448, 448).to(FP8)
+            k8, v8 = k.clamp(-fmax, fmax).to(FP8), v.clamp(-fmax, fmax).to(FP8)
             aiter.pa_decode_bf16_write_kv(k8, v8, cache, slots)
         else:
-            k8 = (k.to(dtype).float() / 2).clamp(-448, 448).to(FP8)
-            v8 = (v.to(dtype).float() / 2).clamp(-448, 448).to(FP8)
+            k8 = (k.to(dtype).float() / 2).clamp(-fmax, fmax).to(FP8)
+            v8 = (v.to(dtype).float() / 2).clamp(-fmax, fmax).to(FP8)
             aiter.pa_decode_bf16_write_kv(
                 k.to(dtype),
                 v.to(dtype).reshape(n, -1),
@@ -1685,7 +1687,7 @@ def check_writer(kv_heads):
         torch.cuda.synchronize()
         ok &= torch.equal(g_cache.view(torch.uint8), e_cache.view(torch.uint8))
     print(
-        f"{'PASS' if ok else 'FAIL'} writer Hkv={kv_heads}: bf16 (scale 2, clamp +-448) / fp8 inputs, "
+        f"{'PASS' if ok else 'FAIL'} writer Hkv={kv_heads}: bf16 (scale 2, clamp to the fp8 max {fmax:g}) / fp8 inputs, "
         f"slots -1 skipped, other bytes untouched, all-skipped call is a no-op, CUDA-graph replays == eager"
     )
     return ok
