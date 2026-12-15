@@ -115,7 +115,11 @@ def test_m31_fused_layout():
     }
     assert tuple(shape.values()) in SMALL_M_ONLY_LAYOUTS
     assert not SMALL_M_ONLY_LAYOUTS & {(4, 96, 5120, 2304), (8, 48, 7168, 3072)}
-    assert not any(large_m_layout_mtpr(mtpr, **shape) for mtpr in LARGE_M_MTPRS)
+    assert not any(
+        large_m_layout_mtpr(mtpr, **shape, quant=quant)
+        for mtpr in LARGE_M_MTPRS
+        for quant in ("a8w4", "a4w4")
+    )
     for quant in ("a8w4", "a4w4"):
         for mtpr in (256, 512):
             for tokens in (1, 104, mtpr):
