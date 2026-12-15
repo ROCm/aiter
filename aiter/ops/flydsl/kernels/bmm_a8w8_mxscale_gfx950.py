@@ -27,9 +27,9 @@ first stage (scale_preload); otherwise every stage carries its own tile's. The
 tile, so a 128-wide block is four groups reading the same byte.
 A w_scale block may also be a single row, 1x32 only.
 
-K is a multiple of 64. A K of 64 mod 128 is split as if padded to whole MFMA
-steps; its last half step zeroes A's upper 64 K (see half_step). N is a multiple of tile_n, itself a
-multiple of 16. The split-K and xcd_order grids group tiles by 8, one group per
+K is a multiple of 32. A K that 128 does not divide is split as if padded to
+whole MFMA steps; its last step zeroes A's fp8 halves past K (see k_tail). N is
+a multiple of tile_n, itself a multiple of 16. The split-K and xcd_order grids group tiles by 8, one group per
 XCD, rounding up with idle pids when the tile count is not a multiple of 8.
 """
 
@@ -50,8 +50,7 @@ from aiter.ops.flydsl.kernels.kernels_common import (
     set_slp_vectorize_once_used,
 )
 from aiter.ops.flydsl.kernels.mfma_preshuffle_pipeline import group_m_major
-from aiter.ops.flydsl.kernels.quant_utils import emit_mx_e8m0_scale
-from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
+from aiter.ops.flydsl.kernels.quant_utils import emit_mxfp8_quant_bf16_words
 
 WAVE = 64
 MFMA_M = MFMA_N = 16
@@ -60,6 +59,8 @@ SCALE_GROUP = 32  # K per MFMA scale operand
 SCALE_BLOCKS = (32, 128)
 W_SCALE_ROWS = (1, *SCALE_BLOCKS)  # w_scale_n: a 1x32 block scales every B row
 _LDS_BYTES = get_lds_capacity_bytes("gfx950")
+# Workgroups of a persistent (_pst) launch: one per CU of a 256-CU MI355X.
+PERSIST_WGS = 256
 
 
 class _LdsLayout(NamedTuple):
@@ -138,8 +139,8 @@ def _lds_layout(
 
 
 def _padded_k(K):
-    """K rounded up to whole MFMA steps. A K of 64 mod 128 ends in a half step
-    whose upper 64 K the kernel zeroes in A."""
+    """K rounded up to whole MFMA steps. A K that 128 does not divide ends in a
+    partial step (32, 64 or 96 K) whose A halves past K the kernel zeroes."""
     return ceildiv(K, MFMA_K) * MFMA_K
 
 
@@ -157,16 +158,18 @@ def bmm_config_name(
     scale_preload=True,
     b_nt=False,
     xcd_swizzle=0,
+    persist=0,
 ):
     """The tile, waves, stages and K split of a config, then its options:
     ``_bd<n>`` B read straight into registers ``n`` K tiles ahead, ``_nt`` B
     loaded non-temporal, ``_xcd<g>`` the XCD tile order with an xcd_swizzle of
-    ``g``, ``_sps`` scales loaded per stage instead of preloaded."""
+    ``g``, ``_sps`` scales loaded per stage instead of preloaded, ``_pst<p>``
+    persistent: each workgroup runs ``p`` whole tiles, prefetching across them."""
     xcd = f"_xcd{xcd_swizzle or ''}" if xcd_order else ""
     return (
         f"_t{tile_m}x{tile_n}x{tile_k}_w{m_warp}x{n_warp}_nb{num_buffers}"
         f"_sk{splits}{f'_bd{b_ahead}' if b_direct else ''}{'_nt' if b_nt else ''}"
-        f"{xcd}{'' if scale_preload else '_sps'}"
+        f"{xcd}{'' if scale_preload else '_sps'}{f'_pst{persist}' if persist else ''}"
     )
 
 
@@ -199,6 +202,7 @@ def check_bmm_config(
     b_nt=False,
     x_scale_transposed=False,
     xcd_swizzle=0,
+    persist=0,
 ):
     """Raise ValueError unless launch_bmm_a8w8_mxscale can run this config on
     an [*, N, K] x batch problem, else return its LDS layout. Tuners and
@@ -228,7 +232,7 @@ def check_bmm_config(
         and tile_k >= MFMA_K
         and tile_k & (tile_k - 1) == 0  # the A swizzle XORs within a row
         and num_buffers >= 2
-        and K % (MFMA_K // 2) == 0
+        and K % SCALE_GROUP == 0  # whole 16-byte A halves and 32-K scale groups
         and _padded_k(K) % (tile_k * splits) == 0
         and k_span // tile_k >= num_buffers - 1
     ):
@@ -277,7 +281,39 @@ def check_bmm_config(
         raise ValueError("[FlyDSL gfx950] A/B stages must split evenly over threads")
     if layout.arena > _LDS_BYTES:
         raise ValueError(f"[FlyDSL gfx950] LDS overflow: {layout.arena} > {_LDS_BYTES}")
+    if persist:
+        # The K loop runs on across a workgroup's tiles: one batch (the pid ->
+        # tile map has no batch), one split, whole K steps, preloaded
+        # row-layout scales, B register sets indexed by the global step
+        # (b_ahead > 1 when B goes straight to registers).
+        if not (
+            batch == 1
+            and splits == 1
+            and K % MFMA_K == 0
+            and scale_preload
+            and not x_scale_transposed
+            and (not b_direct or b_ahead > 1)
+        ):
+            raise ValueError(
+                "[FlyDSL gfx950] persist needs batch 1, splits 1, K % 128 == 0, "
+                "preloaded row-major scales and b_ahead > 1 with b_direct"
+            )
+        arena = (
+            _persist_c_off(layout.off_pa, layout.panel_a, layout.panel_b)
+            + layout.c_rows * (tile_n + 8) * 2
+        )
+        if arena > _LDS_BYTES:
+            raise ValueError(
+                f"[FlyDSL gfx950] persist LDS overflow: {arena} > {_LDS_BYTES}"
+            )
     return layout
+
+
+def _persist_c_off(off_pa, panel_a, panel_b):
+    """Byte offset of a persistent launch's C staging: past two preloaded
+    scale-panel buffers (tile j reads j % 2 while j + 1's arrive), so the next
+    tile's stages stay in flight through the epilogue."""
+    return ceildiv(off_pa + 2 * (panel_a + panel_b), 16) * 16
 
 
 def _byte_slots(row_bytes, cols):
@@ -351,8 +387,19 @@ def launch_bmm_a8w8_mxscale(
     x_scale_transposed: Constexpr[bool] = False,
     xcd_swizzle: Constexpr[int] = 0,
     fuse_quant_out: Constexpr[bool] = False,
+    persist: Constexpr[int] = 0,
+    persist_wgs: Constexpr[int] = PERSIST_WGS,
 ):
-    """splits > 1 splits K over that many workgroups per output tile. A tile's
+    """persist > 0: a 1-D grid of persist_wgs workgroups, each running persist
+    whole tiles back to back (the host launches it only where the tile count is
+    persist_wgs * persist). The K loop runs on across a workgroup's tiles: the
+    last steps of a tile already issue the next tile's first stages, its B tiles
+    and (into the other of two scale-panel buffers) its scales, and C is staged
+    past both so those stay in flight through the epilogue. Measured on DSv4.1
+    wq_b (N 32768, K 1280, M 545-640, 512 tiles of 160x256): 5-12% faster than
+    the one-tile launch on most MI355X cards (bitwise the same output).
+
+    splits > 1 splits K over that many workgroups per output tile. A tile's
     splits run on one XCD; each writes an FP32 partial, and the last to arrive
     sums them in split order and re-arms the tile's counter, so the result is
     deterministic and one launch suffices. arg_partials holds
@@ -384,11 +431,14 @@ def launch_bmm_a8w8_mxscale(
         )
     k_steps = tile_k // MFMA_K
     k_span = _padded_k(K) // splits  # the K range of one split
-    half_step = K % MFMA_K != 0  # the last MFMA step holds 64 K
+    k_tail = K % MFMA_K  # K of the last MFMA step when partial (32, 64, 96), else 0
     # The 1-D grids (split-K, xcd_order) put tiles in groups of 8, one per XCD;
     # a tile count that is not a multiple of 8 is rounded up with idle pids.
     padded = (splits > 1 or xcd_order) and (N // tile_n * batch) % 8 != 0
     k_tiles = k_span // tile_k  # K tiles per split
+    if persist:  # check_bmm_config rules out the rest
+        assert not fuse_quant_out, "persist: bf16 C"
+        assert persist_wgs % 8 == 0, "persist: whole XCD groups"
     warp_tile_m = tile_m // m_warp
     warp_tile_n = tile_n // n_warp
     m_rep = warp_tile_m // MFMA_M
@@ -417,8 +467,13 @@ def launch_bmm_a8w8_mxscale(
             b_nt,
             x_scale_transposed,
             xcd_swizzle,
+            persist,
         )
     )
+    c_off = 0  # byte offset of the epilogue's C staging
+    if persist:
+        c_off = _persist_c_off(off_pa, panel_a, panel_b)  # checked to fit
+        arena = c_off + c_rows * (tile_n + 8) * 2
     x_cols = scale_span // x_scale_k  # A scales per panel row
     w_cols = scale_span // w_scale_k  # B scales per panel row
     x_slots = not x_scale_transposed and _byte_slots(K // x_scale_k, x_cols)
@@ -452,6 +507,7 @@ def launch_bmm_a8w8_mxscale(
         scale_preload,
         b_nt,
         xcd_swizzle,
+        persist,
     )
     kernel_name = format_kernel_name(
         f"bmm_a8w8_mxscale{config}_b{batch}_s{x_scale_k}_{w_scale_n}x{w_scale_k}"
@@ -477,7 +533,9 @@ def launch_bmm_a8w8_mxscale(
         bid_x, bid_y, bid_z = fx.block_idx
         m_tiles = ceildiv(i32_m, tile_m)
         tiles = m_tiles * (N // tile_n * batch)
-        if const_expr(splits > 1):
+        if const_expr(persist):
+            kt0 = 0  # the persistent dispatch below maps the pid itself
+        elif const_expr(splits > 1):
             # 1-D grid: pid % 8 picks the XCD, so a tile's splits share its L2.
             tile = bid_x // (8 * splits) * 8 + bid_x % 8
             split = bid_x // 8 % splits
@@ -514,7 +572,7 @@ def launch_bmm_a8w8_mxscale(
         else:
             kt0 = 0
 
-        def body():
+        def body(bid_x, bid_y, bid_z, kt0, pcoords=None):
             wave = rocdl.readfirstlane(T.i32, tid // WAVE)
             lane = tid % WAVE
             lane16 = lane % 16
@@ -763,24 +821,25 @@ def launch_bmm_a8w8_mxscale(
                 fx.copy(read16, view, frag)
                 return fx.memref_load_vec(frag)
 
-            def _pair(lo_off, hi_off, hi_mask=None):
+            def _pair(lo_off, hi_off, masks=(None, None)):
                 # fp8 halves 64 K apart form one i32[8] MFMA operand (f8f6f4 ABI).
-                # hi_mask (0 or -1) keeps or clears the upper half.
+                # masks (0 or -1 each, None for -1) keep or clear each half.
                 lo, hi = _read(lo_off), _read(hi_off)
+                lo_mask, hi_mask = masks
+                if const_expr(lo_mask is not None):
+                    lo = lo & lo_mask
                 if const_expr(hi_mask is not None):
                     hi = hi & hi_mask
                 frag = fx.make_rmem_tensor(8, Int32)
                 frag.store(lo.shuffle(hi, list(range(8))))
                 return frag
 
-            def load_a(stage_i32, mi, ks, hi_mask=None):
+            def load_a(stage_i32, mi, ks, masks=(None, None)):
                 row = wmb + mi * MFMA_M + lane16
                 lo = ks * 8 + kgrp
                 swz = row % k_blk16
                 base = stage_i32 + row * (tile_k // 4)
-                return _pair(
-                    base + (lo ^ swz) * 4, base + ((lo + 4) ^ swz) * 4, hi_mask
-                )
+                return _pair(base + (lo ^ swz) * 4, base + ((lo + 4) ^ swz) * 4, masks)
 
             def load_b(stage_i32, ni, ks):
                 group = (wnb + ni * MFMA_N) // 16
@@ -903,29 +962,45 @@ def launch_bmm_a8w8_mxscale(
                     load_b_global(kt0 + t, b_regs[phase % b_sets])
                     rocdl.sched_barrier(0)
 
-            def read_stage(stage, t, b_set):
-                """Every fragment and scale of K tile t, read out of LDS."""
+            def _tail_mask(start, final):
+                """Mask of the half that starts at K offset start of the last
+                (partial) step: lane group g holds K [start + 16g, +16), kept
+                (-1) while inside k_tail, else cleared (0). None keeps every
+                lane's. A non-final split's last step is whole."""
+                groups = (k_tail - start) // 16  # lane groups inside K
+                if const_expr(groups >= 4):
+                    return None
+                mask = (
+                    fx.Int32(0)
+                    if groups <= 0
+                    else (kgrp < groups).select(fx.Int32(-1), fx.Int32(0))
+                )
+                return mask if final is None else final.select(mask, fx.Int32(-1))
+
+            def read_stage(stage, t, b_set, pofs=0):
+                """Every fragment and scale of K tile t, read out of LDS (preloaded
+                panels at byte offset pofs: persist's second buffer)."""
                 stage_i32 = stage * (pitch // 4)
                 # Preloaded panels start at the split's first tile; a stage's
                 # panels hold its own tile only.
                 t_panel = t if scale_preload else 0
-                scale_base = 0 if scale_preload else stage * pitch
+                scale_base = pofs if scale_preload else stage * pitch
                 frags = []
                 for ks in range_constexpr(k_steps):
-                    # The last split's last step may be a half step: its upper
-                    # 64 K of A are zeroed (B and the scales there are a
-                    # neighbouring row's finite bytes, or zeros past the
-                    # tensor). The last tile is always a (static) tail step.
+                    # The last split's last step may be partial: A's fp8 halves
+                    # past K are zeroed (B and the scales there are a
+                    # neighbouring row's bytes, which the GEMM reads anyway, or
+                    # zeros past the tensor). The last tile is always a (static)
+                    # tail step.
                     last = isinstance(t, int) and t == k_tiles - 1 and ks == k_steps - 1
-                    half = half_step and last
                     final = split == splits - 1 if splits > 1 else None
-                    hi_mask = None
-                    if const_expr(half):
-                        hi_mask = fx.Int32(0)
-                        if const_expr(final is not None):
-                            hi_mask = final.select(hi_mask, fx.Int32(-1))
+                    masks = (None, None)
+                    if const_expr(k_tail and last):
+                        masks = tuple(
+                            _tail_mask(start, final) for start in (0, MFMA_K // 2)
+                        )
                     a = [
-                        load_a(stage_i32, mi, ks, hi_mask)
+                        load_a(stage_i32, mi, ks, masks)
                         for mi in range_constexpr(m_rep)
                     ]
                     if const_expr(b_direct):
@@ -1035,25 +1110,28 @@ def launch_bmm_a8w8_mxscale(
                     rocdl.sched_barrier(0)  # keep the copies ahead of the MFMAs
                 mma(frags)
 
-            for t in range_constexpr(b_ahead if b_direct else 0):
-                prefetch_b(t, t + (unroll == 1))
-            if const_expr(scale_preload):
-                issue_scales(0, kt0)  # joins stage 0's asyncmark group
-            for s in range_constexpr(num_buffers - 1):
-                issue(s, kt0 + s)
-            steady = k_tiles - (num_buffers - 1)
-            for i in range(steady // unroll):
-                for phase in range_constexpr(unroll):
-                    step(i * unroll + phase, phase)
-            for t in range_constexpr(steady - steady % unroll, steady):
-                step(t, t % unroll)
-            for j in range_constexpr(num_buffers - 1):
-                step(steady + j, (steady + j) % unroll, tail=j)
+            if const_expr(not persist):
+                for t in range_constexpr(b_ahead if b_direct else 0):
+                    prefetch_b(t, t + (unroll == 1))
+                if const_expr(scale_preload):
+                    issue_scales(0, kt0)  # joins stage 0's asyncmark group
+                for s in range_constexpr(num_buffers - 1):
+                    issue(s, kt0 + s)
+                steady = k_tiles - (num_buffers - 1)
+                for i in range(steady // unroll):
+                    for phase in range_constexpr(unroll):
+                        step(i * unroll + phase, phase)
+                for t in range_constexpr(steady - steady % unroll, steady):
+                    step(t, t % unroll)
+                for j in range_constexpr(num_buffers - 1):
+                    step(steady + j, (steady + j) % unroll, tail=j)
 
             lds_bf16 = fx.recast_iter(
                 fx.PointerType.get(BFloat16.ir_type, fx.AddressSpace.Shared, 16),
                 lds.data.ptr,
             )
+            if const_expr(c_off):
+                lds_bf16 = fx.add_offset(lds_bf16, c_off // 2)
 
             def stage_part(vals, part):
                 """Write the accumulators of rows [part * c_rows, +c_rows) to LDS
@@ -1090,7 +1168,9 @@ def launch_bmm_a8w8_mxscale(
                         if row < c_rows:
                             frag = fx.make_rmem_tensor(4, Int32)
                             src = fx.make_view(
-                                fx.add_offset(lds_i32, (row * c_row + chunk * 8) // 2),
+                                fx.add_offset(
+                                    lds_i32, c_off // 4 + (row * c_row + chunk * 8) // 2
+                                ),
                                 fx.make_layout(4, 1),
                             )
                             fx.copy(read16, src, frag)
@@ -1168,39 +1248,7 @@ def launch_bmm_a8w8_mxscale(
                                 fx.copy(read16, src, frag)
                                 w = Vec(frag.load())
                                 words += [w[e] for e in range_constexpr(4)]
-                            # A bf16's f32 value: low half << 16, high half
-                            # masked in place; exact, so no re-rounding.
-                            amax = Float32(0.0)
-                            for w in words:
-                                lo = (w << Int32(16)).bitcast(Float32)
-                                hi = (w & Int32(-65536)).bitcast(Float32)
-                                amax = fx.maxnumf(amax, abs(lo))
-                                amax = fx.maxnumf(amax, abs(hi))
-                            amax = fx.maxnumf(amax, Float32(1e-10))
-                            e8 = emit_mx_e8m0_scale(
-                                amax,
-                                mode=MxScaleRoundModeInt.RoundUp,
-                                dtype=MxDtypeInt.FP8_E4M3,
-                            )
-                            scale = (Int32(e8) << Int32(23)).bitcast(Float32)
-                            # gfx950 v_cvt_scalef32_pk_fp8_bf16 divides a bf16
-                            # pair by the power-of-two scale and RNE-packs two
-                            # e4m3 bytes into one half of the dword.
-                            codes = []
-                            for d in range_constexpr(8):
-                                pk = fx.full(2, 0, fx.Int16).ir_value()
-                                for half in range_constexpr(2):
-                                    pair = Vec.from_elements(
-                                        [words[2 * d + half]], Int32
-                                    ).bitcast(BFloat16)
-                                    pk = rocdl.cvt_scalef32_pk_fp8_bf16(
-                                        T.vec(2, T.i16),
-                                        pk,
-                                        pair.ir_value(),
-                                        scale.ir_value(),
-                                        half,
-                                    )
-                                codes.append(Vec(pk).bitcast(Int32)[0])
+                            codes, e8 = emit_mxfp8_quant_bf16_words(words)
                             for h in range_constexpr(2):
                                 frag = fx.make_rmem_tensor(4, Int32)
                                 frag.store(
@@ -1223,6 +1271,55 @@ def launch_bmm_a8w8_mxscale(
                                     s_ptr, fx.Int64(grow) * (ldc // 32) + grp
                                 ),
                             )
+
+            if const_expr(persist):
+                # The K steps of the workgroup's tiles as one stream: global step g
+                # reads stage g % num_buffers and B set g % b_sets (both static),
+                # and issues step g + num_buffers - 1, which from a tile's last
+                # steps on is the next tile's (its scale panels with its first
+                # stage, into the other buffer); past the last tile an empty group
+                # keeps the fences' count.
+                pbuf = panel_a + panel_b
+                n_steps = persist * k_tiles
+
+                def coords(j):
+                    return pcoords[j][0] * tile_m, pcoords[j][1] * tile_n
+
+                blk_m, blk_n = coords(0)
+                for t in range_constexpr(b_ahead if b_direct else 0):
+                    load_b_global(t, b_regs[t % b_sets])
+                    rocdl.sched_barrier(0)
+                issue_scales(0, 0)  # tile 0's panels join stage 0's group
+                for st in range_constexpr(num_buffers - 1):
+                    issue(st, st)
+                for j in range_constexpr(persist):
+                    for t in range_constexpr(k_tiles):
+                        g = j * k_tiles + t
+                        fence(num_buffers - 2)
+                        gb = g + b_ahead
+                        if const_expr(b_direct and gb < n_steps):
+                            blk_m, blk_n = coords(gb // k_tiles)
+                            load_b_global(gb % k_tiles, b_regs[gb % b_sets])
+                            rocdl.sched_barrier(0)
+                        blk_m, blk_n = coords(j)
+                        frags = read_stage(
+                            g % num_buffers, t, g % b_sets, (j % 2) * pbuf
+                        )
+                        gi = g + num_buffers - 1
+                        if const_expr(gi < n_steps):
+                            blk_m, blk_n = coords(gi // k_tiles)
+                            if const_expr(gi % k_tiles == 0):
+                                issue_scales((gi // k_tiles % 2) * pbuf, 0)
+                            issue(gi % num_buffers, gi % k_tiles)
+                        else:
+                            rocdl.asyncmark()
+                        rocdl.sched_barrier(0)
+                        mma(frags)
+                    blk_m, blk_n = coords(j)
+                    store_tile([Vec(acc.load()) for acc in accs])
+                    for acc in accs:
+                        acc.store(fx.full(4, 0.0, Float32))
+                return
 
             vals = [Vec(acc.load()) for acc in accs]
             if const_expr(fuse_quant_out):
@@ -1289,19 +1386,33 @@ def launch_bmm_a8w8_mxscale(
                     if tid == 0:
                         fx.ptr_store(fx.Int32(0), counter)
 
+        if const_expr(persist):
+            # logical workgroup w (an XCD-contiguous run, pid % 8 is the XCD) runs
+            # tiles [w persist, (w + 1) persist), M fastest
+            pid = fx.Int32(bid_x)
+            w = pid % 8 * (persist_wgs // 8) + pid // 8
+            pcs = []
+            for j in range_constexpr(persist):
+                tt = w * persist + j
+                pcs.append((tt % m_tiles, tt // m_tiles % (N // tile_n)))
+            body(pcs[0][0], pcs[0][1], 0, 0, pcoords=pcs)
         # The pids past the last tile have nothing to do.
-        if const_expr(padded):
+        elif const_expr(padded):
             if tile < tiles:
-                body()
+                body(bid_x, bid_y, bid_z, kt0)
         else:
-            body()
+            body(bid_x, bid_y, bid_z, kt0)
 
     m_tiles = ceildiv(i32_m, tile_m)
     # Split-K and xcd_order take a 1-D grid of whole groups of 8 tiles.
     grid = (
-        (ceildiv(m_tiles * (N // tile_n * batch), 8) * 8 * splits, 1, 1)
-        if splits > 1 or xcd_order
-        else (m_tiles, N // tile_n, batch)
+        (persist_wgs, 1, 1)
+        if persist
+        else (
+            (ceildiv(m_tiles * (N // tile_n * batch), 8) * 8 * splits, 1, 1)
+            if splits > 1 or xcd_order
+            else (m_tiles, N // tile_n, batch)
+        )
     )
     kernel_bmm(
         fx.Int64(fx.ptrtoint(arg_c)),
@@ -1320,3 +1431,5 @@ def launch_bmm_a8w8_mxscale(
 
 
 set_slp_vectorize_once_used(launch_bmm_a8w8_mxscale, False)
+# kernarg preload is a launch option, set per launcher where the kernel is bound
+# (batched_gemm_a8w8_gfx950._bound_launcher; a ``_npl`` row runs without it)
