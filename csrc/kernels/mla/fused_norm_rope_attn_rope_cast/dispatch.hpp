@@ -104,7 +104,7 @@ inline constexpr H64PlanRoute h64_plan_routes[] = {
     {640, 2, 512, H64Path::staged},     // 601..640
     {768, 1,   0, H64Path::ordered},    // 641..768
 };
-// make_items places one unsplit record per prefix query before any tail records.
+// The worklist places one unsplit record per prefix query before any tail records.
 static_assert([] {
     int first = 144;
     for(auto route : h64_plan_routes)

@@ -651,6 +651,14 @@ __device__ __forceinline__ int h64_order_768(const FusedNormRopeAttnRopeCastArgs
     return ((upper ? 64 : 0) + __ffsll(chosen) - 1) * width + token % width;
 }
 
+// Transpose eight six-query requests at a time. Preserve the order of
+// the final incomplete group and any queries outside the given range.
+__device__ __forceinline__ int interleave_query_48(int index, int count)
+{
+    const int first = index / 48 * 48;
+    return first + 48 <= count ? first + (index % 8) * 6 + index % 48 / 8 : index;
+}
+
 template <class Value, int Count, int Align>
 __device__ __forceinline__ Value* persistent_job_lds()
 {
@@ -705,15 +713,18 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
     int t           = Scheduled ? item.x : tail ? bulk + task / parts : int(blockIdx.x);
     if constexpr(SeparateH64Rows && !Scheduled)
     {
-        // Transpose complete groups of eight six-query requests. The final partial
-        // group keeps its original order. All CSR and output accesses use t.
-        constexpr int request_width      = 6;
-        constexpr int requests_per_group = 8;
-        constexpr int group_size         = request_width * requests_per_group;
-        const int first                  = t / group_size * group_size;
-        if(first + group_size <= (SplitTail ? bulk : a.tokens))
-            t = first + (t % requests_per_group) * request_width +
-                (t % group_size) / requests_per_group;
+        // Preserve interleaving for live tails. When the last round is all
+        // padding, do not transpose full queries into that round. The decision
+        // is uniform across every group that could cross the boundary.
+        int limit = SplitTail ? bulk : a.tokens;
+        if constexpr(!SplitTail && !OrderGroups)
+        {
+            constexpr int workers = h64_staged_workers;
+            if(a.tokens > workers && a.prefix_indptr[workers] == a.prefix_indptr[a.tokens] &&
+               a.extend_indptr[workers] == a.extend_indptr[a.tokens])
+                limit = workers;
+        }
+        t = interleave_query_48(t, limit);
     }
     if constexpr(OrderGroups)
         t = h64_order_768(a, t);
@@ -1132,52 +1143,63 @@ __global__ __launch_bounds__(
     run(a);
 }
 
-__device__ __forceinline__ int interleave_query_48(int index, int count)
+namespace persistent_tail {
+__device__ __forceinline__ int4 read_range(const int* p, const int* e, int q, int t)
 {
-    const int first = index / 48 * 48;
-    return first + 48 <= count ? first + (index % 8) * 6 + index % 48 / 8 : index;
+    const int pb = max(0, min(t * 512, p[q])), eb = max(0, min(t * 128, e[q]));
+    return make_int4(pb, max(pb, min(t * 512, p[q + 1])), eb, max(eb, min(t * 128, e[q + 1])));
 }
 
-namespace persistent_tail {
-template <bool HasHeader = false>
-__global__ void build_direct(const int* p, const int* e, int* work, int t)
+__device__ __forceinline__ int tile_count(int4 r)
 {
-    __shared__ int offset[4 * 16];
+    return (r.y - r.x + 31) / 32 + (r.w - r.z + 31) / 32;
+}
+
+// Stable length buckets. Staged workers with a second job need short first
+// jobs. Ordered workers pair opposite ends of the existing long-first list.
+template <bool Staged>
+__device__ __forceinline__ void order_queries(const int* p,
+                                              const int* e,
+                                              int t,
+                                              int* items,
+                                              int4* spans,
+                                              int* balance)
+{
+    constexpr int passes = Staged ? 2 : 4;
+    constexpr int bins   = Staged ? 8 : 4;
+    constexpr int waves  = passes * 4;
+    static_assert(bins * waves == 64 && h64_staged_workers == 2 * 256);
+    __shared__ int offset[bins * waves];
     const int tid = threadIdx.x, lane = tid % 64, wave = tid / 64;
-    if(!tid)
-    {
-        work[5 * t] = 0;
-        if constexpr(HasHeader)
-            work[-4] = 0;
-    }
-    int query[4], bin[4], local_rank[4];
-    int4 ranges[4];
+    const int count = Staged ? h64_staged_workers : t;
+    int query[passes], bin[passes], local_rank[passes];
+    int4 ranges[passes];
 #pragma unroll
-    for(int pass = 0; pass < 4; pass++)
+    for(int pass = 0; pass < passes; pass++)
     {
         const int w = pass * 256 + tid;
-        const int q = interleave_query_48(w, t);
+        const int q = interleave_query_48(w, count);
         query[pass] = q;
         int4 r      = {0, 0, 0, 0};
         int b       = -1;
-        if(w < t)
+        if(w < count)
         {
-            r.x         = max(0, min(t * 512, p[q]));
-            r.y         = max(r.x, min(t * 512, p[q + 1]));
-            r.z         = max(0, min(t * 128, e[q]));
-            r.w         = max(r.z, min(t * 128, e[q + 1]));
-            const int n = (r.y - r.x + 31) / 32 + (r.w - r.z + 31) / 32;
-            b           = n >= 18 ? 0 : n >= 6 ? 1 : n ? 2 : 3;
+            r           = read_range(p, e, q, t);
+            const int n = tile_count(r);
+            // Three 32-row tiles per bucket cover the common 0..20 tile range.
+            b = Staged ? min(bins - 1, n / 3) : n >= 18 ? 0 : n >= 6 ? 1 : n ? 2 : 3;
+            if constexpr(Staged)
+                spans[q] = r;
         }
         ranges[pass] = r;
         bin[pass]    = b;
         int rank     = 0;
 #pragma unroll
-        for(int k = 0; k < 4; k++)
+        for(int k = 0; k < bins; k++)
         {
             const auto mask = __ballot(b == k);
             if(!lane)
-                offset[k * 16 + pass * 4 + wave] = __popcll(mask);
+                offset[k * waves + pass * 4 + wave] = __popcll(mask);
             if(b == k)
                 rank = __popcll(mask & ((1ull << lane) - 1));
         }
@@ -1195,22 +1217,33 @@ __global__ void build_direct(const int* p, const int* e, int* work, int t)
                 sum += left;
         }
         offset[lane] = sum - v;
-        if(lane == 16 || lane == 32 || lane == 48)
-            if(sum - v != 0 && sum - v != t)
-                atomicOr(work + 5 * t, 1);
+        if constexpr(!Staged)
+            if(lane % waves == 0 && sum - v != 0 && sum - v != t)
+                atomicOr(balance, 1);
     }
     __syncthreads();
 #pragma unroll
-    for(int k = 0; k < 4; k++)
+    for(int k = 0; k < passes; k++)
     {
         const int b = bin[k];
         if(b >= 0)
         {
-            const int dest                      = offset[b * 16 + k * 4 + wave] + local_rank[k];
-            reinterpret_cast<int4*>(work)[dest] = ranges[k];
-            work[t * 4 + dest]                  = query[k];
+            const int dest = offset[b * waves + k * 4 + wave] + local_rank[k];
+            if constexpr(!Staged)
+                spans[dest] = ranges[k];
+            items[dest] = query[k];
         }
     }
+}
+
+__global__ void build_direct(const int* p, const int* e, int* work, int t)
+{
+    if(!threadIdx.x)
+    {
+        work[5 * t] = 0;
+        work[-4]    = 0;
+    }
+    order_queries<false>(p, e, t, work + 4 * t, reinterpret_cast<int4*>(work), work + 5 * t);
 }
 } // namespace persistent_tail
 
@@ -1221,13 +1254,9 @@ __global__ void prepare(const int* p, const int* e, int* plan, int t, int base)
     int i = threadIdx.x;
     if(i >= t - base)
         return;
-    int q       = base + i;
-    auto length = [&](const int* ip, int cap) {
-        int b = max(0, min(cap, ip[q]));
-        return max(b, min(cap, ip[q + 1])) - b;
-    };
-    int tiles = (length(p, t * 512) + 31) / 32 + (length(e, t * 128) + 31) / 32;
-    plan[i]   = tiles >= 6 ? tiles : 0;
+    const auto r    = persistent_tail::read_range(p, e, base + i, t);
+    const int tiles = persistent_tail::tile_count(r);
+    plan[i]         = tiles >= 6 ? tiles : 0;
 }
 template <bool Wide, int Base, int Parts>
 __global__ __launch_bounds__(256, 2) void forward(FusedNormRopeAttnRopeCastArgs a, const int* plan)
@@ -1300,59 +1329,44 @@ hipError_t launch(const FusedNormRopeAttnRopeCastArgs& a, const int* p, hipStrea
 }
 } // namespace fixed_two
 namespace worklist {
-__device__ __forceinline__ void
-make_items(const int* p, const int* e, int* plan, int t, int base, int parts)
+__global__ void prepare(const int* p, const int* e, int* plan, int t, int base, int parts)
 {
     const int thread = threadIdx.x, tail = t - base;
-    int* count = plan + tail;
-    int* items = count + 1;
-    for(int i = thread; i < base; i += blockDim.x)
-        items[i] = interleave_query_48(i, base);
-    __shared__ int starts[h64_worklist_tail_capacity];
+    int* count  = plan + tail;
+    int* items  = count + 1;
+    auto* spans = reinterpret_cast<int4*>(plan + worklist_range_offset(t, tail, parts));
+    persistent_tail::order_queries<true>(p, e, t, items, spans, nullptr);
+
+    // One record per tail query, plus (parts - 1) extra records per split.
+    // Count preceding splits in the two waves instead of scanning on lane 0.
+    static_assert(h64_worklist_tail_capacity == 2 * 64);
+    __shared__ int splits[2];
+    bool split = false;
     if(thread < tail)
     {
-        const int q = base + thread;
-        auto len    = [&](const int* ip, int cap) {
-            int b = max(0, min(cap, ip[q]));
-            return max(b, min(cap, ip[q + 1])) - b;
-        };
-        int tiles        = (len(p, t * 512) + 31) / 32 + (len(e, t * 128) + 31) / 32;
-        const bool split = tiles >= 6;
-        plan[thread]     = split ? tiles : 0;
-        starts[thread]   = split ? parts : 1;
+        const int q     = base + thread;
+        const int4 r    = persistent_tail::read_range(p, e, q, t);
+        const int tiles = persistent_tail::tile_count(r);
+        spans[q]        = r;
+        split           = tiles >= 6;
+        plan[thread]    = split ? tiles : 0;
     }
+    const int lane  = thread % 64;
+    const auto mask = __ballot(split);
+    if(!lane && thread < h64_worklist_tail_capacity)
+        splits[thread / 64] = __popcll(mask);
     __syncthreads();
     if(thread == 0)
-    {
-        int n = base;
-        for(int i = 0; i < tail; ++i)
-        {
-            int size  = starts[i];
-            starts[i] = n;
-            n += size;
-        }
-        *count = n;
-    }
-    __syncthreads();
+        *count = t + (splits[0] + splits[1]) * (parts - 1);
     if(thread < tail)
     {
-        int q = base + thread, start = starts[thread];
-        if(!plan[thread])
+        const int before = __popcll(mask & ((1ull << lane) - 1)) + (thread >= 64 ? splits[0] : 0);
+        const int q = base + thread, start = q + before * (parts - 1);
+        if(!split)
             items[start] = q;
         else
             for(int i = 0; i < parts; ++i)
                 items[start + i] = ~(q * 8 + i);
-    }
-}
-__global__ void prepare(const int* p, const int* e, int* plan, int t, int base, int parts)
-{
-    make_items(p, e, plan, t, base, parts);
-    int4* ranges = reinterpret_cast<int4*>(plan + worklist_range_offset(t, t - base, parts));
-    for(int q = threadIdx.x; q < t; q += blockDim.x)
-    {
-        int pb = max(0, min(t * 512, p[q])), eb = max(0, min(t * 128, e[q]));
-        ranges[q] =
-            make_int4(pb, max(pb, min(t * 512, p[q + 1])), eb, max(eb, min(t * 128, e[q + 1])));
     }
 }
 } // namespace worklist
@@ -1366,7 +1380,7 @@ hipError_t prepare_fixed_plan(const int* p, const int* e, int* plan, int t, hipS
     }
     if(route.path == H64Path::ordered)
     {
-        persistent_tail::build_direct<true><<<1, 256, 0, s>>>(p, e, plan + 4, t);
+        persistent_tail::build_direct<<<1, 256, 0, s>>>(p, e, plan + 4, t);
         return hipGetLastError();
     }
 

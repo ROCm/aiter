@@ -1902,10 +1902,18 @@ def check_wide_decode(heads, tokens, position_dtype):
             assert tokens <= count <= 2 * workers
             records = plan.metadata[offset + 1 : offset + 1 + count].tolist()
             assert sorted(records[:workers]) == list(range(workers))
-            tail_queries = {
-                code if code >= 0 else (~code) // 8 for code in records[workers:]
-            }
-            assert tail_queries == set(range(workers, tokens))
+            # Workers with second jobs should start with the shortest buckets.
+            tiles = ((prefix.diff() + 31) // 32 + (extend.diff() + 31) // 32).tolist()
+            buckets = [min(7, tiles[q] // 3) for q in records[:workers]]
+            assert buckets == sorted(buckets)
+            # Check every part, including both sides of the 64-lane boundary.
+            expected_tail = []
+            for q in range(workers, tokens):
+                if tiles[q] < 6:
+                    expected_tail.append(q)
+                else:
+                    expected_tail.extend(~(q * 8 + part) for part in range(plan.splits))
+            assert records[workers:] == expected_tail
     replay = torch.cuda.CUDAGraph()
     with torch.cuda.graph(replay):
         if plan is not None:
@@ -3095,11 +3103,14 @@ def run_contract_checks():
                             560,
                             561,
                             564,
+                            575,
                             576,
                             577,
                             582,
                             600,
                             601,
+                            639,
+                            640,
                             641,
                             768,
                         )
