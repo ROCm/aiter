@@ -3973,10 +3973,8 @@ def _run_gfx942_one_q_block(seq_lens, num_heads, monkeypatch):
 )
 @torch.inference_mode()
 def test_triton_unified_attn_gfx942_one_q_block(seq_lens, monkeypatch):
-    """q<=2 with 8 queries per KV head launches one query block per sequence.
-
-    BLOCK_Q is 2 for this head layout, so every sequence fits one block. The
-    2d grid counts sequences on axis 1 and the 3d grid on axis 0.
+    """q<=2 with 8 queries per KV head (BLOCK_Q is 2) launches one block per sequence.
+    The 2d grid counts sequences on axis 1 and the 3d grid on axis 0.
     """
     if DEVICE_ARCH != "gfx942":
         pytest.skip("gfx942 one-query-block launch")

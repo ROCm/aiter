@@ -708,9 +708,9 @@ def unified_attention(
     v,
     out,
     cu_seqlens_q,
-    # upper bound on every sequence's query length; it must be at least the longest
-    # one. Short queries launch one query block per sequence, so an underestimate
-    # can leave query rows unwritten. This is not checked at runtime.
+    # max_seqlen_q must be at least every sequence's query length.
+    # An underestimate can leave query rows unwritten, and that is not
+    # checked at runtime.
     max_seqlen_q,
     seqused_k,
     max_seqlen_k,
@@ -1317,12 +1317,8 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
 
 
 def _gfx942_one_q_block(params: _UAParams, block_q: int) -> bool:
-    """One program per sequence when the query fits in one Triton block.
-
-    gfx942 only. The padded grid is ``num_tokens // BLOCK_Q + num_seqs``, and
-    the prologue index ``start // BLOCK_Q + seq`` assumes those empty slots.
-    q=1 is already one block through ``ALL_DECODE``. The constexpr stays off
-    on every other arch, including the gfx950 gluon kernel.
+    """On gfx942, one program per sequence when the query fits in one Triton block.
+    q=1 stays on ALL_DECODE, and the path stays off on every other arch.
     """
     return (
         DEVICE_ARCH == "gfx942"
@@ -2012,9 +2008,9 @@ def _unified_attention_gfx950(
     BLOCK_Q = BLOCK_M // params.num_queries_per_kv
     assert BLOCK_Q >= 1
 
-    # every sequence fits one query block: launch exactly one per sequence.
-    # This trusts max_seqlen_q. An underestimate drops query rows (the
-    # previous grid covered them). Checking the lengths would sync the device.
+    # Launch one query block per sequence when max_seqlen_q fits in one block.
+    # Checking each length would sync the device, so an underestimate can
+    # drop query rows.
     one_q_block = not params.all_decode and params.max_seqlen_q <= BLOCK_Q
     if params.all_decode:
         total_query_blocks = params.num_seqs
