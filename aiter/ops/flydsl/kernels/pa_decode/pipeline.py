@@ -2873,6 +2873,9 @@ class Gfx1250Pipeline:
                 # The next stage's page: its table load completes behind
                 # this step's wait and barrier.
                 next_base = token_base + t.TOKENS
+                if const_expr(t.block_size < t.TOKENS):
+                    # Page16 steps: each wave's 16 rows are one page.
+                    next_base = next_base + ctx.warp * 16
                 next_safe = (next_base < ctx.planned_context).select(
                     next_base, fx.Int32(0)
                 )

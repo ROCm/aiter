@@ -1830,6 +1830,10 @@ class Gfx1250Traits:
         # query-tile head bytes gain; plain-V FP8 tiles and BF16 tiles with
         # more (D256 with four query tiles, D512 with two) measured 2-3%
         # slower with it.
+        # Page16 steps hold one page per wave, so each wave prefetches its own
+        # page. Only unwindowed BF16 tiles gain from that; FP8 page16 tiles
+        # measured up to 2% slower on single-sequence grids (per-tensor) or
+        # throughout (per-token).
         return (
             self.use_tdm
             and self.compute_dtype in ("fp8", "bf16")
@@ -1837,7 +1841,14 @@ class Gfx1250Traits:
             and not self.bf16_packed
             and self.trans_v
             and self.buffers == 2
-            and self.block_size % self.TOKENS == 0
+            and (
+                self.block_size % self.TOKENS == 0
+                or (
+                    self.block_size == 16
+                    and self.compute_dtype == "bf16"
+                    and self.sliding_window == 0
+                )
+            )
             and self.m_tiles * self.head_dim * self.elem_bytes <= 1024
         )
 

@@ -2052,8 +2052,12 @@ class Gfx1250Memory:
             # looked it up already (ctx.tdm_next_page).
             page = getattr(ctx, "tdm_next_page", None)
             if const_expr(page is None):
-                safe_base = (token_base < ctx.planned_context).select(
-                    token_base, fx.Int32(0)
+                # Page16 steps hold one page per wave: each wave looks up its own.
+                page_base = token_base
+                if const_expr(t.block_size < t.TOKENS):
+                    page_base = token_base + ctx.warp * 16
+                safe_base = (page_base < ctx.planned_context).select(
+                    page_base, fx.Int32(0)
                 )
                 page = fx.Int32(
                     table[
