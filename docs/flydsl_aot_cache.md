@@ -5,7 +5,7 @@ This page covers three things:
 - Why FlyDSL 0.5.0 kernels are slow on first call in every new process.
 - The general ways to deal with it, and why aiter picks an exported-object
   cache.
-- The design of aiter's `aiter/ops/flydsl/aot_cache.py`, with the preshuffle
+- The design of aiter's `aiter/aot/flydsl/aot_cache.py`, with the preshuffle
   GEMM as the first user.
 
 ## 1. The problem
@@ -103,12 +103,12 @@ internals, which a FlyDSL release may move or rename without notice:
 
 Re-run `python3 -m pytest -q tests/test_flydsl_aot_cache.py` on every FlyDSL pin bump.
 
-## 4. aiter design: `aiter/ops/flydsl/aot_cache.py`
+## 4. aiter design: `aiter/aot/flydsl/aot_cache.py`
 
 The design is the exported-object cache of §2.3, built on the FlyDSL APIs
 in §3.
 
-Kernels opt in at their launcher factory (`aiter/ops/flydsl/aot_launch.py`,
+Kernels opt in at their launcher factory (`aiter/aot/flydsl/aot_launch.py`,
 §6); the op wrapper keeps calling `_run_compiled`, which hands a bound
 launcher to the cache:
 
@@ -190,7 +190,7 @@ the directory if it grows too big.
 MegaMoE tables only (and the tuned GEMM tables if it is asked to, below). The
 planner, GDN, conv, FP8 attention, QKV front and unified attention replays
 run at first use instead
-(`aiter/ops/flydsl/aot_warm_up.py`). They are listed in
+(`aiter/aot/flydsl/aot_warm_up.py`). They are listed in
 `aiter/aot/flydsl/sources.py` (`WARM_UP_MODULES`), each with the caches it
 fills, the tuned table it replays and the archs of its job list. The first
 launch of a process that finds no entry on disk for one of those caches
@@ -243,9 +243,9 @@ is built at its launch, as before. The serving process never enters
   `FLYDSL_RUNTIME_ENABLE_CACHE=0`, which leaves nothing to keep, does.
 
 A server that must not stall on a first request calls
-`aiter.ops.flydsl.aot_warm_up.warm_up_all()` while it starts: it warms every
+`aiter.aot.flydsl.aot_warm_up.warm_up_all()` while it starts: it warms every
 one of these modules up at once and returns what each came to.
-`python -m aiter.ops.flydsl.aot_warm_up [module ...]` does the same from a
+`python -m aiter.aot.flydsl.aot_warm_up [module ...]` does the same from a
 shell on the device, and exits non-zero unless every module has its entries.
 `GPU_ARCHS=<gfx> python -m aiter.aot.flydsl.<module> --cu-num <cu>` prebuilds
 one where there is no device, e.g. for a read-only image, whose processes
@@ -312,7 +312,7 @@ warm-up. What differs:
   requests for ten minutes in all, on an empty cache. A server warms its
   tables up while it starts instead, in one replay per table
   (`aot_warm_up.warm_up_tuned_tables()`, or
-  `python -m aiter.ops.flydsl.aot_warm_up --tuned-gemm [table ...]` from a
+  `python -m aiter.aot.flydsl.aot_warm_up --tuned-gemm [table ...]` from a
   shell, with `AITER_CONFIG_GEMM_*` naming its model's tables): a lookup of
   a table warmed up so starts no replay, also one that waited for that
   replay. A table with no FlyDSL row for the device starts none; one that

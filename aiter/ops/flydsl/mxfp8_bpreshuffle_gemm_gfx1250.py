@@ -19,7 +19,7 @@ import re
 import torch
 from torch import Tensor
 
-from .aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 
 _run_compiled = None
 _ptr_arg = None

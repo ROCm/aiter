@@ -368,7 +368,7 @@ def _run_compiled(exe, *args, specialization_key=None):
     A specialization key gives a multi-constexpr JitFunction one compiled
     callable per configuration. Factory-style launchers should leave it unset.
 
-    A launcher bound by ``aiter.ops.flydsl.aot_launch`` launches through its
+    A launcher bound by ``aiter.aot.flydsl.aot_launch`` launches through its
     ``FlyDSLAotCache`` instead.
     """
     aot = getattr(exe, "_aiter_aot", None)
@@ -401,7 +401,7 @@ def _run_compiled(exe, *args, specialization_key=None):
 def _aot_prebuilding() -> bool:
     """Whether this process is an AOT prebuild (``aot_cache._prebuilding``);
     asked only for a bound launcher, so the cache module is loaded."""
-    return sys.modules["aiter.ops.flydsl.aot_cache"]._prebuilding()
+    return sys.modules["aiter.aot.flydsl.aot_cache"]._prebuilding()
 
 
 def _compile_and_keep(exe, *args):
@@ -418,7 +418,7 @@ def _compile_and_keep(exe, *args):
         if env.compile.compile_only:
             _run_compiled(exe, *args)
             return None
-        from ..aot_launch import preload_bound
+        from aiter.aot.flydsl.aot_launch import preload_bound
 
         kernel = preload_bound(exe, args)
         if kernel is not None:
@@ -453,7 +453,7 @@ def _preload_compiled(exe, *args, specialization_key=None):
             # returns None, as flyc.compile does under COMPILE_ONLY.
             _run_compiled(exe, *args, specialization_key=specialization_key)
             return None
-        from ..aot_launch import preload_bound
+        from aiter.aot.flydsl.aot_launch import preload_bound
 
         loaded = preload_bound(exe, args, specialization_key)
         if loaded is not None:
@@ -466,7 +466,7 @@ def _preload_compiled(exe, *args, specialization_key=None):
         return preload(*args)
 
     # Not loaded: this process has no AOT cache to protect.
-    aot_cache = sys.modules.get("aiter.ops.flydsl.aot_cache")
+    aot_cache = sys.modules.get("aiter.aot.flydsl.aot_cache")
 
     with _PRELOAD_COMPILE_LOCK:
         old_compile_only = os.environ.get("COMPILE_ONLY")
