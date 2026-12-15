@@ -568,6 +568,36 @@ def test_the_calls_switch_and_its_former_name_turn_call_warm_up_off(monkeypatch,
     assert not call_warm_up._enabled(entry)
 
 
+def _calls(f):
+    return f()
+
+
+@pytest.mark.parametrize("by_aiter", [False, True])
+def test_a_compile_outside_entry_calls_is_reported_only_for_aiter(
+    monkeypatch, by_aiter
+):
+    """Another package's FlyDSL kernel, compiled outside every aiter entry,
+    is not aiter's to warm up: no "not warmed up" warning for it."""
+    import types
+
+    from aiter.aot.flydsl import call_warm_up
+
+    checked = []
+    monkeypatch.setattr(call_warm_up, "_warn_unwarmed", True)
+    monkeypatch.setattr(
+        call_warm_up, "check_launch", lambda *args: checked.append(args)
+    )
+    watched = call_warm_up._watcher(lambda: "compiled", "JIT compile of", True)
+    caller = _calls
+    if by_aiter:
+        path = os.path.join(call_warm_up._AITER_DIR, "ops", "a_kernel.py")
+        code = _calls.__code__.replace(co_filename=path)
+        caller = types.FunctionType(code, globals())
+    assert call_warm_up._local.call is None
+    assert caller(watched) == "compiled"
+    assert len(checked) == int(by_aiter)
+
+
 def test_a_miss_inside_a_warmed_up_call_says_the_warm_up_did_not_build_it(
     monkeypatch,
 ):

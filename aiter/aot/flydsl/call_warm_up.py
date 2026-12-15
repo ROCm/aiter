@@ -294,6 +294,27 @@ _INFRASTRUCTURE = (
 )
 
 
+# The aiter package, with a trailing separator.
+_AITER_DIR = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+_AITER_DIR += os.sep
+
+
+def _launched_by_aiter(flydsl_dir: str, skip: int = 2) -> bool:
+    """Whether the innermost caller outside the AOT cache and FlyDSL is
+    aiter code: a kernel of aiter's, not another package's FlyDSL kernel."""
+    frame = sys._getframe(skip)
+    while frame is not None:
+        path = frame.f_code.co_filename
+        if not path.startswith(flydsl_dir) and not any(
+            part in path for part in _INFRASTRUCTURE
+        ):
+            return os.path.abspath(path).startswith(_AITER_DIR)
+        frame = frame.f_back
+    return False
+
+
 def launch_origin(skip: int = 1) -> str:
     """``file:line in function`` of the innermost caller outside the AOT
     cache and FlyDSL's compiler (for logs)."""
@@ -416,6 +437,7 @@ def _kernel_name(what: str, args: tuple, kwargs: dict) -> str:
 
 
 def _watcher(original, what: str, build: bool):
+    import flydsl
     from flydsl.utils import env as fly_env
 
     # The compile runs under FlyDSL's artifact lock, which a replay would
@@ -426,11 +448,16 @@ def _watcher(original, what: str, build: bool):
     # where other threads' traces wait for the replay as well. The replay is
     # a process of its own and takes none of these.
     settle = not build
+    flydsl_dir = os.path.dirname(os.path.abspath(flydsl.__file__)) + os.sep
 
     @functools.wraps(original)
     def watched(*args, **kwargs):
+        # Outside an entry call, only a compile that aiter code launched is
+        # logged as not warmed up: other packages' FlyDSL kernels are not
+        # aiter's to warm up.
         if (
-            _local.call is not None or (build and _warn_unwarmed)
+            _local.call is not None
+            or (build and _warn_unwarmed and _launched_by_aiter(flydsl_dir))
         ) and not fly_env.compile.compile_only:
             check_launch(_kernel_name(what, args, kwargs), what, settle, build)
         return original(*args, **kwargs)
