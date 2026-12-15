@@ -260,7 +260,7 @@ def _c_error(m):
 def _reraise_c_error(m):
     try:
         return int("not a number")
-    except ValueError:
+    except ValueError:  # noqa: TRY203  the re-raise is the case
         raise  # the C error, passed on
 
 
