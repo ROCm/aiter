@@ -58,10 +58,11 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import arith, gpu, ptrtoint, rocdl
+from flydsl.expr import gpu, ptrtoint, rocdl
 from flydsl.expr.typing import T
 
 import aiter.ops.flydsl.moe_kernels as mk
+from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 from aiter.ops.flydsl.kernels import mixed_moe_gemm_2stage_common as C
 from aiter.ops.flydsl.kernels import mxmoe_dispatcher as mxd
 from aiter.ops.flydsl.kernels.kernels_common import create_llvm_ptr
@@ -148,16 +149,15 @@ def counters_clean(device=None):
     )
 
 
-def _atomic(op, addr, val):
-    return fx.Int32(
-        llvm.AtomicRMWOp(
-            op,
-            create_llvm_ptr(addr),
-            _to_raw(fx.Int32(val)),
-            llvm.AtomicOrdering.monotonic,
-            syncscope="agent",
-            alignment=4,
-        ).result
+def _atomic_add(addr, val):
+    return fx.atomic_add(
+        create_llvm_ptr(addr), fx.Int32(val), syncscope=fx.rocdl.SyncScope.Agent
+    )
+
+
+def _atomic_xchg(addr, val):
+    return fx.atomic_xchg(
+        create_llvm_ptr(addr), fx.Int32(val), syncscope=fx.rocdl.SyncScope.Agent
     )
 
 
@@ -176,7 +176,7 @@ def _counter_hooks(ws, tid, producers, consumers):
         @flyc.jit
         def _sig():
             if ok:
-                _atomic(llvm.AtomicBinOp.add, addr, 1)
+                _atomic_add(addr, 1)
 
         _sig()
 
@@ -187,14 +187,14 @@ def _counter_hooks(ws, tid, producers, consumers):
         @flyc.jit
         def _wait():
             if ok:
-                v = _atomic(llvm.AtomicBinOp.add, addr, 0)
+                v = _atomic_add(addr, 0)
                 n = fx.Int32(0)
                 while (v < producers) & (n < fx.Int32(SPIN_MAX)):
                     rocdl.s_sleep(1)
-                    v = _atomic(llvm.AtomicBinOp.add, addr, 0)
+                    v = _atomic_add(addr, 0)
                     n = n + fx.Int32(1)
                 if v < producers:
-                    _atomic(llvm.AtomicBinOp.add, ws + fx.Int64(ERR_OFF), 1)
+                    _atomic_add(ws + fx.Int64(ERR_OFF), 1)
                     # FlyDSL has no trap API; s_trap 2 is what llvm.trap lowers to
                     llvm.InlineAsmOp(None, [], "s_trap 2", "", has_side_effects=True)
 
@@ -208,10 +208,10 @@ def _counter_hooks(ws, tid, producers, consumers):
         @flyc.jit
         def _retire():
             if ok:
-                old = _atomic(llvm.AtomicBinOp.add, addr + fx.Int64(4), 1)
+                old = _atomic_add(addr + fx.Int64(4), 1)
                 if old == consumers - fx.Int32(1):
-                    _atomic(llvm.AtomicBinOp.xchg, addr, 0)
-                    _atomic(llvm.AtomicBinOp.xchg, addr + fx.Int64(4), 0)
+                    _atomic_xchg(addr, 0)
+                    _atomic_xchg(addr + fx.Int64(4), 0)
 
         _retire()
 
@@ -322,7 +322,7 @@ def _stage1_body(m1, occ):
     """
     exe1 = C.compile_mixed_moe_gemm1_common(**{**m1["kwargs"], "waves_per_eu": None})
     return C._FUSED_S12_BUILT[id(exe1)], (
-        160 * 1024 // (occ + 1) + 16 if occ > 0 else 0
+        get_lds_capacity_bytes() // (occ + 1) + 16 if occ > 0 else 0
     )
 
 
@@ -349,13 +349,9 @@ def _build(id1, id2, occ):
 
     def grids(i1_inter, i1_nblk, i2_n, i2_nblk):
         gx1, gy1 = (fx.Index(g) for g in grid1(i1_inter, i1_nblk))
-        c1 = arith.constant(1, index=True)
-        gx2 = (
-            fx.Index(i2_n)
-            - arith.constant(pad2, index=True)
-            + arith.constant(tile_n2, index=True)
-            - c1
-        ) // arith.constant(tile_n2, index=True)
+        gx2 = (fx.Index(i2_n) - fx.Index(pad2) + fx.Index(tile_n2 - 1)) // fx.Index(
+            tile_n2
+        )
         return gx1, gy1, gx2, fx.Index(i2_nblk)
 
     @flyc.kernel(name=name, known_block_size=[256, 1, 1])
