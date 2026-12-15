@@ -1054,16 +1054,23 @@ def unified_attention(
             # and a sequence's split boundaries follow the split count.
             NUM_SEGMENTS = 1
         segm_tiles = None
-        if use_gluon_3d and IS_DEVICE_ARCH_GFX12 and not deterministic:
+        if (
+            use_gluon_3d
+            and IS_DEVICE_ARCH_GFX12
+            and not deterministic
+            and not skip_reduce
+        ):
             NUM_SEGMENTS, segm_tiles = _gfx12_split_rebalance(params, TILE_SIZE)
         elif (
             use_gluon_3d
             and DEVICE_ARCH == "gfx950"
             and not deterministic
+            and not skip_reduce
             and _GFX950_UA_SPLIT_REBALANCE_ENABLED
             and params.sliding_window <= 0
             and params.max_seqlen_q <= 16
             and params.num_seqs >= 4
+            and params.max_seqlen_k > _GFX950_UA_SPLIT_REBALANCE_MIN_TILES * TILE_SIZE
         ):
             NUM_SEGMENTS, segm_tiles = _gfx950_split_rebalance(params, TILE_SIZE)
 

@@ -1550,6 +1550,8 @@ def unified_attention_3d_split_rebalance_kernel(
     want = _floor_div_pos(want + (PROGRAMS - 1), PROGRAMS)
     want = tl.minimum(tl.maximum(want, MIN_TILES), MAX_TILES)
     if NUM_SEGMENTS > 0:
-        min_safe = _floor_div_pos(tl.max(max_t, axis=0) + (NUM_SEGMENTS - 1), NUM_SEGMENTS)
+        min_safe = _floor_div_pos(
+            tl.max(max_t, axis=0) + (NUM_SEGMENTS - 1), NUM_SEGMENTS
+        )
         want = tl.maximum(want, min_safe)
     tl.store(segm_tiles_ptr, want.to(tl.int32))

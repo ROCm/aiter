@@ -3822,3 +3822,508 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
     finally:
         uau._get_unified_attention_config_cached.cache_clear()
+
+
+def _gfx950_split_rebalance_tiles_torch(
+    seqused_k: torch.Tensor,
+    num_kv_heads: int,
+    tile_size: int,
+    num_segments: int,
+) -> torch.Tensor:
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    tiles = (seqused_k.to(torch.int64) + (tile_size - 1)) // tile_size
+    want = tiles.sum() * num_kv_heads
+    want = (want + (ua._GFX950_UA_SPLIT_REBALANCE_PROGRAMS - 1)) // (
+        ua._GFX950_UA_SPLIT_REBALANCE_PROGRAMS
+    )
+    want = want.clamp(
+        ua._GFX950_UA_SPLIT_REBALANCE_MIN_TILES,
+        ua._GFX950_UA_SPLIT_REBALANCE_MAX_TILES,
+    )
+    if num_segments > 0:
+        min_safe = (tiles.max() + (num_segments - 1)) // num_segments
+        want = torch.maximum(want, min_safe)
+    return want.to(torch.int32).reshape(1)
+
+
+@pytest.mark.parametrize("num_kv_heads", [1, 8])
+def test_gfx950_split_rebalance_min_safe_floor(num_kv_heads: int) -> None:
+    """NUM_SEGMENTS > 0 guarantees full KV coverage for skewed and >MAX_TILES
+    contexts both eagerly and across CUDA-graph replay."""
+    from aiter.ops.triton._triton_kernels.attention.unified_attention import (
+        unified_attention_3d_split_rebalance_kernel,
+    )
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    tile_size = 64
+    num_segments = ua._GFX950_UA_SPLIT_REBALANCE_NUM_SEGMENTS
+
+    def launch(seqused_k: torch.Tensor) -> torch.Tensor:
+        out = torch.empty(1, dtype=torch.int32, device=seqused_k.device)
+        n = seqused_k.shape[0]
+        unified_attention_3d_split_rebalance_kernel[(1,)](
+            seqused_k,
+            out,
+            n,
+            seqused_k.stride(0),
+            num_kv_heads,
+            TILE_SIZE=tile_size,
+            PROGRAMS=ua._GFX950_UA_SPLIT_REBALANCE_PROGRAMS,
+            MIN_TILES=ua._GFX950_UA_SPLIT_REBALANCE_MIN_TILES,
+            MAX_TILES=ua._GFX950_UA_SPLIT_REBALANCE_MAX_TILES,
+            BLOCK=min(1024, max(64, triton.next_power_of_2(n))),
+            NUM_SEGMENTS=num_segments,
+            num_warps=4,
+        )
+        return out
+
+    # Extreme skew cases: one very long seq + short batchmates, including > MAX_TILES * NUM_SEGMENTS * TILE_SIZE (2M)
+    cases = [
+        [200_000, 64, 64, 64],
+        [1_500_000, 32, 128, 64, 16, 64, 64, 64],
+        [3_000_000, 64, 64, 64],
+    ]
+    for lengths in cases:
+        lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+        out = launch(lens)
+        ref = _gfx950_split_rebalance_tiles_torch(
+            lens, num_kv_heads, tile_size, num_segments
+        )
+        assert torch.equal(out, ref), (lengths, out.item(), ref.item())
+        assert out.item() * num_segments * tile_size >= max(lengths)
+
+    # CUDA graph replay with changing live lengths
+    live = torch.tensor([64, 64, 64, 64], dtype=torch.int32, device="cuda")
+    launch(live)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = launch(live)
+    for lengths in (
+        [262_144, 64, 128, 64],
+        [64, 3_000_000, 64, 64],
+        [1024, 64, 64, 64],
+    ):
+        live.copy_(torch.tensor(lengths, dtype=torch.int32, device="cuda"))
+        graph.replay()
+        ref = _gfx950_split_rebalance_tiles_torch(
+            live, num_kv_heads, tile_size, num_segments
+        )
+        assert torch.equal(captured, ref), (lengths, captured.item(), ref.item())
+        assert captured.item() * num_segments * tile_size >= max(lengths)
+
+
+@pytest.mark.parametrize("q_len", [1, 8])
+@torch.inference_mode()
+def test_gfx950_gluon_bf16q_fp8kv_and_rebalance_graph_replay(
+    q_len: int, monkeypatch
+) -> None:
+    """gfx950 Gluon BF16-Q + FP8-KV correctness, CUDA-graph split-rebalance
+    replay with growing skewed contexts, and short-context no-rebalance guard."""
+    if DEVICE_ARCH != "gfx950":
+        pytest.skip("gfx950-only test")
+
+    from aiter.ops.triton.attention import unified_attention as ua_mod
+
+    torch.manual_seed(42 + q_len)
+    num_seqs = 4
+    num_q_heads, num_kv_heads, head_size = 8, 1, 128
+    block_size = 64
+    max_kv_len = 8192
+    blocks_per_seq = max_kv_len // block_size
+    total_blocks = num_seqs * blocks_per_seq
+    scale = head_size**-0.5
+
+    q = (
+        torch.randn(
+            num_seqs * q_len,
+            num_q_heads,
+            head_size,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        * 0.5
+    )
+    k_bf16 = (
+        torch.randn(
+            total_blocks,
+            block_size,
+            num_kv_heads,
+            head_size,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        * 0.5
+    )
+    v_bf16 = (
+        torch.randn(
+            total_blocks,
+            block_size,
+            num_kv_heads,
+            head_size,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        * 0.5
+    )
+    k_scale = (k_bf16.abs().amax() / 240.0).to(torch.float32).reshape(1)
+    v_scale = (v_bf16.abs().amax() / 240.0).to(torch.float32).reshape(1)
+    k_fp8 = (k_bf16.float() / k_scale).to(e4m3_dtype)
+    v_fp8 = (v_bf16.float() / v_scale).to(e4m3_dtype)
+
+    cu_q = torch.arange(0, num_seqs + 1, dtype=torch.int32, device="cuda") * q_len
+    bt = torch.arange(total_blocks, dtype=torch.int32, device="cuda").view(
+        num_seqs, blocks_per_seq
+    )
+
+    # Short contexts (<= MIN_TILES * TILE_SIZE = 1024) must skip split rebalance
+    rebalance_calls = []
+    orig_rebalance = ua_mod._gfx950_split_rebalance
+
+    def spy_rebalance(*args, **kwargs):
+        rebalance_calls.append(True)
+        return orig_rebalance(*args, **kwargs)
+
+    monkeypatch.setattr(ua_mod, "_gfx950_split_rebalance", spy_rebalance)
+    short_lens = torch.tensor([64, 128, 64, 96], dtype=torch.int32, device="cuda")
+    out_short = torch.empty_like(q)
+    unified_attention(
+        q=q,
+        k=k_fp8,
+        v=v_fp8,
+        out=out_short,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=q_len,
+        seqused_k=short_lens,
+        max_seqlen_k=128,
+        softmax_scale=scale,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=bt,
+        softcap=0,
+        q_descale=None,
+        k_descale=k_scale,
+        v_descale=v_scale,
+        backend="gluon",
+    )
+    assert not rebalance_calls, "short context should not trigger split rebalance"
+    ref_short = ref_paged_attn(
+        query=q,
+        key_cache=k_fp8,
+        value_cache=v_fp8,
+        query_lens=[q_len] * num_seqs,
+        kv_lens=short_lens.tolist(),
+        block_tables=bt,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+        k_descale=k_scale,
+        v_descale=v_scale,
+    )
+    torch.testing.assert_close(out_short, ref_short, atol=2.5e-2, rtol=2.5e-2)
+
+    # Capture with short live lengths under max_seqlen_k=max_kv_len, then replay
+    # with strongly skewed growing lengths to verify dynamic rebalance coverage.
+    live_lens = torch.tensor([64, 128, 64, 256], dtype=torch.int32, device="cuda")
+    out = torch.empty_like(q)
+
+    def run_attn() -> None:
+        unified_attention(
+            q=q,
+            k=k_fp8,
+            v=v_fp8,
+            out=out,
+            cu_seqlens_q=cu_q,
+            max_seqlen_q=q_len,
+            seqused_k=live_lens,
+            max_seqlen_k=max_kv_len,
+            softmax_scale=scale,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=bt,
+            softcap=0,
+            q_descale=None,
+            k_descale=k_scale,
+            v_descale=v_scale,
+            backend="gluon",
+        )
+
+    run_attn()
+    assert rebalance_calls, "long max_seqlen_k should trigger gfx950 split rebalance"
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_attn()
+
+    for step_lens in ([4096, 64, 128, 64], [64, 8192, 64, 192], [2048, 3072, 64, 4096]):
+        live_lens.copy_(torch.tensor(step_lens, dtype=torch.int32, device="cuda"))
+        out.fill_(float("nan"))
+        graph.replay()
+        ref = ref_paged_attn(
+            query=q,
+            key_cache=k_fp8,
+            value_cache=v_fp8,
+            query_lens=[q_len] * num_seqs,
+            kv_lens=step_lens,
+            block_tables=bt,
+            scale=scale,
+            out_dtype=torch.bfloat16,
+            k_descale=k_scale,
+            v_descale=v_scale,
+        )
+        torch.testing.assert_close(out, ref, atol=2.5e-2, rtol=2.5e-2)
+
+
+@torch.inference_mode()
+def test_gfx950_skip_reduce_disables_rebalance(monkeypatch) -> None:
+    """skip_reduce=True omits segm_tiles from its return triple, so split
+    rebalance must stay disabled to preserve the un-rebalanced partial contract."""
+    if DEVICE_ARCH != "gfx950":
+        pytest.skip("gfx950-only test")
+
+    from aiter.ops.triton.attention import unified_attention as ua_mod
+
+    torch.manual_seed(7)
+    num_seqs, kv_len, block_size = 4, 4096, 64
+    num_q_heads, num_kv_heads, head_size = 8, 8, 128
+    blocks_per_seq = kv_len // block_size
+    scale = head_size**-0.5
+
+    q = torch.randn(
+        num_seqs, num_q_heads, head_size, dtype=torch.bfloat16, device="cuda"
+    )
+    k = torch.randn(
+        num_seqs * blocks_per_seq,
+        block_size,
+        num_kv_heads,
+        head_size,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    v = torch.randn_like(k)
+    cu_q = torch.arange(0, num_seqs + 1, dtype=torch.int32, device="cuda")
+    seq_k = torch.full((num_seqs,), kv_len, dtype=torch.int32, device="cuda")
+    bt = torch.arange(num_seqs * blocks_per_seq, dtype=torch.int32, device="cuda").view(
+        num_seqs, blocks_per_seq
+    )
+
+    out_full = torch.empty_like(q)
+    unified_attention(
+        q,
+        k,
+        v,
+        out_full,
+        cu_q,
+        1,
+        seq_k,
+        kv_len,
+        scale,
+        True,
+        (-1, -1),
+        bt,
+        0,
+        None,
+        None,
+        None,
+        backend="gluon",
+    )
+
+    rebalance_calls = []
+    orig_rebalance = ua_mod._gfx950_split_rebalance
+
+    def spy_rebalance(*args, **kwargs):
+        rebalance_calls.append(True)
+        return orig_rebalance(*args, **kwargs)
+
+    monkeypatch.setattr(ua_mod, "_gfx950_split_rebalance", spy_rebalance)
+
+    # Pre-poison allocator with NaNs to catch any uninitialized partial reads
+    p1 = torch.full(
+        (num_seqs, num_q_heads, 128, head_size),
+        float("nan"),
+        dtype=torch.float32,
+        device="cuda",
+    )
+    p2 = torch.full(
+        (num_seqs, num_q_heads, 128), float("nan"), dtype=torch.float32, device="cuda"
+    )
+    p3 = torch.full(
+        (num_seqs, num_q_heads, 128), float("nan"), dtype=torch.float32, device="cuda"
+    )
+    del p1, p2, p3
+
+    out_dummy = torch.empty_like(q)
+    so, sm, se = unified_attention(
+        q,
+        k,
+        v,
+        out_dummy,
+        cu_q,
+        1,
+        seq_k,
+        kv_len,
+        scale,
+        True,
+        (-1, -1),
+        bt,
+        0,
+        None,
+        None,
+        None,
+        backend="gluon",
+        skip_reduce=True,
+    )
+    assert not rebalance_calls, "skip_reduce=True must disable gfx950 split rebalance"
+
+    # Standard un-rebalanced reduction contract over returned partials
+    num_segments = so.shape[2]
+    split_len = num_segments * block_size
+    tiles_per_split = (kv_len + split_len - 1) // split_len
+    act_splits = (kv_len + tiles_per_split * block_size - 1) // (
+        tiles_per_split * block_size
+    )
+    m = sm[:, :, :act_splits]
+    l = se[:, :, :act_splits]
+    o = so[:, :, :act_splits, :]
+    assert (
+        torch.isfinite(m).all() and torch.isfinite(l).all() and torch.isfinite(o).all()
+    )
+    m_max = m.max(dim=-1, keepdim=True).values
+    w = torch.exp2(m - m_max)
+    merged = ((o * w.unsqueeze(-1)).sum(dim=2) / (l * w).sum(dim=-1, keepdim=True)).to(
+        torch.bfloat16
+    )
+    torch.testing.assert_close(merged, out_full, atol=2e-2, rtol=2e-2)
+
+
+@torch.inference_mode()
+def test_gfx950_store_partial_int64_offset() -> None:
+    """store_partial uses 64-bit token offsets when num_tokens * num_q_heads *
+    NUM_SPLITS * head_size exceeds INT32_MAX (e.g. 2064 * 64 * 128 * 128)."""
+    if DEVICE_ARCH != "gfx950":
+        pytest.skip("gfx950-only test")
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 16 * (1024**3):
+        pytest.skip("need >=16 GiB free VRAM for >2^31-element partial buffer test")
+
+    torch.manual_seed(11)
+    num_seqs = 2064
+    num_q_heads, num_kv_heads, head_size, block_size = 64, 8, 128, 64
+    scale = head_size**-0.5
+
+    q0 = torch.randn(1, num_q_heads, head_size, dtype=torch.bfloat16, device="cuda")
+    q = q0.expand(num_seqs, num_q_heads, head_size).contiguous()
+    k = torch.randn(
+        32, block_size, num_kv_heads, head_size, dtype=torch.bfloat16, device="cuda"
+    )
+    v = torch.randn_like(k)
+    cu_q = torch.arange(0, num_seqs + 1, dtype=torch.int32, device="cuda")
+    seq_k = torch.full((num_seqs,), 128, dtype=torch.int32, device="cuda")
+    bt = torch.zeros((num_seqs, 32), dtype=torch.int32, device="cuda")
+    bt[:, 1] = 1
+    out = torch.empty_like(q)
+
+    unified_attention(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=1,
+        seqused_k=seq_k,
+        max_seqlen_k=2048,
+        softmax_scale=scale,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=bt,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        backend="gluon",
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out[2048:]).all()
+    torch.testing.assert_close(out[2048], out[0], atol=1e-3, rtol=1e-3)
+    ref0 = ref_paged_attn(
+        query=q[:1],
+        key_cache=k,
+        value_cache=v,
+        query_lens=[1],
+        kv_lens=[128],
+        block_tables=bt[:1],
+        scale=scale,
+        out_dtype=torch.bfloat16,
+    )
+    torch.testing.assert_close(out[2048:2049], ref0, atol=2e-2, rtol=2e-2)
+    del q, k, v, out
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("window", [256, 1024])
+@torch.inference_mode()
+def test_gfx950_gluon_swa_verify(window: int) -> None:
+    """gfx950 Gluon sliding-window BF16 speculative-verify (SW_GEQ_256.Q_GEQ_2)
+    matches PyTorch reference."""
+    if DEVICE_ARCH != "gfx950":
+        pytest.skip("gfx950-only test")
+
+    torch.manual_seed(19 + window)
+    num_seqs, q_len = 8, 8
+    num_q_heads, num_kv_heads, head_size, block_size = 8, 1, 128, 64
+    kv_lens = [512, 1024, 2048, 384, 768, 1536, 3072, 640]
+    max_kv_len = max(kv_lens)
+    blocks_per_seq = max_kv_len // block_size
+    total_blocks = num_seqs * blocks_per_seq
+    scale = head_size**-0.5
+
+    q = torch.randn(
+        num_seqs * q_len, num_q_heads, head_size, dtype=torch.bfloat16, device="cuda"
+    )
+    k = torch.randn(
+        total_blocks,
+        block_size,
+        num_kv_heads,
+        head_size,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    v = torch.randn_like(k)
+    cu_q = torch.arange(0, num_seqs + 1, dtype=torch.int32, device="cuda") * q_len
+    seq_k = torch.tensor(kv_lens, dtype=torch.int32, device="cuda")
+    bt = torch.arange(total_blocks, dtype=torch.int32, device="cuda").view(
+        num_seqs, blocks_per_seq
+    )
+    out = torch.empty_like(q)
+
+    unified_attention(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=q_len,
+        seqused_k=seq_k,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=(window - 1, 0),
+        block_table=bt,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        backend="gluon",
+    )
+    ref = ref_paged_attn(
+        query=q,
+        key_cache=k,
+        value_cache=v,
+        query_lens=[q_len] * num_seqs,
+        kv_lens=kv_lens,
+        block_tables=bt,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+        sliding_window=window,
+    )
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
