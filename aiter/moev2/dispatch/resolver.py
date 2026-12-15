@@ -26,6 +26,7 @@ from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
     _flydsl_stage2_fp8_enabled,
+    _mxfp4_intermediate_enabled,
 )
 from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
 
@@ -160,9 +161,10 @@ def _owned_kernel(raw):
 
 
 def select_row(problem, logs):
-    """The row legacy `get_2stage_cfgs` checks: `_lookup_cfg`, then the
-    AITER_FLYDSL_STAGE2_FP8=1 row, then, for a padded MXFP4 call without one, the
-    FLAT/EMSORT 1-stage row tuned at the logical width. Appends the lines legacy logs.
+    """The row legacy `get_2stage_cfgs` checks: `_lookup_cfg`, then the stage2 FP8 row
+    (AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1), then, for a padded MXFP4
+    call without one, the FLAT/EMSORT 1-stage row tuned at the logical width. Appends
+    the lines legacy logs.
     """
     cfg = tuned.lookup(problem)
     if problem.extras.get("tuned_table") is not None:
@@ -174,14 +176,20 @@ def select_row(problem, logs):
         and activation == ActivationType.Silu
         and normalize_swiglu_limit(problem.activation.swiglu_limit)
     )
-    if not limit_tag and _flydsl_stage2_fp8_enabled():
+    # FP8 wins when both are set, as in _flydsl_v2_stage2_wrapper.
+    route_rows_switch = None
+    if _flydsl_stage2_fp8_enabled():
+        route_rows_switch = "AITER_FLYDSL_STAGE2_FP8=1"
+    elif _mxfp4_intermediate_enabled():
+        route_rows_switch = "AITER_MXFP4_INTERMEDIATE=1"
+    if not limit_tag and route_rows_switch:
         fp8_cfg, fp8_tier = tuned.lookup_with_tier(problem, tuned.stage2_fp8_table())
         # A row of a smaller token tier does not replace a row of this tier.
         if fp8_cfg is not None and (
             cfg is None or fp8_tier >= tuned.lookup_with_tier(problem)[1]
         ):
             line = (
-                f"[fused_moe] AITER_FLYDSL_STAGE2_FP8=1: using the stage2 FP8 row for "
+                f"[fused_moe] {route_rows_switch}: using the stage2 FP8 row for "
                 f"{keys}"
             )
             logs.append((INFO, line))
