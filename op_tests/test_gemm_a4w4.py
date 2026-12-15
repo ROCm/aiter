@@ -2,8 +2,10 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import contextlib
 import functools
 import os
+import tempfile
 
 import pandas as pd
 import torch
@@ -443,6 +445,217 @@ def check_asm_last_tile_at_allocation_end():
             )
 
 
+def _decode_operands(M, N, K, seed=1219, poison_k_tail=False):
+    """Shuffled operands for the decode kernel plus a dequant reference.
+
+    poison_k_tail fills the padded K groups of both scale tensors with the E8M0
+    NaN code 0xFF, so a K tail that reads past K turns the result into NaN.
+    """
+    torch.manual_seed(seed)
+    quant_func = aiter.get_triton_quant(aiter.QuantType.per_1x32)
+    x = torch.randn((M, K), dtype=dtypes.bf16)
+    w = torch.randn((N, K), dtype=dtypes.bf16)
+    _, x_scales = quant_func(x, shuffle=False)
+    _, w_scales = quant_func(w, shuffle=False)
+    xq, xs = quant_func(x, shuffle=True)
+    wq, ws = quant_func(w, shuffle=True)
+    ref = run_torch(
+        xq, wq, x_scales.view(torch.uint8), w_scales.view(torch.uint8), dtypes.bf16
+    )
+    if poison_k_tail:
+        padded_k = (K + 255) // 256 * 256
+        poisoned = []
+        for scales, rows in ((xs, 32), (ws, N)):
+            sm, sn = scales.shape
+            raw = (
+                scales.view(torch.uint8)
+                .view(sm // 32, sn // 8, 4, 16, 2, 2)
+                .permute(0, 5, 3, 1, 4, 2)
+                .contiguous()
+                .view(sm, sn)[:rows, : padded_k // 32]
+                .contiguous()
+            )
+            raw[:, K // 32 :] = 0xFF
+            poisoned.append(
+                raw.view(rows // 32, 2, 16, padded_k // 256, 2, 4)
+                .permute(0, 3, 5, 2, 4, 1)
+                .contiguous()
+                .view(rows, padded_k // 32)
+                .view(scales.dtype)
+            )
+        xs, ws = poisoned
+    return xq, shuffle_weight(wq, layout=(16, 16)), xs, ws, ref
+
+
+def _decode_direct(xq, b, xs, ws, M, N, **kw):
+    from aiter.ops.flydsl.decode_gemm_mxfp4 import flydsl_decode_gemm_mxfp4
+
+    out = torch.full((M, N), float("nan"), dtype=dtypes.bf16)
+    assert flydsl_decode_gemm_mxfp4(xq, b, xs, ws, out, **kw) is out
+    return out
+
+
+def _check_close(ref, out, msg):
+    err = checkAllclose(ref.float(), out.float(), msg=msg, catastrophic_check=True)
+    assert err == 0, f"{msg}: error ratio {err}"
+
+
+def check_decode_direct():
+    """Direct launcher cases the tuned CSV rows (tile_n=32, kw=2, split_k=1,
+    K%256==0) never reach."""
+    # kw1 with odd M above one 8-row group.
+    M, N, K = 13, 64, 2880
+    xq, b, xs, ws, ref = _decode_operands(M, N, K)
+    out = _decode_direct(xq, b, xs, ws, M, N, tile_n=64, k_waves=1)
+    _check_close(ref, out, f"decode kw1 odd M {(M, N, K)}")
+    # K tail (K%64==0, K%256!=0) with poisoned padded scales.
+    M, N, K = 8, 32, 2880
+    xq, b, xs, ws, ref = _decode_operands(M, N, K, poison_k_tail=True)
+    out = _decode_direct(xq, b, xs, ws, M, N, tile_n=32, k_waves=2)
+    _check_close(ref, out, f"decode poisoned K tail {(M, N, K)}")
+    # Uneven split_k (28 K256 tiles over 3 partitions: 10/9/9) in a HIP graph.
+    M, N, K = 8, 576, 7168
+    xq, b, xs, ws, ref = _decode_operands(M, N, K)
+    out = torch.full((M, N), float("nan"), dtype=dtypes.bf16)
+    from aiter.ops.flydsl.decode_gemm_mxfp4 import flydsl_decode_gemm_mxfp4
+
+    def run():
+        flydsl_decode_gemm_mxfp4(xq, b, xs, ws, out, tile_n=64, k_waves=1, split_k=3)
+
+    run()  # warm up: compile outside the capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for _ in range(2):
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        _check_close(ref, out, f"decode uneven split_k=3 graph {(M, N, K)}")
+
+
+@contextlib.contextmanager
+def _synthetic_a4w4_rows(rows):
+    """Route gemm_a4w4 through a temporary tuned CSV (the shipped one is
+    untouched) and spy on the FlyDSL decode entry point.
+
+    Yields the list of decode launches."""
+    from aiter.ops import gemm_op_a4w4
+    from aiter.ops.flydsl import decode_gemm_mxfp4 as mod
+
+    def reset():
+        # get_config_file is lru_cached on the env name, not its value.
+        AITER_CONFIGS.get_config_file.cache_clear()
+        gemm_op_a4w4.get_GEMM_config.cache_clear()
+        if hasattr(gemm_op_a4w4.get_GEMM_config, "gemm_dict"):
+            del gemm_op_a4w4.get_GEMM_config.gemm_dict
+
+    calls = []
+    real = mod.flydsl_decode_gemm_mxfp4
+
+    def spy(*a, **kw):
+        calls.append(kw)
+        return real(*a, **kw)
+
+    header = "gfx,cu_num,M,N,K,kernelId,splitK,us,kernelName,tflops,bw,errRatio\n"
+    old_env = os.environ.get("AITER_CONFIG_GEMM_A4W4")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "a4w4_decode_synthetic.csv")
+        with open(path, "w") as f:
+            f.write(header)
+            f.writelines(
+                f"{get_gfx()},{get_cu_num()},{m},{n},{k},-1,0,1.0,{name},0.0,0.0,0.0\n"
+                for m, n, k, name in rows
+            )
+        os.environ["AITER_CONFIG_GEMM_A4W4"] = path
+        reset()
+        mod.flydsl_decode_gemm_mxfp4 = spy
+        try:
+            yield calls
+        finally:
+            mod.flydsl_decode_gemm_mxfp4 = real
+            if old_env is None:
+                os.environ.pop("AITER_CONFIG_GEMM_A4W4", None)
+            else:
+                os.environ["AITER_CONFIG_GEMM_A4W4"] = old_env
+            reset()
+
+
+def check_decode_dispatch():
+    """gemm_a4w4 reaches the FlyDSL decode kernel for a flydsl_decode row (the
+    spy proves it was not an asm fallback) and falls back, with the right
+    result, when the row is infeasible or an argument is unsupported."""
+    from aiter.ops.gemm_op_a4w4 import get_GEMM_config
+
+    sk4 = "flydsl_decode_t16x32x512_kw2_nb4_sk4"
+    sk1 = "flydsl_decode_t16x32x512_kw2_nb4_sk1"
+    feasible = (16, 5120, 8704, sk4)
+    # A residency for K=20480 exceeds LDS: must fall back to asm.
+    lds = (16, 256, 20480, sk1)
+    # Unsupported-argument cases reuse a small feasible shape.
+    small = (8, 256, 5120, sk1)
+    with _synthetic_a4w4_rows([feasible, lds, small]) as calls:
+        for m, n, k, name in (feasible, lds, small):
+            assert get_GEMM_config(m, n, k)["kernelName"] == name
+
+        def run(shape, expect_launches, tag, ref_bias=None, **kw):
+            m, n, k, _ = shape
+            xq, b, xs, ws, ref = _decode_operands(m, n, k)
+            calls.clear()
+            out = gemm_a4w4(xq, b, xs, ws, **{"bpreshuffle": True, **kw})
+            torch.cuda.synchronize()
+            assert len(calls) == expect_launches, (
+                f"{tag}: {len(calls)} flydsl_decode launches, "
+                f"expected {expect_launches}"
+            )
+            assert out.shape == (m, n)
+            _check_close(ref.to(out.dtype), out, f"decode dispatch {tag}")
+
+        run(feasible, 1, "flydsl split_k=4")
+        run(lds, 0, "LDS fallback")
+        run(small, 1, "flydsl baseline")
+        # Unsupported arguments must skip FlyDSL and reach the asm fallback. The
+        # asm entry point is stubbed: it rejects fp16 and faults on the
+        # preshuffled operands of bpreshuffle=False, so only routing is checked.
+        from aiter.ops import gemm_op_a4w4
+
+        asm_calls = []
+        real_asm = gemm_op_a4w4.gemm_a4w4_asm
+        gemm_op_a4w4.gemm_a4w4_asm = lambda *a, **kw: asm_calls.append(a)
+        try:
+            xq, b, xs, ws, _ref = _decode_operands(*small[:3])
+            for tag, kw in (
+                ("bias", {"bias": torch.zeros((1, small[1]), dtype=dtypes.fp32)}),
+                ("dtype=fp16", {"dtype": dtypes.fp16}),
+                ("bpreshuffle=False", {"bpreshuffle": False}),
+            ):
+                calls.clear()
+                asm_calls.clear()
+                gemm_a4w4(xq, b, xs, ws, **kw)
+                assert not calls, f"{tag} must not reach flydsl_decode"
+                assert len(asm_calls) == 1, f"{tag} must fall back to asm"
+        finally:
+            gemm_op_a4w4.gemm_a4w4_asm = real_asm
+
+        # Two streams in flight at once must not share split-K scratch.
+        m, n, k, _ = feasible
+        ops = [_decode_operands(m, n, k, seed) for seed in (1219, 4242)]
+        streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+        torch.cuda.synchronize()
+        calls.clear()
+        results = [[], []]
+        for _ in range(4):
+            for i, stream in enumerate(streams):
+                with torch.cuda.stream(stream):
+                    xq, b, xs, ws, _ref = ops[i]
+                    results[i].append(gemm_a4w4(xq, b, xs, ws, bpreshuffle=True))
+        torch.cuda.synchronize()
+        assert len(calls) == 8, f"concurrent streams: {len(calls)} launches"
+        assert not torch.equal(ops[0][4], ops[1][4])
+        for i in range(2):
+            for out in results[i]:
+                _check_close(ops[i][4], out, f"decode concurrent streams {i}")
+
+
 @benchmark()
 def test_gemm_splitk(dtype, M, N, K, log2_k_split):
     ret = {}
@@ -741,6 +954,8 @@ def main():
     ):
         check_asm_last_tile_at_allocation_end()
         check_asm_4gib_operands()
+        check_decode_direct()
+        check_decode_dispatch()
 
     if gfx1250:
         return  # the split-K test runs the gfx950 256x256 kernels
