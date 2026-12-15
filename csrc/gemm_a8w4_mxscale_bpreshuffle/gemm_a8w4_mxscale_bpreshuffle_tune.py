@@ -150,6 +150,7 @@ class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
         from aiter.ops import gemm_op_a8w4 as _op
 
         getattr(_op, f"_{self.TAG}_mxscale_kernel_name_gfx950").cache_clear()
+        _op._load_mxscale_tuned.cache_clear()
 
     def _setup_specific_arguments(self):
         self.parser.add_argument(

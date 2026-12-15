@@ -74,7 +74,7 @@ def _install(monkeypatch, combo=None):
     monkeypatch.setattr(op, "get_cu_num", lambda: 256)
     monkeypatch.setattr(op, "get_padded_m", _padded_m)
     monkeypatch.setattr(op, "warm_up_tuned_shape", lambda *a, **kw: True)
-    monkeypatch.setattr(op, "_load_a8w4_mxscale_tuned", load)
+    monkeypatch.setattr(op, "_load_mxscale_tuned", load)
     monkeypatch.setattr(mk, "flydsl_mxscale_preshuffle_gemm", launch)
     op._a8w4_mxscale_kernel_name_gfx950.cache_clear()
     op._a4w8_mxscale_kernel_name_gfx950.cache_clear()
@@ -100,7 +100,7 @@ def _operands(m, n, k):
     """Row-major fp8 A, fp4 B and the shuffle_scale'd scale buffers (rows to 256)."""
     cols = -(-k // 256) * 8
     return (
-        torch.empty(m, k, dtype=dtypes.fp8),
+        torch.empty(m, k, dtype=torch.float8_e4m3fn),
         torch.empty(n, k // 2, dtype=torch.uint8),
         torch.empty(-(-m // 256) * 256, cols, dtype=torch.uint8),
         torch.empty(-(-n // 256) * 256, cols, dtype=torch.uint8),
@@ -258,10 +258,10 @@ def _mx_operands(combo, m, n, k, layout="nt", plain=False):
     else:
         a_in = a
     if not a_fp4:
-        a, a_in = a.view(dtypes.fp8), a_in.view(dtypes.fp8)
+        a, a_in = a.view(torch.float8_e4m3fn), a_in.view(torch.float8_e4m3fn)
     b = _bytes(n, k if a_fp4 else k // 2)
     if a_fp4:
-        b = b.view(dtypes.fp8)
+        b = b.view(torch.float8_e4m3fn)
     plain_sa = torch.randint(120, 135, (m, k // 32), dtype=torch.uint8)
     sa = plain_sa if plain else shuffle_scale(plain_sa.view(dtypes.fp8_e8m0))
     prepare = op.prepare_a4w8_weight if a_fp4 else op.prepare_a8w4_weight
@@ -293,11 +293,11 @@ def test_layout_routes_a_to_the_nt_launch(mx, combo, layout):
 def test_plain_scale_is_shuffled_before_launch(mx, combo):
     m, n, k = 77, 512, 1024
     a_in, bp, sa, sbp, _, plain = _mx_operands(combo, m, n, k, plain=True)
-    _gemm(combo)(a_in, bp, sa, sbp, x_scale_preshuffled=False)
+    _gemm(combo)(a_in, bp, sa, sbp, a_scale_preshuffled=False)
     want = shuffle_scale(plain.view(dtypes.fp8_e8m0))
     assert torch.equal(mx[-1][10].view(torch.uint8), want.view(torch.uint8))
     with pytest.raises(ValueError, match="plain ScaleA"):
-        _gemm(combo)(a_in, bp, sa[:, :-1], sbp, x_scale_preshuffled=False)
+        _gemm(combo)(a_in, bp, sa[:, :-1], sbp, a_scale_preshuffled=False)
 
 
 @pytest.mark.parametrize("combo", ["a8w4", "a4w8"])
@@ -318,7 +318,7 @@ def test_prepare_weight_matches_across_layouts(b_fp4):
     b = _bytes(n, k // 2 if b_fp4 else k)
     b_kn = _fp4_t(b) if b_fp4 else b.t().contiguous()
     if not b_fp4:
-        b, b_kn = b.view(dtypes.fp8), b_kn.view(dtypes.fp8)
+        b, b_kn = b.view(torch.float8_e4m3fn), b_kn.view(torch.float8_e4m3fn)
     sb = torch.randint(120, 135, (n, k // 32), dtype=torch.uint8).view(dtypes.fp8_e8m0)
     prepare = op.prepare_a8w4_weight if b_fp4 else op.prepare_a4w8_weight
     want_b, want_s = prepare(b, sb, "nt")
@@ -355,7 +355,7 @@ def test_gfx1250_takes_nt_with_preshuffled_scales_only(a8w4, monkeypatch):
         op.gemm_a8w4_mxfp8(a_in, bp, sa, sbp, layout="tn")
     a_in, bp, sa, sbp, _, _ = _mx_operands("a8w4", 64, 512, 1024, plain=True)
     with pytest.raises(NotImplementedError, match="layout 'nt'"):
-        op.gemm_a8w4_mxfp8(a_in, bp, sa, sbp, x_scale_preshuffled=False)
+        op.gemm_a8w4_mxfp8(a_in, bp, sa, sbp, a_scale_preshuffled=False)
     assert not a8w4
 
 
@@ -388,6 +388,68 @@ def test_a4w8_off_gfx950_and_empty_m(mx, monkeypatch):
     with pytest.raises(NotImplementedError, match="gfx950 only"):
         op.gemm_a4w8_mxfp8(a_in, bp, sa, sbp)
     assert not mx
+
+
+@pytest.mark.parametrize(
+    "combo,which,dtype,match",
+    [
+        ("a8w4", "A", torch.int8, "A must be fp8"),
+        ("a8w4", "B", torch.float8_e4m3fn, "B must be fp4"),
+        ("a4w8", "A", torch.float8_e4m3fn, "A must be fp4"),
+        ("a4w8", "B", torch.uint8, "B must be fp8"),
+        ("a8w4", "ScaleA", torch.float16, "ScaleA must be e8m0"),
+    ],
+)
+def test_operand_dtypes_are_checked(mx, combo, which, dtype, match):
+    """The kernels read raw bytes: an operand of another dtype is rejected, not
+    read as fp8 / fp4 codes."""
+    a_in, bp, sa, sbp, _, _ = _mx_operands(combo, 64, 512, 1024)
+    args = {"A": a_in, "B": bp, "ScaleA": sa, "ScaleB": sbp}
+    if dtype.itemsize == args[which].element_size():
+        args[which] = args[which].view(dtype)
+    else:
+        args[which] = args[which].view(torch.uint8)[..., ::2].to(dtype)
+    with pytest.raises(ValueError, match=match):
+        _gemm(combo)(args["A"], args["B"], args["ScaleA"], args["ScaleB"])
+    assert not mx
+
+
+def test_out_on_another_device_is_rejected():
+    """Both ops check out with _check_out. (Through the op, a CPU A next to a meta
+    out dispatches to the fake, so the check is exercised directly here.)"""
+    a = torch.empty(64, 1024, dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="out is on"):
+        op._check_out(torch.empty(64, 512, device="meta"), a, 64, 512, "op")
+    with pytest.raises(ValueError, match="out must be"):
+        op._check_out(torch.empty(64, 256), a, 64, 512, "op")
+    op._check_out(torch.empty(64, 512), a, 64, 512, "op")
+
+
+def test_a4w8_checks_n_and_takes_keywords(mx):
+    """N % 32 at the entry (the kernel's B scale bound); the arguments after dtype
+    are keyword-only, so a kernelName cannot land in another slot."""
+    a_in, bp, sa, sbp, _, _ = _mx_operands("a4w8", 64, 512, 1024)
+    with pytest.raises(NotImplementedError, match="N%32"):
+        op.gemm_a4w8_mxfp8(
+            a_in, torch.empty(528, 1024, dtype=torch.float8_e4m3fn), sa, sbp
+        )
+    # torch's dispatcher reports the extra positional argument as a RuntimeError.
+    with pytest.raises((TypeError, RuntimeError), match="positional"):
+        op.gemm_a4w8_mxfp8(a_in, bp, sa, sbp, dtypes.bf16, A4W8_ROW)
+    assert not mx
+
+
+def test_tuned_table_is_read_once_per_file(tmp_path):
+    f = tmp_path / "t.csv"
+    f.write_text(
+        "gfx,cu_num,M,N,K,libtype,kernelId,splitK,us,kernelName,tflops,bw,errRatio\n"
+        f"gfx950,256,32,4608,5120,flydsl,0,1,1.0,{ROW},0,0,0\n"
+    )
+    op._load_mxscale_tuned.cache_clear()
+    rows = op._load_mxscale_tuned(str(f))
+    assert rows[("gfx950", 256, 32, 4608, 5120)]["kernelName"] == ROW
+    assert op._load_mxscale_tuned(str(f)) is rows
+    op._load_mxscale_tuned.cache_clear()
 
 
 if __name__ == "__main__":

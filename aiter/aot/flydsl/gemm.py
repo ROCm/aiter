@@ -467,12 +467,14 @@ TABLES = (
         "AITER_CONFIG_GEMM_A8W4_MXSCALE_BPRESHUFFLE",
         ("gfx", "cu_num", "N", "K"),
         _a8w4_mxscale_bpreshuffle,
+        all_rows=True,
     ),
     Table(
         "a4w8_mxscale_bpreshuffle_tuned_gemm",
         "AITER_CONFIG_GEMM_A4W8_MXSCALE_BPRESHUFFLE",
         ("gfx", "cu_num", "N", "K"),
         _a4w8_mxscale_bpreshuffle,
+        all_rows=True,
     ),
 )
 _TABLES = {table.name: table for table in TABLES}

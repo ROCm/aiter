@@ -5,15 +5,20 @@ and with an MXFP4 A and an MXFP8 B (a4w8): the kernels, the public ops
 gemm_a8w4_mxfp8 / gemm_a4w8_mxfp8, and their DeepGEMM layouts (nt / nn / tn / tt)
 with preshuffled or plain activation scales.
 
-A is fp8 e4m3 [M, K] row-major; B is fp4 e2m1 [N, K // 2], shuffle_weight(., (16, 16));
-both carry per-1x32 e8m0 scales in the default shuffle_scale layout ("mfma_tile").
-Inputs and criterion follow op_tests/test_gemm_a8w8_mxfp8_bpreshuffle.py: an fp32
-reference over the quantized operands, checkAllclose at its default rtol / atol, and
-no element may miss.
+The kernels read (nt): a8w4 A fp8 e4m3 [M, K] and B fp4 e2m1 [N, K // 2]; a4w8 A
+fp4 [M, K // 2] and B fp8 [N, K]; A row-major, B shuffle_weight(., (16, 16)), both
+with per-1x32 e8m0 scales in the shuffle_scale layout ("mfma_tile"). The layout
+cases pass A as [K, M] for tn / tt and B as [K, N] for nn / tn (through
+prepare_*_weight), and ScaleA preshuffled or as the plain [M, K / 32]. Inputs and
+criterion follow op_tests/test_gemm_a8w8_mxfp8_bpreshuffle.py: an fp32 reference
+over the quantized operands, checkAllclose at its default rtol / atol, and no
+element may miss.
 
 Usage:
     python3 op_tests/test_gemm_a8w4_mxscale_preshuffle.py
     python3 op_tests/test_gemm_a8w4_mxscale_preshuffle.py -s 32,4608,5120
+    python3 op_tests/test_gemm_a8w4_mxscale_preshuffle.py -op_shapes tuned
+    python3 op_tests/test_gemm_a8w4_mxscale_preshuffle.py --combos a4w8 --layouts tn
 """
 
 import argparse
@@ -406,16 +411,19 @@ def test_gemm_mxscale_layout(m, n, k, combo, layout, scale):
     if preshuffled:
         a_scale = shuffle_scale(a_scale)
     got, us = run_perftest(
-        gemm, A, b, a_scale, b_scale, layout=layout, x_scale_preshuffled=preshuffled
+        gemm, A, b, a_scale, b_scale, layout=layout, a_scale_preshuffled=preshuffled
     )
     msg = f"{combo} {layout} {scale} M={m} N={n} K={k}"
     err = checkAllclose(ref, got.float(), msg=f"{msg}: ")
     assert err == 0, f"{msg}: {err:.2%} off the fp32 reference"
     assert got.shape == (m, n)
+    a_bytes, b_bytes = (m * k // 2, n * k) if a_fp4 else (m * k, n * k // 2)
+    nbytes = a_bytes + b_bytes + m * n * got.element_size()
     return {
         "gfx": get_gfx_runtime(),
         "us": round(us, 2),
         "TFLOPS": round(2 * m * n * k / us / 1e6, 1),
+        "TB/s": round(nbytes / us / 1e6, 2),
         "err": err,
     }
 
