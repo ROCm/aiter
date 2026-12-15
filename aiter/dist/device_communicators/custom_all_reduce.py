@@ -387,6 +387,19 @@ _AR_RESIDUAL_MAX_BYTES = {
     ("gfx950", 8): None,
 }
 
+# Max input bytes custom_all_reduce_upcast takes, per (arch, TP). An entry is
+# the largest size up to which the lamport one-shot with an fp32 output was
+# faster than the cast and fp32 all-reduce it replaces at every size timed, in
+# CUDA graphs on both capture paths (the "upcast us" and "float+ar us" columns
+# of op_tests/multigpu_tests/test_custom_allreduce_lamport.py). Larger inputs
+# and pairs not listed decline, and the caller all-reduces x.float(); a pair is
+# added only from a run of that test on it.
+_LAMPORT_AR_UPCAST_MAX_BYTES: dict[tuple[str, int], int] = {
+    # bf16 and fp16 at hidden sizes 4608, 7168 and 8192, from 1 row up to 576 KiB
+    # (64 rows of 4608)
+    ("gfx950", 2): 576 * 1024,
+}
+
 
 # On the gfx9 archs in _LAMPORT_GFX, all_reduce takes the lamport one-shot /
 # two-shot kernels for the sizes in CustomAllreduce::lamportKernel unless this
@@ -1405,10 +1418,11 @@ class CustomAllreduce:
         self._register_for_capturing_requested = False
         self._register_for_capturing_opt_out = False
         self._is_gfx1250 = _is_gfx1250  # kernel dimension (arch)
-        # Lamport fused AR + RMSNorm size cap and plain all-reduce's; 0 until
-        # their inbox is set up.
+        # Lamport fused AR + RMSNorm size cap, plain all-reduce's and
+        # custom_all_reduce_upcast's; 0 until their inbox is set up.
         self._lamport_max_bytes = 0
         self._lamport_ar_max_bytes = 0
+        self._lamport_upcast_max_bytes = 0
         self._use_vmm = _use_vmm  # transport dimension (arch + ROCm version)
         self._use_symm_mem = _use_symm_mem  # torch.symm_mem transport (mori backend)
         self._select_ops()
@@ -2312,6 +2326,9 @@ class CustomAllreduce:
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
         self.lamport_enabled = True
+        self._lamport_upcast_max_bytes = _LAMPORT_AR_UPCAST_MAX_BYTES.get(
+            (_runtime_gfx(), world_size), 0
+        )
         logger.info(
             "Custom allreduce lamport path on (%d MiB buffer); set %s=1 to disable",
             size >> 20,
@@ -3185,6 +3202,40 @@ class CustomAllreduce:
         return self.all_reduce_add(
             input, addend, use_new=use_new, open_fp8_quant=open_fp8_quant
         )
+
+    def should_custom_ar_upcast(self, inp: torch.Tensor) -> bool:
+        """Whether custom_all_reduce_upcast takes inp: a contiguous fp16 / bf16
+        tensor that should_custom_ar takes, on a communicator with the lamport
+        path, no larger than _LAMPORT_AR_UPCAST_MAX_BYTES lists for this arch
+        and TP.
+
+        Shapes, dtypes and sizes only, so every rank decides the same: the
+        kernel waits for its peers, a rank taking another path would hang them.
+        """
+        return (
+            self.lamport_enabled
+            and inp.dtype in (torch.float16, torch.bfloat16)
+            and inp.is_contiguous()
+            and self.should_custom_ar(inp)
+            and inp.numel() * inp.element_size() <= self._lamport_upcast_max_bytes
+        )
+
+    def custom_all_reduce_upcast(self, input: torch.Tensor) -> torch.Tensor | None:
+        """All-reduce of an fp16 / bf16 input into a new fp32 tensor, in one
+        launch of the lamport one-shot. Each element is the fp32 sum of the
+        ranks' inputs in rank order, not rounded; an all-reduce of
+        input.float() that sums in another order, as RCCL's ring does, can
+        differ in the last bits.
+
+        None when should_custom_ar_upcast declines input; the caller then
+        all-reduces input.float(). The input needs no IPC registration, so this
+        runs the same eager, in warmup and in a captured graph.
+        """
+        if not self.should_custom_ar_upcast(input):
+            return None
+        out = torch.empty(input.shape, dtype=torch.float32, device=input.device)
+        ops.lamportAllReduceUpcast(self._ptr, _lamport_aligned(input), out)
+        return out
 
     # reduce_scatter split_dim enum — must match `aiter::ReduceScatterSplitDim`
     # in csrc/include/custom_all_reduce.cuh.

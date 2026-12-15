@@ -20,11 +20,18 @@ Production all-reduces run as CUDA graphs on both capture paths:
                LL / LL128 for small messages. A message the lamport path takes
                skips that copy, it reads only the local input.
 The forced kernels need no registration, so they are timed once per shape.
+"upcast" is the forced one-shot with an fp32 output (lamportAllReduceUpcast,
+custom_all_reduce_upcast), and "float+ar" the cast and fp32 all-reduce it
+replaces. _LAMPORT_AR_UPCAST_MAX_BYTES lists, for each (arch, tp) it has an
+entry for, the largest size up to which "upcast us" was the smaller at every
+size this sweep timed, on both capture paths; custom_all_reduce_upcast declines
+every pair it does not list.
 
 Lamport results must match an fp32 rank-order sum bit for bit ("err" is the
-mismatching fraction, 0 expected); "orig err" is checkAllclose's at bf16
-tolerance. Every case also injects the 0xffff sentinel bit pattern on one rank,
-which must not hang and must come out as NaN.
+mismatching fraction, 0 expected; for "upcast" the fp32 sum itself, not
+rounded); "orig err" and "float+ar err" are checkAllclose's at bf16 tolerance.
+Every case also injects the 0xffff sentinel bit pattern on one rank, which must
+not hang and must come out as NaN.
 
 Each case logs one PASS / FAIL line, judged on the worst rank, and the run
 fails if any case does. The ranks log only warnings and errors unless
@@ -42,6 +49,7 @@ import torch
 import aiter
 from aiter import dtypes
 from aiter.dist.communication_op import tensor_model_parallel_all_reduce
+from aiter.dist.device_communicators import custom_all_reduce as car
 from aiter.dist.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
@@ -114,12 +122,17 @@ def roundLikeKernel(t, dtype):
     return t.to(dtype)
 
 
-def runTorch(xs, dtype):
-    """Reference only: fp32 sum in rank order, one rounding at the end."""
+def sumFp32(xs):
+    """Reference only: the fp32 sum in rank order."""
     acc = xs[0].to(dtypes.fp32)
     for x in xs[1:]:
         acc += x.to(dtypes.fp32)
-    return roundLikeKernel(acc, dtype)
+    return acc
+
+
+def runTorch(xs, dtype):
+    """Reference only: fp32 sum in rank order, one rounding at the end."""
+    return roundLikeKernel(sumFp32(xs), dtype)
 
 
 def makeInputs(tp, rank, case_idx, m, n, dtype):
@@ -141,7 +154,8 @@ def bitErr(out, ref):
     nan_mask = torch.isnan(ref)
     if not torch.isnan(out[nan_mask]).all():
         return 1.0
-    bad = out[~nan_mask].view(torch.int16) != ref[~nan_mask].view(torch.int16)
+    bits = torch.int32 if ref.dtype == dtypes.fp32 else torch.int16
+    bad = out[~nan_mask].view(bits) != ref[~nan_mask].view(bits)
     return bad.sum().item() / max(bad.numel(), 1)
 
 
@@ -191,12 +205,19 @@ def forceKernel(ca, x, kernel):
     return out
 
 
+def forceUpcast(ca, x):
+    out = torch.empty(x.shape, dtype=dtypes.fp32, device=x.device)
+    aiter.lamportAllReduceUpcast(ca._ptr, x, out)
+    return out
+
+
 @benchmark()
 def testLamportAllReduce(
     tp, m, n, dtype, path, lamport, case_idx=0, rank=0, ca=None, graphs=None
 ):
     x, xs = makeInputs(tp, rank, case_idx, m, n, dtype)
-    ref = runTorch(xs, dtype)
+    ref32 = sumFp32(xs)
+    ref = roundLikeKernel(ref32, dtype)
     nbytes = x.numel() * x.element_size()
     ret = {"gfx": get_gfx()}
     # algorithm bandwidth: message bytes over time. An all-reduce does only
@@ -222,15 +243,22 @@ def testLamportAllReduce(
         for k, name in KERNELS.items():
             if fitsKernel(k, tp, nbytes):
                 candidates[name] = lambda k=k: forceKernel(ca, x, k)
+        if fitsKernel(1, tp, nbytes):
+            candidates["upcast"] = lambda: forceUpcast(ca, x)
+    # what "upcast" replaces: the cast and the fp32 all-reduce
+    candidates["float+ar"] = lambda: tensor_model_parallel_all_reduce(x.float())
     for name, fn in candidates.items():
         out, us = timeGraph(fn, graphs)
         ret[f"{name} us"] = us
         ret[f"{name} TB/s"] = nbytes / us / 1e6
         # outside the lamport ranges "lamport" is the original dispatch, which
-        # is not bitwise rank-order on every path
-        if name == "lamport" and kernel == 0:
+        # is not bitwise rank-order on every path; "float+ar" is the baseline
+        # of "upcast", not code under test
+        if name == "upcast":
+            ret[f"{name} err"] = bitErr(out, ref32)
+        elif name == "float+ar" or (name == "lamport" and kernel == 0):
             ret[f"{name} err"] = checkAllclose(
-                ref.to(dtypes.fp32),
+                ref32 if name == "float+ar" else ref.to(dtypes.fp32),
                 out.to(dtypes.fp32),
                 mask=~torch.isnan(ref),
                 printLog=rank == 0,
@@ -246,7 +274,9 @@ def checkSizeChanges(ca, tp, rank, dtype):
     positions per inbox slot: every block of the kernel's largest message, one
     lane, partial blocks (65 is block 1 lane 0), and for the two-shot also half
     its largest message and one past it, so positions that sit out a round must
-    still be re-armed. Three passes cycle every buffer of every block."""
+    still be re-armed. Three passes cycle every buffer of every block. The
+    one-shot's fp32 upcast follows each one-shot call: it shares the inbox and
+    the rounds, so it must advance and re-arm them as the one-shot does."""
     pack_numel = PACK_BYTES // dtype.itemsize
     errs = []
     for kernel in KERNELS:
@@ -271,6 +301,8 @@ def checkSizeChanges(ca, tp, rank, dtype):
         for i, pos in enumerate(positions * 3):
             x, xs = makeInputs(tp, rank, 1000 + i, 1, pos * pack_numel * chunks, dtype)
             errs.append(bitErr(forceKernel(ca, x, kernel), runTorch(xs, dtype)))
+            if kernel == 1:
+                errs.append(bitErr(forceUpcast(ca, x), sumFp32(xs)))
     return max(errs)
 
 
@@ -278,7 +310,8 @@ def checkUnalignedInput(ca, tp, rank, dtype):
     """Eager all-reduces on the copy-in path where odd ranks pass an input 2B
     past a 16B boundary: those ranks must copy it into the pool, the others
     skip the copy, and all must still run the same lamport kernel (no hang,
-    bitwise result)."""
+    bitwise result). The same input goes to custom_all_reduce_upcast where the
+    one-shot takes it: its odd ranks copy it too."""
     errs = []
     for i, (m, n) in enumerate([(1, 4096), (64, 8192)]):
         x, xs = makeInputs(tp, rank, 2000 + i, m, n, dtype)
@@ -290,21 +323,57 @@ def checkUnalignedInput(ca, tp, rank, dtype):
             x = buf[1 : 1 + x.numel()].view(m, n).copy_(x)
             assert x.data_ptr() % PACK_BYTES != 0
         errs.append(bitErr(tensor_model_parallel_all_reduce(x), runTorch(xs, dtype)))
+        if x.numel() * x.element_size() <= oneShotMaxBytes():
+            errs.append(bitErr(ca.custom_all_reduce_upcast(x), sumFp32(xs)))
     return max(errs)
+
+
+def checkUpcastGate(ca, tp, rank, dtype):
+    """custom_all_reduce_upcast under its gate, which every rank decides alike:
+    bitwise at the cap; None one pack past it, for an fp32 input, for a view
+    that is not contiguous and with no cap (an arch and tp the table does not
+    list). With the lamport path off it is None and the op raises."""
+    nbytes = 8192
+    n = nbytes // dtype.itemsize
+    x, xs = makeInputs(tp, rank, 3000, 1, n, dtype)
+    declined = [
+        torch.zeros(n + PACK_BYTES // dtype.itemsize, dtype=dtype, device=x.device),
+        torch.zeros(nbytes // 4, dtype=dtypes.fp32, device=x.device),
+        torch.zeros(8, n // 8, dtype=dtype, device=x.device).t(),
+    ]
+    errs = []
+    if ca.lamport_enabled:
+        cap = ca._lamport_upcast_max_bytes
+        ca._lamport_upcast_max_bytes = nbytes
+        errs.append(bitErr(ca.custom_all_reduce_upcast(x), sumFp32(xs)))
+        errs += [ca.custom_all_reduce_upcast(t) is not None for t in declined]
+        ca._lamport_upcast_max_bytes = 0
+        errs.append(ca.custom_all_reduce_upcast(x) is not None)
+        ca._lamport_upcast_max_bytes = cap
+    else:
+        errs += [ca.custom_all_reduce_upcast(t) is not None for t in declined + [x]]
+        try:
+            forceUpcast(ca, x)
+        except RuntimeError:
+            pass
+        else:
+            errs.append(True)
+    return float(max(errs))
 
 
 def caseErrors(row):
     """The failing err columns of one summary row, as {column: err}.
 
-    Lamport kernels must be bitwise exact (0). "orig err", and "lamport err"
-    where the dispatch is not lamport (kernel "orig"), are checkAllclose ratios.
-    Empty cells are candidates that do not run on that case.
+    Lamport kernels must be bitwise exact (0). "orig err", "float+ar err" and
+    "lamport err" where the dispatch is not lamport (kernel "orig") are
+    checkAllclose ratios. Empty cells are candidates that do not run on that
+    case.
     """
     bad = {}
     for col, err in row.items():
         if not col.endswith(" err") or pd.isna(err):
             continue
-        allclose = col == "orig err" or (
+        allclose = col in ("orig err", "float+ar err") or (
             col == "lamport err" and row["kernel"] == "orig"
         )
         if err > (ALLCLOSE_TOL if allclose else 0):
@@ -332,8 +401,19 @@ def worker(tp, rank, shapes, dtype, lamport, init_method):
         ca.lamport_enabled == lamport
     ), f"lamport_enabled={ca.lamport_enabled}, want {lamport}"
 
+    if lamport:
+        # the communicator read the table: this arch and tp's entry, 0 where
+        # there is none
+        want = car._LAMPORT_AR_UPCAST_MAX_BYTES.get((car._runtime_gfx(), tp), 0)
+        assert (
+            ca._lamport_upcast_max_bytes == want
+        ), f"_lamport_upcast_max_bytes={ca._lamport_upcast_max_bytes}, want {want}"
+        # the checks below run on every arch and tp: let the gate take every
+        # size the one-shot does, not the table's cap
+        ca._lamport_upcast_max_bytes = oneShotMaxBytes()
     resize_err = checkSizeChanges(ca, tp, rank, dtype) if lamport else None
     unaligned_err = checkUnalignedInput(ca, tp, rank, dtype) if lamport else None
+    gate_err = checkUpcastGate(ca, tp, rank, dtype)
     graphs = GraphKeeper()
     rows = []
     for path in CAPTURE_PATHS:
@@ -357,6 +437,9 @@ def worker(tp, rank, shapes, dtype, lamport, init_method):
             if lamport:
                 row["resize err"] = resize_err
                 row["unaligned err"] = unaligned_err
+                row["gate err"] = gate_err
+            else:
+                row["orig gate err"] = gate_err
             rows.append(row)
 
     torch.cuda.synchronize()

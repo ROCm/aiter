@@ -789,6 +789,11 @@ namespace py = pybind11;
           py::arg("other"),                                                          \
           py::arg("out"),                                                            \
           py::arg("kernel"));                                                        \
+    m.def("lamportAllReduceUpcast",                                                  \
+          &aiter::lamportAllReduceUpcast,                                            \
+          py::arg("_fa"),                                                            \
+          py::arg("inp"),                                                            \
+          py::arg("out"));                                                           \
     m.def("register_input_buffer",                                                   \
           &aiter::register_input_buffer,                                             \
           py::arg("_fa"),                                                            \

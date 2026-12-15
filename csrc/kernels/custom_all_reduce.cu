@@ -187,6 +187,41 @@ void lamportAllReduceAdd(fptr_t _fa,
 #undef RUN_LAMPORT_ADD
 }
 
+// out (fp32) = the all-reduce of inp (fp16/bf16) on the lamport one-shot: each
+// element the fp32 sum of the ranks' inputs in rank order, not rounded. Up to
+// oneShotMaxBytes() of input; inp needs no IPC registration; inp must be 16B
+// aligned and out 32B (a 16B pack of input is 32B of output).
+void lamportAllReduceUpcast(fptr_t _fa, const aiter_tensor_t& inp, const aiter_tensor_t& out)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa            = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    if(!fa->lamport_)
+        throw std::runtime_error("lamportAllReduceUpcast: initLamport was not called");
+    if(out.numel() != inp.numel() || out.dtype() != AITER_DTYPE_fp32 ||
+       out.device_id != inp.device_id)
+        throw std::runtime_error(
+            "lamportAllReduceUpcast: out must be fp32 with the input's size and device");
+    if(!inp.is_contiguous() || !out.is_contiguous())
+        throw std::runtime_error("lamportAllReduceUpcast: tensors must be contiguous");
+    if(reinterpret_cast<uintptr_t>(inp.data_ptr()) % 16 != 0 ||
+       reinterpret_cast<uintptr_t>(out.data_ptr()) % 32 != 0)
+        throw std::runtime_error("lamportAllReduceUpcast: inp must be 16B aligned and out 32B");
+    auto* output = reinterpret_cast<opus::fp32_t*>(out.data_ptr());
+    switch(inp.dtype())
+    {
+    case AITER_DTYPE_fp16:
+        fa->lamport_->runOneShot(
+            stream, reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()), output, inp.numel());
+        break;
+    case AITER_DTYPE_bf16:
+        fa->lamport_->runOneShot(
+            stream, reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()), output, inp.numel());
+        break;
+    default: throw std::runtime_error("lamportAllReduceUpcast only supports float16 and bfloat16");
+    }
+}
+
 // ---- Internal dispatch helpers ----
 
 // Whether _all_reduce takes the fp8 quant kernel instead of allreduce<T>.

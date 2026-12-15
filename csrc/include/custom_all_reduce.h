@@ -201,6 +201,7 @@ void lamportAllReduceAdd(fptr_t _fa,
                          const aiter_tensor_t& other,
                          const aiter_tensor_t& out,
                          int64_t kernel);
+void lamportAllReduceUpcast(fptr_t _fa, const aiter_tensor_t& inp, const aiter_tensor_t& out);
 void register_input_buffer(fptr_t _fa,
                            int64_t self_ptr,
                            const std::vector<int64_t>& ipc_handle_ptrs,

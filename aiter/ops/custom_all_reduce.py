@@ -287,6 +287,10 @@ def lamportAllReduceAdd(
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
+def lamportAllReduceUpcast(_fa: int, inp: torch.Tensor, out: torch.Tensor) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
 def register_input_buffer(
     _fa: int, self_ptr: int, ipc_handle_ptrs: list[int], offsets: list[int]
 ) -> None: ...
