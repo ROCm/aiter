@@ -76,10 +76,12 @@ def conv2d_depthwise(
         assert bias.dtype == x.dtype, f"dtype mismatch: {bias.dtype} vs {x.dtype}"
         assert bias.device == x.device, "bias must be on the device of x"
         assert bias.is_contiguous(), "bias must be contiguous"
+    use_activation = activation is not None
+    use_glu = glu_activation is not None
     assert not (
-        activation and glu_activation
+        use_activation and use_glu
     ), "set activation or glu_activation, not both"
-    if glu_activation:
+    if use_glu:
         assert C % 2 == 0, f"GLU needs an even channel count, got {C}"
 
     R, S = weight.shape[2], weight.shape[3]
@@ -89,7 +91,7 @@ def conv2d_depthwise(
     OH = (H + 2 * ph - dh * (R - 1) - 1) // sh + 1
     OW = (W + 2 * pw - dw * (S - 1) - 1) // sw + 1
     assert OH > 0 and OW > 0, f"empty output for input {H}x{W} and kernel {R}x{S}"
-    C_out = C // 2 if glu_activation else C
+    C_out = C // 2 if use_glu else C
 
     _LOGGER.info(
         "CONV2D_DEPTHWISE: x=%s kernel=%dx%d stride=%s padding=%s act=%s glu=%s",
@@ -110,7 +112,7 @@ def conv2d_depthwise(
     config = get_conv_config("CONV2D-DEPTHWISE", shape_key=shape_key, M=OH * OW)
     BLOCK_H = config.pop("BLOCK_H")
     BLOCK_W = config.pop("BLOCK_W")
-    act_name = glu_activation or activation
+    act_name = glu_activation if use_glu else activation
     grid = (triton.cdiv(OH, BLOCK_H) * triton.cdiv(OW, BLOCK_W), C_out, N)
     _conv2d_depthwise_kernel[grid](
         x,
@@ -134,14 +136,14 @@ def conv2d_depthwise(
         pw,
         dh,
         dw,
-        activation=_get_activation_from_str(act_name) if act_name else "",
+        activation=_get_activation_from_str(act_name) if act_name is not None else "",
         R=R,
         S=S,
         BLOCK_H=BLOCK_H,
         BLOCK_W=BLOCK_W,
         HAS_BIAS=bias is not None,
-        USE_ACTIVATION=activation is not None,
-        USE_GLU=glu_activation is not None,
+        USE_ACTIVATION=use_activation,
+        USE_GLU=use_glu,
         **config,
     )
     return y
