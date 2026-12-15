@@ -749,6 +749,47 @@ def k_zigzag_quad_schedule(
     return sched
 
 
+def emit_mxfp8_group32_quant(lds_c, lds_off, c8, c_off, s8, s_off):
+    """Quantize one 32-column group of a C tile in LDS to MXFP8.
+
+    ``lds_c`` is the tile in the output dtype and ``lds_off`` the element
+    offset of the group. The 32 e4m3 bytes go to ``c8 + c_off`` and the e8m0
+    scale byte to ``s8 + s_off``. The codes match ATOM ``quantize_fp8`` of that
+    output: amax floored at 1e-10, scale ``ceil_pow2(amax / 448)``.
+    """
+    from aiter.ops.flydsl.kernels.quant_utils import (
+        emit_cvt_scalef32_pk8_fp8_f32,
+        emit_mx_e8m0_scale,
+    )
+    from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
+
+    vals = [
+        fx.Float32(fx.ptr_load(fx.add_offset(lds_c, lds_off + e)))
+        for e in range_constexpr(32)
+    ]
+    amax = abs(vals[0])
+    for e in range_constexpr(1, 32):
+        amax = fx.maxnumf(amax, abs(vals[e]))
+    amax = fx.maxnumf(amax, fx.Float32(1e-10))
+    e8 = emit_mx_e8m0_scale(
+        amax, mode=MxScaleRoundModeInt.RoundUp, dtype=MxDtypeInt.FP8_E4M3
+    )
+    scale_f32 = (fx.Int32(e8) << 23).bitcast(fx.Float32)
+    for q in range_constexpr(4):
+        src8 = fx.Vector.from_elements(
+            [vals[q * 8 + t] for t in range_constexpr(8)], fx.Float32
+        )
+        packed = emit_cvt_scalef32_pk8_fp8_f32(
+            src8.ir_value(), scale_f32, v2i32_ty=T.vec(2, T.i32), rocdl=rocdl
+        )
+        fx.ptr_store(
+            fx.Vector(packed).bitcast(fx.Int8), fx.add_offset(c8, c_off + q * 8)
+        )
+    fx.ptr_store(
+        fx.Vector.from_elements([fx.Uint8(e8)], fx.Int8), fx.add_offset(s8, s_off)
+    )
+
+
 __all__ = [
     "COMPUTE_A8W8_PROFILES",
     "DS_WAIT_LIMIT",
@@ -763,6 +804,7 @@ __all__ = [
     "compute_kernel_k_pair",
     "compute_l2_prefetch_cfg_valid",
     "compute_quad_src_c",
+    "emit_mxfp8_group32_quant",
     "fclamp_f32",
     "fmin_f32",
     "fused_silu_swiglu_elem",

@@ -98,7 +98,11 @@ def _emit_preshuffle_dword(gather, map_p, src_p, grow, sd, src_dwords):
 @aot_factory("moe_scatter_copy_preshuffle_scale")
 @functools.cache
 def build_moe_scatter_copy_preshuffle_scale_module(
-    row_bytes: int, wmma_rep: int, scale_k_per_tile: int, gather: bool = True
+    row_bytes: int,
+    wmma_rep: int,
+    scale_k_per_tile: int,
+    gather: bool = True,
+    row_major: bool = False,
 ):
     """Return a JIT launcher for scale WMMA preshuffle, with optional route-gather.
 
@@ -112,6 +116,8 @@ def build_moe_scatter_copy_preshuffle_scale_module(
                              if False (stage2), the source is already grouped
                              row-major so the grouped row maps to itself (pure
                              preshuffle, like the old torch permute but in-kernel).
+    row_major : bool         gather only: ``dst`` is ``(E*max_m, row_bytes)``,
+                             the gathered rows with no preshuffle.
 
     Launcher signature::
 
@@ -126,6 +132,7 @@ def build_moe_scatter_copy_preshuffle_scale_module(
     assert wmma_rep >= 1, "wmma_rep must be >= 1"
     assert scale_k_per_tile % 4 == 0, "scale_k_per_tile must be a multiple of 4"
     assert row_bytes % scale_k_per_tile == 0, "scale_k_per_tile must divide row"
+    assert gather or not row_major, "row_major is a gather layout"
 
     # Compile-time tile geometry (mirrors _grouped_a8w4_preshuffle_e8m0_scale).
     src_dwords = row_bytes // 4  # k_groups * k_wmma_steps (dwords/row)
@@ -145,7 +152,7 @@ def build_moe_scatter_copy_preshuffle_scale_module(
     class _ScaleTileStorage:
         buf: fx.Array[fx.Int32, rows_per_tile * lds_pitch, 16]
 
-    _g = "g" if gather else "p"
+    _g = ("grm" if row_major else "g") if gather else "p"
     module_name = f"moe_scatter_preshuffle_scale_b{row_bytes}_r{wmma_rep}_k{scale_k_per_tile}_{_g}"
 
     @flyc.kernel(name=module_name)
@@ -178,9 +185,8 @@ def build_moe_scatter_copy_preshuffle_scale_module(
         src_p = ptr_buf_tensor(src)
         dst_p = ptr_buf_tensor(dst)
 
-        if stage_in_lds:
-            tile_lds = fx.SharedAllocator().allocate(_ScaleTileStorage).peek().buf.ptr
-
+        if row_major:
+            # Source and destination both walk a row: whole lines on each side.
             for it in range_constexpr(stage_iters):
                 unit = (tid + it * BLOCK_THREADS) * VEC
                 if unit < fx.Uint32(units_per_tile):
@@ -188,42 +194,58 @@ def build_moe_scatter_copy_preshuffle_scale_module(
                     sd = unit - row * src_dwords
                     grow = row_base + row
                     for j in range_constexpr(VEC):
-                        tile_lds[row * lds_pitch + sd + j] = fx.Int32(
-                            _emit_preshuffle_dword(
-                                gather, map_p, src_p, grow, sd + j, src_dwords
-                            )
+                        dst_p[grow * src_dwords + sd + j] = _emit_preshuffle_dword(
+                            gather, map_p, src_p, grow, sd + j, src_dwords
                         )
-
-            gpu.barrier()
-
-            for it in range_constexpr(stage_iters):
-                unit = (tid + it * BLOCK_THREADS) * VEC
-                if unit < fx.Uint32(units_per_tile):
-                    lane = unit % 16
-                    t2 = unit // 16
-                    w = t2 % wmma_rep
-                    sd = t2 // wmma_rep
-                    dst_off = tile_dword_base + (sd * wmma_rep + w) * 16 + lane
-                    for j in range_constexpr(VEC):
-                        dst_p[dst_off + j] = tile_lds[
-                            (w * 16 + lane + j) * lds_pitch + sd
-                        ]
         else:
-            for it in range_constexpr(
-                (units_per_tile + BLOCK_THREADS - 1) // BLOCK_THREADS
-            ):
-                unit = tid + it * BLOCK_THREADS
-                if unit < fx.Uint32(units_per_tile):
-                    lane = unit % 16
-                    t2 = unit // 16
-                    w = t2 % wmma_rep
-                    sd = t2 // wmma_rep
-                    grow = row_base + w * 16 + lane
-                    value = _emit_preshuffle_dword(
-                        gather, map_p, src_p, grow, sd, src_dwords
-                    )
-                    dst_off = tile_dword_base + (sd * wmma_rep + w) * 16 + lane
-                    dst_p[dst_off] = value
+            if stage_in_lds:
+                tile_lds = (
+                    fx.SharedAllocator().allocate(_ScaleTileStorage).peek().buf.ptr
+                )
+
+                for it in range_constexpr(stage_iters):
+                    unit = (tid + it * BLOCK_THREADS) * VEC
+                    if unit < fx.Uint32(units_per_tile):
+                        row = unit // src_dwords
+                        sd = unit - row * src_dwords
+                        grow = row_base + row
+                        for j in range_constexpr(VEC):
+                            tile_lds[row * lds_pitch + sd + j] = fx.Int32(
+                                _emit_preshuffle_dword(
+                                    gather, map_p, src_p, grow, sd + j, src_dwords
+                                )
+                            )
+
+                gpu.barrier()
+
+                for it in range_constexpr(stage_iters):
+                    unit = (tid + it * BLOCK_THREADS) * VEC
+                    if unit < fx.Uint32(units_per_tile):
+                        lane = unit % 16
+                        t2 = unit // 16
+                        w = t2 % wmma_rep
+                        sd = t2 // wmma_rep
+                        dst_off = tile_dword_base + (sd * wmma_rep + w) * 16 + lane
+                        for j in range_constexpr(VEC):
+                            dst_p[dst_off + j] = tile_lds[
+                                (w * 16 + lane + j) * lds_pitch + sd
+                            ]
+            else:
+                for it in range_constexpr(
+                    (units_per_tile + BLOCK_THREADS - 1) // BLOCK_THREADS
+                ):
+                    unit = tid + it * BLOCK_THREADS
+                    if unit < fx.Uint32(units_per_tile):
+                        lane = unit % 16
+                        t2 = unit // 16
+                        w = t2 % wmma_rep
+                        sd = t2 // wmma_rep
+                        grow = row_base + w * 16 + lane
+                        value = _emit_preshuffle_dword(
+                            gather, map_p, src_p, grow, sd, src_dwords
+                        )
+                        dst_off = tile_dword_base + (sd * wmma_rep + w) * 16 + lane
+                        dst_p[dst_off] = value
 
     if gather:
 
