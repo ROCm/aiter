@@ -462,28 +462,22 @@ def warm_up_module(name: str) -> str | None:
     # Asked at each call: a tuner turns the builds off after aiter is imported.
     if not enabled(aot=not jit):
         return OFF
-    return _settle(_outcomes, name, name, lambda: _warm_up(name))
-
-
-def _settle(settled: dict, key, what: str, warm_up) -> str | None:
-    """``warm_up()``, run once per process and ``key`` of ``settled`` (None,
-    ``COMPILE_ONLY``, is asked again). Nothing raises."""
-    outcome = settled.get(key)
+    outcome = _outcomes.get(name)
     if outcome is not None:
         return outcome
-    with key_lock((id(settled), key)):  # a thread waits for one under way
-        outcome = settled.get(key)
+    with key_lock(("module", name)):  # a thread waits for one under way
+        outcome = _outcomes.get(name)
         if outcome is None:
             try:
-                outcome = warm_up()
+                outcome = _warm_up(name)
             except Exception as error:  # noqa: BLE001  launches build what they miss
                 logger.warning(
-                    f"FlyDSL AOT warm-up of {what} failed: "
+                    f"FlyDSL AOT warm-up of {name} failed: "
                     f"{type(error).__name__}: {error}"
                 )
                 outcome = FAILED
-            if outcome is not None:
-                settled[key] = outcome
+            if outcome is not None:  # None (COMPILE_ONLY) is asked again
+                _outcomes[name] = outcome
         return outcome
 
 
@@ -601,7 +595,7 @@ def _writable(stamp: Path) -> bool:
         return False
 
 
-def _read_only_skipped(what: str, stamp: Path, to_build: str) -> str:
+def _read_only_skipped(what: str, stamp: Path) -> str:
     """``SKIPPED`` in a cache directory that cannot be written: one warning
     per directory (it may hold a prebuild the launches load)."""
     first = str(stamp.parent) not in _read_only
@@ -611,8 +605,7 @@ def _read_only_skipped(what: str, stamp: Path, to_build: str) -> str:
         f"{stamp.parent} cannot be written: no call is warmed up in it. "
         f"Launches load the entries it holds; "
         f"every process traces the others on the JIT path. To build them "
-        f"once, point AITER_FLYDSL_AOT_CACHE_DIR at a writable directory"
-        f"{to_build}",
+        f"once, point AITER_FLYDSL_AOT_CACHE_DIR at a writable directory",
         logging.WARNING if first else logging.DEBUG,
     )
 
@@ -793,8 +786,9 @@ def _stamped(stamp: Path, since: float | None = None) -> str | None:
 def _replay(module_name: str, csv_paths: tuple, arch: str, cu: int, stamp: Path) -> str:
     """Run the replay of ``module_name`` for the device, with the worker
     budget of a build, and stamp what it came to."""
+    args = ["--csv", *csv_paths] if csv_paths else []
     code, took, command, log = run_replay(
-        module_name, arch, cu, stamp.with_suffix(".log"), csv_paths
+        module_name, arch, cu, stamp.with_suffix(".log"), (*args, "--entries-only")
     )
     return stamp_replay(
         stamp, f"{module_name} for {arch} cu_num={cu}", code, took, command, log
@@ -806,14 +800,12 @@ def run_replay(
     arch: str,
     cu: int,
     log: Path,
-    csv_paths: tuple = (),
+    args: tuple = (),
     workers: int | None = None,
-    config: dict | None = None,
-    extra: tuple = (),
     timeout: float | None = None,
 ) -> tuple:
-    """Run the replay of ``module_name`` for the device, its output in
-    ``log``; ``extra`` are more arguments. It is ended after ``timeout``
+    """Run the replay of ``module_name`` for the device with the arguments
+    ``args``, its output in ``log``. It is ended after ``timeout``
     seconds (default ``AITER_FLYDSL_AOT_WARM_UP_TIMEOUT``). Returns (exit
     status or what else ended it, seconds, command, log)."""
     from aiter.aot.flydsl.common import replay_env
@@ -828,12 +820,8 @@ def run_replay(
     # is no string names nothing to import from.
     paths = os.pathsep.join(p for p in sys.path if isinstance(p, str))
     command = [sys.executable, _CHILD, paths, str(os.getpid()), module_name]
-    command += ["--arch", arch]
-    if csv_paths:
-        command += ["--csv", *csv_paths]
-    command += ["--entries-only", "--cu-num", str(cu), *extra]
+    command += ["--arch", arch, *args, "--cu-num", str(cu)]
     env = replay_env(arch, workers)
-    env.update(config or {})
     env.update({"AITER_FLYDSL_AOT_CACHE_DIR": str(cache_root()), ENV: "0"})
     # The warm-up is what builds the AOT cache that run-only mode loads from,
     # so a caller under FLYDSL_RUNTIME_RUN_ONLY=1 must not hand that to it:

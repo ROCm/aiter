@@ -7,12 +7,13 @@
 FlyDSL AOT entries::
 
     python -m aiter.aot.flydsl.call_replay --arch <gfx> --cu-num <cu> \\
-        --entries-only --results <file> --spec <signature file> [...]
+        --results <file> --spec <signature file>
 
 Each signature's entry is called under ``dry_run`` on tensors remade from the
 signature, at every token count M the runtime may tell apart
 (:func:`token_points`, then bisection where neighbouring M request different
-kernels). The entries named are then built by workers. A ValueError,
+kernels). The entries named are then built by workers; the replay only fills the AOT
+cache (``ENTRIES_ONLY_ENV``). A ValueError,
 RuntimeError or NotImplementedError that a ``raise`` statement of aiter's
 host code raises at an M (the runtime refusing that call) skips that M;
 anything else fails the replay (not stamped), also the same errors raised by
@@ -596,7 +597,6 @@ def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
     from aiter.aot.flydsl.call_signature import resolve
     from aiter.aot.flydsl.call_warm_up import ENTRIES
 
-    # Reads of earlier signatures of the batch stay (a superset is safe).
     _config_reads()
     importlib.import_module(signature.module)  # which declares the entry
     entry = ENTRIES[signature.entry]
@@ -744,52 +744,42 @@ def _deps_so_far() -> dict | None:
         return None
 
 
-def _answer(results: str | None, answers: dict) -> None:
-    """Write the answers so far atomically."""
+def _answer(results: str | None, answer: dict) -> None:
+    """Write the answer atomically."""
     if results is None:
         return
     tmp = f"{results}.tmp"
     with open(tmp, "w") as f:
-        json.dump(answers, f)
+        json.dump(answer, f)
     os.replace(tmp, results)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--spec", nargs="+", required=True, help="the call signature files (JSON)"
-    )
+    parser.add_argument("--spec", required=True, help="the call signature file (JSON)")
     parser.add_argument(
         "--results",
-        help="where each signature's exit status and dependencies are "
-        "written (JSON, by signature file)",
+        help="where the exit status and dependencies are written (JSON)",
     )
     parser.add_argument("--arch", required=True)
     parser.add_argument("--cu-num", type=int, required=True)
-    parser.add_argument("--entries-only", action="store_true")
     args = parser.parse_args()
-    if args.entries_only:
-        os.environ["AITER_FLYDSL_AOT_ENTRIES_ONLY"] = "1"
+    os.environ["AITER_FLYDSL_AOT_ENTRIES_ONLY"] = "1"  # aot_cache.ENTRIES_ONLY_ENV
     check_replay_process(args.arch)
     from aiter.aot.flydsl.call_signature import CallSignature
 
-    answers: dict = {}
-    for spec in args.spec:
-        started = time.time()
-        try:
-            with open(spec) as f:
-                data = json.load(f)
-            signature = CallSignature.from_json(data)
-            code, deps = replay(
-                signature, args.arch, args.cu_num, data.get("probes", ())
-            )
-        except Exception:  # noqa: BLE001  this signature's failure
-            traceback.print_exc()
-            code, deps = 1, _deps_so_far()
-        sys.stdout.flush()
-        answers[spec] = {"code": code, "deps": deps, "seconds": time.time() - started}
-        _answer(args.results, answers)
-    code = 0 if all(a["code"] == 0 for a in answers.values()) else 1
+    started = time.time()
+    try:
+        with open(args.spec) as f:
+            data = json.load(f)
+        signature = CallSignature.from_json(data)
+        code, deps = replay(signature, args.arch, args.cu_num, data.get("probes", ()))
+    except Exception:  # noqa: BLE001  the replay's failure
+        traceback.print_exc()
+        code, deps = 1, _deps_so_far()
+    sys.stdout.flush()
+    seconds = time.time() - started
+    _answer(args.results, {"code": code, "deps": deps, "seconds": seconds})
     # Skip torch teardown.
     sys.stdout.flush()
     sys.stderr.flush()

@@ -217,8 +217,9 @@ def test_a_replay_s_signature_file_carries_the_probe_answers(
     )
     given = []
 
-    def run_replay(*args, extra=(), timeout=None, **kwargs):
-        spec = extra[extra.index("--spec") + 1]
+    def run_replay(*args, timeout=None, **kwargs):
+        argv = args[4]
+        spec = argv[argv.index("--spec") + 1]
         given.append(json.loads(Path(spec).read_text())["probes"])
         return 0, 0.0, ["replay"], replay_process.stamp.with_suffix(".log")
 

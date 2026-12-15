@@ -618,7 +618,7 @@ def _pending(signature: CallSignature):
     if stamped:
         return stamped, ()
     if not aot_warm_up._writable(stamp):
-        return aot_warm_up._read_only_skipped(what, stamp, ""), ()
+        return aot_warm_up._read_only_skipped(what, stamp), ()
     return stamp, arch, cu
 
 
@@ -750,8 +750,8 @@ def _replay_process(
                 arch,
                 cu,
                 stamp.with_suffix(".log"),
+                ("--results", str(results), "--spec", str(spec)),
                 workers=aot_warm_up._workers(),
-                extra=("--results", str(results), "--spec", str(spec)),
                 timeout=limit,
             )
             if (
@@ -766,8 +766,10 @@ def _replay_process(
                     f"as a failure; see {log})",
                 )
         try:
-            answer = json.loads(results.read_text()).get(str(spec)) or {}
-        except (OSError, ValueError, AttributeError):
+            answer = json.loads(results.read_text())
+        except (OSError, ValueError):
+            answer = {}
+        if not isinstance(answer, dict):
             answer = {}
     finally:
         # The replay process read the signature file; nothing reads it later.
