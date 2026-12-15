@@ -16,6 +16,8 @@ Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README
 """
 
 import functools
+import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -565,15 +567,8 @@ def test_switch_on_gives_the_switch_off_output(
     from moe_dispatch.differential import moev2_mode
 
     import aiter.fused_moe as fm
-    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
-    if not torch.cuda.is_available():
-        pytest.skip("needs a GPU")
-    if get_gfx_runtime() != "gfx950":
-        pytest.skip("the fused kernel is gfx950's")
-    if get_cu_num() != 256:
-        # The tuned lookup does not fall back across CU counts.
-        pytest.skip("the shipped rows are tuned for gfx950 with 256 CUs")
+    _needs_gfx950_with_256_cus()
     from aiter.ops.flydsl.kernels import moe_fused_s12
 
     call = gpu_differential._make_call("a8w4", case)
@@ -587,6 +582,8 @@ def test_switch_on_gives_the_switch_off_output(
             on = [fm.fused_moe(**call).clone() for _ in range(3)]
         torch.cuda.synchronize()
         after = moe_fused_s12.stats()
+    # no wait timed out, and the last stage-2 tile of each block reset its counters
+    assert moe_fused_s12.errors() == 0 and moe_fused_s12.counters_clean()
     stage2 = [launch for name, launch in bench if name == "stage2"]
     assert {s.keywords["kernelName"].split("_")[0] for s in stage2} == {family}
     for got, want in zip(on, off):
@@ -653,3 +650,98 @@ def test_a_wait_that_times_out_stops_the_kernel():
         child.stdout[-2000:],
         child.stderr[-2000:],
     )
+
+
+# A DeepSeek-V4.1-Flash TP4 verify row (FlyDSL `_fp8` stage 1, v2-layout reduce stage 2)
+# for 257-512 tokens. Main's tuned rows at that bucket have an atomic stage 2, which
+# does not fuse.
+_TABLE_512 = (
+    "gfx,cu_num,token,model_dim,inter_dim,expert,topk,act_type,dtype,q_dtype_a,"
+    "q_dtype_w,q_type,use_g1u1,doweight_stage1,block_m,ksplit,us1,kernelName1,err1,us2,"
+    "kernelName2,err2,us,run_1stage,xbf16,flat,tflops,bw,_tag\n"
+    "gfx950,256,512,5120,640,385,7,ActivationType.Silu,torch.bfloat16,"
+    "torch.float8_e4m3fn,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,32,0,0,"
+    "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w2_gui_fp8,0.0%,0,"
+    "flydsl_moe2_layout_afp8_wfp4_bf16_t32x256x128_reduce_sbm32,0.0%,0,0,0,0,0,0,test\n"
+)
+_ROW_512_CHILD = """
+import json
+import sys
+
+import torch
+
+sys.path.insert(0, "tests")
+from moe_dispatch import gpu_differential
+
+import aiter.fused_moe as fm
+from aiter.fused_moe import fused_topk
+from aiter.ops.flydsl.kernels import moe_fused_s12 as s12
+
+
+def launches(before):
+    now = s12.stats()
+    return {k: now[k] - before[k] for k in now if now[k] != before[k]}
+
+
+case = (480, 5120, 640, 385, 7, "Silu", False, "bf16", False, "fp4", {"q_a": "fp8"})
+call = gpu_differential._make_call("a8w4", case)
+x, w, ids = call["hidden_states"], call["topk_weight"], call["topk_ids"]
+res = {}
+off = [fm.fused_moe(**call).clone() for _ in range(3)]
+before = s12.stats()
+with s12.enabled():
+    on = [fm.fused_moe(**call).clone() for _ in range(3)]
+torch.cuda.synchronize()
+res["eager_launches"] = launches(before)
+res["eager_equal"] = all(torch.equal(a, b) for a, b in zip(on, off))
+res["eager_clean"] = s12.errors() == 0 and s12.counters_clean()
+# capture as serving does: a warm-up call on the capture stream first
+side, graph = torch.cuda.Stream(), torch.cuda.CUDAGraph()
+with s12.enabled():
+    with torch.cuda.stream(side):
+        fm.fused_moe(**call)
+    side.synchronize()
+    before = s12.stats()
+    with torch.cuda.graph(graph, stream=side):
+        out = fm.fused_moe(**call)
+    res["capture_launches"] = launches(before)
+res["replays_equal"] = []
+gen = torch.Generator(device="cuda").manual_seed(8658)
+for _ in range(3):
+    nx = torch.randn(x.shape, dtype=x.dtype, device="cuda", generator=gen)
+    score = torch.randn((x.shape[0], 385), dtype=x.dtype, device="cuda", generator=gen)
+    nw, nids = fused_topk(nx, score, 7, True)
+    x.copy_(nx), w.copy_(nw), ids.copy_(nids)
+    graph.replay()
+    torch.cuda.synchronize()
+    res["replays_equal"].append(torch.equal(out, fm.fused_moe(**call)))
+res["graph_clean"] = s12.errors() == 0 and s12.counters_clean()
+print("RESULT " + json.dumps(res), flush=True)
+"""
+
+
+def test_a_512_token_row_fuses_in_eager_calls_and_graph_replays(tmp_path):
+    """At 257-512 tokens stage-2 tiles wait for stage 1. Eager calls and a CUDA graph
+    with three replays on new routing each give the switch-off output bit for bit, and
+    every counter is back to 0 with no timeout. The child reads its own tuned table."""
+    _needs_gfx950_with_256_cus()
+    table = tmp_path / "fused_512_tuned_fmoe.csv"
+    table.write_text(_TABLE_512)
+    child = subprocess.run(
+        [sys.executable, "-c", _ROW_512_CHILD],
+        cwd=pathlib.Path(__file__).resolve().parent.parent,
+        env={**os.environ, "AITER_CONFIG_FMOE": str(table)},
+        capture_output=True,
+        text=True,
+        timeout=1800,
+        check=False,
+    )
+    assert "RESULT " in child.stdout, (child.stdout[-2000:], child.stderr[-2000:])
+    assert json.loads(child.stdout.split("RESULT ")[-1]) == {
+        "eager_launches": {"fused_v2": 3},
+        "eager_equal": True,
+        "eager_clean": True,
+        "capture_launches": {"fused_v2": 1},
+        "replays_equal": [True, True, True],
+        "graph_clean": True,
+    }
