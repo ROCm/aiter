@@ -119,7 +119,7 @@ def run_case(seed):
     ref, exact_act = reference(x, ids, tw)
     (w1, _), (_, w1s, _, _) = weights()
     act = torch.empty(TOPK, INTER, dtype=dtypes.bf16, device="cuda")
-    _gateup(act, x, w1, w1s, ids, LIMIT)
+    _gateup(act, x, w1, w1s, ids, LIMIT, ids, False)
     flydsl_runs = [run_fused_moe(x, ids, tw, flydsl_only=True) for _ in range(5)]
     return {
         "seed": seed,
@@ -166,6 +166,31 @@ def test_count_pad_routes_and_graph_replay():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured, out)
+
+
+def _backed(t):
+    """`t` as a view of the first EXPERTS rows of a buffer one expert longer: a
+    read past the last expert lands in that buffer instead of faulting."""
+    buf = torch.empty((EXPERTS + 1, *t.shape[1:]), dtype=t.dtype, device=t.device)
+    buf[:EXPERTS].copy_(t)
+    buf[EXPERTS:].copy_(t[:1])
+    return buf[:EXPERTS]
+
+
+@requires_gfx942
+def test_an_inactive_token_reads_no_weight():
+    """A padded token's ids are unspecified and may lie past the last expert."""
+    x, ids, tw = make_case(5)
+    (w1, w2), (_, w1s, _, w2s) = weights()
+    w1, w1s = _backed(w1), _backed(w1s)
+    one, zero = (torch.tensor([n], dtype=dtypes.i32, device="cuda") for n in (1, 0))
+    past = torch.full_like(ids, EXPERTS)
+    for route_ids, count in ((ids, zero), (past, zero), (past, one)):
+        act = torch.full((TOPK, INTER), 7.0, dtype=dtypes.bf16, device="cuda")
+        _gateup(act, x, w1, w1s, route_ids, LIMIT, count, True)
+        assert (act == 7.0).all(), (route_ids, count)
+    out = moe_batch1_gfx942(x, w1, w2, tw, past, w1s, w2s, LIMIT, zero)
+    assert not out.any()
 
 
 @requires_gfx942

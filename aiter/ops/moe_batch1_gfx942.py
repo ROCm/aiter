@@ -29,6 +29,8 @@ def _gateup(
     w1_scale: Tensor,
     topk_ids: Tensor,
     limit: float,
+    count: Tensor,
+    has_count: bool,
 ) -> None: ...
 
 
@@ -111,16 +113,25 @@ def moe_batch1_gfx942(
     kernel's only in fp32 summation order. Down rounds each route's weighted term to
     bf16, as FlyDSL does, but sums the seven terms in route order in fp32 instead of
     adding them into the output with bf16 atomics: no zero-fill, and the same bits on
-    every run. A route with a negative id, or every route when num_local_tokens (an
-    int32 CUDA tensor) holds 0, adds nothing. Check
-    :func:`moe_batch1_gfx942_supported` first.
+    every run. A route whose id is negative or past the last expert, or every route
+    when num_local_tokens (an int32 CUDA tensor) holds 0, reads no weight and adds
+    nothing. Check :func:`moe_batch1_gfx942_supported` first.
     """
     _, topk, hidden, inter = MOE_BATCH1_GFX942_SHAPE
     device = hidden_states.device
     act = torch.empty((topk, inter), dtype=dtypes.bf16, device=device)
     out = torch.empty((1, hidden), dtype=dtypes.bf16, device=device)
-    _gateup(act, hidden_states, w1, w1_scale, topk_ids, float(swiglu_limit))
     has_count = num_local_tokens is not None
     count = num_local_tokens if has_count else topk_ids
+    _gateup(
+        act,
+        hidden_states,
+        w1,
+        w1_scale,
+        topk_ids,
+        float(swiglu_limit),
+        count,
+        has_count,
+    )
     _down(out, act, w2, w2_scale, topk_ids, topk_weight, count, has_count)
     return out

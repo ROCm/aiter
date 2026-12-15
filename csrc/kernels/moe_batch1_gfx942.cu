@@ -130,6 +130,8 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 4))) voi
     const uint8_t* w1,
     const float* __restrict__ s1,
     const int* __restrict__ ids,
+    const int* __restrict__ count,
+    bool has_count,
     uint16_t* __restrict__ act,
     float limit)
 {
@@ -143,7 +145,8 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 4))) voi
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), lane = threadIdx.x & 63;
     const int g = lane >> 4, j = blockIdx.x, slot = blockIdx.y;
     const int e = ids[slot];
-    if(e < 0)
+    // an inactive token's id is unspecified: no weight address is formed from it
+    if(e < 0 || e >= kExperts || (has_count && *count <= 0))
         return;
     const int k0 = wave * KW;
     // the wave's x quarter: 160 uint4, lanes take 0..63, 64..127, 128..159
@@ -351,9 +354,14 @@ void moe_batch1_gfx942_gateup(aiter_tensor_t& act,
                               const aiter_tensor_t& w1,
                               const aiter_tensor_t& w1_scale,
                               const aiter_tensor_t& topk_ids,
-                              double limit)
+                              double limit,
+                              const aiter_tensor_t& count,
+                              bool has_count)
 {
     check_shapes(topk_ids, __func__);
+    AITER_CHECK(!has_count || (count.dtype() == AITER_DTYPE_i32 && count.numel() >= 1),
+                __func__,
+                " count must hold an int32");
     AITER_CHECK(x.dtype() == AITER_DTYPE_bf16 && x.is_contiguous() && x.numel() == size_t(kHidden) &&
                     aligned16(x),
                 __func__,
@@ -388,6 +396,8 @@ void moe_batch1_gfx942_gateup(aiter_tensor_t& act,
         static_cast<const uint8_t*>(w1.data_ptr()),
         static_cast<const float*>(w1_scale.data_ptr()),
         static_cast<const int*>(topk_ids.data_ptr()),
+        static_cast<const int*>(count.data_ptr()),
+        has_count,
         static_cast<uint16_t*>(act.data_ptr()),
         static_cast<float>(limit));
     HIP_CALL_LAUNCH(hipGetLastError());
