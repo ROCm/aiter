@@ -38,6 +38,7 @@ import torch.distributed
 from torch.distributed import Backend, ProcessGroup
 
 from aiter import logger, torch_compile_guard
+from aiter.dist import ar_rms_quant
 from aiter.dist.device_communicators.pynccl_wrapper import ncclDataTypeEnum
 from aiter.dist.utils import env_flag
 
@@ -49,6 +50,23 @@ def supports_custom_op():
 @dataclass
 class GraphCaptureContext:
     stream: torch.cuda.Stream
+
+
+# The stream a capture runs on when its caller passes no `GraphCaptureContext`: one per
+# device, made on first use. A new `torch.cuda.Stream()` for every capture left behind what is
+# cached per stream (keyed by the stream's handle and never dropped with the stream: the
+# fused_moe `_STAGE2_SCRATCH`, the `tuned_gemm`, `topk_per_row_decode` and `mega_mhc`
+# scratch), about 0.25 GiB per rank for every re-capture of an engine on DeepSeek-V4.1.
+# The capture stream carries nothing from one capture to the next, and the captures on a
+# device run one after another, so one stream serves them all.
+_CAPTURE_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _capture_stream() -> torch.cuda.Stream:
+    device = torch.cuda.current_device()
+    if device not in _CAPTURE_STREAMS:
+        _CAPTURE_STREAMS[device] = torch.cuda.Stream()
+    return _CAPTURE_STREAMS[device]
 
 
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
@@ -236,6 +254,51 @@ def fused_allreduce_rmsnorm_quant_(
         raise ValueError(f"Group {group_name} is destroyed.")
     return group._fused_allreduce_rmsnorm_quant_out_place(
         inp, res_inp, w, eps, prefill_support, gemma_norm=gemma_norm
+    )
+
+
+def fused_allreduce_rmsnorm_group_quant_fake(
+    inp: torch.Tensor,
+    res_inp: torch.Tensor,
+    w: torch.Tensor,
+    eps: float,
+    group_name: str,
+    quant: str,
+    prefill_support: bool = False,
+    gemma_norm: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    spec = ar_rms_quant.GROUP_QUANTS[quant]
+    return (
+        torch.empty_like(inp, dtype=spec.quant_dtype),
+        torch.empty_like(res_inp),
+        torch.empty(
+            ar_rms_quant.scale_shape(spec, inp.shape),
+            dtype=spec.scale_dtype,
+            device=inp.device,
+        ),
+    )
+
+
+# The group quants of ar_rms_quant.GROUP_QUANTS, by key (quant).
+# mutates_args=[]: Inductor does not remove an auto_functionalized_v2 that
+# returns E8M0 ("auto_functionalized_v2 was not removed").
+@torch_compile_guard(gen_fake=fused_allreduce_rmsnorm_group_quant_fake, mutates_args=[])
+def fused_allreduce_rmsnorm_group_quant_(
+    inp: torch.Tensor,
+    res_inp: torch.Tensor,
+    w: torch.Tensor,
+    eps: float,
+    group_name: str,
+    quant: str,
+    prefill_support: bool = False,
+    gemma_norm: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    return group._fused_allreduce_rmsnorm_group_quant_out_place(
+        inp, res_inp, w, eps, quant, prefill_support, gemma_norm=gemma_norm
     )
 
 
@@ -750,7 +813,7 @@ class GroupCoordinator:
     @contextmanager
     def graph_capture(self, graph_capture_context: GraphCaptureContext | None = None):
         if graph_capture_context is None:
-            stream = torch.cuda.Stream()
+            stream = _capture_stream()
             graph_capture_context = GraphCaptureContext(stream)
         else:
             stream = graph_capture_context.stream
@@ -927,10 +990,23 @@ class GroupCoordinator:
         gemma_norm: bool = False,
         hadamard_rotate: bool = False,
     ):
-        # quant_type arrives already canonicalized to a string ("per_token"/
-        # "per_group"/"mxfp4") from the public API and the mxfp4 helper.
+        # quant_type arrives already canonicalized to a route key ("per_token"/
+        # "per_group"/"mxfp4"/"mxfp8") from the public API and its helpers.
         if hadamard_rotate and quant_type != "mxfp4":
             raise ValueError("hadamard_rotate is MXFP4-only")
+        if quant_type in ar_rms_quant.GROUP_QUANTS:
+            if emit_bf16:
+                raise ValueError(f"emit_bf16 is not supported with {quant_type}")
+            return fused_allreduce_rmsnorm_group_quant_(
+                input_,
+                residual_inp_,
+                weight_,
+                eps,
+                group_name=self.unique_name,
+                quant=quant_type,
+                prefill_support=prefill_support,
+                gemma_norm=gemma_norm,
+            )
         if quant_type == "per_token" and group_size == 128:
             # Both paths go through torch.library-registered ops so they lower
             # into the compiled graph (Dynamo-traceable + CUDAGraph-capturable).
@@ -1122,6 +1198,28 @@ class GroupCoordinator:
             eps,
             prefill_support,
             emit_bf16=emit_bf16,
+            gemma_norm=gemma_norm,
+        )
+
+    def _fused_allreduce_rmsnorm_group_quant_out_place(
+        self,
+        input_: torch.Tensor,
+        residual_inp_: torch.Tensor,
+        weight_: torch.Tensor,
+        eps: float,
+        quant: str,
+        prefill_support: bool = False,
+        gemma_norm: bool = False,
+    ):
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        return self.device_communicator.fused_allreduce_rmsnorm_group_quant(
+            input_,
+            residual_inp_,
+            weight_,
+            eps,
+            quant,
+            prefill_support,
             gemma_norm=gemma_norm,
         )
 

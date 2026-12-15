@@ -29,7 +29,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 
 from .pa_decode.op_lds import PaDecodeLds
 from .pa_decode.traits import KV_COMPUTE_BLOCK, LOG2E, WAVE
