@@ -111,7 +111,8 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
     }
     else
     {
-        s = aiter_dpp::readlane(s, WS - 1);
+        s = __builtin_bit_cast(float,
+                               __builtin_amdgcn_readlane(__builtin_bit_cast(int, s), WS - 1));
         cvt_w();
     }
     const float r = __builtin_amdgcn_rsqf(s * inv_n + eps);
@@ -213,7 +214,7 @@ __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __r
 #pragma unroll
         for(int k = 0; k < 4; ++k)
             wf[i][k] = bf16x2_to_f32(wv[i][k]);
-    s             = aiter_dpp::readlane(s, WS - 1);
+    s = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, s), WS - 1));
     const float r = __builtin_amdgcn_rsqf(s * inv_n + eps);
 #pragma unroll
     for(int i = 0; i < CPL; ++i)

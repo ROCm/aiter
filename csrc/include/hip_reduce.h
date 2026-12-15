@@ -69,13 +69,6 @@ __device__ __forceinline__ T shuffle(const T& input, const int src_lane, const i
     return word_wise(input, [=](int v) -> int { return __shfl(v, src_lane, width); });
 }
 
-// src_lane must be the same in every lane of the wave.
-template <typename T>
-__device__ __forceinline__ T readlane(const T& input, const int src_lane)
-{
-    return word_wise(input, [=](int v) -> int { return __builtin_amdgcn_readlane(v, src_lane); });
-}
-
 } // namespace aiter_dpp
 
 // Reduction operators and the key/value pair the arg-reductions carry.
