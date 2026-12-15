@@ -65,19 +65,30 @@ _DECODE_THREADS = 128
 # kernel. Past the band ceiling below, doubling splits only buys a bigger
 # merge.
 _TINY_SPLITS = 128
-# Decode band ceilings on ``base_programs``, as (128-split, 64-split), for a
-# narrow (D <= 128) and a wide (D > 128) KV head. A narrower head is less work
-# per program, so the grid needs more programs before it covers the machine
-# and both ceilings move out. Fitted on gfx950 over D in {128, 256} crossed
-# with 10 and 24 query heads, five repeats per point: the crossovers track
-# head_dim and not the query count. Each ladder is exact for its own D and
-# within ~1% on the other shapes, where the two split counts measured tied.
-# Note the 64-split ceilings are 12 and 16, not 12 and 24 -- the doubling is
-# the direction, not the law. This ladder is the gfx950 fit. gfx942 uses it
-# unchanged until a sweep on that arch moves the ceilings.
+# Decode band ceilings on ``base_programs``, as (128-split, 64-split,
+# 32-split, 16-split BN16), for a narrow (D <= 128) and a wide (D > 128) KV
+# head. Past the last ceiling the launch falls to the BN32 prefill tile. A
+# narrower head is less work per program, so the grid needs more programs
+# before it covers the machine and every ceiling moves out. Fitted on gfx950
+# over D in {128, 256} crossed with 10 and 24 query heads, five repeats per
+# point: the crossovers track head_dim and not the query count. Each ladder
+# is exact for its own D and within ~1% on the other shapes, where the two
+# split counts measured tied. Note the 64-split ceilings are 12 and 16, not 12
+# and 24 -- the doubling is the direction, not the law. This ladder is the
+# gfx950 fit. gfx942 uses it unchanged until a sweep on that arch moves the
+# ceilings.
+#
+# The last two ceilings were refit after decode started gathering K/V a tile
+# ahead, which made a BN16 tile cheap enough to beat BN32 at larger grids.
+# Both best grids sit near 512 to 1024 workgroups. A narrow head keeps BN16
+# up to 96 base programs (BN16/16 splits beat the BN32 prefill split by 5 to
+# 15% from 48 up, and BN16/32 by 6 to 8% at 36 and 40). A wide head has one
+# BN16/16-split rung, at 25 to 32 programs, where it beat BN32/32 by 3 to 7%
+# on four measurements; at 36 to 64 programs BN32 is level or ahead, so the
+# rung stops there.
 _NARROW_HEAD_DIM = 128
-_DECODE_BANDS_NARROW = (4, 16)
-_DECODE_BANDS_WIDE = (2, 12)
+_DECODE_BANDS_NARROW = (4, 16, 40, 96)
+_DECODE_BANDS_WIDE = (2, 12, 24, 32)
 # Empty running max, masked score, and empty-split LSE. fastmath "fast"
 # includes ninf, so a compare against this value is emitted with fastmath
 # none and the max itself is tagged nnan only. A fully masked row keeps
@@ -116,18 +127,20 @@ def _launch_config(
     if num_cus < 1:
         raise ValueError(f"num_cus must be positive, got {num_cus}")
     base_programs = rows * n_kv_heads
-    # Split bands follow head width: D<=128 uses (4, 16), and wider D uses
-    # (2, 12). The launch takes 128 splits, then 64, then 32, as
-    # ``base_programs`` crosses those ceilings.
-    tiny_max, mid_max = (
+    # Split bands follow head width: D<=128 uses (4, 16, 40, 96), and wider D
+    # uses (2, 12, 24, 32). The launch takes BN16 with 128 splits, then 64,
+    # then 32, then 16, as ``base_programs`` crosses those ceilings.
+    tiny_max, mid_max, split32_max, bn16_max = (
         _DECODE_BANDS_NARROW if head_dim <= _NARROW_HEAD_DIM else _DECODE_BANDS_WIDE
     )
     if base_programs <= tiny_max:
         block_n, target_splits, threads = 16, _TINY_SPLITS, _DECODE_THREADS
     elif base_programs <= mid_max:
         block_n, target_splits, threads = 16, 64, _DECODE_THREADS
-    elif base_programs < 32:
+    elif base_programs <= split32_max:
         block_n, target_splits, threads = 16, 32, _DECODE_THREADS
+    elif base_programs <= bn16_max:
+        block_n, target_splits, threads = 16, 16, _DECODE_THREADS
     # Prefill runs BN32. Halving the tile halves the
     # live gather and QK state, which drops the kernel from 204 to 122 VGPRs
     # and all but removes its instruction-issue stalls. Occupancy is not the
