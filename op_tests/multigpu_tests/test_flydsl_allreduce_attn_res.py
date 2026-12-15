@@ -17,6 +17,7 @@ CustomAllreduce.fused_allreduce_attn_res is checked the same way. A row must giv
 """
 
 import argparse
+import time
 
 import torch
 import torch.distributed as dist
@@ -159,6 +160,24 @@ def _worker(rank, world, init_method, hidden=H):
         rows.append(
             (f"M={k} nvb={nvb} rows equal to the same rows of M={mb}", diff, same, same)
         )
+    # Host time of the decode kernel outside a CUDA graph, after the build: a call must not re-trace the kernel
+    # (that cost ~35 ms per call before the launch was compiled once).
+    for m in (1, 8):
+        nvb = 8
+        inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+        residual = torch.empty_like(inp)
+        bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+        fresh(m, inp, residual, bank)
+        for _ in range(3):
+            op(inp, residual, bank, nvb, cw, ow)
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+        t0 = time.perf_counter()
+        for _ in range(20):
+            op(inp, residual, bank, nvb, cw, ow)
+        torch.cuda.synchronize()
+        ms = (time.perf_counter() - t0) * 1e3 / 20
+        rows.append((f"M={m} nvb={nvb} eager call ms (bound 1 ms)", ms, True, ms < 1.0))
     # The public entry point: CustomAllreduce.fused_allreduce_attn_res runs the fused kernel where it takes the
     # shapes and returns None elsewhere, so the caller keeps its own all-reduce + read.
     for m in FACADE_M:
@@ -390,11 +409,17 @@ def _bench_worker(
             lambda *a, **k: True
         )  # time the kernel at every shape
         try:
-            ref, got = (
-                main_arm(),
-                fused_arm(),
-            )  # warm-up: builds and sets up before capture
+            ref = main_arm()
             torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            got = (
+                fused_arm()
+            )  # the first call at this shape: builds and sets up before capture
+            torch.cuda.synchronize()
+            t1 = time.perf_counter()
+            fused_arm()  # an eager call after the build: host time per call outside a graph
+            torch.cuda.synchronize()
+            first_ms, eager_ms = (t1 - t0) * 1e3, (time.perf_counter() - t1) * 1e3
             diff = (
                 float("nan")
                 if got is None
@@ -439,7 +464,7 @@ def _bench_worker(
         finally:
             policy.fused_attn_res_takes = takes
             policy.fused_attn_res_prefill_config = prefill_config
-        rows.append((m, nvb, place, decision, times, diff))
+        rows.append((m, nvb, place, decision, times, diff, first_ms, eager_ms))
     dist.barrier(group=group)
     ca.close()
     return rows
@@ -466,12 +491,14 @@ def bench(args, init_method):
         )
     print(
         f"| tokens | nvb | place | policy | main (Triton read) us | main (SGLang read) us | fused us |"
-        f" fused vs Triton | fused vs SGLang | max abs diff |"
+        f" fused vs Triton | fused vs SGLang | max abs diff | fused first call ms | fused eager call ms |"
         f"  (tp {args.tp}, H {args.hidden}, {'CUDA graph' if args.graph else 'graph up to 8 tokens, eager above'}, slowest rank, median of {args.rounds} rounds of {args.calls} calls)"
     )
-    print("|---|---|---|---|---|---|---|---|---|---|")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for per_rank in zip(*results):
-        m, nvb, place, decision, _, diff = per_rank[0]
+        m, nvb, place, decision, _, diff, first_ms, eager_ms = per_rank[0]
+        first_ms = max(r[6] for r in per_rank)
+        eager_ms = max(r[7] for r in per_rank)
 
         def slowest(name, per_rank=per_rank):
             if name not in per_rank[0][4]:
@@ -492,7 +519,7 @@ def bench(args, init_method):
 
         print(
             f"| {m} | {nvb} | {place} | {'fused' if decision else 'None'} | {us(t_main)} | {us(t_hip)} |"
-            f" {us(t_fused)} | {vs(t_main)} | {vs(t_hip)} | {diff:.4f} |"
+            f" {us(t_fused)} | {vs(t_main)} | {vs(t_hip)} | {diff:.4f} | {first_ms:.1f} | {eager_ms:.2f} |"
         )
 
 

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Host side of the fused decode all-reduce + AttnRes read. Kernel and algorithm: kernels/comm/fused_ar_attn_res.py."""
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
@@ -82,7 +83,11 @@ class _FusedRows:
             dtype=torch.int64,
             device=self.device,
         )
-        return spec["launch"], gpart
+        return [
+            spec["launch"],
+            gpart,
+            None,
+        ]  # launch, scratch, compiled handle (set at the first call)
 
     def run(self, inp, residual, bank, nvb, cw, ow, out2, eps):
         if (entry := self._by_key.get((nvb, eps))) is None:
@@ -91,8 +96,8 @@ class _FusedRows:
                     f"AllReduceAttnRes: M={self.M} nvb={nvb} eps={eps} was not warmed up before graph capture"
                 )
             self._by_key[(nvb, eps)] = entry = self._prepare(self._build(nvb, eps), nvb)
-        launch, gpart = entry
-        launch(
+        launch, gpart, compiled = entry
+        args = (
             bank.stride(0),
             bank.stride(1),
             inp.data_ptr(),
@@ -108,6 +113,12 @@ class _FusedRows:
             self.rank,
             fx.Stream(torch.cuda.current_stream().cuda_stream),
         )
+        if compiled is None:
+            # compile once and keep the handle: calling the @flyc.jit launch re-traces it, ~35 ms of host time per
+            # call outside a CUDA graph; the handle takes only addresses, scalars and the stream, as here
+            entry[2] = flyc.compile(launch, *args)  # builds and runs this first call
+        else:
+            compiled(*args)
 
     def close(self):
         self._eng.close()
