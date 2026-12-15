@@ -65,6 +65,21 @@ def _sha256(path) -> str:
     return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
 
+# Conversions of a table tried while its files change under them (another tune).
+_ATTEMPTS = 3
+
+
+def _snapshot(name) -> list:
+    """`[(path, sha256)]` of the legacy power tables of `name` as they are now."""
+    found = []
+    for path in legacy_files(name):
+        try:
+            found.append((path, _sha256(path)))
+        except FileNotFoundError:
+            pass
+    return found
+
+
 def listed() -> dict:
     """`{name: ([(source, sha256)], shape columns)}` as this machine's `SOURCES`
     records them."""
@@ -208,20 +223,32 @@ def convert(arch=None, cu_num=None) -> dict:
     tuned.clear_cache()
     texts, sources, skipped = {}, [], {}
     for name in NAMES:
-        files = legacy_files(name)
+        files = _snapshot(name)
+        for _ in range(_ATTEMPTS):
+            if not files:
+                break
+            conversion = _convert_name(name, [p for p, _ in files], arch, cu_num)
+            # Unchanged through `power_rows` (which may rewrite them, as the legacy
+            # merge does) and any other tune: the copy is of the files hashed.
+            files, read = _snapshot(name), files
+            if files == read:
+                break
+        else:
+            raise RuntimeError(
+                f"{name}: its legacy power tables changed during each of {_ATTEMPTS} "
+                "conversions (another power tune?); convert again"
+            )
         if not files:
             continue
-        text, shape, skipped[name] = _convert_name(name, files, arch, cu_num)
-        texts[name] = text
-        # After `power_rows`, which may rewrite the files as the legacy merge does.
+        texts[name], shape, skipped[name] = conversion
         sources += [
             {
                 "name": name,
                 "source": p.relative_to(POWER).as_posix(),
-                "sha256": _sha256(p),
+                "sha256": sha256,
                 "shape": " ".join(shape),
             }
-            for p in files
+            for p, sha256 in files
         ]
     target.mkdir(parents=True, exist_ok=True)
     for name in NAMES:

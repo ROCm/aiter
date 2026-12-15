@@ -308,6 +308,45 @@ def test_each_machine_converts_its_own_power_rows(monkeypatch):
     tuned.clear_cache()
 
 
+def test_convert_records_the_power_tables_it_converted(monkeypatch):
+    """Another power tune rewriting a table during the conversion: convert converts
+    again, so the copy holds the rows of the files it hashes; a table that keeps
+    changing publishes nothing (the old copy stays, stale)."""
+    blank_key, blank = _rows()["blank"]
+    new_token = blank["token"] + 7919
+    new_key = blank_key[:2] + (str(new_token),) + blank_key[3:]
+    name = _write(power.POWER / "m_tuned_fmoe.csv", [_power_row(blank)])
+    real = power._convert_name
+    calls = []
+
+    def tuned_meanwhile(*args):
+        out = real(*args)
+        calls.append(args[0])
+        if len(calls) == 1:
+            _write(name, [_power_row(blank), _power_row(blank, token=new_token)])
+        return out
+
+    monkeypatch.setattr(power, "_convert_name", tuned_meanwhile)
+    table = _v2(monkeypatch)
+    assert new_key in table.cells
+    assert tuned_table.stale() == ()
+    assert calls == ["tuned_fmoe", "tuned_fmoe"]
+
+    def always(*args):
+        out = real(*args)
+        name.write_text(name.read_text() + "\n")
+        return out
+
+    monkeypatch.setattr(power, "_convert_name", always)
+    copy = power.converted(*_ARCH) / "tuned_fmoe.csv"
+    published = copy.read_text()
+    with pytest.raises(RuntimeError, match="changed during each of 3 conversions"):
+        power.convert(*_ARCH)
+    assert copy.read_text() == published
+    tuned.clear_cache()
+    assert tuned_table.stale() == ("power_configs/m_tuned_fmoe.csv (changed)",)
+
+
 def test_convert_resolves_duplicate_power_rows_by_energy_whatever_aiter_select():
     """The tuner converts after a power tune whatever AITER_SELECT is; duplicate power
     rows resolve as legacy resolves them under AITER_SELECT=power: the source file keeps
