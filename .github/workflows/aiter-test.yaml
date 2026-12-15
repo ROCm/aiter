@@ -606,8 +606,9 @@ jobs:
               os.environ["IS_PR_EVENT"] == "true"
               and os.environ.get("EVENT_ACTION") == "labeled"
           )
-          run_mi35x = not labeled_event
-          run_mi300x = os.environ["GITHUB_REF"] == "refs/heads/main" or (
+          is_dispatch = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+          run_mi35x = not labeled_event and not is_dispatch
+          run_mi300x = is_dispatch or os.environ["GITHUB_REF"] == "refs/heads/main" or (
               os.environ["IS_PR_EVENT"] == "true"
               and (
                   "ci:mi300x" in labels
