@@ -49,6 +49,9 @@ def _stub_chip_info(monkeypatch, gfx, build_archs):
         pytest.param(
             "gfx90a", ["gfx942", "gfx90a"], "", id="one-arch-not-in-allowlist"
         ),
+        pytest.param(
+            "gfx950", ["gfx90a", "gfx950"], "", id="earlier-arch-not-in-allowlist"
+        ),
         pytest.param("gfx1100", ["gfx1100"], " --targets gfx1100", id="non-gfx9"),
     ],
 )
