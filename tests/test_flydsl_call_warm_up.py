@@ -740,6 +740,190 @@ def test_a_call_on_another_device_than_the_current_one_is_not_warmed_up(
     assert call_warm_up._pending(signature) == (aot_warm_up.SKIPPED, ())
 
 
+# --- Coordination of call replays: threads, processes (file locks), stamps.
+
+
+def test_two_threads_that_meet_a_signature_run_one_replay(replay_process, monkeypatch):
+    """Each thread opens the lock file itself, as another process would:
+    one replays, the other waits on the lock and finds the stamp."""
+    import threading
+    import time
+
+    from aiter.aot.flydsl import aot_warm_up, call_warm_up
+
+    replay_process.code = 0
+    run_replay = aot_warm_up.run_replay
+
+    def slow(*args, **kwargs):
+        time.sleep(0.5)
+        return run_replay(*args, **kwargs)
+
+    monkeypatch.setattr(aot_warm_up, "run_replay", slow)
+    outcomes = []
+
+    def replay():
+        stamp = replay_process.stamp
+        outcomes.append(call_warm_up._replay(_signature(), stamp, "gfx950", 256))
+
+    threads = [threading.Thread(target=replay) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(replay_process.timeouts) == 1
+    assert sorted(outcomes) == sorted(
+        [aot_warm_up.WARMED_UP, aot_warm_up.ALREADY_WARMED_UP]
+    )
+
+
+def test_a_waiter_takes_the_replay_over_from_a_process_that_ended_without_it(
+    replay_process,
+):
+    """The holder of the lock let it go with nothing stamped (it was
+    stopped, or skipped): the waiter runs the replay itself."""
+    import fcntl
+    import threading
+
+    from aiter.aot.flydsl import aot_warm_up, call_warm_up
+
+    replay_process.code = 0
+    stamp = replay_process.stamp
+    other = open(stamp.with_suffix(".lock"), "a")  # noqa: SIM115  closed below
+    fcntl.flock(other, fcntl.LOCK_EX)
+    threading.Timer(0.5, other.close).start()  # ends without a stamp
+    outcome = call_warm_up._replay(_signature(), stamp, "gfx950", 256)
+    assert outcome == aot_warm_up.WARMED_UP and len(replay_process.timeouts) == 1
+
+
+def test_threads_of_one_process_settle_a_signature_once(monkeypatch, entry_name):
+    """The per-process lock: a thread that waited for it asks again before
+    it looks for a stamp or a replay."""
+    import threading
+    import time
+
+    from aiter.aot.flydsl import aot_warm_up, call_warm_up
+
+    monkeypatch.setattr(call_warm_up, "_settled", {})
+    monkeypatch.setattr(call_warm_up, "_replayed", [])
+    monkeypatch.setattr(call_warm_up, "_root", lambda: "/a/cache")
+    pending = []
+
+    def _pending(signature):
+        pending.append(signature)
+        time.sleep(0.3)
+        return aot_warm_up.ALREADY_WARMED_UP, ()
+
+    monkeypatch.setattr(call_warm_up, "_pending", _pending)
+    outcomes = []
+    threads = [
+        threading.Thread(
+            target=lambda: outcomes.append(call_warm_up.warm_up_signature(_signature()))
+        )
+        for _ in range(4)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(pending) == 1
+    assert outcomes == [aot_warm_up.ALREADY_WARMED_UP] * 4
+
+
+@pytest.mark.parametrize("appears", [".abc.done", ".failed"])
+def test_a_wait_for_the_lock_ends_once_another_process_ran_the_replay(
+    tmp_path, appears
+):
+    """A stamp or a failure newer than the wait: the waiter goes on without
+    the lock, long before the deadline."""
+    import fcntl
+    import threading
+    import time
+
+    from aiter.aot.flydsl import aot_warm_up
+
+    stamp = tmp_path / "c.done"
+    since = time.time()
+    with open(stamp.with_suffix(".lock"), "a") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        threading.Timer(
+            0.3, lambda: (tmp_path / f"c{appears}").write_text("1 x\n")
+        ).start()
+        with aot_warm_up.stamp_lock(stamp, since=since, deadline=since + 60) as held:
+            assert held is False
+    assert time.time() - since < 10
+
+
+def _stamped_deps(tmp_path, monkeypatch):
+    """Deps of a call stamp under a source ``op.py`` and AITER_PICKS=1."""
+    from aiter.aot.flydsl import aot_warm_up
+
+    (tmp_path / "op.py").write_text('"AITER_PICKS"\n')
+    monkeypatch.setattr(aot_warm_up, "_aiter_root", lambda: tmp_path)
+    monkeypatch.setattr(aot_warm_up, "_source_digest", aot_warm_up._read_digest)
+    monkeypatch.setenv("AITER_PICKS", "1")
+    return aot_warm_up.with_parent_env(aot_warm_up.replay_deps(["op.py"], {}))
+
+
+@pytest.mark.parametrize("change", ["none", "env", "sources", "unreadable"])
+def test_a_call_stamp_holds_while_its_deps_do(tmp_path, monkeypatch, change):
+    """One of another environment (variables, sources) is kept for it; an
+    unreadable one is removed."""
+    import json
+
+    from aiter.aot.flydsl import aot_warm_up
+
+    deps = _stamped_deps(tmp_path, monkeypatch)
+    stamp = tmp_path / "w" / "call-e-1.done"
+    stamp.parent.mkdir()
+    held = stamp.with_suffix(".abc.done")
+    held.write_text(json.dumps({"command": "x", "deps": deps}))
+    if change == "env":
+        monkeypatch.setenv("AITER_PICKS", "2")
+    elif change == "sources":
+        (tmp_path / "op.py").write_text('"AITER_PICKS"  # edited\n')
+    elif change == "unreadable":
+        held.write_text('{"deps": ')
+    valid = aot_warm_up.valid_stamp(stamp)
+    assert (valid == held) == (change == "none")
+    assert held.exists() == (change != "unreadable")
+    assert aot_warm_up._stamped(stamp) == (
+        aot_warm_up.ALREADY_WARMED_UP if change == "none" else None
+    )
+
+
+@pytest.mark.parametrize(
+    "tries, age, change, outcome",
+    [
+        (1, 0, None, "failed"),  # just failed: not at once again
+        (1, 7200, None, None),  # the retry wait passed: run again
+        (3, 7200, None, "failed"),  # out of tries
+        (3, 0, "sources", None),  # the sources it failed under changed
+        (1, 0, "env", None),  # another environment's failure, tries left
+        (3, 0, "env", "failed"),  # ... none left
+    ],
+)
+def test_a_failed_call_replay_is_run_again_after_the_wait_or_a_change(
+    tmp_path, monkeypatch, tries, age, change, outcome
+):
+    import json
+    import time
+
+    from aiter.aot.flydsl import aot_warm_up
+
+    deps = _stamped_deps(tmp_path, monkeypatch)
+    monkeypatch.delenv(aot_warm_up._RETRY_ENV, raising=False)  # 3600 s
+    stamp = tmp_path / "call-e-1.done"
+    failed = stamp.with_suffix(".failed")
+    failed.write_text(f"{tries} a call: exit 1\n{json.dumps(deps)}\n")
+    then = time.time() - age
+    os.utime(failed, (then, then))
+    if change == "env":
+        monkeypatch.setenv("AITER_PICKS", "2")
+    elif change == "sources":
+        (tmp_path / "op.py").write_text('"AITER_PICKS"  # edited\n')
+    assert aot_warm_up._stamped(stamp) == outcome
+
+
 @pytest.mark.parametrize("given", [False, True])
 def test_a_whole_graph_moe_without_tokens_answers_the_caller_s_output(given):
     from types import SimpleNamespace
