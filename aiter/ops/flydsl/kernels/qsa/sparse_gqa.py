@@ -756,6 +756,28 @@ def build_qsa_sparse_gqa_module(
             live = valid_req & in_col & (tok >= zero) & (lp < table_width) & phys_live
             return phys_live.select(phys, zero), page_off_i, live
 
+        def gather_decode_kv(safe_phys, page_off_i):
+            """One decode tile's K then V gather vectors, issued for the next tile."""
+            if const_expr(wide_cache):
+                k_row = kv_row(k_base, safe_phys, page_off_i)
+                v_row = kv_row(v_base, safe_phys, page_off_i)
+            else:
+                k_row = fx.logical_divide(
+                    fx.slice(k_buf, (safe_phys, page_off_i, kv_h, None)), vec_layout
+                )
+                v_row = fx.logical_divide(
+                    fx.slice(v_buf, (safe_phys, page_off_i, kv_h, None)), vec_layout
+                )
+            vecs = []
+            for row_view in (k_row, v_row):
+                for gr in range_constexpr(gather_rounds):
+                    d_chunk = chunk_owner + Int32(gr * col_owners)
+                    src = fx.slice(row_view, (None, d_chunk))
+                    frag = fx.make_fragment_like(src)
+                    fx.copy(kv_copy, src, frag)
+                    vecs.append(fx.Vector(fx.memref_load_vec(frag)))
+            return vecs
+
         # The first tile's addresses are a three-deep dependent chain:
         # token_to_req and indices, then page_table, then k_cache. Q depends on
         # none of it, but masking Q needs Q's data, so leaving that wait ahead
@@ -763,6 +785,8 @@ def build_qsa_sparse_gqa_module(
         # the indices first and let the Q block cover their latency.
         tok0 = load_index(Int32(0))
         tok1 = load_index(Int32(1))
+        # Decode gathers K/V a tile ahead, so its addresses run a tile deeper.
+        tok2 = load_index(Int32(2)) if const_expr(decode_tr_pv) else None
 
         # Form Q as the B operand of K @ Q^T. This makes the QK C fragment
         # token-major in registers, which is already the PV A fragment map.
@@ -812,6 +836,7 @@ def build_qsa_sparse_gqa_module(
             # a counted group barrier, not this mask.
             fx.rocdl.sched_barrier("vmem_read")
         phys0 = load_page(tok0)
+        phys1 = load_page(tok1) if const_expr(decode_tr_pv) else None
 
         q_regs = []
         for ks in range_constexpr(qk_steps):
@@ -842,7 +867,8 @@ def build_qsa_sparse_gqa_module(
         init_acc.append(neg_inf)
         init_acc.append(zero_f)
 
-        def tile_body(safe_phys, page_off_i, live, state):
+        def tile_body(safe_phys, page_off_i, live, state, kv_pre=None):
+            """``kv_pre`` is decode's prefetched K then V gather vectors."""
             gpu.barrier()
 
             # Both sides assign the row. A const_expr branch that assigns
@@ -855,15 +881,6 @@ def build_qsa_sparse_gqa_module(
                     vec_layout,
                 )
 
-            v_frags = []
-            if const_expr(decode_tr_pv):
-                for gr in range_constexpr(gather_rounds):
-                    d_chunk = chunk_owner + Int32(gr * col_owners)
-                    v_src = fx.slice(v_row, (None, d_chunk))
-                    v_frag = fx.make_fragment_like(v_src)
-                    fx.copy(kv_copy, v_src, v_frag)
-                    v_frags.append(v_frag)
-
             if const_expr(wide_cache):
                 k_row = kv_row(k_base, safe_phys, page_off_i)
             else:
@@ -874,16 +891,21 @@ def build_qsa_sparse_gqa_module(
             for gc in range_constexpr(n_gather_chunks):
                 k_frags = []
                 for j in range_constexpr(gather_chunk):
-                    gr = gc * gather_chunk + j
-                    d_chunk = chunk_owner + Int32(gr * col_owners)
-                    k_src = fx.slice(k_row, (None, d_chunk))
-                    k_frag = fx.make_fragment_like(k_src)
-                    fx.copy(kv_copy, k_src, k_frag)
-                    k_frags.append(k_frag)
+                    if const_expr(not decode_tr_pv):
+                        gr = gc * gather_chunk + j
+                        d_chunk = chunk_owner + Int32(gr * col_owners)
+                        k_src = fx.slice(k_row, (None, d_chunk))
+                        k_frag = fx.make_fragment_like(k_src)
+                        fx.copy(kv_copy, k_src, k_frag)
+                        k_frags.append(k_frag)
                 for j in range_constexpr(gather_chunk):
                     gr = gc * gather_chunk + j
                     k_vec = live.select(
-                        fx.Vector(fx.memref_load_vec(k_frags[j])),
+                        (
+                            kv_pre[gr]
+                            if const_expr(decode_tr_pv)
+                            else fx.Vector(fx.memref_load_vec(k_frags[j]))
+                        ),
                         fx.Vector.filled(vec, 0.0, BFloat16),
                     )
                     if const_expr(use_k32):
@@ -1007,7 +1029,7 @@ def build_qsa_sparse_gqa_module(
             if const_expr(decode_tr_pv):
                 for gr in range_constexpr(gather_rounds):
                     v_vec = live.select(
-                        fx.Vector(fx.memref_load_vec(v_frags[gr])),
+                        kv_pre[gather_rounds + gr],
                         fx.Vector.filled(vec, 0.0, BFloat16),
                     )
                     d0 = (chunk_owner + Int32(gr * col_owners)) * Int32(8)
@@ -1311,23 +1333,59 @@ def build_qsa_sparse_gqa_module(
         # a whole tile body instead of stalling in front of the K/V gather.
         # The three carried registers ride behind the accumulator so the
         # epilogue's ``results`` indices are unchanged.
+        #
+        # Decode runs only a few BN16 tiles per workgroup at one wave per
+        # SIMD, so a K/V gather issued in its own tile stalls the QK behind a
+        # whole round trip. It runs every stage one tile deeper instead: the
+        # index three tiles ahead, the page two ahead, and the K/V gather one
+        # ahead. The carry adds the next tile's live mask and gather vectors.
+        def decode_prologue():
+            safe_phys0, page_off0, live0 = resolve(tok0, zero, phys0)
+            return [tok1, tok2, phys1, live0.select(one, zero)] + gather_decode_kv(
+                safe_phys0, page_off0
+            )
+
+        carry_off = out_chunks + 2
         n_tiles = tile_end - tile_start
         n_tiles = (tile_end > tile_start).select(n_tiles, zero)
         for tile64, state in range(
             0,
             n_tiles,
             1,
-            init=init_acc + [tok0, tok1, phys0],
+            init=init_acc
+            + (decode_prologue() if const_expr(decode_tr_pv) else [tok0, tok1, phys0]),
         ):
             t = Int32(tile64)
-            tok_cur = Int32(state[out_chunks + 2])
-            tok_n1 = Int32(state[out_chunks + 3])
-            phys_cur = Int32(state[out_chunks + 4])
-            tok_n2 = load_index(t + Int32(2))
-            phys_n1 = load_page(tok_n1)
-            safe_phys, page_off_i, live = resolve(tok_cur, t, phys_cur)
-            acc = tile_body(safe_phys, page_off_i, live, state)
-            results = yield acc + [tok_n1, tok_n2, phys_n1]
+            if const_expr(decode_tr_pv):
+                dec_tok1 = Int32(state[carry_off])
+                dec_tok2 = Int32(state[carry_off + 1])
+                dec_phys1 = Int32(state[carry_off + 2])
+                dec_live = Int32(state[carry_off + 3]) != zero
+                dec_kv = [
+                    fx.Vector(state[carry_off + 4 + i])
+                    for i in range_constexpr(2 * gather_rounds)
+                ]
+                dec_tok3 = load_index(t + Int32(3))
+                dec_phys2 = load_page(dec_tok2)
+                dec_safe1, dec_off1, dec_live1 = resolve(dec_tok1, t + one, dec_phys1)
+                dec_kv1 = gather_decode_kv(dec_safe1, dec_off1)
+                acc = tile_body(zero, zero, dec_live, state, dec_kv)
+                carry = [
+                    dec_tok2,
+                    dec_tok3,
+                    dec_phys2,
+                    dec_live1.select(one, zero),
+                ] + dec_kv1
+            else:
+                tok_cur = Int32(state[carry_off])
+                tok_n1 = Int32(state[carry_off + 1])
+                phys_cur = Int32(state[carry_off + 2])
+                tok_n2 = load_index(t + Int32(2))
+                phys_n1 = load_page(tok_n1)
+                safe_phys, page_off_i, live = resolve(tok_cur, t, phys_cur)
+                acc = tile_body(safe_phys, page_off_i, live, state)
+                carry = [tok_n1, tok_n2, phys_n1]
+            results = yield acc + carry
 
         m_final = Float32(results[out_chunks])
         l_final = Float32(results[out_chunks + 1])
