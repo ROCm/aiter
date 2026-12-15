@@ -3,21 +3,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Replay a call signature (``aiter.aot.flydsl.call_warm_up``) to build its
-FlyDSL AOT entries::
-
-    python -m aiter.aot.flydsl.call_replay --arch <gfx> --cu-num <cu> \\
-        --results <file> --spec <signature file>
-
-Each signature's entry is called under ``dry_run`` on tensors remade from the
-signature, at every token count M the runtime may tell apart
-(:func:`token_points`, then bisection where neighbouring M request different
-kernels). The entries named are then built by workers; the replay only fills the AOT
-cache (``ENTRIES_ONLY_ENV``). A ValueError,
-RuntimeError or NotImplementedError that a ``raise`` statement of aiter's
-host code raises at an M (the runtime refusing that call) skips that M;
-anything else fails the replay (not stamped), also the same errors raised by
-C/C++ code (a pybind or ctypes op, torch) or the replay machinery.
+"""The replay process of a call signature (``call_warm_up.py``): calls the
+entry under ``dry_run`` at every token count the runtime may tell apart and
+builds the AOT entries it requests, run by ``aot_warm_up_child.py`` with
+``--arch``, ``--cu-num``, ``--spec`` and ``--results``. See "Warming a call
+up" in ``docs/flydsl_aot_cache.md``.
 """
 
 from __future__ import annotations

@@ -285,7 +285,7 @@ entries beneath their routed custom ops.
   captures its constructor's signature and is warmed up the same way, at
   the first launch inside it that misses: an instance whose entries are on
   disk starts no replay.
-- **Replay** (`python -m aiter.aot.flydsl.call_replay`): calls the wrapped
+- **Replay** (`call_replay.py`, in a process of its own): calls the wrapped
   function under `dry_run` on FakeTensors at every M the runtime may tell
   apart (0-16, powers of two and neighbours up to
   `AITER_FLYDSL_AOT_WARM_UP_MAX_M`, tuned M of the tables the call read,

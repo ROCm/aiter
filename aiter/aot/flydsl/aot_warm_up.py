@@ -1,23 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Build the AOT entries of an op the first time a process needs them.
-
-The first launch that finds no entry on disk for a cache one of the
-``WARM_UP_MODULES`` (``sources.py``) fills runs that module's replay for
-this GPU in a process of its own (``aot_warm_up_child.py``), under
-``COMPILE_ONLY`` with the GPUs hidden, and waits for it; the replay builds
-the entries in this process's AOT cache directory. GEMM, fused-MoE and
-MegaMoE calls are warmed up by replaying their call signature instead
-(``call_warm_up.py``).
-
-A stamp records a warm-up that ran; one file lock per cache directory makes
-ranks run one replay. Nothing here raises: a replay that fails or times out
-(``AITER_FLYDSL_AOT_WARM_UP_TIMEOUT``) leaves a ``.failed`` file, tried
-again later (``AITER_FLYDSL_AOT_WARM_UP_RETRY``) three times in all, and
-launches build what they miss. ``AITER_FLYDSL_AOT_WARM_UP=0`` turns it off;
-:func:`warm_up_all` (or ``python -m aiter.aot.flydsl.aot_warm_up``) warms
-every module up at once. See ``docs/flydsl_aot_cache.md``.
+"""Build the AOT entries of an op the first time a process needs them: the
+first launch that misses a cache one of the ``WARM_UP_MODULES`` fills runs
+that module's replay for this GPU in a process of its own, and waits for it.
+Stamps, locks, timeouts and retries are shared with the call warm-up
+(``call_warm_up.py``). See ``docs/flydsl_aot_cache.md``.
 """
 
 from __future__ import annotations

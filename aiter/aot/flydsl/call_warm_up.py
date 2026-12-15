@@ -3,16 +3,10 @@
 
 """Warm a FlyDSL op up by replaying the call its caller really makes.
 
-Entries that pick and launch FlyDSL kernels are declared with
-:func:`replayed_entry` (a function) or :func:`replayed_instance` (a class).
-Their wrappers only note the call for the thread. When a launch inside such
-a call misses the AOT cache (:func:`warm_up_launch`), the call's signature
-(``call_signature.py``) is replayed at every token count in a separate
-process (``aiter.aot.flydsl.call_replay``) and stamped in the cache
-directory, so later processes skip it. A kernel still built at a launch
-inside a warmed-up call is logged once, or raises
-:class:`StrictCompileError` under ``AITER_FLYDSL_AOT_STRICT=1``. Otherwise
-nothing here raises into a call.
+Entries are declared with :func:`replayed_entry` / :func:`replayed_instance`;
+the first launch inside one that misses the AOT cache replays the call's
+signature (``call_replay.py``) and waits for it. See "Warming a call up" in
+``docs/flydsl_aot_cache.md``.
 """
 
 from __future__ import annotations
