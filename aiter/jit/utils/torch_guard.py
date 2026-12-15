@@ -332,6 +332,8 @@ class EagerArgs(NamedTuple):
     scalar_at: tuple[int, ...]  # positions of the scalars, as in exact
     kwonly_at: tuple[int, ...]  # positions of the keyword-only parameters
     bind: Callable[[tuple, dict], tuple | None]  # plain_call, schema facts bound
+    # plain_call written out for this op (see _fast_binder), or None
+    fast: Callable[..., tuple | bool | None] | None = None
 
     def exact_scalars(self, kwargs: dict) -> bool:
         """Whether every scalar of a call with keyword arguments ``kwargs``
@@ -355,14 +357,16 @@ class EagerArgs(NamedTuple):
         are those. ``values`` holds every parameter's value in schema order,
         defaults filled in, as the dispatcher records the call. A call the
         schema rejects (an unknown or repeated name, too many or missing
-        arguments), a scalar dispatch would convert, or tensors `plain_eager`
-        refuses have to dispatch."""
+        arguments, None for a tensor that is not optional), a scalar dispatch
+        would convert, or tensors `plain_eager` refuses have to dispatch."""
         return self.bind(args, kwargs)
 
 
-def _binder(params, fill, index, npos, tensor_at, scalar_at, exact, kwonly_at):
-    """``EagerArgs.plain_call`` for one op, its schema facts bound as locals:
-    it runs on every eager call of the op."""
+def _binder(
+    params, fill, index, npos, tensor_at, required_at, scalar_at, exact, kwonly_at
+):
+    """``EagerArgs.plain_call`` for one op, its schema facts bound as locals.
+    The wrapper runs it on the calls ``_fast_binder``'s function leaves to it."""
     # Positional parameters before the first default, which dispatch never
     # leaves out; every positional parameter from there on has a default.
     nreq = next((i for i in range(npos) if fill[i] is not _REQUIRED), npos)
@@ -382,6 +386,9 @@ def _binder(params, fill, index, npos, tensor_at, scalar_at, exact, kwonly_at):
         else:
             values = args + fill[n:]
             p = n  # the rest are the defaults themselves
+        for i in required_at:
+            if values[i] is None:
+                return None
         if not plain_eager(tuple(map(values.__getitem__, tensor_at))):
             return None
         if not all(
@@ -408,6 +415,118 @@ def _binder(params, fill, index, npos, tensor_at, scalar_at, exact, kwonly_at):
         return body_args, body_kwargs, values
 
     return bind
+
+
+def _fast_binder(
+    params, fill, npos, tensor_at, required_at, scalar_at, exact, kwonly_at
+):
+    """``EagerArgs.plain_call`` written out for one op: a function with the
+    op's parameters, so that Python binds the call, and whose checks read each
+    parameter once instead of looping over tables. Called as the op is, it
+    returns what plain_call returns for the call, False for a call plain_call
+    would dispatch, and None to leave the call to plain_call: one with a
+    tensor of a type not yet known to be plain. A call Python cannot bind
+    raises TypeError, which leaves it to plain_call as well. None in place of
+    the function when a scalar has no exact type, so that plain_call
+    dispatches every call, or when a parameter name could clash with the
+    function's own names."""
+    if not all(exact) or any(name.startswith("_fb_") for name in params):
+        return None
+    C = _torch._C
+    ns = {
+        "_fb_stack": C._len_torch_dispatch_stack,
+        "_fb_functorch": C._are_functorch_transforms_active,
+        "_fb_tracing": C._is_tracing,
+        "_fb_function": C._has_torch_function,
+        "_fb_grad": C.is_grad_enabled,
+        "_fb_known": _plain_tensor_types.get,
+        "_fb_type": type,
+    }
+    exact_at = dict(zip(scalar_at, exact))
+
+    def differs(i):
+        """Source of plain_call's test that parameter ``i`` is not at its
+        default, given its type has passed the exact check."""
+        v, d = params[i], fill[i]
+        if d is None:
+            return f"{v} is not None"
+        if exact_at.get(i) == {type(d)}:
+            return f"{v} is not _fb_d{i} and {v} != _fb_d{i}"
+        ns[f"_fb_c{i}"] = type(d)
+        return (
+            f"{v} is not _fb_d{i} and "
+            f"(_fb_type({v}) is not _fb_c{i} or {v} != _fb_d{i})"
+        )
+
+    def items(names):
+        return "".join(f"{name}, " for name in names)
+
+    signature = []
+    for i, name in enumerate(params):
+        if i == npos:
+            signature.append("*")
+        if fill[i] is _REQUIRED:
+            signature.append(name)
+        else:
+            ns[f"_fb_d{i}"] = fill[i]
+            signature.append(f"{name}=_fb_d{i}")
+    src = [
+        f"def bind({', '.join(signature)}):",
+        "    if (",
+        "        _fb_stack()",
+        "        or _fb_functorch()",
+        "        or _fb_tracing()",
+        f"        or _fb_function(({items(params[i] for i in tensor_at)}))",
+        "    ):",
+        "        return False",
+        "    _fb_g = _fb_grad()",
+    ]
+    for i in tensor_at:
+        t = params[i]
+        pad = "    "
+        if i in required_at:
+            src += [f"    if {t} is None:", "        return False"]
+        else:
+            src.append(f"    if {t} is not None:")
+            pad = "        "
+        src += [
+            f"{pad}if not _fb_known(_fb_type({t})):",
+            f"{pad}    return None",
+            f"{pad}if not ({t}.is_cuda or {t}.is_cpu):",
+            f"{pad}    return False",
+            f"{pad}if _fb_g and {t}.requires_grad:",
+            f"{pad}    return False",
+        ]
+    for i, allowed in exact_at.items():
+        v = params[i]
+        ns[f"_fb_t{i}"] = allowed - {type(None)}
+        test = f"_fb_type({v}) not in _fb_t{i}"
+        if len(ns[f"_fb_t{i}"]) == 1:
+            (ns[f"_fb_t{i}"],) = ns[f"_fb_t{i}"]
+            test = f"_fb_type({v}) is not _fb_t{i}"
+        if type(None) in allowed:
+            test = f"{v} is not None and {test}"
+        src += [f"    if {test}:", "        return False"]
+    kw = "{}"
+    if kwonly_at:
+        kw = "_fb_kw"
+        src.append("    _fb_kw = {}")
+        for i in kwonly_at:
+            store = f"        _fb_kw[{params[i]!r}] = {params[i]}"
+            if fill[i] is _REQUIRED:
+                src.append(store[4:])
+            else:
+                src += [f"    if {differs(i)}:", store]
+    src.append(f"    _fb_v = ({items(params)})")
+    nreq = next((i for i in range(npos) if fill[i] is not _REQUIRED), npos)
+    for p in range(npos, nreq, -1):
+        src += [
+            f"    if {differs(p - 1)}:",
+            f"        return ({items(params[:p])}), {kw}, _fb_v",
+        ]
+    src.append(f"    return ({items(params[:nreq])}), {kw}, _fb_v")
+    exec("\n".join(src), ns)  # noqa: S102 - source is generated from the op's signature
+    return ns["bind"]
 
 
 # Default of a parameter that has none. It is no tensor and its type is in no
@@ -453,7 +572,7 @@ def _eager_args(schema, sig) -> EagerArgs | None:
     }
     arguments = {argument.name: argument for argument in schema.arguments}
     tensors, scalars, exact, defaults = [], [], [], []
-    fill, tensor_at, scalar_at, kwonly_at = [], [], [], []
+    fill, tensor_at, required_at, scalar_at, kwonly_at = [], [], [], [], []
     npos = 0
     for i, (name, param) in enumerate(sig.parameters.items()):
         argument = arguments.get(name)
@@ -471,6 +590,8 @@ def _eager_args(schema, sig) -> EagerArgs | None:
         if base.kind() == "TensorType":
             tensors.append(name)
             tensor_at.append(i)
+            if not optional:
+                required_at.append(i)
             continue
         types = exact_of_kind.get(base.kind(), frozenset())
         scalars.append(name)
@@ -480,9 +601,9 @@ def _eager_args(schema, sig) -> EagerArgs | None:
     params = tuple(sig.parameters)
     index = {name: i for i, name in enumerate(params)}
     fill, exact = tuple(fill), tuple(exact)
-    tensor_at, scalar_at = tuple(tensor_at), tuple(scalar_at)
-    kwonly_at = tuple(kwonly_at)
-    bind = _binder(params, fill, index, npos, tensor_at, scalar_at, exact, kwonly_at)
+    tensor_at, required_at = tuple(tensor_at), tuple(required_at)
+    scalar_at, kwonly_at = tuple(scalar_at), tuple(kwonly_at)
+    facts = (npos, tensor_at, required_at, scalar_at, exact, kwonly_at)
     return EagerArgs(
         schema.name,
         tuple(tensors),
@@ -496,7 +617,8 @@ def _eager_args(schema, sig) -> EagerArgs | None:
         tensor_at,
         scalar_at,
         kwonly_at,
-        bind,
+        _binder(params, fill, index, *facts),
+        _fast_binder(params, fill, *facts),
     )
 
 
@@ -623,15 +745,23 @@ def torch_compile_guard(
         loadName = calling_func.__name__
         # A bound C++ function arrives through calling_func_; its func is a stub.
         python_body = calling_func_ is None
-        # EagerArgs of an op registered here with direct_eager, and its bind.
-        direct = bind = None
+        # EagerArgs of an op registered here with direct_eager, its bind and
+        # its fast bind.
+        direct = bind = fast = None
 
         def wrapper_custom(*args, **kwargs):
             if python_body and _python_ops_real:
                 return func(*args, **kwargs)
             if bind is not None and not torch.compiler.is_compiling() and _eager_direct:
-                call = bind(args, kwargs)
-                if call is not None:
+                call = None
+                if fast is not None:
+                    try:
+                        call = fast(*args, **kwargs)
+                    except TypeError:  # a call that does not bind: bind decides
+                        pass
+                if call is None:
+                    call = bind(args, kwargs)
+                if call:
                     body_args, body_kwargs, values = call
                     if not torch.autograd._profiler_enabled():
                         return func(*body_args, **body_kwargs)
@@ -722,7 +852,7 @@ def torch_compile_guard(
             )
             if direct_eager and wrapper_custom._eager_args is not None:
                 direct = wrapper_custom._eager_args
-                bind = direct.bind
+                bind, fast = direct.bind, direct.fast
 
         return _as_public(wrapper_custom)
 

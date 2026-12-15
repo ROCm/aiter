@@ -13,7 +13,8 @@ name; a direct call's carries the keyword input ``direct_eager``, which the
 profiler records with ``record_shapes``. The "op" arm is the same call with
 the direct calls turned off
 (`call_eager_bodies_directly(False)`), which is the path before this change.
-It also checks that `compile_ops` keeps a looked-up entry only for such ops.
+It also checks that `compile_ops` keeps a looked-up entry only for such ops,
+and that each op's generated fast bind decides the calls callers make.
 
 Tensors are created with an explicit device: `torch.set_default_device` is a
 TorchFunctionMode, under which every call dispatches.
@@ -648,6 +649,40 @@ def check_profiler_inputs():
     aiter.logger.info("profiler inputs of direct calls: %s", shapes)
 
 
+def check_fast_path():
+    """Each opted-in op's generated fast bind decides the calls as callers
+    and the op bodies make them, and decides them as plain_call does: the
+    same body arguments, the same objects."""
+    m, n, k = 64, 256, 512
+    xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
+    y = torch.empty(m, n, dtype=BF16, device="cuda")
+    x = _rand(m, k)
+    q = torch.empty(x.shape, dtype=FP8, device="cuda")
+    scale = torch.empty(m, 1, dtype=dtypes.fp32, device="cuda")
+    calls = [
+        (gop.gemm_a8w8_bpreshuffle, (xq, wq, x_scale, w_scale), {}),
+        (gop.gemm_a8w8_bpreshuffle, (xq, wq, x_scale, w_scale), {"dtype": FP16}),
+        (gop.gemm_a8w8_bpreshuffle_ck, (xq, wq, x_scale, w_scale, y, 0), {}),
+        (gop.gemm_a8w8_bpreshuffle_cktile, (xq, wq, x_scale, w_scale, y, 0), {}),
+        (quant.per_token_quant_hip, (x,), {"quant_dtype": FP8}),
+        (
+            quant.dynamic_per_token_scaled_quant,
+            (q, x, scale),
+            {"num_rows": None, "num_rows_factor": 1},
+        ),
+    ]
+    decided = []
+    for op, args, kwargs in calls:
+        eager = op._eager_args
+        fast, slow = eager.fast(*args, **kwargs), eager.bind(args, kwargs)
+        assert fast and slow, (eager.name, fast, slow is not None)
+        for a, b in zip(fast, slow):
+            a, b = (a.values(), b.values()) if isinstance(a, dict) else (a, b)
+            assert list(map(id, a)) == list(map(id, b)), eager.name
+        decided.append(f"{eager.name}: {len(fast[0])} positional, {sorted(fast[1])}")
+    aiter.logger.info("fast binds decided: %s", decided)
+
+
 def check_entry_cache():
     """`compile_ops` keeps a looked-up entry only for an op registered with
     direct_eager: after its first call dynamic_per_token_scaled_quant no longer
@@ -899,6 +934,7 @@ def main():
     paths += check_rebound_ops()
     check_entry_cache()
     check_profiler_inputs()
+    check_fast_path()
     paths += check_plugin_route()
     paths += check_compile()
     paths += check_no_recompile()

@@ -4,11 +4,13 @@
 
 Such an op runs its body without the torch.ops dispatch only where the dispatch
 would just hand the body the call's arguments, and then hands them over bound
-as the dispatch binds them. Each term of that decision has a case here that
-fails when the term is removed. The path a call took is read from the
-profiler: both paths record an event of the op's name, and a direct call's
-carries the keyword input ``direct_eager``. The ops are toys on CPU tensors,
-so no GPU kernel runs. Run as a script, the file runs its cases through pytest.
+as the dispatch binds them. Two binds decide: the fast bind generated for the
+op, which decides the calls callers make, and ``plain_call``, which decides
+the rest. Each term of either has a case here that fails when the term is
+removed. The path a call took is read from the profiler: both paths record an
+event of the op's name, and a direct call's carries the keyword input
+``direct_eager``. The ops are toys on CPU tensors, so no GPU kernel runs. Run
+as a script, the file runs its cases through pytest.
 """
 
 import enum
@@ -169,6 +171,24 @@ def _both_paths(fn):
     return out
 
 
+def _decisions(op, *args, **kwargs):
+    """What op's two binds decide for ``op(*args, **kwargs)``: the fast
+    bind's result (None where it leaves the call to plain_call, as for a call
+    it cannot bind) and plain_call's."""
+    eager = op._eager_args
+    try:
+        fast = eager.fast(*args, **kwargs)
+    except TypeError:
+        fast = None
+    return fast, eager.bind(args, kwargs)
+
+
+def _both_dispatch(op, *args, **kwargs):
+    """Whether neither bind runs ``op(*args, **kwargs)`` directly."""
+    fast, slow = _decisions(op, *args, **kwargs)
+    return not fast and slow is None
+
+
 def _x():
     return torch.arange(4, dtype=torch.float32)
 
@@ -213,18 +233,24 @@ def test_the_direct_call_profiles_as_the_op_with_its_inputs():
         (("x", None, 1.0, 5), {}),
         (("x",), {"k": 7}),  # a keyword-only parameter
         (("x", None, 2.0), {"k": 3}),  # a keyword-only default
+        (("x", None, "1.0"), {}),  # a default's value in another float object
     ],
 )
 def test_the_body_gets_what_the_dispatch_hands_it(args, kwargs):
     x = _x()
-    args = tuple(x if a == "x" else a for a in args)
-    kwargs = {k: x if v == "x" else v for k, v in kwargs.items()}
+    real = {"x": x, "1.0": float("1.0")}
+    args = tuple(real.get(a, a) if isinstance(a, str) else a for a in args)
+    kwargs = {k: real.get(v, v) if isinstance(v, str) else v for k, v in kwargs.items()}
     dispatched, direct = _both_paths(lambda: _args_probe(*args, **kwargs))
     assert (dispatched[1], direct[1]) == (1, 0)
-    (a0, k0), (a1, k1) = dispatched[2], direct[2]
-    # The dispatch passes the same tensor objects and new but equal scalars.
-    assert len(a0) == len(a1) and all(map(_same_value, a0, a1)), (a0, a1)
-    assert k0.keys() == k1.keys() and all(map(_same_value, k0.values(), k1.values()))
+    a0, k0 = dispatched[2]
+    fast, slow = _decisions(_args_probe, *args, **kwargs)
+    assert fast and slow
+    for a1, k1 in (direct[2], fast[:2], slow[:2]):
+        # The dispatch passes the same tensor objects and new but equal scalars.
+        assert len(a0) == len(a1) and all(map(_same_value, a0, a1)), (a0, a1)
+        assert k0.keys() == k1.keys()
+        assert all(map(_same_value, k0.values(), k1.values()))
 
 
 def _same_value(u, v):
@@ -240,12 +266,14 @@ def _same_value(u, v):
         (("x", None, 1.0, 0, 5), {}),  # too many positional arguments
         (("x",), {"x": "x"}),  # given positionally and by keyword
         ((), {}),  # x missing
+        ((None,), {}),  # None for a tensor that is not optional
     ],
 )
 def test_a_call_the_schema_rejects_raises_as_the_dispatch_does(args, kwargs):
     x = _x()
     args = tuple(x if a == "x" else a for a in args)
     kwargs = {k: x if v == "x" else v for k, v in kwargs.items()}
+    assert _both_dispatch(_args_probe, *args, **kwargs)
     (e0, _, _), (e1, _, _) = _both_paths(lambda: _args_probe(*args, **kwargs))
     assert isinstance(e0, RuntimeError) and isinstance(e1, RuntimeError)
     assert str(e0) == str(e1)
@@ -315,9 +343,11 @@ def test_a_dispatch_mode_sees_the_op():
             seen.append(str(func))
             return func(*args, **(kwargs or {}))
 
+    x = _x()
     with Record():
-        _direct_probe(_x())
-    assert "aiter._direct_probe.default" in seen
+        undecided = _both_dispatch(_direct_probe, x)
+        _direct_probe(x)
+    assert undecided and "aiter._direct_probe.default" in seen
 
 
 def test_a_torch_function_mode_keeps_the_dispatch():
@@ -325,24 +355,31 @@ def test_a_torch_function_mode_keeps_the_dispatch():
         def __torch_function__(self, func, types, args=(), kwargs=None):
             return func(*args, **(kwargs or {}))
 
+    x = _x()
     with Passthrough():
-        _, calls = _dispatches(lambda: _direct_probe(_x()))
-    assert calls == 1
+        undecided = _both_dispatch(_direct_probe, x)
+        _, calls = _dispatches(lambda: _direct_probe(x))
+    assert undecided and calls == 1
 
 
 def test_fake_tensors_reach_the_fake():
     SEEN.clear()
     with FakeTensorMode():
-        y = _direct_probe(torch.empty(4))
+        fake = torch.empty(4)
+        assert _both_dispatch(_direct_probe, fake)
+        y = _direct_probe(fake)
     assert isinstance(y, FakeTensor) and not SEEN
     # Outside their mode too: a FakeTensor overrides __torch_dispatch__.
+    assert _both_dispatch(_direct_probe, y)
     y = _direct_probe(y)
     assert isinstance(y, FakeTensor) and not SEEN
 
 
 def test_a_meta_tensor_reaches_the_fake():
     SEEN.clear()
-    y, calls = _dispatches(lambda: _direct_probe(torch.empty(4, device="meta")))
+    meta = torch.empty(4, device="meta")
+    assert _both_dispatch(_direct_probe, meta)
+    y, calls = _dispatches(lambda: _direct_probe(meta))
     assert calls == 1 and y.is_meta and not SEEN
 
 
@@ -352,33 +389,47 @@ def test_a_tensor_with_its_own_torch_function_keeps_the_dispatch():
         def __torch_function__(cls, func, types, args=(), kwargs=None):
             return super().__torch_function__(func, types, args, kwargs or {})
 
-    _, calls = _dispatches(lambda: _direct_probe(_x().as_subclass(Logged)))
+    logged = _x().as_subclass(Logged)
+    assert _both_dispatch(_direct_probe, logged)
+    _, calls = _dispatches(lambda: _direct_probe(logged))
     assert calls == 1
 
 
 def test_vmap_keeps_the_dispatch():
-    plain = []
-    torch.vmap(lambda t: plain.append(torch_guard.plain_eager((t,))) or t)(
-        torch.ones(2, 3)
-    )
-    assert plain == [False]
+    seen = []
+    torch.vmap(
+        lambda t: seen.append(
+            (torch_guard.plain_eager((t,)), _both_dispatch(_direct_probe, t))
+        )
+        or t
+    )(torch.ones(2, 3))
+    assert seen == [(False, True)]
 
 
 def test_jit_trace_records_the_op():
-    traced = torch.jit.trace(lambda t: _direct_probe(t, None, 2.0), (_x(),))
+    seen = []
+
+    def traced_fn(t):
+        # The trace check also runs the function eagerly afterwards.
+        if torch.jit.is_tracing():
+            seen.append(_both_dispatch(_direct_probe, t, None, 2.0))
+        return _direct_probe(t, None, 2.0)
+
+    traced = torch.jit.trace(traced_fn, (_x(),))
+    assert seen and all(seen)
     assert "aiter::_direct_probe" in str(traced.graph)
 
 
 def test_autograd_keeps_the_dispatch_unless_grad_is_off():
     w = torch.nn.Parameter(torch.ones(4))
+    assert _both_dispatch(_direct_probe, _x(), w)
     _, calls = _dispatches(lambda: _direct_probe(_x(), w))
     assert calls == 1
-    with torch.no_grad():
-        _, calls = _dispatches(lambda: _direct_probe(_x(), w))
-    assert calls == 0
-    with torch.inference_mode():
-        _, calls = _dispatches(lambda: _direct_probe(_x(), w))
-    assert calls == 0
+    for off in (torch.no_grad, torch.inference_mode):
+        with off():
+            fast, slow = _decisions(_direct_probe, _x(), w)
+            _, calls = _dispatches(lambda: _direct_probe(_x(), w))
+        assert fast and slow and calls == 0
 
 
 class _Tile(enum.IntEnum):
@@ -398,6 +449,11 @@ class _Tile(enum.IntEnum):
 )
 def test_a_scalar_dispatch_would_convert_keeps_the_dispatch(name, value, arrives_as):
     SEEN.clear()
+    order = ("x", "w", "f", "i", "b", "d")
+    call = [_x(), None, 1.0, 0, False, None]
+    call[order.index(name)] = value
+    assert _both_dispatch(_direct_probe, _x(), **{name: value})
+    assert _both_dispatch(_direct_probe, *call)
     if arrives_as is None:
         with pytest.raises(RuntimeError):
             _direct_probe(_x(), **{name: value})
@@ -405,9 +461,6 @@ def test_a_scalar_dispatch_would_convert_keeps_the_dispatch(name, value, arrives
     _, calls = _dispatches(lambda: _direct_probe(_x(), **{name: value}))
     assert calls == 1 and type(SEEN[name]) is arrives_as
     # Positionally too: the call binds its arguments by the signature.
-    order = ("x", "w", "f", "i", "b", "d")
-    call = [_x(), None, 1.0, 0, False, None]
-    call[order.index(name)] = value
     _, calls = _dispatches(lambda: _direct_probe(*call))
     assert calls == 1 and type(SEEN[name]) is arrives_as
 
@@ -415,11 +468,25 @@ def test_a_scalar_dispatch_would_convert_keeps_the_dispatch(name, value, arrives
 def test_exact_scalars_reach_the_body_unchanged():
     SEEN.clear()
     call = {"f": 1.5, "i": 2, "b": True, "d": torch.bfloat16}
-    _, calls = _dispatches(lambda: _direct_probe(_x(), **call))
+    x = _x()
+    fast, slow = _decisions(_direct_probe, x, **call)
+    assert (
+        fast and slow and fast[0] == slow[0] == (x, None, 1.5, 2, True, torch.bfloat16)
+    )
+    _, calls = _dispatches(lambda: _direct_probe(x, **call))
     assert calls == 0
     assert {k: (type(v), v) for k, v in SEEN.items()} == {
         k: (type(v), v) for k, v in call.items()
     }
+
+
+def test_a_tensor_type_the_fast_bind_has_not_seen_goes_to_plain_call():
+    w = torch.nn.Parameter(torch.ones(4), requires_grad=False)
+    torch_guard._plain_tensor_types.pop(torch.nn.Parameter, None)
+    eager = _direct_probe._eager_args
+    assert eager.fast(_x(), w) is None
+    _, calls = _dispatches(lambda: _direct_probe(_x(), w))
+    assert calls == 0 and eager.fast(_x(), w)
 
 
 def test_the_split_follows_the_schema():
@@ -438,6 +505,7 @@ def test_the_split_follows_the_schema():
     assert _direct_bound_probe._eager_args.params == ("x", "k")
     probe = _args_probe._eager_args
     assert (probe.npos, probe.kwonly_at, probe.tensor_at) == (4, (4,), (0, 1))
+    assert args.fast and probe.fast and _direct_bound_probe._eager_args.fast
 
 
 @pytest.fixture
