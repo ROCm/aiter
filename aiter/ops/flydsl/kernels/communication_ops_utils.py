@@ -703,6 +703,23 @@ def atomic_add_agent_acq_rel_av_none(addr_i64, val):
     return op.res
 
 
+def atomic_add_agent_acq_rel(addr_i64, val):
+    """Agent-scope acq_rel global fetch-and-add under the plain memory model.
+
+    For targets without the AV protocol (RDNA4): the release makes the caller's
+    earlier stores available at agent scope and the acquire makes later loads
+    see them. No stable ``fx`` atomic takes an ordering, hence the raw LLVM op.
+    """
+    return llvm.AtomicRMWOp(
+        llvm.AtomicBinOp.add,
+        _llvm_ptr_global(addr_i64),
+        arith.unwrap(val),
+        llvm.AtomicOrdering.acq_rel,
+        syncscope=fx.rocdl.SyncScope.Agent,
+        alignment=4,
+    ).res
+
+
 def atomic_add_agent_one_as(addr_i64, val):
     """Agent-one-as monotonic global fetch-and-add."""
     return atomic_add_global_at(addr_i64, val, syncscope=fx.rocdl.SyncScope.AgentOneAs)
