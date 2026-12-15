@@ -712,9 +712,10 @@ def test_a_call_is_described_by_the_device_its_tokens_are_on(monkeypatch):
             return torch.device("cuda", 1)
 
     entry = call_warm_up.Entry("e", "m", "f", tokens=("x",))
-    on_1 = torch.empty(2, 4).as_subclass(OnDevice1)
+    on_1 = torch.empty(2, 4, device="cpu").as_subclass(OnDevice1)
     assert call_warm_up._call_device(entry, {"x": on_1}) == 1
-    assert call_warm_up._call_device(entry, {"x": torch.empty(2, 4)}) is None
+    cpu = torch.empty(2, 4, device="cpu")  # whatever the default device
+    assert call_warm_up._call_device(entry, {"x": cpu}) is None
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(
         call_warm_up, "_device_info_cached", lambda index: (("index", index),)
