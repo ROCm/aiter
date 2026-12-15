@@ -1837,11 +1837,11 @@ def check_wide_decode(heads, tokens, position_dtype):
         )
         if tokens == 528:
             for incompatible in (
-                dict(q_is_rotated=True),
-                dict(
-                    unified_kv=args["unified_kv"][:1024],
-                    unified_kv_scale=args["unified_kv_scale"][:1024],
-                ),
+                {"q_is_rotated": True},
+                {
+                    "unified_kv": args["unified_kv"][:1024],
+                    "unified_kv_scale": args["unified_kv_scale"][:1024],
+                },
             ):
                 with _raises(RuntimeError, match="compact input layout"):
                     public_v41(
