@@ -198,9 +198,8 @@ def gemm_a16w16_ring(
         )
     # The compiled handle is device bound: key it (and launch) per device.
     with torch.cuda.device(x.device):
-        exe = compile_ring(n, k, mt, mh, r, layout, torch.cuda.current_device())
         _run_compiled(
-            exe,
+            compile_ring.lazy(n, k, mt, mh, r, layout, x.device),
             x.data_ptr(),
             w.data_ptr(),
             out.data_ptr(),
