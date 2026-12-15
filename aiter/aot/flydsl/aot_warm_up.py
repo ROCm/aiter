@@ -695,9 +695,9 @@ def _stamped(stamp: Path, since: float | None = None) -> str | None:
     """What an earlier run of this replay came to: ``ALREADY_WARMED_UP``,
     ``FAILED``, or None if it is to run now. One that failed is run again by
     a process started ``AITER_FLYDSL_AOT_WARM_UP_RETRY`` seconds later
-    (default 3600), ``_MAX_TRIES`` times in all: after that only when its
-    ``.failed`` file is removed, or the table, the sources or the toolchain
-    change. (This process does not try again: a warm-up is settled once.)
+    (default 3600), or at once if the deps a call replay's failure records
+    no longer hold, ``_MAX_TRIES`` times in all: after that only when its
+    ``.failed`` file is removed or the toolchain (the directory) changes. (This process does not try again: a warm-up is settled once.)
     ``since`` is when a rank began to wait for the lock: a failure after that
     is another rank's try, whatever the delay."""
     if stamp.exists() or valid_stamp(stamp) is not None:
@@ -710,12 +710,13 @@ def _stamped(stamp: Path, since: float | None = None) -> str | None:
         return None
     if recorded:
         # A call replay's failure records its deps: one whose deps no longer
-        # hold is run again (another environment's only while tries last).
+        # hold is run again at once, while tries last (installs sharing the
+        # directory, each with its own deps, count the same tries).
         try:
             changed = deps_changed(json.loads(recorded))
         except (ValueError, AttributeError, TypeError):
             changed = None
-        if changed is not None and (changed[0] != "env" or _tries(failed) < _MAX_TRIES):
+        if changed is not None and _tries(failed) < _MAX_TRIES:
             logger.info(f"FlyDSL AOT warm-up: {failed.name} is stale ({changed[1]})")
             return None
     retry, tries = _seconds(_RETRY_ENV, 3600), _tries(failed)

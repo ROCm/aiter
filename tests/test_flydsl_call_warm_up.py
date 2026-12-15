@@ -936,7 +936,10 @@ def test_a_call_stamp_holds_while_its_deps_do(tmp_path, monkeypatch, change):
         (1, 0, None, "failed"),  # just failed: not at once again
         (1, 7200, None, None),  # the retry wait passed: run again
         (3, 7200, None, "failed"),  # out of tries
-        (3, 0, "sources", None),  # the sources it failed under changed
+        (1, 0, "sources", None),  # the sources it failed under changed
+        # ... out of tries all the same: installs sharing the directory each
+        # see the other's failure as of other sources or variables
+        (3, 0, "sources", "failed"),
         (1, 0, "env", None),  # another environment's failure, tries left
         (3, 0, "env", "failed"),  # ... none left
     ],
