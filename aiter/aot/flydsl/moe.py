@@ -915,7 +915,7 @@ def main():
             print(f"Error: CSV file not found: {csv_path}")
             sys.exit(1)
     if args.check:
-        from aiter.ops.flydsl.aot_cache import CHECK_ONLY_ENV
+        from aiter.aot.flydsl.aot_cache import CHECK_ONLY_ENV
 
         os.environ["FLYDSL_RUNTIME_RUN_ONLY"] = "1"
         os.environ[CHECK_ONLY_ENV] = "1"
@@ -951,7 +951,7 @@ def main():
     print("=" * 72)
     for csv_path in csv_paths:
         print(f"  CSV:          {csv_path}")
-    from aiter.ops.flydsl.aot_cache import cache_root
+    from aiter.aot.flydsl.aot_cache import cache_root
 
     print(f"  Cache dir:    {cache_dir}  (FlyDSL JIT: <kernel>/*.pkl)")
     print(f"  AOT entries:  {cache_root()}  (export_to_c: <fingerprint>/<cache>/*.o)")

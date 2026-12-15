@@ -113,7 +113,7 @@ def warm_up_tuned_shape(
     ``AITER_FLYDSL_AOT_WARM_UP_SHAPES=0``, which leaves the warm-up of the
     other ops on), build the FlyDSL AOT entries of
     the shape a tuned GEMM lookup asks for the first time this process looks
-    it up (``aiter.ops.flydsl.aot_warm_up``): the table's rows of that N and
+    it up (``aiter.aot.flydsl.aot_warm_up``): the table's rows of that N and
     K and of the other key columns the lookup has (``cells``: ``q_dtype_w``,
     ``w_scale_block``, ``bias``, ...), at every tuned M, for the current GPU.
     Not the table's other shapes: by default the runtime reads the merged
@@ -136,10 +136,12 @@ def warm_up_tuned_shape(
     if shape in _WARMED_SHAPES:
         return True
     try:
+        from aiter.aot.flydsl import aot_warm_up
+        from aiter.aot.flydsl.aot_cache import _cu_num, _target_arch
         from aiter.jit.utils.build_targets import base_gfx_arch
 
-        from .flydsl import aot_warm_up
-        from .flydsl.aot_cache import _cu_num, _target_arch
+        # ModuleNotFoundError where FlyDSL is not installed: the package imports it.
+        from .flydsl import installed_flydsl_version  # noqa: F401
 
         # Off for now (a prebuild, a tuner): nothing to read the table for.
         if not aot_warm_up.shapes_enabled():

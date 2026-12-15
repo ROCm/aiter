@@ -10,11 +10,11 @@ from flydsl.utils import env
 
 import aiter
 from aiter import ActivationType, QuantType
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.fused_moe import AUX_SORT_OPUS, moe_sorting
 from aiter.fused_moe_registry import FusedMoeRequest
 from aiter.jit.utils.chip_info import get_cu_num
 from aiter.moev2.shapes import fp8_checkpoint_block
-from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import (
     absmax_workgroups,
     flydsl_absmax,

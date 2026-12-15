@@ -23,7 +23,8 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ..aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
+
 from . import buffer_ops
 from .gemm_a16w16_ring_gfx950 import _barrier, _lds_ptr, _sb
 
