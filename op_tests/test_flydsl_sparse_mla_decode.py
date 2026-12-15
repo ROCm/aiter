@@ -17,6 +17,7 @@ import pandas as pd
 import pytest
 import torch
 from flydsl.utils import env
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import aiter
 from aiter.jit.utils.chip_info import get_gfx_runtime
@@ -761,6 +762,8 @@ def _negative_predicate(gen):
                 _require(run.call_count == 0, "refused warmup launched a kernel")
     with (
         patch.object(sparse_mla_decode, "_device_arch", return_value="gfx1250-strict"),
+        patch.object(sparse_mla_decode, "_LAUNCHER_CACHE", {}),
+        patch.object(sparse_mla_decode, "_REDUCE_CACHE", {}),
         patch.object(
             sparse_mla_decode,
             "get_rocm_arch",
@@ -1124,9 +1127,23 @@ def test_refused_calls_cpu():
     _assert_refused(
         q, kv, (iptr, slots), {"out": sentinel}, reason="q must be on a CUDA device"
     )
+    fake_q = FakeTensorMode().from_tensor(q)
+    with patch.object(mla, "_run_compiled") as run:
+        _require(
+            supported(fake_q, kv, indices=idx) is False, "FakeTensor was supported"
+        )
+        with pytest.raises(
+            ValueError,
+            match=r"q must be a real CUDA tensor \(FakeTensor is not supported\)",
+        ):
+            decode(fake_q, kv, indices=idx)
+        run.assert_not_called()
     with pytest.raises(ValueError, match="unsupported sparse MLA decode device: cpu"):
         warmup(device="cpu")
-    with patch.object(mla, "_run_compiled") as run:
+    with (
+        patch.object(torch.cuda, "current_device") as current_device,
+        patch.object(mla, "_run_compiled") as run,
+    ):
         for kwargs, reason in (
             ({"heads": (12, 13)}, "heads"),
             ({"num_splits": (1, True)}, "num_splits"),
@@ -1143,9 +1160,14 @@ def test_refused_calls_cpu():
                 "index_dtypes",
             ),
             ({"index_dtypes": ((torch.int32,),)}, "index_dtypes"),
+            ({"index_modes": "csr"}, "index_modes"),
+            ({"index_modes": iter(["dense"])}, "index_modes"),
+            ({"has_invalid": True}, "has_invalid"),
+            ({"return_lse": iter([True])}, "return_lse"),
         ):
             with pytest.raises(ValueError, match=rf"^warmup {reason}"):
-                warmup(device="cuda:0", **kwargs)
+                warmup(**kwargs)
+        current_device.assert_not_called()
         run.assert_not_called()
     guard_overlap = torch.zeros(12 * 512 + 2, dtype=torch.bfloat16).as_strided(
         (1, 12, 514), (6144, 512, 1)
@@ -1424,24 +1446,27 @@ def test_multi_stream_concurrency():
         indices = torch.randint(
             -1, len(kv), (2, 193), generator=gen, device=q.device, dtype=torch.int32
         )
-        out = torch.empty((2, 12, 512), device=q.device, dtype=q.dtype)
-        cases.append((stream, splits, q, indices, out, run_torch(q, kv, indices)))
+        cases.append((stream, splits, q, indices, run_torch(q, kv, indices)))
     for stream in streams:
         stream.wait_stream(torch.cuda.current_stream(kv.device))
 
-    for _ in range(3):
-        results = []
-        for stream, splits, q, indices, out, ref in cases:
+    results = []
+    for round_idx in range(3):
+        for i, (stream, splits, q, indices, ref) in enumerate(cases):
             with torch.cuda.stream(stream):
-                out.fill_(float("nan"))
+                out = torch.full(
+                    (2, 12, 512), float("nan"), device=q.device, dtype=q.dtype
+                )
                 got = decode(
                     q, kv, indices=indices, num_splits=splits, return_lse=True, out=out
                 )
-            results.append((got, ref))
+            results.append(
+                (got, ref, f"round {round_idx}, stream {i // 2}, S={splits}")
+            )
     for stream in streams:
         stream.synchronize()
-    for i, (got, ref) in enumerate(results):
-        _check(got, ref, f"stream {i // 2}, S={2 + i % 2}")
+    for got, ref, label in results:
+        _check(got, ref, label)
 
 
 def test_e4m3_256byte_and_strict_parity():
@@ -1590,6 +1615,14 @@ def main():
     )
     parser.add_argument("--skip-bench", action="store_true", help="Run only the tests")
     args = parser.parse_args()
+    if args.skip_tests and args.skip_bench:
+        parser.error("--skip-tests and --skip-bench are mutually exclusive")
+    shapes = [(h, k) for h, k in _STAGE0 if h in args.heads]
+    if args.skip_tests and not shapes:
+        parser.error(
+            f"no benchmark shapes for --heads {args.heads}; "
+            f"benchmarked heads are {tuple(h for h, _ in _STAGE0)}"
+        )
     if not args.skip_tests:
         test_head_groups_auto_num_splits(2048, 32)
         test_head_groups_auto_num_splits(256, 4)
@@ -1597,6 +1630,8 @@ def main():
         test_refused_calls_cpu()
         test_concurrent_cold_compile_cpu()
     if not torch.cuda.is_available():
+        if args.skip_tests:
+            parser.error("--skip-tests requires a ROCm device for benchmarking")
         aiter.logger.warning("No ROCm device; only CPU tests were run")
         return
     if get_gfx_runtime() not in _ARCHS:
@@ -1634,17 +1669,10 @@ def main():
             raise
         aiter.logger.warning("SGLang not installed; no head-to-head Triton results")
         triton_sparse_mla_decode_splitk = None
-    shapes = [(h, k) for h, k in _STAGE0 if h in args.heads]
     bench_heads = {h for h, _ in _STAGE0}
     unbenchmarked = [h for h in args.heads if h not in bench_heads]
     if not shapes:
-        msg = (
-            f"no benchmark shapes for --heads {args.heads}; "
-            f"benchmarked heads are {tuple(h for h, _ in _STAGE0)}"
-        )
-        if args.skip_tests:
-            parser.error(msg)
-        aiter.logger.warning("Skipping benchmark: %s", msg)
+        aiter.logger.warning("Skipping benchmark: no shapes for --heads %s", args.heads)
         return
     if unbenchmarked and tuple(args.heads) != _HEADS:
         aiter.logger.warning(

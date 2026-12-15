@@ -313,6 +313,9 @@ def build_sparse_mla_decode_fp8ds_module(
         raise ValueError(
             f"unsupported sparse MLA decode configuration: {H=}, {index_mode=}"
         )
+    idx_width, meta_width = widths
+    if not (idx_width in (4, 8) and meta_width in (4, 8)):
+        raise ValueError(f"unsupported index widths: {widths}")
     if strict is None:
         strict = get_rocm_arch().split(":", 1)[0] == "gfx1250-strict"
     key_split = H <= 16
@@ -332,7 +335,6 @@ def build_sparse_mla_decode_fp8ds_module(
         k_off = rope_off + 2 * _ROPE_STAGE
         q_off = k_off + 2 * _K_STAGE
         lds_bytes = q_off + 2 * _Q_HALF * waves
-    idx_width, meta_width = widths
     name = (
         f"sparse_mla_decode_h{H}_{index_mode}_i{int(has_invalid)}_s{int(split_k)}"
         f"_l{int(return_lse)}_i{idx_width}m{meta_width}"
@@ -533,6 +535,7 @@ def build_sparse_mla_decode_fp8ds_module(
         ]
         neg_inf = fx.Float32(float("-inf"))
         m, den = neg_inf, fx.Float32(0.0)
+        den_c = fx.Float32(0.0)
         zero = Vec.filled(8, 0.0, fx.Float32)
         out = [zero for _ in range_constexpr(8 if key_split else 32)]
         v_off = (g * 8 + ((h // 8) * 4) + h % 4) * _ROW + ((h // 4) % 2) * 8
@@ -644,7 +647,13 @@ def build_sparse_mla_decode_fp8ds_module(
                 pvec = Vec.from_elements(p, fx.Float32)
                 p01 = (p[0] + p[1]) + (p[2] + p[3])
                 p23 = (p[4] + p[5]) + (p[6] + p[7])
-                den = den * alpha + (p01 + p23)
+                psum = p01 + p23
+                # Keep the Neumaier correction in strict FP32; reassociation would erase it.
+                den = den * alpha
+                den_c = den_c * alpha
+                t = den + psum
+                den_c = den_c + (den >= psum).select((den - t) + psum, (psum - t) + den)
+                den = t
                 p_wr = lds + p_off + h * _ROPE_ROW + (w * 16 + g * 8) * 2
                 for b in range_constexpr(4):
                     hi, lo = _prob_bf16(
@@ -720,6 +729,7 @@ def build_sparse_mla_decode_fp8ds_module(
             pos, fallback, stage = next_pos, next_fallback, next_stage
 
         if const_expr(key_split):
+            den = den + den_c
             den = den + _xor16_f32(den)
             if g == 0:
                 _write(

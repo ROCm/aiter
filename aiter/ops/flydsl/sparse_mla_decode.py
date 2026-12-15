@@ -625,6 +625,16 @@ def flydsl_sparse_mla_decode_fp8ds_warmup(
         raise ValueError(
             "warmup index_dtypes must contain (int32/int64, int32/int64) pairs"
         )
+    if not isinstance(index_modes, (tuple, list)) or any(
+        not isinstance(mode, str) or mode not in ("csr", "dense", "dense_len")
+        for mode in index_modes
+    ):
+        raise ValueError("warmup index_modes must contain csr, dense, or dense_len")
+    for name, flags in (("has_invalid", has_invalid), ("return_lse", return_lse)):
+        if not isinstance(flags, (tuple, list)) or any(
+            type(v) is not bool for v in flags
+        ):
+            raise ValueError(f"warmup {name} must contain bools")
     dev = (
         torch.device("cuda", torch.cuda.current_device())
         if device is None
@@ -635,12 +645,6 @@ def flydsl_sparse_mla_decode_fp8ds_warmup(
     dev_index = torch.cuda.current_device() if dev.index is None else dev.index
     if _compiler_target_for_arch(_device_arch(dev_index)) is None:
         raise ValueError(f"unsupported sparse MLA decode target for device {dev}")
-    if any(mode not in ("csr", "dense", "dense_len") for mode in index_modes):
-        raise ValueError(f"unsupported sparse MLA decode index modes: {index_modes}")
-    if any(type(v) is not bool for v in has_invalid) or any(
-        type(v) is not bool for v in return_lse
-    ):
-        raise ValueError("has_invalid and return_lse warmup entries must be bool")
     if 16 not in heads and any(h in _HEAD_GROUPED_COUNTS for h in heads):
         heads = (*heads, 16)
     # Two tokens keep head_groups=1 so each requested producer is compiled.
