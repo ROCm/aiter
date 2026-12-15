@@ -189,6 +189,37 @@ def _dequant(out_fp8, scale, *, D, quant_group_size, scale_dtype):
     return out_fp8.float() * scale_full
 
 
+def _check_fp8_quant(ref_fp8, got_fp8, ref_scale, got_scale, msg, **deq_kw):
+    """Same scales, and each dequantized element at most one fp8 code apart.
+
+    e8m0 scale bytes must match, except in a group whose dequantized values are
+    identical: a group max on the e8m0 rounding boundary encodes the same values
+    with either exponent. With equal scales, kernel and reference can only land
+    on adjacent fp8 codes (bf16 RoPE noise near a rounding boundary), and one
+    code is at most 2^-3 of the value. The kernel flushes fp8 subnormals to
+    zero, so near zero the allowance is the smallest normal times the scale. A
+    scale one exponent off doubles every value.
+    """
+    ref = _dequant(ref_fp8, ref_scale, **deq_kw)
+    got = _dequant(got_fp8, got_scale, **deq_kw)
+    if deq_kw["scale_dtype"] == "e8m0":
+        same = (ref == got).view(*ref_scale.shape, -1).all(dim=-1)
+        diff = (ref_scale != got_scale) & ~same
+        assert (
+            not diff.any()
+        ), f"{msg}: e8m0 scale bytes differ in {int(diff.sum())} of {diff.numel()} groups"
+    scale = _dequant(torch.ones_like(ref_fp8, dtype=torch.float32), ref_scale, **deq_kw)
+    ftz = torch.finfo(_FP8_DTYPE).smallest_normal
+    bound = 2.0**-3 * torch.maximum(ref.abs(), got.abs()) + ftz * scale
+    ratio = ((got - ref).abs() / bound).nan_to_num(nan=float("inf"))
+    worst = ratio.max().item()
+    assert worst <= 1, (
+        f"{msg}: {int((ratio > 1).sum())} of {ratio.numel()} elements more than one "
+        f"fp8 code apart (worst {worst:.3g} of a code)"
+    )
+    return worst
+
+
 # ============================================================================
 # Main test (per-config)
 # ============================================================================
@@ -315,28 +346,24 @@ def test_flydsl_qk_norm_rope_quant(
             "quant_group_size": quant_group_size,
             "scale_dtype": scale_dtype,
         }
-        got_deq = _dequant(got_q, got_qs, **deq_kw)
-        ref_deq = _dequant(ref_q, ref_qs, **deq_kw)
-        got_kv_deq = _dequant(got_kv, got_ks, **deq_kw)
-        ref_kv_deq = _dequant(ref_kv, ref_ks, **deq_kw)
-        # Looser tolerance under fp8 + group quant -- pow2 rounding plus bf16
-        # RoPE noise pushes per-element diffs into the 0.1-10 range depending
-        # on amax. cos-sim (computed via checkAllclose's atol on row sums)
-        # remains > 0.999 in all configs we ship.
-        rtol, atol = 0.05, 5.0
+        err_q = _check_fp8_quant(
+            ref_q, got_q, ref_qs, got_qs, "Q (rmsnorm+rope+quant)", **deq_kw
+        )
+        err_kv = _check_fp8_quant(
+            ref_kv, got_kv, ref_ks, got_ks, "KV (rmsnorm+rope+quant)", **deq_kw
+        )
     else:
-        got_deq = got_q.float()
-        ref_deq = ref_q.float()
-        got_kv_deq = got_kv.float()
-        ref_kv_deq = ref_kv.float()
         rtol, atol = 1e-3, 1e-2
-
-    err_q = checkAllclose(
-        ref_deq, got_deq, rtol=rtol, atol=atol, msg="Q (rmsnorm+rope+quant)"
-    )
-    err_kv = checkAllclose(
-        ref_kv_deq, got_kv_deq, rtol=rtol, atol=atol, msg="KV (rmsnorm+rope+quant)"
-    )
+        err_q = checkAllclose(
+            ref_q.float(), got_q.float(), rtol=rtol, atol=atol, msg="Q (rmsnorm+rope)"
+        )
+        err_kv = checkAllclose(
+            ref_kv.float(),
+            got_kv.float(),
+            rtol=rtol,
+            atol=atol,
+            msg="KV (rmsnorm+rope)",
+        )
 
     # Bandwidth-utilization estimate (Q in/out + KV in/out + scales when quant)
     bytes_in = T * H * D * 2 + T * D * 2 + D * 2  # Q + KV + kv_weight (small)
