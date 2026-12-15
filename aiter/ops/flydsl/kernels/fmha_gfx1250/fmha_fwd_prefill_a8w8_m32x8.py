@@ -67,18 +67,17 @@ from .fmha_buffer_managers import (
     _ir,
 )
 from .fmha_fwd_prefill_m32x8_core import (
-    declares_pacing_barriers,
+    KV_LDS_SPLITS,
+    PVQK_UNFENCE_GEMM,
+    USE_TDM_LOADER,
     FmhaSpec,
     WarpType,
-    KV_LDS_SPLITS,
-    USE_TDM_LOADER,
-    attention_prologue,
     attention_core_multi_kv_tiles,
     attention_core_one_kv_tile,
-    PVQK_UNFENCE_GEMM,
+    attention_prologue,
+    declares_pacing_barriers,
 )
 from .fmha_utils import (
-    _nbar_declare,
     BLOCK_SIZE,
     DTYPE_MAP,
     LDS_CHUNK_BYTES,
@@ -96,6 +95,7 @@ from .fmha_utils import (
     _load_seqlen_pair,
     _load_sink_logit,
     _m_tile_idx,
+    _nbar_declare,
     _o_manager,
     _packed_tile_indices,
     _pick_num_q_tiles,
@@ -237,6 +237,7 @@ def get_pvqk_ring_size(num_q_tiles, qk_hdim, v_hdim):
         return 20  # -2.1%, -0.9%
     return 24
 
+
 # NOTE: the remaining tiling constants (chunk sizes, K/V write-tile + V swizzle
 # granularity) live inside fmha_buffer_managers.py — they are intrinsic to the
 # managers' LDS layouts, so the kernel no longer declares them here.
@@ -300,7 +301,8 @@ def _convert_vectors(vec_lists, dtype):
 
 def _gemm_wmmas(q_dtype, kv_dtype):
     """``(wmma_pv, wmma_qk)`` for ``_pv_qk_gemm``: the 8-bit WMMA keyed on each gemm's
-    operand types -- PV is V (kv_dtype) x P (P_DTYPE), QK is K (kv_dtype) x Q (q_dtype)."""
+    operand types -- PV is V (kv_dtype) x P (P_DTYPE), QK is K (kv_dtype) x Q (q_dtype).
+    """
 
     def wmma_pv(v_frag, p_frag, acc):
         return _wmma(v_frag, p_frag, acc, a_dtype=kv_dtype, b_dtype=P_DTYPE)
@@ -430,9 +432,9 @@ _SPEC = FmhaSpec(
     build_managers=lambda v_descale=None, **kw: _build_managers(**kw),
     wmmas=lambda dtypes: _gemm_wmmas(dtypes["q_dtype"], dtypes["kv_dtype"]),
     narrow=lambda vec_lists, dtypes: _convert_vectors(vec_lists, P_DTYPE),
-    p_zero=lambda dtypes: _convert_vectors(
-        [[fx.full(8, 0.0, fx.Float32)]], P_DTYPE
-    )[0][0],
+    p_zero=lambda dtypes: _convert_vectors([[fx.full(8, 0.0, fx.Float32)]], P_DTYPE)[0][
+        0
+    ],
     ring_size=get_pvqk_ring_size,
     wmma_k=WMMA_K_B8,
     rescale_threshold=RESCALE_THRESHOLD,

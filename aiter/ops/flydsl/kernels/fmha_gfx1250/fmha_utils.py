@@ -556,7 +556,8 @@ def _ring_drive(
 
     def _group(mask, count):
         """Append to the stretch's description. Consecutive same-class groups merge, which
-        is what IGroupLP expects -- a run of four SALU is one [SALU x4], not four [SALU x1]."""
+        is what IGroupLP expects -- a run of four SALU is one [SALU x4], not four [SALU x1].
+        """
         if not describe or not count:
             return
         if groups and groups[-1][0] == mask:
@@ -620,9 +621,7 @@ def _ring_drive(
         refilling = issued < num_ld
         _target = starts[i + 1] + num_prefetch
         _do_refill = issued < num_ld and (
-            not refill_burst
-            or _target - issued >= refill_burst
-            or _target >= num_ld
+            not refill_burst or _target - issued >= refill_burst or _target >= num_ld
         )
         parts = tuple(a[(starts[i] + k) % ring] for k in range(widths[i]))
         _fence()
@@ -632,7 +631,7 @@ def _ring_drive(
             # fragments after it stay clean. ``parts`` is already captured, so the refill
             # cannot alias what this fragment reads, and the WAR distance only grows. The
             # ring owes it from this fragment's FIRST gap; the tap places it.
-            _due = lambda: _refill(_target)  # noqa: E731
+            _due = lambda: _refill(_target)
             consume(
                 i,
                 *parts,

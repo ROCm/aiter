@@ -277,7 +277,6 @@ def _pv_qk_gemm(
     return out_list, s_acc_list
 
 
-
 def _softmax(
     *,
     s_list,
@@ -492,7 +491,6 @@ def _softmax(
             )
         )
     return p_list, m_new_list, d_new_list, corr_list, rescale_masks
-
 
 
 # ---- Pipeline geometry, identical in both siblings ----
@@ -751,9 +749,11 @@ def attention_prologue(
         the scalar LDS base: per-lane address math passes a VGPR copy so the adds need
         no SGPR operand (every SALU waits VA_SSRC == 0, SPG 5.3.1.3); scalar consumers
         such as the TDM descriptors take the default."""
-        return (lds_base if base is None else base) + (
-            slot_idx >> fx.Int32(1)
-        ) * fx.Int32(_GROUP_BYTES) + (slot_idx & fx.Int32(1)) * fx.Int32(slot_bytes)
+        return (
+            (lds_base if base is None else base)
+            + (slot_idx >> fx.Int32(1)) * fx.Int32(_GROUP_BYTES)
+            + (slot_idx & fx.Int32(1)) * fx.Int32(slot_bytes)
+        )
 
     # Logical slot -> physical slot. Q owns group 1 (physical slots 2 and 3), so the two
     # slots the prologue must fill BEFORE Q is drained -- logical 0 (the zeroed V) and
@@ -1128,7 +1128,9 @@ def _hi_tdm_pipeline(tensorcnt):
     return groups
 
 
-def _gemm_tap(desc=None, signal_bar=None, carry=False, issue_views=None, describe=False):
+def _gemm_tap(
+    desc=None, signal_bar=None, carry=False, issue_views=None, describe=False
+):
     """The gemm's free-WMMA-slot scheduler, as ``(tap, user_data)`` for ``_pv_qk_gemm``.
 
     ONE tap owns every inter-wmma gap, and every duty it can place is a PLAN: a list of
@@ -1370,9 +1372,7 @@ def attention_core_multi_kv_tiles(
     _pvqk_ring = spec.ring_size(num_q_tiles_per_wave, qk_hdim, v_hdim)
     _wmma_pv, _wmma_qk = spec.wmmas(dtypes)
     # None when the loader already folded softmax_scale*LOG2E into Q.
-    _s_scale = (
-        None if spec.q_scale_in_loader else softmax_scale * fx.Float32(LOG2E)
-    )
+    _s_scale = None if spec.q_scale_in_loader else softmax_scale * fx.Float32(LOG2E)
     lane_idx = prologue["lane_idx"]
     kv_head = prologue["kv_head"]
     q_head_idx = prologue["q_head_idx"]
@@ -1406,9 +1406,7 @@ def attention_core_multi_kv_tiles(
     # This is the counter the ASM gap showed us paying for -- a full drain here is what
     # made s_wait_tensorcnt a real stall at distance 1. The core is traced once per
     # warp_type, so each half gets its own band's immediate.
-    _kv_drain = prologue["kv_counts"][
-        WarpType.LO if warp_type.is_lo else WarpType.HI
-    ]
+    _kv_drain = prologue["kv_counts"][WarpType.LO if warp_type.is_lo else WarpType.HI]
     q_frags = prologue["q_frags"]
 
     def _get_kv_desc(slot, row0, valid, page_indices=None, lazy=False):
@@ -1518,12 +1516,8 @@ def attention_core_multi_kv_tiles(
             ]
         )
 
-    # ---- One ds_load base-pointer set per slot plus the slot's byte base, carried as
-    # iter_args and LEFT-ROTATED in the yield, so no runtime "% N_KV_PP" is evaluated. ----
-    k_lds_ld = [
-        k_mgr.ds_load_ptrs(ptr_lds=_k_lds_bufs(_PHYSICAL_SLOT[i]), lane_idx=lane_idx)
-        for i in range(N_KV_PP)
-    ]
+    # ---- Per-slot V ds_load pointers. Only slot 0's are used, to seed the carried ring
+    # head below; the loop itself derives its bases from the carried slot phase. ----
     v_lds_ld = [
         v_mgr.ds_load_ptrs(ptr_lds=_v_lds_bufs(_PHYSICAL_SLOT[i]), lane_idx=lane_idx)
         for i in range(N_KV_PP)

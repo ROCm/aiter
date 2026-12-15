@@ -279,7 +279,7 @@ class BufferOpDescriptor:
     def build_one(self, index):
         """Emit copy ``index``'s address arithmetic. A no-op unless the descriptor is
         lazy: an eager one built everything in its constructor."""
-        return None
+        return
 
     def num_build_steps(self, index):
         """Slots copy ``index``'s address arithmetic wants. Eager descriptors want none."""
@@ -600,9 +600,7 @@ def _tdm_desc_builders(
             sh = _shared()
             gbase = fx.add_offset(sh["base_iter"], sh["off"] + fx.Int64(c0))
             lds_iter = fx.inttoptr(lds_ptr_ty, lds_base + fx.Int32(c0 * elem_bytes))
-            g_view = fx.make_view(
-                gbase, fx.make_layout((num_rows, w), (stride_seq, 1))
-            )
+            g_view = fx.make_view(gbase, fx.make_layout((num_rows, w), (stride_seq, 1)))
             return tdm_ops.make_tensor_descriptor_2d(
                 global_ptr=g_view,
                 lds_memref=fx.make_view(
@@ -826,7 +824,9 @@ def _tdm_band_descriptor(
     # The raw form exists only to be CARRIED: it packs the hardware descriptor in the
     # building body instead of at the issue. An eager or same-body-lazy caller gains
     # nothing from it, so it stays on the atom path.
-    _builders_fn = _tdm_desc_builders if (lazy and TDM_RAW_DESC) else _tdm_load_view_builders
+    _builders_fn = (
+        _tdm_desc_builders if (lazy and TDM_RAW_DESC) else _tdm_load_view_builders
+    )
     builders = _builders_fn(
         ptr_x=ptr_x,
         stride_seq=stride_seq,
@@ -985,31 +985,33 @@ def _tdm_gather_band_descriptor(
             rows = [row_index[op * gather_rows + t] for t in range(gather_rows)]
             builders.append(
                 lambda w=w, col_bytes=col_bytes, op=op, rows=rows: (
-                make_tensor_gather_descriptor(
-                    global_ptr=ptr_x,
-                    lds_memref=lds_view,
-                    row_indices=rows,
-                    row_width=w,
-                    tensor_dim0=w,
-                    tensor_dim1=num_pool_rows,
-                    stride=stride_seq,
-                    elem_bytes=elem_bytes,
-                    pad_interval=w,
-                    pad_amount=padded_row_elems - w,
-                    index_size=GATHER_INDEX_BITS,
-                    gather_tile_dim1=gather_rows,
-                    lds_byte_offset=fx.Index(
-                        op * gather_rows * padded_row_bytes + col_bytes
-                    ),
-                    global_byte_offset=fx.Int64(head)
-                    * fx.Int64(stride_head)
-                    * fx.Int64(elem_bytes)
-                    + fx.Int64(col_bytes),
-                )
+                    make_tensor_gather_descriptor(
+                        global_ptr=ptr_x,
+                        lds_memref=lds_view,
+                        row_indices=rows,
+                        row_width=w,
+                        tensor_dim0=w,
+                        tensor_dim1=num_pool_rows,
+                        stride=stride_seq,
+                        elem_bytes=elem_bytes,
+                        pad_interval=w,
+                        pad_amount=padded_row_elems - w,
+                        index_size=GATHER_INDEX_BITS,
+                        gather_tile_dim1=gather_rows,
+                        lds_byte_offset=fx.Index(
+                            op * gather_rows * padded_row_bytes + col_bytes
+                        ),
+                        global_byte_offset=fx.Int64(head)
+                        * fx.Int64(stride_head)
+                        * fx.Int64(elem_bytes)
+                        + fx.Int64(col_bytes),
+                    )
                 )
             )
     if lazy:
-        return LazyTdmCopyDescriptor(builders, tdm_ops.tensor_load_gather)  # single-step
+        return LazyTdmCopyDescriptor(
+            builders, tdm_ops.tensor_load_gather
+        )  # single-step
     return TdmGatherCopyDescriptor([build() for build in builders])
 
 

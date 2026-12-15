@@ -67,15 +67,15 @@ from .fmha_buffer_managers import (
     _ir,
 )
 from .fmha_fwd_prefill_m32x8_core import (
+    KV_LDS_SPLITS,
+    PVQK_UNFENCE_GEMM,
+    USE_TDM_LOADER,
     FmhaSpec,
     WarpType,
-    KV_LDS_SPLITS,
-    USE_TDM_LOADER,
-    attention_prologue,
     attention_core_multi_kv_tiles,
     attention_core_one_kv_tile,
+    attention_prologue,
     declares_pacing_barriers,
-    PVQK_UNFENCE_GEMM,
 )
 from .fmha_utils import (
     BLOCK_SIZE,
@@ -88,7 +88,6 @@ from .fmha_utils import (
     WMMA_M,
     PagedSpec,
     _alloc_lds,
-    _nbar_declare,
     _bare_barrier,
     _block_m,
     _epi_state,
@@ -97,6 +96,7 @@ from .fmha_utils import (
     _load_seqlen_pair,
     _load_sink_logit,
     _m_tile_idx,
+    _nbar_declare,
     _o_manager,
     _packed_tile_indices,
     _pick_num_q_tiles,
@@ -197,6 +197,7 @@ RESCALE_THRESHOLD = 8.0
 # O writer variant (decoupled from USE_TDM_LOADER): "v1" swizzled LDS + buffer_store (fastest so
 # far), "v2" TDM store (padding ignored -> contiguous LDS -> bank conflict, slow), "v3" padded LDS +
 # global_store_async_from_lds_b128.
+
 
 def get_pvqk_ring_size(num_q_tiles, qk_hdim, vo_hdim):
     """PV+QK ring depth. Empirical: tuned per (qk_hdim, vo_hdim) on sq=sk=16k/64k.
@@ -914,7 +915,9 @@ def build_fmha_fwd_prefill_a16w16_m32x8(
                         warp_idx=warp_idx, lds_base=lds_base, **_core_kwargs
                     )
                 else:
-                    if declares_pacing_barriers(_SPEC, QK_HDIM, V_HDIM, N_BLOCK, NUM_Q_TILES):
+                    if declares_pacing_barriers(
+                        _SPEC, QK_HDIM, V_HDIM, N_BLOCK, NUM_Q_TILES
+                    ):
                         # Once per kernel: a second declaration renumbers the ids.
                         _nbar_declare(2, NUM_WAVES)
                         _bare_barrier()
@@ -1078,7 +1081,9 @@ def build_fmha_fwd_prefill_a16w16_m32x8(
                         warp_idx=warp_idx, lds_base=lds_base, **_core_kwargs
                     )
                 else:
-                    if declares_pacing_barriers(_SPEC, QK_HDIM, V_HDIM, N_BLOCK, NUM_Q_TILES):
+                    if declares_pacing_barriers(
+                        _SPEC, QK_HDIM, V_HDIM, N_BLOCK, NUM_Q_TILES
+                    ):
                         # Once per kernel: a second declaration renumbers the ids.
                         _nbar_declare(2, NUM_WAVES)
                         _bare_barrier()
