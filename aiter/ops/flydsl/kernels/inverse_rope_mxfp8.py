@@ -1,4 +1,4 @@
-"""V4.1 attention output rotation and 32-value MXFP8 quantization."""
+"""Interleaved inverse rotary embedding and group-32 MXFP8 quantization."""
 
 from functools import cache
 
@@ -7,21 +7,28 @@ import flydsl.expr as fx
 
 
 @cache
-def build_inverse_rope(device, position_dtype, cache_dtype):
+def build_inverse_rope(device, width, pairs, cache_rows):
     """Compile one wave per group of 32 consecutive head elements."""
 
+    threads = min(width & -width, 256)
+    first_rotary = width - pairs * 2
+
     @flyc.kernel
-    def v41_inverse_rope(
+    def inverse_rope_mxfp8(
         hidden: fx.Tensor, positions: fx.Tensor, cosine: fx.Tensor,
         sine: fx.Tensor, output: fx.Tensor, scales: fx.Tensor,
     ):
         row = fx.block_idx.x
         head = fx.block_idx.y
-        column = fx.thread_idx.x + fx.block_idx.z * 256
+        column = fx.thread_idx.x + fx.block_idx.z * threads
         value = hidden[row, head, column].to(fx.Float32)
-        if column >= 448:
-            position = positions[row].to(fx.Int32)
-            pair = (column - 448) // 2
+        if column >= first_rotary:
+            raw = positions[row]
+            bounded = (raw < fx.Int64(0)).select(fx.Int64(0), raw)
+            position = (bounded >= fx.Int64(cache_rows)).select(
+                fx.Int64(cache_rows - 1), bounded
+            ).to(fx.Int32)
+            pair = (column - first_rotary) // 2
             real = cosine[position, pair].to(fx.Float32)
             imag = sine[position, pair].to(fx.Float32)
             signed = (column % 2 == 0).select(imag, -imag)
@@ -44,8 +51,8 @@ def build_inverse_rope(device, position_dtype, cache_dtype):
         sine: fx.Tensor, output: fx.Tensor, scales: fx.Tensor,
         rows: fx.Int32, heads: fx.Int32, stream: fx.Stream,
     ):
-        v41_inverse_rope(hidden, positions, cosine, sine, output, scales).launch(
-            grid=(rows, heads, 2), block=(256, 1, 1), stream=stream
+        inverse_rope_mxfp8(hidden, positions, cosine, sine, output, scales).launch(
+            grid=(rows, heads, width // threads), block=(threads, 1, 1), stream=stream
         )
 
     return launch
