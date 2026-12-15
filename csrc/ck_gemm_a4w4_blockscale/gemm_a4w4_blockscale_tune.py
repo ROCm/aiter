@@ -10,11 +10,11 @@ from gemm_a4w4_blockscale_common import kernels_list
 
 import aiter
 from aiter import dtypes
-from aiter.jit.core import AITER_CONFIG_GEMM_A4W4, get_asm_dir, model_config_files
+from aiter.jit.core import AITER_CONFIG_GEMM_A4W4, get_asm_dir
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import perftest
 from aiter.utility import fp4_utils
-from aiter.utility.base_tuner import GemmCommonTuner, _key_text, _read_csv
+from aiter.utility.base_tuner import GemmCommonTuner, _key_text
 from aiter.utility.mp_tuner import mp_tuner
 
 # torch.set_default_device("cuda")
@@ -281,17 +281,7 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
         return _normalize_fallback_columns(super()._normalize_tuned_csv(tunedf))
 
     def result_to_csv(self, resultdf, file, concat=False):
-        # Serving merges the family's model_configs tables with this one, and a
-        # shape's row may live there. This file's own rows come last and win.
-        family = os.path.splitext(os.path.basename(self.ARG_DEFAULTS["tune_file"]))[0]
-        own = os.path.realpath(file)
-        prior = [
-            self._normalize_tuned_csv(_read_csv(path))
-            for path in sorted(model_config_files(family))
-            if os.path.realpath(path) != own
-        ]
-        prior = pd.concat([*prior, self.get_tuned_gemm_list(file)], ignore_index=True)
-        resultdf = carry_fallback(resultdf, prior, self.keys)
+        resultdf = carry_fallback(resultdf, self.get_tuned_gemm_list(file), self.keys)
         # The merge keeps self.columns of a new row; the profile file does not
         # take the fallback columns.
         columns = self.columns

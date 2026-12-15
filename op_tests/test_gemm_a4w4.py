@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import contextlib
 import functools
 import hashlib
 import json
@@ -12,7 +13,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.core import AITER_ASM_DIR, AITER_CONFIGS
+from aiter.jit.core import AITER_ASM_DIR, AITER_CONFIGS, AITER_ROOT_DIR
 from aiter.jit.utils.chip_info import get_cu_num
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops.gemm_op_a4w4 import (
@@ -900,6 +901,39 @@ def tuned_shapes():
 FP16_FALLBACK_SHAPES = [(16, 512, 7168), (15, 512, 7168)]
 # Share of elements allowed outside rtol / atol 1e-2 of the fp32 reference.
 FP16_FALLBACK_ERR_MAX = 0.01
+# The tuned tables the fp16 cases run under: the default discovery, which merges
+# the model_configs tables, and AITER_CONFIG_GEMM_A4W4 naming the main CSV, which
+# is then read alone.
+MAIN_CSV = os.path.join(AITER_ROOT_DIR, "aiter/configs/a4w4_blockscale_tuned_gemm.csv")
+FP16_TABLES = {"default": None, "main csv": MAIN_CSV}
+
+
+@contextlib.contextmanager
+def a4w4_table(path):
+    """Look gfx950 a4w4 shapes up in ``path`` (None: leave the lookup as it is)."""
+    from aiter.ops.gemm_op_a4w4 import get_GEMM_config
+
+    def reset():
+        # The resolved table path and the rows read from it are both cached.
+        type(AITER_CONFIGS).get_config_file.cache_clear()
+        get_GEMM_config.cache_clear()
+        if hasattr(get_GEMM_config, "gemm_dict"):
+            del get_GEMM_config.gemm_dict
+
+    if path is None:
+        yield
+        return
+    old = os.environ.get("AITER_CONFIG_GEMM_A4W4")
+    os.environ["AITER_CONFIG_GEMM_A4W4"] = path
+    reset()
+    try:
+        yield
+    finally:
+        if old is None:
+            del os.environ["AITER_CONFIG_GEMM_A4W4"]
+        else:
+            os.environ["AITER_CONFIG_GEMM_A4W4"] = old
+        reset()
 
 
 def _fp16_ck_kernel(M, N, K):
@@ -946,10 +980,15 @@ def fp16_fallback_shapes():
 
 
 @benchmark()
-def test_gemm_fp16_fallback(M, N, K):
+def test_gemm_fp16_fallback(table, M, N, K):
     """gfx950: the public gemm_a4w4(dtype=fp16) returns the FP16 result of the CK
     kernel of the shape's tuned row, its fallback when the row is a BF16-only
-    backend's."""
+    backend's. ``table`` is a key of FP16_TABLES."""
+    with a4w4_table(FP16_TABLES[table]):
+        return _gemm_fp16_fallback(M, N, K)
+
+
+def _gemm_fp16_fallback(M, N, K):
     quant_func = aiter.get_triton_quant(aiter.QuantType.per_1x32)
     x = torch.randn((M, K), dtype=dtypes.bf16)
     w = torch.randn((N, K), dtype=dtypes.bf16)
@@ -962,11 +1001,8 @@ def test_gemm_fp16_fallback(M, N, K):
         x, w, x_scales.view(torch.uint8), w_scales.view(torch.uint8), dtypes.fp16
     )
     config, kernel = _fp16_ck_kernel(M, N, K)
-    assert kernel, (
-        f"a4w4 M={M} N={N} K={K}: "
-        f"{config['kernelName'] if config else 'no tuned row'} keeps no CK kernel "
-        "for fp16"
-    )
+    row = f"{config['kernelName']} keeps" if config else "no tuned row, so"
+    assert kernel, f"a4w4 M={M} N={N} K={K}: {row} no CK kernel for fp16"
     ret = {
         "gfx": get_gfx(),
         "configured kernel": config["kernelName"],
@@ -1410,10 +1446,16 @@ def main():
             )
         check_opus_bmm()
     if get_gfx() == "gfx950":  # the gfx1250 tables hold no BF16-only backend rows
-        fp16_shapes = args.shape_fp16
-        if args.shape_fp16 is parser.get_default("shape_fp16"):
-            fp16_shapes = list(dict.fromkeys([*fp16_shapes, *fp16_fallback_shapes()]))
-        df = pd.DataFrame([test_gemm_fp16_fallback(*shape) for shape in fp16_shapes])
+        rows = []
+        for table, path in FP16_TABLES.items():
+            fp16_shapes = args.shape_fp16
+            if args.shape_fp16 is parser.get_default("shape_fp16"):
+                with a4w4_table(path):
+                    fp16_shapes = list(
+                        dict.fromkeys([*fp16_shapes, *fp16_fallback_shapes()])
+                    )
+            rows += [test_gemm_fp16_fallback(table, *shape) for shape in fp16_shapes]
+        df = pd.DataFrame(rows)
         aiter.logger.info(
             "gemm_a4w4 fp16 fallback summary (markdown):\n%s",
             df.to_markdown(index=False),
