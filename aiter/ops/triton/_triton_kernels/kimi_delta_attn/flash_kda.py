@@ -1947,9 +1947,17 @@ def flash_kda_fwd(
     if max_segs > 1:
         # Pass A: b_seg (affine part) and A_seg (linear part), both fully
         # parallel across segments. Neither writes outputs.
-        # The Gluon scan takes bf16 b and fp8 A.
-        b_ty = torch.bfloat16 if gluon_pipeline else torch.float32
-        A_ty = torch.float8_e4m3fn if gluon_pipeline else torch.bfloat16
+        # bf16 A and fp32 b on every route, the Gluon scan included (it reads
+        # either width: A is converted to its bf16 MFMA operand and b to fp32
+        # on load). The scan multiplies the carried state by A once per
+        # segment boundary, so the storage error compounds with the number of
+        # boundaries a token's state crosses, and a chunked prefill restarts
+        # the segment plan in every chunk: at fp8 A / bf16 b, 4K-token chunks
+        # of a 110K prompt corrupt the long-memory channels of the state
+        # enough that Kimi-K3.1 generates garbage, where an unsegmented walk
+        # is clean.
+        b_ty = torch.float32
+        A_ty = torch.bfloat16
         b_seg = scratch("b_seg", (num_segs, H, K, V), b_ty)
         A_seg = scratch("A_seg", (num_segs, H, K, K), A_ty)
         if use_gluon_k2a and _IS_GFX1250_FAMILY:

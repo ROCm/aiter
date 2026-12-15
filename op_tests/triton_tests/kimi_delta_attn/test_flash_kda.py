@@ -387,6 +387,39 @@ def test_segmented_agrees_with_unsegmented():
         assert rel_err(ht_seg, ht_plain) < 5e-3, m
 
 
+def test_segmented_chunked_prefill_long_memory():
+    """A chunked prefill: one sequence in 8 calls threaded through
+    `initial_state`, every call segmented (one chunk a segment), with half the
+    gate channels barely decaying -- the long-memory channels a real model
+    carries across its whole context. Every segment boundary multiplies the
+    carried state by the scan's stored A, so its storage error compounds with
+    the boundaries a token's state crosses, and each call adds its own. With
+    fp8 A / bf16 b this was 3.9e-2 off the fp32 recurrence (Kimi-K3.1 at 4K
+    prefill chunks over 110K tokens: garbage); bf16 A / fp32 b is 5.5e-3, the
+    unsegmented walk 3.9e-3."""
+    T, H, calls = 4096, 4, 8
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, T, H)
+    g = g.clone()
+    g[..., : K_DIM // 2] -= 8.0  # sigmoid(...) ~ 0: those channels keep their state
+    args = (q, k, v, g, beta, A_log, dt_bias, scale)
+    kw = {"output_final_state": True, "state_v_first": True}
+    gold, _ = fp32_gold(*args, **kw)
+    o_plain, ht_plain = run_flash(*args, **kw, chunks_per_seg=0)
+    h = torch.zeros(1, H, K_DIM, K_DIM, device=device, dtype=torch.float32)
+    outs, step = [], T // calls
+    for lo in range(0, T, step):
+        part = [x[:, lo : lo + step] for x in (q, k, v, g, beta)]
+        o, h = run_flash(
+            *part, A_log, dt_bias, scale, **kw, initial_state=h, chunks_per_seg=1
+        )
+        outs.append(o)
+    o_split = torch.cat(outs, dim=1)
+    e_split, e_plain = rel_err(o_split, gold), rel_err(o_plain, gold)
+    assert e_split < 1e-2, f"chunked segmented {e_split:.2e} against the fp32 recurrence"
+    assert e_split < 1.5 * e_plain, f"chunked segmented {e_split:.2e} vs unsegmented {e_plain:.2e}"
+    assert rel_err(h, ht_plain) < 1e-2
+
+
 def _patch_gluon_schedule(monkeypatch, replace):
     """Make ``_published_gluon_schedule`` return ``replace[name]`` for those names."""
     published = _flash_kda._published_gluon_schedule
