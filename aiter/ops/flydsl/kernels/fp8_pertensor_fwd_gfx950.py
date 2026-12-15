@@ -16,7 +16,7 @@ False), or batches of one length ``[batch, seqlen, heads, head_dim]``. Bottom-ri
 causal mask and sliding windows as CK applies them for each sequence, tanh logits
 soft cap, a learned sink logit for each head, LSE (natural log).
 
-This is the naive revision, a base to optimize from:
+Design:
 
   * one workgroup is 4 waves, 64 query rows of one (batch, head); a wave owns 16 rows;
   * for each tile of 128 keys, the K and V rows go to LDS by async DMA (one buffer

@@ -1664,13 +1664,13 @@ def flydsl_fp8_pertensor_fwd(
 
     With ``cu_seqlens_q`` the layout is packed, Q ``[total_q, Hq, D]`` and K / V
     ``[total_k, Hk, D]``; without it Q is ``[B, Sq, Hq, D]`` and K / V
-    ``[B, Sk, Hk, D]``. Head dims are multiples of 8 from 16 to 256 and V can have its own.
-    GQA / MQA with any ratio, causal (bottom-right), sliding windows, a learned sink
-    (``sink_ptr``), the tanh ``logits_soft_cap`` and ``return_lse``. Returns the
-    output (and the natural-log LSE with ``return_lse``, ``[Hq, total_q]`` packed or
-    ``[B, Hq, Sq]``), or None so the caller keeps its dispatch. Never raises on an
-    unsupported configuration. ``AITER_DISABLE_FLYDSL_FP8_PERTENSOR=1`` always
-    returns None.
+    ``[B, Sk, Hk, D]``. Head dims are multiples of 8 from 16 to 256 and V can have
+    its own. GQA / MQA with any ratio, causal (bottom-right), sliding windows, a
+    learned sink (``sink_ptr``), the tanh ``logits_soft_cap`` and ``return_lse``.
+    Returns the output (and the natural-log LSE with ``return_lse``,
+    ``[Hq, total_q]`` packed or ``[B, Hq, Sq]``), or None so the caller keeps its
+    dispatch. Never raises on an unsupported configuration.
+    ``AITER_DISABLE_FLYDSL_FP8_PERTENSOR=1`` always returns None.
     """
     if int(os.environ.get("AITER_DISABLE_FLYDSL_FP8_PERTENSOR", "0")):
         return None
