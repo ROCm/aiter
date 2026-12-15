@@ -172,7 +172,14 @@ _READ_ENV = re.compile(
     rb"""|["']([A-Za-z_][A-Za-z0-9_]*)["']\s+(?:not\s+)?in\s+(?:os\.)?environ"""
 )
 # Those that pick no kernel (cache/replay switches, table paths, logging,
-# devices, toolchain paths, ranks, tuning); a trailing "_" is a prefix.
+# devices, toolchain paths, ranks, tuning); a trailing "_" is a prefix. A call
+# replay records its env in the replay process and the parent compares it with
+# its own, so this also holds every variable the two differ in by design:
+# those ``common.replay_env`` sets or drops (``GPU_ARCHS``, the visible
+# devices, ``AITER_AOT_*``, ``AITER_MAX_JOBS``, the tuning switches), those
+# aiter derives from them at import (``AITER_GPU_ARCHS``, which
+# ``chip_info.get_gfx_list`` copies ``GPU_ARCHS`` into), and per-rank names
+# (``RPDT_FILENAME``).
 _NOT_HOST_ENV = (
     "AITER_FLYDSL_AOT_",
     "AITER_AOT_",
@@ -187,6 +194,7 @@ _NOT_HOST_ENV = (
     "COMPILE_ONLY",
     "CU_NUM",
     "GPU_ARCHS",
+    "AITER_GPU_ARCHS",
     "FLYDSL_GPU_ARCH",
     "FLYDSL_RUNTIME_",
     "FLYDSL_AUTOTUNE_CACHE_DIR",
@@ -211,6 +219,7 @@ _NOT_HOST_ENV = (
     "MASTER_ADDR",
     "MASTER_PORT",
     "TORCHELASTIC_",
+    "RPDT_FILENAME",
 )
 _NOT_HOST_PREFIXES = tuple(n for n in _NOT_HOST_ENV if n.endswith("_"))
 _NOT_HOST_NAMES = frozenset(n for n in _NOT_HOST_ENV if not n.endswith("_"))
