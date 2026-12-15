@@ -1521,8 +1521,8 @@ def test_flash_attn_func_opus_sink_below_sentinel(seqlen_kv, d, monkeypatch):
 
 @pytest.mark.parametrize("grad_on", ["qkv", "sink"])
 @pytest.mark.parametrize("d", [64, 128])
-def test_flash_attn_func_sink_requires_grad_rejected(d, grad_on):
-    """The public dense API rejects sinks until its backward implements them."""
+def test_flash_attn_func_sink_requires_grad(d, grad_on):
+    """Dense FlyDSL differentiates the sink. Other backends retain their guard."""
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU to build q/k/v")
     nheads, nheads_k = 8, 2
@@ -1537,8 +1537,18 @@ def test_flash_attn_func_sink_requires_grad_rejected(d, grad_on):
     sink = torch.randn(
         nheads, device="cuda", dtype=torch.float32, requires_grad=grad_on == "sink"
     )
-    with pytest.raises(NotImplementedError, match="sink"):
-        aiter.flash_attn_func(q, k, v, sink_ptr=sink)
+    if mha_ops.ENABLE_CK and mha_ops._use_dense_flydsl():
+        out = aiter.flash_attn_func(q, k, v, sink_ptr=sink)
+        out.sum().backward()
+        for x in (q, k, v) if grad_on == "qkv" else (sink,):
+            assert (
+                x.grad is not None
+                and x.grad.isfinite().all()
+                and x.grad.abs().max() > 0
+            )
+    else:
+        with pytest.raises(NotImplementedError, match="sink"):
+            aiter.flash_attn_func(q, k, v, sink_ptr=sink)
 
 
 @pytest.mark.parametrize("grad_on", ["qkv", "sink"])
@@ -1566,7 +1576,7 @@ def test_flash_attn_varlen_func_sink_requires_grad_rejected(d, grad_on):
 
 # ---------------------------------------------------------------------------
 # Sink forward dispatch: the fmha_v3_fwd ASM kernels take no sink arguments,
-# so any call with sink_ptr or sink_size must route to CK (mha_fwd) instead.
+# so sink_ptr and sink_size must route to the dense fallback (mha_fwd).
 # ---------------------------------------------------------------------------
 
 
@@ -1609,7 +1619,7 @@ _SINK_DISPATCH_CASES = [
 
 @pytest.mark.parametrize("sink,window", _SINK_DISPATCH_CASES)
 def test_flash_attn_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
-    """BF16 D128 calls that qualify for fmha_v3_fwd must go to CK with a sink.
+    """BF16 D128 calls that qualify for fmha_v3_fwd must bypass it with a sink.
 
     `sink="none"` is the control proving the shape takes the ASM path. A window
     covering the whole sequence is normalized to -1, so it is not SWA and does

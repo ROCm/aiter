@@ -5,7 +5,7 @@
 A workgroup covers one query tile of one (batch, head). S^T = K Q^T
 and O^T = V^T P^T keep each query row in the same lanes for both MFMAs
 and the online softmax. K and V stream directly into separate LDS tiles.
-Only the causal diagonal and the last partial key tile need masking.
+Only key tiles crossing a mask or sequence boundary need masking.
 """
 
 import functools
@@ -32,9 +32,20 @@ def build_dense_fwd(
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
+    value_dim: int,
+    flat: bool,
+    wide: bool,
     dtype: torch.dtype,
     softmax_scale: float,
-    causal: bool,
+    window: bool,
+    right_bounded: bool,
+    sink_tokens: bool,
+    has_sink: bool,
+    has_bias: bool,
+    alibi: bool,
+    vertical: bool,
+    padded_q: bool,
+    padded_k: bool,
     has_lse: bool,
     block_m: int,
     block_n: int,
@@ -44,7 +55,8 @@ def build_dense_fwd(
     store_rand: bool,
     device_index: int,  # Keep the JitFunction's own HIP module cache per device.
 ):
-    D = head_dim
+    Stride = fx.Int64 if wide else fx.Int32
+    D, DV = head_dim, value_dim
     GROUP = num_heads // num_kv_heads
     elem = torch_to_fx_dtype(dtype)
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -54,37 +66,43 @@ def build_dense_fwd(
     KD = WAVE * LANE_K // M
     GROUPS = WAVE // M
     ACC = M * M // WAVE
-    CHUNKS = D // VEC
     # The main 16x16x32 or 32x32x16 instruction consumes KD columns.
     # Use 16-wide instructions for the tail, zeroing missing columns of Q.
     QK_STEPS = [(o, KD) for o in range(0, D - D % KD, KD)]
     QK_STEPS += [(o, 16) for o in range(D - D % KD, D, 16)]
-    D_OFFS = list(range(0, D - M + 1, M)) + ([D - M] if D % M else [])
+    D_OFFS = list(range(0, DV - M + 1, M)) + ([DV - M] if DV % M else [])
     D_TILES = len(D_OFFS)
     N_BLK = BLOCK_N // M
     PV_STEPS = BLOCK_N // KD
     RED_SHIFTS = [s for s in (16, 32) if s >= M]
-    LOADS = (BLOCK_N * CHUNKS + THREADS - 1) // THREADS
-    # Only positive scaling commutes with the row max.
-    FOLD = softmax_scale > 0
+    # Additive terms are already scaled and must be included in the max.
+    FOLD = softmax_scale > 0 and not has_bias and not alibi
     SCALE_LOG2E = softmax_scale * LOG2E
-    # DMA writes lane i at base + 16*i. Rotate the row index for an XOR
-    # permutation that spreads both K and transposed V reads over LDS banks.
-    SWZ = min(CHUNKS & -CHUNKS, 16)
-    SHIFT = max(0, SWZ.bit_length() - 2)
-    # Extra lanes in the last DMA land past the tile, inside the allocation.
-    LDS_SIZE = LOADS * THREADS * VEC
-    assert BLOCK_N % KD == 0 and D >= M and M in (16, 32)
-    assert BLOCK_N % (GROUPS * 16) == 0
-    assert 2 * LDS_SIZE * (elem.width // 8) <= get_lds_capacity_bytes("gfx950")
+    MASK = window or right_bounded or padded_k or not aligned
 
-    def swz(row):
-        return ((row << 1) | (row >> SHIFT)) & (SWZ - 1)
+    # Each DMA writes a wave of contiguous 16-byte chunks. Allocate
+    # space for any lanes past the last complete row. K and V can have
+    # different pitches and therefore different XOR swizzles.
+    def layout(dim):
+        chunks = dim // VEC
+        loads = (BLOCK_N * chunks + THREADS - 1) // THREADS
+        swz = min(chunks & -chunks, 16)
+        return chunks, loads, swz, max(0, swz.bit_length() - 2)
+
+    KL, VL = layout(D), layout(DV)
+    K_SIZE, V_SIZE = KL[1] * THREADS * VEC, VL[1] * THREADS * VEC
+    assert BLOCK_N % KD == 0 and min(D, DV) >= M and M in (16, 32)
+    assert BLOCK_N % (GROUPS * 16) == 0
+    assert (K_SIZE + V_SIZE) * (elem.width // 8) <= get_lds_capacity_bytes("gfx950")
+
+    def swz(row, layout):
+        shift = layout[3]
+        return ((row << 1) | (row >> shift)) & (layout[2] - 1)
 
     @fx.struct
     class SharedStorage:
-        k: fx.Array[elem, LDS_SIZE, 16]
-        v: fx.Array[elem, LDS_SIZE, 16]
+        k: fx.Array[elem, K_SIZE, 16]
+        v: fx.Array[elem, V_SIZE, 16]
 
     @flyc.kernel(known_block_size=[THREADS, 1, 1])
     def dense_fwd_kernel(
@@ -95,17 +113,29 @@ def build_dense_fwd(
         Lse: fx.Pointer,
         Seed: fx.Pointer,
         Rand: fx.Pointer,
+        CuQ: fx.Pointer,
+        CuK: fx.Pointer,
+        Sink: fx.Pointer,
+        Bias: fx.Pointer,
+        Slopes: fx.Pointer,
+        bias_b: fx.Int64,
+        bias_h: fx.Int64,
+        bias_q: fx.Int64,
+        bias_k: fx.Int64,
+        left: fx.Int32,
+        right: fx.Int32,
+        n_sink: fx.Int32,
         sq: fx.Int32,
         sk: fx.Int32,
-        q_s_batch: fx.Int32,
-        k_s_batch: fx.Int32,
-        v_s_batch: fx.Int32,
-        q_s_tok: fx.Int32,
-        q_s_head: fx.Int32,
-        k_s_tok: fx.Int32,
-        k_s_head: fx.Int32,
-        v_s_tok: fx.Int32,
-        v_s_head: fx.Int32,
+        q_s_batch: Stride,
+        k_s_batch: Stride,
+        v_s_batch: Stride,
+        q_s_tok: Stride,
+        q_s_head: Stride,
+        k_s_tok: Stride,
+        k_s_head: Stride,
+        v_s_tok: Stride,
+        v_s_head: Stride,
         num_q_tiles: fx.Int32,
     ):
         def gptr(base, off, ty, align):
@@ -129,6 +159,9 @@ def build_dense_fwd(
 
         def imin(a, b):
             return fx.Int32((a < b).select(a, b))
+
+        def imax(a, b):
+            return fx.Int32((a > b).select(a, b))
 
         q_base = fx.Int64(ptrtoint(Q))
         k_base = fx.Int64(ptrtoint(K))
@@ -174,9 +207,15 @@ def build_dense_fwd(
         # Issue the heaviest causal tiles first. Adjacent K/V heads
         # are distributed across XCDs, grouped queries reuse their L2.
         pos = fx.Int32(gpu.block_idx.x)
+        if const_expr(flat):
+            tile_pos = (pos // num_heads) % num_q_tiles
+            batch = (pos // num_heads) // num_q_tiles
+            pos = pos % num_heads
+        else:
+            tile_pos = fx.Int32(gpu.block_idx.y)
+            batch = fx.Int32(gpu.block_idx.z)
         head = (pos % num_kv_heads) * GROUP + pos // num_kv_heads
-        q_tile = num_q_tiles - 1 - fx.Int32(gpu.block_idx.y)
-        batch = fx.Int32(gpu.block_idx.z)
+        q_tile = num_q_tiles - 1 - tile_pos
         kv_head = head // GROUP
         wave = tid // WAVE
         lane = tid % WAVE
@@ -185,7 +224,21 @@ def build_dense_fwd(
         l16 = lane % 16
         q0 = q_tile * BLOCK_M
         q_row = q0 + wave * M + lm
-        q_ok = q_row < sq
+
+        def length(ptr, maximum):
+            base = fx.Int64(ptrtoint(ptr))
+            a = gload(base, batch, 1, fx.Int64)[0]
+            b = gload(base, batch + 1, 1, fx.Int64)[0]
+            return imax(fx.Int32(0), imin(fx.Int32(b - a), maximum))
+
+        # Batch mode retains physical BSHD strides. Cumulative lengths
+        # only bound rows within this batch item.
+        q_len, k_len = sq, sk
+        if const_expr(padded_q):
+            q_len = length(CuQ, sq)
+        if const_expr(padded_k):
+            k_len = length(CuK, sk)
+        q_ok = q_row < q_len
         bh = fx.Int64(batch) * num_heads + fx.Int64(head)
         row = bh * fx.Int64(sq) + fx.Int64(q_row)
 
@@ -201,7 +254,7 @@ def build_dense_fwd(
         k_head = offset(k_s_batch, k_s_head, kv_head)
         v_head = offset(v_s_batch, v_s_head, kv_head)
 
-        # For an 8-element tail redirect missing lanes to column 0 and
+        # For an 8-element tail redirect missing lanes to its first column and
         # zero the corresponding Q register. No extra padding tensor.
         def column(o, n):
             col = h * n + o
@@ -218,29 +271,59 @@ def build_dense_fwd(
                 frag = (h * n < 8).select(frag, Vec.filled(n, 0.0, elem))
             q_frag.append(frag)
 
-        if const_expr(causal):
-            end = q_row + sk - sq + 1
-            hi = imin(q0 + BLOCK_M, sq) + sk - sq
-            hi = fx.Int32((hi > 0).select(hi, fx.Int32(0)))
-            full = q0 + sk - sq + 1
-            full = fx.Int32((full > 0).select(full, fx.Int32(0)))
-        else:
-            end = sk
-            hi = sk
-            full = sk
+        # The first and last rows bound the union and intersection of
+        # the windows in this block. Only the intersection runs unmasked.
+        center = q_row + k_len - q_len
+        first = q0 + k_len - q_len
+        last = imin(q0 + BLOCK_M, q_len) - 1 + k_len - q_len
+        zero = fx.Int32(0)
+        lo, full_lo = zero, zero
+        hi, full_hi = k_len, k_len
+        end = k_len
+        if const_expr(vertical and not padded_q):
+            # A causal row ends at the diagonal. No right-window add or
+            # second key-length check is needed on its boundary tiles.
+            end = center + 1
+            hi = imax(zero, last + 1)
+            full_hi = imax(zero, first + 1)
+        elif const_expr(right_bounded):
+            end = imin(k_len, center + right + 1)
+            hi = imax(zero, imin(k_len, last + right + 1))
+            full_hi = imax(zero, imin(k_len, first + right + 1))
+        if const_expr(window):
+            if const_expr(not sink_tokens):
+                lo = imax(zero, first - left)
+            full_lo = imax(zero, last - left)
         tile_hi = (hi + BLOCK_N - 1) // BLOCK_N
+        tile_lo = imin(lo // BLOCK_N, tile_hi)
+        full_start = imin((full_lo + BLOCK_N - 1) // BLOCK_N, tile_hi)
+        full_end = imax(full_start, full_hi // BLOCK_N)
+        n_full = full_end - full_start
+        n_tiles = tile_hi - tile_lo
+
+        def tile_at(t):
+            if const_expr(window):
+                # Visit whole tiles first, then left and right fringes.
+                j = t - n_full
+                edge = (j < full_start - tile_lo).select(tile_lo + j, tile_lo + t)
+                return fx.Int32((t < n_full).select(full_start + t, edge))
+            return t
+
         dma = fx.make_copy_atom(fx.rocdl.cdna4.GlobalLoadAsyncLDS128b(), elem)
         # gpu has no typed readfirstlane. DMA requires wave-uniform m0.
         wave_u = fx.Int32(rocdl.readfirstlane(fx.Int32.ir_type, wave))
 
-        def issue(buf, base, hd, stride, kv0):
-            for i in range_constexpr(LOADS):
+        def issue(buf, base, hd, stride, kv0, layout):
+            chunks, loads, period, _ = layout
+            for i in range_constexpr(loads):
                 c = tid + i * THREADS
-                r = c // CHUNKS
-                col = ((c % CHUNKS) ^ swz(r % SWZ)) * VEC
+                r = c // chunks
+                col = ((c % chunks) ^ swz(r % period, layout)) * VEC
                 key = kv0 + r
-                if const_expr(not aligned or BLOCK_N * CHUNKS % THREADS != 0):
-                    key = imin(key, sk - 1)
+                if const_expr(
+                    padded_k or not aligned or BLOCK_N * chunks % THREADS != 0
+                ):
+                    key = imin(key, imax(zero, k_len - 1))
                 off = hd + fx.Int64(key) * fx.Int64(stride) + fx.Int64(col)
                 src = fx.make_view(gptr(base, off, elem, 16), fx.make_layout(VEC, 1))
                 dst = fx.make_view(
@@ -250,8 +333,8 @@ def build_dense_fwd(
                 fx.copy(dma, src, dst)
             rocdl.asyncmark()
 
-        def lds_col(r, col):
-            return ((col // VEC) ^ swz(r % SWZ)) * VEC + col % VEC
+        def lds_col(r, col, layout):
+            return ((col // VEC) ^ swz(r % layout[2], layout)) * VEC + col % VEC
 
         # Each 16-lane group reads four rows and sixteen columns. The
         # transposed read returns one column of those four rows per lane.
@@ -266,7 +349,7 @@ def build_dense_fwd(
                 f = c * LANE_K + part * 4
                 kb = (f // ACC) * M + acc_row(f % ACC)
                 r = kb + y
-                off = r * D + lds_col(r, vc + D_OFFS[dt])
+                off = r * DV + lds_col(r, vc + D_OFFS[dt], VL)
                 vec = lds_load_tr(v_lds, off)
                 parts.extend([vec[i] for i in range_constexpr(4)])
             return Vec.from_elements(parts, elem)
@@ -284,6 +367,7 @@ def build_dense_fwd(
 
         if const_expr(dropout_p > 0):
             seed = gload(fx.Int64(ptrtoint(Seed)), 0, 1, fx.Int64)[0]
+            offset_rng = gload(fx.Int64(ptrtoint(Seed)), 1, 1, fx.Int64)[0]
             rand_base = fx.Int64(ptrtoint(Rand))
 
         def dropout(p, tile):
@@ -299,7 +383,7 @@ def build_dense_fwd(
             keep = math.floor(255 * (1 - dropout_p))
             result = []
             for draw in range_constexpr(draws):
-                words = fx.random.randint4x(seed, ctr + draw)
+                words = fx.random.randint4x(seed, offset_rng + ctr + draw)
                 for j in range_constexpr(16):
                     f = draw * 16 + j
                     byte = fx.Int32(
@@ -317,7 +401,19 @@ def build_dense_fwd(
                     result.append(fx.Float32((byte <= keep).select(p[f], f_zero)))
             return result
 
-        issue(k_lds, k_base, k_head, k_s_tok, fx.Int32(0))
+        if const_expr(has_bias):
+            bias_base = fx.Int64(ptrtoint(Bias))
+        if const_expr(alibi):
+            slope = fx.Float32(gload(fx.Int64(ptrtoint(Slopes)), bh, 1, fx.Float32)[0])
+
+        def issue_first():
+            issue(k_lds, k_base, k_head, k_s_tok, tile_at(zero) * BLOCK_N, KL)
+
+        if const_expr(window or padded_k):
+            if n_tiles > 0:
+                issue_first()
+        else:
+            issue_first()
 
         def dma_barrier():
             # gpu.barrier() may drain VMEM. A separate hardware barrier
@@ -330,13 +426,13 @@ def build_dense_fwd(
             m_old = fx.Float32(state[0])
             l_old = fx.Float32(state[1])
             o_acc = [Vec(state[2 + i]) for i in range_constexpr(D_TILES)]
-            tile = fx.Int32(t)
+            tile = tile_at(fx.Int32(t))
             kv0 = tile * BLOCK_N
 
             # K(t) is ready and all waves have finished reading V(t-1).
             rocdl.wait_asyncmark(0)
             dma_barrier()
-            issue(v_lds, v_base, v_head, v_s_tok, kv0)
+            issue(v_lds, v_base, v_head, v_s_tok, kv0, VL)
 
             x = []
             for b in range_constexpr(N_BLK):
@@ -345,15 +441,42 @@ def build_dense_fwd(
                     o, w = QK_STEPS[ks]
                     n = M * w // WAVE
                     r = lm + b * M
-                    k_a = lds_load(k_lds, r * D + lds_col(r, column(o, n)), n)
+                    k_a = lds_load(k_lds, r * D + lds_col(r, column(o, n), KL), n)
                     s = mfma[w](k_a, q_frag[ks], s)
                 for i in range_constexpr(ACC):
                     score = s[i]
                     if const_expr(not FOLD):
                         score = score * c_scale
+                    key = kv0 + h * 4 + b * M + acc_row(i)
+                    if const_expr(has_bias):
+                        idx = (
+                            fx.Int64(batch) * bias_b
+                            + fx.Int64(head) * bias_h
+                            + fx.Int64(imin(q_row, sq - 1)) * bias_q
+                            + fx.Int64(imin(key, sk - 1)) * bias_k
+                        )
+                        score = score + fx.Float32(
+                            gload(bias_base, idx, 1, fx.Float32)[0]
+                        ) * fx.Float32(LOG2E)
+                    if const_expr(alibi):
+                        dist = (
+                            key
+                            if vertical
+                            else fx.Int32(0) - imax(center - key, key - center)
+                        )
+                        score = score + slope * fx.Float32(dist) * fx.Float32(LOG2E)
                     if const_expr(with_mask):
-                        key = kv0 + h * 4 + b * M + acc_row(i)
-                        score = (key < end).select(score, neg_inf)
+                        vis = key < end
+                        if const_expr(window):
+                            inside = key >= center - left
+                            if const_expr(sink_tokens):
+                                inside = inside | (
+                                    (key < n_sink)
+                                    & (q_row < k_len)
+                                    & (left + 1 < k_len)
+                                )
+                            vis = vis & inside
+                        score = vis.select(score, neg_inf)
                     x.append(fx.Float32(score))
 
             # Overlap K(t+1) with softmax and PV. On the final tile
@@ -368,7 +491,8 @@ def build_dense_fwd(
                 k_base,
                 k_head,
                 k_s_tok,
-                imin(tile + 1, tile_hi - 1) * BLOCK_N,
+                tile_at(imin(fx.Int32(t) + 1, n_tiles - 1)) * BLOCK_N,
+                KL,
             )
 
             row_max = x[0]
@@ -407,13 +531,24 @@ def build_dense_fwd(
                 o_acc[dt] = acc
             return [m_new, l_new] + o_acc
 
-        init = [neg_inf, f_zero] + [zero_acc for _ in range_constexpr(D_TILES)]
-        first_edge = full // BLOCK_N
+        start_m, start_l = neg_inf, f_zero
+        if const_expr(has_sink):
+            # The virtual sink contributes once per row to the denominator.
+            start_m = fx.Float32(
+                gload(fx.Int64(ptrtoint(Sink)), head, 1, fx.Float32)[0]
+            ) * fx.Float32(LOG2E)
+            dominant = start_m == fx.Float32(float("inf"))
+            start_m = fx.Float32(dominant.select(f_zero, start_m))
+            start_l = fx.Float32(
+                ((h == 0) & (start_m != neg_inf)).select(fx.Float32(1.0), f_zero)
+            )
+        init = [start_m, start_l] + [zero_acc for _ in range_constexpr(D_TILES)]
+        first_edge = n_full
         for t, state in range(fx.Int32(0), first_edge, fx.Int32(1), init=init):
             main = yield process_tile(state, t, False)
         results = [main[i] for i in range_constexpr(len(init))]
-        if const_expr(causal or not aligned):
-            for t, state in range(first_edge, tile_hi, fx.Int32(1), init=results):
+        if const_expr(MASK):
+            for t, state in range(first_edge, n_tiles, fx.Int32(1), init=results):
                 results = yield process_tile(state, t, True)
         rocdl.wait_asyncmark(0)
         m_fin = fx.Float32(results[0])
@@ -422,12 +557,15 @@ def build_dense_fwd(
         inv = fx.Float32(l_pos.select(fx.Float32(1.0) / l_sum, f_zero))
         if const_expr(dropout_p > 0):
             inv = inv * fx.Float32(1 / (1 - dropout_p))
+        if const_expr(has_sink):
+            inv = fx.Float32(dominant.select(f_zero, inv))
+            m_fin = fx.Float32(dominant.select(fx.Float32(float("inf")), m_fin))
         inv4 = Vec.from_elements([inv], fx.Float32).broadcast_to(4)
 
         o_off = (
             (fx.Int64(batch) * fx.Int64(sq) + fx.Int64(q_row)) * num_heads
             + fx.Int64(head)
-        ) * D
+        ) * DV
         if q_ok:
             for dt in range_constexpr(D_TILES):
                 acc = Vec(results[2 + dt])
@@ -474,22 +612,37 @@ def build_dense_fwd(
         Lse: fx.Pointer,
         Seed: fx.Pointer,
         Rand: fx.Pointer,
+        CuQ: fx.Pointer,
+        CuK: fx.Pointer,
+        Sink: fx.Pointer,
+        Bias: fx.Pointer,
+        Slopes: fx.Pointer,
+        bias_b: fx.Int64,
+        bias_h: fx.Int64,
+        bias_q: fx.Int64,
+        bias_k: fx.Int64,
+        left: fx.Int32,
+        right: fx.Int32,
+        n_sink: fx.Int32,
         sq: fx.Int32,
         sk: fx.Int32,
-        q_s_batch: fx.Int32,
-        k_s_batch: fx.Int32,
-        v_s_batch: fx.Int32,
-        q_s_tok: fx.Int32,
-        q_s_head: fx.Int32,
-        k_s_tok: fx.Int32,
-        k_s_head: fx.Int32,
-        v_s_tok: fx.Int32,
-        v_s_head: fx.Int32,
+        q_s_batch: Stride,
+        k_s_batch: Stride,
+        v_s_batch: Stride,
+        q_s_tok: Stride,
+        q_s_head: Stride,
+        k_s_tok: Stride,
+        k_s_head: Stride,
+        v_s_tok: Stride,
+        v_s_head: Stride,
         num_q_tiles: fx.Int32,
         batch: fx.Int32,
         stream: fx.Stream,
     ):
-        grid = (num_heads, fx.Int64(num_q_tiles), fx.Int64(batch))
+        if const_expr(flat):
+            grid = (fx.Int64(num_q_tiles) * fx.Int64(batch) * num_heads, 1, 1)
+        else:
+            grid = (num_heads, fx.Int64(num_q_tiles), fx.Int64(batch))
         dense_fwd_kernel(
             Q,
             K,
@@ -498,6 +651,18 @@ def build_dense_fwd(
             Lse,
             Seed,
             Rand,
+            CuQ,
+            CuK,
+            Sink,
+            Bias,
+            Slopes,
+            bias_b,
+            bias_h,
+            bias_q,
+            bias_k,
+            left,
+            right,
+            n_sink,
             sq,
             sk,
             q_s_batch,

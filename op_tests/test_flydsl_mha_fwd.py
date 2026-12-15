@@ -1265,7 +1265,7 @@ def test_dense_inference(B, sq, sk, h, hk, d, dtype, causal, lse, dropout_p, lay
     for name, disable in {"flydsl": "0", "ck": "1"}.items():
         with (
             patch.dict(os.environ, {"AITER_DISABLE_FLYDSL_MHA_FWD": disable}),
-            patch.object(mha, "mha_fwd", wraps=mha.mha_fwd) as ck,
+            patch.object(mha, "_mha_fwd_ck", wraps=mha._mha_fwd_ck) as ck,
         ):
             data, us = run_perftest(
                 forward, num_rotate_args=1, num_iters=_ITERS, num_warmup=_WARMUP
@@ -1301,44 +1301,159 @@ def test_dense_inference(B, sq, sk, h, hk, d, dtype, causal, lse, dropout_p, lay
 
 
 def check_dense_routing():
-    """The default route must actually launch FlyDSL. Unsupported calls stay on CK."""
-
+    """Test the default and escape hatches at the actual CK boundary."""
     q, k, v = torch.randn(3, 2, 129, 6, 80, dtype=dtypes.bf16, device="cuda")
     with patch.dict(os.environ):
         os.environ.pop("AITER_DISABLE_FLYDSL_MHA_FWD", None)
-        with patch.object(mha, "mha_fwd", side_effect=AssertionError("unexpected CK")):
-            flash_attn_func(q, k, v)
+        with patch.object(
+            mha, "_mha_fwd_ck", side_effect=AssertionError("unexpected CK")
+        ):
+            flash_attn_func(q, k, v, num_splits=2)
             out, lse = flash_attn_func(q, k[:, :0], v[:, :0], return_lse=True)
             assert out.count_nonzero() == 0 and torch.isposinf(lse).all()
 
-        # Use a sentinel at the dispatch boundary to avoid compiling a CK
-        # instance for each feature combination.
-        sentinel = torch.empty_like(q)
         with patch.object(
-            mha, "mha_fwd", return_value=(sentinel, None, None, None)
+            mha, "_mha_fwd_ck", return_value=(torch.empty_like(q), None, None, None)
         ) as ck:
-
-            def expect_ck(query, **kwargs):
-                ck.reset_mock()
-                flash_attn_func(query, k, v, **kwargs)
+            with patch.object(mha, "get_gfx_runtime", return_value="gfx942"):
+                flash_attn_func(q, k, v)
                 ck.assert_called_once()
+            ck.reset_mock()
+            os.environ["AITER_DISABLE_FLYDSL_MHA_FWD"] = "1"
+            flash_attn_func(q, k, v)
+            ck.assert_called_once()
 
-            expect_ck(q, window_size=(7, 2))
-            expect_ck(q, sink_ptr=torch.ones(6, device=q.device))
-            expect_ck(q, bias=q.new_zeros((1, 6, 129, 129)))
-            expect_ck(q, alibi_slopes=torch.ones(6, device=q.device))
-            expect_ck(
-                q,
-                cu_seqlens_q=torch.tensor(
-                    [0, 129, 258], device=q.device, dtype=torch.int32
-                ),
+
+def check_dense_training(alibi, compiled):
+    """Exercise combined features and differentiate an independent fp32 softmax."""
+    torch.manual_seed(17)
+    b, h, hk, sq, sk, d, dv = 2, 4, 2, 43, 79, 64, 40
+    device = torch.device("cuda")
+    dtype = torch.float16
+
+    def view(shape):
+        # Misaligned base and non-vector row strides, including the backward inputs.
+        return torch.randn(*shape[:-1], shape[-1] + 1, device=device, dtype=dtype)[
+            ..., 1:
+        ].requires_grad_()
+
+    q, k, v = view((b, sq, h, d)), view((b, sk, hk, d)), view((b, sk, hk, dv))
+    sink = torch.linspace(-1, 3, h, device=device, requires_grad=True)
+    bias = (
+        None
+        if alibi
+        else torch.randn(sq, sk, device=device, dtype=dtype, requires_grad=True)
+    )
+    slopes = (
+        torch.linspace(0.01, 0.1, b * h, device=device).view(b, h).requires_grad_()
+        if alibi
+        else None
+    )
+    cuq = torch.tensor([0, 43, 72], device=device, dtype=torch.int32)
+    cuk = torch.tensor([0, 79, 133], device=device, dtype=torch.int64)
+
+    def train(q, k, v, bias, slopes, sink):
+        return flash_attn_func(
+            q,
+            k,
+            v,
+            bias=bias,
+            alibi_slopes=slopes,
+            sink_ptr=sink,
+            dropout_p=0.25,
+            window_size=(13, 4, 3),
+            cu_seqlens_q=cuq,
+            cu_seqlens_kv=cuk,
+            return_lse=True,
+            return_attn_probs=True,
+        )
+
+    if compiled:
+        train = torch.compile(train, fullgraph=True)
+    inputs = (q, k, v, bias, slopes, sink)
+    out, lse, rand = train(*inputs)
+    do = torch.randn_like(out)
+    out.backward(do)
+    ref = [None if x is None else x.detach().float().requires_grad_() for x in inputs]
+    qr, kr, vr, br, ar, sr = ref
+    score = (
+        qr.transpose(1, 2)
+        @ kr.repeat_interleave(h // hk, 2).permute(0, 2, 3, 1)
+        * d**-0.5
+    )
+    i = torch.arange(sq, device=device)[None, None, :, None]
+    j = torch.arange(sk, device=device)[None, None, None, :]
+    qlen = cuq.diff()[:, None, None, None]
+    klen = cuk.diff()[:, None, None, None]
+    center = i + klen - qlen
+    visible = (j < klen) & (j <= center + 4) & ((j >= center - 13) | (j < 3))
+    if alibi:
+        score = score - ar[:, :, None, None] * (j - center).abs()
+    else:
+        score = score + br
+    scores = torch.cat(
+        [
+            score.masked_fill(~visible, -torch.inf),
+            sr[None, :, None, None].expand(b, -1, sq, 1),
+        ],
+        -1,
+    )
+    expected_lse = scores.logsumexp(-1).masked_fill((i >= qlen).squeeze(-1), -torch.inf)
+    p = scores.softmax(-1)[..., :sk].masked_fill(i >= qlen, 0.0)
+    p = p * (ck_randval_to_dropout_mask(rand, 0.25) >= 0) / 0.75
+    expected = (p @ vr.repeat_interleave(h // hk, 2).transpose(1, 2)).transpose(1, 2)
+    expected.backward(do.float())
+    assert checkAllclose(expected_lse, lse, rtol=1e-3, atol=1e-3) == 0
+    assert checkAllclose(expected, out.float(), rtol=1e-3, atol=1e-3) == 0
+    for name, a, r in zip(("Q", "K", "V", "bias", "ALiBi", "sink"), inputs, ref):
+        if a is not None:
+            assert a.grad is not None
+            assert (
+                checkAllclose(
+                    r.grad, a.grad.float(), rtol=1e-2, atol=4e-3, msg=f"d{name}"
+                )
+                == 0
             )
-            expect_ck(q.new_empty(q.numel() + 1)[1:].view_as(q))
-            expect_ck(q.detach().requires_grad_(), dropout_p=0.1, return_lse=True)
-            with patch(
-                "aiter.jit.utils.chip_info.get_gfx_runtime", return_value="gfx942"
-            ):
-                expect_ck(q)
+
+
+def check_direct_dense():
+    """Preallocated non-contiguous output and the low-level four-tensor ABI."""
+    q = torch.randn(2, 33, 6, 80, device="cuda", dtype=dtypes.bf16)
+    k = torch.randn(2, 70, 2, 80, device=q.device, dtype=q.dtype)
+    v = torch.randn(2, 70, 2, 48, device=q.device, dtype=q.dtype)
+    scale = 80**-0.5
+
+    def call(q, k, v, out):
+        return aiter.mha_fwd(q, k, v, 0.0, scale, False, 7, 3, 0, True, False, out=out)
+
+    ref, ref_lse = run_torch_batch(q, k, v, scale, False, True, None, (7, 3))
+    for fn in (call, torch.compile(call, fullgraph=True)):
+        storage = q.new_full((2, 33, 6, 49), torch.nan)
+        out = storage[..., 1:]
+        result, lse, rand, state = fn(q, k, v, out)
+        assert result.data_ptr() == out.data_ptr() and storage[..., 0].isnan().all()
+        assert state.shape == (2,) and state.dtype == torch.int64 and rand.numel() == 0
+        assert checkAllclose(ref, result.float(), rtol=2e-2, atol=1e-2) == 0
+        assert checkAllclose(ref_lse, lse, rtol=1e-3, atol=1e-3) == 0
+    # Direct dropout backward must replay the returned state without a mask tensor.
+    gen = torch.Generator(device=q.device).manual_seed(121)
+    y, lse, rand, state = aiter.mha_fwd(
+        q, k, v, 0.25, scale, False, -1, -1, 0, True, True, gen=gen
+    )
+    gen.manual_seed(121)
+    again, _, empty, replay = aiter.mha_fwd(
+        q, k, v, 0.25, scale, False, -1, -1, 0, True, False, gen=gen
+    )
+    assert torch.equal(state, replay) and torch.equal(again, y) and empty.numel() == 0
+    dout = torch.randn_like(y)
+    actual = aiter.mha_bwd(
+        dout, q, k, v, y, lse, 0.25, scale, False, -1, -1, True, rng_state=state
+    )
+    inputs = [x.float().requires_grad_() for x in (q, k, v)]
+    ref = run_torch_batch(*inputs, scale, False, False, None, (-1, -1), 0.25, rand)
+    ref.backward(dout.float())
+    for x, g in zip(inputs, actual[:3]):
+        assert checkAllclose(x.grad, g.float(), rtol=2e-2, atol=1e-2) == 0
 
 
 def check_dense_graph_replay():
@@ -1390,7 +1505,18 @@ def check_dense_inference():
         os.environ, {"AITER_ENABLE_FMHA_OPUS": "0", "AITER_DISABLE_FLYDSL_MHA_FWD": "0"}
     ):
         check_dense_routing()
-        check_dense_graph_replay()
+        with (
+            patch.object(
+                mha, "_mha_fwd_ck", side_effect=AssertionError("unexpected CK forward")
+            ),
+            patch.object(
+                mha, "_mha_bwd_ck", side_effect=AssertionError("unexpected CK backward")
+            ),
+        ):
+            check_dense_graph_replay()
+            check_direct_dense()
+            check_dense_training(alibi=False, compiled=True)
+            check_dense_training(alibi=True, compiled=False)
         rows = [test_dense_inference(2, *case) for case in cases]
     summarize("Dense forward on gfx950", rows)
 
