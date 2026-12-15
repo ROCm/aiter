@@ -81,9 +81,9 @@ SPIN_MAX = 1 << 22
 # smaller sort blocks would share scale cache lines (see the module docstring).
 MIN_SORT_BLOCK = 32
 # workgroups per CU the fused kernel's LDS allows
-OCC = int(os.environ.get("AITER_MOE_FUSED_S12_OCC", "3"))
-# fuse calls of at most this many tokens
-MAX_ROWS = int(os.environ.get("AITER_MOE_FUSED_S12_MAX_ROWS", "512"))
+OCC = 3
+# fuse calls of at most this many tokens (measured up to 512)
+MAX_ROWS = 512
 G2_KEY = (
     "BM",
     "BN",

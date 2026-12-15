@@ -78,12 +78,8 @@ ENV_NOT_CODE = frozenset(
         # its own factory arguments (v41_shared, its tile, shared_add).
         "AITER_MEGA_SHARED_IN",
         "AITER_MEGA_SHARED_PLAN",
-        # moe_fused_s12.py: whether and for how many tokens fused_moe fuses
-        # stage 1 and 2 (host side), and the occupancy of the fused kernel,
-        # which FlyDSL's own cache keys by it (not an AOT entry).
+        # moe_fused_s12.py: whether fused_moe fuses stage 1 and 2 (host side).
         "AITER_MOE_FUSED_S12",
-        "AITER_MOE_FUSED_S12_MAX_ROWS",
-        "AITER_MOE_FUSED_S12_OCC",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
