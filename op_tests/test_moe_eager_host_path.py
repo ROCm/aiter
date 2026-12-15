@@ -5,12 +5,13 @@
 fused_moe_ is registered with torch_compile_guard(direct_eager=True), so a
 plain eager call runs its body (the kernel plugin route) without the torch.ops
 dispatch. The sweep runs each case both ways, "eager" and "op" (the direct call
-switched off with call_eager_bodies_directly), checks them bit for bit against
-each other and against the torch reference, and times them. The checks before
-it cover the path a fused_moe call takes, which bind decides it and what its
-body receives, the profiler event, torch.compile, CUDA graph capture and the
-Opus sort workspace size. op_tests/test_eager_direct.py covers the direct-call
-rule itself.
+switched off with calling_eager_bodies_directly), checks them bit for bit
+against each other and within a row tolerance against the torch reference, and
+times them. The checks before it cover the path a fused_moe call takes, the
+bind that decides it and what its body receives, the profiler event,
+torch.compile, CUDA graph capture, the Opus sort workspace size, and that each
+of the size's three callers asks for it once per shape.
+op_tests/test_eager_direct.py covers the direct-call rule itself.
 
 The MoE kernels add the top-k contributions with atomics, so two calls are not
 bitwise equal in general. With one nonzero top-k weight per token (the others
@@ -22,8 +23,8 @@ import contextlib
 import enum
 import inspect
 import itertools
-import operator
 import time
+from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
@@ -32,8 +33,11 @@ import torch
 import aiter
 import aiter.fused_moe as fm
 from aiter import ActivationType, QuantType, dtypes
-from aiter.jit.utils import torch_guard
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.torch_guard import (
+    calling_eager_bodies_directly,
+    is_direct_call_event,
+)
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import benchmark, run_perftest
 
@@ -154,34 +158,18 @@ def test_row_err():
         assert _row_err(ref, bad) == float("inf")
 
 
-@contextlib.contextmanager
-def _original_path():
-    """The op dispatch, as when the call is not plain eager."""
-    previous = torch_guard.call_eager_bodies_directly(False)
-    try:
-        yield
-    finally:
-        torch_guard.call_eager_bodies_directly(previous)
-
-
-def _direct(event):
-    """Whether a profiler event is a direct call's: marked direct_eager (the
-    profiler records the mark with record_shapes), or a user annotation where
-    torch records no inputs for a scope."""
-    marked = (getattr(event, "kwinputs", None) or {}).get("direct_eager")
-    return bool(marked) or bool(getattr(event, "is_user_annotation", False))
-
-
 def _fused_moe_events(fn):
-    """The profiler's `aiter::fused_moe_` events while `fn()` runs, as `_direct`
-    flags: a dispatched op is a dispatcher event (False), a direct call an event
-    under the op's name marked direct_eager (True)."""
+    """The profiler's `aiter::fused_moe_` events while `fn()` runs, as
+    `is_direct_call_event` flags: a dispatched op is a dispatcher event (False),
+    a direct call an event under the op's name marked direct_eager (True)."""
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CPU], record_shapes=True
     ) as p:
         fn()
         torch.cuda.synchronize()
-    return [_direct(e) for e in p.events() if e.name == "aiter::fused_moe_"]
+    return [
+        is_direct_call_event(e) for e in p.events() if e.name == "aiter::fused_moe_"
+    ]
 
 
 def _host_us(fn, iters=50):
@@ -207,7 +195,7 @@ def test_fused_moe_host_path(quant_type, tokens, ep, pad):
     def run():
         return _call(quant_type, x, w, ids, mask, ntok)
 
-    with _original_path():
+    with calling_eager_bodies_directly(False):
         ref = run().clone()
     eager = run().clone()
     torch.cuda.synchronize()
@@ -228,8 +216,8 @@ def test_fused_moe_host_path(quant_type, tokens, ep, pad):
     nbytes += 2 * rows * D * x.element_size()
     # Names instead of the enum's int and pandas' NaN in the table.
     ret = {"quant_type": str(quant_type), "pad": str(pad), "gfx": get_gfx_runtime()}
-    for name, path in (("op", _original_path), ("eager", contextlib.nullcontext)):
-        with path():
+    for name in ("op", "eager"):
+        with calling_eager_bodies_directly(name != "op"):
             out, us = run_perftest(run)
             host_us = _host_us(run)
         err = _row_err(out[:rows], expected)
@@ -251,7 +239,7 @@ def test_plain_calls_run_the_body_under_one_profiler_event():
     inputs = _routes(300, True, seed=64)
     _call(qt, *inputs)
     assert _fused_moe_events(lambda: _call(qt, *inputs)) == [True]
-    with _original_path():
+    with calling_eager_bodies_directly(False):
         assert _fused_moe_events(lambda: _call(qt, *inputs)) == [False]
     converted = _fused_moe_events(lambda: _call(qt, *inputs, doweight_stage1=0))
     assert converted == [False]
@@ -278,33 +266,20 @@ _CONVERTED = (
 )
 
 
-def _same_call(fast, slow):
-    """Whether two binds' decisions on a call agree: both run it directly, with
-    the same body arguments and recorded values, object for object."""
-    if not (fast and slow):
-        return False
-    (fast_args, fast_kwargs, fast_values), (args, kwargs, values) = fast, slow
-    return (
-        len(fast_args) == len(args)
-        and all(map(operator.is_, fast_args, args))
-        and fast_kwargs.keys() == kwargs.keys()
-        and all(fast_kwargs[k] is kwargs[k] for k in kwargs)
-        and len(fast_values) == len(values)
-        and all(map(operator.is_, fast_values, values))
-    )
-
-
 def test_direct_call_only_with_the_schema_scalar_types():
     """fused_moe_'s schema covers every parameter with a type a call can match,
-    so its direct call is reachable and it gets a generated bind, which decides
-    as plain_call does: the scalars the schema converts, and None for a tensor
-    that is not optional, keep the dispatch."""
+    so its direct call is reachable through the bind generated for it, which
+    dispatches the scalars the schema converts and None for a tensor that is
+    not optional."""
     eager_args = fm.fused_moe_._eager_args
-    params = inspect.signature(fm.fused_moe_).parameters
-    assert eager_args.params == tuple(params)
-    assert set(eager_args.tensors) | set(eager_args.scalars) == set(params)
+    params = tuple(inspect.signature(fm.fused_moe_).parameters)
+    assert eager_args.params == params
+    assert {params[i] for i in eager_args.tensor_at + eager_args.scalar_at} == set(
+        params
+    )
     assert all(eager_args.exact)  # every scalar can take the direct call
-    assert eager_args.fast is not None
+    bind = eager_args.bind
+    assert bind is not None
     x = torch.zeros(2, device=DEV)
     exact = {
         "hidden_states": x,
@@ -320,18 +295,15 @@ def test_direct_call_only_with_the_schema_scalar_types():
         "quant_type_a": None,
         "post_gemm2_rms_eps": 1e-6,
     }
-    # plain_call first: it records the tensor type the generated bind reads.
-    slow = eager_args.plain_call((), exact)
-    assert _same_call(eager_args.fast(**exact), slow)
+    assert bind(**exact)
     for kwargs in [k for k, _ in _CONVERTED] + [{"w1": None}]:
-        assert eager_args.plain_call((), exact | kwargs) is None, kwargs
-        assert eager_args.fast(**(exact | kwargs)) is False, kwargs
+        assert bind(**(exact | kwargs)) is False, kwargs
 
 
 def test_the_fused_moe_call_takes_the_generated_bind():
-    """The call fused_moe() makes (every argument by keyword, enums as their
-    values) is decided by the bind generated for fused_moe_, as plain_call
-    decides it, rather than left to plain_call."""
+    """The bind generated for fused_moe_ runs the call fused_moe() makes (every
+    argument by keyword, enums as their values) directly, and records the very
+    objects that call passed."""
     eager_args = fm.fused_moe_._eager_args
     calls = []
 
@@ -343,8 +315,10 @@ def test_the_fused_moe_call_takes_the_generated_bind():
     with mock.patch.object(fm, "fused_moe_", record):
         _call(QuantType.per_Token, *inputs)
     ((args, kwargs),) = calls
-    slow = eager_args.plain_call(args, kwargs)
-    assert _same_call(eager_args.fast(*args, **kwargs), slow)
+    call = eager_args.bind(*args, **kwargs)
+    assert call, "the call fused_moe() makes dispatches"
+    values = dict(zip(eager_args.params, call[2]))
+    assert all(values[name] is value for name, value in kwargs.items())
 
 
 def test_fused_moe_body_gets_the_schema_types():
@@ -421,6 +395,77 @@ def test_cuda_graph_capture_and_replay():
     assert torch.equal(out, ref)
 
 
+@contextlib.contextmanager
+def _workspace_queries():
+    """The calls of moe_sorting_opus_get_workspace_size under every name a
+    caller can reach it by (the package, its module, the NVFP4 module's import),
+    with nothing kept from earlier cases."""
+    from aiter.ops import moe_nvfp4, moe_sorting_opus
+
+    name = "moe_sorting_opus_get_workspace_size"
+    real = getattr(moe_sorting_opus, name)
+    calls = []
+
+    def query(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    moe_sorting_opus._kept_workspace_bytes.cache_clear()
+    try:
+        with contextlib.ExitStack() as stack:
+            for owner in (aiter, moe_sorting_opus, moe_nvfp4):
+                stack.enter_context(mock.patch.object(owner, name, query))
+            yield calls
+    finally:
+        moe_sorting_opus._kept_workspace_bytes.cache_clear()
+
+
+def test_moe_sort_asks_the_workspace_size_once():
+    """The moev2 Opus sort takes its workspace size from the memo: two identical
+    sorts ask the query once."""
+    from aiter.moev2.segments import sort as moev2_sort
+
+    _, w, ids, _ = _routes(300, False, seed=81)
+    with _workspace_queries() as calls:
+        for _ in range(2):
+            moev2_sort._moe_sorting_impl(
+                ids, w, E, D, dtypes.bf16, 32, None, None, 0, use_opus=True
+            )
+    assert len(calls) == 1, calls
+
+
+def test_gfx942_block_scale_sort_asks_the_workspace_size_once():
+    """So does the sort of the gfx942 FlyDSL block-scale pipelines."""
+    from aiter.ops.flydsl import fused_moe_gfx942
+
+    _, w, ids, _ = _routes(300, False, seed=82)
+    problem = SimpleNamespace(batch=ids.shape[0], experts=E, topk=TOPK)
+    with _workspace_queries() as calls:
+        for _ in range(2):
+            fused_moe_gfx942._sort_block_scale(ids, w, problem, 32, None)
+    assert len(calls) == 1, calls
+
+
+def test_nvfp4_fallback_sort_asks_the_workspace_size_once():
+    """So does the NVFP4 MoE's fallback sort. Its kernel choice and GEMMs are
+    stubbed, so the case runs on any arch; the sort itself runs."""
+    from aiter.ops import moe_nvfp4
+
+    x, w, ids, _ = _routes(300, False, seed=83)
+    weights = SimpleNamespace(
+        E=E, H=D, I=INTER, w13=x, s13=None, g13=None, w2=None, s2=None, g2=None
+    )
+    kernels = ({"m_tiles": 2}, {"reduce": False})
+    with (
+        mock.patch.object(moe_nvfp4, "_pick", lambda *_a, **_k: kernels),
+        mock.patch.object(moe_nvfp4, "_gemm", lambda *_a, **_k: None),
+        _workspace_queries() as calls,
+    ):
+        for _ in range(2):
+            moe_nvfp4.moe_nvfp4(weights, x, ids, w, fallback=True)
+    assert len(calls) == 1, calls
+
+
 def test_workspace_size_is_the_ops():
     dev = torch.cuda.current_device()
     for policy, tokens, (experts, topk) in itertools.product(
@@ -489,6 +534,9 @@ def main():
         test_torch_compile_keeps_the_custom_op,
         test_cuda_graph_capture_and_replay,
         test_workspace_size_is_the_ops,
+        test_moe_sort_asks_the_workspace_size_once,
+        test_gfx942_block_scale_sort_asks_the_workspace_size_once,
+        test_nvfp4_fallback_sort_asks_the_workspace_size_once,
     ]
     for check in checks:
         check()

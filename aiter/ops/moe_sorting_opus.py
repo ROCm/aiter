@@ -2,7 +2,6 @@
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
-import os
 
 import torch
 
@@ -43,12 +42,12 @@ def moe_sorting_opus_workspace_bytes(
     """``moe_sorting_opus_get_workspace_size``, asked once per arguments: host
     arithmetic on them and on the device's arch that costs a full op call.
 
-    An AOT dry run answers the query itself (it launches no sort), so under
-    COMPILE_ONLY the size is neither kept nor read from what a real call kept:
-    a kept dry-run answer would leave a real sort without its workspace. The
-    current device (a negative ``device_id``) is not kept either.
+    An AOT dry run answers the query itself (it launches no sort), so
+    ``aiter.aot.flydsl.dry_run`` clears what is kept on entry and exit: a kept
+    dry-run answer would leave a real sort without its workspace. The current
+    device (a negative ``device_id``) is not kept.
     """
-    if device_id < 0 or "COMPILE_ONLY" in os.environ:
+    if device_id < 0:
         return _ask_workspace_bytes(
             tokens, num_experts, topk, dispatch_policy, device_id
         )

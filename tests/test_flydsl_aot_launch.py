@@ -813,11 +813,12 @@ def test_gfx942_moe_keeps_no_buffer_or_device_value_of_a_dry_run(monkeypatch):
 def test_opus_sort_keeps_no_workspace_size_of_a_dry_run(monkeypatch):
     """The Opus sort's workspace size is kept per shape and device, for the MoE
     sort, the gfx942 block-scale 32/64-row pipelines and the NVFP4 fallback. An
-    AOT dry run answers that query itself (0: it launches no sort); a size first
-    asked for there must not be kept, or the real sort of the same shape would
-    get no workspace, and a dry run takes its own answer even when a real call
-    kept one."""
+    AOT dry run answers that query itself (0: it launches no sort) and clears
+    what is kept on entry and exit: inside it a dry run takes its own answer
+    even when a real call kept one, and after it a size asked for there is not
+    kept for the real sort of the same shape, which would get no workspace."""
     import aiter
+    from aiter.aot.flydsl.dry_run import dry_run
     from aiter.ops import moe_sorting_opus
 
     answer = [4096]
@@ -830,26 +831,23 @@ def test_opus_sort_keeps_no_workspace_size_of_a_dry_run(monkeypatch):
     monkeypatch.setattr(aiter, "moe_sorting_opus_get_workspace_size", workspace_size)
     moe_sorting_opus._kept_workspace_bytes.cache_clear()
     workspace_bytes = aiter.moe_sorting_opus_workspace_bytes
-    shape = (2048, 128, 8, 0, 0)
+    shape, other = (2048, 128, 8, 0, 0), (1024, 128, 8, 0, 0)
     try:
-        answer[0] = 0
-        monkeypatch.setenv("COMPILE_ONLY", "1")
-        assert workspace_bytes(*shape) == 0
-        monkeypatch.delenv("COMPILE_ONLY")
+        assert workspace_bytes(*shape) == 4096
+        assert workspace_bytes(*shape) == 4096
+        assert len(asked) == 1  # kept for the device
+        answer[0] = 0  # what the replays' query answers
+        with dry_run("gfx942", 80):
+            assert workspace_bytes(*shape) == 0  # not the real call's
+            assert workspace_bytes(*other) == 0
         answer[0] = 4096
         assert workspace_bytes(*shape) == 4096  # not the dry run's
-        assert workspace_bytes(*shape) == 4096
-        assert len(asked) == 2  # kept for the device
-        answer[0] = 0
-        monkeypatch.setenv("COMPILE_ONLY", "1")
-        assert workspace_bytes(*shape) == 0  # the dry run's own
-        monkeypatch.delenv("COMPILE_ONLY")
-        assert workspace_bytes(*shape) == 4096  # still the kept one
-        assert asked == [shape] * 3
+        assert workspace_bytes(*other) == 4096
+        assert asked == [shape, shape, other, shape, other]
         # The current device may change between calls.
-        assert workspace_bytes(2048, 128, 8, 0, -1) == 0
-        assert workspace_bytes(2048, 128, 8, 0, -1) == 0
-        assert asked[3:] == [(2048, 128, 8, 0, -1)] * 2
+        assert workspace_bytes(2048, 128, 8, 0, -1) == 4096
+        assert workspace_bytes(2048, 128, 8, 0, -1) == 4096
+        assert asked[5:] == [(2048, 128, 8, 0, -1)] * 2
     finally:
         moe_sorting_opus._kept_workspace_bytes.cache_clear()
 
