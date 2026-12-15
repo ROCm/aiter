@@ -408,7 +408,12 @@ def _watcher(original, what: str, build: bool):
     from flydsl.utils import env as fly_env
 
     # The compile runs under FlyDSL's artifact lock, which a replay would
-    # wait for: it only reads what the trace before it settled.
+    # wait for: it only reads what the trace before it settled. The trace
+    # (JitFunction._trace, FlyDSL 0.5.x) holds no file lock: it runs before
+    # the artifact lookup and compile_lock, inside a thread-local MLIR
+    # context, and under ktrace's in-process name lock only with ktrace on,
+    # where other threads' traces wait for the replay as well. The replay is
+    # a process of its own and takes none of these.
     settle = not build
 
     @functools.wraps(original)
