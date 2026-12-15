@@ -394,9 +394,9 @@ def _verdict(error: BaseException) -> str:
     return _FAILED
 
 
-def _replay_point(m=None, only=None, share=None) -> dict:
-    """Replay at ``m``: name its entries, or build ``only`` / a ``share``."""
-    from aiter.aot.flydsl.aot_cache import build_only, build_share, requested_entries
+def _replay_point(m=None, only=None) -> dict:
+    """Replay at ``m``: name its entries, or build ``only``."""
+    from aiter.aot.flydsl.aot_cache import build_only, requested_entries
     from aiter.aot.flydsl.call_signature import resolve
     from aiter.aot.flydsl.dry_run import dry_run
     from aiter.aot.flydsl.replay import requested_kernels
@@ -405,9 +405,7 @@ def _replay_point(m=None, only=None, share=None) -> dict:
     device = dict(signature.device)
     result = {"m": m, "compile_time": None}
     started = time.time()
-    if share is not None:
-        collect = build_share(*share)
-    elif only is not None:
+    if only is not None:
         collect = build_only({tuple(item) for item in only})
     else:
         collect = requested_entries()
@@ -447,7 +445,7 @@ def _replay_point(m=None, only=None, share=None) -> dict:
     result["entries"] = sorted(list(e) for e in (entries or ()))
     result["absent"] = sorted(list(e) for e in getattr(entries, "absent", ()))
     result["compile_time"] = time.time() - started
-    if only is not None or share is not None:
+    if only is not None:
         result.update(_worker_deps())  # a worker of its own
     return result
 
@@ -567,25 +565,6 @@ def _absent(named: dict) -> dict:
     return first
 
 
-_INSTANCE_SHARES = 32
-
-
-def _build_instance() -> dict:
-    """Build an instance entry: workers each make it and build a share."""
-    shares = get_max_workers(_INSTANCE_SHARES, "fork")
-    jobs = [{"share": [index, shares]} for index in range(shares)]
-    named = {"m": None, "entries": set(), "kernels": [], "compile_time": 0.0}
-    for result in run_jobs_parallel(_replay_point, jobs):
-        if result.get("compile_time") is None:
-            result = {"error": "a share's worker failed", "fatal": True}
-        _merge_deps(result)
-        if "error" in result:
-            named.update(error=result["error"], fatal=result.get("fatal", False))
-        named["entries"].update(map(tuple, result.get("entries", ())))
-    named["entries"] = sorted(named["entries"])
-    return {None: named}
-
-
 def _set_probe_answers(probes) -> None:
     _PROBE_ANSWERS.clear()
     _PROBE_ANSWERS.update(
@@ -641,11 +620,14 @@ def _read_tables() -> set:
 
 
 def _replay(signature, entry) -> bool:
+    # The captured M first (an instance has none), here: workers inherit
+    # what it loaded. Then, for a function, every M the runtime may tell
+    # apart, until no new table is read.
+    captured_m = signature.m if entry.kind != "instance" else None
+    named = {captured_m: _replay_point(captured_m)}
+    _note_deps()
+    capped = False
     if entry.kind != "instance":
-        # The captured M first, here: workers inherit what it loaded. Then
-        # every M the runtime may tell apart, until no new table is read.
-        named = {signature.m: _replay_point(signature.m)}
-        _note_deps()
         tables: set = set()
         while True:
             read = _read_tables()
@@ -670,33 +652,27 @@ def _replay(signature, entry) -> bool:
                 flush=True,
             )
             named.update(_name_points(new))
-        absent = None
         capped = not _bisect_points(named)
-    else:
-        _note_deps()
-        named, absent, capped = _build_instance(), {}, False
     fatal = [r for r in named.values() if r.get("fatal")]
-    captured = named.get(signature.m if entry.kind != "instance" else None)
-    if captured is not None and "error" in captured and not captured.get("fatal"):
+    captured = named[captured_m]
+    if "error" in captured and not captured.get("fatal"):
         fatal.append(captured)
     refused = Counter(
         r["error"] for r in named.values() if "error" in r and not r.get("fatal")
     )
     covered = {tuple(e) for r in named.values() for e in r.get("entries", ())}
-    if absent is None:
-        absent = _absent(named)
+    absent = _absent(named)
     print(
         f"[aiter] FlyDSL call replay: {len(named)} token counts, "
         f"{len(covered)} entries, {len(absent)} to build "
         f"({time.time() - _STARTED[0]:.1f} s)",
         flush=True,
     )
-    # Build each absent entry once, then name one M per distinct request set
-    # (and the builders) again: what is still absent is built again.
+    # Build each absent entry once, in a worker of its own, then name one M
+    # per distinct request set (and the builders') again: what is still
+    # absent fails the replay.
     errors = []
-    for _ in range(3):
-        if not absent:
-            break
+    if absent:
         builds = [
             {"m": m, "only": [list(e)]} for e, m in sorted(absent.items(), key=repr)
         ]

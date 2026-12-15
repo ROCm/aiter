@@ -231,40 +231,22 @@ def take_export_failures() -> list:
     return failures
 
 
-# Under ``build_share``: (index, count, {entry: order}); ``build_only``:
-# ("only", entries).
-_share: tuple | None = None
-
-
-@contextlib.contextmanager
-def build_share(index: int, count: int):
-    """Build only the ``index``-th of every ``count`` distinct entries the
-    prebuilds under it request (in request order); only name the others.
-    ``count`` workers replaying one job so build each entry once."""
-    global _share
-    if not 0 <= index < count:
-        raise ValueError(f"share {index} of {count}")
-    if _share is not None:
-        raise RuntimeError("build_share() does not nest")
-    _share = (index, count, {})
-    try:
-        yield _share[2]  # the entries requested, as (cache name, digest) pairs
-    finally:
-        _share = None
+# Under ``build_only``: the entries to build.
+_only: frozenset | None = None
 
 
 @contextlib.contextmanager
 def build_only(entries):
     """Build only ``entries`` ((cache name, digest) pairs); only name the
     others."""
-    global _share
-    if _share is not None:
+    global _only
+    if _only is not None:
         raise RuntimeError("build_only() does not nest")
-    _share = ("only", frozenset(entries))
+    _only = frozenset(entries)
     try:
         yield None
     finally:
-        _share = None
+        _only = None
 
 
 def aot_cache_mode() -> str:
@@ -1285,10 +1267,10 @@ class FlyDSLAotCache:
         runtime's warm-up of an op) skips that launch for an entry already
         on disk: most rows of a tuned table request a kernel another row
         built, and the launch would trace it again. Under
-        ``requested_entries`` the entry is only named, as is one of another
-        worker's share under ``build_share``.
+        ``requested_entries`` the entry is only named, as is one outside
+        ``build_only``.
         """
-        if _requested is not None or _share is not None:
+        if _requested is not None or _only is not None:
             filed = True
             try:
                 entry = self._disk_key(key, args)
@@ -1305,14 +1287,8 @@ class FlyDSLAotCache:
                 if found is None:
                     _requested.absent.add((self.name, entry))
                 return
-            if _share[0] == "only":
-                if (self.name, entry) not in _share[1]:
-                    return
-            else:
-                index, count, seen = _share
-                order = seen.setdefault((self.name, entry), len(seen))
-                if order % count != index:  # another worker's share
-                    return
+            if (self.name, entry) not in _only:
+                return
         with self._lock:
             # The export first: its compile is also the compile-only launch.
             if _MODE != "0" and _load_module is not None and not self._jit_only:
