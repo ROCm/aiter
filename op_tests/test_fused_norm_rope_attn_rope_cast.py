@@ -1787,6 +1787,12 @@ def check_wide_decode(heads, tokens, position_dtype):
     ]
     indices[: live.numel()].copy_(live)
     args["kv_indptr_prefix"][1:].copy_(lengths.cumsum(0))
+    if tokens == 528 and heads in (32, 128):
+        # Capacity per query is an average. Borrow from adjacent rows to
+        # exercise both live ranges beyond the 512/128 index cache limits.
+        ptr = args["kv_indptr_prefix"]
+        ptr[43] = ptr[42] + 513  # Rows 42 and 43 have 511 entries each.
+        args["kv_indptr_extend"][1] += 1
     expected = run_torch(args)
 
     prefix = args["kv_indptr_prefix"]
@@ -3046,8 +3052,27 @@ def run_contract_checks():
             [
                 (
                     "heads,tokens",
-                    [(32, t) for t in (64, 65, 128, 129, 256, 257, 264, 513, 528, 769)]
-                    + [(128, t) for t in (256, 257, 512, 513, 576, 640, 641)]
+                    [
+                        (32, t)
+                        for t in (
+                            64,
+                            65,
+                            128,
+                            129,
+                            255,
+                            256,
+                            257,
+                            264,
+                            512,
+                            513,
+                            528,
+                            576,
+                            640,
+                            768,
+                            769,
+                        )
+                    ]
+                    + [(128, t) for t in (256, 257, 512, 513, 528, 576, 640, 641)]
                     + [
                         (64, t)
                         for t in (

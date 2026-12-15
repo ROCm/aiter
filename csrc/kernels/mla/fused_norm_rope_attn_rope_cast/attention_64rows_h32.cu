@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-#include "attention_64rows.cuh"
+#include "attention_64rows_wide.cuh"
 
 hipError_t run_fused_norm_rope_attn_rope_cast_fwd_h16(const FusedNormRopeAttnRopeCastParams& args,
                                                       hipStream_t stream);
@@ -48,22 +48,18 @@ __global__ __launch_bounds__(256, 1) void h32_compact_tail_forward(FusedNormRope
 {
 #if defined(__gfx950__)
     using namespace fused_norm_rope_attn_rope_cast_fwd;
-    using Whole = FusedNormRopeAttnRopeCastConfig<true, 0, 32, 32, true, false, true>;
-    using Part  = FusedNormRopeAttnRopeCastConfig<true, 0, 32, 32>;
-    static_assert(Whole::smem_bytes() == Part::smem_bytes());
-    __shared__ __align__(16) char smem[Whole::smem_bytes() + 2 * 68 * sizeof(int)];
-    specialize_heads<32>(a);
+    using Part = FusedNormRopeAttnRopeCastConfig<true, 4, 32, 32>;
+    static_assert(WideQuery<32>::smem_bytes() == Part::smem_bytes());
+    __shared__ __align__(16) char smem[wide_smem_bytes<32>];
     const int chunk = bulk / 4;
     if(blockIdx.x < chunk)
     {
         // Each split plane owns distinct whole queries before its tail slices.
         const int token = blockIdx.z * chunk + blockIdx.x;
-        if(indices_valid<Whole>(a, token))
-            fused_norm_rope_attn_rope_cast_fwd_impl<Whole, false, true>(a, smem, token);
-        else
-            fused_norm_rope_attn_rope_cast_fwd_impl<Whole, true>(a, smem, token);
+        run_cached_work_item<32>(a, smem, token);
         return;
     }
+    apply_wide_query_contract<32>(a);
     const int token = bulk + blockIdx.x - chunk;
     if(empty_decode_row(a, token))
     {
@@ -99,4 +95,10 @@ hipError_t launch_h32_compact_tail(const FusedNormRopeAttnRopeCastParams& args,
     tail.output_q_ptr += int64_t(bulk) * 32 * 512;
     tail.output_s_ptr += int64_t(bulk) * 32 * 16;
     return reduce_h32_compact_tail(tail, stream);
+}
+
+hipError_t launch_h32_wide(const FusedNormRopeAttnRopeCastParams& args, hipStream_t stream)
+{
+    fused_wide_query_forward<32><<<args.N, 256, 0, stream>>>(args);
+    return hipGetLastError();
 }

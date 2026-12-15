@@ -12,16 +12,6 @@
 #include <cmath>
 #include <limits>
 
-static bool supports_raw_wide_decode(const FusedNormRopeAttnRopeCastArgs& a, bool apply_q_rope)
-{
-    return apply_q_rope &&
-           !a.q_norm && a.sink && !a.lse && !a.max_logits && !a.debug_out && a.prefix && a.extend &&
-           a.extend_indptr &&
-           wide_decode_geometry(a.tokens, a.prefix_capacity, a.extend_capacity, a.cache.num_rows,
-                                a.cache.data_row_stride, a.cache.scale_row_stride,
-                                a.extend_cache.data_row_stride, a.extend_cache.scale_row_stride);
-}
-
 // Try the 64-row KV, 32-head tile, or split-KV FP8 path with fused Q/output transforms.
 // Returns false when this dispatcher does not select a kernel; the caller must fall back.
 // Their first CTA phase validates indices before choosing checked/unchecked tile loops.
@@ -79,6 +69,13 @@ inline bool try_launch_fused_fp8_attention(const FusedNormRopeAttnRopeCastArgs& 
 {
     if(a.tokens == 0 || a.cache.layout != fused_kv_layout::strided_fp8_rows)
         return false;
+
+    if(a.heads == 32 && a.tokens >= 256 && a.tokens <= 768 && a.num_splits == 1 &&
+       supports_raw_wide_decode(a, apply_q_rope))
+    {
+        HIP_CALL(launch_h32_wide(make_params(a, apply_q_rope), stream));
+        return true;
+    }
 
     // Use the ordinary single-split H64 worker on the 144..256 grid.
     // Above one CU wave, two resident 32-row workgroups serve each CU.

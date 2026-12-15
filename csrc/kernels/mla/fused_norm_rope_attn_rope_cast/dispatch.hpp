@@ -78,6 +78,16 @@ inline constexpr bool wide_decode_geometry(int64_t tokens,
     return min_rows && rows >= min_rows && tokens > 0 && tokens <= INT32_MAX &&
            prefix == tokens * 512 && extend == tokens * 128;
 }
+inline constexpr bool supports_raw_wide_decode(const FusedNormRopeAttnRopeCastArgs& a, bool apply_q_rope)
+{
+    return apply_q_rope &&
+           !a.q_norm && a.sink && !a.lse && !a.max_logits && !a.debug_out && a.prefix && a.extend &&
+           a.extend_indptr &&
+           wide_decode_geometry(a.tokens, a.prefix_capacity, a.extend_capacity, a.cache.num_rows,
+                                a.cache.data_row_stride, a.cache.scale_row_stride,
+                                a.extend_cache.data_row_stride, a.extend_cache.scale_row_stride);
+}
+
 inline constexpr int h64_staged_workers = 512;
 inline constexpr int h64_worklist_tail_capacity = 128;
 // Inclusive upper bound of each captured-T interval. The plan is chosen at
@@ -153,6 +163,7 @@ inline constexpr int h32_compact_tail_base(int tokens, int splits)
 }
 hipError_t launch_workers32(const FusedNormRopeAttnRopeCastArgs&, const int*, hipStream_t);
 struct FusedNormRopeAttnRopeCastParams;
+hipError_t launch_h32_wide(const FusedNormRopeAttnRopeCastParams&, hipStream_t);
 hipError_t launch_h32_compact_tail(const FusedNormRopeAttnRopeCastParams&, int bulk, hipStream_t);
 hipError_t reduce_h32_compact_tail(const FusedNormRopeAttnRopeCastParams&, hipStream_t);
 hipError_t launch_workers64(const FusedNormRopeAttnRopeCastParams&, hipStream_t);
@@ -302,6 +313,11 @@ constexpr bool prefer_h128_shared_kv(const FusedNormRopeAttnRopeCastArgs& a, boo
     if(a.q_norm)
         return (tokens == 256 || tokens == 512) && a.prefix_capacity == tokens * 512 &&
                a.extend_capacity == tokens * 128;
+
+    // Wide, output-only decode amortizes the shared loads even in the first
+    // half of the third 256-query band. Keep the 64-head tile on smaller pools.
+    if(tokens > 512 && tokens <= 640 && supports_raw_wide_decode(a, apply_q_rope))
+        return true;
 
     const int64_t capacity = int64_t(a.prefix_capacity) + a.extend_capacity;
     // The latter half of each 256-token band amortizes the 8-wave CTA tail.
