@@ -1600,23 +1600,29 @@ def build_gemm_a8w4_tdm_task(
             off = (sn * SC_INNER + ksl * 32) * 4
             return lds_load_b32(base, fx.Int32(off))[0]
 
+        # [sb_sel][sa_sel][reuse]: reuse 0 none, 1 A (weight), 2 B (activation).
         wmma_atoms = (
             []
             if a_is_fp4
             else [
                 [
-                    fx.make_mma_atom(
-                        fx.rocdl.WMMAScale(
-                            WMMA_M,
-                            WMMA_N,
-                            WMMA_K,
-                            fx.Float4E2M1FN,
-                            ACT_ELEM,
-                            fx.Float32,
-                            opsel_a=sb_sel,
-                            opsel_b=sa_sel,
+                    [
+                        fx.make_mma_atom(
+                            fx.rocdl.WMMAScale(
+                                WMMA_M,
+                                WMMA_N,
+                                WMMA_K,
+                                fx.Float4E2M1FN,
+                                ACT_ELEM,
+                                fx.Float32,
+                                opsel_a=sb_sel,
+                                opsel_b=sa_sel,
+                                reuse_a=reuse == 1,
+                                reuse_b=reuse == 2,
+                            )
                         )
-                    )
+                        for reuse in range_constexpr(3)
+                    ]
                     for sa_sel in range_constexpr(2)
                 ]
                 for sb_sel in range_constexpr(2)
@@ -1688,18 +1694,41 @@ def build_gemm_a8w4_tdm_task(
         ):
             group_m = 4 if wmma_2x4 else 1
             group_n = 2 if wmma_2x4 else wmma_n_rep
+            # FP4 x FP4 walks a snake: each row takes its columns opposite to
+            # the row before it, and each column block its rows opposite to
+            # the block before it, so consecutive WMMAs share the weight (A)
+            # at a row turn and the activation (B) everywhere else. The FP8
+            # activation path keeps the row-major order (the snake measured
+            # +0.9% on its GEMM2, uniform routing, tpr 4096).
+            snake = a_is_fp4
             mma_order = []
+            cols_back = False
             for wm_base in range_constexpr(0, len(wm_list), group_m):
-                for wn_base in range_constexpr(0, wmma_n_rep, group_n):
-                    for i in range_constexpr(
-                        wm_base, min(wm_base + group_m, len(wm_list))
-                    ):
-                        wn_end = min(wn_base + group_n, wmma_n_rep)
-                        for wn in range_constexpr(wn_base, wn_end):
+                rows = list(range(wm_base, min(wm_base + group_m, len(wm_list))))
+                for blk, wn_base in enumerate(range(0, wmma_n_rep, group_n)):
+                    cols = list(range(wn_base, min(wn_base + group_n, wmma_n_rep)))
+                    for i in rows[::-1] if snake and blk % 2 else rows:
+                        for wn in cols[::-1] if cols_back else cols:
                             mma_order.append((i, wn))
+                        cols_back = snake and not cols_back
             mma_end = len(mma_order) if end_mma is None else end_mma
+            # FP4 x FP4 split: the half a WMMA starts with, so a weight shared
+            # with the previous WMMA is reused in the half it ended on.
+            first_half = {}
+            for mma_index in range_constexpr(start_mma, mma_end):
+                prv = mma_order[mma_index - 1] if mma_index > start_mma else None
+                cur = mma_order[mma_index]
+                share_a = prv is not None and prv[1] == cur[1] and prv[0] != cur[0]
+                first_half[mma_index] = 1 - first_half[mma_index - 1] if share_a else 0
             for mma_index in range_constexpr(start_mma, mma_end):
                 i, wn = mma_order[mma_index]
+                # Source-operand cache hint: keep this WMMA's activation (B)
+                # or weight (A) for the next WMMA when it reads the same one.
+                # At most one per WMMA, and never on a last use, which would
+                # leave a stale sticky entry.
+                nxt = mma_order[mma_index + 1] if mma_index + 1 < mma_end else None
+                reuse_b = nxt is not None and nxt[0] == i
+                reuse_a = nxt is not None and not reuse_b and nxt[1] == wn
                 wm = wm_list[i]
                 idx = wm * wmma_n_rep + wn
                 scale_a = sb_k[wn if a_is_fp4 else wn // 2]
@@ -1718,25 +1747,25 @@ def build_gemm_a8w4_tdm_task(
                     wt_value = Vec(wt[wn].load())
                     act_value = act[i].load().ir_value()
                     c_value = Vec(c_frags[idx].load())
-                    halves = []
-                    for half in range_constexpr(2):
+                    halves = [None, None]
+                    h0 = first_half[mma_index]
+                    for pos in range_constexpr(2):
+                        half = h0 if pos == 0 else 1 - h0
                         sel = list(range(half * 8, half * 8 + 8))
-                        halves.append(
-                            Vec(
-                                rocdl.wmma_scale_f32_16x16x128_f8f6f4(
-                                    T.vec(8, T.f32),
-                                    wt_value.shuffle(wt_value, sel).ir_value(),
-                                    act_value,
-                                    c_value.shuffle(c_value, sel).ir_value(),
-                                    scale_a,
-                                    scale_b,
-                                    fmtA=4,
-                                    fmtB=4,
-                                    scaleAType=half,
-                                    scaleBType=wm % 2,
-                                    reuseA=False,
-                                    reuseB=False,
-                                )
+                        halves[half] = Vec(
+                            rocdl.wmma_scale_f32_16x16x128_f8f6f4(
+                                T.vec(8, T.f32),
+                                wt_value.shuffle(wt_value, sel).ir_value(),
+                                act_value,
+                                c_value.shuffle(c_value, sel).ir_value(),
+                                scale_a,
+                                scale_b,
+                                fmtA=4,
+                                fmtB=4,
+                                scaleAType=half,
+                                scaleBType=wm % 2,
+                                reuseA=pos == 1 and reuse_a,
+                                reuseB=pos == 0 or reuse_b,
                             )
                         )
                     c_frags[idx].store(halves[0].shuffle(halves[1], list(range(16))))
@@ -1752,14 +1781,14 @@ def build_gemm_a8w4_tdm_task(
                         scale_b,
                         scaleAType=0,
                         scaleBType=wm % 2,
-                        reuseA=False,
-                        reuseB=False,
+                        reuseA=reuse_a,
+                        reuseB=reuse_b,
                     )
                     c_frags[idx].store(mma_result)
                 else:
                     accumulator = _mma_tensor(c_frags[idx])
                     fx.gemm(
-                        wmma_atoms[wn % 2][wm % 2],
+                        wmma_atoms[wn % 2][wm % 2][2 if reuse_b else int(reuse_a)],
                         accumulator,
                         _mma_tensor(wt[wn]),
                         _mma_tensor(act[i]),
