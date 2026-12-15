@@ -225,6 +225,7 @@ def _compute_MN_tile(
     EVEN_K: gl.constexpr,
     NEED_M_MASK: gl.constexpr,
     NEED_N_MASK: gl.constexpr,
+    NEED_SCALE_MASK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
     """
@@ -380,13 +381,19 @@ def _compute_MN_tile(
         n_mask = offs_bn[None, :] < N
     else:
         n_mask = None
-    if NEED_M_MASK:
-        a_scale_mask = offs_am_scale_blk < M
+    # Keep aligned M/N shapes on the previous mask-free scale-copy path; only
+    # ragged shapes pay for the boundary predicates.
+    if NEED_SCALE_MASK:
+        if NEED_M_MASK:
+            a_scale_mask = offs_am_scale_blk < M
+        else:
+            a_scale_mask = None
+        if NEED_N_MASK:
+            b_scale_mask = offs_bn_scale_n_blk < (N + GROUP_N - 1) // GROUP_N
+        else:
+            b_scale_mask = None
     else:
         a_scale_mask = None
-    if NEED_N_MASK:
-        b_scale_mask = offs_bn_scale_n_blk < (N + GROUP_N - 1) // GROUP_N
-    else:
         b_scale_mask = None
     last_k_iter = num_k_iter - 1
 
@@ -734,6 +741,10 @@ def _compute_MN_tile(
         "EVEN_K": lambda args: args["K"] % args["BLOCK_SIZE_K"] == 0,
         "NEED_M_MASK": lambda args: args["M"] % args["BLOCK_SIZE_M"] != 0,
         "NEED_N_MASK": lambda args: args["N"] % args["BLOCK_SIZE_N"] != 0,
+        "NEED_SCALE_MASK": lambda args: (
+            args["M"] % args["BLOCK_SIZE_M"] != 0
+            or args["N"] % args["BLOCK_SIZE_N"] != 0
+        ),
     }
 )
 @gluon.jit
@@ -776,6 +787,7 @@ def _gemm_a8w8_blockscale_kernel(
     EVEN_K: gl.constexpr,
     NEED_M_MASK: gl.constexpr,
     NEED_N_MASK: gl.constexpr,
+    NEED_SCALE_MASK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     cache_modifier: gl.constexpr,
 ):
@@ -870,6 +882,7 @@ def _gemm_a8w8_blockscale_kernel(
             EVEN_K=EVEN_K,
             NEED_M_MASK=NEED_M_MASK,
             NEED_N_MASK=NEED_N_MASK,
+            NEED_SCALE_MASK=NEED_SCALE_MASK,
             NUM_WARPS=NUM_WARPS,
         )
     else:
@@ -903,5 +916,6 @@ def _gemm_a8w8_blockscale_kernel(
             EVEN_K=True,
             NEED_M_MASK=NEED_M_MASK,
             NEED_N_MASK=NEED_N_MASK,
+            NEED_SCALE_MASK=NEED_SCALE_MASK,
             NUM_WARPS=NUM_WARPS,
         )
