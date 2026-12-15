@@ -33,7 +33,9 @@ Entry points are ``gemm_a16w16`` and ``flydsl_hgemm``; the table is tuned by
 replays ``flydsl_hgemm`` at each tuned row's exact M, and at the
 ``FALLBACK_WITNESSES`` and ``ASYNC_FALLBACK_WITNESSES`` shapes with the table
 skipped, in bf16 and fp32 output, so every config the fallback can return is
-built. TunedGemm's FlyDSL catalog (``gemm_a16w16_policy``) does
+built. No install replays it unless ``AITER_FLYDSL_AOT_PREBUILD_GEMM=1``: a
+tuned lookup warms its N, K shape up instead (``aiter.aot.flydsl.aot_warm_up``).
+TunedGemm's FlyDSL catalog (``gemm_a16w16_policy``) does
 not cover gfx942: its ``flydsl_hgemm_*`` kernel names cannot encode the
 pipeline flags (``pingpong``, ``buffered_load``, ``direct_store``,
 ``split_k_reduce``).
@@ -53,6 +55,7 @@ import torch
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.ops.gemm_op_common import warm_up_tuned_shape
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .gemm_a16w16_gfx942_mainloop import (
@@ -1027,10 +1030,15 @@ def tuned_table_path() -> str:
     return AITER_CONFIGS.AITER_CONFIG_FLYDSL_GEMM_A16W16_GFX942_FILE
 
 
+# (table path, N, K, out_dtype) whose AOT warm-up is settled for this process.
+_WARMED_SHAPES: set[tuple[str, int, int, str]] = set()
+
+
 def reload_tuned_table() -> None:
     """Re-read the table, e.g. after the tuner rewrote it or the env var changed."""
     tuned_table_path.cache_clear()
     _load_tuned_table.cache_clear()
+    _WARMED_SHAPES.clear()
 
 
 @functools.cache
@@ -1056,10 +1064,19 @@ def gfx942_tuned_config(
         return None
     del device  # Aiter assumes a homogeneous node; shared helpers key the target.
     gfx, cu_num = _device_key()
-    cfg = _load_tuned_table(tuned_table_path()).get(
-        (gfx, cu_num, m, n, k, tuned_out_dtype_name(out_dtype))
-    )
-    return dict(cfg) if cfg is not None else None
+    path, out_name = tuned_table_path(), tuned_out_dtype_name(out_dtype)
+    cfg = _load_tuned_table(path).get((gfx, cu_num, m, n, k, out_name))
+    if cfg is None:
+        return None
+    # Builds the shape's tuned kernels in the AOT cache at its first lookup;
+    # fallback configs are not tuned rows, so their first launch builds them.
+    # The set skips the helper's environment reads once a shape is settled.
+    shape = (path, n, k, out_name)
+    if shape not in _WARMED_SHAPES and warm_up_tuned_shape(
+        path, n, k, gfx, cu_num, out_dtype=out_name
+    ):
+        _WARMED_SHAPES.add(shape)
+    return dict(cfg)
 
 
 def gfx942_default_config(

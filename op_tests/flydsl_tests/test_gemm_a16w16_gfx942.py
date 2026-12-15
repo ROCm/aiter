@@ -478,6 +478,54 @@ def test_gemm_a16w16_gfx942_tuned_table(tmp_path, monkeypatch):
         g.reload_tuned_table()
 
 
+def test_gemm_a16w16_gfx942_tuned_lookup_warms_up(tmp_path, monkeypatch):
+    """A tuned hit asks the AOT warm-up for its shape until it is settled;
+    misses and the table bypass never ask."""
+    _require_gfx942()
+    import aiter.ops.flydsl.kernels.gemm_a16w16_gfx942 as g
+
+    m, n, k = 1000, 344, 4096
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    gfx, cu_num = props.gcnArchName.split(":")[0], props.multi_processor_count
+    table = tmp_path / "flydsl_gemm_a16w16_gfx942_tuned.csv"
+    table.write_text(
+        "gfx,cu_num,M,N,K,out_dtype,block_m,block_n,block_k\n"
+        f"{gfx},{cu_num},{m},{n},{k},bf16,64,64,128\n"
+    )
+    calls, settled = [], [False]
+
+    def warm_up(*args, **cells):
+        calls.append((args, cells))
+        return settled[0]
+
+    monkeypatch.setattr(g, "warm_up_tuned_shape", warm_up)
+    monkeypatch.delenv("AITER_FLYDSL_GEMM_GFX942_SKIP_TABLE", raising=False)
+    monkeypatch.setenv("AITER_CONFIG_FLYDSL_GEMM_A16W16_GFX942", str(table))
+    g.reload_tuned_table()
+    try:
+        assert g.gfx942_tuned_config(m, n, k) is not None
+        assert calls == [
+            ((g.tuned_table_path(), n, k, gfx, cu_num), {"out_dtype": "bf16"})
+        ]
+        # Warm-up off for now (a tuner, COMPILE_ONLY): the next lookup asks again.
+        settled[0] = True
+        g.gfx942_tuned_config(m, n, k)
+        g.gfx942_tuned_config(m, n, k)
+        assert len(calls) == 2
+        assert g.gfx942_tuned_config(m + 8, n, k) is None
+        assert g.gfx942_tuned_config(m, n, k, torch.float32) is None
+        monkeypatch.setenv("AITER_FLYDSL_GEMM_GFX942_SKIP_TABLE", "1")
+        assert g.gfx942_tuned_config(m, n, k) is None
+        assert len(calls) == 2
+        monkeypatch.delenv("AITER_FLYDSL_GEMM_GFX942_SKIP_TABLE")
+        g.reload_tuned_table()
+        g.gfx942_tuned_config(m, n, k)
+        assert len(calls) == 3, "reloading the table warms its shapes up again"
+    finally:
+        monkeypatch.delenv("AITER_CONFIG_FLYDSL_GEMM_A16W16_GFX942")
+        g.reload_tuned_table()
+
+
 def test_gemm_a16w16_gfx942_fp32_out():
     """fp32 output path on a compute-bound square shape."""
     _require_gfx942()
