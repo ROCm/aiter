@@ -21,6 +21,9 @@ SCALE_GROUP = gl.constexpr(32)  # OCP MX block size; the scaled MFMA takes no ot
 WARP_SIZE = gl.constexpr(64)
 K_WIDTH = gl.constexpr(16)  # byte containers per lane along K
 _NAN_ALL = gl.constexpr(PropagateNan.ALL)
+# The head sum scales S by 2**-HS_SHIFT through Q's e8m0 and the weights by
+# 2**HS_SHIFT, which lifts the fp16 ceiling of relu(S) from 65504 to ~1.7e7.
+HS_SHIFT = gl.constexpr(8)
 
 
 @gluon.constexpr_function
@@ -138,6 +141,20 @@ def _shuffled_scale_offsets(
         (offs_n % N_PER_TILE)
         + offs_s * N_PER_TILE
         + (offs_n // N_PER_TILE) * (N_PER_TILE * NUM_SCALES)
+    )
+
+
+@gluon.jit
+def _wide_scale_offsets(offs_n, offs_s, NUM_SCALES: gl.constexpr, N: gl.constexpr):
+    # Scale mode 1, read element by element: per group of N tokens the stored
+    # order is [scale lo, token, scale hi]
+    S_LO: gl.constexpr = WARP_SIZE // N
+    S_HI: gl.constexpr = NUM_SCALES // S_LO
+    return (
+        (offs_n // N) * (N * NUM_SCALES)
+        + (offs_s % S_LO) * (N * S_HI)
+        + (offs_n % N) * S_HI
+        + offs_s // S_LO
     )
 
 
@@ -316,6 +333,88 @@ def _fold_tail(acc, mfma_layout: gl.constexpr):
     )
 
 
+@gluon.constexpr_function
+def _head_sum_plan(c_ll, b_ll, num_heads):
+    """S leaves the QK MFMA as [heads, N] in the accumulator layout. The same
+    registers, read as the B operand [K, N] of the head-sum MFMA, hold the
+    heads in a bit-permuted order. Returns the permute that relabels S into
+    that order, and kmap (head bit -> K bit) to load the weights to match."""
+    hb = num_heads.bit_length() - 1
+    kmap = [None] * hb
+
+    def bit(v):
+        return v.bit_length() - 1
+
+    for cb, bb in (
+        (c_ll.lane_bases, b_ll.lane_bases),
+        (c_ll.warp_bases, b_ll.warp_bases),
+    ):
+        assert len(cb) == len(bb)
+        for c, b in zip(cb, bb):
+            c, b = tuple(c), tuple(b)
+            if c[0]:
+                assert c[1] == 0 and b[1] == 0 and b[0], (c, b)
+                kmap[bit(c[0])] = bit(b[0])
+            else:
+                assert c == b, (c, b)
+    c_regs = [tuple(x) for x in c_ll.reg_bases]
+    b_regs = [tuple(x) for x in b_ll.reg_bases]
+    assert sorted(x for x in c_regs if not x[0]) == sorted(
+        x for x in b_regs if not x[0]
+    )
+    ch = [bit(x[0]) for x in c_regs if x[0]]
+    bk = [bit(x[0]) for x in b_regs if x[0]]
+    assert len(ch) == len(bk)
+    for h, k in zip(ch, bk):
+        kmap[h] = k
+    inv = [None] * hb
+    for h, k in enumerate(kmap):
+        inv[k] = h
+    order = tuple(hb - 1 - inv[hb - 1 - j] for j in range(hb)) + (hb,)
+    return order, tuple(kmap)
+
+
+@gluon.jit
+def _head_sum(cfg, s, w, acc):
+    """acc[m, t] += w[m, h] * relu(S)[h, t] on the matrix core. relu(S) goes
+    in as fp16: S is a sum of FP4 products with power-of-two scales, so its
+    11-bit significand holds most of it exactly."""
+    c_ll: gl.constexpr = gl.to_linear_layout(
+        cfg.mfma_layout, [cfg.NUM_HEADS, cfg.BLOCK_KV]
+    )
+    b_ll: gl.constexpr = gl.to_linear_layout(cfg.hs_b, [cfg.NUM_HEADS, cfg.BLOCK_KV])
+    order: gl.constexpr = _head_sum_plan(c_ll, b_ll, cfg.NUM_HEADS)[0]
+    hb: gl.constexpr = cfg.NUM_HEADS.bit_length() - 1
+    x = s.to(gl.float16)
+    r = gl.maximum(x, gl.zeros_like(x))
+    r = r.reshape([2] * hb + [cfg.BLOCK_KV]).permute(order)
+    r = gl.convert_layout(r.reshape([cfg.NUM_HEADS, cfg.BLOCK_KV]), cfg.hs_b)
+    return gl.amd.cdna4.mfma(w, r, acc)
+
+
+@gluon.jit
+def _load_w_operand(cfg, w_ptr, ROW: gl.constexpr):
+    """The head-sum A operand [HS_M, NUM_HEADS] in fp16, in the K order
+    _head_sum puts S in. Rows 2 ROW and 2 ROW + 1 hold the weights as hi + lo:
+    M rows the block leaves empty, so the split is free in the MFMA."""
+    c_ll: gl.constexpr = gl.to_linear_layout(
+        cfg.mfma_layout, [cfg.NUM_HEADS, cfg.BLOCK_KV]
+    )
+    b_ll: gl.constexpr = gl.to_linear_layout(cfg.hs_b, [cfg.NUM_HEADS, cfg.BLOCK_KV])
+    kmap: gl.constexpr = _head_sum_plan(c_ll, b_ll, cfg.NUM_HEADS)[1]
+    hb: gl.constexpr = cfg.NUM_HEADS.bit_length() - 1
+    i = gl.arange(0, cfg.HS_M, layout=gl.SliceLayout(1, cfg.hs_a))[:, None]
+    k = gl.arange(0, cfg.NUM_HEADS, layout=gl.SliceLayout(0, cfg.hs_a))[None, :]
+    h = k * 0
+    for b in gl.static_range(0, hb):
+        h = h | (((k >> kmap[b]) & 1) << b)
+    w = gl.load(w_ptr + h + i * 0, mask=(i // 2 == ROW) & (h >= 0), other=0.0)
+    w = w * (2.0**HS_SHIFT)
+    hi = w.to(gl.float16)
+    lo = (w - hi.to(gl.float32)).to(gl.float16)
+    return gl.where(i == 2 * ROW, hi, gl.where(i == 2 * ROW + 1, lo, 0.0))
+
+
 @aggregate
 @strip_annotate
 class Config:
@@ -353,6 +452,7 @@ class Config:
     BSCORE_BLOCK: gl.constexpr
     BLOCKS_PER_TILE: gl.constexpr
     N_PER_TILE: gl.constexpr
+    WIDE_SCALES: gl.constexpr
     D_PER_TILE: gl.constexpr
     Q_CACHE: gl.constexpr
     KV_CACHE: gl.constexpr
@@ -365,6 +465,11 @@ class Config:
     kv_scale_layout: gl.constexpr
     blocked_kv: gl.constexpr
     shared_kv: gl.constexpr
+    HEAD_SUM: gl.constexpr
+    HS_M: gl.constexpr
+    hs_layout: gl.constexpr
+    hs_a: gl.constexpr
+    hs_b: gl.constexpr
 
     @gluon.constexpr_function
     def __init__(
@@ -398,6 +503,8 @@ class Config:
         GATHER_PIPE,
         BSCORE,
         BSCORE_BLOCK,
+        CACHE_N,
+        HEAD_SUM,
     ):
         self.NUM_HEADS = gl.constexpr(NUM_HEADS)
         self.HEAD_BYTES = gl.constexpr(HEAD_SIZE // 2)
@@ -439,7 +546,7 @@ class Config:
         # shuffle group with these, as a position does with PAGE_SHIFT.
         self.GATHER_SHIFT = gl.constexpr((GATHER_BLOCK - 1).bit_length())
         self.GROUP_SHIFT = gl.constexpr(
-            (max(MFMA_NONK_DIM // GATHER_BLOCK, 1) - 1).bit_length()
+            (max(CACHE_N // GATHER_BLOCK, 1) - 1).bit_length()
         )
         self.GATHER_PIPE = gl.constexpr(GATHER_PIPE)
         # A per-row max over every BSCORE_BLOCK columns, so the indexer's block
@@ -452,7 +559,10 @@ class Config:
         self.STORE_LOGITS = gl.constexpr(BSCORE != 2)
         self.BSCORE_BLOCK = gl.constexpr(BSCORE_BLOCK)
         self.BLOCKS_PER_TILE = gl.constexpr(BLOCK_KV // BSCORE_BLOCK)
-        self.N_PER_TILE = gl.constexpr(MFMA_NONK_DIM)
+        # The cache's shuffle group, which the QK tile N need not match
+        self.N_PER_TILE = gl.constexpr(CACHE_N)
+        # The wide scale read needs the scale layout's lanes on those groups
+        self.WIDE_SCALES = gl.constexpr(SCALE_MODE == 1 and CACHE_N == MFMA_NONK_DIM)
         self.D_PER_TILE = gl.constexpr(K_WIDTH.value)
         # A split re-reads Q, so keep it in L1. The KV stream takes .cg when one
         # row block reads a sequence's pages and every byte is touched once;
@@ -495,10 +605,34 @@ class Config:
         self.blocked_kv = gl.constexpr(blocked)
         self.shared_kv = gl.constexpr(shared)
 
+        # The head sum as an MFMA whose N matches the QK tile, so S feeds it in
+        # place: acc[m, t] += w[m, h] * relu(S)[h, t]
+        self.HEAD_SUM = gl.constexpr(HEAD_SUM)
+        self.HS_M = gl.constexpr(MFMA_NONK_DIM)
+        hs = gl.amd.AMDMFMALayout(
+            version=4,
+            instr_shape=[16, 16, 32] if MFMA_NONK_DIM == 16 else [32, 32, 16],
+            transposed=False,
+            warps_per_cta=[1, NUM_WARPS],
+        )
+        self.hs_layout = gl.constexpr(hs)
+        self.hs_a = gl.constexpr(
+            gl.DotOperandLayout(operand_index=0, parent=hs, k_width=8)
+        )
+        self.hs_b = gl.constexpr(
+            gl.DotOperandLayout(operand_index=1, parent=hs, k_width=8)
+        )
+
 
 @gluon.jit
 def _load_q_chunk(
-    cfg, q_ptr, qs_ptr, w_ptr, HEAD_OFFSET: gl.constexpr, ROWS: gl.constexpr
+    cfg,
+    q_ptr,
+    qs_ptr,
+    w_ptr,
+    HEAD_OFFSET: gl.constexpr,
+    ROWS: gl.constexpr,
+    ROW: gl.constexpr,
 ):
     # The query row rides in the pointer, not the offsets, so the i32 buffer
     # offset spans one row rather than the whole tensor.
@@ -529,30 +663,35 @@ def _load_q_chunk(
         cache=cfg.Q_CACHE,
     )
 
-    hw = gl.arange(0, ROWS, layout=gl.SliceLayout(1, cfg.mfma_layout))
-    w = gl.amd.cdna4.buffer_load(
-        ptr=w_ptr, offsets=(hw + HEAD_OFFSET)[:, None], cache=cfg.Q_CACHE
-    )
-    if cfg.RELU_ADD:
-        # The /2 of (x + |x|)/2. Once per row block, outside the KV walk.
-        w = w * 0.5
+    if cfg.HEAD_SUM:
+        # S * 2**-HS_SHIFT, undone in the weights
+        qs = gl.maximum(qs.to(gl.int32) - HS_SHIFT, 0).to(gl.uint8)
+        w = _load_w_operand(cfg, w_ptr, ROW)
+    else:
+        hw = gl.arange(0, ROWS, layout=gl.SliceLayout(1, cfg.mfma_layout))
+        w = gl.amd.cdna4.buffer_load(
+            ptr=w_ptr, offsets=(hw + HEAD_OFFSET)[:, None], cache=cfg.Q_CACHE
+        )
+        if cfg.RELU_ADD:
+            # The /2 of (x + |x|)/2. Once per row block, outside the KV walk.
+            w = w * 0.5
     return q, qs, w
 
 
 @gluon.jit
-def _load_q_row(cfg, q_ptr, qs_ptr, w_ptr):
+def _load_q_row(cfg, q_ptr, qs_ptr, w_ptr, ROW: gl.constexpr):
     # if/else rather than an early return: Gluon traces the fall-through of a
     # constexpr if even when it cannot be reached.
     if cfg.M_CHUNK > 0:
         q, qs, w = (), (), ()
         for c in gl.static_range(0, cfg.N_CHUNK):
             a, b, d = _load_q_chunk(
-                cfg, q_ptr, qs_ptr, w_ptr, c * cfg.M_CHUNK, cfg.M_CHUNK
+                cfg, q_ptr, qs_ptr, w_ptr, c * cfg.M_CHUNK, cfg.M_CHUNK, ROW
             )
             q, qs, w = q + (a,), qs + (b,), w + (d,)
         return q, qs, w
     else:
-        return _load_q_chunk(cfg, q_ptr, qs_ptr, w_ptr, 0, cfg.NUM_HEADS)
+        return _load_q_chunk(cfg, q_ptr, qs_ptr, w_ptr, 0, cfg.NUM_HEADS, ROW)
 
 
 @aggregate
@@ -631,7 +770,9 @@ class KVState:
         )[None, :]
         if cfg.GATHER:
             sn = sn % cfg.GATHER_BLOCK
-        if cfg.PRESHUFFLE:
+        if cfg.PRESHUFFLE and cfg.SCALE_MODE == 1:
+            sc = _wide_scale_offsets(sn, ss, cfg.NUM_SCALES, cfg.N_PER_TILE)
+        elif cfg.PRESHUFFLE:
             sc = _shuffled_scale_offsets(sn, ss, cfg.NUM_SCALES, cfg.N_PER_TILE)
         else:
             sc = _token_major_scale_offsets(sn, ss, cfg.NUM_SCALES)
@@ -798,7 +939,7 @@ class KVState:
         if self.cfg.GATHER:
             # A per-column page, so the whole address goes in the offsets.
             gs = gtok[1]
-            if self.cfg.PRESHUFFLE and self.cfg.SCALE_MODE == 1:
+            if self.cfg.PRESHUFFLE and self.cfg.WIDE_SCALES:
                 return _load_scales_wide(self.cfg, self.kv_scales_ptr, gs)
             elif self.cfg.USE_BUFFER_LOAD:
                 return gl.amd.cdna4.buffer_load(
@@ -811,7 +952,7 @@ class KVState:
                     self.kv_scales_ptr + self.scale_offsets + gs[:, None],
                     cache_modifier=self.cfg.KV_CACHE,
                 )
-        elif self.cfg.PRESHUFFLE and self.cfg.SCALE_MODE == 1:
+        elif self.cfg.PRESHUFFLE and self.cfg.WIDE_SCALES:
             return _load_scales_wide(
                 self.cfg,
                 self.tile_ptr(
@@ -1207,6 +1348,15 @@ class Program:
     def emit(
         self, qs, qss, ws, row_hi, k, k_scale, tile_pos, MASKED: gl.constexpr = True
     ):
+        if self.cfg.HEAD_SUM:
+            _emit_head_sum(self, qs, qss, ws, row_hi, k, k_scale, tile_pos)
+        else:
+            self.emit_fold(qs, qss, ws, row_hi, k, k_scale, tile_pos, MASKED)
+
+    @gluon.jit
+    def emit_fold(
+        self, qs, qss, ws, row_hi, k, k_scale, tile_pos, MASKED: gl.constexpr = True
+    ):
         # One row: the bound is exact, so it goes straight into the predicate.
         # Several: a per-row predicate would need one exec mask per row, so the
         # per-row part goes in a select under a shared predicate instead.
@@ -1252,6 +1402,50 @@ class Program:
                         self.block_max(scores, r, tile_pos)
                 else:
                     self.block_max(scores, r, tile_pos)
+
+
+@gluon.jit
+def _emit_head_sum(pgm, qs, qss, ws, row_hi, k, k_scale, tile_pos):
+    """All rows of the block in one accumulator, two M rows each (w hi, lo),
+    folded in-lane after the MFMAs."""
+    cfg: gl.constexpr = pgm.cfg
+    acc = gl.zeros([cfg.HS_M, cfg.BLOCK_KV], dtype=gl.float32, layout=cfg.hs_layout)
+    for r in gl.static_range(0, cfg.BLOCK_M):
+        s = _dot(cfg, qs[r], qss[r], k, k_scale, cfg.NUM_HEADS)
+        acc = _head_sum(cfg, s, ws[r], acc)
+    acc = gl.sum(acc.reshape([cfg.HS_M // 2, 2, cfg.BLOCK_KV]), axis=1)
+    OUT_M: gl.constexpr = cfg.HS_M // 2
+    out_l: gl.constexpr = acc.type.layout
+    row = gl.arange(0, OUT_M, layout=gl.SliceLayout(1, out_l))[:, None]
+    col = gl.arange(0, cfg.BLOCK_KV, layout=gl.SliceLayout(0, out_l))[None, :]
+    lo = row_hi[0]
+    for r in gl.static_range(1, cfg.BLOCK_M):
+        lo = gl.minimum(lo, row_hi[r])
+    if tile_pos + cfg.BLOCK_KV <= lo:
+        # Every row covers the whole tile: no causal select, and the tile
+        # offset rides in the scalar base
+        base = pgm.out_ptr + tile_pos * pgm.stride_k
+        offs = row * pgm.stride_s + col * pgm.stride_k
+        if OUT_M == cfg.BLOCK_M:
+            gl.amd.cdna4.buffer_store(acc, ptr=base, offsets=offs)
+        else:
+            gl.amd.cdna4.buffer_store(
+                acc, ptr=base, offsets=offs, mask=(row < cfg.BLOCK_M) & (col >= 0)
+            )
+    else:
+        pos = tile_pos + col
+        hi = gl.full([OUT_M, 1], 0, gl.int32, layout=out_l)
+        for r in gl.static_range(0, cfg.BLOCK_M):
+            hi = gl.where(row == r, row_hi[r], hi)
+        mask = (row < cfg.BLOCK_M) & (pos < pgm.store_hi)
+        if cfg.VARLEN:
+            mask = mask & (hi > 0)
+        gl.amd.cdna4.buffer_store(
+            gl.where(pos < hi, acc, float("-inf")),
+            ptr=pgm.out_ptr,
+            offsets=row * pgm.stride_s + pos * pgm.stride_k,
+            mask=mask,
+        )
 
 
 @gluon.jit
@@ -1386,6 +1580,7 @@ _repr = make_kernel_repr(
         "HAS_KV_SPLIT",
         "FOLD_ASM",
         "RELU_ADD",
+        "HEAD_SUM",
     ],
 )
 
@@ -1471,8 +1666,27 @@ def _pa_mqa_logits_mxfp4_kernel(
     BSCORE: gl.constexpr,  # 0 off, 1 block maxima beside the logits,
     # 2 block maxima and no logits store
     BSCORE_BLOCK: gl.constexpr,  # columns per candidate block
+    CACHE_N: gl.constexpr,  # the cache's shuffle group, MFMA_NONK_DIM or a multiple
+    HEAD_SUM: gl.constexpr,  # sum the heads on the matrix core, not in VALU
 ):
-    gl.static_assert(BLOCK_KV % MFMA_NONK_DIM == 0)
+    gl.static_assert(BLOCK_KV % CACHE_N == 0)
+    gl.static_assert(CACHE_N % MFMA_NONK_DIM == 0)
+    gl.static_assert(
+        (HEAD_SUM == 0)
+        | (
+            (GATHER == 0)
+            & (BSCORE == 0)
+            & (M_CHUNK == 0)
+            & (PRESHUFFLE == 1)
+            & (2 * BLOCK_M <= MFMA_NONK_DIM)
+        ),
+        "the head sum is for the dense register walk without block scores, "
+        "two accumulator rows per query row",
+    )
+    gl.static_assert(
+        (GATHER == 0) | (CACHE_N == MFMA_NONK_DIM),
+        "the gather's candidate addressing assumes the QK tile is the cache group",
+    )
     gl.static_assert(
         PAGE_SIZE % BLOCK_KV == 0,
         "BLOCK_KV must divide the page so a tile never spans two",
@@ -1537,6 +1751,8 @@ def _pa_mqa_logits_mxfp4_kernel(
         GATHER_PIPE,
         BSCORE,
         BSCORE_BLOCK,
+        CACHE_N,
+        HEAD_SUM,
     )
 
     if DYNAMIC:
@@ -1623,6 +1839,7 @@ def _pa_mqa_logits_mxfp4_kernel(
             Q_ptr + (q_base + rr * stride_q_n),
             q_scales_ptr + (qs_base + rr * stride_qs_n),
             weights_ptr + (w_row + rr) * stride_w_s,
+            r,
         )
         mfma_qs, q_scales, w_blocks = mfma_qs + (q,), q_scales + (qs,), w_blocks + (w,)
         if HAS_ROW_ENDS:

@@ -1092,7 +1092,8 @@ VARLEN_SHAPES = [
 # the others the binary search over query_start_loc
 @pytest.mark.parametrize("plan_n,dyn", [(None, 0), (6, 0), (None, 1)])
 def test_varlen(shape, num_heads, page_size, plan_n, dyn):
-    """Packed rows match one uniform launch per sequence, exactly."""
+    """Packed rows match one uniform launch per sequence: exactly, or within
+    TOL where only one of the two takes the matrix-core head sum."""
     torch.manual_seed(0)
     _, rows, ctx_lens = shape
     hs, batch, total = 128, len(rows), sum(rows)
@@ -1126,7 +1127,14 @@ def test_varlen(shape, num_heads, page_size, plan_n, dyn):
             args[3],
         )
     torch.cuda.synchronize()
-    assert torch.equal(ref.view(torch.int32), got.view(torch.int32))
+    for b, r in enumerate(rows):
+        lo = int(cu[b])
+        x, y = got[lo : lo + r], ref[lo : lo + r]
+        if not torch.equal(x.view(torch.int32), y.view(torch.int32)):
+            # Only where one launch sums the heads on the matrix core
+            fin = torch.isfinite(y)
+            assert torch.equal(fin, torch.isfinite(x)), b
+            assert float(calc_diff(x[fin], y[fin])) <= TOL, b
 
 
 @pytest.mark.parametrize(
@@ -1169,3 +1177,36 @@ def test_schedule_idle_slots(shape):
     )
     torch.cuda.synchronize()
     assert torch.equal(ref.view(torch.int32), got.view(torch.int32))
+
+
+@pytest.mark.parametrize("with_scores", [False, True], ids=["logits", "scores"])
+def test_schedule_from_caller_wide_rows(with_scores):
+    """A caller's schedule for rows that would take the head sum. The schedule
+    is laid out in the fold's row blocks, so the launch has to keep them."""
+    torch.manual_seed(0)
+    batch, next_n = 8, 16
+    st = _make_case(batch, next_n, 32, 128, [2048] * batch, 64)
+    mml = st["mml"]
+    args = (
+        st["q4"],
+        st["q4s"],
+        st["cache"],
+        st["weights"],
+        st["cl"],
+        st["block_table"],
+        mml,
+    )
+    kw = {"calc_block_scores": True} if with_scores else {}
+    sched = build_schedule(st["cl"], next_n, 32, 128, 64, 1, max_model_len=mml)
+    assert sched is not None, "shape does not build a schedule"
+    ref = paged_mxfp4_mqa_logits(*args, **kw)
+    got = paged_mxfp4_mqa_logits(*args, schedule=sched, **kw)
+    torch.cuda.synchronize()
+    if with_scores:
+        # Both launches fold the heads in VALU
+        for a, b in zip(ref, got):
+            assert torch.equal(a.view(torch.int32), b.view(torch.int32))
+    else:
+        fin = torch.isfinite(ref)
+        assert torch.equal(fin, torch.isfinite(got))
+        assert float(calc_diff(got[fin], ref[fin])) <= TOL

@@ -168,7 +168,7 @@ def _kv_splits(
     return max(1, min(max(by_occupancy, by_balance), by_length))
 
 
-def _dense_config(num_heads, next_n, page_size, preshuffle):
+def _dense_config(num_heads, next_n, page_size, preshuffle, head_sum):
     compute_chunk = next_n >= COMPUTE_CHUNK
     spec_rows = num_heads <= 32 and 2 <= next_n <= SPEC_ROWS
     wide_decode = num_heads > 32 and next_n == 1
@@ -213,8 +213,15 @@ def _dense_config(num_heads, next_n, page_size, preshuffle):
             "fold_asm": 1 if num_heads <= 32 else 0,
         }
 
+    # Prefill chunks sum the heads on the matrix core, with a 16x16 QK tile
+    # read off the 32-token cache groups. The registers it frees take more rows.
+    head_sum = bool(head_sum and preshuffle and next_n > SPEC_ROWS)
+    if head_sum:
+        block_m = min(8 if num_heads <= 32 else 4, next_n)
+        cfg.update(waves_per_eu=2, unroll=2 if compute_chunk else 1)
     return dict(
         cfg,
+        head_sum=int(head_sum),
         block_m=block_m,
         page_pipe=(
             1
@@ -259,6 +266,7 @@ def _gather_config(num_heads, page_size, preshuffle, shared, long_walk):
         num_warps=1,
         num_buffers=1 if preshuffle else 2,
         block_m=1,
+        head_sum=0,
         # The candidate list carries the page, there is no table read to pipe
         page_pipe=0,
         max_tiles_per_split=64 if shared else 128,
@@ -269,20 +277,35 @@ def _gather_config(num_heads, page_size, preshuffle, shared, long_walk):
 
 @functools.lru_cache(maxsize=256)
 def _select_config(
-    num_heads, head_size, next_n, page_size, preshuffle, clean_logits, gather, long_walk
+    num_heads,
+    head_size,
+    next_n,
+    page_size,
+    preshuffle,
+    clean_logits,
+    gather,
+    head_sum,
+    long_walk,
 ):
     n_per_tile = mfma_nonk_dim(num_heads, head_size)
     block_kv = kv_tile(page_size)
     if gather:
         cfg = _gather_config(num_heads, page_size, preshuffle, next_n > 1, long_walk)
     else:
-        cfg = _dense_config(num_heads, next_n, page_size, preshuffle)
+        cfg = _dense_config(num_heads, next_n, page_size, preshuffle, head_sum)
+    head_sum = cfg["head_sum"]
     cfg.update(
         block_kv=block_kv,
         n_per_tile=n_per_tile,
+        # The QK tile N: the cache's group, or 16 for the head sum
+        mfma_n=16 if head_sum else n_per_tile,
         # Workgroups to fill the machine: 4 SIMDs per CU
         target_wgs=4 * get_num_sms() * cfg["waves_per_eu"],
-        m_chunk=n_per_tile if (num_heads > n_per_tile and n_per_tile == 32) else 0,
+        m_chunk=(
+            n_per_tile
+            if (num_heads > n_per_tile and n_per_tile == 32 and not head_sum)
+            else 0
+        ),
         num_chains=1,
         # Only meaningful when we gather
         gather_pipe=1,
@@ -302,9 +325,13 @@ def select_config(
     preshuffle=1,
     clean_logits=True,
     gather=False,
+    head_sum=False,
     rows=0,
 ):
-    """The config for one shape, cached. rows counts only under gather."""
+    """The config for one shape, cached. head_sum allows the matrix-core head
+    sum on prefill chunks; it changes block_m, so the launcher allows it only
+    where no schedule or block score depends on it. rows counts only under
+    gather."""
     cfg = dict(
         _select_config(
             num_heads,
@@ -315,6 +342,7 @@ def select_config(
             int(bool(preshuffle)),
             bool(clean_logits),
             bool(gather),
+            bool(head_sum),
             # Four rows per CU: from there a gather row needs few KV splits
             bool(gather) and rows >= 4 * get_num_sms(),
         )
@@ -773,6 +801,20 @@ def paged_mxfp4_mqa_logits(
             "count of valid candidate slots"
         )
 
+    # A gather launch does not build one
+    if schedule is None and dynamic and not gather_on:
+        schedule = build_schedule(
+            context_lens,
+            next_n,
+            num_heads,
+            head_size,
+            page_size,
+            preshuffle,
+            row_ends=row_ends,
+            query_start_loc=query_start_loc,
+            total_rows=total_rows,
+            max_model_len=max_model_len,
+        )
     cfg = select_config(
         num_heads,
         head_size,
@@ -781,6 +823,9 @@ def paged_mxfp4_mqa_logits(
         preshuffle,
         clean_logits,
         gather_on,
+        # A schedule is laid out for the fold's block_m, and the block scores
+        # reduce the fold's output
+        head_sum=schedule is None and not bscore_on,
         rows=total_rows,
     )
     block_m, row_blocks = cfg["block_m"], cfg["row_blocks"]
@@ -841,20 +886,6 @@ def paged_mxfp4_mqa_logits(
         cfg["max_tiles_per_split"],
     )
     num_kv_splits = cfg["num_kv_splits"]
-    # A gather launch does not build one
-    if schedule is None and dynamic and not gather_on:
-        schedule = build_schedule(
-            context_lens,
-            next_n,
-            num_heads,
-            head_size,
-            page_size,
-            preshuffle,
-            row_ends=row_ends,
-            query_start_loc=query_start_loc,
-            total_rows=total_rows,
-            max_model_len=max_model_len,
-        )
     use_dynamic = schedule is not None
     if use_dynamic:
         schedule = _check_schedule(schedule, context_lens.device)
@@ -922,7 +953,9 @@ def paged_mxfp4_mqa_logits(
         PRESHUFFLE=preshuffle,
         SCALE_MODE=int(scale_mode),
         USE_BUFFER_LOAD=use_buffer_load,
-        MFMA_NONK_DIM=n_per_tile,
+        MFMA_NONK_DIM=cfg["mfma_n"],
+        CACHE_N=n_per_tile,
+        HEAD_SUM=cfg["head_sum"],
         HAS_KV_SPLIT=1 if (num_kv_splits > 1 or use_dynamic) else 0,
         KV_REREAD=cfg["kv_reread"],
         DYNAMIC=int(use_dynamic),
