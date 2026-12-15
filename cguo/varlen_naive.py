@@ -20,6 +20,7 @@ prefill kernel:
     head dim that is 16 mod 32), so each lane holds the scores / output of exactly
     one query row (lane % 16) and the softmax state never moves between lanes
     except for the 4-lane row max / sum;
+  * V stays row-major in LDS; V^T operands come from transposing ds_read_b64_tr_b16;
   * online softmax in base 2, every score masked per element, no software
     pipelining, no async copies.
 """
@@ -155,6 +156,13 @@ def build_varlen_fwd(
         def lds_load(base, off, n):
             return Vec(fx.make_view(base + fx.Int32(off), fx.make_layout(n, 1)).load())
 
+        tr_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans16_64b(), elem)
+
+        def lds_load_tr(base, off):
+            frag = fx.make_rmem_tensor(4, elem)
+            fx.copy(tr_atom, fx.make_view(base + fx.Int32(off), fx.make_layout(4, 1)), frag)
+            return Vec(frag.load())
+
         c_frag = fx.make_rmem_tensor(4, fx.Float32)
 
         def make_mfma(k):
@@ -251,6 +259,10 @@ def build_varlen_fwd(
                     lds_store(k_lds, dst, k_vec)
                     lds_store(v_lds, dst, v_vec)
 
+            # ds_read_b64_tr_b16 within a 16-lane group: lane l16 addresses row 4g + l16 // 4,
+            # cols 4 * (l16 % 4) + [0..3], and receives col l16 of rows 4g + [0..3].
+            tr_off = (g * 4 + l16 // 4) * LDS_STRIDE + (l16 % 4) * 4
+
             neg_inf = fx.Float32(float("-inf"))
             f_zero = fx.Float32(0.0)
             zero4 = Vec.filled(4, 0.0, fx.Float32)
@@ -329,20 +341,14 @@ def build_varlen_fwd(
                 for dt in range_constexpr(D_TILES):
                     acc = o_acc[dt] * alpha4
                     for c in range_constexpr(PV_STEPS):
+                        parts = [
+                            lds_load_tr(
+                                v_lds, tr_off + (c * MFMA_K + s * 16) * LDS_STRIDE + dt * 16
+                            )
+                            for s in range_constexpr(SUBS)
+                        ]
                         v_a = Vec.from_elements(
-                            [
-                                fx.ptr_load(
-                                    v_lds
-                                    + fx.Int32(
-                                        (g * 4 + (c * MFMA_K + s * 16 + r)) * LDS_STRIDE
-                                        + l16
-                                        + dt * 16
-                                    )
-                                )
-                                for s in range_constexpr(SUBS)
-                                for r in range_constexpr(4)
-                            ],
-                            elem,
+                            [part[r] for part in parts for r in range_constexpr(4)], elem
                         )
                         acc = mfma[MFMA_K](v_a, p_b[c], acc)
                     o_acc[dt] = acc
