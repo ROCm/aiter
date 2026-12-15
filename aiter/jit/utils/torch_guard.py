@@ -557,11 +557,13 @@ def _op_scope(name: str, values) -> Any:
     return _torch.autograd.profiler.record_function(name)
 
 
-def _eager_args(schema, sig) -> EagerArgs | None:
+def _eager_args(schema, sig, fast: bool = False) -> EagerArgs | None:
     """``EagerArgs`` of an op registered with ``schema`` for a body with
-    signature ``sig``. None when a parameter is missing from the schema, or
-    when torch does not expose the real argument types (without them a
-    ScalarType parameter reads as an int)."""
+    signature ``sig``, with the generated bind only when ``fast`` (an op that
+    opts in: generating it costs about a millisecond per op at import). None
+    when a parameter is missing from the schema, or when torch does not expose
+    the real argument types (without them a ScalarType parameter reads as an
+    int)."""
     exact_of_kind = {
         "FloatType": frozenset((float,)),
         "IntType": frozenset((int,)),
@@ -618,7 +620,7 @@ def _eager_args(schema, sig) -> EagerArgs | None:
         scalar_at,
         kwonly_at,
         _binder(params, fill, index, *facts),
-        _fast_binder(params, fill, *facts),
+        _fast_binder(params, fill, *facts) if fast else None,
     )
 
 
@@ -848,7 +850,7 @@ def torch_compile_guard(
             # registration may run a different body.
             wrapper_custom._eager_body = func
             wrapper_custom._eager_args = _eager_args(
-                getattr(torch.ops.aiter, loadName).default._schema, sig
+                getattr(torch.ops.aiter, loadName).default._schema, sig, direct_eager
             )
             if direct_eager and wrapper_custom._eager_args is not None:
                 direct = wrapper_custom._eager_args

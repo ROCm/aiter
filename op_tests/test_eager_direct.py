@@ -506,6 +506,8 @@ def test_the_split_follows_the_schema():
     probe = _args_probe._eager_args
     assert (probe.npos, probe.kwonly_at, probe.tensor_at) == (4, (4,), (0, 1))
     assert args.fast and probe.fast and _direct_bound_probe._eager_args.fast
+    # Generated only for an op that opts in: it costs time at import.
+    assert _direct_off_probe._eager_args.fast is None
 
 
 @pytest.fixture
