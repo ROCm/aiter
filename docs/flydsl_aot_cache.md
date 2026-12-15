@@ -302,7 +302,11 @@ entries beneath their routed custom ops.
   runtime refusing that M (skipped). The same raised by torch, FakeTensor,
   a C/C++ op or the dry run, and any other error, fails the replay, which
   is then not stamped. Triton launches do nothing in the replay, so the
-  FlyDSL launches after a Triton op are reached.
+  FlyDSL launches after a Triton op are reached. Host queries of the live
+  device, which the replay hides, take no M: the waiting process asks them
+  on its device for the call (`Entry.probes`; for MoE the asm blockscale
+  kernel check, `fmoe_fp8_blockscale_g1u1_has_kernel`) and the replay
+  answers from that. A query it was not given fails the replay.
 - **Stamp** `warm_up/call-<entry>-<digest>.<deps>.done` holds what the
   replay depended on: the aiter sources it imported, the variables they
   name (with the values of the process that waited for the replay, not the

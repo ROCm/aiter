@@ -219,18 +219,66 @@ def token_points(
     return sorted(p for p in points if 0 <= p <= top)
 
 
-# Host queries of the live device (hidden in a replay), answered both ways
-# (:func:`_run_each_answer`). ``fmoe_fp8_blockscale_g1u1_has_kernel`` asks the
-# asm MoE module whether its static kernel table has a kernel for the arch
-# and shape; answering it here from (arch, args) would mean porting
-# ``kernel_fits``/``grid_inter_dim``/``ps_grid_fits`` and the table's
-# codegen to Python, and the real call needs a HIP device.
-_DEVICE_PROBES = (("aiter", "fmoe_fp8_blockscale_g1u1_has_kernel"),)
+# Host queries of the live device, which a replay hides. Their arguments do
+# not depend on M, so the process that waits for the replay asks them on its
+# device for the call (``Entry.probes``, e.g. :func:`moe_probe_answers`) and
+# the replay answers from what it was given (``_PROBE_ANSWERS``).
+# ``fmoe_fp8_blockscale_g1u1_has_kernel(activation, xbf16, block_m,
+# inter_dim, model_dim)`` asks the asm MoE module whether its kernel table
+# has a kernel for the arch and shape (legacy fused_moe's and moev2's 1-stage
+# blockscale choice).
+_BLOCKSCALE_PROBE = "fmoe_fp8_blockscale_g1u1_has_kernel"
+_DEVICE_PROBES = (("aiter", _BLOCKSCALE_PROBE),)
+# (probe, args) -> the answer of the waiting process's device.
+_PROBE_ANSWERS: dict = {}
 
 
-class _Probes:
-    answer = 1
-    asked = False
+class UnansweredProbe(RuntimeError):
+    """A replay asked a device probe with arguments the waiting process did
+    not answer: the replay fails rather than guess."""
+
+
+def moe_probe_answers(signature) -> list:
+    """``Entry.probes`` of the MoE entries, run in the waiting process on
+    its device: [[probe, args, answer], ...] for the call's dims. Only a
+    call of the FP8 blockscale quant type (``per_1x128``, the only one whose
+    dispatch asks) is answered, for both values of ``xbf16``."""
+    import aiter
+    from aiter import QuantType
+    from aiter.aot.flydsl.call_signature import remake
+    from aiter.moev2.policy import quant_remap
+    from aiter.moev2.segments.defaults import BLOCK_SIZE_M
+    from aiter.moev2.shapes import get_inter_dim
+
+    def value(name):
+        given = remake(dict(signature.args)[name])
+        return int(getattr(given, "value", given))
+
+    quant = QuantType(value("quant_type"))
+    if quant_remap.get(quant, quant) != QuantType.per_1x128:
+        return []
+    args = dict(signature.args)
+    _, model_dim, inter_dim = get_inter_dim(args["w1"].shape, args["w2"].shape)
+    answers = []
+    for xbf16 in (0, 1):
+        asked = [value("activation"), xbf16, int(BLOCK_SIZE_M), inter_dim, model_dim]
+        answer = aiter.fmoe_fp8_blockscale_g1u1_has_kernel(*asked)
+        answers.append([_BLOCKSCALE_PROBE, asked, int(answer)])
+    return answers
+
+
+def _answered(name: str):
+    def probe(*args):
+        asked = (name, tuple(int(a) for a in args))
+        try:
+            return _PROBE_ANSWERS[asked]
+        except KeyError:
+            raise UnansweredProbe(
+                f"{name}{asked[1]} was not answered by the waiting process "
+                f"(it answered {sorted(_PROBE_ANSWERS) or 'none'})"
+            ) from None
+
+    return probe
 
 
 @contextlib.contextmanager
@@ -241,15 +289,13 @@ def host_context():
 
     from aiter.aot.flydsl.moe import _without_device_queries
 
-    def probe(*_args, **_kwargs):
-        _Probes.asked = True
-        return _Probes.answer
-
     with contextlib.ExitStack() as stack:
         stack.enter_context(_without_device_queries())
         for module, name in _DEVICE_PROBES:
             stack.enter_context(
-                mock.patch.object(importlib.import_module(module), name, probe)
+                mock.patch.object(
+                    importlib.import_module(module), name, _answered(name)
+                )
             )
         yield
 
@@ -330,6 +376,7 @@ def _verdict(error: BaseException) -> str:
     if isinstance(
         error,
         (
+            UnansweredProbe,
             # Triton's launches do nothing in a call replay (skip_triton): one
             # that still reaches its driver ended the call before the FlyDSL
             # launches after it, which would go unnamed.
@@ -344,51 +391,6 @@ def _verdict(error: BaseException) -> str:
     if isinstance(error, _REFUSALS) and _raised_in_aiter(error):
         return _REFUSED
     return _FAILED
-
-
-def _forget_decisions() -> None:
-    """Drop the cached dispatch decisions that may hold a probe answer: the
-    legacy fused_moe/fhmoe caches (``get_2stage_cfgs`` and the other
-    ``lru_cache``s of those modules) and moev2's (its tuned-row and default
-    caches, ``tuned.clear_cache``, and its per-call stores,
-    ``call_cache.clear``), as ``tests/moe_dispatch`` clears them between
-    archs."""
-    import aiter.fhmoe
-    import aiter.fused_moe
-    from aiter.moev2.dispatch import call_cache, tuned
-
-    for module in (aiter.fused_moe, aiter.fhmoe):
-        for value in list(vars(module).values()):
-            clear = getattr(value, "cache_clear", None)
-            if callable(clear):
-                clear()
-    tuned.clear_cache()
-    call_cache.clear()
-
-
-def _run_each_answer(signature, m) -> None:
-    """:func:`_run`, again under the other probe answer if one was asked.
-    The probe is asked inside cached dispatch decisions (legacy fused_moe's
-    and moev2's), so the second run starts from cleared caches (or it
-    replays the first answer), and they are cleared after it, leaving no
-    answer-0 decision behind. An M is refused only if both runs refused it."""
-    errors, runs = [], 0
-    _Probes.asked = False
-    for _Probes.answer in (1, 0):
-        if runs:
-            _forget_decisions()
-        runs += 1
-        try:
-            _run(signature, m)
-        except Exception as error:  # noqa: BLE001  judged below
-            errors.append(error)
-        if not _Probes.asked:
-            break
-    if runs > 1:
-        _forget_decisions()
-    failed = [error for error in errors if _verdict(error) == _FAILED]
-    if failed or len(errors) == runs:
-        raise (failed or errors)[0]
 
 
 def _replay_point(m=None, only=None, share=None) -> dict:
@@ -426,7 +428,7 @@ def _replay_point(m=None, only=None, share=None) -> dict:
             )
             if _ENTRY.context:
                 stack.enter_context(resolve(_ENTRY.context)())
-            _run_each_answer(signature, m)
+            _run(signature, m)
     except Exception as error:  # noqa: BLE001  judged by its verdict
         verdict = _verdict(error)
         result["error"] = f"{type(error).__name__}: {error}"
@@ -583,8 +585,10 @@ def _build_instance() -> dict:
     return {None: named}
 
 
-def replay(signature, arch: str, cu_num: int) -> tuple:
-    """Replay ``signature``: (exit status, what the replay depended on)."""
+def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
+    """Replay ``signature``, its device probes answered by ``probes``
+    ([probe, args, answer], from ``Entry.probes``): (exit status, what the
+    replay depended on)."""
     global _SIG, _ARCH, _CU, _ENTRY
     import importlib
 
@@ -597,6 +601,10 @@ def replay(signature, arch: str, cu_num: int) -> tuple:
     importlib.import_module(signature.module)  # which declares the entry
     entry = ENTRIES[signature.entry]
     _SIG, _ARCH, _CU, _ENTRY = signature, arch, cu_num, entry
+    _PROBE_ANSWERS.clear()
+    _PROBE_ANSWERS.update(
+        ((name, tuple(args)), answer) for name, args, answer in probes
+    )
     started = _STARTED[0] = time.time()
     print(f"[aiter] FlyDSL call replay {arch} cu_num={cu_num}: {signature.describe()}")
     ok = False
@@ -770,8 +778,11 @@ def main() -> None:
         started = time.time()
         try:
             with open(spec) as f:
-                signature = CallSignature.from_json(json.load(f))
-            code, deps = replay(signature, args.arch, args.cu_num)
+                data = json.load(f)
+            signature = CallSignature.from_json(data)
+            code, deps = replay(
+                signature, args.arch, args.cu_num, data.get("probes", ())
+            )
         except Exception:  # noqa: BLE001  this signature's failure
             traceback.print_exc()
             code, deps = 1, _deps_so_far()

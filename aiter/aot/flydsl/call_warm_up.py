@@ -36,7 +36,14 @@ try:  # dynamo folds it as is_compiling(), without its torch.jit check
 except ImportError:  # an older torch
     from torch.compiler import is_compiling as _compiling
 
-from .call_signature import Binder, CallSignature, capture, covers, replayable
+from .call_signature import (
+    Binder,
+    CallSignature,
+    capture,
+    covers,
+    replayable,
+    resolve,
+)
 
 logger = logging.getLogger("aiter")
 
@@ -98,7 +105,9 @@ class Entry:
     tile edge. ``archs``: archs with a replay (empty: all). ``switch``: env
     var turning this entry's warm-up off (``CALLS_SWITCH`` by default, which
     ``AITER_FLYDSL_AOT_WARM_UP_SHAPES``, its former name, also turns off). ``prepare``/``context``/``load``:
-    ``module:fn`` hooks of the replay (see ``call_replay``)."""
+    ``module:fn`` hooks of the replay (see ``call_replay``). ``probes``:
+    ``module:fn`` the waiting process calls with the signature, on its
+    device, for the answers of the replay's device probes."""
 
     name: str
     module: str
@@ -118,6 +127,7 @@ class Entry:
     prepare: str | None = None
     context: str | None = None
     load: str | None = None
+    probes: str | None = None
 
     def parameters(self) -> tuple:
         return (
@@ -148,6 +158,7 @@ HOST_CONTEXT = "aiter.aot.flydsl.call_replay:host_context"
 MOE_REPLAY = {
     "prepare": "aiter.aot.flydsl.moe:_load_host_helpers",
     "context": HOST_CONTEXT,
+    "probes": "aiter.aot.flydsl.call_replay:moe_probe_answers",
 }
 # A GEMM entry: its kernels follow M's tile counts.
 GEMM_REPLAY = {"tiles": True, "context": HOST_CONTEXT}
@@ -675,10 +686,21 @@ def _replay_process(
 
     what = f"{signature.entry} {signature.digest()}"
     timeout = aot_warm_up._timeout()
+    data = signature.to_json()
+    probes = getattr(ENTRIES.get(signature.entry), "probes", None)
+    if probes:
+        try:
+            data["probes"] = resolve(probes)(signature)
+        except Exception as error:  # noqa: BLE001  the replay could not answer
+            return aot_warm_up._skipped(
+                what,
+                f"the device probes of the call could not be answered: "
+                f"{type(error).__name__}: {error}",
+            )
     tag = f"{os.getpid()}.{threading.get_ident()}"
     spec = stamp.with_suffix(".call")
     tmp = spec.with_suffix(f".tmp{tag}")
-    tmp.write_text(json.dumps(signature.to_json(), sort_keys=True) + "\n")
+    tmp.write_text(json.dumps(data, sort_keys=True) + "\n")
     os.replace(tmp, spec)
     logger.info(f"FlyDSL AOT warm-up of {signature.describe()}")
     results = stamp.with_suffix(f".results{tag}")

@@ -140,26 +140,98 @@ def test_a_gemm_entry_replays_every_tile_edge_on_host_queries():
     assert entry.tiles and entry.context == call_warm_up.HOST_CONTEXT
 
 
-def test_the_second_probe_answer_starts_from_cleared_dispatch_caches(monkeypatch):
-    """Legacy and moev2 decisions made under one answer must not be reused
-    under the other."""
+def _moe_signature(quant_type):
+    from aiter import ActivationType
+    from aiter.aot.flydsl.call_signature import CallSignature, IntSpec, TensorSpec
+
+    def weight(shape):
+        return TensorSpec(shape, (None,) * 3, (2, 1, 0), "torch.float8_e4m3fn", "cuda")
+
+    args = (
+        ("w1", weight((8, 1024, 7168))),
+        ("w2", weight((8, 7168, 512))),
+        ("activation", IntSpec(ActivationType.Silu.value)),
+        ("quant_type", IntSpec(quant_type.value)),
+    )
+    return CallSignature("fused_moe", "aiter.fused_moe", args, 64, (), 16)
+
+
+def test_the_waiting_process_answers_the_blockscale_probe_for_the_call(
+    monkeypatch,
+):
+    """On its device, for the call's dims and both xbf16 values; a call of
+    another quant type asks nothing (and loads no asm module)."""
+    import aiter
+    from aiter import ActivationType, QuantType
     from aiter.aot.flydsl import call_replay
-    from aiter.moev2.dispatch import call_cache, tuned
+    from aiter.moev2.segments.defaults import BLOCK_SIZE_M
 
-    cleared, answers = [], []
-    monkeypatch.setattr(tuned, "clear_cache", lambda: cleared.append("tuned"))
-    monkeypatch.setattr(call_cache, "clear", lambda: cleared.append("call_cache"))
+    asked = []
 
-    def run(signature, m):
-        call_replay._Probes.asked = True
-        answers.append((call_replay._Probes.answer, list(cleared)))
+    def has_kernel(*args):
+        asked.append(args)
+        return int(args[1] == 0)
 
-    monkeypatch.setattr(call_replay, "_run", run)
-    call_replay._run_each_answer(None, 8)
-    (first, before_first), (second, before_second) = answers
-    assert (first, before_first, second) == (1, [], 0)
-    assert {"tuned", "call_cache"} <= set(before_second)
-    assert cleared[len(before_second) :].count("call_cache") == 1  # after it
+    monkeypatch.setattr(aiter, "fmoe_fp8_blockscale_g1u1_has_kernel", has_kernel)
+    assert call_replay.moe_probe_answers(_moe_signature(QuantType.No)) == []
+    assert asked == []
+    answers = call_replay.moe_probe_answers(_moe_signature(QuantType.per_1x128))
+    act = ActivationType.Silu.value
+    assert answers == [
+        [call_replay._BLOCKSCALE_PROBE, [act, 0, BLOCK_SIZE_M, 512, 7168], 1],
+        [call_replay._BLOCKSCALE_PROBE, [act, 1, BLOCK_SIZE_M, 512, 7168], 0],
+    ]
+
+
+def test_a_replay_answers_a_device_probe_from_the_waiting_process_alone(
+    monkeypatch,
+):
+    from aiter.aot.flydsl import call_replay
+
+    monkeypatch.setattr(
+        call_replay,
+        "_PROBE_ANSWERS",
+        {(call_replay._BLOCKSCALE_PROBE, (1, 0, 32, 512, 7168)): 1},
+    )
+    probe = call_replay._answered(call_replay._BLOCKSCALE_PROBE)
+    assert probe(1, False, 32, 512, 7168) == 1
+    with pytest.raises(call_replay.UnansweredProbe) as raised:
+        probe(1, True, 32, 512, 7168)
+    assert call_replay._verdict(raised.value) == call_replay._FAILED
+
+
+def test_a_replay_s_signature_file_carries_the_probe_answers(
+    replay_process, monkeypatch, entry_name
+):
+    import dataclasses
+    import json
+    import time
+    from pathlib import Path
+
+    from aiter.aot.flydsl import aot_warm_up, call_warm_up
+
+    monkeypatch.setitem(
+        call_warm_up.ENTRIES,
+        entry_name,
+        call_warm_up.Entry(entry_name, "m", "f", probes=f"{__name__}:_answers"),
+    )
+    given = []
+
+    def run_replay(*args, extra=(), timeout=None, **kwargs):
+        spec = extra[extra.index("--spec") + 1]
+        given.append(json.loads(Path(spec).read_text())["probes"])
+        return 0, 0.0, ["replay"], replay_process.stamp.with_suffix(".log")
+
+    monkeypatch.setattr(aot_warm_up, "run_replay", run_replay)
+    signature = dataclasses.replace(_signature(), entry=entry_name)
+    call_warm_up._replay_process(
+        signature, replay_process.stamp, "gfx950", 256, time.time() + 100
+    )
+    assert given == [_answers(signature)]
+
+
+def _answers(signature):
+    return [["a_probe", [len(signature.entry)], 1]]
 
 
 def _refuse(m):
