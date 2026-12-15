@@ -187,8 +187,8 @@ def prepare_a8w4_weight(
     B: Tensor, ScaleB: Tensor, layout: str = "nt", w_scale_preshuffled: bool = False
 ) -> tuple[Tensor, Tensor]:
     """gemm_a8w4_mxfp8's weight and its scale as the gfx950 kernel reads them, once
-    at load: B fp4 [N, K/2] (``layout`` ``nt`` / ``tn``) or [K, N/2] packed along N
-    (``nn`` / ``tt``) -> shuffle_weight(., (16, 16)) of [N, K/2]; ScaleB the [N,
+    at load: B fp4 [N, K/2] (``layout`` ``nt`` / ``tt``) or [K, N/2] packed along N
+    (``nn`` / ``tn``) -> shuffle_weight(., (16, 16)) of [N, K/2]; ScaleB the [N,
     K/32] e8m0 scale in any layout -> shuffle_scale (unless already preshuffled)."""
     return _prepare_weight(B, ScaleB, layout, True, w_scale_preshuffled)
 
@@ -197,26 +197,33 @@ def prepare_a4w8_weight(
     B: Tensor, ScaleB: Tensor, layout: str = "nt", w_scale_preshuffled: bool = False
 ) -> tuple[Tensor, Tensor]:
     """``prepare_a8w4_weight`` for gemm_a4w8_mxfp8's fp8 weight: B [N, K] (``nt``
-    / ``tn``) or [K, N] (``nn`` / ``tt``) -> shuffle_weight(., (16, 16)) of [N, K]."""
+    / ``tt``) or [K, N] (``nn`` / ``tn``) -> shuffle_weight(., (16, 16)) of [N, K]."""
     return _prepare_weight(B, ScaleB, layout, False, w_scale_preshuffled)
 
 
+@functools.cache
+def _mxscale_kernels():
+    from .flydsl import mxscale_preshuffle_kernels
+
+    return mxscale_preshuffle_kernels
+
+
 def _gemm_mxscale_gfx950(
-    tag, A, B, ScaleA, ScaleB, Y, kernelName, splitk, layout, x_scale_preshuffled
+    tag, A, B, ScaleA, ScaleB, Y, kernelName, splitk, layout, x_scale_preshuffled, M, K
 ):
     """gfx950: the FlyDSL a8w4 / a4w8 mxpsh GEMM into ``Y``. A comes in the
     layout's orientation and is transposed to [M, K] for a ``t`` layout; B is
     the prepare_*_weight output; ScaleA is [M, K/32] e8m0, shuffle_scale'd here
     when not ``x_scale_preshuffled``. The split count is the kernelName's
-    ``_sk``: an explicit ``splitk`` must agree."""
-    from .flydsl import mxscale_preshuffle_kernels as mk
-    from .shuffle import shuffle_scale
-
+    ``_sk``: an explicit ``splitk`` must agree. (M, K) are the logical A's."""
+    mk = _mxscale_kernels()
     a_fp4 = tag == "a4w8"
-    M, K = _logical_mk(A, layout, a_fp4)
     N = B.shape[0]
-    A = _a_mk(A, layout, a_fp4)
+    if layout[0] == "t":
+        A = _a_mk(A, layout, a_fp4)
     if not x_scale_preshuffled:
+        from .shuffle import shuffle_scale
+
         if tuple(ScaleA.shape) != (M, K // 32):
             raise ValueError(
                 f"gfx950 {tag} GEMM: a plain ScaleA must be [M, K/32] = "
@@ -253,6 +260,8 @@ def _gemm_a8w4_mxfp8_gfx950(
     splitk,
     layout,
     x_scale_preshuffled,
+    M,
+    K,
 ):
     """gfx950: the FlyDSL a8w4 mxpsh GEMM (``_gemm_mxscale_gfx950``); A is not
     preshuffled, so ``a_preshuffle`` must be False."""
@@ -261,7 +270,18 @@ def _gemm_a8w4_mxfp8_gfx950(
             "gfx950 a8w4 MXFP8xMXFP4 GEMM reads a row-major A: pass a_preshuffle=False"
         )
     return _gemm_mxscale_gfx950(
-        "a8w4", A, B, ScaleA, ScaleB, Y, kernelName, splitk, layout, x_scale_preshuffled
+        "a8w4",
+        A,
+        B,
+        ScaleA,
+        ScaleB,
+        Y,
+        kernelName,
+        splitk,
+        layout,
+        x_scale_preshuffled,
+        M,
+        K,
     )
 
 
@@ -312,9 +332,10 @@ def gemm_a8w4_mxfp8(
     an explicit ``splitk`` must agree with it.
 
     gfx950 also takes the DeepGEMM layouts (``layout``; the default ``nt`` is
-    the above). A ``t`` first letter passes A as [K, M]: it is transposed to [M,
-    K] on every call, a copy of A and a launch that ``nt`` does not pay. The
-    second letter is the weight's: B and ScaleB come from
+    the above). The first letter is A's: ``t`` (``tn`` / ``tt``) passes A as [K,
+    M]; it is transposed to [M, K] on every call, a copy of A and a launch that
+    ``nt`` does not pay. The second letter is B's, ``n`` (``nn`` / ``tn``)
+    meaning B is [K, N]: B and ScaleB come from
     ``prepare_a8w4_weight(B, ScaleB, layout)`` at load, after which every layout
     runs the same kernel. ``x_scale_preshuffled=False`` passes ScaleA as the
     plain [M, K/32] e8m0 a quantizer writes; it is shuffle_scale'd on every call
@@ -393,6 +414,8 @@ def gemm_a8w4_mxfp8(
             splitk,
             layout,
             x_scale_preshuffled,
+            M,
+            K,
         )
     if layout != "nt" or not x_scale_preshuffled:
         raise NotImplementedError(
@@ -506,5 +529,16 @@ def gemm_a4w8_mxfp8(
         )
     Y = torch.empty((M, N), dtype=dtype, device=A.device) if out is None else out
     return _gemm_mxscale_gfx950(
-        "a4w8", A, B, ScaleA, ScaleB, Y, kernelName, splitk, layout, x_scale_preshuffled
+        "a4w8",
+        A,
+        B,
+        ScaleA,
+        ScaleB,
+        Y,
+        kernelName,
+        splitk,
+        layout,
+        x_scale_preshuffled,
+        M,
+        K,
     )
