@@ -147,10 +147,15 @@ def check_persistent_n_tiles(
         )
 
 
-def _can_store_c_vmem(ldc: int, wave_rows: int, element_size: int) -> bool:
-    # Vector stores step by 16 bytes. The buffer descriptor holds a u32 byte count.
+def _can_store_c_vmem(
+    data_ptr: int, ldc: int, wave_rows: int, element_size: int
+) -> bool:
+    # Vector stores require 16-byte base and row alignment; the buffer descriptor
+    # holds a u32 byte count.
     row_bytes = ldc * element_size
-    return row_bytes % 16 == 0 and wave_rows * row_bytes < 1 << 32
+    return (
+        data_ptr % 16 == 0 and row_bytes % 16 == 0 and wave_rows * row_bytes < 1 << 32
+    )
 
 
 def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
@@ -459,9 +464,11 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
                 "[FlyDSL gfx1250 mxfp8] rotate_n (_rn) needs single-stage A-scale "
                 f"relocation (got nb={nb}, K={K}, k_tiles_class={k_tiles_class})"
             )
-    # Both tuned and fallback kernels can request _cv. Use TDM for other pitches.
+    # Both tuned and fallback kernels can request _cv. Use TDM for other layouts.
     if c_vmem_store:
-        c_vmem_store = _can_store_c_vmem(ldc, tile_m // m_warp, Out.element_size())
+        c_vmem_store = _can_store_c_vmem(
+            Out.data_ptr(), ldc, tile_m // m_warp, Out.element_size()
+        )
     # The row-wise split-K reduction uses 16-byte vector copies.
     if split_k > 1 and ldc != N and (ldc & 7 or N & 7):
         raise RuntimeError(
