@@ -907,7 +907,7 @@ def main():
     print("=" * 72)
     for csv_path in csv_paths:
         print(f"  CSV:          {csv_path}")
-    from aiter.ops.flydsl.aot_cache import cache_root
+    from aiter.aot.flydsl.aot_cache import cache_root
 
     print(f"  Cache dir:    {cache_dir}  (FlyDSL JIT: <kernel>/*.pkl)")
     print(f"  AOT entries:  {cache_root()}  (export_to_c: <fingerprint>/<cache>/*.o)")
