@@ -894,6 +894,119 @@ def tuned_shapes():
     return sorted(set(table[["M", "N", "K"]].itertuples(index=False, name=None)))
 
 
+# gfx950 (M, N, K) for gemm_a4w4(dtype=fp16): the tuned row of (16, 512, 7168) is
+# an OPUS kernel that replaced a CK kernel, and M=15 pads up to that row. OPUS
+# writes BF16 only, so both must run the CK kernel the row keeps as its fallback.
+FP16_FALLBACK_SHAPES = [(16, 512, 7168), (15, 512, 7168)]
+# Share of elements allowed outside rtol / atol 1e-2 of the fp32 reference.
+FP16_FALLBACK_ERR_MAX = 0.01
+
+
+def _fp16_ck_kernel(M, N, K):
+    """(tuned row gemm_a4w4 finds for this shape, the CK kernel an fp16 call of
+    it runs): the row itself, or the fallback of a BF16-only backend's row. None
+    when neither is a CK kernel, where fp16 is unsupported."""
+    from aiter.ops.gemm_op_a4w4 import _a4w4_fallback_config, get_GEMM_config
+
+    config = get_GEMM_config(M, N, K)
+    if config is None:
+        return None, None
+    kernel = config
+    if str(config["kernelName"]).startswith(_A4W4_PRESHUFFLE_PREFIXES):
+        kernel = _a4w4_fallback_config(config)
+    name = str(kernel["kernelName"])
+    return config, kernel if name and not name.startswith("_ZN") else None
+
+
+def fp16_fallback_shapes():
+    """gfx950: every tuned row of a BF16-only backend that keeps a CK fallback, at
+    its own M and at the M below it when that pads up to such a row."""
+    try:
+        table = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE)
+    except OSError:
+        return []
+    if not {"gfx", "fallbackKernelName"} <= set(table.columns):
+        return []
+    table = table[(table["gfx"] == get_gfx()) & (table["cu_num"] == get_cu_num())]
+    tuned = set(table[["M", "N", "K"]].itertuples(index=False, name=None))
+    fallback = table["fallbackKernelName"].fillna("").astype(str)
+    rows = table[
+        table["kernelName"].str.startswith(_A4W4_PRESHUFFLE_PREFIXES, na=False)
+        & (fallback != "")
+        & (fallback != "0")
+        & ~fallback.str.startswith("_ZN")
+    ]
+    shapes = []
+    for m, n, k in sorted(rows[["M", "N", "K"]].itertuples(index=False, name=None)):
+        shapes.append((m, n, k))
+        below = (m - 1, n, k)
+        if m > 1 and below not in tuned and _fp16_ck_kernel(*below)[1]:
+            shapes.append(below)
+    return shapes
+
+
+@benchmark()
+def test_gemm_fp16_fallback(M, N, K):
+    """gfx950: the public gemm_a4w4(dtype=fp16) returns the FP16 result of the CK
+    kernel of the shape's tuned row, its fallback when the row is a BF16-only
+    backend's."""
+    quant_func = aiter.get_triton_quant(aiter.QuantType.per_1x32)
+    x = torch.randn((M, K), dtype=dtypes.bf16)
+    w = torch.randn((N, K), dtype=dtypes.bf16)
+    _, x_scales = quant_func(x, shuffle=False)
+    _, w_scales = quant_func(w, shuffle=False)
+    x, x_scales_shuffle = quant_func(x, shuffle=True)
+    w, w_scales_shuffle = quant_func(w, shuffle=True)
+    wshuffle = shuffle_weight(w, layout=(16, 16))
+    ref = run_torch(
+        x, w, x_scales.view(torch.uint8), w_scales.view(torch.uint8), dtypes.fp16
+    )
+    config, kernel = _fp16_ck_kernel(M, N, K)
+    assert kernel, (
+        f"a4w4 M={M} N={N} K={K}: "
+        f"{config['kernelName'] if config else 'no tuned row'} keeps no CK kernel "
+        "for fp16"
+    )
+    ret = {
+        "gfx": get_gfx(),
+        "configured kernel": config["kernelName"],
+        "fp16 kernel": kernel["kernelName"],
+    }
+    out, us = run_perftest(
+        lambda: gemm_a4w4(
+            x, wshuffle, x_scales_shuffle, w_scales_shuffle, dtype=dtypes.fp16
+        )
+    )
+    assert out.dtype == dtypes.fp16 and tuple(out.shape) == (
+        M,
+        N,
+    ), f"a4w4 fp16 M={M} N={N} K={K}: got {out.dtype} {tuple(out.shape)}"
+    err = checkAllclose(
+        ref.float(),
+        out.float(),
+        msg=f"tuned fp16: a4w4 M={M} N={N} K={K}",
+        catastrophic_check=True,
+    )
+    assert (
+        err <= FP16_FALLBACK_ERR_MAX
+    ), f"a4w4 fp16 M={M} N={N} K={K}: {err:.2%} of elements off the reference"
+    ret["tuned us"] = us
+    ret["tuned TFLOPS"] = M * N * K * 2 / us / 1e6
+    ret["tuned TB/s"] = (
+        (
+            x.nbytes
+            + w.nbytes
+            + x_scales_shuffle.nbytes
+            + w_scales_shuffle.nbytes
+            + out.nbytes
+        )
+        / us
+        / 1e6
+    )
+    ret["tuned err"] = err
+    return ret
+
+
 def _bpreshuffle_kids():
     """The layout="bpreshuffle" kids of the OPUS a4w4 namespace of this GPU (it
     also holds the layout="plain" kids)."""
@@ -1236,6 +1349,15 @@ def main():
         help="""Shapes of mnk for split K (log2_k_split 1..3) with the 256x256 kernels.
     e.g. -mnk_splitk 256,256,8192""",
     )
+    parser.add_argument(
+        "--shape_fp16",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=FP16_FALLBACK_SHAPES,
+        help="""gfx950 shapes of mnk for an fp16 output, each with a tuned row that is or
+    keeps a CK kernel. The default also runs every tuned row with a CK fallback.
+    e.g. --shape_fp16 16,512,7168""",
+    )
     args = parser.parse_args()
 
     gfx1250 = get_gfx() == "gfx1250"
@@ -1287,6 +1409,15 @@ def main():
                 "opus a4w4 kid sweep (markdown):\n%s", sweep.to_markdown(index=False)
             )
         check_opus_bmm()
+    if get_gfx() == "gfx950":  # the gfx1250 tables hold no BF16-only backend rows
+        fp16_shapes = args.shape_fp16
+        if args.shape_fp16 is parser.get_default("shape_fp16"):
+            fp16_shapes = list(dict.fromkeys([*fp16_shapes, *fp16_fallback_shapes()]))
+        df = pd.DataFrame([test_gemm_fp16_fallback(*shape) for shape in fp16_shapes])
+        aiter.logger.info(
+            "gemm_a4w4 fp16 fallback summary (markdown):\n%s",
+            df.to_markdown(index=False),
+        )
 
     if gfx1250:
         return  # the split-K test runs the gfx950 256x256 kernels
