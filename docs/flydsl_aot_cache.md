@@ -344,8 +344,8 @@ entries beneath their routed custom ops.
   wrappers read no variable per call. A switch set later can still turn a
   call's warm-up or strict mode off, but not on.
 - **Variables:** `AITER_FLYDSL_AOT_WARM_UP=0` (all warm-up off),
-  `AITER_FLYDSL_AOT_WARM_UP_CALLS=0` (GEMM/MoE call warm-up off; the former
-  name `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` still works),
+  `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` (GEMM, MoE and MegaMoE call warm-up
+  off),
   `AITER_FLYDSL_AOT_WARM_UP_MAX_M`, `_TIMEOUT` (1800 s), `_RETRY` (3600 s),
   `_JOBS` (workers, default half the CPUs up to 32),
   `AITER_FLYDSL_AOT_STRICT`, `AITER_FLYDSL_AOT_TRACEBACK` (replay prints

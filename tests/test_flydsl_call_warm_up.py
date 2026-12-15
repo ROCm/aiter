@@ -593,20 +593,17 @@ def test_a_pinned_rank_counts_the_slots_of_the_host(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "name", ["AITER_FLYDSL_AOT_WARM_UP_CALLS", "AITER_FLYDSL_AOT_WARM_UP_SHAPES"]
+    "name", ["AITER_FLYDSL_AOT_WARM_UP_SHAPES", "AITER_FLYDSL_AOT_WARM_UP"]
 )
-def test_the_calls_switch_and_its_former_name_turn_call_warm_up_off(monkeypatch, name):
+def test_one_switch_turns_every_call_warm_up_off(monkeypatch, name):
     from aiter.aot.flydsl import aot_warm_up, call_warm_up
 
     monkeypatch.delenv(aot_warm_up.ENV, raising=False)
     monkeypatch.delenv("AITER_AOT_REPLAY", raising=False)
-    for each in ("AITER_FLYDSL_AOT_WARM_UP_CALLS", "AITER_FLYDSL_AOT_WARM_UP_SHAPES"):
-        monkeypatch.delenv(each, raising=False)
-    entry = call_warm_up.Entry("e", "m", "f")
-    assert entry.switch == call_warm_up.CALLS_SWITCH
-    assert call_warm_up._enabled(entry)
+    monkeypatch.delenv(call_warm_up.SWITCH, raising=False)
+    assert call_warm_up._enabled()
     monkeypatch.setenv(name, "0")
-    assert not call_warm_up._enabled(entry)
+    assert not call_warm_up._enabled()
 
 
 def _calls(f):

@@ -59,7 +59,6 @@ __all__ = ["MegaMoEV2"]
     "mega_moe_v2",
     normalize=(("rank", 0), ("device", None)),
     archs=("gfx950",),
-    switch="AITER_FLYDSL_AOT_WARM_UP",
     context="aiter.aot.flydsl.call_replay:mega_moe_context",
     load="aiter.aot.flydsl.call_replay:load_mega_moe",
 )
