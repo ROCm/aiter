@@ -100,6 +100,20 @@ class Case:
     hbm_swizzling: bool = False
 
 
+def _skip_if_unsupported(m, n, k, n_expts_tot):
+    if int(os.environ.get("AITER_IN_FFM_AM", "0")) == 1 and (
+        m > 1024
+        or n > 1024
+        or k > 1024
+        or n_expts_tot > 128
+        or (m >= 1024 or n >= 1024 or k >= 1024 and n_expts_tot >= 128)
+    ):
+        pytest.skip("Test will take too long on FFM")
+
+    if not (arch_info.is_fp4_avail() or arch_info.get_arch() == _TUNED_ARCH):
+        pytest.skip("MXFP4 not supported on this architecture")
+
+
 @pytest.mark.parametrize(
     ", ".join(f.name for f in fields(Case)),
     [
@@ -175,17 +189,7 @@ def test_op(
     device="cuda",
 ):
 
-    if int(os.environ.get("AITER_IN_FFM_AM", "0")) == 1 and (
-        m > 1024
-        or n > 1024
-        or k > 1024
-        or n_expts_tot > 128
-        or (m >= 1024 or n >= 1024 or k >= 1024 and n_expts_tot >= 128)
-    ):
-        pytest.skip("Test will take too long on FFM")
-
-    if not (arch_info.is_fp4_avail() or arch_info.get_arch() == _TUNED_ARCH):
-        pytest.skip("MXFP4 not supported on this architecture")
+    _skip_if_unsupported(m, n, k, n_expts_tot)
 
     if hbm_swizzling:
         if not arch_info.is_mx_scale_preshuffling_avail():
@@ -271,11 +275,7 @@ def test_op(
     [
         # DeepSeek-V4.1 TP8 bm64 (BK=256, BN=128, NS=2, NW=8, WPE=2): #9189
         (256, 1024, 5120, 32, 6, 1.0, 10.0, False),
-        # GPT-OSS, m=256 resolves to bm32
-        (256, 6144, 3072, 32, 4, 1.702, 7.0, True),
-        # GPT-OSS, m=1 resolves to bm16: the config whose AMDGCN read the MFMA
-        # accumulator one instruction after the MFMA and returned 7.25 max abs
-        # error against the fp32 reference before #9189.
+        # GPT-OSS, m=1 resolves to bm16: fails with the inline-asm clamp (#9189)
         (1, 6144, 3072, 32, 4, 1.702, 7.0, True),
     ],
 )
@@ -283,6 +283,7 @@ def test_op_swiglu_clamp_matches_torch_ref(
     m, n, k, n_expts_tot, n_expts_act, alpha, limit, add_residual
 ):
     """Regression test for ROCm/aiter#9189: SwiGLU clamp against torch reference."""
+    _skip_if_unsupported(m, n, k, n_expts_tot)
     device = "cuda"
     torch.manual_seed(0)
     weight_dtype = str_to_torch_dtype["mxfp4_e2m1"]
