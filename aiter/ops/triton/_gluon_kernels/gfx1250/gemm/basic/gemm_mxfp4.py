@@ -231,17 +231,18 @@ def _issue_tdm_loads(
     b_scale_offset = k_tile * K_GROUPS * B_SCALE_STRIPE_ROWS
     if TDM_FUSION:
         # Move all descriptors first: then the compiler fuses the copies into one TDM op.
+        # clamp_bounds moves the bounds too, so tiles past the end of K are zero-filled.
         a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            a_desc, add_offsets=[0, a_offset]
+            a_desc, add_offsets=[0, a_offset], clamp_bounds=True
         )
         b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            b_desc, add_offsets=[0, b_offset]
+            b_desc, add_offsets=[0, b_offset], clamp_bounds=True
         )
         a_scale_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            a_scale_desc, add_offsets=[0, a_scale_offset]
+            a_scale_desc, add_offsets=[0, a_scale_offset], clamp_bounds=True
         )
         b_scale_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            b_scale_desc, add_offsets=[0, b_scale_offset]
+            b_scale_desc, add_offsets=[0, b_scale_offset], clamp_bounds=True
         )
         if NUM_WARPS == 2:
             gl.amd.gfx1250.tdm.async_load_fused(
