@@ -4,7 +4,8 @@
 
 `read_table` is the CSV reader the legacy `get_2stage_cfgs` also uses, so both see the
 same rows; `lookup` reproduces the legacy `_lookup_cfg` with its fallbacks, and
-`stage2_fp8_table` is the table legacy consults under AITER_FLYDSL_STAGE2_FP8=1.
+`stage2_fp8_table` is the table legacy consults under AITER_FLYDSL_STAGE2_FP8=1 or
+AITER_MXFP4_INTERMEDIATE=1.
 
 Every cache in v2 dispatch that depends on tuned tables, environment variables or the
 arch is declared with `@cached` (the default-parameter helpers in `segments/defaults.py`
@@ -244,7 +245,7 @@ _shared_stage2_fp8_table = None
 
 
 def share_stage2_fp8_table(source):
-    """Read the AITER_FLYDSL_STAGE2_FP8=1 table through `source()`, as
+    """Read the stage2 FP8 table through `source()`, as
     `share_default_table` does for the default table (aiter.fused_moe passes its
     `cfg_2stages_stage2_fp8` loader)."""
     global _shared_stage2_fp8_table
@@ -252,7 +253,7 @@ def share_stage2_fp8_table(source):
 
 
 def stage2_fp8_table():
-    """The AITER_FLYDSL_STAGE2_FP8=1 rows (the legacy `cfg_2stages_stage2_fp8`): exact
+    """The stage2 FP8 rows (the legacy `cfg_2stages_stage2_fp8`): exact
     `act_type` only, so the activation-agnostic dict is empty."""
     if _shared_stage2_fp8_table is not None:
         return _shared_stage2_fp8_table()
