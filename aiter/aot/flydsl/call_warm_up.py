@@ -42,6 +42,18 @@ logger = logging.getLogger("aiter")
 
 STRICT_ENV = "AITER_FLYDSL_AOT_STRICT"
 REPLAY_MODULE = "aiter.aot.flydsl.call_replay"
+# Turns the warm-up of GEMM and MoE calls off, leaving the other warm-ups on.
+CALLS_SWITCH = "AITER_FLYDSL_AOT_WARM_UP_CALLS"
+# Former names a switch is also read under.
+_SWITCH_ALIASES = {CALLS_SWITCH: ("AITER_FLYDSL_AOT_WARM_UP_SHAPES",)}
+
+
+def _switched_off(entry) -> bool:
+    """Whether the variable of ``entry`` (or a former name of it) is 0."""
+    for name in (entry.switch, *_SWITCH_ALIASES.get(entry.switch, ())):
+        if os.environ.get(name, "").strip() == "0":
+            return True
+    return False
 
 
 @functools.cache
@@ -84,7 +96,8 @@ class Entry:
     (param, ``module:fn``) passed for a caller's hook. ``opaque_when_set``:
     params that make the call unreplayable when set. ``tiles``: replay every
     tile edge. ``archs``: archs with a replay (empty: all). ``switch``: env
-    var turning this entry's warm-up off. ``prepare``/``context``/``load``:
+    var turning this entry's warm-up off (``CALLS_SWITCH`` by default, which
+    ``AITER_FLYDSL_AOT_WARM_UP_SHAPES``, its former name, also turns off). ``prepare``/``context``/``load``:
     ``module:fn`` hooks of the replay (see ``call_replay``)."""
 
     name: str
@@ -101,7 +114,7 @@ class Entry:
     opaque_when_set: tuple = ()
     tiles: bool = False
     archs: tuple = ()
-    switch: str = "AITER_FLYDSL_AOT_WARM_UP_SHAPES"
+    switch: str = CALLS_SWITCH
     prepare: str | None = None
     context: str | None = None
     load: str | None = None
@@ -306,7 +319,7 @@ def unwarmed_note() -> str | None:
     frame, names = _local.call, []
     while frame is not None:
         if frame[1] is not None:
-            if os.environ.get(frame[1][0].switch, "").strip() == "0":
+            if _switched_off(frame[1][0]):
                 return None
             names.append(frame[1][0].name)
         frame = frame[0]
@@ -321,11 +334,11 @@ def unwarmed_note() -> str | None:
 
 
 def check_launch(
-    kernel: str, what: str, settle: bool = True, build: bool = True
+    kernel: str, what: str, settle: bool = True, build: bool = True, miss=False
 ) -> None:
     """Called where a launch is about to build (``build``) or trace a
-    kernel: raises under strict mode inside a warmed-up (or failed) entry
-    call, else logs the kernel once."""
+    kernel, or misses the AOT cache (``miss``): raises under strict mode
+    inside a warmed-up (or failed) entry call, else logs the kernel once."""
     if _local.checking or _local.busy:
         return
     signature = warm_up_launch(settle)
@@ -346,7 +359,7 @@ def check_launch(
         _reported.add((kernel, False))
         why = (
             "did not build it"
-            if build or "miss" in what
+            if build or miss
             else "cannot spare a process the trace of a kernel outside the AOT cache"
         )
         logger.warning(
@@ -474,7 +487,7 @@ class _Settled:
 def _enabled(entry: Entry) -> bool:
     from . import aot_warm_up
 
-    return aot_warm_up.enabled() and os.environ.get(entry.switch, "").strip() != "0"
+    return aot_warm_up.enabled() and not _switched_off(entry)
 
 
 def _root() -> str | None:
@@ -759,11 +772,10 @@ def _may_replay(entry: Entry, signature: CallSignature) -> bool:
 
 
 def _capture(site: tuple, args: tuple, kwargs: dict):
-    """The signature of the entry call, or ``_NOT_WARMED_UP``."""
-    import torch
-
+    """The signature of the entry call, or ``_NOT_WARMED_UP``. (The wrappers
+    push no frame under torch.compile.)"""
     entry, binder = site
-    if not _enabled(entry) or torch.compiler.is_compiling():
+    if not _enabled(entry):
         return _NOT_WARMED_UP
     try:
         return capture(

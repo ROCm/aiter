@@ -1006,7 +1006,7 @@ def _run_aot_with(
     if gemm:
         # A build that was asked to prebuild the tuned GEMM tables too
         # (AITER_FLYDSL_AOT_PREBUILD_GEMM=1); by default it runs no module.
-        monkeypatch.setattr(common, "AOT_MODULES", common.SHAPE_WARM_UP_MODULES)
+        monkeypatch.setattr(common, "AOT_MODULES", common.GEMM_MODULES)
     # The MoE and MegaMoE stages are opt-in.
     monkeypatch.setenv(common.PREBUILD_MOE_ENV, "1")
     monkeypatch.setenv(common.PREBUILD_MEGA_MOE_ENV, "1")
@@ -1099,10 +1099,10 @@ def test_a_build_prebuilds_no_gemm_table_unless_asked(monkeypatch, tmp_path):
 
     from aiter.aot.flydsl import common
 
-    assert common.SHAPE_WARM_UP_MODULES == ("aiter.aot.flydsl.gemm",)
+    assert common.GEMM_MODULES == ("aiter.aot.flydsl.gemm",)
     read = "from aiter.aot.flydsl import common; print(common.AOT_MODULES)"
     env = {**os.environ, "AITER_AOT_IMPORT": "1"}
-    for value, modules in ((None, ()), ("0", ()), ("1", common.SHAPE_WARM_UP_MODULES)):
+    for value, modules in ((None, ()), ("0", ()), ("1", common.GEMM_MODULES)):
         env.pop(common.PREBUILD_GEMM_ENV, None)
         if value is not None:
             env[common.PREBUILD_GEMM_ENV] = value
@@ -1805,9 +1805,9 @@ def test_every_replay_module_is_built_by_a_build_or_a_warm_up():
     replays = {
         path.stem for path in here.glob("*.py") if "_replay.main(" in path.read_text()
     }
-    # A module is warmed up at its op's first launch, or shape by shape at a
-    # tuned lookup; a build runs the latter only when asked to.
-    shapes = {name.rsplit(".", 1)[-1] for name in common.SHAPE_WARM_UP_MODULES}
+    # A module is warmed up at its op's first launch, or call by call (the
+    # GEMM tables); a build runs the latter only when asked to.
+    shapes = {name.rsplit(".", 1)[-1] for name in common.GEMM_MODULES}
     built = {name.rsplit(".", 1)[-1] for name in common.AOT_MODULES}
     assert built <= shapes
     assert replays == shapes | set(WARM_UP_MODULES) and not shapes & set(

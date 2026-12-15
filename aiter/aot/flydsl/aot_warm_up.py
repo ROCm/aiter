@@ -455,7 +455,7 @@ def _settle(settled: dict, key, what: str, warm_up) -> str | None:
 
 
 def _workers() -> int:
-    """Worker processes of a shape's replay. A build's replay takes every CPU
+    """Worker processes of a call's replay. A build's replay takes every CPU
     it may; this one runs beside the process that waits for it, the other
     ranks loading their weights and whatever else the host serves, so it
     takes half of the CPUs this process may use, at most ``_MAX_WORKERS``.
@@ -519,8 +519,8 @@ def stamp_lock(stamp: Path, wait: bool = True, since: float | None = None):
     failed = stamp.with_suffix(".failed")
 
     def ran() -> bool:
-        if stamp.exists():
-            return True
+        # A call's stamps are named after their deps (dep_stamps), never
+        # ``stamp`` itself.
         if since is None:
             return False
         for path in (*dep_stamps(stamp), failed):

@@ -1408,6 +1408,7 @@ class FlyDSLAotCache:
                     "AOT cache miss of",
                     settle=False,
                     build=False,
+                    miss=True,
                 )
                 found = self._launch_build(make_exe, args, out_dir, sym, digest)
         elif _MODE == "verify":

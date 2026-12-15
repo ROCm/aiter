@@ -302,7 +302,8 @@ entries beneath their routed custom ops.
   gfx1250 EP scatter context (`stage2_scatter`), and launches outside every
   entry.
 - **Variables:** `AITER_FLYDSL_AOT_WARM_UP=0` (all warm-up off),
-  `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` (GEMM/MoE call warm-up off),
+  `AITER_FLYDSL_AOT_WARM_UP_CALLS=0` (GEMM/MoE call warm-up off; the former
+  name `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` still works),
   `AITER_FLYDSL_AOT_WARM_UP_MAX_M`, `_TIMEOUT` (1800 s), `_RETRY` (3600 s),
   `_JOBS` (workers, default half the CPUs up to 32),
   `AITER_FLYDSL_AOT_STRICT`, `AITER_FLYDSL_AOT_TRACEBACK` (replay prints

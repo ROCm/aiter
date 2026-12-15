@@ -293,3 +293,38 @@ def test_one_deadline_bounds_the_slot_wait_and_the_replay(tmp_path, monkeypatch,
         assert outcome == aot_warm_up.FAILED and 99 < timeouts[0] <= 100
     else:
         assert outcome == aot_warm_up.SKIPPED and timeouts == []
+
+
+@pytest.mark.parametrize(
+    "name", ["AITER_FLYDSL_AOT_WARM_UP_CALLS", "AITER_FLYDSL_AOT_WARM_UP_SHAPES"]
+)
+def test_the_calls_switch_and_its_former_name_turn_call_warm_up_off(monkeypatch, name):
+    from aiter.aot.flydsl import aot_warm_up, call_warm_up
+
+    monkeypatch.delenv(aot_warm_up.ENV, raising=False)
+    monkeypatch.delenv("AITER_AOT_REPLAY", raising=False)
+    for each in ("AITER_FLYDSL_AOT_WARM_UP_CALLS", "AITER_FLYDSL_AOT_WARM_UP_SHAPES"):
+        monkeypatch.delenv(each, raising=False)
+    entry = call_warm_up.Entry("e", "m", "f")
+    assert entry.switch == call_warm_up.CALLS_SWITCH
+    assert call_warm_up._enabled(entry)
+    monkeypatch.setenv(name, "0")
+    assert not call_warm_up._enabled(entry)
+
+
+def test_a_miss_inside_a_warmed_up_call_says_the_warm_up_did_not_build_it(
+    monkeypatch,
+):
+    """Told by the caller, not read from the wording of ``what``."""
+    from aiter.aot.flydsl import call_warm_up
+
+    signature = _signature()
+    logged = []
+    monkeypatch.setattr(call_warm_up, "warm_up_launch", lambda settle: signature)
+    monkeypatch.setattr(call_warm_up, "_reported", set())
+    monkeypatch.setattr(call_warm_up.logger, "warning", logged.append)
+    monkeypatch.delenv(call_warm_up.STRICT_ENV, raising=False)
+    call_warm_up.check_launch("k1", "lookup of", build=False, miss=True)
+    call_warm_up.check_launch("k2", "JIT trace of", build=False)
+    assert "did not build it" in logged[0]
+    assert "cannot spare a process the trace" in logged[1]

@@ -671,8 +671,9 @@ def run_jobs_parallel(
 
 # The runtime builds GEMM / fused-MoE / MegaMoE kernels at their first call
 # (``aiter/aot/flydsl/call_warm_up.py``); a build prebuilds them only when
-# the matching PREBUILD variable is set (e.g. a read-only cache image).
-SHAPE_WARM_UP_MODULES = ("aiter.aot.flydsl.gemm",)
+# the matching PREBUILD variable is set (e.g. a read-only cache image). The
+# replay modules of the tuned GEMM tables, run by a build only then:
+GEMM_MODULES = ("aiter.aot.flydsl.gemm",)
 PREBUILD_GEMM_ENV = "AITER_FLYDSL_AOT_PREBUILD_GEMM"
 PREBUILD_MOE_ENV = "AITER_FLYDSL_AOT_PREBUILD_MOE"
 PREBUILD_MEGA_MOE_ENV = "AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE"
@@ -689,7 +690,7 @@ def prebuild_asked(env_name: str) -> bool:
 
 # The FlyDSL AOT modules setup.py runs beside the MoE and MegaMoE replays,
 # each replaying the runtime of its ops.
-AOT_MODULES = SHAPE_WARM_UP_MODULES if prebuild_asked(PREBUILD_GEMM_ENV) else ()
+AOT_MODULES = GEMM_MODULES if prebuild_asked(PREBUILD_GEMM_ENV) else ()
 # The other replay modules run at first use: ``sources.WARM_UP_MODULES``.
 
 
