@@ -195,19 +195,11 @@ def token_points(
     while power <= bound:
         points.update((power - 1, power, power + 1))
         power *= 2
-    edges = list(_tuned_tokens(tables, sizes))
-    try:
-        from aiter.moev2.shapes import _PADDED_M_TIERS
+    from aiter.moev2.policy import activation_dtype_bounds
+    from aiter.moev2.shapes import _PADDED_M_TIERS
 
-        edges += list(_PADDED_M_TIERS)
-    except ImportError:
-        pass
-    try:
-        from aiter.moev2.policy import activation_dtype_bounds
-
-        edges += [int(b) for b in activation_dtype_bounds()]
-    except (ImportError, TypeError, ValueError):
-        pass
+    edges = [*_tuned_tokens(tables, sizes), *_PADDED_M_TIERS]
+    edges += activation_dtype_bounds()
     edges += [edge // factor for edge in edges for factor in factors]
     if tiles:
         edges += range(_TILE, min(bound, _TILE_DENSE) + 1, _TILE)

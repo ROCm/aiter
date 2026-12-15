@@ -497,17 +497,15 @@ def _workers() -> int:
 
 
 @contextlib.contextmanager
-def replay_slot(directory: Path, deadline: float | None = None):
+def replay_slot(directory: Path, deadline: float):
     """Hold one of the directory's call-replay slots (as many as fit, with
     their workers, in half of the host's CPUs, at most ``_MAX_SLOTS``).
-    Yields whether one is held: False once ``deadline`` (default: the
-    timeout from now) passed without one. The slots are the directory's,
+    Yields whether one is held: False once ``deadline`` passed without
+    one. The slots are the directory's,
     shared by every rank, so they are counted from the host's CPUs, not the
     ones this process is pinned to (a NUMA-pinned rank sees few)."""
     cpus = os.cpu_count() or 1
     count = max(1, min(_MAX_SLOTS, (cpus // 2) // _workers()))
-    if deadline is None:
-        deadline = time.time() + _timeout()
     with contextlib.ExitStack() as held:
         files = [
             held.enter_context(open(directory / f"slot{i}.lock", "a"))

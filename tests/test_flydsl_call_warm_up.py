@@ -571,7 +571,7 @@ def test_a_cache_directory_has_few_replay_slots(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "cpu_count", lambda: 1024)
     monkeypatch.setenv(aot_warm_up._JOBS_ENV, "1")
-    with aot_warm_up.replay_slot(tmp_path) as held:
+    with aot_warm_up.replay_slot(tmp_path, 0.0) as held:
         assert held
     assert len(list(tmp_path.glob("slot*.lock"))) == aot_warm_up._MAX_SLOTS
 
@@ -584,7 +584,7 @@ def test_a_pinned_rank_counts_the_slots_of_the_host(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "cpu_count", lambda: 64)
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
     monkeypatch.setenv(aot_warm_up._JOBS_ENV, "8")
-    with aot_warm_up.replay_slot(tmp_path) as held:
+    with aot_warm_up.replay_slot(tmp_path, 0.0) as held:
         assert held
     assert len(list(tmp_path.glob("slot*.lock"))) == 4  # 32 CPUs / 8 workers
 

@@ -858,12 +858,7 @@ def replayed_instance(name: str, **declared):
             active = _ACTIVE
             if active is None:
                 active = _activate()
-            signature = _NOT_WARMED_UP
-            if active:
-                try:
-                    signature = _capture(site, args, kwargs)
-                except Exception as error:  # noqa: BLE001  it goes on without it
-                    logger.warning(f"FlyDSL AOT warm-up of a {name} instance: {error}")
+            signature = _capture(site, args, kwargs) if active else _NOT_WARMED_UP
             if signature is _NOT_WARMED_UP:
                 return init(self, *args, **kwargs)
             pending = self._flydsl_call = _Pending(entry, signature)
