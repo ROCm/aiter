@@ -46,10 +46,11 @@ def bench_gemm_fn(
 ):
     c_dtype = torch.bfloat16
     config = None
-    if config_overrides:
-        assert preshuffle, "--config is only for --preshuffle"
-        # The tuned config of this shape with the given keys changed.
-        use_gluon = arch_info.get_arch() in ("gfx1250", "gfx1250-strict")
+    assert preshuffle or not config_overrides, "--config is only for --preshuffle"
+    use_gluon = arch_info.get_arch() in ("gfx1250", "gfx1250-strict")
+    if preshuffle and (use_gluon or config_overrides):
+        # The tuned config of this shape, with the --config keys changed. On gfx1250 it
+        # also gives the scale layout that the inputs must have.
         backend = "gluon" if use_gluon else "triton"
         config = dict(_get_config(M, N, K // 2, True, backend=backend)[0])
         config.update(config_overrides)
@@ -79,7 +80,10 @@ def bench_gemm_fn(
 
     if preshuffle:
         kernel_fn = functools.partial(
-            gemm_afp4wfp4_preshuffle, dtype=c_dtype, config=config
+            gemm_afp4wfp4_preshuffle,
+            dtype=c_dtype,
+            config=config,
+            scale_mode=scale_mode,
         )
     elif gluon:
         kernel_fn = functools.partial(
