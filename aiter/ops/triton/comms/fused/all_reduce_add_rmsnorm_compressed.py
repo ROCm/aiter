@@ -25,9 +25,9 @@ Usage:
 
 Config: Q_MIN_ROWS (and TlLamport2RMSNorm's WS_BLK), by group size, come from
 configs/gfx950/triton/fusions/all_reduce_add_rmsnorm_compressed/DEFAULT.json, or
-the constructor's config argument: 192 at 4 GPUs, 512 at 8. Benchmark with
-op_tests/op_benchmarks/triton/bench_all_reduce_add_rmsnorm_compressed.py, which
-times every row count compressed (Q_MIN_ROWS 1) against the exact op.
+the constructor's config argument: 192 at 4 GPUs, 512 at 8. To measure the crossover, run
+op_tests/op_benchmarks/triton/bench_all_reduce_add_rmsnorm_compressed.py
+with --sweep Q_MIN_ROWS=1 to compress every two-shot call on 4 or 8 GPUs.
 
 Every wait of the compressed kernel has a time limit (timeout_s). A wait that passes
 it writes [1, rank, program, site] into the error record of every rank (see error()

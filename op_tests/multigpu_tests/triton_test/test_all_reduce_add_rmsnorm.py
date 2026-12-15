@@ -10,7 +10,7 @@ same bits. Also checks that TL2_CHECK_REPLICATED=1 rejects a residual that
 differs between ranks (the op requires a replicated residual). Runs on 2, 4
 and 8 gfx950 GPUs, and with a 2-rank group on devices 2-3 (group rank != device).
 
-    python3 op_tests/multigpu_tests/triton_test/test_all_reduce_add_rmsnorm.py
+    python3 -m op_tests.multigpu_tests.triton_test.test_all_reduce_add_rmsnorm
     python3 -m pytest -q op_tests/multigpu_tests/triton_test/test_all_reduce_add_rmsnorm.py
 """
 
@@ -25,6 +25,7 @@ from aiter import logger
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.test_common import ensure_spawn_method
+from op_tests.triton_tests.utils.comms import ranks_differ
 
 H, EPS, SCALE = 8192, 1e-6, 0.05
 # Row counts: one-shot is <= 4 rows by default. The second list has odd counts
@@ -107,17 +108,6 @@ def _worker(rank, world, init_method, rows_list, offset):
                 - y.to(torch.bfloat16).view(torch.int16).int()
             ).abs()
             return n + int((d > 1).sum())
-
-        def ranks_differ(out, res_out):
-            mine = torch.cat(
-                [
-                    out.view(torch.uint8).flatten().int(),
-                    res_out.view(torch.uint8).flatten().int(),
-                ]
-            ).cpu()
-            parts = [torch.empty_like(mine) for _ in range(world)]
-            dist.all_gather(parts, mine)  # gloo: CPU tensors
-            return not all(torch.equal(parts[0], p) for p in parts)
 
         def check(tag, rows, o, v, mag, quant):
             if bad(*o, v, mag, quant):
@@ -202,7 +192,7 @@ def test_all_reduce_add_rmsnorm(world, rows_idx, offset):
     assert not failures, "\n".join(failures[:20])
 
 
-if __name__ == "__main__":  # CI runs the multi-GPU tests as scripts
+if __name__ == "__main__":
     if SKIP:
         logger.warning("test_all_reduce_add_rmsnorm skipped: needs gfx950 GPUs")
     else:

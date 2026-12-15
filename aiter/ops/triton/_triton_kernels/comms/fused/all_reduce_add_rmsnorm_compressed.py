@@ -40,10 +40,10 @@ from aiter.ops.triton._triton_kernels.common.comms_gfx950 import (
 from aiter.ops.triton._triton_kernels.comms.fused.all_reduce_add_rmsnorm import (
     _aptr,
     _bases_vec,
-    _canon,
     _hi,
     _hint,
     _lo,
+    _p1_push,
     _pack,
     _pick,
     _sentinel,
@@ -56,16 +56,6 @@ SUB = 2  # chunks per program
 SITE_REDUCE_SCATTER: tl.constexpr = tl.constexpr(1)
 SITE_SCALES: tl.constexpr = tl.constexpr(2)
 SITE_DATA: tl.constexpr = tl.constexpr(3)
-
-
-@triton.jit
-def _p1_push(x_ptr, dst1, nw, PART, ch, g, RANK: tl.constexpr, BLK: tl.constexpr):
-    """phase 1, chunk ch: push chunk ch of part g to GPU g"""
-    loc2 = g * 0 + _hint(ch * BLK + tl.arange(0, BLK))[None, :]
-    gpos2 = g * PART + loc2
-    peer = (g != RANK) & (g * PART + ch * BLK < nw)
-    xv = tl.load(x_ptr + gpos2, mask=peer, other=0)
-    tl.store(dst1 + loc2, _canon(xv), mask=peer, cache_modifier=".wt")
 
 
 @triton.jit
@@ -201,7 +191,11 @@ def _ar_ws2q_kernel(
     # nw and PART are multiples of BLK, so each chunk is either full or inactive.
     # Push all phase-1 chunks before waiting for the first chunk.
     for s in tl.static_range(SUB):
-        _p1_push(x_ptr, dst1, nw, PART, pid * SUB + s, g, RANK, BLK)
+        start = (pid * SUB + s) * BLK
+        loc2 = g * 0 + _hint(start + tl.arange(0, BLK))[None, :]
+        gpos2 = g * PART + loc2
+        peer = (g != RANK) & (g * PART + start < nw)
+        _p1_push(x_ptr, dst1, loc2, gpos2, peer)
     svec = tl.zeros([SUB, G], dtype=tl.float32)
     srow = tl.arange(0, SUB)[:, None]
     for s in tl.range(SUB, loop_unroll_factor=1):

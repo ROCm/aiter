@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Triton all-reduce + residual add + RMSNorm with the fp8-compressed all-gather
-(TlLamport2QRMSNorm) vs the exact op (TlLamport2RMSNorm) on 4 or 8 gfx950 GPUs (on 2
-both run the exact path), bf16 or static-scale fp8 output. The time is the slowest rank, in a
-HIP graph. The compressed op runs with Q_MIN_ROWS = 1, so every two-shot row count
-(> 4 rows) is compressed: the crossover with "exact" is the Q_MIN_ROWS to tune.
-``--sweep Q_MIN_ROWS=512,1024`` times each config value instead."""
+"""Benchmark exact and compressed all-reduce + residual add + RMSNorm with tuned defaults.
+
+Use --sweep Q_MIN_ROWS=1 to measure the compression crossover on 4 or 8 gfx950 GPUs.
+"""
 
 import itertools
 import multiprocessing as mp
@@ -21,6 +19,7 @@ from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm import TlLamport2RMSNorm
 from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm_compressed import (
     TlLamport2QRMSNorm,
+    _get_config as get_compressed_config,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.test_common import ensure_spawn_method
@@ -61,6 +60,7 @@ def benchmark(args, device, tp, comms):
         torch.rand(
             args.hidden,
             generator=torch.Generator(device=device).manual_seed(5),
+            dtype=torch.float32,
             device=device,
         )
         + 0.5
@@ -118,15 +118,13 @@ def _worker(rank, init_method, args):
 
 
 def _comms(args, tp):
-    """The exact op, then a compressed op for each config of --sweep (default: the
-    tuned WS_BLK with Q_MIN_ROWS = 1). The constructors and register() are collective. A
-    config that the constructor rejects is skipped on all ranks."""
+    """Register the exact op and each valid sweep configuration on all ranks."""
     comms = {}
     rank = dist.get_rank(tp.cpu_group)
     exact = TlLamport2RMSNorm(rank, args.world_size, args.hidden, max(args.tokens))
     exact.register(tp.cpu_group)
     comms["exact"] = exact
-    base = {"WS_BLK": exact.ws_blk, "Q_MIN_ROWS": 1}
+    base = get_compressed_config(args.world_size)
     for name, config in get_sweep_configs(args, default="compressed").items():
         config = {**base, **(config or {})}
         try:

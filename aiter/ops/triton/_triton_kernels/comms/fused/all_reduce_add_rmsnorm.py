@@ -196,6 +196,13 @@ def _ar_ws_kernel(
     tl.store(cnt_ptr + pid, (c + 1) % 3)
 
 
+@triton.jit
+def _p1_push(x_ptr, dst1, loc2, gpos2, peer):
+    """Push part g to GPU g using the caller's per-word or full-chunk mask."""
+    xv = tl.load(x_ptr + gpos2, mask=peer, other=0)
+    tl.store(dst1 + loc2, _canon(xv), mask=peer, cache_modifier=".wt")
+
+
 # repr: the config constants (not RANK / SLOT / BASE: per rank or per size)
 _ar_ws2_kernel_repr = make_kernel_repr("_ar_ws2_kernel", ["NGPU", "BLK", "HAS_RES"])
 
@@ -245,12 +252,11 @@ def _ar_ws2_kernel(
     in2 = (loc2 < PART) & (gpos2 < nw)
     peer = (g != RANK) & in2
     # phase 1 push
-    xv = tl.load(x_ptr + gpos2, mask=peer, other=0)
     dst1 = tl.multiple_of(
         (bases + (R1 + c * BUF + RANK * SLOT) * 4).to(tl.pointer_type(tl.int32)),
         [16, 1],
     )
-    tl.store(dst1 + loc2, _canon(xv), mask=peer, cache_modifier=".wt")
+    _p1_push(x_ptr, dst1, loc2, gpos2, peer)
     # reduce my part: row g = GPU g's chunk of my part, row RANK = my x
     gme = _hint(RANK * PART + loc)
     mm = (loc < PART) & (gme < nw)

@@ -1,25 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""
-TlLamport2QRMSNorm (aiter/ops/triton/comms/fused/all_reduce_add_rmsnorm_compressed.py):
-fused
-all-reduce + residual add + RMSNorm whose two-shot calls of >= q_min_rows rows
-send the all-gather as fp8 (one fp32 scale, amax / 448, per 128 values).
+"""Test exact and compressed TlLamport2QRMSNorm dispatch and accuracy on gfx950.
 
-Compressed calls: residual_out vs the fp32 sum + residual, rounded to bf16,
-then quantized and dequantized the same way, with one fp8 step of slack for
-rounding ties. Smaller calls run the exact path: residual_out within 1 ulp or
-the fp32 error bound. Both: out vs the RMSNorm of the kernel's own
-residual_out, all ranks bit-identical, eager and HIP graph replay, bf16 and
-static fp8 output. Runs on 4 and 8 gfx950 GPUs (compressed and exact calls) and
-on 2 (compression is off with 2 GPUs: every call must take the exact path),
-including a 2-rank group on devices 2-3 (group rank != device). A timeout test:
-one of 4 ranks skips a compressed call, the others must stop with an error
-record instead of hanging, and work again after reset().
-
-    python3 op_tests/multigpu_tests/triton_test/test_all_reduce_add_rmsnorm_compressed.py
-    python3 -m pytest -q op_tests/multigpu_tests/triton_test/test_all_reduce_add_rmsnorm_compressed.py
+Cover eager execution, HIP graph replay, subgroups, and timeout recovery.
 """
 
 import multiprocessing as mp
@@ -32,15 +16,14 @@ from aiter import logger
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.test_common import ensure_spawn_method
+from op_tests.triton_tests.utils.comms import ranks_differ
 
 H, EPS, SCALE = 8192, 1e-6, 0.05
-Q_MIN = 512  # use the same threshold for all groups in these tests
-CONFIG = {"WS_BLK": 64, "Q_MIN_ROWS": Q_MIN}
-# Row counts mixing exact calls (< Q_MIN, and one-shot <= 4) and compressed
-# ones, including uneven parts (1027, 2047) and back-to-back mode changes.
+EXPECTED_CUTOFF = {4: 192, 8: 512}
+# Mix dispatch boundaries, uneven parts and back-to-back mode changes.
 ROW_LISTS = [
-    [1, 300, 4, 1027, 64, 2048, 256, 5, 513],
-    [256, 1, 2047, 4, 1024, 3, 600, 2048],
+    [1, 191, 192, 4, 1027, 64, 2048, 256, 5, 513],
+    [256, 1, 2047, 4, 1024, 3, 511, 512, 2048],
     # At hidden=512 each row fills one chunk. These sizes change the tail
     # within a two-chunk receive tile as the inbox rotates.
     [513, 522, 545, 513, 530, 513],
@@ -82,9 +65,11 @@ def _worker(rank, world, init_method, rows_list, offset, hidden):
         "gloo", init_method=init_method, rank=rank, world_size=world
     )
     try:
-        op = TlLamport2QRMSNorm(
-            rank, world, hidden, max(rows_list), config=CONFIG
-        )  # device: the current one
+        op = TlLamport2QRMSNorm(rank, world, hidden, max(rows_list))
+        if world in EXPECTED_CUTOFF:
+            cutoff = EXPECTED_CUTOFF[world]
+            assert not op.compressed(cutoff - 1)
+            assert op.compressed(cutoff)
         op.register(dist.group.WORLD)
         w = (
             torch.rand(
@@ -125,18 +110,16 @@ def _worker(rank, world, init_method, rows_list, offset, hidden):
                 # subnormal step of its group
                 tol = 0.126 * ref.float().abs() + gsc * 2.0**-9 + 1e-30
                 d = (res_out.float() - ref.float()).abs()
-                n = int((d > tol).sum()) + int(res_out.isnan().sum())
+                residual_errors = d > tol
             else:
                 # exact path: the kernel adds the ranks as a tree, not in rank
                 # order; allow 1 ulp or the fp32 bound world * 2^-24 * sum |terms|
                 v = s.to(torch.bfloat16)
                 dr = (res_out.view(torch.int16).int() - v.view(torch.int16).int()).abs()
-                n = int(
-                    (
-                        (dr > 1)
-                        & ((res_out.float() - v.float()).abs() > world * 2.0**-24 * mag)
-                    ).sum()
+                residual_errors = (dr > 1) & (
+                    (res_out.float() - v.float()).abs() > world * 2.0**-24 * mag
                 )
+            n = int((residual_errors | res_out.isnan()).sum())
             # out: the norm of the kernel's own residual_out
             vf = res_out.float()
             y = vf * torch.rsqrt(vf.pow(2).mean(-1, keepdim=True) + EPS) * w.float()
@@ -153,17 +136,6 @@ def _worker(rank, world, init_method, rows_list, offset, hidden):
                 - y.to(torch.bfloat16).view(torch.int16).int()
             ).abs()
             return n + int((d > 1).sum())
-
-        def ranks_differ(out, res_out):
-            mine = torch.cat(
-                [
-                    out.view(torch.uint8).flatten().int(),
-                    res_out.view(torch.uint8).flatten().int(),
-                ]
-            ).cpu()
-            parts = [torch.empty_like(mine) for _ in range(world)]
-            dist.all_gather(parts, mine)  # gloo: CPU tensors
-            return not all(torch.equal(parts[0], p) for p in parts)
 
         def check(tag, rows, o, s, mag, quant):
             kind = "compressed" if op.compressed(rows) else "exact"
@@ -242,8 +214,8 @@ def _timeout_worker(rank, world, init_method):
         "gloo", init_method=init_method, rank=rank, world_size=world
     )
     try:
-        rows = Q_MIN
-        op = TlLamport2QRMSNorm(rank, world, H, rows, config=CONFIG, timeout_s=0.5)
+        rows = EXPECTED_CUTOFF[world]
+        op = TlLamport2QRMSNorm(rank, world, H, rows, timeout_s=0.5)
         op.register(dist.group.WORLD)
         failures = []
         w = torch.ones(H, dtype=torch.bfloat16, device=dev)
@@ -301,7 +273,7 @@ def test_all_reduce_add_rmsnorm_compressed(world, rows_idx, offset, hidden):
     assert not failures, "\n".join(failures[:20])
 
 
-if __name__ == "__main__":  # CI runs the multi-GPU tests as scripts
+if __name__ == "__main__":
     if SKIP:
         logger.warning(
             "test_all_reduce_add_rmsnorm_compressed skipped: needs gfx950 GPUs"
