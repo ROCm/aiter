@@ -341,6 +341,34 @@ def test_a_timeout_is_a_failure_only_for_a_replay_given_its_full_time(
     assert replay_process.failed() == recorded
 
 
+@pytest.mark.parametrize("same_path", [True, False])
+def test_a_stamp_is_removed_only_for_a_table_changed_where_it_was_read(
+    tmp_path, monkeypatch, same_path
+):
+    """Another install sharing the cache directory reads its table elsewhere:
+    its stamps are another environment's, not stale, or the two installs
+    remove each other's stamps at every start."""
+    import json
+
+    from aiter.aot.flydsl import aot_warm_up
+
+    table = tmp_path / "tuned.csv"
+    table.write_text("M,N,K\n1,2,3\n")
+    monkeypatch.setattr(aot_warm_up, "_config_file", lambda config, set_to: str(table))
+    monkeypatch.delenv("AITER_CONFIG_X", raising=False)
+    deps = aot_warm_up.replay_deps([], {("AITER_CONFIG_X", "d", "t"): str(table)})
+    assert deps["tables"][0]["path"] == str(table)
+    assert aot_warm_up.deps_changed(deps) is None
+    if not same_path:
+        deps["tables"][0]["path"] = "/another/install/tuned.csv"
+    deps["tables"][0]["sha"] = "0" * 64
+    stamp = tmp_path / "call-e-1.done"
+    held = tmp_path / "call-e-1.abc.done"
+    held.write_text(json.dumps({"command": "x", "deps": deps}))
+    assert aot_warm_up.valid_stamp(stamp) is None
+    assert held.exists() != same_path
+
+
 def test_a_failure_is_written_whole(tmp_path, monkeypatch):
     """Other ranks read the count of tries in a .failed file: a partial read
     would start the count over."""

@@ -306,7 +306,10 @@ entries beneath their routed custom ops.
 - **Stamp** `warm_up/call-<entry>-<digest>.<deps>.done` holds what the
   replay depended on: the aiter sources it imported, the variables they
   name, and the tuned tables it read (`call_replay._config_reads`), each with its
-  hash. It is reused only while all of them are unchanged.
+  path and hash. It is reused only while all of them are unchanged. One whose
+  table changed at the same path is removed; one recorded under other
+  sources, variables or table paths (another install sharing the cache
+  directory) is kept, up to eight per signature.
 - **Strict mode.** `AITER_FLYDSL_AOT_STRICT=1` raises `StrictCompileError`
   on any build, trace or compile at a launch inside a warmed-up call (or one
   whose replay failed). Without it a WARNING names such a kernel once.
