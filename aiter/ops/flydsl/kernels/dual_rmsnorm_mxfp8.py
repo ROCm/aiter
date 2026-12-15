@@ -1,4 +1,4 @@
-"""Wave32 dual RMSNorm with MXFP8 query output for V4.1 Flash."""
+"""Wave32 dual RMSNorm with MXFP8 query output and BF16 key output."""
 
 from functools import cache
 
@@ -27,15 +27,19 @@ def _norm(partials, base, width, epsilon):
 
 
 @cache
-def build_dual_norm(device: int, query_stride: int, key_stride: int):
+def build_dual_norm(device, query_width, key_width, query_stride, key_stride):
     """Keep compiled launchers local to each GPU and input layout."""
+
+    keys_per_thread = key_width // 128
+    queries_per_thread = max(2, (1 << (query_width - 1).bit_length()) // 128)
+    lanes_per_group = 32 // queries_per_thread
 
     @fx.struct
     class Scratch:
         sums: fx.Array[fx.Float32, 8, 16]
 
     @flyc.kernel
-    def v41_dual_norm(
+    def dual_rmsnorm_mxfp8(
         query: fx.Tensor, key: fx.Tensor, query_weight: fx.Tensor,
         key_weight: fx.Tensor, quantized: fx.Tensor, scales: fx.Tensor,
         normalized: fx.Tensor, eps_query: fx.Float32, eps_key: fx.Float32,
@@ -44,39 +48,40 @@ def build_dual_norm(device: int, query_stride: int, key_stride: int):
         row = fx.block_idx.x
         thread = fx.thread_idx.x
         partials = fx.SharedAllocator().allocate(Scratch).sums.peek().view(fx.make_layout(8, 1))
-        active = thread < 80
-        start = active.select(thread * 16, fx.Int32(0))
+        active = thread < query_width // queries_per_thread
+        start = active.select(thread * queries_per_thread, fx.Int32(0))
         queries, keys = [], []
-        for index in range_constexpr(16):
+        for index in range_constexpr(queries_per_thread):
             value = query[row, start + index].to(fx.Float32)
             queries.append(active.select(value, fx.Float32(0.0)))
-        for index in range_constexpr(4):
-            keys.append(key[row, thread * 4 + index].to(fx.Float32))
+        for index in range_constexpr(keys_per_thread):
+            keys.append(key[row, thread * keys_per_thread + index].to(fx.Float32))
         query_sum = _partial(queries)
         key_sum = _partial(keys)
         if thread % 32 == 0:
             partials[thread // 32] = query_sum
             partials[4 + thread // 32] = key_sum
         fx.gpu.barrier()
-        query_norm = _norm(partials, 0, 1280, eps_query)
-        key_norm = _norm(partials, 4, 512, eps_key)
+        query_norm = _norm(partials, 0, query_width, eps_query)
+        key_norm = _norm(partials, 4, key_width, eps_key)
         if active:
             peak = floor
-            for index in range_constexpr(16):
+            for index in range_constexpr(queries_per_thread):
                 queries[index] = queries[index] * query_norm * query_weight[start + index].to(fx.Float32)
                 peak = fx.maxnumf(peak, fx.absf(queries[index]))
-            peak = fx.maxnumf(peak, peak.shuffle_xor(1, 32))
+            for stage in range_constexpr(lanes_per_group.bit_length() - 1):
+                peak = fx.maxnumf(peak, peak.shuffle_xor(1 << stage, 32))
             exponent = ((peak.bitcast(fx.Int32) + 0x200000) >> 23) - 8
             scale = (exponent < 0).select(fx.Int32(0), exponent)
             multiplier = ((fx.Int32(254) - scale) << 23).bitcast(fx.Float32)
-            for index in range_constexpr(16):
+            for index in range_constexpr(queries_per_thread):
                 scaled = fx.maxnumf(queries[index] * multiplier, fx.Float32(-448.0))
                 scaled = fx.minnumf(scaled, fx.Float32(448.0))
                 quantized[row, start + index] = scaled.to(fx.Float8E4M3FN)
-            if thread % 2 == 0:
-                scales[row, thread // 2] = scale.to(fx.Uint8)
-        for group in range_constexpr(4):
-            column = thread * 4 + group
+            if thread % lanes_per_group == 0:
+                scales[row, thread // lanes_per_group] = scale.to(fx.Uint8)
+        for group in range_constexpr(keys_per_thread):
+            column = thread * keys_per_thread + group
             value = keys[group] * key_norm * key_weight[column].to(fx.Float32)
             bits = value.bitcast(fx.Int32)
             rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
@@ -89,7 +94,7 @@ def build_dual_norm(device: int, query_stride: int, key_stride: int):
         normalized: fx.Tensor, eps_query: fx.Float32, eps_key: fx.Float32,
         floor: fx.Float32, rows: fx.Int32, stream: fx.Stream,
     ):
-        v41_dual_norm(
+        dual_rmsnorm_mxfp8(
             query, key, query_weight, key_weight, quantized, scales, normalized,
             eps_query, eps_key, floor,
         ).launch(grid=(rows, 1, 1), block=(128, 1, 1), stream=stream)
