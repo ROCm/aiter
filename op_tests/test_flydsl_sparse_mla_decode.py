@@ -6,12 +6,17 @@
 import argparse
 import itertools
 import math
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from statistics import median
+from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
 
 import pandas as pd
 import pytest
 import torch
+from flydsl.utils import env
 
 import aiter
 from aiter.jit.utils.chip_info import get_gfx_runtime
@@ -125,8 +130,10 @@ def _check(got, ref, name, return_lse=True):
 
 
 def _equal(a, b):
-    assert torch.equal(a[0], b[0])
-    assert (a[1] is None and b[1] is None) or torch.equal(a[1], b[1])
+    _require(torch.equal(a[0], b[0]), "decode outputs differ")
+    _require(
+        a[1] is None and b[1] is None or torch.equal(a[1], b[1]), "decode LSE differs"
+    )
 
 
 def _accuracy(heads, gen):
@@ -187,8 +194,10 @@ def _head_groups_empty(gen):
     for splits in (1, 4):
         opts = {"num_splits": splits, "return_lse": True}
         out, lse = decode(q, kv, iptr, slots.flatten()[:0], **opts)
-        assert torch.equal(out, torch.zeros_like(out))
-        assert torch.isneginf(lse).all()
+        _require(torch.equal(out, torch.zeros_like(out)), "empty rows must be zero")
+        _require(
+            torch.isneginf(lse).all(), "empty rows must have negative-infinite LSE"
+        )
         _equal((out, lse), decode(q, kv, indices=slots, topk_length=iptr[:1], **opts))
 
 
@@ -226,7 +235,10 @@ def _head_groups_strided_graph(gen):
         graph.replay()
         _check(csr, run_torch(q, kv, slots), "B=1, H=128, strided graph replay")
         _equal(csr, dense)
-    assert storage[..., :2].isnan().all() and storage[..., 514:].isnan().all()
+    _require(
+        storage[..., :2].isnan().all() and storage[..., 514:].isnan().all(),
+        "strided output overwrote guard columns",
+    )
 
     # B>1 short-K auto-dispatch routes H=96 to H=16 head groups with S=1.
     q4 = torch.empty((4, 96, 580), dtype=torch.bfloat16, device="cuda")[..., 2:578]
@@ -263,7 +275,10 @@ def _head_groups_strided_graph(gen):
         graph4.replay()
         _check(csr4, run_torch(q4, kv, slots4), "B=4, H=96, short-K grouped graph")
         _equal(csr4, dense4)
-    assert storage4[..., :2].isnan().all() and storage4[..., 514:].isnan().all()
+    _require(
+        storage4[..., :2].isnan().all() and storage4[..., 514:].isnan().all(),
+        "split-K graph overwrote guard columns",
+    )
 
 
 def _high_scale_splitk():
@@ -289,7 +304,10 @@ def _high_scale_splitk():
     kv[:, 512:528].view(torch.float32).fill_(2.0**113)
     indices = torch.zeros((1, 128), dtype=torch.int32, device=q.device)
     got = decode(q, kv, indices=indices, num_splits=2, return_lse=True)
-    assert torch.equal(got[0], torch.full_like(got[0], 2.0**121))
+    _require(
+        torch.equal(got[0], torch.full_like(got[0], 2.0**121)),
+        "split-K must preserve the high-scale value",
+    )
     _check(got, run_torch(q, kv, indices), "split-K numerator overflow")
 
     q[..., 512] = 1
@@ -304,7 +322,7 @@ def _high_scale_splitk():
         got = decode(
             q, kv, indices=idx, num_splits=2, return_lse=True, softmax_scale=scale
         )
-        assert torch.equal(got[0], torch.ones_like(got[0])), (a, b)
+        _require(torch.equal(got[0], torch.ones_like(got[0])), (a, b))
         _check(
             got,
             run_torch(q, kv, idx, softmax_scale=scale),
@@ -324,13 +342,16 @@ def _high_scale_splitk():
         device=q.device,
     )
     got = decode(q, kv, indices=idx, num_splits=3, return_lse=True)
-    assert torch.equal(got[0], torch.ones_like(got[0]))
+    _require(
+        torch.equal(got[0], torch.ones_like(got[0])),
+        "three-split cancellation must leave the unit contribution",
+    )
     _check(got, run_torch(q, kv, idx), "split-K signed 3-split cancellation")
 
 
 def _reducer_splits_and_holes(gen):
     kv = _cache(257, gen)
-    split_counts = (2, 3, 5, 7, 8, 11, 16, 17, 31, 32, 33, 64)
+    split_counts = (2, 3, 5, 6, 7, 8, 11, 16, 17, 31, 32, 33, 64)
     for tokens, heads in ((1, 12), (8, 64)):
         q = _q(tokens, heads, gen)
         for splits in split_counts:
@@ -373,30 +394,51 @@ def _reducer_splits_and_holes(gen):
             slots[:, hole] = -1
             out.fill_(float("nan"))
             got = decode(q, kv, indices=slots, num_splits=32, return_lse=True, out=out)
-            assert got[0] is out
+            _require(got[0] is out, "decode did not reuse the output buffer")
             _check(got, run_torch(q, kv, slots), f"B={tokens}, H={heads}, {name}")
-        assert storage[..., :2].isnan().all() and storage[..., 514:].isnan().all()
+        _require(
+            storage[..., :2].isnan().all() and storage[..., 514:].isnan().all(),
+            "strided output overwrote guard columns",
+        )
 
-    po = torch.full((1, 32, 1, 512), float("nan"), device="cuda", dtype=torch.float32)
-    pl = torch.zeros((1, 32, 1, 2), device=po.device, dtype=torch.float32)
+    cu_num = sparse_mla_decode._device_cu_num(torch.cuda.current_device())
+    for variant, tokens in (("fast_small", 1), ("fast", (cu_num + 11) // 12)):
+        q = _q(tokens, 12, gen)
+        out = torch.empty((tokens, 12, 512), device=q.device, dtype=q.dtype)
+        for splits in (2, 3):
+            slots = torch.arange(64 * splits, device=q.device, dtype=torch.int32)
+            for mask in range(1 << splits):
+                live = (mask >> (slots // 64)) & 1
+                indices = torch.where(live.bool(), slots, -1).expand(tokens, -1)
+                out.fill_(float("nan"))
+                got = decode(
+                    q, kv, indices=indices, num_splits=splits, return_lse=True, out=out
+                )
+                _check(
+                    got,
+                    run_torch(q, kv, indices),
+                    f"{variant} S={splits}, mask={mask:#b}",
+                )
+
+    po = torch.full((1, 33, 1, 512), float("nan"), device="cuda", dtype=torch.float32)
+    pl = torch.zeros((1, 33, 1, 2), device=po.device, dtype=torch.float32)
     # Slot 0 has ds == 0; slot 1 has ds > 0 but exp2(-1024) underflows.
     pl[:, (1, 31), :, 1] = 1
     po[:, 31] = 3
     out = torch.empty((1, 1, 512), device=po.device, dtype=torch.bfloat16)
     lse_out = torch.empty((1, 1), device=po.device, dtype=torch.float32)
-    target = sparse_mla_decode.get_rocm_arch()
     args = tuple(map(sparse_mla_decode.ptr_arg, (po, pl, out, lse_out)))
     stream = torch.cuda.current_stream()
-    for variant in ("fast", "fast_small"):
-        reduce = sparse_mla_decode._get_reduce(target, po.get_device(), True, variant)
+    for variant, splits in (("fast", 32), ("fast_small", 32), ("general", 33)):
+        reduce = sparse_mla_decode.build_sparse_mla_decode_reduce_module(True, variant)
         pl[:, 1, :, 0] = -1024
-        sparse_mla_decode._run_compiled(reduce, *args, 1, 1, 32, 512, 512, stream)
-        assert torch.equal(out, torch.full_like(out, 3)), variant
-        assert torch.equal(lse_out, torch.zeros_like(lse_out)), variant
+        sparse_mla_decode._run_compiled(reduce, *args, 1, 1, splits, 512, 512, stream)
+        _require(torch.equal(out, torch.full_like(out, 3)), variant)
+        _require(torch.equal(lse_out, torch.zeros_like(lse_out)), variant)
         # Give the poisoned slot positive weight to prove NaNs are observable.
         pl[:, 1, :, 0] = 0
-        sparse_mla_decode._run_compiled(reduce, *args, 1, 1, 32, 512, 512, stream)
-        assert out.isnan().all(), variant
+        sparse_mla_decode._run_compiled(reduce, *args, 1, 1, splits, 512, 512, stream)
+        _require(out.isnan().all(), variant)
 
 
 def _empty(gen):
@@ -406,8 +448,10 @@ def _empty(gen):
     iptr = torch.zeros(3, dtype=torch.int32, device="cuda")
     for splits in (1, 4):
         out, lse = decode(q, kv, iptr, ids, num_splits=splits, return_lse=True)
-        assert torch.equal(out, torch.zeros_like(out))
-        assert torch.isneginf(lse).all()
+        _require(torch.equal(out, torch.zeros_like(out)), "empty rows must be zero")
+        _require(
+            torch.isneginf(lse).all(), "empty rows must have negative-infinite LSE"
+        )
         _equal(
             (out, lse),
             decode(
@@ -415,7 +459,10 @@ def _empty(gen):
             ),
         )
     out, lse = decode(q[:0], kv, iptr[:1], ids, num_splits=16, return_lse=True)
-    assert out.shape == (0, 12, 512) and lse.shape == (0, 12)
+    _require(
+        out.shape == (0, 12, 512) and lse.shape == (0, 12),
+        "zero-token output or LSE shape",
+    )
     empty_out = torch.empty((0, 12, 512), dtype=q.dtype, device=q.device)
     with patch.object(sparse_mla_decode, "_run_compiled") as run:
         got_out, got_lse = decode(
@@ -426,10 +473,16 @@ def _empty(gen):
             num_splits=4,
             return_lse=False,
         )
-    assert got_out is empty_out and got_lse is None and run.call_count == 0
+    _require(
+        got_out is empty_out and got_lse is None and (run.call_count == 0),
+        "zero-token call must return the supplied output without launching",
+    )
     dense = torch.full((2, 129), -1, dtype=torch.int32, device="cuda")
     out, lse = decode(q, kv, indices=dense, num_splits=1, return_lse=True)
-    assert torch.equal(out, torch.zeros_like(out)) and torch.isneginf(lse).all()
+    _require(
+        torch.equal(out, torch.zeros_like(out)) and torch.isneginf(lse).all(),
+        "all-hole dense rows must give zero and negative-infinite LSE",
+    )
 
     # Exact zero-valued live row (finite LSE, zero reference norm).
     zero_kv = torch.zeros((1, _RECORD_BYTES), dtype=torch.uint8, device="cuda")
@@ -482,9 +535,12 @@ def _strided_and_graph(gen):
     iptr = (torch.arange(4, device="cuda") * slots.shape[1]).repeat_interleave(2)[1::2]
     opts = {"num_splits": 4, "return_lse": True, "has_invalid": False}
     eager = decode(q, kv, iptr, flat, out=out, **opts)
-    assert eager[0] is out
+    _require(eager[0] is out, "eager CSR did not reuse the output buffer")
     _check((out[..., :512], eager[1]), run_torch(q, kv, slots), "strided CSR")
-    assert storage[..., :2].isnan().all() and storage[..., 514:].isnan().all()
+    _require(
+        storage[..., :2].isnan().all() and storage[..., 514:].isnan().all(),
+        "strided output overwrote guard columns",
+    )
 
     warmup(
         heads=(32,),
@@ -537,38 +593,59 @@ def _past_4gib(gen):
         )
 
 
-def _assert_refused(q, kv, args=(), kwargs=None):
+def _assert_refused(q, kv, args=(), kwargs=None, reason=r".+"):
     kwargs = {} if kwargs is None else kwargs
-    assert not supported(q, kv, *args, **kwargs), (args, kwargs)
+    _require(not supported(q, kv, *args, **kwargs), "invalid call was supported")
     tracked = [
         t
         for t in (q, kv, *args, *kwargs.values())
         if torch.is_tensor(t) and t.layout == torch.strided
+        # The overflow regressions use expanded indices with enormous logical extents.
+        and t.numel() <= sparse_mla_decode._MAX_INDEX_ELEMS
     ]
-    snaps = [t.clone() for t in tracked]
+
+    def as_bytes(t):
+        return t.resolve_neg().resolve_conj().contiguous().reshape(-1).view(torch.uint8)
+
+    snaps = [as_bytes(t).clone() for t in tracked]
     with patch.object(sparse_mla_decode, "_run_compiled") as run:
-        with pytest.raises(ValueError):
+        with pytest.raises(
+            ValueError,
+            match=rf"^unsupported flydsl_sparse_mla_decode_fp8ds call: {reason}",
+        ):
             decode(q, kv, *args, **kwargs)
-        assert run.call_count == 0
+        _require(run.call_count == 0, "refused call launched a kernel")
     for t, snap in zip(tracked, snaps):
-        assert torch.equal(t, snap)
+        _require(torch.equal(as_bytes(t), snap), "refused call modified a tensor")
 
 
 def _negative_predicate(gen):
     q, kv = _q(2, 12, gen), _cache(16, gen)
     idx = torch.zeros((2, 8), dtype=torch.int32, device="cuda")
     sentinel = torch.full((2, 12, 512), 7.5, dtype=q.dtype, device=q.device)
-    assert supported(q, kv, indices=idx)
+    _require(supported(q, kv, indices=idx), "valid dense inputs were refused")
     out = torch.empty((32, 3, 518), dtype=q.dtype, device=q.device).transpose(0, 1)[
         ..., 2:516
     ]
-    assert out.shape == (3, 32, 514) and out.stride() == (518, 1554, 1)
-    assert supported(_q(3, 32, gen), kv, indices=idx[:1].expand(3, -1), out=out)
+    _require(
+        out.shape == (3, 32, 514) and out.stride() == (518, 1554, 1),
+        "unexpected strided-output fixture layout",
+    )
+    _require(
+        supported(_q(3, 32, gen), kv, indices=idx[:1].expand(3, -1), out=out),
+        "disjoint transposed output was refused",
+    )
 
     buf = torch.zeros((4, 12, 576), dtype=q.dtype, device=q.device)
-    assert supported(buf[::2], kv, indices=idx, out=buf[1::2, :, :512])
+    _require(
+        supported(buf[::2], kv, indices=idx, out=buf[1::2, :, :512]),
+        "interleaved disjoint views were refused",
+    )
     buf = torch.zeros((2, 12, 1088), dtype=q.dtype, device=q.device)
-    assert supported(buf[:, :, :576], kv, indices=idx, out=buf[:, :, 576:])
+    _require(
+        supported(buf[:, :, :576], kv, indices=idx, out=buf[:, :, 576:]),
+        "disjoint slices of the same allocation were refused",
+    )
     buf = torch.zeros((3, 12, 576), dtype=q.dtype, device=q.device)
     _assert_refused(buf[:-1], kv, kwargs={"indices": idx, "out": buf[1:, :, :512]})
     out = torch.zeros((2, 12, 512), dtype=q.dtype, device=q.device)
@@ -579,14 +656,14 @@ def _negative_predicate(gen):
 
     iptr = torch.arange(3, dtype=torch.int64, device=q.device) * idx.shape[1]
     slots = idx.flatten().long()
-    assert supported(q, kv, iptr, slots)
+    _require(supported(q, kv, iptr, slots), "valid CSR inputs were refused")
     _assert_refused(q, kv, args=(iptr, slots.to_sparse()))
     # A dtype view requires an aligned storage offset; slice the storage instead.
     byte_buf = torch.zeros(slots.numel() * 8 + 1, dtype=torch.uint8, device=q.device)
     misaligned = torch.empty(0, dtype=torch.int64, device=q.device).set_(
         byte_buf.untyped_storage()[1:], 0, slots.shape
     )
-    assert misaligned.data_ptr() % 8 != 0
+    _require(misaligned.data_ptr() % 8 != 0, "CSR misalignment fixture is aligned")
     _assert_refused(q, kv, args=(iptr, misaligned))
     q_mis = torch.zeros((2, 12, 578), dtype=q.dtype, device=q.device)[..., 1:577]
     out_mis = torch.zeros((2, 12, 514), dtype=q.dtype, device=q.device)[..., 1:513]
@@ -653,6 +730,19 @@ def _negative_predicate(gen):
     ):
         _assert_refused(q, kv, kwargs=kwargs)
 
+    _assert_refused(q, kv.cpu(), (iptr, slots), {"out": sentinel})
+    _assert_refused(q, kv, (iptr, slots), {"out": sentinel.cpu()})
+    _assert_refused(q, kv, (iptr.cpu(), slots), {"out": sentinel})
+    _assert_refused(q, kv, (iptr, slots.cpu()), {"out": sentinel})
+    _assert_refused(
+        q, kv, kwargs={"indices": idx, "topk_length": iptr[:2].cpu(), "out": sentinel}
+    )
+    if torch.cuda.device_count() >= 2:
+        other = torch.device("cuda", 1 if q.device.index == 0 else 0)
+        _assert_refused(q, kv.to(other), (iptr, slots), {"out": sentinel})
+        _assert_refused(q, kv, (iptr, slots.to(other)), {"out": sentinel})
+        _assert_refused(q, kv, (iptr, slots), {"out": sentinel.to(other)})
+
     # Architecture and compiler-target compatibility checks (including warmup).
     for dev_arch, comp_target in (
         ("gfx950", "gfx950"),
@@ -668,7 +758,7 @@ def _negative_predicate(gen):
             with patch.object(sparse_mla_decode, "_run_compiled") as run:
                 with pytest.raises(ValueError):
                     warmup(device=q.device, heads=(), return_lse=(False,))
-                assert run.call_count == 0
+                _require(run.call_count == 0, "refused warmup launched a kernel")
     with (
         patch.object(sparse_mla_decode, "_device_arch", return_value="gfx1250-strict"),
         patch.object(
@@ -690,8 +780,14 @@ def _negative_predicate(gen):
     launch, reduce, xnack_launch, xnack_reduce, launch_again, reduce_again = (
         call.args[0] for call in run.call_args_list
     )
-    assert launch is launch_again and launch is not xnack_launch
-    assert reduce is reduce_again and reduce is not xnack_reduce
+    _require(
+        launch is launch_again and launch is not xnack_launch,
+        "producer cache must distinguish compiler target suffixes",
+    )
+    _require(
+        reduce is reduce_again and reduce is not xnack_reduce,
+        "reducer cache must distinguish compiler target suffixes",
+    )
 
     # Confirm the next valid GPU call still produces the exact reference output.
     _check(
@@ -861,6 +957,8 @@ def bench_decode(
 
 
 def _require_gfx():
+    if not torch.cuda.is_available():
+        pytest.skip("Sparse MLA decode requires ROCm hardware")
     arch = get_gfx_runtime()
     if arch not in _ARCHS:
         pytest.skip(f"Sparse MLA decode unsupported on {arch}")
@@ -878,9 +976,10 @@ def test_accuracy(heads):
 
 @pytest.mark.parametrize("topk,expected", ((2048, 32), (256, 4)))
 def test_head_groups_auto_num_splits(topk, expected):
-    assert (
+    _require(
         sparse_mla_decode.auto_num_splits(1, topk, 192, waves_per_cta=4, ctas_per_cu=3)
-        == expected
+        == expected,
+        "unexpected grouped auto split count",
     )
 
 
@@ -901,8 +1000,11 @@ def test_head_groups_dispatch():
         patch.object(
             torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True
         ),
-        patch.object(torch.cuda, "device"),
-        patch.object(torch.cuda, "current_stream"),
+        patch.object(torch.cuda, "device") as select_device,
+        patch.object(torch.cuda, "current_stream") as current_stream,
+        patch.object(mla, "_LAUNCHER_CACHE", {}),
+        patch.object(mla, "_REDUCE_CACHE", {}),
+        patch.object(mla, "_is_capturing", return_value=False),
         patch.object(mla, "_device_arch", return_value=arch),
         patch.object(mla, "_device_cu_num", return_value=192),
         patch.object(mla, "get_rocm_arch", return_value=arch),
@@ -922,15 +1024,28 @@ def test_head_groups_dispatch():
                 lengths = slots.new_full((b,), 2048) if mode == "dense_len" else None
                 decode(q, kv, indices=slots, topk_length=lengths, num_splits=splits)
             launch.assert_called_with(
-                arch, False, q.get_device(), kernel_heads, mode, True, True, False
+                arch,
+                False,
+                q.get_device(),
+                kernel_heads,
+                mode,
+                True,
+                True,
+                False,
+                (4, 4),
             )
             reduce.assert_called_with(arch, q.get_device(), False, variant)
+            select_device.assert_called_with(q.device)
+            current_stream.assert_called_with(q.device)
             producer, reducer = run.call_args_list
-            assert (
-                producer.args[0] is launch.return_value and producer.args[9] == groups
+            _require(
+                producer.args[0] is launch.return_value and producer.args[9] == groups,
+                "incorrect producer or head-group count",
             )
-            assert reducer.args[0] is reduce.return_value
+            _require(reducer.args[0] is reduce.return_value, "incorrect reducer")
             run.reset_mock()
+            mla._LAUNCHER_CACHE.clear()
+            mla._REDUCE_CACHE.clear()
 
         # Short-K (<=256) B>1 head-group S=1 dispatch scales with CU count and respects overrides.
         short_cases = [
@@ -973,14 +1088,29 @@ def test_head_groups_dispatch():
                     True,
                     expect_split,
                     False,
+                    (4, 4),
                 )
-                assert len(run.call_args_list) == (2 if expect_split else 1)
+                _require(
+                    len(run.call_args_list) == (2 if expect_split else 1),
+                    "reducer launch does not match split-K selection",
+                )
                 producer = run.call_args_list[0]
-                assert (
+                _require(
                     producer.args[0] is launch.return_value
-                    and producer.args[9] == groups
+                    and producer.args[9] == groups,
+                    "incorrect producer or head-group count",
                 )
                 run.reset_mock()
+                mla._LAUNCHER_CACHE.clear()
+
+        q = torch.zeros((1, 12, 576), dtype=torch.bfloat16)
+        slots = torch.zeros((1, 2048), dtype=torch.int32)
+        for k, hint, expected in ((2048, 256, 4), (256, 2048, 4)):
+            decode(q, kv, indices=slots[:, :k], expected_topk=hint)
+            _require(
+                run.call_args_list[0].args[8] == expected, "expected_topk split count"
+            )
+            run.reset_mock()
 
 
 def test_refused_calls_cpu():
@@ -991,6 +1121,32 @@ def test_refused_calls_cpu():
     sentinel = torch.full((2, 12, 512), 3.5, dtype=torch.bfloat16)
     iptr = torch.tensor([0, 8, 16], dtype=torch.int32)
     slots = idx.flatten()
+    _assert_refused(
+        q, kv, (iptr, slots), {"out": sentinel}, reason="q must be on a CUDA device"
+    )
+    with pytest.raises(ValueError, match="unsupported sparse MLA decode device: cpu"):
+        warmup(device="cpu")
+    with patch.object(mla, "_run_compiled") as run:
+        for kwargs, reason in (
+            ({"heads": (12, 13)}, "heads"),
+            ({"num_splits": (1, True)}, "num_splits"),
+            ({"num_splits": True}, "num_splits"),
+            ({"num_splits": (1, 1.5)}, "num_splits"),
+            ({"num_splits": (1, 65536)}, "num_splits"),
+            (
+                {
+                    "index_dtypes": (
+                        (torch.int32, torch.int32),
+                        (torch.int64, torch.float32),
+                    )
+                },
+                "index_dtypes",
+            ),
+            ({"index_dtypes": ((torch.int32,),)}, "index_dtypes"),
+        ):
+            with pytest.raises(ValueError, match=rf"^warmup {reason}"):
+                warmup(device="cuda:0", **kwargs)
+        run.assert_not_called()
     guard_overlap = torch.zeros(12 * 512 + 2, dtype=torch.bfloat16).as_strided(
         (1, 12, 514), (6144, 512, 1)
     )
@@ -1032,26 +1188,340 @@ def test_refused_calls_cpu():
         _assert_refused(
             q, empty_kv, kwargs={"indices": idx, "has_invalid": False, "out": sentinel}
         )
+        expanded = torch.zeros(1, dtype=torch.int32).expand((1 << 63) - 1)
+        _assert_refused(
+            q,
+            kv,
+            (iptr, expanded),
+            {"out": sentinel},
+            reason="kv_indices must have at most",
+        )
+        _assert_refused(
+            q[:1],
+            kv,
+            kwargs={"indices": expanded[None, :], "out": sentinel[:1]},
+            reason="indices K must be at most",
+        )
         for bad_target in ("gfx950", "gfx1250-strict"):
             with patch.object(mla, "get_rocm_arch", return_value=bad_target):
                 _assert_refused(q, kv, kwargs={"indices": idx, "out": sentinel})
                 with patch.object(mla, "_run_compiled") as run:
                     with pytest.raises(ValueError):
                         warmup(device="cuda:0", heads=(), return_lse=(False,))
-                    assert run.call_count == 0
+                    _require(run.call_count == 0, "refused warmup launched a kernel")
+        local, remote = torch.device("cuda:0"), torch.device("cuda:1")
+        for other, name in (
+            (kv, "kv_buffer"),
+            (iptr, "kv_indptr"),
+            (slots, "kv_indices"),
+            (sentinel, "out"),
+        ):
+            with patch.object(
+                torch.Tensor,
+                "device",
+                property(lambda t, other=other: remote if t is other else local),
+            ):
+                _assert_refused(q, kv, (iptr, slots), {"out": sentinel}, reason=name)
         # Confirm a valid call still dispatches after all refused calls.
-        assert supported(q, kv, indices=idx, out=sentinel)
+        _require(
+            supported(q, kv, indices=idx, out=sentinel),
+            "valid dense call with out was refused",
+        )
         with (
             patch.object(torch.cuda, "device"),
             patch.object(torch.cuda, "current_stream"),
             patch.object(mla, "_device_cu_num", return_value=192),
             patch.object(mla, "ptr_arg"),
             patch.object(mla, "_get_launcher") as launch,
+            patch.object(mla, "_LAUNCHER_CACHE", {}),
+            patch.object(mla, "_REDUCE_CACHE", {}),
+            patch.object(mla, "_is_capturing", return_value=False) as capture,
+            patch.dict(os.environ, {"COMPILE_ONLY": "0"}),
             patch.object(mla, "_run_compiled") as run,
         ):
             got_out, got_lse = decode(q, kv, indices=idx, num_splits=1, out=sentinel)
-            assert got_out is sentinel and got_lse is None
-            assert run.call_count == 1 and run.call_args.args[0] is launch.return_value
+            _require(
+                got_out is sentinel and got_lse is None,
+                "no-LSE call must reuse out and return no LSE",
+            )
+            _require(
+                run.call_count == 1 and run.call_args.args[0] is launch.return_value,
+                "S=1 must launch only the producer",
+            )
+
+            capture.return_value = True
+            run.reset_mock()
+            widths = (4, 4)
+            launcher_key = (
+                "gfx1250",
+                False,
+                q.get_device(),
+                12,
+                "dense",
+                True,
+                True,
+                False,
+                widths,
+            )
+            producer = SimpleNamespace(_cf_by_specialization={widths: object()})
+            reducer = SimpleNamespace(_cf=object())
+            reduce_key = ("gfx1250", q.get_device(), False, "fast_small")
+            for cache, key, exe in (
+                (mla._REDUCE_CACHE, reduce_key, reducer),
+                (mla._LAUNCHER_CACHE, launcher_key, producer),
+            ):
+                cache[key] = exe
+                with pytest.raises(RuntimeError, match="not warmed"):
+                    decode(q, kv, indices=idx, num_splits=2, out=sentinel)
+                run.assert_not_called()
+                del cache[key]
+
+            mla._LAUNCHER_CACHE[launcher_key] = producer
+            mla._REDUCE_CACHE[reduce_key] = reducer
+            with patch.object(mla, "_COMPILE_LOCK") as lock:
+                decode(q, kv, indices=idx, num_splits=2, out=sentinel)
+                lock.__enter__.assert_not_called()
+            producer_call, reducer_call = run.call_args_list
+            _require(
+                producer_call.args[0] is producer,
+                "capture did not reuse the warmed producer",
+            )
+            _require(
+                reducer_call.args[0] is reducer,
+                "capture did not reuse the warmed reducer",
+            )
+
+
+def test_concurrent_cold_compile_cpu():
+    mla = sparse_mla_decode
+    kv = torch.zeros((1, _RECORD_BYTES), dtype=torch.uint8)
+    slots = torch.zeros((2, 1), dtype=torch.int32)
+    queries = [torch.zeros((2, h, 576), dtype=torch.bfloat16) for h in (12, 16)]
+    run_compiled = mla._run_compiled
+    active = threading.Lock()
+
+    def compile_locked(exe, *args, **kwargs):
+        _require(
+            mla._COMPILE_LOCK.locked(),
+            "cold materialization ran without the compile lock",
+        )
+        _require(active.acquire(blocking=False), "cold compilations overlapped")
+        try:
+            run_compiled(exe, *args, **kwargs)
+            _require(
+                exe._last_compiled is not None, "FlyDSL did not compile the producer"
+            )
+        finally:
+            active.release()
+
+    def launch(q, start):
+        start.wait(timeout=30)
+        decode(q, kv, indices=slots, num_splits=1)
+
+    with (
+        patch.dict(
+            os.environ,
+            {
+                "COMPILE_ONLY": "1",
+                "FLYDSL_RUNTIME_ENABLE_CACHE": "0",
+                "FLYDSL_GPU_ARCH": "gfx1250",
+            },
+        ),
+        patch.object(
+            torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True
+        ),
+        patch.object(torch.cuda, "device"),
+        patch.object(
+            torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=0)
+        ),
+        patch.object(mla, "_device_arch", return_value="gfx1250"),
+        patch.object(mla, "_device_cu_num", return_value=192),
+        patch.object(mla, "_is_capturing", return_value=False),
+        patch.object(mla, "_run_compiled", side_effect=compile_locked) as run,
+        ThreadPoolExecutor(2) as pool,
+    ):
+        _require(env.compile.compile_only, "compile-only must prohibit GPU launches")
+        for pair in range(4):
+            start = threading.Barrier(2)
+            with patch.object(mla, "_LAUNCHER_CACHE", {}):
+                futures = [pool.submit(launch, q, start) for q in queries]
+                for future in futures:
+                    future.result()
+            _require(
+                run.call_count == 2,
+                f"cold compile pair {pair + 1} must materialize both producers",
+            )
+            run.reset_mock()
+
+
+def test_cold_graph_capture():
+    _require_gfx()
+    mla = sparse_mla_decode
+    gen = _gen()
+    q, kv = _q(2, 12, gen), _cache(4, gen)
+    indptr = torch.tensor([0, 2, 4], device=q.device, dtype=torch.int64)
+    slots = torch.arange(4, device=q.device, dtype=torch.int64)
+    out = torch.full((2, 12, 512), float("nan"), device=q.device, dtype=q.dtype)
+    opts = {
+        "heads": (12,),
+        "index_modes": ("csr",),
+        "has_invalid": (False,),
+        "num_splits": (2,),
+        "return_lse": (True,),
+    }
+
+    def call():
+        return decode(
+            q,
+            kv,
+            indptr,
+            slots,
+            num_splits=2,
+            has_invalid=False,
+            return_lse=True,
+            out=out,
+        )
+
+    with (
+        patch.object(mla, "_LAUNCHER_CACHE", {}),
+        patch.object(mla, "_REDUCE_CACHE", {}),
+    ):
+        warmup(device=q.device, **opts)
+        graph = torch.cuda.CUDAGraph()
+        with patch.object(mla, "_run_compiled") as run:
+            with (
+                torch.cuda.graph(graph),
+                pytest.raises(RuntimeError, match="not warmed"),
+            ):
+                call()
+            run.assert_not_called()
+        _require(out.isnan().all(), "cold capture modified the output")
+
+        warmup(device=q.device, index_dtypes=((torch.int64, torch.int64),), **opts)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            got = call()
+        graph.replay()
+        _check(got, run_torch(q, kv, slots.view(2, 2)), "int64 CSR graph after warmup")
+
+
+def test_multi_stream_concurrency():
+    _require_gfx()
+    gen = _gen()
+    kv = _cache(193, gen)
+    warmup(
+        device=kv.device,
+        heads=(12,),
+        index_modes=("dense",),
+        has_invalid=(True,),
+        num_splits=(2, 3),
+        return_lse=(True,),
+    )
+    streams = [torch.cuda.Stream(device=kv.device) for _ in range(4)]
+    cases = []
+    for stream, splits in itertools.product(streams, (2, 3)):
+        q = _q(2, 12, gen)
+        indices = torch.randint(
+            -1, len(kv), (2, 193), generator=gen, device=q.device, dtype=torch.int32
+        )
+        out = torch.empty((2, 12, 512), device=q.device, dtype=q.dtype)
+        cases.append((stream, splits, q, indices, out, run_torch(q, kv, indices)))
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream(kv.device))
+
+    for _ in range(3):
+        results = []
+        for stream, splits, q, indices, out, ref in cases:
+            with torch.cuda.stream(stream):
+                out.fill_(float("nan"))
+                got = decode(
+                    q, kv, indices=indices, num_splits=splits, return_lse=True, out=out
+                )
+            results.append((got, ref))
+    for stream in streams:
+        stream.synchronize()
+    for i, (got, ref) in enumerate(results):
+        _check(got, ref, f"stream {i // 2}, S={2 + i % 2}")
+
+
+def test_e4m3_256byte_and_strict_parity():
+    _require_gfx()
+    if get_gfx_runtime() != "gfx1250":
+        pytest.skip("Native block-eight E4M3 conversion requires gfx1250 B0")
+    _e4m3_256byte_and_strict_parity()
+
+
+def _e4m3_256byte_and_strict_parity():
+    mla = sparse_mla_decode
+    encodings = torch.arange(256, device="cuda", dtype=torch.int32)
+    kv = torch.zeros((256, _RECORD_BYTES), device=encodings.device, dtype=torch.uint8)
+    kv[encodings.long(), encodings.long()] = encodings.to(torch.uint8)
+    kv[:, 512:528].view(torch.float32).fill_(256.0)
+    finite = (encodings & 0x7F) != 0x7F
+    slots = torch.where(finite, encodings, -1).view(1, -1)
+
+    def launch(exe, q, indices):
+        heads = q.shape[1]
+        out = torch.zeros((1, heads, 512), device=q.device, dtype=q.dtype)
+        lse = torch.full((1, heads), float("nan"), device=q.device, dtype=torch.float32)
+        ptrs = map(mla.ptr_arg, (q, kv, indices, indices, out, lse))
+        mla._run_compiled(
+            exe,
+            *ptrs,
+            1,
+            1,
+            1,
+            q.stride(0),
+            q.stride(1),
+            out.stride(0),
+            out.stride(1),
+            indices.stride(0),
+            indices.stride(1),
+            indices.stride(0),
+            indices.shape[1],
+            _SCALE * mla.LOG2E,
+            torch.cuda.current_stream(q.device),
+        )
+        return out, lse
+
+    for heads in (12, 96):
+        q = torch.zeros((1, heads, 576), device=kv.device, dtype=torch.bfloat16)
+        # Launch H=96 directly: single-token public dispatch groups it into H=16.
+        launchers = [
+            mla.build_sparse_mla_decode_fp8ds_module(
+                heads, "dense", True, False, True, strict=strict
+            )
+            for strict in (False, True)
+        ]
+
+        native, strict = (launch(exe, q, slots) for exe in launchers)
+        _require(
+            torch.equal(native[0].view(torch.int16), strict[0].view(torch.int16)),
+            f"H={heads}: native/strict bitwise output parity",
+        )
+        _require(
+            torch.equal(native[1].view(torch.int32), strict[1].view(torch.int32)),
+            f"H={heads}: native/strict bitwise LSE parity",
+        )
+        _check(native, run_torch(q, kv, slots), f"H={heads}: finite E4M3 encodings")
+        for byte in (0x7F, 0xFF):
+            poisoned = torch.where(encodings == byte, encodings, -1).view(1, -1)
+            native, strict = (launch(exe, q, poisoned)[0] for exe in launchers)
+            nan_mask = native.isnan()
+            _require(
+                nan_mask[..., byte].all(), (heads, byte, "E4M3 NaN must propagate")
+            )
+            _require(
+                torch.equal(nan_mask, strict.isnan()),
+                (heads, byte, "native/strict NaN mask"),
+            )
+            _require(
+                torch.equal(
+                    native[~nan_mask].view(torch.int16),
+                    strict[~nan_mask].view(torch.int16),
+                ),
+                (heads, byte, "native/strict non-NaN output parity"),
+            )
 
 
 @pytest.mark.parametrize("heads", (64, 96, 128))
@@ -1118,12 +1588,17 @@ def main():
         action="store_true",
         help="Run only the benchmark and its checks",
     )
+    parser.add_argument("--skip-bench", action="store_true", help="Run only the tests")
     args = parser.parse_args()
     if not args.skip_tests:
         test_head_groups_auto_num_splits(2048, 32)
         test_head_groups_auto_num_splits(256, 4)
         test_head_groups_dispatch()
         test_refused_calls_cpu()
+        test_concurrent_cold_compile_cpu()
+    if not torch.cuda.is_available():
+        aiter.logger.warning("No ROCm device; only CPU tests were run")
+        return
     if get_gfx_runtime() not in _ARCHS:
         aiter.logger.warning(
             "Sparse MLA decode unsupported on %s; skipping", get_gfx_runtime()
@@ -1144,12 +1619,18 @@ def main():
         _strided_and_graph(gen)
         _past_4gib(gen)
         _negative_predicate(gen)
+        test_cold_graph_capture()
+        test_multi_stream_concurrency()
+        if get_gfx_runtime() == "gfx1250":
+            _e4m3_256byte_and_strict_parity()
+    if args.skip_bench:
+        return
     try:
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
             triton_sparse_mla_decode_splitk,
         )
     except ModuleNotFoundError as exc:
-        if exc.name != "sglang":
+        if exc.name != "sglang" and not (exc.name or "").startswith("sglang."):
             raise
         aiter.logger.warning("SGLang not installed; no head-to-head Triton results")
         triton_sparse_mla_decode_splitk = None
@@ -1178,7 +1659,6 @@ def main():
     )
     batches = args.batch or (1, 8, 32, 64)
     if args.cold_hbm:
-        # The PR's 14-shape table omits B=8 for H=16 and H=96.
         cases = [
             (t, h, k)
             for h, k in shapes

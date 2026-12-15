@@ -299,7 +299,14 @@ def _merge_anchor(old, tile, neg_inf):
 
 
 def build_sparse_mla_decode_fp8ds_module(
-    num_heads, index_mode, has_invalid, split_k, return_lse, strict=None
+    num_heads,
+    index_mode,
+    has_invalid,
+    split_k,
+    return_lse,
+    *,
+    widths=(4, 4),
+    strict=None,
 ):
     H = num_heads
     if H not in HEAD_COUNTS or index_mode not in ("csr", "dense", "dense_len"):
@@ -325,7 +332,12 @@ def build_sparse_mla_decode_fp8ds_module(
         k_off = rope_off + 2 * _ROPE_STAGE
         q_off = k_off + 2 * _K_STAGE
         lds_bytes = q_off + 2 * _Q_HALF * waves
-    name = f"sparse_mla_decode_h{H}_{index_mode}_i{int(has_invalid)}_s{int(split_k)}_l{int(return_lse)}"
+    idx_width, meta_width = widths
+    name = (
+        f"sparse_mla_decode_h{H}_{index_mode}_i{int(has_invalid)}_s{int(split_k)}"
+        f"_l{int(return_lse)}_i{idx_width}m{meta_width}"
+        f"{'_strict' if strict else ''}"
+    )
 
     @fx.struct
     class Smem:
@@ -431,8 +443,6 @@ def build_sparse_mla_decode_fp8ds_module(
         stride_meta: fx.Int64,
         topk: fx.Int64,
         c_log2: fx.Float32,
-        idx_width: fx.Constexpr[int],
-        meta_width: fx.Constexpr[int],
     ):
         tid = fx.Int32(fx.thread_idx.x)
         w = _uniform(tid // 32)
@@ -632,9 +642,9 @@ def build_sparse_mla_decode_fp8ds_module(
                 m, anchor, alpha = _merge_anchor(m, tile_max, neg_inf)
                 p = [(x - anchor).exp2(fastmath="afn") for x in scores]
                 pvec = Vec.from_elements(p, fx.Float32)
-                den = den * alpha
-                for x in p:
-                    den = den + x
+                p01 = (p[0] + p[1]) + (p[2] + p[3])
+                p23 = (p[4] + p[5]) + (p[6] + p[7])
+                den = den * alpha + (p01 + p23)
                 p_wr = lds + p_off + h * _ROPE_ROW + (w * 16 + g * 8) * 2
                 for b in range_constexpr(4):
                     hi, lo = _prob_bf16(
@@ -792,8 +802,6 @@ def build_sparse_mla_decode_fp8ds_module(
         stride_meta: fx.Int64,
         topk: fx.Int64,
         c_log2: fx.Float32,
-        idx_width: fx.Constexpr[int],
-        meta_width: fx.Constexpr[int],
         stream: fx.Stream,
     ):
         # FlyDSL flattens the tuple, so the ungrouped kernel gets no extra operand.
@@ -815,8 +823,6 @@ def build_sparse_mla_decode_fp8ds_module(
             stride_meta,
             topk,
             c_log2,
-            idx_width,
-            meta_width,
         ).launch(
             grid=(
                 fx.Int64(tokens),
