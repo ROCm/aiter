@@ -24,6 +24,8 @@ This is the naive revision, a base to optimize from:
     scores and the output of one query row (lane % 16) and the softmax state moves
     between lanes only for the row maximum and the row sum;
   * V stays row-major in LDS; a V^T operand is one ds_read_b64_tr_b8;
+  * the grid is (head, q tile, batch) with the kv head fastest and the last q tile
+    first: an XCD has few kv heads in its L2 and the longest workgroups start first;
   * online softmax in base 2, a mask test for each score, no software pipeline.
 """
 
@@ -123,6 +125,7 @@ def build_fp8_pertensor_fwd(
         seqlen_k: fx.Int32,
         window_left: fx.Int32,
         window_right: fx.Int32,
+        num_q_tiles: fx.Int32,
     ):
         def gptr(base, byte_off, ty, align):
             pt = fx.PointerType.get(
@@ -196,8 +199,13 @@ def build_fp8_pertensor_fwd(
         zero8 = Vec.filled(1, 0, fx.Int64).bitcast(fp8)
 
         tid = fx.Int32(gpu.thread_idx.x)
-        q_tile = fx.Int32(gpu.block_idx.x)
-        head = fx.Int32(gpu.block_idx.y)
+        # Consecutive workgroups go round-robin to the 8 XCDs. The kv head steps
+        # fastest in x, so one XCD keeps the K / V of few kv heads in its L2.
+        head_pos = fx.Int32(gpu.block_idx.x)
+        head = (head_pos % num_kv_heads) * GROUP + head_pos // num_kv_heads
+        # Workgroups dispatch in x, y, z order: the last q tiles of a sequence (the
+        # most keys with a causal mask) go first, the lightest ones last.
+        q_tile = num_q_tiles - 1 - fx.Int32(gpu.block_idx.y)
         batch = fx.Int32(gpu.block_idx.z)
         kv_head = head // GROUP
         wave = tid // WAVE
@@ -517,8 +525,9 @@ def build_fp8_pertensor_fwd(
             seqlen_k,
             window_left,
             window_right,
+            num_q_tiles,
         ).launch(
-            grid=(fx.Int64(num_q_tiles), num_heads, fx.Int64(batch)),
+            grid=(num_heads, fx.Int64(num_q_tiles), fx.Int64(batch)),
             block=(THREADS, 1, 1),
             stream=stream,
         )
