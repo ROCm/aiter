@@ -156,12 +156,13 @@ def _validate_topk_signature(
     stride0: int,
     stride1: int,
     k: int,
+    allow_padding: bool = False,
 ) -> None:
     if len(logits_shape) != 2 or logits_dtype != torch.float32:
         raise ValueError("logits must be a 2D CUDA float32 tensor")
     if logits_device.type != "cuda":
         raise ValueError("logits must be a 2D CUDA float32 tensor")
-    if k <= 0 or k > logits_shape[1]:
+    if k <= 0 or (k > logits_shape[1] and not (allow_padding and logits_shape[1] > 0)):
         raise ValueError("k must be in the range [1, logits.shape[1]]")
     if logits_stride[1] != 1:
         raise ValueError("logits must have inner stride 1")
@@ -250,6 +251,7 @@ def _validate_flydsl_topk_call(
     stride1: int,
     k: int,
     values: torch.Tensor | None,
+    allow_padding: bool = False,
 ) -> None:
     _validate_topk_signature(
         logits.shape,
@@ -266,6 +268,7 @@ def _validate_flydsl_topk_call(
         stride0,
         stride1,
         k,
+        allow_padding,
     )
     if values is not None:
         _validate_values_signature(
@@ -299,7 +302,8 @@ def _validate_radix_topk_one_block_call(
 ) -> None:
     """Raise if this call cannot run the one-block radix kernel."""
     _validate_flydsl_topk_call(
-        logits, next_n, row_ends, indices, num_rows, stride0, stride1, k, values
+        logits, next_n, row_ends, indices, num_rows, stride0, stride1, k, values,
+        allow_padding=is_decode and row_starts is row_ends,
     )
     if row_starts is not row_ends:
         _validate_flydsl_topk_call(
@@ -332,6 +336,7 @@ def _is_flydsl_topk_call_supported(
     stride1: int,
     k: int,
     values_signature: _TensorSignature | None,
+    allow_padding: bool = False,
 ) -> bool:
     try:
         _validate_topk_signature(
@@ -343,6 +348,7 @@ def _is_flydsl_topk_call_supported(
             stride0,
             stride1,
             k,
+            allow_padding,
         )
         if values_signature is not None:
             _validate_values_signature(
@@ -384,6 +390,7 @@ def _is_flydsl_radix_topk_one_block_call_supported(
         stride1,
         k,
         values_signature,
+        allow_padding=is_decode and row_starts_signature is None,
     ):
         return False
     if row_starts_signature is None or row_starts_signature == row_ends_signature:

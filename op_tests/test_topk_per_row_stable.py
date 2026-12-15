@@ -11,6 +11,7 @@ byte-identical across ranks.
 """
 
 import argparse
+from unittest import mock
 
 import torch
 
@@ -191,6 +192,25 @@ def check_decode(batch, ctx, k, next_n, tie_level, max_row_len=None, backend=Non
     return det and ok_order and ok_ref
 
 
+def check_padded_decode():
+    """Check identity indices and padding when the entire plane fits in top-k."""
+    for rows, width, count, steps in ((1, 16, 2048, 1), (3072, 128, 512, 1),
+                                      (256, 64, 512, 1), (12, 17, 33, 3)):
+        logits = torch.randn(rows, width, device="cuda")
+        lengths = torch.arange(rows // steps, dtype=torch.int32, device="cuda")
+        lengths = (lengths * 7 + width) % (width + 1)
+        offsets = torch.arange(rows, device="cuda") % steps
+        live = lengths.repeat_interleave(steps) - steps + offsets + 1
+        columns = torch.arange(count, device="cuda", dtype=torch.int32)
+        expected = torch.where(columns < live[:, None], columns, -1)
+        indices = torch.empty_like(expected)
+        with mock.patch.object(topk, "_hip_top_k_per_row_decode", side_effect=AssertionError):
+            top_k_per_row_decode(
+                logits, steps, lengths, indices, rows, *logits.stride(), count, True
+            )
+        torch.testing.assert_close(indices, expected, rtol=0, atol=0)
+
+
 def check_decode_packed(num_rows, width, k, tie_level):
     """Packed rows (row_starts, width) against the same rows in a width-wide
     plane: the same kernel, bit-identical indices and values. Lengths are
@@ -271,6 +291,8 @@ def main():
 
     ks = [args.k] if args.k else [512, 1024, 2048]
     card = (get_gfx_runtime(), get_cu_num_device(torch.cuda.current_device()))
+    if card[0] in ("gfx950", "gfx1250", "gfx1250-strict") and not topk._gate._FLYDSL_TOPK_DECODE_DISABLED:
+        check_padded_decode()
     adaptive_ks = topk._ADAPTIVE_BANDS.get(card, {}).get(True, {})
     all_ok = True
     for tie in ("none", "mild", "heavy"):
