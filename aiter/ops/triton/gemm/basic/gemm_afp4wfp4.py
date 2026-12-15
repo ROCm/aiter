@@ -524,7 +524,7 @@ def _sum_splits(y_pp, y):
 
 
 def _gemm_mxfp4_preshuffle_gfx1250(
-    x_fp4, w_preshuf, x_scales, w_scales, dtype, y, config, skip_reduce
+    x_fp4, w_preshuf, x_scales, w_scales, dtype, y, config, skip_reduce, scale_mode
 ):
     # Checks the gfx1250 Gluon config against the inputs, launches the kernel and, with
     # split-K, the reduce. Returns y, or the fp32 (splits, M, N) partials with skip_reduce.
@@ -544,7 +544,11 @@ def _gemm_mxfp4_preshuffle_gfx1250(
         config["BLOCK_SIZE_K"],
     )
     num_warps, num_ctas = config["num_warps"], config["num_ctas"]
-    scale_mode = config["SCALE_MODE"]
+    # The caller shuffled the scales: a config for another layout would read them wrong.
+    assert config["SCALE_MODE"] == scale_mode, (
+        f"the config has SCALE_MODE {config['SCALE_MODE']!r}, but the scales are in the "
+        f"{scale_mode!r} layout: pass a config for {scale_mode!r}"
+    )
     ctas_m, ctas_n = cluster_shape(num_ctas, block_m, block_n)
     cta_m, cta_n = block_m // ctas_m, block_n // ctas_n
 
@@ -650,6 +654,7 @@ def _gemm_mxfp4_preshuffle_gfx1250(
         TDM_FUSION=config["TDM_FUSION"],
         REGISTER_STORE=config["REGISTER_STORE"],
         SCALE_MODE=scale_mode,
+        A_SCALE_SHUFFLED=M >= 32,
         B2B_WMMA=config["B2B_WMMA"],
         **layouts,
     )
@@ -670,6 +675,7 @@ def gemm_afp4wfp4_preshuffle(
     y: torch.Tensor | None = None,
     config: dict | None = None,
     skip_reduce: bool | None = False,
+    scale_mode: str = "n8k0",
 ) -> torch.Tensor:
     """
     Computes matrix multiplication Y = X @ W^T with FP4 activations and FP4 weights.
@@ -694,7 +700,7 @@ def gemm_afp4wfp4_preshuffle(
         w_scales (torch.Tensor): E8M0 per-group scale for w, one scale per 32
             elements in K: same shuffle_scale + stripe view as x_scales,
             i.e. (N_pad//32, (K//32)*32). Always shuffled, including M < 32.
-            On gfx1250 the layout of both scales is the config's SCALE_MODE:
+            On gfx1250 the layout of both scales is scale_mode:
             "n8k0" is the shuffle_scale layout above, "n32k4" is
             aiter.ops.shuffle.shuffle_mxfp8fp4_scale viewed as
             (rows // 32, (K//32)*32), and "128row" is
@@ -708,9 +714,13 @@ def gemm_afp4wfp4_preshuffle(
             NUM_BUFFERS, num_ctas, NUM_KSPLIT (split-K, fp32 partials and a reduce),
             TDM_FUSION (1: one fused TDM op for the four copies of a K tile),
             REGISTER_STORE (0: TDM store, 1: buffer store, 2: coalesced buffer
-            store), SCALE_MODE and B2B_WMMA (back-to-back WMMA issue).
+            store), SCALE_MODE (must be scale_mode) and B2B_WMMA (back-to-back WMMA
+            issue).
         skip_reduce (Optional[bool]): skip reduction, y becomes (SPK, M, N) where SPK is
             determined by config.
+        scale_mode (str): Layout of x_scales and w_scales: "n8k0" (the default, the
+            layout of the quant kernels), "n32k4" or "128row". Other archs take only
+            "n8k0". The wrapper raises if the config is for another layout.
 
     Returns:
         y (torch.Tensor): Output with shape (M, N) or (SPK, M, N).
@@ -758,8 +768,17 @@ def gemm_afp4wfp4_preshuffle(
 
     if use_gluon:
         return _gemm_mxfp4_preshuffle_gfx1250(
-            x_fp4, w_preshuf, x_scales, w_scales, dtype, y, config, skip_reduce
+            x_fp4,
+            w_preshuf,
+            x_scales,
+            w_scales,
+            dtype,
+            y,
+            config,
+            skip_reduce,
+            scale_mode,
         )
+    assert scale_mode == "n8k0", f"scale_mode {scale_mode!r} needs gfx1250"
 
     if config["NUM_KSPLIT"] > 1:
         SPLITK_BLOCK_SIZE, BLOCK_SIZE_K, NUM_KSPLIT = get_splitk(
