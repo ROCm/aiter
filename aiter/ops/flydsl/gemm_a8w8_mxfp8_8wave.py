@@ -11,9 +11,8 @@ import re
 import torch
 from torch import Tensor
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
-
-from .aot_launch import aot_factory
 
 # Fixed by the kernel: MFMA_Scale(16, 16, 128) over a 128-deep K tile, one
 # 256x256 block tile, and scales staged a 256-K pair at a time.

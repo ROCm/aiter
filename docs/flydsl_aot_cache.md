@@ -5,7 +5,7 @@ This page covers three things:
 - Why FlyDSL 0.5.0 kernels are slow on first call in every new process.
 - The general ways to deal with it, and why aiter picks an exported-object
   cache.
-- The design of aiter's `aiter/ops/flydsl/aot_cache.py`, with the preshuffle
+- The design of aiter's `aiter/aot/flydsl/aot_cache.py`, with the preshuffle
   GEMM as the first user.
 
 ## 1. The problem
@@ -103,12 +103,12 @@ internals, which a FlyDSL release may move or rename without notice:
 
 Re-run `python3 -m pytest -q tests/test_flydsl_aot_cache.py` on every FlyDSL pin bump.
 
-## 4. aiter design: `aiter/ops/flydsl/aot_cache.py`
+## 4. aiter design: `aiter/aot/flydsl/aot_cache.py`
 
 The design is the exported-object cache of §2.3, built on the FlyDSL APIs
 in §3.
 
-Kernels opt in at their launcher factory (`aiter/ops/flydsl/aot_launch.py`,
+Kernels opt in at their launcher factory (`aiter/aot/flydsl/aot_launch.py`,
 §6); the op wrapper keeps calling `_run_compiled`, which hands a bound
 launcher to the cache:
 
@@ -190,7 +190,7 @@ the directory if it grows too big.
 MegaMoE tables only (and the tuned GEMM tables if it is asked to, below). The
 planner, GDN, conv, FP8 attention, QKV front and unified attention replays
 run at first use instead
-(`aiter/ops/flydsl/aot_warm_up.py`). They are listed in
+(`aiter/aot/flydsl/aot_warm_up.py`). They are listed in
 `aiter/aot/flydsl/sources.py` (`WARM_UP_MODULES`), each with the caches it
 fills, the tuned table it replays and the archs of its job list. The first
 launch of a process that finds no entry on disk for one of those caches
@@ -243,9 +243,9 @@ is built at its launch, as before. The serving process never enters
   `FLYDSL_RUNTIME_ENABLE_CACHE=0`, which leaves nothing to keep, does.
 
 A server that must not stall on a first request calls
-`aiter.ops.flydsl.aot_warm_up.warm_up_all()` while it starts: it warms every
+`aiter.aot.flydsl.aot_warm_up.warm_up_all()` while it starts: it warms every
 one of these modules up at once and returns what each came to.
-`python -m aiter.ops.flydsl.aot_warm_up [module ...]` does the same from a
+`python -m aiter.aot.flydsl.aot_warm_up [module ...]` does the same from a
 shell on the device, and exits non-zero unless every module has its entries.
 `GPU_ARCHS=<gfx> python -m aiter.aot.flydsl.<module> --cu-num <cu>` prebuilds
 one where there is no device, e.g. for a read-only image, whose processes
@@ -312,7 +312,7 @@ warm-up. What differs:
   requests for ten minutes in all, on an empty cache. A server warms its
   tables up while it starts instead, in one replay per table
   (`aot_warm_up.warm_up_tuned_tables()`, or
-  `python -m aiter.ops.flydsl.aot_warm_up --tuned-gemm [table ...]` from a
+  `python -m aiter.aot.flydsl.aot_warm_up --tuned-gemm [table ...]` from a
   shell, with `AITER_CONFIG_GEMM_*` naming its model's tables): a lookup of
   a table warmed up so starts no replay, also one that waited for that
   replay. A table with no FlyDSL row for the device starts none; one that
@@ -1079,6 +1079,33 @@ passing: `qkv_front` (4, 1 and 3 entries); `gemm` on the MiniMax-M3 rows
 that select the ring and 4-wave kernels (40 jobs: 5 ring, 9 cat-x ring, 3
 4-wave entries); `conv` on the `qwenimage_vae_gfx1250` table (64 entries).
 
+### 5.10 gfx942 / gfx950: LayerNorm
+
+| Cache | Launcher | How |
+|---|---|---|
+| `layernorm` | `kernels/layernorm.py:build_layernorm_module`, launched by `layernorm.py:layernorm_rows` for `layer_norm` and `layernorm2d_fwd` | `aot_factory` on `_layernorm_launcher(n, dtype_str, eps, x_bias)`; `specialization_key` is the device |
+| `layernorm_add` | `kernels/layernorm.py:build_fused_add_layernorm_module`, launched by `layernorm.py:layernorm_add_rows` for `layernorm2d_fwd_with_add` | `aot_factory` on `_layernorm_add_launcher(n, dtype_str, eps, x_bias)`; `specialization_key` is the device |
+| `layernorm_smoothquant` | `kernels/layernorm.py:build_layernorm_smoothquant_module`, launched by `layernorm.py:layernorm_smoothquant_rows` for `layernorm2d_fwd_with_smoothquant` | `aot_factory` on `_layernorm_smoothquant_launcher(n, dtype_str, eps, x_bias, quant)`; `specialization_key` is the device |
+| `layernorm_add_smoothquant` | `kernels/layernorm.py:build_fused_add_layernorm_smoothquant_module`, launched by `layernorm.py:layernorm_smoothquant_rows` for `layernorm2d_fwd_with_add_smoothquant` | `aot_factory` on `_layernorm_add_smoothquant_launcher(n, dtype_str, eps, x_bias, quant)`; `specialization_key` is the device |
+
+The row length, the dtype, `eps`, whether there is an `x_bias` operand and,
+for the smoothquant kernels, the output type (`quant`: `"i8"` or `"fp8"`) are
+compile-time constants of the kernels, so each combination is one entry; the
+row count and each tensor's row stride are launch arguments. Every operand
+is a bare pointer, so a launcher knows no layout or dtype: the wrappers check
+that each of the `[M, N]` rows is contiguous, the parameters contiguous `[N]`
+and the dtypes the ones the key names (an fp8 output is written as bytes)
+before they launch.
+No replay prebuilds them: there is no table of the row lengths models use,
+so the first process to launch one builds it (§4).
+
+Validated on gfx950 (MI355X) and gfx942 (MI308X), FlyDSL 0.5.5. Plain: twelve
+entries (`n` 1000, 4096, 4100; fp16 and bf16; with and without `x_bias`).
+Fused: sixty entries (the same `n`, dtypes and `x_bias`; `layernorm_add`, and
+the two smoothquant caches with an int8 and an fp8 output). In both cases the
+first process builds every entry, a second builds none, `verify` passes, and
+the outputs of the build, the hit, `verify` and mode `0` are bitwise equal.
+
 ## 6. Adopting it for another op
 
 Opt in at the launcher factory, not at the call site:
@@ -1197,7 +1224,8 @@ path's). Issue 4 is in the JIT path and remains.
   and gfx950 (GEMMs, 2-stage MoE, the paged-attention planner, the GDN
   prefill kernels, conv3d, the gfx950 FP8 attention and the gfx950
   intranode MegaMoE), the GEMMs and grouped MoE of gfx1250 (§5.8), and the
-  QKV front, ring HGEMMs and gfx1250 conv3d (§5.9). Other FlyDSL kernels,
+  QKV front, ring HGEMMs and gfx1250 conv3d (§5.9), and LayerNorm, plain
+  and fused (§5.10). Other FlyDSL kernels,
   e.g. the gfx1250, TP and internode MegaMoE, the other attention kernels,
   the a8w4 `comm_fused_moe` and the FlyDSL all-reduce, still trace and
   compile on their first call in each process. The gfx1250 attention kernels need a replay

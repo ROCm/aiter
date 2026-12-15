@@ -15,7 +15,7 @@ export CLANG_TOOLCHAIN_PROGRAM_TIMEOUT="${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT:-300}"
 #
 # The wheel prebuilds the MoE tables only. The FlyDSL kernels of a tuned GEMM
 # shape are built here, on the runner's device, the first time a test looks
-# the shape up (aiter/ops/flydsl/aot_warm_up.py; on unless
+# the shape up (aiter/aot/flydsl/aot_warm_up.py; on unless
 # AITER_FLYDSL_AOT_WARM_UP=0, which this script must not set): the launch
 # that follows loads those entries from disk, and so re-traces and compares
 # them like any other.
@@ -304,11 +304,65 @@ for file in "${sharded_files[@]}"; do
                 _ "$file"
             )
             ;;
-        op_tests/test_mla_persistent.py|op_tests/test_mla_persistent_round_robin.py)
+        op_tests/multigpu_tests/test_attention_a2a.py)
+            {
+                echo "Running fused A2A at world sizes 2/4/8 with heads 8 and 40"
+            } | tee -a latest_test.log
+            # The default would only run ws2 / heads 8. The test spawns its own
+            # per-rank processes, so plain python3 rather than torchrun. The
+            # second pass forces the fine-grained IPC buffers that "auto"
+            # picks on PCIe hosts, so an xGMI runner still covers that path.
+            test_cmd=(
+                timeout 60m
+                bash -c '
+                    set -euo pipefail
+                    python3 "$1" -w 2 4 8 --heads 8 40
+                    python3 "$1" -w 2 4 8 --heads 8 --sequences 1184 \
+                        --inbox-memory finegrained
+                '
+                _ "$file"
+            )
+            ;;
+        op_tests/multigpu_tests/test_custom_allreduce.py|op_tests/multigpu_tests/test_custom_allgatherv.py)
+            {
+                echo "Running $file at its default group size, then at 6 ranks when available"
+            } | tee -a latest_test.log
+            # 6 ranks has no gather / scatter kernels (NCCL fallback) and a
+            # one-stage all-reduce whose 512 threads do not split evenly.
+            test_cmd=(
+                timeout 60m
+                bash -c '
+                    set -euo pipefail
+                    test_file=$1
+                    python3 "$test_file"
+                    ngpu=$(python3 -c "import torch; print(torch.cuda.device_count())")
+                    if [[ "$ngpu" -lt 6 ]]; then
+                        echo "Skipping the 6-rank pass of $test_file: $ngpu GPUs"
+                        exit 0
+                    fi
+                    case "$test_file" in
+                        *test_custom_allreduce.py) exec python3 "$test_file" -t 6 --regression ;;
+                        *) exec python3 "$test_file" -t 6 ;;
+                    esac
+                '
+                _ "$file"
+            )
+            ;;
+        op_tests/test_mla_persistent.py)
             {
                 echo "Using AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 for $file"
             } | tee -a latest_test.log
             test_cmd=(env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 60m python3 "$file")
+            ;;
+        op_tests/test_mla_persistent_round_robin.py)
+            test_cmd=(
+                env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 60m
+                bash -ec '
+                    python3 "$1" --folded-fp8-regression
+                    exec python3 "$1"
+                '
+                _ "$file"
+            )
             ;;
         op_tests/test_flydsl_pa_decode.py|op_tests/flydsl_tests/test_flydsl_allreduce_policy.py|op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py|op_tests/flydsl_tests/test_flydsl_quick_allreduce_codec.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_ring.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
