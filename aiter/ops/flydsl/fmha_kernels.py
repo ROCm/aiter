@@ -1631,6 +1631,230 @@ def flydsl_mha_fwd(
     return out, lse, rand, None
 
 
+def flydsl_fp8_pertensor_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_descale: torch.Tensor,
+    k_descale: torch.Tensor,
+    v_descale: torch.Tensor,
+    *,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    max_seqlen_q: int | None = None,
+    max_seqlen_k: int | None = None,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    dropout_p: float = 0.0,
+    logits_soft_cap: float = 0.0,
+    window_size=(-1, -1, 0),
+    bias=None,
+    alibi_slopes=None,
+    return_lse: bool = False,
+    return_attn_probs: bool = False,
+    block_table=None,
+    out: torch.Tensor | None = None,
+    sink_ptr: torch.Tensor | None = None,
+):
+    """gfx950 FlyDSL forward for e4m3fn Q/K/V with per-tensor descales, bf16 output.
+
+    It is for the fp8 calls that ``_flash_attn_varlen_forward`` and
+    ``_flash_attn_forward`` send to the CK ``fp8bf16`` kernels (the ASM v3 kernels
+    take head dim 128 / 256 with a power-of-2 GQA ratio and no window).
+
+    With ``cu_seqlens_q`` the layout is packed, Q ``[total_q, Hq, D]`` and K / V
+    ``[total_k, Hk, D]``; without it Q is ``[B, Sq, Hq, D]`` and K / V
+    ``[B, Sk, Hk, D]``. Head dims are multiples of 8 up to 256 and V can have its own.
+    GQA / MQA with any ratio, causal (bottom-right), sliding windows, a learned sink
+    (``sink_ptr``), the tanh ``logits_soft_cap`` and ``return_lse``. Returns the
+    output (and the natural-log LSE with ``return_lse``, ``[Hq, total_q]`` packed or
+    ``[B, Hq, Sq]``), or None so the caller keeps its dispatch. Never raises on an
+    unsupported configuration. ``AITER_DISABLE_FLYDSL_FP8_PERTENSOR=1`` always
+    returns None.
+    """
+    if int(os.environ.get("AITER_DISABLE_FLYDSL_FP8_PERTENSOR", "0")):
+        return None
+    from ...jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx950":
+        return None
+    # Options the kernel does not implement fall through rather than being dropped.
+    # CK applies only a cap > 0, as tanh unless it was built with
+    # CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT=1 (softsign).
+    softcap = float(logits_soft_cap) if logits_soft_cap > 0.0 else 0.0
+    if (
+        dropout_p > 0.0
+        or (
+            softcap
+            and int(os.environ.get("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "0"))
+        )
+        or bias is not None
+        or alibi_slopes is not None
+        or return_attn_probs
+        or block_table is not None
+    ):
+        return None
+    packed = cu_seqlens_q is not None
+    ndim = 3 if packed else 4
+    if any(
+        t.dtype != torch.float8_e4m3fn
+        or t.dim() != ndim
+        or t.device != q.device
+        or t.stride(-1) != 1
+        or max(t.stride()) >= 2**31
+        for t in (q, k, v)
+    ):
+        return None
+    if not q.is_cuda or not all(
+        _is_per_tensor_descale(d, q) for d in (q_descale, k_descale, v_descale)
+    ):
+        return None
+    num_heads, head_dim = q.shape[-2:]
+    num_kv_heads, head_dim_v = v.shape[-2:]
+    if (
+        k.shape[:-1] != v.shape[:-1]
+        or k.shape[-1] != head_dim
+        or head_dim % 8
+        or not 8 <= head_dim <= 256
+        or head_dim_v % 8
+        or not 8 <= head_dim_v <= 256
+        or num_kv_heads == 0
+        or num_heads % num_kv_heads
+    ):
+        return None
+    if softmax_scale is None:
+        softmax_scale = head_dim**-0.5
+    if not math.isfinite(softmax_scale):
+        return None
+    if packed:
+        if cu_seqlens_k is None or any(
+            t.dtype != torch.int32
+            or t.dim() != 1
+            or not t.is_contiguous()
+            or t.device != q.device
+            for t in (cu_seqlens_q, cu_seqlens_k)
+        ):
+            return None
+        batch = cu_seqlens_q.numel() - 1
+        if batch < 0 or cu_seqlens_k.numel() != batch + 1 or max_seqlen_q <= 0:
+            return None
+        rows = q.shape[0]
+        out_shape = (rows, num_heads, head_dim_v)
+        lse_shape = (num_heads, rows)
+    else:
+        if cu_seqlens_k is not None or k.shape[0] != q.shape[0]:
+            return None
+        batch, max_seqlen_q = q.shape[:2]
+        max_seqlen_k = k.shape[1]
+        rows = batch * max_seqlen_q
+        out_shape = (batch, max_seqlen_q, num_heads, head_dim_v)
+        lse_shape = (batch, num_heads, max_seqlen_q)
+    if out is not None and (
+        out.dtype != torch.bfloat16
+        or out.device != q.device
+        or tuple(out.shape) != out_shape
+        or out.stride(-1) != 1
+        or max(out.stride()) >= 2**31
+    ):
+        return None
+    if sink_ptr is not None:
+        if sink_ptr.shape != (num_heads,) or sink_ptr.device != q.device:
+            return None
+        sink_ptr = sink_ptr.to(torch.float32).contiguous()
+
+    # CK's mask: a side of at least seqlen_k is none, with one query row per sequence
+    # causal sees every key, causal bounds the right side at 0, and sink tokens exist
+    # only left of a left bound. The kernel has no sink tokens.
+    left, right = int(window_size[0]), int(window_size[1])
+    sink_size = int(window_size[2]) if len(window_size) > 2 else 0
+    left = -1 if left < 0 or left >= max_seqlen_k else left
+    right = -1 if right < 0 or right >= max_seqlen_k else right
+    if max_seqlen_q == 1:
+        causal = False
+    if causal:
+        right = 0
+    if left >= 0 and 0 < sink_size < max_seqlen_k:
+        return None
+    masked = left >= 0 or right >= 0
+
+    if out is None:
+        out = torch.empty(out_shape, dtype=torch.bfloat16, device=q.device)
+    lse = (
+        torch.empty(lse_shape, dtype=torch.float32, device=q.device)
+        if return_lse
+        else None
+    )
+    res = (out, lse) if return_lse else out
+    if rows == 0 or batch == 0:
+        return res
+    if max_seqlen_k <= 0:
+        # As CK: no key at all gives O = 0 and LSE = +inf.
+        out.zero_()
+        if return_lse:
+            lse.fill_(float("inf"))
+        return res
+    # Imported here, not at module level, so a FlyDSL API change that breaks this
+    # kernel does not also break importing the other FlyDSL attention paths.
+    from .kernels.fp8_pertensor_fwd_gfx950 import BLOCK_M, build_fp8_pertensor_fwd
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+    exe = build_fp8_pertensor_fwd(
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        head_dim_v,
+        float(softmax_scale),
+        bool(masked),
+        softcap,
+        sink_ptr is not None,
+        bool(return_lse),
+        not packed,
+    )
+
+    # (batch, token, head) strides in elements; a packed tensor has no batch stride.
+    def strides(t):
+        return (0, t.stride(0), t.stride(1)) if packed else t.stride()[:3]
+
+    if not return_lse:
+        lse_strides = (0, 0)
+    elif packed:
+        lse_strides = (0, lse.stride(0))
+    else:
+        lse_strides = lse.stride()[:2]
+    # Unread pointers (the LSE without return_lse, the sink without sink_ptr,
+    # cu_seqlens of the batched layout) take any pointer.
+    _run_compiled(
+        exe,
+        ptr_arg(q),
+        ptr_arg(k),
+        ptr_arg(v),
+        ptr_arg(out),
+        ptr_arg(lse if return_lse else out),
+        ptr_arg(cu_seqlens_q if packed else out),
+        ptr_arg(cu_seqlens_k if packed else out),
+        ptr_arg(sink_ptr if sink_ptr is not None else out),
+        ptr_arg(q_descale),
+        ptr_arg(k_descale),
+        ptr_arg(v_descale),
+        *strides(q),
+        *strides(k),
+        *strides(v),
+        *strides(out),
+        *lse_strides,
+        int(max_seqlen_q),
+        int(max_seqlen_k),
+        left,
+        right,
+        (max_seqlen_q + BLOCK_M - 1) // BLOCK_M,
+        batch,
+        current_stream_arg(q.device),
+        # Every tensor goes in as a raw pointer and the build is keyed by its constexprs;
+        # only the device is left for the compiled handle.
+        specialization_key=q.device.index,
+    )
+    return res
+
+
 def flydsl_flash_attn_batch_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
