@@ -398,6 +398,10 @@ _LAMPORT_AR_UPCAST_MAX_BYTES: dict[tuple[str, int], int] = {
     # bf16 and fp16 at hidden sizes 4608, 7168 and 8192, from 1 row up to 576 KiB
     # (64 rows of 4608)
     ("gfx950", 2): 576 * 1024,
+    ("gfx950", 4): 576 * 1024,
+    # up to 144 KiB (16 rows of 4608); at 224 KiB (16 rows of 7168) the cast and
+    # fp32 all-reduce is faster on the registered path
+    ("gfx950", 8): 144 * 1024,
 }
 
 
