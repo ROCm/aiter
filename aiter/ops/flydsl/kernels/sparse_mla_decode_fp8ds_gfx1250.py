@@ -119,6 +119,15 @@ def _unpack(x, strict):
     )
 
 
+def _unpack_bf16(x, strict):
+    if strict:
+        return _unpack(x, True).to(fx.BFloat16).bitcast(fx.Int32)
+    # FlyDSL 0.5.5 has no typed block-eight FP8-to-BF16 decode.
+    return Vec(
+        rocdl.cvt_scale_pk8_bf16_fp8(T.vec(8, T.bf16), _raw(x), _raw(fx.Int32(127)), 0)
+    ).bitcast(fx.Int32)
+
+
 def _fmax(a, b):
     return fx.maxnumf(a, b)
 
@@ -261,7 +270,7 @@ def _qk_mode_b(
 def _v_fragment(addr, strict):
     # FlyDSL 0.5.5 lds_transpose_load emits tr16_b128; PV needs tr8_b64.
     parts = [
-        _unpack(
+        _unpack_bf16(
             Vec(
                 rocdl.ds_load_tr8_b64(
                     T.vec(2, T.i32), _lds(addr + j * 16 * _ROW, align=8).llvm_ptr
@@ -271,7 +280,7 @@ def _v_fragment(addr, strict):
         )
         for j in range(2)
     ]
-    return _pair(*parts, 8).to(fx.BFloat16).bitcast(fx.Int32)
+    return _pair(*parts, 4)
 
 
 def _prob_bf16(prob):
