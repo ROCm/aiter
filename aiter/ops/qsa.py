@@ -96,6 +96,54 @@ def _int32_token_index(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
+def qsa_expand_selected_blocks(
+    block_indices: torch.Tensor,
+    query_positions: torch.Tensor,
+    context_lens: torch.Tensor,
+    token_to_request: torch.Tensor,
+    compress_ratio: int,
+    token_topk: int,
+    out: torch.Tensor | None = None,
+    output_width: int | None = None,
+) -> torch.Tensor:
+    """``qsa_expand_block_indices``, on FlyDSL for a prefill-sized batch.
+
+    A batch of more than 64 rows on gfx942 or gfx950, with int32 tensors,
+    runs the FlyDSL expand, which is about twice as fast at 4096 rows. A
+    smaller batch is launch-latency bound, where the Triton expand is as
+    fast, so it and every other input stay on that kernel.
+    """
+    if (
+        _qsa_paged is not None
+        and block_indices.shape[0] > _qsa_paged._DECODE_MAX_ROWS
+        and _live_flydsl_qsa_arch() is not None
+        and _qsa_paged.qsa_expand_supported(
+            block_indices, query_positions, context_lens, token_to_request, out
+        )
+        is None
+    ):
+        return _qsa_paged.flydsl_qsa_expand_block_indices(
+            block_indices,
+            query_positions,
+            context_lens,
+            token_to_request,
+            compress_ratio,
+            token_topk,
+            out,
+            output_width,
+        )
+    return qsa_expand_block_indices(
+        block_indices,
+        query_positions,
+        context_lens,
+        token_to_request,
+        compress_ratio,
+        token_topk,
+        out,
+        output_width,
+    )
+
+
 def qsa_paged_mqa_logits(
     q: torch.Tensor,
     compressed_k_cache: torch.Tensor,
@@ -225,19 +273,22 @@ def qsa_select_paged_tokens(
         and _qsa_paged.qsa_indexer_selection_supported(token_topk, compress_ratio)
         is None
     ):
+        request_ids = _int32_token_index(token_to_request)
+        positions = _int32_token_index(query_positions)
+        lengths = _int32_token_index(context_lens)
         block_ids = _qsa_paged.qsa_indexer_block_ids(
             q,
             compressed_k_cache,
             page_table,
-            _int32_token_index(token_to_request),
-            _int32_token_index(query_positions),
-            _int32_token_index(context_lens),
+            request_ids,
+            positions,
+            lengths,
         )
-        return qsa_expand_block_indices(
+        return qsa_expand_selected_blocks(
             block_ids,
-            query_positions,
-            context_lens,
-            token_to_request,
+            positions,
+            lengths,
+            request_ids,
             compress_ratio,
             token_topk,
             out,
@@ -421,6 +472,7 @@ __all__ = [
     "FP8_MAX",
     "qsa_cache_row_layout",
     "qsa_expand_block_indices",
+    "qsa_expand_selected_blocks",
     "qsa_paged_mqa_logits",
     "qsa_select_paged_tokens",
     "qsa_sparse_paged_gqa",

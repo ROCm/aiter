@@ -281,6 +281,10 @@ _LAZY_IMPORTS = {
         "BM256_FROM_TOKENS",
     ),
     "qsa_indexer_block_ids": (".qsa_paged", "qsa_indexer_block_ids"),
+    "flydsl_qsa_expand_block_indices": (
+        ".qsa_paged",
+        "flydsl_qsa_expand_block_indices",
+    ),
     "flydsl_qsa_paged_gqa": (".qsa_paged", "flydsl_qsa_paged_gqa"),
     "sparse_pa_nvfp4_decode": (
         ".kernels.sparse_pa_nvfp4_decode",
@@ -349,6 +353,7 @@ __all__ = [
     "flydsl_pa_mqa_logits_fp4_varqlen",
     "flydsl_preshuffle_gemm_a8",
     "flydsl_qk_norm_rope_quant",
+    "flydsl_qsa_expand_block_indices",
     "flydsl_qsa_paged_gqa",
     "flydsl_rot_quant",
     "flydsl_rot_quant_moe_sort",
