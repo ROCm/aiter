@@ -174,6 +174,7 @@ _NOT_HOST_ENV = (
     "AITER_FLYDSL_AOT_",
     "AITER_AOT_",
     "AITER_CONFIG_",
+    "AITER_ASM_DIR",  # the install's hsa/ directory, set by aiter.jit.core
     "AITER_SMI_",
     "AITER_LOG_",
     "AITER_MAX_JOBS",

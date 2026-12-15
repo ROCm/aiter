@@ -257,6 +257,20 @@ def _c_error(m):
     return int("not a number")  # raised by C code
 
 
+def _reraise_c_error(m):
+    try:
+        return int("not a number")
+    except ValueError:
+        raise  # the C error, passed on
+
+
+def _raise_from_c_error(m):
+    try:
+        return int("not a number")
+    except ValueError as error:
+        raise ValueError(f"M={m} is not supported") from error
+
+
 def _in_module(function, module: str):
     """``function`` as if defined in the module ``module``."""
     import types
@@ -274,6 +288,11 @@ def _in_module(function, module: str):
         ("aiter.jit.core_like", _refuse, "failed"),  # passes on a C++ error
         ("aiter.aot.flydsl.helper", _refuse, "failed"),
         ("torch.some_module", _refuse, "failed"),
+        # Read from the bytecode at the innermost frame's last instruction: a
+        # bare ``raise`` leaves it at the C call it passes on, a new raise
+        # (``from`` the C error too) at the raise.
+        ("aiter.some_op", _reraise_c_error, "failed"),
+        ("aiter.some_op", _raise_from_c_error, "refused"),
     ],
 )
 def test_only_a_raise_of_aiter_host_code_refuses_an_m(module, function, verdict):
@@ -1012,3 +1031,15 @@ def test_a_call_binds_by_name_with_defaults_and_its_extra_keywords():
     }
     with pytest.raises(Unreplayable):
         bind(signature, (1, 2, 9), {})
+
+
+def test_a_stamp_does_not_hold_the_install_s_asm_directory(tmp_path, monkeypatch):
+    """aiter.jit.core sets AITER_ASM_DIR to the install's own path: two
+    installs sharing a cache directory would never share a stamp."""
+    from aiter.aot.flydsl import aot_warm_up
+
+    (tmp_path / "op.py").write_text('os.environ["AITER_ASM_DIR"]\n"AITER_PICKS"\n')
+    monkeypatch.setattr(aot_warm_up, "_aiter_root", lambda: tmp_path)
+    monkeypatch.setenv("AITER_ASM_DIR", "/one/install/hsa/")
+    deps = aot_warm_up.with_parent_env(aot_warm_up.replay_deps(["op.py"], {}))
+    assert "AITER_PICKS" in deps["env"] and "AITER_ASM_DIR" not in deps["env"]
