@@ -29,7 +29,7 @@ at its launch, as before.
 
 ``AITER_FLYDSL_AOT_WARM_UP=0`` turns it off. :func:`warm_up_all` warms every
 module up at once, for a server to call while it starts instead of stalling
-on a first request; ``python -m aiter.ops.flydsl.aot_warm_up`` does the same
+on a first request; ``python -m aiter.aot.flydsl.aot_warm_up`` does the same
 from a shell.
 
 No build prebuilds the tuned GEMM tables either (unless it is asked to:
@@ -57,7 +57,7 @@ A shape's replay is a process of its own, which imports aiter before it
 builds anything: some ten seconds a shape, one shape after another, also
 where every entry is on disk already. :func:`warm_up_tuned_tables` warms
 every shape of the tuned GEMM tables up in one replay per table instead
-(``python -m aiter.ops.flydsl.aot_warm_up --tuned-gemm [table ...]`` from a
+(``python -m aiter.aot.flydsl.aot_warm_up --tuned-gemm [table ...]`` from a
 shell), for a server to call while it starts, with ``AITER_CONFIG_GEMM_*``
 naming its model's tables: the lookups of a table warmed up so start no
 replay of their own.
@@ -410,7 +410,7 @@ def warm_up_all(names=None) -> dict:
     those of ``names``) for the current GPU now, rather than at each op's
     first launch: for a server to call while it starts, before it takes
     requests. Returns what each module came to, by name
-    (:func:`warm_up_module`). ``python -m aiter.ops.flydsl.aot_warm_up
+    (:func:`warm_up_module`). ``python -m aiter.aot.flydsl.aot_warm_up
     [name ...]`` does the same from a shell, e.g. to fill a cache directory
     when an image is first run on its device, and fails unless every module
     has its entries."""
