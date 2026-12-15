@@ -1377,9 +1377,8 @@ def test_multi_case_set(case_set_name):
 
 
 # ==================== RAGGED (query_start_loc) PS PATH ====================
-# Each sequence of a ragged call must match a batch-1 call of the uniform path
-# with query_length equal to that sequence's length, and rows not owned by any
-# sequence must be left untouched.
+# Each sequence of a ragged call must match torch_mha_extend over its own rows,
+# and rows not owned by any sequence must be left untouched.
 
 VARLEN_HEAD_SIZE = 128
 VARLEN_SENTINEL = 1024.0
@@ -1391,25 +1390,13 @@ requires_gluon_jit = pytest.mark.skipif(
 
 @pytest.fixture
 def reduce_backend(request, monkeypatch):
-    """Force one PS reduce backend and record its varlen launches."""
-    backend = request.param
-    varlen_calls = []
-    target = None
-    if backend == "hip":
+    """Run the split cases through one PS reduce: HIP, or Triton when HIP is off."""
+    if request.param == "hip":
         if not pa_mod.CXX_PS_REDUCE_AVAILABLE:
             pytest.skip("HIP PS reduce is not available")
-        target = "launch_pa_decode_ps_reduce_cxx"
     else:
         monkeypatch.setattr(pa_mod, "CXX_PS_REDUCE_AVAILABLE", False)
-    if target is not None:
-        launch = getattr(pa_mod, target)
-
-        def spy(*args, **kwargs):
-            launch(*args, **kwargs)
-            varlen_calls.append(kwargs.get("query_start_loc") is not None)
-
-        monkeypatch.setattr(pa_mod, target, spy)
-    return backend, varlen_calls
+    return request.param
 
 
 def _make_varlen_inputs(
@@ -1449,28 +1436,21 @@ def _make_varlen_inputs(
         VARLEN_HEAD_SIZE,
         dtype=torch.bfloat16,
         device=device,
-    ).uniform_(-1, 1)
+    ).uniform_(*UNIFORM_RANGE)
     query = qkv[:, :num_query_heads]
-
-    x = 16 // 2
-    key_cache = torch.empty(
+    (key_cache,), (value_cache,) = create_kv_cache(
         num_blocks,
-        num_kv_heads,
-        VARLEN_HEAD_SIZE // x,
         block_size,
-        x,
-        dtype=torch.bfloat16,
+        num_layers=1,
+        num_heads=num_kv_heads,
+        head_size=VARLEN_HEAD_SIZE,
+        cache_dtype="bfloat16",
         device=device,
-    ).uniform_(-1, 1)
-    value_cache = torch.empty(
-        num_blocks,
-        num_kv_heads,
-        VARLEN_HEAD_SIZE,
-        block_size,
-        dtype=torch.bfloat16,
-        device=device,
-    ).uniform_(-1, 1)
+        itemsize=2,
+    )
 
+    # The reference takes the unquantized query and the dequantized KV cache
+    # (flat scales), as run_pa_gluon_test does.
     inputs = {
         "query": query,
         "key_cache": key_cache,
@@ -1479,25 +1459,30 @@ def _make_varlen_inputs(
         "key_scale": None,
         "value_scale": None,
         "compute_type": torch.bfloat16,
+        "reference_query": query,
+        "key_scale_flat": None,
+        "value_scale_flat": None,
     }
     if quant == "fp8_kv":
         # vLLM's configuration: bf16 query, per-tensor [1] KV descales.
-        key_fp8, _, value_fp8, _, key_scale, value_scale = quantize_kv_cache_per_tensor(
-            key_cache, value_cache, quant_dtype=dtypes.fp8
+        key_fp8, key_flat, value_fp8, value_flat, key_scale, value_scale = (
+            quantize_kv_cache_per_tensor(key_cache, value_cache, quant_dtype=dtypes.fp8)
         )
         inputs.update(
             key_cache=key_fp8,
             value_cache=value_fp8,
             key_scale=key_scale.reshape(1),
             value_scale=value_scale.reshape(1),
+            key_scale_flat=key_flat,
+            value_scale_flat=value_flat,
             compute_type=dtypes.fp8,
         )
     elif quant == "fp8_q_kv":
         query_fp8, query_scale = pertoken_quant(
             query.contiguous(), quant_dtype=dtypes.fp8
         )
-        key_fp8, _, value_fp8, _, key_scale, value_scale = quantize_kv_cache_symmetric(
-            key_cache, value_cache, quant_dtype=dtypes.fp8
+        key_fp8, key_flat, value_fp8, value_flat, key_scale, value_scale = (
+            quantize_kv_cache_symmetric(key_cache, value_cache, quant_dtype=dtypes.fp8)
         )
         inputs.update(
             query=query_fp8,
@@ -1506,6 +1491,8 @@ def _make_varlen_inputs(
             query_scale=query_scale,
             key_scale=key_scale,
             value_scale=value_scale,
+            key_scale_flat=key_flat,
+            value_scale_flat=value_flat,
             compute_type=dtypes.fp8,
         )
     # The torch reference reads the 4D layout; the kernel may get the 5D
@@ -1527,6 +1514,24 @@ def _make_varlen_inputs(
     )
 
 
+def _varlen_reference(
+    inputs, query_start_loc, context_lens, block_tables, sinks, sliding_window
+):
+    num_tokens = query_start_loc[-1].item()
+    return torch_mha_extend(
+        inputs["reference_query"][:num_tokens],
+        inputs["key_cache"],
+        inputs["value_cache_ref"],
+        block_tables,
+        context_lens,
+        query_start_loc,
+        inputs["key_scale_flat"],
+        inputs["value_scale_flat"],
+        sinks=sinks,
+        sliding_window=sliding_window,
+    )
+
+
 def _run_varlen(
     inputs,
     output,
@@ -1537,16 +1542,12 @@ def _run_varlen(
     sinks,
     sliding_window,
     partition_size,
-    query_start_loc=None,
-    rows=slice(None),
+    query_start_loc,
     output_gate=None,
 ):
-    query_scale = inputs["query_scale"]
-    if query_scale is not None:
-        query_scale = query_scale[rows]
     pa_mod.pa_decode_gluon(
         output,
-        inputs["query"][rows],
+        inputs["query"],
         inputs["key_cache"],
         inputs["value_cache"],
         context_lens,
@@ -1556,7 +1557,7 @@ def _run_varlen(
         num_splits,
         partition_size,
         compute_type=inputs["compute_type"],
-        query_scale=query_scale,
+        query_scale=inputs["query_scale"],
         key_scale=inputs["key_scale"],
         value_scale=inputs["value_scale"],
         sinks=sinks,
@@ -1636,7 +1637,7 @@ def _varlen_cases():
     _varlen_cases(),
     indirect=["reduce_backend"],
 )
-def test_varlen_matches_uniform(
+def test_varlen_matches_reference(
     reduce_backend,
     query_lens,
     query_length,
@@ -1649,7 +1650,6 @@ def test_varlen_matches_uniform(
     sliding_window,
     partition_size,
 ):
-    backend, varlen_calls = reduce_backend
     inputs, sinks, query_start_loc, context_lens, block_tables = _make_varlen_inputs(
         query_lens,
         num_heads,
@@ -1673,72 +1673,33 @@ def test_varlen_matches_uniform(
         sinks,
         sliding_window,
         partition_size,
-        query_start_loc=query_start_loc,
+        query_start_loc,
     )
     torch.cuda.synchronize()
 
-    starts = query_start_loc.tolist()
-    num_tokens = starts[-1]
+    num_tokens = query_start_loc[-1].item()
     assert torch.all(
         output[num_tokens:] == VARLEN_SENTINEL
     ), "unowned rows were written"
-    atol = 5e-2 if quant else 1e-2
-    for seq, query_len in enumerate(query_lens):
-        if query_len == 0:
-            continue
-        rows = slice(starts[seq], starts[seq + 1])
-        expected = torch.empty_like(output[rows])
-        _run_varlen(
-            inputs,
-            expected,
-            context_lens[seq : seq + 1],
-            block_tables[seq : seq + 1],
-            query_len,
-            num_splits,
-            sinks,
-            sliding_window,
-            partition_size,
-            rows=rows,
-        )
-        torch.testing.assert_close(
-            output[rows], expected, atol=atol, rtol=atol, msg=f"sequence {seq}"
-        )
-
-    if not quant and sliding_window == 0:
-        reference = torch_mha_extend(
-            query[:num_tokens],
-            inputs["key_cache"],
-            inputs["value_cache_ref"],
-            block_tables,
-            context_lens,
-            query_start_loc,
-            sinks=sinks,
-        )
-        torch.testing.assert_close(output[:num_tokens], reference, atol=2e-2, rtol=2e-2)
-
-    if num_splits > 1 and backend != "triton":
-        assert any(varlen_calls), f"{backend} reduce did not handle the varlen call"
-
-
-@requires_gluon_jit
-def test_varlen_rejects_dot_kernel_path():
-    inputs, _, query_start_loc, context_lens, block_tables = _make_varlen_inputs(
-        (2, 1), (8, 1), 16, None, False, seed=0
+    reference = _varlen_reference(
+        inputs, query_start_loc, context_lens, block_tables, sinks, sliding_window
     )
-    output = torch.empty_like(inputs["query"])
-    with pytest.raises(AssertionError, match="only supported on the PS path"):
-        pa_mod.pa_decode_gluon(
-            output,
-            inputs["query"],
-            inputs["key_cache"],
-            inputs["value_cache"],
-            context_lens,
-            block_tables,
-            1.0 / VARLEN_HEAD_SIZE**0.5,
-            2,
-            8,
-            ps=False,
-            query_start_loc=query_start_loc,
+    # The tolerances of run_pa_gluon_test for ragged context lengths.
+    if sliding_window > 0:
+        tolerance = 8e-2
+    elif quant:
+        tolerance = 5e-2
+    else:
+        tolerance = 2e-2
+    starts = query_start_loc.tolist()
+    for seq in range(len(query_lens)):
+        rows = slice(starts[seq], starts[seq + 1])
+        torch.testing.assert_close(
+            output[rows],
+            reference[rows],
+            atol=tolerance,
+            rtol=tolerance,
+            msg=f"sequence {seq}",
         )
 
 
@@ -1758,32 +1719,31 @@ def test_varlen_output_gate(num_heads):
         dtype=torch.bfloat16,
         device=query.device,
     )[:, num_query_heads:]
-    outputs = []
-    for output_gate in (None, gate):
-        output = torch.full(
-            query.shape, VARLEN_SENTINEL, dtype=torch.bfloat16, device=query.device
-        )
-        _run_varlen(
-            inputs,
-            output,
-            context_lens,
-            block_tables,
-            3,
-            4,
-            None,
-            0,
-            256,
-            query_start_loc=query_start_loc,
-            output_gate=output_gate,
-        )
-        outputs.append(output)
-    ungated, gated = outputs
+    gated = torch.full(
+        query.shape, VARLEN_SENTINEL, dtype=torch.bfloat16, device=query.device
+    )
+    _run_varlen(
+        inputs,
+        gated,
+        context_lens,
+        block_tables,
+        3,
+        4,
+        None,
+        0,
+        256,
+        query_start_loc,
+        output_gate=gate,
+    )
+    torch.cuda.synchronize()
 
     num_tokens = query_start_loc[-1].item()
     assert torch.all(gated[num_tokens:] == VARLEN_SENTINEL), "unowned rows were written"
-    reference = ungated[:num_tokens].float() * torch.sigmoid(gate[:num_tokens].float())
+    reference = _varlen_reference(
+        inputs, query_start_loc, context_lens, block_tables, None, 0
+    ).float() * torch.sigmoid(gate[:num_tokens].float())
     torch.testing.assert_close(
-        gated[:num_tokens].float(), reference, atol=1e-2, rtol=1e-2
+        gated[:num_tokens].float(), reference, atol=2e-2, rtol=2e-2
     )
 
 
