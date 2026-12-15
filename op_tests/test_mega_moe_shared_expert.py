@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""MegaMoEV2 ``shared_in`` tiles (the MXFP8 shared expert of shared_expert.py) against the dense launches they
-replace and an FP32 reference, on one GPU.
+"""MegaMoEV2 ``shared_in`` tiles (the MXFP8 shared expert, shared_expert.py) against the
+dense launches they replace, on one GPU: bit for bit.
 
 Dense (the model's chain): group-32 MXFP8 x -> gemm_a8w8_blockscale on the (16, 16)-preshuffled [gate | up]
 weight -> silu_and_mul(limit 10) -> group-32 MXFP8 -> gemm_a8w8_blockscale on the down weight.
 Tiles: GEMM1 with the K split ``dense_gate_up_ksplit`` reads off the dense tuned table for the row count (the
-split the kernels run), its activation pair against the dense one, GEMM2 from it (the chain) and from the dense
-activation, each BF16 row against the dense output -- for both tile shapes the kernel picks from. Where the tiles
-reproduce the dense kernels (the dense gate_up split is the tiles', the down kernel unsplit) every byte matches;
-elsewhere the tiles run their own order and their relL2 against FP32 stays within the dense chain's (x 1.25).
+split the small-input kernel runs), its activation pair against the dense one, GEMM2 from it (the chain) and from
+the dense activation, each BF16 row against the dense output -- for both tile shapes the kernel picks from.
+Where the tiles do not reproduce the dense kernels (another gate_up split, a split down kernel) they run their own
+order, and their relL2 against an FP32 reference stays within the dense chain's (x 1.25).
 
-Cases: DeepSeek-V4.1-Flash dims (5120 x 2304) at every tuned M bucket of the gate_up (N 4608, K 5120) and down
-(N 5120, K 2304) GEMMs up to 512 (the small-input route's rows a rank) on both sides of each boundary and a few past
-it; a shape without 32x32 tuned rows (7168 x 3072); and a V4.1-Flash row count whose tuned split-K 2 gate_up kernel
-is taken as one the tiles do not reproduce (they run unsplit).
+The row counts cover every V4.1-Flash tuned M bucket of the gate_up (N 4608, K 5120) and down (N 5120, K 2304)
+GEMMs up to 512 (the small-input route's rows a rank, where the kernel computes the shared expert) on both sides
+of each boundary, and a few past it. Also: a shape without 32x32 tuned rows (7168 x 3072), and a V4.1-Flash row
+count whose tuned split-K 2 gate_up kernel is taken as one the tiles do not reproduce (they run unsplit).
 """
 
 import argparse
@@ -43,14 +43,14 @@ ROWS = [
     239, 240, 241, 256, 257, 288, 289, 320, 321, 352, 383, 384, 385, 415, 416, 417, 448, 450, 479, 480, 481, 511,
     512, 1000, 2048, 5001, 16384,
 ]  # fmt: skip
+_F8, _E8 = torch.float8_e4m3fn, dtypes.fp8_e8m0
+_launchers = {}
+_weights = {}
 UNTUNED_ROWS = [1, 48, 200, 512]
 # A V4.1-Flash row count whose tuned gate_up kernel is split-K 2: forced to one the tiles do not reproduce.
 FORCED_ROWS = [48]
 # The tiles' relL2 against FP32 at most this times the dense chain's (plus an absolute floor).
 FP32_RTOL, FP32_ATOL = 1.25, 1e-3
-_F8, _E8 = torch.float8_e4m3fn, dtypes.fp8_e8m0
-_launchers = {}
-_weights = {}
 
 
 def shared_weights(device, model_dim, inter_dim):
@@ -273,12 +273,7 @@ def main():
         description="MegaMoE shared-expert tiles",
     )
     parser.add_argument(
-        "-m",
-        "--rows",
-        type=int,
-        nargs="*",
-        default=ROWS,
-        help="V4.1-Flash row counts (the untuned shape and the forced split run by default only)",
+        "-m", "--rows", type=int, nargs="*", default=ROWS, help="row counts"
     )
     parser.add_argument(
         "-t",
@@ -291,6 +286,7 @@ def main():
         "kernel's 8-wave tile is -t 64,256,512,8",
     )
     args = parser.parse_args()
+    # -m sets the V4.1-Flash rows; the default sweep also runs the untuned shape and the forced split.
     cases = [(V41_DIMS, rows, False) for rows in args.rows]
     if args.rows == ROWS:
         cases += [(UNTUNED_DIMS, rows, False) for rows in UNTUNED_ROWS]
@@ -302,7 +298,7 @@ def main():
     if args.rows == ROWS:
         assert any(
             result["rows"] <= 512 and result["bitwise"] for result in results
-        ), "The default sweep must compare shared tiles against a dense kernel bit for bit"
+        ), "The default sweep must compare shared tiles against a dense kernel"
     df = pd.DataFrame(results)
     aiter.logger.info(
         "shared-expert tiles vs dense (markdown):\n%s", df.to_markdown(index=False)

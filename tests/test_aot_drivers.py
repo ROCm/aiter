@@ -287,27 +287,18 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         from aiter.aot.flydsl import mega_moe
 
         # EP8 DeepSeek-R1 (a4w4) / V3 (a8w4): 32 experts a rank, top-8, d7168 / i2048, SiLU without a clamp.
+        keys = ("quant", "mtpr", "world_size", "topk", "inter_dim", "act")
         r1 = [
-            job
+            (*(job[k] for k in keys), job["swiglu_limit"], job["combine_wire"])
             for job in mega_moe.production_jobs()
             if job["model_dim"] == 7168 and job["experts_per_rank"] == 32
         ]
-        self.assertEqual(
-            sorted((job["quant"], job["mtpr"]) for job in r1),
-            sorted((q, m) for q in ("a8w4", "a4w4") for m in (8192, 16384, 32768)),
-        )
-        for job in r1:
-            self.assertEqual(
-                (
-                    job["world_size"],
-                    job["topk"],
-                    job["inter_dim"],
-                    job["act"],
-                    job["swiglu_limit"],
-                    job["combine_wire"],
-                ),
-                (8, 8, 2048, "silu", 0.0, "auto"),
-            )
+        expected = [
+            (q, m, 8, 8, 2048, "silu", 0.0, "auto")
+            for q in ("a8w4", "a4w4")
+            for m in (8192, 16384, 32768)
+        ]
+        self.assertEqual(sorted(r1), sorted(expected))
 
     def test_v41_flash_ep2_profile(self):
         from aiter.aot.flydsl import mega_moe

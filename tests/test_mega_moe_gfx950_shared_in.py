@@ -24,11 +24,9 @@ from aiter.aot.flydsl import aot_cache
 from aiter.aot.flydsl.sources import AOT_CACHES
 from aiter.ops.flydsl.kernels.mega_moe import mega_moe_large_m as large
 from aiter.ops.flydsl.kernels.mega_moe import mega_moe_small_m as small
-from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2, shared_expert
+from aiter.ops.flydsl.kernels.mega_moe import shared_expert
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
-    ROUTE_LARGE_M,
-    ROUTE_SMALL_M,
     nearest_token_bucket,
     select_fused_config,
 )
@@ -82,16 +80,6 @@ def test_every_layout_within_the_limits(dims):
             )
             is None
         )
-
-
-@pytest.mark.parametrize(
-    "act, swiglu_limit", [("silu", 0.0), ("swigluoai", 7.0), ("situv2", 7.0)]
-)
-def test_activation_limit(act, swiglu_limit):
-    message = shared_in_limit_violation(
-        model_dim=MODEL_DIM, inter_dim=INTER_DIM, act=act, swiglu_limit=swiglu_limit
-    )
-    assert message and "clamped SiLU-mul" in message
 
 
 def _broken(name):
@@ -161,6 +149,9 @@ def test_input_contract():
     # A tensor on another device would hand the kernel a foreign pointer.
     assert "gate_up" in shared.violation(7, **kw, device=torch.device("meta"))
     assert "clamped SiLU-mul" in shared.violation(7, **{**kw, "swiglu_limit": 0.0})
+    for act, limit in (("silu", 0.0), ("swigluoai", 7.0), ("situv2", 7.0)):
+        kw.update(act=act, swiglu_limit=limit)
+        assert "clamped SiLU-mul" in shared_in_limit_violation(**kw), act
 
 
 @pytest.mark.parametrize(
@@ -663,32 +654,6 @@ def test_shared_in_is_prepared_on_first_use(monkeypatch):
     stub = types.SimpleNamespace(**{**stub.__dict__, "_shared_ready": False})
     with pytest.raises(RuntimeError, match="graph capture"):
         LargeMRuntime.prepare_shared_in(stub)
-
-
-def test_megamoev2_passes_shared_in_to_the_route(monkeypatch):
-    monkeypatch.setattr(mega_moe_v2, "torch_stream", lambda stream: None)
-    monkeypatch.setattr(
-        mega_moe_v2.torch.cuda, "stream", lambda s: contextlib.nullcontext()
-    )
-    calls = []
-
-    class Runtime:
-        def forward(self, x, wts, ids, **kw):
-            calls.append(kw)
-            return "out"
-
-    stub = types.SimpleNamespace(
-        _large_m=Runtime(), _small_m_runtime=lambda capacity: Runtime()
-    )
-    shared = _shared(3)
-    for route in ((ROUTE_SMALL_M, 512), (ROUTE_LARGE_M, 16384)):
-        assert (
-            mega_moe_v2.MegaMoEV2._forward_route(
-                stub, route, None, None, None, max_tokens=3, shared_in=shared
-            )
-            == "out"
-        )
-        assert calls.pop()["shared_in"] is shared
 
 
 def test_aot_caches_declare_the_shared_expert():

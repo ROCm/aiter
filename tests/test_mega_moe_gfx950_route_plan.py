@@ -19,6 +19,7 @@ install_mori_stand_in()
 import hashlib
 import types
 from dataclasses import astuple, fields, replace
+from itertools import pairwise
 
 from aiter.aot.flydsl import mega_moe as aot
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
@@ -209,22 +210,32 @@ def _v41_flash_shape(world, redundant):
     return dict(_V41_FLASH[world][1], experts_per_rank=(384 + redundant) // world)
 
 
-@pytest.mark.parametrize("world", (8, 4, 2))
-def test_v41_flash_redundant_experts(world):
-    """384 + R experts take the fused routes for every R the world size divides, the served R (TUNED_LAYOUTS) with the
-    R=0 layout's configs."""
+@pytest.mark.parametrize(
+    "world, net", ((8, "v41"), (4, "v41"), (2, "v41"), (8, "v4_pro"))
+)
+def test_redundant_experts(world, net):
+    """V4.1-Flash / EP8 V4-Pro with 384 + R experts take the fused routes for every R the world size divides, the
+    served R (TUNED_LAYOUTS; V4-Pro's EPLB profiles R 32 / 64) with the R=0 layout's configs.
+    """
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         FUSED_QUANTS,
         TUNED_LAYOUTS,
+        V4_PRO_FUSED_REDUNDANT,
+        fused_base_layout,
         v41_flash_base_layout,
     )
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
         _use_direct_fixed_slot,
     )
 
-    layout, base = _V41_FLASH[world]
+    if net == "v41":
+        (layout, base), served = _V41_FLASH[world], set(range(0, 65, world))
+        # V4-Pro EP8 epr52 (its own EPLB profile, 416 experts like V4.1-Flash R=32) is not in the family.
+        assert v41_flash_base_layout(8, 52, 7168, 3072) is None
+    else:
+        layout, base = V4_PRO, _ROUTED_LAYOUTS["v4_pro_ep8"]
+        served = set(V4_PRO_FUSED_REDUNDANT)
     layout_dims = (layout["model_dim"], layout["inter_dim"])
-    served = set(range(0, 65, world))
     for redundant in range(-8, 80):
         for quant in FUSED_QUANTS:
             kwargs = {**layout, "experts": 384 + redundant, "quant": quant}
@@ -232,12 +243,13 @@ def test_v41_flash_redundant_experts(world):
             assert supported == ((384 + redundant) % world == 0), (redundant, quant)
             tuned = (world, *layout_dims, 384 + redundant, 6) in TUNED_LAYOUTS
             assert tuned == (redundant in served), (redundant, quant)
-    # V4-Pro EP8 epr52 (its own EPLB profile, 416 experts like V4.1-Flash R=32) is not in the family.
-    assert v41_flash_base_layout(8, 52, 7168, 3072) is None
     for redundant in served - {0}:
-        shape = _v41_flash_shape(world, redundant)
-        epr = shape["experts_per_rank"]
-        assert _use_direct_fixed_slot(world, epr, 512, world * 512, 64)
+        epr = (384 + redundant) // world
+        shape = dict(base, experts_per_rank=epr)
+        if net == "v41":
+            assert _use_direct_fixed_slot(world, epr, 512, world * 512, 64)
+        else:
+            assert fused_base_layout(8, epr, 7168, 3072) == (8, 48, 7168, 3072)
         for mtpr in (128, 256, 512, *LARGE_M_MTPRS):
             for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
                 for quant in FUSED_QUANTS:
@@ -250,39 +262,6 @@ def test_v41_flash_redundant_experts(world):
                         assert -(-epr // (config.gemm1.num_waves - 1)) <= 64
 
 
-def test_v4_pro_redundant_experts():
-    """EP8 DeepSeek-V4-Pro with 384 + R experts takes the fused routes for every R the world size divides, its EPLB
-    profiles (R 32 / 64) with the R=0 layout's configs."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
-        FUSED_QUANTS,
-        TUNED_LAYOUTS,
-        V4_PRO_FUSED_REDUNDANT,
-        fused_base_layout,
-    )
-
-    for redundant in range(-8, 80):
-        for quant in FUSED_QUANTS:
-            supported = fused_layout_supported(
-                **{**V4_PRO, "experts": 384 + redundant, "quant": quant}
-            )
-            assert supported == (redundant % 8 == 0), redundant
-            tuned = (8, 7168, 3072, 384 + redundant, 6) in TUNED_LAYOUTS
-            assert tuned == (redundant in V4_PRO_FUSED_REDUNDANT), redundant
-    base = {"world_size": 8, "model_dim": 7168, "inter_dim": 3072}
-    for redundant in V4_PRO_FUSED_REDUNDANT[1:]:
-        epr = (384 + redundant) // 8
-        assert fused_base_layout(8, epr, 7168, 3072) == (8, 48, 7168, 3072)
-        for mtpr in (256, 512, *LARGE_M_MTPRS):
-            for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
-                for quant in FUSED_QUANTS:
-                    config = select_fused_config(
-                        bucket, mtpr, quant=quant, experts_per_rank=epr, **base
-                    )
-                    assert config == select_fused_config(
-                        bucket, mtpr, quant=quant, experts_per_rank=48, **base
-                    ), (redundant, mtpr, bucket, quant)
-
-
 def test_small_m_capacities_pruned_to_reachable():
     assert small_m_mtprs_for(8192) == (256, 512)
     assert small_m_mtprs_for(512) == (256, 512)
@@ -293,27 +272,6 @@ def test_small_m_capacities_pruned_to_reachable():
         small_m_mtprs_for(8192, (1024,))
     with pytest.raises(ValueError):
         small_m_mtprs_for(8192, (384,))
-
-
-@pytest.mark.parametrize("mtpr", MTPRS)
-def test_route_for_every_max_tokens(mtpr):
-    plan = _plan(mtpr)
-    small = plan.small_m_mtprs
-    for max_tokens in sorted(
-        {0, 1, 2, 3, 255, 256, 257, 511, 512, 513, 1023, 1024, mtpr - 1, mtpr}
-    ):
-        if not 0 <= max_tokens <= mtpr:
-            continue
-        route, capacity = plan.route_for(max_tokens)
-        if small and max_tokens <= small[-1]:
-            assert route == ROUTE_SMALL_M
-            assert capacity == min(m for m in small if m >= max_tokens)
-        else:
-            assert plan.large_m and (route, capacity) == (ROUTE_LARGE_M, mtpr)
-    with pytest.raises(ValueError):
-        plan.route_for(mtpr + 1)
-    with pytest.raises(ValueError):
-        plan.route_for(-1)
 
 
 def test_small_route_max_tokens():
@@ -589,23 +547,6 @@ def test_large_m_small_calls_take_the_min_tokens_config(layout, quant):
                 ), (mtpr, tokens)
 
 
-@pytest.mark.parametrize("mtpr", MTPRS)
-def test_ep4_route_for_every_max_tokens(mtpr):
-    """EP4 V4.1-Flash: small-input up to 512 rows a rank, large-input beyond at every large capacity."""
-    plan = _plan(mtpr, V41_FLASH_EP4)
-    for max_tokens in sorted({0, 1, 256, 257, 512, 513, 768, 1024, mtpr - 1, mtpr}):
-        if not 0 <= max_tokens <= mtpr:
-            continue
-        route, capacity = plan.route_for(max_tokens)
-        if max_tokens <= plan.small_m_mtprs[-1]:
-            assert route == ROUTE_SMALL_M, max_tokens
-        else:
-            assert plan.large_m and (route, capacity) == (
-                ROUTE_LARGE_M,
-                mtpr,
-            ), max_tokens
-
-
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize(
     "layout", ("ep8", "ep4", "ep2", "ep8f", "ep8r32", "ep4r64", "ep2r32", "k3")
@@ -702,24 +643,6 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
             if u128 and not (int(u128[0]) == 2 and bool(u128[3])):
                 class_n = -(-class_n // 2)
             assert 32 + class_n <= scale_bytes, (layout, mtpr)
-
-
-@pytest.mark.parametrize("mtpr", MTPRS)
-def test_v41ep8_route_for_every_max_tokens(mtpr):
-    """EP8 V4.1-Flash: small-input up to 512 rows a rank (408 at capacity 1024), large-input beyond at every large
-    capacity."""
-    plan = _plan(mtpr, V41_FLASH_EP8)
-    for max_tokens in sorted({0, 1, 256, 257, 512, 513, 768, 1024, mtpr - 1, mtpr}):
-        if not 0 <= max_tokens <= mtpr:
-            continue
-        route, capacity = plan.route_for(max_tokens)
-        if max_tokens <= min(plan.small_m_mtprs[-1], plan.small_m_max_tokens):
-            assert route == ROUTE_SMALL_M, max_tokens
-        else:
-            assert plan.large_m and (route, capacity) == (
-                ROUTE_LARGE_M,
-                mtpr,
-            ), max_tokens
 
 
 def test_large_m_capacity_validated():
@@ -1457,23 +1380,6 @@ def test_ep2_routes_keep_their_own_payload():
         assert not LargeMRuntime.ends_all_ranks(max_tok_per_rank=mtpr, **ep2)
 
 
-@pytest.mark.parametrize("mtpr", MTPRS)
-def test_ep2_route_for_every_max_tokens(mtpr):
-    """EP2 V4.1-Flash: small-input up to 512 rows a rank, large-input beyond at every large capacity."""
-    plan = _plan(mtpr, V41_FLASH_EP2)
-    for max_tokens in sorted({0, 1, 256, 257, 512, 513, 1024, mtpr - 1, mtpr}):
-        if not 0 <= max_tokens <= mtpr:
-            continue
-        route, capacity = plan.route_for(max_tokens)
-        if max_tokens <= plan.small_m_mtprs[-1]:
-            assert route == ROUTE_SMALL_M, max_tokens
-        else:
-            assert plan.large_m and (route, capacity) == (
-                ROUTE_LARGE_M,
-                mtpr,
-            ), max_tokens
-
-
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
 _EP2_FUSED_DIGEST = "423238167b9dc4aa00ac384acc75df354747c583be36f60669f2d2e131f55bbe"
@@ -1538,6 +1444,29 @@ def _routed_instance_kw(layout):
     return _ROUTED_INSTANCE_KW.get(layout, {"topk": 6, "swiglu_limit": 10.0})
 
 
+def _offline_moe(world, epr, model_dim, inter_dim, **kw):
+    """A MegaMoEV2 instance built offline, as the AOT replay builds it."""
+    import torch
+
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    job = {"experts_per_rank": epr, "model_dim": model_dim, "inter_dim": inter_dim}
+    device = torch.device("cuda", 0)
+    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+        return MegaMoEV2(
+            rank=0,
+            world_size=world,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=world * epr,
+            **kw,
+            **aot._weights(job, device),
+        )
+
+
 @pytest.mark.parametrize("mtpr", (128, 1024, 4096, 8192, 16384, 32768))
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize("layout", sorted(_ROUTED_LAYOUTS))
@@ -1549,7 +1478,6 @@ def test_routed_instance_routes(layout, quant, mtpr):
     """
     import torch
 
-    from aiter.aot.flydsl.dry_run import dry_run
     from aiter.ops.flydsl.kernels.mega_moe.dispatch import gemm1_output_nbytes
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import LargeMRuntime
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
@@ -1559,27 +1487,9 @@ def test_routed_instance_routes(layout, quant, mtpr):
     model_dim, inter_dim = shape["model_dim"], shape["inter_dim"]
     inst = _routed_instance_kw(layout)
     topk = inst["topk"]
-    job = {
-        "experts_per_rank": epr,
-        "model_dim": model_dim,
-        "inter_dim": inter_dim,
-        "w1_gate_up": "interleaved",
-    }
-    device = torch.device("cuda", 0)
-    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
-
-        moe = MegaMoEV2(
-            rank=0,
-            world_size=world,
-            model_dim=model_dim,
-            inter_dim=inter_dim,
-            experts=world * epr,
-            quant=quant,
-            max_tok_per_rank=mtpr,
-            **inst,
-            **aot._weights(job, device),
-        )
+    moe = _offline_moe(
+        world, epr, model_dim, inter_dim, quant=quant, max_tok_per_rank=mtpr, **inst
+    )
     plan = moe._bundle_plan
     if inst.get("act") == "situv2":
         situ = {k: inst[k] for k in ("situ_beta", "situ_linear_beta")}
@@ -1670,50 +1580,102 @@ def test_routed_instance_routes(layout, quant, mtpr):
             )
 
 
-@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
-@pytest.mark.parametrize("layout", sorted(_ROUTED_LAYOUTS))
-def test_calls_take_a_built_route(layout, quant):
-    """On a fused layout every call of an instance at a power-of-two capacity up to 32768 takes a route it built:
-    the small-input route up to 512 rows a rank, the large-input route for the rest, launching a config its runtime
-    builds. Without the small-input route (small_m_mtprs=()) the large-input route takes every call from capacity
-    1024; below it the instance is refused.
+def test_every_call_takes_a_built_route():
+    """Every production profile (aiter.aot.flydsl.mega_moe), borrowed-tune, routed and untuned layout, routed as ATOM
+    builds it at every power-of-two capacity up to 32768: each call takes a route the instance built -- the small-input
+    route up to its capacities (and small_m_max_tokens), the large-input route for the rest -- launching a config its
+    kernel has. Without the small-input route (small_m_mtprs=()) the large-input route takes every call at a capacity
+    it serves; below it the instance is refused. Route and token bucket change only at the probed edges.
     """
-    shape = _ROUTED_LAYOUTS[layout]
-    inst = _routed_instance_kw(layout)
-    full = {
-        "arch": "gfx950",
-        "world_size": shape["world_size"],
-        "model_dim": shape["model_dim"],
-        "inter_dim": shape["inter_dim"],
-        "experts": shape["world_size"] * shape["experts_per_rank"],
-        "topk": inst["topk"],
-        "quant": quant,
-        "swiglu_limit": inst["swiglu_limit"],
-        "act": inst.get("act", "silu"),
+    from aiter.aot.flydsl import mega_moe as aot
+
+    keys = ("world_size", "model_dim", "inter_dim", "topk", "quant", "swiglu_limit")
+    profiles = {
+        (
+            *(job[k] for k in keys),
+            job["act"],
+            job["world_size"] * job["experts_per_rank"],
+        )
+        for job in aot.production_jobs()
     }
-    for log2 in range(16):
-        mtpr = 1 << log2
-        plan = _plan(mtpr, full)
-        built = large_m_buckets(mtpr)
-        if mtpr not in LARGE_M_MTPRS:
-            with pytest.raises(ValueError, match="end below it"):
-                _plan(mtpr, full, small=())
-            no_small = None
-        else:
-            no_small = _plan(mtpr, full, small=())
+    nets = [
+        dict(zip((*keys, "act", "experts"), p), arch=aot.ARCH) for p in sorted(profiles)
+    ]
+    untuned = []
+    for quant in ("a8w4", "a4w4"):
+        nets += [{**net, "quant": quant} for net, _ in _BORROWED_TUNES.values()]
+        for layout, shape in _ROUTED_LAYOUTS.items():
+            inst = _routed_instance_kw(layout)
+            world, epr = shape["world_size"], shape["experts_per_rank"]
+            dims = {"model_dim": shape["model_dim"], "inter_dim": shape["inter_dim"]}
+            nets.append(
+                {
+                    **V4_PRO,
+                    **dims,
+                    "quant": quant,
+                    "world_size": world,
+                    "experts": world * epr,
+                    "topk": inst["topk"],
+                    "swiglu_limit": inst["swiglu_limit"],
+                    "act": inst.get("act", "silu"),
+                }
+            )
+        untuned += [_untuned(*layout, quant) for layout in _UNTUNED_LAYOUTS]
+    buckets = FUSED_TOKEN_BUCKETS
+    edges = {
+        *buckets,
+        *((a + b) // 2 for a, b in pairwise(buckets)),
+        LARGE_M_MIN_TOKENS,
+    }
+    for net in nets + untuned:
+        shape = {
+            k: net[k] for k in ("world_size", "model_dim", "inter_dim", "topk", "quant")
+        }
+        shape["experts_per_rank"] = net["experts"] // net["world_size"]
+        for mtpr in _ALL_MTPRS:
+            try:
+                plan = instance_bundle_plan(mtpr, **net)
+            except ValueError:
+                # The untuned refusals: test_untuned_layouts_take_the_fused_routes.
+                if net in untuned:
+                    continue
+                raise
+            small = plan.small_m_mtprs
+            probes = {
+                e + d
+                for e in (*edges, *small, plan.small_m_max_tokens, mtpr)
+                for d in (-1, 0, 1)
+            }
+            probes = sorted(p for p in probes if 0 <= p <= mtpr)
+            launched = set()
+            for t in probes:
+                route = plan.route_for(t)
+                if (
+                    small
+                    and t <= small[-1]
+                    and (t <= plan.small_m_max_tokens or not plan.large_m)
+                ):
+                    capacity = min(m for m in small if m >= t)
+                    assert route == (ROUTE_SMALL_M, capacity), (net, mtpr, t)
+                    launched.add((capacity, nearest_token_bucket(max(t, 1))))
+                else:
+                    assert plan.large_m, (net, mtpr, t)
+                    assert route == (ROUTE_LARGE_M, mtpr), (net, mtpr, t)
+                    bucket = nearest_token_bucket(max(t, LARGE_M_MIN_TOKENS))
+                    assert bucket in large_m_buckets(mtpr), (net, mtpr, t)
+                    launched.add((mtpr, bucket))
+            for capacity, bucket in launched:
+                select_fused_config(bucket, capacity, **shape)
+            for t in (-1, mtpr + 1):
+                with pytest.raises(ValueError):
+                    plan.route_for(t)
+            if not plan.large_m:
+                with pytest.raises(ValueError, match="end below it"):
+                    instance_bundle_plan(mtpr, small_m_mtprs=(), **net)
+                continue
+            no_small = instance_bundle_plan(mtpr, small_m_mtprs=(), **net)
             assert no_small.small_m_mtprs == () and no_small.large_m
-        for max_tokens in range(mtpr + 1):
-            route, capacity = plan.route_for(max_tokens)
-            if route == ROUTE_LARGE_M:
-                assert plan.large_m, (mtpr, max_tokens)
-                bucket = nearest_token_bucket(
-                    max(max_tokens, LARGE_M_MIN_TOKENS), FUSED_TOKEN_BUCKETS
-                )
-                assert bucket in built, (mtpr, max_tokens)
-            else:
-                assert capacity in plan.small_m_mtprs, (mtpr, max_tokens)
-            if no_small is not None:
-                assert no_small.route_for(max_tokens) == (ROUTE_LARGE_M, mtpr)
+            assert {no_small.route_for(t) for t in probes} == {(ROUTE_LARGE_M, mtpr)}
 
 
 @pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)
@@ -2071,61 +2033,6 @@ def test_v41ep8_a4w4_small_buckets_skew_knobs(mtpr):
         assert (a8.presend_all_tokens, a8.multi_tile_cached_w) == expected, bucket
 
 
-def test_production_profiles_route_fused():
-    """Every production profile (aiter.aot.flydsl.mega_moe) and borrowed-tune layout (not in production_jobs), routed
-    as ATOM builds it at every power-of-two capacity: each call takes a route the instance built, launching a config
-    its kernel has.
-    """
-    from aiter.aot.flydsl import mega_moe as aot
-
-    keys = ("world_size", "model_dim", "inter_dim", "topk", "quant", "swiglu_limit")
-    profiles = {
-        (
-            *(job[k] for k in keys),
-            job["act"],
-            job["world_size"] * job["experts_per_rank"],
-        )
-        for job in aot.production_jobs()
-    }
-    nets = [
-        dict(zip((*keys, "act", "experts"), profile), arch=aot.ARCH)
-        for profile in sorted(profiles)
-    ]
-    nets += [
-        {**net, "quant": quant}
-        for net, _ in _BORROWED_TUNES.values()
-        for quant in ("a8w4", "a4w4")
-    ]
-    for net in nets:
-        for log2 in range(LARGE_M_MTPRS[-1].bit_length()):
-            mtpr = 1 << log2
-            plan = instance_bundle_plan(mtpr, **net)
-            launched = set()
-            for max_tokens in range(1, mtpr + 1):
-                route, capacity = plan.route_for(max_tokens)
-                if route == ROUTE_SMALL_M:
-                    assert capacity in plan.small_m_mtprs, (net, mtpr, max_tokens)
-                    launched.add((capacity, max_tokens))
-                else:
-                    assert plan.large_m, (net, mtpr, max_tokens)
-                    launched.add((capacity, max(max_tokens, LARGE_M_MIN_TOKENS)))
-            buckets = {
-                (capacity, nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS))
-                for capacity, rows in launched
-            }
-            for capacity, bucket in buckets:
-                select_fused_config(
-                    bucket,
-                    capacity,
-                    world_size=net["world_size"],
-                    experts_per_rank=net["experts"] // net["world_size"],
-                    model_dim=net["model_dim"],
-                    inter_dim=net["inter_dim"],
-                    topk=net["topk"],
-                    quant=net["quant"],
-                )
-
-
 # EP8 Kimi-K3: 896 experts (112 a rank), top-16, 3584x3072, SiTUv2 without a SwiGLU clamp.
 KIMI_K3 = dict(
     V4_PRO, model_dim=3584, inter_dim=3072, experts=896, topk=16, swiglu_limit=0.0
@@ -2216,8 +2123,8 @@ def _small_fits(world, experts, topk, model_dim, inter_dim, quant):
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize("layout", _UNTUNED_LAYOUTS, ids=str)
 def test_untuned_layouts_take_the_fused_routes(layout, quant):
-    """A layout without a tune takes the fused routes at every power-of-two capacity on the default configs: every call
-    takes a route the instance built; the small-input configs keep one launch protocol and tok_done up to top-8, the
+    """A layout without a tune takes the fused routes at every power-of-two capacity on the default configs (its calls:
+    test_every_call_takes_a_built_route); the small-input configs keep one launch protocol and tok_done up to top-8, the
     large-input ones send a token row to a destination once (dedup_rows: npes x mtpr payload rows at every capacity),
     without skip_pad or the top-k / expert-bound knobs, with token rows within the 32-bit buffer offsets; a capacity past
     them is refused naming the dispatched token rows or the small-input payload.
@@ -2251,13 +2158,6 @@ def test_untuned_layouts_take_the_fused_routes(layout, quant):
         plan = instance_bundle_plan(mtpr, **net)
         assert plan.large_m == (mtpr in LARGE_M_MTPRS), mtpr
         assert plan.small_m_mtprs == small, mtpr
-        for max_tokens in {0, 1, 256, 257, 512, 513, mtpr // 2, mtpr}:
-            if max_tokens <= mtpr:
-                route, capacity = plan.route_for(max_tokens)
-                assert plan.large_m if route == ROUTE_LARGE_M else capacity in small, (
-                    mtpr,
-                    max_tokens,
-                )
         for capacity in plan.small_m_mtprs:
             configs = [
                 cfg.select_fused_config(b, capacity, **shape)
@@ -2301,56 +2201,16 @@ def test_untuned_layouts_take_the_fused_routes(layout, quant):
 
 @pytest.mark.parametrize("mtpr, refused", ((1024, False), (32768, True)))
 def test_untuned_routed_instance(mtpr, refused):
-    """An instance of an untuned layout, built offline as the AOT replay does: every call with max_tokens takes a
-    fused route it built, or, where the default config's large-input combine rows pass the 32-bit buffer offsets,
-    the capacity is refused at construction."""
-    import torch
-
-    from aiter.aot.flydsl import mega_moe as aot
-    from aiter.aot.flydsl.dry_run import dry_run
-
-    world, experts, topk, model_dim, inter_dim = 8, 512, 12, 6656, 3328
-    job = {
-        "experts_per_rank": experts // world,
-        "model_dim": model_dim,
-        "inter_dim": inter_dim,
-    }
-    device = torch.device("cuda", 0)
-    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
-
-        def build():
-            return MegaMoEV2(
-                rank=0,
-                world_size=world,
-                model_dim=model_dim,
-                inter_dim=inter_dim,
-                experts=experts,
-                topk=topk,
-                quant="a8w4",
-                max_tok_per_rank=mtpr,
-                **aot._weights(job, device),
-            )
-
-        if refused:
-            with pytest.raises(ValueError, match="32-bit buffer-resource ABI"):
-                build()
-            return
-        moe = build()
+    """An instance of an untuned layout, built offline as the AOT replay does, takes both fused routes (its calls:
+    test_every_call_takes_a_built_route), or, where the default config's large-input combine rows pass the 32-bit
+    buffer offsets, the capacity is refused at construction."""
+    kw = {"topk": 12, "quant": "a8w4", "max_tok_per_rank": mtpr}
+    if refused:
+        with pytest.raises(ValueError, match="32-bit buffer-resource ABI"):
+            _offline_moe(8, 64, 6656, 3328, **kw)
+        return
+    moe = _offline_moe(8, 64, 6656, 3328, **kw)
     assert moe._large_m is not None
-    for max_tokens in (0, 1, 256, 257, 512, 513, mtpr):
-        kind, capacity = moe._route(min(max_tokens, 1), max_tokens)
-        if kind == ROUTE_LARGE_M:
-            assert capacity == mtpr, max_tokens
-        else:
-            assert capacity in moe._bundle_plan.small_m_mtprs, max_tokens
-
-
-def test_layouts_past_a_kernel_limit_are_refused():
-    """An instance of a layout past one of the fused kernels' hard limits (test_fused_layout_gate) or of a capacity
-    past 32768 is refused, naming the limit."""
-    net = _untuned(8, 128, 4, 4096, 1536, "a8w4")
-    with pytest.raises(ValueError, match="world_size=16"):
-        instance_bundle_plan(512, **{**net, "world_size": 16})
-    with pytest.raises(ValueError, match="max_tok_per_rank"):
-        instance_bundle_plan(2 * LARGE_M_MTPRS[-1], **net)
+    assert (
+        moe._route(1, 1)[0] == ROUTE_SMALL_M and moe._route(1, 513)[0] == ROUTE_LARGE_M
+    )

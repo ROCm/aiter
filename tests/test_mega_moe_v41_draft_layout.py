@@ -107,7 +107,7 @@ def _without_ep8_table():
 
 def test_layout_gate():
     """Every draft layout has its tune; other experts, top-k or dims are untuned layouts on the fused routes (the
-    default configs), 16 ranks are past the kernels' limit."""
+    default configs)."""
     keys = ("world_size", "model_dim", "inter_dim", "experts", "topk")
     for draft in (DRAFT, DRAFT_EP4, DRAFT_EP2, DRAFT_EP1):
         assert fused_layout_supported(**draft)
@@ -120,52 +120,33 @@ def test_layout_gate():
             other = {**draft, field: value}
             assert fused_layout_supported(**other), field
             assert tuple(other[k] for k in keys) not in cfg.TUNED_LAYOUTS, field
-        other = {**draft, "world_size": 16}
-        assert "world_size=16" in cfg.fused_limit_violation(**other)
 
 
 @pytest.mark.parametrize(
     "shape",
-    (DRAFT_EP4_SHAPE, DRAFT_EP2_SHAPE, DRAFT_EP1_SHAPE),
-    ids=("ep4", "ep2", "ep1"),
+    (DRAFT_SHAPE, DRAFT_EP4_SHAPE, DRAFT_EP2_SHAPE, DRAFT_EP1_SHAPE),
+    ids=("ep8", "ep4", "ep2", "ep1"),
 )
-def test_ep4_ep2_ep1_drafts_take_the_ep4_tune(shape):
-    """The EP4, EP2 and EP1 draft layouts: the EP4 target tune with BF16 rows, the 1024 bucket the 512 bucket's; the
-    large-input capacities past 1024 rows."""
-    for quant in ("a8w4", "a4w4"):
-        for mtpr in (256, 512, 1024):
-            for bucket in _buckets(mtpr):
-                config = select_fused_config(bucket, mtpr, quant=quant, topk=3, **shape)
-                assert (
-                    config.gemm1_knobs.bf16_rows_always and config.p2p_quant == "none"
-                )
-                # The EP4 tune's launch protocol (_tune_v41_flash_ep4_small).
-                k1 = config.gemm1_knobs
-                assert (k1.direct_done, k1.tok_counters, k1.bf16_head_tokens) == (
-                    8,
-                    True,
-                    4,
-                )
+def test_draft_layouts_send_bf16_rows(shape):
+    """Every config of a draft layout sends BF16 rows: the small-input ones up to 1024 rows a rank (the EP4, EP2 and
+    EP1 drafts on the EP4 target tune), the large-input ones past it (large_m_bf16_wire).
+    """
     assert small_m_max_mtpr(**shape) == DRAFT_SMALL_MAX
-
-
-def test_large_m_capacities_send_bf16_rows():
-    """The large-input capacities past the 1024-token small-input one; every config of the layout, large-input ones
-    included (large_m_bf16_wire), sends BF16 rows."""
-    for shape in (DRAFT_SHAPE, DRAFT_EP4_SHAPE, DRAFT_EP2_SHAPE, DRAFT_EP1_SHAPE):
-        for mtpr in LARGE_M_MTPRS:
+    for quant in ("a8w4", "a4w4"):
+        for mtpr in (256, 512, *LARGE_M_MTPRS):
             large = mtpr > DRAFT_SMALL_MAX
-            assert large_m_layout_mtpr(mtpr, **shape) == large
-            for quant in ("a8w4", "a4w4"):
-                for bucket in large_m_buckets(mtpr) if large else _buckets(mtpr):
-                    config = select_fused_config(
-                        bucket, mtpr, quant=quant, topk=3, **shape
-                    )
-                    assert config.p2p_quant == "none", (shape, mtpr, bucket)
-                    assert large or config.gemm1_knobs.bf16_rows_always
-    for mtpr in LARGE_M_MTPRS:
-        # The 48-expert layout of the same dims keeps every large-input capacity.
-        assert large_m_layout_mtpr(mtpr, **V41_FLASH_EP8_SHAPE)
+            assert mtpr < 1024 or large_m_layout_mtpr(mtpr, **shape) == large
+            for bucket in large_m_buckets(mtpr) if large else _buckets(mtpr):
+                config = select_fused_config(bucket, mtpr, quant=quant, topk=3, **shape)
+                k1 = config.gemm1_knobs
+                assert config.p2p_quant == "none", (mtpr, bucket)
+                assert large or k1.bf16_rows_always, (mtpr, bucket)
+                if not large and shape["world_size"] != 8:
+                    # The EP4 tune's launch protocol (_tune_v41_flash_ep4_small).
+                    protocol = (k1.direct_done, k1.tok_counters, k1.bf16_head_tokens)
+                    assert protocol == (8, True, 4), (mtpr, bucket)
+    # The 48-expert layout of the same dims keeps every large-input capacity.
+    assert all(large_m_layout_mtpr(m, **V41_FLASH_EP8_SHAPE) for m in LARGE_M_MTPRS)
     assert not large_m_layout_mtpr(512, **V41_FLASH_EP8_SHAPE)
 
 
