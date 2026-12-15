@@ -4,7 +4,7 @@
 """Which decode top-k kernel a call goes to, and the measured tables behind it.
 
 Imports nothing from the kernel modules, so both entry points can import it at
-load time; a band re-fit edits this file and no dispatch code.
+load time; a re-tune edits the tuned CSV and no dispatch code.
 """
 
 import functools
@@ -57,161 +57,72 @@ BACKEND_DEFAULT = "default"
 BACKEND_SINGLE = "single"
 BACKEND_ADAPTIVE = "adaptive"
 
-# Which shapes the adaptive kernel is fastest for. One entry, with names in
-# place of the numbers:
-#
-#   (arch, cu_count): {
-#       stable: {
-#           (k, ...): (
-#               (min_width, max_width, min_rows, max_rows),
-#               ...
-#           ),
-#       },
-#   },
-#
-# Every k in a group shares its bands. Bounds are inclusive, and a max_width of
-# None means no upper bound: (4_096, 4_096, 128, 512) admits width 4096 at 128
-# to 512 rows. The row minimum is not decoration: one row of a narrow buffer
-# goes to a one-block kernel, which has no grid to fill while the adaptive
-# kernel pays for having one.
-#
-# Keyed by CU count as well as arch: one arch name spans several, and the grid
-# these were measured against is built from that count. A pair the table does
-# not name is routed by the single-launch gate below alone.
-#
-# A cell is admitted only when this kernel is the fastest of the four decode
-# kernels (adaptive, single-launch, FlyDSL one-block, C++ one-block) and at least
-# 1.05x faster than the kernel the gate would pick without it, on a full buffer
-# and on a padded one bounded at its live length. With the bound at the buffer
-# width, as under graph capture, it must also not be slower than that kernel at
-# any live length, on every buffer that rounds up to the band's width
-# (`decode_adaptive_gate_width`), not only on the width itself: the gate sees
-# neither, and that kernel can change between two measured widths. Every entry
-# assumes the caller declares `max_row_len`.
-_ADAPTIVE_BANDS_BY_K_GROUP = {
-    ("gfx942", 80): {
-        True: {
-            (256,): (
-                (32_768, 32_768, 256, 512),
-                (65_536, 65_536, 1, 8),
-                (131_072, 131_072, 1, 16),
-                (262_144, 262_144, 1, 8),
-                (1_048_576, 1_048_576, 1, 2),
-            ),
-            (512, 1024, 2048): (
-                (32_768, 32_768, 1, 4),
-                (65_536, 65_536, 1, 16),
-            ),
-            (4096,): (
-                (32_768, 65_536, 128, 512),
-                (262_144, 262_144, 1, 16),
-                (1_048_576, 1_048_576, 1, 16),
-            ),
-        },
-        False: {
-            (256,): (
-                (32_768, 32_768, 128, 512),
-                (65_536, 65_536, 1, 16),
-                (131_072, 131_072, 1, 8),
-                (262_144, 262_144, 1, 4),
-                (1_048_576, 1_048_576, 1, 2),
-            ),
-            (512, 1024, 2048): (
-                (32_768, 32_768, 1, 2),
-                (65_536, 65_536, 1, 16),
-                (131_072, 262_144, 1, 8),
-                (1_048_576, 1_048_576, 1, 2),
-            ),
-            (4096,): ((1_048_576, 1_048_576, 1, 16),),
-        },
-    },
-    ("gfx942", 228): {
-        True: {
-            (256,): (
-                (4_096, 4_096, 256, 512),
-                (8_192, 20_000, 1, 512),
-                (32_768, 32_768, 1, 4),
-                (65_536, 131_072, 1, 16),
-                (262_144, 524_288, 1, 8),
-                (1_048_576, 1_048_576, 1, 2),
-            ),
-            (512, 1024, 2048): (
-                (4_096, 16_384, 256, 512),
-                (20_000, 20_000, 1, 512),
-                (32_768, 32_768, 1, 4),
-                (65_536, 65_536, 1, 8),
-                (524_288, 524_288, 1, 2),
-                (1_048_576, 1_048_576, 1, 1),
-            ),
-            (4096,): (
-                (8_192, 65_536, 256, 512),
-                (262_144, 524_288, 1, 16),
-                (1_048_576, 1_048_576, 1, 8),
-            ),
-        },
-        False: {
-            (256,): (
-                (4_096, 8_192, 1, 512),
-                (16_384, 16_384, 1, 8),
-                (20_000, 32_768, 1, 4),
-                (65_536, 131_072, 1, 16),
-                (262_144, 1_048_576, 1, 4),
-            ),
-            (512, 1024, 2048): (
-                (8_192, 8_192, 1, 2),
-                (32_768, 32_768, 1, 2),
-                (65_536, 131_072, 1, 16),
-                (262_144, 524_288, 1, 8),
-                (1_048_576, 1_048_576, 1, 2),
-            ),
-            (4096,): (
-                (8_192, 20_000, 256, 512),
-                (1_048_576, 1_048_576, 1, 4),
-            ),
-        },
-    },
-    ("gfx950", 256): {
-        True: {
-            (512, 1024, 2048): (
-                # No band for bounds 16,385..20,000: re-fitted against the
-                # kernels they now take, adaptive is >= 1.05x faster in only
-                # 11 of 732 cells, at most 1.14x (PR #9598).
-                # 524,288 band re-fitted (PR #9598): 1.12-2.06x in 56 of 60
-                # cells; kept although, with the bound at the buffer width,
-                # short rows are 0.90-0.99x in 3 of 60 cells and 0.94-1.00x
-                # in 9 of 126 fixed-live-length cells; no k or row split
-                # meets the not-slower clause.
-                (524_288, 524_288, 1, 2),
-            ),
-            (4096,): (
-                (262_144, 262_144, 1, 32),
-                (524_288, 1_048_576, 1, 8),
-            ),
-        },
-        False: {
-            (256,): (
-                (4_096, 4_096, 1, 256),
-                (8_192, 8_192, 1, 16),
-            ),
-            (512, 1024, 2048): (
-                (262_144, 262_144, 1, 4),
-                (524_288, 1_048_576, 1, 2),
-            ),
-            (4096,): (
-                (524_288, 524_288, 1, 4),
-                (1_048_576, 1_048_576, 1, 2),
-            ),
-        },
-    },
-}
+# The tuned table: one row per (gfx, cu_num, stable, k, width, rows), read at
+# the call's width and row count rounded up. Its `order` lists the backends
+# never measurably slower than the untuned dispatch there, fastest first; an
+# empty order, an untuned card or a shape past the range keeps that dispatch.
+_TUNED_ROWS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
+_TUNED_BACKENDS = (BACKEND_ADAPTIVE, BACKEND_SINGLE, BACKEND_DEFAULT)
 
-_ADAPTIVE_BANDS = {
-    device: {
-        stable: {k: bands for ks, bands in per_group.items() for k in ks}
-        for stable, per_group in per_emit.items()
-    }
-    for device, per_emit in _ADAPTIVE_BANDS_BY_K_GROUP.items()
-}
+
+@functools.lru_cache(maxsize=1)
+def _load_tuned_table() -> dict:
+    """``{(gfx, cu_num): {(stable, k, width, rows): backends, best first}}``."""
+    import csv
+
+    from ..jit.core import AITER_CONFIGS
+
+    table: dict = {}
+    path = AITER_CONFIGS.AITER_CONFIG_TOPK_PER_ROW_DECODE_FILE
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(
+                line for line in f if not line.lstrip().startswith("#")
+            ):
+                order = tuple(b for b in (row["order"] or "").split(";") if b)
+                if any(b not in _TUNED_BACKENDS for b in order) or (
+                    (row["backend"] or "").strip() != (order[0] if order else "")
+                ):
+                    raise ValueError(f"backend {row['backend']!r}, order {order}")
+                if not order:
+                    continue
+                key = (
+                    row["stable"].strip() in ("1", "True", "true"),
+                    int(row["k"]),
+                    int(row["width"]),
+                    int(row["rows"]),
+                )
+                table.setdefault((row["gfx"].strip(), int(row["cu_num"])), {})[
+                    key
+                ] = order
+    except FileNotFoundError:
+        return {}
+    except (KeyError, ValueError) as exc:
+        import logging
+
+        logging.getLogger("aiter").warning(
+            f"[top_k_per_row_decode] ignoring malformed tuned table {path}: {exc}"
+        )
+        return {}
+    return table
+
+
+def reload_tuned_table() -> None:
+    """Re-read the tuned table after ``AITER_CONFIG_TOPK_PER_ROW_DECODE`` changes."""
+    from ..jit.core import AITER_CONFIGS
+
+    AITER_CONFIGS.get_config_file.cache_clear()
+    _load_tuned_table.cache_clear()
+    _decode_backend.cache_clear()
+
+
+def _tuned_key(stable: bool, width: int, num_rows: int, k: int):
+    """The tuned row a call reads, or None past the tuned widths and rows."""
+    gate_width = decode_adaptive_gate_width(width, width)
+    rows = next((r for r in _TUNED_ROWS if r >= num_rows), None)
+    if gate_width is None or rows is None:
+        return None
+    return (stable, k, gate_width, rows)
 
 
 def _in_bands(bands, width: int, num_rows: int) -> bool:
@@ -231,26 +142,26 @@ def _decode_backend(
     width: int,
     num_rows: int,
     k: int,
-    indices_only: bool,
     adaptive_width: int | None,
 ) -> str:
-    """Which of the four decode kernels is fastest for this shape.
+    """Which decode kernel is fastest for this shape.
 
-    The two tables read different lengths and must keep doing so. The adaptive
-    bands read `adaptive_width`, the caller's bound rounded up to a measured
-    width, because that kernel is configured from it; `None` means no bound
-    was stated, or none a band can speak for, and declines them. The
-    single-launch bands read the physical `width` they were fitted on, so a
-    bound never moves a call between the single-launch kernel and the one-block
-    path.
-
-    Both entry points ask this one function rather than deciding again further
-    down, which is what keeps them from disagreeing.
+    The tuned row is read at the physical `width`: it was timed with the bound
+    at the buffer width, as under graph capture. `adaptive_width` is None when
+    the adaptive kernel cannot run (no `seq_lens`), and the row's next backend
+    answers. Both entry points ask this one function, which keeps them agreeing.
     """
-    if indices_only and adaptive_width is not None:  # adaptive emits no values
-        per_k = _ADAPTIVE_BANDS.get((arch, cu_count), {}).get(stable, {})
-        if _in_bands(per_k.get(k, ()), adaptive_width, num_rows):
-            return BACKEND_ADAPTIVE
+    tuned = _load_tuned_table().get((arch, cu_count))
+    key = _tuned_key(stable, width, num_rows, k) if tuned else None
+    if key is not None and key in tuned:
+        for b in tuned[key]:
+            if b != BACKEND_ADAPTIVE or adaptive_width is not None:
+                return b
+    return untuned_backend(arch, stable, width, num_rows, k)
+
+
+def untuned_backend(arch: str, stable: bool, width: int, num_rows: int, k: int) -> str:
+    """The dispatch a shape gets without a tuned row; the tuner's baseline."""
     if (
         arch in _FLYDSL_TOPK_DECODE_GATES
         and k in _FLYDSL_TOPK_DECODE_KS
@@ -267,8 +178,8 @@ def _decode_backend(
     return BACKEND_DEFAULT
 
 
-# The widths the adaptive bands were measured at, ascending. A band speaks for
-# every bound that rounds up to one of its widths.
+# The widths the tuned table and the adaptive configs are keyed on, ascending.
+# A tuned row speaks for every width that rounds up to its own.
 _ADAPTIVE_WIDTHS = (
     4_096, 8_192, 16_384, 20_000, 32_768, 65_536,
     131_072, 262_144, 524_288, 1_048_576,
@@ -276,14 +187,10 @@ _ADAPTIVE_WIDTHS = (
 
 
 def decode_adaptive_gate_width(width: int, max_row_len: int) -> int | None:
-    """The measured width the adaptive bands are looked up at for this bound.
+    """The tuned width this bound rounds up to, or None below the narrowest.
 
-    A bound between two measured widths takes the next one up, and a band was
-    fitted on every buffer that rounds to it, so an off-grid bound is admitted
-    only where all of them win. Past the widest the widest stands in: a row longer
-    than a band's width runs that band's config correctly, only past its
-    measured range. Below the narrowest there is no band to round to, and the
-    adaptive path is declined.
+    Past the widest the widest stands in: its config runs a longer row
+    correctly, only past the measured range.
     """
     bound = min(width, max_row_len)
     if bound < _ADAPTIVE_WIDTHS[0]:
@@ -291,35 +198,31 @@ def decode_adaptive_gate_width(width: int, max_row_len: int) -> int | None:
     return next((w for w in _ADAPTIVE_WIDTHS if w >= bound), _ADAPTIVE_WIDTHS[-1])
 
 
-def decode_adaptive_width(width: int, max_row_len: int) -> int:
+def _decode_row_bound(width: int, max_row_len: int | None) -> int:
+    """The row length bound the adaptive path is sized for.
+
+    `None`, or a bound below 1, is no bound, and the buffer width stands in.
+    """
+    return width if max_row_len is None or max_row_len < 1 else max_row_len
+
+
+def decode_adaptive_width(width: int, max_row_len: int | None) -> int:
     """The row length the adaptive path is configured on.
 
     A decode buffer is allocated once at the model's maximum context, so its
     physical width says what a row *could* hold and `seq_lens` says what it
-    does. `seq_lens` is device-resident and this runs on the host, so the only
-    way the host learns the live length is for the caller to state a bound.
+    does. `seq_lens` is device-resident and this runs on the host, so the host
+    learns no more than the width unless the caller states a tighter bound.
 
-    The config takes the gate's width, so an admitted shape runs the config its
-    band was measured with, but never past the buffer: a config sized beyond
-    the rows the buffer can hold launches workgroups that find nothing to read.
-    A bound the gate declines, reached only by forcing the backend, is
-    configured on itself.
-
-    `top_k_per_row_decode` holds the `max_row_len` contract. It is required here:
-    the gate declines the adaptive path when the caller states no bound (see
-    `decode_backend_for_shape`), so `None` reaching this function is a bug. The
-    physical width is not a fallback, because the bands were admitted assuming
-    a configuration sized to the bound.
+    The config takes the bound rounded up to a tuned width, so an unbounded
+    call runs the config its tuned row was timed with, but never past the
+    buffer: a config sized beyond the rows the buffer can hold launches
+    workgroups that find nothing to read. A bound below the narrowest tuned
+    width is configured on itself.
     """
-    if max_row_len is None:
-        raise ValueError(
-            "max_row_len is required to configure the adaptive path; the gate "
-            "declines when it is None, so this path should be unreachable"
-        )
-    if max_row_len < 1:
-        raise ValueError(f"max_row_len must be positive, got {max_row_len}")
-    gated = decode_adaptive_gate_width(width, max_row_len)
-    return min(width, max_row_len if gated is None else gated)
+    bound = _decode_row_bound(width, max_row_len)
+    gated = decode_adaptive_gate_width(width, bound)
+    return min(width, bound if gated is None else gated)
 
 
 def decode_backend_for_shape(
@@ -353,14 +256,13 @@ def decode_backend_for_shape(
         width,
         num_rows,
         k,
-        values is None,
-        # No bound means the host cannot size the adaptive config, and no
-        # `seq_lens` leaves the adaptive kernel nothing to read row lengths from,
-        # so either declines it; the single-launch bands still see the width.
-        # A bound below 1 is no bound: it holds only for a batch of empty rows.
+        # No `seq_lens` leaves the adaptive kernel nothing to read row lengths
+        # from, so it declines; the single-launch bands still see the width.
         (
             None
-            if max_row_len is None or max_row_len < 1 or seq_lens is None
-            else decode_adaptive_gate_width(width, max_row_len)
+            if seq_lens is None
+            else decode_adaptive_gate_width(
+                width, _decode_row_bound(width, max_row_len)
+            )
         ),
     )
