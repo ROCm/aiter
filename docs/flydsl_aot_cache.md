@@ -277,20 +277,31 @@ entries beneath their routed custom ops.
   it, outside the cache's lock. A signature has a per-process lock and a
   per-stamp file lock, so ranks with the same call share one replay;
   concurrent replays of a cache directory are bounded by
-  `aot_warm_up.replay_slot`.
+  `aot_warm_up.replay_slot`. One deadline (`_TIMEOUT`) bounds the wait for
+  the lock, the wait for a slot and the replay; a slot that does not come
+  free in time skips the warm-up. A MegaMoE instance (`@replayed_instance`)
+  captures its constructor's signature and is warmed up the same way, at
+  the first launch inside it that misses: an instance whose entries are on
+  disk starts no replay.
 - **Replay** (`python -m aiter.aot.flydsl.call_replay`): calls the wrapped
   function under `dry_run` on FakeTensors at every M the runtime may tell
   apart (0-16, powers of two and neighbours up to
   `AITER_FLYDSL_AOT_WARM_UP_MAX_M`, tuned M of the tables the call read,
   padded-M tiers; GEMMs also every tile edge), bisects between M that
-  request different kernels, and builds each missing entry once. A
-  `ValueError`/`RuntimeError`/`NotImplementedError` whose innermost frame is
-  aiter host code (outside `aiter.aot`) is the runtime refusing that M
-  (skipped). The same raised by torch, FakeTensor or the dry run, and any
-  other error, fails the replay, which is then not stamped.
+  request different kernels, and builds each missing entry once. The
+  default bound is eight times the last padded-M tier (1,048,576), for MoE
+  and GEMM alike: some 65 points for a MoE call, some 4,400 for a GEMM,
+  whose tile edges are every 16 rows up to 16,384 and every 256 up to
+  131,072. The replay's log says how many points each round names. A
+  `ValueError`/`RuntimeError`/`NotImplementedError` raised by a `raise`
+  statement of aiter host code (outside `aiter.aot` and `aiter.jit`) is the
+  runtime refusing that M (skipped). The same raised by torch, FakeTensor,
+  a C/C++ op or the dry run, and any other error, fails the replay, which
+  is then not stamped. Triton launches do nothing in the replay, so the
+  FlyDSL launches after a Triton op are reached.
 - **Stamp** `warm_up/call-<entry>-<digest>.<deps>.done` holds what the
   replay depended on: the aiter sources it imported, the variables they
-  name, and the tuned tables it read (`AITER_CONFIGS.reads`), each with its
+  name, and the tuned tables it read (`call_replay._config_reads`), each with its
   hash. It is reused only while all of them are unchanged.
 - **Strict mode.** `AITER_FLYDSL_AOT_STRICT=1` raises `StrictCompileError`
   on any build, trace or compile at a launch inside a warmed-up call (or one
@@ -299,8 +310,9 @@ entries beneath their routed custom ops.
   `JitFunction._trace` and `MlirCompiler.compile` in processes that warm up
   or run strict.
 - **Not replayed:** calls under `torch.compile` tracing, calls with the
-  gfx1250 EP scatter context (`stage2_scatter`), and launches outside every
-  entry.
+  gfx1250 EP scatter context (`stage2_scatter`), calls with no tokens,
+  calls whose tensors are on another device than the current one, and
+  launches outside every entry.
 - **Variables:** `AITER_FLYDSL_AOT_WARM_UP=0` (all warm-up off),
   `AITER_FLYDSL_AOT_WARM_UP_CALLS=0` (GEMM/MoE call warm-up off; the former
   name `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` still works),

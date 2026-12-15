@@ -648,7 +648,16 @@ def _replay(signature, entry) -> bool:
                 sizes=_sizes(signature),
                 factors=_factors(signature),
             )
-            named.update(_name_points([m for m in points if m not in named]))
+            new = [m for m in points if m not in named]
+            # A GEMM (tiles) names every tile edge up to max_m: some 4,400
+            # points at the default bound, against some 65 without.
+            print(
+                f"[aiter] FlyDSL call replay: naming {len(new)} token counts "
+                f"(max_m={signature.max_m}, tiles={entry.tiles}, "
+                f"{len(tables)} tables)",
+                flush=True,
+            )
+            named.update(_name_points(new))
         absent = None
         capped = not _bisect_points(named)
     else:
