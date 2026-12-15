@@ -114,15 +114,15 @@ def reference_gemm(
     return out.to(dtype)
 
 
-def gemm_bias_limit(x, weight, x_scale, w_scale, ref):
-    """Largest |sum((out - ref) * sign(ref))| that rounding explains for out = x @ w.T.
+def gemm_error_bound(x, weight, x_scale, w_scale, ref):
+    """Allowed |out - ref| per element of out = x @ w.T, and its common part.
 
     Assumes fp32 accumulation and scaling and round-to-nearest output, as the fp8
     per-token kernels do. Each element may err by the probabilistic inner-product
     bound (Higham and Mary 2019, Thm 3.1, lambda = 10) on the operand mass
-    sum_k |x_k w_k|, plus output rounding; independent errors add in quadrature
-    (Hoeffding, delta = 1e-16), and the scale roundings, shared by whole rows
-    and columns, add in full.
+    sum_k |x_k w_k|, plus the scale roundings and output rounding. The scale
+    roundings are shared by whole rows and columns, so they may have one sign
+    everywhere: that is the common part.
     """
     xd = x.float() * x_scale
     wd = weight.float() * w_scale
@@ -134,18 +134,29 @@ def gemm_bias_limit(x, weight, x_scale, w_scale, ref):
     common = 2 * u_acc / (1 - 2 * u_acc) * mass
     accumulate = math.expm1(10 * math.sqrt(k) * u_acc + k * u_acc**2 / (1 - u_acc))
     output = 2 * u_out / (1 - u_out) * ref.abs().float() + tiny
-    total = accumulate * mass + common + output
-    spread = (total.double() ** 2).sum().item()
-    return math.sqrt(2 * math.log(2 / 1e-16) * spread) + common.double().sum().item()
+    return accumulate * mass + common + output, common
 
 
-def check_gemm_bias(ref, out, limit, msg=""):
-    """Fail when the errors lean one way by more than gemm_bias_limit allows."""
+def check_gemm_error(ref, out, bound, msg=""):
+    """Fail when any element exceeds gemm_error_bound, or the errors lean one way.
+
+    Independent errors add in quadrature (Hoeffding, delta = 1e-16); the common
+    part adds in full. Returns the larger of the two ratios to their limits.
+    """
+    total, common = bound
     signed = (out.double() - ref.double()).masked_fill(out == ref, 0)
+    ratio = (signed.abs() / total).nan_to_num(nan=math.inf)
+    worst = ratio.max().item()
+    assert worst <= 1, (
+        f"{msg}error {worst:.3g} of the bound, "
+        f"{int((ratio > 1).sum())} of {ratio.numel()} elements over"
+    )
     drift = (signed * ref.double().sign()).sum().item()
-    ratio = abs(drift) / limit if math.isfinite(drift) else math.inf
-    assert ratio <= 1, f"{msg}bias {ratio:.3g} of the rounding limit"
-    return ratio
+    spread = (total.double() ** 2).sum().item()
+    limit = math.sqrt(2 * math.log(2 / 1e-16) * spread) + common.double().sum().item()
+    bias = abs(drift) / limit if math.isfinite(drift) else math.inf
+    assert bias <= 1, f"{msg}bias {bias:.3g} of the rounding limit"
+    return max(worst, bias)
 
 
 @gemm_perftest
@@ -297,8 +308,8 @@ def test_gemm(
     # print(f"{x_pad.shape=}{x_pad.stride()}")
 
     # Correctness sweeps need one reference output, not a reference benchmark.
-    # Not on gfx950, where known-good outputs miss 1e-2 at K >= 65536 and fail
-    # the bias check.
+    # Not on gfx950, whose fp8 MFMA truncates products in a way the bound does
+    # not model, so known-good outputs exceed it.
     strict = (
         quantDtype == dtypes.fp8 and quant_mode == "per-token" and get_gfx() == "gfx942"
     )
@@ -314,21 +325,10 @@ def test_gemm(
         acc_dtype=torch.float64 if strict else dtypes.fp32,
     )
     if strict:
-        bias_limit = gemm_bias_limit(x, weight, x_scale, w_scale, a)
+        bound = gemm_error_bound(x, weight, x_scale, w_scale, a)
 
     def strict_check(out, msg):
-        """No element outside 1e-2, and no error bias beyond rounding."""
-        err = assertAllclose(
-            a,
-            out,
-            msg=msg,
-            rtol=1e-2,
-            atol=1e-2,
-            tol_err_ratio=0,
-            catastrophic_check=True,
-        )
-        check_gemm_bias(a, out, bias_limit, msg)
-        return err
+        return check_gemm_error(a, out, bound, msg)
 
     # skip_ck bypasses gemm_a8w8_CK (module_gemm_a8w8) only.
     # run_gemm_ck_bpreshuffle is gated by quantDtype/quant_mode below.
