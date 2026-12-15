@@ -18,6 +18,26 @@ from aiter.ops.flydsl.kernels.fmha_gfx950.paged_pipeline import (
 )
 
 
+def _tau_v_tile_n(pos):
+    """Token staged at V position ``pos`` for the ds_read_b64_tr_b8 read.
+
+    The read gives lane half h, pack ks and byte b the position 16*ks + 8*h + b.
+    Paged P holds token b0 | b1<<1 | h<<2 | ks0<<3 | b2<<4 | ks1<<5 in that byte
+    (``_pack_p_fp8`` swaps words 1/2 and 5/6), so position bits 2, 3, 4 carry
+    token bits 4, 2, 3.
+    """
+    return (pos & ~0x1C) | ((pos & 0x18) >> 1) | ((pos & 0x04) << 2)
+
+
+def _v_tr8_tile_base(ctx, buf_id):
+    """Absolute LDS byte address of a DMA-staged V slot; keeps the ring's slot size."""
+    traits = ctx.traits
+    aligned_base = ((ctx.lds_vt_base_idx + fx.Int64(127)) // fx.Int64(128)) * fx.Int64(
+        128
+    )
+    return aligned_base + buf_id * (traits.HEAD_DIM_V * traits.FP8_V_ROW_STRIDE)
+
+
 def _page1_k_page_ids(page_ids):
     """Convert token-major page IDs to K's sigma lanes without another lookup."""
     # Swap lane bits 2/3: move lanes 4..7 forward and 8..11 backward by four.
@@ -255,6 +275,10 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8KernelContext):
 
     def load_v(self, tile_start, buf_id, page_id=None, *, mask_padding=True):
         """Stage native V pages in the matching FP8 LDS layout."""
+        if const_expr(self.traits.V_LOAD_LAYOUT == "dma_tr8"):
+            # mask_padding does not apply: tail-page tokens are not bounded yet.
+            self._stage_v_fp8_rows_dma(tile_start, buf_id, page_id=page_id)
+            return
         if const_expr(self.traits.K_LDS_PAGE_GROUPED and self.traits.CACHE_BUFFERED):
             self._stage_v_fp8_page16_segments(
                 tile_start, buf_id, page_id=page_id, mask_padding=mask_padding
@@ -320,6 +344,53 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8KernelContext):
 
         _stage_tail()
 
+    def _stage_v_fp8_rows_dma(self, tile_start, buf_id, page_id=None):
+        """DMA one page's token rows as [8-token group][16-channel band][token][16 B].
+
+        Follows the dense kernel's _stage_v_fp8_block_dma: each DMA instruction
+        fills one contiguous WARP_SIZE * 16-byte span, and every lane picks the
+        (token, band) source for its own 16-byte slot.
+        """
+        traits = self.traits
+        nbands = traits.HEAD_DIM_V // 16
+        slots_per_group = 8 * nbands
+        per_dma = traits.WARP_SIZE * traits.KV_VEC_SIZE
+        num_dma = (traits.BLOCK_N * nbands * traits.KV_VEC_SIZE) // per_dma
+        passes = -(-num_dma // traits.NUM_WAVES)
+        if page_id is None:
+            page_id = self.load_page_id(tile_start)
+        src_div = self.make_page_view(self.v_base_iter, page_id, is_value=True)
+        tile_base = _v_tr8_tile_base(self, buf_id)
+        for pas in range_constexpr(passes):
+            dma_id = self.wave_id_uni + pas * traits.NUM_WAVES
+            slot = dma_id * traits.WARP_SIZE + self.lane_in_warp
+            rem = slot % slots_per_group
+            token = _tau_v_tile_n((slot // slots_per_group) * 8 + rem % 8)
+            if const_expr(traits.PAGE_SIZE != traits.BLOCK_N):
+                token = fx.Int64(tile_start) % traits.PAGE_SIZE + token
+            # NHD [page, token, H, Dv]: one token's heads form a contiguous row.
+            src_elem = (
+                token * traits.NUM_HEADS_KV + self.kv_head_idx
+            ) * traits.HEAD_DIM_V + (rem // 8) * traits.KV_VEC_SIZE
+            lds_addr = rocdl.readfirstlane(
+                T.i32, fx.Int32(tile_base + dma_id * per_dma).ir_value()
+            )
+            if const_expr(num_dma % traits.NUM_WAVES == 0 or pas < passes - 1):
+                self.buffer_load_lds_128(src_div, lds_addr, src_elem, 0)
+            else:
+                active = dma_id < fx.Int64(num_dma)
+                self._copy_v_dma_if(src_div, lds_addr, src_elem, active)
+
+    def _copy_v_dma_if(self, src_div, lds_addr, src_elem, active):
+        """Guard a DMA per wave: it writes each lane's slot regardless of EXEC."""
+
+        @flyc.jit
+        def _run():
+            if active:
+                self.buffer_load_lds_128(src_div, lds_addr, src_elem, 0)
+
+        _run()
+
     def _store_v_fp8_lds(self, data, byte_offset):
         dst = fx.slice(self.v_lds_i32_tiles, (None, fx.Uint32(byte_offset) // 16))
         fx.generic_store(fx.get_iter(dst), data)
@@ -327,6 +398,7 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8KernelContext):
     def load_v_source(self, tile_start, page_id=None):
         """Prefetch a native V packet; store_v_source consumes its selected layout."""
         traits = self.traits
+        assert traits.V_LOAD_LAYOUT != "dma_tr8", "DMA-staged V has no register packet"
         if const_expr(traits.PAGE_SIZE < traits.BLOCK_N):
             return self._load_v_fp8_small_pages_source(tile_start, page_id=page_id)
         if const_expr(traits.ROW_MAJOR_KV):
@@ -608,7 +680,44 @@ class DualwaveFp8KvLdsToVgprLoader(DualwaveFp8KernelContext):
         return (_read_vec_key(n_lo), _read_vec_key(n_hi))
 
     def load_v(self, buf_id):
+        if const_expr(self.traits.V_LOAD_LAYOUT == "dma_tr8"):
+            return self._load_v_fp8_tr8(buf_id)
         return self._load_v_fp8_vectorized_bankpad(buf_id)
+
+    def _load_v_fp8_tr8(self, buf_id):
+        """Transpose-read DMA-staged V into the FP8 MFMA A fragment.
+
+        Same read as the dense kernel's _load_v_fp8_block: each 16-lane group
+        reads one 8-token x 16-channel chunk and lane l16 receives channel l16
+        of those 8 tokens. Chunk group 2 * ks + lane_div_32 feeds pack ks.
+        """
+        traits = self.traits
+        nbands = traits.HEAD_DIM_V // 16
+        rh = self.lane_mod_32 // 16
+        l16 = self.lane % 16
+        lane_byte = (
+            _v_tr8_tile_base(self, buf_id)
+            - self.lds_vt_base_idx
+            + rh * 128
+            + l16 * 8
+            + self.lane_div_32 * (nbands * 128)
+        )
+        lane_ptr = fx.add_offset(
+            fx.recast_iter(fx.Int8, fx.get_iter(self.v_lds_i32_tiles)),
+            fx.Int32(lane_byte),
+        )
+        # The copy atom, unlike inline asm, lets LLVM insert the LDS waits.
+        tr8_atom = fx.make_copy_atom(rocdl.cdna4.LDSReadTrans8_64b(), fx.Int8)
+        lane_bytes = fx.make_layout(8, 1)
+        packs = [[None] * traits.D_CHUNKS for _ in range(4)]
+        for dc in range_constexpr(traits.D_CHUNKS):
+            for ks in range_constexpr(4):
+                chunk = (2 * ks * nbands + 2 * dc) * 128
+                src = fx.make_view(fx.add_offset(lane_ptr, chunk), lane_bytes)
+                dst = fx.make_rmem_tensor(lane_bytes, fx.Int8)
+                fx.copy(tr8_atom, src, dst)
+                packs[ks][dc] = Vec(dst.load()).bitcast(fx.Int64)[0].ir_value()
+        return packs
 
     def _load_v_fp8_vectorized_bankpad(self, buf_id):
         """Read the D-major V tile into the FP8 MFMA A fragment."""

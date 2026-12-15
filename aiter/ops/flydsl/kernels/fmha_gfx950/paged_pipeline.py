@@ -227,6 +227,9 @@ class PagedDualwaveSwpFp8Traits:
     def V_LOAD_LAYOUT(self):
         """Producer word order; the matching store and byte mask must agree."""
         if self.ROW_MAJOR_KV:
+            if self.PAGE_SIZE >= self.BLOCK_N and self.HEAD_DIM_V == 192:
+                # One page per tile: DMA token rows, transpose on the LDS read.
+                return "dma_tr8"
             return (
                 "token_transpose"
                 if (self.HEAD_DIM, self.HEAD_DIM_V) == (192, 128)
