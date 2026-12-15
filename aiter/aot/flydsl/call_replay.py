@@ -216,7 +216,12 @@ def token_points(
     return sorted(p for p in points if 0 <= p <= top)
 
 
-# Host queries of the live device (hidden in a replay): answered both ways.
+# Host queries of the live device (hidden in a replay), answered both ways
+# (:func:`_run_each_answer`). ``fmoe_fp8_blockscale_g1u1_has_kernel`` asks the
+# asm MoE module whether its static kernel table has a kernel for the arch
+# and shape; answering it here from (arch, args) would mean porting
+# ``kernel_fits``/``grid_inter_dim``/``ps_grid_fits`` and the table's
+# codegen to Python, and the real call needs a HIP device.
 _DEVICE_PROBES = (("aiter", "fmoe_fp8_blockscale_g1u1_has_kernel"),)
 
 
@@ -325,18 +330,31 @@ def _verdict(error: BaseException) -> str:
 
 
 def _forget_decisions() -> None:
-    """Drop fused_moe's cached dispatch decisions (and moev2's), which hold
-    the probe answer they were made under."""
-    from aiter.fused_moe import get_2stage_cfgs
+    """Drop the cached dispatch decisions that may hold a probe answer: the
+    legacy fused_moe/fhmoe caches (``get_2stage_cfgs`` and the other
+    ``lru_cache``s of those modules) and moev2's (its tuned-row and default
+    caches, ``tuned.clear_cache``, and its per-call stores,
+    ``call_cache.clear``), as ``tests/moe_dispatch`` clears them between
+    archs."""
+    import aiter.fhmoe
+    import aiter.fused_moe
+    from aiter.moev2.dispatch import call_cache, tuned
 
-    get_2stage_cfgs.cache_clear()
+    for module in (aiter.fused_moe, aiter.fhmoe):
+        for value in list(vars(module).values()):
+            clear = getattr(value, "cache_clear", None)
+            if callable(clear):
+                clear()
+    tuned.clear_cache()
+    call_cache.clear()
 
 
 def _run_each_answer(signature, m) -> None:
     """:func:`_run`, again under the other probe answer if one was asked.
-    The probe is asked inside fused_moe's cached dispatch decision, so the
-    second run starts from a cleared cache (or it replays the first answer),
-    and the cache is cleared after it, leaving no answer-0 decision behind."""
+    The probe is asked inside cached dispatch decisions (legacy fused_moe's
+    and moev2's), so the second run starts from cleared caches (or it
+    replays the first answer), and they are cleared after it, leaving no
+    answer-0 decision behind. An M is refused only if both runs refused it."""
     errors, runs = [], 0
     _Probes.asked = False
     for _Probes.answer in (1, 0):

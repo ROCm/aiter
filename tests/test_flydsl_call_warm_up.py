@@ -137,3 +137,25 @@ def test_a_gemm_entry_replays_every_tile_edge_on_host_queries():
 
     entry = call_warm_up.ENTRIES["gemm_a16w16"]
     assert entry.tiles and entry.context == call_warm_up.HOST_CONTEXT
+
+
+def test_the_second_probe_answer_starts_from_cleared_dispatch_caches(monkeypatch):
+    """Legacy and moev2 decisions made under one answer must not be reused
+    under the other."""
+    from aiter.aot.flydsl import call_replay
+    from aiter.moev2.dispatch import call_cache, tuned
+
+    cleared, answers = [], []
+    monkeypatch.setattr(tuned, "clear_cache", lambda: cleared.append("tuned"))
+    monkeypatch.setattr(call_cache, "clear", lambda: cleared.append("call_cache"))
+
+    def run(signature, m):
+        call_replay._Probes.asked = True
+        answers.append((call_replay._Probes.answer, list(cleared)))
+
+    monkeypatch.setattr(call_replay, "_run", run)
+    call_replay._run_each_answer(None, 8)
+    (first, before_first), (second, before_second) = answers
+    assert (first, before_first, second) == (1, [], 0)
+    assert {"tuned", "call_cache"} <= set(before_second)
+    assert cleared[len(before_second) :].count("call_cache") == 1  # after it
