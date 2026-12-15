@@ -1102,18 +1102,34 @@ __global__ __launch_bounds__(
         ? 2
         : 1) void fused_norm_rope_attn_rope_cast_fp8_qk_decode_64(FusedNormRopeAttnRopeCastArgs a)
 {
-    fp8_qk_decode_64_step<RotateQ,
-                          KvLayout,
-                          H64Schedule,
-                          QNorm,
-                          TwoSources,
-                          HeadTile,
-                          SeparateH64Rows,
-                          WidePositions,
-                          OrderGroups,
-                          SplitTail,
-                          TailBulk,
-                          TailSplits>(a, make_int4(0, 0, 0, 0));
+    const auto run = [](FusedNormRopeAttnRopeCastArgs args) {
+        fp8_qk_decode_64_step<RotateQ,
+                              KvLayout,
+                              H64Schedule,
+                              QNorm,
+                              TwoSources,
+                              HeadTile,
+                              SeparateH64Rows,
+                              WidePositions,
+                              OrderGroups,
+                              SplitTail,
+                              TailBulk,
+                              TailSplits>(args, make_int4(0, 0, 0, 0));
+    };
+    if constexpr(HeadTile == 128 && QNorm && TwoSources)
+    {
+        const int t = blockIdx.x;
+        if(a.prefix_indptr[t] == a.prefix_indptr[t + 1] &&
+           a.extend_indptr[t] == a.extend_indptr[t + 1])
+        {
+            // Constant zero capacities let the compiler elide Q/KV work and
+            // retain the normal inverse-RoPE, quantization and statistics.
+            a.prefix_capacity = a.extend_capacity = 0;
+            run(a);
+            return;
+        }
+    }
+    run(a);
 }
 
 __device__ __forceinline__ int interleave_query_48(int index, int count)
@@ -1660,18 +1676,18 @@ hipError_t launch_attention_for_kv_layout(const FusedNormRopeAttnRopeCastArgs* a
         {
             if constexpr(KvLayout == fused_kv_layout::strided_fp8_rows)
             {
-                const int64_t capacity = int64_t(args->prefix_capacity) + args->extend_capacity;
-                if(args->heads == 128 && !args->q_norm && apply_q_rope &&
-                   policy::prefer_h128_shared_kv(args->tokens, capacity))
+                if(policy::prefer_h128_shared_kv(*args, apply_q_rope))
                 {
-                    const dim3 head_grid(args->tokens);
-                    fused_norm_rope_attn_rope_cast_fp8_qk_decode_64<
-                        true,
-                        fused_kv_layout::strided_fp8_rows,
-                        false,
-                        false,
-                        HasPrefixAndExtend,
-                        128><<<head_grid, 512, 0, stream>>>(*args);
+                    auto launch = [&](auto q_norm) {
+                        fused_norm_rope_attn_rope_cast_fp8_qk_decode_64<
+                            true, KvLayout, false, decltype(q_norm)::value, HasPrefixAndExtend, 128>
+                            <<<args->tokens, 512, 0, stream>>>(*args);
+                    };
+                    // The Q-norm route requires both CSR sources.
+                    if(HasPrefixAndExtend && args->q_norm)
+                        launch(opus::number<1>{});
+                    else
+                        launch(opus::number<0>{});
                     return hipGetLastError();
                 }
             }

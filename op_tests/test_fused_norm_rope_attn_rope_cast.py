@@ -1471,6 +1471,7 @@ def _check_shared_kv_wave_boundary(
     splits=0,
     output_only=False,
     with_sink=True,
+    extend_capacity=None,
 ):
     kwargs, (expected, mx, lse) = two_source_inputs(
         heads, layout, mode, wide=True, valid_indices=valid_indices, with_sink=with_sink
@@ -1492,12 +1493,18 @@ def _check_shared_kv_wave_boundary(
         new_ids, new_ptr = csr(rows, torch.int32, 2**31 - 1)
         kwargs[f"kv_indices_{source}"] = new_ids
         kwargs[f"kv_indptr_{source}"] = new_ptr
-    ids = kwargs["kv_indices_prefix"]
-    total = tokens * capacity - kwargs["kv_indices_extend"].numel()
-    assert total >= ids.numel()
-    padded = torch.full((total,), 2**31 - 1, device="cuda", dtype=torch.int32)
-    padded[: ids.numel()] = ids
-    kwargs["kv_indices_prefix"] = padded
+
+    def pad_indices(source, total):
+        key = f"kv_indices_{source}"
+        ids = kwargs[key]
+        assert total >= ids.numel()
+        kwargs[key] = torch.nn.functional.pad(
+            ids, (0, total - ids.numel()), value=2**31 - 1
+        )
+
+    if extend_capacity is not None:
+        pad_indices("extend", tokens * extend_capacity)
+    pad_indices("prefix", tokens * capacity - kwargs["kv_indices_extend"].numel())
     expected, mx, lse = [x.index_select(0, selected) for x in (expected, mx, lse)]
     kwargs.update(max_logits=torch.empty_like(mx), lse=torch.empty_like(lse))
     kwargs["num_splits"] = splits
@@ -1592,6 +1599,7 @@ def _check_shared_kv_wave_boundary(
                     torch.testing.assert_close(
                         value.view(torch.uint8), ref.view(torch.uint8), rtol=0, atol=0
                     )
+    return out[:2], expected, lse
 
 
 def check_h64_common_prefill_contract(tokens, mode, layout, valid_indices):
@@ -1702,6 +1710,17 @@ def check_h64_large_prefill_capacity(tokens, capacity, mode, layout, valid_indic
     _check_shared_kv_wave_boundary(
         tokens, mode, valid_indices, 64, capacity, layout, exercise_common=True
     )
+
+
+def check_h128_normalized_decode(tokens, layout):
+    # Keep 512+128 slots per query while the actual CSR includes empty and ragged rows.
+    packed, expected, lse = _check_shared_kv_wave_boundary(
+        tokens, "norm", True, 128, capacity=640, layout=layout, extend_capacity=128
+    )
+    empty = torch.isposinf(lse).all(dim=-1)
+    assert empty.any()
+    empty_output = tuple(x.view(torch.uint8)[empty].view(x.dtype) for x in packed)
+    _assert_quantized_output(empty_output, expected[empty])
 
 
 def check_h128_large_shared_kv_capacity(tokens, capacity, mode, layout, valid_indices):
@@ -3564,6 +3583,13 @@ def run_contract_checks():
                 ("mode", ["raw", "rotated", "norm"]),
                 ("capacity", [1023, 1024, 1025]),
                 ("tokens", [2048, 4096, 8192, 16384]),
+            ],
+        ),
+        (
+            check_h128_normalized_decode,
+            [
+                ("layout", ["separate", "interleaved", "padded"]),
+                ("tokens", [256, 512]),
             ],
         ),
         (

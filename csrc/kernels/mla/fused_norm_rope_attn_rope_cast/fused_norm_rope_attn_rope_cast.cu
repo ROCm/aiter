@@ -96,8 +96,7 @@ inline bool try_launch_fused_fp8_attention(const FusedNormRopeAttnRopeCastArgs& 
     const int64_t index_capacity     = int64_t(a.prefix_capacity) + a.extend_capacity;
     namespace policy                 = fused_norm_rope_attn_rope_cast_policy;
     const bool has_prefix_and_extend = a.prefix_capacity > 0 && a.extend_capacity > 0;
-    const bool use_shared_kv         = a.heads == 128 && !a.q_norm && apply_q_rope &&
-                               policy::prefer_h128_shared_kv(a.tokens, index_capacity);
+    const bool use_shared_kv = policy::prefer_h128_shared_kv(a, apply_q_rope);
     const bool use_64row_kv_tile =
         (a.heads == 64 &&
          policy::prefer_h64_64row(a.tokens, index_capacity, has_prefix_and_extend)) ||

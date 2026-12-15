@@ -284,8 +284,18 @@ constexpr bool prefer_32head_tile(int tokens, int heads, int64_t capacity)
     return blocks >= 96 && blocks <= 128 && !has_capacity(tokens, capacity, 768);
 }
 
-constexpr bool prefer_h128_shared_kv(int tokens, int64_t capacity)
+constexpr bool prefer_h128_shared_kv(const FusedNormRopeAttnRopeCastArgs& a, bool apply_q_rope)
 {
+    if(a.heads != 128 || !apply_q_rope)
+        return false;
+    const int tokens = a.tokens;
+    // With Q normalization, one workgroup per query wins on these two full-CU
+    // grids with 512 compressed and 128 window slots per query.
+    if(a.q_norm)
+        return (tokens == 256 || tokens == 512) && a.prefix_capacity == tokens * 512 &&
+               a.extend_capacity == tokens * 128;
+
+    const int64_t capacity = int64_t(a.prefix_capacity) + a.extend_capacity;
     // The latter half of each 256-token band amortizes the 8-wave CTA tail.
     // Larger grids amortize the shared-KV pipeline for raw BF16 Q.
     const bool token_band =
