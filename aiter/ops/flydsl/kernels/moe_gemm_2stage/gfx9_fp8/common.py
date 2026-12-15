@@ -511,6 +511,23 @@ def view_as_torch_tensor(ptr, shape, dtype=None):
     return fx.make_view(ptr, torch_layout(*shape))
 
 
+def make_route_expert(has_num_rows, num_experts=None):
+    """route_expert(expert_id, row, p_num_rows) for a route read from topk_ids
+    without a sort: ``expert_id``, or -1 where a sort would drop the route, a
+    row at or past the device row count at ``p_num_rows`` (CUDA-graph padding)
+    when ``has_num_rows``, or an id at or past ``num_experts``."""
+
+    def route_expert(expert_id, row, p_num_rows):
+        if has_num_rows:
+            num_rows = fx.recast_iter(fx.Int32, _as_ptr(p_num_rows))[0]
+            expert_id = (fx.Int32(row) < num_rows).select(expert_id, fx.Int32(-1))
+        if num_experts is not None:
+            expert_id = (expert_id < num_experts).select(expert_id, fx.Int32(-1))
+        return expert_id
+
+    return route_expert
+
+
 class FlyObjCache:
     """Share MMA and copy builders with optional object caching."""
 
@@ -798,6 +815,13 @@ class BlockScale:
         self.scale_lds = scale_lds
         self.w_scale = w_scale
         self.n_block = n_block
+
+
+def expert_block_scales(p_w_scale, expert_id, N, K):
+    """Float32 pointer at an expert's [N // 128, K // 128] weight block scales."""
+    return fx.recast_iter(fx.Float32, _as_ptr(p_w_scale)) + expert_id * (
+        (N // BLOCK_SCALE_K) * (K // BLOCK_SCALE_K)
+    )
 
 
 def block_scale_lds_sizes(K, num_threads, prefetch_k=256):

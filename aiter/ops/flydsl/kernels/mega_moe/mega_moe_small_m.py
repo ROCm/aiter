@@ -22,8 +22,8 @@ from flydsl.expr.rocdl import cvt_pk_f32_fp8
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
 
 from .. import communication_ops_utils as comm_ops

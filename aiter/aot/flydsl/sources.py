@@ -3,7 +3,7 @@
 
 """What each FlyDSL AOT cache is built from: the one place that says so.
 
-``aiter/ops/flydsl/aot_cache.py`` names an entry by the contents of the source
+``aiter/aot/flydsl/aot_cache.py`` names an entry by the contents of the source
 files and the values of the environment variables its cache declares, so an
 edit to a declared file, or another value of a declared variable, makes that
 cache miss and no other. A launcher only names its cache
@@ -17,7 +17,7 @@ cache.
 ``WARM_UP_MODULES`` lists the replay modules no build runs (other than the
 GEMM one, whose tuned shapes the runtime warms up one by one), with the caches
 each fills: the first launch that finds no entry of one on disk runs that
-replay for the device (``aiter/ops/flydsl/aot_warm_up.py``).
+replay for the device (``aiter/aot/flydsl/aot_warm_up.py``).
 
 A file or a variable that is missing here invalidates nothing. A prebuild and
 ``tests/test_flydsl_aot_launch.py`` raise for the omissions they can see: a
@@ -94,6 +94,7 @@ _A16WMIX_MOE = (
     "kernels/mxfp4_gemm_common.py",
 )
 _GFX942_MOE = ("kernels/moe_gemm_2stage/gfx9_fp8",)
+_GFX942_FP8_BLOCKSCALE_MOE = ("kernels/moe_a8w8_blockscale_gfx942",)
 _LAYERNORM = ("kernels/layernorm.py",)
 _MXSCALE_GEMM = (
     "gemm_a8w8_mxfp8_8wave.py",
@@ -300,6 +301,18 @@ AOT_CACHES = {
     "moe_gfx942_quant_per_tensor": {
         "sources": _GFX942_MOE,
         "env": _GFX942_MOE_ENV,
+    },
+    "moe_gfx942_fp8_blockscale_gateup": {
+        "sources": _GFX942_FP8_BLOCKSCALE_MOE,
+    },
+    "moe_gfx942_fp8_blockscale_down": {
+        "sources": _GFX942_FP8_BLOCKSCALE_MOE,
+    },
+    "moe_gfx942_fp8_blockscale_route_counts": {
+        "sources": _GFX942_FP8_BLOCKSCALE_MOE,
+    },
+    "moe_gfx942_fp8_blockscale_zero_rows": {
+        "sources": _GFX942_FP8_BLOCKSCALE_MOE,
     },
     "moe_a16wmix_gemm1": {
         "sources": _A16WMIX_MOE,
@@ -559,7 +572,7 @@ AOT_CACHES = {
 # tuned shapes are warmed up at their lookups
 # (``common.SHAPE_WARM_UP_MODULES``: GEMM). Each is run the first time
 # a process needs what it builds, for its device
-# (``aiter/ops/flydsl/aot_warm_up.py``):
+# (``aiter/aot/flydsl/aot_warm_up.py``):
 #
 # * ``caches``: the AOT caches it fills. The first launch that finds no entry
 #   of one on disk runs it.
