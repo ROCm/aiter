@@ -2008,3 +2008,137 @@ def pa_decode(
                 output_scale[total_q_rows:].view(torch.uint8).fill_(127)  # E8M0 1.0
             else:
                 output_scale[total_q_rows:].fill_(1.0)
+
+
+# Work plans of pa_decode_with_plan_cache: one per device, stream and decode
+# shape. A plan is refreshed on every call, so concurrent decodes on one stream
+# never share one (its arrival counters must stay private to one decode).
+_CACHED_PLANS: dict[tuple, PADecodePlan] = {}
+
+
+def pa_decode_with_plan_cache(
+    output: torch.Tensor,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    context_lengths: torch.Tensor,
+    block_tables: torch.Tensor,
+    softmax_scale: float,
+    query_length: int,
+    *,
+    max_context_length: int | None = None,
+    compute_type: torch.dtype | None = None,
+    key_scale: torch.Tensor | float | None = None,
+    value_scale: torch.Tensor | float | None = None,
+    sinks: torch.Tensor | None = None,
+    sliding_window: int = 0,
+) -> None:
+    """``pa_decode`` for callers that do not keep a ``PADecodePlan``.
+
+    The arguments are those of ``pa_decode``, for BF16 or FP8 K/V in the packed
+    5D (``[num_blocks, num_kv_heads, head_dim // x, block_size, x]``) or NHD
+    layout. This is the layout of SGLang's ``vectorized_5d`` KV pool, so its
+    decode can call this function directly, also on gfx1250.
+
+    The first call for a device, stream and decode shape (batch size, heads,
+    head_dim, page size, dtypes, scale mode, sinks, window, query length) makes
+    a plan. Outside graph capture ``prepare_pa_decode_plan`` selects its budget;
+    during capture it takes ``pa_decode_default_workgroup_budget``. Each call
+    then refreshes that plan in place on the current stream and decodes. The
+    refresh does not read device memory on the host, so calls can be captured
+    in a CUDA graph and replayed with new lengths, tables and queries. Make one
+    uncaptured call per shape before capture to get the tuned budget.
+
+    ``max_context_length`` must bound every context length that runs, including
+    graph replays (see ``pa_decode``). Keep it fixed per server: it is part of
+    the compiled kernel.
+    """
+    from .pa_decode_tuning import _cache_geometry, prepare_pa_decode_plan
+
+    if key_cache.dtype not in (torch.bfloat16, dtypes.fp8):
+        raise NotImplementedError(
+            "pa_decode_with_plan_cache supports BF16 or FP8 K/V; call pa_decode "
+            f"with a work plan for {key_cache.dtype}"
+        )
+    if not isinstance(sliding_window, int):
+        raise TypeError("sliding_window must be an int")
+    sliding_window = max(sliding_window, 0)
+    num_kv_heads, block_size, layout = _cache_geometry(key_cache)
+    device = query.device
+    with torch.cuda.device(device):
+        stream = torch.cuda.current_stream(device)
+        key = (
+            device.index,
+            stream.cuda_stream,
+            context_lengths.numel(),
+            num_kv_heads,
+            block_size,
+            layout,
+            tuple(query.shape[1:]),
+            query.dtype,
+            key_cache.dtype,
+            value_cache.ndim,
+            isinstance(key_scale, torch.Tensor) and key_scale.numel() > 1,
+            None if sinks is None else sinks.dtype,
+            sliding_window,
+            query_length,
+        )
+        plan = _CACHED_PLANS.get(key)
+        if plan is not None:
+            plan_pa_decode(
+                context_lengths,
+                num_kv_heads,
+                sliding_window=sliding_window,
+                query_length=query_length,
+                plan=plan,
+            )
+        elif torch.cuda.is_current_stream_capturing():
+            plan = plan_pa_decode(
+                context_lengths,
+                num_kv_heads,
+                workgroup_budget=pa_decode_default_workgroup_budget(
+                    device,
+                    kv_dtype=key_cache.dtype,
+                    head_dim=query.shape[-1],
+                    block_size=block_size,
+                    query_length=query_length,
+                    query_group_size=query.shape[1] // num_kv_heads,
+                    sliding_window=sliding_window,
+                ),
+                sliding_window=sliding_window,
+                query_length=query_length,
+            )
+        else:
+            plan = prepare_pa_decode_plan(
+                query,
+                key_cache,
+                value_cache,
+                context_lengths,
+                block_tables,
+                softmax_scale,
+                query_length,
+                compute_type=compute_type,
+                key_scale=key_scale,
+                value_scale=value_scale,
+                sinks=sinks,
+                sliding_window=sliding_window,
+                max_context_length=max_context_length,
+            )
+        _CACHED_PLANS[key] = plan
+        pa_decode(
+            output,
+            query,
+            key_cache,
+            value_cache,
+            context_lengths,
+            block_tables,
+            softmax_scale,
+            query_length,
+            compute_type=compute_type,
+            key_scale=key_scale,
+            value_scale=value_scale,
+            sinks=sinks,
+            sliding_window=sliding_window,
+            work_plan=plan,
+            max_context_length=max_context_length,
+        )
