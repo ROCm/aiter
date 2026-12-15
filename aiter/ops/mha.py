@@ -3,7 +3,9 @@
 
 import functools
 import importlib.util
+import math
 import os
+import threading
 from typing import Any
 
 import torch
@@ -1097,11 +1099,13 @@ def _prefer_flydsl_over_gfx1250_bf16_varlen_asm(q: Tensor, causal: bool) -> bool
 # gets its own C++ translation unit (csrc/py_itfs_cu/asm_fmha_fwd_mxfp8.cu)
 # and its own Python entry point here.
 #
-# API contract: q/k/v are **bshd shape** ([batch, seq, head, dim]) fp8 (e4m3),
-# in bhsd memory order (stride_head > stride_seq); strides are read directly
-# from the tensors.  q/k/v_scale are 1-D float8_e8m0fnu descale buffers laid
-# out as the kernel expects (block_size=32 along head_dim).  All GPU tensors
-# (out, lse, scales) are allocated on the Python side.
+# API contract of the dense raw op `_fmha_fwd_mxfp8_asm`: q/k/v are **bshd shape**
+# ([batch, seq, head, dim]) fp8 (e4m3), in bhsd memory order (stride_head >
+# stride_seq); strides are read directly from the tensors.  q/k/v_scale are 1-D
+# float8_e8m0fnu descale buffers laid out as the kernel expects (block_size=32
+# along head_dim).  All GPU tensors (out, lse, scales) are allocated on the Python
+# side.  The paged op `_fmha_fwd_mxfp8_paged_asm` has its own contract (head_major
+# KV cache, per-tensor float descales), see `fmha_fwd_mxfp8_asm` below.
 # ---------------------------------------------------------------------------
 @compile_ops(
     "module_fmha_fwd_mxfp8_asm",
@@ -1127,13 +1131,21 @@ def fmha_fwd_mxfp8_asm(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    q_scale: Tensor,
-    k_scale: Tensor,
-    v_scale: Tensor,
+    q_scale: Tensor | float | None,
+    k_scale: Tensor | float | None,
+    v_scale: Tensor | float | None,
     softmax_scale: float | None = None,
     is_causal: bool = False,
     return_lse: bool = False,
     out: Tensor | None = None,
+    *,
+    block_table: Tensor | None = None,
+    seqlen_k: int | Tensor | None = None,
+    window_left: int = -1,
+    max_seqlen_k: int | None = None,
+    cu_seqlens_q: Tensor | None = None,
+    max_seqlen_q: int | None = None,
+    batch_order: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Public wrapper for the gfx1250 MXFP8 ASM FMHA forward.
 
@@ -1141,17 +1153,101 @@ def fmha_fwd_mxfp8_asm(
         q: (batch, seqlen_q, nheads, hdim_q) fp8 (e4m3), bhsd memory layout
         k: (batch, seqlen_k, nheads_k, hdim_q) fp8 (e4m3), bhsd memory layout
         v: (batch, seqlen_k, nheads_k, hdim_v) fp8 (e4m3), bhsd memory layout
-        q_scale/k_scale/v_scale: float8_e8m0fnu micro-scaling descale buffers.
+        q_scale/k_scale/v_scale: float8_e8m0fnu micro-scaling descale buffers
+            (paged mode: per-tensor Python floats, see below).
         softmax_scale: softmax scaling; defaults to hdim_q ** -0.5.
-        is_causal: causal masking (requires seqlen_q == seqlen_k).
+        is_causal: causal masking. Dense mode: requires seqlen_q == seqlen_k.
+            Paged mode: must be True; Q is the tail of each KV sequence.
         return_lse: whether the returned lse contents are meaningful.
         out: optional preallocated bf16 output [batch, seqlen_q, nheads, hdim_v].
+
+    Paged KV cache (keyword-only; ``block_table`` selects it):
+        block_table: int32 [batch, >= ceil(max_seqlen_k / 256)];
+            ``block_table[b][p]`` is the physical page holding tokens
+            [256p, 256p + 256) of sequence b. Row b only needs valid page ids
+            in its first ceil(seqlen_k[b] / 256) entries. Page ids are not
+            range-checked on the device.
+        seqlen_k: the KV length of the sequences: an int when all are equal,
+            else a contiguous int32 [batch] tensor on q's device (one length
+            per sequence, like flash-attn ``seqused_k``). q holds the last
+            seqlen_q positions of every sequence (0 < seqlen_q <= seqlen_k[b]:
+            a prefill, a chunked prefill or a prefill on top of a prefix
+            cache). Tensor lengths are not checked on the host (no device
+            sync, so the call can be graph-captured): each must lie in
+            [seqlen_q, max_seqlen_k].
+        max_seqlen_k: with a tensor seqlen_k, an upper bound of its values;
+            defaults to ``block_table.size(1) * 256``. Pass the longest live
+            length when the table is wider (e.g. a decode-sized table): it
+            bounds the kernel's KV loop and feeds the split-KV rule. With an
+            int seqlen_k it may be omitted or must equal it.
+        window_left: -1 for full causal attention, else query i sees only keys
+            i - window_left .. i (as in ``pa_decode_bf16``; 2047 for a
+            2048-token sliding window).
+        cu_seqlens_q: per-sequence Q lengths (a chunked-prefill batch with
+            different chunk sizes, like flash-attn varlen): contiguous int32
+            [batch + 1] token offsets on q's device; sequence b owns rows
+            cu_seqlens_q[b] .. cu_seqlens_q[b + 1] - 1 of q, out and lse,
+            which are then [total_q, nheads, 64], [total_q, nheads, 64] and
+            [nheads, total_q]. Each sequence's Q is the tail of its KV
+            (0 <= q_b <= seqlen_k[b]); the offsets are not checked.
+        max_seqlen_q: with cu_seqlens_q, an upper bound of every q_b (it sizes
+            the grid), at most max_seqlen_k.
+        batch_order: optional contiguous int32 [batch] permutation on q's
+            device; sequences are dispatched in this order. With a tensor
+            seqlen_k it defaults to longest first,
+            ``torch.argsort(seqlen_k, descending=True, stable=True).to(torch.int32)``,
+            computed on every call; a model passes the one it builds once per
+            step with the rest of its attention metadata.
+      Short uniform-Q chunks over a long KV prefix (fewer Q tiles than the CUs
+      can run) split each sequence's KV blocks over several workgroups and
+      merge bf16 partials (``fmha_fwd_mxfp8_paged_split_kv`` is the rule), with
+      a cached ~17 MiB workspace per (device, stream) that lives as long as the
+      process, so reuse streams. A graph captured on a stream uses that
+      stream's workspace, so do not replay it concurrently with other paged
+      calls on that stream.
+      In this mode the KV cache is ``pa_decode_bf16``'s head_major cache
+      ``kv_cache`` ``[num_pages, 2, nheads_k, 16384]`` fp8 (contiguous, from
+      ``pa_decode_bf16_kv_cache`` and written by ``pa_decode_bf16_write_kv``;
+      byte order: ``pa_decode_bf16_kv_offsets``), shared by all sequences and
+      by the decode kernels: pass k = ``kv_cache[:, 0]`` and
+      v = ``kv_cache[:, 1]`` (or k = ``kv_cache`` and v = None), and the same
+      page-256 int32 ``block_table`` as the decode. Unused tokens of a page may
+      hold anything, also NaN. q has heads of dim 64, the
+      number of kv heads and nheads / nheads_k must be powers of two (e.g. the
+      tensor-parallel splits 128/16 .. 8/1),
+      ``is_causal`` must be True, and q_scale/k_scale/v_scale are per-tensor
+      descales given as Python floats (None = 1; tensors are refused, convert
+      them once at load time). The logit is softmax_scale * q_scale * k_scale *
+      (q . k) and the output is multiplied by v_scale. As in the kernel, P is
+      rounded to FP8 e4m3 (scaled by 2^8) before the PV product, while the
+      softmax denominator sums the FP32 P. The LSE is always computed. Q must
+      be a bshd view of contiguous bhsd memory (varlen Q: contiguous) and
+      ``out`` must have its strides. The call does not sync the device, so it
+      can be captured in a HIP graph.
 
     Returns:
         (out, lse). The kernel always touches the lse buffer; when
         return_lse=False its contents are undefined and should be ignored.
     """
     require_gfx1250_asm("fmha_fwd_mxfp8_asm")
+    if block_table is not None:
+        return _fmha_fwd_mxfp8_paged(
+            q, k, v, q_scale, k_scale, v_scale, softmax_scale, is_causal, out,
+            block_table, seqlen_k, window_left, max_seqlen_k, cu_seqlens_q,
+            max_seqlen_q, batch_order,
+        )  # fmt: skip
+    if (
+        seqlen_k is not None
+        or window_left != -1
+        or max_seqlen_k is not None
+        or cu_seqlens_q is not None
+        or max_seqlen_q is not None
+        or batch_order is not None
+    ):
+        raise ValueError(
+            "fmha_fwd_mxfp8_asm: seqlen_k, max_seqlen_k, window_left, cu_seqlens_q, "
+            "max_seqlen_q and batch_order need a block_table"
+        )
     batch, q_seq_len, q_head_num, qk_head_dim = q.shape
     v_head_dim = v.size(3)
 
@@ -1183,6 +1279,265 @@ def fmha_fwd_mxfp8_asm(
         float(softmax_scale),
         bool(is_causal),
         bool(return_lse),
+    )
+    return out, lse
+
+
+@compile_ops(
+    "module_fmha_fwd_mxfp8_asm",
+    fc_name="fmha_fwd_mxfp8_paged_asm",
+    ffi_type="ctypes",
+)
+def _fmha_fwd_mxfp8_paged_asm(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    block_table: Tensor,
+    seqlens_k: Tensor | None,
+    cu_seqlens_q: Tensor | None,
+    batch_order: Tensor | None,
+    split_o_ws: Tensor | None,
+    split_lse_ws: Tensor | None,
+    out: Tensor,
+    lse: Tensor,
+    max_seqlen_k: int,
+    max_seqlen_q: int,
+    scalar: float,
+    value_scale: float,
+    window_size: int,
+    split_kv: int,
+) -> None: ...
+
+
+# Split-KV workspace of the paged kernels (used for short Q chunks over a long KV
+# prefix): bf16 O partials and LSE partials behind a fixed 256 KiB region of
+# arrival counters that must be zero before the first launch (every launch leaves
+# it zero). Sized for the worst case of the launch rule (< 2 slots per CU), one per
+# (device, stream): launches on one stream are ordered, and a graph captured on a
+# stream reuses that stream's workspace. A capture on a stream without one gets
+# its own buffer, zeroed as part of the graph. Entries live as long as the process,
+# so callers should reuse their streams.
+_FMHA_PAGED_SPLIT_COUNTER_BYTES = 256 << 10
+_FMHA_PAGED_SPLIT_MAX_S = 16
+_FMHA_PAGED_SPLIT_MAX_TILES = 2048
+_FMHA_PAGED_SPLIT_MIN_SPAN = 5120
+_FMHA_PAGED_SPLIT_WS: dict = {}
+_FMHA_PAGED_SPLIT_WS_LOCK = threading.Lock()
+_FMHA_PAGED_CUS: dict = {}
+# The current stream's handle without building a Python Stream object; private, so
+# fall back to the public spelling.
+_fmha_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None) or (
+    lambda index: torch.cuda.current_stream(index).cuda_stream
+)
+
+
+def _fmha_paged_cu_count(device: torch.device) -> int:
+    cus = _FMHA_PAGED_CUS.get(device)
+    if cus is None:
+        cus = torch.cuda.get_device_properties(device).multi_processor_count
+        _FMHA_PAGED_CUS[device] = cus
+    return cus
+
+
+def fmha_fwd_mxfp8_paged_split_kv(
+    cus: int,
+    pairs: int,
+    seqlen_q: int,
+    max_seqlen_k: int,
+    window_left: int,
+    varlen_q: bool = False,
+) -> int:
+    """The only split-KV rule of the paged fmha_fwd_mxfp8_asm: returns S, the
+    workgroups launched per (head, batch) to share its KV blocks (a sequence
+    with U < S two-block KV units uses min(S, U) of them), or 0 (no split).
+    pairs = q_heads * batch. Uniform Q only: S = min(CUs / pairs, 16) >= 2, fewer
+    256-row Q tiles than S, at most 2048 (head, batch, tile)s, and >= 5120 keys
+    for the first Q tile. The C++ entry launches the split-KV object exactly when
+    it is given S > 0 and refuses an S the object cannot run."""
+    if varlen_q:
+        return 0
+    s = min(cus // pairs, _FMHA_PAGED_SPLIT_MAX_S)
+    tiles = -(-seqlen_q // 256)
+    prefix = max_seqlen_k - seqlen_q
+    span = (min(window_left + 1, prefix) if window_left >= 0 else prefix) + 256
+    if (
+        s >= 2
+        and tiles < s
+        and pairs * tiles <= _FMHA_PAGED_SPLIT_MAX_TILES
+        and span >= _FMHA_PAGED_SPLIT_MIN_SPAN
+    ):
+        return s
+    return 0
+
+
+def _fmha_paged_split_ws(device: torch.device) -> tuple[Tensor, Tensor]:
+    key = (device, _fmha_raw_stream(device.index))
+    ws = _FMHA_PAGED_SPLIT_WS.get(key)
+    if ws is not None:
+        return ws
+    slots = 2 * _fmha_paged_cu_count(device)
+    o_ws = torch.empty(slots << 15, dtype=torch.uint8, device=device)
+    lse_ws = torch.empty(
+        _FMHA_PAGED_SPLIT_COUNTER_BYTES + (slots << 10),
+        dtype=torch.uint8,
+        device=device,
+    )
+    lse_ws[
+        :_FMHA_PAGED_SPLIT_COUNTER_BYTES
+    ].zero_()  # ordered before use on this stream
+    if torch.cuda.is_current_stream_capturing():
+        return o_ws, lse_ws
+    with _FMHA_PAGED_SPLIT_WS_LOCK:
+        return _FMHA_PAGED_SPLIT_WS.setdefault(key, (o_ws, lse_ws))
+
+
+def _fmha_paged_scale(name: str, x) -> float:
+    if x is None:
+        return 1.0
+    if isinstance(x, Tensor) or not isinstance(x, (int, float)):
+        raise TypeError(
+            f"fmha_fwd_mxfp8_asm: paged {name} must be a Python float (convert a "
+            "tensor once, e.g. at load time; reading it here would sync the device)"
+        )
+    x = float(x)
+    if not (math.isfinite(x) and x > 0):
+        raise ValueError(f"fmha_fwd_mxfp8_asm: {name} must be finite and positive")
+    return x
+
+
+def _fmha_fwd_mxfp8_paged(
+    q, k, v, q_scale, k_scale, v_scale, softmax_scale, is_causal, out,
+    block_table, seqlen_k, window_left, max_seqlen_k, cu_seqlens_q=None,
+    max_seqlen_q=None, batch_order=None,
+) -> tuple[Tensor, Tensor]:  # fmt: skip
+    if not is_causal:
+        raise ValueError("fmha_fwd_mxfp8_asm: the paged kernels are causal only")
+    seqlens_k = None
+    if isinstance(seqlen_k, Tensor):
+        # Lengths stay on the device; the C++ entry checks dtype and shape only.
+        seqlens_k = seqlen_k
+        if max_seqlen_k is None:
+            if block_table.dim() != 2:
+                raise ValueError("fmha_fwd_mxfp8_asm: block_table must be 2-D")
+            max_seqlen_k = block_table.size(1) * 256
+        # Longest sequences first (the hardware dispatches the batch dimension in
+        # order). Callers pass the order built once per step; computing it here
+        # costs a few us of host time per call (no sync, graph-capturable).
+        if batch_order is None and seqlens_k.dim() == 1 and seqlens_k.numel() > 1:
+            batch_order = torch.argsort(seqlens_k, descending=True, stable=True).to(
+                torch.int32
+            )
+    elif type(seqlen_k) is int:
+        if max_seqlen_k is not None and max_seqlen_k != seqlen_k:
+            raise ValueError(
+                "fmha_fwd_mxfp8_asm: max_seqlen_k must equal an integer seqlen_k"
+            )
+        max_seqlen_k = seqlen_k
+    else:
+        raise ValueError(
+            "fmha_fwd_mxfp8_asm: paged calls need an integer or int32 tensor seqlen_k"
+        )
+    if type(max_seqlen_k) is not int:
+        raise ValueError("fmha_fwd_mxfp8_asm: max_seqlen_k must be an integer")
+    if type(window_left) is not int or not -1 <= window_left < (1 << 31) - 1:
+        raise ValueError("fmha_fwd_mxfp8_asm: window_left must be -1 or a window")
+    if v is None and k is not None and k.dim() == 4 and k.size(1) == 2:
+        k, v = k[:, 0], k[:, 1]
+    varlen_q = cu_seqlens_q is not None
+    if (max_seqlen_q is not None) != varlen_q:
+        raise ValueError(
+            "fmha_fwd_mxfp8_asm: cu_seqlens_q and max_seqlen_q go together"
+        )
+    if (
+        q.dim() != (3 if varlen_q else 4)
+        or k is None
+        or v is None
+        or k.dim() != 3
+        or v.dim() != 3
+    ):
+        raise ValueError(
+            "fmha_fwd_mxfp8_asm: q must be [batch, seqlen_q, nheads, 64] (varlen: "
+            "[total_q, nheads, 64]) and k / v the views kv_cache[:, 0] / "
+            "kv_cache[:, 1] of a head_major [num_pages, 2, nheads_k, 16384] KV cache"
+        )
+    if block_table.dim() != 2:
+        raise ValueError("fmha_fwd_mxfp8_asm: block_table must be [batch, pages]")
+    batch = block_table.size(0)
+    if varlen_q:
+        total_q, q_heads, head_dim = q.shape
+        if type(max_seqlen_q) is not int:
+            raise ValueError("fmha_fwd_mxfp8_asm: max_seqlen_q must be an integer")
+        if cu_seqlens_q.dim() != 1 or cu_seqlens_q.numel() != batch + 1:
+            raise ValueError(
+                "fmha_fwd_mxfp8_asm: cu_seqlens_q must be [batch + 1] (batch = "
+                "block_table.size(0))"
+            )
+        q_len = max_seqlen_q
+    else:
+        q_batch, q_len, q_heads, head_dim = q.shape
+        if q_batch != batch:
+            raise ValueError("fmha_fwd_mxfp8_asm: block_table must be [batch, pages]")
+    kv_heads = k.size(1)
+    if batch <= 0 or q_heads <= 0:
+        raise ValueError("fmha_fwd_mxfp8_asm: need batch >= 1 and nheads >= 1")
+    if not 0 < q_len <= max_seqlen_k <= block_table.size(1) * 256:
+        raise ValueError(
+            "fmha_fwd_mxfp8_asm: need 0 < seqlen_q (varlen: max_seqlen_q) <= "
+            "max_seqlen_k <= block_table.size(1) * 256"
+        )
+    if kv_heads <= 0 or q_heads % kv_heads:
+        raise ValueError("fmha_fwd_mxfp8_asm: nheads must be a multiple of nheads_k")
+    if softmax_scale is None:
+        softmax_scale = head_dim ** (-0.5)
+    scalar = (
+        _fmha_paged_scale("q_scale", q_scale)
+        * _fmha_paged_scale("k_scale", k_scale)
+        * _fmha_paged_scale("softmax_scale", softmax_scale)
+    )
+    value_scale = _fmha_paged_scale("v_scale", v_scale)
+    split_kv = fmha_fwd_mxfp8_paged_split_kv(
+        _fmha_paged_cu_count(q.device),
+        q_heads * batch,
+        q_len,
+        max_seqlen_k,
+        window_left,
+        varlen_q,
+    )
+    split_o_ws = split_lse_ws = None
+    if split_kv:
+        split_o_ws, split_lse_ws = _fmha_paged_split_ws(q.device)
+    if varlen_q:
+        if out is None:
+            out = torch.empty(
+                (total_q, q_heads, head_dim), dtype=torch.bfloat16, device=q.device
+            )
+        lse = torch.empty((q_heads, total_q), dtype=torch.float32, device=q.device)
+    else:
+        if out is None:
+            out = torch.empty(
+                (batch, q_heads, q_len, head_dim),
+                dtype=torch.bfloat16,
+                device=q.device,
+            ).transpose(1, 2)
+        lse = torch.empty((batch, q_heads, q_len), dtype=torch.float32, device=q.device)
+    _fmha_fwd_mxfp8_paged_asm(
+        q,
+        k,
+        v,
+        block_table,
+        seqlens_k,
+        cu_seqlens_q,
+        batch_order,
+        split_o_ws,
+        split_lse_ws,
+        out,
+        lse,
+        max_seqlen_k,
+        q_len,
+        float(scalar),
+        float(value_scale),
+        window_left + 1,
+        split_kv,
     )
     return out, lse
 
