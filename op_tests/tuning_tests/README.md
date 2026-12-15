@@ -21,6 +21,7 @@ Minimal test suite for validating the aiter tuning infrastructure.
 | `test_fmoe_tag_rows.py` | 1 | No | `FmoeTuner` tuned rows by `_tag`: which rows a run with or without `--swiglu_limit` keeps, replaces and skips |
 | `test_fmoe_ck_swiglu_limit.py` | 1 | No | `--swiglu_limit` in the CK two-stage candidates: stage-1 kwargs, torch reference and compare of both stages, only for FP8 `per_1x128`, `per_Token` and `per_Tensor` |
 | `test_fmoe_aiter_import.py` | 1 | No | fmoe tuner modules that read `aiter.<name>` have a module-level `import aiter`; `aiter` is also a Python builtin, so ruff and the import do not catch a missing one. `gemm_moe_tune.py --help` and `python3 -m aiter.tuning.moe --help` start, and the shim exports `FmoeTuner`, `GroupedFmoeTuner`, `Mxfp4FlydslTuner` and `main` |
+| `test_fmoe_input_devices.py` | 1 | No | FlyDSL v2 data helpers called directly: each step runs under `device=`, not the process default, the stage-1 EP buffers follow the inputs, and the default is kept after a return or an error (generators and GPU kernels replaced) |
 | `test_tune_pipeline.py` | 2 | Yes | End-to-end: run each tuner on small shapes (mp=1 + mp=default), verify output CSV; `--compare --update_improved`; `AITER_ONLINE_TUNE` e2e |
 | `test_asm_splitk_guard.py` | 1 | No | `GemmTuner.asm_gemm_all_solutions` SplitK semaphore grid guard |
 | `test_run_config.py` | 2 | Yes | Run --run_config on ALL existing tuned CSVs (configs + model_configs) |
@@ -33,8 +34,9 @@ validation, shape-collision checks, the mixed-MXFP tuner unit tests, the
 compare logic, the dispatch verification, the one-GPU `mp_tuner` fault and
 worker-death tests, the fused-MoE winner replay, the fused-MoE tune-dispatch
 locks, the FlyDSL gfx942 e2e tune selection, the fused-MoE TFLOPS and
-bandwidth estimate, the fused-MoE `--swiglu_limit` rows and CK candidates, and
-the `aiter` import check and the two entry points of the fused-MoE tuner.
+bandwidth estimate, the fused-MoE `--swiglu_limit` rows and CK candidates, the
+`aiter` import check and the two entry points of the fused-MoE tuner, and the
+devices of the FlyDSL v2 data helpers.
 
 The full Level 0+1 workflow repeats the broader CPU suite on its daily/manual
 schedule. GPU tuner-pipeline and all-shape `--run_config` validation remain
@@ -88,6 +90,7 @@ python3 -m unittest op_tests.tuning_tests.test_csv_validation \
   op_tests.tuning_tests.test_fmoe_tag_rows \
   op_tests.tuning_tests.test_fmoe_ck_swiglu_limit \
   op_tests.tuning_tests.test_fmoe_aiter_import \
+  op_tests.tuning_tests.test_fmoe_input_devices \
   op_tests.tuning_tests.test_online_tune -v
 python3 -m pytest op_tests/tuning_tests/test_fhmoe_tuner.py -v
 
