@@ -1,6 +1,7 @@
 import argparse
 import functools
 import math
+import os
 
 import pandas as pd
 import torch
@@ -136,6 +137,25 @@ def test_silu_and_mul(m, n, dtype, output_dtype=None, limit=0.0):
     # Check if the results are close
     err = checkAllclose(ref, out)
 
+    # A BF16 output must be rounded to nearest, not toward zero (as test_mhc.py
+    # checks for mhc_post). Truncation stays inside the tolerance above but moves
+    # every output toward zero: a signed error of about -2.8e-3 of the mean
+    # magnitude. Rounding to nearest gives 0 with a spread of 1.4e-4 at the
+    # smallest case (m=1, 512 outputs), so 1e-3 is 7 sigma there. Not checked
+    # when the module was built to truncate on purpose (OPUS_FP32_to_BF16_DEFAULT
+    # 1 or 2).
+    round_bias = None
+    if out_dtype == dtypes.bf16:
+        ref32 = torch_silu_and_mul(input.float(), limit=limit)
+        round_bias = (
+            ((out.float() - ref32) * ref32.sign()).mean() / ref32.abs().mean()
+        ).item()
+        if os.environ.get("OPUS_FP32_to_BF16_DEFAULT") not in ("1", "2"):
+            assert abs(round_bias) <= 1e-3, (
+                f"silu_and_mul m={m} n={n} {dtype}->{out_dtype}: rounding bias "
+                f"{round_bias:.2e} (outputs rounded toward zero?)"
+            )
+
     # Record input/output types for clarity
     dtype_map = {torch.float32: "fp32", torch.float16: "fp16", torch.bfloat16: "bf16"}
     ret = {}
@@ -149,6 +169,7 @@ def test_silu_and_mul(m, n, dtype, output_dtype=None, limit=0.0):
     ret["RD TB/s"] = (input.nbytes) / us_aiter / 1e6
     ret["WR TB/s"] = (out.nbytes) / us_aiter / 1e6
     ret["err"] = err
+    ret["round_bias"] = round_bias
     return ret
 
 
@@ -679,7 +700,18 @@ for output_dtype in [torch.float16, torch.bfloat16]:
             df.append(ret)
 df = pd.DataFrame(df)
 df = df[
-    ["M", "N", "input_dtype", "output_dtype", "us", "TB/s", "RD TB/s", "WR TB/s", "err"]
+    [
+        "M",
+        "N",
+        "input_dtype",
+        "output_dtype",
+        "us",
+        "TB/s",
+        "RD TB/s",
+        "WR TB/s",
+        "err",
+        "round_bias",
+    ]
 ]
 
 df_md = df.to_markdown(index=False)
@@ -704,6 +736,7 @@ df = df[
         "RD TB/s",
         "WR TB/s",
         "err",
+        "round_bias",
     ]
 ]
 df_md = df.to_markdown(index=False)
