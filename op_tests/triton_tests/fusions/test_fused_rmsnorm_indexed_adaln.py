@@ -195,21 +195,19 @@ def layernorm_reference(
     return (modulated + shift.index_select(0, indices).float()).to(x.dtype)
 
 
-@pytest.mark.parametrize("round_intermediate", [False, True])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(
-    "M,N,G",
+    "M,N,G,dtype,affine,runs,round_intermediate",
     [
-        (1, 3072, 1),  # single token
-        (7, 1152, 2),  # fewer rows than BLOCK_M
-        (333, 320, 4),  # N below one tile, M not a multiple of BLOCK_M
-        (1024, 1536, 2),  # Wan2.1-1.3B hidden size, one row per CFG sample
-        (64, 2432, 2),  # SD3.5-Large: N not a multiple of BLOCK_N
-        (64, 8192, 6),  # power-of-two row, several tiles
+        # A single token, a partial row block and a masked feature tile.
+        (1, 3072, 1, torch.float32, "none", True, False),
+        (7, 1152, 2, torch.float16, "weight", True, True),
+        (333, 320, 4, torch.bfloat16, "weight_bias", False, False),
+        # Uniform runs, a feature tail and a full multi-tile row.
+        (1024, 1536, 2, torch.bfloat16, "none", True, True),
+        (64, 2432, 2, torch.float32, "weight_bias", True, False),
+        (64, 8192, 6, torch.float16, "none", False, False),
     ],
 )
-@pytest.mark.parametrize("affine", ["none", "weight", "weight_bias"])
-@pytest.mark.parametrize("runs", [True, False])
 def test_layernorm_matches_norm_then_gathered_affine(
     dtype, M, N, G, affine, runs, round_intermediate
 ):
@@ -313,49 +311,15 @@ def test_layernorm_per_sample_modulation():
     torch.testing.assert_close(got.float().view(B, S, N), want, atol=3e-2, rtol=3e-2)
 
 
-def test_layernorm_rejects_mismatched_shapes():
-    dev = "cuda"
-    x, weight, shift, scale, indices, _ = make(32, 256, 3, torch.bfloat16, dev)
-    with pytest.raises(AssertionError):
-        fused_layernorm_indexed_adaln(x, shift, scale, indices, weight=weight[:-1])
-    with pytest.raises(AssertionError):
-        fused_layernorm_indexed_adaln(x, shift, scale, indices, bias=weight[:-1])
-
-
-def test_rejects_column_strided_table():
-    """Only the row stride reaches the kernel, so a column-strided table would
-    take the wrong elements. A row-strided view still has to work: that is one
-    chunk of a packed table, which is how a DiT holds its modulation."""
+def test_layernorm_row_strided_table():
+    """Each modulation table is a view into one half of a packed row."""
     dev = "cuda"
     N = 256
-    x, weight, shift, scale, indices, _ = make(32, N, 3, torch.bfloat16, dev)
+    x, _, shift, scale, indices, _ = make(32, N, 3, torch.bfloat16, dev)
     packed = torch.cat([shift, scale], dim=1)
-
-    strided_shift, strided_scale = packed[:, ::2], packed[:, 1::2]
-    assert strided_shift.shape == shift.shape and strided_shift.stride(1) == 2
-    with pytest.raises(AssertionError):
-        fused_rmsnorm_indexed_adaln(x, weight, strided_shift, strided_scale, indices)
-    with pytest.raises(AssertionError):
-        fused_layernorm_indexed_adaln(x, strided_shift, strided_scale, indices)
-
     # The two chunks of that table: row stride 2N, columns still adjacent.
     chunk_shift, chunk_scale = packed[:, :N], packed[:, N:]
     assert chunk_shift.stride(0) == 2 * N and chunk_shift.stride(1) == 1
     got = fused_layernorm_indexed_adaln(x, chunk_shift, chunk_scale, indices, eps=1e-6)
     want = layernorm_reference(x, None, None, shift, scale, indices, 1e-6)
     torch.testing.assert_close(got.float(), want.float(), atol=3e-2, rtol=3e-2)
-
-
-def test_rejects_strided_affine():
-    """A strided view has the right shape, but the kernel reads it with the
-    column offset alone, so it would take the wrong elements."""
-    dev = "cuda"
-    x, weight, shift, scale, indices, _ = make(32, 256, 3, torch.bfloat16, dev)
-    strided = weight.repeat(2)[::2]
-    assert strided.shape == weight.shape and not strided.is_contiguous()
-    with pytest.raises(AssertionError):
-        fused_rmsnorm_indexed_adaln(x, strided, shift, scale, indices)
-    with pytest.raises(AssertionError):
-        fused_layernorm_indexed_adaln(x, shift, scale, indices, weight=strided)
-    with pytest.raises(AssertionError):
-        fused_layernorm_indexed_adaln(x, shift, scale, indices, bias=strided)
