@@ -231,7 +231,7 @@ def test_a_replay_s_signature_file_carries_the_probe_answers(
     )
     given = []
 
-    def run_replay(*args, timeout=None, **kwargs):
+    def run_replay(*args, **kwargs):
         argv = args[4]
         spec = argv[argv.index("--spec") + 1]
         given.append(json.loads(Path(spec).read_text())["probes"])
@@ -387,26 +387,23 @@ def test_a_replay_slot_that_does_not_come_free_in_time_is_not_taken(
 
 @pytest.fixture
 def replay_process(tmp_path, monkeypatch):
-    """_replay_process with the replay recorded (its code: ``state.code``)
-    and a 100 s timeout."""
+    """_replay_process with the replay recorded (its code: ``state.code``)."""
     import contextlib
     from pathlib import Path
     from types import SimpleNamespace
 
     from aiter.aot.flydsl import aot_warm_up, call_warm_up
 
-    state = SimpleNamespace(slot=True, code=1, timeouts=[], stamp=tmp_path / "c.done")
+    state = SimpleNamespace(slot=True, code=1, runs=0, stamp=tmp_path / "c.done")
 
     @contextlib.contextmanager
     def replay_slot(directory, deadline):
         yield state.slot
 
-    def run_replay(*args, timeout=None, **kwargs):
-        state.timeouts.append(timeout)
+    def run_replay(*args, **kwargs):
+        state.runs += 1
         code = state.code
-        if code == aot_warm_up.TIMED_OUT:
-            code = f"{aot_warm_up.TIMED_OUT} after {timeout:.0f} s"
-        elif code == 0:
+        if code == 0:
             argv = args[4]
             results = argv[argv.index("--results") + 1]
             Path(results).write_text('{"code": 0, "deps": {}, "seconds": 1.0}')
@@ -414,7 +411,6 @@ def replay_process(tmp_path, monkeypatch):
         log.write_text("the replay's output\n")
         return code, 0.0, ["replay"], log
 
-    monkeypatch.setenv(aot_warm_up._TIMEOUT_ENV, "100")
     monkeypatch.setattr(aot_warm_up, "replay_slot", replay_slot)
     monkeypatch.setattr(aot_warm_up, "run_replay", run_replay)
     monkeypatch.setattr(aot_warm_up, "replay_deps", lambda *a, **k: {})
@@ -426,46 +422,21 @@ def replay_process(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("slot", [False, True])
-def test_one_deadline_bounds_the_slot_wait_and_the_replay(replay_process, slot):
+def test_a_slot_wait_past_the_deadline_skips_and_a_timed_out_replay_fails(
+    replay_process, slot
+):
+    """Waiting records nothing; a replay that ran and timed out (with the
+    full timeout of its own, the deadline past) leaves a ``.failed`` file."""
     import time
 
     from aiter.aot.flydsl import aot_warm_up
 
     replay_process.slot = slot
-    outcome = replay_process.run(time.time() + 100)
-    if slot:
-        assert outcome == aot_warm_up.FAILED and 99 < replay_process.timeouts[0] <= 100
-    else:
-        assert outcome == aot_warm_up.SKIPPED and replay_process.timeouts == []
-    assert replay_process.failed() == slot
+    replay_process.code = "timed out after 100 s"
+    outcome = replay_process.run(time.time())
+    assert outcome == (aot_warm_up.FAILED if slot else aot_warm_up.SKIPPED)
+    assert replay_process.runs == int(slot) and replay_process.failed() == slot
     assert not list(replay_process.stamp.parent.glob("*.call"))  # read by it alone
-
-
-@pytest.mark.parametrize("left", [-5.0, 10.0])
-def test_a_replay_with_too_little_of_its_deadline_left_is_not_run(replay_process, left):
-    """The waits for the lock and a slot took the time: a replay of a second
-    would time out and count as one of the three tries."""
-    import time
-
-    from aiter.aot.flydsl import aot_warm_up
-
-    assert replay_process.run(time.time() + left) == aot_warm_up.SKIPPED
-    assert replay_process.timeouts == [] and not replay_process.failed()
-
-
-@pytest.mark.parametrize("left, recorded", [(60.0, False), (100.0, True)])
-def test_a_timeout_is_a_failure_only_for_a_replay_given_its_full_time(
-    replay_process, left, recorded
-):
-    import time
-
-    from aiter.aot.flydsl import aot_warm_up
-
-    replay_process.code = aot_warm_up.TIMED_OUT
-    outcome = replay_process.run(time.time() + left)
-    assert len(replay_process.timeouts) == 1
-    assert outcome == (aot_warm_up.FAILED if recorded else aot_warm_up.SKIPPED)
-    assert replay_process.failed() == recorded
 
 
 @pytest.mark.parametrize("same_path", [True, False])
@@ -809,7 +780,7 @@ def test_two_threads_that_meet_a_signature_run_one_replay(replay_process, monkey
         thread.start()
     for thread in threads:
         thread.join()
-    assert len(replay_process.timeouts) == 1
+    assert replay_process.runs == 1
     assert sorted(outcomes) == sorted(
         [aot_warm_up.WARMED_UP, aot_warm_up.ALREADY_WARMED_UP]
     )
@@ -831,7 +802,7 @@ def test_a_waiter_takes_the_replay_over_from_a_process_that_ended_without_it(
     fcntl.flock(other, fcntl.LOCK_EX)
     threading.Timer(0.5, other.close).start()  # ends without a stamp
     outcome = call_warm_up._replay(_signature(), stamp, "gfx950", 256)
-    assert outcome == aot_warm_up.WARMED_UP and len(replay_process.timeouts) == 1
+    assert outcome == aot_warm_up.WARMED_UP and replay_process.runs == 1
 
 
 def test_threads_of_one_process_settle_a_signature_once(monkeypatch, entry_name):

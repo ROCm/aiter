@@ -89,14 +89,6 @@ _MAX_WORKERS = 32
 _LOCK_POLL_SECONDS = 0.2
 # Call-replay slots of a cache directory at most (lock files it holds open).
 _MAX_SLOTS = 8
-# A call replay is started only with at least this share of the timeout left
-# before its deadline, and its timeout is a failure (``.failed``) only when it
-# had nearly all of it (``_FULL_SHARE``): one that ran short because the wait
-# for the lock or a slot took the rest says nothing of the replay.
-_MIN_SHARE = 0.25
-_FULL_SHARE = 0.95
-# The start of the code ``run_replay`` returns for a replay it ended.
-TIMED_OUT = "timed out"
 
 # The script a replay process runs (its doc says why not ``python -m``).
 _CHILD = str(Path(__file__).with_name("aot_warm_up_child.py"))
@@ -813,11 +805,10 @@ def run_replay(
     log: Path,
     args: tuple = (),
     workers: int | None = None,
-    timeout: float | None = None,
 ) -> tuple:
     """Run the replay of ``module_name`` for the device with the arguments
-    ``args``, its output in ``log``. It is ended after ``timeout``
-    seconds (default ``AITER_FLYDSL_AOT_WARM_UP_TIMEOUT``). Returns (exit
+    ``args``, its output in ``log``. It is ended after
+    ``AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`` seconds. Returns (exit
     status or what else ended it, seconds, command, log)."""
     from aiter.aot.flydsl.common import replay_env
 
@@ -839,7 +830,7 @@ def run_replay(
     # every export in the replay would refuse to compile.
     env.pop("FLYDSL_RUNTIME_RUN_ONLY", None)
     started = time.time()
-    timeout = _timeout() if timeout is None else max(1.0, timeout)
+    timeout = _timeout()
     logger.info(f"FlyDSL AOT warm-up: {shlex.join(command)}")
     with open(log, "w") as out:
         out.write(f"$ {shlex.join(command)}\n")
@@ -855,7 +846,7 @@ def run_replay(
                 check=False,
             ).returncode
         except subprocess.TimeoutExpired:
-            code = f"{TIMED_OUT} after {timeout:.0f} s"
+            code = f"timed out after {timeout:.0f} s"
     return code, time.time() - started, command, log
 
 
