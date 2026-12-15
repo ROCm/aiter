@@ -305,7 +305,10 @@ def gfx950_gluon_supported(
         and triton.next_power_of_2(head_size) == head_size
         and head_size_v == head_size
         and q_dtype in (e4m3_dtype, torch.bfloat16)
-        and q_dtype == kv_cache_dtype
+        and (
+            q_dtype == kv_cache_dtype
+            or (q_dtype == torch.bfloat16 and kv_cache_dtype == e4m3_dtype)
+        )
     )
 
 
@@ -759,8 +762,12 @@ def unified_attention(
     gfx942 is supported.
     """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
-    if not causal:
-        raise ValueError("Only causal attention is supported")
+    if not causal and not (
+        DEVICE_ARCH == "gfx950" and _unified_attention_kernel_gfx950 is not None
+    ):
+        raise ValueError(
+            "Non-causal unified_attention is only supported on gfx950 Gluon"
+        )
     if deterministic:
         if int(max_seqlen_q) != 1:
             raise NotImplementedError(
@@ -877,6 +884,14 @@ def unified_attention(
     BLOCK_M = (
         16 if num_queries_per_kv <= 16 else triton.next_power_of_2(num_queries_per_kv)
     )
+    if (
+        DEVICE_ARCH == "gfx950"
+        and head_size <= 128
+        and 4 < int(max_seqlen_q) <= 16
+        and num_queries_per_kv <= 16
+    ):
+        _q_rows = triton.next_power_of_2(int(max_seqlen_q) * num_queries_per_kv)
+        BLOCK_M = max(BLOCK_M, min(128, _q_rows))
     BLOCK_Q = BLOCK_M // num_queries_per_kv
     assert BLOCK_Q >= 1
     # Ideally we would launch with kernel with:

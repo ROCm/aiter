@@ -162,6 +162,22 @@
     }
   },
   "attn_3d": {
+    "D_LEQ_128.Q_GEQ_64.DT_bf16_fp8": {
+      "BLOCK_M": 128,
+      "MFMA_DIM": 32,
+      "NUM_BUFFERS": 2,
+      "waves_per_eu": 0,
+      "PRELOAD_PAGES": 0,
+      "USE_EXPLICIT_FMA": false
+    },
+    "D_LEQ_128.Q_GEQ_2.DT_bf16_fp8": {
+      "BLOCK_M": 64,
+      "MFMA_DIM": 32,
+      "NUM_BUFFERS": 2,
+      "waves_per_eu": 2,
+      "PRELOAD_PAGES": 0,
+      "USE_EXPLICIT_FMA": false
+    },
     "D_LEQ_64.Q_GEQ_64.DT_fp8_fp8": {
       "BLOCK_M": 128,
       "MFMA_DIM": 32,
@@ -282,7 +298,7 @@
       "BLOCK_M": 32,
       "MFMA_DIM": 32,
       "NUM_BUFFERS": 2,
-      "waves_per_eu": 1,
+      "waves_per_eu": 2,
       "PRELOAD_PAGES": 0,
       "USE_EXPLICIT_FMA": false
     },
@@ -296,6 +312,18 @@
     }
   },
   "kv_split": {
+    "SW_GEQ_8192.Q_GEQ_2": {
+      "SEGMENTS_PER_CU": 3,
+      "SPLIT_FIT_BUDGET": true,
+      "SPLIT_SEQS_PER_TILE": 1.5,
+      "MFMA_DIM": 16,
+      "SPLIT_MIN_TILES": 4,
+      "SEGMENT_TILE_MIN": 64,
+      "SEGMENT_TILE_MAX": 64,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64,
+      "MAX_SEGMENTS": 32
+    },
     "SW_GEQ_256.Q_GEQ_2": {
       "SEGMENTS_PER_CU": 1,
       "SPLIT_FIT_BUDGET": true,
@@ -315,6 +343,30 @@
       "SEGMENT_TILE_MAX": 64,
       "TILE_SIZE_MIN": 64,
       "TILE_SIZE_MAX": 64
+    },
+    "D_LEQ_128.Q_GEQ_64.DT_bf16_fp8": {
+      "SEGMENTS_PER_CU": 4,
+      "MFMA_DIM": 32,
+      "MIN_SEGMENTS": 1,
+      "SPLIT_MIN_TILES": 63,
+      "SPLIT_MIN_SHARE": 2,
+      "SEGMENT_TILE_MIN": 64,
+      "SEGMENT_TILE_MAX": 64,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64,
+      "MAX_SEGMENTS": 128
+    },
+    "D_LEQ_128.Q_GEQ_2.DT_bf16_fp8": {
+      "SEGMENTS_PER_CU": 8,
+      "MFMA_DIM": 32,
+      "MIN_SEGMENTS": 1,
+      "SPLIT_MIN_TILES": 4,
+      "SPLIT_MIN_SHARE": 2,
+      "SEGMENT_TILE_MIN": 64,
+      "SEGMENT_TILE_MAX": 64,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64,
+      "MAX_SEGMENTS": 64
     },
     "Q_LEQ_1.DT_fp8_fp8": {
       "SEGMENTS_PER_CU": 4,
