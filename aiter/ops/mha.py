@@ -2185,6 +2185,18 @@ def maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
 
 
+def _one_token_row_stride(x):
+    """Give a one-token tensor a token stride of one full row, without a copy.
+
+    The ASM varlen kernels misread a token stride shorter than a row, such as 0
+    from `expand()`. One token never steps the stride, so a row-sized stride
+    reads the same data.
+    """
+    if x.size(0) == 1 and x.stride(0) < x.size(-1):
+        return x.as_strided(x.shape, (x[0].numel(), *x.stride()[1:]))
+    return x
+
+
 def _native_splitkv_heuristic(batch, nhead_q, seqlen_q, seqlen_k, num_cu):
     # Pick split-KV group count G for the native D64 kernel; G == 0 falls back to
     # the CK non-split-KV kernel. Tuned on 100 measured shapes
@@ -3525,13 +3537,12 @@ def _flash_attn_varlen_forward(
             and block_table is None
             and cu_seqlens_q_padded is None
             and cu_seqlens_k_padded is None
-            # The THD rows compute every document; CK skips those below min_seqlen_q.
-            and min_seqlen_q == 0
             and not return_softmax
             and not zero_tensors
             and max_seqlen_q > 0
             and max_seqlen_q == max_seqlen_k
             and q.shape[0] == k.shape[0] == v.shape[0]
+            and all(x.stride(0) >= x.size(-1) for x in (q, k, v))
             and cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr()
             and cu_seqlens_q.shape == cu_seqlens_k.shape
             and cu_seqlens_q.dtype == dtypes.i32
@@ -3582,6 +3593,8 @@ def _flash_attn_varlen_forward(
         ret = ret and (q.dtype == dtypes.bf16 or is_fmha_v3_fp8())
         ret = ret and logits_soft_cap == 0.0
         ret = ret and (block_table is None)
+        # The ASM kernels misread a token stride shorter than a row; CK does not.
+        ret = ret and all(x.stride(0) >= x.size(-1) for x in (q, k, v))
         # FP8 ASM kernels assemble the GQA-shift from a fixed log2 table
         # (1,2,4,8,16); arbitrary divisor ratios route to CK.
         if is_fmha_v3_fp8():
@@ -3656,6 +3669,7 @@ def _flash_attn_varlen_forward(
         ret = ret and (block_table is None)
         ret = ret and (not return_softmax)
         ret = ret and (max_seqlen_q > 0 and max_seqlen_k > 0)
+        ret = ret and all(x.stride(0) >= x.size(-1) for x in (q, k, v))
         # The window check is per head dim, so it lives in the helpers below.
         ret = ret and (
             _can_impl_fmha_fwd_hd128_bf16_opus_varlen()
@@ -3663,7 +3677,7 @@ def _flash_attn_varlen_forward(
         )
         return ret
 
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
+    q, k, v = [_one_token_row_stride(maybe_contiguous(x)) for x in (q, k, v)]
     gfx1250_asm = 0
     if _IS_GFX1250_ASM_DEVICE:
         gfx1250_asm = _select_gfx1250_fmha_fwd_varlen_asm(
@@ -3812,7 +3826,7 @@ def _flash_attn_varlen_forward(
             cu_seqlens_k,
             max_seqlen_q,
             max_seqlen_k,
-            min_seqlen_q,
+            0,  # min_seqlen_q
             dropout_p,
             softmax_scale,
             logits_soft_cap,
@@ -3860,7 +3874,7 @@ def _flash_attn_varlen_forward(
             cu_seqlens_k,
             max_seqlen_q,
             max_seqlen_k,
-            min_seqlen_q,
+            0,  # min_seqlen_q
             dropout_p,
             softmax_scale,
             logits_soft_cap,
@@ -4458,11 +4472,19 @@ def flash_attn_varlen_func(
     are equal run their forward on mha_v4's THD kernels, for MHA and GQA, causal or not,
     without a window; the backward is unchanged. It engages only when cu_seqlens_q and
     cu_seqlens_k are the same tensor object (pass one tensor for both), with no
-    cu_seqlens_*_padded, block_table, dropout, bias, alibi, soft cap, sink or min_seqlen_q, and
-    needs Triton. Separate tensors with equal contents are not detected, since comparing them
+    cu_seqlens_*_padded, block_table, dropout, bias, alibi, soft cap or sink, and needs
+    Triton. Separate tensors with equal contents are not detected, since comparing them
     would synchronize with the device; such calls take the previous path (v3 group kernels for
     MHA, CK for GQA). Set AITER_FMHA_V4_THD=0 to disable this path, and
     AITER_FMHA_V4_THD_KV_SPLITS to "auto" or a count to split each work-group's key walk.
+
+    FlyDSL forward (gfx950, BF16 / FP16): a forward-only call that no ASM, OPUS or mha_v4
+    kernel takes runs on a FlyDSL kernel instead of CK when headdim_v == headdim_q is a
+    multiple of 16 from 32 to 256, with or without a window, sink_ptr and the LSE. CK
+    keeps sink tokens under a left window, which the FlyDSL kernel does not implement,
+    and the soft-cap calls it runs faster, most of them at headdim <= 128
+    (flydsl_mha_varlen_fwd in aiter/ops/flydsl/fmha_kernels.py has the conditions). Set
+    AITER_DISABLE_FLYDSL_VARLEN=1 to disable this path.
 
     Arguments:
         q: (total_q, nheads, headdim_q), where total_q = total number of query tokens in the batch.
@@ -4475,7 +4497,8 @@ def flash_attn_varlen_func(
            cu_seqlens_q tensor itself to enable the fast path described above.
         max_seqlen_q: int. Maximum query sequence length in the batch.
         max_seqlen_k: int. Maximum key sequence length in the batch.
-        min_seqlen_q: int. Minimum query sequence length for chunked prefill.
+        min_seqlen_q: int. Unused; kept for API compatibility. Every sequence is
+            computed regardless of its query length.
         dropout_p: float. Dropout probability.
         softmax_scale: float. The scaling of QK^T before applying softmax.
             Default to 1 / sqrt(headdim_q).
@@ -4510,10 +4533,11 @@ def flash_attn_varlen_func(
         result carries no autograd
         graph, so a provider declines a call whose q, k or v requires grad
         while grad is enabled; AITER's own path keeps the backward.
-        ``how_v3_bf16_cvt`` and ``min_seqlen_q`` tune AITER's kernels and may
-        be ignored; ``q_descale``, ``k_descale`` and ``v_descale`` come
-        together for fp8 inputs; ``block_table`` reads k and v from a paged
-        cache, and ``cu_seqlens_*_padded`` give physical row offsets.
+        ``how_v3_bf16_cvt`` tunes AITER's kernels and may be ignored;
+        ``min_seqlen_q`` is unused; ``q_descale``, ``k_descale`` and
+        ``v_descale`` come together for fp8 inputs; ``block_table`` reads k
+        and v from a paged cache, and ``cu_seqlens_*_padded`` give physical
+        row offsets.
     """
     _reject_sink_autograd(
         "flash_attn_varlen_func",
@@ -4613,10 +4637,8 @@ def flash_attn_varlen_func(
     if (
         _FLYDSL_AVAILABLE
         and not is_grad
-        and (len(window_size) < 3 or window_size[2] == 0)
         and cu_seqlens_q_padded is None
         and cu_seqlens_k_padded is None
-        and logits_soft_cap == 0.0
     ):
         from .flydsl.fmha_kernels import flydsl_flash_attn_varlen_fwd
 
@@ -4643,6 +4665,7 @@ def flash_attn_varlen_func(
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
+            logits_soft_cap=logits_soft_cap,
         )
         if _flydsl_result is not None:
             return _flydsl_result
@@ -4965,6 +4988,39 @@ def mha_batch_prefill_func(
             raise ValueError("K/V linear layout must match page size and head count")
     if k.stride(-1) != 1 or v.stride(-1) != 1:
         raise ValueError("Batch prefill requires K/V with contiguous last dimension")
+    if _FLYDSL_AVAILABLE and is_linear:
+        from .flydsl.fmha_kernels import flydsl_mha_batch_prefill
+
+        _flydsl_result = flydsl_mha_batch_prefill(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            kv_indptr,
+            kv_page_indices,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            dropout_p=dropout_p,
+            logits_soft_cap=logits_soft_cap,
+            window_size=window_size,
+            alibi_slopes=alibi_slopes,
+            return_lse=return_lse,
+            return_attn_probs=return_attn_probs,
+            out=out,
+            kv_last_page_lens=kv_last_page_lens,
+            block_table=block_table,
+            seqlen_k=seqlen_k,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            kv_block_descale=kv_block_descale,
+            sink_ptr=sink_ptr,
+            sink_size=sink_size,
+        )
+        if _flydsl_result is not None:
+            return _flydsl_result
     out_padded, softmax_lse, S_dmask, _rng_state = _mha_batch_prefill(
         q,
         k,
@@ -5031,10 +5087,10 @@ def mha_paged_fwd_prefill(
     last page.
 
     Routes to the gfx1250 FlyDSL kernel when it can serve the configuration, and falls
-    back to ``mha_batch_prefill_func`` (CK) otherwise. A separate entry rather than a
-    hook inside ``mha_batch_prefill_func``: that one has no backend fan-out and its
-    signature carries CK-only options (kv_block_descale, logits_soft_cap, the vLLM 2-D
-    block_table) that the FlyDSL path does not implement.
+    back to ``mha_batch_prefill_func`` (gfx950 FlyDSL, ASM or CK) otherwise. A separate
+    entry rather than part of ``mha_batch_prefill_func``'s gfx950 hook: that signature
+    carries CK-only options (kv_block_descale, logits_soft_cap, the vLLM 2-D block_table)
+    that the gfx1250 path does not implement.
     """
     if _FLYDSL_AVAILABLE and (len(window_size) < 3 or window_size[2] == 0):
         from .flydsl.fmha_kernels import flydsl_flash_attn_paged_fwd
