@@ -156,6 +156,8 @@ def mxfp4_gfx1250_query_splits(
     live_tasks=0,
     plan_free=False,
     cluster_merge=0,
+    seq_tiles=0,
+    sliding_window=0,
 ):
     """Default gfx1250 MXFP4 query splits: each 16-row M-tile adds its Q,
     scores and outputs to the registers, so split MTP positions until a CTA
@@ -175,11 +177,29 @@ def mxfp4_gfx1250_query_splits(
     -> 5.5 us). Busy grids keep the shared dequantization (B64 x 32k: 4
     splits 0.67x). A sequence (plan-free) or a cluster task a CTA splits
     within the CUs; the reducer's tasks within half of them (G8 x MTP4 at B1
-    x 32k, 128 tasks split in 2, ran 2% slower with cold KV). Twice the CUs
-    is too many: G16 x MTP8 with 4 KV heads at B1 x 8k (512 CTAs of 8
-    splits) ran 6.8 -> 7.4 us with cold KV. Calls whose default split holds
-    more than MXFP4_GFX1250_MAX_ROWS rows (G16 x MTP5) are refused on every
-    grid, so they never split here."""
+    x 32k, 128 tasks split in 2, ran 2% slower with cold KV).
+
+    One-M-tile CTAs fit two a CU (mxfp4_gfx1250_resident_ctas), and two
+    kinds of call split within twice the CUs. A default CTA of more than
+    MXFP4_GFX1250_ROWS rows runs its 3-4 M-tiles alone on its CU, so its
+    plan-free or cluster splits finish first two a CU (B16 x 1k: G12 x MTP5
+    in 320 CTAs 7.2 -> 4.6 us, G16 x MTP6 in 384 6.7 -> 5.0 us). And a
+    windowed cluster CTA (``sliding_window`` set: no cluster runs, so it
+    loads its page ids only after the context length) that runs one KV tile
+    (``seq_tiles`` within ``cluster_merge``) is short and latency bound,
+    which a second CTA on its CU hides (G16 x MTP2 with a 1000-token window
+    at B64 x 1k, 512 CTAs: 6.4 -> 5.8 us; G16 x MTP8 with a 4096-token
+    window at B16 x 1k: 6.0 -> 5.4 us). Other calls keep the CU bound: with
+    runs the one-tile CTA gains nothing (G8 x MTP4 at B64 x 1k ran 3% slower
+    with cold KV), nor do CTAs of two tiles (G16 x MTP2 at B16 x 8k: 4% slower
+    cold; G16 x MTP8 with 4 KV heads at B1 x 8k, 512 CTAs of 8 splits: 6.8
+    -> 7.4 us cold). Twice the CUs is the largest cluster grid the host keeps
+    unshrunk, and the splits must keep the call on the cluster route; past it
+    they lose (G8 x MTP5 at B64 with a 300-token window, 960 CTAs: 7.5 -> 8.3
+    us), and so do reducer tasks past half the CUs (G16 x MTP3 at B1 x 32k,
+    384 CTAs: 7.1 -> 7.5 us). Calls whose default split holds more than
+    MXFP4_GFX1250_MAX_ROWS rows (G16 x MTP5) are refused on every grid, so
+    they never split here."""
     splits = next(
         (
             splits
@@ -189,15 +209,21 @@ def mxfp4_gfx1250_query_splits(
         ),
         max(s for s in (1, 2, 4) if query_length % s == 0),
     )
-    if (
-        not num_compute_units
-        or query_length // splits * query_group_size > MXFP4_GFX1250_MAX_ROWS
-    ):
+    rows = query_length // splits * query_group_size
+    if not num_compute_units or rows > MXFP4_GFX1250_MAX_ROWS:
         return splits
+    two_a_cu = bool(
+        (plan_free or cluster_merge)
+        and rows > MXFP4_GFX1250_ROWS
+        or cluster_merge
+        and sliding_window > 0
+        and 0 < seq_tiles <= cluster_merge
+    )
+    bound = num_compute_units * (2 if two_a_cu else 1)
     if plan_free:
-        ctas, bound = num_seqs * num_kv_heads, num_compute_units
+        ctas = num_seqs * num_kv_heads
     elif cluster_merge:
-        ctas, bound = num_seqs * cluster_merge * num_kv_heads, num_compute_units
+        ctas = num_seqs * cluster_merge * num_kv_heads
     else:
         ctas, bound = live_tasks * num_kv_heads, num_compute_units // 2
     one_tile = next(
@@ -208,6 +234,15 @@ def mxfp4_gfx1250_query_splits(
         ),
         splits,
     )
+    # pa_decode merges clusters on chip only while their sequences, KV heads
+    # and splits stay within 15/16 of the CUs; past that the call would fall
+    # to the reducer.
+    if (
+        cluster_merge
+        and not plan_free
+        and num_seqs * num_kv_heads * one_tile > num_compute_units * 15 // 16
+    ):
+        return splits
     return one_tile if one_tile > splits and ctas * one_tile <= bound else splits
 
 
@@ -1085,6 +1120,8 @@ def gfx1250_tile_traits(
                 ),
                 plan_free=plan_free,
                 cluster_merge=cluster_merge,
+                seq_tiles=tiles,
+                sliding_window=sliding_window,
             )
     if query_splits is None and nvfp4:
         query_splits = nvfp4_query_splits(query_length, query_group_size)

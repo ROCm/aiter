@@ -587,7 +587,9 @@ def _pa_decode_mxfp4(
     # plan, a task a CTA in clusters of up to CLUSTER_PARTITIONS (those fit
     # unshrunk), else the plan's live tasks on the reducer. Positions that 1,
     # 2 or 4 splits leave above 32 rows (G16 x MTP3/MTP6, G8 / G12 x MTP5)
-    # split too; tasks the rule above runs whole stay whole.
+    # split too. One-M-tile CTAs fill up to two a CU where the default CTA
+    # holds more than 32 rows (one a CU) or a windowed cluster CTA runs one
+    # KV tile; tasks the rule above runs whole stay whole.
     if gfx1250 and not whole:
         splits = mxfp4_gfx1250_query_splits(
             query_length,
@@ -602,6 +604,8 @@ def _pa_decode_mxfp4(
                 if same_strides and 2 <= partitions <= CLUSTER_GROUPED_PARTITIONS
                 else 0
             ),
+            seq_tiles=seq_tiles,
+            sliding_window=sliding_window,
         )
         rows = query_length * group // splits
         resident_ctas = mxfp4_gfx1250_resident_ctas(rows, num_compute_units)

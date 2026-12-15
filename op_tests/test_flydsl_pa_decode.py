@@ -497,6 +497,72 @@ def test_pa_decode_default_workgroup_budget(overrides, one_cta_per_cu, device):
 
 
 @pytest.mark.parametrize(
+    "query_length, group, grid, splits",
+    [
+        # 60 / 48-row default CTAs (one a CU): cluster and plan-free splits
+        # fill up to two CTAs a CU on 256 CUs (320, 384 and 320 CTAs).
+        (5, 12, {"num_seqs": 16, "cluster_merge": 4}, 5),
+        (6, 16, {"num_seqs": 16, "cluster_merge": 4}, 6),
+        (5, 12, {"num_seqs": 64, "plan_free": True}, 5),
+        # Past two CTAs a CU (640 CTAs) the default split stays.
+        (5, 8, {"num_seqs": 32, "cluster_merge": 4}, 1),
+        # Windowed cluster CTAs of one KV tile split up to two a CU (512).
+        (2, 16, {"num_seqs": 64, "cluster_merge": 4, "seq_tiles": 4}, 1),
+        (
+            2,
+            16,
+            {
+                "num_seqs": 64,
+                "cluster_merge": 4,
+                "seq_tiles": 4,
+                "sliding_window": 1000,
+            },
+            2,
+        ),
+        (
+            2,
+            16,
+            {
+                "num_seqs": 16,
+                "cluster_merge": 16,
+                "seq_tiles": 32,
+                "sliding_window": 4096,
+            },
+            1,
+        ),
+        # Splits that would drop the call to the reducer (B * s > 15/16 CU).
+        (
+            4,
+            16,
+            {
+                "num_seqs": 64,
+                "cluster_merge": 2,
+                "seq_tiles": 1,
+                "sliding_window": 100,
+            },
+            2,
+        ),
+        # 32-row default CTAs split within the CUs only (512 CTAs).
+        (8, 16, {"num_seqs": 1, "num_kv_heads": 4, "cluster_merge": 16}, 4),
+        (4, 16, {"num_seqs": 128, "plan_free": True}, 2),
+        # The reducer's tasks split within half the CUs (192 CTAs).
+        (3, 16, {"num_seqs": 1, "live_tasks": 64}, 1),
+        (3, 16, {"num_seqs": 1, "live_tasks": 32}, 3),
+    ],
+)
+def test_pa_decode_mxfp4_gfx1250_query_splits(query_length, group, grid, splits):
+    """gfx1250 MXFP4 idle-CU query splits stay within the CTA bound of each
+    route (host-only: no kernel is built)."""
+    kernel = importlib.import_module("aiter.ops.flydsl.kernels.pa_decode_kernel")
+    assert (
+        kernel.mxfp4_gfx1250_query_splits(
+            query_length, group, num_compute_units=256, **grid
+        )
+        == splits
+    )
+
+
+@pytest.mark.parametrize(
     "shape", ["page64", "nhd", "page16", "window", "head128", "rows64"]
 )
 def test_prepare_pa_decode_plan_default_budget(shape, device, tmp_path, monkeypatch):
