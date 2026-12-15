@@ -208,9 +208,12 @@ it dispatches, and raises before any dispatch on a bad call:
 `api.dispatch_key(c)` and `api.problem_from_key` (together, `api.build_problem`) build
 the `MoeProblem` of section 2. Four of its fields are decided here, not by the caller:
 
-- **M is the bucket.** `get_padded_M(M)`: the next power of two below 32768, then 32768
-  for 32768 to 131071, then 131072. Every token count in a bucket gets the same plan,
-  and the tuned table keys on the bucket.
+- **M is the bucket, or a tuned tier inside it.** `tuned.tuned_token(M, shape)`: the
+  smallest default-table row of that exact shape above 1024 tokens in
+  `[M, get_padded_M(M))` (a tier, e.g. Kimi-K3.1's A4W4 row at 3584 tokens), else
+  `get_padded_M(M)`: the next power of two below 32768, then 32768 for 32768 to 131071,
+  then 131072. Every token count that gets the same token gets the same plan, and the
+  tuned table keys on that token.
 - **The activation format** `act_in` comes from `policy.resolve_activation_dtype` (quant
   type, weight dtype, activation, gate mode, M, arch, whether `a1_scale` is given),
   unless the call passes `quant_dtype_a`. It can change inside a bucket: on gfx950,
@@ -380,7 +383,7 @@ one-off variables are read only during the migration (section 3.9).
   tables are not read), `override` (the user's first; the shipped tables for a key the
   user's miss, fallbacks included) or `extend` (one table; a key in both raises).
 
-The key columns are `cu_num`, `token` (the bucket), `model_dim`, `inter_dim`, `expert`,
+The key columns are `cu_num`, `token` (the bucket, or a tier: `tuned.tuned_token`), `model_dim`, `inter_dim`, `expert`,
 `topk`, `act_type`, `dtype`, `q_dtype_a`, `q_dtype_w`, `q_type`, `use_g1u1` and
 `doweight_stage1`; a dedicated table (FHMoE) adds `shared_expert_id`, `hidden_pad`,
 `intermediate_pad` and `gate_mode`, and (phase 5) a TP row tuned with its collective
