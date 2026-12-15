@@ -144,8 +144,8 @@ void launch_scan(const fp8* q, const fp8* k, const float* kv_scale, const float*
 }
 
 // Step 1's inputs: the sample keys K[j * S] and scales kv_scale[j * S] (j < Ns), and each row's
-// sample window [ceil(ks / S), ceil(ke / S)), i.e. floor((x + S - 1) / S) in wrapping int32
-// arithmetic.
+// sample window [ceil(ks / S), ceil(ke / S)) of the row window clamped into [0, Ns * S] (the same
+// sample range as clamping into [0, N], as Ns = ceil(N / S)).
 __global__ __launch_bounds__(256) void sample_kernel(const fp8* __restrict__ k,
                                                      const float* __restrict__ kv_scale,
                                                      const int* __restrict__ ks,
@@ -169,11 +169,7 @@ __global__ __launch_bounds__(256) void sample_kernel(const fp8* __restrict__ k,
     }
     for(int64_t j = tid; j < Ns; j += nt)
         scale_s[j] = kv_scale[j * S];
-    auto ceil_div = [](int x) {
-        const int v = static_cast<int>(static_cast<unsigned>(x) + unsigned(S - 1));
-        const int q = v / S;
-        return (v % S != 0 && v < 0) ? q - 1 : q; // floor division
-    };
+    auto ceil_div = [&](int x) { return (mqa_topk::clamp_bound(x, Ns * S) + S - 1) / S; };
     for(int64_t m = tid; m < M; m += nt)
     {
         ks_s[m] = ceil_div(ks[m]);

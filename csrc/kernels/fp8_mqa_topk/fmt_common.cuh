@@ -18,6 +18,9 @@ constexpr int WARP = 64;
 constexpr int NUM_HEADS = 32;
 constexpr int HEAD_SIZE = 128;
 #define MQA_TOPK_CDIV(a, b) (((a) + (b) - 1) / (b))
+// A row window bound clamped into [0, n]: the length ke - ks of two clamped bounds cannot overflow
+// int32, and ks >= n or ke <= 0 still means an empty window.
+__device__ __forceinline__ int clamp_bound(int x, int n) { return min(max(x, 0), n); }
 #define MQA_TOPK_BUF_RSRC_WORD3 0x00020000
 
 using f8x16 = __attribute__((__vector_size__(16))) fp8;

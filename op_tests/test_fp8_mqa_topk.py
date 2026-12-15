@@ -42,13 +42,41 @@ torch.set_default_device("cuda")
 
 SUPPORTED_GFX = ["gfx950"]
 NUM_HEADS, HEAD_DIM = 32, 128
-WINDOWS = ["kpool", "causal", "misaligned", "empty", "past_end", "multi_req"]
+WINDOWS = [
+    "kpool",
+    "causal",
+    "misaligned",
+    "empty",
+    "past_end",
+    "multi_req",
+    "int32_bounds",
+]
+INT32_MIN, INT32_MAX = -(2**31), 2**31 - 1
+# int32_bounds rows: (ks, ke) far outside [0, s_k). All but the last are empty windows whose
+# unclamped length min(ke, s_k) - max(ks, 0) overflows int32.
+INT32_BOUNDS = [
+    (INT32_MAX, INT32_MIN),
+    (INT32_MAX - 5, INT32_MIN + 10),
+    (INT32_MAX, -2),
+    (64, INT32_MIN),
+    (64, INT32_MAX),
+]
 
 
 def make_topk_windows(s_q, s_k, window):
     """The [ks, ke) row windows: test_fp8_mqa_logits' modes plus `kpool`, the GLM-5.x
     k-pool indexer's prefill chunk -- one causal request whose keys each pool 4 tokens, so
-    row t (token s_k*4 - s_q + t) sees keys [0, (token + 1) // 4)."""
+    row t (token s_k*4 - s_q + t) sees keys [0, (token + 1) // 4). `int32_bounds`: every
+    other row takes a pair of INT32_BOUNDS, the rest [64, causal end); no ks is below 64, so a
+    scan workgroup's window union starts past key 0."""
+    if window == "int32_bounds":
+        ks, ke = make_windows(s_q, s_k, "causal")
+        rows = torch.arange(s_q)
+        pairs = torch.tensor(INT32_BOUNDS)[(rows // 2) % len(INT32_BOUNDS)]
+        odd = rows % 2 == 1
+        ks = torch.where(odd, 64, pairs[:, 0]).to(torch.int32)
+        ke = torch.where(odd, ke.long(), pairs[:, 1]).to(torch.int32)
+        return ks, ke
     if window != "kpool":
         return make_windows(s_q, s_k, window)
     tok = torch.arange(s_k * 4 - s_q, s_k * 4)
@@ -111,6 +139,11 @@ def topk_values(logits, k, short):
 def test_fp8_mqa_topk(s_q, s_k, k, window, data):
     q_fp8, kv_fp8, scales, weights = make_inputs(s_q, s_k, data)
     ks, ke = make_topk_windows(s_q, s_k, window)
+    fks, fke = ks, ke  # the fused op's windows
+    if window == "int32_bounds":
+        # the fused op gets the raw bounds; the references, baselines and checks the same
+        # windows clamped into [0, s_k]
+        ks, ke = ks.clamp(0, s_k), ke.clamp(0, s_k)
     ref, cost = run_torch(q_fp8, kv_fp8, scales, weights, ks, ke)
     hip_ref = hip_logits(q_fp8, kv_fp8, scales, weights, ks, ke, clean_logits=True)
 
@@ -129,15 +162,15 @@ def test_fp8_mqa_topk(s_q, s_k, k, window, data):
     candidates = {
         "fused": (
             lambda: fp8_mqa_topk(
-                q_fp8, kv_fp8, scales, weights, ks, ke, idx, force_fallback=force
+                q_fp8, kv_fp8, scales, weights, fks, fke, idx, force_fallback=force
             ),
             lambda: fp8_mqa_topk(
                 q_fp8,
                 kv_fp8,
                 scales,
                 weights,
-                ks,
-                ke,
+                fks,
+                fke,
                 idx.fill_(-7),
                 fallback_rows=nfb,
                 force_fallback=force,
@@ -202,6 +235,7 @@ def test_fp8_mqa_topk(s_q, s_k, k, window, data):
             msg=f"{name}: fp8_mqa_topk",
             printLog=False,
         )
+        assert err == 0, f"{name}: reference mismatch ratio {err}"
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = flops / us / 1e6 if flops > 0 else float("nan")
         ret[f"{name} TB/s"] = nbytes / us / 1e6

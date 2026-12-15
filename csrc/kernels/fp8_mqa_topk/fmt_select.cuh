@@ -313,7 +313,7 @@ __global__ __launch_bounds__(256) void tau_kernel(const float* __restrict__ ls, 
     __shared__ uint32_t hist_all[4][256];
     const int lane = threadIdx.x % WARP, w = threadIdx.x / WARP, m = blockIdx.x * 4 + w;
     if (m >= M) return;
-    const int ksm = max(ks_p[m], 0), kem = min(ke_p[m], N);
+    const int ksm = clamp_bound(ks_p[m], N), kem = clamp_bound(ke_p[m], N);
     const int nvalid = kem - ksm;
     const int a = MQA_TOPK_CDIV(ksm, S), b = kem > 0 ? min(MQA_TOPK_CDIV(kem, S), Ns) : 0;
     const float t = wave_tau<false, false>(ls + (int64_t)m * Ns, a, b, nvalid, K, CAP, hist_all[w], lane);   // shuffle find256: high occupancy
@@ -408,7 +408,7 @@ __global__ __launch_bounds__(256) void select_kernel(const unsigned long long* _
     __shared__ uint32_t hist_all[4][256];
     const int lane = threadIdx.x % WARP, w = threadIdx.x / WARP, m = blockIdx.x * 4 + w;
     if (m >= M) return;
-    const int ks = max(ks_p[m], 0), nvalid = min(ke_p[m], N) - ks;
+    const int ks = clamp_bound(ks_p[m], N), nvalid = clamp_bound(ke_p[m], N) - ks;
     int* orow = out + (int64_t)m * K;
     if (nvalid <= K) {   // every key, in order, then -1
         for (int i = lane; i < K; i += WARP) orow[i] = i < nvalid ? i : -1;
@@ -489,7 +489,7 @@ __global__ __launch_bounds__(256) void fb_compute(const int* __restrict__ flag, 
     const int nf = min(*fbc, FBR);
     for (int ord = 0; ord < nf; ++ord) {
         const int m = flag[ord];
-        const int ks = max(ks_p[m], 0), ke = min(ke_p[m], N);
+        const int ks = clamp_bound(ks_p[m], N), ke = clamp_bound(ke_p[m], N);
         const int nb = (ke - ks + 31) / 32;
         if (gw >= nb) continue;
         const QW qw = load_qw(m, Q, W);
@@ -510,7 +510,7 @@ __global__ __launch_bounds__(256) void fb_select(const int* __restrict__ flag, c
     if (ord >= min(*fbc, FBR)) return;
     const int m = flag[ord];
     if (nfb && lane == 0) atomicAdd(nfb, 1);
-    const int ks = max(ks_p[m], 0), ke = min(ke_p[m], N);
+    const int ks = clamp_bound(ks_p[m], N), ke = clamp_bound(ke_p[m], N);
     wave_select_dense<false>(scratch + (int64_t)ord * N, ks, ke, K, out + (int64_t)m * K, hist_all[w], lane);
 }
 // beyond FBR flagged rows: one wave per row, own scratch row
@@ -527,7 +527,7 @@ __global__ __launch_bounds__(256) void fallback_kernel(const int* __restrict__ f
     for (int ord = FBR + gw; ord < nf; ord += gridDim.x * 4) {
         const int m = flag[ord];
         if (nfb && lane == 0) atomicAdd(nfb, 1);
-        const int ks = max(ks_p[m], 0), ke = min(ke_p[m], N);
+        const int ks = clamp_bound(ks_p[m], N), ke = clamp_bound(ke_p[m], N);
         const QW qw = load_qw(m, Q, W);
         for (int c0 = ks; c0 < ke; c0 += 32) {
             const int tok = min(c0 + lane % 32, ke - 1);

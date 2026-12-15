@@ -106,7 +106,10 @@ void scan_kernel(const fp8* __restrict__ Q_ptr, const fp8* __restrict__ K_ptr, c
         if (m < M) { const int a = ks_ptr[m], b = ke_ptr[m]; lo = min(lo, a); hi = max(hi, b); max_ks = max(max_ks, a); min_ke = min(min_ke, b); }
     }
     lo = __builtin_amdgcn_readfirstlane(max(lo, 0)); hi = __builtin_amdgcn_readfirstlane(min(hi, NT));
-    max_ks = __builtin_amdgcn_readfirstlane(max_ks); min_ke = __builtin_amdgcn_readfirstlane(min(min_ke, NT));
+    // both clamped into [0, NT], so max_ks - lo + STAGE_TOK - 1 and min_ke - lo below cannot
+    // overflow int32
+    max_ks                = __builtin_amdgcn_readfirstlane(min(max_ks, NT));
+    min_ke                = __builtin_amdgcn_readfirstlane(clamp_bound(min_ke, NT));
     const bool empty = (lo >= hi);
     lo = empty ? 0 : (lo & ~(TILE_N - 1));
     const int num_tiles   = empty ? 0 : MQA_TOPK_CDIV(hi - lo, STAGE_TOK);   // stages
