@@ -28,9 +28,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
-
-from .aot_launch import aot_factory
 
 # gemm_a8w8_mxfp8_bpreshuffle's gfx950 scales per w_scale block (row-major 1x32
 # x_scale; 1x32 or 32x32 w_scale), defined next to its tune pipelines;
