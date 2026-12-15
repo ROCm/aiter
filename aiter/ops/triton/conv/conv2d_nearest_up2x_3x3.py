@@ -6,6 +6,7 @@ import triton
 
 from aiter.ops.triton._triton_kernels.conv.conv2d_nearest_up2x_3x3 import (
     _conv2d_nearest_up2x_3x3_kernel,
+    _fold_up2x_kernel,
 )
 from aiter.ops.triton.conv._prepack import _get_or_make_pack, _LRUPackCache
 from aiter.ops.triton.utils.conv_config_utils import format_shape_key, get_conv_config
@@ -21,23 +22,14 @@ _PACK_CACHE_UP2X = _LRUPackCache()
 def _fold_up2x_weight(weight: torch.Tensor, _block: int = 0) -> torch.Tensor:
     """(K, C, 3, 3) -> (4, K, 4, C): per output phase (a, b), the 2x2 weights
     w[phase, k, 2 * dr + dc, c] on the input. Summed in fp32, rounded once."""
-    w = weight.float()
-    # Rows of phase a = 0 read input rows (p - 1, p), of a = 1 rows (p, p + 1).
-    rows = (
-        torch.stack((w[:, :, 0], w[:, :, 1] + w[:, :, 2]), dim=2),
-        torch.stack((w[:, :, 0] + w[:, :, 1], w[:, :, 2]), dim=2),
-    )
-    phases = []
-    for r in rows:
-        for b in range(2):
-            if b == 0:
-                cols = (r[..., 0], r[..., 1] + r[..., 2])
-            else:
-                cols = (r[..., 0] + r[..., 1], r[..., 2])
-            phases.append(torch.stack(cols, dim=-1))  # (K, C, 2, 2)
-    folded = torch.stack(phases)  # (4, K, C, 2, 2)
     K, C = weight.shape[:2]
-    return folded.reshape(4, K, C, 4).permute(0, 1, 3, 2).to(weight.dtype).contiguous()
+    folded = torch.empty((4, K, 4, C), device=weight.device, dtype=weight.dtype)
+    if K * C:
+        block = 256
+        _fold_up2x_kernel[(triton.cdiv(K * C, block),)](
+            weight, folded, C, K, *weight.stride(), BLOCK=block, num_warps=4
+        )
+    return folded
 
 
 def conv2d_nearest_up2x_3x3(
@@ -63,7 +55,7 @@ def conv2d_nearest_up2x_3x3(
         x (torch.Tensor): Input (N, C, H, W), NCHW with a contiguous last dim.
             fp16 or bf16.
         weight (torch.Tensor): (K, C, 3, 3), same dtype as x.
-        bias (Optional[torch.Tensor]): K elements, same dtype as x.
+        bias (Optional[torch.Tensor]): K contiguous elements, same dtype as x.
 
     Returns:
         torch.Tensor: Contiguous output (N, K, 2H, 2W), dtype of x.
@@ -94,7 +86,7 @@ def conv2d_nearest_up2x_3x3(
         assert bias.numel() == K, f"bias must have {K} elements, got {bias.numel()}"
         assert bias.dtype == x.dtype, f"dtype mismatch: {bias.dtype} vs {x.dtype}"
         assert bias.device == x.device, "bias must be on the device of x"
-        bias = bias.contiguous()
+        assert bias.is_contiguous(), "bias must be contiguous"
     for size in (N * x.stride(0), 16 * K * C, N * K * 4 * H * W):
         assert size < 2**31, "tensors must fit in int32 element offsets"
 

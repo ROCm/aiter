@@ -6,6 +6,59 @@ import triton.language as tl
 
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
+_fold_up2x_repr = make_kernel_repr("_fold_up2x_kernel", ["BLOCK", "num_warps"])
+
+
+@triton.jit(repr=_fold_up2x_repr)
+def _fold_up2x_kernel(
+    W, Folded, C, K, stride_k, stride_c, stride_r, stride_s, BLOCK: tl.constexpr
+):
+    """Fold nine taps into four 2x2 filters per (output, input) channel pair."""
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < K * C
+    k = idx // C
+    c = idx % C
+    src = W + k.to(tl.int64) * stride_k + c.to(tl.int64) * stride_c
+    # Adjacent upsampled rows and columns share a pixel. Sum rows first,
+    # then columns in fp32 and round only on the store.
+    w00 = tl.load(src, mask, 0.0).to(tl.float32)
+    w01 = tl.load(src + stride_s, mask, 0.0).to(tl.float32)
+    w02 = tl.load(src + 2 * stride_s, mask, 0.0).to(tl.float32)
+    src += stride_r
+    w10 = tl.load(src, mask, 0.0).to(tl.float32)
+    w11 = tl.load(src + stride_s, mask, 0.0).to(tl.float32)
+    w12 = tl.load(src + 2 * stride_s, mask, 0.0).to(tl.float32)
+    src += stride_r
+    w20 = tl.load(src, mask, 0.0).to(tl.float32)
+    w21 = tl.load(src + stride_s, mask, 0.0).to(tl.float32)
+    w22 = tl.load(src + 2 * stride_s, mask, 0.0).to(tl.float32)
+
+    top0, top1, top2 = w00 + w10, w01 + w11, w02 + w12
+    bot0, bot1, bot2 = w10 + w20, w11 + w21, w12 + w22
+    # Layout [phase, K, 4, C], with phase = 2 * row parity + column parity.
+    dst = Folded + k * 4 * C + c
+    step = 4 * K * C
+    tl.store(dst, w00, mask)
+    tl.store(dst + C, w01 + w02, mask)
+    tl.store(dst + 2 * C, bot0, mask)
+    tl.store(dst + 3 * C, bot1 + bot2, mask)
+    dst += step
+    tl.store(dst, w00 + w01, mask)
+    tl.store(dst + C, w02, mask)
+    tl.store(dst + 2 * C, bot0 + bot1, mask)
+    tl.store(dst + 3 * C, bot2, mask)
+    dst += step
+    tl.store(dst, top0, mask)
+    tl.store(dst + C, top1 + top2, mask)
+    tl.store(dst + 2 * C, w20, mask)
+    tl.store(dst + 3 * C, w21 + w22, mask)
+    dst += step
+    tl.store(dst, top0 + top1, mask)
+    tl.store(dst + C, top2, mask)
+    tl.store(dst + 2 * C, w20 + w21, mask)
+    tl.store(dst + 3 * C, w22, mask)
+
+
 _conv2d_nearest_up2x_3x3_repr = make_kernel_repr(
     "_conv2d_nearest_up2x_3x3_kernel",
     [

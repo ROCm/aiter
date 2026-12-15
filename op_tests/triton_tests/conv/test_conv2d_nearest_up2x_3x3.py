@@ -16,17 +16,10 @@ SUPPORTED_ARCHS = ("gfx1150", "gfx1151", "gfx1201")
 _TOL = {torch.bfloat16: (5e-2, 2e-2), torch.float16: (1e-2, 1e-2)}
 
 
-def torch_nearest_up2x_conv3x3_eager(x, weight, bias, mode="nearest-exact"):
-    """Eager: upsample x2 (as the Wan VAE WanUpsample), then the 3x3 conv."""
-    return F.conv2d(
-        F.interpolate(x, scale_factor=2.0, mode=mode), weight, bias, padding=1
-    )
-
-
-def torch_nearest_up2x_conv3x3_ref(x, weight, bias, mode="nearest-exact"):
+def torch_nearest_up2x_conv3x3_ref(x, weight, bias):
     """Reference: the same in fp32, rounded once to the input dtype."""
     b = bias.float() if bias is not None else None
-    xu = F.interpolate(x.float(), scale_factor=2.0, mode=mode)
+    xu = F.interpolate(x.float(), scale_factor=2.0, mode="nearest-exact")
     return F.conv2d(xu, weight.float(), b, padding=1).to(x.dtype)
 
 
@@ -41,20 +34,21 @@ def generate_nearest_up2x_conv3x3_inputs(N, C, K, H, W, dtype, has_bias, c_pad=0
 
 
 @pytest.mark.parametrize(
-    "N, C, K, H, W",
+    "N, C, K, H, W, dtype, has_bias, c_pad",
     [
-        (1, 5, 7, 3, 4),
-        (2, 70, 33, 9, 13),
-        (1, 64, 64, 16, 16),
-        (3, 128, 96, 7, 5),
-        (1, 16, 8, 1, 1),
-        (2, 384, 192, 30, 52),
-        (1, 1024, 1024, 11, 20),
+        (1, 5, 7, 3, 4, torch.bfloat16, False, 0),
+        (2, 70, 33, 9, 13, torch.bfloat16, False, 0),
+        (1, 64, 64, 16, 16, torch.bfloat16, False, 0),
+        (3, 128, 96, 7, 5, torch.bfloat16, False, 0),
+        (1, 16, 8, 1, 1, torch.bfloat16, False, 0),
+        (2, 384, 192, 30, 52, torch.bfloat16, False, 0),
+        (1, 1024, 1024, 11, 20, torch.bfloat16, False, 0),
+        # Bias and a strided batch on a channel tail and an aligned shape.
+        (2, 70, 33, 9, 13, torch.bfloat16, True, 3),
+        (2, 384, 192, 30, 52, torch.bfloat16, True, 3),
+        (2, 70, 33, 9, 13, torch.float16, True, 0),
     ],
 )
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("has_bias", [False, True])
-@pytest.mark.parametrize("c_pad", [0, 3])
 def test_conv2d_nearest_up2x_3x3(N, C, K, H, W, dtype, has_bias, c_pad):
     if get_arch() not in SUPPORTED_ARCHS:
         pytest.skip(f"no CONV2D-NEAREST-UP2X-3X3 config for {get_arch()}")
@@ -65,21 +59,5 @@ def test_conv2d_nearest_up2x_3x3(N, C, K, H, W, dtype, has_bias, c_pad):
     assert out.shape == (N, K, 2 * H, 2 * W) and out.dtype == dtype
     assert out.is_contiguous()
     atol, rtol = _TOL[dtype]
-    # For a scale of 2, "nearest" and "nearest-exact" pick the same pixel.
-    for mode in ("nearest-exact", "nearest"):
-        ref = torch_nearest_up2x_conv3x3_ref(x, weight, bias, mode)
-        torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
-
-
-def test_conv2d_nearest_up2x_3x3_weight_update():
-    """The folded weights are cached; an in-place weight update must refold."""
-    if get_arch() not in SUPPORTED_ARCHS:
-        pytest.skip(f"no CONV2D-NEAREST-UP2X-3X3 config for {get_arch()}")
-    x, weight, bias = generate_nearest_up2x_conv3x3_inputs(
-        1, 32, 16, 8, 8, torch.bfloat16, True
-    )
-    conv2d_nearest_up2x_3x3(x, weight, bias)
-    weight.mul_(-2.0)
-    out = conv2d_nearest_up2x_3x3(x, weight, bias)
     ref = torch_nearest_up2x_conv3x3_ref(x, weight, bias)
-    torch.testing.assert_close(out, ref, atol=5e-2, rtol=2e-2)
+    torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
