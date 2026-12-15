@@ -762,7 +762,6 @@ def replayed_entry(name: str, **declared):
             finally:
                 local.call = outer
 
-        call.__wrapped_entry__ = name
         _wrapped[name] = call
         return call
 
@@ -816,7 +815,6 @@ def replayed_instance(name: str, **declared):
                 not attr.startswith("_") or attr == "__call__"
             ):
                 setattr(cls, attr, make(value))
-        cls.__wrapped_entry__ = name
         _wrapped[name] = cls
         return cls
 
