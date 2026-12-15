@@ -41,6 +41,16 @@ neighbour, and both must see the same packets of every source to write the
 same bits. That also needs ``B`` and ``h`` to be whole scale groups (32 B), so
 both ranks quantize the same groups.
 
+**Prefetch** (reduce-scatter). A tile's input loads go out before the
+previous tile's pushes, and its packets are quantized into a second LDS pack
+buffer between those pushes and the previous tile's poll. ``vmcnt`` retires in
+order, so the quantize waits for the loads only, while the poll's first wait
+also covers the acknowledgement of this wave's own pushes; the quantize now
+runs inside that wait instead of before the pushes. A block with one tile has
+nothing to overlap, and its prefetch of the tile past its last only adds
+latency, so ``prefetch=False`` builds the unpipelined kernel, which the host
+launches when no block has a second tile.
+
 **Inbox.** One inbox and one colour array serve every kernel an engine
 builds, whatever its op, codec or halo variant. The inbox is ``BUFFERS``
 regions. Each region has one slot per (source, block), sized for the widest
@@ -52,12 +62,14 @@ consecutive slots. Block-major slots, which interleave the sources, made the
 kernels slower. The fanout runs at the rate the fabric takes pushes, and that 
 rate drops when the slots of the sources interleave.
 
-Why three regions suffice. Per block, a round is: pack, push, poll and re-arm.
+Why three regions suffice. Per block, a round is: push, poll and re-arm (the
+all-gather packs round ``r`` before its push, the reduce-scatter packs round
+``r + 1`` between the push and the poll of ``r``).
 A peer finishes round ``r`` only with our push of ``r``, so it pushes
 ``r + 3`` (our region of ``r`` again) only after it has our push of ``r + 2``.
 We issue that push after the poll of ``r + 1``, whose ``vmcnt(0)``
 (``lamport_rearm_dwords``) drains our re-arm of ``r``. Across the waves of a
-block the order holds through the barrier after each pack: the wave that
+block the order holds through the barrier before each push: the wave that
 pushes ``r + 2`` passes it only once every wave has finished round ``r + 1``'s
 poll. Across launches, the kernel boundary orders a launch's last round
 before the next launch's first.
@@ -127,6 +139,9 @@ RS_AG_CODECS = ("bf16", "int4", "int5", "int6", "int8", "raw")
 RS_CODECS = tuple(c for c in RS_AG_CODECS if c != "raw")
 # Inbox regions; see the module docstring.
 BUFFERS = 3
+# LDS pack buffers per op: the reduce-scatter packs the next tile while the
+# current one is in flight (module docstring, Prefetch).
+PACK_BUFFERS = {"rs": 2, "ag": 1}
 # World sizes whose fanout runs peer-major.
 PEER_MAJOR_WORLDS = (8,)
 # Every byte of an armed inbox.
@@ -215,10 +230,16 @@ def inbox_bytes(world_size: int, grid: int, block: int) -> int:
     return BUFFERS * int(grid) * int(world_size) * slot_i32(world_size, block) * 4
 
 
-def lds_bytes(world_size: int, block: int, codec: str) -> int:
-    """LDS of one workgroup: a packed slice per (peer, rank-atom)."""
+def lds_bytes(world_size: int, block: int, codec: str, op: str = "rs") -> int:
+    """LDS of one workgroup of *op*: a packed slice per (peer, rank-atom) per
+    pack buffer. The default, the reduce-scatter's, bounds both ops."""
     c = rs_ag_codec(codec, block)
-    return (int(world_size) - 1) * rank_atoms_of(world_size) * c.rank_tile_bytes
+    return (
+        PACK_BUFFERS[op]
+        * (int(world_size) - 1)
+        * rank_atoms_of(world_size)
+        * c.rank_tile_bytes
+    )
 
 
 def grain_bytes(codec: str) -> int:
@@ -250,6 +271,7 @@ def make_quick_rs_ag_kernel(
     block: int = 256,
     own_via_codec: bool = False,
     stacked: bool = False,
+    prefetch: bool = True,
 ):
     """Build the reduce-scatter (``op="rs"``) or all-gather (``op="ag"``)
     kernel of *rank*, and return its spec (``launch`` and geometry).
@@ -264,6 +286,10 @@ def make_quick_rs_ag_kernel(
     each, and segment ``s`` of rank ``r`` goes to ``(s * N + r) * aux_bytes``
     of the output, as sglang's ``QuickRsAg.all_gather`` of an ``(n, S, H)``
     block. Every segment must be a whole number of 16 B lanes.
+
+    *prefetch* (reduce-scatter): pipeline the tiles of a block (module
+    docstring, Prefetch); without it every tile loads, packs, pushes and
+    polls in turn, with one pack buffer.
     """
     if op not in OPS:
         raise ValueError(f"op must be one of {OPS}, got {op!r}")
@@ -302,12 +328,15 @@ def make_quick_rs_ag_kernel(
     stripes = fanout_stripes(c.n_sectors, min(8, quads_per_block // n_push))
     slot = slot_i32(world_size, block)
     pack_rows = n_push * rank_atoms
-    PackStorage = make_pack_storage(pack_rows * c.rank_tile_i32)
+    prefetch = bool(prefetch) and op == "rs"
+    n_pack = PACK_BUFFERS[op] if prefetch else 1
+    PackStorage = make_pack_storage(n_pack * pack_rows * c.rank_tile_i32)
     # Names the kernel symbol, so every variant's binary has its own.
     tag = (
         f"{op}_{SCALE_CODEC_TAG}_ws{world_size}_r{self_rank}_g{grid}_{codec}_b{block}"
         + ("_ownq" if own_via_codec else "")
         + ("_stacked" if stacked else "")
+        + ("_nopf" if op == "rs" and not prefetch else "")
     )
 
     @flyc.kernel(known_block_size=[block, 1, 1], name=f"quick_rs_ag_{tag}")
@@ -339,11 +368,19 @@ def make_quick_rs_ag_kernel(
         quad_id, lane_in_quad = fx.idx2crd(tid, quad_layout).unpack()
         scale_slot, pair_in_slot = scale_slot_of(tid, block)
 
-        # Packet (peer j, rank-atom k) is row k + j * rank_atoms; a scalar row
-        # (``lds_write_packet``) decodes to the same (k, j).
+        # Packet (peer j, rank-atom k) of pack buffer h is row
+        # k + j * rank_atoms + h * pack_rows; a scalar row
+        # (``lds_write_packet``) decodes to the same (k, j, h).
         pack_layout = fx.make_layout(
-            ((rank_atoms, n_push), c.rank_tile_i32),
-            ((c.rank_tile_i32, rank_atoms * c.rank_tile_i32), 1),
+            ((rank_atoms, n_push, n_pack), c.rank_tile_i32),
+            (
+                (
+                    c.rank_tile_i32,
+                    rank_atoms * c.rank_tile_i32,
+                    pack_rows * c.rank_tile_i32,
+                ),
+                1,
+            ),
         )
         # The inbox: (region, source, block) slots of the widest codec, each
         # holding this codec's rank-atom packets.
@@ -481,12 +518,13 @@ def make_quick_rs_ag_kernel(
                 if is_leader:
                     fx.memref_store(scale, pack, (fx.Int32(row), esc_i32))
 
-        def _fanout(buf):
-            """Push the staged slices to every peer's slot for this rank in
-            region *buf*. No drain and no flag: the words are the flag."""
+        def _fanout(buf, half):
+            """Push the slices staged in pack buffer *half* to every peer's
+            slot for this rank in region *buf*. No drain and no flag: the
+            words are the flag."""
 
             def _lds_ptr(j, k, vec_idx):
-                coord = ((fx.Int32(k), j), vec_idx)
+                coord = ((fx.Int32(k), j, half), vec_idx)
                 return smem_ptr + fx.get_scalar(fx.crd2idx(coord, pack_layout))
 
             def _wire(k, vec_idx):
@@ -608,25 +646,71 @@ def make_quick_rs_ag_kernel(
         # Every wave has its colour before thread 0 can store the next one.
         gpu.barrier()
 
-        for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
-            tile = bid + i * n_blocks
-            if const_expr(op == "rs"):
-                atoms = [
+        if const_expr(op == "rs"):
+
+            def _load_tile(tile):
+                """Every destination's slice of *tile*, in the codec's
+                arithmetic. Past the last tile the bounded views read 0."""
+                return [
                     [_to_math(loads[d](tile, k)) for k in range_constexpr(rank_atoms)]
                     for d in range_constexpr(world_size)
                 ]
-                _lds_free()
+
+            def _pack(atoms, half):
+                """Quantize the peers' slices of *atoms* into pack buffer *half*."""
                 for j, dest in enumerate(push_peers):
                     for k in range_constexpr(rank_atoms):
                         words, scale, lead = _quant(atoms[dest][k])
-                        _write_packet(j * rank_atoms + k, words, scale, lead)
-                gpu.barrier()
-                _fanout(color)
-                polled = _recv(color)
-                reduced = _reduce(atoms[self_rank], polled)
-                for k in range_constexpr(rank_atoms):
-                    store_out(tile, k, _to_hbm(reduced[k]))
+                        row = half * fx.Int32(pack_rows) + fx.Int32(j * rank_atoms + k)
+                        _write_packet(row, words, scale, lead)
+
+            if const_expr(prefetch):
+                # The block's first tile, packed into buffer 0; tile i is in
+                # buffer i % 2.
+                first = _load_tile(bid)
+                _pack(first, fx.Int32(0))
+                own = first[self_rank]
+
+                for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
+                    tile = bid + i * n_blocks
+                    half = i & fx.Int32(1)
+                    # Every wave's packets of this tile are in buffer ``half``,
+                    # and every wave's pushes of the previous tile have read the
+                    # other buffer.
+                    _lds_free()
+                    # The next tile's loads go out before this tile's pushes, so
+                    # quantizing them waits for the loads only (module docstring,
+                    # Prefetch).
+                    nxt = _load_tile(tile + n_blocks)
+                    _fanout(color, half)
+                    nhalf = fx.Int32(1) - half
+                    _pack(nxt, nhalf)
+                    polled = _recv(color)
+                    reduced = _reduce(own, polled)
+                    for k in range_constexpr(rank_atoms):
+                        store_out(tile, k, _to_hbm(reduced[k]))
+                    own = nxt[self_rank]
+                    color = _next_buf(color)
             else:
+                # One tile at a time: load, pack, push, poll, reduce.
+                for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
+                    tile = bid + i * n_blocks
+                    atoms = _load_tile(tile)
+                    # Every wave's pushes of the previous tile have read the
+                    # pack buffer.
+                    _lds_free()
+                    _pack(atoms, fx.Int32(0))
+                    gpu.barrier()
+                    _fanout(color, fx.Int32(0))
+                    polled = _recv(color)
+                    reduced = _reduce(atoms[self_rank], polled)
+                    for k in range_constexpr(rank_atoms):
+                        store_out(tile, k, _to_hbm(reduced[k]))
+                    color = _next_buf(color)
+
+        if const_expr(op == "ag"):
+            for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
+                tile = bid + i * n_blocks
                 own = [_to_math(load_in(tile, k)) for k in range_constexpr(rank_atoms)]
                 _lds_free()
                 own_dec = []
@@ -643,7 +727,7 @@ def make_quick_rs_ag_kernel(
                             _decode(words, _scale_from_word(c, scale, pair_in_slot))
                         )
                 gpu.barrier()
-                _fanout(color)
+                _fanout(color, fx.Int32(0))
                 polled = _recv(color)
                 for k in range_constexpr(rank_atoms):
                     if const_expr(stacked):
@@ -658,7 +742,7 @@ def make_quick_rs_ag_kernel(
                             _buffer_store(out_buf, offs_i32[src], _to_hbm(val))
                         else:
                             stores[src](tile, k, _to_hbm(val))
-            color = _next_buf(color)
+                color = _next_buf(color)
         if tid == 0:
             _store_color(color)
 
@@ -720,7 +804,7 @@ def make_quick_rs_ag_kernel(
         "super_tile": 1,
         "flags_bytes": 0,
         "data_bytes": inbox_bytes(world_size, grid, block),
-        "lds_bytes": lds_bytes(world_size, block, codec),
+        "lds_bytes": n_pack * (world_size - 1) * rank_atoms * c.rank_tile_bytes,
         "tile_bytes": chunk_bytes(world_size, block),
         "tile_fp16": chunk_bytes(world_size, block) // 2,
         "rank_tile_bytes": c.rank_tile_bytes,

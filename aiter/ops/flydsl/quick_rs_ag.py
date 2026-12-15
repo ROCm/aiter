@@ -80,6 +80,18 @@ _RESIDENCY_CODEC = {
 }
 
 
+def _rs_prefetch(codec: str, num_tiles: int, grid: int) -> bool:
+    """Whether a reduce-scatter of *num_tiles* tiles launches the pipelined
+    kernel.
+
+    It overlaps a block's next tile with its current one, which pays only at
+    the quantized levels: it hides the quantize. When no block has a second 
+    tile there is nothing to overlap, and its prefetch past the last tile only
+    adds latency.
+    """
+    return codec != "bf16" and num_tiles > grid
+
+
 def _codec_of(level: int) -> str:
     if level not in LEVEL_NAMES:
         raise ValueError(f"level must be one of {sorted(LEVEL_NAMES)}, got {level!r}")
@@ -192,7 +204,7 @@ class FlyQuickRsAg:
             self.grid = int(shared.item())
             inbox_flags, _ = resolve_inbox_flags(INBOX_MEMORY, world_size, link)
             self._specs = {}
-            first = self._spec("rs", codec, False)
+            first = self._spec("rs", codec, False, prefetch=codec != "bf16")
             # The one inbox and colour array every kernel shares.
             self._engine = _StEngine(
                 spec=first,
@@ -229,9 +241,14 @@ class FlyQuickRsAg:
     # ---- kernels -----------------------------------------------------------
 
     def _spec(
-        self, op: str, codec: str, own_via_codec: bool, stacked: bool = False
+        self,
+        op: str,
+        codec: str,
+        own_via_codec: bool,
+        stacked: bool = False,
+        prefetch: bool = True,
     ) -> dict:
-        key = (op, codec, own_via_codec, stacked)
+        key = (op, codec, own_via_codec, stacked, prefetch and op == "rs")
         spec = self._specs.get(key)
         if spec is None:
             spec = make_quick_rs_ag_kernel(
@@ -243,6 +260,7 @@ class FlyQuickRsAg:
                 block=self.block,
                 own_via_codec=own_via_codec,
                 stacked=stacked,
+                prefetch=prefetch,
             )
             self._specs[key] = spec
         return spec
@@ -316,15 +334,17 @@ class FlyQuickRsAg:
         stream = fx.Stream(torch.cuda.current_stream(self._device_index))
         for level in levels:
             codec = _codec_of(level)
-            variants = [("ag", codec, False, False)]
+            variants = [("ag", codec, False, False, False)]
             if level != RAW:
-                variants.append(("rs", codec, False, False))
-                if halo and codec != "bf16":
-                    variants.append(("rs", codec, True, False))
+                # Every reduce-scatter kernel a call can pick (_rs_prefetch).
+                for pf in (True, False) if codec != "bf16" else (False,):
+                    variants.append(("rs", codec, False, False, pf))
+                    if halo and codec != "bf16":
+                        variants.append(("rs", codec, True, False, pf))
             if stacked:
-                variants.append(("ag", codec, False, True))
-            for op, c, own_q, stk in variants:
-                spec = self._spec(op, c, own_q, stk)
+                variants.append(("ag", codec, False, True, False))
+            for op, c, own_q, stk, pf in variants:
+                spec = self._spec(op, c, own_q, stk, pf)
                 args = (
                     fx.Int64(0),
                     fx.Int64(0),
@@ -422,7 +442,13 @@ class FlyQuickRsAg:
                 f"out must be {(s + halo_rows, hidden)}, got {tuple(out.shape)}"
             )
         dst = self._output_of(full, out)
-        spec = self._spec("rs", codec, halo_rows > 0 and codec != "bf16")
+        num_tiles = -(-(block_bytes + halo_bytes) // self.chunk_bytes)
+        spec = self._spec(
+            "rs",
+            codec,
+            halo_rows > 0 and codec != "bf16",
+            prefetch=_rs_prefetch(codec, num_tiles, self.grid),
+        )
         self._launch(
             spec,
             full,
