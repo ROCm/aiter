@@ -1133,3 +1133,14 @@ def test_a_dead_naming_worker_fails_each_m_of_its_batch(monkeypatch):
     named = call_replay._name_points([1, 2])
     assert sorted(named) == [1, 2]
     assert all(r["fatal"] and "M=[1, 2]" in r["error"] for r in named.values())
+
+
+def test_a_replay_s_job_count_is_capped_like_its_default(monkeypatch):
+    """The replay slots of a host are counted with _MAX_WORKERS each."""
+    from aiter.aot.flydsl import aot_warm_up
+
+    monkeypatch.delenv("AITER_MAX_JOBS", raising=False)
+    monkeypatch.setenv(aot_warm_up._JOBS_ENV, "1000")
+    assert aot_warm_up._workers() == aot_warm_up._MAX_WORKERS
+    monkeypatch.setenv(aot_warm_up._JOBS_ENV, "3")
+    assert aot_warm_up._workers() == 3

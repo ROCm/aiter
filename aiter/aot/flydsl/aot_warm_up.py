@@ -440,7 +440,8 @@ def _workers() -> int:
     it may; this one runs beside the process that waits for it, the other
     ranks loading their weights and whatever else the host serves, so it
     takes half of the CPUs this process may use, at most ``_MAX_WORKERS``.
-    ``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count;
+    ``AITER_FLYDSL_AOT_WARM_UP_JOBS`` names another count, also at most
+    ``_MAX_WORKERS`` (the replay slots are counted with it);
     ``AITER_MAX_JOBS``, where it is lower, still bounds it."""
     try:
         cpus = len(os.sched_getaffinity(0))
@@ -453,7 +454,7 @@ def _workers() -> int:
         except (KeyError, ValueError):
             continue
         if value > 0:
-            workers = min(workers, value) if bound else value
+            workers = min(workers, value) if bound else min(value, _MAX_WORKERS)
     return max(1, workers)
 
 
