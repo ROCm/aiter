@@ -3323,12 +3323,13 @@ _DRAFT_LARGE_TUNE_LAYOUTS = {V41_FLASH_EP8_DRAFT_LAYOUT: V41_FLASH_EP8_LAYOUT}
 # (_tune_v41_flash_ep8_small): bucket -> group -> field -> value. Every knob is rank-local, so the outputs are those of
 # the tune without the table, bit for bit, and ranks of a launch may pick different buckets.
 #   - en_order 7 from 16 to 256 tokens: an expert's m-tiles read each weight tile together;
-#   - A8W4 only, at 256 and 512 tokens: the hot-expert knobs of _EP8_SMALL_HOT without its en_order (n_major 2, flat
-#     FP8 combine loads, wide FP8 stores).
+#   - at 256 and 512 tokens: the hot-expert knobs of _EP8_SMALL_HOT without its en_order (n_major 2, flat FP8 combine
+#     loads, wide FP8 stores). A4W4 measured on gfx950 (8 ranks, MTPR 512): zipf 4-5% at 256 and 14-15% at 512
+#     tokens a rank, uniform unchanged.
 _K3_EP8_SMALL_KNOBS = {
     bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128, 256)
 }
-_K3_EP8_A8W4_SMALL_KNOBS = {
+_K3_EP8_HOT_SMALL_KNOBS = {
     bucket: {
         "fused_stage1": {"n_major": 2},
         "fused_stage2": _EP8_SMALL_HOT["fused_stage2"],
@@ -3337,16 +3338,12 @@ _K3_EP8_A8W4_SMALL_KNOBS = {
 }
 
 
-def _tune_kimi_k3_ep8_small(
-    config: MegaMoEConfig, bucket: int, quant: str
-) -> MegaMoEConfig:
+def _tune_kimi_k3_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """EP8 Kimi-K3 small-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4: the EP8
-    V4.1-Flash tune with _K3_EP8_SMALL_KNOBS (and _K3_EP8_A8W4_SMALL_KNOBS for A8W4)."""
+    V4.1-Flash tune with _K3_EP8_SMALL_KNOBS and _K3_EP8_HOT_SMALL_KNOBS."""
     config = _tune_v41_flash_ep8_small(config, bucket)
     config = _with_bucket_knobs(config, _K3_EP8_SMALL_KNOBS.get(bucket))
-    if quant == "a8w4":
-        config = _with_bucket_knobs(config, _K3_EP8_A8W4_SMALL_KNOBS.get(bucket))
-    return config
+    return _with_bucket_knobs(config, _K3_EP8_HOT_SMALL_KNOBS.get(bucket))
 
 
 def _tune_kimi_k3_ep8_large(
@@ -3448,7 +3445,7 @@ def _fused_config(
     elif layout == M31_EP4_LAYOUT:
         config = _tune_m31_ep4_small(config, bucket)
     elif layout == K3_EP8_LAYOUT:
-        config = _tune_kimi_k3_ep8_small(config, bucket, quant)
+        config = _tune_kimi_k3_ep8_small(config, bucket)
     if quant == "a4w4":
         config = _tune_a4w4_small(config, layout, bucket)
     elif layout == V41_FLASH_EP8_LAYOUT:
