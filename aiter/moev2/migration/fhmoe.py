@@ -453,6 +453,17 @@ def run(call):
     return LOCAL.run({**call, **_OP_DEFAULTS}, q_dtype_a=q_dtype_a, config_file=table)
 
 
+def tuned_tables(call):
+    """The legacy tuned tables `fhmoe_` reads for the call (`paths.Path.tuned_tables`):
+    the dedicated table's, or where `config_file` gives none, the main table's."""
+    try:
+        table = config_file(call, GateMode(call["gate_mode"]))
+    except (NotImplementedError, ValueError):
+        # `run` raises, after its own checks; no table is read.
+        return paths.FHMOE
+    return paths.FMOE if table is None else paths.FHMOE
+
+
 # AITER_MOEV2=fhmoe until tests/moe_dispatch/gpu_differential.py passes on an arch.
 PATH = paths.Path(
     NAME,
@@ -464,6 +475,6 @@ PATH = paths.Path(
     segments=SEGMENTS,
     supported_archs=frozenset(ARCHS),
     takes=takes,
-    tuned_tables=paths.FHMOE,
+    tuned_tables=tuned_tables,
 )
 paths.register(PATH)

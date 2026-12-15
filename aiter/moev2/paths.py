@@ -119,8 +119,9 @@ class Path:
     the engine does not run.
     `tuned_tables`: the legacy tuned tables that the legacy code reads, and v2 reads
     converted, for the calls the path takes: `FMOE` (`AITER_CONFIG_FMOE` and the tables
-    read with it), `FHMOE` (`AITER_CONFIG_FHMOE`), or None (none: the path is never
-    handed back to the legacy code over a tuned table, `_unless_handed_back`).
+    read with it), `FHMOE` (`AITER_CONFIG_FHMOE`), None (none: the path is never
+    handed back to the legacy code over a tuned table, `_unless_handed_back`), or a
+    function giving one of them for a call (a path whose calls read either).
     """
 
     name: str
@@ -135,12 +136,16 @@ class Path:
     why_not: Callable[[Mapping], str | None] | None = None
     takes: Callable[[object], bool] | None = None
     resolve: Callable[[Mapping], object] | None = None
-    tuned_tables: str | None = FMOE
+    tuned_tables: str | Callable[[Mapping], str] | None = FMOE
 
     def __post_init__(self):
         if self.entry not in ENTRIES:
             raise ValueError(f"unknown entry {self.entry!r}; known: {ENTRIES}")
-        if self.tuned_tables not in (FMOE, FHMOE, None):
+        if not callable(self.tuned_tables) and self.tuned_tables not in (
+            FMOE,
+            FHMOE,
+            None,
+        ):
             raise ValueError(
                 f"unknown tuned_tables {self.tuned_tables!r}; known: {FMOE}, {FHMOE}, None"
             )
@@ -390,10 +395,11 @@ _warned_legacy_tables = set()
 _warned_stale = set()
 
 
-def _reads_limit_table(path, call) -> bool:
+def _reads_limit_table(path, call, tables) -> bool:
     """The legacy code reads its swiglu_limit table for the call
-    (`tuned_table.limit_tag_of`): only `fused_moe_` calls, without a dedicated table."""
-    if call is None or path.entry != "op" or path.tuned_tables != FMOE:
+    (`tuned_table.limit_tag_of`; `tables`: the call's `Path.tuned_tables`): only
+    `fused_moe_` calls, without a dedicated table."""
+    if call is None or path.entry != "op" or tables != FMOE:
         return False
     from aiter import ActivationType, QuantType
 
@@ -414,18 +420,21 @@ def _reads_limit_table(path, call) -> bool:
 
 
 def _unless_handed_back(path, call=None):
-    """`path`, or None where the legacy code takes the call back: for a path that reads
-    tuned tables (`Path.tuned_tables`), a legacy tuned-table variable the legacy code
-    reads for the call is set (`envs.legacy_tuned_tables`; v2 does not read it), or a
-    converted tuned table v2 would read is stale; for a call that reads the swiglu_limit
-    table (`_reads_limit_table`), also its variable and its tables. Warns once for each.
-    Raises instead while `AITER_MOEV2_TUNED_TABLE` is set, which the legacy code does
-    not read."""
-    if path.tuned_tables is None:
+    """`path`, or None where the legacy code takes the call back: for a call that reads
+    tuned tables (`Path.tuned_tables`, the call's), a legacy tuned-table variable the
+    legacy code reads for the call is set (`envs.legacy_tuned_tables`; v2 does not read
+    it), or a converted tuned table v2 would read is stale; for a call that reads the
+    swiglu_limit table (`_reads_limit_table`), also its variable and its tables. Warns
+    once for each. Raises instead while `AITER_MOEV2_TUNED_TABLE` is set, which the
+    legacy code does not read."""
+    tables = path.tuned_tables
+    if callable(tables):
+        tables = tables(call)
+    if tables is None:
         return path
-    fhmoe = path.tuned_tables == FHMOE
+    fhmoe = tables == FHMOE
     legacy = envs.legacy_tuned_tables(fhmoe=fhmoe)
-    limited = _reads_limit_table(path, call)
+    limited = _reads_limit_table(path, call, tables)
     if limited and os.environ.get(envs.LEGACY_SWIGLU_LIMIT_TABLE, "").strip():
         legacy += (envs.LEGACY_SWIGLU_LIMIT_TABLE,)
     if legacy:

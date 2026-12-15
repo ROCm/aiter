@@ -898,6 +898,29 @@ def test_the_search_retries_bases_and_finalists_that_fail():
     }
 
 
+def test_a_wrong_output_is_a_correctness_failure_however_its_reason_is_wrapped():
+    import torch
+
+    from aiter.moev2.tuning import measure
+    from aiter.moev2.tuning.task import DEVICE_UNUSABLE
+
+    ref = torch.ones(4, 8)
+    assert measure.check_output(ref, ref) is None
+    for out in (torch.full_like(ref, float("nan")), torch.zeros_like(ref), -ref):
+        reason = measure.check_output(out, ref)
+        assert measure.correctness_failure(reason), reason
+        wrapped = f"rank 3: copy 1, graph: {reason}{DEVICE_UNUSABLE}"
+        assert measure.correctness_failure(wrapped)
+    assert measure.correctness_failure("declined: no segment runs it")
+    for reason in (
+        "RuntimeError: HIP out of memory",
+        "worker died",
+        "unsupported: no inputs",
+        "0 results for 2 plans",
+    ):
+        assert not measure.correctness_failure(reason), reason
+
+
 def test_the_search_times_near_ties_again_and_prefers_fewer_segments():
     from aiter.moev2.tuning import cli, search
     from aiter.moev2.tuning.measure import Result, Timing
@@ -933,16 +956,16 @@ def test_the_search_times_near_ties_again_and_prefers_fewer_segments():
     assert {s for s, _ in rivals.plans} == {spread[0].structure}
     assert all("timed again" not in o.notes for o in spread[1:])
 
-    # Timing again failing for all of them ranks them by their level-2 times, and says
-    # so: a warning in the log, a note on each, and the CLI's summary line.
+    # Timing again failing to run all of them ranks them by their level-2 times, and
+    # says so: a warning in the log, a note on each, and the CLI's summary line.
     def each_fails(task):
-        return [Result(f"mismatch: {i % 2}") for i in range(len(task.plans))]
+        return [Result(f"RuntimeError: {i % 2}") for i in range(len(task.plans))]
 
     for answer, why in (
         (lambda task: Result("worker died"), "worker died"),
         (lambda task: [Result("no copies")] * len(task.plans), "no copies"),
         (lambda task: [], "0 results for"),
-        (each_fails, "mismatch: 0; mismatch: 1"),
+        (each_fails, "RuntimeError: 0; RuntimeError: 1"),
     ):
         lines = []
         again = search.tune(
@@ -962,6 +985,46 @@ def test_the_search_times_near_ties_again_and_prefers_fewer_segments():
         assert cli._summary(again).endswith(f"({search.UNCONFIRMED_NOTE}: see above)")
     assert search.UNCONFIRMED_NOTE not in cli._summary(outcomes)
     assert cli._summary([]) == "no plan"
+
+    # A plan whose output is wrong timed again never ranks: with every near-tied plan
+    # wrong and nothing else left, no plan wins; of a mix, those that failed to run
+    # keep their level-2 times.
+    def wrong(task):
+        return [Result(f"copy 0, graph: mismatch: {i}") for i in range(len(task.plans))]
+
+    lines = []
+    fake = _FakeMeasure(e2e=even, rivals=wrong)
+    none = search.tune(problem, "a8w8_ptok", fake, every, log=lines.append)
+    assert all(o.rank is None for o in none) and cli._summary(none).startswith(
+        "no plan"
+    )
+    (rivals,) = [t for t in fake.tasks if isinstance(t, Rivals)]
+    tied = {s for s, _ in rivals.plans}
+    assert all(
+        o.reason.startswith("timed again: copy 0, graph: mismatch: ")
+        for o in none
+        if o.structure in tied
+    )
+    assert not any(line.startswith("WARNING") for line in lines)
+
+    def first_wrong(task):
+        return [
+            (
+                Result("mismatch: wrong")
+                if s == task.plans[0][0]
+                else Result("worker died")
+            )
+            for s, _ in task.plans
+        ]
+
+    fake = _FakeMeasure(e2e=even, rivals=first_wrong)
+    mixed = search.tune(problem, "a8w8_ptok", fake, every)
+    (rivals,) = [t for t in fake.tasks if isinstance(t, Rivals)]
+    wrong_one = next(o for o in mixed if o.structure == rivals.plans[0][0])
+    assert wrong_one.rank is None and wrong_one.reason == "timed again: mismatch: wrong"
+    ranked = [o for o in mixed if o.rank is not None]
+    assert len(ranked) == 2
+    assert all("worker died" in o.notes and "mismatch" not in o.notes for o in ranked)
 
     def first_fails(task):
         timing = Timing(100.0, 0.01, 10, "graph")

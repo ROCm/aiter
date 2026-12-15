@@ -29,9 +29,10 @@ each structure's fastest before any structure's second, and so on) are timed aga
 in turn (`task.Rivals`) and rank by that, ahead of the others (which keep their
 level-2 times); among those still within the margin of the fastest, fewer segments,
 then lower CoV, go first. A run failing that is left out (noted on its structure's
-result), and a structure left with no run is dropped with the reason; when the run
-fails for all of them, they rank by their level-2 times as above, with a warning in the
-log and `UNCONFIRMED_NOTE` on each of them (`unconfirmed`). A structure's
+result), and a structure left with no run is dropped with the reason; when none
+passes, the runs that failed to run rather than with a wrong output
+(`measure.correctness_failure`) rank by their level-2 times as above, with a warning
+in the log and `UNCONFIRMED_NOTE` on each of them (`unconfirmed`). A structure's
 first run in this order is its result, and the structures rank by it. A structure
 without level 1 whose only run is the current plan says so.
 
@@ -55,7 +56,7 @@ from ..segments.base import Params
 from ..segments.mxmoe import _is_mxfp4_inline_sort
 from .candidates import NO_FILTERS, plan_candidates, structures
 from .inputs import unsupported
-from .measure import deploy_mode
+from .measure import Result, correctness_failure, deploy_mode
 from .task import Rivals, Task
 
 
@@ -172,22 +173,25 @@ def _failed(reasons, what) -> str:
 DEFAULTS = Settings()
 
 CURRENT_NOTE = "the current plan"
-# On each near-tied plan when timing them again in turn failed for all of them: they
-# rank by their level-2 times, which do not settle a near-tie.
+# On each near-tied plan when timing them again in turn failed to run all of them:
+# they rank by their level-2 times, which do not settle a near-tie.
 UNCONFIRMED_NOTE = "near-tie unconfirmed"
 
 
-def retime_failed(results, count) -> str | None:
-    """Why timing `count` near-tied plans again in turn failed for all of them
-    (`results`: the rivals task's result, a list of `measure.Result` or one for the
-    whole task), or None when one passed."""
+def retime_failed(results, count) -> tuple:
+    """`(results, whole)` of timing `count` near-tied plans again in turn (`results`:
+    the rivals task's result, a list of `measure.Result` or one for the whole task): a
+    `Result` per plan, and when none passed, why those failing to run rather than with
+    a wrong output (`correctness_failure`) failed, which then keep their level-2 times;
+    None when one passed or every failure is a wrong output."""
     if not isinstance(results, list):
-        return results.reason
-    if len(results) != count:
-        return f"{len(results)} results for {count} plans"
+        results = [results] * count
+    elif len(results) != count:
+        results = [Result(f"{len(results)} results for {count} plans")] * count
     if any(r.ok for r in results):
-        return None
-    return "; ".join(dict.fromkeys(r.reason for r in results))
+        return results, None
+    reasons = [r.reason for r in results if not correctness_failure(r.reason)]
+    return results, "; ".join(dict.fromkeys(reasons)) or None
 
 
 def unconfirmed(count, whole, log) -> str:
@@ -520,29 +524,34 @@ def tune(problem, path, evaluate, settings=DEFAULTS, filters=NO_FILTERS, log=Non
             (results,) = evaluate([rivals])
             chosen = {id(r) for r in tied}
             rest = [r for r in runs if id(r) not in chosen]
-            whole = retime_failed(results, len(tied))
+            results, whole = retime_failed(results, len(tied))
+            kept = []
+            for run, result in zip(tied, results):
+                i, timing, combo, total = run
+                if result.ok:
+                    kept.append((i, result.e2e, combo, total))
+                    retimed[id(kept[-1])] = len(tied) - 1
+                    continue
+                if whole is not None and not correctness_failure(result.reason):
+                    kept.append(run)
+                    continue
+                failures.setdefault(i, ((timing, combo, total), result.reason))
+                if today == (i, combo):
+                    today, today_failed = None, today
+                    not_today = f"failed timed again: {result.reason}"
             if whole is not None:
-                note = unconfirmed(len(tied), whole, log)
-                for i in {r[0] for r in tied}:
+                note = unconfirmed(len(kept), whole, log)
+                for i in {r[0] for r in kept}:
                     notes[i].append(note)
-                kept = list(tied)
+            kept.sort(key=lambda r: r[1].median_us)
+            if kept:
+                fastest = kept[0][1].median_us
+                margin = max(settings.tie_rel * fastest, settings.tie_abs_us)
+                close = [r for r in kept if r[1].median_us <= fastest + margin]
+                close.sort(key=lambda r: (len(found[r[0]].structure), r[1].cov))
+                runs = close + kept[len(close) :] + rest
             else:
-                kept = []
-                for (i, timing, combo, total), result in zip(tied, results):
-                    if result.ok:
-                        kept.append((i, result.e2e, combo, total))
-                        retimed[id(kept[-1])] = len(tied) - 1
-                        continue
-                    failures.setdefault(i, ((timing, combo, total), result.reason))
-                    if today == (i, combo):
-                        today, today_failed = None, today
-                        not_today = f"failed timed again: {result.reason}"
-                kept.sort(key=lambda r: r[1].median_us)
-            fastest = kept[0][1].median_us
-            margin = max(settings.tie_rel * fastest, settings.tie_abs_us)
-            close = [r for r in kept if r[1].median_us <= fastest + margin]
-            close.sort(key=lambda r: (len(found[r[0]].structure), r[1].cov))
-            runs = close + kept[len(close) :] + rest
+                runs = rest
 
     best, order = {}, []
     for run in runs:

@@ -92,7 +92,7 @@ def _use(monkeypatch, files=None, mode=None):
 
 def _shipped(monkeypatch, path):
     table = tuned_table._user_file(str(path))[0]
-    monkeypatch.setattr(tuned_table, "_shipped", lambda: (table, "shipped"))
+    monkeypatch.setattr(tuned_table, "_shipped", lambda group=None: (table, "shipped"))
 
 
 def _kernel(found):
@@ -482,7 +482,13 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
         (configs / "tuned_fmoe.csv").write_text(f"{_HEADER}\n")
         sources(names)
         (configs / "model_configs" / "m_tuned_fhmoe.csv").write_text("x\n")
-        stale_main("m_tuned_fhmoe.csv .legacy merges it into its FHMoE")
+        # The FHMoE table is stale only for the calls that read it.
+        clear()
+        match = "m_tuned_fhmoe.csv .legacy merges it into its FHMoE"
+        with pytest.raises(ValueError, match=match):
+            tuned_table._shipped(tuned_table.FHMOE)
+        assert tuned_table.stale() == () and tuned_table._shipped()
+        assert "m_tuned_fhmoe.csv" in tuned_table.stale(fhmoe=True)[0]
     finally:
         clear()
 
@@ -510,7 +516,8 @@ def test_the_converted_shipped_tables_are_the_legacy_ones():
         False,
         tuned.FLYDSL_FALLBACK_TAG,
     )
-    shipped, _ = tuned_table._shipped()
+    groups = (tuned_table.MAIN, tuned_table.FHMOE)
+    shipped = tuned_table._combine([tuned_table._shipped(g)[0] for g in groups], groups)
     want = text_keys(main_columns, primary.items())
     want |= text_keys(dedicated_columns, dedicated.items())
     skipped = want.keys() - shipped.cells.keys()
@@ -759,6 +766,31 @@ def test_v2_hands_its_calls_back_while_legacys_variables_are_set(
     with caplog.at_level(logging.WARNING, logger="aiter"):
         assert paths._unless_handed_back(op, _op_call(swiglu_limit=7.0)) is None
     assert "AITER_CONFIG_FMOE_SWIGLU_LIMIT set" in caplog.text
+
+
+def test_a_legacy_table_variable_is_read_for_the_calls_of_its_table_only(
+    monkeypatch, tmp_path
+):
+    """AITER_CONFIG_FMOE names the main table and AITER_CONFIG_FHMOE the dedicated FHMoE
+    one; a call that reads the other table reads the shipped one, even while the file
+    named is missing (which the calls of its table raise for, as legacy does)."""
+    named = dict(zip(_FHMOE_HEADER.split(","), _FHMOE_FP8_ROW.split(",")))
+    table = _csv(tmp_path, "fhmoe.csv", [_FHMOE_FP8_ROW], _FHMOE_HEADER)
+    main, dedicated = _problem(_row()), convert.problem_of(named, "gfx950", 256, table)
+    shipped = {p: tuned_table.lookup(p).cells for p in (main, dedicated)}
+    for name, read, unread in (
+        ("AITER_CONFIG_FMOE", main, dedicated),
+        ("AITER_CONFIG_FHMOE", dedicated, main),
+    ):
+        monkeypatch.setenv(name, str(tmp_path / "missing.csv"))
+        AITER_CONFIGS.get_config_file.cache_clear()
+        _use(monkeypatch)
+        assert tuned_table.lookup(unread).cells == shipped[unread]
+        with pytest.raises(FileNotFoundError):
+            tuned_table.lookup(read)
+        monkeypatch.delenv(name)
+        AITER_CONFIGS.get_config_file.cache_clear()
+        _use(monkeypatch)
 
 
 def _legacy_table(tmp_path, rows, header=_HEADER):

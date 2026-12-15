@@ -97,21 +97,17 @@ def _write(path, rows, tag=None):
     return path
 
 
-def _v2(monkeypatch):
+def _v2(monkeypatch, fhmoe=False):
     power.convert(*_ARCH)
     monkeypatch.setenv("AITER_SELECT", "power")
     tuned.clear_cache()
-    return tuned_table._default()
+    return tuned_table._default(fhmoe)
 
 
 def _same_as_legacy(table, legacy):
-    """The main table's rows as legacy's (its FHMoE rows are the shipped ones)."""
+    """The main table's rows as legacy's."""
     cells, fallback, replaced = legacy
-    main = len(_COLUMNS)
-    fhmoe = {k: v for k, v in table.cells.items() if any(k[main:])}
-    shipped = tuned_table._shipped()[0]
-    assert fhmoe == {k: v for k, v in shipped.cells.items() if any(k[main:])}
-    held = {k: v for k, v in table.cells.items() if k not in fhmoe}
+    held = table.cells
     assert held.keys() <= cells.keys()
     skipped = cells.keys() - held.keys()
     assert {k: convert.cells(v) for k, v in held.items()} == {
@@ -203,7 +199,7 @@ def test_v2_lays_the_fhmoe_power_rows_over_the_fhmoe_table_as_legacy_does(
 
     columns = tuned.index_columns(True)
     latency = AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE
-    shipped = tuned_table._shipped()[0]
+    shipped = tuned_table._shipped(tuned_table.FHMOE)[0]
     rows = {
         tuned_table.legacy_key(columns, k): {**dict(zip(columns, k)), **r}
         for k, r in tuned.read_table(latency, columns, True)[0].items()
@@ -219,14 +215,11 @@ def test_v2_lays_the_fhmoe_power_rows_over_the_fhmoe_table_as_legacy_does(
         tuned_table.legacy_key(columns, k): convert.cells(v)
         for k, v in tuned.read_table(merged, columns, True)[0].items()
     }
-    table = _v2(monkeypatch)
-    main = len(_COLUMNS)
-    fhmoe = {k: convert.cells(v) for k, v in table.cells.items() if any(k[main:])}
+    table = _v2(monkeypatch, fhmoe=True)
+    fhmoe = {k: convert.cells(v) for k, v in table.cells.items()}
     assert fhmoe == {k: v for k, v in legacy.items() if k in shipped.cells}
     assert table.cells[key] == shipped.cells[other] != shipped.cells[key]
-    assert {k: v for k, v in table.cells.items() if not any(k[main:])} == {
-        k: v for k, v in shipped.cells.items() if not any(k[main:])
-    }
+    assert tuned_table._default() == tuned_table._shipped()[0]
 
 
 @pytest.mark.parametrize("tagged", [True, False], ids=["tag_column", "no_tag_column"])

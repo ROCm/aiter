@@ -90,6 +90,24 @@ def check_output(out, ref, err_ratio=ERR_RATIO, cos_tol=COS_TOL) -> str | None:
     return f"mismatch: error ratio {ratio:.4g} > {err_ratio}, cosine distance {cos:.4g} > {cos_tol}"
 
 
+# Phrases of the reasons `check_output` and `_verified` give: the plan's output is
+# wrong, or the plan does not run for the call. Callers prefix such a reason (copy,
+# mode, rank) or extend it, so it is matched anywhere in the reason.
+_CORRECTNESS = (
+    "non-finite output",
+    "non-finite reference",
+    "all-zero output",
+    "mismatch: ",
+    "declined: ",
+)
+
+
+def correctness_failure(reason) -> bool:
+    """Whether the failure `reason` is the plan's own (a wrong output or a decline),
+    not a failure to run or time it (an error, a lost worker or device)."""
+    return any(phrase in reason for phrase in _CORRECTNESS)
+
+
 def _clone(tensor):
     copy = tensor.clone()
     for tag in _TENSOR_TAGS:

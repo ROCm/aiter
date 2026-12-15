@@ -8,9 +8,9 @@ each legacy file's sha256; a converted table that no longer matches its legacy f
 a legacy file added, changed or removed, is stale (`stale`): the legacy entry points
 then take back the calls v2 would serve (`paths.route_to_v2`), and reading it raises
 (the conversion is rerun with `python tests/moe_dispatch/convert_tables.py --update`).
-The main and FHMoE tables and the AITER_FLYDSL_STAGE2_FP8=1 tables
-(`stage2_fp8_sources`, read apart by `stage2_fp8`, whatever the user's tables) are
-checked apart, each where v2 reads it.
+The main tables, the FHMoE table (read by the calls that name it, `_dedicated`) and the
+AITER_FLYDSL_STAGE2_FP8=1 tables (`stage2_fp8_sources`, read apart by `stage2_fp8`,
+whatever the user's tables) are checked apart, each where v2 reads it.
 
 The user's tables are the files `AITER_MOEV2_TUNED_TABLE` names (`envs.tuned_table`),
 each a v2 plan file (a header with `structure` and `candidates`) or a legacy tuned
@@ -41,11 +41,11 @@ comes from.
 
 v2 does not read legacy's `AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE` or
 `AITER_CONFIG_FMOE_STAGE2_FP8`: while one the legacy code reads for a call is set
-(`envs.legacy_tuned_tables`: for an FHMoE call only the FHMoE one; the stage-2 FP8 one
-while AITER_FLYDSL_STAGE2_FP8=1), or a converted copy it would read is stale, the legacy
-entry points take the call back (`paths.route_to_v2`). A caller that has no legacy code
-to hand back to (`MoeEngine`, `aiter.moev2.api`) reads, for such a group of tables, the
-files the legacy code reads instead (`_live`).
+(`envs.legacy_tuned_tables`: for a call that names the FHMoE table only the FHMoE one;
+the stage-2 FP8 one while AITER_FLYDSL_STAGE2_FP8=1), or a converted copy it would read
+is stale, the legacy entry points take the call back (`paths.route_to_v2`). A caller
+that has no legacy code to hand back to (`MoeEngine`, `aiter.moev2.api`) reads, for
+such a group of tables, the files the legacy code reads instead (`_live`).
 """
 
 import csv
@@ -107,9 +107,9 @@ _WHOLE_COLUMNS = frozenset(
 )
 _BOOL_COLUMNS = frozenset({"use_g1u1", "doweight_stage1"})
 # The groups of converted tables, each stale-checked and read where v2 reads it: the
-# main and FHMoE tables, the AITER_FLYDSL_STAGE2_FP8=1 tables and the swiglu_limit
-# tables.
-MAIN, STAGE2_FP8, SWIGLU_LIMIT = "main", "stage2_fp8", "swiglu_limit"
+# main tables, the FHMoE table (a call reads one of the two, `_dedicated`), the
+# AITER_FLYDSL_STAGE2_FP8=1 tables and the swiglu_limit tables.
+MAIN, FHMOE, STAGE2_FP8, SWIGLU_LIMIT = "main", "fhmoe", "stage2_fp8", "swiglu_limit"
 
 
 def _merged_sources(name) -> list:
@@ -624,7 +624,7 @@ def _group_files(group) -> list:
     if group == SWIGLU_LIMIT:
         return swiglu_limit_sources()
     main, fhmoe = shipped_sources()
-    return [*main, fhmoe]
+    return [fhmoe] if group == FHMOE else main
 
 
 def _group_names(group) -> set:
@@ -634,13 +634,15 @@ def _group_names(group) -> set:
 def _group_of(source) -> str:
     """The group of a `SOURCES` row's legacy file."""
     return next(
-        (g for g in (STAGE2_FP8, SWIGLU_LIMIT) if source in _group_names(g)), MAIN
+        (g for g in (FHMOE, STAGE2_FP8, SWIGLU_LIMIT) if source in _group_names(g)),
+        MAIN,
     )
 
 
 @functools.cache
 def _group(group) -> tuple:
-    """`(listed, stale)` of a group of tables (`MAIN`, `STAGE2_FP8`, `SWIGLU_LIMIT`):
+    """`(listed, stale)` of a group of tables (`MAIN`, `FHMOE`, `STAGE2_FP8`,
+    `SWIGLU_LIMIT`):
     their `SOURCES` rows `(source, sha256)`, and each of their legacy files whose
     converted copy is stale, with why."""
     with open(CONVERTED / SOURCES, newline="") as f:
@@ -648,7 +650,7 @@ def _group(group) -> tuple:
     listed = [(s, sha) for s, sha in rows if _group_of(s) == group]
     legacy = [p.relative_to(CONFIGS).as_posix() for p in _group_files(group)]
     stale = []
-    if group == MAIN:
+    if group == FHMOE:
         stale += [
             f"{p.relative_to(CONFIGS).as_posix()} (legacy merges it into its FHMoE "
             f"table; v2 converts no model_configs FHMoE table: name it in "
@@ -690,13 +692,14 @@ def _listed(group) -> tuple:
 
 def stale(swiglu_limit=False, fhmoe=False) -> tuple:
     """Each legacy file whose converted copy v2 would read is stale, with why (empty:
-    none): the main and FHMoE tables, and their power tables while AITER_SELECT=power
-    (`power`), unless `AITER_MOEV2_TUNED_TABLE_MODE` is replace; except for an FHMoE
-    call (`fhmoe`), the AITER_FLYDSL_STAGE2_FP8=1 tables and theirs while that is set;
-    the swiglu_limit tables and theirs for a call that reads them (`swiglu_limit`: a
-    `limit_tag`)."""
+    none): the main tables, or for a call that names the FHMoE table (`fhmoe`) that
+    table, and their power tables while AITER_SELECT=power (`power`), unless
+    `AITER_MOEV2_TUNED_TABLE_MODE` is replace; except for such a call, the
+    AITER_FLYDSL_STAGE2_FP8=1 tables and theirs while that is set; the swiglu_limit
+    tables and theirs for a call that reads them (`swiglu_limit`: a `limit_tag`)."""
     files, mode = envs.tuned_table()
-    found = () if files and mode == "replace" else _group(MAIN)[1] + _power(MAIN)[1]
+    group = FHMOE if fhmoe else MAIN
+    found = () if files and mode == "replace" else _group(group)[1] + _power(group)[1]
     if not fhmoe and _flydsl_stage2_fp8_enabled():
         found += _group(STAGE2_FP8)[1] + _power(STAGE2_FP8)[1]
     if swiglu_limit:
@@ -706,7 +709,8 @@ def stale(swiglu_limit=False, fhmoe=False) -> tuple:
 
 # The legacy variables naming each group's files.
 _GROUP_VARIABLES = {
-    MAIN: ("AITER_CONFIG_FMOE", "AITER_CONFIG_FHMOE"),
+    MAIN: ("AITER_CONFIG_FMOE",),
+    FHMOE: ("AITER_CONFIG_FHMOE",),
     STAGE2_FP8: ("AITER_CONFIG_FMOE_STAGE2_FP8",),
     SWIGLU_LIMIT: (envs.LEGACY_SWIGLU_LIMIT_TABLE,),
 }
@@ -731,10 +735,9 @@ def _legacy_files(group) -> tuple:
     from aiter.jit.core import AITER_CONFIGS
 
     if group == MAIN:
-        return (
-            AITER_CONFIGS.AITER_CONFIG_FMOE_FILE,
-            AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE,
-        )
+        return (AITER_CONFIGS.AITER_CONFIG_FMOE_FILE,)
+    if group == FHMOE:
+        return (AITER_CONFIGS.AITER_CONFIG_FHMOE_FILE,)
     if group == STAGE2_FP8:
         return (AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE,)
     return (AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE,)
@@ -773,7 +776,8 @@ def _live_tables(group) -> tuple:
 
 def _power_names(group) -> tuple:
     return {
-        MAIN: ("tuned_fmoe", power.FHMOE),
+        MAIN: ("tuned_fmoe",),
+        FHMOE: (power.FHMOE,),
         STAGE2_FP8: ("tuned_stage2_fp8_fmoe",),
         SWIGLU_LIMIT: (power.SWIGLU_LIMIT,),
     }[group]
@@ -874,15 +878,16 @@ def _overlay(base, laid, shape, dedicated, covered=None) -> Table:
 
 
 @cached
-def _default() -> Table:
-    """The shipped main and FHMoE tables, under their power tables while
-    AITER_SELECT=power (`_overlay`); the legacy code's while v2 cannot read its copies
-    (`_live`)."""
-    if _live(MAIN):
-        return _live_tables(MAIN)[0]
-    table = _shipped()[0]
-    for name, (laid, shape) in _power_tables(MAIN).items():
-        table = _overlay(table, laid, shape, name == power.FHMOE)
+def _default(fhmoe=False) -> Table:
+    """The shipped main tables, or the FHMoE table (`fhmoe`: for a call that names it),
+    under its power table while AITER_SELECT=power (`_overlay`); the legacy code's while
+    v2 cannot read its copies (`_live`)."""
+    group = FHMOE if fhmoe else MAIN
+    if _live(group):
+        return _live_tables(group)[0]
+    table = _shipped(group)[0]
+    for laid, shape in _power_tables(group).values():
+        table = _overlay(table, laid, shape, fhmoe)
     return table
 
 
@@ -928,10 +933,10 @@ def _read_converted(sources) -> tuple:
 
 
 @functools.cache
-def _shipped() -> tuple:
-    """`(Table, sha256 of the converted files)` of the shipped main and FHMoE tables;
-    raises when they are stale."""
-    return _read_converted([s for s, _ in _listed(MAIN)])
+def _shipped(group=MAIN) -> tuple:
+    """`(Table, sha256 of the converted files)` of the shipped main tables, or of the
+    FHMoE table (`group` `FHMOE`); raises when they are stale."""
+    return _read_converted([s for s, _ in _listed(group)])
 
 
 @functools.cache
@@ -981,7 +986,7 @@ def _user_file(name) -> tuple:
 
 def _check_variables(fhmoe=False):
     """Raises while a legacy tuned-table variable the legacy code reads for the call
-    (`envs.legacy_tuned_tables`; `fhmoe`: an FHMoE call) is set with
+    (`envs.legacy_tuned_tables`; `fhmoe`: a call that names the FHMoE table) is set with
     `AITER_MOEV2_TUNED_TABLE`, whatever its mode: the legacy entry points take such
     calls back (`paths.route_to_v2`), and the legacy code does not read the latter."""
     legacy = envs.legacy_tuned_tables(fhmoe)
@@ -994,18 +999,18 @@ def _check_variables(fhmoe=False):
 
 @cached
 def _active(fhmoe=False) -> tuple:
-    """The tables a key of a call is looked up in, in order (`fhmoe`: an FHMoE call,
-    for `_check_variables`)."""
+    """The tables a key of a call is looked up in, in order (`fhmoe`: a call that names
+    the FHMoE table)."""
     _check_variables(fhmoe)
     files, mode = envs.tuned_table()
     if not files:
-        return (_default(),)
+        return (_default(fhmoe),)
     user = _combine([_user_file(f)[0] for f in files], files)
     if mode == "replace":
         return (user,)
     if mode == "override":
-        return (user, _default())
-    return (_combine([_default(), user], ["the shipped tables", "the user's"]),)
+        return (user, _default(fhmoe))
+    return (_combine([_default(fhmoe), user], ["the shipped tables", "the user's"]),)
 
 
 def _cells(cells, fallback, problem, key) -> tuple:
@@ -1073,7 +1078,8 @@ def _merged_cells(tables, problem, key) -> tuple:
 
 
 def _dedicated(problem) -> bool:
-    """Whether `problem` is a call of the FHMoE path (it names a dedicated table)."""
+    """Whether `problem` names the dedicated FHMoE table (an FHMoE call may read the main
+    table instead)."""
     return problem.extras.get("tuned_table") is not None
 
 
@@ -1242,8 +1248,13 @@ def _group_digest(group) -> str:
     (`_live`), or its converted copies and their power copies."""
     if _live(group):
         return f"legacy {_live_tables(group)[1]}"
-    shipped = {MAIN: _shipped, STAGE2_FP8: _shipped_fp8, SWIGLU_LIMIT: _shipped_limit}
-    return shipped[group]()[1] + _power(group)[2]
+    if group == STAGE2_FP8:
+        shipped = _shipped_fp8()
+    elif group == SWIGLU_LIMIT:
+        shipped = _shipped_limit()
+    else:
+        shipped = _shipped(group)
+    return shipped[1] + _power(group)[2]
 
 
 @cached
@@ -1254,6 +1265,7 @@ def digest() -> str:
     h = hashlib.sha256(f"{mode}\n".encode())
     if mode != "replace":
         h.update(_group_digest(MAIN).encode())
+        h.update(_group_digest(FHMOE).encode())
     if _flydsl_stage2_fp8_enabled():
         h.update(_group_digest(STAGE2_FP8).encode())
     h.update(_group_digest(SWIGLU_LIMIT).encode())

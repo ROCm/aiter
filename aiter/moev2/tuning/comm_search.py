@@ -31,9 +31,10 @@ runner. The passing runs within max(`tie_rel` of the fastest, `tie_abs_us`) of t
 fastest (at most `max_rivals`, the current call first, and at most
 `collective.MAX_RUNNER_SETS` runner configs) are timed again in turn
 (`collective.CommRivals`) and rank by that; among those still within the margin, the
-ordinary call, then lower CoV, goes first: a runner must beat it beyond the noise. When
-that fails for all of them, they rank so by their level-2 times, with a warning
-(`search.unconfirmed`).
+ordinary call, then lower CoV, goes first: a runner must beat it beyond the noise. A run
+failing that is left out; when none passes, those that failed to run rather than with a
+wrong output (`measure.correctness_failure`) rank so by their level-2 times, with a
+warning (`search.unconfirmed`).
 
 The current call is the ordinary one, unless a seed is this GPU model's winner at M
 (the fastest such seed, as the runtime takes the fastest of duplicate rows) and the
@@ -58,6 +59,7 @@ from .collective import (
     runner_config,
     runner_spec,
 )
+from .measure import correctness_failure
 from .search import (
     CURRENT_NOTE,
     Level1,
@@ -381,24 +383,24 @@ def tune(
             )
             (results,) = evaluate_group([rivals])
             rest = [r for r in runs if all(r is not t for t in tied)]
-            whole = retime_failed(results, len(tied))
+            results, whole = retime_failed(results, len(tied))
+            kept = []
+            for r, result in zip(tied, results):
+                group = r.group(names_of(r.index))
+                if result.ok:
+                    kept.append(_Run(result.e2e, r.index, r.combo, r.spec))
+                    notes[group].append(
+                        f"timed again in turn with {len(tied) - 1} more"
+                    )
+                elif whole is not None and not correctness_failure(result.reason):
+                    kept.append(r)
+                else:
+                    why[group].append(f"timed again: {result.reason}")
             if whole is not None:
-                note = unconfirmed(len(tied), whole, log)
-                for r in tied:
+                note = unconfirmed(len(kept), whole, log)
+                for r in kept:
                     notes[r.group(names_of(r.index))].append(note)
-                kept = list(tied)
-            else:
-                kept = []
-                for r, result in zip(tied, results):
-                    group = r.group(names_of(r.index))
-                    if result.ok:
-                        kept.append(_Run(result.e2e, r.index, r.combo, r.spec))
-                        notes[group].append(
-                            f"timed again in turn with {len(tied) - 1} more"
-                        )
-                    else:
-                        why[group].append(f"timed again: {result.reason}")
-                kept.sort(key=lambda r: r.timing.median_us)
+            kept.sort(key=lambda r: r.timing.median_us)
             if kept:
                 fastest = kept[0].timing.median_us
                 margin = max(settings.tie_rel * fastest, settings.tie_abs_us)

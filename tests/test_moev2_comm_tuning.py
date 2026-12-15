@@ -798,13 +798,13 @@ def test_a_near_tie_goes_to_the_ordinary_call_unless_a_runner_wins_again():
     outcomes = _tune(problem, again)
     assert comm_search.RUNNER in outcomes[0].candidates
 
-    # Timing again failing for all of them ranks them by their level-2 times (the
+    # Timing again failing to run all of them ranks them by their level-2 times (the
     # ordinary call first within the margin) and warns.
     from aiter.moev2.tuning import search
     from aiter.moev2.tuning.measure import Result
 
     def all_fail(fake, task):
-        return [Result("mismatch: again")] * len(task.plans)
+        return [Result("RuntimeError: rank 1 lost")] * len(task.plans)
 
     lines = []
     failed = _GroupFake(best[0] + 0.2, _direct_us, rivals=all_fail)
@@ -814,7 +814,22 @@ def test_a_near_tie_goes_to_the_ordinary_call_unless_a_runner_wins_again():
         f"{search.UNCONFIRMED_NOTE}: timing again in turn failed" in outcomes[0].notes
     )
     (warning,) = [line for line in lines if line.startswith("WARNING")]
-    assert "mismatch: again" in warning
+    assert "rank 1 lost" in warning
+
+    # A run whose output is wrong timed again never ranks, even when every near-tied
+    # run is wrong.
+    def all_wrong(fake, task):
+        return [Result("rank 1: mismatch: again")] * len(task.plans)
+
+    lines = []
+    wrong = _GroupFake(best[0] + 0.2, _direct_us, rivals=all_wrong)
+    outcomes = comm_search.tune(problem, "a8w4", _LocalFake(), wrong, log=lines.append)
+    assert not any(line.startswith("WARNING") for line in lines)
+    ranked = [o for o in outcomes if o.rank is not None]
+    assert ranked
+    assert all(search.UNCONFIRMED_NOTE not in o.notes for o in ranked)
+    assert all("timed again in turn" not in o.notes for o in ranked)
+    assert "failed: timed again: rank 1: mismatch: again" in outcomes[0].notes
 
 
 def test_a_near_tie_times_at_most_the_kept_runner_sets_again():
