@@ -66,6 +66,34 @@ def run_cu(input, weight, eps, residual=None):
     return output, residual_out
 
 
+def test_flydsl_standard_rmsnorm():
+    """Require every BF16 result to match HIP and the FP32 reference."""
+    if chip_info.get_gfx_runtime() != "gfx1250":
+        return
+    generator = torch.Generator(device="cuda").manual_seed(100)
+    for width in (256, 512, 1024, 4096, 5120, 7168, 8192):
+        for rows in (1, 8, 65, 512, 4096):
+            inputs = torch.randn(
+                rows, width, device="cuda", dtype=torch.bfloat16, generator=generator
+            )
+            weight = torch.randn(
+                width, device="cuda", dtype=torch.bfloat16, generator=generator
+            )
+            if rows > 1:
+                inputs[0].zero_()
+            expected = F.rms_norm(inputs.float(), (width,), weight.float(), 1e-6)
+            with mock.patch.object(rmsnorm_ops, "_FLYDSL_STANDARD", False):
+                baseline = rmsnorm_ops._rms_norm_fwd_dispatch(inputs, weight, 1e-6, 0)
+            with mock.patch.object(rmsnorm_ops, "_FLYDSL_STANDARD", True), mock.patch.object(
+                rmsnorm_ops, "rmsnorm", side_effect=AssertionError("HIP fallback")
+            ), mock.patch.object(
+                rmsnorm_ops, "rms_norm_opus", side_effect=AssertionError("Opus fallback")
+            ):
+                actual = rmsnorm_ops._rms_norm_fwd_dispatch(inputs, weight, 1e-6, 0)
+            torch.testing.assert_close(actual, baseline, rtol=0.008, atol=0)
+            torch.testing.assert_close(actual.float(), expected, rtol=0.005, atol=0)
+
+
 def test_rmsnorm2d(dtype, m, n):
     dim = (m, n)
     input = torch.randn(dim, dtype=dtype, device="cuda")
@@ -365,7 +393,14 @@ parser.add_argument(
     e.g.: -n 1024""",
 )
 
+parser.add_argument("--flydsl-standard", action="store_true")
 args = parser.parse_args()
+if args.flydsl_standard:
+    if chip_info.get_gfx_runtime() != "gfx1250":
+        parser.error("--flydsl-standard requires gfx1250")
+    test_flydsl_standard_rmsnorm()
+    print("FlyDSL standard RMSNorm passed")
+    raise SystemExit(0)
 if args.dtype is None:
     l_dtype = [dtypes.d_dtypes[key] for key in l_dtype]
 else:

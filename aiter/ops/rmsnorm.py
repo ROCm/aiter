@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import os
+
 import torch
 from torch import Tensor
 
@@ -9,6 +11,8 @@ from ..jit.utils.chip_info import get_gfx_runtime
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
 from .quant import get_dtype_max
+
+_FLYDSL_STANDARD = os.getenv("AITER_FLYDSL_STANDARD_RMSNORM") == "1"
 
 # opus is the sole rmsnorm backend (fp16/bf16/fp32, any hidden). Only group_size/
 # shuffle_scale quant and exotic dtypes fall back to module_rmsnorm_quant.
@@ -446,6 +450,29 @@ def _rms_norm_fwd_dispatch(
     # directly (not each other) so the vLLM no-add path pays a single torch_compile_guard.
     out = torch.empty_like(input)
     if _use_hip_common(input, use_model_sensitive_rmsnorm):
+        if (
+            _FLYDSL_STANDARD
+            and input.is_cuda
+            and input.ndim == 2
+            and input.size(0) > 0
+            and 256 <= input.size(1) <= 8192
+            and input.size(1) % 256 == 0
+            and input.dtype == weight.dtype == torch.bfloat16
+            and weight.device == input.device
+            and weight.shape == (input.size(1),)
+            and input.is_contiguous() and weight.is_contiguous()
+            and get_gfx_runtime() == "gfx1250"
+        ):
+            from .flydsl.kernels.standard_rmsnorm import build_rmsnorm
+            from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+
+            with torch.cuda.device(input.device):
+                _run_compiled(
+                    build_rmsnorm(input.device.index, input.size(1)),
+                    input, weight, out, float(epsilon), input.size(0),
+                    current_stream_arg(input.device),
+                )
+            return out
         rmsnorm(out, input, weight, epsilon)
     else:
         rms_norm_opus(out, input, weight, epsilon, use_model_sensitive_rmsnorm)
