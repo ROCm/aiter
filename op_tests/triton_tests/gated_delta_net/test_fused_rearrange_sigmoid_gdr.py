@@ -269,3 +269,103 @@ def test_fused_rearrange_sigmoid_gdr_kda():
 
     torch.testing.assert_close(o_tr.float(), o_ref, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(h_tr[-1].float(), h_ref[0], rtol=1e-2, atol=1e-2)
+
+
+@cuda_ok
+def test_fused_rearrange_sigmoid_gdr_repeated_inplace_bf16_decode():
+    """Repeated 1-token decode with in-place BF16 state checks accumulated rounding."""
+    steps, H, HV, D = 16, 4, 8, 128
+    K = V = D
+    dtype = torch.bfloat16
+    device = "cuda"
+    scale = K**-0.5
+
+    torch.manual_seed(7)
+    A_log = torch.randn(HV, device=device, dtype=torch.float32).clamp(-2.0, 0.5) * 0.02
+    dt_bias = (torch.randn(HV, device=device, dtype=dtype) * 0.005).clamp(-0.5, 0.5)
+    state_tr = torch.randn(1, HV, V, K, device=device, dtype=dtype) * 0.05
+    state_ref = state_tr.float().clone()
+    indices = torch.zeros(1, device=device, dtype=torch.int32)
+
+    for _ in range(steps):
+        qkv = torch.randn(1, 2 * H * K + HV * V, device=device, dtype=dtype) * 0.05
+        a = (torch.randn(1, HV, device=device, dtype=dtype) * 0.05).clamp(-1.0, 1.0)
+        b_gate = (torch.randn(1, HV, device=device, dtype=dtype) * 0.05).clamp(
+            -1.0, 1.0
+        )
+
+        o_ref, state_ref = ref_fused_rearrange_sigmoid_gdr(
+            A_log,
+            a,
+            b_gate,
+            dt_bias,
+            qkv,
+            H * K,
+            HV * V,
+            K,
+            V,
+            1.0,
+            20.0,
+            scale,
+            state_ref,
+            True,
+        )
+        o_tr, _ = fused_rearrange_sigmoid_gated_delta_rule(
+            A_log,
+            a,
+            b_gate,
+            dt_bias,
+            qkv,
+            H * K,
+            HV * V,
+            K,
+            V,
+            beta=1.0,
+            threshold=20.0,
+            scale=scale,
+            initial_state=state_tr,
+            inplace_final_state=True,
+            ssm_state_indices=indices,
+            use_qk_l2norm_in_kernel=True,
+            is_kda=False,
+        )
+        assert torch.isfinite(o_tr.float()).all()
+        assert torch.isfinite(state_tr.float()).all()
+        torch.testing.assert_close(o_tr.float(), o_ref, rtol=0.05, atol=0.05)
+        torch.testing.assert_close(state_tr.float(), state_ref, rtol=0.05, atol=0.05)
+
+
+@cuda_ok
+def test_fused_rearrange_sigmoid_gdr_nan_state_preserved_bf16():
+    """Invalid NaN state must stay NaN in BF16 and never turn into Inf or -0.0."""
+    H, HV, D = 2, 4, 64
+    K = V = D
+    dtype = torch.bfloat16
+    device = "cuda"
+
+    A_log = torch.zeros(HV, device=device, dtype=torch.float32)
+    dt_bias = torch.zeros(HV, device=device, dtype=dtype)
+    qkv = torch.zeros(1, 2 * H * K + HV * V, device=device, dtype=dtype)
+    a = torch.zeros(1, HV, device=device, dtype=dtype)
+    b_gate = torch.zeros(1, HV, device=device, dtype=dtype)
+    state = torch.full((1, HV, V, K), float("nan"), device=device, dtype=dtype)
+    indices = torch.zeros(1, device=device, dtype=torch.int32)
+
+    o_tr, _ = fused_rearrange_sigmoid_gated_delta_rule(
+        A_log,
+        a,
+        b_gate,
+        dt_bias,
+        qkv,
+        H * K,
+        HV * V,
+        K,
+        V,
+        initial_state=state,
+        inplace_final_state=True,
+        ssm_state_indices=indices,
+        use_qk_l2norm_in_kernel=False,
+    )
+    assert torch.isnan(state).all(), "NaN state must remain NaN after BF16 store"
+    assert torch.isnan(o_tr).all(), "Output from NaN state must remain NaN"
+

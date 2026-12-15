@@ -14,19 +14,22 @@ import triton.language as tl
 
 @triton.jit
 def _store_cast(x, ELEM_TY: tl.constexpr, FAST_BF16: tl.constexpr):
-    # gfx12 (RDNA4) has no hardware fp32->bf16 convert, so the stock cast expands
-    # to a NaN-checked round-to-nearest-even sequence (~7 VALU ops per element).
-    # The state tile is 128 elements per lane per token, so with FAST_BF16 use
-    # round-half-up on the integer bits (one add) and pack two results per
-    # v_perm_b32: 1.5 VALU ops per element. It differs from RNE only on exact
-    # ties (low 16 bits == 0x8000) and keeps Inf/NaN (canonical payloads).
+    # Quiet sNaNs via v_max_f32 (0x7f800001 -> 0x7fc00001) and truncate to bf16
+    # via v_perm_b32 without +0x8000 carry so qNaNs (0x7fffffff -> 0x7fff) never
+    # turn into Inf or +/-0.0, using 1.5 VALU/elem with zero vcc clobbers.
     if FAST_BF16 and ELEM_TY == tl.bfloat16:
-        bits = x.to(tl.int32, bitcast=True)
-        rnd = bits + 0x8000
+        quiet = tl.inline_asm_elementwise(
+            "v_max_f32 $0, $1, $1",
+            "=v,v",
+            [x],
+            dtype=tl.int32,
+            is_pure=True,
+            pack=1,
+        )
         return tl.inline_asm_elementwise(
             "v_perm_b32 $0, $2, $1, 0x07060302",
             "=v,v,v",
-            [rnd],
+            [quiet],
             dtype=tl.bfloat16,
             is_pure=True,
             pack=2,
