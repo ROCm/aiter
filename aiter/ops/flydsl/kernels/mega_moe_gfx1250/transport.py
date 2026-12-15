@@ -11,10 +11,12 @@ from .arena import SymmetricArena, _ArenaLayout
 from .megakernel import (
     CompactMegaSet,
     SlotsMega,
+    SlotsMegaSet,
     compact_reason,
     compact_regions,
     slots_reason,
     slots_regions,
+    slots_variants,
 )
 from .mori_caps import _mori_capabilities, _MoriCapabilities
 from .recipe import MegaMoEConfig, MegaMoERecipe, _stage_classes
@@ -84,7 +86,12 @@ class _EpDispatcher:
             self._dispatch.build(self.res)
             self._combine.build(self.res)
             if slots_reason(config) is None:
-                self.slots = SlotsMega(config, self.res, self.device)
+                # One kernel per tile step of a shape that has them.
+                self.slots = (
+                    SlotsMegaSet(config, self.res, self.device)
+                    if len(slots_variants(config)) > 1
+                    else SlotsMega(config, self.res, self.device)
+                )
             if compact_reason(config) is None:
                 self.compact = CompactMegaSet(config, self.res, self.device)
         except BaseException:

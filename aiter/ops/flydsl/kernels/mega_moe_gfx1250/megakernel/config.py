@@ -100,6 +100,27 @@ SLOTS_TILE_M64_ROWS = {
 SLOTS_TILE_M32_ROWS = {
     None: 0,
 }
+#: Slots' tile by step, for shapes whose best m tile changes within one
+#: instance: ((rows an expert up to which a step runs the tile, tile_m), ...),
+#: the last with None for every larger step, ascending. A step's rows an
+#: expert are its receive bound x topk / experts, the shared replicas counted.
+#: Each tile is its own kernel (slots_variants), as compact's are. An instance
+#: sized for a large step (the model's max_tokens_per_rank) used to run its
+#: one tile on every step, so decode ran the 64-row tile. MiniMax-M3.1 (128
+#: experts, top-4), real instance sizing (max_tpr 16384, 256 tokens per rank
+#: at EP8), MoE alone, us a layer, 64 / 32 / 16-row tile: EP8 simulated (-e 64,
+#: 0.25 rows an expert a token per rank) 8 tokens per rank 74.0 / 69.2 / 65.2,
+#: 32 76.5 / 72.6 / 68.5, 48 76.5 / 72.6 / 70.6, 64 77.7 / 72.7 / 76.7, 96 67.1
+#: / 75.2 / 88.3, 128 71.3 / 91.7 / 98.5; EP4 (-e 128, 0.15 rows) 8 85.1 / 80.9
+#: / 78.0, 32 96.6 / 91.2 / 88.9, 64 95.6 / 91.7 / 90.2, 128 96.8 / 92.7 /
+#: 104.4, 192 99.0 / 95.2 / 131.7, 256 100.8 / 114.5 / 155.3. The 16 -> 32
+#: switch is at about 13 rows an expert, 32 -> 64 at about 23.
+SLOTS_TILE_STEPS = {
+    (6144, 3072): ((13, 16), (23, 32), (None, 64)),  # MiniMax-M3.1
+    None: (),
+}
+#: Slots kernels one instance may build (arena slots_ctl, slots_ctl1, ...).
+SLOTS_MAX_KERNELS = 3
 #: The 64-row tile's GEMM2 by (hidden, inter). MiniMax-M3.1, EP4, 256 tokens
 #: per rank, us a layer: 512 x 128 b3 99.6 -> 512 x 256 b2 98.0 (with
 #: SLOTS_WEIGHT_TDM_TOKENS); 512 tokens per rank 130.0 -> 128.9.
@@ -163,26 +184,42 @@ SLOTS_CTAS_PER_CU = 2
 
 def slots_tile(config) -> dict:
     """The decode tiles for an instance serving up to slots_tokens tokens."""
+    return _slots_tile(config, slots_tokens(config))
+
+
+def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
+    """The decode tiles for steps of up to ``max_tokens_per_rank`` tokens per
+    rank; ``tile_m`` (16, 32 or 64) forces the m tile (SLOTS_TILE_STEPS)."""
     from ..s1f_ctl import iod_placement_reason
 
-    max_tokens_per_rank = slots_tokens(config)
     shape = (config.hidden_dim, config.geometry.inter_dim)
     tile = dict(SLOTS_TILE)
     rows_m64 = SLOTS_TILE_M64_ROWS.get(shape, SLOTS_TILE_M64_ROWS[None])
     rows_m32 = SLOTS_TILE_M32_ROWS.get(shape, SLOTS_TILE_M32_ROWS[None])
-    if max_tokens_per_rank > SLOTS_TILE_M64_TOKENS.get(
-        shape, SLOTS_TILE_M64_TOKENS[None]
-    ) or (
-        rows_m64
-        and max_tokens_per_rank * config.world_size * config.topk
-        > rows_m64 * config.geometry.experts
+    if tile_m == 64 or (
+        tile_m is None
+        and (
+            max_tokens_per_rank
+            > SLOTS_TILE_M64_TOKENS.get(shape, SLOTS_TILE_M64_TOKENS[None])
+            or (
+                rows_m64
+                and max_tokens_per_rank * config.world_size * config.topk
+                > rows_m64 * config.geometry.experts
+            )
+        )
     ):
         tile["tile_m"] = 64
         tile.update(SLOTS_TILE_M64.get(shape, SLOTS_TILE_M64[None]))
-    elif max_tokens_per_rank > SLOTS_TILE_M32_TOKENS or (
-        rows_m32
-        and max_tokens_per_rank * config.world_size * config.topk
-        > rows_m32 * config.geometry.experts
+    elif tile_m == 32 or (
+        tile_m is None
+        and (
+            max_tokens_per_rank > SLOTS_TILE_M32_TOKENS
+            or (
+                rows_m32
+                and max_tokens_per_rank * config.world_size * config.topk
+                > rows_m32 * config.geometry.experts
+            )
+        )
     ):
         tile["tile_m"] = 32
     else:
@@ -364,11 +401,46 @@ def slots_recv_cap(config) -> int:
     return config.world_size * slots_tokens(config)
 
 
+def slots_variants(config) -> list:
+    """(recv_lo, recv_hi, tile) of each slots kernel: the rows of
+    SLOTS_TILE_STEPS cut to the receive bounds slots serves (up to
+    slots_recv_cap). A step runs the kernel whose (recv_lo, recv_hi] holds its
+    bound. One row (the instance's tile) when the shape has no steps, fewer
+    than two steps are in the instance's range, or the weights are
+    IOD-placed."""
+    from ..s1f_ctl import iod_placement_reason
+
+    cap = slots_recv_cap(config)
+    shape = (config.hidden_dim, config.geometry.inter_dim)
+    steps = SLOTS_TILE_STEPS.get(shape, SLOTS_TILE_STEPS[None])
+    out, lo = [], -1
+    if steps and iod_placement_reason() is None:
+        for rows, tm in steps:
+            hi = cap
+            if rows is not None:
+                hi = min(cap, rows * config.geometry.experts // config.topk)
+            if hi > lo:
+                tokens = max(1, hi // config.world_size)
+                out.append((lo, hi, _slots_tile(config, tokens, tm)))
+                lo = hi
+            if lo >= cap:
+                break
+    if len(out) < 2 or len(out) > SLOTS_MAX_KERNELS:
+        return [(-1, cap, slots_tile(config))]
+    return out
+
+
+def slots_ctl_region(i: int) -> str:
+    """The arena control region of slots' i-th kernel."""
+    return "slots_ctl" if i == 0 else f"slots_ctl{i}"
+
+
 def slots_cap(config) -> int:
     """Rows each local expert reserves. A token's top-k experts are distinct, so
     an expert gets at most one row per token its rank receives, and a served
-    step receives at most ``slots_recv_cap`` tokens."""
-    tm = slots_tile(config)["tile_m"]
+    step receives at most ``slots_recv_cap`` tokens. Every kernel of the
+    instance shares the slots, so they are aligned to the largest tile."""
+    tm = max(t["tile_m"] for _, _, t in slots_variants(config))
     rows = slots_recv_cap(config)
     return (rows + tm - 1) // tm * tm
 
@@ -795,8 +867,12 @@ def slots_regions(config) -> dict:
     if slots_reason(config) is not None:
         return {}
     epr, cap = config.experts_per_rank, slots_cap(config)
-    return {
+    regions = {
         "slots_rows": epr * cap * wire_row(config),
         "slots_rowmap": epr * cap * 8,
-        "slots_ctl": ctl_arena_bytes(npes=config.world_size, experts_per_rank=epr),
     }
+    for i in range(len(slots_variants(config))):
+        regions[slots_ctl_region(i)] = ctl_arena_bytes(
+            npes=config.world_size, experts_per_rank=epr
+        )
+    return regions

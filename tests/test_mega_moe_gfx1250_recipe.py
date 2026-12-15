@@ -1156,3 +1156,63 @@ def test_resolve_grouped_tiles_falls_back_before_the_lookup(monkeypatch):
     assert [c["q_dtype_a"] for c in calls] == [dtypes.fp4x2, dtypes.fp8]
     assert (native.tdm_kw["a_preshuffle"], strict.tdm_kw["a_preshuffle"]) == (1, 0)
     assert native.align_m == strict.align_m == 32
+
+
+def _slots_cfg(world, experts, topk, hidden=6144, inter=3072, max_tpr=16384):
+    geo = types.SimpleNamespace(
+        experts=experts, inter_dim=inter, max_tokens_per_rank=max_tpr
+    )
+    return types.SimpleNamespace(
+        world_size=world,
+        topk=topk,
+        hidden_dim=hidden,
+        experts_per_rank=experts // world,
+        geometry=geo,
+    )
+
+
+def test_slots_variants_split_the_steps_of_a_shape_with_tile_steps(monkeypatch):
+    """MiniMax-M3.1 (SLOTS_TILE_STEPS): an instance sized for large steps runs
+    a kernel per tile, each over its own receive bounds, not one tile."""
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setattr(
+        "aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl.iod_placement_reason",
+        lambda: None,
+    )
+    cfg = _slots_cfg(8, 128, 4)
+    v = mk.slots_variants(cfg)
+    assert [t["tile_m"] for _, _, t in v] == [16, 32, 64]
+    # (recv_lo, recv_hi]: 13 and 23 rows an expert at 128 experts, top-4.
+    assert [(lo, hi) for lo, hi, _ in v] == [(-1, 416), (416, 736), (736, 2048)]
+    # The kernels share the slots, so they are aligned to the largest tile.
+    assert mk.slots_cap(cfg) % 64 == 0
+    assert mk.slots_ctl_region(0) == "slots_ctl"
+    assert mk.slots_ctl_region(2) == "slots_ctl2"
+    # Every bound up to the cap is served by exactly one kernel.
+    for b in range(2049):
+        assert sum(lo < b <= hi for lo, hi, _ in v) == 1
+
+
+def test_slots_variants_one_kernel_without_steps_or_in_a_small_instance(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setattr(
+        "aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl.iod_placement_reason",
+        lambda: None,
+    )
+    # No steps for the shape (Kimi-K3): the instance's one tile, as before.
+    k3 = _slots_cfg(8, 912, 18, hidden=3584)
+    v = mk.slots_variants(k3)
+    assert len(v) == 1 and v[0][0] == -1 and v[0][1] == mk.slots_recv_cap(k3)
+    assert v[0][2] == mk.slots_tile(k3)
+    # An instance whose cap is inside the first step has one kernel.
+    small = _slots_cfg(8, 128, 4, max_tpr=32)
+    v = mk.slots_variants(small)
+    assert len(v) == 1 and v[0][2] == mk.slots_tile(small)
+    # IOD-placed weights keep the instance's one tile.
+    monkeypatch.setattr(
+        "aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl.iod_placement_reason",
+        lambda: "placed",
+    )
+    assert len(mk.slots_variants(_slots_cfg(8, 128, 4))) == 1
