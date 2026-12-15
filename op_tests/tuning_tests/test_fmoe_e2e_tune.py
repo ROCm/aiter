@@ -80,8 +80,13 @@ def shape(token):
     }
 
 
-def result(e2e_us, status="ok", err_ratio=0.0):
-    return {"e2e_us": e2e_us, "status": status, "err_ratio": err_ratio}
+def result(e2e_us, status="ok", err_ratio=0.0, calc_diff=0.0):
+    return {
+        "e2e_us": e2e_us,
+        "status": status,
+        "err_ratio": err_ratio,
+        "calc_diff": calc_diff,
+    }
 
 
 @unittest.skipUnless(
@@ -94,11 +99,13 @@ class TestFmoeE2eTune(unittest.TestCase):
 
         from aiter.fused_moe_registry import make_fused_moe_impl_kernel_name
         from aiter.ops.flydsl import fused_moe_gfx942
+        from aiter.tuning.moe import flydsl_gfx942
         from aiter.tuning.moe.fused_moe import FmoeTuner
 
         cls.pd = pd
         cls.kernel_name = staticmethod(make_fused_moe_impl_kernel_name)
         cls.fused_moe_gfx942 = fused_moe_gfx942
+        cls.flydsl_gfx942 = flydsl_gfx942
         cls.FmoeTuner = FmoeTuner
 
     def setUp(self):
@@ -132,6 +139,10 @@ class TestFmoeE2eTune(unittest.TestCase):
                     self.fused_moe_gfx942,
                     "get_tune_space",
                     return_value=[ANY, NOT_BATCH1, DIRECT],
+                ),
+                # The FP8 block-scale candidates read the real GPU.
+                mock.patch.object(
+                    self.flydsl_gfx942, "get_gfx_runtime", return_value="gfx950"
                 ),
                 mock.patch.object(
                     self.tuner, "_run_config_for_shapes", return_value=baseline

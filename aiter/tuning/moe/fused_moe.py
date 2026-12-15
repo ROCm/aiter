@@ -95,8 +95,13 @@ from aiter.tuning.moe.backends.opus import (
     run_opus_stage1_out,
     run_opus_stage2_out,
 )
-from aiter.tuning.moe.flydsl_gfx942 import tune_flydsl_gfx942
+from aiter.tuning.moe.flydsl_gfx942 import (
+    _flydsl_blockscale_e2e_candidates,
+    _flydsl_gfx942_e2e_candidates,
+    tune_flydsl_gfx942,
+)
 from aiter.tuning.moe.inputs import (
+    _ep_route,
     _ep_route_stats,
     _is_a8w4_g942,
     generate_asm_stage1,
@@ -328,7 +333,10 @@ class FmoeTuner(TunerCommon):
             "amd_moe_bench_share/bench_moe.py, and only rank 0's local routes "
             "are computed, laid out as op_tests/test_moe_ep.py --ep-mode real "
             "does. Tunes flydslv2 only, or with --mxfp4-flydsl MXMOE GEMM1 "
-            "with atomic/reduce layout GEMM2. 0 (default) keeps the dense data.",
+            "with atomic/reduce layout GEMM2, or with --e2e_tune times the "
+            "whole fused_moe call (expert_mask, num_local_tokens) of the "
+            "baseline and of the whole-graph rows. 0 (default) keeps the "
+            "dense data.",
         )
         self.parser.add_argument(
             "--ep-seed",
@@ -337,6 +345,14 @@ class FmoeTuner(TunerCommon):
             help="With --ep-size: routing seed, as bench_moe.py --seed. With "
             "the same seed, global expert count, topk and token, the routes "
             "equal the bench's when the global expert count is a multiple of topk.",
+        )
+        self.parser.add_argument(
+            "--e2e_max_calc_diff",
+            type=float,
+            default=1e-3,
+            help="With --e2e_tune: largest calc_diff (1 - cosine similarity, the "
+            "logits_diff of run_config) of a candidate's output against the "
+            "torch reference; candidates above it are not written.",
         )
 
     def parse_args(self) -> argparse.Namespace:
@@ -372,10 +388,10 @@ class FmoeTuner(TunerCommon):
             self.parser.error("--ep-size must be >= 0")
         if args.ep_seed and not args.ep_size:
             self.parser.error("--ep-seed requires --ep-size")
-        if args.ep_size and (args.grouped_gemm or args.e2e_tune):
+        if args.ep_size and args.grouped_gemm:
             self.parser.error(
-                "--ep-size applies to the default fmoe tuner and --mxfp4-flydsl "
-                "only, not --grouped-gemm / --e2e_tune"
+                "--ep-size applies to the default fmoe tuner, --mxfp4-flydsl "
+                "and --e2e_tune only, not --grouped-gemm"
             )
         if getattr(args, "fast_scan", False) and not self.SUPPORTS_FAST_SCAN:
             self.parser.error("--fast-scan requires --mxfp4-flydsl")
@@ -456,6 +472,8 @@ class FmoeTuner(TunerCommon):
     torch_moe_tkw1 = staticmethod(torch_moe_tkw1)
     torch_moe_2stages = staticmethod(torch_moe_2stages)
     torch_moe_blockscale = staticmethod(torch_moe_blockscale)
+    _flydsl_gfx942_e2e_candidates = staticmethod(_flydsl_gfx942_e2e_candidates)
+    _flydsl_blockscale_e2e_candidates = staticmethod(_flydsl_blockscale_e2e_candidates)
 
     def gen_2stages_task(self, key, blockMs):
         # Not an alias: every call has to use this tuner's swiglu_limit.
@@ -544,6 +562,8 @@ class FmoeTuner(TunerCommon):
 
         if target_fused_moe is None:
             target_fused_moe = fused_moe
+        # Only the e2e tuner times the EP call; the other benchmarks keep dense data.
+        ep_size = getattr(args, "ep_size", 0) if getattr(args, "e2e_tune", False) else 0
         untunedf = self.untunedf
         results = []
         for i in range(len(untunedf)):
@@ -742,8 +762,17 @@ class FmoeTuner(TunerCommon):
                 w1_qt_fmoe.is_shuffled = True
                 w2_qt_fmoe.is_shuffled = True
 
-                score = torch.randn((token, expert), dtype=dtype, device="cuda")
-                topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
+                # e2e tuning with --ep-size times rank 0 of the EP call; rows past
+                # num_local_tokens are unspecified and not compared.
+                ep_kwargs, ref_topk_ids, valid_rows = {}, None, token
+                if ep_size:
+                    route = _ep_route(hidden, expert, topk, ep_size, args.ep_seed)
+                    topk_weights, topk_ids, ref_topk_ids, expert_mask, local = route
+                    ep_kwargs = {"expert_mask": expert_mask, "num_local_tokens": local}
+                    valid_rows = int(local.item())
+                else:
+                    score = torch.randn((token, expert), dtype=dtype, device="cuda")
+                    topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
                 if q_type == QuantType.per_1x128:
                     a1_qt, a1_scale = aiter.pertoken_quant(
                         hidden.view(token, -1, 128), quant_dtype=q_dtype_a
@@ -806,6 +835,7 @@ class FmoeTuner(TunerCommon):
                     w1_scale=w1_scale_fmoe,
                     w2_scale=w2_scale_fmoe,
                     dtype=dtype,
+                    **ep_kwargs,
                     num_warmup=args.warmup,
                     num_iters=args.iters,
                 )
@@ -822,7 +852,7 @@ class FmoeTuner(TunerCommon):
                     w1_qt_ref,
                     w2_qt_ref,
                     topk_weights,
-                    topk_ids,
+                    topk_ids if ref_topk_ids is None else ref_topk_ids,
                     a1_scale=a1_scale,
                     w1_scale=w1_scale,
                     w2_scale=w2_scale,
@@ -832,6 +862,8 @@ class FmoeTuner(TunerCommon):
                     doweight_stage1=doweight_stage1,
                     swiglu_limit=swiglu_limit,
                 )
+                out, ref = out[:valid_rows], ref[:valid_rows]
+                logits_diff = float("nan")
                 if not _all_finite(out) or not _all_finite(ref):
                     diag = tensor_compare_diagnostics(ref, out)
                     status = f"error:nonfinite output or reference; {diag}"
@@ -877,6 +909,7 @@ class FmoeTuner(TunerCommon):
                         "kernel_us": kernel_us,
                         "status": status,
                         "err_ratio": err_ratio,
+                        "calc_diff": logits_diff,
                     }
                 )
             except AssertionError as e:
