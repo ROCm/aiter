@@ -1699,6 +1699,9 @@ if __name__ == "__main__":
             dtypes.d_dtypes[dtype], *heads, causal, return_lse, seqlens_q
         )
 
+    for dtype, shape in itertools.product(args.dtype, PAGED_KV_SPLIT_SHAPES):
+        test_flash_attn_varlen_func_paged_kv_num_splits(dtypes.d_dtypes[dtype], *shape)
+
 
 # ---------------------------------------------------------------------------
 # Sink backward tests (mha_varlen_bwd with sink / d_sink)
