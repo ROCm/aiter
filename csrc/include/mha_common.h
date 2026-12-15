@@ -19,10 +19,9 @@
 namespace aiter {
 __global__ void ParsePhiloxCudaState(at::PhiloxCudaState arg, uint64_t* rng_state);
 
-// Picks the split-KV count for the paged forward. Same logic as CK's
-// num_splits_heuristic (example/ck_tile/01_fmha/fmha_fwd_runner.hpp): it only looks at how
-// well batch * heads * q-tiles fill the device, not at the KV length. Pure function so that
-// it can be unit-tested without a GPU.
+// Split-KV count for the paged forward, as CK's num_splits_heuristic
+// (example/ck_tile/01_fmha/fmha_fwd_runner.hpp). It only looks at how well
+// batch * heads * q-tiles fill the device, not at the KV length.
 inline int num_splits_heuristic_ck(int batch_nheads_mblocks, int num_SMs, int max_splits)
 {
     // If we have enough to almost fill the SMs, then just use 1 split
