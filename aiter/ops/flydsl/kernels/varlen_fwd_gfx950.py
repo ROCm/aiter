@@ -6,13 +6,12 @@ Same contract as ``aiter.flash_attn_varlen_func`` for the bf16 / fp16 calls that
 otherwise reach CK's ``mha_varlen_fwd`` (``fmha_fwd`` group mode), with CK's semantics:
 packed Q ``[total_q, Hq, D]`` and K/V ``[total_k, Hk, D]`` with ``cu_seqlens_q`` /
 ``cu_seqlens_k``, any head dim that is a multiple of 16 up to 256, GQA / MQA,
-bottom-right causal and sliding windows (left, right) with CK's per-sequence mask,
-StreamingLLM sink tokens (``window_size[2]``), a learned per-head sink logit
-(``sink_ptr``, gpt-oss), the tanh logits soft cap, and optionally the softmax LSE
-(natural log, ``[Hq, total_q]``). The launch wrapper and its feature gate are
+bottom-right causal and sliding windows (left, right) with CK's per-sequence mask, a
+learned per-head sink logit (``sink_ptr``, gpt-oss), the tanh logits soft cap, and
+optionally the softmax LSE (natural log, ``[Hq, total_q]``). StreamingLLM sink tokens
+(``window_size[2]``) are not implemented. The launch wrapper and its feature gate are
 ``aiter.ops.flydsl.fmha_kernels.flydsl_mha_varlen_fwd``; the gate leaves to CK the
-calls CK runs faster (sink tokens under a left window, where this kernel walks every
-key tile from the first one, and a soft cap on 128-row tiles).
+sink-token calls and the calls CK runs faster (a soft cap on 128-row tiles).
 
 Algorithm:
   * one workgroup = 4 waves = block_m query rows of one (batch, head); a wave owns
@@ -134,7 +133,6 @@ def build_varlen_fwd(
         lse_s_head: fx.Int32,
         window_left: fx.Int32,
         window_right: fx.Int32,
-        sink_size: fx.Int32,
         num_q_tiles: fx.Int32,
     ):
         def gptr(base, off, ty, align):
@@ -254,9 +252,7 @@ def build_varlen_fwd(
             ]
 
             # CK's bottom-right generic mask (block_masking.hpp) for this sequence:
-            # row i sees keys [i + 1 - y, min(i + x, kv_len)), plus the first sink_size
-            # keys when they are not in the row's future, the window does not already
-            # span the whole sequence, and i < kv_len. Causal is left < 0, right = 0.
+            # row i sees keys [i + 1 - y, min(i + x, kv_len)). Causal is left < 0, right = 0.
             if const_expr(masked):
                 left = fx.Int32((window_left >= 0).select(window_left, kv_len - 1))
                 right = fx.Int32((window_right >= 0).select(window_right, q_len - 1))
@@ -264,13 +260,9 @@ def build_varlen_fwd(
                 my = 1 + left + q_len - kv_len
                 x_start = q_row - my + 1
                 x_end = imin(q_row + mx, kv_len)
-                sink_on = (my < q_len) & (q_row < kv_len)
                 q_last = imin(q0 + BLOCK_M, q_len) - 1
                 kv_hi = imax(imin(q_last + mx, kv_len), fx.Int32(0))
-                kv_lo = fx.Int32(
-                    (sink_size > 0).select(fx.Int32(0), imax(q0 - my + 1, fx.Int32(0)))
-                )
-                kv_lo = imin(kv_lo, kv_hi)
+                kv_lo = imin(imax(q0 - my + 1, fx.Int32(0)), kv_hi)
                 # Keys that every row of the tile sees: from the last row's window start to
                 # the first row's end.
                 all_lo = imax(q_last - my + 1, fx.Int32(0))
@@ -417,9 +409,6 @@ def build_varlen_fwd(
                             key = kv0 + h * 4 + (b * M + acc_row(v))
                             if const_expr(masked):
                                 vis = (key >= x_start) & (key < x_end)
-                                vis = vis | (
-                                    (key < sink_size) & (key < q_row + mx) & sink_on
-                                )
                             else:
                                 vis = key < kv_len
                             xl = vis.select(xl, neg_inf)
@@ -553,7 +542,6 @@ def build_varlen_fwd(
         lse_s_head: fx.Int32,
         window_left: fx.Int32,
         window_right: fx.Int32,
-        sink_size: fx.Int32,
         num_q_tiles: fx.Int32,
         batch: fx.Int32,
         stream: fx.Stream,
@@ -578,7 +566,6 @@ def build_varlen_fwd(
             lse_s_head,
             window_left,
             window_right,
-            sink_size,
             num_q_tiles,
         ).launch(
             grid=(num_heads, fx.Int64(num_q_tiles), fx.Int64(batch)),

@@ -1288,9 +1288,9 @@ def flydsl_mha_varlen_fwd(
     natural-log LSE with ``return_lse``), or None so the caller keeps its dispatch: for
     any other option, for the bf16 calls another kernel serves (ASM v3 at head dim 128
     and at head dim 256 MHA, mha_v4 at head dim 256 self-attention, OPUS at head dim
-    64 / 128 under ``AITER_ENABLE_FMHA_OPUS``), and for the calls CK runs faster: sink
-    tokens (``window_size[2]``) under a left window, and a soft cap on 128-row tiles.
-    Never raises on an unsupported configuration.
+    64 / 128 under ``AITER_ENABLE_FMHA_OPUS``), for sink tokens (``window_size[2]``)
+    under a left window, which the kernel does not implement, and for a soft cap on
+    128-row tiles, which CK runs faster. Never raises on an unsupported configuration.
     ``AITER_DISABLE_FLYDSL_VARLEN=1`` always returns None.
     """
     if int(os.environ.get("AITER_DISABLE_FLYDSL_VARLEN", "0")):
@@ -1419,8 +1419,8 @@ def flydsl_mha_varlen_fwd(
     masked = causal or left >= 0 or right >= 0
     if left < 0:
         sink_size = 0
-    # To keep sink tokens in view the kernel walks every key tile from the first to the
-    # window, which CK skips: CK is 1.4x (seqlen 1024) to 12x (8192) faster.
+    # The kernel has no sink tokens. CK skips the key tiles between them and the window,
+    # and a kernel that walks those tiles was 1.4x (seqlen 1024) to 12x (8192) slower.
     if sink_size > 0:
         return None
     # 128-row tiles (32x32x16 MFMA) halve the LDS reads per FLOP, but along a mask edge
@@ -1489,7 +1489,6 @@ def flydsl_mha_varlen_fwd(
         lse.stride(0) if return_lse else 0,
         left,
         right,
-        sink_size,
         (max_seqlen_q + block_m - 1) // block_m,
         batch,
         current_stream_arg(q.device),

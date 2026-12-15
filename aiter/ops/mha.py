@@ -4481,9 +4481,10 @@ def flash_attn_varlen_func(
     FlyDSL forward (gfx950, BF16 / FP16): a forward-only call that no ASM, OPUS or mha_v4
     kernel takes runs on a FlyDSL kernel instead of CK when headdim_v == headdim_q is a
     multiple of 16 from 32 to 256, with or without a window, sink_ptr and the LSE. CK
-    keeps the calls it runs faster: sink tokens under a left window, and most soft-cap
-    calls at headdim <= 128 (flydsl_mha_varlen_fwd in aiter/ops/flydsl/fmha_kernels.py
-    has the conditions). Set AITER_DISABLE_FLYDSL_VARLEN=1 to disable this path.
+    keeps sink tokens under a left window, which the FlyDSL kernel does not implement,
+    and the soft-cap calls it runs faster, most of them at headdim <= 128
+    (flydsl_mha_varlen_fwd in aiter/ops/flydsl/fmha_kernels.py has the conditions). Set
+    AITER_DISABLE_FLYDSL_VARLEN=1 to disable this path.
 
     Arguments:
         q: (total_q, nheads, headdim_q), where total_q = total number of query tokens in the batch.

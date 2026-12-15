@@ -1337,23 +1337,41 @@ def _env_var(name, value):
 
 
 @contextlib.contextmanager
-def _count_flydsl_varlen():
-    """Count the calls the FlyDSL gate serves; the dispatch looks it up per call."""
+def _record_varlen_kernels():
+    """The varlen forward kernels the public entry point asks, in order. The FlyDSL kernel
+    is "flydsl" when it serves the call and "flydsl declined" when it hands it back."""
     from aiter.ops.flydsl import fmha_kernels
 
-    orig = fmha_kernels.flydsl_mha_varlen_fwd
-    served = [0]
+    seen = []
 
-    def spy(*args, **kwargs):
-        out = orig(*args, **kwargs)
-        served[0] += out is not None
-        return out
+    def spy(name, fn):
+        def wrapped(*args, **kwargs):
+            seen.append(name)
+            return fn(*args, **kwargs)
 
-    fmha_kernels.flydsl_mha_varlen_fwd = spy
-    try:
-        yield served
-    finally:
-        fmha_kernels.flydsl_mha_varlen_fwd = orig
+        return wrapped
+
+    flydsl = fmha_kernels.flydsl_mha_varlen_fwd
+
+    def flydsl_spy(*args, **kwargs):
+        res = flydsl(*args, **kwargs)
+        seen.append("flydsl" if res is not None else "flydsl declined")
+        return res
+
+    # The dispatch looks every one of them up per call.
+    with pytest.MonkeyPatch.context() as patch:
+        for name in (
+            "fmha_v3_varlen_fwd",
+            "fmha_fwd_bf16_opus_varlen_fwd",
+            "mha_varlen_fwd",
+        ):
+            patch.setattr(mha_ops, name, spy(name, getattr(mha_ops, name)))
+        v4_entry = mha_ops._mha_v4_thd_entry()
+        if v4_entry is not None:
+            v4_spy = (spy("mha_v4", v4_entry[0]), *v4_entry[1:])
+            patch.setattr(mha_ops, "_mha_v4_thd_entry", lambda: v4_spy)
+        patch.setattr(fmha_kernels, "flydsl_mha_varlen_fwd", flydsl_spy)
+        yield seen
 
 
 def _flydsl_varlen_ref(
@@ -1484,16 +1502,18 @@ def test_flash_attn_varlen_func_flydsl(
 
     rtol, atol = (1e-3, 1e-3) if dtype == dtypes.fp16 else (2e-2, 1e-2)
     ret = {"gfx": get_gfx_runtime()}
+    kernels = {
+        "flydsl": {"flydsl"},
+        "ck": {"flydsl declined", "mha_varlen_fwd"},
+    }
     for name, disable in {"flydsl": "0", "ck": "1"}.items():
         with (
             _env_var("AITER_DISABLE_FLYDSL_VARLEN", disable),
-            _count_flydsl_varlen() as served,
+            _record_varlen_kernels() as seen,
         ):
             res, us = run_perftest(aiter.flash_attn_varlen_func, **kwargs)
         out, lse = res if return_lse else (res, None)
-        assert (served[0] > 0) == (
-            name == "flydsl"
-        ), f"{name}: the FlyDSL kernel served {served[0]} calls"
+        assert set(seen) == kernels[name], f"{name}: the calls ran on {set(seen)}"
         assert out.dtype == dtype, f"{name}: output dtype {out.dtype}"
         err = checkAllclose(
             o_ref,
@@ -1615,8 +1635,9 @@ def test_flash_attn_varlen_func_flydsl_gate():
             k=torch.randn(total, 2, 256, dtype=dtypes.fp16, device="cuda")[..., ::2]
         ),
         "out of another dtype": gate(out=out.to(dtypes.bf16)),
-        # CK is faster on these.
+        # The kernel has no sink tokens.
         "sink tokens under a left window": gate(window_size=(64, 0, 4)),
+        # CK is faster.
         "soft cap on 128-row tiles": gate(causal=False, logits_soft_cap=30.0),
     }
     with _env_var("AITER_DISABLE_FLYDSL_VARLEN", "1"):
@@ -1627,6 +1648,74 @@ def test_flash_attn_varlen_func_flydsl_gate():
         declined["softsign soft cap"] = gate(logits_soft_cap=30.0)
     served = [name for name, res in declined.items() if res is not None]
     assert not served, f"the FlyDSL gate served unsupported calls: {served}"
+
+
+@_FLYDSL_VARLEN_SKIP
+def test_flash_attn_varlen_func_flydsl_dispatch_order():
+    """The FlyDSL gate is asked ahead of the other varlen kernels, so it must hand back
+    every bf16 call that ASM v3, mha_v4 or OPUS takes: each of those calls must still run
+    on its kernel. The same call in fp16, which those kernels do not take, is the control
+    that the FlyDSL kernel serves it."""
+    torch.manual_seed(0)
+    lens = [100, 156]
+    total, max_len = sum(lens), max(lens)
+    cu = torch.tensor(
+        [0, *itertools.accumulate(lens)], dtype=torch.int32, device="cuda"
+    )
+
+    def kernels(dtype, d, hk, cu_k=cu, opus="0", **kw):
+        q = torch.randn(total, 8, d, dtype=dtype, device="cuda")
+        k = torch.randn(total, hk, d, dtype=dtype, device="cuda")
+        v = torch.randn_like(k)
+        with (
+            _env_var("AITER_DISABLE_FLYDSL_VARLEN", "0"),
+            _env_var("AITER_ENABLE_FMHA_OPUS", opus),
+            _env_var("AITER_FMHA_V4_THD", "1"),
+            _record_varlen_kernels() as seen,
+        ):
+            out = aiter.flash_attn_varlen_func(
+                q, k, v, cu, cu_k, max_len, max_len, causal=True, **kw
+            )
+        assert torch.isfinite(out.float()).all()
+        return seen
+
+    bf16, fp16 = dtypes.bf16, dtypes.fp16
+    served = ["flydsl"]
+    asm_v3 = ["flydsl declined", "fmha_v3_varlen_fwd"]
+    # Without Triton there is no mha_v4, and ASM v3 takes no GQA at head dim 256.
+    v4 = "mha_v4" if mha_ops._mha_v4_thd_entry() is not None else "mha_varlen_fwd"
+    cases = {
+        "bf16 hd128, ASM v3": (kernels(bf16, 128, 2), asm_v3),
+        "fp16 hd128": (kernels(fp16, 128, 2), served),
+        "bf16 hd256 MHA, own cu_seqlens_k, ASM v3": (
+            kernels(bf16, 256, 8, cu_k=cu.clone()),
+            asm_v3,
+        ),
+        "fp16 hd256 MHA, own cu_seqlens_k": (
+            kernels(fp16, 256, 8, cu_k=cu.clone()),
+            served,
+        ),
+        "bf16 hd256 GQA, one cu_seqlens, mha_v4": (
+            kernels(bf16, 256, 2),
+            ["flydsl declined", v4],
+        ),
+        "bf16 hd256 GQA, own cu_seqlens_k": (
+            kernels(bf16, 256, 2, cu_k=cu.clone()),
+            served,
+        ),
+        "bf16 hd64 under AITER_ENABLE_FMHA_OPUS, OPUS": (
+            kernels(bf16, 64, 2, opus="1"),
+            ["flydsl declined", "fmha_fwd_bf16_opus_varlen_fwd"],
+        ),
+        "bf16 hd64": (kernels(bf16, 64, 2), served),
+        # The kernel has no sink tokens.
+        "fp16 hd128 sink tokens under a left window, CK": (
+            kernels(fp16, 128, 2, window_size=(64, 0, 4)),
+            ["flydsl declined", "mha_varlen_fwd"],
+        ),
+    }
+    wrong = {name: seen for name, (seen, want) in cases.items() if seen != want}
+    assert not wrong, f"calls on other kernels than expected: {wrong}"
 
 
 if __name__ == "__main__":
@@ -1871,6 +1960,7 @@ if __name__ == "__main__":
 
     if get_gfx_runtime() == "gfx950":
         test_flash_attn_varlen_func_flydsl_gate()
+        test_flash_attn_varlen_func_flydsl_dispatch_order()
         flydsl_rows = [
             flash_attn_varlen_func_flydsl_benchmark(*case)
             for case in _flydsl_varlen_cases(args.batch_size, args.dtype)
