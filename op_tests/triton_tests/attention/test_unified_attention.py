@@ -3800,6 +3800,10 @@ def test_triton_unified_attn_deterministic_supported(monkeypatch) -> None:
         monkeypatch.setattr(ua, "DEVICE_ARCH", arch)
         assert ua.unified_attention_deterministic_supported() is decode
         assert ua.unified_attention_deterministic_supported(prefill=True) is prefill
+    # gfx942 has deterministic decode but no Gluon kernels: the call would fail
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx942")
+    assert not ua.unified_attention_deterministic_supported(backend="gluon")
+    assert ua.unified_attention_deterministic_supported(backend="TRITON")
     # the helper checks what the call checks
     monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx950")
     supported = ua.unified_attention_deterministic_supported

@@ -193,6 +193,11 @@ def _deterministic_unsupported(
         unsupported.append(
             f"{kind} on {DEVICE_ARCH} (verified on {', '.join(archs)} only)"
         )
+    if backend is not None and backend.lower() == "gluon" and not _is_gluon_available():
+        unsupported.append(
+            f"the gluon backend on {DEVICE_ARCH} "
+            f"(Gluon runs on {', '.join(_GLUON_SUPPORTED_ARCHS)} only)"
+        )
     if not prefill:
         return unsupported
     if backend is not None and backend.lower() != "triton":
