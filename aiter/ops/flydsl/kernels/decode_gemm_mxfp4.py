@@ -36,7 +36,7 @@ def compile_decode_gemm_mxfp4(
         scales: fx.Array[fx.Int32, padded_k // 4, 16]
         partial: fx.Array[fx.Float32, 16 * tile_n if k_waves == 2 else 1, 16]
 
-    @flyc.kernel
+    @flyc.kernel(name="decode_gemm_mxfp4")
     def kernel(A: fx.Tensor, B: fx.Tensor, AS: fx.Tensor, BS: fx.Tensor, C: fx.Tensor):
         tid = fx.Int32(fx.gpu.thread_id("x"))
         bid = fx.Int32(fx.gpu.block_id("x"))
@@ -72,10 +72,6 @@ def compile_decode_gemm_mxfp4(
         )
         a_swizzle = fx.static(fx.CoordSwizzleType.get(3, 0, [1], 2, [0]))
         a_coord = fx.make_composed_layout(a_swizzle, a_coord)
-        a_storage = fx.make_composed_layout(
-            fx.make_layout((32, M, k_tiles), (1, 32, M * 32)), a_coord
-        )
-        a_lds = lds.a.view(a_storage)
         a_linear = lds.a.view(fx.make_layout(M * padded_k // 8, 1))
         a_gather_layout = fx.make_layout((8, M, _UNBOUNDED_STAGE_EXTENT), (1, 8, M * 8))
         as_lds = lds.scales.view(fx.make_layout(padded_k // 4, 1))
@@ -194,7 +190,6 @@ def compile_decode_gemm_mxfp4(
             a_regs.append(r)
         for pos in range_constexpr(ceildiv(padded_k // 4, 256)):
             r = fx.make_rmem_tensor(1, fx.Int32)
-            idx = pos * 256 + tid
             fx.copy(load32, fx.slice(gas, (None, tid, pos)), r)
             as_regs.append(r)
         # Keeps the A staging loads ahead of the B-ring prefetch issued next, so
@@ -289,7 +284,7 @@ def compile_decode_gemm_mxfp4(
                 ar = fx.make_rmem_tensor(4, fx.Int32)
                 # The composed-view slice splits shift/add address generation
                 # and changes the ds_read schedule (+2 VGPRs for M16 split-K4).
-                # Keep the flat form of a_storage to preserve that lowering.
+                # Keep the flat a_linear form to preserve that lowering.
                 chunk = (half * 4 + lane // 16) ^ (safe_row % 8)
                 idx = safe_stage * (M * 32) + safe_row * 32 + chunk * 4
                 fx.copy(copy128, tile(a_linear, idx, 4), ar)
@@ -304,7 +299,7 @@ def compile_decode_gemm_mxfp4(
         mma = fx.make_mma_atom(fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, fx.Float4E2M1FN))
         tiled_mma = fx.make_tiled_mma(mma, fx.make_layout((1, 1, 1), (1, 1, 1)))
         a_shape = fx.make_view(
-            fx.recast_iter(fx.Float4E2M1FN, fx.get_iter(a_lds)),
+            fx.recast_iter(fx.Float4E2M1FN, fx.get_iter(a_linear)),
             fx.make_layout((16, 128), (128, 1)),
         )
         b_shape = fx.make_view(

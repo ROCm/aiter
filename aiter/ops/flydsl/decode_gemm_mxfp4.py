@@ -4,6 +4,7 @@
 import functools
 import re
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import get_gfx_runtime, get_lds_capacity_bytes
 
 # The parser is imported by AOT enumeration and the tuner; torch and the
@@ -64,6 +65,32 @@ def decode_gemm_mxfp4_lds_bytes(M, K, tile_n, k_waves, split_k=1):
 DECODE_GEMM_MXFP4_LDS_LIMIT = get_lds_capacity_bytes("gfx950")
 
 
+@aot_factory("decode_gemm_mxfp4")
+@functools.cache
+def _decode_launcher(*, M, N, K, tile_n, k_waves, num_buffers, split_k):
+    from aiter.ops.flydsl.kernels.decode_gemm_mxfp4 import compile_decode_gemm_mxfp4
+
+    return compile_decode_gemm_mxfp4(
+        M=M,
+        N=N,
+        K=K,
+        tile_n=tile_n,
+        k_waves=k_waves,
+        num_buffers=num_buffers,
+        split_k=split_k,
+    )
+
+
+@aot_factory("decode_gemm_mxfp4_reduce")
+@functools.cache
+def _decode_reduce_launcher(*, M, N, split_k):
+    from aiter.ops.flydsl.kernels.decode_gemm_mxfp4_reduce import (
+        compile_decode_gemm_mxfp4_reduce,
+    )
+
+    return compile_decode_gemm_mxfp4_reduce(M=M, N=N, split_k=split_k)
+
+
 def flydsl_decode_gemm_mxfp4(
     A,
     B,
@@ -86,14 +113,9 @@ def flydsl_decode_gemm_mxfp4(
     separate launch. workspace may supply that buffer; otherwise it is
     allocated per call, including from the graph pool during capture.
     """
-    import flydsl.expr as fx
     import torch
 
-    from aiter.ops.flydsl.kernels.decode_gemm_mxfp4 import compile_decode_gemm_mxfp4
-    from aiter.ops.flydsl.kernels.decode_gemm_mxfp4_reduce import (
-        compile_decode_gemm_mxfp4_reduce,
-    )
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
 
     M, packed_k = A.shape
     N = B.shape[0]
@@ -148,29 +170,36 @@ def flydsl_decode_gemm_mxfp4(
                 (split_k, M, N), device=A.device, dtype=torch.float32
             )
         target = workspace
-    exe = compile_decode_gemm_mxfp4(
-        M=M,
-        N=N,
-        K=K,
-        tile_n=tile_n,
-        k_waves=k_waves,
-        num_buffers=num_buffers,
-        split_k=split_k,
-    )
-    _run_compiled(
-        exe,
-        A.view(torch.int32).view(-1),
-        B.view(torch.int32).view(-1),
-        A_scale.view(torch.int32).view(-1),
-        B_scale.view(torch.int32).view(-1),
-        target.view(-1),
-        fx.Stream(torch.cuda.current_stream(A.device)),
-    )
-    if split_k > 1:
+    # int32 retyping needs a byte count divisible by 4; raise ValueError so the
+    # gemm_a4w4 caller falls back instead of a RuntimeError escaping view().
+    if any(t.numel() % 4 for t in tensors[:4]):
+        raise ValueError("decode MXFP4 operand byte counts must be divisible by 4")
+    stream = current_stream_arg(A.device)
+    with torch.cuda.device(A.device):
         _run_compiled(
-            compile_decode_gemm_mxfp4_reduce(M=M, N=N, split_k=split_k),
-            workspace.view(-1),
-            out.view(-1),
-            fx.Stream(torch.cuda.current_stream(A.device)),
+            _decode_launcher.lazy(
+                M=M,
+                N=N,
+                K=K,
+                tile_n=tile_n,
+                k_waves=k_waves,
+                num_buffers=num_buffers,
+                split_k=split_k,
+            ),
+            A.view(-1).view(torch.int32),
+            B.view(-1).view(torch.int32),
+            A_scale.view(-1).view(torch.int32),
+            B_scale.view(-1).view(torch.int32),
+            target.view(-1),
+            stream,
+            specialization_key=A.device,
         )
+        if split_k > 1:
+            _run_compiled(
+                _decode_reduce_launcher.lazy(M=M, N=N, split_k=split_k),
+                workspace.view(-1),
+                out.view(-1),
+                stream,
+                specialization_key=A.device,
+            )
     return out

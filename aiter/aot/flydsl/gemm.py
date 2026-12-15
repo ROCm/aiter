@@ -316,8 +316,8 @@ def _a4w4_blockscale(job: dict) -> None:
     gemm_a4w4(
         _empty(m, k // 2, dtype=dtypes.fp4x2),
         _empty(n, k // 2, dtype=dtypes.fp4x2),
-        _empty(-(-m // 256) * 256, k // 32, dtype=dtypes.fp8_e8m0),
-        _empty(-(-n // 256) * 256, k // 32, dtype=dtypes.fp8_e8m0),
+        _empty(-(-m // 256) * 256, -(-k // 256) * 8, dtype=dtypes.fp8_e8m0),
+        _empty(-(-n // 256) * 256, -(-k // 256) * 8, dtype=dtypes.fp8_e8m0),
         dtype=dtypes.bf16,
     )
 

@@ -14,7 +14,7 @@ from aiter.ops.flydsl.kernels.kernels_common import ceildiv
 
 @lru_cache(maxsize=128)
 def compile_decode_gemm_mxfp4_reduce(*, M, N, split_k):
-    @flyc.kernel
+    @flyc.kernel(name="decode_gemm_mxfp4_reduce")
     def kernel(workspace: fx.Tensor, out: fx.Tensor):
         bid = fx.Int32(fx.gpu.block_id("x"))
         tid = fx.Int32(fx.gpu.thread_id("x"))
