@@ -4357,6 +4357,37 @@ def test_mha_v4_causal_kv_splits_auto_at_head_dim_128(
     assert picked == [mxfp4, eight_bit, eight_bit], picked
 
 
+@parametrize(
+    ("batch", "query_length", "heads", "key_length", "splits"),
+    [
+        param(1, 1000, 1, 1000, 3, id="4_work_groups"),
+        param(1, 1560, 5, 32760, 8, id="35_work_groups_of_a_kv_cache"),
+        param(1, 1560, 8, 20280, 5, id="56_work_groups_of_a_kv_cache"),
+        param(1, 1560, 10, 15600, 4, id="70_work_groups_of_a_kv_cache"),
+        param(1, 16384, 2, 16384, 4, id="128_work_groups_of_long_keys"),
+        param(1, 4608, 12, 4608, 2, id="216_work_groups"),
+        param(1, 4096, 15, 4096, 2, id="240_work_groups"),
+        param(1, 6144, 12, 6144, 2, id="288_work_groups"),
+        param(1, 4608, 24, 4608, 1, id="past_one_wave"),
+    ],
+)
+def test_mha_v4_causal_kv_splits_auto_on_gfx942(
+    batch, query_length, heads, key_length, splits
+):
+    """gfx942 takes its own constants: the counts measured best on MI325X's 304 CUs (hd128, every
+    other count at least 3% slower), the same for a BF16 and an 8-bit Q."""
+    shape = (batch, query_length, heads, key_length)
+    with (
+        patched_attr(mha_v4_module, "get_gfx", lambda: "gfx942"),
+        _patched_cu_count(304),
+    ):
+        picked = [
+            mha_v4_kv_splits(*shape, q_format=q_format, causal=True, head_dim=128)
+            for q_format in (AttentionFormat.BF16, AttentionFormat.INT8)
+        ]
+    assert picked == [splits, splits], picked
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
 @parametrize(
     "kwargs,error,match",
