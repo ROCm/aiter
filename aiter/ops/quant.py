@@ -71,11 +71,12 @@ def _smoothquant_operands(
         raise RuntimeError(
             f"{name}: only fp16 and bf16 input is supported, got {input.dtype}"
         )
-    if out.dtype not in (dtypes.i8, dtypes.fp8):
-        raise RuntimeError(
-            f"{name}: only int8 and fp8 ({dtypes.fp8}) out is supported, "
-            f"got {out.dtype}"
-        )
+    # Where aiter has no fp8 dtype for the GPU, dtypes.fp8 is uint8, which the
+    # kernel takes for fp4: only int8 is served there.
+    fp8_served = dtypes.fp8 != torch.uint8
+    if out.dtype != dtypes.i8 and not (fp8_served and out.dtype == dtypes.fp8):
+        served = f"int8 and fp8 ({dtypes.fp8})" if fp8_served else "int8"
+        raise RuntimeError(f"{name}: only {served} out is supported, got {out.dtype}")
     # The kernel reads and writes these as fp32 / int32 whatever their dtype.
     for arg, t, dtype in (
         ("x_scale", x_scale, dtypes.fp32),
