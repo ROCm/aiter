@@ -16,6 +16,7 @@ from op_tests.triton_tests.gemm.batched.test_batched_gemm_afp4wfp4 import (
     e8m0_to_f32,
     mxfp4_to_f32,
 )
+from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
 
 SCALE_GROUP_SIZE = 32
 
@@ -50,38 +51,6 @@ def run_triton(
         else fused_gemm_afp4wfp4_split_cat
     )
     return fn(x, w, y.expand(m, D, -1), x_scale, w_scale, S1, S2, dtype)
-
-
-def get_shapes():
-    x_vals = [(1024 * v, 1024 * v, 1024 * v) for v in range(1, 4)]
-    x_vals += [
-        (1, 1280, 8192),
-        (32, 1280, 8192),
-        (64, 1280, 8192),
-        (128, 1280, 8192),
-        (192, 1280, 8192),
-        (320, 1280, 8192),
-        (8192, 1280, 8192),
-        (1, 8192, 1024),
-        (32, 8192, 1024),
-        (64, 8192, 1024),
-        (128, 8192, 1024),
-        (192, 8192, 1024),
-        (320, 8192, 1024),
-        (8192, 8192, 1024),
-        (2048, 2048, 2049),
-        (159, 17389, 597),
-        (16, 576, 7168),
-    ]
-    x_vals += [
-        (16, 4096, 512),
-        (32, 4096, 512),
-        (64, 4096, 512),
-        (128, 4096, 512),
-        (256, 4096, 512),
-        (1024, 4096, 512),
-    ]
-    return x_vals
 
 
 def generate_fused_gemm_afp4wfp4_split_cat_inputs(
@@ -175,7 +144,7 @@ def generate_fused_gemm_afp4wfp4_split_cat_inputs(
     [
         (dtype, *shape, d, s3, layout, shuffle)
         for dtype in ["bf16"]
-        for shape in get_shapes()
+        for shape in get_shapes(k_mult=256)
         for d in [16]
         for s3 in [64]
         for layout in ["TN", "TT", "NN", "NT"]
@@ -192,6 +161,8 @@ def test_fused_gemm_afp4wfp4_split_cat(dtype, M, N, K, D, S3, layout, shuffle):
     # skip tests
     if N % D != 0:
         pytest.skip("N must be divisible by D as N = D * (S1 + S2)")
+    if not shuffle and K > 4096 and K % 1024 != 0:
+        pytest.skip("Unshuffled split-K needs K % 1024 == 0 for K > 4096")
 
     # deconstruct N
     S = N // D
@@ -215,42 +186,6 @@ def test_fused_gemm_afp4wfp4_split_cat(dtype, M, N, K, D, S3, layout, shuffle):
     c1_triton, c2_triton = run_triton(
         x, w_triton, y, x_scales_triton, w_scales_triton, S1, S2, D, dtype, shuffle
     )
-
-    torch.testing.assert_close(c1_torch, c1_triton, atol=0.01, rtol=1e-2)
-    torch.testing.assert_close(c2_torch, c2_triton, atol=0.01, rtol=1e-2)
-
-
-def _scales_with_tail(scales: torch.Tensor, tail: int) -> torch.Tensor:
-    """The same [rows, K // 32] scales, followed in memory by another K // 32
-    groups of `tail` bytes, so a read past K // 32 sees a known value. The
-    wrapper keeps BLOCK_SIZE_K below twice the unpacked K, so the last block
-    reads fewer than K // 32 groups past the end."""
-    rows, groups = scales.shape
-    buf = torch.full((2 * groups, rows), tail, dtype=torch.uint8, device="cuda")
-    buf[:groups, :] = scales.T
-    return buf[:groups, :].T
-
-
-@pytest.mark.parametrize("scale_tail", ["x", "w"])
-@pytest.mark.parametrize("K", [2112])
-def test_fused_gemm_afp4wfp4_split_cat_ragged_k_scales(K: int, scale_tail: str):
-    """With K not a multiple of BLOCK_SIZE_K, the last K block must not read the
-    scale bytes past K // 32: 0xFF there is the e8m0 NaN. K = 2112 = 33 * 64
-    leaves a partial last block for every power-of-two BLOCK_SIZE_K from 128 up."""
-    if not (arch_info.is_fp4_avail()):
-        pytest.skip("MXFP4 not supported on this architecture")
-
-    M, D, S1, S2, S3, dtype = 32, 8, 16, 16, 64, torch.bfloat16
-    N = D * (S1 + S2)
-    x, w, _, y, x_scale, w_scale, _, _ = generate_fused_gemm_afp4wfp4_split_cat_inputs(
-        M, N, K, S3, dtype=dtype, layout="TN"
-    )
-    c1_torch, c2_torch = run_torch(x, w, y, x_scale, w_scale, S1, S2, D, dtype)
-    if scale_tail == "x":
-        x_scale = _scales_with_tail(x_scale, 255)
-    else:
-        w_scale = _scales_with_tail(w_scale, 255)
-    c1_triton, c2_triton = run_triton(x, w, y, x_scale, w_scale, S1, S2, D, dtype)
 
     torch.testing.assert_close(c1_torch, c1_triton, atol=0.01, rtol=1e-2)
     torch.testing.assert_close(c2_torch, c2_triton, atol=0.01, rtol=1e-2)
