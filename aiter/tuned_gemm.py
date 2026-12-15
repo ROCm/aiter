@@ -31,6 +31,8 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.gemm_op_common import get_padded_m
 from aiter.plugin import route as _route
 
+_PREFER_FLYDSL_BF16 = os.getenv("AITER_PREFER_FLYDSL_BF16", "0") == "1"
+
 try:
     from aiter.ops.opus import opus_gemm as _opus_launch
 except Exception:  # noqa: BLE001  blanket catch is intentional here
@@ -527,6 +529,30 @@ def _gemm_a16w16(
         if gfx not in SUPPORTED_OPUS_ARCHES:
             gfx = get_gfx_runtime()
             cu_num = get_cu_num()
+        if (
+            _PREFER_FLYDSL_BF16
+            and gfx == "gfx1250"
+            and not bpreshuffle
+            and not use_bias
+            and scale_a is None
+            and scale_b is None
+            and scale_c is None
+            and inp_view.dtype == B.dtype == torch.bfloat16
+            and otype in (torch.bfloat16, torch.float32)
+            and n > 0
+            and n % 16 == 0
+            and k > 0
+            and k % 32 == 0
+            and inp_view.is_contiguous()
+            and B.is_contiguous()
+            and (out is None or out.is_contiguous())
+        ):
+            from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16
+
+            result = gemm_a16w16(
+                inp_view, B, dtype=otype, y=None if out is None else out.view(m, n)
+            )
+            return result.view(*A.shape[:-1], n)
         config = get_GEMM_A16W16_config(
             M=m,
             N=n,
