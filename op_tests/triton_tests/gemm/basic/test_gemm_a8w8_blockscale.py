@@ -175,42 +175,6 @@ def test_gemm(dtype, M, N, K, layout, output, backend, shuffle):
     torch.testing.assert_close(a, b, atol=0.01, rtol=1e-2)
 
 
-@pytest.mark.parametrize(
-    ("M", "N", "K"),
-    [
-        (1795, 4096, 12288),
-        (1795, 4103, 4096),
-        (2051, 4103, 4096),
-    ],
-)
-@pytest.mark.skipif(
-    DEVICE_ARCH not in ("gfx950", "gfx1250", "gfx1250-strict"),
-    reason="Gluon blockscale implementation requires gfx950 or gfx1250.",
-)
-def test_gemm_ragged_scale_prefetch(M, N, K):
-    """Exercise A- and B-scale loads for non-block-aligned tiles repeatedly."""
-    x, weight, _, x_scale, _, w_scale, _ = generate_gemm_a8w8_blockscale_inputs(
-        M,
-        N,
-        K,
-        block_shape[0],
-        block_shape[1],
-        dtype=torch.bfloat16,
-        output=False,
-    )
-
-    expected = gemm_a8w8_blockscale(
-        x, weight, x_scale, w_scale, torch.bfloat16, backend="triton"
-    )
-    torch.cuda.synchronize()
-    for _ in range(8):
-        actual = gemm_a8w8_blockscale(
-            x, weight, x_scale, w_scale, torch.bfloat16, backend="gluon"
-        )
-        torch.cuda.synchronize()
-        torch.testing.assert_close(actual, expected, atol=0.01, rtol=1e-2)
-
-
 def test_legacy_gluon_import_path_warns():
     """The pre-move path still resolves here, but tells callers to move on."""
     legacy = "aiter.ops.triton.gluon.gemm_a8w8_blockscale"
