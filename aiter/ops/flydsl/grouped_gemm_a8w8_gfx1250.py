@@ -8,11 +8,14 @@ Operands:
 - ``XQ``: ``[M, K]`` fp8. The rows of an expert are contiguous.
 - ``WQ``: ``[E, N, K]`` fp8, 16x16 preshuffled for each expert.
 - ``x_scale``: ``[M, K//32]`` e8m0, row-major, or the M16K4 layout
-  ``[M//16, K//128, 16, 4]`` of the MoE quant kernels.
-- ``w_scale``: ``[E, N, K//32]`` e8m0, n32k4 shuffled for each expert, or
+  ``[M//16, K128, 16, 4]`` of the MoE quant kernels.
+- ``w_scale``: ``[E, N, 4*K128]`` e8m0, n32k4 shuffled for each expert, or
   ``[E, N//32, K//32]`` row-major 32x32 blocks.
 - ``Out``: ``[M, N]`` bf16/fp16, or fp8 with a row-major ``[M, N//32]`` e8m0
   scale.
+
+K is a multiple of 32. ``K128 = ceil(K / 128)``: the M16K4 and n32k4 scales hold
+whole groups of 128, and the generic kernel reads zeros past K.
 """
 
 from __future__ import annotations
@@ -30,10 +33,15 @@ _OUT_IS_F16 = {torch.bfloat16: 0, torch.float16: 1}
 _HAS_BIAS = {torch.bfloat16: 1, torch.float32: 2, torch.float16: 3}
 
 
+def scale_k_blocks(k: int) -> int:
+    """e8m0 bytes for each row of an M16K4 or n32k4 scale: whole groups of 128."""
+    return -(-k // 128) * 4
+
+
 def m16k4_scale_to_row_major(scale: Tensor, rows: int, k: int) -> Tensor:
-    """Copy an M16K4 e8m0 scale ``[rows//16, k//128, 16, 4]`` to ``[rows, k//32]``."""
-    s = scale.view(rows // 16, k // 128, 16, 4).permute(0, 2, 1, 3)
-    return s.reshape(rows, k // MX32_BLOCK_K)
+    """Copy an M16K4 e8m0 scale ``[rows//16, K128, 16, 4]`` to ``[rows, k//32]``."""
+    s = scale.view(rows // 16, -(-k // 128), 16, 4).permute(0, 2, 1, 3)
+    return s.reshape(rows, -1)[:, : k // MX32_BLOCK_K].contiguous()
 
 
 def grouped_a8w8_fuses_quant(
@@ -45,8 +53,15 @@ def grouped_a8w8_fuses_quant(
 
 def grouped_a8w8_num_buffers(num_buffers: int, K: int, tile_k: int = TILE_K) -> int:
     """Largest buffer count, at most ``num_buffers``, that the generic kernel
-    can run on the K tiles of ``K``."""
-    return max(2, min(int(num_buffers), K // tile_k))
+    can run on the K tiles of ``K``. The last K tile can be in part past ``K``."""
+    return max(2, min(int(num_buffers), -(-K // tile_k)))
+
+
+def grouped_a8w8_compute_bound(
+    tile_m: int, tile_n: int, m_warp: int, n_warp: int, num_buffers: int, K: int
+) -> bool:
+    """True if the compute-bound kernel runs this tile. It has no K tail."""
+    return (m_warp, n_warp) == (2, 2) and K % TILE_K == 0
 
 
 def _check_operands(
@@ -62,16 +77,19 @@ def _check_operands(
     w_scale_32x32,
     swiglu,
     scale_out=None,
+    k_tail_ok=False,
+    x_scale_m16k4=False,
 ):
     M, K = XQ.shape
     E, N, _ = WQ.shape
     k_blocks = K // MX32_BLOCK_K
-    sb_shape = (E, N // 32 if w_scale_32x32 else N, k_blocks)
+    sb_shape = (E, N // 32, k_blocks) if w_scale_32x32 else (E, N, scale_k_blocks(K))
+    sa_shape = (M, scale_k_blocks(K) if x_scale_m16k4 else k_blocks)
     if (
-        WQ.shape[2] != K
-        or K % TILE_K
+        tuple(WQ.shape) != (E, N, K)
+        or K % (MX32_BLOCK_K if k_tail_ok else TILE_K)
         or N % (tile_n * cluster_n)
-        or tuple(x_scale.shape) != (M, k_blocks)
+        or tuple(x_scale.shape) != sa_shape
         or tuple(w_scale.shape) != sb_shape
         or tuple(Out.shape) != (M, N // 2 if swiglu else N)
         or (scale_out is None and Out.dtype not in _OUT_IS_F16)
@@ -136,6 +154,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
     a multiple of ``m_align`` (``tile_m`` when 0). ``bias`` is ``[E, N]``.
     ``x_scale_m16k4`` reads ``x_scale`` in the M16K4 layout. With ``scale_out``
     the kernel writes ``Out`` as fp8 and its row-major e8m0 scale to ``scale_out``.
+    K is a multiple of 32: the kernel reads zeros past it in the last K tile.
     """
     M, K = XQ.shape
     E, N, _ = WQ.shape
@@ -153,21 +172,24 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
         w_scale_32x32,
         swiglu,
         scale_out,
+        k_tail_ok=True,
+        x_scale_m16k4=x_scale_m16k4,
     )
     if x_scale_m16k4 and (M % 16 or tile_m % 16):
         raise RuntimeError("[FlyDSL gfx1250 grouped mxfp8_32] M16K4 scale needs M % 16")
-    if K % tile_k:
-        raise RuntimeError(f"[FlyDSL gfx1250 grouped mxfp8_32] K {K} % tile_k {tile_k}")
+    # The kernel rounds the K tiles up: the last one is in part past K.
+    k_tail = K % tile_k != 0
+    k_tiles = -(-K // tile_k)
     min_k_tiles = 1 if num_buffers == 2 else num_buffers
-    if K // tile_k < min_k_tiles:
+    if k_tiles < min_k_tiles:
         raise RuntimeError(
             f"[FlyDSL gfx1250 grouped mxfp8_32] {num_buffers} buffers need "
-            f"{min_k_tiles} or more K tiles, got {K // tile_k}"
+            f"{min_k_tiles} or more K tiles, got {k_tiles}"
         )
-    if persistent_programs and (K // tile_k) % num_buffers:
+    if not k_tail and persistent_programs and k_tiles % num_buffers:
         raise RuntimeError(
             "[FlyDSL gfx1250 grouped mxfp8_32] persistent programs need a whole "
-            f"number of ring turns: K tiles {K // tile_k}, buffers {num_buffers}"
+            f"number of ring turns: K tiles {k_tiles}, buffers {num_buffers}"
         )
     _g._lazy_import()
     stream = _g._fx.Stream(torch.cuda.current_stream(device=XQ.device))
@@ -203,6 +225,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
         has_bias,
         x_scale_m16k4,
         int(persistent_programs),
+        k_tail,
     )
     _g._run_compiled(
         _g.gemm_a8w8_launcher.lazy(),
@@ -227,7 +250,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
         False,  # a_preshuffle
         x_scale_m16k4,  # a_scale_preshuffled
         bool(w_scale_32x32),
-        False,  # k_tail
+        k_tail,
         _g._ptr_arg(scale_out if fuse_quant else Out),
         _g._ptr_arg(psum),
         _g._ptr_arg(bias if bias is not None else psum),
@@ -398,16 +421,21 @@ def flydsl_grouped_gemm_a8w8_masked(
     ``grouped_a8w8_fuses_quant`` have this. 2x2 waves select the compute-bound
     kernel, other wave grids the generic kernel. With ``persistent_workers`` the
     generic kernel runs that many programs, each over a share of the tiles.
+    K is a multiple of 32; the M16K4 ``a_scale`` and ``w_scale`` hold whole
+    groups of 128 (``scale_k_blocks``). Only the generic kernel takes a K that
+    is not a multiple of 128, so it then also takes the 2x2 tiles.
     """
     out2 = out.view(contiguous_m, -1)
     XQ = a.view(contiguous_m, K)
     WQ = w.view(n_experts, N, K)
-    compute = (m_warp, n_warp) == (2, 2)
+    compute = grouped_a8w8_compute_bound(tile_m, tile_n, m_warp, n_warp, num_buffers, K)
     if a_scale_m16k4 and compute:
         a_scale = m16k4_scale_to_row_major(a_scale, contiguous_m, K)
         a_scale_m16k4 = False
-    x_scale = a_scale.view(contiguous_m, K // MX32_BLOCK_K)
-    ws = w_scale.view(n_experts, N, K // MX32_BLOCK_K)
+    x_scale = a_scale.view(
+        contiguous_m, scale_k_blocks(K) if a_scale_m16k4 else K // MX32_BLOCK_K
+    )
+    ws = w_scale.view(n_experts, N, scale_k_blocks(K))
     cluster_n = max(1, int(cluster_n))
     kw = {
         "bias": bias,

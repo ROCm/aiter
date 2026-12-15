@@ -955,6 +955,7 @@ def _grouped_a8w4_tdm_moe(
 
     from aiter.ops.flydsl.grouped_gemm_a8w8_gfx1250 import (
         flydsl_grouped_gemm_a8w8_masked,
+        grouped_a8w8_compute_bound,
         grouped_a8w8_fuses_quant,
         grouped_a8w8_num_buffers,
     )
@@ -1067,9 +1068,13 @@ def _grouped_a8w4_tdm_moe(
         # WMMA M repeat.
         wmma_rep = wmma_rep2 = 1
         # A short K has fewer K tiles than the buffers of an untuned call.
-        if (m_warp, n_warp) != (2, 2):
+        if not grouped_a8w8_compute_bound(
+            tile_m, tile_n, m_warp, n_warp, num_buffers, model_dim
+        ):
             num_buffers = grouped_a8w8_num_buffers(num_buffers, model_dim, tile_k)
-        if (m_warp2, n_warp2) != (2, 2):
+        if not grouped_a8w8_compute_bound(
+            tile_m2, tile_n2, m_warp2, n_warp2, num_buffers2, inter_dim
+        ):
             num_buffers2 = grouped_a8w8_num_buffers(num_buffers2, inter_dim, tile_k2)
     _align_m = max(tile_m, tile_m2)
     # Handling for decode routing activating fewer experts than prefill.
@@ -1505,10 +1510,15 @@ def _grouped_a8w4_tdm_moe(
     _compact_ascale_buf = None
     _row_to_token = _apre_row_to_token
     # The compute-bound a8w8 GEMM1 (2x2 waves) reads a row-major scale.
-    _a1_rm_gather = _compact_ascale and _is_a8w8 and (m_warp, n_warp) == (2, 2)
+    _a1_rm_gather = (
+        _compact_ascale
+        and _is_a8w8
+        and (m_warp, n_warp) == (2, 2)
+        and model_dim % 128 == 0
+    )
     if _compact_ascale:
         _compact_ascale_buf = torch.empty(
-            (token_num, model_dim // 32), dtype=torch.uint8, device=device
+            (token_num, -(-model_dim // 128) * 4), dtype=torch.uint8, device=device
         )
         # -1 marks tile padding no route points at, which the rebuild zero-fills.
         _row_to_token = torch.full(
@@ -2490,8 +2500,8 @@ def grouped_a8w8_gate_misses(
     if activation != ActivationType.Swiglu:
         misses.append(f"{activation}, need SwiGLU")
     for name, dim in (("model_dim", model_dim), ("inter_dim", inter_dim)):
-        if dim % 128:
-            misses.append(f"{name} {dim} is not a multiple of 128")
+        if dim % 64:
+            misses.append(f"{name} {dim} is not a multiple of 64")
     for name, present in (
         ("fused EP scatter (stage2_scatter)", has_stage2_scatter),
         ("dispatch context", has_dispatch_context),
@@ -2662,7 +2672,7 @@ def grouped_gemm_gfx1250_a8w4(
     is_grouped_a4w4 = q_dtype_a == dtypes.fp4x2 and w_is_mxfp4
     is_grouped_a8w4 = q_dtype_a == dtypes.fp8 and w_is_mxfp4
     # MXFP8 weights (fp8 with a 1x32 e8m0 scale) take the a8w8 GEMM kernels. They
-    # have SwiGLU only, need K and N in whole 128 blocks, and run on the plain
+    # have SwiGLU only, need K and N in whole 64 blocks, and run on the plain
     # layout: no dispatch context and no fused EP scatter.
     w_is_mxfp8 = (
         q_dtype_w == dtypes.fp8 and w1.dtype == dtypes.fp8 and w2.dtype == dtypes.fp8

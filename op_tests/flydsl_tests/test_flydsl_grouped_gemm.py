@@ -1333,6 +1333,62 @@ def test_grouped_a8w8_swiglu_matches_torch_ref(tokens, bias_dtype, monkeypatch):
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize("tokens", [1, 77, 1024])
+@pytest.mark.parametrize("dims", [(320, 448), (576, 320), (448, 576)])
+def test_grouped_a8w8_k_tail_matches_torch_ref(tokens, dims, monkeypatch):
+    """model_dim and inter_dim in multiples of 64 that are not multiples of 128:
+    the last K tile of each GEMM is half past K, and no tensor has a pad."""
+    calls = _count_a8w8_gemms(monkeypatch)
+    run_moe(
+        "a8w8",
+        experts=64,
+        tokens=tokens,
+        topk=4,
+        model_dim=dims[0],
+        inter_dim=dims[1],
+        bias_column_pattern=True,
+    )
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("tokens", [1, 77, 1024])
+@pytest.mark.parametrize("m_warp,n_warp,workers", [(1, 4, 96), (2, 2, 0)])
+def test_grouped_a8w8_k_tail_tuned_tiles(tokens, m_warp, n_warp, workers, monkeypatch):
+    """A K tail with the tiles of a tuned row: persistent programs, whose ring
+    runs whole turns past K, and 2x2 waves, which then take the generic kernel."""
+    from aiter.ops.flydsl import grouped_gemm_a8w8_gfx1250 as a8w8
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
+
+    compute = []
+    original = a8w8.run_grouped_gemm_a8w8_mxfp8_32_gfx1250
+    monkeypatch.setattr(
+        a8w8,
+        "run_grouped_gemm_a8w8_mxfp8_32_gfx1250",
+        lambda *a, **k: compute.append(1) or original(*a, **k),
+    )
+    row = {
+        "tile_m": "32",
+        "tile_n": "320",
+        "tile_k": "128",
+        "tile_m2": "32",
+        "tile_n2": "192",
+        "tile_k2": "128",
+        "m_warp": str(m_warp),
+        "n_warp": str(n_warp),
+        "m_warp2": str(m_warp),
+        "n_warp2": str(n_warp),
+        "num_buffers": "4",
+        "num_buffer_stage2": "4",
+        "persistent_workers": str(workers or ""),
+        "persistent_workers2": str(workers or ""),
+    }
+    monkeypatch.setattr(grouped, "_find_grouped_config", lambda **kw: row)
+    calls = _count_a8w8_gemms(monkeypatch)
+    run_moe("a8w8", experts=64, tokens=tokens, topk=4, model_dim=576, inter_dim=320)
+    assert calls == [(32, m_warp, n_warp)] * 2
+    assert not compute
+
+
 def test_grouped_a8w8_swiglu_limit_clamps(monkeypatch):
     calls = _count_a8w8_gemms(monkeypatch)
     run_moe("a8w8", swiglu_limit=1.0)
@@ -1372,9 +1428,10 @@ def test_grouped_a8w8_gate_names_what_a_call_does_not_meet():
     swiglu = ActivationType.Swiglu
     assert grouped_a8w8_gate_misses(dtypes.fp8, swiglu, 3072, 3072) == ()
     # GPT-OSS without padding.
-    assert grouped_a8w8_gate_misses(dtypes.fp8, swiglu, 2880, 2880) == (
-        "model_dim 2880 is not a multiple of 128",
-        "inter_dim 2880 is not a multiple of 128",
+    assert grouped_a8w8_gate_misses(dtypes.fp8, swiglu, 2880, 2880) == ()
+    assert grouped_a8w8_gate_misses(dtypes.fp8, swiglu, 2912, 2848) == (
+        "model_dim 2912 is not a multiple of 64",
+        "inter_dim 2848 is not a multiple of 64",
     )
     (silu,) = grouped_a8w8_gate_misses(dtypes.fp8, ActivationType.Silu, 512, 512)
     assert "need SwiGLU" in silu
@@ -1783,10 +1840,12 @@ def _run_csv_file(args, csv_path: str) -> None:
 
         # Both GEMMs need K to be a multiple of the 128-wide WMMA step; a tile_k
         # that does not divide K runs a clamped last k-tile, so K needs no floor.
-        if model_dim % 128 or inter_dim % 128:
+        # The a8w8 GEMMs take a K tail: multiples of 64.
+        k_step = 64 if data_format == "a8w8" else 128
+        if model_dim % k_step or inter_dim % k_step:
             print(
                 f"[csv] row {idx}: skipped model_dim={model_dim} "
-                f"inter_dim={inter_dim} (not a multiple of 128)",
+                f"inter_dim={inter_dim} (not a multiple of {k_step})",
                 flush=True,
             )
             continue

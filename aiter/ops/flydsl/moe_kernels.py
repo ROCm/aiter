@@ -4229,7 +4229,8 @@ def flydsl_moe_fused_quant_preshuffle(
     if payload_preshuffled and n_rows % 16:
         raise ValueError("preshuffled payload requires a multiple of 16 rows")
     Pb = feat_dim if quant_mode == "fp8" else feat_dim // 2
-    Ws = feat_dim // 32
+    # e8m0 bytes for each row, in whole groups of 128 along K.
+    Ws = -(-feat_dim // 128) * 4
     if out_payload is None:
         out_payload = torch.empty((E, max_m, Pb), dtype=torch.uint8, device=device)
     if row_major_scale and not prequantized:
