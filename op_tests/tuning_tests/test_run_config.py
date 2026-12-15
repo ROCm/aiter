@@ -14,9 +14,11 @@ Run:
 
 import csv
 import os
+import random
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 
 AITER_ROOT = os.path.dirname(
@@ -33,6 +35,13 @@ MODEL_CONFIGS_DIR = os.path.join(CONFIGS_DIR, "model_configs")
 #   TUNE_TEST_CONFIG="configs/a8w8_blockscale_tuned_gemm.csv:model_configs/xxx.csv"
 TUNE_TEST_FAMILY = os.environ.get("TUNE_TEST_FAMILY")
 TUNE_TEST_CONFIG = os.environ.get("TUNE_TEST_CONFIG")
+
+# A family with ``sample_per_backend`` runs a fixed-seed random sample of its
+# rows: that many per backend (``libtype``) that apply to this GPU. One probe
+# takes about 4 s, so the full BF16 table needs hours. Set TUNE_TEST_FULL=1 to
+# run every row.
+TUNE_TEST_FULL = os.environ.get("TUNE_TEST_FULL") == "1"
+SAMPLE_SEED = 0
 
 
 def _gpu_available():
@@ -80,6 +89,49 @@ def _resolve_config_via_aiter(config_property):
 def _merge_config_paths(csv_list):
     """Merge multiple CSV paths with os.pathsep (like AITER_CONFIG_* env)."""
     return os.pathsep.join(csv_list)
+
+
+def _read_rows(csv_paths):
+    rows, columns = [], []
+    for path in csv_paths:
+        with open(path, newline="") as f:
+            reader = csv.DictReader(f)
+            columns.extend(c for c in reader.fieldnames or [] if c not in columns)
+            rows.extend(reader)
+    return rows, columns
+
+
+def _sample_rows_per_backend(csv_paths, per_backend, seed, gfx, cu_num, out_dir):
+    """Write ``per_backend`` random rows of each backend to one CSV.
+
+    Only rows keyed on ``gfx`` and ``cu_num`` count, because ``--run_config``
+    skips the others. The sample is the same for the same table and seed.
+    Returns the CSV path, or None when no row applies.
+    """
+    rows, columns = _read_rows(csv_paths)
+    by_backend = {}
+    for row in rows:
+        if row.get("gfx") == gfx and str(row.get("cu_num")) == str(cu_num):
+            by_backend.setdefault(row.get("libtype", ""), []).append(row)
+    if not by_backend:
+        return None
+    rng = random.Random(seed)
+    sample = []
+    for backend in sorted(by_backend):
+        group = by_backend[backend]
+        sample.extend(rng.sample(group, min(per_backend, len(group))))
+    path = os.path.join(out_dir, "sampled_tuned.csv")
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(sample)
+    return path
+
+
+def _current_hardware():
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+
+    return get_gfx(), get_cu_num()
 
 
 def _run_config(script, config_csv, timeout=600, extra_args=None):
@@ -343,6 +395,8 @@ TUNER_FAMILIES = {
         "script": "csrc/gemm_a16w16/gemm_a16w16_tune.py",
         "csv_pattern": "bf16_tuned_gemm",
         "exclude_patterns": ["batched"],
+        "sample_per_backend": 3,
+        "full_timeout": 8 * 3600,
         "config_property": "AITER_CONFIG_GEMM_BF16_FILE",
     },
     "gdn_k5_opt": {
@@ -359,6 +413,62 @@ TUNER_FAMILIES = {
         "config_property": "AITER_CONFIG_PAGED_MQA_LOGITS_FILE",
     },
 }
+
+
+class TestSampleRowsPerBackend(unittest.TestCase):
+    """The sample is bounded, repeatable, and limited to this GPU's rows."""
+
+    HEADER = "gfx,cu_num,M,N,K,libtype\n"
+
+    def write_tables(self, directory):
+        first, second = (os.path.join(directory, n) for n in ("a.csv", "b.csv"))
+        with open(first, "w") as f:
+            f.write(self.HEADER)
+            f.writelines(
+                f"gfx950,256,{m},64,64,{'asm' if m < 6 else 'flydsl'}\n"
+                for m in range(10)
+            )
+            f.write("gfx942,304,1,64,64,asm\n")
+        with open(second, "w") as f:
+            f.write(self.HEADER)
+            f.writelines(f"gfx950,256,{m},64,64,triton\n" for m in range(10, 14))
+            f.write("gfx950,256,99,64,64,torch\n")
+        return [first, second]
+
+    def sample(self, directory, tables, per_backend=3, seed=0, cu_num=256):
+        path = _sample_rows_per_backend(
+            tables, per_backend, seed, "gfx950", cu_num, directory
+        )
+        return None if path is None else _read_rows([path])[0]
+
+    def test_it_takes_a_bounded_number_of_rows_per_backend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rows = self.sample(directory, self.write_tables(directory))
+        counts = {}
+        for row in rows:
+            counts[row["libtype"]] = counts.get(row["libtype"], 0) + 1
+        self.assertEqual(counts, {"asm": 3, "flydsl": 3, "torch": 1, "triton": 3})
+
+    def test_it_skips_rows_of_another_gpu(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rows = self.sample(directory, self.write_tables(directory))
+            self.assertEqual({row["gfx"] for row in rows}, {"gfx950"})
+            self.assertIsNone(
+                self.sample(directory, self.write_tables(directory), cu_num=80)
+            )
+
+    def test_the_same_seed_gives_the_same_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tables = self.write_tables(directory)
+            first = self.sample(directory, tables, seed=0)
+            again = self.sample(directory, tables, seed=0)
+            other = self.sample(directory, tables, seed=1)
+        self.assertEqual(first, again)
+        self.assertNotEqual(first, other)
+
+    def test_the_sampled_family_keeps_the_default_timeout(self):
+        self.assertEqual(TUNER_FAMILIES["csrc_bf16"]["sample_per_backend"], 3)
+        self.assertLess(TUNER_FAMILIES["csrc_bf16"].get("timeout", 600), 601)
 
 
 @unittest.skipUnless(_gpu_available(), "No GPU available")
@@ -387,9 +497,27 @@ class TestRunConfig(unittest.TestCase):
             merged = _merge_config_paths(csvs)
             csv_names = [os.path.basename(c) for c in csvs]
 
-        result = _run_config(
-            cfg["script"], merged, timeout=timeout, extra_args=extra_args
-        )
+        per_backend = cfg.get("sample_per_backend")
+        with tempfile.TemporaryDirectory() as sample_dir:
+            if per_backend and not TUNE_TEST_FULL:
+                gfx, cu_num = _current_hardware()
+                sampled = _sample_rows_per_backend(
+                    merged.split(os.pathsep),
+                    per_backend,
+                    SAMPLE_SEED,
+                    gfx,
+                    cu_num,
+                    sample_dir,
+                )
+                if sampled is None:
+                    self.skipTest(f"No {name} rows for {gfx} with {cu_num} CUs")
+                merged = sampled
+                csv_names = [f"{per_backend} rows per backend of {csv_names}"]
+            elif per_backend:
+                timeout = cfg.get("full_timeout", timeout)
+            result = _run_config(
+                cfg["script"], merged, timeout=timeout, extra_args=extra_args
+            )
 
         output = result.stdout + result.stderr
         if result.returncode != 0:
