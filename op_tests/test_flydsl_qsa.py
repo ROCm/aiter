@@ -26,6 +26,7 @@ from aiter.ops.flydsl.qsa_paged import (
 )
 from aiter.ops.qsa import (
     qsa_expand_block_indices,
+    qsa_expand_selected_blocks,
     qsa_select_paged_tokens,
     qsa_sparse_paged_gqa,
 )
@@ -750,7 +751,7 @@ def _indexer_select(
         sequence_lengths,
         heads=heads,
     )
-    indices = qsa_expand_block_indices(
+    indices = qsa_expand_selected_blocks(
         block_ids,
         query_positions,
         sequence_lengths,
@@ -1341,6 +1342,73 @@ def check_expand_rejects_strided_metadata():
     )
 
 
+def check_flydsl_expand_matches_triton():
+    """The FlyDSL expand writes the Triton expand's tensor, column for column."""
+    from aiter.ops.flydsl.qsa_paged import flydsl_qsa_expand_block_indices
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device)
+    # (rows, groups, requests, ratio, width, row pad, longest context)
+    for seed, (rows, n_groups, n_req, ratio, width, pad, max_ctx) in enumerate(
+        (
+            (1024, 512, 1, 4, 2051, 0, 20000),
+            (777, 512, 9, 4, 2051, 0, 20000),
+            (300, 100, 3, 4, 403, 0, 20000),
+            (50, 1, 2, 4, 7, 0, 20000),
+            (130, 512, 4, 4, 2051, 8, 20000),
+            (200, 256, 3, 8, 2055, 0, 20000),
+            (200, 512, 5, 4, 2051, 0, 40),
+            (64, 512, 2, 4, 2049, 0, 20000),
+        )
+    ):
+        gen.manual_seed(seed)
+
+        def ints(lo, hi, *shape):
+            return torch.randint(
+                lo, hi, shape, generator=gen, device=device, dtype=dtypes.i32
+            )
+
+        requests = ints(-2, n_req + 2, rows)
+        context = ints(0, max_ctx, n_req)
+        positions = ints(-2, max_ctx + 8, rows)
+        # Missing blocks, blocks past the causal bound, and wild ids.
+        groups = ints(-1, max(max_ctx // ratio, 2), rows, n_groups)
+        groups = torch.where(
+            ints(0, 100, rows, n_groups) < 5, ints(-50, 100000, rows, n_groups), groups
+        )
+        token_topk = 512 * ratio
+        want = qsa_expand_block_indices(
+            groups, positions, context, requests, ratio, token_topk, output_width=width
+        )
+        buf = torch.full((rows, width + pad), 77, dtype=dtypes.i32, device=device)
+        got = flydsl_qsa_expand_block_indices(
+            groups,
+            positions,
+            context,
+            requests,
+            ratio,
+            token_topk,
+            buf[:, :width],
+            output_width=width,
+        )
+        where = f"rows={rows} groups={n_groups} requests={n_req} width={width}"
+        if not torch.equal(want, got):
+            raise AssertionError(f"FlyDSL expand differs from Triton: {where}")
+        if pad and not bool((buf[:, width:] == 77).all()):
+            raise AssertionError(f"FlyDSL expand wrote past the row: {where}")
+    # No request owns a row: every column is -1.
+    groups = torch.zeros(5, 512, dtype=dtypes.i32, device=device)
+    positions = torch.arange(5, dtype=dtypes.i32, device=device)
+    requests = torch.zeros(5, dtype=dtypes.i32, device=device)
+    no_context = torch.empty(0, dtype=dtypes.i32, device=device)
+    got = flydsl_qsa_expand_block_indices(
+        groups, positions, no_context, requests, 4, 2048
+    )
+    want = qsa_expand_block_indices(groups, positions, no_context, requests, 4, 2048)
+    if not torch.equal(want, got):
+        raise AssertionError("FlyDSL expand with no requests differs from Triton")
+
+
 def check_score_chunk_matches_oracle():
     """A public prefill whose score matrix exceeds 128 MiB matches the oracle."""
     idx = FLASH_NEXT_INDEXER
@@ -1394,6 +1462,7 @@ def check_qsa_edges():
     check_tie_keeps_smaller_block_id()
     check_partial_block_not_selected()
     check_expand_rejects_strided_metadata()
+    check_flydsl_expand_matches_triton()
     check_score_chunk_matches_oracle()
 
 
@@ -1793,7 +1862,7 @@ def bench_qsa_flash_next_indexer(
                 out=block_ids_g,
                 heads=(4,),
             )
-            qsa_expand_block_indices(
+            qsa_expand_selected_blocks(
                 block_ids_g,
                 qpos,
                 slen,
@@ -2223,7 +2292,7 @@ def _run_qsa(
         heads=(n_heads,),
         scores=scores,
     )
-    qsa_expand_block_indices(
+    qsa_expand_selected_blocks(
         block_ids,
         qpos,
         slen,

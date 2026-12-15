@@ -36,6 +36,11 @@ import torch
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
 from .kernels.kernels_common import LOG2E, ceildiv, get_warp_size
+from .kernels.qsa.expand_blocks import (
+    EXPAND_MAX_STEPS,
+    EXPAND_THREADS,
+    build_qsa_expand_module,
+)
 from .kernels.qsa.indexer_select import (
     _D,
     _DECODE_MAX_ROWS,
@@ -923,6 +928,124 @@ def qsa_indexer_block_ids(
         m,
         arch,
     )
+
+
+@functools.lru_cache(maxsize=8)
+def _expand_plan(compress_ratio: int, steps: int):
+    return build_qsa_expand_module(compress_ratio, steps)
+
+
+def _expand_steps_per_workgroup(rows: int, total_steps: int) -> int:
+    """Row steps one expand workgroup walks.
+
+    A row per workgroup fills the GPU from about a thousand rows. Fewer rows
+    split each into column chunks of three steps, measured on gfx950.
+    """
+    steps = total_steps if rows >= 1024 else 3
+    return max(1, min(steps, total_steps, EXPAND_MAX_STEPS))
+
+
+def qsa_expand_supported(
+    block_indices: torch.Tensor,
+    query_positions: torch.Tensor,
+    context_lens: torch.Tensor,
+    token_to_request: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> str | None:
+    """Why ``flydsl_qsa_expand_block_indices`` rejects these tensors, or None.
+
+    The kernel reads int32 only, and it indexes ``block_indices`` and ``out``
+    with a unit column stride. Anything else stays on the Triton expand.
+    """
+    tensors = (block_indices, query_positions, context_lens, token_to_request)
+    if out is not None:
+        tensors = tensors + (out,)
+    if any(t.dtype != torch.int32 for t in tensors):
+        return "every tensor must be int32"
+    if any(not t.is_cuda for t in tensors):
+        return "every tensor must be on the GPU"
+    if any(t.device != block_indices.device for t in tensors[1:]):
+        return "every tensor must be on the same GPU"
+    if block_indices.ndim != 2 or block_indices.shape[1] < 1:
+        return "block_indices must be [rows, n_groups] with n_groups >= 1"
+    if block_indices.shape[1] > 1 and block_indices.stride(1) != 1:
+        return "block_indices must have a unit column stride"
+    if any(
+        v.ndim != 1 or not v.is_contiguous()
+        for v in (query_positions, context_lens, token_to_request)
+    ):
+        return "metadata must be contiguous 1-D"
+    if out is not None and (out.ndim != 2 or (out.shape[1] > 1 and out.stride(1) != 1)):
+        return "out must be 2-D with a unit column stride"
+    return None
+
+
+def flydsl_qsa_expand_block_indices(
+    block_indices: torch.Tensor,
+    query_positions: torch.Tensor,
+    context_lens: torch.Tensor,
+    token_to_request: torch.Tensor,
+    compress_ratio: int,
+    token_topk: int,
+    out: torch.Tensor | None = None,
+    output_width: int | None = None,
+) -> torch.Tensor:
+    """Expand selected blocks to token ids and append the causal tail.
+
+    The same contract as ``aiter.ops.triton.attention.qsa.qsa_expand_block_indices``
+    for int32 tensors: row ``r`` is each selected block's ``compress_ratio``
+    tokens, ``-1`` for a missing or non-causal block, then the incomplete
+    tail block's tokens, then ``-1`` up to ``output_width``. ``out`` may be a
+    row-padded view. See ``qsa_expand_supported`` for what it accepts.
+    """
+    if compress_ratio <= 0 or token_topk <= 0:
+        raise ValueError("compress_ratio and token_topk must be positive")
+    if token_topk % compress_ratio:
+        raise ValueError("token_topk must be divisible by compress_ratio")
+    reason = qsa_expand_supported(
+        block_indices, query_positions, context_lens, token_to_request, out
+    )
+    if reason is not None:
+        raise ValueError(f"[FlyDSL qsa_expand_block_indices] {reason}")
+    rows, block_topk = (int(s) for s in block_indices.shape)
+    if query_positions.shape[0] != rows or token_to_request.shape[0] != rows:
+        raise ValueError(
+            f"query_positions and token_to_request must have {rows} entries"
+        )
+    if block_topk > token_topk // compress_ratio:
+        raise ValueError(
+            f"block_indices must have at most {token_topk // compress_ratio} columns"
+        )
+    if output_width is None:
+        output_width = token_topk + compress_ratio - 1
+    if out is None:
+        out = torch.empty(
+            (rows, output_width), dtype=torch.int32, device=block_indices.device
+        )
+    elif tuple(out.shape) != (rows, output_width):
+        raise ValueError("out has an invalid shape")
+    if rows == 0 or output_width == 0:
+        return out
+    total_steps = ceildiv(int(output_width), EXPAND_THREADS)
+    steps = _expand_steps_per_workgroup(rows, total_steps)
+    if context_lens.shape[0] == 0:
+        # No request owns a row, so every column is -1.
+        return out.fill_(-1)
+    _run_compiled(
+        _expand_plan(int(compress_ratio), steps),
+        block_indices,
+        context_lens,
+        query_positions,
+        token_to_request,
+        out,
+        int(context_lens.shape[0]),
+        block_topk,
+        int(output_width),
+        rows,
+        ceildiv(total_steps, steps),
+        torch.cuda.current_stream(block_indices.device),
+    )
+    return out
 
 
 @functools.lru_cache(maxsize=32)
