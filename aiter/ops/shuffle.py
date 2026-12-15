@@ -532,42 +532,32 @@ def moe_shuffle_weight_scale(
     gate_up: bool = False,
     allow_relayout: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``moe_shuffle_weight`` and ``moe_shuffle_scale`` of one MoE stage's
+    """``moe_shuffle_weight`` and ``moe_shuffle_scale`` of one MoE stage's raw
     weight and scale (same arguments): returns both, shuffled.
 
-    On gfx1250 it shuffles a 3D MXFP4 pair (the GUGU stage1 weight, or the stage2
-    down weight) into storage IOD placement takes as it is
-    (``iod_locality.aligned_empty``) and re-lays them IOD-placed there, so
-    that each workgroup of that GEMM reads its own IOD's memory
-    (``aiter.ops.flydsl.iod_locality``); from then on only the gfx1250 grouped
-    MoE reads them. A pair it cannot place keeps
-    the shuffled layout. ``allow_relayout=False`` always keeps it, for a caller
-    that also reads the weights another way (other kernels' views, expert
+    On gfx1250 it packs the pair (the GUGU stage1 weight, or the stage2 down
+    weight) IOD-placed instead (``aiter.ops.flydsl.iod_locality.place``), so
+    that each workgroup of that GEMM reads its own IOD's memory; from then on
+    only the gfx1250 grouped MoE reads them. A pair it cannot place gets the
+    shuffled layout. ``allow_relayout=False`` always does, for a caller that
+    also reads the weights another way (other kernels' views, expert
     migration). Call at weight-load time, outside CUDA graph capture.
     """
-    iod = None
     if allow_relayout and (is_guinterleave or not gate_up):
         from aiter.ops.flydsl import iod_locality
 
         if iod_locality.is_packed_weight(weight, experts_cnt) and iod_locality.mode():
-            iod = iod_locality
-    alloc = iod.aligned_empty if iod else None
+            placed = iod_locality.place(
+                weight, weight_scale, experts_cnt, interleave=gate_up
+            )
+            if placed is not None:
+                return placed
     weight = moe_shuffle_weight(
-        weight,
-        experts_cnt,
-        is_guinterleave=is_guinterleave,
-        gate_up=gate_up,
-        alloc=alloc,
+        weight, experts_cnt, is_guinterleave=is_guinterleave, gate_up=gate_up
     )
     weight_scale = moe_shuffle_scale(
-        weight_scale,
-        experts_cnt,
-        is_guinterleave=is_guinterleave,
-        gate_up=gate_up,
-        alloc=alloc,
+        weight_scale, experts_cnt, is_guinterleave=is_guinterleave, gate_up=gate_up
     )
-    if iod:
-        iod.place(weight, weight_scale, experts_cnt)
     return weight, weight_scale
 
 

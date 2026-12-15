@@ -739,7 +739,7 @@ class _Stage1Fusion:
     def _w1_placed_guess(self) -> int:
         """The domain group a W1 of this geometry gets from
         ``moe_shuffle_weight_scale`` when placement is on and the shape has a
-        placed layout, else 0. A particular layer can still fail the probe,
+        placed layout, else 0. A particular layer can still fail placement,
         so the first eager call must also warm the unplaced variant."""
         from aiter.ops.flydsl import iod_locality as il
 
@@ -771,8 +771,6 @@ class _Stage1Fusion:
             scales,
             data.view(torch.int32).flatten(),
             data,
-            # The placed W1's phase table (int32), else quant_scale again.
-            data.view(torch.int32).flatten() if loc else data,
             ptr_arg(self.ctl),
             self.d.res.arena.handle,
             0,
@@ -789,7 +787,7 @@ class _Stage1Fusion:
         )
         stage1_act = 2 if act == ActivationType.Swiglu else 1
         keys = {(t, stage1_act, q, b, ap, loc) for t, q, b, ap in self.launch_keys}
-        self._precompile(keys, lambda tile, group: args)
+        self._precompile(keys, lambda tile: args)
 
     def _precompile(self, keys, launch_args):
         """Compile locally. Even a zero-token S1F launch advances the peer
@@ -798,7 +796,7 @@ class _Stage1Fusion:
 
         tokens = self._variant_tokens()
         for tile, act, q, b, ap, loc in sorted(keys):
-            args = launch_args(tile, loc)
+            args = launch_args(tile)
             spec = self._spec(args)
             for tok in tokens:
                 launch = self._launcher(
@@ -934,13 +932,10 @@ class _Stage1Fusion:
         # the GEMM1 queues handing each XCC its IOD's n-tiles.
         from aiter.ops.flydsl.iod_locality import GROUP, lookup
 
-        loc_phase, _, loc_group = lookup(w, w_scales, N, K, _S1F_TILE_N, _S1F_TILE_K)
+        _, loc_group = lookup(w, w_scales, N, K, _S1F_TILE_N, _S1F_TILE_K)
 
-        def launch_args(tile, iod_group):
+        def launch_args(tile):
             packed = _s1f_gemm_opts(config, tile).get("a_preshuffled", 0)
-            # Only compile-only can ask for the placed variant without a
-            # phase table. Its signature needs a flat int32 tensor.
-            phase = loc_phase if loc_phase is not None else self.ctl
             return (
                 out,
                 ptr_arg(a),
@@ -948,7 +943,6 @@ class _Stage1Fusion:
                 self._packed_scales() if packed else a_scales.view(torch.int32),
                 w_scales.view(torch.int32),
                 quant_scale.view(torch.uint8),
-                phase if iod_group else quant_scale.view(torch.uint8),
                 ptr_arg(m_tile_map),
                 self.d.res.arena.handle,
                 step["payload_ptr"],
@@ -968,7 +962,7 @@ class _Stage1Fusion:
         loc = int(loc_group)
         # The first eager launch builds the launcher of every step bound that
         # can run the kernel, so a bucket first seen in a graph capture does
-        # not JIT-compile there. A failed probe can change loc on one rank
+        # not JIT-compile there. A failed placement can change loc on one rank
         # between layers. Track readiness by the shared step keys, not loc:
         # warm both layouts before any rank enters the kernel's bounded spin.
         b_th = int(self.d._step.g1_tdm_b_th)
@@ -995,4 +989,4 @@ class _Stage1Fusion:
             tdm_as_in_prologue=asp,
             iod_loc=loc,
         )
-        self._run(launch, launch_args(align_m, loc))
+        self._run(launch, launch_args(align_m))

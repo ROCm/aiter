@@ -1391,15 +1391,14 @@ def test_s1f_rank_local_iod_fallback_keeps_collectives_in_step(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(s1f_ctl, "s1f_prefill_tile", lambda *args: 0)
     data = torch.empty(16, dtype=torch.uint8)
-    phase = torch.empty(4, dtype=torch.int32)
-    placed = (phase, 1, iod.GROUP)
-    unplaced = (None, 0, 0)
+    placed = (1, iod.GROUP)
+    unplaced = (0, 0)
     builds, launches, barriers = [], [], []
 
     def compile_only(launch, *args):
         builds.append(launch.loc)
-        assert args[6].dtype == (torch.int32 if launch.loc else torch.uint8)
-        return lambda *live: launches.append((launch.loc, live[17]))
+        assert len(args) == 19 and args[5].dtype == torch.uint8
+        return lambda *live: launches.append((launch.loc, live[16]))
 
     monkeypatch.setattr(ts, "_compile_only", compile_only)
 
