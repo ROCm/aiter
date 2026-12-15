@@ -1683,12 +1683,23 @@ class Gfx1250Traits:
         # On latency-bound grids, double-buffered page16 steps issue the second
         # stage in the prologue: short sparse tasks overlap both copies. Fuller
         # grids and page128 pairs lose more to the earlier copy than they gain.
+        # Padded BF16 TDM tiles gain as well on page16 and on page64 with one
+        # or two D128 query tiles. Padded FP8 tiles, BF16 D64 and BF16 tiles
+        # with more head bytes measured 1-8% slower with it.
         return (
             self.latency_grid
-            and self.block_size == 16
             and self.use_tdm
             and self.buffers == 2
-            and (self.packed_lds or self.bf16_page16_packed)
+            and (
+                (self.block_size == 16 and (self.packed_lds or self.bf16))
+                or (
+                    self.bf16
+                    and not self.bf16_packed
+                    and self.block_size == 64
+                    and self.head_dim == 128
+                    and self.m_tiles <= 2
+                )
+            )
         )
 
     @property
