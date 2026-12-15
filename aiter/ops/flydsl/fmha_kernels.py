@@ -1664,7 +1664,7 @@ def flydsl_fp8_pertensor_fwd(
 
     With ``cu_seqlens_q`` the layout is packed, Q ``[total_q, Hq, D]`` and K / V
     ``[total_k, Hk, D]``; without it Q is ``[B, Sq, Hq, D]`` and K / V
-    ``[B, Sk, Hk, D]``. Head dims are multiples of 8 up to 256 and V can have its own.
+    ``[B, Sk, Hk, D]``. Head dims are multiples of 8 from 16 to 256 and V can have its own.
     GQA / MQA with any ratio, causal (bottom-right), sliding windows, a learned sink
     (``sink_ptr``), the tanh ``logits_soft_cap`` and ``return_lse``. Returns the
     output (and the natural-log LSE with ``return_lse``, ``[Hq, total_q]`` packed or
@@ -1715,9 +1715,9 @@ def flydsl_fp8_pertensor_fwd(
         k.shape[:-1] != v.shape[:-1]
         or k.shape[-1] != head_dim
         or head_dim % 8
-        or not 8 <= head_dim <= 256
+        or not 16 <= head_dim <= 256
         or head_dim_v % 8
-        or not 8 <= head_dim_v <= 256
+        or not 16 <= head_dim_v <= 256
         or num_kv_heads == 0
         or num_heads % num_kv_heads
     ):
