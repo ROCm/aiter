@@ -380,3 +380,29 @@ def test_a_call_on_another_device_than_the_current_one_is_not_warmed_up(
         _signature(), entry=entry_name, device=(("arch", "gfx942"), ("cu_num", 304))
     )
     assert call_warm_up._pending(signature) == (aot_warm_up.SKIPPED, None)
+
+
+@pytest.mark.parametrize("given", [False, True])
+def test_a_whole_graph_moe_without_tokens_answers_the_caller_s_output(given):
+    from types import SimpleNamespace
+
+    import torch
+
+    from aiter.moev2.segments.whole_graph import WholeGraph
+
+    class Call(dict):
+        model_dim = 8
+
+    output = torch.empty(0, 8, dtype=torch.bfloat16) if given else None
+    run = SimpleNamespace(
+        c=Call(output=output),
+        metadata=SimpleNamespace(full_impl=object()),
+        token_num=0,
+        values={},
+        dtype=torch.bfloat16,
+        device="cpu",
+    )
+    WholeGraph.execute(SimpleNamespace(name="whole_graph"), run, None)
+    out = run.values["out"]
+    assert out.shape == (0, 8) and out.dtype == torch.bfloat16
+    assert (out is output) == given

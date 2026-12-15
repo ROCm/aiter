@@ -225,10 +225,14 @@ class WholeGraph(Segment):
         if run.token_num == 0:
             # No tokens (an idle data-parallel rank's dummy step): the lookup
             # rounds 0 up to the 1-token row, whose whole-graph kernels plan for
-            # at least one token, so answer here as legacy _fused_moe_impl does.
-            run.values["out"] = torch.empty(
-                (0, c.model_dim), dtype=run.dtype, device=run.device
-            )
+            # at least one token, so answer here as legacy _fused_moe_impl does:
+            # the caller's output when given, else an empty one.
+            output = c["output"]
+            if output is None:
+                output = torch.empty(
+                    (0, c.model_dim), dtype=run.dtype, device=run.device
+                )
+            run.values["out"] = output
             return
         request = FusedMoeRequest(
             hidden_states=c["hidden_states"],
