@@ -164,7 +164,7 @@ def _issue_tdm_loads(
     b_scale_offset = k_tile * K_GROUPS * B_SCALE_STRIPE_ROWS
     if TDM_FUSION:
         # Move all descriptors first: then the compiler fuses the copies into one TDM op.
-        # clamp_bounds moves the bounds too, so edge tiles are zero-filled.
+        # clamp_bounds moves the bounds too, so tiles past the end of K are zero-filled.
         a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             a_desc, add_offsets=[0, a_offset], clamp_bounds=True
         )
@@ -278,6 +278,7 @@ def gemm_mxfp4_preshuffle_gfx1250(
     TDM_FUSION: gl.constexpr,
     REGISTER_STORE: gl.constexpr,
     SCALE_MODE: gl.constexpr,
+    A_SCALE_SHUFFLED: gl.constexpr,
     B2B_WMMA: gl.constexpr,
     wmma_layout: gl.constexpr,
     wmma_acc_layout: gl.constexpr,
@@ -312,8 +313,8 @@ def gemm_mxfp4_preshuffle_gfx1250(
     CTAS_M: gl.constexpr = cluster_shape(num_ctas, BLOCK_SIZE_M, BLOCK_SIZE_N)[0]
     CTAS_N: gl.constexpr = num_ctas // CTAS_M
 
-    # A CTA with fewer than 32 rows (M < 32) takes un-shuffled (M, K_elems // 32) A scales.
-    if BLOCK_SIZE_M // CTAS_M >= 32:
+    # The host shuffles the A scales only for M >= 32; else they are (M, K_elems // 32).
+    if A_SCALE_SHUFFLED:
         A_SCALE_STRIPE_ROWS: gl.constexpr = SCALE_STRIPE_ROWS
     else:
         A_SCALE_STRIPE_ROWS: gl.constexpr = 1

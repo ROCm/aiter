@@ -97,11 +97,12 @@ def bench_gemm_fn(
 ):
     group_n, group_k = w_scale_group_size
     config = None
-    if config_overrides:
-        assert (
-            preshuffle and backend == "gluon"
-        ), "--config is for --preshuffle -backend gluon"
-        # The tuned config of this shape with the given keys changed.
+    assert not config_overrides or (
+        preshuffle and backend == "gluon"
+    ), "--config is for --preshuffle -backend gluon"
+    if preshuffle and backend == "gluon":
+        # The tuned config of this shape, with the --config keys changed. It also gives
+        # the scale layout that the inputs must have.
         config, _ = get_gemm_config(
             "GEMM-AFP8WFP8_PRESHUFFLED", M, N, K, backend="gluon"
         )
@@ -128,7 +129,11 @@ def bench_gemm_fn(
     }
     if preshuffle:
         kernel_fn = functools.partial(
-            gemm_afp8wfp8_preshuffle, backend=backend, config=config, **kwargs
+            gemm_afp8wfp8_preshuffle,
+            backend=backend,
+            config=config,
+            scale_mode=scale_mode,
+            **kwargs,
         )
     else:
         # Only the preshuffle wrapper has a gluon backend.
