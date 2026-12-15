@@ -1,6 +1,6 @@
 name: FFM Triton Tests
 
-run-name: "FFM attn_res and barrier | PR 7789 @ 951585e4b | CDNA5 Triton | ${{ inputs.runner }}"
+run-name: "FFM attn_res and barrier | PR 7789 @ 72ff3c98b | CDNA5 Triton | ${{ inputs.runner }}"
 
 on:
   workflow_dispatch:
@@ -22,7 +22,7 @@ env:
   FFM_TRITON_COMMIT: 6cf030fe7bffce12a5712e20fb507a51d5123f10
   TRITON_CDNA5_BACKPORT: 3684055ab7c35e86b12f5b07ca68ebb13d2a9aab
   TRITON_CDNA5_PATCH_SHA256: a14215dd5b2abe1c74cb055dfe41fac04ad41b332e643dbd31add365efe62894
-  AITER_TEST_SHA: 951585e4bb02d228d940b2acc2f66ce4de49efa8
+  AITER_TEST_SHA: 72ff3c98bcb98adec222742ca9b57282ce5cfcad
 
 jobs:
   ci_config:
@@ -42,6 +42,13 @@ jobs:
 
       - name: Verify source revision
         run: test "$(git rev-parse HEAD)" = "${AITER_TEST_SHA}"
+
+      - name: Verify the standalone refill guard from the previous PR revision
+        run: |
+          set -euo pipefail
+          mkdir -p _validation
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/ROCm/aiter/951585e4bb02d228d940b2acc2f66ce4de49efa8/op_tests/triton_tests/fusions/test_attn_res_gluon_barrier.py" -o _validation/test_attn_res_gluon_barrier.py
+          echo "9970881e1014564054de8ea1125d6207b3a035d3088d46960a3f4378ae035ab3  _validation/test_attn_res_gluon_barrier.py" | sha256sum --check
 
       - name: Fetch and verify the upstream Triton CDNA5 alias patch
         run: |
@@ -185,7 +192,7 @@ jobs:
               python3 -c 'import torch; print("FFM device:", torch.cuda.get_device_properties(0).gcnArchName); assert torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx1250"'
               python3 -m pytest -v -ra --tb=short --durations=20 -n 8 --dist load \
                 --junitxml=/workspace/ffm-attn-res.xml \
-                op_tests/triton_tests/fusions/test_attn_res_gluon_barrier.py \
+                _validation/test_attn_res_gluon_barrier.py \
                 op_tests/triton_tests/fusions/test_attn_res.py
           FFM_DOCKER_SCRIPT
 
@@ -222,7 +229,7 @@ jobs:
         if: ${{ always() && hashFiles('ffm-attn-res.xml') != '' }}
         uses: actions/upload-artifact@v7
         with:
-          name: ffm-attn-res-951585e4b
+          name: ffm-attn-res-72ff3c98b
           path: ffm-attn-res.xml
 
       - name: Cleanup
