@@ -199,7 +199,8 @@ def resolve_spec(quant_key, act="silu", situ_beta=4.0, situ_linear_beta=25.0):
     picks the activation dtype of the grouped GEMM. The gfx1250 grouped MoE GEMM
     reads GUGU (gate/up row-interleaved) w1 only, so both ask for INTERLEAVE --
     a SEPARATED layout is rejected outright by ``fused_moe`` on this arch.
-    ``act`` picks the expert activation: silu, or situv2 with its two betas.
+    ``act`` picks the expert activation: silu, swiglu (SwiGLU-OAI, MiniMax-M3.1),
+    or situv2 with its two betas.
     """
     return {
         "key": quant_key,
@@ -211,7 +212,11 @@ def resolve_spec(quant_key, act="silu", situ_beta=4.0, situ_linear_beta=25.0):
     }
 
 
-_ACTIVATIONS = {"silu": ActivationType.Silu, "situv2": ActivationType.Situv2}
+_ACTIVATIONS = {
+    "silu": ActivationType.Silu,
+    "situv2": ActivationType.Situv2,
+    "swiglu": ActivationType.Swiglu,
+}
 
 
 def _situv2(gate, up, beta, linear_beta):
@@ -356,16 +361,26 @@ def _silu_mul(gate, up, limit=0.0):
     return torch.nn.functional.silu(gate) * up
 
 
-def _fp8_shared_reference(x, weights, swiglu_limit=0.0):
+def _swiglu_oai(gate, up, limit=0.0):
+    """SwiGLU-OAI (MiniMax-M3.1, gpt-oss): gate upper-clamped and up clamped to
+    +-limit (7.0 when the recipe names none), then
+    ``gate * sigmoid(1.702 * gate) * (up + 1)``."""
+    limit = limit or 7.0
+    gate, up = gate.clamp(max=limit), up.clamp(-limit, limit)
+    return gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
+
+
+def _fp8_shared_reference(x, weights, swiglu_limit=0.0, activation=ActivationType.Silu):
     """Independent shared FFN reference, including BF16 and MXFP8 boundaries."""
     x = _mxfp8_dequant(*_mxfp8_quant(x.to(dtypes.bf16)))
     outputs = []
     for w1, w2 in zip(*weights):
         gate_up = (x @ w1.t()).to(dtypes.bf16).float()
-        activation = _silu_mul(gate_up[:, 0::2], gate_up[:, 1::2], swiglu_limit).to(
+        act_fn = _swiglu_oai if activation == ActivationType.Swiglu else _silu_mul
+        activation_out = act_fn(gate_up[:, 0::2], gate_up[:, 1::2], swiglu_limit).to(
             dtypes.bf16
         )
-        a2 = _mxfp8_dequant(*_mxfp8_quant(activation))
+        a2 = _mxfp8_dequant(*_mxfp8_quant(activation_out))
         outputs.append((a2 @ w2.t()).to(dtypes.bf16))
     return torch.stack(outputs)
 
@@ -780,6 +795,8 @@ class RefModel:
             act = _situv2(
                 gate, up, self.spec["situ_beta"], self.spec["situ_linear_beta"]
             )
+        elif self.spec["activation"] == ActivationType.Swiglu:
+            act = _swiglu_oai(gate, up, self.swiglu_limit)
         else:
             act = _silu_mul(gate, up, self.swiglu_limit)
         return act @ w2d.t()
@@ -798,7 +815,10 @@ class RefModel:
             out[rows] += w[rows, None] * self._ffn(xn[rows], w1d, w2d)
         if self.fp8_shared_weights is not None:
             shared_outputs = _fp8_shared_reference(
-                xn, self.fp8_shared_weights, self.swiglu_limit
+                xn,
+                self.fp8_shared_weights,
+                self.swiglu_limit,
+                self.spec["activation"],
             )
             out = out.to(dtypes.bf16)
             for shared_output in shared_outputs:
@@ -2040,7 +2060,8 @@ def _parse_args():
         type=str.lower,
         choices=sorted(_ACTIVATIONS),
         default="silu",
-        help="expert activation: silu, or situv2 (Kimi-K3) with --situ_beta / "
+        help="expert activation: silu, swiglu (SwiGLU-OAI, MiniMax-M3.1; limit "
+        "7.0 unless --swiglu_limit), or situv2 (Kimi-K3) with --situ_beta / "
         "--situ_linear_beta",
     )
     p.add_argument(
@@ -2056,7 +2077,8 @@ def _parse_args():
         "--swiglu_limit",
         type=float,
         default=0.0,
-        help="the recipe's swiglu_limit (0: unclamped SiLU), applied to the routed "
+        help="the recipe's swiglu_limit (0: unclamped SiLU; 7.0 for --act swiglu), "
+        "applied to the routed "
         "experts and the fused FP8 shared experts alike, and to the reference",
     )
     p.add_argument(

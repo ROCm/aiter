@@ -31,12 +31,15 @@ def build_shared_task(
     gate_up=False,
     occupancy=None,
     swiglu_limit=0.0,
+    swiglu_oai=False,
 ):
     """Build the supplied (M,N,K,tile_m,tile_n,tile_k,nb[,experts]) spec.
 
     Occupancy validates the LDS budget; it does not change the supplied tile.
     A positive ``swiglu_limit`` makes the gate/up epilogue upper-clamp gate and
     symmetrically clamp up before SiLU (compile-time; ignored by down).
+    ``swiglu_oai`` (needs a positive limit) swaps that SiLU for SwiGLU-OAI,
+    ``gate * sigmoid(1.702 * gate) * (up + 1)``: MiniMax-M3.1's activation.
     Gate/up weights interleave gate and up columns. All shared experts read
     the same local input in original token order, bypassing dispatch.
     SiLU-times-up and MXFP8 quantization produce separate per-expert activations. Down reads these activations and writes BF16.
@@ -53,6 +56,9 @@ def build_shared_task(
     if swiglu_limit < 0:
         raise ValueError("shared swiglu_limit must be >= 0")
     limit = float(swiglu_limit) if gate_up else 0.0
+    oai = bool(swiglu_oai) and gate_up
+    if oai and limit <= 0:
+        raise ValueError("shared swiglu_oai needs a positive swiglu_limit")
     if (
         m < 0
         or min(n, k, tm, tn, tk) <= 0
@@ -89,6 +95,7 @@ def build_shared_task(
         inline_task=True,
         lds_base=lds_base,
         swiglu_limit=limit,
+        swiglu_oai=oai,
     )
     if occupancy is not None:
         lds_bytes = layout["arena"] + (256 if gate_up else 0)

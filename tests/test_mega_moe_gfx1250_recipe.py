@@ -1216,3 +1216,20 @@ def test_slots_variants_one_kernel_without_steps_or_in_a_small_instance(monkeypa
         lambda: "placed",
     )
     assert len(mk.slots_variants(_slots_cfg(8, 128, 4))) == 1
+
+
+@pytest.mark.parametrize(
+    "activation, limit, want",
+    [
+        (ActivationType.Silu, 0.0, (0.0, False)),
+        (ActivationType.Silu, 7.0, (7.0, False)),
+        (ActivationType.Situv2, 0.0, (0.0, False)),
+        # SwiGLU-OAI (MiniMax-M3.1): the routed stage 1 clamps at 7.0 when the
+        # recipe names no limit, so the fused shared gate/up does too.
+        (ActivationType.Swiglu, 0.0, (7.0, True)),
+        (ActivationType.Swiglu, 5.0, (5.0, True)),
+    ],
+)
+def test_shared_gate_up_follows_the_routed_activation(activation, limit, want):
+    compute = recipe.ExpertComputeConfig(activation=activation, swiglu_limit=limit)
+    assert compute.shared_gate_up() == want

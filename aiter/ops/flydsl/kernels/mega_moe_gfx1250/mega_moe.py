@@ -395,7 +395,9 @@ class MegaMoEGfx1250:
         before combine, using the same prepared inputs and output buffers.
         A positive swiglu_limit is applied by the fused shared gate/up
         epilogue too (gate upper-clamped, up symmetrically clamped, then SiLU),
-        matching the standalone path.
+        matching the standalone path. With ``ActivationType.Swiglu`` (MiniMax-M3.1)
+        the shared gate/up is SwiGLU-OAI like the routed experts, limit 7.0
+        unless the recipe names one.
         ``post_gemm2_rms_weight`` is this layer's post-GEMM2 RMSNorm weight.
         It is required when the recipe enables ``post_expert_norm``.
         """
@@ -503,7 +505,7 @@ class MegaMoEGfx1250:
                 target.scatter,
                 stage1_gemm1=hook,
                 shared_experts=shared_experts if fuse_shared else None,
-                shared_swiglu_limit=float(self.recipe.compute.swiglu_limit),
+                shared_swiglu_limit=self.recipe.compute.shared_gate_up()[0],
             )
             if target.dispatch_context is target.scatter:
                 target.dispatch_context = hooked
@@ -525,7 +527,7 @@ class MegaMoEGfx1250:
         if isinstance(disp, _CompactDispatch):
             disp.fusion.finish(s1f)
         if shared_experts is not None and not fuse_shared:
-            shared_experts.forward(self.recipe.compute.swiglu_limit)
+            shared_experts.forward(*self.recipe.compute.shared_gate_up())
         if shared_ready is not None:
             torch.cuda.current_stream().wait_event(shared_ready)
         post_norm = (

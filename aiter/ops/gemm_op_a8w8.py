@@ -2124,6 +2124,7 @@ def gemm_a8w8_blockscale_bpreshuffle_fake(
     *,
     gate_up: bool = False,
     swiglu_limit: float = 0.0,
+    swiglu_oai: bool = False,
     y_scale_out: Tensor | None = None,
 ) -> Tensor:
     # Must mirror the real signature (incl. out=): the abstract_impl forwards the
@@ -2502,6 +2503,7 @@ def gemm_a8w8_blockscale_bpreshuffle(
     *,
     gate_up: bool = False,
     swiglu_limit: float = 0.0,
+    swiglu_oai: bool = False,
     y_scale_out: Tensor | None = None,
 ) -> Tensor:
     """Block-scaled A8W8 GEMM whose weight is already in MFMA-fragment order.
@@ -2547,6 +2549,8 @@ def gemm_a8w8_blockscale_bpreshuffle(
     bytes or fp8_e8m0). Input scales are row-major 1x32 E8M0 and weight
     scales are raw 32x32 E8M0 blocks. A positive ``swiglu_limit`` upper-clamps
     gate and clamps up to [-limit, limit] before SiLU; zero disables clamping.
+    ``swiglu_oai=True`` (positive limit required) replaces the SiLU by
+    SwiGLU-OAI, ``gate * sigmoid(1.702 * gate) * (up + 1)``, as MiniMax-M3.1 uses.
     Fusion selects a compatible kernel internally and bypasses provider routing.
     """
     if gate_up:
@@ -2581,9 +2585,12 @@ def gemm_a8w8_blockscale_bpreshuffle(
             y_scale_out=y_scale_out,
             gate_up=True,
             swiglu_limit=swiglu_limit,
+            swiglu_oai=swiglu_oai,
         )
-    if y_scale_out is not None or swiglu_limit != 0:
-        raise ValueError("y_scale_out and swiglu_limit require gate_up=True")
+    if y_scale_out is not None or swiglu_limit != 0 or swiglu_oai:
+        raise ValueError(
+            "y_scale_out, swiglu_limit and swiglu_oai require gate_up=True"
+        )
     if out is None and not scales_preshuffled:
         return _gemm_a8w8_blockscale_bpreshuffle_routed(XQ, WQ, x_scale, w_scale, dtype)
     return _gemm_a8w8_blockscale_bpreshuffle_native(

@@ -173,6 +173,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     y_scale_out: Tensor | None = None,
     gate_up: bool = False,
     swiglu_limit: float = 0.0,
+    swiglu_oai: bool = False,
 ) -> Tensor:
     """Run the gfx1250 WMMA mxfp8_128 / mxfp8_32 bpreshuffle GEMM.
 
@@ -201,15 +202,21 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     the generic non-batched kernel with tile_n divisible by 64. A positive
     ``swiglu_limit`` upper-clamps gate and clamps up to [-limit, limit]
     before SiLU; zero disables clamping. The limit is a compile-time constant.
+    ``swiglu_oai=True`` (needs a positive limit) swaps the SiLU for SwiGLU-OAI,
+    ``gate * sigmoid(1.702 * gate) * (up + 1)``, after the same clamp -- the
+    activation of MiniMax-M3.1 and gpt-oss.
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
     fuse_quant = y_scale_out is not None
     gate_up = bool(gate_up)
     swiglu_limit = float(swiglu_limit)
+    swiglu_oai = bool(swiglu_oai)
     if not swiglu_limit >= 0 or (swiglu_limit > 0 and not gate_up):
         raise ValueError(
             "swiglu_limit must be nonnegative and needs gate_up when positive"
         )
+    if swiglu_oai and not (gate_up and swiglu_limit > 0):
+        raise ValueError("swiglu_oai needs gate_up and a positive swiglu_limit")
     if gate_up and (not fuse_quant or compute_bound or batch != 1 or tile_n % 64):
         raise ValueError(
             "gate_up needs y_scale_out, a generic non-batched kernel, "
@@ -545,6 +552,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             fuse_quant,
             gate_up,
             swiglu_limit,
+            swiglu_oai,
         )
         _run_compiled(
             gemm_a8w8_launcher.lazy(),
@@ -562,6 +570,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             fuse_quant,
             gate_up,
             swiglu_limit,
+            swiglu_oai,
             specialization_key=specialization + (XQ.device,),
         )
     if partials is not None and not fused:
@@ -751,6 +760,7 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     y_scale_out: Tensor | None = None,
     gate_up: bool = False,
     swiglu_limit: float = 0.0,
+    swiglu_oai: bool = False,
 ) -> Tensor:
     """Decode a tuned mxfp8_32 kernelName and run it.
 
@@ -758,7 +768,7 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     ``a_scale_preshuffled=True`` and an ``_aspre`` kernelName suffix.
     w_scale is 32x4 shuffled, or row-major 32x32 blocks with
     ``w_scale_32x32``; WQ is 16x16 preshuffled. ``batch`` and
-    ``y_scale_out``, ``gate_up`` and ``swiglu_limit``: see
+    ``y_scale_out``, ``gate_up``, ``swiglu_limit`` and ``swiglu_oai``: see
     ``_run_mxfp8_bpreshuffle_gemm_a8_gfx1250``.
     """
     cfg = dict(_resolved_wmma_config(kernel_name, Out.shape[0], True, True))
@@ -793,4 +803,5 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         y_scale_out=y_scale_out,
         gate_up=gate_up,
         swiglu_limit=swiglu_limit,
+        swiglu_oai=swiglu_oai,
     )
