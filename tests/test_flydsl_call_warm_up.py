@@ -1108,3 +1108,16 @@ def test_only_replays_started_count_toward_an_entry_s_cap(monkeypatch):
         aot_warm_up.WARMED_UP,
         aot_warm_up.SKIPPED,
     ]
+
+
+def test_a_dead_naming_worker_fails_each_m_of_its_batch(monkeypatch):
+    """No retry one M per worker: the M are listed in the error."""
+    from aiter.aot.flydsl import call_replay
+
+    monkeypatch.setattr(call_replay, "get_max_workers", lambda n, method: 1)
+    monkeypatch.setattr(
+        call_replay, "run_jobs_parallel", lambda fn, jobs: [{} for _ in jobs]
+    )
+    named = call_replay._name_points([1, 2])
+    assert sorted(named) == [1, 2]
+    assert all(r["fatal"] and "M=[1, 2]" in r["error"] for r in named.values())

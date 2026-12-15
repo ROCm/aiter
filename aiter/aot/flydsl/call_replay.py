@@ -460,25 +460,19 @@ def _name_batch(ms=()) -> dict:
 
 
 def _name_points(points: list) -> dict:
-    """Name ``points`` in batches per worker; a dead batch is retried one M
-    per worker."""
+    """Name ``points`` in batches per worker; each M of a batch whose worker
+    died is fatal."""
     workers = get_max_workers(-(-len(points) // _BATCH), "fork")
     batches = [points[i::workers] for i in range(min(workers, len(points)))]
-    named, alone = {}, []
+    named = {}
     jobs = [{"ms": batch} for batch in batches]
     for batch, result in zip(batches, run_jobs_parallel(_name_batch, jobs)):
         if result.get("compile_time") is None:
-            alone += batch
+            died = f"the worker naming M={batch} died"
+            named.update((m, {"m": m, "error": died, "fatal": True}) for m in batch)
         else:
             _merge_deps(result)
             named.update(zip(batch, result["named"]))
-    jobs = [{"ms": [m]} for m in alone]
-    for m, result in zip(alone, run_jobs_parallel(_name_batch, jobs)):
-        if result.get("compile_time") is None:
-            named[m] = {"m": m, "error": "the worker died", "fatal": True}
-        else:
-            _merge_deps(result)
-            named[m] = result["named"][0]
     return named
 
 
