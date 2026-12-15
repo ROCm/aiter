@@ -29,8 +29,20 @@ def test_mha_gfx90a_fp16_forward(batch, length):
     torch.testing.assert_close(actual.float(), expected, atol=0.002, rtol=0.002)
 
 
-@pytest.mark.parametrize("dtype,causal", [(torch.bfloat16, False), (torch.float16, True)])
-def test_mha_gfx90a_unsupported_config(dtype, causal):
+@pytest.mark.parametrize(
+    "dtype,causal,dropout_p",
+    [
+        (torch.float16, True, 0.0),
+        (torch.float16, False, 0.1),
+        (torch.bfloat16, False, 0.0),
+        (torch.bfloat16, False, 0.1),
+        (torch.float32, False, 0.0),
+        (torch.float32, False, 0.1),
+    ],
+)
+def test_mha_gfx90a_unsupported_config(dtype, causal, dropout_p):
     tensor = torch.zeros((1, 64, 12, 64), device="cuda", dtype=dtype)
     with pytest.raises(NotImplementedError, match="dense FP16 non-causal inference"):
-        flash_attn_func(tensor, tensor, tensor, causal=causal, backend="triton")
+        flash_attn_func(
+            tensor, tensor, tensor, causal=causal, dropout_p=dropout_p, backend="triton"
+        )
