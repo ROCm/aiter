@@ -14,9 +14,10 @@ activations whose amax differs, so that a scale left from the call before fails)
     push of the same projections, bit for bit;
 then times one call. A call on another device's stream, and one after close(), must be
 refused without moving the session on. Each world first checks that a setup failure, and a
-first-call compile failure, on one rank raise on every rank. Before the worlds run,
-MORI_ENABLE_SDMA off must be refused, a MORI that only AITER_MORI_PATH reaches accepted, and
-shapes past the host GEMM's 32-bit offsets refused.
+first-call compile failure, on one rank raise on every rank. Configurations the monokernel
+refuses are skipped. Before the worlds run, MORI_ENABLE_SDMA off and a cached MORI window
+(CCO_UNCACHED_WINDOW=0, or a HIP runtime before 7.14) must be refused, a MORI that only
+AITER_MORI_PATH reaches accepted, and shapes past the host GEMM's 32-bit offsets refused.
 
 A world reruns, up to three times, when no rank reports an error and every rank that died
 by a signal was bootstrapping MORI (its shmem or a session's communicator), as in MORI's
@@ -578,19 +579,31 @@ def _unsupported(**overrides):
     return pre_attention_monokernel_unsupported(**{**case, **overrides})
 
 
-def _check_sdma_refusal():
+def _check_env_refusals():
     """MORI_ENABLE_SDMA off leaves the communicator without the SDMA queue the session's
-    puts need: the configuration is refused, not run with puts that move no bytes. A CU
-    mask, which is refused first, is lifted for the check."""
+    puts need, and CCO_UNCACHED_WINDOW=0 or a HIP runtime before 7.14 leaves its window
+    cached: each is refused, not run with puts that move no bytes or reads of stale lines.
+    A CU mask, which is refused first, is lifted for the check."""
+    from unittest import mock
+
     from aiter.ops.flydsl.pre_attention_monokernel import _CU_MASK_ENV
 
-    names = ("MORI_ENABLE_SDMA", *_CU_MASK_ENV)
+    names = ("MORI_ENABLE_SDMA", "CCO_UNCACHED_WINDOW", *_CU_MASK_ENV)
     saved = {name: os.environ.pop(name, None) for name in names}
     try:
-        for value in ("0", "off"):
-            os.environ["MORI_ENABLE_SDMA"] = value
+        for name, value in (
+            ("MORI_ENABLE_SDMA", "0"),
+            ("MORI_ENABLE_SDMA", "off"),
+            ("CCO_UNCACHED_WINDOW", "0"),
+        ):
+            os.environ[name] = value
             reason = _unsupported()
-            assert reason is not None and "MORI_ENABLE_SDMA" in reason, (value, reason)
+            assert reason is not None and name in reason, (name, value, reason)
+            del os.environ[name]
+        for hip, refused in (("7.2.53211", True), ("7.14.0", False)):
+            with mock.patch.object(torch.version, "hip", hip):
+                reason = _unsupported()
+            assert (reason is not None and "HIP" in reason) == refused, (hip, reason)
     finally:
         for name, value in saved.items():
             if value is None:
@@ -712,18 +725,47 @@ def main():
     if not torch.cuda.is_available() or get_gfx_runtime() != "gfx950":
         aiter.logger.warning("the pre-attention monokernel needs gfx950; skipping")
         return 0
-    _check_sdma_refusal()
+    from aiter.ops.flydsl.attention_a2a_profiles import attention_a2a_profile
+    from aiter.ops.flydsl.pre_attention_monokernel import (
+        pre_attention_monokernel_unsupported,
+    )
+
+    shapes = [tuple(int(v) for v in shape.split(",")) for shape in args.shapes]
+    worlds = []
+    for world_size in args.world_sizes:
+        cases = []
+        for (m, heads, k), profile, prep, gemm in itertools.product(
+            shapes, args.profiles, args.preps, args.gemms
+        ):
+            case = (profile, m, heads, k, prep, gemm, args.wrap)
+            spec = attention_a2a_profile(profile)
+            reason = pre_attention_monokernel_unsupported(
+                world_size=world_size,
+                rows=m,
+                K=k,
+                heads=heads,
+                profile=spec,
+                gemm=gemm,
+                prep=_prep(prep, spec),
+                valid_kv_len=(
+                    m * world_size - KV_TRIM if spec.direct_kv_output else None
+                ),
+            )
+            if reason is None:
+                cases.append(case)
+            else:
+                aiter.logger.warning(
+                    "skipping world %d, case %s: %s", world_size, case, reason
+                )
+        if cases:
+            worlds.append((world_size, cases))
+    if not worlds:
+        return 0
+    _check_env_refusals()
     _check_mori_path()
     _check_extents()
-    shapes = [tuple(int(v) for v in shape.split(",")) for shape in args.shapes]
     rows = []
-    for world_size in args.world_sizes:
-        cases = [
-            (profile, m, heads, k, prep, gemm, args.wrap)
-            for (m, heads, k), profile, prep, gemm in itertools.product(
-                shapes, args.profiles, args.preps, args.gemms
-            )
-        ]
+    for world_size, cases in worlds:
         rows += _run_world(world_size, cases)
     df = pd.DataFrame(rows)
     aiter.logger.info(
