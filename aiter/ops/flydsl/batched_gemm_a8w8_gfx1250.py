@@ -467,6 +467,23 @@ def _check_bmm_operands(
     return m, b, n, k, out_dtype
 
 
+def fused_quant_kernel_ok(name: str) -> bool:
+    """Whether :func:`run_bmm_a8w8_mxfp8_32_gfx1250` can run ``name`` with
+    the fused quant (``y_scale_out``): a batched mxfp8_32 kernel, or an
+    mxfp8_32 compute kernel with one K split, no persistent tiles and no A /
+    A-scale preshuffle."""
+    if is_compute_wmma_kernel_name(name):
+        cfg = parse_mxfp8_32_wmma_kernel_name(name)
+        return (
+            cfg is not None
+            and cfg["split_k"] == 1
+            and cfg["persistent_n_tiles"] == 1
+            and not cfg["a_preshuffle"]
+            and not cfg["a_scale_preshuffled"]
+        )
+    return parse_bmm_mx32_kernel_name(name) is not None
+
+
 def run_bmm_a8w8_mxfp8_32_gfx1250(
     XQ: Tensor,
     WQ: Tensor,
@@ -525,14 +542,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         or pick_bmm_mx32_kernel_name(b, m, n, k, w_scale_32x32)
     )
     if is_compute_wmma_kernel_name(name):
-        ccfg = parse_mxfp8_32_wmma_kernel_name(name) if fused else None
-        if fused and (
-            ccfg is None
-            or ccfg["split_k"] != 1
-            or ccfg["persistent_n_tiles"] != 1
-            or ccfg["a_preshuffle"]
-            or ccfg["a_scale_preshuffled"]
-        ):
+        if fused and not fused_quant_kernel_ok(name):
             raise ValueError(
                 f"[FlyDSL gfx1250 bmm] compute kernel {name!r} has no fused quant "
                 "epilogue (it needs split_k 1, no persistent tiles and row-major "

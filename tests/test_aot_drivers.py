@@ -336,12 +336,14 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
 
     def test_v41_flash_draft_profiles(self):
         """The DSpark draft MoE (128 experts, topk 3) on each V4.1-Flash EP width, at the prefill MTPRs; the EP8
-        one is a small-input-only layout (no large-input kernel), the others take the staged route.
+        one has the small-input kernel (its replay, combine_wire "auto", builds no large-input kernel: that is
+        opt-in, combine_wire="fp8"), the others take the staged route.
         """
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
             SMALL_M_ONLY_LAYOUTS,
             V41_FLASH_DRAFT_LAYOUTS,
+            large_m_layout_mtpr,
         )
 
         draft = [job for job in mega_moe.production_jobs() if job["topk"] == 3]
@@ -366,11 +368,66 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
             )
             self.assertIn(layout, V41_FLASH_DRAFT_LAYOUTS)
             self.assertEqual(job["swiglu_limit"], mega_moe.SWIGLU_LIMIT)
-        self.assertEqual(
+        self.assertFalse(
             {(job["world_size"], job["experts_per_rank"], 5120, 2304) for job in draft}
-            & SMALL_M_ONLY_LAYOUTS,
-            {(8, 16, 5120, 2304)},
+            & SMALL_M_ONLY_LAYOUTS
         )
+        # The EP8 jobs build no large-input kernel (main's routes, BF16 rows); only combine_wire="fp8" would,
+        # with A4W4.
+        for job in draft:
+            if job["world_size"] == 8:
+                self.assertEqual(job["combine_wire"], "auto")
+                shape = {
+                    "world_size": 8,
+                    "experts_per_rank": job["experts_per_rank"],
+                    "model_dim": job["model_dim"],
+                    "inter_dim": job["inter_dim"],
+                    "quant": job["quant"],
+                }
+                self.assertFalse(
+                    large_m_layout_mtpr(
+                        job["mtpr"], combine_wire=job["combine_wire"], **shape
+                    )
+                )
+                self.assertEqual(
+                    large_m_layout_mtpr(job["mtpr"], combine_wire="fp8", **shape),
+                    job["quant"] == "a4w4",
+                )
+
+    def test_fp8_wire_jobs_build_the_draft_large_input_kernel(self):
+        """The replay's --combine-wire fp8 jobs (MegaMoEV2(combine_wire="fp8"), the opt-in): the EP8 A4W4 draft
+        builds its large-input kernel there, under kernel names of their own; A8W4 does not.
+        """
+        from aiter.aot.flydsl import mega_moe
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+            large_m_layout_mtpr,
+        )
+
+        jobs = mega_moe.default_jobs(
+            mega_moe.V41_FLASH_DRAFT_MTPRS,
+            (16,),
+            world_size=8,
+            topk=mega_moe.V41_FLASH_DRAFT_TOPK,
+            model_dim=5120,
+            inter_dim=2304,
+            combine_wire="fp8",
+        )
+        self.assertEqual({job["quant"] for job in jobs}, {"a8w4", "a4w4"})
+        for job in jobs:
+            self.assertEqual(job["combine_wire"], "fp8")
+            self.assertTrue(job["kernel_name"].endswith("_fp8wire"), job["kernel_name"])
+            self.assertEqual(
+                large_m_layout_mtpr(
+                    job["mtpr"],
+                    world_size=8,
+                    experts_per_rank=16,
+                    model_dim=5120,
+                    inter_dim=2304,
+                    quant=job["quant"],
+                    combine_wire=job["combine_wire"],
+                ),
+                job["quant"] == "a4w4",
+            )
 
     def test_v41_flash_ep8_profile(self):
         from aiter.aot.flydsl import mega_moe

@@ -17,8 +17,8 @@ import torch
 from flydsl.runtime.device import get_rocm_arch
 from mori.shmem import mori_shmem_create_tensor
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
-from aiter.ops.flydsl.aot_launch import aot_factory
 
 from ..communication_ops_host_utils import build_p2p_table
 from .communication_ops_utils import GeometryTuningTable

@@ -425,8 +425,8 @@ def _entry_identifier(module: Any, job: dict) -> Iterator:
     size costs the host code alone."""
     import logging
 
+    from aiter.aot.flydsl.aot_cache import requested_entries
     from aiter.aot.flydsl.dry_run import GpuRuntimeReached, dry_run
-    from aiter.ops.flydsl.aot_cache import requested_entries
 
     def identify(size: int):
         with requested_entries() as entries:
@@ -659,7 +659,7 @@ def replay_arch(
         # The workers fork from here. Such a replay is not asked which
         # kernels a row requests, so a row whose entry another row built
         # need not trace it again.
-        from aiter.ops.flydsl.aot_cache import ENTRIES_ONLY_ENV
+        from aiter.aot.flydsl.aot_cache import ENTRIES_ONLY_ENV
 
         os.environ[ENTRIES_ONLY_ENV] = "1"
     batches = _batches(jobs, entries_only)
@@ -883,7 +883,7 @@ def main(module_name: str, description: str) -> None:
     ``--entries-only`` (fill the AOT cache alone, without a second trace of
     a kernel that is built or a trace of a size below a row; what the
     runtime's warm-up of an op or of a tuned shape runs with,
-    ``aiter.ops.flydsl.aot_warm_up``), the module's own options
+    ``aiter.aot.flydsl.aot_warm_up``), the module's own options
     (``configure(parser)``) and the internal ``--arch`` a per-arch replay
     process runs with. The per-arch processes get the same
     command line, plus ``--arch``."""
@@ -994,7 +994,7 @@ def main(module_name: str, description: str) -> None:
     print("=" * 72)
     for csv_path in csv_paths:
         print(f"  CSV:          {csv_path}")
-    from aiter.ops.flydsl.aot_cache import cache_root
+    from aiter.aot.flydsl.aot_cache import cache_root
 
     print(f"  Cache dir:    {cache_dir}  (FlyDSL JIT: <kernel>/*.pkl)")
     print(f"  AOT entries:  {cache_root()}  (export_to_c: <fingerprint>/<cache>/*.o)")
