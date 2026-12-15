@@ -1,7 +1,7 @@
 {
     "any": {
-        "BLOCK_C": 512,
-        "num_warps": 16,
+        "BLOCK_C": 256,
+        "num_warps": 4,
         "num_stages": 1
     },
     "shapes_cblocked": {

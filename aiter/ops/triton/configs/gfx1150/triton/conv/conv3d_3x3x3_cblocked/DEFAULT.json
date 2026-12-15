@@ -1,11 +1,27 @@
 {
-    "any": {
+    "M_LEQ_16384": {
         "BLOCK_M": 64,
-        "BLOCK_N": 32,
+        "BLOCK_N": 128,
         "BLOCK_K": 64,
         "GROUP_SIZE_M": 8,
-        "num_warps": 2,
-        "num_stages": 2
+        "num_warps": 4,
+        "num_stages": 1
+    },
+    "M_LEQ_4096": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "BLOCK_K": 64,
+        "GROUP_SIZE_M": 4,
+        "num_warps": 4,
+        "num_stages": 1
+    },
+    "any": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "BLOCK_K": 32,
+        "GROUP_SIZE_M": 4,
+        "num_warps": 4,
+        "num_stages": 1
     },
     "shapes": {
         "N=1,C=1024,D=34,H=34,W=60,K=128,T=3,R=3,S=3,sd=1,sh=1,sw=1,pd=0,ph=1,pw=1,dd=1,dh=1,dw=1": {
