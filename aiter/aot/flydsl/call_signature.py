@@ -416,6 +416,10 @@ def capture(name: str, entry, bound: dict, device: tuple, max_m: int) -> CallSig
                 math.prod(shape[:-1]) if arg in flat and len(shape) > 2 else shape[0]
             )
             break
+    if m == 0:
+        # Nothing to warm up (e.g. an idle data-parallel rank's step), and
+        # sizes derived from M would be captured as fixed values.
+        raise Unreplayable("a call with no tokens")
     stand_ins, normalize = dict(entry.stand_ins), dict(entry.normalize)
     declared_pads = dict(entry.pads)
     scaled: dict = {}

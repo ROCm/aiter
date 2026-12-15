@@ -328,3 +328,55 @@ def test_a_miss_inside_a_warmed_up_call_says_the_warm_up_did_not_build_it(
     call_warm_up.check_launch("k2", "JIT trace of", build=False)
     assert "did not build it" in logged[0]
     assert "cannot spare a process the trace" in logged[1]
+
+
+def test_a_call_with_no_tokens_has_no_signature():
+    """Else sizes derived from M (fused_moe_impl's _config_shape) would be
+    captured as fixed values."""
+    import torch
+
+    from aiter.aot.flydsl import call_warm_up
+    from aiter.aot.flydsl.call_signature import Unreplayable, capture
+
+    entry = call_warm_up.Entry("e", "m", "f", tokens=("x",), scaled=(("shape", 0),))
+    bound = {"x": torch.empty(0, 4), "shape": (0, 1)}
+    with pytest.raises(Unreplayable):
+        capture("e", entry, bound, (), 16)
+    bound = {"x": torch.empty(3, 4), "shape": (3, 1)}
+    assert capture("e", entry, bound, (), 16).m == 3
+
+
+def test_a_call_is_described_by_the_device_its_tokens_are_on(monkeypatch):
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from aiter.aot.flydsl import call_warm_up
+
+    entry = call_warm_up.Entry("e", "m", "f", tokens=("x",))
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        on_1 = torch.empty(2, 4, device="cuda:1")
+    assert call_warm_up._call_device(entry, {"x": on_1}) == 1
+    assert call_warm_up._call_device(entry, {"x": torch.empty(2, 4)}) is None
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        call_warm_up, "_device_info_cached", lambda index: (("index", index),)
+    )
+    assert call_warm_up._device_info(1) == (("index", 1),)
+
+
+def test_a_call_on_another_device_than_the_current_one_is_not_warmed_up(
+    monkeypatch, entry_name
+):
+    """The AOT cache files entries under the current device's arch."""
+    import dataclasses
+
+    from aiter.aot.flydsl import aot_warm_up, call_warm_up
+
+    monkeypatch.setitem(
+        call_warm_up.ENTRIES, entry_name, call_warm_up.Entry(entry_name, "m", "f")
+    )
+    monkeypatch.setattr(aot_warm_up, "_replay_device", lambda what: ("gfx950", 256))
+    signature = dataclasses.replace(
+        _signature(), entry=entry_name, device=(("arch", "gfx942"), ("cu_num", 304))
+    )
+    assert call_warm_up._pending(signature) == (aot_warm_up.SKIPPED, None)

@@ -540,6 +540,22 @@ def _pending(signature: CallSignature):
     if not isinstance(device, tuple):
         return device, None
     arch, cu = device
+    called = dict(signature.device)
+    if called and (
+        base_gfx_arch(str(called.get("arch"))) != base_gfx_arch(arch)
+        or called.get("cu_num") != cu
+    ):
+        # The call's tensors are on another device than the current one,
+        # whose arch and CU count the AOT cache files entries under.
+        return (
+            aot_warm_up._skipped(
+                what,
+                f"the call is on a {called.get('arch')} with {called.get('cu_num')} "
+                f"CUs, the current device a {arch} with {cu}",
+                logging.INFO,
+            ),
+            None,
+        )
     if entry.archs and base_gfx_arch(arch) not in entry.archs:
         return aot_warm_up.NO_JOB, None
     opaque = [name for name, spec in signature.args if not replayable(spec)]
@@ -694,14 +710,28 @@ def _device_info_cached(index: int) -> tuple:
     )
 
 
-def _device_info() -> tuple:
-    """arch, CU count and name of the current device (the tuned combine
-    table is keyed on the name)."""
+def _call_device(entry: Entry, bound: dict) -> int | None:
+    """The device index of the call's first token tensor on a GPU; None for
+    the current device."""
+    import torch
+
+    for arg in entry.tokens:
+        value = bound.get(arg)
+        if isinstance(value, torch.Tensor) and value.device.type == "cuda":
+            return value.device.index
+    return None
+
+
+def _device_info(index: int | None = None) -> tuple:
+    """arch, CU count and name of the device ``index`` (default: the current
+    one); the tuned combine table is keyed on the name."""
     try:
         import torch
 
         if torch.cuda.is_available():
-            return _device_info_cached(torch.cuda.current_device())
+            if index is None:
+                index = torch.cuda.current_device()
+            return _device_info_cached(index)
     except Exception:  # no device: the warm-up is skipped
         logger.debug("FlyDSL call warm-up: no device info", exc_info=True)
     return ()
@@ -779,9 +809,9 @@ def _capture(site: tuple, args: tuple, kwargs: dict):
     if not _enabled(entry):
         return _NOT_WARMED_UP
     try:
-        return capture(
-            entry.name, entry, binder.bind(args, kwargs), _device_info(), max_m()
-        )
+        bound = binder.bind(args, kwargs)
+        device = _device_info(_call_device(entry, bound))
+        return capture(entry.name, entry, bound, device, max_m())
     except Exception as error:  # noqa: BLE001  the call goes on without it
         logger.debug(
             f"FlyDSL AOT warm-up: no signature of a {entry.name} call: {error}"
