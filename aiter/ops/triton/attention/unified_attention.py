@@ -300,8 +300,8 @@ def _supports_split_config(config, params: _UAParams) -> bool:
 def _length_aware_split(config, params: _UAParams) -> _LengthAwareSplit | None:
     """Return the length-aware KV split for this call, or None for the uniform split.
 
-    Decode redistributes a fixed grid inside small groups of requests.
-    Verify uses a flat grid with a budget shared by the full batch.
+    Decode shares a fixed grid within small request groups, and verify shares
+    a flat grid across the batch.
     """
     per_cu = config["SPLIT_PROGRAMS_PER_CU"]
     num_segments = config["SPLIT_NUM_SEGMENTS"]
