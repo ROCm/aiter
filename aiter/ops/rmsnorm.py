@@ -399,6 +399,8 @@ def _use_hip_common(
     # on the HIP kernel avoids a perf regression vs main (opus generic is slower here).
     # ``hip_model_sensitive`` is set by the callers whose HIP kernel has the T5 variant
     # (rmsnorm and add + rmsnorm without quant); the quant paths keep T5 on opus.
+    # The kernel takes only the row stride, so T5 also needs a unit column stride;
+    # opus handles the other layouts.
     # The HIP kernel moves each row in 16-byte vectors and relies on the buffer bounds
     # check to drop the part of the last vector that lies past the row. On gfx1250 that
     # check drops the whole vector, so the last N % 8 elements are never read or written.
@@ -410,7 +412,10 @@ def _use_hip_common(
     # element size of the kernel's output (2 without quant, 1 for fp8 / int8).
     n = input.shape[-1]
     return (
-        (use_model_sensitive_rmsnorm == 0 or hip_model_sensitive)
+        (
+            use_model_sensitive_rmsnorm == 0
+            or (hip_model_sensitive and input.stride(-1) == 1)
+        )
         and input.dim() == 2
         and input.element_size() == 2
         and n <= 8192
@@ -534,7 +539,12 @@ def rmsnorm2d_fwd_with_add(
     caller cannot tell a skipped row from a correct one by inspecting the
     return value, because there is none.
     """
-    if _use_hip_common(input, use_model_sensitive_rmsnorm, hip_model_sensitive=True):
+    if _use_hip_common(
+        input, use_model_sensitive_rmsnorm, hip_model_sensitive=True
+    ) and (
+        use_model_sensitive_rmsnorm == 0
+        or out.stride(-1) == residual_in.stride(-1) == residual_out.stride(-1) == 1
+    ):
         # Positional on purpose: these are torch custom ops, and a keyword argument costs
         # about 0.2 us more host time per call.
         add_rmsnorm(  # fast HIP module_rmsnorm_quant

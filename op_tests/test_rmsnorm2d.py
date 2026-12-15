@@ -219,6 +219,51 @@ def test_rmsnorm2d_model_sensitive_dispatch():
     assert not rmsnorm_ops._use_hip_common(
         torch.empty((1, 16384), dtype=dtypes.bf16), 1, hip_model_sensitive=True
     ), "T5 with hidden > 8192 expected on opus"
+    assert not rmsnorm_ops._use_hip_common(
+        torch.empty((1, 8192), dtype=dtypes.bf16)[:, ::2], 1, hip_model_sensitive=True
+    ), "T5 with a column stride other than 1 expected on opus"
+
+
+def test_rmsnorm2d_model_sensitive_strided(dtype, m, n):
+    """T5 with a column stride other than 1 gives the opus result: the HIP kernel takes only
+    the row stride, so it must not get these tensors."""
+    eps = 1e-5
+    x = torch.randn((m, 2 * n), dtype=dtype, device="cuda")[:, ::2]
+    xc = x.contiguous()
+    res = torch.randn((m, n), dtype=dtype, device="cuda")
+    weight = torch.randn(n, dtype=dtype, device="cuda")
+    msg = f"[model sensitive strided] dim: {(m, n)!s:<12}, dtype: {dtype}, "
+    ref_y = rmsnorm_ops.rmsnorm2d_fwd_opus(xc, weight, eps, 1)
+    assert torch.equal(aiter.rms_norm(x, weight, eps, 1), ref_y), msg + "rms_norm"
+    ref_out, ref_res = torch.empty_like(xc), torch.empty_like(xc)
+    rmsnorm_ops.rmsnorm2d_fwd_with_add_opus(
+        ref_out, xc, res, ref_res, weight, eps, use_model_sensitive_rmsnorm=1
+    )
+    for name in ("input", "out", "residual_in", "residual_out"):
+        t = {
+            "input": xc,
+            "out": torch.empty_like(xc),
+            "residual_in": res.clone(),
+            "residual_out": torch.empty_like(xc),
+        }
+        strided = torch.empty((m, 2 * n), dtype=dtype, device="cuda")[:, ::2]
+        t[name] = strided.copy_(t[name])
+        try:
+            aiter.rmsnorm2d_fwd_with_add(
+                t["out"],
+                t["input"],
+                t["residual_in"],
+                t["residual_out"],
+                weight,
+                eps,
+                use_model_sensitive_rmsnorm=1,
+            )
+        except AssertionError:
+            continue  # opus refuses this layout
+        assert torch.equal(t["out"], ref_out), msg + f"out, strided {name}"
+        assert torch.equal(t["residual_out"], ref_res), (
+            msg + f"residual_out, strided {name}"
+        )
 
 
 def test_rmsnorm2d_row_tail(dtype, m, n):
@@ -494,6 +539,8 @@ for dtype in [d for d in l_dtype if d in (dtypes.fp16, dtypes.bf16)]:
     for m in [1, 37, 256]:
         for n in [1280, 1282, 2048, 3584, 4094, 4096, 8192]:
             ran += test_rmsnorm2d_model_sensitive(dtype, m, n)
+    test_rmsnorm2d_model_sensitive_strided(dtype, 1, 2048)
+    test_rmsnorm2d_model_sensitive_strided(dtype, 37, 1280)
 print(f"model sensitive: {ran} shapes on the HIP path")
 assert ran > 0 or not any(
     d in (dtypes.fp16, dtypes.bf16) for d in l_dtype
