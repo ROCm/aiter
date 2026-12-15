@@ -19,7 +19,7 @@ import flydsl.expr as fx
 from flydsl.expr import arith, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, T
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import buffer_ops, tensor_shim
 from aiter.ops.flydsl.kernels import gemm_common_gfx1250 as gemm_common
 from aiter.ops.flydsl.kernels import (
