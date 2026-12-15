@@ -16,7 +16,7 @@ from ..jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
 
-_FLYDSL_POST = os.getenv("AITER_V41_FLYDSL_POST", "0") == "1"
+_FLYDSL_POST = os.getenv("AITER_FLYDSL_MHC_POST", "0") == "1"
 
 
 @compile_ops("module_mhc", develop=True)
@@ -941,7 +941,7 @@ def mhc_post(
     if res_preshuffle and mhc_res_shuffle_enabled(residual.size(0)):
         residual = mhc_res_unshuffle(residual)
     if _FLYDSL_POST and x.is_cuda and get_gfx_runtime() == "gfx1250":
-        from .flydsl.v41_mhc_post import try_post
+        from .flydsl.mhc_post import try_post
 
         if try_post(out, x, residual, post_layer_mix, comb_res_mix):
             return
@@ -990,7 +990,7 @@ def mhc_post_reduce(
     # The launch takes the current stream: make it residual's device's.
     with torch.cuda.device(residual.device):
         if _FLYDSL_POST and get_gfx_runtime() == "gfx1250":
-            from .flydsl.v41_mhc_post import try_post
+            from .flydsl.mhc_post import try_post
 
             if try_post(
                 out, x, residual, post_layer_mix, comb_res_mix, reduce=True, pre=pre_mix
