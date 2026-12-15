@@ -3,6 +3,11 @@
 MHA v4 is the BF16-output attention path backed by explicit format, scale, packing, and sparse
 dispatch metadata. Unsupported recipes fail instead of falling back to another attention engine.
 
+The quantized kernels implement Fused-Softmax Attention
+([arXiv 2611.09225](https://arxiv.org/abs/2611.09225)): a frozen row maximum with exact rollback,
+Schraudolph's exponential folded into the score MFMA, a two-stage conversion of P, and the row sum
+as an MFMA. Please cite the paper when building on these kernels or their softmax.
+
 ## Scope
 
 - Contiguous BF16 BSHD inputs with head dimension 128, or 256 for dense BF16 and MXFP4/6/8 on
