@@ -174,8 +174,7 @@ class _Local(threading.local):
     # instance's constructor or method, args, kwargs, warm-up state: None
     # until settled, or the instance's _Pending].
     call = None
-    busy = False  # settling a frame
-    checking = False  # inside not_a_launch()
+    busy = False  # settling a frame, or inside not_a_launch()
 
 
 _local = _Local()
@@ -225,10 +224,10 @@ class StrictCompileError(AssertionError):
 def warm_up_launch(settle: bool = True):
     """Called where a launch is about to build a kernel: warm up the entry
     call this thread is inside of (outermost first, instance methods last)
-    and return its settled signature, or None. ``settle=False`` only reads
-    what the calls came to. Nothing raises."""
+    and return its settled signature, ``_FAILED``, or None. ``settle=False``
+    only reads what the calls came to. Nothing raises."""
     frame = _local.call
-    if frame is None or _local.checking:
+    if frame is None:
         return None
     if frame[0] is None:
         frames = (frame,)
@@ -261,8 +260,6 @@ def warm_up_launch(settle: bool = True):
                 _local.busy = False
             if pending is None:
                 frame[4] = state
-        if state is _FAILED:
-            return None
         if state is not _NOT_WARMED_UP:
             return state
     return None
@@ -280,12 +277,12 @@ def nested_frame_needed() -> bool:
 def not_a_launch():
     """Around a trace that builds nothing a launch waits for: no warm-up,
     no strict check."""
-    before = _local.checking
-    _local.checking = True
+    before = _local.busy
+    _local.busy = True
     try:
         yield
     finally:
-        _local.checking = before
+        _local.busy = before
 
 
 _reported: set = set()  # kernels logged once
@@ -309,36 +306,25 @@ def launch_origin(skip: int = 1) -> str:
     return "unknown"
 
 
-def _warm_up_failed() -> bool:
-    frame = _local.call
-    while frame is not None:
-        if _state(frame) is _FAILED:
-            return True
-        frame = frame[0]
-    return False
-
-
 def check_launch(kernel: str, kind: str) -> None:
     """Called inside an entry call where a launch misses the AOT cache
     (``kind`` "miss"), or FlyDSL traces ("trace", which settles the
     warm-up first) or compiles ("compile") a kernel: raises under strict
     mode after the call's warm-up (or its failure), else logs the kernel
     once."""
-    if _local.checking or _local.busy:
+    if _local.busy:
         return
     signature = warm_up_launch(settle=kind == "trace")
+    if signature is None:
+        return
     if strict():
-        if signature is not None:
-            raise StrictCompileError(
-                f"FlyDSL {kind} of {kernel} at a launch after the warm-up of "
-                f"{signature.describe()}"
-            )
-        if _warm_up_failed():
-            raise StrictCompileError(
-                f"FlyDSL {kind} of {kernel} at a launch inside an entry call "
-                f"whose warm-up failed (see the warning of that warm-up)"
-            )
-    if signature is None or kernel in _reported:
+        warmed = (
+            "inside an entry call whose warm-up failed (see its warning)"
+            if signature is _FAILED
+            else f"after the warm-up of {signature.describe()}"
+        )
+        raise StrictCompileError(f"FlyDSL {kind} of {kernel} at a launch {warmed}")
+    if signature is _FAILED or kernel in _reported:
         return
     _reported.add(kernel)
     why = (
