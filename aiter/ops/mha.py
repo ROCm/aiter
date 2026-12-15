@@ -2267,7 +2267,8 @@ def _flash_attn_forward(
     sink_ptr: Tensor | None = None,
     out: torch.Tensor | None = None,
     num_splits: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    inference: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     batch_size, seqlen_q, nhead_q, hdim_q = q.shape
     _, seqlen_k, nhead_k, hdim_v = v.shape
     if sink_ptr is not None:
@@ -2631,6 +2632,39 @@ def _flash_attn_forward(
             None,
         )
     else:
+        # Only replace CK. The training path needs CK's Philox state for backward.
+        if (
+            inference
+            and _FLYDSL_AVAILABLE
+            and not torch.compiler.is_compiling()
+            and window_size_left == -1
+            and (window_size_right == -1 or (causal and window_size_right == 0))
+            and sink_size == 0
+            and sink_ptr is None
+            and bias is None
+            and alibi_slopes is None
+            and cu_seqlens_q is None
+            and cu_seqlens_kv is None
+            and q_descale is None
+            and k_descale is None
+            and v_descale is None
+            and out is None
+            and num_splits <= 1
+        ):
+            from .flydsl.fmha_kernels import flydsl_mha_fwd
+
+            result = flydsl_mha_fwd(
+                q,
+                k,
+                v,
+                dropout_p=dropout_p,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                return_lse=return_lse,
+                return_attn_probs=return_softmax,
+            )
+            if result is not None:
+                return result
         out_, softmax_lse, S_dmask, rng_state = mha_fwd(
             q,
             k,
@@ -3130,6 +3164,7 @@ class FlashAttnFunc(torch.autograd.Function):
             cu_seqlens_kv=cu_seqlens_kv,
             sink_ptr=sink_ptr,  # fwd kernel still uses sink_ptr naming
             num_splits=num_splits,
+            inference=not is_grad,
         )
         if is_grad:
             assert return_lse
@@ -3262,6 +3297,10 @@ def flash_attn_func(
     v_descale: torch.Tensor | None = None,
 ):
     """dropout_p should be set to 0.0 during evaluation
+
+    On gfx950, eligible dense bf16/fp16 inference calls use FlyDSL in place of
+    the CK fallback. Set AITER_DISABLE_FLYDSL_MHA_FWD=1 to retain CK.
+
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in KV with fewer heads
     than Q. Note that the number of heads in Q must be divisible by the number of heads in KV.
     For example, if Q has 6 heads and K, V have 2 heads, head 0, 1, 2 of Q will attention to head

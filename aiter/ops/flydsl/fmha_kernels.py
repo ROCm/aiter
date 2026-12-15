@@ -8,6 +8,9 @@ arch and dtype: gfx950 fp8 to ``kernels/fmha_gfx950``, gfx1250 bf16/f16 to the
 m32x8 prefill kernel, anything else ``None`` so the caller falls through to
 CK/Triton.
 
+``flydsl_mha_fwd`` handles dense gfx950 bf16/fp16 inference at the CK
+fallback in ``_flash_attn_forward``, after the native, OPUS and ASM paths.
+
 ``flydsl_mha_batch_prefill`` serves ``mha_batch_prefill_func`` on gfx950 for the
 bf16/f16 and fp8 per-tensor linear-KV configurations that would otherwise reach CK
 (``kernels/batch_prefill_gfx950.py``), and returns ``None`` for the rest.
@@ -75,6 +78,7 @@ __all__ = [
     "flydsl_flash_attn_varlen_bwd",
     "flydsl_flash_attn_varlen_fwd",
     "flydsl_mha_batch_prefill",
+    "flydsl_mha_fwd",
 ]
 
 _FP8_DTYPES = (torch.float8_e4m3fn,)
@@ -1213,6 +1217,134 @@ def flydsl_mha_batch_prefill(
         specialization_key=q.device.index,
     )
     return res
+
+
+def flydsl_mha_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    dropout_p: float,
+    softmax_scale: float,
+    causal: bool,
+    return_lse: bool,
+    return_attn_probs: bool,
+):
+    """Dense BSHD inference on gfx950, or None to keep the CK path.
+
+    The caller excludes gradient requests, bias, sinks, windows and
+    variable-length metadata. The dropout bytes follow CK's uint8 keep
+    threshold, but the Philox counters are private to this forward kernel.
+    """
+    from ...jit.utils.chip_info import get_gfx_runtime
+
+    if (
+        get_gfx_runtime() != "gfx950"
+        or os.getenv("AITER_DISABLE_FLYDSL_MHA_FWD") == "1"
+    ):
+        return None
+    if not q.is_cuda or q.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    if torch.is_tensor(softmax_scale) or torch.is_tensor(dropout_p):
+        return None
+    if not 0 <= dropout_p < 1 or not math.isfinite(softmax_scale):
+        return None
+    # Vector loads require 16-byte alignment and int32 element strides.
+    for x in (q, k, v):
+        if (
+            x.ndim != 4
+            or x.device != q.device
+            or x.dtype != q.dtype
+            or x.stride(-1) != 1
+            or x.data_ptr() % 16
+            or any(s % 8 or s > _INT32_MAX for s in x.stride()[:-1])
+        ):
+            return None
+    b, sq, h, d = q.shape
+    _, sk, hk, _ = k.shape
+    if (
+        not 0 < b < 65536
+        or not 0 < h < 65536
+        or not hk
+        or h % hk
+        or k.shape != (b, sk, hk, d)
+        or k.shape != v.shape
+        or not 16 <= d <= 256
+        or d % 8
+    ):
+        return None
+    # The grid is (Hq, query tiles, B). Only the token bounds and
+    # strides use int32. All products contributing to offsets use int64.
+    if sq <= 32:
+        bm, bn, waves = 32, 64, 2
+    elif sq > 128 and 32 <= d <= 192:
+        bm, bn, waves = 128, (128 if d <= 128 else 64), 4
+    else:
+        bm, bn, waves = 64, 64, 4
+    tiles = (sq + bm - 1) // bm
+    if tiles >= 65536 or sq + sk > _INT32_MAX - 256:
+        return None
+
+    out = q.new_empty(q.shape)
+    lse = q.new_empty((b, h, sq) if return_lse else (0,), dtype=torch.float32)
+    store_rand = return_attn_probs and dropout_p > 0
+    rand = (
+        q.new_empty((b, h, sq, sk), dtype=torch.uint8)
+        if store_rand
+        else q.new_empty((0,))
+    )
+    if store_rand and causal:
+        # Whole future tiles are skipped, including their random-byte stores.
+        rand.zero_()
+    if not sk:
+        out.zero_()
+        lse.fill_(float("inf"))
+    elif sq:
+        from .kernels.fmha_dense_gfx950 import build_dense_fwd
+        from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+        # Generate a fresh Philox key on device. This advances the Torch RNG
+        # on graph replay without allocating the quadratic mask for normal calls.
+        seed = q.new_empty((1,), dtype=torch.int64).random_() if dropout_p else out
+        exe = build_dense_fwd(
+            h,
+            hk,
+            d,
+            q.dtype,
+            float(softmax_scale),
+            causal,
+            return_lse,
+            bm,
+            bn,
+            waves,
+            sk % bn == 0,
+            float(dropout_p),
+            store_rand,
+            q.device.index,
+        )
+        with torch.cuda.device(q.device):
+            _run_compiled(
+                exe,
+                ptr_arg(q),
+                ptr_arg(k),
+                ptr_arg(v),
+                ptr_arg(out),
+                ptr_arg(lse if return_lse else out),
+                ptr_arg(seed),
+                ptr_arg(rand if store_rand else out),
+                sq,
+                sk,
+                q.stride(0),
+                k.stride(0),
+                v.stride(0),
+                *q.stride()[1:3],
+                *k.stride()[1:3],
+                *v.stride()[1:3],
+                tiles,
+                b,
+                current_stream_arg(q.device),
+            )
+    return out, lse, rand, None
 
 
 def flydsl_flash_attn_batch_fwd(
