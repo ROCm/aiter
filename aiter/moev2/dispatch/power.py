@@ -29,8 +29,8 @@ CONVERTED = POWER / "moev2"
 # Columns name (one of `NAMES`), source (relative to `POWER`), sha256, shape (the shape
 # key columns, space separated; empty when the files hold no power row).
 SOURCES = "sources.csv"
-# The legacy tables a power table lays over: the main, FHMoE,
-# AITER_FLYDSL_STAGE2_FP8=1 and swiglu_limit tables, by the name legacy globs for.
+# The legacy tables a power table lays over: the main, FHMoE, stage-2 FP8 and
+# swiglu_limit tables, by the name legacy globs for.
 FHMOE = "tuned_fhmoe"
 SWIGLU_LIMIT = "tuned_swiglu_limit_fmoe"
 NAMES = ("tuned_fmoe", FHMOE, "tuned_stage2_fp8_fmoe", SWIGLU_LIMIT)

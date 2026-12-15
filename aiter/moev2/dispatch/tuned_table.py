@@ -9,8 +9,9 @@ a legacy file added, changed or removed, is stale (`stale`): the legacy entry po
 then take back the calls v2 would serve (`paths.route_to_v2`), and reading it raises
 (the conversion is rerun with `python tests/moe_dispatch/convert_tables.py --update`).
 The main tables, the FHMoE table (read by the calls that name it, `_dedicated`) and the
-AITER_FLYDSL_STAGE2_FP8=1 tables (`stage2_fp8_sources`, read apart by `stage2_fp8`,
-whatever the user's tables) are checked apart, each where v2 reads it.
+stage-2 FP8 tables (`stage2_fp8_sources`, read under AITER_FLYDSL_STAGE2_FP8=1 or
+AITER_MXFP4_INTERMEDIATE=1, apart by `stage2_fp8`, whatever the user's tables) are
+checked apart, each where v2 reads it.
 
 The user's tables are the files `AITER_MOEV2_TUNED_TABLE` names (`envs.tuned_table`),
 each a v2 plan file (a header with `structure` and `candidates`) or a legacy tuned
@@ -42,10 +43,11 @@ comes from.
 v2 does not read legacy's `AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE` or
 `AITER_CONFIG_FMOE_STAGE2_FP8`: while one the legacy code reads for a call is set
 (`envs.legacy_tuned_tables`: for a call that names the FHMoE table only the FHMoE one;
-the stage-2 FP8 one while AITER_FLYDSL_STAGE2_FP8=1), or a converted copy it would read
-is stale, the legacy entry points take the call back (`paths.route_to_v2`). A caller
-that has no legacy code to hand back to (`MoeEngine`, `aiter.moev2.api`) reads, for
-such a group of tables, the files the legacy code reads instead (`_live`).
+the stage-2 FP8 one while AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1), or
+a converted copy it would read is stale, the legacy entry points take the call back
+(`paths.route_to_v2`). A caller that has no legacy code to hand back to (`MoeEngine`,
+`aiter.moev2.api`) reads, for such a group of tables, the files the legacy code reads
+instead (`_live`).
 """
 
 import csv
@@ -59,7 +61,10 @@ import pathlib
 from dataclasses import dataclass, field
 
 from aiter import logger
-from aiter.ops.flydsl.moe_common import _flydsl_stage2_fp8_enabled
+from aiter.ops.flydsl.moe_common import (
+    _flydsl_stage2_fp8_enabled,
+    _mxfp4_intermediate_enabled,
+)
 from aiter.ops.flydsl.mxfp4_kname import _is_mxfp4_kname
 from aiter.utility.tune_result import row_tag
 
@@ -108,7 +113,7 @@ _WHOLE_COLUMNS = frozenset(
 _BOOL_COLUMNS = frozenset({"use_g1u1", "doweight_stage1"})
 # The groups of converted tables, each stale-checked and read where v2 reads it: the
 # main tables, the FHMoE table (a call reads one of the two, `_dedicated`), the
-# AITER_FLYDSL_STAGE2_FP8=1 tables and the swiglu_limit tables.
+# stage-2 FP8 tables (`stage2_fp8_read`) and the swiglu_limit tables.
 MAIN, FHMOE, STAGE2_FP8, SWIGLU_LIMIT = "main", "fhmoe", "stage2_fp8", "swiglu_limit"
 
 
@@ -130,8 +135,14 @@ def shipped_sources():
 
 
 def stage2_fp8_sources():
-    """The legacy files the AITER_FLYDSL_STAGE2_FP8=1 table merges."""
+    """The legacy files the stage-2 FP8 table merges."""
     return _merged_sources("tuned_stage2_fp8_fmoe")
+
+
+def stage2_fp8_read() -> bool:
+    """Whether the legacy code reads the stage-2 FP8 table (`get_2stage_cfgs`): while
+    AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1."""
+    return _flydsl_stage2_fp8_enabled() or _mxfp4_intermediate_enabled()
 
 
 def swiglu_limit_sources():
@@ -694,13 +705,13 @@ def stale(swiglu_limit=False, fhmoe=False) -> tuple:
     """Each legacy file whose converted copy v2 would read is stale, with why (empty:
     none): the main tables, or for a call that names the FHMoE table (`fhmoe`) that
     table, and their power tables while AITER_SELECT=power (`power`), unless
-    `AITER_MOEV2_TUNED_TABLE_MODE` is replace; except for such a call, the
-    AITER_FLYDSL_STAGE2_FP8=1 tables and theirs while that is set; the swiglu_limit
+    `AITER_MOEV2_TUNED_TABLE_MODE` is replace; except for such a call, the stage-2
+    FP8 tables and theirs while legacy reads them (`stage2_fp8_read`); the swiglu_limit
     tables and theirs for a call that reads them (`swiglu_limit`: a `limit_tag`)."""
     files, mode = envs.tuned_table()
     group = FHMOE if fhmoe else MAIN
     found = () if files and mode == "replace" else _group(group)[1] + _power(group)[1]
-    if not fhmoe and _flydsl_stage2_fp8_enabled():
+    if not fhmoe and stage2_fp8_read():
         found += _group(STAGE2_FP8)[1] + _power(STAGE2_FP8)[1]
     if swiglu_limit:
         found += _group(SWIGLU_LIMIT)[1] + _power(SWIGLU_LIMIT)[1]
@@ -893,7 +904,7 @@ def _default(fhmoe=False) -> Table:
 
 @cached
 def _default_fp8() -> Table:
-    """The shipped AITER_FLYDSL_STAGE2_FP8=1 tables, under theirs while
+    """The shipped stage-2 FP8 tables, under theirs while
     AITER_SELECT=power; the legacy code's while v2 cannot read its copies (`_live`)."""
     if _live(STAGE2_FP8):
         return _live_tables(STAGE2_FP8)[0]
@@ -941,8 +952,8 @@ def _shipped(group=MAIN) -> tuple:
 
 @functools.cache
 def _shipped_fp8() -> tuple:
-    """`(Table, sha256 of the converted files)` of the shipped AITER_FLYDSL_STAGE2_FP8=1
-    tables; raises when they are stale."""
+    """`(Table, sha256 of the converted files)` of the shipped stage-2 FP8 tables;
+    raises when they are stale."""
     return _read_converted([s for s, _ in _listed(STAGE2_FP8)])
 
 
@@ -1115,9 +1126,9 @@ def lookup(problem) -> Found:
 
 
 def stage2_fp8(problem) -> tuple:
-    """`(cells, tier)` of `problem`'s AITER_FLYDSL_STAGE2_FP8=1 row (exact activation
-    only: through the activation-agnostic row, a Silu row would replace the main row
-    of another activation) and the tier it was found at, or `(None, None)`."""
+    """`(cells, tier)` of `problem`'s stage-2 FP8 row (`stage2_fp8_read`; exact
+    activation only: through the activation-agnostic row, a Silu row would replace the
+    main row of another activation) and the tier it was found at, or `(None, None)`."""
     _check_variables()
     key = tuned_plans.key_values(problem)[:_LOCAL]
     cells, tier, _ = _cells(_default_fp8().cells, {}, problem, key)
@@ -1266,7 +1277,7 @@ def digest() -> str:
     if mode != "replace":
         h.update(_group_digest(MAIN).encode())
         h.update(_group_digest(FHMOE).encode())
-    if _flydsl_stage2_fp8_enabled():
+    if stage2_fp8_read():
         h.update(_group_digest(STAGE2_FP8).encode())
     h.update(_group_digest(SWIGLU_LIMIT).encode())
     for name in files:

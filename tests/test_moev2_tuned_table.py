@@ -403,7 +403,8 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
     path = types.SimpleNamespace(entry="api", tuned_tables=paths.FMOE)
     monkeypatch.setattr(tuned_table, "CONFIGS", configs)
     monkeypatch.setattr(tuned_table, "CONVERTED", configs / "moev2")
-    monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
+    for name in _STAGE2_FP8_SWITCHES:
+        monkeypatch.delenv(name, raising=False)
     try:
         sources(names)
         clear()
@@ -435,17 +436,18 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
         # Replace mode reads no shipped main table.
         _use(monkeypatch, [user], "replace")
         assert tuned_table.stale() == () and paths._unless_handed_back(path) is path
-        # The AITER_FLYDSL_STAGE2_FP8=1 tables count only while it is set.
+        # The stage-2 FP8 tables count only while legacy reads them.
         sources(names)
         (configs / "tuned_stage2_fp8_fmoe.csv").write_text(f"{_HEADER}\n{_row()}\n")
         clear()
         assert tuned_table.stale() == () and tuned_table._shipped()
-        monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
-        assert tuned_table.stale() == ("tuned_stage2_fp8_fmoe.csv (changed)",)
-        assert tuned_table.stale(fhmoe=True) == ()
-        with pytest.raises(ValueError, match="tuned_stage2_fp8_fmoe.csv .changed."):
-            tuned_table._shipped_fp8()
-        monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8")
+        for switch in _STAGE2_FP8_SWITCHES:
+            monkeypatch.setenv(switch, "1")
+            assert tuned_table.stale() == ("tuned_stage2_fp8_fmoe.csv (changed)",)
+            assert tuned_table.stale(fhmoe=True) == ()
+            with pytest.raises(ValueError, match="tuned_stage2_fp8_fmoe.csv .changed."):
+                tuned_table._shipped_fp8()
+            monkeypatch.delenv(switch)
         # The swiglu_limit tables count only for a call that reads them.
         sources(names)
         limit = f"{_HEADER},_tag\n{_row()},swiglu_limit=7\n"
@@ -746,13 +748,15 @@ def test_v2_hands_its_calls_back_while_legacys_variables_are_set(
     AITER_CONFIGS.get_config_file.cache_clear()
     _use(monkeypatch)
     assert paths.route_to_v2({}) is path and tuned_table.digest() == shipped_digest
-    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
-    _use(monkeypatch)
-    assert paths.route_to_v2({}) is None
-    cells, _ = tuned_table.stage2_fp8(_problem(_row()))
-    assert cells["kernelName1"] == f"{_CK1}_fp8"
-    for name in ("AITER_CONFIG_FMOE_STAGE2_FP8", "AITER_FLYDSL_STAGE2_FP8"):
-        monkeypatch.delenv(name)
+    for switch in _STAGE2_FP8_SWITCHES:
+        monkeypatch.setenv(switch, "1")
+        _use(monkeypatch)
+        assert paths.route_to_v2({}) is None
+        assert tuned_table.digest() != shipped_digest
+        cells, _ = tuned_table.stage2_fp8(_problem(_row()))
+        assert cells["kernelName1"] == f"{_CK1}_fp8"
+        monkeypatch.delenv(switch)
+    monkeypatch.delenv("AITER_CONFIG_FMOE_STAGE2_FP8")
     AITER_CONFIGS.get_config_file.cache_clear()
     _use(monkeypatch)
     # Legacy's swiglu_limit table variable: the calls that read that table only.
@@ -791,6 +795,10 @@ def test_a_legacy_table_variable_is_read_for_the_calls_of_its_table_only(
         monkeypatch.delenv(name)
         AITER_CONFIGS.get_config_file.cache_clear()
         _use(monkeypatch)
+
+
+# The variables under which legacy reads the stage-2 FP8 table (`get_2stage_cfgs`).
+_STAGE2_FP8_SWITCHES = ("AITER_FLYDSL_STAGE2_FP8", "AITER_MXFP4_INTERMEDIATE")
 
 
 def _legacy_table(tmp_path, rows, header=_HEADER):

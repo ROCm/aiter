@@ -377,8 +377,9 @@ Legacy's one-off variables are read only during the migration (section 3.9).
   removed) the legacy entry points run the calls on the legacy code, warning once with
   the files, so the two can never silently disagree (with `AITER_MOEV2_TUNED_TABLE`
   set, which legacy does not read, the call raises instead); the main and FHMoE tables are
-  checked unless the mode is `replace`, the AITER_FLYDSL_STAGE2_FP8=1 tables only while
-  that is set, the swiglu_limit tables only for a call that reads them;
+  checked unless the mode is `replace`, the stage-2 FP8 tables only while
+  AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1, the swiglu_limit tables only
+  for a call that reads them;
 - **the swiglu_limit tables**, for a clamped SiLU call (`ranking.clamps_silu`): legacy's
   rows tuned at one limit (`_tag` `swiglu_limit=<limit>`), one table per limit, read
   before the main table by `tuned_table.limit_lookup` whatever the user's tables are,
@@ -723,8 +724,9 @@ above is reached through them:
 - **What stays on legacy.** `AITER_ONLINE_TUNE=1` calls. v2 does not read legacy's own
   table variables (`AITER_CONFIG_FMOE`, `AITER_CONFIG_FHMOE`,
   `AITER_CONFIG_FMOE_STAGE2_FP8`): a call made while one legacy would read for it is set
-  (for an FHMoE call only the FHMoE one; the stage-2 FP8 one under
-  AITER_FLYDSL_STAGE2_FP8=1) goes back to legacy (warned once), and with
+  (for a call that names the FHMoE table only the FHMoE one; the stage-2 FP8 one
+  under AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1) goes back to legacy
+  (warned once), and with
   `AITER_MOEV2_TUNED_TABLE` set as well, it raises, whatever
   `AITER_MOEV2_TUNED_TABLE_MODE` is. Paths whose legacy code reads none of these tables
   (`Path.tuned_tables=None`: the mega and gfx1250 grouped paths) never go back over them.
