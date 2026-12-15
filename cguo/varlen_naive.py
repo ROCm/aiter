@@ -23,7 +23,8 @@ prefill kernel:
     one query row (lane % M) and the softmax state never moves between lanes except
     for the row max / sum over the 64 / M lanes sharing a row;
   * V stays row-major in LDS; V^T operands come from transposing ds_read_b64_tr_b16;
-  * online softmax in base 2, every score masked per element.
+  * online softmax in base 2: the tiles every row of the workgroup sees whole run
+    without the mask, and the scale folds into the exp2 FMA.
 """
 
 import functools
@@ -93,6 +94,8 @@ def build_varlen_fwd(
     assert BLOCK_N % KD == 0
     SOFT_CAP = logits_soft_cap > 0.0
     SCALE_LOG2E = softmax_scale * LOG2E
+    # The row max is taken on raw scores and the scale folds into the exp2 FMA.
+    FOLD_SCALE = not SOFT_CAP and softmax_scale > 0.0
 
     def swz(x):
         """XOR key of LDS row x (x < SWZ): x rotated left by one bit."""
@@ -260,11 +263,29 @@ def build_varlen_fwd(
                 kv_hi = imax(imin(q_last + mx, kv_len), fx.Int32(0))
                 kv_lo = fx.Int32((sink_size > 0).select(fx.Int32(0), imax(q0 - my + 1, fx.Int32(0))))
                 kv_lo = imin(kv_lo, kv_hi)
+                # Keys that every row of the tile sees: from the last row's window start to
+                # the first row's end.
+                all_lo = imax(q_last - my + 1, fx.Int32(0))
+                all_hi = imax(imin(q0 + mx, kv_len), fx.Int32(0))
             else:
                 kv_hi = kv_len
                 kv_lo = fx.Int32(0)
+                all_lo = fx.Int32(0)
+                all_hi = kv_len
             tile_lo = kv_lo // BLOCK_N
             tile_hi = (kv_hi + BLOCK_N - 1) // BLOCK_N
+            # Key tiles [full_lo, full_hi) lie inside those keys and need no mask. They run
+            # first; the tiles on a mask edge (below, then above them) run after, masked.
+            full_lo = imin(imax((all_lo + BLOCK_N - 1) // BLOCK_N, tile_lo), tile_hi)
+            full_hi = imax(imin(all_hi // BLOCK_N, tile_hi), full_lo)
+            n_tiles = tile_hi - tile_lo
+            n_full = full_hi - full_lo
+            n_head = full_lo - tile_lo
+
+            def tile_at(step):
+                j = step - n_full
+                edge = fx.Int32((j < n_head).select(tile_lo + j, full_hi + j - n_head))
+                return fx.Int32((step < n_full).select(full_lo + step, edge))
 
             kv_head64 = fx.Int64(kv_head)
 
@@ -326,19 +347,26 @@ def build_varlen_fwd(
                 m_init = neg_inf
                 l_init = f_zero
 
-            # No key tile at all (kv_len may be 0): nothing to load, the loop does not run.
-            if tile_lo < tile_hi:
-                issue_kv(k_lds, k_base, k_s_tok, k_s_head, tile_lo * BLOCK_N)
-            last_kv0 = (tile_hi - 1) * BLOCK_N
+            # No key tile at all (kv_len may be 0): nothing to load, the loops do not run.
+            if n_tiles > 0:
+                issue_kv(k_lds, k_base, k_s_tok, k_s_head, tile_at(fx.Int32(0)) * BLOCK_N)
 
-            init = [m_init, l_init] + [zero_acc for _ in range_constexpr(D_TILES)]
-            for t, state in range(tile_lo, tile_hi, fx.Int32(1), init=init):
+            def v_tr_off(dt, c, part):
+                f = c * LANE_K + part * 4
+                kb = (f // ACC) * M + (f % ACC) // 4 * 4 * GROUPS
+                # swz is linear over XOR, and kb carries no bits of y below SWZ.
+                assert (kb % SWZ) % min(SWZ, 4 * GROUPS) == 0
+                chunk = (v_chunk + D_OFFS[dt] // VEC) ^ fx.Int32(swz(kb % SWZ)) ^ v_swz
+                return (kb + y) * D + chunk * VEC + v_half
+
+            def tile_step(state, step, with_mask):
                 m_old = fx.Float32(state[0])
                 l_old = fx.Float32(state[1])
                 o_acc = [Vec(state[2 + i]) for i in range_constexpr(D_TILES)]
-                kv0 = fx.Int32(t) * BLOCK_N
-                # The last trip reloads its own tile rather than branching around the prefetch.
-                kv_next = imin(kv0 + BLOCK_N, last_kv0)
+                step = fx.Int32(step)
+                kv0 = tile_at(step) * BLOCK_N
+                # The last step reloads its own tile rather than branching around the prefetch.
+                kv_next = tile_at(imin(step + 1, n_tiles - 1)) * BLOCK_N
 
                 # K(t) has landed for every wave, and every wave is done with V(t-1).
                 rocdl.wait_asyncmark(0)
@@ -356,20 +384,24 @@ def build_varlen_fwd(
                         k_a = lds_load(k_lds, (lm + b * M) * D + k_off(o, n), n)
                         s = mfma[w](k_a, q_frag[ks], s)
                     for v in range_constexpr(ACC):
-                        key = kv0 + h * 4 + (b * M + acc_row(v))
                         if const_expr(SOFT_CAP):
                             z = fx.Float32(logits_soft_cap) * fx.tanh(
                                 s[v] * fx.Float32(softmax_scale / logits_soft_cap)
                             )
                             xl = z * fx.Float32(LOG2E)
+                        elif const_expr(FOLD_SCALE):
+                            xl = s[v]
                         else:
                             xl = s[v] * c_scale
-                        if const_expr(masked):
-                            vis = (key >= x_start) & (key < x_end)
-                            vis = vis | ((key < sink_size) & (key < q_row + mx) & sink_on)
-                        else:
-                            vis = key < kv_len
-                        x.append(fx.Float32(vis.select(xl, neg_inf)))
+                        if const_expr(with_mask):
+                            key = kv0 + h * 4 + (b * M + acc_row(v))
+                            if const_expr(masked):
+                                vis = (key >= x_start) & (key < x_end)
+                                vis = vis | ((key < sink_size) & (key < q_row + mx) & sink_on)
+                            else:
+                                vis = key < kv_len
+                            xl = vis.select(xl, neg_inf)
+                        x.append(fx.Float32(xl))
 
                 # Every wave is done reading K(t): stream K(t+1) under the softmax and PV.
                 rocdl.s_barrier()
@@ -380,15 +412,24 @@ def build_varlen_fwd(
                 for i in range_constexpr(len(x) - 1):
                     row_max = row_max.maximumf(x[i + 1])
                 row_max = row_reduce(row_max, lambda a, b: a.maximumf(b))
+                if const_expr(FOLD_SCALE):
+                    row_max = row_max * c_scale
                 m_new = m_old.maximumf(row_max)
                 m_use = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
                 alpha = fx.Float32(fx.exp2(m_old - m_use, fastmath="afn"))
 
-                p = [fx.Float32(fx.exp2(xi - m_use, fastmath="afn")) for xi in x]
+                if const_expr(FOLD_SCALE):
+                    # 2^(x * scale - m) with one fused multiply-add per score.
+                    e = [fx.math.fma(xi, c_scale, f_zero - m_use) for xi in x]
+                else:
+                    e = [xi - m_use for xi in x]
+                p = [fx.Float32(fx.exp2(ei, fastmath="afn")) for ei in e]
                 l_new = l_old * alpha
                 for pi in p:
                     l_new = l_new + pi
+                # Rescale O here, while V(t) is still landing, not inside the PV MFMA chain.
                 alpha_acc = Vec.from_elements([alpha], fx.Float32).broadcast_to(ACC)
+                o_acc = [o * alpha_acc for o in o_acc]
 
                 # PV step c takes P values x[8c : 8c + 8]: operand slot e of this lane is the
                 # key of value 8c + e, i.e. the S^T accumulator order. V must read the same keys.
@@ -397,21 +438,13 @@ def build_varlen_fwd(
                     for c in range_constexpr(PV_STEPS)
                 ]
 
-                def v_tr_off(dt, c, part):
-                    f = c * LANE_K + part * 4
-                    kb = (f // ACC) * M + (f % ACC) // 4 * 4 * GROUPS
-                    # swz is linear over XOR, and kb carries no bits of y below SWZ.
-                    assert (kb % SWZ) % min(SWZ, 4 * GROUPS) == 0
-                    chunk = (v_chunk + D_OFFS[dt] // VEC) ^ fx.Int32(swz(kb % SWZ)) ^ v_swz
-                    return (kb + y) * D + chunk * VEC + v_half
-
                 # V(t) has landed for every wave; K(t+1) may still be in flight.
                 rocdl.wait_asyncmark(1)
                 rocdl.s_barrier()
                 rocdl.sched_barrier(0)
 
                 for dt in range_constexpr(D_TILES):
-                    acc = o_acc[dt] * alpha_acc
+                    acc = o_acc[dt]
                     for c in range_constexpr(PV_STEPS):
                         parts = [
                             lds_load_tr(v_lds, v_tr_off(dt, c, part))
@@ -423,9 +456,16 @@ def build_varlen_fwd(
                         acc = mfma[KD](v_a, p_b[c], acc)
                     o_acc[dt] = acc
 
-                results = yield [m_new, l_new] + o_acc
+                return [m_new, l_new] + o_acc
 
-            # Drain the last trip's redundant K reload before the workgroup exits.
+            init = [m_init, l_init] + [zero_acc for _ in range_constexpr(D_TILES)]
+            for step, state in range(fx.Int32(0), n_full, fx.Int32(1), init=init):
+                mid = yield tile_step(state, step, False)
+            init_edge = [mid[i] for i in range_constexpr(len(init))]
+            for step, state in range(n_full, n_tiles, fx.Int32(1), init=init_edge):
+                results = yield tile_step(state, step, True)
+
+            # Drain the last step's redundant K reload before the workgroup exits.
             rocdl.wait_asyncmark(0)
             m_fin = fx.Float32(results[0])
             l_sum = row_reduce(fx.Float32(results[1]), lambda a, b: a + b)
