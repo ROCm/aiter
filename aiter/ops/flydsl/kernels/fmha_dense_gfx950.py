@@ -24,7 +24,6 @@ from .tensor_shim import torch_to_fx_dtype
 LOG2E = math.log2(math.e)
 LN2 = math.log(2.0)
 WAVE = 64
-VEC = 8  # elements per 16-byte global load
 
 
 @functools.lru_cache(maxsize=256)
@@ -56,11 +55,17 @@ def build_dense_fwd(
     dropout_p: float,
     store_rand: bool,
     device_index: int,  # Keep the JitFunction's own HIP module cache per device.
+    per_head_scales: tuple[bool, bool, bool] | None = None,
+    fp32_output: bool = False,
+    signed_scores: bool = False,
 ):
     Stride = fx.Int64 if wide else fx.Int32
     D, DV = head_dim, value_dim
     GROUP = num_heads // num_kv_heads
     elem = torch_to_fx_dtype(dtype)
+    fp32 = dtype == torch.float32
+    VEC = 128 // elem.width  # elements per 16-byte global load
+    out_elem = fx.Float32 if fp32_output else elem
     padded_q, padded_k = cuq_dtype is not None, cuk_dtype is not None
     q_index = fx.Int32 if cuq_dtype == torch.int32 else fx.Int64
     k_index = fx.Int32 if cuk_dtype == torch.int32 else fx.Int64
@@ -69,11 +74,11 @@ def build_dense_fwd(
     BLOCK_M, BLOCK_N = block_m, block_n
     THREADS = waves * WAVE
     M = BLOCK_M // waves
-    LANE_K = 8
+    LANE_K = 1 if fp32 else 8
     KD = WAVE * LANE_K // M
     GROUPS = WAVE // M
     ACC = M * M // WAVE
-    # The main 16x16x32 or 32x32x16 instruction consumes KD columns.
+    # The 16x16x32 / 32x32x16 or FP32 16x16x4 instruction consumes KD columns.
     # Use 16-wide instructions for the tail, zeroing missing columns of Q.
     QK_STEPS = [(o, KD) for o in range(0, D - D % KD, KD)]
     QK_STEPS += [(o, 16) for o in range(D - D % KD, D, 16)]
@@ -83,7 +88,8 @@ def build_dense_fwd(
     PV_STEPS = BLOCK_N // KD
     RED_SHIFTS = [s for s in (16, 32) if s >= M]
     # Additive terms are already scaled and must be included in the max.
-    FOLD = softmax_scale > 0 and not has_bias and not alibi
+    # A runtime Q/K descale product need not be positive.
+    FOLD = softmax_scale > 0 and not has_bias and not alibi and per_head_scales is None
     SCALE_LOG2E = softmax_scale * LOG2E
     MASK = window or right_bounded or padded_k or not aligned
 
@@ -125,6 +131,9 @@ def build_dense_fwd(
         Sink: fx.Pointer,
         Bias: fx.Pointer,
         Slopes: fx.Pointer,
+        QScale: fx.Pointer,
+        KScale: fx.Pointer,
+        VScale: fx.Pointer,
         bias_b: fx.Int64,
         bias_h: fx.Int64,
         bias_q: fx.Int64,
@@ -183,7 +192,8 @@ def build_dense_fwd(
         def lds_load(base, off, n):
             return Vec(fx.make_view(base + fx.Int32(off), fx.make_layout(n, 1)).load())
 
-        tr_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans16_64b(), elem)
+        if const_expr(not fp32):
+            tr_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans16_64b(), elem)
 
         def lds_load_tr(base, off):
             frag = fx.make_rmem_tensor(4, elem)
@@ -339,7 +349,7 @@ def build_dense_fwd(
                     key = imin(key, imax(zero, k_len - 1))
                 off = hd + fx.Int64(key) * fx.Int64(stride) + fx.Int64(col)
                 src = fx.make_view(
-                    gptr(base, off, elem, 16 if aligned_loads else 2),
+                    gptr(base, off, elem, 16 if aligned_loads else elem.width // 8),
                     fx.make_layout(VEC, 1),
                 )
                 dst = fx.make_view(
@@ -360,6 +370,10 @@ def build_dense_fwd(
         # The P operand is packed in the score accumulator order. Read
         # the corresponding four-key groups of V in exactly that order.
         def read_v(dt, c):
+            if const_expr(fp32):
+                # FP32 MFMA consumes one key per lane, in score-register order.
+                r = (c // ACC) * M + h * 4 + acc_row(c % ACC)
+                return lds_load(v_lds, r * DV + lds_col(r, lm + D_OFFS[dt], VL), 1)
             parts = []
             for part in range_constexpr(LANE_K // 4):
                 f = c * LANE_K + part * 4
@@ -374,6 +388,21 @@ def build_dense_fwd(
         f_zero = fx.Float32(0.0)
         zero_acc = Vec.filled(ACC, 0.0, fx.Float32)
         c_scale = fx.Float32(SCALE_LOG2E)
+        if const_expr(per_head_scales is not None):
+            # GQA shares all three descales within each KV group. Apply V's
+            # scale once after the reduction, keeping the accumulator in fp32.
+            def descale(ptr, by_head):
+                idx = fx.Int64(0)
+                if const_expr(by_head):
+                    idx = fx.Int64(batch) * num_kv_heads + fx.Int64(kv_head)
+                return gload(fx.Int64(ptrtoint(ptr)), idx, 1, fx.Float32)[0]
+
+            c_scale = (
+                c_scale
+                * descale(QScale, per_head_scales[0])
+                * descale(KScale, per_head_scales[1])
+            )
+            v_scale = descale(VScale, per_head_scales[2])
         width = fx.Int32(WAVE)
 
         def row_reduce(x, op):
@@ -408,12 +437,22 @@ def build_dense_fwd(
                     if const_expr(store_rand):
                         key = tile * BLOCK_N + (f // ACC) * M + h * 4 + acc_row(f % ACC)
                         if q_ok & (key < sk):
-                            gstore(
-                                rand_base,
-                                row * fx.Int64(sk) + fx.Int64(key),
-                                Vec.from_elements([fx.Uint8(byte)], fx.Uint8),
-                                fx.Uint8,
-                            )
+                            idx = row * fx.Int64(sk) + fx.Int64(key)
+                            if const_expr(signed_scores):
+                                score = (byte <= keep).select(p[f], f_zero - p[f])
+                                gstore(
+                                    rand_base,
+                                    idx,
+                                    Vec.from_elements([score], fx.Float32),
+                                    fx.Float32,
+                                )
+                            else:
+                                gstore(
+                                    rand_base,
+                                    idx,
+                                    Vec.from_elements([fx.Uint8(byte)], fx.Uint8),
+                                    fx.Uint8,
+                                )
                     result.append(fx.Float32((byte <= keep).select(p[f], f_zero)))
             return result
 
@@ -545,10 +584,18 @@ def build_dense_fwd(
             o_acc = [o * alpha_acc for o in o_acc]
             if const_expr(dropout_p > 0):
                 p = dropout(p, tile)
-            p_b = [
-                Vec.from_elements(p[c * LANE_K : (c + 1) * LANE_K], fx.Float32).to(elem)
-                for c in range_constexpr(PV_STEPS)
-            ]
+            if const_expr(fp32):
+                p_b = [
+                    Vec.from_elements([p[c]], fx.Float32)
+                    for c in range_constexpr(PV_STEPS)
+                ]
+            else:
+                p_b = [
+                    Vec.from_elements(p[c * LANE_K : (c + 1) * LANE_K], fx.Float32).to(
+                        elem
+                    )
+                    for c in range_constexpr(PV_STEPS)
+                ]
 
             # V(t) must be ready but K(t+1) can still be in flight.
             rocdl.wait_asyncmark(1)
@@ -586,6 +633,8 @@ def build_dense_fwd(
         inv = fx.Float32(l_pos.select(fx.Float32(1.0) / l_sum, f_zero))
         if const_expr(dropout_p > 0):
             inv = inv * fx.Float32(1 / (1 - dropout_p))
+        if const_expr(per_head_scales is not None):
+            inv = inv * v_scale
         if const_expr(has_sink):
             inv = fx.Float32(dominant.select(f_zero, inv))
             m_fin = fx.Float32(dominant.select(fx.Float32(float("inf")), m_fin))
@@ -602,17 +651,19 @@ def build_dense_fwd(
                     vec = Vec.from_elements(
                         [acc[i * 4 + j] for j in range_constexpr(4)], fx.Float32
                     )
-                    out = (vec * inv4).to(elem)
+                    out = vec * inv4
+                    if const_expr(not fp32_output and not fp32):
+                        out = out.to(elem)
                     if const_expr(padded_q):
-                        out = q_ok.select(out, Vec.filled(4, 0.0, elem))
+                        out = q_ok.select(out, Vec.filled(4, 0.0, out_elem))
                     col = h * 4 + acc_row(i * 4) + D_OFFS[dt]
                     if const_expr(dt * M != D_OFFS[dt]):
                         # The final V read overlaps the previous MFMA.
                         # Each output vector still has exactly one writer.
                         if col >= dt * M:
-                            gstore(o_base, o_off + fx.Int64(col), out)
+                            gstore(o_base, o_off + fx.Int64(col), out, out_elem)
                     else:
-                        gstore(o_base, o_off + fx.Int64(col), out)
+                        gstore(o_base, o_off + fx.Int64(col), out, out_elem)
             if const_expr(has_lse):  # noqa: SIM102 - separate static and per-lane tests
                 if h == 0:
                     lse = fx.Float32(
@@ -650,6 +701,9 @@ def build_dense_fwd(
         Sink: fx.Pointer,
         Bias: fx.Pointer,
         Slopes: fx.Pointer,
+        QScale: fx.Pointer,
+        KScale: fx.Pointer,
+        VScale: fx.Pointer,
         bias_b: fx.Int64,
         bias_h: fx.Int64,
         bias_q: fx.Int64,
@@ -689,6 +743,9 @@ def build_dense_fwd(
             Sink,
             Bias,
             Slopes,
+            QScale,
+            KScale,
+            VScale,
             bias_b,
             bias_h,
             bias_q,

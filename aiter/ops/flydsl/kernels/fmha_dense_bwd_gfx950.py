@@ -164,6 +164,7 @@ def build_dense_bwd(
     device_index: int,
 ):
     elem = torch_to_fx_dtype(dtype)
+    fp32 = dtype == torch.float32
     groups = heads // kv_heads
     # Forward accumulators distribute each row over 64 / MFMA_M lanes.
     lanes = 64 // forward_m
@@ -255,16 +256,24 @@ def build_dense_bwd(
             seed = read(Seed, 0, fx.Int64)
             offset_rng = read(Seed, 1, fx.Int64)
 
-        atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, elem))
-        a_reg = fx.make_rmem_tensor(4, elem)
-        b_reg = fx.make_rmem_tensor(4, elem)
+        atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 4 if fp32 else 16, elem))
+        a_reg = fx.make_rmem_tensor(1 if fp32 else 4, elem)
+        b_reg = fx.make_rmem_tensor(1 if fp32 else 4, elem)
         c_reg = fx.make_rmem_tensor(4, fx.Float32)
 
         def mma(a, b, c):
-            a_reg.store(a)
-            b_reg.store(b)
             c_reg.store(c)
-            fx.gemm(atom, c_reg, a_reg, b_reg, c_reg)
+            if const_expr(fp32):
+                # Each lane owns four matching products. FP32 MFMA consumes
+                # one per instruction while retaining the same output layout.
+                for i in range_constexpr(4):
+                    a_reg[0] = a[i]
+                    b_reg[0] = b[i]
+                    fx.gemm(atom, c_reg, a_reg, b_reg, c_reg)
+            else:
+                a_reg.store(a)
+                b_reg.store(b)
+                fx.gemm(atom, c_reg, a_reg, b_reg, c_reg)
             return Vec(c_reg.load())
 
         def dot(a, a_off, b, b_off, count):
@@ -395,12 +404,15 @@ def build_dense_bwd(
                     p_pos = p_pos + p * fx.Float32(dist)
                 ds.append(grad)
                 prob.append(p * factor)
-            weights = Vec.from_elements(ds, fx.Float32).to(elem)
+            weights = Vec.from_elements(ds, fx.Float32)
+            if const_expr(not fp32):
+                weights = weights.to(elem)
             if const_expr(kv):
                 weights = exchange_tile(exchange.ds.ptr, weights)
-                p_t = exchange_tile(
-                    exchange.p.ptr, Vec.from_elements(prob, fx.Float32).to(elem)
-                )
+                p_t = Vec.from_elements(prob, fx.Float32)
+                if const_expr(not fp32):
+                    p_t = p_t.to(elem)
+                p_t = exchange_tile(exchange.p.ptr, p_t)
                 for j in range_constexpr(q_tiles):
                     a = transposed(Q, q0, q_len, sq, heads, head, d, j * 16)
                     acc[j] = mma(a, weights, acc[j])
@@ -418,7 +430,9 @@ def build_dense_bwd(
         def store_grad(ptr, tok, width, count, offset, mul):
             multiplier = Vec.filled(4, mul, fx.Float32)
             for j in range_constexpr(count):
-                val = (Vec(result[j + offset]) * multiplier).to(elem)
+                val = Vec(result[j + offset]) * multiplier
+                if const_expr(not fp32):
+                    val = val.to(elem)
                 _bwd_view(ptr, tok * width + fx.Int64(16 * j + 4 * g), 4, elem).store(
                     val
                 )

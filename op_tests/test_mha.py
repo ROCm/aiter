@@ -1537,7 +1537,9 @@ def test_flash_attn_func_sink_requires_grad(d, grad_on):
     sink = torch.randn(
         nheads, device="cuda", dtype=torch.float32, requires_grad=grad_on == "sink"
     )
-    if mha_ops.ENABLE_CK and mha_ops._use_dense_flydsl():
+    if (
+        mha_ops.ENABLE_CK and mha_ops._use_dense_flydsl()
+    ) or mha_ops._force_dense_flydsl(q, v):
         out = aiter.flash_attn_func(q, k, v, sink_ptr=sink)
         out.sum().backward()
         for x in (q, k, v) if grad_on == "qkv" else (sink,):

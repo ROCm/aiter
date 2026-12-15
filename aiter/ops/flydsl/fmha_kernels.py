@@ -1590,10 +1590,11 @@ def _dense_features(
     )
 
 
-def _dense_tiles(sq, d, dv):
+def _dense_tiles(sq, d, dv, dtype):
     if sq <= 32:
         return 32, 64, 2
-    if sq > 128 and min(d, dv) >= 32 and max(d, dv) <= 192:
+    # FP32 MFMA uses 16 query rows per wave, even for long sequences.
+    if dtype != torch.float32 and sq > 128 and min(d, dv) >= 32 and max(d, dv) <= 192:
         return 128, (128 if max(d, dv) <= 128 else 64), 4
     return 64, 64, 4
 
@@ -1648,6 +1649,9 @@ def flydsl_mha_fwd(
     v_descale=None,
     sink_ptr=None,
     gen=None,
+    signed_scores=False,
+    *,
+    fp32_output=False,
 ):
     """Dense BSHD forward for gfx950. Called inside the mha_fwd custom op."""
     from ...jit.utils.chip_info import get_gfx_runtime
@@ -1671,24 +1675,21 @@ def flydsl_mha_fwd(
         fp8 and all(t is not None for t in descales)
     ):
         raise ValueError("descales require FP8 Q/K/V and all three scale tensors")
+    per_head_scales = None
     if fp8:
-
-        def dequant(t, descale):
-            if descale is None:
-                return t.bfloat16()
-            if descale.device != t.device or descale.dtype != torch.float32:
-                raise ValueError("FP8 descales must be FP32 on the Q device")
-            if descale.numel() == 1:
-                factor = descale.reshape(())
-            elif descale.shape == (b, hk):
-                factor = descale.repeat_interleave(t.size(2) // hk, 1)[:, None, :, None]
-            else:
-                raise ValueError("expected a per-tensor or [B, Hkv] descale")
-            return (t.float() * factor).bfloat16()
-
-        q, k, v = (dequant(t, s) for t, s in zip((q, k, v), descales))
-    if q.dtype not in (torch.bfloat16, torch.float16):
-        raise ValueError("expected BF16, FP16 or FP8 inputs")
+        # E4M3 is exactly representable in BF16. Keep scales in FP32 and
+        # consume them in the kernel without expanding them across Q heads.
+        if q_descale is not None:
+            for descale in descales:
+                if descale.device != q.device or descale.dtype != torch.float32:
+                    raise ValueError("FP8 descales must be FP32 on the Q device")
+                if descale.numel() != 1 and descale.shape != (b, hk):
+                    raise ValueError("expected a per-tensor or [B, Hkv] descale")
+            descales = tuple(s.contiguous() for s in descales)
+            per_head_scales = tuple(s.numel() != 1 for s in descales)
+        q, k, v = (t.bfloat16() for t in (q, k, v))
+    if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError("expected BF16, FP16, FP32 or FP8 inputs")
     left, right, ns, sink, bias, slopes, cuq, cuk = _dense_features(
         q,
         k,
@@ -1702,8 +1703,9 @@ def flydsl_mha_fwd(
         cu_seqlens_q,
         cu_seqlens_kv,
     )
+    out_dtype = torch.float32 if fp32_output else q.dtype
     if out is not None:
-        _dense_tensor(out, q.device, (b, sq, h, dv), "out", q.dtype)
+        _dense_tensor(out, q.device, (b, sq, h, dv), "out", out_dtype)
     # On gfx950 the 16-byte DMA and Q loads also accept element-aligned
     # addresses. Lower their pointer alignment instead of cloning BSHD views.
     q, k, v = (_aligned_dense(t, vector=False) for t in (q, k, v))
@@ -1723,14 +1725,16 @@ def flydsl_mha_fwd(
         out is not None
         and value_width == dv
         and out.is_contiguous()
-        and out.data_ptr() % 8 == 0
+        and out.data_ptr() % (4 * out.element_size()) == 0
     ):
         result = out
     else:
-        result = q.new_empty((b, sq, h, value_width))
+        result = q.new_empty((b, sq, h, value_width), dtype=out_dtype)
     lse = q.new_empty((b, h, sq) if return_lse else (0,), dtype=torch.float32)
     rand = (
-        q.new_empty((b, h, sq, sk), dtype=torch.uint8)
+        q.new_empty(
+            (b, h, sq, sk), dtype=torch.float32 if signed_scores else torch.uint8
+        )
         if return_attn_probs
         else q.new_empty((0,), dtype=input_dtype)
     )
@@ -1743,7 +1747,7 @@ def flydsl_mha_fwd(
     ):
         rand.zero_()
     if sq and sk:
-        bm, bn, waves = _dense_tiles(sq, width, value_width)
+        bm, bn, waves = _dense_tiles(sq, width, value_width, q.dtype)
         # Smaller accumulators and more independent waves hide the bias
         # reads. Keep dropout tiling identical to the backward replay.
         if (
@@ -1786,6 +1790,9 @@ def flydsl_mha_fwd(
             float(dropout_p),
             return_attn_probs,
             q.device.index,
+            per_head_scales,
+            fp32_output,
+            signed_scores,
         )
         with torch.cuda.device(q.device):
             _run_compiled(
@@ -1799,7 +1806,7 @@ def flydsl_mha_fwd(
                 ptr_arg(rand if return_attn_probs else result),
                 *(
                     ptr_arg(t if t is not None else result)
-                    for t in (cuq, cuk, sink, bias, slopes)
+                    for t in (cuq, cuk, sink, bias, slopes, *descales)
                 ),
                 *(bias.stride() if bias is not None else (0, 0, 0, 0)),
                 left,
@@ -1919,8 +1926,8 @@ def flydsl_mha_bwd(
     from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
     b, sq, sk, h, hk, d, width = _dense_inputs(q, k, v)
-    if q.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError("dense backward requires FP16 or BF16")
+    if q.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("dense backward requires FP16, BF16 or FP32")
     _dense_tensor(dout, q.device, (b, sq, h, width), "dout", q.dtype)
     _dense_tensor(out, q.device, dout.shape, "out", q.dtype)
     _dense_tensor(softmax_lse, q.device, (b, h, sq), "softmax_lse", torch.float32)
@@ -1975,7 +1982,7 @@ def flydsl_mha_bwd(
 
     # Philox coordinates follow the forward tiles, before the backward's
     # independent padding to 16-column MFMA fragments.
-    bm, bn, waves = _dense_tiles(sq, _dense_width(d), _dense_width(width))
+    bm, bn, waves = _dense_tiles(sq, _dense_width(d), _dense_width(width), q.dtype)
     q, k, v, dout, out = map(packed, (q, k, v, dout, out))
     gq, gk, gv = (torch.empty_like(t) for t in (q, k, v))
     # As in the CK API, parameter gradients reduce over broadcast axes.
@@ -2015,6 +2022,7 @@ def flydsl_mha_bwd(
                 d_sink.copy_(sink_rows.sum((0, 2)))
             if (
                 d == width == 64
+                and q.dtype != torch.float32
                 and left < 0
                 and right < 0
                 and not ns

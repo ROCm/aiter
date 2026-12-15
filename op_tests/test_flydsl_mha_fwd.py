@@ -1324,6 +1324,151 @@ def check_dense_routing():
             ck.assert_called_once()
 
 
+def check_dense_fast_paths():
+    """Force the original OPUS, ASM and ENABLE_CK=0 shapes through FlyDSL."""
+    from aiter.ops.triton.attention import mha as triton_mha
+    from aiter.ops.triton.attention import mha_v3 as triton_v3
+
+    torch.manual_seed(24)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("forced dense attention launched another backend")
+
+    def rand(s, h, d):
+        return torch.randn(2, s, h, d, device="cuda", dtype=torch.bfloat16)
+
+    q = rand(193, 4, 128)
+    with patch.dict(os.environ, {"AITER_FORCE_FLYDSL_MHA_FWD": "1"}):
+        assert mha._force_dense_flydsl(q, q)
+        with patch.dict(os.environ, {"AITER_DISABLE_FLYDSL_MHA_FWD": "1"}):
+            assert not mha._force_dense_flydsl(q, q)
+        with patch.object(mha, "get_gfx_runtime", return_value="gfx942"):
+            assert not mha._force_dense_flydsl(q, q)
+        with patch.object(mha, "_FLYDSL_AVAILABLE", False):
+            assert not mha._force_dense_flydsl(q, q)
+
+    with (
+        patch.dict(os.environ, {"AITER_FORCE_FLYDSL_MHA_FWD": "1"}),
+        patch.object(mha, "fmha_fwd_bf16_opus_fwd", unexpected),
+        patch.object(mha, "fmha_v3_fwd", unexpected),
+        patch.object(mha, "fmha_v3_bwd", unexpected),
+        patch.object(triton_mha, "flash_attn_func", unexpected),
+        patch.object(triton_v3, "flash_attn_func", unexpected),
+    ):
+        with patch.object(mha, "ENABLE_CK", False):
+            k, v = rand(256, 2, 128), rand(256, 2, 128)
+            out, lse, scores = torch.compile(flash_attn_func, fullgraph=True)(
+                q, k, v, dropout_p=0.25, return_lse=True, return_attn_probs=True
+            )
+            assert scores.shape == (2, 4, 193, 256) and scores.dtype == torch.float32
+            assert abs((scores < 0).float().mean().item() - 0.25) < 0.01
+            # Reconstruct the dropout mask from the signed Triton-style scores.
+            mask = torch.where(scores < 0, 255, 0).byte()
+            ref, ref_lse = run_torch_batch(
+                q, k, v, 128**-0.5, False, True, None, (-1, -1), 0.25, mask
+            )
+            torch.testing.assert_close(out.float(), ref, rtol=0.02, atol=0.01)
+            torch.testing.assert_close(lse, ref_lse, rtol=1e-3, atol=1e-3)
+            args = tuple(t.float().requires_grad_() for t in (q, k, v))
+            out, scores = flash_attn_func(*args, return_attn_probs=True)
+            assert scores is None
+            ref = run_torch_batch(*args, 128**-0.5, False, False, None, (-1, -1))
+            torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-5)
+            do = torch.randn_like(out)
+            torch.testing.assert_close(
+                torch.autograd.grad(out, args, do),
+                torch.autograd.grad(ref, args, do),
+                rtol=1e-4,
+                atol=2e-5,
+            )
+            _, lse = flash_attn_func(q, k[:, :0], v[:, :0], return_lse=True)
+            assert lse.count_nonzero() == 0
+        with (
+            patch.object(mha, "ENABLE_CK", True),
+            patch.dict(os.environ, {"AITER_ENABLE_FMHA_OPUS": "1"}),
+        ):
+            for sink in (None, _make_sink(4, "cuda")):
+                out, lse = flash_attn_func(
+                    q, k[:, :0], v[:, :0], return_lse=True, sink_ptr=sink
+                )
+                assert out.count_nonzero() == 0
+                if sink is None:
+                    assert torch.isneginf(lse).all()
+                else:
+                    torch.testing.assert_close(lse, sink[None, :, None].expand_as(lse))
+
+        for ck, opus, d, dv in (
+            (True, True, 64, 64),
+            (True, True, 192, 128),
+            (True, False, 128, 128),
+            (False, False, 128, 128),
+        ):
+            os.environ["AITER_ENABLE_FMHA_OPUS"] = str(int(opus))
+            os.environ["AITER_DISABLE_FMHA_OPUS"] = str(int(not opus))
+            qkv = (rand(193, 4, d), rand(256, 2, d), rand(256, 2, dv))
+            for t in qkv:
+                t.requires_grad_()
+            with patch.object(mha, "ENABLE_CK", ck):
+                fn = (
+                    flash_attn_func
+                    if ck
+                    else torch.compile(flash_attn_func, fullgraph=True)
+                )
+                out, lse = fn(*qkv, causal=True, return_lse=True, deterministic=False)
+            ref, ref_lse = run_torch_batch(*qkv, d**-0.5, True, True, None, (-1, -1))
+            torch.testing.assert_close(out.float(), ref, rtol=0.02, atol=0.01)
+            torch.testing.assert_close(lse, ref_lse, rtol=1e-3, atol=1e-3)
+            # The forward choice must survive a changed environment at backward.
+            do = torch.randn_like(out)
+            with patch.dict(os.environ, {"AITER_FORCE_FLYDSL_MHA_FWD": "0"}):
+                grads = torch.autograd.grad(out, qkv, do)
+            ref_grads = torch.autograd.grad(ref, qkv, do.float())
+            for actual, expected in zip(grads, ref_grads):
+                torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.02)
+
+        for d, per_head in ((128, False), (128, True), (256, True)):
+            qkv = tuple(
+                x.to(torch.float8_e4m3fn)
+                for x in (rand(193, 4, d), rand(256, 2, d), rand(256, 2, d))
+            )
+            shape = (2, 2) if per_head else (1,)
+            scales = [torch.rand(*shape, device="cuda") * 0.5 + 0.7 for _ in qkv]
+            inputs = [
+                x.float()
+                * (
+                    s.repeat_interleave(x.size(2) // 2, 1)[:, None, :, None]
+                    if per_head
+                    else s
+                )
+                for x, s in zip(qkv, scales)
+            ]
+            ref, ref_lse = run_torch_batch(*inputs, d**-0.5, True, True, None, (-1, -1))
+            for ck in ((True, False) if per_head else (True,)):
+                with patch.object(mha, "ENABLE_CK", ck):
+                    out = aiter.flash_attn_fp8_pertensor_func(
+                        *qkv, *scales, causal=True
+                    )
+                assert out.dtype == (torch.bfloat16 if ck else torch.float32)
+                tol = 0.01 if per_head else 0.1
+                torch.testing.assert_close(out.float(), ref, rtol=tol, atol=tol)
+            fn = (
+                torch.compile(flash_attn_func, fullgraph=True)
+                if d == 256
+                else flash_attn_func
+            )
+            out, lse = fn(
+                *qkv,
+                q_descale=scales[0],
+                k_descale=scales[1],
+                v_descale=scales[2],
+                causal=True,
+                return_lse=True,
+            )
+            assert out.dtype == torch.bfloat16
+            torch.testing.assert_close(out.float(), ref, rtol=tol, atol=tol)
+            torch.testing.assert_close(lse, ref_lse, rtol=1e-3, atol=1e-3)
+
+
 def check_dense_training(alibi, compiled):
     """Exercise combined features and differentiate an independent fp32 softmax."""
     torch.manual_seed(17)
@@ -1576,8 +1721,16 @@ def check_dense_inference():
         (129, 257, 6, 2, 256, dtypes.bf16, False, True, 0.0, "bshd"),
         (2048, 2048, 16, 16, 256, dtypes.bf16, False, False, 0.0, "bshd"),
     ]
-    with patch.dict(
-        os.environ, {"AITER_ENABLE_FMHA_OPUS": "0", "AITER_DISABLE_FLYDSL_MHA_FWD": "0"}
+    with (
+        patch.object(mha, "ENABLE_CK", True),
+        patch.dict(
+            os.environ,
+            {
+                "AITER_ENABLE_FMHA_OPUS": "0",
+                "AITER_DISABLE_FLYDSL_MHA_FWD": "0",
+                "AITER_FORCE_FLYDSL_MHA_FWD": "0",
+            },
+        ),
     ):
         check_dense_routing()
         with (
@@ -1588,6 +1741,7 @@ def check_dense_inference():
                 mha, "_mha_bwd_ck", side_effect=AssertionError("unexpected CK backward")
             ),
         ):
+            check_dense_fast_paths()
             check_dense_graph_replay()
             check_dense_vector_inputs()
             check_dense_d64_backward()
