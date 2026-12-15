@@ -540,6 +540,19 @@ def test_each_stream_has_its_own_workspace(monkeypatch):
     assert s12.errors() == 1 and not s12.counters_clean()
 
 
+def test_a_get_g2_key_of_another_length_fails_loudly(monkeypatch):
+    """`fusable_v2` reads `get_g2`'s key by the names in `G2_KEY`: a key with a field
+    more or less must fail, not be misread."""
+    from aiter.ops.flydsl.kernels import moe_fused_s12 as s12
+    from aiter.ops.flydsl.kernels import mxmoe_dispatcher as mxd
+
+    _s1, s1_v2, _s2, launch2 = _fake_builds(monkeypatch, 32)
+    ((key, _),) = mxd.G2_CACHE.items()
+    monkeypatch.setattr(mxd, "G2_CACHE", {key + (False,): launch2})
+    with pytest.raises(ValueError):
+        s12.fusable_v2(s1_v2, launch2)
+
+
 @pytest.mark.parametrize("mode", ["off", "a8w4"])
 @pytest.mark.parametrize("case,family,launches,exact", _GPU_CASES)
 def test_switch_on_gives_the_switch_off_output(

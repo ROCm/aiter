@@ -297,11 +297,13 @@ def _g2_key(launch):
     return None
 
 
-def fusable_v2(exe1, launch2):
-    m1, key = C._FUSED_S12_BUILT.get(id(exe1)), _g2_key(launch2)
+def fusable_v2(exe1, launch2, key=None):
+    """`key`: `launch2`'s `get_g2` cache key, looked up when None."""
+    m1 = C._FUSED_S12_BUILT.get(id(exe1))
+    key = _g2_key(launch2) if key is None else key
     if not (_s1_candidate(m1) and m1["v2_output_layout"] and key is not None):
         return False
-    k = dict(zip(G2_KEY, key))
+    k = dict(zip(G2_KEY, key, strict=True))
     return (
         k["epilog"] == "reduce"
         and k["a_dtype"] == "fp8"
@@ -832,9 +834,12 @@ def build(exe1, exe2, occ=None):
     return _build(id(exe1), id(exe2), OCC if occ is None else occ)
 
 
-def build_v2(exe1, launch2, occ=None):
-    assert fusable_v2(exe1, launch2), "not a fusable stage-1 / v2-layout stage-2 pair"
-    return _build_v2(id(exe1), _g2_key(launch2), OCC if occ is None else occ)
+def build_v2(exe1, launch2, occ=None, key=None):
+    key = _g2_key(launch2) if key is None else key
+    assert fusable_v2(
+        exe1, launch2, key
+    ), "not a fusable stage-1 / v2-layout stage-2 pair"
+    return _build_v2(id(exe1), key, OCC if occ is None else occ)
 
 
 def _ready_workspace():
@@ -914,12 +919,13 @@ def _mxd_hook(launch, *args, **kw):
     The held launch runs together with this v2-layout stage-2 launch.
     """
     pend = getattr(_tls, "pend", None)
-    if pend is not None and not kw and fusable_v2(pend[0], launch):
+    key = _g2_key(launch) if pend is not None and not kw else None
+    if key is not None and fusable_v2(pend[0], launch, key):
         ws = _ready_workspace()
         if ws is not None:
             _tls.pend = None
             _dispatch(
-                build_v2(pend[0], launch),
+                build_v2(pend[0], launch, key=key),
                 *pend[1][:-1],
                 *args[:-1],
                 ptr_arg(ws),
@@ -927,7 +933,7 @@ def _mxd_hook(launch, *args, **kw):
             )
             _count(
                 "fused_v2",
-                f"{C._FUSED_S12_BUILT[id(pend[0])]['module_name']} + v2 {_g2_key(launch)} occ {OCC}",
+                f"{C._FUSED_S12_BUILT[id(pend[0])]['module_name']} + v2 {key} occ {OCC}",
             )
             return None
     _flush()
