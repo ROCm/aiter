@@ -6,7 +6,8 @@
 
 No arguments: six representative Wan families (conv_in at real 368x544 for an
 exact production-tuned lookup check, the other five at compact 64x64), plus six
-required keyword regressions and seven unfiltered key/static checks. The exact
+required keyword regressions, seven unfiltered key/static checks and two
+inference-mode weight checks. The exact
 check requires a device-matching FlyDSL row; explicit --wan-res overrides disable
 that requirement and apply the requested resolutions to all selected Wan families.
 Each CI case runs two warmups and ten direct calls, checking every output.
@@ -1058,6 +1059,39 @@ def test_block_rows_static(dtype, mode="perf"):
     return [{"case": case, "gfx": get_gfx(), "flydsl err": _compare(ref, out, case)}]
 
 
+def check_inference_weight(dtype, mode="perf"):
+    """Weights made under inference_mode (no version counter) see in-place updates."""
+    rows = []
+    for rank in (2, 3):
+        case = f"{rank}d_inference_weight"
+        start = time.perf_counter()
+        failure = None
+        try:
+            torch.manual_seed(0)
+            with torch.inference_mode():
+                xshape = (1, 96) + (3,) * (rank - 2) + (32, 32)
+                x = torch.randn(xshape, device="cuda", dtype=dtype)
+                w = torch.randn((96, 96) + (3,) * rank, device="cuda", dtype=dtype)
+                for step in ("first call", "after w.add_"):
+                    out = flydsl_conv_implicit(x, w, None, padding=1)
+                    ref = _ref(x, w, None, rank, padding=1)
+                    _check_output(ref, out, f"{case} {step}")
+                    w.add_(0.25)
+        except Exception as exc:  # noqa: BLE001
+            failure = f"{type(exc).__name__}: {exc}"
+        rows.append(
+            {
+                "case": case,
+                "gfx": get_gfx(),
+                "mode": mode,
+                "iterations": 0 if failure else 2,
+                "wall ms": (time.perf_counter() - start) * 1e3,
+                "failure": failure,
+            }
+        )
+    return rows
+
+
 # --- gfx1250 split-K contract ----------------------------------------------
 # The tuned row, the public entry and the AOT job used to derive split-K
 # independently, so a row could record one value while the kernel ran another.
@@ -1426,6 +1460,7 @@ def _run_ci(args, dtype):
         rows.append(row)
     rows += test_artifact_key_isolation(dtype, mode="ci")
     rows += test_block_rows_static(dtype, mode="ci")
+    rows += check_inference_weight(dtype, mode="ci")
     rows += check_splitk_contract(dtype, mode="ci")
     rows += check_pipeline_gfx1250(dtype, mode="ci")
     summarize("FlyDSL convolution correctness (mode=ci)", rows)
@@ -1543,6 +1578,10 @@ def main(argv=None):
         summarize(
             f"kH x kW reuse on the static-extent path ({name})",
             test_block_rows_static(dtype),
+        )
+        summarize(
+            f"inference-mode weights, repacked after in-place updates ({name})",
+            check_inference_weight(dtype),
         )
         # gfx1250-only: the resolved split-K is invisible to every numerical
         # case, so it needs its own assertion.
