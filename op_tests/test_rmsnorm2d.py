@@ -80,6 +80,19 @@ def test_rmsnorm2d(dtype, m, n):
     checkAllclose(a, c, msg="cu")
 
 
+def test_rmsnorm_bf16_prefill(rows):
+    width = 4096
+    epsilon = 1e-5
+    x = torch.randn((rows, width), dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(width, dtype=torch.bfloat16, device="cuda")
+    expected = F.rms_norm(x.float(), (width,), weight.float(), epsilon).to(x.dtype)
+
+    output = torch.full((rows + 1, width), 123, dtype=x.dtype, device=x.device)
+    rmsnorm_ops.rmsnorm(output[:rows], x, weight, epsilon)
+    torch.testing.assert_close(output[:rows], expected, rtol=1e-2, atol=2e-3)
+    assert (output[rows] == 123).all()
+
+
 def test_rmsnorm2d_fuseAdd(dtype, m, n):
     dim = (m, n)
     input = torch.randn(dim, dtype=dtype, device="cuda")
@@ -383,6 +396,9 @@ for dtype in l_dtype:
 
 print("\nstart row tail and determinism tests")
 test_rmsnorm2d_tail_dispatch_follows_device()
+if dtypes.bf16 in l_dtype and chip_info.get_gfx_runtime() == "gfx1250":
+    for rows in (4096, 4099):
+        test_rmsnorm_bf16_prefill(rows)
 for dtype in [d for d in l_dtype if d in (dtypes.fp16, dtypes.bf16)]:
     for m in [1, 64]:
         for n in [1002, 4094, 8190]:
