@@ -1,100 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import functools
-import os
 
 from aiter import logger
 
 from ..jit.core import compile_ops
-
-
-@functools.lru_cache(maxsize=32)
-def _tuned_shapes(tuned_file: str) -> dict:
-    """{(N, K): the distinct rows of that shape, without M} of a tuned table,
-    read once: a warm-up starts a process, which a shape with nothing to
-    build does not need. No table, no rows."""
-    import csv
-
-    shapes: dict = {}
-    try:
-        with open(tuned_file, newline="") as f:
-            rows = list(csv.DictReader(ln for ln in f if not ln.startswith("#")))
-    except OSError:
-        return shapes
-    for row in rows:
-        try:
-            n = int(float(row.get("N") or row["n"]))
-            k = int(float(row.get("K") or row["k"]))
-        except (KeyError, TypeError, ValueError):
-            continue
-        # A ragged row has a None column (its extra cells) and None cells.
-        cells = tuple(
-            sorted((c, v or "") for c, v in row.items() if c not in (None, "M"))
-        )
-        shapes.setdefault((n, k), set()).add(cells)
-    return shapes
-
-
-def _replay_table(tuned_file: str):
-    """The FlyDSL replay table (``aiter.aot.flydsl.gemm.TABLES``) whose name
-    a tuned file's name holds, the longest that matches, or None: the merged
-    table the runtime reads, and a model's own, carry it. (Not
-    ``gemm.table_of``, which also asks each table for its runtime file: that
-    merges the per-model files of tables this process may never read.)"""
-    from aiter.aot.flydsl import gemm
-
-    base = os.path.basename(tuned_file)
-    named = [table for table in gemm.TABLES if table.name in base]
-    return max(named, key=lambda table: len(table.name), default=None)
-
-
-def _has_tuned_rows(
-    table, tuned_file: str, n: int, k: int, cells: dict, gfx: str, cu_num: int
-) -> bool:
-    """Whether a replay of the shape has a FlyDSL kernel to build for the
-    device: a FlyDSL row of the shape, of the device's arch family and CU
-    count, as the replay's ``--arch``, ``--cu-num`` and ``--only`` select
-    them. A shape tuned for another device, or one whose rows here are all of
-    other backends, would only make the lookup wait for a replay that builds
-    nothing."""
-    from aiter.aot.flydsl import gemm
-    from aiter.aot.flydsl.replay import cell_matches
-    from aiter.jit.utils.build_targets import base_gfx_arch
-
-    def flydsl(row: dict) -> bool:
-        name = row.get("kernelName") or ""
-        if table.kernel_prefix:
-            return name.startswith(table.kernel_prefix)
-        return gemm.replays_row(table, row.get("libtype") == "flydsl")
-
-    def here(row: dict) -> bool:
-        row_gfx = row.get("gfx") or ""
-        if row_gfx and base_gfx_arch(row_gfx) != base_gfx_arch(gfx):
-            return False
-        # As the replay reads it: a table without the column was tuned on a
-        # full part (``gemm._DEFAULT_CU_NUM``).
-        try:
-            return int(float(row.get("cu_num") or gemm._DEFAULT_CU_NUM)) == cu_num
-        except ValueError:
-            return False
-
-    return any(
-        flydsl(row)
-        and here(row)
-        and all(cell_matches(row.get(name), value) for name, value in cells.items())
-        for row in map(dict, _tuned_shapes(tuned_file).get((n, k), ()))
-    )
-
-
-def has_device_rows(tuned_file: str, gfx: str, cu_num: int) -> bool:
-    """Whether a replay of the whole table has a FlyDSL kernel to build for
-    the device: some shape of it has (:func:`_has_tuned_rows`)."""
-    table = _replay_table(tuned_file)
-    return table is not None and any(
-        _has_tuned_rows(table, tuned_file, n, k, {}, gfx, cu_num)
-        for n, k in _tuned_shapes(tuned_file)
-    )
 
 
 @compile_ops("module_gemm_common", fc_name="getPaddedM", ffi_type="ctypes")

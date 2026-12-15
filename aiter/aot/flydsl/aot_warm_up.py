@@ -36,8 +36,6 @@ A GEMM call, a fused-MoE call and a MegaMoE instance are warmed up by
 replaying their call signature instead (``call_warm_up.py``). No build
 prebuilds the GEMM/MoE tables or MegaMoE profiles unless
 ``AITER_FLYDSL_AOT_PREBUILD_{GEMM,MOE,MEGA_MOE}=1``.
-:func:`warm_up_tuned_tables` builds every tuned GEMM row in one replay per
-table, for a server to call while it starts.
 
 A stamp in the cache directory records a warm-up that ran, under the
 toolchain fingerprint and a hash of the table, of the aiter sources a replay
@@ -68,7 +66,6 @@ import contextlib
 import fcntl
 import functools
 import hashlib
-import importlib
 import json
 import logging
 import os
@@ -111,11 +108,9 @@ SKIPPED = "skipped"
 
 # Module name -> what its warm-up came to, once settled for this process.
 _outcomes: dict = {}
-# The same for a tuned table warmed up at once: (module, table) -> outcome.
-_tables: dict = {}
 # Cache directories that cannot be written: each is reported once.
 _read_only: set = set()
-# One lock per warm-up (a module, a table, a call signature) of this process.
+# One lock per warm-up (a module, a call signature) of this process.
 _locks: dict = {}
 _locks_guard = threading.Lock()
 
@@ -535,20 +530,6 @@ def stamp_lock(stamp: Path, wait: bool = True, since: float | None = None):
         yield locked
 
 
-def warm_up_table(module_name: str, csv_path: str) -> str | None:
-    """Unless ``AITER_FLYDSL_AOT_WARM_UP=0``, build the AOT entries of every
-    row of the tuned table ``csv_path`` for the current GPU, in one replay of
-    ``module_name``, once per process. Returns as :func:`warm_up_module`."""
-    if not enabled():
-        return OFF
-    return _settle(
-        _tables,
-        (module_name, csv_path),
-        csv_path,
-        lambda: _warm_up_table(module_name, csv_path),
-    )
-
-
 def _replay_device(what: str):
     """(arch, CU count) to replay for; else what the warm-up of ``what``
     comes to: None under ``COMPILE_ONLY``, or ``SKIPPED``."""
@@ -622,43 +603,6 @@ def _run_once(what: str, stamp: Path, replay) -> str:
         return replay()
 
 
-def _warm_up_table(module_name: str, csv_path: str) -> str | None:
-    device = _replay_device(csv_path)
-    if not isinstance(device, tuple):
-        return device
-    if not os.path.isfile(csv_path):
-        return NO_JOB
-    arch, cu = device
-    target = [arch, f"cu_num={cu}"]
-    stamp = _stamp(module_name, (csv_path,), target, False)
-    stamped = _stamped(stamp)
-    if stamped:
-        return stamped
-    if not _writable(stamp):
-        return _read_only_skipped(
-            csv_path,
-            stamp,
-            ", or build the image with AITER_FLYDSL_AOT_PREBUILD_GEMM=1",
-        )
-
-    def replay() -> str:
-        # The replay's lookups read the table its jobs come from, also where
-        # a lookup was given another file than the runtime's own.
-        config = importlib.import_module(module_name).config_env([csv_path])
-        outcome = _replay(module_name, (csv_path,), arch, cu, stamp, _workers(), config)
-        # The stamp is named after the table as it was read here, and the
-        # replay read it after that: one that changed meanwhile has no stamp.
-        if (
-            outcome == WARMED_UP
-            and _stamp(module_name, (csv_path,), target, False) != stamp
-        ):
-            stamp.unlink(missing_ok=True)
-            logger.info(f"FlyDSL AOT warm-up: {csv_path} changed while it ran")
-        return outcome
-
-    return _run_once(csv_path, stamp, replay)
-
-
 def warm_up_all(names=None) -> dict:
     """Warm up every op no build prebuilds (``sources.WARM_UP_MODULES``, or
     those of ``names``) for the current GPU now, rather than at each op's
@@ -671,32 +615,6 @@ def warm_up_all(names=None) -> dict:
     from aiter.aot.flydsl.sources import WARM_UP_MODULES
 
     return {name: warm_up_module(name) for name in names or WARM_UP_MODULES}
-
-
-def warm_up_tuned_tables(csv_paths=None) -> dict:
-    """Build the kernels of every tuned row of the GEMM tables for the
-    current GPU now, one replay per table: for a server to call while it
-    starts. ``csv_paths`` are the tables, by default those the runtime's
-    lookups read. Returns what each table came to, by path: a table that was
-    named and does not exist is skipped, and one with no FlyDSL row for the
-    device has no job."""
-    from aiter.aot.flydsl import gemm
-    from aiter.ops.gemm_op_common import has_device_rows
-
-    from .aot_cache import _cu_num, _target_arch
-
-    paths = list(gemm.DEFAULT_CSVS) if csv_paths is None else list(csv_paths)
-    outcomes = {}
-    for path in paths:
-        if not os.path.isfile(path):
-            # A table that was named must exist; a default one may not.
-            named = csv_paths is not None
-            outcomes[path] = _skipped(path, "no such table") if named else NO_JOB
-        elif enabled() and not has_device_rows(path, _target_arch(), _cu_num()):
-            outcomes[path] = NO_JOB  # no process to build nothing
-        else:
-            outcomes[path] = warm_up_table("aiter.aot.flydsl.gemm", path)
-    return outcomes
 
 
 def _warm_up(name: str) -> str | None:
@@ -828,21 +746,11 @@ def _stamped(stamp: Path, since: float | None = None) -> str | None:
     return FAILED
 
 
-def _replay(
-    module_name: str,
-    csv_paths: tuple,
-    arch: str,
-    cu: int,
-    stamp: Path,
-    workers: int | None = None,
-    config: dict | None = None,
-) -> str:
-    """Run the replay of ``module_name`` for the device and stamp what it
-    came to. ``workers`` bounds its worker processes (a module's replay takes
-    the budget of a build) and ``config`` points the replay's lookups at the
-    table (a module's replay reads the runtime's own)."""
+def _replay(module_name: str, csv_paths: tuple, arch: str, cu: int, stamp: Path) -> str:
+    """Run the replay of ``module_name`` for the device, with the worker
+    budget of a build, and stamp what it came to."""
     code, took, command, log = run_replay(
-        module_name, arch, cu, stamp.with_suffix(".log"), csv_paths, workers, config
+        module_name, arch, cu, stamp.with_suffix(".log"), csv_paths
     )
     return stamp_replay(
         stamp, f"{module_name} for {arch} cu_num={cu}", code, took, command, log
@@ -970,21 +878,9 @@ def main() -> None:
         metavar="module",
         help=f"default: all of {', '.join(WARM_UP_MODULES)}",
     )
-    parser.add_argument(
-        "--tuned-gemm",
-        nargs="*",
-        metavar="CSV",
-        help="warm every shape of the tuned GEMM tables up (these files; by "
-        "default the tables the runtime reads), one replay per table; "
-        "without a module name, only those",
-    )
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     args = parser.parse_args()
-    outcomes = {}
-    if args.modules or args.tuned_gemm is None:
-        outcomes.update(warm_up_all(args.modules))
-    if args.tuned_gemm is not None:
-        outcomes.update(warm_up_tuned_tables(args.tuned_gemm or None))
+    outcomes = warm_up_all(args.modules)
     for name, outcome in outcomes.items():
         print(f"{name}: {outcome or 'not settled (COMPILE_ONLY)'}")
     ready = {WARMED_UP, ALREADY_WARMED_UP, NO_JOB}
