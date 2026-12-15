@@ -19,13 +19,14 @@ soft cap, a learned sink logit for each head, LSE (natural log).
 This is the naive revision, a base to optimize from:
 
   * one workgroup is 4 waves, 64 query rows of one (batch, head); a wave owns 16 rows;
-  * for each tile of 64 keys, the K and V rows go to LDS by async DMA (one buffer
+  * for each tile of 128 keys, the K and V rows go to LDS by async DMA (one buffer
     each), overlapped with the compute: V(t) lands during QK(t), K(t + 1) during the
     softmax and PV(t);
-  * S^T = K Q^T and O^T = V^T P^T with the 16x16x32 fp8 MFMA, so a lane holds the
-    scores and the output of one query row (lane % 16) and the softmax state moves
-    between lanes only for the row maximum and the row sum;
-  * V stays row-major in LDS; a V^T operand is one ds_read_b64_tr_b8;
+  * S^T = K Q^T and O^T = V^T P^T with the 16x16x128 f8f6f4 MFMA (unit scales), which
+    has twice the throughput of the 16x16x32 fp8 MFMA. A lane holds the scores and the
+    output of one query row (lane % 16) and the softmax state moves between lanes only
+    for the row maximum and the row sum;
+  * V stays row-major in LDS; a V^T operand is 4 ds_read_b64_tr_b8;
   * the grid is (head, q tile, batch) with the kv head fastest and the last q tile
     first: an XCD has few kv heads in its L2 and the longest workgroups start first;
   * online softmax in base 2, a mask test for each score.
@@ -45,9 +46,15 @@ WAVE = 64
 NUM_WAVES = 4
 THREADS = NUM_WAVES * WAVE
 BLOCK_M = NUM_WAVES * 16
-BLOCK_N = 64
-MFMA_K = 32  # v_mfma_f32_16x16x32_fp8_fp8: a lane feeds 8 bytes of A and of B
+BLOCK_N = 128
+# v_mfma_scale_f32_16x16x128_f8f6f4: a lane feeds LANE_K bytes of A and of B. With fp8
+# operands one wave does 2390 MAC/ns with it and 1170 with v_mfma_f32_16x16x32_fp8_fp8.
+MFMA_K = 128
+LANE_K = MFMA_K // 4
+UNIT_SCALE = 0x7F7F7F7F  # E8M0 exponent 127 (2^0) for each block of an operand
 VEC = 16  # bytes of one K / V chunk: a global_load_lds_dwordx4 moves one for each lane
+STEP_CHUNKS = MFMA_K // VEC  # chunks of a K row that one QK MFMA takes
+LANE_CHUNKS = LANE_K // VEC  # chunks of an operand in one lane
 # P is at most 1. It goes to fp8 as P * 2^P_SHIFT (at most 256, the e4m3 maximum is
 # 448), so a probability down to 2^-17 of the row maximum is not rounded to zero. The
 # row sum has the same factor, which cancels in O / l.
@@ -84,9 +91,9 @@ def build_fp8_pertensor_fwd(
     V_CHUNKS = (DV + VEC - 1) // VEC
     K_ROW = K_CHUNKS * VEC  # LDS bytes of a row
     V_ROW = V_CHUNKS * VEC
-    QK_STEPS = list(range(0, K_ROW, MFMA_K))  # a step takes 2 chunks
+    QK_STEPS = (K_CHUNKS + STEP_CHUNKS - 1) // STEP_CHUNKS
     N_TILES = BLOCK_N // 16
-    PV_STEPS = BLOCK_N // MFMA_K
+    assert BLOCK_N == MFMA_K  # one PV MFMA takes the keys of a tile
     DV_TILES = V_CHUNKS  # an O^T tile is the 16 head-dim columns of one V chunk
     D_OFFS = [min(dt * VEC, DV - VEC) for dt in range(DV_TILES)]
     # XOR swizzle period of the LDS rows: a power of two that divides the chunks of a row.
@@ -193,9 +200,11 @@ def build_fp8_pertensor_fwd(
         def lds_load(base, off, n):
             return Vec(fx.make_view(base + fx.Int32(off), fx.make_layout(n, 1)).load())
 
-        mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, MFMA_K, fp8))
-        a_frag = fx.make_rmem_tensor(MFMA_K // 4, fp8)
-        b_frag = fx.make_rmem_tensor(MFMA_K // 4, fp8)
+        mma_atom = fx.make_mma_atom(fx.rocdl.cdna4.MFMA_Scale(16, 16, MFMA_K, fp8))
+        mma_atom = fx.atom_set_value(mma_atom, "scale_a", fx.Int32(UNIT_SCALE))
+        mma_atom = fx.atom_set_value(mma_atom, "scale_b", fx.Int32(UNIT_SCALE))
+        a_frag = fx.make_rmem_tensor(LANE_K, fp8)
+        b_frag = fx.make_rmem_tensor(LANE_K, fp8)
         c_frag = fx.make_rmem_tensor(4, fx.Float32)
 
         def mfma(a, b, c):
@@ -213,7 +222,13 @@ def build_fp8_pertensor_fwd(
             fx.copy(tr_atom, view, frag)
             return Vec(frag.load())
 
-        zero8 = Vec.filled(1, 0, fx.Int64).bitcast(fp8)
+        def join(parts):
+            """One MFMA operand from its 8-byte or 16-byte parts."""
+            words = []
+            for part in parts:
+                w = Vec(part).bitcast(fx.Int64)
+                words += [w[i] for i in range_constexpr(w.numel)]
+            return Vec.from_elements(words, fx.Int64).bitcast(fp8)
 
         tid = fx.Int32(gpu.thread_idx.x)
         # Consecutive workgroups go round-robin to the 8 XCDs. The kv head steps
@@ -258,29 +273,41 @@ def build_fp8_pertensor_fwd(
                 + fx.Int64(q_tok) * fx.Int64(q_s_tok)
                 + head64 * fx.Int64(q_s_head)
             )
-            # The QK step at o takes chunks o / 16 and o / 16 + 1 of the row: lane group
-            # g feeds half g % 2 of chunk o / 16 + g // 2. A chunk after the row feeds
-            # zeros (Q and K); so does the first half of a last chunk that starts at
-            # D - 16 (Q only: the K bytes there are multiplied by these zeros).
-            half = (g % 2) * 8
+            # QK step ks takes chunks ks * 8 + [0..7] of the row: lane group g feeds
+            # chunks ks * 8 + g * 2 + [0, 1]. Q feeds zeros for a chunk after the row and
+            # for the first half of a last chunk that starts at D - 16; the K operand
+            # reads bytes of the row there (the last chunk), which these zeros multiply.
+            zero64 = fx.Int64(0)
             q_frag = []
-            k_col = []  # LDS byte of the lane's K operand in rows [0, 16)
-            for ks in range_constexpr(len(QK_STEPS)):
-                slot = fx.Int32(QK_STEPS[ks] // VEC)
-                if const_expr(QK_STEPS[ks] + MFMA_K <= K_ROW):
-                    slot = slot + g // 2
-                d = slot * VEC
-                if const_expr(D % VEC != 0):
-                    d = imin(d, fx.Int32(D - VEC))
-                q = gload(q_base, q_off + fx.Int64(d + half), 8, fp8)
-                if const_expr(D % VEC != 0):
-                    q = ((slot == K_CHUNKS - 1) & (g % 2 == 0)).select(zero8, q)
-                if const_expr(QK_STEPS[ks] + MFMA_K > K_ROW):
-                    q = (g < 2).select(q, zero8)
-                q_frag.append(q)
-                if const_expr(K_SWZ > 1):
-                    slot = slot ^ swz(l16 % K_SWZ, K_SWZ)
-                k_col.append(l16 * K_ROW + slot * VEC + half)
+            # LDS bytes of the chunks of the lane's K operand in rows [0, 16).
+            k_col = []
+            for ks in range_constexpr(QK_STEPS):
+                q_words = []
+                cols = []
+                for w in range_constexpr(LANE_CHUNKS):
+                    chunk = ks * STEP_CHUNKS + g * LANE_CHUNKS + w
+                    whole = (ks + 1) * STEP_CHUNKS - LANE_CHUNKS + w < K_CHUNKS
+                    slot = chunk
+                    if const_expr(not whole):
+                        slot = imin(chunk, fx.Int32(K_CHUNKS - 1))
+                    d = slot * VEC
+                    if const_expr(D % VEC != 0):
+                        d = imin(d, fx.Int32(D - VEC))
+                    q = gload(q_base, q_off + fx.Int64(d), VEC, fp8).bitcast(fx.Int64)
+                    q_lo = q[0]
+                    q_hi = q[1]
+                    if const_expr(D % VEC != 0):
+                        q_lo = (chunk == K_CHUNKS - 1).select(zero64, q_lo)
+                    if const_expr(not whole):
+                        in_row = chunk < K_CHUNKS
+                        q_lo = in_row.select(q_lo, zero64)
+                        q_hi = in_row.select(q_hi, zero64)
+                    q_words += [q_lo, q_hi]
+                    if const_expr(K_SWZ > 1):
+                        slot = slot ^ swz(l16 % K_SWZ, K_SWZ)
+                    cols.append(l16 * K_ROW + slot * VEC)
+                q_frag.append(Vec.from_elements(q_words, fx.Int64).bitcast(fp8))
+                k_col.append(cols)
 
             # CK's bottom-right generic mask (block_masking.hpp) for this sequence: row
             # i sees keys [i + 1 - y, min(i + x, kv_len)). Causal is left < 0, right = 0.
@@ -349,11 +376,11 @@ def build_fp8_pertensor_fwd(
 
             # ds_read_b64_tr_b8 in a group of 16 lanes: lane l16 gives the address of row
             # l16 // 2 of 8 rows, bytes 8 * (l16 % 2) + [0..7] of a chunk, and receives
-            # byte l16 of the 8 rows. Byte e of the PV operand of step c is key
-            # c * 32 + (e // 4) * 16 + g * 4 + e % 4, the order of the S^T accumulators,
-            # so the lane's row is key c * 32 + v_key.
+            # byte l16 of the 8 rows. Byte e of the PV operand is key
+            # (e // 4) * 16 + g * 4 + e % 4, the order of the S^T accumulators, so read c
+            # (bytes c * 8 + [0..7]) takes the lane's row from key c * 32 + v_key.
             v_key = (l16 // 8) * 16 + g * 4 + (l16 // 2) % 4
-            v_col = []  # LDS byte of the lane's V^T operand of O^T tile dt in step 0
+            v_col = []  # LDS byte of read 0 of the lane's V^T operand of O^T tile dt
             for dt in range_constexpr(DV_TILES):
                 slot = fx.Int32(dt)
                 if const_expr(V_SWZ > 1):
@@ -406,10 +433,13 @@ def build_fp8_pertensor_fwd(
                 x = []
                 for j in range_constexpr(N_TILES):
                     s = zero4
-                    for ks in range_constexpr(len(QK_STEPS)):
-                        k_a = lds_load(k_lds, j * 16 * K_ROW + k_col[ks], 8)
-                        if const_expr(QK_STEPS[ks] + MFMA_K > K_ROW):
-                            k_a = (g < 2).select(k_a, zero8)
+                    for ks in range_constexpr(QK_STEPS):
+                        k_a = join(
+                            [
+                                lds_load(k_lds, j * 16 * K_ROW + k_col[ks][w], VEC)
+                                for w in range_constexpr(LANE_CHUNKS)
+                            ]
+                        )
                         s = mfma(k_a, q_frag[ks], s)
                     for i in range_constexpr(4):
                         key = kv0 + g * 4 + (j * 16 + i)
@@ -446,22 +476,20 @@ def build_fp8_pertensor_fwd(
                     l_new = l_new + pi
                 alpha4 = Vec.from_elements([alpha], fx.Float32).broadcast_to(4)
 
-                # PV step c takes the P values 8 * c + [0..7] of the lane.
-                p_b = [
-                    Vec.from_elements(p[c * 8 : (c + 1) * 8], fx.Float32).to(fp8)
-                    for c in range_constexpr(PV_STEPS)
-                ]
+                p_b = Vec.from_elements(p, fx.Float32).to(fp8)
 
                 # V(t) is in LDS for every wave; K(t + 1) can still be in flight.
                 rocdl.wait_asyncmark(1)
                 wave_barrier()
 
                 for dt in range_constexpr(DV_TILES):
-                    acc = o_acc[dt] * alpha4
-                    for c in range_constexpr(PV_STEPS):
-                        v_a = lds_load_tr(v_lds, c * MFMA_K * V_ROW + v_col[dt])
-                        acc = mfma(v_a, p_b[c], acc)
-                    o_acc[dt] = acc
+                    v_a = join(
+                        [
+                            lds_load_tr(v_lds, c * 32 * V_ROW + v_col[dt])
+                            for c in range_constexpr(LANE_K // 8)
+                        ]
+                    )
+                    o_acc[dt] = mfma(v_a, p_b, o_acc[dt] * alpha4)
 
                 results = yield [m_new, l_new] + o_acc
 
