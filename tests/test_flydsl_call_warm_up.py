@@ -359,13 +359,16 @@ def test_a_call_with_no_tokens_has_no_signature():
 
 def test_a_call_is_described_by_the_device_its_tokens_are_on(monkeypatch):
     import torch
-    from torch._subclasses.fake_tensor import FakeTensorMode
 
     from aiter.aot.flydsl import call_warm_up
 
+    class OnDevice1(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda", 1)
+
     entry = call_warm_up.Entry("e", "m", "f", tokens=("x",))
-    with FakeTensorMode(allow_non_fake_inputs=True):
-        on_1 = torch.empty(2, 4, device="cuda:1")
+    on_1 = torch.empty(2, 4).as_subclass(OnDevice1)
     assert call_warm_up._call_device(entry, {"x": on_1}) == 1
     assert call_warm_up._call_device(entry, {"x": torch.empty(2, 4)}) is None
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
