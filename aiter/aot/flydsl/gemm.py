@@ -542,7 +542,9 @@ def _row_jobs(csv_path: str, probe: bool) -> list[dict]:
         if "b" in table.keys:
             job["b"] = _int(job["b"])
         if kernel_name.startswith("flydsl_decode_"):
-            if _replay.job_arch(job) != "gfx950":
+            from aiter.ops.flydsl.decode_gemm_mxfp4 import DECODE_GEMM_MXFP4_ARCHS
+
+            if _replay.job_arch(job) not in DECODE_GEMM_MXFP4_ARCHS:
                 continue
             # get_GEMM_config sends padded-M FlyDSL lookups to asm; only the
             # exact tuned M reaches the decode launcher and needs an artifact.

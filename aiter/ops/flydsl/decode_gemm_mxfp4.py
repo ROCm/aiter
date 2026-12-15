@@ -61,6 +61,9 @@ def decode_gemm_mxfp4_lds_bytes(M, K, tile_n, k_waves, split_k=1):
     return M * padded_slice_k // 2 + padded_slice_k + partial_bytes
 
 
+# Archs the decode kernel supports; every dispatch, AOT and tuner gate uses this.
+DECODE_GEMM_MXFP4_ARCHS = ("gfx950",)
+
 # gfx950 per-CU LDS capacity; A residency beyond it cannot launch.
 DECODE_GEMM_MXFP4_LDS_LIMIT = get_lds_capacity_bytes("gfx950")
 
@@ -161,8 +164,10 @@ def flydsl_decode_gemm_mxfp4(
     tail = K % 256
     if tail and N * K + 8 * (256 - tail) > limit:
         raise ValueError("decode MXFP4 K-tail B offsets exceed 32-bit addressing")
-    if get_gfx_runtime() != "gfx950":
-        raise ValueError(f"decode MXFP4 supports gfx950, got {get_gfx_runtime()}")
+    if get_gfx_runtime() not in DECODE_GEMM_MXFP4_ARCHS:
+        raise ValueError(
+            f"decode MXFP4 supports {DECODE_GEMM_MXFP4_ARCHS}, got {get_gfx_runtime()}"
+        )
     target = out
     if split_k > 1:
         if workspace is None:

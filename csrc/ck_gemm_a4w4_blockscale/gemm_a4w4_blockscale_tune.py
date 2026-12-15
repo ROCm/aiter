@@ -327,14 +327,19 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
         from aiter.jit.utils.chip_info import get_gfx_runtime
 
         _gfx, _cu_num, M, N, K = info_keys
-        if get_gfx_runtime() != "gfx950" or not 1 <= M <= 16 or K % 64:
-            return []
         from aiter.ops.flydsl.decode_gemm_mxfp4 import (
+            DECODE_GEMM_MXFP4_ARCHS,
             DECODE_GEMM_MXFP4_LDS_LIMIT,
             decode_gemm_mxfp4_lds_bytes,
             flydsl_decode_name,
         )
 
+        if (
+            get_gfx_runtime() not in DECODE_GEMM_MXFP4_ARCHS
+            or not 1 <= M <= 16
+            or K % 64
+        ):
+            return []
         gemm_keys = ["x", "w_shuffle", "x_scales_shuffle", "w_scales_shuffle", "out_ck"]
         ref_keys = ["x", "w", "x_scales", "w_scales"]
         tasks = []
