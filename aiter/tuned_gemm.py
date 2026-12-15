@@ -277,6 +277,31 @@ def get_GEMM_A16W16_tuned_config(
     return None
 
 
+def selection_of(config) -> dict | None:
+    """The backend and kernel that a tuned row or a resolved config selects.
+
+    Returns None when the mapping names no backend (a shape with no row).
+    The tuner's ``expected_selection`` and the probe's recorder both use this.
+    An OPUS selection also names its kernel id. The OPUS resolver can change
+    the id of a row and keep its ``kernelName``. The id shows that change.
+    """
+    libtype = config.get("libtype")
+    if libtype is None or pd.isna(libtype) or str(libtype) == "":
+        return None
+    name = config.get("kernelName")
+    selection = {
+        "libtype": str(libtype),
+        "kernelName": name if isinstance(name, str) else "",
+    }
+    if str(libtype) == "opus":
+        solidx = config.get("solidx")
+        try:
+            selection["solidx"] = int(solidx)
+        except (TypeError, ValueError):
+            selection["solidx"] = "" if solidx is None else str(solidx)
+    return selection
+
+
 @functools.lru_cache(maxsize=4096)
 def get_GEMM_A16W16_config(
     M: int,

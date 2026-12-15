@@ -7,7 +7,9 @@
 operator with the family's config file pointed at the candidate CSV, and,
 when the row names an expected selection, checks the operator recorded it:
 
-- the operator calls ``record_selection(family, ...)`` where it dispatches;
+- the child calls ``record_selection(family, ...)`` where the operator
+  dispatches, for example by wrapping the operator's backend table, so the
+  serving path pays nothing;
 - the family's tuner module runs ``run_selection_probe(probe)`` when started
   with ``--_selection_probe``;
 - ``TunerCommon.verify_dispatch`` starts that child and checks the result.
@@ -18,6 +20,7 @@ load it by file path without importing aiter.
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
@@ -66,13 +69,24 @@ def run_selection_probe(probe: Callable[..., Mapping[str, Any]]) -> int:
     """Child side of a verification: run the requested row through ``probe``.
 
     ``probe(row, warmup=..., iters=...)`` must call the public operator the
-    way serving does, raise if its output disagrees with the reference, and
-    return at least ``latency_us``.
+    way serving does and return ``latency_us`` and ``err_ratio`` (the share of
+    output elements off the reference). The parent applies the error limit. A
+    probe that declares a ``family`` parameter also gets the request's family.
+    ``iters`` is at least 2.
     """
-    request = json.loads(os.environ[SELECTION_PROBE_REQUEST_ENV])
-    result = dict(
-        probe(request["row"], warmup=request["warmup"], iters=request["iters"])
-    )
+    request_text = os.environ.get(SELECTION_PROBE_REQUEST_ENV)
+    if request_text is None:
+        print(
+            f"{SELECTION_PROBE_FLAG} is internal: TunerCommon.verify_dispatch "
+            f"starts it and sets {SELECTION_PROBE_REQUEST_ENV}.",
+            file=sys.stderr,
+        )
+        return 2
+    request = json.loads(request_text)
+    arguments = {"warmup": request["warmup"], "iters": max(2, int(request["iters"]))}
+    if "family" in inspect.signature(probe).parameters:
+        arguments["family"] = request["family"]
+    result = dict(probe(request["row"], **arguments))
     print(_RESULT_PREFIX + json.dumps(result, sort_keys=True), flush=True)
     return 0
 
@@ -82,7 +96,8 @@ class DispatchVerification(NamedTuple):
 
     ``status``: ``verified`` (correct, recorded only the expected selection),
     ``unchecked`` (correct, nothing expected), ``wrong_selection`` (correct,
-    dispatched elsewhere) or ``failed`` (the child failed or was unreadable).
+    dispatched elsewhere), ``mismatch`` (output error above ``err_limit``) or
+    ``failed`` (the child failed or was unreadable).
     """
 
     status: str
@@ -163,12 +178,16 @@ def verify_dispatch(
     iters: int,
     timeout: float,
     repository_root: str,
+    err_limit: tuple[float, str] | None = None,
 ) -> DispatchVerification:
     """Run ``row`` in a fresh process and check what it dispatched to.
 
     The child runs from ``repository_root``, so ``import aiter`` resolves to
     the checkout being tuned rather than an installed copy.
-    ``config_file=None`` keeps the caller's config.
+    ``config_file=None`` keeps the caller's config. ``err_limit`` is the
+    largest ``err_ratio`` that passes and its description; the status is
+    ``mismatch`` above it, and when the probe returns no ``err_ratio`` the
+    probe checks the output itself.
     """
     started = time.time()
     descriptor, trace_path = tempfile.mkstemp(prefix="dispatch-trace-", suffix=".jsonl")
@@ -181,7 +200,12 @@ def verify_dispatch(
         )
     environment[DISPATCH_TRACE_ENV] = trace_path
     environment[SELECTION_PROBE_REQUEST_ENV] = json.dumps(
-        {"row": dict(row), "warmup": int(warmup), "iters": int(iters)}
+        {
+            "row": dict(row),
+            "family": family,
+            "warmup": int(warmup),
+            "iters": int(iters),
+        }
     )
     environment["PYTHONPATH"] = os.pathsep.join(
         path for path in (repository_root, os.environ.get("PYTHONPATH", "")) if path
@@ -243,7 +267,22 @@ def verify_dispatch(
         result = json.loads(result_line)
     except ValueError as error:
         return outcome("failed", observed, detail=f"unreadable probe result: {error}")
-    latency_us = result.get("latency_us") if isinstance(result, dict) else None
+    if not isinstance(result, dict):
+        return outcome(
+            "failed", observed, detail=f"unreadable probe result: {result!r}"
+        )
+    err_ratio = result.get("err_ratio")
+    latency_us = result.get("latency_us")
+    if err_limit is not None and err_ratio is not None:
+        limit, limit_desc = err_limit
+        # "not <=" so that a NaN ratio fails.
+        if not (isinstance(err_ratio, (int, float)) and err_ratio <= limit):
+            return outcome(
+                "mismatch",
+                observed,
+                latency_us if _usable_latency(latency_us) else None,
+                f"err_ratio={err_ratio} is above {limit_desc}",
+            )
     if not _usable_latency(latency_us):
         return outcome(
             "failed",

@@ -37,6 +37,8 @@ shapes, and a row's kernelId is the kernel's id in that list.
 
 """
 
+import contextlib
+import functools
 import math
 import re
 import sys
@@ -58,11 +60,21 @@ from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
 )
 from aiter.ops.gemm_op_common import with_mxscale_w_scale_block
 from aiter.ops.shuffle import shuffle_weight
+from aiter.utility import dispatch_verification
 from aiter.utility.base_tuner import GemmCommonTuner
 from aiter.utility.mp_tuner import mp_tuner
 
 TUNED_FILE = "aiter/configs/model_configs/dsv4_a8w8_mxfp8_bpreshuffle_tuned_gemm.csv"
 MXSCALE_TUNED_FILE = "aiter/configs/model_configs/dsv4_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+UNTUNED_FILE = "aiter/configs/a8w8_mxfp8_bpreshuffle_untuned_gemm.csv"
+MXSCALE_UNTUNED_FILE = (
+    "aiter/configs/a8w8_blockscale_mxscale_bpreshuffle_untuned_gemm.csv"
+)
+MXFP8_TABLE = "a8w8_mxfp8_bpreshuffle_tuned_gemm"
+MXSCALE_TABLE = "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm"
+# The selection family of each table is the public op that serves it.
+MXFP8_FAMILY = "gemm_a8w8_mxfp8_bpreshuffle"
+MXSCALE_FAMILY = "gemm_a8w8_blockscale_bpreshuffle"
 # The block of a shape list without a w_scale_block column, and of a tuned
 # table from before the column.
 W_SCALE_BLOCK = "1x32"
@@ -109,6 +121,17 @@ def generate_data(m, n, k, seed, w_scale_block=W_SCALE_BLOCK, device="cuda"):
 
 def run_torch(x_deq, w_deq, dtype=dtypes.bf16):
     return F.linear(x_deq, w_deq).to(dtype)
+
+
+def mxfp8_selection(libtype, kernel_name):
+    """What a tuned row of the mxfp8 table selects."""
+    return {"libtype": libtype, "kernelName": kernel_name}
+
+
+def mxscale_selection(libtype, kernel_name, kernel_id):
+    """What a tuned row of the mxscale table selects. ``kernel_id`` names the
+    backend: "mxfp8" or "bmm" for FlyDSL, a number for OPUS."""
+    return {"libtype": libtype, "kernelName": kernel_name, "kernelId": kernel_id}
 
 
 _OPUS_B_DEFAULTS = (None,) * 4 + tuple(
@@ -699,10 +722,19 @@ def run_gemm_flydsl_gfx1250(x, weight_shuffle, x_scale, w_scale, out, kernel_nam
 
 
 class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
+    SELECTION_PROBE_MODULE = (
+        "csrc.gemm_a8w8_mxfp8_bpreshuffle.gemm_a8w8_mxfp8_bpreshuffle_tune"
+    )
+    _mxscale_table = False
+
+    @property
+    def SELECTION_FAMILY(self):
+        return MXSCALE_FAMILY if self._mxscale_table else MXFP8_FAMILY
+
     ARG_DEFAULTS: ClassVar[dict[str, Any]] = {
         **GemmCommonTuner.ARG_DEFAULTS,
         "tune_file": TUNED_FILE,
-        "untune_file": "aiter/configs/a8w8_mxfp8_bpreshuffle_untuned_gemm.csv",
+        "untune_file": UNTUNED_FILE,
         "errRatio": 0.05,
         "batch": 100,
         "profile_file": "",
@@ -717,6 +749,9 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
                 config_env_name="AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE",
             )
         return defaults
+
+    def table_name(self):
+        return MXSCALE_TABLE if self._mxscale_table else MXFP8_TABLE
 
     def getKernelName(self, kernelId):
         # Pipeline id ranges are disjoint (8-wave ids start at 1_000_000).
@@ -765,6 +800,8 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
         self._mxscale_table = args.mxscale_table
         if self._mxscale_table and args.tune_file == TUNED_FILE:
             args.tune_file = MXSCALE_TUNED_FILE
+        if self._mxscale_table and args.untune_file == UNTUNED_FILE:
+            args.untune_file = MXSCALE_UNTUNED_FILE
         if args.libtype == "opus" and not self._mxscale_table:
             self.parser.error("OPUS tuning requires --mxscale_table")
         super().pre_process(args)
@@ -874,84 +911,17 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
     def calculate(self, results, bpes=(1, 1, 2)):
         return super().calculate(results, bpes=(1, 1, 2))
 
-    def run_config(self, args):
-        from aiter.ops.gemm_op_a8w8 import (
-            gemm_a8w8_blockscale_bpreshuffle,
-            gemm_a8w8_mxfp8_bpreshuffle,
-            get_mxscale_bpreshuffle_config,
-        )
-        from aiter.test_common import checkAllclose, run_perftest
-
-        if self._mxscale_table and self.get_gfx() == "gfx950":
-            configs = (
-                get_mxscale_bpreshuffle_config(
-                    int(row.M),
-                    int(row.N),
-                    int(row.K),
-                    getattr(row, "w_scale_block", W_SCALE_BLOCK),
-                )
-                for row in self.untunedf.itertuples()
-            )
-            ensure_opus_kids_compiled(
-                {
-                    int(config["kernelId"])
-                    for config in configs
-                    if config is not None and config["libtype"] == "opus"
-                },
-                cu_num=self.get_cu_num(),
-            )
-        production_op = (
-            gemm_a8w8_blockscale_bpreshuffle
-            if self._mxscale_table
-            else gemm_a8w8_mxfp8_bpreshuffle
-        )
-        results = []
-        for _, row in self.untunedf.iterrows():
-            m, n, k = int(row["M"]), int(row["N"]), int(row["K"])
-            block = row.get("w_scale_block", W_SCALE_BLOCK)
-            shape = f"({m}, {n}, {k}, {block})"
-            allowed, allowed_desc = self._get_run_config_err_ratio_limit(row, args)
-            try:
-                if not self._mxscale_table and block != W_SCALE_BLOCK:
-                    raise ValueError(
-                        f"{block} production validation requires --mxscale_table"
-                    )
-                data = generate_data(m, n, k, 0, block)
-                if self.get_gfx() == "gfx1250" and block == W_SCALE_BLOCK:
-                    from aiter.ops.shuffle import shuffle_mxfp8fp4_scale
-
-                    data["w_scale"] = shuffle_mxfp8fp4_scale(data["w_scale"])
-                output, us = run_perftest(
-                    production_op,
-                    data["x"],
-                    data["weight_shuffle"],
-                    data["x_scale"],
-                    data["w_scale"],
-                    out=data["out"],
-                    num_warmup=args.warmup,
-                    num_iters=args.iters,
-                )
-                if not math.isfinite(us) or us <= 0:
-                    raise RuntimeError(f"invalid production timing {us}")
-                err = checkAllclose(
-                    run_torch(data["x_deq"], data["w_deq"]),
-                    output,
-                    msg=f"run_config {shape}",
-                    catastrophic_check=True,
-                )
-                status = (
-                    "ok"
-                    if err <= allowed
-                    else f"mismatch:err_ratio={err:.6g}(>{allowed_desc})"
-                )
-                results.append({"shape": shape, "e2e_us": us, "status": status})
-            except Exception as error:  # noqa: BLE001
-                results.append(
-                    {"shape": shape, "e2e_us": -1, "status": f"error:{error}"}
-                )
-            finally:
-                torch.cuda.empty_cache()
-        return results
+    def expected_selection(self, row):
+        """What the probe records for a tuned row. gfx1250 rows of the mxscale
+        table run through branches that record nothing, so they are only run."""
+        libtype = row.get("libtype")
+        if libtype is None or pd.isna(libtype):
+            return None
+        if not self._mxscale_table:
+            return mxfp8_selection(libtype, row["kernelName"])
+        if row.get("gfx") != "gfx950":
+            return None
+        return mxscale_selection(libtype, row["kernelName"], row["kernelId"])
 
     def tune(self, untunedf, tunedf, args):
         gfx = self.get_gfx()
@@ -1174,7 +1144,160 @@ class GemmA8W8MXFP8BpreshuffleTuner(GemmCommonTuner):
         return pd.concat([pd.DataFrame(r) for r in rows], ignore_index=True)
 
 
+def _recorded(family, selection):
+    dispatch_verification.record_selection(family, **selection)
+
+
+@contextlib.contextmanager
+def _recording_backends(family):
+    """Make the op record what it runs, in the probe child only.
+
+    On gfx950 the FlyDSL runner reports the kernel it launches, after its own
+    fallbacks (a 4-wave or 8-wave name it cannot run becomes an mxpsh tile).
+    The batched GEMM and OPUS record the name they are handed. On gfx1250 the
+    mxfp8 table records the row its lookup returns. A row the op drops (an
+    OPUS kernel that does not support the shape, an 8-wave kernel past its
+    bound) is recorded as ``heuristic``. Serving runs the unwrapped functions.
+    """
+    from aiter.ops import gemm_op_a8w8 as op
+
+    mxscale = family == MXSCALE_FAMILY
+    patches = []
+    if not mxscale and op.get_gfx() != "gfx950":
+
+        def recording_config(resolve):
+            @functools.wraps(resolve)
+            def run(*args, **kwargs):
+                result = resolve(*args, **kwargs)
+                libtype, kernel_name, _ = result
+                _recorded(family, mxfp8_selection(libtype, kernel_name))
+                return result
+
+            return run
+
+        patches.append((op, "_get_mxfp8_bpreshuffle_config", recording_config))
+    else:
+        from aiter.ops.flydsl import batched_gemm_a8w8, mxscale_preshuffle_kernels
+
+        def flydsl_selection(kernel_name, kernel_id):
+            if kernel_name is None:
+                return {"libtype": "heuristic"}
+            if mxscale:
+                return mxscale_selection("flydsl", kernel_name, kernel_id)
+            return mxfp8_selection("flydsl", kernel_name)
+
+        def recording_launch(kernel_name):
+            _recorded(family, flydsl_selection(kernel_name, "mxfp8"))
+
+        def recording_bmm(run_bmm):
+            @functools.wraps(run_bmm)
+            def run(*args, kernel_name=None, **kwargs):
+                _recorded(family, flydsl_selection(kernel_name, "bmm"))
+                return run_bmm(*args, kernel_name=kernel_name, **kwargs)
+
+            return run
+
+        patches += [
+            (
+                mxscale_preshuffle_kernels,
+                "launch_observer",
+                lambda _unset: recording_launch,
+            ),
+            (batched_gemm_a8w8, "run_bmm_a8w8_mxfp8", recording_bmm),
+        ]
+        if mxscale:
+            from aiter.ops import opus
+
+            def recording_opus(run_opus):
+                @functools.wraps(run_opus)
+                def run(*args, kid, **kwargs):
+                    from csrc.opus_gemm.opus_gemm_common import get_kernel_instance
+
+                    instance = get_kernel_instance(
+                        op.get_gfx(),
+                        "a8w8_blockscale_bpreshuffle",
+                        int(kid),
+                        cu_num=op.get_cu_num(),
+                    )
+                    _recorded(
+                        family, mxscale_selection("opus", instance.name, int(kid))
+                    )
+                    return run_opus(*args, kid=kid, **kwargs)
+
+                return run
+
+            patches.append((opus, "opus_gemm", recording_opus))
+    originals = [(module, name, getattr(module, name)) for module, name, _ in patches]
+    for module, name, wrap in patches:
+        setattr(module, name, wrap(getattr(module, name)))
+    try:
+        yield
+    finally:
+        for module, name, original in originals:
+            setattr(module, name, original)
+
+
+LARGE_SHAPE_BYTES = 1 << 30
+
+
+def probe_rotate_args(tensors):
+    """run_perftest copies the operands to defeat the cache, up to the free
+    memory of the GPU. A shape above LARGE_SHAPE_BYTES runs on one copy. 0
+    lets run_perftest choose."""
+    nbytes = sum(t.numel() * t.element_size() for t in tensors)
+    return 1 if nbytes > LARGE_SHAPE_BYTES else 0
+
+
+def selection_probe(row, warmup, iters, family):
+    """The child side of verify_dispatch: run one row through the public op as
+    serving does, and time it. One call with the backends wrapped records the
+    selection; the timed calls run the unwrapped op. The parent compares
+    ``err_ratio`` with its limit."""
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+    from aiter.ops.gemm_op_a8w8 import (
+        gemm_a8w8_blockscale_bpreshuffle,
+        gemm_a8w8_mxfp8_bpreshuffle,
+    )
+    from aiter.test_common import checkAllclose, run_perftest
+
+    if family not in (MXFP8_FAMILY, MXSCALE_FAMILY):
+        raise ValueError(f"no MX GEMM probe for family {family!r}")
+    mxscale = family == MXSCALE_FAMILY
+    m, n, k = (int(row[key]) for key in ("M", "N", "K"))
+    block = str(row.get("w_scale_block", W_SCALE_BLOCK))
+    if not mxscale and block != W_SCALE_BLOCK:
+        raise ValueError(f"{block} production validation requires --mxscale_table")
+    if row.get("libtype") == "opus":
+        ensure_opus_kids_compiled({int(row["kernelId"])}, cu_num=get_cu_num())
+    data = generate_data(m, n, k, 0, block)
+    if get_gfx_runtime() == "gfx1250" and block == W_SCALE_BLOCK:
+        from aiter.ops.shuffle import shuffle_mxfp8fp4_scale
+
+        data["w_scale"] = shuffle_mxfp8fp4_scale(data["w_scale"])
+    op = gemm_a8w8_blockscale_bpreshuffle if mxscale else gemm_a8w8_mxfp8_bpreshuffle
+    operands = (data["x"], data["weight_shuffle"], data["x_scale"], data["w_scale"])
+    with _recording_backends(family):
+        op(*operands, out=data["out"])
+    output, latency_us = run_perftest(
+        op,
+        *operands,
+        out=data["out"],
+        num_warmup=int(warmup),
+        num_iters=int(iters),
+        num_rotate_args=probe_rotate_args((*operands, data["out"])),
+    )
+    err_ratio = checkAllclose(
+        run_torch(data["x_deq"], data["w_deq"]),
+        output,
+        msg=f"selection probe ({m}, {n}, {k}, {block})",
+        catastrophic_check=True,
+    )
+    return {"latency_us": float(latency_us), "err_ratio": float(err_ratio)}
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == [dispatch_verification.SELECTION_PROBE_FLAG]:
+        raise SystemExit(dispatch_verification.run_selection_probe(selection_probe))
     key = ["gfx", "cu_num", "M", "N", "K", "w_scale_block"]
     resultList = [
         "libtype",

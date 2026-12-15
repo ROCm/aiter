@@ -12,11 +12,13 @@ Minimal test suite for validating the aiter tuning infrastructure.
 | `test_compare_logic.py` | 1 | No | Compare/update_improved: `_build_compare_update_plan`, `_merge_compare_filtered_results`, auto-select removal, stale rows retuned |
 | `test_mp_tuner_logic.py` | 1 | No | `mp_tuner` polling: timeout, AcceleratorError, KeyError, pool restart, resubmitting a faulted group's remaining candidates, fault detection by type or failing synchronize |
 | `test_mp_tuner_fault.py` | 2 | Yes | `mp_tuner` when a candidate faults, kills its worker, or fails preparing inputs: only that candidate fails, for untyped and `return_status` callers |
-| `test_dispatch_verification.py` | 1 | No | `dispatch_verification` against a stub family: verified, wrong selection, wrong output, unchecked, other-GPU rows; `TunerCommon.run_config` against the config file's row, unchecked-row warning, model_configs merge |
+| `test_dispatch_verification.py` | 1 | No | `dispatch_verification` against a stub family: verified, wrong selection, mismatch (parent-side error limit), wrong output, unchecked, other-GPU rows; the probe request (family, at least 2 iterations); `TunerCommon.run_config` against the config file's row, the `RUN_CONFIG_RESULT` line, exit code 1 on a failed row, unchecked-row warning, model_configs merge |
+| `test_a16w16_tuner_contract.py` | 1 | No (two tests use a GPU when present) | A16W16 tuning contract: both wrappers exit non-zero on a failed tune, `selection_of` equals what a tuned row names for every shipped row, the probe child records the dispatch and the serving path does not, the OPUS tuner keeps the 0.05 `errRatio` |
+| `test_mx_gemm_tuner_contract.py` | 1 | No | MX GEMM tuner (`a8w8_mxfp8_bpreshuffle` and `a8w8_blockscale_mxscale_bpreshuffle`): `expected_selection` per table, the probe records the same selection for every row of the shipped CSVs, `--run_config` of a mixed gfx950 and gfx1250 table, `--compare` merges the model files of its own table, `selection_probe` on stubbed runners |
 | `test_online_tune.py` | 1 | No | `AITER_ONLINE_TUNE` decision logic, `mp_lock` synchronization, MainFunc CSV write, cfg_2stages reload |
 | `test_tune_pipeline.py` | 2 | Yes | End-to-end: run each tuner on small shapes (mp=1 + mp=default), verify output CSV; `--compare --update_improved`; `AITER_ONLINE_TUNE` e2e |
 | `test_asm_splitk_guard.py` | 1 | No | `GemmTuner.asm_gemm_all_solutions` SplitK semaphore grid guard |
-| `test_run_config.py` | 2 | Yes | Run --run_config on ALL existing tuned CSVs (configs + model_configs) |
+| `test_run_config.py` | 2 | Yes | Run --run_config on the existing tuned CSVs (configs + model_configs). `test_csrc_bf16` runs a fixed-seed sample of 3 rows per backend. `TUNE_TEST_FULL=1` runs every row. The sample helper has CPU tests. |
 
 ## CI coverage
 
@@ -71,6 +73,7 @@ python3 -m unittest op_tests.tuning_tests.test_csv_validation \
   op_tests.tuning_tests.test_mp_tuner_logic \
   op_tests.tuning_tests.test_arch_resolution \
   op_tests.tuning_tests.test_mixed_mxfp_tuning \
+  op_tests.tuning_tests.test_mx_gemm_tuner_contract \
   op_tests.tuning_tests.test_online_tune -v
 python3 -m pytest op_tests/tuning_tests/test_fhmoe_tuner.py -v
 

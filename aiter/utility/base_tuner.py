@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import json
 import math
 import os
 import shutil
@@ -25,6 +26,8 @@ from aiter.utility.selection_policy import LATENCY, make_policy, use_policy
 _REPOSITORY_ROOT = str(Path(__file__).resolve().parents[2])
 
 INVALID_TIME = -1
+
+RUN_CONFIG_RESULT_PREFIX = "RUN_CONFIG_RESULT "
 
 # A launch that misses a FlyDSL AOT entry builds it, for later processes: not
 # for the candidate configs a tuner tries, of which one or none is kept.
@@ -829,6 +832,16 @@ class TunerCommon:
         tunedf = self._drop_superseded_rows(tunedf, dedup_keys)
         _write_csv_atomic(tunedf, tune_file, index=False)
 
+    def _sort_output(self, args, output_file):
+        """Sort ``output_file``, unless the run cannot have changed it. A
+        ``--compare`` run without ``--update_improved`` writes its results to a
+        candidate file, so the shipped table stays as it is."""
+        if getattr(args, "compare", False) and not getattr(
+            args, "update_improved", False
+        ):
+            return
+        self.sortResults(output_file, args.sort, self.sort_keys)
+
     def _drop_superseded_rows(
         self, tunedf: "pd.DataFrame", dedup_keys: "list[str]"
     ) -> "pd.DataFrame":
@@ -969,6 +982,11 @@ class TunerCommon:
     # have a row, and removes a row auto-select beats.
     COMPARE_AUTOSELECT: ClassVar[bool] = False
     _substituted_config: str | None = None
+    # The tuned table that ``_substituted_config`` stands in for in a compare
+    # run: the ``-o`` table. A probe must not read it next to its own copy.
+    _replaced_table: str | None = None
+    _probe_copy_dir: str | None = None
+    _probe_copies: dict[str, str] | None = None
 
     def lookup_key(self, row) -> tuple:
         """The key a tuned row is found by. Override to canonicalize."""
@@ -1024,21 +1042,64 @@ class TunerCommon:
             iters=args.iters,
             timeout=args.timeout,
             repository_root=_REPOSITORY_ROOT,
+            err_limit=self._get_run_config_err_ratio_limit(row, args),
         )
+
+    def table_name(self) -> str:
+        """The tuned table this run serves, as ``model_config_files`` names it.
+        A tuner that serves more than one table overrides this."""
+        default = self.get_arg_defaults().get("tune_file", "")
+        return os.path.splitext(os.path.basename(default))[0]
+
+    def _probe_copy(self, path):
+        """A temporary copy of ``path``. The loader rewrites a source file to
+        remove duplicate shapes. A probe reads copies, so it cannot change a
+        source table."""
+        if self._probe_copies is None:
+            self._probe_copies = {}
+        key = os.path.realpath(path)
+        if key not in self._probe_copies:
+            if self._probe_copy_dir is None:
+                self._probe_copy_dir = tempfile.mkdtemp(prefix="aiter-probe-")
+            copy = os.path.join(self._probe_copy_dir, os.path.basename(path))
+            shutil.copyfile(path, copy)
+            self._probe_copies[key] = copy
+        return self._probe_copies[key]
+
+    def _drop_probe_copies(self):
+        if self._probe_copy_dir is not None:
+            shutil.rmtree(self._probe_copy_dir, ignore_errors=True)
+        self._probe_copy_dir = None
+        self._probe_copies = None
 
     def _with_model_configs(self, config_file):
         """``config_file`` plus the model_configs CSVs serving merges with the
         family's default table, so a duplicate shape fails here as it would
         there. Only a table the tuner wrote and times itself stands in for the
         default table; a file the user names, in the config variable or with
-        ``--run_config``, is read as given, as serving reads it."""
-        default = self.ARG_DEFAULTS.get("tune_file", "")
-        name = os.path.splitext(os.path.basename(default))[0]
+        ``--run_config``, is read as given, as serving reads it.
+
+        A compare run gives the probe copies of the source tables and never a
+        source table. The candidate replaces the ``-o`` table. The loader
+        removes duplicate shapes from the files it reads, so a copy takes that
+        cleanup and a source table never changes."""
+        name = self.table_name()
         if not config_file or not name or config_file != self._substituted_config:
             return config_file
+        sources = {os.path.realpath(p): p for p in model_config_files(name)}
         own = os.path.realpath(config_file)
-        extra = [p for p in model_config_files(name) if os.path.realpath(p) != own]
-        return os.pathsep.join([config_file, *extra])
+        replaced = self._replaced_table and os.path.realpath(self._replaced_table)
+        extra = [
+            self._probe_copy(path)
+            for real, path in sources.items()
+            if real not in (own, replaced)
+        ]
+        head = (
+            self._probe_copy(config_file)
+            if own in sources or own == replaced
+            else config_file
+        )
+        return os.pathsep.join([head, *extra])
 
     def _live_hardware(self):
         return {
@@ -1098,16 +1159,20 @@ class TunerCommon:
             ):
                 unchecked_rows += 1
             if stale:
-                status = f"error: stale: {stale}"
+                code, status = "stale", f"error: stale: {stale}"
             elif passed:
-                status = "ok"
+                code, status = verification.status, "ok"
+            elif verification.status == "mismatch":
+                code, status = "mismatch", f"mismatch: {verification.detail}"
             else:
-                status = f"error: {verification.status}: {verification.detail}"
+                code = verification.status
+                status = f"error: {code}: {verification.detail}"
             results.append(
                 {
                     "shape": str(tuple(shape[key] for key in self.keys)),
                     "e2e_us": verification.latency_us if passed else -1,
                     "status": status,
+                    "code": code,
                     "selection": "; ".join(
                         ",".join(f"{k}={v}" for k, v in sorted(observed.items()))
                         for observed in (verification.observed if verification else [])
@@ -1162,6 +1227,7 @@ class TunerCommon:
     def _restore_config_env(self, env_name, old_val, old_rebuild=0):
         """Restore the config env var and AITER_REBUILD to original values."""
         self._substituted_config = None
+        self._drop_probe_copies()
         if env_name is None:
             return
         if old_val is None:
@@ -1196,6 +1262,43 @@ class TunerCommon:
             return "UNKNOWN", ""
         return status.upper(), ""
 
+    def _failed_rows(self, results) -> int:
+        """How many rows the table shows as ERROR or MISMATCH."""
+        return sum(
+            self._split_benchmark_status(result.get("status"))[0]
+            in ("ERROR", "MISMATCH")
+            for result in results
+        )
+
+    def _report_run_config(self, results) -> int:
+        """Print one ``RUN_CONFIG_RESULT {json}`` line and return how many rows
+        failed. ``counts`` has one entry per typed status (``verified``,
+        ``unchecked``, ``wrong_selection``, ``mismatch``, ``failed``, ``stale``,
+        or ``ok`` from a family without a probe). A failed row is one the table
+        shows as ERROR or MISMATCH."""
+        counts: dict[str, int] = {}
+        failures = []
+        for result in results:
+            summary, detail = self._split_benchmark_status(result.get("status"))
+            code = result.get("code") or {"ERROR": "failed"}.get(
+                summary, summary.lower()
+            )
+            counts[code] = counts.get(code, 0) + 1
+            if summary in ("ERROR", "MISMATCH"):
+                failures.append(
+                    {
+                        "shape": result.get("shape", ""),
+                        "code": code,
+                        "detail": detail[:500],
+                    }
+                )
+        print(
+            RUN_CONFIG_RESULT_PREFIX
+            + json.dumps({"counts": counts, "failures": failures}, sort_keys=True),
+            flush=True,
+        )
+        return len(failures)
+
     # Margin added to CSV observed errRatio to absorb seed/run-to-run variance.
     _ERR_RATIO_MARGIN = 0.05
 
@@ -1206,7 +1309,7 @@ class TunerCommon:
 
         Tuned CSVs store the observed error ratio at tuning time, which may
         have been measured with a different random seed. Adding a small margin
-        (default 4%) absorbs the run-to-run variance so that run_config does
+        (0.05) absorbs the run-to-run variance so that run_config does
         not falsely flag kernels whose error fluctuates slightly across seeds.
         """
         default_limit = float(
@@ -2025,6 +2128,7 @@ class TunerCommon:
 
         print(self.untunedf)
         output_file = self.get_out_file(args.tune_file)
+        self._replaced_table = output_file if getattr(args, "compare", False) else None
         if args.verbose:
             logger.info(f"args: {args}")
 
@@ -2032,6 +2136,7 @@ class TunerCommon:
         if args.run_config:
             if self.untunedf.empty:
                 logger.info("No shapes to benchmark, nothing to run")
+                self._report_run_config([])
                 return pd.DataFrame()
             if run_config_file:
                 defaults = self.get_arg_defaults()
@@ -2055,6 +2160,10 @@ class TunerCommon:
                 )
                 results = self.run_config(args)
                 self._print_benchmark_results("Benchmark (default)", results)
+            failed = self._report_run_config(results)
+            if failed:
+                logger.error(f"--run_config: {failed} of {len(results)} rows failed")
+                sys.exit(1)
             return self.tunedf if self.tunedf is not None else pd.DataFrame()
 
         # Only include batches that fully completed compare+update in the final summary.
@@ -2064,7 +2173,7 @@ class TunerCommon:
 
         if len(self.untunedf) == 0:
             # self.update_tflops_bw(args.tune_file)
-            self.sortResults(output_file, args.sort, self.sort_keys)
+            self._sort_output(args, output_file)
             logger.info(
                 f"no shapes to be tuned, skip tuning, tuned file is {args.tune_file}"
             )
@@ -2154,7 +2263,7 @@ class TunerCommon:
                         f"tune result is none or all shape is tuned in {args.tune_file}!"
                     )
             if os.path.exists(output_file):
-                self.sortResults(output_file, args.sort, self.sort_keys)
+                self._sort_output(args, output_file)
         except KeyboardInterrupt:
             tuning_status = "Interrupted"
             logger.error(
@@ -2198,6 +2307,13 @@ class TunerCommon:
             # counted as tuned.
             if tuning_status != "Finished":
                 logger.error(f"tuning {tuning_status.lower()}; exiting nonzero")
+                sys.exit(1)
+            failed = self._failed_rows(completed_post_tune_results)
+            if failed:
+                logger.error(
+                    f"--compare: the post-tune probe failed for {failed} of "
+                    f"{len(completed_post_tune_results)} rows; exiting nonzero"
+                )
                 sys.exit(1)
 
 
