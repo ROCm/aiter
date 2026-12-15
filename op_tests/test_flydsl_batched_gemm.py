@@ -92,6 +92,20 @@ RAGGED_K_CASES = (
     (2, 300, 1024, 576, "flydsl_bmm_mxfp8_mfma_t64x32x128_w4x1_nb2_sk5"),
     (2, 64, 1024, 352, "flydsl_bmm_mxfp8_mfma_t16x32x128_w1x1_nb2_sk3"),
 )
+# gfx950 bmm persistent (_pst<p>: p whole tiles a workgroup on 256 CUs, the next
+# tile's loads issued under the current one's last K steps), and the same names
+# where the grid is not whole, which run one tile a workgroup: P=2 with B in
+# registers (wq_b at c2048, M 481..640), P=4 with B through LDS, a padded-M
+# lookup (M=400) and batch 2.
+PST2 = "flydsl_bmm_mxfp8_mfma_t160x256x128_w1x4_nb3_sk1_bd2_xcd8_pst2"
+PST4 = "flydsl_bmm_mxfp8_mfma_t128x128x128_w1x4_nb2_sk1_xcd_pst4"
+PERSIST_CASES = (
+    (1, 590, 32768, 1280, PST2),
+    (1, 640, 32768, 1280, PST2),
+    (1, 480, 32768, 1280, PST4),
+    (1, 400, 32768, 1280, PST2),
+    (2, 640, 4096, 1280, PST2),
+)
 # Archs whose a8w8 mxfp8_32 batched GEMM also runs the compute kernel.
 COMPUTE_GFX = ["gfx1250", "gfx1250-strict"]
 # (b, m, n, k, kernelName): ragged M, persistent N tiles with and without the
@@ -457,7 +471,7 @@ def test_batched_gemm_a8w8_compute(b, m, n, k, kernel_name, dtype=dtypes.bf16):
     """The 32x32 batched GEMM on an explicit kernelName (None: the heuristic's);
     the output starts as NaN and every batch is checked against its own
     dequantized reference. Runs gfx1250's COMPUTE_CASES and gfx950's
-    RAGGED_K_CASES."""
+    RAGGED_K_CASES and PERSIST_CASES."""
     torch.manual_seed(SEED)
     x8, xs8 = quant_act_e8m0(blockwise_randn(m, b, k, dtype=dtype), 32)
     w = blockwise_randn(b, n, k, dtype=dtype)
@@ -493,6 +507,32 @@ def test_batched_gemm_a8w8_compute(b, m, n, k, kernel_name, dtype=dtypes.bf16):
         "compute TB/s": nbytes / us / 1e6,
         "compute err": err,
     }
+
+
+def test_persist_dispatch():
+    """A _pst<p> name launches persistent exactly where every one of 256 CUs
+    gets p whole tiles of a batch-1 bf16 GEMM, and its one-tile config
+    elsewhere (another M through a padded lookup, batch 2, fused quant, a
+    different CU count). A ``_pst<p>_npl`` name keeps ``_npl`` (no kernarg
+    preload) on both."""
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops.flydsl import batched_gemm_a8w8_gfx950 as bmm_gfx950
+
+    on_256 = get_cu_num() == 256
+    for npl in ("", "_npl"):
+        name = PST2 + npl
+        plain = PST2[: PST2.rindex("_pst")] + npl
+        for b, m, n, fuse, persistent in (
+            (1, 481, 32768, False, on_256),
+            (1, 640, 32768, False, on_256),
+            (1, 480, 32768, False, False),  # 3 x 128 tiles
+            (1, 641, 32768, False, False),  # 5 x 128 tiles
+            (2, 640, 16384, False, False),  # 512 tiles over two batches
+            (1, 640, 32768, True, False),
+        ):
+            got = bmm_gfx950._persist_fallback(name, b, m, n, fuse)
+            assert got == (name if persistent else plain), (b, m, n, fuse, got)
+            assert bmm_gfx950.kernarg_preload(got) == (not npl), got
 
 
 def test_compute_operand_guards():
@@ -693,6 +733,147 @@ def test_compute_switch_penalty(
     }
 
 
+@benchmark()
+def test_batched_gemm_a8w8_fused_tuned(b, m, n, k, kernel_name, w_scale_block="32x32"):
+    """The public fused entry must use an eligible injected compute row.
+
+    Check GEMM against a per-batch dequantized FP32 reference, then require
+    exact FP8 and E8M0 bytes versus quantizing that kernel's BF16 output.
+    """
+    from unittest.mock import patch
+
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops import batched_gemm_op_a8w8 as ops
+
+    assert w_scale_block in ("1x32", "32x32")
+    torch.manual_seed(SEED)
+    x8, xs8 = quant_act_e8m0(blockwise_randn(m, b, k, dtype=dtypes.bf16), 32)
+    w = blockwise_randn(b, n, k, dtype=dtypes.bf16)
+    w *= torch.exp2(torch.arange(b) % 4 - 1.0).to(dtypes.bf16)[:, None, None]
+    w8, ws8 = quant_weight_e8m0(w, 32, 32)
+    w_shuf = shuffle_weight(w8)
+    w_scale = ws8 if w_scale_block == "32x32" else expand_32x32_to_n32k4(ws8)
+
+    y_bf16 = torch.full((m, b, n), float("nan"), dtype=dtypes.bf16)
+    run_bmm_a8w8_mxfp8(x8, w_shuf, xs8, w_scale, y_bf16, kernel_name=kernel_name)
+    assert torch.isfinite(y_bf16).all(), "unwritten or non-finite BF16 output"
+    x_scale = torch.exp2(xs8.to(dtypes.fp32) - 127).repeat_interleave(32, -1)
+    w_dequant_scale = torch.exp2(ws8.to(dtypes.fp32) - 127)
+    w_dequant_scale = w_dequant_scale.repeat_interleave(32, -2).repeat_interleave(
+        32, -1
+    )
+    ref = torch.einsum(
+        "mbk,bnk->mbn",
+        x8.to(dtypes.fp32) * x_scale,
+        w8.to(dtypes.fp32) * w_dequant_scale,
+    )
+    gemm_errors = []
+    for batch in range(b):
+        err = checkAllclose(
+            ref[:, batch],
+            y_bf16[:, batch].to(dtypes.fp32),
+            rtol=1e-2,
+            atol=1e-2,
+            tol_err_ratio=0.01,
+            msg=f"fused tuned M={m} batch {batch} GEMM",
+        )
+        assert err <= 0.01, f"batch {batch} GEMM mismatch ratio {err}"
+        gemm_errors.append(err)
+    qref, sref = atom_quantize_fp8(y_bf16.view(m, b * n))
+
+    cfg = {"libtype": "flydsl", "kernelName": kernel_name}
+    ops._fused_quant_tuned_kernel.cache_clear()
+    try:
+        with patch.object(ops, "lookup_mxscale_bmm_config", return_value=cfg):
+            assert (
+                ops._fused_quant_tuned_kernel(
+                    b, m, n, k, w_scale_block, get_gfx_runtime(), get_cu_num()
+                )
+                == kernel_name
+            ), "fused entry discarded the eligible compute row"
+            (y8, yscale), us = run_perftest(
+                ops.batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant,
+                x8,
+                w_shuf,
+                xs8,
+                w_scale,
+            )
+    finally:
+        ops._fused_quant_tuned_kernel.cache_clear()
+
+    errors = {}
+    for label, expected, actual in (
+        ("fp8", qref, y8.view(m, b * n)),
+        ("scale", sref, yscale),
+    ):
+        err = checkAllclose(
+            expected.view(torch.uint8).to(dtypes.fp32),
+            actual.view(torch.uint8).to(dtypes.fp32),
+            rtol=0,
+            atol=0,
+            msg=f"fused tuned M={m} {label} bytes",
+        )
+        assert err == 0, f"{label} mismatch ratio {err}"
+        errors[label] = err
+    nbytes = (
+        m * b * k
+        + b * n * k
+        + xs8.numel()
+        + w_scale.numel()
+        + y8.numel()
+        + yscale.numel()
+    )
+    return {
+        "gfx": get_gfx_runtime(),
+        "fused us": us,
+        "fused TFLOPS": 2 * b * m * n * k / us / 1e6,
+        "fused TB/s": nbytes / us / 1e6,
+        "GEMM err": max(gemm_errors),
+        "FP8 err": errors["fp8"],
+        "scale err": errors["scale"],
+    }
+
+
+# Inject tuned DSV4.1 compute rows instead of depending on CSV contents. M is
+# the token-row count; include each tuning interval's lower end. At M 1153 and
+# 1216 the t256x256 cluster_m 3 row has 5 M-tiles, so it launches with
+# cluster_m 1; at M 1409 and 1472 the cluster_m 2 row has 6 and launches with 2.
+FUSED_TUNED_CASES = tuple(
+    (8, m, 1024, 4096, name)
+    for ms, name in (
+        (
+            (481, 512),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t128x128x128_mw2_nw2_nb4_sk1_cm2_cn4"
+            ),
+        ),
+        (
+            (993, 1024),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t128x256x128_mw2_nw2_nb3_sk1_cm4_cn2"
+            ),
+        ),
+        (
+            (1153, 1216),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t256x256x128_mw2_nw2_nb2_sk1_cm3_cn2"
+            ),
+        ),
+        (
+            (1409, 1472),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn1"
+            ),
+        ),
+    )
+    for m in ms
+)
+
+
 def summarize(title: str, rows: list) -> None:
     df = pd.DataFrame(rows)
     aiter.logger.info("%s (markdown):\n%s", title, df.to_markdown(index=False))
@@ -770,6 +951,10 @@ def main():
             "compute kernels run alternately vs back to back",
             [test_compute_switch_penalty(*case) for case in SWITCH_CASES],
         )
+        summarize(
+            "fused-quant entry on injected tuned compute rows",
+            [test_batched_gemm_a8w8_fused_tuned(*case) for case in FUSED_TUNED_CASES],
+        )
 
     if epilogue_only:
         shapes = (
@@ -799,6 +984,11 @@ def main():
         summarize(
             "gfx950 bmm on a ragged K vs its dequantized reference",
             [test_batched_gemm_a8w8_compute(*case) for case in RAGGED_K_CASES],
+        )
+        test_persist_dispatch()
+        summarize(
+            "gfx950 persistent bmm (_pst) vs its dequantized reference",
+            [test_batched_gemm_a8w8_compute(*case) for case in PERSIST_CASES],
         )
 
     if arch in ("gfx1250", "gfx950"):
