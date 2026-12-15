@@ -1226,32 +1226,36 @@ class FlyDSLAotCache:
     def _load(self, key, make_exe, args):
         """The kernel of ``key``, after any warm-up a miss asks for (run
         outside this cache's lock)."""
-        self._warm_up_miss(key, args)
+        found = self._warm_up_miss(key, args)
         with self._lock:
             kernel = self._mem.get(key)
             if kernel is None:
-                kernel = self._kernel(key, make_exe, args)
+                kernel = self._kernel(key, make_exe, args, found)
                 if kernel is not None:
                     self._mem[key] = kernel
         return kernel
 
-    def _warm_up_miss(self, key, args) -> None:
+    def _warm_up_miss(self, key, args):
         """On a disk miss, run this cache's module warm-up and the warm-up
-        of the entry call the launch is inside of. Nothing raises."""
+        of the entry call the launch is inside of. Returns (digest, entry)
+        when the entry is on disk without the call's warm-up, for
+        ``_resolve`` not to look it up again; else None. Nothing raises."""
         if _MODE == "0" or _load_module is None or self._jit_only or _prebuilding():
-            return
+            return None
         try:
             digest = self._disk_key(key, args)
             out_dir = self.directory()
-            if self._find(out_dir, digest, args) is not None:
-                return
-            if self._warm_up() and self._find(out_dir, digest, args) is not None:
-                return
+            found = self._find(out_dir, digest, args)
+            if found is None and self._warm_up():
+                found = self._find(out_dir, digest, args)
+            if found is not None:
+                return digest, found
         except Exception:  # noqa: BLE001  _resolve meets it again
-            return
+            return None
         from .call_warm_up import warm_up_launch
 
         warm_up_launch()
+        return None
 
     def preload(self, key, make_exe, *args):
         """Load the entry for ``key`` into this process without launching it,
@@ -1325,7 +1329,7 @@ class FlyDSLAotCache:
                 jit = self._jit[key] = _JitKernel(make_exe(), key)
         jit(*args)
 
-    def _kernel(self, key, make_exe, args):
+    def _kernel(self, key, make_exe, args, found=None):
         if _MODE == "0":
             return _JitKernel(make_exe(), key)
         if _load_module is None or self._jit_only:
@@ -1342,7 +1346,7 @@ class FlyDSLAotCache:
                 )
             return _JitKernel(make_exe(), key)
         try:
-            return self._resolve(key, make_exe, args)
+            return self._resolve(key, make_exe, args, found)
         except _NoExport:
             # e.g. an AOT replay that only identifies the kernels a call
             # requests: the JIT path's compile-only launch is what it watches.
@@ -1380,19 +1384,23 @@ class FlyDSLAotCache:
                 _export_failures.append(f"{self.name} {key!r}: {e}")
             return _JitKernel(make_exe(), key)
 
-    def _resolve(self, key, make_exe, args):
+    def _resolve(self, key, make_exe, args, known=None):
         """Load the entry for ``key`` from disk.
 
         A hit reads only the object, its sidecar and the declared sources; it
         never calls ``make_exe``, whose factory runs FlyDSL's AST rewrite.
         A miss builds the entry: always in a prebuild, and at a launch unless
         ``_runtime_build_refused`` says why not, raising ``_Miss`` then.
+        ``known`` is (digest, entry) that ``_warm_up_miss`` found on disk.
         """
-        digest = self._disk_key(key, args)
-        sym = f"fly_{self.name}_{digest[:16]}"
         out_dir = self.directory()
         prebuild = _prebuilding()
-        found = self._find(out_dir, digest, args)
+        if known is not None:
+            digest, found = known
+        else:
+            digest = self._disk_key(key, args)
+            found = self._find(out_dir, digest, args)
+        sym = f"fly_{self.name}_{digest[:16]}"
         if found is not None and prebuild and not _is_object(found.with_suffix(".o")):
             found = None  # truncated or foreign: built again below
         if found is None:

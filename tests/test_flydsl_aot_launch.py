@@ -110,7 +110,7 @@ def test_specialization_key_the_cache_cannot_key_runs_the_jit(monkeypatch):
     # The real launch, as far as the disk key: nothing is built or loaded.
     resolved = []
 
-    def resolve(self, key, make_exe, args):
+    def resolve(self, key, make_exe, args, known=None):
         self._disk_key(key, args)
         resolved.append(key)
         return lambda *a: None
@@ -140,7 +140,7 @@ def test_binding_keeps_the_loaded_kernel_until_the_cache_is_invalidated(monkeypa
 
     ran, resolved = [], []
 
-    def resolve(self, key, make_exe, args):
+    def resolve(self, key, make_exe, args, known=None):
         resolved.append(key)
         return lambda *a: ran.append((key, a))
 
@@ -401,7 +401,7 @@ def test_compile_hook_that_only_identifies_kernels_is_not_a_verify_failure(
         made.append(1)
         return _Launcher()
 
-    def no_export(self, key, make_exe, args):
+    def no_export(self, key, make_exe, args, known=None):
         raise aot_cache._NoExport("flyc.compile returned no function to export")
 
     # An AOT replay that only identifies kernels stops flyc.compile: nothing
@@ -410,7 +410,7 @@ def test_compile_hook_that_only_identifies_kernels_is_not_a_verify_failure(
     assert isinstance(cache._kernel(("k",), make_exe, ()), aot_cache._JitKernel)
     assert made == [1]
 
-    def export_failed(self, key, make_exe, args):
+    def export_failed(self, key, make_exe, args, known=None):
         raise RuntimeError("export failed")
 
     # A real export failure still fails under verify.
@@ -531,6 +531,26 @@ def test_a_launch_that_misses_looks_again_after_its_cache_s_warm_up(
     # A key the replay does not cover is built at its launch, without another.
     cache._load(("other",), _make_exe, ())
     assert asked == ["a_module"] and cache._builds == 2
+
+
+def test_a_first_launch_that_finds_its_entry_keys_it_once(monkeypatch, tmp_path):
+    """The lookup before the warm-up hands what it found to the load."""
+    from aiter.aot.flydsl import aot_cache
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_keyed_once")
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    cache._resolve(("k",), _make_exe, ())  # a prebuild
+    monkeypatch.delenv("COMPILE_ONLY")
+    keyed, found = [], []
+    disk_key, find = aot_cache.FlyDSLAotCache._disk_key, cache._find
+    monkeypatch.setattr(
+        aot_cache.FlyDSLAotCache,
+        "_disk_key",
+        lambda self, key, args: (keyed.append(key), disk_key(self, key, args))[1],
+    )
+    monkeypatch.setattr(cache, "_find", lambda *a: (found.append(a[1]), find(*a))[1])
+    cache._load(("k",), _make_exe, ())
+    assert keyed == [("k",)] and len(found) == 1 and cache._builds == 1
 
 
 def test_launch_without_an_entry_builds_it_unless_a_source_changed(

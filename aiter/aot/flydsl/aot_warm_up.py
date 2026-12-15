@@ -281,7 +281,7 @@ def _sources() -> tuple:
 _MAX_DEP_STAMPS = 8
 
 
-def _file_digest(path: str) -> str | None:
+def _read_digest(path: str) -> str | None:
     try:
         with open(path, "rb") as f:
             return hashlib.sha256(f.read()).hexdigest()
@@ -289,7 +289,27 @@ def _file_digest(path: str) -> str | None:
         return None
 
 
-_source_digest = functools.cache(_file_digest)  # as this process first saw it
+_source_digest = functools.cache(_read_digest)  # as this process first saw it
+# (path, size, mtime_ns) -> digest: a stamp check hashes a table again only
+# once the file changed.
+_digests: dict = {}
+_MAX_DIGESTS = 1024
+
+
+def _file_digest(path: str) -> str | None:
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    key = (path, stat.st_size, stat.st_mtime_ns)
+    digest = _digests.get(key)
+    if digest is None:
+        digest = _read_digest(path)
+        if digest is not None:
+            if len(_digests) >= _MAX_DIGESTS:
+                _digests.clear()
+            _digests[key] = digest
+    return digest
 
 
 def imported_sources() -> list:

@@ -533,8 +533,8 @@ def _stamp_of(signature: CallSignature) -> Path:
 
 
 def _pending(signature: CallSignature):
-    """(outcome without a replay, stamp or None), or (stamp, arch, cu) of
-    the replay to run."""
+    """(outcome without a replay, the variables a valid stamp holds under),
+    or (stamp, arch, cu) of the replay to run."""
     from aiter.jit.utils.build_targets import base_gfx_arch
 
     from . import aot_warm_up
@@ -543,7 +543,7 @@ def _pending(signature: CallSignature):
     what = f"{signature.entry} {signature.digest()}"
     device = aot_warm_up._replay_device(what)
     if not isinstance(device, tuple):
-        return device, None
+        return device, ()
     arch, cu = device
     called = dict(signature.device)
     if called and (
@@ -559,10 +559,10 @@ def _pending(signature: CallSignature):
                 f"CUs, the current device a {arch} with {cu}",
                 logging.INFO,
             ),
-            None,
+            (),
         )
     if entry.archs and base_gfx_arch(arch) not in entry.archs:
-        return aot_warm_up.NO_JOB, None
+        return aot_warm_up.NO_JOB, ()
     opaque = [name for name, spec in signature.args if not replayable(spec)]
     if opaque:
         if signature.entry not in _reported_unreplayable:
@@ -571,22 +571,30 @@ def _pending(signature: CallSignature):
                 f"FlyDSL AOT warm-up of a {signature.entry} call skipped: "
                 f"{', '.join(opaque)} cannot be remade by a replay"
             )
-        return aot_warm_up.SKIPPED, None
+        return aot_warm_up.SKIPPED, ()
     stamp = _stamp_of(signature)
+    valid = aot_warm_up.valid_stamp(stamp)
+    if valid is not None:
+        return aot_warm_up.ALREADY_WARMED_UP, _env_of(aot_warm_up.read_deps(valid))
     stamped = aot_warm_up._stamped(stamp)
     if stamped:
-        return stamped, stamp
+        return stamped, ()
     if not aot_warm_up._writable(stamp):
-        return aot_warm_up._read_only_skipped(what, stamp, ""), None
+        return aot_warm_up._read_only_skipped(what, stamp, ""), ()
     return stamp, arch, cu
 
 
-def _settle_env(stamp: Path | None) -> tuple:
+def _env_of(deps: dict | None) -> tuple:
+    return tuple(sorted((deps or {}).get("env", {}).items()))
+
+
+def _settle_env(stamp: Path) -> tuple:
+    """The variables the valid stamp of ``stamp`` holds under (after a
+    replay of this process or another)."""
     from . import aot_warm_up
 
-    valid = aot_warm_up.valid_stamp(stamp) if stamp is not None else None
-    deps = aot_warm_up.read_deps(valid) if valid is not None else None
-    return tuple(sorted((deps or {}).get("env", {}).items()))
+    valid = aot_warm_up.valid_stamp(stamp)
+    return _env_of(aot_warm_up.read_deps(valid) if valid is not None else None)
 
 
 def warm_up_signature(signature: CallSignature) -> str | None:
@@ -606,18 +614,20 @@ def warm_up_signature(signature: CallSignature) -> str | None:
         try:
             pending = _pending(signature)
             if len(pending) == 3:
-                stamp = pending[0]
                 outcome = _replay(signature, *pending)
+                env = ()
+                if outcome in (aot_warm_up.WARMED_UP, aot_warm_up.ALREADY_WARMED_UP):
+                    env = _settle_env(pending[0])
             else:
-                outcome, stamp = pending
+                outcome, env = pending
         except Exception as error:  # noqa: BLE001  launches build what they miss
             logger.warning(
                 f"FlyDSL AOT warm-up of {signature.describe()} failed: "
                 f"{type(error).__name__}: {error}"
             )
-            outcome, stamp = aot_warm_up.FAILED, None
+            outcome, env = aot_warm_up.FAILED, ()
         if outcome in (aot_warm_up.WARMED_UP, aot_warm_up.ALREADY_WARMED_UP):
-            _settled[key] = _Settled(signature, outcome, _settle_env(stamp))
+            _settled[key] = _Settled(signature, outcome, env)
             _replayed.append(key)
         elif outcome is not None:  # None (COMPILE_ONLY): asked again
             _settled[key] = _Settled(signature, outcome)

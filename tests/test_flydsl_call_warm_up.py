@@ -370,6 +370,58 @@ def test_a_stamp_is_removed_only_for_a_table_changed_where_it_was_read(
     assert held.exists() != same_path
 
 
+def test_a_stamp_check_hashes_a_table_again_only_once_it_changed(tmp_path):
+    import hashlib
+
+    from aiter.aot.flydsl import aot_warm_up
+
+    table = tmp_path / "tuned.csv"
+    table.write_text("M\n1\n")
+    read = []
+    real = aot_warm_up._read_digest
+    aot_warm_up._read_digest = lambda path: (read.append(path), real(path))[1]
+    try:
+        first = aot_warm_up._file_digest(str(table))
+        assert aot_warm_up._file_digest(str(table)) == first and len(read) == 1
+        table.write_text("M\n1\n2\n")
+        expected = hashlib.sha256(table.read_bytes()).hexdigest()
+        assert aot_warm_up._file_digest(str(table)) == expected and len(read) == 2
+    finally:
+        aot_warm_up._read_digest = real
+    assert aot_warm_up._file_digest(str(tmp_path / "gone.csv")) is None
+
+
+def test_a_stamped_signature_is_validated_once(tmp_path, monkeypatch, entry_name):
+    """_pending hands the valid stamp's variables on; nothing checks the
+    stamp a second time."""
+    import dataclasses
+
+    from aiter.aot.flydsl import aot_warm_up, call_warm_up
+
+    monkeypatch.setitem(
+        call_warm_up.ENTRIES, entry_name, call_warm_up.Entry(entry_name, "m", "f")
+    )
+    monkeypatch.setattr(aot_warm_up, "_replay_device", lambda what: ("gfx950", 256))
+    monkeypatch.setattr(call_warm_up, "_stamp_of", lambda s: tmp_path / "c.done")
+    monkeypatch.setattr(call_warm_up, "_settled", {})
+    monkeypatch.setattr(call_warm_up, "_replayed", [])
+    checks = []
+
+    def valid_stamp(stamp):
+        checks.append(stamp)
+        return tmp_path / "c.abc.done"
+
+    monkeypatch.setattr(aot_warm_up, "valid_stamp", valid_stamp)
+    monkeypatch.setattr(
+        aot_warm_up, "read_deps", lambda path: {"env": {"AITER_X": "1"}}
+    )
+    signature = dataclasses.replace(_signature(), entry=entry_name)
+    assert call_warm_up.warm_up_signature(signature) == aot_warm_up.ALREADY_WARMED_UP
+    assert len(checks) == 1
+    [settled] = call_warm_up._settled.values()
+    assert settled.env == (("AITER_X", "1"),)
+
+
 def test_a_failure_is_written_whole(tmp_path, monkeypatch):
     """Other ranks read the count of tries in a .failed file: a partial read
     would start the count over."""
@@ -501,7 +553,7 @@ def test_a_call_on_another_device_than_the_current_one_is_not_warmed_up(
     signature = dataclasses.replace(
         _signature(), entry=entry_name, device=(("arch", "gfx942"), ("cu_num", 304))
     )
-    assert call_warm_up._pending(signature) == (aot_warm_up.SKIPPED, None)
+    assert call_warm_up._pending(signature) == (aot_warm_up.SKIPPED, ())
 
 
 @pytest.mark.parametrize("given", [False, True])
