@@ -859,12 +859,13 @@ def _mk_hook(exe, args, stage2_is_flydsl=False):
     Fuse it with that launch, or launch it first if the pair does not fuse.
     """
     pend = getattr(_tls, "pend", None)
-    # args[11]: tokens
+    # args[11]: tokens; args[14]: sort blocks, one counter pair each in the workspace
     if (
         stage2_is_flydsl
         and pend is None
         and _s1_candidate(C._FUSED_S12_BUILT.get(id(exe)))
         and args[11] <= MAX_ROWS
+        and args[14] <= MAX_BLOCKS
     ):
         _tls.pend = (exe, args)
         return None

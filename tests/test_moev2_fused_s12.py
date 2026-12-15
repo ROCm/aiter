@@ -196,8 +196,8 @@ def hooks_on_fake_launches(monkeypatch):
     monkeypatch.setattr(C, "_FUSED_S12_BUILT", {id(exe): meta})
     monkeypatch.setattr(s12._tls, "pend", None, raising=False)
     s12.install()
-    # args[11]: the token count
-    return launched, exe, (0,) * 11 + (64, 0)
+    # args[11]: the token count, args[14]: the sort-block count
+    return launched, exe, (0,) * 11 + (64, 0, 0, 8, 0)
 
 
 def test_a_stage1_launch_is_not_held_without_a_flydsl_stage2(hooks_on_fake_launches):
@@ -218,6 +218,22 @@ def test_a_held_stage1_runs_before_a_stage2_it_cannot_fuse(hooks_on_fake_launche
     stage2 = SimpleNamespace(name="stage2")
     mxd.run_compiled(stage2, 1, 2)
     assert launched == [exe, stage2]
+
+
+def test_a_call_with_more_sort_blocks_than_the_workspace_is_not_held(
+    hooks_on_fake_launches,
+):
+    """The workspace has one counter pair per sort block, MAX_BLOCKS of them."""
+    from aiter.ops.flydsl import moe_kernels as mk
+    from aiter.ops.flydsl.kernels import moe_fused_s12 as s12
+
+    launched, exe, args = hooks_on_fake_launches
+    too_many = args[:14] + (s12.MAX_BLOCKS + 1,) + args[15:]
+    mk._run_compiled(exe, too_many, stage2_is_flydsl=True)
+    assert launched == [exe]
+    at_limit = args[:14] + (s12.MAX_BLOCKS,) + args[15:]
+    mk._run_compiled(exe, at_limit, stage2_is_flydsl=True)
+    assert launched == [exe]  # held
 
 
 def test_a_call_that_raises_drops_its_held_stage1(monkeypatch, hooks_on_fake_launches):
