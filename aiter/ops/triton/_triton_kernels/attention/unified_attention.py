@@ -147,6 +147,7 @@ class AttentionConfig:
     SLOT_SIZE: tl.constexpr
     NUM_SLOTS: tl.constexpr
     NUM_SEGMENTS_PER_SEQ: tl.constexpr
+    GRID_3D: tl.constexpr
     RCP_LN2: tl.constexpr
     KV_CACHE_MODIFIER: tl.constexpr
     stride_k_cache_3: tl.constexpr
@@ -174,6 +175,7 @@ class AttentionConfig:
         SPLIT_UNMASKED_LOOP,
         K_WIDTH,
         NUM_SEGMENTS_PER_SEQ,
+        GRID_3D,
         stride_k_cache_3,
         stride_v_cache_3,
     ):
@@ -199,6 +201,7 @@ class AttentionConfig:
         self.SLOT_SIZE = tl.constexpr(min(TILE_SIZE, BLOCK_SIZE))
         self.NUM_SLOTS = tl.constexpr(TILE_SIZE // min(TILE_SIZE, BLOCK_SIZE))
         self.NUM_SEGMENTS_PER_SEQ = tl.constexpr(NUM_SEGMENTS_PER_SEQ)
+        self.GRID_3D = tl.constexpr(GRID_3D)
         # needed to use exp2 (exp2 -> exp conversion)
         self.RCP_LN2 = tl.constexpr(1.4426950408889634)
         self.KV_CACHE_MODIFIER = tl.constexpr(".cg" if ALL_DECODE else "")
@@ -321,16 +324,12 @@ class KVLoader:
 
     @triton.jit
     def value_mask(self, seq_offset, tile_mask, MASKED: tl.constexpr):
-        # In the unsplit kernel, V past the sequence end loads as 0: its weight is 0,
+        # In the 2d kernel, V past the sequence end loads as 0: its weight is 0,
         # but 0 * NaN from an unused page slot would still reach the output. The
-        # split-KV kernel keeps the key mask: with this one, Triton hits an LLVM
+        # 3d kernel keeps the key mask: with this one, Triton hits an LLVM
         # assertion when it compiles some of its variants.
         mask = tile_mask
-        if (
-            MASKED
-            and not self.cfg.SHUFFLED_KV_CACHE
-            and self.cfg.NUM_SEGMENTS_PER_SEQ == 1
-        ):
+        if MASKED and not self.cfg.SHUFFLED_KV_CACHE and not self.cfg.GRID_3D:
             mask = seq_offset < self.max_seq_prefix_len
         return mask
 
@@ -1088,6 +1087,7 @@ def kernel_unified_attention(
         SPLIT_UNMASKED_LOOP,
         K_WIDTH,
         NUM_SEGMENTS_PER_SEQ,
+        GRID_3D,
         stride_k_cache_3,
         stride_v_cache_3,
     )
