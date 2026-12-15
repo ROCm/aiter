@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""gemm_a8w4_mxfp8's gfx950 dispatch without a GPU: which kernel a (monkeypatched) tuned
+"""gemm_a8w4_mxfp8's and gemm_a4w8_mxfp8's gfx950 dispatch without a GPU: which kernel a (monkeypatched) tuned
 table, a padded M, an unrunnable row or a miss sends the public op to, the launch
 parameters that reach the FlyDSL GEMM, and the calls it rejects. The FlyDSL launch is
 recorded instead of run, and the tensors live on the CPU; the shipped CSVs are not read.
@@ -13,6 +13,7 @@ import aiter.ops.flydsl.mxscale_preshuffle_kernels as mk
 import aiter.ops.gemm_op_a8w4 as op
 from aiter import dtypes
 from aiter.ops.flydsl.gemm_tune import flydsl_gemm_mxscale_preshuffle_common as cat
+from aiter.ops.shuffle import shuffle_scale, shuffle_weight
 
 ROW = "flydsl_mxpsh_32x64x128_F8_F4_B16_w0_x0_sk1"
 # A split K = 2304 does not divide into: the row cannot run (5120, 2304).
@@ -25,10 +26,14 @@ def _padded_m(m, n, k, gl):
     return -(-m // step) * step
 
 
-@pytest.fixture
-def a8w4(monkeypatch):
-    """gfx950 with 256 CUs, an injected tuned table, and launches recorded as
-    (tile_m, tile_n, tile_k, waves_per_eu, xcd_swizzle, split_k, Out)."""
+A4W8_ROW = "flydsl_mxpsh_64x64x256_F4_F8_B16_w0_x0_sk1"
+
+
+def _install(monkeypatch, combo=None):
+    """gfx950 with 256 CUs, injected a8w4 / a4w8 tuned tables, and launches recorded
+    as (tile_m, tile_n, tile_k, waves_per_eu, xcd_swizzle, split_k, Out, a_dtype,
+    b_dtype, A, a_scale); ``combo`` (A, B dtypes), when given, is the only one
+    allowed to launch."""
     table = {
         ("gfx950", 256, 32, 4608, 5120): {"libtype": "flydsl", "kernelName": ROW},
         ("gfx950", 256, 32, 5120, 2304): {
@@ -37,10 +42,14 @@ def a8w4(monkeypatch):
         },
         ("gfx950", 256, 32, 1536, 5120): {"libtype": "asm", "kernelName": ROW},
     }
+    a4w8_table = {
+        ("gfx950", 256, 64, 4608, 5120): {"libtype": "flydsl", "kernelName": A4W8_ROW},
+    }
     launches = []
 
     def launch(A, B, a_scale, b_scale, Out, **kw):
-        assert (kw["a_dtype"], kw["b_dtype"]) == ("fp8", "fp4")
+        if combo is not None:
+            assert (kw["a_dtype"], kw["b_dtype"]) == combo
         assert kw["a_scale_layout"] == kw["b_scale_layout"] == "mfma_tile"
         launches.append(
             tuple(
@@ -54,19 +63,37 @@ def a8w4(monkeypatch):
                     "split_k",
                 )
             )
-            + (Out,)
+            + (Out, kw["a_dtype"], kw["b_dtype"], A, a_scale)
         )
         return Out
+
+    def load(tuned_file):
+        return a4w8_table if "a4w8" in str(tuned_file) else table
 
     monkeypatch.setattr(op, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(op, "get_cu_num", lambda: 256)
     monkeypatch.setattr(op, "get_padded_m", _padded_m)
     monkeypatch.setattr(op, "warm_up_tuned_shape", lambda *a, **kw: True)
-    monkeypatch.setattr(op, "_load_a8w4_mxscale_tuned", lambda tuned_file: table)
+    monkeypatch.setattr(op, "_load_a8w4_mxscale_tuned", load)
     monkeypatch.setattr(mk, "flydsl_mxscale_preshuffle_gemm", launch)
     op._a8w4_mxscale_kernel_name_gfx950.cache_clear()
-    yield launches
+    op._a4w8_mxscale_kernel_name_gfx950.cache_clear()
+    return launches
+
+
+@pytest.fixture
+def a8w4(monkeypatch):
+    """``_install`` for a8w4 launches only."""
+    yield _install(monkeypatch, ("fp8", "fp4"))
     op._a8w4_mxscale_kernel_name_gfx950.cache_clear()
+
+
+@pytest.fixture
+def mx(monkeypatch):
+    """``_install`` for a8w4 and a4w8 launches."""
+    yield _install(monkeypatch)
+    op._a8w4_mxscale_kernel_name_gfx950.cache_clear()
+    op._a4w8_mxscale_kernel_name_gfx950.cache_clear()
 
 
 def _operands(m, n, k):
@@ -172,11 +199,13 @@ def test_launch_params_are_cached():
 
 
 def test_a8w4_ids_follow_the_existing_catalog():
-    """(fp8, fp4) entries are numbered after every base entry of the older combos,
-    so the kernel ids tuned CSVs record keep their meaning."""
+    """(fp8, fp4) entries are numbered after every base entry of the combos before
+    them (the ones not appended later), so the kernel ids tuned CSVs record keep
+    their meaning."""
     base = {i: ki for i, ki in cat.kernels_list.items() if i < cat.KERNEL_ID_BASE_8WAVE}
+    appended = set(cat._APPENDED_COMBOS)
     a8w4 = {i for i, ki in base.items() if (ki.a_dtype, ki.b_dtype) == ("fp8", "fp4")}
-    older = [i for i, ki in base.items() if (ki.a_dtype, ki.b_dtype) != ("fp8", "fp4")]
+    older = [i for i, ki in base.items() if (ki.a_dtype, ki.b_dtype) not in appended]
     assert a8w4 and min(a8w4) > max(older)
     derived = [
         ki
@@ -184,6 +213,181 @@ def test_a8w4_ids_follow_the_existing_catalog():
         if (ki.a_dtype, ki.b_dtype) == ("fp8", "fp4")
     ]
     assert len(derived) == len(a8w4), "no _fsk / _pf variant of an a8w4 kernel"
+
+
+def test_a4w8_ids_follow_a8w4():
+    """(fp4, fp8) is appended after (fp8, fp4): its ids come after every a8w4 id,
+    and it has no _fsk / _pf variant either."""
+    base = {i: ki for i, ki in cat.kernels_list.items() if i < cat.KERNEL_ID_BASE_8WAVE}
+    a8w4 = [i for i, ki in base.items() if (ki.a_dtype, ki.b_dtype) == ("fp8", "fp4")]
+    a4w8 = [i for i, ki in base.items() if (ki.a_dtype, ki.b_dtype) == ("fp4", "fp8")]
+    assert a4w8 and min(a4w8) > max(a8w4)
+    assert max(base) == max(a4w8), "a4w8 is the last appended combo"
+    derived = [
+        ki
+        for ki in cat.kernels_list.values()
+        if (ki.a_dtype, ki.b_dtype) == ("fp4", "fp8")
+    ]
+    assert len(derived) == len(a4w8)
+
+
+# -- DeepGEMM layouts, plain scales, prepare_*_weight, a4w8 --------------------------
+
+
+def _fp4_t(q):
+    """The packed fp4 [C, R // 2] of the transpose of the logical [R, C] q holds
+    ([R, C // 2], low nibble = even column), built independently of the op."""
+    codes = torch.empty(q.shape[0], 2 * q.shape[1], dtype=torch.uint8)
+    codes[:, 0::2], codes[:, 1::2] = q & 0xF, q >> 4
+    t = codes.t()
+    return (t[:, 0::2] | (t[:, 1::2] << 4)).contiguous()
+
+
+def _bytes(rows, cols):
+    return torch.randint(0, 256, (rows, cols), dtype=torch.uint8)
+
+
+def _mx_operands(combo, m, n, k, layout="nt", plain=False):
+    """(A in the layout, prepared B, ScaleA, prepared ScaleB, logical A bytes, plain
+    ScaleA) for a8w4 (fp8 A) or a4w8 (fp4 A)."""
+    torch.manual_seed(0)
+    a_fp4 = combo == "a4w8"
+    a = _bytes(m, k // 2 if a_fp4 else k)
+    if layout[0] == "t":
+        a_in = _fp4_t(a) if a_fp4 else a.t().contiguous()
+    else:
+        a_in = a
+    if not a_fp4:
+        a, a_in = a.view(dtypes.fp8), a_in.view(dtypes.fp8)
+    b = _bytes(n, k if a_fp4 else k // 2)
+    if a_fp4:
+        b = b.view(dtypes.fp8)
+    plain_sa = torch.randint(120, 135, (m, k // 32), dtype=torch.uint8)
+    sa = plain_sa if plain else shuffle_scale(plain_sa.view(dtypes.fp8_e8m0))
+    prepare = op.prepare_a4w8_weight if a_fp4 else op.prepare_a8w4_weight
+    sb = torch.randint(120, 135, (n, k // 32), dtype=torch.uint8)
+    bp, sbp = prepare(b, sb.view(dtypes.fp8_e8m0), "nt")
+    return a_in, bp, sa, sbp, a, plain_sa
+
+
+def _gemm(combo):
+    return op.gemm_a4w8_mxfp8 if combo == "a4w8" else op.gemm_a8w4_mxfp8
+
+
+@pytest.mark.parametrize("combo", ["a8w4", "a4w8"])
+@pytest.mark.parametrize("layout", ["nt", "nn", "tn", "tt"])
+def test_layout_routes_a_to_the_nt_launch(mx, combo, layout):
+    """Every layout reaches the launch with A as the kernel reads it: the logical
+    [M, K] (fp8) / [M, K / 2] (fp4) bytes, row-major."""
+    m, n, k = 64, 512, 1024
+    a_in, bp, sa, sbp, a, _ = _mx_operands(combo, m, n, k, layout)
+    out = _gemm(combo)(a_in, bp, sa, sbp, layout=layout)
+    rec = mx[-1]
+    assert out.shape == (m, n)
+    assert rec[7:9] == (("fp4", "fp8") if combo == "a4w8" else ("fp8", "fp4"))
+    assert rec[9].is_contiguous()
+    assert torch.equal(rec[9].view(torch.uint8), a.view(torch.uint8))
+
+
+@pytest.mark.parametrize("combo", ["a8w4", "a4w8"])
+def test_plain_scale_is_shuffled_before_launch(mx, combo):
+    m, n, k = 77, 512, 1024
+    a_in, bp, sa, sbp, _, plain = _mx_operands(combo, m, n, k, plain=True)
+    _gemm(combo)(a_in, bp, sa, sbp, x_scale_preshuffled=False)
+    want = shuffle_scale(plain.view(dtypes.fp8_e8m0))
+    assert torch.equal(mx[-1][10].view(torch.uint8), want.view(torch.uint8))
+    with pytest.raises(ValueError, match="plain ScaleA"):
+        _gemm(combo)(a_in, bp, sa[:, :-1], sbp, x_scale_preshuffled=False)
+
+
+@pytest.mark.parametrize("combo", ["a8w4", "a4w8"])
+def test_invalid_layout_is_rejected(mx, combo):
+    a_in, bp, sa, sbp, _, _ = _mx_operands(combo, 64, 512, 1024)
+    with pytest.raises(ValueError, match="layout"):
+        _gemm(combo)(a_in, bp, sa, sbp, layout="NT")
+    assert not mx
+
+
+@pytest.mark.parametrize("b_fp4", [True, False])
+def test_prepare_weight_matches_across_layouts(b_fp4):
+    """A weight given as [K, N] (second layout letter n: nn / tn) prepares to the
+    bytes of the same weight given as [N, K] (t: nt / tt); the plain [N, K / 32]
+    scale is shuffle_scale'd."""
+    n, k = 256, 512
+    torch.manual_seed(0)
+    b = _bytes(n, k // 2 if b_fp4 else k)
+    b_kn = _fp4_t(b) if b_fp4 else b.t().contiguous()
+    if not b_fp4:
+        b, b_kn = b.view(dtypes.fp8), b_kn.view(dtypes.fp8)
+    sb = torch.randint(120, 135, (n, k // 32), dtype=torch.uint8).view(dtypes.fp8_e8m0)
+    prepare = op.prepare_a8w4_weight if b_fp4 else op.prepare_a4w8_weight
+    want_b, want_s = prepare(b, sb, "nt")
+    assert torch.equal(
+        want_b.view(torch.uint8),
+        shuffle_weight(b.view(torch.uint8) if b_fp4 else b, layout=(16, 16)).view(
+            torch.uint8
+        ),
+    )
+    assert torch.equal(want_s.view(torch.uint8), shuffle_scale(sb).view(torch.uint8))
+    for layout, given in (("tt", b), ("nn", b_kn), ("tn", b_kn)):
+        got_b, got_s = prepare(given, sb, layout)
+        assert torch.equal(got_b.view(torch.uint8), want_b.view(torch.uint8)), layout
+        assert torch.equal(got_s.view(torch.uint8), want_s.view(torch.uint8)), layout
+    _, pre_s = prepare(b, want_s, "nt", w_scale_preshuffled=True)
+    assert pre_s is want_s
+
+
+def test_fp4_transpose_keeps_every_code():
+    """The op's repack is the transpose of the logical fp4 matrix (as fp4_utils
+    unpacks it: low nibble first)."""
+    from aiter.utility import fp4_utils
+
+    q = _bytes(64, 96)
+    t = op._fp4_transpose_packed(q)
+    assert t.shape == (192, 32)
+    assert torch.equal(fp4_utils.mxfp4_to_f32(t), fp4_utils.mxfp4_to_f32(q).t())
+
+
+def test_gfx1250_takes_nt_with_preshuffled_scales_only(a8w4, monkeypatch):
+    monkeypatch.setattr(op, "get_gfx_runtime", lambda: "gfx1250")
+    a_in, bp, sa, sbp, _, _ = _mx_operands("a8w4", 64, 512, 1024, "tn")
+    with pytest.raises(NotImplementedError, match="layout 'nt'"):
+        op.gemm_a8w4_mxfp8(a_in, bp, sa, sbp, layout="tn")
+    a_in, bp, sa, sbp, _, _ = _mx_operands("a8w4", 64, 512, 1024, plain=True)
+    with pytest.raises(NotImplementedError, match="layout 'nt'"):
+        op.gemm_a8w4_mxfp8(a_in, bp, sa, sbp, x_scale_preshuffled=False)
+    assert not a8w4
+
+
+def test_a4w8_tuned_row_and_heuristic(mx):
+    a_in, bp, sa, sbp, _, _ = _mx_operands("a4w8", 64, 4608, 5120)
+    op.gemm_a4w8_mxfp8(a_in, bp, sa, sbp)
+    assert mx[-1][:6] == mk.a4w8_launch_params(A4W8_ROW, 64, 4608, 5120)
+    a_in, bp, sa, sbp, _, _ = _mx_operands("a4w8", 77, 512, 1024)
+    op.gemm_a4w8_mxfp8(a_in, bp, sa, sbp)
+    want = mk.pick_a4w8_kernel_name_gfx950(77, 512, 1024)
+    assert want is not None and "_F4_F8_" in want
+    assert mx[-1][:6] == mk.a4w8_launch_params(want, 77, 512, 1024)
+
+
+def test_kernel_names_do_not_cross_combos(mx):
+    a_in, bp, sa, sbp, _, _ = _mx_operands("a4w8", 64, 512, 1024)
+    with pytest.raises(ValueError, match="not an a4w8"):
+        op.gemm_a4w8_mxfp8(a_in, bp, sa, sbp, kernelName=ROW)
+    a_in, bp, sa, sbp, _, _ = _mx_operands("a8w4", 64, 512, 1024)
+    with pytest.raises(ValueError, match="not an a8w4"):
+        op.gemm_a8w4_mxfp8(a_in, bp, sa, sbp, kernelName=A4W8_ROW)
+    assert not mx
+
+
+def test_a4w8_off_gfx950_and_empty_m(mx, monkeypatch):
+    a_in, bp, sa, sbp, _, _ = _mx_operands("a4w8", 64, 512, 1024)
+    empty = torch.empty(0, 512, dtype=dtypes.bf16)
+    assert op.gemm_a4w8_mxfp8(a_in[:0], bp, sa, sbp, out=empty) is empty
+    monkeypatch.setattr(op, "get_gfx_runtime", lambda: "gfx1250")
+    with pytest.raises(NotImplementedError, match="gfx950 only"):
+        op.gemm_a4w8_mxfp8(a_in, bp, sa, sbp)
+    assert not mx
 
 
 if __name__ == "__main__":
