@@ -90,6 +90,8 @@ _JOBS_ENV = "AITER_FLYDSL_AOT_WARM_UP_JOBS"
 # count: half of the CPUs, and no more than this.
 _MAX_WORKERS = 32
 _LOCK_POLL_SECONDS = 0.2
+# Call-replay slots of a cache directory at most (lock files it holds open).
+_MAX_SLOTS = 8
 
 # The script a replay process runs (its doc says why not ``python -m``).
 _CHILD = str(Path(__file__).with_name("aot_warm_up_child.py"))
@@ -479,13 +481,13 @@ def _workers() -> int:
 @contextlib.contextmanager
 def replay_slot(directory: Path, deadline: float | None = None):
     """Hold one of the directory's call-replay slots (as many as fit, with
-    their workers, in half of the CPUs). Yields whether one is held: False
+    their workers, in half of the CPUs, at most ``_MAX_SLOTS``). Yields whether one is held: False
     once ``deadline`` (default: the timeout from now) passed without one."""
     try:
         cpus = len(os.sched_getaffinity(0))
     except AttributeError:  # not on this platform
         cpus = os.cpu_count() or 1
-    count = max(1, (cpus // 2) // _workers())
+    count = max(1, min(_MAX_SLOTS, (cpus // 2) // _workers()))
     if deadline is None:
         deadline = time.time() + _timeout()
     with contextlib.ExitStack() as held:

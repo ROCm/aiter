@@ -682,7 +682,9 @@ def _replay_process(
         except (OSError, ValueError, AttributeError):
             answer = {}
     finally:
+        # The replay process read the signature file; nothing reads it later.
         results.unlink(missing_ok=True)
+        spec.unlink(missing_ok=True)
     deps = answer.get("deps")
     if deps is None:  # not answered (a crash, a timeout)
         deps = aot_warm_up.replay_deps(aot_warm_up.imported_sources(), {})

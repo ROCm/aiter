@@ -293,6 +293,17 @@ def test_one_deadline_bounds_the_slot_wait_and_the_replay(tmp_path, monkeypatch,
         assert outcome == aot_warm_up.FAILED and 99 < timeouts[0] <= 100
     else:
         assert outcome == aot_warm_up.SKIPPED and timeouts == []
+    assert not list(tmp_path.glob("*.call"))  # read by the replay alone
+
+
+def test_a_cache_directory_has_few_replay_slots(tmp_path, monkeypatch):
+    from aiter.aot.flydsl import aot_warm_up
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(1024)))
+    monkeypatch.setenv(aot_warm_up._JOBS_ENV, "1")
+    with aot_warm_up.replay_slot(tmp_path) as held:
+        assert held
+    assert len(list(tmp_path.glob("slot*.lock"))) == aot_warm_up._MAX_SLOTS
 
 
 @pytest.mark.parametrize(
