@@ -39,7 +39,10 @@ fused_moe call is held back and launched together with the stage-2 launch of the
 same call; the reduction kernel after stage 2 is unchanged. Only a stage 1 whose
 stage 2 is a FlyDSL launch hooked here is held (the dispatcher's
 `stage2_is_flydsl`), and the call drops a held launch when it ends (`drop_held`).
-Calls on one stream only (one workspace per device).
+Each stream has its own workspace, so fused launches on two streams do not share
+counters. A CUDA graph fuses only if the capture stream's workspace exists before the
+capture (a warm-up call on that stream, as SGLang's capture does); the graph keeps it,
+so graphs captured on one stream must not be replayed at the same time.
 """
 
 import contextlib
@@ -110,23 +113,37 @@ _tls = threading.local()
 _ws = {}
 
 
-def workspace(device=None):
+def _key(device=None):
     dev = (
         torch.device("cuda", torch.cuda.current_device())
         if device is None
         else torch.device(device)
     )
-    if dev not in _ws:
-        _ws[dev] = torch.zeros(WS_INTS, dtype=torch.int32, device=dev)
-    return _ws[dev]
+    return dev, torch.cuda.current_stream(dev).cuda_stream
+
+
+def workspace(device=None):
+    """The workspace of the current stream: fused launches on two streams must not
+    share counters."""
+    key = _key(device)
+    if key not in _ws:
+        _ws[key] = torch.zeros(WS_INTS, dtype=torch.int32, device=key[0])
+    return _ws[key]
+
+
+def _workspaces(device=None):
+    dev = _key(device)[0]
+    return [w for (d, _), w in _ws.items() if d == dev] or [workspace(device)]
 
 
 def errors(device=None):
-    return int(workspace(device)[ERR_OFF // 4].item())
+    return sum(int(w[ERR_OFF // 4].item()) for w in _workspaces(device))
 
 
 def counters_clean(device=None):
-    return int(workspace(device)[: ERR_OFF // 4].abs().sum().item()) == 0
+    return all(
+        int(w[: ERR_OFF // 4].abs().sum().item()) == 0 for w in _workspaces(device)
+    )
 
 
 def _atomic(op, addr, val):
@@ -819,10 +836,9 @@ def _ready_workspace():
 
     None means: no fusion for this call.
     """
-    dev = torch.device("cuda", torch.cuda.current_device())
-    if dev not in _ws and torch.cuda.is_current_stream_capturing():
+    if _key() not in _ws and torch.cuda.is_current_stream_capturing():
         return None
-    return workspace(dev)
+    return workspace()
 
 
 _announced = set()

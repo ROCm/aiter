@@ -506,6 +506,29 @@ def test_only_sort_blocks_of_32_rows_or_more_are_fused(
     assert bool(s12.fusable_v2(s1_v2, launch2)) is fused
 
 
+def test_each_stream_has_its_own_workspace(monkeypatch):
+    """Fused launches in flight on two streams must not share counters."""
+    from aiter.ops.flydsl.kernels import moe_fused_s12 as s12
+
+    stream = SimpleNamespace(cuda_stream=1)
+    zeros = torch.zeros
+    monkeypatch.setattr(s12, "_ws", {})
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: stream)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch, "zeros", lambda *a, **k: zeros(*a, dtype=k["dtype"]))
+    first = s12._ready_workspace()
+    assert s12._ready_workspace() is first
+    stream = SimpleNamespace(cuda_stream=2)
+    second = s12._ready_workspace()
+    assert second is not first
+    second[s12.ERR_OFF // 4] = 1
+    first[0] = 1
+    stream = SimpleNamespace(cuda_stream=1)
+    # errors() and counters_clean() cover every stream's workspace of the device
+    assert s12.errors() == 1 and not s12.counters_clean()
+
+
 @pytest.mark.parametrize("mode", ["off", "a8w4"])
 @pytest.mark.parametrize("case,family,launches,exact", _GPU_CASES)
 def test_switch_on_gives_the_switch_off_output(
