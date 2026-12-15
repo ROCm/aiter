@@ -103,7 +103,11 @@ def replayed_entry(name: str, **declared):
     global _wrap
     if _wrap is None:
         try:
-            from .flydsl.call_warm_up import replayed_entry as _wrap
+            from aiter.aot.flydsl.call_warm_up import replayed_entry as _wrap
+
+            # ModuleNotFoundError where FlyDSL is not installed: the package
+            # imports it (aiter.aot.flydsl.call_warm_up imports without it).
+            from .flydsl import installed_flydsl_version  # noqa: F401
         except ImportError as error:  # no FlyDSL
             logger.debug(f"FlyDSL AOT warm-up of GEMM calls is off: {error}")
             _wrap = False

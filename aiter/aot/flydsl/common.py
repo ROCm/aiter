@@ -267,7 +267,7 @@ def _run_one_to_file(
     result = worker(**kwargs)
     if os.environ.get("AITER_FLYDSL_AOT_ENTRIES_ONLY") == "1":
         # A warm-up's replay: an entry whose export failed fails the job.
-        from aiter.ops.flydsl.aot_cache import take_export_failures
+        from aiter.aot.flydsl.aot_cache import take_export_failures
 
         failures = take_export_failures()
         if failures:
@@ -670,7 +670,7 @@ def run_jobs_parallel(
 
 
 # The runtime builds GEMM / fused-MoE / MegaMoE kernels at their first call
-# (``aiter/ops/flydsl/call_warm_up.py``); a build prebuilds them only when
+# (``aiter/aot/flydsl/call_warm_up.py``); a build prebuilds them only when
 # the matching PREBUILD variable is set (e.g. a read-only cache image).
 SHAPE_WARM_UP_MODULES = ("aiter.aot.flydsl.gemm",)
 PREBUILD_GEMM_ENV = "AITER_FLYDSL_AOT_PREBUILD_GEMM"
@@ -946,7 +946,7 @@ def run_aot(cache_dir: str) -> None:
     assert_no_strict_errata_products(cache_dir)
     import glob
 
-    from aiter.ops.flydsl.aot_cache import cache_root
+    from aiter.aot.flydsl.aot_cache import cache_root
 
     jit = glob.glob(os.path.join(cache_dir, "*", "*.pkl"))
     aot = glob.glob(os.path.join(cache_root(), "*", "*", "*.o"))

@@ -22,6 +22,15 @@ compiles them up front so the runtime JIT path hits the cache.
 | `replay.py` | The shared driver of the replaying modules other than MoE/MegaMoE: per-arch processes, worker batches, size scans and bisection, `--check` |
 | `dry_run.py` | Runs aiter's real host code on CPU (FakeTensors, `COMPILE_ONLY=1`, GPU runtime forbidden) |
 
+The runtime side of the cache is here too: `aot_cache.py` (the persistent
+cache and its entries), `aot_launch.py` (`@aot_factory` and the launchers
+kernels bind to), `aot_warm_up.py` and `aot_warm_up_child.py` (the replay a
+first miss runs on the device), `call_warm_up.py` and `call_signature.py`
+(the replay of a GEMM / fused-MoE call or a MegaMoE instance at its first
+launch that misses) and `source_snapshot.py` (what each source held when the
+process imported it). Kernels and their launchers stay in
+`aiter/ops/flydsl`, and the paths `sources.py` declares are relative to it.
+
 ### How `moe.py` works
 
 `moe.py` does not restate any MoE launch logic. For every tuned row it builds
@@ -132,7 +141,8 @@ public entry, as FakeTensors, and `replay.py` calls that entry inside
 and launches them; every FlyDSL launch is compiled into the cache instead.
 
 - `gemm.py` replays one public entry per tuned table (`TABLES`):
-  `gemm_a8w8_bpreshuffle`, `gemm_a8w8_blockscale` and
+  `gemm_a8w8_bpreshuffle` (at an INT8 FlyDSL row also with a fused bias,
+  another 4-wave kernel of the same row), `gemm_a8w8_blockscale` and
   `gemm_a8w8_blockscale_bpreshuffle` with FP32 scales (each with bf16 and
   fp16 output, which their rows leave open; the first through its body
   `_gemm_a8w8_blockscale_native` and the second with `out=`, since the
@@ -142,7 +152,7 @@ and launches them; every FlyDSL launch is compiled into the cache instead.
   `gemm_a8w8_blockscale_bpreshuffle` with e8m0 scales,
   `batched_gemm_a8w8_mxscale_bpreshuffle` (and its `_fused_quant` entry,
   another kernel of the same row, at every row: it runs FlyDSL at an OPUS
-  row too), `gemm_a16w16` and `gemm_a4w4`.
+  row too), `gemm_a16w16`, `gemm_a4w4` and `gemm_a6w6`.
   A row tuned at M also serves the M down to the previous tuned M
   of its shape. On gfx1250 (`SCAN_ARCHS`) those M are identified first:
   replayed with each FlyDSL launch stopped at its cache key, so nothing

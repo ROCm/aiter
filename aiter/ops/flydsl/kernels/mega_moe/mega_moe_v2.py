@@ -9,9 +9,9 @@ import mori.shmem as ms
 import torch
 
 from aiter import logger
+from aiter.aot.flydsl.call_warm_up import replayed_instance
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.moev2 import paths as moev2_paths
-from aiter.ops.flydsl.call_warm_up import replayed_instance
 from aiter.utility import dtypes
 
 from ..flydsl_dispatch_combine_intranode_op import (
@@ -53,7 +53,7 @@ __all__ = ["MegaMoEV2"]
 
 
 # The first instance of a constructor signature builds every kernel it may
-# launch (aiter/ops/flydsl/call_warm_up.py).
+# launch (aiter/aot/flydsl/call_warm_up.py).
 @replayed_instance(
     "mega_moe_v2",
     normalize=(("rank", 0), ("device", None)),

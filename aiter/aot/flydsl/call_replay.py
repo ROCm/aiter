@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Replay a call signature (``aiter.ops.flydsl.call_warm_up``) to build its
+"""Replay a call signature (``aiter.aot.flydsl.call_warm_up``) to build its
 FlyDSL AOT entries::
 
     python -m aiter.aot.flydsl.call_replay --arch <gfx> --cu-num <cu> \\
@@ -49,8 +49,8 @@ _STARTED = [0.0]
 
 def _worker_deps() -> dict:
     """What a worker read and imported beyond its parent."""
+    from aiter.aot.flydsl.aot_warm_up import imported_sources
     from aiter.jit.core import AITER_CONFIGS
-    from aiter.ops.flydsl.aot_warm_up import imported_sources
 
     reads = AITER_CONFIGS.reads or {}
     return {
@@ -64,8 +64,8 @@ def _worker_deps() -> dict:
 
 
 def _note_deps() -> None:
+    from aiter.aot.flydsl.aot_warm_up import imported_sources
     from aiter.jit.core import AITER_CONFIGS
-    from aiter.ops.flydsl.aot_warm_up import imported_sources
 
     _READS.update(AITER_CONFIGS.reads or {})
     _SOURCES.update(imported_sources())
@@ -123,7 +123,7 @@ def _tuned_tokens(tables, sizes=None) -> set:
 
 def _sizes(signature) -> set:
     """Every dimension of every tensor of the call."""
-    from aiter.ops.flydsl.call_signature import TensorSpec
+    from aiter.aot.flydsl.call_signature import TensorSpec
 
     return {
         size
@@ -136,7 +136,7 @@ def _sizes(signature) -> set:
 
 def _factors(signature) -> set:
     """The ``TokenMultiple`` factors (other than 1) of the call."""
-    from aiter.ops.flydsl.call_signature import DictSpec, SeqSpec, TokenMultiple
+    from aiter.aot.flydsl.call_signature import DictSpec, SeqSpec, TokenMultiple
 
     factors, specs = set(), [spec for _, spec in signature.args]
     while specs:
@@ -246,8 +246,8 @@ def load_mega_moe(instance) -> None:
 
 def _run(signature, m) -> None:
     """One call of the signature at M = ``m`` (an instance: made and loaded)."""
-    from aiter.ops.flydsl.call_signature import remake_call, resolve
-    from aiter.ops.flydsl.call_warm_up import ENTRIES, target_of
+    from aiter.aot.flydsl.call_signature import remake_call, resolve
+    from aiter.aot.flydsl.call_warm_up import ENTRIES, target_of
 
     entry = ENTRIES[signature.entry]
     target = target_of(signature.entry)
@@ -333,10 +333,10 @@ def _run_each_answer(signature, m) -> None:
 
 def _replay_point(m=None, only=None, share=None) -> dict:
     """Replay at ``m``: name its entries, or build ``only`` / a ``share``."""
+    from aiter.aot.flydsl.aot_cache import build_only, build_share, requested_entries
+    from aiter.aot.flydsl.call_signature import resolve
     from aiter.aot.flydsl.dry_run import dry_run
     from aiter.aot.flydsl.replay import requested_kernels
-    from aiter.ops.flydsl.aot_cache import build_only, build_share, requested_entries
-    from aiter.ops.flydsl.call_signature import resolve
 
     signature = _SIG
     device = dict(signature.device)
@@ -523,10 +523,10 @@ def replay(signature, arch: str, cu_num: int) -> tuple:
     global _SIG, _ARCH, _CU, _ENTRY
     import importlib
 
+    from aiter.aot.flydsl import aot_warm_up
+    from aiter.aot.flydsl.call_signature import resolve
+    from aiter.aot.flydsl.call_warm_up import ENTRIES
     from aiter.jit.core import AITER_CONFIGS
-    from aiter.ops.flydsl import aot_warm_up
-    from aiter.ops.flydsl.call_signature import resolve
-    from aiter.ops.flydsl.call_warm_up import ENTRIES
 
     importlib.import_module(signature.module)  # which declares the entry
     entry = ENTRIES[signature.entry]
@@ -656,7 +656,7 @@ def _replay(signature, entry) -> bool:
 def _deps_so_far() -> dict | None:
     """Deps so far, for a signature that failed early."""
     try:
-        from aiter.ops.flydsl import aot_warm_up
+        from aiter.aot.flydsl import aot_warm_up
 
         _note_deps()
         return aot_warm_up.replay_deps(_SOURCES, dict(_READS))
@@ -691,7 +691,7 @@ def main() -> None:
     if args.entries_only:
         os.environ["AITER_FLYDSL_AOT_ENTRIES_ONLY"] = "1"
     check_replay_process(args.arch)
-    from aiter.ops.flydsl.call_signature import CallSignature
+    from aiter.aot.flydsl.call_signature import CallSignature
 
     answers: dict = {}
     for spec in args.spec:

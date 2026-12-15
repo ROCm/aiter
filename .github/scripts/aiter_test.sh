@@ -15,7 +15,7 @@ export CLANG_TOOLCHAIN_PROGRAM_TIMEOUT="${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT:-300}"
 #
 # The wheel prebuilds the MoE tables only. The FlyDSL kernels of a tuned GEMM
 # shape are built here, on the runner's device, the first time a test looks
-# the shape up (aiter/ops/flydsl/aot_warm_up.py; on unless
+# the shape up (aiter/aot/flydsl/aot_warm_up.py; on unless
 # AITER_FLYDSL_AOT_WARM_UP=0, which this script must not set): the launch
 # that follows loads those entries from disk, and so re-traces and compares
 # them like any other.
@@ -320,11 +320,21 @@ for file in "${sharded_files[@]}"; do
                 _ "$file"
             )
             ;;
-        op_tests/test_mla_persistent.py|op_tests/test_mla_persistent_round_robin.py)
+        op_tests/test_mla_persistent.py)
             {
                 echo "Using AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 for $file"
             } | tee -a latest_test.log
             test_cmd=(env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 60m python3 "$file")
+            ;;
+        op_tests/test_mla_persistent_round_robin.py)
+            test_cmd=(
+                env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 60m
+                bash -ec '
+                    python3 "$1" --folded-fp8-regression
+                    exec python3 "$1"
+                '
+                _ "$file"
+            )
             ;;
         op_tests/test_flydsl_pa_decode.py|op_tests/flydsl_tests/test_flydsl_allreduce_policy.py|op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py|op_tests/flydsl_tests/test_flydsl_quick_allreduce_codec.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_ring.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")

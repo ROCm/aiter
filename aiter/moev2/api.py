@@ -21,8 +21,8 @@ from typing import TYPE_CHECKING
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
+from aiter.aot.flydsl.call_warm_up import MOE_REPLAY, replayed_entry
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.flydsl.call_warm_up import MOE_REPLAY, replayed_entry
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.presorted_moe import drop_presort_after
 

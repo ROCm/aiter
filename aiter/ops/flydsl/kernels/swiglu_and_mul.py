@@ -26,7 +26,7 @@ import flydsl.expr as fx
 from flydsl.expr import gpu, ptrtoint, range_constexpr
 from flydsl.expr.typing import T
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 
 from .act import clamp_gate_up, sigmoid_f32
 

@@ -29,7 +29,7 @@ at its launch, as before.
 
 ``AITER_FLYDSL_AOT_WARM_UP=0`` turns it off. :func:`warm_up_all` warms every
 module up at once, for a server to call while it starts instead of stalling
-on a first request; ``python -m aiter.ops.flydsl.aot_warm_up`` does the same
+on a first request; ``python -m aiter.aot.flydsl.aot_warm_up`` does the same
 from a shell.
 
 A GEMM call, a fused-MoE call and a MegaMoE instance are warmed up by
@@ -654,7 +654,7 @@ def warm_up_all(names=None) -> dict:
     those of ``names``) for the current GPU now, rather than at each op's
     first launch: for a server to call while it starts, before it takes
     requests. Returns what each module came to, by name
-    (:func:`warm_up_module`). ``python -m aiter.ops.flydsl.aot_warm_up
+    (:func:`warm_up_module`). ``python -m aiter.aot.flydsl.aot_warm_up
     [name ...]`` does the same from a shell, e.g. to fill a cache directory
     when an image is first run on its device, and fails unless every module
     has its entries."""
