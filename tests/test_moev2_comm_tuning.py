@@ -777,6 +777,35 @@ def test_the_ordinary_call_wins_when_no_runner_beats_it():
     assert all(o.rank is None or o.rank > 1 for o in outcomes[1:])
 
 
+def _agreed(reasons):
+    """`collective.agree` of the ranks' `reasons`."""
+    from types import SimpleNamespace
+
+    from aiter.moev2.tuning import collective
+
+    def gather(out, mine, group):
+        out[:] = reasons
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(collective.dist, "all_gather_object", gather)
+        tp = SimpleNamespace(world_size=len(reasons), cpu_group="cpu")
+        return collective.agree(reasons[0], tp)
+
+
+def test_the_ranks_agree_on_a_wrong_output_over_a_failure_to_run():
+    from aiter.moev2.tuning import measure
+
+    assert _agreed([None, None]) is None
+    assert _agreed(["RuntimeError: a", "ValueError: b"]) == "RuntimeError: a"
+    assert _agreed([None, "ValueError: b"]) == "rank 1: ValueError: b"
+    for wrong in ("mismatch: max abs 1", "non-finite output", "all-zero output"):
+        reasons = ["RuntimeError: HIP error", None, wrong, "mismatch: later"]
+        agreed = _agreed(reasons)
+        assert agreed == f"rank 2: {wrong}"
+        assert measure.correctness_failure(agreed)
+    assert _agreed(["mismatch: first", "mismatch: b"]) == "mismatch: first"
+
+
 def test_a_near_tie_goes_to_the_ordinary_call_unless_a_runner_wins_again():
     from aiter.moev2.tuning import collective, comm_search
 
@@ -826,7 +855,9 @@ def test_a_near_tie_goes_to_the_ordinary_call_unless_a_runner_wins_again():
 
     check = collective._check(types.SimpleNamespace(reference=torch.ones(2, 8)))
     shape = f"rank 1: copy 0, graph: {check(torch.ones(1, 8))}"
-    for reason in ("rank 1: mismatch: again", shape):
+    # Rank 0 failing to run, rank 1 wrong.
+    mixed = _agreed(["RuntimeError: HIP error", "mismatch: again"])
+    for reason in ("rank 1: mismatch: again", shape, mixed):
 
         def all_wrong(fake, task, reason=reason):
             return [Result(reason)] * len(task.plans)

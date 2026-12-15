@@ -194,15 +194,19 @@ def _tp():
 
 
 def agree(reason, tp=None):
-    """The first rank's failure reason (prefixed by its rank, but rank 0's), or None
-    when every rank passes."""
+    """The ranks' failure reason (prefixed by its rank, but rank 0's), or None when
+    every rank passes: the first rank's wrong output (`measure.correctness_failure`)
+    over the first rank's failure to run, so a plan wrong on any rank fails as wrong."""
     tp = tp or _tp()
     reasons = [None] * tp.world_size
     dist.all_gather_object(reasons, reason, group=tp.cpu_group)
-    for rank, r in enumerate(reasons):
-        if r is not None:
-            return r if rank == 0 else f"rank {rank}: {r}"
-    return None
+    failed = [(rank, r) for rank, r in enumerate(reasons) if r is not None]
+    if not failed:
+        return None
+    rank, r = next(
+        ((rank, r) for rank, r in failed if measure.correctness_failure(r)), failed[0]
+    )
+    return r if rank == 0 else f"rank {rank}: {r}"
 
 
 def slowest(samples, tp=None) -> list:
