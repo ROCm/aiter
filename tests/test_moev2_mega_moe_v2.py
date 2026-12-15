@@ -687,8 +687,7 @@ def test_template_fused_routes_on_the_v41_flash_ep8_layouts(
 def test_template_builds_no_small_input_route_on_a_large_input_only_layout(
     device, world
 ):
-    """Muse Spark A4W4 (EP8 and EP4) has the fused large-input kernel only, which takes
-    every call of a routed instance."""
+    """Muse Spark A4W4 has only the large-input kernel."""
     template = path.MegaMoEV2Template(
         _meta_weights(256 // world, model=4096, inter=4096),
         world_size=world,
@@ -715,10 +714,7 @@ def test_template_builds_no_small_input_route_on_a_large_input_only_layout(
     ids=["muse-spark-ep8", "muse-spark-ep4"],
 )
 def test_the_spec_plans_what_the_constructor_builds(spec):
-    """On Muse Spark's layout (the large-input route only) the spec's plan is the plan the
-    constructor builds (run dry, as `instance_need` runs it), or `MegaMoEV2Segment.prepare()`
-    refuses the instance. It needs no mori: the dry run's shmem calls are `_counting_shmem`'s.
-    """
+    """The spec's plan matches the constructor's (dry run); needs no mori."""
     from aiter.aot.flydsl.dry_run import dry_run
 
     weights = _meta_weights(

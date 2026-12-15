@@ -2956,7 +2956,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
         srcmap_row_base = ptr_buf_tensor(arg_trb, fx.Int32)[sort_block_idx] + row_in_sort_block
         if const_expr(u128_pre is not None):
             if tx_m < rows_rt:
-                # unit_weights: the rows leave unweighted, so the prefetched or loaded route weight is not used.
+                # Rows leave unweighted: the prefetched route weight is not used.
                 if pre_flag != fx.Int32(0):
                     fx.ptr_store(fx.Int32(pre_pf[pf_r]), meta.packed + tx_m)
                     if const_expr(unit_weights):
@@ -3128,7 +3128,7 @@ def large_m_kernel_specs(
     s1, stage2 = config.stage1, config.stage2
     k1, k2 = config.fused_stage1, config.fused_stage2
     if post_norm and not post_norm_supported(config):
-        # MegaMoEV2 refuses such a layout at construction; this is the backstop.
+        # Backstop: MegaMoEV2 refuses these at construction.
         raise ValueError("post_norm excludes comb_split > 1 and ret_merge")
     nw = int(s1.num_waves)
     if nw not in (4, 8):
@@ -3824,8 +3824,7 @@ def compile_mega_moe_stage1(
     C_TOK_WAIT = bool(_c.get("tok_wait", False))
     # route_i8: the rows hold offset int8 (u8 = q + 128) instead of E4M3.
     C_ROUTE_I8 = bool(_c.get("route_i8", False))
-    # post_norm: out = sum_k w_k * rms_norm(g * y_k), g the bf16 weight at c_norm_gain (1 + weight with
-    # post_norm_zero_centered) and c_norm_eps the epsilon; GEMM2 rows y_k arrive unweighted.
+    # post_norm: out = sum_k w_k * rms_norm(g * y_k); GEMM2 rows y_k arrive unweighted.
     C_NORM = bool(_c.get("post_norm", False))
     C_NORM_ZERO_CENTERED = bool(_c.get("post_norm_zero_centered", False))
     if C_NORM and shared_add:
@@ -5981,8 +5980,7 @@ def compile_mega_moe_stage1(
                 for c_k in range_constexpr(C_TOPK):
                     c_base_k = _wave_uniform_i64(c_row0 + fx.Int64(c_k) * fx.Int64(c_row_nbytes))
                     c_rsrcs.append(create_buffer_resource_from_addr(c_base_k))
-                    # The row's E8M0 scales, bounded: a masked buffer_load moves to byte 0x7FFFFFFF, which an
-                    # unbounded resource reads (2 GiB past the row, unmapped under a small symmetric heap).
+                    # Bounded: a masked buffer_load's offset 0x7FFFFFFF would read past the heap.
                     c_srsrcs.append(create_buffer_resource_from_addr(
                         c_base_k + fx.Int64(model_dim), num_records_bytes=model_dim // 32))
                     c_eid = load_at(AddrBuffer(addr_in_idx), c_tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Int32, 1)
@@ -6399,7 +6397,7 @@ class LargeMRuntime:
             raise ValueError("swiglu_limit must be non-negative")
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
         # shared_in (V4.1-Flash main-model layouts only): the combine adds the routed sum to the shared expert.
-        # That combine has no post-GEMM2 RMSNorm, so a norm instance runs shared_in dense (MegaMoEV2's fallback).
+        # The shared_in combine has no post-GEMM2 RMSNorm: a norm instance runs shared_in dense.
         self._v41_shared = (
             self.swiglu_limit > 0
             and not self.post_gemm2_rmsnorm
@@ -6753,7 +6751,7 @@ class LargeMRuntime:
             raise ValueError(f"scales must have shape ({cur_tok}, {self._s1_scale_dim})")
         norm_args = (0, 0.0)
         if self.post_gemm2_rmsnorm and not preload:
-            # MegaMoEV2._post_norm checked (weight, eps) before the call's first launch.
+            # Checked by MegaMoEV2._post_norm before the first launch.
             weight, eps = post_norm
             norm_args = (weight.data_ptr(), float(eps))
         if not preload and self._s1_mega is run_mega_moe_stage1:

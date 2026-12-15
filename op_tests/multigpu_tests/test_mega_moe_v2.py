@@ -2392,10 +2392,7 @@ def _run_routes(args, rank, world, device):
 
 
 def _norm_instance(args, rank, world, device):
-    """The post-GEMM2 norm instance of --network / --quant on ``w1_gate_up`` weights, its quantized weights, and
-    three (zero-centered bf16 weight, eps) norms the same on every rank, as one layer's are: norm1 is norm0's
-    weight with an eps of the size of a route's mean square (about 1.3e5 here), which a call that ignored eps or
-    kept norm0's would fail, and norm2 a new weight."""
+    """Norm instance and three (weight, eps) norms, the same on every rank; norm1 changes only eps."""
     net = NETWORKS[args.network]
     packed = _quantize_weights(
         net["model_dim"],
@@ -2442,10 +2439,7 @@ def _norm_instance(args, rank, world, device):
 
 
 def _run_norm(args, rank, world, device):
-    """Post-GEMM2 RMSNorm: the staged and large-input routes against the fp32 reference
-    sum_k w_k * rms_norm((1 + weight) * y_k), with -1 slots carrying NaN weights and the
-    norm weight and eps changing between calls as a layer switch does, eps also alone.
-    """
+    """Post-GEMM2 RMSNorm: both routes against the fp32 reference."""
     moe, packed, net, norms = _norm_instance(args, rank, world, device)
     large_m = moe._large_m is not None
     if rank == 0:
@@ -2558,18 +2552,16 @@ def _run_norm(args, rank, world, device):
         print("[RESULT] ALL PASS", flush=True)
 
 
-# --suite ci: rows a rank (8 ranks) of its calls, uneven with an idle rank. Their largest rank picks the
-# small-input route's 256-row runtime (64-token bucket), the large-input route (2048-token bucket) and, on the draft
-# MoE, its 1024-row small-input runtime.
+# --suite ci: uneven rows per rank (one idle); the largest picks each route's runtime bucket.
 CI_SMALL_ROWS = (64, 1, 33, 0, 50, 64, 2, 17)
 CI_LARGE_ROWS = (2048, 600, 0, 1024, 2048, 7, 1536, 2048)
 CI_DRAFT_ROWS = (1024, 520, 3, 700, 0, 1, 900, 640)
 CI_HOT_ROWS = (128, 96, 128, 0, 128, 77, 128, 128)
 
 
-def _ci_inputs(ctx, rows, seed, hot=False):
+def _ci_inputs(ctx, rows, seed, hot=False, invalid=False):
     """This rank's rows[rank] rows of a CI call; ``hot``: 3 of every 5 rows routed to experts [0, topk) (rank
-    0's)."""
+    0's); ``invalid``: every other row's last slot is -1 with a NaN weight."""
     n, net = rows[ctx.rank], ctx.net
     x, w, ids = _make_inputs(
         max(n, 1),
@@ -2588,6 +2580,9 @@ def _ci_inputs(ctx, rows, seed, hot=False):
         ids[(torch.arange(n, device=ctx.device) % 5) < 3] = torch.arange(
             net["topk"], dtype=ids.dtype, device=ctx.device
         )
+    if invalid:
+        ids[::2, -1] = -1
+        w[::2, -1] = float("nan")
     return x, w, ids
 
 
@@ -2599,8 +2594,7 @@ def _ci_report(ctx, ok, text):
 
 
 def _ci_check(ctx, args, label, out, x, w, ids, layer=0, norm=None):
-    """``out`` against the fp32 reference of layer ``layer`` (with the call's post-GEMM2 ``norm``, a (weight, eps)
-    pair): relL2 under --rtol, no corrupted row, finite."""
+    """``out`` against the fp32 reference (with the post-GEMM2 ``norm``): relL2, no bad row, finite."""
     ref = _moe_reference(ctx.moe, x, w, ids, ctx.refw[layer], post_norm=norm)
     rel, bad = _rel_l2(out, ref), _mismatched_rows(out, ref)
     finite = _all_ranks(torch.isfinite(out).all(), ctx.device)
@@ -2611,10 +2605,9 @@ def _ci_check(ctx, args, label, out, x, w, ids, layer=0, norm=None):
     )
 
 
-def _ci_call(ctx, args, rows, route, seed, hot=False, norm=None):
-    """forward(max_tokens=max(rows)), which must take ``route``, against the reference; returns its inputs and
-    output. ``norm``: the call's post-GEMM2 (weight, eps)."""
-    x, w, ids = _ci_inputs(ctx, rows, seed, hot)
+def _ci_call(ctx, args, rows, route, seed, hot=False, norm=None, invalid=False):
+    """forward(max_tokens=max(rows)) on ``route``, checked against the reference; returns inputs and output."""
+    x, w, ids = _ci_inputs(ctx, rows, seed, hot, invalid)
     forward_kw = {} if norm is None else _norm_kw(norm)
     out = _routed(ctx.moe, x, w, ids, max(rows), route, **forward_kw).clone()
     _barrier()
@@ -2747,15 +2740,21 @@ def _ci_draft(ctx, args):
 
 
 def _ci_muse_spark(ctx, args):
-    """The post-GEMM2 norm of Muse Spark EP8 A4W4 on its separated W1: the large-input route under a first norm,
-    then under the same weight with another eps, then under another weight (a layer switch), and the staged
-    route once through forward() (max_tokens=None), each against the fp32 reference with the norm.
-    """
+    """Muse Spark EP8: large-input under three norms and with -1 slots, then the staged route once."""
     norms = ctx.norms
     for which, norm in enumerate(norms):
         _ci_call(
             ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 2 + which, norm=norm
         )
+    _ci_call(
+        ctx,
+        args,
+        CI_LARGE_ROWS,
+        ROUTE_LARGE_M,
+        args.seed + 6,
+        norm=norms[0],
+        invalid=True,
+    )
     x, w, ids = _ci_inputs(ctx, CI_SMALL_ROWS, args.seed + 5)
     out = ctx.moe.forward(x, w, ids, **_norm_kw(norms[0])).clone()
     _barrier()
@@ -2772,7 +2771,7 @@ def _ci_muse_spark(ctx, args):
 
 
 def _norm_ci_instance(args, rank, world, device):
-    """_ci_muse_spark's context: the norm instance (_norm_instance) with its one layer of weights."""
+    """Context for _ci_muse_spark: the norm instance with one layer of weights."""
     moe, packed, net, norms = _norm_instance(args, rank, world, device)
     if moe._large_m is None:
         raise AssertionError(

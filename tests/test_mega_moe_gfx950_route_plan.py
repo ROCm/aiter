@@ -205,7 +205,7 @@ def test_fused_layout_gate():
 
 @pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
 def test_muse_spark_fused_layout(world):
-    """EP8 / EP4 Muse Spark takes the large-input route with A4W4 and no SwiGLU clamp only."""
+    """Muse Spark: large-input A4W4, no SwiGLU clamp only."""
     muse = dict(MUSE_SPARK, world_size=world)
     assert fused_layout_supported(**muse)
     assert not fused_layout_supported(**dict(muse, quant="a8w4"))
@@ -218,10 +218,7 @@ def test_muse_spark_fused_layout(world):
 
 @pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
 def test_muse_spark_large_m_specs(world):
-    """Muse's buffers stay inside 32-bit offsets at top-8, it keeps g2_skip_pad up to MTPR 16384 at
-    EP8 and at every MTPR at EP4, whose ranks hold half the GEMM2 m-blocks of an EP8 rank at the
-    same MTPR (test_skip_pad_fits_ascale_lds), and only a post-GEMM2 RMSNorm instance's Combine spec
-    (its compile key) carries the norm, which refuses comb_split > 1 and ret_merge."""
+    """Muse buffers fit 32-bit offsets; skip_pad limits; only a norm instance's Combine spec carries the norm."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         large_m_kernel_specs,
@@ -266,7 +263,7 @@ def test_muse_spark_large_m_specs(world):
 
 
 def _w1_scale_kinds():
-    """A W1 and a W1 scale of every kind a caller can hold, as their AITER shuffles leave them (CPU)."""
+    """W1 and scale tensors as their AITER shuffles leave them."""
     import torch
 
     from aiter.ops.shuffle import (
@@ -307,9 +304,7 @@ def _w1_scale_kinds():
     ],
 )
 def test_w1_and_scale_are_checked_against_w1_gate_up(separated, w1, scale, match):
-    """_check_w1_tags (the constructor's and bind_weights' check) reads each tensor's AITER tags: a W1 or scale
-    showing the other layout is refused, an untagged one passes "interleaved" only (the order callers without
-    tags pass) and a staged (plain 16x16) W1 shows its order."""
+    """_check_w1_tags: the tags decide; untagged tensors pass only as "interleaved"."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
     kinds = _w1_scale_kinds()
@@ -585,9 +580,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
             decode = layout == "v41_flash_ep8" and bucket <= 1024
             free = mtpr == 1024
             if decode and quant == "a8w4":
-                # The decode buckets take the A4W4 decode tune; the GEMM1 epilogue's staging addresses are per tile
-                # in its kernels without the in-kernel shared expert (epi_lean bit 3), and its ordered senders
-                # (a sender covers 512 of the capacity's 8 * mtpr items; none from 8192 tokens) send a row at a time.
+                # Decode buckets take the A4W4 tune, with epi_lean bit 3 and ordered senders.
                 a4w4 = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
                 senders = max(48, mtpr // 64) if mtpr <= 4096 else 0
                 assert config.fused_stage1.epi_lean == a4w4.fused_stage1.epi_lean | 8
@@ -598,7 +591,6 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         epi_lean=config.fused_stage1.epi_lean,
                         claim_under=2,
                         presend_order=(senders, 1, 8) if senders else (),
-                        # ... whose workgroups that stay in GEMM1 take a unit ahead of their GEMM2 on a base-schedule rank.
                         shared_fused=(
                             128,
                             128,
@@ -626,10 +618,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                 ), (mtpr, bucket)
                 continue
             if decode and quant == "a4w4" and not free:
-                # The decode buckets of the other capacities: the smallest capacity's tune but for its launch
-                # protocol (handshake, count round, histogram gate) and per-token combine start, which follow the
-                # capacity, with the ordered senders the capacity's items need and every consumer on a shared unit
-                # ahead of the gate.
+                # Other capacities: the 1024 tune, with the launch protocol and senders of this capacity.
                 small = select_fused_config(bucket, 1024, quant=quant, **shape)
                 senders = max(40, mtpr // 64) if mtpr <= 4096 else 0
                 assert config == replace(
@@ -676,11 +665,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         early_p=7,
                     ),
                 )
-                # The smallest capacity alone starts its combine per token (its own payload is MiBs there), with
-                # two waves a token, and launches without the handshake and the count round; a rank on the skewed
-                # schedule runs its full m-tiles as 128-row GEMM2 units and leaves GEMM1 earlier, and its rows leave
-                # in the destinations' expert order from the last 40 consumers; with the 128-row unit in the kernel
-                # the GEMM1 tiles and GEMM2 units compute their lane address vectors per unit.
+                # The 1024 capacity: per-token combine, no handshake or count round.
                 assert config.fused_stage1.presend_order == (40, 2, 8)
                 # ... and its early GEMM2 workgroups leave GEMM1 after 4/16 of it on either schedule.
                 assert (
@@ -2051,8 +2036,7 @@ def test_a4w4_fused_configs_unchanged(layout):
     assert digest == _A4W4_FUSED_DIGESTS[layout], table
 
 
-# EP8 / EP4 Muse Spark's large-input A4W4 configs at every capacity and token bucket (it has no
-# small-input ones). On a mismatch the assertion shows the current table.
+# Muse Spark's large-input A4W4 configs at every capacity and bucket.
 _MUSE_SPARK_FUSED_DIGESTS = {
     8: "1d337c05c01383beb14ff6f7ffa7043a51769a0141301e3ecbbcdb70a15ba0dd",
     4: "7a7a10573882de932eeb6e7224172f63c8f371f8e096ba7597def618d08e98f5",
@@ -2155,8 +2139,7 @@ def test_m_tile_without_max_tokens_is_the_staged_route():
     assert moe.m_tile() == select_mega_moe_config(8192, 8192).stage1.sort_block_m
 
 
-# MegaMoEV2's post-GEMM2 RMSNorm and w1_gate_up: constructor rules, argument checks and how a call's norm reaches
-# each route.
+# MegaMoEV2's post-GEMM2 norm and w1_gate_up.
 
 
 def _muse_norm_job(world=8, mtpr=2048):
@@ -2212,15 +2195,13 @@ def test_mega_moe_v2_refuses_an_unknown_w1_gate_up(dry):
     ],
 )
 def test_norm_and_separated_w1_refuse_small_input_capacities(dry, overrides, match):
-    """Neither the post-GEMM2 norm nor the separated W1 has a small-input route: asking for its capacities is an error
-    (not silently dropped)."""
+    """Norm and separated W1 have no small-input route: their capacities are refused."""
     with pytest.raises(ValueError, match=match):
         _build_muse(dry, small_m_mtprs=(256,), **overrides)
 
 
 def test_norm_instance_shape(dry):
-    """A norm instance builds no small-input route, holds the unit dispatch weights its staged route sends, and runs
-    combine with one block a CU of 8 warps."""
+    """A norm instance builds no small-input route."""
     import torch
 
     moe = _build_muse(dry)
@@ -2239,9 +2220,7 @@ def test_norm_instance_shape(dry):
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize("layout", sorted(_ROUTED_LAYOUTS))
 def test_post_norm_excludes_the_v41_flash_large_input_tunes(layout, quant):
-    """The V4.1-Flash large-input tunes split the Combine's columns (EP8 decode buckets) or merge return rows (EP4 /
-    EP2 prefill buckets), which the post-GEMM2 norm excludes; V4-Pro's and Muse Spark's tunes use neither.
-    """
+    """V4.1-Flash large-input tunes split columns or merge rows, which the norm excludes."""
     shape = _ROUTED_LAYOUTS[layout]
     unsupported = {
         (mtpr, bucket)
@@ -2272,8 +2251,7 @@ def test_post_norm_excludes_the_v41_flash_large_input_tunes(layout, quant):
     ids=["ep8", "ep4", "ep2"],
 )
 def test_norm_instance_refuses_a_v41_flash_layout_at_construction(dry, shape, mtpr):
-    """A norm instance whose large-input route would launch a comb_split / ret_merge config is refused when it is
-    built, not at the first call of that bucket."""
+    """A norm instance with a comb_split / ret_merge bucket is refused at construction."""
     from aiter.aot.flydsl import mega_moe as aot
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
@@ -2292,7 +2270,7 @@ def test_norm_instance_refuses_a_v41_flash_layout_at_construction(dry, shape, mt
 
 
 def test_bind_weights_refuses_w1_tags_against_the_layout(dry):
-    """bind_weights checks the gate/up tags as the constructor does, before it rebinds anything."""
+    """bind_weights checks the tags before rebinding."""
     from aiter.aot.flydsl import mega_moe as aot
 
     moe = _build_muse(dry)
@@ -2305,7 +2283,7 @@ def test_bind_weights_refuses_w1_tags_against_the_layout(dry):
 
 
 def _norm_stub(mtpr=2048, topk=8, model_dim=64):
-    """A norm instance without its constructor (CPU): the state the argument checks and the route dispatch read."""
+    """Norm instance without its constructor (CPU)."""
     import torch
 
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
@@ -2320,7 +2298,7 @@ def _norm_stub(mtpr=2048, topk=8, model_dim=64):
 
 
 def test_post_norm_arguments_are_checked_before_any_launch():
-    """A rank that raised after its dispatch would leave its peers waiting: every refusal comes first."""
+    """Refusals come before dispatch, so no rank waits on a peer that raised."""
     import torch
 
     moe = _norm_stub()
@@ -2389,10 +2367,7 @@ class _Recorder:
 
 
 def test_norm_reaches_every_route(monkeypatch):
-    """forward() and forward_prequant() hand the call's (weight, eps) to the route they pick: the staged route
-    through _forward_route / _run_joint (its dispatch weights unit, its combine weights the router's), the
-    large-input route as its post_norm keyword, shared_in or not; and without a weight they refuse before any
-    launch."""
+    """forward() hands (weight, eps) to the route it picks; without a weight it refuses before any launch."""
     import contextlib
 
     import torch

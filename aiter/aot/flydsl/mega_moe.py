@@ -108,10 +108,7 @@ K26_TOPK = 8
 K26_MODEL_DIM = 7168
 K26_INTER_DIM = 2048
 K26_QUANTS = ("a8w4",)
-# Muse Spark deployment profiles ((world_size, experts_per_rank): EP8 / epr32 and EP4 / epr64; topk8, d4096 / i4096,
-# SiLU without a SwiGLU clamp), a4w4 only, as vLLM builds its MoE layers: the zero-centered post-GEMM2 RMSNorm on
-# the staged MoE's separated gate/up W1, at every large-input capacity (LARGE_M_MTPRS; vLLM's capacity is
-# max_num_batched_tokens over the EP width, rounded up to a power of two).
+# Muse Spark profiles (EP8 and EP4, a4w4): post-GEMM2 RMSNorm, separated W1, every large-input capacity.
 MUSE_SPARK_PROFILES = ((8, 32), (4, 64))
 MUSE_SPARK_TOPK = 8
 MUSE_SPARK_MODEL_DIM = 4096
