@@ -52,8 +52,7 @@ FIXED_TILE = {"tile_m": 32, "tile_n": 64, "tile_k": 128}
 DEFAULT_NK = [(256, 512), (512, 1024), (4608, 5120), (5120, 2304)]
 DEFAULT_M = [1, 32, 77, 256]
 PLACEMENT_MNK = [(64, 256, 512), (77, 512, 1024)]
-# The public op's default shapes when its tuned table has no row for this GPU, as
-# test_gemm_a8w8_mxfp8_bpreshuffle.py falls back: the gfx950 (N, K) of the FP8
+# The public op's default shapes (x DSV41_M): the gfx950 (N, K) of the FP8
 # DeepSeek-V4.1-Flash dense table (model_configs/dsv41_a8w8_blockscale_mxscale_*),
 # its attention, indexer, compressor, shared-expert, Engram and DSpark layers and
 # their TP / SP shards, less K = 288 / 320 / 576 (the kernel needs K % 128 == 0).
@@ -268,9 +267,15 @@ def test_gemm_a8w4_mxfp8(m, n, k, dtype):
     return ret
 
 
+def dsv41_shapes():
+    """The public op's default shapes: DSV41_DENSE_NK x DSV41_M (66)."""
+    return [(m, n, k) for (n, k), m in itertools.product(DSV41_DENSE_NK, DSV41_M)]
+
+
 def tuned_shapes():
-    """The (M, N, K) of this GPU's rows in gemm_a8w4_mxfp8's tuned table, else the
-    DeepSeek-V4.1-Flash dense defaults."""
+    """The (M, N, K) of this GPU's rows in gemm_a8w4_mxfp8's tuned table (the
+    merged table: 1738 DeepSeek-V4.1 rows on a gfx950 with 256 CUs); opt-in with
+    -op_shapes tuned, as the whole table takes far longer than a CI file's budget."""
     from aiter.jit.core import AITER_CONFIGS
     from aiter.jit.utils.chip_info import get_cu_num
 
@@ -279,14 +284,11 @@ def tuned_shapes():
             AITER_CONFIGS.AITER_CONFIG_GEMM_A8W4_MXSCALE_BPRESHUFFLE_FILE
         )
     except (OSError, pd.errors.EmptyDataError):
-        table = pd.DataFrame(columns=["gfx", "cu_num", "M", "N", "K"])
+        return []
     table = table[
         (table["gfx"] == get_gfx_runtime()) & (table["cu_num"] == get_cu_num())
     ]
-    shapes = list(table[["M", "N", "K"]].itertuples(index=False, name=None))
-    if not shapes:  # not tuned on this machine yet
-        return [(m, n, k) for (n, k), m in itertools.product(DSV41_DENSE_NK, DSV41_M)]
-    return shapes
+    return list(table[["M", "N", "K"]].itertuples(index=False, name=None))
 
 
 def _markdown(df):
@@ -328,11 +330,23 @@ def main():
         type=dtypes.str2tuple,
         nargs="*",
         default=None,
-        help="""M,N,K shapes of the public gemm_a8w4_mxfp8 check; default: every
-        tuned shape of this GPU, else the DeepSeek-V4.1-Flash dense shapes.
-        e.g.: -mnk_op 32,4608,5120 1,32768,1280""",
+        help="""M,N,K shapes of the public gemm_a8w4_mxfp8 check; overrides
+        -op_shapes. e.g.: -mnk_op 32,4608,5120 1,32768,1280""",
+    )
+    parser.add_argument(
+        "-op_shapes",
+        choices=["dsv41", "tuned"],
+        nargs="*",
+        default=["dsv41"],
+        help="""Shape sets of the public gemm_a8w4_mxfp8 check: dsv41 (the 66
+        DeepSeek-V4.1-Flash dense shapes, default) and / or tuned (every row of
+        this GPU in the merged tuned table).""",
     )
     args = parser.parse_args()
+    shape_sets = {"dsv41": dsv41_shapes, "tuned": tuned_shapes}
+    op_shapes = args.mnk_op or [
+        mnk for name in args.op_shapes for mnk in shape_sets[name]()
+    ]
 
     for dtype in args.dtype:
         df = pd.DataFrame(
@@ -340,10 +354,7 @@ def main():
         )
         aiter.logger.info("gemm a8w4 mxscale summary (markdown):\n%s", _markdown(df))
         df = pd.DataFrame(
-            [
-                test_gemm_a8w4_mxfp8(m, n, k, dtype)
-                for m, n, k in (args.mnk_op or tuned_shapes())
-            ]
+            [test_gemm_a8w4_mxfp8(m, n, k, dtype) for m, n, k in op_shapes]
         )
         aiter.logger.info("gemm_a8w4_mxfp8 summary (markdown):\n%s", _markdown(df))
     df = pd.DataFrame([test_scale_placement(m, n, k) for m, n, k in PLACEMENT_MNK])
