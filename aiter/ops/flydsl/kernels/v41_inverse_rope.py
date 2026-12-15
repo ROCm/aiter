@@ -1,0 +1,51 @@
+"""V4.1 attention output rotation and 32-value MXFP8 quantization."""
+
+from functools import cache
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+
+
+@cache
+def build_inverse_rope(device, position_dtype, cache_dtype):
+    """Compile one wave per group of 32 consecutive head elements."""
+
+    @flyc.kernel
+    def v41_inverse_rope(
+        hidden: fx.Tensor, positions: fx.Tensor, cosine: fx.Tensor,
+        sine: fx.Tensor, output: fx.Tensor, scales: fx.Tensor,
+    ):
+        row = fx.block_idx.x
+        head = fx.block_idx.y
+        column = fx.thread_idx.x + fx.block_idx.z * 256
+        value = hidden[row, head, column].to(fx.Float32)
+        if column >= 448:
+            position = positions[row].to(fx.Int32)
+            pair = (column - 448) // 2
+            real = cosine[position, pair].to(fx.Float32)
+            imag = sine[position, pair].to(fx.Float32)
+            signed = (column % 2 == 0).select(imag, -imag)
+            value = fx.fma(value.shuffle_xor(1, 32), signed, value * real)
+        peak = fx.maxnumf(fx.absf(value), fx.Float32(1e-10))
+        for offset in (1, 2, 4, 8, 16):
+            peak = fx.maxnumf(peak, peak.shuffle_xor(offset, 32))
+        bits = peak.bitcast(fx.Int32)
+        code = (bits >> 23) - 8 + ((bits & 0x7FFFFF) > 0x600000).select(
+            fx.Int32(1), fx.Int32(0)
+        )
+        multiplier = ((fx.Int32(254) - code) << 23).bitcast(fx.Float32)
+        output[row, head, column] = (value * multiplier).to(fx.Float8E4M3FN)
+        if column % 32 == 0:
+            scales[row, head, column // 32] = code.to(fx.Uint8)
+
+    @flyc.jit
+    def launch(
+        hidden: fx.Tensor, positions: fx.Tensor, cosine: fx.Tensor,
+        sine: fx.Tensor, output: fx.Tensor, scales: fx.Tensor,
+        rows: fx.Int32, heads: fx.Int32, stream: fx.Stream,
+    ):
+        v41_inverse_rope(hidden, positions, cosine, sine, output, scales).launch(
+            grid=(rows, heads, 2), block=(256, 1, 1), stream=stream
+        )
+
+    return launch
