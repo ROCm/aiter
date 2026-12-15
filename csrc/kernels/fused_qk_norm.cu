@@ -223,7 +223,7 @@ __device__ __forceinline__ void norm_row(const opus::u32x4_t (&xv)[C],
 #pragma unroll
         for(int j = 0; j < 4; ++j)
             wf[i][j] = bf16x2_to_f32(wv[i][j]);
-    s             = aiter_dpp::readlane(s, WS - 1);
+    s = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, s), WS - 1));
     const float r = __builtin_amdgcn_rsqf(s * inv_n + eps);
     auto go       = opus::make_gmem(out, nbytes);
 #pragma unroll
