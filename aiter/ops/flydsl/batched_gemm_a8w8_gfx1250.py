@@ -431,39 +431,6 @@ def pick_bmm_mx32_compute_kernel_name(b: int, m: int, n: int, k: int) -> str | N
     return _bmm_mx32_compute_name(nb, cn) if cn else None
 
 
-def gfx1250_fused_quant_accepts_row(
-    name: str, b: int, m: int, n: int, cu_num: int
-) -> bool:
-    """Whether a gfx1250 bf16-tuned BMM row should also serve fused-quant.
-
-    Tiny decode tiles (tile_m <= 16) and wave-balanced exact-tile generic rows
-    keep the row; larger ragged-M or underfilled generic rows (including M17..64
-    tiles tuned without the fused epilogue) and 256x256 nb2 compute rows with
-    cn < 4 fall back to the runner's heuristic.
-    """
-    bcfg = parse_bmm_mx32_kernel_name(name)
-    if bcfg is not None:
-        tm, tn = bcfg["tile_m"], bcfg["tile_n"]
-        if tm <= 16:
-            return True
-        return m % tm == 0 and _bmm_grid_wave_ok(b * (m // tm) * (n // tn), cu_num)
-    if is_compute_wmma_kernel_name(name):
-        ccfg = parse_mxfp8_32_wmma_kernel_name(name)
-        return (
-            ccfg is not None
-            and ccfg["split_k"] == 1
-            and ccfg["persistent_n_tiles"] == 1
-            and not ccfg["a_preshuffle"]
-            and not ccfg["a_scale_preshuffled"]
-            and (
-                ccfg["tile_m"] < 256
-                or ccfg["num_buffers"] > 2
-                or ccfg["cluster_n"] >= 4
-            )
-        )
-    return False
-
-
 def _check_bmm_operands(
     tag: str, XQ: Tensor, WQ: Tensor, Out: Tensor, fused_fp8_out: bool = False
 ) -> tuple[int, int, int, int, str]:
@@ -525,6 +492,24 @@ def _check_bmm_operands(
     return m, b, n, k, out_dtype
 
 
+def fused_quant_kernel_ok(name: str) -> bool:
+    """Whether :func:`run_bmm_a8w8_mxfp8_32_gfx1250` can run ``name`` with
+    the fused quant (``y_scale_out``): a batched mxfp8_32 kernel, or an
+    mxfp8_32 compute kernel with one K split, no persistent tiles and no A /
+    A-scale preshuffle."""
+    if is_compute_wmma_kernel_name(name):
+        cfg = parse_mxfp8_32_wmma_kernel_name(name)
+        return (
+            cfg is not None
+            and cfg["split_k"] == 1
+            and cfg["persistent_n_tiles"] == 1
+            and not cfg["a_preshuffle"]
+            and not cfg["a_scale_preshuffled"]
+            and not cfg["xcd_swizzle"]
+        )
+    return parse_bmm_mx32_kernel_name(name) is not None
+
+
 def run_bmm_a8w8_mxfp8_32_gfx1250(
     XQ: Tensor,
     WQ: Tensor,
@@ -583,14 +568,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         or pick_bmm_mx32_kernel_name(b, m, n, k, w_scale_32x32)
     )
     if is_compute_wmma_kernel_name(name):
-        ccfg = parse_mxfp8_32_wmma_kernel_name(name) if fused else None
-        if fused and (
-            ccfg is None
-            or ccfg["split_k"] != 1
-            or ccfg["persistent_n_tiles"] != 1
-            or ccfg["a_preshuffle"]
-            or ccfg["a_scale_preshuffled"]
-        ):
+        if fused and not fused_quant_kernel_ok(name):
             raise ValueError(
                 f"[FlyDSL gfx1250 bmm] compute kernel {name!r} has no fused quant "
                 "epilogue (it needs split_k 1, no persistent tiles and row-major "
