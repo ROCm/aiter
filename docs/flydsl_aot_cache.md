@@ -328,6 +328,11 @@ entries beneath their routed custom ops.
   there: the first call of more tokens warms up),
   calls whose tensors are on another device than the current one, and
   launches outside every entry.
+- **Decided once.** Whether entry calls are noted is decided at the first
+  entry call of a process, from `AITER_FLYDSL_AOT_WARM_UP` (and the other
+  switches that turn warm-up off) and `AITER_FLYDSL_AOT_STRICT`: the
+  wrappers read no variable per call. A switch set later can still turn a
+  call's warm-up or strict mode off, but not on.
 - **Variables:** `AITER_FLYDSL_AOT_WARM_UP=0` (all warm-up off),
   `AITER_FLYDSL_AOT_WARM_UP_CALLS=0` (GEMM/MoE call warm-up off; the former
   name `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` still works),

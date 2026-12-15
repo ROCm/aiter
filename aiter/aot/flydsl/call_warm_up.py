@@ -822,7 +822,14 @@ os.register_at_fork(after_in_child=_unlock_in_child)
 
 def _activate() -> bool:
     """At the first entry call: whether entry calls are noted; if so,
-    FlyDSL's trace and compile are watched from here on."""
+    FlyDSL's trace and compile are watched from here on.
+
+    Decided once per process, from ``AITER_FLYDSL_AOT_WARM_UP`` (and the
+    variables of ``aot_warm_up.enabled``) and ``AITER_FLYDSL_AOT_STRICT`` as
+    they are at that call: the wrappers read no variable per call. Setting
+    them later can still turn the warm-up of a call off (each capture asks
+    ``_enabled``) and strict mode off, but not on: a process whose first
+    entry call found both off passes every call straight on."""
     global _ACTIVE, _warn_unwarmed
     from . import aot_warm_up
 
