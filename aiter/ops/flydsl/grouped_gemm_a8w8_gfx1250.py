@@ -39,9 +39,10 @@ def scale_k_blocks(k: int) -> int:
 
 
 def m16k4_scale_to_row_major(scale: Tensor, rows: int, k: int) -> Tensor:
-    """Copy an M16K4 e8m0 scale ``[rows//16, K128, 16, 4]`` to ``[rows, k//32]``."""
+    """Copy an M16K4 e8m0 scale ``[rows//16, K128, 16, 4]`` to row-major rows of
+    ``scale_k_blocks(k)`` bytes."""
     s = scale.view(rows // 16, -(-k // 128), 16, 4).permute(0, 2, 1, 3)
-    return s.reshape(rows, -1)[:, : k // MX32_BLOCK_K].contiguous()
+    return s.reshape(rows, -1).contiguous()
 
 
 def grouped_a8w8_fuses_quant(
@@ -60,8 +61,11 @@ def grouped_a8w8_num_buffers(num_buffers: int, K: int, tile_k: int = TILE_K) -> 
 def grouped_a8w8_compute_bound(
     tile_m: int, tile_n: int, m_warp: int, n_warp: int, num_buffers: int, K: int
 ) -> bool:
-    """True if the compute-bound kernel runs this tile. It has no K tail."""
-    return (m_warp, n_warp) == (2, 2) and K % TILE_K == 0
+    """True if the compute-bound kernel runs this tile. Only the profiles of
+    ``_COMPUTE_PROFILES`` have a K tail."""
+    return (m_warp, n_warp) == (2, 2) and (
+        K % TILE_K == 0 or (tile_m, tile_n, num_buffers) in _COMPUTE_PROFILES
+    )
 
 
 def _check_operands(
@@ -85,6 +89,9 @@ def _check_operands(
     k_blocks = K // MX32_BLOCK_K
     sb_shape = (E, N // 32, k_blocks) if w_scale_32x32 else (E, N, scale_k_blocks(K))
     sa_shape = (M, scale_k_blocks(K) if x_scale_m16k4 else k_blocks)
+    if k_tail_ok and x_scale.dim() == 2 and x_scale.shape[1] == scale_k_blocks(K):
+        # A row-major scale can also hold whole groups of 128.
+        sa_shape = (M, scale_k_blocks(K))
     if (
         tuple(WQ.shape) != (E, N, K)
         or K % (MX32_BLOCK_K if k_tail_ok else TILE_K)
@@ -97,7 +104,11 @@ def _check_operands(
             scale_out is not None
             and (
                 Out.element_size() != 1
-                or scale_out.numel() != Out.numel() // MX32_BLOCK_K
+                or tuple(scale_out.shape)
+                not in (
+                    (M, Out.shape[1] // MX32_BLOCK_K),
+                    (M, scale_k_blocks(Out.shape[1])),
+                )
                 or not scale_out.is_contiguous()
             )
         )
@@ -158,7 +169,6 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
     """
     M, K = XQ.shape
     E, N, _ = WQ.shape
-    k_blocks = K // MX32_BLOCK_K
     _check_operands(
         XQ,
         WQ,
@@ -207,6 +217,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
     )
     x_scale_m16k4 = bool(x_scale_m16k4)
     fuse_quant = scale_out is not None
+    so_k128 = fuse_quant and scale_out.shape[1] != Out.shape[1] // MX32_BLOCK_K
     specialization = constexpr + (MX32_BLOCK_K, 1, False, 0, False, x_scale_m16k4)
     swiglu = bool(swiglu)
     swiglu_limit = float(swiglu_limit)
@@ -226,6 +237,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
         x_scale_m16k4,
         int(persistent_programs),
         k_tail,
+        so_k128,
     )
     _g._run_compiled(
         _g.gemm_a8w8_launcher.lazy(),
@@ -238,7 +250,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
         stream,
         N,
         K,
-        k_blocks,
+        x_scale.shape[1],
         K,
         Out.stride(0),
         *constexpr,
@@ -269,6 +281,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_generic_gfx1250(
         has_bias,
         x_scale_m16k4,  # a_scale_m16
         int(persistent_programs),
+        so_k128,
         specialization_key=specialization,
     )
     return Out
@@ -301,9 +314,12 @@ def run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
     """
     M, K = XQ.shape
     E, N, _ = WQ.shape
-    k_blocks = K // MX32_BLOCK_K
-    num_k_tiles = K // TILE_K
+    k_tail = K % TILE_K != 0
     k_pair = _g.compute_kernel_k_pair(num_buffers, tile_n, tile_m)
+    num_k_tiles = -(-K // (TILE_K * k_pair)) * k_pair if k_tail else K // TILE_K
+    so_k128 = (
+        scale_out is not None and scale_out.shape[1] != Out.shape[1] // MX32_BLOCK_K
+    )
     _check_operands(
         XQ,
         WQ,
@@ -317,6 +333,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
         w_scale_32x32,
         swiglu,
         scale_out,
+        k_tail_ok=not w_scale_32x32,
     )
     if K < 512 or num_k_tiles % k_pair:
         raise RuntimeError(
@@ -351,7 +368,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
     # fuse_quant_out, m_run_cap, c_vmem_store, xcd_swizzle, rotate_n, n_major,
     # fuse_act_mul, act_limit, l2_prefetch, then the grouped options.
     tail = (scale_out is not None, 32, False, 0, False, False, False, 0.0, False)
-    tail += (E, bool(swiglu), float(swiglu_limit), m_align, has_bias)
+    tail += (E, bool(swiglu), float(swiglu_limit), m_align, has_bias, k_tail, so_k128)
     _g._run_compiled(
         _g._gemm_a8w8_compute_bound_launcher.lazy(),
         _g._ptr_arg(Out),
@@ -363,7 +380,7 @@ def run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
         stream,
         N,
         K,
-        k_blocks,
+        x_scale.shape[1],
         K,
         Out.stride(0),
         _g._ptr_arg(Out if scale_out is None else scale_out),  # arg_out
@@ -379,7 +396,13 @@ def run_grouped_gemm_a8w8_mxfp8_32_gfx1250(
 
 
 # (tile_m, tile_n, num_buffers) that the compute-bound kernel has, with 2x2 waves.
-_COMPUTE_PROFILES = {(256, 256, 4), (256, 256, 2), (128, 128, 4), (128, 256, 4)}
+_COMPUTE_PROFILES = {
+    (256, 256, 4),
+    (256, 256, 2),
+    (128, 128, 4),
+    (128, 256, 4),
+    (192, 320, 4),
+}
 
 
 def flydsl_grouped_gemm_a8w8_masked(
@@ -422,8 +445,9 @@ def flydsl_grouped_gemm_a8w8_masked(
     kernel, other wave grids the generic kernel. With ``persistent_workers`` the
     generic kernel runs that many programs, each over a share of the tiles.
     K is a multiple of 32; the M16K4 ``a_scale`` and ``w_scale`` hold whole
-    groups of 128 (``scale_k_blocks``). Only the generic kernel takes a K that
-    is not a multiple of 128, so it then also takes the 2x2 tiles.
+    groups of 128 (``scale_k_blocks``); a row-major ``a_scale`` or ``scale_out``
+    can have either width. With a K that is not a multiple of 128, the generic
+    kernel takes the 2x2 tiles that the compute-bound kernel does not have.
     """
     out2 = out.view(contiguous_m, -1)
     XQ = a.view(contiguous_m, K)
@@ -432,9 +456,7 @@ def flydsl_grouped_gemm_a8w8_masked(
     if a_scale_m16k4 and compute:
         a_scale = m16k4_scale_to_row_major(a_scale, contiguous_m, K)
         a_scale_m16k4 = False
-    x_scale = a_scale.view(
-        contiguous_m, scale_k_blocks(K) if a_scale_m16k4 else K // MX32_BLOCK_K
-    )
+    x_scale = a_scale.view(contiguous_m, -1)
     ws = w_scale.view(n_experts, N, scale_k_blocks(K))
     cluster_n = max(1, int(cluster_n))
     kw = {

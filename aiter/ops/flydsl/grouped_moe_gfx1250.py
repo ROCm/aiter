@@ -958,6 +958,7 @@ def _grouped_a8w4_tdm_moe(
         grouped_a8w8_compute_bound,
         grouped_a8w8_fuses_quant,
         grouped_a8w8_num_buffers,
+        scale_k_blocks,
     )
     from aiter.ops.flydsl.grouped_gemm_mxfp4 import flydsl_grouped_gemm_a8w4_masked
     from aiter.ops.flydsl.moe_kernels import (
@@ -1510,12 +1511,7 @@ def _grouped_a8w4_tdm_moe(
     _compact_ascale_buf = None
     _row_to_token = _apre_row_to_token
     # The compute-bound a8w8 GEMM1 (2x2 waves) reads a row-major scale.
-    _a1_rm_gather = (
-        _compact_ascale
-        and _is_a8w8
-        and (m_warp, n_warp) == (2, 2)
-        and model_dim % 128 == 0
-    )
+    _a1_rm_gather = _compact_ascale and _is_a8w8 and (m_warp, n_warp) == (2, 2)
     if _compact_ascale:
         _compact_ascale_buf = torch.empty(
             (token_num, -(-model_dim // 128) * 4), dtype=torch.uint8, device=device
@@ -1622,8 +1618,11 @@ def _grouped_a8w4_tdm_moe(
             y = torch.empty(
                 (1, contiguous_m, inter_dim), dtype=torch.uint8, device=device
             )
+            # Rows of whole groups of 128 keep the 4-byte scale loads of GEMM2 aligned.
             a2_scale = torch.empty(
-                (contiguous_m, inter_dim // 32), dtype=torch.uint8, device=device
+                (contiguous_m, scale_k_blocks(inter_dim)),
+                dtype=torch.uint8,
+                device=device,
             )
         else:
             y = torch.empty((1, contiguous_m, inter_dim), dtype=dtype, device=device)

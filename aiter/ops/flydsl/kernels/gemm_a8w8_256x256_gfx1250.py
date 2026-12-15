@@ -200,6 +200,8 @@ def launch_gemm_a8w8_256x256(
     swiglu_limit: Constexpr[float] = 7.0,
     m_align: Constexpr[int] = 0,
     has_bias: Constexpr[int] = 0,
+    k_tail: Constexpr[bool] = False,
+    scale_out_k128: Constexpr[bool] = False,
 ):
     """A launch clusters ``i32_cm`` rows, the cluster_m that fits M, so no ``.cluster_dims`` is
     compiled in; ``use_cluster`` is False only for a launch of one workgroup.
@@ -242,6 +244,11 @@ def launch_gemm_a8w8_256x256(
     the fixed worst-case row count.
     ``has_bias``: ``arg_bias`` is ``[experts, N]`` (1 bf16, 2 fp32, 3 fp16), added
     before the activation.
+    ``k_tail`` (grouped only): K is a multiple of 32. The last TDM load is partial,
+    the A scale rows are ``stride_ascale_k`` bytes apart and the B scale holds
+    whole groups of 128.
+    ``scale_out_k128``: the rows of the ``arg_out`` scale hold whole groups of 128
+    columns (4 bytes), so that its 4-byte loads stay aligned.
     ``swiglu`` (grouped only): C is ``[M, N // 2]``, the gpt-oss SwiGLU of the
     column pairs (gate, up) of the GEMM result."""
 
@@ -350,6 +357,9 @@ def launch_gemm_a8w8_256x256(
     num_waves = m_warp * n_warp
     block = num_waves * WAVE
     KPAIR = compute_kernel_k_pair(num_buffers, tile_n, tile_m)
+    assert not k_tail or (
+        grouped and not b_scale_32x32
+    ), "k_tail needs the grouped path and the n32k4 B scale"
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
     # 4-half stall-free KPAIR=2 Source C Reuse (192x128 nb3 and selected
@@ -359,9 +369,13 @@ def launch_gemm_a8w8_256x256(
     )
     # Pins pay off for non-_QUAD_SRC_C mx32 tiles and the 128x128 mx128 tile;
     # _QUAD_SRC_C tiles and larger mx128 tiles run unpinned.
+    # The pins, the ASM schedule hints, the wide A-scale panel and the two seed
+    # banks are not tuned for the 192x320 tile, which is slower with them.
+    tile_192x320 = (tile_m, tile_n) == (192, 320)
     _PIN_VGPR_ACTIVE = const_expr(
         _HAS_SCHED_VGPR
         and not _QUAD_SRC_C
+        and not tile_192x320
         and (mx32 or (tile_m == tile_n == 128 and persistent_n_tiles == 1))
     )
     base_32x32 = (
@@ -386,6 +400,8 @@ def launch_gemm_a8w8_256x256(
     elif square and num_buffers == 4 and k_tiles_class == -1:
         # Small grids and single-panel K lose throughput with 32-byte loads.
         SA_PANEL_STAGES = 8
+    if tile_192x320:
+        SA_PANEL_STAGES = 1
     SA_PANEL_WIDTH = SA_PANEL_STAGES * (SUPER_K // 32)
     SA_PANEL_PAD = 4 if SA_PANEL_STAGES > 1 else 0
     SA_PANEL_ROW = SA_PANEL_WIDTH + SA_PANEL_PAD
@@ -554,7 +570,13 @@ def launch_gemm_a8w8_256x256(
         + (f"_ma{m_align}" if m_align else "")
         + ({0: "", 1: "_bias", 2: "_biasf32", 3: "_biasf16"}[has_bias])
         + (f"_swiglu{swiglu_limit:g}" if swiglu else "")
+        + ("_ktail" if k_tail else "")
+        + ("_so128" if scale_out_k128 else "")
     )
+
+    def _scale_out_row(ldc64):
+        """Bytes between the rows of the fused quant scale: one for each 32 C columns."""
+        return (ldc64 + 127) // 128 * 4 if const_expr(scale_out_k128) else ldc64 // 32
 
     def _run_tile(
         arg_c: fx.Pointer,
@@ -578,8 +600,13 @@ def launch_gemm_a8w8_256x256(
         # Allow back-to-back WMMA issue (SCHED_MODE bit 4). Other gfx1250 MX
         # GEMMs already set this; omitting it leaves a stall between MFMA waves.
         rocdl.disable_xdl_arb_stall()
-        K_TILES = i32_k // (tile_k * split_k)
+        if const_expr(k_tail):
+            K_TILES = (i32_k + SUPER_K - 1) // SUPER_K * KPAIR
+        else:
+            K_TILES = i32_k // (tile_k * split_k)
         k64 = fx.Int64(i32_k)
+        # The n32k4 B scale holds whole groups of 128.
+        ks32 = (i32_k + 127) // 128 * 128 if const_expr(k_tail) else i32_k
         lda64 = fx.Int64(i32_lda)
         ldc64 = fx.Int64(i32_ldc)
         Kp16 = k64 * 16
@@ -732,14 +759,16 @@ def launch_gemm_a8w8_256x256(
         ) * Kp16 + k_elem0 * 16
         if const_expr(mx32):
             sa_row64 = (
-                fx.Int64(i32_stride_ascale_k) if const_expr(batched) else k64 // 32
+                fx.Int64(i32_stride_ascale_k)
+                if const_expr(batched or k_tail)
+                else k64 // 32
             )
             sa_off0 = (
                 (blk_m64 // 32) * k64 + k_elem0
                 if const_expr(a_scale_preshuffled)
                 else blk_m64 * sa_row64 + k_elem0 // 32
             )
-            sb_k64 = k64 // 32 if const_expr(b_scale_32x32) else k64
+            sb_k64 = k64 // 32 if const_expr(b_scale_32x32) else fx.Int64(ks32)
             sb_off0 = (
                 blk_n64_ld // (64 if const_expr(fuse_act_mul) else 32)
             ) * sb_k64 + (k_elem0 // 32 if const_expr(b_scale_32x32) else k_elem0)
@@ -802,9 +831,13 @@ def launch_gemm_a8w8_256x256(
             sa_gstride = (
                 i32_k
                 if const_expr(a_scale_preshuffled)
-                else (i32_stride_ascale_k if const_expr(batched) else i32_k // 32)
+                else (
+                    i32_stride_ascale_k
+                    if const_expr(batched or k_tail)
+                    else i32_k // 32
+                )
             )
-            sb_gstride = i32_k // 32 if const_expr(b_scale_32x32) else i32_k
+            sb_gstride = i32_k // 32 if const_expr(b_scale_32x32) else ks32
             sa_bound = sa_oob
         else:
             SA_SHAPE, SB_SHAPE = (SC_K, tile_m), (N_BLOCKS, SC_K)
@@ -896,6 +929,8 @@ def launch_gemm_a8w8_256x256(
                 if const_expr(owner == 1)
                 else (sb_tile_shift if const_expr(owner == 3) else fx.Int32(0))
             )
+            # Bytes of one row from the first K tile: A, B, A scale, B scale.
+            k_extent = (i32_k, i32_k * 16, i32_k // 32, ks32)[owner]
             return (
                 Vec(desc.dgroup0),
                 Vec(desc.dgroup1),
@@ -903,11 +938,13 @@ def launch_gemm_a8w8_256x256(
                 fx.Int32(global_step),
                 tile_shift,
                 dim2,
+                fx.Int32(k_extent),
             )
 
         tdm_regs = (
             fx.full(4, 0, fx.Int32),
             fx.full(8, 0, fx.Int32),
+            fx.Int32(0),
             fx.Int32(0),
             fx.Int32(0),
             fx.Int32(0),
@@ -921,9 +958,15 @@ def launch_gemm_a8w8_256x256(
             tdm_regs = _owned_tdm_desc(2)
         else:
             tdm_regs = _owned_tdm_desc(3)
-        dgroup0, dgroup1, tdm_lds_step, tdm_global_step, tdm_tile_shift, tdm_dim2 = (
-            tdm_regs
-        )
+        (
+            dgroup0,
+            dgroup1,
+            tdm_lds_step,
+            tdm_global_step,
+            tdm_tile_shift,
+            tdm_dim2,
+            tdm_k_extent,
+        ) = tdm_regs
 
         tdm_desc = tdm_ops.TDMDescriptor2D(as_ir_value(dgroup0), as_ir_value(dgroup1))
         tdm_base_lds, tdm_base_lo, tdm_base_hi = (
@@ -957,6 +1000,12 @@ def launch_gemm_a8w8_256x256(
                 base_hi,
                 tile_delta,
             )
+            if const_expr(k_tail):
+                # The last load stops at the real K; the rest of its LDS tile is
+                # zero.
+                desc = tdm_ops.clamp_tensor_descriptor_2d_inner_extent(
+                    desc, tdm_k_extent - tile_delta
+                )
             if const_expr(SA_PANEL_STAGES > 1):
                 desc = tdm_ops.clamp_tensor_descriptor_2d_inner_extent(
                     desc,
@@ -1156,6 +1205,7 @@ def launch_gemm_a8w8_256x256(
         # tiles use `_k_pair_step`.
         ASM_PIPE_ACTIVE = const_expr(
             mx32
+            and not tile_192x320
             and k_tiles_class > 0
             and not ((tile_m == 128 or tile_n == 128) and k_tiles_class == 1)
         )
@@ -1310,7 +1360,7 @@ def launch_gemm_a8w8_256x256(
         # per SIMD; ping-ponging their seed banks across even/odd K-steps
         # removes Q2/Q3 WAR hazards (192x128 with 32x32 B-scale takes unpinned
         # `_QUAD_SRC_C`, which also uses two banks for its K-pair stages).
-        rectangular = mx32 and (tile_m != tile_n)
+        rectangular = mx32 and (tile_m != tile_n) and not tile_192x320
         # The 256x256 four-slot CN4 mid-K profile loses throughput with two banks.
         dual_square = square and (
             k_tiles_class <= 0
@@ -2429,7 +2479,7 @@ def launch_gemm_a8w8_256x256(
             )
             GN = OUT_TN // 32
             S8_OFF = tile_m * C8_ROW
-            srow = ldc64 // 32  # scale row stride: one byte per 32 C columns
+            srow = _scale_out_row(ldc64)
             if const_expr(fuse_act_mul):
                 c8_off = blk_m64 * ldc64 + blk_n64 // 2
                 sbase_blk = blk_n64 // 64
@@ -2607,7 +2657,7 @@ def launch_gemm_a8w8_256x256(
                             c8,
                             row64 * ldc64 + q_col0 + fx.Int64(j) * 32,
                             s8,
-                            row64 * (ldc64 // 32) + q_col0 // 32 + fx.Int64(j),
+                            row64 * _scale_out_row(ldc64) + q_col0 // 32 + fx.Int64(j),
                         )
             else:
                 c_off_rt = c_off_rt_out = blk_m64 * ldc64 + blk_n64

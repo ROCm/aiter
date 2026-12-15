@@ -687,6 +687,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             7.0,  # swiglu_limit
             0,  # m_align
             0,  # has_bias
+            False,  # k_tail
+            False,  # scale_out_k128
         )
         _run_compiled(
             _gemm_a8w8_compute_bound_launcher.lazy(),

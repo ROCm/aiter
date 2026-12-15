@@ -1389,6 +1389,45 @@ def test_grouped_a8w8_k_tail_tuned_tiles(tokens, m_warp, n_warp, workers, monkey
     assert not compute
 
 
+@pytest.mark.parametrize("tokens", [77, 1024])
+@pytest.mark.parametrize("dim,experts", [(960, 64), (2880, 8)])
+def test_grouped_a8w8_k_tail_compute_bound_tile(tokens, dim, experts, monkeypatch):
+    """The 192x320 tile of the compute-bound kernel takes a K tail, and GEMM2
+    reads the scale rows of whole groups of 128 that GEMM1 writes. 960 has 8 K
+    tiles and 2880 (gpt-oss-120b) has 23, which is the mid-K class of the kernel."""
+    from aiter.ops.flydsl import grouped_gemm_a8w8_gfx1250 as a8w8
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
+
+    compute = []
+    original = a8w8.run_grouped_gemm_a8w8_mxfp8_32_gfx1250
+    monkeypatch.setattr(
+        a8w8,
+        "run_grouped_gemm_a8w8_mxfp8_32_gfx1250",
+        lambda *a, **k: compute.append(1) or original(*a, **k),
+    )
+    row = {
+        "tile_m": "192",
+        "tile_n": "320",
+        "tile_k": "128",
+        "tile_m2": "192",
+        "tile_n2": "320",
+        "tile_k2": "128",
+        "m_warp": "2",
+        "n_warp": "2",
+        "m_warp2": "2",
+        "n_warp2": "2",
+        "num_buffers": "4",
+        "num_buffer_stage2": "4",
+    }
+    monkeypatch.setattr(grouped, "_find_grouped_config", lambda **kw: row)
+    calls = _count_a8w8_gemms(monkeypatch)
+    run_moe(
+        "a8w8", experts=experts, tokens=tokens, topk=4, model_dim=dim, inter_dim=dim
+    )
+    assert calls == [(192, 2, 2)] * 2
+    assert len(compute) == 2
+
+
 def test_grouped_a8w8_swiglu_limit_clamps(monkeypatch):
     calls = _count_a8w8_gemms(monkeypatch)
     run_moe("a8w8", swiglu_limit=1.0)

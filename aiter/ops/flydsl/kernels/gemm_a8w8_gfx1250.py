@@ -146,6 +146,7 @@ def build_gemm_a8w8_task(
     has_bias: Constexpr[int] = 0,
     a_scale_m16: Constexpr[bool] = False,
     persistent_programs: Constexpr[int] = 0,
+    scale_out_k128: Constexpr[bool] = False,
     fuse_quant_out: Constexpr[bool] = False,
     k_pipe: Constexpr[int] = 0,
     b_nt: Constexpr[bool] = False,
@@ -655,7 +656,9 @@ def build_gemm_a8w8_task(
                 )
                 # Batched A scale is [M, B, K//32]: its row stride is B * K//32.
                 stride_ask64 = (
-                    fx.Int64(i32_stride_ascale_k) if const_expr(batched) else k64 // 32
+                    fx.Int64(i32_stride_ascale_k)
+                    if const_expr(batched or k_tail)
+                    else k64 // 32
                 )
             elif const_expr(mx128):
                 nb_oob = (i32_n // 128 - blk_n // 128) if not ALIGNED_N else None
@@ -1949,7 +1952,11 @@ def build_gemm_a8w8_task(
 
             s8 = fx.recast_iter(fx.Int8, arg_scale_out_k)
             v2i32_ty = T.vec(2, T.i32)
-            srow = ldc64 // 32  # scale row stride: output row width / 32
+            # Scale row stride: the output row width / 32, or whole groups
+            # of 128 columns.
+            srow = (
+                (ldc64 + 127) // 128 * 4 if const_expr(scale_out_k128) else ldc64 // 32
+            )
 
             def _store_e4m3_tile(lds8, gc8_base, c8_off, out_cols, c8_row):
                 c8_tile = (tile_m, c8_row)
@@ -2460,6 +2467,7 @@ def launch_gemm_a8w8(
     has_bias: Constexpr[int] = 0,
     a_scale_m16: Constexpr[bool] = False,
     persistent_programs: Constexpr[int] = 0,
+    scale_out_k128: Constexpr[bool] = False,
 ):
     kernel_gemm_a8w8, block, _, _ = build_gemm_a8w8_task(
         tile_m=tile_m,
@@ -2495,6 +2503,7 @@ def launch_gemm_a8w8(
         has_bias=has_bias,
         a_scale_m16=a_scale_m16,
         persistent_programs=persistent_programs,
+        scale_out_k128=scale_out_k128,
     )
     use_cluster = cluster_m > 1 or cluster_n > 1
     gx = (i32_m + (tile_m - 1)) // tile_m
