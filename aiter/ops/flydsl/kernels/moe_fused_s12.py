@@ -29,8 +29,10 @@ tiles never wait. No acquire fence: no load of this launch touches the intermedi
 of a block before the block's counter is complete, kernel start leaves no stale
 copy in L2, and no cache line holds the intermediate of two sort blocks: the FP8
 rows are whole tiles, and the sorted e8m0 scales of a 32-row group fill whole
-lines (only sort blocks of at least MIN_SORT_BLOCK = 32 rows are fused). A wait gives up after SPIN_MAX polls and counts the event in the
-workspace error word (`errors()`); that would be a bug, never expected.
+lines (only sort blocks of at least MIN_SORT_BLOCK = 32 rows are fused). A wait
+that gives up after SPIN_MAX polls (a bug, never expected) adds 1 to the error
+word (`errors()`) and stops the kernel (`s_trap`): the call fails instead of giving
+wrong output, and no later call starts from a stale counter.
 
 Use: `with moe_fused_s12.enabled(): aiter.fused_moe(...)` (op tests), or
 `install()` for a whole process (serving, env AITER_MOE_FUSED_S12=1), with `_fp8`
@@ -193,6 +195,8 @@ def _counter_hooks(ws, tid, producers, consumers):
                     n = n + fx.Int32(1)
                 if v < producers:
                     _atomic(llvm.AtomicBinOp.add, ws + fx.Int64(ERR_OFF), 1)
+                    # FlyDSL has no trap API; s_trap 2 is what llvm.trap lowers to
+                    llvm.InlineAsmOp(None, [], "s_trap 2", "", has_side_effects=True)
 
         _wait()
         gpu.barrier()

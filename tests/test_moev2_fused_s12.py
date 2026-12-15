@@ -17,6 +17,7 @@ Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README
 
 import functools
 import pathlib
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -573,3 +574,59 @@ def test_switch_on_gives_the_switch_off_output(
             torch.testing.assert_close(got, want, atol=1e-2, rtol=1.6e-2)
     ran = {k: after[k] - before[k] for k in after}
     assert ran == {k: 3 * launches.get(k, 0) for k in ran}
+
+
+def _needs_gfx950_with_256_cus():
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("the fused kernel is gfx950's")
+    if get_cu_num() != 256:
+        # The tuned lookup does not fall back across CU counts.
+        pytest.skip("the shipped rows are tuned for gfx950 with 256 CUs")
+
+
+# The child sets SPIN_MAX before the fused kernel is traced; FlyDSL caches a kernel by
+# its IR, so the shorter wait stays in that process.
+_TIMEOUT_CHILD = """
+import sys
+
+import torch
+
+sys.path.insert(0, "tests")
+from moe_dispatch import gpu_differential
+
+import aiter.fused_moe as fm
+from aiter.ops.flydsl.kernels import moe_fused_s12 as s12
+
+s12.SPIN_MAX = 1 << 12
+call = gpu_differential._make_call("a8w4", {case!r})
+fm.fused_moe(**call)
+with s12.enabled():
+    s12.workspace()[0] = -(1 << 20)  # sort block 0 never becomes ready
+    fm.fused_moe(**call)
+    torch.cuda.synchronize()
+print("CALL DONE", s12.errors(), s12.stats(), flush=True)
+"""
+
+
+def test_a_wait_that_times_out_stops_the_kernel():
+    """A stage-2 tile whose sort block never becomes ready must not go on with an
+    incomplete intermediate: the fused kernel traps, so the call fails loudly."""
+    _needs_gfx950_with_256_cus()
+    (case,) = [p.values[0] for p in _GPU_CASES if p.id == "fused_v2"]
+    child = subprocess.run(
+        [sys.executable, "-c", _TIMEOUT_CHILD.format(case=case)],
+        cwd=pathlib.Path(__file__).resolve().parent.parent,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    assert child.returncode != 0 and "CALL DONE" not in child.stdout, (
+        child.returncode,
+        child.stdout[-2000:],
+        child.stderr[-2000:],
+    )
