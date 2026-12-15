@@ -39,6 +39,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
+import pytest
 import torch
 
 import aiter
@@ -1061,6 +1062,23 @@ def kwave_table_cases():
 
 def summarize(title, rows):
     aiter.logger.info(f"{title} summary:\n{pd.DataFrame(rows).to_markdown()}")
+
+
+# pytest nodes of the gfx1250 CI manifest. One M tile, a ragged M, and above
+# 1024 rows the compute-bound kernel.
+@pytest.mark.parametrize("mnk", [(1, 1024, 4096), (17, 1024, 4096), (2048, 1024, 4096)])
+def test_gfx1250_gemm_matches_torch_ref(mnk):
+    if not get_gfx().startswith("gfx1250"):
+        pytest.skip(f"gfx1250 only, got {get_gfx()}")
+    previous = torch.get_default_device()
+    torch.set_default_device("cuda")
+    try:
+        row = test_gemm(*mnk)
+    finally:
+        torch.set_default_device(previous)
+    assert row["libtype"] == "flydsl", row
+    assert ("_compute_" in row["kernelName"]) == (mnk[0] > 1024), row
+    assert row["err"] == 0, row
 
 
 def tuned_shapes():
