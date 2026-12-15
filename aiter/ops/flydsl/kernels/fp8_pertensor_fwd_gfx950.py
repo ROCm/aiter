@@ -23,6 +23,7 @@ This is the naive revision, a base to optimize from:
   * S^T = K Q^T and O^T = V^T P^T with the 16x16x32 fp8 MFMA, so a lane holds the
     scores and the output of one query row (lane % 16) and the softmax state moves
     between lanes only for the row maximum and the row sum;
+  * V stays row-major in LDS; a V^T operand is one ds_read_b64_tr_b8;
   * online softmax in base 2, a mask test for each score, no software pipeline.
 """
 
@@ -184,6 +185,14 @@ def build_fp8_pertensor_fwd(
             fx.mma_atom_call(mma_atom, c_frag, a_frag, b_frag, c_frag)
             return Vec(c_frag.load())
 
+        tr_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans8_64b(), fp8)
+
+        def lds_load_tr(base, off):
+            frag = fx.make_rmem_tensor(8, fp8)
+            view = fx.make_view(base + fx.Int32(off), fx.make_layout(8, 1))
+            fx.copy(tr_atom, view, frag)
+            return Vec(frag.load())
+
         zero8 = Vec.filled(1, 0, fx.Int64).bitcast(fp8)
 
         tid = fx.Int32(gpu.thread_idx.x)
@@ -318,17 +327,23 @@ def build_fp8_pertensor_fwd(
                 )
                 gpu.barrier()
 
-                # S^T tile j: the lane holds keys kv0 + j * 16 + g * 4 + [0..3] of q_row.
+                # S^T tile j = 2c + s: MFMA row a is key c * 32 + (a // 4) * 8 + s * 4 + a % 4,
+                # so the lane holds keys kv0 + c * 32 + g * 8 + s * 4 + [0..3] of q_row and
+                # the two tiles of one c give it 8 consecutive keys.
+                k_row = (l16 // 4) * 8 + l16 % 4
                 x = []
                 for j in range_constexpr(N_TILES):
+                    j_row = (j // SUBS) * MFMA_K + (j % SUBS) * 4
                     s = zero4
                     for ks in range_constexpr(len(QK_STEPS)):
-                        k_a = lds_load(k_lds, (l16 + j * 16) * K_STRIDE + d_lane[ks], 8)
+                        k_a = lds_load(
+                            k_lds, (k_row + j_row) * K_STRIDE + d_lane[ks], 8
+                        )
                         if const_expr(QK_STEPS[ks] + MFMA_K > D):
                             k_a = (d_lane[ks] < D).select(k_a, zero8)
                         s = mfma(k_a, q_frag[ks], s)
                     for i in range_constexpr(4):
-                        key = kv0 + g * 4 + (j * 16 + i)
+                        key = kv0 + g * 8 + (j_row + i)
                         if const_expr(SOFT_CAP):
                             z = fx.Float32(logits_soft_cap) * fx.tanh(
                                 s[i] * (scale * fx.Float32(1.0 / logits_soft_cap))
@@ -358,9 +373,11 @@ def build_fp8_pertensor_fwd(
                     l_new = l_new + pi
                 alpha4 = Vec.from_elements([alpha], fx.Float32).broadcast_to(4)
 
-                # PV step c: operand byte s * 4 + r of lane group g is key
-                # c * 32 + s * 16 + g * 4 + r, the order of the S^T accumulators. P and V
-                # use this same key order.
+                # PV step c: operand byte b of lane group g is key c * 32 + g * 8 + b, the
+                # order of the S^T accumulators. ds_read_b64_tr_b8 gives V^T in this order:
+                # in a group of 16 lanes, lane l16 addresses row l16 // 2, bytes
+                # 8 * (l16 % 2) + [0..7], and receives byte l16 of the 8 rows.
+                tr_off = (g * 8 + l16 // 2) * V_STRIDE + (l16 % 2) * 8
                 p_b = [
                     Vec.from_elements(
                         p[c * SUBS * 4 : (c + 1) * SUBS * 4], fx.Float32
@@ -370,20 +387,8 @@ def build_fp8_pertensor_fwd(
                 for dt in range_constexpr(DV_TILES):
                     acc = o_acc[dt] * alpha4
                     for c in range_constexpr(PV_STEPS):
-                        v_a = Vec.from_elements(
-                            [
-                                fx.ptr_load(
-                                    v_lds
-                                    + fx.Int32(
-                                        (g * 4 + (c * MFMA_K + s * 16 + r)) * V_STRIDE
-                                        + l16
-                                        + dt * 16
-                                    )
-                                )
-                                for s in range_constexpr(SUBS)
-                                for r in range_constexpr(4)
-                            ],
-                            fp8,
+                        v_a = lds_load_tr(
+                            v_lds, tr_off + c * MFMA_K * V_STRIDE + dt * 16
                         )
                         acc = mfma(v_a, p_b[c], acc)
                     o_acc[dt] = acc
