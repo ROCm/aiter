@@ -3,7 +3,7 @@
 
 """What each FlyDSL AOT cache is built from: the one place that says so.
 
-``aiter/ops/flydsl/aot_cache.py`` names an entry by the contents of the source
+``aiter/aot/flydsl/aot_cache.py`` names an entry by the contents of the source
 files and the values of the environment variables its cache declares, so an
 edit to a declared file, or another value of a declared variable, makes that
 cache miss and no other. A launcher only names its cache
@@ -17,7 +17,7 @@ cache.
 ``WARM_UP_MODULES`` lists the replay modules no build runs (other than the
 GEMM one, whose tuned shapes the runtime warms up one by one), with the caches
 each fills: the first launch that finds no entry of one on disk runs that
-replay for the device (``aiter/ops/flydsl/aot_warm_up.py``).
+replay for the device (``aiter/aot/flydsl/aot_warm_up.py``).
 
 A file or a variable that is missing here invalidates nothing. A prebuild and
 ``tests/test_flydsl_aot_launch.py`` raise for the omissions they can see: a
@@ -559,7 +559,7 @@ AOT_CACHES = {
 # tuned shapes are warmed up at their lookups
 # (``common.SHAPE_WARM_UP_MODULES``: GEMM). Each is run the first time
 # a process needs what it builds, for its device
-# (``aiter/ops/flydsl/aot_warm_up.py``):
+# (``aiter/aot/flydsl/aot_warm_up.py``):
 #
 # * ``caches``: the AOT caches it fills. The first launch that finds no entry
 #   of one on disk runs it.
