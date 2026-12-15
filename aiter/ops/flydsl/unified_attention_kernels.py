@@ -1132,7 +1132,7 @@ def flydsl_fp8_extend(
     num_seqs,
     max_seqlen_k=0,
 ):
-    """Run the vendored fp8_extend kernel; returns ``out`` (written in place).
+    """Run the FlyDSL fp8_extend kernel; returns ``out`` (written in place).
 
     Calls the launcher directly rather than through a checking wrapper: the gate
     already checked everything extend asserts (dtypes, strides, int32 metadata,
@@ -1152,8 +1152,8 @@ def flydsl_fp8_extend(
         float(softmax_scale),
         window=_fp8_extend_window(window_size),
         bias=P_MAX_LOG2,
-        # Opt-in exp-free softmax, for measurement; default keeps the exp path. Read
-        # per call: the AOT replay and the tests switch it within one process.
+        # Opt-in exp-free softmax, for measurement; default keeps the exp path
+        # (arXiv:2611.09225). Read per call: the AOT replay and the tests switch it within one process.
         exp_free=os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "0") == "1",
         # Enables split-KV of length-1 rows.
         max_seqlen_k=int(max_seqlen_k),

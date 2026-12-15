@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Vendored from vllm-project/vllm#69191 (rocm_fp8_extend, d4ed640220); modified for
+# Adapted from the AMD FlyDSL kernel in vllm-project/vllm#69191 (rocm_fp8_extend, d4ed640220); modified for
 # aiter: FP8 query with descale, split-KV decode rows, sliding window, D128,
 # graph-safe workspace.
 """Causal FP8 extend (prefill) attention on gfx950 in FlyDSL: head size 64 or 128,
@@ -22,8 +22,8 @@ directly; the row sums come from the same P bytes, so keys whose P rounds to zer
 out of numerator and denominator.
 
 The query is FP8 e4m3 with a per-tensor descale, and P is either e4m3(exp2(s c + bias - m))
-(exp2 + RNE e4m3), or, with `exp_free`, the e4m3 code 8 z + 56 for z = log2(P),
-computed by the QK MFMA (no exponential or FP8 conversion per element). With
+(exp2 + RNE e4m3), or, with `exp_free`, the e4m3 code 8 z + 56 for z = log2(P)
+(arXiv:2611.09225), computed by the QK MFMA (no exponential or FP8 conversion per element). With
 `exp_free`, codes below 8 are e4m3 subnormals and codes below 0.5 round to zero.
 
 K/V tiles are LDS-DMA'd one 16-row block per instruction through per-block buffer
@@ -194,7 +194,11 @@ def _launcher(
     """hk: KV heads; kv_s0 / kv_s1 / kv_sh: page, row and head strides of the cache
     (bytes); logb: binary-search depth over the requests; ppb: 16-row blocks per page;
     window: sliding window (0 = none), query p sees keys p - window + 1 .. p;
-    exp_free: Mitchell codes instead of exp2 + RNE e4m3 for P;
+    exp_free: Schraudolph-style e4m3 codes (8 z + 56, z = log2 P) instead of exp2 +
+      RNE e4m3 for P. Folding the exp-approximation affine into the QK scale so the
+      score MFMA emits codes follows arXiv:2611.09225 (Eq. 9, M = 3).
+      Wu, Korhonen, Carabano Bravo, Fused-Softmax for efficient quantized attention,
+      arXiv:2611.09225 (https://arxiv.org/abs/2611.09225);
     gqa: query heads per KV head (a power of two <= 32, so a wave's 32 columns hold
     32 // gqa tokens x gqa heads); hd: head size (64 or 128);
     nbuf: LDS stages; tile j + nbuf - 1 is DMA'd while tile j is computed.

@@ -163,7 +163,7 @@ def unified_attention(
       Mixed batches with length-1 rows are served and split over KV;
       AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS=0 declines them (they then go to
       Triton/Gluon under ``backend=None``). AITER_FLYDSL_FP8_EXTEND_EXP_FREE=1
-      selects an exp-free softmax variant. Pure decode (max_seqlen_q == 1) is not
+      selects an exp-free softmax variant (arXiv:2611.09225). Pure decode (max_seqlen_q == 1) is not
       served by this kernel.
 
     Table entries past a sequence's pages may hold anything (e.g. -1 padding).
