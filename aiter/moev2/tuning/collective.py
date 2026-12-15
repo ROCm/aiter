@@ -480,10 +480,8 @@ def comm_errors(out, ref) -> tuple:
 
 def _check(inputs):
     def check(out):
-        if tuple(out.shape) != tuple(inputs.reference.shape):
-            return f"output shape {tuple(out.shape)} != {tuple(inputs.reference.shape)}"
         reason = measure.check_output(out, inputs.reference)
-        if reason is not None:
+        if reason is not None and out.shape == inputs.reference.shape:
             max_abs, rel_l2 = comm_errors(out, inputs.reference)
             reason += f" (max abs {max_abs:.4g}, rel L2 {rel_l2:.4g})"
         return reason

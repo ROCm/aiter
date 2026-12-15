@@ -78,6 +78,8 @@ def errors(out, ref) -> tuple:
 
 def check_output(out, ref, err_ratio=ERR_RATIO, cos_tol=COS_TOL) -> str | None:
     """None if `out` passes against `ref`, else the reason."""
+    if tuple(out.shape) != tuple(ref.shape):
+        return f"mismatch: output shape {tuple(out.shape)} != {tuple(ref.shape)}"
     if not torch.isfinite(out).all():
         return "non-finite output"
     if not torch.isfinite(ref).all():

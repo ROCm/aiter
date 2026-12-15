@@ -906,7 +906,14 @@ def test_a_wrong_output_is_a_correctness_failure_however_its_reason_is_wrapped()
 
     ref = torch.ones(4, 8)
     assert measure.check_output(ref, ref) is None
-    for out in (torch.full_like(ref, float("nan")), torch.zeros_like(ref), -ref):
+    # A wrong shape too, whether it would broadcast against `ref` or not.
+    for out in (
+        torch.full_like(ref, float("nan")),
+        torch.zeros_like(ref),
+        -ref,
+        ref[:1],
+        torch.ones(4, 4),
+    ):
         reason = measure.check_output(out, ref)
         assert measure.correctness_failure(reason), reason
         wrapped = f"rank 3: copy 1, graph: {reason}{DEVICE_UNUSABLE}"

@@ -817,19 +817,31 @@ def test_a_near_tie_goes_to_the_ordinary_call_unless_a_runner_wins_again():
     assert "rank 1 lost" in warning
 
     # A run whose output is wrong timed again never ranks, even when every near-tied
-    # run is wrong.
-    def all_wrong(fake, task):
-        return [Result("rank 1: mismatch: again")] * len(task.plans)
+    # run is wrong: in its values, or in its shape (the comm check's reason).
+    import types
 
-    lines = []
-    wrong = _GroupFake(best[0] + 0.2, _direct_us, rivals=all_wrong)
-    outcomes = comm_search.tune(problem, "a8w4", _LocalFake(), wrong, log=lines.append)
-    assert not any(line.startswith("WARNING") for line in lines)
-    ranked = [o for o in outcomes if o.rank is not None]
-    assert ranked
-    assert all(search.UNCONFIRMED_NOTE not in o.notes for o in ranked)
-    assert all("timed again in turn" not in o.notes for o in ranked)
-    assert "failed: timed again: rank 1: mismatch: again" in outcomes[0].notes
+    import torch
+
+    from aiter.moev2.tuning import collective
+
+    check = collective._check(types.SimpleNamespace(reference=torch.ones(2, 8)))
+    shape = f"rank 1: copy 0, graph: {check(torch.ones(1, 8))}"
+    for reason in ("rank 1: mismatch: again", shape):
+
+        def all_wrong(fake, task, reason=reason):
+            return [Result(reason)] * len(task.plans)
+
+        lines = []
+        wrong = _GroupFake(best[0] + 0.2, _direct_us, rivals=all_wrong)
+        outcomes = comm_search.tune(
+            problem, "a8w4", _LocalFake(), wrong, log=lines.append
+        )
+        assert not any(line.startswith("WARNING") for line in lines), reason
+        ranked = [o for o in outcomes if o.rank is not None]
+        assert ranked
+        assert all(search.UNCONFIRMED_NOTE not in o.notes for o in ranked)
+        assert all("timed again in turn" not in o.notes for o in ranked)
+        assert f"failed: timed again: {reason}" in outcomes[0].notes
 
 
 def test_a_near_tie_times_at_most_the_kept_runner_sets_again():
