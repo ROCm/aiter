@@ -597,7 +597,7 @@ def check_decode_dispatch():
         for m, n, k, name in (feasible, lds, small):
             assert get_GEMM_config(m, n, k)["kernelName"] == name
 
-        def run(shape, expect_launches, tag, ref_bias=None, **kw):
+        def run(shape, expect_launches, tag, **kw):
             m, n, k, _ = shape
             xq, b, xs, ws, ref = _decode_operands(m, n, k)
             calls.clear()
@@ -613,6 +613,16 @@ def check_decode_dispatch():
         run(feasible, 1, "flydsl split_k=4")
         run(lds, 0, "LDS fallback")
         run(small, 1, "flydsl baseline")
+        # ND activations: M is the product of the leading dims, and the output
+        # keeps them.
+        m, n, k, _ = small
+        xq, b, xs, ws, ref = _decode_operands(m, n, k)
+        calls.clear()
+        out3 = gemm_a4w4(xq.view(2, m // 2, k // 2), b, xs, ws, bpreshuffle=True)
+        torch.cuda.synchronize()
+        assert len(calls) == 1, f"3D A: {len(calls)} flydsl_decode launches"
+        assert out3.shape == (2, m // 2, n)
+        _check_close(ref.to(out3.dtype), out3.view(m, n), "decode dispatch 3D A")
         # Unsupported arguments must skip FlyDSL and reach the asm fallback. The
         # asm entry point is stubbed: it rejects fp16 and faults on the
         # preshuffled operands of bpreshuffle=False, so only routing is checked.
@@ -954,8 +964,9 @@ def main():
     ):
         check_asm_last_tile_at_allocation_end()
         check_asm_4gib_operands()
-        check_decode_direct()
-        check_decode_dispatch()
+        if _FLYDSL_AVAILABLE:
+            check_decode_direct()
+            check_decode_dispatch()
 
     if gfx1250:
         return  # the split-K test runs the gfx950 256x256 kernels

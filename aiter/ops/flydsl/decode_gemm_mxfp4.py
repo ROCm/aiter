@@ -111,9 +111,7 @@ def flydsl_decode_gemm_mxfp4(
     from aiter.ops.flydsl.kernels.tensor_shim import (
         _run_compiled,
         current_stream_arg,
-        ptr_arg,
     )
-    from aiter.ops.flydsl.mxscale_preshuffle_kernels import _bound_reduce_exe
 
     M, packed_k = A.shape
     N = B.shape[0]
@@ -165,6 +163,9 @@ def flydsl_decode_gemm_mxfp4(
         )
     target = out
     if split_k > 1:
+        from aiter.ops.flydsl.kernels.tensor_shim import ptr_arg
+        from aiter.ops.flydsl.mxscale_preshuffle_kernels import _bound_reduce_exe
+
         if workspace is None:
             workspace = torch.empty(
                 (split_k, M, N), device=A.device, dtype=torch.float32

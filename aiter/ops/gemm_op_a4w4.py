@@ -179,7 +179,7 @@ def _gemm_a4w4_decode(A, B, A_scale, B_scale, out, kernel_name, dtype):
     fly = parse_flydsl_decode_name(kernel_name)
     if fly is None or get_gfx() not in DECODE_GEMM_MXFP4_ARCHS:
         return None
-    m, k = A.shape[0], A.shape[-1] * 2
+    m, k = A.numel() // A.shape[-1], A.shape[-1] * 2
     try:
         if (
             decode_gemm_mxfp4_lds_bytes(
