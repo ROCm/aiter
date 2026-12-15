@@ -32,6 +32,7 @@ from aiter.ops.triton._triton_kernels.attention.sol_tilt import (
     _sol_tilt_unit_kernel,
     _sol_tilt_valu_kernel,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.config_utils import (
     load_config_json,
     resolve_config_dir,
@@ -493,6 +494,10 @@ def _tilt_factors(
         )
     if not 1 <= rank <= d:
         raise ValueError(f"tilt rank must be in [1, {d}], got {rank}")
+    if d == 256 and get_arch() != "gfx950":
+        raise ValueError(
+            f"the tilt's head dim 256 factors need gfx950's LDS, got {get_arch()}"
+        )
     full = seqlen_k // kv_tile
     dev = k.device
     planes_a = torch.empty(
