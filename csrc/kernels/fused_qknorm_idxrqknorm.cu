@@ -16,11 +16,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
-#include <string_view>
 #include <type_traits>
 
 #include "aiter_dispatch.h"
 #include "aiter_stream.h"
+#include "gemm_dispatch_utils.h"
 #include "aiter_opus_plus.h"
 #include "opus/opus.hpp"
 #include "quant_utils.cuh"
@@ -39,26 +39,15 @@ constexpr int64_t kMultiRowMinRowsPerCu = 128;
 
 // One rule for both passes: the multi-row kernels and the fused split-K partials load are in
 // the gfx1250 code object only, and are launched only on a device that loads it. The device
-// pass builds them under __gfx1250__; the host asks the device for its own arch name, not
-// get_gpu_arch(), which reports a gfx1250-strict device (whose code object has neither) as
-// gfx1250 under the A0 asm opt-in.
+// pass builds them under __gfx1250__; the host asks the current device for its own arch name
+// (get_device_gfx, cached per device), not get_gpu_arch(), which reports a gfx1250-strict
+// device (whose code object has neither) as gfx1250 under the A0 asm opt-in.
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1250__)
 constexpr bool kHasGfx1250Kernels = false;
 #else
 constexpr bool kHasGfx1250Kernels = true;
 #endif
-static bool deviceHasGfx1250Kernels()
-{
-    static const bool has = [] {
-        hipDevice_t dev;
-        hipDeviceProp_t prop;
-        HIP_CALL(hipGetDevice(&dev));
-        HIP_CALL(hipGetDeviceProperties(&prop, dev));
-        const std::string_view arch(prop.gcnArchName);
-        return arch.substr(0, arch.find(':')) == "gfx1250";
-    }();
-    return has;
-}
+static bool deviceHasGfx1250Kernels() { return get_device_gfx() == "gfx1250"; }
 
 // On gfx12 a 32-lane warp is a whole wave32 wave, so what depends only on the warp
 // index is wave-uniform: readfirstlane keeps it in SGPRs (scalar loads of the
@@ -2264,9 +2253,9 @@ void launchFusedQKNormIdxrQKNorm(
     // them elsewhere), have no multi-row instantiation, nor does the split-K partials load.
     constexpr int kMultiRowsCfg = kHasGfx1250Kernels && !(kKvFp4 || kIndexFp4) ? kMultiRows : 1;
     constexpr bool kPartialsCfg = kHasGfx1250Kernels;
-    static const int64_t multi_row_min_rows = kMultiRowMinRowsPerCu * get_num_cu_func();
     const int rows_per_warp = kMultiRowsCfg > 1 && deviceHasGfx1250Kernels() &&
-                                      partials.num_splits == 0 && total_rows >= multi_row_min_rows
+                                      partials.num_splits == 0 &&
+                                      total_rows >= kMultiRowMinRowsPerCu * get_device_cu_num()
                                   ? kMultiRowsCfg
                                   : 1;
     const int64_t total_warps = (total_rows + rows_per_warp - 1) / rows_per_warp;
