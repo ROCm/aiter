@@ -457,6 +457,9 @@ def _rms_norm_fwd_dispatch(
     # directly (not each other) so the vLLM no-add path pays a single torch_compile_guard.
     out = torch.empty_like(input)
     if _use_hip_common(input, use_model_sensitive_rmsnorm, hip_model_sensitive=True):
+        if use_model_sensitive_rmsnorm:
+            # The HIP kernel reads N weights without checking them; T5 keeps the opus checks.
+            _check(input, weight, allow_row_stride=True)
         # Positional on purpose: these are torch custom ops, and a keyword argument costs
         # about 0.2 us more host time per call.
         rmsnorm(out, input, weight, epsilon, False, use_model_sensitive_rmsnorm != 0)
@@ -545,6 +548,9 @@ def rmsnorm2d_fwd_with_add(
         use_model_sensitive_rmsnorm == 0
         or out.stride(-1) == residual_in.stride(-1) == residual_out.stride(-1) == 1
     ):
+        if use_model_sensitive_rmsnorm:
+            # The HIP kernel reads N weights without checking them; T5 keeps the opus checks.
+            _check(input, weight, allow_row_stride=True)
         # Positional on purpose: these are torch custom ops, and a keyword argument costs
         # about 0.2 us more host time per call.
         add_rmsnorm(  # fast HIP module_rmsnorm_quant

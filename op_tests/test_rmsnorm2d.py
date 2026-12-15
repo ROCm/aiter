@@ -224,6 +224,36 @@ def test_rmsnorm2d_model_sensitive_dispatch():
     ), "T5 with a column stride other than 1 expected on opus"
 
 
+def test_rmsnorm2d_model_sensitive_bad_weight():
+    """T5 rejects the weights that opus rejects: the HIP kernel reads N weights unchecked."""
+    n = 2048
+    x = torch.randn((4, n), dtype=dtypes.bf16, device="cuda")
+    buf = torch.randn(2 * n, dtype=dtypes.bf16, device="cuda")
+    for name, w in (
+        ("short", buf[: n // 2]),
+        ("fp32", buf[:n].float()),
+        ("strided", buf[::2]),
+    ):
+        for add in (False, True):
+            try:
+                if add:
+                    out, res_out = torch.empty_like(x), torch.empty_like(x)
+                    aiter.rmsnorm2d_fwd_with_add(
+                        out,
+                        x,
+                        x.clone(),
+                        res_out,
+                        w,
+                        1e-5,
+                        use_model_sensitive_rmsnorm=1,
+                    )
+                else:
+                    aiter.rms_norm(x, w, 1e-5, 1)
+            except AssertionError:
+                continue
+            raise AssertionError(f"[model sensitive] {name} weight accepted, add {add}")
+
+
 def test_rmsnorm2d_model_sensitive_strided(dtype, m, n):
     """T5 with a column stride other than 1 gives the opus result: the HIP kernel takes only
     the row stride, so it must not get these tensors."""
@@ -534,6 +564,7 @@ for dtype in l_dtype:
 
 print("\nstart model sensitive tests")
 test_rmsnorm2d_model_sensitive_dispatch()
+test_rmsnorm2d_model_sensitive_bad_weight()
 ran = 0
 for dtype in [d for d in l_dtype if d in (dtypes.fp16, dtypes.bf16)]:
     for m in [1, 37, 256]:
