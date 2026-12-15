@@ -334,6 +334,8 @@ class MegaMoEGeometry:
     experts: int
     topk: int
     max_tokens_per_rank: int
+    # Shared experts are the final local weight rows and top-k columns.
+    shared_experts_per_rank: int = 0
 
     def __post_init__(self):
         for name in self.__dataclass_fields__:
@@ -356,6 +358,14 @@ class MegaMoEGeometry:
             raise ValueError(f"topk must be positive, got {self.topk}")
         if self.topk > self.experts:
             raise ValueError(f"topk={self.topk} cannot exceed experts={self.experts}")
+        if (
+            not 0
+            <= self.shared_experts_per_rank
+            < min(self.experts_per_rank, self.topk)
+        ):
+            raise ValueError(
+                "shared_experts_per_rank must leave at least one routed expert and route"
+            )
         if self.model_dim <= 0 or self.inter_dim <= 0:
             raise ValueError(
                 f"model_dim and inter_dim must be positive, got "

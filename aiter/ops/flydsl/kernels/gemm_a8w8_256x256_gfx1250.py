@@ -69,6 +69,9 @@ def launch_gemm_a8w8_256x256(
     batched: Constexpr[bool] = False,
     batch: fx.Int32 = 1,
     fuse_quant_out: Constexpr[bool] = False,
+    out_is_f32: Constexpr[bool] = False,
+    fuse_silu: Constexpr[bool] = False,
+    kernel_func_index: Constexpr[int] = 0,
 ):
     """A launch clusters ``i32_cm`` rows, the cluster_m that fits M, so no ``.cluster_dims`` is
     compiled in; ``use_cluster`` is False only for a launch of one workgroup.
@@ -134,6 +137,9 @@ def launch_gemm_a8w8_256x256(
         "fuse_quant_out needs mxfp8_32, split_k=1, row-major A and A scale and "
         "no persistent tiles"
     )
+    assert not fuse_silu or (
+        fuse_quant_out and not out_is_f32 and not batched
+    ), "SiLU output requires local, quantized MXFP8 gate/up pairs"
     SA_SUPERS = tile_m // 32
     SB_SUPERS = tile_n // 32
     K_WS = tile_k // WMMA_K
@@ -184,20 +190,23 @@ def launch_gemm_a8w8_256x256(
     PLANAR_SB_BASE = PLANAR_SA_BASE + num_buffers * STAGE_SA
     PLANAR_END = PLANAR_SB_BASE + num_buffers * STAGE_SB
 
+    # Shared FFNs need unrounded gate/up values before SiLU and MX quant.
     partial_elem = (
-        fx.Float32 if split_k > 1 else (fx.Float16 if out_is_f16 else fx.BFloat16)
+        fx.Float32 if split_k > 1 or out_is_f32
+        else (fx.Float16 if out_is_f16 else fx.BFloat16)
     )
-    partial_bytes = 4 if split_k > 1 else 2
+    partial_bytes = 4 if split_k > 1 or out_is_f32 else 2
     ARENA_B = max(PLANAR_END, tile_m * C_LDS_ROW * partial_bytes)
     # Fused quant: e4m3 C tile (rows padded by 16 B) plus one e8m0 byte per
     # 32 columns, both staged in LDS. A 32-column group is two adjacent 16x16
     # tiles of one wave, so wmma_n_rep must be even.
-    C8_ROW = tile_n + 16
+    C8_N = tile_n // 2 if fuse_silu else tile_n
+    C8_ROW = C8_N + 16
     assert not fuse_quant_out or (
-        wmma_n_rep % 2 == 0 and tile_n % 32 == 0
+        wmma_n_rep % (4 if fuse_silu else 2) == 0 and C8_N % 32 == 0
     ), "fuse_quant_out needs an even wmma_n_rep"
     if fuse_quant_out:
-        ARENA_B = max(ARENA_B, tile_m * C8_ROW + tile_m * (tile_n // 32))
+        ARENA_B = max(ARENA_B, tile_m * C8_ROW + tile_m * (C8_N // 32))
     # The compile target, not the host: AOT cross-compiles these gfx1250
     # kernels under FLYDSL_GPU_ARCH, which get_rocm_arch() honours.
     arch = get_rocm_arch().split(":", 1)[0]
@@ -275,6 +284,8 @@ def launch_gemm_a8w8_256x256(
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_mbn" if batched else "")
         + ("_fq" if fuse_quant_out else "")
+        + ("_f32" if out_is_f32 else "")
+        + ("_silu" if fuse_silu else "")
     )
 
     def _run_tile(
@@ -364,7 +375,7 @@ def launch_gemm_a8w8_256x256(
         def _gv(base, off, shape, stride):
             return _view(fx.add_offset(base, off), shape, stride)
 
-        oc = fx.Float16 if out_is_f16 else fx.BFloat16
+        oc = fx.Float32 if const_expr(out_is_f32) else (fx.Float16 if out_is_f16 else fx.BFloat16)
         if const_expr(cluster_splitk):
             _flat_tile = bid_y * fx.Int32(fx.grid_dim.x) * fx.Int32(
                 fx.grid_dim.z
@@ -1660,20 +1671,42 @@ def launch_gemm_a8w8_256x256(
             gC8_base = fx.recast_iter(
                 fx.PointerType.get(fx.Int8.ir_type, arg_c.address_space), arg_c
             )
-            GN = tile_n // 32
+            GN = C8_N // 32
             S8_OFF = tile_m * C8_ROW
             v2i32_ty = T.vec(2, T.i32)
             srow = ldc64 // 32  # scale row stride: one byte per 32 C columns
-            c8_off = blk_m64 * ldc64 + blk_n64
-            sbase_blk = blk_n64 // 32
+            c8_n_off = blk_n64 // 2 if const_expr(fuse_silu) else blk_n64
+            c8_off = blk_m64 * ldc64 + c8_n_off
+            sbase_blk = c8_n_off // 32
             if const_expr(batched):
                 c8_off = c8_off + bat * n64
                 sbase_blk = sbase_blk + bat * (n64 // 32)
             for wm in range_constexpr(wmma_m_rep):
                 row_rel = wmb + wm * 16 + lane16
-                for wp in range_constexpr(wmma_n_rep // 2):
-                    h0 = accs[wm * wmma_n_rep + 2 * wp].to(oc).to(fx.Float32)
-                    h1 = accs[wm * wmma_n_rep + 2 * wp + 1].to(oc).to(fx.Float32)
+                for wp in range_constexpr(wmma_n_rep // (4 if fuse_silu else 2)):
+                    if const_expr(fuse_silu):
+                        # W rows are [gate16, up16] pairs. Activate in FP32,
+                        # then apply the same BF16 round as the shared FFN.
+                        from .gemm_common_gfx1250 import fused_silu_swiglu_elem
+                        h0 = fx.Vector.from_elements([
+                            fused_silu_swiglu_elem(
+                                accs[wm * wmma_n_rep + 4 * wp][t],
+                                accs[wm * wmma_n_rep + 4 * wp + 1][t],
+                                swiglu=False, limit_f32=fx.Float32(float("inf")),
+                                neg_limit_f32=fx.Float32(float("-inf")),
+                            ) for t in range_constexpr(8)
+                        ], fx.Float32).to(fx.BFloat16).to(fx.Float32)
+                        h1 = fx.Vector.from_elements([
+                            fused_silu_swiglu_elem(
+                                accs[wm * wmma_n_rep + 4 * wp + 2][t],
+                                accs[wm * wmma_n_rep + 4 * wp + 3][t],
+                                swiglu=False, limit_f32=fx.Float32(float("inf")),
+                                neg_limit_f32=fx.Float32(float("-inf")),
+                            ) for t in range_constexpr(8)
+                        ], fx.Float32).to(fx.BFloat16).to(fx.Float32)
+                    else:
+                        h0 = accs[wm * wmma_n_rep + 2 * wp].to(oc).to(fx.Float32)
+                        h1 = accs[wm * wmma_n_rep + 2 * wp + 1].to(oc).to(fx.Float32)
                     amax = abs(h0[0])
                     for t in range_constexpr(1, 8):
                         amax = fx.maxnumf(amax, abs(h0[t]))
@@ -1693,7 +1726,7 @@ def launch_gemm_a8w8_256x256(
                     p1 = emit_cvt_scalef32_pk8_fp8_f32(
                         h1.ir_value(), scale_f32, v2i32_ty=v2i32_ty, rocdl=rocdl
                     )
-                    gcol = fx.Int64(wnb + wp * 32)
+                    gcol = fx.Int64((wnb // 2 if const_expr(fuse_silu) else wnb) + wp * 32)
                     # e4m3 bytes go through LDS so the global write is the
                     # tile's coalesced TDM store.
                     l_off = fx.Int64(row_rel) * C8_ROW + gcol + fx.Int64(kgrp * 8)
@@ -1729,7 +1762,7 @@ def launch_gemm_a8w8_256x256(
                         ),
                     )
             C8_TILE = (tile_m, C8_ROW)
-            gtC8 = _gv(gC8_base, c8_off, (mn_oob, tile_n), (ldc64, 1))
+            gtC8 = _gv(gC8_base, c8_off, (mn_oob, C8_N), (ldc64, 1))
             atomC8, coordC8 = fx.rocdl.cdna5.make_tiled_tdm_atom(
                 fx.rocdl.TensorStore(),
                 gtC8,
@@ -1827,7 +1860,9 @@ def launch_gemm_a8w8_256x256(
         arg_out: fx.Pointer,
         i32_cm: fx.Int32,
     ):
-        prefetch_kernel_code(num_waves)
+        # A multi-kernel JIT module needs distinct labels and the matching
+        # LLVM function-end symbol; separate launches retain index zero.
+        prefetch_kernel_code(num_waves, kernel_func_index)
         tile_args = (
             arg_c,
             arg_a,
