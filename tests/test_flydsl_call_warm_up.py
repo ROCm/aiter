@@ -674,7 +674,7 @@ def test_a_miss_inside_a_warmed_up_call_says_the_warm_up_did_not_build_it(
     signature = _signature()
     logged = []
     monkeypatch.setattr(call_warm_up, "warm_up_launch", lambda settle: signature)
-    monkeypatch.setattr(call_warm_up, "_reported", set())
+    monkeypatch.setattr(call_warm_up, "_logged", set())
     monkeypatch.setattr(call_warm_up.logger, "warning", logged.append)
     monkeypatch.delenv(call_warm_up.STRICT_ENV, raising=False)
     call_warm_up.check_launch("k1", "miss")
@@ -1099,7 +1099,7 @@ def test_only_replays_started_count_toward_an_entry_s_cap(monkeypatch):
 
     monkeypatch.setattr(call_warm_up, "_MAX_REPLAYS", 2)
     monkeypatch.setattr(call_warm_up, "_replays_started", Counter())
-    monkeypatch.setattr(call_warm_up, "_reported_capped", set())
+    monkeypatch.setattr(call_warm_up, "_logged", set())
     stamped = {0, 1, 2, 3}
     monkeypatch.setattr(
         call_warm_up,

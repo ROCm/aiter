@@ -26,7 +26,6 @@ import inspect
 import json
 import logging
 import os
-import sys
 import threading
 import time
 from collections import Counter
@@ -285,25 +284,15 @@ def not_a_launch():
         _local.busy = before
 
 
-_reported: set = set()  # kernels logged once
-_INFRASTRUCTURE = (
-    os.path.dirname(os.path.abspath(__file__)) + os.sep + "aot_",
-    os.path.abspath(__file__),
-    os.sep + "flydsl" + os.sep + "compiler" + os.sep,
-    os.sep + "kernels" + os.sep + "tensor_shim.py",
-)
+_logged: set = set()  # (kind, key) logged once
 
 
-def launch_origin(skip: int = 1) -> str:
-    """``file:line in function`` of the innermost caller outside the AOT
-    cache and FlyDSL's compiler (for logs)."""
-    frame = sys._getframe(skip)
-    while frame is not None:
-        path = frame.f_code.co_filename
-        if not any(part in path for part in _INFRASTRUCTURE):
-            return f"{path}:{frame.f_lineno} in {frame.f_code.co_name}"
-        frame = frame.f_back
-    return "unknown"
+def _first(kind: str, key) -> bool:
+    """Whether (kind, key) is logged for the first time."""
+    if (kind, key) in _logged:
+        return False
+    _logged.add((kind, key))
+    return True
 
 
 def check_launch(kernel: str, kind: str) -> None:
@@ -324,9 +313,8 @@ def check_launch(kernel: str, kind: str) -> None:
             else f"after the warm-up of {signature.describe()}"
         )
         raise StrictCompileError(f"FlyDSL {kind} of {kernel} at a launch {warmed}")
-    if signature is _FAILED or kernel in _reported:
+    if signature is _FAILED or not _first("launch", kernel):
         return
-    _reported.add(kernel)
     why = (
         "cannot spare a process the trace of a kernel outside the AOT cache"
         if kind == "trace"
@@ -334,8 +322,8 @@ def check_launch(kernel: str, kind: str) -> None:
     )
     logger.warning(
         f"FlyDSL {kind} of {kernel} at a launch: the warm-up of "
-        f"{signature.describe()} {why} (launched from {launch_origin(2)}). "
-        f"Later ones of it are not logged; {STRICT_ENV}=1 raises instead."
+        f"{signature.describe()} {why}. Later ones of it are not logged; "
+        f"{STRICT_ENV}=1 raises instead."
     )
 
 
@@ -350,10 +338,6 @@ _WATCHED = (
 )
 _watch_lock = threading.Lock()
 _watch_state = None  # None | "on" | the problem
-
-
-class FlyDSLNotWatched(RuntimeError):
-    """Strict mode in a process whose FlyDSL cannot be watched."""
 
 
 def _kernel_name(kind: str, args: tuple, kwargs: dict) -> str:
@@ -377,19 +361,6 @@ def _watcher(original, kind: str):
     return watched
 
 
-def _unwatched(why: str) -> str:
-    try:
-        import flydsl
-
-        version = getattr(flydsl, "__version__", "?")
-    except ImportError:
-        version = "not installed"
-    return (
-        f"FlyDSL {version} cannot be watched ({why}): a kernel outside the AOT "
-        f"cache is not warmed up, and strict mode does not see it"
-    )
-
-
 def watch_flydsl() -> str | None:
     """Wrap FlyDSL's trace and compile, once per process. Returns None, or
     what is wrong with this FlyDSL (logged once)."""
@@ -410,7 +381,11 @@ def watch_flydsl() -> str | None:
                     wrapper = _watcher(raw, kind)
                 wrappers.append((owner, attr, wrapper))
         except Exception as error:  # noqa: BLE001  another FlyDSL, or none
-            _watch_state = _unwatched(f"{type(error).__name__}: {error}")
+            _watch_state = (
+                f"this FlyDSL cannot be watched ({type(error).__name__}: "
+                f"{error}): a kernel outside the AOT cache is not warmed up, "
+                f"and strict mode does not see it"
+            )
             quiet = importlib.util.find_spec("flydsl") is None
             logger.log(logging.DEBUG if quiet else logging.WARNING, _watch_state)
             return _watch_state
@@ -424,7 +399,6 @@ def watch_flydsl() -> str | None:
 
 # digest -> (outcome, signature), settled once per process.
 _settled: dict = {}
-_reported_unreplayable: set = set()
 
 
 def _enabled() -> bool:
@@ -471,8 +445,7 @@ def _pending(signature: CallSignature):
         return aot_warm_up.NO_JOB
     opaque = [name for name, spec in signature.args if not replayable(spec)]
     if opaque:
-        if signature.entry not in _reported_unreplayable:
-            _reported_unreplayable.add(signature.entry)
+        if _first("unreplayable", signature.entry):
             logger.info(
                 f"FlyDSL AOT warm-up of a {signature.entry} call skipped: "
                 f"{', '.join(opaque)} cannot be remade by a replay"
@@ -692,7 +665,7 @@ def _activate() -> bool:
                 problem = watch_flydsl()
                 if problem and strict():
                     _ACTIVE = None  # the next call raises as well
-                    raise FlyDSLNotWatched(f"{STRICT_ENV}=1: {problem}")
+                    raise RuntimeError(f"{STRICT_ENV}=1: {problem}")
         return bool(_ACTIVE)
 
 
@@ -701,7 +674,6 @@ def _activate() -> bool:
 # declared a token one.
 _MAX_REPLAYS = 64
 _replays_started: Counter = Counter()
-_reported_capped: set = set()
 
 
 def _may_replay(signature: CallSignature) -> bool:
@@ -709,8 +681,7 @@ def _may_replay(signature: CallSignature) -> bool:
     if _replays_started[name] < _MAX_REPLAYS:
         _replays_started[name] += 1
         return True
-    if name not in _reported_capped:
-        _reported_capped.add(name)
+    if _first("capped", name):
         logger.warning(
             f"FlyDSL AOT warm-up: {_MAX_REPLAYS} replays of {name} calls; "
             f"further ones are not warmed up. A parameter may follow the "
