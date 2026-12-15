@@ -1153,12 +1153,29 @@ def main():
             raise
         aiter.logger.warning("SGLang not installed; no head-to-head Triton results")
         triton_sparse_mla_decode_splitk = None
+    shapes = [(h, k) for h, k in _STAGE0 if h in args.heads]
+    bench_heads = {h for h, _ in _STAGE0}
+    unbenchmarked = [h for h in args.heads if h not in bench_heads]
+    if not shapes:
+        msg = (
+            f"no benchmark shapes for --heads {args.heads}; "
+            f"benchmarked heads are {tuple(h for h, _ in _STAGE0)}"
+        )
+        if args.skip_tests:
+            parser.error(msg)
+        aiter.logger.warning("Skipping benchmark: %s", msg)
+        return
+    if unbenchmarked and tuple(args.heads) != _HEADS:
+        aiter.logger.warning(
+            "No benchmark shapes for --heads %s; benchmarking %s only",
+            unbenchmarked,
+            [h for h, _ in shapes],
+        )
     flush_buf = (
         torch.empty(128 * 1024 * 1024, dtype=torch.int32, device="cuda")
         if args.cold_hbm
         else None
     )
-    shapes = ((h, k) for h, k in _STAGE0 if h in args.heads)
     batches = args.batch or (1, 8, 32, 64)
     if args.cold_hbm:
         # The PR's 14-shape table omits B=8 for H=16 and H=96.
