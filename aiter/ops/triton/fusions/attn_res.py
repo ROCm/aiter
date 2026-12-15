@@ -274,11 +274,15 @@ def _pick_attn_res_separate_bl(tokens: int, l2: int, close_block: bool) -> int:
 
 
 def _get_attn_res_config(
-    config_name: str, *args, backend: str = "triton", required: bool = False, **kwargs
+    config_name: str, *args, backend: str = "triton", **kwargs
 ) -> dict | None:
     config_dir = resolve_config_dir("fusions", config_name, backend=backend)
-    table = load_config_json(f"{config_dir}/DEFAULT.json", required=required)
-    return None if table is None else select_leq_config(table, *args, **kwargs)
+    table = load_config_json(f"{config_dir}/DEFAULT.json", required=False)
+    if table is None:
+        return None
+    if not args and not kwargs:
+        return table["any"]
+    return select_leq_config(table, *args, **kwargs)
 
 
 def _pick_attn_res_separate_num_warps(
@@ -436,10 +440,14 @@ _GATE_TDM_ARG_ORDER = (
 )
 
 
-_ARCH = arch_info.get_arch()
+# Resolve the device policy once. Only architectures with a TDM table opt in.
+_GATE_TDM_CONFIG = (
+    _get_attn_res_config("ATTN_RES_GATE_TDM", backend="gluon")
+    if arch_info.is_tdm_avail()
+    else None
+)
 _GATE_TDM_KERNEL = None
-_GATE_TDM_NUM_WARPS = None
-if _ARCH == "gfx1250":
+if _GATE_TDM_CONFIG is not None:
     from aiter.ops.triton._gluon_kernels.gfx1250.fusions.attn_res import (
         attn_res_gate_tdm_kernel_gfx1250,
     )
@@ -447,9 +455,12 @@ if _ARCH == "gfx1250":
     _GATE_TDM_KERNEL = attn_res_gate_tdm_kernel_gfx1250
     if tuple(_GATE_TDM_KERNEL.arg_names) != _GATE_TDM_ARG_ORDER:
         raise RuntimeError("attn_res_gate_tdm_kernel_gfx1250 signature changed")
-    _GATE_TDM_NUM_WARPS = _get_attn_res_config(
-        "ATTN_RES_GATE_TDM", 1, backend="gluon", required=True
-    )["num_warps"]
+    _GATE_TDM_NUM_WARPS = _GATE_TDM_CONFIG["num_warps"]
+    _GATE_TDM_MIN_TOKENS = _GATE_TDM_CONFIG["min_tokens"]
+    _ARCH_CONFIG_TOKENS = _GATE_TDM_CONFIG["arch_config_tokens"]
+else:
+    # Triton-only targets use the first packed bucket for all batch sizes.
+    _ARCH_CONFIG_TOKENS = _ATTN_RES_PACKED_CONFIGS[0][0]
 
 
 def _gate_tdm_supports(br: torch.Tensor, D: int) -> bool:
@@ -466,19 +477,16 @@ def _gate_tdm_supports(br: torch.Tensor, D: int) -> bool:
 
 
 def _use_gate_tdm(
-    backend: str | None, br: torch.Tensor, N: int, D: int, close_block: bool
+    backend: str | None, br: torch.Tensor, D: int, close_block: bool
 ) -> bool:
     if backend not in (None, "triton", "gluon", "arch"):
         raise ValueError(
             f"Unknown backend {backend!r}; use None, 'triton', 'gluon' or 'arch'"
         )
-    if backend == "triton" or (backend is None and N <= _ATTN_RES_PREFILL_T):
+    if backend == "triton":
         return False
     supported = (
-        not close_block
-        and _ARCH == "gfx1250"
-        and _GATE_TDM_KERNEL is not None
-        and _gate_tdm_supports(br, D)
+        not close_block and _GATE_TDM_KERNEL is not None and _gate_tdm_supports(br, D)
     )
     if backend == "gluon" and not supported:
         raise RuntimeError(
@@ -770,93 +778,6 @@ def _run_packed(q_flat, residuals, w_flat, ow_flat, rms_eps, scale, has_onorm):
     return o.view(output_shape)
 
 
-def _launch_gate_tdm(
-    sw,
-    ow,
-    y,
-    y_scale,
-    br,
-    pf,
-    hs,
-    hs2,
-    prefix_out,
-    N,
-    B,
-    D,
-    eps,
-    output_rms_eps,
-    scale,
-    has_onorm,
-    do_add,
-    do_add2,
-    quant,
-    out_quant_dtype,
-) -> None:
-    """attn_res_gate on the gfx1250 Gluon TDM kernel."""
-    num_warps = _GATE_TDM_NUM_WARPS
-    res_stride_n, res_stride_l, _ = br.stride()
-    fp8_max = _dtype_max(out_quant_dtype) if quant else 1.0
-    argv = (
-        br,  # res_packed
-        pf,  # prefix
-        sw,  # w
-        ow,
-        y,  # o
-        y_scale,  # o_scale
-        hs,  # add_hidden
-        hs2,  # add_hidden2
-        prefix_out,
-        B,
-        res_stride_n,
-        res_stride_l,
-        eps,
-        output_rms_eps,  # out_eps
-        scale,
-        fp8_max,  # FP8_MAX
-        D,
-        max(256 * num_warps, _next_pow2(D)),  # BD: at least one layout repeat
-        num_warps,  # NUM_WARPS
-        has_onorm,  # HAS_ONORM
-        do_add,  # DO_ADD
-        do_add2,  # DO_ADD2
-        do_add,  # WRITE_PREF
-        quant,  # QUANT_FP8
-    )
-    if _LAUNCH_CACHE_ENABLED:
-        # Everything Triton specializes on, as for the Triton kernel's key.
-        key = (
-            "gluon_tdm",
-            _tensor_spec(sw),
-            _tensor_spec(ow),
-            _fresh_tensor_spec(y),
-            _fresh_tensor_spec(y_scale),
-            _tensor_spec(br),
-            _tensor_spec(pf),
-            _tensor_spec(hs) if do_add else None,
-            _tensor_spec(hs2) if do_add2 else None,
-            _fresh_tensor_spec(prefix_out) if do_add else None,
-            _int_spec(N),
-            B,
-            res_stride_n,
-            res_stride_l,
-            D,
-            eps,
-            output_rms_eps,
-            scale,
-            fp8_max,
-            has_onorm,
-            do_add,
-            do_add2,
-            quant,
-            num_warps,
-        )
-    else:
-        key = None
-    _launch_attn_res(
-        key, N, argv, {"num_warps": num_warps}, _GATE_TDM_KERNEL, _GATE_TDM_ARG_ORDER
-    )
-
-
 def attn_res_gate(
     prefix: torch.Tensor,
     block_residual: torch.Tensor,
@@ -913,9 +834,9 @@ def attn_res_gate(
       candidates, which need the unquantized values.
 
     - backend: ``None`` (default) uses the gfx1250 Gluon TDM kernel where it
-      is supported and ``N > 256``, else the Triton kernel. ``"arch"`` uses
+      is supported and N reaches the configured minimum. ``"arch"`` uses
       Gluon for all supported token counts and Triton otherwise. Its Triton
-      fallback uses the N=1 config without SEPARATE to keep batches invariant.
+      fallback uses a fixed packed config (N=1 on gfx1250) without SEPARATE.
       Prefill on that fallback can be slower than with ``backend=None``.
       ``"triton"`` forces Triton; ``"gluon"`` raises on unsupported inputs.
       The Gluon kernel needs gfx1250, a bf16 or fp16
@@ -1000,38 +921,85 @@ def attn_res_gate(
         block_out = None
         bo = br  # unused (WRITE_BLOCK_CAT off); reuse an existing tensor arg
 
-    if (
+    use_tdm = (
         backend is not None
         or (
-            _GATE_TDM_KERNEL is not None and N > _ATTN_RES_PREFILL_T and not close_block
+            _GATE_TDM_KERNEL is not None
+            and N >= _GATE_TDM_MIN_TOKENS
+            and not close_block
         )
-    ) and _use_gate_tdm(backend, br, N, D, close_block):
-        _launch_gate_tdm(
-            sw,
-            ow,
-            y,
-            y_scale,
-            br,
-            pf,
-            hs,
-            hs2,
-            prefix_out,
-            N,
+    ) and _use_gate_tdm(backend, br, D, close_block)
+    res_stride_n, res_stride_l, _ = br.stride()
+    fp8_max = _dtype_max(out_quant_dtype) if quant else 1.0
+    key = None
+    if _LAUNCH_CACHE_ENABLED:
+        # Include scalars by value. An unused alias has the specialization of pf or br.
+        key = (
+            _tensor_spec(sw),
+            _tensor_spec(ow),
+            _fresh_tensor_spec(y),
+            _fresh_tensor_spec(y_scale),
+            _tensor_spec(br),
+            _tensor_spec(pf),
+            _tensor_spec(hs) if do_add else None,
+            _tensor_spec(hs2) if do_add2 else None,
+            _fresh_tensor_spec(prefix_out) if do_add else None,
+            _int_spec(N),
             B,
             D,
+            res_stride_n,
+            res_stride_l,
             eps,
             output_rms_eps,
             scale,
+            fp8_max,
             has_onorm,
             do_add,
             do_add2,
             quant,
-            out_quant_dtype,
+        )
+    if use_tdm:
+        num_warps = _GATE_TDM_NUM_WARPS
+        argv = (
+            br,  # res_packed
+            pf,  # prefix
+            sw,  # w
+            ow,
+            y,  # o
+            y_scale,  # o_scale
+            hs,  # add_hidden
+            hs2,  # add_hidden2
+            prefix_out,
+            B,
+            res_stride_n,
+            res_stride_l,
+            eps,
+            output_rms_eps,  # out_eps
+            scale,
+            fp8_max,  # FP8_MAX
+            D,
+            max(256 * num_warps, _next_pow2(D)),  # BD: at least one layout repeat
+            num_warps,  # NUM_WARPS
+            has_onorm,  # HAS_ONORM
+            do_add,  # DO_ADD
+            do_add2,  # DO_ADD2
+            do_add,  # WRITE_PREF
+            quant,  # QUANT_FP8
+        )
+        if key is not None:
+            key = ("gluon_tdm", key, num_warps)
+        _launch_attn_res(
+            key,
+            N,
+            argv,
+            {"num_warps": num_warps},
+            _GATE_TDM_KERNEL,
+            _GATE_TDM_ARG_ORDER,
         )
     else:
         L2 = max(1, _next_pow2(L))
         # Keep the reduction layout fixed across batches in architecture mode.
-        config_tokens = 1 if backend == "arch" else N
+        config_tokens = _ARCH_CONFIG_TOKENS if backend == "arch" else N
         num_warps, num_stages, bl = _pick_attn_res_packed_config(config_tokens, L2)
         # Prefill regime: separate the prefix candidate out of the loop and drop to BL=1
         # (see _ATTN_RES_PREFILL_T). The separated loop covers only the B block_residual
@@ -1041,9 +1009,7 @@ def attn_res_gate(
             bl = _pick_attn_res_separate_bl(N, _next_pow2(max(L - 1, 1)), close_block)
             num_warps = _pick_attn_res_separate_num_warps(N, B, close_block, num_warps)
 
-        res_stride_n, res_stride_l, _ = br.stride()
         bo_stride_n, bo_stride_l, _ = bo.stride()
-        fp8_max = _dtype_max(out_quant_dtype) if quant else 1.0
         argv = (
             sw,  # q
             None,  # res: unused when IS_PACKED (sequence branch is dead); None keeps
@@ -1089,49 +1055,20 @@ def attn_res_gate(
             fp8_max,  # FP8_MAX
             separate,  # SEPARATE
         )
-        if _LAUNCH_CACHE_ENABLED:
-            # Everything Triton would specialize on. The aliased slots (q/w, and the
-            # hs/hs2/prefix_out/bo reuse of pf/br when their flags are off) are
-            # covered by the flags already in the key, so they are not probed twice.
+        if key is not None:
             key = (
-                _tensor_spec(sw),
-                _tensor_spec(ow),
-                _fresh_tensor_spec(y),
-                _fresh_tensor_spec(y_scale),
-                _tensor_spec(br),
-                _tensor_spec(pf),
-                _tensor_spec(hs) if do_add else None,
-                _tensor_spec(hs2) if do_add2 else None,
-                _fresh_tensor_spec(prefix_out) if do_add else None,
+                "triton",
+                key,
                 _fresh_tensor_spec(bo) if close_block else None,
-                _int_spec(N),
-                L,
-                res_stride_n,
-                res_stride_l,
                 bo_stride_n,
                 bo_stride_l,
                 L2,
-                D,
-                # Triton specializes scalars too -- a float that happens to be 1.0
-                # compiles to a different kernel than one that is not -- so the
-                # scalars go in by value rather than by any derived property. They
-                # are model constants, so this does not grow the cache.
-                eps,
-                output_rms_eps,
-                scale,
                 bl,
-                has_onorm,
-                do_add,
-                do_add2,
                 close_block,
-                quant,
-                fp8_max,
                 separate,
                 num_warps,
                 num_stages,
             )
-        else:
-            key = None
         # BL rides in argv at its signature position, so it must not be repeated here.
         if backend == "arch" and ATTN_RES_TRITON_AUTOTUNE:
             _launch_attn_res(

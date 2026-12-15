@@ -24,8 +24,9 @@
 #   test_mhc.py, test_inverse_rope_group_quant.py: benchmark scripts, not
 #     runnable as pytest (#7780).
 
-# Compiled Gluon TDM refill barrier with BF16 and FP8 output.
-op_tests/triton_tests/fusions/test_attn_res_gluon_barrier.py::test_attn_res_gate_tdm_refill_barrier 2
+# Gluon attn_res first TDM refill and repeated LDS slot reuse.
+op_tests/triton_tests/fusions/test_attn_res.py::test_attn_res_gate_gluon_matches_reference[first-refill]
+op_tests/triton_tests/fusions/test_attn_res.py::test_attn_res_gate_gluon_matches_reference[ring-reuse-fp8]
 
 # Triton MLA (Gluon on gfx1250): prefill and decode pipeline contracts.
 op_tests/triton_tests/attention/test_mla.py::test_mla_prefill_fwd 12
