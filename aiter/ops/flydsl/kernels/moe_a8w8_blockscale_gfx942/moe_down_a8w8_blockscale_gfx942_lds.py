@@ -31,7 +31,7 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 
 from ..kernels_common import ceildiv
 from ..tensor_shim import _run_compiled, current_stream_arg, ptr_arg
