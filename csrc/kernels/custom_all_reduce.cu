@@ -193,6 +193,9 @@ void lamportAllReduceAdd(fptr_t _fa,
 // aligned and out 32B (a 16B pack of input is 32B of output).
 void lamportAllReduceUpcast(fptr_t _fa, const aiter_tensor_t& inp, const aiter_tensor_t& out)
 {
+    // Before the guard: its hipSetDevice aborts on a CPU tensor's device id (-1).
+    if(!inp.is_gpu())
+        throw std::runtime_error("lamportAllReduceUpcast: inp must be on a GPU");
     HipDeviceGuard device_guard(inp.device_id);
     hipStream_t stream = aiter::getCurrentHIPStream();
     auto fa            = reinterpret_cast<aiter::CustomAllreduce*>(_fa);

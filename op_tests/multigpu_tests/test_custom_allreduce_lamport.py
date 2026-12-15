@@ -332,7 +332,8 @@ def checkUpcastGate(ca, tp, rank, dtype):
     """custom_all_reduce_upcast under its gate, which every rank decides alike:
     bitwise at the cap; None one pack past it, for an fp32 input, for a view
     that is not contiguous and with no cap (an arch and tp the table does not
-    list). With the lamport path off it is None and the op raises."""
+    list). A CPU input passes the gate and the op raises on every rank, before
+    any exchange. With the lamport path off it is None and the op raises."""
     nbytes = 8192
     n = nbytes // dtype.itemsize
     x, xs = makeInputs(tp, rank, 3000, 1, n, dtype)
@@ -347,6 +348,12 @@ def checkUpcastGate(ca, tp, rank, dtype):
         ca._lamport_upcast_max_bytes = nbytes
         errs.append(bitErr(ca.custom_all_reduce_upcast(x), sumFp32(xs)))
         errs += [ca.custom_all_reduce_upcast(t) is not None for t in declined]
+        try:
+            ca.custom_all_reduce_upcast(x.cpu())
+        except RuntimeError as e:
+            errs.append("inp must be on a GPU" not in str(e))
+        else:
+            errs.append(True)
         ca._lamport_upcast_max_bytes = 0
         errs.append(ca.custom_all_reduce_upcast(x) is not None)
         ca._lamport_upcast_max_bytes = cap
