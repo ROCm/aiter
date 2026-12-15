@@ -30,7 +30,9 @@ against eager. DeepSeek-V4.1-Flash A8W4 and A4W4: the small-input route (uniform
 large-input route; on A8W4 also forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the
 kernels where the plan takes it. The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the return format of each
 route (configs), its 1024-row small-input runtime on a hot-expert route (no rank sending FP8 rows) and, under the
-combine_wire="fp8" opt-in, its large-input route on a hot-expert route.
+combine_wire="fp8" opt-in, its large-input route on a hot-expert route. Muse Spark EP8 A4W4 (separated W1,
+post-GEMM2 RMSNorm, see --suite norm): the large-input route under three norms (then another eps, then another
+weight) and the staged route once through forward().
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite ci
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --bs-list 1,64,128
@@ -56,7 +58,8 @@ combine_wire="fp8" opt-in, its large-input route on a hot-expert route.
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes \
         --mtpr 256 --small-m-mtprs 256 --time-only --time-bs 140,168,196,224,252
 
---suite norm: the post-GEMM2 RMSNorm, sum_k w_k * rms_norm((1 + weight) * y_k), on the
+--suite norm (the full run of what --suite ci checks once on Muse Spark EP8): the post-GEMM2 RMSNorm,
+sum_k w_k * rms_norm((1 + weight) * y_k), on the
 staged and large-input routes against the fp32 reference, with -1 slots carrying NaN
 weights and the norm weight and eps changing between calls, eps also alone (default --mtpr 2048), on
 the separated gate/up W1 Muse Spark serves (--w1-gate-up interleaved for the other).
@@ -2388,11 +2391,11 @@ def _run_routes(args, rank, world, device):
         print("[RESULT] ALL PASS", flush=True)
 
 
-def _run_norm(args, rank, world, device):
-    """Post-GEMM2 RMSNorm: the staged and large-input routes against the fp32 reference
-    sum_k w_k * rms_norm((1 + weight) * y_k), with -1 slots carrying NaN weights and the
-    norm weight and eps changing between calls as a layer switch does, eps also alone.
-    """
+def _norm_instance(args, rank, world, device):
+    """The post-GEMM2 norm instance of --network / --quant on ``w1_gate_up`` weights, its quantized weights, and
+    three (zero-centered bf16 weight, eps) norms the same on every rank, as one layer's are: norm1 is norm0's
+    weight with an eps of the size of a route's mean square (about 1.3e5 here), which a call that ignored eps or
+    kept norm0's would fail, and norm2 a new weight."""
     net = NETWORKS[args.network]
     packed = _quantize_weights(
         net["model_dim"],
@@ -2403,7 +2406,6 @@ def _run_norm(args, rank, world, device):
         device,
         w1_gate_up=args.w1_gate_up,
     )
-    # The same norms on every rank, as one layer's weights are: zero-centered bf16 weights.
     generator = torch.Generator(device=device).manual_seed(args.seed)
     gains = [
         (
@@ -2417,9 +2419,6 @@ def _run_norm(args, rank, world, device):
         ).to(torch.bfloat16)
         for _ in range(2)
     ]
-    # A route's mean square is about 1.3e5 here, so only an eps of that order changes the
-    # output: norm1 is norm0's weight with such an eps, which a call that ignored eps or
-    # kept norm0's would fail.
     norms = [(gains[0], 1e-6), (gains[0], 3e5), (gains[1], 1e-5)]
     moe = MegaMoEV2(
         rank=rank,
@@ -2439,6 +2438,15 @@ def _run_norm(args, rank, world, device):
         combine_wire=args.combine_wire,
         **net,
     )
+    return moe, packed, net, norms
+
+
+def _run_norm(args, rank, world, device):
+    """Post-GEMM2 RMSNorm: the staged and large-input routes against the fp32 reference
+    sum_k w_k * rms_norm((1 + weight) * y_k), with -1 slots carrying NaN weights and the
+    norm weight and eps changing between calls as a layer switch does, eps also alone.
+    """
+    moe, packed, net, norms = _norm_instance(args, rank, world, device)
     large_m = moe._large_m is not None
     if rank == 0:
         print(
@@ -2590,9 +2598,10 @@ def _ci_report(ctx, ok, text):
         ctx.failures.append(f"{ctx.label} {text}")
 
 
-def _ci_check(ctx, args, label, out, x, w, ids, layer=0):
-    """``out`` against the fp32 reference of layer ``layer``: relL2 under --rtol, no corrupted row, finite."""
-    ref = _moe_reference(ctx.moe, x, w, ids, ctx.refw[layer])
+def _ci_check(ctx, args, label, out, x, w, ids, layer=0, norm=None):
+    """``out`` against the fp32 reference of layer ``layer`` (with the call's post-GEMM2 ``norm``, a (weight, eps)
+    pair): relL2 under --rtol, no corrupted row, finite."""
+    ref = _moe_reference(ctx.moe, x, w, ids, ctx.refw[layer], post_norm=norm)
     rel, bad = _rel_l2(out, ref), _mismatched_rows(out, ref)
     finite = _all_ranks(torch.isfinite(out).all(), ctx.device)
     _ci_report(
@@ -2602,14 +2611,20 @@ def _ci_check(ctx, args, label, out, x, w, ids, layer=0):
     )
 
 
-def _ci_call(ctx, args, rows, route, seed, hot=False):
+def _ci_call(ctx, args, rows, route, seed, hot=False, norm=None):
     """forward(max_tokens=max(rows)), which must take ``route``, against the reference; returns its inputs and
-    output."""
+    output. ``norm``: the call's post-GEMM2 (weight, eps)."""
     x, w, ids = _ci_inputs(ctx, rows, seed, hot)
-    out = _routed(ctx.moe, x, w, ids, max(rows), route).clone()
+    forward_kw = {} if norm is None else _norm_kw(norm)
+    out = _routed(ctx.moe, x, w, ids, max(rows), route, **forward_kw).clone()
     _barrier()
-    _ci_check(ctx, args, f"{route} rows={list(rows)}", out, x, w, ids)
+    _ci_check(ctx, args, f"{route} rows={list(rows)}", out, x, w, ids, norm=norm)
     return x, w, ids, out
+
+
+def _norm_kw(norm):
+    weight, eps = norm
+    return {"post_gemm2_rms_weight": weight, "post_gemm2_rms_eps": eps}
 
 
 def _ci_hot(ctx, args, seed):
@@ -2731,6 +2746,51 @@ def _ci_draft(ctx, args):
         _ci_call(ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 9, hot=True)
 
 
+def _ci_muse_spark(ctx, args):
+    """The post-GEMM2 norm of Muse Spark EP8 A4W4 on its separated W1: the large-input route under a first norm,
+    then under the same weight with another eps, then under another weight (a layer switch), and the staged
+    route once through forward() (max_tokens=None), each against the fp32 reference with the norm.
+    """
+    norms = ctx.norms
+    for which, norm in enumerate(norms):
+        _ci_call(
+            ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 2 + which, norm=norm
+        )
+    x, w, ids = _ci_inputs(ctx, CI_SMALL_ROWS, args.seed + 5)
+    out = ctx.moe.forward(x, w, ids, **_norm_kw(norms[0])).clone()
+    _barrier()
+    _ci_check(
+        ctx,
+        args,
+        f"{ROUTE_STAGED} rows={list(CI_SMALL_ROWS)}",
+        out,
+        x,
+        w,
+        ids,
+        norm=norms[0],
+    )
+
+
+def _norm_ci_instance(args, rank, world, device):
+    """_ci_muse_spark's context: the norm instance (_norm_instance) with its one layer of weights."""
+    moe, packed, net, norms = _norm_instance(args, rank, world, device)
+    if moe._large_m is None:
+        raise AssertionError(
+            "no large-input route: the case would test the staged route only"
+        )
+    return SimpleNamespace(
+        moe=moe,
+        net=net,
+        rank=rank,
+        world=world,
+        device=device,
+        refw=[packed[4:]],
+        norms=norms,
+        large_m=True,
+        failures=[],
+    )
+
+
 def _run_ci(args, rank, world, device):
     if world != 8:
         raise ValueError(f"--suite ci runs on 8 ranks, got {world}")
@@ -2742,6 +2802,7 @@ def _run_ci(args, rank, world, device):
         ("v41_flash_draft", "a8w4", 1024, "auto", _ci_draft),
         # The draft's large-input route is opt-in: combine_wire="fp8".
         ("v41_flash_draft", "a4w4", 8192, "fp8", _ci_draft),
+        ("muse_spark", "a4w4", 2048, "auto", _ci_muse_spark),
     ):
         net = NETWORKS[network]
         iargs = argparse.Namespace(
@@ -2762,7 +2823,8 @@ def _run_ci(args, rank, world, device):
                 "graph_bs": max(CI_SMALL_ROWS),
             }
         )
-        ctx = _routes_instance(iargs, rank, world, device)
+        build = _norm_ci_instance if check is _ci_muse_spark else _routes_instance
+        ctx = build(iargs, rank, world, device)
         ctx.label = f"{network}/{quant}/mtpr{mtpr}" + (
             "" if wire == "auto" else f"/{wire}"
         )

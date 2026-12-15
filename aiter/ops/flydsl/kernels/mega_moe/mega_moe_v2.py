@@ -34,7 +34,10 @@ from .mega_moe_config import (
     fixed_stage1_epoch_slot_count,
     fused_layout_supported,
     instance_small_m_mtprs,
+    large_m_buckets,
     large_m_layout_mtpr,
+    post_norm_supported,
+    select_fused_config,
     small_m_cu_supported,
 )
 from .mega_moe_stage1 import stage1_output_nbytes
@@ -76,8 +79,10 @@ class MegaMoEV2:
         "separated" (all gate stripes then all up stripes, AITER's 16x16 ``shuffle_weight`` of the
         ``[gate; up]`` rows, as the staged MoE kernels hold them). The small-input route reads
         "interleaved" only. ``w1_scale`` is the gate/up-interleaved scale shuffle
-        (``shuffle_scale_a16w4(..., gate_up=True)``) with either order; a W1 or W1 scale whose AITER
-        ``gate_up_interleave`` tag says otherwise is refused."""
+        (``shuffle_scale_a16w4(..., gate_up=True)``) with either order. The constructor and
+        ``bind_weights`` check both against the AITER tags the shuffles leave (``_check_w1_tags``): a
+        W1 or scale showing the other layout is refused, as is, with "separated", a W1 or scale that
+        shows none (a plain ``e8m0_shuffle`` scale). "interleaved" still takes tensors without tags."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
         # combine_wire="bf16": every route this instance builds sends its combine rows as BF16; a route that
@@ -186,6 +191,22 @@ class MegaMoEV2:
         )
         # The large-input kernel sends FP8 combine rows only: under "bf16" the calls it would take go staged.
         self.large_m_dropped = large_m and combine_wire == "bf16"
+        if self.post_gemm2_rmsnorm and large_m and not self.large_m_dropped:
+            # A call launches the config of its bucket: refuse here, not at the first call of a bucket whose tune
+            # splits the Combine's columns or merges return rows (V4.1-Flash EP8 / EP4 / EP2).
+            for bucket in large_m_buckets(self.mtpr):
+                config = select_fused_config(
+                    bucket, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
+                    model_dim=self.model_dim, inter_dim=self.inter_dim, quant=quant,
+                    combine_wire=self.combine_wire,
+                )
+                if not post_norm_supported(config):
+                    k2 = config.fused_stage2
+                    raise ValueError(
+                        f"post_gemm2_rmsnorm: the large-input config of the {bucket}-token bucket has "
+                        f"comb_split={k2.comb_split}, ret_merge={k2.ret_merge}, which "
+                        "the post-GEMM2 RMSNorm excludes (it needs each route's whole unweighted row)"
+                    )
         self._bundle_plan = build_mega_moe_bundle_plan(
             self.mtpr,
             a_dtype=self._a_dtype,
@@ -446,19 +467,36 @@ class MegaMoEV2:
             self._large_m.select_layer_state(layer_slot)
 
     def _check_w1_tags(self, w1, w1_scale) -> None:
-        """Refuse a W1 tagged with the other gate/up order, or a W1 scale tagged as not
-        gate/up-interleaved (untagged tensors pass)."""
+        """Check W1 and its scale against ``w1_gate_up`` from the AITER tags the shuffles leave.
+
+        W1: ``gate_up_interleave`` (shuffle_weight_a16w4) names the order; an untagged plain 16x16
+        ``shuffle_weight`` (``aiter_shuffle_is_guinterleave`` False: the staged MoE's W1) is separated.
+        A W1 showing the other order is refused. A W1 showing neither passes with "interleaved" (the
+        order callers that keep no tags have always passed) and is refused with "separated".
+        W1 scale: always ``shuffle_scale_a16w4(..., gate_up=True)``. One tagged as not interleaved is
+        refused; an untagged one (a plain ``e8m0_shuffle`` / ``shuffle_scale``, the staged MoE's) passes
+        with "interleaved" only, and is refused with "separated"."""
         interleaved = not self.w1_gate_up_separated
         w1_tag = getattr(w1, "gate_up_interleave", None)
+        if w1_tag is None and getattr(w1, "aiter_shuffle_is_guinterleave", None) is False:
+            w1_tag = False
+        want = "interleaved" if interleaved else "separated"
         if w1_tag is not None and w1_tag != interleaved:
             raise ValueError(
-                f"w1 is tagged gate_up_interleave={w1_tag}, but w1_gate_up="
-                f"{'interleaved' if interleaved else 'separated'}"
+                f"w1 is {'interleaved' if w1_tag else 'separated'} (AITER shuffle tags), but "
+                f"w1_gate_up={want!r}"
             )
-        if getattr(w1_scale, "gate_up_interleave", None) is False:
+        if w1_tag is None and not interleaved:
+            raise ValueError(
+                "w1_gate_up='separated': w1 carries no AITER shuffle tag to show its order; pass the "
+                "tensor aiter.ops.shuffle.shuffle_weight(w1, (16, 16)) returned"
+            )
+        scale_tag = getattr(w1_scale, "gate_up_interleave", None)
+        if scale_tag is False or (scale_tag is None and not interleaved):
             raise ValueError(
                 "w1_scale must be the gate/up-interleaved scale shuffle "
-                "(shuffle_scale_a16w4(..., gate_up=True)) with either w1_gate_up"
+                "(shuffle_scale_a16w4(..., gate_up=True)) with either w1_gate_up, "
+                f"({'it carries no gate_up_interleave tag' if scale_tag is None else 'it is tagged False'})"
             )
 
     def bind_weights(self, w1, w1_scale, w2, w2_scale) -> None:

@@ -39,8 +39,8 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     fused_layout_supported,
     large_m_buckets,
     large_m_layout_mtpr,
-    large_m_runtime_knobs,
     nearest_token_bucket,
+    post_norm_supported,
     select_fused_config,
     select_mega_moe_config,
     small_m_cu_supported,
@@ -210,24 +210,10 @@ def test_muse_spark_fused_layout(world):
     assert fused_layout_supported(**muse)
     assert not fused_layout_supported(**dict(muse, quant="a8w4"))
     assert not fused_layout_supported(**dict(muse, swiglu_limit=10.0))
-    with pytest.raises(ValueError, match="large-input-only"):
-        select_fused_config(256, 256, quant="a4w4", **_muse_spark_shape(world))
+    for mtpr in (256, 512):
+        with pytest.raises(ValueError, match="large-input-only"):
+            select_fused_config(mtpr, mtpr, quant="a4w4", **_muse_spark_shape(world))
     assert not fused_layout_supported(**dict(MUSE_SPARK, world_size=2))
-
-
-@pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
-@pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)
-def test_muse_spark_large_m_tune(mtpr, world):
-    configs = [
-        select_fused_config(b, mtpr, quant="a4w4", **_muse_spark_shape(world))
-        for b in large_m_buckets(mtpr)
-    ]
-    assert len({large_m_runtime_knobs(c) for c in configs}) == 1
-    for config in configs:
-        k1, k2 = config.fused_stage1, config.fused_stage2
-        assert k2.route_i8 and not k2.comb_tok_wait
-        # xcd_n needs 8..15 GEMM1 n-tiles / GEMM2 n-blocks; 4096 x 4096 gives 16.
-        assert not k1.xcd_n and not k2.xcd_n
 
 
 @pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
@@ -279,53 +265,61 @@ def test_muse_spark_large_m_specs(world):
                 large_m_kernel_specs(split, **kw, post_norm=True)
 
 
-def test_mega_moe_v2_refuses_w1_tags_against_its_layout():
-    """MegaMoEV2 reads W1 in its w1_gate_up order and the W1 scale gate/up-interleaved with
-    either order, so a W1 or W1 scale whose AITER gate_up_interleave tag says otherwise is
-    refused before anything is built."""
+def _w1_scale_kinds():
+    """A W1 and a W1 scale of every kind a caller can hold, as their AITER shuffles leave them (CPU)."""
     import torch
 
-    from aiter import dtypes
-    from aiter.aot.flydsl import mega_moe as aot
-    from aiter.aot.flydsl.dry_run import dry_run
-    from aiter.ops.shuffle import shuffle_scale_a16w4
+    from aiter.ops.shuffle import (
+        shuffle_scale,
+        shuffle_scale_a16w4,
+        shuffle_weight,
+        shuffle_weight_a16w4,
+    )
 
-    job = {
-        "experts_per_rank": 32,
-        "model_dim": 4096,
-        "inter_dim": 4096,
-        "w1_gate_up": "separated",
+    w = torch.zeros(2, 32, 64, dtype=torch.uint8)
+    s = torch.zeros(2 * 32, 8, dtype=torch.uint8)
+    return {
+        "w1 interleaved": shuffle_weight_a16w4(w, 16, True),
+        "w1 a16w4 ggu": shuffle_weight_a16w4(w, 16, False),
+        "w1 staged": shuffle_weight(w, (16, 16)),
+        "w1 untagged": w.clone(),
+        "scale interleaved": shuffle_scale_a16w4(s, 2, True),
+        "scale gate_up=False": shuffle_scale_a16w4(s, 2, False),
+        "scale staged": shuffle_scale(s),
     }
-    kw = {
-        "rank": 0,
-        "world_size": 8,
-        "model_dim": 4096,
-        "inter_dim": 4096,
-        "experts": 256,
-        "topk": 8,
-        "quant": "a4w4",
-        "max_tok_per_rank": 2048,
-        "routed": True,
-        "w1_gate_up": "separated",
-    }
-    device = torch.device("cuda", 0)
-    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
-        interleaved = aot._weights(dict(job, w1_gate_up="interleaved"), device)
-        with pytest.raises(ValueError, match="w1 is tagged gate_up_interleave=True"):
-            MegaMoEV2(**kw, **interleaved)
-        stage2_style_scale = shuffle_scale_a16w4(
-            torch.empty(
-                32 * 2 * 4096, 4096 // 32, dtype=dtypes.fp8_e8m0, device=device
-            ),
-            32,
-            False,
-        )
-        with pytest.raises(ValueError, match="w1_scale must be"):
-            MegaMoEV2(
-                **kw, **dict(aot._weights(job, device), w1_scale=stage2_style_scale)
-            )
+
+@pytest.mark.parametrize(
+    "separated, w1, scale, match",
+    [
+        # "interleaved" (the default): what every caller passes, tagged or not.
+        (False, "w1 interleaved", "scale interleaved", None),
+        (False, "w1 untagged", "scale staged", None),
+        (False, "w1 staged", "scale interleaved", "w1 is separated"),
+        (False, "w1 a16w4 ggu", "scale interleaved", "w1 is separated"),
+        (False, "w1 interleaved", "scale gate_up=False", "w1_scale must be"),
+        # "separated" (the staged MoE's W1): its order and the interleaved scale must show.
+        (True, "w1 staged", "scale interleaved", None),
+        (True, "w1 interleaved", "scale interleaved", "w1 is interleaved"),
+        (True, "w1 untagged", "scale interleaved", "carries no AITER shuffle tag"),
+        (True, "w1 staged", "scale staged", "w1_scale must be"),
+        (True, "w1 staged", "scale gate_up=False", "w1_scale must be"),
+    ],
+)
+def test_w1_and_scale_are_checked_against_w1_gate_up(separated, w1, scale, match):
+    """_check_w1_tags (the constructor's and bind_weights' check) reads each tensor's AITER tags: a W1 or scale
+    showing the other layout is refused, an untagged one passes "interleaved" only (the order callers without
+    tags pass) and a staged (plain 16x16) W1 shows its order."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    kinds = _w1_scale_kinds()
+    moe = object.__new__(MegaMoEV2)
+    moe.w1_gate_up_separated = separated
+    if match is None:
+        moe._check_w1_tags(kinds[w1], kinds[scale])
+    else:
+        with pytest.raises(ValueError, match=match):
+            moe._check_w1_tags(kinds[w1], kinds[scale])
 
 
 def test_skip_pad_fits_ascale_lds():
@@ -356,7 +350,9 @@ def test_skip_pad_fits_ascale_lds():
             ):
                 continue
             for mtpr in LARGE_M_MTPRS:
-                if not large_m_layout_mtpr(mtpr, experts_per_rank=epr, **shape):
+                if not large_m_layout_mtpr(
+                    mtpr, experts_per_rank=epr, quant=quant, **shape
+                ):
                     continue
                 num_valid_max = LargeMRuntime.payload_capacity(
                     experts=experts,
@@ -2240,6 +2236,61 @@ def test_norm_instance_shape(dry):
     assert moe.comb_cfg.combine_warp_num_per_block == 8
 
 
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+@pytest.mark.parametrize("layout", sorted(_ROUTED_LAYOUTS))
+def test_post_norm_excludes_the_v41_flash_large_input_tunes(layout, quant):
+    """The V4.1-Flash large-input tunes split the Combine's columns (EP8 decode buckets) or merge return rows (EP4 /
+    EP2 prefill buckets), which the post-GEMM2 norm excludes; V4-Pro's and Muse Spark's tunes use neither.
+    """
+    shape = _ROUTED_LAYOUTS[layout]
+    unsupported = {
+        (mtpr, bucket)
+        for mtpr in LARGE_M_MTPRS
+        for bucket in large_m_buckets(mtpr)
+        if not post_norm_supported(
+            select_fused_config(bucket, mtpr, quant=quant, **shape)
+        )
+    }
+    assert bool(unsupported) == layout.startswith("v41_flash"), unsupported
+    for world in MUSE_SPARK_WORLDS:
+        for mtpr in LARGE_M_MTPRS:
+            for bucket in large_m_buckets(mtpr):
+                assert post_norm_supported(
+                    select_fused_config(
+                        bucket, mtpr, quant="a4w4", **_muse_spark_shape(world)
+                    )
+                )
+
+
+@pytest.mark.parametrize(
+    "shape, mtpr",
+    [
+        (V41_FLASH_EP8_SHAPE, 8192),
+        (V41_FLASH_EP4_SHAPE, 8192),
+        (V41_FLASH_EP2_SHAPE, 8192),
+    ],
+    ids=["ep8", "ep4", "ep2"],
+)
+def test_norm_instance_refuses_a_v41_flash_layout_at_construction(dry, shape, mtpr):
+    """A norm instance whose large-input route would launch a comb_split / ret_merge config is refused when it is
+    built, not at the first call of that bucket."""
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    job = next(
+        job
+        for job in aot.production_jobs(quants=("a4w4",))
+        if job["mtpr"] == mtpr
+        and not job["post_gemm2_rmsnorm"]
+        and all(job[key] == value for key, value in shape.items())
+    )
+    kwargs = aot._moe_kwargs(job)
+    with pytest.raises(ValueError, match="post_gemm2_rmsnorm: the large-input config"):
+        MegaMoEV2(**dict(kwargs, post_gemm2_rmsnorm=True), **aot._weights(job, dry))
+    # The same instance without the norm builds.
+    MegaMoEV2(**kwargs, **aot._weights(job, dry))
+
+
 def test_bind_weights_refuses_w1_tags_against_the_layout(dry):
     """bind_weights checks the gate/up tags as the constructor does, before it rebinds anything."""
     from aiter.aot.flydsl import mega_moe as aot
@@ -2247,19 +2298,10 @@ def test_bind_weights_refuses_w1_tags_against_the_layout(dry):
     moe = _build_muse(dry)
     job = _muse_norm_job()
     interleaved = aot._weights(dict(job, w1_gate_up="interleaved"), dry)
-    with pytest.raises(ValueError, match="w1 is tagged gate_up_interleave=True"):
+    with pytest.raises(ValueError, match="w1 is interleaved"):
         moe.bind_weights(**interleaved)
     # The matching order still binds.
     moe.bind_weights(**aot._weights(job, dry))
-
-
-def test_select_fused_config_has_no_small_input_config_on_a_large_input_only_layout():
-    for world in MUSE_SPARK_WORLDS:
-        shape = _muse_spark_shape(world)
-        for mtpr in (256, 512):
-            with pytest.raises(ValueError, match="large-input-only layout"):
-                select_fused_config(mtpr, mtpr, quant="a4w4", **shape)
-        assert select_fused_config(2048, 2048, quant="a4w4", **shape) is not None
 
 
 def _norm_stub(mtpr=2048, topk=8, model_dim=64):

@@ -948,6 +948,14 @@ def large_m_buckets(mtpr: int) -> tuple[int, ...]:
     return tuple(b for b in FUSED_TOKEN_BUCKETS if first <= b <= mtpr)
 
 
+def post_norm_supported(config: "MegaMoEConfig") -> bool:
+    """Whether a large-input config takes the post-GEMM2 RMSNorm. The norm takes each route's RMS over its whole
+    unweighted row: a column-split Combine (comb_split > 1) sees part of the row, and ret_merge returns several
+    routes already weighted and summed into one."""
+    k2 = config.fused_stage2
+    return k2.comb_split <= 1 and not k2.ret_merge
+
+
 def large_m_runtime_knobs(config: "MegaMoEConfig") -> tuple:
     """The knobs of a large-input config that size its runtime's buffers or set what the routes of an instance
     share (payload rows, pair order, scale staging, combine rows and end-of-launch barrier): every bucket of a

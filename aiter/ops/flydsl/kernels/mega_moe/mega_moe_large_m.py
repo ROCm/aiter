@@ -75,6 +75,7 @@ from .mega_moe_config import (
     large_m_buckets,
     large_m_layout_mtpr,
     large_m_runtime_knobs,
+    post_norm_supported,
     select_fused_config,
 )
 from .mega_moe_fused_gemm import (
@@ -3126,9 +3127,8 @@ def large_m_kernel_specs(
     """
     s1, stage2 = config.stage1, config.stage2
     k1, k2 = config.fused_stage1, config.fused_stage2
-    if post_norm and (k2.comb_split > 1 or k2.ret_merge):
-        # The norm takes each route's RMS over its whole unweighted row: a column-split Combine sees part of
-        # the row, and ret_merge returns several routes already weighted and summed into one.
+    if post_norm and not post_norm_supported(config):
+        # MegaMoEV2 refuses such a layout at construction; this is the backstop.
         raise ValueError("post_norm excludes comb_split > 1 and ret_merge")
     nw = int(s1.num_waves)
     if nw not in (4, 8):

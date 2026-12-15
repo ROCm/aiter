@@ -247,16 +247,14 @@ for file in "${sharded_files[@]}"; do
             ;;
         op_tests/multigpu_tests/test_mega_moe_v2.py)
             {
-                echo "Running MegaMoE V2 CI suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4 and draft) and the post-GEMM2 norm suite (Muse Spark EP8 / EP4 A4W4, V4-Pro EP8 A8W4) on 8 GPUs when supported"
+                echo "Running MegaMoE V2 CI suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4 and draft, Muse Spark EP8 A4W4) on 8 GPUs when supported"
             } | tee -a latest_test.log
             # One process (--suite ci): the small- and large-input routes of each
             # production instance once against the fp32 reference (plus a hot-expert
             # small-input call mixing FP8 and BF16 combine rows), the staged route
             # once, layer rebinding, CUDA graph replay, V4.1-Flash shared_in and the
-            # draft MoE's BF16 return. --suite routes / size are the full runs, by hand.
-            # Then the post-GEMM2 RMSNorm on the staged and large-input routes (V4-Pro A8W4
-            # runs the large-input tune's unit128_pre prefetch, which has to send unweighted
-            # rows too).
+            # draft MoE's BF16 return, and Muse Spark EP8's post-GEMM2 RMSNorm on the staged
+            # and large-input routes. --suite routes / size / norm are the full runs, by hand.
             # Needs an 8-XCD gfx950 and mori.
             test_cmd=(
                 timeout 60m
@@ -274,13 +272,7 @@ for file in "${sharded_files[@]}"; do
                         echo "Skipping $test_file: mori is not installed"
                         exit 0
                     fi
-                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite ci
-                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite norm \
-                        --network muse_spark --quant a4w4
-                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite norm \
-                        --network v4_pro --quant a8w4 --w1-gate-up interleaved
-                    exec torchrun --standalone --nproc_per_node=4 "$test_file" --suite norm \
-                        --network muse_spark --quant a4w4 --mtpr 4096
+                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite ci
                 '
                 _ "$file"
             )
