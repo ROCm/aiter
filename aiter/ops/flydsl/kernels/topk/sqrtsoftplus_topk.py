@@ -92,10 +92,8 @@ def _sqrt_normal_nonnegative(x):
     return result
 
 
-def _select(x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, renorm):
-    """One live row: -> (ow, oi, factor). Lane k < topk holds the k-th selected
-    expert's unbiased score ``ow`` and id ``oi``; ``factor`` is the row's weight factor.
-    """
+def _sorted_list(x_buf, bias_buf, scores, row, x_stride, lane, experts):
+    """Sort one virtual lane's experts using the HIP compare network."""
     per_lane = experts // WAVE
     vals, ids = [], []
     for j in range_constexpr(per_lane):
@@ -117,6 +115,37 @@ def _select(x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, 
         swap = vals[p] < vals[q]
         vals[p], vals[q] = swap.select(vals[q], vals[p]), swap.select(vals[p], vals[q])
         ids[p], ids[q] = swap.select(ids[q], ids[p]), swap.select(ids[p], ids[q])
+    return vals, ids
+
+
+def _select_wave32(x_buf, bias_buf, scores, row, x_stride, lane, scale, renorm):
+    """Merge two adjacent virtual lanes per physical lane for 384 experts."""
+    left, left_ids = _sorted_list(x_buf, bias_buf, scores, row, x_stride, lane * 2, 384)
+    right, right_ids = _sorted_list(x_buf, bias_buf, scores, row, x_stride, lane * 2 + 1, 384)
+    selected = Int32(0)
+    for rank in range_constexpr(6):
+        use_right = right[0] > left[0]
+        best = use_right.select(right[0], left[0])
+        winner = use_right.select(right_ids[0], left_ids[0])
+        for offset in (1, 2, 4, 8, 16):
+            peer = best.shuffle_xor(offset, 32)
+            peer_id = winner.shuffle_xor(offset, 32)
+            take = (peer > best) | ((peer == best) & ((peer_id & 63) < (winner & 63)))
+            winner = take.select(peer_id, winner)
+            best = take.select(peer, best)
+        selected = (lane == rank).select(winner, selected)
+        for values, indices in ((left, left_ids), (right, right_ids)):
+            won = indices[0] == winner
+            for slot in range_constexpr(5):
+                values[slot] = won.select(values[slot + 1], values[slot])
+                indices[slot] = won.select(indices[slot + 1], indices[slot])
+    weight = scores[selected]
+    return weight, selected, _factor(weight, 6, scale, renorm)
+
+
+def _select(x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, renorm):
+    per_lane = experts // WAVE
+    vals, ids = _sorted_list(x_buf, bias_buf, scores, row, x_stride, lane, experts)
     # A lane can run out only when it holds fewer experts than are selected (the draft:
     # 2 a lane, top-3). The HIP kernel then offers (-inf, id 0) for it, and a round such
     # an offer wins takes its weight from lane 0's head only if that head IS expert 0,
@@ -156,6 +185,10 @@ def _select(x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, 
     ow = scores[oi]
     if const_expr(can_run_out):
         ow = (genuine != Int32(0)).select(ow, Float32(0.0))
+    return ow, oi, _factor(ow, topk, scale, renorm)
+
+
+def _factor(ow, topk, scale, renorm):
     total = Float32(0.0)
     for k in range_constexpr(topk):
         weight = Int32(
@@ -165,7 +198,7 @@ def _select(x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, 
     factor = scale
     if const_expr(renorm):
         factor = factor / fx.maxnumf(total, Float32(1e-20))
-    return ow, oi, factor
+    return factor
 
 
 def _flush_fp32_denormals():
@@ -182,7 +215,7 @@ def _flush_fp32_denormals():
 
 @cache
 def build_sqrtsoftplus_topk_module(
-    experts: int, topk: int, has_valid: bool, renorm: bool
+    experts: int, topk: int, has_valid: bool, renorm: bool, wave32: bool = False
 ):
     """The launcher of one configuration. Arguments: gating (bf16 [rows, experts],
     row stride ``x_stride``), bias (fp32 [experts]), weights (fp32) and ids (int32),
@@ -190,6 +223,10 @@ def build_sqrtsoftplus_topk_module(
     read when ``has_valid``), routed_scaling_factor (fp32), rows."""
     if (experts, topk) not in SQRTSOFTPLUS_TOPK_SHAPES:
         raise ValueError(f"unsupported sqrtsoftplus top-k shape {(experts, topk)}")
+
+    if wave32 and (experts, topk) != (384, 6):
+        raise ValueError("wave32 requires 384 experts and top-6")
+    threads = 32 if wave32 else WAVE
 
     @fx.struct
     class RawScores:
@@ -200,9 +237,10 @@ def build_sqrtsoftplus_topk_module(
         k=topk,
         nv=has_valid,
         rn=renorm,
+        threads=threads,
     )
 
-    @flyc.kernel(name=name, known_block_size=[WAVE, 1, 1])
+    @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
     def sqrtsoftplus_topk_kernel(
         x: Int64,
         bias: Int64,
@@ -231,18 +269,14 @@ def build_sqrtsoftplus_topk_module(
             live = row < ptr_buf_tensor(nvr, elem=Int32)[0]
         out_at = row * out_stride + lane
         if live:
-            ow, oi, factor = _select(
-                x_buf,
-                bias_buf,
-                scores,
-                row,
-                x_stride,
-                lane,
-                experts,
-                topk,
-                scale,
-                renorm,
-            )
+            if const_expr(wave32):
+                ow, oi, factor = _select_wave32(
+                    x_buf, bias_buf, scores, row, x_stride, lane, scale, renorm
+                )
+            else:
+                ow, oi, factor = _select(
+                    x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, renorm
+                )
             if lane < topk:
                 w_buf[out_at] = ow * factor
                 i_buf[out_at] = oi
@@ -266,7 +300,7 @@ def build_sqrtsoftplus_topk_module(
     ):
         sqrtsoftplus_topk_kernel(
             x, bias, out_w, out_i, nvr, x_stride, out_stride, scale
-        ).launch(grid=(rows, 1, 1), block=(WAVE, 1, 1), stream=stream)
+        ).launch(grid=(rows, 1, 1), block=(threads, 1, 1), stream=stream)
 
     launch.func.__name__ = f"launch_{name}"
     return launch

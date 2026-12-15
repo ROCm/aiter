@@ -8,6 +8,8 @@ HIP ``topk_gating_kernel_opt``. One wave a row: on MI355X in a CUDA graph a call
 takes 2.4 instead of 2.9 us (384 / 6) and 2.0 instead of 2.5 us (128 / 3) at
 8..256 rows, and is also faster up to 16384 rows."""
 
+import os
+
 import torch
 
 from ...jit.utils.chip_info import get_gfx_runtime
@@ -17,6 +19,8 @@ from .kernels.topk.sqrtsoftplus_topk import (
     build_sqrtsoftplus_topk_module,
 )
 from .kernels.topk.topk_launch import _launcher_on
+
+_V41_WAVE32 = os.getenv("AITER_V41_FLYDSL_TOPK", "0") == "1"
 
 
 def sqrtsoftplus_topk_supported(
@@ -83,7 +87,10 @@ def sqrtsoftplus_topk_supported(
         or not num_valid_rows.is_contiguous()
     ):
         return False
-    return get_gfx_runtime() == "gfx950"
+    arch = get_gfx_runtime()
+    return arch == "gfx950" or (
+        _V41_WAVE32 and arch == "gfx1250" and (experts, topk) == (384, 6)
+    )
 
 
 def sqrtsoftplus_topk(
@@ -116,7 +123,8 @@ def sqrtsoftplus_topk(
     rows, experts = gating_output.shape
     topk = topk_indices.shape[1]
     launcher = build_sqrtsoftplus_topk_module(
-        experts, topk, num_valid_rows is not None, bool(need_renorm)
+        experts, topk, num_valid_rows is not None, bool(need_renorm),
+        wave32=get_gfx_runtime() == "gfx1250",
     )
     # Unread without a count; any device tensor stands in for the argument.
     nvr = num_valid_rows if num_valid_rows is not None else correction_bias

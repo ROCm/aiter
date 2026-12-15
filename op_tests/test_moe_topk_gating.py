@@ -1570,17 +1570,18 @@ def main():
             print(errors.to_string(index=False))
             failed_sections.append("unaligned")
 
-    # -- FlyDSL sqrtsoftplus router vs HIP, bit for bit (gfx950 only) --------
-    # Fixed shapes: the two router geometries the FlyDSL kernel serves.
     if "flydsl-sqrtsoftplus" in sections:
-        if get_gfx_runtime() != "gfx950":
-            print("SKIP: flydsl-sqrtsoftplus needs gfx950")
+        arch = get_gfx_runtime()
+        wave32 = arch == "gfx1250" and os.getenv("AITER_V41_FLYDSL_TOPK") == "1"
+        if arch != "gfx950" and not wave32:
+            print("SKIP: needs gfx950 or gfx1250 with AITER_V41_FLYDSL_TOPK=1")
         else:
+            shapes = ((384, 6),) if wave32 else _FLYDSL_SQRTSOFTPLUS_SHAPES
             df = pd.DataFrame(
                 [
                     bench_topk_gating_flydsl_sqrtsoftplus(E, k, T, kind)
                     for (E, k), T, kind in itertools.product(
-                        _FLYDSL_SQRTSOFTPLUS_SHAPES,
+                        shapes,
                         _FLYDSL_SQRTSOFTPLUS_TOKENS,
                         ("random", "ties", "special"),
                     )
