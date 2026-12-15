@@ -19,7 +19,8 @@ import re
 import torch
 from torch import Tensor
 
-from .aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
+
 from .kernels.gemm_common_gfx1250 import compute_kernel_k_pair
 
 _run_compiled = None
