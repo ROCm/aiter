@@ -1830,8 +1830,19 @@ def _flydsl_moe_stage1_impl(
     a: (token_num, model_dim), w1: (E, 2*inter_dim, model_dim) pre-shuffled.
     model_dim and inter_dim INCLUDE padding (model_dim_pad, inter_dim_pad).
     bias: optional (E, 2*inter_dim) f32 bias added before activation.
-    For fp4 stage1, `w1`/`w1_scale` must use the same preshuffle layout as
-    `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`.
+    For fp4 stage1, the `w1`/`w1_scale` layout depends on the branch:
+
+    - bf16 activations (the a16w-mix port) read the separated (GGUU) layout of
+      `a16wmix_w_layout()`: `shuffle_weight_a16w4(w1, 16, False)` and
+      `shuffle_scale_a16w4(w1_scale, E, False)`, byte-identical to
+      `shuffle_weight(w1, (16, 16))` and `shuffle_scale(w1_scale, E)`. This branch
+      ignores `gate_mode`; on the SiTUv2 route `fused_moe` raises for a
+      gate/up-interleaved w1 before it gets here.
+    - The gfx942 a8w4 `_g942` kernels (`in_dtype="a8w4_gfx942"`) read that a16w4
+      preshuffle relaid by `shuffle_weight_a8w4_gfx942` /
+      `shuffle_scale_a8w4_gfx942`, and take separated gate/up only.
+    - Other fp4 stage1 (fp8 or fp4 activations) read the layout of
+      `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`.
 
     When fuse_quant=True, the kernel fuses quantization (fp4/fp8, inferred from
     out_dtype) and writes e8m0 scales in sorted tiled layout directly.
@@ -1839,7 +1850,8 @@ def _flydsl_moe_stage1_impl(
     When k_batch>1 (split-K), the kernel outputs gate/up partials via atomic
     add into a zeroed buffer, then silu_and_mul fuses activation + reduction.
 
-    gate_mode controls the gate/up computation strategy (see GateMode enum).
+    Outside the bf16-activation branch, gate_mode controls the gate/up computation
+    strategy (see GateMode enum).
 
     `_compile_kernel` and `_build_mx_args` are injectable so the heterogeneous
     shared-expert path can reuse this launcher with its own kernel builders.
@@ -2399,8 +2411,19 @@ def flydsl_moe_stage1(
     a: (token_num, model_dim), w1: (E, 2*inter_dim, model_dim) pre-shuffled.
     model_dim and inter_dim INCLUDE padding (model_dim_pad, inter_dim_pad).
     bias: optional (E, 2*inter_dim) f32 bias added before activation.
-    For fp4 stage1, `w1`/`w1_scale` must use the same preshuffle layout as
-    `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`.
+    For fp4 stage1, the `w1`/`w1_scale` layout depends on the branch:
+
+    - bf16 activations (the a16w-mix port) read the separated (GGUU) layout of
+      `a16wmix_w_layout()`: `shuffle_weight_a16w4(w1, 16, False)` and
+      `shuffle_scale_a16w4(w1_scale, E, False)`, byte-identical to
+      `shuffle_weight(w1, (16, 16))` and `shuffle_scale(w1_scale, E)`. This branch
+      ignores `gate_mode`; on the SiTUv2 route `fused_moe` raises for a
+      gate/up-interleaved w1 before it gets here.
+    - The gfx942 a8w4 `_g942` kernels (`in_dtype="a8w4_gfx942"`) read that a16w4
+      preshuffle relaid by `shuffle_weight_a8w4_gfx942` /
+      `shuffle_scale_a8w4_gfx942`, and take separated gate/up only.
+    - Other fp4 stage1 (fp8 or fp4 activations) read the layout of
+      `shuffle_weight_a16w4(w1, 16, True)` and `shuffle_scale_a16w4(w1_scale, E, True)`.
 
     When fuse_quant=True, the kernel fuses quantization (fp4/fp8, inferred from
     out_dtype) and writes e8m0 scales in sorted tiled layout directly.
@@ -2408,7 +2431,8 @@ def flydsl_moe_stage1(
     When k_batch>1 (split-K), the kernel outputs gate/up partials via atomic
     add into a zeroed buffer, then silu_and_mul fuses activation + reduction.
 
-    gate_mode controls the gate/up computation strategy (see GateMode enum).
+    Outside the bf16-activation branch, gate_mode controls the gate/up computation
+    strategy (see GateMode enum).
 
     Returns:
         Basic:                      out
