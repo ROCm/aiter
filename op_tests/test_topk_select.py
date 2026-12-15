@@ -694,6 +694,13 @@ _LAUNCH_SHAPES = (
     ("stream", 32768, 512),
     ("stream", 262144, 16),  # split, then merge
 )
+# Launch shapes expected to be unserved at every row count in `_GRAPH_ROWS` on
+# a given arch (e.g. wave64-only `plain` off `_PLAIN_ARCHES`, or `stream` at
+# k=512 on a 64 KiB LDS CU). Unlisted gaps still fail, and a listed tag that
+# becomes served fails too so the table stays accurate.
+_NOT_SERVED = {
+    "gfx1100": frozenset({"plain n=32768 k=1024", "stream n=32768 k=512"}),
+}
 # More row counts than the 8-entry cache `end=None` used to read from.
 _GRAPH_ROWS = tuple(range(1, 11))
 
@@ -731,23 +738,26 @@ def test_full_rows_graphs():
     """
     failures = []
     not_served = set()
+    dev = torch.cuda.current_device()
+    arch = _device_arch(dev)
+    wave = wave_size_of(dev)
+    expected_not_served = _NOT_SERVED.get(arch, frozenset())
     capture = torch.cuda.Stream()
     sampled = tuple(("sampled", 131072, 1024, mode) for mode in _SAMPLED_MODES)
     for backend, n, k, *mode in _LAUNCH_SHAPES + sampled:
         mode = mode[0] if mode else {}
         tag = f"{backend} n={n} k={k}{_mode_tag(mode)}"
         missed = [m for m in _GRAPH_ROWS if not _serves(backend, m, n, k, False)]
-        if missed:
-            if backend == "sampled" and get_gfx() != "gfx950":
-                continue
-            dev = torch.cuda.current_device()
-            wave = wave_size_of(dev)
+        if tag in expected_not_served:
             if not any(
                 backend in _serving(m, n, k, wave, False, dev) for m in _GRAPH_ROWS
             ):
-                # A launch shape this device does not have, e.g. plain off
-                # gfx942/gfx950; reported below rather than counted as a failure.
                 not_served.add(tag)
+                continue
+            failures.append(f"{tag}: listed in _NOT_SERVED for {arch} but served")
+            continue
+        if missed:
+            if backend == "sampled" and get_gfx() != "gfx950":
                 continue
             failures.append(f"{tag}: not dispatched to {backend} at m={missed}")
             continue
@@ -770,7 +780,7 @@ def test_full_rows_graphs():
         aiter.logger.warning(
             "full-rows graphs: %d routes not served on %s, skipped: %s",
             len(not_served),
-            get_gfx(),
+            arch,
             sorted(not_served),
         )
     return failures
