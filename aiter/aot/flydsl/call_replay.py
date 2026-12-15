@@ -12,15 +12,18 @@ FlyDSL AOT entries::
 Each signature's entry is called under ``dry_run`` on tensors remade from the
 signature, at every token count M the runtime may tell apart
 (:func:`token_points`, then bisection where neighbouring M request different
-kernels). The entries named are then built by workers. A built-in
-ValueError/RuntimeError/NotImplementedError/AssertionError raised by the call
-at an M skips that M; anything else fails the replay (not stamped).
+kernels). The entries named are then built by workers. A ValueError,
+RuntimeError or NotImplementedError that a ``raise`` statement of aiter's
+host code raises at an M (the runtime refusing that call) skips that M;
+anything else fails the replay (not stamped), also the same errors raised by
+C/C++ code (a pybind or ctypes op, torch) or the replay machinery.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import dis
 import itertools
 import json
 import os
@@ -291,18 +294,32 @@ _REFUSED = "refused"  # the runtime refuses this M
 _FAILED = "failed"  # the replay itself broke
 # Built-in errors aiter's host code raises for a call it does not take: a
 # skip of that M. The same types raised anywhere else (FakeTensor limits,
-# torch internals, the dry run's own mocks) are the replay breaking.
+# torch internals, C/C++ ops, the dry run's own mocks) are the replay breaking.
 _REFUSALS = (ValueError, RuntimeError, NotImplementedError)
+# Not host code: the replay machinery, and the op-call machinery whose
+# ``raise`` passes on what a C/C++ op reported.
+_NOT_HOST = ("aiter.aot.", "aiter.jit.")
+_RAISES = frozenset({"RAISE_VARARGS", "RERAISE"})
 
 
 def _raised_in_aiter(error: BaseException) -> bool:
-    """Whether the innermost Python frame of ``error`` is aiter host code
-    (not the replay machinery under ``aiter.aot``)."""
-    module, tb = "", error.__traceback__
-    while tb is not None:
-        module = tb.tb_frame.f_globals.get("__name__", "")
+    """Whether a ``raise`` statement of aiter host code raised ``error``: its
+    innermost frame is an aiter module outside ``_NOT_HOST``, stopped at a
+    raise. An error that C/C++ code raised (a pybind or ctypes op, a torch
+    builtin) leaves that frame stopped at the call instead, which is a
+    failure: such an error says nothing of the call being refused."""
+    tb = error.__traceback__
+    if tb is None:
+        return False
+    while tb.tb_next is not None:
         tb = tb.tb_next
-    return module.startswith("aiter.") and not module.startswith("aiter.aot.")
+    module = tb.tb_frame.f_globals.get("__name__", "")
+    if not module.startswith("aiter.") or module.startswith(_NOT_HOST):
+        return False
+    for instruction in dis.get_instructions(tb.tb_frame.f_code):
+        if instruction.offset == tb.tb_lasti:
+            return instruction.opname in _RAISES
+    return False
 
 
 def _verdict(error: BaseException) -> str:

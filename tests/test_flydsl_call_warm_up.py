@@ -159,3 +159,41 @@ def test_the_second_probe_answer_starts_from_cleared_dispatch_caches(monkeypatch
     assert (first, before_first, second) == (1, [], 0)
     assert {"tuned", "call_cache"} <= set(before_second)
     assert cleared[len(before_second) :].count("call_cache") == 1  # after it
+
+
+def _refuse(m):
+    raise ValueError(f"M={m} is not supported")
+
+
+def _c_error(m):
+    return int("not a number")  # raised by C code
+
+
+def _in_module(function, module: str):
+    """``function`` as if defined in the module ``module``."""
+    import types
+
+    return types.FunctionType(
+        function.__code__, {"__name__": module, "__builtins__": __builtins__}
+    )
+
+
+@pytest.mark.parametrize(
+    "module, function, verdict",
+    [
+        ("aiter.some_op", _refuse, "refused"),
+        ("aiter.some_op", _c_error, "failed"),
+        ("aiter.jit.core_like", _refuse, "failed"),  # passes on a C++ error
+        ("aiter.aot.flydsl.helper", _refuse, "failed"),
+        ("torch.some_module", _refuse, "failed"),
+    ],
+)
+def test_only_a_raise_of_aiter_host_code_refuses_an_m(module, function, verdict):
+    from aiter.aot.flydsl import call_replay
+
+    try:
+        _in_module(function, module)(3)
+    except ValueError as error:
+        assert call_replay._verdict(error) == verdict
+    else:
+        raise AssertionError("no error")
