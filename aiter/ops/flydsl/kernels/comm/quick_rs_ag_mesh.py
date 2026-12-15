@@ -51,6 +51,15 @@ nothing to overlap, and its prefetch of the tile past its last only adds
 latency, so ``prefetch=False`` builds the unpipelined kernel, which the host
 launches when no block has a second tile.
 
+**Early push** (unpipelined reduce-scatter, quantized codecs). A tile packs
+and pushes one peer at a time: each peer's packet leaves as soon as it is
+packed, behind its own barrier, and the fabric carries it while the next one
+is quantized. Block ``b`` starts at push peer ``b % (N-1)``, so the blocks
+push to different peers at once; in the same order for every block, each
+link would take every block's packet in one burst while the others idle.
+The exact codec has no quantize to overlap; one barrier and the striped fanout 
+are faster for it.
+
 **Inbox.** One inbox and one colour array serve every kernel an engine
 builds, whatever its op, codec or halo variant. The inbox is ``BUFFERS``
 regions. Each region has one slot per (source, block), sized for the widest
@@ -126,10 +135,12 @@ from .transport import (
     _color_io,
     _lds_free,
     atom_bf16_to_f32,
+    fanout_contiguous,
     fanout_striped,
     fanout_stripes,
     lds_write_packet,
     make_pack_storage,
+    push_base,
 )
 
 OPS = ("rs", "ag")
@@ -544,6 +555,33 @@ def make_quick_rs_ag_kernel(
             )
             lamport_pushed(release_scope)
 
+        def _fanout_one(buf, j):
+            """Push the packets of push peer *j* (an index into the push
+            peers) from pack buffer 0 to its slot for this rank in region
+            *buf*, as one contiguous run of sectors."""
+            n_total = rank_atoms * c.n_sectors
+
+            def _flat_i32(rnd, s):
+                safe = (s < fx.Int32(n_total)).select(s, fx.Int32(0))
+                kk = safe // fx.Int32(c.n_sectors)
+                sector = safe - kk * fx.Int32(c.n_sectors)
+                return lambda: (
+                    kk * fx.Int32(c.rank_tile_i32)
+                    + sector * fx.Int32(16)
+                    + lane_in_quad * fx.Int32(4)
+                )
+
+            fanout_contiguous(
+                n_total,
+                quad_id,
+                quads_per_block,
+                _flat_i32,
+                smem_ptr + j * fx.Int32(rank_atoms * c.rank_tile_i32),
+                push_base(peers, push_peers, j),
+                lambda: _wire_i32(buf, self_rank, 0),
+                payload_policy,
+            )
+
         def _recv_raw(buf, keys):
             """``_recv`` for ``raw``: the four data dwords and the escape word
             of each packet, the escaped dwords put back to all ones."""
@@ -690,6 +728,48 @@ def make_quick_rs_ag_kernel(
                     for k in range_constexpr(rank_atoms):
                         store_out(tile, k, _to_hbm(reduced[k]))
                     own = nxt[self_rank]
+                    color = _next_buf(color)
+            elif const_expr(not exact):
+                # One tile at a time, each peer's packet pushed as soon as it
+                # is packed (Early push).
+                rot = bid % fx.Int32(n_push)
+                for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
+                    tile = bid + i * n_blocks
+                    atoms = _load_tile(tile)
+                    # Every wave's pushes of the previous tile have read the
+                    # pack buffer.
+                    _lds_free()
+                    for jj in range_constexpr(n_push):
+                        # Push peer j = (bid + jj) % n_push, an index into
+                        # push_peers.
+                        j = rot + fx.Int32(jj)
+                        j = (j >= fx.Int32(n_push)).select(j - fx.Int32(n_push), j)
+                        for k in range_constexpr(rank_atoms):
+                            # Its slice, selected dword by dword.
+                            dws = []
+                            for e in range_constexpr(4):
+                                dw = atoms[push_peers[0]][k][e]
+                                for x in range_constexpr(1, n_push):
+                                    dw = (j == fx.Int32(x)).select(
+                                        atoms[push_peers[x]][k][e], dw
+                                    )
+                                dws.append(dw)
+                            atom = fx.Vector.from_elements(dws, fx.Int32)
+                            words, scale, lead = _quant(atom)
+                            _write_packet(
+                                j * fx.Int32(rank_atoms) + fx.Int32(k),
+                                words,
+                                scale,
+                                lead,
+                            )
+                        # Every wave's words of this peer's packets are in.
+                        gpu.barrier()
+                        _fanout_one(color, j)
+                    lamport_pushed(release_scope)
+                    polled = _recv(color)
+                    reduced = _reduce(atoms[self_rank], polled)
+                    for k in range_constexpr(rank_atoms):
+                        store_out(tile, k, _to_hbm(reduced[k]))
                     color = _next_buf(color)
             else:
                 # One tile at a time: load, pack, push, poll, reduce.
