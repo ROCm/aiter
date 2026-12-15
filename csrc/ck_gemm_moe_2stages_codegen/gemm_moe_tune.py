@@ -9862,6 +9862,7 @@ class Mxfp4FlydslTuner(FmoeTuner):
         resultdf = self._normalize_tuned_csv(self.update_tunedf(old_tunedf, valid))
         # The updated row is the first per key; drop rows it made unreachable.
         self._drop_superseded_rows(resultdf, self.keys).to_csv(file, index=False)
+        self._write_v2_power_copy(file)
         # Count winners only once saved; unsaved shapes report as untuned.
         self.success = pd.concat([self.success, valid], ignore_index=True)
 

@@ -125,7 +125,7 @@ def power_rows(config, power_files, merge_name, env_name):
     read; or None when there is no such row or no shape key."""
     import pandas as pd
 
-    from aiter.utility.tune_result import SELECT_COLUMN, row_select_mode
+    from aiter.utility.tune_result import SELECT_COLUMN, row_select_mode, row_tag
 
     pairs = []
     for path in power_files:
@@ -135,6 +135,9 @@ def power_rows(config, power_files, merge_name, env_name):
     if not pairs:
         return None
     power_df = pd.concat([df for _, df in pairs], ignore_index=True)
+    # The overlay keys a blank and a 0 `_tag` alike (no tag); so must the check.
+    if "_tag" in power_df.columns:
+        power_df["_tag"] = power_df["_tag"].map(row_tag)
     # Same-condition duplicates inside power_configs/ auto-resolve like any
     # other merge; different conditions raise.
     config._raise_on_duplicate_shapes(
