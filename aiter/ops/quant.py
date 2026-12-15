@@ -57,13 +57,14 @@ def _smoothquant_operands(
     """Check the arguments of a smoothquant interface and return ``input`` as
     [tokens, n], the rows of ``out`` to write as [rows, n] (rows is tokens,
     times topk when ``topk_ids`` is given) and a dense ``x_scale``; None when
-    there is no row to quantize. Like the CK kernels these interfaces replaced, ``input`` is
-    taken as ``numel / n`` rows whatever its shape, and ``out`` and
-    ``y_scale`` may be larger than what is written: smoothquant_fwd writes the
-    first n elements of each row of ``out`` (its last dim, at least n wide),
-    moe_smoothquant_fwd takes ``out`` as flat rows of n. The kernel walks
-    ``input``, ``x_scale`` and ``y_scale`` as dense memory, so a strided input
-    or x_scale is copied and a strided y_scale is refused."""
+    there is no row to quantize. Like the CK kernels these interfaces
+    replaced, ``input`` is taken as ``numel / n`` rows whatever its shape, and
+    ``out`` and ``y_scale`` may be larger than what is written:
+    smoothquant_fwd writes the first n elements of each row of ``out`` (its
+    last dim, at least n wide), moe_smoothquant_fwd takes ``out`` as flat rows
+    of n. The kernel walks ``x_scale`` and ``y_scale`` as dense memory and
+    ``input`` as dense rows a multiple of n apart, so any other input or
+    x_scale layout is copied and a strided y_scale is refused."""
     # The HIP kernel aborts the process on any other input / out dtype (or
     # takes a uint8 out for fp4), so refuse here.
     if input.dtype not in (dtypes.fp16, dtypes.bf16):
@@ -133,7 +134,14 @@ def _smoothquant_operands(
             f"{name}: y_scale must be contiguous, got stride "
             f"{tuple(y_scale.stride())}"
         )
-    if not input.is_contiguous():
+    if x_scale.numel() < n:
+        raise ValueError(
+            f"{name}: x_scale must hold {n} elements, got {x_scale.numel()}"
+        )
+    # The kernel takes dense rows a multiple of n apart; anything else is copied.
+    if not input.is_contiguous() and not (
+        input.dim() == 2 and input.stride(1) == 1 and input.stride(0) % n == 0
+    ):
         input = input.contiguous()
     if input.dim() != 2:
         input = input.reshape(tokens, n)

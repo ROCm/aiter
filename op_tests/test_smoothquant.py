@@ -526,8 +526,8 @@ def test_smoothquant_shapes():
 def test_smoothquant_strides():
     """The kernel walks its operands as dense memory: a strided ``input`` or
     ``x_scale`` gives the result of its contiguous copy, and an ``out`` whose
-    row elements are not adjacent or a strided ``y_scale`` raises ValueError
-    untouched."""
+    row elements are not adjacent, a strided ``y_scale`` or an ``x_scale``
+    shorter than a row raises ValueError untouched."""
     m, n, topk, expert = 8, 256, 2, 4
     sq, moe = aiter.smoothquant_fwd, aiter.moe_smoothquant_fwd
     for dtype, qdtype in itertools.product(
@@ -540,13 +540,18 @@ def test_smoothquant_strides():
         x_t = x.t().contiguous().t()
         x_step = torch.stack([x, -x], dim=-1).view(m, 2 * n)[:, ::2]
         xs_step = torch.stack([xscale, -xscale], dim=-1).view(expert, 2 * n)[:, ::2]
+        x_pad = torch.cat([x, -x[:, :16]], dim=-1)[:, :n]  # rows n + 16 apart
+        x_rows = torch.stack([x, -x], dim=1).view(2 * m, n)[::2]  # rows 2n apart
         assert not (x_t.is_contiguous() or x_step.is_contiguous())
+        assert not (x_pad.is_contiguous() or x_rows.is_contiguous())
         assert not xs_step.is_contiguous() and not xs_step[0].is_contiguous()
         ref = x.float() * xscale[0]
         moe_ref = (x.float().unsqueeze(0) * xscale[ids.long().t()]).reshape(-1, n)
         for what, xi, xs in [
             ("transposed input", x_t, xscale),
             ("input [:, ::2]", x_step, xscale),
+            ("input [:, :n] of wider rows", x_pad, xscale),
+            ("input [::2]", x_rows, xscale),
             ("x_scale [:, ::2]", x, xs_step),
         ]:
             buf, ys = _tier_buffers(m, n, qdtype)
@@ -567,6 +572,8 @@ def test_smoothquant_strides():
             ((sq, q_t[:m], x, xscale[0], yc), "out must hold 8 rows"),
             ((sq, q[:m, ::2], x, xscale[0], yc), "out must hold 8 rows"),
             ((sq, q[:m, :n], x, xscale[0], ys[:m, :1]), "y_scale must be contiguous"),
+            ((sq, q[:m, :n], x, xscale[0, : n - 4], yc), f"x_scale must hold {n}"),
+            ((moe, q.view(-1, n), x, xscale[0, :1], ids, yc), f"x_scale must hold {n}"),
             ((moe, q_t, x, xscale, ids, yc), f"out must hold {rows} rows"),
             ((moe, q[:, ::2], x, xscale, ids, yc), f"out must hold {rows} rows"),
             ((moe, q[:, :n], x, xscale, ids, yc), "out must be contiguous"),
