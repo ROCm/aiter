@@ -48,7 +48,6 @@ _ARCH = None
 _CU = None
 _READS: dict = {}
 _SOURCES: set = set()
-_STARTED = [0.0]
 
 
 def _config_reads() -> dict:
@@ -551,13 +550,6 @@ def _absent(named: dict) -> dict:
     return first
 
 
-def _set_probe_answers(probes) -> None:
-    _PROBE_ANSWERS.clear()
-    _PROBE_ANSWERS.update(
-        ((name, tuple(args)), answer) for name, args, answer in probes
-    )
-
-
 def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
     """Replay ``signature``, its device probes answered by ``probes``
     ([probe, args, answer], from ``Entry.probes``): (exit status, what the
@@ -573,8 +565,9 @@ def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
     importlib.import_module(signature.module)  # which declares the entry
     entry = ENTRIES[signature.entry]
     _SIG, _ARCH, _CU, _ENTRY = signature, arch, cu_num, entry
-    _set_probe_answers(probes)
-    started = _STARTED[0] = time.time()
+    _PROBE_ANSWERS.clear()
+    _PROBE_ANSWERS.update(((name, tuple(a)), answer) for name, a, answer in probes)
+    started = time.time()
     print(f"[aiter] FlyDSL call replay {arch} cu_num={cu_num}: {signature.describe()}")
     ok = False
     try:
@@ -600,15 +593,11 @@ def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
     return (0 if ok else 1), deps
 
 
-def _read_tables() -> set:
-    _note_deps()
-    return set(_READS.values())
-
-
 def _replay(signature, entry) -> bool:
     # The captured M first (an instance has none), here: workers inherit
     # what it loaded. Then, for a function, every M the runtime may tell
     # apart, until no new table is read.
+    started = time.time()
     captured_m = signature.m if entry.kind != "instance" else None
     named = {captured_m: _replay_point(captured_m)}
     _note_deps()
@@ -616,7 +605,8 @@ def _replay(signature, entry) -> bool:
     if entry.kind != "instance":
         tables: set = set()
         while True:
-            read = _read_tables()
+            _note_deps()
+            read = set(_READS.values())
             if read <= tables and len(named) > 1:
                 break
             tables = read
@@ -651,7 +641,7 @@ def _replay(signature, entry) -> bool:
     print(
         f"[aiter] FlyDSL call replay: {len(named)} token counts, "
         f"{len(covered)} entries, {len(absent)} to build "
-        f"({time.time() - _STARTED[0]:.1f} s)",
+        f"({time.time() - started:.1f} s)",
         flush=True,
     )
     # Build each absent entry once, in a worker of its own, which reports
@@ -682,21 +672,8 @@ def _replay(signature, entry) -> bool:
     return not (fatal or errors or capped)
 
 
-def _deps_so_far() -> dict | None:
-    """Deps so far, for a signature that failed early."""
-    try:
-        from aiter.aot.flydsl import aot_warm_up
-
-        _note_deps()
-        return aot_warm_up.replay_deps(_SOURCES, dict(_READS))
-    except Exception:  # noqa: BLE001  nothing to record
-        return None
-
-
-def _answer(results: str | None, answer: dict) -> None:
+def _answer(results: str, answer: dict) -> None:
     """Write the answer atomically."""
-    if results is None:
-        return
     tmp = f"{results}.tmp"
     with open(tmp, "w") as f:
         json.dump(answer, f)
@@ -708,6 +685,7 @@ def main() -> None:
     parser.add_argument("--spec", required=True, help="the call signature file (JSON)")
     parser.add_argument(
         "--results",
+        required=True,
         help="where the exit status and dependencies are written (JSON)",
     )
     parser.add_argument("--arch", required=True)
@@ -725,7 +703,12 @@ def main() -> None:
         code, deps = replay(signature, args.arch, args.cu_num, data.get("probes", ()))
     except Exception:  # noqa: BLE001  the replay's failure
         traceback.print_exc()
-        code, deps = 1, _deps_so_far()
+        code, deps = 1, None
+        with contextlib.suppress(Exception):  # the deps so far, if any
+            from aiter.aot.flydsl import aot_warm_up
+
+            _note_deps()
+            deps = aot_warm_up.replay_deps(_SOURCES, dict(_READS))
     sys.stdout.flush()
     seconds = time.time() - started
     _answer(args.results, {"code": code, "deps": deps, "seconds": seconds})
@@ -733,11 +716,3 @@ def main() -> None:
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(code)
-
-
-if __name__ == "__main__":
-    # The imported module's: the hooks entries name (host_context) are its
-    # functions, and must see the globals the replay sets.
-    from aiter.aot.flydsl.call_replay import main as _main
-
-    _main()

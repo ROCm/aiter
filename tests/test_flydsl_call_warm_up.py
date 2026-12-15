@@ -200,18 +200,27 @@ def test_a_replay_answers_a_device_probe_from_the_waiting_process_alone(
     assert call_replay._verdict(raised.value) == call_replay._FAILED
 
 
-def test_a_replay_run_as_main_runs_the_imported_module(monkeypatch):
-    """The replay process runs call_replay as __main__; the hooks entries
-    name (host_context) are the imported module's, so its main must run,
-    with the globals they read."""
-    import runpy
+def test_the_replay_child_calls_the_imported_module_s_main(tmp_path):
+    """Not a second copy run as __main__: the hooks an entry names
+    (host_context) read the globals of the module as imported."""
+    import subprocess
+    import sys
 
-    from aiter.aot.flydsl import call_replay
+    from aiter.aot.flydsl import aot_warm_up
 
-    ran = []
-    monkeypatch.setattr(call_replay, "main", lambda: ran.append(1))
-    runpy.run_path(call_replay.__file__, run_name="__main__")
-    assert ran == [1]
+    (tmp_path / "child_mod.py").write_text(
+        "import sys\n"
+        "def main():\n"
+        "    print(__name__, sys.modules[__name__].main is main, sys.argv[1:])\n"
+    )
+    out = subprocess.run(
+        [sys.executable, aot_warm_up._CHILD, str(tmp_path), str(os.getpid())]
+        + ["child_mod", "--x", "1"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert out.splitlines()[0] == "child_mod True ['--x', '1']"
 
 
 def test_a_replay_s_signature_file_carries_the_probe_answers(

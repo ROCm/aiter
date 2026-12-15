@@ -1386,9 +1386,9 @@ def _replay_argv(command: list) -> list:
 
 
 def test_a_warm_up_s_replay_runs_on_this_process_s_path(tmp_path):
-    """Not on the working directory's, where another aiter may be, and with
-    the arguments ``python -m`` would give the module. It does not start for
-    a parent that has ended."""
+    """Not on the working directory's, where another aiter may be; its
+    ``main()`` gets the arguments ``python -m`` would give the module. It
+    does not start for a parent that has ended."""
     from aiter.aot.flydsl import aot_warm_up
 
     (tmp_path / "here" / "a_replay").mkdir(parents=True)
@@ -1396,9 +1396,7 @@ def test_a_warm_up_s_replay_runs_on_this_process_s_path(tmp_path):
     (tmp_path / "there" / "a_replay").mkdir(parents=True)
     (tmp_path / "there" / "a_replay" / "__init__.py").write_text("")
     (tmp_path / "there" / "a_replay" / "run.py").write_text(
-        "import sys\n"
-        "if __name__ == '__main__':\n"
-        "    print(sys.path[0], *sys.argv[1:])\n"
+        "import sys\n" "def main():\n" "    print(sys.path[0], *sys.argv[1:])\n"
     )
     paths = os.pathsep.join([str(tmp_path / "there"), *sys.path])
 
