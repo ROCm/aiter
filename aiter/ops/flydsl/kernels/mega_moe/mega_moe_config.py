@@ -2990,8 +2990,6 @@ def _tune_a4w4_large(
         return _tune_v41_flash_ep4_a4w4_large(config, bucket)
     if layout == V41_FLASH_EP2_LAYOUT:
         return _tune_v41_flash_ep2_a4w4_large(config, bucket)
-    if layout == V4_PRO_EP8_LAYOUT:
-        return _tune_v4_pro_large(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
     return config
@@ -3006,35 +3004,6 @@ def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
         ),
         fused_stage2=replace(config.fused_stage2, unit128_pre=True),
     )
-
-
-def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """EP8 DeepSeek-V4-Pro large-input kernel, measured for A4W4 on gfx950 (8 ranks, MTPR 16384, routes suite). A8W4
-    takes _tune_ep8_h7168_large."""
-    # The EP4 V4.1-Flash knob set without GEMM1 fold_tail (with mid_tail_rows; A8W4 takes it with the xcd_n schedule)
-    # and what V4-Pro's dims cannot take: GEMM2 fold_tail (with nt_single, early_p_mid) and ascale_lds need
-    # A-scale LDS rounds a 3072 inter dim does not give. Cached W1 (b_nt 0): each expert's m-tiles reread its slab.
-    config = _tune_v41_flash_ep4_large_base(config)
-    config = replace(
-        config,
-        stage1=replace(config.stage1, b_nt=0),
-        fused_stage1=replace(config.fused_stage1, fold_tail=0, mid_tail_rows=0),
-        fused_stage2=replace(
-            config.fused_stage2,
-            fold_tail=0,
-            nt_single=False,
-            ascale_lds=False,
-            early_p_mid=0,
-        ),
-    )
-    # Measured (A4W4, routes suite): 4 payload producers a destination at least, and GEMM2 CTAs leaving GEMM1
-    # after 2/16 of its work from 8192 rows, gain 1-3% at 8192 / 16384 rows and match 8 / 4 elsewhere.
-    config = replace(
-        config, fused_stage1=replace(config.fused_stage1, payload_min_blocks=4)
-    )
-    if bucket >= 8192:
-        config = replace(config, fused_stage2=replace(config.fused_stage2, early_p=2))
-    return config
 
 
 def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -3081,12 +3050,21 @@ def _fused_config(
             config = _tune_v41_flash_ep2_large(config, bucket)
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_large(config, bucket)
-        if quant == "a4w4":
+        # EP8 DeepSeek-V4-Pro A4W4 takes the A8W4 tune unchanged (outputs equal bit for bit to its former
+        # EP4-V4.1-Flash-based tune; measured on gfx950 at MTPR 16384: 1.2x uniform, 1.7-2.1x faster on zipf routes,
+        # whose hot experts the xcd_n / ordered_rows / skew_gate schedule spreads).
+        if quant == "a4w4" and layout != V4_PRO_EP8_LAYOUT:
             return _tune_a4w4_large(config, layout, bucket, mtpr)
         if layout in (K26_EP8_LAYOUT, V4_PRO_EP8_LAYOUT):
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
                 config = _with_v4_pro_a8w4_gemm_pipe(config)
+                if quant == "a4w4" and bucket >= 2048:
+                    # The FP4 GEMM1 ends sooner: the early GEMM2 CTAs leave it after 3/16 of its work instead of
+                    # 7/16 (measured on gfx950 from 2048 tokens: 1-3.5% faster, uniform and zipf; neutral at 1024).
+                    config = replace(
+                        config, fused_stage2=replace(config.fused_stage2, early_p=3)
+                    )
             return config
         if layout == V41_FLASH_EP8_LAYOUT:
             return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)

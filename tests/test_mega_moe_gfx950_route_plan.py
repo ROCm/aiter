@@ -1787,7 +1787,7 @@ _A4W4_DIGEST_LARGE_MTPRS = {
     "v41_flash_ep2": (8192, 16384),
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
+    "v4_pro_ep8": "8f2f7ad3b414753f4828b855a6e47824f2251e419d2bb7315e0543f1435c289e",
     "v41_flash_ep8": "c96922441647d3128d9e249236c802f478279a7da331ea873f47aa5d3b1eb48d",
     "v41_flash_ep4": "0b70fb3eb45b2b8ae707240bfe37fb630ddccdb79d135c998ef39ca7af8f8130",
     "v41_flash_ep2": "33f3d469fa5c059ce6cffc285e4a2adf967fc55e05c737fc4111a78fd84f90da",
@@ -1839,3 +1839,49 @@ def test_m_tile_without_max_tokens_is_the_staged_route():
         expected = select_mega_moe_config(rows, 8192).stage1.sort_block_m
         assert moe.m_tile(None, rows) == expected, rows
     assert moe.m_tile() == select_mega_moe_config(8192, 8192).stage1.sort_block_m
+
+
+# The large-input knobs that schedule a hot expert's rows (_tune_ep8_h7168_large): GEMM1 claims by XCD and n-tile
+# (xcd_n / xcd_n2) on dedup rows sent in the order their destination consumes them (ordered_rows), the skew gate
+# (skew_gate, big_tokens), plan spreading, histogram wave groups, GEMM1 tail folds and the early GEMM2 CTAs' XCD
+# schedule. Without them a hot expert's m-tiles fill only when the dispatch is nearly over: EP8 V4-Pro A4W4 took
+# 1.7-2.2x the A8W4 time on Zipf routes until its large-input route took the A8W4 tune.
+_HOT_EXPERT_LARGE_KNOBS = {
+    "fused_stage1": (
+        "xcd_n",
+        "xcd_n2",
+        "ordered_rows",
+        "skew_gate",
+        "big_tokens",
+        "plan_spread",
+        "hist_wave_groups",
+        "fold_tail",
+        "short_tail_rows",
+        "dedup_rows",
+    ),
+    "fused_stage2": ("early_p_base", "early_xcd", "xcd_chunk", "m_group"),
+}
+# EP8 hidden-7168-tune layouts whose A4W4 large-input route keeps the A8W4 hot-expert schedule.
+_HOT_EXPERT_LAYOUTS = {
+    "v4_pro_ep8": _ROUTED_LAYOUTS["v4_pro_ep8"],
+}
+
+
+@pytest.mark.parametrize("layout", sorted(_HOT_EXPERT_LAYOUTS))
+def test_a4w4_large_m_keeps_the_a8w4_hot_expert_schedule(layout):
+    """An A4W4 large-input config schedules a hot expert as its layout's A8W4 config does, at every capacity and
+    bucket, and that schedule is on (xcd_n with ordered_rows and the skew gate)."""
+    shape = _HOT_EXPERT_LAYOUTS[layout]
+    for mtpr in LARGE_M_MTPRS:
+        if not large_m_layout_mtpr(mtpr, **shape):
+            continue
+        for bucket in large_m_buckets(mtpr):
+            a8 = select_fused_config(bucket, mtpr, quant="a8w4", **shape)
+            a4 = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+            assert a8.fused_stage1.xcd_n and a8.fused_stage1.ordered_rows
+            assert a8.fused_stage1.skew_gate, (mtpr, bucket)
+            for group, names in _HOT_EXPERT_LARGE_KNOBS.items():
+                for name in names:
+                    assert getattr(getattr(a4, group), name) == getattr(
+                        getattr(a8, group), name
+                    ), (mtpr, bucket, group, name)
