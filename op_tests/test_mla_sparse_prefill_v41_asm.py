@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Existing H64 ASM suite, updated for the 144B BF16-Q / FP8-O Q/O contract.
+"""H64 ASM coverage for attention-only FP8 Q and fused BF16 Q/O contracts.
 
 AITER_TEST_V41_ASM_COMPILE=1 enables fullgraph checks for both allocating and
-preallocated outputs. OPUS attention-only routing is tested separately below.
+preallocated fused outputs. FP8 attention and OPUS routing are also covered.
 """
 
 import importlib
@@ -641,11 +641,7 @@ class TestV41Capability:
         self, runtime, monkeypatch, gfx, n, h, d, prefix, scale, layout, asm, expected
     ):
         runtime.update(gfx=gfx, asm=asm)
-        q_dtype = (
-            torch.bfloat16
-            if gfx.startswith("gfx1250") and prefix == torch.uint8
-            else public.dtypes.fp8
-        )
+        q_dtype = public.dtypes.fp8
         assert (
             query(
                 "cuda:0",
@@ -661,7 +657,11 @@ class TestV41Capability:
         for backend in ("asm", "opus"):
             monkeypatch.setattr(
                 public,
-                f"_{backend}_sparse_prefill_v41",
+                (
+                    "_asm_sparse_prefill_v41_fp8"
+                    if backend == "asm"
+                    else "_opus_sparse_prefill_v41"
+                ),
                 lambda *args, _backend=backend, **kwargs: calls.append(_backend)
                 or _backend,
             )
@@ -671,7 +671,7 @@ class TestV41Capability:
             lambda op, canonicalize, native, args, kwargs: native(*args, **kwargs),
         )
         args = arguments(n, h, d, prefix, layout)
-        if expected in (None, "asm"):
+        if expected is None:
             with pytest.raises(RuntimeError, match="no native backend"):
                 execute(*args, scale)
             assert not calls
@@ -797,14 +797,22 @@ class TestV41Capability:
             is None
         )
 
-    @pytest.mark.parametrize("backend", ["opus"])
+    @pytest.mark.parametrize("backend", ["asm", "opus"])
     def test_explicit_backend_errors_propagate(self, runtime, monkeypatch, backend):
         error = ValueError("execution validation or launch failed")
 
         def fail(*args, **kwargs):
             raise error
 
-        monkeypatch.setattr(public, f"_{backend}_sparse_prefill_v41", fail)
+        monkeypatch.setattr(
+            public,
+            (
+                "_asm_sparse_prefill_v41_fp8"
+                if backend == "asm"
+                else "_opus_sparse_prefill_v41"
+            ),
+            fail,
+        )
         monkeypatch.setattr(
             public._plugin,
             "_dispatch",
@@ -821,6 +829,7 @@ class TestV41Capability:
 
         monkeypatch.setattr(public, "get_mla_sparse_prefill_v41_backend", unexpected)
         monkeypatch.setattr(public, "_asm_sparse_prefill_v41", unexpected)
+        monkeypatch.setattr(public, "_asm_sparse_prefill_v41_fp8", unexpected)
         monkeypatch.setattr(public, "_opus_sparse_prefill_v41", unexpected)
         # The public spelling still takes `out`; v3 is what a provider is offered,
         # and it carries no output buffer. A call that names one does not reach
@@ -839,38 +848,55 @@ class TestV41Capability:
         monkeypatch.setattr(public._plugin, "_dispatch", provider)
         assert execute(*args, backend=backend) == "provider"
 
-    def test_old_asm_pin_reports_new_contract(self, runtime, monkeypatch):
-        monkeypatch.setattr(
-            public._plugin,
-            "_dispatch",
-            lambda op, canonicalize, native, args, kw: native(*args, **kw),
-        )
-        with pytest.raises(RuntimeError, match="raw BF16 q_nope"):
-            execute(*arguments(), SCALE, backend="asm")
+    @pytest.mark.parametrize("backend", [None, "asm"])
+    @pytest.mark.parametrize("provided", [False, True])
+    def test_fp8_uses_attention_entry_and_preserves_out(
+        self, runtime, monkeypatch, backend, provided
+    ):
+        calls = []
+        output = object() if provided else None
 
-    def test_asm_query_rejects_old_q_and_n65536(self, runtime):
-        assert query("cuda:0", (8, 64, 512), unified_kv_dtype=torch.uint8) is None
+        def attention(*args, **kwargs):
+            calls.append((args, kwargs))
+            return output if provided else "allocated BF16 output"
+
+        def fused(*args, **kwargs):
+            pytest.fail("FP8 public call reached the BF16 Q/O ABI")
+
+        def route(op, canonicalize, native, args, kwargs):
+            assert not provided, "preallocated out must bypass providers"
+            return native(*args, **kwargs)
+
+        monkeypatch.setattr(public, "_asm_sparse_prefill_v41_fp8", attention)
+        monkeypatch.setattr(public, "_asm_sparse_prefill_v41", fused)
+        monkeypatch.setattr(public._plugin, "_dispatch", route)
+        args = arguments()
+        result = execute(*args, SCALE, out=output, num_kv_splits=4, backend=backend)
+        assert result is output if provided else result == "allocated BF16 output"
+        assert calls == [((*args, SCALE, output, 4), {})]
+
+    @pytest.mark.parametrize("n", [0, 8, 65535, 65536, 65537])
+    @pytest.mark.parametrize("q_dtype", [torch.bfloat16, public.dtypes.fp8])
+    def test_asm_query_keeps_both_contracts(self, runtime, n, q_dtype):
+        limit = 65535 if q_dtype == torch.bfloat16 else 65536
+        assert query(
+            "cuda:0",
+            (n, 64, 512),
+            unified_kv_dtype=torch.uint8,
+            q_dtype=q_dtype,
+        ) == ("asm" if n <= limit else None)
+
+    @pytest.mark.parametrize(
+        "n,topk,expected", [(8, 512, 1), (16, 1024, 4), (64, 1024, 2), (96, 1024, 1)]
+    )
+    def test_attention_policy_is_independent_of_qo_tuning(self, n, topk, expected):
         assert (
-            query(
-                "cuda:0",
-                (65536, 64, 512),
-                unified_kv_dtype=torch.uint8,
-                q_dtype=torch.bfloat16,
-            )
-            is None
-        )
-        assert (
-            query(
-                "cuda:0",
-                (8, 64, 512),
-                unified_kv_dtype=torch.uint8,
-                q_dtype=torch.bfloat16,
-            )
-            == "asm"
+            native._auto_v41_asm_fp8_splits(n, n * (topk + 128), prefix_nnz=n * topk)
+            == expected
         )
 
     def test_asm_query_checks_kv_dtypes_without_q_scale(self, runtime):
-        # The generic query keeps q_scale_dtype for OPUS only.
+        # BF16 Q has no Q-scale input; attention-only FP8 Q still needs one.
         assert (
             query(
                 "cuda:0",
@@ -967,3 +993,211 @@ class TestV41Capability:
             == 3
         )
         assert calls == [(16, 16000, 256)]
+
+
+def _attention_case(n=3, csa_rows=65, swa_rows=128, no_sink=False):
+    data = _make_inputs_v41(
+        n,
+        64,
+        csa_rows,
+        swa_rows,
+        topk=0,
+        window=128 if swa_rows else 0,
+        prefix_fp4=True,
+        seed=17,
+    )
+    inputs = {
+        key: value.contiguous() if isinstance(value, torch.Tensor) else value
+        for key, value in data["kernel"].items()
+    }
+    if no_sink:
+        inputs["attn_sink"] = None
+        data["ref"]["attn_sink"] = torch.full_like(data["ref"]["attn_sink"], -math.inf)
+    reference = _ref_mla_sparse_prefill_fp8(**data["ref"], softmax_scale=_SCALE)
+    return inputs, reference
+
+
+def _check_attention(actual, expected):
+    from aiter.test_common import checkAllclose
+
+    assert actual.dtype == torch.bfloat16
+    assert torch.isfinite(actual).all()
+    err = checkAllclose(
+        actual.float(), expected.float(), rtol=0.01, atol=0.01, tol_err_ratio=0.01
+    )
+    assert err <= 0.01
+
+
+@pytest.mark.parametrize("splits", [None, 1, 4, 16])
+@pytest.mark.parametrize("backend", [None, "asm"])
+@pytest.mark.parametrize("provided", [False, True])
+def test_fp8_attention_public_api(splits, backend, provided):
+    x, reference = _attention_case()
+    before = {
+        k: v.view(torch.uint8).clone()
+        for k, v in x.items()
+        if isinstance(v, torch.Tensor)
+    }
+    out = (
+        torch.full((3, 64, 512), float("nan"), dtype=torch.bfloat16, device="cuda")
+        if provided
+        else None
+    )
+    actual = public.mla_sparse_prefill_v41(
+        **x, softmax_scale=_SCALE, out=out, num_kv_splits=splits, backend=backend
+    )
+    if provided:
+        assert actual is out
+    _check_attention(actual, reference)
+    for k, value in before.items():
+        _equal(x[k], value)
+
+
+@pytest.mark.parametrize(
+    "csa_rows,swa_rows,no_sink",
+    [
+        (0, 0, False),
+        (0, 65, True),
+        (65, 0, True),
+        (63, 129, False),
+        (64, 129, False),
+        (65, 129, False),
+    ],
+)
+@pytest.mark.parametrize("splits", [1, 16])
+def test_fp8_attention_boundaries(csa_rows, swa_rows, no_sink, splits):
+    x, reference = _attention_case(
+        csa_rows=csa_rows, swa_rows=swa_rows, no_sink=no_sink
+    )
+    _check_attention(
+        public.mla_sparse_prefill_v41(**x, softmax_scale=_SCALE, num_kv_splits=splits),
+        reference,
+    )
+
+
+@pytest.mark.parametrize("splits", [1, 4])
+def test_fp8_attention_current_stream_and_graph(splits):
+    x, reference = _attention_case()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    out = torch.empty((3, 64, 512), dtype=torch.bfloat16, device="cuda")
+
+    def run():
+        return public.mla_sparse_prefill_v41(
+            **x, softmax_scale=_SCALE, out=out, num_kv_splits=splits, backend="asm"
+        )
+
+    with torch.cuda.stream(stream):
+        run()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run()
+        seen = out.clone()
+    for _ in range(3):
+        graph.replay()
+    torch.cuda.synchronize()
+    _check_attention(out, reference)
+    _equal(out, seen)
+
+
+def test_fp8_zero_queries_does_not_launch(monkeypatch):
+    x, _ = _attention_case(n=0, csa_rows=0, swa_rows=0)
+
+    def forbidden(*args):
+        pytest.fail("zero-query attention launched")
+
+    monkeypatch.setattr(native, "asm_mla_sparse_prefill_v41_fp8_fwd", forbidden)
+    out = public.mla_sparse_prefill_v41(**x, softmax_scale=_SCALE, backend="asm")
+    assert out.shape == (0, 64, 512) and out.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("splits", [1, 4])
+def test_fp8_wrapper_uses_attention_abi(monkeypatch, splits):
+    x, reference = _attention_case(no_sink=True)
+    actual_entry = native.asm_mla_sparse_prefill_v41_fp8_fwd
+    calls = []
+
+    def record(*args):
+        calls.append(args)
+        return actual_entry(*args)
+
+    monkeypatch.setattr(native, "asm_mla_sparse_prefill_v41_fp8_fwd", record)
+    out = public.mla_sparse_prefill_v41(
+        **x, softmax_scale=_SCALE, num_kv_splits=splits, backend="asm"
+    )
+    _check_attention(out, reference)
+    assert len(calls) == 1 and len(calls[0]) == 16
+    args = calls[0]
+    order = [
+        "q",
+        "q_scale",
+        "unified_kv",
+        "unified_kv_scale",
+        "kv_indices_prefix",
+        "kv_indptr_prefix",
+        "kv",
+        "kv_scale",
+        "kv_indices_extend",
+        "kv_indptr_extend",
+    ]
+    for i, name in enumerate(order):
+        assert args[i].data_ptr() == x[name].data_ptr()
+    assert torch.isneginf(args[10]).all()
+    assert args[11] is out and args[12:14] == (_SCALE, splits)
+    if splits == 1:
+        assert args[14:] == (None, None)
+    else:
+        assert args[14].shape == (3, splits, 65, 512)
+        assert args[15].shape == (3, splits, 64)
+
+
+@pytest.mark.parametrize("bad", ["q_bf16", "q_scale_fp16", "out_fp8", "csr_i64"])
+def test_fp8_native_rejects_wrong_contract(bad):
+    x, _ = _attention_case()
+    out = torch.empty((3, 64, 512), dtype=torch.bfloat16, device="cuda")
+    if bad == "q_bf16":
+        x["q"] = x["q"].to(torch.bfloat16)
+    elif bad == "q_scale_fp16":
+        x["q_scale"] = x["q_scale"].to(torch.float16)
+    elif bad == "out_fp8":
+        out = out.to(torch.float8_e4m3fn)
+    else:
+        x["kv_indptr_prefix"] = x["kv_indptr_prefix"].long()
+    with pytest.raises(RuntimeError):
+        native.asm_mla_sparse_prefill_v41_fp8_fwd(
+            **x,
+            out=out,
+            softmax_scale=_SCALE,
+            num_splits=1,
+            partial_r=None,
+            partial_lse=None,
+        )
+
+
+@pytest.mark.skipif(
+    os.environ.get("AITER_TEST_V41_ASM_COMPILE") != "1", reason="opt-in torch.compile"
+)
+@pytest.mark.parametrize("compiler", ["eager", "inductor"])
+def test_fp8_attention_allocating_fullgraph(compiler):
+    x, reference = _attention_case()
+
+    def forward(q):
+        return public.mla_sparse_prefill_v41(
+            **dict(x, q=q), softmax_scale=_SCALE, num_kv_splits=4, backend="asm"
+        )
+
+    try:
+        actual = torch.compile(forward, fullgraph=True, backend=compiler)(x["q"])
+    except torch._inductor.exc.InductorError as exc:
+        # Main 95ee0ed9643f reproduces this before launch, even with CPU tensors:
+        # Inductor lowers the existing optional-mutating-out public schema into
+        # a tensor getitem. Keep the limitation visible without changing that
+        # shared schema as part of restoring the attention-only kernel.
+        if (
+            compiler == "inductor"
+            and "<built-in function getitem> is not an OpOverload" in str(exc)
+        ):
+            pytest.xfail("existing public optional-out schema fails Inductor lowering")
+        raise
+    _check_attention(actual, reference)
