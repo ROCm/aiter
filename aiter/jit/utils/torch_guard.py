@@ -323,7 +323,6 @@ class EagerArgs(NamedTuple):
     tensors: tuple[str, ...]  # tensor parameters, in signature order
     scalars: tuple[str, ...]  # all other parameters, in signature order
     exact: tuple[frozenset[type], ...]
-    defaults: tuple  # what the body uses for an omitted scalar
     params: tuple[str, ...]  # every parameter, in signature order
     fill: tuple  # every parameter's default, _REQUIRED where it has none
     index: dict[str, int]  # parameter name -> position
@@ -334,17 +333,6 @@ class EagerArgs(NamedTuple):
     bind: Callable[[tuple, dict], tuple | None]  # plain_call, schema facts bound
     # plain_call written out for this op (see _fast_binder), or None
     fast: Callable[..., tuple | bool | None] | None = None
-
-    def exact_scalars(self, kwargs: dict) -> bool:
-        """Whether every scalar of a call with keyword arguments ``kwargs``
-        reaches the body as the op would pass it."""
-        return all(
-            map(
-                frozenset.__contains__,
-                self.exact,
-                map(type, map(kwargs.get, self.scalars, self.defaults)),
-            )
-        )
 
     def plain_call(self, args: tuple, kwargs: dict) -> tuple | None:
         """``(args, kwargs, values)`` for a body run in place of dispatching
@@ -557,13 +545,11 @@ def _op_scope(name: str, values) -> Any:
     return _torch.autograd.profiler.record_function(name)
 
 
-def _eager_args(schema, sig, fast: bool = False) -> EagerArgs | None:
+def _eager_args(schema, sig) -> EagerArgs | None:
     """``EagerArgs`` of an op registered with ``schema`` for a body with
-    signature ``sig``, with the generated bind only when ``fast`` (an op that
-    opts in: generating it costs about a millisecond per op at import). None
-    when a parameter is missing from the schema, or when torch does not expose
-    the real argument types (without them a ScalarType parameter reads as an
-    int)."""
+    signature ``sig``. None when a parameter is missing from the schema, or
+    when torch does not expose the real argument types (without them a
+    ScalarType parameter reads as an int)."""
     exact_of_kind = {
         "FloatType": frozenset((float,)),
         "IntType": frozenset((int,)),
@@ -573,7 +559,7 @@ def _eager_args(schema, sig, fast: bool = False) -> EagerArgs | None:
         "ScalarTypeType": frozenset((_torch.dtype,)),
     }
     arguments = {argument.name: argument for argument in schema.arguments}
-    tensors, scalars, exact, defaults = [], [], [], []
+    tensors, scalars, exact = [], [], []
     fill, tensor_at, required_at, scalar_at, kwonly_at = [], [], [], [], []
     npos = 0
     for i, (name, param) in enumerate(sig.parameters.items()):
@@ -599,7 +585,6 @@ def _eager_args(schema, sig, fast: bool = False) -> EagerArgs | None:
         scalars.append(name)
         scalar_at.append(i)
         exact.append(types | {type(None)} if optional else types)
-        defaults.append(default)
     params = tuple(sig.parameters)
     index = {name: i for i, name in enumerate(params)}
     fill, exact = tuple(fill), tuple(exact)
@@ -611,7 +596,6 @@ def _eager_args(schema, sig, fast: bool = False) -> EagerArgs | None:
         tuple(tensors),
         tuple(scalars),
         exact,
-        tuple(defaults),
         params,
         fill,
         index,
@@ -620,7 +604,7 @@ def _eager_args(schema, sig, fast: bool = False) -> EagerArgs | None:
         scalar_at,
         kwonly_at,
         _binder(params, fill, index, *facts),
-        _fast_binder(params, fill, *facts) if fast else None,
+        _fast_binder(params, fill, *facts),
     )
 
 
@@ -844,15 +828,18 @@ def torch_compile_guard(
             aiter_lib._register_fake(f"{loadName}", fake_func)
             # The op dispatches to this very body, so a caller already running
             # inside another aiter custom op may call it directly and skip the
-            # second torch.ops dispatch, and another caller may where
-            # _eager_args shows the dispatch would pass the same arguments. Set
-            # only when this decorator registered the op: a pre-existing
-            # registration may run a different body.
+            # second torch.ops dispatch; for an op registered with direct_eager,
+            # _eager_args shows when another caller may (None for other ops, so
+            # import builds it only for those). Set only when this decorator
+            # registered the op: a pre-existing registration may run a
+            # different body.
             wrapper_custom._eager_body = func
-            wrapper_custom._eager_args = _eager_args(
-                getattr(torch.ops.aiter, loadName).default._schema, sig, direct_eager
+            wrapper_custom._eager_args = (
+                _eager_args(getattr(torch.ops.aiter, loadName).default._schema, sig)
+                if direct_eager
+                else None
             )
-            if direct_eager and wrapper_custom._eager_args is not None:
+            if wrapper_custom._eager_args is not None:
                 direct = wrapper_custom._eager_args
                 bind, fast = direct.bind, direct.fast
 
