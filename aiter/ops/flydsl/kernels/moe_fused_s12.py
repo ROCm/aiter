@@ -26,8 +26,10 @@ No co-residency is assumed: a stage-2 tile waits only for stage-1 tiles, which h
 lower ids; each XCD dispatches its workgroups in id order, so once any later
 workgroup runs on an XCD, all its stage-1 tiles are resident or done, and stage-1
 tiles never wait. No acquire fence: no load of this launch touches the intermediate
-of a block before the block's counter is complete, and kernel start leaves no stale
-copy in L2. A wait gives up after SPIN_MAX polls and counts the event in the
+of a block before the block's counter is complete, kernel start leaves no stale
+copy in L2, and no cache line holds the intermediate of two sort blocks: the FP8
+rows are whole tiles, and the sorted e8m0 scales of a 32-row group fill whole
+lines (only sort blocks of at least MIN_SORT_BLOCK = 32 rows are fused). A wait gives up after SPIN_MAX polls and counts the event in the
 workspace error word (`errors()`); that would be a bug, never expected.
 
 Use: `with moe_fused_s12.enabled(): aiter.fused_moe(...)` (op tests), or
@@ -70,6 +72,9 @@ MAX_BLOCKS = 4096
 ERR_OFF = MAX_BLOCKS * STRIDE  # byte offset of the error word
 WS_INTS = (ERR_OFF + STRIDE) // 4
 SPIN_MAX = 1 << 22
+# Stage 1 stores the sorted e8m0 scales of rows r and r + 16 in adjacent bytes, so
+# smaller sort blocks would share scale cache lines (see the module docstring).
+MIN_SORT_BLOCK = 32
 # workgroups per CU the fused kernel's LDS allows
 OCC = int(os.environ.get("AITER_MOE_FUSED_S12_OCC", "3"))
 # fuse calls of at most this many tokens
@@ -259,7 +264,7 @@ def fusable(exe1, exe2):
         and not m2["persistent"]
         and m2["persist_m"] == 1
         and not m2["accumulate"]
-        and m1["sort_block_m"] == m2["sort_block_m"] == m2["tile_m"]
+        and m1["sort_block_m"] == m2["sort_block_m"] == m2["tile_m"] >= MIN_SORT_BLOCK
     )
 
 
@@ -282,7 +287,7 @@ def fusable_v2(exe1, launch2):
         and not k["persist"]
         and not k["enable_bias"]
         and not k["use_valid_token_count"]
-        and k["BM"] == k["SBM"] == m1["sort_block_m"]
+        and k["BM"] == k["SBM"] == m1["sort_block_m"] >= MIN_SORT_BLOCK
     )
 
 

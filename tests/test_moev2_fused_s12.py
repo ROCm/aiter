@@ -440,6 +440,56 @@ def test_a_stage1_body_reading_the_launch_grid_is_not_fused():
     assert seen == [3] and not C._FUSED_S12_HOOKS
 
 
+def _fake_builds(monkeypatch, sort_block_m):
+    """A fusable stage-1 build, a mixed stage-2 build and a v2-layout stage-2 launch,
+    all with sort blocks of `sort_block_m` rows."""
+    from aiter.ops.flydsl.kernels import mixed_moe_gemm_2stage_common as C
+    from aiter.ops.flydsl.kernels import moe_fused_s12 as s12
+    from aiter.ops.flydsl.kernels import mxmoe_dispatcher as mxd
+
+    s1, s1_v2, s2, launch2 = (SimpleNamespace() for _ in range(4))
+    m1 = {
+        "grid": None,
+        "need_fp8": True,
+        "k_batch": 1,
+        "persist_m": 1,
+        "heterogeneous_b": False,
+        "total_threads": 256,
+        "v2_output_layout": False,
+        "sort_block_m": sort_block_m,
+    }
+    m2 = {
+        "tile_n": 256,
+        "heterogeneous_b": False,
+        "persistent": False,
+        "persist_m": 1,
+        "accumulate": False,
+        "sort_block_m": sort_block_m,
+        "tile_m": sort_block_m,
+    }
+    built = {id(s1): m1, id(s1_v2): {**m1, "v2_output_layout": True}, id(s2): m2}
+    monkeypatch.setattr(C, "_FUSED_S12_BUILT", built)
+    k2 = dict.fromkeys(s12.G2_KEY, False)
+    k2.update(epilog="reduce", a_dtype="fp8", out_dtype="bf16")
+    k2.update(BM=sort_block_m, SBM=sort_block_m)
+    monkeypatch.setattr(mxd, "G2_CACHE", {tuple(k2[n] for n in s12.G2_KEY): launch2})
+    return s1, s1_v2, s2, launch2
+
+
+@pytest.mark.parametrize("sort_block_m,fused", [(16, False), (32, True), (64, True)])
+def test_only_sort_blocks_of_32_rows_or_more_are_fused(
+    monkeypatch, sort_block_m, fused
+):
+    """Stage 1 stores the sorted e8m0 scales of rows r and r + 16 in adjacent bytes:
+    two 16-row sort blocks share each scale cache line, and a stage-2 tile of one
+    block could cache the other block's scales before they are written."""
+    from aiter.ops.flydsl.kernels import moe_fused_s12 as s12
+
+    s1, s1_v2, s2, launch2 = _fake_builds(monkeypatch, sort_block_m)
+    assert bool(s12.fusable(s1, s2)) is fused
+    assert bool(s12.fusable_v2(s1_v2, launch2)) is fused
+
+
 @pytest.mark.parametrize("mode", ["off", "a8w4"])
 @pytest.mark.parametrize("case,family,launches,exact", _GPU_CASES)
 def test_switch_on_gives_the_switch_off_output(
