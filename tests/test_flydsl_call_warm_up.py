@@ -295,12 +295,16 @@ def warming(monkeypatch):
     monkeypatch.setattr(call_warm_up, "_ACTIVE", True)
     monkeypatch.delenv(aot_warm_up.ENV, raising=False)
     monkeypatch.delenv("AITER_AOT_REPLAY", raising=False)
-    monkeypatch.setattr(call_warm_up, "_known", lambda signature: None)
+    monkeypatch.setattr(call_warm_up, "_root", lambda: "/a/cache")
+    monkeypatch.setattr(call_warm_up, "_settled", {})
+    monkeypatch.setattr(call_warm_up, "_replayed", {})
     asked = []
 
     def warm_up_signature(signature):
         asked.append(signature)
-        return aot_warm_up.WARMED_UP
+        settled = (aot_warm_up.WARMED_UP, signature)
+        call_warm_up._settled[(signature.digest(), "/a/cache")] = settled
+        return settled
 
     monkeypatch.setattr(call_warm_up, "warm_up_signature", warm_up_signature)
     return asked
@@ -327,6 +331,34 @@ def test_an_instance_warms_up_at_its_first_launch_that_misses(warming, entry_nam
     assert signature is warming[0]
     assert op.forward(miss=True) is signature  # settled once per instance
     assert len(warming) == 1
+
+
+def test_an_instance_whose_warm_up_did_not_settle_tries_again(
+    warming, monkeypatch, entry_name
+):
+    """A warm-up that settled nothing (COMPILE_ONLY, an error) is not kept
+    for the instance: a long-lived one tries again at a later miss."""
+    from aiter.aot.flydsl import call_warm_up
+
+    real = call_warm_up.warm_up_signature
+    answers = [None]
+    monkeypatch.setattr(
+        call_warm_up,
+        "warm_up_signature",
+        lambda signature: answers.pop() if answers else real(signature),
+    )
+
+    @call_warm_up.replayed_instance(entry_name)
+    class Op:
+        def __init__(self, dim: int):
+            self.dim = dim
+
+        def forward(self):
+            return call_warm_up.warm_up_launch()
+
+    op = Op(64)
+    assert op.forward() is None and warming == []
+    assert op.forward() is warming[0]
 
 
 def _signature():
@@ -486,8 +518,8 @@ def test_a_stamp_check_hashes_a_table_again_only_once_it_changed(tmp_path):
 
 
 def test_a_stamped_signature_is_validated_once(tmp_path, monkeypatch, entry_name):
-    """_pending hands the valid stamp's variables on; nothing checks the
-    stamp a second time."""
+    """A process that finds the stamp checks it once, and settles the
+    signature for the rest of the process."""
     import dataclasses
 
     from aiter.aot.flydsl import aot_warm_up, call_warm_up
@@ -498,7 +530,7 @@ def test_a_stamped_signature_is_validated_once(tmp_path, monkeypatch, entry_name
     monkeypatch.setattr(aot_warm_up, "_replay_device", lambda what: ("gfx950", 256))
     monkeypatch.setattr(call_warm_up, "_stamp_of", lambda s: tmp_path / "c.done")
     monkeypatch.setattr(call_warm_up, "_settled", {})
-    monkeypatch.setattr(call_warm_up, "_replayed", [])
+    monkeypatch.setattr(call_warm_up, "_replayed", {})
     checks = []
 
     def valid_stamp(stamp):
@@ -506,14 +538,11 @@ def test_a_stamped_signature_is_validated_once(tmp_path, monkeypatch, entry_name
         return tmp_path / "c.abc.done"
 
     monkeypatch.setattr(aot_warm_up, "valid_stamp", valid_stamp)
-    monkeypatch.setattr(
-        aot_warm_up, "read_deps", lambda path: {"env": {"AITER_X": "1"}}
-    )
     signature = dataclasses.replace(_signature(), entry=entry_name)
-    assert call_warm_up.warm_up_signature(signature) == aot_warm_up.ALREADY_WARMED_UP
+    settled = (aot_warm_up.ALREADY_WARMED_UP, signature)
+    assert call_warm_up.warm_up_signature(signature) == settled
+    assert call_warm_up.warm_up_signature(signature) == settled
     assert len(checks) == 1
-    [settled] = call_warm_up._settled.values()
-    assert settled.env == (("AITER_X", "1"),)
 
 
 @pytest.mark.parametrize("code", [0, 1])
@@ -747,7 +776,7 @@ def test_a_call_on_another_device_than_the_current_one_is_not_warmed_up(
     signature = dataclasses.replace(
         _signature(), entry=entry_name, device=(("arch", "gfx942"), ("cu_num", 304))
     )
-    assert call_warm_up._pending(signature) == (aot_warm_up.SKIPPED, ())
+    assert call_warm_up._pending(signature) == aot_warm_up.SKIPPED
 
 
 # --- Coordination of call replays: threads, processes (file locks), stamps.
@@ -814,14 +843,14 @@ def test_threads_of_one_process_settle_a_signature_once(monkeypatch, entry_name)
     from aiter.aot.flydsl import aot_warm_up, call_warm_up
 
     monkeypatch.setattr(call_warm_up, "_settled", {})
-    monkeypatch.setattr(call_warm_up, "_replayed", [])
+    monkeypatch.setattr(call_warm_up, "_replayed", {})
     monkeypatch.setattr(call_warm_up, "_root", lambda: "/a/cache")
     pending = []
 
     def _pending(signature):
         pending.append(signature)
         time.sleep(0.3)
-        return aot_warm_up.ALREADY_WARMED_UP, ()
+        return aot_warm_up.ALREADY_WARMED_UP
 
     monkeypatch.setattr(call_warm_up, "_pending", _pending)
     outcomes = []
@@ -836,7 +865,7 @@ def test_threads_of_one_process_settle_a_signature_once(monkeypatch, entry_name)
     for thread in threads:
         thread.join()
     assert len(pending) == 1
-    assert outcomes == [aot_warm_up.ALREADY_WARMED_UP] * 4
+    assert outcomes == [(aot_warm_up.ALREADY_WARMED_UP, _signature())] * 4
 
 
 @pytest.mark.parametrize("appears", [".abc.done", ".failed"])

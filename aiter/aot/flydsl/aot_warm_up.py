@@ -462,23 +462,34 @@ def warm_up_module(name: str) -> str | None:
     # Asked at each call: a tuner turns the builds off after aiter is imported.
     if not enabled(aot=not jit):
         return OFF
-    outcome = _outcomes.get(name)
-    if outcome is not None:
-        return outcome
-    with key_lock(("module", name)):  # a thread waits for one under way
-        outcome = _outcomes.get(name)
-        if outcome is None:
-            try:
-                outcome = _warm_up(name)
-            except Exception as error:  # noqa: BLE001  launches build what they miss
-                logger.warning(
-                    f"FlyDSL AOT warm-up of {name} failed: "
-                    f"{type(error).__name__}: {error}"
-                )
-                outcome = FAILED
-            if outcome is not None:  # None (COMPILE_ONLY) is asked again
-                _outcomes[name] = outcome
-        return outcome
+    return settle_once(_outcomes, name, lambda: guarded(name, lambda: _warm_up(name)))
+
+
+def settle_once(settled: dict, key, warm_up):
+    """``settled[key]``, made by ``warm_up()`` once per process (a thread
+    waits for one under way); a None it returns (``COMPILE_ONLY``) is asked
+    again."""
+    value = settled.get(key)
+    if value is None:
+        with key_lock(key):
+            value = settled.get(key)
+            if value is None:
+                value = warm_up()
+                if value is not None:
+                    settled[key] = value
+    return value
+
+
+def guarded(what: str, warm_up) -> str | None:
+    """``warm_up()``, or ``FAILED`` if it raises: launches build what they
+    miss."""
+    try:
+        return warm_up()
+    except Exception as error:  # noqa: BLE001
+        logger.warning(
+            f"FlyDSL AOT warm-up of {what} failed: {type(error).__name__}: {error}"
+        )
+        return FAILED
 
 
 def _workers() -> int:

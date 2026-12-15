@@ -188,19 +188,36 @@ _FAILED = object()  # its replay failed
 
 class _Pending:
     """An instance entry's signature, captured by its constructor and warmed
-    up at the first launch inside the instance that misses (``settled``:
-    what that came to). Shared by every frame of the instance."""
+    up at the first launch inside the instance that misses. Shared by every
+    frame of the instance; what it came to is read from ``_settled``, so a
+    warm-up that did not settle (COMPILE_ONLY, an error) is tried again."""
 
-    __slots__ = ("entry", "settled", "signature")
+    __slots__ = ("entry", "signature")
 
     def __init__(self, entry, signature):
-        self.entry, self.signature, self.settled = entry, signature, None
+        self.entry, self.signature = entry, signature
 
 
 def _state(frame):
-    """A frame's warm-up state (an instance's, through its _Pending)."""
+    """A frame's warm-up state: None while unsettled, the settled
+    signature, ``_FAILED`` or ``_NOT_WARMED_UP``."""
     state = frame[4]
-    return state.settled if type(state) is _Pending else state
+    if type(state) is _Pending:
+        known = _known(state.signature, _root())
+        return None if known is None else _as_state(known)
+    return state
+
+
+def _as_state(settled: tuple):
+    """A frame's state of (outcome, signature) from ``_settled``."""
+    from . import aot_warm_up
+
+    outcome, signature = settled
+    if outcome == aot_warm_up.FAILED:
+        return _FAILED
+    if outcome in (aot_warm_up.WARMED_UP, aot_warm_up.ALREADY_WARMED_UP):
+        return signature
+    return _NOT_WARMED_UP
 
 
 class StrictCompileError(AssertionError):
@@ -247,8 +264,6 @@ def warm_up_launch(settle: bool = True):
                 _local.busy = False
             if pending is None:
                 frame[4] = state
-            else:
-                pending.settled = state
         if state is _FAILED:
             return None
         if state is not _NOT_WARMED_UP:
@@ -416,21 +431,12 @@ def watch_flydsl() -> str | None:
 
 # --- The warm-up of signatures ----------------------------------------------
 
-# (digest, cache dir) -> _Settled; and the keys whose replay ran or was found
-# stamped (the others are calls one of these covers).
+# (digest, cache dir) -> (outcome, signature), settled once per process; and
+# (entry, cache dir) -> the signatures replayed or found stamped, which may
+# cover other calls of the entry.
 _settled: dict = {}
-_replayed: list = []
+_replayed: dict = {}
 _reported_unreplayable: set = set()
-
-
-@dataclasses.dataclass(frozen=True)
-class _Settled:
-    signature: CallSignature
-    outcome: str
-    env: tuple = ()  # the variables the replay held under, with their values
-
-    def holds(self) -> bool:
-        return all(os.environ.get(name) == value for name, value in self.env)
 
 
 def _enabled() -> bool:
@@ -448,22 +454,15 @@ def _root() -> str | None:
         return None
 
 
-def _known(signature: CallSignature) -> _Settled | None:
-    """The settled warm-up that made ``signature``'s call: its own, or one
-    that covers it, under this cache directory and environment."""
-    root = _root()
-    settled = _settled.get((signature.digest(), root))
-    if settled is not None and settled.holds():
-        return settled
-    for digest, held_root in _replayed:
-        settled = _settled.get((digest, held_root))
-        if (
-            settled is not None
-            and held_root == root
-            and settled.holds()
-            and covers(settled.signature, signature)
-        ):
-            return settled
+def _known(signature: CallSignature, root: str | None) -> tuple | None:
+    """The settled (outcome, signature) that made ``signature``'s call under
+    the cache directory ``root``: its own, or one that covers it."""
+    known = _settled.get((signature.digest(), root))
+    if known is not None:
+        return known
+    for other in _replayed.get((signature.entry, root), ()):
+        if covers(other, signature):
+            return _settled[(other.digest(), root)]
     return None
 
 
@@ -476,8 +475,8 @@ def _stamp_of(signature: CallSignature) -> Path:
 
 
 def _pending(signature: CallSignature):
-    """(outcome without a replay, the variables a valid stamp holds under),
-    or (stamp, arch, cu) of the replay to run."""
+    """The outcome without a replay, or (stamp, arch, cu) of the replay to
+    run."""
     from aiter.jit.utils.build_targets import base_gfx_arch
 
     from . import aot_warm_up
@@ -486,7 +485,7 @@ def _pending(signature: CallSignature):
     what = f"{signature.entry} {signature.digest()}"
     device = aot_warm_up._replay_device(what)
     if not isinstance(device, tuple):
-        return device, ()
+        return device
     arch, cu = device
     called = dict(signature.device)
     if called and (
@@ -495,17 +494,14 @@ def _pending(signature: CallSignature):
     ):
         # The call's tensors are on another device than the current one,
         # whose arch and CU count the AOT cache files entries under.
-        return (
-            aot_warm_up._skipped(
-                what,
-                f"the call is on a {called.get('arch')} with {called.get('cu_num')} "
-                f"CUs, the current device a {arch} with {cu}",
-                logging.INFO,
-            ),
-            (),
+        return aot_warm_up._skipped(
+            what,
+            f"the call is on a {called.get('arch')} with {called.get('cu_num')} "
+            f"CUs, the current device a {arch} with {cu}",
+            logging.INFO,
         )
     if entry.archs and base_gfx_arch(arch) not in entry.archs:
-        return aot_warm_up.NO_JOB, ()
+        return aot_warm_up.NO_JOB
     opaque = [name for name, spec in signature.args if not replayable(spec)]
     if opaque:
         if signature.entry not in _reported_unreplayable:
@@ -514,67 +510,45 @@ def _pending(signature: CallSignature):
                 f"FlyDSL AOT warm-up of a {signature.entry} call skipped: "
                 f"{', '.join(opaque)} cannot be remade by a replay"
             )
-        return aot_warm_up.SKIPPED, ()
+        return aot_warm_up.SKIPPED
     stamp = _stamp_of(signature)
-    valid = aot_warm_up.valid_stamp(stamp)
-    if valid is not None:
-        return aot_warm_up.ALREADY_WARMED_UP, _env_of(aot_warm_up.read_deps(valid))
     stamped = aot_warm_up._stamped(stamp)
     if stamped:
-        return stamped, ()
+        return stamped
     if not aot_warm_up._writable(stamp):
-        return aot_warm_up._read_only_skipped(what, stamp), ()
+        return aot_warm_up._read_only_skipped(what, stamp)
     return stamp, arch, cu
 
 
-def _env_of(deps: dict | None) -> tuple:
-    return tuple(sorted((deps or {}).get("env", {}).items()))
-
-
-def _settle_env(stamp: Path) -> tuple:
-    """The variables the valid stamp of ``stamp`` holds under (after a
-    replay of this process or another)."""
-    from . import aot_warm_up
-
-    valid = aot_warm_up.valid_stamp(stamp)
-    return _env_of(aot_warm_up.read_deps(valid) if valid is not None else None)
-
-
-def warm_up_signature(signature: CallSignature) -> str | None:
+def warm_up_signature(signature: CallSignature) -> tuple | None:
     """Warm ``signature`` up for the current GPU, once per process: replayed
-    unless it has a valid stamp. Returns an ``aot_warm_up`` outcome (None
-    under ``COMPILE_ONLY``). Nothing raises."""
+    unless it has a valid stamp. Returns (``aot_warm_up`` outcome, the
+    signature whose warm-up made the call), or None under ``COMPILE_ONLY``.
+    Nothing raises."""
     from . import aot_warm_up
 
-    key = (signature.digest(), _root())
-    known = _known(signature)
+    root = _root()
+    known = _known(signature, root)
     if known is not None:
-        return known.outcome
-    with aot_warm_up.key_lock(("call", *key)):
-        known = _known(signature)  # settled while this thread waited
-        if known is not None:
-            return known.outcome
-        try:
-            pending = _pending(signature)
-            if len(pending) == 3:
-                outcome = _replay(signature, *pending)
-                env = ()
-                if outcome in (aot_warm_up.WARMED_UP, aot_warm_up.ALREADY_WARMED_UP):
-                    env = _settle_env(pending[0])
-            else:
-                outcome, env = pending
-        except Exception as error:  # noqa: BLE001  launches build what they miss
-            logger.warning(
-                f"FlyDSL AOT warm-up of {signature.describe()} failed: "
-                f"{type(error).__name__}: {error}"
-            )
-            outcome, env = aot_warm_up.FAILED, ()
-        if outcome in (aot_warm_up.WARMED_UP, aot_warm_up.ALREADY_WARMED_UP):
-            _settled[key] = _Settled(signature, outcome, env)
-            _replayed.append(key)
-        elif outcome is not None:  # None (COMPILE_ONLY): asked again
-            _settled[key] = _Settled(signature, outcome)
-        return outcome
+        return known
+    return aot_warm_up.settle_once(
+        _settled, (signature.digest(), root), lambda: _warm_up(signature, root)
+    )
+
+
+def _warm_up(signature: CallSignature, root: str | None) -> tuple | None:
+    from . import aot_warm_up
+
+    def warm_up():
+        pending = _pending(signature)
+        return _replay(signature, *pending) if type(pending) is tuple else pending
+
+    outcome = aot_warm_up.guarded(signature.describe(), warm_up)
+    if outcome is None:
+        return None
+    if outcome in (aot_warm_up.WARMED_UP, aot_warm_up.ALREADY_WARMED_UP):
+        _replayed.setdefault((signature.entry, root), []).append(signature)
+    return outcome, signature
 
 
 def _replay(signature: CallSignature, stamp: Path, arch: str, cu: int) -> str:
@@ -783,7 +757,7 @@ def _activate() -> bool:
 
 # Signatures of one entry a process replays at most: far more means a
 # parameter follows M without being declared a token one.
-_MAX_SIGNATURES = 256
+_MAX_SIGNATURES = 16
 _signatures_of_entry: dict = {}
 _reported_capped: set = set()
 
@@ -831,18 +805,11 @@ def _settle_call(site: tuple, args: tuple, kwargs: dict):
 
 def _settle_signature(entry: Entry, signature: CallSignature):
     """``signature`` warmed up: its settled signature (or one that covers
-    it), ``_FAILED`` or ``_NOT_WARMED_UP``."""
-    from . import aot_warm_up
-
-    if _known(signature) is None and not _may_replay(entry, signature):
+    it), ``_FAILED``, ``_NOT_WARMED_UP``, or None if not settled."""
+    if _known(signature, _root()) is None and not _may_replay(entry, signature):
         return _NOT_WARMED_UP
-    outcome = warm_up_signature(signature)
-    if outcome == aot_warm_up.FAILED:
-        return _FAILED
-    if outcome not in (aot_warm_up.WARMED_UP, aot_warm_up.ALREADY_WARMED_UP):
-        return _NOT_WARMED_UP
-    known = _known(signature)
-    return known.signature if known is not None else signature
+    settled = warm_up_signature(signature)
+    return None if settled is None else _as_state(settled)
 
 
 def _framed(fn, site, signature, args, kwargs):
