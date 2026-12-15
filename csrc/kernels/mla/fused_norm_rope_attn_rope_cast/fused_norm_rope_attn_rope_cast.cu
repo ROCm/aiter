@@ -77,9 +77,9 @@ inline bool try_launch_fused_fp8_attention(const FusedNormRopeAttnRopeCastArgs& 
         return true;
     }
 
-    // Use the ordinary single-split H64 worker on the 144..256 grid.
-    // Above one CU wave, two resident 32-row workgroups serve each CU.
-    if(a.heads == 64 && a.tokens >= 144 && a.tokens <= 768 && a.num_splits == 1 &&
+    // Large prefill chunks can have the same two wide FP8 sources as decode.
+    // Use the 32-row worker above 256 queries without extending the tail-plan ABI.
+    if(a.heads == 64 && a.tokens >= 144 && a.tokens <= 32768 && a.num_splits == 1 &&
        supports_raw_wide_decode(a, apply_q_rope))
     {
         if(a.tokens <= 256)

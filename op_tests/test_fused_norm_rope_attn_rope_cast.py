@@ -1787,7 +1787,7 @@ def check_wide_decode(heads, tokens, position_dtype):
     ]
     indices[: live.numel()].copy_(live)
     args["kv_indptr_prefix"][1:].copy_(lengths.cumsum(0))
-    if tokens == 528 and heads in (32, 128):
+    if (tokens == 528 and heads in (32, 128)) or (tokens == 769 and heads == 64):
         # Capacity per query is an average. Borrow from adjacent rows to
         # exercise both live ranges beyond the 512/128 index cache limits.
         ptr = args["kv_indptr_prefix"]
@@ -1870,7 +1870,9 @@ def check_wide_decode(heads, tokens, position_dtype):
             public_v41(**args, num_splits=2, workspace=workspace)
 
     plan = None
-    direct = heads == 64 and (144 <= tokens <= 256 or 265 <= tokens <= 512)
+    direct = heads == 64 and (
+        144 <= tokens <= 256 or 265 <= tokens <= 512 or tokens > 768
+    )
     if heads == 64:
         pool = (args["unified_kv"], args["unified_kv_scale"])
         ring = (args["kv"], args["kv_scale"])
@@ -3113,6 +3115,8 @@ def run_contract_checks():
                             640,
                             641,
                             768,
+                            769,
+                            3072,
                         )
                     ],
                 ),
