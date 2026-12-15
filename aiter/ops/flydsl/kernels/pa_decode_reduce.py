@@ -8,8 +8,8 @@ from functools import cache, lru_cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 
-from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.aot.flydsl.aot_launch import aot_factory
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .dpp_utils import dpp_xor_f32
 from .pa_decode.op_mxfp8 import GROUP, MxFp8Groups, lane_masks

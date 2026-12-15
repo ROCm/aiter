@@ -35,9 +35,9 @@ import torch
 from flydsl.compiler.protocol import dsl_size_of
 from flydsl.expr import const_expr, gpu, range_constexpr
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 
-from aiter.aot.flydsl.aot_launch import aot_factory
 from .kernels.pa_decode_plan import build_query_block_map
 from .kernels.tensor_shim import (
     _run_compiled,
