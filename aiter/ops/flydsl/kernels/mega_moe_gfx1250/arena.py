@@ -91,6 +91,8 @@ _ARENA_REGION_ORDER = (
     "slots_rows",
     "slots_rowmap",
     "slots_ctl",
+    "slots_ctl1",
+    "slots_ctl2",
     # compact's control regions (X1 rows, peer flags), one per kernel of its
     # tile table (megakernel.COMPACT_TILES, at most COMPACT_MAX_KERNELS); they share
     # the staged compact rows (disp_out / ep_rowmap) and comb_inp.

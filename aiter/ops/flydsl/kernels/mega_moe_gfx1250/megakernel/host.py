@@ -18,8 +18,8 @@ from .config import (
     compact_row_regions,
     compact_variants,
     slots_cap,
-    slots_recv_cap,
-    slots_tile,
+    slots_ctl_region,
+    slots_variants,
     stream_layout,
     stream_reason,
     stream_seg_cols,
@@ -51,7 +51,8 @@ class MegaKernel:
 
     def __init__(self, config, res, device, layout="slots", variant=None, ctl=None):
         """``variant``: compact's (recv_lo, recv_hi, tile, CTAs per CU), one
-        of compact_variants(config); ``ctl``: its arena control region."""
+        of compact_variants(config), or slots' (recv_lo, recv_hi, tile), one
+        of slots_variants(config); ``ctl``: its arena control region."""
         import torch
 
         from aiter.jit.utils.chip_info import get_cu_num
@@ -92,11 +93,13 @@ class MegaKernel:
                 )
         else:
             cap = self.cap = slots_cap(config)
-            t = self.tile = slots_tile(config)
-            self.recv_cap = slots_recv_cap(config)
+            if variant is None:
+                variant = slots_variants(config)[0]
+            self.recv_lo, self.recv_cap, t = variant
+            self.tile = t
             rows = epr * cap
             self.mt_cap = epr * (cap // t["tile_m"])
-            self.regions = ("slots_rows", "slots_rowmap", "slots_ctl")
+            self.regions = ("slots_rows", "slots_rowmap", ctl or "slots_ctl")
             self.route = None
             self.stream = False
         self.rows = rows
@@ -158,7 +161,7 @@ class MegaKernel:
         bound = self._bound(recv_token_bound)
         if self.layout == "compact":
             return self.recv_lo < bound <= self.recv_hi
-        return bound <= self.recv_cap
+        return self.recv_lo < bound <= self.recv_cap
 
     def serves_shared(self, shared_experts, tokens) -> bool:
         """Whether this kernel can run ``shared_experts`` (SharedExperts) over
@@ -635,10 +638,12 @@ class MegaKernel:
 
 
 class SlotsMega(MegaKernel):
-    """The slots megakernel: fixed per-expert slots, for small steps."""
+    """The slots megakernel: fixed per-expert slots, for small steps.
+    ``variant``: a row of slots_variants(config), ``ctl`` its arena control
+    region; the instance's first row by default."""
 
-    def __init__(self, config, res, device):
-        super().__init__(config, res, device, layout="slots")
+    def __init__(self, config, res, device, variant=None, ctl=None):
+        super().__init__(config, res, device, layout="slots", variant=variant, ctl=ctl)
 
 
 class CompactMega(MegaKernel):
@@ -707,3 +712,17 @@ class CompactMegaSet:
         if name == "variants":
             raise AttributeError(name)
         return getattr(self.variants[-1], name)
+
+
+class SlotsMegaSet(CompactMegaSet):
+    """One SlotsMega per row of slots_variants, each over its own receive
+    bounds with its own control region; a step runs the one its bound falls
+    in. They share the slots, rowmap and comb_inp, so a rank writes a peer's
+    copy only after a message from that peer's current launch, as compact's
+    kernels do."""
+
+    def __init__(self, config, res, device):
+        self.variants = [
+            SlotsMega(config, res, device, v, slots_ctl_region(i))
+            for i, v in enumerate(slots_variants(config))
+        ]

@@ -72,12 +72,14 @@ from .config import (
     read_megakernel,
     slots_reason,
     slots_regions,
+    slots_variants,
 )
 from .host import (
     CompactMega,
     CompactMegaSet,
     MegaKernel,
     SlotsMega,
+    SlotsMegaSet,
 )
 from .kernel import (
     make_megakernel,
@@ -95,6 +97,7 @@ __all__ = [
     "CompactMegaSet",
     "MegaKernel",
     "SlotsMega",
+    "SlotsMegaSet",
     "compact_reason",
     "compact_regions",
     "compact_variants",
@@ -105,4 +108,5 @@ __all__ = [
     "read_megakernel",
     "slots_reason",
     "slots_regions",
+    "slots_variants",
 ]
