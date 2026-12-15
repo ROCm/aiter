@@ -266,10 +266,9 @@ def _sources() -> tuple:
 # A call replay's stamp is ``<signature>.<deps digest>.done`` and holds the
 # deps the replay recorded: the aiter sources it imported (hashed), the
 # variables they name, and the tuned tables it read (``call_replay._config_reads``).
-# It is valid while all still hold; one whose table changed at the path it was
-# read from is removed. One of other sources, variables or table paths (another
-# install sharing the cache directory) is another environment's and is kept
-# (up to ``_MAX_DEP_STAMPS``).
+# It is valid while all still hold. Stamps that no longer hold are not removed
+# (they may be another install's, sharing the cache directory): a call keeps
+# its ``_MAX_DEP_STAMPS`` most recently used ones.
 _MAX_DEP_STAMPS = 8
 
 
@@ -337,7 +336,6 @@ def replay_deps(sources, reads: dict, named=()) -> dict:
             "config": list(config),
             "path": os.path.abspath(path) if path else None,
             "sha": _file_digest(path),
-            "set_to": os.environ.get(config[0]),
         }
         for config, path in sorted(reads.items())
     ]
@@ -375,10 +373,7 @@ def deps_changed(deps: dict) -> tuple | None:
     for table in deps.get("tables", ()):
         if "config" in table:
             config = tuple(table["config"])
-            set_to = os.environ.get(config[0])
-            if "set_to" in table and set_to != table["set_to"]:
-                return "env", f"{config[0]} is {set_to!r}, was {table['set_to']!r}"
-            path = _config_file(config, set_to)
+            path = _config_file(config, os.environ.get(config[0]))
             recorded = table.get("path")
             if recorded is not None and path and os.path.abspath(path) != recorded:
                 return "env", f"{config[0]} names {path}, was {recorded}"
@@ -398,22 +393,17 @@ def dep_stamps(stamp: Path) -> list:
 
 
 def valid_stamp(stamp: Path) -> Path | None:
-    """The stamp of ``stamp``'s call replay whose deps still hold; those
-    whose tables changed where they were read are removed."""
+    """The stamp of ``stamp``'s call replay whose deps still hold."""
     for each in dep_stamps(stamp):
         deps = read_deps(each)
         try:
-            changed = deps_changed(deps) if deps is not None else ("unreadable", "")
+            changed = deps_changed(deps) if deps is not None else True
         except (AttributeError, TypeError):  # a torn file
-            changed = ("unreadable", "")
+            changed = True
         if changed is None:
             with contextlib.suppress(OSError):
                 os.utime(each)  # used: pruned last
             return each
-        if changed[0] in ("tables", "unreadable"):
-            logger.info(f"FlyDSL AOT warm-up: {each.name} is stale ({changed[1]})")
-            with contextlib.suppress(OSError):
-                each.unlink()
     return None
 
 

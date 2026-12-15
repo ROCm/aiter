@@ -440,12 +440,11 @@ def test_a_slot_wait_past_the_deadline_skips_and_a_timed_out_replay_fails(
 
 
 @pytest.mark.parametrize("same_path", [True, False])
-def test_a_stamp_is_removed_only_for_a_table_changed_where_it_was_read(
+def test_a_stamp_holds_only_for_its_table_where_it_was_read_and_is_kept(
     tmp_path, monkeypatch, same_path
 ):
-    """Another install sharing the cache directory reads its table elsewhere:
-    its stamps are another environment's, not stale, or the two installs
-    remove each other's stamps at every start."""
+    """A stamp of a changed table, or of another install's table path, does
+    not hold, and is kept: the call's stamps are pruned when it is stamped."""
     import json
 
     from aiter.aot.flydsl import aot_warm_up
@@ -453,18 +452,16 @@ def test_a_stamp_is_removed_only_for_a_table_changed_where_it_was_read(
     table = tmp_path / "tuned.csv"
     table.write_text("M,N,K\n1,2,3\n")
     monkeypatch.setattr(aot_warm_up, "_config_file", lambda config, set_to: str(table))
-    monkeypatch.delenv("AITER_CONFIG_X", raising=False)
     deps = aot_warm_up.replay_deps([], {("AITER_CONFIG_X", "d", "t"): str(table)})
     assert deps["tables"][0]["path"] == str(table)
-    assert aot_warm_up.deps_changed(deps) is None
-    if not same_path:
-        deps["tables"][0]["path"] = "/another/install/tuned.csv"
-    deps["tables"][0]["sha"] = "0" * 64
     stamp = tmp_path / "call-e-1.done"
     held = tmp_path / "call-e-1.abc.done"
+    if not same_path:
+        deps["tables"][0]["path"] = "/another/install/tuned.csv"
     held.write_text(json.dumps({"command": "x", "deps": deps}))
-    assert aot_warm_up.valid_stamp(stamp) is None
-    assert held.exists() != same_path
+    assert (aot_warm_up.valid_stamp(stamp) == held) == same_path
+    table.write_text("M,N,K\n1,2,34\n")
+    assert aot_warm_up.valid_stamp(stamp) is None and held.exists()
 
 
 def test_a_stamp_check_hashes_a_table_again_only_once_it_changed(tmp_path):
@@ -876,8 +873,8 @@ def _stamped_deps(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("change", ["none", "env", "sources", "unreadable"])
 def test_a_call_stamp_holds_while_its_deps_do(tmp_path, monkeypatch, change):
-    """One of another environment (variables, sources) is kept for it; an
-    unreadable one is removed."""
+    """One that no longer holds (variables, sources, a torn file) is kept:
+    the call's stamps are pruned when it is stamped."""
     import json
 
     from aiter.aot.flydsl import aot_warm_up
@@ -895,7 +892,7 @@ def test_a_call_stamp_holds_while_its_deps_do(tmp_path, monkeypatch, change):
         held.write_text('{"deps": ')
     valid = aot_warm_up.valid_stamp(stamp)
     assert (valid == held) == (change == "none")
-    assert held.exists() == (change != "unreadable")
+    assert held.exists()
     assert aot_warm_up._stamped(stamp) == (
         aot_warm_up.ALREADY_WARMED_UP if change == "none" else None
     )
