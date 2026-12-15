@@ -34,15 +34,13 @@ SEARCH_SPACE = {
     "REGISTER_STORE": [0, 1, 2],
     # gfx1250 gluon TDM: 1 fuses the copies of a K tile into one TDM op, 0 issues one op per copy
     "TDM_FUSION": [1, 0],
-    # gfx1250 gluon MXFP4 scale layouts (n8k0: shuffle_scale, n32k4, 128row)
-    "SCALE_MODE": ["n8k0", "n32k4", "128row"],
+    # gfx1250 gluon scale layouts: preshuffled (n8k0: shuffle_scale, n32k4, 128row),
+    # MXFP8 also "block" (compact 128x128 weight scales)
+    "SCALE_MODE": ["n8k0", "n32k4", "128row", "block"],
     # gfx1250 back-to-back WMMA issue (HW_REG_WAVE_SCHED_MODE)
     "B2B_WMMA": [0, 1],
     "num_ctas": [1, 2, 4, 8, 16],
-    "CTAS_M": [1, 2, 4],
-    "CTAS_N": [1, 2, 4],
     "LOOP_UNROLL_FACTOR": [1, 2],
-    "B_SCALE_TDM": [True, False],
     "kpack": [1, 2],
     "persistent": [True, False],
     "N_FIRST": [False, True],

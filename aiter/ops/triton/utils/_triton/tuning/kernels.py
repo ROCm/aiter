@@ -964,13 +964,11 @@ def gemm_afp4wfp4_pre_quant_atomic(shape, backend):
     return call, (x, w, w_scales, y), None
 
 
-def mxfp4_cta_split(config):
+def num_ctas_cta_split(config):
     """num_ctas makes BLOCK_SIZE_M/N a cluster tile; each CTA computes its share of it."""
     if config.get("num_ctas", 1) == 1:
         return 1, 1
-    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp4 import (
-        cluster_shape,
-    )
+    from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
 
     return cluster_shape(
         config["num_ctas"], config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
@@ -980,7 +978,7 @@ def mxfp4_cta_split(config):
 @kernel(
     "GEMM-AFP4WFP4_PRESHUFFLED",
     bits=(4, 4),
-    cta_split=mxfp4_cta_split,
+    cta_split=num_ctas_cta_split,
     gluon_archs=(
         "gfx1250",
         "gfx1250-strict",
@@ -1030,11 +1028,13 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             config["BLOCK_SIZE_N"],
             config["BLOCK_SIZE_K"],
         )
-        ctas_m, ctas_n = mxfp4_cta_split(config)
+        ctas_m, ctas_n = num_ctas_cta_split(config)
         cta_m, cta_n = (
             block_m // ctas_m,
             block_n // ctas_n,
         )  # one CTA's share of the tile
+        if config.get("SCALE_MODE") == "block":
+            return True  # MXFP4 scales are always preshuffled
         if (M < 32) != (block_m <= 16):
             return True  # x_scales are un-shuffled below M=32: BLOCK_SIZE_M <= 16 there, >= 32 above
         if M >= 32 and (cta_m < 32 or cta_m % 32):
@@ -1070,6 +1070,8 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
 @kernel(
     "GEMM-AFP8WFP8_PRESHUFFLED",
     bits=(8, 8),
+    cta_split=num_ctas_cta_split,
+    file_keys=("SCALE_MODE",),
     gluon_archs=(
         "gfx1250",
         "gfx1250-strict",
@@ -1082,55 +1084,112 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
 def gemm_afp8wfp8_preshuffle(shape, backend):
     import torch
 
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import SCALE_LAYOUTS
     from aiter.ops.triton.gemm.basic.gemm_afp8wfp8 import (
         gemm_afp8wfp8_preshuffle as gemm,
     )
+    from aiter.ops.triton.utils._triton.arch_info import _LDS_CAP_BYTES
     from aiter.ops.triton.utils.gemm_config_utils import compute_splitk_params
-    from op_tests.triton_tests.gemm.basic.test_gemm_afp8wfp8 import generate_inputs
+    from op_tests.triton_tests.gemm.basic.test_gemm_afp8wfp8 import (
+        generate_inputs,
+        shuffle_scales_for_gluon,
+    )
 
     M, N, K = shape["M"], shape["N"], shape["K"]
-    x, _, w_kernel, _, x_scales_kernel, w_scales = generate_inputs(
+    # "block" takes 128-element activation scales; a preshuffled SCALE_MODE needs
+    # 32-element ones. A candidate takes the scales of the layout its config names.
+    x, _, w_kernel, _, x_scales_128, w_scales = generate_inputs(
         M, N, K, shuffle=True, x_scale_group_size=128
     )
+    scales = {"block": (128, x_scales_128, w_scales)}
+    if backend == "gluon":
+        x_scales_32 = torch.randint(
+            125, 130, (M, K // 32), dtype=torch.uint8, device=x.device
+        )
+        for scale_mode in SCALE_LAYOUTS:
+            scales[scale_mode] = (
+                32,
+                *shuffle_scales_for_gluon(x_scales_32, w_scales, M, N, K, scale_mode),
+            )
     y = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
 
-    def call(config, x, w_kernel, x_scales_kernel, w_scales, y):
+    def call(config, x, w_kernel, y):
         if config is not None and backend == "triton":
             compute_splitk_params(
                 config, K
             )  # mutates: derives SPLITK_BLOCK_SIZE, may shrink BK
+        group, x_scales, w_scales = scales[(config or {}).get("SCALE_MODE", "block")]
         return gemm(
             x,
             w_kernel,
-            x_scales_kernel,
+            x_scales,
             w_scales,
             dtype=torch.bfloat16,
             y=y,
             config=config,
-            x_scale_group_size=128,
+            x_scale_group_size=group,
             backend=backend,
         )
 
     def should_skip(config):
         if backend != "gluon":
             return False
-        block_k = config["BLOCK_SIZE_K"]
+        block_m, block_n, block_k = (
+            config["BLOCK_SIZE_M"],
+            config["BLOCK_SIZE_N"],
+            config["BLOCK_SIZE_K"],
+        )
         num_buffers = config["NUM_BUFFERS"]
-        k_tiles = cdiv(cdiv(K, config.get("NUM_KSPLIT", 1)), block_k)
-        if block_k % 128:
-            return True  # 128-wide K tiles
-        if config["BLOCK_SIZE_N"] % 16:
-            return True  # the preshuffled B descriptor is indexed in N // 16
+        split_k = cdiv(K, config["NUM_KSPLIT"])
+        k_tiles = cdiv(split_k, block_k)
+        # The output: fp32 split-K partials, else bf16.
+        c_bytes = 4 if config["NUM_KSPLIT"] > 1 else 2
+        ctas_m, ctas_n = num_ctas_cta_split(config)
+        cta_m, cta_n = (
+            block_m // ctas_m,
+            block_n // ctas_n,
+        )  # one CTA's share of the tile
+        if config["num_warps"] not in (2, 4, 8):
+            return True  # the only warp layouts the kernel has
+        if block_k % 128 or block_k > 1024:
+            return True  # 128-wide K tiles; an A row must fit the 1 KB LDS pad interval
+        if cta_m % 16 or cta_n % 16:
+            return True  # 16x16 WMMA tiles per CTA; the preshuffled B is indexed in N // 16
+        if max(block_m * block_k, block_n * block_k, block_m * block_n) > 1 << 20:
+            return True  # Triton's largest tensor
+        if config["REGISTER_STORE"] == 0 and cta_n * c_bytes > 1024:
+            return True  # the TDM store: a C row must fit the 1 KB LDS pad interval
+        # LDS of one CTA: the A tiles (16 bytes of pad per row), the B tiles and the
+        # scales: a tile per buffer, or in block mode one B-scale slab of the cluster tile.
+        if config["SCALE_MODE"] == "block":
+            k_groups = max(1, k_tiles * block_k // 128)
+            scale_bytes = max(1, block_n // 128) * (1 << (k_groups - 1).bit_length())
+        else:
+            scale_bytes = num_buffers * (cta_m + cta_n) * (block_k // 32)
+            if config["SCALE_MODE"] == "128row":
+                scale_bytes += scale_bytes // 256 * 8  # 8 bytes of pad per 256
+        lds_bytes = (
+            num_buffers * (cta_m + cta_n) * block_k
+            + (num_buffers * cta_m - 1) * 16
+            + scale_bytes
+        )
+        if lds_bytes > _LDS_CAP_BYTES["gfx1250"]:
+            return True
         if num_buffers < 2:
             return True  # the wrapper raises it to 2 anyway
         if num_buffers > k_tiles + 1:
             return True  # the wrapper clamps it there anyway
-        clusters = config.get("CTAS_M", 1) * config.get("CTAS_N", 1) > 1
-        return (
-            clusters and config.get("kernel_type") != "bandwidth_bound"
-        )  # clusters only there
+        if config["num_ctas"] > 1 and config["REGISTER_STORE"] == 2:
+            return True  # the coalesced store runs on one CTA
+        if config["SCALE_MODE"] == "block":
+            return bool(split_k % 128)  # the w_scales come in 128-wide K groups
+        stripe_rows, chunk_groups = SCALE_LAYOUTS[config["SCALE_MODE"]]
+        if block_k % (32 * chunk_groups) or split_k % (32 * chunk_groups):
+            return True  # the scales come in chunks of chunk_groups 32-element groups
+        # The scales come in stripes of stripe_rows rows per CTA.
+        return bool(cta_n % stripe_rows or (M >= 32 and cta_m % stripe_rows))
 
-    return call, (x, w_kernel, x_scales_kernel, w_scales, y), should_skip
+    return call, (x, w_kernel, y), should_skip
 
 
 @kernel("GEMM-AFP8WFP8_A32_W1X32", bits=(8, 8), backend_kwarg=False)
