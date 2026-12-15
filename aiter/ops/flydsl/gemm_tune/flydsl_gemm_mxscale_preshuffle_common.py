@@ -13,6 +13,7 @@ kernelName grammar (distinct `mxpsh` prefix, never collides with flydsl_bpreshuf
 e.g. flydsl_mxpsh_64x128x128_F8_F8_B16_w0_x0   (a8w8)
      flydsl_mxpsh_64x128x256_F4_F4_B16_w2_x4   (a4w4)
      flydsl_mxpsh_32x128x256_F8_F4_B16_w0_x0   (a8w4)
+     flydsl_mxpsh_32x128x256_F4_F8_B16_w0_x0   (a4w8)
 """
 
 from __future__ import annotations
@@ -28,9 +29,9 @@ _SHORT_DTYPE = {v: k for k, v in _DTYPE_SHORT.items()}
 
 # a/b operand combos the kernel supports (a4w4 / a6w4 / a8w8).
 _COMBOS = [("fp4", "fp4"), ("fp6", "fp4"), ("fp8", "fp8")]
-# Combos added later (a8w4), enumerated after the whole base catalog so the
-# existing kernel ids keep their numbers.
-_APPENDED_COMBOS = [("fp8", "fp4")]
+# Combos added later (a8w4, then a4w8), enumerated after the whole base catalog
+# so the existing kernel ids keep their numbers; a new combo goes at the end.
+_APPENDED_COMBOS = [("fp8", "fp4"), ("fp4", "fp8")]
 # Keep 16 last so adding the M=1-specialized blockscale tile does not renumber
 # existing kernel IDs recorded in tuned CSVs.
 _TILE_M = (32, 64, 96, 128, 256, 16)
@@ -786,8 +787,8 @@ MXFP8_ROW_SCALES_W128X128 = (
     ("b_scale_block", "128x128"),
     ("b_scale_layout", "row"),
 )
-# gemm_a8w4_mxfp8's gfx950 scales: shuffle_scale'd ("mfma_tile") 1x32 on both
-# operands, the only scales a non-a8w8 combo reads.
+# gemm_a8w4_mxfp8's / gemm_a4w8_mxfp8's gfx950 scales: shuffle_scale'd
+# ("mfma_tile") 1x32 on both operands, the only scales a non-a8w8 combo reads.
 A8W4_MFMA_TILE_SCALES = (
     ("a_scale_block", "1x32"),
     ("a_scale_layout", "mfma_tile"),
