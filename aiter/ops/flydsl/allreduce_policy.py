@@ -58,8 +58,8 @@ have the same two levels, keyed by the hidden width as well, and
 ``fused_allreduce_attn_res_ladders.json``, keyed ``(arch, link, world_size,
 hidden)`` like the RMSNorm ladders, says where the fused kernel replaces the
 all-reduce and a separate AttnRes read: per place in the layer, decode or
-prefill, a token range and the smallest number of valid blocks (nvb)
-(``fused_attn_res_takes``), plus the prefill launch
+eager or under CUDA graph capture, a token range and the smallest number of
+valid blocks (nvb) (``fused_attn_res_takes``), plus the prefill launch
 (``fused_attn_res_prefill_config``). A cell or width without an entry never
 fuses.
 
@@ -1748,18 +1748,20 @@ def fused_attn_res_takes(
     num_tokens: int,
     nvb: int,
     *,
-    decode: bool,
+    graph: bool,
     arch: str,
     link: str,
     world_size: int,
     hidden: int,
 ) -> bool:
     """Whether the fused all-reduce + AttnRes kernel runs for this call; the
-    same answer on every rank of the group."""
+    same answer on every rank of the group. ``graph``: the call is being
+    captured into a CUDA graph (only GPU time counts there, so the rules are
+    narrower than for an eager call, where the fusion also saves launches)."""
     if place not in ATTN_RES_PLACES:
         raise ValueError(f"place must be one of {ATTN_RES_PLACES}, got {place!r}")
     entry = _attn_res_table().get((arch, link, world_size, hidden), {})
-    for rule in entry.get(place, {}).get("decode" if decode else "prefill", []):
+    for rule in entry.get(place, {}).get("graph" if graph else "eager", []):
         top = rule["max_tokens"]
         if (
             rule["min_tokens"] <= num_tokens

@@ -3946,7 +3946,9 @@ class CustomAllreduce:
             "world_size": self.world_size,
             "hidden": hidden,
         }
-        if not fly_policy.fused_attn_res_takes(place, m, nvb, decode=decode, **cell):
+        # under graph capture only GPU time counts, eager calls also save launches: separate rules
+        graph = torch.cuda.is_current_stream_capturing()
+        if not fly_policy.fused_attn_res_takes(place, m, nvb, graph=graph, **cell):
             return None
         if not decode:
             cfg = fly_policy.fused_attn_res_prefill_config(**cell)

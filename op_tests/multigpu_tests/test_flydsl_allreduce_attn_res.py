@@ -33,6 +33,7 @@ FACADE_M = (1, 8, 9)
 # The facade from the policy file (allreduce_policy.fused_attn_res_takes): (place, tokens, nvb, fused?)
 POLICY_CASES = (
     ("after_attention", 1024, 1, True),
+    ("after_attention", 64, 8, True),
     ("after_attention", 2048, 2, False),
     ("after_attention", 2048, 3, True),
     ("after_moe", 1024, 8, False),
@@ -73,7 +74,7 @@ def _worker(rank, world, init_method, hidden=H):
             place,
             m,
             nvb,
-            decode=m <= 8,
+            graph=torch.cuda.is_current_stream_capturing(),
             arch=get_gfx(),
             link=policy.detect_link(),
             world_size=world,
@@ -195,6 +196,29 @@ def _worker(rank, world, init_method, hidden=H):
         e_out = (got[0].double() - ref_out).abs().max().item()
         exact = torch.equal(got[1], ref_prefix)
         rows.append((tag, e_out, exact, e_out <= TOL and exact))
+    # Under CUDA graph capture the policy keeps the separate path from 9 to 2047 tokens (only GPU time counts there):
+    # a decode batch of 64 requests captured into a graph gets None, while the same call eagerly fuses.
+    m, nvb = 64, 8
+    inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+    residual = torch.empty_like(inp)
+    bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+    fresh(m, inp, residual, bank)
+    torch.cuda.synchronize()
+    dist.barrier(group=group)
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with ca.capture(), torch.cuda.graph(graph, stream=stream):
+        got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow)
+    torch.cuda.current_stream().wait_stream(stream)
+    rows.append(
+        (
+            f"M={m} nvb={nvb} under graph capture returns None (policy)",
+            0.0,
+            True,
+            got is None,
+        )
+    )
     for m in GRAPH_M:
         calls = []
         for nvb in GRAPH_NVB:
@@ -321,7 +345,8 @@ def _bench_worker(
             place,
             m,
             nvb,
-            decode=m <= 8,
+            graph=m <= 8
+            or graph,  # the bench's mode: a graph up to 8 tokens, or every size with --graph
             arch=get_gfx(),
             link=policy.detect_link(),
             world_size=world,
