@@ -7,8 +7,9 @@ With cast_bf2half the block-scaled codecs reduce in fp16, which saturates at
 element must not turn into inf/NaN or poison its 32-value block. The FP codec
 ignores the cast: it sends bf16 and accumulates in f32, so it must be exact over
 the whole range and round only once. Covers the HIP plain two-shot kernel and
-add+RMSNorm epilogue, and, through the QuickAllReduce dispatcher with
-AITER_FLY_AR=1, the FlyDSL INT4 plain and fused add+RMSNorm paths.
+add+RMSNorm epilogue, the HIP INT4 mesh that serves the plain INT4 cast path on
+gfx950, and, through the QuickAllReduce dispatcher with AITER_FLY_AR=1, the
+FlyDSL INT4 plain and fused add+RMSNorm paths.
 """
 
 import argparse
@@ -74,6 +75,36 @@ def _check_mixed_blocks(out, expected, codec, context):
     assert (outliers >= 0.9 * 65504).all().item(), f"{context}: outlier lost"
 
 
+def _check_mesh_mixed_blocks(out, expected, world_size, context):
+    # The mesh scales 16 contiguous values at TP4/TP8 and 32 at TP2. With an
+    # outlier every 32 elements, elements 16..31 of every 32 are outlier-free
+    # groups at TP4/TP8 and must be untouched; at TP2 every group holds one.
+    if world_size != 2:
+        _check(
+            out.view(-1, 32)[:, 16:],
+            expected.view(-1, 32)[:, 16:],
+            0.0,
+            f"{context} outlier-free groups",
+        )
+    outliers = out[::32].float()
+    assert (outliers >= 0.9 * 65504).all().item(), f"{context}: outlier lost"
+
+
+def _served_by_mesh(codec, cast, world_size):
+    # Mirrors qr_mesh::enabled_for: INT4 with the fp16 cast at TP2/4/8 runs on
+    # the mesh on gfx950 (gfx942 only with AITER_QR_MESH=1) unless AITER_QR_MESH=0.
+    flag = os.environ.get("AITER_QR_MESH", "")
+    arch = _arch()
+    arch_ok = arch.startswith("gfx950") or (flag == "1" and arch.startswith("gfx942"))
+    return (
+        codec == "INT4"
+        and bool(cast)
+        and world_size in (2, 4, 8)
+        and arch_ok
+        and not flag.startswith("0")
+    )
+
+
 def _check_fp_rounding(out, inp, group, context):
     # One rounding to bf16 gives rel L2 of about 1.7e-3 on randn; rounding after
     # every rank gives 2.7e-3 at TP4 and 3.7e-3 at TP8.
@@ -126,9 +157,16 @@ def _worker(rank, world_size, port, casts, codec_name):
                             rtol = 2e-2 if codec == "FP8" else 0.0
                         else:
                             rtol = None
-                        _check(out, expected, rtol, context)
+                        # The mesh serves only this plain call; its E5M2 group scale,
+                        # like FlyDSL's, quantizes even uniform blocks inexactly. The
+                        # add+RMSNorm epilogue below stays on the two-shot kernel.
+                        mesh = _served_by_mesh(codec, cast, world_size)
+                        plain_rtol = 0.15 if mesh and rtol is not None else rtol
+                        _check(out, expected, plain_rtol, context)
                         check_blocks = mixed and codec != "FP" and not is_gfx1250
-                        if check_blocks:
+                        if check_blocks and mesh:
+                            _check_mesh_mixed_blocks(out, expected, world_size, context)
+                        elif check_blocks:
                             _check_mixed_blocks(out, expected, codec, context)
 
                         # The add+RMSNorm epilogue has no INT3 or gfx1250 path.
