@@ -16,9 +16,10 @@ Algorithm (deliberately simple, a baseline to optimize from), as the first batch
 prefill kernel:
   * one workgroup = 4 waves = 64 query rows of one (batch, head); a wave owns 16 rows;
   * per 64-key tile: load K/V rows into LDS, barrier;
-  * S^T = K Q^T and O^T = V^T P^T with 16x16x16 MFMA, so each lane holds the
-    scores / output of exactly one query row (lane % 16) and the softmax state
-    never moves between lanes except for the 4-lane row max / sum;
+  * S^T = K Q^T and O^T = V^T P^T with 16x16x32 MFMA (one 16x16x16 step closes a
+    head dim that is 16 mod 32), so each lane holds the scores / output of exactly
+    one query row (lane % 16) and the softmax state never moves between lanes
+    except for the 4-lane row max / sum;
   * online softmax in base 2, every score masked per element, no software
     pipelining, no async copies.
 """
@@ -47,6 +48,7 @@ BLOCK_M = NUM_WAVES * 16
 BLOCK_N = 64
 LDS_PAD = 8
 VEC = 8  # elements per 16-byte global load
+MFMA_K = 32  # gfx950 v_mfma_f32_16x16x32_{bf16,f16}
 
 _ELEM = {torch.bfloat16: fx.BFloat16, torch.float16: fx.Float16}
 
@@ -68,9 +70,13 @@ def build_varlen_fwd(
     GROUP = num_heads // num_kv_heads
     elem = _ELEM[dtype]
     LDS_STRIDE = D + LDS_PAD
-    K_STEPS = D // 16
+    # QK steps as (head-dim offset, MFMA K): 16x16x32, then one 16x16x16 when D % 32 == 16.
+    QK_STEPS = [(o, MFMA_K) for o in range(0, D - D % MFMA_K, MFMA_K)]
+    QK_STEPS += [(D - 16, 16)] if D % MFMA_K else []
     D_TILES = D // 16
     N_TILES = BLOCK_N // 16
+    PV_STEPS = BLOCK_N // MFMA_K
+    SUBS = MFMA_K // 16  # S^T sub-tiles feeding one PV MFMA
     VECS_PER_ROW = D // VEC
     TILE_VECS = BLOCK_N * VECS_PER_ROW
     LOADS_PER_THREAD = (TILE_VECS + THREADS - 1) // THREADS
@@ -149,17 +155,24 @@ def build_varlen_fwd(
         def lds_load(base, off, n):
             return Vec(fx.make_view(base + fx.Int32(off), fx.make_layout(n, 1)).load())
 
-        mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, elem))
-        a_frag = fx.make_rmem_tensor(4, elem)
-        b_frag = fx.make_rmem_tensor(4, elem)
         c_frag = fx.make_rmem_tensor(4, fx.Float32)
 
-        def mfma(a, b, c):
-            a_frag.store(Vec(a))
-            b_frag.store(Vec(b))
-            c_frag.store(Vec(c))
-            fx.mma_atom_call(mma_atom, c_frag, a_frag, b_frag, c_frag)
-            return Vec(c_frag.load())
+        def make_mfma(k):
+            # 16x16xk: a lane feeds k // 4 contiguous A / B elements.
+            mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, k, elem))
+            a_frag = fx.make_rmem_tensor(k // 4, elem)
+            b_frag = fx.make_rmem_tensor(k // 4, elem)
+
+            def call(a, b, c):
+                a_frag.store(Vec(a))
+                b_frag.store(Vec(b))
+                c_frag.store(Vec(c))
+                fx.mma_atom_call(mma_atom, c_frag, a_frag, b_frag, c_frag)
+                return Vec(c_frag.load())
+
+            return call
+
+        mfma = {k: make_mfma(k) for k in sorted({MFMA_K} | {w for _, w in QK_STEPS})}
 
         tid = fx.Int32(gpu.thread_idx.x)
         q_tile = fx.Int32(gpu.block_idx.x)
@@ -189,8 +202,7 @@ def build_varlen_fwd(
             q_tok = q_beg + imin(q_row, q_len - 1)
             q_off = fx.Int64(q_tok) * fx.Int64(q_s_tok) + fx.Int64(head) * fx.Int64(q_s_head)
             q_frag = [
-                gload(q_base, q_off + fx.Int64(g * 4 + ks * 16), 4)
-                for ks in range_constexpr(K_STEPS)
+                gload(q_base, q_off + fx.Int64(g * (w // 4) + o), w // 4) for o, w in QK_STEPS
             ]
 
             # CK's bottom-right generic mask (block_masking.hpp) for this sequence:
@@ -272,9 +284,11 @@ def build_varlen_fwd(
                 x = []
                 for j in range_constexpr(N_TILES):
                     s = zero4
-                    for ks in range_constexpr(K_STEPS):
-                        k_a = lds_load(k_lds, (l16 + j * 16) * LDS_STRIDE + g * 4 + ks * 16, 4)
-                        s = mfma(k_a, q_frag[ks], s)
+                    for ks in range_constexpr(len(QK_STEPS)):
+                        o, w = QK_STEPS[ks]
+                        k_row = (l16 + j * 16) * LDS_STRIDE
+                        k_a = lds_load(k_lds, k_row + g * (w // 4) + o, w // 4)
+                        s = mfma[w](k_a, q_frag[ks], s)
                     for i in range_constexpr(4):
                         key = kv0 + g * 4 + (j * 16 + i)
                         if const_expr(SOFT_CAP):
@@ -306,24 +320,31 @@ def build_varlen_fwd(
                     l_new = l_new + pi
                 alpha4 = Vec.from_elements([alpha], fx.Float32).broadcast_to(4)
 
+                # PV step c: operand slot s*4 + r of lane group g is key c*MFMA_K + s*16 + g*4 + r,
+                # i.e. the S^T accumulator order. P and V must use this same key order.
                 p_b = [
-                    Vec.from_elements(p[j * 4 : j * 4 + 4], fx.Float32).to(elem)
-                    for j in range_constexpr(N_TILES)
+                    Vec.from_elements(p[c * SUBS * 4 : (c + 1) * SUBS * 4], fx.Float32).to(elem)
+                    for c in range_constexpr(PV_STEPS)
                 ]
                 for dt in range_constexpr(D_TILES):
                     acc = o_acc[dt] * alpha4
-                    for j in range_constexpr(N_TILES):
+                    for c in range_constexpr(PV_STEPS):
                         v_a = Vec.from_elements(
                             [
                                 fx.ptr_load(
                                     v_lds
-                                    + fx.Int32((g * 4 + (j * 16 + i)) * LDS_STRIDE + l16 + dt * 16)
+                                    + fx.Int32(
+                                        (g * 4 + (c * MFMA_K + s * 16 + r)) * LDS_STRIDE
+                                        + l16
+                                        + dt * 16
+                                    )
                                 )
-                                for i in range_constexpr(4)
+                                for s in range_constexpr(SUBS)
+                                for r in range_constexpr(4)
                             ],
                             elem,
                         )
-                        acc = mfma(v_a, p_b[j], acc)
+                        acc = mfma[MFMA_K](v_a, p_b[c], acc)
                     o_acc[dt] = acc
 
                 results = yield [m_new, l_new] + o_acc
@@ -477,9 +498,9 @@ def flydsl_flash_attn_varlen_func(
         raise ValueError("num_heads must be a multiple of num_kv_heads")
     if q.stride(-1) != 1 or k.stride(-1) != 1 or v.stride(-1) != 1:
         raise ValueError("q/k/v need a contiguous last dimension")
-    # The kernel issues 8-byte Q/O and 16-byte K/V vector accesses.
-    if any(s % 4 for s in q.stride()[:2]) or any(s % 8 for s in k.stride()[:2] + v.stride()[:2]):
-        raise ValueError("q strides must be multiples of 4 and k/v strides of 8 elements")
+    # The kernel issues 16-byte Q/K/V and 8-byte O vector accesses.
+    if any(s % 8 for s in q.stride()[:2] + k.stride()[:2] + v.stride()[:2]):
+        raise ValueError("q/k/v strides must be multiples of 8 elements")
     for name, t in (("cu_seqlens_q", cu_seqlens_q), ("cu_seqlens_k", cu_seqlens_k)):
         if t.dtype != torch.int32 or not t.is_contiguous():
             raise ValueError(f"{name} must be a contiguous int32 tensor")
