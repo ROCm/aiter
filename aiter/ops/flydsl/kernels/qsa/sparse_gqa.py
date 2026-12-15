@@ -1468,6 +1468,17 @@ def build_qsa_sparse_gqa_module(
             part_lse = partial_lse[s_live.select(s, Int32(0)), row, head]
             lses.append(s_live.select(part_lse, neg_inf))
 
+        # The partial outputs do not depend on the weights, so issue them
+        # behind the LSE loads. The reduce, the weight stores and the barrier
+        # then run while they are in flight, and the LSE wait does not cover
+        # them because the loads complete in order. A lane past the slice
+        # reads lane 0's element; only lanes in the slice write.
+        in_slice = lane < Int32(merge_slice)
+        d = d_slice * Int32(merge_slice) + in_slice.select(lane, Int32(0))
+        parts = []
+        for s in range_constexpr(n_splits):
+            parts.append(Float32(partial_out[Int32(s), row, head, d]))
+
         lse_max = lses[0]
         for j in range_constexpr(merge_per_lane):
             if const_expr(j > 0):
@@ -1495,12 +1506,10 @@ def build_qsa_sparse_gqa_module(
             den = den + fx.gpu.shuffle_xor(den, sh, 64)
         gpu.barrier()
 
-        if lane < Int32(merge_slice):
-            d = d_slice * Int32(merge_slice) + lane
+        if in_slice:
             merged = zero_f
             for s in range_constexpr(n_splits):
-                part = Float32(partial_out[Int32(s), row, head, d])
-                merged = merged + weights[Int32(s)] * part
+                merged = merged + weights[Int32(s)] * parts[s]
             value = (den > zero_f).select(merged / den, zero_f)
             out[row, head, d] = value.to(BFloat16)
 
