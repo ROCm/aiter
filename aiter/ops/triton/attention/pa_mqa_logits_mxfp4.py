@@ -485,6 +485,10 @@ def paged_mxfp4_mqa_logits(
     This function computes the logits to be used by a topk function for sparse
     attention, from an MXFP4 query against a paged MXFP4 KV cache.
 
+    Archs: gfx950 runs the Gluon kernel, gfx1101 the Triton kernel. gfx1150 and
+    gfx1151 have software-emulated MXFP4 as well, but the Triton kernel is not
+    yet tested there, so they raise NotImplementedError.
+
     q:              [B, NEXT_N, NUM_HEADS, HEAD_SIZE//2], dtype uint8, packed e2m1
     q_scales:       [B, NEXT_N, NUM_HEADS, HEAD_SIZE//32], dtype uint8, e8m0
     kv_cache:       [NUM_PAGES, PAGE_SIZE, 1, HEAD_SIZE//2 + HEAD_SIZE//32], dtype
@@ -554,6 +558,13 @@ def paged_mxfp4_mqa_logits(
     assert (
         arch_info.is_cdna4() or arch_info.is_sw_emulated_fp4_avail()
     ), f"paged MXFP4 MQA logits needs MXFP4 support, {arch_info.get_arch()} has none"
+    # gfx1150 and gfx1151 pass is_sw_emulated_fp4_avail() but have neither a
+    # config nor a test run for the Triton kernel. Rejected here rather than in
+    # the config load; remove the check once both exist for the arch.
+    if not use_gluon and arch_info.get_arch() in ("gfx1150", "gfx1151"):
+        raise NotImplementedError(
+            f"paged MXFP4 MQA logits is not yet tested on {arch_info.get_arch()}"
+        )
     assert scale_mode in (0, 1), "scale_mode must be 0 or 1"
 
     varlen = query_start_loc is not None
