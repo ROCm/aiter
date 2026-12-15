@@ -138,7 +138,8 @@ _wrapped: dict = {}  # name -> the function (or class) the replay calls
 
 def ordinary_stage2(*, ordinary_stage2, stage2_args, stage2_kwargs):
     """Passed by a replay for a caller's ``_stage2_override``: launches the
-    stage 2 the runtime picked."""
+    stage 2 the runtime picked (what fused_moe_run_stage2 runs by default;
+    see the declaration of fused_moe_impl)."""
     return ordinary_stage2(*stage2_args, **stage2_kwargs)
 
 

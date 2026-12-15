@@ -1074,6 +1074,11 @@ def fused_moe_(
     tokens=("hidden_states", "topk_weight", "topk_ids"),
     maybe_tokens=("output", "a1_scale", "a2_scale"),
     opaque_when_set=("stage2_scatter",),
+    # Its one caller, fused_moe_prepare_stage2, captures stage 2 instead of
+    # running it, and the caller runs it later through fused_moe_run_stage2,
+    # outside this entry: the replay runs the ordinary stage 2 in its place,
+    # which builds the sorting, stage 1 and the default stage 2. The per-slot
+    # and replaced-operand stage 2 variants are not warmed up.
     stand_ins=(("_stage2_override", ORDINARY_STAGE2),),
     scaled=(("_config_shape", 0),),  # (topk * M, 1)
     **MOE_REPLAY,
