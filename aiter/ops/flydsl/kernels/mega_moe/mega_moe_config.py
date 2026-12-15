@@ -2861,8 +2861,11 @@ def _tune_v41_flash_ep8_a4w4_large(
             unit128=2,
             unit128_a_look=1,
             unit128_gate=True,
-            # FP4 GEMM1 units are short: the early workgroups leave GEMM1 after 3/16 of it there.
-            early_p=3 if free else 5,
+            # FP4 GEMM1 units are short: at the decode capacity the early workgroups leave GEMM1 after 4/16 of it,
+            # also on a launch the gate leaves on the base schedule (measured on recorded DEP8 decode routing, R=8,
+            # shared_in: 372.4 -> 365.8 us a layer at 1008 rows a rank, -1.8%; -1.9% at 720, -0.9% at 780 uniform).
+            early_p=4 if free else 5,
+            early_p_base=4 if free else config.fused_stage2.early_p_base,
             unit_fresh=True,
         ),
     )
@@ -2878,6 +2881,8 @@ def _tune_v41_flash_ep8_a8w4_large(
     """
     if bucket >= EP8_PREFILL_MIN_BUCKET:
         return config
+    # The A4W4 decode capacity's early_p_base is not measured with A8W4: keep the A8W4 base schedule's.
+    early_p_base = config.fused_stage2.early_p_base
     config = _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
     senders = _ep8_decode_senders(mtpr, 48)
     # FP8 A operands take twice the registers: the GEMM1 epilogue's staging addresses stay out of the spill slots
@@ -2909,7 +2914,7 @@ def _tune_v41_flash_ep8_a8w4_large(
             ),
             shared_fused_skew=(0, 0) if mtpr <= 1024 else (),
         ),
-        fused_stage2=replace(config.fused_stage2, early_p=5),
+        fused_stage2=replace(config.fused_stage2, early_p=5, early_p_base=early_p_base),
     )
 
 
