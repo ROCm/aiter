@@ -1152,7 +1152,10 @@ def _gemm_tap(
     fence or wait depth for it. Returns ``(None, None)`` with no duty at all;
     ``user_data["has_tdm"]`` tells the caller whether the tap took the TDM copies, since
     if it did not the caller must still issue them eagerly, and
-    ``user_data["barrier_signal"]["done_cnt"]`` whether the arrive was placed.
+    ``user_data["barrier_signal"]["done_cnt"]`` whether the arrive was placed. Taking
+    the copies is not placing them all: a stream with too few free gaps leaves a
+    suffix of the plan, so the caller must call ``user_data["drain"](user_data)`` once
+    the gemm is out.
     """
     has_tdm = desc is not None and desc.tensorcnt > 0
     if not has_tdm and signal_bar is None and not issue_views:
@@ -1213,7 +1216,6 @@ def _gemm_tap(
 
         def run(user_data):
             tdm_issue_views([view])
-            user_data["issue"]["placed"] = True
             user_data["groups"].append((_SG_LDSDMA, 1))
 
         return run
@@ -1296,11 +1298,25 @@ def _gemm_tap(
                 user_data,
             )
 
+    def drain(user_data):
+        """Emit, after the gemm, every TDM build step, load and carried issue the wmma
+        gaps did not take, in plan order and from the plan's own completion count, so
+        nothing is emitted twice and the carried view list always holds one view per
+        copy. A stream shorter than the plan (8-bit d64 with one q-tile per wave has
+        only 16 wmma) is what leaves a suffix; when the gaps took everything this emits
+        nothing. Gates do not apply here: past the stream the address chains are as old
+        as they will get."""
+        for name, plan in (("tdm", tdm_plan), ("issue", issue_plan)):
+            for thunk in plan[user_data[name]["done_cnt"] :]:
+                thunk(user_data)
+            user_data[name]["done_cnt"] = len(plan)
+
     return tap, {
         "refill": {"done_cnt": 0},
         "tdm": {"done_cnt": 0},
         "tdm_views": [],
-        "issue": {"done_cnt": 0, "placed": False},
+        "issue": {"done_cnt": 0},
+        "drain": drain,
         "barrier_signal": {"done_cnt": 0},
         "w": 0,
         "ready_at": 0,
@@ -1915,6 +1931,10 @@ def attention_core_multi_kv_tiles(
             """The views the tap built in this body's wmma gaps, else a build emitted
             here. Either way they cross the back edge and are issued a body later."""
             if ud is not None and ud.get("tdm_views"):
+                assert len(ud["tdm_views"]) == prefetch_desc.tensorcnt, (
+                    f"{len(ud['tdm_views'])} of {prefetch_desc.tensorcnt} TDM views built"
+                    " -- drain the tap before resolving"
+                )
                 return ud["tdm_views"]
             return fallback if fallback is not None else prefetch_desc.build_views()
 
@@ -1997,6 +2017,8 @@ def attention_core_multi_kv_tiles(
                 # is a hang, not a slowdown -- so guarantee it here.
                 _bar_arrive(NBAR_HI_WMMA)
             carry_next = s_acc
+            if _bar_ud is not None:
+                _bar_ud["drain"](_bar_ud)
             if _tdm_carry:
                 tdm_view_next = _resolve_tdm_views(_bar_ud, None)
             _copy_fence(*_kv_drain, num_dscnt=_num_head_carry)
@@ -2056,10 +2078,13 @@ def attention_core_multi_kv_tiles(
                 _tap_data and _tap_data["barrier_signal"]["done_cnt"]
             ):
                 _bar_arrive(NBAR_LO_WMMA)
+            if _tap_data is not None:
+                # Whatever the gaps did not take -- build steps, loads, carried issues.
+                _tap_data["drain"](_tap_data)
             if _tdm_carry:
                 tdm_view_next = _resolve_tdm_views(_tap_data, _tdm_fallback)
-                if not (_tap_data and _tap_data["issue"]["placed"]):
-                    tdm_issue_views(tdm_view_prev)  # no free gap took it
+                if _tap_data is None:
+                    tdm_issue_views(tdm_view_prev)  # no tap took the carried copies
             _phase_barrier()
             # Ahead of softmax: nothing here consumes it, so the whole softmax covers
             # the kmcnt wait the next body's descriptor build opens with.
