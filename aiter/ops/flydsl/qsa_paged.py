@@ -580,11 +580,13 @@ def _score_and_select_rows(
         )
     # The prefix is contiguous in each row (stride 1). Narrowing it is what
     # lets a padded allocation take the short-row selector: that dispatch
-    # reads the tensor width, not row_lens. One workgroup per row is the
-    # decode shape (at most 64 rows). A prefill of at most 4096 columns on
-    # gfx950 takes the 256-thread one-block radix; any other prefill takes the
-    # decode radix at any width. Both stop at each row's row_lens. The
-    # streaming selector is the other path for a wide table.
+    # reads the tensor width, not row_lens. A launch of at most 4096 columns
+    # on gfx950 takes the one-block radix at any row count: it is 1.2 to
+    # 1.3 us faster than the decode kernel at one to 64 rows and returns the
+    # same ids. Otherwise one workgroup per row is the decode shape (at most
+    # 64 rows), and any other prefill takes the decode radix at any width.
+    # Both stop at each row's row_lens. The streaming selector is the other
+    # path for a wide table.
     scored = (
         scores if select_columns == n_columns else scores.narrow(1, 0, select_columns)
     )
@@ -596,11 +598,7 @@ def _score_and_select_rows(
         and select_columns <= _ONE_WORKGROUP_MAX_ROW_WIDTH
         and batch_rows <= _DECODE_MAX_ROWS
     )
-    if (
-        batch_rows > _DECODE_MAX_ROWS
-        and select_columns <= _COMPACT_CAPACITY
-        and arch in _FLYDSL_TOPK_ONE_BLOCK_ARCHES
-    ):
+    if select_columns <= _COMPACT_CAPACITY and arch in _FLYDSL_TOPK_ONE_BLOCK_ARCHES:
         # Decode mode with next_n=1 reads row_lens as each row's length, so no
         # row_starts buffer is needed.
         flydsl_radix_topk_one_block(
