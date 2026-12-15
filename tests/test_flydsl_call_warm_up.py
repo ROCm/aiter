@@ -376,7 +376,7 @@ def test_a_replay_slot_that_does_not_come_free_in_time_is_not_taken(
 
     from aiter.aot.flydsl import aot_warm_up
 
-    monkeypatch.setenv(aot_warm_up._JOBS_ENV, "100000")  # one slot
+    monkeypatch.setattr(os, "cpu_count", lambda: 64)  # one slot
     with open(tmp_path / "slot0.lock", "a") as other:
         fcntl.flock(other, fcntl.LOCK_EX)
         with aot_warm_up.replay_slot(tmp_path, time.time() + 0.3) as held:
@@ -577,16 +577,16 @@ def test_a_cache_directory_has_few_replay_slots(tmp_path, monkeypatch):
 
 
 def test_a_pinned_rank_counts_the_slots_of_the_host(tmp_path, monkeypatch):
-    """Every rank of the host shares the directory's slots: a rank pinned to
-    a few CPUs must not count a single one."""
+    """Every rank of the host shares the directory's slots: each counts the
+    same number, whatever it is pinned to or its job count."""
     from aiter.aot.flydsl import aot_warm_up
 
-    monkeypatch.setattr(os, "cpu_count", lambda: 64)
+    monkeypatch.setattr(os, "cpu_count", lambda: 256)
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
-    monkeypatch.setenv(aot_warm_up._JOBS_ENV, "8")
+    monkeypatch.setenv(aot_warm_up._JOBS_ENV, "1")  # nor its job count
     with aot_warm_up.replay_slot(tmp_path, 0.0) as held:
         assert held
-    assert len(list(tmp_path.glob("slot*.lock"))) == 4  # 32 CPUs / 8 workers
+    assert len(list(tmp_path.glob("slot*.lock"))) == 4  # 128 CPUs / 32 workers
 
 
 @pytest.mark.parametrize(
