@@ -79,19 +79,16 @@ def max_m() -> int:
 
 @dataclasses.dataclass(frozen=True)
 class Entry:
-    """A replayed entry, as its decorator declares it.
-
-    ``tokens``: parameters whose dim 0 is M (the first gives M; ``flat``
-    ones have M in all dims but the last). ``maybe_tokens``: have M rows
-    when they have a token dim. ``pads``: (param, rows) a caller pads M to.
-    ``normalize``: (param, value) held fixed in the signature. ``scaled``:
-    (param, index) tuple items that are multiples of M. ``stand_ins``:
-    (param, ``module:fn``) passed for a caller's hook. ``opaque_when_set``:
-    params that make the call unreplayable when set. ``tiles``: replay every
-    tile edge. ``archs``: archs with a replay (empty: all).
-    ``prepare``/``context``/``load``: ``module:fn`` hooks of the replay (see ``call_replay``). ``probes``:
-    ``module:fn`` the waiting process calls with the signature, on its
-    device, for the answers of the replay's device probes."""
+    """A replayed entry, as its decorator declares it. Parameters: ``tokens``
+    (dim 0 is M, the first gives it; ``flat``: M in all dims but the last),
+    ``maybe_tokens`` (M rows if they have a token dim), ``pads`` (param,
+    rows M is padded to), ``normalize`` (param, value held fixed),
+    ``scaled`` (param, index of a tuple item that is a multiple of M),
+    ``stand_ins`` (param, ``module:fn`` for a caller's hook),
+    ``opaque_when_set`` (set: the call is unreplayable). ``tiles``: replay
+    every tile edge; ``archs``: archs with a replay (empty: all);
+    ``prepare``/``context``/``load``/``probes``: ``module:fn`` hooks (see
+    ``call_replay``; ``probes`` runs in the waiting process)."""
 
     name: str
     module: str

@@ -3,61 +3,21 @@
 
 """Build the AOT entries of an op the first time a process needs them.
 
-A build prebuilds nothing unless asked. The replay modules of the
-ops whose calls are not replayed (``WARM_UP_MODULES`` in
-``aiter/aot/flydsl/sources.py``: the planner, GDN, conv, FP8 attention, QKV
-front and unified attention) run at first use instead: the first launch of a
-process that finds no entry on disk for a cache one of them fills runs that
-module's replay for this GPU's arch
-and CU count, in a process of its own::
+The first launch that finds no entry on disk for a cache one of the
+``WARM_UP_MODULES`` (``sources.py``) fills runs that module's replay for
+this GPU in a process of its own (``aot_warm_up_child.py``), under
+``COMPILE_ONLY`` with the GPUs hidden, and waits for it; the replay builds
+the entries in this process's AOT cache directory. GEMM, fused-MoE and
+MegaMoE calls are warmed up by replaying their call signature instead
+(``call_warm_up.py``).
 
-    python -m aiter.aot.flydsl.<module> --arch <gfx> [--csv <table>] \\
-        --entries-only --cu-num <cu>
-
-(through ``aot_warm_up_child.py``, on this process's ``sys.path``) and waits
-for it. The replay runs the op's own host code on FakeTensors under
-``COMPILE_ONLY`` with the GPUs hidden, in the worker pool a build's replay
-uses, so it finds the kernels as the runtime picks them and builds their
-entries in this process's AOT cache directory (``FlyDSLAotCache``). This
-process never enters ``COMPILE_ONLY`` and launches nothing for it; its
-launches then load the entries. The first use therefore pays for the module's
-whole job list at once, instead of each kernel's first request paying for its
-own: the rows of its tuned table for this device, or, for a module without a
-table, its own job list made for this device's CU count, which names the
-directory the entries are filed in. A key the replay does not cover is built
-at its launch, as before.
-
-``AITER_FLYDSL_AOT_WARM_UP=0`` turns it off. :func:`warm_up_all` warms every
-module up at once, for a server to call while it starts instead of stalling
-on a first request; ``python -m aiter.aot.flydsl.aot_warm_up`` does the same
-from a shell.
-
-A GEMM call, a fused-MoE call and a MegaMoE instance are warmed up by
-replaying their call signature instead (``call_warm_up.py``). No build
-prebuilds the GEMM/MoE tables or MegaMoE profiles unless
-``AITER_FLYDSL_AOT_PREBUILD_{GEMM,MOE,MEGA_MOE}=1``.
-
-A stamp in the cache directory records a warm-up that ran, under the
-toolchain fingerprint and a hash of the table, of the aiter sources a replay
-runs and of the variables the AOT caches declare: another process, or a later
-run, skips it until one of them changes. Processes take one file lock per
-cache directory, so ranks that start together run one replay at a time, each
-with the worker budget of a build (``AITER_MAX_JOBS`` bounds it), and a rank
-that waited finds the stamp. A rank waits for the lock no longer than a
-replay may take.
-
-Nothing here raises: a replay that fails or times out
-(``AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`` seconds, default 1800) logs a warning
-naming its log file and leaves a ``.failed`` file beside the stamp. A process
-started ``AITER_FLYDSL_AOT_WARM_UP_RETRY`` seconds later (default 3600) runs
-it again, three times in all; after that it is not run until the file is
-removed or the stamp's inputs change. Launches build what they miss.
-
-Not warmed up: a prebuild, a replay process, a process that may not build at
-run time (``AITER_FLYDSL_AOT_RUNTIME_BUILD=0``, the tuners), one that cannot
-write the cache directory (it logs a warning, which for a module names the
-prebuild to run), a device whose CU count is unknown, and a module with no job
-for the device's arch.
+A stamp records a warm-up that ran; one file lock per cache directory makes
+ranks run one replay. Nothing here raises: a replay that fails or times out
+(``AITER_FLYDSL_AOT_WARM_UP_TIMEOUT``) leaves a ``.failed`` file, tried
+again later (``AITER_FLYDSL_AOT_WARM_UP_RETRY``) three times in all, and
+launches build what they miss. ``AITER_FLYDSL_AOT_WARM_UP=0`` turns it off;
+:func:`warm_up_all` (or ``python -m aiter.aot.flydsl.aot_warm_up``) warms
+every module up at once. See ``docs/flydsl_aot_cache.md``.
 """
 
 from __future__ import annotations
@@ -535,10 +495,9 @@ def stamp_lock(
     since: float | None = None,
     deadline: float | None = None,
 ):
-    """Hold the lock of one call replay (``<stamp>.lock``). Yields whether it
-    is held: False at once if another process holds it and not ``wait``,
-    else at ``deadline`` (default: the timeout from now), or once a stamp or
-    failure appeared since ``since``."""
+    """Hold the lock of one call replay (``<stamp>.lock``). Yields False
+    instead if another process holds it: at once unless ``wait``, else at
+    ``deadline`` or once a stamp or failure appeared since ``since``."""
     failed = stamp.with_suffix(".failed")
 
     def ran() -> bool:
