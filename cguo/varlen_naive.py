@@ -112,6 +112,7 @@ def build_varlen_fwd(
         window_right: fx.Int32,
         sink_size: fx.Int32,
         min_seqlen_q: fx.Int32,
+        num_q_tiles: fx.Int32,
     ):
         def gptr(base, off, ty, align):
             pt = fx.PointerType.get(
@@ -183,8 +184,13 @@ def build_varlen_fwd(
         mfma = {k: make_mfma(k) for k in sorted({MFMA_K} | {w for _, w in QK_STEPS})}
 
         tid = fx.Int32(gpu.thread_idx.x)
-        q_tile = fx.Int32(gpu.block_idx.x)
-        head = fx.Int32(gpu.block_idx.y)
+        # Consecutive workgroups are dealt round-robin to the 8 XCDs; stepping the
+        # kv head fastest keeps each GQA group on one XCD, sharing K/V in its L2.
+        head_pos = fx.Int32(gpu.block_idx.x)
+        head = (head_pos % num_kv_heads) * GROUP + head_pos // num_kv_heads
+        # Workgroups dispatch in x, y, z order: within a sequence, the last q tiles
+        # (most keys under causal) of every head go first, the lightest ones last.
+        q_tile = num_q_tiles - 1 - fx.Int32(gpu.block_idx.y)
         batch = fx.Int32(gpu.block_idx.z)
         kv_head = head // GROUP
         wave = tid // WAVE
@@ -435,8 +441,9 @@ def build_varlen_fwd(
             window_right,
             sink_size,
             min_seqlen_q,
+            num_q_tiles,
         ).launch(
-            grid=(fx.Int64(num_q_tiles), num_heads, fx.Int64(batch)),
+            grid=(num_heads, fx.Int64(num_q_tiles), fx.Int64(batch)),
             block=(THREADS, 1, 1),
             stream=stream,
         )
