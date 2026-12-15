@@ -307,6 +307,9 @@ entries beneath their routed custom ops.
   on its device for the call (`Entry.probes`; for MoE the asm blockscale
   kernel check, `fmoe_fp8_blockscale_g1u1_has_kernel`) and the replay
   answers from that. A query it was not given fails the replay.
+- **Files.** A replay that is stamped leaves only its stamp: its lock
+  file is removed once the stamp is there, its log after it. A failed one
+  keeps its log, which its warning names, and a `.failed` file.
 - **Stamp** `warm_up/call-<entry>-<digest>.<deps>.done` holds what the
   replay depended on: the aiter sources it imported, the variables they
   name (with the values of the process that waited for the replay, not the

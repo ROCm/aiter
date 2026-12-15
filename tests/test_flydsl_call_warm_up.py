@@ -344,6 +344,7 @@ def replay_process(tmp_path, monkeypatch):
     """_replay_process with the replay recorded (its code: ``state.code``)
     and a 100 s timeout."""
     import contextlib
+    from pathlib import Path
     from types import SimpleNamespace
 
     from aiter.aot.flydsl import aot_warm_up, call_warm_up
@@ -359,7 +360,13 @@ def replay_process(tmp_path, monkeypatch):
         code = state.code
         if code == aot_warm_up.TIMED_OUT:
             code = f"{aot_warm_up.TIMED_OUT} after {timeout:.0f} s"
-        return code, 0.0, ["replay"], tmp_path / "log"
+        elif code == 0:
+            argv = args[4]
+            results = argv[argv.index("--results") + 1]
+            Path(results).write_text('{"code": 0, "deps": {}, "seconds": 1.0}')
+        log = state.stamp.with_suffix(".log")
+        log.write_text("the replay's output\n")
+        return code, 0.0, ["replay"], log
 
     monkeypatch.setenv(aot_warm_up._TIMEOUT_ENV, "100")
     monkeypatch.setattr(aot_warm_up, "replay_slot", replay_slot)
@@ -493,6 +500,25 @@ def test_a_stamped_signature_is_validated_once(tmp_path, monkeypatch, entry_name
     assert len(checks) == 1
     [settled] = call_warm_up._settled.values()
     assert settled.env == (("AITER_X", "1"),)
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_stamped_replay_leaves_no_lock_or_log_behind(
+    replay_process, monkeypatch, code
+):
+    """Per signature, they would pile up in the cache directory; a failed
+    replay keeps both (its warning names the log)."""
+    from aiter.aot.flydsl import aot_warm_up, call_warm_up
+
+    replay_process.code = code
+    stamp = replay_process.stamp
+    outcome = call_warm_up._replay(_signature(), stamp, "gfx950", 256)
+    assert outcome == (aot_warm_up.WARMED_UP if code == 0 else aot_warm_up.FAILED)
+    left = {p.suffix for p in stamp.parent.iterdir()}
+    if code == 0:
+        assert left == {".done"}
+    else:
+        assert left == {".failed", ".lock", ".log"}
 
 
 def test_a_failure_is_written_whole(tmp_path, monkeypatch):

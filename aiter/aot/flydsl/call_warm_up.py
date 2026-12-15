@@ -675,7 +675,11 @@ def warm_up_signature(signature: CallSignature) -> str | None:
 def _replay(signature: CallSignature, stamp: Path, arch: str, cu: int) -> str:
     """Run the replay unless another process runs it; then wait for that.
     One deadline, ``AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`` from now, bounds the
-    wait for the lock, the wait for a replay slot and the replay together."""
+    wait for the lock, the wait for a replay slot and the replay together.
+
+    The lock file is removed, still held, once the signature is stamped: a
+    process waiting on it then finds the stamp, and one that comes later
+    finds the stamp before it would take a lock."""
     from . import aot_warm_up
 
     since = time.time()
@@ -683,8 +687,12 @@ def _replay(signature: CallSignature, stamp: Path, arch: str, cu: int) -> str:
     while True:
         with aot_warm_up.stamp_lock(stamp, wait=False) as mine:
             if mine:
-                stamped = aot_warm_up._stamped(stamp, since=since)
-                return stamped or _replay_process(signature, stamp, arch, cu, deadline)
+                outcome = aot_warm_up._stamped(stamp, since=since)
+                if not outcome:
+                    outcome = _replay_process(signature, stamp, arch, cu, deadline)
+                if outcome in (aot_warm_up.WARMED_UP, aot_warm_up.ALREADY_WARMED_UP):
+                    stamp.with_suffix(".lock").unlink(missing_ok=True)
+                return outcome
         with aot_warm_up.stamp_lock(
             stamp, wait=True, since=since, deadline=deadline
         ) as locked:
@@ -779,7 +787,7 @@ def _replay_process(
     if deps is None:  # not answered (a crash, a timeout)
         deps = aot_warm_up.replay_deps(aot_warm_up.imported_sources(), {})
     deps = aot_warm_up.with_parent_env(deps)
-    return aot_warm_up.stamp_replay(
+    outcome = aot_warm_up.stamp_replay(
         stamp,
         f"{REPLAY_MODULE} {signature.entry} {signature.digest()} for {arch} cu_num={cu}",
         answer.get("code", code if code != 0 else "no answer"),
@@ -788,6 +796,9 @@ def _replay_process(
         log,
         deps=deps,
     )
+    if outcome == aot_warm_up.WARMED_UP:
+        log.unlink(missing_ok=True)  # a failure's log is kept, for its warning
+    return outcome
 
 
 @functools.cache
