@@ -67,8 +67,12 @@ FOLDED_REDUCTED_SUPPORT = _permute_accepts_constexpr_tuple()
 _GFX942_CU_LDS_BYTES = 64 * 1024
 
 
-def _gfx950_kv_splits(seq_len, seq_len_kv, block_m, num_warps, waves_per_eu):
+def _gfx950_kv_splits(
+    seq_len, seq_len_kv, block_m, num_warps, waves_per_eu, allow_split=True
+):
     """How many workgroups to put on one query row block's KV walk."""
+    if not allow_split:
+        return 1
     MIN_SPLIT_KV = 16384
     GFX950_SIMDS = 256 * 4
     SPLIT_ROUNDS = 8
@@ -104,6 +108,7 @@ def fp8_mqa_logits(
     clean_logits=True,
     out: torch.Tensor | None = None,
     out_offsets: torch.Tensor | None = None,
+    deterministic=False,
 ):
     """
     This function computes the logits to be used by a topk function for sparse attention.
@@ -128,6 +133,15 @@ def fp8_mqa_logits(
                   elements. The wrapper does not check this (it needs a host
                   sync). The rows must not overlap. Other elements of out are
                   not written; clean_logits has no effect.
+    deterministic: bool. If True, a row's logits are bitwise the same whichever
+                  rows share the call. The default picks the tile, the warp count
+                  and the MFMA shape from seq_len. These change the reduction
+                  order. In deterministic mode they do not depend on seq_len. The
+                  KV split only divides the keys between workgroups. With the
+                  folded head reduction, a split call gives the same bits as an
+                  unsplit call. Without it, deterministic mode does not split.
+                  Supported on gfx950 only. On gfx950 with the Gluon kernel, head
+                  size 128 needs 8 heads or more. Other cases raise ValueError.
 
     Returns:
     logits:      out, or an allocated [seq_len, seq_len_kv] float32 tensor. Only
@@ -193,6 +207,18 @@ def fp8_mqa_logits(
         )[:, :seq_len_kv]
 
     use_gluon = TRITON_GE_36 and _gluon_fp8_mqa_logits_kernel is not None
+    if deterministic:
+        if arch != "gfx950":
+            raise ValueError(
+                f"fp8_mqa_logits(deterministic=True) is verified on gfx950 only, "
+                f"got {arch}"
+            )
+        if use_gluon and head_size >= 128 and num_heads < 8:
+            # These logits are wrong and change from run to run, also by default.
+            raise ValueError(
+                "fp8_mqa_logits(deterministic=True) on the gfx950 Gluon kernel "
+                f"needs 8 heads or more at head size {head_size}, got {num_heads}"
+            )
     stride_q_s, stride_q_h, stride_q_d = Q.stride()
     stride_kv_s, stride_kv_d = KV.stride()
     stride_w_s, stride_w_h = weights.stride()
@@ -214,7 +240,7 @@ def fp8_mqa_logits(
 
         # heuristic for MFMA instruction shape
         matrix_instr_nonkdim = 32
-        if seq_len <= 1024:
+        if seq_len <= 1024 and not deterministic:
             matrix_instr_nonkdim = 16
 
         _fnuz = torch.float8_e4m3fnuz
@@ -280,6 +306,10 @@ def fp8_mqa_logits(
 
         num_buffers = 2
         USE_FOLDED_REDUCTION = FOLDED_REDUCTED_SUPPORT and num_heads > 16
+        # Without the folded head reduction, a split call is not repeatable on
+        # gfx950. The logits next to the split boundary change from run to run.
+        # Thus deterministic mode does not split it.
+        allow_split = not deterministic or USE_FOLDED_REDUCTION
         if arch == "gfx950":
             MIN_BLOCK_M2_WGS = 1024
 
@@ -296,10 +326,11 @@ def fp8_mqa_logits(
             # BLOCK_M=2 halves the grid, so it only pays once there are enough
             # rows to spare or the split puts the workgroups back.
             num_kv_splits = _gfx950_kv_splits(
-                seq_len, seq_len_kv, 2, num_warps, waves_per_eu
+                seq_len, seq_len_kv, 2, num_warps, waves_per_eu, allow_split
             )
             if (
-                num_heads <= 32
+                not deterministic
+                and num_heads <= 32
                 and seq_len >= 2
                 and (
                     seq_len > 4096
@@ -310,14 +341,14 @@ def fp8_mqa_logits(
             else:
                 block_m = 1
                 num_kv_splits = _gfx950_kv_splits(
-                    seq_len, seq_len_kv, block_m, num_warps, waves_per_eu
+                    seq_len, seq_len_kv, block_m, num_warps, waves_per_eu, allow_split
                 )
             # Single warp to save barrier cycles
-            if block_m == 1 and seq_len > 4096:
+            if block_m == 1 and seq_len > 4096 and not deterministic:
                 num_warps = 1
                 block_kv = 32
                 num_kv_splits = _gfx950_kv_splits(
-                    seq_len, seq_len_kv, block_m, num_warps, waves_per_eu
+                    seq_len, seq_len_kv, block_m, num_warps, waves_per_eu, allow_split
                 )
             # 32x32x64 over 16x16x128: its output layout leaves only one head
             # bit in lanes, so the head sum needs one cross-lane step
