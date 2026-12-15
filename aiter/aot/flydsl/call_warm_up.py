@@ -41,7 +41,6 @@ from .call_signature import (
     CallSignature,
     bind,
     capture,
-    covers,
     replayable,
     resolve,
 )
@@ -201,7 +200,7 @@ def _state(frame):
     signature, ``_FAILED`` or ``_NOT_WARMED_UP``."""
     state = frame[4]
     if type(state) is _Pending:
-        known = _known(state.signature, _root())
+        known = _settled.get(state.signature.digest())
         return None if known is None else _as_state(known)
     return state
 
@@ -437,11 +436,8 @@ def watch_flydsl() -> str | None:
 
 # --- The warm-up of signatures ----------------------------------------------
 
-# (digest, cache dir) -> (outcome, signature), settled once per process; and
-# (entry, cache dir) -> the signatures replayed or found stamped, which may
-# cover other calls of the entry.
+# digest -> (outcome, signature), settled once per process.
 _settled: dict = {}
-_replayed: dict = {}
 _reported_unreplayable: set = set()
 
 
@@ -449,27 +445,6 @@ def _enabled() -> bool:
     from . import aot_warm_up
 
     return aot_warm_up.enabled() and os.environ.get(SWITCH, "").strip() != "0"
-
-
-def _root() -> str | None:
-    from .aot_cache import cache_root
-
-    try:
-        return str(cache_root())
-    except Exception:  # noqa: BLE001  no device: the warm-up says so itself
-        return None
-
-
-def _known(signature: CallSignature, root: str | None) -> tuple | None:
-    """The settled (outcome, signature) that made ``signature``'s call under
-    the cache directory ``root``: its own, or one that covers it."""
-    known = _settled.get((signature.digest(), root))
-    if known is not None:
-        return known
-    for other in _replayed.get((signature.entry, root), ()):
-        if covers(other, signature):
-            return _settled[(other.digest(), root)]
-    return None
 
 
 def _stamp_of(signature: CallSignature) -> Path:
@@ -533,16 +508,12 @@ def warm_up_signature(signature: CallSignature) -> tuple | None:
     Nothing raises."""
     from . import aot_warm_up
 
-    root = _root()
-    known = _known(signature, root)
-    if known is not None:
-        return known
     return aot_warm_up.settle_once(
-        _settled, (signature.digest(), root), lambda: _warm_up(signature, root)
+        _settled, signature.digest(), lambda: _warm_up(signature)
     )
 
 
-def _warm_up(signature: CallSignature, root: str | None) -> tuple | None:
+def _warm_up(signature: CallSignature) -> tuple | None:
     from . import aot_warm_up
 
     def warm_up():
@@ -554,11 +525,7 @@ def _warm_up(signature: CallSignature, root: str | None) -> tuple | None:
         return _replay(signature, *pending)
 
     outcome = aot_warm_up.guarded(signature.describe(), warm_up)
-    if outcome is None:
-        return None
-    if outcome in (aot_warm_up.WARMED_UP, aot_warm_up.ALREADY_WARMED_UP):
-        _replayed.setdefault((signature.entry, root), []).append(signature)
-    return outcome, signature
+    return None if outcome is None else (outcome, signature)
 
 
 def _replay(signature: CallSignature, stamp: Path, arch: str, cu: int) -> str:
@@ -793,8 +760,8 @@ def _settle_call(site: tuple, args: tuple, kwargs: dict):
 
 
 def _settle_signature(signature: CallSignature):
-    """``signature`` warmed up: its settled signature (or one that covers
-    it), ``_FAILED``, ``_NOT_WARMED_UP``, or None if not settled."""
+    """``signature`` warmed up: its settled signature, ``_FAILED``,
+    ``_NOT_WARMED_UP``, or None if not settled."""
     settled = warm_up_signature(signature)
     return None if settled is None else _as_state(settled)
 

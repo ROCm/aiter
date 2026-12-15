@@ -468,46 +468,6 @@ def layout(spec: TensorSpec, m: int | None) -> tuple:
     return tuple(shape), tuple(stride)
 
 
-def _same_tensor(known: TensorSpec, spec: TensorSpec, m: int) -> bool:
-    if known == spec:
-        return True
-    blank = {"shape": (), "strides": (), "order": (), "token_dim": None, "token_pad": 1}
-    if dataclasses.replace(known, **blank) != dataclasses.replace(spec, **blank):
-        return False
-    (shape, strides), (other, other_strides) = layout(known, m), layout(spec, m)
-    # (The stride of a dimension of size 1 is no part of a layout.)
-    return shape == other and all(
-        a == b or size == 1 for a, b, size in zip(strides, other_strides, shape)
-    )
-
-
-def covers(known: CallSignature, signature: CallSignature) -> bool:
-    """Whether the replay of ``known`` makes the call of ``signature``."""
-    if (known.entry, known.device, known.max_m) != (
-        signature.entry,
-        signature.device,
-        signature.max_m,
-    ):
-        return False
-    if (
-        signature.m is not None
-        and signature.m > signature.max_m
-        and signature.m != known.m
-    ):
-        return False
-    if signature.m is None or len(known.args) != len(signature.args):
-        return known.args == signature.args
-    for (name, a), (other, b) in zip(known.args, signature.args):
-        if name != other:
-            return False
-        if isinstance(a, TensorSpec) and isinstance(b, TensorSpec):
-            if not _same_tensor(a, b, signature.m):
-                return False
-        elif a != b:
-            return False
-    return True
-
-
 def resolve(target: str):
     """The object ``module:qualname`` names."""
     module, _, qualname = target.partition(":")

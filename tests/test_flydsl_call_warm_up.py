@@ -9,6 +9,15 @@ import os
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _fresh_warm_ups(monkeypatch):
+    """What this process settled is keyed by signature alone: each test
+    starts with none."""
+    from aiter.aot.flydsl import call_warm_up
+
+    monkeypatch.setattr(call_warm_up, "_settled", {})
+
+
 def test_a_call_stamp_holds_the_waiting_process_s_values(monkeypatch, tmp_path):
     """The replay process returns the names its sources name; the values
     are the parent's. What replay_env sets, drops or makes aiter derive
@@ -323,15 +332,13 @@ def warming(monkeypatch):
     monkeypatch.setattr(call_warm_up, "_ACTIVE", True)
     monkeypatch.delenv(aot_warm_up.ENV, raising=False)
     monkeypatch.delenv("AITER_AOT_REPLAY", raising=False)
-    monkeypatch.setattr(call_warm_up, "_root", lambda: "/a/cache")
     monkeypatch.setattr(call_warm_up, "_settled", {})
-    monkeypatch.setattr(call_warm_up, "_replayed", {})
     asked = []
 
     def warm_up_signature(signature):
         asked.append(signature)
         settled = (aot_warm_up.WARMED_UP, signature)
-        call_warm_up._settled[(signature.digest(), "/a/cache")] = settled
+        call_warm_up._settled[signature.digest()] = settled
         return settled
 
     monkeypatch.setattr(call_warm_up, "warm_up_signature", warm_up_signature)
@@ -526,7 +533,6 @@ def test_a_stamped_signature_is_validated_once(tmp_path, monkeypatch, entry_name
     monkeypatch.setattr(aot_warm_up, "_replay_device", lambda what: ("gfx950", 256))
     monkeypatch.setattr(call_warm_up, "_stamp_of", lambda s: tmp_path / "c.done")
     monkeypatch.setattr(call_warm_up, "_settled", {})
-    monkeypatch.setattr(call_warm_up, "_replayed", {})
     checks = []
 
     def valid_stamp(stamp):
@@ -839,8 +845,6 @@ def test_threads_of_one_process_settle_a_signature_once(monkeypatch, entry_name)
     from aiter.aot.flydsl import aot_warm_up, call_warm_up
 
     monkeypatch.setattr(call_warm_up, "_settled", {})
-    monkeypatch.setattr(call_warm_up, "_replayed", {})
-    monkeypatch.setattr(call_warm_up, "_root", lambda: "/a/cache")
     pending = []
 
     def _pending(signature):
@@ -1096,7 +1100,6 @@ def test_only_replays_started_count_toward_an_entry_s_cap(monkeypatch):
     monkeypatch.setattr(call_warm_up, "_MAX_REPLAYS", 2)
     monkeypatch.setattr(call_warm_up, "_replays_started", Counter())
     monkeypatch.setattr(call_warm_up, "_reported_capped", set())
-    monkeypatch.setattr(call_warm_up, "_replayed", {})
     stamped = {0, 1, 2, 3}
     monkeypatch.setattr(
         call_warm_up,
@@ -1109,7 +1112,7 @@ def test_only_replays_started_count_toward_an_entry_s_cap(monkeypatch):
     )
     monkeypatch.setattr(call_warm_up, "_replay", lambda *a: aot_warm_up.WARMED_UP)
     outcomes = [
-        call_warm_up._warm_up(CallSignature("e", "m", (("k", i),), 8, (), 16), None)[0]
+        call_warm_up._warm_up(CallSignature("e", "m", (("k", i),), 8, (), 16))[0]
         for i in range(7)
     ]
     assert outcomes == [aot_warm_up.ALREADY_WARMED_UP] * 4 + [
