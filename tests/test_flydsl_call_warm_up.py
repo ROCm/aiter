@@ -6,6 +6,8 @@ call_signature.py, call_replay.py). No GPU and no replay process."""
 
 import os
 
+import pytest
+
 
 def test_what_a_replay_process_differs_in_is_not_recorded(monkeypatch):
     """A replay records the env its stamp holds under in the replay process,
@@ -86,3 +88,52 @@ def test_a_call_that_reaches_triton_s_driver_fails_its_replay():
 
     error = OtherBackend("Triton launcher is outside the FlyDSL AOT dry run")
     assert call_replay._verdict(error) == call_replay._FAILED
+
+
+@pytest.fixture
+def entry_name(monkeypatch):
+    """A fresh entry name, forgotten after the test."""
+    from aiter.aot.flydsl import call_warm_up
+
+    name = "test_entry"
+    yield name
+    call_warm_up.ENTRIES.pop(name, None)
+    call_warm_up._wrapped.pop(name, None)
+
+
+def test_without_flydsl_entry_calls_pass_straight_on(monkeypatch, entry_name):
+    """No frame is pushed at any call: there is no kernel to warm up."""
+    import importlib.util
+
+    import torch
+
+    from aiter.aot.flydsl import call_warm_up
+
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *args: None if name == "flydsl" else find_spec(name, *args),
+    )
+    monkeypatch.setattr(call_warm_up, "_ACTIVE", None)
+    monkeypatch.delenv("AITER_AOT_REPLAY", raising=False)
+    monkeypatch.delenv("AITER_FLYDSL_AOT_WARM_UP", raising=False)
+    frames = []
+
+    @call_warm_up.replayed_entry(entry_name, tokens=("x",))
+    def entry(x):
+        frames.append(call_warm_up._local.call)
+        return x
+
+    entry(torch.empty(2))
+    entry(torch.empty(3))
+    assert call_warm_up._ACTIVE is False and frames == [None, None]
+
+
+def test_a_gemm_entry_replays_every_tile_edge_on_host_queries():
+    """The GEMM entries declare GEMM_REPLAY where they are defined."""
+    import aiter.tuned_gemm  # noqa: F401  declares gemm_a16w16
+    from aiter.aot.flydsl import call_warm_up
+
+    entry = call_warm_up.ENTRIES["gemm_a16w16"]
+    assert entry.tiles and entry.context == call_warm_up.HOST_CONTEXT

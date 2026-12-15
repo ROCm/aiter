@@ -24,11 +24,12 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from aiter import dtypes, gemm_a16w16_asm, hipb_create_extension, hipb_mm, logger
+from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
 from aiter.jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG
 from aiter.jit.utils.build_targets import base_gfx_arch
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
-from aiter.ops.gemm_op_common import get_padded_m, replayed_entry
+from aiter.ops.gemm_op_common import get_padded_m
 from aiter.plugin import route as _route
 
 try:
@@ -448,7 +449,7 @@ def _opus_reads_layout(operand: Tensor, k: int) -> bool:
 # Routed here, beneath both guarded spellings and `tgemm.mm`, for the reason
 # `rmsnorm` is: every one of them arrives here, so this is where the op begins.
 @_route(op="gemm_a16w16", version=1)
-@replayed_entry("gemm_a16w16", tokens=("A", "out"), flat=("A", "out"))
+@replayed_entry("gemm_a16w16", tokens=("A", "out"), flat=("A", "out"), **GEMM_REPLAY)
 def _gemm_a16w16(
     A: Tensor,
     B: Tensor,

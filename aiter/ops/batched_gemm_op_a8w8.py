@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from aiter import logger
+from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
 
 from ..jit.core import (
     AITER_CONFIGS,
@@ -22,7 +23,6 @@ from ..utility import dtypes
 from .gemm_op_common import (
     mxscale_bmm_groups_of_block,
     mxscale_w_scale_block,
-    replayed_entry,
 )
 from .opus.policy import (
     resolve_a8w8_mxscale_bmm_plan as _resolve_a8w8_mxscale_bmm_plan,
@@ -360,7 +360,9 @@ def _opus_bpreshuffle_kid(
 
 
 # Same family, preshuffled weight.
-@replayed_entry("batched_gemm_a8w8_mxscale_bpreshuffle", tokens=("x", "x_scale"))
+@replayed_entry(
+    "batched_gemm_a8w8_mxscale_bpreshuffle", tokens=("x", "x_scale"), **GEMM_REPLAY
+)
 def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
     x: Tensor,
     wo_a: Tensor,
@@ -464,7 +466,9 @@ def _batched_gemm_a8w8_mxscale_bpreshuffle_impl(
 
 
 @replayed_entry(
-    "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant", tokens=("x", "x_scale")
+    "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant",
+    tokens=("x", "x_scale"),
+    **GEMM_REPLAY,
 )
 def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
     x: Tensor,

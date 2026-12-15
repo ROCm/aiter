@@ -130,10 +130,13 @@ def ordinary_stage2(*, ordinary_stage2, stage2_args, stage2_kwargs):
 
 
 ORDINARY_STAGE2 = f"{__name__}:ordinary_stage2"
+HOST_CONTEXT = "aiter.aot.flydsl.call_replay:host_context"
 MOE_REPLAY = {
     "prepare": "aiter.aot.flydsl.moe:_load_host_helpers",
-    "context": "aiter.aot.flydsl.call_replay:host_context",
+    "context": HOST_CONTEXT,
 }
+# A GEMM entry: its kernels follow M's tile counts.
+GEMM_REPLAY = {"tiles": True, "context": HOST_CONTEXT}
 
 
 def _declare(name: str, fn, kind: str, declared: dict) -> Entry:
@@ -679,7 +682,9 @@ def _activate() -> bool:
 
     with _active_lock:
         if _ACTIVE is None:
-            if _replaying():
+            if _replaying() or importlib.util.find_spec("flydsl") is None:
+                # A replay, or no FlyDSL (optional on some installs): no
+                # kernel to warm up, and wrappers pass calls straight on.
                 _ACTIVE = False
             else:
                 warms, checks = aot_warm_up.enabled(), strict()
@@ -749,13 +754,7 @@ def _framed(fn, site, signature, args, kwargs):
     """Run ``fn`` with a frame of this thread pushed."""
     local = _local
     outer = local.call
-    local.call = [
-        outer,
-        site,
-        args if site else None,
-        kwargs if site else None,
-        signature,
-    ]
+    local.call = [outer, site, args, kwargs, signature]
     try:
         return fn(*args, **kwargs)
     finally:
@@ -781,7 +780,14 @@ def replayed_entry(name: str, **declared):
                 active = _activate()
             if not active:
                 return fn(*args, **kwargs)
-            return _framed(fn, site, None, args, kwargs)
+            # _framed, inlined: this runs at every call of the entry.
+            local = _local
+            outer = local.call
+            local.call = [outer, site, args, kwargs, None]
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                local.call = outer
 
         call.__wrapped_entry__ = name
         _wrapped[name] = call

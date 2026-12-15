@@ -10,6 +10,7 @@ import torch
 from torch import Tensor
 
 from aiter import logger
+from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from ..jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG, compile_ops
@@ -17,7 +18,7 @@ from ..jit.utils.asm_guard import require_gfx1250_asm
 from ..jit.utils.build_targets import base_gfx_arch
 from ..jit.utils.chip_info import get_cu_num
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
-from ..ops.gemm_op_common import get_padded_m, replayed_entry
+from ..ops.gemm_op_common import get_padded_m
 from ..utility import dtypes
 
 _FLYDSL_AVAILABLE = importlib.util.find_spec("flydsl") is not None
@@ -436,7 +437,7 @@ def _gemm_a4w4_preshuffle(A, B, A_scale, B_scale, out, kernel_name):
 
 
 @torch_compile_guard(mutates_args=[], gen_fake=gemm_a4w4_fake)
-@replayed_entry("gemm_a4w4", tokens=("A", "A_scale"), flat=("A",))
+@replayed_entry("gemm_a4w4", tokens=("A", "A_scale"), flat=("A",), **GEMM_REPLAY)
 def gemm_a4w4(
     A: Tensor,  # A:[M, K/2] f4x2
     B: Tensor,  # B:[N, K/2] f4x2
