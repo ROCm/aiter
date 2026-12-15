@@ -25,8 +25,11 @@ from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import (
 )
 from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 from aiter.ops.moe_decode_v41_gfx942 import (
+    MOE_SMALLBATCH_GFX942_MAX_TOKENS,
     moe_batch1_gfx942,
     moe_batch1_gfx942_supported,
+    moe_smallbatch_gfx942,
+    moe_smallbatch_gfx942_supported,
 )
 
 
@@ -1400,6 +1403,36 @@ def run_flydsl_moe_gfx942(
         if not config.use_prefill and activation_str == "swiglu":
             # The block-scaled batch-1 kernels have no SwiGLU; their SiLU clamps.
             raise RuntimeError("Unsupported input for the gfx942 FlyDSL MoE backend")
+    if (
+        2 <= problem.batch <= MOE_SMALLBATCH_GFX942_MAX_TOKENS
+        and problem.quant_type == "ptpc"
+        and activation_str == "silu"
+        and not doweight_stage1
+        and moe_smallbatch_gfx942_supported(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_ids,
+            topk_weight,
+            swiglu_limit,
+        )
+    ):
+        # DeepSeek-V4.1-Flash TP4's 2 to 16 tokens: each gets the batch-1 bits.
+        if num_local_tokens is not None and num_local_tokens.dtype != torch.int32:
+            num_local_tokens = num_local_tokens.to(torch.int32)
+        return moe_smallbatch_gfx942(
+            hidden_states,
+            w1,
+            w2,
+            topk_weight,
+            topk_ids,
+            w1_scale,
+            w2_scale,
+            swiglu_limit,
+            num_local_tokens,
+        )
     if config.use_prefill:
         return _run_prefill(
             hidden_states,

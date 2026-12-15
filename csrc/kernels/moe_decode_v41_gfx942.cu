@@ -335,6 +335,356 @@ __global__ __launch_bounds__(kTopk * 64) __attribute__((amdgpu_waves_per_eu(4, 8
 #endif
 }
 
+// 2 to 16 tokens: the arithmetic above for every token and route, with each expert's weights read
+// once for up to 8 of the tokens routed to it, in four launches.
+// prep: workgroup t splits token t into xs [T][2][5120] (hi, lo) and xscale[t] = S, as the
+//   batch-1 gate-up does; the last workgroup groups the routes (pair p = 7 t + r) by expert into
+//   items of up to 8 pairs: grp = n, expert[i], start[i], count[i], the pairs by item, and a
+//   valid flag per pair. Item order and pair order within an expert do not change any result.
+// gate-up: persistent workgroups, each on 64 rows of one item at a time; B's column pair
+//   (2 k, 2 k + 1) carries the item's k-th token's (hi, lo), so one MFMA chain serves its 8 tokens.
+// down: one workgroup per 128 output columns of one item, wave w on 32 of them; each pair's term
+//   is rounded to bf16 as the batch-1 down rounds it and stored in terms [7 T][5120].
+// sum: each token's seven terms, in route order, in fp32, rounded once. Every token gets the
+//   batch-1 kernels' bits.
+constexpr int kSbMaxTokens = 16;
+constexpr int kSbMaxPairs  = kSbMaxTokens * kTopk;
+constexpr int kSbItem      = 8;  // tokens an item, one MFMA chain
+constexpr int kSbDepth     = 8;  // gate-up B loads in flight
+constexpr int kSbCols      = 128; // down columns a workgroup
+
+__host__ __device__ constexpr int sb_exp(int i) { return 1 + i; }
+__host__ __device__ constexpr int sb_start(int i) { return 1 + kSbMaxPairs + i; }
+__host__ __device__ constexpr int sb_count(int i) { return 1 + 2 * kSbMaxPairs + i; }
+__host__ __device__ constexpr int sb_pair(int i) { return 1 + 3 * kSbMaxPairs + i; }
+__host__ __device__ constexpr int sb_valid(int p) { return 1 + 4 * kSbMaxPairs + p; }
+constexpr int kSbGroupInts = 1 + 5 * kSbMaxPairs;
+
+// grid T + 1 x 256
+__global__ __launch_bounds__(256) void moe_smallbatch_prep_kernel(const uint16_t* __restrict__ x,
+                                                                  const int* __restrict__ ids,
+                                                                  const int* __restrict__ count,
+                                                                  bool has_count,
+                                                                  int ntok,
+                                                                  uint8_t* __restrict__ xs,
+                                                                  float* __restrict__ xscale,
+                                                                  int* __restrict__ grp)
+{
+#if defined(__gfx942__)
+    const int nt  = has_count ? min(max(*count, 0), ntok) : ntok;
+    const int tid = threadIdx.x;
+    if(int(blockIdx.x) < ntok)
+    {
+        const int t = blockIdx.x;
+        if(t >= nt)
+            return;
+        constexpr int XV = kHidden / 8;
+        __shared__ float amax_w[4];
+        const uint4* xb = reinterpret_cast<const uint4*>(x + size_t(t) * kHidden);
+        uint4 v[3];
+        float m = 0.f;
+#pragma unroll
+        for(int i = 0; i < 3; ++i)
+        {
+            const int k = tid + 256 * i;
+            v[i]        = k < XV ? xb[k] : uint4{0u, 0u, 0u, 0u};
+            m           = fmaxf(m, bmax8(v[i]));
+        }
+        m = wave_max(m);
+        if((tid & 63) == 0)
+            amax_w[tid >> 6] = m;
+        __syncthreads();
+        const float amax = fmaxf(fmaxf(amax_w[0], amax_w[1]), fmaxf(amax_w[2], amax_w[3]));
+        const int s      = amax > 0.f ? scale_exp(amax) : 0;
+        const float inv  = pow2(-s);
+        uint8_t* hi      = xs + size_t(t) * 2 * kHidden;
+#pragma unroll
+        for(int i = 0; i < 3; ++i)
+        {
+            const int k = tid + 256 * i;
+            if(k < XV)
+            {
+                uint2 h, l;
+                split8(v[i], inv, h, l);
+                *reinterpret_cast<uint2*>(hi + 8 * k)           = h;
+                *reinterpret_cast<uint2*>(hi + kHidden + 8 * k) = l;
+            }
+        }
+        if(tid == 0)
+            xscale[t] = pow2(s);
+        return;
+    }
+    __shared__ int cnt[kExperts];
+    __shared__ int uid[kExperts];
+    __shared__ int ue[kSbMaxPairs], uc[kSbMaxPairs], ustart[kSbMaxPairs], uitem[kSbMaxPairs];
+    __shared__ int nu;
+    const int np = ntok * kTopk;
+    for(int i = tid; i < kExperts; i += 256)
+        cnt[i] = 0;
+    if(tid == 0)
+        nu = 0;
+    __syncthreads();
+    int e = -1, pos = 0;
+    if(tid < np)
+    {
+        const int id = ids[tid];
+        if(tid / kTopk < nt && id >= 0 && id < kExperts)
+        {
+            e   = id;
+            pos = atomicAdd(&cnt[e], 1);
+        }
+        grp[sb_valid(tid)] = e >= 0;
+    }
+    __syncthreads();
+    if(e >= 0 && pos == 0)
+    {
+        const int u = atomicAdd(&nu, 1);
+        uid[e]      = u;
+        ue[u]       = e;
+        uc[u]       = cnt[e];
+    }
+    __syncthreads();
+    const int n = nu;
+    if(tid < n)
+    {
+        int s = 0, it = 0;
+        for(int v = 0; v < tid; ++v)
+        {
+            s += uc[v];
+            it += (uc[v] + kSbItem - 1) / kSbItem;
+        }
+        ustart[tid] = s;
+        uitem[tid]  = it;
+        for(int k = 0; k * kSbItem < uc[tid]; ++k)
+        {
+            grp[sb_exp(it + k)]   = ue[tid];
+            grp[sb_start(it + k)] = s + k * kSbItem;
+            grp[sb_count(it + k)] = min(kSbItem, uc[tid] - k * kSbItem);
+        }
+        if(tid == n - 1)
+            grp[0] = it + (uc[tid] + kSbItem - 1) / kSbItem;
+    }
+    if(tid == 0 && n == 0)
+        grp[0] = 0;
+    __syncthreads();
+    if(e >= 0)
+        grp[sb_pair(ustart[uid[e]] + pos)] = tid;
+#endif
+}
+
+// Persistent gate-up: unit u is item u / JT's gate and up rows 16 RT (u % JT) .. + 16 RT - 1, RT
+// 16-row tiles. One B load (the item's tokens) feeds the RT tiles' MFMAs; each tile's chain and the
+// K-quarter sum run in the batch-1 order, so every act row has the batch-1 bits.
+// A template on purpose: the same body as a plain kernel measured 1.5x slower.
+template <int RT, int RING, int BD>
+__device__ __forceinline__ void sb_gateup(const uint8_t* __restrict__ xs,
+                                            const float* __restrict__ xscale,
+                                            const uint8_t* w1,
+                                            const float* __restrict__ s1,
+                                            const int* __restrict__ grp,
+                                            uint16_t* __restrict__ act,
+                                            float limit)
+{
+#if defined(__gfx942__)
+    constexpr int KW = kHidden / 4, NS = KW / 64, LPS = 2 * RT, NL = NS * LPS, JT = kInter / (16 * RT);
+    __shared__ float red[2][4][16][16];
+    const int nunits = grp[0] * JT;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), lane = threadIdx.x & 63;
+    const int g = lane >> 4, col = lane & 15, k0 = wave * KW;
+    const int tid = threadIdx.x, rr = tid & 15, kk = tid >> 4;
+    for(int u = blockIdx.x; u < nunits; u += gridDim.x)
+    {
+        const int item = u / JT, jj = u % JT;
+        const int e = grp[sb_exp(item)], st = grp[sb_start(item)], n = grp[sb_count(item)];
+        const uint4* pa = reinterpret_cast<const uint4*>(w1 + size_t(e) * kGateUp * kHidden +
+                                                         size_t(RT * jj) * 16 * kHidden + size_t(k0) * 16) +
+                          lane;
+        // stream q: tile q / 2, gate (even q) or up (odd q); a 16-row tile is kHidden uint4
+        auto aload = [&](int i) {
+            const int s = i / LPS, q = i % LPS;
+            return pa[((q >> 1) + ((q & 1) ? kInter / 16 : 0)) * kHidden + s * 64];
+        };
+        uint4 ring[RING];
+#pragma unroll
+        for(int i = 0; i < RING; ++i)
+        {
+            ring[i] = aload(i);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        // column col: the item's token col / 2, its hi (even col) or lo half; a column past n reads
+        // token 0's and is never stored
+        const int kb    = col >> 1;
+        const int t     = grp[sb_pair(st + (kb < n ? kb : 0))] / kTopk;
+        const uint4* bp = reinterpret_cast<const uint4*>(xs + (size_t(t) * 2 + (col & 1)) * kHidden + k0) + g;
+        uint4 bq[BD];
+#pragma unroll
+        for(int d = 0; d < BD; ++d)
+            bq[d] = bp[d * 4];
+        f32x4 acc[LPS];
+#pragma unroll
+        for(int q = 0; q < LPS; ++q)
+            acc[q] = f32x4{0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for(int i = 0; i < NL; ++i)
+        {
+            const int s = i / LPS, q = i % LPS;
+            mfma8(acc[q], ring[i % RING], bq[s % BD]);
+            __builtin_amdgcn_sched_barrier(0);
+            if(i + RING < NL)
+                ring[i % RING] = aload(i + RING);
+            __builtin_amdgcn_sched_barrier(0);
+            if(q == LPS - 1 && s + BD < NS)
+                bq[s % BD] = bp[(s + BD) * 4];
+        }
+#pragma unroll
+        for(int r = 0; r < RT; ++r)
+        {
+#pragma unroll
+            for(int a = 0; a < 2; ++a)
+#pragma unroll
+                for(int q = 0; q < 4; ++q)
+                    red[a][wave][col][4 * g + q] = acc[2 * r + a][q];
+            __syncthreads();
+            if(kk < n)
+            {
+                const int hc = 2 * kk, lc = hc + 1, j = RT * jj + r;
+                const float gh = ((red[0][0][hc][rr] + red[0][1][hc][rr]) + red[0][2][hc][rr]) + red[0][3][hc][rr];
+                const float gl = ((red[0][0][lc][rr] + red[0][1][lc][rr]) + red[0][2][lc][rr]) + red[0][3][lc][rr];
+                const float uh = ((red[1][0][hc][rr] + red[1][1][hc][rr]) + red[1][2][hc][rr]) + red[1][3][hc][rr];
+                const float ul = ((red[1][0][lc][rr] + red[1][1][lc][rr]) + red[1][2][lc][rr]) + red[1][3][lc][rr];
+                const int p     = grp[sb_pair(st + kk)];
+                const float S   = xscale[p / kTopk];
+                const float* sc = s1 + size_t(e) * kGateUp + 16 * j;
+                const float sg = (gh + gl * 0.0625f) * S, su = (uh + ul * 0.0625f) * S;
+                const float gg  = fminf(sg * sc[rr], limit);
+                const float uu  = fmaxf(fminf(su * sc[kInter + rr], limit), -limit);
+                const float tmp = __builtin_amdgcn_exp2f(gg * -1.4426950408889634f);
+                const float hv  = (gg * __builtin_amdgcn_rcpf(1.0f + tmp)) * uu;
+                act[size_t(p) * kInter + 16 * j + rr] = uint16_t(bf16_rne(hv));
+            }
+            __syncthreads();
+        }
+    }
+#endif
+}
+// grid (CUs x 4) x 256
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(3, 4))) void moe_smallbatch_gateup_kernel(
+    const uint8_t* __restrict__ xs,
+    const float* __restrict__ xscale,
+    const uint8_t* w1,
+    const float* __restrict__ s1,
+    const int* __restrict__ grp,
+    uint16_t* __restrict__ act,
+    float limit)
+{
+    sb_gateup<4, 12, 4>(xs, xscale, w1, s1, grp, act, limit);
+}
+
+// grid (kHidden / 128, 7 T) x 256: output columns 128 x .. 128 x + 127 of item y's pairs, wave w
+// on 32 of them; y at or past the item count returns.
+__global__ __launch_bounds__(256) void moe_smallbatch_down_kernel(const uint16_t* __restrict__ act,
+                                                                  const uint8_t* w2,
+                                                                  const float* __restrict__ s2,
+                                                                  const int* __restrict__ grp,
+                                                                  const float* __restrict__ tw,
+                                                                  uint16_t* __restrict__ terms)
+{
+#if defined(__gfx942__)
+    __shared__ __attribute__((aligned(16))) uint8_t sx[kSbItem][2][kInter];
+    __shared__ float sS[kSbItem];
+    const int item = blockIdx.y;
+    if(item >= grp[0])
+        return;
+    const int e = grp[sb_exp(item)], st = grp[sb_start(item)], n = grp[sb_count(item)];
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), lane = threadIdx.x & 63;
+    const int g = lane >> 4, col = lane & 15;
+    const int t0    = (blockIdx.x * kSbCols + wave * 16 * kTilesPerWg) / 16;
+    const uint4* pw = reinterpret_cast<const uint4*>(w2 + (size_t(e) * kHidden + 16 * t0) * kInter) + lane;
+    uint4 r[kTilesPerWg][kDownSteps];
+#pragma unroll
+    for(int i = 0; i < kTilesPerWg; ++i)
+#pragma unroll
+        for(int s = 0; s < kDownSteps; ++s)
+            r[i][s] = pw[i * kDownSteps * 64 + s * 64];
+    float4 sc[kTilesPerWg];
+#pragma unroll
+    for(int i = 0; i < kTilesPerWg; ++i)
+        sc[i] = *reinterpret_cast<const float4*>(s2 + size_t(e) * kHidden + 16 * (t0 + i) + 4 * g);
+    // wave w splits the item's pairs w and w + 4, as the batch-1 down splits a route's
+    for(int k = wave; k < n; k += 4)
+    {
+        const uint4* a8  = reinterpret_cast<const uint4*>(act + size_t(grp[sb_pair(st + k)]) * kInter);
+        const uint4 v0   = a8[lane];
+        const uint4 v1   = lane < kInter / 8 - 64 ? a8[64 + lane] : uint4{0u, 0u, 0u, 0u};
+        const float amax = wave_max(fmaxf(bmax8(v0), bmax8(v1)));
+        const int sx_    = amax > 0.f ? scale_exp(amax) : 0;
+        const float inv  = pow2(-sx_);
+        uint2 h, l;
+        split8(v0, inv, h, l);
+        *reinterpret_cast<uint2*>(&sx[k][0][lane * 8]) = h;
+        *reinterpret_cast<uint2*>(&sx[k][1][lane * 8]) = l;
+        if(lane < kInter / 8 - 64)
+        {
+            split8(v1, inv, h, l);
+            *reinterpret_cast<uint2*>(&sx[k][0][(64 + lane) * 8]) = h;
+            *reinterpret_cast<uint2*>(&sx[k][1][(64 + lane) * 8]) = l;
+        }
+        if(lane == 0)
+            sS[k] = pow2(sx_);
+    }
+    __syncthreads();
+    // column col: pair col / 2, hi (even) or lo; the even column stores its terms
+    const int kc       = min(col >> 1, n - 1);
+    const uint8_t* src = sx[kc][col & 1];
+    const bool store   = (col & 1) == 0 && (col >> 1) < n;
+    const int p        = grp[sb_pair(st + kc)];
+    const float S      = sS[kc];
+    const float tws    = tw[p];
+#pragma unroll
+    for(int i = 0; i < kTilesPerWg; ++i)
+    {
+        f32x4 acc = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for(int s = 0; s < kDownSteps; ++s)
+            mfma8(acc, r[i][s], *reinterpret_cast<const uint4*>(src + s * 64 + g * 16));
+        f32x4 lo;
+#pragma unroll
+        for(int q = 0; q < 4; ++q)
+            lo[q] = __shfl_down(acc[q], 1);
+        if(store)
+        {
+            const float scq[4] = {sc[i].x, sc[i].y, sc[i].z, sc[i].w};
+            uint32_t v[4];
+#pragma unroll
+            for(int q = 0; q < 4; ++q)
+                v[q] = bf16_rne((((acc[q] + lo[q] * 0.0625f) * S) * scq[q]) * tws);
+            *reinterpret_cast<uint2*>(terms + size_t(p) * kHidden + 16 * (t0 + i) + 4 * g) =
+                make_uint2(v[0] | (v[1] << 16), v[2] | (v[3] << 16));
+        }
+    }
+#endif
+}
+
+// grid (T, kHidden / 512) x 256: each token's seven terms, in route order; a dropped route adds 0
+__global__ __launch_bounds__(256) void moe_smallbatch_sum_kernel(const uint16_t* __restrict__ terms,
+                                                                 const int* __restrict__ grp,
+                                                                 uint16_t* __restrict__ out)
+{
+#if defined(__gfx942__)
+    const int t = blockIdx.x, c = blockIdx.y * 512 + 2 * threadIdx.x;
+    float o0 = 0.f, o1 = 0.f;
+#pragma unroll
+    for(int r = 0; r < kTopk; ++r)
+    {
+        const int p    = t * kTopk + r;
+        const uint32_t v = grp[sb_valid(p)] ? *reinterpret_cast<const uint32_t*>(terms + size_t(p) * kHidden + c) : 0u;
+        o0 += __uint_as_float(v << 16);
+        o1 += __uint_as_float(v & 0xffff0000u);
+    }
+    *reinterpret_cast<uint32_t*>(out + size_t(t) * kHidden + c) = bf16_rne(o0) | (bf16_rne(o1) << 16);
+#endif
+}
+
 bool aligned16(const aiter_tensor_t& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0; }
 
 void check_shapes(const aiter_tensor_t& ids, const char* fn)
@@ -347,7 +697,154 @@ void check_shapes(const aiter_tensor_t& ids, const char* fn)
                 " contiguous int32");
 }
 
+int64_t sb_tokens(const aiter_tensor_t& t, int64_t row, const char* fn, const char* name)
+{
+    AITER_CHECK(get_device_gfx() == "gfx942", fn, " runs on gfx942 only");
+    AITER_CHECK(t.is_contiguous() && t.dim() == 2 && t.size(1) == row && t.size(0) >= 2 &&
+                    t.size(0) <= kSbMaxTokens,
+                fn,
+                " ",
+                name,
+                " must be contiguous [T, ",
+                row,
+                "] with 2 <= T <= ",
+                kSbMaxTokens);
+    return t.size(0);
+}
+
+void sb_check(bool ok, const char* fn, const char* what) { AITER_CHECK(ok, fn, " ", what); }
+
 } // namespace
+
+void moe_smallbatch_gfx942_prep(aiter_tensor_t& xs,
+                                aiter_tensor_t& xscale,
+                                aiter_tensor_t& grp,
+                                const aiter_tensor_t& x,
+                                const aiter_tensor_t& topk_ids,
+                                const aiter_tensor_t& count,
+                                bool has_count)
+{
+    const int64_t T = sb_tokens(x, kHidden, __func__, "x");
+    sb_check(x.dtype() == AITER_DTYPE_bf16 && aligned16(x), __func__, "x must be 16-byte aligned bf16");
+    sb_check(sb_tokens(topk_ids, kTopk, __func__, "topk_ids") == T && topk_ids.dtype() == AITER_DTYPE_i32,
+             __func__,
+             "topk_ids must be int32 [T, 7]");
+    sb_check(xs.dtype() == AITER_DTYPE_u8 && xs.is_contiguous() && xs.numel() == size_t(T) * 2 * kHidden &&
+                 aligned16(xs),
+             __func__,
+             "xs must be a contiguous, 16-byte aligned uint8 [T, 2, 5120]");
+    sb_check(xscale.dtype() == AITER_DTYPE_fp32 && xscale.is_contiguous() && xscale.numel() == size_t(T),
+             __func__,
+             "xscale must be a contiguous fp32 [T]");
+    sb_check(grp.dtype() == AITER_DTYPE_i32 && grp.is_contiguous() && grp.numel() == size_t(kSbGroupInts),
+             __func__,
+             "grp must be the contiguous int32 grouping buffer");
+    sb_check(!has_count || (count.dtype() == AITER_DTYPE_i32 && count.numel() >= 1), __func__, "count must hold an int32");
+    HipDeviceGuard device_guard(x.device_id);
+    moe_smallbatch_prep_kernel<<<dim3(T + 1), dim3(256), 0, aiter::getCurrentHIPStream()>>>(
+        static_cast<const uint16_t*>(x.data_ptr()),
+        static_cast<const int*>(topk_ids.data_ptr()),
+        static_cast<const int*>(count.data_ptr()),
+        has_count,
+        int(T),
+        static_cast<uint8_t*>(xs.data_ptr()),
+        static_cast<float*>(xscale.data_ptr()),
+        static_cast<int*>(grp.data_ptr()));
+    HIP_CALL_LAUNCH(hipGetLastError());
+}
+
+void moe_smallbatch_gfx942_gateup(aiter_tensor_t& act,
+                                  const aiter_tensor_t& xs,
+                                  const aiter_tensor_t& xscale,
+                                  const aiter_tensor_t& grp,
+                                  const aiter_tensor_t& w1,
+                                  const aiter_tensor_t& w1_scale,
+                                  double limit)
+{
+    sb_check(get_device_gfx() == "gfx942", __func__, "runs on gfx942 only");
+    sb_check(act.dtype() == AITER_DTYPE_bf16 && act.is_contiguous() && act.dim() == 2 && act.size(1) == kInter &&
+                 act.size(0) % kTopk == 0 && act.size(0) >= 2 * kTopk && act.size(0) <= kSbMaxPairs,
+             __func__,
+             "act must be a contiguous bf16 [7 T, 576] with 2 <= T <= 16");
+    const int64_t T = act.size(0) / kTopk;
+    sb_check(xs.dtype() == AITER_DTYPE_u8 && xs.numel() == size_t(T) * 2 * kHidden && aligned16(xs),
+             __func__,
+             "xs must be the prep's uint8 [T, 2, 5120]");
+    sb_check(xscale.dtype() == AITER_DTYPE_fp32 && xscale.numel() == size_t(T), __func__, "xscale must be fp32 [T]");
+    sb_check(grp.dtype() == AITER_DTYPE_i32 && grp.numel() == size_t(kSbGroupInts), __func__, "grp must be the prep's");
+    sb_check(w1.dtype() == AITER_DTYPE_fp8 && w1.is_contiguous() && w1.dim() == 3 && w1.size(0) == kExperts &&
+                 w1.size(1) == kGateUp && w1.size(2) == kHidden && aligned16(w1),
+             __func__,
+             "w1 must be a contiguous preshuffled fp8 [385, 1152, 5120]");
+    sb_check(w1_scale.dtype() == AITER_DTYPE_fp32 && w1_scale.is_contiguous() &&
+                 w1_scale.numel() == size_t(kExperts) * kGateUp,
+             __func__,
+             "w1_scale must be a contiguous fp32 per-row scale");
+    HipDeviceGuard device_guard(act.device_id);
+    moe_smallbatch_gateup_kernel<<<dim3(4 * get_num_cu_func()), dim3(256), 0, aiter::getCurrentHIPStream()>>>(
+        static_cast<const uint8_t*>(xs.data_ptr()),
+        static_cast<const float*>(xscale.data_ptr()),
+        static_cast<const uint8_t*>(w1.data_ptr()),
+        static_cast<const float*>(w1_scale.data_ptr()),
+        static_cast<const int*>(grp.data_ptr()),
+        static_cast<uint16_t*>(act.data_ptr()),
+        static_cast<float>(limit));
+    HIP_CALL_LAUNCH(hipGetLastError());
+}
+
+void moe_smallbatch_gfx942_down(aiter_tensor_t& terms,
+                                const aiter_tensor_t& act,
+                                const aiter_tensor_t& grp,
+                                const aiter_tensor_t& w2,
+                                const aiter_tensor_t& w2_scale,
+                                const aiter_tensor_t& topk_weight)
+{
+    const int64_t T = sb_tokens(topk_weight, kTopk, __func__, "topk_weight");
+    sb_check(topk_weight.dtype() == AITER_DTYPE_fp32, __func__, "topk_weight must be fp32 [T, 7]");
+    sb_check(terms.dtype() == AITER_DTYPE_bf16 && terms.is_contiguous() &&
+                 terms.numel() == size_t(T) * kTopk * kHidden && aligned16(terms),
+             __func__,
+             "terms must be a contiguous, 16-byte aligned bf16 [7 T, 5120]");
+    sb_check(act.dtype() == AITER_DTYPE_bf16 && act.is_contiguous() && act.numel() == size_t(T) * kTopk * kInter &&
+                 aligned16(act),
+             __func__,
+             "act must be a contiguous, 16-byte aligned bf16 [7 T, 576]");
+    sb_check(grp.dtype() == AITER_DTYPE_i32 && grp.numel() == size_t(kSbGroupInts), __func__, "grp must be the prep's");
+    sb_check(w2.dtype() == AITER_DTYPE_fp8 && w2.is_contiguous() && w2.dim() == 3 && w2.size(0) == kExperts &&
+                 w2.size(1) == kHidden && w2.size(2) == kInter && aligned16(w2),
+             __func__,
+             "w2 must be a contiguous preshuffled fp8 [385, 5120, 576]");
+    sb_check(w2_scale.dtype() == AITER_DTYPE_fp32 && w2_scale.is_contiguous() &&
+                 w2_scale.numel() == size_t(kExperts) * kHidden && aligned16(w2_scale),
+             __func__,
+             "w2_scale must be a contiguous, 16-byte aligned fp32 per-row scale");
+    HipDeviceGuard device_guard(terms.device_id);
+    moe_smallbatch_down_kernel<<<dim3(kHidden / kSbCols, T * kTopk), dim3(256), 0, aiter::getCurrentHIPStream()>>>(
+        static_cast<const uint16_t*>(act.data_ptr()),
+        static_cast<const uint8_t*>(w2.data_ptr()),
+        static_cast<const float*>(w2_scale.data_ptr()),
+        static_cast<const int*>(grp.data_ptr()),
+        static_cast<const float*>(topk_weight.data_ptr()),
+        static_cast<uint16_t*>(terms.data_ptr()));
+    HIP_CALL_LAUNCH(hipGetLastError());
+}
+
+void moe_smallbatch_gfx942_sum(aiter_tensor_t& out, const aiter_tensor_t& terms, const aiter_tensor_t& grp)
+{
+    const int64_t T = sb_tokens(out, kHidden, __func__, "out");
+    sb_check(out.dtype() == AITER_DTYPE_bf16 && aligned16(out), __func__, "out must be 16-byte aligned bf16 [T, 5120]");
+    sb_check(terms.dtype() == AITER_DTYPE_bf16 && terms.is_contiguous() &&
+                 terms.numel() == size_t(T) * kTopk * kHidden && aligned16(terms),
+             __func__,
+             "terms must be the down's bf16 [7 T, 5120]");
+    sb_check(grp.dtype() == AITER_DTYPE_i32 && grp.numel() == size_t(kSbGroupInts), __func__, "grp must be the prep's");
+    HipDeviceGuard device_guard(out.device_id);
+    moe_smallbatch_sum_kernel<<<dim3(T, kHidden / 512), dim3(256), 0, aiter::getCurrentHIPStream()>>>(
+        static_cast<const uint16_t*>(terms.data_ptr()),
+        static_cast<const int*>(grp.data_ptr()),
+        static_cast<uint16_t*>(out.data_ptr()));
+    HIP_CALL_LAUNCH(hipGetLastError());
+}
 
 void moe_batch1_gfx942_gateup(aiter_tensor_t& act,
                               const aiter_tensor_t& x,

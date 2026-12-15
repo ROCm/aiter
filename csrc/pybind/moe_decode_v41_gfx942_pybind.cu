@@ -29,4 +29,35 @@ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
           py::arg("topk_weight"),
           py::arg("count"),
           py::arg("has_count"));
+    m.def("moe_smallbatch_gfx942_prep",
+          &aiter::moe_smallbatch_gfx942_prep,
+          py::arg("xs"),
+          py::arg("xscale"),
+          py::arg("grp"),
+          py::arg("x"),
+          py::arg("topk_ids"),
+          py::arg("count"),
+          py::arg("has_count"));
+    m.def("moe_smallbatch_gfx942_gateup",
+          &aiter::moe_smallbatch_gfx942_gateup,
+          py::arg("act"),
+          py::arg("xs"),
+          py::arg("xscale"),
+          py::arg("grp"),
+          py::arg("w1"),
+          py::arg("w1_scale"),
+          py::arg("limit"));
+    m.def("moe_smallbatch_gfx942_down",
+          &aiter::moe_smallbatch_gfx942_down,
+          py::arg("terms"),
+          py::arg("act"),
+          py::arg("grp"),
+          py::arg("w2"),
+          py::arg("w2_scale"),
+          py::arg("topk_weight"));
+    m.def("moe_smallbatch_gfx942_sum",
+          &aiter::moe_smallbatch_gfx942_sum,
+          py::arg("out"),
+          py::arg("terms"),
+          py::arg("grp"));
 }

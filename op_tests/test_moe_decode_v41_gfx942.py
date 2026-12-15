@@ -14,9 +14,12 @@ from aiter import ActivationType, QuantType, dtypes, get_gfx
 from aiter.ops.flydsl import fused_moe_gfx942
 from aiter.ops.moe_decode_v41_gfx942 import (
     MOE_BATCH1_GFX942_SHAPE,
+    MOE_SMALLBATCH_GFX942_MAX_TOKENS,
     _gateup,
     moe_batch1_gfx942,
     moe_batch1_gfx942_supported,
+    moe_smallbatch_gfx942,
+    moe_smallbatch_gfx942_supported,
 )
 from aiter.ops.shuffle import shuffle_weight
 
@@ -219,6 +222,126 @@ def test_refuses_what_it_cannot_run():
     assert not supported(topk_ids=ids[:, :6].contiguous())
     assert not supported(topk_weight=tw.to(dtypes.bf16))
     assert not supported(w2_scale=None)
+    assert not supported(swiglu_limit=None)
+
+
+def make_tokens(seed, tokens, pool=EXPERTS - 1):
+    """`tokens` decode tokens routed to 6 of the first `pool` experts each, plus
+    the shared one."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    ids = [
+        torch.randperm(pool, generator=g)[: TOPK - 1].tolist() + [EXPERTS - 1]
+        for _ in range(tokens)
+    ]
+    tw = torch.cat(
+        (torch.rand(tokens, TOPK - 1, generator=g), torch.ones(tokens, 1)), 1
+    )
+    x = (torch.randn(tokens, HIDDEN, generator=g) * 2).to(dtypes.bf16)
+    return (
+        x.cuda(),
+        torch.tensor(ids, dtype=dtypes.i32, device="cuda"),
+        tw.to(dtypes.fp32).cuda(),
+    )
+
+
+def run_small(x, ids, tw, count=None):
+    (w1, w2), (_, w1s, _, w2s) = weights()
+    return moe_smallbatch_gfx942(x, w1, w2, tw, ids, w1s, w2s, LIMIT, count)
+
+
+def run_each(x, ids, tw):
+    """Each token through the one-token kernels."""
+    return torch.cat(
+        [run(x[t : t + 1], ids[t : t + 1], tw[t : t + 1]) for t in range(x.shape[0])]
+    )
+
+
+@requires_gfx942
+@pytest.mark.parametrize("tokens", [2, 5, 16])
+@pytest.mark.parametrize("pool", [EXPERTS - 1, 16])
+def test_small_batch_rows_have_the_batch1_bits(tokens, pool):
+    """2 to 16 tokens: every row has the bits the one-token kernels give that
+    token, so a token's output does not depend on the batch around it. A pool of
+    16 experts gives experts with more than one item."""
+    x, ids, tw = make_tokens(10 + tokens, tokens, pool)
+    (w1, w2), (_, w1s, _, w2s) = weights()
+    out = run_small(x, ids, tw)
+    assert torch.equal(out, run_each(x, ids, tw))
+    assert all(torch.equal(run_small(x, ids, tw), out) for _ in range(3))
+    dispatched = fused_moe_gfx942.run_flydsl_moe_gfx942(
+        x,
+        w1,
+        w2,
+        tw,
+        ids,
+        ActivationType.Silu,
+        QuantType.per_Token,
+        w1s,
+        w2s,
+        None,
+        None,
+        0,
+        fused_moe_gfx942.default_config(tokens),
+        LIMIT,
+    )
+    assert torch.equal(dispatched, out)
+
+
+@requires_gfx942
+def test_small_batch_count_pads_and_graph_replay():
+    """Rows at and past the count come out zero and read no weight; a -1 route
+    is a zero weight; a captured graph replays the eager result."""
+    x, ids, tw = make_tokens(20, 8)
+    out = run_small(x, ids, tw)
+    five = torch.tensor([5], dtype=dtypes.i32, device="cuda")
+    ids_past = ids.clone()
+    ids_past[5:] = EXPERTS
+    counted = run_small(x, ids_past, tw, five)
+    assert torch.equal(counted[:5], out[:5]) and not counted[5:].any()
+    pad_ids, zero_tw = ids.clone(), tw.clone()
+    pad_ids[3, 1], zero_tw[3, 1] = -1, 0.0
+    assert torch.equal(run_small(x, pad_ids, tw), run_small(x, ids, zero_tw))
+    graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        run_small(x, ids, tw)
+    torch.cuda.current_stream().wait_stream(stream)
+    with torch.cuda.graph(graph):
+        captured = run_small(x, ids, tw)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, out)
+
+
+@requires_gfx942
+def test_small_batch_refuses_what_it_cannot_run():
+    x, ids, tw = make_tokens(30, 4)
+    (w1, w2), (_, w1s, _, w2s) = weights()
+
+    def supported(**change):
+        args = {
+            "hidden_states": x,
+            "w1": w1,
+            "w2": w2,
+            "w1_scale": w1s,
+            "w2_scale": w2s,
+            "topk_ids": ids,
+            "topk_weight": tw,
+            "swiglu_limit": LIMIT,
+        }
+        return moe_smallbatch_gfx942_supported(**{**args, **change})
+
+    big = MOE_SMALLBATCH_GFX942_MAX_TOKENS + 1
+    assert supported()
+    assert not supported(hidden_states=x[:1], topk_ids=ids[:1], topk_weight=tw[:1])
+    assert not supported(
+        hidden_states=x[:1].expand(big, -1).contiguous(),
+        topk_ids=ids[:1].expand(big, -1).contiguous(),
+        topk_weight=tw[:1].expand(big, -1).contiguous(),
+    )
+    assert not supported(hidden_states=x.half())
+    assert not supported(topk_ids=ids[:, :6].contiguous())
+    assert not supported(topk_weight=tw[:3])
+    assert not supported(w1=w1[:-1])
     assert not supported(swiglu_limit=None)
 
 
