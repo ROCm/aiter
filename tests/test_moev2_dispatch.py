@@ -4703,7 +4703,7 @@ def test_a_whole_graph_request_carries_the_output_buffer_like_legacy(monkeypatch
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(local, "get_cu_num", lambda: 256)
     row = {"kernelName1": "impl__fake__cfg", "kernelName2": "", "block_m": 32}
-    monkeypatch.setattr(tuned, "lookup", lambda problem: row)
+    _patch_lookup(monkeypatch, lambda problem: row)
     call = _per_tensor_op_call()
     call["output"] = torch.empty(2, 64, dtype=dtypes.bf16)
     assert a8w8_pt.PATH.run(call) is call["output"]
