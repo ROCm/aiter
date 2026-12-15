@@ -29,7 +29,9 @@ This is the naive revision, a base to optimize from:
   * V stays row-major in LDS; a V^T operand is 4 ds_read_b64_tr_b8;
   * the grid is (head, q tile, batch) with the kv head fastest and the last q tile
     first: an XCD has few kv heads in its L2 and the longest workgroups start first;
-  * online softmax in base 2, a mask test for each score.
+  * online softmax in base 2. The key tiles that every row of the workgroup sees
+    whole run first, with no mask; the tiles on a mask edge run after them, with a
+    mask test for each score.
 """
 
 import functools
@@ -321,11 +323,32 @@ def build_fp8_pertensor_fwd(
                 q_last = imin(q0 + BLOCK_M, q_len) - 1
                 kv_hi = imax(imin(q_last + mx, kv_len), fx.Int32(0))
                 kv_lo = imin(imax(q0 - my + 1, fx.Int32(0)), kv_hi)
+                # Keys that every row of the workgroup sees: from the window start of
+                # the last row to the end of the first row.
+                all_lo = imax(q_last - my + 1, fx.Int32(0))
+                all_hi = imax(imin(q0 + mx, kv_len), fx.Int32(0))
             else:
                 kv_hi = kv_len
                 kv_lo = fx.Int32(0)
+                all_lo = fx.Int32(0)
+                all_hi = kv_len
             tile_lo = kv_lo // BLOCK_N
             tile_hi = (kv_hi + BLOCK_N - 1) // BLOCK_N
+            # Key tiles [whole_lo, whole_hi) are inside those keys and need no mask. They
+            # run first; the tiles on a mask edge (before them, then after them) run last.
+            whole_lo = imin(imax((all_lo + BLOCK_N - 1) // BLOCK_N, tile_lo), tile_hi)
+            whole_hi = imax(imin(all_hi // BLOCK_N, tile_hi), whole_lo)
+            n_tiles = tile_hi - tile_lo
+            n_whole = whole_hi - whole_lo
+            n_before = whole_lo - tile_lo
+
+            def tile_at(step):
+                """Key tile of a step of the two loops."""
+                j = step - n_whole
+                edge = fx.Int32(
+                    (j < n_before).select(tile_lo + j, whole_hi + j - n_before)
+                )
+                return fx.Int32((step < n_whole).select(whole_lo + step, edge))
 
             def issue_kv(lds_buf, base, strides, kv0, chunks, period, dim, loads):
                 """Async DMA of one K or V tile to LDS. A row after kv_len repeats the last
@@ -411,18 +434,18 @@ def build_fp8_pertensor_fwd(
                 m_init = neg_inf
                 l_init = f_zero
 
-            # No key tile (kv_len can be 0): nothing to load, the loop does not run.
-            if tile_lo < tile_hi:
-                issue_k(tile_lo * BLOCK_N)
+            # No key tile (kv_len can be 0): nothing to load, the loops do not run.
+            if n_tiles > 0:
+                issue_k(tile_at(fx.Int32(0)) * BLOCK_N)
 
-            init = [m_init, l_init] + [zero4 for _ in range_constexpr(DV_TILES)]
-            for t, state in range(tile_lo, tile_hi, fx.Int32(1), init=init):
+            def tile_step(state, step, with_mask):
                 m_old = fx.Float32(state[0])
                 l_old = fx.Float32(state[1])
                 o_acc = [Vec(state[2 + i]) for i in range_constexpr(DV_TILES)]
-                kv0 = fx.Int32(t) * BLOCK_N
-                # The last tile loads its K again: no branch around the prefetch.
-                kv_next = imin(fx.Int32(t) + 1, tile_hi - 1) * BLOCK_N
+                step = fx.Int32(step)
+                kv0 = tile_at(step) * BLOCK_N
+                # The last step loads its K again: no branch around the prefetch.
+                kv_next = tile_at(imin(step + 1, n_tiles - 1)) * BLOCK_N
 
                 # K(t) is in LDS for every wave, and every wave is done with V(t - 1).
                 rocdl.wait_asyncmark(0)
@@ -442,7 +465,6 @@ def build_fp8_pertensor_fwd(
                         )
                         s = mfma(k_a, q_frag[ks], s)
                     for i in range_constexpr(4):
-                        key = kv0 + g * 4 + (j * 16 + i)
                         if const_expr(SOFT_CAP):
                             z = fx.Float32(logits_soft_cap) * fx.tanh(
                                 s[i] * (scale * fx.Float32(1.0 / logits_soft_cap))
@@ -450,11 +472,14 @@ def build_fp8_pertensor_fwd(
                             xl = z * fx.Float32(LOG2E)
                         else:
                             xl = s[i] * c_scale
-                        if const_expr(masked):
-                            vis = (key >= x_start) & (key < x_end)
-                        else:
-                            vis = key < kv_len
-                        x.append(fx.Float32(vis.select(xl, neg_inf)))
+                        if const_expr(with_mask):
+                            key = kv0 + g * 4 + (j * 16 + i)
+                            if const_expr(masked):
+                                vis = (key >= x_start) & (key < x_end)
+                            else:
+                                vis = key < kv_len
+                            xl = vis.select(xl, neg_inf)
+                        x.append(fx.Float32(xl))
 
                 # Every wave is done with K(t): K(t + 1) lands during the softmax and PV.
                 wave_barrier()
@@ -491,9 +516,16 @@ def build_fp8_pertensor_fwd(
                     )
                     o_acc[dt] = mfma(v_a, p_b, o_acc[dt] * alpha4)
 
-                results = yield [m_new, l_new] + o_acc
+                return [m_new, l_new] + o_acc
 
-            # The K load that the last tile issued is still in flight.
+            init = [m_init, l_init] + [zero4 for _ in range_constexpr(DV_TILES)]
+            for step, state in range(fx.Int32(0), n_whole, fx.Int32(1), init=init):
+                mid = yield tile_step(state, step, False)
+            init_edge = [mid[i] for i in range_constexpr(len(init))]
+            for step, state in range(n_whole, n_tiles, fx.Int32(1), init=init_edge):
+                results = yield tile_step(state, step, True)
+
+            # The K load that the last step issued is still in flight.
             rocdl.wait_asyncmark(0)
             m_fin = fx.Float32(results[0])
             l_sum = fx.Float32(results[1])
