@@ -49,9 +49,10 @@ class FusedARAttnRes(FlyAR2Stage):
                 )
             slots[int(nwg)] = len(slots)
         gb = slots[int(nwg)]
+        # one build per (H, nvb, launch): the token count M is a launch argument, so a new prompt length
+        # does not build again (the kernel reads only base addresses and the strides passed in)
         key = (
             "fused",
-            M,
             H,
             bank.shape[1],
             int(nwg),
@@ -73,6 +74,7 @@ class FusedARAttnRes(FlyAR2Stage):
             pout,
             bank.stride(0),
             bank.stride(1),
+            M,
             inp,
             out,  # unused workspace argument
             current_stream_arg(inp.device),
@@ -81,7 +83,6 @@ class FusedARAttnRes(FlyAR2Stage):
             with compile_hints(wpe):
                 self._launch[key] = flyc.compile(
                     build(
-                        M,
                         H,
                         bank.shape[1],
                         nwg,

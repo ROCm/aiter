@@ -73,8 +73,7 @@ def knob_tag(kn):
     return "".join(f"_{k}{int(kn[k])}" for k in KNOBS if int(kn.get(k, 0)))
 
 
-def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar=0):
-    M = int(M)
+def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar=0):
     H = int(H)
     nvb = int(nvb)
     NWG = int(nwg)
@@ -104,19 +103,12 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     THREADS = NWAVES * WAVE
     TNUM = THREADS // WORLD_
     A_TOTAL = H // ATOM
-    NPACKS = M * A_TOTAL
-    assert M % WORLD_ == 0
     assert THREADS % WORLD_ == 0
     assert NWG <= 1024, "per-block flag slots"
-    PART = NPACKS // WORLD_
-    MR = M // WORLD_  # rows owned per rank
-    START = RANK * PART
     STRIDE = NWG * TNUM
-    ITER = (PART + STRIDE - 1) // STRIDE
     APT = (A_TOTAL + THREADS - 1) // THREADS
     TAIL = A_TOTAL % THREADS != 0
     ROW_I32 = H // 2
-    TURNS = (M + NWG - 1) // NWG
     INV_H = 1.0 / H
     PF = 2 if APT <= 4 else 1
     NSLOT = 2
@@ -126,7 +118,8 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
     ODD = NSUM % 2 == 1
     EPS = float(eps)
     OUT_EPS = float(out_eps)
-    name = f"fused_ar_attnres_m{M}_v{nvb}_g{NWG}_w{NWAVES}_r{RANK}"
+    # the token count is a launch argument, so one build serves every M (M % WORLD == 0, checked by the host)
+    name = f"fused_ar_attnres_v{nvb}_g{NWG}_w{NWAVES}_r{RANK}"
     if WORLD_ != 8:
         name += f"_W{WORLD_}"
     name += knob_tag(kn)
@@ -151,11 +144,20 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         pout_ptr: fx.Tensor,
         bank_stride_t: Int32,
         bank_stride_b: Int32,
+        m_rows: Int32,
         x_ptr: fx.Tensor,
         ws_ptr: fx.Tensor,
     ):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
+        # sizes from the token count M (a launch argument): rows owned per rank, packs per rank's part, its first
+        # pack, reduce-scatter iterations, phase-2 turns
+        M_ = fx.Int32(m_rows)
+        MR_ = M_ // fx.Int32(WORLD_)
+        PART_ = MR_ * fx.Int32(A_TOTAL)
+        START_ = fx.Int32(RANK) * PART_
+        ITER_ = (PART_ + fx.Int32(STRIDE - 1)) // fx.Int32(STRIDE)
+        TURNS_ = (M_ + fx.Int32(NWG - 1)) // fx.Int32(NWG)
         warp_id = tid // fx.Int32(TNUM)
         lane = tid % fx.Int32(TNUM)
         wave = tid // fx.Int32(WAVE)
@@ -185,14 +187,14 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 1
             )
             CQ_STRIDE = RSW * TNUM
-            CQ_ITER = (PART + CQ_STRIDE - 1) // CQ_STRIDE
-            CQ_IPQ = (CQ_ITER + CPQ - 1) // CPQ
-            CQ_CHL = CQ_IPQ * CQ_STRIDE  # packs per chunk per owner
+            CQ_ITER = (PART_ + fx.Int32(CQ_STRIDE - 1)) // fx.Int32(CQ_STRIDE)
+            CQ_IPQ = (CQ_ITER + fx.Int32(CPQ - 1)) // fx.Int32(CPQ)
+            CQ_CHL = CQ_IPQ * fx.Int32(CQ_STRIDE)  # packs per chunk per owner
             CQ_NH = NWG - RSW
             CQ_U = 4
-            CQ_TRIPS = ((WORLD_ - 1) * CQ_CHL + CQ_NH * THREADS * CQ_U - 1) // (
-                CQ_NH * THREADS * CQ_U
-            )
+            CQ_TRIPS = (
+                fx.Int32(WORLD_ - 1) * CQ_CHL + fx.Int32(CQ_NH * THREADS * CQ_U - 1)
+            ) // fx.Int32(CQ_NH * THREADS * CQ_U)
             cq_x = buf_base_i64(x_ptr)
             cq_in = _buffer_load(it_tab, fx.Int32(RANK), 1, fx.Int64)[0]
             # the bid >= 0 / bid < 0 terms tell LLVM bid is non-negative: unsigned compares, no sign extension
@@ -203,7 +205,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                 cq = fx.Int32(0)
                 while cq < fx.Int32(CPQ):
                     ctr = fx.Int32(0)
-                    while ctr < fx.Int32(CQ_TRIPS):
+                    while ctr < CQ_TRIPS:
                         cgi = []
                         cvv = []
                         for u in range_constexpr(CQ_U):
@@ -211,11 +213,17 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                                 (ctr * fx.Int32(CQ_U) + fx.Int32(u)) * fx.Int32(CQ_NH)
                                 + cq_h
                             ) * fx.Int32(THREADS) + tid
-                            jo = item // fx.Int32(CQ_CHL)
-                            po = cq * fx.Int32(CQ_CHL) + (item - jo * fx.Int32(CQ_CHL))
-                            okc = (jo < fx.Int32(WORLD_ - 1)) & (po < fx.Int32(PART))
+                            # item // CQ_CHL by compares: a vector division by a runtime value is long, and
+                            # jo >= WORLD - 1 only has to mean "past the last owner"
+                            jo = fx.Int32(0)
+                            for k in range_constexpr(1, WORLD_):
+                                jo = jo + (item >= CQ_CHL * fx.Int32(k)).select(
+                                    fx.Int32(1), fx.Int32(0)
+                                )
+                            po = cq * CQ_CHL + (item - jo * CQ_CHL)
+                            okc = (jo < fx.Int32(WORLD_ - 1)) & (po < PART_)
                             owc = (fx.Int32(RANK + 1) + jo) % fx.Int32(WORLD_)
-                            gpc = okc.select(owc * fx.Int32(PART) + po, fx.Int32(0))
+                            gpc = okc.select(owc * PART_ + po, fx.Int32(0))
                             cgi.append((gpc, okc))
                             cvv.append(_ld16(cq_x, gpc))
                         for u in range_constexpr(CQ_U):
@@ -284,18 +292,18 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         # ---- phase 1: reduce-scatter (main's stage 1) ----
         if const_expr(RSW != NWG):
             STRIDE_R = RSW * TNUM
-            ITER_R = (PART + STRIDE_R - 1) // STRIDE_R
+            ITER_R = (PART_ + fx.Int32(STRIDE_R - 1)) // fx.Int32(STRIDE_R)
             if (bid >= fx.Int32(0)) & (bid < fx.Int32(RSW)):  # bid >= 0: see cq_iscp
                 itw = fx.Int32(0)
-                while itw < fx.Int32(ITER_R):
+                while itw < ITER_R:
                     if const_expr(CPQ):  # noqa: SIM102
-                        if itw % fx.Int32(CQ_IPQ) == fx.Int32(0):
+                        if itw % CQ_IPQ == fx.Int32(0):
                             # the peers' chunk itw // CQ_IPQ of this rank's part is in their registered buffers
                             if tid < fx.Int32(WORLD_) and tid != fx.Int32(RANK):
                                 C.spin_until_ge_i32_system(
                                     faddr(
                                         fx.Int32(CHF_OFF + GB * CHQ_MAX * WORLD)
-                                        + (itw // fx.Int32(CQ_IPQ)) * fx.Int32(WORLD)
+                                        + (itw // CQ_IPQ) * fx.Int32(WORLD)
                                         + tid
                                     ),
                                     cq_ep,
@@ -303,13 +311,10 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                                 )
                             rocdl.s_barrier()
                     idxw = (
-                        fx.Int32(START)
-                        + bid * fx.Int32(TNUM)
-                        + lane
-                        + itw * fx.Int32(STRIDE_R)
+                        START_ + bid * fx.Int32(TNUM) + lane + itw * fx.Int32(STRIDE_R)
                     )
-                    livew = idxw < fx.Int32(START + PART)
-                    vw = _ld16(src_in, livew.select(idxw, fx.Int32(START)))
+                    livew = idxw < (START_ + PART_)
+                    vw = _ld16(src_in, livew.select(idxw, START_))
                     for e in range_constexpr(4):
                         fx.ptr_store(
                             vw[e], sh + fx.Int64(tid * fx.Int32(4) + fx.Int32(e))
@@ -338,23 +343,16 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                                 )
                             )
                         if livew:
-                            _st16(
-                                my_tmp, idxw - fx.Int32(START), atom_f32_to_bf16(accw)
-                            )
+                            _st16(my_tmp, idxw - START_, atom_f32_to_bf16(accw))
                     rocdl.s_waitcnt(lgkmcnt=0)
                     rocdl.s_barrier()
                     itw = itw + fx.Int32(1)
         else:
             it = fx.Int32(0)
-            while it < fx.Int32(ITER):
-                idx = (
-                    fx.Int32(START)
-                    + bid * fx.Int32(TNUM)
-                    + lane
-                    + it * fx.Int32(STRIDE)
-                )
-                live = idx < fx.Int32(START + PART)
-                v = _ld16(src_in, live.select(idx, fx.Int32(START)))
+            while it < ITER_:
+                idx = START_ + bid * fx.Int32(TNUM) + lane + it * fx.Int32(STRIDE)
+                live = idx < (START_ + PART_)
+                v = _ld16(src_in, live.select(idx, START_))
                 for e in range_constexpr(4):
                     fx.ptr_store(v[e], sh + fx.Int64(tid * fx.Int32(4) + fx.Int32(e)))
                 rocdl.s_waitcnt(lgkmcnt=0)
@@ -381,7 +379,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                             )
                         )
                     if live:
-                        _st16(my_tmp, idx - fx.Int32(START), atom_f32_to_bf16(acc))
+                        _st16(my_tmp, idx - START_, atom_f32_to_bf16(acc))
                 rocdl.s_waitcnt(lgkmcnt=0)
                 rocdl.s_barrier()
                 it = it + fx.Int32(1)
@@ -400,17 +398,17 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         def phys(l):
             """logical row (the walk order) -> physical row; identity when row_map is off"""
             if const_expr(ROW_MAP == 1):
-                return (l + fx.Int32(RANK * MR)) % fx.Int32(M)
+                return (l + fx.Int32(RANK) * MR_) % M_
             if const_expr(ROW_MAP == 2):
-                return ((l + fx.Int32(RANK)) % fx.Int32(WORLD_)) * fx.Int32(
-                    MR
-                ) + l // fx.Int32(WORLD_)
+                return ((l + fx.Int32(RANK)) % fx.Int32(WORLD_)) * MR_ + l // fx.Int32(
+                    WORLD_
+                )
             if const_expr(ROW_MAP == 3):
                 # as 2, plus the turn l // NWG in the owner: with NWG % WORLD == 0 row_map=2 pins every workgroup to
                 # one owner (a quarter of them read only local S and idle at the end); this rotates it per turn
                 return (
                     (l + l // fx.Int32(NWG) + fx.Int32(RANK)) % fx.Int32(WORLD_)
-                ) * fx.Int32(MR) + l // fx.Int32(WORLD_)
+                ) * MR_ + l // fx.Int32(WORLD_)
             return l
 
         zero8 = fx.Vector.from_elements([fx.Float32(0.0)] * ATOM, fx.Float32)
@@ -545,9 +543,9 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             row = phys(lrow)
             rbase = row * fx.Int32(ROW_I32)
             bbase = row * fx.Int32(bank_stride_t)
-            owner = row // fx.Int32(MR)
+            owner = row // MR_
             s_base = _buffer_load(tt_tab, owner, 1, fx.Int64)[0]
-            s_row = (row - owner * fx.Int32(MR)) * fx.Int32(A_TOTAL)
+            s_row = (row - owner * MR_) * fx.Int32(A_TOTAL)
             # odd block-sum count per row: alternate the slot parity per turn (else the next row's first write
             # lands in the slot the last sum of this row is still being read from)
             sb = (turn % fx.Int32(2)) if ODD else None
@@ -628,7 +626,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             p2_done = faddr(fx.Int32(P2D_OFF + GB * 2 + 1))
             turn = fx.Int32(0)
             row = bid
-            while row < fx.Int32(M):
+            while row < M_:
                 p2_nx = fx.Int32(0)
                 if tid == fx.Int32(0):
                     p2_nx = fx.Int32(C.atomic_add_agent_one_as(p2_cnt, 1))
@@ -646,9 +644,9 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
                     C.store_i32_global_system_monotonic(p2_done, fx.Int32(0))
         else:
             turn = fx.Int32(0)
-            while turn < fx.Int32(TURNS):
+            while turn < TURNS_:
                 row = bid + turn * fx.Int32(NWG)
-                if row < fx.Int32(M):
+                if row < M_:
                     row_body(row, turn)
                 turn = turn + fx.Int32(1)
 
@@ -665,6 +663,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
         pout_ptr,
         bank_stride_t: Int32,
         bank_stride_b: Int32,
+        m_rows: Int32,
         x_ptr,
         ws_ptr,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
@@ -681,6 +680,7 @@ def build(M, H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, g
             pout_ptr,
             bank_stride_t,
             bank_stride_b,
+            m_rows,
             x_ptr,
             ws_ptr,
         ).launch(grid=(fx.Int64(NWG), 1, 1), block=(THREADS, 1, 1), stream=stream)
