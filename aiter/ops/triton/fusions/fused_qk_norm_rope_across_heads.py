@@ -50,10 +50,10 @@ def fused_qk_norm_rope_across_heads(
             can have a stride (for example a chunk of a fused QKV output); the
             last dim must be contiguous.
         k (torch.Tensor): (B, S_k, N) or (S_k, N), same dtype and N as q.
-        q_weight (torch.Tensor): RMS norm weight of q, N elements.
-        k_weight (torch.Tensor): RMS norm weight of k, N elements.
+        q_weight (torch.Tensor): Contiguous RMS norm weight of q, N elements.
+        k_weight (torch.Tensor): Contiguous RMS norm weight of k, N elements.
         eps (float): RMS norm epsilon.
-        head_dim (int): Elements per head. N must be a multiple of it.
+        head_dim (int): Positive even number of elements per head. Must divide N.
         cos (Optional[torch.Tensor]): RoPE table with S_q * head_dim elements,
             one row of head_dim per position, for example (1, S_q, 1, head_dim).
             Must be contiguous. Without cos and sin, only the norm runs.
@@ -83,10 +83,9 @@ def fused_qk_norm_rope_across_heads(
     for w, name in ((q_weight, "q_weight"), (k_weight, "k_weight")):
         assert w.numel() == N, f"{name} must have {N} elements, got {w.numel()}"
         assert w.device == q.device, f"{name} must be on the device of q"
-    q_weight = q_weight.contiguous()
-    k_weight = k_weight.contiguous()
+        assert w.is_contiguous(), f"{name} must be contiguous"
     assert (
-        N % head_dim == 0 and head_dim % 2 == 0
+        head_dim > 0 and head_dim % 2 == 0 and N % head_dim == 0
     ), f"N={N} must be a multiple of an even head_dim, got head_dim={head_dim}"
 
     use_rope = cos is not None
@@ -101,7 +100,9 @@ def fused_qk_norm_rope_across_heads(
         assert (
             cos.numel() == S_q * head_dim
         ), f"cos must have S_q * head_dim = {S_q * head_dim} elements, got {cos.numel()}"
-        assert cos.device == q.device, "cos and sin must be on the device of q"
+        assert (
+            cos.device == sin.device == q.device
+        ), "cos and sin must be on the device of q"
 
     _LOGGER.info(
         "FUSED_QK_NORM_ROPE_ACROSS_HEADS: q=%s k=%s head_dim=%d rope=%s",

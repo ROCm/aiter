@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""
-Benchmark for fused_qk_norm_rope_across_heads against the eager diffusers Wan
-ops and against aiter rms_norm + rope_cached_fwd.
-"""
+"""Benchmark the fused QK norm and RoPE op on Wan attention shapes."""
 
 import functools
 import sys
@@ -12,11 +9,10 @@ import sys
 import torch
 import triton
 
+from aiter import logger
 from aiter.ops.triton.fusions.fused_qk_norm_rope_across_heads import (
     fused_qk_norm_rope_across_heads,
 )
-from aiter.ops.triton.normalization.rmsnorm import rms_norm
-from aiter.ops.triton.rope.rope import RotateStyle, rope_cached_fwd
 from op_tests.op_benchmarks.triton.utils.argparse import (
     get_do_bench_graph_kwargs,
     get_parser,
@@ -32,7 +28,6 @@ from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
 )
 from op_tests.triton_tests.fusions.test_fused_qk_norm_rope_across_heads import (
     generate_qk_norm_rope_inputs,
-    torch_qk_norm_rope_ref,
 )
 
 arg_to_torch_dtype = {
@@ -41,7 +36,6 @@ arg_to_torch_dtype = {
     "fp32": torch.float32,
 }
 
-_PROVIDERS = ("triton", "eager", "aiter_unfused")
 _EPS = 1e-6
 # (S_q, S_k, heads, rope): Wan attn1 (self, norm + RoPE) and attn2 (cross, norm
 # only, 512 text tokens) of Wan2.1-1.3B (480p), Wan2.2-TI2V-5B and Wan2.1-14B (480p).
@@ -58,11 +52,12 @@ _WAN_SHAPES = [
 def get_benchmark_shapes(args):
     """Return [(S_q, S_k, heads, rope), ...] for the current CLI args."""
     if args.S_q:
-        return [(args.S_q, args.S_k or args.S_q, args.heads, int(not args.no_rope))]
+        S_k = args.S_q if args.S_k is None else args.S_k
+        return [(args.S_q, S_k, args.heads, int(not args.no_rope))]
     return _WAN_SHAPES
 
 
-def bench_fn_impl(S_q, S_k, heads, rope, provider, metric, args, bencher):
+def bench_fn_impl(S_q, S_k, heads, rope, metric, args, bencher):
     dtype = arg_to_torch_dtype[args.dtype]
     hd = args.head_dim
     _p_gen = functools.partial(
@@ -83,26 +78,8 @@ def bench_fn_impl(S_q, S_k, heads, rope, provider, metric, args, bencher):
     # q and k are read once and written once.
     mem = 2 * (S_q + S_k) * N * q.element_size()
 
-    if provider == "triton":
-
-        def _run(q, k, wq, wk, cos, sin):
-            fused_qk_norm_rope_across_heads(q, k, wq, wk, _EPS, hd, cos, sin)
-
-    elif provider == "eager":
-
-        def _run(q, k, wq, wk, cos, sin):
-            torch_qk_norm_rope_ref(q, k, wq, wk, _EPS, hd, cos, sin)
-
-    else:
-
-        def _run(q, k, wq, wk, cos, sin):
-            qn = rms_norm(q.view(S_q, N), wq, _EPS)
-            kn = rms_norm(k.view(S_k, N), wk, _EPS)
-            if rope:
-                cs, sn = cos.view(S_q, 1, 1, hd), sin.view(S_q, 1, 1, hd)
-                gptj = RotateStyle.GPTJ
-                rope_cached_fwd(qn.view(S_q, 1, heads, hd), cs, sn, gptj, False, False)
-                rope_cached_fwd(kn.view(S_k, 1, heads, hd), cs, sn, gptj, False, False)
+    def _run(q, k, wq, wk, cos, sin):
+        fused_qk_norm_rope_across_heads(q, k, wq, wk, _EPS, hd, cos, sin)
 
     ms = bencher.bench(_run)
     if metric == "time":
@@ -113,9 +90,8 @@ def bench_fn_impl(S_q, S_k, heads, rope, provider, metric, args, bencher):
 
 
 def run_benchmark(args):
-    providers = _PROVIDERS if args.provider == "all" else (args.provider,)
     metrics = ("time", "bandwidth") if args.metric == "all" else (args.metric,)
-    line_vals = [f"{p}_{m}" for m in metrics for p in providers]
+    line_vals = [f"triton_{m}" for m in metrics]
 
     benchmark = triton.testing.Benchmark(
         x_names=["S_q", "S_k", "heads", "rope"],
@@ -123,8 +99,7 @@ def run_benchmark(args):
         line_arg="provider",
         line_vals=line_vals,
         line_names=line_vals,
-        styles=[("red", "-"), ("blue", "-"), ("green", "-"), ("yellow", "-")]
-        * ((len(line_vals) + 3) // 4),
+        styles=[("red", "-"), ("blue", "-")][: len(line_vals)],
         ylabel="",
         plot_name=get_caller_name_no_ext() + f"_{args.dtype}",
         args={},
@@ -135,8 +110,8 @@ def run_benchmark(args):
 
     @triton.testing.perf_report([benchmark])
     def bench_fn(S_q, S_k, heads, rope, provider):
-        name, metric = provider.rsplit("_", 1)
-        return bench_fn_impl(S_q, S_k, heads, rope, name, metric, args, bencher)
+        metric = provider.removeprefix("triton_")
+        return bench_fn_impl(S_q, S_k, heads, rope, metric, args, bencher)
 
     bench_fn.run(save_path="." if args.o else None, print_data=True)
 
@@ -148,13 +123,6 @@ def parse_args():
     parser.add_argument("--heads", type=int, default=12, help="Attention heads")
     parser.add_argument("--head_dim", type=int, default=128, help="Head dim")
     parser.add_argument("--no_rope", action="store_true", help="Norm only")
-    parser.add_argument(
-        "--provider",
-        type=str,
-        default="all",
-        choices=[*_PROVIDERS, "all"],
-        help="Triton kernel, eager PyTorch, aiter rms_norm + rope_cached_fwd, or all",
-    )
     parser.add_argument(
         "--dtype", type=str, default="bf16", choices=list(arg_to_torch_dtype)
     )
@@ -176,7 +144,9 @@ def parse_args():
 def main():
     args = parse_args()
     if args.print_vgpr:
-        print("Retrieving VGPR usage for fused_qk_norm_rope_across_heads kernels...")
+        logger.info(
+            "Retrieving VGPR usage for fused_qk_norm_rope_across_heads kernels..."
+        )
         print_vgpr(lambda: run_benchmark(args), get_caller_name_no_ext())
         return 0
     run_benchmark(args)

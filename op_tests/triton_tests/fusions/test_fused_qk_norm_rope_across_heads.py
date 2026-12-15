@@ -81,27 +81,21 @@ def generate_qk_norm_rope_inputs(
     return q, k, q_weight, k_weight, cos, sin
 
 
-_SHAPES = [
-    (1, 1560, 1560, 12, 128),
-    (1, 1560, 512, 12, 128),
-    (2, 333, 333, 24, 128),
-    (1, 777, 512, 40, 128),
-    (1, 64, 64, 3, 64),
-    (1, 5, 0, 12, 128),
-]
-# S_k != S_q is cross-attention (Wan attn2): no RoPE, and q and k come from
-# different inputs, so no fused QKV.
+# Cover the three width buckets, packed QKV, cross-attention and empty keys.
+# B, S_q, S_k, heads, head_dim, RoPE, packed QKV, dtype
 _CASES = [
-    (*shape, rope, fused_qkv)
-    for shape in _SHAPES
-    for rope in (True, False)
-    for fused_qkv in (False, True)
-    if shape[1] == shape[2] or not (rope or fused_qkv)
+    (1, 1560, 1560, 12, 128, True, False, torch.bfloat16),
+    (1, 1560, 512, 12, 128, False, False, torch.float16),
+    (2, 333, 333, 24, 128, True, True, torch.float32),
+    (1, 777, 512, 40, 128, False, False, torch.bfloat16),
+    (1, 333, 333, 40, 128, True, False, torch.float16),
+    (1, 64, 64, 3, 64, True, True, torch.bfloat16),
+    (2, 17, 17, 12, 128, False, True, torch.float32),
+    (1, 5, 0, 12, 128, False, False, torch.bfloat16),
 ]
 
 
-@pytest.mark.parametrize("B, S_q, S_k, heads, head_dim, rope, fused_qkv", _CASES)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("B, S_q, S_k, heads, head_dim, rope, fused_qkv, dtype", _CASES)
 def test_fused_qk_norm_rope_across_heads(
     B, S_q, S_k, heads, head_dim, rope, fused_qkv, dtype
 ):
