@@ -3227,7 +3227,11 @@ def test_gfx942_mxfp8_asm_rows_as_legacy(monkeypatch):
     assert resolver._gfx942_mxfp8_asm_unsupported(p, {**row, "run_1stage": 0}) == ""
 
 
-def test_stage2_fp8_rows_replace_the_main_row_as_legacy(monkeypatch):
+STAGE2_FP8_ROW_SWITCHES = ("AITER_FLYDSL_STAGE2_FP8", "AITER_MXFP4_INTERMEDIATE")
+
+
+@pytest.mark.parametrize("switch", STAGE2_FP8_ROW_SWITCHES)
+def test_stage2_fp8_rows_replace_the_main_row_as_legacy(monkeypatch, switch):
     p = _problem(token=131072)
     keys = p.log_keys()
     exact = keys[:7] + (str(p.activation.activation),) + keys[8:]
@@ -3238,13 +3242,14 @@ def test_stage2_fp8_rows_replace_the_main_row_as_legacy(monkeypatch):
     main, fp8 = {"kernelName1": "main"}, {"kernelName1": "fp8"}
 
     def select(primary, fp8_primary, env="1", problem=p):
-        monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", env)
+        for name in STAGE2_FP8_ROW_SWITCHES:
+            monkeypatch.setenv(name, env if name == switch else "0")
         monkeypatch.setattr(tuned, "table_for", lambda problem: (primary, {}))
         monkeypatch.setattr(tuned, "stage2_fp8_table", lambda: (fp8_primary, {}))
         logs = []
         return resolver.select_row(problem, logs), logs
 
-    line = f"[fused_moe] AITER_FLYDSL_STAGE2_FP8=1: using the stage2 FP8 row for {keys}"
+    line = f"[fused_moe] {switch}=1: using the stage2 FP8 row for {keys}"
     assert select({at(131072): main}, {at(131072): fp8}) == (
         fp8,
         [(logging.INFO, line)],
