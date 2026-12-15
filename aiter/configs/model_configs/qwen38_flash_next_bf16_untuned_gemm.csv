@@ -165,6 +165,7 @@ M,N,K,bias,dtype,outdtype,scaleAB,bpreshuffle
 64,2560,2560,False,torch.bfloat16,torch.bfloat16,False,False
 128,2560,2560,False,torch.bfloat16,torch.bfloat16,False,False
 256,2560,2560,False,torch.bfloat16,torch.bfloat16,False,False
+320,2560,2560,False,torch.bfloat16,torch.bfloat16,False,False
 512,2560,2560,False,torch.bfloat16,torch.bfloat16,False,False
 8,2560,3072,False,torch.bfloat16,torch.bfloat16,False,False
 16,2560,3072,False,torch.bfloat16,torch.bfloat16,False,False
@@ -338,6 +339,7 @@ M,N,K,bias,dtype,outdtype,scaleAB,bpreshuffle
 48,10240,2560,False,torch.bfloat16,torch.bfloat16,False,False
 80,10240,2560,False,torch.bfloat16,torch.bfloat16,False,False
 96,10240,2560,False,torch.bfloat16,torch.bfloat16,False,False
+320,10240,2560,False,torch.bfloat16,torch.bfloat16,False,False
 1,13312,2560,False,torch.bfloat16,torch.bfloat16,False,False
 2,13312,2560,False,torch.bfloat16,torch.bfloat16,False,False
 4,13312,2560,False,torch.bfloat16,torch.bfloat16,False,False
