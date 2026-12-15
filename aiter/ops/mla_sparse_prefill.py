@@ -23,6 +23,7 @@ a bad argument raises ValueError.
 
 import functools
 import math
+import os
 import struct
 from numbers import Real
 from typing import NamedTuple
@@ -794,6 +795,40 @@ def _mla_sparse_prefill_native(
     ``backend`` argument. ``out`` is written in place when given and returned
     either way, so a provider that allocates must still return what it wrote.
     """
+    if (
+        os.getenv("AITER_FLYDSL_SPARSE_MLA") == "1"
+        and num_kv_splits in (None, 1)
+        and get_gfx_runtime() == "gfx1250"
+        and q.is_cuda and q.ndim == 3 and q.numel() > 0
+        and 32 <= q.size(-1) <= 512 and q.size(-1) % 32 == 0
+        and attn_sink is not None and attn_sink.dtype == torch.float32
+        and attn_sink.shape == (q.size(1),)
+        and all(pool.ndim == 2 and pool.size(1) == q.size(2) and pool.size(0) > 0
+                for pool in (unified_kv, kv))
+        and all(tensor.dtype == torch.bfloat16 for tensor in (q, unified_kv, kv))
+        and all(tensor.ndim == 1 and tensor.dtype == torch.int32 for tensor in (
+            kv_indices_prefix, kv_indptr_prefix, kv_indices_extend, kv_indptr_extend
+        ))
+        and min(kv_indptr_prefix.numel(), kv_indptr_extend.numel()) >= q.size(0) + 1
+        and (out is None or (out.shape == q.shape and out.dtype == q.dtype))
+        and all(tensor.device == q.device and tensor.is_contiguous() for tensor in (
+            q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend,
+            kv_indptr_extend, attn_sink, out if out is not None else q,
+        ))
+    ):
+        from .flydsl.kernels.sparse_mla_csr import build_sparse_mla
+        from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+
+        with torch.cuda.device(q.device):
+            if out is None:
+                out = torch.empty_like(q)
+            _run_compiled(
+                build_sparse_mla(q.device.index, q.size(2)), q, unified_kv,
+                kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend,
+                kv_indptr_extend, attn_sink, out, float(softmax_scale),
+                q.size(0), q.size(1), current_stream_arg(q.device),
+            )
+        return out
     return _opus_sparse_prefill(
         q,
         unified_kv,
