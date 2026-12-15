@@ -16,7 +16,9 @@ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
           py::arg("w1"),
           py::arg("w1_scale"),
           py::arg("topk_ids"),
-          py::arg("limit"));
+          py::arg("limit"),
+          py::arg("count"),
+          py::arg("has_count"));
     m.def("moe_batch1_gfx942_down",
           &aiter::moe_batch1_gfx942_down,
           py::arg("out"),
