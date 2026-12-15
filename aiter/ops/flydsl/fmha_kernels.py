@@ -1530,7 +1530,19 @@ def _dense_inputs(q, k, v):
 
 
 def _dense_features(
-    q, k, causal, left, right, sink_size, sink, bias, slopes, cu_q, cu_k
+    q,
+    k,
+    causal,
+    left,
+    right,
+    sink_size,
+    sink,
+    bias,
+    slopes,
+    cu_q,
+    cu_k,
+    *,
+    backward=False,
 ):
     b, sq, h, _ = q.shape
     sk = k.size(1)
@@ -1541,7 +1553,9 @@ def _dense_features(
         # broadcast strides rather than expanding an Sq x Sk mask per head.
         if bias.device != q.device or not bias.is_floating_point():
             raise ValueError("bias must be floating point on the Q device")
-        bias = bias.float().expand(b, h, sq, sk)
+        if backward or bias.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            bias = bias.float()
+        bias = bias.expand(b, h, sq, sk)
     if slopes is not None:
         if slopes.shape not in ((h,), (b, h)) or slopes.device != q.device:
             raise ValueError(
@@ -1558,7 +1572,7 @@ def _dense_features(
         _dense_tensor(t, q.device, (b + 1,), "cu_seqlens")
         if t.dtype not in (torch.int32, torch.int64):
             raise ValueError("cu_seqlens must be int32 or int64")
-        return t.to(torch.int64).contiguous()
+        return t.to(torch.int64).contiguous() if backward else t.contiguous()
 
     left = left if 0 <= left < sk else -1
     right = right if 0 <= right < sk else -1
@@ -1588,13 +1602,15 @@ def _dense_width(d):
     return max(16, (d + 7) // 8 * 8)
 
 
-def _aligned_dense(t):
+def _aligned_dense(t, *, vector=True):
     # contiguous() may return a contiguous narrow view with a misaligned
     # storage offset. Force a fresh allocation in that case.
     width = _dense_width(t.size(-1))
     if width != t.size(-1):
         t = F.pad(t, (0, width - t.size(-1)))
-    if t.stride(-1) != 1 or t.data_ptr() % 16 or any(s % 8 for s in t.stride()[:-1]):
+    if t.stride(-1) != 1 or (
+        vector and (t.data_ptr() % 16 or any(s % 8 for s in t.stride()[:-1]))
+    ):
         t = t.clone(memory_format=torch.contiguous_format)
     return t
 
@@ -1688,7 +1704,20 @@ def flydsl_mha_fwd(
     )
     if out is not None:
         _dense_tensor(out, q.device, (b, sq, h, dv), "out", q.dtype)
-    q, k, v = map(_aligned_dense, (q, k, v))
+    # On gfx950 the 16-byte DMA and Q loads also accept element-aligned
+    # addresses. Lower their pointer alignment instead of cloning BSHD views.
+    q, k, v = (_aligned_dense(t, vector=False) for t in (q, k, v))
+    aligned_loads = all(
+        t.data_ptr() % 16 == 0 and all(s % 8 == 0 for s in t.stride()[:-1])
+        for t in (q, k, v)
+    )
+    vector_bias = (
+        bias is not None
+        and bias.stride(-1) == 1
+        and sk % 4 == 0
+        and bias.data_ptr() % (4 * bias.element_size()) == 0
+        and all(s % 4 == 0 for s in bias.stride()[:-1])
+    )
     width, value_width = q.size(-1), v.size(-1)
     if (
         out is not None
@@ -1706,15 +1735,24 @@ def flydsl_mha_fwd(
         else q.new_empty((0,), dtype=input_dtype)
     )
     state = _dense_rng(q, dropout_p, gen)
-    if cuq is not None or not sk:
+    if not sk:
         result.zero_()
-        lse.fill_(float("-inf") if sk else float("inf"))
+        lse.fill_(float("inf"))
     if return_attn_probs and (
         cuq is not None or cuk is not None or left >= 0 or right >= 0
     ):
         rand.zero_()
     if sq and sk:
         bm, bn, waves = _dense_tiles(sq, width, value_width)
+        # Smaller accumulators and more independent waves hide the bias
+        # reads. Keep dropout tiling identical to the backward replay.
+        if (
+            vector_bias
+            and not dropout_p
+            and bm == 128
+            and max(width, value_width) <= 128
+        ):
+            bm, bn = 64, 64
         tiles = (sq + bm - 1) // bm
         # Grid y/z are limited to 65535. Keep the usual 32-bit
         # stride arguments unless the actual view needs wider strides.
@@ -1733,11 +1771,13 @@ def flydsl_mha_fwd(
             right >= 0,
             ns > 0,
             sink is not None,
-            bias is not None,
+            bias.dtype if bias is not None else None,
+            vector_bias,
+            aligned_loads,
             slopes is not None,
             left < 0 and right == 0,
-            cuq is not None,
-            cuk is not None,
+            cuq.dtype if cuq is not None else None,
+            cuk.dtype if cuk is not None else None,
             return_lse,
             bm,
             bn,
@@ -1782,6 +1822,58 @@ def flydsl_mha_fwd(
     if out is not None and out is not result:
         result = out.copy_(result)
     return result, lse, rand, state
+
+
+def _dense_full_bwd_d64(
+    q,
+    k,
+    v,
+    dout,
+    lse,
+    delta,
+    rng_state,
+    gq,
+    gk,
+    gv,
+    scale,
+    dropout,
+    forward_m,
+    forward_n,
+):
+    """Use one KV partial per query head instead of serializing each GQA group."""
+    from .kernels.fmha_dense_bwd_d64_gfx950 import build_full_bwd_d64, build_reduce_kv
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+    b, sq, h, d = q.shape
+    _, sk, hk, _ = k.shape
+    if h == hk:
+        pk, pv = gk, gv
+    else:
+        pk, pv = (q.new_empty((b, sk, h, d), dtype=torch.float32) for _ in range(2))
+    stream = current_stream_arg(q.device)
+    args = tuple(
+        ptr_arg(t)
+        for t in (q, k, v, dout, lse, delta, rng_state if dropout else q, gq, pk, pv)
+    )
+    for kv in (False, True):
+        # dK/dV has twice the accumulators and favors smaller tiles.
+        m = 32 if not kv and forward_m == 32 and sk % 64 == 0 else 16
+        exe = build_full_bwd_d64(
+            h, hk, q.dtype, scale, dropout, forward_m, forward_n, kv, m, q.device.index
+        )
+        _run_compiled(exe, *args, sq, sk, b, stream)
+    if h != hk:
+        reduce = build_reduce_kv(h // hk, q.dtype, q.device.index)
+        # Each 256-thread block writes four contiguous elements per lane.
+        _run_compiled(
+            reduce,
+            ptr_arg(pk),
+            ptr_arg(pv),
+            ptr_arg(gk),
+            ptr_arg(gv),
+            gk.numel() // 1024,
+            stream,
+        )
 
 
 def flydsl_mha_bwd(
@@ -1854,6 +1946,7 @@ def flydsl_mha_bwd(
         alibi_slopes,
         cu_seqlens_q,
         cu_seqlens_kv,
+        backward=True,
     )
     if not 0 <= dropout_p < 1:
         raise ValueError("invalid dropout probability")
@@ -1920,6 +2013,44 @@ def flydsl_mha_bwd(
             )
             if d_sink is not None:
                 d_sink.copy_(sink_rows.sum((0, 2)))
+            if (
+                d == width == 64
+                and left < 0
+                and right < 0
+                and not ns
+                and all(t is None for t in (bias, slopes, sink, cuq, cuk))
+                and sq % 32 == 0
+                and sk % 32 == 0
+                and b < 65536
+                and max(sq, sk) // 16 < 65536
+                and b * h * max(sq, sk) * 64 <= _INT32_MAX
+                and h // hk <= 8
+                # Limit the two FP32 partial buffers to 256 MiB in total.
+                and (hk == h or b * h * sk * 64 * 8 <= 256 * 1024**2)
+            ):
+                _dense_full_bwd_d64(
+                    q,
+                    k,
+                    v,
+                    dout,
+                    lse,
+                    delta,
+                    rng_state,
+                    gq,
+                    gk,
+                    gv,
+                    float(softmax_scale),
+                    float(dropout_p),
+                    bm // waves,
+                    bn,
+                )
+                return (
+                    finish(gq, dq, d, "dq"),
+                    finish(gk, dk, d, "dk"),
+                    finish(gv, dv, width, "dv"),
+                    delta,
+                )
+
             for kv in (False, True):
                 exe = build_dense_bwd(
                     h,

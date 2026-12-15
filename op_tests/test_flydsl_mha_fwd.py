@@ -1416,6 +1416,81 @@ def check_dense_training(alibi, compiled):
             )
 
 
+def check_dense_vector_inputs():
+    """Check offset views, four-key bias loads and the padded epilogue together."""
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    torch.manual_seed(123)
+    sq, sk = 193, 260
+
+    def offset_view(n, h):
+        return torch.randn(3, n, h, 65, device="cuda", dtype=dtypes.bf16)[..., 1:]
+
+    q, k, v = offset_view(sq, 4), offset_view(sk, 2), offset_view(sk, 2)
+    bias = torch.randn(sq, sk, device=q.device, dtype=q.dtype)
+    cuq = torch.tensor([0, sq, sq + 51, sq + 51], device=q.device, dtype=torch.int32)
+    cuk = torch.tensor([0, sk, sk + 73, sk + 74], device=q.device, dtype=torch.int64)
+    q[1, 51:] = torch.nan
+    k[1, 73:] = torch.nan
+    v[1, 73:] = torch.nan
+    with patch.object(tensor_shim, "ptr_arg", wraps=tensor_shim.ptr_arg) as ptr:
+        out, lse = flash_attn_func(
+            q, k, v, bias=bias, cu_seqlens_q=cuq, cu_seqlens_kv=cuk, return_lse=True
+        )
+    # A clone or an eager dtype conversion would still give the right result.
+    passed = {call.args[0].data_ptr() for call in ptr.call_args_list}
+    assert all(t.data_ptr() in passed for t in (q, k, v, bias, cuq, cuk))
+    for b, (rows, keys) in enumerate(((sq, sk), (51, 73), (0, 1))):
+        assert out[b, rows:].count_nonzero() == 0
+        assert torch.isneginf(lse[b, :, rows:]).all()
+        if not rows:
+            continue
+        qb = q[b, :rows].float().transpose(0, 1)
+        kb = _expand_kv(k[b, :keys].float(), 2).transpose(0, 1)
+        vb = _expand_kv(v[b, :keys].float(), 2).transpose(0, 1)
+        logits = (qb @ kb.transpose(1, 2)) * 0.125 + bias[:rows, :keys].float()
+        ref = (logits.softmax(-1) @ vb).transpose(0, 1)
+        assert checkAllclose(ref, out[b, :rows].float(), rtol=2e-2, atol=1e-2) == 0
+        assert (
+            checkAllclose(logits.logsumexp(-1), lse[b, :, :rows], rtol=1e-3, atol=1e-3)
+            == 0
+        )
+
+
+def check_dense_d64_backward():
+    """Check both D64 MFMA layouts, Philox replay and deterministic GQA reduction."""
+    from aiter.ops.flydsl.kernels import fmha_dense_bwd_gfx950 as generic
+
+    torch.manual_seed(42)
+    for sq, sk, h, hk, dropout, dtype in (
+        (128, 128, 8, 2, 0.1, dtypes.bf16),
+        (160, 160, 6, 2, 0.25, dtypes.fp16),
+        (256, 192, 4, 4, 0.0, dtypes.bf16),
+        (512, 512, 8, 2, 0.1, dtypes.bf16),
+    ):
+        q = torch.randn(2, sq, h, 64, dtype=dtype, device="cuda")
+        k, v = torch.randn(2, 2, sk, hk, 64, dtype=dtype, device="cuda")
+        out, lse, rand, state = aiter.mha_fwd(
+            q, k, v, dropout, 0.125, False, -1, -1, 0, True, bool(dropout)
+        )
+        do = torch.randn_like(q)
+        args = (do, q, k, v, out, lse, dropout, 0.125, False, -1, -1, True)
+        with patch.object(
+            generic, "build_dense_bwd", side_effect=AssertionError("missed D64 kernel")
+        ):
+            grads = aiter.mha_bwd(*args, rng_state=state)[:3]
+            replay = aiter.mha_bwd(*args, rng_state=state)[:3]
+        inputs = [x.float().requires_grad_() for x in (q, k, v)]
+        ref = run_torch_batch(
+            *inputs, 0.125, False, False, None, (-1, -1), dropout, rand
+        )
+        ref.backward(do.float())
+        rtol, atol = (2e-2, 1e-2) if dtype == dtypes.bf16 else (1e-2, 2e-3)
+        for x, grad, again in zip(inputs, grads, replay):
+            assert torch.equal(grad, again)
+            assert checkAllclose(x.grad, grad.float(), rtol=rtol, atol=atol) == 0
+
+
 def check_direct_dense():
     """Preallocated non-contiguous output and the low-level four-tensor ABI."""
     q = torch.randn(2, 33, 6, 80, device="cuda", dtype=dtypes.bf16)
@@ -1514,6 +1589,8 @@ def check_dense_inference():
             ),
         ):
             check_dense_graph_replay()
+            check_dense_vector_inputs()
+            check_dense_d64_backward()
             check_direct_dense()
             check_dense_training(alibi=False, compiled=True)
             check_dense_training(alibi=True, compiled=False)

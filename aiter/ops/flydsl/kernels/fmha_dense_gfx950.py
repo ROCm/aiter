@@ -41,11 +41,13 @@ def build_dense_fwd(
     right_bounded: bool,
     sink_tokens: bool,
     has_sink: bool,
-    has_bias: bool,
+    bias_dtype: torch.dtype | None,
+    vector_bias: bool,
+    aligned_loads: bool,
     alibi: bool,
     vertical: bool,
-    padded_q: bool,
-    padded_k: bool,
+    cuq_dtype: torch.dtype | None,
+    cuk_dtype: torch.dtype | None,
     has_lse: bool,
     block_m: int,
     block_n: int,
@@ -59,6 +61,11 @@ def build_dense_fwd(
     D, DV = head_dim, value_dim
     GROUP = num_heads // num_kv_heads
     elem = torch_to_fx_dtype(dtype)
+    padded_q, padded_k = cuq_dtype is not None, cuk_dtype is not None
+    q_index = fx.Int32 if cuq_dtype == torch.int32 else fx.Int64
+    k_index = fx.Int32 if cuk_dtype == torch.int32 else fx.Int64
+    has_bias = bias_dtype is not None
+    bias_type = torch_to_fx_dtype(bias_dtype) if has_bias else fx.Float32
     BLOCK_M, BLOCK_N = block_m, block_n
     THREADS = waves * WAVE
     M = BLOCK_M // waves
@@ -144,9 +151,10 @@ def build_dense_fwd(
             )
             return fx.inttoptr(pt, base + fx.Int64(off) * fx.Int64(ty.width // 8))
 
-        def gload(base, off, n, ty=elem):
+        def gload(base, off, n, ty=elem, aligned_ptr=True):
             view = fx.make_view(
-                gptr(base, off, ty, n * ty.width // 8), fx.make_layout(n, 1)
+                gptr(base, off, ty, (n if aligned_ptr else 1) * ty.width // 8),
+                fx.make_layout(n, 1),
             )
             return Vec(view.load())
 
@@ -225,19 +233,19 @@ def build_dense_fwd(
         q0 = q_tile * BLOCK_M
         q_row = q0 + wave * M + lm
 
-        def length(ptr, maximum):
+        def length(ptr, maximum, index_type):
             base = fx.Int64(ptrtoint(ptr))
-            a = gload(base, batch, 1, fx.Int64)[0]
-            b = gload(base, batch + 1, 1, fx.Int64)[0]
+            a = gload(base, batch, 1, index_type)[0]
+            b = gload(base, batch + 1, 1, index_type)[0]
             return imax(fx.Int32(0), imin(fx.Int32(b - a), maximum))
 
         # Batch mode retains physical BSHD strides. Cumulative lengths
         # only bound rows within this batch item.
         q_len, k_len = sq, sk
         if const_expr(padded_q):
-            q_len = length(CuQ, sq)
+            q_len = length(CuQ, sq, q_index)
         if const_expr(padded_k):
-            k_len = length(CuK, sk)
+            k_len = length(CuK, sk, k_index)
         q_ok = q_row < q_len
         bh = fx.Int64(batch) * num_heads + fx.Int64(head)
         row = bh * fx.Int64(sq) + fx.Int64(q_row)
@@ -266,7 +274,7 @@ def build_dense_fwd(
         for ks in range_constexpr(len(QK_STEPS)):
             o, w = QK_STEPS[ks]
             n = M * w // WAVE
-            frag = gload(q_base, q_off + fx.Int64(column(o, n)), n)
+            frag = gload(q_base, q_off + fx.Int64(column(o, n)), n, elem, aligned_loads)
             if const_expr(o + w > D):
                 frag = (h * n < 8).select(frag, Vec.filled(n, 0.0, elem))
             q_frag.append(frag)
@@ -294,6 +302,11 @@ def build_dense_fwd(
             if const_expr(not sink_tokens):
                 lo = imax(zero, first - left)
             full_lo = imax(zero, last - left)
+        # Fully padded query blocks only run the epilogue. This writes
+        # zero and -inf without separate output initialization kernels.
+        if const_expr(padded_q):
+            hi = fx.Int32((q0 < q_len).select(hi, zero))
+            full_hi = fx.Int32((q0 < q_len).select(full_hi, zero))
         tile_hi = (hi + BLOCK_N - 1) // BLOCK_N
         tile_lo = imin(lo // BLOCK_N, tile_hi)
         full_start = imin((full_lo + BLOCK_N - 1) // BLOCK_N, tile_hi)
@@ -325,7 +338,10 @@ def build_dense_fwd(
                 ):
                     key = imin(key, imax(zero, k_len - 1))
                 off = hd + fx.Int64(key) * fx.Int64(stride) + fx.Int64(col)
-                src = fx.make_view(gptr(base, off, elem, 16), fx.make_layout(VEC, 1))
+                src = fx.make_view(
+                    gptr(base, off, elem, 16 if aligned_loads else 2),
+                    fx.make_layout(VEC, 1),
+                )
                 dst = fx.make_view(
                     buf + (wave_u * WAVE + i * THREADS) * VEC,
                     fx.make_layout(VEC, 1),
@@ -403,13 +419,18 @@ def build_dense_fwd(
 
         if const_expr(has_bias):
             bias_base = fx.Int64(ptrtoint(Bias))
+            bias_row = (
+                fx.Int64(batch) * bias_b
+                + fx.Int64(head) * bias_h
+                + fx.Int64(imin(q_row, sq - 1)) * bias_q
+            )
         if const_expr(alibi):
             slope = fx.Float32(gload(fx.Int64(ptrtoint(Slopes)), bh, 1, fx.Float32)[0])
 
         def issue_first():
             issue(k_lds, k_base, k_head, k_s_tok, tile_at(zero) * BLOCK_N, KL)
 
-        if const_expr(window or padded_k):
+        if const_expr(window or padded_q or padded_k):
             if n_tiles > 0:
                 issue_first()
         else:
@@ -449,15 +470,23 @@ def build_dense_fwd(
                         score = score * c_scale
                     key = kv0 + h * 4 + b * M + acc_row(i)
                     if const_expr(has_bias):
-                        idx = (
-                            fx.Int64(batch) * bias_b
-                            + fx.Int64(head) * bias_h
-                            + fx.Int64(imin(q_row, sq - 1)) * bias_q
-                            + fx.Int64(imin(key, sk - 1)) * bias_k
+                        # The MFMA places four consecutive keys in each
+                        # accumulator group. Fetch one vector per group.
+                        if const_expr(vector_bias):
+                            if const_expr(i % 4 == 0):
+                                k4 = key
+                                if const_expr(not aligned):
+                                    k4 = imin(key, sk - 4)
+                                bias_vec = gload(
+                                    bias_base, bias_row + fx.Int64(k4), 4, bias_type
+                                )
+                            bias_value = bias_vec[i % 4]
+                        else:
+                            idx = bias_row + fx.Int64(imin(key, sk - 1)) * bias_k
+                            bias_value = gload(bias_base, idx, 1, bias_type)[0]
+                        score = fx.math.fma(
+                            fx.Float32(bias_value), fx.Float32(LOG2E), score
                         )
-                        score = score + fx.Float32(
-                            gload(bias_base, idx, 1, fx.Float32)[0]
-                        ) * fx.Float32(LOG2E)
                     if const_expr(alibi):
                         dist = (
                             key
@@ -566,7 +595,7 @@ def build_dense_fwd(
             (fx.Int64(batch) * fx.Int64(sq) + fx.Int64(q_row)) * num_heads
             + fx.Int64(head)
         ) * DV
-        if q_ok:
+        if q_row < sq:
             for dt in range_constexpr(D_TILES):
                 acc = Vec(results[2 + dt])
                 for i in range_constexpr(ACC // 4):
@@ -574,6 +603,8 @@ def build_dense_fwd(
                         [acc[i * 4 + j] for j in range_constexpr(4)], fx.Float32
                     )
                     out = (vec * inv4).to(elem)
+                    if const_expr(padded_q):
+                        out = q_ok.select(out, Vec.filled(4, 0.0, elem))
                     col = h * 4 + acc_row(i * 4) + D_OFFS[dt]
                     if const_expr(dt * M != D_OFFS[dt]):
                         # The final V read overlaps the previous MFMA.
@@ -596,6 +627,8 @@ def build_dense_fwd(
                             neg_inf,
                         )
                     )
+                    if const_expr(padded_q):
+                        lse = fx.Float32(q_ok.select(lse, neg_inf))
                     gstore(
                         lse_base,
                         row,

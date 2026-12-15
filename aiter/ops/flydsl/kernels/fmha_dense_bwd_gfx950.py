@@ -22,6 +22,36 @@ from .tensor_shim import torch_to_fx_dtype
 LOG2E = math.log2(math.e)
 
 
+def _bwd_view(ptr, idx, n, ty):
+    t = fx.PointerType.get(
+        ty.ir_type,
+        address_space=fx.AddressSpace.Global,
+        alignment=n * ty.width // 8,
+    )
+    addr = fx.Int64(ptrtoint(ptr)) + fx.Int64(idx) * fx.Int64(ty.width // 8)
+    return fx.make_view(fx.inttoptr(t, addr), fx.make_layout(n, 1))
+
+
+def _dropout_words(seed, offset, row, key4, sk, forward_n, lanes):
+    """Replay the forward Philox draw containing four keys starting at key4."""
+    tile = key4 // forward_n
+    position = (key4 % forward_n) // (4 * lanes)
+    draws = forward_n // lanes // 16
+    counter = (
+        (fx.Int64(row) * fx.Int64((sk + forward_n - 1) // forward_n) + fx.Int64(tile))
+        * lanes
+        + fx.Int64((key4 // 4) % lanes)
+    ) * draws + fx.Int64(position // 4)
+    return fx.random.randint4x(seed, offset + counter), position % 4
+
+
+def _dropout_word(words, position):
+    word = fx.Int32(words[0])
+    for j in range(1, 4):
+        word = fx.Int32((position == j).select(fx.Int32(words[j]), word))
+    return word
+
+
 @functools.lru_cache(maxsize=128)
 def build_dense_delta(heads, dv, dtype, has_dlse, write_sink, device_index):
     """Compute the row sum of O*dO and the optional virtual sink gradient."""
@@ -137,7 +167,6 @@ def build_dense_bwd(
     groups = heads // kv_heads
     # Forward accumulators distribute each row over 64 / MFMA_M lanes.
     lanes = 64 // forward_m
-    draws = forward_n // lanes // 16
     q_tiles, v_tiles = d // 16, dv // 16
     # Keep the loop state a tuple even for a single 16-wide dQ fragment.
     g_tiles = max(2, q_tiles + (v_tiles if kv else 0))
@@ -178,20 +207,11 @@ def build_dense_bwd(
         bs_q: fx.Int64,
         bs_k: fx.Int64,
     ):
-        def view(ptr, idx, n, ty):
-            t = fx.PointerType.get(
-                ty.ir_type,
-                address_space=fx.AddressSpace.Global,
-                alignment=n * ty.width // 8,
-            )
-            addr = fx.Int64(ptrtoint(ptr)) + fx.Int64(idx) * fx.Int64(ty.width // 8)
-            return fx.make_view(fx.inttoptr(t, addr), fx.make_layout(n, 1))
-
         def read(ptr, idx, ty=fx.Float32):
-            return Vec(view(ptr, idx, 1, ty).load())[0]
+            return Vec(_bwd_view(ptr, idx, 1, ty).load())[0]
 
         def read4(ptr, idx):
-            return Vec(view(ptr, idx, 4, elem).load())
+            return Vec(_bwd_view(ptr, idx, 4, elem).load())
 
         def imin(a, b):
             return fx.Int32((a < b).select(a, b))
@@ -282,7 +302,9 @@ def build_dense_bwd(
 
         def write_param_grad(row, key, grad):
             idx = row * fx.Int64(sk) + fx.Int64(key)
-            view(DB, idx, 1, fx.Float32).store(Vec.from_elements([grad], fx.Float32))
+            _bwd_view(DB, idx, 1, fx.Float32).store(
+                Vec.from_elements([grad], fx.Float32)
+            )
 
         init = [zeros for _ in range_constexpr(g_tiles)]
         if const_expr(slope_grad):
@@ -317,22 +339,10 @@ def build_dense_bwd(
             if const_expr(alibi):
                 slope = fx.Float32(read(Slopes, bh))
             if const_expr(dropout > 0):
-                # Each group of four adjacent keys used one word in
-                # forward's Philox draw, irrespective of backward tiling.
-                key4 = k0 + g * 4
-                tile = key4 // forward_n
-                position = (key4 % forward_n) // (4 * lanes)
-                ctr = (
-                    (row * fx.Int64((sk + forward_n - 1) // forward_n) + fx.Int64(tile))
-                    * lanes
-                    + fx.Int64((key4 // 4) % lanes)
-                ) * draws + fx.Int64(position // 4)
-                words = fx.random.randint4x(seed, offset_rng + ctr)
-                word = fx.Int32(words[0])
-                for j in range_constexpr(3):
-                    word = fx.Int32(
-                        (position % 4 == j + 1).select(fx.Int32(words[j + 1]), word)
-                    )
+                words, index = _dropout_words(
+                    seed, offset_rng, row, k0 + g * 4, sk, forward_n, lanes
+                )
+                word = _dropout_word(words, index)
             ds, prob = [], []
             for i in range_constexpr(4):
                 key = k0 + 4 * g + i
@@ -409,7 +419,9 @@ def build_dense_bwd(
             multiplier = Vec.filled(4, mul, fx.Float32)
             for j in range_constexpr(count):
                 val = (Vec(result[j + offset]) * multiplier).to(elem)
-                view(ptr, tok * width + fx.Int64(16 * j + 4 * g), 4, elem).store(val)
+                _bwd_view(ptr, tok * width + fx.Int64(16 * j + 4 * g), 4, elem).store(
+                    val
+                )
 
         if const_expr(slope_grad):
             moments = []
@@ -422,7 +434,7 @@ def build_dense_bwd(
                 idx = (fx.Int64(batch) * heads + fx.Int64(owner)) * fx.Int64(
                     sq
                 ) + fx.Int64(start + lm)
-                view(DB, idx * 4, 4, fx.Float32).store(
+                _bwd_view(DB, idx * 4, 4, fx.Float32).store(
                     Vec.from_elements(moments + [fzero], fx.Float32)
                 )
 
