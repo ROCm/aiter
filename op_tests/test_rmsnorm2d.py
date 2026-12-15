@@ -71,11 +71,12 @@ def test_flydsl_standard_rmsnorm():
     if chip_info.get_gfx_runtime() != "gfx1250":
         return
     generator = torch.Generator(device="cuda").manual_seed(100)
-    for width in (256, 512, 1024, 4096, 5120, 7168, 8192):
+    for width in (64, 128, 192, 256, 512, 1024, 4096, 5120, 7168, 8192):
         for rows in (1, 8, 65, 512, 4096):
+            pitch = width + 64 if rows == 65 else width
             inputs = torch.randn(
-                rows, width, device="cuda", dtype=torch.bfloat16, generator=generator
-            )
+                rows, pitch, device="cuda", dtype=torch.bfloat16, generator=generator
+            )[:, :width]
             weight = torch.randn(
                 width, device="cuda", dtype=torch.bfloat16, generator=generator
             )

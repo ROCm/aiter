@@ -455,12 +455,14 @@ def _rms_norm_fwd_dispatch(
             and input.is_cuda
             and input.ndim == 2
             and input.size(0) > 0
-            and 256 <= input.size(1) <= 8192
-            and input.size(1) % 256 == 0
+            and 64 <= input.size(1) <= 8192
+            and input.size(1) % (64 if input.size(1) <= 512 else 256) == 0
             and input.dtype == weight.dtype == torch.bfloat16
             and weight.device == input.device
             and weight.shape == (input.size(1),)
-            and input.is_contiguous() and weight.is_contiguous()
+            and input.stride(1) == 1
+            and input.stride(0) >= input.size(1)
+            and weight.is_contiguous()
             and get_gfx_runtime() == "gfx1250"
         ):
             from .flydsl.kernels.standard_rmsnorm import build_rmsnorm
