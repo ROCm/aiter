@@ -265,35 +265,96 @@ def test_a_replay_slot_that_does_not_come_free_in_time_is_not_taken(
         assert held is True
 
 
-@pytest.mark.parametrize("slot", [False, True])
-def test_one_deadline_bounds_the_slot_wait_and_the_replay(tmp_path, monkeypatch, slot):
+@pytest.fixture
+def replay_process(tmp_path, monkeypatch):
+    """_replay_process with the replay recorded (its code: ``state.code``)
+    and a 100 s timeout."""
     import contextlib
-    import time
+    from types import SimpleNamespace
 
     from aiter.aot.flydsl import aot_warm_up, call_warm_up
 
+    state = SimpleNamespace(slot=True, code=1, timeouts=[], stamp=tmp_path / "c.done")
+
     @contextlib.contextmanager
     def replay_slot(directory, deadline):
-        yield slot
-
-    timeouts = []
+        yield state.slot
 
     def run_replay(*args, timeout=None, **kwargs):
-        timeouts.append(timeout)
-        return 1, 0.0, ["replay"], tmp_path / "log"
+        state.timeouts.append(timeout)
+        code = state.code
+        if code == aot_warm_up.TIMED_OUT:
+            code = f"{aot_warm_up.TIMED_OUT} after {timeout:.0f} s"
+        return code, 0.0, ["replay"], tmp_path / "log"
 
+    monkeypatch.setenv(aot_warm_up._TIMEOUT_ENV, "100")
     monkeypatch.setattr(aot_warm_up, "replay_slot", replay_slot)
     monkeypatch.setattr(aot_warm_up, "run_replay", run_replay)
     monkeypatch.setattr(aot_warm_up, "replay_deps", lambda *a, **k: {})
-    deadline = time.time() + 100
-    outcome = call_warm_up._replay_process(
-        _signature(), tmp_path / "call-x.done", "gfx950", 256, deadline
+    state.run = lambda deadline: call_warm_up._replay_process(
+        _signature(), state.stamp, "gfx950", 256, deadline
     )
+    state.failed = lambda: state.stamp.with_suffix(".failed").exists()
+    return state
+
+
+@pytest.mark.parametrize("slot", [False, True])
+def test_one_deadline_bounds_the_slot_wait_and_the_replay(replay_process, slot):
+    import time
+
+    from aiter.aot.flydsl import aot_warm_up
+
+    replay_process.slot = slot
+    outcome = replay_process.run(time.time() + 100)
     if slot:
-        assert outcome == aot_warm_up.FAILED and 99 < timeouts[0] <= 100
+        assert outcome == aot_warm_up.FAILED and 99 < replay_process.timeouts[0] <= 100
     else:
-        assert outcome == aot_warm_up.SKIPPED and timeouts == []
-    assert not list(tmp_path.glob("*.call"))  # read by the replay alone
+        assert outcome == aot_warm_up.SKIPPED and replay_process.timeouts == []
+    assert replay_process.failed() == slot
+    assert not list(replay_process.stamp.parent.glob("*.call"))  # read by it alone
+
+
+@pytest.mark.parametrize("left", [-5.0, 10.0])
+def test_a_replay_with_too_little_of_its_deadline_left_is_not_run(replay_process, left):
+    """The waits for the lock and a slot took the time: a replay of a second
+    would time out and count as one of the three tries."""
+    import time
+
+    from aiter.aot.flydsl import aot_warm_up
+
+    assert replay_process.run(time.time() + left) == aot_warm_up.SKIPPED
+    assert replay_process.timeouts == [] and not replay_process.failed()
+
+
+@pytest.mark.parametrize("left, recorded", [(60.0, False), (100.0, True)])
+def test_a_timeout_is_a_failure_only_for_a_replay_given_its_full_time(
+    replay_process, left, recorded
+):
+    import time
+
+    from aiter.aot.flydsl import aot_warm_up
+
+    replay_process.code = aot_warm_up.TIMED_OUT
+    outcome = replay_process.run(time.time() + left)
+    assert len(replay_process.timeouts) == 1
+    assert outcome == (aot_warm_up.FAILED if recorded else aot_warm_up.SKIPPED)
+    assert replay_process.failed() == recorded
+
+
+def test_the_wait_for_a_replay_s_lock_ends_at_the_shared_deadline(tmp_path):
+    """Not at a timeout of its own from when the wait began."""
+    import fcntl
+    import time
+
+    from aiter.aot.flydsl import aot_warm_up
+
+    stamp = tmp_path / "c.done"
+    with open(stamp.with_suffix(".lock"), "a") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        started = time.time()
+        with aot_warm_up.stamp_lock(stamp, deadline=started + 0.3) as held:
+            assert held is False
+        assert time.time() - started < 5
 
 
 def test_a_cache_directory_has_few_replay_slots(tmp_path, monkeypatch):

@@ -637,11 +637,13 @@ def _replay(signature: CallSignature, stamp: Path, arch: str, cu: int) -> str:
             if mine:
                 stamped = aot_warm_up._stamped(stamp, since=since)
                 return stamped or _replay_process(signature, stamp, arch, cu, deadline)
-        with aot_warm_up.stamp_lock(stamp, wait=True, since=since) as locked:
+        with aot_warm_up.stamp_lock(
+            stamp, wait=True, since=since, deadline=deadline
+        ) as locked:
             stamped = aot_warm_up._stamped(stamp, since=since)
             if stamped:
                 return stamped
-            if not locked and aot_warm_up.waited_too_long(since):
+            if not locked and time.time() >= deadline:
                 return aot_warm_up._skipped(
                     f"{signature.entry} {signature.digest()}",
                     f"another process held the lock of {stamp.name} too long",
@@ -654,10 +656,15 @@ def _replay_process(
     signature: CallSignature, stamp: Path, arch: str, cu: int, deadline: float
 ):
     """Replay ``signature`` in a process of its own (its lock held), ended at
-    ``deadline``, and stamp what the process answered. ``SKIPPED`` if no
-    replay slot came free before the deadline (nothing is stamped)."""
+    ``deadline``, and stamp what the process answered. ``SKIPPED``, with
+    nothing stamped, if no replay slot came free before the deadline, if
+    less than ``_MIN_SHARE`` of the timeout was left for the replay, or if a
+    replay that had less than ``_FULL_SHARE`` of it timed out: the waits
+    took that time, and a later process runs the replay again."""
     from . import aot_warm_up
 
+    what = f"{signature.entry} {signature.digest()}"
+    timeout = aot_warm_up._timeout()
     tag = f"{os.getpid()}.{threading.get_ident()}"
     spec = stamp.with_suffix(".call")
     tmp = spec.with_suffix(f".tmp{tag}")
@@ -670,8 +677,14 @@ def _replay_process(
         with aot_warm_up.replay_slot(stamp.parent, deadline) as slot:
             if not slot:
                 return aot_warm_up._skipped(
-                    f"{signature.entry} {signature.digest()}",
-                    f"no replay slot of {stamp.parent} came free in time",
+                    what, f"no replay slot of {stamp.parent} came free in time"
+                )
+            limit = deadline - time.time()
+            if limit < aot_warm_up._MIN_SHARE * timeout:
+                return aot_warm_up._skipped(
+                    what,
+                    f"{max(limit, 0.0):.0f} s of the {timeout:.0f} s limit were "
+                    f"left after waiting for the lock and a replay slot",
                 )
             code, took, command, log = aot_warm_up.run_replay(
                 REPLAY_MODULE,
@@ -680,8 +693,19 @@ def _replay_process(
                 stamp.with_suffix(".log"),
                 workers=aot_warm_up._workers(),
                 extra=("--results", str(results), "--spec", str(spec)),
-                timeout=deadline - time.time(),
+                timeout=limit,
             )
+            if (
+                isinstance(code, str)
+                and code.startswith(aot_warm_up.TIMED_OUT)
+                and limit < aot_warm_up._FULL_SHARE * timeout
+            ):
+                return aot_warm_up._skipped(
+                    what,
+                    f"its replay timed out after {limit:.0f} s, short of the "
+                    f"{timeout:.0f} s limit, which waiting took (not recorded "
+                    f"as a failure; see {log})",
+                )
         try:
             answer = json.loads(results.read_text()).get(str(spec)) or {}
         except (OSError, ValueError, AttributeError):

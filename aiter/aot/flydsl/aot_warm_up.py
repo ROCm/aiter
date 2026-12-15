@@ -89,6 +89,14 @@ _MAX_WORKERS = 32
 _LOCK_POLL_SECONDS = 0.2
 # Call-replay slots of a cache directory at most (lock files it holds open).
 _MAX_SLOTS = 8
+# A call replay is started only with at least this share of the timeout left
+# before its deadline, and its timeout is a failure (``.failed``) only when it
+# had nearly all of it (``_FULL_SHARE``): one that ran short because the wait
+# for the lock or a slot took the rest says nothing of the replay.
+_MIN_SHARE = 0.25
+_FULL_SHARE = 0.95
+# The start of the code ``run_replay`` returns for a replay it ended.
+TIMED_OUT = "timed out"
 
 # The script a replay process runs (its doc says why not ``python -m``).
 _CHILD = str(Path(__file__).with_name("aot_warm_up_child.py"))
@@ -130,10 +138,6 @@ def key_lock(key) -> threading.Lock:
     """The lock of the warm-up ``key`` of this process."""
     with _locks_guard:
         return _locks.setdefault(key, threading.Lock())
-
-
-def waited_too_long(since: float) -> bool:
-    return time.time() - since >= _timeout()
 
 
 def _seconds(name: str, default: float) -> float:
@@ -508,11 +512,16 @@ def replay_slot(directory: Path, deadline: float | None = None):
 
 
 @contextlib.contextmanager
-def stamp_lock(stamp: Path, wait: bool = True, since: float | None = None):
+def stamp_lock(
+    stamp: Path,
+    wait: bool = True,
+    since: float | None = None,
+    deadline: float | None = None,
+):
     """Hold the lock of one call replay (``<stamp>.lock``). Yields whether it
     is held: False at once if another process holds it and not ``wait``,
-    else after the timeout, or once a stamp or failure appeared since
-    ``since``."""
+    else at ``deadline`` (default: the timeout from now), or once a stamp or
+    failure appeared since ``since``."""
     failed = stamp.with_suffix(".failed")
 
     def ran() -> bool:
@@ -526,7 +535,7 @@ def stamp_lock(stamp: Path, wait: bool = True, since: float | None = None):
                     return True
         return False
 
-    with _replay_lock(stamp.with_suffix(".lock"), ran, wait) as locked:
+    with _replay_lock(stamp.with_suffix(".lock"), ran, wait, deadline) as locked:
         yield locked
 
 
@@ -671,14 +680,17 @@ def _skipped(name: str, why: str, level: int = logging.WARNING) -> str:
 
 
 @contextlib.contextmanager
-def _replay_lock(path: Path, ran=None, wait: bool = True):
-    """Hold the lock of a cache directory's warm-ups; yields False instead,
-    after the time a replay may take (``_TIMEOUT_ENV``), if other processes
-    hold it that long: a rank must not wait without end for replays that
-    hang, or for one whose process was stopped. Also once ``ran()`` says
-    that another process ran the replay this one waits to run, or at once
-    unless ``wait``."""
-    deadline = time.time() + _timeout()
+def _replay_lock(
+    path: Path, ran=None, wait: bool = True, deadline: float | None = None
+):
+    """Hold the lock of a cache directory's warm-ups; yields False instead
+    if other processes hold it until ``deadline`` (default: the time a
+    replay may take, ``_TIMEOUT_ENV``, from now): a rank must not wait
+    without end for replays that hang, or for one whose process was stopped.
+    Also once ``ran()`` says that another process ran the replay this one
+    waits to run, or at once unless ``wait``."""
+    if deadline is None:
+        deadline = time.time() + _timeout()
     with open(path, "a") as f:
         while True:
             try:
@@ -812,7 +824,7 @@ def run_replay(
                 check=False,
             ).returncode
         except subprocess.TimeoutExpired:
-            code = f"timed out after {timeout:.0f} s"
+            code = f"{TIMED_OUT} after {timeout:.0f} s"
     return code, time.time() - started, command, log
 
 

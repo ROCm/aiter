@@ -277,9 +277,13 @@ entries beneath their routed custom ops.
   it, outside the cache's lock. A signature has a per-process lock and a
   per-stamp file lock, so ranks with the same call share one replay;
   concurrent replays of a cache directory are bounded by
-  `aot_warm_up.replay_slot`. One deadline (`_TIMEOUT`) bounds the wait for
-  the lock, the wait for a slot and the replay; a slot that does not come
-  free in time skips the warm-up. A MegaMoE instance (`@replayed_instance`)
+  `aot_warm_up.replay_slot`. One deadline (`_TIMEOUT` from the first miss)
+  bounds the wait for the per-stamp lock, the wait for a slot and the
+  replay. The warm-up is skipped, with nothing recorded, when the lock or a
+  slot does not come free in time, when less than a quarter of the timeout
+  is left for the replay, or when a replay that had less than 95% of it
+  times out (the waits took the rest); only a replay that had its full
+  timeout leaves a `.failed` file when it times out. A MegaMoE instance (`@replayed_instance`)
   captures its constructor's signature and is warmed up the same way, at
   the first launch inside it that misses: an instance whose entries are on
   disk starts no replay.
