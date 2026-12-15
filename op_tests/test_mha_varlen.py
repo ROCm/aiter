@@ -6,11 +6,15 @@ import ast
 import importlib.util
 import inspect
 import itertools
+import json
+import math
 import os
+import tempfile
 
 import pandas as pd
 import pytest
 import torch
+from torch.profiler import ProfilerActivity, profile
 
 import aiter
 from aiter import dtypes
@@ -835,6 +839,173 @@ def test_flash_attn_varlen_func_paged_kv(
             [opus_ref_lse(qi, ki, causal)[0] for qi, ki, _ in seqs], dim=1
         )
         opus_check_lse("paged_kv", lse, lse_ref)
+
+
+def ck_splitkv_q_tile(d):
+    """q rows per workgroup of the gfx9 split-KV instance, as kM0 in mha_common.h."""
+    return 32 if d <= 32 else 64
+
+
+def ck_splitkv_num_splits_ref(batch, nheads, max_seqlen_q, d, num_sms, max_splits=128):
+    """Python mirror of override_num_splits_if_necessary in csrc/include/mha_common.h.
+
+    It mirrors the C++ so that the expected split count follows the device's CU count. The
+    shape table below pins whether each shape splits at all, so a wrong mirror cannot hide
+    behind a kernel that is wrong in the same way.
+    """
+    num_m_blocks = -(-max_seqlen_q // ck_splitkv_q_tile(d))
+    batch_nheads_mblocks = batch * nheads * num_m_blocks
+    if batch_nheads_mblocks >= 0.8 * num_sms:
+        return 1
+    max_splits = min(max_splits, num_sms)
+    eff = []
+    for n in range(1, max_splits + 1):
+        waves = batch_nheads_mblocks * n / num_sms
+        eff.append(waves / math.ceil(waves))
+    best = max(eff)
+    for n in range(1, max_splits + 1):
+        if eff[n - 1] >= 0.85 * best:
+            return n
+    return 1
+
+
+# seqlens_q, seqlens_k, nheads, nheads_k, d, causal, splits
+# splits: the shape cannot fill the device, so the KV must be split.
+# The first grid dimension is splits * q-tiles, with q-tiles from ck_splitkv_q_tile.
+PAGED_KV_SPLIT_SHAPES = [
+    ([1], [5184], 8, 8, 128, False, True),  # decode, far from filling the device
+    ([1] * 2, [4096] * 2, 32, 8, 128, False, True),  # GQA decode
+    ([1] * 16, [2048] * 16, 8, 8, 64, False, True),
+    ([16] * 4, [2048] * 4, 32, 8, 128, False, True),  # short prefill chunk
+    ([64] * 2, [4096] * 2, 32, 8, 128, False, True),  # q-tile of 64 rows, full
+    ([80] * 2, [2048] * 2, 32, 8, 128, False, True),  # two q-tiles of 64 rows
+    ([1], [5184], 8, 8, 32, False, True),  # head dim 32
+    ([48] * 2, [2048] * 2, 8, 8, 32, False, True),  # two q-tiles of 32 rows
+    ([1] * 16, [5184] * 16, 8, 8, 32, False, True),
+    ([1] * 4, [16, 300, 5184, 129], 8, 8, 128, False, True),  # mixed KV lengths
+    ([1, 16, 32], [2048] * 3, 8, 8, 128, True, True),  # causal, mixed q lengths
+    ([1], [16], 8, 8, 128, False, True),  # more splits than KV tiles: empty splits
+    ([16] * 16, [512] * 16, 32, 8, 128, False, False),  # fills the device: no split
+]
+
+
+def paged_kv_grid(call):
+    """Launch grid of the split-KV kernel of call(), read from the profiler trace.
+
+    Like test_aiter_add.py, this re-profiles because the profiler now and then records no
+    kernel for a short run.
+    """
+    names = []
+    for _ in range(3):
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            call()
+            torch.cuda.synchronize()
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = os.path.join(tmp, "trace.json")
+            prof.export_chrome_trace(trace)
+            with open(trace) as f:
+                events = json.load(f)["traceEvents"]
+        kernels = [e for e in events if e.get("cat") == "kernel"]
+        names = [e["name"] for e in kernels]
+        # CK class names: FmhaFwdSplitKVKernel and FmhaFwdSplitKVCombineKernel
+        main = [
+            e for e in kernels if "SplitKV" in e["name"] and "Combine" not in e["name"]
+        ]
+        if main:
+            assert len(main) == 1, f"expected one split-KV kernel, got {names}"
+            return main[0]["args"]["grid"]
+    raise AssertionError(
+        f"no split-KV kernel in the profiler trace, kernels seen: {names}"
+    )
+
+
+@pytest.mark.parametrize(
+    "seqlens_q, seqlens_k, nheads, nheads_k, d, causal, splits", PAGED_KV_SPLIT_SHAPES
+)
+def test_flash_attn_varlen_func_paged_kv_num_splits(
+    seqlens_q, seqlens_k, nheads, nheads_k, d, causal, splits
+):
+    """The paged-KV path must split the KV when batch * heads * q-tiles cannot fill the GPU.
+
+    The split count is read from the launch grid of the split-KV kernel, which is
+    [splits * q-tiles, heads, batch]. A decode step with GQA (seqlen_q == 1) is packed into
+    the q-tile, so the kernel then launches nheads_k instead of nheads in the second dimension.
+    The output must match the fp32 reference, as in test_flash_attn_varlen_func_paged_kv.
+    """
+    torch.random.manual_seed(0)
+    dtype, page_size, batch = dtypes.bf16, 128, len(seqlens_q)
+    num_pages = [(s + page_size - 1) // page_size for s in seqlens_k]
+    k = torch.randn(sum(seqlens_k), nheads_k, d, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
+    # Slots that the block table does not reference hold +/-100, so a kernel that reads
+    # past a sequence end, as an empty split might, fails.
+    k_cache = torch.full(
+        (sum(num_pages), page_size, nheads_k, d), 100.0, device="cuda", dtype=dtype
+    )
+    v_cache = torch.full_like(k_cache, -100.0)
+    pages = torch.randperm(sum(num_pages), device="cuda", dtype=torch.int32)
+    block_table = torch.zeros(batch, max(num_pages), device="cuda", dtype=torch.int32)
+    page, start = 0, 0
+    for i, (n, s) in enumerate(zip(num_pages, seqlens_k)):
+        block_table[i, :n] = pages[page : page + n]
+        page += n
+        for j, p in enumerate(block_table[i, :n].tolist()):
+            lo, hi = start + j * page_size, min(start + (j + 1) * page_size, start + s)
+            k_cache[p, : hi - lo] = k[lo:hi]
+            v_cache[p, : hi - lo] = v[lo:hi]
+        start += s
+    cu_seqlens_q = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens_q)), dtype=torch.int32, device="cuda"
+    )
+    cu_seqlens_k = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens_k)), dtype=torch.int32, device="cuda"
+    )
+    q = torch.randn(sum(seqlens_q), nheads, d, device="cuda", dtype=dtype)
+
+    def call():
+        return aiter.flash_attn_varlen_func(
+            q,
+            k_cache,
+            v_cache,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max(seqlens_q),
+            max(seqlens_k),
+            causal=causal,
+            block_table=block_table,
+        )
+
+    out = call()  # also builds the module outside the profiled region
+    torch.cuda.synchronize()
+    grid = paged_kv_grid(call)
+
+    device = torch.cuda.current_device()  # the C++ asks hipGetDevice for the CU count
+    num_sms = 2 * torch.cuda.get_device_properties(device).multi_processor_count
+    expected = ck_splitkv_num_splits_ref(batch, nheads, max(seqlens_q), d, num_sms)
+    q_tiles = -(-max(seqlens_q) // ck_splitkv_q_tile(d))
+    assert (
+        expected > 1
+    ) == splits, f"mirror returned {expected} splits, table says {splits}"
+    heads_launched = nheads_k if max(seqlens_q) == 1 else nheads
+    assert grid[:3] == [expected * q_tiles, heads_launched, batch], grid
+
+    seqs = [
+        (q[cq : cq + sq][None], k[ck : ck + sk][None], v[ck : ck + sk][None])
+        for cq, sq, ck, sk in zip(
+            cu_seqlens_q.tolist(), seqlens_q, cu_seqlens_k.tolist(), seqlens_k
+        )
+    ]
+
+    def ref(**kwargs):
+        return torch.cat(
+            [run_torch(*s, None, None, causal=causal, **kwargs)[0] for s in seqs]
+        )
+
+    out_ref = ref()
+    out_pt = ref(upcast=False, reorder_ops=True)
+    out_diff = (out - out_ref).abs().max().item()
+    out_tol = max(4 * (out_pt - out_ref).abs().max().item(), 0.01)
+    assert out_diff <= out_tol, f"forward diff {out_diff} exceeds tolerance {out_tol}"
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])
