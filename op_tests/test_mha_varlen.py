@@ -919,11 +919,12 @@ def paged_kv_grid(call):
     )
 
 
+@pytest.mark.parametrize("dtype", [dtypes.fp16, dtypes.bf16])
 @pytest.mark.parametrize(
     "seqlens_q, seqlens_k, nheads, nheads_k, d, causal, splits", PAGED_KV_SPLIT_SHAPES
 )
 def test_flash_attn_varlen_func_paged_kv_num_splits(
-    seqlens_q, seqlens_k, nheads, nheads_k, d, causal, splits
+    dtype, seqlens_q, seqlens_k, nheads, nheads_k, d, causal, splits
 ):
     """The paged-KV path must split the KV when batch * heads * q-tiles cannot fill the GPU.
 
@@ -933,7 +934,7 @@ def test_flash_attn_varlen_func_paged_kv_num_splits(
     The output must match the fp32 reference, as in test_flash_attn_varlen_func_paged_kv.
     """
     torch.random.manual_seed(0)
-    dtype, page_size, batch = dtypes.bf16, 128, len(seqlens_q)
+    page_size, batch = 128, len(seqlens_q)
     num_pages = [(s + page_size - 1) // page_size for s in seqlens_k]
     k = torch.randn(sum(seqlens_k), nheads_k, d, device="cuda", dtype=dtype)
     v = torch.randn_like(k)
