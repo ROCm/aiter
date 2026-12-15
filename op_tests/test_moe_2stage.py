@@ -1239,8 +1239,14 @@ def _csv_case_kernels(kwargs, extras):
     for the same name: the dtype and quant triple, the pad geometry (the
     stored-width retry and the grid-rounding pad are different launches), the
     activation and the bias flags (per-expert bias is only enabled on Swiglu
-    rows).
+    rows). A row whose inter_dim is not a multiple of 256 can be rerouted onto a
+    FlyDSL kernel other than the one the CSV names, so its shape is part of the
+    key too.
     """
+    inter_dim = int(kwargs.get("inter_dim") or 0)
+    rerouted_shape = (
+        (int(kwargs.get("model_dim") or 0), inter_dim) if inter_dim % 256 else None
+    )
     launch = (
         str(kwargs.get("dtype")),
         str(kwargs.get("qType")),
@@ -1251,6 +1257,7 @@ def _csv_case_kernels(kwargs, extras):
         str(kwargs.get("actType")),
         bool(kwargs.get("disable_stage1_bias")),
         bool(kwargs.get("disable_stage2_bias")),
+        rerouted_shape,
     )
     return {
         (stage, name, launch)
