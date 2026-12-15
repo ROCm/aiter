@@ -84,16 +84,6 @@ def _decode_launcher(*, M, N, K, tile_n, k_waves, num_buffers, split_k):
     )
 
 
-@aot_factory("decode_gemm_mxfp4_reduce")
-@functools.cache
-def _decode_reduce_launcher(*, M, N, split_k):
-    from aiter.ops.flydsl.kernels.decode_gemm_mxfp4_reduce import (
-        compile_decode_gemm_mxfp4_reduce,
-    )
-
-    return compile_decode_gemm_mxfp4_reduce(M=M, N=N, split_k=split_k)
-
-
 def flydsl_decode_gemm_mxfp4(
     A,
     B,
@@ -118,7 +108,12 @@ def flydsl_decode_gemm_mxfp4(
     """
     import torch
 
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+    from aiter.ops.flydsl.kernels.tensor_shim import (
+        _run_compiled,
+        current_stream_arg,
+        ptr_arg,
+    )
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import _bound_reduce_exe
 
     M, packed_k = A.shape
     N = B.shape[0]
@@ -201,9 +196,13 @@ def flydsl_decode_gemm_mxfp4(
         )
         if split_k > 1:
             _run_compiled(
-                _decode_reduce_launcher.lazy(M=M, N=N, split_k=split_k),
-                workspace.view(-1),
-                out.view(-1),
+                _bound_reduce_exe.lazy(split_k, "bf16", False),
+                ptr_arg(workspace),
+                ptr_arg(out),
+                (M * N) // 2,  # n_out_dw (2 bf16 per dword)
+                M * N,  # slab_stride_dw (fp32: 1 dword/elem)
+                N // 2,  # row_dw
+                N // 2,  # ldc_dw (contiguous out)
                 stream,
                 specialization_key=A.device,
             )
