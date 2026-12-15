@@ -1037,11 +1037,16 @@ def _build_wave32_reduce_module(return_lse, small):
                 if base + 4 <= splits:
                     acc = add_group(acc, base, 4)
                     base = base + 4
-                while base < splits:
+                if base + 3 <= splits:
+                    acc = add_group(acc, base, 3)
+                    base = base + 3
+                elif base + 2 <= splits:
+                    acc = add_group(acc, base, 2)
+                    base = base + 2
+                if base < splits:
                     acc = acc + load_partial(base) * Vec.filled(
                         width, weight(base), fx.Float32
                     )
-                    base = base + 1
             else:
                 mask = active_mask
                 while mask != 0:
