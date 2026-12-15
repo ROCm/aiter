@@ -1229,15 +1229,17 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
 // No host work, no allocation, no sync: capture it in a CUDA graph (or launch it before the graph) once per step;
 // every PA launch of the step reads the same tables.
 //   context_lens : device int32 [capacity <= max_batch]; the first entry <= 0 ends the batch (CUDA-graph padding
-//                  with zero lengths), num_requests (nullable device int32 [1]) bounds it too. Every length of the
-//                  batch must be >= q_len (else: an empty schedule, info[0] != 0).
+//                  must use length 0), num_requests (nullable device int32 [1]) bounds it too. A request of the
+//                  batch the kernels cannot run (length in [1, q_len), or above row_stride pages) is dropped: no
+//                  work (its rows are not written), the others scheduled; info[0] = 6. The host generator raises.
 //   workers      : metadata workers; the grid is grid_workers = round_up(workers, pad) (pad = cluster size).
 //   item_pages   : integral charge per extra item (16 verify, 12 decode; <= 0: aiter's serial generator only).
 //   row_stride   : 0: kv_indptr = 4 x cumsum(ceil(len / 256)) (flattened page table, like the host generator);
 //                  > 0: kv_indptr[b] = 4 b row_stride (kv_indices is a [capacity, row_stride] block table;
-//                  a request above row_stride pages gives an empty schedule, status 1).
-// info (device, dst[info..]): {status (0 ok; else the kernel wrote an empty schedule: 1 bad lengths / arguments,
-// 4 capacity), split rows, items, groups, largest items per worker, cost-aware fill chosen, K*, flags, clocks}.
+//                  a request above row_stride pages is dropped).
+// info (device, dst[info..]): {status (0 ok; 6 requests dropped, the rest scheduled; else the kernel wrote an empty
+// schedule: 1 bad lengths / arguments, 2/3/5 internal, 4 capacity), split rows, items, groups, largest items per
+// worker, cost-aware fill chosen, K*, flags, clocks, ..., [18] dropped requests, [19] first dropped request (-1)}.
 AITER_CTYPES_DEFINE_ENTRYPOINT(
     pa_decode_bf16_hm_metadata_gpu,
     (aiter_tensor_t* dst,
@@ -1746,7 +1748,37 @@ size_t swa_lds_bytes(uint32_t slots)
     return size_t(kSwaWaves) * std::max<size_t>(size_t(slots) * 8192, 64 * 272 + 256);
 }
 
+// The default object for `batch` requests on a device with `cus` CUs (rule above); the only copy
+// of the rule (pa_decode_bf16_swa_kernel asks pa_decode_bf16_hm_swa_object).
+int hm_swa_default_object(int64_t batch, int64_t kv_heads, int64_t cus)
+{
+    const int64_t n = batch * kv_heads;
+    return 2 * n <= cus ? 1 : 8 * n <= 5 * cus ? 2 : 0;
+}
+
+int64_t device_cus(int device)
+{
+    int cus = 0;
+    HIP_CALL(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, device));
+    return cus;
+}
+
 } // namespace
+
+// The sliding-window object pa_decode_bf16_hm_swa_asm(object = -1) runs for `batch` requests:
+// 0 plain, 1 rs, 2 rv. num_cu <= 0: the CU count of the current device.
+AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_swa_object,
+                               (int batch, int kv_heads, int num_cu, hipStream_t stream),
+                               (batch, kv_heads, num_cu, stream))
+{
+    (void)stream;
+    AITER_CHECK(batch >= 0 && (kv_heads == 2 || kv_heads == 4), "pa_decode_bf16_hm_swa_object: bad batch ",
+                batch, " / kv_heads ", kv_heads);
+    int device = 0;
+    if(num_cu <= 0)
+        HIP_CALL(hipGetDevice(&device));
+    return hm_swa_default_object(batch, kv_heads, num_cu > 0 ? num_cu : device_cus(device));
+}
 
 // Sliding-window verify attention (+ the fused epilogue), one launch, no metadata. Returns the object used
 // (0 plain, 1 rs, 2 rv).
@@ -1813,9 +1845,8 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
     check_dev_i32(kv_indptr, "kv_indptr", device, batch);
     check_dev_i32(kv_indices, "kv_indices", device, 1);
     const int64_t n   = batch * kv_heads;
-    const int64_t cus = (int64_t)get_num_cu_func();
     if(object < 0)
-        object = 2 * n <= cus ? 1 : 8 * n <= 5 * cus ? 2 : 0;
+        object = hm_swa_default_object(batch, kv_heads, device_cus(device));
     const HmSwaObject& obj = kHmSwaObjects[object];
     const int64_t grid   = obj.row_split ? 2 * n : n;
     AITER_CHECK(grid <= INT32_MAX, fn, ": batch too large");
