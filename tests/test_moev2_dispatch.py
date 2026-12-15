@@ -2308,7 +2308,7 @@ def test_a16w4_defaults(monkeypatch):
     res = _a16w4_resolve(monkeypatch, interleaved)
     assert res.metadata.stage1.func.__name__ == "cktile_moe_stage1"
     assert res.metadata.stage1.keywords["split_k"] == 1
-    # Relu2 with a gate-only w1: CK-Tile on gfx950, legacy CK on gfx942.
+    # Relu2 with a gate-only w1: CK-Tile on gfx950, rejected on gfx942.
     relu2 = functools.partial(
         _a16w4_problem, activation=ActivationType.Relu2, g1u1=False
     )
@@ -2316,7 +2316,17 @@ def test_a16w4_defaults(monkeypatch):
     assert res.metadata.stage1.func.__name__ == "cktile_moe_stage1"
     assert res.metadata.stage1.keywords["split_k"] == 1
     res = _a16w4_resolve(monkeypatch, relu2(arch="gfx942"))
-    assert "CK 2-stage a16w4 is not ported" in res.declined
+    assert res.declined == "no feasible plan"
+    # gfx942 a16w4 (Silu, Swiglu, Situv2): 64 KiB LDS-safe FlyDSL tiles.
+    for act in (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2):
+        for token, tile_m in ((64, 16), (2048, 32), (16384, 64)):
+            res = _a16w4_resolve(
+                monkeypatch,
+                _a16w4_problem(activation=act, token=token, arch="gfx942"),
+            )
+            assert res.plan.structure()[0][2] == "flydsl.gemm1"
+            kn1 = res.metadata.stage1.keywords["kernelName"]
+            assert kn1 == f"flydsl_moe1_abf16_wfp4_bf16_t{tile_m}x128x128"
     # Half-prepacked (opus_weights_shuffled=False): cktile_relu2 does not cover
     # this. Without `cktile_split_k`'s own Relu2 exclusion, a shape whose default
     # split-K is above 1 falls through to it regardless (it only excludes fp4x2
@@ -3351,14 +3361,13 @@ def test_main_legacy_rows_against_legacy(monkeypatch):
         assert not any("using the stage2 FP8 row" in m for _, m in logs)
         assert (v2, v2_logs) == (ref, logs)
     with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
-        # A gfx942 MXFP8 x MXFP4 1-stage row with per-expert bias: discarded.
+        # A gfx942 MXFP8 x MXFP4 1-stage row matched for Silu: discarded, and
+        # both legacy and v2 fall back to the gfx942 a16w4 FlyDSL heuristic.
         monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
         args, kwargs = _a16w4_problem(
+            activation=ActivationType.Silu,
             token=1024,
             shape=(7168, 512, 896, 16),
-            has_stage1_bias=True,
-            situ_beta=4.0,
-            situ_linear_beta=25.0,
         ).legacy_key()
         p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
         keys, _ = tuned.lookup_keys(p)
@@ -3376,6 +3385,28 @@ def test_main_legacy_rows_against_legacy(monkeypatch):
         (ref, logs), (v2, v2_logs) = _legacy_and_v2(a16w4, args, kwargs)
         assert any("discarding gfx942 MXFP8" in m for _, m in logs)
         assert (v2, v2_logs) == (ref, logs)
+        # Mixed FlyDSL + CK2stages row on gfx942 MXFP4: discarded by both sides.
+        ck_row = {
+            "block_m": 32,
+            "ksplit": 0,
+            "run_1stage": 0,
+            "kernelName1": "flydsl_moe1_abf16_wfp4_bf16_t32x128x128",
+            "kernelName2": "moe_ck2stages_gemm2_256x32x128x128_1x4_MulABScaleExpertWeightShuffled_v3_Nswizzle0_Quant3_MulRoutedWeight1_FP4X2_FP4X2_B16",
+        }
+        monkeypatch.setattr(legacy, "cfg_2stages", ({key: ck_row}, {}))
+        (ref, logs), (v2, v2_logs) = _legacy_and_v2(a16w4, args, kwargs)
+        assert any("CK2stages" in m for _, m in logs)
+        assert (v2, v2_logs) == (ref, logs)
+        # With per-expert bias on gfx942 MXFP4, legacy raises and v2 declines.
+        bias_args, bias_kwargs = _a16w4_problem(
+            token=1024,
+            shape=(7168, 512, 896, 16),
+            has_stage1_bias=True,
+        ).legacy_key()
+        legacy.get_2stage_cfgs.cache_clear()
+        with pytest.raises(NotImplementedError, match="per-expert bias"):
+            legacy.get_2stage_cfgs.__wrapped__(*bias_args, **bias_kwargs)
+        assert a16w4.LOCAL.dispatch_record(bias_args, bias_kwargs) is None
 
 
 def test_prologue_normalizes_a_silu_limit_as_legacy():
@@ -4033,3 +4064,122 @@ def test_shape_is_frozen():
         s.m = 3
     assert ActSpec("silu").activation == ActivationType.Silu
     assert WeightLayout("16x16", "separated").g1u1
+
+
+def test_moev2_sort_alignment_and_a16wmix_runtime_limits(monkeypatch):
+    import functools
+    from types import SimpleNamespace
+
+    from aiter.moev2.segments import flydsl as flydsl_seg
+    from aiter.moev2.segments import sort as sort_mod
+
+    class _Call:
+        def __init__(self, out):
+            self.global_E, self.model_dim, self.dtype = 4, 4, torch.bfloat16
+            self._d = {
+                "topk_ids": None,
+                "topk_weight": None,
+                "expert_mask": None,
+                "num_local_tokens": None,
+                "moe_sorting_dispatch_policy": 0,
+                "output": out,
+            }
+
+        def __getitem__(self, k):
+            return self._d[k]
+
+    buf = torch.empty(17, dtype=torch.bfloat16)
+    odd_out, even_out = buf[1:].view(4, 4), buf[:16].view(4, 4)
+    assert odd_out.data_ptr() % 4 == 2 and even_out.data_ptr() % 4 == 0
+
+    seen = []
+    monkeypatch.setattr(
+        sort_mod.Sort,
+        "run",
+        lambda self, *a, **kw: (
+            seen.append(("Sort", a[9])),
+            (None, None, None, None, torch.zeros(4, 4, dtype=torch.bfloat16)),
+        )[1],
+    )
+    monkeypatch.setattr(
+        sort_mod.SortAux,
+        "run",
+        lambda self, *a, **kw: (
+            seen.append(("SortAux", kw["output"])),
+            (
+                None,
+                None,
+                None,
+                None,
+                torch.zeros(4, 4, dtype=torch.bfloat16),
+                None,
+                None,
+            ),
+        )[1],
+    )
+    monkeypatch.setattr(sort_mod, "call_params", lambda run: (False, False))
+    monkeypatch.setattr(
+        sort_mod, "parse_g2_kname_any", lambda name: {"atomic": True, "v2": True}
+    )
+    monkeypatch.setattr(
+        sort_mod,
+        "_sorted",
+        lambda run, routing: run.values.__setitem__("sorted", routing),
+    )
+
+    for out in (odd_out, even_out):
+        run = SimpleNamespace(
+            c=_Call(out),
+            block_size_M=16,
+            after_sort=None,
+            values={},
+            metadata=SimpleNamespace(
+                output_aux=1,
+                stage2=functools.partial(
+                    flydsl_seg._flydsl_stage2_wrapper,
+                    kernelName="flydsl_moe2_abf16_wfp4_bf16_t16x128x128_atomic",
+                ),
+            ),
+        )
+        sort_mod.Sort().execute(run, {})
+        sort_mod.SortAux().execute(run, {})
+
+    assert seen[0] == ("Sort", None)
+    assert seen[1] == ("SortAux", None)
+    assert seen[2][0] == "Sort" and seen[2][1] is even_out
+    assert seen[3][0] == "SortAux" and seen[3][1] is even_out
+
+    kn1 = "flydsl_moe1_abf16_wfp4_bf16_t32x128x128"
+    with pytest.raises(ValueError, match="block_size_M=16"):
+        flydsl_seg._check_a16wmix_runtime_limits(
+            kn1,
+            block_size_M=16,
+            block_m=32,
+            M=64,
+            topk=4,
+            global_E=8,
+            model_dim=512,
+            inter_dim=256,
+        )
+    with pytest.raises(NotImplementedError, match="input tensor size"):
+        flydsl_seg._check_a16wmix_runtime_limits(
+            kn1,
+            block_size_M=None,
+            block_m=32,
+            M=1 << 20,
+            topk=1,
+            global_E=8,
+            model_dim=2048,
+            inter_dim=256,
+        )
+    with pytest.raises(NotImplementedError, match="intermediate tensor size"):
+        flydsl_seg._check_a16wmix_runtime_limits(
+            kn1,
+            block_size_M=None,
+            block_m=32,
+            M=1 << 18,
+            topk=8,
+            global_E=8,
+            model_dim=512,
+            inter_dim=1024,
+        )

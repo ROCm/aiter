@@ -27,6 +27,7 @@ from aiter import (
     mxfp4_moe_sort_fwd,
 )
 from aiter import get_hip_quant as get_quant
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.mxfp4_kname import _parse_mxfp4_g1_kname
 
@@ -138,15 +139,27 @@ class QuantA1(Segment):
 
 def _keeps_bf16(dtype, w1_dtype, q_dtype_a, activation, ksplit, is_shuffled):
     """The legacy condition under which the GEMM2 input is not quantized: bf16/fp16
-    activations into fp4 weights with Swiglu, SiTUv2 or Relu2, or any activations into
-    a split-K GEMM on preshuffled fp4 weights (both quantize inline)."""
+    activations into fp4 weights with Swiglu, SiTUv2, Relu2 (or Silu on gfx942), or
+    any activations into a split-K GEMM on preshuffled fp4 weights (inline quant)."""
     return (
-        dtype in [dtypes.bf16, dtypes.fp16]
+        dtype in (dtypes.bf16, dtypes.fp16)
         and w1_dtype == dtypes.fp4x2
         and (
-            q_dtype_a in [dtypes.bf16, dtypes.fp16]
-            and activation
-            in (ActivationType.Swiglu, ActivationType.Situv2, ActivationType.Relu2)
+            (
+                q_dtype_a in (dtypes.bf16, dtypes.fp16)
+                and (
+                    activation
+                    in (
+                        ActivationType.Swiglu,
+                        ActivationType.Situv2,
+                        ActivationType.Relu2,
+                    )
+                    or (
+                        activation == ActivationType.Silu
+                        and get_gfx_runtime() == "gfx942"
+                    )
+                )
+            )
             or (ksplit > 1 and is_shuffled)
         )
     )
@@ -177,20 +190,26 @@ def quant_a1_mxfp4(
     if not metadata.prequant:
         return hidden_states, None
     if (
-        dtype in [dtypes.bf16, dtypes.fp16]
+        dtype in (dtypes.bf16, dtypes.fp16)
         and w1_dtype == dtypes.fp4x2
         and (
-            q_dtype_a in [dtypes.bf16, dtypes.fp16]
-            and (
-                activation
-                in (
-                    ActivationType.Swiglu,
-                    ActivationType.Situv2,
-                    ActivationType.Relu2,
+            (
+                q_dtype_a in (dtypes.bf16, dtypes.fp16)
+                and (
+                    activation
+                    in (
+                        ActivationType.Swiglu,
+                        ActivationType.Situv2,
+                        ActivationType.Relu2,
+                    )
+                    or gate_mode == GateMode.INTERLEAVE
+                    or (
+                        activation == ActivationType.Silu
+                        and get_gfx_runtime() == "gfx942"
+                    )
                 )
-                or gate_mode == GateMode.INTERLEAVE
             )
-            or (q_dtype_a in [dtypes.fp4x2] and metadata.ksplit > 1 and is_shuffled)
+            or (q_dtype_a == dtypes.fp4x2 and metadata.ksplit > 1 and is_shuffled)
         )
     ):
         return hidden_states.to(dtype), None

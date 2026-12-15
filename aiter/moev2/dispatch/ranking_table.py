@@ -259,15 +259,15 @@ RANKING = (
         ],
         otherwise=[CKTILE_2STAGE],
     ),
-    # The same with SiTUv2: the FlyDSL a16w4 heuristic; else CK-Tile split-K; else the
-    # CK branch (fp4 weights, empty kernelName1).
+    # The same with SiTUv2 (and Silu on gfx942): the FlyDSL a16w4 heuristic; else
+    # CK-Tile split-K; else the CK branch (fp4 weights, empty kernelName1).
     Entry(
         "a16w4_situv2",
         match(
             quant_type=QuantType.per_1x32,
             act_dtype=dtypes.bf16,
             w1_dtype=dtypes.fp4x2,
-            activation="situv2",
+            activation={"situv2", "silu"},
         ),
         regions=[
             Region(when(flydsl_mxfp4=True), prefer=[FLYDSL_2STAGE]),
@@ -280,8 +280,7 @@ RANKING = (
             ),
         ],
     ),
-    # Gate-only Relu2: the CK-Tile Relu2 branch (gfx950, preshuffled); else CK-Tile
-    # split-K; else the CK branch.
+    # Gate-only Relu2: the CK-Tile Relu2 branch (gfx950, preshuffled); else legacy.
     Entry(
         "a16w4_relu2",
         match(
@@ -293,10 +292,7 @@ RANKING = (
         regions=[
             Region(when(cktile_relu2=True), prefer=[CKTILE_2STAGE]),
             Region(
-                when(cktile_relu2=False, cktile_split_k=True), prefer=[CKTILE_2STAGE]
-            ),
-            Region(
-                when(cktile_relu2=False, cktile_split_k=False),
+                when(cktile_relu2=False),
                 legacy="CK 2-stage a16w4",
             ),
         ],

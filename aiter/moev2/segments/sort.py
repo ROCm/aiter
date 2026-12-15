@@ -45,6 +45,7 @@ from ..execute.metadata import AsmMoeMode
 from ..problem import scale_spec
 from .base import Cap, Segment
 from .defaults import BLOCK_SIZE_M
+from .flydsl import _is_flydsl_stage2
 
 _USE_CK_MOE_SORTING = os.environ.get("AITER_USE_CK_MOE_SORTING", "0") == "1"
 _USE_FLYDSL_MOE_SORTING = os.environ.get("AITER_USE_FLYDSL_MOE_SORTING", "0") == "1"
@@ -896,6 +897,17 @@ class Sort(Segment):
     def execute(self, run, params):
         c = run.c
         route_reduce, local_topk_ids = call_params(run)
+        output = c["output"]
+        sort_output = (
+            None
+            if (
+                not route_reduce
+                and _is_flydsl_stage2(run.metadata.stage2)
+                and output is not None
+                and output.data_ptr() % 4 != 0
+            )
+            else output
+        )
         sorting_ret = self.run(
             c["topk_ids"],
             c["topk_weight"],
@@ -906,7 +918,7 @@ class Sort(Segment):
             c["expert_mask"],
             c["num_local_tokens"],
             c["moe_sorting_dispatch_policy"],
-            c["output"],
+            sort_output,
             accumulate=not route_reduce,
             return_local_topk_ids=local_topk_ids,
         )
@@ -979,6 +991,17 @@ class SortAux(Sort):
                 "use a flydsl_moe2_layout_ GEMM2."
             )
         route_reduce, local_topk_ids = call_params(run)
+        output = c["output"]
+        aux_sort_output = (
+            None
+            if (
+                g2["atomic"]
+                and not route_reduce
+                and output is not None
+                and output.data_ptr() % 4 != 0
+            )
+            else output
+        )
         sorting_ret = self.run(
             c["topk_ids"],
             c["topk_weight"],
@@ -990,7 +1013,7 @@ class SortAux(Sort):
             c["num_local_tokens"],
             output_aux=metadata.output_aux,
             accumulate=g2["atomic"] and not route_reduce,
-            output=c["output"],
+            output=aux_sort_output,
             return_local_topk_ids=local_topk_ids,
         )
         (

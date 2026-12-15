@@ -34,7 +34,11 @@ from ..dispatch.ops import Op
 from ..execute import executor
 from ..policy import quant_remap, resolve_activation_dtype
 from ..problem import CallFacts, FrozenMap
-from ..segments.flydsl import _flydsl_stage2_fp8_enabled, _mxfp4_intermediate_enabled
+from ..segments.flydsl import (
+    _check_a16wmix_runtime_limits,
+    _flydsl_stage2_fp8_enabled,
+    _mxfp4_intermediate_enabled,
+)
 from ..segments.flydsl_fhmoe import _validate_fhmoe_metadata_consistency
 from ..segments.mxmoe import (
     _is_mxfp4_inline_sort,
@@ -536,18 +540,20 @@ class LocalDispatch:
                 f"FHMoE block_size_M={c.block_size_M} does not match the selected "
                 f"kernel block size {resolution.metadata.block_m}"
             )
-        stage1 = getattr(resolution.metadata.stage1, "keywords", {}).get("kernelName")
-        if (
-            str(stage1 or "").startswith("flydsl_moe1_abf16_wbf16_")
-            and c.block_size_M is not None
-            and int(c.block_size_M) != int(resolution.metadata.block_m)
-        ):
-            # Its tile sizes the sort and both GEMMs; the name has no sort block.
-            raise ValueError(
-                f"a16w16 block_size_M={c.block_size_M} does not match kernel tile "
-                f"{resolution.metadata.block_m}; moe_sorting and both gemm tiles "
-                "share this size"
-            )
+        _a16wmix_kn1 = str(
+            getattr(resolution.metadata.stage1, "keywords", {}).get("kernelName", "")
+            or ""
+        )
+        _check_a16wmix_runtime_limits(
+            _a16wmix_kn1,
+            block_size_M=c.block_size_M,
+            block_m=resolution.metadata.block_m,
+            M=c.M,
+            topk=c.topk,
+            global_E=c.global_E,
+            model_dim=c.model_dim,
+            inter_dim=c.inter_dim,
+        )
         plan, metadata = resolution.plan, resolution.metadata
         if problem is not None:
             if dispatched is primary and decision.plan is not None:

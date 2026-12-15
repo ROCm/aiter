@@ -346,7 +346,7 @@ def flydsl_a16w4_gemm1(
         float(swiglu_limit),
         inter_sorted_bf16.data_ptr(),
         *shared_ptrs,
-        torch.cuda.current_stream() if stream is None else stream,
+        torch.cuda.current_stream(a_bf16.device) if stream is None else stream,
     )
     return inter_sorted_bf16
 
@@ -514,7 +514,11 @@ def flydsl_a16w4_gemm2(
         int(grid),
         flat_out.data_ptr(),
         *shared_ptrs,
-        torch.cuda.current_stream() if stream is None else stream,
+        (
+            torch.cuda.current_stream(inter_sorted_bf16.device)
+            if stream is None
+            else stream
+        ),
     )
     return flat_out
 

@@ -42,7 +42,7 @@ from .flydsl import (
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
 )
-from .mxfp4 import A16W4_ARCHS, a16w4, mxfp4, mxfp8, swiglu_bias
+from .mxfp4 import a16w4, mxfp4, mxfp8, swiglu_bias
 from .stage import Stage1, Stage2
 
 
@@ -297,11 +297,11 @@ def _is_cktile_mxfp4_stage2_name(kernel_name):
 
 
 def cktile_mxfp4_ok(p) -> bool:
-    """The legacy `cktile_mxfp4_ok`: CK-Tile keeps an MXFP4 shape unless its stage 2 is
-    unsafe (`inter_dim % 256`, `cktile_mxfp4_unsafe`) and the heuristic FlyDSL path can
-    take it over."""
+    """The legacy `cktile_mxfp4_ok`: CK-Tile has no FP4 instances on gfx942, and keeps
+    other MXFP4 shapes unless its stage 2 is unsafe (`inter_dim % 256`,
+    `cktile_mxfp4_unsafe`) and the heuristic FlyDSL path can take it over."""
     s = p.shape
-    return not (
+    return p.arch != "gfx942" and not (
         cktile_mxfp4_unsafe(p)
         and _can_reroute_mxfp4_to_flydsl(
             model_dim=s.model_dim,
@@ -390,8 +390,14 @@ def cktile_relu2(p) -> bool:
 
 def flydsl_a16w4(p) -> bool:
     """The legacy `_is_a16w4`: bf16 activations into MXFP4 weights on the FlyDSL a16w4
-    kernels, for SiTUv2, and for Swiglu where CK-Tile is unsafe (`cktile_mxfp4_ok`)."""
+    kernels, for SiTUv2, Swiglu where CK-Tile is unsafe (`cktile_mxfp4_ok`), and
+    supported gfx942 MXFP4 a16w4 calls."""
     activation = p.activation.activation
+    is_gfx942_a16w4 = p.arch == "gfx942" and activation in (
+        ActivationType.Situv2,
+        ActivationType.Swiglu,
+        ActivationType.Silu,
+    )
     return (
         p.out_dtype in (dtypes.bf16, dtypes.fp16)
         and p.quant_type == QuantType.per_1x32
@@ -401,7 +407,8 @@ def flydsl_a16w4(p) -> bool:
         and p.layout.g1u1
         and "doweight_stage1" not in p.features
         and (
-            activation == ActivationType.Situv2
+            is_gfx942_a16w4
+            or activation == ActivationType.Situv2
             or (activation == ActivationType.Swiglu and not cktile_mxfp4_ok(p))
         )
     )
@@ -447,7 +454,8 @@ def cktile_split_k(p, ksplit=None) -> bool:
             p.quant_type, s.m, s.topk, s.experts, s.inter_dim, s.model_dim
         )
     return (
-        p.out_dtype in (dtypes.bf16, dtypes.fp16)
+        p.arch != "gfx942"
+        and p.out_dtype in (dtypes.bf16, dtypes.fp16)
         and p.quant_type == QuantType.per_1x32
         and p.w1.dtype == dtypes.fp4x2
         and p.any_shuffled
@@ -517,7 +525,7 @@ def cktile_branch(p, ksplit, tuned_row) -> DefaultKernels | None:
 def cktile_caps():
     return (
         Cap(
-            arch=A16W4_ARCHS,
+            arch=frozenset({"gfx950"}),
             act_in=frozenset({a16w4()}),
             w1=frozenset({mxfp4()}),
             w2=frozenset({mxfp4()}),
@@ -701,7 +709,14 @@ class CktileGemm2(Stage2):
 
     def check_row(self, p, row, kernel_name1=""):
         kn2 = str(row.get("kernelName2", "") or "").strip()
-        if cktile_mxfp4_unsafe(p) and _is_cktile_mxfp4_stage2_name(kn2):
+        if (
+            cktile_mxfp4_unsafe(p)
+            or (
+                p.arch == "gfx942"
+                and p.quant_type == QuantType.per_1x32
+                and p.w1.dtype == dtypes.fp4x2
+            )
+        ) and _is_cktile_mxfp4_stage2_name(kn2):
             return RowRejection(
                 "[fused_moe] discarding unsafe CK-Tile MXFP4 stage2 config "
                 f"for inter_dim={p.shape.inter_dim}; using default heuristics"
