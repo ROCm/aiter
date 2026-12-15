@@ -78,6 +78,8 @@ ENV_NOT_CODE = frozenset(
         # its own factory arguments (v41_shared, its tile, shared_add).
         "AITER_MEGA_SHARED_IN",
         "AITER_MEGA_SHARED_PLAN",
+        # iod_locality: whether weight placement probes its storage first.
+        "AITER_MOE_IOD_ALIGN_CHECK",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
@@ -367,10 +369,16 @@ AOT_CACHES = {
         ),
     },
     # gfx1250 grouped MoE
+    "iod_pack_gfx1250": {
+        "sources": ("kernels/iod/compact_math.py", "kernels/iod/device.py"),
+    },
     "grouped_gemm_a8w4_tdm_gfx1250": {
         "sources": (
+            "iod_locality.py",
             "kernels/act.py",
             "kernels/gemm_common_gfx1250.py",
+            "kernels/iod/compact_math.py",
+            "kernels/iod/device.py",
             "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
             "kernels/mega_moe_gfx1250/types.py",
             "kernels/quant_utils.py",

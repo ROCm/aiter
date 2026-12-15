@@ -1,0 +1,518 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""IOD-local placement of MoE GEMM weights on gfx1250 (SPX + NPS1).
+
+On SPX + NPS1 a byte at ``addr`` is homed on IOD
+``a14 ^ a17 ^ a20 ^ a23 ^ a26``. In a physically contiguous allocation of at
+least 128 MiB, which the driver aligns to 128 MiB, those address bits are the
+offset's, so every 16 KiB granule's home follows from its offset and nothing
+needs to be probed. Workgroup b runs on domain ``((b + c) % 8) >= 4``, c the
+rotation of its launch, which the kernels read at run time
+(``kernels/iod/device.launch_rotation``); domain d runs on home d ^ 1.
+
+``place`` (``aiter.ops.shuffle.moe_shuffle_weight_scale``, at weight-load
+time) packs a raw MXFP4 weight ([E, N, K/2] bytes) and its e8m0 scales
+([E, N, K/32] bytes) on the GPU straight into such allocations. Its unit
+(expert e, column c, k-block a) is n rows [256 c, 256 c + 256) x k
+[128 a, 128 a + 128): one 16 KiB granule of B, the 16 row groups' 1 KiB
+16x16-shuffled pieces back to back, and 1 KiB of scales, the column's 8
+n32k4 super-rows' 128 B pieces. A tile_n x tile_k tile, tile_k a multiple of
+128 and tile_n a multiple of 256 or a divisor of it, is whole units or one
+contiguous row range of each.
+
+A column's units are on one domain. Runs of ``GROUP`` columns of an expert
+alternate domains (``column_domains``); the last runs balance: when the run
+count is odd the last run and the leftover columns, else the leftover
+columns, split in half, an odd middle column's k-blocks alternating domains.
+A unit's address follows from (e, c, a) alone (``kernels/iod/compact_math``),
+the same arithmetic in the packer and in the kernels.
+
+The weight and its scales use separate contiguous allocations. The placement
+registry holds the scale until the weight storage is released, so the scale
+must not keep that storage alive. The contiguous flag is best effort. On a
+fragmented heap, a run can be misaligned. When AITER_MOE_IOD_ALIGN_CHECK=1,
+a phase probe checks sampled pages of each allocation before packing. A
+failed check leaves the weight unplaced.
+"""
+
+import ctypes
+import functools
+import logging
+import os
+import weakref
+
+import numpy as np
+import torch
+
+from .kernels.iod.compact_math import column_plan, compact_units, origin_half
+
+logger = logging.getLogger("aiter")
+
+GRAN = 16384
+UNIT_N, UNIT_K = 256, 128
+SC_UNIT = 1024
+SC_PER_GRAN = GRAN // SC_UNIT
+# Columns per domain run: a 1024-wide cluster span (512 x 2 or 256 x 4) reads
+# one domain.
+GROUP = 4
+# hipExtMallocWithFlags: physically contiguous; at least PERIOD bytes, so the
+# allocation starts on a home-hash period.
+_HIP_DEVICE_MALLOC_CONTIGUOUS = 0x4
+PERIOD = 128 << 20
+PAGE = 2 << 20
+# Pages the alignment check probes per allocation, spread over it.
+PROBE_PAGES = 64
+# The home formula holds on one compute partition over one memory partition.
+_PARTITION = ("SPX", "NPS1")
+_SYSFS_PCI = "/sys/bus/pci/devices"
+# CLR 7.16 maps a contiguous allocation uncached (no L2 / MALL), slower than
+# the placement gains.
+_MIN_HIP_RUNTIME = (7, 17, 26405)
+
+# Placed weight address -> (scale, N, K). The entry keeps the placed scale
+# alive while the weight's storage lives, and is dropped when that storage is
+# freed, before its address can be reused.
+_PLACED = {}
+_WARNED = set()
+_NOTED = set()
+
+
+def _drop(key, entry) -> None:
+    if _PLACED.get(key) is entry:
+        del _PLACED[key]
+
+
+def supported(N, K) -> bool:
+    """Whether a weight of N x K per expert has a placed layout."""
+    if not (N % UNIT_N == 0 and K % UNIT_K == 0 and K // UNIT_K <= 64):
+        return False
+    # A split column's k-blocks alternate domains: an odd count of them leaves
+    # the domains a unit apart per expert.
+    return (K // UNIT_K) % 2 == 0 or not (column_domains(N // UNIT_N) < 0).any()
+
+
+def fits(E, N, K) -> bool:
+    """Whether E experts' scale units (1 KiB each) fill whole granule pairs on
+    each domain; the B units (one granule each) then do too."""
+    return (E * (N // UNIT_N) * (K // UNIT_K)) % (2 * SC_PER_GRAN) == 0
+
+
+def readable(tile_n, tile_k) -> bool:
+    """Whether a grouped GEMM tiled tile_n x tile_k reads the placed layout."""
+    return tile_k % UNIT_K == 0 and (
+        tile_n % UNIT_N == 0 or (UNIT_N % tile_n == 0 and tile_n % 32 == 0)
+    )
+
+
+def column_domains(nc, group=GROUP):
+    """[nc] domain of each column (0, 1), -1 for a split column; balanced."""
+    group = max(1, min(group, nc))
+    dom = (np.arange(nc) // group) & 1
+    full = nc // group
+    tail0 = (full - 1) * group if full % 2 else full * group
+    tail = nc - tail0
+    if tail:
+        half = tail // 2
+        dom[tail0 : tail0 + half] = 0
+        dom[tail0 + tail - half :] = 1
+        if tail % 2:
+            dom[tail0 + half] = -1
+    return dom
+
+
+def domain_tile(t, d, n_mu, nt, run, cn, sel):
+    """(m-unit, first n-tile) of task t of domain d's persistent schedule.
+
+    n-tiles come ``run`` (a power of two, a multiple of ``cn``) to a domain
+    run; clusters of ``cn`` n-tiles, n fastest within an m-unit. Domain d takes
+    the clusters of its runs, then its half of the balancing tail (first half
+    domain 0), and m-units in turn of a middle tail cluster. ``sel(c, a, b)``
+    is ``a if c else b`` for the caller's integer type; ``nt`` may be traced.
+    Returns also the task count of domain d.
+    """
+    full = nt // run
+    nreg = full - (full & 1)
+    tu = (nt - nreg * run) // cn
+    ru = run // cn
+    creg = (nreg >> 1) * ru
+    own = creg + (tu >> 1)
+    shared = tu & 1
+    tasks = n_mu * own + shared * ((n_mu + 1 - d) >> 1)
+    own1 = sel(own > 0, own, own * 0 + 1)
+    mu = t // own1
+    c = t - mu * own1
+    r = c // ru
+    n_reg = ((r << 1) + d) * run + (c - r * ru) * cn
+    n_tail = nreg * run + (d * (tu - (tu >> 1)) + c - creg) * cn
+    n_own = sel(c < creg, n_reg, n_tail)
+    is_shared = t >= n_mu * own
+    k = t - n_mu * own
+    mu = sel(is_shared, (k << 1) + d, mu)
+    n = sel(is_shared, nreg * run + (tu >> 1) * cn, n_own)
+    return mu, n, tasks
+
+
+def schedule_run(tile_n, cn, group=GROUP):
+    """n-tiles per domain run of a tile_n-wide, cn-cluster schedule."""
+    return max(max(1, group * UNIT_N // tile_n), cn)
+
+
+def schedule_fits(tile_n, cn, group=GROUP) -> bool:
+    """Whether ``domain_tile`` covers a tile_n-wide, cn-cluster grid: its runs
+    must be whole clusters (not so for cn = 3 below tile_n 512)."""
+    return schedule_run(tile_n, cn, group) % cn == 0
+
+
+def unit_slots(E, N, K):
+    """([E NC KA] granule of B, [E NC KA] 1 KiB slot of scales) of each unit,
+    in (e, c, a) order, in the placed weight and scale."""
+    nc, ka = N // UNIT_N, K // UNIT_K
+    e, c, a = (x.reshape(-1) for x in np.indices((E, nc, ka), dtype=np.int64))
+    d, q, u = compact_units(column_plan(e, c, nc, ka, np.where), a, ka, np.where)
+    qs = u >> 4
+    return 2 * q + origin_half(q, d), (2 * qs + origin_half(qs, d)) * SC_PER_GRAN + (
+        u & (SC_PER_GRAN - 1)
+    )
+
+
+def _units(t, E, N, KA, interleave, scale):
+    """[E, NC, KA, unit bytes] view of a raw weight (or scale) [E, N, ...] in
+    each unit's byte order; ``interleave`` takes GGUU rows as GUGU."""
+    NC = N // UNIT_N
+    if scale:
+        # Row r's 4 scale bytes of k-block a, rows in order.
+        if interleave:
+            v = t.view(E, 2, NC, 128, KA, 4).permute(0, 2, 4, 3, 1, 5)
+        else:
+            v = t.view(E, NC, 256, KA, 4).permute(0, 1, 3, 2, 4)
+        return v, SC_UNIT
+    # 16-byte vector v = row group * 64 + k vector * 16 + row (16x16 shuffle).
+    if interleave:
+        v = t.view(E, 2, NC, 16, 8, KA, 4, 16).permute(0, 2, 5, 3, 6, 4, 1, 7)
+    else:
+        v = t.view(E, NC, 16, 16, KA, 4, 16).permute(0, 1, 4, 2, 5, 3, 6)
+    return v, GRAN
+
+
+def pack(weight, scale, out_w, out_s, interleave=False):
+    """Write raw ``weight`` [E, N, K/2] and ``scale`` [E, N, K/32] (bytes, row
+    major, contiguous) into ``out_w`` / ``out_s`` (same sizes) in the placed
+    layout: on the GPU one kernel pass (``kernels/iod/pack``), elsewhere
+    ``pack_reference``. ``interleave``: GGUU rows in, GUGU rows placed."""
+    if not out_w.is_cuda:
+        pack_reference(weight, scale, out_w, out_s, interleave)
+        return
+    import flydsl.expr as fx
+
+    from .kernels.iod.pack import build_pack
+    from .kernels.tensor_shim import _run_compiled
+
+    E, N = int(weight.shape[0]), int(weight.shape[1])
+    K = int(weight.shape[-1]) * 2
+    _run_compiled(
+        build_pack.lazy(),
+        weight.data_ptr(),
+        scale.data_ptr(),
+        out_w.data_ptr(),
+        out_s.data_ptr(),
+        E,
+        N // UNIT_N,
+        K // UNIT_K,
+        int(bool(interleave)),
+        fx.Stream(torch.cuda.current_stream(out_w.device)),
+        specialization_key=out_w.device,
+    )
+
+
+def pack_reference(
+    weight, scale, out_w, out_s, interleave=False, chunk_bytes=256 << 20
+):
+    """``pack`` with torch gathers and scatters, on any device."""
+    E, N = int(weight.shape[0]), int(weight.shape[1])
+    K = int(weight.shape[-1]) * 2
+    KA = K // UNIT_K
+    nu = (N // UNIT_N) * KA
+    b_slot, s_slot = (torch.from_numpy(x).to(out_w.device) for x in unit_slots(E, N, K))
+    step = max(1, chunk_bytes // (nu * GRAN))
+    for src, dst, slots, is_scale in (
+        (weight, out_w, b_slot, False),
+        (scale, out_s, s_slot, True),
+    ):
+        v, ub = _units(
+            src.reshape(-1).view(torch.uint8), E, N, KA, interleave, is_scale
+        )
+        dst_u = dst.reshape(-1).view(torch.uint8).view(-1, ub)
+        for e0 in range(0, E, step):
+            e1 = min(E, e0 + step)
+            dst_u[slots[e0 * nu : e1 * nu]] = v[e0:e1].reshape(-1, ub)
+
+
+class _DeviceBytes:
+    """A raw device allocation as a tensor (``__cuda_array_interface__``)."""
+
+    def __init__(self, ptr: int, nbytes: int):
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "version": 3,
+        }
+
+
+def _hip_free(hip, ptr: int) -> None:
+    hip.hipFree(ctypes.c_void_p(ptr))
+
+
+def contiguous_empty(nbytes: int, device) -> torch.Tensor:
+    """[nbytes] uint8 in a physically contiguous allocation of at least
+    ``PERIOD`` bytes on ``device``, freed with the tensor. The contiguous
+    flag is best effort: on fragmented VRAM the pages keep their homes but
+    leave the formula, which costs locality, not correctness."""
+    from aiter.jit.utils.hip_runtime import load_hip_runtime
+
+    hip = load_hip_runtime()
+    ptr = ctypes.c_void_p()
+    with torch.cuda.device(device):
+        rc = hip.hipExtMallocWithFlags(
+            ctypes.byref(ptr),
+            ctypes.c_size_t(max(PERIOD, int(nbytes))),
+            ctypes.c_uint(_HIP_DEVICE_MALLOC_CONTIGUOUS),
+        )
+    if rc != 0 or not ptr.value:
+        raise MemoryError(f"hipExtMallocWithFlags(contiguous) failed: hipError {rc}")
+    holder = _DeviceBytes(ptr.value, int(nbytes))
+    # The tensor's storage holds ``holder``; at exit the runtime may be gone.
+    weakref.finalize(holder, _hip_free, hip, ptr.value).atexit = False
+    return torch.as_tensor(holder, device=device)
+
+
+def align_check_enabled() -> bool:
+    return os.environ.get("AITER_MOE_IOD_ALIGN_CHECK", "0") == "1"
+
+
+def probe_sample(pages: int, run: int = PROBE_PAGES // 2):
+    """(head, tail) pages the alignment check probes out of ``pages``: the
+    first ``run``, whose phases name the origin's offset in its 128 MiB period
+    (any other offset breaks at least an eighth of 32), and as many more drawn
+    over the rest (a later stretch the driver did not keep contiguous)."""
+    head = np.arange(min(run, pages))
+    rest = np.arange(len(head), pages)
+    rng = np.random.default_rng(pages)
+    tail = np.sort(rng.choice(rest, min(run, rest.size), replace=False))
+    return head, tail
+
+
+def misaligned(t: torch.Tensor, nbytes=None):
+    """Why the 2 MiB pages from ``t``'s first byte (``nbytes`` of them, by
+    default its allocation's) do not follow the home formula, or None."""
+    from .kernels.iod.probe import NGRAN, probe_pages
+
+    if t.data_ptr() % PAGE:
+        return f"it starts {t.data_ptr() % PAGE} B into a 2 MiB page"
+    span = nbytes or max(PERIOD, t.numel() * t.element_size())
+    # Each probed page reads its first NGRAN granules.
+    head, tail = probe_sample((span - NGRAN * GRAN) // PAGE + 1)
+    p = np.concatenate([head, tail])
+    phase = probe_pages(t.data_ptr(), p, t.device)
+    if phase is None:
+        return "the phase probe found no stable phase"
+    off = phase != (((p >> 2) ^ (p >> 5) ^ 1) & 1)
+    # Each group may lose a sixteenth of its pages to probe noise.
+    for name, group in (("first", off[: head.size]), ("other", off[head.size :])):
+        if int(group.sum()) * 16 > group.size:
+            return (
+                f"{int(group.sum())} of {group.size} probed {name} pages are off "
+                "the home formula"
+            )
+    return None
+
+
+def _storage(b_bytes: int, s_bytes: int, device):
+    """Allocate independent weight and scale storage, checking both if requested."""
+    weight = contiguous_empty(b_bytes, device)
+    scale = contiguous_empty(s_bytes, device)
+    if align_check_enabled():
+        for a in (weight, scale):
+            why = misaligned(a)
+            if why:
+                logger.warning(
+                    "[iod_locality] a %d B contiguous allocation is not aligned "
+                    "(%s); the weight stays unplaced",
+                    a.numel(),
+                    why,
+                )
+                return None
+    return weight, scale
+
+
+def mode() -> int:
+    """1 on gfx1250 (place the MoE weights at load time and run the
+    domain-parity persistent schedule on the IOD-local B), 0 elsewhere."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return 1 if get_gfx_runtime() == "gfx1250" else 0
+
+
+def _warn_once(why: str) -> None:
+    if why not in _WARNED:
+        _WARNED.add(why)
+        logger.warning("[iod_locality] MoE weights stay unplaced: %s", why)
+
+
+def _note_once(msg: str) -> None:
+    if msg not in _NOTED:
+        _NOTED.add(msg)
+        logger.info("[iod_locality] %s", msg)
+
+
+@functools.cache
+def partition(device_index: int):
+    """(compute, memory) partition of HIP device ``device_index`` from sysfs,
+    e.g. ("SPX", "NPS1"), or None when it cannot be read."""
+    from aiter.jit.utils.hip_runtime import load_hip_runtime
+
+    try:
+        buf = ctypes.create_string_buffer(64)
+        rc = load_hip_runtime().hipDeviceGetPCIBusId(
+            buf, ctypes.c_int(64), ctypes.c_int(int(device_index))
+        )
+        if rc:
+            return None
+        bdf = buf.value.decode().strip().lower()
+        out = []
+        for name in ("current_compute_partition", "current_memory_partition"):
+            with open(os.path.join(_SYSFS_PCI, bdf, name)) as f:
+                out.append(f.read().strip().upper())
+        return tuple(out)
+    except (OSError, ValueError):
+        return None
+
+
+def _runtime_ok(device) -> bool:
+    """Whether the HIP runtime and the GPU partition suit placement."""
+    from aiter.jit.utils.hip_runtime import get_hip_runtime_version
+
+    version = get_hip_runtime_version()
+    if version is None or tuple(version) < _MIN_HIP_RUNTIME:
+        _warn_once(
+            f"HIP runtime {version} maps contiguous memory uncached; "
+            f"placement needs {'.'.join(map(str, _MIN_HIP_RUNTIME))} or newer"
+        )
+        return False
+    part = partition(torch.device(device).index or 0)
+    if part is None:
+        _note_once(
+            "cannot read the GPU partition from sysfs; placing as on "
+            f"{' + '.join(_PARTITION)}"
+        )
+    elif part != _PARTITION:
+        _warn_once(
+            f"the GPU runs {' + '.join(part)}; the home formula holds on "
+            f"{' + '.join(_PARTITION)}"
+        )
+        return False
+    return True
+
+
+def place(
+    weight: torch.Tensor, scale: torch.Tensor, experts_cnt=None, interleave=False
+):
+    """(weight, scale) packed IOD-placed from one stage's raw MXFP4 weight
+    [E, N, K/2] and its e8m0 scales [E, N, K/32] (or [E N, K/32]), or None.
+
+    ``interleave`` takes the GGUU stage-1 rows as GUGU. The results have the
+    shapes ``moe_shuffle_weight`` / ``moe_shuffle_scale`` return (weight
+    dtype kept, scale [E, N/32, K] uint8) but hold the placed layout, which
+    only the gfx1250 grouped MoE / S1F GEMMs read (``lookup``). None, the
+    inputs untouched, when the shape has no placed layout, the runtime cannot
+    allocate the storage cached, or the alignment check finds the storage off
+    the home formula. Call at weight-load time, outside CUDA graph capture.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("IOD placement must run before CUDA graph capture")
+    w = weight.detach()
+    if w.dtype != torch.uint8:
+        w = w.view(torch.uint8)
+    s = scale.detach().view(torch.uint8) if scale.dtype != torch.uint8 else scale
+    if w.ndim != 3 or not (w.is_contiguous() and s.is_contiguous()):
+        return None
+    E, N, K = int(w.shape[0]), int(w.shape[1]), int(w.shape[2]) * 2
+    if experts_cnt is not None and int(experts_cnt) != E:
+        return None
+    if s.numel() != E * N * (K // 32) or s.device != w.device:
+        return None
+    if not (supported(N, K) and fits(E, N, K)):
+        logger.info(
+            "[iod_locality] weight %s stays unplaced: no placed layout for "
+            "E=%d N=%d K=%d",
+            tuple(weight.shape),
+            E,
+            N,
+            K,
+        )
+        return None
+    if not _runtime_ok(w.device):
+        return None
+    storage = _storage(w.numel(), s.numel(), w.device)
+    if storage is None:
+        return None
+    out_w, out_s = storage
+    with torch.cuda.device(w.device):
+        pack(w, s, out_w, out_s, interleave)
+    out_w = out_w.view(E, N, K // 2).view(weight.dtype)
+    out_w.is_shuffled = True
+    out_w.aiter_shuffle_layout = (16, 16)
+    out_w.aiter_shuffle_is_guinterleave = False
+    out_s = out_s.view(E, N // 32, K)
+    register(out_w, out_s, N, K)
+    from aiter.jit.utils.hip_runtime import get_hip_runtime_version
+
+    part = partition(w.device.index or 0)
+    _note_once(
+        "placing MoE weights IOD-local (gfx1250, HIP runtime "
+        f"{'.'.join(map(str, get_hip_runtime_version()))}, "
+        f"{' + '.join(part) if part else 'partition unknown'})"
+    )
+    return out_w, out_s
+
+
+def register(weight, scale, N, K) -> None:
+    """Record ``weight`` / ``scale`` as placed for ``lookup``."""
+    key = weight.data_ptr()
+    entry = (scale, N, K)
+    _PLACED[key] = entry
+    weakref.finalize(weight.untyped_storage(), _drop, key, entry)
+
+
+def is_placed(w) -> bool:
+    return bool(_PLACED) and w.data_ptr() in _PLACED
+
+
+def lookup(w, w_scales, N, K, tile_n, tile_k):
+    """(1, GROUP) for a placed ``w`` read by a tile_n x tile_k GEMM, or
+    (0, 0) when ``w`` was not placed. Raises when ``w`` was placed but this
+    GEMM cannot read it."""
+    if not _PLACED:
+        return 0, 0
+    hit = _PLACED.get(w.data_ptr())
+    if hit is None:
+        return 0, 0
+    scale, pn, pk = hit
+    why = None
+    if scale.data_ptr() != w_scales.data_ptr():
+        why = "the scale tensor is not the one placed with it"
+    elif (pn, pk) != (N, K):
+        why = f"it is placed for N={pn} K={pk}, not N={N} K={K}"
+    elif not readable(tile_n, tile_k):
+        why = f"a {tile_n}x{tile_k} tile does not read 256 x 128 units"
+    elif N % tile_n:
+        why = f"tile_n {tile_n} does not divide N={N}"
+    elif K % tile_k:
+        why = f"tile_k {tile_k} does not divide K={K}"
+    if why:
+        raise ValueError(
+            f"[iod_locality] weight {tuple(w.shape)} is IOD-placed and this "
+            f"GEMM cannot read it: {why}"
+        )
+    return 1, GROUP

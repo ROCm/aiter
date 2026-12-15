@@ -350,6 +350,10 @@ def _caller_inputs(job: dict) -> dict:
         and q_type == QuantType.per_1x32
         and q_dtype_w == dtypes.fp4x2
     ):
+        # Replay constructs already shuffled weights, bypassing IOD placement.
+        from aiter.ops.flydsl.kernels.iod.pack import preload_iod_pack
+
+        preload_iod_pack(torch.device("cuda"))
         # gu-interleaved (GUGU) weights with n32k4 scales, from raw GGUU rows.
         w1 = moe_shuffle_weight(
             empty(experts, w1_rows, model_dim // 2, dtype=dtypes.u8),
