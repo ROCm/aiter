@@ -71,12 +71,8 @@ from aiter.ops.mha_v4_quant import (
     rotate_activation_hd128,
 )
 from aiter.ops.triton.attention.sol_attn_pool_mx import (
-    sol_attn_pool_mxfp4_fp6_p_v,
-    sol_attn_pool_mxfp4_k,
-    sol_attn_pool_mxfp4_q,
-    sol_attn_pool_mxfp6_fp6_p_v,
-    sol_attn_pool_mxfp6_k,
-    sol_attn_pool_mxfp6_q,
+    packed_kv_records,
+    sol_attn_pool_mx_qkv,
 )
 from aiter.ops.triton.attention.utils import (
     SOL_ATTN_TS_KV,
@@ -2743,19 +2739,21 @@ def test_mha_v4_sol_mxfp4_fills_both_pooled_scale_slots(beta):
         assert not torch.equal(baseline, perturbed), f"{slot} is not being read"
 
 
-def _sol_attn_structured_inputs(sequence, heads=2, seed=0):
+def _sol_attn_structured_inputs(sequence, heads=2, seed=0, batch=1, gqa_ratio=1):
     """BF16 Q/K/V whose attention concentrates near the diagonal, so routing has blocks to tell
-    apart: Q and K share a smooth positional trajectory, plus noise; V drifts smoothly.
+    apart: Q and K share a smooth positional trajectory, plus noise; V drifts smoothly. Q has
+    gqa_ratio heads per K/V head, each on its K/V head's trajectory.
     """
     torch.manual_seed(seed)
-    shape = (1, sequence, heads, 128)
+    shape = (batch, sequence, heads, 128)
     walk = torch.randn(shape, device="cuda").cumsum(dim=1)
     direction = walk / walk.norm(dim=-1, keepdim=True).clamp(min=1e-6)
     amplitude = 2.0 * 128**0.5
     drift = 4.0 * torch.randn(shape, device="cuda").cumsum(dim=1) / sequence**0.5
+    q_mean = (amplitude * direction).repeat_interleave(gqa_ratio, dim=2)
     return tuple(
-        (mean + torch.randn(shape, device="cuda")).to(torch.bfloat16)
-        for mean in (amplitude * direction, amplitude * direction, drift)
+        (mean + torch.randn(mean.shape, device="cuda")).to(torch.bfloat16)
+        for mean in (q_mean, amplitude * direction, drift)
     )
 
 
@@ -2775,22 +2773,29 @@ def _prequantized(recipe, q, k, v):
 
 def _means_from_codes(recipe, operands, tile_m, tile_n):
     """The Q tile means and K/V block means a receiver takes from `recipe`'s codes: an MX operand's
-    from its pooling kernel, an FP8 one's as stored."""
+    from the pooling kernel, an FP8 one's as stored."""
     q, k, v, q_scale, k_scale, v_scale = operands
-    if recipe.qk_format == AttentionFormat.MXFP4:
-        q_mean = sol_attn_pool_mxfp4_q(q, q_scale, tile_m)
-        k_mean = sol_attn_pool_mxfp4_k(k, k_scale, tile_n)
-    elif recipe.qk_format == AttentionFormat.MXFP6:
-        q_mean = sol_attn_pool_mxfp6_q(q, q_scale, tile_m)
-        k_mean = sol_attn_pool_mxfp6_k(k, tile_n)
-    else:
+    pooled = {AttentionFormat.MXFP4: "mxfp4", AttentionFormat.MXFP6: "mxfp6"}
+    qk_format = pooled.get(recipe.qk_format)
+    v_format = pooled.get(recipe.v_format)
+    q_mean, k_mean, v_mean = sol_attn_pool_mx_qkv(
+        q,
+        packed_kv_records(k, "k", qk_format) if qk_format else None,
+        packed_kv_records(v, "v", v_format) if v_format else None,
+        q_scale,
+        k_scale,
+        v_scale,
+        tile_m,
+        tile_n,
+        kv_shape=tuple(k.shape[:3]),
+        q_format=qk_format,
+        k_format=qk_format,
+        v_format=v_format,
+    )
+    if qk_format is None:
         q_mean = _sol_attn_pool_q(q, tile_m)
         k_mean = _sol_attn_pool_reuse_descale(k, tile_n)
-    if recipe.v_format == AttentionFormat.MXFP4:
-        v_mean = sol_attn_pool_mxfp4_fp6_p_v(v, v_scale, tile_n)
-    elif recipe.v_format == AttentionFormat.MXFP6:
-        v_mean = sol_attn_pool_mxfp6_fp6_p_v(v, v_scale, tile_n)
-    else:
+    if v_format is None:
         v_mean = _sol_attn_pool_reuse_descale(v, tile_n)
     return q_mean, k_mean, v_mean
 
@@ -2869,13 +2874,17 @@ def test_sol_prepare_pooled_on_the_sources_means_is_sol_prepare(recipe, sequence
 
 @skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
 @parametrize("recipe", _sol_attn_recipe_params(_SOL_ATTN_PREQUANTIZED_RECIPES))
-@parametrize("beta", [0.4, 1.0])
-def test_mha_v4_sol_prequantized_is_as_accurate_as_the_raw_route(recipe, beta):
+@parametrize("beta, batch, gqa_ratio", [(0.4, 1, 1), (1.0, 1, 1), (0.4, 2, 2)])
+def test_mha_v4_sol_prequantized_is_as_accurate_as_the_raw_route(
+    recipe, beta, batch, gqa_ratio
+):
     """Routing and pooling on the codes instead of the BF16 inputs changes a few selections, the
     means carrying the codes' rounding, but leaves the output as close to dense attention as
     mha_v4_sol's. A block near the threshold can land either way, and at a high beta the outputs
-    can be several percent apart at the same distance from dense attention."""
-    q, k, v = _sol_attn_structured_inputs(2048 - 37)
+    can be several percent apart at the same distance from dense attention: at beta 1.0 other
+    input draws put the prequantized route at 0.95-1.06x of the raw route's error, beyond the
+    bound, so the batch 2 / GQA draw runs at the default beta, where the two agree."""
+    q, k, v = _sol_attn_structured_inputs(2048 - 37, batch=batch, gqa_ratio=gqa_ratio)
     formats = (recipe.qk_format, recipe.qk_format, recipe.v_format)
     operands = _prequantized(recipe, q, k, v)
     raw = mha_v4_sol(q, k, v, *formats, beta=beta)
@@ -2885,12 +2894,15 @@ def test_mha_v4_sol_prequantized_is_as_accurate_as_the_raw_route(recipe, beta):
     def relative(actual, target):
         return ((actual.float() - target.float()).norm() / target.float().norm()).item()
 
-    reference = _reference(q, k, v)
+    k_heads, v_heads = (x.repeat_interleave(gqa_ratio, dim=2) for x in (k, v))
+    reference = _reference(q, k_heads, v_heads)
     assert torch.isfinite(prequantized).all()
     assert relative(prequantized, reference) <= 1.02 * relative(raw, reference) + 1e-3
 
     tile_m, tile_n = recipe.block_tile()
-    from_sources = recipe.prepare(*recipe.quantize(q, k, v), beta=beta, heads=2)
+    from_sources = recipe.prepare(
+        *recipe.quantize(q, k, v), beta=beta, heads=q.shape[2]
+    )
     from_codes = sol_prepare_pooled(
         *_means_from_codes(recipe, operands, tile_m, tile_n),
         k.shape[1],

@@ -45,7 +45,7 @@ contiguous fp32 (batch, num_blocks, nheads, 128); a short last block is divided 
 count.
 
 The three operands pool in one launch (_sol_attn_pool_mx_qkv_kernel), which keeps the GPU's memory
-system busy across all of them; the per-operand kernels are the same programs alone.
+system busy across all of them.
 """
 
 import triton
@@ -388,120 +388,6 @@ def _pool_fp6_p_v(
     _store_means(out, count, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7)
 
 
-_rows_kernel_repr = make_kernel_repr(
-    "_sol_attn_pool_mxfp4_rows_kernel", ["BLOCK", "ROWS"]
-)
-
-
-@triton.jit(repr=_rows_kernel_repr)
-def _sol_attn_pool_mxfp4_rows_kernel(
-    x_ptr,
-    scale_ptr,
-    mean_ptr,
-    seqlen,
-    nheads,
-    num_blocks,
-    stride_x_b,
-    stride_x_s,
-    stride_x_h,
-    stride_scale_b,
-    stride_scale_s,
-    stride_scale_h,
-    stride_scale_d,
-    BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    """A row-major MXFP4 operand (Q), one program per batch, block and head."""
-    _pool_rows(
-        x_ptr,
-        scale_ptr,
-        mean_ptr,
-        tl.program_id(0),
-        seqlen,
-        nheads,
-        num_blocks,
-        stride_x_b,
-        stride_x_s,
-        stride_x_h,
-        stride_scale_b,
-        stride_scale_s,
-        stride_scale_h,
-        stride_scale_d,
-        BLOCK,
-        ROWS,
-    )
-
-
-_k_kernel_repr = make_kernel_repr("_sol_attn_pool_mxfp4_k_kernel", ["BLOCK", "ROWS"])
-
-
-@triton.jit(repr=_k_kernel_repr)
-def _sol_attn_pool_mxfp4_k_kernel(
-    k_ptr,
-    scale_ptr,
-    mean_ptr,
-    seqlen,
-    nheads,
-    tiles,
-    num_blocks,
-    stride_scale_b,
-    stride_scale_s,
-    stride_scale_h,
-    stride_scale_d,
-    BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    """A coalesced MXFP4 K, one program per batch, block and head."""
-    _pool_k(
-        k_ptr,
-        scale_ptr,
-        mean_ptr,
-        tl.program_id(0),
-        seqlen,
-        nheads,
-        tiles,
-        num_blocks,
-        stride_scale_b,
-        stride_scale_s,
-        stride_scale_h,
-        stride_scale_d,
-        BLOCK,
-        ROWS,
-    )
-
-
-_v_kernel_repr = make_kernel_repr(
-    "_sol_attn_pool_mxfp4_fp6_p_v_kernel", ["BLOCK", "ROWS"]
-)
-
-
-@triton.jit(repr=_v_kernel_repr)
-def _sol_attn_pool_mxfp4_fp6_p_v_kernel(
-    v_ptr,
-    scale_ptr,
-    mean_ptr,
-    seqlen,
-    nheads,
-    tiles,
-    num_blocks,
-    BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    """An FP6-P MXFP4 V, one program per batch, block and head."""
-    _pool_fp6_p_v(
-        v_ptr,
-        scale_ptr,
-        mean_ptr,
-        tl.program_id(0),
-        seqlen,
-        nheads,
-        tiles,
-        num_blocks,
-        BLOCK,
-        ROWS,
-    )
-
-
 @triton.jit
 def _e4m3_pair(words, factor, HALF: tl.constexpr):
     """Bytes 2 * HALF (lo) and 2 * HALF + 1 (hi) of each 32-bit word as FP8 E4M3, times factor
@@ -792,7 +678,8 @@ def _pool_k_fp6(
     a33 = tl.zeros([ROWS, 4, 2], dtype=tl.float32)
     for r0 in tl.static_range(0, BLOCK, ROWS):
         local = token0 % 128 + r0 + tl.arange(0, ROWS)
-        ok = ((tile * 128 + local) < seqlen)[:, None, None]
+        valid = (tile * 128 + local) < seqlen
+        ok = valid[:, None, None]
         quarter = (local // 32)[:, None]
         lane = (local % 32)[:, None]
         # The 16-byte chunk: chunk index lane + 32 * (group % 2) + 64 * (2 * (quarter % 2) +
@@ -814,7 +701,8 @@ def _pool_k_fp6(
         w0 = tl.where(ok, tl.load(words + word0), 0).to(tl.uint32, bitcast=True)
         w1 = tl.where(ok, tl.load(words + word1), 0).to(tl.uint32, bitcast=True)
         w2 = tl.where(ok, tl.load(words + word2), 0).to(tl.uint32, bitcast=True)
-        # The tail's first 512 bytes: [lane // 16][4 * (lane % 16) + quarter][group].
+        # The tail's first 512 bytes: [lane // 16][4 * (lane % 16) + quarter][group]. A pad
+        # token's byte is not part of the layout, and 255 would make its zeroed codes NaN.
         scales = tl.load(
             record
             + 16384
@@ -822,6 +710,7 @@ def _pool_k_fp6(
             + (4 * (lane % 16) + quarter) * 4
             + group
         )
+        scales = tl.where(valid[:, None], scales, 0)
         factor = tl.broadcast_to(_e8m0_factor(scales)[:, :, None], (ROWS, 4, 2))
         g0, g1, g2, g3 = _fp6_groups(w0, w1, w2)
         a00, a01, a02, a03 = _add_fp6_group(g0, factor, a00, a01, a02, a03)
@@ -917,108 +806,6 @@ def _pool_fp6_p_v_fp6(
         tl.store(out + n * 32 + tl.arange(0, 32), total * (64.0 / count))
 
 
-_rows_fp6_kernel_repr = make_kernel_repr(
-    "_sol_attn_pool_mxfp6_rows_kernel", ["BLOCK", "ROWS"]
-)
-
-
-@triton.jit(repr=_rows_fp6_kernel_repr)
-def _sol_attn_pool_mxfp6_rows_kernel(
-    x_ptr,
-    scale_ptr,
-    mean_ptr,
-    seqlen,
-    nheads,
-    num_blocks,
-    stride_x_b,
-    stride_x_s,
-    stride_x_h,
-    stride_scale_b,
-    stride_scale_s,
-    stride_scale_h,
-    stride_scale_d,
-    BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    """A row-major MXFP6 operand (Q), one program per batch, block and head."""
-    _pool_rows_fp6(
-        x_ptr,
-        scale_ptr,
-        mean_ptr,
-        tl.program_id(0),
-        seqlen,
-        nheads,
-        num_blocks,
-        stride_x_b,
-        stride_x_s,
-        stride_x_h,
-        stride_scale_b,
-        stride_scale_s,
-        stride_scale_h,
-        stride_scale_d,
-        BLOCK,
-        ROWS,
-    )
-
-
-_k_fp6_kernel_repr = make_kernel_repr(
-    "_sol_attn_pool_mxfp6_k_kernel", ["BLOCK", "ROWS"]
-)
-
-
-@triton.jit(repr=_k_fp6_kernel_repr)
-def _sol_attn_pool_mxfp6_k_kernel(
-    k_ptr,
-    mean_ptr,
-    seqlen,
-    nheads,
-    tiles,
-    num_blocks,
-    BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    """An LDS-order MXFP6 K, one program per batch, block and head."""
-    _pool_k_fp6(
-        k_ptr,
-        mean_ptr,
-        tl.program_id(0),
-        seqlen,
-        nheads,
-        tiles,
-        num_blocks,
-        BLOCK,
-        ROWS,
-    )
-
-
-_v_fp6_kernel_repr = make_kernel_repr("_sol_attn_pool_mxfp6_fp6_p_v_kernel", ["BLOCK"])
-
-
-@triton.jit(repr=_v_fp6_kernel_repr)
-def _sol_attn_pool_mxfp6_fp6_p_v_kernel(
-    v_ptr,
-    scale_ptr,
-    mean_ptr,
-    seqlen,
-    nheads,
-    tiles,
-    num_blocks,
-    BLOCK: tl.constexpr,
-):
-    """An FP6-P MXFP6 V, one program per batch, block and head."""
-    _pool_fp6_p_v_fp6(
-        v_ptr,
-        scale_ptr,
-        mean_ptr,
-        tl.program_id(0),
-        seqlen,
-        nheads,
-        tiles,
-        num_blocks,
-        BLOCK,
-    )
-
-
 _qkv_kernel_repr = make_kernel_repr(
     "_sol_attn_pool_mx_qkv_kernel",
     ["Q_FORMAT", "K_FORMAT", "V_FORMAT", "Q_BLOCK", "KV_BLOCK", "Q_ROWS", "KV_ROWS"],
@@ -1065,8 +852,9 @@ def _sol_attn_pool_mx_qkv_kernel(
     KV_ROWS: tl.constexpr,
 ):
     """Q, K and V in one grid: q_programs Q programs, then k_programs K programs, then the V
-    programs, each the per-operand kernel's program. An operand's FORMAT is 4 (MXFP4) or 6
-    (MXFP6), or 0 for one pooled elsewhere, which then has no programs here."""
+    programs, one program per batch, block and head of its operand. An operand's FORMAT is 4
+    (MXFP4) or 6 (MXFP6), or 0 for one pooled elsewhere, which then has no programs here.
+    """
     pid = tl.program_id(0)
     if pid < q_programs:
         if Q_FORMAT == 4:

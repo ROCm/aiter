@@ -61,7 +61,10 @@ from aiter.ops.mha_v4_quant import (
     rotate_activation_hd128,
     rotate_activation_mxfp6_quant,
 )
-from aiter.ops.triton.attention.sol_attn_pool_mx import sol_attn_pool_mx_qkv
+from aiter.ops.triton.attention.sol_attn_pool_mx import (
+    packed_kv_records,
+    sol_attn_pool_mx_qkv,
+)
 from aiter.ops.triton.attention.utils import (
     _sol_attn_pool_q,
     _sol_attn_pool_reuse_descale,
@@ -3979,8 +3982,15 @@ def mha_v4_sol_prequantized(
     the K/V block means are taken from the codes instead (sol_attn_pool_mx_qkv) and handed to
     sol_prepare_pooled. They carry the codes' rounding, so the selection and the pooled correction
     differ slightly from mha_v4_sol's on the same inputs (see sol_prepare_pooled). An FP8 operand
-    routes and pools on its codes, as in mha_v4_sol. K is not smoothed: its codes are already
-    fixed.
+    routes and pools on its codes, as in mha_v4_sol.
+
+    K must arrive unsmoothed, as Attention A2A's sender quantizes it: mha_v4_sol's gated K-mean
+    centering adds q . k_mean back into the LSE, which takes the BF16 Q a receiver does not hold.
+    return_lse is then exact. A smoothed K gives the same output but the LSE of the smoothed K.
+
+    CUDA-graph trees (torch.compile's "reduce-overhead") are not supported: they copy only a graph
+    input's view extent, and the MX K and V views end before their last tile record, which both
+    the pooling and mha_v4_packed's launch read.
 
     beta, softmax_scale, out, return_lse, block_tile, kv_range_tokens and sorted_dispatch as for
     mha_v4_sol.
@@ -4011,12 +4021,13 @@ def mha_v4_sol_prequantized(
     v_pooled = _SOL_POOL_FORMATS.get(v_format)
     q_mean, k_mean, v_mean = sol_attn_pool_mx_qkv(
         q,
+        packed_kv_records(k, "k", qk_pooled) if qk_pooled else None,
+        packed_kv_records(v, "v", v_pooled) if v_pooled else None,
         q_descale,
-        k,
         k_descale,
-        v,
         v_descale,
         *tile,
+        kv_shape=tuple(k.shape[:3]),
         q_format=qk_pooled,
         k_format=qk_pooled,
         v_format=v_pooled,
