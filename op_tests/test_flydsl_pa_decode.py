@@ -3574,10 +3574,13 @@ def _nvfp4_inputs(
     window=0,
     sinks=False,
     interleave=False,
+    pool=False,
 ):
     """Query, (K, K scales, V, V scales), table, lengths, sinks and the fp32
     reference over the dequantized cache. ``interleave`` stores a page's K and V
-    scales side by side, so both planes are strided views."""
+    scales side by side, so both planes are strided views. ``pool`` stores the
+    K and V payloads, then the K and V scales, of a (page, KV head) side by side,
+    so all four planes are strided views of one allocation."""
     g = torch.Generator(device=device).manual_seed(0)
     seqs, pages = rows // query_length, rows // query_length * 16 + 8
     shape = (2, pages, kv_heads, 128)
@@ -3610,6 +3613,13 @@ def _nvfp4_inputs(
             for plane in (ks, vs):
                 plane[table[seq, (n - 1) // 128], :, n % 128 :] = float("nan")
     k, v = payload.unbind(0)
+    if pool:
+        planes = (k, v, ks.view(torch.uint8), vs.view(torch.uint8))
+        fields = torch.cat([p.flatten(2) for p in planes], -1).split(
+            [p[0, 0].numel() for p in planes], -1
+        )
+        k, v, ks, vs = (f.unflatten(-1, p.shape[2:]) for f, p in zip(fields, planes))
+        ks, vs = ks.view(torch.float8_e4m3fn), vs.view(torch.float8_e4m3fn)
     return query, (k, ks, v, vs), table, lengths, sink, expected
 
 
@@ -3662,6 +3672,8 @@ _NVFP4_CASES = {
     "window-mtp2-split2": (16, {}, {"query_length": 2, "window": 300}, "cluster3"),
     "window-sinks": (32, {}, {"window": 77, "sinks": True}, "reduce"),
     "interleaved-scales": (32, {}, {"interleave": True}, "cluster8"),
+    "pool-views": (32, {}, {"pool": True}, "cluster8"),
+    "pool-views-two-kv-heads": (32, {}, {"pool": True, "kv_heads": 2, "group": 8}, "cluster8"),
 }  # fmt: skip
 
 
@@ -3727,8 +3739,9 @@ def test_pa_decode_nvfp4(case, device, monkeypatch):
 
 
 def test_pa_decode_nvfp4_rejects(device):
-    """Partial or unaligned scale planes, pages other than 128 tokens and more
-    than 16 query heads a KV head raise."""
+    """Partial or unaligned scale planes, payload views with other strides than
+    the scales, pages other than 128 tokens and more than 16 query heads a KV
+    head raise."""
     if get_gfx_runtime() != "gfx1250":
         pytest.skip("NVFP4 pa_decode runs on gfx1250")
     pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
@@ -3745,6 +3758,12 @@ def test_pa_decode_nvfp4_rejects(device):
     shifted = torch.empty(ks.numel() + 16, dtype=ks.dtype, device=device)
     with pytest.raises(ValueError, match="16-byte aligned"):
         call(key_scale=shifted[8 : 8 + ks.numel()].view(ks.shape), value_scale=vs)
+    spaced = torch.cat([k, k], 1)[:, ::2]  # payload pages two pages apart
+    with pytest.raises(ValueError, match="head strides of the scales"):
+        pa.pa_decode(
+            torch.empty_like(query), query, spaced, spaced, lengths, table, 0.1, 1,
+            key_scale=ks, value_scale=vs, work_plan=plan,
+        )  # fmt: skip
     # The same storage as 64-token pages: every page id stays in bounds even
     # for the page-128 tile this call must not reach.
     short = lengths.clamp(max=16 * 64)
