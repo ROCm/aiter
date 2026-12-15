@@ -230,8 +230,18 @@ def token_points(
 # blockscale choice).
 _BLOCKSCALE_PROBE = "fmoe_fp8_blockscale_g1u1_has_kernel"
 _DEVICE_PROBES = (("aiter", _BLOCKSCALE_PROBE),)
-# (probe, args) -> the answer of the waiting process's device.
+# (probe, args) -> the answer of the waiting process's device. The replay
+# process runs this file as ``__main__``, while ``Entry.context`` resolves
+# :func:`host_context` in ``aiter.aot.flydsl.call_replay``: the answers are
+# set on that module (:func:`_shared`).
 _PROBE_ANSWERS: dict = {}
+
+
+def _shared():
+    """This module as imported, also where the replay runs it as __main__."""
+    import importlib
+
+    return importlib.import_module("aiter.aot.flydsl.call_replay")
 
 
 class UnansweredProbe(RuntimeError):
@@ -377,7 +387,7 @@ def _verdict(error: BaseException) -> str:
     if isinstance(
         error,
         (
-            UnansweredProbe,
+            _shared().UnansweredProbe,
             # Triton's launches do nothing in a call replay (skip_triton): one
             # that still reaches its driver ended the call before the FlyDSL
             # launches after it, which would go unnamed.
@@ -586,6 +596,12 @@ def _build_instance() -> dict:
     return {None: named}
 
 
+def _set_probe_answers(probes) -> None:
+    answers = _shared()._PROBE_ANSWERS
+    answers.clear()
+    answers.update(((name, tuple(args)), answer) for name, args, answer in probes)
+
+
 def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
     """Replay ``signature``, its device probes answered by ``probes``
     ([probe, args, answer], from ``Entry.probes``): (exit status, what the
@@ -601,10 +617,7 @@ def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
     importlib.import_module(signature.module)  # which declares the entry
     entry = ENTRIES[signature.entry]
     _SIG, _ARCH, _CU, _ENTRY = signature, arch, cu_num, entry
-    _PROBE_ANSWERS.clear()
-    _PROBE_ANSWERS.update(
-        ((name, tuple(args)), answer) for name, args, answer in probes
-    )
+    _set_probe_answers(probes)
     started = _STARTED[0] = time.time()
     print(f"[aiter] FlyDSL call replay {arch} cu_num={cu_num}: {signature.describe()}")
     ok = False
