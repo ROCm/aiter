@@ -450,11 +450,21 @@ def test_a_stage1_body_reading_the_launch_grid_is_not_fused():
 
     for read in (lambda: gpu.grid_dim.x, lambda: fx.grid_dim.y):
         with pytest.raises(RuntimeError, match="launch grid inside the fused kernel"):
-            s12._emit_stage1(read, {})
+            s12._emit_body(read, {})
         assert not C._FUSED_S12_HOOKS
     seen = []
-    s12._emit_stage1(lambda: seen.append(C._block_id("y")), {"bid": {"x": 1, "y": 3}})
+    s12._emit_body(lambda: seen.append(C._block_id("y")), {"bid": {"x": 1, "y": 3}})
     assert seen == [3] and not C._FUSED_S12_HOOKS
+
+
+def test_the_fused_kernel_sets_its_trace_hooks_in_one_place():
+    """Every body traced into the fused kernel goes through `_emit_body`, which
+    clears the hooks in a `finally`: a trace that raises leaves none set."""
+    import inspect
+
+    from aiter.ops.flydsl.kernels import moe_fused_s12 as s12
+
+    assert inspect.getsource(s12).count("_FUSED_S12_HOOKS.update(") == 1
 
 
 def _fake_builds(monkeypatch, sort_block_m):

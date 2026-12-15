@@ -237,22 +237,23 @@ def _allocate(alloc, storage):
 class _FusedLaunchGrid:
     def __getattr__(self, axis):
         raise RuntimeError(
-            "a stage-1 body read the launch grid inside the fused kernel, where it is "
-            "the fused grid; read it through mixed_moe_gemm_2stage_common's hooks"
+            "a body read the launch grid inside the fused kernel, where it is the "
+            "fused grid; read it through mixed_moe_gemm_2stage_common's hooks"
         )
 
 
-def _emit_stage1(emit1, hooks, *args):
-    """Trace a stage-1 body into the fused kernel, with `hooks` set for it.
+def _emit_body(emit, hooks, *args):
+    """Trace a stage-1 or stage-2 body into the fused kernel, with `hooks` set for it.
 
-    A read of `gpu.grid_dim` (or `fx.grid_dim`) in the body fails the build.
+    The hooks are cleared when the trace ends, also by an exception. A read of
+    `gpu.grid_dim` (or `fx.grid_dim`) in the body fails the build.
     """
     C._FUSED_S12_HOOKS.clear()
     C._FUSED_S12_HOOKS.update(hooks)
     grid_dim = gpu.grid_dim
     gpu.grid_dim = fx.grid_dim = _FusedLaunchGrid()
     try:
-        emit1(*args)
+        emit(*args)
     finally:
         gpu.grid_dim = fx.grid_dim = grid_dim
         C._FUSED_S12_HOOKS.clear()
@@ -405,7 +406,7 @@ def _build(id1, id2, occ):
         alloc = fx.SharedAllocator(static=False)
         lds_hi = [0]
         if bid < n1:
-            _emit_stage1(
+            _emit_body(
                 emit1,
                 {
                     "bid": {"x": bid % gx1, "y": bid // gx1},
@@ -439,14 +440,14 @@ def _build(id1, id2, occ):
             _lds_rewind(alloc, lds_hi, False)
         else:
             r = bid - n1
-            C._FUSED_S12_HOOKS.clear()
-            C._FUSED_S12_HOOKS.update(
-                bid={"x": r % gx2, "y": r // gx2},
-                s2_wait=s2_wait,
-                s2_done=s2_done,
-                alloc=alloc,
-            )
-            emit2(
+            _emit_body(
+                emit2,
+                {
+                    "bid": {"x": r % gx2, "y": r // gx2},
+                    "s2_wait": s2_wait,
+                    "s2_done": s2_done,
+                    "alloc": alloc,
+                },
                 a2_out,
                 a2_x,
                 a2_w,
@@ -465,7 +466,6 @@ def _build(id1, id2, occ):
                 i2_k,
                 i2_nblk,
             )
-            C._FUSED_S12_HOOKS.clear()
             _lds_rewind(alloc, lds_hi, True, lds_target)
 
     @flyc.jit
@@ -670,7 +670,7 @@ def _build_v2(id1, key2, occ):
         alloc = fx.SharedAllocator(static=False)
         lds_hi = [0]
         if bid < n1:
-            _emit_stage1(
+            _emit_body(
                 emit1,
                 {
                     "bid": {"x": bid % gx1, "y": bid // gx1},
@@ -714,7 +714,9 @@ def _build_v2(id1, key2, occ):
                     fx.Int32(global_typed_ptr(q_eids, T.i32)[m])
                 ) < fx.Uint32(E)
                 s2_wait(m, e_ok, e_ok)
-                tile2(
+                _emit_body(
+                    tile2,
+                    {},
                     q_aq,
                     q_asc,
                     q_bq,
