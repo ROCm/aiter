@@ -4478,6 +4478,13 @@ def flash_attn_varlen_func(
     MHA, CK for GQA). Set AITER_FMHA_V4_THD=0 to disable this path, and
     AITER_FMHA_V4_THD_KV_SPLITS to "auto" or a count to split each work-group's key walk.
 
+    FlyDSL forward (gfx950, BF16 / FP16): a forward-only call that no ASM, OPUS or mha_v4
+    kernel takes runs on a FlyDSL kernel instead of CK when headdim_v == headdim_q is a
+    multiple of 16 from 32 to 256, with or without a window, sink_ptr and the LSE. CK
+    keeps the calls it runs faster: sink tokens under a left window, and most soft-cap
+    calls at headdim <= 128 (flydsl_mha_varlen_fwd in aiter/ops/flydsl/fmha_kernels.py
+    has the conditions). Set AITER_DISABLE_FLYDSL_VARLEN=1 to disable this path.
+
     Arguments:
         q: (total_q, nheads, headdim_q), where total_q = total number of query tokens in the batch.
         k: (total_k, nheads_k, headdim_q), where total_k = total number of key tokens in the batch.
@@ -4629,10 +4636,8 @@ def flash_attn_varlen_func(
     if (
         _FLYDSL_AVAILABLE
         and not is_grad
-        and (len(window_size) < 3 or window_size[2] == 0)
         and cu_seqlens_q_padded is None
         and cu_seqlens_k_padded is None
-        and logits_soft_cap == 0.0
     ):
         from .flydsl.fmha_kernels import flydsl_flash_attn_varlen_fwd
 
@@ -4659,6 +4664,7 @@ def flash_attn_varlen_func(
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
+            logits_soft_cap=logits_soft_cap,
         )
         if _flydsl_result is not None:
             return _flydsl_result
