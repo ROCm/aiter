@@ -3969,25 +3969,18 @@ def _dense_reference(q, k, v, valid):
 @skipif(
     get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 per-batch key lengths"
 )
-@parametrize("fp8_v", [False, True], ids=["bf16", "bf16fp8"])
+@parametrize("recipe", ["bf16", "bf16fp8", "fp8", "i8fp8"])
 @parametrize("lengths", [(300, 137), (512, 64), (1, 511), (65, 65)])
-def test_mha_v4_seqlens_k_attends_over_each_batch_length(lengths, fp8_v):
+def test_mha_v4_seqlens_k_attends_over_each_batch_length(lengths, recipe):
     torch.manual_seed(41)
     batch, sequence, heads = len(lengths), 512, 4
     q = torch.randn((batch, sequence, heads, 128), device="cuda", dtype=torch.bfloat16)
     k = torch.randn_like(q)
     v = torch.randn_like(q)
     seqlens_k = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    formats, _ = _causal_recipe_args(recipe)
 
-    out = mha_v4(
-        q,
-        k,
-        v,
-        AttentionFormat.BF16,
-        AttentionFormat.BF16,
-        native_fp8_format() if fp8_v else AttentionFormat.BF16,
-        seqlens_k=seqlens_k,
-    )
+    out = mha_v4(q, k, v, *formats, seqlens_k=seqlens_k)
     torch.cuda.synchronize()
 
     for b, valid in enumerate(lengths):
@@ -4158,21 +4151,6 @@ _CAUSAL_ROWS = [
 ]
 
 
-def _causal_cases():
-    for row in _CAUSAL_ROWS:
-        head_dim, recipe = row.values
-        for shape in _CAUSAL_SHAPES:
-            # gfx942's FP8/FP8 and INT8/FP8 rows do not read per-batch key lengths.
-            skip = (
-                get_gfx() == "gfx942"
-                and recipe in ("fp8", "i8fp8")
-                and len(set(shape.values[0])) > 1
-            )
-            yield param(
-                head_dim, recipe, *shape.values, skip=skip, id=f"{row.id}-{shape.id}"
-            )
-
-
 def _causal_recipe_args(recipe):
     """(formats, scale-mode keywords) that select a dense causal row's recipe through mha_v4."""
     fp8 = native_fp8_format()
@@ -4188,10 +4166,8 @@ def _causal_recipe_args(recipe):
 
 
 @skipif(get_gfx() not in ("gfx942", "gfx950"), reason="dense causal")
-@parametrize(
-    ("head_dim", "recipe", "lengths", "sequence_q", "heads_q", "heads_kv"),
-    list(_causal_cases()),
-)
+@parametrize(("head_dim", "recipe"), _CAUSAL_ROWS)
+@parametrize(("lengths", "sequence_q", "heads_q", "heads_kv"), _CAUSAL_SHAPES)
 @parametrize("block", [1, 100])
 # gfx942 only: 8 slices leave the first Q tile's slices one KV tile each.
 @parametrize(

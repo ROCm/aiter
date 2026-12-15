@@ -32,7 +32,7 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
 - BSHD causal mask via `causal`, per token or in blocks of `causal_block` tokens, with
   `seqlens_k` and `return_lse`. GFX950: MXFP4, MXFP6 and MXFP8 operands at head dimension 256, and
   MXFP4, MXFP6, MXFP8, FP8 and INT8/FP8 operands at head dimension 128. GFX942, at head dimension
-  128: BF16, BF16/FP8, FP8 and INT8/FP8 operands (the last two without `seqlens_k`).
+  128: BF16, BF16/FP8, FP8 and INT8/FP8 operands.
 - No backward, dropout, RNG state, or separate Q and K document lengths yet.
 
 Supported GFX950 recipes. Every recipe is available in both dense and sorted-sparse mode with the
