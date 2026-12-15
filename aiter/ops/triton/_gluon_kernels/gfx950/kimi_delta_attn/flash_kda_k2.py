@@ -1112,7 +1112,20 @@ def k2_c_gluon(
     NBC: gl.constexpr = 2 if NORM else 3
     g_ty: gl.constexpr = gate.dtype.element_ty if NORM else None
     offs, ring = _ring_setup(
-        i_h, i_w, H, K, V, C, BW, True, NBC, v_input, stride_v, inv_ty, gate_stride, g_ty
+        i_h,
+        i_w,
+        H,
+        K,
+        V,
+        C,
+        BW,
+        True,
+        NBC,
+        v_input,
+        stride_v,
+        inv_ty,
+        gate_stride,
+        g_ty,
     )
     s_kd, s_kr, s_inv, s_v, s_gt, s_qd, s_mqk, s_g = ring
     ws = (ws_kd, ws_kr, ws_gt, ws_inv_mqk, v_input, ws_qd, gate if NORM else v_input)
