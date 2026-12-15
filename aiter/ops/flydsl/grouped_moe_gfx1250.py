@@ -597,16 +597,37 @@ def _use_fused_quant_preshuffle(
 
 
 @functools.cache
-def _tp_route_limits() -> tuple[int, int]:
-    """(experts, routes) the A1 quant can route itself: one LDS counter per
-    thread of its block, and the ids its one build loads. The quant refuses
-    more, so the gate checks both. Cached so the per-call gate pays no import."""
+def _tp_route_max_experts() -> int:
+    """Experts the A1 quant can route itself: one LDS counter per thread of its
+    block. The quant refuses more. Cached so the per-call gate pays no import."""
     from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
         TP_ROUTE_MAX_EXPERTS,
-        TP_ROUTE_MAX_NUMEL,
     )
 
-    return TP_ROUTE_MAX_EXPERTS, TP_ROUTE_MAX_NUMEL
+    return TP_ROUTE_MAX_EXPERTS
+
+
+# Every quant block recounts every route, so the fold's cost grows with the
+# batch, while the route launch it removes costs the same at any size. Route +
+# quant device time on MI455X (dim 1024 to 8192, fp4 and fp8, uniform ids and
+# one expert on every row) is lower with the fold up to 192 tokens for topk <= 8,
+# and up to 64 tokens and 1024 routes for larger topk. Past that the fold loses
+# first where one expert takes a route from every row: top-1 from 256 tokens,
+# topk 10 from 128 tokens, topk 24 at 64 tokens (dim 7168).
+_FUSE_TP_ROUTE_QUANT_MAX_TOKENS = 192
+_FUSE_TP_ROUTE_QUANT_WIDE_TOPK = 8
+_FUSE_TP_ROUTE_QUANT_WIDE_MAX_TOKENS = 64
+_FUSE_TP_ROUTE_QUANT_WIDE_MAX_ROUTES = 1024
+
+
+def _tp_route_quant_wins(token_num: int, topk: int) -> bool:
+    """Whether the route folded into the A1 quant beats its separate launch."""
+    if topk <= _FUSE_TP_ROUTE_QUANT_WIDE_TOPK:
+        return token_num <= _FUSE_TP_ROUTE_QUANT_MAX_TOKENS
+    return (
+        token_num <= _FUSE_TP_ROUTE_QUANT_WIDE_MAX_TOKENS
+        and token_num * topk <= _FUSE_TP_ROUTE_QUANT_WIDE_MAX_ROUTES
+    )
 
 
 @functools.cache
@@ -1253,8 +1274,8 @@ def _grouped_a8w4_tdm_moe(
     # a temporary kill-switch back to the separate route launch.
     _fuse_tp_route_quant = (
         _fused_tp_route
-        and topk <= int(E) <= _tp_route_limits()[0]
-        and token_num * topk <= _tp_route_limits()[1]
+        and topk <= int(E) <= _tp_route_max_experts()
+        and _tp_route_quant_wins(token_num, topk)
         and a1_scale is None
         and hidden_states.dtype == torch.bfloat16
         and not _a_preshuffle_requested
@@ -2441,8 +2462,8 @@ def _get_compiled_route_psum_fused():
 
 # One workgroup handles every route. NUMEL is advisory -- the route sweep is
 # grid-stride, so a larger count is correct but stops being worth fusing; on
-# gfx1250 the split launches catch up at about 2.5K routes. The route-in-quant
-# path has its own hard route limit (TP_ROUTE_MAX_NUMEL), checked in its gate.
+# gfx1250 the split launches catch up at about 2.5K routes. The route folded
+# into the quant has its own, lower bounds (_tp_route_quant_wins).
 # EXPERTS is a hard limit, enforced below: the scan and the LDS route counter
 # are both one slot per lane.
 _FUSED_ROUTE_PSUM_MAX_NUMEL = 2048

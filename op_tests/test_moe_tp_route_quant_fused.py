@@ -197,7 +197,7 @@ def main():
         "-t", "--tokens", type=int, nargs="*", default=[1, 4, 16, 32, 64, 128, 256, 409]
     )
     parser.add_argument("-d", "--dim", type=int, nargs="*", default=[1024, 6144])
-    # "wide" is E = 256, top-8: at 256 tokens the 2048-route limit of the gate.
+    # "wide" is E = 256, top-8: at 256 tokens the 2048-route limit of the kernel.
     pats = ("m3", "pad", "drop", "wide")
     parser.add_argument("-p", "--pattern", nargs="*", default=pats[:3], choices=pats)
     args = parser.parse_args()

@@ -316,25 +316,41 @@ def _emit_tp_route(
     return start, pre, own, prefetched
 
 
-def _emit_hidden_prefetch(c, hidden_base, row, mx_group_base, n_iters):
-    """The loop's hidden loads for iterations ``0 .. n_iters``, issued early;
-    hand the result in as ``hidden_preloaded``."""
-    rsrc = buffer_ops.create_buffer_resource_from_addr(
+def _hidden_row_rsrc(c, hidden_base, row):
+    """V# over one hidden row (``c.feat_bytes_per_row`` bytes)."""
+    return buffer_ops.create_buffer_resource_from_addr(
         hidden_base + fx.Uint64(row) * c.feat_bytes_per_row,
         num_records_bytes=c.feat_bytes_per_row,
     )
-    loads = []
-    for it in range(n_iters):  # the address of the loop's _emit_hidden_load
-        mx_block = (mx_group_base + fx.Int32(it)) * fx.Int32(
-            c.mx_blocks_per_wave_iter
-        ) + c.block_in_wave
-        col_base = mx_block * fx.Int32(32) + c.lane_in_block * c.c_elems_per_lane
-        loads.append(
-            buffer_ops.buffer_load(
-                rsrc, col_base >> fx.Int32(1), vec_width=4, dtype=T.i32
-            )
-        )
-    return loads
+
+
+def _hidden_mx_block(c, mx_group_base, it):
+    """MX block (along K) this lane works on at quant-loop iteration ``it``."""
+    return (mx_group_base + fx.Int32(it)) * fx.Int32(
+        c.mx_blocks_per_wave_iter
+    ) + c.block_in_wave
+
+
+def _hidden_col(c, mx_block):
+    """First bf16 column of this lane's elements in ``mx_block``."""
+    return mx_block * fx.Int32(32) + c.lane_in_block * c.c_elems_per_lane
+
+
+def _hidden_pk8_load(rsrc, col_base):
+    """8 bf16 from ``col_base`` (one aligned dwordx4)."""
+    return buffer_ops.buffer_load(
+        rsrc, col_base >> fx.Int32(1), vec_width=4, dtype=T.i32
+    )
+
+
+def _emit_hidden_prefetch(c, hidden_base, row, mx_group_base, n_iters):
+    """The quant loop's hidden loads for iterations ``0 .. n_iters``, issued
+    early; hand the result in as ``hidden_preloaded``."""
+    rsrc = _hidden_row_rsrc(c, hidden_base, row)
+    return [
+        _hidden_pk8_load(rsrc, _hidden_col(c, _hidden_mx_block(c, mx_group_base, it)))
+        for it in range(n_iters)
+    ]
 
 
 # Nominal extent of a live destination descriptor; a dead one gets 0 instead.
@@ -609,10 +625,7 @@ def _emit_quant_block_loop(c: SimpleNamespace) -> None:
     # fragment whose register bundle survives into the store pass, inflating
     # VGPRs by up to +50 on the fp4/fp8 pk8 modules. Only the single-width
     # scatter *stores* below are on the layout API.
-    hidden_row_addr = c.hidden_base + fx.Uint64(c.feat_row_i32) * c.feat_bytes_per_row
-    hidden_rsrc = buffer_ops.create_buffer_resource_from_addr(
-        hidden_row_addr, num_records_bytes=c.feat_bytes_per_row
-    )
+    hidden_rsrc = _hidden_row_rsrc(c, c.hidden_base, c.feat_row_i32)
     feat_elem_base = fx.Int32(0)
 
     # Pre-quantized source: load what the quant pass would have computed, so the
@@ -631,11 +644,6 @@ def _emit_quant_block_loop(c: SimpleNamespace) -> None:
             num_records_bytes=c.src_scale_bytes_per_row,
         )
 
-    def _mx_block_of(it):
-        return (mx_group_base + fx.Int32(it)) * fx.Int32(
-            c.mx_blocks_per_wave_iter
-        ) + c.block_in_wave
-
     # Optional TDM staging of the hidden row: ``chunk_prefetch`` issues chunk
     # n+1's DMA before chunk n is converted, so the transfer runs under the
     # convert pipeline. The store pass still sees every block at once.
@@ -651,9 +659,7 @@ def _emit_quant_block_loop(c: SimpleNamespace) -> None:
         """This iteration's 8 bf16 (one aligned dwordx4)."""
         if const_expr(hidden_preloaded is not None):
             return hidden_preloaded[it]
-        col_base = (
-            _mx_block_of(it) * fx.Int32(32) + c.lane_in_block * c.c_elems_per_lane
-        )
+        col_base = _hidden_col(c, _hidden_mx_block(c, mx_group_base, it))
         if const_expr(hidden_lds_load is not None):
             chunk = it // iters_per_chunk
             chunk_elems = c.mx_blocks_per_wave_iter * iters_per_chunk * 32
@@ -663,19 +669,14 @@ def _emit_quant_block_loop(c: SimpleNamespace) -> None:
                 + fx.Int32((chunk % 2) * c.hidden_slot_bytes)
                 + (col_base - fx.Int32(chunk * chunk_elems)) * fx.Int32(2),
             )
-        return buffer_ops.buffer_load(
-            hidden_rsrc,
-            (feat_elem_base + col_base) >> c.c1_i32,
-            vec_width=4,
-            dtype=i32,
-        )
+        return _hidden_pk8_load(hidden_rsrc, col_base)
 
     quant_results = []
     for it in range_constexpr(c.block_iters):
         if const_expr(chunk_prefetch is not None and it % iters_per_chunk == 0):
             chunk_prefetch(it // iters_per_chunk)
         # MX block (along K) this lane works on this iteration.
-        mx_block = _mx_block_of(it)
+        mx_block = _hidden_mx_block(c, mx_group_base, it)
         if const_expr(prequantized):
             # This lane's payload bytes sit at exactly the offset the store pass
             # writes them to, so both sides share the expression and cannot drift.
@@ -702,8 +703,7 @@ def _emit_quant_block_loop(c: SimpleNamespace) -> None:
             e8m0_scale = fx.Uint32(fx.Uint8(e8m0_byte))
         elif const_expr(c.use_pk8):
             # gfx1250 native pk8: 8 contiguous bf16 cols this lane.
-            # col_base = mx_block*32 + lane_in_block*8.
-            col_base = mx_block * fx.Int32(32) + c.lane_in_block * c.c_elems_per_lane
+            col_base = _hidden_col(c, mx_block)
             # 2 bf16/dword -> 4 dwords; one aligned dwordx4 = 8 bf16.
             if const_expr(getattr(c, "activation", 0)):
                 bf16x8 = _load_activated_gate_up(c, hidden_rsrc, col_base)
@@ -733,8 +733,8 @@ def _emit_quant_block_loop(c: SimpleNamespace) -> None:
                     bf16x8, block_scale_f32, i32_ty=i32
                 )  # i32 = 4 fp4x2 bytes
         else:
-            # two contiguous bf16 columns: col_base = mx_block*32 + lane_in_block*2
-            col_base = mx_block * fx.Int32(32) + c.lane_in_block * c.c_elems_per_lane
+            # two contiguous bf16 columns per lane
+            col_base = _hidden_col(c, mx_block)
             hidden_dword = (feat_elem_base + col_base) >> c.c1_i32  # 2 bf16/dword
 
             vec2_f32_ty = T.vec(ELEMS_PER_LANE, f32)
