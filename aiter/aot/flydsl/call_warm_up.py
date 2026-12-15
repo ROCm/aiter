@@ -29,6 +29,7 @@ import os
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 try:  # dynamo folds it as is_compiling(), without its torch.jit check
@@ -250,7 +251,7 @@ def warm_up_launch(settle: bool = True):
                 if pending is None:
                     state = _settle_call(*frame[1:4])
                 else:
-                    state = _settle_signature(entry, pending.signature)
+                    state = _settle_signature(pending.signature)
             except Exception as error:  # noqa: BLE001  the launch goes on without it
                 logger.warning(
                     f"FlyDSL AOT warm-up of a {entry.name} call failed: "
@@ -546,7 +547,11 @@ def _warm_up(signature: CallSignature, root: str | None) -> tuple | None:
 
     def warm_up():
         pending = _pending(signature)
-        return _replay(signature, *pending) if type(pending) is tuple else pending
+        if type(pending) is not tuple:
+            return pending
+        if not _may_replay(signature):
+            return aot_warm_up.SKIPPED
+        return _replay(signature, *pending)
 
     outcome = aot_warm_up.guarded(signature.describe(), warm_up)
     if outcome is None:
@@ -738,24 +743,25 @@ def _activate() -> bool:
         return bool(_ACTIVE)
 
 
-# Signatures of one entry a process replays at most: far more means a
-# parameter follows M without being declared a token one.
-_MAX_SIGNATURES = 16
-_signatures_of_entry: dict = {}
+# Replays of one entry's signatures a process starts at most (those found
+# stamped do not count): far more means a parameter follows M without being
+# declared a token one.
+_MAX_REPLAYS = 64
+_replays_started: Counter = Counter()
 _reported_capped: set = set()
 
 
-def _may_replay(entry: Entry, signature: CallSignature) -> bool:
-    seen = _signatures_of_entry.setdefault(entry.name, set())
-    if len(seen) < _MAX_SIGNATURES or signature.digest() in seen:
-        seen.add(signature.digest())
+def _may_replay(signature: CallSignature) -> bool:
+    name = signature.entry
+    if _replays_started[name] < _MAX_REPLAYS:
+        _replays_started[name] += 1
         return True
-    if entry.name not in _reported_capped:
-        _reported_capped.add(entry.name)
+    if name not in _reported_capped:
+        _reported_capped.add(name)
         logger.warning(
-            f"FlyDSL AOT warm-up: {_MAX_SIGNATURES} call signatures of "
-            f"{entry.name}; further ones are not warmed up. A parameter may "
-            f"follow the token count undeclared: {signature.describe()}"
+            f"FlyDSL AOT warm-up: {_MAX_REPLAYS} replays of {name} calls; "
+            f"further ones are not warmed up. A parameter may follow the "
+            f"token count undeclared: {signature.describe()}"
         )
     return False
 
@@ -783,14 +789,12 @@ def _settle_call(site: tuple, args: tuple, kwargs: dict):
     signature = _capture(site, args, kwargs)
     if signature is _NOT_WARMED_UP:
         return signature
-    return _settle_signature(site[0], signature)
+    return _settle_signature(signature)
 
 
-def _settle_signature(entry: Entry, signature: CallSignature):
+def _settle_signature(signature: CallSignature):
     """``signature`` warmed up: its settled signature (or one that covers
     it), ``_FAILED``, ``_NOT_WARMED_UP``, or None if not settled."""
-    if _known(signature, _root()) is None and not _may_replay(entry, signature):
-        return _NOT_WARMED_UP
     settled = warm_up_signature(signature)
     return None if settled is None else _as_state(settled)
 

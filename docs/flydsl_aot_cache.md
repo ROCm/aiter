@@ -318,9 +318,9 @@ entries beneath their routed custom ops.
 - **Strict mode.** `AITER_FLYDSL_AOT_STRICT=1` raises `StrictCompileError`
   on any build, trace or compile at a launch inside a warmed-up call (or one
   whose replay failed). Without it a WARNING names such a kernel once.
-  FlyDSL has no compile hook, so `call_warm_up.watch_flydsl` wraps
-  `JitFunction._trace` and `MlirCompiler.compile` in processes that warm up
-  or run strict.
+  Strict mode applies only where the call warm-up is on. FlyDSL has no
+  compile hook, so `call_warm_up.watch_flydsl` wraps `JitFunction._trace`
+  and `MlirCompiler.compile` in processes that warm calls up.
 - **Not replayed:** calls under `torch.compile` tracing, calls with the
   gfx1250 EP scatter context (`stage2_scatter`), calls with no tokens,
   calls of one token with a one-element token argument other than the one
@@ -336,10 +336,13 @@ entries beneath their routed custom ops.
   only idle (0-token) steps warms nothing up: it warms up at its first call
   with tokens.
 - **Decided once.** Whether entry calls are noted is decided at the first
-  entry call of a process, from `AITER_FLYDSL_AOT_WARM_UP` (and the other
-  switches that turn warm-up off) and `AITER_FLYDSL_AOT_STRICT`: the
-  wrappers read no variable per call. A switch set later can still turn a
-  call's warm-up or strict mode off, but not on.
+  entry call of a process, from `AITER_FLYDSL_AOT_WARM_UP` and
+  `AITER_FLYDSL_AOT_WARM_UP_SHAPES`: the wrappers read no variable per
+  call. A switch set later can still turn a call's warm-up off, but not on.
+- **Cap.** A process starts at most 64 replays per entry (signatures found
+  stamped do not count); later signatures of that entry are not warmed up
+  and a WARNING says so once. Far more would mean a parameter follows M
+  without being declared a token one.
 - **Variables:** `AITER_FLYDSL_AOT_WARM_UP=0` (all warm-up off),
   `AITER_FLYDSL_AOT_WARM_UP_SHAPES=0` (GEMM, MoE and MegaMoE call warm-up
   off),

@@ -1074,3 +1074,37 @@ def test_an_entry_call_asks_dynamo_before_it_reads_any_state(monkeypatch, entry_
     assert read.index("_compiling") < read.index("_ACTIVE")
     monkeypatch.setattr(call_warm_up, "_compiling", lambda: True)
     assert entry(1) == 2 and call_warm_up._local.call is None
+
+
+def test_only_replays_started_count_toward_an_entry_s_cap(monkeypatch):
+    """A model with many GEMM shapes finds most of them stamped: those do
+    not use up the entry's replays."""
+    from collections import Counter
+
+    from aiter.aot.flydsl import aot_warm_up, call_warm_up
+    from aiter.aot.flydsl.call_signature import CallSignature
+
+    monkeypatch.setattr(call_warm_up, "_MAX_REPLAYS", 2)
+    monkeypatch.setattr(call_warm_up, "_replays_started", Counter())
+    monkeypatch.setattr(call_warm_up, "_reported_capped", set())
+    monkeypatch.setattr(call_warm_up, "_replayed", {})
+    stamped = {0, 1, 2, 3}
+    monkeypatch.setattr(
+        call_warm_up,
+        "_pending",
+        lambda sig: (
+            aot_warm_up.ALREADY_WARMED_UP
+            if sig.args[0][1] in stamped
+            else ("stamp", "gfx950", 256)
+        ),
+    )
+    monkeypatch.setattr(call_warm_up, "_replay", lambda *a: aot_warm_up.WARMED_UP)
+    outcomes = [
+        call_warm_up._warm_up(CallSignature("e", "m", (("k", i),), 8, (), 16), None)[0]
+        for i in range(7)
+    ]
+    assert outcomes == [aot_warm_up.ALREADY_WARMED_UP] * 4 + [
+        aot_warm_up.WARMED_UP,
+        aot_warm_up.WARMED_UP,
+        aot_warm_up.SKIPPED,
+    ]
