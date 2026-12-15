@@ -388,12 +388,17 @@ def _rms_norm_fwd_fake(
 
 
 def _use_hip_common(
-    input: Tensor, use_model_sensitive_rmsnorm: int, out_itemsize: int = 2
+    input: Tensor,
+    use_model_sensitive_rmsnorm: int,
+    out_itemsize: int = 2,
+    hip_model_sensitive: bool = False,
 ) -> bool:
     # main routed the bf16/fp16, hidden<=8192, non-T5, 2-D case to the hand-tuned HIP
-    # module_rmsnorm_quant (add_rmsnorm_quant_kernel); opus handles the rest (fp32, T5,
-    # hidden>8192, non-2-D) that the CK module_rmsnorm used to cover. Keeping the hot path
+    # module_rmsnorm_quant (add_rmsnorm_quant_kernel); opus handles the rest (fp32, T5 with
+    # quant, hidden>8192, non-2-D) that the CK module_rmsnorm used to cover. Keeping the hot path
     # on the HIP kernel avoids a perf regression vs main (opus generic is slower here).
+    # ``hip_model_sensitive`` is set by the callers whose HIP kernel has the T5 variant
+    # (rmsnorm and add + rmsnorm without quant); the quant paths keep T5 on opus.
     # The HIP kernel moves each row in 16-byte vectors and relies on the buffer bounds
     # check to drop the part of the last vector that lies past the row. On gfx1250 that
     # check drops the whole vector, so the last N % 8 elements are never read or written.
@@ -405,7 +410,7 @@ def _use_hip_common(
     # element size of the kernel's output (2 without quant, 1 for fp8 / int8).
     n = input.shape[-1]
     return (
-        use_model_sensitive_rmsnorm == 0
+        (use_model_sensitive_rmsnorm == 0 or hip_model_sensitive)
         and input.dim() == 2
         and input.element_size() == 2
         and n <= 8192
@@ -434,19 +439,22 @@ def _rms_norm_fwd_dispatch(
         weight: ``[N]`` scale applied after normalising.
         epsilon: added inside the rsqrt.
         use_model_sensitive_rmsnorm: non-zero selects the model-sensitive
-            variant, which also takes the op off the fast HIP path.
+            (T5) variant, which rounds the normalized value to the input dtype
+            before the weight multiply.
 
     Returns a newly allocated tensor shaped and typed like ``input``. A
     provider serving this contract allocates its own output; nothing here is
     written in place. ``rmsnorm_with_add`` is the separate contract for the
     fused residual form.
     """
-    # Flat one-guard dispatch: common (bf16/fp16, hidden<=8192, non-T5, 2-D) -> fast HIP
+    # Flat one-guard dispatch: common (bf16/fp16, hidden<=8192, 2-D) -> fast HIP
     # module_rmsnorm_quant; opus generic otherwise. rms_norm and rmsnorm2d_fwd both call this
     # directly (not each other) so the vLLM no-add path pays a single torch_compile_guard.
     out = torch.empty_like(input)
-    if _use_hip_common(input, use_model_sensitive_rmsnorm):
-        rmsnorm(out, input, weight, epsilon)
+    if _use_hip_common(input, use_model_sensitive_rmsnorm, hip_model_sensitive=True):
+        # Positional on purpose: these are torch custom ops, and a keyword argument costs
+        # about 0.2 us more host time per call.
+        rmsnorm(out, input, weight, epsilon, False, use_model_sensitive_rmsnorm != 0)
     else:
         rms_norm_opus(out, input, weight, epsilon, use_model_sensitive_rmsnorm)
     return out
@@ -459,7 +467,7 @@ def rms_norm(
     epsilon: float,
     use_model_sensitive_rmsnorm: int = 0,
 ) -> Tensor:
-    """rmsnorm (fast HIP for the common case; opus for fp32/T5/hidden>8192)."""
+    """rmsnorm (fast HIP for the common case; opus for fp32/hidden>8192)."""
     return _rms_norm_fwd_dispatch(input, weight, epsilon, use_model_sensitive_rmsnorm)
 
 
@@ -516,17 +524,28 @@ def rmsnorm2d_fwd_with_add(
         weight: ``[N]`` RMSNorm weight.
         epsilon: added inside the rsqrt.
         gemma_norm: scale by ``1 + weight`` instead of ``weight``.
-        use_model_sensitive_rmsnorm: selects the model-sensitive variant;
-            with the default 0 the fast HIP path is eligible.
+        use_model_sensitive_rmsnorm: non-zero selects the model-sensitive
+            (T5) variant, which normalizes the sum as rounded to the input
+            dtype (the values ``residual_out`` holds) and rounds the
+            normalized value before the weight multiply.
 
     Returns nothing. A provider serving this contract owns both writes and
     must leave ``out`` and ``residual_out`` fully written for every row; a
     caller cannot tell a skipped row from a correct one by inspecting the
     return value, because there is none.
     """
-    if _use_hip_common(input, use_model_sensitive_rmsnorm):
+    if _use_hip_common(input, use_model_sensitive_rmsnorm, hip_model_sensitive=True):
+        # Positional on purpose: these are torch custom ops, and a keyword argument costs
+        # about 0.2 us more host time per call.
         add_rmsnorm(  # fast HIP module_rmsnorm_quant
-            out, input, residual_in, residual_out, weight, epsilon, gemma_norm
+            out,
+            input,
+            residual_in,
+            residual_out,
+            weight,
+            epsilon,
+            gemma_norm,
+            use_model_sensitive_rmsnorm != 0,
         )
         return
     rmsnorm2d_fwd_with_add_opus(
@@ -685,6 +704,7 @@ def add_rmsnorm(
     weight: Tensor,
     epsilon: float,
     gemma_norm: bool = False,
+    model_sensitive: bool = False,
 ) -> None: ...
 
 
@@ -717,6 +737,7 @@ def rmsnorm(
     weight: Tensor,
     epsilon: float,
     gemma_norm: bool = False,
+    model_sensitive: bool = False,
 ) -> None: ...
 
 

@@ -24,7 +24,8 @@ void add_rmsnorm(aiter_tensor_t& out,
                  aiter_tensor_t& residual_out,
                  aiter_tensor_t& weight,
                  double epsilon,
-                 bool gemma_norm = false);
+                 bool gemma_norm      = false,
+                 bool model_sensitive = false);
 
 void rmsnorm_quant(aiter_tensor_t& out,
                    aiter_tensor_t& input,
@@ -40,7 +41,8 @@ void rmsnorm(aiter_tensor_t& out,
              aiter_tensor_t& input,
              aiter_tensor_t& weight,
              double epsilon,
-             bool gemma_norm = false);
+             bool gemma_norm      = false,
+             bool model_sensitive = false);
 
 // DeepSeek MLA q_a (MXFP4 out, m32k4 e8m0 scale) + kv_a (bf16 out) RMSNorm in one launch.
 void qkv_a_rmsnorm_fp4(aiter_tensor_t& q_out,

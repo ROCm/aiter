@@ -115,6 +115,112 @@ def test_rmsnorm2d_fuseAdd(dtype, m, n):
     checkAllclose(gres_ref, gres, msg="gemma res check")
 
 
+def _check_t5(x, weight, eps, out, msg, residual=None, gemma_norm=False, max_ulps=16):
+    """Each row of out has to be the T5 formula exactly (the sum rounded to the input dtype
+    before it is normalized, the normalized value rounded before the weight multiply), for
+    some 1/rms within max_ulps of the reference one: the kernel sums the squares in another
+    order and uses a fast rsqrt. Comparing against one 1/rms instead fails at random, since
+    equal sums that land on a rounding tie flip together. max_ulps is not a tolerance on
+    out: the window only selects the 1/rms, and the row still has to match bitwise."""
+    s = x if residual is None else (x.float() + residual.float()).to(x.dtype)
+    sf = s.float()
+    rcp_bits = torch.rsqrt(sf.pow(2).mean(-1, keepdim=True) + eps).view(torch.int32)
+    w = weight.float() + (1.0 if gemma_norm else 0.0)
+    matched = torch.zeros(rcp_bits.shape, dtype=torch.bool, device=x.device)
+    for k in range(-max_ulps, max_ulps + 1):
+        rcp = (rcp_bits + k).view(torch.float32)
+        ref = ((sf * rcp).to(x.dtype).float() * w).to(x.dtype)
+        matched |= (ref == out).all(-1, keepdim=True)
+    bad = int((~matched).sum())
+    assert bad == 0, msg + f": {bad} rows fit no 1/rms within {max_ulps} ulps"
+
+
+def _check_within_2_ulps(ref, out, msg):
+    """A 1-ulp flip of the rounded normalized value can become 2 ulps after the weight
+    multiply."""
+    info = torch.finfo(ref.dtype)
+    a, b = ref.float(), out.float()
+    ulp = info.eps * torch.maximum(a.abs(), b.abs()) + info.tiny * info.eps
+    off = (a - b).abs() > 2 * ulp
+    assert not off.any(), msg + f": {int(off.sum())} elements off by more than 2 ulps"
+
+
+def test_rmsnorm2d_model_sensitive(dtype, m, n):
+    """use_model_sensitive_rmsnorm=1 gives the T5 rounding on the HIP path, in agreement
+    with opus T5."""
+    eps = 1e-6
+    x = torch.randn((m, n), dtype=dtype, device="cuda") * 4
+    res = torch.randn((m, n), dtype=dtype, device="cuda") * 30
+    res[:, 7] = 2900.0  # a massive activation, as on an attention sink token
+    weight = (torch.rand(n, device="cuda") * 2).to(dtype)
+    msg = f"[model sensitive] dim: {(m, n)!s:<12}, dtype: {dtype}, "
+    if not rmsnorm_ops._use_hip_common(x, 1, hip_model_sensitive=True):
+        return False  # this test covers the HIP path; e.g. gfx1250 sends N % 8 != 0 to opus
+    ref_res = (x.float() + res.float()).to(dtype)
+    for gemma in (False, True):
+        out, res_out = torch.empty_like(x), torch.empty_like(x)
+        aiter.rmsnorm2d_fwd_with_add(
+            out,
+            x,
+            res,
+            res_out,
+            weight,
+            eps,
+            gemma_norm=gemma,
+            use_model_sensitive_rmsnorm=1,
+        )
+        opus_out, opus_res = torch.empty_like(x), torch.empty_like(x)
+        rmsnorm_ops.rmsnorm2d_fwd_with_add_opus(
+            opus_out,
+            x,
+            res,
+            opus_res,
+            weight,
+            eps,
+            use_model_sensitive_rmsnorm=1,
+            gemma_norm=gemma,
+        )
+        assert torch.equal(res_out, ref_res), msg + f"gemma {gemma} residual_out"
+        _check_t5(x, weight, eps, out, msg + f"gemma {gemma} add out", res, gemma)
+        _check_within_2_ulps(opus_out, out, msg + f"gemma {gemma} add out vs opus")
+        # in place, as vLLM calls it: out aliases input, residual_out aliases residual
+        xi, ri = x.clone(), res.clone()
+        aiter.rmsnorm2d_fwd_with_add(
+            xi,
+            xi,
+            ri,
+            ri,
+            weight,
+            eps,
+            gemma_norm=gemma,
+            use_model_sensitive_rmsnorm=1,
+        )
+        assert torch.equal(xi, out) and torch.equal(ri, res_out), (
+            msg + f"gemma {gemma} in place"
+        )
+    y = aiter.rms_norm(res, weight, eps, 1)
+    _check_t5(res, weight, eps, y, msg + "out")
+    _check_within_2_ulps(
+        rmsnorm_ops.rmsnorm2d_fwd_opus(res, weight, eps, 1), y, msg + "out vs opus"
+    )
+    return True
+
+
+def test_rmsnorm2d_model_sensitive_dispatch():
+    """T5 takes the HIP kernel only where it has the T5 variant: rmsnorm and add +
+    rmsnorm without quant."""
+    x = torch.empty((1, 4096), dtype=dtypes.bf16)
+    assert not rmsnorm_ops._use_hip_common(
+        x, 1
+    ), "T5 without hip_model_sensitive (the quant callers) expected on opus"
+    assert rmsnorm_ops._use_hip_common(
+        x, 1, hip_model_sensitive=True
+    ), "T5 rmsnorm expected on HIP"
+    assert not rmsnorm_ops._use_hip_common(
+        torch.empty((1, 16384), dtype=dtypes.bf16), 1, hip_model_sensitive=True
+    ), "T5 with hidden > 8192 expected on opus"
+
+
 def test_rmsnorm2d_row_tail(dtype, m, n):
     """Every element of rows whose length is not a multiple of 8 is written."""
     x = torch.randn((m, n), dtype=dtype, device="cuda")
@@ -380,6 +486,18 @@ for dtype in l_dtype:
     for m in l_m:
         for n in l_n:
             test_rmsnorm2d_fuseAdd(dtype, m, n)
+
+print("\nstart model sensitive tests")
+test_rmsnorm2d_model_sensitive_dispatch()
+ran = 0
+for dtype in [d for d in l_dtype if d in (dtypes.fp16, dtypes.bf16)]:
+    for m in [1, 37, 256]:
+        for n in [1280, 1282, 2048, 3584, 4094, 4096, 8192]:
+            ran += test_rmsnorm2d_model_sensitive(dtype, m, n)
+print(f"model sensitive: {ran} shapes on the HIP path")
+assert ran > 0 or not any(
+    d in (dtypes.fp16, dtypes.bf16) for d in l_dtype
+), "no model sensitive shape ran on the HIP path"
 
 print("\nstart row tail and determinism tests")
 test_rmsnorm2d_tail_dispatch_follows_device()
