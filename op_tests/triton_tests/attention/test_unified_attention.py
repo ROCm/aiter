@@ -3809,10 +3809,10 @@ def test_triton_unified_attn_deterministic_supported(monkeypatch) -> None:
     assert not supported(prefill=True, backend="gluon")
     assert not supported(prefill=True, v_cache_dtype=e4m3_dtype)
     assert not supported(prefill=True, bidirectional_query_block=True)
-    assert not supported(prefill=True, alibi_slopes=True)
-    assert not supported(prefill=True, qq_bias=True)
+    assert not supported(prefill=True, use_alibi_slopes=True)
+    assert not supported(prefill=True, use_qq_bias=True)
     assert supported(kv_cache_dtype=e4m3_dtype)  # decode takes fp8 KV
-    assert supported(alibi_slopes=True, qq_bias=True)
+    assert supported(use_alibi_slopes=True, use_qq_bias=True)
 
 
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")

@@ -221,13 +221,14 @@ def unified_attention_deterministic_supported(
     shuffled_kv_cache: bool = False,
     backend: str | None = None,
     bidirectional_query_block: bool = False,
-    alibi_slopes: bool = False,
-    qq_bias: bool = False,
+    use_alibi_slopes: bool = False,
+    use_qq_bias: bool = False,
 ) -> bool:
     """Whether unified_attention(deterministic=True) runs these calls on this device:
     decode batches (max_seqlen_q == 1), or with prefill=True also prefill batches.
     The arguments that are given are checked as unified_attention checks them.
-    alibi_slopes and qq_bias tell if the calls pass these tensors.
+    use_alibi_slopes and use_qq_bias tell if the calls pass alibi_slopes and
+    qq_bias, as in the kernel config.
 
     Each path is batch-invariant on its own. A batch with max_seqlen_q > 1 runs every
     row, also a one-token row, on the prefill schedule, so that row's bits equal its
@@ -240,7 +241,7 @@ def unified_attention_deterministic_supported(
         shuffled_kv_cache=shuffled_kv_cache,
         backend=backend,
         bidirectional_query_block=bidirectional_query_block,
-        position_biases=alibi_slopes or qq_bias,
+        position_biases=use_alibi_slopes or use_qq_bias,
     )
 
 
