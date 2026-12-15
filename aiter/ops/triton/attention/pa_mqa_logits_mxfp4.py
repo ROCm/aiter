@@ -161,9 +161,7 @@ def _kv_splits(
     return max(1, min(max(by_occupancy, by_balance), by_length))
 
 
-@functools.lru_cache(maxsize=256)
-def _select_config(num_heads, head_size, next_n, page_size, preshuffle, clean_logits):
-    n_per_tile = mfma_nonk_dim(num_heads, head_size)
+def _dense_config(num_heads, next_n, page_size, preshuffle):
     compute_chunk = next_n >= COMPUTE_CHUNK
     spec_rows = num_heads <= 32 and 2 <= next_n <= SPEC_ROWS
     wide_decode = num_heads > 32 and next_n == 1
@@ -208,18 +206,75 @@ def _select_config(num_heads, head_size, next_n, page_size, preshuffle, clean_lo
             "fold_asm": 1 if num_heads <= 32 else 0,
         }
 
-    cfg.update(
+    return dict(
+        cfg,
         block_m=block_m,
-        row_blocks=(next_n + block_m - 1) // block_m,
-        block_kv=block_kv,
-        n_per_tile=n_per_tile,
-        # Workgroups to fill the machine: 4 SIMDs per CU
-        target_wgs=4 * get_num_sms() * cfg["waves_per_eu"],
         page_pipe=(
             1
             if (num_heads <= 32 or (split_page and not 2 <= next_n <= SPEC_ROWS))
             else 0
         ),
+        # Cap on a workgroup's tiles
+        max_tiles_per_split=128 if next_n == 1 else 64,
+        # More than one row block per sequence means the second re-reads the
+        # same pages, so the lines are worth keeping in L1
+        kv_reread=1 if next_n > block_m else 0,
+    )
+
+
+def _gather_config(num_heads, page_size, preshuffle, shared, long_walk):
+    """The gather walk's config. Rows walk their own candidate lists, so only
+    locality and walk length matter: shared, the rows of a sequence share
+    pages; long_walk, there are enough rows that each needs few KV splits."""
+    split_page = page_size > kv_tile(page_size)
+    if not preshuffle:
+        cfg = {"waves_per_eu": 2, "depth": 1, "unroll": 2}
+        cfg["fold_asm"] = 1 if num_heads <= 32 else 0
+    elif shared:
+        # Mostly L1 hits, so more waves pay. A short walk spends an unroll
+        # in its prologue.
+        cfg = {
+            "waves_per_eu": 3,
+            "depth": 1,
+            "unroll": 2 if long_walk else 1,
+            "fold_asm": 1,
+        }
+    else:
+        # One row per sequence reads its pages once, bound by HBM
+        cfg = {
+            "waves_per_eu": 2,
+            "depth": 2 if (split_page and num_heads <= 32) else 1,
+            "unroll": 1,
+            "fold_asm": 1 if num_heads > 32 else 0,
+        }
+    return dict(
+        cfg,
+        num_warps=1,
+        num_buffers=1 if preshuffle else 2,
+        block_m=1,
+        # The candidate list carries the page, there is no table read to pipe
+        page_pipe=0,
+        max_tiles_per_split=64 if shared else 128,
+        # Rows of one sequence reread each other's pages: L1 is worth up to 2x
+        kv_reread=1 if shared else 0,
+    )
+
+
+@functools.lru_cache(maxsize=256)
+def _select_config(
+    num_heads, head_size, next_n, page_size, preshuffle, clean_logits, gather, long_walk
+):
+    n_per_tile = mfma_nonk_dim(num_heads, head_size)
+    block_kv = kv_tile(page_size)
+    if gather:
+        cfg = _gather_config(num_heads, page_size, preshuffle, next_n > 1, long_walk)
+    else:
+        cfg = _dense_config(num_heads, next_n, page_size, preshuffle)
+    cfg.update(
+        block_kv=block_kv,
+        n_per_tile=n_per_tile,
+        # Workgroups to fill the machine: 4 SIMDs per CU
+        target_wgs=4 * get_num_sms() * cfg["waves_per_eu"],
         m_chunk=n_per_tile if (num_heads > n_per_tile and n_per_tile == 32) else 0,
         num_chains=1,
         # Only meaningful when we gather
@@ -228,26 +283,37 @@ def _select_config(num_heads, head_size, next_n, page_size, preshuffle, clean_lo
         # Follows FOLD_ASM rather than standing alone, requires unvectorized fma ops
         relu_add=cfg["fold_asm"],
         min_tiles_per_split=4,
-        # Cap on a workgroup's tiles
-        max_tiles_per_split=128 if next_n == 1 else 64,
     )
     return cfg
 
 
 def select_config(
-    num_heads, head_size, next_n, page_size, preshuffle=1, clean_logits=True
+    num_heads,
+    head_size,
+    next_n,
+    page_size,
+    preshuffle=1,
+    clean_logits=True,
+    gather=False,
+    rows=0,
 ):
-    """The config for one shape, cached"""
-    return dict(
+    """The config for one shape, cached. rows counts only under gather."""
+    cfg = dict(
         _select_config(
             num_heads,
             head_size,
-            next_n,
+            # The gather walk only asks if a sequence has more than one row
+            min(next_n, 2) if gather else next_n,
             page_size,
             int(bool(preshuffle)),
             bool(clean_logits),
+            bool(gather),
+            # Four rows per CU: from there a gather row needs few KV splits
+            bool(gather) and rows >= 4 * get_num_sms(),
         )
     )
+    cfg["row_blocks"] = (next_n + cfg["block_m"] - 1) // cfg["block_m"]
+    return cfg
 
 
 def cache_strides(kv_cache, head_size, kv_scale_cache=None):
@@ -372,10 +438,10 @@ def build_schedule(
     row_ends only affects balance here. Pass the same gather flag the launch
     uses, or the slot counts are read as key positions.
     """
-    plan = select_config(num_heads, head_size, next_n, page_size, preshuffle)
+    plan = select_config(
+        num_heads, head_size, next_n, page_size, preshuffle, gather=bool(gather)
+    )
     row_blocks, block_m = plan["row_blocks"], plan["block_m"]
-    if gather:
-        row_blocks, block_m = next_n, 1
     block_kv, target_wgs = plan["block_kv"], plan["target_wgs"]
     batch = int(context_lens.numel())
     varlen = query_start_loc is not None
@@ -701,19 +767,15 @@ def paged_mxfp4_mqa_logits(
         )
 
     cfg = select_config(
-        num_heads, head_size, next_n, page_size, preshuffle, clean_logits
+        num_heads,
+        head_size,
+        next_n,
+        page_size,
+        preshuffle,
+        clean_logits,
+        gather_on,
+        rows=total_rows,
     )
-    if gather_on:
-        # One query row per workgroup because of sparsity
-        split_page = page_size > cfg["block_kv"]
-        cfg = dict(
-            cfg,
-            block_m=1,
-            row_blocks=next_n,
-            depth=2 if (next_n == 1 and split_page and num_heads <= 32) else 1,
-        )
-        if preshuffle and next_n >= COMPUTE_CHUNK:
-            cfg["unroll"] = 4
     block_m, row_blocks = cfg["block_m"], cfg["row_blocks"]
     block_kv, n_per_tile = cfg["block_kv"], cfg["n_per_tile"]
     target_wgs = cfg["target_wgs"]
@@ -771,10 +833,6 @@ def paged_mxfp4_mqa_logits(
         cfg["min_tiles_per_split"],
         cfg["max_tiles_per_split"],
     )
-    # More than one row block per sequence means the second re-reads the same
-    # pages, so the lines are worth keeping in L1
-    cfg["kv_reread"] = 1 if row_blocks > 1 else 0
-
     num_kv_splits = cfg["num_kv_splits"]
     # A gather launch does not build one
     if schedule is None and dynamic and not gather_on:
