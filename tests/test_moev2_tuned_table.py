@@ -336,7 +336,7 @@ def test_a_dedicated_table_and_its_declarations(tmp_path, monkeypatch):
         256,
         str(table),
     )
-    assert problem.extras["tuned_table"] == str(table)
+    assert problem.extras["tuned_table"] == tuned_table.FHMOE_TABLE
     assert tuned_table.lookup(problem).cells["block_m"] == 32
     _use(monkeypatch, [_csv(tmp_path, "main.csv", [_row()])], "replace")
     assert not fhmoe._declares_mxfp8(**geometry)
@@ -478,6 +478,20 @@ def test_stale_converted_tables_hand_the_calls_back_to_legacy(
         with open(configs / "moev2" / tuned_table.SOURCES, "a") as f:
             f.write("model_configs/old_tuned_fmoe.csv,0\n")
         stale_main("old_tuned_fmoe.csv .gone.")
+        # A removed stage-2 FP8 or swiglu_limit file: stale for its own table only.
+        sources(names)
+        with open(configs / "moev2" / tuned_table.SOURCES, "a") as f:
+            f.write("model_configs/old_tuned_stage2_fp8_fmoe.csv,0\n")
+            f.write("model_configs/old_tuned_swiglu_limit_fmoe.csv,0\n")
+        clear()
+        assert tuned_table.stale() == () and tuned_table._shipped()
+        (limited,) = tuned_table.stale(swiglu_limit=True)
+        assert "old_tuned_swiglu_limit_fmoe.csv (gone)" in limited
+        for switch in _STAGE2_FP8_SWITCHES:
+            monkeypatch.setenv(switch, "1")
+            (fp8,) = tuned_table.stale()
+            assert "old_tuned_stage2_fp8_fmoe.csv (gone)" in fp8
+            monkeypatch.delenv(switch)
         sources(names)
         (configs / "tuned_fmoe.csv").unlink()
         stale_main(r"tuned_fmoe.csv \(gone\)")

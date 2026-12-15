@@ -638,16 +638,27 @@ def _group_files(group) -> list:
     return [fhmoe] if group == FHMOE else main
 
 
-def _group_names(group) -> set:
-    return {p.relative_to(CONFIGS).as_posix() for p in _group_files(group)}
+def _merges(source, name) -> bool:
+    """Whether the table `name` merges legacy file `source` (relative to `CONFIGS`), by
+    the name `_merged_sources` globs for, whether or not the file is there."""
+    path = pathlib.PurePosixPath(source)
+    if path.parent == pathlib.PurePosixPath("model_configs"):
+        return name in path.name and "untuned" not in path.name
+    return source == f"{name}.csv"
 
 
 def _group_of(source) -> str:
-    """The group of a `SOURCES` row's legacy file."""
-    return next(
-        (g for g in (FHMOE, STAGE2_FP8, SWIGLU_LIMIT) if source in _group_names(g)),
-        MAIN,
-    )
+    """The group of a `SOURCES` row's legacy file, by its name: a removed file stays
+    stale in its own group."""
+    if source == "tuned_fhmoe.csv":
+        return FHMOE
+    for group, name in (
+        (STAGE2_FP8, "tuned_stage2_fp8_fmoe"),
+        (SWIGLU_LIMIT, power.SWIGLU_LIMIT),
+    ):
+        if _merges(source, name):
+            return group
+    return MAIN
 
 
 @functools.cache

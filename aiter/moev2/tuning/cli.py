@@ -70,6 +70,28 @@ LOG_COLUMNS = tuned_plans.KEY_COLUMNS + (
 )
 
 
+def use_fhmoe_table(path):
+    """Have this process and the workers it starts read the FHMoE table `path`: legacy
+    through AITER_CONFIG_FHMOE, and v2 that file in place of its converted copy
+    (`tuned_table._live`). Raises `ValueError` for a missing file, or while
+    AITER_MOEV2_TUNED_TABLE is set (v2 reads the one or the other)."""
+    from aiter.jit.core import AITER_CONFIGS
+
+    from .. import envs
+    from ..dispatch import tuned
+
+    if not os.path.isfile(path):
+        raise ValueError(f"--fhmoe-table {path}: no such file")
+    if envs.tuned_table_files():
+        raise ValueError(
+            f"--fhmoe-table and {envs.AITER_MOEV2_TUNED_TABLE} are both set: unset one"
+        )
+    os.environ["AITER_CONFIG_FHMOE"] = os.path.abspath(path)
+    # Legacy caches a config file per variable name, not value.
+    AITER_CONFIGS.get_config_file.cache_clear()
+    tuned.clear_cache()
+
+
 def read_keys(files, arch, cu_num, fhmoe_table=None, log=print):
     """`[(label, MoeProblem)]` of the rows of `files`, in order, without repeats; rows of
     another gfx or CU count are skipped."""
@@ -423,6 +445,11 @@ def main(argv=None):
         return _main_comm(args, arch, cu_num, filters, devices, log)
     table = None
     if args.fhmoe:
+        if args.fhmoe_table:
+            try:
+                use_fhmoe_table(args.fhmoe_table)
+            except ValueError as error:
+                parser.error(str(error))
         table = args.fhmoe_table or fhmoe._fhmoe_config_file()
     keys = read_keys(args.inputs + args.keys_from, arch, cu_num, table, log)
     settings = Settings(**{f: getattr(args, f) for f in vars(Settings())})

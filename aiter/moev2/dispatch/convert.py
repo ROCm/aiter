@@ -122,8 +122,9 @@ def _declares_mxfp8(fhmoe_table, args, gate_mode) -> bool:
 
 def problem_of(row, arch, cu_num, fhmoe_table=None):
     """The `MoeProblem` of an input row (a dict of strings); `fhmoe_table`: the row is
-    an FHMoE key, of that table where dispatch reads it (the DSV4 I384 contract, or an
-    fp8-weight contract the table declares)."""
+    an FHMoE key, of the dedicated table where dispatch reads it (the DSV4 I384
+    contract, or an fp8-weight contract the file `fhmoe_table` declares), which it
+    names as dispatch does (`tuned_table.FHMOE_TABLE`), whatever the file."""
     missing = [f for f in KEY_FIELDS if f not in row]
     if missing:
         raise ValueError(f"row without {missing}")
@@ -163,7 +164,8 @@ def problem_of(row, arch, cu_num, fhmoe_table=None):
             routed_mxfp4=q_dtype_w == torch.float4_e2m1fn_x2,
         ) or (q_dtype_w == dtypes.fp8 and _declares_mxfp8(fhmoe_table, args, gate_mode))
         kwargs.update(
-            gate_mode=gate_mode, config_file=fhmoe_table if dedicated else None
+            gate_mode=gate_mode,
+            config_file=tuned_table.FHMOE_TABLE if dedicated else None,
         )
     return api.problem_from_key(
         args, kwargs, arch, cu_num, fhmoe=fhmoe_table is not None

@@ -612,7 +612,7 @@ def main(argv=None):
     from ..dispatch.convert import paths_taking
     from ..migration import fhmoe
     from .candidates import Filters
-    from .cli import default_devices, read_keys
+    from .cli import default_devices, read_keys, use_fhmoe_table
     from .pool import Pool
     from .task import run
 
@@ -622,6 +622,11 @@ def main(argv=None):
     arch, cu_num = get_gfx_runtime(), get_cu_num()
     keys = read_keys(args.inputs + args.keys_from, arch, cu_num, None, log)
     if args.fhmoe_keys:
+        if args.fhmoe_table:
+            try:
+                use_fhmoe_table(args.fhmoe_table)
+            except ValueError as error:
+                parser.error(str(error))
         table = args.fhmoe_table or fhmoe._fhmoe_config_file()
         keys += read_keys(args.fhmoe_keys, arch, cu_num, table, log)
     keys = sample(keys, args.per_class)

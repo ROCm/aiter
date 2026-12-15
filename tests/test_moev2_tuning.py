@@ -1324,6 +1324,81 @@ def test_the_search_notes_an_inline_sort_winner(monkeypatch):
     assert ranked and all(search.INLINE_SORT_NOTE in o.notes for o in ranked)
 
 
+def test_the_cli_tunes_fhmoe_keys_of_a_named_fhmoe_table(tmp_path, monkeypatch):
+    """`--fhmoe-table`: the keys name the dedicated table as the workers' calls do, and
+    the workers read the file named (here a copy of the shipped table)."""
+    import os
+    import shutil
+
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.jit.utils import chip_info
+    from aiter.moev2 import envs
+    from aiter.moev2.dispatch import tuned, tuned_table
+    from aiter.moev2.migration import fhmoe
+    from aiter.moev2.tuning import cli
+
+    seen = {}
+
+    class NoPool:
+        def __init__(self, handler, devices, timeout):
+            # What the workers it would start inherit.
+            seen["table"] = os.environ.get("AITER_CONFIG_FHMOE")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    tuned_keys = []
+
+    def tune(problem, path, evaluate, settings, filters, log):
+        tuned_keys.append((problem, path))
+        return []
+
+    monkeypatch.delenv("AITER_CONFIG_FHMOE", raising=False)
+    monkeypatch.setattr(cli, "Pool", NoPool)
+    monkeypatch.setattr(cli, "tune", tune)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: 256)
+    table = tmp_path / "my.csv"
+    shutil.copy(tuned_table.CONFIGS / "tuned_fhmoe.csv", table)
+    keys = tmp_path / "keys.csv"
+    keys.write_text(
+        ",".join(convert.KEY_FIELDS) + "\n"
+        "64,7168,384,385,7,ActivationType.Silu,torch.bfloat16,torch.float8_e4m3fn,"
+        "torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0\n"
+        "64,6144,256,257,9,ActivationType.Silu,torch.bfloat16,torch.float8_e4m3fn,"
+        "torch.float8_e4m3fn,QuantType.per_1x32,1,0\n"
+    )
+    argv = [str(keys), "-o", str(tmp_path / "out.csv"), "--devices", "0", "--fhmoe"]
+    try:
+        assert cli.main([*argv, "--fhmoe-table", str(table)]) == 0
+        assert seen["table"] == str(table.resolve())
+        assert [path for _, path in tuned_keys] == ["fhmoe", "fhmoe"]
+        assert {p.extras["tuned_table"] for p, _ in tuned_keys} == {
+            fhmoe._fhmoe_config_file()
+        }
+        # v2 reads the file named: its fp8-weight key is declared.
+        assert fhmoe._declares_mxfp8(6144, 256, 257, 9)
+        for named, error in (
+            (tmp_path / "missing.csv", "no such file"),
+            (table, "are both set"),
+        ):
+            if error == "are both set":
+                monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE, str(table))
+                monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, "override")
+                tuned.clear_cache()
+            with pytest.raises(ValueError, match=error):
+                cli.use_fhmoe_table(str(named))
+    finally:
+        # `use_fhmoe_table` sets it outside monkeypatch.
+        os.environ.pop("AITER_CONFIG_FHMOE", None)
+        monkeypatch.undo()
+        AITER_CONFIGS.get_config_file.cache_clear()
+        tuned.clear_cache()
+
+
 def test_the_cli_writes_winners_logs_every_structure_and_resumes(tmp_path, monkeypatch):
     import csv
 
@@ -1609,6 +1684,7 @@ def test_the_plan_file_round_trips_and_resolve_reads_it_only_when_named(
 
 
 def test_the_cli_reads_keys_as_the_legacy_tuner_writes_them(tmp_path):
+    from aiter.moev2.dispatch import tuned_table
     from aiter.moev2.tuning import cli
 
     untuned = tmp_path / "untuned.csv"
@@ -1641,7 +1717,8 @@ def test_the_cli_reads_keys_as_the_legacy_tuner_writes_them(tmp_path):
     row = dict(zip(convert.KEY_FIELDS, values))
     dsv4 = cli.problem_of(row, "gfx950", 256, fhmoe_table="t.csv")
     assert dsv4.gate_mode.value == "interleave"
-    assert dsv4.shared is not None and dsv4.extras["tuned_table"] == "t.csv"
+    assert dsv4.shared is not None
+    assert dsv4.extras["tuned_table"] == tuned_table.FHMOE_TABLE
     assert cli.paths_taking(dsv4) == ["fhmoe"]
     fp8_table = tmp_path / "fhmoe.csv"
     fp8_table.write_text(
@@ -1657,7 +1734,7 @@ def test_the_cli_reads_keys_as_the_legacy_tuner_writes_them(tmp_path):
     assert cli.paths_taking(main_table) == ["fhmoe"]
     declared = dict(mxfp8, model_dim="6144", inter_dim="256", expert="257", topk="9")
     dedicated = cli.problem_of(declared, "gfx950", 256, fhmoe_table=str(fp8_table))
-    assert dedicated.extras["tuned_table"] == str(fp8_table)
+    assert dedicated.extras["tuned_table"] == tuned_table.FHMOE_TABLE
     with pytest.raises(ValueError, match="partially matches"):
         cli.problem_of(
             dict(declared, gate_mode="GateMode.SEPARATED"),
