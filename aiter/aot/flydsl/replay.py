@@ -255,6 +255,7 @@ def replay_job(
     size inside a row's range rather than the row's own), is an error the
     module names in ``REFUSALS``: a limit the runtime meets there (e.g. no
     FlyDSL kernel that fits an untuned M)."""
+    from aiter.aot.flydsl.aot_cache import export_failures
     from aiter.aot.flydsl.dry_run import GpuRuntimeReached, dry_run
 
     arch = job_arch(job, getattr(module, "AOT_ARCH_DEFAULT", "gfx950"))
@@ -266,10 +267,13 @@ def replay_job(
         "compile_arch": arch,
     }
     started = time.time()
+    export_failures.clear()
     with requested_kernels() as kernels:
         try:
             with dry_run(arch, int(job.get("cu_num") or 0), python_ops=True):
                 module.replay(job)
+            if export_failures:  # raised, and caught by host code
+                raise RuntimeError(f"export failed: {export_failures[0]}")
             result["compile_time"] = time.time() - started
         except NotImplementedError as error:
             result["compile_time"] = 0.0

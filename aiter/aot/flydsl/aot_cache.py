@@ -221,6 +221,10 @@ def requested_entries():
         _requested = None
 
 
+# Exports that failed in a warm-up's replay (``ENTRIES_ONLY_ENV``), which
+# ``replay.replay_job`` fails a job for even if host code caught the error.
+export_failures: list = []
+
 # Under ``build_only``: the entries to build, and those then on disk.
 _only: frozenset | None = None
 _on_disk: set = set()
@@ -1345,9 +1349,12 @@ class FlyDSLAotCache:
                     e, (_StaleEntryError, _UsageError, _UndeclaredSourceError)
                 )
                 or (isinstance(e, _SourceListError) and _prebuilding())
-                # A warm-up's replay: an entry whose export failed fails it.
-                or (_prebuilding() and os.environ.get(ENTRIES_ONLY_ENV) == "1")
             ):
+                raise
+            if _prebuilding() and os.environ.get(ENTRIES_ONLY_ENV) == "1":
+                # A warm-up's replay: an entry whose export failed fails it,
+                # also where host code catches the error (replay_job).
+                export_failures.append(f"{self.name} {key!r}: {e}")
                 raise
             logger.error(
                 f"[FlyDSL AOT] {self.name}: no exported entry for {key!r} ({e}); "

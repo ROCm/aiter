@@ -435,8 +435,10 @@ def test_an_export_failure_fails_a_warm_up_replay_and_not_a_launch(monkeypatch):
     monkeypatch.setattr(aot_cache, "_prebuilding", lambda: True)
     assert isinstance(cache._kernel(("k",), _Launcher, ()), aot_cache._JitKernel)
     monkeypatch.setenv(aot_cache.ENTRIES_ONLY_ENV, "1")
+    monkeypatch.setattr(aot_cache, "export_failures", [])
     with pytest.raises(RuntimeError, match="export failed"):
         cache._kernel(("k",), _Launcher, ())
+    assert len(aot_cache.export_failures) == 1  # for a host try/except
     monkeypatch.setattr(aot_cache, "_prebuilding", lambda: False)
     assert isinstance(cache._kernel(("k",), _Launcher, ()), aot_cache._JitKernel)
 

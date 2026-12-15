@@ -387,7 +387,11 @@ def _verdict(error: BaseException) -> str:
 
 def _replay_point(m=None, only=None) -> dict:
     """Replay at ``m``: name its entries, or build ``only``."""
-    from aiter.aot.flydsl.aot_cache import build_only, requested_entries
+    from aiter.aot.flydsl.aot_cache import (
+        build_only,
+        export_failures,
+        requested_entries,
+    )
     from aiter.aot.flydsl.call_signature import resolve
     from aiter.aot.flydsl.dry_run import dry_run
     from aiter.aot.flydsl.replay import requested_kernels
@@ -396,6 +400,7 @@ def _replay_point(m=None, only=None) -> dict:
     device = dict(signature.device)
     result = {"m": m, "compile_time": None}
     started = time.time()
+    export_failures.clear()
     if only is not None:
         collect = build_only({tuple(item) for item in only})
     else:
@@ -430,6 +435,8 @@ def _replay_point(m=None, only=None) -> dict:
                 result["error"] += f" (at {at.filename}:{at.lineno} in {at.name})"
         if os.environ.get("AITER_FLYDSL_AOT_TRACEBACK") == "1":
             traceback.print_exc()
+    if export_failures and "error" not in result:  # caught by host code
+        result["error"] = f"export failed: {export_failures[0]}"
     if "error" not in result:
         result["kernels"] = sorted(str(k) for k in kernels or ())
     # (Also what was requested before a refusal.)

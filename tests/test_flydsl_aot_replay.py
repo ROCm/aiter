@@ -101,6 +101,24 @@ def test_a_probe_error_is_a_refusal_only_where_the_module_declares_it():
         assert kernels is None
 
 
+def test_an_export_failure_host_code_caught_still_fails_the_job():
+    """aot_cache records it before it raises: a try/except of the op's own
+    (a fallback path) must not hide it from the warm-up's replay."""
+    from aiter.aot.flydsl import aot_cache
+
+    def swallow(job):
+        aot_cache.export_failures.append("a_cache ('k',): export failed")
+        try:
+            raise RuntimeError("export failed")
+        except RuntimeError:
+            pass  # the op's fallback
+
+    result, kernels = replay.replay_job(_module(swallow), _JOB)
+    assert result["compile_time"] is None and kernels is None
+    result, kernels = replay.replay_job(_module(lambda job: None), _JOB)
+    assert result["compile_time"] is not None  # cleared for the next job
+
+
 def test_the_dry_run_answers_a_launch_s_raw_stream_query(monkeypatch):
     from aiter.ops.flydsl.kernels import tensor_shim
 
