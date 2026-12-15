@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 
 import pandas as pd
 import torch
@@ -26,6 +27,7 @@ from aiter.fused_moe import (
     cktile_moe_stage1,
     cktile_moe_stage2,
     fused_moe,
+    fused_moe_2stages,
     fused_topk,
     get_2stage_cfgs,
     get_padded_M,
@@ -178,6 +180,8 @@ def test_fmoe(
     ref_dtype="bf16",
     gate_up_layout: bool | None = None,
     expected_kernel1: str | None = None,
+    static_a1_scale: torch.Tensor | None = None,
+    static_a2_scale: torch.Tensor | None = None,
 ):
     if get_gfx() not in ["gfx950"] and qType in [aiter.QuantType.per_1x32]:
         return
@@ -347,7 +351,7 @@ def test_fmoe(
         a1_qt = input.to(dtypes.bf16)
         a1_scale = None
     else:
-        a1_qt, a1_scale = torch_quant(input, quant_dtype=AQDType)
+        a1_qt, a1_scale = torch_quant(input, scale=static_a1_scale, quant_dtype=AQDType)
 
     # bias dtype convert
     if (
@@ -577,7 +581,14 @@ def test_fmoe(
         a2_qt = out1_ref
         a2_scale = None
     else:
-        a2_qt, a2_scale = torch_quant(out1_ref, quant_dtype=AQDType)
+        if static_a2_scale is not None:
+            clamp_bound = 448.0 * static_a2_scale
+            out1_ref_for_quant = torch.clamp(out1_ref, -clamp_bound, clamp_bound)
+        else:
+            out1_ref_for_quant = out1_ref
+        a2_qt, a2_scale = torch_quant(
+            out1_ref_for_quant, scale=static_a2_scale, quant_dtype=AQDType
+        )
     a2_qt = a2_qt.view(token, topk, -1)
 
     out2_ref = torch_moe_stage2(
@@ -598,6 +609,8 @@ def test_fmoe(
     _fused_moe_kwargs = {
         "w1_scale": w1_scale_aiter,
         "w2_scale": w2_scale_aiter,
+        "a1_scale": a1_scale if static_a1_scale is not None else None,
+        "a2_scale": a2_scale if static_a2_scale is not None else None,
         "quant_type": qType,
         "activation": actType,
         "doweight_stage1": doweight_stage1,
@@ -684,6 +697,11 @@ def test_fmoe(
         logger.error(
             "output contains NaN! (possible aiter #3117 stage2 K-pad regression)"
         )
+    ref_is_finite = torch.isfinite(out2_ref).all().item()
+    if not ref_is_finite:
+        logger.error(
+            "torch reference output is not finite (NaN or Inf); check static_a2_scale against per_tensor_quant saturation range"
+        )
     err = checkAllclose(
         out2_ref,
         out2_ck,
@@ -708,6 +726,12 @@ def test_fmoe(
         )
     if strict_accuracy:
         assert not has_nan, "accuracy check failed: output contains NaN"
+        assert (
+            ref_is_finite
+        ), "accuracy check failed: reference output contains NaN or Inf"
+        assert (
+            torch.isfinite(out2_ck).all().item()
+        ), "accuracy check failed: output contains NaN or Inf"
         assert not (
             err != 0 and logits_diff > 0.01
         ), f"accuracy check failed: checkAllclose err={err}, logits_diff={logits_diff}"
@@ -1063,7 +1087,9 @@ def _iter_csv_cases():
     seen_stored_rows = set()
     for _, row in rows.iterrows():
         tag = row.get("_tag", "")
-        if pd.notna(tag) and str(tag).strip():
+        # The config merge fills an absent _tag column with 0. Pandas can
+        # read that placeholder as either an integer or a float.
+        if pd.notna(tag) and str(tag).strip() not in ("", "0", "0.0"):
             continue
         kernel_name1 = str(row.get("kernelName1", "") or "")
         kernel_name2 = str(row.get("kernelName2", "") or "")
@@ -2542,6 +2568,7 @@ def test_relu2_gate_only_regression():
 
     for token in (1, 16, 32, 64, 128):
         dispatched.clear()
+        get_2stage_cfgs.cache_clear()
         _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
         try:
             torch.manual_seed(0)
@@ -2563,6 +2590,7 @@ def test_relu2_gate_only_regression():
             )
         finally:
             _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
+            get_2stage_cfgs.cache_clear()
         assert dispatched, (
             f"{token=}: expected the legacy ck_moe_stage1 path to be used for "
             f"gate-only no-quant BF16 Relu2, but it was never dispatched"
@@ -2677,6 +2705,66 @@ def test_relu2_rejects_unsupported_quant_configs():
     aiter.logger.info(
         "moe_2stage: Relu2 unsupported-quant-config rejection test passed"
     )
+
+
+def test_relu2_fp8_per_tensor_regression():
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip Relu2 FP8 per-tensor regression on %s", get_gfx_runtime()
+        )
+        return
+    model_dim, inter_dim, E, topk = 1024, 2688, 512, 22
+    dispatched = []
+    orig_ck_moe_stage1 = ck_moe_stage1
+
+    def _tracking_ck_moe_stage1(*args, **kwargs):
+        dispatched.append(True)
+        return orig_ck_moe_stage1(*args, **kwargs)
+
+    import aiter.fused_moe as _fused_moe_mod
+
+    scale_modes = {
+        "dynamic": {},
+        "static": {
+            "static_a1_scale": torch.tensor([0.5], dtype=torch.float32),
+            "static_a2_scale": torch.tensor([150.0], dtype=torch.float32),
+        },
+    }
+
+    for scale_mode, scale_kwargs in scale_modes.items():
+        for token in (1, 16, 32, 64, 128):
+            dispatched.clear()
+            get_2stage_cfgs.cache_clear()
+            _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
+            try:
+                torch.manual_seed(0)
+                test_fmoe(
+                    dtype=torch.bfloat16,
+                    token=token,
+                    model_dim=model_dim,
+                    inter_dim=inter_dim,
+                    E=E,
+                    topk=topk,
+                    actType=aiter.ActivationType.Relu2,
+                    gateMode=GateMode.SEPARATED.value,
+                    qType=aiter.QuantType.per_Tensor,
+                    AQDType=dtypes.fp8,
+                    WQDType=dtypes.fp8,
+                    use_g1u1=False,
+                    doweight_stage1=False,
+                    strict_accuracy=True,
+                    check_aot_cache=False,
+                    **scale_kwargs,
+                )
+            finally:
+                _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
+                get_2stage_cfgs.cache_clear()
+            assert dispatched, (
+                f"{scale_mode=} {token=}: expected ck_moe_stage1 to be dispatched "
+                f"for static per-tensor FP8 Relu2 at the production "
+                f"NemotronH-120B-A12B-FP8 shape, but it was never dispatched"
+            )
+    aiter.logger.info("moe_2stage: Relu2 FP8 per-tensor regression test passed")
 
 
 def test_relu2_stage1_rejects_unsafe_args():
@@ -2994,6 +3082,64 @@ def test_swiglu_limit_guards():
     q = aiter.QuantType.No
     raises(NotImplementedError, ck, *([None] * 11), quant_type=q, **kw)
     raises(NotImplementedError, asm, *([None] * 9), ksplit=0, **kw)
+
+
+def test_fused_moe_2stages_rejects_run_1stage():
+    """fused_moe_2stages must refuse 1-stage metadata (ROCm/aiter#7888).
+
+    A run_1stage stage1 is a complete kernel with its own argument list and
+    sort; running it as stage 1 of 2 either crashed on its arguments or fed
+    stage2 a finished result. Force the flag through _metadata_transform with
+    stub stages, so the check needs no 1-stage kernel for the probe shape.
+    """
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    dtype = dtypes.bf16
+    i32 = dtypes.i32
+    calls = []
+
+    def stage(name):
+        def stub(*args, **kwargs):
+            calls.append(name)
+            raise AssertionError(f"{name} must not run for run_1stage metadata")
+
+        return stub
+
+    def force_run_1stage(metadata):
+        # replace(), not assignment: get_2stage_cfgs is lru_cached, so mutating
+        # the returned metadata would leak the stubs into later calls.
+        return replace(
+            metadata, run_1stage=True, stage1=stage("stage1"), stage2=stage("stage2")
+        )
+
+    # swiglu_limit=7.0: a bf16 SiLU limit passes get_2stage_cfgs unchecked
+    # (its limit gates cover per_1x128/per_Token/per_Tensor only), and a
+    # 1-stage kernel has no clamp, so the run_1stage check must catch it too.
+    for swiglu_limit in (None, 7.0):
+        try:
+            fused_moe_2stages(
+                torch.randn((token, model_dim), dtype=dtype),
+                torch.randn((E, inter_dim * 2, model_dim), dtype=dtype),
+                torch.randn((E, model_dim, inter_dim), dtype=dtype),
+                topk,
+                torch.arange(token, dtype=i32),
+                torch.ones(token, dtype=dtypes.fp32),
+                torch.zeros(token, dtype=i32),
+                torch.tensor([token], dtype=i32),
+                torch.empty((token, model_dim), dtype=dtype),
+                True,
+                32,
+                activation=aiter.ActivationType.Silu,
+                swiglu_limit=swiglu_limit,
+                _metadata_transform=force_run_1stage,
+            )
+        except NotImplementedError as e:
+            assert "run_1stage" in str(e), (swiglu_limit, e)
+        else:
+            raise AssertionError(
+                f"fused_moe_2stages accepted run_1stage metadata "
+                f"(swiglu_limit={swiglu_limit})"
+            )
+        assert not calls, f"stages ran before the run_1stage check: {calls}"
 
 
 def run_blockscale_limit_cases():
@@ -3462,11 +3608,13 @@ if args.bm16_scale_boundary:
 else:
     test_output_buffer_contract()
     test_swiglu_limit_guards()
+    test_fused_moe_2stages_rejects_run_1stage()
     if get_gfx() in ("gfx942", "gfx950"):
         run_blockscale_limit_cases()
     run_plain_fp8_limit_cases()
     test_relu2_gate_only_regression()
     test_relu2_rejects_unsupported_quant_configs()
+    test_relu2_fp8_per_tensor_regression()
     test_relu2_stage1_rejects_unsafe_args()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
     test_swiglu_mxfp4_untagged_layout_dispatch()
