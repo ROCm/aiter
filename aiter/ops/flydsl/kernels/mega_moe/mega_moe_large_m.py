@@ -22,8 +22,8 @@ from flydsl.expr.rocdl import cvt_pk_f32_fp8, ds_bpermute
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import get_gfx_runtime, get_lds_capacity_bytes
-from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.utility import dtypes
 
 from .. import communication_ops_utils as comm_ops

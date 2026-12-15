@@ -888,6 +888,141 @@ def test_dispatch_plans_match_legacy():
     )
 
 
+# Prints `{"gfx950": compare("gfx950", shard=...)}` for some gfx950 keys, each fifth
+# repeated as a row repeated in the tuned table is, with one known_declines.py entry
+# left out so that problems arise. Arguments: the tests directory, the repository
+# root, "serial" or the shard "I/N", and the name of the entry left out.
+_SOME_KEYS = """
+import json, sys
+
+sys.path[:0] = sys.argv[1:3]
+from moe_dispatch import snapshot
+
+snapshot._setup()
+from moe_dispatch import differential, known_declines
+
+every_key, find = snapshot.dispatch_keys, known_declines.find
+
+
+def some_keys(gfx, cu_num):
+    keys = every_key(gfx, cu_num)[::250]
+    return keys + keys[::5]
+
+
+def find_but_one(path_name, problem, reason):
+    entry = find(path_name, problem, reason)
+    return None if entry is not None and entry.name == sys.argv[4] else entry
+
+
+snapshot.dispatch_keys, known_declines.find = some_keys, find_but_one
+shard = None if sys.argv[3] == "serial" else tuple(map(int, sys.argv[3].split("/")))
+print(json.dumps({"gfx950": differential.compare("gfx950", shard=shard)}))
+"""
+
+
+def test_the_shards_together_check_what_the_serial_run_checks():
+    """`differential.py --check --jobs N` merges the results of N worker processes,
+    each checking one shard of the keys: the merged results must equal the serial
+    run's, outcome, problem and known-decline count alike."""
+    from moe_dispatch import differential
+
+    left_out = "per_1x32 calls with activation scales or num_local_tokens (5.103)"
+    runs = {
+        run: subprocess.Popen(
+            [sys.executable, "-c", _SOME_KEYS, str(_HERE), str(_HERE.parent)]
+            + [run, left_out],
+            cwd=_HERE.parent,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for run in ("serial", "0/3", "1/3", "2/3")
+    }
+    results = {}
+    for run, proc in runs.items():
+        stdout, stderr = proc.communicate()
+        assert proc.returncode == 0, stderr[-3000:]
+        results[run] = json.loads(stdout.splitlines()[-1])
+    serial = results.pop("serial")["gfx950"]
+    shards = list(results.values())
+    outcomes, problems, known = differential._merge(shards)["gfx950"]
+    assert outcomes == serial[0]
+    assert sorted(problems) == sorted(serial[1])
+    assert known == serial[2]
+    labels = [
+        {label for by_label in shard["gfx950"][0].values() for label in by_label}
+        for shard in shards
+    ]
+    assert sum(map(len, labels)) == len(set().union(*labels))
+    # The keys cover claims, the |fhmoe variants, known and unlisted declines.
+    assert serial[0]["claimed"] and serial[2]
+    assert any(label.endswith("|fhmoe") for label in serial[0]["claimed"])
+    assert any("known_declines.py does not list it" in p for p in serial[1])
+
+
+def _shard(claimed, problems=(), known=None):
+    from moe_dispatch.differential import OUTCOMES
+
+    outcomes = {name: {} for name in OUTCOMES}
+    outcomes["claimed"] = claimed
+    return {"gfx942": [outcomes, list(problems), known or {}]}
+
+
+@pytest.fixture
+def workers(monkeypatch):
+    """`differential.main` with fake `--jobs` workers: the test appends the results
+    of each shard as a worker writes them, or None for a worker that fails."""
+    from moe_dispatch import differential, snapshot
+
+    shards = []
+
+    class Worker:
+        def __init__(self, command, stdout, **_):
+            index = int(command[command.index("--shard") + 1].split("/")[0])
+            self.code = 1 if shards[index] is None else 0
+            if self.code:
+                stdout.write("Traceback: the worker failed\n")
+            else:
+                out = pathlib.Path(command[command.index("--out") + 1])
+                out.write_text(json.dumps(shards[index]))
+
+        def wait(self):
+            return self.code
+
+    monkeypatch.setattr(differential.subprocess, "Popen", Worker)
+    monkeypatch.setattr(snapshot, "_setup", lambda: None)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    return shards
+
+
+def test_main_reports_the_merged_results_of_its_workers(workers, capsys):
+    from moe_dispatch import differential
+
+    argv = ["--check", "--arch", "gfx942", "--jobs", "2"]
+    workers += [
+        _shard({"a": "a8w8_pt"}, known={"an entry": 1}),
+        _shard({"b": "a16w16"}, known={"an entry": 2}),
+    ]
+    assert differential.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "gfx942: 2 claimed by v2 (a16w16=1, a8w8_pt=1)" in out
+    assert ", 0 problems\n" in out and "     3 an entry\n" in out
+    workers[1] = _shard({"b": "a16w16"}, ["b [a16w16] log lines differ"])
+    assert differential.main(argv) == 1
+    out = capsys.readouterr().out
+    assert ", 1 problems\n" in out and "\n  b [a16w16] log lines differ\n" in out
+
+
+def test_main_fails_when_a_worker_fails(workers, capsys):
+    from moe_dispatch import differential
+
+    workers += [_shard({"a": "a8w8_pt"}), None]
+    assert differential.main(["--check", "--arch", "gfx942", "--jobs", "2"]) == 1
+    assert "worker 1 of 2 failed:\nTraceback: the worker failed\n" in (
+        capsys.readouterr().out
+    )
+
+
 def _registered():
     from aiter.moev2 import paths
 
