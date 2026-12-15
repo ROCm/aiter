@@ -4282,6 +4282,45 @@ def test_mha_v4_causal_compile_parity(head_dim, recipe):
         assert torch.equal(eager[1], compiled[1])
 
 
+def _rising_score_operands(sequence, heads, seed):
+    """hd128 operands whose scores rise about 0.05 nats per key, so later KV tiles overflow the
+    max the first tile froze and the kernel rebases rows out of line."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    q, k, v = (
+        torch.randn((1, sequence, heads, 128), generator=g, device="cuda")
+        for _ in range(3)
+    )
+    u = torch.randn(128, generator=g, device="cuda")
+    u = u / u.norm()
+    position = torch.arange(sequence, device="cuda", dtype=torch.float32)
+    q = q + 4.0 * u
+    k = k + (0.2 * position)[None, :, None, None] * u
+    return q.bfloat16(), k.bfloat16(), v.bfloat16()
+
+
+@skipif(get_gfx() != "gfx942", reason="gfx942 hd128")
+@parametrize("recipe", ["bf16", "bf16fp8"])
+@parametrize("causal", [False, True], ids=["dense", "causal"])
+def test_mha_v4_hd128_row_ignores_the_other_rows(recipe, causal):
+    """A row's output is a function of its own query, even where another row of its wave
+    overflows and rebases out of line. The recipes here quantize no Q, so no scale moves.
+    """
+    q, k, v = _rising_score_operands(2048, 8, seed=0)
+    g = torch.Generator(device="cuda").manual_seed(100)
+    moved = q.clone()
+    moved[:, 1::2] += torch.randn(
+        moved[:, 1::2].shape, generator=g, device="cuda"
+    ).bfloat16()
+    formats, _ = _causal_recipe_args(recipe)
+    kwargs = {"causal": True, "causal_block": 1, "kv_splits": 1} if causal else {}
+
+    before = mha_v4(q, k, v, *formats, **kwargs)
+    after = mha_v4(moved, k, v, *formats, **kwargs)
+    torch.cuda.synchronize()
+
+    assert torch.equal(before[:, 0::2], after[:, 0::2])
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
 @parametrize(
     ("batch", "query_length", "heads", "key_length", "splits"),
