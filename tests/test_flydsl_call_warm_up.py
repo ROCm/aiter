@@ -200,22 +200,18 @@ def test_a_replay_answers_a_device_probe_from_the_waiting_process_alone(
     assert call_replay._verdict(raised.value) == call_replay._FAILED
 
 
-def test_a_replay_run_as_main_answers_through_the_imported_module(monkeypatch):
-    """The replay process runs call_replay as __main__; host_context, which
-    the entry names, is the imported module's: the answers must reach it."""
+def test_a_replay_run_as_main_runs_the_imported_module(monkeypatch):
+    """The replay process runs call_replay as __main__; the hooks entries
+    name (host_context) are the imported module's, so its main must run,
+    with the globals they read."""
     import runpy
 
     from aiter.aot.flydsl import call_replay
 
-    main = runpy.run_path(call_replay.__file__, run_name="__main_copy__")
-    monkeypatch.setattr(call_replay, "_PROBE_ANSWERS", {})
-    asked = [0, 0, 32, 512, 4096]
-    main["_set_probe_answers"]([[call_replay._BLOCKSCALE_PROBE, asked, 1]])
-    probe = call_replay._answered(call_replay._BLOCKSCALE_PROBE)
-    assert probe(0, False, 32, 512, 4096) == 1
-    with pytest.raises(main["_shared"]().UnansweredProbe) as raised:
-        probe(0, True, 32, 512, 4096)
-    assert main["_verdict"](raised.value) == call_replay._FAILED
+    ran = []
+    monkeypatch.setattr(call_replay, "main", lambda: ran.append(1))
+    runpy.run_path(call_replay.__file__, run_name="__main__")
+    assert ran == [1]
 
 
 def test_a_replay_s_signature_file_carries_the_probe_answers(

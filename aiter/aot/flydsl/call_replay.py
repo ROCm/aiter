@@ -230,18 +230,8 @@ def token_points(
 # blockscale choice).
 _BLOCKSCALE_PROBE = "fmoe_fp8_blockscale_g1u1_has_kernel"
 _DEVICE_PROBES = (("aiter", _BLOCKSCALE_PROBE),)
-# (probe, args) -> the answer of the waiting process's device. The replay
-# process runs this file as ``__main__``, while ``Entry.context`` resolves
-# :func:`host_context` in ``aiter.aot.flydsl.call_replay``: the answers are
-# set on that module (:func:`_shared`).
+# (probe, args) -> the answer of the waiting process's device.
 _PROBE_ANSWERS: dict = {}
-
-
-def _shared():
-    """This module as imported, also where the replay runs it as __main__."""
-    import importlib
-
-    return importlib.import_module("aiter.aot.flydsl.call_replay")
 
 
 class UnansweredProbe(RuntimeError):
@@ -387,7 +377,7 @@ def _verdict(error: BaseException) -> str:
     if isinstance(
         error,
         (
-            _shared().UnansweredProbe,
+            UnansweredProbe,
             # Triton's launches do nothing in a call replay (skip_triton): one
             # that still reaches its driver ended the call before the FlyDSL
             # launches after it, which would go unnamed.
@@ -597,9 +587,10 @@ def _build_instance() -> dict:
 
 
 def _set_probe_answers(probes) -> None:
-    answers = _shared()._PROBE_ANSWERS
-    answers.clear()
-    answers.update(((name, tuple(args)), answer) for name, args, answer in probes)
+    _PROBE_ANSWERS.clear()
+    _PROBE_ANSWERS.update(
+        ((name, tuple(args)), answer) for name, args, answer in probes
+    )
 
 
 def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
@@ -800,4 +791,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # The imported module's: the hooks entries name (host_context) are its
+    # functions, and must see the globals the replay sets.
+    from aiter.aot.flydsl.call_replay import main as _main
+
+    _main()
