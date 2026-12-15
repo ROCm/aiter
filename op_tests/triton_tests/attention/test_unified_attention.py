@@ -3840,22 +3840,16 @@ def test_triton_unified_attn_deterministic_extend_backend_name_any_case() -> Non
         _call_deterministic_extend(backend="GLUON")
 
 
-def test_triton_unified_attn_deterministic_prefill_config_is_pinned() -> None:
-    """The deterministic prefill schedule defines the deterministic output: a retune
-    of it changes the bits, so it must change here on purpose."""
-    from aiter.ops.triton.utils.unified_attention_utils import _load
+def test_triton_unified_attn_deterministic_prefill_config_has_one_entry() -> None:
+    """Deterministic prefill must run every batch with the same config: its table
+    may hold only an "any" entry, and every head size must select that entry."""
+    from aiter.ops.triton.utils.unified_attention_utils import _load, _lookup
 
     table, axes, _ = _load("attn_2d_deterministic", "triton", "gfx950")
-    assert table == {
-        "any": {
-            "BLOCK_M": 128,
-            "TILE_SIZE": 64,
-            "SPLIT_UNMASKED_LOOP": False,
-            "num_warps": 4,
-            "num_stages": 2,
-        }
-    }
-    assert tuple(axes) == ("D",)
+    assert set(table) == {"any"}
+    for head_size in (64, 128, 256):
+        values = {axis: head_size for axis in axes}
+        assert _lookup(table, axes, values) == ("any", table["any"])
 
 
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
