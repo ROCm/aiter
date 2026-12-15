@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Retained single-launch receive routing and canonical FP4 APRE packing.
+"""Accepted EP4 receive routing and canonical FP4 APRE packing.
 
 The E64/topk8 EP4 T>=4096/H7168 specialization preserves the independently
 accepted namedinput_async_i20_b8p2_liveprefix_m32 implementation. Its copied
@@ -25,7 +25,7 @@ def supports_route_pack(*, world, tokens, hidden, experts, route_k, capacity):
 
 
 def build_route_pack(*, rank, world, tokens, hidden, experts, route_k, capacity):
-    """Build the retained cooperative launch without reading device metadata."""
+    """Build the accepted split or cooperative launch without reading device metadata."""
     dimensions = (rank, world, tokens, hidden, experts, route_k, capacity)
     if any(type(value) is not int for value in dimensions):
         raise TypeError("Retained route+pack dimensions must be integers")
@@ -38,6 +38,19 @@ def build_route_pack(*, rank, world, tokens, hidden, experts, route_k, capacity)
         capacity=capacity,
     ):
         raise ValueError("Unsupported EP4 retained route+pack profile")
+    from .ep4_quant_route_config import route_profile
+    profile = route_profile(tokens, hidden, experts, route_k)
+    if profile is not None and profile[0] == "split":
+        from .route_pack_ep4_split import build_route_split
+        result = build_route_split(rank=rank, world=world, tokens=tokens, hidden=hidden,
+                                   experts=experts, route_k=route_k, capacity=capacity,
+                                   workers=profile[1])
+        result["configuration"] = f"split_w{profile[1]}_b4_c64_m32"
+        return result
+    options = {}
+    if profile is not None and profile[0] == "cooperative":
+        options = dict(workers=profile[1], output_banks=profile[2],
+                       output_lds_lookahead=profile[3])
     result = build_route_cooperative(
         rank=rank,
         world=world,
@@ -46,6 +59,9 @@ def build_route_pack(*, rank, world, tokens, hidden, experts, route_k, capacity)
         experts=experts,
         route_k=route_k,
         capacity=capacity,
+        **options,
     )
-    result["configuration"] = ROUTE_PACK_NAME
+    result["configuration"] = (
+        f"cooperative_w{profile[1]}_b{profile[2]}p{profile[3]}_c64_m32"
+        if options else ROUTE_PACK_NAME)
     return result

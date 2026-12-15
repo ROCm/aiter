@@ -263,12 +263,19 @@ def _typed_quant_input(
 
 def build_quant_preshuffle(*, tokens, hidden):
     """Use a small LDS transpose to coalesce the additional shared-APRE stores."""
+    from .ep4_quant_route_config import quant_profile
+    profile = quant_profile(tokens, hidden)
+    if profile is not None and profile[0] == "apre_wide":
+        from .quant_ep4_tuned import build_quant_fp4_apre_wide
+        return build_quant_fp4_apre_wide(tokens=tokens, hidden=hidden,
+                                       threads=profile[1], tile_h=profile[2], prefetch=profile[3])
     if tokens < 4096 or hidden not in (5120, 7168):
         raise ValueError("Unique communication requires T>=4096/H5120 or H7168")
     shared_tokens = (tokens + 255) // 256 * 256
-    threads = 512
+    threads = profile[1] if profile is not None and profile[0] == "apre" else 512
     small_tokens = hidden == 7168 and tokens in (4096, 6144)
-    tile_h = 2560 if hidden == 5120 else 1792 if small_tokens else 3584
+    tile_h = (profile[2] if profile is not None and profile[0] == "apre"
+              else 2560 if hidden == 5120 else 1792 if small_tokens else 3584)
     unroll = True
     swizzle_lds = True
     input_prefetch = 5 if hidden == 5120 else 7

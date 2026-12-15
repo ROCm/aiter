@@ -276,6 +276,7 @@ def build_gemm_a8w4_tdm_task(
     shared_register_relayout=0,
     shared_a_scale_hint=-1,
     shared_scale_tdm_first=0,
+    routed_gemm_opt=0,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -656,7 +657,7 @@ def build_gemm_a8w4_tdm_task(
     peel_head_k = peel_head_k or (shared_acc_init == 3)
     zero_on_mma = zero_on_mma or peel_head_k
     # Resolve after row-layout decisions, so only C initialization changes.
-    zero_on_mma = zero_on_mma or first_mma_zero
+    zero_on_mma = bool(peel_head_k) if routed_gemm_opt == 1 else zero_on_mma or first_mma_zero
     B_COLUMN_MASK = sum(1 << (mi * cluster_n) for mi in range(cluster_m))
     N_PERIOD = K_TILES // num_buffers if rotating_k else 1
     N_UNITS = max(1, ceildiv(static_n, tile_n * cluster_n))
@@ -688,6 +689,8 @@ def build_gemm_a8w4_tdm_task(
             choices = ((0, 0, False),) + choices
     else:
         choices = ((0, wmma_m_rep, False),)
+    if routed_gemm_opt == 1:
+        choices = ((0, 0, False), (4, 4, False), (0, 8, False))
     output_n_rep = warp_tile_n // 16
     num_waves = m_warp * n_warp
     block = num_waves * k_waves * WAVE
@@ -909,6 +912,19 @@ def build_gemm_a8w4_tdm_task(
         f"{_interleaved_lds_load}{_persistent}{_drain}{_early_timeout}{_malign}{_kwaves}{_g1opt}{_g2opt}"
     )
 
+    assert routed_gemm_opt in (0, 1, 2)
+    if routed_gemm_opt:
+        assert persistent_workers and n_experts in (64, 96)
+        assert (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) == (256, 256, 256, 2, 2, 4)
+        assert a_is_fp4 and a_preshuffled and not has_bias and not enable_ep_scatter
+        assert stage1_act == (1 if routed_gemm_opt == 1 else 0)
+    routed_a_base = 48 if routed_gemm_opt == 2 else 64
+    routed_c_base = 192 if routed_gemm_opt == 1 else 176 if routed_gemm_opt == 2 else 256
+    routed_b_base = routed_c_base + 512 if routed_gemm_opt else 768
+    routed_alt_b_base = routed_b_base + 128
+    if routed_gemm_opt:
+        _kname += f"_routedopt{routed_gemm_opt}"
+
     # Compile the static path directly, preserving its launch ABI and the
     # compiler's knowledge of block IDs. Only persistent workers need a helper
     # whose task coordinates are runtime values inside the worker loop.
@@ -943,6 +959,7 @@ def build_gemm_a8w4_tdm_task(
         next_n_ready: task_index_type = 0,
         owner_first_m: task_index_type = 0,
         sweep_first_n: task_index_type = 0,
+        arg_expert_counts: fx.Pointer = None,
     ):
         A_KROW = K // A_PACK
         Kp16 = (K // 2) * 16
@@ -1238,15 +1255,15 @@ def build_gemm_a8w4_tdm_task(
                 out_rsrc = create_buffer_resource_from_addr(
                     (fx.Int64(fx.ptrtoint(arg_c)) + c_off_rt * 2).ir_value(),
                     num_records_bytes=(
-                        fx.Int64(mn_oob) * fx.Int64(out_stride) * 2
+                        fx.Int64(compute_mn_oob) * fx.Int64(out_stride) * 2
                     ).ir_value(),
                 )
                 # All output LDS reads consume this wave's own packing.
                 out_col = wnb + (lane % 16) * 8
                 groups = tile_m // (num_waves * 4)
-                if const_expr(cluster_m == 1):
-                    # Each pair covers 16 rows in a M_ROW_STEP-wide wave stripe.
-                    remaining = fx.Int32(mn_oob) - wmb
+                if const_expr(cluster_m == 1 or routed_gemm_opt):
+                    # Count-aware output omits canonical padding only.
+                    remaining = fx.Int32(compute_mn_oob) - wmb
                     tail_groups = (
                         ceildiv((remaining > 0).select(remaining, 0), M_ROW_STEP) * 2
                     )
@@ -1731,6 +1748,17 @@ def build_gemm_a8w4_tdm_task(
         wmb = wave_m * (16 if interleaved_rows else warp_tile_m)
         wnb = wave_n * warp_tile_n
 
+        compute_mn_oob = mn_oob
+        if const_expr(routed_gemm_opt):
+            # Route+pack publishes actual counts independently of canonical ends.
+            # This is a dedicated runtime pointer, never the no-bias pointer.
+            counts_ptr = fx.recast_iter(fx.Int32, arg_expert_counts)
+            count_expert = (expert < n_experts).select(expert, n_experts - 1)
+            actual_count = fx.Int32(fx.ptr_load(counts_ptr + count_expert))
+            actual_count = fx.Int32(rocdl.readfirstlane(T.i32, _raw(actual_count)))
+            actual_remaining = fx.Int32(owner_first_m) * tile_m + actual_count - fx.Int32(blk_m)
+            compute_mn_oob = (actual_remaining > 0).select(actual_remaining, fx.Int32(0))
+
         # Keep stage/lane bases separate from the constant DS load offsets.
         lds_a_lane_off = (
             (wmb // 16) * 16 * A_ROW_B + lane16 * 16 + kgrp * 256
@@ -1904,7 +1932,7 @@ def build_gemm_a8w4_tdm_task(
             ]
         )
         WMMA_VECTOR_DWORDS = WMMA_N // 2
-        c_reg_base = 256 if resident_ring or not fp4_prefill else 64
+        c_reg_base = routed_c_base if resident_ring else 256 if not fp4_prefill else 64
         c_frags = [
             fx.make_rmem_tensor(WMMA_VECTOR_DWORDS, fx.Float32)
             for _ in range_constexpr(n_acc)
@@ -1971,7 +1999,7 @@ def build_gemm_a8w4_tdm_task(
             else:
                 zero_base = fx.constant_vector(0.0, T.vec(WMMA_VECTOR_DWORDS, T.f32))
             for idx in range_constexpr(n_acc):
-                zero = Vec(sched_vgpr(zero_base, 256 + idx * WMMA_VECTOR_DWORDS))
+                zero = Vec(sched_vgpr(zero_base, (c_reg_base if routed_gemm_opt else 256) + idx * WMMA_VECTOR_DWORDS))
                 c_frags[idx].store(zero)
                 llvm_dialect.FakeUseOp([zero.ir_value()])
             rocdl.sched_barrier(0)
@@ -2050,7 +2078,7 @@ def build_gemm_a8w4_tdm_task(
                     reuseB=reuse_b and wn_raw + 1 < wmma_n_rep,
                 )
                 if const_expr(clustered and zero_on_mma and init_acc):
-                    mma_result = sched_vgpr(mma_result, 256 + idx * WMMA_VECTOR_DWORDS)
+                    mma_result = sched_vgpr(mma_result, (c_reg_base if routed_gemm_opt else 256) + idx * WMMA_VECTOR_DWORDS)
                     llvm_dialect.FakeUseOp([mma_result])
                 c_frags[idx].store(mma_result)
 
@@ -2095,14 +2123,14 @@ def build_gemm_a8w4_tdm_task(
             slot_width = wmma_m_rep * ACT_NDW + wmma_n_rep * WMMA_VECTOR_DWORDS
             assert slot_width <= 128
             slot_base = (576 if fp4_prefill else 768) + slot_idx * 128
-            reg = 64 + slot_idx * 64 if resident_ring else slot_base
+            reg = routed_a_base + slot_idx * 64 if resident_ring else slot_base
             if const_expr(shared_register_relayout):  # noqa: SIM102
                 if const_expr(not resident_ring and slot_idx == 0):
                     reg = 64
             for wm in range_constexpr(wmma_m_rep):
                 a[wm] = place_vgpr(a[wm], reg)
                 reg += ACT_NDW
-            reg = 768 + slot_idx * 64 if resident_ring else reg
+            reg = routed_b_base + slot_idx * 64 if resident_ring else reg
             if const_expr(shared_register_relayout):
                 if const_expr(resident_ring and slot_idx == 0):
                     reg = 192
@@ -2112,7 +2140,7 @@ def build_gemm_a8w4_tdm_task(
                 b[wn] = place_vgpr(b[wn], reg)
                 reg += WMMA_VECTOR_DWORDS
             assert reg <= (
-                768 + (slot_idx + 1) * 64 if resident_ring else slot_base + 128
+                routed_b_base + (slot_idx + 1) * 64 if resident_ring else slot_base + 128
             )
             if const_expr(resident_ring):
                 # Leave v32:47 for the four resident LDS address tuples.
@@ -2149,7 +2177,10 @@ def build_gemm_a8w4_tdm_task(
                     for sm in range_constexpr(sa_pairs)
                 ]
                 slot.sb.store(Vec.from_elements(sb_v + sb_v[: SB_WIDTH - sb_pairs]))
-                slot.sa.store(Vec.from_elements(sa_v + sa_v[: SA_WIDTH - sa_pairs]))
+                slot.sa.store(Vec.from_elements(
+                    ([sa_v[i % sa_pairs] for i in range_constexpr(SA_WIDTH)]
+                     if sa_pairs else [fx.Int32(0)] * SA_WIDTH)
+                    if routed_gemm_opt == 1 else sa_v + sa_v[: SA_WIDTH - sa_pairs]))
             if const_expr(not interleaved_lds_load):
                 for wm in range_constexpr(wmma_m_rep):
                     slot.a[wm].store(load_a(lds_addr.a, wm, ksl))
@@ -2165,7 +2196,10 @@ def build_gemm_a8w4_tdm_task(
                             sa_v.append(load_sa(lds_addr.sa, i, ksl, kt))
                         if const_expr(i < sb_pairs):
                             sb_v.append(load_sb(lds_addr.sb, i, ksl))
-                    slot.sa.store(Vec.from_elements(sa_v + sa_v[: SA_WIDTH - sa_pairs]))
+                    slot.sa.store(Vec.from_elements(
+                    ([sa_v[i % sa_pairs] for i in range_constexpr(SA_WIDTH)]
+                     if sa_pairs else [fx.Int32(0)] * SA_WIDTH)
+                    if routed_gemm_opt == 1 else sa_v + sa_v[: SA_WIDTH - sa_pairs]))
                     slot.sb.store(Vec.from_elements(sb_v + sb_v[: SB_WIDTH - sb_pairs]))
 
                 if const_expr(not fp4_prefill):
@@ -2205,7 +2239,7 @@ def build_gemm_a8w4_tdm_task(
                 and not (load_nxt_fn is not None and next_rmem is cur_rmem)
             )
             if split_ready:
-                fence_mma = ready_prefix_wm * wmma_n_rep
+                fence_mma = (min(ready_prefix_wm, len(first_rows)) if routed_gemm_opt == 1 else ready_prefix_wm) * wmma_n_rep
             # These ranges emit real WMMAs, not scheduling hints. Never clamp
             # invalid counts: doing so can skip or repeat accumulator updates.
             assert isinstance(pre_fence_mma, int) and pre_fence_mma >= 0
@@ -2282,8 +2316,8 @@ def build_gemm_a8w4_tdm_task(
                 rocdl.s_barrier_wait(-1)
             prefix_mma = pre_fence_mma + fence_mma
             if const_expr(next_n_fence):
-                emit_mma_range(prefix_mma, NEXT_N_COVER_WM * wmma_n_rep)
-                prefix_mma = NEXT_N_COVER_WM * wmma_n_rep
+                emit_mma_range(prefix_mma, (min(NEXT_N_COVER_WM, m_reps) if routed_gemm_opt == 1 else NEXT_N_COVER_WM) * wmma_n_rep)
+                prefix_mma = (min(NEXT_N_COVER_WM, m_reps) if routed_gemm_opt == 1 else NEXT_N_COVER_WM) * wmma_n_rep
                 rocdl.sched_mfma(prefix_mma)
                 rocdl.sched_barrier(0)
                 if next_n_ready != 0:
@@ -2388,9 +2422,9 @@ def build_gemm_a8w4_tdm_task(
                     and prefetch_kt is not None
                     and ksl + 1 == kws
                 ):
-                    mma_total -= ready_prefix_wm * wmma_n_rep
+                    mma_total -= (min(ready_prefix_wm, m_reps) if routed_gemm_opt == 1 else ready_prefix_wm) * wmma_n_rep
                 if const_expr(next_n_fence and ksl + 1 == kws):
-                    mma_total -= NEXT_N_COVER_WM * wmma_n_rep
+                    mma_total -= (min(NEXT_N_COVER_WM, m_reps) if routed_gemm_opt == 1 else NEXT_N_COVER_WM) * wmma_n_rep
                 phase_group = (
                     (2 if ksl == 0 else 4) if resident_ring else sched_mma_group
                 )
@@ -2544,13 +2578,21 @@ def build_gemm_a8w4_tdm_task(
                 pass
 
             def run_mainloop(interleaved_lds_load, m_reps=wmma_m_rep):
+                if const_expr(routed_gemm_opt == 1 and zero_on_mma):
+                    # K0 initializes active fragments; omitted canonical rows
+                    # still need zero FP4 payload and finite scale bytes.
+                    for wm in range_constexpr(m_reps, wmma_m_rep):
+                        for wn in range_constexpr(wmma_n_rep):
+                            index = wm * wmma_n_rep + wn
+                            c_frags[index].store(fx.constant_vector(
+                                0.0, T.vec(WMMA_VECTOR_DWORDS, T.f32)))
                 rmem_slots = [make_rmem_slot(i, m_reps) for i in range_constexpr(2)]
                 alternate_b1 = None
                 if const_expr(resident_ring):
                     extra_b1 = [
                         place_vgpr(
                             fx.make_rmem_tensor(WMMA_VECTOR_DWORDS, fx.Int32),
-                            start=896 + wn * WMMA_VECTOR_DWORDS,
+                            start=routed_alt_b_base + wn * WMMA_VECTOR_DWORDS,
                         )
                         for wn in range_constexpr(2)
                     ]
@@ -2753,7 +2795,7 @@ def build_gemm_a8w4_tdm_task(
                 if const_expr(peel_last):
                     compute_drain_tile(DRAIN - 1, False, kws=KWS_TAIL)
 
-            row_oob = mn_oob if interleaved_rows or short_rows else mn_oob - wmb
+            row_oob = compute_mn_oob if interleaved_rows or short_rows else compute_mn_oob - wmb
 
             def run_rows(index=0):
                 limit, count, above = choices[index]
@@ -3297,6 +3339,8 @@ def launch_gemm_a8w4_tdm(
     quant_payload_preshuffled: Constexpr[int] = -1,
     static_n: Constexpr[int] = 0,
     local_weight: Constexpr[int] = 0,
+    arg_expert_counts: fx.Pointer = None,
+    routed_gemm_opt: Constexpr[int] = 0,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
@@ -3364,6 +3408,7 @@ def launch_gemm_a8w4_tdm(
         k_waves=k_waves,
         static_n=static_n,
         local_weight=local_weight,
+        routed_gemm_opt=routed_gemm_opt,
     )
     clustered = layout["clustered_persistent"]
     next_n_on = layout["next_n_prefetch"]
@@ -3386,6 +3431,7 @@ def launch_gemm_a8w4_tdm(
         f32_swiglu_limit: fx.Float32,
         f32_situ_beta: fx.Float32,
         f32_situ_linear_beta: fx.Float32,
+        arg_expert_counts: fx.Pointer,
     ):
         # Large clustered FP4 kernels suffer code-cache eviction when G1/G2
         # alternate. This module launches one kernel; prefetch once per entry,
@@ -3414,6 +3460,7 @@ def launch_gemm_a8w4_tdm(
                 task_id,
                 rows,
                 *owner_state,
+                arg_expert_counts=arg_expert_counts,
             )
 
         partial_owners = N_PARTS > 1 or cluster_m < 4
@@ -3580,6 +3627,8 @@ def launch_gemm_a8w4_tdm(
         arg_ep_row_map = arg_c
     if arg_quant_scale is None:
         arg_quant_scale = arg_c
+    if arg_expert_counts is None:
+        arg_expert_counts = arg_c
     kargs = (
         arg_c,
         arg_a,
@@ -3595,6 +3644,7 @@ def launch_gemm_a8w4_tdm(
         f32_swiglu_limit,
         f32_situ_beta,
         f32_situ_linear_beta,
+        arg_expert_counts,
     )
     grid = (
         (
@@ -3606,7 +3656,7 @@ def launch_gemm_a8w4_tdm(
         1,
     )
     launch_kernel = kernel if persistent_workers else gemm_task
-    launch_args = kargs if persistent_workers else kargs + (0, 0, 0, 0, 0, 0, 0)
+    launch_args = kargs if persistent_workers else kargs[:-1] + (0, 0, 0, 0, 0, 0, 0) + kargs[-1:]
     if cluster_m > 1 or cluster_n > 1:
         # Geometry must reach BOTH the definition and the launch site, or the
         # cluster never forms and the TDM loads silently fall back to per-load.

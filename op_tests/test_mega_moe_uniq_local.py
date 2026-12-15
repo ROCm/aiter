@@ -169,11 +169,12 @@ class RouteCase:
             handle = flyc.compile(
                 kernels["run"], *([placeholder] * 17), fx.Stream(None)
             )
-        assert (
-            kernels["workers"]
-            <= handle.max_blocks_per_cu()
-            * torch.cuda.get_device_properties(self.device).multi_processor_count
-        ), "cooperative residency"
+        if kernels["cooperative"]:
+            assert (
+                kernels["workers"]
+                <= handle.max_blocks_per_cu()
+                * torch.cuda.get_device_properties(self.device).multi_processor_count
+            ), "cooperative residency"
         for key, size in sizes.items():
             self.storages[key], scratch[key] = guarded(
                 (size,), torch.int32, self.device
@@ -308,7 +309,7 @@ def test_quant(tokens=8192, hidden=7168):
     storages, out = {"input": input_storage}, {}
     for key, value in reference.items():
         storages[key], out[key] = guarded(value.shape, torch.uint8, device)
-    chunks = (tokens + 511) // 512
+    chunks = max(16, (tokens + 511) // 512)
     storages["ready"], ready = guarded((chunks + 64,), torch.int64, device)
     exe = build_quant_preshuffle(tokens=tokens, hidden=hidden)
 

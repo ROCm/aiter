@@ -23,6 +23,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 )
 
 from .route_pack_early_private_histogram import await_histograms
+from .route_pack_streaming_bucket import produce_streaming_buckets
 from .route_pack_expert_ranges import copy_expert_range
 from .route_pack_histogram_overlap import (
     await_complete_buckets,
@@ -36,7 +37,8 @@ from .route_pack_replicated_prefix_narrow import scan_replicated_prefix_narrow
 
 
 def build_route_cooperative(
-    *, rank, world, tokens, hidden, capacity, experts=64, route_k=8
+    *, rank, world, tokens, hidden, capacity, experts=64, route_k=8,
+    workers=None, output_banks=8, output_lds_lookahead=2
 ):
     """Frozen M32 named-ASYNC route+pack with canonical M256 padding."""
     if (world, hidden, experts, route_k) not in (
@@ -69,9 +71,7 @@ def build_route_cooperative(
     end_base = count_base + experts
     input_cpol = 20
     metadata_entries = 706 if experts == 64 else 800
-    output_banks = 8
     output_cpol = 17
-    output_lds_lookahead = 2
     pack_batch = 16
     payload_scale_mode = 7
     poll_sleep = 1
@@ -91,11 +91,19 @@ def build_route_cooperative(
     ticket_base = 130
     # Larger entry spans can consume more registers. One WG per CU keeps the
     # cross-WG publication grid resident without changing its 64 producers.
-    workers = (512 if chunk_size <= 8192 else 256) if experts == 64 else 192
+    if workers is None:
+        workers = (512 if chunk_size <= 8192 else 256) if experts == 64 else 192
+    if (type(workers) is not int or workers < chunks + prefix_workers
+            or workers % experts or output_banks not in (4, 8)
+            or output_lds_lookahead not in (1, 2)):
+        raise ValueError("Unsupported cooperative route geometry")
     expert_slots = 1 << (experts - 1).bit_length()
 
+    kernel_name = (f"uniq_route_pack_namedinput_async_i20_b8p2_liveprefix_m32_r{rank}"
+                   if output_banks == 8 and output_lds_lookahead == 2 else
+                   f"uniq_route_pack_namedinput_async_i20_b{output_banks}p{output_lds_lookahead}_liveprefix_m32_w{workers}_r{rank}")
     @flyc.kernel(
-        name=f"uniq_route_pack_namedinput_async_i20_b8p2_liveprefix_m32_r{rank}",
+        name=kernel_name,
         known_block_size=(threads, 1, 1),
     )
     def kernel(
@@ -135,24 +143,30 @@ def build_route_cooperative(
         ticket = fx.Int32(load(sb, ticket_base + bid, cache_modifier=CPOL_DEV)) ^ 1
         ticket = fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, ticket))
         if bid < chunks:
-            produce_deferred_hist_ready(
-                ids,
-                buckets,
-                histogram,
-                routes,
-                metadata.ptr,
-                state,
-                ticket,
-                early_hist_flags,
-                rank,
-                entries,
-                experts,
-                chunk_size,
-                threads,
-                count_vector,
-                producer_histogram_groups,
-                bid,
-            )
+            if const_expr(chunk_size > threads * count_vector * 4):
+                produce_streaming_buckets(
+                    ids, buckets, histogram, routes, metadata.ptr, rank,
+                    entries, experts, chunk_size, threads, count_vector,
+                    producer_histogram_groups, bid, state, ticket, early_hist_flags)
+            else:
+                produce_deferred_hist_ready(
+                    ids,
+                    buckets,
+                    histogram,
+                    routes,
+                    metadata.ptr,
+                    state,
+                    ticket,
+                    early_hist_flags,
+                    rank,
+                    entries,
+                    experts,
+                    chunk_size,
+                    threads,
+                    count_vector,
+                    producer_histogram_groups,
+                    bid,
+                )
         publish_complete_buckets(
             state,
             ticket,

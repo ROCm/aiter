@@ -50,6 +50,13 @@ def _dual_exponents(values):
 
 
 def build_quant_dual(*, tokens, hidden, threads=256, tile_h=2560, prefetch=5):
+    from .ep4_quant_route_config import quant_profile
+    profile = quant_profile(tokens, hidden)
+    if (profile is not None and profile[0] == "dual_wide"
+            and threads in (256, 512) and tile_h == 2560 and prefetch == 5):
+        from .quant_ep4_tuned import build_quant_dual_wide
+        return build_quant_dual_wide(tokens=tokens, hidden=hidden,
+                                     threads=profile[1], elements=16, prefetch=profile[3])
     if (tokens < 4096 or hidden not in (5120, 7168) or threads not in (128, 256, 512)
             or hidden % tile_h or tile_h % (256 * prefetch)):
         raise ValueError("Unsupported local dual-format quant profile")

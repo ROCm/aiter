@@ -1,13 +1,35 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Validated APRE M256 routed GEMMs for the unique-comm EP4 profile."""
+"""Count-aware APRE M256 routed GEMMs for the retained EP4 profiles."""
 
 import flydsl.expr as fx
 import torch
 
 from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 from .kernels.uniq_comm.mxfp4_preshuffle_gfx1250_tdm import launch_gemm_a8w4_tdm
+
+
+# Keep count-aware tuning for H5120. H7168 uses the original end-padded,
+# workers256 path: hot isolated timings did not capture its G1/G2 replay cost.
+_ROUTED_GEMM_CONFIGS = {(False, 5120, 2304, 96): {4096: (2, 256), 6144: (2, 512), 8192: (2, 256), 16384: (2, 256)},
+ (True, 4608, 5120, 96): {4096: (1, 256), 6144: (1, 256), 8192: (1, 512), 16384: (1, 512)}}
+
+_GENERIC_ROUTED_GEMM_LIMITS = {(False, 5120, 2304, 96): 32768, (True, 4608, 5120, 96): 16384}
+
+
+def _select_routed_gemm_config(N, K, n_experts, first, tokens_per_rank, expert_counts):
+    if expert_counts is None or not isinstance(tokens_per_rank, int) or tokens_per_rank < 4096:
+        return 0, 256
+    key = (first, N, K, n_experts)
+    config = _ROUTED_GEMM_CONFIGS.get(key)
+    if config is None:
+        return 0, 256
+    if tokens_per_rank in config:
+        return config[tokens_per_rank]
+    if tokens_per_rank <= _GENERIC_ROUTED_GEMM_LIMITS.get(key, 0):
+        return (1 if first else 2), 256
+    return 0, 256
 
 
 def flydsl_grouped_gemm_a8w4_masked(
@@ -23,9 +45,11 @@ def flydsl_grouped_gemm_a8w4_masked(
     K,
     stage1_act,
     quant_scale,
-    ep_row_map=None
+    ep_row_map=None,
+    expert_counts=None,
+    tokens_per_rank=None,
 ):
-    """Use the retained persistent CM4/CN4, WPT2 M256/N256/K256 tile.
+    """Use independently retained WPT2 M256/N256/K256 routed tiles.
 
     GEMM1 produces the activated, quantized APRE input for GEMM2. GEMM2
     applies each routed weight before rounding its local output to BF16.
@@ -42,6 +66,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         raise ValueError("Unsupported routed GEMM geometry or expert map")
     if not first and ep_row_map is None:
         raise ValueError("GEMM2 requires its routed row/weight map")
+    routed_opt, workers = _select_routed_gemm_config(N, K, n_experts, bool(first), tokens_per_rank, expert_counts)
     tile_m, tile_n, tile_k = 256, 256, 256
     inter = N // 2 if first else K
     m_warp, n_warp, num_buffers = 2, 2, 4
@@ -63,6 +88,10 @@ def flydsl_grouped_gemm_a8w4_masked(
     )
     if not first:
         expected += ((ep_row_map, torch.int32, contiguous_m * 2),)
+    if expert_counts is not None:
+        expected += ((expert_counts, torch.int32, n_experts),)
+    if routed_opt and expert_counts is None:
+        raise ValueError('Count-aware routed GEMM requires expert_counts')
     for tensor, dtype, elements in expected:
         if (
             tensor.device != out.device
@@ -99,7 +128,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     cluster_m = 4
     tdm_spec = (cluster_n, cluster_m, 1, 2, 0, 0)
     ep_spec = (0, 0, 0, 0, 0, 0, 0)
-    layout_spec = (0, 0, 0, 1, 256, 0, 1, 0, 1)
+    layout_spec = (0, 0, 0, 1, workers, 0, 1, 0, 1)
     launch_spec = (int(first), N, int(not first))
     _run_compiled(
         launch_gemm_a8w4_tdm,
@@ -125,6 +154,8 @@ def flydsl_grouped_gemm_a8w4_masked(
         float(situ_linear_beta),
         *layout_spec,
         *launch_spec,
+        ptr_arg(expert_counts if expert_counts is not None else a, fx.Int32),
+        routed_opt,
         specialization_key=(
             gemm_spec,
             route_spec,
@@ -133,6 +164,7 @@ def flydsl_grouped_gemm_a8w4_masked(
             ep_spec,
             layout_spec,
             launch_spec,
+            routed_opt,
             out.device,
         ),
     )

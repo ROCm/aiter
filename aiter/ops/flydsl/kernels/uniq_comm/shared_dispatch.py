@@ -12,6 +12,7 @@ no extra GPU launch; single-role variants separate shared compute and dispatch.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm as llvm_dialect
 from flydsl import __version__ as flydsl_version
 from flydsl.expr import const_expr
 from flydsl.expr.rocdl import cluster
@@ -197,6 +198,76 @@ def build_shared128_fused(
         else dispatch_workers if role_mask == 2 else shared_workers + dispatch_workers
     )
 
+    @flyc.jit
+    def prefetch_shared_g2():
+        # FlyDSL 0.5.0 has no typed instruction-prefetch/code-span API.
+        # Follow the existing shared8 phase mechanism, with the Shader Guide
+        # 4.5.6 s_wait_xcnt requirement and 128-B-rounded span bounds.
+        from flydsl._mlir.dialects import llvm as llvm_dialect
+        from flydsl.expr import range_constexpr
+        llvm_dialect.call_intrinsic(None, "llvm.amdgcn.s.setreg",
+            [fx.Int32(1 | (24 << 6)).ir_value(), fx.Int32(1).ir_value()], [], [])
+        address = fx.Int64(llvm_dialect.InlineAsmOp(
+            res=fx.Int64.ir_type, operands_=[],
+            asm_string=".Lshared4phase2:\ns_getpc_b64 $0", constraints="=s",
+            has_side_effects=True, is_align_stack=False).res) - 4
+        size = fx.Int32(llvm_dialect.InlineAsmOp(
+            res=fx.Int32.ir_type, operands_=[],
+            asm_string="s_mov_b32 $0, .Lfunc_end0-.Lshared4phase2", constraints="=s",
+            has_side_effects=True, is_align_stack=False).res)
+        size = size + fx.Int32(address & 127)
+        address = address & -128
+        span = fx.min(size, fx.Int32(32 * 1024))
+        last = ((span - 1) >> 7) << 7
+        wave = fx.Int32(fx.rocdl.wave_id())
+        for i in range_constexpr(2):
+            offset = (fx.Int32(i * 4) + wave) << 12
+            offset = fx.min(offset, last)
+            lines = fx.min((span - offset + 127) >> 7, fx.Int32(32)) - 1
+            pointer = llvm_dialect.IntToPtrOp(
+                llvm_dialect.PointerType.get(address_space=1),
+                (address + fx.Int64(offset)).ir_value()).result
+            llvm_dialect.InlineAsmOp(res=None, operands_=[],
+                asm_string="s_wait_xcnt 0", constraints="~{memory}",
+                has_side_effects=True, is_align_stack=False)
+            llvm_dialect.call_intrinsic(None, "llvm.amdgcn.s.prefetch.inst.p1",
+                [pointer, lines.ir_value()], [], [])
+
+    @flyc.jit
+    def prefetch_shared_g2_at_entry():
+        # FlyDSL 0.5.0 has no typed code-region prefetch API. Named assembler
+        # labels locate SG2 entry; the function-end bound survives block layout.
+        # No instruction prefetch runs inside the persistent M loop.
+        from flydsl.expr import range_constexpr
+        llvm_dialect.call_intrinsic(None, "llvm.amdgcn.s.setreg",
+            [fx.Int32(1 | (24 << 6)).ir_value(), fx.Int32(1).ir_value()], [], [])
+        pc = fx.Int64(llvm_dialect.InlineAsmOp(res=fx.Int64.ir_type, operands_=[],
+            asm_string=".Lshared4entry2:\ns_getpc_b64 $0", constraints="=s",
+            has_side_effects=True, is_align_stack=False).res) - 4
+        offset = fx.Int32(llvm_dialect.InlineAsmOp(res=fx.Int32.ir_type, operands_=[],
+            asm_string="s_mov_b32 $0, .Lshared4sg2begin-.Lshared4entry2", constraints="=s",
+            has_side_effects=True, is_align_stack=False).res)
+        size = fx.Int32(llvm_dialect.InlineAsmOp(res=fx.Int32.ir_type, operands_=[],
+            asm_string="s_mov_b32 $0, .Lfunc_end0-.Lshared4sg2begin", constraints="=s",
+            has_side_effects=True, is_align_stack=False).res)
+        address = pc + fx.Int64(offset)
+        size = size + fx.Int32(address & 127)
+        address = address & -128
+        span = fx.min(size, fx.Int32(32 * 1024))
+        last = ((span - 1) >> 7) << 7
+        wave = fx.Int32(fx.rocdl.wave_id())
+        for i in range_constexpr(2):
+            off = (fx.Int32(i * 4) + wave) << 12
+            off = fx.min(off, last)
+            lines = fx.min((span - off + 127) >> 7, fx.Int32(32)) - 1
+            pointer = llvm_dialect.IntToPtrOp(llvm_dialect.PointerType.get(address_space=1),
+                (address + fx.Int64(off)).ir_value()).result
+            # Shader Guide 4.5.6's translated-address retirement requirement.
+            llvm_dialect.InlineAsmOp(res=None, operands_=[], asm_string="s_wait_xcnt 0",
+                constraints="~{memory}", has_side_effects=True, is_align_stack=False)
+            llvm_dialect.call_intrinsic(None, "llvm.amdgcn.s.prefetch.inst.p1",
+                [pointer, lines.ir_value()], [], [])
+
     @flyc.kernel(name=name, known_block_size=(BLOCK_THREADS, 1, 1))
     def kernel(
         a1: fx.Pointer,
@@ -237,6 +308,9 @@ def build_shared128_fused(
                     prefetch_kernel_code(
                         BLOCK_THREADS // 32, prefetch_prologue=prologue_prefetch
                     )
+
+                if const_expr(hidden == 7168 and tokens == 16384):
+                    prefetch_shared_g2_at_entry()
 
                 def run_shared(m_begin):
                     if (role_mask & 5) != 0 if stage_masks else True:
@@ -290,6 +364,12 @@ def build_shared128_fused(
                     # read uses DEV scope, including fresh input replays.
                     cluster.cluster_barrier()
                     if (role_mask & 9) != 0 if stage_masks else True:
+                        if const_expr(hidden == 7168 and shared_tokens // bm == shared_workers // cn):
+                            prefetch_shared_g2()
+                        if const_expr(hidden == 7168 and tokens == 16384):
+                            llvm_dialect.InlineAsmOp(res=None, operands_=[],
+                                asm_string=".Lshared4sg2begin:", constraints="~{memory}",
+                                has_side_effects=True, is_align_stack=False)
                         for panel in range((hidden + bn * cn - 1) // (bn * cn)):
                             # G2 is CM1/CN1: inactive N owners skip only
                             # their private tile, then join the outer handoff.

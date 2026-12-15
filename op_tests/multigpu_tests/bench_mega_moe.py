@@ -12,10 +12,13 @@ routings and the single fp32 reference, and lands as its own row of the summary
 table -- perf and accuracy compared column by column. (true, false) does not
 exist: the compact plan's rows only find their tokens through the gemm2 scatter.
 
-``--fp8_shared_experts N`` runs N local A8W8/MXFP8 shared FFNs beside dispatch,
-separately from the routed GEMMs. ``--fused_shared_experts N`` instead includes
-N local MXFP4 shared replicas in the routed GEMMs. Both counts default to zero
-and are mutually exclusive; ``-q`` continues to select routed quantization.
+``--mxfp4_shared_experts N`` runs N local A4W4/MXFP4 shared FFNs fused with
+dispatch, separately from the routed GEMMs, at the supported four-stage profiles.
+``--fp8_shared_experts N`` runs N local A8W8/MXFP8 shared FFNs separately from
+the routed GEMMs; H5120/I2304 defaults to native dispatch/shared fusion.
+``--fused_shared_experts N`` instead includes N local MXFP4 shared replicas in
+the routed GEMMs. All three counts default to zero (no shared experts), and
+positive counts are mutually exclusive; ``-q`` selects routed quantization.
 
 ``--routing`` decides how often each routed expert is picked; the top-k stays
 distinct per token either way. ``uniform`` (the default) draws it uniformly.
@@ -55,9 +58,10 @@ Launcher: torchrun (one process per rank / GPU), mirroring test_moe_layer_ep.py.
 Launch (4x gfx1250; every env knob below is already the script's default):
     cd <dir not under /app>   # avoid the /app/triton namespace shadow
     torchrun --standalone --nproc_per_node=4 bench_mega_moe.py \
-      -q a4w4_mxfp4 -e 384 -k 6 -hd 7168 -id 3072 --layers 61 \
-      --fp8_shared_experts 0 --fused_shared_experts 0 \
-      --stage1_fused false --stage2_fused true
+      -q a4w4_mxfp4 -e 256 -k 8 -hd 7168 -id 2048 -tpr 4096 --layers 8 \
+      --fp8_shared_experts 0 --mxfp4_shared_experts 1 --fused_shared_experts 0 \
+      --stage1_fused true --stage2_fused true --combine_quant none \
+      --profile_table 0 --warmup 5 --iters 20 --acc_verify 1 --seed 0
     # --stage2_fused both adds the mori-combine baseline row that
     # speedup_vs_base and stage2_overlap_rate are measured against.
     # Set MORI_CCO_BC to a prebuilt libmori_cco_device.bc to skip CCO JIT.
@@ -74,7 +78,8 @@ Launch (4x gfx1250; every env knob below is already the script's default):
 
 Env / CLI: --layers --logits_tol --acc_verify --dispatch_backend
            --stage1_fused --stage2_fused --dispatch_wire --combine --combine_quant
-           -tpr -hd -id -e -k --fp8_shared_experts --fused_shared_experts
+           -tpr -hd -id -e -k --fp8_shared_experts --mxfp4_shared_experts
+           --fused_shared_experts
            --routing --zipf_s -q
            --data-init --seed --warmup --iters --prof_replays --rmsnorm_backend
 
@@ -729,7 +734,7 @@ class DeviceMoEPipeline:
         combine_quant="none",
         rmsnorm_backend="hip",
         fuse_shared_routed_expert=0,
-        fuse_dispatch_shared_expert=1,
+        fuse_dispatch_shared_expert=None,
         shared_expert_compute_type="a4w4",
     ):
         if rmsnorm_backend not in ("hip", "torch"):
@@ -747,9 +752,10 @@ class DeviceMoEPipeline:
         self.combine_quant = combine_quant
         self.rmsnorm_backend = rmsnorm_backend
         self.fuse_shared_routed_expert = bool(fuse_shared_routed_expert)
-        self.fuse_dispatch_shared_expert = bool(fuse_dispatch_shared_expert)
+        self.fuse_dispatch_shared_expert = fuse_dispatch_shared_expert
         self.shared_expert_compute_type = shared_expert_compute_type
         self.uniq_route_configuration = None
+        self.uniq_shared_configuration = None
         self.rmsnorm_weight = None
         self.EPR = E // dist_ctx.world
         self.n_shared = 0 if sw1 is None else sw1.shape[0]
@@ -859,6 +865,21 @@ class DeviceMoEPipeline:
                 compute_type=self.shared_expert_compute_type,
                 weights=shared_weights,
             )
+            self.fuse_dispatch_shared_expert = unique.fuse_dispatch_shared
+            self.uniq_shared_configuration = dict(
+                unique.kernels[
+                    "shared_dispatch" if unique.fuse_dispatch_shared else "shared"
+                ].fused_info
+            )
+            print(
+                "UNIQ_SHARED_PATH " + json.dumps({
+                    "rank": r,
+                    "compute_type": self.shared_expert_compute_type,
+                    "fuse_dispatch": unique.fuse_dispatch_shared,
+                    "configuration": self.uniq_shared_configuration,
+                }),
+                flush=True,
+            )
         self.uniq_route_configuration = (
             unique.route["configuration"] if unique is not None else None
         )
@@ -910,6 +931,8 @@ class DeviceMoEPipeline:
     # without them that work would land inside the capture and fail it. 3 is what
     # torch's own CUDA-graph guidance warms up with.
     _CAPTURE_WARMUP = 3
+    # Let background allocator cleanup settle before graph replay timing.
+    _CAPTURE_SETTLE_SECONDS = 0.3
 
     def capture(self, x0):
         self.x0_static = x0.clone()
@@ -927,6 +950,7 @@ class DeviceMoEPipeline:
         with torch.cuda.graph(self.graph):
             self.out_static = self._pipeline(self.x0_static)
         torch.cuda.synchronize()
+        time.sleep(self._CAPTURE_SETTLE_SECONDS)
         self.comm.barrier()
 
     def capture_megamoe(self, x0):
@@ -945,6 +969,7 @@ class DeviceMoEPipeline:
         with torch.cuda.graph(self.graph_megamoe):
             self.out_megamoe_static = self._moe_step(self.xn_megamoe_static, 0)
         torch.cuda.synchronize()
+        time.sleep(self._CAPTURE_SETTLE_SECONDS)
         self.comm.barrier()
 
     # ---- perf: graph-replay wall-clock + torch.profiler breakdown ---- #
@@ -1691,7 +1716,9 @@ def main():
         return
 
     E, hdim, idim, topk = args.expert, args.hidden, args.inter, args.topk
-    n_shared = args.fp8_shared_experts + args.fused_shared_experts
+    n_shared = (
+        args.fp8_shared_experts + args.mxfp4_shared_experts + args.fused_shared_experts
+    )
     shared_compute_type = "a8w8" if args.fp8_shared_experts else "a4w4"
     ct, n_layers = args.token_per_rank, args.layers
     expert_balance = (
@@ -1727,7 +1754,9 @@ def main():
             f"rmsnorm_backend={args.rmsnorm_backend} "
             f"force_a8w4={os.environ['AITER_FORCE_A8W4']} "
             f"gate={spec['gate_mode'].name} shared_experts_per_rank={n_shared} "
+            f"shared_compute_type={shared_compute_type} "
             f"fp8_shared_experts={args.fp8_shared_experts} "
+            f"mxfp4_shared_experts={args.mxfp4_shared_experts} "
             f"fused_shared_experts={args.fused_shared_experts} "
             f"routing={args.routing}"
             f"{f' zipf_s={args.zipf_s}' if args.routing != 'uniform' else ''} "
@@ -1887,7 +1916,7 @@ def main():
             combine_quant=combine_quant,
             rmsnorm_backend=args.rmsnorm_backend,
             fuse_shared_routed_expert=bool(args.fused_shared_experts),
-            fuse_dispatch_shared_expert=bool(args.fp8_shared_experts),
+            fuse_dispatch_shared_expert=True if args.mxfp4_shared_experts else None,
             shared_expert_compute_type=shared_compute_type,
         )
         pipe.setup(x0)
@@ -1980,6 +2009,12 @@ def main():
                     "combine_quant": combine_quant,
                     "rmsnorm_backend": args.rmsnorm_backend,
                     "uniq_route_configuration": pipe.uniq_route_configuration,
+                    "uniq_shared_configuration": (
+                        pipe.uniq_shared_configuration.get("variant")
+                        or pipe.uniq_shared_configuration["name"]
+                        if pipe.uniq_shared_configuration is not None else None
+                    ),
+                    "fuse_dispatch_shared_expert": pipe.fuse_dispatch_shared_expert,
                     "data_init": data_dist,
                     "seed": args.seed,
                     "world_size": dist_ctx.world,
@@ -1988,6 +2023,7 @@ def main():
                     "topk": topk,
                     "shared_experts_per_rank": n_shared,
                     "fp8_shared_experts": args.fp8_shared_experts,
+                    "mxfp4_shared_experts": args.mxfp4_shared_experts,
                     "fused_shared_experts": args.fused_shared_experts,
                     "routing": args.routing,
                     "zipf_s": args.zipf_s if args.routing != "uniform" else None,
@@ -2137,15 +2173,24 @@ def _parse_args(argv=None):
         "--fp8_shared_experts",
         type=int,
         default=0,
-        help="local A8W8/MXFP8 shared FFNs fused with dispatch, separately "
-        "from routed GEMMs (default 0); mutually exclusive with fused shared",
+        help="local A8W8/MXFP8 shared FFNs, separately from routed GEMMs "
+        "(default 0); H5120/I2304 uses native dispatch/shared fusion; "
+        "mutually exclusive with MXFP4 shared and fused shared",
+    )
+    p.add_argument(
+        "--mxfp4_shared_experts",
+        type=int,
+        default=0,
+        help="local A4W4/MXFP4 shared FFNs fused with dispatch, separately "
+        "from routed GEMMs (default 0); mutually exclusive with FP8 shared "
+        "and fused shared",
     )
     p.add_argument(
         "--fused_shared_experts",
         type=int,
         default=0,
         help="local MXFP4 shared replicas computed in the routed GEMMs "
-        "(default 0); mutually exclusive with FP8 shared",
+        "(default 0); mutually exclusive with FP8 shared and MXFP4 shared",
     )
     p.add_argument(
         "--routing",
@@ -2261,10 +2306,18 @@ def _parse_args(argv=None):
         "Falls back to $COMBINE_QUANT.",
     )
     args = p.parse_args(argv)
-    if args.fp8_shared_experts < 0 or args.fused_shared_experts < 0:
+    shared_counts = (
+        args.fp8_shared_experts, args.mxfp4_shared_experts, args.fused_shared_experts
+    )
+    if any(count < 0 for count in shared_counts):
         p.error("shared-expert counts must be nonnegative")
-    if args.fp8_shared_experts and args.fused_shared_experts:
-        p.error("choose either --fp8_shared_experts or --fused_shared_experts")
+    if sum(count > 0 for count in shared_counts) > 1:
+        p.error(
+            "choose only one of --fp8_shared_experts, --mxfp4_shared_experts "
+            "or --fused_shared_experts"
+        )
+    if args.mxfp4_shared_experts and args.quant_type != "a4w4_mxfp4":
+        p.error("MXFP4 shared/dispatch fusion currently requires a4w4_mxfp4")
     if args.fused_shared_experts and args.quant_type != "a4w4_mxfp4":
         p.error("shared/routed fusion currently requires a4w4 for both experts")
     return args
