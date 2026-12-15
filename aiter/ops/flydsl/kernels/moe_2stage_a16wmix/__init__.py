@@ -49,13 +49,23 @@ from .gemm1 import (
     compile_gemm1_a16w4_port,
     gemm1_a16w4_grid,
 )
+from .gemm1_a8w4_gfx942 import (
+    GFX942_LDS_BYTES,
+    a8w4_gfx942_stage1_lds_bytes,
+    compile_gemm1_a8w4_gfx942,
+    flydsl_a8w4_gemm1_gfx942,
+)
 from .gemm2 import compile_gemm2_a16w4_port, gemm2_a16w4_grid
 
 __all__ = [
+    "GFX942_LDS_BYTES",
+    "a8w4_gfx942_stage1_lds_bytes",
     "a16w4_default_shared_tile_n",
     "a16w4_shared_tiles",
+    "compile_gemm1_a8w4_gfx942",
     "compile_gemm1_a16w4_port",
     "compile_gemm2_a16w4_port",
+    "flydsl_a8w4_gemm1_gfx942",
     "flydsl_a16w4_gemm1",
     "flydsl_a16w4_gemm2",
     "flydsl_a16w4_moe",
@@ -382,7 +392,7 @@ def flydsl_a16w4_gemm2(
     epilog="atomic",
     use_valid_token_count=False,
     stream=None,
-    reuse_lds=False,
+    reuse_lds=None,
     shared_inter_bf16=None,
     fused_shared_w2=None,
     shared_tile_n=None,
@@ -398,10 +408,11 @@ def flydsl_a16w4_gemm2(
     grid remap. ``k_batch`` for parity (must be 1). ``b_nt`` is the W-load cache
     modifier (0=cached, 2=nt), taken as-is (cached when unset).
 
-    ``reuse_lds=True`` shares the A tile and atomic-epilogue scratch after
-    the K-loop barrier. It is opt-in; existing calls retain their LDS allocation.
-    Only gfx942 MXFP4 weights with the atomic epilogue are qualified for reuse;
-    other architectures, weight formats and epilogues retain the default path.
+    ``reuse_lds`` sizes the atomic-epilogue LDS as max(A tile, f32 scratch), which
+    the kernel already overlaps after the K-loop barrier, instead of their sum.
+    ``None`` (the default) does so on gfx942 for MXFP4 weights with the atomic
+    epilogue and no shared expert, when it fits the LDS; ``True`` requires it
+    (gfx942 MXFP4 atomic only); ``False`` keeps the summed allocation.
 
     ``shared_inter_bf16`` / ``fused_shared_w2`` (together, atomic epilog): the shared-expert
     prologue adds ``shared_inter_bf16 [M_logical, D_INTER] @ fused_shared_w2^T`` into every
@@ -641,6 +652,7 @@ def flydsl_a16w4_moe(
     use_single_routing = (
         is_gfx942_80cu and token_num == 1 and topk <= 16 and intermediate is None
     )
+    reuse_sort_output = out is None and is_gfx942_80cu and not use_single_routing
     if use_single_routing:
         from aiter.ops.flydsl.moe_routing_single import prepare_single_token_routing
 
@@ -656,8 +668,8 @@ def flydsl_a16w4_moe(
             model_dim,
             hidden_states.dtype,
             tiles.block_m,
+            accumulate=reuse_sort_output,
         )
-    reuse_sort_output = out is None and is_gfx942_80cu and not use_single_routing
     sorted_size = sorted_experts.numel() * tiles.block_m
     if intermediate is None:
         intermediate = torch.empty(
