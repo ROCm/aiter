@@ -107,14 +107,6 @@ def default_csvs() -> list[str]:
     return csvs
 
 
-def __getattr__(name: str):
-    # Named lazily: naming a table merges its per-model files, and a call
-    # replay imports this module without reading them.
-    if name == "DEFAULT_CSVS":
-        return default_csvs()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 MOE_AOT_ARCH_DEFAULT = "gfx950"
 
 _ROW_FIELDS = (
