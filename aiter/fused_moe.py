@@ -27,6 +27,7 @@ from aiter import get_hip_quant as get_quant
 from aiter.aot.flydsl.call_warm_up import (
     MOE_REPLAY,
     ORDINARY_STAGE2,
+    nested_frame_needed,
     replayed_entry,
 )
 from aiter.fhmoe_contract import (  # noqa: F401
@@ -1020,7 +1021,9 @@ def fused_moe_(
             source_token_map=ep_source_token_map,
             combine_quant_bits=int(ep_combine_quant),
         )
-    return _fused_moe_impl(
+    # Inside fused_moe (or with the warm-up off) the entry wrapper is skipped.
+    impl = _fused_moe_impl if nested_frame_needed() else _fused_moe_impl.__wrapped__
+    return impl(
         hidden_states=hidden_states,
         w1=w1,
         w2=w2,

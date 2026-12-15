@@ -1043,3 +1043,33 @@ def test_a_stamp_does_not_hold_the_install_s_asm_directory(tmp_path, monkeypatch
     monkeypatch.setenv("AITER_ASM_DIR", "/one/install/hsa/")
     deps = aot_warm_up.with_parent_env(aot_warm_up.replay_deps(["op.py"], {}))
     assert "AITER_PICKS" in deps["env"] and "AITER_ASM_DIR" not in deps["env"]
+
+
+def test_a_nested_entry_pushes_a_frame_only_outside_entry_calls(monkeypatch):
+    """fused_moe_ calls _fused_moe_impl unwrapped inside fused_moe, whose
+    warm-up replays what it launches, and with the warm-up off."""
+    from aiter.aot.flydsl import call_warm_up
+
+    monkeypatch.setattr(call_warm_up, "_ACTIVE", True)
+    assert call_warm_up.nested_frame_needed()
+    monkeypatch.setattr(call_warm_up._local, "call", [None, None, (), {}, None])
+    assert not call_warm_up.nested_frame_needed()
+    monkeypatch.setattr(call_warm_up._local, "call", None)
+    monkeypatch.setattr(call_warm_up, "_ACTIVE", False)
+    assert not call_warm_up.nested_frame_needed()
+
+
+def test_an_entry_call_with_the_warm_up_off_asks_nothing_else(monkeypatch, entry_name):
+    from aiter.aot.flydsl import call_warm_up
+
+    def compiling():
+        raise AssertionError("asked")
+
+    monkeypatch.setattr(call_warm_up, "_ACTIVE", False)
+    monkeypatch.setattr(call_warm_up, "_compiling", compiling)
+
+    @call_warm_up.replayed_entry(entry_name, tokens=("x",))
+    def entry(x):
+        return x + 1
+
+    assert entry(1) == 2 and call_warm_up._local.call is None

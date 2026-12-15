@@ -271,6 +271,14 @@ def warm_up_launch(settle: bool = True):
     return None
 
 
+def nested_frame_needed() -> bool:
+    """Whether an entry called from code that may run inside another entry
+    should push its own frame: not when this process does not warm up, nor
+    inside an entry call, whose warm-up (outermost first) replays what the
+    nested call launches."""
+    return _ACTIVE is not False and _local.call is None
+
+
 @contextlib.contextmanager
 def not_a_launch():
     """Around a trace that builds nothing a launch waits for: no warm-up,
@@ -812,10 +820,10 @@ def replayed_entry(name: str, **declared):
         @functools.wraps(fn)
         def call(*args, **kwargs):
             # Under torch.compile dynamo traces ``fn`` alone and reads none of
-            # this module's state.
-            if _compiling():
-                return fn(*args, **kwargs)
+            # this module's state but _ACTIVE.
             active = _ACTIVE
+            if active is False or _compiling():
+                return fn(*args, **kwargs)
             if active is None:
                 active = _activate()
             if not active:
