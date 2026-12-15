@@ -13,6 +13,7 @@ float32 oracle.
 """
 
 import argparse
+import contextlib
 import sys
 
 import torch
@@ -30,6 +31,7 @@ from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import (
     gr_grouped_rmsnorm,
     gr_mix,
     merge_gr_two_stage_weight,
+    pack_gr_decode_weights,
 )
 from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.common import (
     merge_down_inject,
@@ -140,6 +142,19 @@ def _merged(inp, fold_w):
         return None
     merged = merge_gr_two_stage_weight(inp["w_down"], inp["w_inject"], HC)
     return fold_norm_weight(merged, inp["norm_weight"], HC)
+
+
+@contextlib.contextmanager
+def _skinny_only():
+    """Keep folded decode on the skinny path (gfx942 routes it to split-K)."""
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import op
+
+    real = op._SPLITK_ARCHS
+    op._SPLITK_ARCHS = ()
+    try:
+        yield
+    finally:
+        op._SPLITK_ARCHS = real
 
 
 def _run_combine_and_mix(tokens, fold_w):
@@ -441,6 +456,11 @@ def _run_skinny_publication_stress(reps=300):
     not coherent. The cross-wave sum is accumulated in a fixed order, so every
     replay must be bit-identical to the first oracle-checked result.
     """
+    with _skinny_only():
+        _skinny_publication_stress(reps)
+
+
+def _skinny_publication_stress(reps):
     for tokens in (1, 3, 8):
         inp = _make_inputs(tokens, seed=26)
         merged = _merged(inp, True)
@@ -476,7 +496,7 @@ def _run_skinny_publication_stress(reps=300):
             _FAILURES.append(f"{label} replay")
 
 
-def _make_shape_inputs(tokens, hc_count, stream_dim, seed):
+def _make_shape_inputs(tokens, hc_count, stream_dim, seed, lowrank=LOWRANK):
     torch.manual_seed(seed)
     hidden = hc_count * stream_dim
 
@@ -488,8 +508,8 @@ def _make_shape_inputs(tokens, hc_count, stream_dim, seed):
         "block_output": _rand(tokens, stream_dim),
         "injection": _rand(tokens, hc_count),
         "norm_weight": _rand(stream_dim, scale=0.1),
-        "w_down": _rand(LOWRANK, hidden, scale=hidden**-0.5),
-        "w_up": _rand(hidden, LOWRANK, scale=LOWRANK**-0.5),
+        "w_down": _rand(lowrank, hidden, scale=hidden**-0.5),
+        "w_up": _rand(hidden, lowrank, scale=lowrank**-0.5),
         "w_inject": _rand(hc_count, hidden, scale=hidden**-0.5),
     }
 
@@ -619,6 +639,165 @@ def _run_counter_hc_isolation():
     torch.cuda.synchronize()
     for index, (case, result) in enumerate(zip(inputs, outputs)):
         _check_case(case, 4, result, f"counter_stream{index}")
+
+
+def _run_splitk_decode():
+    """MI308X folded decode takes split-K: 2-64 rows, or 1-128 with packed weights."""
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import op
+
+    if get_gfx() != "gfx942" or op.get_cu_num() not in op._SPLITK_CU_NUMS:
+        print("[skip] splitk_decode: 80-CU gfx942 only")
+        return
+
+    calls = []
+    real = op.flydsl_gr_splitk_decode
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get("packed_weights") is not None)
+        return real(*args, **kwargs)
+
+    op.flydsl_gr_splitk_decode = spy
+    try:
+        # 1 and 65 rows take split-K only with packed weights; 17 leaves a
+        # partial tile; 128 is the largest packed M.
+        for tokens in (1, 2, 3, 17, 64, 65, 128):
+            for packed in (False, True):
+                for inject in (True, False):
+                    _splitk_case(tokens, packed, inject, calls)
+        inp = _make_inputs(2, seed=41)
+        inp["norm_weight"] = inp["norm_weight"].float()
+        _splitk_case(2, True, True, calls, inp=inp, label="splitk[f32 norm]")
+        # M * lowrank <= 512 fuses the reduce into the up kernel.
+        for tokens, inject in ((2, True), (2, False), (4, True), (4, False)):
+            for packed in (False, True):
+                inp = _make_shape_inputs(tokens, HC, HS, seed=46, lowrank=128)
+                inp["w_inject"] = inp["w_inject"] if inject else None
+                label = f"splitk_fused[M={tokens}][packed={packed:d}][inj={inject:d}]"
+                _splitk_case(tokens, packed, inject, calls, inp=inp, label=label)
+    finally:
+        op.flydsl_gr_splitk_decode = real
+
+    inp = _make_inputs(4, seed=42)
+    merged = _merged(inp, True)
+    down, up = pack_gr_decode_weights(merged, inp["w_up"], HC)
+    for name, bad in {
+        "swapped": (up, down),
+        "one": (down,),
+        "strided": (down, up.transpose(0, 1)),
+    }.items():
+        _expect_value_error(
+            f"splitk_packed[{name}]",
+            lambda bad=bad: flydsl_gr_two_stage_combine_and_mix(
+                inp["residual"],
+                inp["block_output"],
+                inp["injection"],
+                inp["norm_weight"],
+                inp["w_down"],
+                inp["w_up"],
+                inp["w_inject"],
+                HC,
+                EPS,
+                w_down_merged=merged,
+                fold_w=True,
+                packed_weights=bad,
+            ),
+        )
+
+
+def _splitk_case(tokens, packed, inject, calls, inp=None, label=None):
+    label = label or f"splitk[M={tokens}][packed={packed:d}][inj={inject:d}]"
+    inp = inp or _make_inputs(tokens, with_inject=inject, seed=40)
+    merged = merge_gr_two_stage_weight(inp["w_down"], inp["w_inject"], HC)
+    merged = fold_norm_weight(merged, inp["norm_weight"], HC)
+    pw = pack_gr_decode_weights(merged, inp["w_up"], HC) if packed else None
+    args = (inp["w_down"], inp["w_up"], inp["w_inject"], HC, EPS)
+    kwargs = {"w_down_merged": merged, "fold_w": True, "packed_weights": pw}
+    del calls[:]
+
+    def run():
+        return flydsl_gr_two_stage_combine_and_mix(
+            inp["residual"],
+            inp["block_output"],
+            inp["injection"],
+            inp["norm_weight"],
+            *args,
+            **kwargs,
+        )
+
+    r2, x, inj = run()
+    _, mx, minj = flydsl_gr_two_stage_mix(
+        inp["residual"], inp["norm_weight"], *args, **kwargs
+    )
+    torch.cuda.synchronize()
+    routed = packed or 2 <= tokens <= 64
+    if calls != [packed, packed] * routed:
+        print(f"[FAIL] {label}: split-K calls {calls}")
+        _FAILURES.append(f"{label} route")
+    r2_ref, x_ref, inj_ref = _ref(inp, "combine_and_mix")
+    _, mx_ref, minj_ref = _ref(inp, "mix")
+    _check(r2_ref.to(r2.dtype), r2, f"{label} r2", atol=0.05, rtol=0.02)
+    _check(x_ref.to(x.dtype), x, f"{label} x")
+    _check(mx_ref.to(mx.dtype), mx, f"{label} mix x")
+    if inject:
+        _check(inj_ref.to(inj.dtype), inj.contiguous(), f"{label} inj", atol=0.05)
+        _check(
+            minj_ref.to(minj.dtype), minj.contiguous(), f"{label} mix inj", atol=0.05
+        )
+    elif inj is not None or minj is not None:
+        print(f"[FAIL] {label}: final mixer must not emit inject logits")
+        _FAILURES.append(f"{label} inj")
+    if not routed:
+        return
+    # Partials are summed in a fixed order: replays are bit-identical.
+    outs = [run() for _ in range(20)]
+    torch.cuda.synchronize()
+    if not all(torch.equal(o[1], x) and torch.equal(o[0], r2) for o in outs):
+        print(f"[FAIL] {label}: replays differ")
+        _FAILURES.append(f"{label} replay")
+
+
+def _run_splitk_wide_inject():
+    """Few wide-stream rows split K into more inject partials than the fused
+    reduce has threads (128 splits x 4 streams > 256); they must all be summed."""
+    inp = _make_shape_inputs(2, 4, 32768, seed=43, lowrank=32)
+    _run_combine_and_mix_shape(inp, 4, True, "splitk_wide_inject[HS=32768][R=32]")
+
+
+def _run_splitk_cross_device():
+    """A split-K shape compiled on one device launches on another in-process."""
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import op
+
+    if get_gfx() != "gfx942" or op.get_cu_num() not in op._SPLITK_CU_NUMS:
+        print("[skip] splitk_cross_device: 80-CU gfx942 only")
+        return
+    if torch.cuda.device_count() < 2:
+        print("[skip] splitk_cross_device: needs two visible devices")
+        return
+    for dev in (0, 1):
+        with torch.cuda.device(dev):
+            inp = _make_inputs(2, seed=44)
+            _run_combine_and_mix_shape(inp, HC, True, f"splitk_cross_device[{dev}]")
+
+
+def _run_splitk_cu_gating():
+    """Unmeasured gfx942 parts (e.g. 304-CU MI300X) keep the skinny/tiled paths."""
+    from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import op
+
+    calls = []
+    real_decode, real_cu = op.flydsl_gr_splitk_decode, op.get_cu_num
+
+    def spy(*args, **kwargs):
+        calls.append(True)
+        return real_decode(*args, **kwargs)
+
+    op.flydsl_gr_splitk_decode, op.get_cu_num = spy, lambda: 304
+    try:
+        _run_combine_and_mix_shape(_make_inputs(4, seed=45), HC, True, "splitk_cu")
+    finally:
+        op.flydsl_gr_splitk_decode, op.get_cu_num = real_decode, real_cu
+    if calls:
+        print("[FAIL] splitk_cu: a 304-CU part took split-K")
+        _FAILURES.append("splitk_cu route")
 
 
 def _check_direct_k1(inp, merged, hc_count, r2, packed, label):
@@ -1405,15 +1584,21 @@ def main():
     _run_side_stream_pressure()
     _run_skinny_publication_stress()
     _run_untuned_hidden()
-    _run_counter_hc_isolation()
-    _run_counter_cache_bound()
+    with _skinny_only():
+        _run_counter_hc_isolation()
+        _run_counter_cache_bound()
+    _run_splitk_decode()
+    _run_splitk_wide_inject()
+    _run_splitk_cross_device()
+    _run_splitk_cu_gating()
     _run_wide_stream_lds()
     _run_pipeline_depth()
     _run_stream_dim_validation()
     _run_arch_gating()
     _run_stream_device_mismatch()
     _run_heuristic_marker()
-    _run_skinny_n_pad_8()
+    with _skinny_only():
+        _run_skinny_n_pad_8()
     _run_direct_k2()
     _run_direct_k1_buffers()
     for m in args.decode_tokens:
