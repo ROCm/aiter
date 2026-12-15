@@ -24,6 +24,7 @@ import torch
 import triton
 from flydsl.runtime.device import get_rocm_arch
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.core import AITER_CONFIGS
 
 from ..triton._triton_kernels.gated_delta_net.utils import (
@@ -33,7 +34,6 @@ from ..triton._triton_kernels.gated_delta_net.utils import (
     prepare_num_chunks,
     prepare_rebased_cu_seqlens,
 )
-from .aot_launch import aot_factory
 from .kernels.gdr_prefill import compile_gdn_prepare
 from .kernels.tensor_shim import _run_compiled
 

@@ -11,9 +11,9 @@ Ownership boundary:
   not an AITER certification. A kernel plugin is the unit that ships and
   registers; ``KernelProvider`` is the interface it implements, the way a
   pytest plugin implements hooks the host calls.
-- Frameworks own enablement: installing a provider makes it available, never
-  active. A provider serves only when a framework names it in
-  ``configure(enable=...)``, which records the source of that decision.
+- Frameworks own enablement and selection: installing a provider makes it
+  available, never active. ``configure()`` records who enabled it and whether
+  provider-reported latency may influence routing.
   ``AITER_PLUGINS=0`` is the one environment control, and it only turns
   everything off: an operator can stop routing without editing framework code,
   and nothing can start it from the environment.
@@ -36,6 +36,8 @@ from types import MappingProxyType
 from typing import Any, ParamSpec, Protocol, TypeVar, cast
 
 API_VERSION = 1
+_ORDERED = "ordered"
+_SELECTION_POLICIES = frozenset({_ORDERED, "reported_latency"})
 # Provider API versions still accepted after a bump, each naming the release that
 # removes it. The window exists so adapting is never an emergency; the runtime
 # warning always names the removal point, so nobody learns it from a crash.
@@ -92,9 +94,8 @@ class KernelCandidate:
 
     It does not make a provider eligible. Eligibility is the enable list, which
     names an owner for that decision, and nothing reported here can add to it.
-    Among providers a framework has already enabled, a *comparable* report --
-    one carrying the four fields below -- selects which kernel runs; see
-    ``_choose``.
+    Measurements are provenance under the default ``ordered`` policy. A
+    framework may explicitly select ``reported_latency`` to compare them.
 
     A report is comparable only with all of:
 
@@ -113,10 +114,8 @@ class KernelCandidate:
     ``measurement_ref``
         how to reproduce it.
 
-    An incomplete report is not an error and not a rejection. The candidate
-    stays eligible and is selected by enable order exactly as before -- it
-    simply does not participate in the comparison. Silence costs a provider the
-    comparison, never correctness.
+    An incomplete report is not an error or rejection. It simply does not
+    participate in ``reported_latency`` comparison.
     """
 
     provider: str
@@ -239,6 +238,7 @@ class _FrameworkDefault:
     enable: tuple[str, ...]
     source: str
     exclude: frozenset[tuple[str, str]] = frozenset()
+    selection_policy: str = _ORDERED
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,8 +246,9 @@ class _Config:
     """An immutable configuration snapshot.
 
     Dispatch reads one reference per call, so a call always runs against exactly
-    one generation. ``enabled`` is ordered: the enable list order is the
-    preference order, and it is the only order source.
+    one generation. ``enabled`` is ordered: it is the authoritative preference
+    order under ``ordered`` and the eligibility order under
+    ``reported_latency``.
     """
 
     kill_switch: bool
@@ -257,6 +258,7 @@ class _Config:
     # (provider, op) pairs barred from serving. Empty for every caller that
     # does not pass `exclude`, which is every caller that exists today.
     excluded: frozenset[tuple[str, str]] = frozenset()
+    selection_policy: str = _ORDERED
 
     def _settings(self) -> tuple[Any, ...]:
         """Everything that defines this configuration except its generation.
@@ -267,7 +269,13 @@ class _Config:
         controls to avoid.
         """
 
-        return (self.kill_switch, self.enabled, self.excluded, self.source)
+        return (
+            self.kill_switch,
+            self.enabled,
+            self.excluded,
+            self.selection_policy,
+            self.source,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,7 +479,11 @@ def _parse_exclusions(exclude: Sequence[str]) -> frozenset[tuple[str, str]]:
 
 
 def configure(
-    *, source: str, enable: Sequence[str] = (), exclude: Sequence[str] = ()
+    *,
+    source: str,
+    enable: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    selection_policy: str = _ORDERED,
 ) -> None:
     """Set which providers may serve. This is the only way to enable one.
 
@@ -482,8 +494,9 @@ def configure(
     cannot say who set it.
 
     ``exclude`` bars one provider from one op: ``"amd_kernels:rmsnorm"``. It
-    exists because selection can be automatic, and a framework that finds a
-    single kernel unfit should not have to deny every provider to stop it --
+    exists because selection can be automatic when explicitly requested, and a
+    framework that finds a single kernel unfit should not have to deny every
+    provider to stop it --
     which is all ``AITER_PLUGINS=0`` can do. It is an argument rather than an
     environment variable so that the exclusion carries the same ``source`` as
     everything else; an environment variable cannot say who set it.
@@ -492,6 +505,10 @@ def configure(
     Passing it forces provider discovery, so an unknown name is an error here
     rather than silence later. An empty ``exclude`` -- every caller that exists
     today -- changes nothing and forces nothing.
+
+    ``selection_policy="ordered"`` makes ``enable`` authoritative and stops at
+    the first offer. ``"reported_latency"`` explicitly enables comparison of
+    complete provider reports.
 
     Init-time by convention. A call after the first dispatch takes effect on the
     next dispatch and bumps the config generation; it is never silent. All
@@ -502,6 +519,12 @@ def configure(
     global _framework_default
     if not source.strip():
         raise ValueError("configure() requires a non-empty source")
+    if selection_policy not in _SELECTION_POLICIES:
+        accepted = ", ".join(sorted(_SELECTION_POLICIES))
+        raise ValueError(
+            f"unknown selection_policy {selection_policy!r}; expected one of: "
+            f"{accepted}"
+        )
     # Parsed before the lock: it discovers providers, and holding the config
     # lock across discovery would serialise an arbitrary amount of metadata
     # reading behind a lock dispatch also wants.
@@ -512,6 +535,7 @@ def configure(
             enable=tuple(dict.fromkeys(n.strip() for n in enable if n.strip())),
             source=source.strip(),
             exclude=exclusions,
+            selection_policy=selection_policy,
         )
         _swap_config_locked()
 
@@ -539,13 +563,14 @@ def _build_config(default: _FrameworkDefault | None, generation: int) -> _Config
     kill_switch = os.getenv("AITER_PLUGINS", "1").strip().lower() in _FALSY
     enabled = default.enable if default else ()
     excluded = default.exclude if default else frozenset()
+    selection_policy = default.selection_policy if default else _ORDERED
     if kill_switch:
         source = "env"
     elif default:
         source = f"configure:{default.source}"
     else:
         source = "default-deny"
-    return _Config(kill_switch, enabled, source, generation, excluded)
+    return _Config(kill_switch, enabled, source, generation, excluded, selection_policy)
 
 
 def _swap_config_locked() -> _Config:
@@ -770,8 +795,14 @@ def _dispatch(
 
     provider_args, provider_kwargs = canonicalize(*args, **kwargs)
     readonly_kwargs = MappingProxyType(provider_kwargs)
-    offers = _collect(op, eligible.providers, provider_args, readonly_kwargs)
-    chosen, over = _choose(offers.candidates)
+    offers = _collect(
+        op,
+        eligible.providers,
+        provider_args,
+        readonly_kwargs,
+        config.selection_policy,
+    )
+    chosen, over = _choose(offers.candidates, config.selection_policy)
     if chosen is not None:
         _record(
             _selected(op, chosen, config, over), config.generation, chosen.kernel_id
@@ -808,6 +839,7 @@ class _Offers:
     candidates: tuple[KernelCandidate, ...]
     declined: bool
     failure: tuple[str, str] | None
+    queried: int
 
 
 def _collect(
@@ -815,14 +847,12 @@ def _collect(
     records: Sequence[_ProviderRecord],
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
+    selection_policy: str,
 ) -> _Offers:
     """Ask the eligible providers, in preference order, and keep the offers.
 
-    Every eligible provider is asked. Comparing requires every offer in hand,
-    and whether a later provider reports a faster kernel is not knowable
-    without asking it, so there is no stopping at the first. With one eligible
-    provider -- the shape of every deployment this interface has had so far --
-    that is one call, exactly as before comparison existed.
+    ``ordered`` stops after the first offer. ``reported_latency`` collects all
+    offers for comparison.
 
     ``select()`` is specified to be cheap and pure, so asking more of them is
     affordable. A provider whose ``select()`` has side effects violates that
@@ -831,9 +861,11 @@ def _collect(
     """
 
     candidates: list[KernelCandidate] = []
+    queried = 0
     declined = False
     failure: tuple[str, str] | None = None
     for record in records:
+        queried += 1
         candidate, rejection = _ask_provider(record, op, args, kwargs)
         if rejection is not None:
             # Isolation: this provider is unusable for this call, but it may not
@@ -845,7 +877,9 @@ def _collect(
             declined = True
             continue
         candidates.append(candidate)
-    return _Offers(tuple(candidates), declined, failure)
+        if selection_policy == _ORDERED:
+            break
+    return _Offers(tuple(candidates), declined, failure, queried)
 
 
 def _comparable(candidate: KernelCandidate) -> bool:
@@ -868,8 +902,12 @@ def _comparable(candidate: KernelCandidate) -> bool:
 
 def _choose(
     candidates: Sequence[KernelCandidate],
+    selection_policy: str,
 ) -> tuple[KernelCandidate | None, str | None]:
     """Pick the kernel, and say what the pick was made against.
+
+    ``ordered`` takes the first offer. ``reported_latency`` uses the comparison
+    rules below.
 
     Comparable offers that beat their own baseline come first, fastest by
     reported time. Absolute time rather than relative gain: the offers answer
@@ -893,6 +931,9 @@ def _choose(
     route. That is the existing contract for capture, not a new effect of
     comparing.
     """
+
+    if selection_policy == _ORDERED:
+        return (candidates[0], None) if candidates else (None, None)
 
     beating: list[KernelCandidate] = []
     unmeasured: list[KernelCandidate] = []
@@ -1100,6 +1141,7 @@ def status() -> Mapping[str, Any]:
             "config_source": config.source,
             "kill_switch": config.kill_switch,
             "enabled": config.enabled,
+            "selection_policy": config.selection_policy,
             # What configure(exclude=...) barred, as the same "provider:op"
             # strings it accepts. The names a framework needs to build these
             # are each provider's "op_versions", below.
@@ -1149,11 +1191,8 @@ def status() -> Mapping[str, Any]:
 def check_report(candidate: KernelCandidate) -> tuple[str, ...]:
     """What is missing before this candidate's measurement can be compared.
 
-    An empty result means the four comparison fields are present and usable, so
-    this candidate participates in selection. Written for a provider to assert
-    on in its own tests -- ``assert plugin.check_report(c) == ()`` -- because
-    the alternative is discovering at runtime that a report was silently
-    ignored, which looks exactly like not being selected for any other reason.
+    An empty result means the report can participate when the framework selects
+    ``reported_latency``. Under ``ordered`` it remains provenance only.
     """
 
     if candidate.latency_us is None:
@@ -1309,10 +1348,16 @@ def explain(op: str, *args: Any, **kwargs: Any) -> Explanation:
     # of them here is how explain() starts reporting a route that dispatch no
     # longer takes -- a diagnostic that disagrees with the thing it diagnoses
     # is worse than none.
-    offers = _collect(operation, eligible.providers, canonical_args, readonly)
-    chosen, over = _choose(offers.candidates)
+    offers = _collect(
+        operation,
+        eligible.providers,
+        canonical_args,
+        readonly,
+        config.selection_policy,
+    )
+    chosen, over = _choose(offers.candidates, config.selection_policy)
     offered = {candidate.provider: candidate for candidate in offers.candidates}
-    for record in eligible.providers:
+    for record in eligible.providers[: offers.queried]:
         if record.name in declines:
             continue
         candidate = offered.get(record.name)
