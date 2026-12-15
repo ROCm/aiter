@@ -266,6 +266,78 @@ def test_op(
     assert_close(ref_y, tri_y, maxtol=maxtol, rmstol=rmstol)
 
 
+@pytest.mark.parametrize(
+    "m, n, k, n_expts_tot, n_expts_act, alpha, limit, add_residual",
+    [
+        # DeepSeek-V4.1 TP8 bm64 (BK=256, BN=128, NS=2, NW=8, WPE=2): #9189
+        (256, 1024, 5120, 32, 6, 1.0, 10.0, False),
+        # GPT-OSS, m=256 resolves to bm32
+        (256, 6144, 3072, 32, 4, 1.702, 7.0, True),
+        # GPT-OSS, m=1 resolves to bm16: the config whose AMDGCN read the MFMA
+        # accumulator one instruction after the MFMA and returned 7.25 max abs
+        # error against the fp32 reference before #9189.
+        (1, 6144, 3072, 32, 4, 1.702, 7.0, True),
+    ],
+)
+def test_op_swiglu_clamp_matches_torch_ref(
+    m, n, k, n_expts_tot, n_expts_act, alpha, limit, add_residual
+):
+    """Regression test for ROCm/aiter#9189: SwiGLU clamp against torch reference."""
+    device = "cuda"
+    torch.manual_seed(0)
+    weight_dtype = str_to_torch_dtype["mxfp4_e2m1"]
+    m, rdata, gindx, _ = init_routing_data(
+        m, n_expts_tot, n_expts_act, True, False, device=device
+    )
+    x, w, _, _ = init_compute_data(
+        m,
+        n,
+        k,
+        gindx,
+        None,
+        n_expts_tot,
+        n_expts_act,
+        torch.bfloat16,
+        torch.bfloat16,
+        False,
+        device=device,
+    )
+    w_tri, w_scale_tri = downcast_to_mxfp(w, weight_dtype, axis=1)
+    w_ref = upcast_from_mxfp(w_tri, w_scale_tri, torch.bfloat16, axis=1)
+
+    ref_y = moe_gemm_torch(
+        x,
+        w_ref,
+        None,
+        rdata,
+        gindx,
+        None,
+        None,
+        True,
+        alpha,
+        limit,
+        add_residual,
+    )
+    tri_y = moe_gemm_a16w4(
+        x,
+        w_tri,
+        None,
+        w_scale_tri,
+        None,
+        None,
+        None,
+        rdata,
+        gather_indx=gindx,
+        out_dtype=torch.bfloat16,
+        apply_swiglu=True,
+        alpha=alpha,
+        limit=limit,
+        swiglu_add_residual=add_residual,
+        backend="triton",
+    )
+    assert_close(ref_y, tri_y, maxtol=4e-1, rmstol=4e-2)
+
+
 def _ep_setup(
     m, n, k, n_expts_tot, n_expts_act, ep_size, ep_rank, do_gather, do_scatter
 ):
