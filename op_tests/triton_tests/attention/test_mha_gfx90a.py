@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+import pytest
+import torch
+
+from aiter.ops.triton.attention.mha import flash_attn_func
+from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+
+@pytest.fixture(autouse=True)
+def gfx90a():
+    if not torch.cuda.is_available() or get_arch() != "gfx90a":
+        pytest.skip("Requires gfx90a")
+
+
+@pytest.mark.parametrize("batch,length", [(1, 375), (1, 750), (1, 1500), (4, 1500)])
+def test_mha_gfx90a_fp16_forward(batch, length):
+    generator = torch.Generator(device="cuda").manual_seed(12)
+    shape = (batch, length, 12, 64)
+    q, k, v = [
+        torch.randn(shape, device="cuda", dtype=torch.float16, generator=generator)
+        for _ in range(3)
+    ]
+    actual = flash_attn_func(q, k, v, backend="triton")
+    q_ref, k_ref, v_ref = [x.transpose(1, 2).float() for x in (q, k, v)]
+    scores = (q_ref @ k_ref.transpose(-1, -2)) * 0.125
+    expected = (scores.softmax(dim=-1) @ v_ref).transpose(1, 2)
+    torch.testing.assert_close(actual.float(), expected, atol=0.002, rtol=0.002)
+
+
+@pytest.mark.parametrize("dtype,causal", [(torch.bfloat16, False), (torch.float16, True)])
+def test_mha_gfx90a_unsupported_config(dtype, causal):
+    tensor = torch.zeros((1, 64, 12, 64), device="cuda", dtype=dtype)
+    with pytest.raises(NotImplementedError, match="dense FP16 non-causal inference"):
+        flash_attn_func(tensor, tensor, tensor, causal=causal, backend="triton")

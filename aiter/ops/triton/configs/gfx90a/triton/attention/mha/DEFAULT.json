@@ -1,0 +1,12 @@
+{
+  "fwd": {
+    "fp16_noncausal_head64": {
+      "BLOCK_M": 64,
+      "BLOCK_N": 32,
+      "PRELOAD_V": true,
+      "num_warps": 2,
+      "num_stages": 3,
+      "waves_per_eu": 2
+    }
+  }
+}

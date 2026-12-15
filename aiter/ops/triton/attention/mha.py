@@ -831,6 +831,15 @@ def _flash_attn_forward(
                 max_seqlen_q=max_seqlen_q,
                 max_seqlen_k=max_seqlen_k,
                 batch_heads=batch * num_q_heads,
+                dense_inference=(
+                    not is_varlen
+                    and q.shape == k.shape == v.shape
+                    and sliding_window == 0
+                    and alibi_slopes is None
+                    and sink is None
+                    and not return_softmax
+                    and not any(tensor.requires_grad for tensor in (q, k, v))
+                ),
             )
 
         use_int64_strides = _USE_INT64_STRIDES
