@@ -118,16 +118,15 @@ def test_stage2_fp8_row_keeps_main_row_of_other_activation(monkeypatch):
 
 
 def test_aot_replays_stage2_fp8_rows_only_with_switch():
-    # A fresh process: aiter.aot.flydsl.moe reads the switch at import.
+    # A fresh process, with the switch off: default_csvs() reads it per call.
     check = """
-import importlib, os
+import os
 import aiter.aot.flydsl.moe as aot_moe
 from aiter.jit.core import AITER_CONFIGS
 fp8_csv = AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE
-assert fp8_csv not in aot_moe.DEFAULT_CSVS
+assert fp8_csv not in aot_moe.default_csvs()
 os.environ["AITER_FLYDSL_STAGE2_FP8"] = "1"
-aot_moe = importlib.reload(aot_moe)
-assert fp8_csv in aot_moe.DEFAULT_CSVS
+assert fp8_csv in aot_moe.default_csvs()
 jobs = {(int(j["expert"]), int(j["token"])) for j in aot_moe.parse_csv(fp8_csv)}
 assert {(513, 8192), (513, 16384), (513, 32768)} <= jobs, jobs
 """
