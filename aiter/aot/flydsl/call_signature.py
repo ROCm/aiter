@@ -407,7 +407,7 @@ def capture(name: str, entry, bound: dict, device: tuple, max_m: int) -> CallSig
     import torch
 
     tokens, maybe, flat = entry.tokens, entry.maybe_tokens, entry.flat
-    m = None
+    m = source = None
     for arg in tokens:
         value = bound.get(arg)
         if isinstance(value, torch.Tensor) and value.dim():
@@ -415,6 +415,7 @@ def capture(name: str, entry, bound: dict, device: tuple, max_m: int) -> CallSig
             m = int(
                 math.prod(shape[:-1]) if arg in flat and len(shape) > 2 else shape[0]
             )
+            source = arg
             break
     if m == 0:
         # Nothing to warm up (e.g. an idle data-parallel rank's step), and
@@ -453,6 +454,15 @@ def capture(name: str, entry, bound: dict, device: tuple, max_m: int) -> CallSig
                 dim = 0 if len(shape) and shape[0] == rows else None
             else:
                 dim, pad = token_dim(shape, m, arg in tokens)
+            if dim is not None and m == 1 and arg != source and value.numel() == 1:
+                # One token and one element: a per-token value (a scale per
+                # row) or a per-tensor one, which the replay would remake
+                # with M rows at every M. The call M comes from (``source``)
+                # has a token dimension by definition.
+                raise Unreplayable(
+                    f"{arg} has one element at M=1 (per token or per tensor); "
+                    f"warmed up at a call of more tokens"
+                )
             if dim is not None:
                 token = (dim, pad, lead)
         args.append((arg, spec_of(value, token)))

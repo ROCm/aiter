@@ -589,6 +589,48 @@ def test_a_call_with_no_tokens_has_no_signature():
     assert capture("e", entry, bound, (), 16).m == 3
 
 
+@pytest.mark.parametrize(
+    "x_scale, a_scale, ambiguous",
+    [
+        ((1, 1), None, True),  # per tensor, or one token's scale
+        ((1,), None, True),
+        (None, (1, 1), True),
+        (None, None, False),
+        ((1, 4), (1, 4, 1), False),  # more than one element: not ambiguous
+    ],
+)
+def test_a_one_token_call_with_a_one_element_token_argument_waits(
+    x_scale, a_scale, ambiguous
+):
+    """At M=1 a one-element scale could be per tensor or per token; the
+    replay would remake it with M rows at every M, and a later call would
+    make a second signature."""
+    import torch
+
+    from aiter.aot.flydsl import call_warm_up
+    from aiter.aot.flydsl.call_signature import Unreplayable, capture
+
+    entry = call_warm_up.Entry(
+        "e", "m", "f", tokens=("x", "x_scale"), maybe_tokens=("a_scale",)
+    )
+
+    def bound(m, x_scale, a_scale):
+        return {
+            "x": torch.empty(m, 8),
+            "x_scale": None if x_scale is None else torch.empty(x_scale),
+            "a_scale": None if a_scale is None else torch.empty(a_scale),
+        }
+
+    if ambiguous:
+        with pytest.raises(Unreplayable, match="one element at M=1"):
+            capture("e", entry, bound(1, x_scale, a_scale), (), 16)
+    else:
+        assert capture("e", entry, bound(1, x_scale, a_scale), (), 16).m == 1
+    # The call of more tokens tells them apart: a per-tensor scale is fixed.
+    signature = capture("e", entry, bound(2, (1, 1), None), (), 16)
+    assert dict(signature.args)["x_scale"].token_dim is None
+
+
 def test_a_call_is_described_by_the_device_its_tokens_are_on(monkeypatch):
     import torch
 

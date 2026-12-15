@@ -323,6 +323,9 @@ entries beneath their routed custom ops.
   or run strict.
 - **Not replayed:** calls under `torch.compile` tracing, calls with the
   gfx1250 EP scatter context (`stage2_scatter`), calls with no tokens,
+  calls of one token with a one-element token argument other than the one
+  M is read from (a per-tensor scale cannot be told from a per-token one
+  there: the first call of more tokens warms up),
   calls whose tensors are on another device than the current one, and
   launches outside every entry.
 - **Variables:** `AITER_FLYDSL_AOT_WARM_UP=0` (all warm-up off),
