@@ -468,6 +468,7 @@ class TestTuneRetimesOnRoutings(unittest.TestCase):
     def test_parser_rejects_routings_it_cannot_honour(self):
         for argv in (
             ("--retime-routings", "0"),
+            ("--retime-routings", "11"),
             ("--retime-routings", "2", "--ep-size", "8"),
             ("--retime-routings", "2", "--mxfp4-flydsl"),
         ):
@@ -476,6 +477,13 @@ class TestTuneRetimesOnRoutings(unittest.TestCase):
                 with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
                     self.tuner_and_args(*argv)
                 self.assertIn("--retime-routings", err.getvalue())
+
+    def test_retime_routings_stop_before_the_check_routings(self):
+        from aiter.tuning.moe.default_check import CHECK_ROUTINGS
+
+        _, args = self.tuner_and_args("--retime-routings", str(min(CHECK_ROUTINGS)))
+        retimed = set(range(1, args.retime_routings))
+        self.assertFalse(retimed & set(CHECK_ROUTINGS))
 
 
 if __name__ == "__main__":

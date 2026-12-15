@@ -18,6 +18,7 @@ Minimal test suite for validating the aiter tuning infrastructure.
 | `test_fmoe_tune_dispatch.py` | 1 | No | `FmoeTuner.tune()` generator dispatch, opus/FlyDSL shape filters, grouped and MXFP4 candidate selection, the MXFP4 shape worker's default device, `result_to_csv` |
 | `test_fmoe_e2e_tune.py` | 1 | No | FlyDSL gfx942 `--e2e_tune` on stubbed timings: configs tried per shape, a failed config never wins, nor one above `--e2e_max_calc_diff`, the winner must beat the baseline, whole-MoE TFLOPS and bandwidth, existing rows kept unless replaced |
 | `test_fmoe_retime.py` | 1 | No | Second timing pass of `FmoeTuner.tune()`: which candidates are timed again on more routings (within 8% of the best config of the same class, at most 5 per group, no second pass for a clear winner), how their times are averaged, `--retime-routings`, and when only routing 0 is timed (EP, `TUNE_MOE_EXPERT_BALANCE`, power policy) |
+| `test_fmoe_default_check.py` | 1 | No | Check of the fmoe winner against the default config: both run the whole operator on routings 10-12, a winner more than 1% slower (or with an incorrect output that `fused_moe` ran it for) is dropped, one that does not run or whose result cannot be put down to it leaves the CSV as it was and the shape untuned, one that `fused_moe` does not use is kept unchecked; the shape's row already on file is timed the same way if it runs other kernels: kept over a passing winner if faster, and over a dropped one if it passes or cannot be checked, else removed by `result_to_csv`, `--no-default-check`, and when the check is skipped (EP, `TUNE_MOE_EXPERT_BALANCE`, power policy, `--swiglu_limit`) |
 | `test_fmoe_routing_seed.py` | 1 | No | Random routing number `routing_seed` in the fmoe input generators: routing 0 is the routing used so far, routings 1 and up do not depend on earlier draws, every generator passes it down, FlyDSL v2 gets `generate_data`'s routing, EP rejects a second routing; `--bench-routings` parsing |
 | `test_fmoe_calculate.py` | 1 | No | `FmoeTuner.calculate` TFLOPS and bandwidth: first GEMM for stage1, second GEMM for stage2, whole MoE for any other stage, `(0, 0)` for an invalid time |
 | `test_fmoe_tag_rows.py` | 1 | No | `FmoeTuner` tuned rows by `_tag`: which rows a run with or without `--swiglu_limit` keeps, replaces and skips |
@@ -91,6 +92,7 @@ python3 -m unittest op_tests.tuning_tests.test_csv_validation \
   op_tests.tuning_tests.test_fmoe_e2e_tune \
   op_tests.tuning_tests.test_fmoe_calculate \
   op_tests.tuning_tests.test_fmoe_retime \
+  op_tests.tuning_tests.test_fmoe_default_check \
   op_tests.tuning_tests.test_fmoe_routing_seed \
   op_tests.tuning_tests.test_fmoe_tag_rows \
   op_tests.tuning_tests.test_fmoe_ck_swiglu_limit \

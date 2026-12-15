@@ -154,7 +154,9 @@ class TestFmoeWinnerReplay(unittest.TestCase):
         self.tuner = m.FmoeTuner(
             "replayFmoe", KEYS, RESULT_LIST + ["nt"], "winner replay"
         )
-        with mock.patch.object(sys, "argv", ["gemm_moe_tune.py"]):
+        # The check against the default config runs fused_moe.
+        argv = ["gemm_moe_tune.py", "--no-default-check"]
+        with mock.patch.object(sys, "argv", argv):
             self.args = self.tuner.parse_args()
         # FmoeTuner's own default, not TunerCommon's 0.05.
         self.assertEqual(self.args.errRatio, 0.1)
@@ -268,6 +270,58 @@ class TestFmoeWinnerReplay(unittest.TestCase):
         # The profile dump keeps rejected rows and formats err on its own path.
         rejected = self.profile[self.profile["kernelName"] == "s1_err_high"]
         self.assertEqual(rejected["err"].tolist(), ["11.0%"])
+
+    def test_a_winner_slower_than_the_default_is_dropped(self):
+        self.args.no_default_check = False
+        results = [
+            self.cand("stage1", "s1", 2.0),
+            self.cand("stage2", "s2", 1.0),
+        ]
+        seen = []
+
+        def check(key, best_one, args):
+            seen.append((key, best_one["kernelName1"], best_one["us"]))
+
+        with mock.patch.object(self.tuner, "_check_default", side_effect=check):
+            out = self.replay(results)
+        self.assertTrue(out.empty)
+        self.assertEqual(seen, [(self.shape, "s1", 3.0)])
+        shape_key = self.tuner.lookup_key(dict(zip(KEYS, self.shape)))
+        self.assertEqual(self.tuner.dropped_keys, {shape_key})
+        self.assertEqual(self.tuner.settled_keys, {shape_key})
+
+    def test_a_winner_that_loses_to_the_row_on_file_writes_nothing(self):
+        self.args.no_default_check = False
+        results = [
+            self.cand("stage1", "s1", 2.0),
+            self.cand("stage2", "s2", 1.0),
+        ]
+        with mock.patch.object(self.tuner, "_check_default", return_value="old"):
+            out = self.replay(results)
+        self.assertTrue(out.empty)
+        self.assertEqual(self.tuner.dropped_keys, frozenset())
+        self.assertEqual(
+            self.tuner.settled_keys,
+            {self.tuner.lookup_key(dict(zip(KEYS, self.shape)))},
+        )
+
+        with mock.patch.object(self.tuner, "_check_default", return_value="new"):
+            out = self.replay(results)
+        self.assertEqual(out.iloc[0]["kernelName1"], "s1")
+
+    def test_an_inconclusive_check_writes_nothing_and_settles_nothing(self):
+        self.args.no_default_check = False
+        results = [
+            self.cand("stage1", "s1", 2.0),
+            self.cand("stage2", "s2", 1.0),
+        ]
+        with mock.patch.object(
+            self.tuner, "_check_default", return_value="inconclusive"
+        ):
+            out = self.replay(results)
+        self.assertTrue(out.empty)
+        self.assertEqual(self.tuner.dropped_keys, frozenset())
+        self.assertEqual(self.tuner.settled_keys, frozenset())
 
     def test_nan_error_is_dropped(self):
         # nan <= errRatio is false, so a NaN reading does not pass the filter.

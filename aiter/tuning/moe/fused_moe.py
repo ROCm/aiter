@@ -4,9 +4,11 @@
 """Fused MoE tuner: CLI, the loop over backends, stage pairing and the winner."""
 
 import argparse
+import copy
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -30,6 +32,7 @@ from aiter.jit.core import (
     AITER_ROOT_DIR,
 )
 from aiter.jit.utils.chip_info import get_gfx, gfx_from_cu_num
+from aiter.moev2.policy import quant_remap
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
@@ -95,6 +98,17 @@ from aiter.tuning.moe.backends.opus import (
     run_opus_stage1_out,
     run_opus_stage2_out,
 )
+from aiter.tuning.moe.default_check import (
+    CHECK_ROUTINGS,
+    CHECK_TOLERANCE,
+    dispatch_signature,
+    judge_row,
+    ran_without_lookup,
+    run_outcome,
+    same_config,
+    shape_frame,
+    table_frame,
+)
 from aiter.tuning.moe.flydsl_gfx942 import (
     _flydsl_blockscale_e2e_candidates,
     _flydsl_gfx942_e2e_candidates,
@@ -131,9 +145,20 @@ from aiter.tuning.moe.routing import (
     routing_score,
 )
 from aiter.utility import fp4_utils
-from aiter.utility.base_tuner import TunerCommon
+from aiter.utility.base_tuner import TunerCommon, _write_csv_atomic
 from aiter.utility.mp_tuner import mp_tuner
 from aiter.utility.tune_result import row_tag
+
+_FP8_E4M3 = {str(t): t for t in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)}
+_QUANT_REMAP = {str(k): str(v) for k, v in quant_remap.items()}
+_UNUSED = (
+    "fused_moe launched the same as with no row (it discarded the row, "
+    "or the row is the default config)"
+)
+_NO_LOOKUP = (
+    "fused_moe ran without a get_2stage_cfgs lookup (AITER_MOEV2, or bf16 "
+    "with a small M on gfx1201): what it ran is unknown"
+)
 
 
 def _candidate_dump_tag(
@@ -294,6 +319,11 @@ class FmoeTuner(TunerCommon):
     swiglu_limit_tag = ""
     KERNEL_NAME_COLUMNS: ClassVar[tuple[str, ...]] = ("kernelName1", "kernelName2")
     TAG_ROWS_DROPPED: ClassVar[str] = "all"
+    # Shapes whose winner lost to the default config: result_to_csv drops their rows.
+    dropped_keys: ClassVar[frozenset] = frozenset()
+    # Shapes the default check settled without a new row (dropped, or kept the
+    # row on file): tune_summary does not count them as failed.
+    settled_keys: ClassVar[frozenset] = frozenset()
 
     ARG_DEFAULTS: ClassVar[dict[str, Any]] = {
         **TunerCommon.ARG_DEFAULTS,
@@ -403,13 +433,26 @@ class FmoeTuner(TunerCommon):
             "are routings it never sees.",
         )
         self.parser.add_argument(
+            "--no-default-check",
+            action="store_true",
+            help="Keep every winner. By default the winner and the default config "
+            "run the whole operator on routings "
+            f"{', '.join(map(str, CHECK_ROUTINGS))}, which the tuner never times "
+            "(one that TUNE_MOE_ROUTING_SEED makes repeat routing 0 is replaced by "
+            "the next routing), "
+            f"and a winner more than {CHECK_TOLERANCE * 100:g}%% slower than the default "
+            "is dropped. The shape then keeps its row already in the output file "
+            "if that row passes the same check, or else the default config.",
+        )
+        self.parser.add_argument(
             "--retime-routings",
             type=int,
             default=None,
             help="Random routings a close candidate is timed on: every candidate "
             "is timed on routing 0, those within 8%% of the best again on the "
-            f"others, and the lowest mean wins (default {RETIME_ROUTINGS}; 1 times "
-            "routing 0 only). Default fmoe tuner only, not with --ep-size.",
+            f"others, and the lowest mean wins (default {RETIME_ROUTINGS}, at most "
+            f"{min(CHECK_ROUTINGS)}; 1 times routing 0 only). Default fmoe tuner "
+            "only, not with --ep-size.",
         )
 
     def parse_args(self) -> argparse.Namespace:
@@ -466,6 +509,12 @@ class FmoeTuner(TunerCommon):
         if args.retime_routings is not None:
             if args.retime_routings < 1:
                 self.parser.error("--retime-routings must be >= 1")
+            if args.retime_routings > min(CHECK_ROUTINGS):
+                self.parser.error(
+                    f"--retime-routings must be <= {min(CHECK_ROUTINGS)}, so the "
+                    "second pass stays clear of the default check's routings "
+                    f"({min(CHECK_ROUTINGS)} and up, or the next free ones)"
+                )
             if args.retime_routings > 1 and (
                 args.ep_size or args.grouped_gemm or args.mxfp4_flydsl or args.e2e_tune
             ):
@@ -955,9 +1004,13 @@ class FmoeTuner(TunerCommon):
                     )
                     out, ref = out[:valid_rows], ref[:valid_rows]
                     logits_diff = float("nan")
-                    if not _all_finite(out) or not _all_finite(ref):
+                    if not _all_finite(ref):
                         diag = tensor_compare_diagnostics(ref, out)
-                        status = f"error:nonfinite output or reference; {diag}"
+                        status = f"error:nonfinite reference; {diag}"
+                        err_ratio = 1.0
+                    elif not _all_finite(out):
+                        diag = tensor_compare_diagnostics(ref, out)
+                        status = f"error:nonfinite output; {diag}"
                         err_ratio = 1.0
                     elif out.count_nonzero() == 0 and ref.count_nonzero() > 0:
                         diag = tensor_compare_diagnostics(ref, out)
@@ -1319,6 +1372,206 @@ class FmoeTuner(TunerCommon):
         else:
             return rets
 
+    def _checks_default(self, args):
+        """Whether each winner is checked against the default config."""
+        if getattr(args, "no_default_check", False):
+            return False
+        if args.ep_size:
+            reason = "--ep-size: run_config does not route like EP"
+        elif TUNE_MOE_EXPERT_BALANCE:
+            reason = "TUNE_MOE_EXPERT_BALANCE tunes on a balanced routing"
+        elif self.policy_for(args).measures_power:
+            reason = "the power policy ranks by energy"
+        elif self.swiglu_limit is not None:
+            reason = "--swiglu_limit: run_config runs unclamped"
+        else:
+            return True
+        print(f"[tune] no check against the default config: {reason}")
+        return False
+
+    def _run_config_with_table(self, args, shape, table):
+        """``run_config`` of the one-row ``shape`` with ``table`` as the tuned
+        CSV. The result's "dispatch" is what ``fused_moe`` launched (the last
+        ``get_2stage_cfgs`` result: a discarded row is resolved again), or
+        None when it never looked a config up."""
+        import aiter.fused_moe as fmoe_module
+        from aiter.jit.core import AITER_CONFIGS
+
+        env = {
+            "AITER_CONFIG_FMOE": table,
+            # The default config has no row: with online tune on, fused_moe
+            # would wait for the lock held by the process that launched us.
+            "AITER_ONLINE_TUNE": "0",
+        }
+        old_env = {name: os.environ.get(name) for name in env}
+        old_fp8 = getattr(fmoe_module, "cfg_2stages_stage2_fp8", None)
+        old_untunedf = self.untunedf
+        os.environ.update(env)
+        self._clear_op_caches()
+        AITER_CONFIGS.get_config_file.cache_clear()
+        self.untunedf = shape
+        lookup = fmoe_module.get_2stage_cfgs
+        last = {}
+
+        def recording(*lookup_args, **kwargs):
+            last["metadata"] = lookup(*lookup_args, **kwargs)
+            return last["metadata"]
+
+        recording.cache_clear = lookup.cache_clear
+        fmoe_module.get_2stage_cfgs = recording
+        try:
+            result = self.run_config(args)[0]
+            result["dispatch"] = dispatch_signature(last.get("metadata"))
+            return result
+        finally:
+            fmoe_module.get_2stage_cfgs = lookup
+            self.untunedf = old_untunedf
+            for name, value in old_env.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+            self._clear_op_caches()
+            fmoe_module.cfg_2stages_stage2_fp8 = old_fp8
+            AITER_CONFIGS.get_config_file.cache_clear()
+
+    def lookup_key(self, row):
+        """The key fused_moe finds the row by: the tuner times and writes a
+        per_128x128 shape as per_1x128, and fp8 in the GPU's encoding."""
+        key = dict(zip(self.keys, super().lookup_key(row)))
+        for col in ("q_dtype_a", "q_dtype_w"):
+            if key.get(col) in _FP8_E4M3:
+                key[col] = str(dtypes.normalize_fp8_dtype(_FP8_E4M3[key[col]]))
+        if "q_type" in key:
+            key["q_type"] = _QUANT_REMAP.get(key["q_type"], key["q_type"])
+        return tuple(key.values())
+
+    def _row_on_file(self, key, args):
+        """The shape's row in the output CSV, or None. Only a row
+        result_to_csv keeps: not a tagged one, such as the flydsl_fallback
+        row a FlyDSL row replaced, which fused_moe does not read either."""
+        path = self.get_out_file(args.tune_file)
+        if not os.path.exists(path):
+            return None
+        want = self.lookup_key(dict(zip(self.keys, key)))
+        rows = [
+            row
+            for _, row in self._apply_tag_rule(
+                self.get_tuned_gemm_list(path)
+            ).iterrows()
+            if self.lookup_key(row) == want
+        ]
+        return rows[-1] if rows else None
+
+    def _check_default(self, key, best_one, args):
+        """Which row the shape keeps: "new" (``best_one``), "old" (its row
+        already in the output CSV), None (no row: the default config) or
+        "inconclusive" (the CSV keeps what it had and the shape is not
+        tuned). A row is kept when the whole operator with it is not slower
+        than with the default config, on routings the tuner never times, and
+        dropped when its output is incorrect and ``fused_moe`` ran it. A row
+        on file with other kernels is timed too: it stays when ``best_one``
+        loses and it passes, when both pass and it is faster, or when
+        ``fused_moe`` launches the same with ``best_one`` as with no row and
+        it is not dropped: ``best_one`` may be a row ``fused_moe`` discards
+        here and runs elsewhere, so its time says nothing. See ``judge_row``
+        for the rows that cannot be checked."""
+        cols = [c for c in self.columns if c in best_one.index]
+        shape = shape_frame(self.keys, key)
+        bench_args = copy.copy(args)
+        retimed = distinct_routings(1, self._retime_routings(args) - 1)
+        bench_args.bench_routings = distinct_routings(
+            CHECK_ROUTINGS[0], len(CHECK_ROUTINGS), taken=retimed
+        )
+        routings = ", ".join(map(str, bench_args.bench_routings))
+        with tempfile.TemporaryDirectory(prefix="fmoe-default-check-") as tmp:
+
+            def timed(name, rows):
+                path = os.path.join(tmp, f"{name}.csv")
+                table_frame(cols, rows).to_csv(path, index=False)
+                return self._run_config_with_table(bench_args, shape, path)
+
+            new = timed("tuned", [best_one[cols]])
+            default = timed("default", [])
+            verdict = judge_row(new, default)
+            print(
+                f"[default check] routings {routings}: tuned {new['e2e_us']:.2f} us "
+                f"({new['status']}), default {default['e2e_us']:.2f} us "
+                f"({default['status']}): {verdict}"
+            )
+            if verdict == "inconclusive":
+                if ran_without_lookup(new, default):
+                    print(f"[default check] {_NO_LOOKUP}")
+                print(
+                    "[default check] cannot check the row: the CSV keeps what it "
+                    "had and the shape is not tuned"
+                )
+                return "inconclusive"
+            unused = verdict == "unused"
+            new_kept = verdict == "keep"
+            default_runs = run_outcome(default) == "ok"
+            old_row = self._row_on_file(key, args)
+            if old_row is None or same_config(old_row, best_one):
+                if unused:
+                    print(f"[default check] {_UNUSED}: the row is written")
+                    return "new"
+                if new_kept:
+                    return "new"
+                if default_runs:
+                    print(
+                        "[default check] no other row on file: removed, "
+                        "the shape keeps the default"
+                    )
+                    return None
+                print(
+                    "[default check] the default does not run either: the CSV "
+                    "keeps what it had and the shape is not tuned"
+                )
+                return "inconclusive"
+            old = timed("on_file", [old_row.reindex(cols)])
+            old_verdict = judge_row(old, default)
+            print(
+                f"[default check] row on file: {old['e2e_us']:.2f} us "
+                f"({old['status']}): {old_verdict}"
+            )
+            if unused:
+                if old_verdict == "drop":
+                    print(
+                        f"[default check] row on file removed; {_UNUSED}: "
+                        "the tuned row is written"
+                    )
+                    return "new"
+                print(f"[default check] {_UNUSED}: row on file kept")
+                return "old"
+            if new_kept:
+                faster = old_verdict == "keep" and old["e2e_us"] < new["e2e_us"]
+                print(
+                    "[default check] "
+                    + ("row on file is faster: kept" if faster else "tuned row written")
+                )
+                return "old" if faster else "new"
+            if old_verdict == "keep":
+                print("[default check] row on file kept")
+                return "old"
+            if not default_runs:
+                print(
+                    "[default check] neither the tuned row nor the default runs "
+                    "correctly: the CSV keeps what it had and the shape is not tuned"
+                )
+                return "inconclusive"
+            if old_verdict == "drop":
+                print(
+                    "[default check] row on file removed, the shape keeps the default"
+                )
+                return None
+            if old_verdict == "unused":
+                print(f"[default check] row on file: {_UNUSED}: kept")
+                return "old"
+            if ran_without_lookup(old):
+                print(f"[default check] {_NO_LOOKUP}")
+            print("[default check] cannot check the row on file: kept")
+            return "old"
+
     def _retime_routings(self, args):
         """Routings the close candidates are timed on (1: routing 0 only)."""
         routings = getattr(args, "retime_routings", None)
@@ -1388,6 +1641,28 @@ class FmoeTuner(TunerCommon):
                 )
         return merged
 
+    def tune_summary(self, status):
+        if not self.settled_keys:
+            return super().tune_summary(status)
+        requested = self.untunedf
+        settled = pd.Series(
+            [
+                self.lookup_key(row) in self.settled_keys
+                for _, row in requested.iterrows()
+            ],
+            index=requested.index,
+            dtype=bool,
+        )
+        print(
+            f"[default check] {int(settled.sum())} shape(s) keep the default config "
+            "or their row on file: the winner lost to the default config"
+        )
+        self.untunedf = requested.loc[~settled]
+        try:
+            return super().tune_summary(status)
+        finally:
+            self.untunedf = requested
+
     def result_to_csv(self, results, file, concat=False):
         old_tunedf = self.get_tuned_gemm_list(file)
         other_tag_df = None
@@ -1416,6 +1691,17 @@ class FmoeTuner(TunerCommon):
             old_tunedf = self._apply_tag_rule(old_tunedf)
 
         resultdf = self.update_tunedf(old_tunedf, results)
+        if self.dropped_keys:
+            # A Series, not a list: an empty list would select no columns.
+            keep = pd.Series(
+                [
+                    self.lookup_key(row) not in self.dropped_keys
+                    for _, row in resultdf.iterrows()
+                ],
+                index=resultdf.index,
+                dtype=bool,
+            )
+            resultdf = resultdf.loc[keep]
         self.success = pd.concat([self.success, results], ignore_index=True)
         resultdf["run_1stage"] = resultdf["run_1stage"].astype(int)
         if "xbf16" not in resultdf.columns:
@@ -1442,7 +1728,7 @@ class FmoeTuner(TunerCommon):
         ordered_cols = [c for c in self.columns if c in resultdf.columns]
         ordered_cols += [c for c in resultdf.columns if c not in ordered_cols]
         resultdf = resultdf[ordered_cols]
-        resultdf.to_csv(file, index=False)
+        _write_csv_atomic(resultdf, file, index=False)
         self._write_v2_power_copy(file)
 
     def _write_v2_power_copy(self, file):
@@ -1488,6 +1774,7 @@ class FmoeTuner(TunerCommon):
         from collections import defaultdict
 
         policy = self.policy_for(args)
+        check_default = self._checks_default(args)
         if not getattr(args, "profile_file", ""):
             ranked_file = policy.profile_file(self.get_out_file(args.tune_file))
             if ranked_file:
@@ -2319,6 +2606,15 @@ class FmoeTuner(TunerCommon):
                     f"{latency_one['us']} us, "
                     f"tflops_per_w={latency_one.get('tflops_per_w', float('nan'))}"
                 )
+            kept = self._check_default(key, best_one, args) if check_default else "new"
+            if kept == "inconclusive":
+                continue
+            if kept != "new":
+                shape_key = self.lookup_key(dict(zip(self.keys, key)))
+                self.settled_keys = self.settled_keys | {shape_key}
+                if kept is None:
+                    self.dropped_keys = self.dropped_keys | {shape_key}
+                continue
             best_one["act_type"] = str(best_one["act_type"])
             best_one["q_type"] = str(best_one["q_type"])
             best_one["dtype"] = str(best_one["dtype"])

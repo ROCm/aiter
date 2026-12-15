@@ -67,6 +67,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "$TEST_DIR/tuning_tests/test_fmoe_e2e_tune.py" \
                 "$TEST_DIR/tuning_tests/test_fmoe_input_devices.py" \
                 "$TEST_DIR/tuning_tests/test_fmoe_retime.py" \
+                "$TEST_DIR/tuning_tests/test_fmoe_default_check.py" \
                 "$TEST_DIR/tuning_tests/test_fmoe_routing_seed.py" \
                 "$TEST_DIR/tuning_tests/test_fmoe_tag_rows.py" \
                 "$TEST_DIR/tuning_tests/test_fmoe_tune_dispatch.py" \
