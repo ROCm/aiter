@@ -61,30 +61,33 @@ class TestFmoeInputDevices(unittest.TestCase):
     def zeros(self, *shape, dtype=None):
         return self.torch.zeros(shape, dtype=dtype or self.torch.uint8)
 
+    def data(self):
+        f32, i32 = self.torch.float32, self.torch.int32
+        return {
+            "inp": self.zeros(TOKEN, MODEL_DIM, dtype=f32),
+            "a1_qt": self.zeros(TOKEN, MODEL_DIM // 2),
+            "a1_scale": self.zeros(TOKEN, MODEL_DIM // 32),
+            "topk_ids": self.zeros(TOKEN, TOPK, dtype=i32),
+            "topk_weights": self.zeros(TOKEN, TOPK, dtype=f32),
+            "local_topk_ids": self.zeros(TOKEN, TOPK, dtype=i32),
+            "expert_mask": self.zeros(EXPERT * EP + 1, dtype=i32),
+            "num_local_tokens": self.zeros(1, dtype=i32),
+            "ref1": self.zeros(TOKEN, TOPK, INTER_DIM, dtype=f32),
+            "ref2": self.zeros(TOKEN, MODEL_DIM, dtype=f32),
+            "ref2_quantized": None,
+            "stage2_adtype": "fp4",
+            "base": {
+                "w1_qt_shuf": self.zeros(EXPERT, 2 * INTER_DIM, MODEL_DIM // 2),
+                "w1_scale_shuf": self.zeros(EXPERT, 2 * INTER_DIM, MODEL_DIM // 32),
+                "w2_qt_shuf": self.zeros(EXPERT, MODEL_DIM, INTER_DIM // 2),
+                "w2_scale_shuf": self.zeros(EXPERT, MODEL_DIM, INTER_DIM // 32),
+            },
+        }
+
     def fake_gen(self, step):
         def gen(*args, **kwargs):
             self.check_device(step)
-            f32, i32 = self.torch.float32, self.torch.int32
-            return {
-                "inp": self.zeros(TOKEN, MODEL_DIM, dtype=f32),
-                "a1_qt": self.zeros(TOKEN, MODEL_DIM // 2),
-                "a1_scale": self.zeros(TOKEN, MODEL_DIM // 32),
-                "topk_ids": self.zeros(TOKEN, TOPK, dtype=i32),
-                "topk_weights": self.zeros(TOKEN, TOPK, dtype=f32),
-                "local_topk_ids": self.zeros(TOKEN, TOPK, dtype=i32),
-                "expert_mask": self.zeros(EXPERT * EP + 1, dtype=i32),
-                "num_local_tokens": self.zeros(1, dtype=i32),
-                "ref1": self.zeros(TOKEN, TOPK, INTER_DIM, dtype=f32),
-                "ref2": self.zeros(TOKEN, MODEL_DIM, dtype=f32),
-                "ref2_quantized": None,
-                "stage2_adtype": "fp4",
-                "base": {
-                    "w1_qt_shuf": self.zeros(EXPERT, 2 * INTER_DIM, MODEL_DIM // 2),
-                    "w1_scale_shuf": self.zeros(EXPERT, 2 * INTER_DIM, MODEL_DIM // 32),
-                    "w2_qt_shuf": self.zeros(EXPERT, MODEL_DIM, INTER_DIM // 2),
-                    "w2_scale_shuf": self.zeros(EXPERT, MODEL_DIM, INTER_DIM // 32),
-                },
-            }
+            return self.data()
 
         return gen
 
@@ -173,6 +176,15 @@ class TestFmoeInputDevices(unittest.TestCase):
         self.assertEqual(self.ran, ["_v2_gen_ep"])
         self.assertOnRequestedDevice(out)
         self.assertDefaultKept()
+
+    def test_ep_buffers_follow_the_sorted_ids(self):
+        # Stage 1 returns isq but not iss, and stage 2 runs this under
+        # torch.device(device), which would hide a missing device= on either.
+        with self.torch.device(self.requested):
+            d = self.data()
+        with self.replaced():
+            v = self.flydsl_v2._v2_build_inputs_ep(d, MODEL_DIM, INTER_DIM, BLOCK_M)
+        self.assertOnRequestedDevice(v)
 
     def test_stage2_runs_under_device(self):
         steps = {
