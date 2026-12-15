@@ -44,6 +44,24 @@
       "num_warps": 4,
       "num_ctas": 1,
       "num_stages": 2
+    },
+    "fp32_dropout": {
+      "BLOCK_M": 32,
+      "BLOCK_N": 16,
+      "PRELOAD_V": false,
+      "waves_per_eu": 2,
+      "num_warps": 4,
+      "num_ctas": 1,
+      "num_stages": 1
+    },
+    "pe_fp32_dropout": {
+      "BLOCK_M": 32,
+      "BLOCK_N": 16,
+      "PRELOAD_V": false,
+      "waves_per_eu": 1,
+      "num_warps": 4,
+      "num_ctas": 1,
+      "num_stages": 1
     }
   },
   "bkwd_fused" : {
