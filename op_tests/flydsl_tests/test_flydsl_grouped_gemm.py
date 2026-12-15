@@ -1356,6 +1356,26 @@ def test_grouped_a8w8_gptoss_row_selects_persistent_workers(monkeypatch):
     assert calls == [(32, 512, 4, 96)] * 2
 
 
+def test_grouped_a8w8_gate_names_what_a_call_does_not_meet():
+    """MXFP8 weights out of the a8w8 gate: the reasons are named. No GPU."""
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import grouped_a8w8_gate_misses
+    from aiter.utility import dtypes
+
+    swiglu = ActivationType.Swiglu
+    assert grouped_a8w8_gate_misses(dtypes.fp8, swiglu, 3072, 3072) == ()
+    # GPT-OSS without padding.
+    assert grouped_a8w8_gate_misses(dtypes.fp8, swiglu, 2880, 2880) == (
+        "model_dim 2880 is not a multiple of 128",
+        "inter_dim 2880 is not a multiple of 128",
+    )
+    (silu,) = grouped_a8w8_gate_misses(dtypes.fp8, ActivationType.Silu, 512, 512)
+    assert "need SwiGLU" in silu
+    misses = grouped_a8w8_gate_misses(
+        dtypes.fp4x2, swiglu, 512, 512, True, True, True, True
+    )
+    assert len(misses) == 5 and misses[0].endswith("need fp8")
+
+
 def test_grouped_a8w8_gptoss_row_mixes_kernels(monkeypatch):
     """The tuned GPT-OSS row at 8192 tokens: the memory-bound kernel with the
     fused quant for GEMM1, the compute-bound kernel for GEMM2."""

@@ -2417,6 +2417,47 @@ def resolve_grouped_tiles(
     return GroupedTiles(q_dtype_a, is_grouped_a4w4, cfg_row, tdm_kw, align_m)
 
 
+def grouped_a8w8_gate_misses(
+    q_dtype_a,
+    activation,
+    model_dim: int,
+    inter_dim: int,
+    has_stage2_scatter: bool = False,
+    has_dispatch_context: bool = False,
+    has_herd_topk: bool = False,
+    has_a1_scale: bool = False,
+) -> tuple[str, ...]:
+    """The conditions of the grouped a8w8 path that a call with MXFP8 weights
+    does not meet. Empty: the call takes the a8w8 GEMMs."""
+    misses = []
+    if q_dtype_a != dtypes.fp8:
+        misses.append(f"activation dtype {q_dtype_a}, need fp8")
+    if activation != ActivationType.Swiglu:
+        misses.append(f"{activation}, need SwiGLU")
+    for name, dim in (("model_dim", model_dim), ("inter_dim", inter_dim)):
+        if dim % 128:
+            misses.append(f"{name} {dim} is not a multiple of 128")
+    for name, present in (
+        ("fused EP scatter (stage2_scatter)", has_stage2_scatter),
+        ("compact dispatch context", has_dispatch_context),
+        ("herd_topk", has_herd_topk),
+        ("caller-supplied a1_scale", has_a1_scale),
+    ):
+        if present:
+            misses.append(f"{name} is not supported")
+    return tuple(misses)
+
+
+@functools.cache
+def _warn_a8w8_gate_miss(reasons: str) -> None:
+    """One warning for each set of reasons."""
+    logger.warning(
+        "[grouped-moe] MXFP8 weights do not take the gfx1250 grouped a8w8 path "
+        "(%s); the call goes to the remaining dispatch",
+        reasons,
+    )
+
+
 def grouped_gemm_gfx1250_a8w4(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -2566,19 +2607,26 @@ def grouped_gemm_gfx1250_a8w4(
     # MXFP8 weights (fp8 with a 1x32 e8m0 scale) take the a8w8 GEMM kernels. They
     # have SwiGLU only, need K and N in whole 128 blocks, and run on the plain
     # layout: no compact dispatch context and no fused EP scatter.
-    is_grouped_a8w8 = (
-        q_dtype_a == dtypes.fp8
-        and q_dtype_w == dtypes.fp8
-        and w1.dtype == dtypes.fp8
-        and w2.dtype == dtypes.fp8
-        and activation == ActivationType.Swiglu
-        and model_dim % 128 == 0
-        and inter_dim % 128 == 0
-        and stage2_scatter is None
-        and _flydsl_dispatch_context() is None
-        and not herd_topk
-        and a1_scale is None
+    w_is_mxfp8 = (
+        q_dtype_w == dtypes.fp8 and w1.dtype == dtypes.fp8 and w2.dtype == dtypes.fp8
     )
+    a8w8_misses = (
+        grouped_a8w8_gate_misses(
+            q_dtype_a,
+            activation,
+            model_dim,
+            inter_dim,
+            stage2_scatter is not None,
+            _flydsl_dispatch_context() is not None,
+            bool(herd_topk),
+            a1_scale is not None,
+        )
+        if w_is_mxfp8
+        else ()
+    )
+    is_grouped_a8w8 = w_is_mxfp8 and not a8w8_misses
+    if a8w8_misses and get_gfx() in ("gfx1250", "gfx1250-strict"):
+        _warn_a8w8_gate_miss("; ".join(a8w8_misses))
     if not (is_grouped_a4w4 or is_grouped_a8w4 or is_grouped_a8w8):
         return None
     q_dtype_w_key = dtypes.fp4x2 if w_is_mxfp4 else q_dtype_w
