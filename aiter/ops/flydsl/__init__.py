@@ -175,6 +175,7 @@ _LAZY_IMPORTS = {
         ".pa_decode",
         "pa_decode_nhd_max_query_length",
     ),
+    "pa_decode_with_plan_cache": (".pa_decode", "pa_decode_with_plan_cache"),
     "plan_pa_decode": (".pa_decode", "plan_pa_decode"),
     "prepare_pa_decode_plan": (".pa_decode_tuning", "prepare_pa_decode_plan"),
     "prepare_gemm_a16wfp4_weight": (

@@ -4189,3 +4189,123 @@ def test_pa_decode_nvfp4_rejects(device):
             value_scale=vs,
             work_plan=plan,
         )
+
+
+def _sglang_5d_caches(key, value, vector):
+    """Logical [pages, Hkv, page, D] K/V as SGLang's vectorized_5d pool stores them."""
+    pages, kv_heads, page, dim = key.shape
+    key_cache = (
+        key.reshape(pages, kv_heads, page, dim // vector, vector)
+        .permute(0, 1, 3, 2, 4)
+        .contiguous()
+    )
+    value_cache = (
+        value.reshape(pages, kv_heads, page // vector, vector, dim)
+        .permute(0, 1, 2, 4, 3)
+        .contiguous()
+    )
+    return key_cache, value_cache
+
+
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
+@pytest.mark.parametrize("page", [16, 64])
+def test_pa_decode_with_plan_cache_graph(kv_dtype, page, device):
+    """SGLang decode on the vectorized_5d pool: plan kept per shape, graph replay
+    with new lengths, tables and queries (Qwen2.5-1.5B TP1: GQA 6, D128)."""
+    import aiter.ops.flydsl.pa_decode as pa
+
+    torch.manual_seed(0)
+    kv_heads, group, dim, batch, max_context = 2, 6, 128, 7, 2048
+    width = max_context // page
+    num_pages = 4 * batch * width
+    key = torch.empty(
+        (num_pages, kv_heads, page, dim), dtype=torch.bfloat16, device=device
+    ).uniform_(-1, 1)
+    value = torch.empty_like(key).uniform_(-1, 1)
+    key_scale = value_scale = None
+    vector = 8
+    if kv_dtype == "fp8":
+        key, key_scale = per_tensor_quant(key, quant_dtype=dtypes.fp8)
+        value, value_scale = per_tensor_quant(value, quant_dtype=dtypes.fp8)
+        vector = 16
+    key_cache, value_cache = _sglang_5d_caches(key, value, vector)
+    logical_key = key.float() * (1.0 if key_scale is None else key_scale)
+    logical_value = value.float() * (1.0 if value_scale is None else value_scale)
+
+    def inputs():
+        lengths = torch.randint(
+            1, max_context + 1, (batch,), dtype=torch.int32, device=device
+        )
+        table = torch.randperm(num_pages, dtype=torch.int32, device=device)
+        table = table[: batch * width].reshape(batch, width)
+        query = torch.empty(
+            (batch, kv_heads * group, dim), dtype=torch.bfloat16, device=device
+        ).uniform_(-1, 1)
+        return query, lengths, table
+
+    query, lengths, table = inputs()
+    output = torch.empty_like(query)
+
+    def decode():
+        pa.pa_decode_with_plan_cache(
+            output,
+            query,
+            key_cache,
+            value_cache,
+            lengths,
+            table,
+            dim**-0.5,
+            1,
+            max_context_length=max_context,
+            key_scale=key_scale,
+            value_scale=value_scale,
+        )
+
+    def check():
+        reference = _reference(
+            query, logical_key, logical_value, table, lengths, 1, 0, None
+        )
+        _check_output(
+            output.float(), reference, tol=2e-2 if kv_dtype == "fp8" else 5e-3
+        )
+
+    pa._CACHED_PLANS.clear()
+    decode()  # uncaptured warm-up: makes the plan
+    torch.cuda.synchronize()
+    check()
+    assert len(pa._CACHED_PLANS) == 1
+    plan = next(iter(pa._CACHED_PLANS.values()))
+
+    stream = torch.cuda.Stream(device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        decode()  # warm-up on the capture stream
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            decode()
+    torch.cuda.current_stream(device).wait_stream(stream)
+    assert len(pa._CACHED_PLANS) == 2
+    assert plan in pa._CACHED_PLANS.values()
+    for _ in range(3):
+        new_query, new_lengths, new_table = inputs()
+        query.copy_(new_query)
+        lengths.copy_(new_lengths)
+        table.copy_(new_table)
+        output.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        check()
+    pa._CACHED_PLANS.clear()
+
+
+def test_pa_decode_with_plan_cache_rejects_fp4(device):
+    import aiter.ops.flydsl.pa_decode as pa
+
+    query = torch.zeros((1, 16, 128), dtype=torch.bfloat16, device=device)
+    cache = torch.zeros((1, 1, 128, 64), dtype=torch.uint8, device=device)
+    lengths = torch.ones(1, dtype=torch.int32, device=device)
+    table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    with pytest.raises(NotImplementedError, match="BF16 or FP8"):
+        pa.pa_decode_with_plan_cache(
+            torch.empty_like(query), query, cache, cache, lengths, table, 0.1, 1
+        )
