@@ -419,6 +419,28 @@ def test_compile_hook_that_only_identifies_kernels_is_not_a_verify_failure(
         cache._kernel(("k",), make_exe, ())
 
 
+def test_an_export_failure_fails_a_warm_up_replay_and_not_a_launch(monkeypatch):
+    """A prebuild under ENTRIES_ONLY (a warm-up's replay) raises it: the job
+    fails. Elsewhere it takes the JIT path."""
+    from aiter.aot.flydsl import aot_cache
+
+    monkeypatch.setattr(aot_cache, "_MODE", "1")
+    monkeypatch.setattr(aot_cache, "_load_module", object())
+    cache = aot_cache.FlyDSLAotCache("test_export_failure")
+
+    def export_failed(self, key, make_exe, args, known=None):
+        raise RuntimeError("export failed")
+
+    monkeypatch.setattr(aot_cache.FlyDSLAotCache, "_resolve", export_failed)
+    monkeypatch.setattr(aot_cache, "_prebuilding", lambda: True)
+    assert isinstance(cache._kernel(("k",), _Launcher, ()), aot_cache._JitKernel)
+    monkeypatch.setenv(aot_cache.ENTRIES_ONLY_ENV, "1")
+    with pytest.raises(RuntimeError, match="export failed"):
+        cache._kernel(("k",), _Launcher, ())
+    monkeypatch.setattr(aot_cache, "_prebuilding", lambda: False)
+    assert isinstance(cache._kernel(("k",), _Launcher, ()), aot_cache._JitKernel)
+
+
 class _FakeCompiled:
     class _keepalive:
         _link_libs = ()

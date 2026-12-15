@@ -221,16 +221,6 @@ def requested_entries():
         _requested = None
 
 
-# Exports a prebuild of this process failed (it then took the JIT path).
-_export_failures: list = []
-
-
-def take_export_failures() -> list:
-    failures = list(_export_failures)
-    _export_failures.clear()
-    return failures
-
-
 # Under ``build_only``: the entries to build.
 _only: frozenset | None = None
 
@@ -1350,14 +1340,14 @@ class FlyDSLAotCache:
                     e, (_StaleEntryError, _UsageError, _UndeclaredSourceError)
                 )
                 or (isinstance(e, _SourceListError) and _prebuilding())
+                # A warm-up's replay: an entry whose export failed fails it.
+                or (_prebuilding() and os.environ.get(ENTRIES_ONLY_ENV) == "1")
             ):
                 raise
             logger.error(
                 f"[FlyDSL AOT] {self.name}: no exported entry for {key!r} ({e}); "
                 f"using the JIT path for it"
             )
-            if _prebuilding():  # the job fails (common._run_one_to_file)
-                _export_failures.append(f"{self.name} {key!r}: {e}")
             return _JitKernel(make_exe(), key)
 
     def _resolve(self, key, make_exe, args, known=None):

@@ -265,22 +265,6 @@ def _run_one_to_file(
     os.environ.pop(_SLOTS_ENV, None)
     configure_worker_subprocesses()
     result = worker(**kwargs)
-    if os.environ.get("AITER_FLYDSL_AOT_ENTRIES_ONLY") == "1":
-        # A warm-up's replay: an entry whose export failed fails the job.
-        from aiter.aot.flydsl.aot_cache import take_export_failures
-
-        failures = take_export_failures()
-        if failures:
-            print(
-                f"  [FAIL] {kwargs.get('kernel_name', '?')}: export failed: "
-                + "; ".join(failures[:3]),
-                flush=True,
-            )
-            result = {
-                "kernel_name": kwargs.get("kernel_name", "?"),
-                "compile_time": None,
-                "error": f"export failed: {failures[0]}",
-            }
     tmp_path = out_path + ".tmp"
     with open(tmp_path, "w") as f:
         json.dump(result, f)
