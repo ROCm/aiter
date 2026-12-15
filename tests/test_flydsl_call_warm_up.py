@@ -531,11 +531,24 @@ def test_the_wait_for_a_replay_s_lock_ends_at_the_shared_deadline(tmp_path):
 def test_a_cache_directory_has_few_replay_slots(tmp_path, monkeypatch):
     from aiter.aot.flydsl import aot_warm_up
 
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(1024)))
+    monkeypatch.setattr(os, "cpu_count", lambda: 1024)
     monkeypatch.setenv(aot_warm_up._JOBS_ENV, "1")
     with aot_warm_up.replay_slot(tmp_path) as held:
         assert held
     assert len(list(tmp_path.glob("slot*.lock"))) == aot_warm_up._MAX_SLOTS
+
+
+def test_a_pinned_rank_counts_the_slots_of_the_host(tmp_path, monkeypatch):
+    """Every rank of the host shares the directory's slots: a rank pinned to
+    a few CPUs must not count a single one."""
+    from aiter.aot.flydsl import aot_warm_up
+
+    monkeypatch.setattr(os, "cpu_count", lambda: 64)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
+    monkeypatch.setenv(aot_warm_up._JOBS_ENV, "8")
+    with aot_warm_up.replay_slot(tmp_path) as held:
+        assert held
+    assert len(list(tmp_path.glob("slot*.lock"))) == 4  # 32 CPUs / 8 workers
 
 
 @pytest.mark.parametrize(
