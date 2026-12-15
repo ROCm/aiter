@@ -761,7 +761,9 @@ def compile_mega_moe_stage1_bundle(
     a_dtype: str = "fp8",
     out_dtype: str = "fp8",
 ):
-    """Compile every production Stage1 variant into one profile module."""
+    """Compile the Stage1 ``variants`` into one module, which launches the
+    one ``variant_id`` names. The runtime builds one module per variant
+    (``_stage1_bundle_lazy``), launched as variant 0."""
     if not variants:
         raise ValueError("MegaMoE Stage1 bundle requires at least one variant")
     specs = tuple(
@@ -1007,9 +1009,8 @@ def preload_mega_moe_stage1_bundle(
     **compile_kw,
 ):
     """Compile and load every Stage1 variant without dispatching it."""
-    loaded = None
     for index in range(len(compile_kw["variants"])):
-        loaded = _preload_compiled(
+        _preload_compiled(
             _stage1_bundle_lazy(compile_kw, index),
             out,
             x,
@@ -1033,5 +1034,4 @@ def preload_mega_moe_stage1_bundle(
             fx.Int32(0),
             stream,
         )
-    return loaded
 # fmt: on
