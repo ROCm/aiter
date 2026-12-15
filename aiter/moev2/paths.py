@@ -320,6 +320,8 @@ def any_active(entry: str | None = None) -> bool:
     return entry in _entries(active())
 
 
+# The call cache (`call_cache`): per call signature, the path that claims the call
+# and its local dispatch decisions.
 _ROUTES = call_cache.Store()
 
 

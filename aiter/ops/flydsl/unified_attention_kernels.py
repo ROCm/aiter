@@ -107,7 +107,7 @@ def _warm_up() -> None:
     into FlyDSL's cache (``aiter.aot.flydsl.unified_attention``), so each key
     then only traces. Not settled under ``COMPILE_ONLY``: a later launch asks."""
     global _warmed_up
-    from .aot_warm_up import warm_up_module
+    from aiter.aot.flydsl.aot_warm_up import warm_up_module
 
     _warmed_up = warm_up_module("unified_attention") is not None
 
