@@ -359,6 +359,15 @@ def test_tilt_planes_decode_to_the_truncated_block_covariance(
         assert torch.equal(planes.mean_k_scale, inputs["mean_k_scale"])
 
 
+@pytest.mark.skipif(get_gfx() == "gfx950", reason="gfx950 runs the hd256 factor kernel")
+def test_hd256_tilt_refuses_off_gfx950():
+    inputs = make_tilt_inputs("e4m3", "e4m3", head_dim=256)
+    with pytest.raises(ValueError, match="need gfx950's LDS"):
+        sol_tilt_planes(**inputs)
+    with pytest.raises(ValueError, match="need gfx950's LDS"):
+        sol_tilt_factors(**_factor_kwargs(inputs))
+
+
 def test_tilt_planes_scale_by_the_block_gain():
     inputs = make_tilt_inputs("e4m3", "bf16")
     blocks = inputs["mean_k"].shape[1]
