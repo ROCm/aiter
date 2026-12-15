@@ -52,8 +52,9 @@ from .weights import (
 __all__ = ["MegaMoEV2"]
 
 
-# The first instance of a constructor signature builds every kernel it may
-# launch (aiter/aot/flydsl/call_warm_up.py).
+# The first launch that misses inside an instance builds every kernel an
+# instance of its constructor signature may launch
+# (aiter/aot/flydsl/call_warm_up.py).
 @replayed_instance(
     "mega_moe_v2",
     normalize=(("rank", 0), ("device", None)),

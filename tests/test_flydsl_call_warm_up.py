@@ -197,3 +197,45 @@ def test_only_a_raise_of_aiter_host_code_refuses_an_m(module, function, verdict)
         assert call_replay._verdict(error) == verdict
     else:
         raise AssertionError("no error")
+
+
+@pytest.fixture
+def warming(monkeypatch):
+    """Warm-ups recorded instead of replayed, in a process that warms up."""
+    from aiter.aot.flydsl import aot_warm_up, call_warm_up
+
+    monkeypatch.setattr(call_warm_up, "_ACTIVE", True)
+    monkeypatch.delenv(aot_warm_up.ENV, raising=False)
+    monkeypatch.delenv("AITER_AOT_REPLAY", raising=False)
+    monkeypatch.setattr(call_warm_up, "_known", lambda signature: None)
+    asked = []
+
+    def warm_up_signature(signature):
+        asked.append(signature)
+        return aot_warm_up.WARMED_UP
+
+    monkeypatch.setattr(call_warm_up, "warm_up_signature", warm_up_signature)
+    return asked
+
+
+def test_an_instance_warms_up_at_its_first_launch_that_misses(warming, entry_name):
+    """Not when it is made: an instance whose entries are on disk replays
+    nothing."""
+    from aiter.aot.flydsl import call_warm_up
+
+    @call_warm_up.replayed_instance(entry_name)
+    class Op:
+        def __init__(self, dim: int):
+            self.dim = dim
+
+        def forward(self, miss: bool):
+            return call_warm_up.warm_up_launch() if miss else None
+
+    op = Op(64)
+    op.forward(miss=False)
+    assert warming == []
+    signature = op.forward(miss=True)
+    assert [s.entry for s in warming] == [entry_name]
+    assert signature is warming[0]
+    assert op.forward(miss=True) is signature  # settled once per instance
+    assert len(warming) == 1

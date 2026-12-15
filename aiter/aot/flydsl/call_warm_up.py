@@ -165,8 +165,9 @@ def _declare(name: str, fn, kind: str, declared: dict) -> Entry:
 
 
 class _Local(threading.local):
-    # call: innermost frame [outer frame, (Entry, Binder) or None for a
-    # method of a warmed-up instance, args, kwargs, warm-up state].
+    # call: innermost frame [outer frame, (Entry, Binder) or None for an
+    # instance's constructor or method, args, kwargs, warm-up state: None
+    # until settled, or the instance's _Pending].
     call = None
     busy = False  # settling a frame
     checking = False  # inside not_a_launch()
@@ -175,6 +176,23 @@ class _Local(threading.local):
 _local = _Local()
 _NOT_WARMED_UP = object()  # off, skipped, under torch.compile, ...
 _FAILED = object()  # its replay failed
+
+
+class _Pending:
+    """An instance entry's signature, captured by its constructor and warmed
+    up at the first launch inside the instance that misses (``settled``:
+    what that came to). Shared by every frame of the instance."""
+
+    __slots__ = ("entry", "settled", "signature")
+
+    def __init__(self, entry, signature):
+        self.entry, self.signature, self.settled = entry, signature, None
+
+
+def _state(frame):
+    """A frame's warm-up state (an instance's, through its _Pending)."""
+    state = frame[4]
+    return state.settled if type(state) is _Pending else state
 
 
 class StrictCompileError(AssertionError):
@@ -199,22 +217,30 @@ def warm_up_launch(settle: bool = True):
             frame = frame[0]
         frames = (*reversed(calls), *methods)
     for frame in frames:
-        state = frame[4]
+        state = _state(frame)
         if state is None:
             if not settle or _local.busy:
                 continue
+            pending = frame[4]
+            entry = pending.entry if pending is not None else frame[1][0]
             _local.busy = True
             try:
-                state = _settle_call(*frame[1:4])
+                if pending is None:
+                    state = _settle_call(*frame[1:4])
+                else:
+                    state = _settle_signature(entry, pending.signature)
             except Exception as error:  # noqa: BLE001  the launch goes on without it
                 logger.warning(
-                    f"FlyDSL AOT warm-up of a {frame[1][0].name} call failed: "
+                    f"FlyDSL AOT warm-up of a {entry.name} call failed: "
                     f"{type(error).__name__}: {error}"
                 )
                 state = _NOT_WARMED_UP
             finally:
                 _local.busy = False
-            frame[4] = state
+            if pending is None:
+                frame[4] = state
+            else:
+                pending.settled = state
         if state is _FAILED:
             return None
         if state is not _NOT_WARMED_UP:
@@ -258,7 +284,7 @@ def launch_origin(skip: int = 1) -> str:
 def _warm_up_failed() -> bool:
     frame = _local.call
     while frame is not None:
-        if frame[4] is _FAILED:
+        if _state(frame) is _FAILED:
             return True
         frame = frame[0]
     return False
@@ -720,18 +746,15 @@ def _may_replay(entry: Entry, signature: CallSignature) -> bool:
     return False
 
 
-def _settle_call(site: tuple, args: tuple, kwargs: dict):
-    """The settled signature of the entry call, ``_FAILED`` or
-    ``_NOT_WARMED_UP``."""
+def _capture(site: tuple, args: tuple, kwargs: dict):
+    """The signature of the entry call, or ``_NOT_WARMED_UP``."""
     import torch
-
-    from . import aot_warm_up
 
     entry, binder = site
     if not _enabled(entry) or torch.compiler.is_compiling():
         return _NOT_WARMED_UP
     try:
-        signature = capture(
+        return capture(
             entry.name, entry, binder.bind(args, kwargs), _device_info(), max_m()
         )
     except Exception as error:  # noqa: BLE001  the call goes on without it
@@ -739,6 +762,22 @@ def _settle_call(site: tuple, args: tuple, kwargs: dict):
             f"FlyDSL AOT warm-up: no signature of a {entry.name} call: {error}"
         )
         return _NOT_WARMED_UP
+
+
+def _settle_call(site: tuple, args: tuple, kwargs: dict):
+    """The settled signature of the entry call, ``_FAILED`` or
+    ``_NOT_WARMED_UP``."""
+    signature = _capture(site, args, kwargs)
+    if signature is _NOT_WARMED_UP:
+        return signature
+    return _settle_signature(site[0], signature)
+
+
+def _settle_signature(entry: Entry, signature: CallSignature):
+    """``signature`` warmed up: its settled signature (or one that covers
+    it), ``_FAILED`` or ``_NOT_WARMED_UP``."""
+    from . import aot_warm_up
+
     if _known(signature) is None and not _may_replay(entry, signature):
         return _NOT_WARMED_UP
     outcome = warm_up_signature(signature)
@@ -797,9 +836,12 @@ def replayed_entry(name: str, **declared):
 
 
 def replayed_instance(name: str, **declared):
-    """Declare the class below as the instance entry ``name``: an instance
-    is warmed up by its constructor's signature when made, and its public
-    methods (and ``__call__``) run inside that signature for strict mode."""
+    """Declare the class below as the instance entry ``name``: its
+    constructor's signature is captured when an instance is made, and its
+    constructor and public methods (and ``__call__``) run inside it. The
+    first launch inside them that misses warms the signature up, as at a
+    function entry: an instance whose entries are all on disk (a prebuilt
+    image) starts no replay."""
 
     def wrap(cls):
         init = cls.__init__
@@ -816,13 +858,13 @@ def replayed_instance(name: str, **declared):
             signature = _NOT_WARMED_UP
             if active:
                 try:
-                    signature = _settle_call(site, args, kwargs)
+                    signature = _capture(site, args, kwargs)
                 except Exception as error:  # noqa: BLE001  it goes on without it
                     logger.warning(f"FlyDSL AOT warm-up of a {name} instance: {error}")
             if signature is _NOT_WARMED_UP:
                 return init(self, *args, **kwargs)
-            self._flydsl_call_signature = signature
-            return _framed(init, None, signature, (self, *args), kwargs)
+            pending = self._flydsl_call = _Pending(entry, signature)
+            return _framed(init, None, pending, (self, *args), kwargs)
 
         cls.__init__ = __init__
 
@@ -831,10 +873,10 @@ def replayed_instance(name: str, **declared):
             def call(self, *args, **kwargs):
                 if _compiling():  # before the getattr: no guard on it
                     return method(self, *args, **kwargs)
-                signature = getattr(self, "_flydsl_call_signature", None)
-                if signature is None:
+                pending = getattr(self, "_flydsl_call", None)
+                if pending is None:
                     return method(self, *args, **kwargs)
-                return _framed(method, None, signature, (self, *args), kwargs)
+                return _framed(method, None, pending, (self, *args), kwargs)
 
             return call
 
