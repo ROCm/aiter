@@ -817,10 +817,10 @@ def replayed_entry(name: str, **declared):
         @functools.wraps(fn)
         def call(*args, **kwargs):
             # Under torch.compile dynamo traces ``fn`` alone and reads none of
-            # this module's state but _ACTIVE.
-            active = _ACTIVE
-            if active is False or _compiling():
+            # this module's state (a guard on _ACTIVE would recompile).
+            if _compiling():
                 return fn(*args, **kwargs)
+            active = _ACTIVE
             if active is None:
                 active = _activate()
             if not active:

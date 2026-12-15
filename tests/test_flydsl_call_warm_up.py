@@ -1059,17 +1059,18 @@ def test_a_nested_entry_pushes_a_frame_only_outside_entry_calls(monkeypatch):
     assert not call_warm_up.nested_frame_needed()
 
 
-def test_an_entry_call_with_the_warm_up_off_asks_nothing_else(monkeypatch, entry_name):
+def test_an_entry_call_asks_dynamo_before_it_reads_any_state(monkeypatch, entry_name):
+    """Under torch.compile the wrapper reads no global: a guard on _ACTIVE
+    would recompile the graph when the first eager call sets it."""
+    import dis
+
     from aiter.aot.flydsl import call_warm_up
-
-    def compiling():
-        raise AssertionError("asked")
-
-    monkeypatch.setattr(call_warm_up, "_ACTIVE", False)
-    monkeypatch.setattr(call_warm_up, "_compiling", compiling)
 
     @call_warm_up.replayed_entry(entry_name, tokens=("x",))
     def entry(x):
         return x + 1
 
+    read = [i.argval for i in dis.get_instructions(entry) if i.opname == "LOAD_GLOBAL"]
+    assert read.index("_compiling") < read.index("_ACTIVE")
+    monkeypatch.setattr(call_warm_up, "_compiling", lambda: True)
     assert entry(1) == 2 and call_warm_up._local.call is None
