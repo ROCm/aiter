@@ -9,6 +9,9 @@ This is an instruction for quickly important kernels performance tuning includin
 ### 2. Create model configuration files
 Taking GEMM kernel in Llama-70B model for example, `aiter/configs/model_configs/llama70B_untuned_gemm.csv` contains the usually used GEMM kernels in Llama-70B including those in Attention and MLP moduldes. The GEMM shape in this file also consider model deployed with different parallelism recipes inlcuding TP1/TP4/TP8. 
 
+#### Untuned vs. tuned CSV relationship
+Every shape added to a tuned CSV should also appear in its paired untuned CSV so the table can be re-tuned reproducibly; conversely, removing a shape from an untuned CSV should remove its matching tuned row (unless intentionally kept and explained). An untuned CSV may legitimately contain shapes that have no row in the tuned CSV: the untuned file records the full workload set that was tuned, including shapes where no tuned kernel beat the default fallback, shapes served through padded-M lookup, and shapes whose unsafe backend rows (such as `libtype=hipblaslt`) were removed.
+
 ### 3. Tune the best configuration
 #### 3.1 General GEMM kernel performance tuning
   If you want to tune the Llama-70B GEMM kernels, then copy `aiter/configs/model_configs/llama70B_untuned_gemm_bf16.csv` to `aiter/configs/untuned_gemm.csv`.
