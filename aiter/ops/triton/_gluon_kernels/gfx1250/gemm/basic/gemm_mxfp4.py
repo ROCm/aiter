@@ -4,39 +4,21 @@ import triton.experimental.gluon.language as gl
 from triton._C.libtriton.gluon_ir import make_cga_layout
 from triton.experimental import gluon
 
+from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
 from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
     create_store_layout,
     depreshuffle_b,
-    store_tile_from_registers,
+    depreshuffle_scales,
+    enable_b2b_wmma,
+    scale_layout_shape,
+    scale_shared_layout,
+    store_c_tile,
+    tdm_load_quad,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 SCALE_GROUP_ELEMS = 32
-
-# Layouts of x_scales and w_scales: (rows in one stripe, scale groups in one k-chunk).
-#   "n8k0":   aiter.ops.shuffle.shuffle_scale
-#   "n32k4":  aiter.ops.shuffle.shuffle_mxfp8fp4_scale
-#   "128row": aiter.ops.triton.utils.shuffle.shuffle_scale_gemm_128row
-SCALE_LAYOUTS = {"n8k0": (32, 8), "n32k4": (32, 4), "128row": (128, 4)}
-
-
-@gluon.constexpr_function
-def cluster_shape(num_ctas, BLOCK_M, BLOCK_N):
-    if num_ctas < 1 or num_ctas & (num_ctas - 1):
-        raise ValueError(f"num_ctas must be a power of 2, got {num_ctas}")
-    ctas_m, ctas_n = 1, 1
-    while ctas_m * ctas_n < num_ctas:
-        if BLOCK_N // ctas_n > BLOCK_M // ctas_m:
-            ctas_n *= 2
-        else:
-            ctas_m *= 2
-    return ctas_m, ctas_n
-
-
-@gluon.constexpr_function
-def scale_layout_shape(SCALE_MODE):
-    return SCALE_LAYOUTS[SCALE_MODE]
 
 
 def get_gemm_afp4wfp4_preshuffle_layouts(
@@ -113,21 +95,13 @@ def _build_gemm_afp4wfp4_preshuffle_layouts(
     shared_B = gl.SwizzledSharedLayout(
         vec=1, per_phase=1, max_phase=1, order=[1, 0], cga_layout=cga_b
     )
-    if SCALE_MODE == "128row":
-        # 8 bytes of padding every 256 bytes: the 128-row stripes read without bank conflicts.
-        shared_AS = gl.PaddedSharedLayout.with_identity_for(
-            [[256, 8]], [BLOCK_M // 128, K_GROUPS * 128], [1, 0], cga_a
-        )
-        shared_BS = gl.PaddedSharedLayout.with_identity_for(
-            [[256, 8]], [BLOCK_N // 128, K_GROUPS * 128], [1, 0], cga_b
-        )
-    else:
-        shared_AS = gl.SwizzledSharedLayout(
-            vec=1, per_phase=1, max_phase=1, order=[1, 0], cga_layout=cga_a
-        )
-        shared_BS = gl.SwizzledSharedLayout(
-            vec=1, per_phase=1, max_phase=1, order=[1, 0], cga_layout=cga_b
-        )
+    stripe_rows = scale_layout_shape(SCALE_MODE)[0]
+    shared_AS = scale_shared_layout(
+        SCALE_MODE, [BLOCK_M // stripe_rows, K_GROUPS * stripe_rows], cga_a
+    )
+    shared_BS = scale_shared_layout(
+        SCALE_MODE, [BLOCK_N // stripe_rows, K_GROUPS * stripe_rows], cga_b
+    )
 
     # Output staging layout for the TDM store (acc -> LDS -> HBM)
     shared_C = gl.PaddedSharedLayout.with_identity_for(
@@ -156,47 +130,6 @@ def _build_gemm_afp4wfp4_preshuffle_layouts(
         "a_scale_layout": scale_a,
         "b_scale_layout": scale_b,
     }
-
-
-# ---------------------------------------------------------------------------
-# View transforms for preshuffled data in LDS
-# These are zero-cost (no data movement) — they just reindex the LDS view
-# so load_shared_relaxed reads bytes in the order WMMA expects.
-# ---------------------------------------------------------------------------
-
-
-@gluon.jit
-def depreshuffle_scales(
-    smem_scales,
-    BLOCK_M: gl.constexpr,
-    K_GROUPS: gl.constexpr,
-    STRIPE_ROWS: gl.constexpr,
-    CHUNK_GROUPS: gl.constexpr,
-):
-    # Inverse of the host scale shuffle. STRIPE_ROWS == 1: un-shuffled (BLOCK_M, K_GROUPS).
-    if STRIPE_ROWS == 1:
-        return smem_scales
-    elif STRIPE_ROWS == 128:
-        # shuffle_scale_gemm_128row: [stripe][k-chunk][32 rows][4 row quarters][4 groups]
-        return (
-            smem_scales.reshape((BLOCK_M // 128, K_GROUPS // 4, 32, 4, 4))
-            .permute((0, 3, 2, 1, 4))
-            .reshape((BLOCK_M, K_GROUPS))
-        )
-    elif CHUNK_GROUPS == 4:
-        # shuffle_mxfp8fp4_scale: [stripe][k-chunk][32 rows][4 groups]
-        return (
-            smem_scales.reshape((BLOCK_M // 32, K_GROUPS // 4, 32, 4))
-            .permute((0, 2, 1, 3))
-            .reshape((BLOCK_M, K_GROUPS))
-        )
-    else:
-        # shuffle_scale: [stripe][k-chunk][4 group pairs][16 rows][2 groups][2 row halves]
-        return (
-            smem_scales.reshape((BLOCK_M // 32, K_GROUPS // 8, 4, 16, 2, 2))
-            .permute((0, 5, 3, 1, 4, 2))
-            .reshape((BLOCK_M, K_GROUPS))
-        )
 
 
 @gluon.jit
@@ -231,36 +164,20 @@ def _issue_tdm_loads(
     b_scale_offset = k_tile * K_GROUPS * B_SCALE_STRIPE_ROWS
     if TDM_FUSION:
         # Move all descriptors first: then the compiler fuses the copies into one TDM op.
+        # clamp_bounds moves the bounds too, so edge tiles are zero-filled.
         a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            a_desc, add_offsets=[0, a_offset]
+            a_desc, add_offsets=[0, a_offset], clamp_bounds=True
         )
         b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            b_desc, add_offsets=[0, b_offset]
+            b_desc, add_offsets=[0, b_offset], clamp_bounds=True
         )
         a_scale_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            a_scale_desc, add_offsets=[0, a_scale_offset]
+            a_scale_desc, add_offsets=[0, a_scale_offset], clamp_bounds=True
         )
         b_scale_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            b_scale_desc, add_offsets=[0, b_scale_offset]
+            b_scale_desc, add_offsets=[0, b_scale_offset], clamp_bounds=True
         )
-        if NUM_WARPS == 2:
-            gl.amd.gfx1250.tdm.async_load_fused(
-                [(a_desc, a_slot, 0b01), (b_desc, b_slot, 0b10)]
-            )
-            gl.amd.gfx1250.tdm.async_load_fused(
-                [(a_scale_desc, a_scale_slot, 0b01), (b_scale_desc, b_scale_slot, 0b10)]
-            )
-        else:
-            # One warp group per copy.
-            WARPS: gl.constexpr = ((1 << NUM_WARPS) - 1) // 0b1111
-            gl.amd.gfx1250.tdm.async_load_fused(
-                [
-                    (a_desc, a_slot, WARPS),
-                    (b_desc, b_slot, WARPS << 1),
-                    (a_scale_desc, a_scale_slot, WARPS << 2),
-                    (b_scale_desc, b_scale_slot, WARPS << 3),
-                ]
-            )
+        tdm_load_quad(a_desc, a_slot, b_desc, b_slot, a_scale_desc, a_scale_slot, b_scale_desc, b_scale_slot, NUM_WARPS)  # fmt: skip
     else:
         gl.amd.gfx1250.tdm.async_load(a_desc, [0, a_offset], a_slot)
         gl.amd.gfx1250.tdm.async_load(b_desc, [0, b_offset], b_slot)
@@ -307,48 +224,6 @@ def _load_operands(
         SCALE_CHUNK_GROUPS,
     ).load(layout=b_scale_layout)
     return a_regs, b_regs, a_scale_regs, b_scale_regs
-
-
-@gluon.jit
-def _store_c(
-    acc,
-    c_ptr,
-    M,
-    N,
-    stride_c_m,
-    stride_c_n,
-    tile_m,
-    tile_n,
-    BLOCK_SIZE_M: gl.constexpr,
-    BLOCK_SIZE_N: gl.constexpr,
-    REGISTER_STORE: gl.constexpr,
-    shared_C: gl.constexpr,
-    coalesced_store_layout: gl.constexpr,
-):
-    # 0: TDM store through LDS. 1: buffer store from the WMMA layout.
-    # 2: buffer store from coalesced_store_layout (16-byte vectors along N).
-    c = acc.to(c_ptr.type.element_ty)
-    if REGISTER_STORE == 0:
-        c_smem = gl.allocate_shared_memory(
-            c_ptr.type.element_ty, shape=[BLOCK_SIZE_M, BLOCK_SIZE_N], layout=shared_C
-        )
-        c_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=c_ptr,
-            shape=(M, N),
-            strides=(stride_c_m, stride_c_n),
-            block_shape=(BLOCK_SIZE_M, BLOCK_SIZE_N),
-            layout=shared_C,
-        )
-        c_smem.store(c)
-        gl.amd.gfx1250.tdm.async_store(
-            c_desc, [tile_m * BLOCK_SIZE_M, tile_n * BLOCK_SIZE_N], c_smem
-        )
-        gl.amd.gfx1250.tdm.async_wait(0)
-    elif REGISTER_STORE == 1:
-        store_tile_from_registers(c_ptr, c, tile_m, tile_n, M, N, stride_c_m, stride_c_n, BLOCK_SIZE_M, BLOCK_SIZE_N, acc.type.layout)  # fmt: skip
-    else:
-        c = gl.convert_layout(c, coalesced_store_layout)
-        store_tile_from_registers(c_ptr, c, tile_m, tile_n, M, N, stride_c_m, stride_c_n, BLOCK_SIZE_M, BLOCK_SIZE_N, coalesced_store_layout)  # fmt: skip
 
 
 _gemm_mxfp4_preshuffle_gfx1250_repr = make_kernel_repr(
@@ -452,15 +327,7 @@ def gemm_mxfp4_preshuffle_gfx1250(
     gl.static_assert(REGISTER_STORE != 2 or num_ctas == 1)
 
     if B2B_WMMA:
-        # Back-to-back WMMA issue (HW_REG_WAVE_SCHED_MODE bit 2)
-        gl.inline_asm_elementwise(
-            "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 2, 1), 1; v_mov_b32 $0, 0;",
-            constraints="=v",
-            args=[],
-            dtype=gl.int32,
-            is_pure=False,
-            pack=1,
-        )
+        enable_b2b_wmma()
 
     # Program -> (output tile, K split). The splits of a tile are adjacent programs.
     pid = gl.program_id(axis=0)
@@ -627,4 +494,4 @@ def gemm_mxfp4_preshuffle_gfx1250(
     # --- 6. Epilogue. With split-K, c_ptr is the fp32 (NUM_KSPLIT, M, N) slab of the partial tiles. ---
     if NUM_KSPLIT > 1:
         c_ptr += split_idx.to(gl.int64) * stride_c_k
-    _store_c(acc, c_ptr, M, N, stride_c_m, stride_c_n, tile_m, tile_n, BLOCK_SIZE_M, BLOCK_SIZE_N, REGISTER_STORE, shared_C, coalesced_store_layout)  # fmt: skip
+    store_c_tile(acc, c_ptr, M, N, stride_c_m, stride_c_n, tile_m, tile_n, BLOCK_SIZE_M, BLOCK_SIZE_N, REGISTER_STORE, shared_C, coalesced_store_layout)  # fmt: skip

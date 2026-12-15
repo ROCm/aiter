@@ -318,6 +318,157 @@ def gemm_afp8wfp8(
     return y
 
 
+def _launch_gemm_mxfp8_preshuffle_gfx1250(
+    x,
+    w_view,
+    c,
+    x_scales,
+    w_scales,
+    stride_asm,
+    stride_ask,
+    config,
+    x_scale_group_size,
+    is_x_scale_transposed,
+    grid,
+):
+    # Checks the gfx1250 Gluon config against the inputs and launches the kernel into c:
+    # the (M, N) output, or the fp32 (NUM_KSPLIT, M, N) partials with split-K.
+    from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp8 import (
+        gemm_mxfp8_preshuffle_gfx1250,
+    )
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
+        SCALE_LAYOUTS,
+        create_store_layout,
+    )
+
+    M, K = x.shape
+    N = w_view.shape[0] * 16
+    block_m, block_n, block_k = (
+        config["BLOCK_SIZE_M"],
+        config["BLOCK_SIZE_N"],
+        config["BLOCK_SIZE_K"],
+    )
+    num_warps, num_ctas = config["num_warps"], config["num_ctas"]
+    scale_mode = config["SCALE_MODE"]
+    ctas_m, ctas_n = cluster_shape(num_ctas, block_m, block_n)
+    cta_m, cta_n = block_m // ctas_m, block_n // ctas_n
+
+    assert config["TDM_FUSION"] in (0, 1) and config["B2B_WMMA"] in (0, 1)
+    assert config["REGISTER_STORE"] in (
+        0,
+        1,
+        2,
+    ), f"REGISTER_STORE must be 0, 1 or 2, got {config['REGISTER_STORE']}"
+    assert (
+        config["REGISTER_STORE"] != 2 or num_ctas == 1
+    ), "REGISTER_STORE 2 needs num_ctas=1"
+
+    # Shuffled scales: one scale per 32 K for x and w, in the layout of SCALE_MODE.
+    # x_scales are shuffled only for M >= 32.
+    x_scales_shuffled = False
+    if scale_mode == "block":
+        assert config["SPLITK_BLOCK_SIZE"] % 128 == 0, (
+            "SCALE_MODE block needs a K split of a multiple of 128 (the w_scales K "
+            f"group), got {config['SPLITK_BLOCK_SIZE']}"
+        )
+    else:
+        assert (
+            scale_mode in SCALE_LAYOUTS
+        ), f"SCALE_MODE must be 'block' or one of {tuple(SCALE_LAYOUTS)}, got {scale_mode!r}"
+        stripe_rows, chunk_groups = SCALE_LAYOUTS[scale_mode]
+        assert x_scale_group_size == 32 and not is_x_scale_transposed, (
+            f"SCALE_MODE {scale_mode} needs row-major x_scales with x_scale_group_size=32, "
+            f"got {x_scale_group_size} (transposed={is_x_scale_transposed})"
+        )
+        assert (block_k // 32) % chunk_groups == 0, (
+            f"SCALE_MODE {scale_mode} needs BLOCK_SIZE_K to be a multiple of "
+            f"{32 * chunk_groups}, got {block_k}"
+        )
+        assert config["SPLITK_BLOCK_SIZE"] % (32 * chunk_groups) == 0, (
+            f"SCALE_MODE {scale_mode} needs a K split of a multiple of "
+            f"{32 * chunk_groups}, got {config['SPLITK_BLOCK_SIZE']}"
+        )
+        assert cta_n % stripe_rows == 0, (
+            f"SCALE_MODE {scale_mode} needs a CTA tile of {stripe_rows}-column "
+            f"multiples, got {cta_n} columns"
+        )
+        x_scales_shuffled = M >= 32
+        assert not x_scales_shuffled or cta_m % stripe_rows == 0, (
+            f"SCALE_MODE {scale_mode} needs a CTA tile of {stripe_rows}-row multiples "
+            f"for M >= 32, got {cta_m} rows"
+        )
+        assert w_scales.shape[1] == (K // 32) * stripe_rows, (
+            f"w_scales shape {tuple(w_scales.shape)} is not SCALE_MODE {scale_mode}: "
+            f"expected (N_pad // {stripe_rows}, {(K // 32) * stripe_rows})"
+        )
+
+    # The pipeline computes NUM_BUFFERS - 1 tiles outside the main loop, and uses
+    # at least 2 buffers.
+    num_k_iter = triton.cdiv(config["SPLITK_BLOCK_SIZE"], block_k)
+    num_buffers = max(2, clamp_num_buffers(config["NUM_BUFFERS"], num_k_iter))
+
+    # Warp 0 walks N, the other log2(num_warps // 2) warps walk M.
+    warp_bases = [(0, 1)]
+    for i in range(int(math.log2(num_warps // 2))):
+        warp_bases.append((1 << i, 0))
+
+    _LOGGER.info(
+        "GEMM_AFP8WFP8 PRESHUFFLE [gluon/gfx1250]: x=%s w=%s",
+        tuple(x.shape),
+        tuple(w_view.shape),
+    )
+    num_ksplit = config["NUM_KSPLIT"]
+    gemm_mxfp8_preshuffle_gfx1250[grid](
+        x,
+        w_view,
+        c,
+        x_scales,
+        w_scales,
+        M,
+        N,
+        K,
+        x.stride(0),
+        x.stride(1),
+        w_view.stride(0),
+        w_view.stride(1),
+        0 if num_ksplit == 1 else c.stride(0),
+        c.stride(-2),
+        c.stride(-1),
+        stride_asm,
+        stride_ask,
+        w_scales.stride(0),
+        w_scales.stride(1),
+        BLOCK_SIZE_M=block_m,
+        BLOCK_SIZE_N=block_n,
+        BLOCK_SIZE_K=block_k,
+        GROUP_SIZE_M=config["GROUP_SIZE_M"],
+        A_SCALE_K_GROUP=x_scale_group_size,
+        # Staging the scales in LDS needs a TDM descriptor whose innermost stride
+        # is 1, so the kernel has to know which axis is contiguous.
+        A_SCALE_TRANSPOSED=is_x_scale_transposed,
+        A_SCALE_SHUFFLED=x_scales_shuffled,
+        NUM_KSPLIT=num_ksplit,
+        SPLITK_BLOCK_SIZE=config["SPLITK_BLOCK_SIZE"],
+        num_warps=num_warps,
+        warp_bases=tuple(warp_bases),
+        cache_modifier=config["cache_modifier"],
+        NUM_BUFFERS=num_buffers,
+        LOOP_UNROLL_FACTOR=config["LOOP_UNROLL_FACTOR"],
+        # Triton gives waves_per_eu to the compiler as the amdgpu-waves-per-eu hint.
+        waves_per_eu=config["waves_per_eu"],
+        # num_ctas is the cluster size at launch; the kernel also reads it.
+        num_ctas=num_ctas,
+        TDM_FUSION=config["TDM_FUSION"],
+        REGISTER_STORE=config["REGISTER_STORE"],
+        SCALE_MODE=scale_mode,
+        B2B_WMMA=config["B2B_WMMA"],
+        coalesced_store_layout=create_store_layout(
+            block_n, num_warps, elem_bits=c.element_size() * 8
+        ),
+    )
+
+
 def gemm_afp8wfp8_preshuffle(
     x: torch.Tensor,
     w_shuffled: torch.Tensor,
@@ -329,13 +480,13 @@ def gemm_afp8wfp8_preshuffle(
     skip_reduce: bool | None = False,
     x_scale_group_size: int = 128,
     is_x_scale_transposed: bool = False,
-    kernel_type: str = "bandwidth_bound",
     backend: str | None = None,
 ) -> torch.Tensor:
     """
     Preshuffle variant of gemm_afp8wfp8. The weight tensor has already been
-    permuted via aiter.ops.shuffle.shuffle_weight(..., layout=(16, 16)). Scales
-    are left unshuffled in the compact 128x128 layout.
+    permuted via aiter.ops.shuffle.shuffle_weight(..., layout=(16, 16)). The
+    scales are in the compact 128x128 layout, except for a gfx1250 Gluon config
+    with a shuffled SCALE_MODE (see config).
 
     Uses the gluon backend automatically on supported architectures (gfx1250)
     and the triton backend everywhere else. Pass ``backend`` to force a choice.
@@ -349,13 +500,20 @@ def gemm_afp8wfp8_preshuffle(
         w_scales: e8m0 (uint8) per-block weight scale with shape (N // 128, K // 128).
         dtype: Output dtype.
         y: Optional pre-allocated output (M, N).
-        config: Optional kernel-tuning dict.
+        config: Optional kernel-tuning dict. gfx1250 Gluon: BLOCK_SIZE_M,
+            BLOCK_SIZE_N (the tile of a cluster of num_ctas CTAs), BLOCK_SIZE_K,
+            GROUP_SIZE_M, num_warps, NUM_BUFFERS, num_ctas, NUM_KSPLIT,
+            LOOP_UNROLL_FACTOR, waves_per_eu, cache_modifier, TDM_FUSION (1: fused TDM ops for the copies of a K tile),
+            REGISTER_STORE (0: TDM store, 1: buffer store, 2: coalesced buffer
+            store), B2B_WMMA (back-to-back WMMA issue) and SCALE_MODE. SCALE_MODE
+            "block" takes the scales above. "n8k0", "n32k4" and "128row" take one
+            scale per 32 K for x and w (x_scale_group_size 32, not transposed),
+            shuffled with aiter.ops.triton.utils.shuffle.shuffle_scale_gemm_gfx1250
+            (w_scales after expand_block_scales; x_scales only for M >= 32).
         x_scale_group_size: K elements per activation scale — 128 for blockscale
             activations (default), 32 for MX activations.
         is_x_scale_transposed: x_scales bytes are column-major, i.e. logically
             (K // group, M). Default False (row-major).
-        kernel_type: [gluon only] Kernel variant. Only "bandwidth_bound" exists
-            so far.
         backend: "triton", "gluon", or None (auto-detect).
 
     Returns:
@@ -365,9 +523,6 @@ def gemm_afp8wfp8_preshuffle(
     N, K_w = w_shuffled.shape
     assert K == K_w, f"K mismatch: x={K}, w={K_w}"
     assert N % 16 == 0, f"N must be divisible by 16 for preshuffle, got {N}"
-    stride_asm, stride_ask = _resolve_x_scale_strides(
-        x_scales, M, K, x_scale_group_size, is_x_scale_transposed
-    )
 
     # The kernel expects to address the shuffled tensor as (N//16, K*16).
     w_view = w_shuffled.view(N // 16, K * 16)
@@ -396,32 +551,13 @@ def gemm_afp8wfp8_preshuffle(
             M, N, K, config_name="GEMM-AFP8WFP8_PRESHUFFLED", backend=backend
         )
 
-    # CTA-cluster (CGA) multicast, gluon only. CTAS_M x CTAS_N CTAs form one
-    # cluster, and each operand fetch is multicast to every CTA in the cluster
-    # that wants it.
-    #
-    # NOTE the convention flip that happens right here, because the two sides
-    # disagree on what BLOCK_SIZE_M / BLOCK_SIZE_N mean:
-    #
-    #   in the JSON   -> the PER-CTA tile. A tuned config keeps its meaning when
-    #                    CTAS changes, and the LDS/register budget stays
-    #                    readable straight off the file.
-    #   in the kernel -> the CLUSTER tile. gl.arange over BLOCK_SIZE_N then
-    #                    shards across the cluster on its own, and the grid
-    #                    lambda below counts clusters rather than CTAs (triton
-    #                    multiplies the grid by num_ctas at launch).
-    #
-    # So `"BLOCK_SIZE_N": 256, "CTAS_N": 2` is 256 columns per CTA and a
-    # 512-column cluster tile -- per-CTA LDS is unchanged from 1x1, which is the
-    # whole point. Verified: LDS/CTA is 311536 B at 1x1 and 311792 B at both 1x2
-    # and 2x2, rather than halving or quartering.
-    if backend == "gluon":
-        ctas_m, ctas_n = config["CTAS_M"], config["CTAS_N"]
-        num_ctas = ctas_m * ctas_n
-        config["BLOCK_SIZE_M"] *= ctas_m
-        config["BLOCK_SIZE_N"] *= ctas_n
+    config = copy.deepcopy(config)
+    if backend == "gluon" and config["SCALE_MODE"] != "block":
+        stride_asm, stride_ask = x_scales.stride(0), x_scales.stride(1)
     else:
-        ctas_m, ctas_n, num_ctas = 1, 1, 1
+        stride_asm, stride_ask = _resolve_x_scale_strides(
+            x_scales, M, K, x_scale_group_size, is_x_scale_transposed
+        )
 
     if y is None and (config["NUM_KSPLIT"] == 1 or not skip_reduce):
         y = torch.empty((M, N), dtype=dtype, device=x.device)
@@ -446,89 +582,18 @@ def gemm_afp8wfp8_preshuffle(
         ),
     )
     if backend == "gluon":
-        from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp8 import (
-            _PRESHUFFLE_KERNEL_MAP,
-        )
-
-        kernel_type = config.pop("kernel_type", kernel_type)
-        assert kernel_type in _PRESHUFFLE_KERNEL_MAP, (
-            f"Unknown kernel_type '{kernel_type}', must be one of "
-            f"{list(_PRESHUFFLE_KERNEL_MAP.keys())}"
-        )
-        assert (
-            num_ctas == 1 or kernel_type == "bandwidth_bound"
-        ), f"CGA multicast is only wired into bandwidth_bound, got '{kernel_type}'"
-        _LOGGER.info(
-            "GEMM_AFP8WFP8 PRESHUFFLE [gluon/gfx1250]: x=%s w=%s kernel=%s",
-            tuple(x.shape),
-            tuple(w_view.shape),
-            kernel_type,
-        )
-
-        # The pipeline computes NUM_BUFFERS - 1 tiles outside the main loop. It
-        # uses at least 2 buffers.
-        num_k_iter = triton.cdiv(config["SPLITK_BLOCK_SIZE"], config["BLOCK_SIZE_K"])
-        num_buffers = max(2, clamp_num_buffers(config["NUM_BUFFERS"], num_k_iter))
-
-        # warp_bases mirrors the a8w8 blockscale gluon wrapper: warp 0 walks N,
-        # the remaining log2(num_warps // 2) warps walk M.
-        warp_bases = [(0, 1)]
-        for i in range(int(math.log2(config["num_warps"] // 2))):
-            warp_bases.append((1 << i, 0))
-
-        _PRESHUFFLE_KERNEL_MAP[kernel_type][grid](
+        _launch_gemm_mxfp8_preshuffle_gfx1250(
             x,
             w_view,
             y if config["NUM_KSPLIT"] == 1 else y_pp,
             x_scales,
             w_scales,
-            M,
-            N,
-            K,
-            x.stride(0),
-            x.stride(1),
-            w_view.stride(0),
-            w_view.stride(1),
-            0 if config["NUM_KSPLIT"] == 1 else y_pp.stride(0),
-            y.stride(0) if config["NUM_KSPLIT"] == 1 else y_pp.stride(1),
-            y.stride(1) if config["NUM_KSPLIT"] == 1 else y_pp.stride(2),
             stride_asm,
             stride_ask,
-            w_scales.stride(0),
-            w_scales.stride(1),
-            BLOCK_SIZE_M=config["BLOCK_SIZE_M"],
-            BLOCK_SIZE_N=config["BLOCK_SIZE_N"],
-            BLOCK_SIZE_K=config["BLOCK_SIZE_K"],
-            GROUP_SIZE_M=config["GROUP_SIZE_M"],
-            A_SCALE_K_GROUP=x_scale_group_size,
-            # Not foldable into strides like the rest of the layout: staging the
-            # scales in LDS needs a TDM descriptor whose innermost stride is 1,
-            # so the kernel has to know which axis is contiguous.
-            A_SCALE_TRANSPOSED=is_x_scale_transposed,
-            NUM_KSPLIT=config["NUM_KSPLIT"],
-            SPLITK_BLOCK_SIZE=config["SPLITK_BLOCK_SIZE"],
-            num_warps=config["num_warps"],
-            warp_bases=tuple(warp_bases),
-            cache_modifier=config["cache_modifier"],
-            NUM_BUFFERS=num_buffers,
-            # Every gluon preshuffle config declares this; configs/AGENTS.md
-            # forbids Python-side defaults for tuning values, so a missing key
-            # is a config bug and should fail loudly rather than silently tune
-            # itself off. The kernel clamps it to the main-loop trip count.
-            LOOP_UNROLL_FACTOR=config["LOOP_UNROLL_FACTOR"],
-            # Which B-scale fill to use. Tuned per shape: the TDM fill drops the
-            # register staging and a barrier, but the global pre-load streams
-            # better on some shapes. Both fill the same compact slab and both
-            # work at any BLOCK_SIZE_N.
-            B_SCALE_TDM=config["B_SCALE_TDM"],
-            # Not read by the kernel: triton forwards it to the AMD backend as
-            # the amdgpu-waves-per-eu occupancy hint. 0 emits no attribute.
-            waves_per_eu=config["waves_per_eu"],
-            CTAS_M=ctas_m,
-            CTAS_N=ctas_n,
-            # Reserved launch option (sets the cluster dim) that the kernel also
-            # declares, so it is bound both ways -- like waves_per_eu above.
-            num_ctas=num_ctas,
+            config,
+            x_scale_group_size,
+            is_x_scale_transposed,
+            grid,
         )
     else:
         _gemm_afp8wfp8_preshuffle_kernel[grid](

@@ -26,6 +26,10 @@ from aiter.ops.triton.gemm.basic.gemm_afp8wfp8 import (
 from aiter.ops.triton.utils import fused_splitk
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
+from aiter.ops.triton.utils.shuffle import (
+    expand_block_scales,
+    shuffle_scale_gemm_gfx1250,
+)
 from aiter.test_common import checkAllclose
 from aiter.utility.graph_alloc import capture_scoped_cache
 from op_tests.triton_tests.gemm.gemm_shapes import get_shapes
@@ -106,6 +110,21 @@ def generate_inputs(
         w_kernel = w_fp8
 
     return x_fp8, w_fp8, w_kernel, x_scales, x_scales_kernel, w_scales
+
+
+def shuffle_scales_for_gluon(x_scales, w_scales, M, N, K, scale_mode):
+    """The (x_scales, w_scales) that a gfx1250 Gluon config with scale_mode takes.
+
+    "block" takes the scales as they are. A shuffled mode takes one scale per 32 K:
+    x_scales (M, K // 32), shuffled only for M >= 32, and the 128x128 w_scales
+    expanded to (N, K // 32), then shuffled.
+    """
+    if scale_mode == "block":
+        return x_scales, w_scales
+    w_expanded = expand_block_scales(w_scales, N, K, W_SCALE_N_GROUP, W_SCALE_K_GROUP)
+    if M >= 32:
+        x_scales = shuffle_scale_gemm_gfx1250(x_scales, scale_mode)
+    return x_scales, shuffle_scale_gemm_gfx1250(w_expanded, scale_mode)
 
 
 def run_torch_gemm_afp8wfp8(
@@ -269,8 +288,9 @@ def test_gemm_afp8wfp8_preshuffle(
 def test_gluon_preshuffle_cga_multicast(ctas_m: int, ctas_n: int, ragged: bool):
     """CTA-cluster (CGA) operand multicast reproduces the single-CTA result.
 
-    BLOCK_SIZE_M / BLOCK_SIZE_N become the cluster tile, so a CTAS_M x CTAS_N
-    cluster covers the same output tile with the same per-CTA footprint and each
+    BLOCK_SIZE_M / BLOCK_SIZE_N are the cluster tile, so a cluster of num_ctas CTAs
+    (split CTAS_M x CTAS_N by cluster_shape) covers it with the per-CTA footprint of
+    the single-CTA config, and each
     operand fetch multicast to the CTAs that share it. The result must be
     bit-identical to CTAS 1x1: multicast changes who reads a byte, never which
     byte or the order it is accumulated in.
@@ -280,6 +300,7 @@ def test_gluon_preshuffle_cga_multicast(ctas_m: int, ctas_n: int, ragged: bool):
 
     from triton._C.libtriton.gluon_ir import make_cga_layout
 
+    from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
     from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_mxfp8 import (
         cga_bases,
     )
@@ -295,6 +316,9 @@ def test_gluon_preshuffle_cga_multicast(ctas_m: int, ctas_n: int, ragged: bool):
     config, _ = get_gemm_config(
         "GEMM-AFP8WFP8_PRESHUFFLED", 1024, 1024, 1536, backend="gluon"
     )
+    # A square 128x128 CTA tile, so that cluster_shape splits the cluster tile as
+    # asked and N covers whole 128-row weight-scale blocks.
+    config.update(BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, num_ctas=1)
     # Enough tiles that the cluster grid has more than one entry in both dims.
     M = config["BLOCK_SIZE_M"] * ctas_m * 2
     N = config["BLOCK_SIZE_N"] * ctas_n * 2
@@ -316,9 +340,17 @@ def test_gluon_preshuffle_cga_multicast(ctas_m: int, ctas_n: int, ragged: bool):
         transpose_x_scale=transpose_x_scale,
     )
 
+    assert cluster_shape(
+        ctas_m * ctas_n,
+        config["BLOCK_SIZE_M"] * ctas_m,
+        config["BLOCK_SIZE_N"] * ctas_n,
+    ) == (ctas_m, ctas_n)
+
     def run(cm, cn):
         cfg = copy.deepcopy(config)
-        cfg["CTAS_M"], cfg["CTAS_N"] = cm, cn
+        cfg["BLOCK_SIZE_M"] *= cm
+        cfg["BLOCK_SIZE_N"] *= cn
+        cfg["num_ctas"] = cm * cn
         return gemm_afp8wfp8_preshuffle(
             x_fp8,
             w_kernel,
