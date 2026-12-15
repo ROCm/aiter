@@ -295,6 +295,13 @@ AITER_CONFIG_MEGA_MOE_TP_BIGM = os.getenv(
     f"{AITER_ROOT_DIR}/aiter/configs/mega_moe_tp_bigm_tuned.csv",
 )
 
+# the chain of launches for decode-size steps (MegaMoeTP.forward_small): expert tiles and
+# router launch per padded row count
+AITER_CONFIG_MEGA_MOE_TP_CHAIN = os.getenv(
+    "AITER_CONFIG_MEGA_MOE_TP_CHAIN",
+    f"{AITER_ROOT_DIR}/aiter/configs/mega_moe_tp_chain_tuned.csv",
+)
+
 AITER_CONFIG_PAGED_MQA_LOGITS = os.getenv(
     "AITER_CONFIG_PAGED_MQA_LOGITS",
     f"{AITER_ROOT_DIR}/aiter/configs/paged_mqa_logits_tuned.csv",
@@ -545,6 +552,14 @@ class AITER_CONFIG:
             "AITER_CONFIG_MEGA_MOE_TP_BIGM",
             AITER_CONFIG_MEGA_MOE_TP_BIGM,
             "mega_moe_tp_bigm_tuned",
+        )
+
+    @property
+    def AITER_CONFIG_MEGA_MOE_TP_CHAIN_FILE(self):
+        return self.get_config_file(
+            "AITER_CONFIG_MEGA_MOE_TP_CHAIN",
+            AITER_CONFIG_MEGA_MOE_TP_CHAIN,
+            "mega_moe_tp_chain_tuned",
         )
 
     @property
@@ -2414,6 +2429,7 @@ def compile_ops(
     gen_fake: Callable[..., Any] | None = None,
     ffi_type: str = "pybind",
     develop: bool = False,
+    mutates_args: list[str] | str = "unknown",
 ):
     def decorator(func):
         loadName = fc_name if fc_name is not None else func.__name__
@@ -2425,7 +2441,9 @@ def compile_ops(
             def ctypes_wrapper(*args, **kwargs):
                 return ctypes_caller(*args, **kwargs)
 
-            @torch_compile_guard(device="cuda", calling_func_=func)
+            @torch_compile_guard(
+                device="cuda", calling_func_=func, mutates_args=mutates_args
+            )
             def ctypes_custom_wrapper(*args, **kwargs):
                 return ctypes_wrapper(*args, **kwargs)
 
@@ -2722,7 +2740,12 @@ def compile_ops(
                     module._set_current_hip_stream(raw_stream(current_device()))
                 return op(*args, **kwargs)
 
-            @torch_compile_guard(device="cuda", gen_fake=gen_fake, calling_func_=func)
+            @torch_compile_guard(
+                device="cuda",
+                gen_fake=gen_fake,
+                calling_func_=func,
+                mutates_args=mutates_args,
+            )
             def custom_wrapper(*args, **kwargs):
                 return wrapper(*args, **kwargs)
 
