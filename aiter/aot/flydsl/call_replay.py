@@ -47,12 +47,37 @@ _SOURCES: set = set()
 _STARTED = [0.0]
 
 
+def _config_reads() -> dict:
+    """{(env_name, default_file, tuned_file_name): file} of every tuned table
+    ``AITER_CONFIGS`` looked up in this process (a call replay's stamp hashes
+    them). Recording starts at the first call: it wraps ``get_config_file``
+    on the instance, in the replay process only, so that no other process
+    pays for it."""
+    from aiter.jit.core import AITER_CONFIGS
+
+    reads = AITER_CONFIGS.__dict__.get("_replay_reads")
+    if reads is None:
+        reads = {}
+        lookup = AITER_CONFIGS.get_config_file
+
+        def get_config_file(env_name, default_file, tuned_file_name):
+            path = lookup(env_name, default_file, tuned_file_name)
+            reads[(env_name, default_file, tuned_file_name)] = path
+            return path
+
+        # Callers clear the lookups' cache through the instance as well.
+        get_config_file.cache_clear = lookup.cache_clear
+        get_config_file.cache_info = lookup.cache_info
+        AITER_CONFIGS.get_config_file = get_config_file
+        AITER_CONFIGS._replay_reads = reads
+    return reads
+
+
 def _worker_deps() -> dict:
     """What a worker read and imported beyond its parent."""
     from aiter.aot.flydsl.aot_warm_up import imported_sources
-    from aiter.jit.core import AITER_CONFIGS
 
-    reads = AITER_CONFIGS.reads or {}
+    reads = _config_reads()
     return {
         "reads": [
             [list(config), path]
@@ -65,9 +90,8 @@ def _worker_deps() -> dict:
 
 def _note_deps() -> None:
     from aiter.aot.flydsl.aot_warm_up import imported_sources
-    from aiter.jit.core import AITER_CONFIGS
 
-    _READS.update(AITER_CONFIGS.reads or {})
+    _READS.update(_config_reads())
     _SOURCES.update(imported_sources())
 
 
@@ -526,14 +550,12 @@ def replay(signature, arch: str, cu_num: int) -> tuple:
     from aiter.aot.flydsl import aot_warm_up
     from aiter.aot.flydsl.call_signature import resolve
     from aiter.aot.flydsl.call_warm_up import ENTRIES
-    from aiter.jit.core import AITER_CONFIGS
 
+    # Reads of earlier signatures of the batch stay (a superset is safe).
+    _config_reads()
     importlib.import_module(signature.module)  # which declares the entry
     entry = ENTRIES[signature.entry]
     _SIG, _ARCH, _CU, _ENTRY = signature, arch, cu_num, entry
-    # Reads of earlier signatures of the batch stay (a superset is safe).
-    if AITER_CONFIGS.reads is None:
-        AITER_CONFIGS.reads = {}
     started = _STARTED[0] = time.time()
     print(f"[aiter] FlyDSL call replay {arch} cu_num={cu_num}: {signature.describe()}")
     ok = False

@@ -276,7 +276,7 @@ def _sources() -> tuple:
 # --- What a call replay depended on -----------------------------------------
 # A call replay's stamp is ``<signature>.<deps digest>.done`` and holds the
 # deps the replay recorded: the aiter sources it imported (hashed), the
-# variables they name, and the tuned tables it read (``AITER_CONFIG.reads``).
+# variables they name, and the tuned tables it read (``call_replay._config_reads``).
 # It is valid while all still hold; one whose table changed is removed, one
 # of other sources or variables is another environment's and is kept (up to
 # ``_MAX_DEP_STAMPS``).

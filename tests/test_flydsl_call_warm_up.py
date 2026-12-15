@@ -37,3 +37,24 @@ def test_what_a_replay_process_differs_in_is_not_recorded(monkeypatch):
     assert not set(recorded) & differ
     deps = {"sources": {}, "env": recorded, "tables": []}
     assert aot_warm_up.deps_changed(deps) is None
+
+
+def test_a_replay_records_the_tables_it_looks_up_and_no_other_process_pays():
+    """Only the replay process wraps the lookup, on the instance: the class
+    (every other process, other instances) keeps its plain cached method."""
+    from aiter.aot.flydsl import call_replay
+    from aiter.jit.core import AITER_CONFIG, AITER_CONFIGS
+
+    plain = AITER_CONFIG.__dict__["get_config_file"]
+    assert "get_config_file" not in AITER_CONFIGS.__dict__
+    try:
+        reads = call_replay._config_reads()
+        assert call_replay._config_reads() is reads  # wrapped once
+        path = AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
+        assert path in reads.values()
+        assert any(key[0] == "AITER_CONFIG_FMOE" for key in reads)
+        AITER_CONFIGS.get_config_file.cache_clear()  # as callers do
+        assert AITER_CONFIG.__dict__["get_config_file"] is plain
+    finally:
+        AITER_CONFIGS.__dict__.pop("get_config_file", None)
+        AITER_CONFIGS.__dict__.pop("_replay_reads", None)
