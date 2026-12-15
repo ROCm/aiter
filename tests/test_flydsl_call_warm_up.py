@@ -341,6 +341,24 @@ def test_a_timeout_is_a_failure_only_for_a_replay_given_its_full_time(
     assert replay_process.failed() == recorded
 
 
+def test_a_failure_is_written_whole(tmp_path, monkeypatch):
+    """Other ranks read the count of tries in a .failed file: a partial read
+    would start the count over."""
+    from aiter.aot.flydsl import aot_warm_up
+
+    stamp = tmp_path / "c.done"
+    replaced = []
+    replace = os.replace
+    monkeypatch.setattr(
+        os, "replace", lambda src, dst: (replaced.append(dst), replace(src, dst))
+    )
+    for tries in (1, 2):
+        aot_warm_up.stamp_replay(stamp, "a call", 1, 1.0, ["replay"], tmp_path / "log")
+        assert aot_warm_up._tries(stamp.with_suffix(".failed")) == tries
+    assert replaced == [stamp.with_suffix(".failed")] * 2
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["c.failed"]
+
+
 def test_the_wait_for_a_replay_s_lock_ends_at_the_shared_deadline(tmp_path):
     """Not at a timeout of its own from when the wait began."""
     import fcntl

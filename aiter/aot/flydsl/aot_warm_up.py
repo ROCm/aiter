@@ -828,6 +828,12 @@ def run_replay(
     return code, time.time() - started, command, log
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_suffix(f".tmp{os.getpid()}.{threading.get_ident()}")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def stamp_replay(
     stamp: Path,
     what: str,
@@ -845,7 +851,8 @@ def stamp_replay(
         reason = (
             f"{_tries(failed) + 1} {what}: exit {code} after {took:.1f} s, see {log}"
         )
-        failed.write_text(reason + "\n" + (json.dumps(deps) + "\n" if deps else ""))
+        # Whole or not at all: other ranks read its count of tries.
+        _write_atomic(failed, reason + "\n" + (json.dumps(deps) + "\n" if deps else ""))
         logger.warning(f"FlyDSL AOT warm-up failed: {reason}")
         return FAILED
     text = shlex.join(command) + "\n"
@@ -855,9 +862,7 @@ def stamp_replay(
             json.dumps(deps, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()[:12]
         stamp = stamp.with_suffix(f".{digest}.done")
-    tmp = stamp.with_suffix(f".tmp{os.getpid()}.{threading.get_ident()}")
-    tmp.write_text(text)
-    os.replace(tmp, stamp)
+    _write_atomic(stamp, text)
     if deps is not None:
         # Keep the most recently used ``_MAX_DEP_STAMPS`` stamps of the call.
         def used(path: Path) -> float:
