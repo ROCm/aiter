@@ -18,7 +18,7 @@ Levels: ``FP`` is exact (bf16 on the wire, an fp32 sum in rank order).
 of 16 with an E5M2 scale. ``RAW`` is an all-gather level only: it moves the
 shard's bytes unchanged, whatever its dtype.
 
-Calls need not alternate: one inbox and one colour per block serve every kernel, 
+Calls need not alternate: one inbox and one colour per block serve every kernel,
 in any order.
 
 Every rank must make the same calls in the same order, as with any collective,
@@ -85,7 +85,7 @@ def _rs_prefetch(codec: str, num_tiles: int, grid: int) -> bool:
     kernel.
 
     It overlaps a block's next tile with its current one, which pays only at
-    the quantized levels: it hides the quantize. When no block has a second 
+    the quantized levels: it hides the quantize. When no block has a second
     tile there is nothing to overlap, and its prefetch past the last tile only
     adds latency.
     """

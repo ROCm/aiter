@@ -57,7 +57,7 @@ packed, behind its own barrier, and the fabric carries it while the next one
 is quantized. Block ``b`` starts at push peer ``b % (N-1)``, so the blocks
 push to different peers at once; in the same order for every block, each
 link would take every block's packet in one burst while the others idle.
-The exact codec has no quantize to overlap; one barrier and the striped fanout 
+The exact codec has no quantize to overlap; one barrier and the striped fanout
 are faster for it.
 
 **Inbox.** One inbox and one colour array serve every kernel an engine
@@ -68,7 +68,7 @@ a block is its next round's region. It persists across launches, so any
 sequence of calls is legal: RS after RS, AG after AG, any interleaving.
 Source-major slots make one source's pushes into a region one run of
 consecutive slots. Block-major slots, which interleave the sources, made the
-kernels slower. The fanout runs at the rate the fabric takes pushes, and that 
+kernels slower. The fanout runs at the rate the fabric takes pushes, and that
 rate drops when the slots of the sources interleave.
 
 Why three regions suffice. Per block, a round is: push, poll and re-arm (the
@@ -95,25 +95,6 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
 from ...allreduce_policy import SUPPORTED_WORLDS
-from .shared_codec import (
-    _K_HALF2_1152,
-    GROUP,
-    SCALE_CODEC_TAG,
-    SECTOR_I32,
-    Codec,
-    _round_up_to_sector,
-    _atom_bf16_to_f16,
-    _atom_f16_to_bf16,
-    _clamp_fp16_overflow,
-    _codec_dequant,
-    _codec_quant,
-    _scale_from_word,
-    add_f16,
-    codecs_for_block,
-    lamport_safe_plane_words,
-    scale_slot_of,
-    thread_lane,
-)
 from .quick_allreduce_lamport import (
     lamport_offsets,
     lamport_packets,
@@ -121,6 +102,25 @@ from .quick_allreduce_lamport import (
     lamport_pushed,
     lamport_rearm_dwords,
     lamport_rearm_modifier,
+)
+from .shared_codec import (
+    _K_HALF2_1152,
+    GROUP,
+    SCALE_CODEC_TAG,
+    SECTOR_I32,
+    Codec,
+    _atom_bf16_to_f16,
+    _atom_f16_to_bf16,
+    _clamp_fp16_overflow,
+    _codec_dequant,
+    _codec_quant,
+    _round_up_to_sector,
+    _scale_from_word,
+    add_f16,
+    codecs_for_block,
+    lamport_safe_plane_words,
+    scale_slot_of,
+    thread_lane,
 )
 from .transport import (
     _INBOX_POLICY,
@@ -525,7 +525,7 @@ def make_quick_rs_ag_kernel(
             lds_write_packet(
                 pack, c, fx.Int32(row), words, scale, is_leader, tid, scale_slot
             )
-            if const_expr(raw):
+            if const_expr(raw):  # noqa: SIM102
                 if is_leader:
                     fx.memref_store(scale, pack, (fx.Int32(row), esc_i32))
 
