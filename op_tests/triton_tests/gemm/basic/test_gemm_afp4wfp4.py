@@ -320,7 +320,13 @@ def test_gemm_afp4_wfp4_preshuffle_splitk(M: int, N: int, K: int):
     )
 
     # _get_config doubles K itself, so pass packed bytes as the wrapper does.
-    config, _ = _get_afp4wfp4_config(M, N, K // 2, True, backend="triton")
+    # Take the config of the backend that the wrapper launches.
+    backend = (
+        "gluon"
+        if DEVICE_ARCH in gemm_afp4wfp4_module._GLUON_PRESHUFFLE_ARCHS
+        else "triton"
+    )
+    config, _ = _get_afp4wfp4_config(M, N, K // 2, True, backend=backend)
     config = dict(config)
     config["NUM_KSPLIT"] = 4
 
