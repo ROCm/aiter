@@ -466,6 +466,21 @@ def gemm_a16w16_out(
         raise RuntimeError("gemm_a16w16_out: the result was not written into out=")
 
 
+def _skinny_small_m_reads(inp: Tensor, weights: Tensor, gfx: str) -> bool:
+    """Whether ``skinny_small_m_bf16`` (skinny solution 3) accepts these operands:
+    the supported shape and dtype, both contiguous and 16-byte aligned."""
+    return (
+        weights.dtype == inp.dtype
+        and is_skinny_small_m_shape(
+            inp.shape[0], weights.shape[0], weights.shape[1], inp.dtype, gfx
+        )
+        and inp.is_contiguous()
+        and weights.is_contiguous()
+        and inp.data_ptr() % 16 == 0
+        and weights.data_ptr() % 16 == 0
+    )
+
+
 def _opus_reads_layout(operand: Tensor, k: int) -> bool:
     """Whether the OPUS launcher accepts this 2D operand: K-contiguous rows
     with an optional padded leading dimension. It raises on any other layout."""
@@ -566,6 +581,13 @@ def _gemm_a16w16(
             gfx=gfx,
             cu_num=cu_num,
         )
+        if (
+            config["libtype"] == "skinny"
+            and int(config["solidx"]) == 3
+            and not _skinny_small_m_reads(inp_view, B, gfx)
+        ):
+            # Padded weights or unaligned activations: Torch reads any layout.
+            config = {"libtype": "torch", "solidx": 0}
         if config["libtype"] == "opus" and not (
             _opus_reads_layout(inp_view, k) and _opus_reads_layout(B, k)
         ):

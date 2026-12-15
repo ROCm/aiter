@@ -2,19 +2,40 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import glob
+import os
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
 
 import aiter
 from aiter import dtypes
+from aiter import tuned_gemm
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.test_common import checkAllclose
 from aiter.tuned_gemm import SKINNY_SMALL_M_NK, is_skinny_small_m_shape, skinny_gemm
 
 
 def _bits(t):
     return t.contiguous().view(torch.int16)
+
+
+def _stack():
+    dirs = (os.path.join(os.path.dirname(torch.__file__), "lib"), "/opt/rocm/lib")
+    libs = {
+        os.path.basename(os.path.realpath(p))
+        for d in dirs
+        for p in glob.glob(os.path.join(d, "libhipblaslt.so*"))
+    }
+    blaslt = " ".join(sorted(libs)) or "not found"
+    return f"torch {torch.__version__}, HIP {torch.version.hip}, hipBLASLt {blaslt}"
+
+
+def _assert_same_bits(out, ref, what):
+    assert torch.equal(_bits(out), _bits(ref)), (
+        f"{what}: bits differ from F.linear on {_stack()}; "
+        "bit identity is stated for ROCm 10.2"
+    )
 
 
 def _special(m, n, k, kind, seed):
@@ -43,20 +64,58 @@ def _special(m, n, k, kind, seed):
     return x, w
 
 
-def test_bit_identical_to_default(m, n, k, kinds=("randn", "neg_zero", "subnormal", "nan_inf", "overflow")):
+def test_bit_identical_to_default(
+    m, n, k, kinds=("randn", "neg_zero", "subnormal", "nan_inf", "overflow")
+):
+    """Same raw bits as F.linear for every input kind, plus FP32-reference accuracy."""
     for i, kind in enumerate(kinds):
         x, w = _special(m, n, k, kind, 1000 * m + i)
-        ref = F.linear(x, w)
         out = skinny_gemm(x, w, 3)
-        assert torch.equal(_bits(out), _bits(ref)), f"{kind} M={m} N={n} K={k}"
-        if kind == "randn":
-            checkAllclose(
-                out.float(),
-                F.linear(x.float(), w.float()),
-                atol=0.05,
-                rtol=0.05,
-                msg=f"fp32 reference M={m} N={n} K={k}",
+        _assert_same_bits(out, F.linear(x, w), f"{kind} M={m} N={n} K={k}")
+        if kind != "overflow":
+            ref = F.linear(x.float(), w.float()).to(dtypes.bf16).float()
+            close = torch.isclose(
+                out.float(), ref, rtol=1e-2, atol=1e-2, equal_nan=True
             )
+            assert close.all(), f"{kind} M={m} N={n} K={k}: {int((~close).sum())} off"
+
+
+def test_public_entry_layouts(m=4):
+    n, k = SKINNY_SMALL_M_NK[0]
+    row = {"libtype": "skinny", "solidx": 3, "splitK": 0, "kernelName": ""}
+    x = torch.randn(m, k, device="cuda").to(dtypes.bf16)
+    w = torch.randn(n, k, device="cuda").to(dtypes.bf16)
+    padded_w = torch.randn(n, k + 1, device="cuda").to(dtypes.bf16)[:, :k]
+    offset_x = torch.randn(m * k + 1, device="cuda").to(dtypes.bf16)[1:].view(m, k)
+    offset_w = torch.randn(n * k + 1, device="cuda").to(dtypes.bf16)[1:].view(n, k)
+    cases = {
+        "padded weight": (x, padded_w, "torch"),
+        "activation offset": (offset_x, w, "torch"),
+        "weight offset": (x, offset_w, "torch"),
+        "contiguous": (x, w, "skinny"),
+    }
+    taken = []
+
+    def spy(name):
+        real = tuned_gemm.solMap[name]
+
+        def run(*args, **kwargs):
+            taken.append(name)
+            return real(*args, **kwargs)
+
+        return run
+
+    spies = {name: spy(name) for name in ("skinny", "torch")}
+    with (
+        mock.patch.object(tuned_gemm, "get_GEMM_A16W16_config", lambda **_: row),
+        mock.patch.dict(tuned_gemm.solMap, spies),
+    ):
+        for name, (a, b, path) in cases.items():
+            taken.clear()
+            out = tuned_gemm.gemm_a16w16(a, b)
+            assert taken == [path], f"{name}: ran {taken}, expected {path}"
+            _assert_same_bits(out, F.linear(a, b), name)
+    torch.cuda.synchronize()
 
 
 def test_bad_inputs_raise():
@@ -65,8 +124,14 @@ def test_bad_inputs_raise():
     cases = [
         (torch.randn(17, k, device="cuda").to(dtypes.bf16), w),
         (torch.randn(4, k, device="cuda").to(dtypes.fp16), w.to(dtypes.fp16)),
-        (torch.randn(4, k, device="cuda").to(dtypes.bf16), torch.randn(n + 1, k, device="cuda").to(dtypes.bf16)),
-        (torch.randn(4, k - 8, device="cuda").to(dtypes.bf16), w[:, : k - 8].contiguous()),
+        (
+            torch.randn(4, k, device="cuda").to(dtypes.bf16),
+            torch.randn(n + 1, k, device="cuda").to(dtypes.bf16),
+        ),
+        (
+            torch.randn(4, k - 8, device="cuda").to(dtypes.bf16),
+            w[:, : k - 8].contiguous(),
+        ),
     ]
     for x, ww in cases:
         out = torch.empty(x.shape[0], ww.shape[0], dtype=x.dtype, device="cuda")
@@ -74,7 +139,9 @@ def test_bad_inputs_raise():
             aiter.skinny_small_m_bf16(ww, x, out)
         except RuntimeError:
             continue
-        raise AssertionError(f"no error for x={tuple(x.shape)} {x.dtype} w={tuple(ww.shape)}")
+        raise AssertionError(
+            f"no error for x={tuple(x.shape)} {x.dtype} w={tuple(ww.shape)}"
+        )
     torch.cuda.synchronize()
 
 
@@ -99,4 +166,5 @@ if __name__ == "__main__":
             for m in args.m:
                 test_bit_identical_to_default(m, n, k)
         test_bad_inputs_raise()
+        test_public_entry_layouts()
         print("ok")

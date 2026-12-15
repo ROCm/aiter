@@ -225,6 +225,66 @@ class TestOpusRowOperandLayout(unittest.TestCase):
                 self.assertEqual(self._backend_for(a, b), [expected])
 
 
+class TestSkinnySmallMRowOperandLayout(unittest.TestCase):
+    """skinny solution 3 reads only contiguous, 16-byte aligned BF16 operands of
+    its shapes on gfx942; any other operand under its row takes the Torch path."""
+
+    M, N, K = 4, 4096, 2048
+
+    def _backend_for(self, A, B, gfx="gfx942"):
+        row = {"libtype": "skinny", "solidx": 3, "splitK": 0, "kernelName": ""}
+        calls = []
+
+        def backend(name):
+            def run(inp, weights, *args, **kwargs):
+                calls.append(name)
+                return torch.zeros(inp.shape[0], weights.shape[0], dtype=inp.dtype)
+
+            return run
+
+        with (
+            mock.patch.object(tuned, "get_GEMM_A16W16_config", lambda **_: row),
+            mock.patch(
+                "aiter.ops.opus._arch._device_arch_and_cu",
+                lambda _device: (gfx, 304),
+            ),
+            mock.patch.dict(
+                tuned.solMap, {name: backend(name) for name in ("skinny", "torch")}
+            ),
+        ):
+            tuned._gemm_a16w16(A, B)
+        return calls
+
+    def test_operands_solution_3_cannot_read_take_torch(self):
+        M, N, K = self.M, self.N, self.K
+        bf16 = torch.bfloat16
+        A = torch.zeros(M, K, dtype=bf16)
+        W = torch.zeros(N, K, dtype=bf16)
+
+        def offset(rows, cols, elems):
+            return torch.zeros(rows * cols + elems, dtype=bf16)[elems:].view(rows, cols)
+
+        cases = {
+            "contiguous": (A, W, "skinny"),
+            "W storage offset 16 bytes": (A, offset(N, K, 8), "skinny"),
+            "W padded rows": (A, torch.zeros(N, K + 1, dtype=bf16)[:, :K], "torch"),
+            "W storage offset 2 bytes": (A, offset(N, K, 1), "torch"),
+            "A storage offset 2 bytes": (offset(M, K, 1), W, "torch"),
+            "A padded rows": (torch.zeros(M, K + 8, dtype=bf16)[:, :K], W, "torch"),
+            "A transposed": (A.t().contiguous().t(), W, "torch"),
+            "fp16": (A.half(), W.half(), "torch"),
+            "M = 17": (torch.zeros(17, K, dtype=bf16), W, "torch"),
+        }
+        for name, (a, b, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self._backend_for(a, b), [expected])
+
+    def test_other_arch_takes_torch(self):
+        A = torch.zeros(self.M, self.K, dtype=torch.bfloat16)
+        W = torch.zeros(self.N, self.K, dtype=torch.bfloat16)
+        self.assertEqual(self._backend_for(A, W, gfx="gfx950"), ["torch"])
+
+
 class TestGfx1250FlydslCandidates(unittest.TestCase):
     """GemmA16W16Tuner's FlyDSL candidates on gfx1250, with the device mocked."""
 
