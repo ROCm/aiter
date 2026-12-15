@@ -166,19 +166,75 @@ _GFX950_LDS_BUDGET = 160 * 1024
 # The longest KV length the config lookup sees in deterministic mode, in place of
 # the batch's: the long-context configs.
 _DETERMINISTIC_MAX_SEQLEN_K = 2048
-# Archs where deterministic decode was run and verified (gfx950: the Gluon decode
-# grid; gfx942: the Triton kernels). gfx1250's unsplit 3D path has not run yet.
-_DETERMINISTIC_ARCHS = ("gfx950", "gfx942")
+# Archs where deterministic decode (max_seqlen_q == 1) was run and verified (gfx950:
+# the Gluon decode grid; gfx942: the Triton kernels). gfx1250's 3D path has not run yet.
+_DETERMINISTIC_DECODE_ARCHS = ("gfx950", "gfx942")
 # Archs where deterministic prefill (max_seqlen_q > 1) was run and verified, with bf16.
 # It uses one config for every batch, the attn_2d_deterministic table.
 _DETERMINISTIC_PREFILL_ARCHS = ("gfx950",)
 
 
-def unified_attention_deterministic_supported(prefill: bool = False) -> bool:
-    """Whether unified_attention(deterministic=True) is supported on this device:
-    decode (max_seqlen_q == 1), or with prefill=True also max_seqlen_q > 1."""
-    archs = _DETERMINISTIC_PREFILL_ARCHS if prefill else _DETERMINISTIC_ARCHS
-    return DEVICE_ARCH in archs
+def _deterministic_unsupported(
+    *,
+    prefill: bool,
+    q_dtype=None,
+    kv_dtypes=(),
+    shuffled_kv_cache: bool = False,
+    backend: str | None = None,
+    bidirectional_query_block: bool = False,
+    position_biases: bool = False,
+) -> list[str]:
+    """What unified_attention(deterministic=True) cannot run for these arguments.
+    An empty list means it can. A dtype left at None is not checked."""
+    archs = _DETERMINISTIC_PREFILL_ARCHS if prefill else _DETERMINISTIC_DECODE_ARCHS
+    kind = "prefill (max_seqlen_q > 1)" if prefill else "decode (max_seqlen_q == 1)"
+    unsupported = []
+    if DEVICE_ARCH not in archs:
+        unsupported.append(
+            f"{kind} on {DEVICE_ARCH} (verified on {', '.join(archs)} only)"
+        )
+    if not prefill:
+        return unsupported
+    if backend is not None and backend.lower() != "triton":
+        # The Gluon prefill kernels' results follow a row's place in its query
+        # block, which follows the batch.
+        unsupported.append(f"prefill on the {backend} backend (Triton backend only)")
+    if bidirectional_query_block:
+        unsupported.append("prefill with bidirectional_query_block")
+    if position_biases:
+        # their score terms follow where the prompt was split
+        unsupported.append("prefill with alibi_slopes and qq_bias")
+    dtypes_ = [d for d in (q_dtype, *kv_dtypes) if d is not None]
+    if any(d != torch.bfloat16 for d in dtypes_):
+        unsupported.append(f"prefill with dtypes {dtypes_} (bf16 only)")
+    if shuffled_kv_cache:
+        unsupported.append("prefill with a shuffled KV cache (bf16 unshuffled only)")
+    return unsupported
+
+
+def unified_attention_deterministic_supported(
+    prefill: bool = False,
+    *,
+    q_dtype=None,
+    kv_cache_dtype=None,
+    shuffled_kv_cache: bool = False,
+    backend: str | None = None,
+) -> bool:
+    """Whether unified_attention(deterministic=True) runs these calls on this device:
+    decode batches (max_seqlen_q == 1), or with prefill=True also prefill batches.
+    The arguments that are given are checked as unified_attention checks them.
+
+    Each path is batch-invariant on its own. A batch with max_seqlen_q > 1 runs every
+    row, also a one-token row, on the prefill schedule, so that row's bits equal its
+    bits in other prefill batches, not in a decode-only batch.
+    """
+    return not _deterministic_unsupported(
+        prefill=prefill,
+        q_dtype=q_dtype,
+        kv_dtypes=() if kv_cache_dtype is None else (kv_cache_dtype,),
+        shuffled_kv_cache=shuffled_kv_cache,
+        backend=backend,
+    )
 
 
 def _is_gluon_available():
@@ -262,7 +318,9 @@ class _UAParams(NamedTuple):
     skip_reduce: bool = False
     # NVFP4 KV cache only: PV as an FP8 WMMA (P and the upcast V in e4m3) instead of BF16
     force_fp8_pv_on_fp4_kv_cache: bool = False
-    deterministic: bool = False  # batch-invariant decode, see unified_attention
+    deterministic: bool = (
+        False  # batch-invariant decode and prefill, see unified_attention
+    )
 
 
 def gfx950_gluon_supported(
@@ -771,49 +829,36 @@ def unified_attention(
     output of a query does not change when its prompt is split or partly cached.
     A batch with max_seqlen_q == 1 runs the decode kernel. Thus an extend batch
     must set max_seqlen_q >= 2, also when each query has one token.
+
+    Each path is batch-invariant on its own. A batch with max_seqlen_q > 1 runs all
+    rows on the prefill schedule, also its one-token rows. Thus a one-token row has
+    the same bits in every such batch, but other bits than in a decode-only batch.
+    Deterministic prefill does not split the KV range. On gfx950 its kernel time is
+    up to 1.3x that of deterministic=False for one long full-attention prompt (32k
+    tokens), and about 0.9x with a 128-token sliding window.
     """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
     if not causal:
         raise ValueError("Only causal attention is supported")
     if deterministic:
-        if int(max_seqlen_q) != 1:
-            if DEVICE_ARCH not in _DETERMINISTIC_PREFILL_ARCHS:
-                raise NotImplementedError(
-                    "unified_attention(deterministic=True) supports prefill "
-                    f"(max_seqlen_q > 1) on {', '.join(_DETERMINISTIC_PREFILL_ARCHS)} "
-                    f"only, got {DEVICE_ARCH}"
-                )
-            if (
-                backend is not None and backend.lower() != "triton"
-            ) or bidirectional_query_block:
-                raise NotImplementedError(
-                    "unified_attention(deterministic=True) runs prefill on the "
-                    "Triton backend, without bidirectional_query_block"
-                )
-            if alibi_slopes is not None or qq_bias is not None:
-                # their score terms follow where the prompt was split
-                raise NotImplementedError(
-                    "unified_attention(deterministic=True) supports prefill without "
-                    "alibi_slopes and qq_bias"
-                )
-            if (
-                q.dtype != torch.bfloat16
-                or k.dtype != torch.bfloat16
-                or v.dtype != torch.bfloat16
-                or shuffled_kv_cache
-            ):
-                raise NotImplementedError(
-                    "unified_attention(deterministic=True) supports prefill with "
-                    "bf16 q and an unshuffled bf16 KV cache only"
-                )
-            # The Gluon prefill kernels' results follow a row's place in its
-            # query block, which follows the batch.
-            backend = "triton"
-        if DEVICE_ARCH not in _DETERMINISTIC_ARCHS:
+        prefill = int(max_seqlen_q) != 1
+        unsupported = _deterministic_unsupported(
+            prefill=prefill,
+            # only prefill limits the dtypes
+            q_dtype=q.dtype if prefill else None,
+            kv_dtypes=(k.dtype, v.dtype) if prefill else (),
+            shuffled_kv_cache=shuffled_kv_cache,
+            backend=backend,
+            bidirectional_query_block=bidirectional_query_block,
+            position_biases=alibi_slopes is not None or qq_bias is not None,
+        )
+        if unsupported:
             raise NotImplementedError(
-                "unified_attention(deterministic=True) is verified on "
-                f"{', '.join(_DETERMINISTIC_ARCHS)} only, got {DEVICE_ARCH}"
+                "unified_attention(deterministic=True) does not support: "
+                + "; ".join(unsupported)
             )
+        if prefill:
+            backend = "triton"
         # Only the heuristics read max_seqlen_k; pin it so that a config keyed
         # on it cannot follow the batch.
         max_seqlen_k = _DETERMINISTIC_MAX_SEQLEN_K

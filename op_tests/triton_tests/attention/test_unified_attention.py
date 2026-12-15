@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import functools
 import os
 import random
 import sys
@@ -3799,6 +3800,14 @@ def test_triton_unified_attn_deterministic_supported(monkeypatch) -> None:
         monkeypatch.setattr(ua, "DEVICE_ARCH", arch)
         assert ua.unified_attention_deterministic_supported() is decode
         assert ua.unified_attention_deterministic_supported(prefill=True) is prefill
+    # the helper checks what the call checks
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx950")
+    supported = ua.unified_attention_deterministic_supported
+    assert supported(prefill=True, q_dtype=torch.bfloat16, backend="Triton")
+    assert not supported(prefill=True, kv_cache_dtype=e4m3_dtype)
+    assert not supported(prefill=True, shuffled_kv_cache=True)
+    assert not supported(prefill=True, backend="gluon")
+    assert supported(kv_cache_dtype=e4m3_dtype)  # decode takes fp8 KV
 
 
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
@@ -3813,6 +3822,35 @@ def test_triton_unified_attn_deterministic_extend_rejects_position_biases() -> N
         _call_deterministic_extend(
             alibi_slopes=torch.ones(8, dtype=torch.float32, device="cuda")
         )
+    with pytest.raises(NotImplementedError, match="alibi_slopes and qq_bias"):
+        _call_deterministic_extend(
+            qq_bias=torch.zeros(4, 4, dtype=torch.float32, device="cuda")
+        )
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+def test_triton_unified_attn_deterministic_extend_backend_name_any_case() -> None:
+    _call_deterministic_extend(backend="TRITON")
+    with pytest.raises(NotImplementedError, match="Triton backend"):
+        _call_deterministic_extend(backend="GLUON")
+
+
+def test_triton_unified_attn_deterministic_prefill_config_is_pinned() -> None:
+    """The deterministic prefill schedule defines the deterministic output: a retune
+    of it changes the bits, so it must change here on purpose."""
+    from aiter.ops.triton.utils.unified_attention_utils import _load
+
+    table, axes, _ = _load("attn_2d_deterministic", "triton", "gfx950")
+    assert table == {
+        "any": {
+            "BLOCK_M": 128,
+            "TILE_SIZE": 64,
+            "SPLIT_UNMASKED_LOOP": False,
+            "num_warps": 4,
+            "num_stages": 2,
+        }
+    }
+    assert tuple(axes) == ("D",)
 
 
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
@@ -3845,6 +3883,125 @@ def test_triton_unified_attn_deterministic_prefill_negative_scores(key_value) ->
 
 
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@torch.inference_mode()
+def test_triton_unified_attn_deterministic_one_token_row_per_path() -> None:
+    """A one-token row has the same bits in every decode-only batch, and the same
+    bits in every batch that also holds a prefill row (max_seqlen_q > 1, the
+    prefill schedule). The two paths may differ from each other (docstring)."""
+    device, block_size, kv_len = "cuda", 16, 600
+    num_blocks = 4 * ((kv_len + block_size - 1) // block_size)
+    torch.manual_seed(0)
+    key_cache = torch.randn(
+        num_blocks, block_size, 8, 64, dtype=torch.bfloat16, device=device
+    )
+    value_cache = torch.randn_like(key_cache)
+    per_seq = num_blocks // 4
+    tables = [
+        torch.arange(i * per_seq, (i + 1) * per_seq, dtype=torch.int32, device=device)
+        for i in range(4)
+    ]
+    row = torch.randn(1, 64, 64, dtype=torch.bfloat16, device=device)
+    mate1 = torch.randn(1, 64, 64, dtype=torch.bfloat16, device=device)
+    prefill = torch.randn(512, 64, 64, dtype=torch.bfloat16, device=device)
+    window = (-1, -1)
+
+    def run(parts, min_seqlen_q):
+        out = _prefill_batch(
+            parts, key_cache, value_cache, window, None, min_seqlen_q=min_seqlen_q
+        )
+        return out[0]
+
+    decode_alone = run([(row, kv_len, tables[0])], 1)
+    decode_mates = run([(row, kv_len, tables[0]), (mate1, 300, tables[1])], 1)
+    assert _same_bits(decode_alone, decode_mates)
+    mixed_a = run([(row, kv_len, tables[0]), (prefill, 512, tables[2])], 2)
+    mixed_b = run(
+        [
+            (row, kv_len, tables[0]),
+            (mate1, 300, tables[1]),
+            (prefill[:37], 37, tables[3]),
+        ],
+        2,
+    )
+    assert _same_bits(mixed_a, mixed_b)
+    torch.testing.assert_close(mixed_a, decode_alone, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("deterministic", [True, False])
+@torch.inference_mode()
+def test_triton_unified_attn_nan_in_unused_page_slots(deterministic) -> None:
+    """Keys past the sequence end get zero weight, but 0 * NaN is NaN: NaN in the
+    unused slots of the last page must not reach the output, also when the page is
+    as wide as the tile (64), where the key loads need no mask."""
+    device, block_size, kv_len = "cuda", 64, 100  # the last page holds 36 tokens
+    torch.manual_seed(0)
+    key_cache = torch.randn(4, block_size, 8, 64, dtype=torch.bfloat16, device=device)
+    value_cache = torch.randn_like(key_cache)
+    blocks = torch.arange(4, dtype=torch.int32, device=device)
+    query = torch.randn(kv_len, 64, 64, dtype=torch.bfloat16, device=device)
+    # the Triton kernels (the default path on gfx950 would run Gluon)
+    run = functools.partial(
+        _prefill_batch,
+        [(query, kv_len, blocks)],
+        window_size=(-1, -1),
+        sinks=None,
+        deterministic=deterministic,
+        backend="triton",
+    )
+    clean = run(key_cache=key_cache, value_cache=value_cache)[0]
+    key_cache[1, kv_len - block_size :] = float("nan")
+    value_cache[1, kv_len - block_size :] = float("nan")
+    dirty = run(key_cache=key_cache, value_cache=value_cache)[0]
+    assert not dirty.isnan().any()
+    assert _same_bits(dirty, clean)
+
+
+@pytest.mark.parametrize("decode", [False, True])
+@torch.inference_mode()
+def test_triton_unified_attn_window_without_sinks_negative_scores(decode) -> None:
+    """The default path (deterministic=False) with a 128-token window and no sinks,
+    on rows whose visible scores are all negative: a fully masked tile must not move
+    the softmax state there either. Prefill runs the 2d kernel; decode over a long
+    context the split-KV kernel. Compared with the reference."""
+    device, block_size, sliding_window = "cuda", 16, 128
+    kv_len = 4096 if decode else 193
+    q_len = 1 if decode else kv_len
+    num_blocks = kv_len // block_size + 1
+    torch.manual_seed(0)
+    query = torch.ones(q_len, 64, 64, dtype=torch.bfloat16, device=device)
+    key_cache = torch.full(
+        (num_blocks, block_size, 8, 64), -0.5, dtype=torch.bfloat16, device=device
+    )
+    key_cache += 0.01 * torch.randn_like(key_cache)
+    value_cache = torch.randn_like(key_cache)
+    blocks = torch.arange(num_blocks, dtype=torch.int32, device=device)
+    out = _prefill_batch(
+        [(query, kv_len, blocks)],
+        key_cache,
+        value_cache,
+        (sliding_window - 1, 0),
+        None,
+        deterministic=False,
+        min_seqlen_q=1,
+        backend="triton",
+    )[0]
+    ref = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=[q_len],
+        kv_lens=[kv_len],
+        block_tables=blocks[None, :],
+        scale=64**-0.5,
+        out_dtype=torch.bfloat16,
+        sliding_window=sliding_window,
+    )
+    assert not out.isnan().any()
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
 def test_triton_unified_attn_deterministic_extend_rejects_unverified_dtypes() -> None:
     kv8 = torch.empty(4, 16, 8, 64, dtype=torch.bfloat16, device="cuda").to(e4m3_dtype)
     with pytest.raises(NotImplementedError, match="bf16"):
@@ -3858,8 +4015,18 @@ def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
     return torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
-def _prefill_batch(parts, key_cache, value_cache, window_size, sinks):
-    """One extend per part: (q rows, kv_len, block-table row); max_seqlen_q >= 2."""
+def _prefill_batch(
+    parts,
+    key_cache,
+    value_cache,
+    window_size,
+    sinks,
+    deterministic=True,
+    min_seqlen_q=2,
+    backend=None,
+):
+    """One extend per part: (q rows, kv_len, block-table row). max_seqlen_q is at
+    least min_seqlen_q: 2 runs an extend batch, 1 lets one-token parts run as decode."""
     device = key_cache.device
     lens = [q.shape[0] for q, _, _ in parts]
     cu = torch.tensor([0] + lens, dtype=torch.int32, device=device).cumsum(0)
@@ -3879,7 +4046,7 @@ def _prefill_batch(parts, key_cache, value_cache, window_size, sinks):
         seqused_k=torch.tensor(
             [n for _, n, _ in parts], dtype=torch.int32, device=device
         ),
-        max_seqlen_q=max(2, max(lens)),
+        max_seqlen_q=max(min_seqlen_q, max(lens)),
         max_seqlen_k=max(n for _, n, _ in parts),
         softmax_scale=query.shape[-1] ** -0.5,
         causal=True,
@@ -3890,7 +4057,8 @@ def _prefill_batch(parts, key_cache, value_cache, window_size, sinks):
         k_descale=None,
         v_descale=None,
         sinks=sinks,
-        deterministic=True,
+        deterministic=deterministic,
+        backend=backend,
     )
     return output.split(lens)
 

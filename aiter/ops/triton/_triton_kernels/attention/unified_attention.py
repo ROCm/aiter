@@ -320,6 +320,21 @@ class KVLoader:
         return mask
 
     @triton.jit
+    def value_mask(self, seq_offset, tile_mask, MASKED: tl.constexpr):
+        # In the unsplit kernel, V past the sequence end loads as 0: its weight is 0,
+        # but 0 * NaN from an unused page slot would still reach the output. The
+        # split-KV kernel keeps the key mask: with this one, Triton hits an LLVM
+        # assertion when it compiles some of its variants.
+        mask = tile_mask
+        if (
+            MASKED
+            and not self.cfg.SHUFFLED_KV_CACHE
+            and self.cfg.NUM_SEGMENTS_PER_SEQ == 1
+        ):
+            mask = seq_offset < self.max_seq_prefix_len
+        return mask
+
+    @triton.jit
     def slot_start(self, j):
         cfg = self.cfg
         return j * cfg.TILE_SIZE + tl.arange(0, cfg.NUM_SLOTS) * cfg.SLOT_SIZE
@@ -930,7 +945,12 @@ def attention_loop(
         block_idx = kv_loader.block_ids(j, seq_offset)
         tile_mask = kv_loader.tile_mask(seq_offset, MASKED)
         k_load = kv_loader.prepare_k_load(j, seq_offset, block_idx, tile_mask)
-        v_load = kv_loader.prepare_v_load(j, seq_offset, block_idx, tile_mask)
+        v_load = kv_loader.prepare_v_load(
+            j,
+            seq_offset,
+            block_idx,
+            kv_loader.value_mask(seq_offset, tile_mask, MASKED),
+        )
         K = kv_loader.load_k(k_load, pgm.q.dtype)
         V = kv_loader.load_v(v_load, pgm.q.dtype)
         # position-only, so it can overlap the QK dot
