@@ -54,8 +54,26 @@ inline int num_splits_heuristic_ck(int batch_nheads_mblocks, int num_SMs, int ma
     return 1;
 }
 
-inline int override_num_splits_if_necessary(
-    int batch, int nhead, int max_seqlen_q, int hdim_v, float p_drop, int num_splits)
+// CK gives each split ceil(num_n_blocks / num_splits) KV tiles, so a count that does not lower
+// that only adds empty splits. Drop those.
+inline int clamp_num_splits_to_kv_tiles(int num_splits, int num_n_blocks)
+{
+    auto ceildiv = [](int a, int b) { return (a + b - 1) / b; };
+    int n        = std::max(1, std::min(num_splits, num_n_blocks));
+    while(n > 1 && ceildiv(num_n_blocks, n) == ceildiv(num_n_blocks, n - 1))
+    {
+        --n;
+    }
+    return n;
+}
+
+inline int override_num_splits_if_necessary(int batch,
+                                            int nhead,
+                                            int max_seqlen_q,
+                                            int max_seqlen_k,
+                                            int hdim_v,
+                                            float p_drop,
+                                            int num_splits)
 {
     int device;
     auto status = hipGetDevice(&device);
@@ -67,15 +85,21 @@ inline int override_num_splits_if_necessary(
     if(status != hipSuccess)
         return num_splits;
 
-    // TODO - tile size should match the TileFmhaShape, hardcode for now. This is the q-tile of
-    // the gfx9 split-KV instances: 32 rows for head dim 32, 64 rows for head dims 64-256.
+    // TODO - tile size should match the TileFmhaShape, hardcode for now. These are the q-tile
+    // (kM0) and the KV tile (kN0) of the gfx9 split-KV instances: kM0 is 32 rows for head dim
+    // 32 and 64 for head dims 64-256, kN0 is 64 for head dims up to 64 and 128 above.
     const int kM0 = hdim_v <= 32 ? 32 : 64;
+    const int kN0 = hdim_v <= 64 ? 64 : 128;
 
     const int num_m_blocks = (max_seqlen_q + kM0 - 1) / kM0;
+    const int num_n_blocks = (max_seqlen_k + kN0 - 1) / kN0;
 
     if(num_splits < 1 && p_drop == 0.0f)
-        return num_splits_heuristic_ck(
+    {
+        const int fill_splits = num_splits_heuristic_ck(
             batch * nhead * num_m_blocks, props.multiProcessorCount * 2, 128);
+        return clamp_num_splits_to_kv_tiles(fill_splits, num_n_blocks);
+    }
 
     return num_splits;
 }

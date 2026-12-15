@@ -842,11 +842,24 @@ def test_flash_attn_varlen_func_paged_kv(
 
 
 def ck_splitkv_q_tile(d):
-    """q rows per workgroup of the gfx9 split-KV instance, as kM0 in mha_common.h."""
     return 32 if d <= 32 else 64
 
 
-def ck_splitkv_num_splits_ref(batch, nheads, max_seqlen_q, d, num_sms, max_splits=128):
+def ck_splitkv_kv_tile(d):
+    return 64 if d <= 64 else 128
+
+
+def clamp_num_splits_to_kv_tiles(num_splits, num_n_blocks):
+    """Python mirror of clamp_num_splits_to_kv_tiles in csrc/include/mha_common.h."""
+    n = max(1, min(num_splits, num_n_blocks))
+    while n > 1 and -(-num_n_blocks // n) == -(-num_n_blocks // (n - 1)):
+        n -= 1
+    return n
+
+
+def ck_splitkv_num_splits_ref(
+    batch, nheads, max_seqlen_q, max_seqlen_k, d, num_sms, max_splits=128
+):
     """Python mirror of override_num_splits_if_necessary in csrc/include/mha_common.h.
 
     It mirrors the C++ so that the expected split count follows the device's CU count. The
@@ -854,6 +867,7 @@ def ck_splitkv_num_splits_ref(batch, nheads, max_seqlen_q, d, num_sms, max_split
     behind a kernel that is wrong in the same way.
     """
     num_m_blocks = -(-max_seqlen_q // ck_splitkv_q_tile(d))
+    num_n_blocks = -(-max_seqlen_k // ck_splitkv_kv_tile(d))
     batch_nheads_mblocks = batch * nheads * num_m_blocks
     if batch_nheads_mblocks >= 0.8 * num_sms:
         return 1
@@ -863,14 +877,12 @@ def ck_splitkv_num_splits_ref(batch, nheads, max_seqlen_q, d, num_sms, max_split
         waves = batch_nheads_mblocks * n / num_sms
         eff.append(waves / math.ceil(waves))
     best = max(eff)
-    for n in range(1, max_splits + 1):
-        if eff[n - 1] >= 0.85 * best:
-            return n
-    return 1
+    fill_splits = next(n for n in range(1, max_splits + 1) if eff[n - 1] >= 0.85 * best)
+    return clamp_num_splits_to_kv_tiles(fill_splits, num_n_blocks)
 
 
 # seqlens_q, seqlens_k, nheads, nheads_k, d, causal, splits
-# splits: the shape cannot fill the device, so the KV must be split.
+# splits: the shape cannot fill the device and has several KV tiles, so the KV must be split.
 # The first grid dimension is splits * q-tiles, with q-tiles from ck_splitkv_q_tile.
 PAGED_KV_SPLIT_SHAPES = [
     ([1], [5184], 8, 8, 128, False, True),  # decode, far from filling the device
@@ -884,7 +896,11 @@ PAGED_KV_SPLIT_SHAPES = [
     ([1] * 16, [5184] * 16, 8, 8, 32, False, True),
     ([1] * 4, [16, 300, 5184, 129], 8, 8, 128, False, True),  # mixed KV lengths
     ([1, 16, 32], [2048] * 3, 8, 8, 128, True, True),  # causal, mixed q lengths
-    ([1], [16], 8, 8, 128, False, True),  # more splits than KV tiles: empty splits
+    ([1], [16], 8, 8, 128, False, False),  # one KV tile: nothing to split
+    ([1], [256], 8, 8, 128, False, True),  # short KV: capped by the KV tiles
+    ([1] * 8, [256] * 8, 32, 8, 128, False, True),
+    ([1] * 8, [1024] * 8, 32, 8, 128, False, True),  # clamped to fewer splits
+    ([1], [256], 8, 8, 32, False, True),
     ([16] * 16, [512] * 16, 32, 8, 128, False, False),  # fills the device: no split
 ]
 
@@ -982,7 +998,9 @@ def test_flash_attn_varlen_func_paged_kv_num_splits(
 
     device = torch.cuda.current_device()  # the C++ asks hipGetDevice for the CU count
     num_sms = 2 * torch.cuda.get_device_properties(device).multi_processor_count
-    expected = ck_splitkv_num_splits_ref(batch, nheads, max(seqlens_q), d, num_sms)
+    expected = ck_splitkv_num_splits_ref(
+        batch, nheads, max(seqlens_q), max(seqlens_k), d, num_sms
+    )
     q_tiles = -(-max(seqlens_q) // ck_splitkv_q_tile(d))
     assert (
         expected > 1
