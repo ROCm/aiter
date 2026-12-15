@@ -1787,7 +1787,7 @@ _A4W4_DIGEST_LARGE_MTPRS = {
     "v41_flash_ep2": (8192, 16384),
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "8f2f7ad3b414753f4828b855a6e47824f2251e419d2bb7315e0543f1435c289e",
+    "v4_pro_ep8": "a76b994a73e1fc8a940bba4f30fd3fccdf7488be25f15977c0365aba3cc85e7d",
     "v41_flash_ep8": "c96922441647d3128d9e249236c802f478279a7da331ea873f47aa5d3b1eb48d",
     "v41_flash_ep4": "0b70fb3eb45b2b8ae707240bfe37fb630ddccdb79d135c998ef39ca7af8f8130",
     "v41_flash_ep2": "33f3d469fa5c059ce6cffc285e4a2adf967fc55e05c737fc4111a78fd84f90da",

@@ -2959,20 +2959,8 @@ def _tune_a4w4_small(
         return _tune_v41_flash_ep4_a4w4_small(config, bucket)
     if layout == V41_FLASH_EP2_LAYOUT:
         return _tune_v41_flash_ep2_a4w4_small(config, bucket)
-    if layout == V4_PRO_EP8_LAYOUT:
-        return _tune_a4w4_v4_pro_small(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_small(config, bucket)
-    return config
-
-
-def _tune_a4w4_v4_pro_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """A4W4 small-input kernel of EP8 DeepSeek-V4-Pro, measured on gfx950 (8 ranks, MTPR 512, routes suite)."""
-    # The EP8 V4.1-Flash tune (same rank / expert geometry) with its launch protocol.
-    config = _tune_v41_flash_ep8_small(config, bucket)
-    if bucket == 1:
-        # Cached W1 (measured +2-3%).
-        config = replace(config, stage1=replace(config.stage1, b_nt=0))
     return config
 
 
@@ -3090,7 +3078,9 @@ def _fused_config(
             config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
         elif layout == K26_EP8_LAYOUT:
             config = _with_bucket_knobs(config, _K26_EP8_SMALL_KNOBS.get(bucket))
-    elif layout == V4_PRO_EP8_LAYOUT and quant == "a8w4":
+    elif layout == V4_PRO_EP8_LAYOUT:
+        # A4W4 takes the A8W4 tune too (outputs equal bit for bit to its former EP8 V4.1-Flash tune; measured on
+        # gfx950 at MTPR 512: geomean 0.94x the time, zipf 512 tokens 0.74x).
         config = _with_bucket_knobs(
             _tune_v41_flash_ep8_small(config, bucket),
             _V4_PRO_EP8_SMALL_KNOBS.get(bucket),
@@ -3103,7 +3093,7 @@ def _fused_config(
         )
     elif layout == M31_EP4_LAYOUT:
         config = _tune_m31_ep4_small(config, bucket)
-    if quant == "a4w4":
+    if quant == "a4w4" and layout != V4_PRO_EP8_LAYOUT:
         config = _tune_a4w4_small(config, layout, bucket)
     elif layout == V41_FLASH_EP8_LAYOUT:
         config = _tune_v41_flash_ep8_a8w4_small(config, bucket)
