@@ -116,7 +116,8 @@ class Stage2ScatterContext:
     stage1_gemm1: object = None
     # Prepared local FP8 shared FFNs: gate/up in S1F, down beside GEMM2.
     shared_experts: object = None
-    # The recipe's swiglu_limit (0: unclamped) the fused shared gate/up applies.
+    # The swiglu_limit (0: unclamped) the fused shared gate/up applies
+    # (recipe.compute.shared_gate_up()); its activation follows the recipe.
     shared_swiglu_limit: float = 0.0
 
     def __post_init__(self):

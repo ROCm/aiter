@@ -134,10 +134,11 @@ def make_megakernel(
     ``sh_a2``, ``sh_a2_scale``, ``sh_out`` (any pointer without them), and
     ``stream``.
 
-    ``shared_experts``: ``(experts, inter_dim[, swiglu_limit[, tile]])`` of
-    local MXFP8 SiLU shared FFNs (SharedExperts' layout, ``tokens`` rows each)
+    ``shared_experts``: ``(experts, inter_dim[, swiglu_limit[, tile[, swiglu_oai]]])``
+    of local MXFP8 SiLU (or SwiGLU-OAI) shared FFNs (SharedExperts' layout, ``tokens`` rows each)
     the kernel runs and adds to its output (megakernel.shared); ``()`` for none.
-    A positive ``swiglu_limit`` clamps the shared gate/up (compile-time); ``tile``
+    A positive ``swiglu_limit`` clamps the shared gate/up (compile-time) and
+    ``swiglu_oai`` makes its activation SwiGLU-OAI (limit required); ``tile``
     is the shared GEMMs' (tile_m, tile_n, tile_k, num_buffers, m_warp),
     shared.shared_tile by default. The host's control tensor then holds
     shared.shared_ctl_words past the route stamps.
@@ -254,8 +255,7 @@ def make_megakernel(
         NPOS2 = lay_s["npos"]
         SEG_COLS = int(seg_cols)
         if SEG_COLS not in (3, 4) or (
-            SEG_COLS == 3
-            and (3 * NPOS2 % (16 * WAVE) or npes * EPR >= 1 << 15)
+            SEG_COLS == 3 and (3 * NPOS2 % (16 * WAVE) or npes * EPR >= 1 << 15)
         ):
             raise ValueError(f"seg_cols={SEG_COLS} does not fit {npes * EPR} positions")
         RBK = s1f_block_runs(max_tok_per_rank)
@@ -320,6 +320,7 @@ def make_megakernel(
     # Shared experts' counters (megakernel.shared) past the route stamps.
     SE, SI = (int(v) for v in shared_experts[:2]) if shared_experts else (0, 0)
     SH_LIMIT = float(shared_experts[2]) if len(shared_experts or ()) > 2 else 0.0
+    SH_OAI = bool(shared_experts[4]) if len(shared_experts or ()) > 4 else False
     SH_TILE = (
         tuple(int(v) for v in shared_experts[3])
         if len(shared_experts or ()) > 3
@@ -673,6 +674,7 @@ def make_megakernel(
                 lds_holder=lds_holder,
                 tile=SH_TILE,
                 swiglu_limit=SH_LIMIT,
+                swiglu_oai=SH_OAI,
             )
             sh_sfx += f"c{shared.SH_CTAS}"
             ARENA_LDS = max(ARENA_LDS, sh_arena)

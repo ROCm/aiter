@@ -206,7 +206,7 @@ class MegaKernel:
 
     def _launcher(self, stage1_act, placed=(0, 1, 0, 1), shared=()):
         """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
-        tile), or (). A tile that does not fit the CU's LDS beside this
+        tile, swiglu_oai), or (). A tile that does not fit the CU's LDS beside this
         kernel's arena falls back to the first of ``SH_FALLBACK_TILES`` that
         does."""
         key = (stage1_act, placed, shared, self._rung)
@@ -216,7 +216,9 @@ class MegaKernel:
             for i, tile in enumerate(tiles):
                 try:
                     self._launches[key] = self._build(
-                        stage1_act, placed, (*shared[:3], tile) if shared else ()
+                        stage1_act,
+                        placed,
+                        (*shared[:3], tile, *shared[4:]) if shared else (),
                     )
                     break
                 except ValueError as err:
@@ -477,11 +479,13 @@ class MegaKernel:
                     f"over this step's {tokens} tokens, got {n_sh} over {m_sh}"
                 )
             inter = int(se.a2.shape[-1])
+            sh_limit, sh_oai = self.config.recipe.compute.shared_gate_up()
             shared = (
                 int(n_sh),
                 inter,
-                float(self.config.recipe.compute.swiglu_limit),
+                sh_limit,
                 self._shared_tile(self.config.hidden_dim, inter, tokens),
+                sh_oai,
             )
             sh_ptrs = [
                 t.data_ptr()

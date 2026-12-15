@@ -138,6 +138,17 @@ class ExpertComputeConfig:
                 f"activation={self.activation}"
             )
 
+    def shared_gate_up(self) -> tuple:
+        """(swiglu_limit, swiglu_oai) the fused FP8 shared gate/up epilogue
+        takes: it follows the routed activation. Swiglu is SwiGLU-OAI
+        (``gate * sigmoid(1.702 * gate) * (up + 1)``, MiniMax-M3.1's) clamped
+        at the recipe's limit, 7.0 if it names none, as the routed stage 1
+        does. Every other activation keeps the SiLU, clamped only when the
+        recipe's limit is positive."""
+        if self.activation == ActivationType.Swiglu:
+            return float(self.swiglu_limit or 7.0), True
+        return float(self.swiglu_limit), False
+
 
 @dataclass(frozen=True)
 class MegaMoERecipe:

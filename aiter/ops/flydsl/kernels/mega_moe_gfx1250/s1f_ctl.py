@@ -740,6 +740,7 @@ class _Stage1Fusion:
         placed=(0, 1),
         shared_up=(),
         shared_swiglu_limit=0.0,
+        shared_swiglu_oai=False,
     ):
         from .s1f_stage1 import make_s1f_stage1, s1f_domain_queues_fit
 
@@ -766,6 +767,7 @@ class _Stage1Fusion:
             placed,
             shared_up,
             shared_swiglu_limit,
+            shared_swiglu_oai,
         )
         launch = self.launches.get(key)
         if launch is None:
@@ -810,6 +812,7 @@ class _Stage1Fusion:
                 loc_group=placed[1],
                 shared_up=shared_up,
                 shared_swiglu_limit=shared_swiglu_limit,
+                shared_swiglu_oai=shared_swiglu_oai,
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch
@@ -1185,6 +1188,10 @@ class _Stage1Fusion:
             ),
             shared_swiglu_limit=(
                 float(shared_swiglu_limit) if shared_experts is not None else 0.0
+            ),
+            shared_swiglu_oai=(
+                shared_experts is not None
+                and self.d.config.recipe.compute.shared_gate_up()[1]
             ),
         )
         self._run(launch, launch_args(align_m, loc))
