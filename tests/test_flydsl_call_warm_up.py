@@ -239,3 +239,57 @@ def test_an_instance_warms_up_at_its_first_launch_that_misses(warming, entry_nam
     assert signature is warming[0]
     assert op.forward(miss=True) is signature  # settled once per instance
     assert len(warming) == 1
+
+
+def _signature():
+    from aiter.aot.flydsl.call_signature import CallSignature
+
+    return CallSignature("an_entry", "a_module", (), 8, (), 16)
+
+
+def test_a_replay_slot_that_does_not_come_free_in_time_is_not_taken(
+    tmp_path, monkeypatch
+):
+    """No replay beside the others once the deadline passed."""
+    import fcntl
+    import time
+
+    from aiter.aot.flydsl import aot_warm_up
+
+    monkeypatch.setenv(aot_warm_up._JOBS_ENV, "100000")  # one slot
+    with open(tmp_path / "slot0.lock", "a") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        with aot_warm_up.replay_slot(tmp_path, time.time() + 0.3) as held:
+            assert held is False
+    with aot_warm_up.replay_slot(tmp_path, time.time() + 0.3) as held:
+        assert held is True
+
+
+@pytest.mark.parametrize("slot", [False, True])
+def test_one_deadline_bounds_the_slot_wait_and_the_replay(tmp_path, monkeypatch, slot):
+    import contextlib
+    import time
+
+    from aiter.aot.flydsl import aot_warm_up, call_warm_up
+
+    @contextlib.contextmanager
+    def replay_slot(directory, deadline):
+        yield slot
+
+    timeouts = []
+
+    def run_replay(*args, timeout=None, **kwargs):
+        timeouts.append(timeout)
+        return 1, 0.0, ["replay"], tmp_path / "log"
+
+    monkeypatch.setattr(aot_warm_up, "replay_slot", replay_slot)
+    monkeypatch.setattr(aot_warm_up, "run_replay", run_replay)
+    monkeypatch.setattr(aot_warm_up, "replay_deps", lambda *a, **k: {})
+    deadline = time.time() + 100
+    outcome = call_warm_up._replay_process(
+        _signature(), tmp_path / "call-x.done", "gfx950", 256, deadline
+    )
+    if slot:
+        assert outcome == aot_warm_up.FAILED and 99 < timeouts[0] <= 100
+    else:
+        assert outcome == aot_warm_up.SKIPPED and timeouts == []

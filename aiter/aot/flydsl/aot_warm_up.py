@@ -477,14 +477,17 @@ def _workers() -> int:
 
 
 @contextlib.contextmanager
-def replay_slot(directory: Path):
+def replay_slot(directory: Path, deadline: float | None = None):
     """Hold one of the directory's call-replay slots (as many as fit, with
-    their workers, in half of the CPUs); after the timeout, run without one."""
+    their workers, in half of the CPUs). Yields whether one is held: False
+    once ``deadline`` (default: the timeout from now) passed without one."""
     try:
         cpus = len(os.sched_getaffinity(0))
     except AttributeError:  # not on this platform
         cpus = os.cpu_count() or 1
-    count, deadline = max(1, (cpus // 2) // _workers()), time.time() + _timeout()
+    count = max(1, (cpus // 2) // _workers())
+    if deadline is None:
+        deadline = time.time() + _timeout()
     with contextlib.ExitStack() as held:
         files = [
             held.enter_context(open(directory / f"slot{i}.lock", "a"))
@@ -497,16 +500,12 @@ def replay_slot(directory: Path):
                 except BlockingIOError:
                     continue
                 try:
-                    yield
+                    yield True
                 finally:
                     fcntl.flock(f, fcntl.LOCK_UN)
                 return
             if time.time() >= deadline:
-                logger.warning(
-                    f"FlyDSL AOT warm-up: no replay slot of {directory} came "
-                    f"free; replaying beside {count} others"
-                )
-                yield
+                yield False
                 return
             time.sleep(_LOCK_POLL_SECONDS)
 
@@ -857,10 +856,12 @@ def run_replay(
     workers: int | None = None,
     config: dict | None = None,
     extra: tuple = (),
+    timeout: float | None = None,
 ) -> tuple:
     """Run the replay of ``module_name`` for the device, its output in
-    ``log``; ``extra`` are more arguments. Returns (exit status or what else
-    ended it, seconds, command, log)."""
+    ``log``; ``extra`` are more arguments. It is ended after ``timeout``
+    seconds (default ``AITER_FLYDSL_AOT_WARM_UP_TIMEOUT``). Returns (exit
+    status or what else ended it, seconds, command, log)."""
     from aiter.aot.flydsl.common import replay_env
 
     from .aot_cache import cache_root
@@ -885,7 +886,7 @@ def run_replay(
     # every export in the replay would refuse to compile.
     env.pop("FLYDSL_RUNTIME_RUN_ONLY", None)
     started = time.time()
-    timeout = _timeout()
+    timeout = _timeout() if timeout is None else max(1.0, timeout)
     logger.info(f"FlyDSL AOT warm-up: {shlex.join(command)}")
     with open(log, "w") as out:
         out.write(f"$ {shlex.join(command)}\n")

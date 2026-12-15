@@ -590,15 +590,18 @@ def warm_up_signature(signature: CallSignature) -> str | None:
 
 
 def _replay(signature: CallSignature, stamp: Path, arch: str, cu: int) -> str:
-    """Run the replay unless another process runs it; then wait for that."""
+    """Run the replay unless another process runs it; then wait for that.
+    One deadline, ``AITER_FLYDSL_AOT_WARM_UP_TIMEOUT`` from now, bounds the
+    wait for the lock, the wait for a replay slot and the replay together."""
     from . import aot_warm_up
 
     since = time.time()
+    deadline = since + aot_warm_up._timeout()
     while True:
         with aot_warm_up.stamp_lock(stamp, wait=False) as mine:
             if mine:
                 stamped = aot_warm_up._stamped(stamp, since=since)
-                return stamped or _replay_process(signature, stamp, arch, cu)
+                return stamped or _replay_process(signature, stamp, arch, cu, deadline)
         with aot_warm_up.stamp_lock(stamp, wait=True, since=since) as locked:
             stamped = aot_warm_up._stamped(stamp, since=since)
             if stamped:
@@ -612,9 +615,12 @@ def _replay(signature: CallSignature, stamp: Path, arch: str, cu: int) -> str:
                 time.sleep(0.2)  # ended without a stamp this process can take
 
 
-def _replay_process(signature: CallSignature, stamp: Path, arch: str, cu: int):
-    """Replay ``signature`` in a process of its own (its lock held) and
-    stamp what the process answered."""
+def _replay_process(
+    signature: CallSignature, stamp: Path, arch: str, cu: int, deadline: float
+):
+    """Replay ``signature`` in a process of its own (its lock held), ended at
+    ``deadline``, and stamp what the process answered. ``SKIPPED`` if no
+    replay slot came free before the deadline (nothing is stamped)."""
     from . import aot_warm_up
 
     tag = f"{os.getpid()}.{threading.get_ident()}"
@@ -626,7 +632,12 @@ def _replay_process(signature: CallSignature, stamp: Path, arch: str, cu: int):
     results = stamp.with_suffix(f".results{tag}")
     results.unlink(missing_ok=True)
     try:
-        with aot_warm_up.replay_slot(stamp.parent):
+        with aot_warm_up.replay_slot(stamp.parent, deadline) as slot:
+            if not slot:
+                return aot_warm_up._skipped(
+                    f"{signature.entry} {signature.digest()}",
+                    f"no replay slot of {stamp.parent} came free in time",
+                )
             code, took, command, log = aot_warm_up.run_replay(
                 REPLAY_MODULE,
                 arch,
@@ -634,6 +645,7 @@ def _replay_process(signature: CallSignature, stamp: Path, arch: str, cu: int):
                 stamp.with_suffix(".log"),
                 workers=aot_warm_up._workers(),
                 extra=("--results", str(results), "--spec", str(spec)),
+                timeout=deadline - time.time(),
             )
         try:
             answer = json.loads(results.read_text()).get(str(spec)) or {}
