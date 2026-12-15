@@ -58,3 +58,31 @@ def test_a_replay_records_the_tables_it_looks_up_and_no_other_process_pays():
     finally:
         AITER_CONFIGS.__dict__.pop("get_config_file", None)
         AITER_CONFIGS.__dict__.pop("_replay_reads", None)
+
+
+def test_a_triton_launch_in_a_call_replay_does_nothing():
+    """So the FlyDSL launches after a Triton op in the same call are reached."""
+    import torch
+    import triton
+    import triton.language as tl
+
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    @triton.jit
+    def fill(out_ptr, n, BLOCK: tl.constexpr):
+        offsets = tl.arange(0, BLOCK)
+        tl.store(out_ptr + offsets, 1.0, mask=offsets < n)
+
+    with dry_run("gfx950", 256, skip_triton=True):
+        out = torch.empty(16, device="cuda")
+        assert fill[(1,)](out, 16, BLOCK=16) is None
+        assert out.shape == (16,)
+
+
+def test_a_call_that_reaches_triton_s_driver_fails_its_replay():
+    """Not a silent success with the FlyDSL launches after it unnamed."""
+    from aiter.aot.flydsl import call_replay
+    from aiter.aot.flydsl.dry_run import OtherBackend
+
+    error = OtherBackend("Triton launcher is outside the FlyDSL AOT dry run")
+    assert call_replay._verdict(error) == call_replay._FAILED

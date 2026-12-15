@@ -283,7 +283,6 @@ def _run(signature, m) -> None:
 
 
 _REFUSED = "refused"  # the runtime refuses this M
-_OTHER_BACKEND = "other backend"  # a launch the dry run does not follow
 _FAILED = "failed"  # the replay itself broke
 # Built-in errors aiter's host code raises for a call it does not take: a
 # skip of that M. The same types raised anywhere else (FakeTensor limits,
@@ -306,11 +305,13 @@ def _verdict(error: BaseException) -> str:
 
     from aiter.aot.flydsl.dry_run import GpuRuntimeReached, OtherBackend
 
-    if isinstance(error, OtherBackend):
-        return _OTHER_BACKEND
     if isinstance(
         error,
         (
+            # Triton's launches do nothing in a call replay (skip_triton): one
+            # that still reaches its driver ended the call before the FlyDSL
+            # launches after it, which would go unnamed.
+            OtherBackend,
             GpuRuntimeReached,
             fake_tensor.DataDependentOutputException,
             fake_tensor.DynamicOutputShapeException,
@@ -380,23 +381,28 @@ def _replay_point(m=None, only=None, share=None) -> dict:
             contextlib.ExitStack() as stack,
         ):
             stack.enter_context(
-                dry_run(_ARCH, _CU, name=device.get("name"), python_ops=True)
+                dry_run(
+                    _ARCH,
+                    _CU,
+                    name=device.get("name"),
+                    python_ops=True,
+                    skip_triton=True,
+                )
             )
             if _ENTRY.context:
                 stack.enter_context(resolve(_ENTRY.context)())
             _run_each_answer(signature, m)
     except Exception as error:  # noqa: BLE001  judged by its verdict
         verdict = _verdict(error)
-        if verdict != _OTHER_BACKEND:
-            result["error"] = f"{type(error).__name__}: {error}"
-            result["fatal"] = verdict == _FAILED
-            if result["fatal"]:
-                frames = traceback.extract_tb(error.__traceback__)
-                at = frames[-1] if frames else None
-                if at is not None:
-                    result["error"] += f" (at {at.filename}:{at.lineno} in {at.name})"
-            if os.environ.get("AITER_FLYDSL_AOT_TRACEBACK") == "1":
-                traceback.print_exc()
+        result["error"] = f"{type(error).__name__}: {error}"
+        result["fatal"] = verdict == _FAILED
+        if result["fatal"]:
+            frames = traceback.extract_tb(error.__traceback__)
+            at = frames[-1] if frames else None
+            if at is not None:
+                result["error"] += f" (at {at.filename}:{at.lineno} in {at.name})"
+        if os.environ.get("AITER_FLYDSL_AOT_TRACEBACK") == "1":
+            traceback.print_exc()
     if "error" not in result:
         result["kernels"] = sorted(str(k) for k in kernels or ())
     # (Also what was requested before a refusal.)
