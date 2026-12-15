@@ -2319,14 +2319,19 @@ def test_a16w4_defaults(monkeypatch):
     assert res.declined == "no feasible plan"
     # gfx942 a16w4 (Silu, Swiglu, Situv2): 64 KiB LDS-safe FlyDSL tiles.
     for act in (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2):
-        for token, tile_m in ((64, 16), (2048, 32), (16384, 64)):
+        for token, want_kn1 in (
+            (64, "flydsl_moe1_abf16_wfp4_bf16_t16x128x128"),
+            (512, "flydsl_moe1_abf16_wfp4_bf16_t32x128x256_w2"),
+            (2048, "flydsl_moe1_abf16_wfp4_bf16_t64x128x256_w3_bnt0"),
+            (4096, "flydsl_moe1_abf16_wfp4_bf16_t64x128x256_w4_bnt0"),
+            (16384, "flydsl_moe1_abf16_wfp4_bf16_t64x128x128"),
+        ):
             res = _a16w4_resolve(
                 monkeypatch,
                 _a16w4_problem(activation=act, token=token, arch="gfx942"),
             )
             assert res.plan.structure()[0][2] == "flydsl.gemm1"
-            kn1 = res.metadata.stage1.keywords["kernelName"]
-            assert kn1 == f"flydsl_moe1_abf16_wfp4_bf16_t{tile_m}x128x128"
+            assert res.metadata.stage1.keywords["kernelName"] == want_kn1
     # Half-prepacked (opus_weights_shuffled=False): cktile_relu2 does not cover
     # this. Without `cktile_split_k`'s own Relu2 exclusion, a shape whose default
     # split-K is above 1 falls through to it regardless (it only excludes fp4x2
@@ -4183,3 +4188,14 @@ def test_moev2_sort_alignment_and_a16wmix_runtime_limits(monkeypatch):
             model_dim=512,
             inter_dim=1024,
         )
+    # Zero tokens returns without triggering the intermediate size guard.
+    flydsl_seg._check_a16wmix_runtime_limits(
+        kn1,
+        block_size_M=None,
+        block_m=16,
+        M=0,
+        topk=4,
+        global_E=1024,
+        model_dim=512,
+        inter_dim=65536,
+    )

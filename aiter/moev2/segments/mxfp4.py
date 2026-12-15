@@ -393,10 +393,15 @@ def flydsl_default_kernels(p) -> DefaultKernels:
     s2_tk = pick_flydsl_stage2_tile_k(p.shape.inter_dim)
     s1_tk = 256
     # Per token tier: (tile_m, stage1 suffix, stage2 suffix).
-    if p.arch == "gfx942" and act == dtypes.bf16 and p.w1.dtype == dtypes.fp4x2:
-        tile_m = 16 if token < 1024 else 32 if token < 16384 else 64
-        s1_tk, s1_sfx = 128, ""
-        s2_sfx = "_bnt2" if tile_m == 16 else ""
+    _is_gfx942_a16w4 = (
+        p.arch == "gfx942" and act == dtypes.bf16 and p.w1.dtype == dtypes.fp4x2
+    )
+    if _is_gfx942_a16w4 and token < 512:
+        tile_m, s1_tk, s1_sfx, s2_sfx = 16, 128, "", "_bnt2"
+    elif _is_gfx942_a16w4 and token >= 16384:
+        tile_m, s1_tk, s1_sfx, s2_sfx = 64, 128, "", ""
+    elif _is_gfx942_a16w4 and token >= 4096:
+        tile_m, s1_sfx, s2_sfx = 64, "_w4_bnt0", ""
     elif token < 2048:
         tile_m, s1_sfx, s2_sfx = 32, "_w2", "_bnt2"
     elif token < 4096:

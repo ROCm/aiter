@@ -35,6 +35,7 @@ from ..execute import executor
 from ..policy import quant_remap, resolve_activation_dtype
 from ..problem import CallFacts, FrozenMap
 from ..segments.flydsl import (
+    _A16WMIX_STAGE1_PREFIXES,
     _check_a16wmix_runtime_limits,
     _flydsl_stage2_fp8_enabled,
     _mxfp4_intermediate_enabled,
@@ -544,16 +545,17 @@ class LocalDispatch:
             getattr(resolution.metadata.stage1, "keywords", {}).get("kernelName", "")
             or ""
         )
-        _check_a16wmix_runtime_limits(
-            _a16wmix_kn1,
-            block_size_M=c.block_size_M,
-            block_m=resolution.metadata.block_m,
-            M=c.M,
-            topk=c.topk,
-            global_E=c.global_E,
-            model_dim=c.model_dim,
-            inter_dim=c.inter_dim,
-        )
+        if _a16wmix_kn1.startswith(_A16WMIX_STAGE1_PREFIXES):
+            _check_a16wmix_runtime_limits(
+                _a16wmix_kn1,
+                block_size_M=c.block_size_M,
+                block_m=resolution.metadata.block_m,
+                M=c.M,
+                topk=c.topk,
+                global_E=c.global_E,
+                model_dim=c.model_dim,
+                inter_dim=c.inter_dim,
+            )
         plan, metadata = resolution.plan, resolution.metadata
         if problem is not None:
             if dispatched is primary and decision.plan is not None:

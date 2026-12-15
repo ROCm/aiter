@@ -814,7 +814,6 @@ def _gfx942_mxfp4_a16w4_unsupported_reasons(
     has_stage2_bias,
     is_ep,
     has_stage2_scatter=False,
-    expert=None,
     model_dim,
     inter_dim,
 ) -> list[str]:
@@ -904,6 +903,8 @@ def _check_a16wmix_runtime_limits(
             f"FlyDSL a16wmix block_size_M={block_size_M} does not match kernel tile "
             f"{block_m}; moe_sorting and both gemm tiles share this size"
         )
+    if int(M) == 0:
+        return
     a1_nbytes = int(M) * int(model_dim) * 2
     if a1_nbytes > 0x7FFFFFFF:
         raise NotImplementedError(

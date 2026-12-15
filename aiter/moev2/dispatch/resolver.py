@@ -569,7 +569,6 @@ def resolve(problem, segments, emit_on_raise=True) -> Resolution:
             has_stage2_bias="bias2" in problem.features,
             is_ep=problem.is_ep,
             has_stage2_scatter="scatter" in problem.features,
-            expert=s.experts,
             model_dim=s.model_dim,
             inter_dim=s.inter_dim,
         )

@@ -946,6 +946,40 @@ def test_a16wmix_runtime_guards_before_sorting(
         get_2stage_cfgs.cache_clear()
 
 
+def test_direct_fused_moe_2stages_rejects_mismatched_block_size_m(monkeypatch):
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(fused_moe_module, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(fused_moe_module, "cfg_2stages", ({}, {}))
+    M, E, topk, model_dim, inter_dim = 32, 4, 2, 256, 256
+    hidden, w1, w2, _, _ = _a16w4_call_tensors(
+        M, E, topk, model_dim, inter_dim, device="cpu"
+    )
+    z = torch.zeros(1, dtype=torch.int32)
+    moe_out = torch.zeros((M, model_dim), dtype=dtypes.bf16)
+    get_2stage_cfgs.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="does not match kernel tile"):
+            fused_moe_module.fused_moe_2stages(
+                hidden,
+                w1,
+                w2,
+                topk,
+                z,
+                torch.zeros(1, dtype=torch.float32),
+                z,
+                z,
+                moe_out,
+                True,
+                32,
+                activation=ActivationType.Silu,
+                quant_type=QuantType.per_1x32,
+                q_dtype_a=dtypes.bf16,
+                q_dtype_w=dtypes.fp4x2,
+            )
+    finally:
+        get_2stage_cfgs.cache_clear()
+
+
 def test_atomic_bf16_unaligned_output_uses_aligned_scratch(monkeypatch):
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
     monkeypatch.setattr(fused_moe_module, "get_gfx", lambda: "gfx942")

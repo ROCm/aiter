@@ -4440,7 +4440,6 @@ def get_2stage_cfgs(
             has_stage2_bias=has_stage2_bias,
             is_ep=is_ep,
             has_stage2_scatter=has_stage2_scatter,
-            expert=expert,
             model_dim=model_dim,
             inter_dim=inter_dim,
         )
@@ -5281,13 +5280,14 @@ def get_2stage_cfgs(
         _s2_tk = pick_flydsl_stage2_tile_k(inter_dim)
         _s1_tk = 256
         # Per token tier: (tile_m, stage1 suffix, stage2 suffix).
-        if _is_a16w4 and gfx == "gfx942":
-            # gfx942 has 64 KiB of LDS, and a16w-mix needs 128 KiB at
-            # BM=128 x TILE_K=256. Keep stage1 at TILE_K=128 (no waves_per_eu
-            # cap) and cap BM at 64; at BM=16 gemm2 streams W loads (b_nt=2).
-            _tile_m = 16 if token < 1024 else 32 if token < 16384 else 64
-            _s1_tk, _s1_sfx = 128, ""
-            _s2_sfx = "_bnt2" if _tile_m == 16 else ""
+        if _is_a16w4 and gfx == "gfx942" and token < 512:
+            # BM=16 at TILE_K=128; gemm2 streams W loads (b_nt=2).
+            _tile_m, _s1_tk, _s1_sfx, _s2_sfx = 16, 128, "", "_bnt2"
+        elif _is_a16w4 and gfx == "gfx942" and token >= 16384:
+            _tile_m, _s1_tk, _s1_sfx, _s2_sfx = 64, 128, "", ""
+        elif _is_a16w4 and gfx == "gfx942" and token >= 4096:
+            # gfx942 has 64 KiB of LDS; BM=128 x TILE_K=256 needs 128 KiB.
+            _tile_m, _s1_sfx, _s2_sfx = 64, "_w4_bnt0", ""
         elif token < 2048:
             _tile_m, _s1_sfx, _s2_sfx = 32, "_w2", "_bnt2"
         elif token < 4096:
@@ -5716,6 +5716,19 @@ def fused_moe_2stages(
             # Main's fused prequant already writes the E8M0 scale layout consumed by
             # replacement GEMM1 on the default Opus auxiliary path.
             metadata = replace(metadata, prequant=True)
+    _a16wmix_kn1 = str(
+        getattr(metadata.stage1, "keywords", {}).get("kernelName", "") or ""
+    )
+    _check_a16wmix_runtime_limits(
+        _a16wmix_kn1,
+        block_size_M=block_size_M,
+        block_m=metadata.block_m,
+        M=token_num,
+        topk=topk,
+        global_E=E if routing_num_experts is None else routing_num_experts,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+    )
     # gfx942 a8w4 (fp8 A x mxfp4 W, `_g942` stage-1 names): stage 1 is
     # compile_gemm1_a8w4_gfx942 (moe_2stage_a16wmix), which also returns its own
     # sorted bf16 intermediate, consumed by the a16w4 stage 2 as is -- no out buffer,
