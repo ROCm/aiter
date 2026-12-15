@@ -19,6 +19,8 @@ from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm import TlLamport2RMSNorm
 from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm_compressed import (
     TlLamport2QRMSNorm,
+)
+from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm_compressed import (
     _get_config as get_compressed_config,
 )
 from aiter.ops.triton.utils._triton import arch_info

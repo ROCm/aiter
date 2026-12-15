@@ -265,18 +265,18 @@ def _ar_ws2q_kernel(
     qv = tl.load(qsrc, cache_modifier=".cv")
     failed = pid * 0
     deadline = no_deadline(ticks)
-    while (
-        tl.sum(tl.sum(((qv == -1) & qpeer).to(tl.int32), axis=1), axis=0) > 0
-    ) & (failed == 0):
+    while (tl.sum(tl.sum(((qv == -1) & qpeer).to(tl.int32), axis=1), axis=0) > 0) & (
+        failed == 0
+    ):
         tl.debug_barrier()
         qv = tl.load(qsrc, cache_modifier=".cv")
         failed, deadline = wait_state(err_me, deadline, ticks)
     fail_record(err_all, RANK, pid, SITE_DATA, failed)
     # Keep the loop value live and reload the ready payload.
     qv = tl.where(qpeer, tl.load(qsrc, cache_modifier=".cv"), qv)
-    sc = tl.load(
-        sbase + (pid * SG + rx // 32)[None, :], cache_modifier=".cv"
-    ).to(tl.float32, bitcast=True)
+    sc = tl.load(sbase + (pid * SG + rx // 32)[None, :], cache_modifier=".cv").to(
+        tl.float32, bitcast=True
+    )
     lo = _pack(_fp8_byte(qv, 0, sc), _fp8_byte(qv, 8, sc))
     hi = _pack(_fp8_byte(qv, 16, sc), _fp8_byte(qv, 24, sc))
     out_mask = (g != RANK) & ((ox // BLK)[None, :] < peer_chunks)
