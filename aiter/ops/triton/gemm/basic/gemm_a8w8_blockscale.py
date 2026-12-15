@@ -44,6 +44,108 @@ _GLUON_DEFAULT_ARCHS = (
 _GLUON_KERNEL_TYPES = ("bandwidth_bound", "compute_bound")
 
 
+def _launch_gemm_a8w8_blockscale_gfx1250(
+    x,
+    w,
+    c,
+    x_scale,
+    w_scale,
+    stride_bn,
+    stride_bk,
+    stride_ascale_m,
+    stride_ascale_k,
+    stride_bscale_n,
+    stride_bscale_k,
+    config,
+    grid,
+    b_preshuffled,
+):
+    # Checks the gfx1250 Gluon config and launches the kernel into c: the (M, N) output,
+    # or the fp32 (NUM_KSPLIT, M, N) partials with split-K. w is B as (N, K), or
+    # preshuffled as (N // 16, K * 16); the strides give its layout.
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a8w8_blockscale import (
+        gemm_a8w8_blockscale_gfx1250,
+    )
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
+        create_store_layout,
+    )
+
+    M, K = x.shape
+    N = c.shape[-1]
+    num_warps, num_ctas = config["num_warps"], config["num_ctas"]
+    assert config["TDM_FUSION"] in (0, 1) and config["B2B_WMMA"] in (0, 1)
+    assert config["REGISTER_STORE"] in (
+        0,
+        1,
+        2,
+    ), f"REGISTER_STORE must be 0, 1 or 2, got {config['REGISTER_STORE']}"
+    assert (
+        config["REGISTER_STORE"] != 2 or num_ctas == 1
+    ), "REGISTER_STORE 2 needs num_ctas=1"
+
+    # The pipeline computes NUM_BUFFERS - 1 tiles outside the main loop, and uses
+    # at least 2 buffers.
+    k_tiles = triton.cdiv(config["SPLITK_BLOCK_SIZE"], config["BLOCK_SIZE_K"])
+    num_buffers = max(2, clamp_num_buffers(config["NUM_BUFFERS"], k_tiles))
+
+    # Warp 0 walks N, the other log2(num_warps // 2) warps walk M.
+    warp_bases = [(0, 1)]
+    for i in range(int(math.log2(num_warps // 2))):
+        warp_bases.append((1 << i, 0))
+
+    _LOGGER.info(
+        "GEMM_A8W8 BLOCKSCALE [gluon/gfx1250]: x=%s w=%s preshuffled=%s",
+        tuple(x.shape),
+        tuple(w.shape),
+        b_preshuffled,
+    )
+    num_ksplit = config["NUM_KSPLIT"]
+    gemm_a8w8_blockscale_gfx1250[grid](
+        x,
+        w,
+        c,
+        x_scale,
+        w_scale,
+        M,
+        N,
+        K,
+        x.stride(0),
+        x.stride(1),
+        stride_bn,
+        stride_bk,
+        0 if num_ksplit == 1 else c.stride(0),
+        c.stride(-2),
+        c.stride(-1),
+        stride_ascale_m,
+        stride_ascale_k,
+        stride_bscale_n,
+        stride_bscale_k,
+        B_PRESHUFFLED=b_preshuffled,
+        GROUP_K=config["GROUP_K"],
+        GROUP_N=config["GROUP_N"],
+        BLOCK_SIZE_M=config["BLOCK_SIZE_M"],
+        BLOCK_SIZE_N=config["BLOCK_SIZE_N"],
+        BLOCK_SIZE_K=config["BLOCK_SIZE_K"],
+        GROUP_SIZE_M=config["GROUP_SIZE_M"],
+        NUM_KSPLIT=num_ksplit,
+        SPLITK_BLOCK_SIZE=config["SPLITK_BLOCK_SIZE"],
+        num_warps=num_warps,
+        warp_bases=tuple(warp_bases),
+        cache_modifier=config["cache_modifier"],
+        NUM_BUFFERS=num_buffers,
+        # Triton gives waves_per_eu to the compiler as the amdgpu-waves-per-eu hint.
+        waves_per_eu=config["waves_per_eu"],
+        # num_ctas is the cluster size at launch; the kernel also reads it.
+        num_ctas=num_ctas,
+        TDM_FUSION=config["TDM_FUSION"],
+        REGISTER_STORE=config["REGISTER_STORE"],
+        B2B_WMMA=config["B2B_WMMA"],
+        coalesced_store_layout=create_store_layout(
+            config["BLOCK_SIZE_N"], num_warps, elem_bits=c.element_size() * 8
+        ),
+    )
+
+
 def gemm_a8w8_blockscale(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -234,17 +336,8 @@ def _gemm_a8w8_blockscale_native(
             extra_constexpr["NUM_WARPS"] = config["num_warps"]
             extra_constexpr["NUM_STAGES"] = max(config.get("num_stages", 2), 2)
         elif arch in ("gfx1250", "gfx1250-strict"):
-            from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a8w8_blockscale import (
-                _KERNEL_MAP,
-            )
-
-            impl = _KERNEL_MAP[kernel_type]
-            warp_bases = [(0, 1)]
-            for i in range(int(math.log2(config["num_warps"] // 2))):
-                warp_bases.append((1 << i, 0))
-            extra_constexpr["warp_bases"] = tuple(warp_bases)
-            k_tiles = triton.cdiv(config["SPLITK_BLOCK_SIZE"], config["BLOCK_SIZE_K"])
-            config["NUM_BUFFERS"] = clamp_num_buffers(config["NUM_BUFFERS"], k_tiles)
+            # gfx1250 has one blockscale kernel; kernel_type does not select anything.
+            impl = None
         else:
             raise AssertionError(
                 f"Gluon backend requires one of {_GLUON_SUPPORTED_ARCHS}, got '{arch}'"
@@ -260,29 +353,48 @@ def _gemm_a8w8_blockscale_native(
     else:
         impl = triton_gemm_a8w8_blockscale_kernel
 
-    impl[grid](
-        x,
-        w,
-        y if config["NUM_KSPLIT"] == 1 else y_pp,
-        x_scale,
-        w_scale,
-        M,
-        N,
-        K,
-        x.stride(0),
-        x.stride(1),
-        w.stride(0),
-        w.stride(1),
-        0 if config["NUM_KSPLIT"] == 1 else y_pp.stride(0),
-        y.stride(0) if config["NUM_KSPLIT"] == 1 else y_pp.stride(1),
-        y.stride(1) if config["NUM_KSPLIT"] == 1 else y_pp.stride(2),
-        x_scale.stride(0),
-        x_scale.stride(1),
-        w_scale.stride(0),
-        w_scale.stride(1),
-        **config,
-        **extra_constexpr,
-    )
+    if impl is None:
+        # w is the (K, N) view of B and w_scale the (scale_k, scale_n) view of its scales.
+        _launch_gemm_a8w8_blockscale_gfx1250(
+            x,
+            w,
+            y if config["NUM_KSPLIT"] == 1 else y_pp,
+            x_scale,
+            w_scale,
+            w.stride(1),
+            w.stride(0),
+            x_scale.stride(0),
+            x_scale.stride(1),
+            w_scale.stride(1),
+            w_scale.stride(0),
+            config,
+            grid,
+            b_preshuffled=False,
+        )
+    else:
+        impl[grid](
+            x,
+            w,
+            y if config["NUM_KSPLIT"] == 1 else y_pp,
+            x_scale,
+            w_scale,
+            M,
+            N,
+            K,
+            x.stride(0),
+            x.stride(1),
+            w.stride(0),
+            w.stride(1),
+            0 if config["NUM_KSPLIT"] == 1 else y_pp.stride(0),
+            y.stride(0) if config["NUM_KSPLIT"] == 1 else y_pp.stride(1),
+            y.stride(1) if config["NUM_KSPLIT"] == 1 else y_pp.stride(2),
+            x_scale.stride(0),
+            x_scale.stride(1),
+            w_scale.stride(0),
+            w_scale.stride(1),
+            **config,
+            **extra_constexpr,
+        )
 
     if config["NUM_KSPLIT"] > 1:
         if skip_reduce:
@@ -391,9 +503,8 @@ def gemm_a8w8_blockscale_preshuffle(
     ):
         config["num_stages"] = 2
 
-    kernel_type_from_config = config.pop("kernel_type", None)
-    if kernel_type_from_config is not None:
-        kernel_type = kernel_type_from_config
+    # No kernel takes kernel_type any more: gfx1250 has one blockscale kernel.
+    config.pop("kernel_type", None)
 
     # Normalizing can lower NUM_KSPLIT, so size the outputs afterwards.
     compute_splitk_params(config, K)
@@ -450,63 +561,55 @@ def gemm_a8w8_blockscale_preshuffle(
         "gluon",
     ), f"Unknown backend '{backend}', must be 'triton' or 'gluon'"
 
+    a_scale_strides = (
+        (x_scale.stride(1), x_scale.numel() // x_scale.stride(0))
+        if is_x_scale_tranposed
+        else (x_scale.stride(0), x_scale.stride(1))
+    )
     if backend == "gluon":
         assert (
             get_arch() in _GLUON_PRESHUFFLE_ARCHS
         ), f"Gluon preshuffle requires one of {_GLUON_PRESHUFFLE_ARCHS}, got '{get_arch()}'"
-        from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a8w8_blockscale import (
-            _PRESHUFFLE_KERNEL_MAP,
-        )
-
-        assert (
-            kernel_type in _PRESHUFFLE_KERNEL_MAP
-        ), f"Unknown kernel_type '{kernel_type}', must be one of {list(_PRESHUFFLE_KERNEL_MAP.keys())}"
-        _LOGGER.info(
-            "GEMM_A8W8 BLOCKSCALE PRESHUFFLE [gluon/gfx1250]: x=%s w=%s kernel=%s",
-            tuple(x.shape),
-            tuple(w.shape),
-            kernel_type,
-        )
-
-        impl = _PRESHUFFLE_KERNEL_MAP[kernel_type]
-        warp_bases = [(0, 1)]
-        for i in range(int(math.log2(config["num_warps"] // 2))):
-            warp_bases.append((1 << i, 0))
-        extra_constexpr["warp_bases"] = tuple(warp_bases)
-        k_tiles = triton.cdiv(config["SPLITK_BLOCK_SIZE"], config["BLOCK_SIZE_K"])
-        config["NUM_BUFFERS"] = clamp_num_buffers(
-            config["NUM_BUFFERS"], k_tiles, prefetch_all=kernel_type == "compute_bound"
+        # gfx1250 has one blockscale kernel; kernel_type does not select anything.
+        # w is the preshuffled (N // 16, K * 16) B, w_scale the (scale_k, scale_n) view.
+        _launch_gemm_a8w8_blockscale_gfx1250(
+            x,
+            w,
+            y if config["NUM_KSPLIT"] == 1 else y_pp,
+            x_scale,
+            w_scale,
+            w.stride(0),
+            w.stride(1),
+            *a_scale_strides,
+            w_scale.stride(1),
+            w_scale.stride(0),
+            config,
+            grid,
+            b_preshuffled=True,
         )
     else:
-        impl = triton_gemm_a8w8_blockscale_preshuffle_kernel
-
-    impl[grid](
-        x,
-        w,
-        y if config["NUM_KSPLIT"] == 1 else y_pp,
-        x_scale,
-        w_scale,
-        M,
-        N,
-        K,
-        x.stride(0),
-        x.stride(1),
-        w.stride(0),
-        w.stride(1),
-        0 if config["NUM_KSPLIT"] == 1 else y_pp.stride(0),
-        y.stride(0) if config["NUM_KSPLIT"] == 1 else y_pp.stride(1),
-        y.stride(1) if config["NUM_KSPLIT"] == 1 else y_pp.stride(2),
-        x_scale.stride(1) if is_x_scale_tranposed else x_scale.stride(0),
-        (
-            (x_scale.numel() // x_scale.stride(0))
-            if is_x_scale_tranposed
-            else x_scale.stride(1)
-        ),
-        w_scale.stride(0),
-        w_scale.stride(1),
-        **config,
-        **extra_constexpr,
-    )
+        triton_gemm_a8w8_blockscale_preshuffle_kernel[grid](
+            x,
+            w,
+            y if config["NUM_KSPLIT"] == 1 else y_pp,
+            x_scale,
+            w_scale,
+            M,
+            N,
+            K,
+            x.stride(0),
+            x.stride(1),
+            w.stride(0),
+            w.stride(1),
+            0 if config["NUM_KSPLIT"] == 1 else y_pp.stride(0),
+            y.stride(0) if config["NUM_KSPLIT"] == 1 else y_pp.stride(1),
+            y.stride(1) if config["NUM_KSPLIT"] == 1 else y_pp.stride(2),
+            *a_scale_strides,
+            w_scale.stride(0),
+            w_scale.stride(1),
+            **config,
+            **extra_constexpr,
+        )
 
     if config["NUM_KSPLIT"] > 1:
         if skip_reduce:
