@@ -308,13 +308,31 @@ table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
   `DT_fp8_nvfp4` entry.
 - Do not use `any` in a three-dtype key. Do not write a three-dtype key with
   the same V and K tags: the loader never tries it.
-- The length-aware KV split (bf16 Q, head size 64, gfx950) is on for up to 4
-  query heads per KV head (`G_LEQ_4`); larger groups keep the uniform split.
+- The length-aware KV split (bf16 Q, fp8 KV, head size 64, gfx950) supports up
+  to 4 query heads per KV head (`G_LEQ_4`). Larger groups keep the uniform split.
   It reads `SPLIT_PROGRAMS_PER_CU`, `SPLIT_SEGMENTS_PER_CU`,
-  `SPLIT_SEQ_BLOCK_MIN` and `SPLIT_SEQ_BLOCK_MAX` in the `kv_split` entry,
+  `SPLIT_DECODE_UNIFORM_MAX_KV`, `SPLIT_SEQ_BLOCK_MIN` and
+  `SPLIT_SEQ_BLOCK_MAX` in the `kv_split` entry,
   `SPLIT_RUNS_PER_XCD` in the `attn_3d` entry and `SPLIT_SEGMENT_BLOCK_MIN` in
   the `reduce` entry. A missing key, a sliding window, a query longer than one
   block, or a batch whose segment count overflows keeps the uniform split.
+- Decode keeps the uniform split through `SPLIT_DECODE_UNIFORM_MAX_KV` tokens.
+  Use the smaller of `max_seqlen_k` and the capacity of one block-table row.
+  A single sequence or a split that cannot give a sequence more segments also
+  keeps the uniform split. The optional `attn_work` hint can rule out a split
+  when the total is short or all rows fill the bound. Do not read GPU lengths
+  on the host. A graph can reuse the same bounds with different lengths.
+- With a loose bound, decode groups adjacent requests on the GPU. The group
+  size is twice the segment cap divided by the uniform segment count. If just
+  one row exceeds half the cutoff and it exceeds the full cutoff, each row
+  lends half its workgroups to that row. The other rows use their remaining
+  halves. Otherwise the group keeps the uniform split. Pad only the last group.
+- `SPLIT_DECODE_NUM_WARPS` and `SPLIT_DECODE_REDUCE_WARPS` set the workgroup
+  sizes for this schedule. Use `SPLIT_DECODE_NUM_STAGES` through
+  `SPLIT_DECODE_PIPELINE_MAX_SEGMENTS` uniform segments per request. For more
+  segments, keep the pipeline depth from `attn_3d`.
+- For short decode (`SKLT`: `max_seqlen_k < 2048`), the gfx950 `reduce` entry
+  uses one wave through `SMALL_SPLIT_MAX` segments.
 
 ## Autotune
 

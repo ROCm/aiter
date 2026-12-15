@@ -260,6 +260,11 @@ class _UAParams(NamedTuple):
 _LENGTH_AWARE_KV_SPLIT_KEYS = (
     "SPLIT_PROGRAMS_PER_CU",
     "SPLIT_NUM_SEGMENTS",
+    "SPLIT_DECODE_UNIFORM_MAX_KV",
+    "SPLIT_DECODE_NUM_WARPS",
+    "SPLIT_DECODE_REDUCE_WARPS",
+    "SPLIT_DECODE_PIPELINE_MAX_SEGMENTS",
+    "SPLIT_DECODE_NUM_STAGES",
     "SPLIT_SEQ_BLOCK_MIN",
     "SPLIT_SEQ_BLOCK_MAX",
 )
@@ -269,34 +274,53 @@ class _LengthAwareSplit(NamedTuple):
     split_budget: int  # segments per KV head the batch shares
     num_segments: int  # NUM_SEGMENTS: the cap on one sequence's segments
     seq_block: int  # SEQ_BLOCK: seq_lens read per step
+    decode_segments: int
+    decode_threshold: int
+    decode_widths: torch.Tensor | None
     # the entries _length_aware_split read; the 3D and reduce launches use them
     attn_3d_config: dict
     reduce_config: dict
 
 
+def _supports_split_config(config, params: _UAParams) -> bool:
+    """The config dtype tag includes fp16 and the size key uses the wider head."""
+    return (
+        all(key in config for key in _LENGTH_AWARE_KV_SPLIT_KEYS)
+        and params.q_dtype == torch.bfloat16
+        and params.kv_cache_dtype == params.v_cache_dtype == e4m3_dtype
+        and params.head_size == params.head_size_v == 64
+        and params.sliding_window <= 0
+        and not params.skip_reduce
+        and not params.bidirectional_query_block
+        and not params.deterministic
+        and (not params.all_decode or params.num_tokens == params.num_seqs)
+    )
+
+
 def _length_aware_split(config, params: _UAParams) -> _LengthAwareSplit | None:
     """Return the length-aware KV split for this call, or None for the uniform split.
 
-    It applies when the kv_split entry sets _LENGTH_AWARE_KV_SPLIT_KEYS, the attn_3d
-    entry sets SPLIT_RUNS_PER_XCD, the reduce entry sets SPLIT_SEGMENT_BLOCK_MIN,
-    and every sequence fits one query block.
+    Decode redistributes a fixed grid inside small groups of requests.
+    Verify uses a flat grid with a budget shared by the full batch.
     """
-    if any(key not in config for key in _LENGTH_AWARE_KV_SPLIT_KEYS):
-        return None
     per_cu = config["SPLIT_PROGRAMS_PER_CU"]
     num_segments = config["SPLIT_NUM_SEGMENTS"]
-    if num_segments == 1 or params.skip_reduce or params.bidirectional_query_block:
+    if num_segments == 1:
         return None
-    # the sliding-window carve is not tuned for length-aware segment counts
-    if params.sliding_window > 0:
-        return None
-    # The dtype tag also covers fp16, and the config matches the wider head.
-    if (
-        params.q_dtype != torch.bfloat16
-        or params.head_size != 64
-        or params.head_size_v != 64
-    ):
-        return None
+    max_seqlen_k = int(params.max_seqlen_k)
+    uniform_max = config["SPLIT_DECODE_UNIFORM_MAX_KV"]
+    decode_segments = int(config["NUM_SEGMENTS"]) if params.all_decode else 0
+    if params.all_decode:
+        kv_bound = min(max_seqlen_k, params.block_table.shape[1] * params.block_size)
+        if (
+            params.num_seqs == 1
+            or decode_segments < 2
+            or num_segments <= decode_segments
+            or kv_bound <= uniform_max
+            or params.attn_work == params.num_seqs * kv_bound
+            or 0 < params.attn_work <= uniform_max
+        ):
+            return None
     attn_3d_config = get_unified_attention_config("attn_3d", params, backend="triton")
     if "SPLIT_RUNS_PER_XCD" not in attn_3d_config:
         return None
@@ -311,18 +335,31 @@ def _length_aware_split(config, params: _UAParams) -> _LengthAwareSplit | None:
     # tiles in int32 (a shuffled tile is the page), and pack the sequences before
     # an item in 15 bits and the items before it in 16
     tile = max(config["TILE_SIZE"], params.block_size)
-    # int(): a numpy max_seqlen_k would wrap the product in its own width
-    max_seqlen_k = int(params.max_seqlen_k)
     if params.num_seqs * max_seqlen_k + budget + num_segments * tile >= 2**31:
         return None
     if budget + params.num_seqs >= 2**16 or params.num_seqs >= 2**15:
         return None
-    seq_block = min(
-        config["SPLIT_SEQ_BLOCK_MAX"],
-        max(config["SPLIT_SEQ_BLOCK_MIN"], triton.next_power_of_2(params.num_seqs)),
-    )
+    seq_block = 0
+    decode_widths = None
+    if params.all_decode:
+        decode_widths = torch.empty(
+            params.num_seqs, dtype=torch.int32, device=params.q.device
+        )
+        reduce_config["num_warps"] = config["SPLIT_DECODE_REDUCE_WARPS"]
+    else:
+        seq_block = min(
+            config["SPLIT_SEQ_BLOCK_MAX"],
+            max(config["SPLIT_SEQ_BLOCK_MIN"], triton.next_power_of_2(params.num_seqs)),
+        )
     return _LengthAwareSplit(
-        budget, int(num_segments), seq_block, attn_3d_config, reduce_config
+        budget,
+        int(num_segments),
+        seq_block,
+        decode_segments,
+        uniform_max,
+        decode_widths,
+        attn_3d_config,
+        reduce_config,
     )
 
 
@@ -1074,7 +1111,9 @@ def unified_attention(
             "kv_split", split_params, backend="gluon" if use_gluon_3d else "triton"
         )
         NUM_SEGMENTS, TILE_SIZE = _split_launch_config(config)
-        split = None if use_gluon_3d else _length_aware_split(config, params)
+        tuned = not use_gluon_3d and _supports_split_config(config, params)
+        split = _length_aware_split(config, params) if tuned else None
+        decode_config = config if tuned and params.all_decode else None
         if split is not None:
             NUM_SEGMENTS = split.num_segments
         if (
@@ -1162,6 +1201,7 @@ def unified_attention(
                 NUM_SEGMENTS,
                 TILE_SIZE,
                 split,
+                decode_config,
             )
 
         if NUM_SEGMENTS == 1:
@@ -1220,6 +1260,7 @@ def unified_attention(
                 NUM_SEGMENTS,
                 TILE_SIZE,
                 split,
+                fast_decode=decode_config is not None,
                 output_gate=output_gate,
                 output_rows=output_rows,
                 segm_tiles=segm_tiles,
@@ -1488,12 +1529,22 @@ def _unified_attention_3d_triton(
     NUM_SEGMENTS,
     TILE_SIZE,
     split: _LengthAwareSplit | None = None,
+    decode_config: dict | None = None,
 ):
     _reject_nvfp4_kv_on_triton(params)
     if split is None:
         config = get_unified_attention_config("attn_3d", params, backend="triton")
     else:
         config = dict(split.attn_3d_config)
+    if decode_config is not None and NUM_SEGMENTS > 1:
+        pipelined = (
+            decode_config["NUM_SEGMENTS"]
+            <= decode_config["SPLIT_DECODE_PIPELINE_MAX_SEGMENTS"]
+        )
+        if split is not None or pipelined:
+            config["num_warps"] = decode_config["SPLIT_DECODE_NUM_WARPS"]
+        if pipelined:
+            config["num_stages"] = decode_config["SPLIT_DECODE_NUM_STAGES"]
     if params.bidirectional_query_block:
         config["SPLIT_UNMASKED_LOOP"] = False
     split_runs_per_xcd = config.pop("SPLIT_RUNS_PER_XCD", None)
@@ -1515,7 +1566,17 @@ def _unified_attention_3d_triton(
         total_num_q_blocks = params.num_tokens // config["BLOCK_Q"] + params.num_seqs
     grid = (total_num_q_blocks, params.num_kv_heads, NUM_SEGMENTS)
     length_aware = {}
-    if split is not None:
+    if split is not None and params.all_decode:
+        group = 2 * NUM_SEGMENTS // split.decode_segments
+        rows = triton.cdiv(params.num_seqs, group) * group
+        grid = (rows, params.num_kv_heads, split.decode_segments)
+        length_aware = {
+            "DECODE_SEGMENTS": split.decode_segments,
+            "DECODE_THRESHOLD": split.decode_threshold,
+            "DECODE_TAIL": rows != params.num_seqs,
+            "decode_widths_ptr": split.decode_widths,
+        }
+    elif split is not None:
         # At most split_budget + num_seqs - 1 (sequence, segment) items per KV head.
         # ITEM_RUN groups the heads of an item on one XCD so they share its L2.
         num_xcds = get_num_xcds()
@@ -1610,6 +1671,7 @@ def _reduce_segments_triton(
     NUM_SEGMENTS,
     TILE_SIZE,
     split: _LengthAwareSplit | None = None,
+    fast_decode: bool = False,
     output_gate=None,
     output_rows=None,
     segm_tiles=None,
@@ -1624,7 +1686,12 @@ def _reduce_segments_triton(
         config = dict(split.reduce_config)
     split_segment_block_min = config.pop("SPLIT_SEGMENT_BLOCK_MIN", None)
     length_aware = {}
-    if split is not None:
+    if split is not None and params.all_decode:
+        length_aware = {
+            "DECODE_SEGMENTS": split.decode_segments,
+            "decode_widths_ptr": split.decode_widths,
+        }
+    elif split is not None:
         # merge as many slots per step as a sequence of an even batch uses, so
         # the usual merge is one step and only an outsized sequence loops
         even_share = triton.cdiv(split.split_budget, params.num_seqs)
@@ -1665,6 +1732,7 @@ def _reduce_segments_triton(
         TILE_SIZE=TILE_SIZE,
         SLIDING_WINDOW=params.sliding_window,
         BLOCK_Q=None,
+        FAST_DECODE=fast_decode,
         **length_aware,
         gate_ptr=output_gate,
         gate_stride_0=output_gate.stride(0) if output_gate is not None else None,

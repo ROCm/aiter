@@ -85,8 +85,9 @@ def unified_attention(
 
     Triton/Gluon-only arguments: ``equal_seqlen_q`` (every sequence has query
     length ``max_seqlen_q``), ``attn_work`` (host-computed causal query-key pair
-    count, used only by the gfx1250 router), ``force_fp8_pv_on_fp4_kv_cache``
-    (NVFP4 KV cache: run PV as an FP8 WMMA), ``output_gate`` (multiply ``out`` by
+    count, used by the gfx1250 router and the gfx950 decode split),
+    ``force_fp8_pv_on_fp4_kv_cache`` (NVFP4 KV cache: run PV as an FP8 WMMA),
+    ``output_gate`` (multiply ``out`` by
     ``sigmoid(output_gate)``, [tokens, query_heads * head_dim_v]) and
     ``output_rows`` ([R] int32/int64 token indices; ``out`` has R rows). All five
     are forwarded to Triton/Gluon. FlyDSL implements none of the last three, so

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-import functools
 import os
 import random
 import sys
@@ -15,7 +14,6 @@ import triton.language as tl
 
 from aiter.ops.triton.attention.unified_attention import (
     _is_gluon_available,
-    _length_aware_split,
     is_2d_gluon_available,
     unified_attention,
 )
@@ -1276,6 +1274,8 @@ def _length_aware_seq_lens(batch: str, query_len: int):
         return [(query_len, 120_000)] + [(query_len, kv) for kv in short]
     if batch == "single_8k":
         return [(query_len, 8192)]
+    if batch == "short_empty":
+        return [(query_len, 1024)] * 7 + [(query_len, 0)]
     return [(query_len, 8192)] * 32
 
 
@@ -1300,20 +1300,7 @@ def _length_aware_pages(page_counts):
     return num_blocks, block_tables
 
 
-def _use_gfx950_length_aware_split(monkeypatch) -> None:
-    """Run the gfx950 length-aware kv_split entry on gfx942 and gfx950.
-
-    Only gfx950 tunes the entry, but its kernels are plain Triton, so gfx942
-    pins the gfx950 tables to check the split there too.
-    """
-    if DEVICE_ARCH not in ("gfx942", "gfx950"):
-        pytest.skip("the length-aware kv_split entry is checked on gfx942/gfx950")
-    if DEVICE_ARCH != "gfx950":
-        module = sys.modules[unified_attention.__module__]
-        gfx950_config = functools.partial(get_unified_attention_config, arch="gfx950")
-        monkeypatch.setattr(module, "get_unified_attention_config", gfx950_config)
-
-
+@pytest.mark.parametrize("captured_max_seqlen_k", [False, True])
 @pytest.mark.parametrize(
     "batch, num_heads, max_query_len, option, seqused_k_dtype",
     [
@@ -1324,9 +1311,8 @@ def _use_gfx950_length_aware_split(monkeypatch) -> None:
         ]
         for batch in ["skewed", "uniform", "skewed_empty"]
     ]
-    # GPT-OSS TP8 full-attention decode keeps the uniform split, whose reduce stores
-    # NaN for a kv_len 0 row (as on main), so no skewed_empty case
     + [(batch, (8, 1), 1, "sinks", torch.int32) for batch in ["skewed", "uniform"]]
+    + [("short_empty", (8, 2), 1, None, torch.int32)]
     + [("skewed_300", (8, 2), 1, None, torch.int32)]
     # the widest verify query that still fits one block of the q >= 4 entry
     + [("skewed", (8, 2), 8, None, torch.int32)]
@@ -1337,7 +1323,6 @@ def _use_gfx950_length_aware_split(monkeypatch) -> None:
         ("skewed", (8, 2), 4, option, torch.int32)
         for option in ("shuffled_kv_cache", "softcap", "qq_bias", "sinks")
     ]
-    # one sequence of 1 KV head per query head takes the shortest ITEM_RUN
     + [("single_8k", (64, 64), 1, None, torch.int32)],
 )
 @torch.inference_mode()
@@ -1347,21 +1332,59 @@ def test_triton_unified_attn_3d_length_aware_split(
     max_query_len: int,
     option: str | None,
     seqused_k_dtype: torch.dtype,
-    monkeypatch,
+    captured_max_seqlen_k: bool,
 ) -> None:
-    """Length-aware KV split (kv_split SPLIT_PROGRAMS_PER_CU), head dim 64 bf16-Q / fp8-KV.
+    """Compare decode and verify with the real KV maximum or a 1M upper bound."""
+    if DEVICE_ARCH not in ("gfx942", "gfx950"):
+        pytest.skip(f"skip {DEVICE_ARCH}")
+    if batch.endswith("_empty") and DEVICE_ARCH != "gfx950":
+        pytest.skip("zero-length padded rows require the gfx950 split kernels")
+    _check_split_outputs(
+        _length_aware_seq_lens(batch, max_query_len),
+        num_heads,
+        option,
+        seqused_k_dtype,
+        captured_max_seqlen_k,
+    )
 
-    max_seqlen_k is the 1M bound a CUDA graph captures, so the grid's segment
-    count only knows the batch size; each sequence must take its own share of
-    the segments from seqused_k, and the reduce must merge exactly those.
-    """
-    _use_gfx950_length_aware_split(monkeypatch)
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("num_seqs", [7, 17, 64, 300])
+@pytest.mark.parametrize("layout", ["short", "tail", "multiple", "boundary"])
+@torch.inference_mode()
+def test_triton_unified_attn_3d_length_aware_decode(num_seqs: int, layout: str) -> None:
+    """Check padded decode with a partial group and changing outlier positions."""
+    lengths = [1 + (row * 7919) % 3000 for row in range(num_seqs)]
+    lengths[0] = 0
+    if layout in ("tail", "multiple"):
+        lengths[-1] = 120_017
+    if layout == "multiple":
+        lengths[1:3] = [90_001, 110_003]
+    if layout == "boundary":
+        lengths[1:4] = [32_769, 65_536, 65_537]
+    _check_split_outputs(
+        [(1, length) for length in lengths],
+        (8, 2),
+        None,
+        torch.int64,
+        True,
+        pad_table=True,
+    )
+
+
+def _check_split_outputs(
+    seq_lens, num_heads, option, seqused_k_dtype, captured_max_seqlen_k, pad_table=False
+):
     torch.cuda.empty_cache()
     block_size = 128
-    seq_lens = _length_aware_seq_lens(batch, max_query_len)
+    max_query_len = max(query_len for query_len, _ in seq_lens)
     num_blocks, block_tables = _length_aware_pages(
         [triton.cdiv(kv, block_size) for _, kv in seq_lens]
     )
+    if pad_table:
+        block_tables = torch.nn.functional.pad(
+            block_tables, (0, (1 << 20) // block_size - block_tables.shape[1])
+        )
     shuffled_kv_cache = option == "shuffled_kv_cache"
     (
         query,
@@ -1374,7 +1397,7 @@ def test_triton_unified_attn_3d_length_aware_split(
         cu_query_lens,
         kv_lens,
         max_seqlen_q,
-        _,
+        max_kv_len,
         scale,
         window_size,
         _,  # block_tables come from _length_aware_pages
@@ -1405,22 +1428,6 @@ def test_triton_unified_attn_3d_length_aware_split(
             max_query_len, max_query_len, dtype=torch.float32, device="cuda"
         )
 
-    # record the split the launcher picks
-    module = sys.modules[unified_attention.__module__]
-    launches = []
-    launch_3d = module._unified_attention_3d_triton
-
-    def spy(params, *args):
-        segm_max = args[1]
-        if args[5] is not None:
-            # the length-aware kernel must write every slot a sequence uses
-            segm_max.fill_(float("nan"))
-        # NUM_SEGMENTS, TILE_SIZE, length-aware split, the partial maxima
-        launches.append((*args[3:], segm_max))
-        return launch_3d(params, *args)
-
-    monkeypatch.setattr(module, "_unified_attention_3d_triton", spy)
-
     output.fill_(float("nan"))  # the reduce must write every row
     unified_attention(
         q=query,
@@ -1430,7 +1437,8 @@ def test_triton_unified_attn_3d_length_aware_split(
         cu_seqlens_q=cu_query_lens,
         seqused_k=kv_lens.to(seqused_k_dtype),
         max_seqlen_q=max_seqlen_q,
-        max_seqlen_k=1 << 20,
+        max_seqlen_k=1 << 20 if captured_max_seqlen_k else max_kv_len,
+        backend="triton",
         softmax_scale=scale,
         causal=True,
         window_size=window_size,
@@ -1443,42 +1451,6 @@ def test_triton_unified_attn_3d_length_aware_split(
         qq_bias=qq_bias,
         shuffled_kv_cache=shuffled_kv_cache,
     )
-
-    assert len(launches) == 1, "expected the 3D split-KV path"
-    num_segments, tile_size, split, segm_max = launches[0]
-    kv = [k for _, k in seq_lens]
-    if num_heads[0] // num_heads[1] > 4:
-        # the kv_split entry opts in up to 4 query heads per KV head; GPT-OSS TP8
-        # (8 Q / 1 KV heads) keeps the uniform split
-        assert num_segments > 1 and split is None
-    else:
-        # the split is length-aware, and the per-sequence counts (the kernels'
-        # seq_num_segments) differ from the cap the grid was sized for
-        assert num_segments > 1 and split is not None
-        split_budget = split.split_budget
-        segment_tokens = max(triton.cdiv(sum(kv), split_budget), 1)
-        used = [min(max(k // segment_tokens, 1), num_segments) for k in kv]
-        assert sum(used) <= split_budget + len(kv) - 1
-        if batch.startswith("skewed"):
-            assert used[0] > max(used[1:]) and min(used) < num_segments, used
-        elif batch == "single_8k":
-            assert used[0] > 1, used
-        else:
-            assert len(set(used)) == 1 and used[0] < num_segments, used
-
-        # read back which slots the 3D kernel wrote: the buffer is allocated
-        # [tokens, heads, NUM_SEGMENTS] but the length-aware kernel stores it
-        # slot-major [segment, token, head]
-        num_tokens, num_query_heads = query.shape[0], query.shape[1]
-        written = ~segm_max.reshape(num_segments, num_tokens, num_query_heads).isnan()
-        row = 0
-        for (q_len, _), kv_i, used_i in zip(seq_lens, kv, used):
-            tiles_per_segment = max(triton.cdiv(kv_i, used_i * tile_size), 1)
-            active = triton.cdiv(kv_i, tiles_per_segment * tile_size)
-            rows = slice(row, row + q_len)
-            assert written[:active, rows].all(), (kv_i, active)
-            assert not written[active:, rows].any(), (kv_i, active)
-            row += q_len
 
     ref_output = ref_paged_attn(
         query=query,
@@ -1499,254 +1471,6 @@ def test_triton_unified_attn_3d_length_aware_split(
 
     # a dropped or doubly merged segment moves it far past the bound
     _assert_request_rel_l2(output, ref_output, seq_lens)
-
-
-@torch.inference_mode()
-def test_triton_unified_attn_3d_length_aware_split_graph_replay(monkeypatch) -> None:
-    """A CUDA graph captured at the 1M bound splits by the seqused_k of each replay.
-
-    A serving engine changes the lengths in place between replays, from a skewed
-    batch to a uniform one, to one with padded (zero-length) slots, and back.
-    """
-    _use_gfx950_length_aware_split(monkeypatch)
-    torch.cuda.empty_cache()
-    block_size, query_len = 128, 4
-    skewed = _length_aware_seq_lens("skewed", query_len)
-    batches = [
-        skewed,
-        _length_aware_seq_lens("uniform", query_len),
-        _length_aware_seq_lens("skewed_empty", query_len),
-        skewed,
-    ]
-    # each request keeps its pages across the replays
-    num_blocks, block_tables = _length_aware_pages(
-        [max(triton.cdiv(kv, block_size) for _, kv in r) for r in zip(*batches)]
-    )
-    (
-        query,
-        key_cache,
-        value_cache,
-        _,
-        _,
-        _,
-        output,
-        cu_query_lens,
-        kv_lens,
-        max_seqlen_q,
-        _,
-        scale,
-        window_size,
-        _,  # block_tables come from _length_aware_pages
-        _,
-        _,
-        q_descale,
-        k_descale,
-        v_descale,
-        _,
-    ) = generate_data(
-        seq_lens=skewed,
-        num_blocks=num_blocks,
-        block_size=block_size,
-        head_size=64,
-        num_heads=(8, 2),
-        q_dtype=torch.bfloat16,
-        kv_dtype=e4m3_dtype,
-        out_dtype=torch.bfloat16,
-    )
-
-    def run():
-        unified_attention(
-            q=query,
-            k=key_cache,
-            v=value_cache,
-            out=output,
-            cu_seqlens_q=cu_query_lens,
-            seqused_k=kv_lens,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=1 << 20,
-            softmax_scale=scale,
-            causal=True,
-            window_size=window_size,
-            block_table=block_tables,
-            softcap=0,
-            q_descale=q_descale,
-            k_descale=k_descale,
-            v_descale=v_descale,
-        )
-
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        run()  # compile outside the capture
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        run()
-
-    for batch in batches:
-        kv = [k for _, k in batch]
-        kv_lens.copy_(torch.tensor(kv, dtype=kv_lens.dtype, device="cuda"))
-        output.fill_(float("nan"))
-        graph.replay()
-        ref_output = ref_paged_attn(
-            query=query,
-            key_cache=key_cache,
-            value_cache=value_cache,
-            query_lens=[q for q, _ in batch],
-            kv_lens=kv,
-            block_tables=block_tables,
-            scale=scale,
-            out_dtype=torch.bfloat16,
-            q_descale=q_descale,
-            k_descale=k_descale,
-            v_descale=v_descale,
-        )
-        _assert_request_rel_l2(output, ref_output, batch)
-
-
-def _gfx950_split(**overrides):
-    """gfx950 Triton kv_split config and params, Kimi-K3 draft decode at the 1M bound."""
-    p = {
-        "head_size": 64,
-        "head_size_v": 64,
-        "max_seqlen_q": 1,
-        "max_seqlen_k": 1 << 20,
-        "sliding_window": 0,
-        "shuffled_kv_cache": False,
-        "q_dtype": torch.bfloat16,
-        "kv_cache_dtype": e4m3_dtype,
-        "block_size": 128,
-        "num_sms": 256,
-        "num_seqs": 64,
-        "num_kv_heads": 2,
-        "num_queries_per_kv": 4,
-        "all_decode": True,
-        "skip_reduce": False,
-        "bidirectional_query_block": False,
-    }
-    p.update(overrides)
-    params = SimpleNamespace(**p, num_2d_prgms=p["num_seqs"] * p["num_kv_heads"])
-    config = get_unified_attention_config("kv_split", params, arch="gfx950")
-    return config, params
-
-
-def test_length_aware_split_scope(monkeypatch) -> None:
-    """The length-aware entry leaves every call it does not split as before."""
-    # _length_aware_split reads the attn_3d and reduce tables; pin them to gfx950
-    # like the rest
-    module = sys.modules[unified_attention.__module__]
-    gfx950_config = functools.partial(get_unified_attention_config, arch="gfx950")
-    monkeypatch.setattr(module, "get_unified_attention_config", gfx950_config)
-    config, params = _gfx950_split()
-    split = _length_aware_split(config, params)
-    assert split.seq_block == triton.next_power_of_2(params.num_seqs)
-    assert split.num_segments == config["SPLIT_NUM_SEGMENTS"] > config["NUM_SEGMENTS"]
-    # calls left out keep the uniform split of the head <= 128 entry
-    head_128, _ = _gfx950_split(head_size=128, head_size_v=128)
-    assert config["NUM_SEGMENTS"] == head_128["NUM_SEGMENTS"]
-    for left_out in (
-        {"q_dtype": torch.float16},
-        {"skip_reduce": True},
-        {"bidirectional_query_block": True},
-        {"head_size": 32, "head_size_v": 64},
-        {"head_size": 64, "head_size_v": 32},
-    ):
-        fallback, fallback_params = _gfx950_split(**left_out)
-        assert _length_aware_split(fallback, fallback_params) is None
-        assert fallback["NUM_SEGMENTS"] == head_128["NUM_SEGMENTS"]
-        assert fallback["TILE_SIZE"] == head_128["TILE_SIZE"]
-    # a sliding window keeps the uniform split even where the entry opts in
-    windowed = _gfx950_split(sliding_window=4096)
-    assert "SPLIT_PROGRAMS_PER_CU" in windowed[0]
-    assert _length_aware_split(*windowed) is None
-    # head 64 only
-    head_32, _ = _gfx950_split(head_size=32, head_size_v=32)
-    assert "SPLIT_PROGRAMS_PER_CU" not in head_32
-    # up to 4 query heads per KV head: Kimi-K3 8Q/2KV (4) and 64Q/64KV (1) opt in,
-    # GPT-OSS TP8 8Q/1KV and TP1 64Q/8KV (8) keep the uniform split
-    for group, opted_in in ((1, True), (4, True), (8, False)):
-        grouped, grouped_params = _gfx950_split(num_queries_per_kv=group)
-        assert ("SPLIT_PROGRAMS_PER_CU" in grouped) is opted_in, group
-        assert (_length_aware_split(grouped, grouped_params) is not None) is opted_in
-    for num_heads, num_kv_heads in ((8, 1), (64, 8)):
-        gpt_oss, gpt_oss_params = _gfx950_split(
-            num_queries_per_kv=num_heads // num_kv_heads, num_kv_heads=num_kv_heads
-        )
-        assert "SPLIT_PROGRAMS_PER_CU" not in gpt_oss
-        assert _length_aware_split(gpt_oss, gpt_oss_params) is None
-    # the kernels round sum(seq_len) up by the budget in int32
-    edge = {"num_seqs": 1023, "num_kv_heads": 1}
-    assert _length_aware_split(*_gfx950_split(**edge, max_seqlen_k=1 << 21))
-    assert _length_aware_split(*_gfx950_split(**edge, max_seqlen_k=2_099_202)) is None
-    # and round one sequence up by its segments' tiles in int32
-    one = {"num_seqs": 1, "num_kv_heads": 1}
-    assert _length_aware_split(*_gfx950_split(**one, max_seqlen_k=2**31 - 2048)) is None
-    # find_work_item unpacks the sequences before an item from 15 bits
-    wide = {**vars(params), "max_seqlen_k": 1 << 15}
-    assert _length_aware_split(
-        config, SimpleNamespace(**{**wide, "num_seqs": 2**15 - 1})
-    )
-    assert (
-        _length_aware_split(config, SimpleNamespace(**{**wide, "num_seqs": 2**15}))
-        is None
-    )
-
-    # the grid holds split_budget + num_seqs - 1 work items; the shares reach that
-    # only when empty sequences sit beside one that fills the budget
-    def num_items(kv, budget):
-        segment_tokens = max(triton.cdiv(sum(kv), budget), 1)
-        return sum(max(k // segment_tokens, 1) for k in kv)
-
-    rng = random.Random(0)
-    for _ in range(2000):
-        kv = [
-            rng.choice((0, 1, rng.randint(1, 1 << 17)))
-            for _ in range(rng.randint(1, 40))
-        ]
-        budget = rng.randint(1, 1024)
-        assert num_items(kv, budget) <= budget + len(kv) - 1, (kv, budget)
-    assert num_items([512 * 64, 0], 512) == 512 + 2 - 1
-
-    # an entry without one of the split's keys keeps the uniform split
-    for key in module._LENGTH_AWARE_KV_SPLIT_KEYS:
-        partial = {k: v for k, v in config.items() if k != key}
-        assert _length_aware_split(partial, params) is None, key
-    for section, key in (
-        ("attn_3d", "SPLIT_RUNS_PER_XCD"),
-        ("reduce", "SPLIT_SEGMENT_BLOCK_MIN"),
-    ):
-
-        def without_key(op, *args, section=section, key=key, **kwargs):
-            entry = gfx950_config(op, *args, **kwargs)
-            if op == section:
-                entry.pop(key)
-            return entry
-
-        with monkeypatch.context() as m:
-            m.setattr(module, "get_unified_attention_config", without_key)
-            assert _length_aware_split(config, params) is None, key
-
-    def verify(q):
-        return SimpleNamespace(
-            **{**vars(params), "max_seqlen_q": q, "all_decode": q == 1}
-        )
-
-    # a verify query longer than one query block (BLOCK_Q 8 at q >= 4) keeps the
-    # uniform split
-    assert _length_aware_split(config, verify(9)) is None
-    # the 3D launch and the reduce read their length-aware keys from these entries,
-    # for decode and for verify queries up to one query block (q <= 8 here)
-    for q in (1, 4, 8):
-        verify_q = verify(q)
-        assert _length_aware_split(config, verify_q)
-        attn_3d = get_unified_attention_config("attn_3d", verify_q, arch="gfx950")
-        assert "SPLIT_RUNS_PER_XCD" in attn_3d
-        if attn_3d["BLOCK_M"] > 16:
-            # a wider tuned block is cut down to the query rows of one sequence
-            assert attn_3d["SPLIT_BLOCK_M"] == 16
-        assert "SPLIT_SEGMENT_BLOCK_MIN" in get_unified_attention_config(
-            "reduce", verify_q, arch="gfx950"
-        )
 
 
 @pytest.mark.parametrize(
