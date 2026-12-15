@@ -305,7 +305,8 @@ entries beneath their routed custom ops.
   FlyDSL launches after a Triton op are reached.
 - **Stamp** `warm_up/call-<entry>-<digest>.<deps>.done` holds what the
   replay depended on: the aiter sources it imported, the variables they
-  name, and the tuned tables it read (`call_replay._config_reads`), each with its
+  name (with the values of the process that waited for the replay, not the
+  replay process's, which differ by design), and the tuned tables it read (`call_replay._config_reads`), each with its
   path and hash. It is reused only while all of them are unchanged. One whose
   table changed at the same path is removed; one recorded under other
   sources, variables or table paths (another install sharing the cache

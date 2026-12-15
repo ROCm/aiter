@@ -717,6 +717,7 @@ def _replay_process(
     deps = answer.get("deps")
     if deps is None:  # not answered (a crash, a timeout)
         deps = aot_warm_up.replay_deps(aot_warm_up.imported_sources(), {})
+    deps = aot_warm_up.with_parent_env(deps)
     return aot_warm_up.stamp_replay(
         stamp,
         f"{REPLAY_MODULE} {signature.entry} {signature.digest()} for {arch} cu_num={cu}",

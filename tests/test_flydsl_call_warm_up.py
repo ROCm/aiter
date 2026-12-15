@@ -9,36 +9,37 @@ import os
 import pytest
 
 
-def test_what_a_replay_process_differs_in_is_not_recorded(monkeypatch):
-    """A replay records the env its stamp holds under in the replay process,
-    the parent compares it with its own: what replay_env sets, drops or
-    makes aiter derive, and per-rank names, must not count, or every process
-    of a multi-arch GPU_ARCHS replays again."""
+def test_a_call_stamp_holds_the_waiting_process_s_values(monkeypatch, tmp_path):
+    """The replay process returns the names its sources name; the values
+    are the parent's. What replay_env sets, drops or makes aiter derive
+    (AITER_GPU_ARCHS from GPU_ARCHS) differs in the replay process by design
+    and must not count, or every process of a multi-arch GPU_ARCHS replays
+    again."""
     from aiter.aot.flydsl import aot_warm_up
     from aiter.aot.flydsl.common import replay_env
 
-    for name, value in (
-        ("GPU_ARCHS", "gfx942;gfx950"),
-        ("AITER_GPU_ARCHS", "gfx942;gfx950"),
-        ("RPDT_FILENAME", "/tmp/rank0.rpd"),
-        ("AITER_TUNE_GEMM", "1"),
-        ("AITER_AOT_IMPORT", "1"),
-    ):
-        monkeypatch.setenv(name, value)
-    parent = dict(os.environ)
+    (tmp_path / "op.py").write_text(
+        'import os\nos.environ.get("AITER_GPU_ARCHS")\nos.getenv("GPU_ARCHS")\n'
+        '"AITER_PICKS_A_KERNEL"\n'
+    )
+    monkeypatch.setattr(aot_warm_up, "_aiter_root", lambda: tmp_path)
+    monkeypatch.setenv("GPU_ARCHS", "gfx942;gfx950")
+    monkeypatch.setenv("AITER_GPU_ARCHS", "gfx942;gfx950")
+    monkeypatch.setenv("AITER_PICKS_A_KERNEL", "1")
     child = replay_env("gfx950", 4)
     child["AITER_GPU_ARCHS"] = "gfx950"  # chip_info.get_gfx_list at import
-    child["RPDT_FILENAME"] = "/tmp/rank1.rpd"
-    differ = {n for n in set(parent) | set(child) if parent.get(n) != child.get(n)}
-    assert {"GPU_ARCHS", "AITER_GPU_ARCHS", "RPDT_FILENAME"} <= differ
-
     with monkeypatch.context() as m:
         m.setattr(os, "environ", child)
-        # As if the replayed sources named every one of them.
-        recorded = aot_warm_up._host_env(differ, True)
-    assert not set(recorded) & differ
-    deps = {"sources": {}, "env": recorded, "tables": []}
+        answered = aot_warm_up.replay_deps(["op.py"], {})
+    assert "env" not in answered
+    assert {"AITER_GPU_ARCHS", "AITER_PICKS_A_KERNEL"} <= set(answered["env_names"])
+    deps = aot_warm_up.with_parent_env(answered)
+    assert deps["env"]["AITER_GPU_ARCHS"] == "gfx942;gfx950"
+    assert deps["env"]["AITER_PICKS_A_KERNEL"] == "1"
+    assert "GPU_ARCHS" not in deps["env"]  # picks no kernel
     assert aot_warm_up.deps_changed(deps) is None
+    monkeypatch.setenv("AITER_PICKS_A_KERNEL", "2")
+    assert aot_warm_up.deps_changed(deps)[0] == "env"
 
 
 def test_a_replay_records_the_tables_it_looks_up_and_no_other_process_pays():

@@ -173,13 +173,10 @@ _READ_ENV = re.compile(
     rb"""|["']([A-Za-z_][A-Za-z0-9_]*)["']\s+(?:not\s+)?in\s+(?:os\.)?environ"""
 )
 # Those that pick no kernel (cache/replay switches, table paths, logging,
-# devices, toolchain paths, ranks, tuning); a trailing "_" is a prefix. A call
-# replay records its env in the replay process and the parent compares it with
-# its own, so this also holds every variable the two differ in by design:
-# those ``common.replay_env`` sets or drops (``GPU_ARCHS``, the visible
-# devices, ``AITER_AOT_*``, ``AITER_MAX_JOBS``, the tuning switches), those
-# aiter derives from them at import (``AITER_GPU_ARCHS``, which
-# ``chip_info.get_gfx_list`` copies ``GPU_ARCHS`` into), and per-rank names
+# devices, toolchain paths, ranks, tuning); a trailing "_" is a prefix. Stamps
+# hold the values of the process that waits for the replay (a call replay
+# returns the names alone, ``with_parent_env``), so ranks share a stamp unless
+# a variable left in differs between them: per-rank names are left out too
 # (``RPDT_FILENAME``).
 _NOT_HOST_ENV = (
     "AITER_FLYDSL_AOT_",
@@ -195,7 +192,6 @@ _NOT_HOST_ENV = (
     "COMPILE_ONLY",
     "CU_NUM",
     "GPU_ARCHS",
-    "AITER_GPU_ARCHS",
     "FLYDSL_GPU_ARCH",
     "FLYDSL_RUNTIME_",
     "FLYDSL_AUTOTUNE_CACHE_DIR",
@@ -311,7 +307,10 @@ def imported_sources() -> list:
 
 def replay_deps(sources, reads: dict, named=()) -> dict:
     """What a replay depended on: the ``sources`` it imported, the tuned
-    tables it read (``reads``) and the files the call names (``named``)."""
+    tables it read (``reads``) and the files the call names (``named``), and
+    the names of the variables those sources name (``env_names``), whose
+    values the waiting process records (:func:`with_parent_env`): the replay
+    process's own differ from them by design (``common.replay_env``)."""
     root = _aiter_root()
     hashes, names = {}, set()
     for rel in sorted(set(sources)):
@@ -334,7 +333,15 @@ def replay_deps(sources, reads: dict, named=()) -> dict:
         {"path": os.path.abspath(path), "sha": _file_digest(path)}
         for path in sorted(set(named))
     ]
-    return {"sources": hashes, "env": _host_env(names, True), "tables": tables}
+    return {"sources": hashes, "env_names": sorted(names), "tables": tables}
+
+
+def with_parent_env(deps: dict) -> dict:
+    """``deps`` of :func:`replay_deps` as a stamp holds them: the variables
+    they name with this process's values."""
+    deps = dict(deps)
+    deps["env"] = _host_env(deps.pop("env_names", ()), True)
+    return deps
 
 
 @functools.cache
