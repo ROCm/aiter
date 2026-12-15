@@ -626,14 +626,23 @@ class TDMKVLoader:
                 block_table_stride,
             )
         else:
+            # Non-shuffled cache [num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_SIZE] with arbitrary block/head strides
+            # (vLLM passes a transpose/split view: head stride != HEAD_SIZE, block stride != BLOCK_SIZE * token
+            # stride): put this program's KV head in the base and address a page by its block stride, in rows of
+            # the token stride.
             k_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-                base=key_cache_ptr,
+                base=(
+                    key_cache_ptr
+                    if cfg.SHUFFLED_KV_CACHE
+                    else key_cache_ptr + kv_head_idx * cfg.stride_k_cache_2
+                ),
                 shape=(
                     (cfg.num_blocks * cfg.NUM_KV_HEADS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE)
                     if cfg.SHUFFLED_KV_CACHE
                     else (
-                        cfg.num_blocks * cfg.BLOCK_SIZE,
-                        cfg.NUM_KV_HEADS * cfg.HEAD_SIZE,
+                        cfg.num_blocks
+                        * (cfg.stride_k_cache_0 // cfg.stride_k_cache_1),
+                        cfg.HEAD_SIZE,
                     )
                 ),
                 strides=(cfg.stride_k_cache_1, 1),
@@ -644,14 +653,23 @@ class TDMKVLoader:
                 ),
                 layout=kv_cfg.shared_k_layout,
             )
+            # Non-shuffled cache [num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_SIZE] with arbitrary block/head strides
+            # (vLLM passes a transpose/split view: head stride != HEAD_SIZE, block stride != BLOCK_SIZE * token
+            # stride): put this program's KV head in the base and address a page by its block stride, in rows of
+            # the token stride.
             v_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-                base=value_cache_ptr,
+                base=(
+                    value_cache_ptr
+                    if cfg.SHUFFLED_KV_CACHE
+                    else value_cache_ptr + kv_head_idx * cfg.stride_v_cache_2
+                ),
                 shape=(
                     (cfg.num_blocks * cfg.NUM_KV_HEADS, cfg.BLOCK_SIZE * cfg.HEAD_SIZE)
                     if cfg.SHUFFLED_KV_CACHE
                     else (
-                        cfg.num_blocks * cfg.BLOCK_SIZE,
-                        cfg.NUM_KV_HEADS * cfg.HEAD_SIZE,
+                        cfg.num_blocks
+                        * (cfg.stride_v_cache_0 // cfg.stride_v_cache_1),
+                        cfg.HEAD_SIZE,
                     )
                 ),
                 strides=(cfg.stride_v_cache_1, 1),
@@ -830,8 +848,11 @@ class TDMKVLoader:
             ]
         else:
             offsets = [
-                (k_offset * (self.cfg.BLOCK_SIZE)).to(gl.int32),
-                (self.kv_head_idx * self.cfg.stride_k_cache_2).to(gl.int32),
+                (
+                    k_offset
+                    * (self.cfg.stride_k_cache_0 // self.cfg.stride_k_cache_1)
+                ).to(gl.int32),
+                0,
             ]
         gl.amd.gfx1250.tdm.async_load(
             self.k_desc, offsets, self.k_shared.index(buffer_id)
@@ -850,8 +871,11 @@ class TDMKVLoader:
             ]
         else:
             offsets = [
-                (v_offset * (self.cfg.BLOCK_SIZE)).to(gl.int32),
-                (self.kv_head_idx * self.cfg.stride_v_cache_2).to(gl.int32),
+                (
+                    v_offset
+                    * (self.cfg.stride_v_cache_0 // self.cfg.stride_v_cache_1)
+                ).to(gl.int32),
+                0,
             ]
         gl.amd.gfx1250.tdm.async_load(
             self.v_desc, offsets, self.v_shared.index(buffer_id)
