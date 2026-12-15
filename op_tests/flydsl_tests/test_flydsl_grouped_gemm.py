@@ -1356,6 +1356,36 @@ def test_grouped_a8w8_gptoss_row_selects_persistent_workers(monkeypatch):
     assert calls == [(32, 512, 4, 96)] * 2
 
 
+def test_grouped_a8w8_gptoss_row_mixes_kernels(monkeypatch):
+    """The tuned GPT-OSS row at 8192 tokens: the memory-bound kernel with the
+    fused quant for GEMM1, the compute-bound kernel for GEMM2."""
+    calls = _count_a8w8_gemms(
+        monkeypatch, ("tile_m", "m_warp", "n_warp", "a_scale_m16k4")
+    )
+    run_moe("a8w8", experts=64, tokens=8192, topk=4, model_dim=3072, inter_dim=3072)
+    assert calls == [(128, 1, 4, True), (256, 2, 2, False)]
+
+
+def test_grouped_a8w8_kernel_bench_times_the_a8w8_gemms(monkeypatch):
+    """The per-kernel bench replays the a8w8 GEMMs, not the a8w4 GEMM."""
+    from aiter.ops.flydsl import grouped_gemm_mxfp4
+
+    def a8w4_gemm(*args, **kwargs):
+        raise AssertionError("the a8w4 GEMM ran on a8w8 operands")
+
+    monkeypatch.setattr(
+        grouped_gemm_mxfp4, "flydsl_grouped_gemm_a8w4_masked", a8w4_gemm
+    )
+    calls = _count_a8w8_gemms(monkeypatch)
+    metrics = run_moe("a8w8", kernel_bench=True, warmup=1, iters=3)
+    # The pipeline call, then the warm-up and the timed calls of each GEMM.
+    assert len(calls) > 2 and len(calls) % 2 == 0
+    assert calls[2:] == [calls[0]] * (len(calls) // 2 - 1) + [calls[1]] * (
+        len(calls) // 2 - 1
+    )
+    assert metrics["passed"]
+
+
 @pytest.mark.parametrize("activation", [ActivationType.Silu, ActivationType.Swiglu])
 def test_grouped_a4w4_swiglu_limit_clamps(activation):
     run_moe("a4w4", activation=activation, swiglu_limit=1.0)

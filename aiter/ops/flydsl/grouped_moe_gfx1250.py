@@ -1833,7 +1833,7 @@ def _grouped_a8w4_tdm_moe(
                 ),
             )
         )
-        if not _fuse_quant:
+        if not (_a8w8_fq if _is_a8w8 else _fuse_quant):
             kernel_bench_callable.append(
                 (
                     "quant_a2",
@@ -1853,7 +1853,70 @@ def _grouped_a8w4_tdm_moe(
                     ),
                 )
             )
-        if _fuse_quant:
+        if _is_a8w8:
+            # The same calls as the a8w8 pipeline above.
+            kernel_bench_callable.append(
+                (
+                    "gemm1",
+                    functools.partial(
+                        flydsl_grouped_gemm_a8w8_masked,
+                        y,
+                        a1_payload,
+                        w1_u8,
+                        a1_scale,
+                        w1_scale.view(torch.uint8),
+                        psum,
+                        n_experts=E,
+                        contiguous_m=contiguous_m,
+                        N=two_inter,
+                        K=model_dim,
+                        tile_m=tile_m,
+                        tile_n=tile_n,
+                        tile_k=tile_k,
+                        m_warp=m_warp,
+                        n_warp=n_warp,
+                        num_buffers=num_buffers,
+                        cluster_n=cluster_n,
+                        swiglu=True,
+                        swiglu_limit=sl,
+                        bias=_b1,
+                        m_align=_align_m,
+                        persistent_workers=persistent_workers,
+                        a_scale_m16k4=True,
+                        scale_out=a2_scale if _a8w8_fq else None,
+                    ),
+                )
+            )
+            kernel_bench_callable.append(
+                (
+                    "gemm2",
+                    functools.partial(
+                        flydsl_grouped_gemm_a8w8_masked,
+                        grouped_out,
+                        a2_payload,
+                        w2_u8,
+                        a2_scale,
+                        w2_scale.view(torch.uint8),
+                        psum,
+                        n_experts=E,
+                        contiguous_m=contiguous_m,
+                        N=model_dim,
+                        K=inter_dim,
+                        tile_m=tile_m2,
+                        tile_n=tile_n2,
+                        tile_k=tile_k2,
+                        m_warp=m_warp2,
+                        n_warp=n_warp2,
+                        num_buffers=num_buffers2,
+                        cluster_n=cluster_n2,
+                        bias=_b2,
+                        m_align=_align_m,
+                        persistent_workers=persistent_workers2,
+                        a_scale_m16k4=not _a8w8_fq,
+                    ),
+                )
+            )
+        elif _fuse_quant:
             kernel_bench_callable.append(
                 (
                     "gemm1",
@@ -1953,51 +2016,52 @@ def _grouped_a8w4_tdm_moe(
                     ),
                 )
             )
-        kernel_bench_callable.append(
-            (
-                "gemm2",
-                functools.partial(
-                    flydsl_grouped_gemm_a8w4_masked,
-                    grouped_out,
-                    a2_payload,
-                    w2_u8,
-                    a2_scale,
-                    w2s_i32,
-                    psum,
-                    n_experts=E,
-                    contiguous_m=contiguous_m,
-                    N=model_dim,
-                    K=inter_dim,
-                    tile_m=tile_m2,
-                    tile_n=tile_n2,
-                    tile_k=tile_k2,
-                    m_warp=m_warp2,
-                    n_warp=n_warp2,
-                    out_is_f16=out_is_f16,
-                    a_is_fp4=_a_is_fp4,
-                    a_preshuffled=int(a_preshuffled),
-                    stage1_act=0,
-                    bias=_b2,
-                    num_buffers=num_buffers2,
-                    persistent_workers=persistent_workers2,
-                    persistent_contiguous_chunks=int(_stage2_contiguous_tasks),
-                    reuse_resident_b=int(_stage2_reuse_resident_b),
-                    defer_output_store_wait=defer_output_store_wait2,
-                    m_expert_tile_map=_m_expert_tile_map,
-                    expert_tile_m=min(tile_m, tile_m2),
-                    packed_expert_map=int(_packed_expert_map),
-                    cluster_m=cluster_m2,
-                    cluster_n=cluster_n2,
-                    waves_per_tensor_tdm=waves_per_tensor_tdm2,
-                    next_stage_prefetch=next_stage_prefetch,
-                    tdm_as_in_prologue=tdm_as_in_prologue,
-                    tdm_b_th=tdm_b_th,
-                    lds_soa_load_interleave=lds_soa_load_interleave,
-                    rolled_drain=rolled_drain,
-                    k_waves=k_waves2,
-                ),
+        if not _is_a8w8:
+            kernel_bench_callable.append(
+                (
+                    "gemm2",
+                    functools.partial(
+                        flydsl_grouped_gemm_a8w4_masked,
+                        grouped_out,
+                        a2_payload,
+                        w2_u8,
+                        a2_scale,
+                        w2s_i32,
+                        psum,
+                        n_experts=E,
+                        contiguous_m=contiguous_m,
+                        N=model_dim,
+                        K=inter_dim,
+                        tile_m=tile_m2,
+                        tile_n=tile_n2,
+                        tile_k=tile_k2,
+                        m_warp=m_warp2,
+                        n_warp=n_warp2,
+                        out_is_f16=out_is_f16,
+                        a_is_fp4=_a_is_fp4,
+                        a_preshuffled=int(a_preshuffled),
+                        stage1_act=0,
+                        bias=_b2,
+                        num_buffers=num_buffers2,
+                        persistent_workers=persistent_workers2,
+                        persistent_contiguous_chunks=int(_stage2_contiguous_tasks),
+                        reuse_resident_b=int(_stage2_reuse_resident_b),
+                        defer_output_store_wait=defer_output_store_wait2,
+                        m_expert_tile_map=_m_expert_tile_map,
+                        expert_tile_m=min(tile_m, tile_m2),
+                        packed_expert_map=int(_packed_expert_map),
+                        cluster_m=cluster_m2,
+                        cluster_n=cluster_n2,
+                        waves_per_tensor_tdm=waves_per_tensor_tdm2,
+                        next_stage_prefetch=next_stage_prefetch,
+                        tdm_as_in_prologue=tdm_as_in_prologue,
+                        tdm_b_th=tdm_b_th,
+                        lds_soa_load_interleave=lds_soa_load_interleave,
+                        rolled_drain=rolled_drain,
+                        k_waves=k_waves2,
+                    ),
+                )
             )
-        )
 
     if enable_ep_scatter:
         # GEMM2 already P2P-wrote every route result into the peers' combine
