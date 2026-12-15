@@ -754,6 +754,38 @@ def mega_mhc(
             raise ValueError("Mega-MHC mxfp8 on gfx1250 requires H divisible by 128")
         if res_preshuffle and arch != "gfx1250":
             raise RuntimeError("Mega-MHC res_preshuffle requires gfx1250")
+        if (
+            os.getenv("AITER_FLYDSL_MHC_WAVE32") == "1"
+            and arch == "gfx1250" and not res_preshuffle and w_preshuffle_bf16
+            and pre_mix is not None and workspace is None and t > 0
+            and h % 256 == 0 and h <= 8192 and 1 <= sinkhorn_repeat <= 32
+            and (out_dtype == "bf16" or scale_row_major)
+        ):
+            from .flydsl.kernels.mhc_wave32 import build_mhc
+            from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+            from .flydsl.mhc_post import try_post
+
+            if has_post and not try_post(
+                residual_out, sublayer_out, residual, post_layer_mix.view(t, 4, 1), comb_res_mix
+            ):
+                raise ValueError("Unsupported mHC post layout")
+            sums = hc_base.new_empty((t, 25))
+            gates = hc_base.new_empty((t, 4))
+            matrix = hc_base.new_empty((t, 16))
+            next_pre = hc_base.new_empty((t, 4))
+            norm = residual.new_empty((t, h))
+            quantize = out_dtype == "mxfp8"
+            quant = norm.new_empty((t, h), dtype=torch.float8_e4m3fn) if quantize else norm
+            scales = norm.new_empty((t, h // 32), dtype=torch.uint8) if quantize else norm
+            _run_compiled(
+                build_mhc(device.index, h, sinkhorn_repeat, quantize), residual_out,
+                fn.view(torch.bfloat16), sums, hc_scale, hc_base, gates, matrix,
+                next_pre, pre_mix, norm_weight, norm, quant, scales, float(rms_eps),
+                float(hc_pre_eps), float(hc_sinkhorn_eps), float(hc_post_mult_value),
+                float(norm_eps), t, current_stream_arg(device),
+            )
+            layer_input = (norm, quant, scales) if quantize else norm
+            return residual_out, gates.unsqueeze(-1), matrix.view(t, 4, 4), layer_input, next_pre
         if not w_preshuffle_bf16:
             from .mhc import mhc_fused_post_pre_delayed_asm_supported
 
