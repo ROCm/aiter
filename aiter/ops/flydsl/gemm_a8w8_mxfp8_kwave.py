@@ -20,7 +20,7 @@ import re
 import torch
 from torch import Tensor
 
-from .aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 
 NAME_PREFIX = "flydsl_mxfp8_kw"
 SCALE_GROUP = 32

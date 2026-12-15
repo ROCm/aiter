@@ -107,6 +107,9 @@ import threading
 import time
 from pathlib import Path
 
+# aiter.ops.flydsl installs the source snapshot (source_snapshot.install) before
+# FlyDSL or any kernel is imported, and this module imports FlyDSL below.
+import aiter.ops.flydsl  # noqa: F401  isort: skip
 import flydsl
 import flydsl.compiler as flyc
 import torch
@@ -118,12 +121,20 @@ from flydsl.expr.typing import Constexpr
 from flydsl.utils import env as fly_env
 
 from aiter import logger
+from aiter.aot.flydsl import source_snapshot
 from aiter.aot.flydsl.sources import AOT_CACHES
 from aiter.aot.flydsl.sources import COMMON_ENV as _COMMON_ENV
 from aiter.aot.flydsl.sources import COMMON_SOURCES as _COMMON_SOURCES
 from aiter.aot.flydsl.sources import ENV_NOT_CODE as _ENV_NOT_CODE
 from aiter.aot.flydsl.sources import WARM_UP_MODULES as _WARM_UP_MODULES
-from aiter.ops.flydsl import source_snapshot
+
+# Declared sources are relative to aiter/ops/flydsl, where the launchers and
+# kernels are; this module is in aiter/aot/flydsl.
+_OPS_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "ops",
+    "flydsl",
+)
 
 __all__ = ["FlyDSLAotCache", "aot_cache_mode", "cache_root", "fingerprint"]
 
@@ -463,7 +474,7 @@ def _input(name: str):
 def _source_files(sources) -> list:
     """The files a cache declares: each path as given if absolute, else under
     ``aiter/ops/flydsl``; a directory stands for every ``.py`` below it."""
-    base = os.path.dirname(os.path.realpath(__file__))
+    base = os.path.realpath(_OPS_DIR)
     files = set()
     for src in sources:
         path = os.path.realpath(os.path.join(base, os.fspath(src)))
@@ -492,7 +503,7 @@ def _kernel_imports(path: str) -> frozenset:
     """The files under ``aiter/ops/flydsl/kernels`` that ``path`` imports,
     anywhere in it (read from its text; nothing is imported)."""
     root = Path(_tracked_root())
-    kernels = Path(__file__).resolve().parent / "kernels"
+    kernels = Path(_OPS_DIR).resolve() / "kernels"
     module = ".".join(("aiter", *Path(path).relative_to(root).with_suffix("").parts))
     found = set()
     for node in ast.walk(ast.parse(Path(path).read_bytes())):
@@ -519,7 +530,7 @@ def _kernel_imports(path: str) -> frozenset:
 def _undeclared_imports(files) -> list:
     """Kernel files that the declared kernel files import and that are not
     declared themselves: sources someone forgot."""
-    kernels = str(Path(__file__).resolve().parent / "kernels") + os.sep
+    kernels = str(Path(_OPS_DIR).resolve() / "kernels") + os.sep
     declared = set(files)
     missing = set()
     for f in files:
@@ -788,7 +799,9 @@ class _JitKernel:
     """The in-process FlyDSL path, for mode ``0`` and launches with no entry."""
 
     def __init__(self, exe, key):
-        from .kernels.tensor_shim import _run_compiled  # imports this module
+        from aiter.ops.flydsl.kernels.tensor_shim import (
+            _run_compiled,  # imports this module
+        )
 
         self._exe = exe
         self._key = key
@@ -993,7 +1006,7 @@ class FlyDSLAotCache:
                     f"aiter/aot/flydsl/sources.py; do not pass sources= or env="
                 )
             sources, env = declared.get("sources", ()), declared.get("env", ())
-        elif _creation_file().startswith(os.path.dirname(__file__) + os.sep):
+        elif _creation_file().startswith(_OPS_DIR + os.sep):
             # A name that was not entered there (or was misspelled here) would
             # quietly depend on its own file and the common ones only.
             raise ValueError(

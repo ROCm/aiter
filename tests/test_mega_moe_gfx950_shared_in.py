@@ -20,8 +20,8 @@ pytest.importorskip("mori.shmem", reason="MegaMoE's runtime imports mori")
 
 import torch
 
+from aiter.aot.flydsl import aot_cache
 from aiter.aot.flydsl.sources import AOT_CACHES, ENV_NOT_CODE
-from aiter.ops.flydsl import aot_cache
 from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2
 from aiter.ops.flydsl.kernels.mega_moe import v41_shared_expert as v41
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (

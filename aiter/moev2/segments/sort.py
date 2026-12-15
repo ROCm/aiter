@@ -406,6 +406,38 @@ def _mxfp4_aux_instance_supported(experts, topk, hidden, block_m, zero_init):
     )
 
 
+@functools.cache
+def _flydsl_env():
+    try:
+        from flydsl.utils import env
+    except ImportError:
+        return None
+    return env
+
+
+@functools.lru_cache(maxsize=4096)
+def _kept_opus_workspace_bytes(tokens, num_experts, topk, dispatch_policy, device):
+    return aiter.moe_sorting_opus_get_workspace_size(
+        tokens, num_experts, topk, dispatch_policy, device
+    )
+
+
+def _opus_workspace_bytes(tokens, num_experts, topk, dispatch_policy, device):
+    """The Opus sort's workspace size, asked once per shape and device. An AOT
+    dry run answers this query itself (0: it launches no sort), so under
+    FlyDSL's COMPILE_ONLY the size is neither kept nor read from what a real
+    call kept: a kept dry-run answer would leave a real sort without its
+    workspace."""
+    env = _flydsl_env()
+    if env is not None and env.compile.compile_only:
+        return aiter.moe_sorting_opus_get_workspace_size(
+            tokens, num_experts, topk, dispatch_policy, device
+        )
+    return _kept_opus_workspace_bytes(
+        tokens, num_experts, topk, dispatch_policy, device
+    )
+
+
 def _moe_sorting_impl(
     topk_ids,
     topk_weights,
@@ -497,7 +529,7 @@ def _moe_sorting_impl(
         aux_reverse_sorted = torch.empty(M * topk, dtype=dtypes.i32, device=device)
 
     if use_opus:
-        ws_size = aiter.moe_sorting_opus_get_workspace_size(
+        ws_size = _opus_workspace_bytes(
             M, num_experts, topk, dispatch_policy, topk_ids.get_device()
         )
         workspace = (
@@ -684,8 +716,11 @@ def moe_sorting(
     output_aux=False,
     output=None,
     unordered=False,
+    impl=None,
 ):
     """Sort ``topk_ids`` into the padded per-expert layout the MoE GEMMs consume.
+
+    ``impl``: called in place of this module's ``_moe_sorting_impl`` (None: that one).
 
     ``unordered=True`` (with ``accumulate=False``, no EP mask, E == 128, M <= 512, gfx950) lets the sort use the
     one-workgroup kernel; the order of the pairs inside an expert is then unspecified and may vary from run to
@@ -745,7 +780,7 @@ def moe_sorting(
             num_local_tokens,
         )
     try:
-        return _moe_sorting_impl(
+        return (_moe_sorting_impl if impl is None else impl)(
             topk_ids,
             topk_weights,
             num_experts,
