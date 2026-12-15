@@ -330,6 +330,7 @@ def _launch_gemm_mxfp8_preshuffle_gfx1250(
     x_scale_group_size,
     is_x_scale_transposed,
     grid,
+    scale_mode,
 ):
     # Checks the gfx1250 Gluon config against the inputs and launches the kernel into c:
     # the (M, N) output, or the fp32 (NUM_KSPLIT, M, N) partials with split-K.
@@ -350,7 +351,11 @@ def _launch_gemm_mxfp8_preshuffle_gfx1250(
         config["BLOCK_SIZE_K"],
     )
     num_warps, num_ctas = config["num_warps"], config["num_ctas"]
-    scale_mode = config["SCALE_MODE"]
+    # The caller prepared the scales: a config for another layout would read them wrong.
+    assert config["SCALE_MODE"] == scale_mode, (
+        f"the config has SCALE_MODE {config['SCALE_MODE']!r}, but the scales are in the "
+        f"{scale_mode!r} layout: pass a config for {scale_mode!r}"
+    )
     ctas_m, ctas_n = cluster_shape(num_ctas, block_m, block_n)
     cta_m, cta_n = block_m // ctas_m, block_n // ctas_n
 
@@ -481,12 +486,13 @@ def gemm_afp8wfp8_preshuffle(
     x_scale_group_size: int = 128,
     is_x_scale_transposed: bool = False,
     backend: str | None = None,
+    scale_mode: str = "block",
 ) -> torch.Tensor:
     """
     Preshuffle variant of gemm_afp8wfp8. The weight tensor has already been
     permuted via aiter.ops.shuffle.shuffle_weight(..., layout=(16, 16)). The
-    scales are in the compact 128x128 layout, except for a gfx1250 Gluon config
-    with a shuffled SCALE_MODE (see config).
+    scales are in the compact 128x128 layout, except with a shuffled scale_mode
+    on gfx1250 (see scale_mode).
 
     Uses the gluon backend automatically on supported architectures (gfx1250)
     and the triton backend everywhere else. Pass ``backend`` to force a choice.
@@ -505,8 +511,10 @@ def gemm_afp8wfp8_preshuffle(
             GROUP_SIZE_M, num_warps, NUM_BUFFERS, num_ctas, NUM_KSPLIT,
             LOOP_UNROLL_FACTOR, waves_per_eu, cache_modifier, TDM_FUSION (1: fused TDM ops for the copies of a K tile),
             REGISTER_STORE (0: TDM store, 1: buffer store, 2: coalesced buffer
-            store), B2B_WMMA (back-to-back WMMA issue) and SCALE_MODE. SCALE_MODE
-            "block" takes the scales above. "n8k0", "n32k4" and "128row" take one
+            store), B2B_WMMA (back-to-back WMMA issue) and SCALE_MODE, which must
+            be scale_mode.
+        scale_mode: Layout of x_scales and w_scales. "block" (default) takes the
+            scales above. "n8k0", "n32k4" and "128row" take one
             scale per 32 K for x and w (x_scale_group_size 32, not transposed),
             shuffled with aiter.ops.triton.utils.shuffle.shuffle_scale_gemm_gfx1250
             (w_scales after expand_block_scales; x_scales only for M >= 32).
@@ -514,6 +522,8 @@ def gemm_afp8wfp8_preshuffle(
             activations (default), 32 for MX activations.
         is_x_scale_transposed: x_scales bytes are column-major, i.e. logically
             (K // group, M). Default False (row-major).
+            The wrapper raises if the config is for another layout. The Triton
+            backend takes only "block".
         backend: "triton", "gluon", or None (auto-detect).
 
     Returns:
@@ -552,7 +562,10 @@ def gemm_afp8wfp8_preshuffle(
         )
 
     config = copy.deepcopy(config)
-    if backend == "gluon" and config["SCALE_MODE"] != "block":
+    assert (
+        backend == "gluon" or scale_mode == "block"
+    ), f"scale_mode {scale_mode!r} needs the gfx1250 Gluon backend"
+    if scale_mode != "block":
         stride_asm, stride_ask = x_scales.stride(0), x_scales.stride(1)
     else:
         stride_asm, stride_ask = _resolve_x_scale_strides(
@@ -594,6 +607,7 @@ def gemm_afp8wfp8_preshuffle(
             x_scale_group_size,
             is_x_scale_transposed,
             grid,
+            scale_mode,
         )
     else:
         _gemm_afp8wfp8_preshuffle_kernel[grid](
