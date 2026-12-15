@@ -23,8 +23,15 @@ iterations first and then only the N fastest of each shape at --iters:
 
 Check the result with --run_config <tuned.csv> (the production op on every
 shape) and op_tests/tuning_tests/test_config_shape_collision.py.
+
+--combo fp4,fp8 tunes gemm_a4w8_mxfp8 instead (fp4 A x fp8 B, the
+a4w8_mxscale_bpreshuffle table, AITER_CONFIG_GEMM_A4W8_MXSCALE_BPRESHUFFLE):
+
+    python3 csrc/gemm_a8w4_mxscale_bpreshuffle/gemm_a8w4_mxscale_bpreshuffle_tune.py \\
+        --combo fp4,fp8 -i <untuned.csv> -o <a4w8 tuned.csv>
 """
 
+import argparse
 from typing import Any, ClassVar
 
 import pandas as pd
@@ -41,18 +48,34 @@ TUNED_FILE = "aiter/configs/model_configs/dsv41_a8w4_mxscale_bpreshuffle_tuned_g
 UNTUNED_FILE = (
     "aiter/configs/model_configs/dsv41_a8w4_mxscale_bpreshuffle_untuned_gemm.csv"
 )
+A8W4, A4W8 = ("fp8", "fp4"), ("fp4", "fp8")
+A4W8_TUNED_FILE = "aiter/configs/a4w8_mxscale_bpreshuffle_tuned_gemm.csv"
+A4W8_UNTUNED_FILE = "aiter/configs/a4w8_mxscale_bpreshuffle_untuned_gemm.csv"
 GEMM_KEYS = ["x", "weight_shuffle", "x_scale", "w_scale", "out"]
 REF_ARGS = (["x_deq", "w_deq"], dtypes.bf16)
 
 
-def generate_data(m, n, k, seed, device="cuda"):
-    """fp8 A and fp4 B with e8m0 scales around 2^-3..2^3 (as the mxfp8 tuner's),
-    the scales shuffle_scale'd for the kernel and dequantized for the reference."""
-    torch.manual_seed(seed)
-    x = (torch.randn((m, k), device=device) * 2).to(dtypes.fp8)
-    weight = fp4_utils.f32_to_mxfp4(torch.randn((n, k), device=device)).view(
+def _fp8(rows, k, device):
+    return (torch.randn((rows, k), device=device) * 2).to(dtypes.fp8)
+
+
+def _fp4(rows, k, device):
+    return fp4_utils.f32_to_mxfp4(torch.randn((rows, k), device=device)).view(
         torch.uint8
     )
+
+
+def _deq(q):
+    return fp4_utils.mxfp4_to_f32(q) if q.dtype == torch.uint8 else q.to(dtypes.fp32)
+
+
+def generate_data(m, n, k, seed, device="cuda", combo=A8W4):
+    """fp8 / fp4 operands of ``combo`` (A, B) with e8m0 scales around 2^-3..2^3
+    (as the mxfp8 tuner's), the scales shuffle_scale'd for the kernel and
+    dequantized for the reference."""
+    torch.manual_seed(seed)
+    x = (_fp8 if combo[0] == "fp8" else _fp4)(m, k, device)
+    weight = (_fp8 if combo[1] == "fp8" else _fp4)(n, k, device)
     x_scale = torch.randint(124, 131, (m, k // 32), dtype=torch.uint8, device=device)
     w_scale = torch.randint(124, 131, (n, k // 32), dtype=torch.uint8, device=device)
 
@@ -65,8 +88,8 @@ def generate_data(m, n, k, seed, device="cuda"):
         "x_scale": shuffle_scale(x_scale.view(dtypes.fp8_e8m0)),
         "w_scale": shuffle_scale(w_scale.view(dtypes.fp8_e8m0)),
         "out": torch.empty(m, n, dtype=dtypes.bf16, device=device),
-        "x_deq": x.to(dtypes.fp32) * scale(x_scale),
-        "w_deq": fp4_utils.mxfp4_to_f32(weight) * scale(w_scale),
+        "x_deq": _deq(x) * scale(x_scale),
+        "w_deq": _deq(weight) * scale(w_scale),
     }
 
 
@@ -80,8 +103,14 @@ def run_gemm_flydsl(x, weight_shuffle, x_scale, w_scale, out, kernel_name):
     return run_gemm_a8w4_gfx950(x, weight_shuffle, x_scale, w_scale, out, kernel_name)
 
 
-def candidates(m, n, k, wpe=None, xcd=None):
-    """[(kernel_id, kernelInstance)] of the a8w4 catalog that run (m, n, k), less
+def run_gemm_flydsl_a4w8(x, weight_shuffle, x_scale, w_scale, out, kernel_name):
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a4w8_gfx950
+
+    return run_gemm_a4w8_gfx950(x, weight_shuffle, x_scale, w_scale, out, kernel_name)
+
+
+def candidates(m, n, k, wpe=None, xcd=None, combo=A8W4):
+    """[(kernel_id, kernelInstance)] of the ``combo`` catalog that run (m, n, k), less
     the waves_per_eu / xcd_swizzle values not in ``wpe`` / ``xcd`` (None: all)."""
     from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
         A8W4_MFMA_TILE_SCALES,
@@ -92,15 +121,16 @@ def candidates(m, n, k, wpe=None, xcd=None):
         return []
     return [
         (i, ki)
-        for i, ki in candidates_for(
-            "fp8", "fp4", m, n, k, **dict(A8W4_MFMA_TILE_SCALES)
-        )
+        for i, ki in candidates_for(*combo, m, n, k, **dict(A8W4_MFMA_TILE_SCALES))
         if (wpe is None or ki.waves_per_eu in wpe)
         and (xcd is None or ki.xcd_swizzle in xcd)
     ]
 
 
 class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
+    COMBO = A8W4
+    TAG = "a8w4"
+    RUN = staticmethod(run_gemm_flydsl)
     ARG_DEFAULTS: ClassVar[dict[str, Any]] = {
         **GemmCommonTuner.ARG_DEFAULTS,
         "tune_file": TUNED_FILE,
@@ -119,9 +149,15 @@ class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
     def _clear_op_caches(self):
         from aiter.ops import gemm_op_a8w4 as _op
 
-        _op._a8w4_mxscale_kernel_name_gfx950.cache_clear()
+        getattr(_op, f"_{self.TAG}_mxscale_kernel_name_gfx950").cache_clear()
 
     def _setup_specific_arguments(self):
+        self.parser.add_argument(
+            "--combo",
+            choices=["fp8,fp4", "fp4,fp8"],
+            default="fp8,fp4",
+            help="A,B dtypes: fp8,fp4 tunes gemm_a8w4_mxfp8, fp4,fp8 gemm_a4w8_mxfp8",
+        )
         self.parser.add_argument(
             "--wpe",
             type=int,
@@ -166,7 +202,7 @@ class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
         total, compiles = 0, set()
         for r in shapes.itertuples(index=False):
             m, n, k = int(r.M), int(r.N), int(r.K)
-            cands = candidates(m, n, k, args.wpe, args.xcd)
+            cands = candidates(m, n, k, args.wpe, args.xcd, self.COMBO)
             total += len(cands)
             compiles.update((ki.name, n, k) for _, ki in cands)
             print(f"M={m} N={n} K={k}: {len(cands)} candidates")
@@ -188,8 +224,8 @@ class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
                     (
                         (info_keys, kernel_id, ki.split_k, ki.name, "flydsl"),
                         generate_data,
-                        (m, n, k, 0),
-                        run_gemm_flydsl,
+                        (m, n, k, 0, "cuda", self.COMBO),
+                        self.RUN,
                         (GEMM_KEYS, ki.name),
                         dict(run_kwargs),
                         run_torch,
@@ -221,16 +257,16 @@ class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
     def tune(self, untunedf, tunedf, args):
         gfx = self.get_gfx()
         if gfx != "gfx950":
-            logger.warning(f"gemm_a8w4_mxfp8 tuner covers gfx950 only, got {gfx}")
+            logger.warning(f"gemm_{self.TAG}_mxfp8 tuner covers gfx950 only, got {gfx}")
             return []
         cu_num = self.get_cu_num()
         per_shape = {}
         for r in untunedf.itertuples(index=False):
             shape = (int(r.M), int(r.N), int(r.K))
-            per_shape[shape] = candidates(*shape, args.wpe, args.xcd)
+            per_shape[shape] = candidates(*shape, args.wpe, args.xcd, self.COMBO)
             if not per_shape[shape]:
                 logger.warning(
-                    f"no a8w4 kernel fits M={shape[0]} N={shape[1]} K={shape[2]}"
+                    f"no {self.TAG} kernel fits M={shape[0]} N={shape[1]} K={shape[2]}"
                 )
         if args.screen_top <= 0:
             return self._run(per_shape, gfx, cu_num, args, args.iters, False)
@@ -283,10 +319,12 @@ class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
         return pd.concat([pd.DataFrame(r) for r in rows], ignore_index=True)
 
     def run_config(self, args):
-        """The production op on every shape: gemm_a8w4_mxfp8 with the tuned table in
-        effect."""
-        from aiter.ops.gemm_op_a8w4 import gemm_a8w4_mxfp8
+        """The production op on every shape: gemm_{a8w4,a4w8}_mxfp8 with the tuned
+        table in effect."""
+        from aiter.ops import gemm_op_a8w4
         from aiter.test_common import checkAllclose, run_perftest
+
+        op = getattr(gemm_op_a8w4, f"gemm_{self.TAG}_mxfp8")
 
         results = []
         for i in range(len(self.untunedf)):
@@ -295,9 +333,9 @@ class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
             shape_str = f"({M}, {N}, {K})"
             allowed, allowed_desc = self._get_run_config_err_ratio_limit(row, args)
             try:
-                d = generate_data(M, N, K, 0)
+                d = generate_data(M, N, K, 0, combo=self.COMBO)
                 out, us = run_perftest(
-                    gemm_a8w4_mxfp8,
+                    op,
                     d["x"],
                     d["weight_shuffle"],
                     d["x_scale"],
@@ -325,7 +363,24 @@ class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
         return results
 
 
+class GemmA4W8MxscaleBpreshuffleTuner(GemmA8W4MxscaleBpreshuffleTuner):
+    """--combo fp4,fp8: gemm_a4w8_mxfp8's pipeline, data and table."""
+
+    COMBO = A4W8
+    TAG = "a4w8"
+    RUN = staticmethod(run_gemm_flydsl_a4w8)
+    ARG_DEFAULTS: ClassVar[dict[str, Any]] = {
+        **GemmA8W4MxscaleBpreshuffleTuner.ARG_DEFAULTS,
+        "tune_file": A4W8_TUNED_FILE,
+        "untune_file": A4W8_UNTUNED_FILE,
+        "config_env_name": "AITER_CONFIG_GEMM_A4W8_MXSCALE_BPRESHUFFLE",
+    }
+
+
 if __name__ == "__main__":
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--combo", default="fp8,fp4")
+    a4w8 = pre.parse_known_args()[0].combo == "fp4,fp8"
     key = ["gfx", "cu_num", "M", "N", "K"]
     resultList = [
         "libtype",
@@ -337,12 +392,13 @@ if __name__ == "__main__":
         "bw",
         "errRatio",
     ]
-    tuner = GemmA8W4MxscaleBpreshuffleTuner(
-        "a8w4_mxscale_bpreshuffle_tuned_gemm",
+    cls = GemmA4W8MxscaleBpreshuffleTuner if a4w8 else GemmA8W4MxscaleBpreshuffleTuner
+    tuner = cls(
+        f"{cls.TAG}_mxscale_bpreshuffle_tuned_gemm",
         key=key,
         resultList=resultList,
-        description="Tune gemm_a8w4_mxfp8 on gfx950 (FlyDSL mxscale preshuffle, fp8 A "
-        "x fp4 B, shuffle_scale'd 1x32 e8m0 scales)",
+        description=f"Tune gemm_{cls.TAG}_mxfp8 on gfx950 (FlyDSL mxscale preshuffle, "
+        f"{cls.COMBO[0]} A x {cls.COMBO[1]} B, shuffle_scale'd 1x32 e8m0 scales)",
     )
     args = tuner.parse_args()
     tuner.run(args, False)
