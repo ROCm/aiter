@@ -313,8 +313,8 @@ entries beneath their routed custom ops.
 - **Stamp** `warm_up/call-<entry>-<digest>.<deps>.done` holds what the
   replay depended on: the aiter sources it imported, the variables they
   name (with the values of the process that waited for the replay, not the
-  replay process's, which differ by design), and the tuned tables it read (`call_replay._config_reads`), each with its
-  path and hash. It is reused only while all of them are unchanged. One whose
+  replay process's, which differ by design), and the tuned tables it read
+  (`call_replay._config_reads`), each with its path and hash. It is reused only while all of them are unchanged. One whose
   table changed at the same path is removed; one recorded under other
   sources, variables or table paths (another install sharing the cache
   directory) is kept, up to eight per signature.
@@ -331,6 +331,13 @@ entries beneath their routed custom ops.
   there: the first call of more tokens warms up),
   calls whose tensors are on another device than the current one, and
   launches outside every entry.
+- **Serving.** The replay runs at the first launch that misses, on the
+  thread of that call, which waits for it (up to the timeout). A server
+  should therefore make its warm-up (dummy) run of every shape it serves
+  before its collectives run under a timeout, or a rank waiting on its
+  replay stalls the others' collectives. A data-parallel rank that runs
+  only idle (0-token) steps warms nothing up: it warms up at its first call
+  with tokens.
 - **Decided once.** Whether entry calls are noted is decided at the first
   entry call of a process, from `AITER_FLYDSL_AOT_WARM_UP` (and the other
   switches that turn warm-up off) and `AITER_FLYDSL_AOT_STRICT`: the

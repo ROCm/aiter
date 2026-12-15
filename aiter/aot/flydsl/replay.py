@@ -882,8 +882,8 @@ def main(module_name: str, description: str) -> None:
     ``--cu-num`` (the jobs of a device with that CU count),
     ``--entries-only`` (fill the AOT cache alone, without a second trace of
     a kernel that is built or a trace of a size below a row; what the
-    runtime's warm-up of an op or of a tuned shape runs with,
-    ``aiter.aot.flydsl.aot_warm_up``), the module's own options
+    runtime's warm-up of an op runs with, ``aiter.aot.flydsl.aot_warm_up``),
+    the module's own options
     (``configure(parser)``) and the internal ``--arch`` a per-arch replay
     process runs with. The per-arch processes get the same
     command line, plus ``--arch``."""

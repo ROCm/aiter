@@ -4,7 +4,7 @@
 """Build the AOT entries of an op the first time a process needs them.
 
 A build prebuilds nothing unless asked. The replay modules of the
-ops without a tuned shape to warm up by (``WARM_UP_MODULES`` in
+ops whose calls are not replayed (``WARM_UP_MODULES`` in
 ``aiter/aot/flydsl/sources.py``: the planner, GDN, conv, FP8 attention, QKV
 front and unified attention) run at first use instead: the first launch of a
 process that finds no entry on disk for a cache one of them fills runs that
