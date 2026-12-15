@@ -442,6 +442,13 @@ def per_token_quant_hip(
     num_rows: Tensor | None = None,
     num_rows_factor: int = 1,
 ) -> tuple[Tensor, Tensor]:
+    """Dynamic per-token quantization of ``x`` to ``quant_dtype``: returns the
+    quantized tensor and its fp32 scales, one per row (``[..., 1]``).
+
+    Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either.
+    """
     shape = x.shape
     device = x.device
     if scale is None:
@@ -961,7 +968,10 @@ def dynamic_per_token_scaled_quant(
     shuffle_scale: bool = False,
     num_rows: torch.Tensor | None = None,
     num_rows_factor: int = 1,
-) -> None: ...
+) -> None:
+    """Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either."""
 
 
 @compile_ops("module_quant", develop=True)

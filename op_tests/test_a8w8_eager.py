@@ -12,9 +12,9 @@ dispatches, and times both. Both paths record a profiler event of the op's
 name; a direct call's carries the keyword input ``direct_eager``, which the
 profiler records with ``record_shapes``. The "op" arm is the same call with
 the direct calls turned off
-(`call_eager_bodies_directly(False)`), which is the path before this change.
+(`calling_eager_bodies_directly(False)`), which is the path before this change.
 It also checks that `compile_ops` keeps a looked-up entry only for such ops,
-and that each op's generated fast bind decides the calls callers make.
+and that each op's bind decides the calls callers make.
 
 Tensors are created with an explicit device: `torch.set_default_device` is a
 TorchFunctionMode, under which every call dispatches.
@@ -22,6 +22,7 @@ TorchFunctionMode, under which every call dispatches.
 
 import argparse
 import contextlib
+import inspect
 import itertools
 import json
 import os
@@ -42,7 +43,10 @@ import aiter.ops.gemm_op_a8w8 as gop
 from aiter import dtypes
 from aiter.jit import core as jit_core
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.jit.utils.torch_guard import call_eager_bodies_directly
+from aiter.jit.utils.torch_guard import (
+    calling_eager_bodies_directly,
+    is_direct_call_event,
+)
 from aiter.ops import quant
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import benchmark, checkAllclose, run_perftest
@@ -87,27 +91,10 @@ def _routed(rows):
         gop.get_GEMM_config_with_quant_type = real
 
 
-@contextlib.contextmanager
-def _dispatching():
-    """Calls inside take every op through the torch.ops dispatch."""
-    previous = call_eager_bodies_directly(False)
-    try:
-        yield
-    finally:
-        call_eager_bodies_directly(previous)
-
-
 def _dispatched(fn):
     """``fn()`` with the direct calls turned off."""
-    with _dispatching():
+    with calling_eager_bodies_directly(False):
         return fn()
-
-
-def _direct(event):
-    """Whether a profiler event is a direct call's: marked direct_eager, or a
-    user annotation where torch records no inputs for a scope."""
-    marked = (getattr(event, "kwinputs", None) or {}).get("direct_eager")
-    return bool(marked) or getattr(event, "is_user_annotation", False)
 
 
 def _custom_op_calls(fn):
@@ -124,7 +111,9 @@ def _custom_op_calls(fn):
             NotImplementedError,
         ) as e:
             result = e
-    calls = sum(e.name in CUSTOM_OPS and not _direct(e) for e in prof.events())
+    calls = sum(
+        e.name in CUSTOM_OPS and not is_direct_call_event(e) for e in prof.events()
+    )
     return result, calls
 
 
@@ -233,7 +222,7 @@ def _time(fn, what):
     runs = {"op": ([], []), "eager": ([], [])}
     for name in TIMING_ORDER:
         device, host = runs[name]
-        with _dispatching() if name == "op" else contextlib.nullcontext():
+        with calling_eager_bodies_directly(name != "op"):
             device.append(run_perftest(fn)[1])
             host.append(_host_us(fn))
     aiter.logger.info(
@@ -623,8 +612,8 @@ def check_rebound_ops():
 def check_profiler_inputs():
     """With record_shapes, a direct GEMM records the op and its CK entry as
     the dispatch does, with the same input shapes, marked direct_eager. With
-    the direct calls turned off, the CK entry, which `compile_ops` registers
-    through its own copy of torch_guard, dispatches as well."""
+    the direct calls turned off, the CK entry, which `compile_ops` registers,
+    dispatches as well."""
     m, n, k = 64, 256, 512
     xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
     with (
@@ -636,8 +625,8 @@ def check_profiler_inputs():
     shapes = {}
     for op in CUSTOM_OPS[:2]:
         events = [e for e in prof.events() if e.name == op]
-        direct = [e for e in events if _direct(e)]
-        dispatched = [e for e in events if not _direct(e)]
+        direct = [e for e in events if is_direct_call_event(e)]
+        dispatched = [e for e in events if not is_direct_call_event(e)]
         found = [
             (getattr(e, "kwinputs", None), e.cpu_parent and e.cpu_parent.name)
             for e in events
@@ -649,10 +638,11 @@ def check_profiler_inputs():
     aiter.logger.info("profiler inputs of direct calls: %s", shapes)
 
 
-def check_fast_path():
-    """Each opted-in op's generated fast bind decides the calls as callers
-    and the op bodies make them, and decides them as plain_call does: the
-    same body arguments, the same objects."""
+def check_bind():
+    """Each opted-in op's bind decides the calls as callers and the op bodies
+    make them: it runs them directly, records every parameter's value as
+    Python binds the call (defaults filled in), and hands the body those
+    objects."""
     m, n, k = 64, 256, 512
     xq, wq, x_scale, w_scale, _ = _inputs(m, n, k)
     y = torch.empty(m, n, dtype=BF16, device="cuda")
@@ -674,13 +664,19 @@ def check_fast_path():
     decided = []
     for op, args, kwargs in calls:
         eager = op._eager_args
-        fast, slow = eager.fast(*args, **kwargs), eager.bind(args, kwargs)
-        assert fast and slow, (eager.name, fast, slow is not None)
-        for a, b in zip(fast, slow):
-            a, b = (a.values(), b.values()) if isinstance(a, dict) else (a, b)
-            assert list(map(id, a)) == list(map(id, b)), eager.name
-        decided.append(f"{eager.name}: {len(fast[0])} positional, {sorted(fast[1])}")
-    aiter.logger.info("fast binds decided: %s", decided)
+        call = eager.bind(*args, **kwargs)
+        assert call, eager.name
+        body_args, body_kwargs, values = call
+        bound = inspect.signature(op).bind(*args, **kwargs)
+        bound.apply_defaults()
+        assert list(map(id, values)) == list(map(id, bound.arguments.values()))
+        assert list(map(id, body_args)) == list(map(id, values[: len(body_args)]))
+        for name, value in body_kwargs.items():
+            assert value is values[eager.params.index(name)], (eager.name, name)
+        decided.append(
+            f"{eager.name}: {len(body_args)} positional, {sorted(body_kwargs)}"
+        )
+    aiter.logger.info("binds decided: %s", decided)
 
 
 def check_entry_cache():
@@ -827,7 +823,10 @@ def check_no_recompile():
     with _routed({(m, n, k): CK}):
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         compiled(x, wq, w_scale)
-        with _dispatching(), torch._dynamo.config.patch(error_on_recompile=True):
+        with (
+            calling_eager_bodies_directly(False),
+            torch._dynamo.config.patch(error_on_recompile=True),
+        ):
             y, calls = _custom_op_calls(lambda: compiled(x, wq, w_scale))
     assert not isinstance(y, Exception), f"recompiled: {y}"
     return [_row("torch.compile, call after turning the direct calls off", calls, True)]
@@ -934,7 +933,7 @@ def main():
     paths += check_rebound_ops()
     check_entry_cache()
     check_profiler_inputs()
-    check_fast_path()
+    check_bind()
     paths += check_plugin_route()
     paths += check_compile()
     paths += check_no_recompile()

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
+import contextlib
 import importlib
-import sys
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple, Union, get_args, get_origin
 
 from packaging import version
@@ -51,13 +51,6 @@ def call_eager_bodies_directly(enabled: bool) -> bool:
     previous setting; tests turn it off to compare with the dispatch."""
     global _eager_direct
     previous = _eager_direct
-    # core.py imports this file as the top-level module torch_guard and the op
-    # modules import aiter.jit.utils.torch_guard: two module objects, each
-    # with its own switch, and compile_ops registers through the first.
-    for name in ("torch_guard", "aiter.jit.utils.torch_guard"):
-        module = sys.modules.get(name)
-        if module is not None:
-            module._eager_direct = enabled
     _eager_direct = enabled
     return previous
 
@@ -278,36 +271,6 @@ def _plain_tensor_type(cls: type) -> bool:
     return ok
 
 
-def plain_eager(tensors: tuple) -> bool:
-    """Whether dispatching a call on ``tensors`` (None entries ignored) would
-    hand them to the op's own body: no dispatch mode, torch-function mode,
-    functorch transform or jit trace is active, every tensor is a plain one on
-    a CPU or GPU device (a meta tensor goes to the op's fake), and autograd
-    would record nothing. A subclass that overrides only ``__torch_function__``
-    is caught by ``_has_torch_function``. Math bits and layouts are not read:
-    a neg or conj view, or a sparse, quantized or nested tensor, reaches the
-    body as it is, where the dispatch would resolve or reject it; checking
-    them costs more per tensor than the dispatch it saves."""
-    C = _torch._C
-    if (
-        C._len_torch_dispatch_stack()
-        or C._are_functorch_transforms_active()
-        or C._is_tracing()
-        or C._has_torch_function(tensors)
-    ):
-        return False
-    known = _plain_tensor_types.get
-    grad = C.is_grad_enabled()
-    for t in tensors:
-        if t is None:
-            continue
-        if not (known(type(t)) or _plain_tensor_type(type(t))):
-            return False
-        if not (t.is_cuda or t.is_cpu) or (grad and t.requires_grad):
-            return False
-    return True
-
-
 class EagerArgs(NamedTuple):
     """How a registered op's schema treats its arguments, for a caller that
     runs the op's body (``_eager_body``) directly instead of dispatching.
@@ -320,115 +283,46 @@ class EagerArgs(NamedTuple):
     """
 
     name: str  # "aiter::<op>", the name the dispatcher profiles the op under
-    tensors: tuple[str, ...]  # tensor parameters, in signature order
-    scalars: tuple[str, ...]  # all other parameters, in signature order
     exact: tuple[frozenset[type], ...]
-    defaults: tuple  # what the body uses for an omitted scalar
     params: tuple[str, ...]  # every parameter, in signature order
     fill: tuple  # every parameter's default, _REQUIRED where it has none
-    index: dict[str, int]  # parameter name -> position
     npos: int  # parameters that are not keyword-only, which come first
     tensor_at: tuple[int, ...]  # positions of the tensor parameters
     scalar_at: tuple[int, ...]  # positions of the scalars, as in exact
     kwonly_at: tuple[int, ...]  # positions of the keyword-only parameters
-    bind: Callable[[tuple, dict], tuple | None]  # plain_call, schema facts bound
-    # plain_call written out for this op (see _fast_binder), or None
-    fast: Callable[..., tuple | bool | None] | None = None
-
-    def exact_scalars(self, kwargs: dict) -> bool:
-        """Whether every scalar of a call with keyword arguments ``kwargs``
-        reaches the body as the op would pass it."""
-        return all(
-            map(
-                frozenset.__contains__,
-                self.exact,
-                map(type, map(kwargs.get, self.scalars, self.defaults)),
-            )
-        )
-
-    def plain_call(self, args: tuple, kwargs: dict) -> tuple | None:
-        """``(args, kwargs, values)`` for a body run in place of dispatching
-        ``op(*args, **kwargs)``, or None when the call has to dispatch.
-
-        Dispatch binds the call to the schema and hands the body the
-        parameters that are not keyword-only as positional arguments, up to
-        the last one that differs from its default, and the keyword-only ones
-        that differ from their default as keywords; ``args`` and ``kwargs``
-        are those. ``values`` holds every parameter's value in schema order,
-        defaults filled in, as the dispatcher records the call. A call the
-        schema rejects (an unknown or repeated name, too many or missing
-        arguments, None for a tensor that is not optional), a scalar dispatch
-        would convert, or tensors `plain_eager` refuses have to dispatch."""
-        return self.bind(args, kwargs)
+    # Called as the op is: the body's arguments, or False to dispatch (see
+    # _binder). None when every call dispatches.
+    bind: Callable[..., tuple | bool] | None
 
 
-def _binder(
-    params, fill, index, npos, tensor_at, required_at, scalar_at, exact, kwonly_at
-):
-    """``EagerArgs.plain_call`` for one op, its schema facts bound as locals.
-    The wrapper runs it on the calls ``_fast_binder``'s function leaves to it."""
-    # Positional parameters before the first default, which dispatch never
-    # leaves out; every positional parameter from there on has a default.
-    nreq = next((i for i in range(npos) if fill[i] is not _REQUIRED), npos)
+def _binder(params, fill, npos, tensor_at, required_at, scalar_at, exact, kwonly_at):
+    """``EagerArgs.bind`` for one op: a function with the op's parameters, so
+    that Python binds the call as the schema does, and whose checks read each
+    parameter once.
 
-    def bind(args: tuple, kwargs: dict) -> tuple | None:
-        n = len(args)
-        if n > npos:
-            return None
-        if kwargs:
-            values = [*args, *fill[n:]]
-            for name, value in kwargs.items():
-                i = index.get(name, -1)
-                if i < n:  # not a parameter, or given positionally as well
-                    return None
-                values[i] = value
-            p = npos
-        else:
-            values = args + fill[n:]
-            p = n  # the rest are the defaults themselves
-        for i in required_at:
-            if values[i] is None:
-                return None
-        if not plain_eager(tuple(map(values.__getitem__, tensor_at))):
-            return None
-        if not all(
-            map(
-                frozenset.__contains__,
-                exact,
-                map(type, map(values.__getitem__, scalar_at)),
-            )
-        ):
-            return None
-        while p > nreq:
-            v, d = values[p - 1], fill[p - 1]
-            if v is not d and (d is None or type(v) is not type(d) or v != d):
-                break
-            p -= 1
-        body_kwargs = {}
-        for i in kwonly_at:
-            v, d = values[i], fill[i]
-            if v is not d and (
-                d is _REQUIRED or d is None or type(v) is not type(d) or v != d
-            ):
-                body_kwargs[params[i]] = v
-        body_args = args if p == n and not kwargs else tuple(values[:p])
-        return body_args, body_kwargs, values
+    Called as the op is, it returns ``(args, kwargs, values)`` for a body run
+    in place of dispatching the call, and False when the call has to
+    dispatch. Dispatch binds the call to the schema and hands the body the
+    parameters that are not keyword-only as positional arguments, up to the
+    last one that differs from its default, and the keyword-only ones that
+    differ from their default as keywords; ``args`` and ``kwargs`` are those.
+    ``values`` holds every parameter's value in schema order, defaults filled
+    in, as the dispatcher records the call.
 
-    return bind
+    The call has to dispatch when a dispatch mode, torch-function mode,
+    functorch transform or jit trace is active; when a tensor overrides
+    ``__torch_function__``, is not a plain one on a CPU or GPU device (a meta
+    tensor goes to the op's fake), or autograd would record it; when None
+    stands for a tensor that is not optional; and when dispatch would convert
+    a scalar. A tensor type is classified when first seen. A call Python cannot
+    bind raises TypeError, and the wrapper dispatches it, so the dispatcher
+    raises its own error. Math bits and layouts are not read: a neg or conj
+    view, or a sparse, quantized or nested tensor, reaches the body as it is,
+    where the dispatch would resolve or reject it; checking them costs more
+    per tensor than the dispatch saves.
 
-
-def _fast_binder(
-    params, fill, npos, tensor_at, required_at, scalar_at, exact, kwonly_at
-):
-    """``EagerArgs.plain_call`` written out for one op: a function with the
-    op's parameters, so that Python binds the call, and whose checks read each
-    parameter once instead of looping over tables. Called as the op is, it
-    returns what plain_call returns for the call, False for a call plain_call
-    would dispatch, and None to leave the call to plain_call: one with a
-    tensor of a type not yet known to be plain. A call Python cannot bind
-    raises TypeError, which leaves it to plain_call as well. None in place of
-    the function when a scalar has no exact type, so that plain_call
-    dispatches every call, or when a parameter name could clash with the
+    None in place of the function when a scalar has no exact type, so that
+    every call dispatches, or when a parameter name could clash with the
     function's own names."""
     if not all(exact) or any(name.startswith("_fb_") for name in params):
         return None
@@ -440,13 +334,14 @@ def _fast_binder(
         "_fb_function": C._has_torch_function,
         "_fb_grad": C.is_grad_enabled,
         "_fb_known": _plain_tensor_types.get,
+        "_fb_plain": _plain_tensor_type,
         "_fb_type": type,
     }
     exact_at = dict(zip(scalar_at, exact))
 
     def differs(i):
-        """Source of plain_call's test that parameter ``i`` is not at its
-        default, given its type has passed the exact check."""
+        """Source of the test that parameter ``i`` is not at its default,
+        given its type has passed the exact check."""
         v, d = params[i], fill[i]
         if d is None:
             return f"{v} is not None"
@@ -484,14 +379,12 @@ def _fast_binder(
     for i in tensor_at:
         t = params[i]
         pad = "    "
-        if i in required_at:
-            src += [f"    if {t} is None:", "        return False"]
-        else:
+        if i not in required_at:  # None for a required tensor fails the type check
             src.append(f"    if {t} is not None:")
             pad = "        "
         src += [
-            f"{pad}if not _fb_known(_fb_type({t})):",
-            f"{pad}    return None",
+            f"{pad}if not (_fb_known(_fb_type({t})) or _fb_plain(_fb_type({t}))):",
+            f"{pad}    return False",
             f"{pad}if not ({t}.is_cuda or {t}.is_cpu):",
             f"{pad}    return False",
             f"{pad}if _fb_g and {t}.requires_grad:",
@@ -557,13 +450,29 @@ def _op_scope(name: str, values) -> Any:
     return _torch.autograd.profiler.record_function(name)
 
 
-def _eager_args(schema, sig, fast: bool = False) -> EagerArgs | None:
+@contextlib.contextmanager
+def calling_eager_bodies_directly(enabled: bool) -> Iterator[None]:
+    """``call_eager_bodies_directly(enabled)`` for the duration of a block."""
+    previous = call_eager_bodies_directly(enabled)
+    try:
+        yield
+    finally:
+        call_eager_bodies_directly(previous)
+
+
+def is_direct_call_event(event) -> bool:
+    """Whether a profiler event of an op's name is a direct call's (see
+    ``_op_scope``): marked ``direct_eager``, which the profiler records with
+    ``record_shapes``, or a user annotation where torch records no inputs."""
+    marked = (getattr(event, "kwinputs", None) or {}).get("direct_eager")
+    return bool(marked) or getattr(event, "is_user_annotation", False)
+
+
+def _eager_args(schema, sig) -> EagerArgs | None:
     """``EagerArgs`` of an op registered with ``schema`` for a body with
-    signature ``sig``, with the generated bind only when ``fast`` (an op that
-    opts in: generating it costs about a millisecond per op at import). None
-    when a parameter is missing from the schema, or when torch does not expose
-    the real argument types (without them a ScalarType parameter reads as an
-    int)."""
+    signature ``sig``. None when a parameter is missing from the schema, or
+    when torch does not expose the real argument types (without them a
+    ScalarType parameter reads as an int)."""
     exact_of_kind = {
         "FloatType": frozenset((float,)),
         "IntType": frozenset((int,)),
@@ -573,8 +482,7 @@ def _eager_args(schema, sig, fast: bool = False) -> EagerArgs | None:
         "ScalarTypeType": frozenset((_torch.dtype,)),
     }
     arguments = {argument.name: argument for argument in schema.arguments}
-    tensors, scalars, exact, defaults = [], [], [], []
-    fill, tensor_at, required_at, scalar_at, kwonly_at = [], [], [], [], []
+    exact, fill, tensor_at, required_at, scalar_at, kwonly_at = [], [], [], [], [], []
     npos = 0
     for i, (name, param) in enumerate(sig.parameters.items()):
         argument = arguments.get(name)
@@ -590,37 +498,29 @@ def _eager_args(schema, sig, fast: bool = False) -> EagerArgs | None:
         optional = real_type.kind() == "OptionalType"
         base = real_type.getElementType() if optional else real_type
         if base.kind() == "TensorType":
-            tensors.append(name)
             tensor_at.append(i)
             if not optional:
                 required_at.append(i)
             continue
         types = exact_of_kind.get(base.kind(), frozenset())
-        scalars.append(name)
         scalar_at.append(i)
         exact.append(types | {type(None)} if optional else types)
-        defaults.append(default)
     params = tuple(sig.parameters)
-    index = {name: i for i, name in enumerate(params)}
     fill, exact = tuple(fill), tuple(exact)
     tensor_at, required_at = tuple(tensor_at), tuple(required_at)
     scalar_at, kwonly_at = tuple(scalar_at), tuple(kwonly_at)
-    facts = (npos, tensor_at, required_at, scalar_at, exact, kwonly_at)
     return EagerArgs(
         schema.name,
-        tuple(tensors),
-        tuple(scalars),
         exact,
-        tuple(defaults),
         params,
         fill,
-        index,
         npos,
         tensor_at,
         scalar_at,
         kwonly_at,
-        _binder(params, fill, index, *facts),
-        _fast_binder(params, fill, *facts) if fast else None,
+        _binder(
+            params, fill, npos, tensor_at, required_at, scalar_at, exact, kwonly_at
+        ),
     )
 
 
@@ -635,15 +535,14 @@ def torch_compile_guard(
     wrapper that dispatches to it, so ``torch.compile`` records one opaque op.
 
     With ``direct_eager``, the wrapper calls ``func`` itself, without the
-    dispatch, when nothing is compiling and ``EagerArgs.plain_call`` shows the
+    dispatch, when nothing is compiling and ``EagerArgs.bind`` shows the
     dispatch would hand ``func`` the call's arguments unchanged; ``func`` then
     gets them bound as the dispatch binds them. A profiler records the call
     as the op with its inputs, marked ``direct_eager``. The ops registered
     here have no autograd formula and their dispatch bumps no version
     counter, so the direct call leaves out nothing else. Opt in only an op
-    whose callers pass dense tensors without neg or conj bits, which
-    ``plain_eager`` does not check. ``call_eager_bodies_directly`` turns it
-    off.
+    whose callers pass dense tensors without neg or conj bits, which the
+    bind does not check. ``call_eager_bodies_directly`` turns it off.
     """
 
     def decorator(func):
@@ -747,22 +646,17 @@ def torch_compile_guard(
         loadName = calling_func.__name__
         # A bound C++ function arrives through calling_func_; its func is a stub.
         python_body = calling_func_ is None
-        # EagerArgs of an op registered here with direct_eager, its bind and
-        # its fast bind.
-        direct = bind = fast = None
+        # EagerArgs of an op registered here with direct_eager, and its bind.
+        direct = bind = None
 
         def wrapper_custom(*args, **kwargs):
             if python_body and _python_ops_real:
                 return func(*args, **kwargs)
             if bind is not None and not torch.compiler.is_compiling() and _eager_direct:
-                call = None
-                if fast is not None:
-                    try:
-                        call = fast(*args, **kwargs)
-                    except TypeError:  # a call that does not bind: bind decides
-                        pass
-                if call is None:
-                    call = bind(args, kwargs)
+                try:
+                    call = bind(*args, **kwargs)
+                except TypeError:  # the call does not bind: dispatch rejects it
+                    call = False
                 if call:
                     body_args, body_kwargs, values = call
                     if not torch.autograd._profiler_enabled():
@@ -844,17 +738,20 @@ def torch_compile_guard(
             aiter_lib._register_fake(f"{loadName}", fake_func)
             # The op dispatches to this very body, so a caller already running
             # inside another aiter custom op may call it directly and skip the
-            # second torch.ops dispatch, and another caller may where
-            # _eager_args shows the dispatch would pass the same arguments. Set
-            # only when this decorator registered the op: a pre-existing
-            # registration may run a different body.
+            # second torch.ops dispatch; for an op registered with direct_eager,
+            # _eager_args shows when another caller may (None for other ops, so
+            # import builds it only for those). Set only when this decorator
+            # registered the op: a pre-existing registration may run a
+            # different body.
             wrapper_custom._eager_body = func
-            wrapper_custom._eager_args = _eager_args(
-                getattr(torch.ops.aiter, loadName).default._schema, sig, direct_eager
+            wrapper_custom._eager_args = (
+                _eager_args(getattr(torch.ops.aiter, loadName).default._schema, sig)
+                if direct_eager
+                else None
             )
-            if direct_eager and wrapper_custom._eager_args is not None:
+            if wrapper_custom._eager_args is not None:
                 direct = wrapper_custom._eager_args
-                bind, fast = direct.bind, direct.fast
+                bind = direct.bind
 
         return _as_public(wrapper_custom)
 

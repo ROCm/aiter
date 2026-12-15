@@ -119,7 +119,10 @@ def gemm_a8w8_bpreshuffle_ck(
     w_scale: torch.Tensor,
     Out: torch.Tensor,
     splitK: int = 0,
-) -> torch.Tensor: ...
+) -> torch.Tensor:
+    """Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either."""
 
 
 def gen_gemm_a8w8_bpreshuffle_cktile_fake_tensors(
@@ -146,7 +149,10 @@ def gemm_a8w8_bpreshuffle_cktile(
     w_scale: Tensor,
     out: Tensor,
     splitK: int = 0,
-) -> Tensor: ...
+) -> Tensor:
+    """Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either."""
 
 
 def _ck_bpreshuffle_output_fits(m: int, n: int, out_elem_bytes: int) -> bool:
@@ -1046,6 +1052,10 @@ def gemm_a8w8_bpreshuffle(
             FP8 rejects a bias.
         dtype: output dtype; ``bf16`` or ``fp16``.
         check: AITER's own debug flag; a provider may ignore it.
+
+    Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either.
 
     The gfx950 INT8 path uses the 4-wave FlyDSL kernel with INT32
     accumulation, FP32 row/column scales, and BF16 output. Untuned supported
