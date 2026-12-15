@@ -45,7 +45,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: linux-aiter-oci-mi300x-1
+          - runner: linux-aiter-oci-mi300x-1.no-dind-trial
             label: MI300X
     runs-on: ${{ matrix.runner }}
     container:

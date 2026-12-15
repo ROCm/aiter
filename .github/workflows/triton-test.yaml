@@ -363,7 +363,7 @@ jobs:
   triton-mi300x:
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.split_triton_tests.outputs.selected_count != '0' && needs.split_triton_tests.outputs.needs_mi300x == 'true' }}
     name: Triton Tests (MI300X) / Shard ${{ matrix.shard }}
-    runs-on: linux-aiter-oci-mi300x-1
+    runs-on: linux-aiter-oci-mi300x-1.no-dind-trial
     timeout-minutes: 90
     container:
       image: ${{ needs.ci_config.outputs.pytorch_py312_image }}

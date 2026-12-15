@@ -74,14 +74,14 @@ jobs:
       (!github.event.pull_request || github.event.pull_request.draft == false) &&
       github.event.action != 'labeled' &&
       github.ref == 'refs/heads/main'
-    name: OPUS Tests (${{ matrix.runner == 'linux-aiter-oci-mi300x-1' && 'MI300X' || 'MI350X DPX' }})
+    name: OPUS Tests (${{ matrix.runner == 'linux-aiter-oci-mi300x-1.no-dind-trial' && 'MI300X' || 'MI350X DPX' }})
     needs: [ci-gate, check-signal, ci_config]
     env:
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
     strategy:
       fail-fast: false
       matrix:
-        runner: ["linux-aiter-oci-mi300x-1"]
+        runner: ["linux-aiter-oci-mi300x-1.no-dind-trial"]
     runs-on: ${{ matrix.runner }}
     container:
       image: ${{ needs.ci_config.outputs.pytorch_py312_image }}
@@ -147,7 +147,7 @@ jobs:
       needs.ci-gate.outputs.should_run == 'true' &&
       (!github.event.pull_request || github.event.pull_request.draft == false) &&
       github.event.action != 'labeled'
-    name: OPUS Tests (${{ matrix.runner == 'linux-aiter-oci-mi300x-1' && 'MI300X' || 'MI350X DPX' }})
+    name: OPUS Tests (${{ matrix.runner == 'linux-aiter-oci-mi300x-1.no-dind-trial' && 'MI300X' || 'MI350X DPX' }})
     needs: [ci-gate, check-signal, ci_config]
     env:
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
