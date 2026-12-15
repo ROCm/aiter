@@ -275,6 +275,10 @@ def _w1_scale_kinds():
 
     w = torch.zeros(2, 32, 64, dtype=torch.uint8)
     s = torch.zeros(2 * 32, 8, dtype=torch.uint8)
+
+    def data(t):  # the consumer's handoff: Parameter.data drops the tags
+        return torch.nn.Parameter(t, requires_grad=False).data
+
     return {
         "w1 interleaved": shuffle_weight_a16w4(w, 16, True),
         "w1 a16w4 ggu": shuffle_weight_a16w4(w, 16, False),
@@ -283,6 +287,8 @@ def _w1_scale_kinds():
         "scale interleaved": shuffle_scale_a16w4(s, 2, True),
         "scale gate_up=False": shuffle_scale_a16w4(s, 2, False),
         "scale staged": shuffle_scale(s),
+        "w1 staged .data": data(shuffle_weight(w, (16, 16))),
+        "scale interleaved .data": data(shuffle_scale_a16w4(s, 2, True)),
     }
 
 
@@ -295,16 +301,16 @@ def _w1_scale_kinds():
         (False, "w1 staged", "scale interleaved", "w1 is separated"),
         (False, "w1 a16w4 ggu", "scale interleaved", "w1 is separated"),
         (False, "w1 interleaved", "scale gate_up=False", "w1_scale must be"),
-        # "separated" (the staged MoE's W1): its order and the interleaved scale must show.
+        # "separated" (the staged MoE's W1): contradicting tags are refused; absent tags are taken as declared.
         (True, "w1 staged", "scale interleaved", None),
         (True, "w1 interleaved", "scale interleaved", "w1 is interleaved"),
-        (True, "w1 untagged", "scale interleaved", "carries no AITER shuffle tag"),
-        (True, "w1 staged", "scale staged", "w1_scale must be"),
+        (True, "w1 staged .data", "scale interleaved .data", None),
+        (True, "w1 untagged", "scale staged", None),
         (True, "w1 staged", "scale gate_up=False", "w1_scale must be"),
     ],
 )
 def test_w1_and_scale_are_checked_against_w1_gate_up(separated, w1, scale, match):
-    """_check_w1_tags: the tags decide; untagged tensors pass only as "interleaved"."""
+    """_check_w1_tags: contradicting tags are refused; absent tags are taken as declared."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
     kinds = _w1_scale_kinds()

@@ -463,31 +463,23 @@ class MegaMoEV2:
             self._large_m.select_layer_state(layer_slot)
 
     def _check_w1_tags(self, w1, w1_scale) -> None:
-        """Check W1 and its scale against ``w1_gate_up`` using the AITER shuffle tags.
+        """Refuse a W1 or scale whose AITER shuffle tags contradict ``w1_gate_up``.
 
-        A plain 16x16 ``shuffle_weight`` (untagged, ``aiter_shuffle_is_guinterleave`` False) is separated.
-        Untagged tensors pass only with "interleaved"."""
+        A plain 16x16 ``shuffle_weight`` (``aiter_shuffle_is_guinterleave`` False) is separated. Tensors
+        without tags (``Parameter.data`` drops them) are taken as declared."""
         interleaved = not self.w1_gate_up_separated
         w1_tag = getattr(w1, "gate_up_interleave", None)
         if w1_tag is None and getattr(w1, "aiter_shuffle_is_guinterleave", None) is False:
             w1_tag = False
-        want = "interleaved" if interleaved else "separated"
         if w1_tag is not None and w1_tag != interleaved:
             raise ValueError(
                 f"w1 is {'interleaved' if w1_tag else 'separated'} (AITER shuffle tags), but "
-                f"w1_gate_up={want!r}"
+                f"w1_gate_up={'interleaved' if interleaved else 'separated'!r}"
             )
-        if w1_tag is None and not interleaved:
-            raise ValueError(
-                "w1_gate_up='separated': w1 carries no AITER shuffle tag to show its order; pass the "
-                "tensor aiter.ops.shuffle.shuffle_weight(w1, (16, 16)) returned"
-            )
-        scale_tag = getattr(w1_scale, "gate_up_interleave", None)
-        if scale_tag is False or (scale_tag is None and not interleaved):
+        if getattr(w1_scale, "gate_up_interleave", None) is False:
             raise ValueError(
                 "w1_scale must be the gate/up-interleaved scale shuffle "
-                "(shuffle_scale_a16w4(..., gate_up=True)) with either w1_gate_up, "
-                f"({'it carries no gate_up_interleave tag' if scale_tag is None else 'it is tagged False'})"
+                "(shuffle_scale_a16w4(..., gate_up=True)) with either w1_gate_up; it is tagged False"
             )
 
     def bind_weights(self, w1, w1_scale, w2, w2_scale) -> None:
