@@ -145,8 +145,16 @@ inline int fixed_words(int t)
     const int parts = fixed_parts(t), base = planned_tail_base(t, parts);
     return worklist_range_offset(t, t - base, parts) + 4 * t;
 }
+// An explicitly compact H32 workspace describes only the queries beyond the
+// last complete 256-CTA wave on MI355X. Full-size scratch retains ordinary split-KV.
+inline constexpr int h32_compact_tail_base(int tokens, int splits)
+{
+    return splits == 4 && tokens % 256 != 0 ? tokens - tokens % 256 : 0;
+}
 hipError_t launch_workers32(const FusedNormRopeAttnRopeCastArgs&, const int*, hipStream_t);
 struct FusedNormRopeAttnRopeCastParams;
+hipError_t launch_h32_compact_tail(const FusedNormRopeAttnRopeCastParams&, int bulk, hipStream_t);
+hipError_t reduce_h32_compact_tail(const FusedNormRopeAttnRopeCastParams&, hipStream_t);
 hipError_t launch_workers64(const FusedNormRopeAttnRopeCastParams&, hipStream_t);
 hipError_t prepare_fixed_plan(const int*, const int*, int*, int, hipStream_t);
 hipError_t launch_h64_split_tail(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream);

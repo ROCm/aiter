@@ -40,3 +40,63 @@ run_fused_norm_rope_attn_rope_cast_fwd_small_heads(const FusedNormRopeAttnRopeCa
     }
     return hipErrorInvalidValue;
 }
+
+namespace {
+
+__global__ __launch_bounds__(256, 1) void h32_compact_tail_forward(FusedNormRopeAttnRopeCastParams a,
+                                                                   int bulk)
+{
+#if defined(__gfx950__)
+    using namespace fused_norm_rope_attn_rope_cast_fwd;
+    using Whole = FusedNormRopeAttnRopeCastConfig<true, 0, 32, 32, true, false, true>;
+    using Part  = FusedNormRopeAttnRopeCastConfig<true, 0, 32, 32>;
+    static_assert(Whole::smem_bytes() == Part::smem_bytes());
+    __shared__ __align__(16) char smem[Whole::smem_bytes() + 2 * 68 * sizeof(int)];
+    specialize_heads<32>(a);
+    const int chunk = bulk / 4;
+    if(blockIdx.x < chunk)
+    {
+        // Each split plane owns distinct whole queries before its tail slices.
+        const int token = blockIdx.z * chunk + blockIdx.x;
+        if(indices_valid<Whole>(a, token))
+            fused_norm_rope_attn_rope_cast_fwd_impl<Whole, false, true>(a, smem, token);
+        else
+            fused_norm_rope_attn_rope_cast_fwd_impl<Whole, true>(a, smem, token);
+        return;
+    }
+    const int token = bulk + blockIdx.x - chunk;
+    if(empty_decode_row(a, token))
+    {
+        // One CTA writes the ordinary empty result; no partials are consumed.
+        if(blockIdx.z == 0)
+            fused_norm_rope_attn_rope_cast_fwd_impl<Part, false>(a, smem, token);
+        return;
+    }
+    if(indices_valid<Part, true>(a, token))
+        fused_norm_rope_attn_rope_cast_fwd_impl<Part, false, true, true>(a, smem, token, bulk);
+    else
+        fused_norm_rope_attn_rope_cast_fwd_impl<Part, true, false, true>(a, smem, token, bulk);
+#endif
+}
+
+} // namespace
+
+hipError_t launch_h32_compact_tail(const FusedNormRopeAttnRopeCastParams& args,
+                                   int bulk,
+                                   hipStream_t stream)
+{
+    auto tail = args;
+    tail.N -= bulk;
+    const dim3 grid(bulk / 4 + tail.N, 1, 4);
+    h32_compact_tail_forward<<<grid, 256, 0, stream>>>(args, bulk);
+    const auto status = hipGetLastError();
+    if(status != hipSuccess)
+        return status;
+    tail.positions_ptr = static_cast<const char*>(args.positions_ptr) +
+                         int64_t(bulk) * (args.positions64 ? sizeof(int64_t) : sizeof(int));
+    tail.kv_indptr_prefix += bulk;
+    tail.kv_indptr_extend += bulk;
+    tail.output_q_ptr += int64_t(bulk) * 32 * 512;
+    tail.output_s_ptr += int64_t(bulk) * 32 * 16;
+    return reduce_h32_compact_tail(tail, stream);
+}

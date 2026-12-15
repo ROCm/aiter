@@ -1825,7 +1825,29 @@ def check_wide_decode(heads, tokens, position_dtype):
     indices.add_(first_row)
     out, scales = public_v41(**args)[:2]
     _check_output(dequantize(out, scales), expected)
-    if 257 <= tokens <= 264 or 513 <= tokens <= 600:
+    if heads == 32 and tokens > 256 and tokens % 256:
+        workspace = torch.empty(tokens % 256, 4, heads, 516, device=device).fill_(
+            torch.nan
+        )
+        if tokens == 528:
+            for incompatible in (
+                dict(q_is_rotated=True),
+                dict(
+                    unified_kv=args["unified_kv"][:1024],
+                    unified_kv_scale=args["unified_kv_scale"][:1024],
+                ),
+            ):
+                with _raises(RuntimeError, match="compact input layout"):
+                    public_v41(
+                        **dict(args, **incompatible), num_splits=4, workspace=workspace
+                    )
+            with _raises(RuntimeError, match="workspace"):
+                public_v41(**args, num_splits=4, workspace=workspace[:-1])
+            full = torch.empty(tokens, 4, heads, 516, device=device)
+            full_out, full_scale = public_v41(**args, num_splits=4, workspace=full)[:2]
+            _check_output(dequantize(full_out, full_scale), expected)
+        args = dict(args, num_splits=4, workspace=workspace)
+    elif heads == 64 and (257 <= tokens <= 264 or 513 <= tokens <= 600):
         bulk = 512 if tokens > 512 else 256
         splits = 2 if tokens > 560 else 8 if 513 <= tokens <= 520 else 4
         workspace = torch.empty(tokens - bulk, splits, 64, 516, device=device)
@@ -1836,7 +1858,7 @@ def check_wide_decode(heads, tokens, position_dtype):
                 direct[:bulk].view(torch.uint8), split[:bulk].view(torch.uint8)
             )
         _check_output(dequantize(split_out, split_scales)[bulk:], expected[bulk:])
-    elif tokens == 601:
+    elif heads == 64 and tokens == 601:
         workspace = torch.empty(tokens - 512, 2, 64, 516, device=device)
         with _raises(RuntimeError, match="workspace"):
             public_v41(**args, num_splits=2, workspace=workspace)
@@ -3024,7 +3046,8 @@ def run_contract_checks():
             [
                 (
                     "heads,tokens",
-                    [(32, t) for t in (64, 65, 128, 129)]
+                    [(32, t) for t in (64, 65, 128, 129, 256, 257, 264, 513, 528, 769)]
+                    + [(128, t) for t in (256, 257, 512, 513, 576, 640, 641)]
                     + [
                         (64, t)
                         for t in (

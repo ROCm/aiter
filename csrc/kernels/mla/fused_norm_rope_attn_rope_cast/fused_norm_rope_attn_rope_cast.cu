@@ -12,9 +12,9 @@
 #include <cmath>
 #include <limits>
 
-static bool supports_h64_separate(const FusedNormRopeAttnRopeCastArgs& a, bool apply_q_rope)
+static bool supports_raw_wide_decode(const FusedNormRopeAttnRopeCastArgs& a, bool apply_q_rope)
 {
-    return a.heads == 64 && apply_q_rope &&
+    return apply_q_rope &&
            !a.q_norm && a.sink && !a.lse && !a.max_logits && !a.debug_out && a.prefix && a.extend &&
            a.extend_indptr &&
            wide_decode_geometry(a.tokens, a.prefix_capacity, a.extend_capacity, a.cache.num_rows,
@@ -82,8 +82,8 @@ inline bool try_launch_fused_fp8_attention(const FusedNormRopeAttnRopeCastArgs& 
 
     // Use the ordinary single-split H64 worker on the 144..256 grid.
     // Above one CU wave, two resident 32-row workgroups serve each CU.
-    if(a.tokens >= 144 && a.tokens <= 768 && a.num_splits == 1 &&
-       supports_h64_separate(a, apply_q_rope))
+    if(a.heads == 64 && a.tokens >= 144 && a.tokens <= 768 && a.num_splits == 1 &&
+       supports_raw_wide_decode(a, apply_q_rope))
     {
         if(a.tokens <= 256)
             HIP_CALL(launch_workers64(make_params(a, apply_q_rope), stream));
@@ -409,7 +409,9 @@ static void run_fp8_forward(const aiter_tensor_t* q,
                 "split decode requires workspace, single split must omit it");
     // A compact allocation explicitly requests tail-only splitting. A full-size
     // workspace continues to use the regular split-KV path.
-    const int bulk = plan ? planned_tail_base(t, num_splits) : h64_compact_tail_base(t, num_splits);
+    const int bulk = plan      ? planned_tail_base(t, num_splits)
+                     : h == 32 ? h32_compact_tail_base(t, num_splits)
+                               : h64_compact_tail_base(t, num_splits);
     const bool split_tail = bulk && workspace && workspace->dim() == 4 &&
                             workspace->size(0) == t - bulk;
     if(workspace)
@@ -508,8 +510,13 @@ static void run_fp8_forward(const aiter_tensor_t* q,
     a.split_flags   = split_flags ? static_cast<uint32_t*>(split_flags->data_ptr()) : nullptr;
     if(plan || split_tail)
     {
-        AITER_CHECK(supports_h64_separate(a, !q_is_rotated),
-                    "unsupported H64 planned or compact input layout");
+        AITER_CHECK((h == 32 || h == 64) && supports_raw_wide_decode(a, !q_is_rotated),
+                    "unsupported planned or compact input layout");
+        if(h == 32)
+        {
+            HIP_CALL(launch_h32_compact_tail(make_params(a, true), bulk, stream));
+            return;
+        }
         if(plan)
         {
             auto p = static_cast<const int*>(plan->data_ptr());

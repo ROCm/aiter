@@ -338,13 +338,17 @@ template <int Heads,
           int Splits      = 4,
           bool WriteLSE   = false,
           int HeadTile    = Heads,
-          bool GroupWaves = false>
+          bool GroupWaves = false,
+          bool SkipEmpty = false>
 __global__ __launch_bounds__(GroupWaves ? 256 : 64) void fused_decode_wave_reduce(
     FusedNormRopeAttnRopeCastParams a, const int* planned_tiles = nullptr)
 {
 #if defined(__gfx950__)
     const int token      = GroupWaves ? blockIdx.y : blockIdx.x;
     const int head_block = GroupWaves ? blockIdx.x : blockIdx.y;
+    if constexpr(SkipEmpty)
+        if(fused_norm_rope_attn_rope_cast_fwd::empty_decode_row(a, token))
+            return;
     if(planned_tiles && (token >= a.N || !planned_tiles[token]))
         return;
     using namespace opus;
@@ -577,6 +581,13 @@ __launch_bounds__(SplitWarps *
     using T = FusedNormRopeAttnRopeCastConfig<false, 0, 16, 32>;
     fused_epilogue<T, decltype(output), true>(a, output, output_warp, lane, token, 0);
 #endif
+}
+
+hipError_t reduce_h32_compact_tail(const FusedNormRopeAttnRopeCastParams& a, hipStream_t stream)
+{
+    fused_decode_wave_reduce<32, 4, false, 32, false, true>
+        <<<dim3(a.N, 2, 4), 64, 0, stream>>>(a);
+    return hipGetLastError();
 }
 
 hipError_t launch_small_head_output_reduce(const FusedNormRopeAttnRopeCastParams& args,
