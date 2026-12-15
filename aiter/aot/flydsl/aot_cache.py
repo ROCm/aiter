@@ -221,20 +221,23 @@ def requested_entries():
         _requested = None
 
 
-# Under ``build_only``: the entries to build.
+# Under ``build_only``: the entries to build, and those then on disk.
 _only: frozenset | None = None
+_on_disk: set = set()
 
 
 @contextlib.contextmanager
 def build_only(entries):
     """Build only ``entries`` ((cache name, digest) pairs); only name the
-    others."""
+    others. Yields the set of those a prebuild under it found or built on
+    disk."""
     global _only
     if _only is not None:
         raise RuntimeError("build_only() does not nest")
     _only = frozenset(entries)
+    _on_disk.clear()
     try:
-        yield None
+        yield _on_disk
     finally:
         _only = None
 
@@ -1284,6 +1287,8 @@ class FlyDSLAotCache:
             if _MODE != "0" and _load_module is not None and not self._jit_only:
                 builds = self._builds
                 kernel = self._kernel(key, make_exe, args)
+                if _only is not None and not isinstance(kernel, _JitKernel):
+                    _on_disk.add((self.name, entry))
                 if self._builds != builds:
                     return
                 if os.environ.get(ENTRIES_ONLY_ENV) == "1" and not isinstance(

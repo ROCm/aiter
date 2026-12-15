@@ -2042,3 +2042,17 @@ if __name__ == "__main__":
         child_a6w6()
     else:
         child_gdn_h_and_pa_plan()
+
+
+def test_build_only_reports_the_entries_then_on_disk(monkeypatch, tmp_path):
+    from aiter.aot.flydsl import aot_cache
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_build_only")
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    monkeypatch.setenv(aot_cache.ENTRIES_ONLY_ENV, "1")
+    entry = cache._disk_key(("k",), ())
+    with aot_cache.build_only({(cache.name, entry)}) as on_disk:
+        cache._prebuild(("other",), _make_exe, ())  # only named
+        cache._prebuild(("k",), _make_exe, ())
+    assert on_disk == {(cache.name, entry)}
+    assert len(list(tmp_path.glob("*.o"))) == 1

@@ -978,23 +978,25 @@ def test_a_whole_graph_moe_without_tokens_answers_the_caller_s_output(given):
 
 @pytest.mark.parametrize("lands", [True, False])
 def test_an_instance_replay_builds_each_absent_entry_once_then_checks(
-    monkeypatch, lands
+    monkeypatch, capsys, lands
 ):
     """As a function's: named once, each absent entry built in a job of its
-    own, named again; what is still absent fails the replay."""
+    own, which says whether it is then on disk; one that is not fails the
+    replay, with the job's error."""
     from types import SimpleNamespace
 
     from aiter.aot.flydsl import call_replay
 
-    on_disk, calls = set(), []
+    calls = []
 
     def point(m=None, only=None):
         calls.append((m, only))
-        if only and lands:
-            on_disk.update(tuple(e) for e in only)
+        if only:
+            if lands:
+                return {"m": m, "entries": only}
+            return {"m": m, "entries": [], "error": "RuntimeError: export failed"}
         entries = [["c", "a"], ["c", "b"]]
-        absent = [e for e in entries if tuple(e) not in on_disk]
-        return {"m": m, "entries": entries, "kernels": [], "absent": absent}
+        return {"m": m, "entries": entries, "kernels": [], "absent": entries}
 
     monkeypatch.setattr(call_replay, "_replay_point", point)
     monkeypatch.setattr(
@@ -1002,15 +1004,13 @@ def test_an_instance_replay_builds_each_absent_entry_once_then_checks(
         "run_jobs_parallel",
         lambda fn, jobs: [{**fn(**job), "compile_time": 0.0} for job in jobs],
     )
-    monkeypatch.setattr(
-        call_replay, "_name_points", lambda ms: {m: point(m) for m in ms}
-    )
     monkeypatch.setattr(call_replay, "_merge_deps", lambda result: None)
     monkeypatch.setattr(call_replay, "_note_deps", lambda: None)
     ok = call_replay._replay(SimpleNamespace(m=4), SimpleNamespace(kind="instance"))
     assert ok == lands
     assert sorted(only for _, only in calls if only) == [[["c", "a"]], [["c", "b"]]]
     assert {m for m, _ in calls} == {None}
+    assert ("export failed" in capsys.readouterr().out) != lands
 
 
 def test_a_call_binds_by_name_with_defaults_and_its_extra_keywords():

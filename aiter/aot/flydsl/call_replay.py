@@ -660,29 +660,17 @@ def _replay(signature, entry) -> bool:
         f"({time.time() - _STARTED[0]:.1f} s)",
         flush=True,
     )
-    # Build each absent entry once, in a worker of its own, then name one M
-    # per distinct request set (and the builders') again: what is still
-    # absent fails the replay.
+    # Build each absent entry once, in a worker of its own, which reports
+    # whether it is then on disk (and why not).
     errors = []
-    if absent:
-        builds = [
-            {"m": m, "only": [list(e)]} for e, m in sorted(absent.items(), key=repr)
-        ]
-        for job, result in zip(builds, run_jobs_parallel(_replay_point, builds)):
-            if result.get("compile_time") is None:
-                errors.append((job, "the worker died"))
-            else:
-                _merge_deps(result)
-        again = {
-            frozenset(tuple(e) for e in r.get("entries", ())): m
-            for m, r in named.items()
-        }
-        again = sorted(
-            {*again.values(), *absent.values()}, key=lambda m: (m is None, m)
-        )
-        named.update(_name_points(again))
-        absent = _absent({m: named[m] for m in again})
-        fatal += [named[m] for m in again if named[m].get("fatal")]
+    builds = [{"m": m, "only": [list(e)]} for e, m in sorted(absent.items(), key=repr)]
+    for job, result in zip(builds, run_jobs_parallel(_replay_point, builds)):
+        if result.get("compile_time") is None:
+            errors.append((job, "the worker died"))
+            continue
+        _merge_deps(result)
+        if [list(e) for e in result["entries"]] != job["only"]:
+            errors.append((job, result.get("error") or "the call did not request it"))
     for reason, count in refused.most_common(10):
         print(f"  [REFUSED] {count} token count(s): {reason}", flush=True)
     if capped:
@@ -697,12 +685,7 @@ def _replay(signature, entry) -> bool:
         print(
             f"  [FAIL] build of {job['only'][0]} at M={job['m']}: {error}", flush=True
         )
-    for (name, digest), m in list(absent.items())[:10]:
-        print(
-            f"  [MISSING] {name}/{digest} (M={m}): not on disk after the replay",
-            flush=True,
-        )
-    return not (fatal or errors or absent or capped)
+    return not (fatal or errors or capped)
 
 
 def _deps_so_far() -> dict | None:
