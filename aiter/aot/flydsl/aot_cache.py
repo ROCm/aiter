@@ -1411,13 +1411,7 @@ class FlyDSLAotCache:
                 # AITER_FLYDSL_AOT_STRICT=1, inside a warmed-up call.
                 from .call_warm_up import check_launch
 
-                check_launch(
-                    f"{self.name} {key!r}",
-                    "AOT cache miss of",
-                    settle=False,
-                    build=False,
-                    miss=True,
-                )
+                check_launch(f"{self.name} {key!r}", "miss")
                 found = self._launch_build(make_exe, args, out_dir, sym, digest)
         elif _MODE == "verify":
             from .call_warm_up import not_a_launch
@@ -1497,21 +1491,17 @@ class FlyDSLAotCache:
             found = self._find(out_dir, digest, args)
             if found is not None and _is_object(found.with_suffix(".o")):
                 return found
-            why = note = None
+            why = None
             if not _prebuilding() and not self._build_logged:
                 # Once, even if this build fails: a scan of every sidecar.
                 self._build_logged = True
                 why = self._miss_reason(out_dir)
-                from .call_warm_up import unwarmed_note
-
-                note = unwarmed_note()
             found = self._build(make_exe, args, out_dir, sym, digest)
         if why is not None:
             # Once: a prebuild that should have built it may be missing or stale.
             logger.warning(
-                f"[FlyDSL AOT] {self.name}: built {found}.o at a launch"
-                + (f" {note}" if note else "")
-                + f"; the cache had no entry because {why}. Later builds of "
+                f"[FlyDSL AOT] {self.name}: built {found}.o at a launch; "
+                f"the cache had no entry because {why}. Later builds of "
                 f"{self.name} are logged at INFO."
             )
         return found

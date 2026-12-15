@@ -606,40 +606,38 @@ def test_one_switch_turns_every_call_warm_up_off(monkeypatch, name):
     assert not call_warm_up._enabled()
 
 
-def _calls(f):
-    return f()
-
-
-@pytest.mark.parametrize("by_aiter", [False, True])
-def test_a_compile_outside_entry_calls_is_reported_only_for_aiter(
-    monkeypatch, by_aiter
-):
-    """Another package's FlyDSL kernel, compiled outside every aiter entry,
-    is not aiter's to warm up: no "not warmed up" warning for it."""
-    import types
-
+@pytest.mark.parametrize("framed", [False, True])
+def test_a_flydsl_compile_is_checked_only_inside_an_entry_call(monkeypatch, framed):
+    """Outside every entry call there is nothing to warm up or to check."""
     from aiter.aot.flydsl import call_warm_up
 
     checked = []
-    monkeypatch.setattr(call_warm_up, "_warn_unwarmed", True)
     monkeypatch.setattr(
         call_warm_up, "check_launch", lambda *args: checked.append(args)
     )
-    watched = call_warm_up._watcher(lambda: "compiled", "JIT compile of", True)
-    caller = _calls
-    if by_aiter:
-        path = os.path.join(call_warm_up._AITER_DIR, "ops", "a_kernel.py")
-        code = _calls.__code__.replace(co_filename=path)
-        caller = types.FunctionType(code, globals())
-    assert call_warm_up._local.call is None
-    assert caller(watched) == "compiled"
-    assert len(checked) == int(by_aiter)
+    watched = call_warm_up._watcher(lambda: "compiled", "compile")
+    monkeypatch.setattr(call_warm_up._local, "call", [None] * 5 if framed else None)
+    assert watched() == "compiled"
+    assert checked == ([("(compile)", "compile")] if framed else [])
+
+
+def test_strict_mode_alone_does_not_watch_or_note_calls(monkeypatch, entry_name):
+    """Without the warm-up no call is warmed up, so strict mode has nothing
+    to raise for: calls pass straight on."""
+    from aiter.aot.flydsl import aot_warm_up, call_warm_up
+
+    monkeypatch.setattr(call_warm_up, "_ACTIVE", None)
+    monkeypatch.setenv(aot_warm_up.ENV, "0")
+    monkeypatch.setenv(call_warm_up.STRICT_ENV, "1")
+    monkeypatch.setattr(call_warm_up, "watch_flydsl", lambda: 1 / 0)
+    assert call_warm_up._activate() is False
 
 
 def test_a_miss_inside_a_warmed_up_call_says_the_warm_up_did_not_build_it(
     monkeypatch,
 ):
-    """Told by the caller, not read from the wording of ``what``."""
+    """Told by the caller: a miss or a compile was not built, a trace
+    cannot be spared."""
     from aiter.aot.flydsl import call_warm_up
 
     signature = _signature()
@@ -648,8 +646,8 @@ def test_a_miss_inside_a_warmed_up_call_says_the_warm_up_did_not_build_it(
     monkeypatch.setattr(call_warm_up, "_reported", set())
     monkeypatch.setattr(call_warm_up.logger, "warning", logged.append)
     monkeypatch.delenv(call_warm_up.STRICT_ENV, raising=False)
-    call_warm_up.check_launch("k1", "lookup of", build=False, miss=True)
-    call_warm_up.check_launch("k2", "JIT trace of", build=False)
+    call_warm_up.check_launch("k1", "miss")
+    call_warm_up.check_launch("k2", "trace")
     assert "did not build it" in logged[0]
     assert "cannot spare a process the trace" in logged[1]
 

@@ -66,10 +66,6 @@ def strict() -> bool:
     return os.environ.get(STRICT_ENV, "").strip() == "1"
 
 
-def _replaying() -> bool:
-    return os.environ.get("AITER_AOT_REPLAY") == "1"
-
-
 def max_m() -> int:
     """The largest token count a call is replayed at."""
     try:
@@ -272,34 +268,13 @@ def not_a_launch():
         _local.checking = before
 
 
-_reported: set = set()  # (kernel, outside a warmed-up call) logged once
+_reported: set = set()  # kernels logged once
 _INFRASTRUCTURE = (
     os.path.dirname(os.path.abspath(__file__)) + os.sep + "aot_",
     os.path.abspath(__file__),
     os.sep + "flydsl" + os.sep + "compiler" + os.sep,
     os.sep + "kernels" + os.sep + "tensor_shim.py",
 )
-
-
-# The aiter package, with a trailing separator.
-_AITER_DIR = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-)
-_AITER_DIR += os.sep
-
-
-def _launched_by_aiter(flydsl_dir: str, skip: int = 2) -> bool:
-    """Whether the innermost caller outside the AOT cache and FlyDSL is
-    aiter code: a kernel of aiter's, not another package's FlyDSL kernel."""
-    frame = sys._getframe(skip)
-    while frame is not None:
-        path = frame.f_code.co_filename
-        if not path.startswith(flydsl_dir) and not any(
-            part in path for part in _INFRASTRUCTURE
-        ):
-            return os.path.abspath(path).startswith(_AITER_DIR)
-        frame = frame.f_back
-    return False
 
 
 def launch_origin(skip: int = 1) -> str:
@@ -323,128 +298,74 @@ def _warm_up_failed() -> bool:
     return False
 
 
-def unwarmed_note() -> str | None:
-    """For the log of a build at a launch: where it stands to the entries;
-    None when the warm-up is off."""
-    from . import aot_warm_up
-
-    if not aot_warm_up.enabled() or _replaying():
-        return None
-    signature = warm_up_launch(settle=False)
-    if signature is not None:
-        return (
-            f"inside a warmed-up {signature.entry} call, whose replay did not "
-            f"build it; launched from {launch_origin(2)}"
-        )
-    frame, names = _local.call, []
-    while frame is not None:
-        if frame[1] is not None:
-            names.append(frame[1][0].name)
-        frame = frame[0]
-    if _local.call is None:
-        where = "under no replayed entry"
-    else:
-        where = (
-            f"inside a {' < '.join(reversed(names)) or 'method'} call that is "
-            f"not warmed up"
-        )
-    return f"{where}; launched from {launch_origin(2)}"
-
-
-def check_launch(
-    kernel: str, what: str, settle: bool = True, build: bool = True, miss=False
-) -> None:
-    """Called where a launch is about to build (``build``) or trace a
-    kernel, or misses the AOT cache (``miss``): raises under strict mode
-    inside a warmed-up (or failed) entry call, else logs the kernel once."""
+def check_launch(kernel: str, kind: str) -> None:
+    """Called inside an entry call where a launch misses the AOT cache
+    (``kind`` "miss"), or FlyDSL traces ("trace", which settles the
+    warm-up first) or compiles ("compile") a kernel: raises under strict
+    mode after the call's warm-up (or its failure), else logs the kernel
+    once."""
     if _local.checking or _local.busy:
         return
-    signature = warm_up_launch(settle)
+    signature = warm_up_launch(settle=kind == "trace")
     if strict():
-        if signature is None and _warm_up_failed():
-            raise StrictCompileError(
-                f"FlyDSL {what} {kernel} at a launch inside an entry call whose "
-                f"warm-up failed (see the warning of that warm-up for its log)"
-            )
         if signature is not None:
             raise StrictCompileError(
-                f"FlyDSL {what} {kernel} at a launch after the warm-up of "
+                f"FlyDSL {kind} of {kernel} at a launch after the warm-up of "
                 f"{signature.describe()}"
             )
-    if (kernel, signature is None) in _reported:
-        return
-    if signature is not None:
-        _reported.add((kernel, False))
-        why = (
-            "did not build it"
-            if build or miss
-            else "cannot spare a process the trace of a kernel outside the AOT cache"
-        )
-        logger.warning(
-            f"FlyDSL {what} {kernel} at a launch: the warm-up of "
-            f"{signature.describe()} {why} "
-            f"(launched from {launch_origin(2)}). Later ones of it are not "
-            f"logged; {STRICT_ENV}=1 raises instead."
-        )
-    elif build:
-        _reported.add((kernel, True))
-        note = unwarmed_note()
-        if note is not None:
-            logger.warning(
-                f"FlyDSL {what} {kernel} at a launch {note}. It is not warmed "
-                f"up; later builds of it are not logged."
+        if _warm_up_failed():
+            raise StrictCompileError(
+                f"FlyDSL {kind} of {kernel} at a launch inside an entry call "
+                f"whose warm-up failed (see the warning of that warm-up)"
             )
+    if signature is None or kernel in _reported:
+        return
+    _reported.add(kernel)
+    why = (
+        "cannot spare a process the trace of a kernel outside the AOT cache"
+        if kind == "trace"
+        else "did not build it"
+    )
+    logger.warning(
+        f"FlyDSL {kind} of {kernel} at a launch: the warm-up of "
+        f"{signature.describe()} {why} (launched from {launch_origin(2)}). "
+        f"Later ones of it are not logged; {STRICT_ENV}=1 raises instead."
+    )
 
 
 # --- Watching FlyDSL's own trace and compile --------------------------------
 # A kernel outside every AOT cache is traced/compiled by FlyDSL at a launch.
 # FlyDSL has no hook for it, so these two functions are wrapped (pass-through
-# ``*args, **kwargs``), once per process that warms up or runs strict.
+# ``*args, **kwargs``), once per process that warms up.
 
 _WATCHED = (
-    ("flydsl.compiler.jit_function", "JitFunction", "_trace", "JIT trace of"),
-    ("flydsl.compiler.jit_function", "MlirCompiler", "compile", "JIT compile of"),
+    ("flydsl.compiler.jit_function", "JitFunction", "_trace", "trace"),
+    ("flydsl.compiler.jit_function", "MlirCompiler", "compile", "compile"),
 )
 _watch_lock = threading.Lock()
 _watch_state = None  # None | "on" | the problem
-_warn_unwarmed = False  # report JIT compiles outside entry calls
 
 
 class FlyDSLNotWatched(RuntimeError):
     """Strict mode in a process whose FlyDSL cannot be watched."""
 
 
-def _kernel_name(what: str, args: tuple, kwargs: dict) -> str:
+def _kernel_name(kind: str, args: tuple, kwargs: dict) -> str:
     name = kwargs.get("func_name")
     if name is None and args:
         name = getattr(getattr(args[0], "func", None), "__qualname__", None)
-    return str(name) if name is not None else f"({what.split()[1]})"
+    return str(name) if name is not None else f"({kind})"
 
 
-def _watcher(original, what: str, build: bool):
-    import flydsl
+def _watcher(original, kind: str):
     from flydsl.utils import env as fly_env
 
-    # The compile runs under FlyDSL's artifact lock, which a replay would
-    # wait for: it only reads what the trace before it settled. The trace
-    # (JitFunction._trace, FlyDSL 0.5.x) holds no file lock: it runs before
-    # the artifact lookup and compile_lock, inside a thread-local MLIR
-    # context, and under ktrace's in-process name lock only with ktrace on,
-    # where other threads' traces wait for the replay as well. The replay is
-    # a process of its own and takes none of these.
-    settle = not build
-    flydsl_dir = os.path.dirname(os.path.abspath(flydsl.__file__)) + os.sep
-
+    # Only the trace settles a warm-up: the compile runs under FlyDSL's
+    # artifact lock, the trace (FlyDSL 0.5.x) under no file lock.
     @functools.wraps(original)
     def watched(*args, **kwargs):
-        # Outside an entry call, only a compile that aiter code launched is
-        # logged as not warmed up: other packages' FlyDSL kernels are not
-        # aiter's to warm up.
-        if (
-            _local.call is not None
-            or (build and _warn_unwarmed and _launched_by_aiter(flydsl_dir))
-        ) and not fly_env.compile.compile_only:
-            check_launch(_kernel_name(what, args, kwargs), what, settle, build)
+        if _local.call is not None and not fly_env.compile.compile_only:
+            check_launch(_kernel_name(kind, args, kwargs), kind)
         return original(*args, **kwargs)
 
     return watched
@@ -472,16 +393,15 @@ def watch_flydsl() -> str | None:
             return None if _watch_state == "on" else _watch_state
         try:
             wrappers = []
-            for module_name, cls_name, attr, what in _WATCHED:
+            for module_name, cls_name, attr, kind in _WATCHED:
                 owner = getattr(importlib.import_module(module_name), cls_name)
                 raw = inspect.getattr_static(owner, attr)
                 if not callable(getattr(owner, attr)):
                     raise TypeError(f"{cls_name}.{attr} is not callable")
-                build = attr == "compile"
                 if isinstance(raw, (classmethod, staticmethod)):
-                    wrapper = type(raw)(_watcher(raw.__func__, what, build))
+                    wrapper = type(raw)(_watcher(raw.__func__, kind))
                 else:
-                    wrapper = _watcher(raw, what, build)
+                    wrapper = _watcher(raw, kind)
                 wrappers.append((owner, attr, wrapper))
         except Exception as error:  # noqa: BLE001  another FlyDSL, or none
             _watch_state = _unwatched(f"{type(error).__name__}: {error}")
@@ -828,51 +748,36 @@ def _device_info(index: int | None = None) -> tuple:
 
 # --- An entry call -----------------------------------------------------------
 
-# None before the first entry call; True when this process warms up or runs
-# strict (wrappers note their calls); False otherwise (calls pass through).
+# None before the first entry call; True when this process warms up (wrappers
+# note their calls); False otherwise (calls pass through).
 _ACTIVE = None
 _active_lock = threading.Lock()
 
 
 def _unlock_in_child() -> None:
     """A fork copies held locks without the thread that would release them."""
-    global _active_lock, _watch_lock, _ACTIVE, _watch_state
+    global _active_lock, _watch_lock
     _active_lock, _watch_lock = threading.Lock(), threading.Lock()
-    if _watch_state != "on":
-        _watch_state, _ACTIVE = None, None
 
 
 os.register_at_fork(after_in_child=_unlock_in_child)
 
 
 def _activate() -> bool:
-    """At the first entry call: whether entry calls are noted; if so,
-    FlyDSL's trace and compile are watched from here on.
-
-    Decided once per process, from ``AITER_FLYDSL_AOT_WARM_UP`` (and the
-    variables of ``aot_warm_up.enabled``) and ``AITER_FLYDSL_AOT_STRICT`` as
-    they are at that call: the wrappers read no variable per call. Setting
-    them later can still turn the warm-up of a call off (each capture asks
-    ``_enabled``) and strict mode off, but not on: a process whose first
-    entry call found both off passes every call straight on."""
-    global _ACTIVE, _warn_unwarmed
-    from . import aot_warm_up
+    """At the first entry call, once per process (the wrappers read no
+    variable per call): whether this process warms entry calls up. If so,
+    FlyDSL's trace and compile are watched from here on."""
+    global _ACTIVE
 
     with _active_lock:
         if _ACTIVE is None:
-            if _replaying() or importlib.util.find_spec("flydsl") is None:
-                # A replay, or no FlyDSL (optional on some installs): no
-                # kernel to warm up, and wrappers pass calls straight on.
-                _ACTIVE = False
-            else:
-                warms, checks = aot_warm_up.enabled(), strict()
-                _ACTIVE = warms or checks
-                if _ACTIVE:
-                    _warn_unwarmed = warms
-                    problem = watch_flydsl()
-                    if problem and checks:
-                        _ACTIVE = None  # the next call raises as well
-                        raise FlyDSLNotWatched(f"{STRICT_ENV}=1: {problem}")
+            # No FlyDSL (optional on some installs): no kernel to warm up.
+            _ACTIVE = _enabled() and importlib.util.find_spec("flydsl") is not None
+            if _ACTIVE:
+                problem = watch_flydsl()
+                if problem and strict():
+                    _ACTIVE = None  # the next call raises as well
+                    raise FlyDSLNotWatched(f"{STRICT_ENV}=1: {problem}")
         return bool(_ACTIVE)
 
 
