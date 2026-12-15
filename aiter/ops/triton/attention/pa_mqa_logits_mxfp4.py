@@ -16,6 +16,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.attention.pa_mqa_logits_mxfp4 import
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.device_info import get_num_sms
+from aiter.ops.triton.utils.fast_launch import fast_launch
 
 SCALE_GROUP = 32
 K_WIDTH = 16
@@ -45,6 +46,12 @@ SCALE_MODE_WIDE = 1
 # DeepSeek-V4.1's two-level indexer groups the context in 8-token candidate
 # blocks, default
 CANDIDATE_BLOCK = 8
+
+# Prefill launches run eager, where Triton's per-call binding of this many
+# arguments costs more host time than a short launch. Sizes change on every
+# call, so key them the way Triton specializes them.
+_logits_launch = fast_launch(_pa_mqa_logits_mxfp4_kernel, by_specialization=True)
+_prepare_launch = fast_launch(_prepare_candidates_kernel, by_specialization=True)
 
 
 def mfma_nonk_dim(num_heads: int, head_size: int) -> int:
@@ -393,7 +400,7 @@ def build_candidate_gather(
     pos = torch.empty((rows, k), dtype=torch.int32, device=dev)
     cu = torch.empty((rows,), dtype=torch.int32, device=dev)
     slots = torch.empty((rows, k), dtype=torch.int32, device=dev)
-    _prepare_candidates_kernel[(rows,)](
+    _prepare_launch[(rows,)](
         candidates,
         ends,
         context_lens,
@@ -863,7 +870,7 @@ def paged_mxfp4_mqa_logits(
         # Placeholder ptr
         schedule = context_lens
 
-    _pa_mqa_logits_mxfp4_kernel[grid](
+    _logits_launch[grid](
         Q_ptr=q,
         q_scales_ptr=q_scales,
         KV_ptr=values,
