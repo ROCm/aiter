@@ -33,6 +33,8 @@ _HEAD_GROUPED_COUNTS = (64, 96, 128)
 _REDUCE_VARIANTS = ("fast", "fast_small", "general")
 _INDEX_DTYPES = (torch.int32, torch.int64)
 _D_QK = KV_LORA_RANK + QK_ROPE_HEAD_DIM
+_MAX_NUM_SPLITS = 1024
+_MAX_DENSE_TOPK = 65536
 # Leave room for signed i64 tile-cursor arithmetic and tail round-up.
 _MAX_INDEX_ELEMS = 1 << 62
 _COMPILE_LOCK = threading.Lock()
@@ -94,7 +96,7 @@ def _is_capturing() -> bool:
 
 
 def _valid_splits(splits):
-    return type(splits) is int and 1 <= splits <= 65535
+    return type(splits) is int and 1 <= splits <= _MAX_NUM_SPLITS
 
 
 def _workspace(q, splits):
@@ -310,7 +312,7 @@ def _unsupported_reason(
     ):
         return "softmax_scale must be a finite number with magnitude at most 1e16"
     if num_splits is not None and not _valid_splits(num_splits):
-        return "num_splits must be an integer in [1, 65535]"
+        return f"num_splits must be an integer in [1, {_MAX_NUM_SPLITS}]"
     if out is not None and not (
         _is_real_tensor(out)
         and out.layout == torch.strided
@@ -338,8 +340,8 @@ def _unsupported_reason(
             return "dense indices and CSR kv_indptr/kv_indices are mutually exclusive"
         if not _is_index(indices, q.device, 2) or indices.shape[0] != tokens:
             return "indices must be an aligned int32/int64 [T, K] tensor on q.device"
-        if indices.shape[1] > _MAX_INDEX_ELEMS:
-            return f"indices K must be at most {_MAX_INDEX_ELEMS}"
+        if indices.shape[1] > _MAX_DENSE_TOPK:
+            return f"indices K must be at most {_MAX_DENSE_TOPK}"
         if topk_length is not None and (
             not _is_index(topk_length, q.device, 1) or topk_length.numel() < tokens
         ):
@@ -433,7 +435,10 @@ def flydsl_sparse_mla_decode_fp8ds(
     per record (contents are trusted, not inspected on host). Each 128-element
     Q latent block uses dual OCP E4M3 quantization (hi + lo / 32) scaled to the
     block amax. Require |softmax_scale| <= 1e16 and, if set, positive integer
-    ``expected_topk``.
+    ``expected_topk``. To keep FP32 online-softmax denominator/numerator and
+    split-K reduction drift within tolerance, ``num_splits`` must be in
+    [1, 1024] when supplied and dense ``K <= 65536``. For CSR, callers must
+    ensure ``kv_indptr[t + 1] - kv_indptr[t] <= 65536`` for each row.
     Assumes inference-range Q/K/V and ``softmax_scale`` so both base-2 softmax
     logits (``score * LOG2E``) and unnormalized per-split FP32 numerator sums
     stay finite before normalization (extreme scores near FLT_MAX / LOG2E or
@@ -443,8 +448,7 @@ def flydsl_sparse_mla_decode_fp8ds(
     destination, which must not overlap inputs; only the first 512 columns
     are written). LSE is optional fp32 [T, H], in natural log units. Empty rows give zero and -inf.
     Eager execution and HIPGraph capture only (no torch.compile or FakeTensor).
-    Warm the requested specialization before graph capture. Online softmax
-    accumulates denominators in FP32.
+    Warm the requested specialization before graph capture.
     """
     reason = _unsupported_reason(
         q,
@@ -615,7 +619,9 @@ def flydsl_sparse_mla_decode_fp8ds_warmup(
     if not isinstance(num_splits, (tuple, list)) or any(
         not _valid_splits(splits) for splits in num_splits
     ):
-        raise ValueError("warmup num_splits entries must be integers in [1, 65535]")
+        raise ValueError(
+            f"warmup num_splits entries must be integers in [1, {_MAX_NUM_SPLITS}]"
+        )
     if not isinstance(index_dtypes, (tuple, list)) or any(
         not isinstance(pair, (tuple, list))
         or len(pair) != 2

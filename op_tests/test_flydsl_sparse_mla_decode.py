@@ -711,7 +711,7 @@ def _negative_predicate(gen):
         {"indices": idx, "topk_length": idx.flatten().float(), "out": sentinel},
         {"indices": idx, "topk_length": idx[0, :1], "out": sentinel},
         {"indices": idx, "num_splits": 0, "out": sentinel},
-        {"indices": idx, "num_splits": 65536, "out": sentinel},
+        {"indices": idx, "num_splits": 1025, "out": sentinel},
         {"indices": idx, "num_splits": True, "out": sentinel},
         {"indices": idx, "expected_topk": 0, "out": sentinel},
         {"indices": idx, "expected_topk": float("inf"), "out": sentinel},
@@ -1149,7 +1149,10 @@ def test_refused_calls_cpu():
             ({"num_splits": (1, True)}, "num_splits"),
             ({"num_splits": True}, "num_splits"),
             ({"num_splits": (1, 1.5)}, "num_splits"),
-            ({"num_splits": (1, 65536)}, "num_splits"),
+            (
+                {"num_splits": (1, 1025)},
+                r"num_splits entries must be integers in \[1, 1024\]",
+            ),
             (
                 {
                     "index_dtypes": (
@@ -1195,7 +1198,6 @@ def test_refused_calls_cpu():
             ),
             ((), {"indices": idx, "return_lse": "False", "out": sentinel}),
             ((), {"indices": idx, "return_lse": torch.tensor([0, 1]), "out": sentinel}),
-            ((), {"indices": idx, "num_splits": 65536, "out": sentinel}),
             ((), {"indices": idx, "softmax_scale": float("nan"), "out": sentinel}),
         ):
             _assert_refused(q, kv, args=args, kwargs=kwargs)
@@ -1210,6 +1212,23 @@ def test_refused_calls_cpu():
         _assert_refused(
             q, empty_kv, kwargs={"indices": idx, "has_invalid": False, "out": sentinel}
         )
+        _assert_refused(
+            q,
+            kv,
+            kwargs={"indices": idx, "num_splits": 1025, "out": sentinel},
+            reason=r"num_splits must be an integer in \[1, 1024\]",
+        )
+        wide = idx[:, :1].expand(-1, 65537)
+        _require(
+            supported(q, kv, indices=wide[:, :-1], num_splits=1024),
+            "K=65536 and num_splits=1024 must be supported",
+        )
+        _assert_refused(
+            q,
+            kv,
+            kwargs={"indices": wide, "out": sentinel},
+            reason="indices K must be at most 65536",
+        )
         expanded = torch.zeros(1, dtype=torch.int32).expand((1 << 63) - 1)
         _assert_refused(
             q,
@@ -1222,7 +1241,7 @@ def test_refused_calls_cpu():
             q[:1],
             kv,
             kwargs={"indices": expanded[None, :], "out": sentinel[:1]},
-            reason="indices K must be at most",
+            reason="indices K must be at most 65536",
         )
         for bad_target in ("gfx950", "gfx1250-strict"):
             with patch.object(mla, "get_rocm_arch", return_value=bad_target):
@@ -1570,6 +1589,56 @@ def test_high_scale_splitk():
     _high_scale_splitk()
 
 
+def test_long_row_fp32_envelope():
+    _require_gfx()
+    width = 65536
+    # A full tile anchors the max at 0; RoPE encodes the base-2 tail logits
+    # independently of V. Reuse records rather than materializing the full KV row.
+    cases = (
+        ("A+A+B", (-22.5, -22.5, -20.625), 0, 1),
+        ("uniform", (-24.25,), 0, 1),
+        ("constant V", (-24.0,), 1, 1),
+        ("general reducer", (-24.25,), 0, 1024),
+    )
+    for name, tail, tail_v, splits in cases:
+        repeats = (width - 64) // len(tail)
+        kv = torch.zeros(
+            (1 + len(tail), _RECORD_BYTES), dtype=torch.uint8, device="cuda"
+        )
+        kv[:, 512:528].view(torch.float32).fill_(1.0)
+        kv[: 1 + tail_v * len(tail), :512] = 0x38  # OCP E4M3 1.0.
+        kv[1:, 528:].view(torch.bfloat16)[:, 0] = torch.tensor(
+            tail, dtype=torch.bfloat16, device=kv.device
+        )
+        indices = torch.zeros((1, width), dtype=torch.int32, device=kv.device)
+        indices[0, 64:] = torch.arange(
+            1, len(tail) + 1, dtype=torch.int32, device=kv.device
+        ).repeat(repeats)
+        tail_weight = repeats * math.fsum(2.0**x for x in tail)
+        den = 64 + tail_weight
+        for heads in (12, 16):
+            q = torch.zeros((1, heads, 576), dtype=torch.bfloat16, device=kv.device)
+            q[..., 512] = 1
+            got = decode(
+                q,
+                kv,
+                indices=indices,
+                num_splits=splits,
+                return_lse=True,
+                softmax_scale=math.log(2),
+            )
+            ref = (
+                torch.full_like(
+                    got[0], (64 + tail_v * tail_weight) / den, dtype=torch.float64
+                ),
+                torch.full_like(got[1], math.log(den), dtype=torch.float64),
+            )
+            label = f"{name}, H={heads}, K={width}, S={splits}"
+            _check(got, ref, label)
+            if tail_v:
+                _require(torch.equal(got[0], torch.ones_like(got[0])), label)
+
+
 def test_reducer_splits_and_holes():
     _require_gfx()
     _reducer_splits_and_holes(_gen())
@@ -1649,6 +1718,7 @@ def main():
             _head_groups_empty(gen)
             _head_groups_strided_graph(gen)
         _high_scale_splitk()
+        test_long_row_fp32_envelope()
         _reducer_splits_and_holes(gen)
         _empty(gen)
         _strided_and_graph(gen)
