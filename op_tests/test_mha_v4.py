@@ -4248,7 +4248,7 @@ def _hd128_causal_cases():
 )
 @parametrize("block", [1, 100])
 # 8 slices leave the first Q tile's slices one KV tile each.
-@parametrize("kv_splits", [1, 3, 8])
+@parametrize("kv_splits", [1, 3, 8, "auto"])
 def test_mha_v4_hd128_causal_matches_attention(
     recipe, lengths, sequence_q, heads_q, heads_kv, block, kv_splits
 ):
@@ -4306,6 +4306,29 @@ def test_mha_v4_hd128_causal_block_past_the_keys_is_dense(recipe):
     torch.cuda.synchronize()
 
     assert torch.equal(dense, causal)
+
+
+@skipif(get_gfx() != "gfx942", reason="gfx942 hd128 causal")
+@parametrize("recipe", list(_HD128_CAUSAL_RECIPES))
+def test_mha_v4_hd128_causal_compile_parity(recipe):
+    torch._dynamo.reset()
+    torch.manual_seed(63)
+    q = torch.randn((1, 1024, 2, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    qk_format, v_format = _HD128_CAUSAL_RECIPES[recipe]
+    formats = (qk_format, qk_format, v_format)
+    kwargs = {"causal": True, "causal_block": 100, "return_lse": True}
+
+    for kv_splits in (1, 2, "auto"):
+        eager = mha_v4(q, k, v, *formats, kv_splits=kv_splits, **kwargs)
+        compiled = torch.compile(mha_v4, fullgraph=True)(
+            q, k, v, *formats, kv_splits=kv_splits, **kwargs
+        )
+        torch.cuda.synchronize()
+
+        assert torch.equal(eager[0], compiled[0])
+        assert torch.equal(eager[1], compiled[1])
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
