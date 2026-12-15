@@ -180,6 +180,7 @@ def test_gemm(dtype, M, N, K, layout, output, backend, shuffle):
     [
         (1795, 4096, 12288),
         (1795, 4103, 4096),
+        (2051, 4103, 4096),
     ],
 )
 @pytest.mark.skipif(
