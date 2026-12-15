@@ -77,9 +77,12 @@ def gemm_a16w16_atomic_(
         config, _ = _get_config(M, N, K)
     else:
         config = deserialize_str(config)
-    # Caller-supplied configs may omit NUM_KSPLIT/cache_modifier; backfill
-    # with the canonical defaults (the shipped JSONs always carry both).
     add_default_gemm_config_params(config)
+    if config["NUM_KSPLIT"] == 1:
+        config["SPLITK_BLOCK_SIZE"] = K
+    else:
+        # Align each split to whole K blocks so adjacent splits do not overlap.
+        compute_splitk_params(config, K)
 
     if accumulate:
         assert y is not None, "accumulate=True adds into a caller-provided y"
@@ -95,10 +98,6 @@ def gemm_a16w16_atomic_(
         * triton.cdiv(N, META["BLOCK_SIZE_N"])
         * META["NUM_KSPLIT"],
     )
-    # A split reads whole BLOCK_SIZE_K steps from pid_k * SPLITK_BLOCK_SIZE, so an
-    # unaligned split reads into the next one and the atomic add counts the overlap
-    # twice. compute_splitk_params makes the split a multiple of BLOCK_SIZE_K.
-    compute_splitk_params(config, K)
     _gemm_a16_w16_atomic_kernel[grid](
         x,
         w,
