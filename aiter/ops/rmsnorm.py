@@ -549,8 +549,11 @@ def rmsnorm2d_fwd_with_add(
         or out.stride(-1) == residual_in.stride(-1) == residual_out.stride(-1) == 1
     ):
         if use_model_sensitive_rmsnorm:
-            # The HIP kernel reads N weights without checking them; T5 keeps the opus checks.
+            # The HIP kernel checks neither the weight nor the dtypes; T5 keeps the opus checks.
             _check(input, weight, allow_row_stride=True)
+            assert (
+                out.dtype == residual_in.dtype == residual_out.dtype == input.dtype
+            ), "rmsnorm2d_fwd_with_add: out and residual dtypes must match input"
         # Positional on purpose: these are torch custom ops, and a keyword argument costs
         # about 0.2 us more host time per call.
         add_rmsnorm(  # fast HIP module_rmsnorm_quant

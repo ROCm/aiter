@@ -224,34 +224,44 @@ def test_rmsnorm2d_model_sensitive_dispatch():
     ), "T5 with a column stride other than 1 expected on opus"
 
 
-def test_rmsnorm2d_model_sensitive_bad_weight():
-    """T5 rejects the weights that opus rejects: the HIP kernel reads N weights unchecked."""
+def test_rmsnorm2d_model_sensitive_bad_operands():
+    """T5 rejects the operands that opus rejects: the HIP kernel checks neither the weight
+    nor the dtypes of out and the residuals."""
     n = 2048
     x = torch.randn((4, n), dtype=dtypes.bf16, device="cuda")
     buf = torch.randn(2 * n, dtype=dtypes.bf16, device="cuda")
-    for name, w in (
-        ("short", buf[: n // 2]),
-        ("fp32", buf[:n].float()),
-        ("strided", buf[::2]),
+    ok = {
+        "weight": buf[:n].clone(),
+        "out": torch.empty_like(x),
+        "residual_in": x.clone(),
+        "residual_out": torch.empty_like(x),
+    }
+    for name, key, bad in (
+        ("short weight", "weight", buf[: n // 2]),
+        ("fp32 weight", "weight", buf[:n].float()),
+        ("strided weight", "weight", buf[::2]),
+        ("fp16 out", "out", torch.empty_like(x, dtype=dtypes.fp16)),
+        ("fp32 residual_in", "residual_in", x.float()),
+        ("fp32 residual_out", "residual_out", torch.empty_like(x, dtype=torch.float32)),
     ):
-        for add in (False, True):
+        t = {**ok, key: bad}
+        for add in (False, True) if key == "weight" else (True,):
             try:
                 if add:
-                    out, res_out = torch.empty_like(x), torch.empty_like(x)
                     aiter.rmsnorm2d_fwd_with_add(
-                        out,
+                        t["out"],
                         x,
-                        x.clone(),
-                        res_out,
-                        w,
+                        t["residual_in"],
+                        t["residual_out"],
+                        t["weight"],
                         1e-5,
                         use_model_sensitive_rmsnorm=1,
                     )
                 else:
-                    aiter.rms_norm(x, w, 1e-5, 1)
+                    aiter.rms_norm(x, t["weight"], 1e-5, 1)
             except AssertionError:
                 continue
-            raise AssertionError(f"[model sensitive] {name} weight accepted, add {add}")
+            raise AssertionError(f"[model sensitive] {name} accepted, add {add}")
 
 
 def test_rmsnorm2d_model_sensitive_strided(dtype, m, n):
@@ -564,7 +574,7 @@ for dtype in l_dtype:
 
 print("\nstart model sensitive tests")
 test_rmsnorm2d_model_sensitive_dispatch()
-test_rmsnorm2d_model_sensitive_bad_weight()
+test_rmsnorm2d_model_sensitive_bad_operands()
 ran = 0
 for dtype in [d for d in l_dtype if d in (dtypes.fp16, dtypes.bf16)]:
     for m in [1, 37, 256]:
