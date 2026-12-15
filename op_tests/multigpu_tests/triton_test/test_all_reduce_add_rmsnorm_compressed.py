@@ -34,7 +34,7 @@ from aiter.ops.triton.utils._triton import arch_info
 from aiter.test_common import ensure_spawn_method
 
 H, EPS, SCALE = 8192, 1e-6, 0.05
-Q_MIN = 512  # compressed from 512 rows here (default 1024), to cover more sizes
+Q_MIN = 512  # use the same threshold for all groups in these tests
 CONFIG = {"WS_BLK": 64, "Q_MIN_ROWS": Q_MIN}
 # Row counts mixing exact calls (< Q_MIN, and one-shot <= 4) and compressed
 # ones, including uneven parts (1027, 2047) and back-to-back mode changes.

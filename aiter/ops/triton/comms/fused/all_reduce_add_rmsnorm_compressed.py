@@ -25,7 +25,7 @@ Usage:
 
 Config: Q_MIN_ROWS (and TlLamport2RMSNorm's WS_BLK), by group size, come from
 configs/gfx950/triton/fusions/all_reduce_add_rmsnorm_compressed/DEFAULT.json, or
-the constructor's config argument: 1024 at 4 GPUs, 4096 at 8. Benchmark with
+the constructor's config argument: 192 at 4 GPUs, 512 at 8. Benchmark with
 op_tests/op_benchmarks/triton/bench_all_reduce_add_rmsnorm_compressed.py, which
 times every row count compressed (Q_MIN_ROWS 1) against the exact op.
 
@@ -33,14 +33,13 @@ Every wait of the compressed kernel has a time limit (timeout_s). A wait that pa
 it writes [1, rank, program, site] into the error record of every rank (see error()
 and SITES); reset() clears the inbox and the round counters afterwards.
 
-Results (MI355X, H=8192, bf16, Triton 3.8, us/call, compressed vs exact):
+Earlier results with eight chunks per program (gfx950, H=8192, bf16, Triton 3.8,
+us/call, compressed vs exact):
   4 GPUs: 512 rows 87.50 vs 79.48, 1024 146.80 vs 151.60 (-3.2%), 2048 278.55 vs
           294.73 (-5.5%), 4096 521.05 vs 587.80 (-11.4%).
   8 GPUs: 1024 rows 104.56 vs 91.96, 2048 170.82 vs 172.13 (tie), 4096 321.64 vs
           333.99 (-3.7%), 8192 576.63 vs 656.60 (-12.2%).
-Below the crossover the kernel is slower: one program runs 8 chunks in sequence,
-so few rows leave too few programs (~53 us at 64 rows, 4 GPUs). The bounded polls
-cost nothing measurable (A/B against unbounded polls).
+The current kernel uses two chunks per program to increase parallelism.
 """
 
 import torch
@@ -72,7 +71,7 @@ SITES = {
 
 
 def _get_config(world: int) -> dict:
-    """The config of a group size: the crossover moves with it (see Results)."""
+    """Select the compression threshold for the group size."""
     config_dir = resolve_config_dir("fusions", _CONFIG_NAME, backend="triton")
     configs = load_config_json(f"{config_dir}/DEFAULT.json")
     return select_leq_config(configs, world, prefix="WORLD_LEQ_")

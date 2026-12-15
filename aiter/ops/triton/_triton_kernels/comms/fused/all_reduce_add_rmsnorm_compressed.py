@@ -16,14 +16,8 @@ owner writes the dequantized values too, so all ranks get the same bits.
 One program = SUB chunks of 256 words (512 values, 4 scale groups each):
   phase 1  [NGPU, 256-word] tile, wave g = GPU g, as _ar_ws2_kernel.
   quantize my reduced chunk: [4, 64-word] groups -> 128 fp8 words.
-  phase 2  [NGPU, 256-word] tiles poll two chunks at a time. The
-           program's SUB * 4 scales go to each peer as one 128-byte line
-           (SUB = 8). One 16-byte scale write per chunk was a partial-line
-           remote write: ~46 us of 265 at 2048 rows (2026-11-19).
-Received words are re-read after their poll (loop-carried values were stale
-in triton_ar's fp8 kernel) and decoded into adjacent bf16 words. SUB must be 8:
-2 and 4 deadlocked (an [NGPU, SUB * 4] scale tile has fewer elements than
-threads), 16 crashed the Triton 3.8 compiler.
+  phase 2  Poll both chunks together and send eight scales per peer.
+Read the words again after polling. Loop-carried values could be stale.
 
 Every poll is bounded, as in triton_ar: it stops at the time limit (ticks,
 100 MHz) or when this rank's error record is set, and a poll that timed out
@@ -57,7 +51,7 @@ from aiter.ops.triton._triton_kernels.comms.fused.all_reduce_add_rmsnorm import 
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 QBLK = 256  # words per chunk (phase 1)
-SUB = 8  # chunks per program
+SUB = 2  # chunks per program
 # poll sites of the error record
 SITE_REDUCE_SCATTER: tl.constexpr = tl.constexpr(1)
 SITE_SCALES: tl.constexpr = tl.constexpr(2)
@@ -239,12 +233,16 @@ def _ar_ws2q_kernel(
             mask=(g != RANK) & (RANK * PART + ch * BLK < nw),
             cache_modifier=".wt",
         )
-    # Send all scales of the program in one line per peer.
-    sl = tl.arange(0, SG)
-    sloc2 = g * 0 + (pid * SG + sl)[None, :]
-    sval = g * 0 + tl.reshape(svec, [SG]).to(tl.int32, bitcast=True)[None, :]
-    scale_chunk = (pid * SUB + sl // G)[None, :]
-    smine = (g != RANK) & (RANK * (PART // BLK) + scale_chunk < nw // BLK)
+    # Narrow scale tiles stalled on Triton 3.8. Repeat the indices for
+    # polling and let only the first copy write or clear each scale.
+    SCALE_TILE: tl.constexpr = 32
+    sl = tl.arange(0, SCALE_TILE)
+    sloc2 = g * 0 + (pid * SG + sl % SG)[None, :]
+    copies = tl.broadcast_to(svec[None, :, :], [SCALE_TILE // SG, SUB, G])
+    sval = g * 0 + tl.reshape(copies, [SCALE_TILE]).to(tl.int32, bitcast=True)[None, :]
+    scale_chunk = (pid * SUB + (sl % SG) // G)[None, :]
+    writers = (g != RANK) & (sl[None, :] < SG)
+    smine = writers & (RANK * (PART // BLK) + scale_chunk < nw // BLK)
     tl.store(qdst + QD + sloc2, sval, mask=smine, cache_modifier=".wt")
 
     # Wait for the scales before receiving the FP8 payload.
@@ -260,57 +258,54 @@ def _ar_ws2q_kernel(
         sv = tl.load(sbase + sloc2, cache_modifier=".cv")
         failed, deadline = wait_state(err_me, deadline, ticks)
     fail_record(err_all, RANK, pid, SITE_SCALES, failed)
-    # Poll and decode several chunks together to amortize block-wide waits.
-    RX_CHUNKS: tl.constexpr = 2
-    rx = tl.arange(0, RX_CHUNKS * QW)
-    ox = tl.arange(0, RX_CHUNKS * BLK)
-    for s in tl.range(0, SUB, RX_CHUNKS, loop_unroll_factor=1):
-        ch = pid * SUB + s
-        qloc = _hint(ch * QW + rx)[None, :]
-        opos = g * PART + _hint(ch * BLK + ox)[None, :]
-        peer_chunks = nw // BLK - g * (PART // BLK) - ch
-        qpeer = (g != RANK) & ((rx // QW)[None, :] < peer_chunks)
-        qsrc = me + R2 + c * QBUF + g * QSLOT + qloc
+    # All peers send their scales last. Poll the full payload in one tile.
+    rx = tl.arange(0, SUB * QW)
+    ox = tl.arange(0, SUB * BLK)
+    ch = pid * SUB
+    qloc = _hint(ch * QW + rx)[None, :]
+    loc = _hint(ch * BLK + ox)[None, :]
+    opos = g * PART + loc
+    peer_chunks = nw // BLK - g * (PART // BLK) - ch
+    qpeer = (g != RANK) & ((rx // QW)[None, :] < peer_chunks)
+    qsrc = me + R2 + c * QBUF + g * QSLOT + qloc
+    qv = tl.load(qsrc, cache_modifier=".cv")
+    failed = pid * 0
+    deadline = no_deadline(ticks)
+    while (
+        tl.sum(tl.sum(((qv == -1) & qpeer).to(tl.int32), axis=1), axis=0) > 0
+    ) & (failed == 0):
+        tl.debug_barrier()
         qv = tl.load(qsrc, cache_modifier=".cv")
-        failed = pid * 0
-        deadline = no_deadline(ticks)
-        while (
-            tl.sum(tl.sum(((qv == -1) & qpeer).to(tl.int32), axis=1), axis=0) > 0
-        ) & (failed == 0):
-            tl.debug_barrier()
-            qv = tl.load(qsrc, cache_modifier=".cv")
-            failed, deadline = wait_state(err_me, deadline, ticks)
-        fail_record(err_all, RANK, pid, SITE_DATA, failed)
-        # Keep the loop value live and reload the ready payload.
-        qv = tl.where(qpeer, tl.load(qsrc, cache_modifier=".cv"), qv)
-        sc = tl.load(
-            sbase + (pid * SG + s * G + rx // 32)[None, :], cache_modifier=".cv"
-        ).to(tl.float32, bitcast=True)
-        lo = _pack(_fp8_byte(qv, 0, sc), _fp8_byte(qv, 8, sc))
-        hi = _pack(_fp8_byte(qv, 16, sc), _fp8_byte(qv, 24, sc))
-        out_mask = (g != RANK) & ((ox // BLK)[None, :] < peer_chunks)
-        tl.store(res_out_ptr + opos, tl.interleave(lo, hi), mask=out_mask)
+        failed, deadline = wait_state(err_me, deadline, ticks)
+    fail_record(err_all, RANK, pid, SITE_DATA, failed)
+    # Keep the loop value live and reload the ready payload.
+    qv = tl.where(qpeer, tl.load(qsrc, cache_modifier=".cv"), qv)
+    sc = tl.load(
+        sbase + (pid * SG + rx // 32)[None, :], cache_modifier=".cv"
+    ).to(tl.float32, bitcast=True)
+    lo = _pack(_fp8_byte(qv, 0, sc), _fp8_byte(qv, 8, sc))
+    hi = _pack(_fp8_byte(qv, 16, sc), _fp8_byte(qv, 24, sc))
+    out_mask = (g != RANK) & ((ox // BLK)[None, :] < peer_chunks)
+    tl.store(res_out_ptr + opos, tl.interleave(lo, hi), mask=out_mask)
 
     # Re-arm both tiles in the previous round's buffer.
     r = (c + 2) % 3
-    rloc = _hint(pid * SUB * BLK + tl.arange(0, SUB * BLK))
-    qrloc = _hint(pid * SUB * QW + tl.arange(0, SUB * QW))
     tl.store(
-        me + r * BUF + g * SLOT + rloc[None, :],
+        me + r * BUF + g * SLOT + loc,
         -1,
         mask=(g != RANK),
         cache_modifier=".wt",
     )
     tl.store(
-        me + R2 + r * QBUF + g * QSLOT + qrloc[None, :],
+        me + R2 + r * QBUF + g * QSLOT + qloc,
         -1,
         mask=(g != RANK),
         cache_modifier=".wt",
     )
     tl.store(
         me + R2 + r * QBUF + g * QSLOT + QD + sloc2,
-        tl.full([NGPU, SG], -1, tl.int32),
-        mask=(g != RANK),
+        tl.full([NGPU, SCALE_TILE], -1, tl.int32),
+        mask=writers,
         cache_modifier=".wt",
     )
     tl.debug_barrier()

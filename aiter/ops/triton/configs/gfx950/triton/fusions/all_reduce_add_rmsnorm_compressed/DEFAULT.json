@@ -1,10 +1,10 @@
 {
     "WORLD_LEQ_4": {
         "WS_BLK": 64,
-        "Q_MIN_ROWS": 1024
+        "Q_MIN_ROWS": 192
     },
     "any": {
         "WS_BLK": 64,
-        "Q_MIN_ROWS": 4096
+        "Q_MIN_ROWS": 512
     }
 }
