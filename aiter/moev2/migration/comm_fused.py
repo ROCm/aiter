@@ -185,9 +185,12 @@ def run_padded(segment, padded, fused, cells):
 
 def run_tuned(segment, padded, fused, resolution):
     """Run a call `prepare_call` padded through `resolution` (an a8w4 plan of its key)
-    with `segment` as its stage 2, or DECLINED where `run_padded` declines it."""
+    with `segment` as its stage 2, or DECLINED (before the reuse wait) where the call
+    cannot run it (`LocalDispatch.call_declines`)."""
     op = api.op_call(padded)
-    if a8w4.LOCAL.resolve_call(op) is None:
+    reason = a8w4.LOCAL.call_declines(op, resolution)
+    if reason is not None:
+        logger.warning(f"[fused_moe] moev2 {NAME}: the tuned plan declines: {reason}")
         return paths.DECLINED
     stage2_rs.wait_for_reuse(fused)
     op["comm_fused"] = fused

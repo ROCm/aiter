@@ -396,6 +396,45 @@ def _items(cells):
     return None if cells is None else tuple(sorted(cells.items()))
 
 
+def _mxmoe_block_overridden(metadata, block_size_M):
+    """Why the caller's `block_size_M` discards an MXMOE row of `metadata` (legacy's
+    first MXFP4 fallback), or None."""
+    if (
+        getattr(metadata.stage1, "func", metadata.stage1) is _mxfp4_a4w4_stage1_fw
+        and not _is_mxfp4_inline_sort(metadata)
+        and block_size_M is not None
+        and int(block_size_M) != int(metadata.block_m)
+    ):
+        return (
+            f"block_size_M={block_size_M} differs from configured BM={metadata.block_m}"
+        )
+    return None
+
+
+def _inline_sort_unsupported(metadata, c, block_size_M) -> str:
+    """Why the inline-sort row of `metadata` cannot run the prepared call `c`
+    (legacy's second MXFP4 fallback), or ""."""
+    return _mxfp4_inline_sort_unsupported(
+        metadata,
+        c["hidden_states"],
+        c["w1"],
+        c["w2"],
+        c["w1_scale"],
+        c["w2_scale"],
+        c["topk_ids"],
+        gate_mode=c.gate_mode,
+        expert_mask=c["expert_mask"],
+        bias1=c["bias1"],
+        bias2=c["bias2"],
+        a1_scale=c["a1_scale"],
+        a2_scale=c["a2_scale"],
+        stage2_scatter=None,
+        block_size_M=block_size_M,
+        hidden_pad=c["hidden_pad"],
+        intermediate_pad=c["intermediate_pad"],
+    )
+
+
 def _cells(items):
     return None if items is None else dict(items)
 
@@ -659,6 +698,33 @@ class LocalDispatch:
         c = executor.prologue(call, quant_remap, derived=decision.derived)
         return self._apply_fallbacks(c, decision, dispatched, warn=False)[0]
 
+    def call_declines(self, call, resolution):
+        """Why `call` cannot run `resolution`, a plan of its key built elsewhere (a
+        comm_fused tuner row's), or None; nothing is logged. As `run`, it declines a
+        call legacy refuses or a key this path does not take; where `run` would discard
+        the key's row for another (the MXFP4 fallbacks), a built plan has no other row,
+        so it declines too. The checks read the call prepared, as `run` reads it."""
+        c = executor.prologue(call, quant_remap)
+        args, kwargs, q_dtype_a = api.dispatch_key(c, None, None)
+        reason = executor.a16w4_unsupported(c, q_dtype_a)
+        if reason is not None:
+            return reason
+        problem = api.problem_from_key(
+            args, kwargs, get_gfx_runtime(), get_cu_num(), self.fhmoe
+        )
+        if not self.takes(problem):
+            return "the path does not take the call's key"
+        if resolution.plan is None:
+            return f"the plan does not build ({resolution.declined})"
+        self._check_fhmoe(resolution)
+        if c.quant_type != QuantType.per_1x32:
+            return None
+        metadata, block_size_M = resolution.metadata, c.block_size_M
+        reason = _mxmoe_block_overridden(metadata, block_size_M)
+        if reason is None and _is_mxfp4_inline_sort(metadata):
+            reason = _inline_sort_unsupported(metadata, c, block_size_M) or None
+        return reason
+
     def _apply_fallbacks(self, c, decision, dispatched, warn):
         """`dispatched` after the `decision.fallbacks` the prepared call `c` takes;
         `warn`: log their warnings."""
@@ -716,16 +782,8 @@ class LocalDispatch:
         if first is None or first is paths.DECLINED:
             return ()
         metadata = first.metadata
-        if (
-            getattr(metadata.stage1, "func", metadata.stage1) is _mxfp4_a4w4_stage1_fw
-            and not _is_mxfp4_inline_sort(metadata)
-            and block_size_M is not None
-            and int(block_size_M) != int(metadata.block_m)
-        ):
-            reason = (
-                f"block_size_M={block_size_M} differs from configured "
-                f"BM={metadata.block_m}"
-            )
+        reason = _mxmoe_block_overridden(metadata, block_size_M)
+        if reason is not None:
             fallback_kwargs = {**kwargs, "_exclude_mxmoe": True}
             first = self._peek_key(args, fallback_kwargs, arch, cu_num, token, cells)
             if first is paths.DECLINED:
@@ -751,25 +809,7 @@ class LocalDispatch:
             return None
 
         def inline_sort_warning(c):
-            reason = _mxfp4_inline_sort_unsupported(
-                metadata,
-                c["hidden_states"],
-                c["w1"],
-                c["w2"],
-                c["w1_scale"],
-                c["w2_scale"],
-                c["topk_ids"],
-                gate_mode=c.gate_mode,
-                expert_mask=c["expert_mask"],
-                bias1=c["bias1"],
-                bias2=c["bias2"],
-                a1_scale=c["a1_scale"],
-                a2_scale=c["a2_scale"],
-                stage2_scatter=None,
-                block_size_M=block_size_M,
-                hidden_pad=c["hidden_pad"],
-                intermediate_pad=c["intermediate_pad"],
-            )
+            reason = _inline_sort_unsupported(metadata, c, block_size_M)
             if not reason:
                 return ""
             return (

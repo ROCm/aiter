@@ -949,6 +949,9 @@ def test_padded_and_tuned_runs_decline_before_the_reuse_wait(monkeypatch):
     monkeypatch.setattr(
         comm_fused.a8w4.LOCAL, "resolve_call", lambda op, cells=None: None
     )
+    monkeypatch.setattr(
+        comm_fused.a8w4.LOCAL, "call_declines", lambda op, resolution: "no"
+    )
     monkeypatch.setattr(stage2_rs, "wait_for_reuse", waits.append)
     assert comm_fused.run_padded(None, {}, "fused", {}) is comm_fused.paths.DECLINED
     assert comm_fused.run_tuned(None, {}, "fused", None) is comm_fused.paths.DECLINED

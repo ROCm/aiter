@@ -155,6 +155,30 @@ def test_the_group_runs_every_task_on_every_rank_and_restarts_when_one_is_lost()
     assert out[9] == Failed("timed out after 5 s (ranks [1]); rank 0: its own reason")
 
 
+def test_a_lost_rank_keeps_the_failures_the_others_gave():
+    """A rank's list reply (a result per plan) whose failures, a wrong output among
+    them, stay in the reason when another rank is lost."""
+    from aiter.moev2.tuning import measure
+    from aiter.moev2.tuning.group import _answered
+    from aiter.moev2.tuning.measure import Result
+    from aiter.moev2.tuning.pool import Failed
+
+    ok = Result(None)
+    replies = {
+        0: [ok, Result("mismatch: max abs 1"), Result("RuntimeError: x")],
+        1: [ok, Result("mismatch: max abs 1"), ok],
+        2: Failed("ValueError: y"),
+        3: [ok, ok, ok],
+    }
+    answered = _answered(replies)
+    assert answered == (
+        "; rank 0: mismatch: max abs 1; rank 0: RuntimeError: x"
+        "; rank 1: mismatch: max abs 1; rank 2: ValueError: y"
+    )
+    assert measure.correctness_failure(answered)
+    assert _answered({0: [ok, ok], 1: ok}) == ""
+
+
 def test_ranks_start_with_the_group_environment(monkeypatch):
     import multiprocessing.context
     import os
@@ -851,13 +875,16 @@ def test_a_near_tie_goes_to_the_ordinary_call_unless_a_runner_wins_again():
 
     import torch
 
-    from aiter.moev2.tuning import collective
+    from aiter.moev2.tuning import collective, group
 
     check = collective._check(types.SimpleNamespace(reference=torch.ones(2, 8)))
     shape = f"rank 1: copy 0, graph: {check(torch.ones(1, 8))}"
-    # Rank 0 failing to run, rank 1 wrong.
+    # Rank 0 failing to run, rank 1 wrong; rank 1 lost, rank 0 wrong in a plan.
     mixed = _agreed(["RuntimeError: HIP error", "mismatch: again"])
-    for reason in ("rank 1: mismatch: again", shape, mixed):
+    lost = "rank 1 died (exit code 9)" + group._answered(
+        {0: [Result(None), Result("mismatch: again")]}
+    )
+    for reason in ("rank 1: mismatch: again", shape, mixed, lost):
 
         def all_wrong(fake, task, reason=reason):
             return [Result(reason)] * len(task.plans)
@@ -1204,6 +1231,77 @@ def test_a_tuner_row_with_the_shipped_runner_keeps_its_config(tmp_path, monkeypa
     assert set(template._tuned) == {64} and 64 not in template._cells
     win = template._tuned[64]
     assert tuple(c.segment.name for c in win.plan.segments) == fused[0].structure
+
+
+def test_a_tuner_row_runs_its_plan_where_the_local_row_declines(tmp_path, monkeypatch):
+    """A bucket's tuner row runs its own plan: the local tuned row of the padded call
+    (here one naming a kernel v2 does not have) has no say. The MXFP4 checks on which
+    legacy discards a row still apply to the plan, and decline it."""
+    from types import SimpleNamespace
+
+    from aiter.moev2 import envs
+    from aiter.moev2.dispatch import tuned, tuned_plans, tuned_table
+    from aiter.moev2.migration import a8w4, comm_fused, local
+    from aiter.moev2.segments import comm_fused as stage2_rs
+
+    fused = _tune(_tuned_rs(64), _GroupFake(1000.0, _direct_us))
+    shipped, _ = _template(monkeypatch, "rs")
+    cells = dict(tuned_table.lookup(shipped._local_problem(64)).cells)
+    cells["kernelName1"] = "flydsl_moe1_no_such_kernel"
+    keys = tuned_plans.key_values(_tuned_rs(64).local)
+    unported = dict.fromkeys(tuned_plans.COLUMNS, "")
+    unported.update(zip(tuned_plans.KEY_COLUMNS, keys))
+    unported.update(
+        path=tuned_plans.COMM_FUSED_LOCAL_PATH,
+        mode=tuned_plans.LEGACY_MODE,
+        **{tuned_plans.CELLS: tuned_plans.encode_cells(cells)},
+    )
+    plan_file = tmp_path / "plans.csv"
+    with open(plan_file, "w", newline="") as f:
+        writer = csv.DictWriter(f, (*tuned_plans.COLUMNS, tuned_plans.CELLS))
+        writer.writeheader()
+        writer.writerows(_comm_rows(_tuned_rs(64), fused) + [unported])
+    monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE, str(plan_file))
+    monkeypatch.setenv(envs.AITER_MOEV2_TUNED_TABLE_MODE, "override")
+    tuned.clear_cache()
+    template, _ = _template(monkeypatch, "rs")
+    segment = template._stage2()
+    win = template._tuned[64]
+    padded = template._meta_call(64)
+    op = comm_fused.api.op_call(padded)
+    assert a8w4.LOCAL.resolve_call(op) is None
+    assert a8w4.LOCAL.call_declines(op, win) is None
+    ran, waits = [], []
+    monkeypatch.setattr(stage2_rs, "wait_for_reuse", waits.append)
+    monkeypatch.setattr(stage2_rs, "finish", lambda fused, out: out)
+    monkeypatch.setattr(
+        comm_fused.executor, "run", lambda c, metadata, plan, *a, **k: ran.append(plan)
+    )
+    fused_call = SimpleNamespace(runner=SimpleNamespace(config=segment.configs[64]))
+    assert comm_fused.run_tuned(segment, padded, fused_call, win) is None
+    (plan,) = ran
+    assert plan.segments[-1].segment is segment
+    names = tuple(c.segment.name for c in plan.segments[:-1])
+    assert names == fused[0].structure[:-1]
+    # A caller block size other than the plan's: legacy discards an MXMOE or
+    # inline-sort row for another, which a built plan does not have.
+    other = 64 if int(win.metadata.block_m) == 32 else 32
+    sized = {**padded, "block_size_M": other}
+    stage1 = win.metadata.stage1
+    for patched, reason in (
+        (("_mxfp4_a4w4_stage1_fw", getattr(stage1, "func", stage1)), "configured BM"),
+        (("_is_mxfp4_inline_sort", lambda metadata: True), "does not match tuned"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(local, *patched)
+            op = comm_fused.api.op_call(sized)
+            assert a8w4.LOCAL.call_declines(op, win).startswith(
+                f"block_size_M={other} "
+            )
+            assert reason in a8w4.LOCAL.call_declines(op, win)
+            del ran[:], waits[:]
+            declined = comm_fused.run_tuned(segment, sized, fused_call, win)
+            assert declined is comm_fused.paths.DECLINED and not ran and not waits
 
 
 @pytest.mark.parametrize("comm", ["ar", "rs"])

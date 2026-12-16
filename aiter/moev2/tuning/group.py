@@ -78,13 +78,15 @@ def _failed(result) -> bool:
 
 def _answered(replies) -> str:
     """The failures the ranks that replied gave (a rank's own reason for a task the
-    others then could not finish)."""
+    others then could not finish), those in a list reply (a result per plan) among
+    them, so that a wrong output stays a correctness failure."""
     failed = [
-        f"rank {rank}: {getattr(result, 'reason', result)}"
+        f"rank {rank}: {getattr(r, 'reason', r)}"
         for rank, result in sorted(replies.items())
-        if _failed(result)
+        for r in (result if isinstance(result, list) else [result])
+        if _failed(r)
     ]
-    return "" if not failed else "; " + "; ".join(failed)
+    return "" if not failed else "; " + "; ".join(dict.fromkeys(failed))
 
 
 def combine(results):
