@@ -26,6 +26,35 @@ def reference(q, k, qw, kw, cache, eps):
     return rope(q, qw), rope(k, kw)
 
 
+def reference_interleaved(q, k, qw, kw, cache, q_eps, k_eps):
+    """Per-head RMSNorm followed by adjacent-pair complex RoPE."""
+
+    def rope(x, weight, epsilon):
+        dim = x.shape[-1]
+        normed = torch.nn.functional.rms_norm(
+            x.float(), (dim,), weight.float(), epsilon
+        )
+        if cache.is_complex():
+            freqs = cache
+        else:
+            half = cache.shape[-1] // 2
+            cos, sin = cache.split(half, dim=-1)
+            freqs = torch.complex(cos.float(), sin.float())
+        token_shape = x.shape[:-2]
+        if tuple(freqs.shape[:-1]) != token_shape:
+            freqs = freqs.reshape(*token_shape, freqs.shape[-1])
+        while freqs.ndim < normed.ndim - 1:
+            freqs = freqs.unsqueeze(0)
+        freqs = freqs.unsqueeze(-2)
+        rotary_dim = 2 * freqs.shape[-1]
+        rotary, tail = normed[..., :rotary_dim], normed[..., rotary_dim:]
+        rotary = torch.view_as_complex(rotary.reshape(*rotary.shape[:-1], -1, 2))
+        rotary = torch.view_as_real(rotary * freqs).flatten(-2)
+        return torch.cat((rotary, tail), dim=-1).to(x.dtype)
+
+    return rope(q, qw, q_eps), rope(k, kw, k_eps)
+
+
 def make(T, H, D, R, dtype, seed=0):
     g = torch.Generator(device="cuda").manual_seed(seed)
     q = torch.randn(T, H, D, generator=g, device="cuda", dtype=dtype)
@@ -98,3 +127,87 @@ def test_operates_on_strided_views_of_a_packed_qkv():
     torch.testing.assert_close(k, wk, atol=2e-5, rtol=2e-5)
     # v must be untouched.
     torch.testing.assert_close(qkv[:, 2 * inner :], ref_qkv[:, 2 * inner :])
+
+
+@pytest.mark.parametrize("cache_layout", ["complex_4d", "complex_flat", "real_4d"])
+def test_interleaved_4d_unequal_heads_out_of_place(cache_layout):
+    """Z-Image path: [B,S,H,D], adjacent pairs, complex cache and Hq != Hk."""
+    B, S, Hq, Hk, D = 2, 17, 30, 8, 128
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    q = torch.randn(
+        B, S, Hq, D, generator=generator, device="cuda", dtype=torch.bfloat16
+    )
+    k = torch.randn(
+        B, S, Hk, D, generator=generator, device="cuda", dtype=torch.bfloat16
+    )
+    q_weight = torch.randn(D, generator=generator, device="cuda", dtype=torch.bfloat16)
+    k_weight = torch.randn(D, generator=generator, device="cuda", dtype=torch.bfloat16)
+    angles = torch.randn(
+        B, S, D // 2, generator=generator, device="cuda", dtype=torch.float32
+    )
+    complex_cache = torch.polar(torch.ones_like(angles), angles).contiguous()
+    if cache_layout == "complex_4d":
+        cache = complex_cache
+    elif cache_layout == "complex_flat":
+        cache = complex_cache.view(B * S, D // 2)
+    else:
+        cache = torch.cat((complex_cache.real, complex_cache.imag), dim=-1).to(
+            torch.bfloat16
+        )
+
+    q_before, k_before = q.clone(), k.clone()
+    q_out, k_out = torch.empty_like(q), torch.empty_like(k)
+    q_eps, k_eps = 1e-5, 3e-6
+    got_q, got_k = fused_qk_norm_rope_cached(
+        q,
+        k,
+        q_weight,
+        k_weight,
+        cache,
+        rope_style="interleaved",
+        q_eps=q_eps,
+        k_eps=k_eps,
+        q_out=q_out,
+        k_out=k_out,
+    )
+    want_q, want_k = reference_interleaved(
+        q_before, k_before, q_weight, k_weight, cache, q_eps, k_eps
+    )
+
+    assert got_q.data_ptr() == q_out.data_ptr()
+    assert got_k.data_ptr() == k_out.data_ptr()
+    assert torch.equal(q, q_before) and torch.equal(k, k_before)
+    torch.testing.assert_close(got_q.float(), want_q.float(), atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(got_k.float(), want_k.float(), atol=3e-2, rtol=3e-2)
+
+
+def test_interleaved_partial_rope_preserves_normalized_tail():
+    T, Hq, Hk, D, R = 19, 7, 3, 128, 96
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    q = torch.randn(T, Hq, D, generator=generator, device="cuda", dtype=torch.float32)
+    k = torch.randn(T, Hk, D, generator=generator, device="cuda", dtype=torch.float32)
+    q_before, k_before = q.clone(), k.clone()
+    q_weight = torch.randn(D, generator=generator, device="cuda")
+    k_weight = torch.randn(D, generator=generator, device="cuda")
+    angles = torch.randn(T, R // 2, generator=generator, device="cuda")
+    cache = torch.cat((angles.cos(), angles.sin()), dim=-1)
+
+    fused_qk_norm_rope_cached(
+        q,
+        k,
+        q_weight,
+        k_weight,
+        cache,
+        rope_style="interleaved",
+    )
+    q_normed = torch.nn.functional.rms_norm(q_before, (D,), q_weight, 1e-5)
+    k_normed = torch.nn.functional.rms_norm(k_before, (D,), k_weight, 1e-5)
+    torch.testing.assert_close(q[..., R:], q_normed[..., R:], atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(k[..., R:], k_normed[..., R:], atol=2e-5, rtol=2e-5)
+
+
+def test_complex_cache_requires_interleaved_rope():
+    q, k, q_weight, k_weight, _ = make(8, 4, 128, 128, torch.bfloat16)
+    cache = torch.ones(8, 64, device="cuda", dtype=torch.complex64)
+    with pytest.raises(AssertionError, match="requires interleaved"):
+        fused_qk_norm_rope_cached(q, k, q_weight, k_weight, cache)
