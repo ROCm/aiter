@@ -28,7 +28,7 @@ from functools import cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import Float32, Int32, Int64, const_expr, range_constexpr
+from flydsl.expr import Float32, Int32, Int64, Uint32, const_expr, range_constexpr
 from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.kernels.kernels_common import kernel_signature
@@ -198,7 +198,7 @@ def _preload_placement(disp_buf, cnt_buf, disp_s, cnt_s, lane, experts):
         cnt_s[e] = cnt_buf[e]
 
 
-def _place(oi, row, disp_s, cnt_s, l2p_buf, num_replicas, dp_size, dp_rank):
+def _place(oi, row, disp_s, cnt_s, l2p_buf, experts, num_replicas, dp_size, dp_rank):
     """Logical expert ``oi`` (0 <= oi < experts) of row ``row`` -> physical slot,
     as the EPLB map of ATOM (``atom.model_ops.eplb._eplb_map_ids``) computes it:
     this rank's local replica ``dispatch[oi]`` when it holds one, else (-1, forced
@@ -209,11 +209,16 @@ def _place(oi, row, disp_s, cnt_s, l2p_buf, num_replicas, dp_size, dp_rank):
     cnt = cnt_s[oi]
     cnt = (cnt < Int32(1)).select(Int32(1), cnt)
     token = row * dp_size + dp_rank
-    hashed = Int64(token * Int32(_KNUTH_I32)) & Int64(0xFFFFFFFF)
-    replica = Int32(hashed % Int64(cnt))
-    # A local replica reads no replica row: its index is past the l2p view's
-    # records, which the buffer load answers with 0 without a fetch.
-    at = (mapped < Int32(0)).select(oi * num_replicas + replica, Int32(0x3FFFFFFF))
+    # The int32 product's bits are the low 32 bits of the hash; the remainder
+    # reads them, and the count, unsigned (a 32-bit remui, no 64-bit division).
+    hashed = (token * Int32(_KNUTH_I32)).bitcast(Uint32)
+    replica = (hashed % cnt.bitcast(Uint32)).bitcast(Int32)
+    # A local replica reads no replica row: its index is the l2p view's record
+    # count (experts * num_replicas), one past its last entry, which the buffer
+    # load answers with 0 without a fetch.
+    at = (mapped < Int32(0)).select(
+        oi * num_replicas + replica, Int32(experts) * num_replicas
+    )
     remote = l2p_buf[at]
     return (mapped < Int32(0)).select(remote, mapped)
 
@@ -353,7 +358,15 @@ def build_sqrtsoftplus_topk_module(
                     num_records_bytes=Int32(experts * 4) * num_replicas,
                 )
                 oi = _place(
-                    oi, row, disp_s, cnt_s, l2p_buf, num_replicas, dp_size, dp_rank
+                    oi,
+                    row,
+                    disp_s,
+                    cnt_s,
+                    l2p_buf,
+                    experts,
+                    num_replicas,
+                    dp_size,
+                    dp_rank,
                 )
             if lane < topk:
                 w_buf[out_at] = ow * factor

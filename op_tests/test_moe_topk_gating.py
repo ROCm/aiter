@@ -1317,19 +1317,22 @@ def _placed_reference(ids, dispatch, l2p, cnt, dp_size, dp_rank, num_physical):
     return phys, load
 
 
-def bench_topk_gating_flydsl_sqrtsoftplus_placement(num_experts, topk, num_tokens):
+def bench_topk_gating_flydsl_sqrtsoftplus_placement(
+    num_experts, topk, num_tokens, kind
+):
     """The FlyDSL router with an expert placement (``ExpertPlacement``): the
     weights are those without it bit for bit, the ids are the physical slots
     the placement defines and the load counts are theirs; with the record flag
     off, or no load buffer, nothing is counted. Also in a CUDA graph that
-    follows the flag, and the time against the unplaced launch."""
+    follows the flag, and the time against the unplaced launch. ``kind``: the
+    logits (``_sqrtsoftplus_logits``; ``special`` holds NaN and +-Inf rows)."""
     from aiter.ops.flydsl.sqrtsoftplus_topk import (
         ExpertPlacement,
         expert_placement_supported,
         sqrtsoftplus_topk,
     )
 
-    logits = _sqrtsoftplus_logits("ties", num_experts, num_tokens)
+    logits = _sqrtsoftplus_logits(kind, num_experts, num_tokens)
     g = torch.Generator(device="cuda").manual_seed(num_tokens + 3)
     bias = torch.randn(num_experts, device="cuda", generator=g) * 0.1
     redundant = 8 if num_experts == 384 else 4
@@ -1416,6 +1419,7 @@ def bench_topk_gating_flydsl_sqrtsoftplus_placement(num_experts, topk, num_token
         "E": num_experts,
         "k": topk,
         "T": num_tokens,
+        "input": kind,
         "plain us": us_plain,
         "placed+record us": us_rec,
         "placed, record off us": us_off,
@@ -1856,9 +1860,11 @@ def main():
         else:
             df = pd.DataFrame(
                 [
-                    bench_topk_gating_flydsl_sqrtsoftplus_placement(E, k, T)
-                    for (E, k), T in itertools.product(
-                        _FLYDSL_SQRTSOFTPLUS_SHAPES, (1, 5, 100, 600, 1024, 4096)
+                    bench_topk_gating_flydsl_sqrtsoftplus_placement(E, k, T, kind)
+                    for (E, k), T, kind in itertools.product(
+                        _FLYDSL_SQRTSOFTPLUS_SHAPES,
+                        (1, 5, 100, 600, 1024, 4096),
+                        ("ties", "special"),
                     )
                 ]
             )
