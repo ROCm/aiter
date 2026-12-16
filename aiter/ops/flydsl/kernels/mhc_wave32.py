@@ -37,7 +37,7 @@ def _block_sum(total, thread, partials):
 
 
 @cache
-def build_mhc(device, width, repeats, quantize, fuse_post, splits):
+def build_mhc(device, width, repeats, quantize, fuse_post, splits, prefill=False):
     """Specialize the four-stream operator for a hidden width and output mode."""
     @fx.struct
     class Scratch:
@@ -57,7 +57,8 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits):
         atom = fx.make_mma_atom(fx.rocdl.WMMA(16, 16, 32, fx.BFloat16, fx.Float32))
         result = [fx.Vector.filled(8, 0.0, fx.Float32).ir_value() for index in range_constexpr(2)]
         result.append(fx.Float32(0.0).ir_value())
-        for step, state in range(fx.Int32(0), fx.Int32(width // (8 * splits)), fx.Int32(1), init=result):
+        stride = 2 if const_expr(prefill) else 1
+        for step, state in range(fx.Int32(0), fx.Int32(width // (8 * splits)), fx.Int32(stride), init=result):
             tile = split + fx.Int32(step) * splits
             source = tile % 4
             group = tile // 4
@@ -95,8 +96,21 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits):
                 fx.gemm(atom, target, weights, activation, target)
             values = activation.load().to(fx.Float32)
             norm = fx.Float32(state[2])
-            for item in range_constexpr(16):
-                norm = fx.fma(values[item], values[item], norm)
+            if const_expr(prefill):
+                second = _fragment(residual, destination + splits * 8, 16)
+                for operand in range_constexpr(3):
+                    weights = _fragment(packed, offset + splits * 1536 + operand * 512, 256)
+                    target = accumulators[operand // 2]
+                    fx.gemm(atom, target, weights, second, target)
+                subtotal = fx.Float32(0.0)
+                other = second.load().to(fx.Float32)
+                for item in range_constexpr(16):
+                    norm = fx.fma(values[item], values[item], norm)
+                    subtotal = fx.fma(other[item], other[item], subtotal)
+                norm = norm + subtotal
+            else:
+                for item in range_constexpr(16):
+                    norm = fx.fma(values[item], values[item], norm)
             result = yield [accumulators[0].load().ir_value(), accumulators[1].load().ir_value(), norm.ir_value()]
         norm = fx.Float32(result[2])
         norm = norm + norm.shuffle_xor(16, 32)
@@ -146,6 +160,7 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits):
             sums[row, gate] = total
 
     parallel_gates = fuse_post and width % 1024 == 0 and not quantize and splits == 128
+    parallel_gates = parallel_gates or (prefill and splits == 64)
     gate_rows = 1 if parallel_gates else 8
 
     @fx.struct
@@ -158,8 +173,8 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits):
         lane = fx.thread_idx.x % 32
         total = fx.Float32(0.0)
         squares = fx.Float32(0.0)
-        for offset in range_constexpr(16):
-            split = wave * 16 + offset
+        for offset in range_constexpr(splits // 8):
+            split = wave * (splits // 8) + offset
             total = total + parts[row, split, lane]
             squares = squares + parts[row, split, 32]
         partials[wave * 33 + lane] = total
