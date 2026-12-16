@@ -122,6 +122,17 @@ class ExtraMTierTest(unittest.TestCase):
                         m,
                     )
 
+    def test_a_users_tuned_table_turns_the_tiers_off(self):
+        """v2 reads the user's table, which may lack the shipped tier row."""
+        with _Table([(384, 3584), (384, 4096)]):
+            self.assertEqual(tuned.tuned_token(3000, A4W4), 3584)
+            with mock.patch.dict(os.environ, {"AITER_MOEV2_TUNED_TABLE": "user.csv"}):
+                tuned.clear_cache()  # the variable is read once per process
+                self.assertEqual(tuned.tuned_token(3000, A4W4), 4096)
+                self.assertEqual(tuned.tuned_token(3000, None), 4096)
+            tuned.clear_cache()
+            self.assertEqual(tuned.tuned_token(3000, A4W4), 3584)
+
     def test_decode_never_reads_the_table(self):
         def boom():
             raise AssertionError("decode read the tier table")
@@ -169,6 +180,7 @@ class ExtraMTierTest(unittest.TestCase):
 
     def test_moev2_keys_on_the_tier(self):
         from aiter.moev2 import api
+        from aiter.moev2.dispatch import tuned_table
 
         def key(m, shape):
             md, inter, e, topk, dtype, qa, qw, qt, g1u1, act, dw1 = shape
@@ -202,7 +214,7 @@ class ExtraMTierTest(unittest.TestCase):
             self.assertEqual(args[0], want)
             self.assertEqual(args[1:12], shape)
             self.assertEqual(problem(args).shape.m, want)
-        row = tuned.lookup(problem(key(3000, A4W4)))
+        row = tuned_table.lookup(problem(key(3000, A4W4))).cells
         self.assertEqual(int(row["block_m"]), 64)
 
     def test_dp_shared_expert_keeps_its_buckets(self):

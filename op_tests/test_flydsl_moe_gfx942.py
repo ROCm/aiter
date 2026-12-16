@@ -45,7 +45,7 @@ from aiter.fused_moe_registry import (
 )
 from aiter.jit.core import AITER_CONFIGS, model_config_files
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx
-from aiter.moev2.dispatch import tuned
+from aiter.moev2.dispatch import tuned, tuned_table
 from aiter.moev2.problem import MoeProblem
 from aiter.moev2.segments.whole_graph import WholeGraph
 from aiter.ops.flydsl import fused_moe_gfx942
@@ -874,6 +874,25 @@ def test_limit_table_dispatch():
             raise AssertionError("a limit row that does not clamp must be rejected")
 
 
+def _moev2_keeps(problem, csv):
+    """Whether aiter.moev2 keeps `problem`'s FlyDSL row, reading `csv` as its own tuned
+    table (v2 does not read AITER_CONFIG_FMOE)."""
+    env = {k: v for k, v in os.environ.items() if k != "AITER_CONFIG_FMOE"}
+    env |= {"AITER_MOEV2_TUNED_TABLE": str(csv)}
+    env |= {"AITER_MOEV2_TUNED_TABLE_MODE": "replace"}
+    with patch.dict(os.environ, env, clear=True):
+        tuned.clear_cache()
+        try:
+            found = tuned_table.lookup(problem)
+            name = str(found.cells["kernelName1"])
+            rejection = WholeGraph().check_row(
+                problem, found.cells, name, exact=found.exact
+            )
+            return rejection is None
+        finally:
+            tuned.clear_cache()
+
+
 def test_gelu_doweight_dispatch():
     """A FlyDSL row keeps a doweight_stage1 call, with or without
     num_local_tokens, and a GELU call only when it is tuned for GELU: a SiLU
@@ -895,9 +914,7 @@ def test_gelu_doweight_dispatch():
         kwargs = {"has_num_local_tokens": has_num_local_tokens}
         legacy = get_2stage_cfgs(*args, **kwargs).full_impl
         problem = MoeProblem.from_legacy_key(*args, **kwargs, arch="gfx942", cu_num=80)
-        row = tuned.lookup(problem)
-        name = str(row["kernelName1"])
-        kept = WholeGraph().check_row(problem, row, name) is None
+        kept = _moev2_keeps(problem, csv)
         assert kept == (legacy is not None), (token, activation, doweight_stage1)
         return legacy
 
