@@ -81,10 +81,19 @@ SLOTS_TILE_M16 = dict(  # noqa: C408 - the builder's keyword names
 #: (a 32-row tile then runs a second, mostly empty m-tile). MiniMax-M3.1
 #: (128 experts, top-4 + 1 shared replica) reaches that sooner: EP4, MoE alone,
 #: us a layer, 32 -> 64 rows: 192 tokens per rank 96.6 -> 99.7, 224 104.1 ->
-#: 101.4, 256 115.2 -> 102.6.
-SLOTS_TILE_M32_TOKENS = 64
+#: 101.4, 256 115.2 -> 102.6. Both by (hidden, inter[, world]) (by_shape).
+#: DSV4.1 Flash at EP2 (192 experts a rank, uniform routing, MoE alone, two
+#: interleaved repeats, us a layer) keeps the 16-row tile to 256 tokens per
+#: rank and the 32-row tile to 512: 128 tokens 32 -> 16 rows (with
+#: SLOTS_WEIGHT_TDM_TOKENS) 269.2 -> 263.3, 256 281.7 -> 275.0, 512 64 -> 32
+#: rows 314.5 -> 296.9; 1024 stays on 64 (32 rows 394.9 against 345.8).
+SLOTS_TILE_M32_TOKENS = {
+    (5120, 2304, 2): 256,  # DSV4.1 Flash, EP2
+    None: 64,
+}
 SLOTS_TILE_M64_TOKENS = {
     (6144, 3072): 192,  # MiniMax-M3.1
+    (5120, 2304, 2): 512,  # DSV4.1 Flash, EP2
     None: 256,
 }
 #: The same switch by rows an expert at the receive cap (tokens per rank x
@@ -138,8 +147,11 @@ SLOTS_TILE_M64 = {
 #: repeats, (0, 0) -> (1, 1): 8 tokens per rank 78.4 -> 72.9, 64 93.9 -> 89.5,
 #: 128 94.9 -> 91.7, 192 96.7 -> 94.5, 256 102.6 -> 99.6, 384 104.3 -> 102.3,
 #: 512 128.9 -> 134.2 (the 64-row tile then holds about 78 rows an expert).
+#: DSV4.1 Flash at EP2 (16-row tile): 128 tokens per rank 265.4 -> 262.1, 256
+#: 276.8 -> 275.3; 512 (32-row tile) 295.4 -> 294.8, within noise.
 SLOTS_WEIGHT_TDM_TOKENS = {
     (6144, 3072): 384,  # MiniMax-M3.1
+    (5120, 2304, 2): 256,  # DSV4.1 Flash, EP2
     None: 0,
 }
 #: The fewest tokens in a step for slots' W1 prefetch while the plan is
@@ -193,14 +205,14 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
     from ..s1f_ctl import iod_placement_reason
 
     shape = (config.hidden_dim, config.geometry.inter_dim)
+    wshape = (*shape, config.world_size)
     tile = dict(SLOTS_TILE)
     rows_m64 = SLOTS_TILE_M64_ROWS.get(shape, SLOTS_TILE_M64_ROWS[None])
     rows_m32 = SLOTS_TILE_M32_ROWS.get(shape, SLOTS_TILE_M32_ROWS[None])
     if tile_m == 64 or (
         tile_m is None
         and (
-            max_tokens_per_rank
-            > SLOTS_TILE_M64_TOKENS.get(shape, SLOTS_TILE_M64_TOKENS[None])
+            max_tokens_per_rank > by_shape(SLOTS_TILE_M64_TOKENS, *wshape)
             or (
                 rows_m64
                 and max_tokens_per_rank * config.world_size * config.topk
@@ -213,7 +225,7 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
     elif tile_m == 32 or (
         tile_m is None
         and (
-            max_tokens_per_rank > SLOTS_TILE_M32_TOKENS
+            max_tokens_per_rank > by_shape(SLOTS_TILE_M32_TOKENS, *wshape)
             or (
                 rows_m32
                 and max_tokens_per_rank * config.world_size * config.topk
@@ -230,9 +242,7 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
         tile.update(
             tile_k2=SLOTS_TILE["tile_k2"], num_buffers2=SLOTS_TILE["num_buffers2"]
         )
-    if max_tokens_per_rank <= SLOTS_WEIGHT_TDM_TOKENS.get(
-        shape, SLOTS_WEIGHT_TDM_TOKENS[None]
-    ):
+    if max_tokens_per_rank <= by_shape(SLOTS_WEIGHT_TDM_TOKENS, *wshape):
         tile["weight_th"] = (1, 1)
     return tile
 
@@ -681,12 +691,24 @@ WEIGHT_TDM_TH = {
 #: rows an expert), EP4 simulating EP8, FP8 shared, 384 tokens per rank,
 #: uniform / zipf 1.0: (96, 0) alone 171.6 -> 167.9 / 176.5 -> 174.5; on top of
 #: the other M3.1 settings (96, 0) 161.8 / 168.0, (112, 0) 162.3 / 168.4,
-#: (96, 96) 162.2 / 168.9.
+#: (96, 96) 162.2 / 168.9. DSV4.1 Flash at EP2 (large tile, uniform routing):
+#: (0, 0) -> (80, 0) 6144 tokens per rank 802.9 -> 792.3; (96, 0) and
+#: (112, 0) gain less.
 GEMM_SHORT_ROWS = {
     (3584, 3072): (96, 0),  # Kimi-K3
     (6144, 3072): (96, 0),  # MiniMax-M3.1
+    (5120, 2304, 2): (80, 0),  # DSV4.1 Flash, EP2
     None: (0, 0),
 }
+
+
+def by_shape(table: dict, hidden: int, inter: int, world: int):
+    """A per-shape table's entry: (hidden, inter, world) first, then
+    (hidden, inter), then the None default."""
+    for key in ((hidden, inter, world), (hidden, inter)):
+        if key in table:
+            return table[key]
+    return table[None]
 
 
 def _pow2_at_least(n: int, lo: int) -> int:

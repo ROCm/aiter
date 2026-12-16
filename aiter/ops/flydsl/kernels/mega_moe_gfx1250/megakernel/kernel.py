@@ -421,12 +421,12 @@ def make_megakernel(
     if weight_th is None:
         weight_th = WEIGHT_TDM_TH.get((H, I), WEIGHT_TDM_TH[None])
     TH1, TH2 = (int(t) for t in weight_th)
-    from .config import GEMM_SHORT_ROWS
+    from .config import GEMM_SHORT_ROWS, by_shape
 
     # The short mainloop keeps the first half of the tile's row groups.
     MV1, MV2 = (
         int(r) // 16 if 0 < int(r) < TM and int(r) % 16 == 0 and 2 * int(r) > TM else 0
-        for r in GEMM_SHORT_ROWS.get((H, I), GEMM_SHORT_ROWS[None])
+        for r in by_shape(GEMM_SHORT_ROWS, H, I, npes)
     )
     # The reduce reads comb_inp through one resource and i32 offsets while the
     # region fits them, else through a 64-bit base per token.
