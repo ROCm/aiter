@@ -48,6 +48,10 @@ _CHANNEL_BYTES = 256
 # tile offset of every routed expert at once, so the expert stride gets one
 # more granule.
 _EXPERT_PAD_DWORDS = _CHANNEL_BYTES // 4
+# Attribute that marks fused_moe's a16wi4 weights and scales as packed for
+# these kernels (aiter.ops.shuffle.shuffle_weight_a16wi4_gfx11).
+A16WI4_GFX11_LAYOUT = "a16wi4_gfx11_layout"
+
 # slc | dlc: weights of one token are read once, so they are loaded without
 # being kept in the caches, like a non-temporal load.
 _NON_TEMPORAL = 6

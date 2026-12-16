@@ -3,9 +3,11 @@
 """W4A16 MoE for RDNA3.5 (gfx115x) on the FlyDSL WMMA kernels in
 ``kernels/moe_w4a16_rdna.py``.
 
-Weights are int4 with a group size that is a multiple of 16, with or without
-zero points, packed by ``pack_w4a16_weights``. Activations are bfloat16 or
-float16.
+``aiter.fused_moe`` runs it on gfx1151 for symmetric int4 (``dtypes.i4x2``)
+weights packed by ``aiter.ops.shuffle.shuffle_weight_a16wi4_gfx11``, through
+``fused_moe_a16wi4_gfx11``. The kernels themselves take int4 with a group size
+that is a multiple of 16, with or without zero points, packed by
+``pack_w4a16_weights``. Activations are bfloat16 or float16.
 """
 
 import functools
@@ -15,6 +17,7 @@ import torch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime, get_gfx_runtime_for_device
 from aiter.ops.flydsl.kernels.moe_w4a16_rdna import (
+    A16WI4_GFX11_LAYOUT,
     BLOCK_M,
     MAX_REDUCE_ROWS,
     ROW_PATH_MAX_TOKENS,
@@ -28,6 +31,8 @@ from aiter.ops.flydsl.kernels.moe_w4a16_rdna import (
     _check_w,
     _expert_stride_dwords,
     _require,
+    _tile_stride,
+    _w_tile_dwords,
     gate_up_tile_order,
     lds_capacity_bytes,
     pack_w4a16_weights,
@@ -42,11 +47,10 @@ __all__ = [
     "MAX_REDUCE_ROWS",
     "ROW_PATH_MAX_TOKENS",
     "TILE_N",
-    "flydsl_rdna_moe",
     "flydsl_rdna_moe_gemm",
     "flydsl_rdna_moe_gemm_reduce",
-    "flydsl_rdna_moe_path",
     "flydsl_rdna_moe_supported",
+    "fused_moe_a16wi4_gfx11",
     "gate_up_tile_order",
     "moe_align_block_size_rows",
     "pack_w4a16_weights",
@@ -102,7 +106,7 @@ def _check_arch() -> str:
     gfx, target = _arches()
     if gfx not in _SUPPORTED_GFX or target != gfx:
         raise ValueError(
-            f"flydsl_rdna_moe needs {' or '.join(_SUPPORTED_GFX)} as the device "
+            f"the RDNA FlyDSL MoE needs {' or '.join(_SUPPORTED_GFX)} as the device "
             f"and FlyDSL target, not {gfx} / {target}"
         )
     return gfx
@@ -158,7 +162,7 @@ def _check_packed(
 
 
 # Weight checks passed, keyed by everything they depend on. The weights of a
-# layer do not change between calls, so flydsl_rdna_moe checks them once.
+# layer do not change between calls, so the MoE checks them once.
 _PACKED_OK: dict = {}
 
 
@@ -550,10 +554,10 @@ def _row_path_max_tokens(N: int, gfx: str | None = None) -> int:
     return ROW_PATH_MAX_TOKENS
 
 
-def flydsl_rdna_moe_path(
+def _moe_path(
     M: int, K: int, N: int, top_k: int, group_size: int, weights_dtype
 ) -> str:
-    """Kernels ``flydsl_rdna_moe`` runs: ``"reduce"`` (row GEMM1, GEMM2 with
+    """Kernels ``_flydsl_rdna_moe`` runs: ``"reduce"`` (row GEMM1, GEMM2 with
     the top-k sum), ``"row"`` (row GEMMs, ``topk_weighted_sum``) or
     ``"grouped"``. The row and reduce kernels need their operands in LDS.
     Decided for the current device."""
@@ -573,8 +577,7 @@ def _path(M, K, N, top_k, group_size, weights_dtype, gfx: str) -> str:
     return "row" if row_lds_bytes(N, group_size) <= lds else "grouped"
 
 
-@_on_input_device
-def flydsl_rdna_moe(
+def _flydsl_rdna_moe(
     output: torch.Tensor,
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -698,3 +701,110 @@ def flydsl_rdna_moe(
     _gemm(down_out, act_out, w2, coef2, *route, 1, group_size, False, w2_pairs)
     # Rows are in routing order, so the top-k sum needs no permutation.
     _topk_sum(output, down_out, topk_weights, ids)
+
+
+def _packed_i32(w: torch.Tensor, K: int) -> torch.Tensor:
+    """The int32 ``[E, tiles, tile stride]`` view the kernels take of a
+    ``shuffle_weight_a16wi4_gfx11`` weight (``[E, N, K // 2]`` i4x2, whose
+    expert stride and data pointer are what matter). Kept on ``w``."""
+    p = getattr(w, "_a16wi4_gfx11_i32", None)
+    if p is not None and p.data_ptr() == w.data_ptr():
+        return p
+    _require(w.dim() == 3, "w1 / w2 must be [E, N, K // 2]")
+    E, N, half_k = w.shape
+    _require(
+        half_k * 2 == K
+        and N % TILE_N == 0
+        and w.storage_offset() % 4 == 0
+        and w.stride(0) % 4 == 0,
+        "w1 / w2 are not in the shuffle_weight_a16wi4_gfx11 layout",
+    )
+    stride = _tile_stride(_w_tile_dwords(K))
+    p = torch.empty(0, dtype=torch.int32, device=w.device).set_(
+        w.untyped_storage(),
+        w.storage_offset() // 4,
+        (E, N // TILE_N, stride),
+        (w.stride(0) // 4, stride, 1),
+    )
+    w._a16wi4_gfx11_i32 = p
+    return p
+
+
+def _max_chunk_tokens(top_k: int, N: int, K: int, element_size: int) -> int:
+    """Most tokens per launch: the kernels' offsets into the widest
+    intermediate (``2 N`` gate/up columns, or ``K``) are 32-bit."""
+    return max(1, (_MAX_SPAN_BYTES - 1) // (top_k * max(2 * N, K) * element_size))
+
+
+@_on_input_device
+def fused_moe_a16wi4_gfx11(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    group_size: int,
+    output: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``aiter.fused_moe``'s gfx1151 a16wi4 backend: SiLU-and-multiply MoE of
+    bf16 / fp16 ``hidden_states`` ``[M, K]`` with symmetric int4 weights.
+
+    ``w1`` / ``w1_scale`` (rows gate then up) and ``w2`` / ``w2_scale`` come
+    from ``shuffle_weight_a16wi4_gfx11`` with ``group_size``. Routes with
+    expert id -1 contribute nothing; other ids must be below the expert count
+    (not checked: it would need a device sync). Calls with more tokens than
+    32-bit offsets reach run in chunks. Returns ``output``, or a new tensor of
+    the activation dtype.
+    """
+    for t, gate_up in ((w1, True), (w1_scale, True), (w2, False), (w2_scale, False)):
+        _require(
+            getattr(t, A16WI4_GFX11_LAYOUT, None) == (group_size, gate_up),
+            "w1 / w2 and their scales must come from shuffle_weight_a16wi4_gfx11 "
+            f"with group {group_size}, gate_up True for w1 and False for w2",
+        )
+    _require(hidden_states.dim() == 2, "hidden_states must be [M, K]")
+    x = hidden_states.contiguous()
+    M, K = x.shape
+    _require(w2.dim() == 3, "w2 must be [E, K, N // 2]")
+    N = w2.size(2) * 2
+    out = torch.empty_like(x) if output is None else output
+    # Checked here too: the chunks below would hide a mismatch.
+    _require(
+        topk_ids.dim() == 2
+        and topk_ids.size(0) == M
+        and topk_weight.shape == topk_ids.shape
+        and out.shape == x.shape,
+        "hidden_states [M, K], output [M, K], top-k ids and weights [M, top_k]",
+    )
+    top_k = topk_ids.size(1)
+    w1_i32, w2_i32 = _packed_i32(w1, K), _packed_i32(w2, N)
+    chunk = _max_chunk_tokens(top_k, N, K, x.element_size())
+    workspace = torch.empty(
+        min(M, chunk) * top_k * (3 * N + K), dtype=x.dtype, device=x.device
+    )
+    parts = [(out, x, topk_weight, topk_ids)]
+    if M > chunk:
+        # Each chunk checks only its own slices.
+        _check_out(out, topk_weight, topk_ids)
+        parts = zip(*(t.split(chunk) for t in parts[0]))
+    for o, xs, tw, ids in parts:
+        _flydsl_rdna_moe(
+            o,
+            xs,
+            w1_i32,
+            w1_scale,
+            w2_i32,
+            w2_scale,
+            tw,
+            ids,
+            workspace,
+            group_size,
+            w1.size(0),
+            N,
+            None,
+            False,
+            False,
+        )
+    return out

@@ -24,18 +24,21 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 
-from aiter import dtypes, logger
+from aiter import ActivationType, QuantType, dtypes, logger
+from aiter.fused_moe import fused_moe
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.moe_w4a16_rdna import (
     BLOCK_M,
     ROW_PATH_MAX_TOKENS,
     TILE_N,
     _arches,
+    _flydsl_rdna_moe,
+    _moe_path,
+    _packed_i32,
     _row_path_max_tokens,
-    flydsl_rdna_moe,
     flydsl_rdna_moe_gemm,
     flydsl_rdna_moe_gemm_reduce,
-    flydsl_rdna_moe_path,
     flydsl_rdna_moe_supported,
     gate_up_tile_order,
     moe_align_block_size_rows,
@@ -43,6 +46,7 @@ from aiter.ops.flydsl.moe_w4a16_rdna import (
     pad_expert_stride,
     topk_weighted_sum,
 )
+from aiter.ops.shuffle import shuffle_weight_a16wi4_gfx11
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 # Elements allowed outside the tolerance, for rounding outliers. A count, not
@@ -145,9 +149,7 @@ def test_flydsl_moe_w4a16_rdna(
         if top_k > 1:
             topk_ids[:, -1] = -1
         topk_ids[0] = -1
-    path = flydsl_rdna_moe_path(
-        tokens, hidden, inter, top_k, group_size, topk_weights.dtype
-    )
+    path = _moe_path(tokens, hidden, inter, top_k, group_size, topk_weights.dtype)
     # The top-k-sum kernel sums the experts in f32.
     ref = run_torch(
         x,
@@ -169,7 +171,7 @@ def test_flydsl_moe_w4a16_rdna(
         (tokens * top_k * (3 * inter + hidden),), torch.nan, dtype=dtype, device=device
     )
     _, us = run_perftest(
-        flydsl_rdna_moe,
+        _flydsl_rdna_moe,
         out,
         x,
         w1,
@@ -214,6 +216,219 @@ def test_flydsl_moe_w4a16_rdna(
     }
 
 
+def symmetric_weights(n_out, n_in, experts, group_size, gate_up):
+    """Symmetric int4 weights packed for ``fused_moe`` on gfx1151, from the
+    inputs a caller has: signed values and ``[E, K // group, N]`` scales.
+    Returns ``(w, scale, dequant)``."""
+    q, s, _, d = quantize(n_out, n_in, experts, group_size, False, "cuda")
+    w, c = shuffle_weight_a16wi4_gfx11(
+        (q - 8).to(torch.int8).view(dtypes.i4x2), s.transpose(1, 2), gate_up
+    )
+    return w, c, d
+
+
+@benchmark()
+def test_fused_moe_a16wi4_gfx11(
+    tokens, hidden, inter, experts, top_k, group_size, dtype, invalid_routes=False
+):
+    """``aiter.fused_moe`` with symmetric int4 weights on gfx1151 against the
+    dequantized reference, and bit-identical to the kernels called directly."""
+    torch.manual_seed(0)
+    w1, c1, d1 = symmetric_weights(2 * inter, hidden, experts, group_size, True)
+    w2, c2, d2 = symmetric_weights(hidden, inter, experts, group_size, False)
+    x = torch.randn((tokens, hidden), dtype=dtype, device="cuda")
+    logits = torch.randn((tokens, experts), dtype=torch.float32, device="cuda")
+    topk_weights, topk_ids = torch.softmax(logits, dim=-1).topk(top_k)
+    topk_ids = topk_ids.to(torch.int32)
+    if invalid_routes:
+        # Padded rows: no expert for any route of the last token, nor for the
+        # last route of token 0.
+        topk_ids[-1] = -1
+        topk_ids[0, -1] = -1
+    quant_type = {32: QuantType.per_1x32, 128: QuantType.per_1x128}[group_size]
+    path = _moe_path(tokens, hidden, inter, top_k, group_size, topk_weights.dtype)
+    ref = run_torch(
+        x,
+        d1,
+        d2,
+        topk_weights,
+        topk_ids,
+        round_gate_up=False,
+        round_down=path != "reduce",
+    )
+    out = torch.full((tokens, hidden), torch.nan, dtype=dtype, device="cuda")
+    _, us = run_perftest(
+        fused_moe,
+        x,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        quant_type=quant_type,
+        w1_scale=c1,
+        w2_scale=c2,
+        output=out,
+    )
+    assert out.isfinite().all(), "fused_moe a16wi4: non-finite output"
+    err = checkAllclose(
+        ref,
+        out.to(dtypes.fp32),
+        rtol=2e-2,
+        atol=2e-2 * ref.std().item(),
+        msg="fused_moe a16wi4 gfx1151",
+    )
+    bad = round(err * out.numel())
+    assert bad <= MAX_MISMATCHED_ELEMENTS, f"fused_moe a16wi4: {bad} elements off"
+    direct = torch.empty_like(out)
+    workspace = torch.empty(
+        tokens * top_k * (3 * inter + hidden), dtype=dtype, device="cuda"
+    )
+    _flydsl_rdna_moe(
+        direct,
+        x,
+        _packed_i32(w1, hidden),
+        c1,
+        _packed_i32(w2, inter),
+        c2,
+        topk_weights,
+        topk_ids,
+        workspace,
+        group_size,
+        experts,
+        inter,
+        None,
+        False,
+        False,
+    )
+    assert torch.equal(
+        out, direct
+    ), "fused_moe differs from the kernels called directly"
+    routed = min(int(topk_ids[topk_ids >= 0].unique().numel()), experts)
+    return {
+        "gfx": get_gfx_runtime(),
+        "path": path,
+        "fused_moe us": us,
+        "fused_moe TB/s": routed * 3 * hidden * inter // 2 / us / 1e6,
+        "fused_moe err": err,
+    }
+
+
+def check_fused_moe_declines():
+    """``fused_moe`` refuses gfx1151 a16wi4 calls it cannot run, by name, and
+    weights not packed by ``shuffle_weight_a16wi4_gfx11``."""
+    hidden, inter, experts, top_k = 256, 128, 4, 2
+    w1, c1, _ = symmetric_weights(2 * inter, hidden, experts, 32, True)
+    w2, c2, _ = symmetric_weights(hidden, inter, experts, 32, False)
+    x = torch.randn((2, hidden), dtype=dtypes.bf16, device="cuda")
+    ids = torch.zeros((2, top_k), dtype=torch.int32, device="cuda")
+    weights = torch.ones((2, top_k), dtype=torch.float32, device="cuda")
+    args = (x, w1, w2, weights, ids)
+    kw = {"quant_type": QuantType.per_1x32, "w1_scale": c1, "w2_scale": c2}
+    bias = torch.zeros((experts, 2 * inter), dtype=torch.float32, device="cuda")
+    calls = (
+        ("activation ActivationType.Gelu", {"activation": ActivationType.Gelu}),
+        ("gate_mode", {"gate_mode": GateMode.INTERLEAVE.value}),
+        ("doweight_stage1", {"doweight_stage1": True}),
+        (
+            "expert_mask",
+            {"expert_mask": torch.ones(experts, dtype=torch.int32, device="cuda")},
+        ),
+        ("bias1 / bias2", {"bias1": bias}),
+        ("swiglu_limit", {"swiglu_limit": 7.0}),
+        ("block_size_M=32", {"block_size_M": 32}),
+        ("torch.float16 output from torch.bfloat16", {"dtype": dtypes.fp16}),
+        ("quant_dtype_a / quant_dtype_a2", {"quant_dtype_a": dtypes.fp8}),
+        ("missing w1_scale", {"w1_scale": None}),
+        ("deterministic", {"deterministic": True}),
+        ("hidden_pad / intermediate_pad", {"hidden_pad": 64}),
+        ("num_local_tokens", {"num_local_tokens": ids.new_tensor([2])}),
+        ("a1_scale / a2_scale", {"a1_scale": weights}),
+    )
+    for msg, extra in calls:
+        try:
+            fused_moe(*args, **{**kw, **extra})
+        except NotImplementedError as e:
+            assert msg in str(e), e
+        else:
+            raise AssertionError(f"fused_moe accepted: {msg}")
+    # Weights without the layout tag (a copy drops it), group 32 weights in a
+    # group 128 call, w1 packed as w2, too few top-k ids, and an output on
+    # the input.
+    untagged = w1.view(torch.int8).view(dtypes.i4x2)
+    w1_no_gate_up, c1_no_gate_up, _ = symmetric_weights(
+        2 * inter, hidden, experts, 32, False
+    )
+    for msg, err, a, k in (
+        (
+            "must come from shuffle_weight_a16wi4_gfx11",
+            ValueError,
+            (x, untagged, w2, weights, ids),
+            kw,
+        ),
+        ("with group 128", ValueError, args, {**kw, "quant_type": QuantType.per_1x128}),
+        (
+            "gate_up True for w1",
+            ValueError,
+            (x, w1_no_gate_up, w2, weights, ids),
+            {**kw, "w1_scale": c1_no_gate_up},
+        ),
+        ("top-k ids", ValueError, (x, w1, w2, weights[:1], ids[:1]), kw),
+        ("overlap", RuntimeError, args, {**kw, "output": x}),
+    ):
+        try:
+            fused_moe(*a, **k)
+        except err as e:
+            assert msg in str(e), e
+        else:
+            raise AssertionError(f"fused_moe accepted: {msg}")
+    # The defaults the a16wi4 contract spells out are accepted.
+    fused_moe(*args, **kw, block_size_M=BLOCK_M, splitk=0, dtype=dtypes.bf16)
+
+
+def check_fused_moe_chunks():
+    """Calls past the 32-bit offset limit run in chunks: with the limit at 8
+    tokens, 20 tokens (one without experts) run as 8 + 8 (grouped) + 4 (row)
+    into ``output`` and still match the reference."""
+    import aiter.ops.flydsl.moe_w4a16_rdna as rdna
+
+    hidden, inter, experts, top_k, group = *MODEL_SHAPES[1], 128
+    torch.manual_seed(2)
+    w1, c1, d1 = symmetric_weights(2 * inter, hidden, experts, group, True)
+    w2, c2, d2 = symmetric_weights(hidden, inter, experts, group, False)
+    x = torch.randn((20, hidden), dtype=dtypes.bf16, device="cuda")
+    logits = torch.randn((20, experts), device="cuda")
+    weights, ids = torch.softmax(logits, dim=-1).topk(top_k)
+    ids = ids.to(torch.int32)
+    ids[9] = -1
+    ref = run_torch(x, d1, d2, weights, ids, round_gate_up=False, round_down=False)
+    out = torch.full_like(x, torch.nan)
+    limit, moe = rdna._max_chunk_tokens, rdna._flydsl_rdna_moe
+    chunks = []
+    rdna._max_chunk_tokens = lambda *args: 8
+    rdna._flydsl_rdna_moe = lambda o, *args: chunks.append(o.size(0)) or moe(o, *args)
+    try:
+        fused_moe(
+            x,
+            w1,
+            w2,
+            weights,
+            ids,
+            quant_type=QuantType.per_1x128,
+            w1_scale=c1,
+            w2_scale=c2,
+            output=out,
+        )
+    finally:
+        rdna._max_chunk_tokens, rdna._flydsl_rdna_moe = limit, moe
+    assert chunks == [8, 8, 4], chunks
+    assert out.isfinite().all(), "fused_moe in chunks: rows left unwritten"
+    err = checkAllclose(
+        ref, out.float(), rtol=2e-2, atol=2e-2 * ref.std().item(), msg="chunks"
+    )
+    bad = round(err * out.numel())
+    assert bad <= MAX_MISMATCHED_ELEMENTS, f"fused_moe in chunks: {bad} elements off"
+
+
 def check_rejects_raw_pointer_misuse():
     """Layouts the kernels cannot index are refused before a launch."""
     hidden, inter, experts, top_k, group = 256, 128, 4, 2, 32
@@ -252,13 +467,13 @@ def check_rejects_raw_pointer_misuse():
         if msg.endswith("required"):
             bad_args = bad_args[:-2]
         try:
-            flydsl_rdna_moe(bad_out, bad_x, *bad_args)
+            _flydsl_rdna_moe(bad_out, bad_x, *bad_args)
         except ValueError as e:
             assert msg in str(e), e
         else:
             raise AssertionError(f"flydsl_rdna_moe accepted: {msg}")
     # No tokens: nothing to launch.
-    flydsl_rdna_moe(out[:0], x[:0], *args[:4], weights[:0], ids[:0], *args[6:])
+    _flydsl_rdna_moe(out[:0], x[:0], *args[:4], weights[:0], ids[:0], *args[6:])
     # The other public entry points.
     gate_up = torch.empty((2 * top_k, 2 * inter), dtype=x.dtype, device="cuda")
     odd = torch.zeros((experts, c1[0].numel() + 1), dtype=c1.dtype, device="cuda")
@@ -296,7 +511,7 @@ def check_rejects_raw_pointer_misuse():
         ),
         (
             "int32 or int64",
-            lambda: flydsl_rdna_moe(out, x, *args[:5], ids.float(), *args[6:]),
+            lambda: _flydsl_rdna_moe(out, x, *args[:5], ids.float(), *args[6:]),
         ),
         (
             "overlap the inputs",
@@ -326,13 +541,13 @@ def check_rejects_raw_pointer_misuse():
             assert msg in str(e), e
         else:
             raise AssertionError(f"accepted: {msg}")
-    # flydsl_rdna_moe: an output on the routing weights races; an output
+    # _flydsl_rdna_moe: an output on the routing weights races; an output
     # that is x is fine (GEMM1 has read x before anything writes it).
     # The output starts 16 B aligned at the buffer and covers the weights.
     shared = torch.ones(8 + hidden, dtype=torch.float32, device="cuda")
     on_weights = shared[:hidden].view(dtypes.bf16).view(2, hidden)
     try:
-        flydsl_rdna_moe(
+        _flydsl_rdna_moe(
             on_weights,
             x,
             *args[:4],
@@ -344,9 +559,9 @@ def check_rejects_raw_pointer_misuse():
     else:
         raise AssertionError("accepted an output that overlaps topk_weights")
     expected = torch.empty_like(x)
-    flydsl_rdna_moe(expected, x, *args)
+    _flydsl_rdna_moe(expected, x, *args)
     aliased = x.clone()
-    flydsl_rdna_moe(aliased, aliased, *args)
+    _flydsl_rdna_moe(aliased, aliased, *args)
     assert torch.equal(aliased, expected), "output aliasing x changed the result"
     # Valid calls: tensors by keyword, and no rows (nothing to launch).
     topk_weighted_sum(out=out, rows=gate_up, topk_weights=weights)
@@ -531,7 +746,7 @@ def main():
     if not flydsl_rdna_moe_supported():
         gfx, target = _arches()
         logger.warning(
-            "flydsl_rdna_moe unsupported (device %s, FlyDSL target %s); skipping",
+            "RDNA FlyDSL MoE unsupported (device %s, FlyDSL target %s); skipping",
             gfx,
             target,
         )
@@ -565,6 +780,28 @@ def main():
     args = parser.parse_args()
     check_rejects_raw_pointer_misuse()
     check_zero_weights_cancel()
+    # fused_moe routes a16wi4 to these kernels on gfx1151 only.
+    if get_gfx_runtime() == "gfx1151":
+        check_fused_moe_declines()
+        check_fused_moe_chunks()
+        for dtype in args.dtype:
+            rows = [
+                test_fused_moe_a16wi4_gfx11(tokens, *shape, group, dtype)
+                for shape, tokens, group in itertools.product(
+                    MODEL_SHAPES, args.tokens, args.group_size
+                )
+                if shape[0] % group == 0 and shape[1] % group == 0
+            ]
+            # Padded rows (expert id -1).
+            rows += [
+                test_fused_moe_a16wi4_gfx11(
+                    tokens, *MODEL_SHAPES[1], group, dtype, True
+                )
+                for tokens, group in itertools.product(
+                    (1, ROW_PATH_MAX_TOKENS, 64), args.group_size
+                )
+            ]
+            summarize(f"fused_moe a16wi4 gfx1151 {dtype}", rows)
 
     for dtype in args.dtype:
         summarize(

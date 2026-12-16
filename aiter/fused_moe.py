@@ -441,6 +441,13 @@ def fused_moe(
     ``post_gemm2_rms_zero_centered`` treats the weight as zero-centred, so
     ``w + 1`` is applied.
 
+    On gfx1151, ``dtypes.i4x2`` weights with ``QuantType.per_1x32`` or
+    ``per_1x128`` (symmetric int4 in groups of 32 or 128) run the RDNA FlyDSL
+    MoE: w1 / w2 and their scales packed by
+    ``aiter.ops.shuffle.shuffle_weight_a16wi4_gfx11``, bf16 or fp16
+    activations and output, SiLU, separated gate/up. Other options raise
+    NotImplementedError.
+
     """
     if herd_topk and (w1_global_scale is not None or w2_global_scale is not None):
         raise ValueError("herd_topk does not support NVFP4 global scales")
@@ -1073,6 +1080,69 @@ def _warn_flydsl_blockscale_fallback(reason: str) -> None:
     )
 
 
+# gfx1151 a16wi4: the RDNA FlyDSL MoE (aiter.ops.flydsl.moe_w4a16_rdna) runs
+# symmetric int4 weights packed by shuffle_weight_a16wi4_gfx11, in groups of 32
+# or 128 along K.
+_A16WI4_GFX11_GROUP = {QuantType.per_1x32: 32, QuantType.per_1x128: 128}
+
+
+def _fused_moe_a16wi4_gfx11(
+    hidden_states,
+    w1,
+    w2,
+    topk_weight,
+    topk_ids,
+    *,
+    output,
+    dtype,
+    quant_type,
+    activation,
+    gate_mode,
+    is_g1u1,
+    block_size_M,
+    w1_scale,
+    w2_scale,
+    unsupported,
+):
+    """Run a gfx1151 a16wi4 call on the RDNA FlyDSL MoE, or raise
+    NotImplementedError for what it does not support. ``unsupported`` lists
+    ``(name, used)`` pairs of the call's other options."""
+    from aiter.ops.flydsl.moe_w4a16_rdna import BLOCK_M, fused_moe_a16wi4_gfx11
+
+    act = hidden_states.dtype
+    why = [name for name, used in unsupported if used]
+    for bad, name in (
+        (act not in (dtypes.bf16, dtypes.fp16), f"{act} activations"),
+        (dtype not in (None, act), f"{dtype} output from {act} activations"),
+        (activation != ActivationType.Silu, f"activation {activation}"),
+        (gate_mode != GateMode.SEPARATED, f"gate_mode {gate_mode.value!r}"),
+        (not is_g1u1, "w1 without gate and up"),
+        (block_size_M not in (None, BLOCK_M), f"block_size_M={block_size_M}"),
+        (w1_scale is None or w2_scale is None, "missing w1_scale / w2_scale"),
+    ):
+        if bad:
+            why.append(name)
+    if why:
+        raise NotImplementedError(
+            "a16wi4 (int4 W) fused_moe on gfx1151 does not support: " + ", ".join(why)
+        )
+    _validate_output_buffer_metadata(
+        output, (topk_ids.shape[0], w2.shape[1]), act, hidden_states.device
+    )
+    _validate_output_buffer_no_overlap(output, hidden_states)
+    return fused_moe_a16wi4_gfx11(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_weight,
+        topk_ids,
+        _A16WI4_GFX11_GROUP[quant_type],
+        output,
+    )
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic: the
 # validation and derived values and the get_2stage_cfgs key in
 # aiter/moev2/execute/executor.py (prologue) and aiter/moev2/api.py (dispatch_key), the
@@ -1205,6 +1275,60 @@ def _fused_moe_impl(
         raise ValueError(
             "gfx1250 fused_moe requires gu_interleave weight layout "
             f"(gate_mode={GateMode.INTERLEAVE.value!r}), got {gate_mode.value!r}"
+        )
+    if (
+        w1.dtype == dtypes.i4x2
+        # uint8 on a torch without int4, which other weights use too.
+        and dtypes.i4x2 != torch.uint8
+        and quant_type in _A16WI4_GFX11_GROUP
+        and get_gfx_runtime() == "gfx1151"
+    ):
+        return _fused_moe_a16wi4_gfx11(
+            hidden_states,
+            w1,
+            w2,
+            topk_weight,
+            topk_ids,
+            output=output,
+            dtype=dtype,
+            quant_type=quant_type,
+            activation=activation,
+            gate_mode=gate_mode,
+            is_g1u1=isG1U1,
+            block_size_M=block_size_M,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            unsupported=(
+                ("doweight_stage1", doweight_stage1),
+                ("expert_mask", expert_mask is not None),
+                ("num_local_tokens", num_local_tokens is not None),
+                ("bias1 / bias2", bias1 is not None or bias2 is not None),
+                ("a1_scale / a2_scale", a1_scale is not None or a2_scale is not None),
+                ("hidden_pad / intermediate_pad", bool(hidden_pad or intermediate_pad)),
+                ("swiglu_limit", silu_limit),
+                ("beta / linear_beta", beta is not None or linear_beta is not None),
+                ("stage2_scatter", stage2_scatter is not None),
+                (
+                    "quant_dtype_a / quant_dtype_a2",
+                    quant_dtype_a not in (None, hidden_states.dtype)
+                    or _q_dtype_a not in (None, hidden_states.dtype)
+                    or quant_dtype_a2 is not None,
+                ),
+                ("herd_topk", bool(herd_topk)),
+                ("deterministic", deterministic),
+                ("post_gemm2_rms_weight", post_gemm2_rms_weight is not None),
+                (
+                    "w1_global_scale / w2_global_scale",
+                    w1_global_scale is not None or w2_global_scale is not None,
+                ),
+                (
+                    "staged calls",
+                    _stage2_override is not None
+                    or _metadata_transform is not None
+                    or _stage1_extra_args is not None
+                    or _stage2_extra_args is not None,
+                ),
+            ),
         )
 
     global_E = E

@@ -573,6 +573,69 @@ def shuffle_scale_for_int4(scale: torch.Tensor, group_size: int = 32) -> torch.T
     return scale.contiguous()
 
 
+def shuffle_weight_a16wi4_gfx11(
+    w_qt: torch.Tensor, w_scale: torch.Tensor, gate_up: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack symmetric int4 MoE weights for ``fused_moe`` on gfx1151.
+
+    ``fused_moe`` runs ``dtypes.i4x2`` weights with ``QuantType.per_1x32`` or
+    ``per_1x128`` on gfx1151 on the RDNA FlyDSL MoE
+    (``aiter.ops.flydsl.moe_w4a16_rdna``), which reads this layout instead of
+    the CDNA a16wi4 preshuffle.
+
+    Args:
+        w_qt: ``[E, N, K]`` int4 values in -8..7, one per int8 element (or
+            that int8 tensor viewed as ``dtypes.i4x2``), as
+            ``per_1x32_i4_quant`` returns them.
+        w_scale: ``[E, K // group, N]`` float scales, group 32 or 128 to match
+            the quant type. ``16 * scale`` is stored as float16.
+        gate_up: ``w_qt`` is ``w1``, rows gate then up
+            (``GateMode.SEPARATED``); ``False`` for ``w2``.
+
+    Returns:
+        ``(w, scale)`` for ``w1`` / ``w1_scale`` or ``w2`` / ``w2_scale``:
+        ``w`` an ``[E, N, K // 2]`` ``dtypes.i4x2`` view whose bytes are the
+        kernel's tile layout (padded, so not contiguous), ``scale`` float16
+        coefficients. Both carry ``a16wi4_gfx11_layout = (group, gate_up)``,
+        which ``fused_moe`` checks against the quant type and operand; like
+        ``is_shuffled`` it is a Python attribute that views, copies and
+        ``nn.Parameter`` wrapping drop, so a caller that wraps the result must
+        set it on the final tensors again.
+    """
+    from aiter.ops.flydsl.kernels.moe_w4a16_rdna import (
+        A16WI4_GFX11_LAYOUT,
+        gate_up_tile_order,
+        pack_w4a16_weights,
+        pad_expert_stride,
+    )
+    from aiter.utility import dtypes
+
+    q = w_qt.view(torch.int8) if w_qt.dtype == dtypes.i4x2 else w_qt
+    if q.dtype != torch.int8 or q.dim() != 3:
+        raise ValueError("w_qt must be [E, N, K] int8 (or i4x2-viewed int8)")
+    E, N, K = q.shape
+    if w_scale.dim() != 3 or w_scale.shape[0] != E or w_scale.shape[2] != N:
+        raise ValueError(f"w_scale must be [E, K // group, N], got {w_scale.shape}")
+    # The kernels take unsigned nibbles with zero point 8.
+    q = q + 8
+    scale = w_scale.transpose(1, 2)
+    if gate_up:
+        order = gate_up_tile_order(N, q.device)
+        q, scale = q[:, order], scale[:, order]
+    w, coef = (
+        pad_expert_stride(t) for t in pack_w4a16_weights(q, scale.contiguous(), None)
+    )
+    w4 = torch.empty(0, dtype=dtypes.i4x2, device=w.device).set_(
+        w.untyped_storage(),
+        w.storage_offset() * 4,
+        (E, N, K // 2),
+        (w.stride(0) * 4, K // 2, 1),
+    )
+    for t in (w4, coef):
+        setattr(t, A16WI4_GFX11_LAYOUT, (K // w_scale.shape[1], gate_up))
+    return w4, coef
+
+
 def _mark_a8w4_gfx942(out_u8, src):
     """`out_u8` viewed as `src` (dtype, shape), tagged ``a8w4_gfx942_layout = True``.
 
