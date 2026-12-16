@@ -167,7 +167,7 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits, prefill=False
         if thread == 0:
             sums[row, gate] = total
 
-    parallel_gates = fuse_post and width % 1024 == 0 and not quantize and splits == 128
+    parallel_gates = fuse_post and width % 1024 == 0 and splits == 128
     parallel_gates = parallel_gates or (prefill and splits == 64)
     gate_rows = 1 if parallel_gates else 8
     gates_first = prefill and not parallel_gates
@@ -247,11 +247,12 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits, prefill=False
         if lane < 16:
             comb[row, lane] = value
 
-    vectorize_norm = not quantize and width % 1024 == 0
+    vectorize_norm = width % 1024 == 0
 
     @flyc.jit
-    def mhc_normalize_bf16(
+    def mhc_normalize_vector(
         residual: fx.Tensor, pre: fx.Tensor, weight: fx.Tensor, output: fx.Tensor,
+        quant: fx.Tensor, scales: fx.Tensor,
         epsilon: fx.Float32, partials: fx.Tensor, row: fx.Int32,
     ):
         thread = fx.thread_idx.x
@@ -276,17 +277,30 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits, prefill=False
             result = []
             for item in range_constexpr(4):
                 value = values[index * 4 + item] * norm * weights[item].to(fx.Float32)
-                result.append(_rounded(value).to(fx.BFloat16))
+                result.append(_rounded(value))
+            packed = fx.Vector.from_elements(result, fx.Float32)
             fx.add_offset(fx.get_iter(output), row * width + column).store(
-                fx.Vector.from_elements(result, fx.BFloat16)
+                packed.to(fx.BFloat16)
             )
+            if const_expr(quantize):
+                peak = fx.Float32(1e-10)
+                for item in range_constexpr(4):
+                    peak = fx.maxnumf(peak, fx.absf(result[item]))
+                for offset in (4, 2, 1):
+                    peak = fx.maxnumf(peak, peak.shuffle_xor(offset, 32))
+                exponent = ((peak.bitcast(fx.Int32) + 0x1FFFFF) >> 23) - 8
+                inverse = ((fx.Int32(254) - exponent) << 23).bitcast(fx.Float32)
+                target = fx.add_offset(fx.get_iter(quant), row * width + column)
+                target.store((packed * inverse).to(fx.Float8E4M3FN))
+                if thread % 8 == 0:
+                    scales[row, column // 32] = exponent.to(fx.Uint8)
 
     @flyc.jit
     def mhc_normalize(
         residual: fx.Tensor, pre: fx.Tensor, weight: fx.Tensor, output: fx.Tensor,
         quant: fx.Tensor, scales: fx.Tensor, epsilon: fx.Float32, partials: fx.Tensor,
+        row: fx.Int32,
     ):
-        row = fx.block_idx.x
         thread = fx.thread_idx.x
         total = fx.Float32(0.0)
         values = []
@@ -353,9 +367,10 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits, prefill=False
                           pre_eps, sink_eps, multiplier, gate_row, partials)
         else:
             if const_expr(vectorize_norm):
-                mhc_normalize_bf16(residual, previous, weight, output, norm_eps, partials, norm_row)
+                mhc_normalize_vector(residual, previous, weight, output, quant, scales,
+                                     norm_eps, partials, norm_row)
             else:
-                mhc_normalize(residual, previous, weight, output, quant, scales, norm_eps, partials)
+                mhc_normalize(residual, previous, weight, output, quant, scales, norm_eps, partials, norm_row)
 
     @flyc.jit
     def launch(
