@@ -116,7 +116,12 @@ def test_whole_graph_recording_matches_legacy(monkeypatch):
     )
     metadata = SimpleNamespace(full_impl=impl, ksplit=0)
     run = SimpleNamespace(
-        c=call, metadata=metadata, block_size_M=None, q_dtype_a=None, values={}
+        c=call,
+        metadata=metadata,
+        token_num=1,
+        block_size_M=None,
+        q_dtype_a=None,
+        values={},
     )
     with hooks.set_kernel_bench_callable() as v2:
         WholeGraph().execute(run, None)
@@ -366,6 +371,8 @@ def test_an_asm_1x128_stage1_row_runs_as_legacy_does(monkeypatch, tmp_path):
     pd.DataFrame([row]).to_csv(table, index=False)
     columns = tuned.index_columns(False)
     monkeypatch.setattr(fm, "cfg_2stages", tuned.read_table(str(table), columns, False))
+    monkeypatch.setenv("AITER_MOEV2_TUNED_TABLE", str(table))
+    monkeypatch.setenv("AITER_MOEV2_TUNED_TABLE_MODE", "replace")
     fm.get_2stage_cfgs.cache_clear()
     tuned.clear_cache()
     with moev2_mode("off"), captured_logs() as logs:
@@ -990,7 +997,7 @@ def workers(monkeypatch):
             return self.code
 
     monkeypatch.setattr(differential.subprocess, "Popen", Worker)
-    monkeypatch.setattr(snapshot, "_setup", lambda: None)
+    monkeypatch.setattr(snapshot, "_setup", lambda env=(): None)
     monkeypatch.setattr(sys, "path", list(sys.path))
     return shards
 
