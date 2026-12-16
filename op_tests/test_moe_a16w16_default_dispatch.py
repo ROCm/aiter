@@ -36,6 +36,7 @@ from aiter.fused_moe import (
     torch_moe,
 )
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.ops import moe_op
 from aiter.ops.moe_op import ck_moe_stage1_fwd, ck_moe_stage2_fwd
 from aiter.ops.quant import pertoken_quant
 from aiter.ops.shuffle import shuffle_weight
@@ -478,8 +479,8 @@ def test_gfx950_stage2_selects_k_tile(inter_dim, block_m, quant_dtype):
 @pytest.mark.parametrize("stage", [1, 2])
 @pytest.mark.parametrize("scale", ["w", "a"])
 def test_a16w16_ck_rejects_scales(dtype, quant_type, stage, scale):
-    # 16-bit CK instances are built without the scale code for every quant type,
-    # so a scale is an error.
+    # 16-bit CK instances are built without the scale code for every quant type.
+    # The wrapper rejects a scale before it loads or builds a JIT module.
     tokens, experts, model_dim, inter_dim, topk = 4, 1, 256, 256, 1
     x = torch.zeros(tokens, model_dim, device="cuda", dtype=dtype)
     inter = torch.zeros(tokens, inter_dim, device="cuda", dtype=dtype)
@@ -495,25 +496,21 @@ def test_a16w16_ck_rejects_scales(dtype, quant_type, stage, scale):
     given = {f"{scale}{stage}_scale": torch.ones(1, device="cuda")}
     if stage == 1:
         out = torch.empty(tokens, topk, inter_dim, device="cuda", dtype=dtype)
-        call = ck_moe_stage1_fwd
+        call, op = ck_moe_stage1_fwd, moe_op.ck_moe_stage1
         operands = (x, w1, w2)
     else:
         out = torch.empty(tokens, model_dim, device="cuda", dtype=dtype)
-        call = ck_moe_stage2_fwd
+        call, op = ck_moe_stage2_fwd, moe_op.ck_moe_stage2
         operands = (inter, w1, w2)
         # As in fused_moe, stage 2 gets routed weights: both stages use one JIT module.
         given["sorted_weights"] = torch.ones(32, device="cuda")
-    with pytest.raises(RuntimeError, match="takes no"):
-        call(
-            *operands,
-            sorted_ids,
-            sorted_expert_ids,
-            num_valid,
-            out,
-            topk,
-            quant_type=quant_type,
-            **given,
-        )
+    args = (*operands, sorted_ids, sorted_expert_ids, num_valid, out, topk)
+    with pytest.raises(ValueError, match="takes no"):
+        call(*args, quant_type=quant_type, **given)
+    if (dtype, quant_type) == (torch.bfloat16, QuantType.No):
+        # Direct callers of the op reach the module's own check. CI prebuilds this module.
+        with pytest.raises(RuntimeError, match="takes no"):
+            op(*args, kernelName="", quant_type=quant_type.value, **given)
 
 
 _K128_STAGE1 = (
@@ -524,10 +521,10 @@ _K128_STAGE1 = (
 
 @pytest.mark.skipif(not _GFX950, reason="The K=128 stage-1 tile is gfx950-only")
 @pytest.mark.parametrize("dtype,dt", [(torch.bfloat16, "B16"), (torch.float16, "F16")])
-@pytest.mark.parametrize("model_dim", [256, 384, 512, 640])
+@pytest.mark.parametrize("model_dim", [128, 256, 384, 512])
 def test_gfx950_a16w16_stage1_k128(dtype, dt, model_dim):
-    # Default dispatch picks K=64, so name the K=128 tile. Its 2, 3, 4 and 5 K
-    # steps cover the even and odd tails of the v3 pipeline.
+    # Default dispatch picks K=64, so name the K=128 tile. Its 1 to 4 K steps launch all
+    # four v3 variants: a main loop only above 2 steps, and an odd or even tail.
     tokens, experts, topk, inter_dim, block_m = 64, 8, 2, 256, 128
     torch.manual_seed(0)
     x = torch.randn(tokens, model_dim, device="cuda", dtype=dtype)
@@ -543,7 +540,9 @@ def test_gfx950_a16w16_stage1_k128(dtype, dt, model_dim):
     sorted_ids, _, sorted_expert_ids, num_valid, _ = moe_sorting(
         ids, weights, experts, model_dim, dtype, block_m
     )
-    out = torch.empty(tokens, topk, inter_dim, device="cuda", dtype=dtype)
+    out = torch.full(
+        (tokens, topk, inter_dim), float("nan"), device="cuda", dtype=dtype
+    )
     w1_in = shuffle_weight(w1)
 
     def launch():
@@ -573,6 +572,83 @@ def test_gfx950_a16w16_stage1_k128(dtype, dt, model_dim):
     trace = _chrome_trace(launch)
     assert "256, 128, 128, 128," in trace
     assert "256, 128, 128, 64," not in trace
+
+
+_GELUTANH_STAGE1 = (
+    "moe_ck2stages_gemm1_256x128x128x128_1x4_TypeCast_v3_Nswizzle0_Quant0_"
+    "MulRoutedWeight0_gelutanh_B16_B16_B16"
+)
+_COL128_STAGE2 = (
+    "moe_ck2stages_gemm2_256x128x128x64_1x4_TypeCast_v3_Nswizzle0_Quant0_"
+    "MulRoutedWeight1_B16_B16_B16"
+)
+
+
+@pytest.mark.skipif(not _GFX950, reason="Exercises gfx950 a16w16 CK tiles")
+def test_gfx950_a16w16_gelutanh_128col_stage2():
+    # GELU-tanh on the K=128 stage-1 tile, then the 128-column stage 2, whose waves
+    # write whole output rows. Default dispatch picks neither, so both are named.
+    dtype, tokens, experts, topk = torch.bfloat16, 512, 8, 2
+    model_dim, inter_dim, block_m = 384, 256, 128
+    torch.manual_seed(0)
+    x = torch.randn(tokens, model_dim, device="cuda", dtype=dtype)
+    w1 = torch.randn(experts, 2 * inter_dim, model_dim, device="cuda", dtype=dtype)
+    w2 = torch.randn(experts, model_dim, inter_dim, device="cuda", dtype=dtype)
+    w1 /= model_dim**0.5
+    w2 /= inter_dim**0.5
+    weights, ids = torch.softmax(
+        torch.randn(tokens, experts, device="cuda"), dim=-1
+    ).topk(topk, dim=-1)
+    ids = ids.to(torch.int32)
+    sorted_ids, sorted_weights, sorted_expert_ids, num_valid, out = moe_sorting(
+        ids, weights, experts, model_dim, dtype, block_m
+    )
+    inter = torch.full(
+        (tokens, topk, inter_dim), float("nan"), device="cuda", dtype=dtype
+    )
+    w1_in, w2_in = shuffle_weight(w1), shuffle_weight(w2)
+    routing = (sorted_ids, sorted_expert_ids, num_valid)
+
+    def launch():
+        ck_moe_stage1_fwd(
+            x,
+            w1_in,
+            w2_in,
+            *routing,
+            inter,
+            topk,
+            kernelName=_GELUTANH_STAGE1,
+            block_m=block_m,
+            activation=ActivationType.GeluTanh,
+        )
+        ck_moe_stage2_fwd(
+            inter,
+            w1_in,
+            w2_in,
+            *routing,
+            out,
+            topk,
+            kernelName=_COL128_STAGE2,
+            block_m=block_m,
+            sorted_weights=sorted_weights,
+            activation=ActivationType.GeluTanh,
+        )
+
+    launch()
+    expected = torch.zeros(tokens, model_dim, device="cuda")
+    for expert in range(experts):
+        rows, slots = torch.where(ids == expert)
+        if rows.numel() == 0:
+            continue
+        gate, up = F.linear(x[rows].float(), w1[expert].float()).chunk(2, dim=-1)
+        hidden = (F.gelu(gate, approximate="tanh") * up).to(dtype)
+        y = F.linear(hidden.float(), w2[expert].float())
+        expected.index_add_(0, rows, y * weights[rows, slots, None])
+    torch.testing.assert_close(out.float(), expected, rtol=0.02, atol=0.01)
+    # A matching result does not identify the tiles: a missing name falls back.
+    trace = _chrome_trace(launch)
+    assert "256, 128, 128, 128," in trace
+    assert "256, 128, 128, 64," in trace
 
 
 # ---------------------------------------------------------------------------
