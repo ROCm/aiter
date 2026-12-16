@@ -2769,25 +2769,46 @@ def test_output_buffer_contract():
     aiter.logger.info("moe_2stage: output buffer contract passed")
 
 
+import threading
+_RELU2_DISPATCH_TRACKING_LOCK = threading.Lock()
+
+
+@contextmanager
+def _track_ck_moe_stage1_dispatch():
+    """Monkeypatch aiter.fused_moe.ck_moe_stage1 to record dispatch calls.
+
+    Holds a process-wide lock for the duration of the patch window and
+    clears get_2stage_cfgs on both sides of it. Without the lock, a
+    concurrent same-process caller of get_2stage_cfgs with the identical
+    cache key could populate (or hit) a cache entry whose stage1 partial
+    is bound to this tracking shim instead of the real ck_moe_stage1 --
+    that entry would persist until the next cache_clear(), silently
+    routing unrelated callers through the shim. Yields the list that
+    accumulates one entry per dispatch.
+    """
+    import aiter.fused_moe as _fused_moe_mod
+    dispatched = []
+    orig_ck_moe_stage1 = ck_moe_stage1
+    def _tracking_ck_moe_stage1(*args, **kwargs):
+        dispatched.append(True)
+        return orig_ck_moe_stage1(*args, **kwargs)
+    with _RELU2_DISPATCH_TRACKING_LOCK:
+        get_2stage_cfgs.cache_clear()
+        _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
+        try:
+            yield dispatched
+        finally:
+            _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
+            get_2stage_cfgs.cache_clear()
+
+
 def test_relu2_gate_only_regression():
     if get_gfx_runtime() != "gfx950":
         aiter.logger.info("skip Relu2 gate-only regression on %s", get_gfx_runtime())
         return
     model_dim, inter_dim, E, topk = 7168, 256, 257, 9
-    dispatched = []
-    orig_ck_moe_stage1 = ck_moe_stage1
-
-    def _tracking_ck_moe_stage1(*args, **kwargs):
-        dispatched.append(True)
-        return orig_ck_moe_stage1(*args, **kwargs)
-
-    import aiter.fused_moe as _fused_moe_mod
-
     for token in (1, 16, 32, 64, 128):
-        dispatched.clear()
-        get_2stage_cfgs.cache_clear()
-        _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
-        try:
+        with _track_ck_moe_stage1_dispatch() as dispatched:
             torch.manual_seed(0)
             test_fmoe(
                 dtype=torch.bfloat16,
@@ -2805,9 +2826,6 @@ def test_relu2_gate_only_regression():
                 strict_accuracy=True,
                 check_aot_cache=False,
             )
-        finally:
-            _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
-            get_2stage_cfgs.cache_clear()
         assert dispatched, (
             f"{token=}: expected the legacy ck_moe_stage1 path to be used for "
             f"gate-only no-quant BF16 Relu2, but it was never dispatched"
@@ -2931,15 +2949,6 @@ def test_relu2_fp8_per_tensor_regression():
         )
         return
     model_dim, inter_dim, E, topk = 1024, 2688, 512, 22
-    dispatched = []
-    orig_ck_moe_stage1 = ck_moe_stage1
-
-    def _tracking_ck_moe_stage1(*args, **kwargs):
-        dispatched.append(True)
-        return orig_ck_moe_stage1(*args, **kwargs)
-
-    import aiter.fused_moe as _fused_moe_mod
-
     scale_modes = {
         "dynamic": {},
         "static": {
@@ -2947,13 +2956,9 @@ def test_relu2_fp8_per_tensor_regression():
             "static_a2_scale": torch.tensor([150.0], dtype=torch.float32),
         },
     }
-
     for scale_mode, scale_kwargs in scale_modes.items():
         for token in (1, 16, 32, 64, 128):
-            dispatched.clear()
-            get_2stage_cfgs.cache_clear()
-            _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
-            try:
+            with _track_ck_moe_stage1_dispatch() as dispatched:
                 torch.manual_seed(0)
                 test_fmoe(
                     dtype=torch.bfloat16,
@@ -2973,9 +2978,6 @@ def test_relu2_fp8_per_tensor_regression():
                     check_aot_cache=False,
                     **scale_kwargs,
                 )
-            finally:
-                _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
-                get_2stage_cfgs.cache_clear()
             assert dispatched, (
                 f"{scale_mode=} {token=}: expected ck_moe_stage1 to be dispatched "
                 f"for static per-tensor FP8 Relu2 at the production "
