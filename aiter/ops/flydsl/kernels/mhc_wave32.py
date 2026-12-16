@@ -5,6 +5,16 @@ from functools import cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr.typing import T
+
+
+def _fragment(tensor, offset, spacing):
+    pointer = fx.get_iter(tensor)
+    first = fx.add_offset(pointer, offset).load(T.vec(8, T.bf16))
+    second = fx.add_offset(pointer, offset + spacing).load(T.vec(8, T.bf16))
+    registers = fx.make_rmem_tensor(16, fx.BFloat16)
+    registers.store(first.shuffle(second, list(range(16))))
+    return registers
 
 
 def _rounded(value):
@@ -27,11 +37,68 @@ def _block_sum(total, thread, partials):
 
 
 @cache
-def build_mhc(device, width, repeats, quantize, small_batch):
+def build_mhc(device, width, repeats, quantize, small_batch, splits):
     """Specialize the four-stream operator for a hidden width and output mode."""
     @fx.struct
     class Scratch:
         sums: fx.Array[fx.Float32, 8, 16]
+
+    @flyc.kernel
+    def mhc_wmma(residual: fx.Tensor, packed: fx.Tensor, parts: fx.Tensor, rows: fx.Int32):
+        lane = fx.thread_idx.x
+        split = fx.block_idx.y
+        row = fx.block_idx.x * 16 + lane % 16
+        safe_row = (row < rows).select(row, fx.Int32(0))
+        half = lane // 16
+        atom = fx.make_mma_atom(fx.rocdl.WMMA(16, 16, 32, fx.BFloat16, fx.Float32))
+        result = [fx.Vector.filled(8, 0.0, fx.Float32).ir_value() for index in range_constexpr(2)]
+        result.append(fx.Float32(0.0).ir_value())
+        for step, state in range(fx.Int32(0), fx.Int32(width // (8 * splits)), fx.Int32(1), init=result):
+            tile = split + fx.Int32(step) * splits
+            source = tile % 4
+            group = tile // 4
+            activation = _fragment(
+                residual, (safe_row * 4 + source) * width + group * 32 + half * 8, 16
+            )
+            offset = tile * 1536 + half * 128 + lane % 16 * 8
+            accumulators = []
+            for index in range_constexpr(2):
+                registers = fx.make_rmem_tensor(8, fx.Float32)
+                registers.store(fx.Vector(state[index]))
+                accumulators.append(registers)
+            for operand in range_constexpr(3):
+                weights = _fragment(packed, offset + operand * 512, 256)
+                target = accumulators[operand // 2]
+                fx.gemm(atom, target, weights, activation, target)
+            values = activation.load().to(fx.Float32)
+            norm = fx.Float32(state[2])
+            for item in range_constexpr(16):
+                norm = fx.fma(values[item], values[item], norm)
+            result = yield [accumulators[0].load().ir_value(), accumulators[1].load().ir_value(), norm.ir_value()]
+        norm = fx.Float32(result[2])
+        norm = norm + norm.shuffle_xor(16, 32)
+        tail = fx.Vector(result[1])
+        if row < rows:
+            for item in range_constexpr(8):
+                parts[row, split, half * 8 + item] = fx.Vector(result[0])[item]
+                parts[row, split, 16 + half * 8 + item] = tail[item]
+            if half == 0:
+                parts[row, split, 32] = norm
+
+    @flyc.kernel
+    def mhc_fold(parts: fx.Tensor, sums: fx.Tensor):
+        row = fx.block_idx.x
+        lane = fx.thread_idx.x
+        total = fx.Float32(0.0)
+        squares = fx.Float32(0.0)
+        for split in range_constexpr(splits):
+            total = total + parts[row, split, lane]
+            squares = squares + parts[row, split, 32]
+        paired = total.shuffle_xor(8, 32)
+        if lane < 24:
+            sums[row, lane] = (lane < 16).select(total, total + paired)
+        if lane == 24:
+            sums[row, lane] = squares
 
     @flyc.kernel
     def mhc_projection(residual: fx.Tensor, packed: fx.Tensor, sums: fx.Tensor):
@@ -142,11 +209,17 @@ def build_mhc(device, width, repeats, quantize, small_batch):
         previous: fx.Tensor, weight: fx.Tensor, output: fx.Tensor, quant: fx.Tensor,
         scales: fx.Tensor, epsilon: fx.Float32, pre_eps: fx.Float32,
         sink_eps: fx.Float32, multiplier: fx.Float32, norm_eps: fx.Float32,
-        rows: fx.Int32, stream: fx.Stream,
+        parts: fx.Tensor, rows: fx.Int32, stream: fx.Stream,
     ):
-        mhc_projection(residual, packed, sums).launch(
-            grid=(rows, 25, 1), block=(256, 1, 1), stream=stream
-        )
+        if const_expr(splits > 0):
+            mhc_wmma(residual, packed, parts, rows).launch(
+                grid=((rows + 15) // 16, splits, 1), block=(32, 1, 1), stream=stream
+            )
+            mhc_fold(parts, sums).launch(grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
+        else:
+            mhc_projection(residual, packed, sums).launch(
+                grid=(rows, 25, 1), block=(256, 1, 1), stream=stream
+            )
         mhc_gates(sums, scale, base, post, comb, pre, epsilon, pre_eps, sink_eps, multiplier).launch(
             grid=(rows, 1, 1), block=(32, 1, 1), stream=stream
         )

@@ -770,6 +770,8 @@ def mega_mhc(
             ):
                 raise ValueError("Unsupported mHC post layout")
             sums = hc_base.new_empty((t, 25))
+            splits = 32 if t > 16 else 0
+            parts = hc_base.new_empty((t, splits, 33)) if splits else sums
             gates = hc_base.new_empty((t, 4))
             matrix = hc_base.new_empty((t, 16))
             next_pre = hc_base.new_empty((t, 4))
@@ -778,11 +780,11 @@ def mega_mhc(
             quant = norm.new_empty((t, h), dtype=torch.float8_e4m3fn) if quantize else norm
             scales = norm.new_empty((t, h // 32), dtype=torch.uint8) if quantize else norm
             _run_compiled(
-                build_mhc(device.index, h, sinkhorn_repeat, quantize, t <= 64), residual_out,
+                build_mhc(device.index, h, sinkhorn_repeat, quantize, t <= 64, splits), residual_out,
                 fn.view(torch.bfloat16), sums, hc_scale, hc_base, gates, matrix,
                 next_pre, pre_mix, norm_weight, norm, quant, scales, float(rms_eps),
                 float(hc_pre_eps), float(hc_sinkhorn_eps), float(hc_post_mult_value),
-                float(norm_eps), t, current_stream_arg(device),
+                float(norm_eps), parts, t, current_stream_arg(device),
             )
             layer_input = (norm, quant, scales) if quantize else norm
             return residual_out, gates.unsqueeze(-1), matrix.view(t, 4, 4), layer_input, next_pre
