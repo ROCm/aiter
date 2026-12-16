@@ -551,8 +551,10 @@ class MegaMoEV2:
 
         Building an instance never preloads; without this call each kernel loads
         at its first launch. A fused_only instance (no staged route) loads its
-        fused routes' kernels only."""
-        if not self._bundle_plan.fused_only:
+        fused routes' kernels only, and a post_gemm2_rms_per_expert instance skips
+        the staged Stage1 / Stage2 bundles too: its calls all take the large-input
+        route (_launch_route refuses the others)."""
+        if not (self._bundle_plan.fused_only or self.post_gemm2_rms_per_expert):
             self.preload_stage1_bundle()
             self.preload_stage2_bundle()
         for runtime in self._small_m_runtimes:
