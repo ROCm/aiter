@@ -303,22 +303,19 @@ def _gfx950_bf16_fwd_backend(sq, sk, batch_heads, d, dv, causal):
                 return "asm" if d == 192 and not causal else "opus"
             return "asm" if d == 192 and causal else "flydsl"
         return "asm" if d == 192 and not causal and sk >= 256 else "flydsl"
-    if d == 128:
-        if causal and sq <= 1536 and rows <= 32768:
-            return "flydsl"
-        if not causal and (sq <= 512 or (sq <= 1024 and rows < 32768)):
-            return "flydsl"
-        if causal and (sq >= 6144 or rows >= 98304):
-            return "asm"
-        if not causal and sq >= 1536 and rows < 32768:
-            return "asm"
-        return "opus"
 
-    # D192/V128 uses smaller FlyDSL causal tiles up to 1024 and from 2048
-    # onwards. ASM wins the intermediate lengths and larger GQA grids.
-    if causal:
-        if rows <= 32768 and (sq <= 1024 or sq >= 2048):
+    # Dense uses 64-row tiles on small grids. Causal tiles can use two
+    # blocks per CU to balance the work along the diagonal.
+    if causal and rows <= 32768:
+        return "flydsl"
+    if d == 128:
+        if causal:
+            return "asm" if sq >= 6144 or rows >= 98304 else "opus"
+        if rows <= 16384 or sq <= 512 or (sq <= 1024 and rows < 32768):
             return "flydsl"
+        return "asm" if sq >= 1536 and rows < 32768 else "opus"
+
+    if causal:
         if 1024 < sq < 2048 and rows >= 98304:
             return "flydsl"
         return "opus" if rows >= 131072 else "asm"
@@ -347,15 +344,21 @@ def _gfx950_fp8_fwd_backend(sq, sk, batch_heads, d, dv, causal, descales):
             return "asm"
         return "flydsl"
 
-    # For D192/V128, a partially occupied second grid of 256-row
-    # dual-wave blocks loses to dense. Keep the full-grid wins.
-    if d == 192 and dv == 128 and sq == sk:
-        if causal:
-            if (batch_heads <= 8 and sq >= 4096) or (batch_heads >= 32 and sq >= 3072):
-                return "native"
-        elif (sq >= 1536 and 49152 <= rows <= 65536) or (
-            sq >= 4096 and (batch_heads <= 8 or rows >= 131072)
-        ):
+    # On wide self-attention grids Dense wins for D64 and D192/V128.
+    # D192 needs more than one grid of 256-row blocks on 256 CUs.
+    if (
+        sq == sk
+        and batch_heads >= 16
+        and (d == dv == 64 or (d == 192 and dv == 128 and rows > 65536))
+    ):
+        return "flydsl"
+
+    # Keep dual-wave for small head counts and the intermediate full
+    # D192/V128 grids where it still beats Dense.
+    if sq == sk and d == 192 and dv == 128:
+        if not causal and sq >= 1536 and 49152 <= rows <= 65536:
+            return "native"
+        if sq >= 4096 and (batch_heads <= 8 or (not causal and rows >= 131072)):
             return "native"
         return "flydsl"
 

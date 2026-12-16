@@ -1633,8 +1633,13 @@ def _dense_mfma_tiles(sq, sk, batch_heads, d, dv, causal, num_cu, dtype):
         bm = 256 if full_blocks >= 2 * num_cu else 128
     # Only full FP8 D64 doubles the KV tile.
     bn = 128
-    if dtype == torch.float8_e4m3fn and d == dv == 64 and not causal and sk % 256 == 0:
-        bn = 256
+    if dtype == torch.float8_e4m3fn and d == dv == 64 and not causal:
+        # A half-empty second group of 256-row blocks costs more than
+        # the extra KV loads of a 128-row tile.
+        if sq == sk and bm == 256 and full_blocks <= 3 * num_cu // 2:
+            return 128, 128, 4
+        if sk % 256 == 0:
+            bn = 256
     return bm, bn, bm // 32
 
 
@@ -1912,7 +1917,13 @@ def flydsl_mha_fwd(
                 q.dtype,
             )
         elif plain_bf16 and value_width == 128 and width in (128, 192):
-            if 64 <= sq <= 1024 and sk >= 512:
+            # Match the small self-attention grids in _gfx950_bf16_fwd_backend.
+            if (64 <= sq <= 1024 and sk >= 512) or (
+                sq == sk
+                and sq > 1024
+                and (width == 128 or right == 0)
+                and b * h * sq <= (32768 if right == 0 else 16384)
+            ):
                 bm, bn, waves = 64, 128, 4
             elif width == 192 and sq == sk and sq >= 2048 and right == 0:
                 bm, bn, waves = 64, 64, 4
