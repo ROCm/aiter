@@ -1663,6 +1663,19 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_inverse_rope_group_gemv_gfx942": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/inverse_rope_group_gemv_gfx942_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/inverse_rope_group_gemv_gfx942.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_fmha_fwd_with_sink_asm": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/py_itfs_cu/asm_fmha_fwd_with_sink.cu'"
