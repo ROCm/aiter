@@ -5,8 +5,10 @@ from functools import cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import range_constexpr
+from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import T
 
+from .mega_moe_gfx1250.tdm_gather_shim import make_tensor_gather_descriptor
 from .sparse_mla_csr import build_sparse_merge
 
 
@@ -40,7 +42,7 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
         query: fx.Tensor, prefix: fx.Tensor, prefix_ids: fx.Tensor,
         prefix_ptr: fx.Tensor, extend: fx.Tensor, extend_ids: fx.Tensor,
         extend_ptr: fx.Tensor, sink: fx.Tensor, output: fx.Tensor, scale: fx.Float32,
-        partials: fx.Tensor,
+        partials: fx.Tensor, prefix_rows: fx.Int32, extend_rows: fx.Int32,
     ):
         token = fx.block_idx.x
         split = fx.block_idx.z
@@ -58,6 +60,7 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
         results += [sink[head].ir_value(), initial.ir_value()]
         for source in range_constexpr(2):
             pool = (prefix, extend)[source]
+            pool_rows = (prefix_rows, extend_rows)[source]
             indices = (prefix_ids, extend_ids)[source]
             pointers = (prefix_ptr, extend_ptr)[source]
             start = pointers[token] + split * 32
@@ -65,16 +68,40 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
             for position, state in range(start, stop, fx.Int32(32 * splits), init=results):
                 offset = fx.Int32(position) + lane
                 slot = indices[(offset < stop).select(offset, start)]
-                live = (offset < stop) & (slot >= 0)
+                live = (offset < stop) & (slot >= 0) & (slot < pool_rows)
                 safe = live.select(slot, fx.Int32(0))
                 fx.gpu.barrier()
                 flags[thread] = live.select(fx.Int32(1), fx.Int32(0))
-                for item in range_constexpr(width // (8 * waves)):
-                    column = (item * waves + thread // 32) * 8
-                    pointer = fx.add_offset(fx.get_iter(pool), fx.Int64(safe) * width + fx.Int64(column))
-                    values = pointer.load(T.vec(8, T.bf16))
-                    values = live.select(values, fx.Vector.filled(8, 0.0, fx.BFloat16))
-                    fx.add_offset(fx.get_iter(tile), lane * pitch + column).store(values)
+                if fx.const_expr(width in (256, 512) and waves == 4):
+                    first_row = thread // 32 * 8
+                    rows = []
+                    for item in range_constexpr(8):
+                        index = fx.Int32(position) + first_row + item
+                        row = indices[(index < stop).select(index, start)]
+                        valid_row = (row >= 0) & (row < pool_rows)
+                        rows.append(valid_row.select(row, fx.Int32(0)))
+                    descriptor = make_tensor_gather_descriptor(
+                        global_ptr=pool, lds_memref=tile, row_indices=rows,
+                        row_width=width, tensor_dim0=width, tensor_dim1=pool_rows,
+                        stride=width, elem_bytes=2, pad_interval=width, pad_amount=8,
+                        index_size=32, gather_tile_dim1=8,
+                        lds_byte_offset=fx.Index(first_row * pitch * 2),
+                    )
+                    tdm_ops.tensor_load_gather(descriptor)
+                    tdm_ops.tensor_wait(0)
+                    fx.gpu.barrier()
+                    if (offset >= stop) | (slot < 0) | (slot >= pool_rows):
+                        for item in range_constexpr(width // (8 * waves)):
+                            column = (item * waves + thread // 32) * 8
+                            destination = fx.add_offset(fx.get_iter(tile), lane * pitch + column)
+                            destination.store(fx.Vector.filled(8, 0.0, fx.BFloat16))
+                else:
+                    for item in range_constexpr(width // (8 * waves)):
+                        column = (item * waves + thread // 32) * 8
+                        pointer = fx.add_offset(fx.get_iter(pool), fx.Int64(safe) * width + fx.Int64(column))
+                        values = pointer.load(T.vec(8, T.bf16))
+                        values = live.select(values, fx.Vector.filled(8, 0.0, fx.BFloat16))
+                        fx.add_offset(fx.get_iter(tile), lane * pitch + column).store(values)
                 fx.gpu.barrier()
                 scores = [_registers(fx.Vector.filled(8, 0.0, fx.Float32), 8, fx.Float32) for block in range_constexpr(2)]
                 for step in range_constexpr(width // 32):
@@ -132,11 +159,12 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
         query: fx.Tensor, prefix: fx.Tensor, prefix_ids: fx.Tensor,
         prefix_ptr: fx.Tensor, extend: fx.Tensor, extend_ids: fx.Tensor,
         extend_ptr: fx.Tensor, sink: fx.Tensor, output: fx.Tensor,
-        scale: fx.Float32, tokens: fx.Int32, partials: fx.Tensor, stream: fx.Stream,
+        scale: fx.Float32, tokens: fx.Int32, partials: fx.Tensor,
+        prefix_rows: fx.Int32, extend_rows: fx.Int32, stream: fx.Stream,
     ):
         sparse_mla_tile(
             query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-            sink, output, scale, partials,
+            sink, output, scale, partials, prefix_rows, extend_rows,
         ).launch(grid=(tokens, heads // (16 * waves), splits), block=(32 * waves, 1, 1), stream=stream)
         if fx.const_expr(splits > 1):
             merge(partials, output).launch(grid=(tokens, heads, 1), block=(256, 1, 1), stream=stream)

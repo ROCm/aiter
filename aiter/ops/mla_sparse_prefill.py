@@ -834,7 +834,8 @@ def _mla_sparse_prefill_native(
                     build_tiled_sparse_mla(q.device.index, q.size(2), q.size(1), 4, splits),
                     q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
                     kv_indices_extend, kv_indptr_extend, attn_sink, out,
-                    float(softmax_scale), q.size(0), partials, current_stream_arg(q.device),
+                    float(softmax_scale), q.size(0), partials, unified_kv.size(0),
+                    kv.size(0), current_stream_arg(q.device),
                 )
                 return out
             splits = 1
