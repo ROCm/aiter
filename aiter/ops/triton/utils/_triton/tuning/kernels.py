@@ -1142,6 +1142,12 @@ def gemm_afp8wfp8_preshuffle(shape, backend):
         )
         if lds_bytes > _LDS_CAP_BYTES["gfx1250"]:
             return True
+        # The TDM store stages the C tile of a CTA in LDS (8 elements of pad per row).
+        if (
+            config["REGISTER_STORE"] == 0
+            and cta_m * (cta_n + 8) * c_bytes > _LDS_CAP_BYTES["gfx1250"]
+        ):
+            return True
         if num_buffers < 2:
             return True  # the wrapper raises it to 2 anyway
         if num_buffers > k_tiles + 1:
