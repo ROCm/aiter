@@ -297,6 +297,11 @@ def shuffle_scale_gemm_gfx1250(scales: torch.Tensor, scale_mode: str) -> torch.T
     }[scale_mode]
     stripe_rows = 128 if scale_mode == "128row" else 32
     groups = scales.shape[1]
+    # The shuffles pad K groups to a whole chunk; the reshape below needs no padding.
+    chunk_groups = 8 if scale_mode == "n8k0" else 4
+    assert (
+        groups % chunk_groups == 0
+    ), f"scale_mode {scale_mode} needs K // 32 to be a multiple of {chunk_groups}, got {groups}"
     return shuffle(scales.contiguous()).reshape(-1, groups * stripe_rows)
 
 
