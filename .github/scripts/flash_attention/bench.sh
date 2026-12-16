@@ -7,6 +7,8 @@
 #         (default /tmp/bench_dao_ai)
 #   Run it in a container that has aiter at /aiter and flash-attention at /flash-attention.
 set -euo pipefail
+# The benchmarks measure the autotuned configs. The default is autotune off.
+export FLASH_ATTENTION_TRITON_AMD_AUTOTUNE=1
 
 case "${1:-}" in
 fa)
@@ -16,7 +18,8 @@ fa)
 mha)
     cd /aiter || exit 2
     python op_tests/op_benchmarks/triton/bench_mha.py \
-        -impl dao_ai -metric throughput -o "${2:-/tmp/bench_dao_ai}"
+        -impl dao_ai --metric throughput -o "${2:-/tmp/bench_dao_ai}" \
+        --graph-kernels-per-graph 200 --graph-num-replays 5
     ;;
 *)
     echo "usage: $0 <fa | mha> [out-dir]" >&2
