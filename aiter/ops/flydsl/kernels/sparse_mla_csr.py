@@ -4,6 +4,7 @@ from functools import cache
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl.expr.typing import T
 
 
 @cache
@@ -90,7 +91,7 @@ def build_sparse_mla(device, width, splits):
     return launch
 
 
-def build_sparse_merge(width, splits):
+def build_sparse_merge(width, splits, vector_heads=None):
     """Combine partial softmax numerators and denominators in FP32."""
     @flyc.kernel
     def sparse_mla_merge(partials: fx.Tensor, output: fx.Tensor):
@@ -106,11 +107,22 @@ def build_sparse_merge(width, splits):
             weight = fx.exp(partials[token, head, split, width] - maximum)
             denominator = denominator + weight * partials[token, head, split, width + 1]
             weights.append(weight)
-        for index in fx.range_constexpr(width // 256):
-            column = lane + 256 * index
-            value = fx.Float32(0.0)
+        if fx.const_expr(vector_heads is not None):
+            row = token * vector_heads + head
+            value = fx.Vector.filled(4, 0.0, fx.Float32)
             for split in fx.range_constexpr(splits):
-                value = value + weights[split] * partials[token, head, split, column]
-            output[token, head, column] = (value / denominator).to(fx.BFloat16)
+                offset = (row * splits + split) * (width + 4) + lane * 4
+                part = fx.add_offset(fx.get_iter(partials), offset).load(T.vec(4, T.f32))
+                value = value + fx.Vector(part) * weights[split]
+            result = value * (fx.Float32(1.0) / denominator)
+            target = fx.add_offset(fx.get_iter(output), row * width + lane * 4)
+            target.store(result.to(fx.BFloat16))
+        else:
+            for index in fx.range_constexpr(width // 256):
+                column = lane + 256 * index
+                value = fx.Float32(0.0)
+                for split in fx.range_constexpr(splits):
+                    value = value + weights[split] * partials[token, head, split, column]
+                output[token, head, column] = (value / denominator).to(fx.BFloat16)
 
     return sparse_mla_merge

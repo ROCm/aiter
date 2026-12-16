@@ -32,7 +32,9 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
     tile_size = pitch * 32
     elements = tile_size * (2 if pipeline else 1)
     chunks = width // 16
-    merge = build_sparse_merge(width, splits)
+    vector_merge = width == 512 and heads == 64 and splits == 8
+    merge = build_sparse_merge(width, splits, heads if vector_merge else None)
+    merge_threads = 128 if vector_merge else 256
 
     @fx.struct
     class Scratch:
@@ -181,6 +183,6 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
             sink, output, scale, partials, prefix_rows, extend_rows,
         ).launch(grid=(tokens, heads // (16 * waves), splits), block=(32 * waves, 1, 1), stream=stream)
         if fx.const_expr(splits > 1):
-            merge(partials, output).launch(grid=(tokens, heads, 1), block=(256, 1, 1), stream=stream)
+            merge(partials, output).launch(grid=(tokens, heads, 1), block=(merge_threads, 1, 1), stream=stream)
 
     return launch
