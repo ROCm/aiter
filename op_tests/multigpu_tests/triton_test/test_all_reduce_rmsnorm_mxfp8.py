@@ -3,14 +3,15 @@
 
 """Multi-GPU correctness of the fused all-reduce + RMSNorm + MXFP8 quant (Triton).
 
-Arguments (script; pytest runs world sizes 2, 4 and 8):
-  default  one world size, the largest of 2 and 4 that fits (4 with 8 GPUs): one
-           process group (what CI runs). Not 8: 8 ranks run a reduced set (below),
-           so 4 is the size that runs every check.
-  --full   every world size of 2, 4 and 8 that fits, one process group each.
-  -t given explicitly overrides the above. Skips off gfx950.
-  8 ranks run the first shape, the sentinel and the time-out checks only (each
-  kernel variant compiles on every rank); 2 and 4 ranks run every shape and check.
+Arguments (script; pytest runs world sizes 2, 4 and 8, every check):
+  default  one world size, the largest of 2, 4 and 8 that fits (8 with 8 GPUs),
+           and the first shape of SHAPES only, every token count of it and its
+           HIP graph check: one process group (what CI runs).
+  --full   every world size of 2, 4 and 8 that fits, one process group each: at
+           2 and 4 ranks every shape and the sentinel, time-out and scale
+           checks; at 8 ranks the first shape, the sentinel and the time-out
+           checks (each kernel variant compiles on every rank).
+  -t given explicitly overrides the world sizes. Skips off gfx950.
   Example:
     python3 op_tests/multigpu_tests/triton_test/test_all_reduce_rmsnorm_mxfp8.py -t 2 4
 """
@@ -336,26 +337,27 @@ def _check_timeout(rank, device, tp, failures):
         comm.close()
 
 
-def _worker(rank, world_size, init_method):
+def _worker(rank, world_size, init_method, full):
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     aiter.init_dist_env(world_size, rank, distributed_init_method=init_method)
     tp = get_tp_group()
     failures = []
-    # 8 ranks run only the first shape and the checks that launch its kernel. Each other
-    # kernel variant compiles on all 8 ranks, which takes most of the CI time. 2 and 4
-    # ranks run all checks.
-    full = world_size < 8
+    # Without full (CI): the first shape only. With full, 8 ranks run only the first
+    # shape and the checks that launch its kernel: each other kernel variant compiles
+    # on all 8 ranks, which takes most of the time. 2 and 4 ranks run all checks.
+    every = full and world_size < 8
     try:
         for i, (hidden, gemma, token_counts) in enumerate(
-            SHAPES if full else SHAPES[:1]
+            SHAPES if every else SHAPES[:1]
         ):
             _check_shape(
                 rank, device, tp, hidden, gemma, token_counts, i == 0, failures
             )
-        _check_sentinel(rank, device, tp, failures)
-        _check_timeout(rank, device, tp, failures)
         if full:
+            _check_sentinel(rank, device, tp, failures)
+            _check_timeout(rank, device, tp, failures)
+        if every:
             _check_scales(rank, device, tp, failures)
         return failures
     finally:
@@ -363,14 +365,14 @@ def _worker(rank, world_size, init_method):
 
 
 @pytest.mark.parametrize("world_size", WORLD_SIZES)
-def test_all_reduce_rmsnorm_mxfp8(world_size):
+def test_all_reduce_rmsnorm_mxfp8(world_size, full=True):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"needs {world_size} GPUs")
     ensure_spawn_method()
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     with mp.Pool(processes=world_size) as pool:
         results = [
-            pool.apply_async(_worker, (rank, world_size, init_method))
+            pool.apply_async(_worker, (rank, world_size, init_method, full))
             for rank in range(world_size)
         ]
         failures = [f for r in results for f in r.get(timeout=1800)]
@@ -386,12 +388,11 @@ if __name__ == "__main__":  # CI runs the multi-GPU tests as scripts
         tp_choices=WORLD_SIZES,
         dtypes=None,
         tp_flags=("-t", "--world-size"),
-        default_max_tp=4,  # 8 ranks run a reduced set; see _worker
     )
     args = parser.parse_args()
     tps, _ = resolve_multigpu_args(args)
     if SKIP or not tps:
         logger.warning("test_all_reduce_rmsnorm_mxfp8 skipped: needs gfx950 GPUs")
     for world_size in [] if SKIP else tps:
-        test_all_reduce_rmsnorm_mxfp8(world_size)
+        test_all_reduce_rmsnorm_mxfp8(world_size, full=args.full)
         logger.info("test_all_reduce_rmsnorm_mxfp8: world size %d passed", world_size)
