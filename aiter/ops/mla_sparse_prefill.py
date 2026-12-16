@@ -822,7 +822,10 @@ def _mla_sparse_prefill_native(
         with torch.cuda.device(q.device):
             if out is None:
                 out = torch.empty_like(q)
-            if q.size(0) > 32 and q.size(1) % 64 == 0:
+            use_tile = q.size(0) > 32 or (
+                q.size(0) > 8 and q.size(2) % 256 == 0 and num_kv_splits is None
+            )
+            if use_tile and q.size(1) % 64 == 0:
                 from .flydsl.kernels.sparse_mla_tile import build_tiled_sparse_mla
 
                 splits = 1

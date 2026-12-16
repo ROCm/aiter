@@ -1081,7 +1081,9 @@ def test_mla_sparse_prefill(prec, n, h, total_pages, total_tokens, topk):
 
 
 @pytest.mark.parametrize(
-    "tokens,heads,width", [(4, 8, 128), (33, 64, 256), (65, 64, 512), (129, 64, 512)]
+    "tokens,heads,width",
+    [(4, 8, 128), (8, 64, 512), (9, 64, 256), (32, 64, 512),
+     (33, 64, 256), (65, 64, 512), (129, 64, 512)],
 )
 @pytest.mark.parametrize("prefix_length", [0, 3, 128, 2048])
 def test_flydsl_sparse_in_place(monkeypatch, tokens, heads, width, prefix_length):
