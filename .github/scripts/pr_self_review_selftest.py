@@ -682,6 +682,15 @@ class PRSelfReviewSelftest(unittest.TestCase):
         self.assertEqual(gate.writer_token({"GH_TOKEN": "gh"}), "gh")
         self.assertEqual(gate.writer_token({}), "")
 
+    def test_module_from_spec_loads_without_sys_modules_entry(self):
+        name = "_pr_self_review_unregistered_test"
+        self.assertNotIn(name, sys.modules)
+        spec = importlib.util.spec_from_file_location(name, SCRIPT)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.STATUS_CONTEXT, gate.STATUS_CONTEXT)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
