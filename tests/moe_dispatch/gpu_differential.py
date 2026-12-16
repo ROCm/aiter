@@ -682,12 +682,51 @@ def _reference(call, clamp):
     )
 
 
+def _reference_bound(q_dtype_a):
+    """The relative error from the torch reference (of the dequantized weights) that
+    quantizing the activations to `q_dtype_a` allows: the runs measure about 0.005 for
+    bf16, 0.06 for fp8 and 0.27 for MXFP4."""
+    from aiter import dtypes
+
+    if q_dtype_a == dtypes.fp4x2:
+        return 0.4
+    if q_dtype_a in (dtypes.bf16, dtypes.fp16):
+        return 0.02
+    return 0.15
+
+
+def _reference_mismatch(out, want, away, q_dtype_a, clamp, other):
+    """Why `out` fails the torch reference `want` at clamp `clamp`, or None: its error
+    must be within `_reference_bound` and well below the distance to `away`, the
+    reference at the clamp `other` legacy's kernels would apply."""
+    norm = want.norm()
+    error = ((out - want).norm() / norm).item()
+    apart = ((away - want).norm() / norm).item()
+    bound = _reference_bound(q_dtype_a)
+    print(
+        f"     reference: error {error:.4f} (bound {bound} for {q_dtype_a}); "
+        f"clamp {other} is {apart:.4f} away"
+    )
+    if not error < bound:
+        return (
+            f"{error=:.4f} from the torch reference at clamp {clamp}, above "
+            f"{bound} for {q_dtype_a} activations"
+        )
+    if not error < apart / 4:
+        return (
+            f"{error=:.4f} from the torch reference at clamp {clamp}, "
+            f"which is {apart=:.4f} from the one at clamp {other}"
+        )
+    return None
+
+
 def _reference_case(path_name, case, call):
     """Problem string or None for a "reference" case: the path runs it, and its output
-    is much closer to the torch reference at the call's clamp than at the clamp legacy's
-    kernels would apply."""
+    matches the torch reference at the call's clamp (`_reference_mismatch`)."""
     import aiter.fused_moe as fm
     from aiter import ActivationType
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.moev2.policy import resolve_activation_dtype
     from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT, activation_clamp
     from moe_dispatch.differential import moev2_mode
 
@@ -703,17 +742,21 @@ def _reference_case(path_name, case, call):
     other = None
     if activation == ActivationType.Swiglu and clamp != SWIGLU_DEFAULT_LIMIT:
         other = SWIGLU_DEFAULT_LIMIT
-    want = _reference(call, clamp)
-    norm = want.norm()
-    error = ((out - want).norm() / norm).item()
-    apart = ((_reference(call, other) - want).norm() / norm).item()
-    print(f"     reference: error {error:.4f}; clamp {other} is {apart:.4f} away")
-    if not error < apart / 4:
-        return (
-            f"{case}: {error=:.4f} from the torch reference at clamp {clamp}, "
-            f"which is {apart=:.4f} from the one at clamp {other}"
-        )
-    return None
+    hidden, w1 = call["hidden_states"], call["w1"]
+    q_dtype_a = call.get("quant_dtype_a") or resolve_activation_dtype(
+        call["quant_type"],
+        w1.dtype,
+        activation=activation,
+        gate_mode=call.get("gate_mode", "separated"),
+        M=hidden.shape[0],
+        hidden_dtype=hidden.dtype,
+        has_a1_scale=call.get("a1_scale") is not None,
+        gfx=get_gfx_runtime(),
+        gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+    )
+    want, away = _reference(call, clamp), _reference(call, other)
+    mismatch = _reference_mismatch(out, want, away, q_dtype_a, clamp, other)
+    return None if mismatch is None else f"{case}: {mismatch}"
 
 
 def _make_call(path_name, case):

@@ -982,6 +982,34 @@ print(json.dumps(differential.compare("gfx950")))
 """
 
 
+def test_a_reference_case_rejects_an_output_its_quantization_does_not_explain():
+    """A clamped output must be within its activations' quantization error of the torch
+    reference, besides much closer to it than to the other clamp's: a zero output is
+    1.0 away, however far apart the clamps are."""
+    import torch
+    from moe_dispatch.gpu_differential import _reference_mismatch
+
+    from aiter import dtypes
+
+    torch.manual_seed(0)
+    want = torch.randn(64, 256)
+    away = want * 9
+    noise = torch.randn(64, 256)
+    noise *= want.norm() / noise.norm()
+
+    def mismatch(out, q_dtype_a):
+        return _reference_mismatch(out, want, away, q_dtype_a, 0.5, None)
+
+    for q_dtype_a in (dtypes.bf16, dtypes.fp8, dtypes.fp4x2):
+        assert "above" in mismatch(torch.zeros_like(want), q_dtype_a), q_dtype_a
+        assert mismatch(want + 0.01 * noise, q_dtype_a) is None, q_dtype_a
+    assert mismatch(want + 0.3 * noise, dtypes.fp4x2) is None
+    assert "above 0.02 for" in mismatch(want + 0.3 * noise, dtypes.bf16)
+    assert "from the one at clamp" in _reference_mismatch(
+        want + 0.3 * noise, want, want * 2, dtypes.fp4x2, 0.5, None
+    )
+
+
 def test_a_v2_exception_is_no_intended_difference():
     """An intended difference waives a claimed key's plan and log changes, not a v2
     exception where legacy builds a plan."""
