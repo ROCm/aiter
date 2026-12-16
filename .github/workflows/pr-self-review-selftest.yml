@@ -4,8 +4,10 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - '.github/scripts/aiter_heavy_ci_status.py'
       - '.github/scripts/pr_self_review.py'
       - '.github/scripts/pr_self_review_selftest.py'
+      - '.github/scripts/run_ci_label_gate.py'
       - '.github/workflows/pr-self-review.yml'
       - '.github/workflows/pr-self-review-signal.yml'
       - '.github/workflows/pr-self-review-selftest.yml'
@@ -13,8 +15,10 @@ on:
   push:
     branches: [main]
     paths:
+      - '.github/scripts/aiter_heavy_ci_status.py'
       - '.github/scripts/pr_self_review.py'
       - '.github/scripts/pr_self_review_selftest.py'
+      - '.github/scripts/run_ci_label_gate.py'
       - '.github/workflows/pr-self-review.yml'
       - '.github/workflows/pr-self-review-signal.yml'
       - '.github/workflows/pr-self-review-selftest.yml'
