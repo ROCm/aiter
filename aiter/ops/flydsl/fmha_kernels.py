@@ -13,8 +13,8 @@ forward-only bf16/f16 calls that would otherwise reach CK
 (``kernels/varlen_fwd_gfx950.py``), and returns ``None`` for the rest;
 ``flydsl_flash_attn_varlen_fwd`` hands it every gfx950 bf16/f16 call.
 
-``flydsl_mha_fwd`` handles dense gfx950 bf16/fp16 inference at the CK
-fallback in ``_flash_attn_forward``, after the native, OPUS and ASM paths.
+``flydsl_mha_fwd`` implements the gfx950 batch-mode fallback, including
+direct calls to ``mha_fwd``, after the native, OPUS and ASM paths.
 
 ``flydsl_mha_batch_prefill`` serves ``mha_batch_prefill_func`` on gfx950 for the
 bf16/f16 and fp8 per-tensor linear-KV configurations that would otherwise reach CK
@@ -1503,108 +1503,478 @@ def flydsl_mha_varlen_fwd(
     return res
 
 
-def flydsl_mha_fwd(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    dropout_p: float,
-    softmax_scale: float,
-    causal: bool,
-    return_lse: bool,
-    return_attn_probs: bool,
-):
-    """Dense BSHD inference on gfx950, or None to keep the CK path.
-
-    The caller excludes gradient requests, bias, sinks, windows and
-    variable-length metadata. The dropout bytes follow CK's uint8 keep
-    threshold, but the Philox counters are private to this forward kernel.
-    """
-    from ...jit.utils.chip_info import get_gfx_runtime
-
+def _dense_tensor(t, device, shape, name, dtype=None):
     if (
-        get_gfx_runtime() != "gfx950"
-        or os.getenv("AITER_DISABLE_FLYDSL_MHA_FWD") == "1"
+        t.device != device
+        or tuple(t.shape) != tuple(shape)
+        or (dtype is not None and t.dtype != dtype)
     ):
-        return None
-    if not q.is_cuda or q.dtype not in (torch.bfloat16, torch.float16):
-        return None
-    if torch.is_tensor(softmax_scale) or torch.is_tensor(dropout_p):
-        return None
-    if not 0 <= dropout_p < 1 or not math.isfinite(softmax_scale):
-        return None
-    # Vector loads require 16-byte alignment and int32 element strides.
-    for x in (q, k, v):
-        if (
-            x.ndim != 4
-            or x.device != q.device
-            or x.dtype != q.dtype
-            or x.stride(-1) != 1
-            or x.data_ptr() % 16
-            or any(s % 8 or s > _INT32_MAX for s in x.stride()[:-1])
-        ):
-            return None
+        raise ValueError(
+            f"{name} must have shape {tuple(shape)}, device {device} and dtype {dtype}"
+        )
+
+
+def _dense_inputs(q, k, v):
+    if not q.is_cuda or any(t.ndim != 4 for t in (q, k, v)):
+        raise ValueError("expected device Q/K/V in BSHD layout")
     b, sq, h, d = q.shape
     _, sk, hk, _ = k.shape
+    dv = v.size(-1)
+    _dense_tensor(k, q.device, (b, sk, hk, d), "k", q.dtype)
+    _dense_tensor(v, q.device, (b, sk, hk, dv), "v", q.dtype)
+    wide_fp8 = q.dtype == torch.float8_e4m3fn and d == 320 and dv in (64, 96)
     if (
-        not 0 < b < 65536
-        or not 0 < h < 65536
+        not b
+        or not h
         or not hk
         or h % hk
-        or k.shape != (b, sk, hk, d)
-        or k.shape != v.shape
-        or not 16 <= d <= 256
-        or d % 8
+        or not ((0 < d <= 256 and 0 < dv <= 256) or wide_fp8)
     ):
-        return None
-    # The grid is (Hq, query tiles, B). Only the token bounds and
-    # strides use int32. All products contributing to offsets use int64.
-    if sq <= 32:
-        bm, bn, waves = 32, 64, 2
-    elif sq > 128 and 32 <= d <= 192:
-        bm, bn, waves = 128, (128 if d <= 128 else 64), 4
-    else:
-        bm, bn, waves = 64, 64, 4
-    tiles = (sq + bm - 1) // bm
-    if tiles >= 65536 or sq + sk > _INT32_MAX - 256:
-        return None
+        raise ValueError("invalid dense attention batch, head count or head dimension")
+    if sq + sk > _INT32_MAX - 256:
+        raise ValueError("dense token indices must fit in int32")
+    return b, sq, sk, h, hk, d, dv
 
-    out = q.new_empty(q.shape)
-    lse = q.new_empty((b, h, sq) if return_lse else (0,), dtype=torch.float32)
-    store_rand = return_attn_probs and dropout_p > 0
-    rand = (
-        q.new_empty((b, h, sq, sk), dtype=torch.uint8)
-        if store_rand
-        else q.new_empty((0,))
+
+def _dense_features(
+    q,
+    k,
+    causal,
+    left,
+    right,
+    sink_size,
+    sink,
+    bias,
+    slopes,
+    cu_q,
+    cu_k,
+    *,
+    backward=False,
+):
+    b, sq, h, _ = q.shape
+    sk = k.size(1)
+    if bias is not None and slopes is not None:
+        raise ValueError("bias and alibi_slopes are mutually exclusive")
+    if bias is not None:
+        # Broadcastable 2D, per-head or batched additive bias. Preserve
+        # broadcast strides rather than expanding an Sq x Sk mask per head.
+        if bias.device != q.device or not bias.is_floating_point():
+            raise ValueError("bias must be floating point on the Q device")
+        if backward or bias.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            bias = bias.float()
+        bias = bias.expand(b, h, sq, sk)
+    if slopes is not None:
+        if slopes.shape not in ((h,), (b, h)) or slopes.device != q.device:
+            raise ValueError(
+                "alibi_slopes must have shape [H] or [B, H] on the Q device"
+            )
+        slopes = slopes.float().expand(b, h).contiguous()
+    if sink is not None:
+        _dense_tensor(sink, q.device, (h,), "sink_ptr")
+        sink = sink.float().contiguous()
+
+    def cumulative(t):
+        if t is None:
+            return None
+        _dense_tensor(t, q.device, (b + 1,), "cu_seqlens")
+        if t.dtype not in (torch.int32, torch.int64):
+            raise ValueError("cu_seqlens must be int32 or int64")
+        return t.to(torch.int64).contiguous() if backward else t.contiguous()
+
+    left = left if 0 <= left < sk else -1
+    right = right if 0 <= right < sk else -1
+    if causal and (sq != 1 or slopes is not None):
+        right = 0
+    return (
+        left,
+        right,
+        min(max(sink_size, 0), sk),
+        sink,
+        bias,
+        slopes,
+        cumulative(cu_q),
+        cumulative(cu_k),
     )
-    if store_rand and causal:
-        # Whole future tiles are skipped, including their random-byte stores.
-        rand.zero_()
-    if not sk:
-        out.zero_()
-        lse.fill_(float("inf"))
-    elif sq:
-        from .kernels.fmha_dense_gfx950 import build_dense_fwd
-        from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
-        # Generate a fresh Philox key on device. This advances the Torch RNG
-        # on graph replay without allocating the quadratic mask for normal calls.
-        seed = q.new_empty((1,), dtype=torch.int64).random_() if dropout_p else out
+
+def _dense_tiles(sq, d, dv, dtype):
+    if sq <= 32:
+        return 32, 64, 2
+    # FP32 MFMA uses 16 query rows per wave, even for long sequences.
+    if dtype != torch.float32 and sq > 128 and min(d, dv) >= 32 and max(d, dv) <= 192:
+        return 128, (128 if max(d, dv) <= 128 else 64), 4
+    return 64, 64, 4
+
+
+def _dense_mfma_tiles(sq, sk, batch_heads, d, dv, causal, num_cu, dtype):
+    rows = batch_heads * sq
+    # Count complete blocks so a one-row tail cannot double the tile size.
+    full_blocks = batch_heads * (sq // 256)
+    if dtype == torch.bfloat16:
+        # V64 benefits from two 64-row blocks per CU. Full D128/V64
+        # starts reusing KV across 128 queries at a smaller grid size.
+        if rows <= (128 if causal or d == 64 else 64) * num_cu:
+            return 64, 128, 4
+        # For uniform full attention a partial last group of 256-row
+        # blocks leaves CUs idle. Prefer 128 rows for those grids and tails.
+        if not causal and (sq % 256 or sk % 128 or full_blocks % num_cu):
+            return 128, 128, 4
+    else:
+        if rows < (128 if causal else 96) * num_cu:
+            return 64, 128, 4
+        # FP8 D128 fits one 16x16x128 MFMA per QK fragment.
+        if d == dv == 128 and 128 * num_cu < rows <= 192 * num_cu:
+            return 64, 128, 4
+
+    # Longer KV reductions amortize the cost of sharing KV across 8 waves.
+    if sk > 3072:
+        bm = 256 if full_blocks > num_cu else 128
+    else:
+        bm = 256 if full_blocks >= 2 * num_cu else 128
+    # Only full FP8 D64 doubles the KV tile.
+    bn = 128
+    if dtype == torch.float8_e4m3fn and d == dv == 64 and not causal:
+        # A half-empty second group of 256-row blocks costs more than
+        # the extra KV loads of a 128-row tile.
+        if sq == sk and bm == 256 and full_blocks <= 3 * num_cu // 2:
+            return 128, 128, 4
+        if sk % 256 == 0:
+            bn = 256
+    return bm, bn, bm // 32
+
+
+def _dense_width(d):
+    return max(16, (d + 7) // 8 * 8)
+
+
+def _aligned_dense(t, *, vector=True):
+    # contiguous() may return a contiguous narrow view with a misaligned
+    # storage offset. Force a fresh allocation in that case.
+    width = _dense_width(t.size(-1))
+    if width != t.size(-1):
+        t = F.pad(t, (0, width - t.size(-1)))
+    if t.stride(-1) != 1 or (
+        vector and (t.data_ptr() % 16 or any(s % 8 for s in t.stride()[:-1]))
+    ):
+        t = t.clone(memory_format=torch.contiguous_format)
+    return t
+
+
+def _dense_rng(q, dropout_p, gen):
+    if not 0 <= dropout_p < 1:
+        raise ValueError("dropout_p must be in [0, 1)")
+    state = q.new_empty((2,), dtype=torch.int64)
+    if dropout_p:
+        # Both words stay on device and advance with the supplied generator
+        # on graph replay. Leave the offset headroom for the logical tile id.
+        state.random_(0, 1 << 62, generator=gen)
+    return state
+
+
+def _dense_cast_fp8_qkv(q, k, v):
+    """Cast all three inputs together when each has whole, aligned vectors."""
+    from .kernels.fmha_dense_gfx950 import build_fp8_qkv_cast
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+    tensors = (q, k, v)
+    sizes = tuple(t.numel() for t in tensors)
+    total = sum(sizes)
+    if not 0 < total // 8 <= _INT32_MAX or any(
+        not t.is_contiguous() or t.numel() % 8 or t.data_ptr() % 8 for t in tensors
+    ):
+        return tuple(t.bfloat16() for t in tensors)
+
+    workspace = q.new_empty(total, dtype=torch.bfloat16)
+    with torch.cuda.device(q.device):
+        _run_compiled(
+            build_fp8_qkv_cast(q.device.index),
+            ptr_arg(q),
+            ptr_arg(k),
+            ptr_arg(v),
+            ptr_arg(workspace),
+            sizes[0] // 8,
+            sizes[1] // 8,
+            total // 8,
+            current_stream_arg(q.device),
+        )
+    return tuple(x.view_as(t) for x, t in zip(workspace.split(sizes), tensors))
+
+
+def flydsl_mha_fwd(
+    q,
+    k,
+    v,
+    dropout_p,
+    softmax_scale,
+    causal,
+    window_size_left=-1,
+    window_size_right=-1,
+    sink_size=0,
+    return_lse=False,
+    return_attn_probs=False,
+    cu_seqlens_q=None,
+    cu_seqlens_kv=None,
+    out=None,
+    bias=None,
+    alibi_slopes=None,
+    q_descale=None,
+    k_descale=None,
+    v_descale=None,
+    sink_ptr=None,
+    gen=None,
+    signed_scores=False,
+    *,
+    fp32_output=False,
+    fp8_mfma=True,
+):
+    """Dense BSHD forward on gfx950. fp8_mfma requests direct E4M3 input tiles."""
+    from ...jit.utils.chip_info import get_cu_num_device, get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx950":
+        return None
+
+    from .kernels.fmha_dense_gfx950 import build_dense_fwd
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+    b, sq, sk, h, hk, d, dv = _dense_inputs(q, k, v)
+    scale = float(softmax_scale)
+    if not math.isfinite(scale):
+        raise ValueError("softmax_scale must be finite")
+    if return_attn_probs and not dropout_p:
+        raise ValueError("return_attn_probs requires dropout")
+    input_dtype = q.dtype
+    fp8 = q.dtype == torch.float8_e4m3fn
+    descales = (q_descale, k_descale, v_descale)
+    if any(t is not None for t in descales) and not (
+        fp8 and all(t is not None for t in descales)
+    ):
+        raise ValueError("descales require FP8 Q/K/V and all three scale tensors")
+    per_head_scales = None
+    direct_fp8 = False
+    if fp8:
+        # Both the direct and converted paths consume FP32 scales in the
+        # kernel without expanding them across Q heads.
+        if q_descale is not None:
+            for descale in descales:
+                if descale.device != q.device or descale.dtype != torch.float32:
+                    raise ValueError("FP8 descales must be FP32 on the Q device")
+                if descale.numel() != 1 and descale.shape != (b, hk):
+                    raise ValueError("expected a per-tensor or [B, Hkv] descale")
+            descales = tuple(s.contiguous() for s in descales)
+            per_head_scales = tuple(s.numel() != 1 for s in descales)
+        direct_fp8 = (
+            fp8_mfma
+            and per_head_scales is not None
+            and d % 64 == 0
+            and dv % 32 == 0
+            and not dropout_p
+            and not sink_size
+            and all(
+                t is None
+                for t in (cu_seqlens_q, cu_seqlens_kv, bias, alibi_slopes, sink_ptr)
+            )
+            and all(
+                t.stride(-1) == 1
+                and t.data_ptr() % 16 == 0
+                and all(s % 16 == 0 for s in t.stride()[:-1])
+                for t in (q, k, v)
+            )
+        )
+        if not direct_fp8:
+            # E4M3 values are exactly representable in BF16.
+            q, k, v = _dense_cast_fp8_qkv(q, k, v)
+    elif q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError("expected BF16, FP16, FP32 or FP8 inputs")
+    left, right, ns, sink, bias, slopes, cuq, cuk = _dense_features(
+        q,
+        k,
+        causal,
+        window_size_left,
+        window_size_right,
+        sink_size,
+        sink_ptr,
+        bias,
+        alibi_slopes,
+        cu_seqlens_q,
+        cu_seqlens_kv,
+    )
+    out_dtype = torch.float32 if fp32_output else torch.bfloat16 if fp8 else q.dtype
+    if out is not None:
+        _dense_tensor(out, q.device, (b, sq, h, dv), "out", out_dtype)
+    # On gfx950 the 16-byte DMA and Q loads also accept element-aligned
+    # addresses. Lower their pointer alignment instead of cloning BSHD views.
+    q, k, v = (_aligned_dense(t, vector=False) for t in (q, k, v))
+    aligned_loads = all(
+        t.data_ptr() % 16 == 0 and all(s % 8 == 0 for s in t.stride()[:-1])
+        for t in (q, k, v)
+    )
+    vector_bias = (
+        bias is not None
+        and bias.stride(-1) == 1
+        and sk % 4 == 0
+        and bias.data_ptr() % (4 * bias.element_size()) == 0
+        and all(s % 4 == 0 for s in bias.stride()[:-1])
+    )
+    width, value_width = q.size(-1), v.size(-1)
+    if (
+        out is not None
+        and value_width == dv
+        and out.is_contiguous()
+        and out.data_ptr() % (4 * out.element_size()) == 0
+    ):
+        result = out
+    else:
+        result = q.new_empty((b, sq, h, value_width), dtype=out_dtype)
+    lse = q.new_empty((b, h, sq) if return_lse else (0,), dtype=torch.float32)
+    rand = (
+        q.new_empty(
+            (b, h, sq, sk), dtype=torch.float32 if signed_scores else torch.uint8
+        )
+        if return_attn_probs
+        else q.new_empty((0,), dtype=input_dtype)
+    )
+    state = _dense_rng(q, dropout_p, gen)
+    if not sk:
+        result.zero_()
+        if return_lse:
+            # Direct mha_fwd uses CK's +inf sentinel. flash_attn_func
+            # supplies its own empty-KV LSE and does not request one here.
+            lse.fill_(float("inf"))
+    if return_attn_probs and (
+        cuq is not None or cuk is not None or left >= 0 or right >= 0
+    ):
+        rand.zero_()
+    if sq and sk:
+        bm, bn, waves = _dense_tiles(sq, width, value_width, q.dtype)
+        if direct_fp8:
+            num_cu = get_cu_num_device(q.device.index)
+            if (
+                not fp32_output
+                and not any(per_head_scales)
+                and d <= 192
+                and dv <= 128
+                and left < 0
+                and right <= 0
+            ):
+                bm, bn, waves = _dense_mfma_tiles(
+                    sq, sk, b * h, d, dv, right == 0, num_cu, q.dtype
+                )
+            else:
+                bm = 128 if sq * b * h >= 128 * num_cu else 64
+                bn, waves = 128, 4
+        plain_bf16 = (
+            input_dtype == torch.bfloat16
+            and not dropout_p
+            and left < 0
+            and right <= 0
+            and not ns
+            and all(t is None for t in (cuq, cuk, bias, slopes, sink))
+        )
+        if (
+            plain_bf16
+            and (width, value_width) in ((64, 64), (128, 128), (192, 128))
+            and right < 0
+            and not return_lse
+            and not fp32_output
+            and scale > 0
+            and sq >= 2048
+            and sq % 256 == 0
+            and sk >= 2048
+            and sk % 128 == 0
+            and b * h * sq >= 65536
+            and max(b, h, sq // 256) < 65536
+            and max(sk * hk, 256 * h) * width * 2 <= _INT32_MAX
+            and aligned_loads
+            and result.data_ptr() % 16 == 0
+            and all(t.is_contiguous() for t in (q, k, v))
+        ):
+            from .kernels.fmha_dense_long_gfx950 import build_long_fwd
+
+            with torch.cuda.device(q.device):
+                _run_compiled(
+                    build_long_fwd(h, hk, width, value_width, scale, q.device.index),
+                    ptr_arg(q),
+                    ptr_arg(k),
+                    ptr_arg(v),
+                    ptr_arg(result),
+                    sq,
+                    sk,
+                    b,
+                    current_stream_arg(q.device),
+                )
+            if value_width != dv:
+                result = result[..., :dv].contiguous()
+            if out is not None and result is not out:
+                result = out.copy_(result)
+            return result, lse, rand, state
+        # A smaller query tile exposes more workgroups when few rows are live.
+        if plain_bf16 and dv == 64 and d in (64, 128) and sq > 128 and sk >= 512:
+            bm, bn, waves = _dense_mfma_tiles(
+                sq,
+                sk,
+                b * h,
+                d,
+                dv,
+                right == 0,
+                get_cu_num_device(q.device.index),
+                q.dtype,
+            )
+        elif plain_bf16 and value_width == 128 and width in (128, 192):
+            # Match the small self-attention grids in _gfx950_bf16_fwd_backend.
+            if (64 <= sq <= 1024 and sk >= 512) or (
+                sq == sk
+                and sq > 1024
+                and (width == 128 or right == 0)
+                and b * h * sq <= (32768 if right == 0 else 16384)
+            ):
+                bm, bn, waves = 64, 128, 4
+            elif width == 192 and sq == sk and sq >= 2048 and right == 0:
+                bm, bn, waves = 64, 64, 4
+        # Smaller accumulators and more independent waves hide the bias
+        # reads. Keep dropout tiling identical to the backward replay.
+        if (
+            vector_bias
+            and not dropout_p
+            and bm == 128
+            and max(width, value_width) <= 128
+        ):
+            bm, bn = 64, 64
+        tiles = (sq + bm - 1) // bm
+        # Grid y/z are limited to 65535. Keep the usual 32-bit
+        # stride arguments unless the actual view needs wider strides.
+        flat = max(b, tiles) >= 65536
+        wide = any(max(t.stride()) > _INT32_MAX for t in (q, k, v))
         exe = build_dense_fwd(
             h,
             hk,
-            d,
+            width,
+            value_width,
+            flat,
+            wide,
             q.dtype,
-            float(softmax_scale),
-            causal,
+            scale,
+            left >= 0,
+            right >= 0,
+            ns > 0,
+            sink is not None,
+            bias.dtype if bias is not None else None,
+            vector_bias,
+            aligned_loads,
+            slopes is not None,
+            left < 0 and right == 0,
+            cuq.dtype if cuq is not None else None,
+            cuk.dtype if cuk is not None else None,
             return_lse,
             bm,
             bn,
             waves,
             sk % bn == 0,
             float(dropout_p),
-            store_rand,
+            return_attn_probs,
             q.device.index,
+            per_head_scales,
+            fp32_output,
+            signed_scores,
         )
         with torch.cuda.device(q.device):
             _run_compiled(
@@ -1612,10 +1982,18 @@ def flydsl_mha_fwd(
                 ptr_arg(q),
                 ptr_arg(k),
                 ptr_arg(v),
-                ptr_arg(out),
-                ptr_arg(lse if return_lse else out),
-                ptr_arg(seed),
-                ptr_arg(rand if store_rand else out),
+                ptr_arg(result),
+                ptr_arg(lse if return_lse else result),
+                ptr_arg(state),
+                ptr_arg(rand if return_attn_probs else result),
+                *(
+                    ptr_arg(t if t is not None else result)
+                    for t in (cuq, cuk, sink, bias, slopes, *descales)
+                ),
+                *(bias.stride() if bias is not None else (0, 0, 0, 0)),
+                left,
+                right,
+                ns,
                 sq,
                 sk,
                 q.stride(0),
@@ -1628,7 +2006,334 @@ def flydsl_mha_fwd(
                 b,
                 current_stream_arg(q.device),
             )
-    return out, lse, rand, None
+    if dv != value_width:
+        result = result[..., :dv].contiguous()
+    if out is not None and out is not result:
+        result = out.copy_(result)
+    return result, lse, rand, state
+
+
+def _dense_tiled_bwd(
+    q,
+    k,
+    v,
+    dout,
+    lse,
+    delta,
+    rng_state,
+    gq,
+    gk,
+    gv,
+    scale,
+    dropout,
+    forward_m,
+    forward_n,
+    causal,
+):
+    """Use one KV partial per query head instead of serializing each GQA group."""
+    from .kernels.fmha_dense_bwd_tiled_gfx950 import build_reduce_kv, build_tiled_bwd
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+    b, sq, h, d = q.shape
+    _, sk, hk, _ = k.shape
+    dv = v.size(-1)
+    if h == hk:
+        pk, pv = gk, gv
+    else:
+        pk = q.new_empty((b, sk, h, d), dtype=torch.float32)
+        pv = q.new_empty((b, sk, h, dv), dtype=torch.float32)
+    stream = current_stream_arg(q.device)
+    args = tuple(
+        ptr_arg(t)
+        for t in (q, k, v, dout, lse, delta, rng_state if dropout else q, gq, pk, pv)
+    )
+    for kv in (False, True):
+        # Keep the larger dQ tile for D64. Wider heads and the paired
+        # dK/dV accumulators need the smaller register footprint.
+        m = 32 if d == 64 and not kv and forward_m == 32 and sk % 64 == 0 else 16
+        exe = build_tiled_bwd(
+            h,
+            hk,
+            d,
+            dv,
+            causal,
+            q.dtype,
+            scale,
+            dropout,
+            forward_m,
+            forward_n,
+            kv,
+            m,
+            q.device.index,
+        )
+        _run_compiled(exe, *args, sq, sk, b, stream)
+    if h != hk:
+        reduce = build_reduce_kv(h // hk, d, dv, q.dtype, q.device.index)
+        # Each 256-thread block writes four contiguous elements per lane.
+        _run_compiled(
+            reduce,
+            ptr_arg(pk),
+            ptr_arg(pv),
+            ptr_arg(gk),
+            ptr_arg(gv),
+            gk.numel() // 1024,
+            gv.numel(),
+            stream,
+        )
+
+
+def flydsl_mha_bwd(
+    dout,
+    q,
+    k,
+    v,
+    out,
+    softmax_lse,
+    dropout_p,
+    softmax_scale,
+    is_causal,
+    window_size_left,
+    window_size_right,
+    deterministic,
+    dq=None,
+    dk=None,
+    dv=None,
+    dbias=None,
+    bias=None,
+    alibi_slopes=None,
+    rng_state=None,
+    gen=None,
+    sink=None,
+    d_sink=None,
+    *,
+    cu_seqlens_q=None,
+    cu_seqlens_kv=None,
+    sink_size=0,
+    dslopes=None,
+    dlse=None,
+):
+    """Recompute score tiles for dQ and dK/dV without saving P. The direct
+    API also accepts gradient buffers and the two-word forward RNG state.
+    Only a requested bias gradient uses a per-score workspace.
+    """
+    from ...jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx950":
+        return None
+
+    from .kernels.fmha_dense_bwd_gfx950 import build_dense_bwd, build_dense_delta
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+    b, sq, sk, h, hk, d, width = _dense_inputs(q, k, v)
+    if q.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("dense backward requires FP16, BF16 or FP32")
+    _dense_tensor(dout, q.device, (b, sq, h, width), "dout", q.dtype)
+    _dense_tensor(out, q.device, dout.shape, "out", q.dtype)
+    _dense_tensor(softmax_lse, q.device, (b, h, sq), "softmax_lse", torch.float32)
+    if dbias is not None:
+        if bias is None:
+            raise ValueError("dbias requires bias")
+        _dense_tensor(dbias, q.device, bias.shape, "dbias")
+    if d_sink is not None:
+        if sink is None:
+            raise ValueError("d_sink requires sink")
+        _dense_tensor(d_sink, q.device, (h,), "d_sink")
+    if dslopes is not None:
+        _dense_tensor(dslopes, q.device, alibi_slopes.shape, "dslopes")
+    left, right, ns, sink, bias, slopes, cuq, cuk = _dense_features(
+        q,
+        k,
+        is_causal,
+        window_size_left,
+        window_size_right,
+        sink_size,
+        sink,
+        bias,
+        alibi_slopes,
+        cu_seqlens_q,
+        cu_seqlens_kv,
+        backward=True,
+    )
+    if not 0 <= dropout_p < 1:
+        raise ValueError("invalid dropout probability")
+    if dropout_p:
+        if rng_state is None:
+            raise ValueError("dropout backward requires the rng_state from mha_fwd")
+        _dense_tensor(rng_state, q.device, (2,), "rng_state", torch.int64)
+        rng_state = rng_state.contiguous()
+    lse = softmax_lse.contiguous()
+    delta = torch.empty_like(lse)
+    sink_rows = torch.empty_like(lse) if d_sink is not None else None
+    if dlse is not None:
+        dlse = dlse.contiguous()
+
+    def packed(t):
+        if t.size(-1) % 16:
+            return F.pad(t, (0, (-t.size(-1)) % 16)).contiguous()
+        return _aligned_dense(t).contiguous()
+
+    def finish(src, target, dim, name):
+        value = src[..., :dim]
+        if target is None:
+            return value.contiguous()
+        _dense_tensor(target, q.device, value.shape, name, q.dtype)
+        return target.copy_(value)
+
+    # Philox coordinates follow the forward tiles, before the backward's
+    # independent padding to 16-column MFMA fragments.
+    bm, bn, waves = _dense_tiles(sq, _dense_width(d), _dense_width(width), q.dtype)
+    q, k, v, dout, out = map(packed, (q, k, v, dout, out))
+    gq, gk, gv = (torch.empty_like(t) for t in (q, k, v))
+    # As in the CK API, parameter gradients reduce over broadcast axes.
+    aux = None
+    if dbias is not None:
+        aux = q.new_zeros((b, h, sq, sk), dtype=torch.float32)
+    elif dslopes is not None:
+        aux = q.new_zeros((b, h, sq, 4), dtype=torch.float32)
+    if not sq or not sk:
+        delta.zero_()
+        if d_sink is not None:
+            if dlse is None:
+                d_sink.zero_()
+            else:
+                # A finite sink-only LSE equals the sink logit. Ignore
+                # constant infinite sentinels. The CK-free zero has no dlse.
+                d_sink.copy_(torch.where(torch.isfinite(lse), dlse, 0.0).sum((0, 2)))
+        gq.zero_()
+        gk.zero_()
+        gv.zero_()
+    else:
+        with torch.cuda.device(q.device):
+            prep = build_dense_delta(
+                h,
+                v.size(-1),
+                q.dtype,
+                dlse is not None,
+                d_sink is not None,
+                q.device.index,
+            )
+            _run_compiled(
+                prep,
+                *(
+                    ptr_arg(t if t is not None else q)
+                    for t in (out, dout, lse, dlse, sink, delta, sink_rows)
+                ),
+                sq,
+                b,
+                current_stream_arg(q.device),
+            )
+            if d_sink is not None:
+                d_sink.copy_(sink_rows.sum((0, 2)))
+            tiled = (d == width == 64 and right < 0) or (
+                (d, width) in ((128, 128), (192, 128))
+                and (right < 0 or (right == 0 and sq == sk))
+                and not dropout_p
+            )
+            if (
+                tiled
+                and q.dtype != torch.float32
+                and left < 0
+                and not ns
+                and all(t is None for t in (bias, slopes, sink, cuq, cuk))
+                and sq % 32 == 0
+                and sk % 32 == 0
+                and b < 65536
+                and max(sq, sk) // 16 < 65536
+                and b * h * max(sq, sk) * d <= _INT32_MAX
+                and h // hk <= 8
+                # Limit the two FP32 partial buffers to 256 MiB in total.
+                and (hk == h or b * h * sk * (d + width) * 4 <= 256 * 1024**2)
+            ):
+                _dense_tiled_bwd(
+                    q,
+                    k,
+                    v,
+                    dout,
+                    lse,
+                    delta,
+                    rng_state,
+                    gq,
+                    gk,
+                    gv,
+                    float(softmax_scale),
+                    float(dropout_p),
+                    bm // waves,
+                    bn,
+                    right == 0,
+                )
+                return (
+                    finish(gq, dq, d, "dq"),
+                    finish(gk, dk, d, "dk"),
+                    finish(gv, dv, width, "dv"),
+                    delta,
+                )
+
+            for kv in (False, True):
+                exe = build_dense_bwd(
+                    h,
+                    hk,
+                    q.size(-1),
+                    v.size(-1),
+                    q.dtype,
+                    float(softmax_scale),
+                    float(dropout_p),
+                    bm // waves,
+                    bn,
+                    left >= 0,
+                    right >= 0,
+                    ns > 0,
+                    bias is not None,
+                    slopes is not None,
+                    left < 0 and right == 0,
+                    cuq is not None,
+                    cuk is not None,
+                    dbias is not None,
+                    dslopes is not None,
+                    kv,
+                    q.device.index,
+                )
+                tensors = (
+                    q,
+                    k,
+                    v,
+                    dout,
+                    lse,
+                    delta,
+                    rng_state,
+                    bias,
+                    slopes,
+                    cuq,
+                    cuk,
+                    gq,
+                    gk,
+                    gv,
+                    aux,
+                )
+                _run_compiled(
+                    exe,
+                    *(ptr_arg(t if t is not None else q) for t in tensors),
+                    sq,
+                    sk,
+                    left,
+                    right,
+                    ns,
+                    *(bias.stride() if bias is not None else (0, 0, 0, 0)),
+                    b,
+                    current_stream_arg(q.device),
+                )
+    if dbias is not None:
+        dbias.copy_(aux.sum_to_size(dbias.shape))
+    if dslopes is not None:
+        dp_sum, dp_pos, p_pos, _ = aux.unbind(-1)
+        if dlse is not None:
+            dp_sum = dp_sum - dlse
+        dslopes.copy_((dp_pos - dp_sum * p_pos).sum(-1).sum_to_size(dslopes.shape))
+    return (
+        finish(gq, dq, d, "dq"),
+        finish(gk, dk, d, "dk"),
+        finish(gv, dv, width, "dv"),
+        delta,
+    )
 
 
 def flydsl_flash_attn_batch_fwd(
