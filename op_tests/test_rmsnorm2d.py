@@ -397,7 +397,7 @@ for dtype in l_dtype:
 print("\nstart row tail and determinism tests")
 test_rmsnorm2d_tail_dispatch_follows_device()
 if dtypes.bf16 in l_dtype and chip_info.get_gfx_runtime() == "gfx1250":
-    for rows in (4096, 4099):
+    for rows in (2047, 2048, 4099):
         test_rmsnorm_bf16_prefill(rows)
 for dtype in [d for d in l_dtype if d in (dtypes.fp16, dtypes.bf16)]:
     for m in [1, 64]:
