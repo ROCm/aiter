@@ -263,6 +263,21 @@ def test_half_invariants(m, n):
             all(int(i[r]) < int(end[r]) for r in range(3)),
             f"{tag}: end= bounds every index",
         )
+        for width in (32320, 65536, 129280):
+            storage = torch.full((6, width + 8), float("nan"), dtype=dtype)
+            scores = storage[:, :width].fill_(float("-inf"))
+            scores[1, -1] = float("inf")
+            scores[2, [31, width - 1]] = float("inf")
+            scores[3, [17, width - 2]] = float("nan")
+            scores[4, 7] = -0.0
+            scores[4, -1] = 0.0
+            scores[5, 0] = float("inf")
+            scores[5, -1] = float("nan")
+            winners = topk_select(scores, 1, tie="low")[1]
+            want(
+                winners.flatten().tolist() == [0, width - 1, 31, 17, 7, width - 1],
+                f"{tag}: cross-split winners and NaN padding at width {width}",
+            )
 
         # Past k=1 there is no half-format build, and saying so is the point:
         # falling through to "no backend serves" would read as a geometry
