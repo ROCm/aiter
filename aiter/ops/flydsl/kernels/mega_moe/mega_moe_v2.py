@@ -154,8 +154,7 @@ class MegaMoEV2:
         # built and the plan picks one route per call (see MegaMoEBundlePlan.route_for). Without it the instance
         # holds the staged route only, the memory of a caller that never routes. small_m_mtprs pins the
         # small-input capacities either way. On FUSED_ONLY_LAYOUTS (EP8 Kimi-K3) an instance with fused routes
-        # takes no staged route (MegaMoEBundlePlan.fused_only): its large-input route is built at the instance
-        # capacity, and a call without max_tokens is a call of max_tokens=mtpr.
+        # takes no staged route (MegaMoEBundlePlan.fused_only).
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
         if self.post_gemm2_rmsnorm:
@@ -198,9 +197,8 @@ class MegaMoEV2:
                 combine_wire=combine_wire,
             )
         )
-        # The large-input kernel sends FP8 combine rows only: under "bf16" the calls it would take go staged (on
-        # FUSED_ONLY_LAYOUTS, which take no staged route, build_mega_moe_bundle_plan then raises above the
-        # small-input capacities).
+        # The large-input kernel sends FP8 combine rows only: under "bf16" the calls it would take go staged
+        # (FUSED_ONLY_LAYOUTS raise in build_mega_moe_bundle_plan instead).
         self.large_m_dropped = large_m and combine_wire == "bf16"
         if self.post_gemm2_rmsnorm and large_m and not self.large_m_dropped:
             # Refuse here: a bucket's config with comb_split / ret_merge fails only at its first call.
@@ -390,7 +388,7 @@ class MegaMoEV2:
                 raise ValueError(
                     f"max_tokens={max_tokens} must be in [{run_tokens} (this rank's rows), {self.mtpr}]"
                 )
-        # Without the row bound a call keeps main's staged route (fixed-slot or compact), except on a fused_only plan.
+        # Without max_tokens: the staged route (fixed-slot or compact), or on a fused_only plan the instance capacity.
         return self._bundle_plan.route_for_call(max_tokens, small_m=small_m)
 
     def _small_m_runtime(self, capacity):
@@ -678,10 +676,9 @@ class MegaMoEV2:
         )
 
     def _staged_route(self):
-        """Build the staged route's operator, dispatch workspace and GEMM1 output (a view of the GEMM1-output
-        arena) once. An instance whose plan has the staged route builds them with the instance; a fused_only
-        plan (no staged route) leaves them out, and a staged call pinned there (tests, _forward_route) builds
-        them at its first launch, on every rank, outside a CUDA graph capture, with storage of their own."""
+        """Build the staged route's operator, dispatch workspace and GEMM1 output once: with the instance, or on
+        a fused_only plan at the first pinned staged call (tests only; every rank, outside a CUDA graph capture,
+        with storage of their own)."""
         if self._s1_op is not None:
             return
         arena = self._s1_output_arena

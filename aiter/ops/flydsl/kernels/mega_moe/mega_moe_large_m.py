@@ -2644,8 +2644,7 @@ def derive_stage2_emit_constants(*, model_dim, topk, npes, max_tok, experts, BM,
     _recv_cap = npes * max_tok if recv_cap is None else int(recv_cap)
     _row_nbytes = stage2_p2p_row_nbytes(model_dim, p2p_quant_type)
     _comb_inp_nbytes = max_tok * topk * _row_nbytes if comb_inp_nbytes is None else int(comb_inp_nbytes)
-    # Closest to the ABI: EP8 Kimi-K3 (top-16) at MTPR 32768, 1,946,157,056 bytes (9.4% below; pinned by
-    # test_large_m_buffers_fit_32bit_offsets).
+    # Closest to the ABI: EP8 Kimi-K3 (top-16) at MTPR 32768 (test_large_m_buffers_fit_32bit_offsets).
     if not 0 < _comb_inp_nbytes < _BUFFER_OFFSET_ABI_BYTES:
         raise ValueError("MegaMoE v2 stage2 P2P buffer exceeds the 32-bit buffer-resource ABI")
     return {

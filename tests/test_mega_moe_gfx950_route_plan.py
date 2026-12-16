@@ -880,7 +880,7 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
         spec = dict(s2_spec)
         assert spec["comb_inp_nbytes"] < 1 << 31, (layout, mtpr)
         if layout == "k3" and mtpr == MAX_MTPR_CLASS:
-            # The closest to the ABI of any layout: 9.4% below 2^31 (derive_stage2_emit_constants).
+            # The closest to the ABI of any layout (derive_stage2_emit_constants).
             assert spec["comb_inp_nbytes"] == 1_946_157_056
         assert world_size * mtpr <= 1 << 24, (layout, mtpr)
         k1, k2 = config.fused_stage1, config.fused_stage2
@@ -1852,8 +1852,8 @@ def test_routed_instance_routes(layout, quant, mtpr):
                 ROUTE_LARGE_M,
                 mtpr,
             )
-    # Without max_tokens: main's staged route, except on a fused_only plan (EP8 Kimi-K3, built without the staged
-    # route's operator, dispatch workspace and GEMM1 output), where it is a call of the instance capacity.
+    # Without max_tokens: the staged route, except on a fused_only plan (EP8 Kimi-K3, staged route not built), where
+    # it is a call of the instance capacity.
     if plan.fused_only:
         assert moe.comb_op is None and moe._s1_op is None
         assert moe._route(1, None) == moe._route(1, mtpr)
