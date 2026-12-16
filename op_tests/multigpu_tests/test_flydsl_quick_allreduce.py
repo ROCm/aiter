@@ -7,7 +7,13 @@
 kernels, and ``bench`` compares them with aiter's HIP quick all-reduce.
 
 **verify** covers what production dispatch can run on this host, and each
-sweep ends in a markdown table:
+sweep ends in a markdown table. The default run (what CI runs) starts ONE
+process group per world size, in which every engine is built in turn
+(``_ci_rank``). It runs the shipping rows below with their coverage, edge-input,
+divisor and run-ahead checks, the fused shipped walk and the fused host checks.
+``--full`` adds the sweeps that need a group of their own: zero bytes, transport,
+hier_local, hier_forced, lamport_finegrained, production dispatch (plain, and
+with one rank skewed), first call in capture, and the other fused sweeps.
 
 * ``test_quick_allreduce`` -- the shipping configuration (codecs and
   super-tile left to the per-world defaults and ladders, as production dispatch
@@ -144,8 +150,23 @@ The kernels see a flat payload, so the derived shapes use one width, 4096,
 whose rows land exactly on every policy and ladder boundary.
 FlyQuickAllReduce runs on gfx942/gfx950 at TP in {2, 4, 8}; ``main()`` fails on
 an unsupported arch, and on a world size that is named with ``--tp`` but has
-fewer GPUs than ranks. The default sweep skips the world sizes that do not fit,
-and fails if none does.
+fewer GPUs than ranks. ``--full`` skips the world sizes that do not fit, and
+fails if none does.
+
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE world size, the largest
+of {2, 4, 8} that fits (8 on an 8-GPU gfx9 machine), and bf16, the only dtype,
+in one process group: the shipping and fused shipped rows described under
+**verify**, at that world size. Rows pinned to another world size (e.g. the TP8
+divisor rows) run only when that world size does. ``--full`` runs every world
+size in {2, 4, 8} that fits on the visible GPUs, and every sweep, with one
+process group per engine. ``--tp`` names world sizes instead. ``--extended`` is
+separate and adds to the default run.
+
+    python3 test_flydsl_quick_allreduce.py              # TP8, bf16
+    python3 test_flydsl_quick_allreduce.py --full       # TP 2, 4, 8
+    python3 test_flydsl_quick_allreduce.py --tp 4 -a mesh --operation ar
 """
 
 from __future__ import annotations
@@ -185,7 +206,12 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.test_common import benchmark, checkAllclose
+from aiter.test_common import (
+    add_multigpu_args,
+    benchmark,
+    checkAllclose,
+    resolve_multigpu_args,
+)
 
 set_start_method("spawn", force=True)
 
@@ -1210,8 +1236,12 @@ def _run_rank(
     cases: list[tuple],
     timing: tuple[int, int],
     window: tuple[int, int] | None = None,
+    own_dist: bool = True,
 ) -> list[dict]:
     """One rank of one verify spawn: build the engine, then run every case.
+
+    With *own_dist* False the process group is already up (``_ci_rank``): the
+    engine is closed at the end, the group is left alone.
 
     A case is ``(tokens, hidden, fill, time_it)``, with an optional fifth
     element: the ``divisor`` its all-reduces pass. The engine is built once, so
@@ -1224,7 +1254,9 @@ def _run_rank(
 
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
-    tp_group = _init_dist(rank, tp, init_method, hip=False)
+    tp_group = (
+        _init_dist(rank, tp, init_method, hip=False) if own_dist else get_tp_group()
+    )
     # FlyQuickAllReduce exchanges IPC metadata over the gloo group; NCCL stays
     # for the fp32 reference all-reduce.
     gloo = tp_group.cpu_group
@@ -1319,7 +1351,12 @@ def _run_rank(
             del inp, out, ref
             torch.cuda.empty_cache()
     finally:
-        _teardown([fly], gloo)
+        if own_dist:
+            _teardown([fly], gloo)
+        else:
+            torch.cuda.synchronize()
+            dist.barrier(group=gloo)
+            fly.close()
     return rows
 
 
@@ -1717,6 +1754,8 @@ def _register(key: tuple, case: tuple) -> None:
 def _result(key: tuple, case: tuple) -> list[dict]:
     """Per-rank rows for *case*, spawning *key*'s engine on first use."""
     if key not in _RESULTS:
+        _ensure_ci()
+    if key not in _RESULTS:
         cases = _CASES[key]
         kw = dict(key[1])
         if "algorithms" in kw:
@@ -1749,6 +1788,103 @@ def _result(key: tuple, case: tuple) -> list[dict]:
             c: [rank_rows[i] for rank_rows in ranks] for i, c in enumerate(cases)
         }
     return _RESULTS[key][case]
+
+
+# Set by ``main()`` for the default run: ``(tps, algorithms, operation)``.
+# ``_ensure_ci`` then runs every engine of the run in one process group per
+# world size. None under --full, where every key has its own spawn.
+_CI_SPEC: tuple | None = None
+_CI_DONE = False
+
+
+def _ci_rank(
+    rank: int,
+    tp: int,
+    init_method: str,
+    plain_jobs: list[tuple],
+    fused_jobs: list[tuple],
+    timing: tuple[int, int],
+):
+    """One rank of the default run's only process group: every plain engine of
+    *plain_jobs* (``(engine_kw, cases, window)``), then every fused one of
+    *fused_jobs* (``(cases, kwargs)``), built and closed in turn.
+
+    The group is aiter.dist's, as ``_run_rank`` has it. Returns the rows of each
+    job, in order: ``(plain, fused)``.
+    """
+    _init_dist(rank, tp, init_method, hip=False)
+    plain, fused = [], []
+    try:
+        for engine_kw, cases, window in plain_jobs:
+            plain.append(
+                _run_rank(
+                    rank, tp, init_method, engine_kw, cases, timing, window, False
+                )
+            )
+        for cases, kwargs in fused_jobs:
+            fused.append(
+                _run_rank_fused(rank, tp, init_method, cases, own_dist=False, **kwargs)
+            )
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+    return plain, fused
+
+
+def _fused_shipped_jobs(tp: int, algos) -> list[tuple]:
+    """``(key, cases, kwargs)`` of the fused shipped walks, as
+    ``test_quick_allreduce_rmsnorm_shipped`` batches them."""
+    jobs = []
+    for algorithm in algos:
+        walk = _shipped_cases(tp, algorithm)
+        if walk:
+            kwargs = {"algorithm": algorithm, "unfused": True, "mxfp4": True}
+            jobs.append(((tp, "shipped", algorithm), [w[:4] for w in walk], kwargs))
+    return jobs
+
+
+def _ensure_ci() -> None:
+    """Run every engine of the default run in one process group per world size,
+    and fill the caches its tables read (``_RESULTS``, ``_FUSED_BATCH_CACHE``).
+    The plain engines are the keys registered so far; the fused ones are the
+    shipped walks."""
+    global _CI_DONE
+    if _CI_SPEC is None or _CI_DONE:
+        return
+    _CI_DONE = True
+    tps, algos, operation = _CI_SPEC
+    for tp in tps:
+        plain = [
+            (key, _with_handshake(dict(key[1])), cases)
+            for key, cases in _CASES.items()
+            if key[0] == tp and "algorithms" not in dict(key[1])
+        ]
+        fused = []
+        if operation in (None, "ar_rmsnorm"):
+            fused = _fused_shipped_jobs(tp, [a for a in algos if a in FUSED_ALGORITHMS])
+        if not plain and not fused:
+            continue
+        ranks = _spawn(
+            _ci_rank,
+            tp,
+            plain_jobs=[(kw, cases, _WINDOWS.get(key)) for key, kw, cases in plain],
+            fused_jobs=[
+                (
+                    cases,
+                    {"codecs": (None, None), "solo": False, "eps": RMS_EPS, **kwargs},
+                )
+                for _key_, cases, kwargs in fused
+            ],
+            timing=_TIMING,
+        )
+        for i, (key, _kw, cases) in enumerate(plain):
+            _RESULTS[key] = {
+                c: [rank[0][i][j] for rank in ranks] for j, c in enumerate(cases)
+            }
+        for i, (key, cases, _kwargs) in enumerate(fused):
+            _FUSED_BATCH_CACHE[key] = {
+                c: [rank[1][i][j] for rank in ranks] for j, c in enumerate(cases)
+            }
 
 
 def _dispatch_ranks(tp: int, skewed: bool = False) -> list[dict]:
@@ -2622,8 +2758,12 @@ def _run_rank_fused(
     eps: float = 1e-6,
     unfused: bool = False,
     mxfp4: bool = False,
+    own_dist: bool = True,
 ) -> list[dict]:
     """One rank of a fused run, over every case in one spawn.
+
+    With *own_dist* False the process group is already up (``_ci_rank``): the
+    engines are closed at the end, the group is left alone.
 
     Every case rides a single engine object and a single process, as the plain
     worker above does. That is not only startup cost: each fused engine holds an
@@ -2662,13 +2802,14 @@ def _run_rank_fused(
 
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
-    dist.init_process_group(
-        backend="nccl",
-        init_method=init_method,
-        world_size=tp,
-        rank=rank,
-        device_id=device,
-    )
+    if own_dist:
+        dist.init_process_group(
+            backend="nccl",
+            init_method=init_method,
+            world_size=tp,
+            rank=rank,
+            device_id=device,
+        )
     gloo = dist.new_group(backend="gloo")
     rs_codec, ag_codec = codecs
 
@@ -2887,7 +3028,8 @@ def _run_rank_fused(
     finally:
         for e in engines:
             e.close()
-        dist.destroy_process_group()
+        if own_dist:
+            dist.destroy_process_group()
     return rows
 
 
@@ -2961,6 +3103,8 @@ def _fused_batch(key: tuple, cases: list[tuple], **spawn_kwargs) -> dict:
     engine's IPC inboxes are large, and a pool per test leaves the previous
     one's still resident when the next allocates.
     """
+    if key not in _FUSED_BATCH_CACHE:
+        _ensure_ci()
     if key not in _FUSED_BATCH_CACHE:
         ranks = _spawn_fused(key[0], cases, **spawn_kwargs)
         _FUSED_BATCH_CACHE[key] = {
@@ -4650,7 +4794,7 @@ def _verify(args, tps, algos, dts, link) -> None:
     transport = [
         (tp, algorithm, *shape, None, None)
         for (tp, algorithm), (payloads, window) in plans.items()
-        if window is not None
+        if window is not None and args.full
         for shape in [SUB_TILE_SHAPE] + [(n // _ROW_BYTES, HIDDEN) for n in payloads]
     ]
     if args.extended:
@@ -4663,7 +4807,7 @@ def _verify(args, tps, algos, dts, link) -> None:
     # Every pairing of the hierarchical schedule's local laps, where the GPUs
     # split into two groups and production runs the hierarchical schedule.
     hier_local = []
-    if "hier" in algos:
+    if "hier" in algos and args.full:
         for tp in tps:
             if not _ships(tp, "hier", link):
                 continue
@@ -4686,7 +4830,7 @@ def _verify(args, tps, algos, dts, link) -> None:
         )
     # Elsewhere, a minimal sweep with the split forced.
     hier_forced = []
-    if "hier" in algos:
+    if "hier" in algos and args.full:
         hier_forced = [
             case
             for case in FORCED_HIER_CASES
@@ -4701,7 +4845,8 @@ def _verify(args, tps, algos, dts, link) -> None:
     lamport_fg = [
         c
         for c in LAMPORT_FINEGRAINED_CASES
-        if c[0] in tps
+        if args.full
+        and c[0] in tps
         and "mesh" in algos
         and not (c[2] is None and link == LAMPORT_FINEGRAINED_LINK)
     ]
@@ -4749,7 +4894,7 @@ def _verify(args, tps, algos, dts, link) -> None:
         [
             test_quick_allreduce_zero_bytes(tp, algorithm, "ar")
             for tp, algorithm in itertools.product(tps, algos)
-            if _ships(tp, algorithm, link)
+            if args.full and _ships(tp, algorithm, link)
         ],
     )
     _summarize(
@@ -4792,6 +4937,8 @@ def _verify(args, tps, algos, dts, link) -> None:
         "flydsl quick allreduce lamport on a fine-grained inbox (late re-arm)",
         [test_quick_allreduce_lamport_finegrained(*case) for case in lamport_fg],
     )
+    if not args.full:
+        return
     os.environ["AITER_QUICK_REDUCE_QUANTIZATION"] = HIP_QR_REGIME
     aiter.qr_max_size()
     _summarize(
@@ -4808,9 +4955,11 @@ def _verify(args, tps, algos, dts, link) -> None:
     )
 
 
-def _verify_fused(tps, algos, extended: bool) -> None:
+def _verify_fused(tps, algos, extended: bool, full: bool) -> None:
     """The fused (all-reduce + residual add + RMSNorm) verify sweeps. The
-    mesh-only rows need the mesh among the requested schedules."""
+    mesh-only rows need the mesh among the requested schedules. The default run
+    takes the shipped walk and the host-side checks; the other sweeps start
+    their own process groups and run with *full*."""
     algos = [a for a in algos if a in FUSED_ALGORITHMS]
     pad = [c for c in _FUSED_PAD_CASES if c[0] in tps]
     pad_exact = [c for c in _FUSED_PAD_EXACT_CASES if c[0] in tps]
@@ -4822,6 +4971,12 @@ def _verify_fused(tps, algos, extended: bool) -> None:
             for tp, algorithm in itertools.product(tps, algos)
         ],
     )
+    _summarize(
+        "flydsl quick allreduce rmsnorm host-side geometry checks",
+        [test_quick_allreduce_host_checks(check) for check in _HOST_CHECKS],
+    )
+    if not full:
+        return
     _summarize(
         "flydsl quick allreduce rmsnorm padded width (fp16 wire, bit-exact)",
         [
@@ -4912,10 +5067,6 @@ def _verify_fused(tps, algos, extended: bool) -> None:
     _summarize(
         "flydsl quick allreduce rmsnorm first call in capture",
         [test_quick_allreduce_rmsnorm_first_call_in_capture(tp) for tp in tps],
-    )
-    _summarize(
-        "flydsl quick allreduce rmsnorm host-side geometry checks",
-        [test_quick_allreduce_host_checks(check) for check in _HOST_CHECKS],
     )
 
 
@@ -5718,22 +5869,14 @@ def main():
         formatter_class=argparse.RawTextHelpFormatter,
         description=__doc__,
     )
-    parser.add_argument(
-        "-d",
-        "--dtype",
-        type=dtypes.str2Dtype,
-        nargs="*",
-        default=[dtypes.d_dtypes["bf16"]],
-        help="Payload dtype (bf16 only).\n    e.g.: -d bf16",
-    )
-    parser.add_argument(
-        "--tp",
-        type=int,
-        nargs="*",
-        default=None,
-        help="World sizes to sweep (2, 4, 8). Default all, skipping sizes with\n"
-        "fewer visible GPUs. A size that is named but cannot run is an error.\n"
-        "    e.g.: --tp 8",
+    # --tp, -d/--dtype (bf16 only) and --full. A world size that is named but
+    # cannot run is an error.
+    add_multigpu_args(
+        parser,
+        tp_choices=SUPPORTED_WORLDS,
+        dtypes=("bf16",),
+        tp_flags=("--tp",),
+        dtype_flags=("-d", "--dtype"),
     )
     parser.add_argument(
         "-a",
@@ -5749,7 +5892,7 @@ def main():
         type=dtypes.str2tuple,
         nargs="*",
         default=None,
-        help="(tokens, hidden) pairs for the shipping sweep, at every TP.\n"
+        help="(tokens, hidden) pairs for the shipping sweep, at each TP run.\n"
         "Default: derived from the dispatch policy, one payload per kernel\n"
         "production selects on this host.\n"
         "    e.g.: -s 512,5120 9216,5120",
@@ -5826,16 +5969,16 @@ def main():
     _BASELINES = args.baselines
     _HANDSHAKE = args.handshake
 
+    # The default run takes one world size (the largest that fits), --full every
+    # supported one that fits, and --tp the ones named.
+    tps, dts = resolve_multigpu_args(args, n_gpu=n_gpu)
     tps = fab.select_world_sizes(
-        args.tp or list(SUPPORTED_WORLDS),
+        args.tp or tps,
         explicit=bool(args.tp),
         n_gpu=n_gpu,
         supported=SUPPORTED_WORLDS,
     )
     algos = args.algorithm
-    dts = [d for d in args.dtype if d == dtypes.bf16]
-    if len(dts) != len(args.dtype):
-        aiter.logger.warning("FlyQuickAllReduce payload is bf16; skipping others")
 
     if args.mnk is not None:
         for mnk in args.mnk:
@@ -5853,10 +5996,13 @@ def main():
             aiter.qr_max_size()
             _bench(args, tps, algos, link)
     else:
+        global _CI_SPEC
+        if not args.full:
+            _CI_SPEC = (tps, algos, args.operation)
         if args.operation in (None, "ar"):
             _verify(args, tps, algos, dts, link)
         if args.operation in (None, "ar_rmsnorm"):
-            _verify_fused(tps, algos, args.extended)
+            _verify_fused(tps, algos, args.extended, args.full)
 
     if _FAILURES:
         raise SystemExit(
