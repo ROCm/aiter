@@ -346,9 +346,11 @@ def _legacy_row_rejection(p, row) -> RowRejection | None:
         and kn1.startswith("flydsl_moe1_")
         else None
     )
+    # No kernel name: this table spells fused-quant rows with an "_fp8" suffix the
+    # legacy table lacks, and both paths log alike.
     if layout_mismatch:
         return RowRejection(
-            f"[fused_moe] discarding tuned config {kn1!r} for {p.log_keys()}: "
+            f"[fused_moe] discarding FlyDSL tuned config for {p.log_keys()}: "
             f"{layout_mismatch}; using default heuristics"
         )
     if p.extras.get("disable_inline_sort") and inline:

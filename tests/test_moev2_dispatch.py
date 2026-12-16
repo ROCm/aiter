@@ -3153,6 +3153,25 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
         assert any(reason in m for _, m in res.logs), row
 
 
+def test_flydsl_layout_check_leaves_gfx942_a8w4_stage1_to_its_input_check():
+    from aiter.moev2.segments.flydsl import _flydsl_stage1_layout_mismatch
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    layouts = list(itertools.product(GateMode, (None, False, True)))
+    for gate_mode, gate_up_interleave in layouts:
+        assert (
+            _flydsl_stage1_layout_mismatch(
+                "flydsl_moe1_afp8_wfp4_bf16_t16x128x128_g942_kw2",
+                gate_mode,
+                gate_up_interleave,
+            )
+            is None
+        ), (gate_mode, gate_up_interleave)
+    gui = "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w2_gui"
+    assert _flydsl_stage1_layout_mismatch(gui, GateMode.INTERLEAVE, True) is None
+    assert _flydsl_stage1_layout_mismatch(gui, GateMode.SEPARATED, None)
+
+
 def test_consistency_flags_come_from_the_boundaries(monkeypatch):
     """`fuse_quant`, `skip_inter_quant` and `output_aux` are read off the plan's
     boundaries (`resolver.boundary_flags`): an Opus layout GEMM2 reads the v2 layout,
@@ -3173,18 +3192,21 @@ def test_consistency_flags_come_from_the_boundaries(monkeypatch):
         **opus,
         "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w2_gui_fp8",
     }
+    # FlyDSL's "_gui" stage 1 reads interleaved gate/up only.
+    interleaved = _a8w4_problem(**_interleaved())
     for row, gemm1 in ((opus, "opus.gemm1"), (flydsl, "flydsl.gemm1_q")):
-        res = resolve(_a8w4_problem(), row)
+        p = interleaved if gemm1.startswith("flydsl") else _a8w4_problem()
+        res = resolve(p, row)
         assert res.plan.structure()[0][2:] == (gemm1, "opus.gemm2")
         inter = res.plan.boundaries[2]
         assert (inter.rows, inter.scales) == ("expert_sorted", "v2")
         m = res.metadata
         assert m.skip_inter_quant and m.fuse_quant == "fp8" and m.output_aux is False
         not_layout = {**row, "kernelName2": opus["kernelName2"].replace("_layout", "")}
-        m = resolve(_a8w4_problem(), not_layout).metadata
+        m = resolve(p, not_layout).metadata
         assert not m.skip_inter_quant and m.fuse_quant == "fp8"
     plain = {**flydsl, "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w2_gui"}
-    assert "the chosen kernels disagree" in resolve(_a8w4_problem(), plain).declined
+    assert "the chosen kernels disagree" in resolve(interleaved, plain).declined
     # The scatter epilog reads the auxiliary sort.
     scatter = {
         "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t128x256x256_bnt0_gui_fp8",
@@ -3192,7 +3214,7 @@ def test_consistency_flags_come_from_the_boundaries(monkeypatch):
         "block_m": 128,
         "ksplit": 0,
     }
-    res = resolve(_a8w4_problem(), scatter)
+    res = resolve(interleaved, scatter)
     assert res.plan.structure()[0][-1] == "flydsl_layout.gemm2_scatter"
     m = res.metadata
     assert m.output_aux == "opus" and m.skip_inter_quant and m.fuse_quant == "fp8"
@@ -3389,7 +3411,7 @@ def test_chosen_kernels_must_agree_on_boundaries(monkeypatch):
             "ksplit": 0,
         },
     )
-    res = resolver.resolve(_a8w4_problem(), a8w4.SEGMENTS)
+    res = resolver.resolve(_a8w4_problem(**_interleaved()), a8w4.SEGMENTS)
     assert res.plan.structure()[0][-1] == "flydsl_layout.gemm2"
     assert boundary(res.plan, "inter").fmt.dtype == dtypes.fp8
 
@@ -5742,7 +5764,9 @@ def test_doweight_resolves_tuned_flydsl_and_opus_rows(monkeypatch):
         "Nswizzle0_Quant3_MulRoutedWeight1_FP4X2_FP4X2_B16"
     )
     a4w4_p = _mx_problem(dtypes.fp4x2, dtypes.fp4x2, doweight=True, is_shuffled=True)
-    a8w4_p = _a8w4(ActivationType.Silu, doweight=True, is_shuffled=True)
+    a8w4_p = _a8w4(
+        ActivationType.Silu, doweight=True, is_shuffled=True, **_interleaved()
+    )
     cases = (
         (a4w4, a4w4_p, row(32, fp4, "flydsl_moe2_afp4_wfp4_bf16_t32x256x256_atomic")),
         (a4w4, a4w4_p, row(32, fp4 + "_fp4", "flydsl_moe2_afp4_wfp4_bf16_t32x128x256_atomic_bnt2")),
@@ -6418,7 +6442,10 @@ def test_cktile_param_space_lists_the_split_k_branch_without_gate_up_interleave(
 
     gemm1 = ck_tile.CktileGemm1()
     standard = _variant_kwargs("standard", ActivationType.Swiglu)
-    assert gemm1.param_space(_a8w4(**standard)) == ()  # FlyDSL's default takes it
+    # FlyDSL's fp8 stage 1 reads interleaved gate/up only, so CK-Tile takes this layout.
+    assert gemm1.param_space(_a8w4(**standard)) == (
+        Params(block_m=16, kernel=kernel_names.CKTILE_ALIAS, ksplit=0),
+    )
     interleave_gate = {**_interleaved(), "gate_up_interleave": False}
     tiers = ((64, 16), (2047, 16), (2048, 32), (16383, 32), (16384, 64), (20000, 64))
     for token, block_m in tiers:
