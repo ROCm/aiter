@@ -351,9 +351,7 @@ if PREBUILD_KERNELS != 0:
             req_md_names = [
                 "mha_varlen_fwd_bf16_nlogits_nbias_mask_nlse_ndropout_nskip_nqscale",
                 "mha_varlen_fwd_bf16_nlogits_nbias_nmask_lse_ndropout_nskip_nqscale",
-                "mha_varlen_fwd_bf16_nlogits_nbias_mask_nlse_ndropout_skip_nqscale",
-                "mha_varlen_fwd_bf16_nlogits_nbias_mask_lse_ndropout_skip_nqscale",
-                "mha_varlen_fwd_bf16_nlogits_nbias_nmask_lse_ndropout_skip_nqscale",
+                "mha_varlen_fwd_bf16_nlogits_nbias_mask_lse_ndropout_nskip_nqscale",
                 "mha_varlen_fwd_bf16_nlogits_nbias_nmask_nlse_ndropout_nskip_nqscale",
             ]
             variants = get_mha_varlen_prebuild_variants_by_names(req_md_names, ck_dir)
@@ -422,7 +420,7 @@ if PREBUILD_KERNELS != 0:
         # --- FlyDSL AOT pre-compilation (MoE and MegaMoE, before CK) ---
         # The tuned GEMM tables are not replayed here: the runtime builds the
         # FlyDSL kernels of a GEMM shape on the device, the first time a
-        # process looks the shape up (aiter/ops/flydsl/aot_warm_up.py).
+        # process looks the shape up (aiter/aot/flydsl/aot_warm_up.py).
         # AITER_FLYDSL_AOT_PREBUILD_GEMM=1 replays them here too.
         if not IS_WINDOWS:
             _prev_aot_import = os.environ.get("AITER_AOT_IMPORT")

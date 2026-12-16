@@ -155,6 +155,7 @@ def test_problem_round_trips_through_the_legacy_key():
         {"is_ep": True, "has_activation_scales": True},
         {"has_activation_scales": True, "_has_input_activation_scales": True},
         {"_exclude_mxmoe": True},
+        {"_exclude_flydsl_blockscale": True},
         {"is_shuffled": False},
         {"is_shuffled": True, "opus_weights_shuffled": False},
         {"config_file": "/tmp/t.csv", "_disable_inline_sort": True},
@@ -3226,7 +3227,11 @@ def test_gfx942_mxfp8_asm_rows_as_legacy(monkeypatch):
     assert resolver._gfx942_mxfp8_asm_unsupported(p, {**row, "run_1stage": 0}) == ""
 
 
-def test_stage2_fp8_rows_replace_the_main_row_as_legacy(monkeypatch):
+STAGE2_FP8_ROW_SWITCHES = ("AITER_FLYDSL_STAGE2_FP8", "AITER_MXFP4_INTERMEDIATE")
+
+
+@pytest.mark.parametrize("switch", STAGE2_FP8_ROW_SWITCHES)
+def test_stage2_fp8_rows_replace_the_main_row_as_legacy(monkeypatch, switch):
     p = _problem(token=131072)
     keys = p.log_keys()
     exact = keys[:7] + (str(p.activation.activation),) + keys[8:]
@@ -3237,13 +3242,14 @@ def test_stage2_fp8_rows_replace_the_main_row_as_legacy(monkeypatch):
     main, fp8 = {"kernelName1": "main"}, {"kernelName1": "fp8"}
 
     def select(primary, fp8_primary, env="1", problem=p):
-        monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", env)
+        for name in STAGE2_FP8_ROW_SWITCHES:
+            monkeypatch.setenv(name, env if name == switch else "0")
         monkeypatch.setattr(tuned, "table_for", lambda problem: (primary, {}))
         monkeypatch.setattr(tuned, "stage2_fp8_table", lambda: (fp8_primary, {}))
         logs = []
         return resolver.select_row(problem, logs), logs
 
-    line = f"[fused_moe] AITER_FLYDSL_STAGE2_FP8=1: using the stage2 FP8 row for {keys}"
+    line = f"[fused_moe] {switch}=1: using the stage2 FP8 row for {keys}"
     assert select({at(131072): main}, {at(131072): fp8}) == (
         fp8,
         [(logging.INFO, line)],
@@ -4014,6 +4020,27 @@ def test_fhmoe_leaves_calls_with_a_registered_presort_to_legacy(monkeypatch):
     monkeypatch.delenv("AITER_ONLINE_TUNE")
     monkeypatch.setattr(fhmoe, "get_gfx_runtime", lambda: "gfx942")
     assert fhmoe.why_not(call) == "arch gfx942"
+
+
+def test_a_whole_graph_request_carries_the_output_buffer_like_legacy(monkeypatch):
+    from aiter import fused_moe_registry
+    from aiter.moev2.migration import a8w8_pt, local
+
+    seen = []
+
+    def implementation(request, config):
+        seen.append(request.output)
+        return torch.zeros(2, 64, dtype=dtypes.bf16)
+
+    monkeypatch.setitem(fused_moe_registry._IMPLEMENTATIONS, "fake", implementation)
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(local, "get_cu_num", lambda: 256)
+    row = {"kernelName1": "impl__fake__cfg", "kernelName2": "", "block_m": 32}
+    monkeypatch.setattr(tuned, "lookup", lambda problem: row)
+    call = _per_tensor_op_call()
+    call["output"] = torch.empty(2, 64, dtype=dtypes.bf16)
+    assert a8w8_pt.PATH.run(call) is call["output"]
+    assert len(seen) == 1 and seen[0] is call["output"]
 
 
 def test_shape_helpers_moved_verbatim():
