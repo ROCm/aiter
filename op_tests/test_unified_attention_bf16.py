@@ -2160,6 +2160,12 @@ def test_varlen_optimized_graph_replay_follows_new_lengths(kv, route_spy):
 FP8_K_SCALE, FP8_V_SCALE = 0.37, 1.9
 
 
+def _fp8_code(value, scale):
+    """The E4M3 byte ``_fp8_kv`` stores for ``value`` quantized at ``scale``."""
+    quantized = torch.tensor([value / scale]).to(torch.float8_e4m3fn)
+    return int(quantized.view(torch.uint8).item())
+
+
 def _fp8_kv(k, v, k_scale=FP8_K_SCALE, v_scale=FP8_V_SCALE):
     """(k8, v8, k_descale, v_descale, k_ref, v_ref): the cache quantized with
     per-tensor scales, vLLM-style [1] descales, and the FP32 cache it encodes."""
@@ -3035,3 +3041,226 @@ def test_fp8_kv_zero_queries_with_a_positive_k_descale(route_spy):
     )
     assert route_spy == ["uniform"]
     _check(out, _reference(q, k_ref, v_ref, used, table))
+
+
+def _dead_cache_rows(k, seqused_k, table):
+    """Boolean [pages, page] of the cache rows no live token addresses.
+
+    Sequences may share a page, so the live set is a union rather than a
+    partition: a row is dead only if nothing reaches it."""
+    page = k.shape[1]
+    live = torch.zeros(k.shape[0], page, dtype=torch.bool, device=k.device)
+    for b, ctx in enumerate(seqused_k.tolist()):
+        if ctx == 0:
+            continue
+        tokens = torch.arange(ctx, device=k.device)
+        live[table[b, tokens // page].long(), tokens % page] = True
+    return ~live
+
+
+def _poison_dead_rows(k, v, seqused_k, table):
+    """Write NaN over every cache row no live token addresses, in place.
+
+    E4M3 holds NaN as 0xFF, so an FP8 cache is poisoned through a uint8 view;
+    a BF16 cache takes the float. Both caches keep their live rows."""
+    dead = _dead_cache_rows(k, seqused_k, table)
+    for cache in (k, v):
+        if cache.dtype == torch.float8_e4m3fn:
+            cache.view(torch.uint8)[dead] = 0xFF
+        else:
+            cache[dead] = float("nan")
+
+
+# (page, query lengths, KV lengths, window, route) per route that reads the
+# cache. Every context ends mid-page, so each sequence's last page carries
+# unread rows next to the ones it needs.
+PADDING_CASES = {
+    "uniform": (64, (1,) * 15, SKEWED, (-1, -1), "uniform"),
+    "window": (64, (8,) * 4, (54000, 4097, 129, 300), WINDOW, "window"),
+    "varlen": (64,) + RAGGED["mixed-decode"] + ((-1, -1), "varlen"),
+    # 8191, not 8192: a context that is a whole number of tiles has no row
+    # past it in its last tile, so it cannot see the tail being read.
+    "optimized": (128, (8191,), (8191,), (-1, -1), "optimized"),
+}
+
+
+@pytest.mark.parametrize("kv", ["bf16", "fp8"])
+@pytest.mark.parametrize("case", list(PADDING_CASES), ids=list(PADDING_CASES))
+def test_cache_rows_no_token_addresses_are_never_read(kv, case, route_spy):
+    """NaN in every unread cache row must not reach the output.
+
+    The kernels read whole tiles, so the last tile of a context runs past it,
+    and the block table hands out whole pages whether or not a sequence fills
+    them. Nothing masks V after the fact: a masked key contributes probability
+    zero, and zero times a NaN value is NaN, so the tail has to be excluded by
+    the load itself. Both kernels do that by bounding the tile's buffer
+    descriptor at the context, which makes the rows past it read as zero. This
+    pins that: the whole dead set of the cache -- the tail of each last page,
+    the pages a short sequence never reaches and the physical page the table
+    never hands out -- is NaN, and the answer is still the reference."""
+    page, query_lengths, lengths, window, route = PADDING_CASES[case]
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    if route == "optimized" and cus != 256:
+        route = "varlen"
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, lengths, page)
+    descales = {}
+    if kv == "fp8":
+        k, v, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+        descales = {"k_descale": k_descale, "v_descale": v_descale}
+    else:
+        k_ref, v_ref = k, v
+    # The reference reads live rows only, and takes its copy before the poison.
+    ref = _reference(
+        q,
+        k_ref,
+        v_ref,
+        used,
+        table,
+        cu_seqlens_q=cu.cpu(),
+        window=0 if window == (-1, -1) else window[0] + 1,
+    )
+    _poison_dead_rows(k, v, used, table)
+    _call(
+        q,
+        k,
+        v,
+        out,
+        cu,
+        used,
+        table,
+        qlen=max(query_lengths),
+        backend="flydsl",
+        window_size=window,
+        **descales,
+    )
+    assert route_spy == [route]
+    assert not out.isnan().any(), "a dead cache row reached the output"
+    _check(out, ref, seqused_k=used, cu_seqlens_q=cu)
+
+
+@pytest.mark.parametrize("kv", ["bf16", "fp8"])
+@pytest.mark.parametrize(
+    "window", [pytest.param((-1, -1), id="full"), pytest.param(WINDOW, id="swa")]
+)
+def test_sequence_with_no_keys_beside_live_ones(kv, window, route_spy):
+    """A sequence can own query rows and no keys at all.
+
+    Its softmax then has no terms, so the denominator is zero and the row's
+    output is a 0/0 away from NaN. The kernels own those rows -- unlike the
+    wholly empty batch, which the router answers from the contract -- so they
+    must store zeros for them and leave the live sequences beside them alone.
+    """
+    query_lengths, lengths = (3, 5, 2), (0, 4096, 7)
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, lengths, 64)
+    descales = {}
+    if kv == "fp8":
+        k, v, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k, v)
+        descales = {"k_descale": k_descale, "v_descale": v_descale}
+    else:
+        k_ref, v_ref = k, v
+    _call(
+        q,
+        k,
+        v,
+        out,
+        cu,
+        used,
+        table,
+        qlen=max(query_lengths),
+        backend="flydsl",
+        window_size=window,
+        **descales,
+    )
+    assert route_spy == ["window" if window != (-1, -1) else "varlen"]
+    ref = _reference(
+        q,
+        k_ref,
+        v_ref,
+        used,
+        table,
+        cu_seqlens_q=cu.cpu(),
+        window=0 if window == (-1, -1) else window[0] + 1,
+    )
+    assert not out.isnan().any(), "a row with no keys divided by its empty sum"
+    empty = out[: query_lengths[0]]
+    assert (empty == 0).all(), "a row with no keys kept something in its output"
+    _check(out, ref)
+
+
+@pytest.mark.parametrize("kv", ["bf16", "fp8"])
+def test_pages_past_the_4gib_mark(kv, route_spy):
+    """A page base is 64-bit, so a cache over 4 GiB reaches its far pages.
+
+    An FP8 cache holds twice the tokens of a BF16 one for the same bytes, which
+    is the point of this feature, so a per-layer pool crossing 4 GiB is the
+    ordinary case rather than a corner. A page base truncated to 32 bits would
+    wrap into the near end of the cache and read real but wrong keys, which no
+    other case here can see: every other cache in this file is small enough
+    that the two agree.
+
+    Every page below the live ones carries a decoy, so the test does not rely
+    on whatever the allocator left there and does not depend on where a
+    truncated base lands: K zero makes attention uniform and V constant makes
+    a wrapped answer exactly 4.0, against live rows near zero. K and V wrap to
+    different offsets, since their rows are different widths.
+    """
+    dev, page, ctx = "cuda", 128, 8192
+    dtype = torch.float8_e4m3fn if kv == "fp8" else torch.bfloat16
+    elem = 1 if kv == "fp8" else 2
+    live_pages = ctx // page
+    # The first live page starts past 4 GiB of the narrower V cache, so every
+    # page base this call forms -- K's and V's -- needs more than 32 bits.
+    first_live = -(-(2**32) // (page * HKV * DV * elem))
+    pages = first_live + live_pages
+    need = pages * page * HKV * (D + DV) * elem
+    # Against free device memory, not the allocator's pool, so the reserve this
+    # test returns at the end is counted.
+    release_flydsl_resources()
+    torch.cuda.empty_cache()
+    free = torch.cuda.mem_get_info(torch.cuda.current_device())[0]
+    if free < need + (2 << 30):
+        pytest.skip(f"needs {need / 2**30:.1f} GiB of cache, {free / 2**30:.1f} free")
+
+    torch.manual_seed(0)
+    k_live = torch.randn(live_pages, page, HKV, D, device=dev).bfloat16()
+    v_live = torch.randn(live_pages, page, HKV, DV, device=dev).bfloat16()
+    descales = {}
+    if kv == "fp8":
+        k_live, v_live, k_descale, v_descale, k_ref, v_ref = _fp8_kv(k_live, v_live)
+        descales = {"k_descale": k_descale, "v_descale": v_descale}
+    else:
+        k_ref, v_ref = k_live, v_live
+    k = torch.empty(pages, page, HKV, D, device=dev, dtype=dtype)
+    v = torch.empty(pages, page, HKV, DV, device=dev, dtype=dtype)
+    if kv == "fp8":
+        k.view(torch.uint8)[:first_live] = _fp8_code(0.0, FP8_K_SCALE)
+        v.view(torch.uint8)[:first_live] = _fp8_code(4.0, FP8_V_SCALE)
+    else:
+        k[:first_live] = 0.0
+        v[:first_live] = 4.0
+    k[first_live:] = k_live
+    v[first_live:] = v_live
+    for cache in (k, v):
+        assert cache.numel() * cache.element_size() > 2**32
+    table = (
+        first_live + torch.arange(live_pages, device=dev, dtype=torch.int32)
+    ).reshape(1, live_pages)
+    # The reference indexes the live pages alone, so it never builds a cache
+    # this size in FP32.
+    near_table = torch.arange(live_pages, device=dev, dtype=torch.int32).reshape(1, -1)
+    used = torch.tensor([ctx], dtype=torch.int32, device=dev)
+
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    expected = ["uniform", "optimized" if cus == 256 else "varlen"]
+    for qlen, route in zip((1, ctx), expected):
+        q = torch.randn(qlen, HQ * HKV, D, device=dev).bfloat16()
+        out = torch.full((qlen, HQ * HKV, DV), float("nan"), device=dev).bfloat16()
+        cu = torch.tensor([0, qlen], dtype=torch.int32, device=dev)
+        _call(q, k, v, out, cu, used, table, qlen=qlen, backend="flydsl", **descales)
+        assert route_spy[-1] == route
+        ref = _reference(q, k_ref, v_ref, used, near_table, qlen=qlen)
+        _check(out, ref, seqused_k=used, cu_seqlens_q=cu)
+    # Hand the caches back rather than leaving 11 GiB in the allocator's pool
+    # for whatever runs next in this process.
+    del k, v
+    torch.cuda.empty_cache()

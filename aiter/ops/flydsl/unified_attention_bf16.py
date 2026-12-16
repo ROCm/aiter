@@ -87,6 +87,13 @@ of them compiles (or loads) a kernel. Tensor dimensions and strides passed at
 run time do not, unless they select a different one of those keys: a batch
 that grows or sequences that lengthen reuse the kernel already built.
 
+``max_seqlen_k`` is a trusted launch bound rather than a hint, in the same way
+as the scales above: the host sizes the plan, the reducer's partition cap and
+the workspace from it, while the plan on the device reads the actual
+``seqused_k``. It must cover every sequence's length. Only the properties a
+host can see are checked here -- that it fits the block table -- because
+comparing it against ``seqused_k`` would synchronize on device memory.
+
 Graph capture: first run an uncaptured call on the capture stream with the same
 route-selecting host arguments as the call to capture. A larger workspace alone
 is not enough: changes to ``max_seqlen_k``, batch/query geometry or direct-output
