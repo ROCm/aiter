@@ -14,6 +14,10 @@ Shapes follow the Muse Spark deployment (ATOM -tp 4): 32 Q heads / 4 KV heads pe
 GPU, head dim 64, softmax scale 0.125, causal with Q at the tail of the KV
 sequence (chunked prefill of up to 16384 tokens over a long prefix), full causal
 or a 2048-token sliding window (window_left = 2047).
+Use ``--shapes packed`` for single-request TP4 chunks with token-major Q,
+device KV lengths and cu_seqlens_q, including SWA scheduling boundaries.
+Above ``--ref-max``, packed rows report sampled FP64 errors (first, tile
+boundaries and final query); all output elements are checked for finiteness.
 
 Every backend sees the same FP8 values (BF16 KV = the FP8 values upcast) and the
 same per-tensor descales, block-table contents and window. Timing: one call per
@@ -218,6 +222,20 @@ def build_shapes(groups):
                 True,
             )
         )
+    if "packed" in groups:
+        for q in (4096, 4334, 4353, 4608, 6144, 6145, 8704, 10240, 12800, 14336, 16384):
+            for wl in (-1, 2047):
+                out.append(
+                    Shape(
+                        "packed",
+                        f"packed q{q} kv98334 {_wname(wl)}",
+                        hq,
+                        hkv,
+                        q,
+                        [98334],
+                        wl,
+                    )
+                )
     if "tail" in groups:
         # chunk-size sweep at a long prefix: where the ASM grid runs out of workgroups
         for q in (128, 256, 512, 1024, 2048, 4096, 8192):
@@ -238,7 +256,7 @@ def build_shapes(groups):
 
 SHAPE_SETS = {
     "muse": ["full", "window", "varlen", "ref"],
-    "all": ["full", "window", "varlen", "ref", "check", "tail"],
+    "all": ["full", "window", "varlen", "ref", "check", "tail", "packed"],
 }
 
 
@@ -346,7 +364,7 @@ class ShapeData:
         return k5, v5, table
 
     @torch.no_grad()
-    def reference(self, rows=2048):
+    def reference(self, rows=2048, sample=None):
         """fp64 attention over the dequantized FP8 values; token-major fp32 [B*Sq, Hq, D].
 
         fp64, not fp32: on gfx1250 (torch 2.11, ROCm SDK 10.1) the fp32/bf16 hipBLASLt
@@ -357,29 +375,36 @@ class ShapeData:
         s = self.s
         qs, ks, vs = s.scales
         g = s.hq // s.hkv
+        count = s.seqlen_q if sample is None else sample.numel()
         out = torch.empty(
-            (s.batch * s.seqlen_q, s.hq, HEAD_DIM), dtype=torch.float32, device="cuda"
+            (s.batch * count, s.hq, HEAD_DIM), dtype=torch.float32, device="cuda"
         )
         for b, n in enumerate(s.kv_lens):
+            q = self.q_bhsd[b]
+            if sample is not None:
+                q = q.view(torch.uint8).index_select(1, sample).view(FP8)
             kf = self.k[b].view(FP8).double() * ks
             vf = self.v[b].view(FP8).double() * vs
-            for r0 in range(0, s.seqlen_q, rows):
-                r1 = min(r0 + rows, s.seqlen_q)
-                qpos = torch.arange(
-                    n - s.seqlen_q + r0, n - s.seqlen_q + r1, device="cuda"
+            for r0 in range(0, count, rows):
+                r1 = min(r0 + rows, count)
+                indices = (
+                    torch.arange(r0, r1, device="cuda")
+                    if sample is None
+                    else sample[r0:r1]
                 )
+                qpos = n - s.seqlen_q + indices
                 kpos = torch.arange(n, device="cuda")
                 valid = kpos[None, :] <= qpos[:, None]
                 if s.window_left >= 0:
                     valid &= kpos[None, :] >= qpos[:, None] - s.window_left
                 for h in range(s.hkv):
-                    qh = self.q_bhsd[b, h * g : (h + 1) * g, r0:r1].double() * qs
+                    qh = q[h * g : (h + 1) * g, r0:r1].double() * qs
                     sc = (qh @ kf[h].T) * SOFTMAX_SCALE
                     sc.masked_fill_(~valid, -float("inf"))
                     o = torch.softmax(sc, dim=-1) @ vf[h]
-                    out[
-                        b * s.seqlen_q + r0 : b * s.seqlen_q + r1, h * g : (h + 1) * g
-                    ] = o.transpose(0, 1)
+                    out[b * count + r0 : b * count + r1, h * g : (h + 1) * g] = (
+                        o.transpose(0, 1)
+                    )
         return out
 
 
@@ -440,7 +465,12 @@ def _record_paths():
 def asm_split_kv(s, cus):
     """S of the ASM call from the wrapper's split-KV rule (0: no split)."""
     return fmha_fwd_mxfp8_paged_split_kv(
-        cus, s.hq * s.batch, s.seqlen_q, max(s.kv_lens), s.window_left
+        cus,
+        s.hq * s.batch,
+        s.seqlen_q,
+        max(s.kv_lens),
+        s.window_left,
+        varlen_q=s.group == "packed",
     )
 
 
@@ -450,12 +480,16 @@ def make_call(cfg, d):
     qs, ks, vs = s.scales
     if cfg.backend == "asm":
         kp, vp, table = d.pools(ASM_PAGE, FP8, "asm")
-        q = d.q_bhsd.transpose(1, 2)
-        out_bhsd = torch.empty(d.q_bhsd.shape, dtype=torch.bfloat16, device="cuda")
-        out = out_bhsd.transpose(1, 2)
-        seqlen_k = s.kv_lens[0] if s.uniform else d.kv_t
-        max_k = None if s.uniform else max(s.kv_lens)
-        keep = (kp, vp, table, out_bhsd)
+        packed = s.group == "packed"
+        q = d.q_tok if packed else d.q_bhsd.transpose(1, 2)
+        storage = torch.empty_like(
+            d.q_tok if packed else d.q_bhsd, dtype=torch.bfloat16
+        )
+        out = storage if packed else storage.transpose(1, 2)
+        scalar_k = s.uniform and not packed
+        seqlen_k = s.kv_lens[0] if scalar_k else d.kv_t
+        max_k = None if scalar_k else max(s.kv_lens)
+        keep = (kp, vp, table, storage)
 
         def call():
             return aiter.fmha_fwd_mxfp8_asm(
@@ -472,6 +506,8 @@ def make_call(cfg, d):
                 seqlen_k=seqlen_k,
                 window_left=s.window_left,
                 max_seqlen_k=max_k,
+                cu_seqlens_q=d.cu_q if packed else None,
+                max_seqlen_q=s.seqlen_q if packed else None,
             )
 
         def result():
@@ -678,7 +714,7 @@ def main():
     ap.add_argument(
         "--shapes",
         default="muse",
-        help="muse | all | comma list of groups: full,window,varlen,ref,check,tail",
+        help="muse | all | comma list of groups: full,window,varlen,ref,check,tail,packed",
     )
     ap.add_argument(
         "--backends", default="asm,triton,gluon", help="subset of asm,triton,gluon"
@@ -753,8 +789,16 @@ def _bench_shape(s, cfgs, args, cus, flush, wr):
     )
     d = ShapeData(s)
     ref = None
+    sample = None
     if s.ref or sum(s.seqlen_q * n for n in s.kv_lens) <= args.ref_max:
         ref = d.reference()
+    elif s.group == "packed":
+        last = s.seqlen_q - 1
+        sample = torch.tensor(
+            sorted({0, 127, 128, 255, 256, 4095, last // 256 * 256, last - 1, last}),
+            device="cuda",
+        )
+        ref = d.reference(sample=sample)
     rows, timed = {}, {}
     for cfg in cfgs:
         row = {
@@ -782,11 +826,22 @@ def _bench_shape(s, cfgs, args, cus, flush, wr):
             call, result, keep = make_call(cfg, d)
             t = Timed(cfg, call, result, keep, use_graph=not args.no_graph)
             row["path"] = t.path
+            if s.group == "packed":
+                if not args.no_graph and t.graph is None:
+                    raise RuntimeError("packed benchmark requires graph capture")
+                result().fill_(float("nan"))
+                t.launch()
             out = result()
             if ref is not None:
+                if sample is not None:
+                    if not torch.isfinite(out).all():
+                        raise RuntimeError("non-finite packed output")
+                    out = out[sample]
                 row["ref_max_abs"], row["ref_mean_abs"], row["ref_bad_frac"] = (
                     diff_stats(out, ref)
                 )
+                if s.group == "packed" and row["ref_bad_frac"]:
+                    raise RuntimeError("packed output outside reference tolerance")
             timed[cfg.name] = t
         except BENCH_ERRORS as e:  # record the failure, keep sweeping
             msg = f"{type(e).__name__}: {e}".replace("\n", " ")[:300]
@@ -840,6 +895,8 @@ def _bench_shape(s, cfgs, args, cus, flush, wr):
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
     print(f"  ({time.time() - t0:.0f} s)", flush=True)
+    if s.group == "packed" and any(row["error"] for row in rows.values()):
+        raise RuntimeError(f"{s.name}: packed benchmark failed; see CSV errors")
 
 
 if __name__ == "__main__":
