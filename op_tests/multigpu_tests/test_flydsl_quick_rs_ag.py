@@ -10,6 +10,8 @@ against the stock collectives.
 **verify**
 
 Every case runs on every rank of a spawn. Each rank grades its own output.
+The default run (what CI runs) takes the largest world size that fits, in one
+spawn. ``--full`` runs TP 2, 4 and 8, one spawn each.
 
 * ``rs`` -- ``reduce_scatter`` vs the fp32 sum of all ranks' inputs in rank
   order. ``FP`` must equal it rounded once to bf16, bit for bit. INT8, INT6,
@@ -125,6 +127,7 @@ from aiter.dist.utils import (  # noqa: E402
     get_ip,
     get_open_port,
 )
+from aiter.test_common import add_multigpu_args, resolve_multigpu_args
 
 # Relative L2 bounds per level (sglang QuickRsAg tests).
 TOLERANCE = {"FP": 0.0, "INT8": 0.03, "INT6": 0.08, "INT4": 0.3}
@@ -1185,12 +1188,9 @@ def main():
     ap = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter, description=__doc__
     )
-    ap.add_argument(
-        "--tp",
-        type=int,
-        nargs="+",
-        default=None,
-        help=f"World sizes. Default {VERIFY_TPS} for verify, {BENCH_TPS} for bench.",
+    # --tp and --full. Bench takes BENCH_TPS unless --tp names world sizes.
+    add_multigpu_args(
+        ap, tp_choices=VERIFY_TPS, dtypes=None, tp_flags=("--tp",), default_max_tp=None
     )
     ap.add_argument("--level", nargs="+", default=list(LEVELS), choices=LEVELS)
     ap.add_argument(
@@ -1258,8 +1258,9 @@ def main():
         if val not in (None, False):
             ap.error(f"{flag} is not an option of --scenario {args.scenario}")
 
+    tps, _ = resolve_multigpu_args(args, n_gpu=fab.gpu_count())
     tps = fab.select_world_sizes(
-        args.tp or (BENCH_TPS if bench else VERIFY_TPS),
+        args.tp or (BENCH_TPS if bench else tps),
         explicit=bool(args.tp),
         n_gpu=fab.gpu_count(),
         supported=SUPPORTED_WORLDS,

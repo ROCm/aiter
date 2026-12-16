@@ -4,7 +4,11 @@
 """FlyDSL reduce-scatter and all-gather behind the communicators
 (``FlyDSLQuickRsAg``, ``AITER_FLY_RS_AG``).
 
-Environment setup: each spawn builds the production TP group
+One spawn per world size runs every case below, in one process per rank. The
+default run (what CI runs) takes the largest world size that fits and level
+``INT4``. ``--full`` takes TP 2, 4 and 8 and every level.
+
+Environment setup: for each level, the rank builds the production TP group
 (``init_distributed_environment``, ``ensure_model_parallel_initialized``,
 custom all-reduce on) with ``AITER_FLY_RS_AG=<level>`` and calls
 ``GroupCoordinator.reduce_scatter_tensor`` and ``GroupCoordinator.all_gather``.
@@ -29,16 +33,16 @@ grades its own output:
   on fresh inputs.
 * ``parts``: ``all_gather_parts`` on the environment's object. Its RAW kernel
   compiles at the first call when no window routes RAW. Bit for bit.
-* ``skew`` (one spawn per TP): ``AITER_FLY_RS_AG`` unset on the last rank only.
+* ``skew``: ``AITER_FLY_RS_AG`` unset on the last rank only.
   No rank builds, init returns, calls fall back.
 
 Windows: ``rs_ag_policy.RS_AG_POLICIES``. A level without a window at a TP
 builds nothing. The spawn reports that.
 
 Direct setup (``FlyDSLQuickRsAg(group, level=..., max_bytes=...)``, wrapped by
-SGLang's ``QuickRsAg``): one spawn per TP over a plain gloo group, with
+SGLang's ``QuickRsAg``): over a plain gloo group, with
 ``AITER_FLY_RS_AG`` and the window overrides set to turn the environment setup
-off.
+off. These cases run once per world size.
 
 * ``direct parts``: ``all_gather_parts`` of 1 to 4 parts of different dtypes
   and widths (packed MoE input of SGLang sequence-parallel prefill), a third of
@@ -61,8 +65,11 @@ from multiprocessing import get_context
 import torch
 
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
+from aiter.test_common import add_multigpu_args, resolve_multigpu_args
 
 LEVELS = ("FP", "INT8", "INT6", "INT4")
+# The level of the default run.
+DEFAULT_LEVEL = "INT4"
 # Relative L2 bounds of sglang's QuickRsAg tests, per level.
 TOLERANCE = {"FP": 0.0, "INT8": 0.03, "INT6": 0.08, "INT4": 0.3}
 HIDDEN = 2048
@@ -614,6 +621,24 @@ def _direct_capture(cls, group, rank, tp, device):
     return rows
 
 
+def _all_worker(*, rank, tp, init_method, levels, skew_level, direct):
+    """Every case of one world size in one process: ``_worker`` for each of
+    *levels*, ``_skew_worker`` and, with *direct*, ``_direct_worker``. Each
+    sets up and tears down its own group. Returns ``{"levels": {level: ...},
+    "skew": ..., "direct": ...}``."""
+    out = {"levels": {}, "skew": None, "direct": None}
+    for level in levels:
+        out["levels"][level] = _worker(
+            rank=rank, tp=tp, init_method=init_method, level=level
+        )
+    out["skew"] = _skew_worker(
+        rank=rank, tp=tp, init_method=init_method, level=skew_level
+    )
+    if direct:
+        out["direct"] = _direct_worker(rank=rank, tp=tp, init_method=init_method)
+    return out
+
+
 def _spawn(target, tp, **kw):
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     pool = get_context("spawn").Pool(processes=tp)
@@ -634,23 +659,41 @@ def main():
     from aiter.ops.flydsl.quick_rs_ag import FlyQuickRsAg
 
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--tp", type=int, nargs="+", default=[2, 4, 8])
-    ap.add_argument("--level", nargs="+", default=list(LEVELS), choices=LEVELS)
+    # --tp and --full. The default run takes the largest world size that fits
+    # and the level DEFAULT_LEVEL, in one spawn; --full takes every world size
+    # and level, one spawn per world size.
+    add_multigpu_args(ap, tp_choices=(2, 4, 8), dtypes=None, tp_flags=("--tp",))
     ap.add_argument(
-        "--no-direct", action="store_true", help="skip the direct setup's spawn"
+        "--level",
+        nargs="+",
+        default=None,
+        choices=LEVELS,
+        help=f"Levels to run. Default {DEFAULT_LEVEL}; with --full, every one.",
+    )
+    ap.add_argument(
+        "--no-direct", action="store_true", help="skip the direct setup's cases"
     )
     args = ap.parse_args()
     ngpu = torch.cuda.device_count()
+    tps, _ = resolve_multigpu_args(args, n_gpu=ngpu)
+    levels = args.level or (list(LEVELS) if args.full else [DEFAULT_LEVEL])
     failed = 0
-    for tp in args.tp:
+    for tp in tps:
         if tp > ngpu:
             print(f"skip tp={tp}: {ngpu} GPUs")
             continue
         if not FlyQuickRsAg.supported(tp):
             print(f"skip tp={tp}: quick RS/AG needs gfx950 over xGMI")
             continue
-        for level in args.level:
-            per_rank = _spawn(_worker, tp, level=level)
+        results = _spawn(
+            _all_worker,
+            tp,
+            levels=levels,
+            skew_level=levels[0],
+            direct=not args.no_direct,
+        )
+        for level in levels:
+            per_rank = [r["levels"][level] for r in results]
             print(f"\n### tp={tp} level={level}\n")
             built = [r["built"] for r in per_rank]
             windows = per_rank[0]["windows"]
@@ -676,7 +719,7 @@ def main():
                     f"| {row['case']} | {row['nbytes']} | {row['served']} | "
                     f"{row['expect']} | {err:.4g} | {'yes' if ok else '**NO**'} |"
                 )
-        per_rank = _spawn(_skew_worker, tp, level=args.level[0])
+        per_rank = [r["skew"] for r in results]
         ok = not any(r["built"] for r in per_rank) and all(
             r["err"] < 1e-2 for r in per_rank
         )
@@ -687,7 +730,7 @@ def main():
         )
         if args.no_direct:
             continue
-        per_rank = _spawn(_direct_worker, tp)
+        per_rank = [r["direct"] for r in results]
         print(f"\n### tp={tp} direct setup\n")
         print("| case | ok (all ranks) | detail (rank 0) |")
         print("|---|---|---|")
