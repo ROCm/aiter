@@ -347,11 +347,6 @@ def _gfx950_fp8_fwd_backend(sq, sk, batch_heads, d, dv, causal, descales):
             return "asm"
         return "flydsl"
 
-    from .flydsl.fmha_kernels import _use_long_dense_fp8
-
-    if _use_long_dense_fp8(sq, sk, batch_heads, d, dv, causal):
-        return "flydsl"
-
     # For D192/V128, a partially occupied second grid of 256-row
     # dual-wave blocks loses to dense. Keep the full-grid wins.
     if d == 192 and dv == 128 and sq == sk:

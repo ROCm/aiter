@@ -1606,22 +1606,28 @@ def _dense_tiles(sq, d, dv, dtype):
     return 64, 64, 4
 
 
-def _dense_fp8_tiles(sq, batch_heads):
-    # On MI355X the 64-row grid fills all 256 CUs at 16K query rows.
-    # At twice that work, 128-row groups can reuse each KV tile more.
-    return (128, 128, 4) if sq * batch_heads >= 32768 else (64, 128, 4)
+def _dense_fp8_tiles(sq, sk, batch_heads, d, dv, causal, num_cu):
+    # Keep enough independent query blocks for small grids and short Q.
+    # Full attention has uniform work, so a 3/4-full grid suffices.
+    rows = batch_heads * sq
+    if rows < (128 if causal else 96) * num_cu:
+        return 64, 128, 4
+    # D128 fits one 16x16x128 MFMA per QK fragment. Halve the row
+    # tile if the second batch of 128-row blocks fills at most half the CUs.
+    if d == dv == 128 and 128 * num_cu < rows <= 192 * num_cu:
+        return 64, 128, 4
 
-
-def _use_long_dense_fp8(sq, sk, batch_heads, d, dv, causal):
-    """MI355X crossover for aligned 128-row FP8 self-attention tiles."""
-    if sq != sk or sq < 4096 or sq % 128:
-        return False
-    # The causal schedule pays off at one block per CU. Full D64 needs
-    # three blocks per CU to consistently beat the dual-wave kernel.
-    rows = sq * batch_heads
-    if causal:
-        return rows >= 32768 and (d, dv) in ((64, 64), (192, 128))
-    return rows >= 98304 and d == dv == 64
+    # Count complete blocks so a one-row tail cannot double the tile size.
+    # Longer KV reductions amortize the cost of sharing KV across 8 waves.
+    full_blocks = batch_heads * (sq // 256)
+    if sk > 3072:
+        bm = 256 if full_blocks > num_cu else 128
+    else:
+        bm = 256 if full_blocks >= 2 * num_cu else 128
+    # Full D64 can double the KV tile without increasing the LDS footprint
+    # beyond that of D128. Keep smaller tiles along the causal diagonal.
+    bn = 256 if d == dv == 64 and not causal and sk % 256 == 0 else 128
+    return bm, bn, bm // 32
 
 
 def _dense_width(d):
@@ -1709,7 +1715,7 @@ def flydsl_mha_fwd(
     fp8_mfma=True,
 ):
     """Dense BSHD forward on gfx950. fp8_mfma requests direct E4M3 input tiles."""
-    from ...jit.utils.chip_info import get_gfx_runtime
+    from ...jit.utils.chip_info import get_cu_num_device, get_gfx_runtime
 
     if get_gfx_runtime() != "gfx950":
         return None
@@ -1825,7 +1831,21 @@ def flydsl_mha_fwd(
     if sq and sk:
         bm, bn, waves = _dense_tiles(sq, width, value_width, q.dtype)
         if direct_fp8:
-            bm, bn, waves = _dense_fp8_tiles(sq, b * h)
+            num_cu = get_cu_num_device(q.device.index)
+            if (
+                not fp32_output
+                and not any(per_head_scales)
+                and d <= 192
+                and dv <= 128
+                and left < 0
+                and right <= 0
+            ):
+                bm, bn, waves = _dense_fp8_tiles(
+                    sq, sk, b * h, d, dv, right == 0, num_cu
+                )
+            else:
+                bm = 128 if sq * b * h >= 128 * num_cu else 64
+                bn, waves = 128, 4
         plain_bf16 = (
             input_dtype == torch.bfloat16
             and (width, value_width) in ((64, 64), (128, 128), (192, 128))
@@ -1921,14 +1941,6 @@ def flydsl_mha_fwd(
             per_head_scales,
             fp32_output,
             signed_scores,
-            long_fp8=(
-                direct_fp8
-                and not any(per_head_scales)
-                and not fp32_output
-                and left < 0
-                and right <= 0
-                and _use_long_dense_fp8(sq, sk, b * h, width, value_width, right == 0)
-            ),
         )
         with torch.cuda.device(q.device):
             _run_compiled(
