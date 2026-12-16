@@ -105,6 +105,7 @@ def flydsl_muse_residual_gate_rmsnorm(
             if any(t.data_ptr() % 128 for t in (stream, branch)):
                 raise ValueError("the TDM backend requires 128-byte-aligned inputs")
             # More lanes per row reduce latency when there are few workgroups.
+            # Heuristic 64-row threshold, not from a recorded sweep.
             block_size = _TDM_SMALL_BLOCK_SIZE if n_rows <= 64 else _TDM_BLOCK_SIZE
             _run_compiled(
                 _launch_tdm,
@@ -124,6 +125,7 @@ def flydsl_muse_residual_gate_rmsnorm(
                 specialization_key=(*specialization, block_size),
             )
         else:
+            # Heuristic 1,024-row threshold, not from a recorded sweep.
             streaming = n_rows >= 1024
             gfx950_tiled = (
                 arch == "gfx950"

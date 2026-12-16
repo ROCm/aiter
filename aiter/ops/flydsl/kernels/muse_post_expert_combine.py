@@ -11,6 +11,7 @@ from .muse_residual_gate import _tdm_move_row
 
 _TOP_K = 8
 _VECTOR_WIDTH = 8
+# Heuristic token swizzle (groups of 128, 8 ways), not from a recorded sweep.
 _SWIZZLE_GROUP = 128
 _SWIZZLE_WAYS = 8
 

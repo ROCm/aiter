@@ -13,6 +13,7 @@ from .kernels.muse_post_expert_combine import _TOP_K, _launch_post_expert_combin
 from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
 _WIDTH = 4096
+# Heuristic gfx950 switch to the staged kernel, not from a recorded sweep.
 _STAGED_MIN_TOKENS = 4096
 
 
