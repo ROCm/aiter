@@ -392,6 +392,7 @@ class _Tile(enum.IntEnum):
         ("i", _Tile.M32, int),  # an IntEnum
         ("i", True, int),  # a bool for an int
         ("b", 1, bool),  # an int for a bool
+        ("d", 5, torch.dtype),  # an int for a ScalarType
         ("i", 2.0, None),  # a float for an int: rejected
     ],
 )
@@ -438,22 +439,21 @@ def test_the_bind_classifies_a_tensor_type_it_has_not_seen():
     assert calls == 0
 
 
-def test_the_split_follows_the_schema():
-    args = _direct_probe._eager_args
-    assert args.name == "aiter::_direct_probe"
-    assert args.params == ("x", "w", "f", "i", "b", "d")
-    assert args.exact == (
-        frozenset({float}),
-        frozenset({int}),
-        frozenset({bool}),
-        frozenset({torch.dtype, type(None)}),
-    )
-    assert (args.npos, args.kwonly_at) == (6, ())
-    assert (args.tensor_at, args.scalar_at) == ((0, 1), (2, 3, 4, 5))
-    assert _direct_bound_probe._eager_args.params == ("x", "k")
-    probe = _args_probe._eager_args
-    assert (probe.npos, probe.kwonly_at, probe.tensor_at) == (4, (4,), (0, 1))
-    assert args.bind and probe.bind and _direct_bound_probe._eager_args.bind
+def test_the_bind_follows_the_schema():
+    x = _x()
+    assert _direct_probe._eager_args.name == "aiter::_direct_probe"
+    # Every parameter in schema order, defaults filled in, as the dispatcher
+    # records the call; the scalars' exact types have their own cases above.
+    call = _decision(_direct_probe, x, d=torch.float16)
+    assert call[2] == (x, None, 1.0, 0, False, torch.float16)
+    # x and the optional w are the tensors: a number in their place dispatches.
+    assert _bind_dispatches(_direct_probe, 1.0)
+    assert _bind_dispatches(_direct_probe, x, 1.0)
+    # A bound entry's parameters come from its stub's signature.
+    assert _decision(_direct_bound_probe, x, k=3)[2] == (x, 3)
+    # k is keyword-only and four parameters come before it.
+    assert _bind_dispatches(_args_probe, x, None, 1.0, 0, 5)
+    assert _decision(_args_probe, x, None, 1.0, 0, k=5)[:2] == ((x,), {"k": 5})
     # Built only for an op that opts in: it costs time at import.
     assert _direct_off_probe._eager_args is None
 

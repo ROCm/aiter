@@ -671,8 +671,9 @@ def check_bind():
         bound.apply_defaults()
         assert list(map(id, values)) == list(map(id, bound.arguments.values()))
         assert list(map(id, body_args)) == list(map(id, values[: len(body_args)]))
+        names = list(bound.signature.parameters)
         for name, value in body_kwargs.items():
-            assert value is values[eager.params.index(name)], (eager.name, name)
+            assert value is values[names.index(name)], (eager.name, name)
         decided.append(
             f"{eager.name}: {len(body_args)} positional, {sorted(body_kwargs)}"
         )

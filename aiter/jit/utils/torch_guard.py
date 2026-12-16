@@ -272,24 +272,10 @@ def _plain_tensor_type(cls: type) -> bool:
 
 
 class EagerArgs(NamedTuple):
-    """How a registered op's schema treats its arguments, for a caller that
-    runs the op's body (``_eager_body``) directly instead of dispatching.
-
-    Dispatch converts some scalars before the body sees them: an int for a
-    float parameter arrives as a float, an ``IntEnum`` or a bool for an int as
-    an int, an int for a bool as a bool, a one-element tensor as a number, and
-    a float for an int is rejected. ``exact`` holds, for each scalar
-    parameter, the types that arrive unchanged.
-    """
+    """What a caller needs to run a registered op's body (``_eager_body``)
+    directly instead of dispatching."""
 
     name: str  # "aiter::<op>", the name the dispatcher profiles the op under
-    exact: tuple[frozenset[type], ...]
-    params: tuple[str, ...]  # every parameter, in signature order
-    fill: tuple  # every parameter's default, _REQUIRED where it has none
-    npos: int  # parameters that are not keyword-only, which come first
-    tensor_at: tuple[int, ...]  # positions of the tensor parameters
-    scalar_at: tuple[int, ...]  # positions of the scalars, as in exact
-    kwonly_at: tuple[int, ...]  # positions of the keyword-only parameters
     # Called as the op is: the body's arguments, or False to dispatch (see
     # _binder). None when every call dispatches.
     bind: Callable[..., tuple | bool] | None
@@ -472,7 +458,14 @@ def _eager_args(schema, sig) -> EagerArgs | None:
     """``EagerArgs`` of an op registered with ``schema`` for a body with
     signature ``sig``. None when a parameter is missing from the schema, or
     when torch does not expose the real argument types (without them a
-    ScalarType parameter reads as an int)."""
+    ScalarType parameter reads as an int).
+
+    Dispatch converts some scalars before the body sees them: an int for a
+    float parameter arrives as a float, an ``IntEnum`` or a bool for an int as
+    an int, an int for a bool as a bool, an int for a ScalarType as a dtype, a
+    one-element tensor as a number, and a float for an int is rejected.
+    ``exact`` holds, for each scalar parameter, the types that arrive
+    unchanged; the bind dispatches any other."""
     exact_of_kind = {
         "FloatType": frozenset((float,)),
         "IntType": frozenset((int,)),
@@ -511,13 +504,6 @@ def _eager_args(schema, sig) -> EagerArgs | None:
     scalar_at, kwonly_at = tuple(scalar_at), tuple(kwonly_at)
     return EagerArgs(
         schema.name,
-        exact,
-        params,
-        fill,
-        npos,
-        tensor_at,
-        scalar_at,
-        kwonly_at,
         _binder(
             params, fill, npos, tensor_at, required_at, scalar_at, exact, kwonly_at
         ),
