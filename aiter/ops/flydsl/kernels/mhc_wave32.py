@@ -162,6 +162,7 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits, prefill=False
     parallel_gates = fuse_post and width % 1024 == 0 and not quantize and splits == 128
     parallel_gates = parallel_gates or (prefill and splits == 64)
     gate_rows = 1 if parallel_gates else 8
+    gates_first = prefill and not parallel_gates
 
     @fx.struct
     class GateScratch:
@@ -243,9 +244,8 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits, prefill=False
     @flyc.jit
     def mhc_normalize_bf16(
         residual: fx.Tensor, pre: fx.Tensor, weight: fx.Tensor, output: fx.Tensor,
-        epsilon: fx.Float32, partials: fx.Tensor,
+        epsilon: fx.Float32, partials: fx.Tensor, row: fx.Int32,
     ):
-        row = fx.block_idx.x // 2 if const_expr(parallel_gates) else fx.block_idx.x
         thread = fx.thread_idx.x
         vector_type = T.vec(4, T.bf16)
         total = fx.Float32(0.0)
@@ -319,25 +319,33 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits, prefill=False
                 fx.make_layout(264, 1)
             )
             is_gate = fx.block_idx.x % 2 == 0
+            norm_row = fx.block_idx.x // 2
         else:
             partials = fx.SharedAllocator().allocate(Scratch).sums.peek().view(
                 fx.make_layout(8, 1)
             )
-            is_gate = fx.block_idx.x >= rows
+            if const_expr(gates_first):
+                gate_blocks = (rows + 7) // 8
+                is_gate = fx.block_idx.x < gate_blocks
+                norm_row = fx.block_idx.x - gate_blocks
+            else:
+                is_gate = fx.block_idx.x >= rows
+                norm_row = fx.block_idx.x
         if is_gate:
             if const_expr(parallel_gates):
                 gate_row = fx.block_idx.x // 2
                 reduce_gate_splits(parts, gate_row, partials)
                 active = fx.thread_idx.x < 32
             else:
-                gate_row = (fx.block_idx.x - rows) * 8 + fx.thread_idx.x // 32
+                block = fx.block_idx.x if const_expr(gates_first) else fx.block_idx.x - rows
+                gate_row = block * 8 + fx.thread_idx.x // 32
                 active = gate_row < rows
             if active:
                 mhc_gates(sums, parts, scale, base, post, comb, pre, epsilon,
                           pre_eps, sink_eps, multiplier, gate_row, partials)
         else:
             if const_expr(vectorize_norm):
-                mhc_normalize_bf16(residual, previous, weight, output, norm_eps, partials)
+                mhc_normalize_bf16(residual, previous, weight, output, norm_eps, partials, norm_row)
             else:
                 mhc_normalize(residual, previous, weight, output, quant, scales, norm_eps, partials)
 
