@@ -8,11 +8,11 @@ and a back-to-back variable-input run that once hung QuickReduce at TP4 / TP8.
 Arguments
 ---------
 The default run (what CI runs: no arguments) takes ONE world size, the largest
-of {2, 4, 8} that fits (TP8 on an 8-GPU gfx9 machine), and bf16: the INT4 cases
-at that size, plus INT3 if it is TP2 and the variable-input run if it is TP4 or
-TP8. ``--full`` runs every world size of {2, 4, 8} that fits, in fp16 and bf16:
-INT4 at each, INT3 at TP2 and the variable-input run at TP4 and TP8.
-``-t`` / ``-d`` name world sizes / dtypes instead.
+of {2, 4, 8} that fits (TP8 on an 8-GPU gfx9 machine), and bf16: the INT4 case
+at that size in a CUDA graph, plus INT3 if it is TP2, in one process group.
+``--full`` runs every world size of {2, 4, 8} that fits, in fp16 and bf16: INT4
+at each in graph and eager mode, INT3 at TP2, and the variable-input run at TP4
+and TP8. ``-t`` / ``-d`` name world sizes / dtypes instead.
 
     python3 test_quick_all_reduce.py              # TP8, bf16
     python3 test_quick_all_reduce.py --full       # TP 2, 4, 8 x fp16, bf16
@@ -307,6 +307,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if args.shape is not None:
         l_shape = [args.shape]
+    modes = (True, False) if args.full else (True,)  # withGraph
     rows = []
     for tp_size in tps:
         rows += test_allreduce_quick(
@@ -316,7 +317,7 @@ if __name__ == "__main__":
                 {"shape": shape, "dtype": dtype, "withGraph": withGraph}
                 for dtype in l_dtype
                 for shape in l_shape
-                for withGraph in (True, False)
+                for withGraph in modes
             ],
         )
         # INT3 quantization is only supported on TP2 (world_size == 2).
@@ -334,8 +335,8 @@ if __name__ == "__main__":
     df = pd.DataFrame(rows)
     logger.info("quick allreduce summary (markdown):\n%s", df.to_markdown(index=False))
 
-    # check variable input for qr: the hang showed at TP4 and TP8
-    for tp_size in tps:
+    # --full: check variable input for qr: the hang showed at TP4 and TP8
+    for tp_size in tps if args.full else ():
         if tp_size in (4, 8):
             test_custom_quick_allreduce_variable_input(tp_size=tp_size)
     print("done")
