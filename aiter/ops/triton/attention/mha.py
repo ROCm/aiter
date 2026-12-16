@@ -1165,7 +1165,8 @@ class _FlashAttnFunc(torch.autograd.Function):
                 window_size_right=int(window_size[1]),
                 bias=bias,
                 alibi_slopes=alibi_slopes,
-                return_lse=return_lse,
+                # Padding inside autograd.Function.forward can clear requires_grad.
+                return_lse=return_lse or is_grad,
                 return_softmax=return_softmax and dropout_p > 0,
                 max_seqlen_q=q.shape[1],
                 max_seqlen_k=k.shape[1],
