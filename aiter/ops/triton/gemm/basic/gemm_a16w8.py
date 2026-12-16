@@ -62,35 +62,35 @@ def gemm_a16w8(
     )
 
     assert x.ndim == 2 and w.ndim == 2, "x and w must be 2D tensors"
-    assert x.dtype in _SUPPORTED_X_DTYPES, (
-        f"x.dtype must be one of {_SUPPORTED_X_DTYPES}, got {x.dtype}"
-    )
-    assert x.shape[1] == w.shape[1], (
-        f"Incompatible dimensions: x.shape={tuple(x.shape)}, w.shape={tuple(w.shape)}"
-    )
+    assert (
+        x.dtype in _SUPPORTED_X_DTYPES
+    ), f"x.dtype must be one of {_SUPPORTED_X_DTYPES}, got {x.dtype}"
+    assert (
+        x.shape[1] == w.shape[1]
+    ), f"Incompatible dimensions: x.shape={tuple(x.shape)}, w.shape={tuple(w.shape)}"
 
     M, K = x.shape
     N, _ = w.shape
 
     if w_scale.ndim == 1:
-        assert w_scale.shape[0] == N, (
-            f"Per-channel w_scale must have shape ({N},), got {tuple(w_scale.shape)}"
-        )
+        assert (
+            w_scale.shape[0] == N
+        ), f"Per-channel w_scale must have shape ({N},), got {tuple(w_scale.shape)}"
         per_channel = True
         group_k = K
         w_scale_t = w_scale.unsqueeze(0)
     elif w_scale.ndim == 2:
-        assert w_scale.shape[0] == N, (
-            f"w_scale.shape[0] must equal N={N}, got {tuple(w_scale.shape)}"
-        )
+        assert (
+            w_scale.shape[0] == N
+        ), f"w_scale.shape[0] must equal N={N}, got {tuple(w_scale.shape)}"
         num_groups = w_scale.shape[1]
         if num_groups == 1:
             per_channel = True
             group_k = K
         else:
-            assert K % num_groups == 0, (
-                f"K={K} must be divisible by w_scale.shape[1]={num_groups}"
-            )
+            assert (
+                K % num_groups == 0
+            ), f"K={K} must be divisible by w_scale.shape[1]={num_groups}"
             per_channel = False
             group_k = K // num_groups
         w_scale_t = w_scale.T
@@ -100,9 +100,9 @@ def gemm_a16w8(
         )
 
     if bias is not None:
-        assert bias.ndim == 1 and bias.shape[0] == N, (
-            f"bias must have shape ({N},), got {tuple(bias.shape)}"
-        )
+        assert (
+            bias.ndim == 1 and bias.shape[0] == N
+        ), f"bias must have shape ({N},), got {tuple(bias.shape)}"
 
     if M == 0:
         if y is None:

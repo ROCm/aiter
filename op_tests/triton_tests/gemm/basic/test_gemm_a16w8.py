@@ -37,7 +37,7 @@ def run_torch(
     bias: torch.Tensor | None = None,
     dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    N, K = w_q.shape
+    _, K = w_q.shape
     if w_scale.ndim == 1:
         w_deq = w_q.to(torch.float32) * w_scale[:, None].to(torch.float32)
     elif w_scale.shape[1] == 1:
@@ -143,9 +143,7 @@ def test_gemm_a16w8_splitk_and_skip_reduce(group_size, with_bias):
     triton.testing.assert_close(out, ref, atol=5e-2, rtol=5e-2)
 
     if not with_bias:
-        out_pp = gemm_a16w8(
-            x, w_q, w_scale, dtype=dtype, config=cfg, skip_reduce=True
-        )
+        out_pp = gemm_a16w8(x, w_q, w_scale, dtype=dtype, config=cfg, skip_reduce=True)
         assert out_pp.dim() == 3 and out_pp.shape[0] == 4
         triton.testing.assert_close(
             out_pp.sum(dim=0).to(dtype), ref, atol=5e-2, rtol=5e-2
