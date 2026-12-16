@@ -18,7 +18,7 @@ launched, and paired timing against the staged route.
 The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an
 8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro) or Kimi-K2.6 (--network kimi_k26, a8w4 only) on 8 ranks,
 DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2
-ranks), or MiniMax-M3.1 (--network m31) on 4 or 8 ranks (EP8: a8w4 only), which has no large-input route.
+ranks), or MiniMax-M3.1 (--network m31) on 4 or 8 ranks, which has no large-input route.
 With --quant a4w4 the instance has the same routes; its fused routes write an FP8 GEMM1 output where the
 staged route writes FP4, so a fused route matches the staged one to --rtol (0.25), not bit for bit.
 
@@ -1507,7 +1507,7 @@ def _routes_instance(args, rank, world, device):
         raise AssertionError(
             f"small-input route not built (small_m_mtpr={moe.small_m_mtpr}); it needs a fused "
             "layout of FUSED_LAYOUTS (DeepSeek-V4-Pro on 8 ranks, DeepSeek-V4.1-Flash on 8, 4 or 2 ranks, "
-            "MiniMax-M3.1 on 4 ranks or 8 ranks with a8w4) "
+            "MiniMax-M3.1 on 4 or 8 ranks) "
             "on an 8-XCD gfx950"
         )
     x, w, ids = _make_inputs(

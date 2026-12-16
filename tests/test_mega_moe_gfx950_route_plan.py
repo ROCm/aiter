@@ -104,7 +104,7 @@ def test_m31_fused_layout(world):
     )
     m31.update(act="swigluoai", swiglu_limit=7.0)
     assert fused_layout_supported(**m31)
-    assert fused_layout_supported(**dict(m31, quant="a4w4")) == (world == 4)
+    assert fused_layout_supported(**dict(m31, quant="a4w4"))
     assert not fused_layout_supported(**{**m31, "act": "silu"})
     assert not fused_layout_supported(**{**m31, "swiglu_limit": 10.0})
     assert not fused_layout_supported(**dict(m31, topk=8))
@@ -122,8 +122,7 @@ def test_m31_fused_layout(world):
         for mtpr in LARGE_M_MTPRS
         for quant in ("a8w4", "a4w4")
     )
-    quants = ("a8w4", "a4w4") if world == 4 else ("a8w4",)
-    for quant in quants:
+    for quant in ("a8w4", "a4w4"):
         for mtpr in (256, 512):
             for tokens in (b for b in (*FUSED_TOKEN_BUCKETS, 104, 384) if b <= mtpr):
                 config = select_fused_config(tokens, mtpr, **shape, quant=quant)

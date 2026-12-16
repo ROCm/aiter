@@ -88,7 +88,7 @@ V41_FLASH_FUSED_REDUNDANT = {
 # EP4 MiniMax-M3.1: (world_size, experts_per_rank, model_dim, inter_dim), top-4, SwiGLU-OAI clamped at 7.
 M31_EP4_LAYOUT = (4, 32, 6144, 3072)
 M31_FUSED_LAYOUT = (4, 6144, 3072, 4 * 32, 4)
-# EP8 MiniMax-M3.1: 16 experts a rank, A8W4, the small-input route only.
+# EP8 MiniMax-M3.1: 16 experts a rank, the small-input route only.
 M31_EP8_LAYOUT = (8, 16, 6144, 3072)
 M31_EP8_FUSED_LAYOUT = (8, 6144, 3072, 8 * 16, 4)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
@@ -216,14 +216,13 @@ def instance_small_m_mtprs(
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
-# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; MiniMax-M3.1 runs SwiGLU-OAI clamped at 7 (EP8:
-# A8W4 only).
+# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; MiniMax-M3.1 runs SwiGLU-OAI clamped at 7.
 _FUSED_SWIGLU_LIMITS = {
     K26_FUSED_LAYOUT: 0.0,
     M31_FUSED_LAYOUT: 7.0,
     M31_EP8_FUSED_LAYOUT: 7.0,
 }
-_FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",), M31_EP8_FUSED_LAYOUT: ("a8w4",)}
+_FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",)}
 _FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai", M31_EP8_FUSED_LAYOUT: "swigluoai"}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
