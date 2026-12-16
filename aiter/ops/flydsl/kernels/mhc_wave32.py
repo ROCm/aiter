@@ -145,20 +145,49 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits):
         if thread == 0:
             sums[row, gate] = total
 
+    parallel_gates = fuse_post and width % 1024 == 0 and not quantize and splits == 128
+    gate_rows = 1 if parallel_gates else 8
+
+    @fx.struct
+    class GateScratch:
+        partials: fx.Array[fx.Float32, 264, 16]
+
+    @flyc.jit
+    def reduce_gate_splits(parts: fx.Tensor, row: fx.Int32, partials: fx.Tensor):
+        wave = fx.thread_idx.x // 32
+        lane = fx.thread_idx.x % 32
+        total = fx.Float32(0.0)
+        squares = fx.Float32(0.0)
+        for offset in range_constexpr(16):
+            split = wave * 16 + offset
+            total = total + parts[row, split, lane]
+            squares = squares + parts[row, split, 32]
+        partials[wave * 33 + lane] = total
+        if lane == 0:
+            partials[wave * 33 + 32] = squares
+        fx.gpu.barrier()
+
     @flyc.jit
     def mhc_gates(
         sums: fx.Tensor, parts: fx.Tensor, scale: fx.Tensor, base: fx.Tensor, post: fx.Tensor,
         comb: fx.Tensor, pre: fx.Tensor, epsilon: fx.Float32, pre_eps: fx.Float32,
-        sink_eps: fx.Float32, multiplier: fx.Float32, row: fx.Int32,
+        sink_eps: fx.Float32, multiplier: fx.Float32, row: fx.Int32, partials: fx.Tensor,
     ):
         lane = fx.thread_idx.x % 32
         index = lane % 16
         if const_expr(splits > 0):
             total = fx.Float32(0.0)
             squares = fx.Float32(0.0)
-            for split in range_constexpr(splits):
-                total = total + parts[row, split, lane]
-                squares = squares + parts[row, split, 32]
+            if const_expr(parallel_gates):
+                total = partials[lane]
+                squares = partials[32]
+                for group in range_constexpr(1, 8):
+                    total = total + partials[group * 33 + lane]
+                    squares = squares + partials[group * 33 + 32]
+            else:
+                for split in range_constexpr(splits):
+                    total = total + parts[row, split, lane]
+                    squares = squares + parts[row, split, 32]
             paired = total.shuffle_xor(8, 32)
             projected = (lane < 16).select(total, total + paired)
             before_sum = projected
@@ -194,18 +223,15 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits):
         if lane < 16:
             comb[row, lane] = value
 
-    vectorize_norm = not quantize and width % 1024 == 0 and (
-        not fuse_post or width >= 7168
-    )
+    vectorize_norm = not quantize and width % 1024 == 0
 
     @flyc.jit
     def mhc_normalize_bf16(
         residual: fx.Tensor, pre: fx.Tensor, weight: fx.Tensor, output: fx.Tensor,
-        epsilon: fx.Float32,
+        epsilon: fx.Float32, partials: fx.Tensor,
     ):
-        row = fx.block_idx.x
+        row = fx.block_idx.x // 2 if const_expr(parallel_gates) else fx.block_idx.x
         thread = fx.thread_idx.x
-        partials = fx.SharedAllocator().allocate(Scratch).sums.peek().view(fx.make_layout(8, 1))
         vector_type = T.vec(4, T.bf16)
         total = fx.Float32(0.0)
         values = []
@@ -235,11 +261,10 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits):
     @flyc.jit
     def mhc_normalize(
         residual: fx.Tensor, pre: fx.Tensor, weight: fx.Tensor, output: fx.Tensor,
-        quant: fx.Tensor, scales: fx.Tensor, epsilon: fx.Float32,
+        quant: fx.Tensor, scales: fx.Tensor, epsilon: fx.Float32, partials: fx.Tensor,
     ):
         row = fx.block_idx.x
         thread = fx.thread_idx.x
-        partials = fx.SharedAllocator().allocate(Scratch).sums.peek().view(fx.make_layout(8, 1))
         total = fx.Float32(0.0)
         values = []
         for index in range_constexpr(width // 256):
@@ -274,16 +299,32 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits):
         output: fx.Tensor, quant: fx.Tensor, scales: fx.Tensor, norm_eps: fx.Float32,
         rows: fx.Int32,
     ):
-        if fx.block_idx.x >= rows:
-            gate_row = (fx.block_idx.x - rows) * 8 + fx.thread_idx.x // 32
-            if gate_row < rows:
+        if const_expr(parallel_gates):
+            partials = fx.SharedAllocator().allocate(GateScratch).partials.peek().view(
+                fx.make_layout(264, 1)
+            )
+            is_gate = fx.block_idx.x % 2 == 0
+        else:
+            partials = fx.SharedAllocator().allocate(Scratch).sums.peek().view(
+                fx.make_layout(8, 1)
+            )
+            is_gate = fx.block_idx.x >= rows
+        if is_gate:
+            if const_expr(parallel_gates):
+                gate_row = fx.block_idx.x // 2
+                reduce_gate_splits(parts, gate_row, partials)
+                active = fx.thread_idx.x < 32
+            else:
+                gate_row = (fx.block_idx.x - rows) * 8 + fx.thread_idx.x // 32
+                active = gate_row < rows
+            if active:
                 mhc_gates(sums, parts, scale, base, post, comb, pre, epsilon,
-                          pre_eps, sink_eps, multiplier, gate_row)
+                          pre_eps, sink_eps, multiplier, gate_row, partials)
         else:
             if const_expr(vectorize_norm):
-                mhc_normalize_bf16(residual, previous, weight, output, norm_eps)
+                mhc_normalize_bf16(residual, previous, weight, output, norm_eps, partials)
             else:
-                mhc_normalize(residual, previous, weight, output, quant, scales, norm_eps)
+                mhc_normalize(residual, previous, weight, output, quant, scales, norm_eps, partials)
 
     @flyc.jit
     def launch(
@@ -306,6 +347,9 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits):
         mhc_finalize(
             sums, parts, scale, base, post, comb, pre, epsilon, pre_eps, sink_eps,
             multiplier, residual, previous, weight, output, quant, scales, norm_eps, rows,
-        ).launch(grid=(rows + (rows + 7) // 8, 1, 1), block=(256, 1, 1), stream=stream)
+        ).launch(
+            grid=(rows + (rows + gate_rows - 1) // gate_rows, 1, 1),
+            block=(256, 1, 1), stream=stream,
+        )
 
     return launch
