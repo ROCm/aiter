@@ -41,9 +41,9 @@ def build_dual_norm(device, query_width, key_width, query_stride, key_stride):
 
     @flyc.kernel
     def dual_rmsnorm_mxfp8(
-        query: fx.Tensor, key: fx.Tensor, query_weight: fx.Tensor,
-        key_weight: fx.Tensor, quantized: fx.Tensor, scales: fx.Tensor,
-        normalized: fx.Tensor, eps_query: fx.Float32, eps_key: fx.Float32,
+        query: fx.Pointer, key: fx.Pointer, query_weight: fx.Pointer,
+        key_weight: fx.Pointer, quantized: fx.Pointer, scales: fx.Pointer,
+        normalized: fx.Pointer, eps_query: fx.Float32, eps_key: fx.Float32,
         floor: fx.Float32,
     ):
         row = fx.block_idx.x
@@ -51,16 +51,16 @@ def build_dual_norm(device, query_width, key_width, query_stride, key_stride):
         partials = fx.SharedAllocator().allocate(Scratch).sums.peek().view(fx.make_layout(8, 1))
         active = thread < query_width // queries_per_thread
         start = active.select(thread * queries_per_thread, fx.Int32(0))
-        query_values = fx.add_offset(fx.get_iter(query), row * query_stride + start).load(
+        query_values = fx.add_offset(query, row * query_stride + start).load(
             T.vec(queries_per_thread, T.bf16)
         )
-        query_weights = fx.add_offset(fx.get_iter(query_weight), start).load(
+        query_weights = fx.add_offset(query_weight, start).load(
             T.vec(queries_per_thread, T.bf16)
         )
         key_values = fx.add_offset(
-            fx.get_iter(key), row * key_stride + thread * keys_per_thread
+            key, row * key_stride + thread * keys_per_thread
         ).load(T.vec(keys_per_thread, T.bf16))
-        key_weights = fx.add_offset(fx.get_iter(key_weight), thread * keys_per_thread).load(
+        key_weights = fx.add_offset(key_weight, thread * keys_per_thread).load(
             T.vec(keys_per_thread, T.bf16)
         )
         queries, keys = [], []
@@ -89,16 +89,20 @@ def build_dual_norm(device, query_width, key_width, query_stride, key_stride):
             multiplier = ((fx.Int32(254) - scale) << 23).bitcast(fx.Float32)
             for index in range_constexpr(queries_per_thread):
                 scaled = fx.maxnumf(queries[index] * multiplier, fx.Float32(-448.0))
-                scaled = fx.minnumf(scaled, fx.Float32(448.0))
-                quantized[row, start + index] = scaled.to(fx.Float8E4M3FN)
+                queries[index] = fx.minnumf(scaled, fx.Float32(448.0))
+            destination = fx.add_offset(quantized, row * query_width + start)
+            destination.store(
+                fx.Vector.from_elements(queries, fx.Float32).to(fx.Float8E4M3FN)
+            )
             if thread % lanes_per_group == 0:
-                scales[row, thread // lanes_per_group] = scale.to(fx.Uint8)
+                scale_index = row * (query_width // 32) + thread // lanes_per_group
+                fx.add_offset(scales, scale_index).store(scale.to(fx.Uint8))
         for group in range_constexpr(keys_per_thread):
-            column = thread * keys_per_thread + group
-            value = keys[group] * key_norm * key_weights[group].to(fx.Float32)
-            bits = value.bitcast(fx.Int32)
-            rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
-            normalized[row, column] = rounded.bitcast(fx.Float32).to(fx.BFloat16)
+            keys[group] = keys[group] * key_norm * key_weights[group].to(fx.Float32)
+        key_destination = fx.add_offset(
+            normalized, row * key_width + thread * keys_per_thread
+        )
+        key_destination.store(fx.Vector.from_elements(keys, fx.Float32).to(fx.BFloat16))
 
     @flyc.jit
     def launch(
@@ -108,7 +112,9 @@ def build_dual_norm(device, query_width, key_width, query_stride, key_stride):
         floor: fx.Float32, rows: fx.Int32, stream: fx.Stream,
     ):
         dual_rmsnorm_mxfp8(
-            query, key, query_weight, key_weight, quantized, scales, normalized,
+            fx.get_iter(query), fx.get_iter(key), fx.get_iter(query_weight),
+            fx.get_iter(key_weight), fx.get_iter(quantized), fx.get_iter(scales),
+            fx.get_iter(normalized),
             eps_query, eps_key, floor,
         ).launch(grid=(rows, 1, 1), block=(128, 1, 1), stream=stream)
 
