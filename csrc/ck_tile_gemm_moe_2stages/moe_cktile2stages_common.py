@@ -523,6 +523,13 @@ heuristic_dispatch_dict = {
     "a16w4": a16w4_heuristic_dispatch,
     "a8w4_gfx950": a8w4_gfx950_heuristic_dispatch,
 }
+# The split-k gemm1 that writes the FP32 workspace has no stage 2: its dispatch
+# is the gemm1 half of the BF16 one, so both pick the same kernels.
+for _tag in ("a16w4_gfx950", "a16w4"):
+    _template = heuristic_dispatch_dict[_tag]
+    heuristic_dispatch_dict[f"{_tag}_Cfloat"] = _template[
+        : _template.index("template <>\nstruct moe_gemm2_heuristic_dispatcher")
+    ]
 
 
 bit8_list = ["f8", "i8", "fp8"]

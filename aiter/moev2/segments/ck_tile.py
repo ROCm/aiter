@@ -129,8 +129,18 @@ def cktile_moe_stage1(
         # C++ picks the split-k kernel from this N-wide workspace, also when K
         # only allows k_batch == 1.
         k_batch = _cktile_gemm1_k_batch(model_dim, split_k, k_pad_zeros)
+        if k_batch > 1 and hidden_states.dtype != torch.bfloat16:
+            raise NotImplementedError(
+                f"CK-Tile MXFP4 stage1 sums k_batch={k_batch} split-K partials in an "
+                "FP32 workspace, which only the kernels for BF16 activations write; "
+                f"got {hidden_states.dtype} activations"
+            )
+        # The kernel atomically adds each split's partial, cast to the workspace
+        # dtype: a 16-bit workspace would round every partial and partial sum.
         tmp_out = torch.zeros(
-            (workspace_rows, w1.shape[1]), dtype=dtype, device=out.device
+            (workspace_rows, w1.shape[1]),
+            dtype=torch.float32 if k_batch > 1 else dtype,
+            device=out.device,
         )
     else:
         tmp_out = out
@@ -176,13 +186,15 @@ def cktile_moe_stage1(
             if bias1 is not None:
                 raise ValueError("CK-Tile interleaved split-k bias is not supported")
             inter_dim = out.shape[-1]
+            # The FlyDSL interleaved activations read 16-bit input: round the
+            # FP32 sum of the splits once (a no-op when k_batch == 1).
             if activation == ActivationType.Swiglu:
                 from aiter.ops.flydsl.moe_kernels import (
                     flydsl_swiglu_and_mul_interleaved,
                 )
 
                 flydsl_swiglu_and_mul_interleaved(
-                    valid_out.view(-1, inter_dim * 2),
+                    valid_out.to(dtype).view(-1, inter_dim * 2),
                     out.view(-1, inter_dim),
                 )
             elif activation == ActivationType.Silu:
@@ -191,7 +203,7 @@ def cktile_moe_stage1(
                 )
 
                 flydsl_silu_and_mul_interleaved(
-                    valid_out.view(-1, inter_dim * 2),
+                    valid_out.to(dtype).view(-1, inter_dim * 2),
                     out.view(-1, inter_dim),
                     sorted_token_ids,
                     num_valid_ids,

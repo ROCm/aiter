@@ -292,8 +292,9 @@ torch::Tensor cktile_moe_gemm1(torch::Tensor& XQ,
                                std::optional<int> split_k,
                                std::string kernel_name)
 {
-    TORCH_CHECK(Y.dtype() == at::ScalarType::BFloat16 || Y.dtype() == at::ScalarType::Half,
-                "Out dtype only support BFloat16/Float16!");
+    TORCH_CHECK(Y.dtype() == at::ScalarType::BFloat16 || Y.dtype() == at::ScalarType::Half ||
+                    Y.dtype() == at::ScalarType::Float,
+                "Out dtype only support BFloat16/Float16/Float32!");
     if(exp_bias.has_value())
     {
         TORCH_CHECK(exp_bias.value().dtype() == at::ScalarType::Float,
@@ -340,12 +341,27 @@ torch::Tensor cktile_moe_gemm1(torch::Tensor& XQ,
                 k_batch,
                 " drops K data with k_padded_zeros=",
                 k_padded_zeros.value_or(0));
+    // An FP32 Y is the split-k workspace that the k_batch partials are summed in.
+    TORCH_CHECK(Y.dtype() != at::ScalarType::Float ||
+                    (split_k_kind && XQ.dtype() == at::ScalarType::BFloat16),
+                "cktile_moe_gemm1: an FP32 Y must be the N-wide split-k workspace of BF16 "
+                "activations, got XQ dtype ",
+                XQ.dtype(),
+                " and Y.size(-1)=",
+                Y.size(-1),
+                " for N=",
+                N);
 
     const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(device_of(Y));
 
     // Name-based dispatch: look up kernel by name directly
     if(!kernel_name.empty())
     {
+        // The name lookup holds the BF16-output instances only.
+        TORCH_CHECK(Y.dtype() != at::ScalarType::Float,
+                    "cktile_moe_gemm1: kernel ",
+                    kernel_name,
+                    " writes BF16; an FP32 split-k workspace takes the heuristic kernel");
         TORCH_CHECK((kernel_name.find("SplitK") != std::string::npos) == split_k_kind,
                     "cktile_moe_gemm1: kernel ",
                     kernel_name,
@@ -425,6 +441,25 @@ torch::Tensor cktile_moe_gemm1(torch::Tensor& XQ,
         if(Y.dtype() == at::ScalarType::BFloat16)
         {
             moe_dispatch<bf16, pk_fp4, float, bf16, 1>(
+                M, N, K, MPerBlock, act_op, has_bias, split_k_kind)(XQ,
+                                                                    WQ,
+                                                                    Y,
+                                                                    sorted_ids,
+                                                                    sorted_expert_ids,
+                                                                    max_token_ids,
+                                                                    topk,
+                                                                    n_padded_zeros,
+                                                                    k_padded_zeros,
+                                                                    topk_weight,
+                                                                    x_scale,
+                                                                    w_scale,
+                                                                    exp_bias,
+                                                                    act_op,
+                                                                    k_batch);
+        }
+        else if(Y.dtype() == at::ScalarType::Float)
+        {
+            moe_dispatch<bf16, pk_fp4, float, float, 1>(
                 M, N, K, MPerBlock, act_op, has_bias, split_k_kind)(XQ,
                                                                     WQ,
                                                                     Y,

@@ -10,6 +10,11 @@ masking, so a split of model_dim that is not a multiple of 256 (model_dim=256,
 The same path must trim only up's intermediate_pad tail rows of the standard
 [gate | up] w1; trimming 2 * intermediate_pad used to drop real up channels.
 
+The kernel adds its k_batch partials atomically into the workspace; a BF16
+workspace rounded every partial and partial sum, so k_batch > 1 must sum in
+FP32 and stay at the k_batch = 1 error. Only BF16 activations have FP32-output
+kernels: other activations must be refused at k_batch > 1.
+
 Run this file directly for the numerical/performance sweep and Markdown table;
 use pytest for the numerical, selector and expected-error regression checks.
 """
@@ -34,8 +39,14 @@ from aiter.fused_moe import (
     moe_sorting,
 )
 from aiter.jit.utils.chip_info import get_gfx
+from aiter.moev2.segments import ck_tile as cktile_segment
+from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.quant import per_1x32_f4_quant
-from aiter.ops.shuffle import shuffle_weight
+from aiter.ops.shuffle import (
+    shuffle_scale_a16w4,
+    shuffle_weight,
+    shuffle_weight_a16w4,
+)
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.utility import fp4_utils
 
@@ -91,7 +102,70 @@ def test_cktile_stage1_rejects_unaligned_model_dim(monkeypatch):
         )
 
 
-def _quant(w):
+class _Launched(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("x_dtype", "dtype", "model_dim", "want"),
+    [
+        # model_dim 512 splits 2 ways: the partials sum in FP32, from BF16 only.
+        (torch.bfloat16, torch.bfloat16, 512, torch.float32),
+        (torch.bfloat16, torch.float16, 512, torch.float32),
+        (torch.float16, torch.float16, 512, "for BF16 activations"),
+        (torch.float8_e4m3fn, torch.bfloat16, 512, "for BF16 activations"),
+        # model_dim 256 allows only k_batch 1: the workspace keeps the out dtype.
+        (torch.bfloat16, torch.bfloat16, 256, torch.bfloat16),
+        (torch.float16, torch.float16, 256, torch.float16),
+    ],
+)
+def test_cktile_stage1_split_k_workspace_dtype(
+    monkeypatch, x_dtype, dtype, model_dim, want
+):
+    workspaces = []
+
+    def gemm1(XQ, WQ, Y, *args):
+        workspaces.append(Y)
+        raise _Launched
+
+    monkeypatch.setattr(aiter, "moe_cktile2stages_gemm1", gemm1)
+    hidden_states = torch.zeros(4, model_dim, dtype=x_dtype)
+    w1 = SimpleNamespace(dtype=dtypes.fp4x2, shape=(4, 2 * INTER_DIM, model_dim // 2))
+    w2 = SimpleNamespace(shape=(4, model_dim, INTER_DIM // 2))
+    call = partial(
+        cktile_moe_stage1,
+        hidden_states,
+        w1,
+        w2,
+        None,
+        None,
+        None,
+        None,
+        2,
+        16,
+        None,
+        None,
+        split_k=2,
+        dtype=dtype,
+    )
+    if isinstance(want, str):
+        with pytest.raises(NotImplementedError, match=want):
+            call()
+        assert workspaces == []
+    else:
+        with pytest.raises(_Launched):
+            call()
+        assert workspaces[0].dtype == want
+        assert workspaces[0].shape == (4 * 2, 2 * INTER_DIM)
+
+
+def _quant(w, gate_up=None):
+    """MXFP4 (weight, scale, FP64 dequantized weight) of w, shape (E, N, K).
+
+    gate_up None: the (16, 16) preshuffle. True or False: the a16w4 preshuffle of
+    gate_mode=INTERLEAVE callers, with which the kernel reads w1's [gate | up]
+    rows interleaved in 16-row blocks (gate_up=True); the reference rows follow.
+    """
     E, N, K = w.shape
     q, s = per_1x32_f4_quant(w.reshape(E * N, K), quant_dtype=dtypes.fp4x2)
     q = q.view(E, N, K // 2)
@@ -99,8 +173,27 @@ def _quant(w):
     deq = fp4_utils.mxfp4_to_f32(q) * fp4_utils.e8m0_to_f32(s).repeat_interleave(
         32, -1
     ).view(E, N, K)
-    scale = fp4_utils.e8m0_shuffle(s).view(dtypes.fp8_e8m0)
-    return shuffle_weight(q, (16, 16)), scale, deq.double()
+    if gate_up is None:
+        scale = fp4_utils.e8m0_shuffle(s).view(dtypes.fp8_e8m0)
+        return shuffle_weight(q, (16, 16)), scale, deq.double()
+    scale = shuffle_scale_a16w4(s, E, gate_up).view(dtypes.fp8_e8m0)
+    if gate_up:
+        # Kernel row r is gate (r // 16 even) or up row r // 32 * 16 + r % 16.
+        order = torch.arange(N, device=w.device).view(2, N // 32, 16)
+        deq = deq[:, order.transpose(0, 1).flatten()]
+    return shuffle_weight_a16w4(q, 16, gate_up), scale, deq.double()
+
+
+def _real_route(activation):
+    """(w1 gate_up, w2 gate_up, gate_mode) that the activation's callers use.
+
+    SwiGLU: the (16, 16) preshuffle (gpt-oss). SiLU: the a16w4 gate/up
+    interleaved preshuffle with gate_mode=INTERLEAVE, whose BF16 decode
+    activations take the CK-Tile split-k stage 1.
+    """
+    if activation == ActivationType.Silu:
+        return True, False, GateMode.INTERLEAVE.value
+    return None, None, GateMode.SEPARATED.value
 
 
 def _make(
@@ -113,6 +206,7 @@ def _make(
     inter_dim=INTER_DIM,
     intermediate_pad=0,
     w2_channels=None,
+    gate_up=None,
 ):
     torch.manual_seed(0)
     x = torch.randn(token, model_dim, device="cuda", dtype=torch.bfloat16)
@@ -133,8 +227,10 @@ def _make(
         w2[:, :, hi:] = 0
     score = torch.randn(token, E, device="cuda", dtype=torch.bfloat16)
     topk_weight, topk_ids = fused_topk(x, score, topk, True)
-    w1q, w1_scale, w1_ref = _quant(w1 / model_dim**0.5)
-    w2q, w2_scale, w2_ref = _quant(w2 / inter_dim**0.5)
+    w1q, w1_scale, w1_ref = _quant(w1 / model_dim**0.5, gate_up)
+    w2q, w2_scale, w2_ref = _quant(
+        w2 / inter_dim**0.5, None if gate_up is None else False
+    )
     b1 = b2 = None
     if bias:
         b1 = torch.randn(E, 2 * inter_dim, device="cuda").clamp(-1.0, 1.0)
@@ -150,6 +246,18 @@ def _make(
     )
 
 
+def act_torch(h, activation, inter_dim):
+    """Stage 1's activation of the gate/up rows h (last dimension 2 * inter_dim)."""
+    if activation == ActivationType.Swiglu:
+        gate, up = h.split(inter_dim, dim=-1)
+        gate, up = gate.clamp(max=7.0), up.clamp(-7.0, 7.0)
+        return gate * torch.sigmoid(1.702 * gate) * (up + 1)
+    # fp4 A/W Silu post-activation reads gate/up interleaved in 16-row blocks
+    # (post_activation_layout="auto"): h holds the kernel's rows.
+    gate, up = h.unflatten(-1, (inter_dim // 16, 2, 16)).unbind(-2)
+    return torch.nn.functional.silu(gate.flatten(-2)) * up.flatten(-2)
+
+
 def run_torch(x, topk_weight, topk_ids, w1_ref, w2_ref, activation, b1=None, b2=None):
     inter_dim = w2_ref.shape[-1]
     out = torch.zeros(x.shape, device=x.device, dtype=torch.float64)
@@ -159,15 +267,7 @@ def run_torch(x, topk_weight, topk_ids, w1_ref, w2_ref, activation, b1=None, b2=
             h = w1_ref[e] @ x[m].double()
             if b1 is not None:
                 h = h + b1[e].double()
-            if activation == ActivationType.Swiglu:
-                gate, up = h.split(inter_dim)
-                gate, up = gate.clamp(max=7.0), up.clamp(-7.0, 7.0)
-                a2 = gate * torch.sigmoid(1.702 * gate) * (up + 1)
-            else:
-                # fp4 A/W Silu post-activation reads gate/up interleaved in
-                # 16-row blocks (post_activation_layout="auto").
-                gate, up = h.view(inter_dim // 16, 2, 16).unbind(1)
-                a2 = torch.nn.functional.silu(gate.flatten()) * up.flatten()
+            a2 = act_torch(h, activation, inter_dim)
             y = w2_ref[e] @ a2.to(torch.bfloat16).double()
             if b2 is not None:
                 y = y + b2[e].double()
@@ -456,6 +556,49 @@ def test_cktile_gemm1_rejects_bad_split(
         )
 
 
+_FP32_Y = "an FP32 Y must be the N-wide split-k workspace of BF16 activations"
+
+
+@_SKIP
+@pytest.mark.parametrize(
+    ("x_dtype", "k_batch", "out_width", "extra", "match"),
+    [
+        (torch.bfloat16, 1, _N // 2, {}, _FP32_Y),
+        (torch.float16, 2, _N, {}, _FP32_Y),
+        (dtypes.fp8, 2, _N, {}, _FP32_Y),
+        # The kernel-name lookup holds the BF16-output instances only.
+        (
+            torch.bfloat16,
+            2,
+            _N,
+            {"kernel_name": _GEMM1_NAME + "_SplitK"},
+            "writes BF16; an FP32 split-k workspace takes the heuristic kernel",
+        ),
+    ],
+)
+def test_cktile_gemm1_rejects_fp32_y(x_dtype, k_batch, out_width, extra, match):
+    topk, token, block_m = 2, 4, 16
+    x, w, w_scale, sorted_ids, sorted_expert_ids, num_valid_ids = _direct_args(
+        512, _N, x_dtype, block_m, topk=topk, token=token
+    )
+    out = torch.zeros(token * topk, out_width, device="cuda", dtype=torch.float32)
+    with pytest.raises(RuntimeError, match=match):
+        aiter.moe_cktile2stages_gemm1(
+            x,
+            w,
+            out,
+            sorted_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            topk,
+            w_scale=w_scale,
+            activation=_SWIGLU,
+            block_m=block_m,
+            split_k=k_batch,
+            **extra,
+        )
+
+
 @_SKIP
 def test_cktile_a8w4_gemm1_rejects_partial_k_tile():
     # a8w4 (fp8 activations) has no split-k instance; its fused gate/up
@@ -515,6 +658,158 @@ def test_silu_cktile_stage1_forced_split(model_dim, split_k, k_batch):
         model_dim, 128, 4, 1, ActivationType.Silu, split_k=split_k
     )
     assert ret["k_batch"] == k_batch
+
+
+def _route_stage1(
+    x,
+    topk_weight,
+    topk_ids,
+    w1,
+    w2,
+    activation,
+    k_batch=None,
+    bias=(None, None),
+    gate_mode=GateMode.SEPARATED.value,
+):
+    """Run fused_moe on its default route (no AITER_KSPLIT or AITER_FLYDSL_FORCE).
+
+    Returns the k_batch and the gate/up workspace of its one CK-Tile split-k
+    stage 1, and the stage 1 output that stage 2 reads, one row per (token, slot).
+    `k_batch` forces the split, as a K that allows no other split does.
+    """
+    gemm1, gemm2 = aiter.moe_cktile2stages_gemm1, aiter.moe_cktile2stages_gemm2
+    sig = inspect.signature(gemm1)
+    stage1, stage2_inputs = [], []
+
+    def spy1(*args, **kwargs):
+        bound = sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        stage1.append(bound.arguments)
+        return gemm1(*args, **kwargs)
+
+    def spy2(a2, *args, **kwargs):
+        stage2_inputs.append(a2)
+        return gemm2(a2, *args, **kwargs)
+
+    fused_moe_module.get_ksplit.cache_clear()
+    fused_moe_module.get_2stage_cfgs.cache_clear()
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.delenv("AITER_KSPLIT", raising=False)
+            patch.delenv("AITER_FLYDSL_FORCE", raising=False)
+            patch.setattr(aiter, "moe_cktile2stages_gemm1", spy1)
+            patch.setattr(aiter, "moe_cktile2stages_gemm2", spy2)
+            if k_batch is not None:
+                patch.setattr(
+                    cktile_segment, "_cktile_gemm1_k_batch", lambda *_: k_batch
+                )
+            fused_moe(
+                x,
+                w1[0],
+                w2[0],
+                topk_weight,
+                topk_ids,
+                activation=activation,
+                quant_type=QuantType.per_1x32,
+                w1_scale=w1[1],
+                w2_scale=w2[1],
+                bias1=bias[0],
+                bias2=bias[1],
+                gate_mode=gate_mode,
+            )
+    finally:
+        fused_moe_module.get_ksplit.cache_clear()
+        fused_moe_module.get_2stage_cfgs.cache_clear()
+    assert (len(stage1), len(stage2_inputs)) == (1, 1), "not the CK-Tile route"
+    call = stage1[0]
+    # The split-k kernel writes the raw N-wide gate/up rows.
+    assert call["Y"].shape[-1] == w1[0].shape[1], "not the split-k kernel"
+    rows = topk_ids.numel()
+    return call["split_k"], call["Y"][:rows], stage2_inputs[0].reshape(rows, -1)
+
+
+def _gate_up_torch(x, topk_ids, w1_ref, b1=None):
+    """FP64 gate/up rows of stage 1, one per (token, slot)."""
+    rows = []
+    for m, k in itertools.product(range(x.shape[0]), range(topk_ids.shape[1])):
+        e = topk_ids[m, k]
+        h = w1_ref[e] @ x[m].double()
+        rows.append(h if b1 is None else h + b1[e].double())
+    return torch.stack(rows)
+
+
+def _rel(out, ref):
+    return ((out.double() - ref).norm() / ref.norm()).item()
+
+
+def _gate_rows(activation, n):
+    """Gate rows of the kernel's w1 on the real route (`_real_route`): [gate | up]
+    for Swiglu, interleaved in 16-row blocks for the a16w4 Silu weights."""
+    rows = torch.arange(n, device="cuda")
+    if activation == ActivationType.Swiglu:
+        return rows < n // 2
+    return rows // 16 % 2 == 0
+
+
+@_SKIP
+@pytest.mark.parametrize("k_batch", [2, 4])
+@pytest.mark.parametrize("activation", [_SWIGLU, ActivationType.Silu])
+def test_cktile_stage1_split_k_partials_cancel(activation, k_batch):
+    # Every gate row gets +16384 from K tile 0 and -16382 from K tile 3: the
+    # sum is 2. A BF16 partial loses it (-16382 rounds to -16384); FP32 keeps it.
+    E, topk, token, model_dim = 4, 2, 1, 1024
+    torch.manual_seed(0)
+    x = torch.ones(token, model_dim, device="cuda", dtype=torch.bfloat16)
+    x[:, -1] = 0.96875
+    # Callers' w1 is [gate | up]; the kernel's rows are `_gate_rows`.
+    gate = torch.arange(2 * INTER_DIM, device="cuda") < INTER_DIM
+    w1 = torch.zeros(E, 2 * INTER_DIM, model_dim, device="cuda", dtype=torch.bfloat16)
+    w1[:, gate, :256] = 64.0
+    w1[:, gate, -256:] = -64.0
+    w1[:, ~gate, 0] = 1.0
+    w2 = torch.randn(E, model_dim, INTER_DIM, device="cuda", dtype=torch.bfloat16)
+    score = torch.randn(token, E, device="cuda", dtype=torch.bfloat16)
+    topk_weight, topk_ids = fused_topk(x, score, topk, True)
+    w1_gate_up, w2_gate_up, gate_mode = _real_route(activation)
+    w1 = _quant(w1, w1_gate_up)
+    w2 = _quant(w2 / INTER_DIM**0.5, w2_gate_up)
+    got_k_batch, workspace, a2 = _route_stage1(
+        x, topk_weight, topk_ids, w1, w2, activation, k_batch, gate_mode=gate_mode
+    )
+    assert got_k_batch == k_batch
+    gate = _gate_rows(activation, 2 * INTER_DIM)
+    h = _gate_up_torch(x, topk_ids, w1[2])
+    assert torch.equal(h[:, gate], torch.full_like(h[:, gate], 2.0))
+    assert torch.equal(workspace[:, gate].double(), h[:, gate])
+    assert _rel(a2, act_torch(h, activation, INTER_DIM)) < 1e-2
+
+
+@_SKIP
+@pytest.mark.parametrize(
+    ("activation", "bias"),
+    [(_SWIGLU, False), (_SWIGLU, True), (ActivationType.Silu, False)],
+)
+def test_cktile_stage1_split_k_error_at_k_batch_1(activation, bias):
+    # D=6144 is 24 K tiles; one token pair on 8 experts leaves most CUs idle, so
+    # the default route splits K (24 ways on 256 CUs).
+    w1_gate_up, _, gate_mode = _real_route(activation)
+    x, topk_weight, topk_ids, w1, w2, b = _make(
+        6144, 8, 2, 2, bias=bias, gate_up=w1_gate_up
+    )
+    route = partial(
+        _route_stage1, x, topk_weight, topk_ids, w1, w2, activation, gate_mode=gate_mode
+    )
+    k_batch, _, a2 = route(bias=b)
+    one, workspace_one, a2_one = route(1, b)
+    assert k_batch > 1 and one == 1
+    # k_batch == 1 keeps the BF16 workspace.
+    assert workspace_one.dtype == torch.bfloat16
+    ref = act_torch(_gate_up_torch(x, topk_ids, w1[2], b[0]), activation, INTER_DIM)
+    err, err_one = _rel(a2, ref), _rel(a2_one, ref)
+    # The FP32 sum is rounded at most once, where k_batch = 1 rounds: about
+    # equal for the interleaved layout's BF16 cast, below for the standard
+    # layout's FP32 activation. BF16 partials add a rounding per split.
+    assert err <= 1.1 * err_one, f"k_batch={k_batch}: {err:.3e} vs {err_one:.3e}"
 
 
 def main():

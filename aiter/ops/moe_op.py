@@ -528,7 +528,8 @@ def moe_cktile2stages_gemm1(
 ):
     """Y's width selects the kernel: N = WQ.size(1) writes raw gate|up (split-k
     kernel, any split_k), N/2 applies the gated activation (split_k must be 1).
-    Relu2 is gate-only: Y is N wide and split_k must be 1."""
+    Relu2 is gate-only: Y is N wide and split_k must be 1. The split-k kernel
+    also takes an FP32 Y for BF16 XQ, without kernel_name."""
     return moe_cktile2stages_gemm1_ck(
         XQ,
         WQ,
