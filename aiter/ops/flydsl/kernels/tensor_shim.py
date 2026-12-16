@@ -33,7 +33,13 @@ AITER_FLYDSL_KERNARG_PRELOAD_COUNT = int(
     os.environ.get("AITER_FLYDSL_KERNARG_PRELOAD_COUNT", "32")
 )
 
-_PRELOAD_COMPILE_LOCK = threading.RLock()
+# Serializes every FlyDSL trace/compile this module starts: preloads and the
+# first call of a launcher. Tracing a JitFunction mutates the launcher and its
+# KernelFunctions, and FlyDSL keeps the kernel being traced in a process-global
+# (KernelFunction._current), so two threads must not trace at once, even two
+# different launchers. Reentrant: a trace may reach _run_compiled again. Calls
+# that hit a compiled launcher never take it.
+_COMPILE_LOCK = threading.RLock()
 
 
 def set_kernarg_preload(jit_fn, count=16):
@@ -374,23 +380,32 @@ def _run_compiled(exe, *args, specialization_key=None):
     if env.compile.compile_only:
         # A callable warmed during execution must not dispatch when a later
         # preload switches to compile-only. Preserve it for execution to resume.
-        _compile_and_run(exe, *args)
+        with _COMPILE_LOCK:
+            _compile_and_run(exe, *args)
         return
+    cf = _compiled_for(exe, specialization_key)
+    if cf is None:
+        with _COMPILE_LOCK:
+            # Another thread may have compiled it while this one waited.
+            cf = _compiled_for(exe, specialization_key)
+            if cf is None:
+                cf = _compile_and_run(exe, *args)
+                if specialization_key is None:
+                    exe._cf = cf
+                else:
+                    if not hasattr(exe, "_cf_by_specialization"):
+                        exe._cf_by_specialization = {}
+                    exe._cf_by_specialization[specialization_key] = cf
+                return
+    cf(*args)
+
+
+def _compiled_for(exe, specialization_key):
+    """The ``CompiledFunction`` ``_run_compiled`` keeps for this call, or None."""
     if specialization_key is None:
-        cf = getattr(exe, "_cf", None)
-    else:
-        cache = getattr(exe, "_cf_by_specialization", None)
-        cf = cache.get(specialization_key) if cache is not None else None
-    if cf is not None:
-        cf(*args)
-        return
-    cf = _compile_and_run(exe, *args)
-    if specialization_key is None:
-        exe._cf = cf
-    else:
-        if not hasattr(exe, "_cf_by_specialization"):
-            exe._cf_by_specialization = {}
-        exe._cf_by_specialization[specialization_key] = cf
+        return getattr(exe, "_cf", None)
+    cache = getattr(exe, "_cf_by_specialization", None)
+    return cache.get(specialization_key) if cache is not None else None
 
 
 def _aot_prebuilding() -> bool:
@@ -463,7 +478,7 @@ def _preload_compiled(exe, *args, specialization_key=None):
     # Not loaded: this process has no AOT cache to protect.
     aot_cache = sys.modules.get("aiter.aot.flydsl.aot_cache")
 
-    with _PRELOAD_COMPILE_LOCK:
+    with _COMPILE_LOCK:
         old_compile_only = os.environ.get("COMPILE_ONLY")
         # Not a prebuild: a launch of another thread, which sees COMPILE_ONLY
         # meanwhile, builds an AOT cache entry only as a launch may

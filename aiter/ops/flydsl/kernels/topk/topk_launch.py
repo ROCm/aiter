@@ -7,7 +7,10 @@ import copy
 
 import torch
 
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    _COMPILE_LOCK,
+    _run_compiled,
+)
 
 # A JitFunction's per-device state, each with the value it starts from: its
 # in-process caches, its own and its disk-cache manager's, which FlyDSL keys
@@ -45,6 +48,17 @@ def _launcher_on(exe, device):
     Raises rather than share `exe` with a further GPU when this FlyDSL lacks a
     piece of that state: the copy could not be told apart from the original.
     """
+    by_device = exe.__dict__.get("_topk_by_device")
+    own = None if by_device is None else by_device.get(device)
+    if own is not None:
+        return own
+    # Two threads on two GPUs would otherwise both find no launcher yet and both
+    # take `exe` itself.
+    with _COMPILE_LOCK:
+        return _new_launcher_on(exe, device)
+
+
+def _new_launcher_on(exe, device):
     by_device = exe.__dict__.get("_topk_by_device")
     if by_device is None:
         by_device = exe._topk_by_device = {}
