@@ -229,6 +229,19 @@ class Gemm:
             scaleB=scaleB,
             bpreshuffle=self.is_shuffle,
         )
+        # hipBLASLt's own pick for the same call (what solution_index=-1 runs);
+        # timed in the accurate pass whether or not the fast screen keeps it.
+        from aiter.ops.gradlib import hipb_heuristic_sol
+
+        self.hipb_own_pick = hipb_heuristic_sol(
+            self.inp,
+            self.weights.t(),
+            bias=self.bias,
+            out_dtype=self.outdtype,
+            scaleA=scaleA,
+            scaleB=scaleB,
+            bpreshuffle=self.is_shuffle,
+        )
         print(
             "M N K bias dtype outdtype",
             self.m,
@@ -253,8 +266,16 @@ class Gemm:
         solutions = self.hipb_sols
         if top_sols:
             solutions = self.hipb_top_sols
+        entries = [(solidx, "") for solidx in solutions]
+        own = getattr(self, "hipb_own_pick", None)
+        if fast_mode == 0 and own is not None:
+            try:
+                name = aiter.getHipblasltKernelName(int(own))
+            except Exception:  # noqa: BLE001 - the name is informational
+                name = f"hipblaslt_sol{own}"
+            entries.append((own, f"{name} [own-pick]"))
         task = []
-        for solidx in solutions:
+        for solidx, kernel_name in entries:
             info = (
                 (
                     self.m,
@@ -268,7 +289,7 @@ class Gemm:
                 ),
                 solidx,
                 0,  # splitK
-                "",  # kernelName
+                kernel_name,  # "" = resolved from solidx by the caller
                 "hipblaslt",
                 self.is_shuffle,
             )
@@ -312,7 +333,7 @@ class Gemm:
             )
         in_data = [
             (
-                len(solutions),
+                len(entries),
                 (),
             )
         ]
