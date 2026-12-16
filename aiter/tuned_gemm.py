@@ -441,6 +441,43 @@ def gemm_a16w16_out(
         raise RuntimeError("gemm_a16w16_out: the result was not written into out=")
 
 
+def _flydsl_bf16_options(rows: int, columns: int, depth: int) -> dict:
+    """Select gfx1250 projection tiles by output area and aspect ratio."""
+    if depth < 512 or depth % 128:
+        return {}
+    area = rows * columns
+    if depth >= 5120 and depth % 1024 == 0 and area <= 65536 and columns <= 1024:
+        return dict(
+            tile_m=16, tile_n=16, tile_k=128, m_warp=1, n_warp=1,
+            num_buffers=6, split_k=8,
+        )
+    if columns <= 32:
+        return dict(
+            tile_m=64, tile_n=32, tile_k=128, m_warp=2, n_warp=1, num_buffers=4,
+        )
+    if rows <= 16 or (depth <= 1024 and rows <= 128):
+        return dict(
+            tile_m=16, tile_n=64, tile_k=128, m_warp=1, n_warp=2, num_buffers=4,
+        )
+    if area <= 262144 and depth >= 2048 and depth % 512 == 0:
+        return dict(
+            tile_m=32, tile_n=32, tile_k=128, m_warp=1, n_warp=1,
+            split_k=4, num_buffers=4,
+        )
+    if area <= 1048576:
+        return dict(
+            tile_m=32, tile_n=64, tile_k=128, m_warp=1, n_warp=2, num_buffers=4,
+        )
+    if area <= 4194304 or rows <= 128:
+        return dict(
+            tile_m=64, tile_n=128, tile_k=64, m_warp=2, n_warp=2, num_buffers=4,
+        )
+    return dict(
+        tile_m=128, tile_n=128, tile_k=64, m_warp=2, n_warp=2,
+        num_buffers=4, variant="compute_bound",
+    )
+
+
 def _opus_reads_layout(operand: Tensor, k: int) -> bool:
     """Whether the OPUS launcher accepts this 2D operand: K-contiguous rows
     with an optional padded leading dimension. It raises on any other layout."""
@@ -549,12 +586,7 @@ def _gemm_a16w16(
         ):
             from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16
 
-            options = {}
-            if m <= 128 and n <= 512 and k >= 5 * 1024 and k % 1024 == 0:
-                options = dict(
-                    tile_m=16, tile_n=16, tile_k=128, m_warp=1, n_warp=1,
-                    num_buffers=6, split_k=8,
-                )
+            options = _flydsl_bf16_options(m, n, k)
             result = gemm_a16w16(
                 inp_view, B, dtype=otype, y=None if out is None else out.view(m, n),
                 **options,

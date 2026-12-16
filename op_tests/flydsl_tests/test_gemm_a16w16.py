@@ -351,5 +351,36 @@ def main():
         )
 
 
+def test_projection_dispatch_replay(monkeypatch):
+    """Check caller-owned output and graph replays for BF16 projection tiles."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.tuned_gemm import _gemm_a16w16
+
+    if get_gfx_runtime() != "gfx1250":
+        return
+    monkeypatch.setattr("aiter.tuned_gemm._PREFER_FLYDSL_BF16", True)
+    shapes = (
+        (63, 1024, 5120), (513, 384, 5120), (2049, 32, 5120),
+        (128, 32320, 5120), (64, 128, 512), (8192, 128, 512),
+        (16384, 384, 5120), (31, 256, 7168),
+    )
+    for rows, columns, depth in shapes:
+        inputs = torch.randn(rows, depth, dtype=torch.bfloat16, device="cuda")
+        weights = torch.randn(columns, depth, dtype=torch.bfloat16, device="cuda")
+        for dtype in (torch.bfloat16, torch.float32):
+            output = torch.empty(rows, columns, dtype=dtype, device="cuda")
+            result = _gemm_a16w16(inputs, weights, otype=dtype, out=output)
+            assert result.data_ptr() == output.data_ptr()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                _gemm_a16w16(inputs, weights, otype=dtype, out=output)
+            for _ in range(3):
+                inputs.normal_()
+                output.fill_(float("nan"))
+                graph.replay()
+                expected = inputs.float() @ weights.float().T
+                torch.testing.assert_close(output.float(), expected, atol=0.01, rtol=0.005)
+
+
 if __name__ == "__main__":
     main()
