@@ -2931,7 +2931,9 @@ class CustomAllreduce:
                 words = source.view(torch.int32)
                 width = words.numel() if dim == 0 else inp.shape[-1] * inp.element_size() // 4
                 _run_compiled(
-                    build_peer_gather(self.device.index, self.rank, self.world_size),
+                    build_peer_gather(
+                        self.device.index, self.rank, self.world_size, rank_major=dim == 0
+                    ),
                     words, *self._flydsl_gather, target.flatten().view(torch.int32),
                     words.numel(), width, current_stream_arg(self.device),
                 )

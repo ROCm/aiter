@@ -9,7 +9,7 @@ from . import communication_ops_utils as comm
 
 
 @cache
-def build_peer_gather(device, rank, world):
+def build_peer_gather(device, rank, world, rank_major=False):
     """Publish staged data, read it on every peer, then release the storage."""
     @flyc.kernel
     def stage_peer_input(data: fx.Tensor, peers: fx.Tensor, size: fx.Int32):
@@ -38,7 +38,10 @@ def build_peer_gather(device, rank, world):
         index = fx.block_idx.x * 256 + fx.thread_idx.x
         source = fx.block_idx.y
         if index < size:
-            target = (index // width * world + source) * width + index % width
+            if fx.const_expr(rank_major):
+                target = source * size + index
+            else:
+                target = (index // width * world + source) * width + index % width
             output[target] = comm.load_i32_system(peers[source] + 128, index)
 
     @flyc.jit
