@@ -747,7 +747,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
         // The remaining 1..2 tiles get 4..8 independent 64-row groups per head
         // instead of leaving most CUs idle for an entire 256-row round.
         if(muse_tp4 && window_size == 0 && !small_tiles && tiles > 16 && tiles <= 34 &&
-           tail_tiles <= 2 && max_seqlen_k <= 196608)
+           tail_tiles <= 2 && max_seqlen_k <= 262144)
         {
             gdx        = (tiles - tail_tiles) / 2;
             middle_gdx = tail_tiles * (tile_q / kMiddleTileQ);
