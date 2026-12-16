@@ -363,6 +363,7 @@ def test_projection_dispatch_replay(monkeypatch):
         (63, 1024, 5120), (513, 384, 5120), (2049, 32, 5120),
         (128, 32320, 5120), (64, 128, 512), (8192, 128, 512),
         (16384, 384, 5120), (31, 256, 7168),
+        (2048, 384, 5120), (2048, 1024, 5120), (1025, 512, 2048),
     )
     for rows, columns, depth in shapes:
         inputs = torch.randn(rows, depth, dtype=torch.bfloat16, device="cuda")

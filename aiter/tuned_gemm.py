@@ -465,10 +465,20 @@ def _flydsl_bf16_options(rows: int, columns: int, depth: int) -> dict:
             split_k=4, num_buffers=4,
         )
     if area <= 1048576:
+        if depth >= 2048 and columns >= 128:
+            return dict(
+                tile_m=64, tile_n=64, tile_k=128, m_warp=2, n_warp=2,
+                num_buffers=6, sched_strategy="max-ilp",
+            )
         return dict(
             tile_m=32, tile_n=64, tile_k=128, m_warp=1, n_warp=2, num_buffers=4,
         )
     if area <= 4194304 or rows <= 128:
+        if rows >= 512 and depth >= 2048:
+            return dict(
+                tile_m=64, tile_n=128, tile_k=64, m_warp=2, n_warp=2,
+                num_buffers=6, variant="compute_bound",
+            )
         return dict(
             tile_m=64, tile_n=128, tile_k=64, m_warp=2, n_warp=2, num_buffers=4,
         )
