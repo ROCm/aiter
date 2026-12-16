@@ -61,16 +61,20 @@ def perftest(
 ):
     def decorator(func):
         def wrapper(*args, **kwargs):
+            _cold_fallback.clear()
             num = num_rotate_args
             cold = num < 1
+            flush = cold
             pristine = None
             if cold:
                 warn_if_unrotatable(func, args, kwargs)
                 gpu_id = torch.cuda.current_device()
                 # Before free memory is read, so the copies leave room for it.
-                llc_flush_buffer(gpu_id)
+                flush = flush_buffer_fits(func, gpu_id)
                 free_memory = torch.cuda.mem_get_info(gpu_id)[0]
                 passed = _device_tensor_bytes(args, kwargs, gpu_id) + 1
+                # A deep copy clones each tensor's whole storage, not just its view.
+                stored = _device_storage_bytes(args, kwargs, gpu_id) + 1
                 # The flush colds the first pass; a ring that reads 2 x LLC keeps later
                 # passes cold. A sparse call reads less than it is passed (a MoE reads
                 # only its routed experts), so the ring is sized by what one call reads.
@@ -80,7 +84,7 @@ def perftest(
                 wanted = min(math.ceil(2 * llc_bytes(gpu_id) / read), num_iters)
                 # A one-slot ring never reads the snapshot, so it must not take memory
                 # from the profiling call.
-                if wanted > 1 and 2 * passed <= free_memory:
+                if wanted > 1 and 2 * stored <= free_memory:
                     pristine = copy.deepcopy((args, kwargs))
                 profile = None
                 try:
@@ -104,10 +108,8 @@ def perftest(
 
                 free_memory = torch.cuda.mem_get_info(gpu_id)[0]
                 if pristine is not None:
-                    free_memory += _device_tensor_bytes(*pristine, gpu_id)
-                copies_fit = (
-                    (free_memory - iter_used_memory + inputSize) * 0.9 / inputSize
-                )
+                    free_memory += _device_storage_bytes(*pristine, gpu_id)
+                copies_fit = (free_memory - iter_used_memory + inputSize) * 0.9 / stored
                 num = math.ceil(max(min(wanted, copies_fit), 0))
                 warn_if_memory_capped(func, num, wanted)
             num = min(num, num_iters)
@@ -142,7 +144,7 @@ def perftest(
                 if use_cuda_event:
                     return data, avg
 
-            if cold:
+            if flush:
                 flush_llc(gpu_id)
                 torch.cuda.synchronize()
             with tpf.profile(
@@ -166,7 +168,7 @@ def perftest(
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
                     data = run_iters_rotate(num_iters, func, rotate_args)
-                if cold:
+                if flush:
                     flush_llc(gpu_id)
                     torch.cuda.synchronize()
                 with tpf.profile(
@@ -290,8 +292,33 @@ def _device_tensor_bytes(args, kwargs, device_index=None):
     return sum(t.nbytes for t in tensors.values())
 
 
+def _device_storage_bytes(args, kwargs, device_index=None):
+    """GPU bytes a deep copy of `args` and `kwargs` allocates: each storage once, whole."""
+    storages = {}
+    for t in (*args, *kwargs.values()):
+        if not (
+            isinstance(t, torch.Tensor)
+            and t.is_cuda
+            and device_index in (None, t.device.index)
+        ):
+            continue
+        if t.layout != torch.strided:
+            storages[id(t)] = t.nbytes
+            continue
+        storage = t.untyped_storage()
+        storages[storage.data_ptr()] = storage.nbytes()
+    return sum(storages.values())
+
+
 _warned_unrotatable = set()
 _warned_memory_capped = set()
+_warned_no_flush = set()
+_cold_fallback = []
+
+
+def perftest_cold_fallback():
+    """Why the last `perftest` call in this process could not time cold, or "" if it did."""
+    return "; ".join(_cold_fallback)
 
 
 def _is_oom(exc):
@@ -331,6 +358,7 @@ def warn_if_memory_capped(func, num, wanted):
     num = max(num, 1)
     if num >= wanted:
         return
+    _cold_fallback.append(f"free memory fits {num} of {wanted} input copies")
     name, key = _func_label(func)
     if key in _warned_memory_capped:
         return
@@ -339,6 +367,25 @@ def warn_if_memory_capped(func, num, wanted):
         f"perftest: free memory fits {num} of the {wanted} input copies {name} "
         "needs, so later timed passes may read its inputs from the LLC and time warm."
     )
+
+
+def flush_buffer_fits(func, device):
+    """Allocate the LLC flush buffer; False, with a warning once per function, when it does not fit."""
+    try:
+        llc_flush_buffer(device)
+        return True
+    except RuntimeError as e:
+        if not _is_oom(e):
+            raise
+    _cold_fallback.append("the LLC flush buffer does not fit in free memory")
+    name, key = _func_label(func)
+    if key not in _warned_no_flush:
+        _warned_no_flush.add(key)
+        logger.warning(
+            f"perftest: the LLC flush buffer does not fit beside {name}, "
+            "so it is timed without a flush and may read its inputs from cache."
+        )
+    return False
 
 
 def _tensor_pairs(dst, src):

@@ -8,6 +8,7 @@ Run: python3 -m unittest op_tests.tuning_tests.test_perftest_rotation -v
 
 import copy
 import gc
+import importlib
 import types
 import unittest
 from unittest.mock import patch
@@ -427,6 +428,73 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
         self.assertEqual(
             benchmark_cache._flush_partials(device).sum().item(), buf.numel()
         )
+
+    def test_snapshot_and_copies_are_budgeted_by_whole_storages(self):
+        # A 64 KiB view of a 256 KiB tensor plus a 64 KiB output: 128 KiB passed, but
+        # a deep copy clones 320 KiB. 512 KiB free fits two snapshots by view size and
+        # not even one pair by storage.
+        base = torch.ones(65536, device="cuda")
+        x, out = base[:16384], torch.empty(16384, device="cuda")
+        total = torch.cuda.mem_get_info()[1]
+        trace = []
+
+        def func(x, out):
+            trace.append(out.data_ptr())
+            return out.copy_(x)
+
+        with (
+            patch.object(test_common, "flush_llc"),
+            patch.object(test_common, "llc_bytes", return_value=256 << 10),
+            patch.object(torch.cuda, "mem_get_info", return_value=(512 << 10, total)),
+            patch.object(test_common, "restore_from_snapshot") as restore,
+        ):
+            perftest(num_iters=8)(func)(x, out)
+        restore.assert_not_called()
+        self.assertEqual(len(set(trace[-8:])), 2)
+        self.assertEqual(
+            test_common.perftest_cold_fallback(),
+            "free memory fits 2 of 4 input copies",
+        )
+
+
+class TestColdFallbackStatus(unittest.TestCase):
+    """mp_tuner tells a cold setup that did not fit apart from a kernel OOM."""
+
+    def _run(self, func, flush_buffer_oom=False):
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        x = torch.ones(16384, device="cuda")
+        out = torch.empty_like(x)
+        oom = torch.cuda.OutOfMemoryError("HIP out of memory")
+        with (
+            patch.object(
+                test_common,
+                "llc_flush_buffer",
+                side_effect=oom if flush_buffer_oom else None,
+            ),
+            patch.object(test_common, "flush_llc") as flush,
+        ):
+            result = tuner.worker(0, "candidate", func, [x, out], {})
+        return result, flush
+
+    def test_flush_buffer_oom_is_timed_warm_and_reported(self):
+        result, flush = self._run(lambda x, out: out.copy_(x), flush_buffer_oom=True)
+        flush.assert_not_called()
+        self.assertEqual(result.status, "ok_warm")
+        self.assertGreater(result.us, 0)
+        self.assertIn("flush buffer does not fit", result.detail)
+
+    def test_a_cold_run_after_a_warm_one_is_ok(self):
+        self._run(lambda x, out: out.copy_(x), flush_buffer_oom=True)
+        result, flush = self._run(lambda x, out: out.copy_(x))
+        flush.assert_called_once()
+        self.assertEqual((result.status, result.detail), ("ok", ""))
+
+    def test_workspace_oom_is_still_a_kernel_oom(self):
+        def needs_workspace(x, out):
+            raise torch.cuda.OutOfMemoryError("HIP out of memory")
+
+        result, _ = self._run(needs_workspace)
+        self.assertEqual((result.us, result.status), (-1, "oom_runtime"))
 
 
 def _cache(level, kib, instances=1):
