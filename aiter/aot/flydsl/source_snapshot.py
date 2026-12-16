@@ -39,7 +39,7 @@ ENV: dict = {}
 
 
 def _roots() -> tuple:
-    """The directories in aiter that declared sources are in: this one, and
+    """The directories in aiter that declared sources are in: aiter/ops/flydsl, and
     those of the declared files outside it (``aiter/aot/flydsl/sources.py``).
     Each as found and real: a module's path is checked before it is
     resolved (``_record``), and the install may be under a symlink."""
@@ -47,7 +47,11 @@ def _roots() -> tuple:
 
     roots = set()
     for here in (os.path.abspath, os.path.realpath):
-        base = os.path.dirname(here(__file__)) + os.sep
+        # The declared sources are relative to aiter/ops/flydsl.
+        base = (
+            here(os.path.join(os.path.dirname(__file__), "..", "..", "ops", "flydsl"))
+            + os.sep
+        )
         roots.add(base)
         for sources in (
             COMMON_SOURCES,
