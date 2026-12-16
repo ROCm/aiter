@@ -1155,6 +1155,15 @@ def _select_opus_for_test(monkeypatch):
     monkeypatch.setattr(mha_ops, "_gfx950_bf16_fwd_backend", lambda *a, **kw: "opus")
 
 
+def _check_public_opus_lse(lse, opus_lse, seqlen_kv):
+    # The CK-free public API preserves Triton's zero for empty KV. The
+    # direct OPUS API always returns the true log denominator.
+    if seqlen_kv == 0 and not mha_ops.ENABLE_CK:
+        assert lse.count_nonzero() == 0
+    else:
+        torch.testing.assert_close(lse, opus_lse)
+
+
 def _opus_sink(nheads, enabled, hi=False):
     """One learned fp32 logit per query head, or None.
 
@@ -1218,14 +1227,13 @@ def _run_opus_batch_case(
             return_attn_probs=False,
             sink_ptr=sink,
         )
-        # The dispatch chain tries several backends before OPUS; without this the
-        # checks below could be validating a different kernel.
-        out_opus = fmha_fwd_bf16_opus_fwd(
+        out_opus, opus_lse = fmha_fwd_bf16_opus_fwd(
             q,
             k,
             v,
             softmax_scale=d_qk**-0.5,
             causal=causal,
+            return_lse=True,
             window_size_left=window_size_left,
             sink=sink,
         )
@@ -1263,7 +1271,8 @@ def _run_opus_batch_case(
     no_key = opus_ref_lse(q, k, causal, window_size_left=window_size_left)
     lse_ref = torch.logaddexp(no_key, sink.view(1, nheads, 1)) if with_sink else no_key
     assert tuple(lse.shape) == (batch_size, nheads, seqlen_q), f"lse {tuple(lse.shape)}"
-    opus_check_lse(tag, lse, lse_ref)
+    _check_public_opus_lse(lse, opus_lse, seqlen_kv)
+    opus_check_lse(tag, opus_lse, lse_ref)
 
     dead = torch.isneginf(no_key)  # rows that see no keys -> O must be exactly 0
     if dead.any():
@@ -1510,18 +1519,22 @@ def test_flash_attn_func_opus_sink_below_sentinel(seqlen_kv, d, monkeypatch):
         out, lse = aiter.flash_attn_func(
             q, k, v, causal=True, return_lse=True, sink_ptr=sink
         )
-        out_opus = fmha_fwd_bf16_opus_fwd(
-            q, k, v, softmax_scale=d**-0.5, causal=True, sink=sink
+        out_opus, opus_lse = fmha_fwd_bf16_opus_fwd(
+            q, k, v, softmax_scale=d**-0.5, causal=True, sink=sink, return_lse=True
         )
         out_nosink = fmha_fwd_bf16_opus_fwd(q, k, v, softmax_scale=d**-0.5, causal=True)
     assert torch.equal(out, out_opus), "did not route to the OPUS kernel"
     no_key = opus_ref_lse(q, k, True)
     dead = torch.isneginf(no_key)
     assert dead.any()
+    _check_public_opus_lse(lse, opus_lse, seqlen_kv)
     torch.testing.assert_close(
-        lse[dead], sink.view(1, nheads, 1).expand_as(lse)[dead], rtol=1e-6, atol=0
+        opus_lse[dead],
+        sink.view(1, nheads, 1).expand_as(opus_lse)[dead],
+        rtol=1e-6,
+        atol=0,
     )
-    opus_check_lse(f"opus-d{d}-sink-below-sentinel", lse[~dead], no_key[~dead])
+    opus_check_lse(f"opus-d{d}-sink-below-sentinel", opus_lse[~dead], no_key[~dead])
     torch.testing.assert_close(out, out_nosink)
 
 
@@ -1556,6 +1569,100 @@ def test_flash_attn_func_sink_requires_grad(d, grad_on):
     else:
         with pytest.raises(NotImplementedError, match="sink"):
             aiter.flash_attn_func(q, k, v, sink_ptr=sink)
+
+
+@pytest.mark.parametrize("enable_ck", [False, True])
+@pytest.mark.parametrize("with_sink", [False, True])
+@pytest.mark.parametrize(
+    "d,dv,enable_opus",
+    [(80, 80, False), (128, 128, False), (128, 128, True), (192, 128, False)],
+)
+def test_dense_empty_kv_gfx950(d, dv, enable_opus, with_sink, enable_ck, monkeypatch):
+    """Check the public compatibility values, direct API and analytic gradients."""
+    if get_gfx_runtime() != "gfx950" or not mha_ops._FLYDSL_AVAILABLE:
+        pytest.skip("requires gfx950 dense FlyDSL")
+    monkeypatch.setattr(mha_ops, "ENABLE_CK", enable_ck)
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", str(int(enable_opus)))
+    monkeypatch.delenv("AITER_DISABLE_FMHA_OPUS", raising=False)
+    q = torch.randn(2, 8, 4, d, device="cuda", dtype=dtypes.bf16, requires_grad=True)
+    k = q.new_empty((2, 0, 2, d), requires_grad=True)
+    v = q.new_empty((2, 0, 2, dv), requires_grad=True)
+    sink = (
+        torch.linspace(-1, 1, 4, device=q.device, requires_grad=True)
+        if with_sink
+        else None
+    )
+    out, lse = aiter.flash_attn_func(
+        q, k, v, causal=True, sink_ptr=sink, return_lse=True
+    )
+    assert out.shape == (2, 8, 4, dv) and out.count_nonzero() == 0
+    assert lse.shape == (2, 4, 8) and lse.dtype == torch.float32
+    sink_only = enable_ck and enable_opus and with_sink
+    if not enable_ck:
+        assert lse.count_nonzero() == 0
+    elif sink_only:
+        torch.testing.assert_close(lse, sink[None, :, None].expand_as(lse))
+    elif enable_opus or (d == 192 and not with_sink):
+        assert torch.isneginf(lse).all()
+    else:
+        assert torch.isposinf(lse).all()
+
+    dlse = torch.randn_like(lse)
+    torch.autograd.backward((out, lse), (torch.ones_like(out), dlse))
+    for x in (q, k, v):
+        assert x.grad is not None and x.grad.count_nonzero() == 0
+    if with_sink:
+        expected = dlse.sum((0, 2)) if sink_only else torch.zeros_like(sink)
+        torch.testing.assert_close(sink.grad, expected)
+
+    direct, direct_lse, _, _ = aiter.mha_fwd(
+        q.detach(),
+        k.detach(),
+        v.detach(),
+        0.0,
+        d**-0.5,
+        True,
+        -1,
+        -1,
+        0,
+        True,
+        False,
+        sink_ptr=None if sink is None else sink.detach(),
+    )
+    assert direct.count_nonzero() == 0 and torch.isposinf(direct_lse).all()
+
+
+@pytest.mark.parametrize("enable_ck", [False, True])
+def test_dense_masked_rows_and_fp8_empty_kv_gfx950(enable_ck, monkeypatch):
+    if get_gfx_runtime() != "gfx950" or not mha_ops._FLYDSL_AVAILABLE:
+        pytest.skip("requires gfx950 dense FlyDSL")
+    monkeypatch.setattr(mha_ops, "ENABLE_CK", enable_ck)
+    q, k, v = torch.randn(3, 1, 8, 4, 64, device="cuda", dtype=dtypes.bf16)
+    for sink in (None, torch.linspace(-1, 1, 4, device=q.device)):
+        # Nonempty KV with bottom-right causal masking hides the first five rows.
+        out, lse = aiter.flash_attn_func(
+            q, k[:, :3], v[:, :3], causal=True, return_lse=True, sink_ptr=sink
+        )
+        assert out[:, :5].count_nonzero() == 0
+        assert lse[:, :, 5:].isfinite().all()
+        if sink is None:
+            assert torch.isneginf(lse[:, :, :5]).all()
+        else:
+            torch.testing.assert_close(
+                lse[:, :, :5], sink[None, :, None].expand(1, 4, 5)
+            )
+
+    scale = torch.tensor([0.25], device=q.device)
+    out, lse = aiter.flash_attn_func(
+        q.to(dtypes.fp8),
+        k[:, :0].to(dtypes.fp8),
+        v[:, :0].to(dtypes.fp8),
+        return_lse=True,
+        q_descale=scale,
+        k_descale=scale,
+        v_descale=scale,
+    )
+    assert out.count_nonzero() == 0 and torch.isneginf(lse).all()
 
 
 def test_dense_fp8_ck_disabled_output(monkeypatch):

@@ -2523,6 +2523,25 @@ def _native_splitkv_heuristic(batch, nhead_q, seqlen_q, seqlen_k, num_cu):
     return min(g, kv_cap) if kv_cap > 0 else 0
 
 
+def _empty_kv_lse(q, sink, *, scaled_fp8, opus_compatible):
+    """Preserve the public empty-KV contract independently of kernel selection."""
+    shape = (q.size(0), q.size(2), q.size(1))
+    if scaled_fp8 or (ENABLE_CK and opus_compatible):
+        # The scaled FP8 and OPUS interfaces report the log of the
+        # denominator, including the virtual sink when one is present.
+        if sink is not None:
+            return (
+                sink[None, :, None]
+                .expand(shape)
+                .clone(memory_format=torch.contiguous_format)
+            )
+        value = -torch.inf
+    else:
+        # Historical CK and CK-free frontends use different sentinels.
+        value = torch.inf if ENABLE_CK else 0.0
+    return q.new_full(shape, value, dtype=torch.float32)
+
+
 def _flash_attn_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2810,8 +2829,21 @@ def _flash_attn_forward(
     # Keep the original dispatch on other architectures and when FlyDSL is
     # unavailable. A rejected preference falls through to the dense kernel.
     preferred = None
+    empty_lse = None
     if _supports_dense_flydsl(q, v):
-        if q.dtype == torch.bfloat16:
+        if seqlen_k == 0:
+            # Keep normal argument validation, output and RNG handling in
+            # Dense. Allocate the public LSE once, without a backend rewrite.
+            preferred = "flydsl"
+            if return_lse:
+                empty_lse = _empty_kv_lse(
+                    q,
+                    sink_ptr,
+                    scaled_fp8=q.dtype == torch.float8_e4m3fn and q_descale is not None,
+                    opus_compatible=can_impl_fmha_fwd_bf16_opus(),
+                )
+                return_lse = False
+        elif q.dtype == torch.bfloat16:
             preferred = _gfx950_bf16_fwd_backend(
                 seqlen_q,
                 seqlen_k,
@@ -3008,18 +3040,8 @@ def _flash_attn_forward(
             None,
             signed_scores=preferred is not None and not ENABLE_CK and return_softmax,
         )
-        if preferred is not None and return_lse and seqlen_k == 0:
-            # The frontends use different sentinels for an empty KV sequence.
-            # Keep the +inf convention of the direct CK/ASM API.
-            if not ENABLE_CK:
-                softmax_lse.zero_()
-            elif (
-                hdim_q == 192 or int(os.getenv("AITER_ENABLE_FMHA_OPUS", "0"))
-            ) and can_impl_fmha_fwd_bf16_opus():
-                if sink_ptr is None:
-                    softmax_lse.fill_(-torch.inf)
-                else:
-                    softmax_lse.copy_(sink_ptr[None, :, None])
+    if empty_lse is not None:
+        softmax_lse = empty_lse
     return out_, softmax_lse, S_dmask, rng_state
 
 
@@ -3387,7 +3409,8 @@ def _flash_attn_backward(
 
     # ASM cannot consume padding, sink tokens or a gradient of the LSE.
     if use_flydsl and (
-        q.dtype == torch.float32
+        seqlen_k == 0
+        or q.dtype == torch.float32
         or not can_impl_fmha_v3_bwd_
         or cu_q is not None
         or cu_k is not None
@@ -3570,7 +3593,8 @@ class FlashAttnFunc(torch.autograd.Function):
                 sink_ptr,
             )
             ctx.use_flydsl = _use_dense_flydsl()
-            ctx.return_lse = return_lse
+            # The CK-free empty-KV zero is a constant, even with a sink.
+            ctx.use_dlse = return_lse and (k.size(1) != 0 or ENABLE_CK)
             ctx.head_size_v_og = head_size_v_og
             ctx.dropout_p = dropout_p
             ctx.softmax_scale = softmax_scale
@@ -3638,7 +3662,7 @@ class FlashAttnFunc(torch.autograd.Function):
             cu_k=cuk,
             sink_size=int(ctx.window_size[2]) if len(ctx.window_size) == 3 else 0,
             dslopes=dslopes,
-            dlse=args[0] if ctx.return_lse else None,
+            dlse=args[0] if ctx.use_dlse else None,
             use_flydsl=ctx.use_flydsl,
         )
         dq = dq[..., :head_size_q_og]  # We could have padded the head dimension
@@ -3805,6 +3829,12 @@ def flash_attn_func(
     Triton-style dropout scores and empty-KV LSE. Symmetric BF16 OPUS
     is enabled on measured fast paths unless AITER_ENABLE_FMHA_OPUS=0.
     Dense FlyDSL is the default for scaled E4M3 inference.
+
+    On gfx950 with FlyDSL, an empty KV tensor produces zero output. With
+    return_lse=True, scaled FP8 and OPUS-compatible BF16 with CK enabled
+    return -inf or the sink logit. Other inputs use +inf with CK enabled
+    and zero with CK disabled. Scaled FP8 keeps its convention in both modes.
+    A fully masked row in a nonempty KV tensor has LSE -inf or the sink logit.
 
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in KV with fewer heads
     than Q. Note that the number of heads in Q must be divisible by the number of heads in KV.

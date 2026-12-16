@@ -1836,7 +1836,10 @@ def flydsl_mha_fwd(
     state = _dense_rng(q, dropout_p, gen)
     if not sk:
         result.zero_()
-        lse.fill_(float("inf"))
+        if return_lse:
+            # Direct mha_fwd uses CK's +inf sentinel. flash_attn_func
+            # supplies its own empty-KV LSE and does not request one here.
+            lse.fill_(float("inf"))
     if return_attn_probs and (
         cuq is not None or cuk is not None or left >= 0 or right >= 0
     ):
@@ -2190,7 +2193,12 @@ def flydsl_mha_bwd(
     if not sq or not sk:
         delta.zero_()
         if d_sink is not None:
-            d_sink.zero_()
+            if dlse is None:
+                d_sink.zero_()
+            else:
+                # A finite sink-only LSE equals the sink logit. Ignore
+                # constant infinite sentinels. The CK-free zero has no dlse.
+                d_sink.copy_(torch.where(torch.isfinite(lse), dlse, 0.0).sum((0, 2)))
         gq.zero_()
         gk.zero_()
         gv.zero_()
