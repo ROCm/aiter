@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: MIT
-"""IPC buffers and flags of the exact two-stage all-reduce, the base of FusedARAttnRes. Layout: kernels/comm/ar_2stage.py."""
+"""IPC buffers and flags of the exact two-stage all-reduce, the base of FusedARAttnRes. Layout: kernels/comm/fused_attn_res_layout.py."""
 
 import torch
 
-from aiter.ops.flydsl.kernels.comm.ar_2stage import (
-    FLAG_WORDS,
-    WORLD,
-)
+from aiter.ops.flydsl.kernels.comm.fused_attn_res_layout import FLAG_WORDS
+from aiter.ops.flydsl.kernels.comm.transport import WORLD
 
 
 class FlyAR2Stage:

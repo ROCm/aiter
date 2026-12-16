@@ -2,7 +2,7 @@
 """Fused prefill all-reduce + AttnRes read in one launch of NWG workgroups x NWAVES waves. The all-reduce follows
 aiter's exact two-stage custom all-reduce (cross_device_reduce_2stage): bf16 on the wire, fp32 accumulation in rank
 order, so the prefix is bit-exact with it; the AttnRes read takes the place of its second (all-gather) stage. The flag
-layout and the 16 B load / store helpers are in ar_2stage.py.
+layout is in fused_attn_res_layout.py.
 
   phase 1   reduce-scatter: this rank's 1/WORLD of the rows (M % WORLD == 0, a row is whole on one rank), summed in
             rank order, rounded to bf16, into its tmp buffer
@@ -37,7 +37,7 @@ from flydsl.expr.typing import Int32, ReductionOp, T
 from flydsl.extension.coop.warp.rocdl import warp_reduce
 
 from aiter.ops.flydsl.kernels import communication_ops_utils as C
-from aiter.ops.flydsl.kernels.comm.ar_2stage import (
+from aiter.ops.flydsl.kernels.comm.fused_attn_res_layout import (
     CHC_OFF,
     CHE_OFF,
     CHF_OFF,
@@ -47,12 +47,10 @@ from aiter.ops.flydsl.kernels.comm.ar_2stage import (
     GBAR_OFF,
     P2D_OFF,
     START_OFF,
-    WAVE,
-    WORLD,
-    _ld16,
-    _st16,
 )
 from aiter.ops.flydsl.kernels.comm.transport import (
+    WAVE,
+    WORLD,
     _buffer_load,
     _buffer_ptr,
     _buffer_store,
@@ -63,6 +61,18 @@ from aiter.ops.flydsl.kernels.comm.transport import (
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64
 
 ATOM, ATOM_I32 = 8, 4
+
+
+def _ld16(base_i64, pack):
+    """16-byte global load of pack index *pack* (i32) from base."""
+    return fx.generic_load(C._ptr_plus(base_i64, pack * fx.Int32(4), 4), count=4)
+
+
+def _st16(base_i64, pack, vec):
+    """16-byte global store of *vec* to pack index *pack* (i32) of base."""
+    fx.generic_store(C._ptr_plus(base_i64, pack * fx.Int32(4), 4), vec)
+
+
 KNOBS = ("ps_round", "row_map", "rs_wgs", "stag", "cpq", "cpq_l", "lsync", "p2d")
 
 

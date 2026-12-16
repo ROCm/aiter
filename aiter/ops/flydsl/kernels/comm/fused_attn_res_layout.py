@@ -1,14 +1,10 @@
 # SPDX-License-Identifier: MIT
-"""Flag-word layout and 16 B load / store helpers of the fused prefill kernel (fused_ar_attn_res_prefill.py): the
-start / end flags and the grid-barrier counters of its two-stage all-reduce, the cpq copy-in flags and the p2d row
-counters. The kernel itself is in fused_ar_attn_res_prefill.py."""
+"""Flag-word layout of the fused prefill kernel (fused_ar_attn_res_prefill.py): the start / end flags and the
+grid-barrier counters of its two-stage all-reduce, the cpq copy-in flags and the p2d row counters.
+"""
 
-import flydsl.expr as fx
+from aiter.ops.flydsl.kernels.comm.transport import WORLD
 
-from aiter.ops.flydsl.kernels import communication_ops_utils as C
-
-WORLD = 8
-WAVE = 64
 NB = 1024  # signal slots per rank (max workgroups)
 START_OFF, END_OFF, CNT_OFF = 0, NB * WORLD, 2 * NB * WORLD
 # grid-barrier counters of the fused kernel, one per slot (64)
@@ -25,12 +21,3 @@ CHF_OFF = CHC_OFF + 64 * CHQ_MAX
 # p2d (dynamic phase-2 rows): per-slot (grab counter, done counter), local, zeroed by the last workgroup of a call
 P2D_OFF = 1937600
 FLAG_WORDS = P2D_OFF + 64 * 2
-
-
-def _ld16(base_i64, pack):
-    """16-byte global load of pack index *pack* (i32) from base."""
-    return fx.generic_load(C._ptr_plus(base_i64, pack * fx.Int32(4), 4), count=4)
-
-
-def _st16(base_i64, pack, vec):
-    fx.generic_store(C._ptr_plus(base_i64, pack * fx.Int32(4), 4), vec)
