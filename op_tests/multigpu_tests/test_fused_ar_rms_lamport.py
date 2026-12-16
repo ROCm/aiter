@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""gfx1250 Lamport one-shot fused allreduce + residual + RMSNorm (+ per-token FP8).
+"""Lamport fused allreduce + residual + RMSNorm (+ per-token FP8 on gfx1250).
 
-tensor_model_parallel_fused_allreduce_rmsnorm, and with quant_type="per_token"
-tensor_model_parallel_fused_allreduce_rmsnorm_quant, take the Lamport kernel up
-to its size cap (TP2 16 MiB, TP4 8 MiB; AITER_CUSTOM_AR_LAMPORT_RMS_MAX_SIZE).
-Candidates, all with the same (out, residual_out), and the scale with FP8 (-q 1):
+On gfx1250 tensor_model_parallel_fused_allreduce_rmsnorm, and with
+quant_type="per_token" tensor_model_parallel_fused_allreduce_rmsnorm_quant, take
+the Lamport one-shot kernel up to its size cap (TP2 16 MiB, TP4 8 MiB;
+AITER_CUSTOM_AR_LAMPORT_RMS_MAX_SIZE).
+Candidates, each returning (out, residual_out), and the scale with FP8 (-q 1), the
+same bits on gfx1250:
   prod_route     the production entry, whatever it routes to
   lamport        CustomAllreduce.lamport_fused_ar_rms(_quant), where the route takes it
   lamport+quant  FP8: lamport_fused_ar_rms + per-token quant, the route before the
                  FP8 Lamport kernel
-  car_fused      the barrier fused kernel ar_rmsnorm_gfx1250, one-stage
+  car_fused      custom_fused_ar_rms, one-stage (gfx1250: the barrier fused kernel
+                 ar_rmsnorm_gfx1250)
   car_ar+norm    custom allreduce + rmsnorm2d_fwd_with_add (+ per-token quant), the
                  route below 4 MiB before the Lamport kernel
   rccl+norm      RCCL allreduce + rmsnorm2d_fwd_with_add (+ per-token quant)
@@ -25,6 +28,15 @@ call to call (block a row and cluster shapes), bf16 and FP8 calls alternate,
 weight off 16B alignment (every rank must still take the Lamport kernel), and a
 CUDA graph of three sizes is replayed between eager calls. Any bit difference
 fails the run.
+
+On gfx9 (gfx942 / gfx950) the route takes the Lamport one-shot / two-shot kernels
+with the add + RMSNorm fused in, where should_lamport_ar_rms holds; the defaults
+are the model hidden sizes they were measured on. Their bits differ from
+car_fused's, so each kernel that takes a shape, forced, with and without
+gemma_norm, is checked against the torch reference and bit for bit across ranks.
+Per kernel the second table then injects 0xffff (its row NaN, no hang) and runs a
+plain Lamport all-reduce on the shared inboxes before a checked call, and the
+hidden sizes no kernel takes must be refused.
 
 Timing: run_perftest times kernels on one rank and adds calls of its own, which a
 cross-rank collective cannot take. Instead a CUDA graph of CALLS calls is
@@ -66,14 +78,16 @@ from aiter.dist.parallel_state import (
     set_custom_all_reduce,
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops import custom_all_reduce as custom_ar_ops
 from aiter.test_common import (
     add_multigpu_args,
     checkAllclose,
     resolve_multigpu_args,
 )
 
-SUPPORTED_GFX = ["gfx1250"]
+GFX9 = ["gfx942", "gfx950"]
+SUPPORTED_GFX = GFX9 + ["gfx1250"]
 EPS = 1e-6
 CALLS = 10
 REPLAYS = 20
@@ -82,6 +96,12 @@ REPLAYS = 20
 STRESS_NS = [2048, 7168, 256, 4096, 6144, 8192, 5120]
 STRESS_MS = [1, 300, 3, 255, 256, 17, 1]
 GRAPH_CASES = [(7168, 4), (4096, 300), (2048, 64)]
+# gfx9 plain Lamport all-reduce (m, n) per kernel between fused calls: 5 x 1000
+# leaves the one-shot's last wave partial, 40 x 1000 the two-shot's
+GFX9_PLAIN = {1: (5, 1000), 2: (40, 1000)}
+# hidden sizes no gfx9 kernel takes: 65 blocks of 64 packs a row, one past what one
+# wave adds up (hidden <= 32768), and gpt-oss's 2880, not whole blocks
+GFX9_REJECTED = [33280, 2880]
 
 
 def make_inputs(tp, rank, seed, m, n, dtype, nan=False):
@@ -100,15 +120,22 @@ def make_inputs(tp, rank, seed, m, n, dtype, nan=False):
     return xs[rank].contiguous(), xs, residual, weight
 
 
-def run_torch(xs, residual, weight, eps):
-    """Rank-order fp32 sum, rounded to the dtype, then add + RMSNorm in fp32."""
+def rank_order_sum(xs):
+    """The rank-order fp32 sum of every rank's input, rounded to the dtype once."""
     acc = xs[0].to(dtypes.fp32)
     for r in range(1, xs.shape[0]):
         acc = acc + xs[r].to(dtypes.fp32)
-    x = acc.to(xs.dtype).to(dtypes.fp32) + residual.to(dtypes.fp32)
+    return acc.to(xs.dtype)
+
+
+def run_torch(xs, residual, weight, eps, gemma=False):
+    """Rank-order fp32 sum, rounded to the dtype, then add + RMSNorm in fp32
+    (scaled by 1 + weight with gemma)."""
+    x = rank_order_sum(xs).to(dtypes.fp32) + residual.to(dtypes.fp32)
     res_out = x.to(xs.dtype)
     inv_rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
-    out = (x * inv_rms * weight.to(dtypes.fp32)).to(xs.dtype)
+    w = weight.to(dtypes.fp32) + 1 if gemma else weight.to(dtypes.fp32)
+    out = (x * inv_rms * w).to(xs.dtype)
     return out, res_out
 
 
@@ -136,6 +163,14 @@ def pair_mismatch(got, want):
     and the scale (and the bf16/fp16 output) with FP8."""
     assert len(got) == len(want)
     return max(bit_mismatch(g, w) for g, w in zip(got, want))
+
+
+def rank_mismatch(t):
+    """The most elements whose bits differ between any rank's t and rank 0's."""
+    group = get_tp_group().device_group
+    gathered = [torch.empty_like(t) for _ in range(dist.get_world_size(group))]
+    dist.all_gather(gathered, t.contiguous(), group=group)
+    return max(bit_mismatch(g, gathered[0]) for g in gathered)
 
 
 def route(quant):
@@ -184,7 +219,8 @@ def make_candidates(ca, x, residual, weight, rccl_buf, quant):
             )
         else:
             cands["lamport"] = lambda: ca.lamport_fused_ar_rms(x, residual, weight, EPS)
-    cands["car_fused"] = lambda: car_fused(ca, x, residual, weight, quant)
+    if x.shape[-1] <= 16384:  # the one-stage kernel's widest row
+        cands["car_fused"] = lambda: car_fused(ca, x, residual, weight, quant)
     cands["car_ar+norm"] = lambda: norm_with_add(
         ca.custom_all_reduce(x), residual, weight, quant
     )
@@ -228,14 +264,20 @@ def test_case(ca, tp, rank, m, n, dtype, quant):
     ref = run_torch(xs, residual, weight, EPS)
     rccl_buf = x.clone()
     cands = make_candidates(ca, x, residual, weight, rccl_buf, quant)
-    base = car_fused(ca, x, residual, weight, quant)
     # traffic of the op on one rank: input, residual, weight in; out, residual
     # out and the FP8 scales out
     es = x.element_size()
     nbytes = (3 * m * n + n) * es + (m * n + 4 * m if quant else m * n * es)
     ret = {"tp": tp, "m": m, "n": n, "quant": quant, "KB": m * n * es / 1024}
-    diff = -1
-    if "lamport" in cands:
+    ret["lamport"] = "lamport" in cands
+    diff = rankdiff = -1
+    if get_gfx_runtime() in GFX9:
+        # the gfx9 kernels' bits differ from car_fused's, but not across ranks
+        ret["kernels"], ret["kernels err"], rankdiff = check_gfx9_kernels(
+            ca, x, xs, residual, weight, ref
+        )
+    elif "lamport" in cands:
+        base = car_fused(ca, x, residual, weight, quant)
         diff = pair_mismatch(cands["lamport"](), base)
         if quant:
             diff = max(diff, pair_mismatch(cands["lamport+quant"](), base))
@@ -247,6 +289,7 @@ def test_case(ca, tp, rank, m, n, dtype, quant):
             )
             diff = max(diff, pair_mismatch(got, want))
     ret["lamport bitdiff"] = diff
+    ret["lamport rankdiff"] = rankdiff
     # FP8: the dequantized out is within half a code (2^-4) of the reference
     tol = {"rtol": 0.07, "atol": 1e-2} if quant else {}
     for name, fn in cands.items():
@@ -330,6 +373,75 @@ def check_mixed_sequence(ca, tp, rank, dtype):
     return {"tp": tp, "calls": calls, "max bitdiff": worst}
 
 
+def lamport_kernel(ca, x, residual, weight, kernel, gemma=False):
+    """gfx9: the fused Lamport kernel forced, 1 one-shot or 2 two-shot."""
+    out, res_out = torch.empty_like(x), torch.empty_like(x)
+    custom_ar_ops.lamportAllReduceRMSNorm(
+        ca._ptr, x, residual, weight, EPS, out, res_out, kernel, gemma
+    )
+    return out, res_out
+
+
+def output_err(got, ref):
+    return max(
+        checkAllclose(r.float(), g.float(), printLog=False) for g, r in zip(got, ref)
+    )
+
+
+def check_gfx9_kernels(ca, x, xs, residual, weight, ref):
+    """gfx9: each kernel that takes the shape, with and without gemma_norm. Returns
+    the kernels, the worst error against the reference and the worst rank mismatch."""
+    kernels, err, rankdiff = [], 0.0, 0
+    for kernel, gemma in itertools.product((1, 2), (False, True)):
+        try:
+            got = lamport_kernel(ca, x, residual, weight, kernel, gemma)
+        except RuntimeError:  # a shape a kernel cannot take, refused on every rank
+            continue
+        want = run_torch(xs, residual, weight, EPS, True) if gemma else ref
+        err = max(err, output_err(got, want))
+        rankdiff = max(rankdiff, *(rank_mismatch(t) for t in got))
+        kernels += [] if gemma else [str(kernel)]
+    return " ".join(kernels), err, rankdiff
+
+
+def check_gfx9_edges(ca, tp, rank, dtype):
+    """gfx9, per kernel on its inboxes: 0xffff in the input, then a plain Lamport
+    all-reduce, then a call against the reference and across ranks; then the hidden
+    sizes no kernel takes, which the gate and the forced kernels refuse."""
+    stats = {"tp": tp, "max err": 0.0, "max rankdiff": 0, "plain bitdiff": 0}
+    for kernel, m in ((1, 2), (2, 2 * tp)):
+        x, _, res, w = make_inputs(tp, rank, 800 + kernel, m, 4096, dtype, nan=True)
+        out, res_out = lamport_kernel(ca, x, res, w, kernel)
+        nan_rows = (out.isnan() | res_out.isnan()).any(-1).nonzero().flatten()
+        assert nan_rows.tolist() == [m // 2], (kernel, nan_rows.tolist())
+        x, xs, _, _ = make_inputs(tp, rank, 810 + kernel, *GFX9_PLAIN[kernel], dtype)
+        plain = torch.empty_like(x)
+        custom_ar_ops.lamportAllReduce(ca._ptr, x, plain, kernel)
+        diff = bit_mismatch(plain, rank_order_sum(xs))
+        stats["plain bitdiff"] = max(stats["plain bitdiff"], diff)
+        x, xs, res, w = make_inputs(tp, rank, 820 + kernel, m, 4096, dtype)
+        got = lamport_kernel(ca, x, res, w, kernel)
+        stats["max err"] = max(
+            stats["max err"], output_err(got, run_torch(xs, res, w, EPS))
+        )
+        diff = max(rank_mismatch(t) for t in got)
+        stats["max rankdiff"] = max(stats["max rankdiff"], diff)
+
+    for n, (kernel, m) in itertools.product(GFX9_REJECTED, ((1, 1), (2, tp))):
+        x, _, res, w = make_inputs(tp, rank, 990 + kernel, m, n, dtype)
+        assert custom_ar_ops.lamportAllReduceRMSNormKernel(ca._ptr, m * n, n) == 0, (
+            m,
+            n,
+        )
+        assert not ca.should_lamport_ar_rms(x, res, w, n), (m, n)
+        try:
+            lamport_kernel(ca, x, res, w, kernel)
+        except RuntimeError:
+            continue
+        raise AssertionError(f"kernel {kernel} took {m} rows of {n}")
+    return stats
+
+
 def worker(tp, rank, ms, ns, dtype, quants, init_method):
     torch.cuda.set_device(rank)
     set_custom_all_reduce(True)
@@ -340,14 +452,20 @@ def worker(tp, rank, ms, ns, dtype, quants, init_method):
     ca = get_tp_group().device_communicator.ca_comm
     assert ca is not None and not ca.disabled, "custom allreduce is disabled"
     dist.all_reduce(torch.zeros(1, device="cuda"), group=get_tp_group().device_group)
+    gfx9 = get_gfx_runtime() in GFX9
+    if gfx9:
+        assert ca.lamport_enabled, "lamport is off (AITER_CUSTOM_AR_DISABLE_LAMPORT?)"
 
     rows = [
         test_case(ca, tp, rank, m, n, dtype, quant)
         for quant, n, m in itertools.product(quants, ns, ms)
     ]
-    mixed = (
-        check_mixed_sequence(ca, tp, rank, dtype) if ca._lamport_max_bytes > 0 else {}
-    )
+    if gfx9:
+        mixed = check_gfx9_edges(ca, tp, rank, dtype)
+    elif ca._lamport_max_bytes > 0:
+        mixed = check_mixed_sequence(ca, tp, rank, dtype)
+    else:
+        mixed = {}
 
     torch.cuda.synchronize()
     get_tp_group().barrier()
@@ -362,7 +480,7 @@ def merge_ranks(per_rank):
     for cells in zip(*per_rank):
         row = dict(cells[0])
         for k in row:
-            if k.endswith((" us", " err", "bitdiff")):
+            if k.endswith((" us", " err", "bitdiff", "rankdiff")):
                 row[k] = max(c[k] for c in cells)
             elif k.endswith(" TB/s"):
                 row[k] = min(c[k] for c in cells)
@@ -385,28 +503,50 @@ def run_tp(tp, ms, ns, dtype, quants):
 
 
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
+    gfx = get_gfx_runtime()
+    if gfx not in SUPPORTED_GFX:
         aiter.logger.warning(
-            "lamport fused ar + rmsnorm unsupported on %s; skipping", get_gfx()
+            "lamport fused ar + rmsnorm unsupported on %s; skipping", gfx
         )
         return
+    gfx9 = gfx in GFX9
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
         description=__doc__,
     )
-    add_multigpu_args(parser, tp_choices=(2, 4), dtypes=("bf16", "fp16"))
-    parser.add_argument(
-        "-m", type=int, nargs="*", default=[1, 4, 16, 64, 128, 256, 512, 1024]
+    # gfx9: TP2/4/8, decode token counts over the model hidden sizes the fused kernels
+    # were measured on, without FP8 (they have no quant epilogue)
+    add_multigpu_args(
+        parser, tp_choices=(2, 4, 8) if gfx9 else (2, 4), dtypes=("bf16", "fp16")
     )
-    parser.add_argument("-n", type=int, nargs="*", default=[2048, 4096, 7168, 8192])
+    parser.add_argument(
+        "-m",
+        type=int,
+        nargs="*",
+        default=(
+            [1, 2, 4, 8, 16, 32, 64, 128]
+            if gfx9
+            else [1, 4, 16, 64, 128, 256, 512, 1024]
+        ),
+    )
+    parser.add_argument(
+        "-n",
+        type=int,
+        nargs="*",
+        default=(
+            [1024, 1536, 2048, 4096, 6144, 7168, 8192, 12288, 16384, 18432]
+            if gfx9
+            else [2048, 4096, 7168, 8192]
+        ),
+    )
     parser.add_argument(
         "-q",
         "--quant",
         type=int,
         nargs="*",
         choices=[0, 1],
-        default=[0, 1],
-        help="0: bf16/fp16 out, 1: per-token FP8 out",
+        default=[0] if gfx9 else [0, 1],
+        help="0: bf16/fp16 out, 1: per-token FP8 out (gfx1250)",
     )
     args = parser.parse_args()
     ngpus = torch.cuda.device_count()
@@ -440,10 +580,27 @@ def main():
                 pd.DataFrame(mixed).to_markdown(index=False),
             )
         bad += [r for r in rows if r["lamport bitdiff"] > 0]
-        # an error ratio at checkAllclose's tol_err_ratio fails, as it does there
+        bad += [r for r in rows if r["lamport rankdiff"] > 0]
+        # a row of other than whole 64-pack blocks (n % 512, e.g. gpt-oss's 2880)
+        # never takes the gfx9 kernels
+        bad += [r for r in rows if gfx9 and r["lamport"] and r["n"] % 512]
+        # an error ratio at checkAllclose's tol_err_ratio fails, as it does there;
+        # the gfx9 kernels get no slack: any element off the reference fails
         bad += [r for r in rows if any(r[k] >= 0.05 for k in r if k.endswith(" err"))]
-        bad += [r for r in mixed if r["max bitdiff"] > 0]
-    assert not bad, f"off the reference, or the Lamport kernel off car_fused: {bad}"
+        bad += [r for r in rows if gfx9 and r["lamport"] and r["lamport err"] > 0]
+        bad += [r for r in rows if r.get("kernels err", 0) > 0]
+        bad += [r for r in mixed if r.get("max bitdiff", 0) > 0]
+        bad += [
+            r
+            for r in mixed
+            if r.get("max rankdiff", 0) > 0
+            or r.get("plain bitdiff", 0) > 0
+            or r.get("max err", 0) > 0
+        ]
+    assert not bad, (
+        "off the reference, or the Lamport kernel off car_fused (gfx1250) or "
+        f"across ranks (gfx9): {bad}"
+    )
 
 
 if __name__ == "__main__":
