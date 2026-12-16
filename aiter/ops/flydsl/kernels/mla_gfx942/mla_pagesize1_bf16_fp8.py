@@ -710,15 +710,13 @@ def _build(num_heads, max_seqlen_q, causal, write_final_lse):
                         row_max * fx.Float32(LN2) + fmath.log(denom),
                         fx.Float32(float("-inf")),
                     )
-                    query_position = row // num_heads
-                    head = row % num_heads
                     row_output = accumulators[None, None, row_tile]
                     normalized = row_output.load() * factor
 
                     if partial_row >= 0:
                         # Split request: FP32 slot in the reduce's partial buffer.
                         out_row = (
-                            fx.Int64(partial_row + query_position) * num_heads + head
+                            fx.Int64(partial_row) * num_heads + row
                         )
                         partial_values = fx.make_fragment_like(row_output)
                         partial_values.store(normalized)
@@ -731,7 +729,7 @@ def _build(num_heads, max_seqlen_q, causal, write_final_lse):
                             fx.memref_store(lse, partial_lse_output, out_row)
                     else:
                         # Whole request: write the final BF16 output directly.
-                        out_row = fx.Int64(q_begin + query_position) * num_heads + head
+                        out_row = fx.Int64(q_begin) * num_heads + row
                         final_values = fx.make_fragment_like(row_output, fx.BFloat16)
                         final_values.store(_round_to_bf16_finite(normalized))
                         fx.copy(
