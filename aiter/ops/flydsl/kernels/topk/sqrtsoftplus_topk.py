@@ -183,46 +183,137 @@ def _flush_fp32_denormals():
     )
 
 
+# Knuth's multiplicative hash constant (2654435769) as the int32 with its bits:
+# the low 32 bits of ``token * 2654435769`` are those of the int32 product.
+_KNUTH_I32 = 2654435769 - (1 << 32)
+
+
+def _preload_placement(disp_buf, cnt_buf, disp_s, cnt_s, lane, experts):
+    """Each lane copies its experts' dispatch slot and replica count to LDS, so
+    the winners' lookups after the selection are LDS reads, not dependent
+    global loads. Issued before the scores: the loads overlap the gating ones."""
+    for j in range_constexpr(experts // WAVE):
+        e = lane + WAVE * j
+        disp_s[e] = disp_buf[e]
+        cnt_s[e] = cnt_buf[e]
+
+
+def _place(oi, row, disp_s, cnt_s, l2p_buf, num_replicas, dp_size, dp_rank):
+    """Logical expert ``oi`` (0 <= oi < experts) of row ``row`` -> physical slot,
+    as the EPLB map of ATOM (``atom.model_ops.eplb._eplb_map_ids``) computes it:
+    this rank's local replica ``dispatch[oi]`` when it holds one, else (-1, forced
+    remote) the replica ``hash(token) % cnt[oi]`` of ``l2p[oi]``, ``token`` the
+    row's index across the DP group (``row * dp_size + dp_rank``) and ``hash`` the
+    low 32 bits of the token times Knuth's 2654435769, unsigned."""
+    mapped = disp_s[oi]
+    cnt = cnt_s[oi]
+    cnt = (cnt < Int32(1)).select(Int32(1), cnt)
+    token = row * dp_size + dp_rank
+    hashed = Int64(token * Int32(_KNUTH_I32)) & Int64(0xFFFFFFFF)
+    replica = Int32(hashed % Int64(cnt))
+    # A local replica reads no replica row: its index is past the l2p view's
+    # records, which the buffer load answers with 0 without a fetch.
+    at = (mapped < Int32(0)).select(oi * num_replicas + replica, Int32(0x3FFFFFFF))
+    remote = l2p_buf[at]
+    return (mapped < Int32(0)).select(remote, mapped)
+
+
+def _record(load, oi_phys, num_physical):
+    """One relaxed, device-scope count for slot ``oi_phys`` in ``load`` (int32);
+    nothing in the launch reads it back, so nothing is ordered."""
+    addr = load + Int64(oi_phys) * Int64(4)
+    fx.atomic_add(
+        fx.inttoptr(
+            fx.PointerType.get(
+                Int32.ir_type, address_space=fx.AddressSpace.Global, alignment=4
+            ),
+            addr,
+        ),
+        Int32(1),
+        ordering=fx.AtomicOrdering.Monotonic,
+        syncscope=fx.rocdl.SyncScope.AgentOneAs,
+    )
+
+
 @cache
 def build_sqrtsoftplus_topk_module(
-    experts: int, topk: int, has_valid: bool, renorm: bool
+    experts: int,
+    topk: int,
+    has_valid: bool,
+    renorm: bool,
+    place: bool = False,
+    record: bool = False,
 ):
     """The launcher of one configuration. Arguments: gating (bf16 [rows, experts],
     row stride ``x_stride``), bias (fp32 [experts]), weights (fp32) and ids (int32),
     both [rows, >= topk] with row stride ``out_stride``, num_valid_rows (int32,
-    read when ``has_valid``), routed_scaling_factor (fp32), rows."""
+    read when ``has_valid``), routed_scaling_factor (fp32), rows.
+
+    ``place``: the ids written are the EPLB physical slots of the selected
+    logical experts (``_place``). The launcher then also takes, after the scale:
+    dispatch (int32 [experts]), replica counts (int32 [experts]), the replica
+    table (int32 [experts, num_replicas]), the load counts (int32
+    [num_physical], read with ``record``), the record flag (int32 [1], read with
+    ``record``: count only while it is non-zero), num_replicas, num_physical,
+    dp_size and dp_rank. ``record``: each live row adds one to ``load`` per
+    selected slot in [0, num_physical). A pad row writes -1 and counts nothing.
+    Weights, the selection and its order are those without ``place``."""
     if (experts, topk) not in SQRTSOFTPLUS_TOPK_SHAPES:
         raise ValueError(f"unsupported sqrtsoftplus top-k shape {(experts, topk)}")
+    if record and not place:
+        raise ValueError("record counts physical slots: it needs place")
 
     @fx.struct
     class RawScores:
         scores: fx.Array[Float32, experts, 16]
 
-    name = "sqrtsoftplus_topk_" + kernel_signature(
-        e=experts,
-        k=topk,
-        nv=has_valid,
-        rn=renorm,
-    )
+    @fx.struct
+    class PlacedScores:
+        scores: fx.Array[Float32, experts, 16]
+        disp: fx.Array[Int32, experts, 16]
+        cnt: fx.Array[Int32, experts, 16]
 
-    @flyc.kernel(name=name, known_block_size=[WAVE, 1, 1])
-    def sqrtsoftplus_topk_kernel(
-        x: Int64,
-        bias: Int64,
-        out_w: Int64,
-        out_i: Int64,
-        nvr: Int64,
-        x_stride: Int32,
-        out_stride: Int32,
-        scale: Float32,
+    params = {"e": experts, "k": topk, "nv": has_valid, "rn": renorm}
+    if place:
+        params.update(pl=place, rc=record)
+    name = "sqrtsoftplus_topk_" + kernel_signature(**params)
+
+    # A jit helper (its `if`s are traced as device branches), shared by the two
+    # kernel signatures below; without `place` its placement arguments are
+    # constants it never reads.
+    @flyc.jit
+    def body(
+        x,
+        bias,
+        out_w,
+        out_i,
+        nvr,
+        x_stride,
+        out_stride,
+        scale,
+        disp,
+        cnt,
+        l2p,
+        load,
+        rec_on,
+        num_replicas,
+        num_physical,
+        dp_size,
+        dp_rank,
     ):
         _flush_fp32_denormals()
-        scores = (
-            fx.SharedAllocator()
-            .allocate(RawScores)
-            .scores.peek()
-            .view(fx.make_layout(experts, 1))
-        )
+        if const_expr(place):
+            smem = fx.SharedAllocator().allocate(PlacedScores)
+            disp_s = smem.disp.peek().view(fx.make_layout(experts, 1))
+            cnt_s = smem.cnt.peek().view(fx.make_layout(experts, 1))
+            scores = smem.scores.peek().view(fx.make_layout(experts, 1))
+        else:
+            scores = (
+                fx.SharedAllocator()
+                .allocate(RawScores)
+                .scores.peek()
+                .view(fx.make_layout(experts, 1))
+            )
         x_buf = ptr_buf_tensor(x, elem=fx.BFloat16)
         bias_buf = ptr_buf_tensor(bias, elem=Float32)
         w_buf = ptr_buf_tensor(out_w, elem=Float32)
@@ -234,6 +325,15 @@ def build_sqrtsoftplus_topk_module(
             live = row < ptr_buf_tensor(nvr, elem=Int32)[0]
         out_at = row * out_stride + lane
         if live:
+            if const_expr(place):
+                _preload_placement(
+                    ptr_buf_tensor(disp, elem=Int32),
+                    ptr_buf_tensor(cnt, elem=Int32),
+                    disp_s,
+                    cnt_s,
+                    lane,
+                    experts,
+                )
             ow, oi, factor = _select(
                 x_buf,
                 bias_buf,
@@ -246,30 +346,126 @@ def build_sqrtsoftplus_topk_module(
                 scale,
                 renorm,
             )
+            if const_expr(place):
+                l2p_buf = ptr_buf_tensor(
+                    l2p,
+                    elem=Int32,
+                    num_records_bytes=Int32(experts * 4) * num_replicas,
+                )
+                oi = _place(
+                    oi, row, disp_s, cnt_s, l2p_buf, num_replicas, dp_size, dp_rank
+                )
             if lane < topk:
                 w_buf[out_at] = ow * factor
                 i_buf[out_at] = oi
+                if const_expr(record):
+                    counted = (oi >= Int32(0)) & (oi < num_physical)
+                    counted = counted & (ptr_buf_tensor(rec_on, elem=Int32)[0] != 0)
+                    if counted:
+                        _record(load, oi, num_physical)
         else:
             if lane < topk:
                 w_buf[out_at] = Float32(0.0)
                 i_buf[out_at] = Int32(-1)
 
-    @flyc.jit
-    def launch(
-        x: Int64,
-        bias: Int64,
-        out_w: Int64,
-        out_i: Int64,
-        nvr: Int64,
-        x_stride: Int32,
-        out_stride: Int32,
-        scale: Float32,
-        rows: Int32,
-        stream: fx.Stream,
-    ):
-        sqrtsoftplus_topk_kernel(
-            x, bias, out_w, out_i, nvr, x_stride, out_stride, scale
-        ).launch(grid=(rows, 1, 1), block=(WAVE, 1, 1), stream=stream)
+    if not place:
+
+        @flyc.kernel(name=name, known_block_size=[WAVE, 1, 1])
+        def sqrtsoftplus_topk_kernel(
+            x: Int64,
+            bias: Int64,
+            out_w: Int64,
+            out_i: Int64,
+            nvr: Int64,
+            x_stride: Int32,
+            out_stride: Int32,
+            scale: Float32,
+        ):
+            body(
+                x, bias, out_w, out_i, nvr, x_stride, out_stride, scale,
+                Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
+                Int32(1), Int32(0), Int32(1), Int32(0),
+            )  # fmt: skip
+
+        @flyc.jit
+        def launch(
+            x: Int64,
+            bias: Int64,
+            out_w: Int64,
+            out_i: Int64,
+            nvr: Int64,
+            x_stride: Int32,
+            out_stride: Int32,
+            scale: Float32,
+            rows: Int32,
+            stream: fx.Stream,
+        ):
+            sqrtsoftplus_topk_kernel(
+                x, bias, out_w, out_i, nvr, x_stride, out_stride, scale
+            ).launch(grid=(rows, 1, 1), block=(WAVE, 1, 1), stream=stream)
+
+    else:
+
+        @flyc.kernel(name=name, known_block_size=[WAVE, 1, 1])
+        def sqrtsoftplus_topk_kernel(
+            x: Int64,
+            bias: Int64,
+            out_w: Int64,
+            out_i: Int64,
+            nvr: Int64,
+            x_stride: Int32,
+            out_stride: Int32,
+            scale: Float32,
+            disp: Int64,
+            cnt: Int64,
+            l2p: Int64,
+            load: Int64,
+            rec_on: Int64,
+            num_replicas: Int32,
+            num_physical: Int32,
+            dp_size: Int32,
+            dp_rank: Int32,
+        ):
+            body(
+                x,
+                bias,
+                out_w,
+                out_i,
+                nvr,
+                x_stride,
+                out_stride,
+                scale,
+                disp, cnt, l2p, load, rec_on, num_replicas, num_physical,
+                dp_size, dp_rank,
+            )  # fmt: skip
+
+        @flyc.jit
+        def launch(
+            x: Int64,
+            bias: Int64,
+            out_w: Int64,
+            out_i: Int64,
+            nvr: Int64,
+            x_stride: Int32,
+            out_stride: Int32,
+            scale: Float32,
+            disp: Int64,
+            cnt: Int64,
+            l2p: Int64,
+            load: Int64,
+            rec_on: Int64,
+            num_replicas: Int32,
+            num_physical: Int32,
+            dp_size: Int32,
+            dp_rank: Int32,
+            rows: Int32,
+            stream: fx.Stream,
+        ):
+            sqrtsoftplus_topk_kernel(
+                x, bias, out_w, out_i, nvr, x_stride, out_stride, scale,
+                disp, cnt, l2p, load, rec_on, num_replicas, num_physical,
+                dp_size, dp_rank,
+            ).launch(grid=(rows, 1, 1), block=(WAVE, 1, 1), stream=stream)  # fmt: skip
 
     launch.func.__name__ = f"launch_{name}"
     return launch
