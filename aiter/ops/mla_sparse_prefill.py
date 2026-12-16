@@ -834,6 +834,13 @@ def _mla_sparse_prefill_native(
                     entries = kv_indices_prefix.numel() + kv_indices_extend.numel()
                     short_context = query_heads >= 3072 and entries <= q.size(0) * 256
                     splits = 4 if query_heads > 4096 or short_context else 8
+                elif (
+                    num_kv_splits is None
+                    and q.size(2) == 512
+                    and query_heads <= 16384
+                    and kv_indices_prefix.numel() >= q.size(0) * 1024
+                ):
+                    splits = 2
                 partials = attn_sink.new_empty((*q.shape[:2], splits, q.size(2) + 4)) if splits > 1 else attn_sink
                 _run_compiled(
                     build_tiled_sparse_mla(q.device.index, q.size(2), q.size(1), 4, splits),
