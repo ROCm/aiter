@@ -104,6 +104,7 @@ def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
         "has_global_scale": (
             c["w1_global_scale"] is not None or c["w2_global_scale"] is not None
         ),
+        "_exclude_flydsl_blockscale": False,
         "block_size_M": c.block_size_M,
     }
     return args, kwargs, q_dtype_a
@@ -321,6 +322,7 @@ def fhmoe_call(call) -> dict | None:
     }
 
 
+# The error of a v2 API call no active path claims: the v2 API has no legacy fallback.
 NO_PATH = (
     "no aiter.moev2 path handles this fused_moe call yet; "
     "use aiter.fused_moe.fused_moe (the legacy code)"

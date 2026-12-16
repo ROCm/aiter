@@ -3,7 +3,7 @@
 
 """What each FlyDSL AOT cache is built from: the one place that says so.
 
-``aiter/ops/flydsl/aot_cache.py`` names an entry by the contents of the source
+``aiter/aot/flydsl/aot_cache.py`` names an entry by the contents of the source
 files and the values of the environment variables its cache declares, so an
 edit to a declared file, or another value of a declared variable, makes that
 cache miss and no other. A launcher only names its cache
@@ -17,7 +17,7 @@ cache.
 ``WARM_UP_MODULES`` lists the replay modules no build runs (other than the
 GEMM one, whose tuned shapes the runtime warms up one by one), with the caches
 each fills: the first launch that finds no entry of one on disk runs that
-replay for the device (``aiter/ops/flydsl/aot_warm_up.py``).
+replay for the device (``aiter/aot/flydsl/aot_warm_up.py``).
 
 A file or a variable that is missing here invalidates nothing. A prebuild and
 ``tests/test_flydsl_aot_launch.py`` raise for the omissions they can see: a
@@ -65,6 +65,12 @@ ENV_NOT_CODE = frozenset(
         "AITER_GPU_ARCHS",
         "CU_NUM",
         "AITER_AOT_REPLAY",
+        # chip_info.get_num_xcds' replay override, read through chip_info.py
+        # (a common source). A kernel that sizes itself by the XCD count takes
+        # it as a factory argument (NUM_XCDS), which is its key; the variable
+        # stays here and is not declared in the cache's env, since replay sets
+        # it and inference leaves it unset, which would split the disk key.
+        "AITER_NUM_XCDS",
         # Read by dispatch helpers of moe_common.py (which kernels import
         # for GateMode): what they choose reaches a kernel as a factory
         # argument (the output dtype, the SwiGLU limit), which is its key.
@@ -94,6 +100,8 @@ _A16WMIX_MOE = (
     "kernels/mxfp4_gemm_common.py",
 )
 _GFX942_MOE = ("kernels/moe_gemm_2stage/gfx9_fp8",)
+_GFX942_FP8_BLOCKSCALE_MOE = ("kernels/moe_a8w8_blockscale_gfx942",)
+_LAYERNORM = ("kernels/layernorm.py",)
 _MXSCALE_GEMM = (
     "gemm_a8w8_mxfp8_8wave.py",
     "gemm_tune/flydsl_gemm_mxscale_preshuffle_common.py",
@@ -175,11 +183,23 @@ AOT_CACHES = {
             "kernels/mfma_preshuffle_pipeline.py",
         ),
     },
+    "gemm_a6w6_4wave": {
+        "sources": (
+            "kernels/gemm_a8w8_8wave.py",
+            "kernels/mfma_preshuffle_pipeline.py",
+            "kernels/gemm_a6w6_4wave.py",
+        ),
+    },
     "gemm_a8w8_int8_4wave": {
         "sources": (
             "kernels/gemm_a8w8_8wave.py",
             "kernels/mfma_preshuffle_pipeline.py",
             "kernels/gemm_a8w8_int8_4wave.py",
+            "kernels/qk_prep_epilogue.py",
+            "kernels/qk_prep.py",
+            "kernels/dpp_utils.py",
+            "kernels/gemm_hooks.py",
+            "kernels/communication_ops_utils.py",
         ),
     },
     "mxscale_preshuffle_gemm": {
@@ -207,6 +227,10 @@ AOT_CACHES = {
             "kernels/quant_utils.py",
             "../../utility/mx_types.py",
         ),
+    },
+    "gemm_a8w8_mxfp8_kwave": {
+        # the MFMA / operand helpers come from the QKV front chain
+        "sources": ("kernels/mxfp8_gemm_kwave_decode.py", *_QKV_FRONT),
     },
     "gemm_a16w16_ring_gfx950": {},
     "gemm_a16w16_cat_x_ring_gfx950": {
@@ -261,6 +285,7 @@ AOT_CACHES = {
     "gemm_a16w16_tdm_gfx1250": {
         "sources": (
             "kernels/gemm_a16w16_tdm_gfx1250.py",
+            "kernels/act.py",
             "kernels/gemm_a16w16_gfx950_utils.py",
             "kernels/gemm_a16w16_kernel_gfx1250.py",
             "kernels/communication_ops_utils.py",
@@ -282,6 +307,18 @@ AOT_CACHES = {
     "moe_gfx942_quant_per_tensor": {
         "sources": _GFX942_MOE,
         "env": _GFX942_MOE_ENV,
+    },
+    "moe_gfx942_fp8_blockscale_gateup": {
+        "sources": _GFX942_FP8_BLOCKSCALE_MOE,
+    },
+    "moe_gfx942_fp8_blockscale_down": {
+        "sources": _GFX942_FP8_BLOCKSCALE_MOE,
+    },
+    "moe_gfx942_fp8_blockscale_route_counts": {
+        "sources": _GFX942_FP8_BLOCKSCALE_MOE,
+    },
+    "moe_gfx942_fp8_blockscale_zero_rows": {
+        "sources": _GFX942_FP8_BLOCKSCALE_MOE,
     },
     "moe_a16wmix_gemm1": {
         "sources": _A16WMIX_MOE,
@@ -397,11 +434,23 @@ AOT_CACHES = {
         ),
     },
     "moe_scatter_copy_preshuffle_scale": {},
+    # Norm
+    "layernorm": {"sources": _LAYERNORM},
+    "layernorm_add": {"sources": _LAYERNORM},
+    "layernorm_smoothquant": {"sources": _LAYERNORM},
+    "layernorm_add_smoothquant": {"sources": _LAYERNORM},
     # Attention, GDN, conv3d
     "pa_decode_plan": {},
     "chunk_gated_delta_h": {
         "sources": (
             "kernels/gdr_prefill/chunk_gated_delta_h.py",
+            "kernels/gdr_common.py",
+        ),
+        "env": ("FLYDSL_K5_OPT_BV",),
+    },
+    "chunk_gdn_carry": {
+        "sources": (
+            "kernels/gdr_prefill/chunk_gdn_carry_gfx950.py",
             "kernels/gdr_common.py",
         ),
         "env": ("FLYDSL_K5_OPT_BV",),
@@ -536,7 +585,7 @@ AOT_CACHES = {
 # tuned shapes are warmed up at their lookups
 # (``common.SHAPE_WARM_UP_MODULES``: GEMM). Each is run the first time
 # a process needs what it builds, for its device
-# (``aiter/ops/flydsl/aot_warm_up.py``):
+# (``aiter/aot/flydsl/aot_warm_up.py``):
 #
 # * ``caches``: the AOT caches it fills. The first launch that finds no entry
 #   of one on disk runs it.
@@ -552,6 +601,10 @@ WARM_UP_MODULES = {
     },
     "chunk_gdn_h": {
         "caches": ("chunk_gated_delta_h",),
+        "table": "AITER_CONFIG_GDN_K5_OPT_FILE",
+    },
+    "chunk_gdn_blocked": {
+        "caches": ("chunk_gdn_carry",),
         "table": "AITER_CONFIG_GDN_K5_OPT_FILE",
     },
     "gdn_fused_prefill": {"caches": ("gdn_fused_prefill",), "archs": ("gfx950",)},
