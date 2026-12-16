@@ -2720,7 +2720,9 @@ class CustomAllreduce:
                 shared
                 and 0 < nbytes <= self._lamport_gfx9_rms_max_bytes
                 and _LAMPORT_GFX9_RMS_HIDDEN[0] <= hidden <= _LAMPORT_GFX9_RMS_HIDDEN[1]
-                and ops.lamportAllReduceRMSNormKernel(self._ptr, inp.numel(), hidden)
+                and ops.fused_allreduce_rmsnorm_lamport_kernel(
+                    self._ptr, inp.numel(), hidden
+                )
                 != 0
             )
         return (
@@ -2751,7 +2753,7 @@ class CustomAllreduce:
         out = torch.empty_like(inp)
         res_out = torch.empty_like(inp)
         if not self._is_gfx1250:
-            ops.lamportAllReduceRMSNorm(
+            ops.fused_allreduce_rmsnorm_lamport(
                 self._ptr,
                 _lamport_aligned(inp),
                 _lamport_aligned(res_inp),

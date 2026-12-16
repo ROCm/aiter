@@ -376,7 +376,7 @@ def check_mixed_sequence(ca, tp, rank, dtype):
 def lamport_kernel(ca, x, residual, weight, kernel, gemma=False):
     """gfx9: the fused Lamport kernel forced, 1 one-shot or 2 two-shot."""
     out, res_out = torch.empty_like(x), torch.empty_like(x)
-    custom_ar_ops.lamportAllReduceRMSNorm(
+    custom_ar_ops.fused_allreduce_rmsnorm_lamport(
         ca._ptr, x, residual, weight, EPS, out, res_out, kernel, gemma
     )
     return out, res_out
@@ -429,7 +429,9 @@ def check_gfx9_edges(ca, tp, rank, dtype):
 
     for n, (kernel, m) in itertools.product(GFX9_REJECTED, ((1, 1), (2, tp))):
         x, _, res, w = make_inputs(tp, rank, 990 + kernel, m, n, dtype)
-        assert custom_ar_ops.lamportAllReduceRMSNormKernel(ca._ptr, m * n, n) == 0, (
+        assert (
+            custom_ar_ops.fused_allreduce_rmsnorm_lamport_kernel(ca._ptr, m * n, n) == 0
+        ), (
             m,
             n,
         )

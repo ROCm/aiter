@@ -287,11 +287,13 @@ def lamportAllReduceAdd(
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
-def lamportAllReduceRMSNormKernel(_fa: int, numel: int, hidden: int) -> int: ...
+def fused_allreduce_rmsnorm_lamport_kernel(
+    _fa: int, numel: int, hidden: int
+) -> int: ...
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
-def lamportAllReduceRMSNorm(
+def fused_allreduce_rmsnorm_lamport(
     _fa: int,
     inp: torch.Tensor,
     residual: torch.Tensor,

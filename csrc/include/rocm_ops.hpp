@@ -789,13 +789,13 @@ namespace py = pybind11;
           py::arg("other"),                                                          \
           py::arg("out"),                                                            \
           py::arg("kernel"));                                                        \
-    m.def("lamportAllReduceRMSNormKernel",                                           \
-          &aiter::lamportAllReduceRMSNormKernel,                                     \
+    m.def("fused_allreduce_rmsnorm_lamport_kernel",                                  \
+          &aiter::fused_allreduce_rmsnorm_lamport_kernel,                            \
           py::arg("_fa"),                                                            \
           py::arg("numel"),                                                          \
           py::arg("hidden"));                                                        \
-    m.def("lamportAllReduceRMSNorm",                                                 \
-          &aiter::lamportAllReduceRMSNorm,                                           \
+    m.def("fused_allreduce_rmsnorm_lamport",                                         \
+          &aiter::fused_allreduce_rmsnorm_lamport,                                   \
           py::arg("_fa"),                                                            \
           py::arg("inp"),                                                            \
           py::arg("residual"),                                                       \

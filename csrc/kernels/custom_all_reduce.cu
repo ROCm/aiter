@@ -187,8 +187,9 @@ void lamportAllReduceAdd(fptr_t _fa,
 #undef RUN_LAMPORT_ADD
 }
 
-// What lamportAllReduceRMSNorm's kernel 0 runs for numel elements in rows of hidden (0 none).
-int64_t lamportAllReduceRMSNormKernel(fptr_t _fa, int64_t numel, int64_t hidden)
+// What fused_allreduce_rmsnorm_lamport's kernel 0 runs for numel elements in rows of hidden (0
+// none).
+int64_t fused_allreduce_rmsnorm_lamport_kernel(fptr_t _fa, int64_t numel, int64_t hidden)
 {
     auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
     return (int64_t)fa->lamportAllReduceRMSNormKernel(numel, hidden);
@@ -196,49 +197,53 @@ int64_t lamportAllReduceRMSNormKernel(fptr_t _fa, int64_t numel, int64_t hidden)
 
 // residual_out = residual + all-reduce(inp), out = rmsnorm(residual_out) * weight (* (1 +
 // weight) with gemma_norm) over rows of weight.numel(), in one fused lamport kernel (gfx9,
-// CustomAllreduce.lamport_fused_ar_rms): kernel 0 takes lamportAllReduceRMSNormKernel's pick and
-// throws when that is none, 1 one-shot, 2 two-shot. inp needs no IPC registration; every tensor
-// must be 16B aligned.
-void lamportAllReduceRMSNorm(fptr_t _fa,
-                             const aiter_tensor_t& inp,
-                             const aiter_tensor_t& residual,
-                             const aiter_tensor_t& weight,
-                             double eps,
-                             const aiter_tensor_t& out,
-                             const aiter_tensor_t& residual_out,
-                             int64_t kernel,
-                             bool gemma_norm)
+// CustomAllreduce.lamport_fused_ar_rms): kernel 0 takes fused_allreduce_rmsnorm_lamport_kernel's
+// pick and throws when that is none, 1 one-shot, 2 two-shot. inp needs no IPC registration; every
+// tensor must be 16B aligned.
+void fused_allreduce_rmsnorm_lamport(fptr_t _fa,
+                                     const aiter_tensor_t& inp,
+                                     const aiter_tensor_t& residual,
+                                     const aiter_tensor_t& weight,
+                                     double eps,
+                                     const aiter_tensor_t& out,
+                                     const aiter_tensor_t& residual_out,
+                                     int64_t kernel,
+                                     bool gemma_norm)
 {
     HipDeviceGuard device_guard(inp.device_id);
     hipStream_t stream = aiter::getCurrentHIPStream();
     auto fa            = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
     for(const aiter_tensor_t* t : {&residual, &out, &residual_out})
         if(t->numel() != inp.numel() || t->dtype() != inp.dtype() || t->device_id != inp.device_id)
-            throw std::runtime_error("lamportAllReduceRMSNorm: residual, out and residual_out must "
-                                     "match the input's size, dtype and device");
+            throw std::runtime_error(
+                "fused_allreduce_rmsnorm_lamport: residual, out and residual_out must "
+                "match the input's size, dtype and device");
     if(inp.dtype() != AITER_DTYPE_fp16 && inp.dtype() != AITER_DTYPE_bf16)
-        throw std::runtime_error("lamportAllReduceRMSNorm only supports float16 and bfloat16");
+        throw std::runtime_error(
+            "fused_allreduce_rmsnorm_lamport only supports float16 and bfloat16");
     if(weight.dtype() != inp.dtype() || weight.device_id != inp.device_id || inp.dim() < 1 ||
        (int64_t)weight.numel() != inp.size(-1))
-        throw std::runtime_error("lamportAllReduceRMSNorm: weight must match the input's dtype, "
-                                 "device and row width");
+        throw std::runtime_error(
+            "fused_allreduce_rmsnorm_lamport: weight must match the input's dtype, "
+            "device and row width");
     for(const aiter_tensor_t* t : {&inp, &residual, &weight, &out, &residual_out})
         if(!t->is_contiguous() || reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 != 0)
             throw std::runtime_error(
-                "lamportAllReduceRMSNorm: tensors must be contiguous and 16B aligned");
+                "fused_allreduce_rmsnorm_lamport: tensors must be contiguous and 16B aligned");
     auto lamport_kernel = static_cast<aiter::LamportKernel>(kernel);
     if(kernel == 0)
     {
         lamport_kernel = fa->lamportAllReduceRMSNormKernel(inp.numel(), weight.numel());
         if(lamport_kernel == aiter::LamportKernel::none)
-            throw std::runtime_error("lamportAllReduceRMSNorm: " + std::to_string(inp.numel() * 2) +
-                                     "B in rows of " + std::to_string(weight.numel() * 2) +
-                                     "B is outside the lamport ranges");
+            throw std::runtime_error(
+                "fused_allreduce_rmsnorm_lamport: " + std::to_string(inp.numel() * 2) +
+                "B in rows of " + std::to_string(weight.numel() * 2) +
+                "B is outside the lamport ranges");
     }
     else if(lamport_kernel != aiter::LamportKernel::one_shot &&
             lamport_kernel != aiter::LamportKernel::two_shot)
-        throw std::runtime_error(
-            "lamportAllReduceRMSNorm: kernel must be 0 (auto), 1 (one-shot) or 2 (two-shot)");
+        throw std::runtime_error("fused_allreduce_rmsnorm_lamport: kernel must be 0 (auto), 1 "
+                                 "(one-shot) or 2 (two-shot)");
 #define RUN_LAMPORT_RMS(T)                                                    \
     fa->runLamportRMSNorm<T>(stream,                                          \
                              reinterpret_cast<const T*>(inp.data_ptr()),      \

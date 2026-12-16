@@ -217,7 +217,8 @@ def test_mxfp8_route(m, n, gluon, expected):
 
 def gfx9_stub(x, cap=2 << 20):
     """A gfx9 TP8 communicator with the production gates and mocked kernels; the
-    C++ picker (car.ops.lamportAllReduceRMSNormKernel) is the caller's to patch."""
+    C++ picker (car.ops.fused_allreduce_rmsnorm_lamport_kernel) is the caller's to patch.
+    """
     scale = torch.ones((x.shape[0], 1))
     ca = SimpleNamespace(
         disabled=False,
@@ -288,7 +289,9 @@ def test_opt_in_routes_win_over_gfx9_lamport(gfx1250, opt_in, expected):
         should_quick_allreduce_rmsnorm=lambda *args: opt_in == "quick_reduce",
         quick_all_reduce_rmsnorm=Mock(return_value=(x, x)),
     )
-    with patch.object(car.ops, "lamportAllReduceRMSNormKernel", Mock(return_value=2)):
+    with patch.object(
+        car.ops, "fused_allreduce_rmsnorm_lamport_kernel", Mock(return_value=2)
+    ):
         cc.CudaCommunicator.fused_allreduce_rmsnorm(
             comm, x, x, weight, 1e-6, gemma_norm=opt_in == "fly_pull"
         )
@@ -308,7 +311,7 @@ def test_gfx9_quant_routes_never_take_lamport():
     weight = torch.ones(7168, dtype=torch.bfloat16)
     ca, comm = gfx9_stub(x)
     with patch.object(
-        car.ops, "lamportAllReduceRMSNormKernel", Mock(return_value=1)
+        car.ops, "fused_allreduce_rmsnorm_lamport_kernel", Mock(return_value=1)
     ), patch("aiter.rmsnorm2d_fwd_with_add"), patch.object(
         cc, "get_hip_quant", return_value=Mock(return_value=(x, x[:, :1]))
     ), patch(
