@@ -147,6 +147,93 @@ def test_mxfp4_takeover_requires_both_weights_shuffled():
 
 @_SKIP
 @pytest.mark.parametrize(
+    "overrides,exact_keys,custom,expected",
+    [
+        ({}, "32/3/4,64/3/1", False, 64),
+        ({}, "", False, 64),
+        ({}, "32/3/4", False, 32),
+        ({}, "64/3/1", False, 32),
+        ({}, "32/3/4,64/3/1", True, 32),
+        ({"intermediate_pad": 0}, "", False, 32),
+        ({"is_ep": True}, "", False, 32),
+        ({"has_num_local_tokens": True}, "", False, 32),
+        ({"has_activation_scales": True}, "", False, 32),
+        ({"has_stage2_scatter": True}, "", False, 32),
+        ({"gate_up_interleave": False}, "", False, 32),
+        ({"opus_weights_shuffled": False}, "", False, 32),
+    ],
+)
+def test_a8w4_prefill_tile_pair(monkeypatch, overrides, exact_keys, custom, expected):
+    fm = fused_moe_module
+    monkeypatch.setattr(fm, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(fm, "get_cu_num", lambda: 256)
+    monkeypatch.setenv("AITER_MOE_SKIP_INTER_PAD", "1")
+    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+    monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT", "1")
+    monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT_KEYS", exact_keys)
+    monkeypatch.delenv("AITER_CONFIG_FMOE", raising=False)
+    if custom:
+        monkeypatch.setenv("AITER_CONFIG_FMOE", "custom.csv")
+    monkeypatch.setattr(type(fm.AITER_CONFIGS), "AITER_CONFIG_FMOE_FILE", "stub.csv")
+    shape = (1024, 5120, 640, 385, 7)
+    key = (
+        "gfx950",
+        256,
+        *shape,
+        str(ActivationType.Silu),
+        str(dtypes.bf16),
+        str(dtypes.fp8),
+        str(dtypes.fp4x2),
+        str(QuantType.per_1x32),
+        True,
+        False,
+    )
+    row = {
+        "block_m": 32,
+        "ksplit": 0,
+        "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w3_bnt0_gui_xcd4",
+        "kernelName2": "flydsl_moe2_layout_afp8_wfp4_bf16_t32x256x128_reduce",
+    }
+    monkeypatch.setattr(fm, "cfg_2stages", ({key: row}, {}))
+    kwargs = dict(
+        input_dtype=dtypes.bf16,
+        intermediate_pad=64,
+        gate_mode=GateMode.INTERLEAVE,
+        opus_weights_shuffled=True,
+    )
+    kwargs.update(overrides)
+    get_2stage_cfgs.cache_clear()
+    try:
+        # The two calls share a tuning key but not a sort layout. A BM64
+        # selection must not mutate the row or poison the ordinary cache.
+        for prefer, bm in [(False, 32), (True, expected), (False, 32)]:
+            meta = get_2stage_cfgs(
+                *shape,
+                dtypes.bf16,
+                dtypes.fp8,
+                dtypes.fp4x2,
+                QuantType.per_1x32,
+                True,
+                ActivationType.Silu,
+                False,
+                0,
+                prefer_prefill_bm64=prefer,
+                **kwargs,
+            )
+            assert meta.block_m == bm
+            assert meta.stage1.keywords["skip_m_tail"] is (bm == 64)
+            assert f"_t{bm}x128x256_" in meta.stage1.keywords["kernelName"]
+            assert meta.stage1.keywords["kernelName"].endswith(
+                "_xcd1" if bm == 64 else "_xcd4"
+            )
+            assert f"_t{bm}x256x128_" in meta.stage2.keywords["kernelName"]
+            assert row["block_m"] == 32
+    finally:
+        get_2stage_cfgs.cache_clear()
+
+
+@_SKIP
+@pytest.mark.parametrize(
     "kernel_name2",
     ["cktile_test", "swiglu_mxfp4_bf16_cktile"],
 )

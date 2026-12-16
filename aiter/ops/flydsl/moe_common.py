@@ -3,12 +3,23 @@
 
 """Common types shared across MoE FlyDSL kernel modules."""
 
+import os
 from enum import Enum
 
 import torch
 
 DEFAULT_SITUV2_BETA = 4.0
 DEFAULT_SITUV2_LINEAR_BETA = 25.0
+
+
+def use_exact_fp8_epilogue(tile_m, waves_per_eu, xcd_swizzle):
+    """Whether fused stage 1 rounds like BF16 followed by MXFP8 quantization."""
+    if os.getenv("AITER_DEVB_S1FP8_EXACT") != "1":
+        return False
+    if xcd_swizzle == 0:
+        return True
+    keys = os.getenv("AITER_DEVB_S1FP8_EXACT_KEYS", "").split(",")
+    return f"{tile_m}/{waves_per_eu}/{xcd_swizzle}" in map(str.strip, keys)
 
 
 def get_flydsl_activation_name(activation) -> str:

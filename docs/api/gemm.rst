@@ -41,6 +41,37 @@ Efficient grouped matrix multiplication for Mixture of Experts (MoE) layers.
 
    output = aiter.grouped_gemm(x, expert_weights, expert_ids)
 
+FlyDSL A8W4 prefill on MI355X
+------------------------------
+
+For concentrated routing on the DeepSeek-V4.1 TP4 shape, set these variables
+before starting the worker or capturing a graph:
+
+.. code-block:: bash
+
+   export AITER_FLYDSL_STAGE2_FP8=1
+   export AITER_MOE_SKIP_INTER_PAD=1
+   export AITER_MOE_PREFILL_BM64=1
+
+The last option selects BM64/XCD1 and the matching down projection and sort
+only for exactly 1024 rows with interleaved SiLU, 5120 hidden columns, 385
+expert slots and top-7 routing. The caller must declare ``intermediate_pad=64``
+for a logical width of 576 zero-padded to 640. Never declare padding for a
+model with 640 real columns. The 128-row replay and smaller prefills keep
+their existing tile sizes. A custom ``AITER_CONFIG_FMOE``, an explicit block
+size or different FP8 rounding rules for the two tiles prevent the switch.
+
+On this path the stage-1 workgroup tests sorted row 32 (zero-based) before
+the K loop. If it is padding, the group processes only the first 32 rows.
+The sort and stage 2 still use a 64-row stride. Stage 1 remaps workgroups
+across eight XCDs within bands of 64 M tiles so long runs of full tiles do
+not all land on one XCD. The profiler suffix is ``_m32tail_xcd64m``.
+
+This is a workload hint, not an online expert count. BM64 reduces repeated
+weight loads when many tokens share experts, but adds padded work for diffuse
+routing. Leave ``AITER_MOE_PREFILL_BM64`` unset for uniform routing, or to
+benchmark padding alone. Compare representative route captures before rollout.
+
 Batched GEMM
 ------------
 

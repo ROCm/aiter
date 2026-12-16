@@ -237,7 +237,7 @@ def get_flydsl_stage1_kernels(
     waves_per_eus = [1, 2, 3, 4]
     k_batches = [1, 2, 4, 7, 14]
     b_nts = [0, 2]
-    xcd_swizzles = [0, 1, 4] if is_a16w4 else [0, 4]
+    xcd_swizzles = [0, 1, 4]
 
     for tm in tile_ms:
         # tile_m=16 shares tile_m=32's N-tile set: m_repeat<=2 either way.
@@ -673,6 +673,8 @@ def compile_flydsl_moe_stage1(
     xcd_swizzle: int = 0,
     k_wave: int = 1,
     v2_output_layout: bool = False,
+    stage2_skips_inter_pad: bool = False,
+    skip_m_tail: bool = False,
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
     # a16w-mix (bf16 A x {fp4 mxfp4, int4} W): build the ported gemm1
@@ -734,6 +736,8 @@ def compile_flydsl_moe_stage1(
             xcd_swizzle=xcd_swizzle,
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
+            stage2_skips_inter_pad=stage2_skips_inter_pad,
+            skip_m_tail=skip_m_tail,
         )
     else:
         raise ValueError(
@@ -1486,6 +1490,8 @@ def _flydsl_moe_stage1_impl(
     swiglu_limit: float | None = None,
     k_wave: int = 1,
     v2_output_layout: bool = False,
+    stage2_skips_inter_pad: bool = False,
+    skip_m_tail: bool = False,
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
 ):
@@ -1769,6 +1775,10 @@ def _flydsl_moe_stage1_impl(
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
         compile_kwargs["v2_output_layout"] = True
+        if stage2_skips_inter_pad and inter_dim_pad > 0:
+            compile_kwargs["stage2_skips_inter_pad"] = True
+            if skip_m_tail and token_num == 1024:
+                compile_kwargs["skip_m_tail"] = True
     exe = _compile_kernel(**compile_kwargs)
     _run_compiled(exe, args)
 
@@ -1950,6 +1960,8 @@ def flydsl_moe_stage1(
     swiglu_limit: float | None = None,
     k_wave: int = 1,
     v2_output_layout: bool = False,
+    stage2_skips_inter_pad: bool = False,
+    skip_m_tail: bool = False,
 ):
     """Fused gate+up GEMM (MOE stage1).
 
@@ -1966,6 +1978,9 @@ def flydsl_moe_stage1(
     add into a zeroed buffer, then silu_and_mul fuses activation + reduction.
 
     gate_mode controls the gate/up computation strategy (see GateMode enum).
+
+    stage2_skips_inter_pad lets a v2 stage 2 omit zero-padded K columns.
+    skip_m_tail requires sorted routes with padding only at each expert's end.
 
     Returns:
         Basic:                      out
@@ -2007,6 +2022,8 @@ def flydsl_moe_stage1(
         swiglu_limit=swiglu_limit,
         k_wave=k_wave,
         v2_output_layout=v2_output_layout,
+        stage2_skips_inter_pad=stage2_skips_inter_pad,
+        skip_m_tail=skip_m_tail,
     )
 
 

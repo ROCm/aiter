@@ -46,6 +46,7 @@ from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
     get_flydsl_activation_name,
+    use_exact_fp8_epilogue,
 )
 from aiter.ops.flydsl.mxfp4_kname import (
     _is_mxfp4_kname,
@@ -1081,6 +1082,28 @@ def resolve_activation_dtype(
     return q_dtype_a
 
 
+def supports_a8w4_intermediate_pad(
+    tokens: int,
+    model_dim: int,
+    inter_dim: int,
+    logical_inter: int,
+    experts: int,
+    topk: int,
+) -> bool:
+    """Validated interleaved SiLU A8W4 paths with a zero-padded TP shard.
+
+    The logical width must come from the model, not the packed weight shape.
+    Older builds may leave BF16 scratch unwritten when padding is declared.
+    """
+    return (
+        tokens in (128, 1024)
+        and (model_dim, inter_dim, logical_inter, experts, topk) == (5120, 640, 576, 385, 7)
+        and os.environ.get("AITER_MOE_SKIP_INTER_PAD", "0") == "1"
+        and get_gfx_runtime() == "gfx950"
+        and get_cu_num() == 256
+    )
+
+
 def fused_moe(
     hidden_states,
     w1,  # [expert(local_expert:EP), inter_dim*2, dim] N,K
@@ -1654,6 +1677,15 @@ def _fused_moe_impl(
             has_stage2_scatter=stage2_scatter is not None,
             has_activation_scales=a1_scale is not None or a2_scale is not None,
             has_num_local_tokens=num_local_tokens is not None,
+            # The 1024 tuning bucket also covers 513..1023. Keep the exact
+            # prefill choice in the cache key, before sorting fixes the row ABI.
+            prefer_prefill_bm64=(
+                M == 1024
+                and intermediate_pad == 64
+                and block_size_M is None
+                and _metadata_transform is None
+                and os.getenv("AITER_MOE_PREFILL_BM64") == "1"
+            ),
         )
         return (
             metadata if _metadata_transform is None else _metadata_transform(metadata)
@@ -2376,6 +2408,8 @@ def _flydsl_stage1_wrapper(
     model_dim_pad: int = 0,
     out_dtype: str | None = None,
     v2_output_layout: bool = False,
+    stage2_skips_inter_pad: bool = False,
+    skip_m_tail: bool = False,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -2431,6 +2465,8 @@ def _flydsl_stage1_wrapper(
         swiglu_limit=swiglu_limit,
         k_wave=parsed.get("k_wave", 1),
         v2_output_layout=v2_output_layout,
+        stage2_skips_inter_pad=stage2_skips_inter_pad,
+        skip_m_tail=skip_m_tail,
     )
 
 
@@ -3085,6 +3121,7 @@ def _flydsl_v2_stage2_wrapper(
     topk_weights=None,
     reverse_sorted=None,
     use_valid_token_count=False,
+    inter_dim_pad=0,
     **_kwargs,
 ):
     from aiter.ops.flydsl.kernels.mxmoe_dispatcher import (
@@ -3217,6 +3254,7 @@ def _flydsl_v2_stage2_wrapper(
         is_ep=expert_mask is not None,
         out_scale=target_scale,
         use_valid_token_count=use_valid_token_count,
+        D_INTER_VALID=inter_dim - inter_dim_pad // 32 * 32,
     )
     if _s2_fp4_scatter:
         aiter.mxfp4_moe_scatter_reduce_q(
@@ -3379,6 +3417,7 @@ def get_2stage_cfgs(
     has_stage2_scatter=False,
     has_activation_scales=False,
     has_num_local_tokens=False,
+    prefer_prefill_bm64=False,
 ):
     gate_mode = GateMode(gate_mode)
     cktile_mxfp4_unsafe = q_dtype_w == dtypes.fp4x2 and inter_dim % 256 != 0
@@ -3828,6 +3867,7 @@ def get_2stage_cfgs(
         )
 
     use_non_temporal_load = False
+    skip_m_tail = False
     if cfg is None or bypass_tuned_config:
         ksplit = 0
         kernelName1 = ""
@@ -3898,6 +3938,41 @@ def get_2stage_cfgs(
         kernelName1 = cfg["kernelName1"]
         kernelName2 = cfg["kernelName2"]
         run_1stage = cfg.get("run_1stage", False)
+        # Concentrated TP4 routes reuse more weights with BM64. Uniform
+        # routing loses to padding, so this is a workload opt-in, not a
+        # device-count readback or a replacement of the shared CSV row.
+        if (
+            prefer_prefill_bm64
+            and token == 1024
+            and supports_a8w4_intermediate_pad(
+                token, model_dim, inter_dim, inter_dim - intermediate_pad, expert, topk
+            )
+            and config_file is None
+            and not os.getenv("AITER_CONFIG_FMOE")
+            and input_dtype == dtype == dtypes.bf16
+            and q_dtype_a == dtypes.fp8
+            and q_dtype_w == dtypes.fp4x2
+            and q_type == QuantType.per_1x32
+            and activation == ActivationType.Silu
+            and gate_mode == GateMode.INTERLEAVE
+            and gate_up_interleave is not False
+            and weights_shuffled
+            and use_g1u1
+            and not doweight_stage1
+            and not (is_ep or has_stage1_bias or has_stage2_bias or hidden_pad)
+            and not (has_stage2_scatter or has_activation_scales or has_num_local_tokens)
+            and not (run_1stage or ksplit)
+            and _flydsl_stage2_fp8_enabled()
+            and block_m == 32
+            and kernelName1 == "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w3_bnt0_gui_xcd4"
+            and kernelName2 == "flydsl_moe2_layout_afp8_wfp4_bf16_t32x256x128_reduce"
+            # Changing the tile must not change the FP8 quantization rule.
+            and use_exact_fp8_epilogue(32, 3, 4) == use_exact_fp8_epilogue(64, 3, 1)
+        ):
+            block_m = 64
+            skip_m_tail = True
+            kernelName1 = "flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w3_bnt0_gui_xcd1"
+            kernelName2 = "flydsl_moe2_layout_afp8_wfp4_bf16_t64x256x128_reduce"
         if not is_shuffled and not run_1stage:
             logger.warning(
                 f"[fused_moe] tuned config found for {keys} but is_shuffled=False. "
@@ -4012,6 +4087,8 @@ def get_2stage_cfgs(
                 activation=activation,
                 inter_dim_pad=intermediate_pad,
                 model_dim_pad=hidden_pad,
+                stage2_skips_inter_pad=is_flydsl2_layout,
+                skip_m_tail=skip_m_tail,
             )
         else:
             stage1_func = functools.partial(
@@ -4035,6 +4112,7 @@ def get_2stage_cfgs(
                 model_dim=model_dim,
                 inter_dim=inter_dim,
                 num_experts=expert,
+                inter_dim_pad=intermediate_pad,
             )
         elif is_flydsl2:
             stage2_func = functools.partial(
