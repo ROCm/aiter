@@ -607,6 +607,10 @@ def test_the_pool_takes_only_its_layouts():
         pool_v(raw, v_scale, kv_shape=None)
 
     codes, q_scale = quantize_mxfp4_q(q, 0.1275)
+    q_operands = (codes, None, None, q_scale, None, None)
+    for block in (0, 96):
+        with pytest.raises(ValueError, match="power-of-two"):
+            _pool(("mxfp4", None, None), q_operands, block, 128, None)
     shifted = torch.zeros(*codes.shape[:3], 68, dtype=torch.uint8, device="cuda")
     shifted = shifted[..., 1:65]
     shifted.copy_(codes)
@@ -716,7 +720,10 @@ def test_kv_pools_decode_the_low_scale_bytes_as_the_dequantizer(
 @pytest.mark.parametrize("seqlen", [937, 1001])
 @pytest.mark.parametrize("block", [64, 128])
 def test_the_pools_ignore_what_lies_past_the_sequence(seqlen, block):
-    """The packers leave K's bytes past seqlen unwritten; the hop repeats V's last token there."""
+    """The packers leave K's bytes past seqlen unwritten; the hop repeats V's last token there.
+    Another producer may leave anything there, E8M0 255 included in the scales of a V group with
+    no token before seqlen (937's last half), which a zeroed code would turn into NaN.
+    """
     tiles = -(-seqlen // 128)
     last = seqlen - (tiles - 1) * 128
     _, k, v = _operands(seqlen, 6)
@@ -738,6 +745,9 @@ def test_the_pools_ignore_what_lies_past_the_sequence(seqlen, block):
     records = _records(raw_v, (1, 5, tiles, 4, 2, 2, 32, 16))
     slots = tail.view(2, 2, 32)
     records[:, :, -1].permute(0, 1, 3, 4, 5, 2, 6)[:, :, slots] = 0x77
+    # A half's second 32-token group starts 4 tokens into it.
+    pad_groups = [g for g in range(4) if (g // 2) * 64 + 4 * (g % 2) >= last]
+    v_scale.view(1, 5, tiles, 4, 128)[:, :, -1, pad_groups] = 0xFF
     _assert_same_means(pool((None, None, "mxfp4"), v_operands), expected)
 
 

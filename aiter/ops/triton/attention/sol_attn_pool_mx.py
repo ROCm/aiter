@@ -119,11 +119,9 @@ def _check_kv_block(block: int) -> None:
         )
 
 
-def _q_rows(block: int, rows: int) -> int:
-    """Tokens per step of the Q walk through a block of `block` tokens."""
+def _check_q_block(block: int) -> None:
     if block < 1 or block & (block - 1):
         raise ValueError(f"MX Q pools in power-of-two blocks, got {block}")
-    return min(rows, block)
 
 
 def packed_kv_records(x: torch.Tensor, operand: str, fmt: str) -> torch.Tensor:
@@ -228,6 +226,7 @@ def sol_attn_pool_mx_qkv(
     batch = seqlen_q = heads_q = seqlen_kv = heads_kv = 0
     if q_code:
         _check_q(q, q_scale, q_code)
+        _check_q_block(q_block)
         batch, seqlen_q, heads_q = q.shape[:3]
     if k_code or v_code:
         if kv_shape is None or len(kv_shape) != 3 or min(kv_shape) < 1:
@@ -427,7 +426,7 @@ def _pool_qkv(
         V_FORMAT=v_format,
         Q_BLOCK=q_block,
         KV_BLOCK=kv_block,
-        Q_ROWS=_q_rows(q_block, launch["Q_ROWS"]) if q_format else 1,
+        Q_ROWS=min(q_block, launch["Q_ROWS"]) if q_format else 1,
         KV_ROWS=launch["KV_ROWS"],
         num_warps=launch["num_warps"],
     )

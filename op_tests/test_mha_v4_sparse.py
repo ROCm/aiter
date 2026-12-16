@@ -36,6 +36,7 @@ from aiter.ops.mha_v4 import (
     AttentionPack,
     AttentionScaleMode,
     _resolve_raw_recipe,
+    _sol_prequantized_means,
     mha_v4,
     mha_v4_block_tile,
     mha_v4_block_tiles,
@@ -69,10 +70,6 @@ from aiter.ops.mha_v4_quant import (
     quantize_v_mxfp4_fp6_p,
     quantize_v_mxfp6_fp6_p,
     rotate_activation_hd128,
-)
-from aiter.ops.triton.attention.sol_attn_pool_mx import (
-    packed_kv_records,
-    sol_attn_pool_mx_qkv,
 )
 from aiter.ops.triton.attention.utils import (
     SOL_ATTN_TS_KV,
@@ -2772,32 +2769,11 @@ def _prequantized(recipe, q, k, v):
 
 
 def _means_from_codes(recipe, operands, tile_m, tile_n):
-    """The Q tile means and K/V block means a receiver takes from `recipe`'s codes: an MX operand's
-    from the pooling kernel, an FP8 one's as stored."""
-    q, k, v, q_scale, k_scale, v_scale = operands
-    pooled = {AttentionFormat.MXFP4: "mxfp4", AttentionFormat.MXFP6: "mxfp6"}
-    qk_format = pooled.get(recipe.qk_format)
-    v_format = pooled.get(recipe.v_format)
-    q_mean, k_mean, v_mean = sol_attn_pool_mx_qkv(
-        q,
-        packed_kv_records(k, "k", qk_format) if qk_format else None,
-        packed_kv_records(v, "v", v_format) if v_format else None,
-        q_scale,
-        k_scale,
-        v_scale,
-        tile_m,
-        tile_n,
-        kv_shape=tuple(k.shape[:3]),
-        q_format=qk_format,
-        k_format=qk_format,
-        v_format=v_format,
+    """The Q tile means and K/V block means mha_v4_sol_prequantized takes from `recipe`'s codes:
+    an MX operand's from the pooling kernel, an FP8 one's as stored."""
+    return _sol_prequantized_means(
+        *operands, recipe.qk_format, recipe.v_format, (tile_m, tile_n)
     )
-    if qk_format is None:
-        q_mean = _sol_attn_pool_q(q, tile_m)
-        k_mean = _sol_attn_pool_reuse_descale(k, tile_n)
-    if v_format is None:
-        v_mean = _sol_attn_pool_reuse_descale(v, tile_n)
-    return q_mean, k_mean, v_mean
 
 
 def test_mha_v4_sol_prequantized_serves_every_row_with_an_mx_operand():
@@ -2919,16 +2895,22 @@ def test_mha_v4_sol_prequantized_is_as_accurate_as_the_raw_route(
 @skipif(not _MHA_V4_SOL_ATTN_ARCH, reason="Sol-Attn validation")
 @parametrize("recipe", _sol_attn_recipe_params(_SOL_ATTN_PREQUANTIZED_RECIPES))
 def test_mha_v4_sol_prequantized_compiles_without_graph_breaks(recipe):
-    operands = _prequantized(recipe, *_sol_attn_structured_inputs(1024))
+    """The route traces as one graph, packed_kv_records' view of the K/V records included, and the
+    compiled graph gives the eager output, at a key length that ends inside a tile."""
+    operands = _prequantized(recipe, *_sol_attn_structured_inputs(2048 - 37))
     formats = (recipe.qk_format, recipe.qk_format, recipe.v_format)
 
-    def call():
+    def call(*operands):
         return mha_v4_sol_prequantized(*operands, *formats, beta=0.4)
 
-    explained = torch._dynamo.explain(call)()
+    explained = torch._dynamo.explain(call)(*operands)
     assert explained.break_reasons == [], [
         str(reason.reason) for reason in explained.break_reasons
     ]
+    eager = call(*operands)
+    compiled = torch.compile(call, fullgraph=True)(*operands)
+    torch.cuda.synchronize()
+    assert torch.equal(eager, compiled)
 
 
 _SOL_ATTN_K_ONLY_POOLED_SCALE = next(

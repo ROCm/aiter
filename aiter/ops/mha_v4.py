@@ -3945,6 +3945,42 @@ MHA_V4_SOL_PREQUANTIZED_RECIPES = tuple(_SOL_PREQUANTIZED_PACKED)
 _SOL_POOL_FORMATS = {AttentionFormat.MXFP4: "mxfp4", AttentionFormat.MXFP6: "mxfp6"}
 
 
+def _sol_prequantized_means(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    q_descale: Tensor,
+    k_descale: Tensor,
+    v_descale: Tensor,
+    q_format: AttentionFormat,
+    v_format: AttentionFormat,
+    tile: tuple[int, int],
+) -> tuple[Tensor, Tensor, Tensor]:
+    """mha_v4_sol_prequantized's Q tile means and K/V block means: an MX operand's from its codes
+    (sol_attn_pool_mx_qkv), an FP8 one's as stored."""
+    qk_pooled = _SOL_POOL_FORMATS.get(q_format)
+    v_pooled = _SOL_POOL_FORMATS.get(v_format)
+    q_mean, k_mean, v_mean = sol_attn_pool_mx_qkv(
+        q,
+        packed_kv_records(k, "k", qk_pooled) if qk_pooled else None,
+        packed_kv_records(v, "v", v_pooled) if v_pooled else None,
+        q_descale,
+        k_descale,
+        v_descale,
+        *tile,
+        kv_shape=tuple(k.shape[:3]),
+        q_format=qk_pooled,
+        k_format=qk_pooled,
+        v_format=v_pooled,
+    )
+    if qk_pooled is None:
+        q_mean = _sol_attn_pool_q(q, tile[0])
+        k_mean = _sol_attn_pool_reuse_descale(k, tile[1])
+    if v_pooled is None:
+        v_mean = _sol_attn_pool_reuse_descale(v, tile[1])
+    return q_mean, k_mean, v_mean
+
+
 def mha_v4_sol_prequantized(
     q: Tensor,
     k: Tensor,
@@ -4017,30 +4053,10 @@ def mha_v4_sol_prequantized(
     _check_block_tile(q_format, k_format, v_format, operands, MHA_V4_SOL_MODE, tile)
     if softmax_scale is None:
         softmax_scale = 128**-0.5
-    qk_pooled = _SOL_POOL_FORMATS.get(q_format)
-    v_pooled = _SOL_POOL_FORMATS.get(v_format)
-    q_mean, k_mean, v_mean = sol_attn_pool_mx_qkv(
-        q,
-        packed_kv_records(k, "k", qk_pooled) if qk_pooled else None,
-        packed_kv_records(v, "v", v_pooled) if v_pooled else None,
-        q_descale,
-        k_descale,
-        v_descale,
-        *tile,
-        kv_shape=tuple(k.shape[:3]),
-        q_format=qk_pooled,
-        k_format=qk_pooled,
-        v_format=v_pooled,
-    )
-    if qk_pooled is None:
-        q_mean = _sol_attn_pool_q(q, tile[0])
-        k_mean = _sol_attn_pool_reuse_descale(k, tile[1])
-    if v_pooled is None:
-        v_mean = _sol_attn_pool_reuse_descale(v, tile[1])
     plan = sol_prepare_pooled(
-        q_mean,
-        k_mean,
-        v_mean,
+        *_sol_prequantized_means(
+            q, k, v, q_descale, k_descale, v_descale, q_format, v_format, tile
+        ),
         k.shape[1],
         beta,
         *tile,

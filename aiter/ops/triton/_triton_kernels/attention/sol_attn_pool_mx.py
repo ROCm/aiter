@@ -155,6 +155,10 @@ def _group_factor(slots, ROWS: tl.constexpr):
     return tl.broadcast_to(_e8m0_factor(tl.load(slots))[None, :, :], (ROWS, 4, 4))
 
 
+# The FP6-P token order is also in csrc/kernels/mha_v4_quant.cu (mxfp4_v_token with its FP6_P swap,
+# and fp6_p_v_token), in _fp6_p_v_mxfp6_token below, and in the references of
+# op_tests/triton_tests/attention/test_sol_attn_pool_mx.py and op_tests/test_mha_v4.py. A change
+# to one has to reach all of them; the dequantizer-against-packer tests catch a mismatch.
 @triton.jit
 def _fp6_p_v_token(column):
     """The token, within its 64-token half, that column (0-63) of an FP6-P V record holds."""
@@ -342,9 +346,17 @@ def _pool_fp6_p_v(
     acc6 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
     acc7 = tl.zeros([ROWS, 4, 4], dtype=tl.float32)
     for g0 in tl.static_range(0, BLOCK, 32):
+        # A group with no token before seqlen reads the tile's first group's scales, as its own
+        # bytes are not part of the layout and 255 would make its zeroed codes NaN. A group's
+        # first token is its half's, or 4 past it for the half's second group.
+        row0 = first_row + g0
+        live = tile * 128 + (row0 // 64) * 64 + 4 * ((row0 % 64) // 32) < seqlen
         # The group's scale of code n of each word: pair 4 * word + n // 2, nibble n % 2.
         slots = (
-            scales + (first_row + g0) // 32 * 128 + word[None, :] * 32 + run[:, None]
+            scales
+            + tl.where(live, row0 // 32 * 128, 0)
+            + word[None, :] * 32
+            + run[:, None]
         )
         f0 = _group_factor(slots + 0, ROWS)
         f1 = _group_factor(slots + 4, ROWS)
