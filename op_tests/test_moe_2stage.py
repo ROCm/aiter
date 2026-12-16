@@ -2770,6 +2770,7 @@ def test_output_buffer_contract():
 
 
 import threading
+
 _RELU2_DISPATCH_TRACKING_LOCK = threading.Lock()
 
 
@@ -2787,11 +2788,14 @@ def _track_ck_moe_stage1_dispatch():
     accumulates one entry per dispatch.
     """
     import aiter.fused_moe as _fused_moe_mod
+
     dispatched = []
     orig_ck_moe_stage1 = ck_moe_stage1
+
     def _tracking_ck_moe_stage1(*args, **kwargs):
         dispatched.append(True)
         return orig_ck_moe_stage1(*args, **kwargs)
+
     with _RELU2_DISPATCH_TRACKING_LOCK:
         get_2stage_cfgs.cache_clear()
         _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
@@ -2940,6 +2944,43 @@ def test_relu2_rejects_unsupported_quant_configs():
     aiter.logger.info(
         "moe_2stage: Relu2 unsupported-quant-config rejection test passed"
     )
+
+
+def test_relu2_rejects_mixed_input_dtype():
+    # Regression for Copilot finding: q_type=No must reject non-BF16 input_dtype even when q_dtype_a/q_dtype_w are None.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip Relu2 mixed-input-dtype rejection on %s", get_gfx_runtime()
+        )
+        return
+    model_dim, inter_dim, E, topk = 7168, 256, 257, 9
+    try:
+        get_2stage_cfgs(
+            get_padded_M(128),
+            model_dim,
+            inter_dim,
+            E,
+            topk,
+            torch.bfloat16,
+            None,
+            None,
+            aiter.QuantType.No,
+            False,
+            aiter.ActivationType.Relu2,
+            False,
+            0,
+            0,
+            True,
+            GateMode.SEPARATED.value,
+            input_dtype=dtypes.fp16,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for Relu2 q_type=No with FP16 "
+            "input_dtype, none raised"
+        )
+    except NotImplementedError:
+        pass
+    aiter.logger.info("moe_2stage: Relu2 mixed-input-dtype rejection test passed")
 
 
 def test_relu2_fp8_per_tensor_regression():

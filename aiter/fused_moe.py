@@ -3765,23 +3765,22 @@ def get_2stage_cfgs(
                     f"q_dtype_w={q_dtype_w!r} has no validated ReLU2 per-tensor "
                     "kernel instance (e.g. INT8 is not covered)."
                 )
-        elif q_type == QuantType.No:
-            # q_dtype_a/q_dtype_w are None for the unquantized path (they
-            # default to the input tensors native dtype); only an explicit
-            # non-BF16 dtype is unsupported here.
-            if (
-                q_dtype_a not in (None, dtypes.bf16)
-                or q_dtype_w not in (None, dtypes.bf16)
-                or dtype != dtypes.bf16
-            ):
-                raise NotImplementedError(
-                    "ActivationType.Relu2 CK-Tile path (q_type=No) only "
-                    f"supports BF16 activations, weights, and output; "
-                    f"q_dtype_a={q_dtype_a!r}, q_dtype_w={q_dtype_w!r}, "
-                    f"dtype={dtype!r} has no validated ReLU2 no-quant kernel "
-                    "instance (the legacy ck_gemm_moe_2stages ReLU2 path is "
-                    "BF16-only; see aiter#6643)."
-                )
+        elif q_type == QuantType.No and (
+            # input_dtype is the real hidden_states.dtype; q_dtype_a/q_dtype_w are only the declared quant dtype and stay None here, so input_dtype must be checked separately.
+            q_dtype_a not in (None, dtypes.bf16)
+            or q_dtype_w not in (None, dtypes.bf16)
+            or dtype != dtypes.bf16
+            or input_dtype not in (None, dtypes.bf16)
+        ):
+            raise NotImplementedError(
+                "ActivationType.Relu2 CK-Tile path (q_type=No) only "
+                f"supports BF16 activations, weights, and output; "
+                f"q_dtype_a={q_dtype_a!r}, q_dtype_w={q_dtype_w!r}, "
+                f"dtype={dtype!r}, input_dtype={input_dtype!r} has no "
+                "validated ReLU2 no-quant kernel instance (the legacy "
+                "ck_gemm_moe_2stages ReLU2 path is BF16-only; see "
+                "aiter#6643)."
+            )
     # Configs are keyed on (gfx, cu_num, ...) so archs that share a cu_num
     # (e.g. gfx950 vs gfx1250, both report 256 CU) don't collide. Legacy CSVs
     # without a `gfx` column are backfilled from cu_num at load time via
