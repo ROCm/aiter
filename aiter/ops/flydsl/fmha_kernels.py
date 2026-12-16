@@ -1612,6 +1612,18 @@ def _dense_fp8_tiles(sq, batch_heads):
     return (128, 128, 4) if sq * batch_heads >= 32768 else (64, 128, 4)
 
 
+def _use_long_dense_fp8(sq, sk, batch_heads, d, dv, causal):
+    """MI355X crossover for aligned 128-row FP8 self-attention tiles."""
+    if sq != sk or sq < 4096 or sq % 128:
+        return False
+    # The causal schedule pays off at one block per CU. Full D64 needs
+    # three blocks per CU to consistently beat the dual-wave kernel.
+    rows = sq * batch_heads
+    if causal:
+        return rows >= 32768 and (d, dv) in ((64, 64), (192, 128))
+    return rows >= 98304 and d == dv == 64
+
+
 def _dense_width(d):
     return max(16, (d + 7) // 8 * 8)
 
@@ -1909,6 +1921,14 @@ def flydsl_mha_fwd(
             per_head_scales,
             fp32_output,
             signed_scores,
+            long_fp8=(
+                direct_fp8
+                and not any(per_head_scales)
+                and not fp32_output
+                and left < 0
+                and right <= 0
+                and _use_long_dense_fp8(sq, sk, b * h, width, value_width, right == 0)
+            ),
         )
         with torch.cuda.device(q.device):
             _run_compiled(

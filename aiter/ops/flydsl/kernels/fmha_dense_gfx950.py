@@ -112,6 +112,7 @@ def build_dense_fwd(
     per_head_scales: tuple[bool, bool, bool] | None = None,
     fp32_output: bool = False,
     signed_scores: bool = False,
+    long_fp8: bool = False,
 ):
     Stride = fx.Int64 if wide else fx.Int32
     D, DV = head_dim, value_dim
@@ -141,6 +142,9 @@ def build_dense_fwd(
     if fp8:
         assert D % 64 == 0 and DV % 32 == 0
         assert not (has_sink or dropout_p or has_bias or alibi)
+    if long_fp8:
+        assert fp8_pv and per_head_scales is not None
+        assert (BLOCK_M, BLOCK_N, waves) == (128, 128, 4)
     GROUPS = WAVE // M
     ACC = M * M // WAVE
     # The FP8 MFMA consumes 64 or 128 columns. In the 16-bit path use
@@ -177,6 +181,11 @@ def build_dense_fwd(
     assert (K_SIZE + V_SIZE) * (elem.width // 8) <= get_lds_capacity_bytes("gfx950")
 
     def swz(row, layout):
+        if long_fp8:
+            # XOR the 16-byte chunks across groups of eight rows for
+            # D64/D192 and pairs of rows for transposed V128 reads.
+            return (row >> (3 if layout[2] == 4 else 1)) & (layout[2] - 1)
+        row = row % layout[2]
         shift = layout[3]
         return ((row << 1) | (row >> shift)) & (layout[2] - 1)
 
@@ -319,12 +328,17 @@ def build_dense_fwd(
             tile_pos = (pos // num_heads) % num_q_tiles
             batch = (pos // num_heads) // num_q_tiles
             pos = pos % num_heads
+        elif const_expr(long_fp8):
+            # Schedule each query tile across all batches before moving
+            # to the next tile, keeping the longest causal blocks first.
+            tile_pos = fx.Int32(gpu.block_idx.z)
+            batch = fx.Int32(gpu.block_idx.y)
         else:
             tile_pos = fx.Int32(gpu.block_idx.y)
             batch = fx.Int32(gpu.block_idx.z)
         head = (pos % num_kv_heads) * GROUP + pos // num_kv_heads
         q_tile = num_q_tiles - 1 - tile_pos
-        if const_expr(vertical and not padded_q and D in (128, 192)):
+        if const_expr(vertical and not padded_q and D in (128, 192) and not long_fp8):
             # Pair expensive causal tiles with short ones in the second
             # half of the grid. This permutation also covers odd tile counts.
             half = num_q_tiles // 2
@@ -445,11 +459,11 @@ def build_dense_fwd(
         wave_u = fx.Int32(rocdl.readfirstlane(fx.Int32.ir_type, wave))
 
         def issue(buf, base, hd, stride, kv0, layout):
-            chunks, loads, period, _ = layout
+            chunks, loads, _, _ = layout
             for i in range_constexpr(loads):
                 c = tid + i * THREADS
                 r = c // chunks
-                col = ((c % chunks) ^ swz(r % period, layout)) * VEC
+                col = ((c % chunks) ^ swz(r, layout)) * VEC
                 key = kv0 + r
                 if const_expr(
                     padded_k or not aligned or BLOCK_N * chunks % THREADS != 0
@@ -468,7 +482,7 @@ def build_dense_fwd(
             rocdl.asyncmark()
 
         def lds_col(r, col, layout):
-            return ((col // VEC) ^ swz(r % layout[2], layout)) * VEC + col % VEC
+            return ((col // VEC) ^ swz(r, layout)) * VEC + col % VEC
 
         # A transposed 64-bit read spans four BF16 or eight FP8 keys.
         # FP8's second group of four follows the score accumulator layout.
@@ -696,18 +710,30 @@ def build_dense_fwd(
             m_new = m_old.maximumf(row_max)
             m_use = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
             alpha = fx.Float32(fx.exp2(m_old - m_use, fastmath="afn"))
-            if const_expr(FOLD):
+            if const_expr(long_fp8):
+                # Fold the E4M3 probability scale (2**8) into the single
+                # per-row offset before applying it to the scaled logits.
+                shift = fx.Float32(8.0) - m_use
+                e = [xi + shift for xi in x]
+            elif const_expr(FOLD):
                 e = [fx.math.fma(xi, c_scale, f_zero - m_use) for xi in x]
             else:
                 e = [xi - m_use for xi in x]
-            if const_expr(fp8_pv):
+            if const_expr(fp8_pv and not long_fp8):
                 # Scale both numerator and denominator by 256 to keep small
                 # probabilities representable when the PV operand rounds to E4M3.
                 e = [ei + fx.Float32(8.0) for ei in e]
             p = [fx.Float32(fx.exp2(ei, fastmath="afn")) for ei in e]
-            l_new = l_old * alpha
-            for pi in p:
-                l_new = l_new + pi
+            if const_expr(long_fp8):
+                # Reduce this tile independently of the running denominator.
+                tile_sum = Vec.from_elements(p, fx.Float32).reduce(
+                    "add", init_val=f_zero, fastmath="reassoc"
+                )
+                l_new = fx.math.fma(l_old, alpha, fx.Float32(tile_sum))
+            else:
+                l_new = l_old * alpha
+                for pi in p:
+                    l_new = l_new + pi
             alpha_acc = Vec.from_elements([alpha], fx.Float32).broadcast_to(ACC)
             o_acc = [o * alpha_acc for o in o_acc]
             if const_expr(dropout_p > 0):
@@ -858,6 +884,8 @@ def build_dense_fwd(
     ):
         if const_expr(flat):
             grid = (fx.Int64(num_q_tiles) * fx.Int64(batch) * num_heads, 1, 1)
+        elif const_expr(long_fp8):
+            grid = (num_heads, fx.Int64(batch), fx.Int64(num_q_tiles))
         else:
             grid = (num_heads, fx.Int64(num_q_tiles), fx.Int64(batch))
         dense_fwd_kernel(
