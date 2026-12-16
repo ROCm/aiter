@@ -30,6 +30,7 @@ import torch
 
 import aiter
 import aiter.fused_moe as fused_moe_module
+import aiter.ops.flydsl.moe_kernels as flydsl_moe_kernels
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import (
     _cktile_gemm1_k_batch,
@@ -679,7 +680,21 @@ def _route_stage1(
     """
     gemm1, gemm2 = aiter.moe_cktile2stages_gemm1, aiter.moe_cktile2stages_gemm2
     sig = inspect.signature(gemm1)
-    stage1, stage2_inputs = [], []
+    stage1, stage2_inputs, act_inputs = [], [], []
+    flydsl_acts = {
+        name: getattr(flydsl_moe_kernels, name)
+        for name in (
+            "flydsl_silu_and_mul_interleaved",
+            "flydsl_swiglu_and_mul_interleaved",
+        )
+    }
+
+    def spy_act(name):
+        def spy(input, *args, **kwargs):
+            act_inputs.append(input)
+            return flydsl_acts[name](input, *args, **kwargs)
+
+        return spy
 
     def spy1(*args, **kwargs):
         bound = sig.bind(*args, **kwargs)
@@ -699,6 +714,8 @@ def _route_stage1(
             patch.delenv("AITER_FLYDSL_FORCE", raising=False)
             patch.setattr(aiter, "moe_cktile2stages_gemm1", spy1)
             patch.setattr(aiter, "moe_cktile2stages_gemm2", spy2)
+            for name in flydsl_acts:
+                patch.setattr(flydsl_moe_kernels, name, spy_act(name))
             if k_batch is not None:
                 patch.setattr(
                     cktile_segment, "_cktile_gemm1_k_batch", lambda *_: k_batch
@@ -724,6 +741,12 @@ def _route_stage1(
     call = stage1[0]
     # The split-k kernel writes the raw N-wide gate/up rows.
     assert call["Y"].shape[-1] == w1[0].shape[1], "not the split-k kernel"
+    # Silu's interleaved layout runs a FlyDSL activation, which reads the
+    # workspace itself: no 16-bit copy of the FP32 sum.
+    assert len(act_inputs) == int(activation == ActivationType.Silu)
+    for act_input in act_inputs:
+        assert act_input.data_ptr() == call["Y"].data_ptr()
+        assert act_input.dtype == call["Y"].dtype
     rows = topk_ids.numel()
     return call["split_k"], call["Y"][:rows], stage2_inputs[0].reshape(rows, -1)
 
@@ -806,9 +829,9 @@ def test_cktile_stage1_split_k_error_at_k_batch_1(activation, bias):
     assert workspace_one.dtype == torch.bfloat16
     ref = act_torch(_gate_up_torch(x, topk_ids, w1[2], b[0]), activation, INTER_DIM)
     err, err_one = _rel(a2, ref), _rel(a2_one, ref)
-    # The FP32 sum is rounded at most once, where k_batch = 1 rounds: about
-    # equal for the interleaved layout's BF16 cast, below for the standard
-    # layout's FP32 activation. BF16 partials add a rounding per split.
+    # The FP32 sum is rounded once, at the activation's output, on both
+    # layouts; k_batch = 1 also rounds its BF16 workspace. BF16 partials add a
+    # rounding per split.
     assert err <= 1.1 * err_one, f"k_batch={k_batch}: {err:.3e} vs {err_one:.3e}"
 
 

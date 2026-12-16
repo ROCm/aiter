@@ -4,7 +4,7 @@
 """Fused swiglu_and_mul kernel for interleaved (N0, 2, NLANE) layout (FlyDSL).
 
 Input (from cktile split_k with a16w4 interleave preshuffle): each row has
-inter_dim*2 bf16 columns laid out as
+inter_dim*2 bf16 or f32 (in_dtype) columns laid out as
     [gate_b0(NLANE), up_b0(NLANE), gate_b1(NLANE), up_b1(NLANE), ...]
 i.e. shape (N0, 2, NLANE) with N0 = inter_dim // NLANE, NLANE = 16.
 
@@ -17,11 +17,13 @@ The interleave is just a layout: gate = x[:, 0, :] and up = x[:, 1, :] are both
 (N0, NLANE) with stride (NLANE, 1). A single TV-tiled copy partitions all three,
 so each thread loads V contiguous gate + up elems, applies swiglu in f32, and
 stores V bf16 -- vectorized 128b loads/stores instead of per-dword scalar work.
+An f32 input (the split-K partials summed in f32) is read as f32, 4 per 128b load,
+and rounded to bf16 once, at the output.
 """
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import gpu, ptrtoint, range_constexpr
+from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr
 from flydsl.expr.typing import T
 
 from .act import clamp_gate_up, sigmoid_f32
@@ -29,15 +31,19 @@ from .act import clamp_gate_up, sigmoid_f32
 NLANE = 16
 ALPHA = 1.702
 LIMIT = 7.0
-V = 8  # bf16 per 128b buffer copy
+# in_dtype -> (element type, bytes per element) of the input
+IN_DTYPES = {"bf16": (fx.BFloat16, 2), "f32": (fx.Float32, 4)}
 
 
-def build_swiglu_and_mul_module(inter_dim: int):
+def build_swiglu_and_mul_module(inter_dim: int, in_dtype: str = "bf16"):
     """Return a JIT launcher for fused swiglu_and_mul on interleaved input.
 
-    inter_dim is the output column count; input has inter_dim*2 columns.
+    inter_dim is the output column count; input has inter_dim*2 columns of
+    in_dtype ("bf16" or "f32"); the output is bf16.
     """
     assert inter_dim % NLANE == 0
+    in_elem, in_bytes = IN_DTYPES[in_dtype]
+    V = 16 // in_bytes  # input elems per 128b buffer copy
     N0 = inter_dim // NLANE
     row_in = inter_dim * 2  # input elems per row
     NT = NLANE // V  # threads per block-row
@@ -54,9 +60,10 @@ def build_swiglu_and_mul_module(inter_dim: int):
         tile = gpu.block_id("y")
         tid = gpu.thread_id("x")
 
-        def _view(base_i64, strides, nbytes):  # (N0, NLANE) bf16 V# buffer tensor
+        def _view(base_i64, strides, nbytes, elem=fx.BFloat16, align=2):
+            # (N0, NLANE) V# buffer tensor of elem
             pt = fx.PointerType.get(
-                fx.BFloat16.ir_type, address_space=fx.AddressSpace.Global, alignment=2
+                elem.ir_type, address_space=fx.AddressSpace.Global, alignment=align
             )
             view = fx.make_view(
                 fx.inttoptr(pt, base_i64), fx.make_layout((N0, NLANE), strides)
@@ -64,32 +71,51 @@ def build_swiglu_and_mul_module(inter_dim: int):
             return fx.rocdl.make_buffer_tensor(view, num_records_bytes=fx.Int64(nbytes))
 
         # Fold the per-row byte offset into each base ptr (i32-safe voffsets).
-        xrow = fx.Int64(ptrtoint(x)) + row * fx.Int64(row_in * 2)
+        xrow = fx.Int64(ptrtoint(x)) + row * fx.Int64(row_in * in_bytes)
         orow = fx.Int64(ptrtoint(out)) + row * fx.Int64(inter_dim * 2)
-        gate = _view(xrow, (2 * NLANE, 1), row_in * 2)
-        up = _view(xrow + fx.Int64(NLANE * 2), (2 * NLANE, 1), row_in * 2 - NLANE * 2)
+        gate = _view(xrow, (2 * NLANE, 1), row_in * in_bytes, in_elem, in_bytes)
+        up = _view(
+            xrow + fx.Int64(NLANE * in_bytes),
+            (2 * NLANE, 1),
+            row_in * in_bytes - NLANE * in_bytes,
+            in_elem,
+            in_bytes,
+        )
         ybuf = _view(orow, (NLANE, 1), inter_dim * 2)
 
-        copy = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
+        copy = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), in_elem)
         tile_mn, tv = fx.make_layout_tv(
             fx.make_layout((BM, NT), (NT, 1)), fx.make_layout((1, V), (V, 1))
         )
         thr = fx.make_tiled_copy(copy, tv, tile_mn).get_slice(tid)
+        if const_expr(in_dtype == "bf16"):
+            out_copy, out_thr = copy, thr
+        else:
+            # V bf16 outputs per thread: 64b stores for the 4 f32 inputs.
+            out_copy = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), fx.BFloat16)
+            out_thr = fx.make_tiled_copy(out_copy, tv, tile_mn).get_slice(tid)
 
         def _part(buf, fn):
             return fn(fx.slice(fx.zipped_divide(buf, tile_mn), (None, (tile, 0))))
 
         p_gate = _part(gate, thr.partition_S)
         p_up = _part(up, thr.partition_S)
-        p_out = _part(ybuf, thr.partition_D)
+        p_out = _part(ybuf, out_thr.partition_D)
         gf, uf = fx.make_fragment_like(p_gate), fx.make_fragment_like(p_up)
         fx.copy(copy, p_gate, gf)
         fx.copy(copy, p_up, uf)
 
         f32 = T.f32
         neg_limit, one = fx.Float32(-LIMIT), fx.Float32(1.0)
-        gv = fx.Vector(fx.memref_load_vec(gf)).extf(T.vec(V, f32))
-        uv = fx.Vector(fx.memref_load_vec(uf)).extf(T.vec(V, f32))
+
+        def _load_f32(frag):
+            v = fx.Vector(fx.memref_load_vec(frag))
+            if const_expr(in_dtype == "bf16"):
+                v = v.extf(T.vec(V, f32))
+            return v
+
+        gv = _load_f32(gf)
+        uv = _load_f32(uf)
         outs = []
         for i in range_constexpr(V):
             g, u = clamp_gate_up(gv[i], uv[i], neg_limit)
@@ -97,7 +123,7 @@ def build_swiglu_and_mul_module(inter_dim: int):
             outs.append((g * sig * (u + one)).to(fx.BFloat16))
         of = fx.make_fragment_like(p_out)
         fx.memref_store_vec(fx.Vector.from_elements(outs, fx.BFloat16), of)
-        fx.copy(copy, of, p_out)
+        fx.copy(out_copy, of, p_out)
 
     @flyc.jit
     def launch_swiglu_and_mul(
