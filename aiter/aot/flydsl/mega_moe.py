@@ -24,8 +24,9 @@ the MoE replay this one runs in a process of its own, started with
 The instance builds every route its plan has (the staged path, and the small-
 and large-input kernels where the layout and MTPR support them), and
 ``preload_aot_bundles()`` loads the kernels of all of them; an EP8 Kimi-K3
-instance takes no staged route (FUSED_ONLY_LAYOUTS), so its profiles ship the
-small- and large-input kernels only.
+instance takes no staged route (FUSED_ONLY_LAYOUTS), so its profiles (MTPR
+8192, 16384 and 32768, each with its large-input route at the instance MTPR)
+ship the small- and large-input kernels only.
 
 Usage:
     # Every profile the service ships (DeepSeek-V4-Pro, Kimi-K3, DeepSeek-V4.1-Flash EP4, EP2 and EP8 with their

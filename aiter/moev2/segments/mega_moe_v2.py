@@ -9,8 +9,7 @@ segment, which adopts it or creates it at `prepare`. A call takes one of the ins
 routes (`MegaMoEBundlePlan.route_for` of the call's `max_tokens`, the rows on its
 largest rank): the staged route (fixed-slot or compact dispatch, then stage 1 and
 stage 2), a small-input runtime, or the large-input runtime (on a `fused_only` plan,
-EP8 Kimi-K3, never the staged route: a call above the large-input capacity runs as
-several of its launches, `MegaMoEV2._large_m_forward`). Structure: `dispatch`
+EP8 Kimi-K3, never the staged route). Structure: `dispatch`
 (the staged route's), `capacity` (`max_tok_per_rank`, which sizes the heap),
 `p2p_quant` (the staged GEMM2's payload to the peers; fp8 is lossy), `small_m` (the
 small-input capacities built) and `large_m` (whether the large-input route is built);
@@ -75,12 +74,10 @@ class MegaV2Spec:
     situ_linear_beta: float = 1.0
     small_m_mtprs: tuple | None = None
     routed: bool = False
-    # The constructor's large-input capacity (`large_m_mtpr_request`).
-    large_m_mtpr: int | None = None
 
     def bundle_plan(self, arch: str, num_cu: int):
         """The instance's bundle plan, as its constructor builds it on `arch` with
-        `num_cu` CUs (without a fit to the free memory)."""
+        `num_cu` CUs."""
         cfg = _config()
         epr = self.experts // self.world_size
         small = cfg.instance_small_m_mtprs(
@@ -103,7 +100,7 @@ class MegaV2Spec:
             act=self.act,
             fanout_masks=tuple(int(m) for m in self.fanout_masks),
         )
-        plan = cfg.build_mega_moe_bundle_plan(
+        return cfg.build_mega_moe_bundle_plan(
             self.max_tok_per_rank,
             a_dtype="fp4" if self.quant == "a4w4" else "fp8",
             p2p_quant=self.stage2_p2p_quant,
@@ -130,19 +127,6 @@ class MegaV2Spec:
                 quant=self.quant,
             ),
         )
-        layout = (
-            self.world_size,
-            self.model_dim,
-            self.inter_dim,
-            self.experts,
-            self.topk,
-        )
-        capacity = cfg.large_m_mtpr_request(
-            self.max_tok_per_rank, self.large_m_mtpr, layout
-        )
-        if capacity is None:
-            return plan
-        return cfg.with_large_m_capacity(plan, capacity)
 
 
 def _build(spec: MegaV2Spec, rank: int, w1, w1_scale, w2, w2_scale, device=None):
@@ -171,7 +155,6 @@ def _build(spec: MegaV2Spec, rank: int, w1, w1_scale, w2, w2_scale, device=None)
         small_m_mtprs=spec.small_m_mtprs,
         routed=spec.routed,
         device=device,
-        large_m_mtpr=spec.large_m_mtpr,
     )
 
 
@@ -449,11 +432,6 @@ class MegaMoEV2Segment(Segment):
     def route(self, run_tokens: int, max_tokens, small_m: bool = True) -> tuple:
         """`(route, capacity)` of the call (`_route`; None: the staged route)."""
         return self.mega._route(run_tokens, max_tokens, small_m=small_m)
-
-    def large_m_forward(self, x, wts, topk_ids, **kwargs):
-        """The large-input route's launches of the call (`_large_m_forward`: one, or
-        above its capacity several)."""
-        return self.mega._large_m_forward(x, wts, topk_ids, **kwargs)
 
     def check_prequant(self, run_tokens: int) -> None:
         mtpr = self.mega.mtpr

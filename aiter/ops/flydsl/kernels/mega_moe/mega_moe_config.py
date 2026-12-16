@@ -250,26 +250,11 @@ def instance_small_m_mtprs(
 # sends each token row to a destination once (dedup_rows, an indexed payload): a route-major payload would not fit
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
-# FUSED_LAYOUTS layouts whose instance fits its large-input route to the free device memory at construction, the
-# same capacity on every EP rank (large_m_fit_mtpr; MegaMoEV2 large_m_mtpr): EP8 Kimi-K3, whose large-input GEMM1
-# output (FP8 for A4W4 too, top-16 rows) doubles the staged route's at A4W4. AITER_MEGA_LARGE_M_MTPR caps these
-# layouts only (large_m_mtpr_request).
-LARGE_M_FIT_LAYOUTS = frozenset({K3_FUSED_LAYOUT})
 # (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts whose instance with fused routes
-# never takes the staged route (MegaMoEBundlePlan.fused_only): EP8 Kimi-K3. A call above the large-input capacity
-# runs as several large-input launches (MegaMoEV2._large_m_forward), a call without max_tokens as one of the
-# instance capacity; the large-input route cannot be dropped (a cap of 0 raises, a fit that finds no capacity
-# raises), and the instance holds no staged GEMM1 output (a pinned staged call, tests only, allocates it).
+# never takes the staged route (MegaMoEBundlePlan.fused_only): EP8 Kimi-K3. Its large-input route has the instance
+# capacity, so it takes every call above the small-input route, a call without max_tokens as one of the instance
+# capacity; the instance holds no staged GEMM1 output (a pinned staged call, tests only, allocates it).
 FUSED_ONLY_LAYOUTS = frozenset({K3_EP8_LAYOUT})
-# Smallest capacity a fit gives the large-input route below the instance's: the smallest the AOT profile builds
-# (aiter.aot.flydsl.mega_moe DEFAULT_MTPRS; a capped route launches the kernels of an instance of its capacity), so
-# a fitted route never compiles at its first call. A smaller explicit cap does compile there, and so does a fit on a
-# FUSED_ONLY_LAYOUTS layout when no capacity from this one fits (it goes down to LARGE_M_MTPRS[0]).
-LARGE_M_FIT_MIN_MTPR = 8192
-# Device memory a fit keeps free past the route buffers it estimates (large_m_fit_mtpr). Against the dry run
-# (aiter.moev2 instance_need), EP8 Kimi-K3, both quants, MTPR 8192 to 32768, every capacity: the estimate leaves out
-# at most 0.13 GiB; a large-input call's BF16 output adds 0.22 GiB at 32768 rows of 3584.
-LARGE_M_FIT_MARGIN = 1 << 30
 # SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
 # listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7;
 # EP8 DeepSeek-R1 / V3 SiLU without a clamp, A4W4 (R1) and A8W4 (V3); EP8 / EP4 Muse Spark SiLU without a
@@ -861,9 +846,6 @@ class MegaMoEBundlePlan:
     # Fused routes this instance builds: small-input capacities and the large-input kernel.
     small_m_mtprs: tuple[int, ...] = ()
     large_m: bool = False
-    # Capacity of the large-input route (0: mtpr); calls of more rows go staged, or on a fused_only plan run as
-    # several large-input launches.
-    large_m_mtpr: int = 0
     # Largest max_tokens the small-input route takes when the instance also has the large-input kernel.
     small_m_max_tokens: int = SMALL_M_MAX_MTPR
     # A FUSED_ONLY_LAYOUTS plan with fused routes: route_for never returns the staged route.
@@ -874,9 +856,8 @@ class MegaMoEBundlePlan:
 
         Every rank passes the same ``max_tokens``, so every rank takes the same
         route. ``small_m=False`` excludes the small-input route. A fused_only plan
-        sends a call above the large-input capacity to the large-input route too
-        (run in launches of at most that capacity), and raises where no fused
-        route takes the call (``small_m=False`` without the large-input route).
+        raises where no fused route takes the call (``small_m=False`` without the
+        large-input route).
         """
         if not 0 <= max_tokens <= self.mtpr:
             raise ValueError(f"max_tokens={max_tokens} must be in [0, {self.mtpr}]")
@@ -884,8 +865,8 @@ class MegaMoEBundlePlan:
             for capacity in self.small_m_mtprs:
                 if max_tokens <= capacity:
                     return ROUTE_SMALL_M, capacity
-        if self.large_m and (max_tokens <= self.large_m_capacity or self.fused_only):
-            return ROUTE_LARGE_M, self.large_m_capacity
+        if self.large_m:
+            return ROUTE_LARGE_M, self.mtpr
         if self.fused_only:
             raise ValueError(
                 f"max_tokens={max_tokens}: no fused route of this plan takes the call (small-input "
@@ -893,10 +874,6 @@ class MegaMoEBundlePlan:
                 "and this layout takes no staged route (FUSED_ONLY_LAYOUTS)"
             )
         return ROUTE_STAGED, self.mtpr
-
-    @property
-    def large_m_capacity(self) -> int:
-        return self.large_m_mtpr or self.mtpr
 
     def entry_for_tokens(self, tokens: int) -> MegaMoEBundleEntry:
         if tokens < 0 or tokens > self.mtpr:
@@ -982,69 +959,6 @@ def large_m_layout_mtpr(
     if quant not in LARGE_M_LAYOUT_QUANTS.get(layout, FUSED_QUANTS):
         return False
     return mtpr in LARGE_M_MTPRS and mtpr > small_m_max_mtpr(*layout)
-
-
-def large_m_fit_mtpr(
-    mtpr: int, free_bytes: int, route_nbytes, *, fused_only: bool = False
-) -> int:
-    """The large-input capacity a fit gives an instance of capacity ``mtpr`` with ``free_bytes`` free: the largest
-    LARGE_M_MTPRS capacity from LARGE_M_FIT_MIN_MTPR (mtpr, if smaller) up to mtpr whose route buffers
-    ``route_nbytes(capacity)`` fit with LARGE_M_FIT_MARGIN to spare; 0 if none does. ``fused_only`` (a
-    MegaMoEBundlePlan.fused_only plan, whose calls cannot go staged): when none from LARGE_M_FIT_MIN_MTPR fits, the
-    largest smaller one that does.
-    """
-    floor = LARGE_M_MTPRS[0] if fused_only else min(LARGE_M_FIT_MIN_MTPR, mtpr)
-    return max(
-        (
-            c
-            for c in LARGE_M_MTPRS
-            if floor <= c <= mtpr and route_nbytes(c) + LARGE_M_FIT_MARGIN <= free_bytes
-        ),
-        default=0,
-    )
-
-
-def large_m_mtpr_request(
-    mtpr: int, large_m_mtpr: int | None, layout: tuple
-) -> int | None:
-    """The large-input capacity asked of an instance of capacity ``mtpr`` and ``layout`` (world_size, model_dim,
-    inter_dim, experts, topk): ``large_m_mtpr`` if given, 0 (no large-input route) or one of LARGE_M_MTPRS up to
-    mtpr; else, on LARGE_M_FIT_LAYOUTS only, AITER_MEGA_LARGE_M_MTPR if set, 0 or one of LARGE_M_MTPRS, at most
-    mtpr. None: nothing asked (the instance capacity; on LARGE_M_FIT_LAYOUTS, the fit).
-    """
-    if large_m_mtpr is not None:
-        if large_m_mtpr and (large_m_mtpr not in LARGE_M_MTPRS or large_m_mtpr > mtpr):
-            raise ValueError(
-                f"large_m_mtpr={large_m_mtpr} must be 0 or one of {LARGE_M_MTPRS} up to {mtpr}"
-            )
-        return int(large_m_mtpr)
-    raw = os.environ.get("AITER_MEGA_LARGE_M_MTPR", "").strip()
-    if not raw or tuple(layout) not in LARGE_M_FIT_LAYOUTS:
-        return None
-    value = int(raw)
-    if value and value not in LARGE_M_MTPRS:
-        raise ValueError(
-            f"AITER_MEGA_LARGE_M_MTPR={raw} must be 0 or one of {LARGE_M_MTPRS}"
-        )
-    return min(value, mtpr)
-
-
-def with_large_m_capacity(plan, capacity: int):
-    """``plan`` with its large-input route at ``capacity`` rows a rank (0: without the route); calls of more rows
-    take the staged route, or on a fused_only plan several large-input launches (whose route cannot be dropped:
-    capacity 0 raises). A plan without the route stays as it is."""
-    if not plan.large_m:
-        return plan
-    if plan.fused_only and not capacity:
-        raise ValueError(
-            f"large_m_mtpr=0: an instance of capacity {plan.mtpr} of this layout (FUSED_ONLY_LAYOUTS) takes every "
-            f"call on its fused routes and keeps its large-input route; cap it at one of {LARGE_M_MTPRS} instead"
-        )
-    return replace(
-        plan,
-        large_m=bool(capacity),
-        large_m_mtpr=0 if capacity == plan.mtpr else int(capacity),
-    )
 
 
 def large_m_buckets(mtpr: int) -> tuple[int, ...]:
