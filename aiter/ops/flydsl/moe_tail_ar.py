@@ -40,6 +40,27 @@ TIMELINES = None
 # addend still needs a join (`before`: the shared expert on a side stream) keeps production's two launches: GEMM2
 # behind that join measured +1.7 us a layer for production's own kernels (57 layers, TP4). True = diagnostic only.
 JOIN_FIRST_OK = False
+# No join at all in front of the launch: inside a graph capture a tail whose addend is still on a side stream
+# (`before`: the join) hands the launch that addend to poll (`poll_add`: the addend's packs are their own flag,
+# like the route rows'), so GEMM2 starts right behind GEMM1 and nothing on this stream waits for the host to see
+# the side stream finish. The addend buffer of a captured graph is one address for the graph's life: armed 0xffff
+# at capture (`_arm_addend`), re-armed by every launch. Eager calls and the bf16-out tail (a step's last layer: the
+# side stream must be joined once before the capture ends) keep the join in front (as JOIN_FIRST_OK).
+ADDEND_POLL = False
+_ARM_STREAMS: dict = {}
+
+
+def _arm_addend(add: torch.Tensor) -> None:
+    """0xffff into every half-word of a polled addend, now, on a stream of its own: a capture on the current
+    stream records nothing of it, and the graph's first replay finds the sentinel its launch polls for."""
+    idx = add.device.index if add.device.index is not None else torch.cuda.current_device()
+    st = _ARM_STREAMS.get(idx)
+    if st is None:
+        st = _ARM_STREAMS[idx] = torch.cuda.Stream(device=add.device)
+    with torch.cuda.stream(st):
+        add.view(torch.int16).fill_(-1)
+    # not synchronised here (a capture is open on this thread): the fill runs at once, the graph's first replay
+    # comes after the capture ends
 _SYNCED: set = set()
 _STATE = {"c_stores": 0}
 # Shared down inside the launch: the glue-epilogue addend's address -> (h E4M3 [8, 768], hs E8M0 [8, 24], down weight
@@ -157,6 +178,7 @@ def flydsl_moe_tail_ar(
     fp8_out: bool = True,
     sync: bool = True,
     shared_down=None,
+    poll_add: bool = False,
 ):
     """Returns (out E4M3 [8, N], res_out bf16 [8, N], scale E8M0 [8, N / 32]), or with ``fp8_out`` False (out bf16
     [8, N], res_out): what ``k5_fused_ar_rms_tail(..., gemma_norm=True, fp8_out=...)`` returns after production's
@@ -202,6 +224,9 @@ def flydsl_moe_tail_ar(
         int(g2.lds_soa_load_interleave), int(g2.rolled_drain), int(g2.a_preshuffled), tokens, has_add, has_scale,
         max_rows, PROBE if probe is None else probe, int(bool(fp8_out)), tl, int(shared_down is not None),
     )  # fmt: skip
+    pa = int(bool(poll_add))
+    assert not pa or (addend is not None and shared_down is None), "moe_tail_ar: a polled addend needs an addend"
+
     sdt = None
     if shared_down is not None:
         assert addend is not None and timeline is None
@@ -221,8 +246,9 @@ def flydsl_moe_tail_ar(
         stream,
         *spec,
         ptr_arg(sdt if sdt is not None else res, fx.Int64),
+        pa,
     )  # fmt: skip
-    key = ("moe_tail_ar", dev.index) + spec
+    key = ("moe_tail_ar", dev.index) + spec + (pa,)
     if key not in _SYNCED:
         # first launch of this build: compile without launching, then barrier the TP group, so the peers' bounded
         # all-reduce polls never wait out a slower rank's JIT compile (no barrier inside a graph capture)
@@ -303,6 +329,16 @@ def _declined(where: str, why: str) -> None:
         logging.getLogger("atom").warning(f"MiniMax-M3 MoE tail launch: {where} declines ({why})")
 
 
+def _note_once(where: str, what: str) -> None:
+    """Log once that the fused launch took a call in a mode worth seeing in the server log."""
+    key = (where, what)
+    if key not in _DECLINED:
+        _DECLINED.add(key)
+        import logging
+
+        logging.getLogger("atom").info(f"MiniMax-M3 MoE tail launch: {where}: {what}")
+
+
 def keep_gemm2(args, kw, tp_gather, tokens: int) -> KeptGemm2 | None:
     """Called by the grouped MoE in place of its GEMM2 launch (``flydsl_grouped_gemm_a8w4_masked(*args, **kw)``):
     a ``KeptGemm2`` when the launch can move into the all-reduce that takes this call's deferred tail, else None
@@ -368,7 +404,13 @@ def fused_tail(ca, tail, operands, res_inp, w, eps, gemma_norm, lamport_order, f
             sd = None
         else:
             shared_down_table(*sd)
-    if tail.before is not None and not JOIN_FIRST_OK and sd is None:
+    # the addend still on a side stream: polled by the launch (ADDEND_POLL, inside a capture, an FP8-out tail),
+    # else behind its join (JOIN_FIRST_OK, and ADDEND_POLL's eager calls and last layer), else production's launches
+    poll_add = (
+        ADDEND_POLL and tail.before is not None and sd is None and add is not None and bool(fp8_out)
+        and TIMELINES is None and torch.cuda.is_current_stream_capturing()
+    )  # fmt: skip
+    if tail.before is not None and sd is None and not (poll_add or JOIN_FIRST_OK or ADDEND_POLL):
         _declined("fused_tail", f"the addend needs a join (registered shared downs: {len(SHARED_DOWN)})")
         return None  # one stream only (see JOIN_FIRST_OK)
     tokens = tail.out.shape[0]
@@ -389,6 +431,10 @@ def fused_tail(ca, tail, operands, res_inp, w, eps, gemma_norm, lamport_order, f
     w = _lamport_aligned(w.contiguous())
     if sd is not None:
         tail.before = None  # the fallback shared down, computed by this launch instead
+    elif poll_add:
+        _arm_addend(add)
+        tail.before = None  # no join: the launch waits for the addend's packs itself
+        _note_once("fused_tail", "the addend is polled inside the launch, no stream join in front of it")
     else:
         tail.run_before()
     tail.gemm2 = None
@@ -399,6 +445,7 @@ def fused_tail(ca, tail, operands, res_inp, w, eps, gemma_norm, lamport_order, f
     return flydsl_moe_tail_ar(
         kept.call(), kept.ids, rows_t, w_t, add, tail.scale, res_inp, w, eps, inbox, ctr, slot, rank,
         maxit=_K5_AR_MAXIT, max_rows=max_rows, fp8_out=bool(fp8_out), timeline=tlb, shared_down=sd,
+        poll_add=poll_add,
     )
 
 

@@ -277,6 +277,7 @@ def launch_moe_tail_ar(
     tl: Constexpr[int],
     sd: Constexpr[int] = 0,
     arg_sdt: fx.Pointer = None,
+    poll_add: Constexpr[int] = 0,
 ):
     """``arg_c``: the grouped GEMM2 output bf16 [i32_m, 6144] followed by this rank's own gathered rows bf16
     [tokens, 6144], owned by this launch: every half-word 0xffff before the first launch (the launch re-arms
@@ -293,7 +294,11 @@ def launch_moe_tail_ar(
     first; no 12-load poll while GEMM2 streams). ``tl``: thread 0 of every workgroup stamps the 100 MHz steady
     counter into ``arg_tl`` (int32 [grid, 8]): tile workgroups entry / tile body left / rows seen / pushes issued /
     stores acked; receivers entry / poll start / own packs seen / all seen / outputs issued / stores acked, [6]
-    wave 7's all seen, [7] after the epilogue's barrier."""
+    wave 7's all seen, [7] after the epilogue's barrier.
+
+    ``poll_add``: the addend is written by a launch on ANOTHER stream that this launch does not wait for on the
+    host (no stream join in front of it): the gather polls the addend's packs like the route rows' (armed 0xffff
+    before the first launch, here re-armed once read), so the launch starts as soon as GEMM1 is done."""
     if tokens != 8 or K % 128 or HIDDEN % tile_n or tile_n % (8 * WAVE) or tile_n // 8 > 8 * WAVE:
         raise ValueError(f"moe_tail_ar: 8 rows, tile_n a multiple of 256 dividing 6144 (got {tokens}, {tile_n})")
     holder = [None]
@@ -357,10 +362,14 @@ def launch_moe_tail_ar(
     ctr_err = LY.ctr_err(max_rows)
     kname = (
         f"moe_tail_ar_k5_gfx1250{'_tl' if tl else ''}_r{tokens}{'_add' if has_add else ''}"
-        f"{'_sc' if has_scale else ''}{'' if fp8 else '_bf16'}_p{probe}{'_sd' if sd else ''}_" + g2_name
+        f"{'_sc' if has_scale else ''}{'' if fp8 else '_bf16'}_p{probe}{'_sd' if sd else ''}"
+        f"{'_pa' if poll_add else ''}_" + g2_name
     )
     if sd and (tl or not has_add):
         raise ValueError("moe_tail_ar: the shared-down build has an addend and no timeline")
+    if poll_add and (sd or not has_add):
+        raise ValueError("moe_tail_ar: a polled addend is an addend, and not the shared-down build's own")
+    polled = 1 if (sd or poll_add) else 0  # the gather polls the addend's packs too
     NSD_ = NSD if sd else 0
 
     @flyc.kernel(name=kname, known_block_size=[block, 1, 1])
@@ -580,7 +589,7 @@ def launch_moe_tail_ar(
                     Vec(buffer_load(g_rs[k], pcol * 4, vec_width=4, dtype=T.i32, cache_modifier=SCOPE_DEV))
                     for k in range_constexpr(4)
                 ) + ((Vec(buffer_load(add_rs, LY.pack_index(tgs, pcol) * 4, vec_width=4, dtype=T.i32,
-                                      cache_modifier=SCOPE_DEV)),) if const_expr(sd) else ())
+                                      cache_modifier=SCOPE_DEV)),) if const_expr(polled) else ())
 
             def g_pending(vs):
                 m_ = fx.Int32(0)
@@ -589,8 +598,9 @@ def launch_moe_tail_ar(
                         m_ = m_ | _bits(fx.Int32(v[c]))
                 return fx.Int32(rocdl.ballot(T.i32, m_ != 0)) != 0
 
-            # the four route rows' packs: the data is its own flag (armed 0xffff, written once by their tiles)
-            if const_expr(sd):
+            # the four route rows' packs: the data is its own flag (armed 0xffff, written once by their tiles);
+            # a polled addend's pack the same (its writer: this launch's shared down, or another stream's launch)
+            if const_expr(polled):
                 (g0, g1, g2, g3, av) = g_load()
                 gpend = gl & g_pending((g0, g1, g2, g3, av))
                 git = fx.Int32(0)
@@ -638,8 +648,8 @@ def launch_moe_tail_ar(
                 # consumed: the rows' packs armed again for the next launch
                 for k in range_constexpr(4):
                     buffer_store(sent.ir_value(), g_rs[k], pcol * 16, offset_is_bytes=True, cache_modifier=SCOPE_DEV)
-                if const_expr(sd):
-                    buffer_store(sent.ir_value(), sf_rs, LY.pack_index(tgs, pcol) * 16, offset_is_bytes=True,
+                if const_expr(polled):
+                    buffer_store(sent.ir_value(), add_rs, LY.pack_index(tgs, pcol) * 16, offset_is_bytes=True,
                                  cache_modifier=SCOPE_DEV)
             if const_expr(tl):
                 stamp(3)
