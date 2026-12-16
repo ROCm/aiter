@@ -585,13 +585,17 @@ slow-reader test. `--full` runs every world size that fits, one process group
 each, and the slow-reader test. `--tp` names the world sizes, and `-s` adds the
 timed sweep.
 
-`op_tests/multigpu_tests/test_flydsl_sp_collectives.py` checks the router on 2
-GPUs (the factory and the platform window, payloads below the window, CUDA graph
-replay) and on 4 (a router built over an engine, with a window that admits every
-size): accuracy against the exact result, bit identity with the engine on an
-input padded by the test, and zero padding rows. It then times the router, the
-engine on an input padded by the test and RCCL on those shapes, and prints a
-markdown summary. It takes `--tp`.
+`op_tests/multigpu_tests/test_flydsl_sp_collectives.py` checks the router:
+
+- Default run: one process group at TP2, with the factory and the platform
+  window, payloads below the window, and CUDA graph replay.
+- `--full` adds TP4, a router built over an engine with a window that admits
+  every size. In each group it also times the router, the engine on an input
+  padded by the test and RCCL, with a markdown summary.
+- Both world sizes check accuracy against the exact result, bit identity with
+  the engine on an input padded by the test, and zero padding rows.
+- `--tp` names the world sizes.
+
 `tests/test_sp_collectives.py` checks the routing and padding rules on the CPU.
 
 ## Notes
