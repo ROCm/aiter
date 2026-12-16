@@ -12,7 +12,6 @@ Reference: fp32 einsum attention. Candidates in the perf table: the kernel, CK t
 
 import argparse
 import math
-import os
 import sys
 from unittest import mock
 
@@ -320,12 +319,11 @@ def check_invalid_inputs():
 
 
 def _ck_flash_attn_func(q, k, v, scale):
-    """flash_attn_func with the head-dim-32 kernel disabled, i.e. CK."""
-    os.environ["AITER_DISABLE_FMHA_HD32"] = "1"
-    try:
+    """flash_attn_func with the head-dim-32 kernel switched off, i.e. CK."""
+    import aiter.ops.mha as mha_module
+
+    with mock.patch.object(mha_module, "can_use_fmha_hd32", return_value=False):
         return aiter.flash_attn_func(q, k, v, softmax_scale=scale, causal=False)
-    finally:
-        del os.environ["AITER_DISABLE_FMHA_HD32"]
 
 
 def check_dispatch():
@@ -341,7 +339,7 @@ def check_dispatch():
         "sk": 5184,
         "causal": False,
     }
-    cases = [  # (name, the kernel is expected, overrides of base; "kw" goes to flash_attn_func, "env" to os.environ)
+    cases = [  # (name, the kernel is expected, overrides of base; "kw" goes to flash_attn_func)
         ("eligible", True, {}),
         ("at the thresholds", True, {"sq": 512, "sk": 4096}),
         ("sq below the threshold", False, {"sq": 511}),
@@ -352,11 +350,6 @@ def check_dispatch():
         ("GQA", False, {"hk": 4}),
         ("fp16", False, {"dtype": dtypes.fp16}),
         ("head dim 64", False, {"d": 64}),
-        (
-            "AITER_DISABLE_FMHA_HD32=1",
-            False,
-            {"env": {"AITER_DISABLE_FMHA_HD32": "1"}},
-        ),
     ]
     fails = 0
     torch.manual_seed(0)
@@ -365,12 +358,9 @@ def check_dispatch():
         q = torch.randn(2, c["sq"], c["hq"], c["d"], dtype=c["dtype"])
         k = torch.randn(2, c["sk"], c["hk"], c["d"], dtype=c["dtype"])
         v = torch.randn_like(k)
-        with (
-            mock.patch.object(
-                mha_module, "fmha_fwd_hd32", wraps=mha_module.fmha_fwd_hd32
-            ) as spy,
-            mock.patch.dict(os.environ, c.get("env", {})),
-        ):
+        with mock.patch.object(
+            mha_module, "fmha_fwd_hd32", wraps=mha_module.fmha_fwd_hd32
+        ) as spy:
             out = aiter.flash_attn_func(q, k, v, causal=c["causal"], **c.get("kw", {}))
         out = out[0] if isinstance(out, (tuple, list)) else out
         if spy.called != expect:
@@ -388,6 +378,27 @@ def check_dispatch():
                 msg=f"dispatch [{name}] output",
             )
             fails += int(err > 0)
+    # a kernel that fails to build or launch is replaced by CK, once and for good
+    q = torch.randn(2, 1024, 8, 32, dtype=dtypes.bf16)
+    k = torch.randn(2, 5184, 8, 32, dtype=dtypes.bf16)
+    v = torch.randn_like(k)
+    ref = ref_attention(q, k, v, 32**-0.5)
+    try:
+        with mock.patch.object(
+            mha_module, "fmha_fwd_hd32", side_effect=RuntimeError("build failed")
+        ) as broken:
+            outs = [aiter.flash_attn_func(q, k, v) for _ in range(2)]
+        if broken.call_count != 1:
+            print(f"dispatch FAIL [kernel failure]: tried {broken.call_count} times")
+            fails += 1
+        for i, out in enumerate(outs):
+            err = checkAllclose(
+                ref, out.float(), rtol=2e-2, atol=2e-2, tol_err_ratio=0.0,
+                msg=f"dispatch [kernel failure, call {i + 1}] output",
+            )  # fmt: skip
+            fails += int(err > 0)
+    finally:
+        mha_module._hd32_failed = False
     return fails
 
 

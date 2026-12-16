@@ -9,6 +9,7 @@ from typing import Any
 import torch
 from torch import Generator, Tensor
 
+from .. import logger
 from ..jit.core import (
     AITER_META_DIR,
     CK_DIR,
@@ -2236,6 +2237,19 @@ def _native_splitkv_heuristic(batch, nhead_q, seqlen_q, seqlen_k, num_cu):
 # Shortest query and KV lengths that go to the head-dim-32 kernel (see can_impl_fmha_fwd_hd32).
 _HD32_MIN_SEQLEN_Q = 512
 _HD32_MIN_SEQLEN_K = 4096
+_hd32_failed = False
+
+
+def _try_fmha_fwd_hd32(q, k, v, softmax_scale, out):
+    """The head-dim-32 kernel's output, or None once it has failed to build or launch: CK serves the call."""
+    global _hd32_failed
+    try:
+        return fmha_fwd_hd32(q, k, v, softmax_scale=softmax_scale, out=out)
+    except (RuntimeError, OSError, ImportError) as e:
+        # a failed JIT build raises RuntimeError
+        _hd32_failed = True
+        logger.warning(f"fmha_fwd_hd32 failed, using CK from now on: {e!r}")
+        return None
 
 
 def _flash_attn_forward(
@@ -2505,7 +2519,7 @@ def _flash_attn_forward(
     def can_impl_fmha_fwd_hd32():
         # gfx942 bf16 head-dim-32 kernel (csrc/kernels/fmha_fwd_hd32): plain non-causal MHA only,
         # no LSE output. Short queries or a short KV stay on CK, which is as fast or faster there
-        # because the kernel does not split the KV. AITER_DISABLE_FMHA_HD32=1 force-disables it.
+        # because the kernel does not split the KV.
         ret = get_gfx() == "gfx942"
         ret = ret and (q.dtype == dtypes.bf16)
         ret = ret and (hdim_q == 32 and hdim_v == 32 and nhead_q == nhead_k)
@@ -2520,7 +2534,7 @@ def _flash_attn_forward(
         ret = ret and (
             seqlen_q >= _HD32_MIN_SEQLEN_Q and seqlen_k >= _HD32_MIN_SEQLEN_K
         )
-        ret = ret and (int(os.environ.get("AITER_DISABLE_FMHA_HD32", "0")) == 0)
+        ret = ret and not _hd32_failed
         return ret and can_use_fmha_hd32(q, k, v)
 
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
@@ -2624,8 +2638,10 @@ def _flash_attn_forward(
         )
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif can_impl_fmha_fwd_hd32():
-        out_ = fmha_fwd_hd32(q, k, v, softmax_scale=float(softmax_scale), out=out)
+    elif (
+        can_impl_fmha_fwd_hd32()
+        and (out_ := _try_fmha_fwd_hd32(q, k, v, float(softmax_scale), out)) is not None
+    ):
         softmax_lse = torch.empty((0,), dtype=torch.float32, device=q.device)
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
