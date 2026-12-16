@@ -126,10 +126,9 @@ def build_mhc(device, width, repeats, quantize, small_batch, splits):
     def mhc_gates(
         sums: fx.Tensor, parts: fx.Tensor, scale: fx.Tensor, base: fx.Tensor, post: fx.Tensor,
         comb: fx.Tensor, pre: fx.Tensor, epsilon: fx.Float32, pre_eps: fx.Float32,
-        sink_eps: fx.Float32, multiplier: fx.Float32,
+        sink_eps: fx.Float32, multiplier: fx.Float32, row: fx.Int32,
     ):
-        row = fx.block_idx.x
-        lane = fx.thread_idx.x
+        lane = fx.thread_idx.x % 32
         index = lane % 16
         if const_expr(splits > 0):
             total = fx.Float32(0.0)
@@ -212,11 +211,13 @@ def build_mhc(device, width, repeats, quantize, small_batch, splits):
         pre_eps: fx.Float32, sink_eps: fx.Float32, multiplier: fx.Float32,
         residual: fx.Tensor, previous: fx.Tensor, weight: fx.Tensor,
         output: fx.Tensor, quant: fx.Tensor, scales: fx.Tensor, norm_eps: fx.Float32,
+        rows: fx.Int32,
     ):
-        if fx.block_idx.y == 0:
-            if fx.thread_idx.x < 32:
+        if fx.block_idx.x >= rows:
+            gate_row = (fx.block_idx.x - rows) * 8 + fx.thread_idx.x // 32
+            if gate_row < rows:
                 mhc_gates(sums, parts, scale, base, post, comb, pre, epsilon,
-                          pre_eps, sink_eps, multiplier)
+                          pre_eps, sink_eps, multiplier, gate_row)
         else:
             mhc_normalize(residual, previous, weight, output, quant, scales, norm_eps)
 
@@ -239,7 +240,7 @@ def build_mhc(device, width, repeats, quantize, small_batch, splits):
             )
         mhc_finalize(
             sums, parts, scale, base, post, comb, pre, epsilon, pre_eps, sink_eps,
-            multiplier, residual, previous, weight, output, quant, scales, norm_eps,
-        ).launch(grid=(rows, 2, 1), block=(256, 1, 1), stream=stream)
+            multiplier, residual, previous, weight, output, quant, scales, norm_eps, rows,
+        ).launch(grid=(rows + (rows + 7) // 8, 1, 1), block=(256, 1, 1), stream=stream)
 
     return launch
