@@ -167,37 +167,38 @@ python op_tests/op_benchmarks/triton/bench_gemm_a8w8_blockscale.py [-gluon]
 
 **Description:** Multi-head Latent Attention (DeepSeek MLA) kernel with split-KV. For MLA Decode, Q is split into compressed latent (`q_nope`, dim=kv_lora_rank) and rope positional encoding (`q_pe`, dim=qk_rope_head_dim). KV cache is a flat `[N, 576]` buffer (`kv_c`). For DSv4 Sparse Prefill, Q packs compressed latent and positional encoding into one contiguous row (448 NoPE + 64 RoPE, `q_nope` with shape `[nquery, nhead, 512]`), KV cache has aligned `head_dim=512`, `q_pe` and `k_pe` can be left as placeholders. Uses 3-stage async copy pipeline with double-buffered page numbers and KV tiles.
 
-The wrapper dispatches by `(nhead, kv_c.dtype)` to one of three compile-time regimes (single `@gluon.jit` kernel, REGIME constexpr gates layouts and grid mapping):
+The wrapper dispatches by `(nhead, kv_c.dtype)` to one of three compile-time regimes, and some prefill calls to a fourth, `bh32bn64` (single `@gluon.jit` kernel, REGIME constexpr gates layouts and grid mapping):
 
 - **`bh64`** (`nhead in {64, 128}`): bf16 KV, BLOCK_H=64, BLOCK_N=64, multi-batch + XCD-aware 3-D grid. `NUM_KV_SPLITS` auto-picked &isin; {1, 2, 4} so the launch fills ~256 workgroups (one wave on MI350). When `NUM_KV_SPLITS == 1`, stage-1 writes the final attention output directly to `o` (no temp buffer, no reduce). When `NUM_KV_SPLITS > 1`, stage-1 writes per-split `(acc, fp32 lse)` and stage-2 (`_mla_softmax_reducev_kernel`) reduces them into `o`.
 - **`bh16bn128`** (`nhead &le; 16`, `batch_size == 1`, fp8 KV): BLOCK_H=16, BLOCK_N=128, 2-D grid `(1, NUM_KV_SPLITS)` with token-bound `NUM_KV_SPLITS = max(1, min(256, min_kv_seq_len))` — 256 for the normal long-context path, reduced only for small kv (`min_kv_seq_len < 256`) so every split stays non-empty. Optional `kv_scale` dequant. Stage-2 reduce runs whenever `NUM_KV_SPLITS > 1` (skipped via the fast path only at `min_kv_seq_len == 1`). Supports the general case `num_iter &isin; {1, 2, ...}` (no `gl.assume(num_iter >= 3)`). `NHEAD < BLOCK_H` masks OOB heads on Q load and O store (wasted MFMA lanes are free; this regime is memory-bound).
 - **`bh16bn64`** (`nhead &le; 16`, bf16 KV): BLOCK_H=16, BLOCK_N=64, 2-D grid `(batch_size, NUM_KV_SPLITS)` with block-bound `NUM_KV_SPLITS = max(1, min(256 // batch_size, cdiv(min_kv_seq_len, BLOCK_N)))` — fills ~256 WGs but never splits a sequence into more than its 64-token block count, so small kv is supported and it collapses to 1 (one WG per batch over the whole sequence) when `min_kv_seq_len <= 64`. Use when KV is kept in bf16 (no fp8 quant). Same `NHEAD < BLOCK_H` masking. Full decode (stage-1, plus stage-2 reduce into `o` when `NUM_KV_SPLITS > 1`).
+- **`bh32bn64`** (prefill only, `has_pe=False`): bf16 Q and KV, BLOCK_H=32, BLOCK_N=64. One program computes one query row for 32 heads over all its keys: no KV split and no reduce. Each 64-key tile is copied from the pool straight into LDS and feeds the QK and PV MFMAs. `_mla_gluon_single_pass_groups` selects it for calls without `return_lse`, with `kv_c` `[N, 512]`, unit inner strides, `kv_scale=1.0` and `sm_scale >= 0`: `nhead == 32` when the query rows are more than half the CUs (one KV split for a 32-head block), and `nhead == 64` (two programs per row) where `bh64` cannot run. It reads `attn_sink` with its stride. Other calls take the regimes above, unchanged.
 
 **Split rebalance (bh16 decode, opt-in):** the bh16 regimes give each sequence the same number of KV splits, so with mixed KV lengths a call waits on its longest sequence. `mla_gluon_split_metadata(seq_info, nhead, kv_dtype, qlen=1, use_2d_view=True, out=None)` cuts the batch's KV into BLOCK_N-aligned segments of one length that fit in one wave of work items, so a long sequence gets more splits than a short one. Build it once for each decode step and give the result to each call as `mla_gluon(..., kv_split_info=...)`. It returns `None` when the rebalance does not apply (bh64, or not more work items than sequences). `mla_gluon_split_metadata_info(max_batch_size, nhead, kv_dtype, qlen=1)` gives the shapes and dtypes of the `out=` buffers, for example for CUDA graphs. A call with `kv_split_info` does not go through the `mla_paged_decode` plugin route.
 
 **fp8 query (bh16bn128 decode):** `q_nope` and `q_pe` can be `float8_e4m3fn`, with `q_scale` as their dequant scale (`mla_gluon(..., q_scale=...)`). QK and PV then run as fp8 MFMA, and the softmax probabilities are scaled by 448 and cast to fp8, as in an fp8 attention. `o` stays bf16. The query dtype selects the mode; a bf16 query runs as before and needs `q_scale=1.0`.
 
-All three regimes run the full decode and dsv4 prefill. `return_lse=True` also returns the merged fp32 lse `[batch, nhead]`, so `mla_gluon(...)` returns `(o, final_lse)` instead of `(o, None)`.
+All three regimes run the full decode and dsv4 prefill; `bh32bn64` runs prefill without lse. `return_lse=True` also returns the merged fp32 lse `[batch, nhead]`, so `mla_gluon(...)` returns `(o, final_lse)` instead of `(o, None)`.
 
 Modified from [FlashMLA](https://github.com/deepseek-ai/FlashMLA/blob/main/benchmark/bench_flash_mla.py).
 
-| Parameter | `bh64` regime | `bh16bn128` regime | `bh16bn64` regime |
-|-----------|---------------|--------------------|--------------------|
-| Arch | gfx950 (CDNA4) | gfx950 (CDNA4) | gfx950 (CDNA4) |
-| Q dtype | bf16 | bf16 or fp8 (decode) | bf16 |
-| KV dtype | bf16 | fp8 | bf16 |
-| Output | bf16 | bf16 | bf16 |
-| batch_size | 64, 128, or 256 | 1 | &ge; 1 |
-| nhead | 64 or 128 | &le; 16 (tested: 4, 8, 16) | &le; 16 (tested: 4, 8, 16) |
-| Page size | 1 | 1 | 1 |
-| BLOCK_H | 64 | 16 | 16 |
-| BLOCK_N | 64 | 128 | 64 |
-| MFMA | 16&times;16&times;32, warps=[4,1] | 16&times;16&times;32, warps=[1,4] | 16&times;16&times;32, warps=[1,4] |
-| Grid | 3-D XCD-aware | 2-D `(1, NUM_KV_SPLITS)` | 2-D `(batch, NUM_KV_SPLITS)` |
-| NUM_KV_SPLITS | auto &isin; {1, 2, 4} from (batch, nhead) | `max(1, min(256, min_kv_seq_len))` (token-bound; 256 for ctx &ge; 256) | `max(1, min(256 // batch_size, cdiv(min_kv_seq_len, 64)))` (block-bound; collapses to 1 for ctx &le; 64) |
-| `kv_scale` | unused (pass 1.0) | dequant scale folded into `qk_scale` (applied before softmax for fp8 correctness) | unused (pass 1.0) |
-| Seq constraint | `min_kv_seq_len > NUM_KV_SPLITS * (3 * BLOCK_N + NUM_KV_SPLITS)` (the `3` matches the kernel's `gl.assume(num_iter > 3)`) | `min_kv_seq_len &ge; 1` (small kv 1..256 supported; token-bound clamp keeps splits non-empty) | `min_kv_seq_len &ge; 1` (small kv 1..256 supported; block-bound clamp keeps splits non-empty) |
-| Stage-2 reduce | skipped when `NUM_KV_SPLITS == 1` | skipped when `NUM_KV_SPLITS == 1` (i.e. `min_kv_seq_len == 1`) | skipped when `NUM_KV_SPLITS == 1` |
+| Parameter | `bh64` regime | `bh16bn128` regime | `bh16bn64` regime | `bh32bn64` regime |
+|-----------|---------------|--------------------|--------------------|--------------------|
+| Arch | gfx950 (CDNA4) | gfx950 (CDNA4) | gfx950 (CDNA4) | gfx950 (CDNA4) |
+| Q dtype | bf16 | bf16 or fp8 (decode) | bf16 | bf16 |
+| KV dtype | bf16 | fp8 | bf16 | bf16, `[N, 512]` |
+| Output | bf16 | bf16 | bf16 | bf16 |
+| batch_size | 64, 128, or 256 | 1 | &ge; 1 | > CUs / 2 (nhead 32); any that `bh64` cannot run (nhead 64) |
+| nhead | 64 or 128 | &le; 16 (tested: 4, 8, 16) | &le; 16 (tested: 4, 8, 16) | 32 or 64 |
+| Page size | 1 | 1 | 1 | 1 |
+| BLOCK_H | 64 | 16 | 16 | 32 |
+| BLOCK_N | 64 | 128 | 64 | 64 |
+| MFMA | 16&times;16&times;32, warps=[4,1] | 16&times;16&times;32, warps=[1,4] | 16&times;16&times;32, warps=[1,4] | 16&times;16&times;32, warps=[2,2] |
+| Grid | 3-D XCD-aware | 2-D `(1, NUM_KV_SPLITS)` | 2-D `(batch, NUM_KV_SPLITS)` | 1-D `(batch_size * nhead / 32,)` |
+| NUM_KV_SPLITS | auto &isin; {1, 2, 4} from (batch, nhead) | `max(1, min(256, min_kv_seq_len))` (token-bound; 256 for ctx &ge; 256) | `max(1, min(256 // batch_size, cdiv(min_kv_seq_len, 64)))` (block-bound; collapses to 1 for ctx &le; 64) | 1 |
+| `kv_scale` | unused (pass 1.0) | dequant scale folded into `qk_scale` (applied before softmax for fp8 correctness) | unused (pass 1.0) | 1.0 only |
+| Seq constraint | `min_kv_seq_len > NUM_KV_SPLITS * (3 * BLOCK_N + NUM_KV_SPLITS)` (the `3` matches the kernel's `gl.assume(num_iter > 3)`) | `min_kv_seq_len &ge; 1` (small kv 1..256 supported; token-bound clamp keeps splits non-empty) | `min_kv_seq_len &ge; 1` (small kv 1..256 supported; block-bound clamp keeps splits non-empty) | none (a query row without keys gets zeros) |
+| Stage-2 reduce | skipped when `NUM_KV_SPLITS == 1` | skipped when `NUM_KV_SPLITS == 1` (i.e. `min_kv_seq_len == 1`) | skipped when `NUM_KV_SPLITS == 1` | none |
 
 **Page table modes** (`use_2d_view`, both regimes):
 - `True`: `page_table = block_table [batch, max_seqlen]`, `seq_info = cache_seqlens [batch]`. Use for fixed-length or pre-padded variable-length sequences.

@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Gluon (gfx950 / CDNA4) single-pass sparse prefill over one KV pool.
+"""The bh32bn64 regime of ``aiter.ops.triton.gluon.mla_gluon``: single-pass
+sparse prefill over one KV pool, on gfx950 (CDNA4).
 
 The attention is absorbed MLA without RoPE: K = V = the 512-wide row of the
 pool. For query row t, its slots ``idx[indptr[t]:indptr[t + 1]]`` and head h:
 
     O_th = sum_j p_tj kv[slot_j] / l_th,  p_tj = 2^(c s_tj - m_th),  s_tj = q_th . kv[slot_j]
 
-with c = fp32(scale) * fp32(log2(e)). The softmax is online over BLOCK_K-key
+with c = fp32(sm_scale) * fp32(log2(e)). The softmax is online over BLOCK_K-key
 tiles, m starts at -FLT_MAX, p is rounded to bf16 for the PV product and l sums
 the fp32 p. The optional sink is one more key with value zero, added after the last
 tile. A row with no slots writes zeros.
@@ -16,16 +17,15 @@ tile. A row with no slots writes zeros.
 One program computes one query row for H heads, the last rows first; with
 HEAD_GROUPS > 1, HEAD_GROUPS programs share a row, H heads each. Each
 tile is copied from the pool straight into one LDS buffer (128 bits per lane,
-64-bit offsets), then feeds the QK and PV MFMAs.
+64-bit offsets), then feeds the QK and PV MFMAs. There is no KV split and no
+reduce.
 
-The launcher is in ``aiter.ops.triton.attention.pa_prefill_sparse``. This module
-does not import torch.
+``_mla_gluon`` calls ``_mla_gluon_single_pass`` when REGIME is 'bh32bn64'. This
+module does not import torch.
 """
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-
-from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 
 @gluon.jit
@@ -81,14 +81,8 @@ def _row_and_group(HEAD_GROUPS: gl.constexpr, NUM_XCDS: gl.constexpr):
     return T - 1 - row, hg
 
 
-_pa_prefill_sparse_repr = make_kernel_repr(
-    "_pa_prefill_sparse",
-    ["H", "HEAD_GROUPS", "BLOCK_K", "HAS_SINK"],
-)
-
-
-@gluon.jit(repr=_pa_prefill_sparse_repr)
-def _pa_prefill_sparse(
+@gluon.jit
+def _mla_gluon_single_pass(
     q_ptr,  # [T, HEAD_GROUPS * H, 512] bf16
     kv_ptr,  # [S, 512] bf16
     idx_ptr,  # [nnz] int32, slots into kv
@@ -101,7 +95,7 @@ def _pa_prefill_sparse(
     stride_ot,
     stride_oh,
     stride_sink,
-    qk_scale,  # fp32(scale) * fp32(log2(e))
+    sm_scale,  # >= 0
     H: gl.constexpr,
     HEAD_GROUPS: gl.constexpr,
     NUM_XCDS: gl.constexpr,
@@ -137,6 +131,10 @@ def _pa_prefill_sparse(
     kv_sl: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[D, 8]], [BLOCK_K, D], [1, 0]
     )
+    # The scores past a row's last key are -inf before they are scaled, and
+    # -inf * 0 is NaN: a scale below the smallest normal fp32 becomes that value,
+    # so each key weighs 1, as at 0.
+    qk_scale = gl.maximum(sm_scale * 1.44269504089, 1.1754943508222875e-38)
 
     tile = gl.allocate_shared_memory(gl.bfloat16, [BLOCK_K, D], kv_sl)
     if HEAD_GROUPS == 1:
