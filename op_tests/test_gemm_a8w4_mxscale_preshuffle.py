@@ -516,9 +516,10 @@ def pinned_tuned_tables(rows=PINNED_ROWS):
 @benchmark()
 def test_tuned_dispatch(combo, m, n, k):
     """The public op with no kernelName under pinned_tuned_tables: a runnable row's
-    kernelName runs, with the split count the name carries (an explicit splitk
-    must agree with it); no row, or a row that cannot run the shape, runs the
-    heuristic tile."""
+    kernelName runs, with the split count the name carries; no row, or a row that
+    cannot run the shape, runs the heuristic tile. An explicit splitk of another
+    count skips the row and runs a heuristic tile of that count (as gfx1250 skips
+    incompatible CSV kernels); with an explicit kernelName it must agree."""
     from aiter.ops import gemm_op_a8w4 as op
     from aiter.ops.flydsl import mxscale_preshuffle_kernels as mk
 
@@ -543,18 +544,27 @@ def test_tuned_dispatch(combo, m, n, k):
     err = checkAllclose(ref, got.float(), msg=f"{msg}: ")
     assert err == 0, f"{msg}: {err:.2%} off the fp32 reference"
     assert torch.equal(gemm(*args, splitk=split_k), got)
+    other = split_k + 1
+    alt = op._mxscale_kernel_name_gfx950(combo, m, n, k, other)
+    if alt is not None:
+        assert launch_params(alt, m, n, k)[-1] == other, f"{msg}: {alt}"
+        alt_err = checkAllclose(
+            ref, gemm(*args, splitk=other).float(), msg=f"{msg} splitk={other}: "
+        )
+        assert alt_err == 0, f"{msg} splitk={other}: {alt_err:.2%} off the reference"
     try:
-        gemm(*args, splitk=split_k + 1)
+        gemm(*args, kernelName=name, splitk=other)
     except ValueError as e:
         assert "disagrees" in str(e), f"{msg}: {e}"
     else:
-        raise AssertionError(f"{msg}: splitk={split_k + 1} ran against {name}")
+        raise AssertionError(f"{msg}: splitk={other} ran {name}")
     a_bytes, b_bytes = (m * k // 2, n * k) if a_fp4 else (m * k, n * k // 2)
     return {
         "gfx": get_gfx_runtime(),
         "source": "tuned" if tuned else "heuristic",
         "kernel": name,
         "splitK": split_k,
+        "splitK+1 kernel": alt,
         "us": round(us, 2),
         "TFLOPS": round(2 * m * n * k / us / 1e6, 1),
         "TB/s": round((a_bytes + b_bytes + m * n * 2) / us / 1e6, 2),
@@ -567,6 +577,7 @@ def test_rejected_inputs(m=64, n=512, k=1024):
     addresses and bytes, so a wrong shape, dtype, device, kernel or split would
     otherwise run on the wrong data."""
     from aiter.ops import gemm_op_a8w4 as op
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w4_gfx950
 
     torch.manual_seed(SEED)
     xq, x_scale, wq, w_scale = a8w4_operands(m, n, k)
@@ -615,7 +626,37 @@ def test_rejected_inputs(m=64, n=512, k=1024):
             ValueError,
             "A must be fp8",
         ),
-        ("short a_scale", lambda: g8(xq, b, sa[:16], sb), ValueError, "a_scale holds"),
+        (
+            "short a_scale",
+            lambda: g8(xq, b, sa[:16], sb),
+            ValueError,
+            "preshuffled ScaleA",
+        ),
+        (
+            "plain ScaleA as preshuffled",
+            lambda: g8(xq, b, x_scale.view(dtypes.fp8_e8m0), sb),
+            ValueError,
+            "preshuffled ScaleA",
+        ),
+        (
+            "positional out",
+            lambda: g8(*a8, bf16, None, "", None, torch.empty(m, n, dtype=bf16)),
+            (TypeError, RuntimeError),
+            "positional",
+        ),
+        (
+            "strided Out at the launch",
+            lambda: run_gemm_a8w4_gfx950(
+                xq,
+                b,
+                sa,
+                sb,
+                torch.empty(m, 2 * n, dtype=bf16)[:, :n],
+                "flydsl_mxpsh_32x64x128_F8_F4_B16_w0_x0_sk1",
+            ),
+            ValueError,
+            "Out must be",
+        ),
         (
             "plain ScaleA shape",
             lambda: g8(
@@ -633,7 +674,7 @@ def test_rejected_inputs(m=64, n=512, k=1024):
             "a4w8 N % 32",
             lambda: g4(a4[0], torch.empty(n + 16, k, dtype=dtypes.fp8), *a4[2:]),
             NotImplementedError,
-            r"N%32",
+            r"N % 32",
         ),
         ("a4w8 fp8 A", lambda: g4(xq, *a4[1:]), ValueError, "A must be fp4"),
         # The dispatcher reports an extra positional argument as a RuntimeError.
@@ -695,6 +736,51 @@ def test_catalog_ids():
     )
 
 
+def test_tuner_tasks_run_their_generator(m=32, n=256, k=512):
+    """No GPU: each tuner's tasks (a8w4 and --combo fp4,fp8) call their generator
+    as mp_tuner's work_group does, gen(*gen_args, device=...), and it returns every
+    key the task's kernel and reference read."""
+    import importlib.util
+    import types
+
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "..",
+        "csrc",
+        "gemm_a8w4_mxscale_bpreshuffle",
+        "gemm_a8w4_mxscale_bpreshuffle_tune.py",
+    )
+    spec = importlib.util.spec_from_file_location("gemm_a8w4_mxscale_tune", path)
+    tune = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tune)
+    tasks = []
+    tune.mp_tuner = lambda batch, *a, **kw: tasks.extend(batch) or []
+    args = types.SimpleNamespace(
+        warmup=1, mp=1, shape_grouped=False, errRatio=0.05, timeout=None, verbose=False
+    )
+    key = ["gfx", "cu_num", "M", "N", "K"]
+    result = ["libtype", "kernelId", "splitK", "us", "kernelName"]
+    result += ["tflops", "bw", "errRatio"]
+    for cls in (
+        tune.GemmA8W4MxscaleBpreshuffleTuner,
+        tune.GemmA4W8MxscaleBpreshuffleTuner,
+    ):
+        tuner = cls(f"{cls.TAG}_mxscale_bpreshuffle_tuned_gemm", key, result)
+        cands = tune.candidates(m, n, k, combo=cls.COMBO)[:1]
+        assert cands, f"{cls.TAG}: no candidate for M={m} N={n} K={k}"
+        tasks.clear()
+        tuner._run({(m, n, k): cands}, "gfx950", 256, args, 1, False)
+        assert len(tasks) == 1
+        _, gen, gen_args, _, run_args, *_rest = tasks[0]
+        ref_args = tasks[0][7]
+        with torch.device("cpu"):
+            data = gen(*gen_args, device="cpu")
+        missing = (set(run_args[0]) | set(ref_args[0])) - set(data)
+        assert not missing, f"{cls.TAG}: generator lacks {sorted(missing)}"
+        assert tuple(data["out"].shape) == (m, n), cls.TAG
+    aiter.logger.info("tuner tasks: generators take mp_tuner's call")
+
+
 def dsv41_shapes():
     """The public op's default shapes: DSV41_DENSE_NK x DSV41_M (66)."""
     return [(m, n, k) for (n, k), m in itertools.product(DSV41_DENSE_NK, DSV41_M)]
@@ -727,6 +813,7 @@ def _markdown(df):
 
 
 def main():
+    test_tuner_tasks_run_their_generator()
     if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
             "FlyDSL a8w4 mxscale GEMM unsupported on %s; skipping", get_gfx_runtime()

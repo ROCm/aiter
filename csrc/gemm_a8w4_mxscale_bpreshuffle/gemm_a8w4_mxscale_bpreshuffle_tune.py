@@ -70,10 +70,11 @@ def _deq(q):
     return fp4_utils.mxfp4_to_f32(q) if q.dtype == torch.uint8 else q.to(dtypes.fp32)
 
 
-def generate_data(m, n, k, seed, device="cuda", combo=A8W4):
+def generate_data(m, n, k, seed, combo=A8W4, device="cuda"):
     """fp8 / fp4 operands of ``combo`` (A, B) with e8m0 scales around 2^-3..2^3
     (as the mxfp8 tuner's), the scales shuffle_scale'd for the kernel and
-    dequantized for the reference."""
+    dequantized for the reference. mp_tuner passes ``device`` by keyword, so it
+    stays last and out of the tasks' generator arguments."""
     torch.manual_seed(seed)
     x = (_fp8 if combo[0] == "fp8" else _fp4)(m, k, device)
     weight = (_fp8 if combo[1] == "fp8" else _fp4)(n, k, device)
@@ -117,8 +118,9 @@ def candidates(m, n, k, wpe=None, xcd=None, combo=A8W4):
         A8W4_MFMA_TILE_SCALES,
         candidates_for,
     )
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import MFMA_TILE_N_ALIGN
 
-    if n % 32:  # gemm_a8w4_mxfp8's gfx950 bound (whole 32-row B scale chunks)
+    if n % MFMA_TILE_N_ALIGN:
         return []
     return [
         (i, ki)
@@ -213,7 +215,9 @@ class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
             f"{len(compiles)} kernels to compile"
         )
 
-    def calculate(self, results, bpes=(1, 0.5, 2)):
+    def calculate(self, results, bpes=None):
+        if bpes is None:  # bytes per element of A, B (fp8 1, fp4 0.5) and the bf16 out
+            bpes = (*(0.5 if d == "fp4" else 1 for d in self.COMBO), 2)
         return super().calculate(results, bpes=bpes)
 
     def _run(self, per_shape, gfx, cu_num, args, iters, every_result):
@@ -226,7 +230,7 @@ class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
                     (
                         (info_keys, kernel_id, ki.split_k, ki.name),
                         generate_data,
-                        (m, n, k, 0, "cuda", self.COMBO),
+                        (m, n, k, 0, self.COMBO),
                         self.RUN,
                         (GEMM_KEYS, ki.name),
                         dict(run_kwargs),

@@ -550,7 +550,7 @@ def _warn_untuned(M, N, K, a_dtype, b_dtype, kernel_name):
 
 
 @functools.lru_cache(maxsize=1024)
-def _heuristic_tile(a_dtype, b_dtype, M, N, K, scales):
+def _heuristic_tile(a_dtype, b_dtype, M, N, K, scales, split_k=None):
     from aiter.jit.utils.chip_info import get_cu_num
 
     from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import candidates_for
@@ -562,7 +562,10 @@ def _heuristic_tile(a_dtype, b_dtype, M, N, K, scales):
     cands = [
         ki
         for _, ki in candidates_for(a_dtype, b_dtype, M, N, K, **dict(scales))
-        if ki.tile_k <= 256 and not ki.fused_split_k and not ki.prefetch
+        if ki.tile_k <= 256
+        and not ki.fused_split_k
+        and not ki.prefetch
+        and (split_k is None or ki.split_k == split_k)
     ]
     if not cands:
         return None
@@ -721,6 +724,19 @@ def run_gemm_a8w8_mxfp8_gfx950(
     )
 
 
+# The kernel bounds the mfma_tile b_scale to N // 32 whole 32-row chunks: the
+# scales of a last half chunk would read as 0.
+MFMA_TILE_N_ALIGN = 32
+
+
+def check_mfma_tile_n(tag, N):
+    """The a8w4 / a4w8 kernels' N rule, shared by both ops, the launch and the tuner."""
+    if N % MFMA_TILE_N_ALIGN:
+        raise NotImplementedError(
+            f"[FlyDSL gfx950 {tag}] needs N % {MFMA_TILE_N_ALIGN} == 0, got N={N}"
+        )
+
+
 # The 1x32 mfma_tile (shuffle_scale'd) scales the a8w4 and a4w8 kernels read.
 _MFMA_TILE_SCALE_KWARGS = dict(A8W4_MFMA_TILE_SCALES)
 _A8W4, _A4W8 = ("fp8", "fp4"), ("fp4", "fp8")
@@ -768,15 +784,16 @@ def a4w8_launch_params(kernel_name, M, N, K):
     return _mfma_tile_launch_params(_A4W8, kernel_name, M, N, K)
 
 
-def pick_a8w4_kernel_name_gfx950(M, N, K):
-    """The heuristic a8w4 mxpsh kernelName for an untuned shape, or None."""
-    ki = _heuristic_tile(*_A8W4, M, N, K, A8W4_MFMA_TILE_SCALES)
+def pick_a8w4_kernel_name_gfx950(M, N, K, split_k=None):
+    """The heuristic a8w4 mxpsh kernelName for an untuned shape (of ``split_k``
+    splits when given), or None."""
+    ki = _heuristic_tile(*_A8W4, M, N, K, A8W4_MFMA_TILE_SCALES, split_k)
     return None if ki is None else ki.name
 
 
-def pick_a4w8_kernel_name_gfx950(M, N, K):
-    """The heuristic a4w8 mxpsh kernelName for an untuned shape, or None."""
-    ki = _heuristic_tile(*_A4W8, M, N, K, A8W4_MFMA_TILE_SCALES)
+def pick_a4w8_kernel_name_gfx950(M, N, K, split_k=None):
+    """``pick_a8w4_kernel_name_gfx950`` for a4w8."""
+    ki = _heuristic_tile(*_A4W8, M, N, K, A8W4_MFMA_TILE_SCALES, split_k)
     return None if ki is None else ki.name
 
 
@@ -793,16 +810,20 @@ def _run_mfma_tile_gfx950(combo, params, A, B, a_scale, b_scale, Out, kernel_nam
                 f"[FlyDSL gfx950 {tag}] {name} must be a contiguous 1-byte tensor, got "
                 f"{t.dtype} shape {tuple(t.shape)} stride {tuple(t.stride())}"
             )
+    # The kernel writes Out through its raw address at row stride N.
+    if Out.shape != (M, N) or not Out.is_contiguous() or Out.device != A.device:
+        raise ValueError(
+            f"[FlyDSL gfx950 {tag}] Out must be a contiguous [M, N] = {(M, N)} on "
+            f"{A.device}, got shape {tuple(Out.shape)} stride {tuple(Out.stride())} "
+            f"on {Out.device}"
+        )
     b_cols = K // 2 if b_dtype == "fp4" else K
     if tuple(B.shape) != (N, b_cols):
         raise ValueError(
             f"[FlyDSL gfx950 {tag}] B must be [N, {'K // 2' if b_dtype == 'fp4' else 'K'}]"
             f" = {(N, b_cols)}, got {tuple(B.shape)}"
         )
-    # The kernel bounds b_scale to N // 32 whole 32-row chunks: the scales of a
-    # last half chunk would read as 0.
-    if N % 32 != 0:
-        raise NotImplementedError(f"[FlyDSL gfx950 {tag}] needs N % 32 == 0, got N={N}")
+    check_mfma_tile_n(tag, N)
     # Each operand's scale is read in 32-row x 256-K chunks (shuffle_scale pads
     # rows to 256 and K // 32 to 8).
     sc_cols = -(-K // 256) * 8

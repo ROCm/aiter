@@ -75,10 +75,13 @@ def _load_mxscale_tuned(tuned_file: str) -> dict:
 
 
 @functools.lru_cache(maxsize=2048)
-def _mxscale_kernel_name_gfx950(tag: str, M: int, N: int, K: int) -> str | None:
+def _mxscale_kernel_name_gfx950(
+    tag: str, M: int, N: int, K: int, splitk: int | None = None
+) -> str | None:
     """gemm_{tag}_mxfp8's kernelName for a shape: the tuned row's at M or a padded
-    M (a row that cannot run the real M is skipped), else the FlyDSL heuristic
-    tile; None if no tile fits."""
+    M (a row that cannot run the real M, or of a split count other than an
+    explicit ``splitk``, is skipped), else the FlyDSL heuristic tile (of
+    ``splitk`` splits when given); None if no tile fits."""
     mk = _mxscale_kernels()
     if tag == "a4w8":
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A4W8_MXSCALE_BPRESHUFFLE_FILE
@@ -92,11 +95,12 @@ def _mxscale_kernel_name_gfx950(tag: str, M: int, N: int, K: int) -> str | None:
     for gl in (None, 0, 1):
         padded_m = M if gl is None else get_padded_m(M, N, K, gl)
         row = rows.get((gfx, cu_num, padded_m, N, K))
-        if (
-            row is not None
-            and row["libtype"] == "flydsl"
-            and launch_params(row["kernelName"], M, N, K) is not None
-        ):
+        params = (
+            launch_params(row["kernelName"], M, N, K)
+            if row is not None and row["libtype"] == "flydsl"
+            else None
+        )
+        if params is not None and (splitk is None or params[-1] == splitk):
             if AITER_LOG_TUNED_CONFIG:
                 logger.info(
                     f"shape is M:{M}, N:{N}, K:{K}, found padded_M: {padded_m} tuned "
@@ -104,9 +108,10 @@ def _mxscale_kernel_name_gfx950(tag: str, M: int, N: int, K: int) -> str | None:
                     f"{row['kernelName']}!"
                 )
             return str(row["kernelName"])
-    name = pick(M, N, K)
+    name = pick(M, N, K, splitk)
     logger.warning(
-        f"[gfx950] gemm_{tag}_mxfp8 untuned M={M}, N={N}, K={K}; falling back to "
+        f"[gfx950] gemm_{tag}_mxfp8 untuned M={M}, N={N}, K={K}"
+        f"{'' if splitk is None else f', splitk={splitk}'}; falling back to "
         f"flydsl kernel '{name}'."
     )
     return name
@@ -215,16 +220,29 @@ def _gemm_mxscale_gfx950(
 ):
     """gfx950: the FlyDSL a8w4 / a4w8 mxpsh GEMM into ``Y``. A comes in the
     layout's orientation and is transposed to [M, K] for a ``t`` layout; B is
-    the prepare_*_weight output; ScaleA is [M, K/32] e8m0, shuffle_scale'd here
-    when not ``a_scale_preshuffled``. The split count is the kernelName's
-    ``_sk``: an explicit ``splitk`` must agree. (M, K) are the logical A's."""
+    the prepare_*_weight output; ScaleA is shuffle_scale's [M, K/32] e8m0, or
+    the plain one shuffle_scale'd here when not ``a_scale_preshuffled``. The
+    split count is the kernelName's ``_sk``: an explicit ``splitk`` must agree
+    with an explicit kernelName and selects the tuned row / heuristic tile
+    otherwise. (M, K) are the logical A's."""
     mk = _mxscale_kernels()
     a_fp4 = tag == "a4w8"
     _check_operand_dtypes(tag, A, B, ScaleA, ScaleB, a_fp4)
     N = B.shape[0]
+    splitk = None if splitk is None else int(splitk)
     if layout[0] == "t":
         A = _a_mk(A, layout, a_fp4)
-    if not a_scale_preshuffled:
+    if a_scale_preshuffled:
+        # shuffle_scale pads rows to 256 and K/32 to 8: a plain [M, K/32] ScaleA
+        # has this shape only when M % 256 == 0 and K % 256 == 0.
+        shuffled = ((M + 255) // 256 * 256, (K + 255) // 256 * 8)
+        if ScaleA.shape != shuffled:
+            raise ValueError(
+                f"gfx950 {tag} GEMM: a preshuffled ScaleA is shuffle_scale's "
+                f"{shuffled}, got {tuple(ScaleA.shape)}; pass a plain [M, K/32] "
+                f"ScaleA with a_scale_preshuffled=False"
+            )
+    else:
         from .shuffle import shuffle_scale
 
         if tuple(ScaleA.shape) != (M, K // 32):
@@ -236,13 +254,14 @@ def _gemm_mxscale_gfx950(
     launch_params = mk.a4w8_launch_params if a_fp4 else mk.a8w4_launch_params
     run = mk.run_gemm_a4w8_gfx950 if a_fp4 else mk.run_gemm_a8w4_gfx950
     if not kernelName:
-        kernelName = _mxscale_kernel_name_gfx950(tag, M, N, K)
+        kernelName = _mxscale_kernel_name_gfx950(tag, M, N, K, splitk)
         if kernelName is None:
             raise NotImplementedError(
                 f"gfx950 {tag} GEMM: no FlyDSL tile for M={M}, N={N}, K={K}"
+                f"{'' if splitk is None else f', splitk={splitk}'}"
             )
     params = launch_params(kernelName, M, N, K)
-    if params is not None and splitk is not None and int(splitk) != params[-1]:
+    if params is not None and splitk is not None and splitk != params[-1]:
         raise ValueError(
             f"gfx950 {tag} GEMM: splitk={splitk} disagrees with {kernelName!r}"
         )
@@ -258,6 +277,7 @@ def _gemm_a8w4_mxfp8_fake(
     a_preshuffle: bool | None = None,
     kernelName: str = "",
     splitk: int | None = None,
+    *,
     out: Tensor | None = None,
     layout: str = "nt",
     a_scale_preshuffled: bool = True,
@@ -278,6 +298,7 @@ def gemm_a8w4_mxfp8(
     a_preshuffle: bool | None = None,
     kernelName: str = "",
     splitk: int | None = None,
+    *,
     out: Tensor | None = None,
     layout: str = "nt",
     a_scale_preshuffled: bool = True,
@@ -292,8 +313,11 @@ def gemm_a8w4_mxfp8(
     scales through aiter.ops.shuffle.shuffle_scale, N % 32 == 0, a bf16 or fp16
     output. ``kernelName`` is a ``flydsl_mxpsh_*_F8_F4_*`` name; without one,
     the gfx950 row of a8w4_mxscale_bpreshuffle_tuned_gemm at M (or a padded M)
-    picks it, else the FlyDSL heuristic. The split count is the kernelName's:
-    an explicit ``splitk`` must agree with it.
+    picks it, else the FlyDSL heuristic. The split count is the kernelName's.
+    An explicit ``splitk`` must agree with an explicit ``kernelName``; without
+    one, tuned rows of another split count are skipped and the heuristic picks
+    a tile of ``splitk`` splits, as gfx1250 skips CSV kernels incompatible with
+    it. ``out``, ``layout`` and ``a_scale_preshuffled`` are keyword-only.
 
     gfx950 also takes the DeepGEMM layouts (``layout``; the default ``nt`` is
     the above). The first letter is A's: ``t`` (``tn`` / ``tt``) passes A as [K,
@@ -303,12 +327,18 @@ def gemm_a8w4_mxfp8(
     ``prepare_a8w4_weight(B, ScaleB, layout)`` at load, after which every layout
     runs the nt kernel at the nt cost.
 
-    ``a_scale_preshuffled`` names the ScaleA layout as gemm_a8w8_mxfp8_bpreshuffle's
-    argument does, here for gfx950's shuffle_scale order (default True: ScaleA
-    is preshuffled). False passes the plain [M, K/32] e8m0 a quantizer writes;
-    it is shuffle_scale'd on every call, measured +9-10 us a call on MI350X
-    (e.g. 4.7 -> 13.4 us at 64x512x1024), so latency-bound callers should pass
-    preshuffled scales. ScaleA is [M, K/32] in every layout.
+    ``a_scale_preshuffled`` defaults to True (ScaleA already shuffle_scale'd, as
+    gfx1250's asm has always taken it), the opposite of the same-named argument
+    of gemm_a8w8_mxfp8_bpreshuffle, whose default reads a plain scale. A plain
+    [M, K/32] e8m0 ScaleA, as a quantizer writes it, needs
+    ``a_scale_preshuffled=False``; it is then shuffle_scale'd on every call,
+    measured +9-10 us a call on MI350X (e.g. 4.7 -> 13.4 us at 64x512x1024), so
+    latency-bound callers should pass preshuffled scales. With True, gfx950
+    takes only shuffle_scale's shape, [ceil(M/256)*256, ceil(K/256)*8], and
+    rejects a plain scale; but when M % 256 == 0 and K % 256 == 0 the two
+    layouts have the same shape and a plain scale would be read in the wrong
+    order without an error, so callers should always pass the argument
+    explicitly. ScaleA is [M, K/32] logically in every layout.
 
     gfx1250 (below) runs the ASM kernels into a bf16 output, ``layout="nt"``
     with preshuffled scales only. Select kernel and split count from
@@ -346,7 +376,7 @@ def gemm_a8w4_mxfp8(
         )
     if K % 128 != 0:  # gfx1250: A (m/2,k/128) preshuffle; gfx950: 128-K MFMA steps
         raise NotImplementedError(f"a8w4 MXFP8xMXFP4 GEMM requires K%128==0, got K={K}")
-    if N % 16 != 0:  # B 16x16 preshuffle (gfx950 checks N % 32 at the launch)
+    if N % 16 != 0:  # B 16x16 preshuffle
         raise NotImplementedError(f"a8w4 MXFP8xMXFP4 GEMM requires N%16==0, got N={N}")
     if M == 0:
         # No rows to compute -- e.g. the dummy step an idle data-parallel rank
@@ -362,6 +392,7 @@ def gemm_a8w4_mxfp8(
             else torch.empty((0, N), dtype=dtype, device=A.device)
         )
     if get_gfx_runtime() == "gfx950":
+        _mxscale_kernels().check_mfma_tile_n("a8w4", N)
         if a_preshuffle:
             raise NotImplementedError(
                 "gfx950 a8w4 MXFP8xMXFP4 GEMM reads a row-major A: pass a_preshuffle=False"
@@ -477,7 +508,10 @@ def gemm_a4w8_mxfp8(
     repacked along K on every call, measured +21-24 us a call on MI350X (e.g.
     4.4 -> 25.7 us at 64x512x1024): latency-bound callers should pass a K-major
     A (``nt`` / ``nn``). B and ScaleB come from ``prepare_a4w8_weight`` at
-    load. Arguments after ``dtype`` are keyword-only."""
+    load. Arguments after ``dtype`` are keyword-only. ``splitk`` and
+    ``a_scale_preshuffled`` behave as gemm_a8w4_mxfp8's on gfx950: in particular
+    ``a_scale_preshuffled`` defaults to True, the opposite of
+    gemm_a8w8_mxfp8_bpreshuffle, and should always be passed explicitly."""
     _check_layout(layout)
     M, K = _logical_mk(A, layout, True)
     N = B.shape[0]
@@ -488,11 +522,9 @@ def gemm_a4w8_mxfp8(
         raise NotImplementedError(
             f"a4w8 MXFP4xMXFP8 GEMM: unsupported output dtype {dtype}"
         )
-    # N % 32: the kernel bounds the B scale to whole 32-row chunks.
-    if K % 128 != 0 or N % 32 != 0:
-        raise NotImplementedError(
-            f"a4w8 MXFP4xMXFP8 GEMM requires K%128==0 and N%32==0, got N={N}, K={K}"
-        )
+    if K % 128 != 0:
+        raise NotImplementedError(f"a4w8 MXFP4xMXFP8 GEMM requires K%128==0, got K={K}")
+    _mxscale_kernels().check_mfma_tile_n("a4w8", N)
     if M == 0:
         return (
             out
