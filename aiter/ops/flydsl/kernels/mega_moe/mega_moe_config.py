@@ -88,9 +88,12 @@ V41_FLASH_FUSED_REDUNDANT = {
 # EP4 MiniMax-M3.1: (world_size, experts_per_rank, model_dim, inter_dim), top-4, SwiGLU-OAI clamped at 7.
 M31_EP4_LAYOUT = (4, 32, 6144, 3072)
 M31_FUSED_LAYOUT = (4, 6144, 3072, 4 * 32, 4)
+# EP8 MiniMax-M3.1: 16 experts a rank, A8W4, the small-input route only.
+M31_EP8_LAYOUT = (8, 16, 6144, 3072)
+M31_EP8_FUSED_LAYOUT = (8, 6144, 3072, 8 * 16, 4)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
 # serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with V41_FLASH_FUSED_REDUNDANT), EP8 Kimi-K2.6
-# and EP4 MiniMax-M3.1.
+# and EP4 / EP8 MiniMax-M3.1.
 FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
@@ -107,6 +110,7 @@ FUSED_LAYOUTS = frozenset(
             V41_FLASH_DRAFT_TOPK,
         ),
         M31_FUSED_LAYOUT,
+        M31_EP8_FUSED_LAYOUT,
     }
 )
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
@@ -114,7 +118,7 @@ FUSED_LAYOUTS = frozenset(
 FUSED_QUANTS = ("a8w4", "a4w4")
 # (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel
 # (M3.1: its epilogue is SiLU only, its combine wire FP8 only): a call the small-input route cannot take goes staged.
-SMALL_M_ONLY_LAYOUTS = frozenset({M31_EP4_LAYOUT})
+SMALL_M_ONLY_LAYOUTS = frozenset({M31_EP4_LAYOUT, M31_EP8_LAYOUT})
 # (world_size, experts_per_rank, model_dim, inter_dim) -> the FUSED_QUANTS whose large-input kernel is built (every
 # FUSED_QUANTS quant elsewhere). The EP8 DSpark draft MoE's large-input route was measured with A4W4, its deployed
 # quant; A8W4 keeps the small-input route up to 1024 rows a rank and the staged route above, under every wire.
@@ -212,10 +216,15 @@ def instance_small_m_mtprs(
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
-# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7.
-_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0, M31_FUSED_LAYOUT: 7.0}
-_FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",)}
-_FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai"}
+# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; MiniMax-M3.1 runs SwiGLU-OAI clamped at 7 (EP8:
+# A8W4 only).
+_FUSED_SWIGLU_LIMITS = {
+    K26_FUSED_LAYOUT: 0.0,
+    M31_FUSED_LAYOUT: 7.0,
+    M31_EP8_FUSED_LAYOUT: 7.0,
+}
+_FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",), M31_EP8_FUSED_LAYOUT: ("a8w4",)}
+_FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai", M31_EP8_FUSED_LAYOUT: "swigluoai"}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
@@ -362,7 +371,8 @@ class FusedStage1Knobs:
     shared_dispatch_xcd: bool = False
     # Small-input fused kernel computing the V4.1-Flash shared expert: its (m-tile rows, activation columns of a
     # GEMM1 unit, hidden columns of a GEMM2 unit) for calls of at least a tile's rows (() or fewer rows:
-    # v41_shared_expert.v41_shared_tile). 128-row m-tiles read the shared weights half as often.
+    # v41_shared_expert.v41_shared_tile). 128-row m-tiles read the shared weights half as often. The SwiGLU-OAI
+    # shared expert takes it at any rows.
     shared_tile: tuple = ()
     # Small-input fused kernel: a route takes its place among its own rank's routes to its expert from a rank-local
     # counter (no remote fetch-add per route), an expert's slots are grouped by source rank, and each source adds
@@ -612,6 +622,50 @@ class FusedStage1Knobs:
     # tile at about the same time; bit 4: such grouped units read their weights through the cache. Only the order
     # and the weights' cache policy change, not what a tile computes (0: m-major).
     en_order: int = 0
+    # Small-input fused kernel, the arrive dispatch: every rank's owner CTA sends its per-expert route counts ahead
+    # of the rows, the plan comes from those count headers, and a GEMM1 unit issues its first weight loads, then
+    # waits for the arrival words of its own rows and reads their srcmap words past the caches; no producer
+    # publishes a source flag. Changes what the ranks exchange: every bucket of a layout sets the same value; needs
+    # tok_counters.
+    arrive: bool = False
+    # Small-input fused kernel with two CTAs a CU (grid_mult 2): a CU's second CTA takes units only when its XCD's
+    # GEMM1 slice has more than pair_gate units, so a launch of few units runs them one a CU (0: always).
+    pair_gate: int = 0
+    # Small-input shared_in kernel: a CTA runs the shared GEMM2 units between its routed GEMM1 and GEMM2 units
+    # instead of after them. Rank-local.
+    sh_g2_pre: bool = False
+    # The fields below: the small-input arrive kernel with BF16 rows and no tok_done (compile_mega_moe_stage1
+    # checks). Rank-local; none changes an address, a product or a row's K order.
+    # routed_ring: (pf1, nb1, pf2, nb2), the weight lead and ring stages of the routed GEMM1 / GEMM2 bodies of
+    # 32 / 64-row m-tiles (full and half height), instead of the kernel's; () keeps them.
+    routed_ring: tuple = ()
+    # w_reuse: the weight cache policy of the full-height GEMM1 / GEMM2 bodies by reuse instead of by the plan's
+    # cached_w: through the cache iff the m-tile's expert has more than one m-tile (its weight tile is read
+    # again), streamed otherwise. Needs a streaming b_nt (stage1.b_nt != 0).
+    w_reuse: bool = False
+    # half_trim: 64-row m-tiles; the half-height GEMM2 body (at most 32 rows) stages and scatters a 32-row tile
+    # instead of 64 rows with zero accumulators for rows 32..63.
+    half_trim: bool = False
+    # tile16: 32-row m-tiles; an m-tile of at most 16 rows runs 16-row GEMM1 / GEMM2 bodies: the 32-row body's
+    # ring, DMA, weight loads (same policy) and K order with the first row tile's MFMAs only, no activation /
+    # quantization / store of rows 16..31 and a 16-row (wide BF16) GEMM2 epilogue.
+    tile16: bool = False
+    # xcd_seam: an XCD's slice of the GEMM1 unit space ends 8 units earlier when it is more than 64 units and ends
+    # exactly at the end of the first m-tile of an expert with two more m-tiles on the next XCD; those 8 units run
+    # there, next to the expert's other m-tiles (the same weight columns). Both XCDs derive the end from the equal
+    # cut and the plan; the units, rows, counts and ready epochs are the same.
+    xcd_seam: bool = False
+    # sh_shard (shared_in launch of 32-row shared m-tiles, 256 CUs): the shared expert's GEMM1 unit claims go
+    # through 8 claim heads instead of the rank's one: a CTA of shard s = block id & 7 takes the units s, s + 8,
+    # s + 16 .. The units, their order of waits and results are the same; the shared GEMM2 claims are as they were.
+    sh_shard: bool = False
+    # sh_g1_map (shared_in launch with shared_dispatch_xcd on 5 XCDs, 128-row shared m-tiles, the 256-token
+    # capacity): only the CTAs of the CUs without a producer run the shared expert's GEMM1 units; 1: by group
+    # tickets (3 claim heads); 2: one unit a CTA by its block id, no claim. The units and results are the same.
+    sh_g1_map: int = 0
+    # head_uniform and tile16 hold on this config's shared_in launches only (the kernel that computes the shared
+    # expert too); its launches without shared_in run without them.
+    shared_in_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -3101,6 +3155,154 @@ def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
+def _tune_m31_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """EP8 MiniMax-M3.1 small-input kernel (16 experts per rank, top-4): the EP8 DeepSeek-V4.1-Flash tune
+    (_tune_v41_flash_ep8_small) with a BF16 combine wire at any row count, as the EP4 layout takes the EP4 one.
+    """
+    config = _tune_v41_flash_ep8_small(config, bucket)
+    return replace(
+        config, fused_stage1=replace(config.fused_stage1, bf16_rows_always=True)
+    )
+
+
+# The shared expert's producers on whole XCDs (the shared GEMM1 units run on the other XCDs' CUs from the kernel's
+# entry) and its 128-row m-tiles.
+_M31_SH_XCD = {
+    "shared_dispatch_cu": 160,
+    "shared_dispatch_xcd": True,
+    "shared_tile": (128, 64, 128),
+}
+_M31_RING = (2, 4, 2, 4)
+_M31_SH_FIRST = {"head_uniform": True, "sh_g2_pre": True}
+# Per-bucket small-input knobs of MiniMax-M3.1 A8W4 on top of _tune_m31_ep4_small / _tune_m31_ep8_small, with the
+# arrive dispatch on every bucket (_tune_m31_a8w4_small). Rank-local knobs only (who runs a unit and in which order,
+# the bodies' heights, rings and weight cache policy): none changes a product or a row's K order.
+_M31_A8W4_SMALL_KNOBS = {
+    M31_EP4_LAYOUT: {
+        # 1 token and idle ranks: two CTAs a CU, the second one idle on a launch of few units.
+        1: {
+            "stage1": {"grid_mult": 2, "waves_per_eu_hint": 2, "num_dispatch_cu": 32},
+            "fused_stage1": {"pair_gate": 28},
+        },
+        8: {
+            "stage1": {"b_nt": 2},
+            "fused_stage1": {**_M31_SH_FIRST, "routed_ring": _M31_RING, "tile16": True},
+        },
+        16: {
+            "stage1": {"b_nt": 2},
+            "fused_stage1": {**_M31_SH_FIRST, "sh_shard": True},
+        },
+        32: {
+            "fused_stage1": {**_M31_SH_FIRST, "sh_shard": True},
+            "fused_stage2": {"early_k": 2, "early_p": 8},
+        },
+        64: {
+            "fused_stage1": {**_M31_SH_FIRST, "shared_tile": (64, 64, 128)},
+            "fused_stage2": {"early_k": 2, "early_p": 8},
+        },
+        128: {
+            "stage1": {"b_nt": 3},
+            "fused_stage1": {
+                **_M31_SH_XCD,
+                "shared_dispatch_cu": 96,
+                "en_order": 7,
+                "w_reuse": True,
+            },
+            "fused_stage2": {"early_k": 0},
+        },
+        256: {
+            "fused_stage1": {
+                **_M31_SH_XCD,
+                "head_uniform": True,
+                "en_order": 7,
+                "routed_ring": _M31_RING,
+            },
+        },
+        # 128-row routed m-tiles with two CTAs a CU and 128-column GEMM2 units: an expert of 65..128 rows is one
+        # m-tile, whose units read their weight tile once.
+        512: {
+            "stage1": {"sort_block_m": 128},
+            "stage2": {"block_n": 128},
+            "fused_stage1": {
+                **_M31_SH_XCD,
+                "shared_dispatch_cu": 128,
+                "head_uniform": True,
+                "g1_cache_follow": True,
+            },
+            "fused_stage2": {"early_k": 0, "early_p": 0},
+        },
+    },
+    M31_EP8_LAYOUT: {
+        8: {
+            "fused_stage1": {
+                **_M31_SH_FIRST,
+                "tile16": True,
+                "sh_shard": True,
+                "shared_in_only": True,
+            }
+        },
+        16: {"fused_stage1": {**_M31_SH_FIRST, "sh_shard": True}},
+        32: {
+            "stage1": {"sort_block_m": 32},
+            "fused_stage1": {
+                "en_order": 7,
+                "sh_g2_pre": True,
+                "tile16": True,
+                "sh_shard": True,
+            },
+        },
+        64: {
+            "stage1": {"num_dispatch_cu": 96},
+            "fused_stage1": {
+                "en_order": 7,
+                "w_reuse": True,
+                "routed_ring": _M31_RING,
+                "half_trim": True,
+                "sh_shard": True,
+            },
+        },
+        128: {
+            "fused_stage1": {
+                "head_uniform": True,
+                "en_order": 7,
+                "shared_tile": (128, 64, 128),
+                "g1_cache_follow": True,
+                "w_reuse": True,
+                "routed_ring": _M31_RING,
+                "half_trim": True,
+                "xcd_seam": True,
+            },
+        },
+        256: {
+            "fused_stage1": {
+                **_M31_SH_XCD,
+                "en_order": 7,
+                "w_reuse": True,
+                "routed_ring": _M31_RING,
+                "half_trim": True,
+            },
+        },
+        # 64-row shared m-tiles: the 128-row tile's kernel spills registers here.
+        512: {"fused_stage1": {"shared_tile": (64, 64, 128)}},
+    },
+}
+# The shared GEMM1 unit map (FusedStage1Knobs.sh_g1_map) of the 256-token bucket at the 256-token capacity.
+_M31_SH_G1_MAP = {M31_EP4_LAYOUT: 2, M31_EP8_LAYOUT: 1}
+
+
+def _tune_m31_a8w4_small(
+    config: MegaMoEConfig, layout: tuple, bucket: int, mtpr: int
+) -> MegaMoEConfig:
+    """MiniMax-M3.1 A8W4 small-input kernel (EP4 / EP8): the layout's tune with the arrive dispatch (every bucket:
+    a launch protocol) and the bucket's _M31_A8W4_SMALL_KNOBS entry."""
+    assert config.fused_stage1.tok_counters, "arrive needs the tok_counters protocol"
+    config = _with_bucket_knobs(config, _M31_A8W4_SMALL_KNOBS[layout].get(bucket))
+    fused_stage1 = replace(config.fused_stage1, arrive=True)
+    if (bucket, mtpr) == (256, 256):
+        fused_stage1 = replace(fused_stage1, sh_g1_map=_M31_SH_G1_MAP[layout])
+    return replace(config, fused_stage1=fused_stage1)
+
+
 # Large-input kernel of a V4.1-Flash DSpark draft layout: the tune of the V4.1-Flash layout of the same width and
 # dims, at every capacity it is built for (A4W4 from 2048 under combine_wire="fp8", large_m_layout_mtpr; the call
 # has no shared expert, so the tune's in-kernel shared expert plan stays off). Measured on gfx950 for the EP8 draft
@@ -3178,10 +3380,14 @@ def _fused_config(
         )
     elif layout == M31_EP4_LAYOUT:
         config = _tune_m31_ep4_small(config, bucket)
+    elif layout == M31_EP8_LAYOUT:
+        config = _tune_m31_ep8_small(config, bucket)
     if quant == "a4w4":
         config = _tune_a4w4_small(config, layout, bucket)
     elif layout == V41_FLASH_EP8_LAYOUT:
         config = _tune_v41_flash_ep8_a8w4_small(config, bucket)
+    elif quant == "a8w4" and layout in _M31_A8W4_SMALL_KNOBS:
+        config = _tune_m31_a8w4_small(config, layout, bucket, mtpr)
     if layout == V41_FLASH_EP8_LAYOUT and (bucket, mtpr) == (256, 512):
         config = _tune_v41_flash_ep8_small_256_of_512(
             config,

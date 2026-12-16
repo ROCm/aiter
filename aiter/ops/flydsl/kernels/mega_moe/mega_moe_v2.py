@@ -1197,6 +1197,11 @@ class MegaMoEV2:
         adds the routed sum; any other call runs ``shared_in.dense()`` and adds
         it to the combine buffer (``shared_in.used_dense``). AITER_MEGA_SHARED_IN=0
         takes the dense path everywhere.
+
+        For MiniMax-M3.1 EP4/EP8 A8W4, pass ``w_scale_1x32=True`` and pack
+        both weight scales with ``weights.block_major_shared_scales``. The
+        small-input kernel uses unsplit SwiGLU-OAI tiles, so rounding can
+        differ from the dense fallback. Ranks without rows skip the shared expert.
         """
         out = self._moev2(
             False, x_bf16, None, wts, topk_ids, stream, slice_output,

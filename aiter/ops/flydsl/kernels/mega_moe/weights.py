@@ -70,6 +70,17 @@ def check_forward_inputs(x_bf16, wts, topk_ids, *, max_rows, model_dim, topk, de
     return rows
 
 
+def block_major_shared_scales(scale: torch.Tensor) -> torch.Tensor:
+    """A shared expert's 1x32 weight scales (row-major E8M0 ``[N, K / 32]``) in the order the MegaMoE kernels' SwiGLU-OAI
+    tiles read them (SharedExpertInput ``w_scale_1x32``): block-major, the four K-group bytes of weight row ``16 b + r`` and
+    128-K step ``k`` at dword ``(b * K / 128 + k) * 16 + r``, so a 16-row block's step is one 64-byte line. Same shape
+    and dtype; a new tensor (convert once when the weights load)."""
+    n, kb = scale.shape
+    assert n % 16 == 0 and kb % 4 == 0, scale.shape
+    raw = scale.contiguous().view(torch.uint8).view(n // 16, 16, kb // 4, 4)
+    return raw.permute(0, 2, 1, 3).contiguous().view(n, kb).view(scale.dtype)
+
+
 class SharedExpertInput:
     """The model's shared expert for one MegaMoEV2 call (``forward(shared_in=)``), and the way back to its
     dense launches.
@@ -77,15 +88,27 @@ class SharedExpertInput:
     ``x_fp8`` / ``x_scale``: the group-32 MXFP8 pair of the call's rows (E4M3 ``[rows, model_dim]``, row-major
     E8M0 ``[rows, model_dim / 32]``); ``gate_up`` / ``gate_up_scale``: the ``[gate | up]`` E4M3 weight
     ``[2 inter, model_dim]`` in the (16, 16) preshuffle and its 32x32-block E8M0 scales ``[2 inter / 32,
-    model_dim / 32]``; ``down`` / ``down_scale``: the same for ``[model_dim, inter]``. ``dense()`` returns the
-    shared expert's BF16 rows the usual way; a call that does not compute it in a MegaMoE kernel runs it
+    model_dim / 32]`` (``w_scale_1x32``, the SwiGLU-OAI tiles': 1x32 ``[2 inter, model_dim / 32]`` in
+    block_major_shared_scales' order); ``down`` / ``down_scale``: the same for ``[model_dim, inter]``. ``dense()``
+    returns the shared expert's BF16 rows the usual way; a call that does not compute it in a MegaMoE kernel runs it
     (``used_dense`` then tells the caller).
     """
 
-    def __init__(self, x_fp8, x_scale, gate_up, gate_up_scale, down, down_scale, dense):
+    def __init__(
+        self,
+        x_fp8,
+        x_scale,
+        gate_up,
+        gate_up_scale,
+        down,
+        down_scale,
+        dense,
+        w_scale_1x32=False,
+    ):
         self.x_fp8, self.x_scale = x_fp8, x_scale
         self.gate_up, self.gate_up_scale = gate_up, gate_up_scale
         self.down, self.down_scale = down, down_scale
+        self.w_scale_1x32 = bool(w_scale_1x32)
         self._dense = dense
         self.used_dense = False
 
@@ -107,12 +130,13 @@ class SharedExpertInput:
 
     def weights_fit(self, model_dim: int, inter_dim: int, device=None) -> bool:
         """Sizes, layout, alignment and (given ``device``) device of the weights a kernel reads (metadata only)."""
+        rows = 1 if self.w_scale_1x32 else 32
         return self._readable(
             (
                 (self.gate_up, 2 * inter_dim * model_dim),
-                (self.gate_up_scale, (2 * inter_dim // 32) * (model_dim // 32)),
+                (self.gate_up_scale, (2 * inter_dim // rows) * (model_dim // 32)),
                 (self.down, model_dim * inter_dim),
-                (self.down_scale, (model_dim // 32) * (inter_dim // 32)),
+                (self.down_scale, (model_dim // rows) * (inter_dim // 32)),
             ),
             device,
         )

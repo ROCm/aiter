@@ -6905,10 +6905,11 @@ class LargeMRuntime:
 
     def shared_in_ready(self, tokens: int, shared) -> bool:
         """Whether a ``tokens``-row call takes ``shared`` (a weights.SharedExpertInput) in its combine: a V4.1-Flash
-        main-model layout and the tensors in the layout the dense launches read (AITER_MEGA_SHARED_IN is MegaMoEV2's
-        switch, not read here)."""
+        main-model layout and the tensors in the layout the dense launches read, with 32x32 weight scales
+        (AITER_MEGA_SHARED_IN is MegaMoEV2's switch, not read here)."""
         return (
             self._v41_shared
+            and not shared.w_scale_1x32
             and 0 < tokens <= self.mtpr
             and shared.fits(tokens, self.model_dim, self.inter_dim, self.dev)
         )

@@ -96,20 +96,22 @@ def _plan(mtpr, *, small=DEFAULT_SMALL_M_MTPRS, large=None):
     )
 
 
-def test_m31_fused_layout():
-    """EP4 MiniMax-M3.1: fused with its SwiGLU-OAI at 7 only, both quants, no large-input route, BF16 rows on every rank."""
+@pytest.mark.parametrize("world", (4, 8))
+def test_m31_fused_layout(world):
+    """M3.1 uses SwiGLU-OAI at 7, a BF16 return wire and no large-input route."""
     m31 = dict(
-        V4_PRO, world_size=4, model_dim=6144, inter_dim=3072, experts=128, topk=4
+        V4_PRO, world_size=world, model_dim=6144, inter_dim=3072, experts=128, topk=4
     )
     m31.update(act="swigluoai", swiglu_limit=7.0)
-    for quant in ("a8w4", "a4w4"):
-        assert fused_layout_supported(**{**m31, "quant": quant})
+    assert fused_layout_supported(**m31)
+    assert fused_layout_supported(**dict(m31, quant="a4w4")) == (world == 4)
     assert not fused_layout_supported(**{**m31, "act": "silu"})
     assert not fused_layout_supported(**{**m31, "swiglu_limit": 10.0})
+    assert not fused_layout_supported(**dict(m31, topk=8))
     assert not fused_layout_supported(**{**V41_FLASH_EP4, "act": "swigluoai"})
     shape = {
-        "world_size": 4,
-        "experts_per_rank": 32,
+        "world_size": world,
+        "experts_per_rank": 128 // world,
         "model_dim": 6144,
         "inter_dim": 3072,
     }
@@ -120,11 +122,14 @@ def test_m31_fused_layout():
         for mtpr in LARGE_M_MTPRS
         for quant in ("a8w4", "a4w4")
     )
-    for quant in ("a8w4", "a4w4"):
+    quants = ("a8w4", "a4w4") if world == 4 else ("a8w4",)
+    for quant in quants:
         for mtpr in (256, 512):
-            for tokens in (1, 104, mtpr):
+            for tokens in (b for b in (*FUSED_TOKEN_BUCKETS, 104, 384) if b <= mtpr):
                 config = select_fused_config(tokens, mtpr, **shape, quant=quant)
                 assert config.fused_stage1.bf16_rows_always
+                # Uneven and idle ranks can select different buckets in the same launch.
+                assert config.fused_stage1.arrive == (quant == "a8w4")
 
 
 def test_bf16_wire_drops_aligned_pair_stage2():
@@ -953,6 +958,17 @@ _LATE_KNOBS = (
     "epi_tight",
     "khalf_pipe",
     "xcd_n2",
+    "arrive",
+    "pair_gate",
+    "sh_g2_pre",
+    "routed_ring",
+    "w_reuse",
+    "half_trim",
+    "tile16",
+    "xcd_seam",
+    "sh_shard",
+    "sh_g1_map",
+    "shared_in_only",
 )
 
 

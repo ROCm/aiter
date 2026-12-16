@@ -25,7 +25,13 @@ from flydsl.expr.typing import Vector as Vec
 from ..dpp_utils import swap_max_f32
 from ..kernels_common import ceildiv
 from ..mxfp4_gemm_common import lds_vec_load
-from ..tensor_shim import buf_base_i64, buf_copy_atom, buf_copy_store, ptr_buf_tensor
+from ..tensor_shim import (
+    buf_base_i64,
+    buf_copy_atom,
+    buf_copy_load,
+    buf_copy_store,
+    ptr_buf_tensor,
+)
 from .gemm_util import _e8m0_scale, _group_absmax, gated_act_f32
 
 _STEP_K = 128
@@ -88,13 +94,19 @@ class _Ring:
     """One ring K loop: ``kt`` 128-K steps over ``mr`` 16-row tiles, ``a_bytes``
     activation bytes a row and step, ``n_mma`` MFMAs a row tile and step."""
 
-    def __init__(self, *, kt, mr, a_bytes, n_mma, nw, pf, nbuf):
+    def __init__(self, *, kt, mr, a_bytes, n_mma, nw, pf, nbuf, act_mr=None):
         assert nbuf >= pf + 2 and 0 < pf < kt and nbuf <= kt
         self.kt, self.mr, self.a_bytes, self.n_mma = kt, mr, a_bytes, n_mma
         self.pf, self.nbuf = pf, nbuf
         self.slots = mr * a_bytes // 64
         self.pitch = self.slots * _SLOT
         assert self.slots % nw == 0 or nw % self.slots == 0
+        if act_mr:
+            # The ring keeps the ``mr`` row tiles' stages (slots, pitch and so every DMA: each wave its own
+            # slots); the K loop and the callers' row loops run the first ``act_mr`` row tiles only (self.mr
+            # from here on).
+            assert 0 < act_mr <= mr
+            self.mr = act_mr
 
     def slot_ids(self, wave, nw):
         """The ring slots a wave issues each stage (waves share a slot when there are fewer slots than waves)."""
@@ -228,11 +240,17 @@ def make_ring_gemm1(
     tile_rows=None,
     tight=0,
     sw_cm=_G1_CM,
-    q_cm=_G1_CM
+    q_cm=_G1_CM,
+    act_rows=None,
+    map_cm=None
 ):
     """GEMM1 + ``act`` (gated_act_f32) + MXFP8 quant of one unit (``bm`` rows x ``tile_n // 2``
     intermediate columns), traced in the kernel by the returned ``tile``; its output
     m-tiles are ``tile_rows`` (default ``bm``) rows apart. ``tight`` (FusedStage1Knobs.epi_tight).
+    ``act_rows`` (for m-tiles of at most that many rows): the unit of ``bm`` rows with its ring, DMA (the rows
+    past the m-tile's are masked as ever), weight loads and K order, but only the first ``act_rows`` rows' MFMAs,
+    activation, quantization and stores. ``map_cm``: the cache modifier of the srcmap slot word loads (activation
+    and scale slots), which then follow ``tile``'s ``pre_rows``; None: plain loads.
     """
     tile_rows = tile_rows or bm
     n_wave = tile_n // nw
@@ -246,6 +264,7 @@ def make_ring_gemm1(
         nw=nw,
         pf=pf,
         nbuf=nbuf,
+        **({"act_mr": act_rows // 16} if act_rows else {}),
     )
     row_bytes = model_dim // (2 if a_fp4 else 1)
     sc_row = model_dim // 32
@@ -284,13 +303,16 @@ def make_ring_gemm1(
         rows,
         row_stride,
         slot_of=None,
-        row_ok=None
+        row_ok=None,
+        pre_rows=None
     ):
         """``x`` / ``sx``: the token rows and their scales (``x_token`` bytes /
         ``scale_token`` 16-byte groups into them, out of bounds from ``x_bytes``);
         ``srcmap``: the slot words; ``q`` / ``qs``: the GEMM1 output and scales. Tile
         row r is slot ``tile_row_base + r * row_stride`` (``slot_of(r)`` when given), real below ``rows``
-        (where ``row_ok(r)`` when given)."""
+        (where ``row_ok(r)`` when given). ``pre_rows`` (the arrive dispatch): called after the first
+        weight loads are issued and before the first load of a slot word or a row."""
+        assert map_cm is None or pre_rows is not None, "map_cm: after pre_rows"
 
         def real(r):
             return row_ok(r) if row_ok is not None else r < rows
@@ -324,12 +346,22 @@ def make_ring_gemm1(
             sc_rows.append(
                 (fx.Int32(nw * qr) + wave, r, chunk - r * fx.Int32(sc_chunks))
             )
-        words = [srcmap[slot(r)] & fx.Int32(0xFFFFFF) for _d, r, _o in a_rows]
-        words += [
-            srcmap[slot((r < fx.Int32(bm)).select(r, fx.Int32(bm - 1)))]
-            & fx.Int32(0xFFFFFF)
-            for _c, r, _o in sc_rows
-        ]
+
+        def map_word(index):
+            # The rows a peer has stored since this CTA's last look at the line: a read past the caches.
+            if map_cm is None:
+                return srcmap[index]
+            return fx.Int32(buf_copy_load(srcmap, index, cache_modifier=map_cm))
+
+        def slot_words():
+            return [map_word(slot(r)) & fx.Int32(0xFFFFFF) for _d, r, _o in a_rows] + [
+                map_word(slot((r < fx.Int32(bm)).select(r, fx.Int32(bm - 1))))
+                & fx.Int32(0xFFFFFF)
+                for _c, r, _o in sc_rows
+            ]
+
+        if pre_rows is None:
+            words = slot_words()
 
         blk0 = (
             expert * fx.Int32(2 * inter_dim // 16)
@@ -405,6 +437,9 @@ def make_ring_gemm1(
             return pieces, lambda: box
 
         w_ring = [load_all(load_w(k)) for k in range(pf)]
+        if pre_rows is not None:
+            pre_rows()
+            words = slot_words()
         a_src = [
             (
                 d,
@@ -560,14 +595,32 @@ def make_ring_gemm1(
     return tile
 
 
-def make_ring_gemm2(*, model_dim, inter_dim, bm, bn, nw, pf, nbuf, tile_rows=None):
+def make_ring_gemm2(
+    *,
+    model_dim,
+    inter_dim,
+    bm,
+    bn,
+    nw,
+    pf,
+    nbuf,
+    tile_rows=None,
+    lean2=False,
+    act_rows=None
+):
     """GEMM2 of one unit (``bm`` rows x ``bn`` hidden columns of an m-tile of
     ``tile_rows``, default ``bm``), traced in the kernel.
 
     Returns ``(start, run)``: ``start`` issues the first ``pf`` steps' weight loads
     (they do not depend on GEMM1), ``run`` the rest, each with its weight cache
     policy ``w_cm``. The accumulators are transposed fragments
-    (``p2p_scatter_epilog`` ``acc_t``)."""
+    (``p2p_scatter_epilog`` ``acc_t``). ``lean2`` (the unit of 8 row tiles next to a second CTA on
+    its CU; as make_ring_gemm1's FP8 unit of 8 row tiles): one lane offset for every weight load (the
+    block's offset in the load's scalar offset), the activation operand read at its own MFMAs and the
+    scales in two halves: the same loads, MFMAs and K order with fewer live registers. ``start`` and
+    ``run`` each take their own instance's ``lean2``.
+    ``act_rows`` (as make_ring_gemm1's): ``run`` stages the ``bm`` rows and accumulates the first ``act_rows``
+    only (its result has ``act_rows // 16`` row tiles)."""
     ni = bn // 16 // nw
     assert ni % 2 == 0 and inter_dim % 256 == 0
     ring = _Ring(
@@ -578,6 +631,7 @@ def make_ring_gemm2(*, model_dim, inter_dim, bm, bn, nw, pf, nbuf, tile_rows=Non
         nw=nw,
         pf=pf,
         nbuf=nbuf,
+        **({"act_mr": act_rows // 16} if act_rows else {}),
     )
     kc = inter_dim // 256
     tile_rows = tile_rows or bm
@@ -611,6 +665,14 @@ def make_ring_gemm2(*, model_dim, inter_dim, bm, bn, nw, pf, nbuf, tile_rows=Non
             for p in range(ni // 2)
         ]
         sw_pairs = _w_scale_pairs(ring.kt)
+        if lean2:
+            # The block's (wave-uniform) offset goes in the load's scalar offset and every load indexes by
+            # the lane (= q16 * 16 + l16).
+            w_blk = [(blk0 + fx.Int32(j)) * fx.Int32(inter_dim * 2) for j in range(ni)]
+            sw_blk = [
+                ((blk0 >> fx.Int32(1)) + fx.Int32(p)) * fx.Int32(kc * 64)
+                for p in range(ni // 2)
+            ]
 
         def load_w(k, cm, pairs):
             box = [None] * ni
@@ -618,16 +680,27 @@ def make_ring_gemm2(*, model_dim, inter_dim, bm, bn, nw, pf, nbuf, tile_rows=Non
             for j in range(ni):
 
                 def piece(j=j):
-                    box[j] = _load_w(wbuf, w_unit[j], k * 256, cm)
+                    if lean2:
+                        box[j] = _load_w(wbuf, lane, w_blk[j] + fx.Int32(k * 256), cm)
+                    else:
+                        box[j] = _load_w(wbuf, w_unit[j], k * 256, cm)
 
                 pieces.append(piece)
             if k % 2 == 0:
 
                 def scales():
-                    pairs[k // 2] = [
-                        _load_w(swbuf, sw_unit[p], (k // 2) * 64, 0, 1)
-                        for p in range(ni // 2)
-                    ]
+                    if lean2:
+                        pairs[k // 2] = [
+                            _load_w(
+                                swbuf, lane, sw_blk[p] + fx.Int32((k // 2) * 64), 0, 1
+                            )
+                            for p in range(ni // 2)
+                        ]
+                    else:
+                        pairs[k // 2] = [
+                            _load_w(swbuf, sw_unit[p], (k // 2) * 64, 0, 1)
+                            for p in range(ni // 2)
+                        ]
 
                 pieces.append(scales)
             return pieces, lambda: box
@@ -683,7 +756,7 @@ def make_ring_gemm2(*, model_dim, inter_dim, bm, bn, nw, pf, nbuf, tile_rows=Non
                     )
             rocdl.asyncmark()
 
-        def read_sa(k):
+        def read_sa(k, lo=0, hi=ring.mr):
             return [
                 (
                     _lds_i32(
@@ -694,7 +767,7 @@ def make_ring_gemm2(*, model_dim, inter_dim, bm, bn, nw, pf, nbuf, tile_rows=Non
                     >> (q16 * 8)
                 )
                 & fx.Int32(255)
-                for mi in range(ring.mr)
+                for mi in range(lo, hi)
             ]
 
         def mma(k, mi, c, acc, wk, a, sa):
@@ -714,6 +787,7 @@ def make_ring_gemm2(*, model_dim, inter_dim, bm, bn, nw, pf, nbuf, tile_rows=Non
             read_sa=read_sa,
             mma=mma,
             w_ring=w_ring,
+            **({"a_ahead": False, "sa_halves": True} if lean2 else {}),
         )
 
     return start, run
