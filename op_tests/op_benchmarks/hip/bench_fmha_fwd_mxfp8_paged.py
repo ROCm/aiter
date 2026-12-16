@@ -18,6 +18,8 @@ Use ``--shapes packed`` for single-request TP4 chunks with token-major Q,
 device KV lengths and cu_seqlens_q, including SWA scheduling boundaries.
 Above ``--ref-max``, packed rows report sampled FP64 errors (first, tile
 boundaries and final query); all output elements are checked for finiteness.
+For packed first prefills, ASM is checked against the FP8-rounded probabilities
+used by the kernel. The CSV still reports errors against unrounded FP64 attention.
 
 Every backend sees the same FP8 values (BF16 KV = the FP8 values upcast) and the
 same per-tensor descales, block-table contents and window. Timing: one call per
@@ -39,6 +41,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -223,6 +226,15 @@ def build_shapes(groups):
             )
         )
     if "packed" in groups:
+        for q in (4096, 8192, 12288, 16384):
+            for kv in (q, q + 16384):
+                out.append(
+                    Shape("packed", f"packed q{q} kv{kv} full", hq, hkv, q, [kv], -1)
+                )
+        for kv in (65536, 131072, 131073):
+            out.append(
+                Shape("packed", f"packed q16384 kv{kv} full", hq, hkv, 16384, [kv], -1)
+            )
         for q in (4096, 4334, 4353, 4608, 6144, 6145, 8704, 10240, 12800, 14336, 16384):
             for wl in (-1, 2047):
                 out.append(
@@ -364,8 +376,11 @@ class ShapeData:
         return k5, v5, table
 
     @torch.no_grad()
-    def reference(self, rows=2048, sample=None):
+    def reference(self, rows=2048, sample=None, check_fp8=None):
         """fp64 attention over the dequantized FP8 values; token-major fp32 [B*Sq, Hq, D].
+
+        With check_fp8, validate the first-prefill ASM result in chunks instead
+        of materializing another output. See check_first_prefill_rows.
 
         fp64, not fp32: on gfx1250 (torch 2.11, ROCm SDK 10.1) the fp32/bf16 hipBLASLt
         GEMMs intermittently fault near address 0 when launched shortly after a hipFree
@@ -375,10 +390,13 @@ class ShapeData:
         s = self.s
         qs, ks, vs = s.scales
         g = s.hq // s.hkv
+        flips = 0
         count = s.seqlen_q if sample is None else sample.numel()
-        out = torch.empty(
-            (s.batch * count, s.hq, HEAD_DIM), dtype=torch.float32, device="cuda"
-        )
+        out = None
+        if check_fp8 is None:
+            out = torch.empty(
+                (s.batch * count, s.hq, HEAD_DIM), dtype=torch.float32, device="cuda"
+            )
         for b, n in enumerate(s.kv_lens):
             q = self.q_bhsd[b]
             if sample is not None:
@@ -401,11 +419,49 @@ class ShapeData:
                     qh = q[h * g : (h + 1) * g, r0:r1].double() * qs
                     sc = (qh @ kf[h].T) * SOFTMAX_SCALE
                     sc.masked_fill_(~valid, -float("inf"))
+                    if check_fp8 is not None:
+                        actual = check_fp8[r0:r1, h * g : (h + 1) * g].transpose(0, 1)
+                        flips += check_first_prefill_rows(sc, vf[h], valid, actual)
+                        if flips > 64:
+                            raise AssertionError("too many FP8 rounding outliers")
+                        continue
                     o = torch.softmax(sc, dim=-1) @ vf[h]
                     out[b * count + r0 : b * count + r1, h * g : (h + 1) * g] = (
                         o.transpose(0, 1)
                     )
         return out
+
+
+def check_first_prefill_rows(scores, values, valid, actual):
+    """Vectorized paged_fp8_softmax for aligned first prefills, unit descales."""
+    c = torch.tensor(math.log2(math.e), device=scores.device, dtype=torch.float32)
+    scores = scores.float().double()
+    m = scores.unflatten(-1, (-1, 128)).amax(-1).cummax(-1).values
+    cm = (m * c - 8).float()
+    p = torch.exp2((scores * c - cm.repeat_interleave(128, -1)).float())
+    alpha = torch.exp2(cm - cm[..., -1:]).repeat_interleave(128, -1)
+    den = (p * alpha).sum(-1, keepdim=True)
+    p8 = p.to(FP8)
+    ref = (p8.double() * alpha) @ values / den
+
+    # Match the op test: one adjacent FP8 probability must explain the whole row.
+    bad = ~torch.isclose(actual.double(), ref, atol=0.005, rtol=0.01)
+    rows = bad.any(-1).nonzero().tolist()
+    if len(rows) > 64:
+        raise AssertionError("too many FP8 rounding outliers")
+    for head, row in rows:
+        bits = p8[head, row].view(torch.uint8).short()
+        step = torch.tensor([-1, 1], device=bits.device)
+        alt = (bits[:, None] + step).clamp(0, 126).byte().view(FP8)
+        delta = alt.double() - p8[head, row].double()[:, None]
+        delta *= alpha[head, row, :, None] / den[head, row]
+        cand = ref[head, row] + delta[..., None] * values[:, None]
+        match = torch.isclose(
+            actual[head, row].double(), cand, atol=0.005, rtol=0.01
+        ).all(-1)
+        if not (match & valid[row, :, None]).any():
+            raise AssertionError("unexplained FP8 output error")
+    return len(rows)
 
 
 # --------------------------------------------------------------------------- backends
@@ -800,6 +856,7 @@ def _bench_shape(s, cfgs, args, cus, flush, wr):
         )
         ref = d.reference(sample=sample)
     rows, timed = {}, {}
+    first_prefill = s.group == "packed" and s.kv_lens[0] == s.seqlen_q
     for cfg in cfgs:
         row = {
             "group": s.group,
@@ -840,7 +897,9 @@ def _bench_shape(s, cfgs, args, cus, flush, wr):
                 row["ref_max_abs"], row["ref_mean_abs"], row["ref_bad_frac"] = (
                     diff_stats(out, ref)
                 )
-                if s.group == "packed" and row["ref_bad_frac"]:
+                if first_prefill and cfg.backend == "asm":
+                    d.reference(rows=256, sample=sample, check_fp8=out)
+                elif s.group == "packed" and row["ref_bad_frac"]:
                     raise RuntimeError("packed output outside reference tolerance")
             timed[cfg.name] = t
         except BENCH_ERRORS as e:  # record the failure, keep sweeping

@@ -672,8 +672,8 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     // lengths are invisible to the host, so those calls launch one workgroup per
     // tile, or per causal-mirror pair when the tile count is even and the pairs fill
     // at least three workgroup rounds. Varlen Q launches one workgroup per tile of
-    // the longest sequence (workgroups past a sequence's tiles exit), paired for
-    // sliding windows unless pairing adds a full tile round on Muse TP4.
+    // the longest sequence (workgroups past a sequence's tiles exit). Pair
+    // sliding windows by default and balance causal work on Muse TP4 below.
     const uint64_t cus   = get_num_cu_func();
     const uint64_t pairs = checked_mul_u64(q_heads, batch_u, "workgroups");
     auto rounds          = [&](uint64_t tiles) { return ceil_div_u64(tiles * pairs, cus); };
@@ -716,13 +716,19 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     else if(varlen_q)
     {
         opt |= kOptVarlenQ;
+        const bool muse_tp4 = cus == 256 && batch == 1 && q_heads == 32 && kv_heads == 4 &&
+                              q_len == total_q && q_len <= 16384;
         // Muse TP4 fits eight tiles per head per round. Pairing 2..8 trailing
         // tiles costs two serial tiles instead of one; a singleton is already
         // unpaired. Keep the existing mapping for other shapes and padded grids.
-        const bool muse_swa = cus == 256 && batch == 1 && q_heads == 32 && kv_heads == 4 &&
-                              window_size == 2048 && q_len == total_q && q_len <= 16384;
-        const bool unpair_tail = muse_swa && tiles > 16 && tiles % 16 >= 2 && tiles % 16 <= 8;
-        if(!small_tiles && tiles >= 2 && window_size > 0 && !unpair_tail)
+        const bool unpair_tail = muse_tp4 && window_size == 2048 && tiles > 16 &&
+                                 tiles % 16 >= 2 && tiles % 16 <= 8;
+        // Mirror full rounds to balance the causal triangle without changing
+        // KV order. Only a full 16K chunk amortizes pairing at long prefixes.
+        const bool pair_full = muse_tp4 && window_size == 0 && q_len % 4096 == 0 &&
+                               (q_len == 16384 ? max_seqlen_k <= 131072
+                                               : max_seqlen_k - q_len <= 16384);
+        if(!small_tiles && tiles >= 2 && ((window_size > 0 && !unpair_tail) || pair_full))
         {
             gdx = ceil_div_u64(tiles, 2);
             opt = kOptVarlenQ; // paired: tile x and tiles_b - 1 - x of its sequence

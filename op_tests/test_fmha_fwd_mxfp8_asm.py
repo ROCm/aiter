@@ -780,6 +780,8 @@ PAGED_VARLEN_Q_CASES = [
     (32, 4, 2047, "1300:5000 1300:5000 1300:5000"),
     # Muse TP4: 18 tiles, unpaired SWA with a one-row tail.
     (32, 4, 2047, "4353:5000"),
+    # Full causal mirror pairs: one complete round, no cached prefix.
+    (32, 4, -1, "4096:4096"),
     # first prefills (q == kv), 1-token chunks and windows below 64
     (32, 4, -1, "1:1 256:256 1000:1000 17:5017 1:300"),
     (128, 16, -1, "700:700 1:1 300:2348"),
