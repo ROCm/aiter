@@ -3232,6 +3232,8 @@ def run_head_major(args):
             results.append(check_swa(SWA, h))
             results.append(check_swa(SWA_EDGE, h, gate=True))
             results.append(check_swa(SWA_EDGE, h, window_left=100))
+        # Each row sees just its own token, including pairs that straddle a chunk.
+        results.append(check_swa(SWA_EDGE, 4, window_left=0, gate=True))
         results.append(check_swa(SWA, 4, model=True, scales=MODEL_SCALES, gate=True))
         results.append(
             check_swa(model_contexts(36), 4, model=True, scales=MODEL_SCALES, gate=True)
@@ -3257,6 +3259,12 @@ def run_head_major(args):
             check_gpu_vs_host_output(model_contexts(36), 8, 4, -1, model=True)
         )
         dec = [2047, 2048, 2049, 4100, 9000]
+        # One worker crosses the six-slot refill threshold and wraps across items.
+        results.append(
+            check_verify_vs_decode(
+                [320, 321, 384, 385, 767, 768, 769], 4, -1, MODEL_SCALES, model=True
+            )
+        )
         results.append(check_verify_vs_decode(dec, 4, -1))
         results.append(check_verify_vs_decode(dec, 4, -1, generator="gpu"))
         results.append(check_verify_vs_decode(dec, 4, 2047))
