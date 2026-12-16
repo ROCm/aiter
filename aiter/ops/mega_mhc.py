@@ -766,7 +766,7 @@ def mega_mhc(
             from .flydsl.mhc_post import try_post
 
             fuse_post = (
-                has_post and 16 < t <= 64 and h % 1024 == 0
+                has_post and 0 < t <= 64 and h % 1024 == 0
                 and not any(torch._C._overlaps(residual_out, operand) for operand in (
                     sublayer_out, post_layer_mix, comb_res_mix
                 ))
