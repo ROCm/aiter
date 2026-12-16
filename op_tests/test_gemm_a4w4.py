@@ -1265,20 +1265,8 @@ def check_bpreshuffle_launch_limits():
     # The launches themselves, unsplit (split_k = 1 never reaches the reduce limit):
     # opus_bmm stops in the planner, the raw entry in the generated launcher.
     kid, inst = min((k, i) for k, i in kids.items() if i.kernel_tag == small)
-    for case, shape, match in [
-        ("batch over grid.z", (65537, 1, inst.B_N, 256), grid),
-        ("M tiles over grid.y", (1, 65536 * inst.B_M + 1, inst.B_N, 256), grid),
-        (
-            "B tile over 2 GiB",
-            (
-                1,
-                1,
-                inst.B_N,
-                (2**31 - 1) // max(inst.B_M, inst.B_N) * 2 // 256 * 256 + 256,
-            ),
-            span,
-        ),
-    ]:
+
+    def check_case(case, shape, match):
         xq, wq, y, xs, ws = operands(*shape)
         rejected(
             match,
@@ -1304,7 +1292,22 @@ def check_bpreshuffle_launch_limits():
             ),
             y,
         )
-        del xq, wq, y, xs, ws
+
+    for case, shape, match in [
+        ("batch over grid.z", (65537, 1, inst.B_N, 256), grid),
+        ("M tiles over grid.y", (1, 65536 * inst.B_M + 1, inst.B_N, 256), grid),
+        (
+            "B tile over 2 GiB",
+            (
+                1,
+                1,
+                inst.B_N,
+                (2**31 - 1) // max(inst.B_M, inst.B_N) * 2 // 256 * 256 + 256,
+            ),
+            span,
+        ),
+    ]:
+        check_case(case, shape, match)
     aiter.logger.info("opus a4w4 bpreshuffle launch limits: rejected before launch")
 
 
