@@ -447,6 +447,12 @@ def make_gemm_a16w16_gfx950_param(
     )
 
 
+def tile_grid(param: GemmA16W16Gfx950Param):
+    """Whether the grid is (n tiles, m tiles, splits) instead of (tiles, splits):
+    split-K and slice-K kernels without group_m."""
+    return param.group_m <= 0 and (param.split_k > 1 or param.k_waves > 1)
+
+
 def make_gemm_a16w16_gfx950_kernel_name(param: GemmA16W16Gfx950Param):
     dtype_str = "fp16" if param.in_dtype_id == GEMM_A16W16_DTYPE_FP16 else "bf16"
     # "_fp32c" (fp32 C shuffle) changes FlyDSL's disk-cache key, which ignores
@@ -672,12 +678,13 @@ def gemm_a16w16_gfx950_kernel(
         if const_expr(param.out_dtype_id == GEMM_A16W16_DTYPE_FP32)
         else elem_dtype
     )
-    m, n, k, working_k = load_kernargs_up_front(
-        (a, b, out)
-        + ((semaphore, workspace) if const_expr(param.split_k > 1) else ())
-        + ((bias,) if const_expr(param.has_bias) else ()),
-        (m, n, k, working_k),
-    )
+    if const_expr(is_split_k or is_slice_k):
+        m, n, k, working_k = load_kernargs_up_front(
+            (a, b, out)
+            + ((semaphore, workspace) if const_expr(is_split_k) else ())
+            + ((bias,) if const_expr(param.has_bias) else ()),
+            (m, n, k, working_k),
+        )
     tid = fx.thread_idx.x
     threads_per_k_slice = param.m_waves * param.n_waves * GFX950_WAVE_SIZE
     tid_in_k_slice = tid % threads_per_k_slice
@@ -690,7 +697,7 @@ def gemm_a16w16_gfx950_kernel(
         GROUP_M=param.group_m,
         GROUP_M_ON_ALL_GRIDS=True,
     )
-    if const_expr(param.group_m <= 0):
+    if const_expr(tile_grid(param)):
         # Grid (n tiles, m tiles, splits): the same dispatch order as the linear
         # tile id, without dividing it by num_pid_n.
         bid_n = fx.block_idx.x
@@ -986,20 +993,22 @@ def gemm_a16w16_gfx950_kernel(
                 add_k_slice_partial()
             gpu.barrier()
 
-    def store_c_tile_to_lds():
+    def store_c_tile_to_lds(barrier=False):
         frag_C_out = fx.make_fragment_like(frag_C, global_output_dtype)
         frag_C_out.store(frag_C.load().to(global_output_dtype))
+        if const_expr(barrier):
+            gpu.barrier()
         for i in range_constexpr(fx.size(frag_C_out.shape).unpack()):
             row = fx.get_scalar(thr_mma_cRow[i])
             col = fx.get_scalar(thr_mma_cCol[i])
             sC_write[row, col] = frag_C_out[i]
 
-    def store_c_tile_to_global():
+    def store_c_tile_to_global(barrier=False):
         if const_expr(is_slice_k):
             if k_wave_idx == 0:
                 store_c_tile_to_lds()
         else:
-            store_c_tile_to_lds()
+            store_c_tile_to_lds(barrier)
         gpu.barrier()
         cshuffle_r2g_x_threads = block_n // cshuffle_r2g_vec_size
         cshuffle_vectors = block_m * block_n // cshuffle_r2g_vec_size
@@ -1234,9 +1243,7 @@ def gemm_a16w16_gfx950_kernel(
                 reduce_tile()
             store_c_tile_to_global()
     else:
-        if const_expr(not is_slice_k):
-            gpu.barrier()
-        store_c_tile_to_global()
+        store_c_tile_to_global(barrier=not is_slice_k)
 
 
 @flyc.kernel
@@ -1279,12 +1286,12 @@ def gemm_a16w16_hti_gfx950_kernel(
         if const_expr(param.out_dtype_id == GEMM_A16W16_DTYPE_FP32)
         else elem_dtype
     )
-    m, n, k, working_k = load_kernargs_up_front(
-        (a, b, out)
-        + ((semaphore, workspace) if const_expr(param.split_k > 1) else ())
-        + ((bias,) if const_expr(param.has_bias) else ()),
-        (m, n, k, working_k),
-    )
+    if const_expr(is_split_k):
+        m, n, k, working_k = load_kernargs_up_front(
+            (a, b, out, semaphore, workspace)
+            + ((bias,) if const_expr(param.has_bias) else ()),
+            (m, n, k, working_k),
+        )
     tid = fx.thread_idx.x
     wid = tid // GFX950_WAVE_SIZE
     num_pid_m = (m + block_m - 1) // block_m
@@ -1292,7 +1299,7 @@ def gemm_a16w16_hti_gfx950_kernel(
     block_swizzle = BlockSwizzle(
         NUM_XCDS=8, NUM_PIDS_THRESHOLD=256, GROUP_M=param.group_m
     )
-    if const_expr(param.group_m <= 0):
+    if const_expr(tile_grid(param)):
         # Grid (n tiles, m tiles, splits): the same dispatch order as the linear
         # tile id, without dividing it by num_pid_n.
         bid_n = fx.block_idx.x
@@ -1538,8 +1545,8 @@ def gemm_a16w16_hti_gfx950_kernel(
     c10 = make_c_fragment(1, 0)
     c11 = make_c_fragment(1, 1)
 
-    def init_c_fragment(frag, n_part, with_bias):
-        if const_expr(param.has_bias and with_bias):
+    def init_c_fragment(frag, n_part):
+        if const_expr(param.has_bias):
             for i in range_constexpr(fx.size(frag.shape).unpack()):
                 col_idx = fx.get_scalar(thr_mma_cCol[i])
                 global_n_idx = block_n_offset + n_part * half_block_n + col_idx
@@ -1548,11 +1555,29 @@ def gemm_a16w16_hti_gfx950_kernel(
         else:
             frag.fill(0.0)
 
-    # Split-K adds the bias once, when the partials are reduced.
-    init_c_fragment(c00, 0, not is_split_k)
-    init_c_fragment(c01, 1, not is_split_k)
-    init_c_fragment(c10, 0, not is_split_k)
-    init_c_fragment(c11, 1, not is_split_k)
+    if const_expr(is_split_k):
+        c00.fill(0.0)
+        c01.fill(0.0)
+        c10.fill(0.0)
+        c11.fill(0.0)
+    elif const_expr(param.has_bias):
+        for i in range_constexpr(fx.size(c00.shape).unpack()):
+            col_idx = fx.get_scalar(thr_mma_cCol[i])
+            global_n0_idx = block_n_offset + col_idx
+            global_n1_idx = global_n0_idx + half_block_n
+            safe_global_n0_idx = (global_n0_idx < n).select(global_n0_idx, 0)
+            safe_global_n1_idx = (global_n1_idx < n).select(global_n1_idx, 0)
+            bias0 = bias_buf[safe_global_n0_idx].to(fx.Float32)
+            bias1 = bias_buf[safe_global_n1_idx].to(fx.Float32)
+            c00[i] = bias0
+            c01[i] = bias1
+            c10[i] = bias0
+            c11[i] = bias1
+    else:
+        c00.fill(0.0)
+        c01.fill(0.0)
+        c10.fill(0.0)
+        c11.fill(0.0)
 
     async_load_b_to_lds(0, 0, 0)
     async_load_a_to_lds(0, 0, 0)
@@ -1676,10 +1701,10 @@ def gemm_a16w16_hti_gfx950_kernel(
         group = fx.size(c00.shape).unpack() // 4
         store_partial((c00, c01, c10, c11))
         if splitk_reduction.arrive():
-            accumulate(c00, 0, lambda: init_c_fragment(c00, 0, True))
-            accumulate(c01, group, lambda: init_c_fragment(c01, 1, True))
-            accumulate(c10, 2 * group, lambda: init_c_fragment(c10, 0, True))
-            accumulate(c11, 3 * group, lambda: init_c_fragment(c11, 1, True))
+            accumulate(c00, 0, lambda: init_c_fragment(c00, 0))
+            accumulate(c01, group, lambda: init_c_fragment(c01, 1))
+            accumulate(c10, 2 * group, lambda: init_c_fragment(c10, 0))
+            accumulate(c11, 3 * group, lambda: init_c_fragment(c11, 1))
             store_half_tile_to_lds(0, 0, c00)
             store_half_tile_to_lds(0, 1, c01)
             store_half_tile_to_lds(1, 0, c10)
@@ -1777,7 +1802,7 @@ def gemm_a16w16_gfx950(
     ).launch(
         grid=(
             (num_pid_n, num_pid_m, split_k)
-            if const_expr(param.group_m <= 0)
+            if const_expr(tile_grid(param))
             else (num_pid_m * num_pid_n, split_k, 1)
         ),
         block=(param.block_threads, 1, 1),
@@ -2111,7 +2136,9 @@ def gemm_a16w16(
         else:
             workspace_arg = cached[1]
     else:
-        workspace_arg = out_arg
+        # Unused without split-K. Slice-K kernels load their arguments up front,
+        # aligned by a tensor view here.
+        workspace_arg = out_arg if param.k_waves > 1 else semaphore
     _run_compiled(
         gemm_a16w16_gfx950,
         out_arg,
