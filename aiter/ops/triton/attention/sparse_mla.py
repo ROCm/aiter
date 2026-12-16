@@ -897,7 +897,9 @@ def sparse_mla_fwd(
                 )
             )
         ):
-            raise NotImplementedError("unsupported gfx1250-strict packed sparse MLA options")
+            raise NotImplementedError(
+                "unsupported gfx1250-strict packed sparse MLA options"
+            )
         from aiter.ops.triton._triton_kernels.attention.gfx1250_fp8_sparse_mla import (
             forward,
         )
