@@ -824,7 +824,7 @@ def _mla_sparse_prefill_native(
                 out = torch.empty_like(q)
             splits = 1
             if num_kv_splits is None and q.size(2) % 256 == 0 and q.size(0) <= 32:
-                splits = 16 if q.size(0) <= 8 else 4
+                splits = 32 if q.size(0) == 1 else (16 if q.size(0) <= 8 else 4)
             partials = attn_sink.new_empty((*q.shape[:2], splits, q.size(2) + 4)) if splits > 1 else attn_sink
             _run_compiled(
                 build_sparse_mla(q.device.index, q.size(2), splits), q, unified_kv,
