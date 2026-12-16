@@ -1295,8 +1295,12 @@ def test_tuned_opus_fast_path_routing_and_meta_fallback(monkeypatch):
     assert fast.call_count == 2 and pub.call_count == 0
 
     # Non-contiguous out= or bias falls back to public _opus_launch.
-    tuned.opus_gemm(x, w, 12, config=cfg, out=torch.empty((6, 4), dtype=torch.bfloat16).t())
-    tuned.opus_gemm(x, w, 12, bias=torch.empty((12,), dtype=torch.bfloat16)[::2], config=cfg)
+    tuned.opus_gemm(
+        x, w, 12, config=cfg, out=torch.empty((6, 4), dtype=torch.bfloat16).t()
+    )
+    tuned.opus_gemm(
+        x, w, 12, bias=torch.empty((12,), dtype=torch.bfloat16)[::2], config=cfg
+    )
     assert fast.call_count == 2 and pub.call_count == 2
 
     # Monkeypatched _opus_launch bypasses _opus_launch_resolved.
