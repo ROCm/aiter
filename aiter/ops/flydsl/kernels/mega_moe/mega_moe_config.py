@@ -3060,6 +3060,8 @@ def _tune_a4w4_small(
         return _tune_a4w4_v4_pro_small(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_small(config, bucket)
+    if layout == M31_EP8_LAYOUT:
+        return _with_bucket_knobs(config, _M31_EP8_A4W4_SMALL_KNOBS.get(bucket))
     return config
 
 
@@ -3312,6 +3314,20 @@ _M31_A8W4_SMALL_KNOBS = {
         # 64-row shared m-tiles: the 128-row tile's kernel spills registers here.
         512: {"fused_stage1": {"shared_tile": (64, 64, 128)}},
     },
+}
+# Per-bucket small-input knobs of EP8 MiniMax-M3.1 A4W4 on top of _tune_m31_ep8_small, rank-local as
+# _M31_A8W4_SMALL_KNOBS: the combine's flag order, GEMM1 following the cached weights and, from 64 rows a rank, the
+# expert order 7. Measured on gfx950 (8 rows a request, uniform and hot-expert routes): 1.01x at 8 .. 32 rows a
+# rank, 1.02-1.09x at 64 .. 256.
+_M31_EP8_A4W4_SMALL_KNOBS = {
+    bucket: {
+        "fused_stage1": {
+            "g1_cache_follow": True,
+            **({"en_order": 7} if bucket >= 64 else {}),
+        },
+        "fused_stage2": {"comb_flag_first": True},
+    }
+    for bucket in (8, 16, 32, 64, 128, 256)
 }
 # The shared GEMM1 unit map (FusedStage1Knobs.sh_g1_map) of the 256-token bucket at the 256-token capacity.
 _M31_SH_G1_MAP = {M31_EP4_LAYOUT: 2, M31_EP8_LAYOUT: 1}
