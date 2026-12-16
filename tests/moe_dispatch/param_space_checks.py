@@ -757,7 +757,8 @@ def _legacy_mxmoe(tuner, info, call):
     names = ("token", "model_dim", "inter_dim", "expert", "topk", "act_type", "dtype")
     names += ("q_dtype_a", "q_dtype_w", "q_type", "use_g1u1", "doweight_stage1")
     row = {k: str(v) for k, v in zip(names, info[2:])}
-    tune = sys.modules[type(tuner).__module__]
+    import csrc.ck_gemm_moe_2stages_codegen.gemm_moe_tune as tune
+
     mxmoe = _mxmoe_tuner(tune)
     if mxmoe._unsupported_row_reason(row) is not None:
         return set()
