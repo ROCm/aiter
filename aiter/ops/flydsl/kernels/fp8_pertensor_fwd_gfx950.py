@@ -26,7 +26,7 @@ Design:
 
   * one workgroup is 4 waves, 64 or 128 query rows (``block_m``) of one (batch, head);
     a wave owns 16 or 32 rows;
-  * for each tile of 128 keys, the K and V rows go to LDS by async DMA (one buffer
+  * for each tile of 64 or 128 keys, the K and V rows go to LDS by async DMA (one buffer
     each), overlapped with the compute: V(t) lands during QK(t), K(t + 1) during the
     softmax and PV(t);
   * S^T = K Q^T and O^T = V^T P^T with the f8f6f4 MFMA (unit scales), 16x16x128 for 16
@@ -50,12 +50,14 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
+from .tensor_shim import ptr_buf_tensor
+
 LOG2E = math.log2(math.e)
 LN2 = math.log(2.0)
 WAVE = 64
 NUM_WAVES = 4
 THREADS = NUM_WAVES * WAVE
-BLOCK_N = 128
+DEFAULT_BLOCK_N = 128
 # v_mfma_scale_f32_16x16x128_f8f6f4 and v_mfma_scale_f32_32x32x64_f8f6f4: a lane feeds
 # LANE_K bytes of A and of B. With fp8 operands one wave does 2390 MAC/ns with either
 # and 1170 with v_mfma_f32_16x16x32_fp8_fp8.
@@ -70,16 +72,21 @@ P_SHIFT = 8
 LDS_BYTES = 160 * 1024  # of a workgroup on gfx950
 # Dropout: the random bytes of a key tile for the 64 query rows of a workgroup, as rows
 # of 16 bytes (16 query rows) for the transposed read.
-RNG_BYTES = (THREADS // 4) * BLOCK_N
+RNG_BYTES = (THREADS // 4) * DEFAULT_BLOCK_N
 
 
-def lds_bytes(head_dim: int, head_dim_v: int, dropout: bool = False) -> int:
+def lds_bytes(
+    head_dim: int,
+    head_dim_v: int,
+    dropout: bool = False,
+    block_n: int = DEFAULT_BLOCK_N,
+) -> int:
     """LDS of a workgroup: the K and V rows of a key tile, in whole DMA loads (a load
     is one 16-byte chunk for each thread), and the dropout bytes."""
 
     def rows(dim):
         chunks = (dim + VEC - 1) // VEC
-        return (BLOCK_N * chunks + THREADS - 1) // THREADS * THREADS * VEC
+        return (block_n * chunks + THREADS - 1) // THREADS * THREADS * VEC
 
     return rows(head_dim) + rows(head_dim_v) + (RNG_BYTES if dropout else 0)
 
@@ -105,6 +112,7 @@ def build_fp8_pertensor_fwd(
     dropout: bool = False,
     has_randval: bool = False,
     softsign: bool = False,
+    buffer_kv: bool = False,
 ):
     """Launcher of the kernel for one configuration.
 
@@ -133,6 +141,13 @@ def build_fp8_pertensor_fwd(
     assert masked or not sink_tokens
     assert dropout or not has_randval
     PAGED = page_size > 0
+    if buffer_kv:
+        assert (
+            not PAGED and not dropout and block_m == 128 and D == DV and D in (128, 256)
+        )
+    # With 32 query rows per wave the PV MFMA consumes 64 keys. One
+    # such step halves the live scores and the LDS footprint at HD256.
+    BLOCK_N = 64 if buffer_kv and D == 256 else DEFAULT_BLOCK_N
     # A key tile is inside one page: one block-table entry for a tile.
     PAGE_TILE = PAGED and page_size % BLOCK_N == 0
     M = block_m // NUM_WAVES  # query rows of a wave, and keys of an S^T tile
@@ -164,7 +179,7 @@ def build_fp8_pertensor_fwd(
     SOFT_CAP = logits_soft_cap > 0.0
     # Dropout: a pair of waves (32 query rows) shares its Philox outputs in LDS.
     assert M == 16 or not dropout
-    assert lds_bytes(D, DV, dropout) <= LDS_BYTES
+    assert lds_bytes(D, DV, dropout, BLOCK_N) <= LDS_BYTES
 
     def swz(x, period):
         """XOR key of LDS row x (x < period, period > 1): x rotated left by one bit."""
@@ -289,7 +304,10 @@ def build_fp8_pertensor_fwd(
         if const_expr(dropout):
             rng_lds = lds.rng.ptr
 
-        dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.GlobalLoadAsyncLDS128b(), fp8)
+        if const_expr(buffer_kv):
+            dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), fp8)
+        else:
+            dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.GlobalLoadAsyncLDS128b(), fp8)
 
         def lds_load(base, off, n):
             return Vec(fx.make_view(base + fx.Int32(off), fx.make_layout(n, 1)).load())
@@ -496,6 +514,15 @@ def build_fp8_pertensor_fwd(
                         + batch64 * fx.Int64(s_batch)
                         + fx.Int64(k_beg) * fx.Int64(s_tok)
                     )
+                if const_expr(buffer_kv):
+                    # A per-head descriptor zero-fills the tail of each
+                    # sequence. The tile offset is common to all lanes.
+                    view = ptr_buf_tensor(
+                        seq,
+                        fp8,
+                        unit_elems=VEC,
+                        num_records_bytes=fx.Int32(kv_len * s_tok),
+                    )
                 out = []
                 for i in range_constexpr(loads):
                     c = tid + i * THREADS
@@ -503,12 +530,19 @@ def build_fp8_pertensor_fwd(
                     slot = c % chunks
                     if const_expr(period > 1):
                         slot = slot ^ swz(r % period, period)
-                    col = slot * VEC
-                    if const_expr(dim % VEC != 0):
-                        col = imin(col, fx.Int32(dim - VEC))
-                    # A chunk after the tile (the last thread loads) repeats its last row.
-                    r = imin(r, fx.Int32(BLOCK_N - 1))
-                    out.append((r, seq + fx.Int64(col) + fx.Int64(r) * fx.Int64(s_tok)))
+                    if const_expr(buffer_kv):
+                        out.append(
+                            (r, fx.slice(view, (r * (s_tok // VEC) + slot, None)))
+                        )
+                    else:
+                        col = slot * VEC
+                        if const_expr(dim % VEC != 0):
+                            col = imin(col, fx.Int32(dim - VEC))
+                        # A chunk after the tile repeats its last row.
+                        r = imin(r, fx.Int32(BLOCK_N - 1))
+                        out.append(
+                            (r, seq + fx.Int64(col) + fx.Int64(r) * fx.Int64(s_tok))
+                        )
                 return s_tok, s_batch, out
 
             def tile_key(r, kv0, whole):
@@ -545,18 +579,21 @@ def build_fp8_pertensor_fwd(
                 s_tok, _, chunks = plan
                 for i in range_constexpr(len(chunks)):
                     r, row_addr = chunks[i]
-                    key = tile_key(r, kv0, whole)
-                    addr = row_addr + fx.Int64(key) * fx.Int64(s_tok)
-                    if const_expr(PAGED):
-                        addr = addr + pages[i]
-                    src = fx.make_view(
-                        gptr(addr, fx.Int64(0), fp8, 1), fx.make_layout(VEC, 1)
-                    )
                     dst = fx.make_view(
                         lds_buf + fx.Int32((wave_u * WAVE + i * THREADS) * VEC),
                         fx.make_layout(VEC, 1),
                     )
-                    fx.copy_atom_call(dma_atom, src, dst)
+                    if const_expr(buffer_kv):
+                        fx.copy(dma_atom, row_addr, dst, soffset=fx.Int32(kv0 * s_tok))
+                    else:
+                        key = tile_key(r, kv0, whole)
+                        addr = row_addr + fx.Int64(key) * fx.Int64(s_tok)
+                        if const_expr(PAGED):
+                            addr = addr + pages[i]
+                        src = fx.make_view(
+                            gptr(addr, fx.Int64(0), fp8, 1), fx.make_layout(VEC, 1)
+                        )
+                        fx.copy_atom_call(dma_atom, src, dst)
                 # Raw rocdl op: FlyDSL 0.5.5 has no stable API to mark a group of LDS DMA;
                 # wait_asyncmark(n) waits for all the groups but the last n.
                 rocdl.asyncmark()

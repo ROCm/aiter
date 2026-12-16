@@ -32,7 +32,7 @@ import torch
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
-from .tensor_shim import torch_to_fx_dtype
+from .tensor_shim import ptr_buf_tensor, torch_to_fx_dtype
 
 LOG2E = math.log2(math.e)
 LN2 = math.log(2.0)
@@ -65,8 +65,11 @@ def build_varlen_fwd(
     page_size: int = 0,
     dropout_p: float = 0.0,
     store_rand: bool = False,
+    long_prefill: bool = False,
 ):
     """Specialize the arithmetic and memory layout, keeping lengths dynamic."""
+    if long_prefill:
+        assert not page_size and head_dim == head_dim_v and head_dim in (128, 256)
     GROUP = num_heads // num_kv_heads
     elem = torch_to_fx_dtype(dtype)
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -108,12 +111,18 @@ def build_varlen_fwd(
     SCALE_LOG2E = softmax_scale * LOG2E
     RAND_WORDS = BLOCK_M * BLOCK_N // 4 if dropout_p else 0
 
-    def swz(x, period):
-        """XOR key of an LDS row, rotated left by one bit."""
+    # Rotate K's four bank-select bits right by one for the 32-chunk rows
+    # of the long HD256 kernel. The transposed V read has its own layout.
+    K_ROT = 3 if long_prefill and D == 256 else 1
+
+    def swz(x, period, rot=1):
+        """XOR key of an LDS row, rotated left by rot bits."""
         bits = period.bit_length() - 1
         if isinstance(x, int):
-            return ((x << 1) | (x >> (bits - 1))) & (period - 1)
-        return ((x << fx.Int32(1)) | (x >> fx.Int32(bits - 1))) & fx.Int32(period - 1)
+            return ((x << rot) | (x >> (bits - rot))) & (period - 1)
+        return ((x << fx.Int32(rot)) | (x >> fx.Int32(bits - rot))) & fx.Int32(
+            period - 1
+        )
 
     # LDS DMA lands lane i of a wave at base + 16 * i, so K / V rows are unpadded:
     # 16-byte chunk s of row r holds global chunk s ^ swz(r % SWZ). The rotation keeps
@@ -200,7 +209,10 @@ def build_varlen_fwd(
         k_lds = lds.k.ptr
         v_lds = lds.v.ptr
 
-        dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.GlobalLoadAsyncLDS128b(), elem)
+        if const_expr(long_prefill):
+            dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), elem)
+        else:
+            dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.GlobalLoadAsyncLDS128b(), elem)
 
         def lds_load(base, off, n):
             return Vec(fx.make_view(base + fx.Int32(off), fx.make_layout(n, 1)).load())
@@ -354,11 +366,30 @@ def build_varlen_fwd(
 
             kv_head64 = fx.Int64(kv_head)
 
+            def kv_source(base, s_tok, s_head):
+                if const_expr(long_prefill):
+                    # Rebase once per sequence and head. Each DMA then needs
+                    # only a 32-bit lane offset and a shared tile offset.
+                    start = fx.Int64(k_beg) * fx.Int64(s_tok) + kv_head64 * fx.Int64(
+                        s_head
+                    )
+                    return ptr_buf_tensor(
+                        base + start * 2,
+                        elem,
+                        unit_elems=VEC,
+                        num_records_bytes=fx.Int32(kv_len * s_tok * 2),
+                    )
+                return base
+
+            k_src = kv_source(k_base, k_s_tok, k_s_head)
+            v_src = kv_source(v_base, v_s_tok, v_s_head)
+
             def issue_kv(lds_buf, base, s_tok, s_head, kv0, is_k):
-                """Async DMA of one K or V tile into LDS. Rows past kv_len repeat the last
-                key: finite data, which the mask and P = 0 discard."""
+                """Async DMA into LDS. The buffer bounds zero-fill rows past
+                kv_len. Global loads repeat the last valid row instead."""
                 chunks = K_CHUNKS if is_k else V_CHUNKS
                 period = K_SWZ if is_k else V_SWZ
+                rot = K_ROT if is_k else 1
                 width = head_dim if is_k else head_dim_v
                 # Each tile lies in one page since BLOCK_N divides page_size.
                 if const_expr(page_size > 0):
@@ -372,24 +403,31 @@ def build_varlen_fwd(
                 for i in range_constexpr(K_LOADS if is_k else V_LOADS):
                     c = tid + i * THREADS
                     r = c // chunks
-                    key = imax(imin(kv0 + r, kv_len - 1), fx.Int32(0))
-                    col = ((c % chunks) ^ swz(r % period, period)) * VEC
-                    if const_expr(width < chunks * VEC):
-                        col = imin(col, fx.Int32(width - VEC))
-                    if const_expr(page_size > 0):
-                        off = page_offset + fx.Int64(key % page_size) * fx.Int64(s_tok)
-                    else:
-                        off = fx.Int64(k_beg + key) * fx.Int64(s_tok)
-                    off = off + kv_head64 * fx.Int64(s_head)
-                    src = fx.make_view(
-                        gptr(base, off + fx.Int64(col), elem, 16),
-                        fx.make_layout(VEC, 1),
-                    )
+                    slot = (c % chunks) ^ swz(r % period, period, rot)
                     dst = fx.make_view(
                         lds_buf + fx.Int32((wave_u * WAVE + i * THREADS) * VEC),
                         fx.make_layout(VEC, 1),
                     )
-                    fx.copy_atom_call(dma_atom, src, dst)
+                    if const_expr(long_prefill):
+                        src = fx.slice(base, (r * (s_tok // VEC) + slot, None))
+                        fx.copy(dma_atom, src, dst, soffset=fx.Int32(kv0 * s_tok))
+                    else:
+                        key = imax(imin(kv0 + r, kv_len - 1), fx.Int32(0))
+                        col = slot * VEC
+                        if const_expr(width < chunks * VEC):
+                            col = imin(col, fx.Int32(width - VEC))
+                        if const_expr(page_size > 0):
+                            off = page_offset + fx.Int64(key % page_size) * fx.Int64(
+                                s_tok
+                            )
+                        else:
+                            off = fx.Int64(k_beg + key) * fx.Int64(s_tok)
+                        off = off + kv_head64 * fx.Int64(s_head)
+                        src = fx.make_view(
+                            gptr(base, off + fx.Int64(col), elem, 16),
+                            fx.make_layout(VEC, 1),
+                        )
+                        fx.copy_atom_call(dma_atom, src, dst)
                 # Raw rocdl op: FlyDSL 0.5.5 has no stable wrapper for tracking LDS DMA
                 # completion; wait_asyncmark(n) waits for all but the last n groups.
                 rocdl.asyncmark()
@@ -402,7 +440,7 @@ def build_varlen_fwd(
 
             # K read: the lane's n elements at head-dim offset o + h*n of row lm + b*M sit in
             # global chunk o/8 + h*n/8 (disjoint bits), XOR swz(row).
-            k_swz = swz(lm % K_SWZ, K_SWZ)
+            k_swz = swz(lm % K_SWZ, K_SWZ, K_ROT)
 
             def k_off(o, n):
                 if const_expr(n == VEC):
@@ -445,7 +483,7 @@ def build_varlen_fwd(
             if n_tiles > 0:
                 issue_kv(
                     k_lds,
-                    k_base,
+                    k_src,
                     k_s_tok,
                     k_s_head,
                     tile_at(fx.Int32(0)) * BLOCK_N,
@@ -520,7 +558,7 @@ def build_varlen_fwd(
                 # K(t) has landed for every wave, and every wave is done with V(t-1).
                 rocdl.wait_asyncmark(0)
                 wave_barrier()
-                issue_kv(v_lds, v_base, v_s_tok, v_s_head, kv0, False)
+                issue_kv(v_lds, v_src, v_s_tok, v_s_head, kv0, False)
 
                 if const_expr(dropout_p > 0):
                     draw_random(kv0)
@@ -585,9 +623,12 @@ def build_varlen_fwd(
                             xl = vis.select(xl, neg_inf)
                         x.append(fx.Float32(xl))
 
-                # Every wave is done reading K(t): stream K(t+1) under the softmax and PV.
+                # At D256 the scheduler can put s_barrier before the last two
+                # ds_read_b128 waits. Finish reading K(t) before any wave
+                # overwrites it. gpu.barrier() would also drain the V DMA.
+                rocdl.s_waitcnt(lgkmcnt=0)
                 wave_barrier()
-                issue_kv(k_lds, k_base, k_s_tok, k_s_head, kv_next, True)
+                issue_kv(k_lds, k_src, k_s_tok, k_s_head, kv_next, True)
 
                 row_max = x[0]
                 for i in range_constexpr(len(x) - 1):
@@ -596,6 +637,16 @@ def build_varlen_fwd(
                 if const_expr(not SCALE_FIRST):
                     row_max = row_max * c_scale
                 m_new = m_old.maximumf(row_max)
+                if const_expr(long_prefill):
+                    # Keep the previous log2 origin until a weight would
+                    # exceed 2^6. O and the denominator must move together.
+                    # FlyDSL 0.5.5 has no wave-any wrapper for this ballot.
+                    bits = rocdl.ballot(
+                        fx.Int64.ir_type,
+                        fx.as_ir_value(m_new - m_old > fx.Float32(6.0)),
+                    )
+                    update = fx.Int64(bits) != fx.Int64(0)
+                    m_new = fx.Float32(update.select(m_new, m_old))
                 m_use = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
                 alpha = fx.Float32(fx.exp2(m_old - m_use, fastmath="afn"))
 
@@ -605,12 +656,18 @@ def build_varlen_fwd(
                     # 2^(x * scale - m) with one fused multiply-add per score.
                     e = [fx.math.fma(xi, c_scale, f_zero - m_use) for xi in x]
                 p = [fx.Float32(fx.exp2(ei, fastmath="afn")) for ei in e]
-                l_new = l_old * alpha
-                for pi in p:
-                    l_new = l_new + pi
                 # Rescale O here, while V(t) is still landing, not inside the PV MFMA chain.
                 alpha_acc = Vec.from_elements([alpha], fx.Float32).broadcast_to(ACC)
-                o_acc = [o * alpha_acc for o in o_acc]
+                if const_expr(long_prefill):
+                    l_new = l_old
+                    if update:
+                        o_acc = [o * alpha_acc for o in o_acc]
+                        l_new = l_new * alpha
+                else:
+                    o_acc = [o * alpha_acc for o in o_acc]
+                    l_new = l_old * alpha
+                for pi in p:
+                    l_new = l_new + pi
 
                 if const_expr(dropout_p > 0):
                     p = dropout(p, kv0)
