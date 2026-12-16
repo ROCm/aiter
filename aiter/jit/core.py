@@ -2460,9 +2460,51 @@ def compile_ops(
 
         elif ffi_type == "pybind":
             func.arg_checked = False
+            cacheable = gen_func is None
+            bound = None
 
             @functools.wraps(func)
             def wrapper(*args, custom_build_args=None, **kwargs):
+                nonlocal bound
+                if (
+                    bound is not None
+                    and custom_build_args is None
+                    and not AITER_REBUILD
+                    and AITER_LOG_MORE != 2
+                    and __mds.get(_md_name) is bound[0]
+                ):
+                    if not develop:
+                        return bound[1](*args, **kwargs)
+                    if __mds.get("module_aiter_core") is bound[2]:
+                        (
+                            _mod,
+                            op,
+                            _core,
+                            set_stream,
+                            convert,
+                            tensor_cls,
+                            raw_stream,
+                            current_device,
+                        ) = bound
+                        args = [
+                            (
+                                convert(a)
+                                if type(a) is tensor_cls or isinstance(a, tensor_cls)
+                                else (
+                                    _develop_arg(a, convert, tensor_cls)
+                                    if isinstance(a, (list, tuple))
+                                    else a
+                                )
+                            )
+                            for a in args
+                        ]
+                        if kwargs:
+                            kwargs = {
+                                k: _develop_arg(v, convert, tensor_cls)
+                                for k, v in kwargs.items()
+                            }
+                        set_stream(raw_stream(current_device()))
+                        return op(*args, **kwargs)
 
                 if custom_build_args is None:
                     custom_build_args = {}
@@ -2747,6 +2789,19 @@ def compile_ops(
                         }
 
                     module._set_current_hip_stream(raw_stream(current_device()))
+                    if cacheable and not custom_build_args and func.arg_checked:
+                        bound = (
+                            module,
+                            op,
+                            core_mod,
+                            module._set_current_hip_stream,
+                            convert,
+                            tensor_cls,
+                            raw_stream,
+                            current_device,
+                        )
+                elif cacheable and not custom_build_args and func.arg_checked:
+                    bound = (module, op)
                 return op(*args, **kwargs)
 
             @torch_compile_guard(
