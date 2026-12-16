@@ -5336,7 +5336,7 @@ struct LamportState
                                row_packs / kLamportWaveSize <= num_cus / kLamportXcds;
         const int num_blocks = (int)(xcd ? kLamportXcds * (row_packs / kLamportWaveSize)
                                          : num_packs / kLamportWaveSize);
-#define LAUNCH_LAMPORT_RMS_ONE_SHOT(NGPUS, XCD, GEMMA)                                             \
+#define LAUNCH_LAMPORT_RMS_ONE_SHOT_KERNEL(NGPUS, XCD, GEMMA)                                      \
     lamportAllReduceRMSNormWaveSplit<T, NGPUS, XCD, GEMMA>                                         \
         <<<num_blocks, NGPUS * kLamportWaveSize, 0, stream>>>(input,                               \
                                                               residual,                            \
@@ -5351,31 +5351,31 @@ struct LamportState
                                                               (int)row_packs,                      \
                                                               (int)rows,                           \
                                                               eps)
-#define LAUNCH_LAMPORT_RMS(NGPUS)                                \
-    case NGPUS:                                                  \
-        if(xcd)                                                  \
-        {                                                        \
-            if(gemma_norm)                                       \
-                LAUNCH_LAMPORT_RMS_ONE_SHOT(NGPUS, true, true);  \
-            else                                                 \
-                LAUNCH_LAMPORT_RMS_ONE_SHOT(NGPUS, true, false); \
-        }                                                        \
-        else if(gemma_norm)                                      \
-            LAUNCH_LAMPORT_RMS_ONE_SHOT(NGPUS, false, true);     \
-        else                                                     \
-            LAUNCH_LAMPORT_RMS_ONE_SHOT(NGPUS, false, false);    \
+#define LAUNCH_LAMPORT_RMS_ONE_SHOT(NGPUS)                              \
+    case NGPUS:                                                         \
+        if(xcd)                                                         \
+        {                                                               \
+            if(gemma_norm)                                              \
+                LAUNCH_LAMPORT_RMS_ONE_SHOT_KERNEL(NGPUS, true, true);  \
+            else                                                        \
+                LAUNCH_LAMPORT_RMS_ONE_SHOT_KERNEL(NGPUS, true, false); \
+        }                                                               \
+        else if(gemma_norm)                                             \
+            LAUNCH_LAMPORT_RMS_ONE_SHOT_KERNEL(NGPUS, false, true);     \
+        else                                                            \
+            LAUNCH_LAMPORT_RMS_ONE_SHOT_KERNEL(NGPUS, false, false);    \
         break;
         switch(world_size)
         {
-            LAUNCH_LAMPORT_RMS(2)
-            LAUNCH_LAMPORT_RMS(4)
-            LAUNCH_LAMPORT_RMS(8)
+            LAUNCH_LAMPORT_RMS_ONE_SHOT(2)
+            LAUNCH_LAMPORT_RMS_ONE_SHOT(4)
+            LAUNCH_LAMPORT_RMS_ONE_SHOT(8)
         default:
             throw std::runtime_error("lamport all-reduce supports 2, 4 or 8 ranks, not " +
                                      std::to_string(world_size));
         }
-#undef LAUNCH_LAMPORT_RMS
 #undef LAUNCH_LAMPORT_RMS_ONE_SHOT
+#undef LAUNCH_LAMPORT_RMS_ONE_SHOT_KERNEL
     }
 
     // two-shot all-reduce + residual add + RMSNorm; each rank's chunk must be whole rows of 1
@@ -5408,7 +5408,7 @@ struct LamportState
         if(part == 0)
             return;
         const int num_blocks = (int)(part / kLamportWaveSize);
-#define LAUNCH_LAMPORT_RMS_TWO_SHOT(NGPUS, GEMMA)                               \
+#define LAUNCH_LAMPORT_RMS_TWO_SHOT_KERNEL(NGPUS, GEMMA)                        \
     lamportAllReduceRMSNormTwoShotWaveSplit<T, NGPUS, GEMMA>                    \
         <<<num_blocks, NGPUS * kLamportWaveSize, 0, stream>>>(input,            \
                                                               residual,         \
@@ -5423,24 +5423,24 @@ struct LamportState
                                                               (int)part,        \
                                                               (int)row_packs,   \
                                                               eps)
-#define LAUNCH_LAMPORT_RMS2(NGPUS)                     \
-    case NGPUS:                                        \
-        if(gemma_norm)                                 \
-            LAUNCH_LAMPORT_RMS_TWO_SHOT(NGPUS, true);  \
-        else                                           \
-            LAUNCH_LAMPORT_RMS_TWO_SHOT(NGPUS, false); \
+#define LAUNCH_LAMPORT_RMS_TWO_SHOT(NGPUS)                    \
+    case NGPUS:                                               \
+        if(gemma_norm)                                        \
+            LAUNCH_LAMPORT_RMS_TWO_SHOT_KERNEL(NGPUS, true);  \
+        else                                                  \
+            LAUNCH_LAMPORT_RMS_TWO_SHOT_KERNEL(NGPUS, false); \
         break;
         switch(world_size)
         {
-            LAUNCH_LAMPORT_RMS2(2)
-            LAUNCH_LAMPORT_RMS2(4)
-            LAUNCH_LAMPORT_RMS2(8)
+            LAUNCH_LAMPORT_RMS_TWO_SHOT(2)
+            LAUNCH_LAMPORT_RMS_TWO_SHOT(4)
+            LAUNCH_LAMPORT_RMS_TWO_SHOT(8)
         default:
             throw std::runtime_error("lamport all-reduce supports 2, 4 or 8 ranks, not " +
                                      std::to_string(world_size));
         }
-#undef LAUNCH_LAMPORT_RMS2
 #undef LAUNCH_LAMPORT_RMS_TWO_SHOT
+#undef LAUNCH_LAMPORT_RMS_TWO_SHOT_KERNEL
     }
 
     private:

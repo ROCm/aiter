@@ -201,16 +201,16 @@ void lamportAllReduceAdd(fptr_t _fa,
                          const aiter_tensor_t& other,
                          const aiter_tensor_t& out,
                          int64_t kernel);
-int64_t fused_allreduce_rmsnorm_lamport_kernel(fptr_t _fa, int64_t numel, int64_t hidden);
-void fused_allreduce_rmsnorm_lamport(fptr_t _fa,
-                                     const aiter_tensor_t& inp,
-                                     const aiter_tensor_t& residual,
-                                     const aiter_tensor_t& weight,
-                                     double eps,
-                                     const aiter_tensor_t& out,
-                                     const aiter_tensor_t& residual_out,
-                                     int64_t kernel,
-                                     bool gemma_norm);
+int64_t lamportAllReduceRMSNormKernel(fptr_t _fa, int64_t numel, int64_t hidden);
+void lamportAllReduceRMSNorm(fptr_t _fa,
+                             const aiter_tensor_t& inp,
+                             const aiter_tensor_t& residual,
+                             const aiter_tensor_t& weight,
+                             double eps,
+                             const aiter_tensor_t& out,
+                             const aiter_tensor_t& residual_out,
+                             int64_t kernel,
+                             bool gemma_norm);
 void register_input_buffer(fptr_t _fa,
                            int64_t self_ptr,
                            const std::vector<int64_t>& ipc_handle_ptrs,
