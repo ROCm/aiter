@@ -850,6 +850,11 @@ def test_gfx950_staged_b_capacity_matches_torch(kid, m, k, _gfx950_device):
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
+# fp32 elements one step of _exact_mxscale_case holds (1 GiB), so that an operand
+# past 2 GiB costs its own bytes rather than several fp32 copies of itself.
+_EXACT_CASE_CHUNK = 1 << 28
+
+
 def _exact_mxscale_case(m, n, k, seed, device):
     """Operands whose GEMM is exact in fp32 (signs times powers of two), each in a
     backing buffer with poison behind it: fp8 A, shuffled B, the column-major 1 x 128
@@ -858,24 +863,47 @@ def _exact_mxscale_case(m, n, k, seed, device):
 
     generator = torch.Generator(device=device).manual_seed(seed)
     groups = k // 128
-    x = (torch.randint(0, 2, (m, k), device=device, generator=generator) * 2 - 1).to(
-        torch.float32
-    ) * 0.125
-    w = (torch.randint(0, 2, (n, k), device=device, generator=generator) * 2 - 1).to(
-        torch.float32
-    ) * 0.25
+    fp8 = torch.float8_e4m3fn
+    m_step = max(1, _EXACT_CASE_CHUNK // max(k, n))  # bounds a @ b.T as well
+    n_step = max(128, _EXACT_CASE_CHUNK // k // 128 * 128)
+
+    def signs(out, magnitude, step):
+        for at in range(0, out.shape[0], step):
+            rows = out[at : at + step]
+            bits = torch.randint(
+                0, 2, rows.shape, device=device, generator=generator, dtype=torch.int8
+            )
+            rows.copy_(((bits.float() * 2 - 1) * magnitude).to(fp8))
+
+    def scaled(values, exponents):
+        """fp32 values (rows x K) times 2**exponents (rows x groups), per 128 K."""
+        rows = values.shape[0]
+        scale = torch.exp2(exponents.float())[:, :, None]
+        return (values.float().view(rows, groups, 128) * scale).view(rows, k)
+
+    x_backing = torch.empty((m * k + 4096,), device=device, dtype=fp8)
+    x_backing[m * k :] = torch.full((4096,), 448.0, device=device).to(fp8)
+    x = x_backing[: m * k].view(m, k)
+    signs(x, 0.125, m_step)
+    w = torch.empty((n, k), device=device, dtype=fp8)
+    signs(w, 0.25, n_step)
     a_exp = torch.randint(-1, 2, (m, groups), device=device, generator=generator)
     b_exp = torch.randint(-1, 2, (n // 128, groups), device=device, generator=generator)
-    a_scale = torch.exp2(a_exp.float()).repeat_interleave(128, 1)
-    b_scale = (
-        torch.exp2(b_exp.float()).repeat_interleave(128, 0).repeat_interleave(128, 1)
-    )
-    reference = ((x * a_scale) @ (w * b_scale).T).to(torch.bfloat16)
 
-    x_backing = torch.full((m * k + 4096,), 448.0, device=device).to(
-        torch.float8_e4m3fn
-    )
-    x_backing[: m * k] = x.to(torch.float8_e4m3fn).flatten()
+    reference = torch.empty((m, n), device=device, dtype=torch.bfloat16)
+    for row in range(0, m, m_step):
+        a = scaled(x[row : row + m_step], a_exp[row : row + m_step])
+        for col in range(0, n, n_step):
+            b = scaled(
+                w[col : col + n_step],
+                b_exp[col // 128 : (col + n_step) // 128].repeat_interleave(128, 0),
+            )
+            reference[row : row + m_step, col : col + n_step] = (a @ b.T).to(
+                torch.bfloat16
+            )
+            del b
+        del a
+
     scale_backing = torch.full(
         (m * groups + 4096,), 187, device=device, dtype=torch.uint8
     )
@@ -885,8 +913,8 @@ def _exact_mxscale_case(m, n, k, seed, device):
     )
     y_backing[m * n :] = -7.0
     return (
-        x_backing[: m * k].view(m, k),
-        shuffle_weight(w.to(torch.float8_e4m3fn), layout=(16, 16)),
+        x,
+        shuffle_weight(w, layout=(16, 16)),
         scale_backing[: m * groups],
         (b_exp + 127).to(torch.uint8),
         y_backing[: m * n].view(m, n),
@@ -1035,6 +1063,201 @@ def test_gfx950_m8192_row_runs_y_past_2gib(
     assert calls == [kid], calls
     assert torch.equal(actual, reference), f"M={m}"
     assert (y_backing[m * n :] == -7.0).all().item(), f"M={m} wrote past Y"
+
+
+@pytest.mark.parametrize(
+    "kid,n,k",
+    [
+        (2, 8192, 384),  # 4wave_pin_agpr CO
+        (4, 7168, 384),  # ... grouped-M order
+        (9, 7168, 384),  # b_vgpr CO
+    ],
+)
+def test_gfx950_forced_kid_runs_odd_m_with_y_past_2gib(kid, n, k, _gfx950_device):
+    """OPUS coverage of the M tail and the 64-bit Y tile base together: the kid is
+    named to opus_gemm, so no lookup and no other backend can stand in for it. M is
+    odd and the first such M whose bf16 Y passes 2 GiB."""
+    m = (_INT32_MAX // (2 * n) + 1) | 1
+    assert m % 2 and 2 * m * n > _INT32_MAX
+    x, w, x_scale, w_scale, y, y_backing, reference = _exact_mxscale_case(
+        m, n, k, kid + m, _gfx950_device
+    )
+    actual = opus_gemm(
+        x,
+        w,
+        y,
+        family="a8w8_blockscale_bpreshuffle",
+        layout="bpreshuffle",
+        kid=kid,
+        x_scale=x_scale.view(k // 128, m).T,
+        w_scale=w_scale,
+    )
+    torch.cuda.synchronize(_gfx950_device)
+    assert actual is y
+    assert torch.equal(actual, reference), f"M={m}"
+    assert (y_backing[m * n :] == -7.0).all().item(), f"M={m} wrote past Y"
+
+
+@pytest.mark.parametrize(
+    "kid,row_m,inside,outside,launcher_error",
+    [
+        # The input contract of a kid, apart from the M tail and the size of Y that
+        # every kid runs: N and K on its tile, K within its panels, A (M x K bytes)
+        # and B (N x K bytes) each within 2 GiB, M within max_m where the pipeline
+        # has one, and a split-K workspace within 4 GiB. `inside` is the last shape on the kid's side of one
+        # bound and `outside` the first valid GEMM past it; row_m is the tuned M
+        # both look up, or one for each.
+        pytest.param(
+            0,
+            512,
+            (257, 512, 384),
+            (257, 384, 384),
+            "shape is unsupported by this CO",
+            id="n_off_tile",  # N % 128 == 0, not a multiple of B_N = 256
+        ),
+        pytest.param(
+            3547,
+            512,
+            (257, 128, 768),
+            (257, 128, 384),
+            "shape exceeds this pipeline configuration",
+            id="k_off_tile",  # K % 128 == 0, not a multiple of B_K = 256
+        ),
+        pytest.param(
+            0,
+            512,
+            (257, 256, 16384),
+            (257, 256, 16512),
+            "CO tensor extent exceeds pipeline limits",
+            id="k_past_max_k",
+        ),
+        pytest.param(
+            9,
+            8192,
+            (131071, 7168, 16384),
+            (131072, 7168, 16384),
+            "CO tensor extent exceeds pipeline limits",
+            id="a_past_2gib",  # M * K = 2^31
+        ),
+        pytest.param(
+            9,
+            512,
+            (257, 130816, 16384),
+            (257, 131328, 16384),
+            "CO tensor extent exceeds pipeline limits",
+            id="b_past_2gib",  # N * K > 2^31
+        ),
+        # direct_b sizes its launch for M <= 1024. No tuner emits a row past that,
+        # but a padded-M lookup reads whatever row the table has at the next M.
+        pytest.param(
+            6979,
+            (1024, 2048),
+            (1023, 128, 768),
+            (1025, 128, 768),
+            "shape exceeds this pipeline configuration",
+            id="m_past_max_m",
+        ),
+        # A split-K kid reduces through an fp32 workspace of 4 * split_k * M * N
+        # bytes, which its reducer addresses in 32 bits. Python refuses this one.
+        pytest.param(
+            7991,
+            1024,
+            (1024, 262016, 512),
+            (1024, 262144, 512),
+            "shape exceeds this pipeline configuration",
+            id="splitk_workspace_past_4gib",
+        ),
+    ],
+)
+def test_gfx950_tuned_row_past_opus_input_contract_falls_back(
+    kid,
+    row_m,
+    inside,
+    outside,
+    launcher_error,
+    _gfx950_device,
+    _mxscale_csv,
+    monkeypatch,
+):
+    """A tuned OPUS row whose kid does not take the call's M, N, K, A or B is declined,
+    and the public GEMM runs the FlyDSL BMM instead, exactly. That result is the
+    fallback's: it is not OPUS coverage of the shape, which the kid itself refuses
+    when it is named. One step back inside the bound, the same row runs its kid."""
+    from aiter import dtypes
+    from aiter.ops import gemm_op_a8w8 as op
+    from aiter.ops import opus
+    from aiter.ops.flydsl import batched_gemm_a8w8, mxscale_preshuffle_kernels
+
+    cu_num = torch.cuda.get_device_properties(_gfx950_device).multi_processor_count
+    instance = get_kernel_instance(
+        GFX950, "a8w8_blockscale_bpreshuffle", kid, cu_num=cu_num
+    )
+    assert a8w8_mxscale_bpreshuffle_supports_shape(instance, *inside)
+    assert not a8w8_mxscale_bpreshuffle_supports_shape(instance, *outside)
+
+    calls = []
+    original_opus = opus.opus_gemm
+    original_bmm = batched_gemm_a8w8.run_bmm_a8w8_mxfp8
+    original_mxpsh = mxscale_preshuffle_kernels.run_gemm_a8w8_mxfp8_gfx950
+
+    def capture_opus(*args, **kwargs):
+        calls.append(("opus", kwargs["kid"]))
+        return original_opus(*args, **kwargs)
+
+    def capture_bmm(*args, **kwargs):
+        calls.append(("bmm", kwargs.get("kernel_name")))
+        return original_bmm(*args, **kwargs)
+
+    def capture_mxpsh(*args, **kwargs):
+        calls.append(("mxpsh", args[5]))
+        return original_mxpsh(*args, **kwargs)
+
+    monkeypatch.setattr(opus, "opus_gemm", capture_opus)
+    monkeypatch.setattr(batched_gemm_a8w8, "run_bmm_a8w8_mxfp8", capture_bmm)
+    monkeypatch.setattr(
+        mxscale_preshuffle_kernels, "run_gemm_a8w8_mxfp8_gfx950", capture_mxpsh
+    )
+
+    row_ms = row_m if isinstance(row_m, tuple) else (row_m, row_m)
+    cases = ((inside, row_ms[0], ("opus", kid)), (outside, row_ms[1], ("bmm", None)))
+    for shape, tuned_m, expected in cases:
+        m, n, k = shape
+        _mxscale_csv((tuned_m, n, k), kid, cu_num)
+        # The lookup still names the OPUS row: declining it is the dispatcher's.
+        config = op.get_mxscale_bpreshuffle_config(m, n, k, "128x128")
+        assert (config["libtype"], int(config["kernelId"])) == ("opus", kid), shape
+        x, w, x_scale, w_scale, y, y_backing, reference = _exact_mxscale_case(
+            m, n, k, kid + m + n + k, _gfx950_device
+        )
+        if shape is outside:
+            with pytest.raises((RuntimeError, ValueError), match=launcher_error):
+                original_opus(
+                    x,
+                    w,
+                    y,
+                    family="a8w8_blockscale_bpreshuffle",
+                    layout="bpreshuffle",
+                    kid=kid,
+                    x_scale=x_scale.view(k // 128, m).T,
+                    w_scale=w_scale,
+                )
+            torch.cuda.synchronize(_gfx950_device)
+            assert y.isnan().all().item(), f"{shape}: the refused launch wrote Y"
+        calls.clear()
+        actual = op.gemm_a8w8_blockscale_bpreshuffle(
+            x,
+            w,
+            x_scale.view(m, k // 128).view(dtypes.fp8_e8m0),
+            w_scale.view(dtypes.fp8_e8m0),
+            dtype=dtypes.bf16,
+            out=y,
+        )
+        torch.cuda.synchronize(_gfx950_device)
+        assert calls == [expected], (shape, calls)
+        assert torch.equal(actual, reference), shape
+        assert (y_backing[m * n :] == -7.0).all().item(), f"{shape} wrote past Y"
+        del x, w, x_scale, w_scale, y, y_backing, reference, actual
+        torch.cuda.empty_cache()
 
 
 def _padded_lookup_m(m, n, tuned):
@@ -1200,7 +1423,8 @@ def test_gfx950_shipped_table_runs_its_padded_m_range(
             fails.append(f"MISMATCH {tag}: {bad}/{m * n} elements")
         elif not (y_backing[m * n :] == -7.0).all().item():
             fails.append(f"WROTE PAST Y {tag}")
-        else:
+        elif calls == [kid]:
+            # An exact result of the fallback is not a check of the row's kid.
             reached.add(row_m)
         del x, w, x_scale, w_scale, y, y_backing, reference, actual
         torch.cuda.empty_cache()
