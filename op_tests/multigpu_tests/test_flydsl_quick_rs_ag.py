@@ -1,100 +1,96 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Correctness and timing of ``FlyQuickRsAg``: the Lamport row-block
-reduce-scatter and all-gather (``aiter/ops/flydsl/quick_rs_ag.py``).
+"""Correctness and timing of ``FlyQuickRsAg`` (Lamport row-block
+reduce-scatter and all-gather, ``aiter/ops/flydsl/quick_rs_ag.py``).
 
-``--scenario`` selects what a run does: ``verify`` (the default) checks the
-kernels, and ``bench`` times them against the stock collectives.
+``--scenario``: ``verify`` (default) checks the kernels; ``bench`` times them
+against the stock collectives.
 
 **verify**
 
-Every case runs on every rank of a spawn, and each rank grades its own output:
+Every case runs on every rank of a spawn. Each rank grades its own output.
 
-* ``rs`` -- ``reduce_scatter`` against the fp32 sum of every rank's input in
-  rank order. ``FP`` must equal it rounded once to bf16, bit for bit; INT8,
-  INT6 and INT4 must stay within sglang ``QuickRsAg``'s test tolerances (relative L2).
+* ``rs`` -- ``reduce_scatter`` vs the fp32 sum of all ranks' inputs in rank
+  order. ``FP`` must equal it rounded once to bf16, bit for bit. INT8, INT6,
+  INT4 must stay within sglang ``QuickRsAg`` test tolerances (relative L2).
 * ``rs_int`` -- ``FP`` on integer-valued data must equal the torch sum.
-* ``ag`` -- ``all_gather``: ``FP`` must equal ``torch.cat`` of the shards bit
-  for bit; INT8, INT6 and INT4 within the tolerances. Every rank must hold the same
+* ``ag`` -- ``all_gather``. ``FP`` must equal ``torch.cat`` of the shards bit
+  for bit; INT8, INT6, INT4 within tolerances. All ranks must hold the same
   bits.
 * ``stacked`` -- ``all_gather`` of an ``(n, S, H)`` block into
-  ``(n, W*S, H)``, segment-major, graded as ``ag``.
-* ``halo`` -- ``reduce_scatter`` with halo rows: every halo row must equal its
+  ``(n, W*S, H)``, segment-major. Graded as ``ag``.
+* ``halo`` -- ``reduce_scatter`` with halo rows. Every halo row must equal its
   owner's row bit for bit, at every level.
-* ``raw`` -- ``all_gather(level=RAW)`` of int32 data a third of whose
-  dwords, and every seventh row, are all ones (the inbox sentinel), and a
-  stacked uint8 gather mostly of ``0xFF``: bit for bit, on every rank.
-* ``staged`` -- the same calls with this rank's own addresses and strides:
-  even ranks pass a misaligned input (and to the reduce-scatter an output
-  that overlaps it), odd ranks strided ones. Each must equal the plain call
-  bit for bit, and no rank may refuse alone.
-* ``nan`` -- ``rs``, ``ag`` and ``halo`` on inputs with a NaN in every scale
-  group, and with dwords of two NaNs ``0xFFFF`` (the inbox sentinel) that
-  only one rank has.
-  Where the reference is finite, the answer must pass as ``rs`` and ``ag``
-  do: a NaN costs only its own value, not its group's. ``FP`` must keep every
-  NaN. Halo rows must still equal their owner's bit for bit.
-* ``refused`` -- an engine whose ``max_bytes`` only rank 0 gets wrong: every
+* ``raw`` -- ``all_gather(level=RAW)`` of int32 data with a third of the
+  dwords and every seventh row all ones (inbox sentinel), plus a stacked
+  uint8 gather that is mostly ``0xFF``. Bit for bit, on every rank.
+* ``staged`` -- same calls with per-rank addresses and strides. Even ranks:
+  misaligned input (reduce-scatter: output overlapping the input). Odd ranks:
+  strided tensors. Each must equal the plain call bit for bit. No rank may
+  refuse alone.
+* ``nan`` -- ``rs``, ``ag``, ``halo`` on inputs with a NaN in every scale
+  group and with dwords of two NaNs (``0xFFFF``, the inbox sentinel) on one
+  rank only. Where the reference is finite, grading is as ``rs``/``ag``: a NaN
+  costs only its own value, not its group. ``FP`` must keep every NaN. Halo
+  rows must equal their owner's bit for bit.
+* ``refused`` -- engine whose ``max_bytes`` is wrong on rank 0 only. Every
   rank must raise, none hang.
-* ``seq`` -- reduce-scatters and all-gathers back to back in a mixed order
-  (two of a kind in a row included, and RAW gathers between them) with no
-  synchronization between them and
-  rank 0 late on every call, each on a fresh input and into its own output.
-  A slot overwritten while a peer still reads it shows as a wrong answer.
-* ``gridcap`` -- the calls of ``seq`` (rs, halo rs, ag, stacked ag, RAW ag)
-  on an engine of one block (``grid_cap=1``), which runs every tile of a call,
-  hundreds of Lamport rounds, in that block: the pipelined reduce-scatter at
-  every TP, with partial and whole last tiles, and the inbox regions wrapping
-  many times in one launch. A different rank is late on each round, with no
-  synchronization between calls. Every output must equal, bit for bit, the
-  same call on the default engine: the wire bits do not depend on which
-  block runs a tile.
-* ``stress`` (extended) -- ``--stress-iters`` calls per level drawn at
-  random from rs, halo rs, ag, stacked ag and RAW ag, the same draw on every
-  rank, on a small and a prefill shape. A GEMM on a side stream keeps
-  competing for CUs, and a random rank is late on a random call. Each output
-  must equal, bit for bit, the one the same call gave before the stress
-  started. A hang shows as a traceback dump and the spawn timeout.
-* ``large`` (extended; TP4 and TP8) -- a stacked RAW
-  gather of two segments whose output is just under 4 GiB, with a partial
-  last tile. A lane past the input must not store anywhere, however far its
-  source's segment is; a 32-bit offset that wraps lands in the output.
+* ``seq`` -- back-to-back reduce-scatters and all-gathers in mixed order
+  (repeats and RAW gathers included), no synchronization between calls, rank
+  0 late on every call, fresh input and own output per call. A slot
+  overwritten while a peer still reads it shows as a wrong answer.
+* ``gridcap`` -- the ``seq`` calls (rs, halo rs, ag, stacked ag, RAW ag) on a
+  one-block engine (``grid_cap=1``). That block runs every tile of a call
+  (hundreds of Lamport rounds): pipelined reduce-scatter at every TP, partial
+  and whole last tiles, inbox regions wrapping many times per launch. A
+  different rank is late on each round. Every output must equal the default
+  engine's, bit for bit (wire bits do not depend on which block runs a tile).
+* ``stress`` (extended) -- ``--stress-iters`` calls per level, drawn at random
+  from rs, halo rs, ag, stacked ag, RAW ag (same draw on every rank), on a
+  small and a prefill shape. A side-stream GEMM competes for CUs; a random
+  rank is late on a random call. Each output must equal, bit for bit, the
+  same call's output before the stress. A hang shows as a traceback dump and
+  the spawn timeout.
+* ``large`` (extended; TP4, TP8) -- stacked RAW gather of two segments, output
+  just under 4 GiB, partial last tile. A lane past the input must not store
+  anywhere, however far its source's segment is. A wrapped 32-bit offset
+  would land in the output.
 
-A plain run runs every case but the extended ones. ``--extended`` adds them;
-``--stress`` and ``--large`` run only the case they name.
+A plain run covers all but the extended cases. ``--extended`` adds them;
+``--stress`` and ``--large`` run only the named case.
 
-Shapes: an odd number of rows per rank, so the last tile is partial, at
-hiddens of whole and partial scale groups, and a prefill shape.
+Shapes: odd rows per rank (partial last tile), hiddens of whole and partial
+scale groups, and a prefill shape.
 
 **bench** times ``FlyQuickRsAg`` against the stock collectives on the same
 inputs (``--operation``):
 
 * ``rs``: reduce-scatter of a ``[T, H]`` bf16 partial into ``[T/W, H]``.
 * ``ag``: all-gather of a ``[T/W, H]`` block into ``[T, H]``.
-* ``rs_ag``: a reduce-scatter and then an all-gather of its result, the pair
-  a sequence-parallel layer runs. Its reference is the all-reduce of the same
-  ``[T, H]``, the lower bound for the pair.
+* ``rs_ag``: reduce-scatter then all-gather of its result (sequence-parallel
+  layer pattern). Reference: all-reduce of the same ``[T, H]`` (lower bound
+  for the pair).
 
 Candidates:
 
 * ``rccl``: ``dist.reduce_scatter_tensor`` / ``all_gather_into_tensor``.
-* ``car``: aiter's HIP ``CustomAllreduce`` reduce-scatter and all-gather
-  (``custom_reduce_scatter`` / ``custom_all_gather``), the kernels production
-  dispatch picks over RCCL where its size gates accept the payload. It is
-  captured under ``graph_capture()``, as production captures it. Absent from a
-  row where a gate declines the payload, and with ``--no-car``.
-* ``fly_<level>``: ``FlyQuickRsAg`` at each level of ``--level``. ``RAW``
-  is an all-gather level only: it gathers the bf16 shard's bytes.
+* ``car``: aiter HIP ``CustomAllreduce`` reduce-scatter / all-gather
+  (``custom_reduce_scatter`` / ``custom_all_gather``), which production
+  dispatch picks over RCCL when its size gates accept the payload. Captured
+  under ``graph_capture()`` as in production. Absent from a row where a gate
+  declines the payload, and with ``--no-car``.
+* ``fly_<level>``: ``FlyQuickRsAg`` at each ``--level``. ``RAW`` is
+  all-gather only (gathers the bf16 shard's bytes).
 * ``fly_ar_<codec>`` (``rs_ag`` only): ``FlyQuickAllReduce`` mesh, Lamport.
 
-With ``--eager``, each candidate is also timed as eager calls, the way an
-eager sequence-parallel layer calls it: per round, an aligning call and then
-``EAGER_CALLS`` back-to-back calls between two HIP events, host overhead
-included. Reported as ``<name> eager us``, same median and maximum.
+``--eager`` also times each candidate as eager calls (eager sequence-parallel
+layer pattern): per round, one aligning call, then ``EAGER_CALLS``
+back-to-back calls between two HIP events, host overhead included. Reported
+as ``<name> eager us`` (same median and maximum).
 
-Busbw (the ``GB/s`` columns) is ``(W-1)/W * S / t`` for ``rs`` and ``ag``,
-where ``S`` is the full tensor's bytes; the pair moves twice that.
+Busbw (``GB/s`` columns): ``(W-1)/W * S / t`` for ``rs`` and ``ag``, with
+``S`` the full tensor's bytes; the pair moves twice that.
 """
 
 import argparse
@@ -104,7 +100,7 @@ import statistics
 import sys
 from multiprocessing import get_context
 
-# The repo root for ``aiter``, this directory for ``flydsl_collectives_bench``.
+# Repo root (for ``aiter``) and this directory (for ``flydsl_collectives_bench``).
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.abspath(os.path.join(_HERE, "..", ".."))
 for _path in (_REPO_ROOT, _HERE):
@@ -130,7 +126,7 @@ from aiter.dist.utils import (  # noqa: E402
     get_open_port,
 )
 
-# Relative L2 bounds of sglang's QuickRsAg tests, per level.
+# Relative L2 bounds per level (sglang QuickRsAg tests).
 TOLERANCE = {"FP": 0.0, "INT8": 0.03, "INT6": 0.08, "INT4": 0.3}
 LEVELS = ("FP", "INT8", "INT6", "INT4", "RAW")
 # (rows per rank, hidden)
@@ -139,22 +135,21 @@ HALO_ROWS = 5
 # Segments of the stacked all-gather.
 STACK_N = 3
 SEQ_ITERS = 20
-# gridcap: a partial last tile at every TP, and a whole one (but with a halo).
+# gridcap: partial last tile at every TP; whole last tile (with halo).
 GRIDCAP_SHAPES = (SHAPES[0], SHAPES[-1])
 GRIDCAP_ROUNDS = 2
 SEQ_PATTERN = ("rs", "rs", "ag", "ag", "raw", "ag", "rs", "raw", "raw", "ag")
 LATE_CYCLES = 200_000
 SPAWN_TIMEOUT_S = 1200
-# stress: input sets per op, the side GEMM's size and period, and how often
-# a rank logs progress.
+# stress: input sets per op, side-GEMM size and period, progress log period.
 STRESS_SETS = 4
-# Calls per level and shape: 160k per rank over four levels and two shapes.
+# Calls per level and shape (160k per rank over 4 levels, 2 shapes).
 STRESS_ITERS = 20_000
 STRESS_GEMM = 4096
 STRESS_GEMM_EVERY = 16
 STRESS_LOG_EVERY = 2000
 STRESS_SHAPES = ((37, 2048), (512, 4608))
-# large: segments per rank, and the bytes past whole tiles of a rank's block.
+# large: segments per rank; bytes past whole tiles of a rank's block.
 LARGE_N = 2
 LARGE_TAIL = 32
 
@@ -180,7 +175,7 @@ EAGER_CALLS = 100
 
 
 def _inputs(tp, rows, hidden, seed, device, integer=False):
-    """Every rank's input, the same on every rank."""
+    """Per-rank inputs; identical on every rank."""
     out = []
     for r in range(tp):
         g = torch.Generator(device=device).manual_seed(seed * 131 + r)
@@ -193,8 +188,8 @@ def _inputs(tp, rows, hidden, seed, device, integer=False):
 
 
 def _raw_inputs(tp, rows, cols, seed, device, dtype):
-    """Every rank's ``[rows, cols]`` *dtype* input, all ones (the inbox
-    sentinel) in about a third of its elements and in every seventh row."""
+    """Per-rank ``[rows, cols]`` *dtype* inputs. About a third of the elements
+    and every seventh row are all ones (inbox sentinel)."""
     g = torch.Generator(device=device).manual_seed(seed)
     info = torch.iinfo(dtype)
     xs = []
@@ -210,8 +205,8 @@ def _raw_inputs(tp, rows, cols, seed, device, dtype):
 
 
 def _rank_local(t, rank):
-    """A copy of *t* whose address or strides are this rank's own: misaligned
-    on even ranks, transposed storage on odd ones."""
+    """Copy of *t* with rank-specific address/strides: misaligned on even
+    ranks, transposed storage on odd ranks."""
     if rank % 2 == 0:
         buf = torch.empty(t.numel() + 8, dtype=t.dtype, device=t.device)
         out = buf[1 : 1 + t.numel()].view(t.shape)
@@ -222,9 +217,9 @@ def _rank_local(t, rank):
 
 
 def _with_nans(x, r):
-    """Rank *r*'s *x* with a NaN first in every scale group, and every 97th
-    dword, from a rank's own offset, all ones: two NaNs ``0xFFFF``, the inbox
-    sentinel, where the other ranks have numbers."""
+    """Rank *r*'s *x* with a NaN first in every scale group. Every 97th dword
+    (rank-specific offset) is all ones: two NaNs ``0xFFFF`` (inbox sentinel)
+    where other ranks have numbers."""
     y = x.clone()
     y.view(-1)[::16] = float("nan")
     y.view(torch.int32).view(-1)[1 + r :: 97] = -1
@@ -232,8 +227,8 @@ def _with_nans(x, r):
 
 
 def _matches_but_nans(out, ref, level, tol):
-    """``(ok, err)`` of *out* against *ref* where *ref* is finite, graded as
-    ``rs`` and ``ag`` are; ``FP`` must also be NaN wherever *ref* is."""
+    """``(ok, err)`` of *out* vs *ref* where *ref* is finite, graded as ``rs``
+    and ``ag``. ``FP`` must also be NaN wherever *ref* is."""
     fin = torch.isfinite(ref)
     err = _rel_l2(out[fin], ref[fin])
     if level == "FP":
@@ -243,14 +238,14 @@ def _matches_but_nans(out, ref, level, tol):
 
 
 def _halo_rows_match(alls, rows, h):
-    """Whether every rank's *h* halo rows equal, bit for bit, the same rows
-    on their owner. *alls* is every rank's halo reduce-scatter of
-    *rows*-row blocks."""
+    """Whether every rank's *h* halo rows equal, bit for bit, the same rows on
+    their owner. *alls*: every rank's halo reduce-scatter of *rows*-row
+    blocks."""
     bits = [a.view(torch.int16) for a in alls]
     ok = True
     for r, o in enumerate(bits):
         if r == 0:
-            # rows [rows, rows + h): the first h rows rank 1 owns.
+            # Rows [rows, rows + h) are the first h rows rank 1 owns.
             ok &= torch.equal(o[rows : rows + h], bits[1][h : 2 * h])
         else:
             prev = bits[r - 1]
@@ -272,19 +267,19 @@ def _rel_l2(out, ref):
 
 
 def _large_pattern(seg_bytes, i, r, device):
-    """Segment *i* of rank *r* in the large case: bytes that are never 0, the
-    value a dropped lane would store."""
+    """Segment *i* of rank *r* in the large case. Bytes are never 0 (the value
+    a dropped lane would store)."""
     x = torch.arange(seg_bytes, dtype=torch.int32, device=device)
     return ((x * 7 + 13 * i + 29 * r) % 255 + 1).to(torch.uint8)
 
 
 def _large_stacked(m, group, *, rank, tp, device):
-    """The ``large`` case: whether every rank's segments land where they
-    belong, with nothing else written."""
+    """``large`` case: whether every rank's segments land in place and nothing
+    else is written."""
     from aiter.ops.flydsl.collectives_shared_policy import MAX_PAYLOAD_BYTES
     from aiter.ops.flydsl.kernels.comm.quick_rs_ag_mesh import chunk_bytes
 
-    # A block B whose output W*B fits under 4 GiB while the parked offset of
+    # Block B such that output W*B fits under 4 GiB but the parked offset of
     # the last source's dropped lanes, W*B + (W-1)*B/2, does not.
     chunk = chunk_bytes(tp, 256)
     block = int(2**32 / (tp + 1.25)) // chunk * chunk + LARGE_TAIL
@@ -305,8 +300,8 @@ def _large_stacked(m, group, *, rank, tp, device):
 
 
 def _grid_cap(eng, m, group, *, level, rank, tp, device):
-    """Bit mismatches, per shape of ``GRIDCAP_SHAPES``, of the ``gridcap``
-    case's calls on a one-block engine against the same calls on *eng*."""
+    """Bit mismatches per ``GRIDCAP_SHAPES`` shape: ``gridcap`` calls on a
+    one-block engine vs the same calls on *eng*."""
     bad = []
     with m.FlyQuickRsAg(
         group, eng.max_bytes, level=level, device=device, grid_cap=1
@@ -347,8 +342,8 @@ def _grid_cap(eng, m, group, *, level, rank, tp, device):
 
 
 def _stress(eng, m, *, rank, tp, iters, rows, hidden, device, seed, log):
-    """Bit mismatches of *iters* random calls against each call's first
-    output; see ``stress`` in the module docstring."""
+    """Bit mismatches of *iters* random calls vs each call's first output.
+    See ``stress`` in the module docstring."""
     import random
 
     lo, hi = rank * rows, (rank + 1) * rows
@@ -390,7 +385,7 @@ def _stress(eng, m, *, rank, tp, iters, rows, hidden, device, seed, log):
     outs = {
         k: torch.empty(sh, dtype=dt, device=device) for k, (sh, dt) in shapes.items()
     }
-    # Each call's answer, unstressed.
+    # Reference answer of each call, unstressed.
     refs = {k: [] for k in calls}
     for k, fns in calls.items():
         for fn in fns:
@@ -484,7 +479,7 @@ def _verify_worker(*, rank, tp, init_method, cases):
             for rows, hidden in cases["shapes"]:
                 _log(f"RAW {rows}x{hidden}")
                 lo, hi = rank * rows, (rank + 1) * rows
-                # As many bytes per row as the bf16 cases.
+                # Same bytes per row as the bf16 cases.
                 xs = _raw_inputs(
                     tp, rows * tp, hidden // 2, rows + hidden, device, torch.int32
                 )
@@ -660,7 +655,7 @@ def _verify_worker(*, rank, tp, init_method, cases):
                 alls = [torch.empty_like(out_h) for _ in range(tp)]
                 dist.all_gather(alls, out_h)
                 ok = _halo_rows_match(alls, rows, h)
-                # The block itself must still be within tolerance.
+                # Own block must be within tolerance.
                 own = out_h[h:] if rank else out_h[:rows]
                 err = _rel_l2(own, ref[lo:hi])
                 if name == "FP":
@@ -690,7 +685,7 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     [x[r * rows : (r + 1) * rows] for r, x in enumerate(xn)]
                 )
                 ok_ag, err_ag = _matches_but_nans(ag, want, name, tol)
-                # Collectives first: a rank must not skip one another enters.
+                # Run collectives first: no rank may skip one that another enters.
                 same = _same_on_all_ranks(ag.view(torch.uint8))
                 alls = [torch.empty_like(out_h) for _ in range(tp)]
                 dist.all_gather(alls, out_h)
@@ -713,7 +708,7 @@ def _verify_worker(*, rank, tp, init_method, cases):
                 # staged
                 out_s = _rank_local(torch.empty_like(xs[rank][:rows]), rank + 1)
                 eng.reduce_scatter(_rank_local(xs[rank], rank), out_s)
-                # Even ranks: an output that overlaps the input the kernel reads.
+                # Even ranks: output overlaps the input the kernel reads.
                 over = xs[rank].clone()
                 out_o = over[:rows] if rank % 2 == 0 else torch.empty_like(over[:rows])
                 eng.reduce_scatter(over, out_o)
@@ -809,9 +804,9 @@ def _verify_worker(*, rank, tp, init_method, cases):
 
 
 def _time_eager(thunks, group, *, rounds, calls=EAGER_CALLS):
-    """Microseconds per eager call of each thunk on this rank: per round, in
-    rotated order, a barrier, one aligning call, then *calls* calls between
-    two events; the median of the rounds."""
+    """Microseconds per eager call of each thunk on this rank. Per round, in
+    rotated order: barrier, one aligning call, then *calls* calls between two
+    events. Returns the median over rounds."""
     import torch.distributed as dist
 
     names = list(thunks)
@@ -835,8 +830,8 @@ def _time_eager(thunks, group, *, rounds, calls=EAGER_CALLS):
 
 
 def _car_ag(ca, shard, last):
-    """``CustomAllreduce``'s all-gather of *shard*, as production calls it. Its
-    result is a new tensor each call; ``last["car"]["out"]`` is the latest."""
+    """``CustomAllreduce`` all-gather of *shard*, called as in production.
+    Each call returns a new tensor; ``last["car"]["out"]`` holds the latest."""
     holder = last["car"] = {}
 
     def thunk():
@@ -846,8 +841,8 @@ def _car_ag(ca, shard, last):
 
 
 def _car_pair(ca, full, mid, last):
-    """``CustomAllreduce``'s reduce-scatter of *full* into *mid*, then its
-    all-gather of *mid*, as ``_car_ag``."""
+    """``CustomAllreduce`` reduce-scatter of *full* into *mid*, then all-gather
+    of *mid* (as ``_car_ag``)."""
     holder = last["car"] = {}
 
     def thunk():
@@ -868,7 +863,7 @@ def _bench_worker(
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     # Join a TP group as production does, with ``CustomAllreduce`` built for
-    # the ``car`` candidate. This test builds its own FlyDSL engines, so the
+    # the ``car`` candidate. The test builds its own FlyDSL engines; the
     # dispatcher must not build more.
     os.environ["AITER_FLY_AR"] = "0"
     os.environ["AITER_QUICK_REDUCE_QUANTIZATION"] = "NONE"
@@ -890,8 +885,8 @@ def _bench_worker(
         for lv in levels
         if lv != "RAW"
     }
-    # RAW is a per-call all-gather level: it runs on the first engine (or one
-    # of its own when it is the only level).
+    # RAW is a per-call all-gather level: runs on the first engine (or on its
+    # own engine when it is the only level).
     raw_eng = None
     if "RAW" in levels:
         raw_eng = next(iter(rsag.values()), None) or m.FlyQuickRsAg(
@@ -922,7 +917,7 @@ def _bench_worker(
         s = tokens // tp
         g = torch.Generator(device="cpu").manual_seed(tokens * 7 + hidden + rank)
         full = torch.randn((tokens, hidden), generator=g).to(torch.bfloat16).to(device)
-        # The fp32 sum of every rank's partial, for grading.
+        # fp32 sum of all ranks' partials, for grading.
         total = full.float().clone()
         dist.all_reduce(total)
         shard = full[rank * s : (rank + 1) * s].contiguous()
@@ -952,8 +947,8 @@ def _bench_worker(
             thunks["rccl"] = lambda o=o: dist.all_gather_into_tensor(o, shard)
             outs["rccl"] = o
             if ca is not None and ca.should_custom_ag(shard):
-                # custom_all_gather returns a new tensor each call; keep the
-                # last one, which is where the graph's replay writes.
+                # custom_all_gather returns a new tensor each call; keep the last
+                # (the graph replay writes there).
                 thunks["car"] = _car_ag(ca, shard, last)
             for lv, eng in rsag.items():
                 o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
@@ -996,8 +991,8 @@ def _bench_worker(
                 thunks[f"fly_ar_{codec}"] = lambda o=o, eng=eng: eng.allreduce(full, o)
                 outs[f"fly_ar_{codec}"] = o
 
-        # ``graph_capture()`` is a collective when CustomAllreduce is built, so
-        # every rank captures the same candidates in the same order.
+        # ``graph_capture()`` is a collective when CustomAllreduce is built:
+        # every rank must capture the same candidates in the same order.
         graphs = {n: fab.capture(fn) for n, fn in thunks.items()}
         for name, holder in last.items():
             outs[name] = holder["out"]
@@ -1026,8 +1021,8 @@ def _bench_worker(
 
 
 def _bench_rows(per_rank, tp, gfx):
-    """The bench rows of every rank's results: the slowest rank's time and the
-    worst SQNR of each candidate, its busbw, and its speed-up over RCCL."""
+    """Bench rows from all ranks' results. Per candidate: slowest rank's time,
+    worst SQNR, busbw, speed-up over RCCL."""
     rows = []
     for i, row in enumerate(per_rank[0]):
         full_bytes = row["tokens"] * row["hidden"] * 2
@@ -1144,7 +1139,7 @@ def _spawn(tp, worker, timeout_s, **kw):
 def _verify(args, tps):
     from aiter.ops.flydsl.quick_rs_ag import FlyQuickRsAg
 
-    # --stress and --large pick their cases alone; --extended adds both.
+    # --stress and --large run only their case; --extended adds both.
     regular = not (args.stress or args.large)
     stress = args.stress or args.extended
     large = args.large or args.extended

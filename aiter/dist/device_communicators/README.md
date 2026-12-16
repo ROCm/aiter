@@ -221,7 +221,7 @@ reduce-scatters and all-gathers through the FlyDSL Lamport kernels
   maximum of 0 turns the op off.
 - Every rank must set the same values. If ranks disagree, no rank builds.
 
-A caller that owns its row layout, such as SGLang's sequence-parallel prefill,
+A caller that owns its row layout (e.g. SGLang sequence-parallel prefill)
 builds the same communicator without the environment:
 `FlyDSLQuickRsAg(group, device, level="INT4", max_bytes=...)`
 (`aiter.dist.device_communicators.flydsl_backends`).

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Host-side checks on the FlyDSL Lamport reduce-scatter and all-gather
-(``kernels/comm/quick_rs_ag_mesh.py``) that need no GPU: which kernels the
-builder accepts, which kernels a call launches and construction compiles, and
-the vote on the first load of a kernel.
+"""GPU-free host-side checks of the FlyDSL Lamport reduce-scatter and
+all-gather (``kernels/comm/quick_rs_ag_mesh.py``): kernels the builder
+accepts, kernels a call launches and construction compiles, and the vote on a
+kernel's first load.
 
 Run with ``pytest op_tests/flydsl_tests/test_flydsl_quick_rs_ag_host.py``.
 """
@@ -25,8 +25,8 @@ def _build(block, codec="int4", op="ag"):
 
 @pytest.mark.parametrize("block", [64, 192])
 def test_block_with_a_partial_scale_sector_is_rejected(block):
-    """A scale plane short of a whole sector would push padding that no
-    reader re-arms, so the builder refuses the block."""
+    """Builder rejects a block whose scale plane is not a whole sector
+    (padding would be pushed and never re-armed by a reader)."""
     with pytest.raises(ValueError, match="multiple of 128"):
         _build(block)
 
@@ -34,9 +34,9 @@ def test_block_with_a_partial_scale_sector_is_rejected(block):
 @pytest.mark.parametrize("block", [128, 256, 512])
 @pytest.mark.parametrize("codec", K.RS_AG_CODECS)
 def test_accepted_blocks_push_only_polled_dwords(block, codec):
-    """At every accepted block the builder takes each codec, and a scaled
-    codec's scale plane, the last of its packet, has no padding: every dword
-    a packet pushes is one its reader polls and re-arms."""
+    """Builder accepts every codec at every accepted block. A scaled codec's
+    scale plane (last in the packet) has no padding: every pushed dword is
+    polled and re-armed by its reader."""
     _build(block, codec, op="rs" if codec in K.RS_CODECS else "ag")
     c = K.rs_ag_codec(codec, block)
     if c.has_scale:
@@ -57,8 +57,7 @@ def test_accepted_blocks_push_only_polled_dwords(block, codec):
     ],
 )
 def test_supported_checks_world_arch_and_link(monkeypatch, world, arch, link, expect):
-    """``supported`` says yes only where the constructor would not refuse the
-    platform, so a caller that asks first never meets that refusal."""
+    """``supported`` is true only where the constructor accepts the platform."""
     import aiter.jit.utils.chip_info as chip_info
     from aiter.dist.device_communicators.flydsl_backends import FlyDSLQuickRsAg
     from aiter.ops.flydsl import quick_rs_ag as F
@@ -77,9 +76,9 @@ def test_supported_checks_world_arch_and_link(monkeypatch, world, arch, link, ex
     [(1, 1, False), (2, 1, True), (512, 512, False), (513, 512, True)],
 )
 def test_rs_prefetch_is_quantized_and_more_tiles_than_blocks(tiles, grid, pipelined):
-    """The pipelined reduce-scatter runs only where it can hide a quantize
-    behind a block's next tile: a quantized level with more tiles than
-    blocks. The exact codec never takes it."""
+    """Pipelined reduce-scatter runs only where a quantize can hide behind a
+    block's next tile: quantized level, more tiles than blocks. Never for the
+    exact codec."""
     assert not F._rs_prefetch("bf16", tiles, grid)
     for codec in K.RS_CODECS:
         if codec != "bf16":
@@ -88,9 +87,9 @@ def test_rs_prefetch_is_quantized_and_more_tiles_than_blocks(tiles, grid, pipeli
 
 @pytest.mark.parametrize("level", [F.FP, F.INT8, F.INT6, F.INT4])
 def test_compile_builds_every_reduce_scatter_a_call_picks(level):
-    """``compile`` builds every kernel a call at its level can launch, so no
-    call compiles inside a graph capture: both reduce-scatters of a quantized
-    level, with and without a halo, and both all-gathers."""
+    """``compile`` builds every kernel a call at its level can launch (no
+    compile inside a graph capture): both reduce-scatters of a quantized
+    level, with and without halo, and both all-gathers."""
     codec = F.LEVEL_CODECS[level]
     built = set(
         F.FlyQuickRsAg._compile_variants(
@@ -124,8 +123,8 @@ _HINTS = {"waves_per_eu": 2}
 
 
 def _engine(monkeypatch, *, fail=None, peers_ok=True):
-    """An engine on the CPU whose loads succeed unless *fail* is given, and
-    whose peers vote *peers_ok*. Returns it and the votes it cast."""
+    """CPU engine. Loads succeed unless *fail* is given; peers vote *peers_ok*.
+    Returns the engine and the votes it cast."""
     eng = object.__new__(F.FlyQuickRsAg)
     eng._hints = {}
     eng.group = None
@@ -157,9 +156,8 @@ def test_first_load_is_voted_once(monkeypatch):
 
 
 def test_a_load_that_fails_on_one_rank_raises_on_every_rank(monkeypatch):
-    """A compile or load that fails on one rank alone would leave its peers
-    waiting in their launch: the failing rank raises its own error, and its
-    peers raise too."""
+    """A compile/load failing on one rank would leave peers waiting in launch.
+    The failing rank raises its own error; peers raise too."""
     eng, votes = _engine(monkeypatch, fail=OSError("no space left on device"))
     with pytest.raises(OSError, match="no space left"):
         eng._load_checked(_SPEC, ())

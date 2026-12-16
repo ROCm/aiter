@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Checks on the dispatch policy of the FlyDSL reduce-scatter and all-gather
-(``rs_ag_policy``) and on the gates of their communicator backend
-(``FlyDSLQuickRsAg``): ``AITER_FLY_RS_AG``, the policy table and its
-overrides, and the shape gates.
+"""Dispatch policy of the FlyDSL reduce-scatter and all-gather
+(``rs_ag_policy``) and gates of their communicator backend
+(``FlyDSLQuickRsAg``): ``AITER_FLY_RS_AG``, policy table, overrides, shape
+gates.
 
 Run with ``pytest op_tests/flydsl_tests/test_flydsl_rs_ag_policy.py``.
 """
@@ -36,8 +36,8 @@ def _clean_env(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _on_cpu():
-    """The backends here live on the CPU. Some suites of the same session set
-    the default device to CUDA when they are imported."""
+    """Backends here live on the CPU. Other suites in the same session set the
+    default device to CUDA on import."""
     with torch.device("cpu"):
         yield
 
@@ -82,7 +82,7 @@ def test_windows_are_whole_atoms_per_rank(row):
 
 @pytest.mark.parametrize("world", AP.SUPPORTED_WORLDS)
 def test_quantized_windows_widen_with_compression(world):
-    """A narrower wire format never starts serving later."""
+    """A narrower wire format never starts serving at a larger size."""
     for op in (RsAgOp.ReduceScatter, RsAgOp.AllGather):
         mins = [
             w.min
@@ -115,7 +115,7 @@ def test_overrides(monkeypatch):
         world_size=4, level="INT4", arch="gfx950", link="xgmi"
     )
     assert policy.window(RsAgOp.ReduceScatter) == Window(4096, 1048576)
-    # A maximum of 0 turns the all-gather off, RAW with it.
+    # Maximum 0 turns the all-gather off, RAW included.
     assert policy.window(RsAgOp.AllGather) is None
     assert policy.window(RsAgOp.RawGather) is None
 
@@ -136,8 +136,8 @@ def test_override_opens_a_missing_window(monkeypatch):
 
 
 def test_policy_does_not_import_the_all_reduce_policy():
-    """The reduce-scatter / all-gather policy shares code with the all-reduce
-    policy only through ``collectives_shared_policy``."""
+    """The RS/AG policy shares code with the all-reduce policy only through
+    ``collectives_shared_policy``."""
     import ast
     import inspect
 
@@ -172,7 +172,7 @@ def test_split_dim(shape, dim, expect):
 
 
 def _backend(world, windows, max_bytes=MAX_PAYLOAD_BYTES):
-    """A served backend on the CPU, without an engine."""
+    """Served backend on the CPU, no engine."""
     b = object.__new__(B.FlyDSLQuickRsAg)
     b.disabled = False
     b.engine = None
@@ -198,7 +198,7 @@ def test_gates():
     assert not b.should_fly_rs(x[:32], 0)  # below the window
     assert not b.should_fly_rs(x.float(), 0)  # fp32
     assert not b.should_fly_rs(torch.empty((66, 512), dtype=torch.bfloat16), 0)
-    # 16 B blocks: 4 ranks x 4 B is not enough.
+    # 16 B blocks: 4 ranks x 4 B is too small.
     assert not b.should_fly_rs(torch.empty((4, 1), dtype=torch.bfloat16), 0)
 
     shard = torch.empty((16, 512), dtype=torch.bfloat16)  # 64 KiB gathered
@@ -206,14 +206,14 @@ def test_gates():
     assert b.should_fly_ag(shard.view(1, 16, 512), 1)
     assert not b.should_fly_ag(shard, -1)
     assert not b.should_fly_ag(shard[:8], 0)
-    # Other dtypes go through RAW, in its window.
+    # Other dtypes use RAW, within its window.
     assert b.should_fly_ag(torch.empty((16, 256), dtype=torch.int32), 0)
     assert not b.should_fly_ag(torch.empty((3,), dtype=torch.int32), 0)
 
 
 def test_gates_ignore_the_address_and_strides():
-    """The address and strides of a call do not change the path, or ranks
-    whose allocations or views differ would part ways."""
+    """Address and strides do not change the path (ranks with different
+    allocations or views would diverge)."""
     b = _backend(2, {RsAgOp.ReduceScatter: _OPEN, RsAgOp.AllGather: _OPEN})
     buf = torch.empty(1024 + 8, dtype=torch.bfloat16)
     x = buf[1 : 1 + 1024].view(64, 16)
@@ -227,8 +227,7 @@ def test_gates_ignore_the_address_and_strides():
 
 
 def test_rs_ag_skew_names_its_variables(monkeypatch):
-    """A digest skew of the reduce-scatter / all-gather names its own
-    variables, not the all-reduce's."""
+    """A digest skew names the RS/AG variables, not the all-reduce's."""
 
     def _skewed(t, **_):
         t[0] += 1  # the highest digest is not the lowest
@@ -251,8 +250,8 @@ def test_gates_decline_when_disabled_or_missing():
 
 
 def test_gates_decline_past_max_bytes():
-    """An open window has no upper end, but the engine refuses a call past
-    its max_bytes, on every rank: the gates send that call to the fallback."""
+    """An open window has no upper end, but the engine refuses calls past its
+    max_bytes on every rank. The gates route them to the fallback."""
     x = torch.empty((64, 512), dtype=torch.bfloat16)  # 64 KiB
     shard, raw = x[:16], torch.empty((16, 256), dtype=torch.int32)
     b = _backend(4, {op: _OPEN for op in RsAgOp}, max_bytes=64 << 10)
@@ -269,8 +268,7 @@ def test_gates_decline_past_max_bytes():
     "row", P.RS_AG_POLICIES, ids=lambda r: f"tp{r.world_size}-{r.level}"
 )
 def test_raw_is_compiled_only_with_a_raw_window(row):
-    """The backend compiles the RAW gather only where a policy can route a
-    call to it."""
+    """RAW gather is compiled only where a policy can route a call to it."""
     lv = getattr(B.quick_rs_ag, row.level)
     levels = B._rs_ag_compile_levels(lv, row.windows())
     assert levels[0] == lv
@@ -280,7 +278,7 @@ def test_raw_is_compiled_only_with_a_raw_window(row):
 
 
 def test_an_ag_override_compiles_raw(monkeypatch):
-    """The AG overrides move the RAW window too, so they turn RAW on."""
+    """AG overrides also move the RAW window, enabling RAW."""
     monkeypatch.setenv("AITER_FLY_AG_MIN_BYTES", "0")
     policy = P.resolve_rs_ag_policy(
         world_size=2, level="INT4", arch="gfx950", link="xgmi"
@@ -299,7 +297,7 @@ def _gfx950_xgmi(monkeypatch):
 
 
 def test_direct_policy_serves_every_op_up_to_max_bytes(_gfx950_xgmi, monkeypatch):
-    # No environment variable applies to the direct setup.
+    # Environment variables do not apply to the direct setup.
     monkeypatch.setenv("AITER_FLY_AG_MAX_BYTES", "0")
     policy = P.direct_policy(world_size=4, level="INT4", max_bytes=1 << 20)
     assert policy.windows() == {op: Window(0, (1 << 20) + 1) for op in RsAgOp}
@@ -320,7 +318,7 @@ def test_direct_policy_refuses_what_the_kernels_do_not_run(monkeypatch):
 
 def _direct_vote(monkeypatch, peers=None):
     """Run ``_agree_direct``'s vote on one rank. *peers* maps this rank's
-    digest to ``(highest, lowest)``; by default every rank holds it. Returns
+    digest to ``(highest, lowest)``; default: every rank holds it. Returns
     the digests this rank voted."""
     voted = []
 
@@ -359,8 +357,8 @@ def test_direct_digest_tracks_the_level_and_max_bytes(_gfx950_xgmi, monkeypatch)
 def test_direct_refusals_vote_before_raising(
     _gfx950_xgmi, monkeypatch, level, max_bytes, needle
 ):
-    """A rank that refuses its arguments votes the declined marker first, so
-    its peers raise with it rather than wait in the engine's construction."""
+    """A rank refusing its arguments votes the declined marker first, so peers
+    raise instead of waiting in engine construction."""
     voted = _direct_vote(monkeypatch)
     with pytest.raises(ValueError, match=needle):
         _direct(level)._agree_direct(None, 2, level, max_bytes)
@@ -380,10 +378,10 @@ def test_direct_raises_with_a_peer_that_refused_or_differs(_gfx950_xgmi, monkeyp
 def test_direct_setup_compiles_every_kernel_a_call_takes(
     _gfx950_xgmi, monkeypatch, level
 ):
-    """Set up directly, any call may be the first inside a graph capture, so
-    construction compiles every kernel a row-block call can launch: the
-    reduce-scatters of its level, with and without a halo, and the plain and
-    stacked all-gathers of every level ``all_gather`` takes."""
+    """With direct setup, any call may be the first inside a graph capture.
+    Construction compiles every kernel a row-block call can launch: the
+    level's reduce-scatters (with and without halo), and plain and stacked
+    all-gathers of every level ``all_gather`` takes."""
     F = B.quick_rs_ag
     variants = F.FlyQuickRsAg._compile_variants
     built = set()
@@ -435,7 +433,7 @@ def test_supported_is_false_without_flydsl(monkeypatch):
 
 
 class _Engine:
-    """Records the calls a backend makes, on the CPU."""
+    """CPU engine that records the calls a backend makes."""
 
     def __init__(self, world=2, max_bytes=1 << 20):
         self.world_size = world
@@ -460,8 +458,8 @@ def _served(world=2):
 
 
 def test_row_block_gather_levels():
-    """No level is the set-up level for bf16 and RAW for any other dtype; a
-    named level reaches the engine as its constant."""
+    """No level: set-up level for bf16, RAW for other dtypes. A named level
+    reaches the engine as its constant."""
     b = _served()
     Q = B.quick_rs_ag
     b.all_gather(torch.empty((4, 8), dtype=torch.bfloat16))

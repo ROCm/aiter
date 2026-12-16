@@ -2,32 +2,34 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """``FlyQuickRsAg``: row-block reduce-scatter and all-gather on the Lamport
-handshake (``kernels/comm/quick_rs_ag.py``).
+handshake (``kernels/comm/quick_rs_ag_mesh.py``).
 
 * ``reduce_scatter(full, out=None, halo_rows=0)``: ``full`` is this rank's
-  bf16 ``[T, H]`` partial. ``out`` is this rank's rows of the sum,
-  ``[r*T/W, (r+1)*T/W)``, plus ``halo_rows`` rows before them, or after them
-  on rank 0. A halo row is bitwise equal to the same row on its owner.
+  bf16 ``[T, H]`` partial. ``out`` holds this rank's rows of the sum,
+  ``[r*T/W, (r+1)*T/W)``, plus ``halo_rows`` rows before them (after them on
+  rank 0). A halo row is bitwise equal to the same row on its owner.
 * ``all_gather(shard, out=None, level=None)``: ``shard`` is this rank's
   ``[S, H]`` block. ``out`` is the ``[W*S, H]`` concatenation in rank order,
   bitwise equal on every rank. A stacked ``[n, S, H]`` shard is gathered
   segment-major into ``[n, W*S, H]``.
 
-Levels: ``FP`` is exact (bf16 on the wire, an fp32 sum in rank order).
-``INT8``, ``INT6`` and ``INT4`` quantize every value once per call, in groups
-of 16 with an E5M2 scale. ``RAW`` is an all-gather level only: it moves the
-shard's bytes unchanged, whatever its dtype.
+Levels:
 
-Calls need not alternate: one inbox and one colour per block serve every kernel,
-in any order.
+* ``FP``: exact (bf16 on the wire, fp32 sum in rank order).
+* ``INT8``, ``INT6``, ``INT4``: quantize each value once per call, in groups
+  of 16 with an E5M2 scale.
+* ``RAW``: all-gather only. Moves the shard's bytes unchanged, any dtype.
 
-Every rank must make the same calls in the same order, as with any collective,
-and one object's calls must run one after another: on one stream, or ordered
-across streams by events. Two at once would share the colour array and the
-inbox regions.
-Construction is a collective too: it exchanges IPC handles over *group*, which
-must not be an NCCL group. So is the first load of each kernel: the ranks vote
-on it over *group*.
+Calls may follow in any order: one inbox and one colour per block serve every
+kernel.
+
+Every rank must make the same calls in the same order. Calls of one object
+must not overlap: run them on one stream, or order streams with events.
+Overlapping calls would share the colour array and inbox regions.
+
+Collective operations: construction (exchanges IPC handles over *group*, which
+must not be an NCCL group) and the first load of each kernel (ranks vote over
+*group*).
 """
 
 from __future__ import annotations
@@ -70,9 +72,9 @@ LEVEL_CODECS = {FP: "bf16", INT8: "int8", INT6: "int6", INT4: "int4", RAW: "raw"
 # Threads per workgroup.
 DEFAULT_BLOCK = 256
 _OWNER = "FlyQuickRsAg"
-# The residency tables of ``clamp_grid_cap`` name the wire formats of the
-# all-reduce; the exact codec has the fp16 passthrough's geometry.
-# INT8 and the byte gather take the widest of them, fp16's.
+# ``clamp_grid_cap`` tables are keyed by all-reduce wire formats. The exact
+# codec has the fp16 passthrough geometry. INT8 and ``raw`` use the widest,
+# fp16.
 _RESIDENCY_CODEC = {
     "bf16": "fp16",
     "int8": "fp16",
@@ -83,20 +85,18 @@ _RESIDENCY_CODEC = {
 
 
 def _rs_prefetch(codec: str, num_tiles: int, grid: int) -> bool:
-    """Whether a reduce-scatter of *num_tiles* tiles launches the pipelined
-    kernel.
+    """Whether a reduce-scatter of *num_tiles* tiles uses the pipelined kernel.
 
-    It overlaps a block's next tile with its current one, which pays only at
-    the quantized levels: it hides the quantize. When no block has a second
-    tile there is nothing to overlap, and its prefetch past the last tile only
-    adds latency.
+    It overlaps a block's next tile with its current one, which hides the
+    quantize. It pays off only at quantized levels, and only if some block has
+    a second tile.
     """
     return codec != "bf16" and num_tiles > grid
 
 
 def _rs_variant(codec: str, num_tiles: int, grid: int, halo: bool) -> tuple:
-    """The ``_spec`` arguments ``(op, codec, own_via_codec, stacked,
-    prefetch)`` of the reduce-scatter kernel a call launches."""
+    """``_spec`` arguments ``(op, codec, own_via_codec, stacked, prefetch)``
+    of the reduce-scatter kernel a call launches."""
     return (
         "rs",
         codec,
@@ -115,15 +115,14 @@ def _codec_of(level: int) -> str:
 class FlyQuickRsAg:
     """Reduce-scatter and all-gather of row blocks over an intra-node group.
 
-    *max_bytes* bounds the full tensor of any call (the reduce-scatter's
-    input, the all-gather's output). The inbox does not depend on it: the
-    kernels are persistent, so the inbox is sized by the grid.
+    *max_bytes* bounds the full tensor of any call (reduce-scatter input,
+    all-gather output). The inbox size depends on the grid, not on it.
     """
 
     @staticmethod
     def supported(world_size: int) -> bool:
-        """Whether this build runs at *world_size* on this device and link:
-        the checks of the constructor that do not need a group."""
+        """Whether this build runs at *world_size* on this device and link
+        (the constructor checks that need no group)."""
         try:
             check_world_size(int(world_size))
             from aiter.jit.utils.chip_info import get_gfx_runtime
@@ -149,12 +148,12 @@ class FlyQuickRsAg:
         self._has_launched = False
         rank = dist.get_rank(group=group)
         world_size = dist.get_world_size(group=group)
-        # Properties of the group, the same on every rank.
+        # Group properties; the same on every rank.
         check_world_size(world_size)
         _validate_ipc_process_group(
             group, rank=rank, world_size=world_size, owner=_OWNER
         )
-        # Every rank shares its verdict first and they all raise together.
+        # Share the verdict first so all ranks raise together.
         try:
             arch, link, codec = self._check_args(max_bytes, level, block)
             if device is None:
@@ -163,8 +162,8 @@ class FlyQuickRsAg:
             error = None
         except (ValueError, RuntimeError, TypeError) as e:
             error = e
-        # Every rank must also agree on what shapes the inbox and on what a
-        # call accepts; a mismatch would hang the first call.
+        # Ranks must agree on the inbox shape and on what a call accepts;
+        # a mismatch would hang the first call.
         mine = (max_bytes, level, block, grid_cap)
         theirs = [None] * world_size
         dist.all_gather_object(
@@ -219,7 +218,7 @@ class FlyQuickRsAg:
             inbox_flags, _ = resolve_inbox_flags(INBOX_MEMORY, world_size, link)
             self._specs = {}
             first = self._spec("rs", codec, False, prefetch=codec != "bf16")
-            # The one inbox and colour array every kernel shares.
+            # The inbox and colour array shared by all kernels.
             self._engine = _StEngine(
                 spec=first,
                 group=group,
@@ -232,8 +231,8 @@ class FlyQuickRsAg:
 
     @staticmethod
     def _check_args(max_bytes, level, block) -> tuple[str, str, str]:
-        """``(arch, link, codec)`` of this process, or raise if it cannot
-        build the engine *max_bytes*, *level* and *block* ask for."""
+        """Return ``(arch, link, codec)`` of this process, or raise if it
+        cannot build the requested engine."""
         arch = require_arch(owner=_OWNER)
         if arch not in SUPPORTED_ARCHS:
             raise RuntimeError(f"{_OWNER} supports {SUPPORTED_ARCHS}, got {arch}")
@@ -280,14 +279,14 @@ class FlyQuickRsAg:
         return spec
 
     def _load_checked(self, spec, args) -> dict:
-        """Compile and load *spec*'s kernel without launching it, with its
-        whole grid resident, and return the compile hints of that binary.
-        See ``FlyQuickAllReduce._load_checked``.
+        """Compile and load *spec*'s kernel without launching it, with the
+        whole grid resident, and return its compile hints. See
+        ``FlyQuickAllReduce._load_checked``.
 
-        The first load of a kernel is a vote over the group. A compile or
-        load can fail on one rank alone, and that rank's peers would then
-        wait in their launch forever, so every rank raises together. Every
-        rank reaches the first load of a kernel at the same call."""
+        The first load of a kernel is a vote over the group. A compile or load
+        may fail on one rank only, and its peers would wait in their launch
+        forever, so all ranks raise together. All ranks reach the first load
+        of a kernel at the same call."""
         launch = spec["launch"]
         hints = self._hints.get(spec["tag"])
         if hints is not None:
@@ -319,13 +318,13 @@ class FlyQuickRsAg:
 
     def _launch(self, spec, inp, out, *, block_bytes, aux_bytes, length):
         """Launch *spec*'s kernel on the current stream. *length* is the bytes
-        each rank's slice of the call spans (the reduce-scatter's block plus
-        halo, the all-gather's block), which sets the tile count."""
+        of one rank's slice (reduce-scatter: block plus halo; all-gather:
+        block). It sets the tile count."""
         if self._engine is None:
             raise RuntimeError(f"{_OWNER} is closed")
         num_tiles = max(1, -(-length // self.chunk_bytes))
-        # The kernel's HBM views take 32-bit byte offsets, up to the end of
-        # the last (partial) tile.
+        # The kernel's HBM views use 32-bit byte offsets, up to the end of the
+        # last (partial) tile.
         if num_tiles * self.chunk_bytes > 1 << 32:
             raise ValueError(
                 f"{length} B per rank, in whole tiles of {self.chunk_bytes} B, "
@@ -347,7 +346,7 @@ class FlyQuickRsAg:
         self._has_launched = True
         with torch.cuda.device(self._device_index):
             if getattr(launch, "_cf", None) is not None:
-                # Loaded and checked already, under its hints.
+                # Already loaded and checked under its hints.
                 _run_compiled(launch, *args)
                 return
             hints = self._load_checked(spec, args)
@@ -358,14 +357,14 @@ class FlyQuickRsAg:
     def _compile_variants(
         levels, *, halo: bool, stacked: bool, reduce_scatter: bool
     ) -> list[tuple]:
-        """The ``_spec`` arguments ``(op, codec, own_via_codec, stacked,
-        prefetch)`` of every kernel ``compile`` builds."""
+        """``_spec`` arguments ``(op, codec, own_via_codec, stacked, prefetch)``
+        of every kernel ``compile`` builds."""
         variants = []
         for level in levels:
             codec = _codec_of(level)
             variants.append(("ag", codec, False, False, False))
             if reduce_scatter and level != RAW:
-                # Every reduce-scatter kernel a call can pick (_rs_prefetch).
+                # Every reduce-scatter kernel a call can pick (``_rs_prefetch``).
                 for pf in (True, False) if codec != "bf16" else (False,):
                     variants.append(("rs", codec, False, False, pf))
                     if halo and codec != "bf16":
@@ -382,12 +381,13 @@ class FlyQuickRsAg:
         stacked: bool = False,
         reduce_scatter: bool = True,
     ) -> None:
-        """Compile and load the kernels of *levels* (default: this object's)
-        on this rank, so that a later call can be captured in a graph. With
-        *halo*, the reduce-scatter's halo variant too; with *stacked*, the
-        segment-major all-gather; without *reduce_scatter*, the all-gathers
-        only. RAW has the all-gathers only. A collective: the first load of
-        each kernel is voted (``_load_checked``)."""
+        """Compile and load the kernels of *levels* (default: this object's
+        level) so that a later call can be captured in a graph.
+
+        *halo* adds the reduce-scatter halo variant, *stacked* the
+        segment-major all-gather, and ``reduce_scatter=False`` builds
+        all-gathers only. ``RAW`` has all-gathers only. Collective: the first
+        load of each kernel is voted (``_load_checked``)."""
         levels = (self.level,) if levels is None else tuple(levels)
         stream = fx.Stream(torch.cuda.current_stream(self._device_index))
         variants = self._compile_variants(
@@ -411,10 +411,10 @@ class FlyQuickRsAg:
 
     # ---- checks ------------------------------------------------------------
 
-    # A call raises only on what every rank's call shares: dtypes, shapes and
-    # sizes. Addresses and strides are this rank's own, and a raise on one
-    # rank alone would leave its peers spinning in the kernel, so a tensor
-    # the kernel cannot take as it is goes through a fresh one instead.
+    # A call raises only on what all ranks share: dtypes, shapes and sizes.
+    # Addresses and strides are per rank, and a raise on one rank would leave
+    # its peers spinning in the kernel. A tensor the kernel cannot take as is
+    # goes through a fresh tensor instead.
 
     def _check_tensor(self, t, name: str, ndim: int, dtype=torch.bfloat16) -> None:
         if not isinstance(t, torch.Tensor):
@@ -440,9 +440,9 @@ class FlyQuickRsAg:
 
     @classmethod
     def _output_of(cls, inp, out):
-        """Where the kernel writes *out*: *out* itself, or a fresh tensor to
-        copy into it afterwards if *out* is strided, misaligned or overlaps
-        *inp*, which the kernel reads while it writes."""
+        """*out* itself, or a fresh tensor to copy from afterwards if *out* is
+        strided, misaligned or overlaps *inp* (the kernel reads *inp* while it
+        writes)."""
         a0, b0 = int(inp.data_ptr()), int(out.data_ptr())
         a1 = a0 + inp.numel() * inp.element_size()
         b1 = b0 + out.numel() * out.element_size()
@@ -453,9 +453,9 @@ class FlyQuickRsAg:
     # ---- ops ---------------------------------------------------------------
 
     def reduce_scatter(self, full, out=None, halo_rows: int = 0, *, stream=None):
-        """This rank's rows of the sum of every rank's *full*, plus
-        *halo_rows* rows before them (after them on rank 0). On *stream*, a
-        ``torch.cuda.Stream``, if given, else the current stream."""
+        """This rank's rows of the sum of every rank's *full*, plus *halo_rows*
+        rows before them (after them on rank 0). Runs on *stream*
+        (``torch.cuda.Stream``) if given, else the current stream."""
         if stream is not None:
             with torch.cuda.stream(stream):
                 return self.reduce_scatter(full, out, halo_rows)
@@ -507,15 +507,15 @@ class FlyQuickRsAg:
         return out
 
     def all_gather(self, shard, out=None, level=None, *, stream=None):
-        """Every rank's *shard*, concatenated in rank order.
+        """Concatenate every rank's *shard* in rank order.
 
         *shard* is ``(S, H)``, gathered into ``(W*S, H)``, or ``(n, S, H)``,
-        gathered segment-major into ``(n, W*S, H)``: ``out[s, r*S:(r+1)*S]``
+        gathered segment-major into ``(n, W*S, H)``, where ``out[s, r*S:(r+1)*S]``
         is rank ``r``'s segment ``s``.
 
-        At ``level=RAW`` *shard* may be any dtype; its bytes arrive unchanged.
-        Every other level takes bf16. On *stream*, a ``torch.cuda.Stream``,
-        if given, else the current stream.
+        ``level=RAW`` takes any dtype and keeps the bytes unchanged. Other
+        levels take bf16. Runs on *stream* (``torch.cuda.Stream``) if given,
+        else the current stream.
         """
         if stream is not None:
             with torch.cuda.stream(stream):
@@ -572,8 +572,8 @@ class FlyQuickRsAg:
         return 0 if self._engine is None else int(self._engine.buf_bytes)
 
     def close(self) -> None:
-        """Free the inbox. Every rank must close after its last call has
-        completed on every rank."""
+        """Free the inbox. Close only after the last call has completed on
+        every rank."""
         eng = getattr(self, "_engine", None)
         if eng is None:
             return

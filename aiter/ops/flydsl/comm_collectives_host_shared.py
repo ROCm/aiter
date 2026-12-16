@@ -815,18 +815,15 @@ def check_resident_grid(
 def load_resident(
     launch, args, *, grid: int, block: int, cu_count: int, owner: str
 ) -> dict:
-    """Compile and load *launch* for *args* without launching it, so that its
-    whole persistent grid is resident, and return the compile hints of that
-    binary.
+    """Compile and load *launch* without launching it. Return its compile hints.
 
-    ``clamp_grid_cap`` sizes the grid from tables measured on the mesh. A
-    binary that does not fit it would hang. It is compiled again under the
-    waves-per-EU floor of its grid (``resident_waves_per_eu``) instead, which
-    makes the compiler cap its registers. Raises if even the floor does not
-    fit. FlyDSL keys its JIT cache on the hints, so every compile of the
-    kernel has to run under the hints returned here. The caller keeps them.
-
-    The occupancy query loads a module, which HIP graph capture forbids.
+    The persistent grid must be resident: ``clamp_grid_cap`` sizes it from
+    tables measured on the mesh, and a binary that does not fit would hang.
+    - Fallback: recompile under ``resident_waves_per_eu`` for the grid, which
+      caps registers. Raise if that still does not fit.
+    - FlyDSL keys its JIT cache on the hints: every compile of the kernel must
+      use the returned hints. The caller keeps them.
+    - The occupancy query loads a module, which HIP graph capture forbids.
     """
     compiled = load_launcher(launch, *args)
     hints = {}
@@ -836,8 +833,7 @@ def load_resident(
                 grid=grid, block=block, cu_count=cu_count
             )
         }
-        # The handle is the binary this compile resolved to, so the check
-        # holds even when the hinted compile is served from a cache.
+        # The handle is the resolved binary: the check holds on a cache hit.
         with CompilationContext.compile_hints(hints):
             compiled = load_launcher(launch, *args)
         check_resident_grid(launch, compiled, grid=grid, cu_count=cu_count, owner=owner)

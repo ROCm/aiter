@@ -11,9 +11,9 @@ them time and report that comparison, so the two tests cannot drift apart on
 method. It also reads the candidate files (``load_candidates``) through which
 the tuning suite pins FlyDSL configurations.
 
-``test_flydsl_quick_rs_ag.py`` (reduce-scatter and all-gather) uses the same
-timing, grading and reporting functions, without the all-reduce-only options
-of ``add_bench_args``.
+``test_flydsl_quick_rs_ag.py`` (reduce-scatter, all-gather) reuses the timing,
+grading and reporting functions, without the all-reduce-only options of
+``add_bench_args``.
 
 The comparison is meant to be unbiased between the candidates. Every rule
 below removes a difference that is in the harness, not in the kernel:

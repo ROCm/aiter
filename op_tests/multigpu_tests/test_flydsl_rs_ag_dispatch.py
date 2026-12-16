@@ -1,58 +1,57 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""The FlyDSL reduce-scatter and all-gather behind the communicators
+"""FlyDSL reduce-scatter and all-gather behind the communicators
 (``FlyDSLQuickRsAg``, ``AITER_FLY_RS_AG``).
 
-Each spawn stands up the production TP group (``init_distributed_environment``,
-``ensure_model_parallel_initialized``, the custom all-reduce on) with
-``AITER_FLY_RS_AG=<level>``, and calls ``GroupCoordinator.reduce_scatter_tensor``
-and ``GroupCoordinator.all_gather``. A wrapper on the engine records whether
-FlyDSL served each call. Every rank grades its own output:
+Environment setup: each spawn builds the production TP group
+(``init_distributed_environment``, ``ensure_model_parallel_initialized``,
+custom all-reduce on) with ``AITER_FLY_RS_AG=<level>`` and calls
+``GroupCoordinator.reduce_scatter_tensor`` and ``GroupCoordinator.all_gather``.
+A wrapper on the engine records whether FlyDSL served each call. Each rank
+grades its own output:
 
-* ``window`` -- payloads at both ends of each shipped window and one row
-  below it: served exactly when the window holds the payload.
-* ``rs`` / ``ag`` -- ``[T, H]`` along dim 0, and ``[1, T, H]`` along dim 1
-  (only 1s before the split): served. ``FP`` must equal the fp32 sum in rank
-  order rounded once (``rs``) or ``torch.cat`` (``ag``) bit for bit; INT8,
-  INT6 and INT4 must stay within sglang ``QuickRsAg``'s tolerances.
-* ``ag_raw`` -- an int32 gather, a third of whose dwords are all ones (the
-  inbox sentinel): served at the RAW level, bit for bit.
-* ``rs_misaligned`` / ``ag_misaligned`` -- an input 2 B past a 16 B boundary:
-  served through a staged copy.
-* ``ag_nocustom`` -- ``all_gather(use_custom=False)``: still served.
-* ``rs_lastdim`` / ``ag_lastdim`` -- a split along the last dim of
-  ``[T, H]``, ``T > 1``: declined, and the fallback's result is right.
-* ``graph`` -- a reduce-scatter and the all-gather of its result, captured in
-  one graph under ``graph_capture()`` (FlyDSL's first launch in the capture)
-  and replayed on fresh inputs.
-* ``parts`` -- ``all_gather_parts`` on the object set up from the
-  environment: its RAW kernel compiles at the first call when no window
-  routes RAW. Bit for bit.
-* ``skew`` (one spawn per TP) -- ``AITER_FLY_RS_AG`` unset on the last rank
-  alone: no rank builds, the init returns, and calls fall back.
+* ``window``: payloads at both ends of each shipped window and one row below
+  it. Served exactly when the window holds the payload.
+* ``rs`` / ``ag``: ``[T, H]`` along dim 0, ``[1, T, H]`` along dim 1 (only 1s
+  before the split). Served. FP is bit for bit equal to the fp32 sum in rank
+  order rounded once (``rs``) or ``torch.cat`` (``ag``). INT8, INT6, INT4 stay
+  within sglang ``QuickRsAg`` tolerances.
+* ``ag_raw``: int32 gather, a third of the dwords all ones (inbox sentinel).
+  Served at the RAW level, bit for bit.
+* ``rs_misaligned`` / ``ag_misaligned``: input 2 B past a 16 B boundary.
+  Served through a staged copy.
+* ``ag_nocustom``: ``all_gather(use_custom=False)``. Still served.
+* ``rs_lastdim`` / ``ag_lastdim``: split along the last dim of ``[T, H]``,
+  ``T > 1``. Declined, fallback result correct.
+* ``graph``: reduce-scatter and all-gather of its result captured in one graph
+  under ``graph_capture()`` (first FlyDSL launch inside the capture), replayed
+  on fresh inputs.
+* ``parts``: ``all_gather_parts`` on the environment's object. Its RAW kernel
+  compiles at the first call when no window routes RAW. Bit for bit.
+* ``skew`` (one spawn per TP): ``AITER_FLY_RS_AG`` unset on the last rank only.
+  No rank builds, init returns, calls fall back.
 
 Windows: ``rs_ag_policy.RS_AG_POLICIES``. A level without a window at a TP
-builds nothing, and the spawn reports that instead.
+builds nothing. The spawn reports that.
 
-The direct setup (``FlyDSLQuickRsAg(group, level=..., max_bytes=...)``, which
-SGLang's ``QuickRsAg`` wraps) has one spawn per TP over a plain gloo group,
-with ``AITER_FLY_RS_AG`` and the window overrides set to what would turn the
-environment's setup off:
+Direct setup (``FlyDSLQuickRsAg(group, level=..., max_bytes=...)``, wrapped by
+SGLang's ``QuickRsAg``): one spawn per TP over a plain gloo group, with
+``AITER_FLY_RS_AG`` and the window overrides set to turn the environment setup
+off.
 
-* ``direct parts`` -- ``all_gather_parts`` of one to four parts of different
-  dtypes and widths (the packed MoE input of SGLang's sequence-parallel
-  prefill), a third of whose rows are all ones (the inbox sentinel): bit for
-  bit. ``direct parts staged``: only rank 0's parts are a misaligned and a
-  strided view.
-* ``direct capture`` -- a halo reduce-scatter, a stacked RAW gather, a parts
-  gather and a gather at the level, launched first inside one graph capture,
-  then replayed on fresh inputs. The constructor must have compiled them.
-* ``direct refused`` -- an unknown level, RAW as the reducing level,
-  ``max_bytes`` out of range or different across ranks, five parts, a bad
-  second part: each raises on every rank, and the object still serves calls
-  afterwards. A level or ``max_bytes`` only rank 0 gets wrong raises on every
-  rank too, rather than leaving the others waiting.
+* ``direct parts``: ``all_gather_parts`` of 1 to 4 parts of different dtypes
+  and widths (packed MoE input of SGLang sequence-parallel prefill), a third of
+  the rows all ones (inbox sentinel). Bit for bit.
+  ``direct parts staged``: only rank 0's parts are a misaligned and a strided
+  view.
+* ``direct capture``: halo reduce-scatter, stacked RAW gather, parts gather and
+  gather at the level, first launched inside one graph capture, replayed on
+  fresh inputs. The constructor must have compiled them.
+* ``direct refused``: unknown level, RAW as reducing level, ``max_bytes`` out
+  of range or different across ranks, five parts, bad second part. Each raises
+  on every rank, and the object still serves afterwards. A level or
+  ``max_bytes`` wrong on rank 0 only raises on every rank, so no rank waits.
 """
 
 import argparse
@@ -67,18 +66,18 @@ LEVELS = ("FP", "INT8", "INT6", "INT4")
 # Relative L2 bounds of sglang's QuickRsAg tests, per level.
 TOLERANCE = {"FP": 0.0, "INT8": 0.03, "INT6": 0.08, "INT4": 0.3}
 HIDDEN = 2048
-# The largest payload a probe takes, so unbounded windows stay testable.
+# Largest probe payload; keeps unbounded windows testable.
 TOP_PAYLOAD_BYTES = 64 << 20
 GRAPH_REPLAYS = 3
 SPAWN_TIMEOUT_S = 1200
-# Rows of a direct-setup block: no tile count divides them.
+# Rows of a direct-setup block; no tile count divides them.
 DIRECT_ROWS = 37
-# Relative L2 of an INT4 reduce-scatter + exact gather on integer data.
+# Relative L2 bound: INT4 reduce-scatter + exact gather on integer data.
 INT4_TOLERANCE = 0.3
 
 
 def _inputs(tp, shape, seed, device, integer=False):
-    """Every rank's input, the same on every rank."""
+    """All ranks' inputs; identical on every rank."""
     out = []
     for r in range(tp):
         g = torch.Generator().manual_seed(seed * 131 + r)
@@ -103,7 +102,7 @@ def _rel_l2(out, ref):
 
 
 def _grade(out, ref, level):
-    """``(ok, err)``: bit for bit at FP, else within the level's bound."""
+    """``(ok, err)``: bit for bit at FP, else within the level bound."""
     if out.shape != ref.shape:
         return False, float("inf")
     if level == "FP":
@@ -115,8 +114,7 @@ def _grade(out, ref, level):
 
 
 def _random_bytes(shape, dtype, seed):
-    """Random bits as *dtype*, a third of the rows all ones (the inbox
-    sentinel)."""
+    """Random bits as *dtype*; a third of the rows all ones (inbox sentinel)."""
     g = torch.Generator().manual_seed(seed)
     size = torch.empty((), dtype=dtype).element_size()
     raw = torch.randint(
@@ -135,8 +133,8 @@ def _raises(fn, needle):
 
 
 def _rows_in(window, tp, row_bytes, *, top=False):
-    """The fewest (or, with *top*, the most) rows, a multiple of *tp*, whose
-    full tensor the window holds, capped at ``TOP_PAYLOAD_BYTES``; or None."""
+    """Fewest (with *top*, most) rows, a multiple of *tp*, whose full tensor the
+    window holds, capped at ``TOP_PAYLOAD_BYTES``; None if there are none."""
     lo, hi = window.inclusive_range()
     hi = min(hi, TOP_PAYLOAD_BYTES)
     step = tp * row_bytes
@@ -155,7 +153,7 @@ def _init(rank, tp, init_method, level):
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     os.environ["AITER_FLY_AR"] = "0"
-    # Unset, not NONE: NONE still loads quick reduce's HIP module.
+    # Unset, not NONE: NONE still loads the quick reduce HIP module.
     os.environ.pop("AITER_QUICK_REDUCE_QUANTIZATION", None)
     if level is None:
         os.environ.pop("AITER_FLY_RS_AG", None)
@@ -188,7 +186,7 @@ def _worker(*, rank, tp, init_method, level):
 
     tp_group, device = _init(rank, tp, init_method, level)
     fly = tp_group.device_communicator.rs_ag_comm
-    # By op name: "rs", "ag" and "raw".
+    # Keyed by op name: "rs", "ag", "raw".
     policy = rs_ag_policy.resolve_rs_ag_policy(world_size=tp, level=level)
     windows = {op.value: w for op, w in policy.windows().items()}
     rows = []
@@ -232,7 +230,7 @@ def _worker(*, rank, tp, init_method, level):
             if served:
                 ok, err = _grade(out, ref, level)
             else:
-                # The fallback sums in its own order: within bf16 rounding.
+                # Fallback sums in its own order: within bf16 rounding.
                 err = _rel_l2(out, ref)
                 ok = err < 1e-2
             record(case, served, expect, ok, err, x.numel() * 2)
@@ -266,13 +264,13 @@ def _worker(*, rank, tp, init_method, level):
             record(case, served, expect, ok, err, out.numel() * out.element_size())
 
         def misaligned(x):
-            # 2 B past a 16 B boundary, the same shape and values.
+            # 2 B past a 16 B boundary; same shape and values.
             buf = torch.empty(x.numel() + 8, dtype=x.dtype, device=x.device)
             y = buf[1 : 1 + x.numel()].view(x.shape)
             y.copy_(x)
             return y
 
-        # Window edges, and one row-block below each window.
+        # Window edges and one row-block below each window.
         for op, fn in (("rs", rs), ("ag", ag)):
             w = windows.get(op)
             if w is None:
@@ -301,13 +299,13 @@ def _worker(*, rank, tp, init_method, level):
             ag("ag_dim1", (1, s, HIDDEN), 1, True)
             ag("ag_misaligned", (s, HIDDEN), 0, True, x_of=misaligned)
             ag("ag_nocustom", (s, HIDDEN), 0, True, use_custom=False)
-            # Two rows at least: a one-row last-dim gather is the flat one.
+            # At least 2 rows: a one-row last-dim gather is the flat one.
             ag("ag_lastdim", (max(s, 2), HIDDEN), 1, False, use_custom=True)
         t_raw = _rows_in(windows["raw"], tp, row_bytes) if "raw" in windows else None
         if t_raw is not None:
             ag("ag_raw", (t_raw // tp, HIDDEN // 2), 0, True, integer=True)
 
-        # The row-block API of the object set up from the environment.
+        # Row-block API of the environment's object.
         parts = [
             [
                 _random_bytes((64, 48), torch.uint8, 300 + r),
@@ -325,7 +323,7 @@ def _worker(*, rank, tp, init_method, level):
         record("parts", bool(ran), True, ok, 0.0 if ok else 1.0, 64 * 64 * tp)
 
         if t_rs is not None and t_ag is not None:
-            # One shape both windows hold, if there is one.
+            # A shape both windows hold, if any.
             t = max(t_rs, t_ag)
             if windows["rs"].contains(t * row_bytes) and windows["ag"].contains(
                 t * row_bytes
@@ -337,7 +335,7 @@ def _worker(*, rank, tp, init_method, level):
 
 
 def _graph(tp_group, rank, tp, device, level, t, ran):
-    """A reduce-scatter and the all-gather of its result in one graph."""
+    """Reduce-scatter and all-gather of its result in one graph."""
     from aiter.dist.parallel_state import graph_capture
 
     x = torch.empty((t, HIDDEN), dtype=torch.bfloat16, device=device)
@@ -363,7 +361,7 @@ def _graph(tp_group, rank, tp, device, level, t, ran):
         if level == "FP":
             ok_ag, err_ag = _grade(out, total, level)
         else:
-            # Quantized twice: allow both bounds.
+            # Quantized twice: both bounds.
             err_ag = _rel_l2(out, total)
             ok_ag = err_ag <= 2 * TOLERANCE[level]
         rows.append(
@@ -380,7 +378,7 @@ def _graph(tp_group, rank, tp, device, level, t, ran):
 
 
 def _skew_worker(*, rank, tp, init_method, level):
-    """``AITER_FLY_RS_AG`` unset on the last rank: no rank builds."""
+    """``AITER_FLY_RS_AG`` unset on the last rank; no rank builds."""
     tp_group, device = _init(rank, tp, init_method, None if rank == tp - 1 else level)
     built = tp_group.device_communicator.rs_ag_comm is not None
     try:
@@ -394,12 +392,12 @@ def _skew_worker(*, rank, tp, init_method, level):
 
 
 def _direct_worker(*, rank, tp, init_method):
-    """The direct setup over a gloo group, whatever the environment says."""
+    """Direct setup over a gloo group, independent of the environment."""
     import torch.distributed as dist
 
     from aiter.dist.device_communicators.flydsl_backends import FlyDSLQuickRsAg
 
-    # What would turn the environment's setup off.
+    # Turn the environment setup off.
     os.environ["AITER_FLY_RS_AG"] = "0"
     os.environ["AITER_FLY_AG_MAX_BYTES"] = "0"
     os.environ["AITER_FLY_RS_MAX_BYTES"] = "0"
@@ -460,7 +458,7 @@ def _direct_worker(*, rank, tp, init_method):
                     "multiple of 16",
                 ),
             )
-            # Only rank 0's parts are a misaligned view and a strided one.
+            # Only rank 0's parts are a misaligned and a strided view.
             parts = [
                 [
                     _random_bytes((DIRECT_ROWS, 64), torch.uint8, 500 + r),
@@ -485,7 +483,7 @@ def _direct_worker(*, rank, tp, init_method):
                     for i, o in enumerate(outs)
                 ),
             )
-            # Still serves after the refused calls.
+            # Still serves after refused calls.
             outs = qr.all_gather_parts(one)
             torch.cuda.synchronize()
             record(
@@ -537,7 +535,7 @@ def _direct_worker(*, rank, tp, init_method):
 
 
 def _direct_capture(cls, group, rank, tp, device):
-    """The sequence-parallel step's calls, first launched in a graph capture."""
+    """Sequence-parallel step calls, first launched in a graph capture."""
     import torch.distributed as dist
 
     s, hidden, halo = 64, 1024, 3

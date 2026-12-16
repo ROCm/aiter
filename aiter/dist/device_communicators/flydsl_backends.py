@@ -1031,22 +1031,22 @@ def _split_dim(t: torch.Tensor, dim: int) -> int | None:
 
 
 def _rs_ag_compile_levels(level: int, windows) -> tuple[int, ...]:
-    """The ``FlyQuickRsAg`` levels whose kernels a call can take: *level*,
-    and RAW only if the policy gives the RAW gather a window."""
+    """``FlyQuickRsAg`` levels whose kernels a call can use: *level*, plus RAW
+    if the policy gives the RAW gather a window."""
     if rs_ag_policy.RsAgOp.RawGather in windows:
         return (level, quick_rs_ag.RAW)
     return (level,)
 
 
-# The variables that set up ``FlyDSLQuickRsAg`` from the environment, for logs.
+# Environment variables that configure ``FlyDSLQuickRsAg``, for logs.
 _RS_AG_ENV = "AITER_FLY_RS_AG and AITER_FLY_{RS,AG}_*"
-# The levels of a row-block all-gather, by name.
+# Row-block all-gather levels.
 _GATHER_LEVELS = ("FP", "INT8", "INT6", "INT4", "RAW")
 
 
 def _direct_gather_levels(level: int) -> tuple[int, ...]:
-    """The ``FlyQuickRsAg`` levels whose all-gathers the direct setup
-    compiles besides *level*'s: every other level ``all_gather`` takes."""
+    """Levels besides *level* whose all-gathers the direct setup compiles:
+    every other level ``all_gather`` accepts."""
     return tuple(
         lv
         for lv in (getattr(quick_rs_ag, name) for name in _GATHER_LEVELS)
@@ -1055,61 +1055,62 @@ def _direct_gather_levels(level: int) -> tuple[int, ...]:
 
 
 class FlyDSLQuickRsAg:
-    """The Lamport row-block reduce-scatter and all-gather (``FlyQuickRsAg``):
-    the one communicator over those kernels, behind the communicators'
-    ``reduce_scatter`` and ``all_gather``, and for callers that own their row
-    layout, such as SGLang's sequence-parallel prefill.
+    """Lamport row-block reduce-scatter and all-gather (``FlyQuickRsAg``).
 
-    It is set up in one of two ways:
+    It serves the communicators' ``reduce_scatter`` and ``all_gather`` and
+    callers that own their row layout, such as SGLang's sequence-parallel
+    prefill.
+
+    Setup, one of:
 
     * **From the environment** (no *level*), for ``CudaCommunicator``.
-      ``AITER_FLY_RS_AG`` opts in and names the level of bf16 calls (``FP``,
-      exact, or ``INT8``, ``INT6``, ``INT4``). The policy
-      (``resolve_rs_ag_policy``) gives each op its window of payloads. If a
-      rank cannot build, every rank declines and ``disabled`` is True.
-    * **Directly** (*level* and *max_bytes*). Every op serves every payload
-      up to *max_bytes*, at most ``MAX_BYTES``, and no environment variable
-      applies. If a rank cannot build, every rank raises.
+      ``AITER_FLY_RS_AG`` opts in and sets the level of bf16 calls (``FP``,
+      ``INT8``, ``INT6`` or ``INT4``). ``resolve_rs_ag_policy`` gives each op
+      its payload window. If any rank cannot build, all ranks decline and
+      ``disabled`` is True.
+    * **Directly** (*level* and *max_bytes*). Every op serves every payload up
+      to *max_bytes* (at most ``MAX_BYTES``). No environment variable applies.
+      If any rank cannot build, all ranks raise.
 
-    It has two APIs:
+    APIs:
 
-    * The dispatcher's: ``should_fly_rs`` / ``fly_rs`` and ``should_fly_ag``
-      / ``fly_ag``. They serve a split along *dim* that cuts the flat buffer
-      into contiguous blocks, inside the windows. The gates look at shapes,
-      dtypes and sizes only, so every rank takes the same path. They never
-      raise.
-    * Row blocks: ``reduce_scatter`` (with a halo), ``all_gather`` (plain,
-      stacked, or RAW for any dtype) and ``all_gather_parts``. A call raises
-      on a shape, dtype or size it cannot serve. Those are the same on every
-      rank, so every rank raises.
+    * Dispatcher: ``should_fly_rs`` / ``fly_rs`` and ``should_fly_ag`` /
+      ``fly_ag``. They serve a split along *dim* that cuts the flat buffer into
+      contiguous blocks, inside the windows. The gates check shapes, dtypes and
+      sizes only, so all ranks take the same path. They never raise.
+    * Row blocks: ``reduce_scatter`` (with halo), ``all_gather`` (plain,
+      stacked, or RAW for any dtype) and ``all_gather_parts``. A call raises on
+      an unsupported shape, dtype or size. These are the same on every rank, so
+      all ranks raise.
 
-    Set up directly, construction compiles every kernel a call can take: the
-    reduce-scatters of the level and the all-gathers of every level. Any call
-    may then be the first one inside a HIP graph capture. Set up from the
-    environment, construction compiles what the windows route; a row-block
-    call they do not route (a halo, a stacked gather, another level's
-    gather) compiles its kernel on its first call instead, which must be
-    outside a capture. Every rank votes on that compile, so a failure on one
-    rank raises on every rank.
+    Compilation:
+
+    * Direct setup compiles every kernel a call can use: the reduce-scatters of
+      the level and the all-gathers of every level. Any call can then be the
+      first one inside a HIP graph capture.
+    * Environment setup compiles the kernels the windows route. A row-block
+      call the windows do not route (halo, stacked gather, another level's
+      gather) compiles on its first call, which must be outside a capture. All
+      ranks vote on that compile, so a failure on one rank raises on all.
 
     A strided or misaligned tensor is staged through a fresh one. Calls must
-    run in the same order on every rank, one after another: on one stream,
-    or ordered across streams by events. Construction is collective over
-    *group*, a non-NCCL group of one node. ``close()`` (or leaving a ``with``
-    block) frees the inbox that the peers map: close every rank after its
-    last call has completed on every rank.
+    run in the same order on every rank and must not overlap: use one stream,
+    or order streams with events. Construction is collective over *group*, a
+    non-NCCL group of one node. ``close()`` (or leaving a ``with`` block) frees
+    the inbox that peers map. Close only after the last call has completed on
+    every rank.
     """
 
-    # The largest max_bytes of the direct setup. A stacked gather addresses
-    # its output with 32-bit offsets, which this keeps well inside.
+    # Largest max_bytes of the direct setup. A stacked gather uses 32-bit output
+    # offsets; this keeps them in range.
     MAX_BYTES = 1 << 30
-    # The most parts one all_gather_parts takes.
+    # Most parts one ``all_gather_parts`` takes.
     MAX_PARTS = 4
 
     @staticmethod
     def supported(world_size: int) -> bool:
-        """Whether the kernels run a group of *world_size* ranks here:
-        flydsl, gfx950, xGMI and 2, 4 or 8 ranks. Compiles nothing."""
+        """Whether the kernels run a group of *world_size* ranks here (flydsl,
+        gfx950, xGMI, 2, 4 or 8 ranks). Compiles nothing."""
         if not _FLY_IMPORT_OK:
             return False
         try:
@@ -1144,7 +1145,7 @@ class FlyDSLQuickRsAg:
             policy = self._agree_env(group, world_size, level)
             if policy is None:
                 return
-            # max_bytes only bounds a call; the inbox is sized by the grid.
+            # max_bytes only bounds a call; the grid sizes the inbox.
             max_bytes = max(w.inclusive_range()[1] for w in policy.windows().values())
 
         windows = policy.windows()
@@ -1195,8 +1196,8 @@ class FlyDSLQuickRsAg:
         )
 
     def _agree_env(self, group, world_size: int, level):
-        """The policy of the environment's *level*, if every rank resolved
-        the same one; else None. Every rank votes, whatever it resolved."""
+        """Policy of the environment's *level* if all ranks resolved the same
+        one, else None. Every rank votes regardless of what it resolved."""
         digest = _POLICY_DECLINED
         policy = None
         if level is None:
@@ -1204,8 +1205,8 @@ class FlyDSLQuickRsAg:
         elif world_size not in rs_ag_policy.SUPPORTED_WORLDS:
             logger.debug("%s disabled: no kernel for TP%d.", self._tag, world_size)
         else:
-            # The level, the arch, the link and the overrides come from each
-            # process; a digest of the policy is what the ranks compare.
+            # Level, arch, link and overrides are per process. Ranks compare a
+            # digest of the policy.
             try:
                 policy = rs_ag_policy.resolve_rs_ag_policy(
                     world_size=world_size, level=level
@@ -1223,10 +1224,10 @@ class FlyDSLQuickRsAg:
         return policy
 
     def _agree_direct(self, group, world_size: int, level, max_bytes):
-        """``(policy, max_bytes)`` of the direct setup, the same on every
-        rank; else raise on every rank. The level and *max_bytes* come from
-        each process, and a rank that refused them alone would leave its
-        peers waiting in the engine's construction."""
+        """``(policy, max_bytes)`` of the direct setup, equal on all ranks, else
+        raise on all ranks. Level and *max_bytes* are per process, and a rank
+        that refused them alone would leave its peers waiting in the engine's
+        construction."""
         digest = _POLICY_DECLINED
         error = policy = None
         try:
@@ -1269,8 +1270,7 @@ class FlyDSLQuickRsAg:
     # ---- the dispatcher's API ------------------------------------------------
 
     def _eligible(self, t: torch.Tensor, dim: int) -> int | None:
-        """*dim* normalized if *t* is a tensor this path can split along it,
-        else None."""
+        """Normalized *dim* if this path can split *t* along it, else None."""
         if self.disabled or torch.compiler.is_compiling():
             return None
         if not isinstance(t, torch.Tensor) or t.device != self.device:
@@ -1291,7 +1291,8 @@ class FlyDSLQuickRsAg:
         # Each rank's block is whole 16 B atoms.
         if nbytes % (16 * self.world_size):
             return False
-        # An open window has no upper end; the engine refuses past max_bytes.
+        # An open window has no upper bound; the engine rejects sizes over
+        # max_bytes.
         return nbytes <= self.max_bytes and window.contains(nbytes)
 
     def fly_rs(self, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
@@ -1299,8 +1300,8 @@ class FlyDSLQuickRsAg:
         :meth:`should_fly_rs` said yes."""
         w = self.world_size
         n = inp.numel() // w
-        # reshape copies a strided input. The engine stages a misaligned one,
-        # and an output it cannot write in place.
+        # ``reshape`` copies a strided input. The engine stages a misaligned
+        # input and an output it cannot write in place.
         if out.is_contiguous():
             self.reduce_scatter(inp.reshape(w, n), out.view(1, n))
         else:
@@ -1327,20 +1328,20 @@ class FlyDSLQuickRsAg:
         return nbytes <= self.max_bytes and window.contains(nbytes)
 
     def fly_ag(self, inp: torch.Tensor, dim: int = 0) -> torch.Tensor:
-        """The all-gather of *inp* along *dim*. Only call when
-        :meth:`should_fly_ag` said yes."""
+        """All-gather *inp* along *dim*. Only call when :meth:`should_fly_ag`
+        said yes."""
         d = _split_dim(inp, dim)
         w, n = self.world_size, inp.numel()
         shape = inp.shape[:d] + (w * inp.shape[d],) + inp.shape[d + 1 :]
         out = torch.empty((w, n), dtype=inp.dtype, device=inp.device)
-        # reshape copies a strided input; the engine stages a misaligned one.
+        # ``reshape`` copies a strided input; the engine stages a misaligned one.
         self.all_gather(inp.reshape(1, n), out)
         return out.view(shape)
 
     # ---- row blocks ----------------------------------------------------------
 
     def _served(self):
-        """The engine, or raise if there is none."""
+        """Return the engine, or raise if there is none."""
         if self.engine is None:
             raise RuntimeError(f"{self._tag} is disabled or closed")
         return self.engine
@@ -1352,11 +1353,14 @@ class FlyDSLQuickRsAg:
         *,
         halo_rows: int = 0,
     ) -> torch.Tensor:
-        """``(T, H)`` bf16 per rank -> ``(T/W + halo_rows, H)`` rows of the
-        sum at the level: this rank's block, preceded by *halo_rows* rows
-        (rank 0: followed by them), bitwise equal to those rows on their
-        owner. ``T`` divisible by ``W``; the block a multiple of 16 bytes,
-        and with a halo the block and the halo multiples of 32 bytes."""
+        """``(T, H)`` bf16 per rank -> ``(T/W + halo_rows, H)`` rows of the sum
+        at the level: this rank's block, preceded by *halo_rows* rows (followed
+        on rank 0). Halo rows are bitwise equal to the same rows on their
+        owner.
+
+        ``T`` must be divisible by ``W``. The block must be a multiple of 16
+        bytes. With a halo, the block and the halo must be multiples of 32
+        bytes."""
         return self._served().reduce_scatter(full, out, halo_rows)
 
     def all_gather(
@@ -1366,12 +1370,12 @@ class FlyDSLQuickRsAg:
         *,
         level: str | None = None,
     ) -> torch.Tensor:
-        """``(S, H)`` per rank -> ``(W*S, H)``, blocks in rank order; a
-        stacked ``(n, S, H)`` block gathers into ``(n, W*S, H)``,
-        segment-major. ``level="RAW"`` moves the bytes of any dtype
-        unchanged; the other levels take bf16. No *level* is the level for
-        bf16 and RAW for any other dtype. Each segment must be a multiple of
-        16 bytes."""
+        """``(S, H)`` per rank -> ``(W*S, H)``, blocks in rank order. A stacked
+        ``(n, S, H)`` block gathers segment-major into ``(n, W*S, H)``.
+
+        ``level="RAW"`` moves the bytes of any dtype unchanged. Other levels
+        take bf16. Without *level*, bf16 uses the setup level and other dtypes
+        use RAW. Each segment must be a multiple of 16 bytes."""
         engine = self._served()
         if level is None:
             raw = getattr(shard, "dtype", torch.bfloat16) != torch.bfloat16
@@ -1384,13 +1388,13 @@ class FlyDSLQuickRsAg:
 
     def all_gather_parts(self, *parts: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Exact all-gather of up to ``MAX_PARTS`` separately allocated parts
-        of this rank's block: each a non-empty ``(S, ...)`` tensor of any
-        dtype and a multiple of 16 bytes, gathered into ``(W*S, ...)``,
-        blocks in rank order. No concatenation before the gather and no
-        copies after it, unless a part is strided or misaligned.
+        of this rank's block. Each part is a non-empty ``(S, ...)`` tensor of
+        any dtype and a multiple of 16 bytes, gathered into ``(W*S, ...)`` in
+        rank order. No concatenation before or copy after the gather, unless a
+        part is strided or misaligned.
 
-        Every part is checked before the first is launched: a refusal after
-        a launch would leave the peers waiting in it."""
+        All parts are checked before the first launch, because a refusal after
+        a launch would leave the peers waiting."""
         engine = self._served()
         w = engine.world_size
         if not 1 <= len(parts) <= self.MAX_PARTS:
@@ -1419,11 +1423,11 @@ class FlyDSLQuickRsAg:
                 )
         outs = []
         for part in parts:
-            # Viewing the bytes needs a contiguous part; the engine stages a
+            # The byte view needs a contiguous part; the engine stages a
             # misaligned one.
             part = part.contiguous()
             out = part.new_empty((part.shape[0] * w, *part.shape[1:]))
-            # As bytes, one row per rank: RAW moves any dtype.
+            # Bytes, one row per rank: RAW moves any dtype.
             engine.all_gather(
                 part.view(-1).view(torch.uint8).view(1, -1),
                 out.view(-1).view(torch.uint8).view(w, -1),

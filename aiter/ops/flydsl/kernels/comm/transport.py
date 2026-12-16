@@ -429,14 +429,13 @@ def _color_io(colors_ptr, bid):
 
 
 def _atom_io(num_tiles, atoms, block, tid):
-    """``bind(addr, nbytes) -> (load, store)``: this thread's 16 B of one
-    payload atom of the i32 tensor at *addr*.
+    """``bind(addr, nbytes) -> (load, store)`` for the i32 tensor at *addr*.
 
-    The tensor is ``(num_tiles, atoms, block * 4)`` and thread *tid* owns i32
-    ``[4 * tid, 4 * tid + 4)`` of every atom row. ``load(tile, atom)`` reads
-    it as i32x4 and ``store(tile, atom, vec)`` writes it. The tensor is
-    bounded by *nbytes*, the live payload, so a partial last tile reads 0 and
-    its stores are dropped rather than faulting.
+    Tensor shape ``(num_tiles, atoms, block * 4)``. Thread *tid* owns i32
+    ``[4 * tid, 4 * tid + 4)`` (16 B) of every atom row.
+    ``load(tile, atom)`` returns i32x4. ``store(tile, atom, vec)`` writes it.
+    The tensor is bounded by *nbytes*: a partial last tile reads 0 and its
+    stores are dropped.
     """
     row_i32 = block * 4
     layout = fx.make_layout((num_tiles, atoms, row_i32), (atoms * row_i32, row_i32, 1))
@@ -475,19 +474,17 @@ def _atom_io(num_tiles, atoms, block, tid):
 
 
 def _atom_view(addr, nbytes, num_tiles, atoms, block, tid):
-    """``(load, store)`` of the one tensor at *addr* (``_atom_io``)."""
+    """``(load, store)`` of the tensor at *addr* (see ``_atom_io``)."""
     return _atom_io(num_tiles, atoms, block, tid)(addr, nbytes)
 
 
 def _payload_io(
     inp_ptr, out_ptr, nbytes, num_tiles, atoms, block, tid, decode=None, encode=None
 ):
-    """``(load, store)`` for this thread's 16 B of one payload atom.
+    """``(load, store)`` as ``_atom_io``, from *inp_ptr* to *out_ptr*.
 
-    As ``_atom_io``, with ``load(tile, atom)`` reading from *inp_ptr* and
-    passing the vector through *decode* if given, and ``store(tile, atom,
-    vec)`` writing ``encode(vec)`` to *out_ptr*. Both tensors are bounded by
-    *nbytes*.
+    ``load`` applies *decode* if given. ``store`` applies *encode* if given.
+    Both tensors are bounded by *nbytes*.
     """
     bind = _atom_io(num_tiles, atoms, block, tid)
     read, _ = bind(inp_ptr, nbytes)

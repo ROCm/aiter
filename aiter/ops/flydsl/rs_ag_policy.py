@@ -1,44 +1,43 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Every tuned decision of the FlyDSL reduce-scatter and all-gather behind the
+"""Dispatch policy of the FlyDSL reduce-scatter and all-gather behind the
 communicators: which payloads ``FlyQuickRsAg`` serves.
 
-**Kernels**
+**Ops**
 
-``FlyQuickRsAg`` (``aiter.ops.flydsl.quick_rs_ag``) is one Lamport lap of the
-mesh all-reduce run on its own, over row blocks:
+``FlyQuickRsAg`` (``aiter.ops.flydsl.quick_rs_ag``) runs one Lamport lap of the
+mesh all-reduce over row blocks:
 
-* **rs** -- the reduce-scatter. Rank ``r`` gets rows ``[r*T/W, (r+1)*T/W)``
-  of the bf16 sum, at the level's wire format.
-* **ag** -- the all-gather of bf16 row blocks, at the level's wire format.
-* **raw** -- the all-gather of any other dtype. It moves the bytes unchanged,
-  whatever the level.
+* **rs**: reduce-scatter. Rank ``r`` gets rows ``[r*T/W, (r+1)*T/W)`` of the
+  bf16 sum, in the level's wire format.
+* **ag**: all-gather of bf16 row blocks, in the level's wire format.
+* **raw**: all-gather of any other dtype. Moves the bytes unchanged at every
+  level.
 
-Levels: ``FP`` is exact (bf16 on the wire, an fp32 sum in rank order).
-``INT8``, ``INT6`` and ``INT4`` quantize every value once per call, in groups
-of 16 with an E5M2 scale.
+Levels: ``FP`` is exact (bf16 on the wire, fp32 sum in rank order). ``INT8``,
+``INT6`` and ``INT4`` quantize each value once per call, in groups of 16 with
+an E5M2 scale.
 
-**Which payloads**
+**Payload windows**
 
 ``RS_AG_POLICIES`` has one ``RsAgPolicy`` per ``(arch, link, world_size,
 level)``. A policy has one ``Window`` of payload sizes per op (``RsAgOp``):
-``min`` inclusive, ``max`` exclusive, ``max=None`` for no upper limit. The
-payload is the full tensor: the reduce-scatter's input, the all-gather's
-output. A missing or empty window disables the op, and a payload in no window
-goes to the custom all-reduce's reduce-scatter and all-gather, or to RCCL.
+``min`` inclusive, ``max`` exclusive, ``max=None`` for no limit. The payload is
+the full tensor (reduce-scatter input, all-gather output). A missing or empty
+window disables the op. A payload outside every window goes to the custom
+all-reduce's reduce-scatter and all-gather, or to RCCL.
 
-``resolve_rs_ag_policy`` gives the policy of a rank: the table row for the
-host's arch and link and the level, with the
-``AITER_FLY_{RS,AG}_{MIN,MAX}_BYTES`` overrides applied. The ``AG`` variables
-move the ``raw`` window too.
+``resolve_rs_ag_policy`` returns the table row for the host's arch, link and
+level, with the ``AITER_FLY_{RS,AG}_{MIN,MAX}_BYTES`` overrides applied. The
+``AG`` variables also move the ``raw`` window.
 
-The level comes from ``AITER_FLY_RS_AG`` (``level_from_env``), which is also
-the opt-in: unset, the communicators build nothing.
+``AITER_FLY_RS_AG`` (``level_from_env``) sets the level and is the opt-in:
+when unset, the communicators build nothing.
 
-A caller that names its level and its largest call itself
-(``FlyDSLQuickRsAg(level=..., max_bytes=...)``) takes ``direct_policy``
-instead: no table row and no environment variable.
+``direct_policy`` is for callers that set the level and the largest call
+themselves (``FlyDSLQuickRsAg(level=..., max_bytes=...)``): no table row, no
+environment variables.
 """
 
 from __future__ import annotations
@@ -65,11 +64,11 @@ logger = logging.getLogger(__name__)
 # Limits
 # ======
 
-# What the FlyDSL reduce-scatter and all-gather kernels and their host support.
+# Platforms the kernels and host code support.
 SUPPORTED_ARCHS = ("gfx950",)
-# The kernels poll an uncached inbox, which needs xGMI.
+# The kernels poll an uncached inbox, which requires xGMI.
 SUPPORTED_LINKS = ("xgmi",)
-# The levels ``AITER_FLY_RS_AG`` takes.
+# Levels accepted by ``AITER_FLY_RS_AG``.
 LEVELS = ("FP", "INT8", "INT6", "INT4")
 
 
@@ -78,17 +77,17 @@ LEVELS = ("FP", "INT8", "INT6", "INT4")
 
 
 class RsAgOp(enum.Enum):
-    """The ops a policy gives a window."""
+    """Ops that have a window in a policy."""
 
     ReduceScatter = "rs"
     AllGather = "ag"
-    # The all-gather of any dtype but bf16, its bytes unchanged.
+    # All-gather of any non-bf16 dtype; bytes unchanged.
     RawGather = "raw"
 
 
 @dataclass(frozen=True)
 class RsAgPolicy:
-    """Which payload sizes each op serves, on one platform at one level."""
+    """Payload sizes each op serves on one platform at one level."""
 
     arch: str
     link: str
@@ -115,16 +114,16 @@ class RsAgPolicy:
             raise ValueError(f"level must be one of {LEVELS}, got {self.level!r}")
 
     def window(self, op: RsAgOp) -> Window | None:
-        """The window of *op*, or None if it is disabled."""
+        """Window of *op*, or None if disabled."""
         w = getattr(self, op.value)
         return None if w is None or w.is_empty else w
 
     def windows(self) -> dict[RsAgOp, Window]:
-        """The enabled windows."""
+        """Enabled windows."""
         return {op: w for op in RsAgOp if (w := self.window(op)) is not None}
 
     def describe(self) -> str:
-        """The enabled windows, for logs."""
+        """Enabled windows, for logs."""
         parts = [f"{op.value} {w}" for op, w in self.windows().items()]
         return ", ".join(parts) or "no FlyDSL op"
 
@@ -136,7 +135,7 @@ class RsAgPolicy:
 def _quantized(
     world_size: int, level: str, lo: int, ag_lo: int | None = None
 ) -> RsAgPolicy:
-    """Both ops serve from *lo*, the all-gather from *ag_lo* if it differs."""
+    """Both ops serve from *lo*; the all-gather from *ag_lo* if given."""
     ag_lo = lo if ag_lo is None else ag_lo
     return RsAgPolicy(
         arch="gfx950",
@@ -187,11 +186,11 @@ _POLICY_BY_KEY = _index(RS_AG_POLICIES)
 # Host and environment
 # ====================
 
-# The opt-in, and the level of bf16 calls.
+# Opt-in and level of bf16 calls.
 LEVEL_ENV = "AITER_FLY_RS_AG"
 
-# The environment variables that override each window, as their infix. The
-# all-gather's also move the RAW gather's window.
+# Infix of the environment variables that override each window. The all-gather
+# variables also move the RAW window.
 _WINDOW_ENV = {
     RsAgOp.ReduceScatter: "RS",
     RsAgOp.AllGather: "AG",
@@ -200,8 +199,8 @@ _WINDOW_ENV = {
 
 
 def level_from_env() -> str | None:
-    """The level ``AITER_FLY_RS_AG`` asks for, or None when it is unset,
-    empty, ``0`` or ``NONE``. A value that is not a level warns and is None."""
+    """Level requested by ``AITER_FLY_RS_AG``. None if unset, empty, ``0`` or
+    ``NONE``. An invalid value logs a warning and gives None."""
     raw = os.environ.get(LEVEL_ENV, "").strip().upper()
     if raw in ("", "0", "NONE"):
         return None
@@ -219,8 +218,8 @@ def level_from_env() -> str | None:
 def apply_env_overrides(policy: RsAgPolicy) -> RsAgPolicy:
     """*policy* with the ``AITER_FLY_{RS,AG}_{MIN,MAX}_BYTES`` overrides.
 
-    An override can move a window and enable an op: the kernels serve every
-    op at every level on a supported platform.
+    An override can move a window or enable an op: the kernels serve every op
+    at every level on a supported platform.
     """
     windows = {
         op.value: override_window(
@@ -252,8 +251,7 @@ def _check_platform(arch: str, link: str, world_size: int, level: str) -> None:
 
 
 def rs_ag_policy(*, arch: str, link: str, world_size: int, level: str) -> RsAgPolicy:
-    """The table row for *(arch, link, world_size, level)*, without
-    overrides."""
+    """Table row for *(arch, link, world_size, level)*, without overrides."""
     _check_platform(arch, link, int(world_size), level)
     row = _POLICY_BY_KEY.get((arch, link, int(world_size), level))
     if row is None:
@@ -271,7 +269,7 @@ def resolve_rs_ag_policy(
     arch: str | None = None,
     link: str | None = None,
 ) -> RsAgPolicy:
-    """The policy of this rank, with the environment overrides applied."""
+    """Policy of this rank with the environment overrides applied."""
     row = rs_ag_policy(
         arch=detect_arch() if arch is None else arch,
         link=resolve_link(link),
@@ -289,9 +287,9 @@ def direct_policy(
     arch: str | None = None,
     link: str | None = None,
 ) -> RsAgPolicy:
-    """The policy of a caller that names its level and its largest call
-    itself: every op serves every payload up to *max_bytes*. No table row and
-    no environment variable applies. Raises where the kernels do not run."""
+    """Policy of a caller that sets its level and largest call: every op
+    serves every payload up to *max_bytes*. No table row or environment
+    variable applies. Raises where the kernels do not run."""
     world_size = int(world_size)
     arch = detect_arch() if arch is None else arch
     link = resolve_link(link)

@@ -1,88 +1,87 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""gfx950 TP∈{2,4,8} **row-block** reduce-scatter and all-gather on the Lamport
+"""gfx950 TP in {2,4,8} row-block reduce-scatter and all-gather on the Lamport
 handshake.
 
-Each op is one lap of the mesh all-reduce (``quick_allreduce_mesh``) run on
-its own: every rank pushes straight to the ``N-1`` peers once. What differs
-from the all-reduce is only where each atom comes from in HBM and where it
-goes. Rank ``d`` owns a contiguous block of rows rather than ``ATOMS/N`` atoms
-of every tile.
+Each op is one lap of the mesh all-reduce (``quick_allreduce_mesh``): every
+rank pushes to the ``N-1`` peers once. Only the HBM source and destination of
+each atom differ. Rank ``d`` owns a contiguous block of rows, not ``ATOMS/N``
+atoms of every tile.
 
-* **Reduce-scatter** (``op="rs"``). The input is this rank's ``[T, H]``
-  partial. Destination ``d``'s range is ``[d*B - h, (d+1)*B)`` bytes, or
-  ``[0, B + h)`` for ``d = 0``, where ``B`` is the block (``T/N`` rows) and
-  ``h`` the halo, so every range has the same length ``L = B + h``. A tile is
-  ``ATOMS/N`` atoms of every destination's range at the same offset. A rank
-  quantizes the ``N-1`` peer slices, pushes each to its owner, polls the
-  ``N-1`` slices pushed to it, and adds them to its own slice in rank order.
-* **All-gather** (``op="ag"``). The input is this rank's ``B`` bytes. A tile
-  is ``ATOMS/N`` atoms of it. A rank quantizes them once, pushes the same
-  packets to every peer, and writes every rank's slice of the tile into the
-  output at ``src * B``. It decodes its own slice from the packets it sends,
-  so every rank writes the same bits.
+* **Reduce-scatter** (``op="rs"``). Input is the rank's ``[T, H]`` partial.
+  Destination ``d`` owns bytes ``[d*B - h, (d+1)*B)``, or ``[0, B + h)`` for
+  ``d = 0``. ``B`` is the block (``T/N`` rows) and ``h`` the halo, so every
+  range has length ``L = B + h``. A tile is ``ATOMS/N`` atoms of every
+  destination's range at the same offset. A rank quantizes the ``N-1`` peer
+  slices, pushes each to its owner, polls the ``N-1`` slices pushed to it, and
+  adds them to its own slice in rank order.
+* **All-gather** (``op="ag"``). Input is the rank's ``B`` bytes. A tile is
+  ``ATOMS/N`` atoms of it. A rank quantizes them once, pushes the same packets
+  to every peer, and writes each rank's slice to the output at ``src * B``.
+  It decodes its own slice from the packets it sends, so all ranks write the
+  same bits.
 
-Codecs are the mesh's (``int4``, ``int5``, ``int6``; packed fp16 arithmetic),
-``int8`` (the same nibble plane plus a 4-bit plane), ``bf16``, and ``raw`` for
-the all-gather. ``bf16`` sends the payload bits unchanged and reduces in fp32 in
-rank order, with one rounding at the end. That is exact and deterministic. A
-dword whose two halves are the NaN ``0xFFFF`` goes out as ``0x7FFF7FFF``, which
-is still two NaNs, so it is never the sentinel; a rank adds its own share that
-way too. A NaN of the sum comes out as ``0x7FC0``, whatever its payloads.
-``raw`` moves bytes of any dtype bit for bit: an all-ones dword goes out as 0
-with its bit set in an escape word, one per thread octet, which the reader
-polls with the data.
+Codecs: ``int4``, ``int5``, ``int6`` (the mesh codecs, packed fp16
+arithmetic), ``int8`` (``int4`` nibble plane plus a 4-bit plane), ``bf16`` and
+``raw`` (all-gather only).
+
+* ``bf16`` sends the payload bits unchanged and reduces in fp32 in rank order,
+  with one rounding at the end (exact, deterministic). A dword of two
+  ``0xFFFF`` NaNs is sent as ``0x7FFF7FFF`` (still two NaNs), so it is never
+  the sentinel. The rank adds its own share the same way. A NaN sum is
+  written as ``0x7FC0``.
+* ``raw`` moves bytes of any dtype bit for bit. An all-ones dword is sent as
+  0 and its bit is set in an escape word (one per thread octet), which the
+  reader polls with the data.
 
 **Own share.** The reduce-scatter adds its own slice exactly by default. With
 ``own_via_codec`` it quantizes and decodes the slice first, as a peer's would
-be. Halo rows need that: a halo row is reduced by its owner and by a
-neighbour, and both must see the same packets of every source to write the
-same bits. That also needs ``B`` and ``h`` to be whole scale groups (32 B), so
-both ranks quantize the same groups.
+be. Halo rows need this: the owner and a neighbour both reduce a halo row and
+must see the same packets from every source. This requires ``B`` and ``h`` to
+be whole scale groups (32 B).
 
-**Prefetch** (reduce-scatter). A tile's input loads go out before the
-previous tile's pushes, and its packets are quantized into a second LDS pack
+**Prefetch** (reduce-scatter). A tile's input loads are issued before the
+previous tile's pushes. Its packets are quantized into a second LDS pack
 buffer between those pushes and the previous tile's poll. ``vmcnt`` retires in
-order, so the quantize waits for the loads only, while the poll's first wait
-also covers the acknowledgement of this wave's own pushes; the quantize now
-runs inside that wait instead of before the pushes. A block with one tile has
-nothing to overlap, and its prefetch of the tile past its last only adds
-latency, so ``prefetch=False`` builds the unpipelined kernel, which the host
-launches when no block has a second tile.
+order, so the quantize waits only for the loads, while the first poll wait
+also covers the acknowledgement of the wave's own pushes. The quantize
+therefore runs inside that wait. A block with one tile has nothing to overlap,
+so ``prefetch=False`` builds the unpipelined kernel. The host launches it when
+no block has a second tile.
 
-**Early push** (unpipelined reduce-scatter, quantized codecs). A tile packs
-and pushes one peer at a time: each peer's packet leaves as soon as it is
-packed, behind its own barrier, and the fabric carries it while the next one
-is quantized. Block ``b`` starts at push peer ``b % (N-1)``, so the blocks
-push to different peers at once; in the same order for every block, each
-link would take every block's packet in one burst while the others idle.
-The exact codec has no quantize to overlap; one barrier and the striped fanout
-are faster for it.
+**Early push** (unpipelined reduce-scatter, quantized codecs). A tile packs and
+pushes one peer at a time. Each packet is pushed behind its own barrier as
+soon as it is packed, so the fabric carries it while the next one is
+quantized. Block ``b`` starts at push peer ``b % (N-1)``, so blocks push to
+different peers at once. With the same order in every block, each link would
+take all blocks' packets in one burst while the others idle. The exact codec
+has no quantize to overlap, so it uses one barrier and the striped fanout.
 
-**Inbox.** One inbox and one colour array serve every kernel an engine
-builds, whatever its op, codec or halo variant. The inbox is ``BUFFERS``
-regions. Each region has one slot per (source, block), sized for the widest
-codec, so round ``r`` only ever touches region ``r % BUFFERS``. The colour of
-a block is its next round's region. It persists across launches, so any
-sequence of calls is legal: RS after RS, AG after AG, any interleaving.
-Source-major slots make one source's pushes into a region one run of
-consecutive slots. Block-major slots, which interleave the sources, made the
-kernels slower. The fanout runs at the rate the fabric takes pushes, and that
-rate drops when the slots of the sources interleave.
+**Inbox.** One inbox and one colour array serve every kernel of an engine,
+whatever its op, codec or halo variant. The inbox has ``BUFFERS`` regions,
+each with one slot per (source, block), sized for the widest codec. Round
+``r`` uses region ``r % BUFFERS``. A block's colour is its next round's
+region. It persists across launches, so any call sequence is legal. Slots are
+source-major, so one source's pushes into a region are consecutive slots.
+Block-major slots interleave the sources, which lowers the push rate the
+fabric accepts and made the kernels slower.
 
-Why three regions suffice. Per block, a round is: push, poll and re-arm (the
+Why three regions suffice. Per block, a round is push, poll, re-arm. The
 all-gather and the unpipelined reduce-scatter pack round ``r`` before its
-push, the pipelined reduce-scatter packs round ``r + 1`` between the push and
-the poll of ``r``).
-A peer finishes round ``r`` only with our push of ``r``, so it pushes
-``r + 3`` (our region of ``r`` again) only after it has our push of ``r + 2``.
-We issue that push after the poll of ``r + 1``, whose ``vmcnt(0)``
-(``lamport_rearm_dwords``) drains our re-arm of ``r``. Across the waves of a
-block the order holds through the barrier before each push: the wave that
-pushes ``r + 2`` passes it only once every wave has finished round ``r + 1``'s
-poll. Across launches, the kernel boundary orders a launch's last round
-before the next launch's first.
+push. The pipelined reduce-scatter packs round ``r + 1`` between the push and
+poll of ``r``.
+
+* A peer finishes round ``r`` only with our push of ``r``, so it pushes
+  ``r + 3`` (our region of ``r`` again) only after it has our push of
+  ``r + 2``.
+* We issue that push after the poll of ``r + 1``, whose ``vmcnt(0)``
+  (``lamport_rearm_dwords``) drains our re-arm of ``r``.
+* Across the waves of a block, the barrier before each push keeps this order:
+  the wave that pushes ``r + 2`` passes it only after every wave has finished
+  the poll of ``r + 1``.
+* Across launches, the kernel boundary orders one launch's last round before
+  the next launch's first.
 
 Persistent: every block polls the same block of every peer, so the host sizes
 the grid to be resident (``clamp_grid_cap``, ``FlyQuickRsAg._load_checked``).
@@ -145,54 +144,51 @@ from .transport import (
 )
 
 OPS = ("rs", "ag")
-# Wire formats. ``bf16`` is exact; the others are the mesh's quantized codecs.
+# Wire formats. ``bf16`` and ``raw`` are exact; the others are quantized.
 RS_AG_CODECS = ("bf16", "int4", "int5", "int6", "int8", "raw")
-# Wire formats the reduce-scatter takes: every one but the byte gather's.
+# Reduce-scatter wire formats: all but ``raw``.
 RS_CODECS = tuple(c for c in RS_AG_CODECS if c != "raw")
 # Inbox regions; see the module docstring.
 BUFFERS = 3
-# LDS pack buffers per op: the reduce-scatter packs the next tile while the
-# current one is in flight (module docstring, Prefetch).
+# LDS pack buffers per op. The reduce-scatter packs the next tile while the
+# current one is in flight (see Prefetch).
 PACK_BUFFERS = {"rs": 2, "ag": 1}
-# World sizes whose fanout runs peer-major.
+# World sizes with peer-major fanout.
 PEER_MAJOR_WORLDS = (8,)
-# Every byte of an armed inbox.
+# Fill byte of an armed inbox.
 INBOX_FILL = LAMPORT_FILL_BYTE
-# The only inbox this build supports: gfx950 on xGMI.
+# Inbox memory type: gfx950 on xGMI only.
 INBOX_MEMORY = "uncached"
-# Row and halo granularity in bytes: 16 B lanes for the exact codec, and for
-# a quantized one a scale group (two lanes), so that every rank that quantizes
-# a row sees the same groups.
+# Row and halo granularity in bytes: one 16 B lane for exact codecs, one scale
+# group (two lanes) for quantized codecs, so all ranks quantize the same groups.
 EXACT_GRAIN = 16
 GROUP_GRAIN = 32
-# The extent of a layout's outermost mode, which no index decodes past. Its
-# modulo is not folded (FlyDSL 0.5.5): a few VALU per decode.
+# Extent of a layout's outermost mode; no index exceeds it. FlyDSL 0.5.5 does
+# not fold its modulo (a few VALU per decode).
 UNBOUNDED = 2**31 - 1
-# Threads that share one escape word of the ``raw`` codec, 4 bits each.
+# Threads sharing one ``raw`` escape word (4 bits each).
 RAW_SHARE = 8
-# The escape word of an octet whose 32 dwords are all ones: the last dword's
-# bit clear.
+# Escape word of an octet whose 32 dwords are all ones (last dword's bit clear).
 RAW_ALL_ONES = 0x7FFFFFFF
 
 
 def rs_ag_codec(name: str, block: int):
-    """The ``Codec`` record of wire format *name* at *block* threads."""
+    """``Codec`` of wire format *name* at *block* threads."""
     if name not in RS_AG_CODECS:
         raise ValueError(f"codec must be one of {RS_AG_CODECS}, got {name!r}")
     table = codecs_for_block(block)
     if name == "bf16":
-        # The fp16 passthrough's geometry (four dense planes), bits unchanged.
+        # fp16 passthrough geometry (four dense planes), bits unchanged.
         return dataclasses.replace(table["fp16"], name="bf16")
     if name == "raw":
-        # The four dense planes, then the escape plane: one i32 per thread
-        # octet (``_raw_escape``). 4.125*block i32, 4224 B and 66 sectors at
-        # block 256.
+        # Four dense planes plus an escape plane of one i32 per thread octet
+        # (``_raw_escape``): 4.125*block i32 (4224 B, 66 sectors at block 256).
         return dataclasses.replace(
             table["fp16"], name="raw", rank_tile_i32=4 * block + block // RAW_SHARE
         )
     if name == "int8":
-        # INT4's nibble plane plus a dense 4-bit plane, one i32 per thread,
-        # then the group-16 scale: 8.5*block B, 2176 B and 34 sectors at 256.
+        # ``int4`` nibble plane, a 4-bit plane (one i32 per thread), then the
+        # group-16 scale: 8.5*block B (2176 B, 34 sectors at block 256).
         nibble = block
         return Codec(
             name="int8",
@@ -209,12 +205,12 @@ def rs_ag_codec(name: str, block: int):
 
 
 def check_block(block: int) -> None:
-    """Raise unless the kernels can run *block* threads per workgroup.
+    """Raise unless the kernels support *block* threads per workgroup.
 
-    Every dword a packet pushes must be one its reader polls and re-arms. A
-    scale plane short of a whole sector would push padding that LDS never
-    holds and that stays off the sentinel in the inbox, where a wider codec's
-    later round would take it as landed.
+    Every pushed dword must be polled and re-armed by the reader. A scale
+    plane that is not a whole number of sectors pushes padding that LDS never
+    holds. The padding stays off the sentinel in the inbox, so a later round of
+    a wider codec would take it as landed.
     """
     block = int(block)
     if block < 1 or _round_up_to_sector(block // GROUP) != block // GROUP:
@@ -233,7 +229,7 @@ def chunk_bytes(world_size: int, block: int) -> int:
 
 
 def slot_i32(world_size: int, block: int) -> int:
-    """i32 of one inbox slot: the widest codec's packets of one slice."""
+    """i32 of one inbox slot: one slice of the widest codec's packets."""
     widest = max(rs_ag_codec(n, block).rank_tile_i32 for n in RS_AG_CODECS)
     return rank_atoms_of(world_size) * widest
 
@@ -243,8 +239,8 @@ def inbox_bytes(world_size: int, grid: int, block: int) -> int:
 
 
 def lds_bytes(world_size: int, block: int, codec: str, op: str = "rs") -> int:
-    """LDS of one workgroup of *op*: a packed slice per (peer, rank-atom) per
-    pack buffer. The default, the reduce-scatter's, bounds both ops."""
+    """LDS bytes of one workgroup: one packet per (peer, rank-atom, pack buffer).
+    The reduce-scatter default bounds both ops."""
     c = rs_ag_codec(codec, block)
     return (
         PACK_BUFFERS[op]
@@ -259,14 +255,13 @@ def grain_bytes(codec: str) -> int:
 
 
 def _canonical_nan_bf16(acc_f32):
-    """8 f32 -> 16 B of bf16, as ``atom_f32_to_bf16``, with every NaN the
-    one NaN ``0x7FC0``.
+    """8 f32 -> 16 B of bf16 as ``atom_f32_to_bf16``, with every NaN as
+    ``0x7FC0``.
 
-    Two NaNs of different payloads add to the payload of the add's first
-    operand, and each rank's kernel may order the operands its own way, so
-    without this a halo row could differ from its owner's in a NaN's bits. On
-    the bits, after the rounding: a select of NaN for NaN on the floats may be
-    folded away.
+    A sum of two NaNs takes the payload of the first operand, and ranks may
+    order the operands differently. Without this, a halo row could differ from
+    its owner's in NaN bits. The select is on the bits after rounding, because
+    a NaN-for-NaN select on floats may be folded away.
     """
     bits = acc_f32.to(fx.BFloat16).bitcast(fx.Int16)
     nan = (bits & fx.Int16(0x7FFF)) > fx.Int16(0x7F80)
@@ -286,22 +281,24 @@ def make_quick_rs_ag_kernel(
     prefetch: bool = True,
 ):
     """Build the reduce-scatter (``op="rs"``) or all-gather (``op="ag"``)
-    kernel of *rank*, and return its spec (``launch`` and geometry).
+    kernel of *rank* and return its spec (``launch`` and geometry).
 
-    The launch takes ``(nbytes, aux_bytes, num_tiles, inp, out, peer0..7,
-    colors, grid_x, stream)``. ``nbytes`` is the block ``B``: the bytes each
-    rank owns. ``aux_bytes`` is the reduce-scatter's halo ``h``, and the
-    stacked all-gather's segment; otherwise 0. ``num_tiles`` is
-    ``ceil((B + h) / chunk_bytes)``.
+    Launch arguments: ``(nbytes, aux_bytes, num_tiles, inp, out, peer0..7,
+    colors, grid_x, stream)``.
 
-    *stacked* (all-gather): the input is ``n`` segments of ``aux_bytes``
-    each, and segment ``s`` of rank ``r`` goes to ``(s * N + r) * aux_bytes``
-    of the output, as sglang's ``QuickRsAg.all_gather`` of an ``(n, S, H)``
-    block. Every segment must be a whole number of 16 B lanes.
+    * ``nbytes``: the block ``B``, the bytes each rank owns.
+    * ``aux_bytes``: the halo ``h`` (reduce-scatter), the segment size
+      (stacked all-gather), else 0.
+    * ``num_tiles``: ``ceil((B + h) / chunk_bytes)``.
 
-    *prefetch* (reduce-scatter): pipeline the tiles of a block (module
-    docstring, Prefetch); without it every tile loads, packs, pushes and
-    polls in turn, with one pack buffer.
+    *stacked* (all-gather): the input is ``n`` segments of ``aux_bytes``.
+    Segment ``s`` of rank ``r`` goes to ``(s * N + r) * aux_bytes`` of the
+    output, as in sglang's ``QuickRsAg.all_gather`` of an ``(n, S, H)`` block.
+    Each segment must be a whole number of 16 B lanes.
+
+    *prefetch* (reduce-scatter): pipeline the tiles of a block (see Prefetch).
+    Without it each tile loads, packs, pushes and polls in turn, with one pack
+    buffer.
     """
     if op not in OPS:
         raise ValueError(f"op must be one of {OPS}, got {op!r}")
@@ -322,9 +319,9 @@ def make_quick_rs_ag_kernel(
     check_block(block)
     c = rs_ag_codec(codec, block)
     raw = codec == "raw"
-    # Bits move unchanged: no fp16 arithmetic, no conversion at either end.
+    # Bits move unchanged: no fp16 arithmetic or conversion.
     exact = codec in ("bf16", "raw")
-    # The exact own share already equals what a peer would decode.
+    # The exact own share already equals a peer's decode.
     own_via_codec = bool(own_via_codec) and not exact
 
     rank_atoms = rank_atoms_of(world_size)
@@ -343,7 +340,7 @@ def make_quick_rs_ag_kernel(
     prefetch = bool(prefetch) and op == "rs"
     n_pack = PACK_BUFFERS[op] if prefetch else 1
     PackStorage = make_pack_storage(n_pack * pack_rows * c.rank_tile_i32)
-    # Names the kernel symbol, so every variant's binary has its own.
+    # Kernel symbol name; unique per variant.
     tag = (
         f"{op}_{SCALE_CODEC_TAG}_ws{world_size}_r{self_rank}_g{grid}_{codec}_b{block}"
         + ("_ownq" if own_via_codec else "")
@@ -375,13 +372,13 @@ def make_quick_rs_ag_kernel(
         bid = fx.Int32(fx.block_idx.x)
 
         _, lane = thread_lane(tid, block)
-        # Quads of four lanes: a wave holds QUADS_PER_WAVE of them, in order.
+        # Quads of four lanes, in order within a wave.
         quad_layout = fx.make_layout((quads_per_block, QUAD_LANES), (QUAD_LANES, 1))
         quad_id, lane_in_quad = fx.idx2crd(tid, quad_layout).unpack()
         scale_slot, pair_in_slot = scale_slot_of(tid, block)
 
         # Packet (peer j, rank-atom k) of pack buffer h is row
-        # k + j * rank_atoms + h * pack_rows; a scalar row
+        # k + j * rank_atoms + h * pack_rows. A scalar row
         # (``lds_write_packet``) decodes to the same (k, j, h).
         pack_layout = fx.make_layout(
             ((rank_atoms, n_push, n_pack), c.rank_tile_i32),
@@ -394,8 +391,8 @@ def make_quick_rs_ag_kernel(
                 1,
             ),
         )
-        # The inbox: (region, source, block) slots of the widest codec, each
-        # holding this codec's rank-atom packets.
+        # Inbox: (region, source, block) slots sized for the widest codec,
+        # each holding this codec's rank-atom packets.
         wire_layout = fx.make_layout(
             (BUFFERS, world_size, grid, rank_atoms, c.rank_tile_i32),
             (world_size * grid * slot, grid * slot, slot, c.rank_tile_i32, 1),
@@ -409,8 +406,8 @@ def make_quick_rs_ag_kernel(
         inbox = _buffer_ptr(self_inbox, T.i32, 4)
         _load_color, _store_color = _color_io(colors_ptr, bid)
 
-        # HBM views. A destination's range (rs) or a source's slice of the
-        # output (ag) is its own bounded tensor, so a partial last tile reads
+        # HBM views. Each destination range (rs) and each source slice of the
+        # output (ag) is a separate bounded tensor. A partial last tile reads
         # zeros and drops its stores instead of touching a neighbour's rows.
         if const_expr(op == "rs"):
             halo_bytes = aux_bytes
@@ -441,9 +438,9 @@ def make_quick_rs_ag_kernel(
             )
 
             def _stacked_offsets(tile, k):
-                """i32 offset of this lane's 16 B of slice atom *k* of *tile*
-                for every source. A lane past the input gets the end of the
-                output, so its store drops."""
+                """Per-source i32 offsets of this lane's 16 B of atom *k* of
+                *tile*. A lane past the input gets the end of the output, so
+                its store drops."""
                 v = (tile * fx.Int32(rank_atoms) + fx.Int32(k)) * fx.Int32(block) + tid
                 in_seg, seg = fx.idx2crd(v, split).unpack()
                 offs = []
@@ -467,7 +464,7 @@ def make_quick_rs_ag_kernel(
                 stores.append(st)
 
         def _to_math(raw):
-            """An HBM atom in the codec's arithmetic: raw bf16, or packed fp16."""
+            """HBM atom in the codec's arithmetic: bf16 or packed fp16."""
             if const_expr(exact):
                 return raw
             return _atom_bf16_to_f16(raw)
@@ -487,10 +484,10 @@ def make_quick_rs_ag_kernel(
         esc_i32 = fx.Int32(4 * block) + tid // fx.Int32(RAW_SHARE)
 
         def _raw_escape(atom):
-            """``raw``: *atom*'s dwords with each all-ones one sent as 0, and
-            the octet's escape word, bit ``4*q + j`` for dword ``j`` of lane
-            ``q``. Every lane of the octet computes the same word. An octet
-            of all ones sends ``RAW_ALL_ONES`` and its dwords as 1."""
+            """``raw``: return *atom*'s dwords with each all-ones dword as 0,
+            and the octet's escape word (bit ``4*q + j`` for dword ``j`` of
+            lane ``q``). All lanes of the octet compute the same word. An
+            all-ones octet sends ``RAW_ALL_ONES`` and its dwords as 1."""
             ones = fx.Int32(LAMPORT_SENTINEL)
             hits, mask = [], fx.Int32(0)
             for j in range_constexpr(4):
@@ -507,9 +504,9 @@ def make_quick_rs_ag_kernel(
             return tuple(words), esc
 
         def _quant(atom):
-            """One packet of *atom*: ``(words, scale_word, is_leader)``, kept
-            off the sentinel. For ``raw`` the second and third are the escape
-            word and the lane that stores it."""
+            """Packet of *atom*: ``(words, scale_word, is_leader)``, never the
+            sentinel. For ``raw``, the last two are the escape word and the
+            lane that stores it."""
             if const_expr(raw):
                 words, esc = _raw_escape(atom)
                 return words, esc, esc_leader
@@ -517,7 +514,7 @@ def make_quick_rs_ag_kernel(
             return lamport_safe_plane_words(c, words, tid), scale, is_leader
 
         def _decode(words, scale, acc=None):
-            """*words* as the codec's arithmetic, added into *acc* if given."""
+            """Decode *words* to the codec's arithmetic; add into *acc* if given."""
             if const_expr(exact):
                 return fx.Vector.from_elements(list(words[:4]), fx.Int32)
             return _codec_dequant(c, words, scale, tid, acc)
@@ -531,9 +528,8 @@ def make_quick_rs_ag_kernel(
                     fx.memref_store(scale, pack, (fx.Int32(row), esc_i32))
 
         def _fanout(buf, half):
-            """Push the slices staged in pack buffer *half* to every peer's
-            slot for this rank in region *buf*. No drain and no flag: the
-            words are the flag."""
+            """Push pack buffer *half* to each peer's slot for this rank in
+            region *buf*. No flag: the words are the flag."""
 
             def _lds_ptr(j, k, vec_idx):
                 coord = ((fx.Int32(k), j, half), vec_idx)
@@ -557,9 +553,9 @@ def make_quick_rs_ag_kernel(
             lamport_pushed(release_scope)
 
         def _fanout_one(buf, j):
-            """Push the packets of push peer *j* (an index into the push
-            peers) from pack buffer 0 to its slot for this rank in region
-            *buf*, as one contiguous run of sectors."""
+            """Push the packets of push peer *j* (index into the push peers)
+            from pack buffer 0 to its slot for this rank in region *buf*, as
+            one contiguous run of sectors."""
             n_total = rank_atoms * c.n_sectors
 
             def _flat_i32(rnd, s):
@@ -584,8 +580,8 @@ def make_quick_rs_ag_kernel(
             )
 
         def _recv_raw(buf, keys):
-            """``_recv`` for ``raw``: the four data dwords and the escape word
-            of each packet, the escaped dwords put back to all ones."""
+            """``_recv`` for ``raw``: poll the four data dwords and the escape
+            word of each packet, and restore escaped dwords to all ones."""
             offs, rearm = [], []
             for src, k in keys:
                 base = _wire_i32(buf, src, k)
@@ -593,8 +589,8 @@ def make_quick_rs_ag_kernel(
                     off = base + fx.Int32(w * block) + tid
                     offs.append(off)
                     rearm.append((off, True))
-                # One lane of the quartet re-arms the shared word; all four
-                # are in one wave and leave the spin together.
+                # One lane re-arms the shared word. All its sharers are in one
+                # wave and leave the spin together.
                 offs.append(base + esc_i32)
                 rearm.append((base + esc_i32, esc_leader))
             got = lamport_poll(inbox, self_inbox, offs)
@@ -609,8 +605,8 @@ def make_quick_rs_ag_kernel(
                     )
                     for j in range_constexpr(4)
                 ]
-                # The octet's last dword under ``RAW_ALL_ONES``: its lane's
-                # first dword is escaped, and came as 1 rather than 0.
+                # Last dword of an octet escaped as ``RAW_ALL_ONES``: its
+                # lane's first dword was sent as 1, not 0.
                 last_ones = (
                     (esc_lane == fx.Int32(RAW_SHARE - 1))
                     & (esc == fx.Int32(RAW_ALL_ONES))
@@ -621,9 +617,9 @@ def make_quick_rs_ag_kernel(
             return polled
 
         def _recv(buf):
-            """Every peer's packets in region *buf*, ``{(src, k): (words,
-            scale)}``, once none of the dwords this thread reads is the
-            sentinel; then the sentinel goes back into them."""
+            """Poll every peer's packets in region *buf* until none of this
+            thread's dwords is the sentinel, then re-arm them. Return
+            ``{(src, k): (words, scale)}``."""
             keys = [(src, k) for src in push_peers for k in range_constexpr(rank_atoms)]
             if const_expr(raw):
                 return _recv_raw(buf, keys)
@@ -641,16 +637,15 @@ def make_quick_rs_ag_kernel(
             }
 
         def _reduce(own, polled):
-            """Every source's share of this rank's slice, in rank order."""
+            """Sum every source's share of this rank's slice in rank order."""
             out = []
             for k in range_constexpr(rank_atoms):
                 if const_expr(exact):
                     acc = None
                     for src in range_constexpr(world_size):
                         if const_expr(src == self_rank):
-                            # As a peer receives it: a dword of two NaNs
-                            # 0xFFFF as 0x7FFF7FFF, so a halo row's NaN
-                            # payloads match its owner's.
+                            # Pass through the codec as a peer's share does,
+                            # so a halo row's NaN payloads match its owner's.
                             v = _decode(_quant(own[k])[0], None)
                         else:
                             v = _decode(polled[(src, k)][0], None)
@@ -682,14 +677,14 @@ def make_quick_rs_ag_kernel(
 
         n_block_tiles = (num_tiles - bid + n_blocks - fx.Int32(1)) // n_blocks
         color = _load_color()
-        # Every wave has its colour before thread 0 can store the next one.
+        # All waves have loaded the colour before thread 0 stores the next.
         gpu.barrier()
 
         if const_expr(op == "rs"):
 
             def _load_tile(tile):
-                """Every destination's slice of *tile*, in the codec's
-                arithmetic. Past the last tile the bounded views read 0."""
+                """Every destination's slice of *tile* in the codec's arithmetic.
+                Past the last tile the bounded views read 0."""
                 return [
                     [_to_math(loads[d](tile, k)) for k in range_constexpr(rank_atoms)]
                     for d in range_constexpr(world_size)
@@ -704,8 +699,7 @@ def make_quick_rs_ag_kernel(
                         _write_packet(row, words, scale, lead)
 
             if const_expr(prefetch):
-                # The block's first tile, packed into buffer 0; tile i is in
-                # buffer i % 2.
+                # First tile of the block into buffer 0; tile i uses buffer i % 2.
                 first = _load_tile(bid)
                 _pack(first, fx.Int32(0))
                 own = first[self_rank]
@@ -713,13 +707,11 @@ def make_quick_rs_ag_kernel(
                 for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
                     tile = bid + i * n_blocks
                     half = i & fx.Int32(1)
-                    # Every wave's packets of this tile are in buffer ``half``,
-                    # and every wave's pushes of the previous tile have read the
-                    # other buffer.
+                    # All waves have packed this tile into ``half`` and finished
+                    # reading the other buffer for the previous tile's pushes.
                     _lds_free()
-                    # The next tile's loads go out before this tile's pushes, so
-                    # quantizing them waits for the loads only (module docstring,
-                    # Prefetch).
+                    # Issue the next tile's loads before this tile's pushes, so
+                    # its quantize waits only for the loads (see Prefetch).
                     nxt = _load_tile(tile + n_blocks)
                     _fanout(color, half)
                     nhalf = fx.Int32(1) - half
@@ -731,22 +723,22 @@ def make_quick_rs_ag_kernel(
                     own = nxt[self_rank]
                     color = _next_buf(color)
             elif const_expr(not exact):
-                # One tile at a time, each peer's packet pushed as soon as it
-                # is packed (Early push).
+                # One tile at a time; push each peer's packet as soon as it is
+                # packed (see Early push).
                 rot = bid % fx.Int32(n_push)
                 for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
                     tile = bid + i * n_blocks
                     atoms = _load_tile(tile)
-                    # Every wave's pushes of the previous tile have read the
-                    # pack buffer.
+                    # All waves' pushes of the previous tile have read the pack
+                    # buffer.
                     _lds_free()
                     for jj in range_constexpr(n_push):
-                        # Push peer j = (bid + jj) % n_push, an index into
-                        # push_peers.
+                        # Push peer j = (bid + jj) % n_push (index into
+                        # push_peers).
                         j = rot + fx.Int32(jj)
                         j = (j >= fx.Int32(n_push)).select(j - fx.Int32(n_push), j)
                         for k in range_constexpr(rank_atoms):
-                            # Its slice, selected dword by dword.
+                            # Select its slice dword by dword.
                             dws = []
                             for e in range_constexpr(4):
                                 dw = atoms[push_peers[0]][k][e]
@@ -763,7 +755,7 @@ def make_quick_rs_ag_kernel(
                                 scale,
                                 lead,
                             )
-                        # Every wave's words of this peer's packets are in.
+                        # All waves have written this peer's packets.
                         gpu.barrier()
                         _fanout_one(color, j)
                     lamport_pushed(release_scope)
@@ -777,8 +769,8 @@ def make_quick_rs_ag_kernel(
                 for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
                     tile = bid + i * n_blocks
                     atoms = _load_tile(tile)
-                    # Every wave's pushes of the previous tile have read the
-                    # pack buffer.
+                    # All waves' pushes of the previous tile have read the pack
+                    # buffer.
                     _lds_free()
                     _pack(atoms, fx.Int32(0))
                     gpu.barrier()
@@ -799,8 +791,8 @@ def make_quick_rs_ag_kernel(
                     words, scale, lead = _quant(own[k])
                     for j in range_constexpr(n_push):
                         _write_packet(j * rank_atoms + k, words, scale, lead)
-                    # Decoded as a peer decodes it, so every rank writes the
-                    # same bits; the byte gather's own atom is already that.
+                    # Decode as a peer does so all ranks write the same bits.
+                    # ``raw`` is already bit exact.
                     if const_expr(raw):
                         own_dec.append(own[k])
                     else:
