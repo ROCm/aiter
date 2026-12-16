@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import sys
 
 import pandas as pd
 import pytest
@@ -125,6 +126,9 @@ if __name__ == "__main__":
         help="N,K shapes, e.g. -nk 1792,5120 5120,2048 (default: built-in list)",
     )
     args = parser.parse_args()
+    if not torch.cuda.is_available() or get_gfx() != "gfx942":
+        print("[skip] gemm_a8w8_bpreshuffle_fused_quant runs on gfx942 only")
+        sys.exit(0)
     rows = []
     for n, k in args.nk or SHAPES:
         row = run_case(n, k)
