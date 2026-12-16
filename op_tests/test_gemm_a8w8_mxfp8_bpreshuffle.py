@@ -30,6 +30,20 @@ and more, K that is not a multiple of 256, overlapped last M / N tiles, any
 positive M / N / K through the plain API, the
 shapes the launchers must reject and the gemm_a8w8_mxfp8_opus API.
 
+Every OPUS regression case is labelled with the path it runs, read off a spy on
+the kid launchers, and the three are checked apart:
+- native OPUS on the original views: the exact family and kid, and the caller's
+  XQ / WQ / scales / out reach the launcher as passed. The plain "np" kids'
+  M / N / K tails are here (check_opus_native_tails), nothing copied on the host.
+- OPUS with adaptation: a host copy before the kid runs. The plain API pads an
+  N below 8 and the scales of a ragged K (check_opus_api_adapters); the
+  bpreshuffle route packs a strided XQ / WQ and writes a strided out through a
+  dense temporary (check_opus_route_paths).
+- FlyDSL fallback: a tuned "opus" row whose bpreshuffle kid does not run the
+  shape (its alignment checks are not the plain "np" kids'), or an out that is
+  not bf16 (check_opus_route_paths).
+Adapted and fallback cases check the result and the caller's out separately.
+
 On gfx950 it also runs the 8-wave kernel with preshuffled
 (aiter.ops.shuffle.shuffle_scale, flattened) x/w scales over the shapes given by
 -mnk_preshuffled: the result must equal the row-major-scale result bit for bit,
@@ -40,8 +54,10 @@ row is the 8-wave kernel (mxscale_bpreshuffle_8wave_kernel), bitwise equal.
 """
 
 import argparse
+import contextlib
 import itertools
 import tempfile
+from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
@@ -410,13 +426,123 @@ def opus_err(xq, x_scale, wq, w_scale, y):
     )
 
 
+# What a regression case runs. A case is native only when the kid's launcher is
+# handed the caller's own tensors; a copy made on the host (a padded scale, a
+# padded B, a dense temporary) makes it an adapted one, whatever the kernel
+# handles on the device.
+NATIVE = "native OPUS, original views"
+ADAPTED = "OPUS with adaptation"
+FALLBACK = "FlyDSL fallback"
+OPUS_LAUNCHERS = {
+    PLAIN: "_opus_gemm_a8w8_mxfp8_launch_raw",
+    BPRESHUFFLE: "_opus_gemm_a8w8_mxfp8_bpreshuffle_launch_raw",
+}
+OPUS_LAUNCH_TENSORS = ("XQ", "WQ", "Y", "x_scale", "w_scale")
+
+
+@contextlib.contextmanager
+def opus_launch_spy():
+    """Every launch of an OPUS MXFP8 kid while the block runs, as the kid's
+    launcher receives it: family, kid, split_k and the five tensors (the 2D
+    views of the launched operands)."""
+    from aiter.ops.opus import gemm_op_a8w8 as opus_mod
+
+    launched = []
+    real = {family: getattr(opus_mod, name) for family, name in OPUS_LAUNCHERS.items()}
+
+    def spy_of(family):
+        def spy(XQ, WQ, Y, x_scale, w_scale, workspace, kid, split_k):
+            launched.append(
+                SimpleNamespace(
+                    family=family,
+                    kid=kid,
+                    split_k=split_k,
+                    XQ=XQ[0],
+                    WQ=WQ[0],
+                    Y=Y[0],
+                    x_scale=x_scale,
+                    w_scale=w_scale,
+                )
+            )
+            return real[family](XQ, WQ, Y, x_scale, w_scale, workspace, kid, split_k)
+
+        return spy
+
+    for family, name in OPUS_LAUNCHERS.items():
+        setattr(opus_mod, name, spy_of(family))
+    try:
+        yield launched
+    finally:
+        for family, name in OPUS_LAUNCHERS.items():
+            setattr(opus_mod, name, real[family])
+
+
+def same_view(launched, passed):
+    """Whether the launcher got the caller's tensor itself: the same memory,
+    shape and strides."""
+    return (
+        launched.data_ptr() == passed.data_ptr()
+        and tuple(launched.shape) == tuple(passed.shape)
+        and tuple(launched.stride()) == tuple(passed.stride())
+    )
+
+
+def opus_copied(launch, **passed):
+    """Names of the launch tensors that are not the caller's ``passed`` ones."""
+    return sorted(
+        name for name, t in passed.items() if not same_view(getattr(launch, name), t)
+    )
+
+
+def opus_path(copied):
+    return f"{ADAPTED} ({', '.join(copied)} copied)" if copied else NATIVE
+
+
+def scale_padded(k):
+    """Whether a launch of K needs more 1x32 scale groups than the ceil(K / 32)
+    a caller passes: the zero-scale groups of the K tile pair a K that is not a
+    multiple of 256 ends in (none are missing for K % 256 above 224)."""
+    return -(-k // 32) < -(-k // 256) * 8
+
+
+def assert_padded_scale(what, launched, scale, k):
+    """A host-padded scale: ceil(K / 256) * 8 groups (and the caller's rows
+    first), the caller's groups in place or behind 4 leading zero groups, and
+    0x00 everywhere else."""
+    sent, own = launched.view(torch.uint8), scale.view(torch.uint8)
+    rows, groups = own.shape
+    width = -(-k // 256) * 8 if scale_padded(k) else groups
+    assert sent.shape[1] == width and sent.shape[0] >= rows, (what, sent.shape)
+    leads = [
+        lead
+        for lead in (0, 4)
+        if lead + groups <= width
+        and torch.equal(sent[:rows, lead : lead + groups], own)
+    ]
+    assert leads, f"{what}: the caller's scale groups are not in the launched scale"
+    assert int(sent.sum()) == int(own.sum()), f"{what}: padded scale groups not 0x00"
+    return leads[0]
+
+
 @benchmark()
 def test_opus(m, n, k, family, layout, kid, split_k):
     xq, x_scale, wq, w_scale, a, b = opus_inputs(m, n, k, layout, family)
     # NaN sentinel: an element the kernel leaves unwritten fails the comparison.
     y = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
-    run_opus(a, b, y, x_scale, w_scale, kid, split_k, family)
+    with opus_launch_spy() as launched:
+        run_opus(a, b, y, x_scale, w_scale, kid, split_k, family)
     err = opus_err(xq, x_scale, wq, w_scale, y)
+    # A kid launched directly reads A / B and writes C in place; only the
+    # scales of a K that is not a multiple of 256 are padded on the host.
+    assert len(launched) == 1 and (launched[0].family, launched[0].kid) == (
+        family,
+        kid,
+    ), f"OPUS {family} kid {kid}: launched {[(c.family, c.kid) for c in launched]}"
+    copied = opus_copied(launched[0], XQ=a, WQ=b, Y=y, x_scale=x_scale, w_scale=w_scale)
+    assert copied == (
+        ["w_scale", "x_scale"] if scale_padded(k) else []
+    ), f"OPUS {family} kid {kid} {layout} M={m} N={n} K={k}: {copied} copied"
+    del launched
     # No rotated input copies for a multi-GiB output (each would be a full C).
     rotate = 1 if 2 * m * n >= 1 << 31 else 0
     _, us = run_perftest(
@@ -437,6 +563,7 @@ def test_opus(m, n, k, family, layout, kid, split_k):
     return {
         "gfx": get_gfx(),
         "kernel": opus_registry(family)[kid].name,
+        "path": opus_path(copied),
         "us": round(us, 2),
         "TFLOPS": round(2 * m * n * k / us / 1e6, 1),
         "TB/s": round((m * k + n * k + m * n * 2) / us / 1e6, 2),
@@ -478,94 +605,186 @@ def test_opus_large_operand(m, n, k, family, layout, kid):
     }
 
 
+# ---- gemm_a8w8_mxfp8_bpreshuffle on a libtype "opus" tuned row ------------------
+@contextlib.contextmanager
+def opus_tuned_rows(rows):
+    """The mxfp8 bpreshuffle tuned table replaced by libtype "opus" rows
+    {(M, N, K): (kernelName, splitK)} for this device (injected, not read from
+    the production CSVs). The production lookup reads them: the padded-M walk,
+    the check that the row's kid runs the shape, and the FlyDSL fallback."""
+    from aiter.ops import gemm_op_a8w8
+
+    table = {
+        (gemm_op_a8w8.get_gfx(), gemm_op_a8w8.get_cu_num(), m, n, k, "1x32"): {
+            "libtype": "opus",
+            "kernelName": name,
+            "splitK": split_k,
+        }
+        for (m, n, k), (name, split_k) in rows.items()
+    }
+    real = gemm_op_a8w8._load_mxfp8_bpreshuffle_tuned
+    gemm_op_a8w8._load_mxfp8_bpreshuffle_tuned = lambda tuned_file: table
+    gemm_op_a8w8._get_mxfp8_bpreshuffle_config.cache_clear()
+    try:
+        yield
+    finally:
+        gemm_op_a8w8._load_mxfp8_bpreshuffle_tuned = real
+        gemm_op_a8w8._get_mxfp8_bpreshuffle_config.cache_clear()
+
+
 @benchmark()
 def test_opus_route(m, n, k, kid, split_k):
-    """gemm_a8w8_mxfp8_bpreshuffle on an injected libtype "opus" row runs that
-    a8w8_mxfp8_bpreshuffle kid."""
-    import aiter.ops.opus as opus_pkg
-    from aiter.ops import gemm_op_a8w8
-
+    """gemm_a8w8_mxfp8_bpreshuffle on a libtype "opus" row of dense operands and
+    a K that is a multiple of 256: native OPUS, that a8w8_mxfp8_bpreshuffle kid
+    on the caller's own tensors."""
     name = opus_registry(BPRESHUFFLE)[kid].name
     xq, x_scale, wq, w_scale, _, b = opus_inputs(m, n, k, "NT", BPRESHUFFLE)
-    real_config, real_opus_gemm = (
-        gemm_op_a8w8._get_mxfp8_bpreshuffle_config,
-        opus_pkg.opus_gemm,
+    out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+    with opus_tuned_rows({(m, n, k): (name, split_k)}):
+        with opus_launch_spy() as launched:
+            got = aiter.gemm_a8w8_mxfp8_bpreshuffle(xq, b, x_scale, w_scale, out=out)
+        _, us = run_gemm(xq, b, x_scale, w_scale)
+    assert [(c.family, c.kid, c.split_k) for c in launched] == [
+        (BPRESHUFFLE, kid, split_k)
+    ], f"public route to {name}: launched {[(c.family, c.kid) for c in launched]}"
+    copied = opus_copied(
+        launched[0], XQ=xq, WQ=b, Y=out, x_scale=x_scale, w_scale=w_scale
     )
-    launched = []
-
-    def spy(*args, **kwargs):
-        launched.append((kwargs["kid"], kwargs["split_k"]))
-        return real_opus_gemm(*args, **kwargs)
-
-    gemm_op_a8w8._get_mxfp8_bpreshuffle_config = lambda M, N, K, *_: (
-        "opus",
-        name,
-        split_k,
-        gemm_op_a8w8._opus_mxfp8_kid(M, N, K, name, split_k),
-    )
-    opus_pkg.opus_gemm = spy
-    try:
-        out, us = run_gemm(xq, b, x_scale, w_scale)
-    finally:
-        gemm_op_a8w8._get_mxfp8_bpreshuffle_config = real_config
-        opus_pkg.opus_gemm = real_opus_gemm
-    assert launched and set(launched) == {(kid, split_k)}, launched
+    assert got is out and not copied, f"public route to {name}: {copied} copied"
     err = opus_err(xq, x_scale, wq, w_scale, out)
     assert err == 0, f"public route to {name}: err {err}"
-    return {"kernel": name, "us": round(us, 2), "err": err}
+    return {"kernel": name, "path": NATIVE, "us": round(us, 2), "err": err}
 
 
-def check_opus_route_fallbacks():
-    """A libtype "opus" row beyond its own dense shape: a ragged M under a
-    padded-M row (the row's own kid runs it), a strided out and a strided XQ."""
-    import aiter.ops.opus as opus_pkg
+def check_opus_route_paths():
+    """gemm_a8w8_mxfp8_bpreshuffle on libtype "opus" rows, one labelled case per
+    path of the route:
+
+    - native OPUS: dense operands, a K that is a multiple of 256 and a bf16
+      out. The row's kid, in the bpreshuffle family, on the caller's XQ / WQ /
+      scales / out.
+    - OPUS with adaptation: the row's kid, behind a copy the route makes. A
+      strided XQ / WQ is packed, a strided out is written through a dense
+      temporary, and the scales of a K that is not a multiple of 256 are
+      padded with zeroed groups. Everything else still reaches the launcher as
+      passed.
+    - FlyDSL fallback: no OPUS launch. The bpreshuffle kids are not the plain
+      "np" ones: they need K % 32 == 0 and N % 16 == 0 (which the 16x16 weight
+      shuffle implies), a split-K kid K % (S * 256) == 0, and all write bf16.
+      A row whose kid does not run the shape, or an out of another dtype,
+      runs the FlyDSL heuristic instead.
+
+    The result and the caller's out are checked separately: the returned
+    tensor against the reference, then the caller's buffer (the same object
+    when it was passed, its elements, and the memory around it untouched)."""
     from aiter.ops import gemm_op_a8w8
+    from aiter.ops.flydsl import batched_gemm_a8w8 as bmm_mod
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8 as mxpsh_mod
 
     kids = opus_registry(BPRESHUFFLE)
     np_kid, inst = next((k, i) for k, i in kids.items() if i.co_variant == "np")
-    n, k = 3 * inst.B_N, 768
-    real_config, real_opus_gemm = (
-        gemm_op_a8w8._get_mxfp8_bpreshuffle_config,
-        opus_pkg.opus_gemm,
-    )
-    launched = []
-
-    def spy(*args, **kwargs):
-        launched.append(kwargs["kid"])
-        return real_opus_gemm(*args, **kwargs)
-
+    sk_kid, sk = next((k, i) for k, i in kids.items() if i.co_variant == "sk")
+    n, tiles_m = 3 * inst.B_N, 2 * inst.B_M
+    ragged_m = tiles_m - 3
+    padded_m = gemm_op_a8w8.get_padded_m(ragged_m, n, 768, 0)
+    assert padded_m != ragged_m, "the ragged M must be served by a padded-M row"
+    np_row, sk_row = (inst.name, 1), (sk.name, 2)
+    # (case, M, K, M of the tuned row, row, variant, expected): expected is the
+    # (kid, launch tensors copied) of an OPUS case, or the FlyDSL entry of a
+    # fallback.
+    cases = [
+        ("dense operands", tiles_m, 768, tiles_m, np_row, None, (np_kid, [])),
+        ("no out", tiles_m, 768, tiles_m, np_row, "no out", (np_kid, [])),
+        ("ragged M, padded-M row", ragged_m, 768, padded_m, np_row, None, (np_kid, [])),
+        ("split-K row", tiles_m, 1024, tiles_m, sk_row, None, (sk_kid, [])),
+        ("strided out", tiles_m, 768, tiles_m, np_row, "out", (np_kid, ["Y"])),
+        ("strided XQ", tiles_m, 768, tiles_m, np_row, "XQ", (np_kid, ["XQ"])),
+        ("strided WQ", tiles_m, 768, tiles_m, np_row, "WQ", (np_kid, ["WQ"])),
+        (
+            "K % 256 != 0",
+            tiles_m,
+            288,
+            tiles_m,
+            np_row,
+            None,
+            (np_kid, ["w_scale", "x_scale"]),
+        ),
+        ("split-K row, K % 512 != 0", tiles_m, 768, tiles_m, sk_row, None, "mxpsh"),
+        ("split-K row, K % 128 != 0", tiles_m, 288, tiles_m, sk_row, None, "bmm"),
+        ("fp16 out", tiles_m, 768, tiles_m, np_row, "fp16", "mxpsh"),
+    ]
     rows = []
-    gemm_op_a8w8._get_mxfp8_bpreshuffle_config = lambda M, N, K, *_: (
-        "opus",
-        inst.name,
-        1,
-        gemm_op_a8w8._opus_mxfp8_kid(M, N, K, inst.name, 1),
-    )
-    opus_pkg.opus_gemm = spy
-    try:
-        for case, m, want in (
-            ("ragged M under a padded-M row", 2 * inst.B_M + 1, np_kid),
-            ("strided out", 2 * inst.B_M, np_kid),
-            ("strided XQ", 2 * inst.B_M, np_kid),
-        ):
-            xq, x_scale, wq, w_scale, _, b = opus_inputs(m, n, k, "NT", BPRESHUFFLE)
-            a = xq
-            if case == "strided XQ":
-                a = torch.empty(m, k + 64, dtype=xq.dtype)[:, :k]
-                a.copy_(xq)
-            # NaN sentinel: the gap of a strided out must stay untouched.
-            base = torch.full((m, n + 16), float("nan"), dtype=dtypes.bf16)
-            out = base[:, :n] if case == "strided out" else base[:, :n].contiguous()
-            del launched[:]
+    for case, m, k, row_m, row, variant, expected in cases:
+        xq, x_scale, wq, w_scale, _, b = opus_inputs(m, n, k, "NT", BPRESHUFFLE)
+        a = xq
+        if variant == "XQ":
+            a = torch.empty(m, k + 64, dtype=xq.dtype)[:, :k]
+            a.copy_(xq)
+        if variant == "WQ":
+            shuffled, b = b, torch.empty(n, k + 64, dtype=b.dtype)[:, :k]
+            b.copy_(shuffled)
+        # NaN sentinel around the caller's buffer: one row past M, and for a
+        # strided out the gap past N of every row.
+        dtype = dtypes.fp16 if variant == "fp16" else dtypes.bf16
+        gap = 16 if variant == "out" else 0
+        base = torch.full((m + 1, n + gap), float("nan"), dtype=dtype)
+        out = None if variant == "no out" else base[:m, :n]
+        with opus_tuned_rows(
+            {(row_m, n, k): row}
+        ), opus_launch_spy() as launched, mock.patch.object(
+            mxpsh_mod, "run_gemm_a8w8_mxfp8", wraps=mxpsh_mod.run_gemm_a8w8_mxfp8
+        ) as mxpsh, mock.patch.object(
+            bmm_mod, "run_bmm_a8w8_mxfp8", wraps=bmm_mod.run_bmm_a8w8_mxfp8
+        ) as bmm:
             got = aiter.gemm_a8w8_mxfp8_bpreshuffle(a, b, x_scale, w_scale, out=out)
-            err = opus_err(xq, x_scale, wq, w_scale, out)
-            assert got is out and launched == [want], (case, launched, want)
-            assert err == 0, f"{case}: err {err}"
-            assert bool(base[:, n:].isnan().all()), f"{case}: wrote outside out"
-            rows.append({"case": case, "M": m, "kid": launched[0], "err": err})
-    finally:
-        gemm_op_a8w8._get_mxfp8_bpreshuffle_config = real_config
-        opus_pkg.opus_gemm = real_opus_gemm
+        flydsl = [name for name, f in (("mxpsh", mxpsh), ("bmm", bmm)) if f.call_count]
+        if isinstance(expected, str):
+            assert not launched, f"{case}: launched OPUS kid {launched[0].kid}"
+            assert flydsl == [expected], f"{case}: FlyDSL ran {flydsl}"
+            path, kid = f"{FALLBACK} ({expected})", None
+        else:
+            kid, want_copied = expected
+            assert not flydsl, f"{case}: FlyDSL ran {flydsl}"
+            assert [(c.family, c.kid) for c in launched] == [
+                (BPRESHUFFLE, kid)
+            ], f"{case}: launched {[(c.family, c.kid) for c in launched]}"
+            copied = opus_copied(
+                launched[0], XQ=a, WQ=b, Y=got, x_scale=x_scale, w_scale=w_scale
+            )
+            assert copied == want_copied, f"{case}: {copied} copied"
+            for name in ("x_scale", "w_scale"):
+                if name in copied:
+                    assert_padded_scale(
+                        f"{case} {name}",
+                        getattr(launched[0], name),
+                        {"x_scale": x_scale, "w_scale": w_scale}[name],
+                        k,
+                    )
+            path = opus_path(copied)
+        # The result ...
+        err = opus_err(xq, x_scale, wq, w_scale, got)
+        assert err == 0, f"{case}: result err {err}"
+        assert tuple(got.shape) == (m, n) and got.dtype == dtype, case
+        # ... and the caller's buffer.
+        if out is not None:
+            assert got is out, f"{case}: the result is not the caller's out"
+            out_err = opus_err(xq, x_scale, wq, w_scale, base[:m, :n])
+            assert out_err == 0, f"{case}: out err {out_err}"
+            assert bool(base[m:].isnan().all()) and bool(
+                base[:m, n:].isnan().all()
+            ), f"{case}: wrote outside out"
+        rows.append(
+            {
+                "case": case,
+                "M": m,
+                "N": n,
+                "K": k,
+                "row": f"{row[0].split('_co_')[1]} M={row_m} S={row[1]}",
+                "path": path,
+                "kid": kid,
+                "err": err,
+            }
+        )
     return rows
 
 
@@ -684,23 +903,234 @@ def check_opus_rejects():
     return rows
 
 
+# ---- gemm_a8w8_mxfp8_opus (plain NT / NN / TT / TN) ----------------------------
+def opus_api_inputs(m, n, k, layout):
+    """Plain operands of any K as ``layout`` stores them, their row-major
+    [rows, ceil(K / 32)] scales (the last group over the K % 32 elements left)
+    and the fp32 reference."""
+
+    def quant(rows):
+        x = torch.zeros(rows, -(-k // 32) * 32, dtype=dtypes.bf16)
+        x[:, :k] = torch.randn(rows, k, dtype=dtypes.bf16)
+        return per_group_quant_hip(
+            x, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
+        )
+
+    (xq, x_scale), (wq, w_scale) = quant(m), quant(n)
+    ref = run_torch(xq, x_scale, wq, w_scale, (1, 32))
+    a, b = xq[:, :k].contiguous(), wq[:, :k].contiguous()
+    return (
+        ref,
+        a if layout[0] == "N" else a.T.contiguous().T,
+        b if layout[1] == "T" else b.T.contiguous().T,
+        x_scale,
+        w_scale,
+    )
+
+
+def opus_api_case(m, n, k, layout, kid=None, with_out=True):
+    """One gemm_a8w8_mxfp8_opus call under the launch spy.
+
+    Checks the result against the reference and, separately, the caller's
+    buffers: ``out`` is the returned tensor, holds the result and nothing past
+    its M rows is written (NaN sentinel), and the inputs are left as passed.
+    Checks the family and the kid launched (``kid``, or the one picked by
+    shape) and what a host-padded launch tensor holds. Returns (the launch,
+    names of the launch tensors that are not the caller's)."""
+    from aiter.ops.opus import gemm_a8w8_mxfp8_opus
+    from aiter.ops.opus.gemm_op_a8w8 import _mxfp8_direction, _select_a8w8_mxfp8_kid
+
+    what = f"API {layout} M={m} N={n} K={k} kid={kid} out={with_out}"
+    ref, a, b, x_scale, w_scale = opus_api_inputs(m, n, k, layout)
+    inputs = {"XQ": a, "WQ": b, "x_scale": x_scale, "w_scale": w_scale}
+    passed = {name: t.view(torch.uint8).clone() for name, t in inputs.items()}
+    base = torch.full((m + 1, n), float("nan"), dtype=dtypes.bf16)
+    out = base[:m] if with_out else None
+    with opus_launch_spy() as launched:
+        got = gemm_a8w8_mxfp8_opus(a, b, x_scale, w_scale, kernelId=kid, out=out)
+    # The result ...
+    assert tuple(got.shape) == (m, n) and got.is_contiguous(), what
+    err = checkAllclose(ref, got.float(), printLog=False)
+    assert err == 0, f"{what}: result err {err}"
+    # ... and the caller's buffers.
+    if with_out:
+        assert got is out, f"{what}: the result is not the caller's out"
+        out_err = checkAllclose(ref, base[:m].float(), printLog=False)
+        assert out_err == 0, f"{what}: out err {out_err}"
+        assert bool(base[m:].isnan().all()), f"{what}: wrote past out"
+    for name, t in inputs.items():
+        assert torch.equal(t.view(torch.uint8), passed[name]), f"{what}: {name} changed"
+    # What was launched.
+    assert len(launched) == 1, f"{what}: {len(launched)} launches"
+    launch = launched[0]
+    if kid is None:
+        kid = _select_a8w8_mxfp8_kid(
+            _mxfp8_direction(a, b), m, max(n, 8), k, get_gfx(), get_cu_num()
+        )
+    assert (launch.family, launch.kid) == (
+        PLAIN,
+        kid,
+    ), f"{what}: launched {launch.family} kid {launch.kid}"
+    copied = opus_copied(launch, Y=got, **inputs)
+    if "WQ" in copied:  # B below 8 rows, zero-padded to 8
+        sent = launch.WQ.view(torch.uint8)
+        assert tuple(sent.shape) == (8, k) and torch.equal(
+            sent[:n], passed["WQ"]
+        ), f"{what}: padded B"
+        assert not bool(sent[n:].any()), f"{what}: padded B rows not zero"
+        assert tuple(launch.Y.shape) == (m, 8), f"{what}: padded C"
+    for name in ("x_scale", "w_scale"):
+        if name in copied:
+            assert_padded_scale(
+                f"{what} {name}", getattr(launch, name), inputs[name], k
+            )
+    return launch, copied
+
+
 @benchmark()
 def test_opus_api(m, n, k, layout):
     """gemm_a8w8_mxfp8_opus on plain NT / NN / TT / TN storage, kid picked by shape."""
     from aiter.ops.opus import gemm_a8w8_mxfp8_opus
-    from aiter.ops.opus.gemm_op_a8w8 import _select_a8w8_mxfp8_kid
 
     xq, x_scale, wq, w_scale, a, b = opus_inputs(m, n, k, layout)
-    y, us = run_perftest(gemm_a8w8_mxfp8_opus, a, b, x_scale, w_scale)
+    with opus_launch_spy() as launched:
+        y = gemm_a8w8_mxfp8_opus(a, b, x_scale, w_scale)
     err = opus_err(xq, x_scale, wq, w_scale, y)
     assert err == 0, f"API {layout} M={m} N={n} K={k}: err {err}"
-    kid = _select_a8w8_mxfp8_kid(layout, m, n, k, get_gfx(), get_cu_num())
-    return {"kernel": opus_registry()[kid].name, "us": round(us, 2), "err": err}
+    assert len(launched) == 1 and launched[0].family == PLAIN, f"API {layout}"
+    copied = opus_copied(launched[0], XQ=a, WQ=b, Y=y, x_scale=x_scale, w_scale=w_scale)
+    kid = launched[0].kid
+    del launched
+    _, us = run_perftest(gemm_a8w8_mxfp8_opus, a, b, x_scale, w_scale)
+    return {
+        "kernel": opus_registry()[kid].name,
+        "path": opus_path(copied),
+        "us": round(us, 2),
+        "err": err,
+    }
+
+
+def check_opus_native_tails():
+    """The plain "np" kids' own M / N / K tails, on every "np" kid and layout:
+    native OPUS on the original views. Nothing is copied on the host, so the
+    kernel alone handles the tail: the overlapped last M / N tile of a matrix
+    of a tile or more, a matrix below one tile that 16 does not divide (the
+    chunk at M / N of an operand stored [K, M] / [K, N]), N = 8 and 9 (the
+    smallest C stores), one row, and a K that 32 does not divide (the chunks
+    at K of a row-major operand). The K tails are at K % 256 above 224, where
+    ceil(K / 32) groups are already every group the launch reads; any other
+    ragged K also pads the scales on the host (check_opus_api_adapters).
+
+    Each case asserts the family, the kid, and that XQ, WQ, both scales and
+    the caller's out reach the kid's launcher as passed."""
+    rows = []
+    for kid, inst in opus_registry().items():
+        if inst.co_variant != "np":
+            continue
+        B_M, B_N = inst.B_M, inst.B_N
+        cases = {
+            "tile-aligned": (2 * B_M, 2 * B_N, 512),
+            "M tail (overlapped tile)": (B_M + 7, 2 * B_N, 512),
+            "N tail (overlapped tile)": (2 * B_M, B_N + 9, 512),
+            "M and N tails": (B_M + 1, 2 * B_N + 1, 256),
+            "below one tile": (B_M - 27, B_N - 7, 512),
+            "N = 8": (B_M + 7, 8, 256),
+            "N = 9": (B_M - 27, 9, 256),
+            "one row": (1, B_N + 9, 512),
+            "K tail": (2 * B_M, 2 * B_N, 250),
+            "K tail, M and N tails": (B_M + 7, B_N + 9, 1017),
+            "K tail, below one tile": (B_M - 27, B_N - 7, 250),
+        }
+        for case, (m, n, k) in cases.items():
+            for layout in OPUS_LAYOUTS:
+                _, copied = opus_api_case(m, n, k, layout, kid)
+                assert not copied, f"kid {kid} {layout} {case}: {copied} copied"
+            rows.append(
+                {
+                    "case": case,
+                    "kernel": inst.name,
+                    "M": m,
+                    "N": n,
+                    "K": k,
+                    "layouts": " ".join(OPUS_LAYOUTS),
+                    "path": NATIVE,
+                    "kid": kid,
+                    "err": 0,
+                }
+            )
+    return rows
+
+
+def check_opus_api_adapters():
+    """What gemm_a8w8_mxfp8_opus copies on the host before a plain "np" kid
+    runs, every layout: OPUS with adaptation.
+
+    - N below 8: B and its scale are zero-padded to 8 rows and C is written to
+      a [M, 8] temporary. With and without the caller's out.
+    - a K that is not a multiple of 256 (K % 256 up to 224): both scales are
+      padded with zeroed 1x32 groups. A mixed path: XQ, WQ and out still reach
+      the launcher as passed, and for K % 32 != 0 the kernel rewrites the
+      chunks at K itself. On every "np" kid: an even and an odd number of K
+      tiles (the odd one runs its zero-scale tile first), K % 32 == 0 and not.
+    - both at once."""
+    kids = opus_registry()
+    np_kids = [kid for kid, inst in kids.items() if inst.co_variant == "np"]
+    narrow, scales = ["WQ", "Y", "w_scale"], ["w_scale", "x_scale"]
+    # (case, (M, N, K), kids, with and / or without out, launch tensors copied)
+    cases = [
+        ("N below 8", (300, 5, 512), [None], (True, False), narrow),
+        ("N below 8", (17, 7, 256), [None], (True, False), narrow),
+        ("N = 1", (300, 1, 512), [None], (True, False), narrow),
+        # K % 256 above 224: the kernel's K tail on unpadded scales.
+        ("N below 8, K tail", (100, 5, 250), [None], (True, False), narrow),
+        ("K % 256 != 0", (300, 419, 288), np_kids, (True,), scales),
+        ("K % 256 != 0", (300, 419, 96), np_kids, (True,), scales),
+        ("K % 32 != 0, even K tiles", (300, 419, 900), np_kids, (True,), scales),
+        ("K % 32 != 0, odd K tiles", (300, 419, 289), np_kids, (True,), scales),
+        ("K % 32 != 0, below one tile", (100, 121, 1025), np_kids, (True,), scales),
+        (
+            "N below 8, K % 256 != 0",
+            (100, 5, 384),
+            [None],
+            (True, False),
+            ["WQ", "Y", "w_scale", "x_scale"],
+        ),
+        (
+            "N = 1, K % 32 != 0",
+            (40, 1, 257),
+            [None],
+            (True, False),
+            ["WQ", "Y", "w_scale", "x_scale"],
+        ),
+    ]
+    rows = []
+    for case, (m, n, k), case_kids, outs, want in cases:
+        launched = set()
+        for kid, layout, with_out in itertools.product(case_kids, OPUS_LAYOUTS, outs):
+            launch, copied = opus_api_case(m, n, k, layout, kid, with_out)
+            assert copied == want, f"{case} {layout} kid {kid}: {copied} copied"
+            launched.add(launch.kid)
+        rows.append(
+            {
+                "case": case,
+                "M": m,
+                "N": n,
+                "K": k,
+                "layouts": " ".join(OPUS_LAYOUTS),
+                "out": " / ".join("passed" if o else "none" for o in outs),
+                "path": opus_path(want),
+                "kids": len(launched),
+                "err": 0,
+            }
+        )
+    return rows
 
 
 def check_opus_api():
-    """gemm_a8w8_mxfp8_opus: explicit kernelId + out, unsupported storage and
-    shapes rejected."""
+    """gemm_a8w8_mxfp8_opus: an explicit split-K kernelId into the caller's
+    out, any positive M / N / K with the kid picked by shape (each row
+    labelled with the path it ran), and unsupported storage and scale shapes
+    rejected."""
     from aiter.ops.opus import gemm_a8w8_mxfp8_opus
 
     kids = opus_registry()
@@ -709,41 +1139,21 @@ def check_opus_api():
     # A split-K kid by kernelId (it picks its split) into the caller's buffer.
     xq, x_scale, wq, w_scale, a, b = opus_inputs(304, 416, 1024, "TN")
     out = torch.full((304, 416), float("nan"), dtype=dtypes.bf16)
-    y = gemm_a8w8_mxfp8_opus(a, b, x_scale, w_scale, kernelId=sk, out=out)
-    err = opus_err(xq, x_scale, wq, w_scale, y)
-    assert (
-        y.data_ptr() == out.data_ptr() and err == 0
-    ), f"kernelId {sk} + out: err {err}"
-    rows.append({"case": "kernelId (split-K) + out", "kid": sk, "ok": True})
-    # K % 32 != 0: ceil(K / 32) scale groups, the last one over K % 32 elements,
-    # read in place (the kernel rewrites the row-major chunks at K).
-    m, n, k = 304, 416, 1025
-    groups = -(-k // 32)
-
-    def ragged_k(rows):
-        x = torch.zeros(rows, groups * 32, dtype=dtypes.bf16)
-        x[:, :k] = torch.randn(rows, k, dtype=dtypes.bf16)
-        return per_group_quant_hip(
-            x, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
-        )
-
-    (xq_k, x_scale_k), (wq_k, w_scale_k) = ragged_k(m), ragged_k(n)
-    ref = run_torch(xq_k, x_scale_k, wq_k, w_scale_k, (1, 32))
-    for layout in OPUS_LAYOUTS:
-        a_k, b_k = xq_k[:, :k].contiguous(), wq_k[:, :k].contiguous()
-        y = gemm_a8w8_mxfp8_opus(
-            a_k if layout[0] == "N" else a_k.T.contiguous().T,
-            b_k if layout[1] == "T" else b_k.T.contiguous().T,
-            x_scale_k,
-            w_scale_k,
-        )
-        err = checkAllclose(ref, y.float(), printLog=False)
-        assert err == 0, f"API {layout} K={k}: err {err}"
-        rows.append({"case": f"K={k} {layout}", "kid": None, "ok": True})
-    # Any M / N / K on every plain layout: overlapped last tiles (M, N of a
-    # tile or more), a matrix below a tile, an N below 8 (padded by the API),
-    # a K that is a multiple of 32, of 16 or of neither, and one below 16; one
-    # case into ``out``.
+    with opus_launch_spy() as launched:
+        y = gemm_a8w8_mxfp8_opus(a, b, x_scale, w_scale, kernelId=sk, out=out)
+    err = opus_err(xq, x_scale, wq, w_scale, out)
+    assert y is out and err == 0, f"kernelId {sk} + out: err {err}"
+    assert [(c.family, c.kid) for c in launched] == [(PLAIN, sk)], "kernelId (split-K)"
+    copied = opus_copied(
+        launched[0], XQ=a, WQ=b, Y=out, x_scale=x_scale, w_scale=w_scale
+    )
+    assert not copied, f"kernelId {sk} + out: {copied} copied"
+    rows.append(
+        {"case": "kernelId (split-K) + out", "path": NATIVE, "kid": sk, "ok": True}
+    )
+    # Any M / N / K on every plain layout, the kid picked by shape: overlapped
+    # last tiles (M, N of a tile or more), a matrix below a tile, an N below 8,
+    # a K that is a multiple of 32, of 16 or of neither, and one below 16.
     for m, n, k in (
         (17, 17, 17),
         (24, 40, 40),
@@ -751,6 +1161,7 @@ def check_opus_api():
         (1023, 1023, 1023),
         (300, 1000, 288),
         (257, 130, 1040),
+        (304, 416, 1025),
         (1029, 77, 48),
         (100, 5, 384),
         (9, 121, 128),
@@ -759,69 +1170,31 @@ def check_opus_api():
         (40, 1, 257),
         (1, 1, 1025),
     ):
-        groups = -(-k // 32)
-
-        def one(rows, k=k, groups=groups):
-            x = torch.zeros(rows, groups * 32, dtype=dtypes.bf16)
-            x[:, :k] = torch.randn(rows, k, dtype=dtypes.bf16)
-            return per_group_quant_hip(
-                x, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
-            )
-
-        (xq_t, xs_t), (wq_t, ws_t) = one(m), one(n)
-        ref = run_torch(xq_t, xs_t, wq_t, ws_t, (1, 32))
+        want = sorted(
+            ({"WQ", "Y", "w_scale"} if n < 8 else set())
+            | ({"x_scale", "w_scale"} if scale_padded(k) else set())
+        )
         for layout in OPUS_LAYOUTS:
-            a_t = xq_t[:, :k].contiguous()
-            b_t = wq_t[:, :k].contiguous()
-            out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
-            y = gemm_a8w8_mxfp8_opus(
-                a_t if layout[0] == "N" else a_t.T.contiguous().T,
-                b_t if layout[1] == "T" else b_t.T.contiguous().T,
-                xs_t,
-                ws_t,
-                out=out if n == 77 else None,
-            )
-            err = checkAllclose(ref, y.float(), printLog=False)
-            assert err == 0, f"API {layout} M={m} N={n} K={k}: err {err}"
-            assert n != 77 or y.data_ptr() == out.data_ptr()
+            launch, copied = opus_api_case(m, n, k, layout, with_out=n == 77)
+            assert copied == want, f"API {layout} M={m} N={n} K={k}: {copied} copied"
             rows.append(
-                {"case": f"M={m} N={n} K={k} {layout}", "kid": None, "ok": True}
+                {
+                    "case": f"M={m} N={n} K={k} {layout}",
+                    "path": opus_path(copied),
+                    "kid": launch.kid,
+                    "ok": True,
+                }
             )
-    # K % 32 != 0 on every "np" kid: an even and an odd number of K tiles (the
-    # odd one runs its zero-scale tile first).
-    np_kids = [kid for kid, inst in kids.items() if inst.co_variant == "np"]
-    for m, n, k in ((300, 419, 1000), (300, 419, 289)):
-        groups = -(-k // 32)
-
-        def one_k(rows, k=k, groups=groups):
-            x = torch.zeros(rows, groups * 32, dtype=dtypes.bf16)
-            x[:, :k] = torch.randn(rows, k, dtype=dtypes.bf16)
-            return per_group_quant_hip(
-                x, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
-            )
-
-        (xq_r, xs_r), (wq_r, ws_r) = one_k(m), one_k(n)
-        ref = run_torch(xq_r, xs_r, wq_r, ws_r, (1, 32))
-        a_r, b_r = xq_r[:, :k].contiguous(), wq_r[:, :k].contiguous()
-        for kid, layout in itertools.product(np_kids, OPUS_LAYOUTS):
-            args = (
-                a_r if layout[0] == "N" else a_r.T.contiguous().T,
-                b_r if layout[1] == "T" else b_r.T.contiguous().T,
-                xs_r,
-                ws_r,
-            )
-            y = gemm_a8w8_mxfp8_opus(*args, kernelId=kid)
-            err = checkAllclose(ref, y.float(), printLog=False)
-            assert err == 0, f"kid {kid} {layout} M={m} N={n} K={k}: err {err}"
-        rows.append({"case": f"K={k} on every np kid", "kid": None, "ok": True})
+    k = 1025
+    _, a_k, b_k, x_scale_k, w_scale_k = opus_api_inputs(304, 416, k, "NT")
     padded = torch.empty(416, 1024 + 64, dtype=wq.dtype)[:, :1024]
     padded.copy_(wq)
     cases = {
         "non-dense WQ": (xq, padded, x_scale, w_scale, "needs dense"),
         # ceil(1025 / 32) = 33 scale groups, not K // 32 = 32.
         "K=1025 with K // 32 scale groups": (
-            xq_k[:, :k].contiguous(),
-            wq_k[:, :k].contiguous(),
+            a_k,
+            b_k,
             x_scale_k[:, : k // 32].contiguous(),
             w_scale_k,
             "x_scale / w_scale must be",
@@ -829,12 +1202,13 @@ def check_opus_api():
     }
     for case, (aa, bb, xs, ws, match) in cases.items():
         try:
-            gemm_a8w8_mxfp8_opus(aa, bb, xs, ws)
+            with opus_launch_spy() as launched:
+                gemm_a8w8_mxfp8_opus(aa, bb, xs, ws)
             rejected = False
         except ValueError as e:
-            rejected = match in str(e)
+            rejected = match in str(e) and not launched
         assert rejected, f"API accepted: {case}"
-        rows.append({"case": case, "kid": None, "ok": rejected})
+        rows.append({"case": case, "path": "rejected", "kid": None, "ok": rejected})
     return rows
 
 
@@ -1206,8 +1580,7 @@ def main():
         [test_opus_large_operand(*c) for c in large_ab],
     )
     kids = opus_registry(BPRESHUFFLE)
-    # Each row must be one the kid runs (K % (split_k * 256) for split-K):
-    # the injected config skips the tuned-row check the real lookup makes.
+    # Native rows: K a multiple of 256 (of split_k * 256 for split-K).
     np_kid = next(k for k, i in kids.items() if i.co_variant == "np")
     route = [
         (2048, 1536, 7168, np_kid, 0),
@@ -1218,8 +1591,8 @@ def main():
         "gemm_a8w8_mxfp8_bpreshuffle OPUS route", [test_opus_route(*r) for r in route]
     )
     summarize(
-        "gemm_a8w8_mxfp8_bpreshuffle OPUS route fallbacks",
-        check_opus_route_fallbacks(),
+        "gemm_a8w8_mxfp8_bpreshuffle OPUS route paths (native / adapted / fallback)",
+        check_opus_route_paths(),
     )
     summarize("OPUS MXFP8 1x32 rejects", check_opus_rejects())
     summarize(
@@ -1230,6 +1603,8 @@ def main():
             for layout in args.layout
         ],
     )
+    summarize("a8w8_mxfp8 np kids' M / N / K tails (native)", check_opus_native_tails())
+    summarize("gemm_a8w8_mxfp8_opus host adapters", check_opus_api_adapters())
     summarize("gemm_a8w8_mxfp8_opus checks", check_opus_api())
 
     # Pin the public GEMM's temporary tuned table after the other GEMM checks.

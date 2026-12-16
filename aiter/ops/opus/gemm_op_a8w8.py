@@ -863,8 +863,14 @@ def gemm_a8w8_mxfp8_opus(
     M, N and K are any positive sizes, and the kernels read the operands in
     place: the last M / N tile overlaps the one before, and the chunks at K (or
     at M / N of a matrix below one tile) that a copy cannot load whole are
-    rewritten in the kernel. Only an N below 8 costs copies per call: B, its
-    scale and the output are zero-padded to 8 columns (all tiny).
+    rewritten in the kernel. Two cases cost host copies per call:
+
+    * an N below 8: B, its scale and the output are zero-padded to 8 columns
+      (all tiny);
+    * a K that is not a multiple of 256 (K % 256 up to 224): both scales are
+      copied with the zeroed 1x32 groups of the K tile pair the kernel runs
+      (see :func:`_a8w8_mxfp8_scale`). XQ, WQ and the output are still read
+      and written in place, and the kernel still rewrites the chunks at K.
 
     ``kernelId`` runs that kid (split-K kids pick their split); otherwise one
     is picked by shape.
