@@ -21,6 +21,7 @@ import os
 from functools import cache
 
 import pandas as pd
+import pytest
 import torch
 
 import aiter.ops.mega_mhc as mega_mhc_module
@@ -528,6 +529,53 @@ def _asm_suite_call(workspace, inputs, out_dtype, scale_row_major):
 def _asm_suite_inputs(t, hidden_size, mode, seed):
     args, kw, reference = case(t, hidden_size, mode, seed)
     return (args, kw, mega_mhc_shuffle_fn(args[1])), reference
+
+
+@pytest.mark.parametrize('tokens,width', [(1, 4096), (15, 5120), (16, 7168),
+                                          (17, 5120), (64, 8192), (65, 5120)])
+@pytest.mark.parametrize('out_dtype', OUT_DTYPES)
+def test_wave32_post_replay(monkeypatch, tokens, width, out_dtype):
+    """Verify fused dispatch, tail stores and changed inputs on graph replay."""
+    if not torch.cuda.is_available() or get_gfx_runtime() != 'gfx1250':
+        pytest.skip('Wave32 Mega-MHC requires gfx1250')
+    from aiter.ops.flydsl.kernels import mhc_wave32
+
+    monkeypatch.setenv('AITER_FLYDSL_MHC_WAVE32', '1')
+    monkeypatch.setenv('AITER_FLYDSL_MHC_POST', '1')
+    build = mhc_wave32.build_mhc
+    dispatches = []
+
+    def record_build(device, hidden, repeats, quantize, fuse_post, *options):
+        dispatches.append(fuse_post)
+        return build(device, hidden, repeats, quantize, fuse_post, *options)
+
+    monkeypatch.setattr(mhc_wave32, 'build_mhc', record_build)
+    inputs, reference = _asm_suite_inputs(tokens, width, 'post', 10)
+    args, kwargs, packed = inputs
+    guarded = args[0].new_full((tokens + 2, 4, width), -17)
+    kwargs['residual_out'] = guarded[1:-1]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        eager = _asm_suite_call(None, inputs, out_dtype, True)
+        check(eager, reference, True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            outputs = _asm_suite_call(None, inputs, out_dtype, True)
+    torch.cuda.current_stream().wait_stream(stream)
+    assert dispatches == [tokens <= 64] * 2
+    assert outputs[0].data_ptr() == guarded[1:-1].data_ptr()
+    for seed in (11, 12):
+        updated, values, reference = case(tokens, width, 'post', seed)
+        for target, source in zip(args[:4], updated[:4]):
+            target.copy_(source)
+        packed.copy_(mega_mhc_shuffle_fn(updated[1]))
+        for name, value in values.items():
+            kwargs[name].copy_(value)
+        guarded[1:-1].fill_(float('nan'))
+        graph.replay()
+        check(outputs, reference, True)
+        assert (guarded[[0, -1]] == -17).all().item()
 
 
 def asm_suite(hidden_size, seed):
