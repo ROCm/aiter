@@ -2671,7 +2671,16 @@ def _moe_gemm_a8w4_prefill(
         # gfx1250 (see the same epilogue in _moe_gemm_a8w4_decode).
         # buffer_store voffset is 32-bit bytes; the tile origin stays in the
         # index_type pointer. The offset is only this tile's rows and columns.
-        OUT_LAYOUT: gl.constexpr = out.type.layout
+        # Convert to a row-contiguous layout first, so that each store instruction
+        # writes whole cache lines of one row instead of 32 bytes of 16 rows.
+        STORE_TPW_N: gl.constexpr = min(32, OUT_BLOCK_N // 8)
+        OUT_LAYOUT: gl.constexpr = gl.BlockedLayout(
+            size_per_thread=[1, 8],
+            threads_per_warp=[32 // STORE_TPW_N, STORE_TPW_N],
+            warps_per_cta=[gl.num_warps(), 1],
+            order=[1, 0],
+        )
+        out = gl.convert_layout(out, OUT_LAYOUT)
         tile_m = block_id * BLOCK_M
         tile_n = pid_n * OUT_BLOCK_N
         Y += (start_m.to(index_type) + tile_m.to(index_type)) * stride_y_m

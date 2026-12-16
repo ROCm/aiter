@@ -544,6 +544,14 @@ def moe_gemm_a8w4(
         stride_y_m = y.stride(1)
         stride_y_n = y.stride(2)
         dst_row = None
+        if use_gluon and config["persistent_iters"] <= 1:
+            # These kernels address a tile with 32-bit byte offsets.
+            tile_n = config["block_n"] // reduction_n_matmul
+            last = (config["block_m"] - 1) * stride_y_m + (tile_n - 1) * stride_y_n
+            assert (last + 1) * y.element_size() <= 2**31, (
+                f"an output tile of {config['block_m']} rows with stride "
+                f"{stride_y_m} does not fit the 32-bit buffer offset"
+            )
     # Companion ue8m0 scale buffer for the MXFP8 emit path.
     if out_mx_quant:
         n_out = padded_N // reduction_n_matmul  # post-swiglu width
