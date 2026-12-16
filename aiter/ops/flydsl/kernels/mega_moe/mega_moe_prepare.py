@@ -11,7 +11,7 @@ from flydsl.expr.typing import ReductionOp, T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.runtime.device import get_rocm_arch
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 
 from .. import communication_ops_utils as comm_ops
 from ..dpp_utils import dpp_xor_f32, update_dpp_i32
