@@ -10,9 +10,9 @@ skewed route switch on 5+ ranks, adversarial routes).
 
 --suite routes: one instance as production builds it, at --mtpr (default 8192): the small-input (MTPR 256 and 512)
 and large-input routes side by side, each call's route picked by forward(max_tokens=...). Accuracy against the fp32
-reference (uneven, idle, padded ranks), per-layer weight rebinding with interleaved large-input calls, the 32-bit
-epoch wrap with zero rows, CUDA graph replay against eager, m_tile() against the m-tile each call launched, and
-timing of each call against the large-input route.
+reference (uneven, idle, padded ranks), per-layer weight rebinding with interleaved large-input calls, CUDA graph
+replay against eager, m_tile() against the m-tile each call launched, timing of each call against the large-input
+route, and last the 32-bit epoch wrap with zero rows.
 The fused routes take any layout within the fused kernels' limits (mega_moe_config.fused_limit_violation) on an
 8-XCD gfx950: a tuned one (TUNED_LAYOUTS) runs its tune, any other the default config. The networks, each on its rank
 count: DeepSeek-V4-Pro (--network v4_pro: 8, 4 or 2 ranks; 8 also with --redundant 32 / 64), DeepSeek-V4.1-Flash
@@ -1350,6 +1350,12 @@ def _check_epoch_wrap_and_zero_rows(moe, bind, case, large_case, device):
     The small-input generation is preset just below 2**31 and 2**32 and the large-input
     combine generation and launch epoch just below 2**31; each following launch must give
     the result it gave before. Returns the number of mismatched rows over all ranks.
+
+    The routes suite runs it last. Past the second preset, every small-input runtime's
+    launch epochs repeat those of its first launches, while the GEMM2 ready word of an
+    m-tile (the epoch of the launch that last finished its GEMM1, compared for equality,
+    never cleared) may still hold one of them: a later launch at that epoch would start
+    that m-tile's GEMM2 before its GEMM1 has written the rows.
     """
     bind(0, 0)
     mism = 0
@@ -1892,13 +1898,16 @@ def _routes_timing(ctx, args):
                 out = fn()[:n].clone()
                 _barrier()
                 rel_ref = _rel_l2(out, ref)
-                ok = rel_ref < args.rtol and _all_ranks(
-                    torch.isfinite(out).all(), device
+                bad_rows = _mismatched_rows(out, ref)
+                ok = (
+                    rel_ref < args.rtol
+                    and not bad_rows
+                    and _all_ranks(torch.isfinite(out).all(), device)
                 )
                 if rank == 0:
                     print(
                         f"[ACC-T] bs/rank={n} {label} relL2_vs_ref={rel_ref:.6f} "
-                        f"{'PASS' if ok else 'FAIL'}",
+                        f"mismatched_rows={bad_rows} {'PASS' if ok else 'FAIL'}",
                         flush=True,
                     )
                 if not ok:
@@ -2202,7 +2211,13 @@ def _run_routes(args, rank, world, device):
         outputs = _routes_accuracy(ctx, args)
         _routes_edges(ctx, args)
         keys = _routes_alternation(ctx, args, outputs)
-        # Zero rows on every rank; 32-bit epochs wrapping.
+        _routes_above_small_m(ctx, args)
+        _routes_graph(ctx, args)
+        _routes_m_tile(ctx, args)
+    _routes_timing(ctx, args)
+    if not args.time_only:
+        # Zero rows on every rank; 32-bit epochs wrapping. Last: it rewinds the small-input
+        # epochs (see _check_epoch_wrap_and_zero_rows).
         case = outputs[(keys[0][0], 0)]
         wrap_mism = _check_epoch_wrap_and_zero_rows(
             moe, ctx.bind, case, case if ctx.large_m else None, device
@@ -2215,10 +2230,6 @@ def _run_routes(args, rank, world, device):
             )
         if wrap_mism:
             ctx.failures.append("epoch wrap")
-        _routes_above_small_m(ctx, args)
-        _routes_graph(ctx, args)
-        _routes_m_tile(ctx, args)
-    _routes_timing(ctx, args)
     _barrier()
     if ctx.failures:
         raise AssertionError("FAILED: " + ", ".join(ctx.failures))
