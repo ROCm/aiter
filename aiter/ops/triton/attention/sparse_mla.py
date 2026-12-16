@@ -6,6 +6,7 @@ import math
 import torch
 import triton
 
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla import (
     _sparse_mla as _sparse_mla_gfx950,
 )
@@ -92,6 +93,11 @@ FNUZ_DSV32_ARCHS = ("gfx942",)
 # run outside PACKED_ARCHS. An fp8_scalar two-loop would launch the kernel below
 # rather than pa_decode_sparse, so sparse_mla_fwd rejects extra_kv first.
 PACKED_ARCHS = ("gfx950",)
+
+
+def is_gfx1250_strict_fp8_ds_mla_supported(device=None) -> bool:
+    """Whether the selected device exposes the strict A0 runtime target."""
+    return get_gfx_runtime_for_device(device) == "gfx1250-strict"
 
 
 def _get_config(arch: str | None = None, fp8_dots: bool = False) -> dict:
@@ -845,6 +851,9 @@ def sparse_mla_fwd(
     Returns:
         (out, lse), out is
         [C, H, kv_lora_rank] bf16 (the latent V), lse is None unless return_lse.
+
+    On gfx1250-strict, supports the 656-byte OCP fp8_dsv32_mla cache with
+    BF16 queries and dots, automatic split-K, and no sink or output epilogue.
     """
     if q.ndim != 3:
         raise ValueError(f"expected q=[C, H, d_qk], got {tuple(q.shape)}")
@@ -869,6 +878,41 @@ def sparse_mla_fwd(
     has_extra = all(a is not None for a in extra)
     if any(a is not None for a in extra) and not has_extra:
         raise ValueError("extra_kv, extra_indptr and extra_indices go together")
+    if fmt == "fp8_dsv32_mla" and is_gfx1250_strict_fp8_ds_mla_supported(q.device):
+        if (
+            (kv_lora_rank, qk_rope_head_dim) != (512, 64)
+            or q.dtype != torch.bfloat16
+            or dot_precision != "bf16"
+            or kv_splits is not None
+            or skip_reduce
+            or has_extra
+            or any(
+                x is not None
+                for x in (
+                    q_scale,
+                    attn_sink,
+                    inv_rope_positions,
+                    inv_rope_cos_sin_cache,
+                    out_mxfp8,
+                )
+            )
+        ):
+            raise NotImplementedError("unsupported gfx1250-strict packed sparse MLA options")
+        from aiter.ops.triton._triton_kernels.attention.gfx1250_fp8_sparse_mla import (
+            forward,
+        )
+
+        out = _check_out(out, q, kv_lora_rank)
+        lse = forward(
+            q,
+            kv_buffer.view(torch.uint8),
+            out[..., :kv_lora_rank],
+            softmax_scale,
+            kv_indptr.contiguous(),
+            kv_indices.contiguous(),
+            return_lse=return_lse,
+        )
+        return out, lse
     if has_extra and arch_info.get_arch() not in PACKED_ARCHS:
         # fp8_scalar extra never reaches _forward_paged and would launch the
         # kernel below. The two-loop stays gfx950-only for every cache format.
