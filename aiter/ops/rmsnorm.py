@@ -468,9 +468,16 @@ def _rms_norm_fwd_dispatch(
             from .flydsl.kernels.standard_rmsnorm import build_rmsnorm
             from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
 
+            rows, width = input.shape
+            rows_per_block = 4 if width <= 512 and rows % 4 == 0 else 1
+            threads = 32 if width <= 512 else 256
+            if width >= 4096 and width % 512 == 0 and rows <= 128:
+                threads = 512
             with torch.cuda.device(input.device):
                 _run_compiled(
-                    build_rmsnorm(input.device.index, input.size(1)),
+                    build_rmsnorm(
+                        input.device.index, width, input.stride(0), threads, rows_per_block
+                    ),
                     input, weight, out, float(epsilon), input.size(0),
                     current_stream_arg(input.device),
                 )

@@ -9,9 +9,8 @@ from flydsl.expr.typing import T
 
 
 @cache
-def build_rmsnorm(device, width):
-    """Compile one workgroup per contiguous activation row."""
-    threads = 32 if width < 512 else 128 if width == 512 else 256
+def build_rmsnorm(device, width, row_stride, threads, rows_per_block):
+    """Compile a row reduction with an integral number of waves per row."""
     if width <= 0 or width % threads:
         raise ValueError("Width must be a positive multiple of the block size")
     waves = threads // 32
@@ -24,23 +23,26 @@ def build_rmsnorm(device, width):
 
     @flyc.kernel
     def standard_rmsnorm(
-        inputs: fx.Tensor, weight: fx.Tensor, output: fx.Tensor, epsilon: fx.Float32,
+        inputs: fx.Pointer, weight: fx.Pointer, output: fx.Pointer, epsilon: fx.Float32,
     ):
-        row = fx.block_idx.x
+        row = fx.Int64(fx.block_idx.x) * rows_per_block + fx.thread_idx.y
         thread = fx.thread_idx.x
         values = []
         weights = []
-        total = fx.Float32(0.0)
+        squares = []
         for group in range_constexpr(count // vector_width):
             column = (thread + threads * group) * vector_width
-            source = fx.add_offset(fx.get_iter(inputs[row, None]), column)
-            gain = fx.add_offset(fx.get_iter(weight), column)
+            source = fx.add_offset(inputs, row * row_stride + column)
+            gain = fx.add_offset(weight, column)
             vector = source.load(T.vec(vector_width, T.bf16))
             weights.append(gain.load(T.vec(vector_width, T.bf16)))
             for item in range_constexpr(vector_width):
                 value = vector[item].to(fx.Float32)
-                total = total + value * value
                 values.append(value)
+                squares.append(value * value)
+        total = sum(squares[::2], fx.Float32(0.0)) + sum(
+            squares[1::2], fx.Float32(0.0)
+        )
         for offset in (16, 8, 4, 2, 1):
             total = total + total.shuffle_xor(offset, 32)
         if fx.const_expr(waves > 1):
@@ -48,10 +50,10 @@ def build_rmsnorm(device, width):
             if thread % 32 == 0:
                 partials[thread // 32] = total
             fx.gpu.barrier()
-            total = partials[0]
-            for index in range_constexpr(1, waves):
-                total = total + partials[index]
-        norm = fx.rsqrt(total / fx.Float32(width) + epsilon)
+            total = partials[0] + partials[1]
+            for index in range_constexpr(2, waves, 2):
+                total = total + (partials[index] + partials[index + 1])
+        norm = fx.rsqrt(fx.fma(total, fx.Float32(1.0 / width), epsilon))
         for group in range_constexpr(count // vector_width):
             column = (thread + threads * group) * vector_width
             normalized = []
@@ -59,7 +61,7 @@ def build_rmsnorm(device, width):
                 index = group * vector_width + item
                 value = values[index] * weights[group][item].to(fx.Float32) * norm
                 normalized.append(value)
-            destination = fx.add_offset(fx.get_iter(output[row, None]), column)
+            destination = fx.add_offset(output, row * width + column)
             result = fx.Vector.from_elements(normalized, fx.Float32)
             destination.store(result.to(fx.BFloat16))
 
@@ -68,8 +70,11 @@ def build_rmsnorm(device, width):
         inputs: fx.Tensor, weight: fx.Tensor, output: fx.Tensor,
         epsilon: fx.Float32, rows: fx.Int32, stream: fx.Stream,
     ):
-        standard_rmsnorm(inputs, weight, output, epsilon).launch(
-            grid=(rows, 1, 1), block=(threads, 1, 1), stream=stream
+        standard_rmsnorm(
+            fx.get_iter(inputs), fx.get_iter(weight), fx.get_iter(output), epsilon
+        ).launch(
+            grid=(rows // rows_per_block, 1, 1),
+            block=(threads, rows_per_block, 1), stream=stream
         )
 
     return launch
