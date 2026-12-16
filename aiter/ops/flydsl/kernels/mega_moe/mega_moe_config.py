@@ -3181,7 +3181,10 @@ _M31_SH_FIRST = {"head_uniform": True, "sh_g2_pre": True}
 # flags, not the per-token counters, and its GEMM2 epilogue keeps the LDS round trip. EP8 runs it two CTAs a CU too,
 # the second taking units only past 32 of its XCD (pair_gate). Measured on gfx950 on top of the tables without
 # them (in-kernel SwiGLU-OAI shared expert, 8 rows a request, 1 .. 256 requests): EP8 1.03-1.05x at 1 request and
-# 1.13x at 4 uniform requests, the other points of both layouts within 2%.
+# 1.13x at 4 uniform requests, the other points of both layouts within 2%. The 8-row bucket (1 .. 4 requests at EP4,
+# 1 .. 8 at EP8) dispatches from 192 CUs at EP4 and shards the shared expert there, lets GEMM1 follow the cached
+# weights at both, and runs EP8's routed units on the ring without the shared-first head: 1.0-1.15x at EP4 and
+# 1.0-1.09x at EP8 over the entries before, each point at most 0.2% slower.
 _M31_A8W4_SMALL_KNOBS = {
     M31_EP4_LAYOUT: {
         # 1 token and idle ranks: two CTAs a CU, the second one idle on a launch of few units.
@@ -3191,8 +3194,14 @@ _M31_A8W4_SMALL_KNOBS = {
             "fused_stage2": {"comb_flag_first": True},
         },
         8: {
-            "stage1": {"b_nt": 2},
-            "fused_stage1": {**_M31_SH_FIRST, "routed_ring": _M31_RING, "tile16": True},
+            "stage1": {"b_nt": 2, "num_dispatch_cu": 192},
+            "fused_stage1": {
+                **_M31_SH_FIRST,
+                "routed_ring": _M31_RING,
+                "tile16": True,
+                "sh_shard": True,
+                "g1_cache_follow": True,
+            },
             "fused_stage2": {"comb_flag_first": True},
         },
         16: {
@@ -3244,13 +3253,15 @@ _M31_A8W4_SMALL_KNOBS = {
         1: {
             "stage1": {"grid_mult": 2, "waves_per_eu_hint": 2},
             "fused_stage1": {"pair_gate": 32, "tok_done": False, "g2_epi_lean": 0},
+            "fused_stage2": {"comb_flag_first": True},
         },
         8: {
             "fused_stage1": {
-                **_M31_SH_FIRST,
+                "routed_ring": _M31_RING,
                 "tile16": True,
                 "sh_shard": True,
                 "shared_in_only": True,
+                "g1_cache_follow": True,
             }
         },
         16: {
