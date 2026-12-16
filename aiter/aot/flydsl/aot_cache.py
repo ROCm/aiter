@@ -390,7 +390,7 @@ def _write_manifest(fp_dir: Path) -> None:
         fd, tmp = tempfile.mkstemp(dir=fp_dir, prefix=".manifest-")
         with os.fdopen(fd, "w") as f:
             json.dump(_fingerprint_record(), f, indent=1)
-        os.chmod(tmp, 0o644)  # mkstemp makes it 0600; others read it too
+        os.chmod(tmp, 0o600)  # keep the diagnostic manifest private to the user
         os.replace(tmp, path)
     except OSError:
         if tmp is not None:
