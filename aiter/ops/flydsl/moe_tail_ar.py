@@ -20,8 +20,14 @@ import threading
 
 import torch
 
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    _preload_compiled,
+    _run_compiled,
+    current_stream_arg,
+    ptr_arg,
+)
+
 from . import moe_tail_ar_layout as LY
-from aiter.ops.flydsl.kernels.tensor_shim import _preload_compiled, _run_compiled, current_stream_arg, ptr_arg
 
 # One switch read at call time (the served-step A/B flips it per graph config); the gate is shape-only, so every
 # rank decides the same.
@@ -52,8 +58,13 @@ _ARM_STREAMS: dict = {}
 
 def _arm_addend(add: torch.Tensor) -> None:
     """0xffff into every half-word of a polled addend, now, on a stream of its own: a capture on the current
-    stream records nothing of it, and the graph's first replay finds the sentinel its launch polls for."""
-    idx = add.device.index if add.device.index is not None else torch.cuda.current_device()
+    stream records nothing of it, and the graph's first replay finds the sentinel its launch polls for.
+    """
+    idx = (
+        add.device.index
+        if add.device.index is not None
+        else torch.cuda.current_device()
+    )
     st = _ARM_STREAMS.get(idx)
     if st is None:
         st = _ARM_STREAMS[idx] = torch.cuda.Stream(device=add.device)
@@ -61,6 +72,8 @@ def _arm_addend(add: torch.Tensor) -> None:
         add.view(torch.int16).fill_(-1)
     # not synchronised here (a capture is open on this thread): the fill runs at once, the graph's first replay
     # comes after the capture ends
+
+
 _SYNCED: set = set()
 _STATE = {"c_stores": 0}
 # Shared down inside the launch: the glue-epilogue addend's address -> (h E4M3 [8, 768], hs E8M0 [8, 24], down weight
@@ -69,7 +82,9 @@ _STATE = {"c_stores": 0}
 # epilogue `before` of a registered addend must be production's shared down into that addend: every path that reads
 # the addend runs `before` first, and the shared-down launch drops it unrun (it computes the same bytes itself).
 SHARED_DOWN: dict = {}
-_SD: dict = {}  # (device, h, hs, dw, ds addresses) -> (table int64 [5], shared-output buffer bf16 [8, 6144], armed 0xffff)
+_SD: dict = (
+    {}
+)  # (device, h, hs, dw, ds addresses) -> (table int64 [5], shared-output buffer bf16 [8, 6144], armed 0xffff)
 
 
 def _sd_key(h, hs, dw, ds):
@@ -81,13 +96,24 @@ def shared_down_table(h, hs, dw, ds):
     key = _sd_key(h, hs, dw, ds)
     t = _SD.get(key)
     if t is None:
-        assert h.dtype == torch.uint8 and tuple(h.shape) == (ROWS, 768) and h.is_contiguous()
-        assert hs.dtype == torch.uint8 and tuple(hs.shape) == (ROWS, 24) and hs.is_contiguous()
+        assert (
+            h.dtype == torch.uint8
+            and tuple(h.shape) == (ROWS, 768)
+            and h.is_contiguous()
+        )
+        assert (
+            hs.dtype == torch.uint8
+            and tuple(hs.shape) == (ROWS, 24)
+            and hs.is_contiguous()
+        )
         assert dw.numel() == LY.HIDDEN * 768 and ds.numel() == LY.HIDDEN * 24
         sf = torch.empty((ROWS, LY.HIDDEN), dtype=torch.bfloat16, device=h.device)
         sf.view(torch.int16).fill_(-1)
-        tab = torch.tensor([h.data_ptr(), hs.data_ptr(), dw.data_ptr(), ds.data_ptr(), sf.data_ptr()],
-                           dtype=torch.int64, device=h.device)
+        tab = torch.tensor(
+            [h.data_ptr(), hs.data_ptr(), dw.data_ptr(), ds.data_ptr(), sf.data_ptr()],
+            dtype=torch.int64,
+            device=h.device,
+        )
         t = _SD[key] = (tab, sf)
     return t
 
@@ -96,7 +122,9 @@ def shared_down_table(h, hs, dw, ds):
 class Gemm2Call:
     """The routed GEMM2's operands, as ``flydsl_grouped_gemm_a8w4_masked`` takes them."""
 
-    out: torch.Tensor  # bf16 [1, contiguous_m, N] grouped output (not written: the launch has its own)
+    out: (
+        torch.Tensor
+    )  # bf16 [1, contiguous_m, N] grouped output (not written: the launch has its own)
     a: torch.Tensor  # MXFP4 activations (GEMM1's output)
     w: torch.Tensor  # uint8 view of the preshuffled MXFP4 weights
     a_scales: torch.Tensor
@@ -119,7 +147,10 @@ def supported(g2: Gemm2Call, tokens: int, has_addend: bool) -> str | None:
         return f"{tokens} rows"
     if g2.N != LY.HIDDEN or g2.K % 128:
         return f"N {g2.N} K {g2.K}"
-    if g2.contiguous_m != LY.MAX_M_TILES * LY.TILE_M or g2.out.numel() != g2.contiguous_m * g2.N:
+    if (
+        g2.contiguous_m != LY.MAX_M_TILES * LY.TILE_M
+        or g2.out.numel() != g2.contiguous_m * g2.N
+    ):
         return f"grouped rows {g2.contiguous_m}"
     if g2.out.dtype != torch.bfloat16:
         return "grouped output dtype"
@@ -132,7 +163,10 @@ _G: dict = {}
 
 
 def _scratch_key(device, rows: int):
-    return (device.index if device.index is not None else torch.cuda.current_device(), rows)
+    return (
+        device.index if device.index is not None else torch.cuda.current_device(),
+        rows,
+    )
 
 
 def grouped_scratch(device, rows: int = LY.MAX_M_TILES * LY.TILE_M) -> torch.Tensor:
@@ -185,6 +219,7 @@ def flydsl_moe_tail_ar(
     GEMM2 launch."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
+
     from aiter.utility.dtypes import fp8, fp8_e8m0
 
     from .kernels.moe_tail_ar_gfx1250 import flagged_c_stores, launch_moe_tail_ar
@@ -195,19 +230,39 @@ def flydsl_moe_tail_ar(
     assert len(inbox) == 4 and slot == max_rows * LY.ROW_PACKS and tokens <= max_rows
     for t_, dt, shp in ((topk_ids, torch.int32, (tokens, 4)), (topids_to_rows, torch.int32, (tokens, 4)),
                         (gather_w, torch.float32, (tokens, 4))):  # fmt: skip
-        assert t_.dtype == dt and tuple(t_.shape) == shp and t_.is_contiguous() and t_.data_ptr() % 16 == 0
-    assert res.dtype == torch.bfloat16 and res.is_contiguous() and res.data_ptr() % 16 == 0
-    assert norm_w.dtype == torch.bfloat16 and norm_w.numel() == n and norm_w.data_ptr() % 16 == 0
+        assert (
+            t_.dtype == dt
+            and tuple(t_.shape) == shp
+            and t_.is_contiguous()
+            and t_.data_ptr() % 16 == 0
+        )
+    assert (
+        res.dtype == torch.bfloat16 and res.is_contiguous() and res.data_ptr() % 16 == 0
+    )
+    assert (
+        norm_w.dtype == torch.bfloat16
+        and norm_w.numel() == n
+        and norm_w.data_ptr() % 16 == 0
+    )
     if addend is not None:
-        assert addend.dtype == torch.bfloat16 and addend.shape == res.shape and addend.is_contiguous()
+        assert (
+            addend.dtype == torch.bfloat16
+            and addend.shape == res.shape
+            and addend.is_contiguous()
+        )
         assert addend.data_ptr() % 16 == 0
     dev = res.device
     if grouped is None:
         grouped = grouped_scratch(dev, g2.contiguous_m)
-    assert grouped.dtype == torch.bfloat16 and tuple(grouped.shape) == (g2.contiguous_m + tokens, n)
+    assert grouped.dtype == torch.bfloat16 and tuple(grouped.shape) == (
+        g2.contiguous_m + tokens,
+        n,
+    )
     assert grouped.is_contiguous() and grouped.data_ptr() % 16 == 0
     if out is None:
-        out = torch.empty((tokens, n), dtype=fp8 if fp8_out else torch.bfloat16, device=dev)
+        out = torch.empty(
+            (tokens, n), dtype=fp8 if fp8_out else torch.bfloat16, device=dev
+        )
     if out_scale is None and fp8_out:
         out_scale = torch.empty((tokens, n // 32), dtype=fp8_e8m0, device=dev)
     if res_out is None:
@@ -225,7 +280,9 @@ def flydsl_moe_tail_ar(
         max_rows, PROBE if probe is None else probe, int(bool(fp8_out)), tl, int(shared_down is not None),
     )  # fmt: skip
     pa = int(bool(poll_add))
-    assert not pa or (addend is not None and shared_down is None), "moe_tail_ar: a polled addend needs an addend"
+    assert not pa or (
+        addend is not None and shared_down is None
+    ), "moe_tail_ar: a polled addend needs an addend"
 
     sdt = None
     if shared_down is not None:
@@ -255,7 +312,11 @@ def flydsl_moe_tail_ar(
         before = _STATE["c_stores"]
         with flagged_c_stores(_STATE):
             _preload_compiled(launch_moe_tail_ar, *args)
-            if sync and torch.distributed.is_initialized() and not torch.cuda.is_current_stream_capturing():
+            if (
+                sync
+                and torch.distributed.is_initialized()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
                 torch.distributed.barrier()
             _run_compiled(launch_moe_tail_ar, *args, specialization_key=key)
         _STATE.setdefault("traced", {})[key] = _STATE["c_stores"] - before
@@ -272,7 +333,7 @@ def flydsl_moe_tail_ar(
 class KeptGemm2:
     """A routed GEMM2 launch held back for the all-reduce that takes its MoE's deferred tail."""
 
-    __slots__ = ("args", "kw", "ids")
+    __slots__ = ("args", "ids", "kw")
 
     def __init__(self, args, kw, ids):
         self.args, self.kw, self.ids = args, kw, ids
@@ -307,7 +368,8 @@ _ROUTE = threading.local()
 @contextlib.contextmanager
 def route_ids(topk_ids: torch.Tensor):
     """Inside: a grouped MoE call routed by ``topk_ids`` (int32 [rows, 4]) may hold its GEMM2 back for the
-    tail launch (``keep_gemm2``) although aiter passes no ``tp_gather``. Eager code only (inside a custom op)."""
+    tail launch (``keep_gemm2``) although aiter passes no ``tp_gather``. Eager code only (inside a custom op).
+    """
     prev = getattr(_ROUTE, "ids", None)
     _ROUTE.ids = topk_ids
     try:
@@ -326,7 +388,9 @@ def _declined(where: str, why: str) -> None:
         _DECLINED.add(key)
         import logging
 
-        logging.getLogger("atom").warning(f"MiniMax-M3 MoE tail launch: {where} declines ({why})")
+        logging.getLogger("atom").warning(
+            f"MiniMax-M3 MoE tail launch: {where} declines ({why})"
+        )
 
 
 def _note_once(where: str, what: str) -> None:
@@ -342,8 +406,11 @@ def _note_once(where: str, what: str) -> None:
 def keep_gemm2(args, kw, tp_gather, tokens: int) -> KeptGemm2 | None:
     """Called by the grouped MoE in place of its GEMM2 launch (``flydsl_grouped_gemm_a8w4_masked(*args, **kw)``):
     a ``KeptGemm2`` when the launch can move into the all-reduce that takes this call's deferred tail, else None
-    (the caller launches GEMM2 as usual). Shapes, dtypes and the defer scope only: every rank decides the same."""
-    ids = tp_gather["topk_ids"] if tp_gather is not None else getattr(_ROUTE, "ids", None)
+    (the caller launches GEMM2 as usual). Shapes, dtypes and the defer scope only: every rank decides the same.
+    """
+    ids = (
+        tp_gather["topk_ids"] if tp_gather is not None else getattr(_ROUTE, "ids", None)
+    )
     if not ENABLED or ids is None or tokens != ROWS:
         if ENABLED and ids is not None:
             _declined("keep_gemm2", f"{tokens} rows")
@@ -373,7 +440,10 @@ def keep_gemm2(args, kw, tp_gather, tokens: int) -> KeptGemm2 | None:
     if not plain:
         shown = {k: (v if isinstance(v, (int, float, str, bool, type(None))) else type(v).__name__)
                  for k, v in kw.items() if k not in ("n_experts", "contiguous_m", "N", "K")}  # fmt: skip
-        _declined("keep_gemm2", f"not the plain GEMM2 launch: {shown}; ids {ids.dtype} {tuple(ids.shape)}")
+        _declined(
+            "keep_gemm2",
+            f"not the plain GEMM2 launch: {shown}; ids {ids.dtype} {tuple(ids.shape)}",
+        )
         return None
     kept = KeptGemm2(args, kw, ids)
     why = supported(kept.call(), tokens, True)
@@ -388,7 +458,7 @@ def k5_context(ca):
     import ctypes
 
     raw = ctypes.string_at(int(ca._k5_ctx), 64)
-    cw = [int.from_bytes(raw[o:o + 8], "little") for o in range(0, 64, 8)]
+    cw = [int.from_bytes(raw[o : o + 8], "little") for o in range(0, 64, 8)]
     return cw[0], cw[1], cw[2], cw[3:7], cw[7]
 
 
@@ -399,12 +469,19 @@ def fused_tail(ca, tail, operands, res_inp, w, eps, gemma_norm, lamport_order, f
     kept = tail.gemm2
     if kept is None or operands is None or not gemma_norm or lamport_order:
         if kept is not None:
-            _declined("fused_tail", f"operands {operands is not None}, gemma_norm {gemma_norm}, lamport {lamport_order}")
+            _declined(
+                "fused_tail",
+                f"operands {operands is not None}, gemma_norm {gemma_norm}, lamport {lamport_order}",
+            )
         return None
     _, rows_t, w_t, add = operands
     # A registered addend: its `before` is production's shared down into it, which this launch's shared-down
     # workgroups replace (no join). Its output buffer is armed outside a capture (the eager warm-up call).
-    sd = SHARED_DOWN.get(add.data_ptr()) if add is not None and TIMELINES is None else None
+    sd = (
+        SHARED_DOWN.get(add.data_ptr())
+        if add is not None and TIMELINES is None
+        else None
+    )
     if sd is not None and _sd_key(*sd) not in _SD:
         if torch.cuda.is_current_stream_capturing():
             sd = None
@@ -416,22 +493,42 @@ def fused_tail(ca, tail, operands, res_inp, w, eps, gemma_norm, lamport_order, f
         ADDEND_POLL and tail.before is not None and sd is None and add is not None and bool(fp8_out)
         and TIMELINES is None and torch.cuda.is_current_stream_capturing()
     )  # fmt: skip
-    if tail.before is not None and sd is None and not (poll_add or JOIN_FIRST_OK or ADDEND_POLL):
-        _declined("fused_tail", f"the addend needs a join (registered shared downs: {len(SHARED_DOWN)})")
+    if (
+        tail.before is not None
+        and sd is None
+        and not (poll_add or JOIN_FIRST_OK or ADDEND_POLL)
+    ):
+        _declined(
+            "fused_tail",
+            f"the addend needs a join (registered shared downs: {len(SHARED_DOWN)})",
+        )
         return None  # one stream only (see JOIN_FIRST_OK)
     tokens = tail.out.shape[0]
-    if tokens != ROWS or tuple(res_inp.shape) != (ROWS, LY.HIDDEN) or res_inp.dtype != torch.bfloat16:
-        _declined("fused_tail", f"{tokens} rows, residual {tuple(res_inp.shape)} {res_inp.dtype}")
+    if (
+        tokens != ROWS
+        or tuple(res_inp.shape) != (ROWS, LY.HIDDEN)
+        or res_inp.dtype != torch.bfloat16
+    ):
+        _declined(
+            "fused_tail",
+            f"{tokens} rows, residual {tuple(res_inp.shape)} {res_inp.dtype}",
+        )
         return None
     dev = res_inp.device
-    if _scratch_key(dev, LY.MAX_M_TILES * LY.TILE_M) not in _G and torch.cuda.is_current_stream_capturing():
+    if (
+        _scratch_key(dev, LY.MAX_M_TILES * LY.TILE_M) not in _G
+        and torch.cuda.is_current_stream_capturing()
+    ):
         _declined("fused_tail", "scratch not armed before the capture")
         return None  # the scratch is armed outside a capture (the eager warm-up call makes it)
     rank, max_rows, slot, inbox, ctr = k5_context(ca)
     if slot != max_rows * LY.ROW_PACKS or tokens > max_rows:
         _declined("fused_tail", f"k5 slot {slot}, max_rows {max_rows}")
         return None
-    from aiter.dist.device_communicators.custom_all_reduce import _K5_AR_MAXIT, _lamport_aligned
+    from aiter.dist.device_communicators.custom_all_reduce import (
+        _K5_AR_MAXIT,
+        _lamport_aligned,
+    )
 
     res_inp = _lamport_aligned(res_inp.contiguous())
     w = _lamport_aligned(w.contiguous())
@@ -440,7 +537,10 @@ def fused_tail(ca, tail, operands, res_inp, w, eps, gemma_norm, lamport_order, f
     elif poll_add:
         _arm_addend(add)
         tail.before = None  # no join: the launch waits for the addend's packs itself
-        _note_once("fused_tail", "the addend is polled inside the launch, no stream join in front of it")
+        _note_once(
+            "fused_tail",
+            "the addend is polled inside the launch, no stream join in front of it",
+        )
     else:
         tail.run_before()
     tail.gemm2 = None
@@ -449,21 +549,48 @@ def fused_tail(ca, tail, operands, res_inp, w, eps, gemma_norm, lamport_order, f
         tlb = torch.zeros((LY.grid(TILE_N, ROWS), 8), dtype=torch.int32, device=dev)
         TIMELINES.append(tlb)
     return flydsl_moe_tail_ar(
-        kept.call(), kept.ids, rows_t, w_t, add, tail.scale, res_inp, w, eps, inbox, ctr, slot, rank,
-        maxit=_K5_AR_MAXIT, max_rows=max_rows, fp8_out=bool(fp8_out), timeline=tlb, shared_down=sd,
+        kept.call(),
+        kept.ids,
+        rows_t,
+        w_t,
+        add,
+        tail.scale,
+        res_inp,
+        w,
+        eps,
+        inbox,
+        ctr,
+        slot,
+        rank,
+        maxit=_K5_AR_MAXIT,
+        max_rows=max_rows,
+        fp8_out=bool(fp8_out),
+        timeline=tlb,
+        shared_down=sd,
         poll_add=poll_add,
     )
 
 
 __all__ = [
-    "SHARED_DOWN", "shared_down_table", "ENABLED", "Gemm2Call", "KeptGemm2", "MAXIT", "ROWS", "flydsl_moe_tail_ar", "fused_tail", "grouped_scratch",
-    "keep_gemm2", "supported",
+    "ENABLED",
+    "MAXIT",
+    "ROWS",
+    "SHARED_DOWN",
+    "Gemm2Call",
+    "KeptGemm2",
+    "flydsl_moe_tail_ar",
+    "fused_tail",
+    "grouped_scratch",
+    "keep_gemm2",
+    "shared_down_table",
+    "supported",
 ]  # fmt: skip
 
 
 def register_deferred_tail_launch() -> bool:
     """Hand aiter's deferred MoE tail (``moe_deferred_tail``) this module's GEMM2 hold-back (``keep_gemm2``) and
-    fused GEMM2 + tail + all-reduce launch (``fused_tail``). False (with a warning) when aiter has no such hook."""
+    fused GEMM2 + tail + all-reduce launch (``fused_tail``). False (with a warning) when aiter has no such hook.
+    """
     try:
         from aiter.ops.flydsl.moe_deferred_tail import register_tail_launch
     except ImportError as e:

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# ruff: noqa: SIM102  # nested ifs keep trace-time and runtime conditions apart
 """Routed MoE GEMM2 + its tail (gather-reduce, routed scale, shared add) + the TP4 one-shot all-reduce + residual
 add + RMSNorm + MXFP8 in one launch (gfx1250, 8 decode rows).
 
@@ -46,14 +47,15 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Constexpr, T
 from flydsl.expr.typing import Vector as Vec
 
-from .. import moe_tail_ar_layout as LY
 from aiter.ops.flydsl.kernels import mxfp4_preshuffle_gfx1250_tdm as _tdm
-from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import make_lds_copy_ops
 from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_load,
     buffer_store,
     create_buffer_resource_from_addr,
 )
+from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import make_lds_copy_ops
+
+from .. import moe_tail_ar_layout as LY
 
 RANKS = LY.RANKS
 HIDDEN = LY.HIDDEN
@@ -77,7 +79,9 @@ if C_LDS_STORE:
 elif "c_cache_modifier" in _G2_PARAMS:
     _C_STORE_KW = {"c_cache_modifier": 2 << 3}
 else:
-    raise ImportError("moe_tail_ar: this aiter's GEMM2 tile builder has no device-scope C store")
+    raise ImportError(
+        "moe_tail_ar: this aiter's GEMM2 tile builder has no device-scope C store"
+    )
 SENT_LO = 0x7FFF7FFF
 SENT_HI = -0x7FFF8000  # 0x80008000 as int32
 TLW = 8  # timeline words a workgroup
@@ -90,7 +94,7 @@ SD_COLS = 128  # output columns a workgroup
 NSD = HIDDEN // SD_COLS  # 48
 SD_X = 0  # LDS: h B fragments [step 6][jj 4][kgrp 2][tok 8] x 16 B
 SD_SC = SD_STEPS * 4 * 16 * 16  # 6144: h E8M0 words [tok][step]
-(SDT_H, SDT_HS, SDT_DW, SDT_DS, SDT_SF) = range(5)  # the shared-down table (int64 words)
+SDT_H, SDT_HS, SDT_DW, SDT_DS, SDT_SF = range(5)  # the shared-down table (int64 words)
 
 
 def _bits(w):
@@ -129,18 +133,30 @@ def _rcp(v):
 
 
 def _rsq(v):
-    return fx.Float32(_llvm.call_intrinsic(T.f32, "llvm.amdgcn.rsq.f32", [fx.Float32(v).ir_value()], [], []))
+    return fx.Float32(
+        _llvm.call_intrinsic(
+            T.f32, "llvm.amdgcn.rsq.f32", [fx.Float32(v).ir_value()], [], []
+        )
+    )
 
 
 def _mem_clobber():
     """Keeps a poll loop's loads inside the loop (k5: asm volatile("" ::: "memory"))."""
     _llvm.InlineAsmOp(
-        res=None, operands_=[], asm_string="", constraints="~{memory}", has_side_effects=True, is_align_stack=False
+        res=None,
+        operands_=[],
+        asm_string="",
+        constraints="~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
     )
 
 
 def _now32():
-    return fx.Int32(fx.Int64(_llvm.call_intrinsic(T.i64, "llvm.readsteadycounter", [], [], [])) & fx.Int64(0x7FFFFFFF))
+    return fx.Int32(
+        fx.Int64(_llvm.call_intrinsic(T.i64, "llvm.readsteadycounter", [], [], []))
+        & fx.Int64(0x7FFFFFFF)
+    )
 
 
 def _lds_barrier():
@@ -169,7 +185,8 @@ def flagged_c_stores(state=None):
     """While this launch's GEMM2 tile body is traced: its bf16 C stores (the LDS read-back + buffer stores of
     ``c_lds_store``, the only buffer stores of a stage-2 tile) go out at device scope with 0xffff half-words
     rewritten to 0x7fff, so the gather can poll them for the sentinel. The grouped GEMM builder has no option
-    for the scope or the value of that store; ``state["c_stores"]`` counts the stores traced."""
+    for the scope or the value of that store; ``state["c_stores"]`` counts the stores traced.
+    """
     orig = _tdm.buffer_store
 
     def dev_store(data, rsrc, offset, mask=None, cache_modifier=0, **kw):
@@ -178,7 +195,9 @@ def flagged_c_stores(state=None):
         v = Vec(data)
         words = [fx.Int32(v[c]) for c in range(4)]
         fixed = Vec.from_elements([w_ ^ _bits(w_) for w_ in words], fx.Int32)
-        return orig(fixed.ir_value(), rsrc, offset, mask=mask, cache_modifier=SCOPE_DEV, **kw)
+        return orig(
+            fixed.ir_value(), rsrc, offset, mask=mask, cache_modifier=SCOPE_DEV, **kw
+        )
 
     _tdm.buffer_store = dev_store
     try:
@@ -193,7 +212,9 @@ def _mx_code(amax):
     a = (a < fx.Float32(1e-10)).select(fx.Float32(1e-10), a)
     scaled = a * fx.Int32(0x3B124925).bitcast(fx.Float32)  # fp32(1 / 448)
     bits = scaled.bitcast(fx.Int32)
-    code = (bits >> fx.Int32(23)) + ((bits & fx.Int32(0x7FFFFF)) != fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+    code = (bits >> fx.Int32(23)) + ((bits & fx.Int32(0x7FFFFF)) != fx.Int32(0)).select(
+        fx.Int32(1), fx.Int32(0)
+    )
     e = fx.Int32(254) - code
     e = (e > fx.Int32(0)).select(e, fx.Int32(0))
     return code, (e << fx.Int32(23)).bitcast(fx.Float32)
@@ -207,7 +228,9 @@ def _fp8x4(vals, recip):
         y = (y < fx.Float32(-448.0)).select(fx.Float32(-448.0), y)
         y = (y > fx.Float32(448.0)).select(fx.Float32(448.0), y)
         c.append(y)
-    pk = fx.rocdl.cvt_pk_fp8_f32(T.i32, c[0].ir_value(), c[1].ir_value(), fx.Int32(0).ir_value(), 0)
+    pk = fx.rocdl.cvt_pk_fp8_f32(
+        T.i32, c[0].ir_value(), c[1].ir_value(), fx.Int32(0).ir_value(), 0
+    )
     pk = fx.rocdl.cvt_pk_fp8_f32(T.i32, c[2].ir_value(), c[3].ir_value(), pk, 1)
     return fx.Int32(pk)
 
@@ -298,9 +321,18 @@ def launch_moe_tail_ar(
 
     ``poll_add``: the addend is written by a launch on ANOTHER stream that this launch does not wait for on the
     host (no stream join in front of it): the gather polls the addend's packs like the route rows' (armed 0xffff
-    before the first launch, here re-armed once read), so the launch starts as soon as GEMM1 is done."""
-    if tokens != 8 or K % 128 or HIDDEN % tile_n or tile_n % (8 * WAVE) or tile_n // 8 > 8 * WAVE:
-        raise ValueError(f"moe_tail_ar: 8 rows, tile_n a multiple of 256 dividing 6144 (got {tokens}, {tile_n})")
+    before the first launch, here re-armed once read), so the launch starts as soon as GEMM1 is done.
+    """
+    if (
+        tokens != 8
+        or K % 128
+        or HIDDEN % tile_n
+        or tile_n % (8 * WAVE)
+        or tile_n // 8 > 8 * WAVE
+    ):
+        raise ValueError(
+            f"moe_tail_ar: 8 rows, tile_n a multiple of 256 dividing 6144 (got {tokens}, {tile_n})"
+        )
     holder = [None]
     meta_holder = [None]
     g2_task, block, g2_name, _, lay = _tdm.build_gemm_a8w4_tdm_task(
@@ -350,7 +382,9 @@ def launch_moe_tail_ar(
         **_C_STORE_KW,
     )
     if block != RWAVES * WAVE:
-        raise ValueError(f"moe_tail_ar: GEMM2 tile of {block} threads, need {RWAVES * WAVE} (n_warp 8)")
+        raise ValueError(
+            f"moe_tail_ar: GEMM2 tile of {block} threads, need {RWAVES * WAVE} (n_warp 8)"
+        )
     arena_g2 = int(lay["arena"])
     RED_OFF = (arena_g2 + 15) // 16 * 16  # receiver: 8 fp32 wave partials
     arena = RED_OFF + RWAVES * 4
@@ -366,9 +400,13 @@ def launch_moe_tail_ar(
         f"{'_pa' if poll_add else ''}_" + g2_name
     )
     if sd and (tl or not has_add):
-        raise ValueError("moe_tail_ar: the shared-down build has an addend and no timeline")
+        raise ValueError(
+            "moe_tail_ar: the shared-down build has an addend and no timeline"
+        )
     if poll_add and (sd or not has_add):
-        raise ValueError("moe_tail_ar: a polled addend is an addend, and not the shared-down build's own")
+        raise ValueError(
+            "moe_tail_ar: a polled addend is an addend, and not the shared-down build's own"
+        )
     polled = 1 if (sd or poll_add) else 0  # the gather polls the addend's packs too
     NSD_ = NSD if sd else 0
 
@@ -407,11 +445,15 @@ def launch_moe_tail_ar(
         holder[0] = base_ptr
         tid = fx.Int32(fx.thread_idx.x)
         bid_raw = fx.Int32(fx.block_idx.x)
-        bid = bid_raw - NSD_  # the original roles' index (the shared-down workgroups lead the grid)
+        bid = (
+            bid_raw - NSD_
+        )  # the original roles' index (the shared-down workgroups lead the grid)
         wave = fx.Int32(rocdl.readfirstlane(T.i32, tid // WAVE))
         lane = tid % WAVE
         one = fx.Float32(1.0)
-        i32_global = fx.PointerType.get(elem_ty=fx.Int32.ir_type, address_space=fx.AddressSpace.Global, alignment=4)
+        i32_global = fx.PointerType.get(
+            elem_ty=fx.Int32.ir_type, address_space=fx.AddressSpace.Global, alignment=4
+        )
         tlp = fx.recast_iter(i32_global, arg_tl)
         ctr = fx.recast_iter(i32_global, arg_ctr)
         ctr_rs = create_buffer_resource_from_addr(
@@ -437,18 +479,28 @@ def launch_moe_tail_ar(
             """the k5 inbox of rank (rank + i) % 4"""
             base = fx.Int64(i64_in0)
             for d in range_constexpr(1, RANKS):
-                base = (((i32_rank + i) & (RANKS - 1)) == d).select(fx.Int64(ins[d]), base)
+                base = (((i32_rank + i) & (RANKS - 1)) == d).select(
+                    fx.Int64(ins[d]), base
+                )
             return create_buffer_resource_from_addr(base, num_records_bytes=inbox_bytes)
 
-        sdt_rs = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(arg_sdt)), num_records_bytes=5 * 8)
+        sdt_rs = create_buffer_resource_from_addr(
+            fx.Int64(fx.ptrtoint(arg_sdt)), num_records_bytes=5 * 8
+        )
 
         def sdt_word(i):
             w_ = Vec(buffer_load(sdt_rs, 2 * i, vec_width=2, dtype=T.i32))
-            return (fx.Int64(fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(w_[1])))) << fx.Int64(32)) | fx.Int64(
-                fx.Uint32(fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(w_[0])))))
+            return (
+                fx.Int64(fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(w_[1]))))
+                << fx.Int64(32)
+            ) | fx.Int64(
+                fx.Uint32(fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(w_[0]))))
+            )
 
         if const_expr(sd):
-            sf_rs = create_buffer_resource_from_addr(sdt_word(SDT_SF), num_records_bytes=tokens * HIDDEN * 2)
+            sf_rs = create_buffer_resource_from_addr(
+                sdt_word(SDT_SF), num_records_bytes=tokens * HIDDEN * 2
+            )
         if bid_raw < NSD_:
             if const_expr(sd):
                 # ---------------- shared down: output columns [128 d + 16 wave, +16) ----------------
@@ -458,37 +510,86 @@ def launch_moe_tail_ar(
                 lds_load_b128, lds_store_b128 = make_lds_copy_ops(128)
                 lds_load_b32, lds_store_b32 = make_lds_copy_ops(32)
                 row = bid_raw * SD_COLS + wave * 16 + lane16
-                dw_rs = create_buffer_resource_from_addr(sdt_word(SDT_DW), num_records_bytes=HIDDEN * SD_INTER)
-                ds_rs = create_buffer_resource_from_addr(sdt_word(SDT_DS), num_records_bytes=HIDDEN * (SD_INTER // 32))
+                dw_rs = create_buffer_resource_from_addr(
+                    sdt_word(SDT_DW), num_records_bytes=HIDDEN * SD_INTER
+                )
+                ds_rs = create_buffer_resource_from_addr(
+                    sdt_word(SDT_DS), num_records_bytes=HIDDEN * (SD_INTER // 32)
+                )
                 ds_w = (row // 32) * (SD_INTER // 4) + row % 32
-                dsc = [fx.Int32(buffer_load(ds_rs, ds_w + ks_ * 32, vec_width=1, dtype=T.i32, cache_modifier=1))
-                       for ks_ in range_constexpr(SD_STEPS)]
+                dsc = [
+                    fx.Int32(
+                        buffer_load(
+                            ds_rs,
+                            ds_w + ks_ * 32,
+                            vec_width=1,
+                            dtype=T.i32,
+                            cache_modifier=1,
+                        )
+                    )
+                    for ks_ in range_constexpr(SD_STEPS)
+                ]
                 d_u = (row // 16) * SD_INTER + row % 16
                 df = [
-                    [Vec(buffer_load(dw_rs, (d_u + (ks_ * 8 + jj * 2 + kgrp) * 16) * 4, vec_width=4, dtype=T.i32,
-                                     cache_modifier=1)) for jj in range_constexpr(4)]
+                    [
+                        Vec(
+                            buffer_load(
+                                dw_rs,
+                                (d_u + (ks_ * 8 + jj * 2 + kgrp) * 16) * 4,
+                                vec_width=4,
+                                dtype=T.i32,
+                                cache_modifier=1,
+                            )
+                        )
+                        for jj in range_constexpr(4)
+                    ]
                     for ks_ in range_constexpr(SD_STEPS)
                 ]
                 rocdl.sched_barrier(0)
                 # h (plain: written by an earlier launch): 384 16-B chunks (token u // 48, K [16 (u % 48), +16)) over
                 # the 256 threads; h scales: [tok][24] bytes = [tok][6] words, word i = tok * 6 + step
-                h_rs = create_buffer_resource_from_addr(sdt_word(SDT_H), num_records_bytes=tokens * SD_INTER)
-                hs_rs = create_buffer_resource_from_addr(sdt_word(SDT_HS), num_records_bytes=tokens * (SD_INTER // 32))
+                h_rs = create_buffer_resource_from_addr(
+                    sdt_word(SDT_H), num_records_bytes=tokens * SD_INTER
+                )
+                hs_rs = create_buffer_resource_from_addr(
+                    sdt_word(SDT_HS), num_records_bytes=tokens * (SD_INTER // 32)
+                )
                 for m_ in range_constexpr(2):
                     u = tid + 256 * m_
                     if u < tokens * (SD_INTER // 16):
                         hc = Vec(buffer_load(h_rs, u * 4, vec_width=4, dtype=T.i32))
                         tok = u // (SD_INTER // 16)
                         k0 = (u % (SD_INTER // 16)) * 16
-                        lds_store_b128(lds_idx, SD_X + (((k0 // 128) * 4 + (k0 % 128) // 32) * 16 + ((k0 % 32) // 16) * 8
-                                                         + tok) * 16, hc)
+                        lds_store_b128(
+                            lds_idx,
+                            SD_X
+                            + (
+                                ((k0 // 128) * 4 + (k0 % 128) // 32) * 16
+                                + ((k0 % 32) // 16) * 8
+                                + tok
+                            )
+                            * 16,
+                            hc,
+                        )
                 if tid < tokens * SD_STEPS:
                     hw_ = fx.Int32(buffer_load(hs_rs, tid, vec_width=1, dtype=T.i32))
-                    lds_store_b32(lds_idx, SD_SC + tid * 4, Vec.from_elements([hw_], fx.Int32))
+                    lds_store_b32(
+                        lds_idx, SD_SC + tid * 4, Vec.from_elements([hw_], fx.Int32)
+                    )
                 _lds_barrier()
                 tok16 = lane16 % 8
                 atom = fx.make_mma_atom(
-                    fx.rocdl.WMMAScale(16, 16, 128, fx.Float8E4M3FN, fx.Float8E4M3FN, fx.Float32, opsel_a=0, opsel_b=0))
+                    fx.rocdl.WMMAScale(
+                        16,
+                        16,
+                        128,
+                        fx.Float8E4M3FN,
+                        fx.Float8E4M3FN,
+                        fx.Float32,
+                        opsel_a=0,
+                        opsel_b=0,
+                    )
+                )
                 dacc = fx.make_rmem_tensor(8, fx.Float32)
                 dacc.store(fx.full(8, 0.0, fx.Float32))
 
@@ -503,10 +604,27 @@ def launch_moe_tail_ar(
                     return t_
 
                 for ks_ in range_constexpr(SD_STEPS):
-                    xf = [lds_load_b128(lds_idx, SD_X + ((ks_ * 4 + jj) * 16 + kgrp * 8 + tok16) * 16)
-                          for jj in range_constexpr(4)]
-                    xs_ = fx.Int32(Vec(lds_load_b32(lds_idx, SD_SC + (tok16 * SD_STEPS + ks_) * 4))[0])
-                    fx.gemm(atom, dacc, _rm(_cat4(df[ks_])), _rm(_cat4(xf)), dacc, scale_a=dsc[ks_], scale_b=xs_)
+                    xf = [
+                        lds_load_b128(
+                            lds_idx,
+                            SD_X + ((ks_ * 4 + jj) * 16 + kgrp * 8 + tok16) * 16,
+                        )
+                        for jj in range_constexpr(4)
+                    ]
+                    xs_ = fx.Int32(
+                        Vec(
+                            lds_load_b32(lds_idx, SD_SC + (tok16 * SD_STEPS + ks_) * 4)
+                        )[0]
+                    )
+                    fx.gemm(
+                        atom,
+                        dacc,
+                        _rm(_cat4(df[ks_])),
+                        _rm(_cat4(xf)),
+                        dacc,
+                        scale_a=dsc[ks_],
+                        scale_b=xs_,
+                    )
                 # acc[i]: output column 8 kgrp + i of the wave's 16, token lane16 -> k5-sentinel words, device scope
                 if lane16 < tokens:
                     av_ = Vec(dacc.load())
@@ -514,15 +632,24 @@ def launch_moe_tail_ar(
                     for c in range_constexpr(4):
                         w_ = _f2bf2(fx.Float32(av_[2 * c]), fx.Float32(av_[2 * c + 1]))
                         o_.append(w_ ^ _bits(w_))
-                    buffer_store(Vec.from_elements(o_, fx.Int32).ir_value(), sf_rs,
-                                 (lane16 * HIDDEN + bid_raw * SD_COLS + wave * 16 + kgrp * 8) * 2, offset_is_bytes=True,
-                                 cache_modifier=SCOPE_DEV)
+                    buffer_store(
+                        Vec.from_elements(o_, fx.Int32).ir_value(),
+                        sf_rs,
+                        (lane16 * HIDDEN + bid_raw * SD_COLS + wave * 16 + kgrp * 8)
+                        * 2,
+                        offset_is_bytes=True,
+                        cache_modifier=SCOPE_DEV,
+                    )
         elif bid < NTILE:
             # ---------------- GEMM2 tile (m-tile mt, column tile cblk), then token mt's gather ----------------
             mt = bid // NT
             cblk = bid % NT
-            rows_rs = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(arg_rows)), num_records_bytes=tokens * 16)
-            ids_rs = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(arg_ids)), num_records_bytes=tokens * 16)
+            rows_rs = create_buffer_resource_from_addr(
+                fx.Int64(fx.ptrtoint(arg_rows)), num_records_bytes=tokens * 16
+            )
+            ids_rs = create_buffer_resource_from_addr(
+                fx.Int64(fx.ptrtoint(arg_ids)), num_records_bytes=tokens * 16
+            )
             # the route, one (token, k) a lane: written by GEMM1's launch, visible at dispatch
             rows_v = fx.Int32(buffer_load(rows_rs, lane, vec_width=1, dtype=T.i32))
             ids_v = fx.Int32(buffer_load(ids_rs, lane, vec_width=1, dtype=T.i32))
@@ -539,16 +666,26 @@ def launch_moe_tail_ar(
             tgs = gl.select(mt, fx.Int32(0))
             pc = gl.select(tid, fx.Int32(0))
             pcol = LY.pack_col(cblk, pc, tile_n)
-            rk = [fx.Int32(rocdl.readlane(T.i32, rows_v, tgs * 4 + k)) for k in range(4)]
-            gw_rs = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(arg_gw)), num_records_bytes=tokens * 16)
+            rk = [
+                fx.Int32(rocdl.readlane(T.i32, rows_v, tgs * 4 + k)) for k in range(4)
+            ]
+            gw_rs = create_buffer_resource_from_addr(
+                fx.Int64(fx.ptrtoint(arg_gw)), num_records_bytes=tokens * 16
+            )
             gwv = Vec(buffer_load(gw_rs, tgs * 4, vec_width=4, dtype=T.i32))
             add_rs = create_buffer_resource_from_addr(
                 fx.Int64(fx.ptrtoint(arg_add)), num_records_bytes=tokens * HIDDEN * 2
             )
             if const_expr(sd):
                 add_rs = sf_rs  # the shared output comes from this launch's shared-down workgroups (polled below)
-            av = Vec(buffer_load(add_rs, LY.pack_index(tgs, pcol) * 4, vec_width=4, dtype=T.i32))
-            rnd = fx.Int32(buffer_load(ctr_rs, LY.slab(tgs, pcol), vec_width=1, dtype=T.i32))
+            av = Vec(
+                buffer_load(
+                    add_rs, LY.pack_index(tgs, pcol) * 4, vec_width=4, dtype=T.i32
+                )
+            )
+            rnd = fx.Int32(
+                buffer_load(ctr_rs, LY.slab(tgs, pcol), vec_width=1, dtype=T.i32)
+            )
             g_rs = []
             for k in range_constexpr(4):
                 mapped = (rk[k] >= fx.Int32(0)) & (rk[k] < i32_m)
@@ -556,8 +693,11 @@ def launch_moe_tail_ar(
                 # a row a descriptor (64-bit base, offsets inside the row); a route without a row reads zeros
                 g_rs.append(
                     create_buffer_resource_from_addr(
-                        fx.Int64(fx.ptrtoint(arg_c)) + fx.Int64(row) * fx.Int64(HIDDEN * 2),
-                        num_records_bytes=mapped.select(fx.Int32(HIDDEN * 2), fx.Int32(0)),
+                        fx.Int64(fx.ptrtoint(arg_c))
+                        + fx.Int64(row) * fx.Int64(HIDDEN * 2),
+                        num_records_bytes=mapped.select(
+                            fx.Int32(HIDDEN * 2), fx.Int32(0)
+                        ),
                     )
                 )
 
@@ -586,10 +726,31 @@ def launch_moe_tail_ar(
             def g_load():
                 _mem_clobber()
                 return tuple(
-                    Vec(buffer_load(g_rs[k], pcol * 4, vec_width=4, dtype=T.i32, cache_modifier=SCOPE_DEV))
+                    Vec(
+                        buffer_load(
+                            g_rs[k],
+                            pcol * 4,
+                            vec_width=4,
+                            dtype=T.i32,
+                            cache_modifier=SCOPE_DEV,
+                        )
+                    )
                     for k in range_constexpr(4)
-                ) + ((Vec(buffer_load(add_rs, LY.pack_index(tgs, pcol) * 4, vec_width=4, dtype=T.i32,
-                                      cache_modifier=SCOPE_DEV)),) if const_expr(polled) else ())
+                ) + (
+                    (
+                        Vec(
+                            buffer_load(
+                                add_rs,
+                                LY.pack_index(tgs, pcol) * 4,
+                                vec_width=4,
+                                dtype=T.i32,
+                                cache_modifier=SCOPE_DEV,
+                            )
+                        ),
+                    )
+                    if const_expr(polled)
+                    else ()
+                )
 
             def g_pending(vs):
                 m_ = fx.Int32(0)
@@ -601,21 +762,21 @@ def launch_moe_tail_ar(
             # the four route rows' packs: the data is its own flag (armed 0xffff, written once by their tiles);
             # a polled addend's pack the same (its writer: this launch's shared down, or another stream's launch)
             if const_expr(polled):
-                (g0, g1, g2, g3, av) = g_load()
+                g0, g1, g2, g3, av = g_load()
                 gpend = gl & g_pending((g0, g1, g2, g3, av))
                 git = fx.Int32(0)
                 while gpend & (git < i32_maxit):
                     rocdl.s_sleep(1)
-                    (g0, g1, g2, g3, av) = g_load()
+                    g0, g1, g2, g3, av = g_load()
                     gpend = g_pending((g0, g1, g2, g3, av))
                     git = git + 1
             else:
-                (g0, g1, g2, g3) = g_load()
+                g0, g1, g2, g3 = g_load()
                 gpend = gl & g_pending((g0, g1, g2, g3))
                 git = fx.Int32(0)
                 while gpend & (git < i32_maxit):
                     rocdl.s_sleep(1)
-                    (g0, g1, g2, g3) = g_load()
+                    g0, g1, g2, g3 = g_load()
                     gpend = g_pending((g0, g1, g2, g3))
                     git = git + 1
             if gl & gpend & (lane == 0):
@@ -643,14 +804,37 @@ def launch_moe_tail_ar(
                 pidx = LY.pack_index(tgs, pcol)
                 off = LY.inbox_offset(rnd, i32_rank, i32_slot, pidx)
                 for i in range_constexpr(1, RANKS):
-                    buffer_store(data.ir_value(), peer_rs(i), off, offset_is_bytes=True, cache_modifier=SCOPE_SYS)
-                buffer_store(data.ir_value(), xo_rs, LY.xown_off(pidx), offset_is_bytes=True, cache_modifier=SCOPE_DEV)
+                    buffer_store(
+                        data.ir_value(),
+                        peer_rs(i),
+                        off,
+                        offset_is_bytes=True,
+                        cache_modifier=SCOPE_SYS,
+                    )
+                buffer_store(
+                    data.ir_value(),
+                    xo_rs,
+                    LY.xown_off(pidx),
+                    offset_is_bytes=True,
+                    cache_modifier=SCOPE_DEV,
+                )
                 # consumed: the rows' packs armed again for the next launch
                 for k in range_constexpr(4):
-                    buffer_store(sent.ir_value(), g_rs[k], pcol * 16, offset_is_bytes=True, cache_modifier=SCOPE_DEV)
+                    buffer_store(
+                        sent.ir_value(),
+                        g_rs[k],
+                        pcol * 16,
+                        offset_is_bytes=True,
+                        cache_modifier=SCOPE_DEV,
+                    )
                 if const_expr(polled):
-                    buffer_store(sent.ir_value(), add_rs, LY.pack_index(tgs, pcol) * 16, offset_is_bytes=True,
-                                 cache_modifier=SCOPE_DEV)
+                    buffer_store(
+                        sent.ir_value(),
+                        add_rs,
+                        LY.pack_index(tgs, pcol) * 16,
+                        offset_is_bytes=True,
+                        cache_modifier=SCOPE_DEV,
+                    )
             if const_expr(tl):
                 stamp(3)
                 rocdl.s_wait_storecnt(0)
@@ -669,32 +853,66 @@ def launch_moe_tail_ar(
             res_rs = create_buffer_resource_from_addr(
                 fx.Int64(fx.ptrtoint(arg_res)), num_records_bytes=tokens * HIDDEN * 2
             )
-            nw_rs = create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(arg_nw)), num_records_bytes=HIDDEN * 2)
+            nw_rs = create_buffer_resource_from_addr(
+                fx.Int64(fx.ptrtoint(arg_nw)), num_records_bytes=HIDDEN * 2
+            )
             out_rs = create_buffer_resource_from_addr(
-                fx.Int64(fx.ptrtoint(arg_out)), num_records_bytes=tokens * HIDDEN * (1 if fp8 else 2)
+                fx.Int64(fx.ptrtoint(arg_out)),
+                num_records_bytes=tokens * HIDDEN * (1 if fp8 else 2),
             )
             os_rs = create_buffer_resource_from_addr(
-                fx.Int64(fx.ptrtoint(arg_outs)), num_records_bytes=tokens * (HIDDEN // 32)
+                fx.Int64(fx.ptrtoint(arg_outs)),
+                num_records_bytes=tokens * (HIDDEN // 32),
             )
             ro_rs = create_buffer_resource_from_addr(
-                fx.Int64(fx.ptrtoint(arg_res_out)), num_records_bytes=tokens * HIDDEN * 2
+                fx.Int64(fx.ptrtoint(arg_res_out)),
+                num_records_bytes=tokens * HIDDEN * 2,
             )
             my_base = fx.Int64(i64_in0)
             for d in range_constexpr(1, RANKS):
                 my_base = (i32_rank == d).select(fx.Int64(ins[d]), my_base)
-            my_rs = create_buffer_resource_from_addr(my_base, num_records_bytes=inbox_bytes)
+            my_rs = create_buffer_resource_from_addr(
+                my_base, num_records_bytes=inbox_bytes
+            )
             rs = []
             wt = []
             for j in range_constexpr(3):
-                rs.append(Vec(buffer_load(res_rs, (p0 + 32 * j) * 4, vec_width=4, dtype=T.i32)))
-                wt.append(Vec(buffer_load(nw_rs, (w * SLAB + 32 * j + lane) * 4, vec_width=4, dtype=T.i32)))
+                rs.append(
+                    Vec(
+                        buffer_load(res_rs, (p0 + 32 * j) * 4, vec_width=4, dtype=T.i32)
+                    )
+                )
+                wt.append(
+                    Vec(
+                        buffer_load(
+                            nw_rs,
+                            (w * SLAB + 32 * j + lane) * 4,
+                            vec_width=4,
+                            dtype=T.i32,
+                        )
+                    )
+                )
 
             def my_store(off_, data_):
-                buffer_store(data_.ir_value(), my_rs, off_, offset_is_bytes=True, cache_modifier=SCOPE_SYS)
+                buffer_store(
+                    data_.ir_value(),
+                    my_rs,
+                    off_,
+                    offset_is_bytes=True,
+                    cache_modifier=SCOPE_SYS,
+                )
 
             def my_load(off_):
                 # buffer_load takes a dword offset; not volatile: one wait a poll round, not one a load
-                return Vec(buffer_load(my_rs, off_ // 4, vec_width=4, dtype=T.i32, cache_modifier=SCOPE_SYS))
+                return Vec(
+                    buffer_load(
+                        my_rs,
+                        off_ // 4,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=SCOPE_SYS,
+                    )
+                )
 
             # re-arm the peers' slots of buffer (round + 2) % 3, as k5 does
             rearm = (rrnd + 2) % BUFS
@@ -708,7 +926,13 @@ def launch_moe_tail_ar(
 
             def own_load(j):
                 return Vec(
-                    buffer_load(xo_rs, LY.xown_off(p0 + 32 * j) // 4, vec_width=4, dtype=T.i32, cache_modifier=SCOPE_DEV)
+                    buffer_load(
+                        xo_rs,
+                        LY.xown_off(p0 + 32 * j) // 4,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=SCOPE_DEV,
+                    )
                 )
 
             def load_all():
@@ -741,12 +965,12 @@ def launch_moe_tail_ar(
                     ppend = pending((pv,))
                     pit = pit + 1
             stamp(2)
-            (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) = load_all()
+            a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11 = load_all()
             pend = pending((a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11))
             it = fx.Int32(0)
             while pend & (it < i32_maxit):
                 rocdl.s_sleep(1)
-                (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) = load_all()
+                a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11 = load_all()
                 pend = pending((a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11))
                 it = it + 1
             if pend & (lane == 0):
@@ -758,7 +982,11 @@ def launch_moe_tail_ar(
             # slab's counters advance, behind the epilogue's arithmetic
             for j in range_constexpr(3):
                 buffer_store(
-                    sent.ir_value(), xo_rs, LY.xown_off(p0 + 32 * j), offset_is_bytes=True, cache_modifier=SCOPE_DEV
+                    sent.ir_value(),
+                    xo_rs,
+                    LY.xown_off(p0 + 32 * j),
+                    offset_is_bytes=True,
+                    cache_modifier=SCOPE_DEV,
                 )
             # rank order: the packs of absolute rank q are those at relative index (q - rank) % 4
             flat = []
@@ -773,9 +1001,19 @@ def launch_moe_tail_ar(
                         ws_.append(v_)
                     flat.append(ws_)
             lane0 = lane == 0
-            buffer_store(((srnd + 1) % BUFS).ir_value(), ctr_rs, g_ * 4, mask=lane0, offset_is_bytes=True)
             buffer_store(
-                ((rrnd + 1) % BUFS).ir_value(), ctr_rs, (ctr_recv + g_) * 4, mask=lane0, offset_is_bytes=True
+                ((srnd + 1) % BUFS).ir_value(),
+                ctr_rs,
+                g_ * 4,
+                mask=lane0,
+                offset_is_bytes=True,
+            )
+            buffer_store(
+                ((rrnd + 1) % BUFS).ir_value(),
+                ctr_rs,
+                (ctr_recv + g_) * 4,
+                mask=lane0,
+                offset_is_bytes=True,
             )
 
             # k5's Gluon epilogue
@@ -801,11 +1039,20 @@ def launch_moe_tail_ar(
                     sq = e if sq is None else sq + e
                 for c in range_constexpr(4):
                     o.append(_f2bf2(s[j][2 * c], s[j][2 * c + 1]))
-                buffer_store(Vec.from_elements(o, fx.Int32).ir_value(), ro_rs, (p0 + 32 * j) * 16, offset_is_bytes=True)
+                buffer_store(
+                    Vec.from_elements(o, fx.Int32).ir_value(),
+                    ro_rs,
+                    (p0 + 32 * j) * 16,
+                    offset_is_bytes=True,
+                )
             for d_ in range_constexpr(5):
                 sq = sq + sq.shuffle_xor(fx.Int32(1 << d_), fx.Int32(WAVE))
             red = fx.recast_iter(
-                fx.PointerType.get(elem_ty=fx.Float32.ir_type, address_space=fx.AddressSpace.Shared, alignment=4),
+                fx.PointerType.get(
+                    elem_ty=fx.Float32.ir_type,
+                    address_space=fx.AddressSpace.Shared,
+                    alignment=4,
+                ),
                 base_ptr,
             ) + (RED_OFF // 4)
             if lane == 0:
@@ -813,7 +1060,9 @@ def launch_moe_tail_ar(
             _lds_barrier()
             stamp(7)
             pr = [fx.Float32(red[i]) for i in range_constexpr(RWAVES)]
-            total = ((pr[0] + pr[1]) + (pr[2] + pr[3])) + ((pr[4] + pr[5]) + (pr[6] + pr[7]))
+            total = ((pr[0] + pr[1]) + (pr[2] + pr[3])) + (
+                (pr[4] + pr[5]) + (pr[6] + pr[7])
+            )
             mean = total * _rcp(fx.Float32(float(HIDDEN)))
             rstd = _rsq(fx.Float32(fx.Float64(mean) + f64_eps))
             for j in range_constexpr(3):
@@ -852,7 +1101,10 @@ def launch_moe_tail_ar(
                     )
                 else:
                     buffer_store(
-                        Vec.from_elements(o, fx.Int32).ir_value(), out_rs, (p0 + 32 * j) * 16, offset_is_bytes=True
+                        Vec.from_elements(o, fx.Int32).ir_value(),
+                        out_rs,
+                        (p0 + 32 * j) * 16,
+                        offset_is_bytes=True,
                     )
             if const_expr(tl):
                 stamp(4)
@@ -868,7 +1120,9 @@ def launch_moe_tail_ar(
     ).launch(grid=(LY.grid(tile_n, tokens) + NSD_, 1, 1), block=(block, 1, 1), stream=stream)  # fmt: skip
 
 
-launch_moe_tail_ar.compile_hints["llvm_options"] = dict(_tdm.launch_gemm_a8w4_tdm.compile_hints["llvm_options"])
+launch_moe_tail_ar.compile_hints["llvm_options"] = dict(
+    _tdm.launch_gemm_a8w4_tdm.compile_hints["llvm_options"]
+)
 if getattr(_tdm, "SUPPORT_EXPLICIT_VGPR_PARTITION", False):
     launch_moe_tail_ar.compile_hints["waves_per_eu"] = 1
     launch_moe_tail_ar.compile_hints["maxnreg"] = 1024

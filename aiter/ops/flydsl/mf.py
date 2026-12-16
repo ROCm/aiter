@@ -7,7 +7,12 @@ from __future__ import annotations
 
 import torch
 
-from aiter.ops.flydsl.kernels.tensor_shim import _preload_compiled, _run_compiled, current_stream_arg, ptr_arg
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    _preload_compiled,
+    _run_compiled,
+    current_stream_arg,
+    ptr_arg,
+)
 
 _SYNCED = set()
 _SCRATCH = {}
@@ -22,17 +27,25 @@ def mf_scratch(device: torch.device, build=None):
 
     key = (torch.device(device), build)
     if key not in _SCRATCH:
-        _SCRATCH[key] = dict(
-            xb=torch.full((K.NCOPY * K.XBUF,), 0xFF, dtype=torch.uint8, device=device),
-            lg=torch.full((K.NCOPY * K.LGBUF,), 0xFF, dtype=torch.uint8, device=device),
-            hb=torch.full((K.NCOPY * K.HCOPY,), 0xFF, dtype=torch.uint8, device=device),
-            gp=torch.zeros((K.GPBUF,), dtype=torch.uint8, device=device),
-            rp=torch.zeros((K.RPBUF,), dtype=torch.uint8, device=device),
-            cnt=torch.zeros((K.GRID,), dtype=torch.int32, device=device),
-            err=torch.zeros((4,), dtype=torch.int32, device=device),
+        _SCRATCH[key] = {
+            "xb": torch.full(
+                (K.NCOPY * K.XBUF,), 0xFF, dtype=torch.uint8, device=device
+            ),
+            "lg": torch.full(
+                (K.NCOPY * K.LGBUF,), 0xFF, dtype=torch.uint8, device=device
+            ),
+            "hb": torch.full(
+                (K.NCOPY * K.HCOPY,), 0xFF, dtype=torch.uint8, device=device
+            ),
+            "gp": torch.zeros((K.GPBUF,), dtype=torch.uint8, device=device),
+            "rp": torch.zeros((K.RPBUF,), dtype=torch.uint8, device=device),
+            "cnt": torch.zeros((K.GRID,), dtype=torch.int32, device=device),
+            "err": torch.zeros((4,), dtype=torch.int32, device=device),
             # bq: x as MXFP8 for the gate_up (3 copies, armed)
-            x8=torch.full((K.NCOPY * K.X8COPY,), 0xFF, dtype=torch.uint8, device=device),
-        )
+            "x8": torch.full(
+                (K.NCOPY * K.X8COPY,), 0xFF, dtype=torch.uint8, device=device
+            ),
+        }
     return _SCRATCH[key]
 
 
@@ -45,16 +58,27 @@ class MfOutputs:
         self.xq = torch.zeros((8, 6144 // 2), dtype=torch.uint8, device=device)
         self.xs = torch.zeros((8, 6144 // 32), dtype=torch.uint8, device=device)
         self.shared = torch.zeros((8, 6144), dtype=torch.bfloat16, device=device)
-        self.h = torch.zeros((8, 768), dtype=torch.uint8, device=device)  # interface h: E4M3, row-major
-        self.hs = torch.zeros((8, 24), dtype=torch.uint8, device=device)  # E8M0, row-major
+        self.h = torch.zeros(
+            (8, 768), dtype=torch.uint8, device=device
+        )  # interface h: E4M3, row-major
+        self.hs = torch.zeros(
+            (8, 24), dtype=torch.uint8, device=device
+        )  # E8M0, row-major
 
 
-def mf_table(gate_w, bias, gu_w, gu_s, dn_w, dn_s, outs: MfOutputs, scratch, num_valid_rows=None):
+def mf_table(
+    gate_w, bias, gu_w, gu_s, dn_w, dn_s, outs: MfOutputs, scratch, num_valid_rows=None
+):
     """The layer's table: router weight bf16 [128, 6144], bias f32 [128], shared gate_up E4M3 [1536, 6144] (16, 16)
-    preshuffled + its E8M0 scales (n32k4 preshuffled), down E4M3 [6144, 768] + scales (the same layouts)."""
+    preshuffled + its E8M0 scales (n32k4 preshuffled), down E4M3 [6144, 768] + scales (the same layouts).
+    """
     from .kernels import mf_gfx1250 as K
 
-    assert gate_w.dtype == torch.bfloat16 and tuple(gate_w.shape) == (128, 6144) and gate_w.is_contiguous()
+    assert (
+        gate_w.dtype == torch.bfloat16
+        and tuple(gate_w.shape) == (128, 6144)
+        and gate_w.is_contiguous()
+    )
     assert bias.dtype == torch.float32 and bias.numel() == 128
     assert tuple(gu_w.shape) == (1536, 6144) and tuple(dn_w.shape) == (6144, 768)
     words = [0] * K.T_WORDS
@@ -128,8 +152,20 @@ def flydsl_mf(
         res_out = torch.empty((m, 6144), dtype=torch.bfloat16, device=x.device)
     if stream is None:
         stream = current_stream_arg()
-    spec = (k, 1.702, 1.0, 7.0, 1, roles, max_rows, 0 if timeline is None else 1, int(poll_sleep), int(rmode), int(shell),
-            int(bool(bq)))
+    spec = (
+        k,
+        1.702,
+        1.0,
+        7.0,
+        1,
+        roles,
+        max_rows,
+        0 if timeline is None else 1,
+        int(poll_sleep),
+        int(rmode),
+        int(shell),
+        int(bool(bq)),
+    )
     args = (
         ptr_arg(x), ptr_arg(x_scale), ptr_arg(w), ptr_arg(w_scale), ptr_arg(res), ptr_arg(norm_w),
         ptr_arg(out), ptr_arg(res_out), flyc.from_c_void_p(fx.Int32, int(ctr)), ptr_arg(tab, fx.Int64),
@@ -142,7 +178,10 @@ def flydsl_mf(
     if spec not in _SYNCED:
         # first launch of this build: compile without launching, then barrier the TP group (no barrier in a capture)
         _preload_compiled(launch_mf, *args)
-        if torch.distributed.is_initialized() and not torch.cuda.is_current_stream_capturing():
+        if (
+            torch.distributed.is_initialized()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             torch.distributed.barrier()
         _SYNCED.add(spec)
     _run_compiled(launch_mf, *args, specialization_key=("mf",) + spec)

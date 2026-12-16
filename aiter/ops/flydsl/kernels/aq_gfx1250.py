@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# ruff: noqa: SIM102  # nested ifs keep trace-time and runtime conditions apart
 
 """AQ1: the MiniMax-M3.1 TP4 decode attention half's QKV chain and its CP index
 score in ONE launch (gfx1250, one request x ``ql`` rows).
@@ -51,7 +52,6 @@ from aiter.ops.flydsl.kernels.kernels_common import create_llvm_ptr
 from aiter.ops.flydsl.kernels.mxfp8_qkv_rope_nvfp4_gfx1250 import (
     A_BATCH,
     CPOL_DEV,
-    D,
     K_DIM,
     NKV,
     NQ,
@@ -59,6 +59,7 @@ from aiter.ops.flydsl.kernels.mxfp8_qkv_rope_nvfp4_gfx1250 import (
     ROT,
     WAVE,
     WMMA_K,
+    D,
     _bf16x4,
     _gptr,
     _lds_barrier,
@@ -69,8 +70,6 @@ from aiter.ops.flydsl.kernels.mxfp8_qkv_rope_nvfp4_gfx1250 import (
     chain_heads,
     chain_lds_bytes,
 )
-from .rsh_tail_gfx1250 import SCOPE_DEV, _rsrc, _uni, sentinel_bits
-SCOPE_SYS = 3 << 3  # gfx12 CPol SCOPE field: system (peer memory over IPC, as k5 pushes)
 from aiter.ops.flydsl.kernels.tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
@@ -78,6 +77,11 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     buf_copy_store,
     ptr_buf_tensor,
 )
+
+from .rsh_tail_gfx1250 import SCOPE_DEV, _rsrc, _uni, sentinel_bits
+
+# gfx12 CPol SCOPE field: system (peer memory over IPC, as k5 pushes)
+SCOPE_SYS = 3 << 3
 
 # ---- the scorer's constants (ATOM indexer_cp_score_flydsl) ----
 SC_WAVES = 4
@@ -99,7 +103,8 @@ def _attr(text):
     """A ROCDL enum attribute, in the spelling this FlyDSL parses (0.5.x: ``#rocdl.kind<value>``)."""
     try:
         return ir.Attribute.parse(text)
-    except Exception:  # noqa: BLE001 - MLIRError: the other spelling of the same attribute
+    # MLIRError: the other spelling of the same attribute
+    except Exception:  # noqa: BLE001
         kind, value = text[len("#rocdl<") : -1].split(" ", 1)
         return ir.Attribute.parse(f"#rocdl.{kind}<{value}>")
 
@@ -128,12 +133,18 @@ def _wmma(a, b, c, sa, sb, row_a, row_b):
 
 
 def _to_fp8x8(v8):
-    return fx.Vector(rocdl.cvt_scalef32_pk8_fp8_f32(T.i32x2, fx.as_ir_value(v8), fx.as_ir_value(fx.Float32(1.0))))
+    return fx.Vector(
+        rocdl.cvt_scalef32_pk8_fp8_f32(
+            T.i32x2, fx.as_ir_value(v8), fx.as_ir_value(fx.Float32(1.0))
+        )
+    )
 
 
 def _from_fp8x8(w2):
     return fx.Vector(
-        rocdl.cvt_scale_pk8_f32_fp8(T.vec(8, T.f32), fx.as_ir_value(w2), fx.as_ir_value(fx.Int32(0x7F)), 0)
+        rocdl.cvt_scale_pk8_f32_fp8(
+            T.vec(8, T.f32), fx.as_ir_value(w2), fx.as_ir_value(fx.Int32(0x7F)), 0
+        )
     )
 
 
@@ -165,7 +176,13 @@ def prefetch_code_to(end_pc, max_req):
         a = pc0 + fx.Int64(k * 2048)
         # a request that would pass end_pc re-fetches this PC's own line instead (branch-free, always mapped)
         a = (sane & (a + fx.Int64(2048) <= end_pc)).select(a, pc0)
-        _llvm.InlineAsmOp(None, [a.ir_value()], "s_prefetch_inst $0, 0x0, null, 31", "s", has_side_effects=True)
+        _llvm.InlineAsmOp(
+            None,
+            [a.ir_value()],
+            "s_prefetch_inst $0, 0x0, null, 31",
+            "s",
+            has_side_effects=True,
+        )
 
 
 def aq1_grid(niq: int, n_score: int) -> int:
@@ -181,7 +198,9 @@ def aq1_lds_bytes(cfg, ql: int, niq: int, ring: int, groups: int = 2) -> int:
     tile_m, ns, ks, kw = cfg[0], cfg[1], cfg[2], cfg[3]
     astage = cfg[7]
     nqt = (niq * ql + 15) // 16
-    score = groups * SC_WAVES * ring * SLOT + MAX_BLOCKS * 32 * 4 + nqt * 2 * 32 * QOP_LANE
+    score = (
+        groups * SC_WAVES * ring * SLOT + MAX_BLOCKS * 32 * 4 + nqt * 2 * 32 * QOP_LANE
+    )
     return max(chain_lds_bytes(tile_m, ns, ks, kw, astage), score)
 
 
@@ -213,7 +232,9 @@ def launch_aq1(
     err = chain_config_error(tile_m, ns, ks, kw, wm, wn, depth, astage)
     if err is not None:
         raise ValueError(f"aq1: {err}")
-    assert astage == 1 and tile_m == 16, "aq1: the 8-row decode config (one 16-row tile, LDS-staged activation)"
+    assert (
+        astage == 1 and tile_m == 16
+    ), "aq1: the 8-row decode config (one 16-row tile, LDS-staged activation)"
     K = K_DIM
     HEADS = chain_heads(niq)
     N = HEADS * D
@@ -223,7 +244,9 @@ def launch_aq1(
     # exchange workgroups: one an (index head, query row), padded to whole clusters of 16
     N_SEL = aq_xchg_wgs(niq, ql) if xchg else 0
     GRID = N_QKV + n_score + N_SEL
-    assert not xchg or (topk == 16 and world * topk == 64 and niq == world and local_max % 32 == 0), "aq: the exchange"
+    assert not xchg or (
+        topk == 16 and world * topk == 64 and niq == world and local_max % 32 == 0
+    ), "aq: the exchange"
     steps = K // WMMA_K // ks
     steps_w = steps // kw
     CPR = steps * WMMA_K // 16
@@ -236,16 +259,23 @@ def launch_aq1(
     block = waves * WAVE
     assert block >= 3 * SC_THREADS, "aq1: the score role needs 12 waves a workgroup"
     # the exchange: wave w takes tiles w, w + 12, ... (up to 6) of 32 keys; wave 0 merges the 12 lists in pairs
-    assert not xchg or (waves == 12 and local_max <= 6 * waves * 32), "aq: the exchange's waves / tiles"
+    assert not xchg or (
+        waves == 12 and local_max <= 6 * waves * 32
+    ), "aq: the exchange's waves / tiles"
     depth = max(1, min(depth, steps_w))
     sa_opsel = mbw % 2 == 0
     sa_loads = mbw // 2 if sa_opsel else mbw
     KB4 = K // 128
     per_thr = tile_m * CPR // block
-    assert sc_groups in (2, 3), "aq: the score role's compute groups (2: waves 0-3, 8-11; 3: all 12 waves)"
+    assert sc_groups in (
+        2,
+        3,
+    ), "aq: the score role's compute groups (2: waves 0-3, 8-11; 3: all 12 waves)"
     lds_bytes = aq1_lds_bytes(cfg, ql, niq, ring, sc_groups)
     # the grid is co-resident at 2 workgroups a CU (320 KB of LDS a CU): its workgroups wait on each other
-    assert lds_bytes <= 160 * 1024, f"aq: {lds_bytes} B of LDS a workgroup (2 a CU need <= 160 KB)"
+    assert (
+        lds_bytes <= 160 * 1024
+    ), f"aq: {lds_bytes} B of LDS a workgroup (2 a CU need <= 160 KB)"
     P_ROW = cols * 4 + P_PAD
     P_PLANE = tile_m * P_ROW
     p_units = tile_m * cols // 4
@@ -261,7 +291,9 @@ def launch_aq1(
     nqt = (rows_s + 15) // 16
     assert 1 <= nqt <= 2 and ql <= 128 and 2 <= ring <= 8
     RING = ring
-    RING_BYTES = sc_groups * SC_WAVES * RING * SLOT  # compute groups of 4 waves, a ring a wave
+    RING_BYTES = (
+        sc_groups * SC_WAVES * RING * SLOT
+    )  # compute groups of 4 waves, a ring a wave
     PART = MAX_BLOCKS * 32
     Q_LDS = RING_BYTES + PART * 4  # B operands [p][lane] x 64 B, p = 2 qt + hl
     JH = 4 // (SC_THREADS // (32 * nqt))
@@ -297,10 +329,19 @@ def launch_aq1(
         wave = rocdl.readfirstlane(T.i32, tid // WAVE)
         lane = tid % WAVE
         cnt_rs = _rsrc(fx.Int64(fx.ptrtoint(arg_cnt)), GRID * 4)
-        err_rs = _rsrc(fx.Int64(fx.ptrtoint(arg_err)), 16)
+        err_rs = _rsrc(fx.Int64(fx.ptrtoint(arg_err)), 16)  # noqa: F841
         flag_rs = _rsrc(fx.Int64(fx.ptrtoint(arg_flag)), ql * 4)
         # E: this workgroup's launch number (its private count + 1)
-        e_ = _uni(fx.Int32(buffer_load(cnt_rs, bid, vec_width=1, dtype=T.i32, cache_modifier=SCOPE_DEV))) + 1
+        e_ = (
+            _uni(
+                fx.Int32(
+                    buffer_load(
+                        cnt_rs, bid, vec_width=1, dtype=T.i32, cache_modifier=SCOPE_DEV
+                    )
+                )
+            )
+            + 1
+        )
         aqq_base = fx.Int64(fx.ptrtoint(arg_aqq))
         qcur_rs = _rsrc(aqq_base + fx.Int64((e_ % 3) * QCOPY), QCOPY)
         qnext_rs = _rsrc(aqq_base + fx.Int64(((e_ + 1) % 3) * QCOPY), QCOPY)
@@ -314,9 +355,19 @@ def launch_aq1(
             # diagnostic timeline (tl): no stable API reads the steady counter
             if const_expr(tl):
                 if tid == who:
-                    now = fx.Int32(fx.Int64(_llvm.call_intrinsic(T.i64, "llvm.readsteadycounter", [], [], []))
-                                   & fx.Int64(0x7FFFFFFF))
-                    buffer_store(now, _rsrc(fx.Int64(fx.ptrtoint(arg_tl)), GRID * 4 * TLW), bid * TLW + slot)
+                    now = fx.Int32(
+                        fx.Int64(
+                            _llvm.call_intrinsic(
+                                T.i64, "llvm.readsteadycounter", [], [], []
+                            )
+                        )
+                        & fx.Int64(0x7FFFFFFF)
+                    )
+                    buffer_store(
+                        now,
+                        _rsrc(fx.Int64(fx.ptrtoint(arg_tl)), GRID * 4 * TLW),
+                        bid * TLW + slot,
+                    )
 
         stamp(0, 0)
 
@@ -325,15 +376,25 @@ def launch_aq1(
         def err_pc_end():
             """This kernel's end PC recorded by an earlier launch (``arg_pc``, one buffer a compiled kernel)."""
             w2 = Vec(buffer_load(pc_rs, 0, vec_width=2, dtype=T.i32))
-            return (fx.Int64(_uni(fx.Int32(w2[1]))) << fx.Int64(32)) | (fx.Int64(_uni(fx.Int32(w2[0])))
-                                                                       & fx.Int64(0xFFFFFFFF))
+            return (fx.Int64(_uni(fx.Int32(w2[1]))) << fx.Int64(32)) | (
+                fx.Int64(_uni(fx.Int32(w2[0]))) & fx.Int64(0xFFFFFFFF)
+            )
 
         def timeout(pend):
             if pend & (lane == 0):
                 fx.atomic_add(
-                    fx.recast_iter(fx.Int32, fx.inttoptr(fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4),
-                                                          fx.Int64(fx.ptrtoint(arg_err)))),
-                    fx.Int32(1), syncscope="agent")
+                    fx.recast_iter(
+                        fx.Int32,
+                        fx.inttoptr(
+                            fx.PointerType.get(
+                                fx.Int32.ir_type, fx.AddressSpace.Global, 4
+                            ),
+                            fx.Int64(fx.ptrtoint(arg_err)),
+                        ),
+                    ),
+                    fx.Int32(1),
+                    syncscope="agent",
+                )
 
         if bid < N_QKV:
             # ======================= the QKV chain (production's body) =======================
@@ -365,9 +426,13 @@ def launch_aq1(
             e_slot = [buf_copy_load(slot_buf, (m0 + r) * 2, fx.Int32) for r in e_rows]
             e_islot = [buf_copy_load(islot_buf, (m0 + r) * 2, fx.Int32) for r in e_rows]
 
-            a_buf = ptr_buf_tensor(arg_a, fx.Int32, unit_elems=4, num_records_bytes=i32_m * i32_lda)
+            a_buf = ptr_buf_tensor(
+                arg_a, fx.Int32, unit_elems=4, num_records_bytes=i32_m * i32_lda
+            )
             lda16 = i32_lda // 16
-            sa_buf = ptr_buf_tensor(arg_as, fx.Int32, num_records_bytes=i32_m * (K // 32))
+            sa_buf = ptr_buf_tensor(
+                arg_as, fx.Int32, num_records_bytes=i32_m * (K // 32)
+            )
             b_buf = ptr_buf_tensor(arg_w, fx.Int32, unit_elems=4)
             sb_buf = ptr_buf_tensor(arg_ws, fx.Int32)
 
@@ -377,9 +442,11 @@ def launch_aq1(
             sb_base = [(c // 32) * (K // 4) + c % 32 for c in sb_col]
             mblk0 = w_m * mbw
             sa_row = [
-                (m0 + (mblk0 + 2 * p) * 16 + lane)
-                if const_expr(sa_opsel)
-                else (m0 + (mblk0 + p) * 16 + lane16)
+                (
+                    (m0 + (mblk0 + 2 * p) * 16 + lane)
+                    if const_expr(sa_opsel)
+                    else (m0 + (mblk0 + p) * 16 + lane16)
+                )
                 for p in range_constexpr(sa_loads)
             ]
             sa_base = [r * KB4 for r in sa_row]
@@ -394,25 +461,46 @@ def launch_aq1(
                 ksg = ks0 + st0 + i
                 bfr = [
                     [
-                        buf_copy_load(b_buf, b_base[j] + ksg * 128 + jj * 32, fx.Int32, 4, cache_modifier=wcpol)
+                        buf_copy_load(
+                            b_buf,
+                            b_base[j] + ksg * 128 + jj * 32,
+                            fx.Int32,
+                            4,
+                            cache_modifier=wcpol,
+                        )
                         for jj in range_constexpr(4)
                     ]
                     for j in range_constexpr(nbw)
                 ]
-                sb = [buf_copy_load(sb_buf, sb_base[j] + ksg * 32, fx.Int32) for j in range_constexpr(nbw)]
-                sa = [buf_copy_load(sa_buf, sa_base[p] + ksg, fx.Int32) for p in range_constexpr(sa_loads)]
+                sb = [
+                    buf_copy_load(sb_buf, sb_base[j] + ksg * 32, fx.Int32)
+                    for j in range_constexpr(nbw)
+                ]
+                sa = [
+                    buf_copy_load(sa_buf, sa_base[p] + ksg, fx.Int32)
+                    for p in range_constexpr(sa_loads)
+                ]
                 return [bfr, sb, sa, None]
 
             def a_load(u):
-                return buf_copy_load(a_buf, (m0 + u // CPR) * lda16 + ks0 * 8 + u % CPR, fx.Int32, 4)
+                return buf_copy_load(
+                    a_buf, (m0 + u // CPR) * lda16 + ks0 * 8 + u % CPR, fx.Int32, 4
+                )
 
             def a_lds_off(u):
                 r = u // CPR
                 c = u % CPR
-                return ((r // 16) * steps + c // 8) * 2048 + (c % 8) * 256 + ((r % 16) ^ (c % 16)) * 16
+                return (
+                    ((r // 16) * steps + c // 8) * 2048
+                    + (c % 8) * 256
+                    + ((r % 16) ^ (c % 16)) * 16
+                )
 
             frag_lane = [
-                [(jj * 2 + kgrp) * 256 + (lane16 ^ (kgrp + (par * 8 + jj * 2))) * 16 for jj in range_constexpr(4)]
+                [
+                    (jj * 2 + kgrp) * 256 + (lane16 ^ (kgrp + (par * 8 + jj * 2))) * 16
+                    for jj in range_constexpr(4)
+                ]
                 for par in range_constexpr(2)
             ]
 
@@ -422,20 +510,40 @@ def launch_aq1(
                 par = (w_k * steps_w + i) % 2 if const_expr(steps_w % 2) else i % 2
                 if const_expr(steps_w % 2):
                     return [
-                        Vec(lds_load_b128(lds_idx, base + (jj * 2 + kgrp) * 256
-                                          + (lane16 ^ (kgrp + (par * 8 + jj * 2))) * 16))
+                        Vec(
+                            lds_load_b128(
+                                lds_idx,
+                                base
+                                + (jj * 2 + kgrp) * 256
+                                + (lane16 ^ (kgrp + (par * 8 + jj * 2))) * 16,
+                            )
+                        )
                         for jj in range_constexpr(4)
                     ]
-                return [Vec(lds_load_b128(lds_idx, base + frag_lane[par][jj])) for jj in range_constexpr(4)]
+                return [
+                    Vec(lds_load_b128(lds_idx, base + frag_lane[par][jj]))
+                    for jj in range_constexpr(4)
+                ]
 
             atoms = [
                 fx.make_mma_atom(
-                    fx.rocdl.WMMAScale(16, 16, WMMA_K, fx.Float8E4M3FN, fx.Float8E4M3FN, fx.Float32, opsel_a=0,
-                                       opsel_b=sel)
+                    fx.rocdl.WMMAScale(
+                        16,
+                        16,
+                        WMMA_K,
+                        fx.Float8E4M3FN,
+                        fx.Float8E4M3FN,
+                        fx.Float32,
+                        opsel_a=0,
+                        opsel_b=sel,
+                    )
                 )
                 for sel in range_constexpr(2 if sa_opsel else 1)
             ]
-            acc = [[fx.make_rmem_tensor(8, fx.Float32) for _ in range_constexpr(nbw)] for _ in range_constexpr(mbw)]
+            acc = [
+                [fx.make_rmem_tensor(8, fx.Float32) for _ in range_constexpr(nbw)]
+                for _ in range_constexpr(mbw)
+            ]
             for row_ in acc:
                 for c in row_:
                     c.store(fx.full(8, 0.0, fx.Float32))
@@ -451,11 +559,21 @@ def launch_aq1(
                 at_ = [_rmem(_cat16(afr[mi])) for mi in range_constexpr(mbw)]
                 for mi in range_constexpr(mbw):
                     for j in range_constexpr(nbw):
-                        fx.gemm(atoms[mi % 2 if sa_opsel else 0], acc[mi][j], bt_[j], at_[mi], acc[mi][j],
-                                scale_a=sb[j], scale_b=sa[mi // 2 if sa_opsel else mi])
+                        fx.gemm(
+                            atoms[mi % 2 if sa_opsel else 0],
+                            acc[mi][j],
+                            bt_[j],
+                            at_[mi],
+                            acc[mi][j],
+                            scale_a=sb[j],
+                            scale_b=sa[mi // 2 if sa_opsel else mi],
+                        )
 
             batches = [
-                [tid + (b0 + v) * block for v in range_constexpr(min(A_BATCH, per_thr - b0))]
+                [
+                    tid + (b0 + v) * block
+                    for v in range_constexpr(min(A_BATCH, per_thr - b0))
+                ]
                 for b0 in range_constexpr(0, per_thr, A_BATCH)
             ]
             a_vals0 = [a_load(u) for u in batches[0]]
@@ -494,13 +612,21 @@ def launch_aq1(
                 fx.Int64(fx.ptrtoint(arg_qw)),
                 is_k.select(
                     fx.Int64(fx.ptrtoint(arg_kw)),
-                    is_ik.select(fx.Int64(fx.ptrtoint(arg_ikw)), fx.Int64(fx.ptrtoint(arg_iqw))),
+                    is_ik.select(
+                        fx.Int64(fx.ptrtoint(arg_ikw)), fx.Int64(fx.ptrtoint(arg_iqw))
+                    ),
                 ),
             )
-            nw_buf = ptr_buf_tensor(w_addr, fx.Int32, unit_elems=2, num_records_bytes=D * 2)
+            nw_buf = ptr_buf_tensor(
+                w_addr, fx.Int32, unit_elems=2, num_records_bytes=D * 2
+            )
             nw = Vec(buf_copy_load(nw_buf, hl, fx.Int32, 2))
-            slab_buf = ptr_buf_tensor(arg_slab, fx.Float32, unit_elems=4,
-                                      num_records_bytes=fx.Int64(i32_mpad) * (ks * N * 4))
+            slab_buf = ptr_buf_tensor(
+                arg_slab,
+                fx.Float32,
+                unit_elems=4,
+                num_records_bytes=fx.Int64(i32_mpad) * (ks * N * 4),
+            )
             _lds_barrier()
             for mi in range_constexpr(mbw):
                 for j in range_constexpr(nbw):
@@ -508,8 +634,12 @@ def launch_aq1(
                     col = (w_n * nbw + j) * 16 + kgrp * 8
                     v = Vec(acc[mi][j].load())
                     off = w_k * P_PLANE + row * P_ROW + col * 4
-                    lds_store_b128(lds_idx, off, v.shuffle(v, [0, 1, 2, 3]).bitcast(fx.Int32))
-                    lds_store_b128(lds_idx, off + 16, v.shuffle(v, [4, 5, 6, 7]).bitcast(fx.Int32))
+                    lds_store_b128(
+                        lds_idx, off, v.shuffle(v, [0, 1, 2, 3]).bitcast(fx.Int32)
+                    )
+                    lds_store_b128(
+                        lds_idx, off + 16, v.shuffle(v, [4, 5, 6, 7]).bitcast(fx.Int32)
+                    )
             _lds_barrier()
             for t in range_constexpr((p_units + block - 1) // block):
                 u = tid + t * block
@@ -517,15 +647,26 @@ def launch_aq1(
                 c4 = u % U_ROW
                 tot = None
                 for k in range_constexpr(kw):
-                    part = Vec(lds_load_b128(lds_idx, k * P_PLANE + r * P_ROW + c4 * 16)).bitcast(fx.Float32)
+                    part = Vec(
+                        lds_load_b128(lds_idx, k * P_PLANE + r * P_ROW + c4 * 16)
+                    ).bitcast(fx.Float32)
                     tot = part if tot is None else tot + part
-                g = ((kpart * i32_mpad + m0 + r) * N + head * D + npart * cols) // 4 + c4
+                g = (
+                    (kpart * i32_mpad + m0 + r) * N + head * D + npart * cols
+                ) // 4 + c4
                 if const_expr(p_units % block == 0):
                     buf_copy_store(slab_buf, g, tot, fx.Float32, 4, cache_modifier=cpol)
                 else:
                     if u < p_units:
-                        buf_copy_store(slab_buf, g, tot, fx.Float32, 4, cache_modifier=cpol)
-            cs_buf = ptr_buf_tensor(arg_cs, fx.Int32, unit_elems=2, num_records_bytes=i32_cs_rows * (ROT * 2))
+                        buf_copy_store(
+                            slab_buf, g, tot, fx.Float32, 4, cache_modifier=cpol
+                        )
+            cs_buf = ptr_buf_tensor(
+                arg_cs,
+                fx.Int32,
+                unit_elems=2,
+                num_records_bytes=i32_cs_rows * (ROT * 2),
+            )
             e_cos = []
             e_sin = []
             for t in range_constexpr(row_iters):
@@ -544,10 +685,16 @@ def launch_aq1(
                 pk = []
                 for k in range_constexpr(ks):
                     gi = ((k * i32_mpad + row) * N + head * D) // 4 + hl
-                    pk.append(buf_copy_load(slab_buf, gi, fx.Float32, 4, cache_modifier=cpol))
+                    pk.append(
+                        buf_copy_load(slab_buf, gi, fx.Float32, 4, cache_modifier=cpol)
+                    )
                 parts.append(pk)
-            q_buf = ptr_buf_tensor(arg_q, fx.Int32, unit_elems=2, num_records_bytes=i32_m * (NQ * D * 2))
-            iq_buf = ptr_buf_tensor(arg_iq, fx.Int32, unit_elems=2, num_records_bytes=i32_m * (niq * D * 2))
+            q_buf = ptr_buf_tensor(
+                arg_q, fx.Int32, unit_elems=2, num_records_bytes=i32_m * (NQ * D * 2)
+            )
+            iq_buf = ptr_buf_tensor(
+                arg_iq, fx.Int32, unit_elems=2, num_records_bytes=i32_m * (niq * D * 2)
+            )
             w = _bf16x4(nw)
             kp_base = fx.Int64(fx.ptrtoint(arg_kp))
             vp_base = fx.Int64(fx.ptrtoint(arg_vp))
@@ -572,7 +719,9 @@ def launch_aq1(
                 for msk in (16, 8, 4, 2, 1):
                     ss = ss + _xor(ss, msk)
                 r = _rsq(fx.math.fma(ss, fx.Float32(0.0078125), eps))
-                nrm = [(e[i] * r) * (fx.Float32(1.0) + w[i]) for i in range_constexpr(4)]
+                nrm = [
+                    (e[i] * r) * (fx.Float32(1.0) + w[i]) for i in range_constexpr(4)
+                ]
                 cos = _bf16x4(e_cos[t])
                 sin = _bf16x4(e_sin[t])
                 y = []
@@ -585,17 +734,40 @@ def launch_aq1(
                 yw = yb.bitcast(fx.Int32)
                 if valid:
                     if is_q:
-                        buf_copy_store(q_buf, (row * (NQ * D) + head * D) // 4 + hl, yw, fx.Int32, 2)
+                        buf_copy_store(
+                            q_buf,
+                            (row * (NQ * D) + head * D) // 4 + hl,
+                            yw,
+                            fx.Int32,
+                            2,
+                        )
                     if is_iq:
-                        buf_copy_store(iq_buf, (row * (niq * D) + (head - IQ0) * D) // 4 + hl, yw, fx.Int32, 2)
+                        buf_copy_store(
+                            iq_buf,
+                            (row * (niq * D) + (head - IQ0) * D) // 4 + hl,
+                            yw,
+                            fx.Int32,
+                            2,
+                        )
                         # AQ: the index q as k5 sentinel words in copy E % 3; copy (E + 1) % 3 re-armed
                         w0 = fx.Int32(Vec(yw)[0])
                         w1 = fx.Int32(Vec(yw)[1])
                         widx = (row * (niq * D) + (head - IQ0) * D) // 2 + hl * 2
-                        buffer_store(Vec.from_elements([w0 ^ sentinel_bits(w0), w1 ^ sentinel_bits(w1)], fx.Int32),
-                                     qcur_rs, widx, cache_modifier=SCOPE_DEV)
-                        buffer_store(Vec.from_elements([fx.Int32(-1), fx.Int32(-1)], fx.Int32), qnext_rs, widx,
-                                     cache_modifier=SCOPE_DEV)
+                        buffer_store(
+                            Vec.from_elements(
+                                [w0 ^ sentinel_bits(w0), w1 ^ sentinel_bits(w1)],
+                                fx.Int32,
+                            ),
+                            qcur_rs,
+                            widx,
+                            cache_modifier=SCOPE_DEV,
+                        )
+                        buffer_store(
+                            Vec.from_elements([fx.Int32(-1), fx.Int32(-1)], fx.Int32),
+                            qnext_rs,
+                            widx,
+                            cache_modifier=SCOPE_DEV,
+                        )
                 src = is_v.select(raw_w, yw)
                 vq = _bf16x4(Vec(src))
                 code, sb_ = _nvfp4_lane(vq, is_ik)
@@ -612,13 +784,20 @@ def launch_aq1(
                     isc_base + page * i64_is_page + pos * 8,
                 )
                 if valid & (slot >= 0) & (kv | is_ik):
-                    fx.ptr_store(code.to(fx.Int16), _gptr(pay + fx.Int64(hl * 2), T.i16, 2))
+                    fx.ptr_store(
+                        code.to(fx.Int16), _gptr(pay + fx.Int64(hl * 2), T.i16, 2)
+                    )
                     if hl % 4 == 0:
-                        fx.ptr_store(sb_.to(fx.Int8), _gptr(sca + fx.Int64(hl // 4), T.i8, 1))
+                        fx.ptr_store(
+                            sb_.to(fx.Int8), _gptr(sca + fx.Int64(hl // 4), T.i8, 1)
+                        )
                 if valid & is_ik:
                     # AQ: this row's index-K is out: flag word ``row`` = E after a device-scope release
                     rocdl.s_wait_storecnt(0)
-                    fx.memory_fence(ordering=fx.AtomicOrdering.Release, syncscope=fx.rocdl.SyncScope.Agent)
+                    fx.memory_fence(
+                        ordering=fx.AtomicOrdering.Release,
+                        syncscope=fx.rocdl.SyncScope.Agent,
+                    )
                     if hl == 0:
                         buffer_store(e_, flag_rs, row, cache_modifier=SCOPE_DEV)
         else:
@@ -632,7 +811,9 @@ def launch_aq1(
             last_col = i32_global - 1
             length = fx.Int32(fx.recast_iter(fx.Int32, arg_len)[0])
             request_blocks = (length + 127) // 128
-            request_blocks = (request_blocks < i32_global).select(request_blocks, i32_global)
+            request_blocks = (request_blocks < i32_global).select(
+                request_blocks, i32_global
+            )
             live_end = (request_blocks - rank_cp + (world - 1)) // world
             live_end = (live_end < zero).select(zero, live_end)
             live_end = (live_end < i32_local).select(live_end, i32_local)
@@ -645,7 +826,9 @@ def launch_aq1(
                 return start + j
 
             min_cutoff = length - ql + 1
-            first_masked = (((min_cutoff - PAGE) >> 7) + 1 - rank_cp + (world - 1)) // world
+            first_masked = (
+                ((min_cutoff - PAGE) >> 7) + 1 - rank_cp + (world - 1)
+            ) // world
             mid = (first_masked < zero).select(zero, first_masked)
             # local blocks from `fresh` on hold keys this launch inserts (position length - ql on)
             first_new = (length - ql) >> 7
@@ -668,7 +851,11 @@ def launch_aq1(
                 q_u8 = fx.add_offset(ring_u8, Q_LDS)
 
                 def q_off(p, lane_, k):
-                    return p * (32 * QOP_LANE) + lane_ * QOP_LANE + ((k ^ ((lane_ >> 2) & 3)) * 16)
+                    return (
+                        p * (32 * QOP_LANE)
+                        + lane_ * QOP_LANE
+                        + ((k ^ ((lane_ >> 2) & 3)) * 16)
+                    )
 
                 # compute group cg (waves 0-3: 0, waves 8-11: 1) scores blocks j = cg + 2 i; w4: the block quarter
                 if const_expr(sc_groups == 3):
@@ -686,14 +873,28 @@ def launch_aq1(
                 ring_wave = lds_idx + fx.Int64(rw * (RING * SLOT))
                 kd_base = fx.Int64(fx.ptrtoint(arg_ip))
                 ks_base = fx.Int64(fx.ptrtoint(arg_isc))
-                cp_src = [fx.Int64(w4 * 2048 + c * 512 + lane * 16) for c in range_constexpr(4)]
-                cp_dst = [fx.Int64(_swz((c * 32 + lane) // 4, lane % 4)) for c in range_constexpr(4)]
+                cp_src = [
+                    fx.Int64(w4 * 2048 + c * 512 + lane * 16)
+                    for c in range_constexpr(4)
+                ]
+                cp_dst = [
+                    fx.Int64(_swz((c * 32 + lane) // 4, lane % 4))
+                    for c in range_constexpr(4)
+                ]
                 sc_src = fx.Int64(w4 * 256 + lane * 8)
                 sc_dst = fx.Int64(SLOT_PAYLOAD + lane * 8)
 
                 def page_of(j):
-                    lo = fx.Int32(rocdl.readlane(T.i32, fx.as_ir_value(windows[0]), fx.as_ir_value(j % 32)))
-                    hi = fx.Int32(rocdl.readlane(T.i32, fx.as_ir_value(windows[1]), fx.as_ir_value(j % 32)))
+                    lo = fx.Int32(
+                        rocdl.readlane(
+                            T.i32, fx.as_ir_value(windows[0]), fx.as_ir_value(j % 32)
+                        )
+                    )
+                    hi = fx.Int32(
+                        rocdl.readlane(
+                            T.i32, fx.as_ir_value(windows[1]), fx.as_ir_value(j % 32)
+                        )
+                    )
                     return (j < 32).select(lo, hi)
 
                 def blk(i):
@@ -711,7 +912,9 @@ def launch_aq1(
                             0,
                         )
                     rocdl.global_load_async_to_lds_b64(
-                        create_llvm_ptr(ks_base + page * i64_is_page + sc_src, address_space=1),
+                        create_llvm_ptr(
+                            ks_base + page * i64_is_page + sc_src, address_space=1
+                        ),
                         create_llvm_ptr(slot + sc_dst, address_space=3),
                         0,
                     )
@@ -732,13 +935,22 @@ def launch_aq1(
                     tlive = tcol < rows_s
                     tcol = tlive.select(tcol, zero)
                     # dword index of bf16 [row, head, 16 tg + 32 jq] in the [ql, niq, 128] copy
-                    tbase = ((tcol // heads_i) * (niq * D) + (tcol % heads_i) * D + tg * 16) // 2
+                    tbase = (
+                        (tcol // heads_i) * (niq * D) + (tcol % heads_i) * D + tg * 16
+                    ) // 2
 
                     def q_load():
                         # flat: chunk jj, half hh at 2 jj + hh (16 bf16 = two 4-dword loads a chunk)
                         return tuple(
-                            Vec(buffer_load(qcur_rs, tbase + (((t_jh * JH + jj) % 4) * 32) // 2 + 4 * hh,
-                                            vec_width=4, dtype=T.i32, cache_modifier=SCOPE_DEV))
+                            Vec(
+                                buffer_load(
+                                    qcur_rs,
+                                    tbase + (((t_jh * JH + jj) % 4) * 32) // 2 + 4 * hh,
+                                    vec_width=4,
+                                    dtype=T.i32,
+                                    cache_modifier=SCOPE_DEV,
+                                )
+                            )
                             for jj in range_constexpr(JH)
                             for hh in range_constexpr(2)
                         )
@@ -763,15 +975,28 @@ def launch_aq1(
                     stamp(1, SC_THREADS)
                     for jj in range_constexpr(JH):
                         jq = t_jh * JH + jj
-                        words = [fx.Int32(qs[2 * jj + hh][c]) for hh in range_constexpr(2) for c in range_constexpr(4)]
-                        vals = Vec.from_elements(words, fx.Int32).bitcast(fx.BFloat16).to(fx.Float32)
+                        words = [
+                            fx.Int32(qs[2 * jj + hh][c])
+                            for hh in range_constexpr(2)
+                            for c in range_constexpr(4)
+                        ]
+                        vals = (
+                            Vec.from_elements(words, fx.Int32)
+                            .bitcast(fx.BFloat16)
+                            .to(fx.Float32)
+                        )
                         hw, lw = [], []
                         for h in range_constexpr(2):
                             v8 = fx.Vector.from_elements(
                                 [
                                     fx.minnumf(
-                                        fx.maxnumf(tlive.select(fx.Float32(vals[h * 8 + e]), fx.Float32(0.0)),
-                                                   fx.Float32(-E4M3_MAX)),
+                                        fx.maxnumf(
+                                            tlive.select(
+                                                fx.Float32(vals[h * 8 + e]),
+                                                fx.Float32(0.0),
+                                            ),
+                                            fx.Float32(-E4M3_MAX),
+                                        ),
                                         fx.Float32(E4M3_MAX),
                                     )
                                     for e in range_constexpr(8)
@@ -779,34 +1004,63 @@ def launch_aq1(
                                 dtype=fx.Float32,
                             )
                             hi = _to_fp8x8(v8)
-                            lo = _to_fp8x8((v8 - _from_fp8x8(hi)) * fx.Vector.filled(8, 16.0, fx.Float32))
+                            lo = _to_fp8x8(
+                                (v8 - _from_fp8x8(hi))
+                                * fx.Vector.filled(8, 16.0, fx.Float32)
+                            )
                             hw += [hi[0], hi[1]]
                             lw += [lo[0], lo[1]]
                         for hl_, words_ in ((0, hw), (1, lw)):
-                            fx.ptr_store(fx.Vector.from_elements(words_, dtype=fx.Int32),
-                                         _lds_i32(q_u8, q_off(t_qt * 2 + hl_, t_lane, jq), 4))
+                            fx.ptr_store(
+                                fx.Vector.from_elements(words_, dtype=fx.Int32),
+                                _lds_i32(q_u8, q_off(t_qt * 2 + hl_, t_lane, jq), 4),
+                            )
                     # ---- this launch's index-K rows (only a workgroup holding their blocks waits)
                     if has_fresh & (wave == SC_WAVES):
-                        fl = fx.Int32(buffer_load(flag_rs, (lane < ql).select(lane, fx.Int32(0)), vec_width=1,
-                                                  dtype=T.i32, cache_modifier=SCOPE_DEV))
-                        fpend = fx.Int32(rocdl.ballot(T.i32, (lane < ql) & (fl != e_))) != 0
+                        fl = fx.Int32(
+                            buffer_load(
+                                flag_rs,
+                                (lane < ql).select(lane, fx.Int32(0)),
+                                vec_width=1,
+                                dtype=T.i32,
+                                cache_modifier=SCOPE_DEV,
+                            )
+                        )
+                        fpend = (
+                            fx.Int32(rocdl.ballot(T.i32, (lane < ql) & (fl != e_))) != 0
+                        )
                         fit = fx.Int32(0)
                         while fpend & (fit < i32_maxit):
                             rocdl.s_sleep(POLL_SLEEP)
-                            fl = fx.Int32(buffer_load(flag_rs, (lane < ql).select(lane, fx.Int32(0)), vec_width=1,
-                                                      dtype=T.i32, cache_modifier=SCOPE_DEV))
-                            fpend = fx.Int32(rocdl.ballot(T.i32, (lane < ql) & (fl != e_))) != 0
+                            fl = fx.Int32(
+                                buffer_load(
+                                    flag_rs,
+                                    (lane < ql).select(lane, fx.Int32(0)),
+                                    vec_width=1,
+                                    dtype=T.i32,
+                                    cache_modifier=SCOPE_DEV,
+                                )
+                            )
+                            fpend = (
+                                fx.Int32(rocdl.ballot(T.i32, (lane < ql) & (fl != e_)))
+                                != 0
+                            )
                             fit = fit + 1
                         timeout(fpend)
                 if tid < SC_THREADS:
-                    nan = fx.Vector.from_elements([fx.Int32(0x7FC00000)], dtype=fx.Int32).bitcast(fx.Float32)[0]
+                    nan = fx.Vector.from_elements(
+                        [fx.Int32(0x7FC00000)], dtype=fx.Int32
+                    ).bitcast(fx.Float32)[0]
                     for k in range_constexpr(PART // SC_THREADS):
                         fx.ptr_store(nan, part + (tid + k * SC_THREADS))
                 _lds_barrier()
                 if computes:
                     if has_fresh:
                         # the index-K rows were released at device scope; drop any stale line before reading
-                        fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope=fx.rocdl.SyncScope.Agent)
+                        fx.memory_fence(
+                            ordering=fx.AtomicOrdering.Acquire,
+                            syncscope=fx.rocdl.SyncScope.Agent,
+                        )
                     q_hi, q_lo, cutoffs = [], [], []
                     for qt in range_constexpr(nqt):
                         col = u + qt * 16
@@ -816,8 +1070,12 @@ def launch_aq1(
                         for hl_ in range_constexpr(2):
                             words = []
                             for k in range_constexpr(4):
-                                v = fx.Vector(fx.ptr_load(_lds_i32(q_u8, q_off(qt * 2 + hl_, lane, k), 4),
-                                                          result_type=fx.Vector.make_type(4, fx.Int32)))
+                                v = fx.Vector(
+                                    fx.ptr_load(
+                                        _lds_i32(q_u8, q_off(qt * 2 + hl_, lane, k), 4),
+                                        result_type=fx.Vector.make_type(4, fx.Int32),
+                                    )
+                                )
                                 words += [v[e] for e in range_constexpr(4)]
                             ops.append(fx.Vector.from_elements(words, dtype=fx.Int32))
                         q_hi.append(ops[0])
@@ -831,22 +1089,38 @@ def launch_aq1(
                     s_lo = fx.Int64(E8M0_LO) | lane_zero
                     zero8 = fx.Vector.filled(8, 0.0, fx.Float32)
                     neg_inf = fx.Float32(float("-inf"))
-                    a_off = [[_swz(tt * 16 + u, g + 2 * h) for h in range_constexpr(2)] for tt in range_constexpr(2)]
+                    a_off = [
+                        [_swz(tt * 16 + u, g + 2 * h) for h in range_constexpr(2)]
+                        for tt in range_constexpr(2)
+                    ]
 
                     def partial_max(i, masked):
                         j = blk(i)
                         slot = rw * (RING * SLOT) + (i % RING) * SLOT
-                        sa = fx.Vector(fx.ptr_load(_lds_i32(ring_u8, slot + SLOT_PAYLOAD + lane * 8, 2),
-                                                   result_type=fx.Vector.make_type(2, fx.Int32))).bitcast(fx.Int64)[0]
+                        sa = fx.Vector(
+                            fx.ptr_load(
+                                _lds_i32(ring_u8, slot + SLOT_PAYLOAD + lane * 8, 2),
+                                result_type=fx.Vector.make_type(2, fx.Int32),
+                            )
+                        ).bitcast(fx.Int64)[0]
                         key0 = (local_of(j) * world + rank_cp) * PAGE + w4 * 32
                         ms = [None] * nqt
                         for tt in range_constexpr(2):
-                            lo4 = fx.Vector(fx.ptr_load(_lds_i32(ring_u8, slot + a_off[tt][0], 4),
-                                                        result_type=fx.Vector.make_type(4, fx.Int32)))
-                            hi4 = fx.Vector(fx.ptr_load(_lds_i32(ring_u8, slot + a_off[tt][1], 4),
-                                                        result_type=fx.Vector.make_type(4, fx.Int32)))
+                            lo4 = fx.Vector(
+                                fx.ptr_load(
+                                    _lds_i32(ring_u8, slot + a_off[tt][0], 4),
+                                    result_type=fx.Vector.make_type(4, fx.Int32),
+                                )
+                            )
+                            hi4 = fx.Vector(
+                                fx.ptr_load(
+                                    _lds_i32(ring_u8, slot + a_off[tt][1], 4),
+                                    result_type=fx.Vector.make_type(4, fx.Int32),
+                                )
+                            )
                             a = fx.Vector.from_elements(
-                                [lo4[e] for e in range_constexpr(4)] + [hi4[e] for e in range_constexpr(4)],
+                                [lo4[e] for e in range_constexpr(4)]
+                                + [hi4[e] for e in range_constexpr(4)],
                                 dtype=fx.Int32,
                             )
                             for qt in range_constexpr(nqt):
@@ -855,8 +1129,12 @@ def launch_aq1(
                                 vals = [fx.Float32(c[v]) for v in range_constexpr(8)]
                                 if const_expr(masked):
                                     pos0 = key0 + tt * 16 + g * 8
-                                    vals = [(pos0 + v < cutoffs[qt]).select(vals[v], neg_inf)
-                                            for v in range_constexpr(8)]
+                                    vals = [
+                                        (pos0 + v < cutoffs[qt]).select(
+                                            vals[v], neg_inf
+                                        )
+                                        for v in range_constexpr(8)
+                                    ]
                                 m = vals[0]
                                 for v in range_constexpr(1, 8):
                                     m = fx.maxnumf(m, vals[v])
@@ -874,7 +1152,10 @@ def launch_aq1(
                             val = (g == 0).select(ms[0], ms[1])
                         _llvm.atomicrmw(
                             _llvm.AtomicBinOp.fmax,
-                            create_llvm_ptr(part_base + fx.Int64((j * 32 + wr_row) * 4), address_space=3),
+                            create_llvm_ptr(
+                                part_base + fx.Int64((j * 32 + wr_row) * 4),
+                                address_space=3,
+                            ),
                             fx.as_ir_value(val),
                             _llvm.AtomicOrdering.monotonic,
                             syncscope="workgroup",
@@ -906,12 +1187,21 @@ def launch_aq1(
                         if const_expr(xchg):
                             # data-as-flag for the exchange workgroups (armed 0xffffffff, which no score is)
                             vb_ = v.bitcast(fx.Int32)
-                            vb_ = (vb_ == fx.Int32(-1)).select(fx.Int32(0x7FC00001), vb_)
-                            buffer_store(vb_, scb_rs, ((row % heads_i) * ql + row // heads_i) * local_max + local_of(jb),
-                                         cache_modifier=SCOPE_DEV)
+                            vb_ = (vb_ == fx.Int32(-1)).select(
+                                fx.Int32(0x7FC00001), vb_
+                            )
+                            buffer_store(
+                                vb_,
+                                scb_rs,
+                                ((row % heads_i) * ql + row // heads_i) * local_max
+                                + local_of(jb),
+                                cache_modifier=SCOPE_DEV,
+                            )
                         else:
                             dst = fx.add_offset(
-                                out_ptr, ((row % heads_i) * tokens + row // heads_i) * i32_local + local_of(jb)
+                                out_ptr,
+                                ((row % heads_i) * tokens + row // heads_i) * i32_local
+                                + local_of(jb),
                             )
                             fx.ptr_store(v, dst)
         if const_expr(xchg):
@@ -940,47 +1230,82 @@ def launch_aq1(
                         """_pack_score_key: (hi, lo) of (1 << 48) | (ordered << 16) | index, 0 where not valid."""
                         bits = score.bitcast(fx.Int32)
                         bits = (bits == fx.Int32(-0x80000000)).select(zero_, bits)
-                        ordered = bits ^ (bits < zero_).select(fx.Int32(-1), fx.Int32(-0x80000000))
-                        ordered = ((bits & fx.Int32(0x7FFFFFFF)) > fx.Int32(0x7F800000)).select(zero_, ordered)
+                        ordered = bits ^ (bits < zero_).select(
+                            fx.Int32(-1), fx.Int32(-0x80000000)
+                        )
+                        ordered = (
+                            (bits & fx.Int32(0x7FFFFFFF)) > fx.Int32(0x7F800000)
+                        ).select(zero_, ordered)
                         hi = fx.Int32(0x10000) | ((ordered >> 16) & fx.Int32(0xFFFF))
                         lo = (ordered << 16) | index
                         return valid.select(hi, zero_), valid.select(lo, zero_)
 
                     def force(score, blockid, valid, local_start):
-                        score = (valid & (blockid < init_blocks)).select(fx.Float32(1e30), score)
-                        return (valid & (blockid >= local_start)).select(fx.Float32(1e29), score)
+                        score = (valid & (blockid < init_blocks)).select(
+                            fx.Float32(1e30), score
+                        )
+                        return (valid & (blockid >= local_start)).select(
+                            fx.Float32(1e29), score
+                        )
 
                     # ---- bitonic top-16 on (hi, lo) key pairs, one key a lane (hi < 2^17, so a signed 64-bit compare
                     # is the unsigned key order). Names end in _b: the kernel's AST rewrite sees nested functions' names.
-                    lbit_b = {jb: (lane & fx.Int32(jb)) != zero_ for jb in (1, 2, 4, 8, 16)}
-                    nbit_b = {jb: (lane & fx.Int32(jb)) == zero_ for jb in (1, 2, 4, 8, 16)}
+                    lbit_b = {
+                        jb: (lane & fx.Int32(jb)) != zero_ for jb in (1, 2, 4, 8, 16)
+                    }
+                    nbit_b = {
+                        jb: (lane & fx.Int32(jb)) == zero_ for jb in (1, 2, 4, 8, 16)
+                    }
 
                     def k64(kh_b, kl_b):
-                        return (fx.Int64(kh_b) << fx.Int64(32)) | (fx.Int64(kl_b) & fx.Int64(0xFFFFFFFF))
+                        return (fx.Int64(kh_b) << fx.Int64(32)) | (
+                            fx.Int64(kl_b) & fx.Int64(0xFFFFFFFF)
+                        )
 
                     def cx(key_b, jx_b, want_max):
                         """Compare-exchange with lane ^ jx_b: the larger key stays where want_max, else the smaller.
-                        A key is (hi, lo, payload...): the payload words move with it."""
-                        pk_b = [fx.Int32(gpu.shuffle_xor(e_b, jx_b, WAVE)) for e_b in key_b]
-                        take_b = want_max == (k64(pk_b[0], pk_b[1]) > k64(key_b[0], key_b[1]))
-                        return tuple(take_b.select(p_b, e_b) for p_b, e_b in zip(pk_b, key_b))
+                        A key is (hi, lo, payload...): the payload words move with it.
+                        """
+                        pk_b = [
+                            fx.Int32(gpu.shuffle_xor(e_b, jx_b, WAVE)) for e_b in key_b
+                        ]
+                        take_b = want_max == (
+                            k64(pk_b[0], pk_b[1]) > k64(key_b[0], key_b[1])
+                        )
+                        return tuple(
+                            take_b.select(p_b, e_b) for p_b, e_b in zip(pk_b, key_b)
+                        )
 
                     def kmax(ka_b, kb_b):
                         gt_b = k64(ka_b[0], ka_b[1]) > k64(kb_b[0], kb_b[1])
-                        return tuple(gt_b.select(a_b, c_b) for a_b, c_b in zip(ka_b, kb_b))
+                        return tuple(
+                            gt_b.select(a_b, c_b) for a_b, c_b in zip(ka_b, kb_b)
+                        )
 
                     def sort16(keys_b, dirs_b):
                         """Bitonic sequences in lanes 0-15 -> sorted (descending where dirs_b[i]); stage by stage."""
                         for jx_b in (8, 4, 2, 1):
-                            keys_b = [cx(kq_b, jx_b, nbit_b[jx_b] if dq_b else lbit_b[jx_b]) for kq_b, dq_b in zip(keys_b, dirs_b)]
+                            keys_b = [
+                                cx(kq_b, jx_b, nbit_b[jx_b] if dq_b else lbit_b[jx_b])
+                                for kq_b, dq_b in zip(keys_b, dirs_b)
+                            ]
                         return keys_b
 
                     def top16(keys_b, dirs_b):
                         """The 16 largest of each 32-key tile, in lanes 0-15, sorted (descending where dirs_b[i]):
-                        16-key halves sorted opposite ways (10 stages), the larger half (1), then sorted (4)."""
-                        for kk_b, js_b in ((2, (1,)), (4, (2, 1)), (8, (4, 2, 1)), (16, (8, 4, 2, 1))):
+                        16-key halves sorted opposite ways (10 stages), the larger half (1), then sorted (4).
+                        """
+                        for kk_b, js_b in (
+                            (2, (1,)),
+                            (4, (2, 1)),
+                            (8, (4, 2, 1)),
+                            (16, (8, 4, 2, 1)),
+                        ):
                             for jx_b in js_b:
-                                keys_b = [cx(tq_b, jx_b, lbit_b[jx_b] == lbit_b[kk_b]) for tq_b in keys_b]
+                                keys_b = [
+                                    cx(tq_b, jx_b, lbit_b[jx_b] == lbit_b[kk_b])
+                                    for tq_b in keys_b
+                                ]
                         keys_b = [cx(tq_b, 16, nbit_b[16]) for tq_b in keys_b]
                         return sort16(keys_b, dirs_b)
 
@@ -989,18 +1314,40 @@ def launch_aq1(
                         return sort16([kmax(ma_b, mb_b)], [desc_b])[0]
 
                     length_ = fx.Int32(fx.recast_iter(fx.Int32, arg_len)[0])
-                    send_rs = _rsrc(fx.Int64(fx.ptrtoint(arg_send)), world * max_rows * 4)
+                    send_rs = _rsrc(
+                        fx.Int64(fx.ptrtoint(arg_send)), world * max_rows * 4
+                    )
                     peers_rs = _rsrc(fx.Int64(fx.ptrtoint(arg_peers)), world * 8)
                     recv_rs = _rsrc(fx.Int64(fx.ptrtoint(arg_recv)), max_rows * 4)
                     if const_expr(owner_fast):
                         # read at the role's entry, while the scores are computed: only this workgroup advances its
                         # send counter (head hh, row r) and, on the owner, its receive counter (row r) in a launch,
                         # and the peer table is fixed; so the push and the poll need no dependent load later
-                        call0 = _uni(fx.Int32(buffer_load(send_rs, hh * max_rows + sel_r, vec_width=1, dtype=T.i32,
-                                                          cache_modifier=SCOPE_DEV)))
-                        rcall0 = _uni(fx.Int32(buffer_load(recv_rs, sel_r, vec_width=1, dtype=T.i32,
-                                                           cache_modifier=SCOPE_DEV)))
-                        pw0 = Vec(buffer_load(peers_rs, 2 * hh, vec_width=2, dtype=T.i32))
+                        call0 = _uni(
+                            fx.Int32(
+                                buffer_load(
+                                    send_rs,
+                                    hh * max_rows + sel_r,
+                                    vec_width=1,
+                                    dtype=T.i32,
+                                    cache_modifier=SCOPE_DEV,
+                                )
+                            )
+                        )
+                        rcall0 = _uni(
+                            fx.Int32(
+                                buffer_load(
+                                    recv_rs,
+                                    sel_r,
+                                    vec_width=1,
+                                    dtype=T.i32,
+                                    cache_modifier=SCOPE_DEV,
+                                )
+                            )
+                        )
+                        pw0 = Vec(
+                            buffer_load(peers_rs, 2 * hh, vec_width=2, dtype=T.i32)
+                        )
                     token = sel_r
                     causal_blocks = (length_ - ql + token + 128) // 128
                     local_start = causal_blocks - local_keep
@@ -1022,18 +1369,37 @@ def launch_aq1(
                     lst_u8 = fx.recast_iter(fx.Uint8, arena.base_ptr)
 
                     def shard_list(nslots):
-                        offs = [(wave + waves * ts_b) * 32 + lane for ts_b in range_constexpr(nslots)]
+                        offs = [
+                            (wave + waves * ts_b) * 32 + lane
+                            for ts_b in range_constexpr(nslots)
+                        ]
                         inrs = [o < live_rank for o in offs]
-                        wis = [inr.select(base_w + o, base_w) for inr, o in zip(inrs, offs)]
+                        wis = [
+                            inr.select(base_w + o, base_w) for inr, o in zip(inrs, offs)
+                        ]
 
                         def sload():
-                            return tuple(fx.Int32(buffer_load(scb_rs, wi, vec_width=1, dtype=T.i32,
-                                                              cache_modifier=SCOPE_DEV)) for wi in wis)
+                            return tuple(
+                                fx.Int32(
+                                    buffer_load(
+                                        scb_rs,
+                                        wi,
+                                        vec_width=1,
+                                        dtype=T.i32,
+                                        cache_modifier=SCOPE_DEV,
+                                    )
+                                )
+                                for wi in wis
+                            )
 
                         def spend(vs_):
                             m_ = fx.Int32(0)
                             for inr, v_ in zip(inrs, vs_):
-                                m_ = m_ | fx.Int32(rocdl.ballot(T.i32, inr & (fx.Int32(v_) == fx.Int32(-1))))
+                                m_ = m_ | fx.Int32(
+                                    rocdl.ballot(
+                                        T.i32, inr & (fx.Int32(v_) == fx.Int32(-1))
+                                    )
+                                )
                             return m_ != zero_
 
                         vs = sload()
@@ -1050,13 +1416,28 @@ def launch_aq1(
                         for ts_b in range_constexpr(nslots):
                             if inrs[ts_b]:
                                 # re-armed (one reader)
-                                buffer_store(fx.Int32(-1), scb_rs, wis[ts_b], cache_modifier=SCOPE_DEV)
+                                buffer_store(
+                                    fx.Int32(-1),
+                                    scb_rs,
+                                    wis[ts_b],
+                                    cache_modifier=SCOPE_DEV,
+                                )
                             lvalid = offs[ts_b] < live_row
                             blockid = offs[ts_b] * world + rank_cp
-                            valid = lvalid & (blockid < i32_global) & (blockid < causal_blocks)
-                            score = fx.Float32(lvalid.select(fx.Float32(fx.Int32(vs[ts_b]).bitcast(fx.Float32)),
-                                                             fx.Float32(-1e30)))
-                            score = fx.Float32(force(score, blockid, valid, local_start))
+                            valid = (
+                                lvalid
+                                & (blockid < i32_global)
+                                & (blockid < causal_blocks)
+                            )
+                            score = fx.Float32(
+                                lvalid.select(
+                                    fx.Float32(fx.Int32(vs[ts_b]).bitcast(fx.Float32)),
+                                    fx.Float32(-1e30),
+                                )
+                            )
+                            score = fx.Float32(
+                                force(score, blockid, valid, local_start)
+                            )
                             tiles.append(pack(score, blockid + 1, valid))
                         if const_expr(nslots == 1):
                             rl_b = top16(tiles, [True])[0]
@@ -1065,12 +1446,20 @@ def launch_aq1(
                             rl_b = merge16(merge16(t0, t1, True), t2, True)
                         if const_expr(nslots == 6):
                             ts_ = top16(tiles, [True, False, True, False, True, False])
-                            us_ = sort16([kmax(ts_[0], ts_[1]), kmax(ts_[2], ts_[3]), kmax(ts_[4], ts_[5])],
-                                         [True, False, False])
+                            us_ = sort16(
+                                [
+                                    kmax(ts_[0], ts_[1]),
+                                    kmax(ts_[2], ts_[3]),
+                                    kmax(ts_[4], ts_[5]),
+                                ],
+                                [True, False, False],
+                            )
                             rl_b = merge16(merge16(us_[0], us_[1], True), us_[2], True)
                         if lane < 16:
-                            fx.ptr_store(Vec.from_elements([rl_b[1], rl_b[0]], fx.Int32),
-                                         _lds_i32(lst_u8, (wave * 16 + lane) * 8, 2))
+                            fx.ptr_store(
+                                Vec.from_elements([rl_b[1], rl_b[0]], fx.Int32),
+                                _lds_i32(lst_u8, (wave * 16 + lane) * 8, 2),
+                            )
 
                     if ntiles > 3 * waves:
                         shard_list(6)
@@ -1083,8 +1472,12 @@ def launch_aq1(
                     l16 = lane & 15
 
                     def lget(lw_b, li_b):
-                        v_ = Vec(fx.ptr_load(_lds_i32(lst_u8, (lw_b * 16 + li_b) * 8, 2),
-                                             result_type=fx.Vector.make_type(2, fx.Int32)))
+                        v_ = Vec(
+                            fx.ptr_load(
+                                _lds_i32(lst_u8, (lw_b * 16 + li_b) * 8, 2),
+                                result_type=fx.Vector.make_type(2, fx.Int32),
+                            )
+                        )
                         return fx.Int32(v_[1]), fx.Int32(v_[0])
 
                     if const_expr(merge_par):
@@ -1094,7 +1487,9 @@ def launch_aq1(
                         # The top-16 under the keys' total order does not depend on the merge tree.
                         npair = (ntiles > 8).select(fx.Int32(6), fx.Int32(4))
                         if (ntiles > 4) & (wave < npair):
-                            ap0_b = kmax(lget(2 * wave, l16), lget(2 * wave + 1, 15 - l16))
+                            ap0_b = kmax(
+                                lget(2 * wave, l16), lget(2 * wave + 1, 15 - l16)
+                            )
                             a_hi = ap0_b[0]
                             a_lo = ap0_b[1]
                             if (wave % 2) == zero_:
@@ -1102,8 +1497,12 @@ def launch_aq1(
                             else:
                                 a_hi, a_lo = sort16([(a_hi, a_lo)], [False])[0]
                             if lane < 16:
-                                fx.ptr_store(Vec.from_elements([a_lo, a_hi], fx.Int32),
-                                             _lds_i32(lst_u8, ((waves + wave) * 16 + lane) * 8, 2))
+                                fx.ptr_store(
+                                    Vec.from_elements([a_lo, a_hi], fx.Int32),
+                                    _lds_i32(
+                                        lst_u8, ((waves + wave) * 16 + lane) * 8, 2
+                                    ),
+                                )
                         _lds_barrier()
                     if wave == 0:
                         # ---- the 12 lists: pairs (list 2p descending, list 2p + 1 reversed) -> 6 -> 3 -> 2 -> 1
@@ -1113,9 +1512,20 @@ def launch_aq1(
                         def pairs(np_b, dirs_b):
                             if const_expr(merge_par and np_b > 2):
                                 # the pairs' merges are done (lists waves + p, in dirs_b's order)
-                                return [lget(waves + pp_b, l16) for pp_b in range_constexpr(np_b)]
-                            return sort16([kmax(lget(2 * pp_b, l16), lget(2 * pp_b + 1, 15 - l16))
-                                           for pp_b in range_constexpr(np_b)], dirs_b)
+                                return [
+                                    lget(waves + pp_b, l16)
+                                    for pp_b in range_constexpr(np_b)
+                                ]
+                            return sort16(
+                                [
+                                    kmax(
+                                        lget(2 * pp_b, l16),
+                                        lget(2 * pp_b + 1, 15 - l16),
+                                    )
+                                    for pp_b in range_constexpr(np_b)
+                                ],
+                                dirs_b,
+                            )
 
                         # as many levels as lists hold keys (lists past the tiles are all 0; wave-uniform branch)
                         t_hi = zero_
@@ -1128,63 +1538,133 @@ def launch_aq1(
                             else:
                                 if ntiles <= 8:
                                     cs = pairs(4, [True, False, True, False])
-                                    t_hi, t_lo = merge16(*sort16([kmax(cs[0], cs[1]), kmax(cs[2], cs[3])],
-                                                                 [True, False]), True)
+                                    t_hi, t_lo = merge16(
+                                        *sort16(
+                                            [kmax(cs[0], cs[1]), kmax(cs[2], cs[3])],
+                                            [True, False],
+                                        ),
+                                        True,
+                                    )
                                 else:
-                                    cs = pairs(6, [True, False, True, False, True, False])
-                                    ds = sort16([kmax(cs[0], cs[1]), kmax(cs[2], cs[3]), kmax(cs[4], cs[5])],
-                                                [True, False, False])
-                                    t_hi, t_lo = merge16(merge16(ds[0], ds[1], True), ds[2], True)
+                                    cs = pairs(
+                                        6, [True, False, True, False, True, False]
+                                    )
+                                    ds = sort16(
+                                        [
+                                            kmax(cs[0], cs[1]),
+                                            kmax(cs[2], cs[3]),
+                                            kmax(cs[4], cs[5]),
+                                        ],
+                                        [True, False, False],
+                                    )
+                                    t_hi, t_lo = merge16(
+                                        merge16(ds[0], ds[1], True), ds[2], True
+                                    )
                         stamp(1, 0)
                         # ---- push the shard's top-16 to head hh's owner (rank hh): tagged, bank call % 2
                         if const_expr(owner_fast):
                             call = call0
                         else:
-                            call = _uni(fx.Int32(buffer_load(send_rs, hh * max_rows + sel_r, vec_width=1, dtype=T.i32,
-                                                             cache_modifier=SCOPE_DEV)))
+                            call = _uni(
+                                fx.Int32(
+                                    buffer_load(
+                                        send_rs,
+                                        hh * max_rows + sel_r,
+                                        vec_width=1,
+                                        dtype=T.i32,
+                                        cache_modifier=SCOPE_DEV,
+                                    )
+                                )
+                            )
                         call = (call & fx.Int32((1 << 30) - 1)) + 1
                         if lane == 0:
-                            buffer_store(call, send_rs, hh * max_rows + sel_r, cache_modifier=SCOPE_DEV)
+                            buffer_store(
+                                call,
+                                send_rs,
+                                hh * max_rows + sel_r,
+                                cache_modifier=SCOPE_DEV,
+                            )
                         tag = call % 32767 + 1
                         if const_expr(owner_fast):
                             pw = pw0
                         else:
-                            pw = Vec(buffer_load(peers_rs, 2 * hh, vec_width=2, dtype=T.i32))
-                        peer = ((fx.Int64(_uni(fx.Int32(pw[1]))) << fx.Int64(32))
-                                | fx.Int64(fx.Uint32(_uni(fx.Int32(pw[0])))))
+                            pw = Vec(
+                                buffer_load(peers_rs, 2 * hh, vec_width=2, dtype=T.i32)
+                            )
+                        peer = (
+                            fx.Int64(_uni(fx.Int32(pw[1]))) << fx.Int64(32)
+                        ) | fx.Int64(fx.Uint32(_uni(fx.Int32(pw[0]))))
                         box_bytes = 2 * world * max_rows * slot_keys * 8
                         peer_rs = _rsrc(peer, box_bytes)
                         slot = ((call % 2) * world + rank_cp) * max_rows + sel_r
                         if lane < topk:
-                            buffer_store(Vec.from_elements([t_lo, t_hi | (tag << 17)], fx.Int32), peer_rs,
-                                         (slot * slot_keys + lane) * 2, cache_modifier=SCOPE_SYS)
+                            buffer_store(
+                                Vec.from_elements([t_lo, t_hi | (tag << 17)], fx.Int32),
+                                peer_rs,
+                                (slot * slot_keys + lane) * 2,
+                                cache_modifier=SCOPE_SYS,
+                            )
                         stamp(6, 0)
                         if hh == rank_cp:
                             # ---- the owner: the 4 shards' keys for this row, then the merge (_merge_winners)
                             if const_expr(owner_fast):
                                 rcall = rcall0
                             else:
-                                rcall = _uni(fx.Int32(buffer_load(recv_rs, sel_r, vec_width=1, dtype=T.i32,
-                                                                  cache_modifier=SCOPE_DEV)))
+                                rcall = _uni(
+                                    fx.Int32(
+                                        buffer_load(
+                                            recv_rs,
+                                            sel_r,
+                                            vec_width=1,
+                                            dtype=T.i32,
+                                            cache_modifier=SCOPE_DEV,
+                                        )
+                                    )
+                                )
                             rcall = (rcall & fx.Int32((1 << 30) - 1)) + 1
                             rtag = rcall % 32767 + 1
                             bank = (rcall % 2) * world * max_rows
                             own_rs = peer_rs  # Peers[rank] is this rank's own mailbox
                             # register c: shard 2c's keys in lanes 0-15, shard 2c + 1's reversed in lanes 16-31
-                            srcs = [((bank + ((lane + 32 * c) // topk) * max_rows + sel_r) * slot_keys
-                                     + (lane < 16).select(lane, 31 - lane)) * 2 for c in range_constexpr(2)]
-                            reals = [(lane + 32 * c) < world * topk for c in range_constexpr(2)]
+                            srcs = [
+                                (
+                                    (
+                                        bank
+                                        + ((lane + 32 * c) // topk) * max_rows
+                                        + sel_r
+                                    )
+                                    * slot_keys
+                                    + (lane < 16).select(lane, 31 - lane)
+                                )
+                                * 2
+                                for c in range_constexpr(2)
+                            ]
+                            reals = [
+                                (lane + 32 * c) < world * topk
+                                for c in range_constexpr(2)
+                            ]
 
                             def rload():
-                                return tuple(Vec(buffer_load(own_rs, reals[c].select(srcs[c], fx.Int32(0)),
-                                                             vec_width=2, dtype=T.i32, cache_modifier=SCOPE_SYS))
-                                             for c in range_constexpr(2))
+                                return tuple(
+                                    Vec(
+                                        buffer_load(
+                                            own_rs,
+                                            reals[c].select(srcs[c], fx.Int32(0)),
+                                            vec_width=2,
+                                            dtype=T.i32,
+                                            cache_modifier=SCOPE_SYS,
+                                        )
+                                    )
+                                    for c in range_constexpr(2)
+                                )
 
                             def rlate(ws):
                                 m_ = fx.Int32(0)
                                 for c in range_constexpr(2):
                                     tg = (fx.Int32(ws[c][1]) >> 17) & fx.Int32(0x7FFF)
-                                    m_ = m_ | fx.Int32(rocdl.ballot(T.i32, reals[c] & (tg != rtag)))
+                                    m_ = m_ | fx.Int32(
+                                        rocdl.ballot(T.i32, reals[c] & (tg != rtag))
+                                    )
                                 return m_ != zero_
 
                             ws = rload()
@@ -1196,11 +1676,25 @@ def launch_aq1(
                                 late = rlate(ws)
                                 rit = rit + 1
                             if late & (lane == 0):
-                                fx.atomic_add(fx.recast_iter(fx.Int32, fx.inttoptr(
-                                    fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4),
-                                    fx.Int64(fx.ptrtoint(arg_tmo)))), fx.Int32(1), syncscope="agent")
+                                fx.atomic_add(
+                                    fx.recast_iter(
+                                        fx.Int32,
+                                        fx.inttoptr(
+                                            fx.PointerType.get(
+                                                fx.Int32.ir_type,
+                                                fx.AddressSpace.Global,
+                                                4,
+                                            ),
+                                            fx.Int64(fx.ptrtoint(arg_tmo)),
+                                        ),
+                                    ),
+                                    fx.Int32(1),
+                                    syncscope="agent",
+                                )
                             if lane == 0:
-                                buffer_store(rcall, recv_rs, sel_r, cache_modifier=SCOPE_DEV)
+                                buffer_store(
+                                    rcall, recv_rs, sel_r, cache_modifier=SCOPE_DEV
+                                )
                             stamp(2, 0)
                             # owner_fast: the poll's last read already holds every key (each 8-B word carries its own
                             # tag and is single-copy atomic), so no second system-scope read (production re-reads
@@ -1215,83 +1709,149 @@ def launch_aq1(
                             cand = []
                             pgs = []
                             for c in range_constexpr(2):
-                                kh_ = reals[c].select(fx.Int32(ws[c][1]) & fx.Int32(0x1FFFF), zero_)
+                                kh_ = reals[c].select(
+                                    fx.Int32(ws[c][1]) & fx.Int32(0x1FFFF), zero_
+                                )
                                 kl_ = reals[c].select(fx.Int32(ws[c][0]), zero_)
                                 blk_ = (kl_ & fx.Int32(0xFFFF)) - 1
                                 real = (kh_ != zero_) | (kl_ != zero_)
-                                sc32 = ((kh_ & fx.Int32(0xFFFF)) << 16) | ((kl_ >> 16) & fx.Int32(0xFFFF))
-                                bits = sc32 ^ (sc32 < zero_).select(fx.Int32(-0x80000000), fx.Int32(-1))
-                                val = force(bits.bitcast(fx.Float32), blk_, real, m_start)
+                                sc32 = ((kh_ & fx.Int32(0xFFFF)) << 16) | (
+                                    (kl_ >> 16) & fx.Int32(0xFFFF)
+                                )
+                                bits = sc32 ^ (sc32 < zero_).select(
+                                    fx.Int32(-0x80000000), fx.Int32(-1)
+                                )
+                                val = force(
+                                    bits.bitcast(fx.Float32), blk_, real, m_start
+                                )
                                 # the candidate's page, read now (in flight during the merge) and carried with the key,
                                 # so the emit has no dependent table read after the merge
                                 if const_expr(owner_fast):
                                     # the candidate's page, read now (in flight during the merge); the merge carries
                                     # only the candidate's slot (lane + 32 c), and the winner's page is picked from
                                     # the slot afterwards, so the merge does not wait for the read
-                                    pgs.append(real.select(fx.Int32(btab[real.select(blk_, zero_)]), zero_))
-                                cand.append((*pack(val, blk_ + 1, real), lane + fx.Int32(32 * c)))
+                                    pgs.append(
+                                        real.select(
+                                            fx.Int32(btab[real.select(blk_, zero_)]),
+                                            zero_,
+                                        )
+                                    )
+                                cand.append(
+                                    (
+                                        *pack(val, blk_ + 1, real),
+                                        lane + fx.Int32(32 * c),
+                                    )
+                                )
                             # every sender's 16 keys come sorted (AQ's bitonic list, production's tl.topk) and the
                             # re-pinning is idempotent, so the registers are bitonic: lanes 0-15 non-increasing,
                             # 16-31 non-decreasing. Checked; if not, the full sort.
                             bad_b = zero_
                             for c in range_constexpr(2):
                                 ck_b = k64(cand[c][0], cand[c][1])
-                                nk_b = k64(fx.Int32(gpu.shuffle_down(cand[c][0], 1, WAVE)),
-                                           fx.Int32(gpu.shuffle_down(cand[c][1], 1, WAVE)))
-                                ok_b = (((lane & 15) == 15) | ((lane < 16) & (ck_b >= nk_b))
-                                        | ((lane >= 16) & (ck_b <= nk_b)))
-                                bad_b = bad_b | fx.Int32(rocdl.ballot(T.i32, ok_b == fx.Boolean(False)))
+                                nk_b = k64(
+                                    fx.Int32(gpu.shuffle_down(cand[c][0], 1, WAVE)),
+                                    fx.Int32(gpu.shuffle_down(cand[c][1], 1, WAVE)),
+                                )
+                                ok_b = (
+                                    ((lane & 15) == 15)
+                                    | ((lane < 16) & (ck_b >= nk_b))
+                                    | ((lane >= 16) & (ck_b <= nk_b))
+                                )
+                                bad_b = bad_b | fx.Int32(
+                                    rocdl.ballot(T.i32, ok_b == fx.Boolean(False))
+                                )
                             m_hi = zero_
                             m_lo = zero_
                             m_pg = zero_
                             if bad_b == zero_:
-                                m_hi, m_lo, m_pg = merge16(*sort16([cx(cand[0], 16, nbit_b[16]),
-                                                                    cx(cand[1], 16, nbit_b[16])], [True, False]), True)
+                                m_hi, m_lo, m_pg = merge16(
+                                    *sort16(
+                                        [
+                                            cx(cand[0], 16, nbit_b[16]),
+                                            cx(cand[1], 16, nbit_b[16]),
+                                        ],
+                                        [True, False],
+                                    ),
+                                    True,
+                                )
                             else:
-                                m_hi, m_lo, m_pg = merge16(*top16(cand, [True, False]), True)
+                                m_hi, m_lo, m_pg = merge16(  # noqa: RUF059
+                                    *top16(cand, [True, False]), True
+                                )
                             stamp(7, 0)
                             # ---- indices + the NVFP4 page-128 table row (_emit_sparse_block_table_row, a page a block)
-                            nsel = (valid_blocks < topk).select(valid_blocks, fx.Int32(topk))
+                            nsel = (valid_blocks < topk).select(
+                                valid_blocks, fx.Int32(topk)
+                            )
                             tidx = (m_lo & fx.Int32(0xFFFF)) - 1
                             tidx = (lane < nsel).select(tidx, fx.Int32(-1))
-                            idx_rs = _rsrc(fx.Int64(fx.ptrtoint(arg_idx)), ql * topk * 4)
+                            idx_rs = _rsrc(
+                                fx.Int64(fx.ptrtoint(arg_idx)), ql * topk * 4
+                            )
                             if lane < topk:
                                 buffer_store(tidx, idx_rs, sel_r * topk + lane)
                             self_blk = (causal_len - 1) // 128
-                            bvalid = (lane < topk) & (tidx >= zero_) & (tidx <= self_blk) & (causal_len > zero_)
+                            bvalid = (
+                                (lane < topk)
+                                & (tidx >= zero_)
+                                & (tidx <= self_blk)
+                                & (causal_len > zero_)
+                            )
                             is_tail = bvalid & (tidx == self_blk)
                             is_full = bvalid & (tidx < self_blk)
                             full_m = fx.Int32(rocdl.ballot(T.i32, is_full))
                             n_full = fx.Int32(fx.math.ctpop(full_m))
-                            n_valid = fx.Int32(fx.math.ctpop(fx.Int32(rocdl.ballot(T.i32, bvalid))))
+                            n_valid = fx.Int32(
+                                fx.math.ctpop(fx.Int32(rocdl.ballot(T.i32, bvalid)))
+                            )
                             has_tail = fx.Int32(rocdl.ballot(T.i32, is_tail)) != zero_
                             earlier = fx.Int32(fx.math.ctpop(full_m & lane_lt))
                             bslot = is_full.select(earlier, n_full)
                             if const_expr(owner_fast):
                                 # btab[tidx]: the winner's candidate slot m_pg -> lane m_pg % 32 of register m_pg / 32
                                 sl_ = m_pg & fx.Int32(31)
-                                pg_w = (m_pg >= fx.Int32(32)).select(fx.Int32(gpu.shuffle_idx(pgs[1], sl_, WAVE)),
-                                                                     fx.Int32(gpu.shuffle_idx(pgs[0], sl_, WAVE)))
+                                pg_w = (m_pg >= fx.Int32(32)).select(
+                                    fx.Int32(gpu.shuffle_idx(pgs[1], sl_, WAVE)),
+                                    fx.Int32(gpu.shuffle_idx(pgs[0], sl_, WAVE)),
+                                )
                                 page = bvalid.select(pg_w, zero_)
                             else:
-                                page = bvalid.select(fx.Int32(btab[bvalid.select(tidx, zero_)]), zero_)
-                            sbt_rs = _rsrc(fx.Int64(fx.ptrtoint(arg_sbt)), ql * topk * 4)
+                                page = bvalid.select(
+                                    fx.Int32(btab[bvalid.select(tidx, zero_)]), zero_
+                                )
+                            sbt_rs = _rsrc(
+                                fx.Int64(fx.ptrtoint(arg_sbt)), ql * topk * 4
+                            )
                             if bvalid:
                                 buffer_store(page, sbt_rs, sel_r * topk + bslot)
                             if (lane < topk) & (lane >= n_valid):
                                 buffer_store(zero_, sbt_rs, sel_r * topk + lane)
-                            ctx = n_full * 128 + has_tail.select(causal_len - self_blk * 128, zero_)
+                            ctx = n_full * 128 + has_tail.select(
+                                causal_len - self_blk * 128, zero_
+                            )
                             nv128 = n_valid * 128
-                            ctx = has_tail.select(ctx, (nv128 < causal_len).select(nv128, causal_len))
+                            ctx = has_tail.select(
+                                ctx, (nv128 < causal_len).select(nv128, causal_len)
+                            )
                             ctx = (ctx < zero_).select(zero_, ctx)
                             if lane == 0:
-                                buffer_store(ctx, _rsrc(fx.Int64(fx.ptrtoint(arg_sctx)), ql * 4), sel_r)
+                                buffer_store(
+                                    ctx,
+                                    _rsrc(fx.Int64(fx.ptrtoint(arg_sctx)), ql * 4),
+                                    sel_r,
+                                )
         if tid == 0:
             buffer_store(e_, cnt_rs, bid, cache_modifier=SCOPE_DEV)
         if const_expr(ipf_kib):
             if (bid == 0) & (tid == 0):
                 pc_ = getpc()
-                buffer_store(Vec.from_elements([fx.Int32(pc_), fx.Int32(pc_ >> fx.Int64(32))], fx.Int32), pc_rs, 0)
+                buffer_store(
+                    Vec.from_elements(
+                        [fx.Int32(pc_), fx.Int32(pc_ >> fx.Int64(32))], fx.Int32
+                    ),
+                    pc_rs,
+                    0,
+                )
         stamp(3, 0)
 
     kernel_aq1(
