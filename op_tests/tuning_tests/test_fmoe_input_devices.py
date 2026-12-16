@@ -6,9 +6,10 @@ Importing the tuner does not make CUDA the default device, so a direct call
 must place its tensors with ``device=``, not with the process default. To run
 without a GPU, the test makes ``meta`` the process default and asks for
 ``cpu``: a tensor that follows the default lands on ``meta``. The data
-generators and the GPU kernels (``moe_sorting``, ``moe_mxfp4_sort``,
-``torch.cuda.synchronize``) are replaced, so this checks the device each step
-runs under and where the buffers go, not that real kernels accept them.
+generators and the GPU kernels (``moe_sorting``, ``moe_sorting_flydsl``,
+``moe_mxfp4_sort``, ``torch.cuda.synchronize``) are replaced, so this checks the
+device each step runs under and where the buffers go, not that real kernels
+accept them.
 """
 
 import contextlib
@@ -34,13 +35,14 @@ class TestFmoeInputDevices(unittest.TestCase):
         import torch
 
         from aiter import ActivationType
-        from aiter.tuning.moe import fused_moe
+        from aiter.tuning.moe import fused_moe, mxfp4_v2_tune_utils
         from aiter.tuning.moe.backends import flydsl_v2
 
         cls.torch = torch
         cls.ActivationType = ActivationType
         cls.FmoeTuner = fused_moe.FmoeTuner
         cls.flydsl_v2 = flydsl_v2
+        cls.v2_utils = mxfp4_v2_tune_utils
         cls.default = torch.device("meta")
         cls.requested = torch.device("cpu")
 
@@ -75,6 +77,7 @@ class TestFmoeInputDevices(unittest.TestCase):
             "ref1": self.zeros(TOKEN, TOPK, INTER_DIM, dtype=f32),
             "ref2": self.zeros(TOKEN, MODEL_DIM, dtype=f32),
             "ref2_quantized": None,
+            "adtype": "fp4",
             "stage2_adtype": "fp4",
             "base": {
                 "w1_qt_shuf": self.zeros(EXPERT, 2 * INTER_DIM, MODEL_DIM // 2),
@@ -124,6 +127,14 @@ class TestFmoeInputDevices(unittest.TestCase):
     def fake_mxfp4_sort(self, scale, sorted_ids, **kwargs):
         return self.torch.zeros(1, dtype=self.torch.uint8, device=sorted_ids.device)
 
+    def fake_moe_sorting_flydsl(self, topk_ids, topk_weights, sti, swt, sei, nv, *a):
+        """Like the kernel: writes into the buffers it is given."""
+        for t in (sti, swt, sei, nv):
+            t.zero_()
+
+    def fake_scale_shuffle(self, asc, sti, *args, **kwargs):
+        return self.torch.zeros(1, dtype=self.torch.uint8, device=sti.device)
+
     @contextlib.contextmanager
     def replaced(self, gen=None):
         v2 = self.flydsl_v2
@@ -163,7 +174,7 @@ class TestFmoeInputDevices(unittest.TestCase):
             for name, t in out.items()
             if self.torch.is_tensor(t) and t.device != self.requested
         )
-        self.assertEqual(off, [], "tensors on the process default")
+        self.assertEqual(off, [], "tensors not on device=")
 
     def assertDefaultKept(self):
         self.assertEqual(self.torch.get_default_device(), self.default)
@@ -184,6 +195,24 @@ class TestFmoeInputDevices(unittest.TestCase):
             d = self.data()
         with self.replaced():
             v = self.flydsl_v2._v2_build_inputs_ep(d, MODEL_DIM, INTER_DIM, BLOCK_M)
+        self.assertOnRequestedDevice(v)
+
+    def test_buffers_follow_the_data(self):
+        # Both stages call this for ep=0. Its buffers take device= explicitly,
+        # so a device context around the call would not move them.
+        with self.torch.device(self.requested):
+            d = self.data()
+        v2u = self.v2_utils
+        with (
+            mock.patch.object(v2u, "moe_sorting_flydsl", self.fake_moe_sorting_flydsl),
+            mock.patch.object(
+                v2u, "_mxfp4_a_scale_sorted_shuffled", self.fake_scale_shuffle
+            ),
+            mock.patch.object(self.torch.cuda, "synchronize"),
+        ):
+            v = v2u.build_v2_inputs(
+                d, TOKEN, MODEL_DIM, INTER_DIM, EXPERT, TOPK, BLOCK_M
+            )
         self.assertOnRequestedDevice(v)
 
     def test_stage2_runs_under_device(self):
