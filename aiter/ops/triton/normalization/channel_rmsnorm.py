@@ -81,7 +81,7 @@ def channel_rmsnorm(
             (C, 1, 1, 1). Same dtype as x.
         bias (Optional[torch.Tensor]): Contiguous bias with C elements. Same dtype as x.
         activation (Optional[str]): Activation after the norm, for example
-            "silu". See ``_get_activation_from_str``.
+            "silu". An empty string disables activation. See ``_get_activation_from_str``.
         eps (float): Lower bound of the L2 norm.
 
     Returns:
@@ -126,7 +126,10 @@ def channel_rmsnorm(
     one_pass = triton.next_power_of_2(C) <= block_c_max
     BLOCK_C = triton.next_power_of_2(C) if one_pass else block_c_max
 
-    grid = (triton.cdiv(S, BLOCK_S), N)
+    # Keep the HIP grid below the 32-bit thread limit on the x axis.
+    tiles = triton.cdiv(S, BLOCK_S)
+    planes = triton.cdiv(tiles, 1 << 20)
+    grid = (triton.cdiv(tiles, planes), N, planes)
     _channel_rmsnorm_kernel[grid](
         x,
         gamma,
@@ -139,7 +142,7 @@ def channel_rmsnorm(
         float(C) ** 0.5,
         eps,
         activation=_get_activation_from_str(activation) if activation else "",
-        USE_ACTIVATION=activation is not None,
+        USE_ACTIVATION=bool(activation),
         HAS_BIAS=bias is not None,
         ONE_PASS=one_pass,
         BLOCK_C=BLOCK_C,

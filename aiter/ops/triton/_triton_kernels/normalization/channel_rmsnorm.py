@@ -65,7 +65,9 @@ def _channel_rmsnorm_kernel(
 ):
     """Normalize x[n, :, s] over C; one program does BLOCK_S positions of one n."""
     n = tl.program_id(1).to(tl.int64)
-    offs_s = tl.program_id(0) * BLOCK_S + tl.arange(0, BLOCK_S)
+    offs_s = (
+        tl.program_id(2).to(tl.int64) * tl.num_programs(0) + tl.program_id(0)
+    ) * BLOCK_S + tl.arange(0, BLOCK_S)
     mask_s = offs_s < S
     x_base = x_ptr + n * stride_n
     out_base = out_ptr + n * stride_n
@@ -77,7 +79,9 @@ def _channel_rmsnorm_kernel(
         mask = mask_c[:, None] & mask_s[None, :]
         offs = offs_c[:, None].to(tl.int64) * stride_c + offs_s[None, :]
         x = tl.load(x_base + offs, mask=mask, other=0.0).to(tl.float32)
-        denom = tl.maximum(tl.sqrt(tl.sum(x * x, axis=0)), eps)
+        denom = tl.maximum(
+            tl.sqrt(tl.sum(x * x, axis=0)), eps, propagate_nan=tl.PropagateNan.ALL
+        )
         gamma = tl.load(gamma_ptr + offs_c, mask=mask_c, other=0.0).to(tl.float32)
         # Without a bias, gamma fills the unused argument.
         bias = gamma
@@ -103,7 +107,7 @@ def _channel_rmsnorm_kernel(
             offs = offs_c[:, None].to(tl.int64) * stride_c + offs_s[None, :]
             x = tl.load(x_base + offs, mask=mask, other=0.0).to(tl.float32)
             sumsq += tl.sum(x * x, axis=0)
-        denom = tl.maximum(tl.sqrt(sumsq), eps)
+        denom = tl.maximum(tl.sqrt(sumsq), eps, propagate_nan=tl.PropagateNan.ALL)
         for c0 in range(0, C, BLOCK_C):
             offs_c = c0 + tl.arange(0, BLOCK_C)
             mask_c = offs_c < C

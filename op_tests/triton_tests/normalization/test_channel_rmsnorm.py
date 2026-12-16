@@ -128,3 +128,39 @@ def test_channel_rmsnorm_specialized_configs():
             torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
         else:
             torch.testing.assert_close(out, ref, rtol=2e-2, atol=5e-2)
+
+
+@pytest.mark.parametrize("channels", [16, 2048])
+def test_channel_rmsnorm_nan(channels):
+    """A NaN affects the entire channel vector and no other position."""
+    if not _has_config():
+        pytest.skip(f"no channel_rmsnorm config for {get_arch()}")
+    x, gamma, _ = generate_channel_rmsnorm_inputs(
+        (1, channels, 5), torch.float32, False
+    )
+    x[0, -1, 2] = float("nan")
+    ref = torch_channel_rmsnorm_ref(x, gamma)
+    out = channel_rmsnorm(x, gamma)
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+
+def test_channel_rmsnorm_empty_activation():
+    if not _has_config():
+        pytest.skip(f"no channel_rmsnorm config for {get_arch()}")
+    x, gamma, _ = generate_channel_rmsnorm_inputs((1, 16, 5), torch.float32, False)
+    out = channel_rmsnorm(x, gamma, activation="")
+    torch.testing.assert_close(out, torch_channel_rmsnorm_ref(x, gamma))
+
+
+def test_channel_rmsnorm_large_spatial_offset():
+    if not _has_config():
+        pytest.skip(f"no channel_rmsnorm config for {get_arch()}")
+    # Two BF16 tensors of just over 4 GiB each. Only check the tail.
+    size = 2**31 + 65
+    if torch.cuda.mem_get_info()[0] < 4 * size + 2**30:
+        pytest.skip("Insufficient free memory for two large BF16 tensors")
+    x = torch.ones((1, 1, size), dtype=torch.bfloat16, device="cuda")
+    x[..., 2**31 :] = -1
+    gamma = torch.ones(1, dtype=x.dtype, device=x.device)
+    out = channel_rmsnorm(x, gamma)
+    torch.testing.assert_close(out[..., -129:], x[..., -129:])
