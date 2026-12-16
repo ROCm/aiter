@@ -1068,6 +1068,31 @@ def test_v41ep8_fused_configs_unchanged():
     assert digest == _V41EP8_FUSED_DIGEST, table
 
 
+# The EP4 / EP8 MiniMax-M3.1 fused configs (_tune_m31_ep4_small / _tune_m31_ep8_small, with the per-bucket tables
+# _M31_A8W4_SMALL_KNOBS and, EP8 A4W4, _M31_EP8_A4W4_SMALL_KNOBS), both quants, every small-input bucket at MTPR 256
+# and 512. On a mismatch the assertion shows the current table.
+_M31_FUSED_DIGEST = "2b74e8829754601a5afcd6aff191bf0bd8ed0ab1d7536fc4ef249e6f7b754e34"
+
+
+def test_m31_fused_configs_unchanged():
+    table = {}
+    for world in (4, 8):
+        shape = {
+            "world_size": world,
+            "experts_per_rank": 128 // world,
+            "model_dim": 6144,
+            "inter_dim": 3072,
+        }
+        for quant in ("a8w4", "a4w4"):
+            for mtpr in (256, 512):
+                for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
+                    table[(world, quant, mtpr, bucket)] = _knob_table(
+                        select_fused_config(bucket, mtpr, quant=quant, **shape)
+                    )
+    digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
+    assert digest == _M31_FUSED_DIGEST, table
+
+
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize("mtpr", (256, 512))
 def test_v41ep8_small_m_buckets_share_one_protocol(mtpr, quant):
