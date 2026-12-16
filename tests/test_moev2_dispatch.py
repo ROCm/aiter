@@ -1377,7 +1377,10 @@ def test_only_ranked_segments_have_default_params():
                 branch = ck_tile.cktile_default_kernels(p)
                 assert (params is None) == (branch is None), p
             elif segment.name in _FLYDSL_DEFAULT_STAGES:
-                runs = p.act_in.dtype == dtypes.bf16 or mxfp4.flydsl_mxfp4_runs(p)
+                if p.act_in.dtype == dtypes.bf16:
+                    runs = mxfp4.flydsl_a16w4_runs(p)
+                else:
+                    runs = mxfp4.flydsl_mxfp4_runs(p)
                 assert (params is None) == (not runs), (segment.name, p)
                 tried["flydsl", runs] += 1
             else:
@@ -1578,6 +1581,45 @@ def test_a_split_k_flydsl_row_is_discarded_for_a_silu_clamp(monkeypatch, kernel1
     assert discarded[0].endswith(
         "cannot run silu clamped at 7 (split-K); using default heuristics"
     ), discarded
+
+
+@pytest.mark.parametrize(
+    "kernel1, q_dtype_a2, kept",
+    [
+        ("flydsl_moe1_afp4_wfp4_bf16_t32x32x256_w3_kb2_bnt0_fp4", None, True),
+        ("flydsl_moe1_afp4_wfp4_bf16_t32x32x256_w3_kb2_bnt0_fp4", "fp8", False),
+        ("flydsl_moe1_afp4_wfp4_bf16_t32x32x256_w3_kb2_bnt0", None, True),
+    ],
+)
+def test_a_split_k_layout_row_is_checked_with_the_output_it_launches(
+    monkeypatch, kernel1, q_dtype_a2, kept
+):
+    """A FlyDSL stage 1 before a layout GEMM2 writes what the GEMM2 reads, after an
+    fp8 GEMM2 input renames it: a split-K `_fp4` name then writes fp8 and activates
+    after the reduction, unclamped; a plain name writing fp4 clamps."""
+    row = {
+        "block_m": 32,
+        "ksplit": 0,
+        "run_1stage": 0,
+        "kernelName1": kernel1,
+        "kernelName2": "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_nt_sbm32",
+    }
+    kwargs = {} if q_dtype_a2 is None else {"q_dtype_a2": dtypes.fp8}
+    p = _a4w4_problem(token=16, is_shuffled=True, swiglu_limit=7.0, **kwargs)
+    res = _a4w4_resolve(monkeypatch, p, row)
+    discarded = [m for _, m in res.logs if "discarding tuned config" in m]
+    if kept:
+        assert res.plan.source == "tuned" and not discarded, (res.declined, discarded)
+        assert res.plan.structure()[0][-1] == "flydsl_layout.gemm2"
+        return
+    assert res.plan.source == "default"
+    assert len(discarded) == 1
+    assert discarded[0].endswith(
+        "cannot run silu clamped at 7 (split-K); using default heuristics"
+    ), discarded
+    p = _a4w4_problem(token=16, is_shuffled=True, **kwargs)
+    res = _a4w4_resolve(monkeypatch, p, row)
+    assert res.metadata.stage1.keywords["out_dtype"] == "fp8"
 
 
 def test_a_1stage_plan_skips_the_lookup_after_the_sort(monkeypatch):
@@ -1934,6 +1976,35 @@ def test_a_bf16_clamp_ck_does_not_apply_runs_on_flydsl(activation):
                 assert res.metadata.block_m == ref.block_m, (shape, limit)
                 discarded = [m for _, m in res.logs if "discarding tuned config" in m]
                 assert bool(discarded) == ck_row, (shape, limit, discarded)
+
+
+@pytest.mark.parametrize(
+    "doweight, kwargs",
+    [(True, {}), (False, {"has_stage1_bias": True}), (False, {"is_shuffled": False})],
+    ids=["doweight_stage1", "bias", "unshuffled"],
+)
+def test_an_unclamped_a16w4_swiglu_runs_no_flydsl_default_that_cannot_run_it(
+    monkeypatch, doweight, kwargs
+):
+    """CK-Tile applies Swiglu's 7.0, so an unclamped a16w4 Swiglu falls back to the
+    FlyDSL a16w4 kernels, which apply neither stage-1 routing weights nor bias and
+    read preshuffled weights only: a call needing them is declined."""
+
+    def resolve(doweight, limit, **kwargs):
+        args = (64, 2048, 256, 8, 2, dtypes.bf16, dtypes.bf16, dtypes.fp4x2)
+        args += (QuantType.per_1x32, True, ActivationType.Swiglu, doweight, 0, 0)
+        kwargs = {"is_shuffled": True, **kwargs}
+        p = MoeProblem.from_legacy_key(
+            *args, **kwargs, arch="gfx950", cu_num=256, swiglu_limit=limit
+        )
+        return _a16w4_resolve(monkeypatch, p)
+
+    res = resolve(False, math.inf)
+    assert res.plan.structure()[0][2] == "flydsl.gemm1"
+    assert resolve(doweight, None, **kwargs).plan.structure()[0][2] == "cktile.gemm1"
+    res = resolve(doweight, math.inf, **kwargs)
+    assert res.plan is None
+    assert "flydsl.gemm1, flydsl.gemm2: no default params for " in res.declined
 
 
 @pytest.mark.parametrize("quant", [QuantType.per_Tensor, QuantType.per_Token])

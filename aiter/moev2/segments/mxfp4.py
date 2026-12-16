@@ -390,15 +390,18 @@ def mxfp4_row_rejection(p, row) -> RowRejection | None:
     )
 
 
-def _splitk_activation_clamps(p, kernel_name) -> bool:
-    """Whether FlyDSL stage-1 `kernel_name` applies `p`'s clamp. A split-K kernel with
-    gate/up not interleaved and no fp4 output activates after the reduction with
-    `silu_and_mul` (no clamp) or `swiglu_and_mul` (7.0); the others clamp at run time.
+def _splitk_activation_clamps(p, kernel_name, out_dtype=None) -> bool:
+    """Whether FlyDSL stage-1 `kernel_name`, launched with `out_dtype` (None: its
+    name's), applies `p`'s clamp. A split-K kernel with gate/up not interleaved and no
+    fp4 output activates after the reduction with `silu_and_mul` (no clamp) or
+    `swiglu_and_mul` (7.0); the others clamp at run time.
     """
     from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
     from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
 
     k = get_flydsl_kernel_params(kernel_name) or {}
+    if out_dtype is not None:
+        k = {**k, "out_dtype": out_dtype}
     if (
         k.get("k_batch", 1) <= 1
         or k.get("gate_mode") == "interleave"
@@ -430,6 +433,27 @@ def flydsl_mxfp4_runs(p) -> bool:
     )
 
 
+def flydsl_a16w4_runs(p) -> bool:
+    """Whether the heuristic FlyDSL fallback's a16w4 kernels take the problem: where
+    legacy's heuristic sends it to them (`ck_tile.flydsl_a16w4`; legacy raises for what
+    they cannot run there, `executor.a16w4_unsupported`), else -- for a clamp CK-Tile
+    cannot apply -- where they run it. They apply neither stage-1 routing weights nor
+    bias, and read preshuffled g1u1 weights with gate and up separated."""
+    from .ck_tile import flydsl_a16w4
+
+    return flydsl_a16w4(p) or (
+        p.out_dtype in (dtypes.bf16, dtypes.fp16)
+        and p.quant_type == QuantType.per_1x32
+        and p.w1.dtype == dtypes.fp4x2
+        and _flydsl_mxfp4_layout_is_compatible(
+            dtypes.bf16, p.gate_mode, p.layout.gate_up_interleave
+        )
+        and p.fully_shuffled
+        and p.layout.g1u1
+        and not p.features & {"doweight_stage1", "bias1", "bias2"}
+    )
+
+
 def flydsl_default_kernels(p) -> DefaultKernels | None:
     """The legacy heuristic FlyDSL fallback (`use_mxfp4_flydsl` without a tuned row);
     None where no untuned kernel runs the problem."""
@@ -445,7 +469,7 @@ def flydsl_default_kernels(p) -> DefaultKernels | None:
     if p.quant_type == QuantType.No:
         return _a16w16_default_kernels(p)
     act = p.act_in.dtype
-    if act != dtypes.bf16 and not flydsl_mxfp4_runs(p):
+    if not (flydsl_a16w4_runs(p) if act == dtypes.bf16 else flydsl_mxfp4_runs(p)):
         return None
     out_type = "bf16" if p.out_dtype == dtypes.bf16 else "f16"
     a_type = "bf16" if act == dtypes.bf16 else "fp4" if act == dtypes.fp4x2 else "fp8"
@@ -963,7 +987,7 @@ class _FlydslStage1(Stage1):
         if rejection is not None:
             return rejection
         name = str(row.get("kernelName1", "") or "")
-        if _splitk_activation_clamps(p, name):
+        if _splitk_activation_clamps(p, name, self.launched_out_dtype(p, row)):
             return None
         clamp = p.activation.swiglu_limit
         runs = "unclamped" if clamp is None else f"clamped at {clamp:g}"
@@ -971,6 +995,9 @@ class _FlydslStage1(Stage1):
             f"[fused_moe] discarding tuned config {name!r} for {p.log_keys()}: it "
             f"cannot run {p.activation.kind} {runs} (split-K); using default heuristics"
         )
+
+    def launched_out_dtype(self, p, row):
+        """The output dtype tuned `row`'s stage 1 is launched with; None: its name's."""
 
     def row_params(self, p, row):
         return {"tuned": True}
@@ -1143,6 +1170,11 @@ class FlydslGemm1Layout(_FlydslStage1):
     def declines_row(self, p, row):
         return unquantized_layout_input(row)
 
+    def launched_out_dtype(self, p, row):
+        kn1, kn2 = _row_names(row)
+        cfg = parse_flydsl_v2_gemm2_kernel(layout_gemm2_kernel(p, kn1, kn2))
+        return None if cfg is None else cfg["a_dtype"]
+
     def produces(self, p, params):
         return Buf(
             "inter",
@@ -1238,6 +1270,24 @@ class FlydslGemm2(Stage2):
         return flydsl_param_space(self, p, layout=False)
 
 
+def layout_gemm2_kernel(p, kernel_name1, kernel_name2) -> str:
+    """The layout GEMM2 `kernel_name2` runs as: an fp8 GEMM2 input (`q_dtype_a2`, else
+    AITER_SITUV2_A4W4_FP8_INTER) renames an fp4 layout GEMM2 to its fp8 twin."""
+    fp8_inter = (
+        p.inter.dtype == dtypes.fp8
+        if p.inter is not None
+        else overrides.a4w4_fp8_inter()
+    )
+    if (
+        fp8_inter
+        and p.act_in.dtype == dtypes.fp4x2
+        and kernel_name2.startswith("flydsl_moe2_layout_afp4_")
+        and kernel_name1.startswith("flydsl_moe1_")
+    ):
+        return kernel_name2.replace("_afp4_", "_afp8_", 1)
+    return kernel_name2
+
+
 class FlydslLayoutGemm2(Stage2):
     """A FlyDSL v2 GEMM2 (`flydsl_moe2_layout_*`) with the atomic or reduce epilog."""
 
@@ -1273,21 +1323,7 @@ class FlydslLayoutGemm2(Stage2):
         return mxfp4_row_rejection(p, row)
 
     def stage2_kernel(self, p, kernel_name1, kernel_name2):
-        """An fp8 GEMM2 input (`q_dtype_a2`, else AITER_SITUV2_A4W4_FP8_INTER) renames
-        an fp4 layout GEMM2 to its fp8 twin."""
-        fp8_inter = (
-            p.inter.dtype == dtypes.fp8
-            if p.inter is not None
-            else overrides.a4w4_fp8_inter()
-        )
-        if (
-            fp8_inter
-            and p.act_in.dtype == dtypes.fp4x2
-            and kernel_name2.startswith("flydsl_moe2_layout_afp4_")
-            and kernel_name1.startswith("flydsl_moe1_")
-        ):
-            return kernel_name2.replace("_afp4_", "_afp8_", 1)
-        return kernel_name2
+        return layout_gemm2_kernel(p, kernel_name1, kernel_name2)
 
     def build(self, p, params):
         s = p.shape

@@ -437,11 +437,12 @@ def compare(arch, check_logs=True, live=False, shard=None):
                 continue
             for path in checkers:
                 forget_untuned_reports()
+                raised = False
                 with captured_logs() as v2_logs:
                     try:
                         plan = path.dispatch_record(key.args, key.call_kwargs())
                     except Exception as exc:  # noqa: BLE001
-                        plan = record.error_record(exc)
+                        plan, raised = record.error_record(exc), True
                 if plan is None:
                     with captured_logs():
                         declined = v2_decline(path, key)
@@ -504,7 +505,12 @@ def compare(arch, check_logs=True, live=False, shard=None):
                         f"    legacy: {json.dumps(expected, sort_keys=True)}\n"
                         f"    v2:     {json.dumps(got, sort_keys=True)}"
                     )
-                check_intended(label, path, key, differences)
+                # Intended differences waive plan and log changes, not a v2 exception
+                # where legacy builds a plan.
+                if raised and "error" not in expected:
+                    problems.extend(differences)
+                else:
+                    check_intended(label, path, key, differences)
             fhmoe_label = f"{label}|fhmoe"
             for path in fhmoe_paths:
                 if any(fhmoe_label in by_label for by_label in outcomes.values()):

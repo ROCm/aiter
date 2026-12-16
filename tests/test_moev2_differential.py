@@ -927,6 +927,79 @@ print(json.dumps({"gfx950": differential.compare("gfx950", shard=shard)}))
 """
 
 
+# Prints `compare("gfx950")` for some gfx950 keys with an intended difference, every
+# path's dispatch raising where it would claim the key. Arguments: the tests directory
+# and the repository root.
+_RAISING_DISPATCH = """
+import dataclasses, json, sys
+
+sys.path[:0] = sys.argv[1:3]
+from moe_dispatch import snapshot
+
+snapshot._setup()
+from aiter.moev2 import api, paths
+from moe_dispatch import differential, intended_differences
+
+every_key, every_path = snapshot.dispatch_keys, paths.registered
+
+
+def intended_keys(gfx, cu_num):
+    keys = []
+    for key in every_key(gfx, cu_num):
+        kwargs = key.call_kwargs()
+        if kwargs.get("swiglu_limit") is None:
+            continue
+        try:
+            problem = api.problem_from_key(key.args, kwargs)
+        except Exception:
+            continue
+        if intended_differences.find(problem, kwargs.get("swiglu_limit")):
+            keys.append(key)
+    return keys[::max(1, len(keys) // 8)]
+
+
+def raising(dispatch_record):
+    def dispatch(args, kwargs):
+        plan = dispatch_record(args, kwargs)
+        if plan is not None:
+            raise RuntimeError("broken dispatcher")
+        return plan
+
+    return dispatch
+
+
+def raising_paths():
+    return {
+        name: dataclasses.replace(p, dispatch_record=raising(p.dispatch_record))
+        if p.dispatch_record is not None and p.entry != "fhmoe"
+        else p
+        for name, p in every_path().items()
+    }
+
+
+snapshot.dispatch_keys, paths.registered = intended_keys, raising_paths
+print(json.dumps(differential.compare("gfx950")))
+"""
+
+
+def test_a_v2_exception_is_no_intended_difference():
+    """An intended difference waives a claimed key's plan and log changes, not a v2
+    exception where legacy builds a plan."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _RAISING_DISPATCH, str(_HERE), str(_HERE.parent)],
+        cwd=_HERE.parent,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    outcomes, problems, _, intended = json.loads(proc.stdout.splitlines()[-1])
+    assert outcomes["claimed"]
+    raised = [p for p in problems if "RuntimeError: broken dispatcher" in p]
+    assert len(raised) == len(outcomes["claimed"]), problems
+    assert not intended
+
+
 def test_the_shards_together_check_what_the_serial_run_checks():
     """`differential.py --check --jobs N` merges the results of N worker processes,
     each checking one shard of the keys: the merged results must equal the serial
