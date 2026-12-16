@@ -28,7 +28,6 @@ from .mega_moe_config import (
     LARGE_M_ONLY_LAYOUTS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
-    ROUTE_STAGED,
     MegaMoEConfig,
     Stage1Config,
     build_mega_moe_bundle_plan,
@@ -262,11 +261,8 @@ class MegaMoEV2:
             ).multi_processor_count
             self.comb_cfg.combine_warp_num_per_block = 8
         self._build_route_arenas()
-        self.comb_op = FlyDSLDispatchCombineIntraNodeOp(
-            self.comb_cfg,
-            gm_payload_arena=self._payload_arena,
-            combine_input=self._combine_input,
-        )
+        # A fused_only plan builds the staged route's operator at a pinned staged call (_staged_route).
+        self.comb_op = None if self._bundle_plan.fused_only else self._staged_comb_op()
         torch.cuda.synchronize()
         ms.shmem_barrier_all()
         # Contiguous copies of strided weights live as long as the instance: a graph captured with
@@ -388,18 +384,14 @@ class MegaMoEV2:
         graph padding), identical on every rank. Without it the route depends on
         the instance capacity alone, never on this rank's own row count.
         """
-        if max_tokens is None:
-            if not self._bundle_plan.fused_only:
-                # Without the row bound a call keeps main's staged route (fixed-slot or compact).
-                return ROUTE_STAGED, self.mtpr
-            # A fused_only plan (no staged route): a call of the instance capacity, the bound every rank shares.
-            max_tokens = self.mtpr
-        max_tokens = int(max_tokens)
-        if not run_tokens <= max_tokens <= self.mtpr:
-            raise ValueError(
-                f"max_tokens={max_tokens} must be in [{run_tokens} (this rank's rows), {self.mtpr}]"
-            )
-        return self._bundle_plan.route_for(max_tokens, small_m=small_m)
+        if max_tokens is not None:
+            max_tokens = int(max_tokens)
+            if not run_tokens <= max_tokens <= self.mtpr:
+                raise ValueError(
+                    f"max_tokens={max_tokens} must be in [{run_tokens} (this rank's rows), {self.mtpr}]"
+                )
+        # Without the row bound a call keeps main's staged route (fixed-slot or compact), except on a fused_only plan.
+        return self._bundle_plan.route_for_call(max_tokens, small_m=small_m)
 
     def _small_m_runtime(self, capacity):
         return self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
@@ -560,8 +552,13 @@ class MegaMoEV2:
         own combine input, whose rows their combine leaves poisoned
         (bf16_head_tokens). The GEMM1 output is rank-local, so it stays shared,
         sized for each route's output dtype (the fused routes write FP8 for
-        A4W4 too, the staged route packed FP4); a fused_only plan's arena leaves
-        the staged route out (_staged_stage1_output).
+        A4W4 too, the staged route packed FP4).
+
+        A fused_only plan (no staged route) leaves the staged route out of both
+        arenas: its operator, dispatch workspace and GEMM1 output are built only
+        at a pinned staged call, with storage of their own (_staged_route). The
+        combine input stays sized for the instance capacity, which the
+        large-input route shares.
         """
         self._payload_arena = None
         self._s1_output_arena = None
@@ -595,9 +592,10 @@ class MegaMoEV2:
             "topk": self.topk,
             "a_dtype": self._a_dtype,
         }
-        # capacities: the routes sharing the payload arena; route_outputs: (GEMM1 output rows, dtype) of every route
-        # a call can take (not the staged route on a fused_only plan, _staged_stage1_output).
-        route_outputs = [] if plan.fused_only else [(capacities[0][0], self._a_dtype)]
+        # capacities: the routes sharing the payload arena; route_outputs: (GEMM1 output rows, dtype) of every route.
+        route_outputs = [(capacities[0][0], self._a_dtype)]
+        if plan.fused_only:
+            capacities, route_outputs = [], []
         if plan.large_m:
             from .mega_moe_large_m import LargeMRuntime
 
@@ -621,7 +619,7 @@ class MegaMoEV2:
                 route_outputs.append((capacity[0], "fp8"))
                 if m in self._small_m_shared:
                     capacities.append(capacity)
-        self._payload_arena = GroupMajorPayloadArena(capacities)
+        self._payload_arena = GroupMajorPayloadArena(capacities) if capacities else None
         out_bytes, osd_bytes = (
             max(sizes)
             for sizes in zip(
@@ -643,6 +641,57 @@ class MegaMoEV2:
         )
 
     def _build_fused_stage1(self, w1, w1_scale):
+        self.sort_block_m = 32
+        self._s1_w1 = w1.contiguous().view(torch.uint8)
+        self._s1_w1_scale = w1_scale.contiguous().view(torch.uint8)
+        if self._a_dtype == "fp4":
+            self._s1_quant_x = torch.empty(
+                self.mtpr,
+                self.model_dim // 2,
+                dtype=torch.uint8,
+                device=self.dev,
+            ).view(torch.float4_e2m1fn_x2)
+        else:
+            self._s1_quant_x = torch.empty(
+                self.mtpr,
+                self.model_dim,
+                dtype=torch.float8_e4m3fn,
+                device=self.dev,
+            )
+        self._s1_quant_scale = torch.empty(
+            self.mtpr,
+            self._s1_scale_dim,
+            dtype=torch.uint8,
+            device=self.dev,
+        )
+        self._s1_op = None
+        if not self._bundle_plan.fused_only:
+            self._staged_route()
+
+    def _staged_comb_op(self):
+        """The staged route's dispatch/combine operator. A fused_only plan's payload arena leaves the staged
+        route out, so its operator (built at a pinned staged call) keeps its own payload."""
+        return FlyDSLDispatchCombineIntraNodeOp(
+            self.comb_cfg,
+            gm_payload_arena=None if self._bundle_plan.fused_only else self._payload_arena,
+            combine_input=self._combine_input,
+        )
+
+    def _staged_route(self):
+        """Build the staged route's operator, dispatch workspace and GEMM1 output (a view of the GEMM1-output
+        arena) once. An instance whose plan has the staged route builds them with the instance; a fused_only
+        plan (no staged route) leaves them out, and a staged call pinned there (tests, _forward_route) builds
+        them at its first launch, on every rank, outside a CUDA graph capture, with storage of their own."""
+        if self._s1_op is not None:
+            return
+        arena = self._s1_output_arena
+        if self._bundle_plan.fused_only:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("the first staged call of a fused_only instance cannot be captured")
+            arena = None
+            self.comb_op = self._staged_comb_op()
+            torch.cuda.synchronize()
+            ms.shmem_barrier_all()
         from .mega_moe_prepare import (
             preload_mega_moe_prepare,
             run_mega_moe_prepare,
@@ -653,9 +702,6 @@ class MegaMoEV2:
             run_mega_moe_stage1_bundle,
         )
 
-        self.sort_block_m = 32
-        self._s1_w1 = w1.contiguous().view(torch.uint8)
-        self._s1_w1_scale = w1_scale.contiguous().view(torch.uint8)
         op = self.comb_op._gm
         assert op is not None, "combine op was built without enable_group_major"
         expected_indexed_payload = (
@@ -711,45 +757,13 @@ class MegaMoEV2:
             else self._s1_scale_i32
         )
 
-        self._s1_out = self._s1_osd = self._s1_out_kernel = None
-        if not self._bundle_plan.fused_only:
-            self._staged_stage1_output()
-        if self._a_dtype == "fp4":
-            self._s1_quant_x = torch.empty(
-                self.mtpr,
-                self.model_dim // 2,
-                dtype=torch.uint8,
-                device=self.dev,
-            ).view(torch.float4_e2m1fn_x2)
-        else:
-            self._s1_quant_x = torch.empty(
-                self.mtpr,
-                self.model_dim,
-                dtype=torch.float8_e4m3fn,
-                device=self.dev,
-            )
-        self._s1_quant_scale = torch.empty(
-            self.mtpr,
-            self._s1_scale_dim,
-            dtype=torch.uint8,
-            device=self.dev,
+        self._s1_out, self._s1_osd = stage1_output_buffers(
+            self._s1_nvm, self.inter_dim, self.dev, self._a_dtype, arena
+        )
+        self._s1_out_kernel = (
+            self._s1_out.view(torch.uint8) if self._a_dtype == "fp4" else self._s1_out
         )
         self._build_v2_disp_table()
-
-    def _staged_stage1_output(self):
-        """The staged route's GEMM1 output and scales, a view of the GEMM1-output arena. A fused_only plan's
-        arena leaves them out (its calls never take the staged route): a staged call pinned there (tests,
-        _forward_route) allocates them at its first launch, outside a CUDA graph capture."""
-        if self._s1_out is None:
-            arena = self._s1_output_arena
-            if self._bundle_plan.fused_only:
-                if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError("the first staged call of a fused_only instance cannot be captured")
-                arena = None
-            self._s1_out, self._s1_osd = stage1_output_buffers(
-                self._s1_nvm, self.inter_dim, self.dev, self._a_dtype, arena
-            )
-            self._s1_out_kernel = self._s1_out.view(torch.uint8) if self._a_dtype == "fp4" else self._s1_out
 
     def _allocate_dispatch_workspace(self, op, metadata_blocks):
         total_experts = self.world_size * self.epr
@@ -936,7 +950,7 @@ class MegaMoEV2:
 
     def preload_stage1_bundle(self):
         """Load every production Stage1/prepare variant without GPU dispatch."""
-        self._staged_stage1_output()
+        self._staged_route()
         stream = fx.Stream(torch.cuda.current_stream().cuda_stream)
         for entry in self._bundle_plan.entries:
             config = entry.config.stage1
@@ -1038,6 +1052,7 @@ class MegaMoEV2:
     ):
         if self._s1_fixed_slot:
             return
+        self._staged_route()
         if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
             raise ValueError("topk_ids must be contiguous int32")
         if tuple(topk_ids.shape) != (cur_tok, self.topk):
@@ -1141,6 +1156,7 @@ class MegaMoEV2:
         # (see mega_moe_stage1), so the route-major capacity guard below never
         # fires there; it stays as a defensive check for a future route-major
         # variant at this class.
+        self._staged_route()
         indexed_variant = self.mtpr >= INDEXED_PAYLOAD_MIN_MTPR
         if self._s1_op.indexed_payload and not indexed_variant:
             route_rows = (
@@ -1154,7 +1170,6 @@ class MegaMoEV2:
                 )
         if prepared and self._s1_fixed_slot:
             raise ValueError("fixed-slot Stage1 cannot consume compact prepare")
-        self._staged_stage1_output()
         if not prepared:
             self._run_compact_prepare(topk_ids, cur_tok, config, stream)
         op = self._s1_op
@@ -1627,7 +1642,6 @@ class MegaMoEV2:
 
     def _fused_stage2_call(self, launcher, config, stream, *, runtime_pair_skip, scatter_vec):
         """Invoke one normal Stage2 variant through its shared ABI."""
-        self._staged_stage1_output()
         op = self._s1_op
         workspace = self._s1_dispatch_workspace
         stage2 = config.stage2
@@ -1689,7 +1703,6 @@ class MegaMoEV2:
 
     def _aligned_pair_stage2_call(self, launcher, config: MegaMoEConfig, stream):
         """Invoke the aligned-pair Stage2 kernel through its shared ABI."""
-        self._staged_stage1_output()
         stage2 = config.stage2
         invariants = self._g2_invariants_by_quant[config.p2p_quant]
         workspace = self._s1_dispatch_workspace
@@ -1738,6 +1751,7 @@ class MegaMoEV2:
 
     def preload_stage2_bundle(self):
         """Load every production Stage2 variant without GPU dispatch."""
+        self._staged_route()
         stream = fx.Stream(torch.cuda.current_stream().cuda_stream)
         seen = set()
         for entry in self._bundle_plan.entries:

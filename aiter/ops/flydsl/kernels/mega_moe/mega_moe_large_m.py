@@ -6420,11 +6420,9 @@ class LargeMRuntime:
                 f"{(world_size, experts // world_size, model_dim, inter_dim)}, quant={quant!r}, "
                 f"max_tok_per_rank={max_tok_per_rank}"
             )
-        # The GEMM1 epilogue's activation and SiTUv2's compile-time constants (passed for act "situv2" only).
-        self._act_kw = (
-            {"act": act, "situ_beta": float(situ_beta), "situ_linear_beta": float(situ_linear_beta)}
-            if act == "situv2" else {}
-        )
+        # The GEMM1 epilogue's activation and SiTUv2's compile-time constants (bind_mega_moe_stage1 passes them on
+        # for SiTUv2 only).
+        self._act_kw = {"act": act, "situ_beta": float(situ_beta), "situ_linear_beta": float(situ_linear_beta)}
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.model_dim = int(model_dim)

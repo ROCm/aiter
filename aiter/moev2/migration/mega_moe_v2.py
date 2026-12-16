@@ -190,10 +190,11 @@ class MegaMoEV2Template(PlanSource):
 
     One instance. A bucket's forwards pass `max_tokens` = the bucket's padded count
     (at most the capacity; legacy's graph-padding bound, the same on every rank), so the
-    bucket has one route (`route` in its plan); without `routed`, the staged route. A
-    routed EP8 Kimi-K3 instance (a `fused_only` plan) takes no staged route: every
-    bucket above the small-input route takes the large-input route, built at the
-    instance capacity.
+    bucket has one route (`route` in its plan); without `routed`, the staged route. An
+    EP8 Kimi-K3 instance with fused routes (a `fused_only` plan, routed or with pinned
+    `small_m_mtprs`) takes no staged route: every bucket above the small-input route
+    takes the large-input route, built at the instance capacity, and a bucket without
+    `max_tokens` is one of the instance capacity (`route_for_call`, as the instance).
     Optional side input `shared_in` (a `SharedExpertInput`; not with
     `fuse_shared_expert`). The result is a view of the route's output buffer, which the
     next forward overwrites (a new tensor where the large-input route adds `shared_in`).
@@ -319,7 +320,7 @@ class MegaMoEV2Template(PlanSource):
         return self._segment
 
     def max_tokens(self, bucket: int):
-        """The `max_tokens` the bucket's forwards pass (None: the staged route)."""
+        """The `max_tokens` the bucket's forwards pass (None: no row bound, `route_for_call`)."""
         return min(bucket, self.max_tokens_per_rank) if self.routed else None
 
     def resolve(self, bucket: int, graph_capture: bool) -> BucketPlan:
@@ -331,10 +332,7 @@ class MegaMoEV2Template(PlanSource):
         segment = self.segment()
         plan = self.bundle_plan()
         max_tokens = self.max_tokens(bucket)
-        if max_tokens is None:
-            kind, capacity = _config().ROUTE_STAGED, plan.mtpr
-        else:
-            kind, capacity = plan.route_for(max_tokens)
+        kind, capacity = plan.route_for_call(max_tokens)
         params = structure(plan).replace(route=f"{kind}:{capacity}")
         moe_plan = MoePlan((SegmentChoice(segment, params),), "default")
         identity = _canonical(

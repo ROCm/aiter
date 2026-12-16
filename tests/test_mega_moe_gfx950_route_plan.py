@@ -20,6 +20,7 @@ import hashlib
 import types
 from dataclasses import astuple, fields, replace
 
+from aiter.aot.flydsl import mega_moe as aot
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     DEFAULT_SMALL_M_MTPRS,
     FUSED_LAYOUTS,
@@ -576,13 +577,22 @@ def test_unit_fresh_buckets(layout, quant):
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize(
     "layout",
-    ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2", "r1_v3_ep8"),
+    (
+        "v4_pro_ep8",
+        "v41_flash_ep8",
+        "v41_flash_ep4",
+        "v41_flash_ep2",
+        "r1_v3_ep8",
+        "kimi_k3_ep8",
+    ),
 )
 def test_large_m_capacities_share_one_tune(layout, quant):
     """Every layout builds the large-input kernel at every LARGE_M_MTPRS capacity, each launching at a token bucket
     the config the capacity of 16384 launches there (its tunes measured at 8192 / 16384 carry over unchanged). At
     32768 every config sends a token row to a destination once (dedup_rows): a route-major payload would not fit
-    the symmetric heap.
+    the symmetric heap. EP8 Kimi-K3 (both quants) takes _tune_ep8_h7168_large with xcd_n2 (A4W4 also khalf_pipe);
+    at MAX_MTPR_CLASS it runs without GEMM2 skip_pad and the 128-row GEMM2 units (LargeMRuntime checks the runtime
+    knobs; the digests pin the rest).
     """
     shape = _ROUTED_LAYOUTS[layout]
     for mtpr in LARGE_M_MTPRS:
@@ -736,6 +746,15 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         shared_kernel_16ths=reference.fused_stage1.shared_kernel_16ths,
                     ),
                 )
+            if layout == "kimi_k3_ep8":
+                k1, k2 = config.fused_stage1, config.fused_stage2
+                assert k1.dedup_rows and k1.xcd_n and k1.xcd_n2
+                assert k1.khalf_pipe == (quant == "a4w4")
+                if mtpr == MAX_MTPR_CLASS:
+                    assert not k2.skip_pad and not k2.unit128, bucket
+                    config = replace(config, fused_stage2=reference.fused_stage2)
+                else:
+                    assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
             # unit_fresh is per bucket (test_unit_fresh_buckets): the 32768 bucket does not take the 16384 one's.
             assert _no_fresh(config) == _no_fresh(reference), (mtpr, bucket)
     with pytest.raises(ValueError):
@@ -1668,9 +1687,9 @@ _ROUTED_INSTANCE_KW = {
     "kimi_k3_ep8": {
         "topk": 16,
         "swiglu_limit": 0.0,
-        "act": "situv2",
-        "situ_beta": 4.0,
-        "situ_linear_beta": 25.0,
+        "act": aot.K3_ACT,
+        "situ_beta": aot.K3_SITU_BETA,
+        "situ_linear_beta": aot.K3_SITU_LINEAR_BETA,
     },
 }
 
@@ -1690,7 +1709,6 @@ def test_routed_instance_routes(layout, quant, mtpr):
     and constants to both fused runtimes."""
     import torch
 
-    from aiter.aot.flydsl import mega_moe as aot
     from aiter.aot.flydsl.dry_run import dry_run
     from aiter.ops.flydsl.kernels.flydsl_dispatch_combine_intranode_op import (
         group_major_capacity,
@@ -1761,7 +1779,8 @@ def test_routed_instance_routes(layout, quant, mtpr):
             stage1_output_nbytes(runtime._s1_nvm, inter_dim, "fp8")[0]
             <= moe._s1_output_arena[0].numel()
         )
-    # The shared payload arena holds exactly the largest of the routes that share it.
+    # The shared payload arena holds exactly the largest of the routes that share it (a fused_only plan: not the
+    # staged route, which it builds only at a pinned staged call, with storage of its own).
     cfg = moe.comb_cfg
     staged = group_major_capacity(
         world_size=world,
@@ -1784,7 +1803,7 @@ def test_routed_instance_routes(layout, quant, mtpr):
         "experts": world * epr,
         "topk": topk,
     }
-    shared = [staged] + [
+    shared = ([] if plan.fused_only else [staged]) + [
         SmallMRuntime.payload_capacity(max_tok_per_rank=m, a_dtype=a_dtype, **fused)
         for m in moe._small_m_shared
     ]
@@ -1794,7 +1813,12 @@ def test_routed_instance_routes(layout, quant, mtpr):
                 max_tok_per_rank=mtpr, a_dtype=a_dtype, **fused
             )
         )
-    assert moe._payload_arena.rx_bytes == max(rows * rb for _, rows, rb, _ in shared)
+    if shared:
+        assert moe._payload_arena.rx_bytes == max(
+            rows * rb for _, rows, rb, _ in shared
+        )
+    else:
+        assert moe._payload_arena is None
     for max_tokens in (0, 1, 128, 129, 256, 257, 512, 513, 4096, mtpr):
         if max_tokens > mtpr:
             continue
@@ -1828,10 +1852,10 @@ def test_routed_instance_routes(layout, quant, mtpr):
                 ROUTE_LARGE_M,
                 mtpr,
             )
-    # Without max_tokens: main's staged route, except on a fused_only plan (EP8 Kimi-K3, built without a staged
-    # GEMM1 output), where it is a call of the instance capacity.
+    # Without max_tokens: main's staged route, except on a fused_only plan (EP8 Kimi-K3, built without the staged
+    # route's operator, dispatch workspace and GEMM1 output), where it is a call of the instance capacity.
     if plan.fused_only:
-        assert moe._s1_out is None
+        assert moe.comb_op is None and moe._s1_op is None
         assert moe._route(1, None) == moe._route(1, mtpr)
         if large:
             assert moe._large_m.mtpr == mtpr
@@ -2616,7 +2640,6 @@ def test_norm_reaches_every_route(monkeypatch):
 KIMI_K3 = dict(
     V4_PRO, model_dim=3584, inter_dim=3072, experts=896, topk=16, swiglu_limit=0.0
 )
-KIMI_K3_SHAPE = _ROUTED_LAYOUTS["kimi_k3_ep8"]
 
 
 def test_kimi_k3_fused_layout():
@@ -2630,27 +2653,3 @@ def test_kimi_k3_fused_layout():
     assert not fused_layout_supported(**dict(KIMI_K3, topk=8), act="situv2")
     assert not fused_layout_supported(**dict(KIMI_K3, world_size=4), act="situv2")
     assert not fused_layout_supported(**KIMI_K26, act="situv2")
-
-
-@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
-def test_kimi_k3_large_m_configs(quant):
-    """EP8 Kimi-K3 large-input kernels (both quants) take _tune_ep8_h7168_large with xcd_n2 at every capacity
-    (A4W4 also khalf_pipe), each bucket the config the capacity of 16384 launches there but at MAX_MTPR_CLASS, which
-    runs without GEMM2 skip_pad and the 128-row GEMM2 units (LargeMRuntime checks the runtime knobs; the digests
-    pin the rest)."""
-    for mtpr in LARGE_M_MTPRS:
-        for bucket in large_m_buckets(mtpr):
-            config = select_fused_config(bucket, mtpr, quant=quant, **KIMI_K3_SHAPE)
-            k1 = config.fused_stage1
-            assert k1.dedup_rows and k1.xcd_n and k1.xcd_n2
-            assert k1.khalf_pipe == (quant == "a4w4")
-            tuned = select_fused_config(
-                min(bucket, 16384), 16384, quant=quant, **KIMI_K3_SHAPE
-            )
-            k2 = config.fused_stage2
-            if mtpr == MAX_MTPR_CLASS:
-                assert not k2.skip_pad and not k2.unit128, bucket
-                assert config.fused_stage1 == tuned.fused_stage1, bucket
-            else:
-                assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
-                assert config == tuned, (mtpr, bucket)

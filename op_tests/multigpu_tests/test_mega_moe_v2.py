@@ -2346,7 +2346,8 @@ def _shared_in_applies(args):
 
 
 def _count_staged_routes(moe):
-    """[staged routes, routes] the instance's _route has returned (forward's route choice) from now on."""
+    """[staged picks, picks] of the instance's _route from now on: forward's route choice, and every other caller of
+    _route (m_tile, _routed's route check), so a call can count more than once."""
     counts = [0, 0]
     route = moe._route
 
@@ -2414,12 +2415,12 @@ def _run_routes(args, rank, world, device):
     _routes_timing(ctx, args)
     _barrier()
     if moe._bundle_plan.fused_only:
-        # Every routed call (forward, _routed's route check) asked the plan; the pinned staged references do not.
+        # Every _route pick (forward, m_tile, _routed's route check); the pinned staged references make none.
         total = torch.tensor(staged_calls[0], device=device)
         dist.all_reduce(total)
         if rank == 0:
             print(
-                f"[FUSED-ONLY] routed calls={staged_calls[1]} staged={int(total.item())} "
+                f"[FUSED-ONLY] route picks={staged_calls[1]} staged={int(total.item())} "
                 f"{'PASS' if not total.item() else 'FAIL'}",
                 flush=True,
             )

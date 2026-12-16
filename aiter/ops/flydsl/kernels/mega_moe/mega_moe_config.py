@@ -253,7 +253,8 @@ LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts whose instance with fused routes
 # never takes the staged route (MegaMoEBundlePlan.fused_only): EP8 Kimi-K3. Its large-input route has the instance
 # capacity, so it takes every call above the small-input route, a call without max_tokens as one of the instance
-# capacity; the instance holds no staged GEMM1 output (a pinned staged call, tests only, allocates it).
+# capacity (route_for_call). The instance builds no staged route: no staged operator, dispatch workspace, GEMM1
+# output or share of the payload arena (a pinned staged call, tests only, builds them, MegaMoEV2._staged_route).
 FUSED_ONLY_LAYOUTS = frozenset({K3_EP8_LAYOUT})
 # SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
 # listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7;
@@ -874,6 +875,18 @@ class MegaMoEBundlePlan:
                 "and this layout takes no staged route (FUSED_ONLY_LAYOUTS)"
             )
         return ROUTE_STAGED, self.mtpr
+
+    def route_for_call(
+        self, max_tokens: int | None, *, small_m: bool = True
+    ) -> tuple[str, int]:
+        """route_for of a call's ``max_tokens``. Without it (None) a call takes the staged route, except on a
+        fused_only plan, which has none: there it is a call of the instance capacity, the bound every rank
+        shares. MegaMoEV2._route and the moev2 template both route through this."""
+        if max_tokens is None:
+            if not self.fused_only:
+                return ROUTE_STAGED, self.mtpr
+            max_tokens = self.mtpr
+        return self.route_for(max_tokens, small_m=small_m)
 
     def entry_for_tokens(self, tokens: int) -> MegaMoEBundleEntry:
         if tokens < 0 or tokens > self.mtpr:
@@ -3269,27 +3282,24 @@ _DRAFT_LARGE_TUNE_LAYOUTS = {V41_FLASH_EP8_DRAFT_LAYOUT: V41_FLASH_EP8_LAYOUT}
 # (_tune_v41_flash_ep8_small): bucket -> group -> field -> value. Every knob is rank-local, so the outputs are those of
 # the tune without the table, bit for bit, and ranks of a launch may pick different buckets.
 #   - en_order 7 from 16 to 256 tokens: an expert's m-tiles read each weight tile together;
-#   - at 256 and 512 tokens: the hot-expert knobs of _EP8_SMALL_HOT without its en_order (n_major 2, flat FP8 combine
-#     loads, wide FP8 stores). A4W4 measured on gfx950 (8 ranks, MTPR 512): zipf 4-5% at 256 and 14-15% at 512
-#     tokens a rank, uniform unchanged.
+#   - at 256 and 512 tokens: the hot-expert knobs of _EP8_SMALL_HOT (n_major 2, flat FP8 combine loads, wide FP8
+#     stores), at 512 without its en_order. A4W4 measured on gfx950 (8 ranks, MTPR 512): zipf 4-5% at 256 and 14-15%
+#     at 512 tokens a rank, uniform unchanged.
 _K3_EP8_SMALL_KNOBS = {
-    bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128, 256)
-}
-_K3_EP8_HOT_SMALL_KNOBS = {
-    bucket: {
+    **{bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
+    256: _EP8_SMALL_HOT,
+    512: {
         "fused_stage1": {"n_major": 2},
         "fused_stage2": _EP8_SMALL_HOT["fused_stage2"],
-    }
-    for bucket in (256, 512)
+    },
 }
 
 
 def _tune_kimi_k3_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """EP8 Kimi-K3 small-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4: the EP8
-    V4.1-Flash tune with _K3_EP8_SMALL_KNOBS and _K3_EP8_HOT_SMALL_KNOBS."""
+    V4.1-Flash tune with _K3_EP8_SMALL_KNOBS."""
     config = _tune_v41_flash_ep8_small(config, bucket)
-    config = _with_bucket_knobs(config, _K3_EP8_SMALL_KNOBS.get(bucket))
-    return _with_bucket_knobs(config, _K3_EP8_HOT_SMALL_KNOBS.get(bucket))
+    return _with_bucket_knobs(config, _K3_EP8_SMALL_KNOBS.get(bucket))
 
 
 def _tune_kimi_k3_ep8_large(
