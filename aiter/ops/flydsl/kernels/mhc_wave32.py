@@ -17,6 +17,14 @@ def _fragment(tensor, offset, spacing):
     return registers
 
 
+def _normalize_gate(value, denominator):
+    """Correct the estimated quotient with its fused residual."""
+    reciprocal = fx.Float32(fx.rocdl.rcp(T.f32, denominator.ir_value()))
+    estimate = value * reciprocal
+    residual = fx.fma(-estimate, denominator, value)
+    return fx.fma(residual, reciprocal, estimate)
+
+
 def _rounded(value):
     bits = value.bitcast(fx.Int32)
     even = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
@@ -230,12 +238,12 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits, prefill=False
             total = value + value.shuffle_xor(1, 32)
             total = total + total.shuffle_xor(2, 32)
             if const_expr(iteration == 0):
-                value = value / total + sink_eps
+                value = _normalize_gate(value, total) + sink_eps
             else:
-                value = value / (total + sink_eps)
+                value = _normalize_gate(value, total + sink_eps)
             total = value + value.shuffle_xor(4, 32)
             total = total + total.shuffle_xor(8, 32)
-            value = value / (total + sink_eps)
+            value = _normalize_gate(value, total + sink_eps)
         if lane < 16:
             comb[row, lane] = value
 
