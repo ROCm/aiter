@@ -122,7 +122,7 @@ def build_mhc(device, width, repeats, quantize, small_batch, splits):
         if thread == 0:
             sums[row, gate] = total
 
-    @flyc.kernel
+    @flyc.jit
     def mhc_gates(
         sums: fx.Tensor, parts: fx.Tensor, scale: fx.Tensor, base: fx.Tensor, post: fx.Tensor,
         comb: fx.Tensor, pre: fx.Tensor, epsilon: fx.Float32, pre_eps: fx.Float32,
@@ -172,7 +172,7 @@ def build_mhc(device, width, repeats, quantize, small_batch, splits):
         if lane < 16:
             comb[row, lane] = value
 
-    @flyc.kernel
+    @flyc.jit
     def mhc_normalize(
         residual: fx.Tensor, pre: fx.Tensor, weight: fx.Tensor, output: fx.Tensor,
         quant: fx.Tensor, scales: fx.Tensor, epsilon: fx.Float32,
@@ -205,6 +205,21 @@ def build_mhc(device, width, repeats, quantize, small_batch, splits):
                 if thread % 32 == 0:
                     scales[row, column // 32] = exponent.to(fx.Uint8)
 
+    @flyc.kernel
+    def mhc_finalize(
+        sums: fx.Tensor, parts: fx.Tensor, scale: fx.Tensor, base: fx.Tensor,
+        post: fx.Tensor, comb: fx.Tensor, pre: fx.Tensor, epsilon: fx.Float32,
+        pre_eps: fx.Float32, sink_eps: fx.Float32, multiplier: fx.Float32,
+        residual: fx.Tensor, previous: fx.Tensor, weight: fx.Tensor,
+        output: fx.Tensor, quant: fx.Tensor, scales: fx.Tensor, norm_eps: fx.Float32,
+    ):
+        if fx.block_idx.y == 0:
+            if fx.thread_idx.x < 32:
+                mhc_gates(sums, parts, scale, base, post, comb, pre, epsilon,
+                          pre_eps, sink_eps, multiplier)
+        else:
+            mhc_normalize(residual, previous, weight, output, quant, scales, norm_eps)
+
     @flyc.jit
     def launch(
         residual: fx.Tensor, packed: fx.Tensor, sums: fx.Tensor, scale: fx.Tensor,
@@ -222,11 +237,9 @@ def build_mhc(device, width, repeats, quantize, small_batch, splits):
             mhc_projection(residual, packed, sums).launch(
                 grid=(rows, 25, 1), block=(256, 1, 1), stream=stream
             )
-        mhc_gates(sums, parts, scale, base, post, comb, pre, epsilon, pre_eps, sink_eps, multiplier).launch(
-            grid=(rows, 1, 1), block=(32, 1, 1), stream=stream
-        )
-        mhc_normalize(residual, previous, weight, output, quant, scales, norm_eps).launch(
-            grid=(rows, 1, 1), block=(256, 1, 1), stream=stream
-        )
+        mhc_finalize(
+            sums, parts, scale, base, post, comb, pre, epsilon, pre_eps, sink_eps,
+            multiplier, residual, previous, weight, output, quant, scales, norm_eps,
+        ).launch(grid=(rows, 2, 1), block=(256, 1, 1), stream=stream)
 
     return launch
