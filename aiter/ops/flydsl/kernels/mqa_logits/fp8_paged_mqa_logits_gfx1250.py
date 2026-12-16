@@ -208,7 +208,10 @@ def _build_kernel(
             return _imin(tile * TILE + lane16, last_token)
 
         def _load_physical(tile):
-            slot = udiv(_token_of(tile), block_size)
+            if const_expr(block_size == TILE):
+                slot = _imin(tile, tile_count - 1)
+            else:
+                slot = udiv(_token_of(tile), block_size)
             return fx.Int32(
                 buffer_ops.buffer_load(
                     table_rsrc, table_base + slot, vec_width=1, dtype=T.i32
@@ -216,7 +219,10 @@ def _build_kernel(
             )
 
         def _load_key(tile, physical):
-            in_page = umod(_token_of(tile), block_size)
+            if const_expr(block_size == TILE):
+                in_page = lane16
+            else:
+                in_page = umod(_token_of(tile), block_size)
             byte = (
                 udiv(in_page, bn) * (bn * HEAD_DIM)
                 + half * (bn * 16)
