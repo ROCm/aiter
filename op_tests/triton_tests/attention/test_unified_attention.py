@@ -1484,7 +1484,7 @@ def _check_against_ref(
         mm_prefix_clamp_sliding_window=mm_prefix_clamp_sliding_window,
     ).to(torch.float32)
     if mm_prefix_ranges is not None:
-        # the spans must change the result, or the case tests nothing
+        # ensure the spans change the reference output
         plain = ref_paged_attn(**ref_args).to(torch.float32)
         assert not torch.allclose(plain, ref_output, atol=1.5e-2, rtol=1e-2)
     torch.testing.assert_close(
@@ -1507,7 +1507,7 @@ MM_PREFIX_CASES = {
         [(64, 256), (1, 2041), (33, 33)],
         [[(0, 0)], [(2000, 2040)], [(0, 32)]],
     ),
-    # a decode row and a short chunk, each in a span: with a window, the split route
+    # short queries (window split route), spans longer than the window
     "short_queries": ([(1, 1200), (8, 700)], [[(1100, 1199)], [(680, 699)]]),
 }
 
@@ -1636,6 +1636,16 @@ def test_triton_unified_attn_mm_prefix_decode() -> None:
     out_spans = torch.empty_like(out)
     unified_attention(out=out_spans, mm_prefix_range=ranges, **args)
     torch.testing.assert_close(out_spans, out, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_triton_unified_attn_mm_prefix_decode_window() -> None:
+    """With a window and no clamp, a decode row in a span sees the span's keys."""
+    _check_against_ref(
+        [(1, 2048), (1, 997)],
+        16,
+        mm_prefix_ranges=[[(2000, 2047)], [(900, 996)]],
+    )
 
 
 @pytest.mark.parametrize("bad", ["bidirectional", "alibi", "int64", "num_seqs"])

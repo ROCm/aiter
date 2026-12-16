@@ -654,7 +654,7 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     if backend == "gluon" and _gfx950_gluon_supported(params):
         return not _gfx950_split_grid(params)
 
-    # The window carve of the split does not cover an unclamped mm_prefix span.
+    # unclamped spans can extend beyond the split-KV window
     if (
         params.sliding_window > 0
         and params.mm_prefix_range is not None
@@ -1364,8 +1364,7 @@ def _reject_nvfp4_kv_on_triton(params: _UAParams):
 
 
 def _mm_prefix_args(params: _UAParams):
-    """Kernel arguments of the mm_prefix spans. None without spans: even an unused
-    runtime count would change the code of the kernel."""
+    """Runtime span arguments. Empty without spans, so those kernels compile unchanged."""
     if params.mm_prefix_range is None:
         return {}
     num_ranges = params.mm_prefix_range.shape[1]

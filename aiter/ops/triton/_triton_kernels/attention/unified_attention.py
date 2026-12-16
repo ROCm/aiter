@@ -659,14 +659,12 @@ class AttentionProgram:
         if cfg.BIDIRECTIONAL_QUERY_BLOCK:
             max_seq_prefix_len = seq_len
 
-        # Each row sees one key interval [mm_first, mm_last]: its causal keys,
-        # widened to the spans that hold the row.
+        # compute per-row multimodal prefix bounds
         mm_last = None
         mm_len = None
         if cfg.MAX_MM_RANGES > 0:
             q_abs = context_len + query_pos
-            # All spans at once: a loop carrying row vectors here stops the K/V
-            # loads from vectorizing.
+            # process all spans together to preserve K/V load vectorization
             offs_r = tl.arange(0, cfg.MAX_MM_RANGES)
             span_ptr = mm_prefix_range_ptr + (seq_idx * num_mm_ranges + offs_r) * 2
             in_table = offs_r < num_mm_ranges
@@ -681,7 +679,7 @@ class AttentionProgram:
             mm_last = tl.max(
                 tl.where(in_span, span_end[None, :], q_abs[:, None]), axis=1
             )
-            # A span can reach past the written keys.
+            # clamp to available KV tokens
             mm_last = tl.minimum(mm_last, seq_len - 1)
             max_seq_prefix_len = tl.maximum(
                 max_seq_prefix_len, tl.max(mm_last, axis=0) + 1
@@ -815,7 +813,7 @@ class AttentionProgram:
 
     @triton.jit
     def mm_prefix_mask(self, seq_offset):
-        # causal_mask, with each row's own interval end and length
+        # keep keys inside each row's interval
         key_dist = self.mm_last[:, None] - seq_offset[None, :]
         if self.cfg.SLIDING_WINDOW > 0:
             return key_dist.to(tl.uint32, bitcast=True) < self.mm_len[:, None].to(
