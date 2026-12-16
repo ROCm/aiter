@@ -448,8 +448,8 @@ def _build(num_heads, max_seqlen_q, causal, write_final_lse):
                 # three aligned 16-byte chunks. Six waves cover all 32 tokens.
                 gather_tid = _defer_to_use(tid) if ROW_TILES >= 7 else tid
                 if wave < GATHER_WAVES:
-                    token = gather_tid // GATHER_LANES
-                    column_group = gather_tid % GATHER_LANES
+                    (token, column_group) = fx.idx2crd(gather_tid, fx.make_layout((KV_TILE_SIZE, GATHER_LANES), (GATHER_LANES, 1)))
+
                     page_base = (
                         fx.inttoptr(kv.type, page_addresses_lds[token])
                         if not PREFETCH_NEXT_TILE
@@ -457,9 +457,9 @@ def _build(num_heads, max_seqlen_q, causal, write_final_lse):
                     )
                     # Swap adjacent 16B BF16 writes in alternating four-lane
                     # groups. All eight 16B bank slots occur once per lane octet.
-                    swap = (column_group // 4) % 2
+                    swap = (fx.get_scalar(column_group) // 4) % 2
                     for chunk in range_constexpr(GATHER_CHUNKS):
-                        byte_offset = column_group * GATHER_BYTES + chunk * VECTOR_BYTES
+                        byte_offset = fx.get_scalar(column_group) * GATHER_BYTES + chunk * VECTOR_BYTES
                         # Keep 64-bit addressing for production pools >4 GiB.
                         packed = (
                             loop_state["prefetch"][chunk]
