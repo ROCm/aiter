@@ -466,18 +466,31 @@ def gemm_a16w16_out(
         raise RuntimeError("gemm_a16w16_out: the result was not written into out=")
 
 
-def _skinny_small_m_reads(inp: Tensor, weights: Tensor, gfx: str) -> bool:
-    """Whether ``skinny_small_m_bf16`` (skinny solution 3) accepts these operands:
-    the supported shape and dtype, both contiguous and 16-byte aligned."""
+def _skinny_small_m_reads(
+    inp: Tensor,
+    weights: Tensor,
+    out: Tensor | None,
+    gfx: str,
+    extras: tuple,
+) -> bool:
+    """Whether ``skinny_small_m_bf16`` (skinny solution 3) computes this call:
+    the shape, dtype, layout and device it reads, and no bias or scales."""
+    m, k = inp.shape
+    n = weights.shape[0]
+    operands = [(inp, (m, k)), (weights, (n, k))]
+    if out is not None:
+        operands.append((out, (m, n)))
     return (
-        weights.dtype == inp.dtype
-        and is_skinny_small_m_shape(
-            inp.shape[0], weights.shape[0], weights.shape[1], inp.dtype, gfx
+        all(extra is None for extra in extras)
+        and is_skinny_small_m_shape(m, n, k, inp.dtype, gfx)
+        and all(
+            t.shape == shape
+            and t.dtype == inp.dtype
+            and t.device == inp.device
+            and t.is_contiguous()
+            and t.data_ptr() % 16 == 0
+            for t, shape in operands
         )
-        and inp.is_contiguous()
-        and weights.is_contiguous()
-        and inp.data_ptr() % 16 == 0
-        and weights.data_ptr() % 16 == 0
     )
 
 
@@ -584,9 +597,15 @@ def _gemm_a16w16(
         if (
             config["libtype"] == "skinny"
             and int(config["solidx"]) == 3
-            and not _skinny_small_m_reads(inp_view, B, gfx)
+            and not _skinny_small_m_reads(
+                inp_view,
+                B,
+                None if out is None else out.view(-1, n),
+                gfx,
+                (bias, scale_a, scale_b, scale_c),
+            )
         ):
-            # Padded weights or unaligned activations: Torch reads any layout.
+            # Padded or unaligned operands, bias or scales: Torch reads them all.
             config = {"libtype": "torch", "solidx": 0}
         if config["libtype"] == "opus" and not (
             _opus_reads_layout(inp_view, k) and _opus_reads_layout(B, k)

@@ -115,6 +115,31 @@ def test_public_entry_layouts(m=4):
             out = tuned_gemm.gemm_a16w16(a, b)
             assert taken == [path], f"{name}: ran {taken}, expected {path}"
             _assert_same_bits(out, F.linear(a, b), name)
+        sentinel = 0x7FA5
+        out_cases = {
+            "out with a 16-byte storage offset": (n, 8, "skinny"),
+            "out with padded rows": (n + 1, 0, "torch"),
+            "out with a 2-byte storage offset": (n, 1, "torch"),
+        }
+        for name, (ld, start, path) in out_cases.items():
+            size = start + m * ld + 8
+
+            def guarded():
+                buf = torch.full((size,), sentinel, dtype=torch.int16, device="cuda")
+                return buf, buf.view(dtypes.bf16).as_strided((m, n), (ld, 1), start)
+
+            buf, out = guarded()
+            taken.clear()
+            tuned_gemm.gemm_a16w16_out(x, w, out)
+            assert taken == [path], f"{name}: ran {taken}, expected {path}"
+            if path == "skinny":
+                ref = F.linear(x, w)
+            else:
+                ref = torch.mm(x, w.t(), out=guarded()[1])
+            _assert_same_bits(out, ref, name)
+            rest = torch.ones(size, dtype=torch.bool, device="cuda")
+            rest.as_strided((m, n), (ld, 1), start).fill_(False)
+            assert (buf[rest] == sentinel).all(), f"{name}: wrote outside out"
     torch.cuda.synchronize()
 
 
