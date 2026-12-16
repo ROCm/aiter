@@ -549,8 +549,15 @@ def _gemm_a16w16(
         ):
             from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16
 
+            options = {}
+            if m <= 128 and n <= 512 and k >= 5 * 1024 and k % 1024 == 0:
+                options = dict(
+                    tile_m=16, tile_n=16, tile_k=128, m_warp=1, n_warp=1,
+                    num_buffers=6, split_k=8,
+                )
             result = gemm_a16w16(
-                inp_view, B, dtype=otype, y=None if out is None else out.view(m, n)
+                inp_view, B, dtype=otype, y=None if out is None else out.view(m, n),
+                **options,
             )
             return result.view(*A.shape[:-1], n)
         config = get_GEMM_A16W16_config(
