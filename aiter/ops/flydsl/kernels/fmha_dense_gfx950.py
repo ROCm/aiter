@@ -26,6 +26,60 @@ LN2 = math.log(2.0)
 WAVE = 64
 
 
+@functools.lru_cache(maxsize=16)
+def build_fp8_qkv_cast(device_index: int):
+    """Convert contiguous E4M3 Q, K and V into a single BF16 workspace."""
+
+    @flyc.kernel(known_block_size=[256, 1, 1])
+    def cast_fp8_qkv_kernel(
+        Q: fx.Pointer,
+        K: fx.Pointer,
+        V: fx.Pointer,
+        Out: fx.Pointer,
+        nq: fx.Int32,
+        nk: fx.Int32,
+        total: fx.Int32,
+    ):
+        idx = fx.Int32(gpu.block_idx.x) * 256 + fx.Int32(gpu.thread_idx.x)
+        if idx < total:
+            # Sizes are in eight-element vectors. The output has no padding.
+            q = fx.Int64(ptrtoint(Q))
+            k = fx.Int64(ptrtoint(K)) - fx.Int64(nq) * 8
+            v = fx.Int64(ptrtoint(V)) - fx.Int64(nq + nk) * 8
+            src = fx.Int64((idx < nq).select(q, (idx < nq + nk).select(k, v)))
+            dst = fx.Int64(ptrtoint(Out))
+
+            def view(base, ty, size):
+                pt = fx.PointerType.get(
+                    ty.ir_type, address_space=fx.AddressSpace.Global, alignment=size
+                )
+                return fx.make_view(
+                    fx.inttoptr(pt, base + fx.Int64(idx) * size), fx.make_layout(8, 1)
+                )
+
+            data = Vec(view(src, fx.Float8E4M3FN, 8).load())
+            view(dst, fx.BFloat16, 16).store(data.to(fx.Float32).to(fx.BFloat16))
+
+    @flyc.jit
+    def launch(
+        Q: fx.Pointer,
+        K: fx.Pointer,
+        V: fx.Pointer,
+        Out: fx.Pointer,
+        nq: fx.Int32,
+        nk: fx.Int32,
+        total: fx.Int32,
+        stream: fx.Stream,
+    ):
+        cast_fp8_qkv_kernel(Q, K, V, Out, nq, nk, total).launch(
+            grid=((fx.Int64(total) + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            stream=stream,
+        )
+
+    return launch
+
+
 @functools.lru_cache(maxsize=256)
 def build_dense_fwd(
     num_heads: int,

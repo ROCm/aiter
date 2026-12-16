@@ -1602,32 +1602,64 @@ def check_dense_vector_inputs():
         )
 
 
-def check_dense_d64_backward():
-    """Check both D64 MFMA layouts, Philox replay and deterministic GQA reduction."""
+def check_dense_fp8_cast():
+    """Check the fused vector cast and the unaligned and strided fallbacks."""
+    from aiter.ops.flydsl.fmha_kernels import _dense_cast_fp8_qkv
+    from aiter.ops.flydsl.kernels import fmha_dense_gfx950 as dense
+
+    # Include the subnormals and both signed zeros. Exclude the two NaN codes.
+    codes = torch.arange(256, device="cuda").byte()
+    codes[127] = 0
+    codes[255] = 128
+    raw = codes.repeat(10).view(torch.float8_e4m3fn)
+    q, k, v = raw[:2048], raw[8:264], raw[16:88]
+    with patch.object(
+        dense, "build_fp8_qkv_cast", wraps=dense.build_fp8_qkv_cast
+    ) as cast:
+        for inputs in ((q, k, v), (q, raw[1:257], v), (q[::2], k, v), (q, k, v[:-1])):
+            result = _dense_cast_fp8_qkv(*inputs)
+            for actual, src in zip(result, inputs):
+                assert torch.equal(
+                    actual.view(torch.int16), src.bfloat16().view(torch.int16)
+                )
+        cast.assert_called_once()
+
+
+def check_dense_tiled_backward():
+    """Check tiled MHA/GQA, causal edges, Philox replay and fixed-order reduction."""
     from aiter.ops.flydsl.kernels import fmha_dense_bwd_gfx950 as generic
 
     torch.manual_seed(42)
-    for sq, sk, h, hk, dropout, dtype in (
-        (128, 128, 8, 2, 0.1, dtypes.bf16),
-        (160, 160, 6, 2, 0.25, dtypes.fp16),
-        (256, 192, 4, 4, 0.0, dtypes.bf16),
-        (512, 512, 8, 2, 0.1, dtypes.bf16),
+    for sq, sk, h, hk, d, dv, causal, dropout, dtype in (
+        (128, 128, 8, 2, 64, 64, False, 0.1, dtypes.bf16),
+        (160, 160, 6, 2, 64, 64, False, 0.25, dtypes.fp16),
+        (256, 192, 4, 4, 64, 64, False, 0.0, dtypes.bf16),
+        (512, 512, 8, 2, 64, 64, False, 0.1, dtypes.bf16),
+        (160, 96, 4, 4, 128, 128, False, 0.0, dtypes.fp16),
+        (256, 256, 8, 2, 128, 128, True, 0.0, dtypes.bf16),
+        (192, 320, 6, 2, 192, 128, False, 0.0, dtypes.bf16),
+        (32, 32, 4, 1, 192, 128, True, 0.0, dtypes.fp16),
+        (256, 256, 8, 2, 192, 128, True, 0.0, dtypes.bf16),
     ):
-        q = torch.randn(2, sq, h, 64, dtype=dtype, device="cuda")
-        k, v = torch.randn(2, 2, sk, hk, 64, dtype=dtype, device="cuda")
+        q = torch.randn(2, sq, h, d, dtype=dtype, device="cuda")
+        k = torch.randn(2, sk, hk, d, dtype=dtype, device="cuda")
+        v = torch.randn(2, sk, hk, dv, dtype=dtype, device="cuda")
+        scale = d**-0.5
         out, lse, rand, state = aiter.mha_fwd(
-            q, k, v, dropout, 0.125, False, -1, -1, 0, True, bool(dropout)
+            q, k, v, dropout, scale, causal, -1, -1, 0, True, bool(dropout)
         )
-        do = torch.randn_like(q)
-        args = (do, q, k, v, out, lse, dropout, 0.125, False, -1, -1, True)
+        do = torch.randn_like(out)
+        args = (do, q, k, v, out, lse, dropout, scale, causal, -1, -1, True)
         with patch.object(
-            generic, "build_dense_bwd", side_effect=AssertionError("missed D64 kernel")
+            generic,
+            "build_dense_bwd",
+            side_effect=AssertionError("missed tiled kernel"),
         ):
             grads = aiter.mha_bwd(*args, rng_state=state)[:3]
             replay = aiter.mha_bwd(*args, rng_state=state)[:3]
         inputs = [x.float().requires_grad_() for x in (q, k, v)]
         ref = run_torch_batch(
-            *inputs, 0.125, False, False, None, (-1, -1), dropout, rand
+            *inputs, scale, causal, False, None, (-1, -1), dropout, rand
         )
         ref.backward(do.float())
         rtol, atol = (2e-2, 1e-2) if dtype == dtypes.bf16 else (1e-2, 2e-3)
@@ -1744,7 +1776,8 @@ def check_dense_inference():
             check_dense_fast_paths()
             check_dense_graph_replay()
             check_dense_vector_inputs()
-            check_dense_d64_backward()
+            check_dense_fp8_cast()
+            check_dense_tiled_backward()
             check_direct_dense()
             check_dense_training(alibi=False, compiled=True)
             check_dense_training(alibi=True, compiled=False)

@@ -1627,6 +1627,35 @@ def _dense_rng(q, dropout_p, gen):
     return state
 
 
+def _dense_cast_fp8_qkv(q, k, v):
+    """Cast all three inputs together when each has whole, aligned vectors."""
+    from .kernels.fmha_dense_gfx950 import build_fp8_qkv_cast
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+    tensors = (q, k, v)
+    sizes = tuple(t.numel() for t in tensors)
+    total = sum(sizes)
+    if not 0 < total // 8 <= _INT32_MAX or any(
+        not t.is_contiguous() or t.numel() % 8 or t.data_ptr() % 8 for t in tensors
+    ):
+        return tuple(t.bfloat16() for t in tensors)
+
+    workspace = q.new_empty(total, dtype=torch.bfloat16)
+    with torch.cuda.device(q.device):
+        _run_compiled(
+            build_fp8_qkv_cast(q.device.index),
+            ptr_arg(q),
+            ptr_arg(k),
+            ptr_arg(v),
+            ptr_arg(workspace),
+            sizes[0] // 8,
+            sizes[1] // 8,
+            total // 8,
+            current_stream_arg(q.device),
+        )
+    return tuple(x.view_as(t) for x, t in zip(workspace.split(sizes), tensors))
+
+
 def flydsl_mha_fwd(
     q,
     k,
@@ -1687,7 +1716,7 @@ def flydsl_mha_fwd(
                     raise ValueError("expected a per-tensor or [B, Hkv] descale")
             descales = tuple(s.contiguous() for s in descales)
             per_head_scales = tuple(s.numel() != 1 for s in descales)
-        q, k, v = (t.bfloat16() for t in (q, k, v))
+        q, k, v = _dense_cast_fp8_qkv(q, k, v)
     if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError("expected BF16, FP16, FP32 or FP8 inputs")
     left, right, ns, sink, bias, slopes, cuq, cuk = _dense_features(
@@ -1831,7 +1860,7 @@ def flydsl_mha_fwd(
     return result, lse, rand, state
 
 
-def _dense_full_bwd_d64(
+def _dense_tiled_bwd(
     q,
     k,
     v,
@@ -1846,31 +1875,47 @@ def _dense_full_bwd_d64(
     dropout,
     forward_m,
     forward_n,
+    causal,
 ):
     """Use one KV partial per query head instead of serializing each GQA group."""
-    from .kernels.fmha_dense_bwd_d64_gfx950 import build_full_bwd_d64, build_reduce_kv
+    from .kernels.fmha_dense_bwd_tiled_gfx950 import build_reduce_kv, build_tiled_bwd
     from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
     b, sq, h, d = q.shape
     _, sk, hk, _ = k.shape
+    dv = v.size(-1)
     if h == hk:
         pk, pv = gk, gv
     else:
-        pk, pv = (q.new_empty((b, sk, h, d), dtype=torch.float32) for _ in range(2))
+        pk = q.new_empty((b, sk, h, d), dtype=torch.float32)
+        pv = q.new_empty((b, sk, h, dv), dtype=torch.float32)
     stream = current_stream_arg(q.device)
     args = tuple(
         ptr_arg(t)
         for t in (q, k, v, dout, lse, delta, rng_state if dropout else q, gq, pk, pv)
     )
     for kv in (False, True):
-        # dK/dV has twice the accumulators and favors smaller tiles.
-        m = 32 if not kv and forward_m == 32 and sk % 64 == 0 else 16
-        exe = build_full_bwd_d64(
-            h, hk, q.dtype, scale, dropout, forward_m, forward_n, kv, m, q.device.index
+        # Keep the larger dQ tile for D64. Wider heads and the paired
+        # dK/dV accumulators need the smaller register footprint.
+        m = 32 if d == 64 and not kv and forward_m == 32 and sk % 64 == 0 else 16
+        exe = build_tiled_bwd(
+            h,
+            hk,
+            d,
+            dv,
+            causal,
+            q.dtype,
+            scale,
+            dropout,
+            forward_m,
+            forward_n,
+            kv,
+            m,
+            q.device.index,
         )
         _run_compiled(exe, *args, sq, sk, b, stream)
     if h != hk:
-        reduce = build_reduce_kv(h // hk, q.dtype, q.device.index)
+        reduce = build_reduce_kv(h // hk, d, dv, q.dtype, q.device.index)
         # Each 256-thread block writes four contiguous elements per lane.
         _run_compiled(
             reduce,
@@ -1879,6 +1924,7 @@ def _dense_full_bwd_d64(
             ptr_arg(gk),
             ptr_arg(gv),
             gk.numel() // 1024,
+            gv.numel(),
             stream,
         )
 
@@ -2020,23 +2066,27 @@ def flydsl_mha_bwd(
             )
             if d_sink is not None:
                 d_sink.copy_(sink_rows.sum((0, 2)))
+            tiled = (d == width == 64 and right < 0) or (
+                (d, width) in ((128, 128), (192, 128))
+                and (right < 0 or (right == 0 and sq == sk))
+                and not dropout_p
+            )
             if (
-                d == width == 64
+                tiled
                 and q.dtype != torch.float32
                 and left < 0
-                and right < 0
                 and not ns
                 and all(t is None for t in (bias, slopes, sink, cuq, cuk))
                 and sq % 32 == 0
                 and sk % 32 == 0
                 and b < 65536
                 and max(sq, sk) // 16 < 65536
-                and b * h * max(sq, sk) * 64 <= _INT32_MAX
+                and b * h * max(sq, sk) * d <= _INT32_MAX
                 and h // hk <= 8
                 # Limit the two FP32 partial buffers to 256 MiB in total.
-                and (hk == h or b * h * sk * 64 * 8 <= 256 * 1024**2)
+                and (hk == h or b * h * sk * (d + width) * 4 <= 256 * 1024**2)
             ):
-                _dense_full_bwd_d64(
+                _dense_tiled_bwd(
                     q,
                     k,
                     v,
@@ -2051,6 +2101,7 @@ def flydsl_mha_bwd(
                     float(dropout_p),
                     bm // waves,
                     bn,
+                    right == 0,
                 )
                 return (
                     finish(gq, dq, d, "dq"),
