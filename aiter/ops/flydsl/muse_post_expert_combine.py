@@ -6,11 +6,16 @@ import math
 import flydsl.expr as fx
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from .kernels.muse_post_expert_combine import _TOP_K, _launch_post_expert_combine
-from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+from .kernels.tensor_shim import (
+    _run_compiled,
+    current_stream_arg,
+    device_arch,
+    on_device,
+    ptr_arg,
+)
 
 _WIDTH = 4096
 # Heuristic gfx950 switch to the staged kernel, not from a recorded sweep.
@@ -54,7 +59,9 @@ def flydsl_muse_post_expert_combine(
         or weight.device != slots.device
     ):
         raise ValueError("all inputs must be on the same ROCm device")
-    if not all(tensor.is_contiguous() for tensor in (slots, scores, weight)):
+    if not (
+        slots.is_contiguous() and scores.is_contiguous() and weight.is_contiguous()
+    ):
         raise ValueError("all inputs must be contiguous")
     if not math.isfinite(eps) or eps <= 0:
         raise ValueError("RMSNorm epsilon must be finite and positive")
@@ -64,7 +71,7 @@ def flydsl_muse_post_expert_combine(
     out = _post_expert_combine_fake(slots, scores, weight, eps)
     if tokens == 0:
         return out
-    arch = get_gfx_runtime_for_device(slots.device)
+    arch = device_arch(slots.device)
     if arch not in ("gfx950", "gfx1250"):
         raise ValueError("the Muse expert combine requires gfx950 or gfx1250")
     use_tdm = arch == "gfx1250"
@@ -74,7 +81,7 @@ def flydsl_muse_post_expert_combine(
     use_staged_vmem = (
         arch == "gfx950" and tokens >= _STAGED_MIN_TOKENS and slots.data_ptr() % 16 == 0
     )
-    with torch.cuda.device(slots.device):
+    with on_device(slots.device):
         _run_compiled(
             _launch_post_expert_combine,
             slots.view(tokens, _TOP_K * _WIDTH),

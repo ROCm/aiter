@@ -6,7 +6,6 @@ import math
 import flydsl.expr as fx
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from .kernels.muse_residual_gate import (
@@ -20,7 +19,13 @@ from .kernels.muse_residual_gate import (
     _launch_tdm,
     _launch_vmem,
 )
-from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+from .kernels.tensor_shim import (
+    _run_compiled,
+    current_stream_arg,
+    device_arch,
+    on_device,
+    ptr_arg,
+)
 
 MUSE_RESIDUAL_GATE_ARCHS = ("gfx950", "gfx1250")
 
@@ -59,23 +64,52 @@ def flydsl_muse_residual_gate_rmsnorm(
         raise ValueError("stream and branch must have matching [..., 8192] shapes")
     if backend not in (None, "tdm", "vmem"):
         raise ValueError("backend must be None, 'tdm', or 'vmem'")
-    if any(not math.isfinite(eps) or eps <= 0 for eps in (post_eps, pre_eps)):
+    if not (
+        math.isfinite(post_eps)
+        and post_eps > 0
+        and math.isfinite(pre_eps)
+        and pre_eps > 0
+    ):
         raise ValueError("RMSNorm epsilons must be finite and positive")
+    # Plain comparisons, not generator expressions: this wrapper is on the
+    # per-layer eager path, where its host time is comparable to the kernel.
     hidden = stream.shape[-1]
     weighted_post = post_weight is not None
     if post_weight is None:
         post_weight = pre_weight
-    coefficients = (alpha, beta, pre_weight, post_weight)
-    if any(t.shape != (hidden,) for t in coefficients):
+    shape = (hidden,)
+    if not (
+        alpha.shape == shape
+        and beta.shape == shape
+        and pre_weight.shape == shape
+        and post_weight.shape == shape
+    ):
         raise ValueError("coefficients and effective weights must have shape [8192]")
-    if any(t.dtype != torch.float32 for t in (stream, alpha, beta)):
+    f32, bf16 = torch.float32, torch.bfloat16
+    if not (stream.dtype == f32 and alpha.dtype == f32 and beta.dtype == f32):
         raise TypeError("stream, alpha and beta must be FP32")
-    if any(t.dtype != torch.bfloat16 for t in (branch, pre_weight, post_weight)):
+    if not (
+        branch.dtype == bf16 and pre_weight.dtype == bf16 and post_weight.dtype == bf16
+    ):
         raise TypeError("branch and effective weights must be BF16")
-    inputs = (stream, branch, *coefficients)
-    if not stream.is_cuda or any(t.device != stream.device for t in inputs):
+    device = stream.device
+    if not (
+        stream.is_cuda
+        and branch.device == device
+        and alpha.device == device
+        and beta.device == device
+        and pre_weight.device == device
+        and post_weight.device == device
+    ):
         raise ValueError("all inputs must be on the same ROCm device")
-    if not all(t.is_contiguous() for t in inputs):
+    if not (
+        stream.is_contiguous()
+        and branch.is_contiguous()
+        and alpha.is_contiguous()
+        and beta.is_contiguous()
+        and pre_weight.is_contiguous()
+        and post_weight.is_contiguous()
+    ):
         raise ValueError("all inputs must be contiguous")
 
     residual, normalized = _muse_residual_gate_fake(stream, branch)
@@ -84,7 +118,7 @@ def flydsl_muse_residual_gate_rmsnorm(
         return residual, normalized
     if n_rows > torch.iinfo(torch.int32).max:
         raise ValueError("stream has too many rows for the launch grid")
-    arch = get_gfx_runtime_for_device(stream.device)
+    arch = device_arch(device)
     if arch not in MUSE_RESIDUAL_GATE_ARCHS:
         raise ValueError("the Muse fused residual gate requires gfx950 or gfx1250")
     if backend is None:
@@ -98,11 +132,11 @@ def flydsl_muse_residual_gate_rmsnorm(
         ptr_arg(pre_weight, fx.BFloat16),
         ptr_arg(post_weight, fx.BFloat16),
     )
-    specialization = (stream.device.index, hidden, post_eps, pre_eps, weighted_post)
-    with torch.cuda.device(stream.device):
-        gpu_stream = current_stream_arg(stream.device)
+    specialization = (device.index, hidden, post_eps, pre_eps, weighted_post)
+    with on_device(device):
+        gpu_stream = current_stream_arg(device)
         if backend == "tdm":
-            if any(t.data_ptr() % 128 for t in (stream, branch)):
+            if stream.data_ptr() % 128 or branch.data_ptr() % 128:
                 raise ValueError("the TDM backend requires 128-byte-aligned inputs")
             # More lanes per row reduce latency when there are few workgroups.
             # Heuristic 64-row threshold, not from a recorded sweep.
@@ -131,7 +165,8 @@ def flydsl_muse_residual_gate_rmsnorm(
                 arch == "gfx950"
                 and streaming
                 and n_rows % _VMEM_ROWS_PER_BLOCK_GFX950 == 0
-                and all(t.data_ptr() % 16 == 0 for t in (stream, branch))
+                and stream.data_ptr() % 16 == 0
+                and branch.data_ptr() % 16 == 0
             )
             block_size = _VMEM_BLOCK_SIZE
             if gfx950_tiled:
