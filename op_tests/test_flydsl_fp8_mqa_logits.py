@@ -430,46 +430,56 @@ _GFX942_AUTO_VARIANTS = {
 # few-row calls stay on the direct-load kernel, rows per wave drop for short
 # windows, and long-KV chunks keep the num_heads cap.
 _GFX942_LDS_VARIANTS = {
-    (8, 40000, 32): "mfma_r1_w4",
-    (4095, 4095, 32): "mfma_bkv64_r1_w4_lds2",
-    (4096, 4096, 32): "mfma_bkv64_r2_w4_lds2",
-    (4096, 4096, 64): "mfma_bkv64_r2_w4_lds2",
-    (4096, 4096, 16): "mfma_bkv64_r2_w4_lds2",
-    (16380, 16380, 32): "mfma_bkv64_r2_w4_lds2",
-    (128, 65536, 32): "mfma_bkv64_r2_w4_lds2",
-    (512, 262144, 32): "mfma_bkv64_r4_w4_lds2",
-    (512, 262144, 64): "mfma_bkv64_r2_w4_lds2",
-    (512, 262144, 128): "mfma_bkv64_r1_w4_lds2",
+    (8, 40000, 32, 128): "mfma_r1_w4",
+    (64, 512, 32, 128): "mfma_r1_w4",
+    (64, 1024, 64, 128): "mfma_r1_w4",
+    (64, 2047, 32, 128): "mfma_r1_w4",
+    (64, 2048, 32, 128): "mfma_bkv64_r4_w4_lds2",
+    (64, 2048, 64, 128): "mfma_bkv64_r2_w4_lds2",
+    (4095, 4095, 32, 128): "mfma_bkv64_r1_w4_lds2",
+    (4096, 4096, 32, 128): "mfma_bkv64_r2_w4_lds2",
+    (4096, 4096, 64, 128): "mfma_bkv64_r2_w4_lds2",
+    (4096, 4096, 16, 128): "mfma_bkv64_r2_w4_lds2",
+    (4096, 4096, 32, 256): "mfma_bkv64_r2_w4_lds2",
+    (4096, 4096, 32, 512): "mfma_r4_w4",
+    (16380, 16380, 32, 128): "mfma_bkv64_r2_w4_lds2",
+    (128, 65536, 32, 128): "mfma_bkv64_r2_w4_lds2",
+    (512, 262144, 32, 128): "mfma_bkv64_r4_w4_lds2",
+    (512, 262144, 64, 128): "mfma_bkv64_r2_w4_lds2",
+    (512, 262144, 128, 128): "mfma_bkv64_r1_w4_lds2",
 }
 
 
 @benchmark()
-def verify_lds_variant(s_q, s_k, num_heads):
+def verify_lds_variant(s_q, s_k, num_heads, head_dim=128):
     """Check the gfx942 LDS-enabled variant choice. Launches nothing."""
-    variant = _resolve_variant(None, s_q, s_k, num_heads)
-    expected = _GFX942_LDS_VARIANTS[(s_q, s_k, num_heads)]
+    variant = _resolve_variant(None, s_q, s_k, num_heads, head_dim)
+    expected = _GFX942_LDS_VARIANTS[(s_q, s_k, num_heads, head_dim)]
     if variant != expected:
         raise AssertionError(
             f"resolved {variant}, expected {expected} "
-            f"[s_q={s_q} s_k={s_k} nh={num_heads}]"
+            f"[s_q={s_q} s_k={s_k} nh={num_heads} hd={head_dim}]"
         )
     return {"gfx": get_gfx(), "variant": variant, "status": "ok"}
 
 
-# The last two give the gfx942 LDS variants hundreds of grid.y splits over
+# (s_q, s_k, head_dim). The D=512 entry verifies the launcher forwards head_size
+# so gfx942 falls back to direct-load instead of hitting the 64 KB LDS guard;
+# the last two give the gfx942 LDS variants hundreds of grid.y splits over
 # thousands of KV tiles.
 _LAUNCHER_CONTRACT_SHAPES = [
-    (1, 4096),
-    (7, 20007),
-    (1023, 1023),
-    (8191, 40959),
-    (16, 1572864),
-    (1024, 1048576),
+    (1, 4096, 128),
+    (7, 20007, 128),
+    (1023, 1023, 128),
+    (8191, 40959, 128),
+    (4096, 4096, 512),
+    (16, 1572864, 128),
+    (1024, 1048576, 128),
 ]
 
 
 @benchmark()
-def verify_launcher_contract(s_q, s_k, num_heads):
+def verify_launcher_contract(s_q, s_k, num_heads, head_dim=128):
     """Host-side launcher contract on the current arch. Launches nothing.
 
     Every variant gets the real seq_len and unpadded inputs (each kernel masks a
@@ -494,8 +504,8 @@ def verify_launcher_contract(s_q, s_k, num_heads):
     try:
         dev = "meta"
         out = flydsl_fp8_mqa_logits(
-            torch.empty((s_q, num_heads, 128), dtype=fp8, device=dev),
-            torch.empty((s_k, 128), dtype=fp8, device=dev),
+            torch.empty((s_q, num_heads, head_dim), dtype=fp8, device=dev),
+            torch.empty((s_k, head_dim), dtype=fp8, device=dev),
             torch.empty((s_k,), dtype=torch.float32, device=dev),
             torch.empty((s_q, num_heads), dtype=torch.float32, device=dev),
             torch.empty((s_q,), dtype=torch.int32, device=dev),
@@ -507,7 +517,7 @@ def verify_launcher_contract(s_q, s_k, num_heads):
     (args,) = captured
     tensors, seq_len_arg, num_splits = args[:7], args[7], args[-2]
     rows_dims = [tensors[i].shape[0] for i in (0, 3, 4, 5, 6)]
-    variant = _resolve_variant(None, s_q, s_k, num_heads)
+    variant = _resolve_variant(None, s_q, s_k, num_heads, head_dim)
     if copies or seq_len_arg != s_q or any(d != s_q for d in rows_dims):
         raise AssertionError(
             f"{variant}: host copies {copies}, seq_len arg {seq_len_arg}, row dims "
@@ -1025,8 +1035,8 @@ def main():
                 failures.append(("auto_variant", f"s_q={s_q} s_k={s_k} nh={nh}", exc))
                 rows.append({**pin, "gfx": get_gfx(), "status": "FAIL"})
         if not os.environ.get("FLYDSL_FP8_MQA_LOGITS_VARIANT"):
-            for s_q, s_k, nh in _GFX942_LDS_VARIANTS:
-                pin = {"s_q": s_q, "s_k": s_k, "num_heads": nh}
+            for s_q, s_k, nh, hd in _GFX942_LDS_VARIANTS:
+                pin = {"s_q": s_q, "s_k": s_k, "num_heads": nh, "head_dim": hd}
                 try:
                     rows.append(verify_lds_variant(**pin))
                 except AssertionError as exc:
@@ -1045,10 +1055,10 @@ def main():
 
     if "verify" in scenarios:
         rows = []
-        for (s_q, s_k), nh in itertools.product(
+        for (s_q, s_k, hd), nh in itertools.product(
             _LAUNCHER_CONTRACT_SHAPES, args.num_heads
         ):
-            pin = {"s_q": s_q, "s_k": s_k, "num_heads": nh}
+            pin = {"s_q": s_q, "s_k": s_k, "num_heads": nh, "head_dim": hd}
             try:
                 rows.append(verify_launcher_contract(**pin))
             except NotImplementedError:

@@ -147,7 +147,7 @@ def _lds942_num_splits(seq_len, seq_len_kv, rows_per_block, blocks_per_cu, devic
     # The kernel sizes its descending slices in i32 from
     # tiles * num_splits * (num_splits + 1), plus num_splits * (num_splits + 1).
     tiles = -(-seq_len_kv // _BKV942)
-    while (tiles + 1) * num_splits * (num_splits + 1) >= 2**31:
+    while num_splits > 1 and (tiles + 1) * num_splits * (num_splits + 1) >= 2**31:
         num_splits -= 1
     return num_splits
 
@@ -298,9 +298,11 @@ def _register_variants(entries):
         _VARIANT_MFMA_M[tag] = mfma_m
 
 
-# gfx942 auto-selection keeps the direct-load kernel below 16 rows: decode /
-# spec-verify sized calls.
+# gfx942 auto-selection keeps the direct-load kernel below 16 rows (decode /
+# spec-verify sized calls) and below 2048 KV columns (short-KV calls where the
+# LDS staging overhead regresses on both 304-CU MI325X and 80-CU MI308X).
 _LDS942_MIN_SEQ_LEN = 16
+_LDS942_MIN_SEQ_LEN_KV = 2048
 
 # Maximum head size (D) for LDS variants. With BKV=64 and 2 double-buffered
 # slots, total LDS = 2*(BKV*D + 256). D=256 uses 33280 bytes (fits 64kB);
@@ -568,6 +570,7 @@ def _resolve_variant(variant, seq_len, seq_len_kv, num_heads, head_size=128):
             and num_heads in _GFX942_LDS_BY_H
             and head_size <= _LDS942_MAX_HEAD_SIZE
             and seq_len >= _LDS942_MIN_SEQ_LEN
+            and seq_len_kv >= _LDS942_MIN_SEQ_LEN_KV
         ):
             rpw = _gfx942_lds_rpw(seq_len, seq_len_kv, num_heads)
             tag = f"mfma_bkv64_r{rpw}_w4_lds2"
@@ -625,6 +628,12 @@ def compile_fp8_mqa_logits(
             f"unknown fp8_mqa_logits variant {variant!r}; "
             f"available: {list(KERNEL_VARIANTS)}"
         )
+    if variant in _LDS942_VARIANTS and head_size > _LDS942_MAX_HEAD_SIZE:
+        raise ValueError(
+            f"fp8_mqa_logits variant {variant!r} requires "
+            f"head_size <= {_LDS942_MAX_HEAD_SIZE} (64 KB LDS limit on gfx942), "
+            f"got head_size={head_size}"
+        )
     launcher = _VARIANT_BUILDERS[variant](
         num_heads=num_heads,
         head_size=head_size,
@@ -634,13 +643,12 @@ def compile_fp8_mqa_logits(
         clean_logits=clean_logits,
     )
     hints = {**_DEFAULT_COMPILE_HINTS, **_VARIANT_COMPILE_HINTS.get(variant, {})}
-    if (
-        variant in _LDS942_VARIANTS
-        and num_heads >= 128
-        and (convert_q_fn or convert_kv_fn)
+    if variant in _LDS942_VARIANTS and (
+        head_size > 128 or (num_heads >= 128 and (convert_q_fn or convert_kv_fn))
     ):
-        # 128 heads with an FN operand spills at 3 waves/SIMD's 168 VGPRs.
-        hints["waves_per_eu"] = 2
+        # D>128 exceeds the 3-wave/SIMD LDS/VGPR budget; 128 heads with an FN
+        # operand spills at 3 waves/SIMD's 168 VGPRs.
+        hints["waves_per_eu"] = 1 if head_size > 128 else 2
     launcher.compile_hints = hints
     return launcher
 
