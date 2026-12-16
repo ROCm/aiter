@@ -8,7 +8,8 @@ import functools
 import torch
 from torch import Tensor
 
-from .aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
+
 from .gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     TILE_K,
     TILE_M,
