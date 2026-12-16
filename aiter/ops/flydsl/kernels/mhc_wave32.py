@@ -194,6 +194,44 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits):
         if lane < 16:
             comb[row, lane] = value
 
+    vectorize_norm = not quantize and width % 1024 == 0 and (
+        not fuse_post or width >= 7168
+    )
+
+    @flyc.jit
+    def mhc_normalize_bf16(
+        residual: fx.Tensor, pre: fx.Tensor, weight: fx.Tensor, output: fx.Tensor,
+        epsilon: fx.Float32,
+    ):
+        row = fx.block_idx.x
+        thread = fx.thread_idx.x
+        partials = fx.SharedAllocator().allocate(Scratch).sums.peek().view(fx.make_layout(8, 1))
+        vector_type = T.vec(4, T.bf16)
+        total = fx.Float32(0.0)
+        values = []
+        for index in range_constexpr(width // 1024):
+            column = thread * 4 + 1024 * index
+            mixed = fx.Vector.filled(4, 0.0, fx.Float32)
+            for stream in range_constexpr(4):
+                offset = (row * 4 + stream) * width + column
+                inputs = fx.add_offset(fx.get_iter(residual), offset).load(vector_type)
+                mixed = mixed + inputs.to(fx.Float32) * pre[row, stream]
+            for item in range_constexpr(4):
+                rounded = _rounded(mixed[item])
+                values.append(rounded)
+                total = total + rounded * rounded
+        norm = fx.rsqrt(_block_sum(total, thread, partials) / fx.Float32(width) + epsilon)
+        for index in range_constexpr(width // 1024):
+            column = thread * 4 + 1024 * index
+            weights = fx.add_offset(fx.get_iter(weight), column).load(vector_type)
+            result = []
+            for item in range_constexpr(4):
+                value = values[index * 4 + item] * norm * weights[item].to(fx.Float32)
+                result.append(_rounded(value).to(fx.BFloat16))
+            fx.add_offset(fx.get_iter(output), row * width + column).store(
+                fx.Vector.from_elements(result, fx.BFloat16)
+            )
+
     @flyc.jit
     def mhc_normalize(
         residual: fx.Tensor, pre: fx.Tensor, weight: fx.Tensor, output: fx.Tensor,
@@ -242,7 +280,10 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits):
                 mhc_gates(sums, parts, scale, base, post, comb, pre, epsilon,
                           pre_eps, sink_eps, multiplier, gate_row)
         else:
-            mhc_normalize(residual, previous, weight, output, quant, scales, norm_eps)
+            if const_expr(vectorize_norm):
+                mhc_normalize_bf16(residual, previous, weight, output, norm_eps)
+            else:
+                mhc_normalize(residual, previous, weight, output, quant, scales, norm_eps)
 
     @flyc.jit
     def launch(
