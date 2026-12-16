@@ -5648,6 +5648,23 @@ def fused_moe_2stages(
     assert (
         _metadata is None or _metadata_transform is None
     ), "fused_moe_2stages: _metadata and _metadata_transform are exclusive"
+    if (
+        ActivationType(activation) == ActivationType.Relu2
+        and QuantType(quant_type) == QuantType.No
+        and w2.dtype not in (None, w1.dtype)
+    ):
+        # get_2stage_cfgs's q_type=No Relu2 guard only sees q_dtype_w, which
+        # _resolve_quant_dtypes derives from w1.dtype alone -- it cannot see
+        # w2 at all. The legacy ck_gemm_moe_2stages kernel reads w2's raw
+        # pointer and interprets it using w1's dtype, so a mismatched w2
+        # (e.g. bf16 w1 with fp16 w2) would silently misinterpret its bits
+        # rather than erroring (see Copilot review on #9818).
+        raise NotImplementedError(
+            "ActivationType.Relu2 CK-Tile path (q_type=No) requires "
+            f"w2.dtype == w1.dtype; got w1.dtype={w1.dtype!r}, "
+            f"w2.dtype={w2.dtype!r} (the legacy ck_gemm_moe_2stages ReLU2 "
+            "path reads w2 using w1's dtype; see aiter#6643)."
+        )
     if _metadata is not None:
         metadata = _metadata
     else:

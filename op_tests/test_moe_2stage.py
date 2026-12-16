@@ -2983,6 +2983,43 @@ def test_relu2_rejects_mixed_input_dtype():
     aiter.logger.info("moe_2stage: Relu2 mixed-input-dtype rejection test passed")
 
 
+def test_relu2_rejects_mismatched_w2_dtype():
+    # Regression for Copilot finding: q_dtype_w (from _resolve_quant_dtypes)
+    # is derived from w1.dtype alone, so a q_type=No Relu2 call with a
+    # BF16 w1 but FP16 w2 would pass the existing dtype guard even though
+    # the legacy ck_gemm_moe_2stages kernel reads w2's raw pointer using
+    # w1's dtype -- silently misinterpreting w2's bits instead of erroring.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip Relu2 mismatched-w2-dtype rejection on %s", get_gfx_runtime()
+        )
+        return
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    try:
+        fused_moe_2stages(
+            torch.randn((token, model_dim), dtype=dtypes.bf16),
+            torch.randn((E, inter_dim, model_dim), dtype=dtypes.bf16),
+            torch.randn((E, model_dim, inter_dim), dtype=dtypes.fp16),
+            topk,
+            torch.arange(token, dtype=dtypes.i32),
+            torch.ones(token, dtype=dtypes.fp32),
+            torch.zeros(token, dtype=dtypes.i32),
+            torch.tensor([token], dtype=dtypes.i32),
+            torch.empty((token, model_dim), dtype=dtypes.bf16),
+            False,
+            32,
+            activation=aiter.ActivationType.Relu2,
+            quant_type=aiter.QuantType.No,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for Relu2 q_type=No with "
+            "mismatched w1/w2 dtype, none raised"
+        )
+    except NotImplementedError:
+        pass
+    aiter.logger.info("moe_2stage: Relu2 mismatched-w2-dtype rejection test passed")
+
+
 def test_relu2_fp8_per_tensor_regression():
     if get_gfx_runtime() != "gfx950":
         aiter.logger.info(
@@ -3875,6 +3912,7 @@ else:
     test_relu2_gate_only_regression()
     test_relu2_rejects_unsupported_quant_configs()
     test_relu2_rejects_mixed_input_dtype()
+    test_relu2_rejects_mismatched_w2_dtype()
     test_relu2_fp8_per_tensor_regression()
     test_relu2_stage1_rejects_unsafe_args()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
