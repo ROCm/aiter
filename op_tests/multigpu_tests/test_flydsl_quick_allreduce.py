@@ -4143,9 +4143,7 @@ def _verify_fused(tps, algos, full: bool) -> None:
         "flydsl quick allreduce rmsnorm zero bytes",
         [
             test_quick_allreduce_zero_bytes(tp, algorithm, "ar_rmsnorm")
-            for tp, algorithm in itertools.product(
-                _smallest_world(tps, full), algos
-            )
+            for tp, algorithm in itertools.product(_smallest_world(tps, full), algos)
         ],
     )
     _summarize(
