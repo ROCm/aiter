@@ -86,28 +86,57 @@ def _run_with_start_tracking(task_index, func, args):
     return func(*args)
 
 
-def _is_zombie(pid):
-    """True if ``pid`` has already exited but was never reaped.
+def _process_exited(pid):
+    """Return True only after the whole worker thread group has exited.
 
-    A killed worker stays in the process table until the pool reaps it and
-    still answers ``os.kill(pid, 0)`` with success, so the plain kill probe
-    would keep a GPU-faulted task waiting for its timeout. Only Linux exposes
-    the process state. Keep this in sync with ``FileBaton._is_zombie``.
+    A zombie thread-group leader can leave live worker threads behind, so its
+    Z/X state alone must not fail a task. pidfd becomes readable only when all
+    threads exit. If pidfd is unavailable, accept only a fully parsed,
+    single-threaded Z/X entry. Unknown state means "still alive". Keep this in
+    sync with ``FileBaton._process_exited``.
     """
     if not sys.platform.startswith("linux"):
         return False
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if pidfd_open is not None:
+        try:
+            pidfd = pidfd_open(pid, 0)
+        except OSError:
+            pass
+        else:
+            try:
+                import select
+
+                readable, _, _ = select.select([pidfd], [], [], 0)
+                # A successful poll is authoritative: not readable means the
+                # thread group is still alive.
+                return bool(readable)
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    os.close(pidfd)
+                except OSError:
+                    pass
     try:
         with open(f"/proc/{pid}/stat", "rb") as f:
             data = f.read()
-    except (FileNotFoundError, ProcessLookupError, PermissionError):
+    except OSError:
         return False
-    # "<pid> (<comm>) <state> ..." — the comm field is parenthesised and may
-    # itself contain spaces or ')', so slice between the outer parens.
+    # "<pid> (<comm>) <state> ..." — comm may contain spaces or ')'.
+    if not data.startswith(f"{pid} (".encode()):
+        return False
     rparen = data.rfind(b")")
     if rparen < 0:
         return False
-    rest = data[rparen + 1 :].split()
-    return bool(rest) and rest[0] in (b"Z", b"X")
+    fields = data[rparen + 1 :].split()
+    if len(fields) < 18 or fields[0] not in (b"Z", b"X"):
+        return False
+    try:
+        # field 20: number of threads, including live workers.
+        return int(fields[17]) == 1
+    except ValueError:
+        return False
 
 
 def _task_worker_exited(task_pids, task_index):
@@ -122,10 +151,10 @@ def _task_worker_exited(task_pids, task_index):
     except ProcessLookupError:
         return True
     except PermissionError:
-        return False
+        return _process_exited(pid)
     # Success only proves the pid is taken: a killed worker may still be an
     # unreaped zombie, and it can never deliver a result.
-    return _is_zombie(pid)
+    return _process_exited(pid)
 
 
 def _elapsed_since_task_start(task_start_times, task_index, now=None):

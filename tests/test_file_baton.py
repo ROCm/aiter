@@ -18,6 +18,11 @@ import threading
 import time
 import unittest
 
+try:
+    from tests import _process_owner
+except ImportError:
+    import _process_owner
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _BATON_PATH = _REPO_ROOT / "aiter" / "jit" / "utils" / "file_baton.py"
 _IS_LINUX = sys.platform.startswith("linux")
@@ -104,12 +109,35 @@ class TestFileBatonStaleDetection(unittest.TestCase):
             # The regression: a zombie answers kill(pid, 0), so it was treated
             # as alive and waiters spun forever.
             self.assertFalse(FileBaton._pid_alive(zombie.proc.pid))
+            with _process_owner.pidfd_unavailable():
+                self.assertFalse(FileBaton._pid_alive(zombie.proc.pid))
             baton = FileBaton(str(self.lock_path))
             self.assertTrue(baton._is_stale())
             self.assertTrue(baton._try_break_stale())
             self.assertFalse(self.lock_path.exists())
         finally:
             zombie.reap()
+
+    @unittest.skipUnless(_IS_LINUX, "/proc is Linux only")
+    def test_unreliable_proc_state_is_conservative(self):
+        _process_owner.assert_conservative_proc_fallback(self, FileBaton._pid_alive)
+
+    @unittest.skipUnless(_IS_LINUX, "/proc and pthread_exit are Linux only")
+    def test_zombie_leader_with_live_threads_is_not_stale(self):
+        with _process_owner.live_thread_group_leader(_BATON_PATH) as owner:
+            previous = owner.heartbeat()
+            self.assertGreaterEqual(_process_owner.proc_state(owner.pid)[1], 2)
+            baton = FileBaton(str(owner.lock_path))
+            self.assertFalse(baton._try_break_stale())
+            self.assertTrue(owner.lock_path.exists())
+            self.assertTrue(FileBaton._pid_alive(owner.pid))
+            self.assertFalse(baton._is_stale())
+            owner.wait_for_heartbeat(previous)
+            with _process_owner.pidfd_unavailable():
+                self.assertTrue(FileBaton._pid_alive(owner.pid))
+                self.assertFalse(baton._is_stale())
+                self.assertFalse(baton._try_break_stale())
+            self.assertTrue(owner.lock_path.exists())
 
     @unittest.skipUnless(_IS_LINUX, "/proc is Linux only")
     def test_wait_breaks_zombie_lock(self):
