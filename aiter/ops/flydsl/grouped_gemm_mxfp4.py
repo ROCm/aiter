@@ -113,6 +113,10 @@ def resolve_persistent_workers(stage: int, persistent_workers: int) -> int:
 _BIAS_MODE = {torch.bfloat16: 1, torch.float32: 2, torch.float16: 3}
 
 
+# Decode batches the tp_gather GEMM1 serves (8 route ids a lane, one wave).
+_TP_GATHER_MAX_TOKENS = 64
+
+
 def _tp_gather_args(tp_gather, block_threads: int):
     """``(spec, pointer args)`` of a ``tp_gather`` launch (GEMM1 re-derives the
     TP route and gathers token-major MXFP4 rows; see
@@ -502,24 +506,31 @@ def flydsl_grouped_gemm_a8w4_masked(
             raise ValueError("tp_gather: no next-stage prefetch, As prologue, f16 out or bias")
         if not stage1_quant_out or quant_scale is None:
             raise ValueError("tp_gather is the quantized stage-1 GEMM")
-        tp_spec, tp_ptrs = _tp_gather_args(tp_gather, m_warp * n_warp * k_waves * 32)
-        if g2_prefetch is not None:
-            g2_geo = (int(g2_prefetch["N"]), int(g2_prefetch["K"]), (N + tile_n - 1) // tile_n)
-            g2_ptrs = (ptr_arg(g2_prefetch["w"]), ptr_arg(g2_prefetch["ws"]))
-        else:
-            g2_geo = (0, 0, 0)
-            g2_ptrs = (ptr_arg(None), ptr_arg(None))
-        if tp_plan is not None:
-            assert tp_plan.dtype == torch.int32 and tp_plan.is_contiguous()
-            assert tp_plan.numel() >= 8 + 8 * ((contiguous_m + tile_m - 1) // tile_m)
-        p1_spec = (k_waves, int(tile_order)) + g2_geo + (int(tp_plan is not None),)
+        if (
+            g2_prefetch is not None
+            or tp_plan is not None
+            or tp_gather.get("row_to_route") is not None
+        ):
+            raise ValueError("tp_gather on the TDM GEMM1: no g2_prefetch, tp_plan or row map")
+        ids = tp_gather["topk_ids"]
+        rows = tp_gather["topids_to_rows"]
+        masked_m = tp_gather["masked_m"]
+        tokens, topk = ids.shape
+        if topk != 4 or not 1 <= tokens <= _TP_GATHER_MAX_TOKENS:
+            raise ValueError(f"tp_gather: top-4 and 1..{_TP_GATHER_MAX_TOKENS} tokens")
+        assert ids.dtype == torch.int32 and ids.is_contiguous()
+        assert rows.dtype == torch.int32 and rows.is_contiguous() and rows.numel() == ids.numel()
+        assert masked_m.dtype == torch.int32 and masked_m.numel() == n_experts
+        assert m_tile_map.dtype == torch.int32 and m_tile_map.numel() >= n_experts
+        assert a.shape[-2] >= tokens and a.shape[-1] * 2 == K and a.is_contiguous()
+        assert a_scales.shape[-2] >= tokens and a_scales.shape[-1] == K // 32
+        assert a_scales.is_contiguous()
         tpg_spec = (
-            K, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, n_experts, stage1_act,
-            quant_wmma_rep, tdm_spec[3], tdm_spec[5], int(lds_soa_load_interleave), rolled_drain,
-        ) + tp_spec[1:] + p1_spec
-        lite = int(tp_gather.get("lite", 0) or 0)
-        if tp_plan is not None:
-            lite = 0  # the router's plan replaces the derived route
+            N, K, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, n_experts,
+            stage1_act, quant_wmma_rep, tdm_spec[3], tdm_spec[5],
+            int(lds_soa_load_interleave), rolled_drain, k_waves, moe_spec[0],
+            moe_spec[6], moe_spec[7], _TP_GATHER_MAX_TOKENS, int(tp_gather["align"]),
+        )
         _run_compiled(
             launch_gemm_a8w4_tdm_tpg,
             ptr_arg(out, out_dtype),
@@ -529,33 +540,22 @@ def flydsl_grouped_gemm_a8w4_masked(
             ptr_arg(w_scales, fx.Int32),
             contiguous_m,
             stream,
-            N,
-            K,
-            tile_m,
-            tile_n,
-            tile_k,
-            m_warp,
-            n_warp,
-            num_buffers,
-            ptr_arg(m_tile_map),
+            *tpg_spec[:8],  # N .. num_buffers
+            ptr_arg(m_tile_map),  # psum, written
             n_experts,
             stage1_act,
             float(swiglu_limit),
             quant_wmma_rep,
             ptr_arg(quant_scale_tensor),
-            tdm_spec[3],
-            tdm_spec[5],
-            int(lds_soa_load_interleave),
-            rolled_drain,
+            *tpg_spec[11:15],  # waves per tensor .. rolled_drain
             float(situ_beta),
             float(situ_linear_beta),
-            *tp_spec[1:],
-            *tp_ptrs,
-            *p1_spec,
-            *g2_ptrs,
-            ptr_arg(tp_plan),
-            lite,
-            specialization_key=("tpg", tpg_spec) + ((lite,) if lite else ()),
+            *tpg_spec[15:],  # k_waves .. align
+            ptr_arg(ids),
+            ptr_arg(rows),
+            ptr_arg(masked_m),
+            int(tokens),
+            specialization_key=("tpg", tpg_spec),
         )
         return out
     if g2_prefetch is not None or tp_plan is not None:

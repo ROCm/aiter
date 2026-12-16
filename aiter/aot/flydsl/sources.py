@@ -386,6 +386,9 @@ AOT_CACHES = {
             "kernels/mega_moe_gfx1250/tdm_gather_shim.py",
             "kernels/mega_moe_gfx1250/types.py",
             "kernels/quant_utils.py",
+            # tp_gather route (launch_gemm_a8w4_tdm_tpg)
+            "kernels/topk/topk_common.py",
+            "kernels/dpp_utils.py",
             "../../utility/mx_types.py",
         ),
         "env": (

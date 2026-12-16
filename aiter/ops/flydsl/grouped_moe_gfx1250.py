@@ -363,12 +363,18 @@ def router_quant_rows_buffers(
     quant at this batch, or AITER_MOE_ROUTER_QUANT_ROWS=0). ``mxfp8`` None:
     also the MXFP8 copy when a shared expert fold is pending
     (``moe_shared_expert_fold``), sized for the fold's row capacity."""
-    # The tp_gather / shared-fold GEMM builds were not ported onto main's
-    # mxfp4_preshuffle_gfx1250_tdm kernel: never taken.
-    return None
+    # The tp_gather GEMM1 is ported onto mxfp4_preshuffle_gfx1250_tdm for
+    # decode batches of at most _TP_GATHER_MAX_TOKENS (launch_gemm_a8w4_tdm_tpg);
+    # the shared-fold build is not (_take_shared_fold), so no MXFP8 copy.
+    from aiter.ops.flydsl.grouped_gemm_mxfp4 import _TP_GATHER_MAX_TOKENS
+
+    if mxfp8 is None:
+        mxfp8 = False
     if (
         not _router_rows_enabled()
         or int(topk) != 4
+        or int(tokens) > _TP_GATHER_MAX_TOKENS
+        or mxfp8
         or not _router_rows_eligible(int(tokens), int(topk))
         or int(tokens) * int(topk) > _FUSE_TP_ROUTE_QUANT_MAX_NUMEL
         or not _fuse_tp_route_quant_enabled()
@@ -405,9 +411,6 @@ def moe_router_quant_rows(topk_ids: torch.Tensor, rows: MoeRouterQuantRows):
 
 
 def _take_router_rows(topk_ids, token_num, model_dim) -> MoeRouterQuantRows | None:
-    # The tp_gather / shared-fold GEMM builds were not ported onto main's
-    # mxfp4_preshuffle_gfx1250_tdm kernel: never taken.
-    return None
     held = getattr(_ROUTER_ROWS_TLS, "value", None)
     if held is None or not _router_rows_enabled():
         return None
@@ -1271,7 +1274,10 @@ def _grouped_a8w4_tdm_moe(
 
     import torch
 
-    from aiter.ops.flydsl.grouped_gemm_mxfp4 import flydsl_grouped_gemm_a8w4_masked
+    from aiter.ops.flydsl.grouped_gemm_mxfp4 import (
+        _TP_GATHER_MAX_TOKENS,
+        flydsl_grouped_gemm_a8w4_masked,
+    )
     from aiter.ops.flydsl.moe_kernels import (
         flydsl_moe_fused_ep_route_quant_compact,
         flydsl_moe_fused_quant_preshuffle,
@@ -1965,6 +1971,14 @@ def _grouped_a8w4_tdm_moe(
         and _align_m % int(tile_m) == 0
         and not _as_bool(env_once("AITER_TDM_NEXT_STAGE_PREFETCH"), bool(next_stage_prefetch))
         and not _as_bool(env_once("AITER_FLYDSL_DISABLE_GEMM1_REQUANT"), False)
+        # the tp_gather TDM GEMM1 (launch_gemm_a8w4_tdm_tpg): one 16-row tile
+        # an expert slice, 8 route ids a lane, E a multiple of 32
+        and int(tile_m) == 16
+        and int(token_num) <= _TP_GATHER_MAX_TOKENS
+        and int(E) % 32 == 0
+        and int(E) <= 256
+        and model_dim % 128 == 0
+        and _fold is None
     ):
         if _router_rows_eligible(token_num, topk):
             _tp_rows = _take_router_rows(topk_ids, token_num, model_dim)
@@ -2061,25 +2075,10 @@ def _grouped_a8w4_tdm_moe(
             _tp_gather["lite"] = _lite
         a1_payload = _tp_rows.xq
         a1_scale = _tp_rows.xs
-        # P2: the router also wrote a routing plan + psum / masked_m /
-        # topids_to_rows (moe_router_plan); GEMM1 reads its record instead of
-        # re-deriving the route. Taken only for tile_m 16 (one m-tile an
-        # expert at <= 16 rows, the plan's record shape).
-        _plan = _take_router_plan(topk_ids, int(E), int(tile_m), contiguous_m)
-        if _plan is not None:
-            psum, _masked_m, topids_to_rows = _plan.psum, _plan.masked_m, _plan.topids_to_rows
-            _tp_gather["topids_to_rows"] = topids_to_rows
-            _tp_gather["masked_m"] = _masked_m
+        # The TDM tp_gather GEMM1 derives the route itself: the router's
+        # routing plan (moe_router_plan, P2) and the GEMM2 weight prefetch of
+        # the old build are not ported onto it.
         _p1_kw1 = {"tile_order": int(tile_order1)}
-        if _plan is not None:
-            _p1_kw1["tp_plan"] = _plan.plan
-        if int(g2_prefetch) and two_inter % int(tile_n) == 0:
-            _p1_kw1["g2_prefetch"] = {
-                "w": _grouped_weight_uint8(w2),
-                "ws": w2_scale.reshape(-1).view(torch.int32),
-                "N": int(model_dim),
-                "K": int(inter_dim),
-            }
     elif _compact and _prequantized:
         a1_payload = hidden_states[:contiguous_m].reshape(1, contiguous_m, _src_width)
         a1_scale = src_a1_scale

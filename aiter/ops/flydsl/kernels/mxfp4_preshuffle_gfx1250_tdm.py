@@ -19,7 +19,7 @@ from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
 from aiter.ops.flydsl.aot_launch import bind_aot
 from aiter.utility.mx_types import MxDtypeInt as MxDtype
 
-from .buffer_ops import buffer_store, create_buffer_resource_from_addr
+from .buffer_ops import buffer_load, buffer_store, create_buffer_resource_from_addr
 from .gemm_common_gfx1250 import (
     INST_PREFETCH,
     batched_silu_swiglu,
@@ -55,6 +55,7 @@ from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 )
+from .topk.topk_common import _warp_inclusive_prefix_i32
 
 # Optional shared-down pointers must have a JIT-compatible default.
 _NULL_SHARED_PTR = flyc.from_c_void_p(fx.Uint8, 0)
@@ -269,6 +270,9 @@ def build_gemm_a8w4_tdm_task(
     out_preshuffled=None,
     mma_m_groups=0,
     inline_task=False,
+    tp_gather=0,
+    tp_max_tokens=64,
+    tp_align=16,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -334,6 +338,27 @@ def build_gemm_a8w4_tdm_task(
       under the next tile's mainloop. The next tile's epilogue waits for them
       before it restages C; the caller must drain tensorcnt before it counts
       the scatter as done or exits.
+
+    ``tp_gather`` (decode GEMM1 of the TP grouped MoE, MXFP4 A; built by
+    ``launch_gemm_a8w4_tdm_tpg``): no route / quant launch runs before this
+    one. ``arg_a`` / ``arg_scale_a`` are the router's token-major MXFP4 rows
+    ``[T, K/2]`` and E8M0 ``[T, K/32]`` (``flydsl_moe_router_topk(quant_rows=
+    ...)``), the same bytes the A1 quant writes per routed row, and
+    ``arg_m_tile_map`` receives ``psum``. Every hardware wave re-derives the
+    TP route of the A1 launch (``moe_fused_route_quant_scatter._emit_tp_route``)
+    from the ``T * 4`` ids alone, in a wave-private LDS table, with no
+    barrier: per-expert counts, 16-aligned exclusive starts, rows within an
+    expert in route order (``t * 4 + k``), ``psum = start + count``. The
+    tile's expert and valid rows follow as from ``psum``; its A rows and
+    their scales are then loaded by TDM gather (16-bit row indices = token
+    ids, invalid rows past ``T`` so the hardware drops them) into the very
+    LDS layout of the contiguous A TDM load (row pitch ``tile_k/2 + 16``) and
+    of ``row_major_ascale``. The WMMA operands and so the GEMM1 bytes are
+    those of the A1-fed launch. Each owner wave issues one gather per job and
+    stage, as many TDM ops as the tiled loads, so the pipeline's tensorcnt
+    fences are unchanged. Hardware wave 0 of the first N tile writes its
+    rows' ``topids_to_rows``; that of tile (0, 0) also ``masked_m`` / ``psum``
+    and ``-1`` for out-of-range ids. ``tp_max_tokens`` (<= 64) bounds T.
     """
     task_inline = bool(persistent_workers or inline_task)
     # gfx1250-strict (MI450 A0 errata) has no wmma-f4-insts, so the fp4 body's
@@ -734,6 +759,48 @@ def build_gemm_a8w4_tdm_task(
         C_OFF = ARENA_B - C_STORE_B
         GROUP_ARENA_B = ceildiv(max(ARENA_B, K_PARTIAL_B), 512) * 512
 
+    # tp_gather: wave-private route tables past every group's arena, so no
+    # pipeline stage or C staging ever overlaps them. Per hardware wave:
+    # TP_E_PAD count / psum dwords (index n_experts: the sink of invalid ids),
+    # TP_E_PAD start dwords, 16 row-token dwords.
+    TP_ROUTE_OFF = 0
+    TP_ROUTE_B = 0
+    TP_E_PAD = 0
+    TP_W_DW = 0
+    TP_SLOTS = 0
+    TP_EPL = 0
+    if tp_gather:
+        if not (a_is_fp4 and not a_preshuffled and row_major_ascale):
+            raise ValueError("tp_gather: MXFP4 token rows, row-major LDS A scales")
+        if not (stage1_act and stage1_quant_out):
+            raise ValueError("tp_gather is the quantized stage-1 GEMM")
+        if persistent_workers or explicit_tile or inline_task or lds_base is not None:
+            raise ValueError("tp_gather needs the plain one-tile-per-workgroup grid")
+        if cluster_m != 1 or cluster_n != 1:
+            raise ValueError("tp_gather runs unclustered")
+        if enable_ep_scatter or tdm_as_in_prologue or m_align or next_stage_on:
+            raise ValueError("tp_gather: no EP scatter, As prologue, m_align or carry")
+        if tile_meta is not None or a_ready is not None or item_hooks is not None:
+            raise ValueError("tp_gather: no S1F hooks")
+        if direct_expert_map or packed_expert_map or reuse_resident_b:
+            raise ValueError("tp_gather derives the tile's expert itself")
+        if a_row_stride_bytes or a_scale_row_stride_bytes:
+            raise ValueError("tp_gather reads dense token rows")
+        if not (tile_m <= 32 or num_buffers <= 2) or HAS_K_TAIL or K % WMMA_K:
+            raise ValueError("tp_gather: post-compute pipeline on whole k-tiles")
+        if tile_m != 16 or n_experts % WAVE or n_experts > 256:
+            raise ValueError("tp_gather: tile_m 16, experts a multiple of 32, <= 256")
+        if tp_align < tile_m or tp_align % tile_m:
+            raise ValueError("tp_gather: the expert row alignment must be a multiple of tile_m")
+        if not 1 <= tp_max_tokens <= 64:
+            raise ValueError("tp_gather: at most 64 tokens (8 ids a lane)")
+        TP_EPL = n_experts // WAVE
+        TP_SLOTS = ceildiv(tp_max_tokens * 4, WAVE)
+        TP_E_PAD = n_experts + 4
+        TP_W_DW = 2 * TP_E_PAD + 20  # + 16 row tokens, a sink dword, padding
+        TP_ROUTE_OFF = ceildiv(GROUP_ARENA_B * k_waves if k_waves > 1 else ARENA_B, 16) * 16
+        TP_ROUTE_B = (block // WAVE) * TP_W_DW * 4
+
     # Quant epilogue compile-time constants.
     QUANT_ROWS_PER_TILE = quant_wmma_rep * 16
     # Each wn subtile produces 8 output cols (4 per kgrp) after silu/swiglu;
@@ -822,6 +889,7 @@ def build_gemm_a8w4_tdm_task(
         f"{_direct_expert_map}{_malign}{_kwaves}{_cpol}"
         f"{'_dew' if defer_ep_wait else ''}"
         f"{'_ipf' if INST_PREFETCH else ''}"
+        f"{f'_tpg{tp_max_tokens}a{tp_align}' if tp_gather else ''}"
     )
 
     # Compile the static path directly, preserving its launch ABI and the
@@ -837,6 +905,9 @@ def build_gemm_a8w4_tdm_task(
     # The direct expert map is a kernel argument only when it is read, so the
     # default kernel ABI (and its preloaded kernarg prefix) is unchanged.
     expert_map_arg_type = fx.Pointer if direct_expert_map else Constexpr[int]
+    # tp_gather's route arguments, likewise only in its own ABI.
+    tp_ptr_arg_type = fx.Pointer if tp_gather else Constexpr[int]
+    tp_i32_arg_type = fx.Int32 if tp_gather else Constexpr[int]
     # N is compiled in for the grouped launcher; the S1F stage-1 kernel
     # (explicit_tile) passes a traced width, as on main.
     n_arg_type = fx.Int32 if explicit_tile else Constexpr[int]
@@ -865,6 +936,10 @@ def build_gemm_a8w4_tdm_task(
         schedule_rows: task_index_type,
         needs_persistent_fence: task_flag_type = 0,
         arg_m_expert_tile_map: expert_map_arg_type = 0,
+        arg_tp_ids: tp_ptr_arg_type = 0,
+        arg_tp_rows: tp_ptr_arg_type = 0,
+        arg_tp_masked_m: tp_ptr_arg_type = 0,
+        i32_tp_tokens: tp_i32_arg_type = 0,
     ):
         # A persistent task runs inside a kernel that has already prefetched.
         if const_expr(INST_PREFETCH and not task_inline):
@@ -945,6 +1020,10 @@ def build_gemm_a8w4_tdm_task(
             # (expert, valid rows); no psum read on the item's critical path.
             has_work = True
             expert = fx.Int32(tile_meta[0][0])
+        elif const_expr(tp_gather):
+            # Set by the route below (psum is this launch's output).
+            has_work = blk_m < 0
+            expert = blk_m * 0 + n_experts
         else:
             valid_rows = tile_map[n_experts - 1]
             has_work = blk_m < valid_rows
@@ -1031,6 +1110,8 @@ def build_gemm_a8w4_tdm_task(
             # min(tile_m, end - blk_m): every use compares a row < tile_m with
             # it or clamps a TDM extent to the tile, so the clip is exact.
             mn_oob = fx.Int32(tile_meta[0][1])
+        elif const_expr(tp_gather):
+            mn_oob = blk_m * 0  # set by the route below
         elif const_expr(direct_expert_map and packed_expert_map):
             mn_oob = expert_end - blk_m
         else:
@@ -1083,8 +1164,12 @@ def build_gemm_a8w4_tdm_task(
                 else fx.SharedAllocator(static=True)
             )
             base_ptr = _smem.allocate(
-                GROUP_ARENA_B * k_waves if k_waves > 1 else ARENA_B
+                (TP_ROUTE_OFF + TP_ROUTE_B)
+                if tp_gather
+                else (GROUP_ARENA_B * k_waves if k_waves > 1 else ARENA_B)
             )._ptr
+            if const_expr(tp_gather):
+                tp_lds0 = fx.Int32(fx.ptrtoint(base_ptr))
             if const_expr(k_waves > 1):
                 # Rebuild the pointer so the group offset keeps its 16-B alignment;
                 # plain pointer arithmetic drops it, which the bf16 epilogue rejects.
@@ -1129,6 +1214,139 @@ def build_gemm_a8w4_tdm_task(
         def lds_store_b16(lds_base_idx, byte_offset, data):
             addr = fx.Int32(lds_base_idx) + fx.Int32(byte_offset)
             fx.ptr_store(fx.Int16(data), fx.inttoptr(i16_lds_ptr_ty, addr))
+
+        tp_tok = []
+        if const_expr(tp_gather):
+            # The A1 launch's TP route, re-derived by every hardware wave in its
+            # own LDS table (see the docstring); straight-line code, no barrier.
+            tp_p32 = fx.PointerType.get(
+                elem_ty=fx.Int32.ir_type, address_space=fx.AddressSpace.Shared, alignment=4
+            )
+
+            def tp_lds(byte_addr):
+                return fx.inttoptr(tp_p32, fx.Int32(byte_addr))
+
+            tp_hw = rocdl.readfirstlane(T.i32, tid // WAVE)
+            tp_wb = tp_lds0 + TP_ROUTE_OFF + fx.Int32(tp_hw) * (TP_W_DW * 4)
+            TP_PS = 0  # counts, then psum (start + count)
+            TP_ST = TP_E_PAD * 4  # 16-aligned exclusive starts
+            TP_RT = 2 * TP_E_PAD * 4  # the tile's row tokens
+            tp_routes = fx.Int32(i32_tp_tokens) * 4
+            tp_ids_rsrc = create_buffer_resource_from_addr(
+                fx.ptrtoint(arg_tp_ids),
+                num_records_bytes=(fx.Int64(tp_routes) * fx.Int64(4)).ir_value(),
+            )
+            tp_rows_rsrc = create_buffer_resource_from_addr(
+                fx.ptrtoint(arg_tp_rows),
+                num_records_bytes=(fx.Int64(tp_routes) * fx.Int64(4)).ir_value(),
+            )
+            tp_mm_rsrc = create_buffer_resource_from_addr(
+                fx.ptrtoint(arg_tp_masked_m),
+                num_records_bytes=n_experts * 4,
+            )
+            tp_psum_rsrc = create_buffer_resource_from_addr(
+                fx.ptrtoint(arg_m_tile_map),
+                num_records_bytes=n_experts * 4,
+            )
+            # Lane L holds routes L * TP_SLOTS + j: route order is (lane, j).
+            # T * 4 is a multiple of 4, so a dword4 is wholly in or out.
+            tp_id = []
+            for h in range_constexpr(TP_SLOTS // 4):
+                v4 = Vec(
+                    buffer_load(tp_ids_rsrc, lane * TP_SLOTS + 4 * h, vec_width=4, dtype=T.i32)
+                )
+                tp_id += [fx.Int32(v4[i]) for i in range_constexpr(4)]
+            tp_r = [lane * TP_SLOTS + j for j in range_constexpr(TP_SLOTS)]
+            tp_in = [tp_r[j] < tp_routes for j in range_constexpr(TP_SLOTS)]
+            tp_ok = [
+                tp_in[j] & (tp_id[j] >= 0) & (tp_id[j] < n_experts) for j in range_constexpr(TP_SLOTS)
+            ]
+            for q in range_constexpr(TP_EPL):
+                fx.ptr_store(fx.Int32(0), tp_lds(tp_wb + TP_PS + (lane * TP_EPL + q) * 4))
+            for j in range_constexpr(TP_SLOTS):
+                fx.atomic_add(
+                    tp_lds(tp_wb + TP_PS + tp_ok[j].select(tp_id[j], 0) * 4),
+                    tp_ok[j].select(fx.Int32(1), fx.Int32(0)),
+                    syncscope="workgroup",
+                )
+            # Lane L owns experts L * TP_EPL + q.
+            tp_cnt = [
+                fx.Int32(fx.ptr_load(tp_lds(tp_wb + TP_PS + (lane * TP_EPL + q) * 4)))
+                for q in range_constexpr(TP_EPL)
+            ]
+            tp_al = [(c + (tp_align - 1)) // tp_align * tp_align for c in tp_cnt]
+            tp_lsum = tp_al[0]
+            for q in range_constexpr(1, TP_EPL):
+                tp_lsum = tp_lsum + tp_al[q]
+            tp_run = _warp_inclusive_prefix_i32(tp_lsum, lane, WAVE) - tp_lsum
+            tp_psum = []
+            tp_hits = fx.Int32(0)
+            for q in range_constexpr(TP_EPL):
+                fx.ptr_store(tp_run, tp_lds(tp_wb + TP_ST + (lane * TP_EPL + q) * 4))
+                tp_psum.append(tp_run + tp_cnt[q])
+                fx.ptr_store(tp_psum[q], tp_lds(tp_wb + TP_PS + (lane * TP_EPL + q) * 4))
+                tp_hits = tp_hits + (tp_psum[q] <= blk_m).select(1, 0)
+                tp_run = tp_run + tp_al[q]
+            # The tile's expert as the psum lookup finds it: the experts whose
+            # rows end at or before blk_m.
+            for sh in range_constexpr(int.bit_length(WAVE) - 1):
+                tp_hits = tp_hits + tp_hits.shuffle_xor(fx.Int32(1 << sh), fx.Int32(WAVE))
+            expert = fx.Int32(rocdl.readfirstlane(T.i32, tp_hits))
+            tp_xs = (expert < n_experts).select(expert, n_experts - 1)
+            tp_x_start = fx.Int32(
+                rocdl.readfirstlane(T.i32, fx.ptr_load(tp_lds(tp_wb + TP_ST + tp_xs * 4)))
+            )
+            tp_x_end = fx.Int32(
+                rocdl.readfirstlane(T.i32, fx.ptr_load(tp_lds(tp_wb + TP_PS + tp_xs * 4)))
+            )
+            tp_valid_rows = fx.Int32(
+                rocdl.readfirstlane(
+                    T.i32, fx.ptr_load(tp_lds(tp_wb + TP_PS + (n_experts - 1) * 4))
+                )
+            )
+            has_work = blk_m < tp_valid_rows
+            mn_oob = tp_x_end - blk_m
+            eb64 = fx.Int64(expert)
+            sb_batch_off = eb64 * (N_SUPERS * K4)
+            # Tile writers: hardware wave 0 of the first N tile writes its rows'
+            # topids_to_rows; that of tile (0, 0) psum / masked_m / dropped ids.
+            tp_row_writer = (blk_n == 0) & (fx.Int32(tp_hw) == 0)
+            tp_all_writer = tp_row_writer & (blk_m == 0)
+            for q in range_constexpr(TP_EPL):
+                buffer_store(tp_cnt[q], tp_mm_rsrc, lane * TP_EPL + q, mask=tp_all_writer)
+                buffer_store(tp_psum[q], tp_psum_rsrc, lane * TP_EPL + q, mask=tp_all_writer)
+            # Row tokens: padding rows keep an index past T, which the gather drops.
+            fx.ptr_store(fx.Int32(0xFFFF), tp_lds(tp_wb + TP_RT + lane16 * 4))
+            tp_m = [tp_ok[j] & (tp_id[j] == expert) for j in range_constexpr(TP_SLOTS)]
+            tp_mine = fx.Int32(0)
+            for j in range_constexpr(TP_SLOTS):
+                tp_mine = tp_mine + tp_m[j].select(1, 0)
+            tp_rank = _warp_inclusive_prefix_i32(tp_mine, lane, WAVE) - tp_mine
+            tp_first = blk_m - tp_x_start
+            for j in range_constexpr(TP_SLOTS):
+                tp_rel = tp_rank - tp_first
+                tp_here = tp_m[j] & (tp_rel >= 0) & (tp_rel < tile_m)
+                # Off-tile routes store to the sink dword past the row tokens.
+                fx.ptr_store(
+                    tp_r[j] // 4,
+                    tp_lds(tp_wb + TP_RT + tp_here.select(tp_rel, tile_m) * 4),
+                )
+                buffer_store(
+                    tp_x_start + tp_rank, tp_rows_rsrc, tp_r[j], mask=tp_here & tp_row_writer
+                )
+                buffer_store(
+                    fx.Int32(-1),
+                    tp_rows_rsrc,
+                    tp_r[j],
+                    mask=tp_in[j]
+                    & ((tp_id[j] < 0) | (tp_id[j] >= n_experts))
+                    & tp_all_writer,
+                )
+                tp_rank = tp_rank + tp_m[j].select(1, 0)
+            tp_tv = fx.Int32(fx.ptr_load(tp_lds(tp_wb + TP_RT + lane16 * 4)))
+            tp_tok = [
+                fx.Int32(rocdl.readlane(T.i32, tp_tv, r)) for r in range_constexpr(tile_m)
+            ]
 
         def tiled_store(gt, tile, lds_ptr, lds_row, cache_modifier=0):
             atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
@@ -1215,7 +1433,8 @@ def build_gemm_a8w4_tdm_task(
         Job = namedtuple(
             "Job",
             "atom blk on_i32 lds_off lds_stage lds_row inner outer waves nw "
-            "keep_resident",
+            "keep_resident gather",
+            defaults=(None,),
         )
         jobs = []
         as_prologue_jobs = []
@@ -1317,7 +1536,123 @@ def build_gemm_a8w4_tdm_task(
                 )
             )
 
-        if const_expr(a_preshuffled):
+        def tp_gather_job(wv, lds_off, lds_stage, lds_row, g_addr, row_bytes, elem_bytes, g_row, pad):
+            """A tp_gather TDM gather job: owner ``o`` of ``wv`` loads tile rows
+            ``o * rpo ..`` (token ids ``tp_tok``) of k-tile ``kt`` into stage
+            ``s``, ``row_bytes`` a row at an LDS pitch of ``lds_row`` bytes."""
+            nw = len(wv)
+            rpo = tile_m // nw
+            assert rpo * nw == tile_m and rpo <= 16
+            row_el = row_bytes // elem_bytes
+            g1_s0 = {1: 0, 2: 1, 4: 2, 8: 3}[elem_bytes] << 16
+            if pad:
+                pad_dw = (lds_row - row_bytes) // 4
+                int_dw = row_bytes // 4
+                assert int_dw & (int_dw - 1) == 0 and pad_dw >= 1
+                g1_s0 |= (1 << 20) | ((int_dw.bit_length() - 2) << 22) | ((pad_dw - 1) << 25)
+            else:
+                assert lds_row == row_bytes
+            k_base = k_group * K_TILES if const_expr(k_waves > 1) else 0
+
+            def gather(s, kt, owner):
+                idx = []
+                for r in range_constexpr(rpo):
+                    v = tp_tok[r]
+                    for o in range_constexpr(1, nw):
+                        v = (owner == o).select(tp_tok[o * rpo + r], v)
+                    idx.append(v)
+                idx += [fx.Int32(0)] * (16 - rpo)
+                lds_addr = (
+                    fx.Int32(fx.ptrtoint(base_ptr))
+                    + lds_off
+                    + fx.Int32(s) * lds_stage
+                    + owner * (rpo * lds_row)
+                )
+                gaddr = g_addr + fx.Int64(fx.Int32(kt) + k_base) * fx.Int64(row_bytes)
+                g0 = Vec.from_elements(
+                    [
+                        fx.Int32(0x80000001),  # gather, 16-bit row indices
+                        fx.Int32(rocdl.readfirstlane(T.i32, lds_addr)),
+                        fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(gaddr))),
+                        fx.Int32(
+                            rocdl.readfirstlane(T.i32, fx.Int32(gaddr >> fx.Int64(32)))
+                        )
+                        | fx.Int32(-(1 << 31)),
+                    ],
+                    fx.Int32,
+                )
+                tok_n = fx.Int32(i32_tp_tokens)
+                g1 = Vec.from_elements(
+                    [
+                        fx.Int32(g1_s0),
+                        fx.Int32((row_el & 0xFFFF) << 16),
+                        fx.Int32((row_el >> 16) & 0xFFFF) | ((tok_n & 0xFFFF) << 16),
+                        ((tok_n >> 16) & 0xFFFF) | fx.Int32(row_el << 16),
+                        fx.Int32(rpo),
+                        fx.Int32(g_row),
+                        fx.Int32(0),
+                        fx.Int32(0),
+                    ],
+                    fx.Int32,
+                )
+                g2 = Vec.from_elements(
+                    [
+                        fx.Int32(
+                            rocdl.readfirstlane(
+                                T.i32,
+                                (idx[2 * w] & 0xFFFF) | ((idx[2 * w + 1] & 0xFFFF) << 16),
+                            )
+                        )
+                        for w in range_constexpr(4)
+                    ],
+                    fx.Int32,
+                )
+                g3 = Vec.from_elements(
+                    [
+                        fx.Int32(
+                            rocdl.readfirstlane(
+                                T.i32,
+                                (idx[8 + 2 * w] & 0xFFFF)
+                                | ((idx[8 + 2 * w + 1] & 0xFFFF) << 16),
+                            )
+                        )
+                        for w in range_constexpr(4)
+                    ],
+                    fx.Int32,
+                )
+                g4 = Vec.from_elements([fx.Int32(0)] * 8, fx.Int32)
+                rocdl.tensor_load_to_lds(
+                    g0.ir_value(),
+                    g1.ir_value(),
+                    g2.ir_value(),
+                    g3.ir_value(),
+                    g4.ir_value(),
+                    cache_policy=a_cache_modifier if a_cache_modifier else None,
+                )
+                # A branch must never directly follow a TDM issue.
+                rocdl.s_nop(0)
+
+            return Job(
+                None, None, False, lds_off, lds_stage, lds_row, row_bytes, tile_m,
+                wv, nw, False, gather,
+            )
+
+        if const_expr(tp_gather):
+            # The A rows by token id, into the A TDM load's padded LDS rows.
+            jobs.append(
+                tp_gather_job(
+                    waves[0],
+                    A_LDS_OFF,
+                    A_LDS_STAGE,
+                    A_LDS_ROW,
+                    fx.Int64(fx.ptrtoint(gA_base)),
+                    A_ROW_B,
+                    1,
+                    A_KROW,
+                    True,
+                )
+            )
+        elif const_expr(a_preshuffled):
             # One M16 group is contiguous across the K32 slabs in the packed
             # (M/16, K/128, 4, 16, 16-byte) A buffer.
             add_tdm_loads(
@@ -1371,7 +1706,22 @@ def build_gemm_a8w4_tdm_task(
             cache_modifier=tdm_b_th,
             keep_resident=True,
         )
-        if const_expr(row_major_ascale and tdm_as_in_prologue):
+        if const_expr(tp_gather):
+            # Their E8M0 dwords by token id, into the row-major LDS scales.
+            jobs.append(
+                tp_gather_job(
+                    waves[2],
+                    SA_LDS_OFF,
+                    SA_LDS_STAGE,
+                    SA_KDW * 4,
+                    fx.Int64(fx.ptrtoint(gSA_base)),
+                    SA_KDW * 4,
+                    4,
+                    K128,
+                    False,
+                )
+            )
+        elif const_expr(row_major_ascale and tdm_as_in_prologue):
             # The compact wire is row-major with a padded global row pitch.
             # Keep that layout in the resident LDS region too: each owner wave
             # brings in a slice of M rows across the complete K-scale range.
@@ -1472,6 +1822,13 @@ def build_gemm_a8w4_tdm_task(
             base_i8 = fx.recast_iter(p8_shared, base_ptr)
 
             def emit(j):
+                if const_expr(j.gather is not None):
+                    # tp_gather: this owner's rows of the tile, by token index.
+                    j.gather(s, kt, wave - j.waves[0])
+                else:
+                    emit_tiled(j)
+
+            def emit_tiled(j):
                 base = base_i32 if j.on_i32 else base_i8
                 dst = lds_view(
                     base + j.lds_off + s * j.lds_stage,
@@ -3629,6 +3986,136 @@ launch_gemm_a8w4_tdm.compile_hints["llvm_options"] = {
 # One launcher for every config: each launch passes its constexprs as the
 # specialization key (grouped_gemm_mxfp4).
 bind_aot(launch_gemm_a8w4_tdm, FlyDSLAotCache("grouped_gemm_a8w4_tdm_gfx1250"), ())
+
+
+@flyc.jit
+def launch_gemm_a8w4_tdm_tpg(
+    arg_c: fx.Pointer,
+    arg_a: fx.Pointer,
+    arg_b: fx.Pointer,
+    arg_scale_a: fx.Pointer,
+    arg_scale_b: fx.Pointer,
+    i32_m: fx.Int32,
+    stream: fx.Stream,
+    N: Constexpr[int],
+    K: Constexpr[int],
+    tile_m: Constexpr[int],
+    tile_n: Constexpr[int],
+    tile_k: Constexpr[int],
+    m_warp: Constexpr[int],
+    n_warp: Constexpr[int],
+    num_buffers: Constexpr[int],
+    arg_m_tile_map: fx.Pointer,
+    n_experts: Constexpr[int],
+    stage1_act: Constexpr[int],
+    f32_swiglu_limit: fx.Float32,
+    quant_wmma_rep: Constexpr[int],
+    arg_quant_scale: fx.Pointer,
+    num_waves_per_tensor_tdm: Constexpr[int],
+    tdm_b_th: Constexpr[int],
+    lds_soa_load_interleave: Constexpr[int],
+    rolled_drain: Constexpr[int],
+    f32_situ_beta: fx.Float32,
+    f32_situ_linear_beta: fx.Float32,
+    k_waves: Constexpr[int],
+    expert_tile_m: Constexpr[int],
+    ds_first_n: Constexpr[int],
+    mma_prio: Constexpr[int],
+    tp_max_tokens: Constexpr[int],
+    tp_align: Constexpr[int],
+    arg_tp_ids: fx.Pointer,
+    arg_tp_rows: fx.Pointer,
+    arg_tp_masked_m: fx.Pointer,
+    i32_tp_tokens: fx.Int32,
+):
+    """The decode GEMM1 of the TP grouped MoE on the router's token-major
+    MXFP4 rows (``build_gemm_a8w4_tdm_task(tp_gather=1)``): the plain
+    one-tile-per-workgroup grid of ``launch_gemm_a8w4_tdm`` with the same
+    tile body, its A / A-scale loads TDM gathers by token id. ``arg_a`` /
+    ``arg_scale_a``: ``[T, K/2]`` / ``[T, K/32]``; ``arg_m_tile_map`` gets
+    psum, ``arg_tp_rows`` topids_to_rows, ``arg_tp_masked_m`` masked_m."""
+    gemm_task, block, _kname, cluster_m, layout = build_gemm_a8w4_tdm_task(
+        K=K,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        tile_k=tile_k,
+        m_warp=m_warp,
+        n_warp=n_warp,
+        out_is_f16=0,
+        num_buffers=num_buffers,
+        a_is_fp4=1,
+        n_experts=n_experts,
+        stage1_act=stage1_act,
+        has_bias=0,
+        stage1_quant_out=1,
+        quant_wmma_rep=quant_wmma_rep,
+        cluster_n=1,
+        cluster_m=1,
+        next_stage_prefetch=0,
+        num_waves_per_tensor_tdm=num_waves_per_tensor_tdm,
+        tdm_as_in_prologue=0,
+        tdm_b_th=tdm_b_th,
+        enable_ep_scatter=0,
+        ep_arena_handle=0,
+        ep_combine_input_offset=0,
+        ep_slot_stride_bytes=0,
+        ep_destination_stride=0,
+        ep_world_size=0,
+        ep_quant_bits=0,
+        post_gemm2_rmsnorm=0,
+        row_major_ascale=1,
+        a_row_stride_bytes=0,
+        a_scale_row_stride_bytes=0,
+        lds_soa_load_interleave=lds_soa_load_interleave,
+        persistent_workers=0,
+        rolled_drain=rolled_drain,
+        a_preshuffled=0,
+        m_align=0,
+        k_waves=k_waves,
+        expert_tile_m=expert_tile_m,
+        direct_expert_map=0,
+        packed_expert_map=0,
+        persistent_contiguous_chunks=0,
+        reuse_resident_b=0,
+        defer_output_store_wait=0,
+        ds_first_n=ds_first_n,
+        mma_prio=mma_prio,
+        tp_gather=1,
+        tp_max_tokens=tp_max_tokens,
+        tp_align=tp_align,
+    )
+    m_tiles = ceildiv(i32_m, tile_m)
+    n_tiles = ceildiv(N, tile_n)
+    gemm_task(
+        arg_c,
+        arg_a,
+        arg_b,
+        arg_scale_a,
+        arg_scale_b,
+        arg_m_tile_map,
+        arg_c,
+        arg_quant_scale,
+        arg_c,
+        i32_m,
+        N,
+        f32_swiglu_limit,
+        f32_situ_beta,
+        f32_situ_linear_beta,
+        0,
+        0,
+        0,
+        0,
+        arg_tp_ids,
+        arg_tp_rows,
+        arg_tp_masked_m,
+        i32_tp_tokens,
+        value_attrs=layout["kernel_attrs"],
+    ).launch(grid=(m_tiles * n_tiles, 1, 1), block=(block, 1, 1), stream=stream)
+
+
+launch_gemm_a8w4_tdm_tpg.compile_hints["llvm_options"] = dict(
+    launch_gemm_a8w4_tdm.compile_hints["llvm_options"]
+)
 
 
 # The ep-scatter variant bakes this process's cco window handle
