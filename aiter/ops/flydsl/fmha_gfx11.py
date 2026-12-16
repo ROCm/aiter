@@ -35,7 +35,11 @@ from .fmha_kernels import (
     _storage_overlaps,
     _torch_dtype_to_str,
 )
-from .kernels.flash_attn_func_gfx11 import build_flash_attn_func_module_gfx11
+from .kernels.flash_attn_func_gfx11 import (
+    LDS_LIMIT_BYTES,
+    build_flash_attn_func_module_gfx11,
+    lds_bytes,
+)
 from .kernels.flash_attn_varlen_func_gfx11 import (
     build_flash_attn_varlen_func_module_gfx11,
 )
@@ -676,10 +680,16 @@ def gfx11_varlen_unsupported_reason(
             "masks keys at -1e30 in raw score units and applies the scale "
             "afterwards, so a smaller scale lets masked keys leak probability"
         )
-    if out is not None and not (
-        out.shape == q.shape and out.dtype == q.dtype and out.device == q.device
-    ):
-        return "out must have q's shape, dtype and device"
+    if out is not None:
+        if out.shape != q.shape or out.dtype != q.dtype or out.device != q.device:
+            return "out must have q's shape, dtype and device"
+        if _has_unsupported_internal_overlap(out):
+            return "out must not have internal overlap or unsupported striding"
+        # Other query blocks can still be reading K/V when this block writes O.
+        if any(
+            _storage_overlaps(out, t) for t in (q, k, v, cu_seqlens_q, cu_seqlens_k)
+        ):
+            return "out must not overlap an input"
     return None
 
 
@@ -811,7 +821,7 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
     1e-28."""
     if not (torch.is_tensor(qkv) and qkv.is_cuda) or num_heads < 1:
         return None
-    if qkv.dtype not in (torch.bfloat16, torch.float16):
+    if qkv.dim() == 0 or qkv.dtype not in (torch.bfloat16, torch.float16):
         return None
     total = qkv.shape[0]
     if qkv.dim() == 4:
@@ -833,10 +843,10 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
         inner_ok = qkv.stride(-1) == 1
     else:
         return None
-    if not inner_ok or head_dim % 16 != 0 or total < 1:
+    if not inner_ok or head_dim < 1 or head_dim % 16 != 0 or total < 1:
         return None
     tok = qkv.stride(0) if total > 1 else 3 * num_heads * head_dim
-    if tok % 8 != 0 or qkv.data_ptr() % 16 != 0:
+    if tok < num_heads * head_dim or tok % 8 != 0 or qkv.data_ptr() % 16 != 0:
         return None
     for t in (cos, sin):
         if (
@@ -877,14 +887,21 @@ def flash_attn_varlen_qkv_rope_fwd_gfx11(
         out.shape != (total, num_heads, head_dim)
         or out.dtype != qkv.dtype
         or out.device != qkv.device
+        or _has_unsupported_internal_overlap(out)
+        or any(_storage_overlaps(out, t) for t in (qkv, cos, sin, cu_seqlens))
     ):
         return None
     # Per-sequence buffer descriptors address with 32-bit byte offsets.
     if ((max_seqlen - 1) * tok + 3 * num_heads * head_dim) * 2 >= 2**31:
         return None
+    if ((max_seqlen - 1) * cos.stride(0) + head_dim // 2) * cos.element_size() >= 2**31:
+        return None
 
     batch = cu_seqlens.numel() - 1
     num_waves, block_n = _gfx11_varlen_rope_config(max_seqlen, num_heads, batch)
+    # The builder can disable double buffering, but one tile must fit.
+    if lds_bytes(head_dim, block_n, False) > LDS_LIMIT_BYTES:
+        return None
     head_group = None
     row = qkv.view(total, 3 * num_heads * head_dim) if qkv.dim() != 4 else None
     if row is None:

@@ -1807,6 +1807,9 @@ def test_flydsl_fmha_gfx11_varlen_rejects():
     q, k, v = _make_varlen_qkv(lens, lens, 4, 4, 64, torch.bfloat16)
     cu = _cu_seqlens(lens)
     assert fwd(q, k, v, cu, cu, 128, 128) is not None
+    for out in (q, k, v, torch.empty_like(q[:1]).expand_as(q)):
+        with pytest.raises(ValueError, match="overlap"):
+            fwd(q, k, v, cu, cu, 128, 128, out=out)
     # causal takes separate tables (bottom-right aligned mask)
     assert fwd(q, k, v, cu, cu.clone(), 128, 128, causal=True) is not None
     with pytest.raises(ValueError, match="int32"):
@@ -2054,6 +2057,12 @@ def test_flydsl_fmha_gfx11_varlen_qkv_rope_falls_through():
     _, qkv, cos, sin = _rope_inputs(lens, 4, 64, torch.bfloat16, torch.bfloat16, "s_w")
     cu = _cu_seqlens(lens)
     assert fwd(qkv, 4, cos, sin, cu, 128) is not None
+    alias = qkv.flatten()[: sum(lens) * 4 * 64].view(sum(lens), 4, 64)
+    assert fwd(qkv, 4, cos, sin, cu, 128, out=alias) is None
+    assert fwd(qkv[:1].expand_as(qkv), 4, cos, sin, cu, 128) is None
+    # At this batch size the 64-key tile needs 70,656 bytes of LDS.
+    _, wide, c, s = _rope_inputs(lens, 4, 256, torch.bfloat16, torch.bfloat16, "s_w")
+    assert fwd(wide, 4, c, s, cu, 128) is None
     assert fwd(qkv, 4, cos, sin, cu.to(torch.int64), 128) is None
     assert (
         fwd(qkv, 4, cos[:, :16].contiguous(), sin[:, :16].contiguous(), cu, 128) is None

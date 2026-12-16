@@ -615,7 +615,7 @@ def flydsl_flash_attn_varlen_func(
     ``cu_seqlens_k`` (flash-attn's varlen convention), bf16 / f16,
     ``head_dim % 8 == 0``, GQA / MQA, bottom-right aligned causal mask (row r of
     a sequence sees keys up to ``r + seq_k - seq_q``), ``softmax_scale``,
-    ``out=`` and an optional fp32 LSE of ``[heads, total]``.
+    a non-overlapping ``out=`` and an optional fp32 LSE of ``[heads, total]``.
 
     An explicit entry point, like ``flydsl_flash_attn_func``: the caller picks
     it. aiter's generic ``flash_attn_varlen_func`` does not route to it
@@ -922,7 +922,8 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
     For ViT blocks such as the Qwen2.5-VL / Qwen3-VL vision attention: ``qkv`` is
     the qkv linear output, one row ``[q (H*D) | k (H*D) | v (H*D)]`` per packed
     token, as ``[total, 3*H*D]``, ``[total, 1, 3*H*D]`` or ``[total, 3, H, D]``
-    (inner dims contiguous, any row stride). Q and K are rotated with NeoX RoPE
+    (inner dims contiguous, 16-byte aligned rows at least H*D elements apart).
+    Q and K are rotated with NeoX RoPE
     over the whole head (``x[d] * cos[d] - x[d + D/2] * sin[d]``,
     ``x[d + D/2] * cos[d] + x[d] * sin[d]``) using ``cos`` / ``sin`` of shape
     ``[total, D/2]`` (bf16 or fp32, one row per token), then attend within each
@@ -932,7 +933,8 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
 
     Returns ``[total, H, D]`` (``out`` if given), or None when the call is not
     supported here, so the caller falls back to the unfused path. gfx110x /
-    gfx115x, bf16 / f16 qkv, ``head_dim % 16 == 0``.
+    gfx115x, bf16 / f16 qkv, ``head_dim % 16 == 0``. The selected K/V tile must
+    fit in LDS and ``out`` must not overlap itself or any input.
     """
     if not (torch.is_tensor(qkv) and qkv.is_cuda):
         return None
