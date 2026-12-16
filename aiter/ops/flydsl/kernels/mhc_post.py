@@ -5,11 +5,43 @@ from functools import cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr.typing import T
 
 
 @cache
 def build_post(mode: str, device: int, width: int, streams: int):
     """Specialize for the output layout and keep compiled handles device-local."""
+
+    @flyc.kernel
+    def mhc_post_vector(
+        output: fx.Tensor, hidden: fx.Tensor, residual: fx.Tensor,
+        post: fx.Tensor, combination: fx.Tensor,
+    ):
+        row = fx.block_idx.x
+        column = fx.block_idx.y * 256 + fx.thread_idx.x * 8
+        vector_type = T.vec(8, T.bf16)
+        value = fx.add_offset(fx.get_iter(hidden), row * width + column).load(vector_type)
+        inputs = []
+        for source in range_constexpr(streams):
+            offset = (row * streams + source) * width + column
+            vector = fx.add_offset(fx.get_iter(residual), offset).load(vector_type)
+            inputs.append(vector.to(fx.Float32))
+        for dest in range_constexpr(streams):
+            first = inputs[0] * combination[row, 0, dest]
+            factor = fx.Vector.filled(8, post[row, dest], fx.Float32)
+            mixed = fx.fma(value.to(fx.Float32), factor, first)
+            for source in range_constexpr(1, streams):
+                factor = fx.Vector.filled(8, combination[row, source, dest], fx.Float32)
+                mixed = fx.fma(inputs[source], factor, mixed)
+            rounded = []
+            for item in range_constexpr(8):
+                bits = mixed[item].bitcast(fx.Int32)
+                even = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
+                rounded.append(even.bitcast(fx.Float32).to(fx.BFloat16))
+            offset = (row * streams + dest) * width + column
+            fx.add_offset(fx.get_iter(output), offset).store(
+                fx.Vector.from_elements(rounded, fx.BFloat16)
+            )
 
     @flyc.kernel
     def mhc_post_flydsl(
@@ -57,8 +89,13 @@ def build_post(mode: str, device: int, width: int, streams: int):
         rows: fx.Int32,
         stream: fx.Stream,
     ):
-        mhc_post_flydsl(output, hidden, residual, post, combination, pre).launch(
-            grid=(rows, width // 256, 1), block=(256, 1, 1), stream=stream
-        )
+        if const_expr(mode == "post"):
+            mhc_post_vector(output, hidden, residual, post, combination).launch(
+                grid=(rows, width // 256, 1), block=(32, 1, 1), stream=stream
+            )
+        else:
+            mhc_post_flydsl(output, hidden, residual, post, combination, pre).launch(
+                grid=(rows, width // 256, 1), block=(256, 1, 1), stream=stream
+            )
 
     return launch
