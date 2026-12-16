@@ -789,6 +789,22 @@ namespace py = pybind11;
           py::arg("other"),                                                          \
           py::arg("out"),                                                            \
           py::arg("kernel"));                                                        \
+    m.def("lamportAllReduceRMSNormKernel",                                           \
+          &aiter::lamportAllReduceRMSNormKernel,                                     \
+          py::arg("_fa"),                                                            \
+          py::arg("numel"),                                                          \
+          py::arg("hidden"));                                                        \
+    m.def("lamportAllReduceRMSNorm",                                                 \
+          &aiter::lamportAllReduceRMSNorm,                                           \
+          py::arg("_fa"),                                                            \
+          py::arg("inp"),                                                            \
+          py::arg("residual"),                                                       \
+          py::arg("weight"),                                                         \
+          py::arg("eps"),                                                            \
+          py::arg("out"),                                                            \
+          py::arg("residual_out"),                                                   \
+          py::arg("kernel"),                                                         \
+          py::arg("gemma_norm") = false);                                            \
     m.def("register_input_buffer",                                                   \
           &aiter::register_input_buffer,                                             \
           py::arg("_fa"),                                                            \
