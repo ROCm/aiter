@@ -1410,6 +1410,10 @@ def _ensure_thd_kernel(
         # read in one cycle (experimental LLVM; off by default there). Its VGPR cost is
         # what _vgpr_tight pays for.
         "amdgpu-wmma-ram-bank-hint": True,
+        # No post-RA machine scheduler: the pre-RA schedule (ring stretches, tap
+        # placement) is what the kernel lays out by hand, and the post-RA pass only
+        # reshuffles it. Measured -0.9% to -3.9% on every 16k/64k shape, no regression.
+        "enable-post-misched": False,
         # "amdgpu-sched-strategy": "coexec",  # gfx1250 co-exec sched for warp specialization
     }
     _launch.compile_hints["waves_per_eu"] = 2
@@ -1539,6 +1543,10 @@ def _ensure_paged_kernel(
         # read in one cycle (experimental LLVM; off by default there). Its VGPR cost is
         # what _vgpr_tight pays for.
         "amdgpu-wmma-ram-bank-hint": True,
+        # No post-RA machine scheduler: the pre-RA schedule (ring stretches, tap
+        # placement) is what the kernel lays out by hand, and the post-RA pass only
+        # reshuffles it. Measured -0.9% to -3.9% on every 16k/64k shape, no regression.
+        "enable-post-misched": False,
         # "amdgpu-sched-strategy": "coexec",  # gfx1250 co-exec sched for warp specialization
     }
     _launch.compile_hints["waves_per_eu"] = 2
@@ -1659,6 +1667,10 @@ def _ensure_bshd_kernel(
         # read in one cycle (experimental LLVM; off by default there). Its VGPR cost is
         # what _vgpr_tight pays for.
         "amdgpu-wmma-ram-bank-hint": True,
+        # No post-RA machine scheduler: the pre-RA schedule (ring stretches, tap
+        # placement) is what the kernel lays out by hand, and the post-RA pass only
+        # reshuffles it. Measured -0.9% to -3.9% on every 16k/64k shape, no regression.
+        "enable-post-misched": False,
         # "amdgpu-sched-strategy": "coexec",  # gfx1250 co-exec sched for warp specialization
     }
     _launch.compile_hints["waves_per_eu"] = 2
