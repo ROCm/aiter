@@ -24,7 +24,8 @@ from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..policy import quant_remap
 from ..problem import ScaleSpec, scale_spec
-from .base import Cap
+from .base import Cap, Params
+from .defaults import TUNE_BLOCK_MS, default_stage1_params, tunable
 from .stage import Stage1, Stage2
 
 
@@ -144,7 +145,7 @@ def _cap(specs, weights=None):
         w1=weights,
         w2=weights,
         out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
-        activation=frozenset({"silu", "gelu"}),
+        activation=frozenset({"silu", "gelu", "swiglu", "gelutanh"}),
         gate_mode=frozenset({"separated"}),
         features=frozenset(
             {"ep_mask", "num_local_tokens", "doweight_stage1", "act_scales", "a1_scale"}
@@ -270,6 +271,108 @@ def ck_stage1_caps():
     return tuple(replace(cap, g1u1=frozenset({True})) for cap in ck_2stage_caps())
 
 
+def _ck_dtype(dtype):
+    """The codegen name of a dtype (legacy `dtype2str_dict`), for either fp8; None for
+    a dtype the codegen has no name for."""
+    if dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+        return "f8"
+    return {
+        dtypes.fp16: "f16",
+        dtypes.bf16: "b16",
+        dtypes.i8: "i8",
+        dtypes.fp4x2: "fp4x2",
+        torch.uint32: "i4",
+        torch.int4: "i4",
+    }.get(dtype)
+
+
+def ck_module_builds(p) -> bool:
+    """False where the CK module of the problem fails to build, so every plan with a
+    CK GEMM raises: 1x128 Swiglu (`gridwise_moe_gemm_blockscale` static-asserts on its
+    activation)."""
+    return not (p.quant_type == QuantType.per_1x128 and p.activation.kind == "swiglu")
+
+
+def _ck_tunable(p) -> bool:
+    """The problems the legacy CK generator lists instances for without raising:
+    per-1x32 only as fp4 x fp4 without Swiglu (fp8 x fp4 goes to CK-Tile), and the
+    activations the codegen maps (`ACT_OP_MAP`) where the module builds."""
+    from csrc.ck_gemm_moe_2stages_codegen.gemm_moe_ck2stages_common import (
+        ACT_OP_MAP,
+    )
+
+    if p.quant_type == QuantType.per_1x32 and not (
+        p.act_in.dtype == p.w1.dtype == dtypes.fp4x2 and p.activation.kind != "swiglu"
+    ):
+        return False
+    return p.activation.kind in ACT_OP_MAP and ck_module_builds(p)
+
+
+@functools.cache
+def _ck_instances(stage, arch, a, b, c, quant, act, doweight, splitk=False):
+    """`(name, MPerBlock)` of the CK instances the codegen builds for one call;
+    `splitk`: the 1x128 split-K stage 1 ones."""
+    from csrc.ck_gemm_moe_2stages_codegen.gemm_moe_ck2stages_common import (
+        get_gemm1_kernels_list,
+        get_gemm2_kernels_list,
+    )
+
+    if stage == 1:
+        _, kernels = get_gemm1_kernels_list(
+            a, b, c, False, quant, act, doweight, True, splitk=splitk, arch=arch
+        )
+    else:
+        _, kernels = get_gemm2_kernels_list(
+            a, b, c, False, quant, not doweight, True, arch=arch
+        )
+    return tuple((k.name, k.MPerBlock) for k in kernels.values())
+
+
+def ck_param_space(segment, p, stage):
+    names = tuple(_ck_dtype(d) for d in (p.act_in.dtype, p.w1.dtype, p.out_dtype))
+    if not (segment.accepts(p) and tunable(p) and _ck_tunable(p)) or None in names:
+        return ()
+    key = (
+        p.arch,
+        *names,
+        int(p.quant_type),
+        p.activation.kind,
+        "doweight_stage1" in p.features,
+    )
+    blockscale = p.quant_type == QuantType.per_1x128
+    nts = (False, True) if blockscale else (False,)
+    fields = {"ksplit": 0} if blockscale and stage == 1 else {}
+    plain = tuple(
+        Params(kernel=name, block_m=block_m, nt=nt, **fields)
+        for block_m in TUNE_BLOCK_MS
+        for name, m_per_block in _ck_instances(stage, *key)
+        if m_per_block == block_m
+        for nt in nts
+    )
+    # Split-K stage 1 applies the activation after the reduction, which
+    # `ck_moe_stage1` does for Silu and Gelu only, without the SiLU clamp.
+    if not (
+        blockscale
+        and stage == 1
+        and names[:2] == ("f8", "f8")
+        and p.activation.kind in ("silu", "gelu")
+        and normalize_swiglu_limit(p.activation.swiglu_limit) is None
+    ):
+        return plain
+    # Some candidates fail and the tuner drops them: the launcher rejects some
+    # splits for KPerBlock 256 (7168 / 8), pipeline v3 writes zeros (todo 5.67).
+    model_dim = p.shape.model_dim
+    ksplits = [k for k in range(2, 9) if model_dim % (128 * k) == 0]
+    return plain + tuple(
+        Params(kernel=name, block_m=block_m, nt=nt, ksplit=ksplit)
+        for block_m in TUNE_BLOCK_MS
+        for name, m_per_block in _ck_instances(1, *key, splitk=True)
+        if m_per_block == block_m
+        for ksplit in ksplits
+        for nt in nts
+    )
+
+
 class CkGemm1(Stage1):
     name = "ck.gemm1"
     prefixes = (kernel_names.CK2STAGES,)
@@ -319,6 +422,9 @@ class CkGemm1(Stage1):
     def produces(self, p, params):
         return Buf("inter", ScaleSpec(p.out_dtype))
 
+    def default_params(self, p):
+        return default_stage1_params(p)
+
     def build(self, p, params):
         return functools.partial(
             ck_moe_stage1,
@@ -329,6 +435,9 @@ class CkGemm1(Stage1):
             splitk=int(params.ksplit),
             use_non_temporal_load=params.nt,
         )
+
+    def param_space(self, p):
+        return ck_param_space(self, p, 1)
 
 
 class CkGemm2(Stage2):
@@ -351,6 +460,9 @@ class CkGemm2(Stage2):
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))
 
+    def default_params(self, p):
+        return Params(kernel="")
+
     def build(self, p, params):
         return functools.partial(
             aiter.ck_moe_stage2_fwd,
@@ -359,3 +471,6 @@ class CkGemm2(Stage2):
             quant_type=p.quant_type,
             use_non_temporal_load=params.nt,
         )
+
+    def param_space(self, p):
+        return ck_param_space(self, p, 2)
