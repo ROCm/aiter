@@ -490,14 +490,20 @@ def _ranges_csr(
 ):
     """The prefix and extend CSRs, as ``(ip_p, ix_p, ip_e, ix_e)``."""
     if mode in _V41_MODES:
-        ip_p, ix_p = _topk_csr(
-            n,
-            total_pages,
-            clustered=mode == "swa_clus",
-            device=device,
-            seed=seed * 2 + 1,
-        )
-        ip_e, ix_e = _swa_csr(n, total_tokens, device=device)
+        if total_pages == 0:
+            ip_p, ix_p = _window_csr(n, 0, device=device)
+        else:
+            ip_p, ix_p = _topk_csr(
+                n,
+                total_pages,
+                clustered=mode == "swa_clus",
+                device=device,
+                seed=seed * 2 + 1,
+            )
+        if total_tokens == 0:
+            ip_e, ix_e = _window_csr(n, 0, device=device)
+        else:
+            ip_e, ix_e = _swa_csr(n, total_tokens, device=device)
         return ip_p, ix_p, ip_e, ix_e
     ip_p, ix_p = _page_table_csr(
         n, total_pages, topk, causal=False, device=device, seed=seed * 2 + 1
