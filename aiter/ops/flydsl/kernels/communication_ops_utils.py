@@ -474,6 +474,14 @@ def spin_until_eq_i32(addr_i64, val):
 
 
 @flyc.jit
+def spin_from_until_eq_i32(addr_i64, val, cur):
+    """spin_until_eq_i32 from a first read ``cur`` of the flag issued earlier."""
+    while cur != fx.Int32(val):
+        cur = fx.Int32(load_i32_acquire(addr_i64))
+    return cur
+
+
+@flyc.jit
 def spin_until_gt_i32(addr_i64, val):
     """Spin until an i32 flag exceeds ``val`` and return the observed value."""
     cur = fx.Int32(load_i32_acquire(addr_i64))
@@ -521,6 +529,11 @@ def store_i64_global_system(addr_i64, val):
         memory_order=fx.AtomicOrdering.Release,
         syncscope="one-as",
     )
+
+
+def store_i32_global(addr_i64, val):
+    """Plain (non-atomic) global i32 store to ``addr_i64``."""
+    fx.ptr_store(fx.Int32(val), _to_ptr_global(addr_i64))
 
 
 def store_i64_global(addr_i64, val):
@@ -688,6 +701,23 @@ def atomic_add_agent_acq_rel_av_none(addr_i64, val):
         '#llvm.mmra_tag<"amdgcn-av":"none">'
     )
     return op.res
+
+
+def atomic_add_agent_acq_rel(addr_i64, val):
+    """Agent-scope acq_rel global fetch-and-add under the plain memory model.
+
+    For targets without the AV protocol (RDNA4): the release makes the caller's
+    earlier stores available at agent scope and the acquire makes later loads
+    see them. No stable ``fx`` atomic takes an ordering, hence the raw LLVM op.
+    """
+    return llvm.AtomicRMWOp(
+        llvm.AtomicBinOp.add,
+        _llvm_ptr_global(addr_i64),
+        arith.unwrap(val),
+        llvm.AtomicOrdering.acq_rel,
+        syncscope=fx.rocdl.SyncScope.Agent,
+        alignment=4,
+    ).res
 
 
 def atomic_add_agent_one_as(addr_i64, val):
