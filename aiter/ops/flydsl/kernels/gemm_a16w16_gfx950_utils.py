@@ -15,11 +15,18 @@ from .tensor_shim import buf_base_i64
 
 GFX950_DMA_BYTES = 16
 GFX950_WAVE_SIZE = 64
-SPLIT_K_SEMAPHORE_MAX_LEN = 256
+# Keep fixed buffers stable across graph captures and cover larger split-K grids.
+SPLIT_K_SEMAPHORE_MAX_LEN = 2048
 
 
 def wait_vmcnt_and_barrier(vmcnt=0):
     rocdl.s_waitcnt(vmcnt=vmcnt)
+    rocdl.s_barrier()
+
+
+def wait_lds_and_barrier():
+    # s_barrier does not wait for the LDS reads and writes of the wave.
+    rocdl.s_waitcnt(lgkmcnt=0)
     rocdl.s_barrier()
 
 
@@ -48,20 +55,26 @@ def store_global_f32_vec(c_ptr, global_offset, vec, vec_size):
             global_offset + vec_idx * 4,
             4,
         )
+        # The hazard recognizer cannot see into inline asm, and gfx950 needs two
+        # wait states before a VALU may overwrite the data VGPRs of a wide store.
         llvm.InlineAsmOp(
             None,
             [chunk_ptr, chunk.ir_value()],
-            "global_store_dwordx4 $0, $1, off sc0 sc1",
+            "global_store_dwordx4 $0, $1, off sc0 sc1\n\ts_nop 1",
             "v,v",
             has_side_effects=True,
         )
 
 
 class BlockSwizzle:
-    def __init__(self, NUM_XCDS, NUM_PIDS_THRESHOLD, GROUP_M):
+    def __init__(
+        self, NUM_XCDS, NUM_PIDS_THRESHOLD, GROUP_M, GROUP_M_ON_ALL_GRIDS=False
+    ):
         self.NUM_XCDS = NUM_XCDS
         self.NUM_PIDS_THRESHOLD = NUM_PIDS_THRESHOLD
         self.GROUP_M = GROUP_M
+        # False: a grid with no XCD remap keeps the row-major order.
+        self.GROUP_M_ON_ALL_GRIDS = GROUP_M_ON_ALL_GRIDS
 
     @flyc.jit
     def swizzle(self, num_pid_m, num_pid_n, pid):
@@ -76,6 +89,9 @@ class BlockSwizzle:
         intra_xcd = linear_id // num_xcds
         xcd = linear_id % num_xcds
         wgid = xcd * (num_wg // num_xcds) + intra_xcd
+        if const_expr(self.GROUP_M_ON_ALL_GRIDS):
+            use_xcd = (num_wg >= swizzle_threshold) & ((num_wg % num_xcds) == 0)
+            wgid = use_xcd.select(wgid, linear_id)
         group_m = self.GROUP_M
         wgid_per_group = group_m * num_pid_n
         group_id = wgid // wgid_per_group
@@ -85,6 +101,8 @@ class BlockSwizzle:
         group_size_m = (remaining_m < group_m).select(remaining_m, group_m)
         swizzled_n = intra_group // group_size_m
         swizzled_m = first_pid_m + (intra_group % group_size_m)
+        if const_expr(self.GROUP_M_ON_ALL_GRIDS):
+            return swizzled_m, swizzled_n
         use_simple = (num_wg < swizzle_threshold) | ((num_wg % num_xcds) != 0)
         return (
             use_simple.select(simple_m, swizzled_m),
@@ -180,7 +198,10 @@ class SplitKProtocol:
                         if const_expr(self.STG_VEC_SIZE == 4):
                             store_asm = "global_store_dwordx2 $0, $1, off sc0 sc1"
                         elif const_expr(self.STG_VEC_SIZE == 8):
-                            store_asm = "global_store_dwordx4 $0, $1, off sc0 sc1"
+                            # See store_global_f32_vec for the s_nop.
+                            store_asm = (
+                                "global_store_dwordx4 $0, $1, off sc0 sc1\n\ts_nop 1"
+                            )
                         else:
                             raise NotImplementedError(
                                 f"STG_VEC_SIZE={self.STG_VEC_SIZE}"
