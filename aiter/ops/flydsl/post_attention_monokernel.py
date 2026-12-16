@@ -340,17 +340,6 @@ class PostAttentionMonokernel:
         )
         return out
 
-    def _skip_calls(self, calls):
-        """For tests: the state ``calls`` more calls would leave, without running them, so
-        that the next calls take the flags across their 32-bit wrap. Every rank calls it
-        between the same two calls."""
-        torch.cuda.synchronize()
-        self.calls += calls
-        self._flags.fill_(_int32(self.calls))
-        torch.cuda.synchronize()
-        # No peer's next send may raise a flag here before this rank has moved them on.
-        self.sdma.barrier()
-
     def close(self):
         """Collective: every rank calls it after its last call. The session is unusable
         after it; a second call does nothing. No copy is in flight by then: each one a send

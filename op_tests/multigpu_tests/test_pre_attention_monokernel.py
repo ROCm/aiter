@@ -22,9 +22,9 @@ refuses are skipped. Before the worlds run, MORI_ENABLE_SDMA off, a cached MORI 
 profile that has one must be refused, a MORI that only AITER_MORI_PATH reaches accepted,
 and shapes past the host GEMM's 32-bit offsets refused.
 
-A world reruns, up to three times, when no rank reports an error and every rank that died
-by a signal was bootstrapping MORI (its shmem or a session's communicator), as in MORI's
-bootstrap port race. A death after that fails the run.
+The ranks run under ``monokernel_rank_harness``, with MORI shmem, and a world whose ranks died
+while bootstrapping MORI (its shmem or a session's communicator) reruns, as in MORI's bootstrap
+port race.
 """
 
 from __future__ import annotations
@@ -32,16 +32,13 @@ from __future__ import annotations
 import argparse
 import itertools
 import os
-import queue
-import socket
-import time
 import traceback
-from multiprocessing import freeze_support, get_context
+from multiprocessing import freeze_support
 from types import SimpleNamespace
 
 import pandas as pd
 import torch
-import torch.distributed as dist
+from monokernel_rank_harness import CTX, agree, run_world
 
 import aiter
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
@@ -52,9 +49,6 @@ EPS = 1e-6
 # Global tokens past the valid sequence for profiles with direct K/V output, as Wan2.2
 # 720p (75600 valid of 75776 on 8 ranks).
 KV_TRIM = 176
-ATTEMPTS = 3
-
-_CTX = SimpleNamespace()
 
 
 def _prep(name, hadamard):
@@ -67,12 +61,6 @@ def _prep(name, hadamard):
     if name == "flux3":
         return PrepSpec("rms_per_head", "interleaved", False, hadamard, EPS)
     raise ValueError(f"unknown prep {name!r}")
-
-
-def _free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def _quantize_rows(x):
@@ -109,7 +97,7 @@ def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
     )
     from aiter.ops.shuffle import shuffle_weight
 
-    rank, world, device = _CTX.rank, _CTX.world_size, _CTX.device
+    rank, world, device = CTX.rank, CTX.world_size, CTX.device
     profile = attention_a2a_profile(profile_name)
     prep = _prep(prep_name, hadamard)
     R = heads * HEAD_DIM
@@ -166,7 +154,7 @@ def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
     fused_scales = None if gemm == "a6w6" else torch.cat(scales)
     columns = prep.pack_columns(fused_scales, torch.cat(biases), params, heads, n=3 * R)
 
-    _CTX.bootstrapping[rank] = 1
+    CTX.bootstrapping[rank] = 1
     mono = PreAttentionMonokernel(
         rank=rank,
         world_size=world,
@@ -174,12 +162,12 @@ def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
         K=K,
         heads=heads,
         profile=profile,
-        group=_CTX.cpu_group,
+        group=CTX.cpu_group,
         prep=prep,
         valid_kv_len=valid_kv_len,
         gemm=gemm,
     )
-    _CTX.bootstrapping[rank] = 0
+    CTX.bootstrapping[rank] = 0
 
     # The standalone GEMMs of the same host.
     outs = [
@@ -260,7 +248,7 @@ def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
         hadamard=False,
         valid_kv_len=valid_kv_len,
         row_scaled_qk=per_tensor_qk and row_factor is not None,
-        group=_CTX.cpu_group,
+        group=CTX.cpu_group,
     )
     side = torch.cuda.Stream(device=device)
 
@@ -317,17 +305,6 @@ def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
     return mono, call, check, draw
 
 
-def _agree(world_size, failure, label):
-    """Every rank raises if any failed: a call waits on every peer, so no rank may go on
-    alone."""
-    flags = torch.zeros(world_size, dtype=torch.int32)
-    flags[_CTX.rank] = failure is not None
-    dist.all_reduce(flags, group=_CTX.cpu_group)
-    failed = flags.nonzero().flatten().tolist()
-    if failed:
-        raise RuntimeError(f"{label}: failed on rank(s) {failed}")
-
-
 def _check_one_rank_failures():
     """A failure on the last rank, in the session's setup or in its first call's compile,
     raises on every rank, so no rank waits on a peer that gave up. After the failed first
@@ -338,7 +315,7 @@ def _check_one_rank_failures():
     import aiter.ops.flydsl.pre_attention_monokernel as monokernel
     from aiter.ops.flydsl.kernels import pre_attention_monokernel_hooks as hooks
 
-    rank, last = _CTX.rank, _CTX.world_size - 1
+    rank, last = CTX.rank, CTX.world_size - 1
     case = ("e4m3-e4m3", 1024, 16, 2048, "wan", "int8", True)
 
     def inject(owner, name, what):
@@ -360,7 +337,7 @@ def _check_one_rank_failures():
                 _build(*case)
             except Exception as exc:  # noqa: BLE001
                 error = exc
-        _CTX.bootstrapping[rank] = 0
+        CTX.bootstrapping[rank] = 0
         expect(error, "injected setup failure", "set up the pre-attention monokernel")
 
     def compile_failure():
@@ -388,7 +365,7 @@ def _check_one_rank_failures():
         except Exception as exc:  # noqa: BLE001
             failure = exc
             traceback.print_exc()
-        _agree(_CTX.world_size, failure, f"a {label} failure on the last rank")
+        agree(failure, f"a {label} failure on the last rank")
 
 
 def _before_wrap(mono, counters):
@@ -437,7 +414,7 @@ def test_monokernel(world_size, profile, rows, heads, K, prep, gemm, hadamard, w
                 if wrap is not None:
                     _before_wrap(mono, wrap)
             if step == "call 3":
-                other = (_CTX.rank + 1) % torch.cuda.device_count()
+                other = (CTX.rank + 1) % torch.cuda.device_count()
                 with torch.cuda.device(other):
                     _refused(
                         mono, call, ValueError, f"{label} on cuda:{other}'s stream"
@@ -448,7 +425,7 @@ def test_monokernel(world_size, profile, rows, heads, K, prep, gemm, hadamard, w
         except Exception as exc:  # noqa: BLE001
             failure = exc
             traceback.print_exc()
-        _agree(world_size, failure, f"{label} {step}")
+        agree(failure, f"{label} {step}")
     _, us = run_perftest(call, num_iters=20, use_cuda_event=True)
     mono.close()
     failure = None
@@ -457,118 +434,9 @@ def test_monokernel(world_size, profile, rows, heads, K, prep, gemm, hadamard, w
     except Exception as exc:  # noqa: BLE001
         failure = exc
         traceback.print_exc()
-    _agree(world_size, failure, f"{label} after close")
+    agree(failure, f"{label} after close")
     flops = 2 * rows * 3 * heads * HEAD_DIM * K
     return {"gfx": get_gfx_runtime(), "us": us, "TFLOPS": flops / us / 1e6, "err": 0.0}
-
-
-def _run_rank(rank, world_size, port, cases, results, bootstrapping):
-    os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "12G")
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
-    import mori.shmem as ms
-
-    dist.init_process_group(
-        "cpu:gloo,cuda:nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
-        rank=rank,
-        world_size=world_size,
-        device_id=device,
-    )
-    _CTX.rank, _CTX.world_size, _CTX.device = rank, world_size, device
-    _CTX.bootstrapping = bootstrapping
-    try:
-        _CTX.cpu_group = dist.new_group(backend="gloo")
-        torch._C._distributed_c10d._register_process_group("mori", _CTX.cpu_group)
-        ms.shmem_torch_process_group_init("mori")
-        bootstrapping[rank] = 0
-        rows = []
-        with torch.inference_mode():
-            _check_one_rank_failures()
-            for case in cases:
-                rows.append(test_monokernel(world_size, *case))
-        results.put((rank, rows, None))
-    except Exception:
-        results.put((rank, None, traceback.format_exc()))
-        raise
-    finally:
-        try:
-            ms.shmem_finalize()
-        finally:
-            dist.destroy_process_group()
-
-
-def _wait(procs, results, reports, grace=120):
-    """Exit codes when the first rank failed (or all finished); the rest are killed after
-    ``grace`` seconds, since they wait on the failed rank."""
-    first = None
-    failed_at = None
-    while True:
-        try:
-            rank, rows, error = results.get(timeout=1)
-            reports[rank] = (rows, error)
-            continue
-        except queue.Empty:
-            pass
-        codes = [proc.exitcode for proc in procs]
-        if all(code is not None for code in codes):
-            return first or codes
-        if failed_at is None and any(code not in (None, 0) for code in codes):
-            first, failed_at = codes, time.monotonic()
-        if failed_at is not None and time.monotonic() - failed_at > grace:
-            for proc in procs:
-                if proc.exitcode is None:
-                    proc.kill()
-            for proc in procs:
-                proc.join()
-            return first
-
-
-def _run_world(world_size, cases):
-    if torch.cuda.device_count() < world_size:
-        aiter.logger.warning(
-            "requires %d GPUs, found %d; skipping",
-            world_size,
-            torch.cuda.device_count(),
-        )
-        return []
-    context = get_context("spawn")
-    for attempt in range(1, ATTEMPTS + 1):
-        results = context.Queue()
-        # Per rank, set while it bootstraps MORI. Shared memory rather than the queue, as
-        # a rank's last messages are lost when it dies.
-        bootstrapping = context.Array("b", [1] * world_size, lock=False)
-        port = _free_port()
-        procs = [
-            context.Process(
-                target=_run_rank,
-                args=(rank, world_size, port, cases, results, bootstrapping),
-            )
-            for rank in range(world_size)
-        ]
-        for proc in procs:
-            proc.start()
-        reports = {}
-        codes = _wait(procs, results, reports)
-        if all(code == 0 for code in codes):
-            return reports[0][0]
-        errors = [error for _, error in reports.values() if error]
-        died = [
-            rank for rank, code in enumerate(codes) if code is not None and code < 0
-        ]
-        if errors or not died or not all(bootstrapping[rank] for rank in died):
-            raise RuntimeError(
-                f"world {world_size} failed, exit codes {codes}:\n" + "\n".join(errors)
-            )
-        aiter.logger.warning(
-            "world %d attempt %d: rank(s) %s died by a signal while bootstrapping MORI "
-            "(exit codes %s), likely its bootstrap port race; rerunning",
-            world_size,
-            attempt,
-            died,
-            codes,
-        )
-    raise RuntimeError(f"world {world_size}: ranks died in all {ATTEMPTS} attempts")
 
 
 def _unsupported(**overrides):
@@ -799,7 +667,13 @@ def main():
     _check_extents()
     rows = []
     for world_size, cases in worlds:
-        rows += _run_world(world_size, cases)
+        rows += run_world(
+            world_size,
+            test_monokernel,
+            cases,
+            mori_shmem=True,
+            before=_check_one_rank_failures,
+        )
     df = pd.DataFrame(rows)
     aiter.logger.info(
         "pre-attention monokernel summary (markdown):\n%s", df.to_markdown(index=False)

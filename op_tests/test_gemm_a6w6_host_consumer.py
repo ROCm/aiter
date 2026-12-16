@@ -18,6 +18,15 @@ import torch
 import aiter
 from aiter.jit.utils.chip_info import get_cu_num
 
+try:
+    from a6w6_host_test_utils import a_masks, is_gfx950
+except ModuleNotFoundError as e:
+    if e.name != "a6w6_host_test_utils":
+        raise
+    from op_tests.a6w6_host_test_utils import a_masks, is_gfx950
+
+pytestmark = pytest.mark.skipif(not is_gfx950(), reason="the A6W6 host needs gfx950")
+
 W = 8  # ranks whose slices interleave in the consumer's K order
 
 
@@ -149,33 +158,6 @@ def test_slice_packed_and_consumer_match_plain(shape, k1):
     assert done > released[0], "the consumer finished before the last peer's flag"
 
 
-def _a_masks(m, n, packed_bytes, scale_bytes):
-    """Bytes of MXFP6 A (``mxfp6_c0c1_256_padk2``) that hold rows < m: the GEMM reads
-    nothing else into an output (guard tiles and padding rows hold anything)."""
-    nk_pad = n // 128 + 2
-    rows = torch.arange(m, device="cuda")[:, None]
-    groups = torch.arange(n // 32, device="cuda")[None, :]
-    rem, step, k_group = rows % 256, groups // 4, groups % 4
-    tile = (rows // 256) * nk_pad + step
-    block = (rem // 16) * 64 + k_group * 16 + rem % 16
-    c0 = (tile * 24576 + block * 16)[..., None] + torch.arange(16, device="cuda")
-    c1 = (tile * 24576 + 16384 + block * 8)[..., None] + torch.arange(8, device="cuda")
-    codes = torch.zeros(packed_bytes, dtype=torch.bool, device="cuda")
-    codes[c0.reshape(-1)] = True
-    codes[c1.reshape(-1)] = True
-    scales = torch.zeros(scale_bytes, dtype=torch.bool, device="cuda")
-    scales[
-        (
-            tile * 1024
-            + (rem // 128) * 512
-            + k_group * 128
-            + (rem % 16) * 8
-            + (rem % 128) // 16
-        ).reshape(-1)
-    ] = True
-    return codes, scales
-
-
 def _run_out_a(kernel, a, b, a_scale, b_scale, bias, m, n, a_packed, a_scales):
     import flydsl.expr as fx
 
@@ -253,8 +235,7 @@ def test_out_a_matches_quant_of_output(shape, gelu):
             c.view(torch.int16), c_plain.view(torch.int16)
         ), "C differs from the plain host"
     want_a, want_s = aiter.quant_mxfp6_gemm(c)
-    codes, scales = _a_masks(m, n, want_a.numel(), want_s.numel())
-    assert int(codes.sum()) == m * n * 3 // 4 and int(scales.sum()) == m * n // 32
+    codes, scales = a_masks(m, n)
     bad = int((a_packed.view(-1) != want_a.view(-1))[codes].sum())
     assert bad == 0, f"A codes differ in {bad} bytes"
     bad = int((a_scales.view(-1) != want_s.view(-1))[scales].sum())
@@ -515,3 +496,7 @@ def test_consumer_reads_own_slice_in_place(gated):
     assert torch.equal(
         got.view(torch.int16), want.view(torch.int16)
     ), "own slice in place differs"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
