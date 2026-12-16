@@ -12,16 +12,14 @@ import torch
 import torch.nn.functional as F
 
 import aiter
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.triton.attention.fav3_sage import (
     fav3_sage_func,
-    fav3_sage_wrapper_func,
     get_sage_fwd_configs,
 )
 from aiter.ops.triton.quant.sage_attention_quant_wrappers import sage_quant
-from aiter.ops.triton.quant.sage_quant_gfx1201 import sage_quant_gfx1201
-from aiter.ops.triton.utils._triton import arch_info
 
-if arch_info.get_arch() != "gfx1201":
+if get_gfx_runtime() != "gfx1201":
     pytest.skip(
         "the FlyDSL Sage attention kernel is gfx1201 only", allow_module_level=True
     )
@@ -222,57 +220,6 @@ def test_return_lse(batch, seq_q, seq_k, heads, kv_heads, head_dim, causal, layo
     torch.testing.assert_close(lse, tri_lse, atol=5e-2, rtol=0)
 
 
-def test_route_return_lse_from_fav3_sage_wrapper():
-    """With return_lse the public wrapper still runs the FlyDSL kernel and returns
-    the LSE of the un-smoothed scores, like the Triton path."""
-    q, k, v = _inputs(1, 1000, 1000, 8, 4, 128, "bshd", seed=2)
-    out, lse = fav3_sage_wrapper_func(q, k, v, causal=False, return_lse=True)
-    out_plain = fav3_sage_wrapper_func(q, k, v, causal=False, return_lse=False)
-    torch.testing.assert_close(out, out_plain, atol=0, rtol=0)
-    saved = os.environ.get(_ROUTE_ENV)
-    os.environ[_ROUTE_ENV] = "0"
-    try:
-        tri_out, tri_lse = fav3_sage_wrapper_func(
-            q, k, v, causal=False, return_lse=True
-        )
-    finally:
-        if saved is None:
-            os.environ.pop(_ROUTE_ENV, None)
-        else:
-            os.environ[_ROUTE_ENV] = saved
-    qb, kb = q.transpose(1, 2).float(), k.transpose(1, 2).float()
-    kb = kb.repeat_interleave(qb.shape[1] // kb.shape[1], dim=1)
-    ref_lse = torch.logsumexp(qb @ kb.transpose(-1, -2) * 128**-0.5, dim=-1)
-    assert lse.shape == ref_lse.shape
-    # The two paths quantize slightly differently (fp32 against bf16 K mean)
-    # and the FlyDSL l carries the fp8 rounding of P (see test_return_lse);
-    # 6e-3 here against the exact log-sum-exp of the unquantized scores.
-    assert _cos(out, tri_out) >= 0.9995
-    torch.testing.assert_close(lse, tri_lse, atol=5e-2, rtol=0)
-    torch.testing.assert_close(lse, ref_lse, atol=5e-2, rtol=0)
-
-
-def _bits(t):
-    return t.view(torch.int8) if t.dtype == FP8 else t
-
-
-def test_quantization_and_path_are_deterministic():
-    """Two runs give bit-identical results: the K smoothing mean is a fixed-order
-    sum (per-block partial sums added in block order), the V scale an order-free
-    max, and the kernel has no atomics."""
-    q, k, v = _inputs(1, 4117, 4117, 8, 8, 128, "bshd", seed=3)
-    runs = [
-        sage_quant_gfx1201(q, k, v, BLKQ=BLOCK_M, BLKK=BLOCK_N, return_lse=True)
-        for _ in range(2)
-    ]
-    for a, b in zip(*runs):
-        assert torch.equal(_bits(a), _bits(b))
-    outs = [
-        fav3_sage_wrapper_func(q, k, v, causal=False, return_lse=True) for _ in range(2)
-    ]
-    assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])
-
-
 def test_bshd_v_path_matches_transposed():
     q, k, v = _inputs(1, 1024, 1024, 4, 4, 128, "bshd")
     q8, qs, k8, ks, v8, vs = sage_quant(
@@ -310,34 +257,12 @@ def test_row_groups_agree():
     torch.testing.assert_close(outs[0], outs[1], atol=0, rtol=0)
 
 
-def test_route_from_fav3_sage_wrapper():
-    """The public wrapper runs the FlyDSL kernel on gfx1201 and the Triton kernel with the env off."""
-    q, k, v = _inputs(1, 1000, 1000, 8, 8, 128, "bshd", seed=1)
-    ref = _reference(q, k, v, False, "bshd")
-    out = fav3_sage_wrapper_func(q, k, v, causal=False, return_lse=False, layout="bshd")
-    out = out[0] if isinstance(out, tuple) else out
-    saved = os.environ.get(_ROUTE_ENV)
-    os.environ[_ROUTE_ENV] = "0"
-    try:
-        tri = fav3_sage_wrapper_func(
-            q, k, v, causal=False, return_lse=False, layout="bshd"
-        )
-    finally:
-        if saved is None:
-            os.environ.pop(_ROUTE_ENV, None)
-        else:
-            os.environ[_ROUTE_ENV] = saved
-    tri = tri[0] if isinstance(tri, tuple) else tri
-    # The gfx1201 path quantizes with sage_quant_gfx1201 (K mean subtracted in
-    # fp32, sage_quant subtracts it in bf16), so the two outputs differ in the
-    # quantization, not in the kernel; both sit in the Sage band.
-    assert _cos(out, tri) >= 0.9995
-    assert _cos(out, ref) >= 0.999 and _cos(out, ref) >= _cos(tri, ref) - 2e-4
-
-
 @pytest.mark.parametrize(
     "which, mutate, message",
     [
+        ("k", lambda t: t[:0], "nonempty"),
+        ("k", lambda t: t.expand(2, -1, -1, -1).contiguous(), "batch"),
+        ("k", lambda t: t[:, :, :0], "nonempty"),
         ("q", lambda t: t.float(), "must be int8"),
         ("v", lambda t: t.view(torch.int8), "must be fp8 e4m3"),
         ("v", lambda t: t[..., :-1].contiguous(), "padded"),

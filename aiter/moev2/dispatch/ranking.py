@@ -29,6 +29,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
 
 from ..problem import FrozenMap
 from ..segments.base import Segment
@@ -183,6 +184,16 @@ def _mxmoe_fallback(p) -> bool:
     )
 
 
+def clamps_silu(p) -> bool:
+    """Legacy `clamp_silu_limit`: a SiLU call of a quant type whose CK stage 1 clamps at
+    a runtime limit, with a clamping limit. Legacy runs it 2-stage without split-K."""
+    return bool(
+        p.quant_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
+        and p.activation.activation == ActivationType.Silu
+        and normalize_swiglu_limit(p.activation.swiglu_limit)
+    )
+
+
 def _padded(p) -> bool:
     """The hidden or intermediate dimension carries padding."""
     return bool(p.layout.hidden_pad or p.layout.intermediate_pad)
@@ -199,6 +210,7 @@ PREDICATES = {
     "cktile_interleaved_swiglu": cktile_interleaved_swiglu,
     "cktile_relu2": cktile_relu2,
     "padded": _padded,
+    "clamps_silu": clamps_silu,
 }
 
 _GETTERS = {**MATCH_FIELDS, **SCALARS}
@@ -393,6 +405,8 @@ def _structures(texts) -> tuple:
 
 @dataclass(frozen=True)
 class Region:
+    """The part of an `Entry`'s class where `when` holds, and what serves it."""
+
     when: When
     prefer: tuple = ()  # structures (segment-name tuples), best first
     # Instead of `prefer`: what the legacy code runs here (not ported yet); the problems
@@ -411,6 +425,9 @@ class Region:
 
 @dataclass(frozen=True)
 class Entry:
+    """One class of problems (`match`), split into `Region`s. Not
+    `call_cache.Entry`, a cached decision."""
+
     name: str
     match: Match
     regions: tuple = ()
@@ -488,9 +505,14 @@ def rankable(plans):
 
 
 def _shape_free(segment) -> bool:
-    """Feasibility comes only from `Cap`s, which have no shape condition."""
+    """Feasibility comes only from `Cap`s, which have no shape condition, and none
+    requires a call fact."""
     cls = type(segment)
-    return cls.reject_reason is Segment.reject_reason and cls.accepts is Segment.accepts
+    return (
+        cls.reject_reason is Segment.reject_reason
+        and cls.accepts is Segment.accepts
+        and not any(cap.facts for cap in segment.capabilities)
+    )
 
 
 def _structure_errors(label, names, segments):
@@ -552,7 +574,8 @@ def check_table(table, segments) -> list:
                 if n in by_name and not _shape_free(by_name[n]):
                     errors.append(
                         f"{label}: the last structure is not always feasible: "
-                        f"{n} decides feasibility beyond its capabilities"
+                        f"{n} decides feasibility beyond its capabilities, or "
+                        "by call facts"
                     )
     return errors
 

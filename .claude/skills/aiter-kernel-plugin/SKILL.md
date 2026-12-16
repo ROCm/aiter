@@ -236,31 +236,71 @@ provenance is worthless exactly when you need it. Add a read-only accessor on
 your side; until then, record the contract id **and leave a TODO naming what is
 missing**, so the next reader knows the digest does not distinguish kernels.
 
-## Contracts that carry a workspace
+## When a contract can't take a parameter as-is
 
-Some contracts take a caller-owned scratch buffer as a public argument — for
-example AITER's `mla_decode_fwd_v4_nm_ps`, whose `workspace` is an ordinary
-parameter. Nothing special is required of you: it arrives bound like any other
-argument, and the contract's own documentation fixes its lifetime (one
-workspace serves GPU-ordered calls; concurrent calls need one each; allocate it
-outside a graph capture). Honour that documentation — it is part of the
-contract, and getting it wrong corrupts another call rather than failing yours.
+A public AITER function's signature is not automatically its registered
+contract. `torch.library.infer_schema` only accepts a closed type whitelist
+(`Tensor`/`int`/`float`/`bool`/`str`/`device`/`dtype` and `Optional`/`List`/
+`Union` of those) and a `fake` cannot lie about aliasing, so some arguments
+never reach you as a provider the way they appear in the public call. Four
+shapes recur. Knowing which one applies to a contract you're porting tells you
+what `select()`/`run()` should actually expect, and why.
 
-**The interface offers no hook for resources of your own**
-that outlive a call: no `prepare()`, no `reset()`, no `release()`. Two
-consequences worth knowing before you design around them:
+**1. An opaque or caller-internal type is excluded, and naming it bypasses
+routing entirely.** Process-group/stream handles, framework-internal metadata
+objects, caller-owned workspaces — none of these are schema-expressible, so
+the registered contract simply never has them, and the public function routes
+only when they're *absent*. Passing any of them is the caller opting out of
+providers for that call, not a bug: `sp_qkv_fused`'s `group`/`stream`,
+`causal_conv1d_split_qkv`'s `metadata`, and `mla_decode_fwd_v4_nm_ps`'s
+`workspace` are all this pattern. **As a provider you never see these
+parameters**, by design — don't look for them in `args`/`kwargs`, and don't
+expect to be asked to serve a call that supplies one.
 
-- **Allocating lazily inside `run()` during a CUDA-graph capture is unsafe.** A
-  persistent buffer allocated there lands in the graph's private pool and dies
-  with the graph, and the zero-init gets captured and replayed. Allocate before
-  capture, from the framework side.
-- **A failed `run()` can leave your state dirty**, and there is no reset verb to
-  call before the next one. If your kernel keeps error words or windows, clear
-  them on entry rather than on exit.
+   The workspace case specifically: `mla_decode_fwd_v4_nm_ps` derives a fresh
+   one internally whenever you're asked (routing only happens when the caller
+   omitted it), so you don't manage its lifetime. A caller reusing a workspace
+   across calls or CUDA-graph replays passes it explicitly and never reaches
+   you — that's the contract's own documentation fixing the lifetime (one
+   workspace serves GPU-ordered calls; concurrent calls need one each; allocate
+   it outside a graph capture), and it applies to the native path those calls
+   take, not to anything you implement.
 
-If your library needs those verbs, say so on
-[RFC #7240](https://github.com/ROCm/aiter/issues/7240). The design exists; a
-second library asking is what moves it.
+**2. A mandatory in-place write is declared via `mutates_args`, not excluded.**
+Unlike case 1, there's no alternative "omit it and we'll allocate" call shape —
+the argument (a cache, an accumulator) always exists and is always written.
+`causal_conv1d_split_qkv`'s `conv_states` is this pattern: it's a normal,
+present argument in the contract you see, just one AITER has told
+`torch.compile` your kernel writes through.
+
+**3. A parameter name that collides with `torch.compile`'s own internals is
+renamed in the registered contract only.** A mutating custom op with a kwarg
+literally named `mode` crashes under `torch.compile`
+(`auto_functionalized_v2_fake() got multiple values for argument 'mode'`) — a
+collision with how its fake handler is called internally, not an AITER
+contract decision. `sp_qkv_fused`'s registered contract therefore uses
+`op_mode` where the public function and its own documentation say `mode`. **If
+a contract's parameter name looks slightly different from what you'd expect
+from the op's public docs, this is why** — read the name AITER's contract
+actually states (`tests/plugin_contracts.json`), not the one you remember from
+the public signature.
+
+**4. A contract with semantically ambiguous output registers only the
+unambiguous call shape, permanently.** `mla_decode_fwd`'s `logits` (first
+return value) is sometimes a view onto the mutated `o`, sometimes a fresh
+per-split tensor, depending on the call — no single `fake` can describe both
+truthfully. Rather than picking one and lying about the other, the registered
+contract serves only `return_logits=False` calls and returns `lse` alone (a
+size-0 placeholder when there's no LSE, the same device-side shape
+`mla_paged_decode` already uses for "a custom op can't return
+`Optional[Tensor]`"). **A call with `return_logits=True` never reaches any
+provider** — it's not a bug, that call shape is permanently native-only.
+
+None of these four are a provider-side workaround to design around; they're
+properties of the contract itself, fixed on the AITER side. The thing worth
+checking when a port behaves unexpectedly is which of the four applies to the
+op you're serving, by reading `tests/plugin_contracts.json`'s recorded
+signature rather than assuming it matches the public function.
 
 ## Enablement and the kill switch
 

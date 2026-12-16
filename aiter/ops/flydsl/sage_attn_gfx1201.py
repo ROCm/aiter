@@ -13,11 +13,12 @@ from functools import lru_cache
 
 import torch
 
-from .kernels.fmha_gfx1201.sage_attn import (
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.kernels.fmha_gfx1201.sage_attn import (
     build_sage_attn_module,
     get_sage_attn_lds_bytes,
 )
-from .kernels.tensor_shim import current_stream_arg
+from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 
 _FP8_DTYPES = (torch.float8_e4m3fn,)
 _OUT_DTYPES = {torch.bfloat16: "bf16", torch.float16: "f16"}
@@ -68,6 +69,8 @@ def sage_v_transposed(
     """``[batch, kv_heads, head_dim, seq_pad]`` copy of a quantized V for
     ``v_transposed=True``: ``seq_pad`` is the sequence rounded up to a
     multiple of ``block_n``, the padding is zero."""
+    if block_n <= 0:
+        raise ValueError("block_n must be positive")
     if layout == "bshd":
         batch, seq, heads, head_dim = v.shape
         src = v.permute(0, 2, 3, 1)
@@ -137,6 +140,19 @@ def flydsl_sage_attn_gfx1201(
         raise ValueError(f"out_dtype must be bf16 or f16, got {out_dtype}")
     if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
         raise ValueError("q, k, v must be 4-D")
+    if min(*q.shape, *k.shape) <= 0:
+        raise ValueError("q and k dimensions must be nonempty")
+    if q.shape[0] != k.shape[0]:
+        raise ValueError("q and k must have the same batch size")
+    if block_m <= 0 or block_n <= 0:
+        raise ValueError("block_m and block_n must be positive")
+    if get_gfx_runtime() != "gfx1201":
+        raise ValueError("FlyDSL Sage attention requires gfx1201")
+    if not q.is_cuda or any(
+        t is not None and t.device != q.device
+        for t in (k, v, q_scale, k_scale, v_scale, out, lse if return_lse else None)
+    ):
+        raise ValueError("all tensors must be on the same GPU")
     if row_groups not in (1, 2):
         raise ValueError(f"row_groups must be 1 or 2, got {row_groups}")
     if layout not in ("bshd", "bhsd"):
@@ -222,38 +238,43 @@ def flydsl_sage_attn_gfx1201(
         ):
             raise ValueError(f"lse must be a contiguous fp32 tensor of {lse_shape}")
 
-    exe = _get_kernel(
-        q.device.index if q.device.index is not None else torch.cuda.current_device(),
-        heads,
-        heads_k,
-        head_dim,
-        causal,
-        _OUT_DTYPES[out_dtype],
-        waves_per_eu,
-        block_m,
-        block_n,
-        row_groups,
-        v_transposed,
-        layout,
-        tail_mask,
-        cross_attn,
-        return_lse,
-    )
-    exe(
-        q,
-        k,
-        v,
-        out,
-        # the kernel built without return_lse never touches this argument
-        lse if return_lse else out,
-        batch,
-        seq_q,
-        seq_k,
-        seq_k,
-        v.shape[-1] if v_transposed else seq_k,
-        q_scale,
-        k_scale,
-        v_scale,
-        stream=current_stream_arg(q.device),
-    )
-    return (out, lse) if return_lse else out
+    with torch.cuda.device(q.device):
+        exe = _get_kernel(
+            (
+                q.device.index
+                if q.device.index is not None
+                else torch.cuda.current_device()
+            ),
+            heads,
+            heads_k,
+            head_dim,
+            causal,
+            _OUT_DTYPES[out_dtype],
+            waves_per_eu,
+            block_m,
+            block_n,
+            row_groups,
+            v_transposed,
+            layout,
+            tail_mask,
+            cross_attn,
+            return_lse,
+        )
+        exe(
+            q,
+            k,
+            v,
+            out,
+            # the kernel built without return_lse never touches this argument
+            lse if return_lse else out,
+            batch,
+            seq_q,
+            seq_k,
+            seq_k,
+            v.shape[-1] if v_transposed else seq_k,
+            q_scale,
+            k_scale,
+            v_scale,
+            stream=current_stream_arg(q.device),
+        )
+        return (out, lse) if return_lse else out

@@ -4,8 +4,7 @@
 
 The tables (_V41_FLASH_EP8_SMALL_KNOBS, _V41_FLASH_EP4_SMALL_KNOBS) set only knobs that change neither what the
 ranks of a launch exchange nor what a tile computes, apply to A8W4 on their own layout only, and keep every
-bucket of a layout on one launch protocol. The multi-GPU check that the outputs are those of the configs without
-them, bit for bit, is op_tests/multigpu_tests/test_mega_moe_v41.py --check tables (8 and 4 ranks).
+bucket of a layout on one launch protocol, so the outputs are those of the configs without them, bit for bit.
 """
 
 from contextlib import contextmanager

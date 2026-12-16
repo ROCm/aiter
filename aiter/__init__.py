@@ -98,6 +98,8 @@ if os.path.isdir(_flydsl_cache) and "FLYDSL_RUNTIME_CACHE_DIR" not in os.environ
 
 if AITER_TRITON_ONLY:
     logger.info("Triton ops only: CK and HIP ops (and their JIT build) are skipped.")
+    # aiter.ops.triton modules read aiter.dtypes at import time.
+    from .utility import dtypes as dtypes
 elif AITER_AOT_IMPORT:
     from .jit import core as core
 else:
@@ -145,6 +147,7 @@ else:
     from .ops.moe_op import *
     from .ops.moe_sorting import *
     from .ops.moe_sorting_opus import *
+    from .ops.fused_moe_router import *
     from .ops.moe_mxfp4_aux import *
     from .ops.moe_nvfp4 import NvFp4MoeWeights, moe_nvfp4, uses_fallback  # noqa: F401
     from .ops.mla_sparse_prefill import *
