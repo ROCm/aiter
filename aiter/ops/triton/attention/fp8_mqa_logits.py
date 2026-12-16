@@ -154,6 +154,20 @@ def fp8_mqa_logits(
     # TODO: Currently assuming num_heads and head_size is power of 2.
     assert num_heads & (num_heads - 1) == 0, "num q. heads should be power of 2."
     assert head_size & (head_size - 1) == 0, "head size should be power of 2."
+    # Check deterministic support before the output is allocated or cleared.
+    use_gluon = TRITON_GE_36 and _gluon_fp8_mqa_logits_kernel is not None
+    if deterministic:
+        if arch != "gfx950":
+            raise ValueError(
+                f"fp8_mqa_logits(deterministic=True) is verified on gfx950 only, "
+                f"got {arch}"
+            )
+        if use_gluon and head_size >= 128 and num_heads < 8:
+            # These logits are wrong and change from run to run, also by default.
+            raise ValueError(
+                "fp8_mqa_logits(deterministic=True) on the gfx950 Gluon kernel "
+                f"needs 8 heads or more at head size {head_size}, got {num_heads}"
+            )
     # An allocated output pads each row to 256 columns.
     aligned_size = 256
     seq_len_kv_aligned = (seq_len_kv + aligned_size - 1) // aligned_size * aligned_size
@@ -206,19 +220,6 @@ def fp8_mqa_logits(
             device=Q.device,
         )[:, :seq_len_kv]
 
-    use_gluon = TRITON_GE_36 and _gluon_fp8_mqa_logits_kernel is not None
-    if deterministic:
-        if arch != "gfx950":
-            raise ValueError(
-                f"fp8_mqa_logits(deterministic=True) is verified on gfx950 only, "
-                f"got {arch}"
-            )
-        if use_gluon and head_size >= 128 and num_heads < 8:
-            # These logits are wrong and change from run to run, also by default.
-            raise ValueError(
-                "fp8_mqa_logits(deterministic=True) on the gfx950 Gluon kernel "
-                f"needs 8 heads or more at head size {head_size}, got {num_heads}"
-            )
     stride_q_s, stride_q_h, stride_q_d = Q.stride()
     stride_kv_s, stride_kv_d = KV.stride()
     stride_w_s, stride_w_h = weights.stride()

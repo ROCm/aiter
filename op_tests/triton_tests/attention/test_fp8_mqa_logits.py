@@ -510,3 +510,10 @@ def test_fp8_mqa_logits_deterministic_refuses_unverified_shapes(monkeypatch):
     monkeypatch.setattr(fp8_mqa_logits_module, "arch", "gfx942")
     with pytest.raises(ValueError, match="gfx950 only"):
         fp8_mqa_logits(q, kv, scales, weights, ks, ke, True, deterministic=True)
+    # A refused call must not touch the caller's buffer, also with clean_logits.
+    out = torch.zeros(4, 64, device="cuda", dtype=torch.float32)
+    with pytest.raises(ValueError, match="gfx950 only"):
+        fp8_mqa_logits(
+            q, kv, scales, weights, ks, ke, True, out=out, deterministic=True
+        )
+    assert torch.equal(out, torch.zeros_like(out))
