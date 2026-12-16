@@ -33,6 +33,7 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
     elements = tile_size * (2 if pipeline else 1)
     chunks = width // 16
     separate_extend = splits in (5, 9)
+    use_exp2 = width == 512 and heads == 64 and splits == 8
     vector_merge = width == 512 and heads == 64 and splits in (5, 8, 9)
     merge = build_sparse_merge(width, splits, heads if vector_merge else None)
     merge_threads = 128 if vector_merge else 256
@@ -81,7 +82,10 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
         query_tiles = [_pair(query, base + step * 32) for step in range_constexpr(width // 32)]
         results = [fx.Vector.filled(8, 0.0, fx.Float32).ir_value() for chunk in range_constexpr(chunks)]
         initial = (split == 0).select(fx.Float32(1.0), fx.Float32(0.0))
-        results += [sink[head].ir_value(), initial.ir_value()]
+        log2e = fx.Float32(1.4426950408889634)
+        score_scale = scale * log2e if use_exp2 else scale
+        sink_score = sink[head] * log2e if use_exp2 else sink[head]
+        results += [sink_score.ir_value(), initial.ir_value()]
         for source in range_constexpr(2):
             pool = (prefix, extend)[source]
             pool_rows = (prefix_rows, extend_rows)[source]
@@ -142,15 +146,16 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
                     vector = scores[block].load()
                     for item in range_constexpr(8):
                         valid = flags[thread // 32 * 32 + block * 16 + half * 8 + item] != 0
-                        logit = valid.select(vector[item] * scale, fx.Float32(float('-inf')))
+                        logit = valid.select(vector[item] * score_scale, fx.Float32(float('-inf')))
                         logits.append(logit)
                         peak = fx.maxnumf(peak, logit)
                 peak = fx.maxnumf(peak, peak.shuffle_xor(16, 32))
-                factor = fx.exp(previous - peak)
+                factor = fx.exp2(previous - peak) if use_exp2 else fx.exp(previous - peak)
                 probabilities = []
                 total = fx.Float32(0.0)
                 for item in range_constexpr(16):
-                    weight = fx.exp(logits[item] - peak)
+                    delta = logits[item] - peak
+                    weight = fx.exp2(delta) if use_exp2 else fx.exp(delta)
                     total = total + weight
                     probabilities.append(weight.to(fx.BFloat16))
                 total = total + total.shuffle_xor(16, 32) + factor * fx.Float32(state[chunks + 1])
@@ -177,7 +182,8 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
             for chunk in range_constexpr(chunks):
                 fx.add_offset(fx.get_iter(partials), target + chunk * 16).store(fx.Vector(results[chunk]))
             if half == 0:
-                partials[token, head, split, width] = fx.Float32(results[chunks])
+                maximum = fx.Float32(results[chunks])
+                partials[token, head, split, width] = maximum / log2e if use_exp2 else maximum
                 partials[token, head, split, width + 1] = fx.Float32(results[chunks + 1])
 
     @flyc.jit
