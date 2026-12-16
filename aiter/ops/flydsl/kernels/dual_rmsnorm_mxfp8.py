@@ -118,4 +118,8 @@ def build_dual_norm(device, query_width, key_width, query_stride, key_stride):
             eps_query, eps_key, floor,
         ).launch(grid=(rows, 1, 1), block=(128, 1, 1), stream=stream)
 
+    launch.compile_hints["llvm_options"] = {
+        "amdgpu-kernarg-preload": True,
+        "amdgpu-kernarg-preload-count": 17,
+    }
     return launch
