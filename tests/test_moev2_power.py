@@ -424,7 +424,7 @@ def test_one_conversion_at_a_time_reads_and_publishes(monkeypatch):
     _, blank = _rows()["blank"]
     name = _write(power.POWER / "m_tuned_fmoe.csv", [_power_row(blank)])
     new_token = blank["token"] + 7919
-    real = power._convert_name
+    real, real_convert = power._convert_name, power._convert
     converting, resume, order = threading.Event(), threading.Event(), []
 
     def first_waits(*args):
@@ -435,13 +435,17 @@ def test_one_conversion_at_a_time_reads_and_publishes(monkeypatch):
             assert resume.wait(30)
         return real(*args)
 
-    def run():
-        power.convert(*_ARCH)
+    def publishes(*args):
+        # Recorded with the lock still held: after `convert` returns, the other
+        # thread may already hold it.
+        result = real_convert(*args)
         order.append(f"{threading.current_thread().name} published")
+        return result
 
     monkeypatch.setattr(power, "_convert_name", first_waits)
-    first = threading.Thread(target=run, name="first")
-    second = threading.Thread(target=run, name="second")
+    monkeypatch.setattr(power, "_convert", publishes)
+    first = threading.Thread(target=power.convert, args=_ARCH, name="first")
+    second = threading.Thread(target=power.convert, args=_ARCH, name="second")
     first.start()
     try:
         assert converting.wait(30)
