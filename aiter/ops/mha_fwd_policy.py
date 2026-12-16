@@ -326,9 +326,44 @@ def config_digest(config: Mapping[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()[:12]
 
 
+def triton_resolving_arch() -> str:
+    """The arch Triton's own config resolver reads in this process.
+
+    Triton fixes it once, from its current target. It is not the arch of the
+    device a call runs on, and not always the first device ``get_gfx_runtime``
+    reports.
+    """
+    try:
+        from .triton.utils._triton import arch_info
+
+        return arch_info.get_arch()
+    except Exception:  # noqa: BLE001 - no Triton driver: the node-wide arch
+        return get_gfx_runtime()
+
+
+def _host_gfx_archs() -> frozenset[str]:
+    return frozenset(
+        get_gfx_runtime_for_device(device)
+        for device in range(torch.cuda.device_count())
+    )
+
+
 def _triton_row_rejection(row: dict, problem: MhaFwdProblem) -> str | None:
-    """Why a Triton or Gluon row must not be honored on this GPU, else None."""
+    """Why a Triton or Gluon row must not be honored on this host, else None.
+
+    The digest is of the tile Triton resolves for ``triton_resolving_arch()``
+    only. A row for another arch that a device here runs on cannot be checked,
+    so it is not honored. A row for an arch no device here has is never matched.
+    """
     backend = row["backend"].strip()
+    arch = triton_resolving_arch()
+    if problem.gfx != arch:
+        if problem.gfx in _host_gfx_archs():
+            return (
+                f"Triton resolves its {backend} tile for {arch} in this process, "
+                f"so the {problem.gfx} digest cannot be checked"
+            )
+        return None
     reason = triton_unsupported_reason(problem, backend)
     if reason is not None:
         return reason
@@ -350,7 +385,8 @@ def _load_mha_fwd_tuning_table(path: str) -> dict[tuple[Any, ...], str]:
     """``MhaFwdProblem.native_key()`` -> backend.
 
     A bad row is skipped with a warning, so one row cannot break every MHA call.
-    Only Triton and Gluon rows for this GPU's arch are checked against Triton.
+    Triton and Gluon rows are checked against the arch Triton resolves for.
+    A row for another arch that a device here runs on is skipped.
     """
     table: dict[tuple[Any, ...], str] = {}
     if not os.path.isfile(path):
@@ -377,10 +413,7 @@ def _load_mha_fwd_tuning_table(path: str) -> dict[tuple[Any, ...], str]:
                 if backend not in MHA_FWD_BACKENDS:
                     raise ValueError(f"unknown backend {backend!r}")
                 problem = MhaFwdProblem.from_mapping({"gpu_model": "", **row})
-                if (
-                    backend in MHA_FWD_TRITON_BACKENDS
-                    and problem.gfx == get_gfx_runtime()
-                ):
+                if backend in MHA_FWD_TRITON_BACKENDS:
                     reason = _triton_row_rejection(row, problem)
                     if reason is not None:
                         raise ValueError(reason)

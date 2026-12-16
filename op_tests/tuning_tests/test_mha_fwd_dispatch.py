@@ -314,9 +314,10 @@ class TestMhaFwdTable(_Table):
 
 
 class TestTritonRows(_Table):
-    def load(self, rows, gfx="gfx942", tile=TRITON_TILE):
+    def load(self, rows, gfx="gfx942", tile=TRITON_TILE, host=()):
         with (
-            mock.patch.object(policy, "get_gfx_runtime", return_value=gfx),
+            mock.patch.object(policy, "triton_resolving_arch", return_value=gfx),
+            mock.patch.object(policy, "_host_gfx_archs", return_value=frozenset(host)),
             mock.patch.object(policy, "triton_config", return_value=tile) as resolve,
         ):
             table = policy._load_mha_fwd_tuning_table(self.use(rows))
@@ -355,7 +356,12 @@ class TestTritonRows(_Table):
             with self.subTest(error=type(error).__name__):
                 policy.clear_mha_fwd_tuning_cache()
                 with (
-                    mock.patch.object(policy, "get_gfx_runtime", return_value="gfx942"),
+                    mock.patch.object(
+                        policy, "triton_resolving_arch", return_value="gfx942"
+                    ),
+                    mock.patch.object(
+                        policy, "_host_gfx_archs", return_value=frozenset()
+                    ),
                     mock.patch.object(policy, "triton_config", side_effect=error),
                     self.assertLogs("aiter", level="WARNING"),
                 ):
@@ -392,6 +398,30 @@ class TestTritonRows(_Table):
         )
         self.assertEqual(len(table), 1)
         resolve.assert_not_called()
+
+    def test_a_row_for_another_arch_on_this_host_is_not_honored_unchecked(self):
+        """Triton resolves one tile per process, so it cannot vouch for the
+        digest of a row tuned for the other arch a device here runs on."""
+        for digest in ("stale", policy.config_digest(TRITON_TILE)):
+            with self.subTest(digest=digest):
+                policy.clear_mha_fwd_tuning_cache()
+                row = _tuned_row("triton", config_digest=digest, gfx="gfx950")
+                with self.assertLogs("aiter", level="WARNING") as logs:
+                    table, resolve = self.load(
+                        [row], gfx="gfx942", host=("gfx942", "gfx950")
+                    )
+                self.assertEqual(table, {})
+                resolve.assert_not_called()
+                self.assertIn("gfx950 digest cannot be checked", logs.output[0])
+
+    def test_a_row_for_the_arch_triton_resolves_is_checked_on_a_mixed_host(self):
+        table, resolve = self.load(
+            [_tuned_row("triton", config_digest=TRITON_DIGEST)],
+            gfx="gfx942",
+            host=("gfx942", "gfx950"),
+        )
+        self.assertEqual(list(table.values()), ["triton"])
+        resolve.assert_called_once()
 
     @unittest.skipUnless(torch.cuda.is_available(), "Triton resolves per GPU arch")
     def test_the_digest_is_of_the_tile_triton_itself_resolves(self):
@@ -500,6 +530,37 @@ class TestMhaFwdHardware(unittest.TestCase):
             self.assertEqual(
                 policy._mha_fwd_local_hardware(1), ("gfx950", "mi355x", "256")
             )
+
+
+class TestTritonRowsOnTwoDevices(_Table):
+    """Device 0 is a gfx942 and Triton resolves for it; device 1 is a gfx950."""
+
+    def setUp(self):
+        super().setUp()
+        for patch in (
+            mock.patch("torch.cuda.device_count", return_value=len(TWO_DEVICES)),
+            mock.patch(
+                "torch.cuda.get_device_properties",
+                side_effect=lambda i: mock.Mock(gcnArchName=TWO_DEVICES[i][0]),
+            ),
+            mock.patch.object(policy, "triton_resolving_arch", return_value="gfx942"),
+            mock.patch.object(policy, "triton_config", return_value=TRITON_TILE),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_the_host_archs_are_those_of_every_device(self):
+        self.assertEqual(policy._host_gfx_archs(), {"gfx942", "gfx950"})
+
+    def test_a_gfx950_triton_row_with_a_stale_digest_is_not_honored(self):
+        rows = [
+            _tuned_row("triton", config_digest="stale", gfx="gfx950"),
+            _tuned_row("triton", config_digest=TRITON_DIGEST, gfx="gfx942"),
+        ]
+        with self.assertLogs("aiter", level="WARNING") as logs:
+            table = policy._load_mha_fwd_tuning_table(self.use(rows))
+        self.assertEqual({key[0] for key in table}, {"gfx942"})
+        self.assertIn("gfx950 digest cannot be checked", logs.output[0])
 
 
 class TestMhaFwdLookup(_Table):
