@@ -1377,7 +1377,8 @@ def _fused_moe_impl(
     if is_placed(w1) or is_placed(w2):
         raise ValueError(
             "MoE weights placed by moe_shuffle_weight_scale are readable only by "
-            "the gfx1250 grouped MoE path, which this call does not take"
+            "the gfx1250 grouped MoE path, which this call does not take; load "
+            "them with AITER_IOD_PLACE=0 to keep the shuffled layout"
         )
     if herd_topk and get_gfx() == "gfx1250":
         raise ValueError(

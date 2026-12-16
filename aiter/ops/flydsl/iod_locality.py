@@ -387,7 +387,9 @@ def _place(w, w_scales, E, N, K):
 
 def mode() -> int:
     """1 on gfx1250 (place the MoE weights at load time and run the
-    domain-parity persistent schedule on the IOD-local B), 0 elsewhere."""
+    domain-parity persistent schedule on the IOD-local B), 0 elsewhere or with
+    ``AITER_IOD_PLACE=0``: placed weights are readable only by the gfx1250
+    grouped MoE, so the switch keeps every other path open."""
     import os
 
     from aiter.jit.utils.chip_info import get_gfx_runtime
@@ -491,6 +493,7 @@ def lookup(w, w_scales, N, K, tile_n, tile_k):
     if why:
         raise ValueError(
             f"[iod_locality] weight {tuple(w.shape)} is IOD-placed and this "
-            f"GEMM cannot read it: {why}"
+            f"GEMM cannot read it: {why} (AITER_IOD_PLACE=0 at load time keeps "
+            "the shuffled layout)"
         )
     return tab, 1, GROUP

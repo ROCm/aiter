@@ -169,3 +169,24 @@ def test_not_whole_granule_pairs_stays_unplaced(iod):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+@pytest.fixture
+def gfx1250(monkeypatch):
+    fake = type(sys)("aiter.jit.utils.chip_info")
+    fake.get_gfx_runtime = lambda: "gfx1250"
+    monkeypatch.setitem(sys.modules, "aiter.jit.utils.chip_info", fake)
+
+
+def test_switch_turns_placement_off(iod, gfx1250, monkeypatch):
+    monkeypatch.setenv("AITER_IOD_PLACE", "0")
+    assert iod.mode() == 0
+
+
+@pytest.mark.parametrize("value", [None, "1"])
+def test_placement_on_by_default(iod, gfx1250, monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("AITER_IOD_PLACE", raising=False)
+    else:
+        monkeypatch.setenv("AITER_IOD_PLACE", value)
+    assert iod.mode() == 1
