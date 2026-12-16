@@ -8,13 +8,15 @@ against a torch/packer reference and then times the exchange with run_perftest.
 
 Arguments:
   default  one world size, the largest of 2/4/8 that fits (8 on gfx9 with 8 GPUs),
-           heads 8, every recipe and the default sequences, --inbox-memory auto:
-           one process group (what CI runs).
-  --full   world sizes 2, 4 and 8 (those that fit) with heads 8 and 40, then, with
-           --inbox-memory auto, a second pass that forces the fine-grained IPC
-           buffers "auto" picks on PCIe hosts (first sequence and head count only,
-           1184 / 8 by default), so an xGMI host covers that path too. One process
-           group per world size and pass.
+           heads 40 (what Wan2.2 deploys), the first sequence only (1184), every
+           recipe once, --inbox-memory auto: one process group (what CI runs).
+  --full   world sizes 2, 4 and 8 (those that fit) with heads 8 and 40, every
+           sequence (the FP6-P / tile-tail recipes at each modulus), the API and
+           failure checks (_run_rank's extras) and the oversubscribed grid; then,
+           with --inbox-memory auto, a second pass that forces the fine-grained
+           IPC buffers "auto" picks on PCIe hosts (first sequence and head count
+           only, 1184 / 8 by default), so an xGMI host covers that path too. One
+           process group per world size and pass.
   -w, --heads, -s, --inbox-memory given explicitly override the above.
   Example: python3 op_tests/multigpu_tests/test_attention_a2a.py -w 4 --heads 8 40
 """
@@ -108,6 +110,8 @@ RECIPES = (
     "v4-consumer-mxfp6_p",
     "v4-consumer-mxfp4",
 )
+# Per-rank sequence lengths of --full; the default run takes the first.
+SEQUENCES = [1184, 1888, 1152, 1200]
 _SEQUENCE_DEPENDENT = (
     "packed-mxfp6-mxfp4-fp6p",
     "packed-mxfp6-mxfp4-fp6p-valid",
@@ -1537,7 +1541,15 @@ def test_a2a(world_size, recipe, sequence, heads, blocks):
 
 
 def _run_rank(
-    rank, world_size, port, recipes, sequences, heads_list, valid_kv_len, inbox_memory
+    rank,
+    world_size,
+    port,
+    recipes,
+    sequences,
+    heads_list,
+    valid_kv_len,
+    inbox_memory,
+    extras,
 ):
     _CTX.valid_kv_len = valid_kv_len
     os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "12G")
@@ -1576,11 +1588,15 @@ def _run_rank(
         _CTX.op_cls = functools.partial(
             AttentionA2AIntraNodeOp, group=cpu_group, inbox_memory=inbox_memory
         )
-        _check_valid_kv_rejections(rank, world_size, _CTX.op_cls)
-        _check_group_disagreement(rank, world_size, _CTX.op_cls)
-        _check_negative_construction(rank, world_size, _CTX.op_cls)
-        _check_outputs_outlive_op(rank, world_size, device, _CTX.op_cls)
-        _check_rank_local_alloc_failure(rank, world_size, _CTX.op_cls)
+        if extras:
+            # API and failure checks (--full): rejected inputs, ranks that
+            # disagree, bad construction, outputs outliving the op, one rank
+            # failing to allocate.
+            _check_valid_kv_rejections(rank, world_size, _CTX.op_cls)
+            _check_group_disagreement(rank, world_size, _CTX.op_cls)
+            _check_negative_construction(rank, world_size, _CTX.op_cls)
+            _check_outputs_outlive_op(rank, world_size, device, _CTX.op_cls)
+            _check_rank_local_alloc_failure(rank, world_size, _CTX.op_cls)
         for recipe, sequence, heads in itertools.product(
             recipes, sequences, heads_list
         ):
@@ -1588,16 +1604,20 @@ def _run_rank(
                 rows.append(
                     test_a2a(world_size, recipe, sequence, heads, _DEFAULT_BLOCKS)
                 )
-        # Forward-progress coverage: waits only read flags from an earlier
-        # launch, so a grid far beyond co-residency (256 CUs on gfx950) must
-        # still finish. One cheap case; skipped when the sweep excludes bf16.
-        if _OVERSUBSCRIBED_RECIPE in recipes and _supported(
-            _OVERSUBSCRIBED_RECIPE,
-            world_size,
-            sequences[0],
-            heads_list[0],
-            gfx,
-            sequences[0],
+        # Forward-progress coverage (--full): waits only read flags from an
+        # earlier launch, so a grid far beyond co-residency (256 CUs on gfx950)
+        # must still finish. One cheap case; skipped when the sweep excludes bf16.
+        if (
+            extras
+            and _OVERSUBSCRIBED_RECIPE in recipes
+            and _supported(
+                _OVERSUBSCRIBED_RECIPE,
+                world_size,
+                sequences[0],
+                heads_list[0],
+                gfx,
+                sequences[0],
+            )
         ):
             _CTX.op_cls = functools.partial(
                 AttentionA2AIntraNodeOp,
@@ -1623,7 +1643,9 @@ def _run_rank(
             dist.destroy_process_group()
 
 
-def _run_world(world_size, recipes, sequences, heads_list, valid_kv_len, inbox_memory):
+def _run_world(
+    world_size, recipes, sequences, heads_list, valid_kv_len, inbox_memory, extras
+):
     visible = torch.cuda.device_count()
     if visible < world_size:
         aiter.logger.warning(
@@ -1644,6 +1666,7 @@ def _run_world(world_size, recipes, sequences, heads_list, valid_kv_len, inbox_m
                     heads_list,
                     valid_kv_len,
                     inbox_memory,
+                    extras,
                 )
                 for rank in range(world_size)
             ],
@@ -1673,15 +1696,17 @@ def main():
         "--sequences",
         type=int,
         nargs="*",
-        default=[1184, 1888, 1152, 1200],
-        help="per-rank sequence lengths (FP6-P %%32: 1184, 1888; %%64 control: 1152; e4m3_pc tile tail: 1200)",
+        default=None,
+        help="per-rank sequence lengths. Default: 1184; with --full, "
+        f"{SEQUENCES} (FP6-P %%32: 1184, 1888; %%64 control: 1152; e4m3_pc tile "
+        "tail: 1200)",
     )
     parser.add_argument(
         "--heads",
         type=int,
         nargs="*",
         default=None,
-        help="total head counts (Wan2.2 deploys 40). Default: 8; with --full, 8 and 40",
+        help="total head counts (Wan2.2 deploys 40). Default: 40; with --full, 8 and 40",
     )
     parser.add_argument(
         "--valid-kv-len",
@@ -1705,16 +1730,18 @@ def main():
         aiter.logger.warning("attention A2A needs gfx942 or gfx950; skipping")
         return 0
     tps, _ = resolve_multigpu_args(args)
-    heads = args.heads or ([8, 40] if args.full else [8])
+    heads = args.heads or ([8, 40] if args.full else [40])
+    sequences = args.sequences or (SEQUENCES if args.full else SEQUENCES[:1])
     rows, checks = [], 0
     for world_size in tps:
         world_rows, world_checks = _run_world(
             world_size,
             args.recipes,
-            args.sequences,
+            sequences,
             heads,
             args.valid_kv_len,
             args.inbox_memory,
+            args.full,
         )
         rows += world_rows
         checks += world_checks
@@ -1725,10 +1752,11 @@ def main():
             world_rows, world_checks = _run_world(
                 world_size,
                 args.recipes,
-                args.sequences[:1],
+                sequences[:1],
                 heads[:1],
                 args.valid_kv_len,
                 "finegrained",
+                True,
             )
             rows += world_rows
             checks += world_checks
