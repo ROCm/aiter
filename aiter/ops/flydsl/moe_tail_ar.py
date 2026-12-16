@@ -348,6 +348,11 @@ def keep_gemm2(args, kw, tp_gather, tokens: int) -> KeptGemm2 | None:
         if ENABLED and ids is not None:
             _declined("keep_gemm2", f"{tokens} rows")
         return None
+    if not (JOIN_FIRST_OK or ADDEND_POLL) and not SHARED_DOWN:
+        # nobody could take the held-back GEMM2: the tail's addend still needs its stream join, no join mode
+        # lets the launch run with it, and no front registered a shared down. Held back, GEMM2 would only launch
+        # behind that join; production's launch order stays (read at call time: the caller sets the modes)
+        return None
     from aiter.ops.flydsl.moe_deferred_tail import _defer_scope
 
     if _defer_scope() is None:
