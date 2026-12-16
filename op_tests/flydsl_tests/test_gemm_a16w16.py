@@ -351,6 +351,30 @@ def main():
         )
 
 
+def test_projection_coalesced_store():
+    """Check partial row tiles and untouched padding for both store widths."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16
+
+    if get_gfx_runtime() != "gfx1250":
+        return
+    rows, columns, depth = 273, 512, 2048
+    inputs = torch.randn(rows, depth, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(columns, depth, device="cuda", dtype=torch.bfloat16)
+    expected = inputs.float() @ weights.float().T
+    for dtype in (torch.float32, torch.bfloat16):
+        guarded = torch.full((rows + 256, columns + 16), -17, device="cuda", dtype=dtype)
+        output = guarded[:rows, :columns]
+        result = gemm_a16w16(
+            inputs, weights, dtype=dtype, y=output, tile_m=256, tile_n=256,
+            tile_k=64, m_warp=2, n_warp=4, num_buffers=3, variant="compute_bound",
+        )
+        assert result.data_ptr() == output.data_ptr()
+        torch.testing.assert_close(output.float(), expected, atol=0.01, rtol=0.005)
+        assert (guarded[rows:] == -17).all().item()
+        assert (guarded[:, columns:] == -17).all().item()
+
+
 def test_projection_dispatch_replay(monkeypatch):
     """Check caller-owned output and graph replays for BF16 projection tiles."""
     from aiter.jit.utils.chip_info import get_gfx_runtime

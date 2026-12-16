@@ -160,6 +160,23 @@ def compile_gemm_a16w16(
 
     _TDMS_PER_TILE = 2  # A + B
     n_edge = N % tile_n
+    coalesced_store = (
+        (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers)
+        == (256, 256, 64, 2, 4, 3)
+        and variant == "compute_bound" and split_k == 1
+        and in_dtype == "bf16" and out_dtype in ("bf16", "f32")
+        and not add_bias and activation is None and not n_edge
+        and physical_mk and not physical_kn
+    )
+    store_parts = 1 if out_dtype == "bf16" else 2
+    store_group = 4 // store_parts
+    store_pitch = WAVE_SIZE * store_parts + 1
+    store_width = 8 // store_parts
+    if coalesced_store:
+        _req(
+            m_warp * store_group * WMMA_M * store_pitch * 8 <= num_buffers * lds_a_elems,
+            "Coalesced output tile exceeds the reused A allocation",
+        )
 
     @flyc.kernel
     def kernel_gemm_a16w16(
@@ -612,7 +629,38 @@ def compile_gemm_a16w16(
                 col_base = blk_n + warp_n_base + wn * WMMA_N + lane_kgrp * 8
                 return row, col_base
 
-            if const_expr(split_k == 1):
+            if const_expr(coalesced_store):
+                lane = lane_kgrp * 16 + lane16
+                write_col = (wave_n_idx * 8 + lane_kgrp) * store_parts
+                for phase in range_constexpr(wmma_m_rep // store_group):
+                    gpu.barrier()
+                    for local in range_constexpr(store_group):
+                        wm = phase * store_group + local
+                        src_row = (wave_m_idx * store_group + local) * WMMA_M + lane16
+                        for wn in range_constexpr(wmma_n_rep):
+                            acc = final_accs[wm * wmma_n_rep + wn]
+                            for part in range_constexpr(store_parts):
+                                if const_expr(_half_out):
+                                    bits = fx.Vector(acc).to(_out_num)
+                                else:
+                                    bits = _vec4(acc, part).bitcast(fx.BFloat16)
+                                slot = src_row * store_pitch + write_col + wn * 2 * store_parts + part
+                                fx.ptr_store(bits.ir_value(), fx.add_offset(big_a_mem, slot * 8))
+                    gpu.barrier()
+                    for step in range_constexpr(store_group * 4):
+                        local_row = wave_n_idx + step * n_warp
+                        read_row = wave_m_idx * store_group * WMMA_M + local_row
+                        row = blk_m + warp_m_base + phase * store_group * WMMA_M + local_row
+                        for part in range_constexpr(store_parts):
+                            vec_col = lane + part * WAVE_SIZE
+                            slot = read_row * store_pitch + vec_col
+                            bits = fx.ptr_load(
+                                fx.add_offset(big_a_mem, slot * 8), result_type=T.vec(8, elem_ty)
+                            )
+                            value = bits if _half_out else bits.bitcast(fx.Float32)
+                            offset = row * ld_y + blk_n + vec_col * store_width
+                            fx.copy(st_atom, _rmem_vec(value, store_width, _acc_ty), gY[None, offset])
+            elif const_expr(split_k == 1):
                 for wm in range_constexpr(wmma_m_rep):
                     for wn in range_constexpr(wmma_n_rep):
                         row, col_base = _coords(wm, wn)
