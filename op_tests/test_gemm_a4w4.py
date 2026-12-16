@@ -1308,6 +1308,32 @@ def check_bpreshuffle_launch_limits():
         ),
     ]:
         check_case(case, shape, match)
+
+    # Inputs the planner never passes on, so only the raw entry sees them.
+    def raw_rejected(case, kid, shape, split_k, match):
+        xq, wq, y, xs, ws = operands(*shape)
+        rejected(
+            match,
+            f"raw launch kid {kid} {case}",
+            lambda: _opus_gemm_a4w4_bpreshuffle_launch_raw(
+                xq, wq, y, xs, ws, None, kid, split_k
+            ),
+            y,
+        )
+
+    # A split-K .co kid bounds splitK by K / B_K before it forms splitK * B_K
+    # (2^24 * 256 = 2^32 wraps to 0 in int).
+    sk = [k for k, i in kids.items() if getattr(i, "co_variant", None) == "sk"]
+    assert sk, "no split-K .co kid in the OPUS a4w4 bpreshuffle table"
+    raw_rejected(
+        "splitK=2^24 over K / 256", min(sk), (1, 1, 16, 256), 2**24, "must be >= splitK"
+    )
+    # K = 2^31 does not fit the int kernel arguments (narrowed, it would pass the
+    # tile range check): rejected on the int64 shape. About 21 GiB of operands.
+    if torch.cuda.mem_get_info()[0] < 22 * 2**30:
+        aiter.logger.info("opus a4w4 bpreshuffle K=2^31 launch: skipped (GPU memory)")
+    else:
+        raw_rejected("K=2^31", min(kids), (1, 1, 16, 2**31), 1, "M, N, K must be <=")
     aiter.logger.info("opus a4w4 bpreshuffle launch limits: rejected before launch")
 
 

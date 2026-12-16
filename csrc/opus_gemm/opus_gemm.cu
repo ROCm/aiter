@@ -620,6 +620,13 @@ void opus_gemm_a4w4_bpreshuffle_launch(
               entry, ": K must be a multiple of 256 (got K=", K, ")");
   AITER_CHECK(N % 16 == 0 && N > 0,
               entry, ": N must be a multiple of 16 (got N=", N, ")");
+  // The launchers and kernels hold M / N / K (and M / N rounded up to a tile of at
+  // most 256) and batch in int; K <= dim_max also keeps the scale block stride
+  // (32 * cols) in int.
+  constexpr int64_t dim_max = INT32_MAX - 255;
+  AITER_CHECK(M <= dim_max && N <= dim_max && K <= dim_max && batch <= INT32_MAX,
+              entry, ": M, N, K must be <= ", dim_max, " and batch <= ", INT32_MAX,
+              " (got M=", M, " N=", N, " K=", K, " batch=", batch, ")");
   const int64_t cols = (K / 32 + 7) / 8 * 8;
   auto check_scale = [&](const aiter_tensor_t& s, int64_t rows, const char* name) {
     AITER_CHECK(s.element_size() == 1, entry, ": ", name, " must be e8m0 (1 byte)");
@@ -632,6 +639,8 @@ void opus_gemm_a4w4_bpreshuffle_launch(
                 cols, " columns (got ", s.size(-1), ")");
     AITER_CHECK(r >= (rows + 31) / 32 * 32 && r % 32 == 0, entry, ": ", name, " needs >= ",
                 (rows + 31) / 32 * 32, " rows per batch, a multiple of 32 (got ", r, ")");
+    AITER_CHECK(r <= INT32_MAX, entry, ": ", name, " must have <= ", INT32_MAX,
+                " rows per batch (got ", r, ")");
   };
   check_scale(x_scale, M, "x_scale");
   check_scale(w_scale, N, "w_scale");

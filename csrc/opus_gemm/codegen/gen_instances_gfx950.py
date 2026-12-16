@@ -3477,6 +3477,7 @@ void
 # Shape and scale geometry shared by both a4w4 launchers.
 _A4W4_BPRESHUFFLE_KARGS = """
     static_assert(std::is_same<D_C, bf16_t>::value, "a4w4 writes bf16");
+    // opus_gemm_a4w4_bpreshuffle_launch bounds batch / M / N / K and the scale rows to int.
     const int batch = XQ.size(0);
     const int M = XQ.size(1);
     const int K = XQ.size(2) * 2;  // fp4x2: two elements per byte
@@ -3484,6 +3485,12 @@ _A4W4_BPRESHUFFLE_KARGS = """
     const int sf_cols_a = x_scale.size(-1), sf_cols_b = w_scale.size(-1);
     const int sf_rows_a = x_scale.dim() == 3 ? x_scale.size(1) : x_scale.size(0) / batch;
     const int sf_rows_b = w_scale.dim() == 3 ? w_scale.size(1) : w_scale.size(0) / batch;
+    // The kernel binds one tile of A / B / C to a buffer descriptor with a 32-bit
+    // byte range and indexes it with int offsets over the full tile.
+    AITER_CHECK((int64_t){tile_max} * (K / 2) <= INT32_MAX && (int64_t)2 * {bm} * N <= INT32_MAX,
+                "{name}: one {bm}x{bn} tile of the operands is over the 2 GiB buffer range the kernel "
+                "addresses (needs {tile_max} * K / 2 <= ", INT32_MAX, " and 2 * {bm} * N <= ", INT32_MAX,
+                ", got N=", N, " K=", K, ")");
 
     {kargs_name} kargs{{}};
     kargs.ptr_a = XQ.data_ptr();
@@ -3505,13 +3512,7 @@ _A4W4_BPRESHUFFLE_KARGS = """
     kargs.stride_sfb = 32 * sf_cols_b;
     kargs.stride_sfa_batch = static_cast<long long>(sf_rows_a) * sf_cols_a;
     kargs.stride_sfb_batch = static_cast<long long>(sf_rows_b) * sf_cols_b;
-    auto stream = aiter::getCurrentHIPStream();
-    // The kernel binds one tile of A / B / C to a buffer descriptor with a 32-bit
-    // byte range and indexes it with int offsets over the full tile.
-    AITER_CHECK((int64_t){tile_max} * (K / 2) <= INT32_MAX && (int64_t)2 * {bm} * N <= INT32_MAX,
-                "{name}: one {bm}x{bn} tile of the operands is over the 2 GiB buffer range the kernel "
-                "addresses (needs {tile_max} * K / 2 <= ", INT32_MAX, " and 2 * {bm} * N <= ", INT32_MAX,
-                ", got N=", N, " K=", K, ")");"""
+    auto stream = aiter::getCurrentHIPStream();"""
 
 
 def _a4w4_bpreshuffle_kargs(k, kargs_name, bm, bn):
@@ -3565,6 +3566,8 @@ def gen_a4w4_bpreshuffle_co_instance(
     mode = A4W4_BPRESHUFFLE_CO_MODE[variant]
     if mode == 2:
         mode_code = f"""const int S = splitK < 1 ? 1 : splitK;
+    // S <= K / {k.B_K} first: S * {k.B_K} below stays within K.
+    AITER_CHECK(K / {k.B_K} >= S, "{k.name}: K / {k.B_K} must be >= splitK (K=", K, " splitK=", S, ")");
     AITER_CHECK(K % (S * {k.B_K}) == 0, "{k.name}: K=", K, " is not a multiple of splitK * {k.B_K} (splitK=", S, ")");
     kargs.split_k = S;
     AITER_CHECK(tiles64 * S <= INT32_MAX, "{k.name}: ", tiles64 * S, " blocks exceed int32 (M=", M, " N=", N,
