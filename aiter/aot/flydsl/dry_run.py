@@ -115,8 +115,13 @@ def _raw_stream_patches() -> list:
 
 
 def _torch_guard_modules() -> list:
-    # jit/core.py imports torch_guard through its own sys.path entry, so the
-    # module is loaded twice and each copy decorates its own ops.
+    # After `import aiter`, jit/core.py registers aiter.jit.utils.torch_guard
+    # as the top-level torch_guard, so both names are one module. Imported as
+    # jit.core with aiter/ on sys.path (setup.py's AOT build,
+    # aiter/utility/pretune.py, op_tests/cpp/mha/compile.py,
+    # op_tests/tuning_tests/test_fast_tuning.py), core.py aliases
+    # jit.utils.torch_guard instead while the op modules use
+    # aiter.jit.utils.torch_guard: two copies, each decorating its own ops.
     modules = []
     for name in ("torch_guard", "aiter.jit.utils.torch_guard"):
         module = sys.modules.get(name)
