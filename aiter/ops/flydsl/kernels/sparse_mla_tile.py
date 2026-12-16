@@ -32,7 +32,8 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
     tile_size = pitch * 32
     elements = tile_size * (2 if pipeline else 1)
     chunks = width // 16
-    vector_merge = width == 512 and heads == 64 and splits == 8
+    separate_extend = splits in (5, 9)
+    vector_merge = width == 512 and heads == 64 and splits in (5, 8, 9)
     merge = build_sparse_merge(width, splits, heads if vector_merge else None)
     merge_threads = 128 if vector_merge else 256
 
@@ -86,13 +87,21 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
             pool_rows = (prefix_rows, extend_rows)[source]
             indices = (prefix_ids, extend_ids)[source]
             pointers = (prefix_ptr, extend_ptr)[source]
-            start = pointers[token] + split * 32
+            stride = 32 * splits
             stop = pointers[token + 1]
+            start = pointers[token] + split * 32
+            if fx.const_expr(separate_extend):
+                if fx.const_expr(source == 0):
+                    stride = 32 * (splits - 1)
+                    start = (split == splits - 1).select(stop, start)
+                else:
+                    stride = 32
+                    start = (split == splits - 1).select(pointers[token], stop)
             if fx.const_expr(pipeline):
                 fx.gpu.barrier()
                 if start < stop:
                     gather(pool, pool_rows, indices, start, stop, tile, fx.Int32(0), thread // 32)
-            for position, state in range(start, stop, fx.Int32(32 * splits), init=results):
+            for position, state in range(start, stop, fx.Int32(stride), init=results):
                 offset = fx.Int32(position) + lane
                 slot = indices[(offset < stop).select(offset, start)]
                 live = (offset < stop) & (slot >= 0) & (slot < pool_rows)
@@ -101,9 +110,9 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
                 flags[thread] = live.select(fx.Int32(1), fx.Int32(0))
                 tile_base = fx.Int32(0)
                 if fx.const_expr(pipeline):
-                    tile_base = ((fx.Int32(position) - start) // (32 * splits) % 2) * tile_size
+                    tile_base = ((fx.Int32(position) - start) // stride % 2) * tile_size
                     tdm_ops.tensor_wait(0)
-                    following = fx.Int32(position) + 32 * splits
+                    following = fx.Int32(position) + stride
                     if following < stop:
                         gather(pool, pool_rows, indices, following, stop, tile, tile_size - tile_base, thread // 32)
                     fx.gpu.barrier()

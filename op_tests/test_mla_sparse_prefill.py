@@ -1083,9 +1083,9 @@ def test_mla_sparse_prefill(prec, n, h, total_pages, total_tokens, topk):
 @pytest.mark.parametrize(
     "tokens,heads,width",
     [(4, 8, 128), (8, 64, 512), (9, 64, 256), (32, 64, 512),
-     (33, 64, 256), (65, 64, 512), (65, 128, 512), (129, 64, 512)],
+     (33, 64, 256), (64, 64, 512), (65, 64, 512), (65, 128, 512), (129, 64, 512)],
 )
-@pytest.mark.parametrize("prefix_length", [0, 3, 128, 2048])
+@pytest.mark.parametrize("prefix_length", [0, 3, 128, 512, 2048])
 def test_flydsl_sparse_in_place(monkeypatch, tokens, heads, width, prefix_length):
     """Check empty, padded, and mixed CSR rows against the unpadded reference."""
     if _get_gpu_arch() != "gfx1250":
@@ -1115,7 +1115,7 @@ def test_flydsl_sparse_in_place(monkeypatch, tokens, heads, width, prefix_length
     extend[0].fill_(math.nan)
     prefix_ids = indices(list(range(1, prefix_length + 1)))
     prefix_ptr = indices([0, 0] + [prefix_length] * (tokens - 1))
-    if heads == 128:
+    if heads == 128 or prefix_length == 512:
         prefix_ids = prefix_ids.repeat(tokens - 2)
         prefix_ptr = indices([0, 0, 1, *range(1, tokens - 1)]) * prefix_length
     sink = torch.randn(heads, device="cuda", generator=generator)

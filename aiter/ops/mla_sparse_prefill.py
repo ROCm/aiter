@@ -834,6 +834,12 @@ def _mla_sparse_prefill_native(
                     entries = kv_indices_prefix.numel() + kv_indices_extend.numel()
                     short_context = query_heads >= 3072 and entries <= q.size(0) * 256
                     splits = 4 if query_heads > 4096 or short_context else 8
+                    if (
+                        q.size(1) == 64 and q.size(2) == 512 and q.size(0) <= 64
+                        and 256 * q.size(0) < entries <= 768 * q.size(0)
+                        and 0 < kv_indices_extend.numel() <= 64 * q.size(0)
+                    ):
+                        splits = 9 if query_heads <= 2048 else 5
                 elif (
                     num_kv_splits is None
                     and q.size(2) == 512
