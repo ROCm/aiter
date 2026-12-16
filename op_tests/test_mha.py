@@ -1147,6 +1147,13 @@ _OPUS_BATCH_IDS = [
 ]
 
 
+def _select_opus_for_test(monkeypatch):
+    """Test OPUS capability independently of the MI355X performance policy."""
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    monkeypatch.delenv("AITER_DISABLE_FMHA_OPUS", raising=False)
+    monkeypatch.setattr(mha_ops, "_gfx950_bf16_fwd_backend", lambda *a, **kw: "opus")
+
+
 def _opus_sink(nheads, enabled, hi=False):
     """One learned fp32 logit per query head, or None.
 
@@ -1278,9 +1285,9 @@ def test_flash_attn_func_opus(
     Env-gated (AITER_ENABLE_FMHA_OPUS=1); monkeypatched scoped to this test so the
     other cases keep exercising the default v3/CK dispatch.
     """
-    if get_gfx() != "gfx950":
+    if get_gfx_runtime() != "gfx950":
         pytest.skip("opus D=128 kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     _run_opus_batch_case(
         batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, 128, 128, causal
     )
@@ -1296,9 +1303,9 @@ def test_flash_attn_func_opus_d192_v128(
     batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, causal, monkeypatch
 ):
     """Exercise all supported OPUS D192/V128 shapes independently of tuning."""
-    if get_gfx() != "gfx950":
+    if get_gfx_runtime() != "gfx950":
         pytest.skip("opus D=192 kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     _run_opus_batch_case(
         batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, 192, 128, causal
     )
@@ -1350,9 +1357,9 @@ def test_flash_attn_func_opus_swa(
     window selects the kernel's LOCAL instance, a different mask path: the no-window
     cases never reach it, and the reference has to bound the scores on the left too.
     """
-    if get_gfx() != "gfx950":
+    if get_gfx_runtime() != "gfx950":
         pytest.skip("opus D=128 kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     _run_opus_batch_case(
         batch_size,
         seqlen_q,
@@ -1382,7 +1389,7 @@ def test_flash_attn_func_opus_d64(
     """
     if get_gfx_runtime() != "gfx950":
         pytest.skip("opus D=64 kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     _run_opus_batch_case(
         batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, 64, 64, causal
     )
@@ -1422,7 +1429,7 @@ def test_flash_attn_func_opus_sink(
     """
     if get_gfx_runtime() != "gfx950":
         pytest.skip("opus symmetric kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     _run_opus_batch_case(
         batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, d, d, causal, with_sink=True
     )
@@ -1441,7 +1448,7 @@ def test_flash_attn_func_opus_sink_dominant(
     """A dominant sink must remain finite by becoming the softmax reference max."""
     if get_gfx_runtime() != "gfx950":
         pytest.skip("opus symmetric kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     _run_opus_batch_case(
         batch_size,
         seqlen_q,
@@ -1462,7 +1469,7 @@ def test_flash_attn_func_opus_sink_posinf(causal, d, monkeypatch):
     """A +inf sink receives all probability: O is zero and LSE is +inf."""
     if get_gfx_runtime() != "gfx950":
         pytest.skip("opus symmetric kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     torch.manual_seed(0)
     nheads, nheads_k = 8, 2
     q = torch.randn(2, 64, nheads, d, device="cuda", dtype=dtypes.bf16)
@@ -1490,7 +1497,7 @@ def test_flash_attn_func_opus_sink_below_sentinel(seqlen_kv, d, monkeypatch):
     key still get LSE = sink and O = 0; elsewhere the sink is negligible."""
     if get_gfx_runtime() != "gfx950":
         pytest.skip("opus symmetric kernel requires gfx950")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
+    _select_opus_for_test(monkeypatch)
     torch.manual_seed(0)
     nheads, nheads_k = 8, 2
     # Causal with seqlen_q > seqlen_kv: the top rows are fully masked inside non-empty KV.

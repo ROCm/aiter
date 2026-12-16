@@ -283,14 +283,12 @@ def _supports_dense_flydsl(q, v):
     )
 
 
-def _force_dense_flydsl(q, v):
-    return os.getenv("AITER_FORCE_FLYDSL_MHA_FWD") == "1" and _supports_dense_flydsl(
-        q, v
-    )
-
-
-def _gfx950_bf16_fwd_backend(sq, sk, batch_heads, d, dv, causal):
-    """MI355X dense preference. The selected kernel must still pass its capability gate."""
+def _gfx950_bf16_fwd_backend(
+    sq, sk, batch_heads, d, dv, causal, *, window_left=-1, sink=None
+):
+    """MI355X preference. The selected kernel must also pass its capability gate."""
+    if window_left >= 0 or sink is not None:
+        return "flydsl"
     if dv != 128 or d not in (128, 192) or sq <= 128 or sk == 0:
         return "flydsl"
 
@@ -2728,8 +2726,7 @@ def _flash_attn_forward(
     def _can_impl_fmha_fwd_hd128_bf16_opus():
         # Symmetric D_QK == D_V in {64, 128}: one kernel template, only the head dim
         # differs. The sliding window exists at D=128 only, and not with a sink.
-        default = "1" if _use_dense_flydsl() else "0"
-        if not int(os.getenv("AITER_ENABLE_FMHA_OPUS", default)):
+        if not int(os.getenv("AITER_ENABLE_FMHA_OPUS", "0")):
             return False
         if hdim_q != hdim_v or hdim_q not in (64, 128):
             return False
@@ -2811,27 +2808,33 @@ def _flash_attn_forward(
     # unavailable. A rejected preference falls through to the dense kernel.
     preferred = None
     if _supports_dense_flydsl(q, v):
-        if _force_dense_flydsl(q, v):
-            preferred = "flydsl"
-        elif q.dtype == torch.bfloat16:
-            if int(os.getenv("AITER_ENABLE_FMHA_OPUS", "0")):
-                preferred = "opus"
-            elif window_size_left >= 0 or sink_ptr is not None:
+        if q.dtype == torch.bfloat16:
+            preferred = _gfx950_bf16_fwd_backend(
+                seqlen_q,
+                seqlen_k,
+                batch_size * nhead_q,
+                hdim_q,
+                hdim_v,
+                causal,
+                window_left=window_size_left,
+                sink=sink_ptr,
+            )
+            # OPUS rounds scaled Q to BF16. Backward recomputes unrounded QK.
+            if (
+                preferred == "opus"
+                and return_lse
+                and any(t.requires_grad for t in (q, k, v))
+            ):
                 preferred = "flydsl"
-            else:
-                preferred = _gfx950_bf16_fwd_backend(
-                    seqlen_q, seqlen_k, batch_size * nhead_q, hdim_q, hdim_v, causal
-                )
-                # OPUS rounds scaled Q to BF16. Keep the saved LSE consistent
-                # with the unrounded QK recomputation used by backward.
-                if (
-                    preferred == "opus"
-                    and return_lse
-                    and any(t.requires_grad for t in (q, k, v))
+            if preferred == "opus" and not can_impl_fmha_fwd_bf16_opus():
+                # D128 OPUS is opt-in. Preserve v3 for causal and cross
+                # attention and use the pipelined Dense kernel for long prefill.
+                if hdim_q == 128 and (
+                    causal or seqlen_q != seqlen_k or seqlen_q % 256 or return_lse
                 ):
+                    preferred = "asm"
+                else:
                     preferred = "flydsl"
-            if preferred == "opus" and int(os.getenv("AITER_DISABLE_FMHA_OPUS", "0")):
-                preferred = "flydsl"
         elif q.dtype == torch.float8_e4m3fn:
             preferred = _gfx950_fp8_fwd_backend(
                 seqlen_q,
@@ -2908,7 +2911,7 @@ def _flash_attn_forward(
         )
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif preferred in (None, "opus") and can_impl_fmha_fwd_bf16_opus():
+    elif preferred == "opus" or (preferred is None and can_impl_fmha_fwd_bf16_opus()):
         # OPUS gfx950 dense forward (shared entry point; dispatches symmetric D=64/128
         # vs D_QK=192/D_V=128 in C++ by head dim). The S_dmask/rng slots stay unused
         # placeholders (the gate guarantees no dropout mask).
@@ -3251,7 +3254,6 @@ def _flash_attn_backward_fake(
     dslopes: Tensor | None = None,
     dlse: Tensor | None = None,
     use_flydsl: bool = False,
-    force_flydsl: bool = False,
 ) -> torch.Tensor:
     batch_size = q.size(0)
     seqlen_q = q.size(1)
@@ -3299,7 +3301,6 @@ def _flash_attn_backward(
     dslopes: Tensor | None = None,
     dlse: Tensor | None = None,
     use_flydsl: bool = False,
-    force_flydsl: bool = False,
 ) -> torch.Tensor:
     # rtna & rtz are deprecated in gfx950
     if get_gfx() == "gfx950" and how_v3_bf16_cvt != 0:
@@ -3390,8 +3391,7 @@ def _flash_attn_backward(
 
     # ASM cannot consume padding, sink tokens or a gradient of the LSE.
     if use_flydsl and (
-        force_flydsl
-        or q.dtype == torch.float32
+        q.dtype == torch.float32
         or not can_impl_fmha_v3_bwd_
         or cu_q is not None
         or cu_k is not None
@@ -3574,7 +3574,6 @@ class FlashAttnFunc(torch.autograd.Function):
                 sink_ptr,
             )
             ctx.use_flydsl = _use_dense_flydsl()
-            ctx.force_flydsl = _force_dense_flydsl(q, v)
             ctx.return_lse = return_lse
             ctx.head_size_v_og = head_size_v_og
             ctx.dropout_p = dropout_p
@@ -3645,7 +3644,6 @@ class FlashAttnFunc(torch.autograd.Function):
             dslopes=dslopes,
             dlse=args[0] if ctx.return_lse else None,
             use_flydsl=ctx.use_flydsl,
-            force_flydsl=ctx.force_flydsl,
         )
         dq = dq[..., :head_size_q_og]  # We could have padded the head dimension
         dk = dk[..., :head_size_q_og]
@@ -3808,10 +3806,9 @@ def flash_attn_func(
 
     On gfx950 with FlyDSL installed, dense attention selects OPUS, ASM v3 or
     FlyDSL by shape for either value of ENABLE_CK. ENABLE_CK=0 retains the
-    Triton-style dropout scores and empty-KV LSE. AITER_FORCE_FLYDSL_MHA_FWD=1
-    bypasses OPUS and ASM for supported inputs, including backward. Dense
-    FlyDSL is the default for scaled E4M3 inference. The override also
-    bypasses the dual-wave FP8 fast paths.
+    Triton-style dropout scores and empty-KV LSE. Symmetric BF16 OPUS
+    requires AITER_ENABLE_FMHA_OPUS=1 and a matching shape. Dense FlyDSL
+    is the default for scaled E4M3 inference.
 
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in KV with fewer heads
     than Q. Note that the number of heads in Q must be divisible by the number of heads in KV.

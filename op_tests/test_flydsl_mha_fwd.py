@@ -1292,6 +1292,101 @@ def test_dense_inference(B, sq, sk, h, hk, d, dtype, causal, lse, dropout_p, lay
     }
 
 
+def check_dense_routing():
+    """Check actual launch boundaries without compiling a kernel per shape."""
+    from aiter.ops.flydsl import fmha_kernels as fm
+
+    # Sq, Sk, Hq, Dqk, Dv, causal, symmetric OPUS opt-in, expected backend.
+    bf16 = [
+        (512, 512, 16, 64, 64, False, "1", "dense"),
+        (2048, 2048, 16, 128, 128, True, "1", "dense"),
+        (2049, 2049, 16, 128, 128, True, "1", "opus"),
+        (2049, 2049, 16, 128, 128, True, None, "asm"),
+        (4096, 4096, 16, 128, 128, False, None, "dense"),
+        (4096, 4096, 16, 128, 128, False, "1", "opus"),
+        (6144, 6144, 16, 128, 128, True, "1", "asm"),
+        (3071, 3071, 16, 192, 128, False, None, "asm"),
+        (3072, 3072, 16, 192, 128, False, None, "opus"),
+        (8191, 8191, 16, 192, 128, True, None, "asm"),
+        (8192, 8192, 16, 192, 128, True, None, "opus"),
+    ]
+    fp8 = [
+        (128, 4096, 16, 128, 128, False, None, "native"),
+        (3071, 3071, 16, 128, 128, False, None, "dense"),
+        (3072, 3072, 16, 128, 128, False, None, "asm"),
+        (4096, 4096, 8, 64, 64, False, None, "native"),
+        (4096, 4096, 16, 64, 64, False, None, "dense"),
+        (4096, 4096, 16, 192, 128, False, None, "native"),
+        (4097, 4097, 16, 192, 128, False, None, "dense"),
+        (6143, 6143, 16, 256, 256, True, None, "dense"),
+        (6144, 6144, 16, 256, 256, True, None, "asm"),
+    ]
+    sentinel = torch.empty(1, device="cuda", dtype=torch.bfloat16)
+    result = (sentinel, None, None, None)
+    with (
+        patch.dict(os.environ),
+        patch.object(fm, "flydsl_mha_fwd", return_value=result) as dense,
+        patch.object(
+            fm, "flydsl_flash_attn_batch_fwd", return_value=sentinel
+        ) as native,
+        patch.object(mha, "fmha_v3_fwd", return_value=result) as asm,
+        patch.object(mha, "fmha_fwd_bf16_opus_fwd", return_value=sentinel) as opus,
+        patch.object(mha, "_mha_fwd_ck", side_effect=AssertionError("unexpected CK")),
+    ):
+        os.environ.pop("AITER_DISABLE_FMHA_OPUS", None)
+        backends = {"dense": dense, "native": native, "asm": asm, "opus": opus}
+
+        def check(expected, *args, **kwargs):
+            for fn in backends.values():
+                fn.reset_mock()
+            flash_attn_func(*args, **kwargs)
+            assert [name for name, fn in backends.items() if fn.called] == [expected]
+            backends[expected].assert_called_once()
+
+        for dtype, cases in ((dtypes.bf16, bf16), (dtypes.fp8, fp8)):
+            scales = {}
+            if dtype == dtypes.fp8:
+                scales = {
+                    name: torch.ones(1, device="cuda")
+                    for name in ("q_descale", "k_descale", "v_descale")
+                }
+            for sq, sk, h, d, dv, causal, enable, expected in cases:
+                os.environ.pop("AITER_ENABLE_FMHA_OPUS", None)
+                if enable is not None:
+                    os.environ["AITER_ENABLE_FMHA_OPUS"] = enable
+                q = torch.empty(1, sq, h, d, device="cuda", dtype=dtype)
+                k = torch.empty(1, sk, 4, d, device="cuda", dtype=dtype)
+                v = torch.empty(1, sk, 4, dv, device="cuda", dtype=dtype)
+                check(expected, q, k, v, causal=causal, **scales)
+
+        q, k, v = torch.randn(3, 2, 129, 6, 80, dtype=dtypes.bf16, device="cuda")
+        check("dense", q, k, v, window_size=(7, 2))
+        check("dense", q, k, v, sink_ptr=q.new_ones(6, dtype=torch.float32))
+        check("dense", q, k, v, bias=q.new_zeros((1, 6, 129, 129)))
+        check("dense", q, k, v, alibi_slopes=q.new_ones(6, dtype=torch.float32))
+        cu = torch.tensor([0, 129, 258], device=q.device, dtype=torch.int32)
+        check("dense", q, k, v, cu_seqlens_q=cu, cu_seqlens_kv=cu)
+        check("dense", q.new_empty(q.numel() + 1)[1:].view_as(q), k, v)
+        check("dense", q.requires_grad_(), k, v, dropout_p=0.1, return_lse=True)
+
+    # Direct entry points select by device and FlyDSL availability.
+    for available, arch in ((True, "gfx950"), (False, "gfx950"), (True, "gfx942")):
+        with (
+            patch.object(mha, "_FLYDSL_AVAILABLE", available),
+            patch.object(mha, "get_gfx_runtime", return_value=arch),
+            patch.object(fm, "flydsl_mha_fwd", return_value=result) as fwd,
+            patch.object(fm, "flydsl_mha_bwd", return_value=result) as bwd,
+            patch.object(mha, "_mha_fwd_ck", return_value=result) as ck_fwd,
+            patch.object(mha, "_mha_bwd_ck", return_value=result) as ck_bwd,
+        ):
+            aiter.mha_fwd(q, k, v, 0.0, 1.0, False, -1, -1, 0, True, False)
+            lse = torch.empty(2, 6, 129, device=q.device)
+            aiter.mha_bwd(q, q, k, v, q, lse, 0.0, 1.0, False, -1, -1, True)
+            flydsl = available and arch == "gfx950"
+            assert (fwd.called, bwd.called) == (flydsl, flydsl)
+            assert (ck_fwd.called, ck_bwd.called) == (not flydsl, not flydsl)
+
+
 def check_dense_graph_replay():
     """Cached kernels must use the current device and advance RNG on replay."""
 
@@ -1324,6 +1419,9 @@ def check_dense_graph_replay():
 
 
 def check_dense_inference():
+    for enabled in (False, True):
+        with patch.object(mha, "ENABLE_CK", enabled):
+            check_dense_routing()
     cases = [
         # Sq, Sk, query/KV heads, D, dtype, causal, LSE, dropout, input layout.
         (1, 777, 8, 1, 128, dtypes.bf16, False, True, 0.0, "bshd"),
