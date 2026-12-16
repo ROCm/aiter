@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""Fused prefill all-reduce + AttnRes read: aiter's exact two-stage all-reduce (ar_2stage.py) with the AttnRes read
-in its second stage, one launch of NWG workgroups x NWAVES waves. bf16 on the wire, fp32 accumulation in rank order,
-as aiter's cross_device_reduce_2stage, so the prefix is bit-exact.
+"""Fused prefill all-reduce + AttnRes read in one launch of NWG workgroups x NWAVES waves. The all-reduce follows
+aiter's exact two-stage custom all-reduce (cross_device_reduce_2stage): bf16 on the wire, fp32 accumulation in rank
+order, so the prefix is bit-exact with it; the AttnRes read takes the place of its second (all-gather) stage. The flag
+layout and the 16 B load / store helpers are in ar_2stage.py.
 
   phase 1   reduce-scatter: this rank's 1/WORLD of the rows (M % WORLD == 0, a row is whole on one rank), summed in
             rank order, rounded to bf16, into its tmp buffer
