@@ -437,14 +437,20 @@ def test_fp8_mqa_logits_deterministic_rows(s_k, num_heads, gluon, monkeypatch):
         assert torch.equal(call(rows), full[rows]), f"rows [{start}, {start + n})"
     default = call(slice(None), deterministic=False)
     check_logits(full, default, check_mask=True, tol=1e-6)
-    ref, _ = ref_fp8_mqa_logits(
-        q=q_fp8.to(torch.float32),
-        kv=kv_fp8.to(torch.float32) * scales.reshape(-1, 1),
-        weights=weights,
-        cu_seqlen_ks=ks,
-        cu_seqlen_ke=ke,
-    )
-    check_logits(full, ref, check_mask=True, tol=1e-4)
+    # Check against the reference in row blocks, as the 2 GiB test does: the
+    # whole reference would hold several 64 GiB fp32 tensors at 64 heads.
+    kv_ref = kv_fp8.to(torch.float32) * scales.reshape(-1, 1)
+    ROWS_PER_CHECK = 128
+    for a in range(0, s_q, ROWS_PER_CHECK):
+        b = min(a + ROWS_PER_CHECK, s_q)
+        ref, _ = ref_fp8_mqa_logits(
+            q=q_fp8[a:b].to(torch.float32),
+            kv=kv_ref,
+            weights=weights[a:b],
+            cu_seqlen_ks=ks[a:b],
+            cu_seqlen_ke=ke[a:b],
+        )
+        check_logits(full[a:b], ref, where=f"rows {a}:{b}: ", check_mask=True, tol=1e-4)
 
 
 @pytest.mark.skipif(arch != "gfx950", reason="the KV split is gfx950 only")
@@ -457,6 +463,12 @@ def test_fp8_mqa_logits_deterministic_split_equals_unsplit(
     """Deterministic mode keeps the KV split with the folded head reduction.
     The split only divides the keys between workgroups. Thus a split call must
     give the same bits as an unsplit call (causal rows, 2 to 8 splits)."""
+    if (
+        fp8_mqa_logits_module._gluon_fp8_mqa_logits_kernel is None
+        or not fp8_mqa_logits_module.FOLDED_REDUCTED_SUPPORT
+    ):
+        # Without them, deterministic mode does not split the KV range.
+        pytest.skip("needs the Gluon kernel with the folded head reduction")
     torch.manual_seed(0)
     q = torch.randn(s_q, num_heads, 128, device="cuda", dtype=torch.bfloat16)
     kv = torch.randn(s_k, 128, device="cuda", dtype=torch.bfloat16)
