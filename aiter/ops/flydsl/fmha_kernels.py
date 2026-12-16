@@ -1795,9 +1795,19 @@ def flydsl_fp8_pertensor_fwd(
         return res
     # Imported here, not at module level, so a FlyDSL API change that breaks this
     # kernel does not also break importing the other FlyDSL attention paths.
-    from .kernels.fp8_pertensor_fwd_gfx950 import BLOCK_M, build_fp8_pertensor_fwd
+    from .kernels.fp8_pertensor_fwd_gfx950 import build_fp8_pertensor_fwd
     from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
+    # 128-row workgroups (32 rows for each wave) do the LDS reads, the DMA and the
+    # barriers of 64-row workgroups for twice the rows. MI355X, kernel time against
+    # 64 rows: 1.2x to 1.35x at head dims up to 64 when the 64-row grid has more
+    # workgroups than the card has CUs; 0.93x to 0.95x with fewer workgroups; 1.02x to
+    # 1.06x at head dims above 64, which stay at 64 rows.
+    block_m = 64
+    if head_dim <= 64 and head_dim_v <= 64:
+        cus = torch.cuda.get_device_properties(q.device).multi_processor_count
+        if num_heads * ((rows + 63) // 64) > cus:
+            block_m = 128
     exe = build_fp8_pertensor_fwd(
         num_heads,
         num_kv_heads,
@@ -1809,6 +1819,7 @@ def flydsl_fp8_pertensor_fwd(
         sink_ptr is not None,
         bool(return_lse),
         not packed,
+        block_m,
     )
 
     # (batch, token, head) strides in elements; a packed tensor has no batch stride.
@@ -1845,7 +1856,7 @@ def flydsl_fp8_pertensor_fwd(
         int(max_seqlen_k),
         left,
         right,
-        (max_seqlen_q + BLOCK_M - 1) // BLOCK_M,
+        (max_seqlen_q + block_m - 1) // block_m,
         batch,
         current_stream_arg(q.device),
         # Every tensor goes in as a raw pointer and the build is keyed by its constexprs;
