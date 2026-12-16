@@ -159,6 +159,28 @@
       "TILE_SIZE_MAX": 64,
       "PRELOAD_PAGES": 2,
       "USE_EXPLICIT_FMA": true
+    },
+    "D_LEQ_64.Q_GEQ_64.DT_fp8_fp8": {
+      "BLOCK_M": 128,
+      "num_warps": 4,
+      "MFMA_DIM": 32,
+      "NUM_BUFFERS": 2,
+      "waves_per_eu": 0,
+      "TILE_SIZE_MIN": 128,
+      "TILE_SIZE_MAX": 128,
+      "PRELOAD_PAGES": 0,
+      "USE_EXPLICIT_FMA": true
+    },
+    "D_LEQ_64.Q_GEQ_64.SW.DT_fp8_fp8": {
+      "BLOCK_M": 128,
+      "num_warps": 4,
+      "MFMA_DIM": 32,
+      "NUM_BUFFERS": 2,
+      "waves_per_eu": 0,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64,
+      "PRELOAD_PAGES": 0,
+      "USE_EXPLICIT_FMA": false
     }
   },
   "attn_3d": {
