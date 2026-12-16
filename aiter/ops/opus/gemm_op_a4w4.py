@@ -56,12 +56,19 @@ through ``opus_gemm`` / ``opus_bmm`` (``family="a4w4"``, ``layout="plain"``) or
   [batch * rows, cols] or 3D [batch, rows, cols], rows >= M / N padded to 32
   (a multiple of 32), cols = K/32 padded to 8.
 
-Any M; N % 16 == 0; K % 256 == 0. Output bf16 [M, N] (or [batch, M, N]).
+Any M; N % 16 == 0; K % 256 == 0. Output bf16 [M, N] (or [batch, M, N]). A kid
+needs the same tile ranges as a plain one (:func:`_tile_ranges_fit`), checked by
+:func:`_a4w4_bpreshuffle_plan` and the C++ launchers; an explicit kid that does
+not fit raises.
 
 Local kids (``a4w4/gfx950/<CU>``, bpreshuffle; CU128 and CU256): 0-5 persistent,
 10-15 one tile per block, 21-25 split-K (the pre-compiled 2x2 pipeline,
-``gen_co/gfx950/a4w4_bpreshuffle``), 410-416 the JIT-built 1x4 small-tile
-pipeline (split-K through ``split_k`` and a Torch workspace). Launched through
+``gen_co/gfx950/a4w4_bpreshuffle``; at most 2^31 - 1 blocks, tiles * split_k),
+410-416 the JIT-built 1x4 small-tile pipeline (launch grid (tiles of N, tiles of
+M, batch * split_k): ceil(M / B_M) <= 65536 and batch * split_k <= 65536; its
+scale ranges run to the end of the matrix: ceil(M / 32) * K < 2^31 and
+ceil(N / 32) * K < 2^31, :func:`_bpreshuffle_small_scale_ranges_fit`; split-K
+through ``split_k`` and a Torch workspace). Launched through
 ``opus_gemm`` / ``opus_bmm`` (``family="a4w4"``, ``layout="bpreshuffle"``);
 ``aiter.gemm_a4w4`` dispatches tuned-CSV rows whose kernelName is the OPUS
 instance name.
@@ -196,6 +203,17 @@ def _tile_ranges_error(kid: int, B_M: int, B_N: int, N: int, K: int) -> str:
     )
 
 
+def _bpreshuffle_small_scale_ranges_fit(M: int, N: int, K: int) -> bool:
+    """Whether a bpreshuffle small-tile kid addresses its scales at this M, N, K.
+
+    Unlike A / B / C, the kernel binds each scale from the tile's first 32-row
+    block to the last block of the matrix: up to ceil(M / 32) (ceil(N / 32))
+    e8m0_shuffle blocks of 32 * K / 32 bytes, a byte count it holds in an int.
+    The .co kids bind the tile's own blocks only.
+    """
+    return _cdiv(M, 32) * K <= _INT32_MAX and _cdiv(N, 32) * K <= _INT32_MAX
+
+
 def _small_grid_fits(B_M: int, M: int, batch: int, S: int) -> bool:
     """Whether the small-tile launch grid (tiles of N, tiles of M, batch * S) of a
     kid with B_M rows per tile stays within the grid limit in y and z."""
@@ -302,6 +320,8 @@ def _a4w4_bpreshuffle_plan(
         raise ValueError(f"OPUS a4w4 kid {kid} is not a layout='bpreshuffle' kid")
     if split_k < 0:
         raise ValueError(f"OPUS a4w4 split_k must be >= 0, got {split_k}")
+    if not _tile_ranges_fit(inst.B_M, inst.B_N, N, K):
+        raise ValueError(_tile_ranges_error(kid, inst.B_M, inst.B_N, N, K))
     tiles = _cdiv(M, inst.B_M) * _cdiv(N, inst.B_N) * batch
     # fp32 partials of one K segment.
     padded = batch * _cdiv(M, inst.B_M) * inst.B_M * _cdiv(N, inst.B_N) * inst.B_N
@@ -325,14 +345,37 @@ def _a4w4_bpreshuffle_plan(
             raise ValueError(
                 f"OPUS a4w4 kid {kid}: K / {inst.B_K} must be >= split_k={S}"
             )
+        if not _small_grid_fits(inst.B_M, M, batch, S):
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: the launch grid needs ceil(M / {inst.B_M}) "
+                f"<= {_GRID_DIM_MAX} and batch * split_k <= {_GRID_DIM_MAX}, got "
+                f"M={M} batch={batch} split_k={S}; use a larger-tile kid"
+            )
+        if not _bpreshuffle_small_scale_ranges_fit(M, N, K):
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: the scales of one tile run to the end of "
+                f"the matrix, over the 2 GiB buffer range the kernel addresses "
+                f"(needs ceil(M / 32) * K <= {_INT32_MAX} and ceil(N / 32) * K <= "
+                f"{_INT32_MAX}, got M={M} N={N} K={K}); use a .co kid"
+            )
         if S == 1:
             return 1, 0
         return S, _SMALL_WS_HEADER_NUMEL + partials(S)
+
+    def check_blocks(S: int) -> None:
+        # The .co kids launch on grid.x: one block per tile and K segment.
+        if tiles * S > _INT32_MAX:
+            raise ValueError(
+                f"OPUS a4w4 kid {kid}: M={M} N={N} batch={batch} split_k={S} is "
+                f"more than {_INT32_MAX} blocks"
+            )
+
     if A4W4_BPRESHUFFLE_CO_MODE[inst.co_variant] != 2:
         if split_k > 1:
             raise ValueError(
                 f"OPUS a4w4 kid {kid} does not split K (split_k={split_k})"
             )
+        check_blocks(1)
         return 1, 0
     S = split_k
     if S == 0:
@@ -352,6 +395,7 @@ def _a4w4_bpreshuffle_plan(
             f"OPUS a4w4 kid {kid}: K={K} is not a multiple of "
             f"split_k * {inst.B_K} (split_k={S})"
         )
+    check_blocks(S)
     if S == 1:
         return 1, 0
     return S, partials(S)

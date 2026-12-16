@@ -3505,7 +3505,19 @@ _A4W4_BPRESHUFFLE_KARGS = """
     kargs.stride_sfb = 32 * sf_cols_b;
     kargs.stride_sfa_batch = static_cast<long long>(sf_rows_a) * sf_cols_a;
     kargs.stride_sfb_batch = static_cast<long long>(sf_rows_b) * sf_cols_b;
-    auto stream = aiter::getCurrentHIPStream();"""
+    auto stream = aiter::getCurrentHIPStream();
+    // The kernel binds one tile of A / B / C to a buffer descriptor with a 32-bit
+    // byte range and indexes it with int offsets over the full tile.
+    AITER_CHECK((int64_t){tile_max} * (K / 2) <= INT32_MAX && (int64_t)2 * {bm} * N <= INT32_MAX,
+                "{name}: one {bm}x{bn} tile of the operands is over the 2 GiB buffer range the kernel "
+                "addresses (needs {tile_max} * K / 2 <= ", INT32_MAX, " and 2 * {bm} * N <= ", INT32_MAX,
+                ", got N=", N, " K=", K, ")");"""
+
+
+def _a4w4_bpreshuffle_kargs(k, kargs_name, bm, bn):
+    return _A4W4_BPRESHUFFLE_KARGS.format(
+        kargs_name=kargs_name, name=k.name, bm=bm, bn=bn, tile_max=max(bm, bn)
+    )
 
 
 # splitk_reduce_kernel indexes the workspace with 32-bit element offsets and a 32-bit byte range,
@@ -3555,6 +3567,8 @@ def gen_a4w4_bpreshuffle_co_instance(
         mode_code = f"""const int S = splitK < 1 ? 1 : splitK;
     AITER_CHECK(K % (S * {k.B_K}) == 0, "{k.name}: K=", K, " is not a multiple of splitK * {k.B_K} (splitK=", S, ")");
     kargs.split_k = S;
+    AITER_CHECK(tiles64 * S <= INT32_MAX, "{k.name}: ", tiles64 * S, " blocks exceed int32 (M=", M, " N=", N,
+                " batch=", batch, " splitK=", S, ")");
     grid_x = tiles * S;
     if (S > 1) {{
         AITER_CHECK(workspace.has_value(), "{k.name}: splitK > 1 requires a workspace");
@@ -3573,7 +3587,7 @@ def gen_a4w4_bpreshuffle_co_instance(
         mode_code = f"""AITER_CHECK(splitK <= 1, "{k.name} does not split K (splitK=", splitK, ")");"""
         if mode == 0:  # persistent: at most one block per CU
             mode_code += "\n    grid_x = tiles < cus ? tiles : cus;"
-    kargs_code = _A4W4_BPRESHUFFLE_KARGS.format(kargs_name=kargs_name)
+    kargs_code = _a4w4_bpreshuffle_kargs(k, kargs_name, k.B_M, k.B_N)
     signature = _A4W4_BPRESHUFFLE_SIGNATURE.format(name=k.name)
     INSTANCE_IMPL = f"""{instance_impl_preamble()}
 #include "{traits_header}"
@@ -3583,7 +3597,9 @@ def gen_a4w4_bpreshuffle_co_instance(
 {signature}
 {{{kargs_code}
     kargs.stride_b = K / 2;  // row stride of the unshuffled B (bytes)
-    const int tiles = ((M + {k.B_M} - 1) / {k.B_M}) * ((N + {k.B_N} - 1) / {k.B_N}) * batch;
+    const int64_t tiles64 = (int64_t)((M + {k.B_M} - 1) / {k.B_M}) * ((N + {k.B_N} - 1) / {k.B_N}) * batch;
+    AITER_CHECK(tiles64 <= INT32_MAX, "{k.name}: ", tiles64, " tiles exceed int32 (M=", M, " N=", N, " batch=", batch, ")");
+    const int tiles = (int)tiles64;
     const int cus = (int)get_num_cu_func();
     (void)cus;
     int grid_x = tiles;
@@ -3623,7 +3639,7 @@ def gen_a4w4_bpreshuffle_small_instance(
 
     bm, bn, d, ks = A4W4_BPRESHUFFLE_SMALL_CFG_OF[k.name]
     traits = f"{traits_name}<{bm}, {bn}, {d}, {ks}>"
-    kargs_code = _A4W4_BPRESHUFFLE_KARGS.format(kargs_name=kargs_name)
+    kargs_code = _a4w4_bpreshuffle_kargs(k, kargs_name, bm, bn)
     signature = _A4W4_BPRESHUFFLE_SIGNATURE.format(name=k.name)
     INSTANCE_IMPL = f"""{instance_impl_preamble()}
 #ifdef OPUS_FUSED_HOST_TU
@@ -3642,6 +3658,17 @@ __global__ __launch_bounds__(256, 1) void {kernel_func}({kargs_name} kargs);
     AITER_CHECK(K / {k.B_K} >= S, "{k.name}: K / {k.B_K} must be >= splitK (K=", K, " splitK=", S, ")");
     kargs.split_k = S;
     const int tm = (M + {bm} - 1) / {bm}, tn = (N + {bn} - 1) / {bn};
+    // grid = (tn, tm, batch * S): y and z within hipDeviceProp_t::maxGridSize.
+    AITER_CHECK(tm <= 65536 && (int64_t)batch * S <= 65536,
+                "{k.name}: launch grid needs ceil(M / {bm}) <= 65536 and batch * splitK <= 65536 (M=",
+                M, " batch=", batch, " splitK=", S, ")");
+    // The kernel binds each scale from the tile's first 32-row block to the last
+    // block of the matrix, and holds that byte count in an int.
+    AITER_CHECK((int64_t)((M + 31) / 32) * kargs.stride_sfa <= INT32_MAX &&
+                    (int64_t)((N + 31) / 32) * kargs.stride_sfb <= INT32_MAX,
+                "{k.name}: the scales of one tile run to the end of the matrix, over the 2 GiB buffer "
+                "range the kernel addresses (needs ceil(M / 32) * K <= ", INT32_MAX,
+                " and ceil(N / 32) * K <= ", INT32_MAX, ", got M=", M, " N=", N, " K=", K, ")");
     if (S == 1) {{
         {kernel_func}<{traits}><<<dim3(tn, tm, batch), dim3(256), 0, stream>>>(kargs);
         return;

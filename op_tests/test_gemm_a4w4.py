@@ -983,7 +983,8 @@ def fp16_fallback_shapes():
 def test_gemm_fp16_fallback(table, M, N, K):
     """gfx950: the public gemm_a4w4(dtype=fp16) returns the FP16 result of the CK
     kernel of the shape's tuned row, its fallback when the row is a BF16-only
-    backend's. ``table`` is a key of FP16_TABLES."""
+    backend's. ``table`` is a key of FP16_TABLES. This checks the CK/ASM fallback
+    of a tuned row; OPUS has no fp16 output and does not run here."""
     with a4w4_table(FP16_TABLES[table]):
         return _gemm_fp16_fallback(M, N, K)
 
@@ -1189,6 +1190,122 @@ def check_opus_bmm(K=512, dtype=dtypes.bf16):
                         f"split_k={split_k}",
                         catastrophic_check=True,
                     )
+
+
+def check_bpreshuffle_launch_limits():
+    """What _a4w4_bpreshuffle_plan and the generated launchers reject before a
+    launch: a small-tile grid over the limit in y / z (also unsplit, which the
+    split-K reduce limit on batch * M does not cover), a tile of A / B / C or the
+    scale range of a small-tile kid over 2 GiB, more than 2^31 - 1 .co blocks."""
+    from aiter.ops.opus import opus_bmm
+    from aiter.ops.opus.gemm_op_a4w4 import (
+        _a4w4_bpreshuffle_plan,
+        _opus_gemm_a4w4_bpreshuffle_launch_raw,
+    )
+
+    try:
+        kids = _bpreshuffle_kids()
+    except ValueError:
+        return  # no OPUS a4w4 table for this CU count
+    small = "a4w4_mxfp4_nt_bpreshuffle_small"
+
+    def plan(kid, M, N, K, batch, split_k):
+        return _a4w4_bpreshuffle_plan(
+            get_gfx(), get_cu_num(), kid, M, N, K, batch, split_k
+        )
+
+    grid, span, scales = "launch grid needs", "2 GiB buffer range", "scales of one tile"
+    for kid, inst in sorted(kids.items()):
+        bm, bn = inst.B_M, inst.B_N
+        # One tile of A / B / C: max(B_M, B_N) * K / 2 and 2 * B_M * N below 2^31.
+        k_max = (2**31 - 1) // max(bm, bn) * 2 // 256 * 256
+        n_max = (2**31 - 1) // (2 * bm) // 256 * 256
+        plan(kid, 256, 256, k_max, 1, 0)
+        plan(kid, 256, n_max, 256, 1, 0)
+        _raises(span, plan, kid, 256, 256, k_max + 256, 1, 0)
+        _raises(span, plan, kid, 256, n_max + 256, 256, 1, 0)
+        if inst.kernel_tag != small:
+            # .co kids launch on grid.x, one block per tile (and K segment).
+            assert plan(kid, bm, bn, 256, 2**31 - 1, 1) == (1, 0)
+            _raises("blocks", plan, kid, bm, bn, 256, 2**31, 1)
+            continue
+        # Small-tile grid (tiles of N, tiles of M, batch * split_k): y, z <= 65536.
+        assert plan(kid, 65536 * bm, bn, 256, 1, 0) == (1, 0)
+        _raises(grid, plan, kid, 65536 * bm + 1, bn, 256, 1, 0)
+        assert plan(kid, 1, bn, 256, 65536, 0) == (1, 0)
+        _raises(grid, plan, kid, 1, bn, 256, 65537, 0)
+        assert plan(kid, 1, bn, 512, 32768, 2)[0] == 2
+        _raises(grid, plan, kid, 1, bn, 512, 40000, 2)
+        # Its scale ranges run to the last 32-row block of M / N: ceil(rows / 32) * K
+        # below 2^31.
+        assert plan(kid, 32 * 4096, bn, 2**19 - 256, 1, 0) == (1, 0)
+        _raises(scales, plan, kid, 32 * 4096, bn, 2**19, 1, 0)
+        _raises(scales, plan, kid, 1, 32 * 4096, 2**19, 1, 0)
+
+    def rejected(match, case, fn, y):
+        """fn raises with ``match`` and leaves y unwritten: nothing was launched."""
+        try:
+            fn()
+        except (ValueError, RuntimeError) as e:
+            assert match in str(e), f"{case}: expected {match!r}, got: {e}"
+        else:
+            raise AssertionError(f"{case}: expected an error with {match!r}")
+        torch.cuda.synchronize()
+        assert bool(y.isnan().all()), f"{case}: Y was written"
+
+    def operands(batch, M, N, K):
+        rows = lambda r: (r + 31) // 32 * 32
+        xq = torch.zeros((batch, M, K // 2), dtype=torch.uint8).view(dtypes.fp4x2)
+        wq = torch.zeros((batch, N, K // 2), dtype=torch.uint8).view(dtypes.fp4x2)
+        xs = torch.full((batch, rows(M), K // 32), 127, dtype=torch.uint8)
+        ws = torch.full((batch, rows(N), K // 32), 127, dtype=torch.uint8)
+        y = torch.full((batch, M, N), float("nan"), dtype=dtypes.bf16)
+        return xq, wq, y, xs, ws
+
+    # The launches themselves, unsplit (split_k = 1 never reaches the reduce limit):
+    # opus_bmm stops in the planner, the raw entry in the generated launcher.
+    kid, inst = min((k, i) for k, i in kids.items() if i.kernel_tag == small)
+    for case, shape, match in [
+        ("batch over grid.z", (65537, 1, inst.B_N, 256), grid),
+        ("M tiles over grid.y", (1, 65536 * inst.B_M + 1, inst.B_N, 256), grid),
+        (
+            "B tile over 2 GiB",
+            (
+                1,
+                1,
+                inst.B_N,
+                (2**31 - 1) // max(inst.B_M, inst.B_N) * 2 // 256 * 256 + 256,
+            ),
+            span,
+        ),
+    ]:
+        xq, wq, y, xs, ws = operands(*shape)
+        rejected(
+            match,
+            f"opus_bmm kid {kid} {case}",
+            lambda: opus_bmm(
+                xq,
+                wq,
+                y,
+                kid=kid,
+                family="a4w4",
+                layout="bpreshuffle",
+                x_scale=xs,
+                w_scale=ws,
+                split_k=0,
+            ),
+            y,
+        )
+        rejected(
+            match,
+            f"raw launch kid {kid} {case}",
+            lambda: _opus_gemm_a4w4_bpreshuffle_launch_raw(
+                xq, wq, y, xs, ws, None, kid, 1
+            ),
+            y,
+        )
+        del xq, wq, y, xs, ws
+    aiter.logger.info("opus a4w4 bpreshuffle launch limits: rejected before launch")
 
 
 def check_bpreshuffle_large_offset(kids=(0, 10), M=65792, N=32768, K=256):
@@ -1445,6 +1562,7 @@ def main():
                 "opus a4w4 kid sweep (markdown):\n%s", sweep.to_markdown(index=False)
             )
         check_opus_bmm()
+        check_bpreshuffle_launch_limits()
     if get_gfx() == "gfx950":  # the gfx1250 tables hold no BF16-only backend rows
         rows = []
         for table, path in FP16_TABLES.items():
