@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 
 import pandas as pd
 import torch
@@ -26,6 +27,7 @@ from aiter.fused_moe import (
     cktile_moe_stage1,
     cktile_moe_stage2,
     fused_moe,
+    fused_moe_2stages,
     fused_topk,
     get_2stage_cfgs,
     get_padded_M,
@@ -959,7 +961,9 @@ args = parser.parse_args()
 ci_profile = os.environ.get("AITER_MOE_2STAGE_CI_PROFILE", "default").lower()
 if ci_profile == "standard":
     # Standard CI keeps the representative-token sweep but must not disable the
-    # FlyDSL/Opus CSV validation path; that would silently weaken the check.
+    # FlyDSL/Opus CSV validation path; that would silently weaken the check. It
+    # validates every tuned kernel once (_iter_kernel_cover_cases) instead of
+    # every CSV row; the full profile still runs every row.
     args.tokenNum = _STANDARD_MOE_2STAGE_TOKENS
 # Outside the "standard" profile, preserve whatever argparse already parsed:
 # the historical full-sweep default when "-t"/"--tokenNum" is omitted, or the
@@ -1228,6 +1232,82 @@ def _iter_csv_cases():
             row, kwargs, kernel_name1, seen_stored_rows
         ):
             yield padded_kwargs, extras
+
+
+def _csv_case_kernels(kwargs, extras):
+    """The kernel launches a tuned-CSV case validates.
+
+    Keyed by stage and kernel name, plus what changes how the kernel is launched
+    for the same name: the dtype and quant triple, the pad geometry (the
+    stored-width retry and the grid-rounding pad are different launches), the
+    activation and the bias flags (per-expert bias is only enabled on Swiglu
+    rows). A row whose inter_dim is not a multiple of 256 can be rerouted onto a
+    FlyDSL kernel other than the one the CSV names, so its shape is part of the
+    key too.
+    """
+    inter_dim = int(kwargs.get("inter_dim") or 0)
+    rerouted_shape = (
+        (int(kwargs.get("model_dim") or 0), inter_dim) if inter_dim % 256 else None
+    )
+    launch = (
+        str(kwargs.get("dtype")),
+        str(kwargs.get("qType")),
+        str(kwargs.get("AQDType")),
+        str(kwargs.get("WQDType")),
+        int(kwargs.get("hidden_pad") or 0),
+        int(kwargs.get("intermediate_pad") or 0),
+        str(kwargs.get("actType")),
+        bool(kwargs.get("disable_stage1_bias")),
+        bool(kwargs.get("disable_stage2_bias")),
+        rerouted_shape,
+    )
+    return {
+        (stage, name, launch)
+        for stage, name in (
+            ("stage1", extras.get("kernelName1", "")),
+            ("stage2", extras.get("kernelName2", "")),
+        )
+        if name
+    }
+
+
+# Kernel launches a tuned-CSV case has validated in this run. Filled by the case
+# loop after a case returns a result, so a case skipped at run time (preflight
+# memory check, OOM) leaves its kernels for a later row of the CSV.
+_csv_validated_kernels = set()
+
+
+def _iter_kernel_cover_cases(cases):
+    """Keep only the tuned-CSV cases that run a kernel no earlier case validated.
+
+    Every stage-1 and stage-2 kernel launch in the tuned CSVs (see
+    _csv_case_kernels) is still validated, but once instead of at every
+    token/shape row that selects it. The case loop pulls one case at a time and
+    records the kernels of each case that ran before pulling the next. The full
+    per-row validation runs with AITER_MOE_2STAGE_CI_PROFILE=full (the nightly /
+    workflow_dispatch MI35X job), so the filter is only used on gfx950.
+    """
+    validated = unvalidated = dropped = 0
+    for kwargs, extras in cases:
+        kernels = _csv_case_kernels(kwargs, extras)
+        if kernels and kernels <= _csv_validated_kernels:
+            dropped += 1
+            continue
+        yield kwargs, extras
+        # The case loop has run this case; it recorded its kernels on success.
+        if kernels and kernels <= _csv_validated_kernels:
+            validated += 1
+        else:
+            unvalidated += 1
+    aiter.logger.info(
+        "moe_2stage standard CI profile: %d tuned-CSV cases validated %d kernel "
+        "launches, %d kept cases recorded no result, %d rows whose kernel "
+        "launches were already validated are left to the full profile",
+        validated,
+        len(_csv_validated_kernels),
+        unvalidated,
+        dropped,
+    )
 
 
 _PER1X32_BF16_FP4 = (aiter.QuantType.per_1x32, dtypes.bf16, dtypes.fp4x2)
@@ -3082,6 +3162,64 @@ def test_swiglu_limit_guards():
     raises(NotImplementedError, asm, *([None] * 9), ksplit=0, **kw)
 
 
+def test_fused_moe_2stages_rejects_run_1stage():
+    """fused_moe_2stages must refuse 1-stage metadata (ROCm/aiter#7888).
+
+    A run_1stage stage1 is a complete kernel with its own argument list and
+    sort; running it as stage 1 of 2 either crashed on its arguments or fed
+    stage2 a finished result. Force the flag through _metadata_transform with
+    stub stages, so the check needs no 1-stage kernel for the probe shape.
+    """
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    dtype = dtypes.bf16
+    i32 = dtypes.i32
+    calls = []
+
+    def stage(name):
+        def stub(*args, **kwargs):
+            calls.append(name)
+            raise AssertionError(f"{name} must not run for run_1stage metadata")
+
+        return stub
+
+    def force_run_1stage(metadata):
+        # replace(), not assignment: get_2stage_cfgs is lru_cached, so mutating
+        # the returned metadata would leak the stubs into later calls.
+        return replace(
+            metadata, run_1stage=True, stage1=stage("stage1"), stage2=stage("stage2")
+        )
+
+    # swiglu_limit=7.0: a bf16 SiLU limit passes get_2stage_cfgs unchecked
+    # (its limit gates cover per_1x128/per_Token/per_Tensor only), and a
+    # 1-stage kernel has no clamp, so the run_1stage check must catch it too.
+    for swiglu_limit in (None, 7.0):
+        try:
+            fused_moe_2stages(
+                torch.randn((token, model_dim), dtype=dtype),
+                torch.randn((E, inter_dim * 2, model_dim), dtype=dtype),
+                torch.randn((E, model_dim, inter_dim), dtype=dtype),
+                topk,
+                torch.arange(token, dtype=i32),
+                torch.ones(token, dtype=dtypes.fp32),
+                torch.zeros(token, dtype=i32),
+                torch.tensor([token], dtype=i32),
+                torch.empty((token, model_dim), dtype=dtype),
+                True,
+                32,
+                activation=aiter.ActivationType.Silu,
+                swiglu_limit=swiglu_limit,
+                _metadata_transform=force_run_1stage,
+            )
+        except NotImplementedError as e:
+            assert "run_1stage" in str(e), (swiglu_limit, e)
+        else:
+            raise AssertionError(
+                f"fused_moe_2stages accepted run_1stage metadata "
+                f"(swiglu_limit={swiglu_limit})"
+            )
+        assert not calls, f"stages ran before the run_1stage check: {calls}"
+
+
 def run_blockscale_limit_cases():
     rows = [
         test_blockscale_swiglu_limit(token, limit)
@@ -3548,6 +3686,7 @@ if args.bm16_scale_boundary:
 else:
     test_output_buffer_contract()
     test_swiglu_limit_guards()
+    test_fused_moe_2stages_rejects_run_1stage()
     if get_gfx() in ("gfx942", "gfx950"):
         run_blockscale_limit_cases()
     run_plain_fp8_limit_cases()
@@ -3560,9 +3699,13 @@ else:
     test_swiglu_oai_flat_dispatch()
     # Skip unrelated tuned-CSV validation for an explicit CLI quant sweep.
     if not args.no_flydsl_csv and args.quant is None:
+        _csv_cases = _iter_csv_cases()
+        # Only where the nightly full profile re-runs every row (MI35X).
+        if ci_profile == "standard" and not args.csv_filter and get_gfx() == "gfx950":
+            _csv_cases = _iter_kernel_cover_cases(_csv_cases)
         _case_iters.append(
             _iter_with_env(
-                _iter_csv_cases(),
+                _csv_cases,
                 AITER_SITUV2_A8W4="1",
                 AITER_SITUV2_A4W4=None,
             )
@@ -3659,6 +3802,7 @@ try:
             torch.cuda.empty_cache()
         if ret is None:
             continue
+        _csv_validated_kernels.update(_csv_case_kernels(kwargs, extras))
         ret.update(extras)
         df.append(ret)
         _write_bench_csv(df)

@@ -2267,7 +2267,8 @@ def _flash_attn_forward(
     sink_ptr: Tensor | None = None,
     out: torch.Tensor | None = None,
     num_splits: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    inference: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     batch_size, seqlen_q, nhead_q, hdim_q = q.shape
     _, seqlen_k, nhead_k, hdim_v = v.shape
     if sink_ptr is not None:
@@ -2631,6 +2632,39 @@ def _flash_attn_forward(
             None,
         )
     else:
+        # Only replace CK. The training path needs CK's Philox state for backward.
+        if (
+            inference
+            and _FLYDSL_AVAILABLE
+            and not torch.compiler.is_compiling()
+            and window_size_left == -1
+            and (window_size_right == -1 or (causal and window_size_right == 0))
+            and sink_size == 0
+            and sink_ptr is None
+            and bias is None
+            and alibi_slopes is None
+            and cu_seqlens_q is None
+            and cu_seqlens_kv is None
+            and q_descale is None
+            and k_descale is None
+            and v_descale is None
+            and out is None
+            and num_splits <= 1
+        ):
+            from .flydsl.fmha_kernels import flydsl_mha_fwd
+
+            result = flydsl_mha_fwd(
+                q,
+                k,
+                v,
+                dropout_p=dropout_p,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                return_lse=return_lse,
+                return_attn_probs=return_softmax,
+            )
+            if result is not None:
+                return result
         out_, softmax_lse, S_dmask, rng_state = mha_fwd(
             q,
             k,
@@ -3130,6 +3164,7 @@ class FlashAttnFunc(torch.autograd.Function):
             cu_seqlens_kv=cu_seqlens_kv,
             sink_ptr=sink_ptr,  # fwd kernel still uses sink_ptr naming
             num_splits=num_splits,
+            inference=not is_grad,
         )
         if is_grad:
             assert return_lse
@@ -3262,6 +3297,10 @@ def flash_attn_func(
     v_descale: torch.Tensor | None = None,
 ):
     """dropout_p should be set to 0.0 during evaluation
+
+    On gfx950, eligible dense bf16/fp16 inference calls use FlyDSL in place of
+    the CK fallback. Set AITER_DISABLE_FLYDSL_MHA_FWD=1 to retain CK.
+
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in KV with fewer heads
     than Q. Note that the number of heads in Q must be divisible by the number of heads in KV.
     For example, if Q has 6 heads and K, V have 2 heads, head 0, 1, 2 of Q will attention to head
@@ -3537,8 +3576,6 @@ def _flash_attn_varlen_forward(
             and block_table is None
             and cu_seqlens_q_padded is None
             and cu_seqlens_k_padded is None
-            # The THD rows compute every document; CK skips those below min_seqlen_q.
-            and min_seqlen_q == 0
             and not return_softmax
             and not zero_tensors
             and max_seqlen_q > 0
@@ -3828,7 +3865,7 @@ def _flash_attn_varlen_forward(
             cu_seqlens_k,
             max_seqlen_q,
             max_seqlen_k,
-            min_seqlen_q,
+            0,  # min_seqlen_q
             dropout_p,
             softmax_scale,
             logits_soft_cap,
@@ -3876,7 +3913,7 @@ def _flash_attn_varlen_forward(
             cu_seqlens_k,
             max_seqlen_q,
             max_seqlen_k,
-            min_seqlen_q,
+            0,  # min_seqlen_q
             dropout_p,
             softmax_scale,
             logits_soft_cap,
@@ -4474,11 +4511,19 @@ def flash_attn_varlen_func(
     are equal run their forward on mha_v4's THD kernels, for MHA and GQA, causal or not,
     without a window; the backward is unchanged. It engages only when cu_seqlens_q and
     cu_seqlens_k are the same tensor object (pass one tensor for both), with no
-    cu_seqlens_*_padded, block_table, dropout, bias, alibi, soft cap, sink or min_seqlen_q, and
-    needs Triton. Separate tensors with equal contents are not detected, since comparing them
+    cu_seqlens_*_padded, block_table, dropout, bias, alibi, soft cap or sink, and needs
+    Triton. Separate tensors with equal contents are not detected, since comparing them
     would synchronize with the device; such calls take the previous path (v3 group kernels for
     MHA, CK for GQA). Set AITER_FMHA_V4_THD=0 to disable this path, and
     AITER_FMHA_V4_THD_KV_SPLITS to "auto" or a count to split each work-group's key walk.
+
+    FlyDSL forward (gfx950, BF16 / FP16): a forward-only call that no ASM, OPUS or mha_v4
+    kernel takes runs on a FlyDSL kernel instead of CK when headdim_v == headdim_q is a
+    multiple of 16 from 32 to 256, with or without a window, sink_ptr and the LSE. CK
+    keeps sink tokens under a left window, which the FlyDSL kernel does not implement,
+    and the soft-cap calls it runs faster, most of them at headdim <= 128
+    (flydsl_mha_varlen_fwd in aiter/ops/flydsl/fmha_kernels.py has the conditions). Set
+    AITER_DISABLE_FLYDSL_VARLEN=1 to disable this path.
 
     Arguments:
         q: (total_q, nheads, headdim_q), where total_q = total number of query tokens in the batch.
@@ -4491,7 +4536,8 @@ def flash_attn_varlen_func(
            cu_seqlens_q tensor itself to enable the fast path described above.
         max_seqlen_q: int. Maximum query sequence length in the batch.
         max_seqlen_k: int. Maximum key sequence length in the batch.
-        min_seqlen_q: int. Minimum query sequence length for chunked prefill.
+        min_seqlen_q: int. Unused; kept for API compatibility. Every sequence is
+            computed regardless of its query length.
         dropout_p: float. Dropout probability.
         softmax_scale: float. The scaling of QK^T before applying softmax.
             Default to 1 / sqrt(headdim_q).
@@ -4526,10 +4572,11 @@ def flash_attn_varlen_func(
         result carries no autograd
         graph, so a provider declines a call whose q, k or v requires grad
         while grad is enabled; AITER's own path keeps the backward.
-        ``how_v3_bf16_cvt`` and ``min_seqlen_q`` tune AITER's kernels and may
-        be ignored; ``q_descale``, ``k_descale`` and ``v_descale`` come
-        together for fp8 inputs; ``block_table`` reads k and v from a paged
-        cache, and ``cu_seqlens_*_padded`` give physical row offsets.
+        ``how_v3_bf16_cvt`` tunes AITER's kernels and may be ignored;
+        ``min_seqlen_q`` is unused; ``q_descale``, ``k_descale`` and
+        ``v_descale`` come together for fp8 inputs; ``block_table`` reads k
+        and v from a paged cache, and ``cu_seqlens_*_padded`` give physical
+        row offsets.
     """
     _reject_sink_autograd(
         "flash_attn_varlen_func",
@@ -4629,10 +4676,8 @@ def flash_attn_varlen_func(
     if (
         _FLYDSL_AVAILABLE
         and not is_grad
-        and (len(window_size) < 3 or window_size[2] == 0)
         and cu_seqlens_q_padded is None
         and cu_seqlens_k_padded is None
-        and logits_soft_cap == 0.0
     ):
         from .flydsl.fmha_kernels import flydsl_flash_attn_varlen_fwd
 
@@ -4659,6 +4704,7 @@ def flash_attn_varlen_func(
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
+            logits_soft_cap=logits_soft_cap,
         )
         if _flydsl_result is not None:
             return _flydsl_result
