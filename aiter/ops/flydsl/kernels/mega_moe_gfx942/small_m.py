@@ -18,7 +18,9 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from .atomic import (
+    SPIN_TIMEOUT_ITERS,
     _atomic_add_at,
+    _device_trap,
     _home_queue,
     _sys_load_at,
     _sys_store_at,
@@ -199,10 +201,24 @@ def ep_mega_small_kernel(
                 # ballot is unstable (not in fx.rocdl.__all__) and FlyDSL 0.5.3 has no
                 # stable wave vote: one scalar compare ends the spin of the whole wave.
                 pending = fx.Int64(rocdl.ballot(T.i64, _raw(seen != target))) != 0
-                while pending:
-                    _sleep(2)
-                    seen = _sys_load_at(addr)
-                    pending = fx.Int64(rocdl.ballot(T.i64, _raw(seen != target))) != 0
+                if const_expr(SPIN_TIMEOUT_ITERS > 0):
+                    polls = fx.Int32(0)
+                    while pending:
+                        polls = polls + fx.Int32(1)
+                        if polls >= fx.Int32(SPIN_TIMEOUT_ITERS):
+                            _device_trap()
+                        _sleep(2)
+                        seen = _sys_load_at(addr)
+                        pending = (
+                            fx.Int64(rocdl.ballot(T.i64, _raw(seen != target))) != 0
+                        )
+                else:
+                    while pending:
+                        _sleep(2)
+                        seen = _sys_load_at(addr)
+                        pending = (
+                            fx.Int64(rocdl.ballot(T.i64, _raw(seen != target))) != 0
+                        )
             gpu.barrier()
 
         def reload():
