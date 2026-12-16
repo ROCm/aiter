@@ -36,6 +36,21 @@ AITER_FLYDSL_KERNARG_PRELOAD_COUNT = int(
 _PRELOAD_COMPILE_LOCK = threading.RLock()
 
 
+def set_kernarg_preload(jit_fn, count=16):
+    """Add the amdgpu-kernarg-preload hint to ``jit_fn``'s llvm_options, keeping
+    the options already there (compile hints merge shallowly: a separate
+    ``llvm_options`` dict would replace them). Off under
+    AITER_FLYDSL_KERNARG_PRELOAD=0. The hardware preloads at most the user
+    SGPRs left after the kernarg pointer; the rest still come by s_load."""
+    if AITER_FLYDSL_KERNARG_PRELOAD:
+        options = jit_fn.compile_hints.setdefault("llvm_options", {})
+        options["amdgpu-kernarg-preload"] = True
+        options["amdgpu-kernarg-preload-count"] = min(
+            count, AITER_FLYDSL_KERNARG_PRELOAD_COUNT
+        )
+    return jit_fn
+
+
 def ptr_rsrc(ptr, num_records_bytes=None):
     """Convert an fx.Pointer kernel arg to a buffer resource for buffer_load/store.
 
@@ -326,18 +341,32 @@ def ptr_arg(t: torch.Tensor, dtype=None):
     return flyc.from_c_void_p(dtype, t.data_ptr())
 
 
+def _pop_leaked_contexts():
+    # flyc.compile leaks ir.Context on failure; pop it so a retry takes the right path.
+    try:
+        while ir.Context.current is not None:
+            ir.Context.current.__exit__(None, None, None)
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+
 def _compile_and_run(exe, *args):
     """``flyc.compile(exe, *args)``: compiles **and** executes the kernel, and
     returns its ``CompiledFunction`` (None under compile-only)."""
     try:
         return flyc.compile(exe, *args)
     except Exception:
-        # flyc.compile leaks ir.Context on failure; pop it so a retry takes the right path.
-        try:
-            while ir.Context.current is not None:
-                ir.Context.current.__exit__(None, None, None)
-        except Exception:  # noqa: BLE001, S110
-            pass
+        _pop_leaked_contexts()
+        raise
+
+
+def _compile_only(exe, *args):
+    """``flyc.compile(exe, *args, compile_only=True)``: compiles without launching and
+    returns the ``CompiledFunction`` that later launches take."""
+    try:
+        return flyc.compile(exe, *args, compile_only=True)
+    except Exception:
+        _pop_leaked_contexts()
         raise
 
 
@@ -348,7 +377,7 @@ def _run_compiled(exe, *args, specialization_key=None):
     A specialization key gives a multi-constexpr JitFunction one compiled
     callable per configuration. Factory-style launchers should leave it unset.
 
-    A launcher bound by ``aiter.ops.flydsl.aot_launch`` launches through its
+    A launcher bound by ``aiter.aot.flydsl.aot_launch`` launches through its
     ``FlyDSLAotCache`` instead.
     """
     aot = getattr(exe, "_aiter_aot", None)
@@ -381,7 +410,7 @@ def _run_compiled(exe, *args, specialization_key=None):
 def _aot_prebuilding() -> bool:
     """Whether this process is an AOT prebuild (``aot_cache._prebuilding``);
     asked only for a bound launcher, so the cache module is loaded."""
-    return sys.modules["aiter.ops.flydsl.aot_cache"]._prebuilding()
+    return sys.modules["aiter.aot.flydsl.aot_cache"]._prebuilding()
 
 
 def _compile_and_keep(exe, *args):
@@ -398,7 +427,7 @@ def _compile_and_keep(exe, *args):
         if env.compile.compile_only:
             _run_compiled(exe, *args)
             return None
-        from ..aot_launch import preload_bound
+        from aiter.aot.flydsl.aot_launch import preload_bound
 
         kernel = preload_bound(exe, args)
         if kernel is not None:
@@ -424,7 +453,8 @@ def _preload_compiled(exe, *args, specialization_key=None):
     # A launcher bound to the AOT cache (aot_launch): a prebuild builds its
     # entry as a launch does, and another process loads the entry instead of
     # tracing and returns the loaded function, which takes the launcher's
-    # arguments. A key with no entry is preloaded on the JIT path.
+    # arguments. A key with no entry is built as a launch would; one the
+    # process may not build is preloaded on the JIT path.
     aot = getattr(exe, "_aiter_aot", None)
     if aot:
         if _aot_prebuilding():
@@ -432,7 +462,7 @@ def _preload_compiled(exe, *args, specialization_key=None):
             # returns None, as flyc.compile does under COMPILE_ONLY.
             _run_compiled(exe, *args, specialization_key=specialization_key)
             return None
-        from ..aot_launch import preload_bound
+        from aiter.aot.flydsl.aot_launch import preload_bound
 
         loaded = preload_bound(exe, args, specialization_key)
         if loaded is not None:
@@ -445,13 +475,14 @@ def _preload_compiled(exe, *args, specialization_key=None):
         return preload(*args)
 
     # Not loaded: this process has no AOT cache to protect.
-    aot_cache = sys.modules.get("aiter.ops.flydsl.aot_cache")
+    aot_cache = sys.modules.get("aiter.aot.flydsl.aot_cache")
 
     with _PRELOAD_COMPILE_LOCK:
         old_compile_only = os.environ.get("COMPILE_ONLY")
         # Not a prebuild: a launch of another thread, which sees COMPILE_ONLY
-        # meanwhile, must not build an AOT cache entry in this process. The
-        # flag covers the whole time COMPILE_ONLY is on: set before, reset
+        # meanwhile, builds an AOT cache entry only as a launch may
+        # (aot_cache._runtime_build_refused), and launches nothing. The flag
+        # covers the whole time COMPILE_ONLY is on: set before, reset
         # after, and to what it was (preloads may nest).
         was_preloading = getattr(aot_cache, "_preloading", False)
         if aot_cache is not None:
