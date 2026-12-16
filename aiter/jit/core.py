@@ -589,11 +589,18 @@ class AITER_CONFIG:
         )
 
     def _raise_on_duplicate_shapes(
-        self, merge_df, source_pairs, merge_name: str, env_name: str | None = None
+        self,
+        merge_df,
+        source_pairs,
+        merge_name: str,
+        env_name: str | None = None,
+        power_rank: bool | None = None,
     ):
         """Reject duplicate shapes in `merge_df`, keyed on the columns of the
         family's *untuned* CSV. On collision, rewrite each source file keeping
         the best (lowest `us`) row per key and raise so the caller re-runs.
+        `power_rank`: rank by energy where a power tune wrote watts; None: only
+        under AITER_SELECT=power.
 
         `source_pairs` is [(path, df)] in the same row order as `merge_df`, so
         the write-back can map merged rows back to their originating file.
@@ -668,7 +675,9 @@ class AITER_CONFIG:
         # column textual in `comparable`, where "10.5" sorts before "9.5", so
         # coerce the ranking columns alone.
         ranked = comparable.assign(us=pd.to_numeric(merge_df["us"], errors="coerce"))
-        power_rank = _runtime_power_selection() and (
+        if power_rank is None:
+            power_rank = _runtime_power_selection()
+        power_rank = power_rank and (
             "watts" in merge_df.columns or "tflops_per_w" in merge_df.columns
         )
         if power_rank:
@@ -2429,6 +2438,7 @@ def compile_ops(
     gen_fake: Callable[..., Any] | None = None,
     ffi_type: str = "pybind",
     develop: bool = False,
+    mutates_args: list[str] | str = "unknown",
 ):
     def decorator(func):
         loadName = fc_name if fc_name is not None else func.__name__
@@ -2440,7 +2450,9 @@ def compile_ops(
             def ctypes_wrapper(*args, **kwargs):
                 return ctypes_caller(*args, **kwargs)
 
-            @torch_compile_guard(device="cuda", calling_func_=func)
+            @torch_compile_guard(
+                device="cuda", calling_func_=func, mutates_args=mutates_args
+            )
             def ctypes_custom_wrapper(*args, **kwargs):
                 return ctypes_wrapper(*args, **kwargs)
 
@@ -2737,7 +2749,12 @@ def compile_ops(
                     module._set_current_hip_stream(raw_stream(current_device()))
                 return op(*args, **kwargs)
 
-            @torch_compile_guard(device="cuda", gen_fake=gen_fake, calling_func_=func)
+            @torch_compile_guard(
+                device="cuda",
+                gen_fake=gen_fake,
+                calling_func_=func,
+                mutates_args=mutates_args,
+            )
             def custom_wrapper(*args, **kwargs):
                 return wrapper(*args, **kwargs)
 

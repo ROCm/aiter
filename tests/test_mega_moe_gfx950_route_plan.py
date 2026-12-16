@@ -115,7 +115,11 @@ def test_m31_fused_layout():
     }
     assert tuple(shape.values()) in SMALL_M_ONLY_LAYOUTS
     assert not SMALL_M_ONLY_LAYOUTS & {(4, 96, 5120, 2304), (8, 48, 7168, 3072)}
-    assert not any(large_m_layout_mtpr(mtpr, **shape) for mtpr in LARGE_M_MTPRS)
+    assert not any(
+        large_m_layout_mtpr(mtpr, **shape, quant=quant)
+        for mtpr in LARGE_M_MTPRS
+        for quant in ("a8w4", "a4w4")
+    )
     for quant in ("a8w4", "a4w4"):
         for mtpr in (256, 512):
             for tokens in (1, 104, mtpr):
@@ -396,8 +400,13 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         ),
                         shared_fused_skew=(0, 0) if free else (),
                     ),
-                    # ... and its early workgroups leave GEMM1 after 5/16 of it at every capacity.
-                    fused_stage2=replace(a4w4.fused_stage2, early_p=5),
+                    # ... and its early workgroups leave GEMM1 after 5/16 of it at every capacity, on the base
+                    # schedule at its end (the A4W4 capacity of 1024 leaves earlier there).
+                    fused_stage2=replace(
+                        a4w4.fused_stage2,
+                        early_p=5,
+                        early_p_base=reference.fused_stage2.early_p_base,
+                    ),
                 ), (mtpr, bucket)
                 continue
             if decode and quant == "a4w4" and not free:
@@ -422,7 +431,11 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         order_tokens_max=0,
                     ),
                     fused_stage2=replace(
-                        small.fused_stage2, comb_tok_wait=False, comb_split=2, early_p=5
+                        small.fused_stage2,
+                        comb_tok_wait=False,
+                        comb_split=2,
+                        early_p=5,
+                        early_p_base=reference.fused_stage2.early_p_base,
                     ),
                 ), (mtpr, bucket)
                 continue
@@ -453,6 +466,10 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                 # in the destinations' expert order from the last 40 consumers; with the 128-row unit in the kernel
                 # the GEMM1 tiles and GEMM2 units compute their lane address vectors per unit.
                 assert config.fused_stage1.presend_order == (40, 2, 8)
+                # ... and its early GEMM2 workgroups leave GEMM1 after 4/16 of it on either schedule.
+                assert (
+                    config.fused_stage2.early_p == config.fused_stage2.early_p_base == 4
+                )
                 assert config.fused_stage2.comb_tok_wait
                 assert not reference.fused_stage2.comb_tok_wait
                 assert config.fused_stage1.free_launch
@@ -487,6 +504,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         unit128_gate=False,
                         unit_fresh=False,
                         early_p=reference.fused_stage2.early_p,
+                        early_p_base=reference.fused_stage2.early_p_base,
                     ),
                 )
             if layout == "v41_flash_ep2" and bucket == MAX_MTPR_CLASS:
@@ -1788,7 +1806,7 @@ _A4W4_DIGEST_LARGE_MTPRS = {
 }
 _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
-    "v41_flash_ep8": "c96922441647d3128d9e249236c802f478279a7da331ea873f47aa5d3b1eb48d",
+    "v41_flash_ep8": "fea2bba619ecfae76780f3e010d470f26b4b2bd514b19a778404a85384de03f8",
     "v41_flash_ep4": "0b70fb3eb45b2b8ae707240bfe37fb630ddccdb79d135c998ef39ca7af8f8130",
     "v41_flash_ep2": "33f3d469fa5c059ce6cffc285e4a2adf967fc55e05c737fc4111a78fd84f90da",
 }
@@ -1810,6 +1828,60 @@ def test_a4w4_fused_configs_unchanged(layout):
             )
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
     assert digest == _A4W4_FUSED_DIGESTS[layout], table
+
+
+@pytest.mark.parametrize(
+    "layout",
+    sorted(name for name in _ROUTED_LAYOUTS if name.startswith("v41_flash_ep8")),
+)
+def test_v41ep8_a4w4_large_1024_gemm2_hand_over(layout):
+    """EP8 V4.1-Flash A4W4 at the large-input capacity of 1024 (with EPLB replicas too): every bucket's early GEMM2
+    workgroups leave GEMM1 after 4/16 of it on either schedule (early_p 3 -> 4, early_p_base 16 -> 4 from the
+    previous values). A8W4 and the larger capacities keep 5 / 16.
+    """
+    shape = _ROUTED_LAYOUTS[layout]
+    for bucket in large_m_buckets(1024):
+        config = select_fused_config(bucket, 1024, quant="a4w4", **shape)
+        assert (config.fused_stage2.early_p, config.fused_stage2.early_p_base) == (
+            4,
+            4,
+        ), bucket
+        a8w4 = select_fused_config(bucket, 1024, quant="a8w4", **shape)
+        assert (a8w4.fused_stage2.early_p, a8w4.fused_stage2.early_p_base) == (5, 16)
+        for mtpr in (2048, 16384):
+            other = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+            assert (other.fused_stage2.early_p, other.fused_stage2.early_p_base) == (
+                5,
+                16,
+            )
+
+
+def test_v41ep8_a4w4_large_1024_only_the_hand_over_changed():
+    """Setting the two hand-over knobs of the A4W4 MTPR-1024 configs back to the previous literals (early_p 3,
+    early_p_base 16) reproduces the previous v41_flash_ep8 A4W4 digest: nothing else in the table changed.
+    """
+    shape = _ROUTED_LAYOUTS["v41_flash_ep8"]
+    table = {}
+    for mtpr in (256, 512):
+        for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
+            table[(mtpr, bucket)] = _knob_table(
+                select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+            )
+    for mtpr in _A4W4_DIGEST_LARGE_MTPRS["v41_flash_ep8"]:
+        for bucket in large_m_buckets(mtpr):
+            config = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+            if mtpr == 1024:
+                config = replace(
+                    config,
+                    fused_stage2=replace(
+                        config.fused_stage2, early_p=3, early_p_base=16
+                    ),
+                )
+            table[(mtpr, bucket)] = _knob_table(config)
+    digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
+    assert (
+        digest == "c96922441647d3128d9e249236c802f478279a7da331ea873f47aa5d3b1eb48d"
+    ), table
 
 
 @pytest.mark.parametrize("mtpr", (1024, 16384))
