@@ -456,28 +456,10 @@ class FlyQuickAllReduce:
         if self.min_bytes < 0:
             raise ValueError(f"min_bytes must be non-negative, got {self.min_bytes}")
 
-        # One engine per distinct ``(super_tile, block)``, keyed that way in
-        # ``_by_cfg``. Each ``block`` also gets an ST=1 engine: _pick_cfg falls
-        # back to it when a payload has fewer tiles than the chosen super-tile,
-        # and the fallback has to share the rung's block -- a different tile
-        # size would change the tile count it was picked for. Engines are built
-        # in a fixed order because each does its own IPC handle exchange, which
-        # is a collective -- ranks disagreeing on the order would deadlock.
-        #
-        # The rungs go in first so an ST=1 that the ladder *sites* keeps its own
-        # cap. Only then is the fallback filled in, and at the smallest cap
-        # among its rungs rather than at the global default: the fallback fires
-        # only when a payload has fewer tiles than the super-tile it would
-        # otherwise take, so ``_grid_x`` there is bounded by that super-tile
-        # (<= 32) with a release fence, and by the chosen rung's own cap without
-        # one -- under 128 either way. Seeding it with the 1216 default instead
-        # built a 194 MiB inbox to launch at most 32 blocks into, and did it on
-        # every object ever constructed.
-        caps = {}
-        for r in ladder:
-            caps.setdefault((r.super_tile, r.block), r.grid_cap)
-        for b in {b for _st, b in list(caps)}:
-            caps.setdefault((1, b), min(c for (_st, cb), c in caps.items() if cb == b))
+        # Engines are built in a fixed order because each does its own IPC
+        # handle exchange, which is a collective -- ranks disagreeing on the
+        # order would deadlock.
+        caps = self._engine_caps(ladder)
         self._ladder = ladder
         self._by_cfg = {}
         # Per engine, the arguments that rebuild its kernel.
@@ -547,6 +529,34 @@ class FlyQuickAllReduce:
         self.tile_fp16 = primary.tile_fp16
         self.rank_tile_bytes = primary.rank_tile_bytes
         self.wire_tile_bytes = primary.wire_tile_bytes
+
+    @staticmethod
+    def _engine_caps(ladder) -> dict[tuple[int, int], int]:
+        """The grid cap of each engine *ladder* needs, keyed
+        ``(super_tile, block)``.
+
+        One engine per distinct ``(super_tile, block)``, keyed that way in
+        ``_by_cfg``. Each ``block`` also gets an ST=1 engine: _pick_cfg falls
+        back to it when a payload has fewer tiles than the chosen super-tile,
+        and the fallback has to share the rung's block -- a different tile
+        size would change the tile count it was picked for.
+
+        The rungs go in first so an ST=1 that the ladder *sites* keeps its own
+        cap. Only then is the fallback filled in, and at the smallest cap
+        among its rungs rather than at the global default: the fallback fires
+        only when a payload has fewer tiles than the super-tile it would
+        otherwise take, so ``_grid_x`` there is bounded by that super-tile
+        (<= 32) with a release fence, and by the chosen rung's own cap without
+        one -- under 128 either way. Seeding it with the 1216 default instead
+        built a 194 MiB inbox to launch at most 32 blocks into, and did it on
+        every object ever constructed.
+        """
+        caps = {}
+        for r in ladder:
+            caps.setdefault((r.super_tile, r.block), r.grid_cap)
+        for b in {b for _st, b in list(caps)}:
+            caps.setdefault((1, b), min(c for (_st, cb), c in caps.items() if cb == b))
+        return caps
 
     @property
     def inbox_bytes(self) -> int:

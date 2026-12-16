@@ -17,7 +17,7 @@ from conftest import requires_built_aiter
 requires_built_aiter()
 pytest.importorskip("flydsl")
 
-from aiter.dist.device_communicators import flydsl_utils
+from aiter.dist.device_communicators import flydsl_backends
 from aiter.dist.device_communicators import sp_collectives as sp
 from aiter.ops.flydsl import allreduce_policy as policy
 
@@ -106,9 +106,9 @@ def peers(monkeypatch):
         other = obj if state.others == "same" else state.others
         out[:] = [obj] + [other] * (len(out) - 1)
 
-    monkeypatch.setattr(flydsl_utils.dist, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(flydsl_backends.dist, "all_gather_object", all_gather_object)
     monkeypatch.setattr(
-        flydsl_utils.dist, "get_world_size", lambda group=None: group.size
+        flydsl_backends.dist, "get_world_size", lambda group=None: group.size
     )
     return state
 
@@ -401,11 +401,11 @@ def test_each_window_has_the_engine_the_single_phase_modes_need(key):
     # them would only fail when compile_sp runs on that platform. The engines
     # are the ones the constructor builds from the mesh ladder: _engine_caps
     # adds a super_tile=1 engine at every block a rung names.
-    from aiter.ops.flydsl.allreduce_host_shared import _resolve_inbox_flags
-    from aiter.ops.flydsl.kernels.comm.allreduce_shared import BLOCK
+    from aiter.ops.flydsl.comm_collectives_host_shared import resolve_inbox_flags
+    from aiter.ops.flydsl.kernels.comm.transport import BLOCK
     from aiter.ops.flydsl.quick_allreduce import ALGORITHMS, FlyQuickAllReduce
 
     arch, link, world_size = key
     rungs = ALGORITHMS["mesh"].st_ladder(world_size=world_size, link=link, arch=arch)
     assert (1, BLOCK) in FlyQuickAllReduce._engine_caps(rungs)
-    assert _resolve_inbox_flags("auto", world_size, link)[1] == "uncached"
+    assert resolve_inbox_flags("auto", world_size, link)[1] == "uncached"

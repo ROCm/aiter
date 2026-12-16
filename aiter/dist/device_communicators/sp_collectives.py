@@ -35,7 +35,7 @@ import math
 
 import torch
 
-from aiter.dist.device_communicators.flydsl_utils import all_ranks_agree_on_plan
+from aiter.dist.device_communicators.flydsl_backends import all_ranks_agree_on_plan
 
 logger = logging.getLogger("aiter")
 
@@ -48,7 +48,7 @@ try:
         MAX_PAYLOAD_BYTES,
         PAYLOAD_ALIGN_BYTES,
     )
-    from aiter.ops.flydsl.kernels.comm.allreduce_shared import TILE_BYTES
+    from aiter.ops.flydsl.kernels.comm.transport import TILE_BYTES
 except Exception as exc:  # noqa: BLE001
     # flydsl is absent or too old, or a module of aiter moved: nothing is
     # served, and create_sp_collectives logs the exception, which names it.

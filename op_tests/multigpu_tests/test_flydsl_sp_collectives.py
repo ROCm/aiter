@@ -252,7 +252,12 @@ def _make_engine(rank: int, tp: int, init_method: str):
     # The single-phase kernels run on the uncached inbox only; "auto" picks the
     # fine-grained one at TP4 and TP8 on a host whose GPUs are linked by PCIe.
     fly = FlyQuickAllReduce(
-        group=gloo, device=device, rank=rank, world_size=tp, inbox_memory="uncached"
+        group=gloo,
+        device=device,
+        rank=rank,
+        world_size=tp,
+        algorithm="mesh",
+        inbox_memory="uncached",
     )
     return device, fly
 
