@@ -371,11 +371,13 @@ constexpr int64_t kKvHeadBytes = kPagedPageSize * kPagedHeadDim; // one (page, K
 // splits the U KV units (2 blocks each, from the window start) of every
 // (head, batch) over min(S, U) of its S workgroups; the others exit, and the
 // scratch-slot layout keeps the launch S. The packed mid64 object instead
-// takes its first 64-row Q tile in bits [31:16] and never splits KV.
+// takes its first 64-row Q tile in bits [31:16] and never splits KV. Bit 8
+// tells mid64 to cover the suffix rather than exclude a mirrored suffix.
 constexpr int32_t kOptUnpaired = 1;
 constexpr int32_t kOptVarlenQ = 4;
 constexpr int32_t kOptMultiPassShift = 16;
 constexpr int32_t kOptFirstTileShift = 16;
+constexpr int32_t kOptSuffix = 1 << 8;
 constexpr int32_t kMiddleTileQ = 64;
 // Split-KV workspace: per (head, batch) and slot, a 32 KiB bf16 O partial (0xA8)
 // and a 1 KiB LSE partial (0xB0) after a fixed 256 KiB region of arrival
@@ -678,7 +680,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     // at least three workgroup rounds. Varlen Q launches one workgroup per tile of
     // the longest sequence (workgroups past a sequence's tiles exit). Pair
     // sliding windows by default and balance causal work on Muse TP4 below.
-    // A second grid can cover the middle of a partial round without splitting KV.
+    // A second grid can cover the middle or suffix without splitting KV.
     const uint64_t cus   = get_num_cu_func();
     const uint64_t pairs = checked_mul_u64(q_heads, batch_u, "workgroups");
     auto rounds          = [&](uint64_t tiles) { return ceil_div_u64(tiles * pairs, cus); };
@@ -743,10 +745,17 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                                ((q_len == 16384 && max_seqlen_k <= 131072) ||
                                 (q_len <= 12288 && prefix_bound <= 16384 && tail_tiles >= 15) ||
                                 (prefix_bound <= 4096 && tail_tiles >= 12));
+        // For 9/10 tiles, keep one full unpaired round and split only the
+        // suffix into 4/8 groups per head. mid64 derives grid.x from Q parity
+        // in 256-row tiles, so both grids must use the host Q bound.
+        if(muse_tp4 && window_size == 0 && !small_tiles && (tiles == 9 || tiles == 10) &&
+           max_seqlen_k >= 16384 && max_seqlen_k <= 262144)
+        {
+            gdx        = 8;
+            middle_gdx = (tiles - gdx) * (tile_q / kMiddleTileQ);
+        }
         // For 17/18 or 33/34 tiles, pair complete rounds from the outside in.
-        // The remaining 1..2 tiles get 4..8 independent 64-row groups per head
-        // instead of leaving most CUs idle for an entire 256-row round.
-        if(muse_tp4 && window_size == 0 && !small_tiles && tiles > 16 && tiles <= 34 &&
+        else if(muse_tp4 && window_size == 0 && !small_tiles && tiles > 16 && tiles <= 34 &&
            tail_tiles <= 2 && max_seqlen_k <= 262144)
         {
             gdx        = (tiles - tail_tiles) / 2;
@@ -863,16 +872,18 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     AITER_CHECK(!middle_key.empty(), "fmha_fwd_mxfp8_paged_asm: no mid64 kernel for arch=", arch_id);
     auto& middle = load(middle_key);
 
-    // XCD remapping needs the paired grid's extent. Both kernels still see
+    // XCD remapping needs the main grid's extent. Both kernels still see
     // the full device-side q_b and KV length, including on shorter replays.
-    const int32_t rows_per_side = checked_i32(gdx * tile_q, "paired Q rows per side");
-    a.q_seq_len = 2 * rows_per_side;
+    const int32_t rows_per_side = checked_i32(gdx * tile_q, "leading Q rows");
+    const bool suffix = (opt & kOptUnpaired) != 0;
+    a.q_seq_len = suffix ? rows_per_side : 2 * rows_per_side;
     launch(impl, gdx);
 
-    // With T = ceil(q_b / 256), mid64 covers [gdx, T - gdx) in 256-row
-    // tiles. It exits on an empty interval; no pointer or causal offset moves.
+    // With T = ceil(q_b / 256), mid64 covers [gdx, T) after an unpaired
+    // prefix or [gdx, T - gdx) after pairing. Empty intervals exit on device.
     a.q_seq_len   = static_cast<int32_t>(q_len);
     a.stride_q_tg = checked_i32(kMiddleTileQ * q_seq_stride, "middle Q tile stride");
-    a.opt = kOptVarlenQ | kOptUnpaired | ((rows_per_side / kMiddleTileQ) << kOptFirstTileShift);
+    a.opt = kOptVarlenQ | kOptUnpaired | (suffix ? kOptSuffix : 0) |
+            ((rows_per_side / kMiddleTileQ) << kOptFirstTileShift);
     launch(middle, middle_gdx);
 }

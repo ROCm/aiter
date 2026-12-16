@@ -785,6 +785,8 @@ PAGED_VARLEN_Q_CASES = [
     # Partial round with an unpaired center tile, at the prefix limit.
     (32, 4, -1, "3073:7169"),
     (32, 4, -1, "3585:19969"),
+    # One full unpaired round followed by a two-tile suffix.
+    (32, 4, -1, "2305:16385"),
     # Two 256-row tiles between the outer pairs, last row on a partial KV page.
     (32, 4, -1, "4353:5000"),
     # Paired first prefills must mirror tiles within each packed sequence.
@@ -910,13 +912,18 @@ def test_fmha_fwd_mxfp8_paged_varlen_q(nheads, nheads_k, window_left, seqs):
         )
         assert torch.equal(lse_u, lse.view(nheads, batch, sq).permute(1, 0, 2))
 
-    if batch == 1 and window_left == -1 and q_lens[0] > 4096:
+    if (
+        batch == 1
+        and window_left == -1
+        and (2048 < q_lens[0] <= 2560 or q_lens[0] > 4096)
+    ):
         # Shrink Q and KV together: the retained rows have identical causal
-        # positions. Replay with zero, one and two middle tiles on the same grid.
+        # positions. Replay with zero, one and two remaining tiles on the same grid.
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             _, lse_g = call(out_r)
-        for active in (4096, 4097, q_lens[0]):
+        base = 2048 if q_lens[0] <= 2560 else 4096
+        for active in (base, base + 1, q_lens[0]):
             cu_seqlens_q[1] = active
             seqlens_k[0] = kv_lens[0] - q_lens[0] + active
             out_r.fill_(float("nan"))
@@ -1231,7 +1238,7 @@ PAGED_CI_CASES = [
     *PAGED_SPLIT_KV_CASES[-4:],
     *PAGED_SHORT_ROW_CASES,
 ]
-PAGED_VARLEN_Q_CI_CASES = [PAGED_VARLEN_Q_CASES[2], *PAGED_VARLEN_Q_CASES[-8:]]
+PAGED_VARLEN_Q_CI_CASES = [PAGED_VARLEN_Q_CASES[2], *PAGED_VARLEN_Q_CASES[-9:]]
 
 
 @_requires_gfx1250
