@@ -5,14 +5,15 @@
 sequence-parallel router over ``FlyQuickAllReduce.reduce_scatter`` /
 ``all_gather``.
 
-``python3`` this file runs a spawn worker per rank, each with its own
-``FlyQuickAllReduce``, on two configurations: TP2 through the factory
-``create_sp_collectives`` with the platform's window, and TP4 with a router
-built directly over an engine that has passed ``compile_sp`` and a window that
-admits every size (the table has no TP4 row; the padding rules differ by world
-size). The accuracy oracle does not use the router's padding rule, and the
-engine comparison takes its unit from ``block_row_unit``, which
-``tests/test_sp_collectives.py`` pins to hand-derived values:
+``python3`` this file runs one process group at TP2, the CI run: a spawn worker
+per rank, each with its own ``FlyQuickAllReduce``, gets its router from the
+factory ``create_sp_collectives`` with the platform's window. ``--full`` adds
+TP4, in a process group of its own, with a router built directly over an
+engine that has passed ``compile_sp`` and a window that admits every size (the
+table has no TP4 row; the padding rules differ by world size). The accuracy
+oracle does not use the router's padding rule, and the engine comparison takes
+its unit from ``block_row_unit``, which ``tests/test_sp_collectives.py`` pins
+to hand-derived values:
 
 * accuracy: NMSE of the router's output against the exact fp32 sum
   (reduce-scatter) or concatenation (all-gather), below ``NMSE_MAX`` of
@@ -34,20 +35,21 @@ engine comparison takes its unit from ``block_row_unit``, which
   ``test_flydsl_quick_reduce_scatter_all_gather.py``. It is supplementary
   there too: the NMSE bound and the bit identity are the strict checks.
 
-After the checks, a timed sweep of the same shapes (``@benchmark``,
-``run_perftest`` with CUDA events, a markdown summary): the router, the engine on
-an input padded here (no padding copy, no copy of the result back to the unpadded
-shape) and the exact collective (RCCL), each output checked against the exact
-result. Times are reported, not asserted. A world size whose factory returned
-None has no router and is not timed.
+The checks end in a markdown table, one row per world size, shape and mode.
+With ``--full``, a timed sweep of the same shapes follows, in the same process
+group, on the same router (``run_perftest`` with CUDA events, a markdown
+summary): the router, the engine on an input padded here (no padding copy, no
+copy of the result back to the unpadded shape) and the exact collective
+(RCCL), each output checked against the exact result. Times are reported, not
+asserted.
 
-Needs 2 GPUs, and 4 for the TP4 configuration: a size named with ``--tp`` that
-cannot run is an error, the default sweep skips the sizes that do not fit and
-fails if none does. The factory must return a router exactly on gfx950 / xGMI /
-TP2, the one platform with a window row, and None elsewhere. The expectation is
-written out here, so a changed window table or a misdetected link fails the
-TP2 configuration; where the factory returns None it checks nothing more. Other
-archs skip.
+Needs 2 GPUs, and 4 for TP4. ``--tp`` names the world sizes; a named size that
+cannot run is an error, and so is a run in which no size fits. The factory must
+return a router exactly on gfx950 / xGMI / TP2, the one platform with a window
+row, and None elsewhere. The expectation is written out here, so a changed
+window table fails the TP2 run. Where the factory returns None as expected, the
+TP2 run logs a warning naming the detected platform and skips the router
+checks. Other archs skip.
 """
 
 from __future__ import annotations
@@ -82,7 +84,11 @@ from test_flydsl_quick_reduce_scatter_all_gather import (
 
 import aiter
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.test_common import benchmark, run_perftest
+from aiter.test_common import (
+    add_multigpu_args,
+    resolve_multigpu_args,
+    run_perftest,
+)
 
 # (tokens, hidden): padded and unpadded blocks, and a hidden size with an odd
 # block of rows whose last real row ends mid codec group (1651 * 2568 elements
@@ -278,16 +284,20 @@ def _make_router(fly, factory: bool, device):
     return sp.SequenceParallelCollectives(fly, Window(0, None))
 
 
-def _run_rank(rank: int, tp: int, init_method: str, factory: bool) -> dict:
+def _run_rank(rank: int, tp: int, init_method: str, factory: bool, bench: bool) -> dict:
+    """One rank of the run at *tp*, in one process group: the router from the
+    factory (*factory*, TP2) or over the engine (TP4), its checks, and with
+    *bench* the timed sweep of the same shapes on the same router."""
     import torch.distributed as dist
 
     from aiter.dist.device_communicators import sp_collectives as sp
     from aiter.ops.flydsl.allreduce_policy import detect_arch
 
     device, fly = _make_engine(rank, tp, init_method)
-    res = {"factory_none": None, "rows": [], "below": None, "graph": None}
+    res = {"factory_none": None, "rows": [], "below": None, "graph": None, "bench": []}
     try:
-        res["router_expected"] = (detect_arch(), fly.link, tp) == _ROUTER_PLATFORM
+        res["platform"] = (detect_arch(), fly.link, tp)
+        res["router_expected"] = res["platform"] == _ROUTER_PLATFORM
         res["tile_bytes"] = (sp.TILE_BYTES, fly._sp_engine().tile_bytes)
         router = _make_router(fly, factory, device)
         if factory:
@@ -304,6 +314,10 @@ def _run_rank(rank: int, tp: int, init_method: str, factory: bool) -> dict:
                     ).items()
                 }
                 res["graph"] = _graph_replay(router, rank, tp, device)
+            if bench:
+                res["bench"] = [
+                    _bench(router, fly, rank, t, h, device) for t, h in cases
+                ]
     finally:
         fly.close()
         dist.destroy_process_group()
@@ -369,29 +383,36 @@ def _failures(ranks, *, tp: int, factory: bool) -> list[str]:
     return fails
 
 
-def _case_lines(ranks, tp: int) -> list[str]:
-    """One line per checked shape and mode: the worst NMSE and mismatch fraction
+def _case_rows(ranks, tp: int) -> list[dict]:
+    """One row per checked shape and mode: the worst NMSE and mismatch fraction
     over the ranks, and whether every rank was served and equal to the engine."""
     if len({len(r["rows"]) for r in ranks}) > 1:
         return []  # _failures reports it; the rows cannot be paired
-    lines = []
+    rows = []
     for i, row in enumerate(ranks[0]["rows"]):
         each = [r["rows"][i] for r in ranks]
         for mode in ("rs", "ag"):
-            served = all(r[f"{mode}_served"] for r in each)
-            line = f"tp={tp} {row['tokens']}x{row['hidden']} {mode}: served={served}"
-            if served:
-                equal = all(r[f"{mode}_engine_equal"] for r in each)
-                unchanged = all(r[f"{mode}_input_unchanged"] for r in each)
-                line += (
-                    f" nmse={max(r[f'{mode}_nmse'] for r in each):.3e}"
-                    f" err={max(r[f'{mode}_err'] for r in each):.4f}"
-                    f" engine_equal={equal} input_unchanged={unchanged}"
+            case = {
+                "tp": tp,
+                "tokens": row["tokens"],
+                "hidden": row["hidden"],
+                "mode": mode,
+            }
+            case["served"] = all(r[f"{mode}_served"] for r in each)
+            if case["served"]:
+                case["nmse"] = max(r[f"{mode}_nmse"] for r in each)
+                case["err"] = max(r[f"{mode}_err"] for r in each)
+                case["engine_equal"] = all(r[f"{mode}_engine_equal"] for r in each)
+                case["input_unchanged"] = all(
+                    r[f"{mode}_input_unchanged"] for r in each
                 )
-                if mode == "ag":
-                    line += f" ranks_equal={all(r['ag_ranks_equal'] for r in each)}"
-            lines.append(line)
-    return lines
+                # one column for both modes: a bool column with gaps would
+                # print as 1.0 / nan
+                case["ranks_equal"] = (
+                    all(r["ag_ranks_equal"] for r in each) if mode == "ag" else ""
+                )
+            rows.append(case)
+    return rows
 
 
 def _bench(router, fly, rank: int, tokens: int, hidden: int, device) -> dict:
@@ -454,7 +475,7 @@ def _bench(router, fly, rank: int, tokens: int, hidden: int, device) -> dict:
     # (tp - 1) adds per element of the reduce-scatter sum, none in the all-gather;
     # codec ALU work is not counted. TB/s counts the full tensor.
     flops = tokens * hidden * (tp - 1)
-    row = {}
+    row = {"tokens": tokens, "hidden": hidden}
     for name, (call, part, want) in candidates.items():
         dist.barrier()
         torch.cuda.synchronize()
@@ -469,92 +490,103 @@ def _bench(router, fly, rank: int, tokens: int, hidden: int, device) -> dict:
     return row
 
 
-def _bench_rank(
-    rank: int, tp: int, init_method: str, tokens: int, hidden: int, factory: bool
-) -> dict:
-    import torch.distributed as dist
-
-    device, fly = _make_engine(rank, tp, init_method)
-    try:
-        router = _make_router(fly, factory, device)
-        return _bench(router, fly, rank, tokens, hidden, device)
-    finally:
-        fly.close()
-        dist.destroy_process_group()
-
-
-@benchmark()
-def test_sp_router(tokens, hidden, tp):
-    ranks = _run_pool(
-        tp,
-        _bench_rank,
-        timeout=_POOL_TIMEOUT_S,
-        tokens=tokens,
-        hidden=hidden,
-        factory=tp == 2,
-    )
-    # the slowest rank's time, the worst rank's mismatch fraction
-    ret = {"gfx": get_gfx_runtime()}
-    for column in ranks[0]:
-        ret[column] = max(r[column] for r in ranks)
-    bad = {c: v for c, v in ret.items() if c.endswith(" err") and v >= CLOSE_ERR_RATIO}
-    assert (
-        not bad
-    ), f"tp={tp} {tokens}x{hidden}: checkAllclose err >= {CLOSE_ERR_RATIO}: {bad}"
-    return ret
-
-
-test_sp_router.__test__ = False
+def _bench_row(cells, tp: int, arch: str) -> dict:
+    """The summary row of one shape of the sweep, from its row on every rank:
+    the slowest rank's time and throughput, the worst rank's mismatch
+    fraction."""
+    row = {
+        "tokens": cells[0]["tokens"],
+        "hidden": cells[0]["hidden"],
+        "tp": tp,
+        "gfx": arch,
+    }
+    for column in cells[0]:
+        if column.endswith((" us", " err")):
+            row[column] = max(c[column] for c in cells)
+        elif column.endswith((" TB/s", " TFLOPS")):
+            row[column] = min(c[column] for c in cells)
+    return row
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument(
-        "--tp",
-        type=int,
-        nargs="*",
-        default=None,
-        help="World sizes to run (2, 4). Default both, skipping sizes with fewer\n"
-        "visible GPUs. A size that is named but cannot run is an error.",
+    # --tp and --full; bf16 only, so no dtype argument. The default run is one
+    # process group at TP2, the one world size with a window row. --full adds
+    # TP4 and the timed sweep. A world size that is named but cannot run is an
+    # error.
+    add_multigpu_args(
+        parser,
+        tp_choices=(2, 4),
+        dtypes=None,
+        tp_flags=("--tp",),
+        default_max_tp=2,
     )
     args = parser.parse_args()
     arch = get_gfx_runtime()
     if arch not in SUPPORTED_ARCHS:
-        print(f"skipped: {arch} is not one of {SUPPORTED_ARCHS}")
+        aiter.logger.warning(
+            "FlyDSL sequence-parallel collectives unsupported on %s; skipping", arch
+        )
         return
+    n_gpu = torch.cuda.device_count()
+    tps, _ = resolve_multigpu_args(args, gfx=arch, n_gpu=n_gpu)
     tps = fab.select_world_sizes(
-        args.tp or [2, 4],
-        explicit=bool(args.tp),
-        n_gpu=torch.cuda.device_count(),
-        supported=(2, 4),
+        args.tp or tps, explicit=bool(args.tp), n_gpu=n_gpu, supported=(2, 4)
     )
-    fails = []
-    served = []  # the world sizes with a router here, which the sweep times
+    fails, cases, bench, checked = [], [], [], []
     for tp in tps:
         factory = tp == 2
-        ranks = _run_pool(tp, _run_rank, timeout=_POOL_TIMEOUT_S, factory=factory)
+        ranks = _run_pool(
+            tp,
+            _run_rank,
+            timeout=_POOL_TIMEOUT_S,
+            factory=factory,
+            bench=args.full,
+        )
         fails += _failures(ranks, tp=tp, factory=factory)
-        if not ranks[0]["factory_none"]:
-            served.append(tp)
-        for line in _case_lines(ranks, tp):
-            print(line)
-        print(
-            f"tp={tp}: {len(ranks[0]['rows'])} shapes checked on {tp} ranks"
-            f"{', the factory returned None, as expected here' if ranks[0]['factory_none'] and not ranks[0]['router_expected'] else ''}"
+        res = ranks[0]
+        if res["factory_none"] and not res["router_expected"]:
+            aiter.logger.warning(
+                "tp=%s: the factory returned no router on %s, as expected: "
+                "SP_INT4_WINDOWS has a row only for %s. Skipping the router "
+                "checks at this world size.",
+                tp,
+                res["platform"],
+                _ROUTER_PLATFORM,
+            )
+        elif res["rows"]:
+            checked.append(tp)
+        cases += _case_rows(ranks, tp)
+        if len({len(r["bench"]) for r in ranks}) == 1:  # else _failures reports it
+            bench += [
+                _bench_row(cells, tp, arch)
+                for cells in zip(*(r["bench"] for r in ranks))
+            ]
+    for row in bench:
+        bad = {
+            c: v for c, v in row.items() if c.endswith(" err") and v >= CLOSE_ERR_RATIO
+        }
+        if bad:
+            fails.append(
+                f"tp={row['tp']} {row['tokens']}x{row['hidden']}: checkAllclose "
+                f"err >= {CLOSE_ERR_RATIO}: {bad}"
+            )
+    if cases:
+        aiter.logger.info(
+            "sequence-parallel router checks (markdown):\n%s",
+            pd.DataFrame(cases).to_markdown(index=False, floatfmt=".4g"),
+        )
+    if bench:
+        aiter.logger.info(
+            "sequence-parallel router summary (markdown):\n%s",
+            pd.DataFrame(bench).to_markdown(index=False),
         )
     if fails:
         raise AssertionError("; ".join(fails))
-    df = [
-        test_sp_router(tokens, hidden, tp)
-        for tp in served
-        for tokens, hidden in (_TP2_CASES if tp == 2 else _TP4_CASES)
-    ]
-    if df:
+    if checked:
         aiter.logger.info(
-            "sequence-parallel router summary (markdown):\n%s",
-            pd.DataFrame(df).to_markdown(index=False),
+            "sequence-parallel router: every check passed at tp=%s", checked
         )
-    print("all checks passed")
 
 
 if __name__ == "__main__":
