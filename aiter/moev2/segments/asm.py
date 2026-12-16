@@ -36,6 +36,7 @@ from ..problem import ScaleSpec, scale_spec
 from ..shapes import get_inter_dim
 from .base import Cap, Segment
 from .ck import (
+    _silu_and_mul_limit,
     a8w8_blockscale_caps,
     a8w8_per_tensor_caps,
     a8w8_per_token_caps,
@@ -112,14 +113,9 @@ def asm_stage1(
     )
     if ksplit > 0:
         if activation == ActivationType.Silu:
-            # silu_and_mul takes a float32 limit. Keep a positive limit from
-            # narrowing to 0 (no clamp) or inf, like the CK launcher does.
-            limit = (
-                min(max(swiglu_limit, 2.0**-149), torch.finfo(dtypes.fp32).max)
-                if swiglu_limit
-                else 0.0
+            aiter.silu_and_mul(
+                out, tmp_out.view(dtypes.fp32), _silu_and_mul_limit(swiglu_limit)
             )
-            aiter.silu_and_mul(out, tmp_out.view(dtypes.fp32), limit)
         elif activation == ActivationType.Swiglu:
             aiter.swiglu_and_mul(out, tmp_out.view(dtypes.fp32))
         elif activation == ActivationType.Gelu:

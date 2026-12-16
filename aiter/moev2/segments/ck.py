@@ -28,6 +28,14 @@ from .base import Cap
 from .stage import Stage1, Stage2
 
 
+def _silu_and_mul_limit(swiglu_limit):
+    # silu_and_mul takes a float32 limit, 0.0 = no clamp. Keep a positive limit
+    # from narrowing to 0 or inf, like the CK launcher does.
+    if not swiglu_limit:
+        return 0.0
+    return min(max(swiglu_limit, 2.0**-149), torch.finfo(dtypes.fp32).max)
+
+
 def ck_moe_stage1(
     hidden_states,
     w1,  # [E, inter_dim*2, model_dim]
@@ -68,7 +76,11 @@ def ck_moe_stage1(
                 raise ValueError(
                     "Runtime SiLU clamp requires a non-split CK SiLU kernel"
                 )
-            splitk = 0
+            # A named kernel runs non-split and clamps in its epilogue. An unnamed
+            # per_1x128 split-K launch writes raw fp32 gate|up, clamped by
+            # silu_and_mul after the reduction below.
+            if kernelName:
+                splitk = 0
     token_num = hidden_states.shape[0]
     is_splitk = quant_type == QuantType.per_1x128 and splitk > 1
     if is_splitk:
@@ -98,12 +110,14 @@ def ck_moe_stage1(
         splitk if is_splitk else 0,
         use_non_temporal_load,
         out.dtype,
-        limit,
+        None if is_splitk else limit,
     )
     if is_splitk:
         valid_out = tmp_out[: token_num * topk, :]
         if activation == ActivationType.Silu:
-            aiter.silu_and_mul(out, valid_out.view(dtypes.fp32))
+            aiter.silu_and_mul(
+                out, valid_out.view(dtypes.fp32), _silu_and_mul_limit(limit)
+            )
         elif activation == ActivationType.Gelu:
             aiter.gelu_and_mul(out, valid_out.view(dtypes.fp32))
         else:
