@@ -24,17 +24,16 @@ from ..tensor_shim import torch_stream
 from .dispatch import DISPATCH_TABLE_SIZE, DispatchSlot
 from .mega_moe_config import (
     INDEXED_PAYLOAD_MIN_MTPR,
-    LARGE_M_MTPRS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
-    SMALL_M_ONLY_LAYOUTS,
     MegaMoEConfig,
     Stage1Config,
     build_mega_moe_bundle_plan,
     fixed_stage1_epoch_slot_count,
     fused_layout_supported,
     instance_small_m_mtprs,
+    large_m_layout_mtpr,
     small_m_cu_supported,
 )
 from .mega_moe_stage1 import stage1_output_nbytes
@@ -69,9 +68,12 @@ class MegaMoEV2:
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
         # combine_wire="bf16": every route this instance builds sends its combine rows as BF16; a route that
-        # cannot is not built. "auto": each route's own choice (stage2_p2p_quant, the tuned configs).
-        if combine_wire not in ("auto", "bf16"):
-            raise ValueError(f"combine_wire must be 'auto' or 'bf16', got {combine_wire!r}")
+        # cannot is not built. "auto": each route's own choice (stage2_p2p_quant, the tuned configs). "fp8": as
+        # "auto", and the caller accepts FP8 combine rows where only the large-input kernel (FP8 combine only) can
+        # take a call: a layout whose routes return BF16 rows by default builds it too (the EP8 DSpark draft with
+        # A4W4 above a 1024 capacity, LARGE_M_FP8_OPT_IN_LAYOUTS); its staged and small-input routes are unchanged.
+        if combine_wire not in ("auto", "bf16", "fp8"):
+            raise ValueError(f"combine_wire must be 'auto', 'bf16' or 'fp8', got {combine_wire!r}")
         self.combine_wire = combine_wire
         if combine_wire == "bf16":
             if stage2_p2p_quant not in ("auto", "none"):
@@ -142,9 +144,15 @@ class MegaMoEV2:
         large_m = (
             fused
             and routed
-            and self.mtpr in LARGE_M_MTPRS
-            and (self.world_size, self.epr, self.model_dim, self.inter_dim)
-            not in SMALL_M_ONLY_LAYOUTS
+            and large_m_layout_mtpr(
+                self.mtpr,
+                world_size=self.world_size,
+                experts_per_rank=self.epr,
+                model_dim=self.model_dim,
+                inter_dim=self.inter_dim,
+                quant=quant,
+                combine_wire=combine_wire,
+            )
         )
         # The large-input kernel sends FP8 combine rows only: under "bf16" the calls it would take go staged.
         self.large_m_dropped = large_m and combine_wire == "bf16"

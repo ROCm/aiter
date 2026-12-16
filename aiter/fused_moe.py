@@ -212,8 +212,9 @@ _SORT_IMPL = _moe_sorting_impl
 def moe_sorting(*args, **kwargs):
     """`aiter.moev2.segments.sort.moe_sorting`. Code written before the sort moved there
     rebinds `aiter.fused_moe._moe_sorting_impl`; that still takes effect, with a warning,
-    for the legacy callers of this function, not inside a v2 call (#9070). It is not a
-    supported API."""
+    for the legacy callers of this function where the sort runs on the host with the Opus
+    or CK sort: not inside a v2 call, with AITER_USE_FLYDSL_MOE_SORTING=1, the
+    one-workgroup sort or the FLAT ASM layouts (#9070). It is not a supported API."""
     if _moe_sorting_impl is not _SORT_IMPL and not moev2_hooks.on_v2():
         _warn_sort_impl_rebound()
         kwargs["impl"] = _moe_sorting_impl
@@ -224,8 +225,10 @@ def moe_sorting(*args, **kwargs):
 def _warn_sort_impl_rebound():
     logger.warning(
         "aiter.fused_moe._moe_sorting_impl is rebound. This is not a supported API: it "
-        "takes effect only for the legacy MoE path (not with AITER_MOEV2) and will be "
-        "removed when aiter.moev2 replaces that path. See "
+        "takes effect only where the legacy MoE path sorts on the host with the Opus or "
+        "CK sort (not with AITER_MOEV2, AITER_USE_FLYDSL_MOE_SORTING=1, the one-workgroup "
+        "sort or the FLAT ASM layouts) and will be removed when aiter.moev2 replaces "
+        "that path. See "
         "https://github.com/ROCm/aiter/issues/9070 for the supported alternative."
     )
 
@@ -3957,9 +3960,15 @@ def get_2stage_cfgs(
             in tables[0]
         )
 
-    if config_file is None and not limit_tag and _flydsl_stage2_fp8_enabled():
-        # Rows that are fastest when stage 2 writes FP8 route rows, e.g. a
-        # FlyDSL `reduce` row for a shape whose main row is a one-stage kernel.
+    # FP8 wins when both are set, as in _flydsl_v2_stage2_wrapper.
+    route_rows_switch = None
+    if _flydsl_stage2_fp8_enabled():
+        route_rows_switch = "AITER_FLYDSL_STAGE2_FP8=1"
+    elif _mxfp4_intermediate_enabled():
+        route_rows_switch = "AITER_MXFP4_INTERMEDIATE=1"
+    if config_file is None and not limit_tag and route_rows_switch:
+        # Rows that are fastest when stage 2 writes FP8 or MXFP4 route rows, e.g.
+        # a FlyDSL `reduce` row for a shape whose main row is a one-stage kernel.
         if cfg_2stages_stage2_fp8 is None:
             # Exact act_type only: through the act_type-agnostic dict, a Silu row
             # would replace the main row of another activation.
@@ -3971,7 +3980,7 @@ def get_2stage_cfgs(
         # A row of a smaller token tier does not replace a row of this tier.
         if fp8_cfg is not None and (cfg is None or fp8_tier >= cfg_tier):
             logger.info(
-                f"[fused_moe] AITER_FLYDSL_STAGE2_FP8=1: using the stage2 FP8 row for {keys}"
+                f"[fused_moe] {route_rows_switch}: using the stage2 FP8 row for {keys}"
             )
             cfg = fp8_cfg
     if (
