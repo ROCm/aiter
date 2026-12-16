@@ -4071,6 +4071,15 @@ def compile_mega_moe_stage1(
                 word, sc = _c_load_route(c_rsrcs[c_k], c_srsrcs[c_k], c_ec, c_lane, u)
                 vals[u].append(word)
                 sc_raw[u].append(sc)
+        c_gains = None
+        if const_expr(C_NORM_PE):
+            # Every route's gain columns are issued with its row loads: one gain load at a time in the reduce
+            # below kept the wave waiting on each in turn (the token's reduce is one wave's serial chain).
+            c_gains = [
+                [_c_expert_gain(c_gain_rsrc, c_valid[c_k].select(c_eids[c_k], fx.Int32(0)), c_ec + fx.Int32(u * 64))
+                 for c_k in range_constexpr(C_TOPK)]
+                for u in range_constexpr(U)
+            ]
         c_shared = []
         if const_expr(SH):
             # The shared rows with the route loads (one batch); written through by this rank's workgroups (another
@@ -4083,9 +4092,8 @@ def compile_mega_moe_stage1(
             if const_expr(C_NORM_PE):
                 for c_k in range_constexpr(C_TOPK):
                     rs, w = c_coefs[c_k]
-                    eid = c_valid[c_k].select(c_eids[c_k], fx.Int32(0))
                     y = _c_decode(vals[u][c_k], sc_raw[u][c_k], c_lane, c_valid[c_k]) * rs
-                    y = y * _c_expert_gain(c_gain_rsrc, eid, c_ec + fx.Int32(u * 64))
+                    y = y * c_gains[u][c_k]
                     c_acc = c_acc + y.to(fx.BFloat16).to(fx.Float32) * w
                 skw = {"soffset_bytes": u * 512} if u > 0 else {}
                 buffer_store(c_acc.to(fx.BFloat16).bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
