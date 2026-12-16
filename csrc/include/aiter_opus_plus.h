@@ -1044,31 +1044,6 @@ OPUS_D void s_wait_all_dscnt(number<ds_cnt> = {})
     }
 }
 
-// Helpers of the kernels that hold whole bf16 rows in registers as 16-byte chunks.
-namespace row_utils {
-
-// the two bf16 of a dword in fp32, and back with round-to-nearest-even on every arch (whatever
-// OPUS_FP32_to_BF16_DEFAULT the build sets)
-__device__ __forceinline__ opus::fp32x2_t bf16x2_to_f32(uint32_t v)
-{
-    return opus::cast<opus::fp32_t>(__builtin_bit_cast(opus::bf16x2_t, v));
-}
-__device__ __forceinline__ uint32_t f32x2_to_bf16x2(const opus::fp32x2_t& v)
-{
-    return __builtin_bit_cast(uint32_t, opus::cast<opus::bf16_t>(v, opus::number<5>{}));
-}
-
-#if defined(__gfx942__) || defined(__gfx950__)
-// buffer cache-policy bits here: nt = 2, sc1 = 16
-constexpr int kLoadNT   = 2;
-constexpr int kStoreSC1 = 16;
-#else
-constexpr int kLoadNT   = RT;
-constexpr int kStoreSC1 = RT;
-#endif
-
-} // namespace row_utils
-
 // HIP native type -> opus type mapping
 template <typename T> struct hip2opus;
 template <> struct hip2opus<float>         { using type = opus::fp32_t; };

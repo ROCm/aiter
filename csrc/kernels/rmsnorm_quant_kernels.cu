@@ -26,7 +26,21 @@ namespace aiter {
 // add_rmsnorm_quant_kernel (see launch() for the thread counts).
 namespace row_rmsnorm {
 
-using namespace row_utils;
+// The two bf16 of a dword in fp32. By value: __builtin_bit_cast of a vector element such as
+// xv[i][k] reads element 0 (llvm#95673).
+__device__ __forceinline__ opus::fp32x2_t bf16x2_to_f32(uint32_t v)
+{
+    return opus::cast<opus::fp32_t>(__builtin_bit_cast(opus::bf16x2_t, v));
+}
+
+#if defined(__gfx942__) || defined(__gfx950__)
+// buffer cache-policy bits here: nt = 2, sc1 = 16 (other archs read these bits differently)
+constexpr int kLoadNT   = 2;
+constexpr int kStoreSC1 = 16;
+#else
+constexpr int kLoadNT   = RT;
+constexpr int kStoreSC1 = RT;
+#endif
 
 // out[m, :] = x[m, :] * rsqrt(mean(x[m, :]^2) + eps) * w for rows of `chunks` 16-byte chunks (inv_n = 1 / n), NT
 // threads (whole waves) per row, chunk i * NT + tid in thread tid. Each buffer spans one row, so the chunks past
@@ -126,7 +140,11 @@ __global__ __launch_bounds__(NT) void row_rmsnorm_kernel(void* __restrict__ out,
             // (x * r) * w, as add_rmsnorm_quant_kernel: x * w first overflows to inf for |x| near the bf16 maximum,
             // which r = 0 (an overflowing sum of squares) turns into NaN
 #pragma clang fp reassociate(off)
-            o[k] = f32x2_to_bf16x2((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k]);
+            // number<5>: round to nearest even whatever OPUS_FP32_to_BF16_DEFAULT the module sets
+            o[k] = __builtin_bit_cast(
+                uint32_t,
+                opus::cast<opus::bf16_t>((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k],
+                                         opus::number<5>{}));
         }
         go.store<16>(__builtin_bit_cast(opus::u8x16_t, o), (i * NT + tid) * 16, 0, opus::number<kStoreSC1>{});
     }
@@ -225,7 +243,10 @@ __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __r
         {
             // (x * r) * w, as above
 #pragma clang fp reassociate(off)
-            o[k] = f32x2_to_bf16x2((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k]);
+            o[k] = __builtin_bit_cast(
+                uint32_t,
+                opus::cast<opus::bf16_t>((bf16x2_to_f32(xv[i][k]) * r) * wf[i][k],
+                                         opus::number<5>{}));
         }
         go.store<16>(__builtin_bit_cast(opus::u8x16_t, o), (i * WS + tid) * 16, 0, opus::number<kStoreSC1>{});
     }

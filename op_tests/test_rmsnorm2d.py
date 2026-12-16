@@ -4,21 +4,23 @@
 import argparse
 import itertools
 import os
+import time
 from unittest import mock
 
 import pandas as pd
 import torch
 import torch.nn.functional as F
+import torch.profiler as tpf
+from torch.autograd import DeviceType
 
 import aiter
 import aiter.ops.rmsnorm as rmsnorm_ops
-from aiter import dtypes
+from aiter import dtypes, logger
 from aiter.jit.utils import chip_info
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import (
     benchmark,
     checkAllclose,
-    kernels_launched,
     perftest,
     run_perftest,
 )
@@ -33,6 +35,34 @@ from aiter.test_common import (
 ROW_KERNEL_GFX = ("gfx950", "gfx942")
 ROWS_MIN_ROWS_PER_CU = 8
 ROWS_MIN_ROWS_PER_CU_GFX942 = 3
+
+
+def kernels_launched(fn, fresh=None, label="", pattern=""):
+    # fn's result and the kernels matching pattern it launched. The profiler now and then records no device kernel
+    # at all; then the call fresh() returns, the same op on new operands made outside the profile, is profiled again
+    # after a short pause, up to 3 times, with a warning each time. A profile with device kernels but not the
+    # expected one is taken as it is.
+    call = fn
+    for attempt in range(4):
+        if attempt:
+            logger.warning(
+                "profile recorded no device kernel, re-profiling %s (attempt %d/4)",
+                label,
+                attempt + 1,
+            )
+            call = fresh()
+            time.sleep(0.075)
+        torch.cuda.synchronize()
+        with tpf.profile(activities=[tpf.ProfilerActivity.CUDA]) as prof:
+            res = call()
+            torch.cuda.synchronize()
+        if attempt == 0:
+            out = res
+        events = prof.key_averages()
+        names = [e.key for e in events if pattern in e.key]
+        if fresh is None or any(e.device_type == DeviceType.CUDA for e in events):
+            break
+    return out, names
 
 
 def rows_min_rows_per_cu():

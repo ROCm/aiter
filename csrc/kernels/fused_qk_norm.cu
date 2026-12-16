@@ -166,7 +166,21 @@ __global__ void fused_qk_rmsnorm_kernel(
 // than fused_qk_rmsnorm_kernel (see launch()).
 namespace qk_row_rmsnorm {
 
-using namespace row_utils;
+// The two bf16 of a dword in fp32. By value: __builtin_bit_cast of a vector element such as
+// xv[i][k] reads element 0 (llvm#95673).
+__device__ __forceinline__ opus::fp32x2_t bf16x2_to_f32(uint32_t v)
+{
+    return opus::cast<opus::fp32_t>(__builtin_bit_cast(opus::bf16x2_t, v));
+}
+
+#if defined(__gfx942__) || defined(__gfx950__)
+// buffer cache-policy bits here: nt = 2, sc1 = 16 (other archs read these bits differently)
+constexpr int kLoadNT   = 2;
+constexpr int kStoreSC1 = 16;
+#else
+constexpr int kLoadNT   = RT;
+constexpr int kStoreSC1 = RT;
+#endif
 
 constexpr int kWave  = 64;
 constexpr int kMaxCQ = 8;
@@ -236,7 +250,11 @@ __device__ __forceinline__ void norm_row(const opus::u32x4_t (&xv)[C],
             // (x * r) * w, as fused_qk_rmsnorm_kernel: x * w first overflows to inf for |x| near the bf16 maximum,
             // which r = 0 (an overflowing sum of squares) turns into NaN
 #pragma clang fp reassociate(off)
-            o[j] = f32x2_to_bf16x2((bf16x2_to_f32(xv[i][j]) * r) * wf[i][j]);
+            // number<5>: round to nearest even whatever OPUS_FP32_to_BF16_DEFAULT the module sets
+            o[j] = __builtin_bit_cast(
+                uint32_t,
+                opus::cast<opus::bf16_t>((bf16x2_to_f32(xv[i][j]) * r) * wf[i][j],
+                                         opus::number<5>{}));
         }
         go.store<16>(__builtin_bit_cast(opus::u8x16_t, o), (i * WS + lane) * 16, 0, opus::number<kStoreSC1>{});
     }
