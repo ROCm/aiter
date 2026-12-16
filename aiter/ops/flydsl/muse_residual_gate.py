@@ -10,6 +10,7 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from .kernels.muse_residual_gate import (
     _TDM_BLOCK_SIZE,
+    _TDM_PREFETCH_BLOCK_SIZE,
     _TDM_SMALL_BLOCK_SIZE,
     _VMEM_BLOCK_SIZE,
     _VMEM_BLOCK_SIZE_GFX950,
@@ -140,7 +141,19 @@ def flydsl_muse_residual_gate_rmsnorm(
                 raise ValueError("the TDM backend requires 128-byte-aligned inputs")
             # More lanes per row reduce latency when there are few workgroups.
             # Heuristic 64-row threshold, not from a recorded sweep.
-            block_size = _TDM_SMALL_BLOCK_SIZE if n_rows <= 64 else _TDM_BLOCK_SIZE
+            # Up to 1,024 rows every workgroup is resident at once and latency
+            # dominates, so prefetch the coefficients. Above that, the extra
+            # VGPRs push rows into a second wave of workgroups (1,025 rows +11%).
+            # gfx1250 A/B (CUDA Graph) vs. block 128 without prefetch: 256 rows
+            # -11 to -14%, 512 -3 to -6%, 768 -6 to -9%, 1,024 -9 to -11%.
+            if n_rows <= 64:
+                block_size, prefetch_coeff = _TDM_SMALL_BLOCK_SIZE, False
+            elif n_rows <= 256:
+                block_size, prefetch_coeff = _TDM_SMALL_BLOCK_SIZE, True
+            elif n_rows <= 1024:
+                block_size, prefetch_coeff = _TDM_PREFETCH_BLOCK_SIZE, True
+            else:
+                block_size, prefetch_coeff = _TDM_BLOCK_SIZE, False
             _run_compiled(
                 _launch_tdm,
                 stream.view(n_rows, hidden),
@@ -154,9 +167,10 @@ def flydsl_muse_residual_gate_rmsnorm(
                 post_eps,
                 pre_eps,
                 weighted_post,
+                prefetch_coeff,
                 gpu_stream,
                 # The row count is a launch argument: one launcher per block size.
-                specialization_key=(*specialization, block_size),
+                specialization_key=(*specialization, block_size, prefetch_coeff),
             )
         else:
             # Heuristic 1,024-row threshold, not from a recorded sweep.

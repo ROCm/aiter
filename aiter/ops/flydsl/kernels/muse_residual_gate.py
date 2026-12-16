@@ -16,6 +16,7 @@ _WAVE_SIZE = 32
 _VECTOR_WIDTH = 4
 _TDM_BLOCK_SIZE = 128
 _TDM_SMALL_BLOCK_SIZE = 512
+_TDM_PREFETCH_BLOCK_SIZE = 64
 _VMEM_BLOCK_SIZE = 256
 _VMEM_BLOCK_SIZE_GFX950 = 512
 _VMEM_ROWS_PER_BLOCK_GFX950 = 2
@@ -90,6 +91,7 @@ def _fuse_row(
     weighted_post,
     streaming,
     gfx950_tiled=False,
+    coeffs=None,
 ):
     tid = fx.thread_idx.x
     if fx.const_expr(gfx950_tiled):
@@ -121,7 +123,10 @@ def _fuse_row(
         col = (tid + chunk * block_size) * _VECTOR_WIDTH
         y = _load_vector(branch + col, fx.BFloat16, streaming).to(fx.Float32)
         if fx.const_expr(weighted_post):
-            weight = _load_vector(post_weight + col, fx.BFloat16, False)
+            if coeffs is None:
+                weight = _load_vector(post_weight + col, fx.BFloat16, False)
+            else:
+                weight = coeffs["post"][chunk]
             y = (y * weight.to(fx.Float32)).to(fx.BFloat16).to(fx.Float32)
         branch_values.append(y)
         if fx.const_expr(gfx950_tiled):
@@ -142,8 +147,11 @@ def _fuse_row(
             x = stream_values[chunk]
         else:
             x = _load_vector(stream + col, fx.Float32, streaming)
-        a = _load_vector(alpha + col, fx.Float32, False)
-        b = _load_vector(beta + col, fx.Float32, False)
+        if coeffs is None:
+            a = _load_vector(alpha + col, fx.Float32, False)
+            b = _load_vector(beta + col, fx.Float32, False)
+        else:
+            a, b = coeffs["alpha"][chunk], coeffs["beta"][chunk]
         y = (branch_values[chunk] * post_inv).to(fx.BFloat16).to(fx.Float32)
         mixed = a * x + b * y
         residual_values.append(mixed)
@@ -167,7 +175,11 @@ def _fuse_row(
     pre_inv = fmath.rsqrt(pre_sum * (1.0 / hidden) + pre_eps)
     for chunk in range(vectors_per_thread):
         col = (tid + chunk * block_size) * _VECTOR_WIDTH
-        weight = _load_vector(pre_weight + col, fx.BFloat16, False).to(fx.Float32)
+        if coeffs is None:
+            weight = _load_vector(pre_weight + col, fx.BFloat16, False)
+        else:
+            weight = coeffs["pre"][chunk]
+        weight = weight.to(fx.Float32)
         output = (residual_values[chunk] * pre_inv * weight).to(fx.BFloat16)
         if fx.const_expr(gfx950_tiled):
             buf_copy_store(
@@ -253,6 +265,7 @@ def _muse_norm_gate_tdm(
     post_eps: fx.Constexpr[float],
     pre_eps: fx.Constexpr[float],
     weighted_post: fx.Constexpr[bool],
+    prefetch_coeff: fx.Constexpr[bool],
 ):
     @fx.struct
     class TileStorage:
@@ -267,6 +280,22 @@ def _muse_norm_gate_tdm(
 
     _tdm_move_row(stream, x, row, hidden, waves, False)
     _tdm_move_row(branch, y, row, hidden, waves, False)
+    coeffs = None
+    if fx.const_expr(prefetch_coeff):
+        # Load the per-column coefficients while the row transfer is in flight.
+        # It hides their latency but holds them in VGPRs for the whole row,
+        # which lowers occupancy, so the wrapper enables it only when every
+        # row fits in one wave of resident workgroups.
+        coeffs = {"alpha": [], "beta": [], "pre": [], "post": []}
+        for chunk in fx.range_constexpr(hidden // (block_size * _VECTOR_WIDTH)):
+            col = (fx.thread_idx.x + chunk * block_size) * _VECTOR_WIDTH
+            coeffs["alpha"].append(_load_vector(alpha + col, fx.Float32, False))
+            coeffs["beta"].append(_load_vector(beta + col, fx.Float32, False))
+            coeffs["pre"].append(_load_vector(pre_weight + col, fx.BFloat16, False))
+            if fx.const_expr(weighted_post):
+                coeffs["post"].append(
+                    _load_vector(post_weight + col, fx.BFloat16, False)
+                )
     # The TDM box becomes visible to the LDS consumers after tensor completion.
     fx.rocdl.s_wait_tensorcnt(0)
     fx.barrier()
@@ -287,6 +316,7 @@ def _muse_norm_gate_tdm(
         pre_eps,
         weighted_post,
         False,
+        coeffs=coeffs,
     )
     fx.barrier()
     _tdm_move_row(residual, x, row, hidden, waves, True)
@@ -355,6 +385,7 @@ def _launch_tdm(
     post_eps: fx.Constexpr[float],
     pre_eps: fx.Constexpr[float],
     weighted_post: fx.Constexpr[bool],
+    prefetch_coeff: fx.Constexpr[bool],
     gpu_stream: fx.Stream,
 ):
     _muse_norm_gate_tdm(
@@ -371,4 +402,5 @@ def _launch_tdm(
         post_eps,
         pre_eps,
         weighted_post,
+        prefetch_coeff,
     ).launch(grid=(n_rows, 1, 1), block=(block_size, 1, 1), stream=gpu_stream)
