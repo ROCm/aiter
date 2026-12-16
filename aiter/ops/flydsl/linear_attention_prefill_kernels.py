@@ -276,10 +276,10 @@ def _tuned_bv(
     max_seq_chunks: int,
     device: int,
 ) -> int | None:
-    """Measured BV for this batch shape on HIP device ``device``, or None to use
-    the rule.
+    """Measured BV for this batch shape on torch device index ``device``, or
+    None to use the rule.
 
-    Lookup requires an exact ``(gfx, cu_num, shape)`` match on the current GPU,
+    Lookup requires an exact ``(gfx, cu_num, shape)`` match on that GPU,
     same as MoE tuned-config lookup: a compute partition also uses the rows of
     its full chip (``get_tuned_cu_nums``). Binned SKUs (e.g. MI308X cu_num=80)
     never reuse rows tuned on a sibling card (e.g. MI300X cu_num=304).
