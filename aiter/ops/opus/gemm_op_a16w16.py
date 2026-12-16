@@ -54,6 +54,22 @@ def _opus_gemm_a16w16_launch_raw(
 ) -> torch.Tensor: ...
 
 
+@compile_ops(
+    "module_deepgemm_opus",
+    fc_name="opus_gemm_a16w16_launch",
+    develop=True,
+)
+def _opus_gemm_a16w16_launch_direct(
+    XQ: torch.Tensor,
+    WQ: torch.Tensor,
+    Y: torch.Tensor,
+    bias: torch.Tensor | None,
+    workspace: torch.Tensor | None,
+    kid: int,
+    split_k: int,
+) -> torch.Tensor: ...
+
+
 def _launch_a16w16_backend(
     XQ: torch.Tensor,
     WQ: torch.Tensor,
@@ -248,15 +264,27 @@ def _launch_a16w16_gemm_resolved(
             device=XQ.device,
         )
     )
-    _launch_a16w16_backend(
-        XQ.unsqueeze(0),
-        WQ.unsqueeze(0),
-        Y.unsqueeze(0),
-        bias,
-        workspace,
-        plan.resolved_kid,
-        plan.abi_split_k,
-    )
+    XQ3 = XQ.unsqueeze(0)
+    WQ3 = WQ.unsqueeze(0)
+    Y3 = Y.unsqueeze(0)
+    if (
+        torch.compiler.is_compiling()
+        or XQ.is_meta
+        or getattr(XQ, "fake_mode", None) is not None
+    ):
+        _opus_gemm_a16w16_launch_raw(
+            XQ3, WQ3, Y3, bias, workspace, plan.resolved_kid, plan.abi_split_k
+        )
+        return Y
+    if XQ.device.index == torch.cuda.current_device():
+        _opus_gemm_a16w16_launch_direct(
+            XQ3, WQ3, Y3, bias, workspace, plan.resolved_kid, plan.abi_split_k
+        )
+    else:
+        with torch.cuda.device(XQ.device):
+            _opus_gemm_a16w16_launch_direct(
+                XQ3, WQ3, Y3, bias, workspace, plan.resolved_kid, plan.abi_split_k
+            )
     return Y
 
 
