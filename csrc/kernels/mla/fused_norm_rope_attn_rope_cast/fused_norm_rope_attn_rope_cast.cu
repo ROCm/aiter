@@ -16,45 +16,18 @@ static bool supports_h64_separate(const FusedNormRopeAttnRopeCastArgs& a, bool a
 {
     return a.heads == 64 && apply_q_rope &&
            !a.q_norm && a.sink && !a.lse && !a.max_logits && !a.debug_out && a.prefix && a.extend &&
-           a.extend_indptr && a.prefix_capacity == int64_t(a.tokens) * 512 &&
-           a.extend_capacity == int64_t(a.tokens) * 128 && a.cache.num_rows > 0xffffffffLL / 512 &&
-           a.cache.data_row_stride == 512 && a.extend_cache.data_row_stride == 512 &&
-           a.cache.scale_row_stride == 16 && a.extend_cache.scale_row_stride == 16;
+           a.extend_indptr &&
+           wide_decode_geometry(a.tokens, a.prefix_capacity, a.extend_capacity, a.cache.num_rows,
+                                a.cache.data_row_stride, a.cache.scale_row_stride,
+                                a.extend_cache.data_row_stride, a.extend_cache.scale_row_stride);
 }
 
 // Try the 64-row KV, 32-head tile, or split-KV FP8 path with fused Q/output transforms.
 // Returns false when this dispatcher does not select a kernel; the caller must fall back.
 // Their first CTA phase validates indices before choosing checked/unchecked tile loops.
-inline bool try_launch_fused_fp8_attention(const FusedNormRopeAttnRopeCastArgs& a,
-                                           bool apply_q_rope,
-                                           hipStream_t stream)
+static FusedNormRopeAttnRopeCastParams make_params(const FusedNormRopeAttnRopeCastArgs& a,
+                                                   bool apply_q_rope)
 {
-    if(a.tokens == 0 || a.cache.layout != fused_kv_layout::strided_fp8_rows)
-        return false;
-
-    // This two-source layout benefits from two resident 32-row workgroups per CU
-    // once the H64 grid exceeds the 256 CUs of the target MI355X.
-    if(a.tokens > 256 && a.tokens <= 768 && a.num_splits == 1 &&
-       supports_h64_separate(a, apply_q_rope))
-    {
-        HIP_CALL(launch_h64_separate_kv32(a, stream));
-        return true;
-    }
-
-    // Host capacities estimate rows/query without synchronizing the device CSR.
-    const int64_t index_capacity     = int64_t(a.prefix_capacity) + a.extend_capacity;
-    namespace policy                 = fused_norm_rope_attn_rope_cast_policy;
-    const bool has_prefix_and_extend = a.prefix_capacity > 0 && a.extend_capacity > 0;
-    const bool use_shared_kv         = a.heads == 128 && !a.q_norm && apply_q_rope &&
-                               policy::prefer_h128_shared_kv(a.tokens, index_capacity);
-    const bool use_64row_kv_tile =
-        (a.heads == 64 &&
-         policy::prefer_h64_64row(a.tokens, index_capacity, has_prefix_and_extend)) ||
-        (a.heads == 128 && !use_shared_kv && policy::prefer_h128_64row(a.tokens, index_capacity));
-    const bool use_32head_tile =
-        has_prefix_and_extend && policy::prefer_32head_tile(a.tokens, a.heads, index_capacity);
-    if(a.heads >= 64 && !use_64row_kv_tile && !use_32head_tile && a.num_splits <= 1)
-        return false;
     FusedNormRopeAttnRopeCastParams k{};
     k.partial_ptr = a.partial;
     k.num_splits  = a.num_splits;
@@ -98,6 +71,42 @@ inline bool try_launch_fused_fp8_attention(const FusedNormRopeAttnRopeCastArgs& 
     k.stride_kv_extend       = a.extend_cache.data_row_stride;
     k.stride_kv_scale_extend = a.extend_cache.scale_row_stride;
 
+    return k;
+}
+inline bool try_launch_fused_fp8_attention(const FusedNormRopeAttnRopeCastArgs& a,
+                                           bool apply_q_rope,
+                                           hipStream_t stream)
+{
+    if(a.tokens == 0 || a.cache.layout != fused_kv_layout::strided_fp8_rows)
+        return false;
+
+    // Use the ordinary single-split H64 worker on the 144..256 grid.
+    // Above one CU wave, two resident 32-row workgroups serve each CU.
+    if(a.tokens >= 144 && a.tokens <= 768 && a.num_splits == 1 &&
+       supports_h64_separate(a, apply_q_rope))
+    {
+        if(a.tokens <= 256)
+            HIP_CALL(launch_workers64(make_params(a, apply_q_rope), stream));
+        else
+            HIP_CALL(launch_h64_separate_kv32(a, stream));
+        return true;
+    }
+
+    // Host capacities estimate rows/query without synchronizing the device CSR.
+    const int64_t index_capacity     = int64_t(a.prefix_capacity) + a.extend_capacity;
+    namespace policy                 = fused_norm_rope_attn_rope_cast_policy;
+    const bool has_prefix_and_extend = a.prefix_capacity > 0 && a.extend_capacity > 0;
+    const bool use_shared_kv         = a.heads == 128 && !a.q_norm && apply_q_rope &&
+                               policy::prefer_h128_shared_kv(a.tokens, index_capacity);
+    const bool use_64row_kv_tile =
+        (a.heads == 64 &&
+         policy::prefer_h64_64row(a.tokens, index_capacity, has_prefix_and_extend)) ||
+        (a.heads == 128 && !use_shared_kv && policy::prefer_h128_64row(a.tokens, index_capacity));
+    const bool use_32head_tile =
+        has_prefix_and_extend && policy::prefer_32head_tile(a.tokens, a.heads, index_capacity);
+    if(a.heads >= 64 && !use_64row_kv_tile && !use_32head_tile && a.num_splits <= 1)
+        return false;
+    auto k = make_params(a, apply_q_rope);
     HIP_CALL(run_fused_norm_rope_attn_rope_cast_fwd(k, stream));
     return true;
 }
@@ -311,57 +320,32 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(_fused_norm_rope_attn_rope_cast_bf16_fwd,
     HIP_CALL(launch_fused_norm_rope_attn_rope_cast(&a, !q_is_rotated, stream));
 }
 
-AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(_fused_norm_rope_attn_rope_cast_fwd,
-                                    (const aiter_tensor_t* q,
-                                     const aiter_tensor_t* unified_kv,
-                                     const aiter_tensor_t* unified_kv_scale,
-                                     const aiter_tensor_t* kv_indices_prefix,
-                                     const aiter_tensor_t* kv_indptr_prefix,
-                                     const aiter_tensor_t* kv,
-                                     const aiter_tensor_t* kv_scale,
-                                     const aiter_tensor_t* kv_indices_extend,
-                                     const aiter_tensor_t* kv_indptr_extend,
-                                     const aiter_tensor_t* attn_sink,
-                                     float softmax_scale,
-                                     const aiter_tensor_t* cos,
-                                     const aiter_tensor_t* sin,
-                                     const aiter_tensor_t* positions,
-                                     const aiter_tensor_t* out,
-                                     const aiter_tensor_t* out_scale,
-                                     const aiter_tensor_t* max_logits,
-                                     const aiter_tensor_t* lse,
-                                     int q_is_rotated,
-                                     int q_norm,
-                                     float norm_eps,
-                                     int64_t num_splits,
-                                     const aiter_tensor_t* workspace,
-                                     const aiter_tensor_t* split_flags,
-                                     hipStream_t stream),
-                                    (q,
-                                     unified_kv,
-                                     unified_kv_scale,
-                                     kv_indices_prefix,
-                                     kv_indptr_prefix,
-                                     kv,
-                                     kv_scale,
-                                     kv_indices_extend,
-                                     kv_indptr_extend,
-                                     attn_sink,
-                                     softmax_scale,
-                                     cos,
-                                     sin,
-                                     positions,
-                                     out,
-                                     out_scale,
-                                     max_logits,
-                                     lse,
-                                     q_is_rotated,
-                                     q_norm,
-                                     norm_eps,
-                                     num_splits,
-                                     workspace,
-                                     split_flags,
-                                     stream))
+static void run_fp8_forward(const aiter_tensor_t* q,
+                            const aiter_tensor_t* unified_kv,
+                            const aiter_tensor_t* unified_kv_scale,
+                            const aiter_tensor_t* kv_indices_prefix,
+                            const aiter_tensor_t* kv_indptr_prefix,
+                            const aiter_tensor_t* kv,
+                            const aiter_tensor_t* kv_scale,
+                            const aiter_tensor_t* kv_indices_extend,
+                            const aiter_tensor_t* kv_indptr_extend,
+                            const aiter_tensor_t* attn_sink,
+                            float softmax_scale,
+                            const aiter_tensor_t* cos,
+                            const aiter_tensor_t* sin,
+                            const aiter_tensor_t* positions,
+                            const aiter_tensor_t* out,
+                            const aiter_tensor_t* out_scale,
+                            const aiter_tensor_t* max_logits,
+                            const aiter_tensor_t* lse,
+                            int q_is_rotated,
+                            int q_norm,
+                            float norm_eps,
+                            int64_t num_splits,
+                            const aiter_tensor_t* workspace,
+                            const aiter_tensor_t* split_flags,
+                            const aiter_tensor_t* plan,
+                            hipStream_t stream)
 {
     AITER_CHECK(q && unified_kv && unified_kv_scale && kv_indices_prefix && kv_indptr_prefix &&
                     cos && sin && positions && out && out_scale,
@@ -414,7 +398,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(_fused_norm_rope_attn_rope_cast_fwd,
     check_tensor(cos, "cos", AITER_DTYPE_bf16, {cos->size(0), 32}, device, 2);
     check_tensor(sin, "sin", AITER_DTYPE_bf16, {cos->size(0), 32}, device, 2);
     check_tensor(out, "out", AITER_DTYPE_fp8, {t, h / 8, 4096}, device, 16);
-    check_tensor(out_scale, "out_scale", AITER_DTYPE_fp8_e8m0, {t, h / 8, 128}, device);
+    check_tensor(out_scale, "out_scale", AITER_DTYPE_u8, {t, h / 8, 128}, device);
     if(max_logits)
         check_tensor(max_logits, "max_logits", AITER_DTYPE_fp32, {t, h}, device, 4);
     if(lse)
@@ -426,12 +410,22 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(_fused_norm_rope_attn_rope_cast_fwd,
                 "split decode requires workspace, single split must omit it");
     // A compact allocation explicitly requests tail-only splitting. A full-size
     // workspace continues to use the regular split-KV path.
-    const int bulk = h64_compact_tail_base(t, num_splits);
+    const int bulk = plan ? planned_tail_base(t, num_splits) : h64_compact_tail_base(t, num_splits);
     const bool split_tail = bulk && workspace && workspace->dim() == 4 &&
                             workspace->size(0) == t - bulk;
     if(workspace)
         check_tensor(workspace, "workspace", AITER_DTYPE_fp32,
                      {split_tail ? t - bulk : t, num_splits, h, 516}, device, 16);
+    if(plan)
+    {
+        AITER_CHECK(h == 64 && !has_identity_plan(t) && num_splits == fixed_parts(t) &&
+                        !split_flags && (num_splits == 1 || split_tail),
+                    "invalid H64 tail plan");
+        check_tensor(plan, "work plan", AITER_DTYPE_i32, {fixed_words(t)}, device, 16);
+        AITER_CHECK(!overlaps(plan, split_flags) && !overlaps(plan, workspace) &&
+                        !overlaps(plan, out) && !overlaps(plan, out_scale),
+                    "tail plan overlaps writable tensors");
+    }
     if(split_flags)
     {
         // Zeroed by the caller once; the kernel leaves it zero after each launch.
@@ -513,13 +507,250 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(_fused_norm_rope_attn_rope_cast_fwd,
     a.num_splits    = num_splits;
     a.partial       = workspace ? static_cast<float*>(workspace->data_ptr()) : nullptr;
     a.split_flags   = split_flags ? static_cast<uint32_t*>(split_flags->data_ptr()) : nullptr;
-    if(split_tail)
+    if(plan || split_tail)
     {
         AITER_CHECK(supports_h64_separate(a, !q_is_rotated),
-                    "compact workspace requires raw H64 two-source wide-pool decode");
-        HIP_CALL(launch_h64_split_tail(a, stream));
+                    "unsupported H64 planned or compact input layout");
+        if(plan)
+        {
+            auto p = static_cast<const int*>(plan->data_ptr());
+            HIP_CALL(launch_workers32(a, p, stream));
+            if(num_splits > 1)
+            {
+                HIP_CALL(reduce_h64_planned_tail(a, p, stream));
+            }
+        }
+        else
+            HIP_CALL(launch_h64_split_tail(a, stream));
         return;
     }
     if(!try_launch_fused_fp8_attention(a, !q_is_rotated, stream))
         HIP_CALL(launch_fused_norm_rope_attn_rope_cast(&a, !q_is_rotated, stream));
+}
+
+AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(_fused_norm_rope_attn_rope_cast_fwd,
+                                    (const aiter_tensor_t* q,
+                                     const aiter_tensor_t* unified_kv,
+                                     const aiter_tensor_t* unified_kv_scale,
+                                     const aiter_tensor_t* kv_indices_prefix,
+                                     const aiter_tensor_t* kv_indptr_prefix,
+                                     const aiter_tensor_t* kv,
+                                     const aiter_tensor_t* kv_scale,
+                                     const aiter_tensor_t* kv_indices_extend,
+                                     const aiter_tensor_t* kv_indptr_extend,
+                                     const aiter_tensor_t* attn_sink,
+                                     float softmax_scale,
+                                     const aiter_tensor_t* cos,
+                                     const aiter_tensor_t* sin,
+                                     const aiter_tensor_t* positions,
+                                     const aiter_tensor_t* out,
+                                     const aiter_tensor_t* out_scale,
+                                     const aiter_tensor_t* max_logits,
+                                     const aiter_tensor_t* lse,
+                                     int q_is_rotated,
+                                     int q_norm,
+                                     float norm_eps,
+                                     int64_t num_splits,
+                                     const aiter_tensor_t* workspace,
+                                     const aiter_tensor_t* split_flags,
+                                     hipStream_t stream),
+                                    (q,
+                                     unified_kv,
+                                     unified_kv_scale,
+                                     kv_indices_prefix,
+                                     kv_indptr_prefix,
+                                     kv,
+                                     kv_scale,
+                                     kv_indices_extend,
+                                     kv_indptr_extend,
+                                     attn_sink,
+                                     softmax_scale,
+                                     cos,
+                                     sin,
+                                     positions,
+                                     out,
+                                     out_scale,
+                                     max_logits,
+                                     lse,
+                                     q_is_rotated,
+                                     q_norm,
+                                     norm_eps,
+                                     num_splits,
+                                     workspace,
+                                     split_flags,
+                                     stream))
+{
+    run_fp8_forward(q,
+                    unified_kv,
+                    unified_kv_scale,
+                    kv_indices_prefix,
+                    kv_indptr_prefix,
+                    kv,
+                    kv_scale,
+                    kv_indices_extend,
+                    kv_indptr_extend,
+                    attn_sink,
+                    softmax_scale,
+                    cos,
+                    sin,
+                    positions,
+                    out,
+                    out_scale,
+                    max_logits,
+                    lse,
+                    q_is_rotated,
+                    q_norm,
+                    norm_eps,
+                    num_splits,
+                    workspace,
+                    split_flags,
+                    nullptr,
+                    stream);
+}
+
+AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(_fused_norm_rope_attn_rope_cast_planned_fwd,
+                                    (const aiter_tensor_t* q,
+                                     const aiter_tensor_t* unified_kv,
+                                     const aiter_tensor_t* unified_kv_scale,
+                                     const aiter_tensor_t* kv_indices_prefix,
+                                     const aiter_tensor_t* kv_indptr_prefix,
+                                     const aiter_tensor_t* kv,
+                                     const aiter_tensor_t* kv_scale,
+                                     const aiter_tensor_t* kv_indices_extend,
+                                     const aiter_tensor_t* kv_indptr_extend,
+                                     const aiter_tensor_t* attn_sink,
+                                     float softmax_scale,
+                                     const aiter_tensor_t* cos,
+                                     const aiter_tensor_t* sin,
+                                     const aiter_tensor_t* positions,
+                                     const aiter_tensor_t* out,
+                                     const aiter_tensor_t* out_scale,
+                                     const aiter_tensor_t* max_logits,
+                                     const aiter_tensor_t* lse,
+                                     int q_is_rotated,
+                                     int q_norm,
+                                     float norm_eps,
+                                     int64_t num_splits,
+                                     const aiter_tensor_t* workspace,
+                                     const aiter_tensor_t* split_flags,
+                                     const aiter_tensor_t* plan,
+                                     hipStream_t stream),
+                                    (q,
+                                     unified_kv,
+                                     unified_kv_scale,
+                                     kv_indices_prefix,
+                                     kv_indptr_prefix,
+                                     kv,
+                                     kv_scale,
+                                     kv_indices_extend,
+                                     kv_indptr_extend,
+                                     attn_sink,
+                                     softmax_scale,
+                                     cos,
+                                     sin,
+                                     positions,
+                                     out,
+                                     out_scale,
+                                     max_logits,
+                                     lse,
+                                     q_is_rotated,
+                                     q_norm,
+                                     norm_eps,
+                                     num_splits,
+                                     workspace,
+                                     split_flags,
+                                     plan,
+                                     stream))
+{
+    AITER_CHECK(plan, "planned forward requires a work plan");
+    run_fp8_forward(q,
+                    unified_kv,
+                    unified_kv_scale,
+                    kv_indices_prefix,
+                    kv_indptr_prefix,
+                    kv,
+                    kv_scale,
+                    kv_indices_extend,
+                    kv_indptr_extend,
+                    attn_sink,
+                    softmax_scale,
+                    cos,
+                    sin,
+                    positions,
+                    out,
+                    out_scale,
+                    max_logits,
+                    lse,
+                    q_is_rotated,
+                    q_norm,
+                    norm_eps,
+                    num_splits,
+                    workspace,
+                    split_flags,
+                    plan,
+                    stream);
+}
+
+AITER_CTYPES_DEFINE_ENTRYPOINT(_wide_decode_min_rows,
+                               (int64_t pv, int64_t ps, int64_t ev, int64_t es, hipStream_t stream),
+                               (pv, ps, ev, es, stream))
+{
+    return wide_decode_min_rows(pv, ps, ev, es);
+}
+
+// Complete native route used to check the symbolic Python selection at its boundaries.
+AITER_CTYPES_DEFINE_ENTRYPOINT(_wide_decode_geometry,
+                               (int64_t heads, int64_t tokens, int64_t prefix, int64_t extend,
+                                int64_t rows, int64_t pv, int64_t ps, int64_t ev, int64_t es,
+                                hipStream_t stream),
+                               (heads, tokens, prefix, extend, rows, pv, ps, ev, es, stream))
+{
+    return wide_decode_geometry(tokens, prefix, extend, rows, pv, ps, ev, es) &&
+           (heads == 64 || (heads == 32 &&
+            fused_norm_rope_attn_rope_cast_policy::h32_whole_tile_size(tokens)));
+}
+
+// Host-only query. Python caches the three fields per captured size.
+AITER_CTYPES_DEFINE_ENTRYPOINT(_h64_tail_plan_field,
+                               (int64_t tokens, int64_t field, hipStream_t stream),
+                               (tokens, field, stream))
+{
+    if(tokens < 0 || tokens > INT_MAX)
+        return 0;
+    const auto route = fixed_route(tokens);
+    if(!route.parts || has_identity_plan(tokens))
+        return 0;
+    switch(field)
+    {
+    case 0: return route.parts;
+    case 1: return fixed_words(tokens);
+    case 2: return route.base ? tokens - route.base : 0;
+    default: AITER_CHECK(false, "unknown H64 plan field");
+    }
+    return 0;
+}
+
+AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(_prepare_h64_tail_plan,
+                                    (const aiter_tensor_t* prefix,
+                                     const aiter_tensor_t* extend,
+                                     const aiter_tensor_t* plan,
+                                     hipStream_t stream),
+                                    (prefix, extend, plan, stream))
+{
+    AITER_CHECK(prefix && extend && plan, "missing tail metadata tensor");
+    const int device = prefix->device_id;
+    const int64_t t  = int64_t(prefix->numel()) - 1;
+    AITER_CHECK(t >= 144 && t <= 768 && !has_identity_plan(t), "unsupported work plan size");
+    check_tensor(prefix, "prefix indptr", AITER_DTYPE_i32, {t + 1}, device);
+    check_tensor(extend, "extend indptr", AITER_DTYPE_i32, {t + 1}, device);
+    check_tensor(plan, "tail plan", AITER_DTYPE_i32, {fixed_words(t)}, device, 16);
+    AITER_CHECK(!overlaps(prefix, plan) && !overlaps(extend, plan),
+                "metadata output overlaps input");
+    HipDeviceGuard guard(device);
+    AITER_CHECK(get_gpu_arch() == "gfx950", "work metadata requires gfx950");
+    HIP_CALL(prepare_fixed_plan(static_cast<const int*>(prefix->data_ptr()),
+                                static_cast<const int*>(extend->data_ptr()),
+                                static_cast<int*>(plan->data_ptr()),
+                                t,
+                                stream));
 }

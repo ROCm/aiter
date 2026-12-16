@@ -111,7 +111,7 @@ def test_dp_shared_expert_lookup_follows_the_current_device(monkeypatch):
     current = [0]
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
     monkeypatch.setattr(dp_moe, "get_cu_num", lambda: devices[current[0]][0])
     monkeypatch.setattr(dp_moe, "get_gfx_runtime", lambda: "gfx942")
     row = {"ksplit": 0, "kernelName1": "ck2stages_a", "kernelName2": "ck2stages_b"}
@@ -138,7 +138,7 @@ def test_fused_moe_lookup_follows_the_current_device(monkeypatch, lookup):
     current = [0]
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
     monkeypatch.setattr(fused_moe, "get_cu_num", lambda: devices[current[0]][0])
     monkeypatch.setattr(fused_moe, "get_gfx_runtime", lambda: "gfx942")
     row = {"ksplit": 0, "kernelName1": "ck2stages_a", "kernelName2": "ck2stages_b"}
@@ -168,7 +168,7 @@ def test_default_block_m_follows_the_current_device(monkeypatch, module):
     current = [0]
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
     for mod in (moe, defaults):
         monkeypatch.setattr(mod, "get_cu_num", lambda: devices[current[0]][0])
     monkeypatch.setattr(moe, "get_gfx_runtime", lambda: "gfx942")
