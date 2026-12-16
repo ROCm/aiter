@@ -2,9 +2,9 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """
-Benchmark for the fused gated residual + LayerNorm + indexed adaLN kernel
-against the eager expression and, where fused_layernorm_indexed_adaln is
-available, against the two-kernel path (fused_indexed_gated_residual, then
+Benchmark for the fused gated residual + LayerNorm + indexed adaLN kernel.
+Where fused_layernorm_indexed_adaln is
+available, also benchmark the two-kernel path (fused_indexed_gated_residual, then
 fused_layernorm_indexed_adaln).
 """
 
@@ -12,7 +12,6 @@ import functools
 import sys
 
 import torch
-import torch.nn.functional as F
 import triton
 
 from aiter.ops.triton.fusions.fused_indexed_gated_residual import (
@@ -45,13 +44,12 @@ try:
 except ImportError:
     fused_layernorm_indexed_adaln = None
 
-_PROVIDERS = ("fused", "eager") + (
+_PROVIDERS = ("fused",) + (
     ("two_kernels",) if fused_layernorm_indexed_adaln is not None else ()
 )
 # [M, N] arrays moved: fused reads residual and x and writes h and out; the
-# two-kernel path also re-reads h; eager runs nine ops, one pass each, and
-# materialises the three gathered tables and every intermediate.
-_ARRAYS = {"fused": 4, "two_kernels": 5, "eager": 19}
+# two-kernel path also re-reads h.
+_ARRAYS = {"fused": 4, "two_kernels": 5}
 # (tokens, hidden): Wan 2.1 14B and 1.3B at 720p / 81 frames, Qwen-Image and
 # FLUX.1 at 1024x1024, SD3.5 at 1024x1024 and 512x512.
 _SHAPES = (
@@ -81,13 +79,7 @@ def _two_kernels_fn(residual, x, gate, shift, scale, indices, **_):
     return fused_layernorm_indexed_adaln(h, shift, scale, indices), h
 
 
-def _eager_fn(residual, x, gate, shift, scale, indices, **_):
-    h = residual + gate[indices] * x
-    normed = F.layer_norm(h, (h.shape[1],), eps=1e-6)
-    return normed * (1 + scale[indices]) + shift[indices], h
-
-
-_FNS = {"fused": _fused_fn, "two_kernels": _two_kernels_fn, "eager": _eager_fn}
+_FNS = {"fused": _fused_fn, "two_kernels": _two_kernels_fn}
 
 
 def bench_fn_impl(bencher, M, N, provider, metric, args):
@@ -161,7 +153,7 @@ def parse_args():
         type=str,
         default="all",
         choices=[*_PROVIDERS, "all"],
-        help="fused kernel, two-kernel path, eager expression, or all",
+        help="fused kernel, two-kernel path, or all",
     )
     override_parser_action(
         parser,

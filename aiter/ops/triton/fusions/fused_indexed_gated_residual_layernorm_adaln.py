@@ -61,7 +61,7 @@ def fused_indexed_gated_residual_layernorm_adaln(
     LayerNorm statistics are of the rounded values, in fp32.
 
     All operands are on one GPU and need unit stride along N; rows may be
-    strided.
+    strided. The output buffers must have disjoint memory ranges.
 
     Returns:
     - (out, h): both [M, N], same dtype as residual
@@ -87,6 +87,9 @@ def fused_indexed_gated_residual_layernorm_adaln(
             t.ndim == 2 and t.shape[1] == N
         ), f"{name} table must be [G, {N}], got {tuple(t.shape)}"
     assert shift.shape == scale.shape, "shift and scale must have the same shape"
+    assert (
+        gate is None or gate.shape == shift.shape
+    ), "gate and shift must have the same shape"
     assert indices.shape == (M,), f"indices must be [{M}], got {tuple(indices.shape)}"
     assert indices.dtype in (torch.int32, torch.int64), "indices must be int32/int64"
     assert indices.is_contiguous(), "indices must be contiguous"
@@ -94,8 +97,12 @@ def fused_indexed_gated_residual_layernorm_adaln(
         assert p is None or p.shape == (
             N,
         ), f"{name} must be [{N}], got {tuple(p.shape)}"
+        assert (
+            p is None or p.device == residual.device
+        ), f"{name} must be on {residual.device}"
         # The kernel indexes these with the column offset alone.
         assert p is None or p.is_contiguous(), f"{name} must be contiguous"
+    check_outputs = out is not None and h_out is not None
     if out is None:
         out = torch.empty_like(residual)
     if h_out is None:
@@ -112,6 +119,17 @@ def fused_indexed_gated_residual_layernorm_adaln(
         assert N <= 1 or t.stride(1) == 1, f"{name} must have unit stride along N"
     if M == 0 or N == 0:
         return out, h_out
+
+    if check_outputs:
+        # Include the padding between rows in each destination's address range.
+        elem = residual.element_size()
+        out_start = out.data_ptr()
+        h_start = h_out.data_ptr()
+        out_end = out_start + ((M - 1) * out.stride(0) + N) * elem
+        h_end = h_start + ((M - 1) * h_out.stride(0) + N) * elem
+        assert (
+            out_end <= h_start or h_end <= out_start
+        ), "out and h_out must not overlap"
 
     config = _get_config(N)
     # A row narrower than the tile shrinks it rather than mask most lanes off.

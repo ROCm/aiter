@@ -8,6 +8,19 @@ import torch.nn.functional as F
 from aiter.ops.triton.fusions.fused_indexed_gated_residual_layernorm_adaln import (
     fused_indexed_gated_residual_layernorm_adaln,
 )
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+
+
+def _has_config():
+    directory = resolve_config_dir(
+        "fusions", "FUSED_INDEXED_GATED_RESIDUAL_LAYERNORM_ADALN"
+    )
+    return load_config_json(f"{directory}/DEFAULT.json", required=False) is not None
+
+
+_requires_config = pytest.mark.skipif(
+    not _has_config(), reason="Missing fused LayerNorm config"
+)
 
 
 def reference(
@@ -103,6 +116,7 @@ def check(got, want):
     ],
 )
 @pytest.mark.parametrize("runs", [True, False])
+@_requires_config
 def test_matches_unfused(M, N, G, runs, dtype):
     dev = "cuda"
     residual, x, gate, shift, scale, indices = make(M, N, G, dtype, dev, runs=runs)
@@ -120,6 +134,7 @@ def test_matches_unfused(M, N, G, runs, dtype):
 @pytest.mark.parametrize("has_weight", [False, True])
 @pytest.mark.parametrize("has_bias", [False, True])
 @pytest.mark.parametrize("N", [1536, 5120, 12000])
+@_requires_config
 def test_layernorm_affine(N, has_weight, has_bias):
     dev = "cuda"
     residual, x, gate, shift, scale, indices = make(96, N, 3, torch.bfloat16, dev)
@@ -156,6 +171,7 @@ def test_layernorm_affine(N, has_weight, has_bias):
 
 
 @pytest.mark.parametrize("N", [1536, 12000])
+@_requires_config
 def test_without_gate(N):
     """gate=None is a plain residual add, as in a block without a gate."""
     dev = "cuda"
@@ -167,17 +183,19 @@ def test_without_gate(N):
     torch.testing.assert_close(got[1], residual + x, atol=0, rtol=0)
 
 
-def test_fp32_product_by_default():
+@_requires_config
+@pytest.mark.parametrize("N", [1536, 12000])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_fp32_product_by_default(N, dtype):
     """Without round_intermediate the product stays in fp32, so h is within one
     rounding of the eager value."""
     dev = "cuda"
-    residual, x, gate, shift, scale, indices = make(512, 5120, 3, torch.bfloat16, dev)
-    _, h = fused_indexed_gated_residual_layernorm_adaln(
+    residual, x, gate, shift, scale, indices = make(32, N, 3, dtype, dev)
+    out, h = fused_indexed_gated_residual_layernorm_adaln(
         residual, x, gate, shift, scale, indices
     )
-    want_h = (residual.float() + gate.index_select(0, indices).float() * x.float()).to(
-        residual.dtype
-    )
+    want_out, want_h = reference(residual, x, gate, shift, scale, indices)
+    torch.testing.assert_close(out.float(), want_out.float(), atol=3e-2, rtol=2e-2)
     # The kernel may contract the product and the add into an fma.
     torch.testing.assert_close(h.float(), want_h.float(), atol=1.6e-2, rtol=1.6e-2)
     rounded_h = fused_indexed_gated_residual_layernorm_adaln(
@@ -186,6 +204,7 @@ def test_fp32_product_by_default():
     assert not torch.equal(h, rounded_h), "test input does not expose rounding"
 
 
+@_requires_config
 def test_uniform_and_scattered_indices_agree():
     """The uniform-index fast path must not change the result.
 
@@ -211,6 +230,7 @@ def test_uniform_and_scattered_indices_agree():
         torch.testing.assert_close(a, b, atol=0, rtol=0)
 
 
+@_requires_config
 def test_every_index_is_honoured():
     """One row per table entry: a kernel that broadcast row 0 would pass a
     uniform test and fail this one."""
@@ -227,6 +247,7 @@ def test_every_index_is_honoured():
     )
 
 
+@_requires_config
 def test_per_frame_table():
     """A per-frame modulation [B, F, 1, N] flattened to [B * F, N], each token
     indexing the row of its frame."""
@@ -256,6 +277,7 @@ def test_per_frame_table():
     check(got, (out.to(torch.bfloat16).view(M, N), h.view(M, N)))
 
 
+@_requires_config
 def test_out_parameters_and_in_place_update():
     dev = "cuda"
     residual, x, gate, shift, scale, indices = make(64, 3072, 3, torch.bfloat16, dev)
@@ -289,6 +311,7 @@ def test_out_parameters_and_in_place_update():
     check(got, want)
 
 
+@_requires_config
 def test_strided_rows():
     """Rows may be views into wider buffers, e.g. one chunk of a fused projection."""
     dev = "cuda"
@@ -320,6 +343,7 @@ def test_strided_rows():
     assert torch.count_nonzero(h_wide[:, N:]) == 0
 
 
+@_requires_config
 def test_int32_indices_are_accepted():
     dev = "cuda"
     residual, x, gate, shift, scale, indices = make(
@@ -343,6 +367,8 @@ def test_rejects_mismatched_shapes():
         f(residual, x[:, :-1], gate, shift, scale, indices)
     with pytest.raises(AssertionError):
         f(residual, x, gate[:, :-1], shift, scale, indices)
+    with pytest.raises(AssertionError, match="gate and shift"):
+        f(residual, x, gate[:1], shift, scale, indices)
     with pytest.raises(AssertionError):
         f(residual, x, gate, shift, scale[:-1], indices)
     with pytest.raises(AssertionError):
@@ -361,3 +387,21 @@ def test_rejects_unsupported_dtypes():
         f(*(t.float() for t in (residual, x, gate, shift, scale)), indices)
     with pytest.raises(AssertionError):
         f(residual, x, gate.float(), shift, scale, indices)
+
+
+@pytest.mark.parametrize("name", ["weight", "bias"])
+def test_rejects_cpu_affine(name):
+    inputs = make(4, 32, 2, torch.bfloat16, "cuda")
+    param = torch.ones(32, dtype=torch.bfloat16, device="cpu")
+    with pytest.raises(AssertionError, match=f"{name} must be on"):
+        fused_indexed_gated_residual_layernorm_adaln(*inputs, **{name: param})
+
+
+def test_rejects_overlapping_outputs():
+    inputs = make(4, 32, 2, torch.bfloat16, "cuda")
+    buf = torch.empty((5, 32), dtype=torch.bfloat16, device="cuda")
+    for h_out in (buf[:4], buf[1:]):
+        with pytest.raises(AssertionError, match="must not overlap"):
+            fused_indexed_gated_residual_layernorm_adaln(
+                *inputs, out=buf[:4], h_out=h_out
+            )

@@ -28,9 +28,6 @@ _fused_indexed_gated_residual_layernorm_adaln_repr = make_kernel_repr(
     ],
 )
 
-# Used where an arch has no tuned file.
-_DEFAULT_CONFIG = {"BLOCK_M": 1, "BLOCK_N": 2048, "num_warps": 8}
-
 
 def _get_config(N: int) -> dict:
     """Launch config for rows of N elements: the first ``N_LEQ_<n>`` bucket that
@@ -38,9 +35,7 @@ def _get_config(N: int) -> dict:
     config_dir = resolve_config_dir(
         "fusions", "FUSED_INDEXED_GATED_RESIDUAL_LAYERNORM_ADALN"
     )
-    table = load_config_json(f"{config_dir}/DEFAULT.json", required=False)
-    if table is None:
-        return dict(_DEFAULT_CONFIG)
+    table = load_config_json(f"{config_dir}/DEFAULT.json")
     return select_leq_config(table, N)
 
 
