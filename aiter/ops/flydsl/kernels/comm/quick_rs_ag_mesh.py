@@ -72,8 +72,9 @@ kernels slower. The fanout runs at the rate the fabric takes pushes, and that
 rate drops when the slots of the sources interleave.
 
 Why three regions suffice. Per block, a round is: push, poll and re-arm (the
-all-gather packs round ``r`` before its push, the reduce-scatter packs round
-``r + 1`` between the push and the poll of ``r``).
+all-gather and the unpipelined reduce-scatter pack round ``r`` before its
+push, the pipelined reduce-scatter packs round ``r + 1`` between the push and
+the poll of ``r``).
 A peer finishes round ``r`` only with our push of ``r``, so it pushes
 ``r + 3`` (our region of ``r`` again) only after it has our push of ``r + 2``.
 We issue that push after the poll of ``r + 1``, whose ``vmcnt(0)``

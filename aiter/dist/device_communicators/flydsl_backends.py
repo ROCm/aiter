@@ -1044,6 +1044,16 @@ _RS_AG_ENV = "AITER_FLY_RS_AG and AITER_FLY_{RS,AG}_*"
 _GATHER_LEVELS = ("FP", "INT8", "INT6", "INT4", "RAW")
 
 
+def _direct_gather_levels(level: int) -> tuple[int, ...]:
+    """The ``FlyQuickRsAg`` levels whose all-gathers the direct setup
+    compiles besides *level*'s: every other level ``all_gather`` takes."""
+    return tuple(
+        lv
+        for lv in (getattr(quick_rs_ag, name) for name in _GATHER_LEVELS)
+        if lv != level
+    )
+
+
 class FlyDSLQuickRsAg:
     """The Lamport row-block reduce-scatter and all-gather (``FlyQuickRsAg``):
     the one communicator over those kernels, behind the communicators'
@@ -1073,10 +1083,14 @@ class FlyDSLQuickRsAg:
       on a shape, dtype or size it cannot serve. Those are the same on every
       rank, so every rank raises.
 
-    Construction compiles every kernel a call can take, so any call may be
-    the first one inside a HIP graph capture. Set up from the environment, a
-    row-block call that no window routes (a halo, a stacked gather) compiles
-    its kernel on its first call instead, which must be outside a capture.
+    Set up directly, construction compiles every kernel a call can take: the
+    reduce-scatters of the level and the all-gathers of every level. Any call
+    may then be the first one inside a HIP graph capture. Set up from the
+    environment, construction compiles what the windows route; a row-block
+    call they do not route (a halo, a stacked gather, another level's
+    gather) compiles its kernel on its first call instead, which must be
+    outside a capture. Every rank votes on that compile, so a failure on one
+    rank raises on every rank.
 
     A strided or misaligned tensor is staged through a fresh one. Calls must
     run in the same order on every rank, one after another: on one stream,
@@ -1141,7 +1155,10 @@ class FlyDSLQuickRsAg:
                 group, max_bytes, level=lv, device=device
             )
             if self.direct:
-                self.engine.compile((lv, quick_rs_ag.RAW), halo=True, stacked=True)
+                self.engine.compile((lv,), halo=True, stacked=True)
+                self.engine.compile(
+                    _direct_gather_levels(lv), stacked=True, reduce_scatter=False
+                )
             else:
                 self.engine.compile(_rs_ag_compile_levels(lv, windows))
         except Exception as e:  # noqa: BLE001
@@ -1274,7 +1291,8 @@ class FlyDSLQuickRsAg:
         # Each rank's block is whole 16 B atoms.
         if nbytes % (16 * self.world_size):
             return False
-        return window.contains(nbytes)
+        # An open window has no upper end; the engine refuses past max_bytes.
+        return nbytes <= self.max_bytes and window.contains(nbytes)
 
     def fly_rs(self, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         """Reduce-scatter *inp* into *out*, this rank's block. Only call when
@@ -1305,7 +1323,8 @@ class FlyDSLQuickRsAg:
         nbytes = inp.numel() * inp.element_size()
         if window is None or nbytes % 16:
             return False
-        return window.contains(nbytes * self.world_size)
+        nbytes *= self.world_size
+        return nbytes <= self.max_bytes and window.contains(nbytes)
 
     def fly_ag(self, inp: torch.Tensor, dim: int = 0) -> torch.Tensor:
         """The all-gather of *inp* along *dim*. Only call when

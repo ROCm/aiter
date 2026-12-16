@@ -26,7 +26,8 @@ and one object's calls must run one after another: on one stream, or ordered
 across streams by events. Two at once would share the colour array and the
 inbox regions.
 Construction is a collective too: it exchanges IPC handles over *group*, which
-must not be an NCCL group.
+must not be an NCCL group. So is the first load of each kernel: the ranks vote 
+on it over *group*.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ from .comm_collectives_host_shared import (
     check_launch_outside_capture,
     check_world_size,
     clamp_grid_cap,
+    kernel_symbol,
     load_resident,
     require_arch,
     resolve_inbox_flags,
@@ -90,6 +92,18 @@ def _rs_prefetch(codec: str, num_tiles: int, grid: int) -> bool:
     adds latency.
     """
     return codec != "bf16" and num_tiles > grid
+
+
+def _rs_variant(codec: str, num_tiles: int, grid: int, halo: bool) -> tuple:
+    """The ``_spec`` arguments ``(op, codec, own_via_codec, stacked,
+    prefetch)`` of the reduce-scatter kernel a call launches."""
+    return (
+        "rs",
+        codec,
+        halo and codec != "bf16",
+        False,
+        _rs_prefetch(codec, num_tiles, grid),
+    )
 
 
 def _codec_of(level: int) -> str:
@@ -268,20 +282,38 @@ class FlyQuickRsAg:
     def _load_checked(self, spec, args) -> dict:
         """Compile and load *spec*'s kernel without launching it, with its
         whole grid resident, and return the compile hints of that binary.
-        See ``FlyQuickAllReduce._load_checked``."""
+        See ``FlyQuickAllReduce._load_checked``.
+
+        The first load of a kernel is a vote over the group. A compile or
+        load can fail on one rank alone, and that rank's peers would then 
+        wait in their launch forever, so every rank raises together. Every 
+        rank reaches the first load of a kernel at the same call."""
         launch = spec["launch"]
         hints = self._hints.get(spec["tag"])
         if hints is not None:
             return hints
         check_launch_outside_capture(launch, owner=_OWNER)
-        hints = load_resident(
-            launch,
-            args,
-            grid=self.grid,
-            block=self.block,
-            cu_count=self._cu_count,
-            owner=_OWNER,
-        )
+        error = None
+        try:
+            hints = load_resident(
+                launch,
+                args,
+                grid=self.grid,
+                block=self.block,
+                cu_count=self._cu_count,
+                owner=_OWNER,
+            )
+        except Exception as e:  # noqa: BLE001
+            error = e
+        ok = torch.tensor([error is None], dtype=torch.int32)
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=self.group)
+        if error is not None:
+            raise error
+        if not ok.item():
+            raise RuntimeError(
+                f"{_OWNER}: {kernel_symbol(launch)} failed to compile or load "
+                "on a peer rank"
+            )
         self._hints[spec["tag"]] = hints
         return hints
 
@@ -322,20 +354,17 @@ class FlyQuickRsAg:
             with CompilationContext.compile_hints(hints):
                 _run_compiled(launch, *args)
 
-    def compile(
-        self, levels=None, *, halo: bool = False, stacked: bool = False
-    ) -> None:
-        """Compile and load the kernels of *levels* (default: this object's)
-        on this rank, so that a later call can be captured in a graph. With
-        *halo*, the reduce-scatter's halo variant too; with *stacked*, the
-        segment-major all-gather. RAW has the all-gathers only. Launches
-        nothing."""
-        levels = (self.level,) if levels is None else tuple(levels)
-        stream = fx.Stream(torch.cuda.current_stream(self._device_index))
+    @staticmethod
+    def _compile_variants(
+        levels, *, halo: bool, stacked: bool, reduce_scatter: bool
+    ) -> list[tuple]:
+        """The ``_spec`` arguments ``(op, codec, own_via_codec, stacked,
+        prefetch)`` of every kernel ``compile`` builds."""
+        variants = []
         for level in levels:
             codec = _codec_of(level)
-            variants = [("ag", codec, False, False, False)]
-            if level != RAW:
+            variants.append(("ag", codec, False, False, False))
+            if reduce_scatter and level != RAW:
                 # Every reduce-scatter kernel a call can pick (_rs_prefetch).
                 for pf in (True, False) if codec != "bf16" else (False,):
                     variants.append(("rs", codec, False, False, pf))
@@ -343,21 +372,42 @@ class FlyQuickRsAg:
                         variants.append(("rs", codec, True, False, pf))
             if stacked:
                 variants.append(("ag", codec, False, True, False))
-            for op, c, own_q, stk, pf in variants:
-                spec = self._spec(op, c, own_q, stk, pf)
-                args = (
-                    fx.Int64(0),
-                    fx.Int64(0),
-                    fx.Int32(1),
-                    fx.Int64(0),
-                    fx.Int64(0),
-                    *(fx.Int64(p) for p in self._engine.peer_args(WORLD)),
-                    fx.Int64(self._engine.colors_ptr()),
-                    fx.Int32(1),
-                    stream,
-                )
-                with torch.cuda.device(self._device_index):
-                    self._load_checked(spec, args)
+        return variants
+
+    def compile(
+        self,
+        levels=None,
+        *,
+        halo: bool = False,
+        stacked: bool = False,
+        reduce_scatter: bool = True,
+    ) -> None:
+        """Compile and load the kernels of *levels* (default: this object's)
+        on this rank, so that a later call can be captured in a graph. With
+        *halo*, the reduce-scatter's halo variant too; with *stacked*, the
+        segment-major all-gather; without *reduce_scatter*, the all-gathers
+        only. RAW has the all-gathers only. A collective: the first load of 
+        each kernel is voted (``_load_checked``)."""
+        levels = (self.level,) if levels is None else tuple(levels)
+        stream = fx.Stream(torch.cuda.current_stream(self._device_index))
+        variants = self._compile_variants(
+            levels, halo=halo, stacked=stacked, reduce_scatter=reduce_scatter
+        )
+        for op, c, own_q, stk, pf in variants:
+            spec = self._spec(op, c, own_q, stk, pf)
+            args = (
+                fx.Int64(0),
+                fx.Int64(0),
+                fx.Int32(1),
+                fx.Int64(0),
+                fx.Int64(0),
+                *(fx.Int64(p) for p in self._engine.peer_args(WORLD)),
+                fx.Int64(self._engine.colors_ptr()),
+                fx.Int32(1),
+                stream,
+            )
+            with torch.cuda.device(self._device_index):
+                self._load_checked(spec, args)
 
     # ---- checks ------------------------------------------------------------
 
@@ -443,12 +493,7 @@ class FlyQuickRsAg:
             )
         dst = self._output_of(full, out)
         num_tiles = -(-(block_bytes + halo_bytes) // self.chunk_bytes)
-        spec = self._spec(
-            "rs",
-            codec,
-            halo_rows > 0 and codec != "bf16",
-            prefetch=_rs_prefetch(codec, num_tiles, self.grid),
-        )
+        spec = self._spec(*_rs_variant(codec, num_tiles, self.grid, halo_rows > 0))
         self._launch(
             spec,
             full,
