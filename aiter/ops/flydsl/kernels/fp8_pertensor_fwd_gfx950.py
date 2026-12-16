@@ -69,6 +69,21 @@ LANE_CHUNKS = LANE_K // VEC  # chunks of an operand in one lane
 # 448), so a probability down to 2^-17 of the row maximum is not rounded to zero. The
 # row sum has the same factor, which cancels in O / l.
 P_SHIFT = 8
+LDS_BYTES = 160 * 1024  # of a workgroup on gfx950
+# Dropout: the random bytes of a key tile for the 64 query rows of a workgroup, as rows
+# of 16 bytes (16 query rows) for the transposed read.
+RNG_BYTES = (THREADS // 4) * BLOCK_N
+
+
+def lds_bytes(head_dim: int, head_dim_v: int, dropout: bool = False) -> int:
+    """LDS of a workgroup: the K and V rows of a key tile, in whole DMA loads (a load
+    is one 16-byte chunk for each thread), and the dropout bytes."""
+
+    def rows(dim):
+        chunks = (dim + VEC - 1) // VEC
+        return (BLOCK_N * chunks + THREADS - 1) // THREADS * THREADS * VEC
+
+    return rows(head_dim) + rows(head_dim_v) + (RNG_BYTES if dropout else 0)
 
 
 @functools.cache
@@ -149,8 +164,9 @@ def build_fp8_pertensor_fwd(
     K_LOADS = (BLOCK_N * K_CHUNKS + THREADS - 1) // THREADS
     V_LOADS = (BLOCK_N * V_CHUNKS + THREADS - 1) // THREADS
     SOFT_CAP = logits_soft_cap > 0.0
-    # The dropout bytes of a lane are written for 16 rows in a wave.
+    # Dropout: a pair of waves (32 query rows) shares its Philox outputs in LDS.
     assert M == 16 or not dropout
+    assert lds_bytes(D, DV, dropout) <= LDS_BYTES
 
     def swz(x, period):
         """XOR key of LDS row x (x < period, period > 1): x rotated left by one bit."""
@@ -162,10 +178,20 @@ def build_fp8_pertensor_fwd(
     # LDS DMA puts lane i of a wave at base + 16 * i, so the rows have no padding: chunk
     # s of LDS row r holds chunk s ^ swz(r % period) of the K / V row. The rotation keeps
     # the rows that one K read or one V^T read takes on different LDS banks.
-    @fx.struct
-    class SharedStorage:
-        k: fx.Array[fp8, K_LOADS * THREADS * VEC, 16]
-        v: fx.Array[fp8, V_LOADS * THREADS * VEC, 16]
+    if dropout:
+
+        @fx.struct
+        class SharedStorage:
+            k: fx.Array[fp8, K_LOADS * THREADS * VEC, 16]
+            v: fx.Array[fp8, V_LOADS * THREADS * VEC, 16]
+            rng: fx.Array[fp8, RNG_BYTES, 16]
+
+    else:
+
+        @fx.struct
+        class SharedStorage:
+            k: fx.Array[fp8, K_LOADS * THREADS * VEC, 16]
+            v: fx.Array[fp8, V_LOADS * THREADS * VEC, 16]
 
     @flyc.kernel(known_block_size=[THREADS, 1, 1])
     def fp8_pertensor_fwd_kernel(
@@ -262,6 +288,8 @@ def build_fp8_pertensor_fwd(
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         k_lds = lds.k.ptr
         v_lds = lds.v.ptr
+        if const_expr(dropout):
+            rng_lds = lds.rng.ptr
 
         dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.GlobalLoadAsyncLDS128b(), fp8)
 
@@ -682,12 +710,24 @@ def build_fp8_pertensor_fwd(
                 # (offset + 64 * (batch * heads + head) + lane, m / 32, n / 32), where
                 # lane = n % 32 + 32 * ((m / 8) % 2). Unsigned types: the products and
                 # the shifts are of unsigned words.
+                #
+                # One output is the bytes of a key for 16 rows: 8 rows of each wave of
+                # a pair (m / 32 is the pair, (m / 16) % 2 the wave). A lane computes
+                # two outputs for a key tile, and the pair shares them in LDS, where a
+                # row of 16 bytes is the bytes of one key for the 16 rows of a wave.
+                # The transposed read then gives a lane the bytes of its row for 8 keys.
                 u32 = fx.Uint32
                 u64 = fx.Uint64
                 rng_base = fx.Int64(ptrtoint(Rng))
                 seed = u64(gload(rng_base, fx.Int64(0), 1, fx.Int64, 8)[0])
+                # This wave computes the outputs of the rows with (m / 8) % 2 = its
+                # parity in the pair, for the lane's key group g, keys
+                # g * 4 + ph_j * 16 + ph_i + [0, 1] of the tile.
+                ph_s = wave % 2
+                ph_i = (l16 // 8) * 2
+                ph_j = l16 % 8
                 ph_off = u64(gload(rng_base, fx.Int64(8), 1, fx.Int64, 8)[0]) + u64(
-                    (batch * num_heads + head) * WAVE + ((q_row >> 3) & 1) * 32
+                    (batch * num_heads + head) * WAVE + ph_s * 32
                 )
                 ph_keys = [
                     (
@@ -697,15 +737,22 @@ def build_fp8_pertensor_fwd(
                     for r in range_constexpr(7)
                 ]
                 ph_row = u32(q_row >> 5)
-                ph_word = ((q_row >> 4) & 1) * 2 + ((q_row >> 2) & 1)
-                ph_shift = u32((q_row & 3) * 8)
+                # LDS of the pair: [wave of the pair][g * 4 + i][j] rows of 16 bytes.
+                rng_pair = (wave // 2) * (RNG_BYTES // 2)
+                rng_put = rng_pair + ((g * 4 + ph_i) * 8 + ph_j) * 16 + ph_s * 8
+                rng_get = (
+                    rng_pair
+                    + (wave % 2) * (RNG_BYTES // 4)
+                    + (g * 4 * 8 + l16 // 2) * 16
+                    + (l16 % 2) * 8
+                )
 
                 def mulhilo(a, b):
                     prod = u64(b) * u64(a)
                     return u32(prod), u32(prod >> 32)
 
-                def drop_byte(key):
-                    """The random byte of the lane's row and one key."""
+                def philox(key):
+                    """The 4 words of the output for one key."""
                     ctr = ph_off + u64(key & 31)
                     c = [u32(ctr), u32(ctr >> 32), ph_row, u32(key >> 5)]
                     for r in range_constexpr(7):
@@ -717,10 +764,37 @@ def build_fp8_pertensor_fwd(
                             hi0 ^ c[3] ^ ph_keys[r][1],
                             lo0,
                         ]
-                    lo = u32((ph_word % 2 == 1).select(c[1], c[0]))
-                    hi = u32((ph_word % 2 == 1).select(c[3], c[2]))
-                    word = u32((ph_word >= 2).select(hi, lo))
-                    return fx.Int32((word >> ph_shift) & u32(0xFF))
+                    return c
+
+                def rng_fill(kv0):
+                    """The lane's two outputs of the key tile, to LDS."""
+                    for n in range_constexpr(2):
+                        c = philox(kv0 + g * 4 + ph_j * 16 + ph_i + n)
+                        for half in range_constexpr(2):
+                            words = Vec.from_elements(
+                                [fx.Int32(c[half * 2]), fx.Int32(c[half * 2 + 1])],
+                                fx.Int32,
+                            )
+                            fx.make_view(
+                                rng_lds
+                                + (rng_put + (half * (RNG_BYTES // 4) + n * 8 * 16)),
+                                fx.make_layout(8, 1),
+                            ).store(words.bitcast(fp8))
+
+                def rng_bytes():
+                    """bytes[j][i]: the random byte of the lane's row for score i of
+                    S^T tile j."""
+                    reads = [
+                        lds_load_tr(rng_lds, rng_get + i * 8 * 16).bitcast(fx.Int32)
+                        for i in range_constexpr(4)
+                    ]
+                    return [
+                        [
+                            (reads[i][j // 4] >> fx.Int32(8 * (j % 4))) & fx.Int32(0xFF)
+                            for i in range_constexpr(4)
+                        ]
+                        for j in range_constexpr(N_TILES)
+                    ]
 
                 rv_row = (
                     batch64 * fx.Int64(rv_s_batch)
@@ -768,6 +842,10 @@ def build_fp8_pertensor_fwd(
                 rocdl.wait_asyncmark(0)
                 wave_barrier()
                 issue_kv(v_lds, v_plan, kv0, not with_mask, v_pages)
+                if const_expr(dropout):
+                    # Before the next barrier: the other wave of the pair reads them
+                    # after it.
+                    rng_fill(kv0)
 
                 # S^T tile j: element i of the lane's result is key
                 # kv0 + j * M + acc_key(i) + g * 4 of q_row. The scores stay one vector,
@@ -854,11 +932,12 @@ def build_fp8_pertensor_fwd(
                     # After the row sum, as CK: the dropped probabilities are 0 for
                     # the second GEMM only. The 1 / (1 - p) of the kept ones is in the
                     # V descale that the caller gives.
+                    rnd_tile = rng_bytes()
                     for j in range_constexpr(N_TILES):
                         kept = []
                         for b in range_constexpr(ACC // 4):
                             key = lane_keys(kv0, j)[b]
-                            rnd = [drop_byte(key + i) for i in range_constexpr(4)]
+                            rnd = rnd_tile[j]
                             kept += [
                                 fx.Float32(
                                     (rnd[i] <= drop_thr).select(p[j][b * 4 + i], f_zero)

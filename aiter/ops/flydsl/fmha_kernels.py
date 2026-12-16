@@ -1631,10 +1631,6 @@ def flydsl_mha_fwd(
     return out, lse, rand, None
 
 
-# Head dims of the fp8 forward: K and V rows of a 128-key tile share the 160 KiB of LDS.
-_FP8_FWD_MAX_HEAD_DIMS = 1280
-
-
 @cache
 def _fp8_fwd_one(device):
     """The descale of a call with no descales: 1, on ``device``."""
@@ -1969,19 +1965,26 @@ def flydsl_fp8_pertensor_fwd(
             (*out_shape[:-1], 16), dtype=torch.bfloat16, device=q.device
         )
     kd, kdv = k.shape[-1], v.shape[-1]
-    if -(-kd // 16) * 16 + -(-kdv // 16) * 16 > _FP8_FWD_MAX_HEAD_DIMS:
-        raise NotImplementedError(
-            f"head dims {head_dim} (q / k) + {head_dim_v} (v) are over "
-            f"{_FP8_FWD_MAX_HEAD_DIMS} for the gfx950 fp8 attention kernel"
-        )
     for t in (q, k, v, kernel_out):
         if max(t.stride()) >= 2**31:
             raise NotImplementedError("a tensor stride of 2^31 elements or more")
 
     # Imported here, not at module level, so a FlyDSL API change that breaks this
     # kernel does not also break importing the other FlyDSL attention paths.
-    from .kernels.fp8_pertensor_fwd_gfx950 import build_fp8_pertensor_fwd
+    from .kernels.fp8_pertensor_fwd_gfx950 import (
+        LDS_BYTES,
+        build_fp8_pertensor_fwd,
+        lds_bytes,
+    )
     from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+    # The K and V rows of a 128-key tile (and the dropout bytes) share the LDS of a
+    # workgroup: head dims up to about 640 + 640.
+    if lds_bytes(kd, kdv, dropout_p > 0.0) > LDS_BYTES:
+        raise NotImplementedError(
+            f"head dims {head_dim} (q / k) + {head_dim_v} (v) need more than the "
+            f"{LDS_BYTES // 1024} KiB of LDS of the gfx950 fp8 attention kernel"
+        )
 
     # 128-row workgroups (32 rows for each wave) do the LDS reads, the DMA and the
     # barriers of 64-row workgroups for twice the rows. MI355X, kernel time against
