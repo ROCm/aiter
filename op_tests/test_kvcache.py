@@ -9,7 +9,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.test_common import benchmark, checkAllclose, perftest
+from aiter.test_common import assertAllclose, benchmark, perftest
 
 MAX_TOKEN_SUPPORTED = 16384
 CACHE_NAMES = ["k_cache", "v_cache", "k_scale", "v_scale"]
@@ -47,7 +47,7 @@ def check_caches(out_ref, out_a, initial, slot_mapping, asm_layout, kvhead, head
         ref_rows, out_rows, init_rows = (
             token_rows(name, t, asm_layout, kvhead, head_size) for t in (ref, out, init)
         )
-        checkAllclose(
+        assertAllclose(
             ref_rows[slot_mapping].to(dtypes.fp32),
             out_rows[slot_mapping].to(dtypes.fp32),
             msg=f"{name} written slots {tuple(ref.shape)}",
@@ -56,7 +56,7 @@ def check_caches(out_ref, out_a, initial, slot_mapping, asm_layout, kvhead, head
             out_rows.shape[0], dtype=torch.bool, device=out_rows.device
         )
         untouched[slot_mapping] = False
-        checkAllclose(
+        assertAllclose(
             init_rows[untouched].view(torch.uint8).to(dtypes.fp32),
             out_rows[untouched].view(torch.uint8).to(dtypes.fp32),
             rtol=0,
