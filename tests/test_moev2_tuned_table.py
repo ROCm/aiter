@@ -628,7 +628,9 @@ def test_the_converted_swiglu_limit_tables_are_the_legacy_ones():
     merged = AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE
     tags = {tuned_table.base_tag(t) for t in pd.read_csv(merged)["_tag"].dropna()}
     tables = tuned_table._default_limit()
-    assert tables.keys() == tags == {"swiglu_limit=5", "swiglu_limit=7"}
+    assert (
+        tables.keys() == tags == {"swiglu_limit=5", "swiglu_limit=7", "swiglu_limit=10"}
+    )
     for tag in tags:
         primary, fallback = tuned.read_table(merged, columns, False, tag)
         fallback_tag = legacy.flydsl_fallback_tag(tag)

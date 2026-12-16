@@ -3942,44 +3942,52 @@ def test_the_shipped_swiglu_limit_rows_run_as_legacy_runs_them():
     variants and with a row count: v2 dispatches it as legacy does (the plan, the log
     lines, or the error)."""
     import pandas as pd
-    from moe_dispatch import arch_sim, keys
-    from moe_dispatch.differential import as_v2_record
+    from moe_dispatch import arch_sim
 
     from aiter.jit.core import AITER_CONFIGS
     from aiter.moev2.migration import a8w8_blockscale, a8w8_ptok
 
     owners = {QuantType.per_Token: a8w8_ptok, QuantType.per_1x128: a8w8_blockscale}
     checked = collections.Counter()
-    with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
-        frame = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE)
-        frame = frame[~frame["_tag"].str.endswith(tuned.FLYDSL_FALLBACK_TAG)]
-        assert set(zip(frame["gfx"], frame["cu_num"])) == {(gfx, cu_num)}
-        for _, row in frame.iterrows():
-            limit = float(row["_tag"].removeprefix("swiglu_limit="))
-            combo = keys._row_combo(row, dtypes.fp8)
-            for variant, extra in itertools.product(
-                keys.TUNED_VARIANTS, ({}, {"has_num_local_tokens": True})
-            ):
-                extra = {"swiglu_limit": limit, **extra}
-                key = keys._make_key(
-                    "tuned", variant, keys._row_shape(row), combo, extra
-                )
-                args, kwargs = key.args, key.call_kwargs()
-                legacy.get_2stage_cfgs.cache_clear()
-                if not checked:
-                    # Legacy logs its first read of the table.
-                    _outcome(legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs)
-                want, want_logs = _outcome(
-                    legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs
-                )
-                path = owners[combo[4]].LOCAL
-                out, logs = _outcome(path.dispatch_record, args, kwargs)
-                assert (out, logs) == (as_v2_record(want), want_logs), key.label()
-                checked[str(combo[4]), "error" in out] += 1
+    frame = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE)
+    frame = frame[~frame["_tag"].str.endswith(tuned.FLYDSL_FALLBACK_TAG)]
+    archs = {chip: name for name, chip in arch_sim.ARCHS.items()}
+    shipped = set(zip(frame["gfx"], frame["cu_num"]))
+    assert shipped == {("gfx942", 304), ("gfx950", 256)}
+    for gfx, cu_num in sorted(shipped):
+        with arch_sim.simulated_arch(archs[gfx, cu_num]):
+            rows = frame[(frame["gfx"] == gfx) & (frame["cu_num"] == cu_num)]
+            _check_swiglu_limit_rows(rows, owners, checked)
     assert checked == {
-        ("QuantType.per_1x128", False): 96,
+        ("QuantType.per_1x128", False): 408,
         ("QuantType.per_Token", False): 90,
     }
+
+
+def _check_swiglu_limit_rows(frame, owners, checked):
+    from moe_dispatch import keys
+    from moe_dispatch.differential import as_v2_record
+
+    for _, row in frame.iterrows():
+        limit = float(row["_tag"].removeprefix("swiglu_limit="))
+        combo = keys._row_combo(row, dtypes.fp8)
+        for variant, extra in itertools.product(
+            keys.TUNED_VARIANTS, ({}, {"has_num_local_tokens": True})
+        ):
+            extra = {"swiglu_limit": limit, **extra}
+            key = keys._make_key("tuned", variant, keys._row_shape(row), combo, extra)
+            args, kwargs = key.args, key.call_kwargs()
+            legacy.get_2stage_cfgs.cache_clear()
+            if not checked:
+                # Legacy logs its first read of the table.
+                _outcome(legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs)
+            want, want_logs = _outcome(
+                legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs
+            )
+            path = owners[combo[4]].LOCAL
+            out, logs = _outcome(path.dispatch_record, args, kwargs)
+            assert (out, logs) == (as_v2_record(want), want_logs), key.label()
+            checked[str(combo[4]), "error" in out] += 1
 
 
 def test_main_legacy_rows_against_legacy(monkeypatch):
