@@ -2677,18 +2677,14 @@ def run_batch_prefill_kv_blockscale(
         k_cache_bf16 = k_paged_ref
         v_cache_bf16 = v_paged_ref
 
-    # Build block table
-    max_num_pages_per_seq = (max_kv_len + page_size - 1) // page_size
-    block_table_cpu = torch.zeros(
-        (batch_size, max_num_pages_per_seq), dtype=torch.int32
-    )
-    for i in range(batch_size):
-        start, end = kv_indptr[i].item(), kv_indptr[i + 1].item()
-        block_table_cpu[i, : (end - start)] = kv_indices[start:end]
-    block_table_gpu = block_table_cpu.cuda()
-
-    kv_last_page_len_gpu = ((kv_lens - 1) % page_size + 1).int().cuda()
-    seqlen_k_gpu = kv_lens.cuda().int()
+    # A supplied block_table always selects vLLM, even with valid SGLang metadata.
+    block_table_gpu = seqlen_k_gpu = None
+    if table_layout == "vllm":
+        block_table_gpu = build_block_table(
+            kv_indptr, kv_indices, batch_size, kv_cache["max_num_pages_per_seq"]
+        ).cuda()
+        seqlen_k_gpu = kv_lens.cuda().int()
+    kv_last_page_len_gpu = kv_cache["kv_last_page_len_cpu"].cuda()
 
     # Run kernel with KV_BLOCKSCALE using run_ck
     profile_result = {"status": "passed"}
@@ -2753,10 +2749,8 @@ def run_batch_prefill_kv_blockscale(
     return profile_result
 
 
-# mha_batch_prefill_func runs a FlyDSL kernel on gfx950 for bf16/fp16 and fp8 per-tensor
-# linear KV with the SGLang page table, at these head dims (aiter/ops/flydsl/fmha_kernels.py,
-# flydsl_mha_batch_prefill). (num_qo_heads, num_kv_heads): MHA and GQA 4; 32 heads give
-# enough 128-row blocks (3 batches of seqlen 1024) for the 128-row kernel at head dim <= 128.
+# The baseline sweep covers MHA and GQA 4. With 32 heads and 3 batches of
+# seqlen 1024, dimensions up to 128 exercise the 128-row FlyDSL kernel.
 _FLYDSL_BATCH_PREFILL_HEAD_DIMS = (64, 128, 256)
 _FLYDSL_BATCH_PREFILL_HEADS = ((8, 8), (8, 2), (32, 8))
 _FLYDSL_BATCH_PREFILL_QUANTS = ("none", "pertensor")
@@ -2809,9 +2803,11 @@ def test_batch_prefill_flydsl(
     dtype,
     quant,
     return_lse,
+    kvcache_layout="linear",
+    table_layout="sglang",
 ):
-    """FlyDSL (the gfx950 default) and CK (AITER_DISABLE_FLYDSL_BATCH_PREFILL=1) on the call
-    SGLang makes: linear KV ([slots, Hk, D] at page 1), shuffled pages, SGLang 1D table,
+    """FlyDSL (the gfx950 default) and CK (AITER_DISABLE_FLYDSL_BATCH_PREFILL=1) on shuffled pages,
+    linear or vectorized KV, SGLang 1D or vLLM 2D tables,
     per-sequence lengths, and the soft cap Grok uses (30). quant="pertensor" quantizes Q, K and V to fp8 with one descale
     each (dtype is the bf16 output's) and grades against the dequantized inputs. Each
     candidate must have run its own backend."""
@@ -2849,6 +2845,25 @@ def test_batch_prefill_flydsl(
             q_descale=q_descale, k_descale=kv_descale[:1], v_descale=kv_descale[1:]
         )
     k_cache, v_cache = split_kv_pages(kv_data)
+    if table_layout == "vllm":
+        kwargs.update(
+            block_table=build_block_table(
+                kv["kv_indptr_cpu"],
+                kv["kv_indices_cpu"],
+                batch_size,
+                kv["max_num_pages_per_seq"],
+            ).cuda(),
+            seqlen_k=kv_lens.int().cuda(),
+        )
+    if kvcache_layout == "vectorized":
+        k_cache, v_cache = vectorize_kv_cache(
+            k_cache,
+            v_cache,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            get_vector_size(q.dtype),
+        )
     if page_size == 1:
         k_cache, v_cache = k_cache.squeeze(1), v_cache.squeeze(1)
     ref = build_reference_output(
@@ -2984,31 +2999,176 @@ def test_batch_prefill_flydsl_gate():
     # The ASM kernels have no soft cap.
     assert gate(logits_soft_cap=30.0, **page128) is not None
     assert gate(logits_soft_cap=30.0, **asm_fp8) is not None
+    assert gate(sink_size=4) is not None
+    assert gate(window_size=(64, -1)) is not None
+    assert gate(block_table=indices.view(1, -1), seqlen_k=indptr[1:]) is not None
+    empty_out, empty_lse = gate(
+        indptr=torch.zeros_like(indptr), indices=indices[:0], max_k=0, return_lse=True
+    )
+    assert not torch.count_nonzero(empty_out) and torch.isposinf(empty_lse).all()
     declined = {
-        "sink": gate(sink_size=4),
-        "window": gate(window_size=(64, -1)),
         "descales with bf16": gate(q_descale=one, k_descale=one, v_descale=one),
         "fp8 without v descale": gate(**fp8),
-        "fp8 kv_block_descale": gate(
+        "fp8 blockscale on sub-tile pages": gate(
             q=q8, k=k8, v=k8, q_descale=one, kv_block_descale=one.expand(sk, hk, 2)
         ),
         "asm fp8 hd256 page 64": gate(**asm_fp8),
-        "vllm block table": gate(block_table=indptr.view(1, -1)),
-        # Every workgroup reads one page id before it checks its length.
-        "empty page table": gate(
-            indptr=torch.zeros(2, dtype=torch.int32, device="cuda"),
-            indices=indices[:0],
-            max_k=0,
-        ),
-        # The C++ dispatch serves bf16 hd128 page-128 causal with its ASM kernel.
+        "vllm without lengths": gate(block_table=indices.view(1, -1)),
+        "empty table with positive max_k": gate(indices=indices[:0]),
         "asm page 128": gate(**page128),
     }
     with _env_var("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "1"):
         declined["disabled by env"] = gate()
     with _env_var("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "1"):
-        declined["softsign soft cap"] = gate(logits_soft_cap=30.0)
+        assert gate(logits_soft_cap=30.0) is not None
     served = [name for name, out in declined.items() if out is not None]
     assert not served, f"the FlyDSL gate served unsupported calls: {served}"
+
+
+_FLYDSL_BATCH_PREFILL_FEATURES = (
+    "alibi",
+    "softsign",
+    "tanh",
+    "dropout",
+    "blockscale",
+    "window",
+    "unaligned",
+    "packed",
+)
+
+
+@pytest.mark.parametrize("mode", _FLYDSL_BATCH_PREFILL_FEATURES)
+def test_batch_prefill_flydsl_features(mode):
+    """Exercise strided tables, empty requests, asymmetric heads and returned buffers."""
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("gfx950 only")
+    torch.manual_seed(123)
+    fp8 = mode == "blockscale"
+    dq, dv = (96, 160) if fp8 else (80, 112)
+    hq, hk, page = 6, 2, 128 if fp8 else 16
+    if mode == "unaligned":
+        page = 1
+    qlens, klens = [3, 7, 73], [0, 4, 259]
+    counts = [(n + page - 1) // page for n in klens]
+    cu = convert_lens_to_indptr(torch.tensor(qlens)).cuda()
+    indptr = convert_lens_to_indptr(torch.tensor(counts))
+    ids = torch.randperm(sum(counts), dtype=torch.int32)
+    # Padding follows each physical row. The first request has no valid pages.
+    table = build_block_table(indptr, ids, len(qlens), max(counts) + 3).cuda()
+    table[0].fill_(-1)
+    table = table[:, : max(counts)]
+    causal = mode == "packed"
+    out_dtype = torch.float16 if causal else torch.bfloat16
+    dtype = torch.float8_e4m3fn if fp8 else out_dtype
+    q = torch.randn(sum(qlens), hq, dq, device="cuda").to(dtype)
+    k = torch.randn(sum(counts), page, hk, dq, device="cuda").to(dtype)
+    v = torch.randn(sum(counts), page, hk, dv, device="cuda").to(dtype)
+    # Unused slots in the last packed V vector may contain arbitrary data.
+    # A zero probability alone cannot suppress a NaN in the PV product.
+    if fp8 or mode == "packed":
+        for b, sk in enumerate(klens):
+            if sk % page:
+                v[ids[indptr[b + 1] - 1], sk % page :].fill_(torch.nan)
+    qref, kref, vref = q.float(), k.float(), v.float()
+    opts = {"causal": causal}
+    cap = 1.25 if mode in ("softsign", "tanh") else 0.0
+    drop = 0.2 if mode in ("dropout", "packed") else 0.0
+    if mode in ("alibi", "packed"):
+        slopes = torch.linspace(0.005, 0.1, len(qlens) * hq, device="cuda").view(-1, hq)
+        opts["alibi_slopes"] = slopes
+    if mode == "window":
+        sink = torch.linspace(-2, 3, hq, device="cuda")
+        opts.update(window_size=(15, 2), sink_ptr=sink, sink_size=3)
+    if fp8:
+        scales = torch.rand(sum(counts), hk, 2, device="cuda") + 0.25
+        opts.update(
+            q_descale=torch.tensor([0.7], device="cuda"), kv_block_descale=scales
+        )
+        qref = qref * 0.7
+        kref = kref * scales[:, None, :, 0, None]
+        vref = vref * scales[:, None, :, 1, None]
+    if fp8 or mode == "packed":
+        width = get_vector_size(dtype)
+        k = k.view(-1, page, hk, dq // width, width).permute(0, 2, 3, 1, 4).contiguous()
+        v = v.view(-1, page // width, width, hk, dv).permute(0, 3, 1, 4, 2).contiguous()
+    if mode == "unaligned":
+        k, v = k.squeeze(1), v.squeeze(1)
+    if mode in ("unaligned", "packed"):
+        # Misalign both the first address and the strides between vectors.
+        k = torch.nn.functional.pad(k, (1, 0))[..., 1:]
+        v = torch.nn.functional.pad(v, (1, 0))[..., 1:]
+    storage = torch.full(
+        (sum(qlens), hq, dv + 1), torch.nan, dtype=out_dtype, device="cuda"
+    )
+    with (
+        _env_var(
+            "CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT",
+            "1" if mode == "softsign" else "0",
+        ),
+        _count_flydsl_batch_prefill() as served,
+    ):
+        out, lse, rand = aiter.mha_batch_prefill_func(
+            q,
+            k,
+            v,
+            cu,
+            indptr.cuda(),
+            ids.cuda(),
+            max(qlens),
+            max(klens),
+            block_table=table,
+            seqlen_k=torch.tensor(klens, device="cuda", dtype=torch.int32),
+            logits_soft_cap=cap,
+            dropout_p=drop,
+            return_lse=True,
+            return_attn_probs=True,
+            out=storage[..., 1:],
+            **opts,
+        )
+    assert served[0] == 1
+    assert out.data_ptr() == storage[..., 1:].data_ptr()
+    assert torch.isnan(storage[..., 0]).all()
+    if drop:
+        assert rand.dtype == torch.uint8 and rand.shape == (hq, sum(qlens), max(klens))
+        valid = torch.ones(73, max(klens), dtype=torch.bool, device="cuda")
+        if causal:
+            valid.tril_(diagonal=max(klens) - 73)
+        assert 0.18 < (rand[:, -73:, :][:, valid] > 204).float().mean().item() < 0.22
+    else:
+        assert rand.numel() == 0
+    start = 0
+    for b, (sq, sk) in enumerate(zip(qlens, klens)):
+        rows = slice(start, start + sq)
+        start += sq
+        blocks = ids[indptr[b] : indptr[b + 1]].long().cuda()
+        kb = kref[blocks].reshape(-1, hk, dq)[:sk].repeat_interleave(hq // hk, 1)
+        vb = vref[blocks].reshape(-1, hk, dv)[:sk].repeat_interleave(hq // hk, 1)
+        x = torch.einsum("qhd,khd->hqk", qref[rows], kb) / math.sqrt(dq)
+        key = torch.arange(sk, device="cuda")
+        pos = torch.arange(sq, device="cuda")[:, None] + sk - sq
+        if causal:
+            x += slopes[b, :, None, None] * key
+            x.masked_fill_(key > pos, -torch.inf)
+        if mode == "alibi":
+            x -= slopes[b, :, None, None] * (key - pos).abs()
+        if mode == "softsign":
+            x = x / (1 + (x / cap).abs())
+        if mode == "tanh":
+            x = cap * torch.tanh(x / cap)
+        if mode == "window":
+            valid = ((key >= pos - 15) | (key < 3)) & (key <= pos + 2)
+            x.masked_fill_(~valid, -torch.inf)
+            x = torch.cat((x, sink[:, None, None].expand(-1, sq, 1)), -1)
+        torch.testing.assert_close(
+            lse[:, rows], torch.logsumexp(x, -1), rtol=1e-3, atol=1e-3
+        )
+        # A bottom-right causal mask may hide every key when Q is longer than K.
+        prob = x.softmax(-1)[..., :sk].nan_to_num()
+        if drop:
+            prob = prob * (rand[:, rows, :sk] <= 204) / (1 - drop)
+        expected = torch.einsum("hqk,khd->qhd", prob, vb)
+        tol = 0.06 if fp8 else 0.01
+        torch.testing.assert_close(out[rows].float(), expected, atol=tol, rtol=tol)
 
 
 parser = argparse.ArgumentParser(
@@ -4371,7 +4531,32 @@ if __name__ == "__main__":
 
     if get_gfx_runtime() == "gfx950":
         test_batch_prefill_flydsl_gate()
+        for mode in _FLYDSL_BATCH_PREFILL_FEATURES:
+            test_batch_prefill_flydsl_features(mode)
         flydsl_rows = [
+            test_batch_prefill_flydsl(
+                3,
+                128,
+                384,
+                16,
+                8,
+                2,
+                128,
+                True,
+                0.0,
+                torch.bfloat16,
+                "none",
+                True,
+                layout,
+                table,
+            )
+            for layout, table in (
+                ("linear", "vllm"),
+                ("vectorized", "sglang"),
+                ("vectorized", "vllm"),
+            )
+        ]
+        flydsl_rows += [
             test_batch_prefill_flydsl(
                 3,
                 args.seqlen,

@@ -17,7 +17,7 @@ forward-only bf16/f16 calls that would otherwise reach CK
 fallback in ``_flash_attn_forward``, after the native, OPUS and ASM paths.
 
 ``flydsl_mha_batch_prefill`` serves ``mha_batch_prefill_func`` on gfx950 for the
-bf16/f16 and fp8 per-tensor linear-KV configurations that would otherwise reach CK
+bf16/f16 and fp8 linear and vectorized KV configurations that would otherwise reach CK
 (``kernels/batch_prefill_gfx950.py``), and returns ``None`` for the rest.
 
 ``flydsl_flash_attn_func`` (gfx1201 / RDNA4) wraps the
@@ -1048,166 +1048,248 @@ def flydsl_mha_batch_prefill(
     sink_ptr=None,
     sink_size: int = 0,
 ):
-    """gfx950 FlyDSL path of ``mha_batch_prefill_func`` for what would otherwise reach CK.
+    """Try the gfx950 paged kernel, preserving the two C++ ASM specializations.
 
-    Serves bf16/f16 Q/K/V, or fp8 (e4m3fn) Q/K/V with per-tensor ``q/k/v_descale`` and a
-    bf16 output; linear K/V (``[slots, Hk, D]`` at page size 1 or
-    ``[pages, page_size, Hk, D]``), the SGLang 1D page table, head dim 64/128/256 with
-    ``hd_v == hd_q``, GQA, causal (bottom-right) or full attention, ``return_lse``, and
-    the tanh ``logits_soft_cap``. Returns the output (and the ``[Hq, total_q]``
-    natural-log LSE with ``return_lse``), or None so the caller keeps its ASM/CK
-    dispatch: for any other option, and for what the ASM kernels serve without a soft cap
-    (bf16 hd128 page-128 causal without LSE, fp8 hd256 page-64 with a power-of-two GQA
-    ratio). Never raises on an unsupported configuration.
-    ``AITER_DISABLE_FLYDSL_BATCH_PREFILL=1`` always returns None.
+    SGLang supplies a packed list of page IDs with cumulative page counts and
+    last-page lengths. vLLM supplies a strided matrix of page IDs and token
+    lengths. Either lookup can address linear or vectorized K/V. FP8 accepts
+    per-tensor descales or a per-tensor Q scale and per-page K/V scales.
+
+    The optional outputs are natural-log LSE and uint8 dropout draws. As in
+    dense forward, the draws use CK's keep threshold with independent Philox
+    counters. AITER_DISABLE_FLYDSL_BATCH_PREFILL=1 forces the C++ path.
     """
     if int(os.environ.get("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "0")):
         return None
     from ...jit.utils.chip_info import get_cu_num_device, get_gfx_runtime
 
-    if get_gfx_runtime() != "gfx950":
-        return None
-    # Options the kernel does not implement fall through rather than being dropped.
-    # CK applies only a cap > 0, as tanh unless it was built with
-    # CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT=1 (softsign).
-    softcap = float(logits_soft_cap) if logits_soft_cap > 0.0 else 0.0
-    if (
-        dropout_p > 0.0
-        or (
-            softcap
-            and int(os.environ.get("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "0"))
-        )
-        or alibi_slopes is not None
-        or return_attn_probs
-        or sink_ptr is not None
-        or sink_size > 0
-        or block_table is not None
-        or seqlen_k is not None
-        or kv_block_descale is not None
-    ):
-        return None
-    # CK reads a window side at least max_seqlen_k as unbounded; causal sets its right side.
-    left, right = window_size[0], window_size[1]
-    if not (left < 0 or left >= max_seqlen_k):
-        return None
-    if not causal and not (right < 0 or right >= max_seqlen_k):
+    if get_gfx_runtime() != "gfx950" or not q.is_cuda:
         return None
     if (
         q.dtype not in _BATCH_PREFILL_GFX950_DTYPES
-        or k.dtype != q.dtype
-        or v.dtype != q.dtype
+        or q.dim() != 3
+        or k.dim() not in (3, 4, 5)
+        or v.dim() != k.dim()
+        or k.size(0) != v.size(0)
+        or any(t.device != q.device or t.dtype != q.dtype for t in (k, v))
+        or not 0 <= dropout_p < 1
+        or not math.isfinite(softmax_scale)
     ):
         return None
-    # fp8 takes all three per-tensor descales (fp32 on the device, CK reads the first
-    # value), bf16/f16 none.
-    fp8 = q.dtype == torch.float8_e4m3fn
-    descales = (q_descale, k_descale, v_descale)
-    if any((d is None) == fp8 for d in descales):
-        return None
-    if fp8 and any(
-        d.dtype != torch.float32 or d.device != q.device or d.numel() == 0
-        for d in descales
-    ):
-        return None
-    if q.dim() != 3 or k.dim() not in (3, 4) or v.dim() != k.dim():
-        return None
-    if k.dim() == 4 and k.size(1) == 1:
-        k, v = k.squeeze(1), v.squeeze(1)
-    total_q, num_heads, head_dim = q.shape
-    if head_dim not in (64, 128, 256) or k.shape[1:] != v.shape[1:]:
-        return None
-    if k.size(-1) != head_dim:
-        return None
-    num_kv_heads = k.size(-2)
-    if num_kv_heads == 0 or num_heads % num_kv_heads:
-        return None
-    page_size = 1 if k.dim() == 3 else k.size(1)
-    if page_size > 1 and kv_last_page_lens is None:
-        return None
-    # The C++ dispatch sends these to ASM. The bf16 kernel has no LSE, and at
-    # max_seqlen_q == 1 the dispatch drops causal and reaches CK instead.
-    gqa = num_heads // num_kv_heads
-    if not softcap and (
-        (
-            q.dtype == torch.bfloat16
-            and head_dim == 128
-            and page_size == 128
-            and causal
-            and max_seqlen_q != 1
-            and not return_lse
-        )
-        or (fp8 and head_dim == 256 and page_size == 64 and gqa & (gqa - 1) == 0)
+    total_q, num_heads, dq = q.shape
+    vec = 16 // q.element_size()
+    vectorized = k.dim() == 5
+    if vectorized:
+        pages, num_kv_heads, chunks, page_size, width = k.shape
+        dv = v.size(3)
+        if (
+            width != vec
+            or chunks * vec != dq
+            or page_size % vec
+            or v.shape != (pages, num_kv_heads, page_size // vec, dv, vec)
+            or k.stride(-1) != 1
+            or v.stride(-1) != 1
+        ):
+            return None
+    else:
+        num_kv_heads = k.size(-2)
+        page_size = 1 if k.dim() == 3 else k.size(1)
+        dv = v.size(-1)
+        if k.shape[:-1] != v.shape[:-1] or k.size(-1) != dq:
+            return None
+    if (
+        not num_heads
+        or not num_kv_heads
+        or num_heads % num_kv_heads
+        or page_size <= 0
+        or any(d <= 0 or d > 256 or d % vec for d in (dq, dv))
     ):
         return None
 
-    if k.dim() == 3:
-        k_strides = (k.stride(0), 0, k.stride(1))
-        v_strides = (v.stride(0), 0, v.stride(1))
+    fp8 = q.dtype == torch.float8_e4m3fn
+    blockscale = kv_block_descale is not None
+    if blockscale:
+        # The scale is constant over a whole key tile. CK generates this
+        # variant at page size 1024. Smaller pages may straddle a tile.
+        if (
+            not fp8
+            or page_size % 128
+            or k_descale is not None
+            or v_descale is not None
+            or kv_block_descale.shape != (k.size(0), num_kv_heads, 2)
+            or kv_block_descale.device != q.device
+            or kv_block_descale.dtype != torch.float32
+        ):
+            return None
+        descales = (q_descale,)
     else:
-        k_strides = (k.stride(0), k.stride(1), k.stride(2))
-        v_strides = (v.stride(0), v.stride(1), v.stride(2))
-    # 16-byte Q/K/V loads and LDS DMA; i32 strides.
-    if any(t.stride(-1) != 1 or t.data_ptr() % 16 for t in (q, k, v)):
+        descales = (q_descale, k_descale, v_descale)
+    if fp8:
+        if any(
+            d is None
+            or d.dtype != torch.float32
+            or d.device != q.device
+            or not d.numel()
+            for d in descales
+        ):
+            return None
+    elif any(d is not None for d in descales):
         return None
-    qkv_strides = (q.stride(0), q.stride(1)) + k_strides + v_strides
-    if any(s % (16 // q.element_size()) or s > _INT32_MAX for s in qkv_strides):
+
+    batch = cu_seqlens_q.numel() - 1
+    vllm = block_table is not None
+    indices = block_table if vllm else kv_page_indices
+    lengths = seqlen_k if vllm else kv_last_page_lens
+    metadata = [cu_seqlens_q]
+    if vllm:
+        if indices.dim() != 2 or indices.size(0) != batch or indices.stride(1) != 1:
+            return None
+    else:
+        if kv_indptr is None or kv_indptr.numel() != batch + 1:
+            return None
+        metadata.extend((kv_indptr, indices))
+    if vllm or page_size > 1:
+        if lengths is None or lengths.numel() != batch:
+            return None
+        metadata.append(lengths)
+    if (
+        batch < 0
+        or indices is None
+        or indices.dtype != torch.int32
+        or indices.device != q.device
+        or any(
+            t.dtype != torch.int32
+            or t.dim() != 1
+            or not t.is_contiguous()
+            or t.device != q.device
+            for t in metadata
+        )
+    ):
         return None
+    if sink_ptr is not None and (
+        sink_ptr.device != q.device or sink_ptr.shape != (num_heads,)
+    ):
+        return None
+    if alibi_slopes is not None and (
+        alibi_slopes.device != q.device
+        or alibi_slopes.dtype != torch.float32
+        or alibi_slopes.shape not in ((num_heads,), (batch, num_heads))
+    ):
+        return None
+
+    softcap = float(logits_soft_cap) if logits_soft_cap > 0 else 0.0
+    softsign = bool(
+        softcap and int(os.getenv("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "0"))
+    )
+    left, right = (int(w) if 0 <= w < max_seqlen_k else -1 for w in window_size[:2])
+    if max_seqlen_q == 1 and alibi_slopes is None and sink_ptr is None:
+        causal = False
+    if causal:
+        right = 0
+    # Mirror the ASM eligibility in mha_fwd_batch_prefill.cu. In particular,
+    # page 128 with LSE and either ASM shape with a cap belong to FlyDSL.
+    gqa = num_heads // num_kv_heads
+    if (
+        not vectorized
+        and not vllm
+        and not blockscale
+        and not softcap
+        and not dropout_p
+        and alibi_slopes is None
+        and sink_ptr is None
+        and sink_size <= 0
+        and left < 0
+        and right in (-1, 0)
+        and dq == dv
+        and max_seqlen_k > 0
+        and (
+            (
+                q.dtype == torch.bfloat16
+                and dq == 128
+                and page_size == 128
+                and right == 0
+                and not return_lse
+            )
+            or (fp8 and dq == 256 and page_size == 64 and gqa & (gqa - 1) == 0)
+        )
+    ):
+        return None
+
     out_dtype = torch.bfloat16 if fp8 else q.dtype
     if out is not None and (
-        out.shape != q.shape
+        out.shape != (total_q, num_heads, dv)
         or out.dtype != out_dtype
         or out.device != q.device
         or out.stride(-1) != 1
-        or out.data_ptr() % 8
-        # 8-byte O stores.
-        or any(s % 4 or s > _INT32_MAX for s in out.stride()[:2])
     ):
         return None
-    metadata = [cu_seqlens_q, kv_indptr, kv_page_indices]
-    if page_size > 1:
-        metadata.append(kv_last_page_lens)
-    if any(
-        t.dtype != torch.int32
-        or t.dim() != 1
-        or not t.is_contiguous()
-        or t.device != q.device
-        for t in metadata
-    ):
-        return None
-    batch = cu_seqlens_q.numel() - 1
-    if batch < 0 or kv_indptr.numel() < batch + 1:
-        return None
-    if page_size > 1 and kv_last_page_lens.numel() < batch:
-        return None
-    # A workgroup reads a page id and gathers its first K tile before it checks its
-    # length, so an empty page table would be read out of bounds.
-    if kv_page_indices.numel() == 0:
+    if max_seqlen_k > 0 and total_q and (not indices.numel() or not k.size(0)):
         return None
     if out is None:
-        out = q.new_empty((total_q, num_heads, head_dim), dtype=out_dtype)
+        out = q.new_empty((total_q, num_heads, dv), dtype=out_dtype)
     lse = q.new_empty((num_heads, total_q), dtype=torch.float32) if return_lse else None
-    res = (out, lse) if return_lse else out
+    result = [out]
+    if return_lse:
+        result.append(lse)
+    rand = None
+    if return_attn_probs:
+        # The public API returns CK's dropout bytes, or an empty tensor at p=0.
+        rand = (
+            q.new_zeros((num_heads, total_q, max_seqlen_k), dtype=torch.uint8)
+            if dropout_p
+            else q.new_empty((0,))
+        )
+        result.append(rand)
+    res = tuple(result) if len(result) > 1 else out
     if total_q == 0 or batch == 0:
         return res
     if max_seqlen_k == 0:
-        # As CK: no key at all gives O = 0 and LSE = +inf.
         out.zero_()
         if return_lse:
             lse.fill_(float("inf"))
         return res
-    # Imported here, not at module level, so a FlyDSL API change that breaks this
-    # kernel does not also break importing the other FlyDSL attention paths.
+
     from .kernels.batch_prefill_gfx950 import build_batch_prefill
     from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
-    # CK's batch prefill switch: fewer 128-row blocks than 80% of the CUs fall back to
-    # 64-row tiles. At head_dim 256 a 128-row workgroup needs 290 registers, and 64 rows
-    # is faster on every measured shape.
+    # Keep the existing power-of-two LDS layout. Only Q needs padding:
+    # DMA duplicates a valid K chunk opposite the zero Q tail. V stores
+    # are bounded by dv. Never materialize a padded copy of the KV pool.
+    head_dim = next(d for d in (64, 128, 256) if d >= max(dq, dv))
+    if dq != head_dim:
+        q = F.pad(q, (0, head_dim - dq))
+
+    def aligned(t, width):
+        return (
+            t.stride(-1) == 1
+            and t.data_ptr() % (width * t.element_size()) == 0
+            and all(s % width == 0 and s <= _INT32_MAX for s in t.stride()[:-1])
+        )
+
+    if not aligned(q, vec):
+        q = q.clone(memory_format=torch.contiguous_format)
+    if not aligned(q, vec) or any(
+        t.stride(-1) != 1 or max(t.stride()) > _INT32_MAX for t in (k, v)
+    ):
+        return None
+    dest = (
+        out
+        if aligned(out, 4)
+        else torch.empty_like(out, memory_format=torch.contiguous_format)
+    )
+    if not aligned(dest, 4):
+        return None
+
+    def kv_strides(t):
+        if vectorized:
+            return t.stride(0), t.stride(2), t.stride(1)
+        if t.dim() == 3:
+            return t.stride(0), 0, t.stride(1)
+        return t.stride()[:3]
+
     blocks_128 = batch * num_heads * ((max_seqlen_q + 127) // 128)
     small = blocks_128 < 0.8 * get_cu_num_device(q.device.index)
     block_m = 128 if head_dim <= 128 and not small else 64
-    # fp8 at head dim >= 128 takes 128-key tiles: at 64 rows they let it use the 16x16x128
-    # f8f6f4 MFMA, 20-27% faster than the 16x16x32 fp8 one.
     block_n = 128 if fp8 and head_dim >= 128 else block_m
     exe = build_batch_prefill(
         num_heads,
@@ -1221,36 +1303,71 @@ def flydsl_mha_batch_prefill(
         block_n,
         bool(return_lse),
         softcap,
+        dq=dq,
+        dv=dv,
+        vectorized=vectorized,
+        k_inner=k.stride(3) if vectorized else 0,
+        v_inner=v.stride(3) if vectorized else 0,
+        kv_dma=aligned(k, vec) and aligned(v, vec),
+        vllm=vllm,
+        blockscale=blockscale,
+        left=left,
+        right=right,
+        sink_size=int(sink_size),
+        has_sink=sink_ptr is not None,
+        alibi=alibi_slopes is not None,
+        softsign=softsign,
+        dropout_p=float(dropout_p),
+        store_rand=rand is not None and dropout_p > 0,
     )
-    # Unread pointers (the page-1 kernel's last-page lengths, the LSE without
-    # return_lse, the descales without fp8) take any pointer.
-    last = kv_last_page_lens if page_size > 1 else kv_indptr
+    # Unused pointer slots take a valid device pointer. Every tensor argument
+    # is passed as a raw pointer. All layout and feature modes key the factory.
+    if blockscale:
+        k_descale = kv_block_descale.contiguous()
+    if sink_ptr is not None:
+        sink_ptr = sink_ptr.to(torch.float32).contiguous()
+    if alibi_slopes is not None:
+        alibi_slopes = alibi_slopes.contiguous()
+    seed = q.new_empty((1,), dtype=torch.int64).random_() if dropout_p else None
+
+    def ptr(t):
+        return ptr_arg(t if t is not None else dest)
+
     _run_compiled(
         exe,
-        ptr_arg(q),
-        ptr_arg(k),
-        ptr_arg(v),
-        ptr_arg(out),
-        ptr_arg(cu_seqlens_q),
-        ptr_arg(kv_indptr),
-        ptr_arg(kv_page_indices),
-        ptr_arg(last),
+        ptr(q),
+        ptr(k),
+        ptr(v),
+        ptr(dest),
+        ptr(cu_seqlens_q),
+        ptr(None if vllm else kv_indptr),
+        ptr(indices),
+        ptr(lengths if vllm or page_size > 1 else None),
         q.stride(0),
         q.stride(1),
-        *k_strides,
-        *v_strides,
-        out.stride(0),
-        out.stride(1),
+        *kv_strides(k),
+        *kv_strides(v),
+        dest.stride(0),
+        dest.stride(1),
         (max_seqlen_q + block_m - 1) // block_m,
-        ptr_arg(lse if return_lse else out),
+        ptr(lse),
         total_q,
-        *(ptr_arg(d if fp8 else out) for d in descales),
+        ptr(q_descale),
+        ptr(k_descale),
+        ptr(v_descale),
+        indices.stride(0) if vllm else 0,
+        ptr(sink_ptr),
+        ptr(alibi_slopes),
+        num_heads if alibi_slopes is not None and alibi_slopes.dim() == 2 else 0,
+        ptr(seed),
+        ptr(rand),
+        max_seqlen_k,
         batch,
         current_stream_arg(q.device),
-        # Every tensor goes in as a raw pointer and the build is keyed by its constexprs;
-        # only the device is left for the compiled handle.
         specialization_key=q.device.index,
     )
+    if dest is not out:
+        out.copy_(dest)
     return res
 
 

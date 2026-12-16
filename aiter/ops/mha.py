@@ -5023,11 +5023,13 @@ def mha_batch_prefill_func(
     else:
         if k.size(-1) != head_size_q_og:
             raise ValueError("K linear layout does not match Q head size")
-        if k.size(1) != v.size(1) or k.size(2) != v.size(2):
-            raise ValueError("K/V linear layout must match page size and head count")
+        if k.shape[:-1] != v.shape[:-1]:
+            raise ValueError(
+                "K/V linear layout must match page count, page size and head count"
+            )
     if k.stride(-1) != 1 or v.stride(-1) != 1:
         raise ValueError("Batch prefill requires K/V with contiguous last dimension")
-    if _FLYDSL_AVAILABLE and is_linear:
+    if _FLYDSL_AVAILABLE:
         from .flydsl.fmha_kernels import flydsl_mha_batch_prefill
 
         _flydsl_result = flydsl_mha_batch_prefill(
@@ -5128,7 +5130,7 @@ def mha_paged_fwd_prefill(
     Routes to the gfx1250 FlyDSL kernel when it can serve the configuration, and falls
     back to ``mha_batch_prefill_func`` (gfx950 FlyDSL, ASM or CK) otherwise. A separate
     entry rather than part of ``mha_batch_prefill_func``'s gfx950 hook: that signature
-    carries CK-only options (kv_block_descale, logits_soft_cap, the vLLM 2-D block_table)
+    carries options (kv_block_descale, logits_soft_cap, the vLLM 2-D block_table)
     that the gfx1250 path does not implement.
     """
     if _FLYDSL_AVAILABLE and (len(window_size) < 3 or window_size[2] == 0):
