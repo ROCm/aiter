@@ -178,9 +178,28 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
                 normalized = fx.Vector(results[chunk]) * inverse
                 fx.add_offset(fx.get_iter(output), base + chunk * 16).store(normalized.to(fx.BFloat16))
         else:
-            target = ((token * heads + head) * splits + split) * (width + 4) + half * 8
-            for chunk in range_constexpr(chunks):
-                fx.add_offset(fx.get_iter(partials), target + chunk * 16).store(fx.Vector(results[chunk]))
+            if fx.const_expr(vector_merge and pipeline):
+                wave = thread // 32
+                write_row = wave * 16 + lane % 16
+                for phase in range_constexpr(2):
+                    fx.gpu.barrier()
+                    for chunk in range_constexpr(chunks // 2):
+                        column = chunk * 16 + half * 8
+                        address = write_row * pitch + column * 2
+                        numerator = fx.Vector(results[phase * (chunks // 2) + chunk])
+                        fx.add_offset(fx.get_iter(tile), address).store(numerator.bitcast(fx.BFloat16))
+                    fx.gpu.barrier()
+                    for local_head in range_constexpr(16):
+                        read_row = wave * 16 + local_head
+                        address = read_row * pitch + lane * 16
+                        bits = fx.add_offset(fx.get_iter(tile), address).load(T.vec(16, T.bf16))
+                        target = ((token * heads + read_row) * splits + split) * (width + 4)
+                        offset = target + phase * (width // 2) + lane * 8
+                        fx.add_offset(fx.get_iter(partials), offset).store(fx.Vector(bits).bitcast(fx.Float32))
+            else:
+                target = ((token * heads + head) * splits + split) * (width + 4) + half * 8
+                for chunk in range_constexpr(chunks):
+                    fx.add_offset(fx.get_iter(partials), target + chunk * 16).store(fx.Vector(results[chunk]))
             if half == 0:
                 maximum = fx.Float32(results[chunks])
                 partials[token, head, split, width] = maximum / log2e if use_exp2 else maximum
