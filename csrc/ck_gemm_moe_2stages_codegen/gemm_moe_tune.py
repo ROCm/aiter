@@ -509,13 +509,14 @@ def _is_a8w4_g942(q_type, q_dtype_a, q_dtype_w) -> bool:
 
 def _a16w_sorted_cos(ref, res, msg="", printLog=True):
     """compare_fn for a16w-mix stage1/stage2 in SORTED layout: ref is the sorted bf16
-    reference ([max_sorted, inter], padding rows all-zero), res the kernel's sorted
-    output. Cosine-diff over the valid (non-zero-ref) rows only. Same semantics as
-    cosine_diff_compare (0 == exact); avoids the gather/re-sort that would otherwise
-    pollute the kernel's tuned latency.
+    reference ([max_sorted, inter], padding rows NaN), res the kernel's sorted
+    output. Cosine-diff over the routed rows only, including routes whose
+    reference is all zero. Same semantics as cosine_diff_compare (0 == exact);
+    avoids the gather/re-sort that would otherwise pollute the kernel's tuned
+    latency.
     """
     n = ref.shape[0]
-    valid = (ref.abs().sum(dim=1) > 0).nonzero(as_tuple=True)[0]
+    valid = (~torch.isnan(ref.float()).all(dim=1)).nonzero(as_tuple=True)[0]
     if valid.numel() == 0:
         return 1.0
     ref_rows = ref[valid].double()
@@ -2062,6 +2063,7 @@ class FmoeTuner(TunerCommon):
             inter_dim=inter_dim,
             bm_s1=blockM,
             max_sorted=sorted_ids.numel(),
+            mark_padding=True,
         )
 
     @staticmethod

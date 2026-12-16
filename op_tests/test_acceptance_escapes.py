@@ -18,7 +18,8 @@ Two escapes are covered, one per acceptance mechanism:
 * ``test_dropped_rows_pass_the_tuner_cosine_gate`` -- the tuner's whole-tensor
   score dilutes a defect confined to a few rows.
 
-CPU only. No kernels, no GPU, no build.
+CPU only. No kernels, no GPU, no build. The a16w comparator test imports the
+MoE tuner, which needs a built aiter, and skips where it cannot be imported.
 """
 
 import os
@@ -219,6 +220,74 @@ def test_rowwise_metric_checks_valid_zero_routes_and_ignores_padding():
     dropped = out.clone()
     dropped[1] = 0.0
     assert score(ref, dropped) == 1.0
+
+
+# Run in a child process: importing the tuner needs a GPU and sets torch's
+# default device for the rest of the process.
+_A16W_SORTED_CASE = """
+import sys
+import torch
+
+sys.path.insert(0, "csrc/ck_gemm_moe_2stages_codegen")
+try:
+    import gemm_moe_tune as tune
+    import mxfp4_v2_tune_utils as v2
+except (ImportError, OSError, RuntimeError) as exc:
+    print(f"SKIP {exc}")
+    sys.exit(0)
+torch.set_default_device("cpu")
+
+# Two tokens, topk=1, one route each, then two padding rows (token id 2).
+token = 2
+ref = v2.v2_stage1_sorted_ref(
+    torch.tensor([[[0.0, 0.0]], [[1.0, 1.0]]]),
+    torch.tensor([[0], [1]]),
+    torch.tensor([0, 1, token, token], dtype=torch.int32),
+    torch.tensor([0, 1, 1, 1], dtype=torch.int32),
+    4,
+    token=token,
+    inter_dim=2,
+    bm_s1=1,
+    max_sorted=4,
+    mark_padding=True,
+)
+out = torch.nan_to_num(ref, nan=7.0)  # whatever the kernel leaves in padding
+corrupted = out.clone()
+corrupted[0] = 7.0
+dropped = out.clone()
+dropped[1] = 0.0
+for res in (out, corrupted, dropped):
+    print("SCORE", tune._a16w_sorted_cos(ref, res, printLog=False))
+"""
+
+
+def test_a16w_sorted_compare_checks_valid_zero_routes_and_ignores_padding():
+    """The a16w sorted stage-1 comparator scores a routed row whose reference
+    is all zero, and ignores padding.
+
+    It used to treat every all-zero reference row as padding, so a kernel that
+    wrote [7, 7] into a valid zero route scored 0.0. The reference now marks
+    rows without a route NaN, from the sorting metadata.
+    """
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [sys.executable, "-c", _A16W_SORTED_CASE],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    lines = proc.stdout.splitlines()
+    skip = [line for line in lines if line.startswith("SKIP ")]
+    if skip:
+        print(f"skip  a16w sorted compare: tuner not importable ({skip[0][5:]})")
+        return
+    scores = [float(line.split()[1]) for line in lines if line.startswith("SCORE ")]
+    # clean, corrupted valid zero route, dropped nonzero route
+    assert scores == [0.0, 1.0, 1.0], scores
 
 
 def test_rowwise_metric_scores_low_magnitude_rows():

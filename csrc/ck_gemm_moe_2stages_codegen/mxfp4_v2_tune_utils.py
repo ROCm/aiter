@@ -600,12 +600,29 @@ def populate_baseline_v2_intermediate(
 
 
 def v2_stage1_sorted_ref(
-    ref1, topk_ids, sti, sei, n, *, token, inter_dim, bm_s1, max_sorted
+    ref1,
+    topk_ids,
+    sti,
+    sei,
+    n,
+    *,
+    token,
+    inter_dim,
+    bm_s1,
+    max_sorted,
+    mark_padding=False,
 ):
     """把 torch ref1 [token,topk,inter] gather 成 v2 sorted-stream 顺序 [max_sorted,inter]
     bf16 参考; 无效/pad 行为 0。gather 规则同 _v2_group_cosine:
-    tok = sti & 0xFFFFFF, e = sei[row//bm_s1], slot = where(topk_ids[tok]==e)."""
-    out = torch.zeros((max_sorted, inter_dim), dtype=torch.bfloat16, device=ref1.device)
+    tok = sti & 0xFFFFFF, e = sei[row//bm_s1], slot = where(topk_ids[tok]==e).
+    mark_padding=True fills rows without a route with NaN instead of 0, so a
+    real route whose reference is all zero stays distinguishable from padding."""
+    out = torch.full(
+        (max_sorted, inter_dim),
+        float("nan") if mark_padding else 0.0,
+        dtype=torch.bfloat16,
+        device=ref1.device,
+    )
     tok_of = sti[:n] & 0x00FFFFFF
     rows = (tok_of < token).nonzero(as_tuple=True)[0]
     for r in rows.tolist():
