@@ -16,20 +16,23 @@ independent of it. The fused ladder is ``FUSED_ONESHOT_LADDER`` in
 ``allreduce_policy``.
 
 ``split`` spreads each token row over that many workgroups, each owning a
-contiguous ``hidden/split`` slice; they join the row's sum of squares through
-one HBM exchange word (:func:`_xchg_join`). ``split=1`` is the
-one-workgroup-per-row build and compiles none of it.
+contiguous ``hidden/split`` slice. The workgroups join the row's sum of
+squares through HBM, one fp32 slot per wave (:func:`_xchg_join`).
+``split=1`` is the one-workgroup-per-row build and has no exchange.
 """
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import rocdl
+from flydsl.expr import const_expr, rocdl
 from flydsl.expr.typing import T
 
 from ...allreduce_policy import SUPPORTED_ATOMS, SUPPORTED_SPLITS
 from .quick_allreduce_fusions import (
     ATOM_ELEMS,
-    XCHG_LINE_BYTES,
+    XCHG_MAX_WRITERS,
+    XCHG_PARITIES,
+    XCHG_SLOT_BYTES,
+    XCHG_SLOT_STRIDE,
     make_wave_partials,
     pack_bf16,
     padded_row_block,
@@ -44,10 +47,12 @@ from .quick_allreduce_fusions import (
     rstd_from_total,
     scale_by_weight,
     wave_reduce_add,
-    xchg_arrivals,
-    xchg_clamp_units,
-    xchg_contribution,
-    xchg_total,
+    xchg_check_writers,
+    xchg_group_bytes,
+    xchg_slot_epoch,
+    xchg_slot_partial,
+    xchg_slot_word,
+    xchg_sum,
 )
 from .transport import WAVE, _global_ptr
 
@@ -91,7 +96,7 @@ def fused_split_options(hidden: int) -> tuple[tuple[int, int, int], ...]:
 
     ``split == 1`` is the unsplit build, i.e. ``fused_block_options``. A split
     build needs each ``hidden/split`` slice to be a whole-wave row geometry, and
-    ``split * waves`` exchange writers to fit the word's arrival count.
+    at most one exchange writer (``split * waves``) per lane of a wave.
     """
     hidden = int(hidden)
     opts = []
@@ -99,11 +104,8 @@ def fused_split_options(hidden: int) -> tuple[tuple[int, int, int], ...]:
         if hidden % split:
             continue
         for block, atoms in fused_block_options(hidden // split):
-            if split > 1:
-                try:
-                    xchg_clamp_units(split * (block // WAVE))
-                except ValueError:
-                    continue
+            if split > 1 and split * (block // WAVE) > XCHG_MAX_WRITERS:
+                continue
             opts.append((split, block, atoms))
     return tuple(opts)
 
@@ -141,51 +143,51 @@ class _LdsWindow:
         self.base[self.offset + i] = value
 
 
-@flyc.jit
-def _xchg_join(word, wave_sum, prev_same, n_writers, tid):
-    """Join this wave's sum of squares with every other wave of the row.
+def _slot_ptr(slots, writer):
+    """Global pointer to slot *writer* of the row group whose slots start at
+    *slots*."""
+    return _global_ptr(
+        slots + fx.Int64(writer) * fx.Int64(XCHG_SLOT_STRIDE), T.i64, XCHG_SLOT_BYTES
+    )
 
-    ``n_writers`` waves -- every wave of every slice of the row -- each add
-    their fixed-point sum of squares and an arrival to the row group's *word*
-    for this colour (``quick_allreduce_fusions.xchg_contribution``; a wave
-    whose partial is not finite or is out of range marks the word poisoned
-    instead, and the row's total decodes as NaN), with a relaxed
-    agent-scope 64-bit atomic whose result is left unused. Count and sum
-    move in one atomic op, so a wave that sees the count complete sees the sum
-    complete, and no fence orders anything. Integer addition is order-independent,
-    so every wave on every rank decodes the same bits whatever order the writers
-    arrived in.
 
-    The word rotates with the inbox colour, so the group's workgroups, which
-    run the same rows from the same colour, agree on it. It is never reset.
-    *prev_same* is its value when this colour last completed; this call is
-    done when ``cur - prev_same`` counts ``n_writers`` arrivals. That value
-    cannot be overtaken: before any wave can add to this colour's word again it
-    must pass the other two colours' exchanges, which need every wave's
-    contribution there, which each wave makes only after it has finished
-    reading this one.
-    """
-    if (tid & fx.Int32(WAVE - 1)) == fx.Int32(0):
-        fx.atomic_add(
-            word,
-            xchg_contribution(wave_sum, n_writers),
-            syncscope=rocdl.SyncScope.AgentOneAs,
-        )
-    # Every lane polls the same address: one request per wave.
-    cur = fx.generic_load(
-        word,
+def _load_slot(slots, writer):
+    return fx.generic_load(
+        _slot_ptr(slots, writer),
         dtype=fx.Int64,
         memory_order=fx.AtomicOrdering.Monotonic,
         syncscope=rocdl.SyncScope.AgentOneAs,
     )
-    while xchg_arrivals(cur - prev_same) != fx.Int64(n_writers):
-        cur = fx.generic_load(
-            word,
-            dtype=fx.Int64,
+
+
+@flyc.jit
+def _xchg_join(slots, wave_sum, epoch, writer, n_writers, tid):
+    """The row's total sum of squares, from this wave's *wave_sum* and the
+    partials of the other ``n_writers - 1`` waves of the row.
+
+    1. Lane 0 stores ``(epoch, wave_sum)`` to slot *writer* with one relaxed,
+       agent-scope 64-bit store (``quick_allreduce_fusions.xchg_slot_word``).
+       Epoch and value arrive together, so no fence is needed.
+    2. Lane ``l`` polls slot ``l`` until it holds *epoch*. Lanes past the last
+       writer poll the last slot; the request is shared, so this is free.
+    3. All lanes sum the partials in writer order (``xchg_sum``), so every wave
+       on every rank gets the same bits.
+    """
+    lane = tid & fx.Int32(WAVE - 1)
+    if lane == fx.Int32(0):
+        fx.generic_store(
+            _slot_ptr(slots, writer),
+            xchg_slot_word(wave_sum, epoch),
             memory_order=fx.AtomicOrdering.Monotonic,
             syncscope=rocdl.SyncScope.AgentOneAs,
         )
-    return xchg_total(cur - prev_same), cur
+    src = lane
+    if const_expr(n_writers < WAVE):
+        src = (lane < fx.Int32(n_writers)).select(lane, fx.Int32(n_writers - 1))
+    word = _load_slot(slots, src)
+    while xchg_slot_epoch(word) != epoch:
+        word = _load_slot(slots, src)
+    return xchg_sum(xchg_slot_partial(word), n_writers)
 
 
 # -- the epilogue -------------------------------------------------------------
@@ -255,18 +257,18 @@ class OneShotRMSNormEpilogue:
         self.row_stride_i32 = hidden // split // 2
         self.n_colors = n_colors
         self.n_waves = self.block // WAVE
-        # Split build: every wave of every slice of a row contributes one
-        # partial to the row group's exchange word. Raises if the arrival count
-        # overflows.
+        # Split build: each wave of each slice of a row is one writer with
+        # its own slot. Raise if one wave cannot poll all slots.
         self.n_writers = split * self.n_waves
         if split > 1:
-            xchg_clamp_units(self.n_writers)
+            xchg_check_writers(self.n_writers)
         # Row groups: ``split`` consecutive workgroups share one row.
         self.n_groups = grid // split
-        # Exchange state, split builds only: one word per (colour, group), each
-        # on its own line, then each workgroup's last-complete word per colour.
-        self.xchg_prev_off = n_colors * self.n_groups * XCHG_LINE_BYTES
-        self.xchg_bytes = self.xchg_prev_off + grid * n_colors * 8 if split > 1 else 0
+        # Exchange state (split builds only): the slots of each (parity,
+        # group), one cache line per slot, then one epoch per workgroup.
+        self.xchg_group_bytes = xchg_group_bytes(self.n_writers) if split > 1 else 0
+        self.xchg_epoch_off = XCHG_PARITIES * self.n_groups * self.xchg_group_bytes
+        self.xchg_bytes = self.xchg_epoch_off + grid * 4 if split > 1 else 0
         # Per-wave partials for the block-wide sum of squares, one set per
         # colour. A split build has no LDS at all: its waves reduce through HBM.
         #
@@ -318,12 +320,9 @@ class OneShotRMSNormEpilogue:
         w_ptr,
         eps,
         xchg_ptr,
-        wrap,
     ):
-        """*wrap* is the schedule's colour rotation, ``color mod n_colors``."""
         return _BoundOneShotRMSNorm(
             self,
-            wrap=wrap,
             tid=tid,
             bid=bid,
             io=io,
@@ -341,7 +340,6 @@ class _BoundOneShotRMSNorm:
         self,
         epi,
         *,
-        wrap,
         tid,
         bid,
         io,
@@ -353,7 +351,6 @@ class _BoundOneShotRMSNorm:
         xchg_ptr,
     ):
         self.epi = epi
-        self.wrap = wrap
         self.tid = tid
         self.bid = bid
         self.io = io
@@ -384,6 +381,9 @@ class _BoundOneShotRMSNorm:
             # for every 0 <= part < split.
             self.group = bid // fx.Int32(epi.split)
             part = bid % fx.Int32(epi.split)
+            # This wave's slot index. Slots follow the row order of the waves,
+            # which is also the summation order.
+            self.writer = part * fx.Int32(epi.n_waves) + tid // fx.Int32(WAVE)
             # The gain is one row shared by every token, so it is read once
             # here rather than once per token -- a split build reads its slice.
             self.w_atoms = io.load_tile(w_buf, part)
@@ -395,9 +395,15 @@ class _BoundOneShotRMSNorm:
                 # fresh LDS symbol per trace-time visit.
                 self.sq_lds = fx.SharedAllocator().allocate(epi._shared).peek().wave.ptr
 
-    def _prev_word(self, slot):
-        """This workgroup's persisted exchange word for colour *slot*."""
-        return _global_ptr(self.prev_base + fx.Int64(slot) * fx.Int64(8), T.i64, 8)
+    def _epoch_ptr(self):
+        """Pointer to this workgroup's persisted exchange epoch."""
+        return _global_ptr(
+            self.xchg_ptr
+            + fx.Int64(self.epi.xchg_epoch_off)
+            + fx.Int64(self.bid) * fx.Int64(4),
+            T.i32,
+            4,
+        )
 
     def prefetch(self, tile):
         """The residual atoms of *tile*.
@@ -409,26 +415,13 @@ class _BoundOneShotRMSNorm:
         return self.io.load_tile(self.res_in_buf, tile)
 
     def init_state(self, color):
-        """Loop-carried state the tiles thread through: a split build's
-        exchange word as each colour last completed it -- ``prev_0`` for the
-        coming row's colour, ``prev_1`` and ``prev_2`` for the two after it --
-        persisted per workgroup across launches. Empty otherwise."""
+        """Loop-carried state of the tile loop. Split build: the last
+        exchange epoch this workgroup completed, persisted across launches.
+        All workgroups of a row group run the same number of rows, so their
+        epochs stay equal. Unsplit build: empty."""
         if self.epi.split == 1:
             return ()
-        self.prev_base = (
-            self.xchg_ptr
-            + fx.Int64(self.epi.xchg_prev_off)
-            + fx.Int64(self.bid) * fx.Int64(self.epi.n_colors * 8)
-        )
-        return (
-            fx.generic_load(self._prev_word(color), dtype=fx.Int64),
-            fx.generic_load(
-                self._prev_word(self.wrap(color + fx.Int32(1))), dtype=fx.Int64
-            ),
-            fx.generic_load(
-                self._prev_word(self.wrap(color + fx.Int32(2))), dtype=fx.Int64
-            ),
-        )
+        return (fx.generic_load(self._epoch_ptr(), dtype=fx.Int32),)
 
     def finish(self, tile, color, accs, x_atoms, state):
         """bf16 round-trip, residual add, RMSNorm, on the reduced *accs*.
@@ -446,16 +439,16 @@ class _BoundOneShotRMSNorm:
             # The row spans ``split`` workgroups: reduce this wave's share,
             # then join the rest through HBM. 1/hidden is the whole row's.
             wave_sum = wave_reduce_add(rms_local_sumsq([accs]))[0]
-            word = _global_ptr(
-                self.xchg_ptr
-                + fx.Int64(color * fx.Int32(epi.n_groups) + self.group)
-                * fx.Int64(XCHG_LINE_BYTES),
-                T.i64,
-                8,
+            epoch = state[0] + fx.Int32(1)
+            slots = self.xchg_ptr + fx.Int64(
+                (epoch & fx.Int32(XCHG_PARITIES - 1)) * fx.Int32(epi.n_groups)
+                + self.group
+            ) * fx.Int64(epi.xchg_group_bytes)
+            total = _xchg_join(
+                slots, wave_sum, epoch, self.writer, epi.n_writers, self.tid
             )
-            total, done = _xchg_join(word, wave_sum, state[0], epi.n_writers, self.tid)
             rstd = rstd_from_total(total, self.eps, epi.hidden)
-            state = (state[1], state[2], done)
+            state = (epoch,)
         else:
             # One block covers one row, so there is a single row to reduce.
             lds = None
@@ -471,16 +464,14 @@ class _BoundOneShotRMSNorm:
         return state
 
     def persist(self, color, state):
-        """Called by one thread after the last tile: save the exchange words.
+        """Save the exchange epoch. One thread calls this after the last tile.
 
-        Every wave decoded the same completed words, so any one thread's copy
-        is the workgroup's.
+        All waves of the workgroup count the same rows, so any thread's copy
+        is correct.
         """
         if self.epi.split == 1:
             return
-        fx.generic_store(self._prev_word(color), state[0])
-        fx.generic_store(self._prev_word(self.wrap(color + fx.Int32(1))), state[1])
-        fx.generic_store(self._prev_word(self.wrap(color + fx.Int32(2))), state[2])
+        fx.generic_store(self._epoch_ptr(), state[0])
 
 
 __all__ = [

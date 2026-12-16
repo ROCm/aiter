@@ -622,10 +622,12 @@ class OneShotAllReduceRMSNorm:
             return True
         return bool(fused_padded_block_options(hidden))
 
-    def pads_hidden(self, hidden: int) -> int:
-        """``h_pad`` this width would run at, or hidden dim when it needs no padding."""
-        first = self._ladder(hidden)[0]
-        return self._geom_for(int(hidden), first.atoms, first.split)[1]
+    def pads_hidden(self, hidden: int, nbytes: int | None = None) -> int:
+        """``h_pad`` of the build that runs a payload of *nbytes* (without
+        *nbytes*: the first rung's), or hidden dim if unpadded."""
+        ladder = self._ladder(hidden)
+        rung = ladder[0] if nbytes is None else select_rung(ladder, int(nbytes))
+        return self._geom_for(int(hidden), rung.atoms, rung.split)[1]
 
     # -- launch --------------------------------------------------------------
 

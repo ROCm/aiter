@@ -315,36 +315,30 @@ handed it the whole tile, so `atoms_per_row` may be any divisor of the tile's 8
 atoms. The ring normalizes chunk by chunk, so its row still has
 to fit one rank's `8 / world_size` atoms.
 
-A split row (one token row over several workgroups; opt-in with
-`AITER_FLY_AR_FUSED_SPLIT=1`) joins its sum of squares
-through an integer atomic in HBM, so that every rank decodes the same bits. The
-sum is therefore a fixed-point number, not an fp32 one:
+A rung of a width's own mesh ladder can set `block`
+(`FusedTwoShotRung.block`), the workgroup width of that rung. The rung uses
+the width's native geometry at that block, or pads the row (`h_pad`) if there
+is none. A narrow block gives more tiles per payload at the cost of padding
+bytes. This helps small payloads on widths whose only native block is wide
+(7168: block 896, 5120: block 640, 8 rows per tile), where few workgroups
+run. Large payloads fill the GPU anyway, so they keep the native geometry. An
+MXFP4 build never pads, so it keeps the width's own geometry.
 
-* Resolution is 2**-22 per wave partial. Rows with a tiny RMS (about 1e-3, where
-  `eps` dominates) can differ from the unsplit build in a bf16 ulp on a small
-  share of lanes (under 1%). Ranks still agree bit for bit.
-* A wave partial that is not finite, or too large for the fixed point, makes the
-  row's `out` NaN.
-* Range: a wave of `512 * atoms` elements poisons its row when its sum of
-  squares reaches the limit below. `out` of that row is then NaN on every
-  rank. `residual_out` and other rows are not affected, and the unsplit build
-  has no limit. The limit falls with the writer count `n = hidden / (512 *
-  atoms)`:
+A split row (one token row over several workgroups, from a `split` rung of
+the one-shot ladder) joins its sum of squares through HBM:
 
-  | `n` | wave sum of squares | single element | first bf16 that poisons |
-  |---:|---:|---:|---:|
-  | 2-3 | 2**29 | 23170.5 | 23296 |
-  | 4-7 | 2**28 | 16384 | 16384 |
-  | 8-15 | 2**27 | 11585.2 | 11648 |
-  | 16-31 | 2**26 | 8192 | 8192 |
-
-  The element is a value of `residual_out`. Other elements of the wave lower
-  its limit. Leave `AITER_FLY_AR_FUSED_SPLIT` off where a row can reach these
-  values. `test_one_shot_allreduce_rmsnorm_split_poison` checks each boundary
-  to the bf16 step.
-* A split row takes at most 31 writers (5-bit arrival and poison counts), so
-  hidden is limited to about 15.9k at `atoms=1` and 31.7k at `atoms=2`. A wider
-  one has no split build and runs unsplit.
+* Each wave of each slice stores its fp32 partial, tagged with an epoch, to
+  its own slot (one cache line per slot, so writers do not contend).
+* Each wave waits for all slots of the row, then sums them in writer order.
+  The order is fixed, so all ranks get the same bits.
+* The unsplit build sums its waves in the same order. With one atom per
+  thread, a split row's `out` is therefore bit-identical to the unsplit
+  build's, NaN and Inf included
+  (`test_one_shot_allreduce_rmsnorm_split_exchange`). With more atoms per
+  thread the waves hold different elements, and `out` can differ in the last
+  ulp.
+* A row has at most 64 writers (one per lane of the polling wave). This limits
+  hidden to 32k at `atoms=1` and 64k at `atoms=2`. A wider row runs unsplit.
 
 `CudaCommunicator.fused_allreduce_rmsnorm` uses the fused kernels with the
 same split as the plain all-reduce:
@@ -574,7 +568,6 @@ overrides included.
 | Variable | Effect |
 |---|---|
 | `AITER_FLY_AR_FUSED_HIDDENS` | Comma-separated hidden sizes to build at startup, for example `4096,7168`. It does not limit the widths: other supported widths are still built on first use outside a graph capture. |
-| `AITER_FLY_AR_FUSED_SPLIT` | `1` lets the fused one-shot split a token row over several workgroups, where its ladder has a split rung. Not set (the default): every rung runs unsplit. Set it the same on every rank. |
 | `AITER_FLY_AR_FUSED_LADDERS` | Path to a ladder file to read instead of `aiter/ops/flydsl/configs/comm/fused_allreduce_ladders.json`. Read once at import; a malformed file raises `ValueError` naming the bad entry. Set it to the same file on every rank, or the fused path declines. |
 | `AITER_FLY_AR_FUSED_ONESHOT_MIN_BYTES` | The minimum of the fused one-shot window. |
 | `AITER_FLY_AR_FUSED_ONESHOT_MAX_BYTES` | The maximum of the fused one-shot window. |

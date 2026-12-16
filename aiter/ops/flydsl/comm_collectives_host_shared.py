@@ -163,10 +163,10 @@ class _StEngine:
         # every mode -- no cross-GPU visibility question, and it is a few
         # KiB.
         #
-        # A split fused one-shot's exchange words and per-workgroup ``prev``
-        # values follow, line-aligned after the colours. Like them, only this
-        # rank's own kernel touches it; ``alloc`` zeroes it, and zero words with
-        # zero ``prev`` are a consistent start.
+        # A split fused one-shot adds its exchange slots and per-workgroup
+        # epochs after the colours, line-aligned. Only this rank's kernel uses
+        # them. ``alloc`` zeroes them; zero slots and zero epochs are a valid
+        # start.
         xchg_bytes = int(self.spec.get("xchg_bytes", 0))
         xchg_off = (peer_bytes + color_bytes + 127) // 128 * 128
         meta_bytes = xchg_off + xchg_bytes if xchg_bytes else peer_bytes + color_bytes

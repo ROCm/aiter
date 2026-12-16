@@ -96,7 +96,7 @@ class _FakeFusedEngine(_FakeEngine):
     def supports_hidden(self, hidden):
         return True
 
-    def pads_hidden(self, hidden):
+    def pads_hidden(self, hidden, nbytes=None):
         return hidden
 
     def preload(self, hidden, *, payload_range=None):

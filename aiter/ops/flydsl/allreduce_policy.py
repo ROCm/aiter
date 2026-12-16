@@ -565,6 +565,14 @@ class FusedTwoShotRung:
     ``min_bytes``. Without ``block``: a fused build sizes
     its workgroup to the token row (``FUSED_QR_ROW_ATOMS``).
 
+    ``block`` (mesh rungs of per-width ladders only) sets the workgroup width
+    of this rung. The rung uses the width's native geometry at that block, or
+    pads the row (``h_pad``, least padding first) if there is none. A narrow
+    block gives more tiles per payload at the cost of padding bytes: this helps
+    small payloads on widths whose only native block is wide (7168: block 896,
+    8 rows per tile). An MXFP4 build never pads, so it keeps the width's own
+    geometry.
+
     ``low_latency`` picks the mesh's low-latency build: the residual is loaded
     ahead of the exchanges, and two workgroups per CU stay resident instead of
     one, so ``grid_cap`` may go up to twice the CU count. It needs
@@ -582,6 +590,7 @@ class FusedTwoShotRung:
     low_latency: bool = False
     handshake: str = "flag"
     knobs: MeshKnobs = DEFAULT_MESH_KNOBS
+    block: int | None = None
 
     def __post_init__(self) -> None:
         self.knobs.check(
@@ -1783,11 +1792,21 @@ def _check_oneshot_rung(rung: FusedOneShotRung, where: str) -> None:
         )
 
 
+#: Workgroup width of the low-latency mesh build (``transport.BLOCK``).
+LOW_LATENCY_BLOCK = 256
+
+
 def _two_shot_check(
-    super_tiles, *, low_latency: bool, by_handshake=None, knobs: bool = False
+    super_tiles,
+    *,
+    low_latency: bool,
+    by_handshake=None,
+    knobs: bool = False,
+    block: bool = False,
 ):
     """The rung check of a fused family. *by_handshake*, if given, maps a
-    handshake to the super-tiles legal on it, and replaces *super_tiles*."""
+    handshake to the super-tiles legal on it, and replaces *super_tiles*.
+    *block*: whether the family's rungs may set ``block``."""
 
     def check(rung: FusedTwoShotRung, where: str) -> None:
         legal = super_tiles if by_handshake is None else by_handshake(rung.handshake)
@@ -1811,6 +1830,23 @@ def _two_shot_check(
                 f"{where}.handshake: must be one of {HANDSHAKES}, got "
                 f"{rung.handshake!r}"
             )
+        if rung.block is not None:
+            if not block:
+                raise ValueError(f"{where}.block: only a mesh rung takes a block")
+            if (
+                not _is_int(rung.block)
+                or rung.block % BLOCK_ALIGN
+                or not 0 < rung.block <= MAX_BLOCK
+            ):
+                raise ValueError(
+                    f"{where}.block: must be a multiple of {BLOCK_ALIGN} up to "
+                    f"{MAX_BLOCK}, got {rung.block!r}"
+                )
+            if rung.low_latency and rung.block != LOW_LATENCY_BLOCK:
+                raise ValueError(
+                    f"{where}.block: a low-latency build is {LOW_LATENCY_BLOCK} "
+                    f"threads wide, got {rung.block}"
+                )
 
     return check
 
@@ -1825,6 +1861,7 @@ _FUSED_FAMILIES = {
             low_latency=True,
             by_handshake=mesh_super_tiles,
             knobs=True,
+            block=True,
         ),
     ),
     "ring": (FusedTwoShotRung, _two_shot_check(RING_SUPER_TILES, low_latency=False)),
@@ -1994,6 +2031,13 @@ def load_fused_ladders(path: str) -> FusedLadders:
                         "has not been measured on other links, where it ran "
                         "slower than the default"
                     )
+                if hidden is None and any(
+                    getattr(r, "block", None) is not None for r in rungs
+                ):
+                    raise ValueError(
+                        f"{ew}: the default ladder runs at every width, so its "
+                        "rungs take no block"
+                    )
                 if family == "oneshot" and hidden is None:
                     splits = sorted({r.split for r in rungs} - {1})
                     if splits:
@@ -2080,18 +2124,11 @@ def fused_oneshot_ladder(
 ) -> tuple[FusedOneShotRung, ...]:
     """The fused one-shot rungs for *(arch, link, world_size)* at *hidden*:
     the width's own ladder, or the default one. *arch* defaults to this host's.
-
-    A split rung (``split > 1``) is returned as the same rung unsplit unless
-    ``AITER_FLY_AR_FUSED_SPLIT=1`` (``fused_split_enabled``): its atoms, grid cap
-    and fanout stay, so the unsplit build is the rung's own geometry with the
-    whole row on one workgroup.
-    """
-    rungs = _fused_ladder(
+    A rung with ``split > 1`` spreads each token row over that many
+    workgroups."""
+    return _fused_ladder(
         FUSED_ONESHOT_LADDER, "fused one-shot", arch, link, world_size, hidden
     )
-    if fused_split_enabled():
-        return rungs
-    return tuple(dataclasses.replace(r, split=1) for r in rungs)
 
 
 def fused_mesh_st_ladder(
@@ -2210,16 +2247,6 @@ FUSED_HIDDENS_ENV = "AITER_FLY_AR_FUSED_HIDDENS"
 
 # The prefix of the fused window overrides, ``<prefix>_<ALG>_{MIN,MAX}_BYTES``.
 FUSED_ENV_PREFIX = "AITER_FLY_AR_FUSED"
-
-# ``1`` lets the fused one-shot ladder split a token row over several
-# workgroups (its ``split`` rungs). Opt-in: unset, ``0`` and anything else run
-# every rung unsplit, one workgroup per row.
-FUSED_SPLIT_ENV = "AITER_FLY_AR_FUSED_SPLIT"
-
-
-def fused_split_enabled() -> bool:
-    """Whether ``AITER_FLY_AR_FUSED_SPLIT=1`` allows split fused one-shot rows."""
-    return os.environ.get(FUSED_SPLIT_ENV, "").strip() == "1"
 
 
 def fused_hiddens(extra: tuple[int, ...] = ()) -> tuple[int, ...]:

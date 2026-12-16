@@ -627,7 +627,7 @@ class FlyDSLAllReduceRMSNorm:
         if eng is None:
             return family or "fallback"
         got = f"{family}:{eng.variant(int(hidden), int(nbytes))}"
-        h_pad = eng.pads_hidden(int(hidden))
+        h_pad = eng.pads_hidden(int(hidden), int(nbytes))
         return got if h_pad == int(hidden) else f"{got}/pad{h_pad}"
 
     def prime(self, hidden: int) -> bool:
@@ -750,7 +750,10 @@ class FlyDSLAllReduceRMSNorm:
         # most widths have no build at all in a given family.
         if eng is None or not eng.supports_hidden(hidden):
             return False
-        if nbytes > fly_policy.PAD_MASK_MAX_BYTES and eng.pads_hidden(hidden) != hidden:
+        if (
+            nbytes > fly_policy.PAD_MASK_MAX_BYTES
+            and eng.pads_hidden(hidden, nbytes) != hidden
+        ):
             return False
         if (family, hidden) in self._failed or self._capture_blocked(family, hidden):
             return False

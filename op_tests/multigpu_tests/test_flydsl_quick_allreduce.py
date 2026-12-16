@@ -2775,10 +2775,9 @@ def _run_rank_fused(
             ).to(dtypes.bf16)
 
             nbytes = int(inp.numel()) * 2
-            num_tiles = max(1, -(-nbytes // eng._tile_bytes(hidden)))
-            cfg = eng._pick_cfg(hidden, nbytes, num_tiles)
-            block = eng._by_cfg[cfg][1]["block"]
-            handshake = eng._by_cfg[cfg][1]["handshake"]
+            cfg, _num_tiles = eng._pick_cfg(hidden, nbytes)
+            spec = eng._by_cfg[cfg][1]
+            block, handshake = spec["block"], spec["handshake"]
             row = {
                 "rank": rank,
                 "tokens": tokens,
@@ -2787,6 +2786,9 @@ def _run_rank_fused(
                 "inplace": inplace,
                 "variant": eng.variant(hidden, nbytes),
                 "block": block,
+                # HBM bytes of one tile at the rung's geometry. The super-tile
+                # choice depends on the tile count.
+                "tile_bytes": spec["hbm_tile_bytes"],
                 "low_latency": cfg[3],
                 "knobs": str(cfg[4]),
                 "handshake": handshake,
@@ -2820,7 +2822,7 @@ def _run_rank_fused(
             if (
                 unfused
                 and block in SUPPORTED_BLOCKS
-                and eng.pads_hidden(hidden) == hidden
+                and eng.pads_hidden(hidden, nbytes) == hidden
             ):
                 ar_q = torch.empty_like(inp)
                 _plain(block).allreduce(inp, ar_q)
@@ -2866,14 +2868,27 @@ def _run_rank_fused(
                 torch.cuda.synchronize()
                 ref_q, ref_s = aiter.per_1x32_f4_quant_hip(out_q, shuffle=True)
                 live = _live_scale_idx(tokens, hidden, device)
-                row["mxfp4_equal"] = (
-                    torch.equal(out_q, out)
-                    and torch.equal(res_out_q, res_out)
-                    and torch.equal(q, ref_q.view(torch.uint8))
-                    and torch.equal(
-                        q_s.flatten()[live], ref_s.view(torch.uint8).flatten()[live]
-                    )
+                quant_exact = torch.equal(q, ref_q.view(torch.uint8)) and torch.equal(
+                    q_s.flatten()[live], ref_s.view(torch.uint8).flatten()[live]
                 )
+                if eng.pads_hidden(hidden, nbytes, mxfp4=True) == eng.pads_hidden(
+                    hidden, nbytes
+                ):
+                    row["mxfp4_equal"] = (
+                        quant_exact
+                        and torch.equal(out_q, out)
+                        and torch.equal(res_out_q, res_out)
+                    )
+                else:
+                    # Padded rung (``FusedTwoShotRung.block``): the MXFP4 build
+                    # cannot pad and uses the width's own geometry. Its INT4
+                    # wire rounds differently from the bf16 call, so check only
+                    # that its quantization is exact and its out meets the
+                    # SQNR floor.
+                    row["mxfp4_equal"] = quant_exact and (
+                        _sqnr_db(out_q.to(torch.float32), out_ref.to(torch.float32))
+                        >= FUSED_SQNR_MIN_DB
+                    )
                 dist.barrier()
                 del out_q, res_out_q, res_in_q, q, q_s, ref_q, ref_s, live
 
@@ -3112,7 +3127,8 @@ def _fused_unfused_fails(rows: list[dict]) -> list[str]:
 def _fused_mxfp4_fails(rows: list[dict]) -> list[str]:
     return [
         f"rank {r['rank']}: the MXFP4 call differs from the bf16 call + "
-        "per_1x32_f4_quant_hip"
+        "per_1x32_f4_quant_hip (on a padded rung: its quantization, or its out "
+        "is below the SQNR floor)"
         for r in rows
         if r["mxfp4_equal"] is False
     ]
@@ -3235,14 +3251,16 @@ def _fused_threshold_cases(walk: list, algorithm: str, tp: int) -> list[fab.Fuse
         return []
     lo, hi = window.inclusive_range()
     out = []
+    bare = _bare_fused_engine(algorithm, tp)
     for hidden in sorted({c.hidden for c in walk}):
         ladder = _fused_ladder(algorithm, hidden, tp)
-        block, apr, _h_pad = _bare_fused_engine(algorithm, tp)._geom_for(hidden)
-        rows = 8 // apr
         ends = [r.min_bytes - 1 for r in ladder[1:]] + [None]
         for rung, end in zip(ladder, ends):
             if rung.super_tile == 1:
                 continue
+            # The rung's own row geometry (``FusedTwoShotRung.block``).
+            block, apr, _h_pad = bare._geom_for(hidden, rung.block)
+            rows = 8 // apr
             grid = _fused_rung_grid(
                 rung, ladder, world_size=tp, cu_count=cu_count, block=block
             )
@@ -3290,19 +3308,21 @@ def _fused_expected_st(
     *,
     live_bytes: int,
     block: int,
+    tile_bytes: int,
     world_size: int,
     batched: bool,
     cu_count: int,
     ladder: tuple,
 ) -> int:
     """Mirror of ``FlyQuickAllReduceRMSNorm._pick_cfg``: the super-tile the
-    fused engine runs *live_bytes* on at a width whose geometry gives *block*,
-    on the grid ``_fused_rung_grid`` gives the rung of *ladder*.
+    fused engine runs *live_bytes* on at a row geometry of *block* threads and
+    *tile_bytes* HBM bytes a tile, on the grid ``_fused_rung_grid`` gives the
+    rung of *ladder*.
     """
     want = rung.super_tile
     if want == 1:
         return 1
-    num_tiles = _num_tiles(live_bytes, block)
+    num_tiles = max(1, -(-live_bytes // tile_bytes))
     if batched:
         return want if num_tiles >= want else 1
     grid = _fused_rung_grid(
@@ -3345,6 +3365,7 @@ def _fused_rung_fails(
             rung,
             live_bytes=r["tokens"] * r["hidden"] * 2,
             block=r["block"],
+            tile_bytes=r["tile_bytes"],
             world_size=world_size,
             batched=batched,
             cu_count=cu_count,
@@ -3810,7 +3831,6 @@ def _capture_first_fused_rank(rank: int, tp: int, init_method: str) -> dict:
                 ]
                 # The smallest whole-row payload of every rung the window serves.
                 top = min(hi, TOP_PAYLOAD_BYTES)
-                tile_bytes = eng._tile_bytes(hidden)
                 floors = [r.min_bytes for r in eng._ladder(hidden)[0]]
                 first = {}
                 for n in payload_probes(floors, lo, top):
@@ -3820,7 +3840,7 @@ def _capture_first_fused_rank(rank: int, tp: int, init_method: str) -> dict:
                     nbytes = tokens * row_bytes
                     if tokens < 1 or nbytes < lo:
                         continue
-                    key = eng._pick_cfg(hidden, nbytes, -(-nbytes // tile_bytes))
+                    key, _num_tiles = eng._pick_cfg(hidden, nbytes)
                     first.setdefault(key, tokens)
                 for key, tokens in sorted(first.items(), key=lambda kv: kv[1]):
                     inp, residual, weight = _fused_inputs(tokens, hidden, rank, device)
@@ -5214,7 +5234,7 @@ def _bench_fused_rank(
                     bufs["q_s"][: math.prod(mxfp4_scale_shape(m, hidden))],
                 )
                 for a in algorithms
-                if mxfp4 and engines[a].pads_hidden(hidden) == hidden
+                if mxfp4 and engines[a].pads_hidden(hidden, mxfp4=True) == hidden
             }
             for a in quant:
                 engines[a].preload(hidden, mxfp4=True)

@@ -1311,13 +1311,14 @@ class FlyQuickAllReduceRMSNorm:
                 )
             self._pins["knobs"] = tuning
         # hidden -> (that width's ladder, its grid cap per
-        # (super-tile, low_latency, knobs)).
+        # (super-tile, low_latency, knobs, block)).
         self._ladders: dict[
-            int, tuple[tuple, dict[tuple[int, bool, MeshKnobs], int]]
+            int, tuple[tuple, dict[tuple[int, bool, MeshKnobs, int | None], int]]
         ] = {}
 
-        # (hidden, super_tile, mxfp4, low_latency, knobs) -> (engine, spec). The
-        # MXFP4 and low-latency builds are separate engines, made on first use.
+        # (hidden, super_tile, mxfp4, low_latency, knobs, block) -> (engine,
+        # spec). MXFP4 builds, low-latency builds and each rung block are
+        # separate engines, built on first use.
         self._by_cfg: dict[tuple, tuple] = {}
         try:
             for h in sorted({int(x) for x in hiddens}):
@@ -1455,45 +1456,63 @@ class FlyQuickAllReduceRMSNorm:
         ok = self._algo.fused_block_ok
         return ok is None or ok(int(block), self.world_size, self.rs_codec)
 
-    def _wide_rows(self, hidden: int) -> bool:
+    def _block_for(self, rung_block: int | None) -> int | None:
+        """The block a rung builds at. Order: the constructor's ``block`` or
+        ``atoms_per_row`` pin (overrides all rungs), then the rung's
+        ``FusedTwoShotRung.block``, then None (the width's row geometry)."""
+        if self.block is not None or self.atoms_per_row is not None:
+            return self.block
+        return rung_block
+
+    def _wide_rows(self, hidden: int, block: int | None = None) -> bool:
         """Whether *hidden* may take a mesh row wider than a reduce-scatter
-        chunk."""
+        chunk. *block* is the rung's block, as in ``_geom_for``."""
         if self._algo.name != "mesh":
             return False
-        if self.block is not None or getattr(self, "_pins", {}).get("low_latency"):
+        block = self._block_for(block)
+        if block is not None or getattr(self, "_pins", {}).get("low_latency"):
             return True
         want = self._row_atoms(hidden)
         return want is not None and int(want) > ATOMS // self.world_size
 
-    def _native_opts(self, hidden: int) -> tuple[tuple[int, int], ...]:
-        """``(block, atoms_per_row)`` this width admits with no padding."""
+    def _native_opts(
+        self, hidden: int, block: int | None = None
+    ) -> tuple[tuple[int, int], ...]:
+        """``(block, atoms_per_row)`` options of this width without padding,
+        restricted to the rung's *block* if set."""
         opts = quick_reduce_row_block_options(
-            int(hidden), self.world_size, wide_rows=self._wide_rows(hidden)
+            int(hidden), self.world_size, wide_rows=self._wide_rows(hidden, block)
         )
         opts = tuple(o for o in opts if self._block_ok(o[0]))
-        if self.block is not None:
-            opts = tuple(o for o in opts if o[0] == self.block)
+        block = self._block_for(block)
+        if block is not None:
+            opts = tuple(o for o in opts if o[0] == block)
         return opts
 
-    def _padded_opts(self, hidden: int) -> tuple[tuple[int, int, int], ...]:
-        """``(block, atoms_per_row, h_pad)`` this width admits with padding.
+    def _padded_opts(
+        self, hidden: int, block: int | None = None
+    ) -> tuple[tuple[int, int, int], ...]:
+        """``(block, atoms_per_row, h_pad)`` options of this width with padding,
+        restricted to the rung's *block* if set.
 
         Ascending ``h_pad``, so ``[0]`` is the least wire volume that every
         constraint accepts.
         """
         opts = quick_reduce_padded_row_block_options(
-            int(hidden), self.world_size, wide_rows=self._wide_rows(hidden)
+            int(hidden), self.world_size, wide_rows=self._wide_rows(hidden, block)
         )
         opts = tuple(o for o in opts if self._block_ok(o[0]))
-        if self.block is not None:
-            opts = tuple(o for o in opts if o[0] == self.block)
+        block = self._block_for(block)
+        if block is not None:
+            opts = tuple(o for o in opts if o[0] == block)
         return opts
 
-    def _row_atoms(self, hidden: int) -> int | None:
+    def _row_atoms(self, hidden: int, block: int | None = None) -> int | None:
         """``atoms_per_row`` wanted at hidden dim: the pinned one, else the
         policy's for this width (``fused_qr_row_atoms``), else None for the
-        widest block the row admits. A pinned ``block`` wants none."""
-        if self.atoms_per_row is not None or self.block is not None:
+        widest block the row admits. A pinned ``block`` (constructor or rung)
+        wants none."""
+        if self.atoms_per_row is not None or self._block_for(block) is not None:
             return self.atoms_per_row
         return fused_qr_row_atoms(
             world_size=self.world_size,
@@ -1503,19 +1522,29 @@ class FlyQuickAllReduceRMSNorm:
             hidden=int(hidden),
         )
 
-    def _geom_for(self, hidden: int) -> tuple[int, int, int]:
-        """``(block, atoms_per_row, h_pad)`` for hidden dim.
+    def _geom_for(
+        self, hidden: int, block: int | None = None, mxfp4: bool = False
+    ) -> tuple[int, int, int]:
+        """``(block, atoms_per_row, h_pad)`` for hidden dim at a rung's *block*
+        (``FusedTwoShotRung.block``; None: the width's geometry).
 
         A width with a native geometry resolves exactly. A width without one
         falls to the padded set, least wire volume first, with the wanted
         ``atoms_per_row`` (``_row_atoms``) breaking ties among equally-padded
-        candidates.
+        candidates. An MXFP4 build cannot pad: if the rung's block pads, it
+        uses the width's own geometry.
         """
         hidden = int(hidden)
-        want = self._row_atoms(hidden)
-        native = self._native_opts(hidden)
+        if mxfp4 and block is not None:
+            got = self._geom_for(hidden, block)
+            if got[2] != hidden:
+                return self._geom_for(hidden)
+            return got
+        want = self._row_atoms(hidden, block)
+        native = self._native_opts(hidden, block)
+        pinned = self._block_for(block)
         if native:
-            if want is not None and self.block is None:
+            if want is not None and pinned is None:
                 # Pick among the options this schedule can build, not every
                 # legal one: a block the fanout cannot fill is not a candidate.
                 block, apr = min(native, key=lambda ba: (abs(ba[1] - want), ba[1]))
@@ -1523,9 +1552,9 @@ class FlyQuickAllReduceRMSNorm:
                 block, apr = quick_reduce_row_block_for(
                     hidden,
                     self.world_size,
-                    block=self.block,
+                    block=pinned,
                     atoms_per_row=want,
-                    wide_rows=self._wide_rows(hidden),
+                    wide_rows=self._wide_rows(hidden, block),
                 )
             if want is not None and apr != want and hidden not in self._apr_substituted:
                 # The width has no block for the requested atoms_per_row,
@@ -1542,16 +1571,16 @@ class FlyQuickAllReduceRMSNorm:
                     block,
                 )
             return block, apr, hidden
-        opts = self._padded_opts(hidden)
+        opts = self._padded_opts(hidden, block)
         if not opts:
             # No geometry at all: re-resolve so the build raises with the
             # message that names the constraint that failed.
             block, apr = quick_reduce_row_block_for(
                 hidden,
                 self.world_size,
-                block=self.block,
+                block=pinned,
                 atoms_per_row=want,
-                wide_rows=self._wide_rows(hidden),
+                wide_rows=self._wide_rows(hidden, block),
             )
             return block, apr, hidden
         tied = [o for o in opts if o[2] == opts[0][2]]
@@ -1559,11 +1588,23 @@ class FlyQuickAllReduceRMSNorm:
             return min(tied, key=lambda o: (abs(o[1] - int(want)), o[1]))
         return tied[0]
 
-    def pads_hidden(self, hidden: int) -> int:
-        """``h_pad`` this width runs at, or hidden dim when it needs no padding."""
+    def pads_hidden(
+        self, hidden: int, nbytes: int | None = None, mxfp4: bool = False
+    ) -> int:
+        """``h_pad`` of the build that runs a payload of *nbytes* (hidden dim if
+        unpadded). Rungs can differ (``FusedTwoShotRung.block``), so without
+        *nbytes* this is the largest ``h_pad`` of all rungs. *mxfp4*: the MXFP4
+        build, which pads only if the width itself has no native geometry."""
+        hidden = int(hidden)
         if self._registered_engine is not None:
-            return int(hidden)
-        return self._geom_for(int(hidden))[2]
+            return hidden
+        if nbytes is not None:
+            rung = select_rung(self._ladder(hidden)[0], int(nbytes))
+            return self._geom_for(hidden, rung.block, mxfp4)[2]
+        return max(
+            self._geom_for(hidden, b, mxfp4)[2]
+            for b in {r.block for r in self._ladder(hidden)[0]}
+        )
 
     def _grid_for(
         self, super_tile: int, rung_cap: int, block: int, low_latency: bool = False
@@ -1593,8 +1634,9 @@ class FlyQuickAllReduceRMSNorm:
         dist.all_reduce(shared, op=dist.ReduceOp.MIN, group=self.group)
         return max(1, int(shared.item()))
 
-    def _ladder(self, hidden: int) -> tuple[tuple, dict[int, int]]:
-        """``(rungs, grid cap per super-tile)`` at *hidden*: the policy's
+    def _ladder(self, hidden: int) -> tuple[tuple, dict[tuple, int]]:
+        """``(rungs, grid cap per (super-tile, low_latency, knobs, block))`` at
+        *hidden*: the policy's
         ladder for this width, or its default ladder, with the pins applied.
 
         ST=1 is always built: it is the fallback when a payload has fewer
@@ -1620,18 +1662,27 @@ class FlyQuickAllReduceRMSNorm:
                 )
             by_cap = {}
             for r in rungs:
-                by_cap.setdefault((r.super_tile, r.low_latency, r.knobs), r.grid_cap)
-            # The ST=1 fallback of each knob set: a tuned rung falls back to its
-            # own tuned kernel.
-            for kn in {k for _st, _ll, k in list(by_cap)}:
                 by_cap.setdefault(
-                    (1, False, kn),
-                    min(c for (_st, _ll, k), c in by_cap.items() if k == kn),
+                    (r.super_tile, r.low_latency, r.knobs, r.block), r.grid_cap
+                )
+            # One ST=1 fallback per (knobs, block), so a rung falls back to a
+            # kernel with its own knobs and geometry.
+            for kn, blk in {(k, b) for _st, _ll, k, b in list(by_cap)}:
+                by_cap.setdefault(
+                    (1, False, kn, blk),
+                    min(
+                        c
+                        for (_st, _ll, k, b), c in by_cap.items()
+                        if (k, b) == (kn, blk)
+                    ),
                 )
             got = self._ladders[hidden] = (
                 rungs,
                 dict(
-                    sorted(by_cap.items(), key=lambda kv: (*kv[0][:2], str(kv[0][2])))
+                    sorted(
+                        by_cap.items(),
+                        key=lambda kv: (*kv[0][:2], str(kv[0][2]), kv[0][3] or 0),
+                    )
                 ),
             )
         return got
@@ -1650,10 +1701,10 @@ class FlyQuickAllReduceRMSNorm:
             quick_reduce_row_block_at(
                 hidden, self.world_size, self.block, wide_rows=self._wide_rows(hidden)
             )
-        block, _atoms_per_row, h_pad = self._geom_for(hidden)
         rungs, by_cap = self._ladder(hidden)
-        for (st, low_latency, kn), rung_cap in by_cap.items():
-            key = (hidden, st, bool(mxfp4), low_latency, kn)
+        for (st, low_latency, kn, rung_block), rung_cap in by_cap.items():
+            block, atoms_per_row, h_pad = self._geom_for(hidden, rung_block, mxfp4)
+            key = (hidden, st, bool(mxfp4), low_latency, kn, block)
             if key in self._by_cfg:
                 continue
             check_build_outside_capture(owner="FlyQuickAllReduceRMSNorm", hidden=hidden)
@@ -1674,6 +1725,14 @@ class FlyQuickAllReduceRMSNorm:
                 **({"low_latency": True} if low_latency else {}),
                 **({"knobs": kn} if self._algo.has_knobs else {}),
             )
+            if spec["hbm_tile_bytes"] != ATOMS // atoms_per_row * hidden * 2:
+                # ``_pick_cfg`` computes the tile size without a build; check
+                # that it matches the kernel.
+                raise AssertionError(
+                    f"fused {self._algo.name} at hidden={hidden}, block={block}: "
+                    f"hbm_tile_bytes={spec['hbm_tile_bytes']}, expected "
+                    f"{ATOMS // atoms_per_row * hidden * 2}"
+                )
             if spec["lds_bytes"] * (2 if low_latency else 1) > self._lds_capacity:
                 raise ValueError(
                     f"fused {self._algo.name} at hidden={hidden} needs "
@@ -1707,53 +1766,34 @@ class FlyQuickAllReduceRMSNorm:
 
     # -- selection -----------------------------------------------------------
 
-    def _tile_bytes(self, hidden: int) -> int:
-        """HBM bytes one tile spans at hidden dim, building its engines if needed.
-
-        A fused tile is ``rows_per_tile`` token rows of this width.
-
-        ``hbm_tile_bytes``, not ``tile_bytes``: on a padded build the wire tile
-        is rows of ``h_pad`` while the footprint is rows of ``hidden``, and it
-        is the footprint a tile *count* has to divide. They are equal whenever
-        the build is not padded.
-        """
-
-        # An ST=1 engine without low latency is always built (see the
-        # constructor); the tile does not depend on the knobs.
-        def _find():
-            return next(
-                (
-                    v[1]["hbm_tile_bytes"]
-                    for k, v in self._by_cfg.items()
-                    if k[:4] == (int(hidden), 1, False, False)
-                ),
-                None,
-            )
-
-        got = _find()
-        if got is None:
-            self._build_hidden(int(hidden))
-            got = _find()
-        return got
-
     def _pick_cfg(
-        self, hidden: int, live_bytes: int, num_tiles: int, mxfp4: bool = False
-    ) -> tuple:
+        self, hidden: int, live_bytes: int, mxfp4: bool = False
+    ) -> tuple[tuple, int]:
+        """``(_by_cfg key, num_tiles)`` for a payload of *live_bytes*.
+
+        The rung sets the row geometry and so the tile: ``ATOMS /
+        atoms_per_row`` token rows of this width. This is the HBM footprint;
+        the wire tile of a padded build is wider (``h_pad``).
+        """
+        hidden = int(hidden)
         rungs, by_cap = self._ladder(hidden)
         rung = select_rung(rungs, live_bytes)
         want, low_latency, kn = rung.super_tile, rung.low_latency, rung.knobs
+        block, atoms_per_row, _h_pad = self._geom_for(hidden, rung.block, mxfp4)
+        tile_bytes = ATOMS // atoms_per_row * hidden * 2
+        num_tiles = max(1, -(-int(live_bytes) // tile_bytes))
         if want != 1:
             if self._batch_publishes:
                 want = want if num_tiles >= want else 1
             else:
-                key = (int(hidden), want, bool(mxfp4), False, kn)
+                key = (hidden, want, bool(mxfp4), False, kn, block)
                 built = self._by_cfg.get(key)
-                grid = built[0].grid if built else by_cap[(want, False, kn)]
+                grid = built[0].grid if built else by_cap[(want, False, kn, rung.block)]
                 want = want if num_tiles > grid else 1
-        key = (int(hidden), want, bool(mxfp4), bool(low_latency), kn)
+        key = (hidden, want, bool(mxfp4), bool(low_latency), kn, block)
         if key not in self._by_cfg:
-            self._build_hidden(int(hidden), mxfp4)
-        return key
+            self._build_hidden(hidden, mxfp4)
+        return key, num_tiles
 
     def _grid_x(self, num_tiles: int, super_tile: int, grid: int) -> int:
         if self._batch_publishes and super_tile != 1:
@@ -1809,11 +1849,14 @@ class FlyQuickAllReduceRMSNorm:
         live_bytes = int(inp.numel()) * 2
         if live_bytes > 0xFFFFFFFF:
             raise ValueError("payload must not exceed the 4 GiB buffer window")
-        if live_bytes > PAD_MASK_MAX_BYTES and self.pads_hidden(hidden) != hidden:
+        if (
+            live_bytes > PAD_MASK_MAX_BYTES
+            and self.pads_hidden(hidden, live_bytes) != hidden
+        ):
             raise ValueError(
                 f"a padded fused build (hidden={hidden} runs at "
-                f"h_pad={self.pads_hidden(hidden)}) takes payloads of at most "
-                f"{PAD_MASK_MAX_BYTES} B; got {live_bytes} B"
+                f"h_pad={self.pads_hidden(hidden, live_bytes)}) takes payloads of "
+                f"at most {PAD_MASK_MAX_BYTES} B; got {live_bytes} B"
             )
 
         if residual_out.data_ptr() == residual_in.data_ptr() and tuple(
@@ -1933,10 +1976,8 @@ class FlyQuickAllReduceRMSNorm:
         mxfp4=None,
     ):
         live_bytes = int(inp.numel()) * 2
-        num_tiles = max(1, -(-live_bytes // self._tile_bytes(hidden)))
-        eng, spec = self._by_cfg[
-            self._pick_cfg(hidden, live_bytes, num_tiles, mxfp4 is not None)
-        ]
+        key, num_tiles = self._pick_cfg(hidden, live_bytes, mxfp4 is not None)
+        eng, spec = self._by_cfg[key]
         ptrs = tuple(
             int(t.data_ptr()) for t in (inp, out, residual_in, residual_out, weight)
         )
@@ -2110,11 +2151,9 @@ class FlyQuickAllReduceRMSNorm:
         """``_by_cfg`` keys at hidden dim a payload of ``lo..hi`` bytes
         (inclusive) can select, in build order. Builds the width if needed."""
         hidden = int(hidden)
-        tile_bytes = self._tile_bytes(hidden)
         floors = [rung.min_bytes for rung in self._ladder(hidden)[0]]
         picked = {
-            self._pick_cfg(hidden, n, max(1, -(-n // tile_bytes)), mxfp4)
-            for n in payload_probes(floors, lo, hi)
+            self._pick_cfg(hidden, n, mxfp4)[0] for n in payload_probes(floors, lo, hi)
         }
         return [key for key in self._by_cfg if key in picked]
 
@@ -2172,8 +2211,8 @@ class FlyQuickAllReduceRMSNorm:
         if self._registered_engine is not None:
             rows = max(1, int(nbytes) // (2 * hidden))
             return f"pull:{self._registered_engine.tier_name(rows)}"
-        num_tiles = max(1, -(-int(nbytes) // self._tile_bytes(hidden)))
-        eng, spec = self._by_cfg[self._pick_cfg(hidden, int(nbytes), num_tiles, mxfp4)]
+        key, num_tiles = self._pick_cfg(hidden, int(nbytes), mxfp4)
+        eng, spec = self._by_cfg[key]
         grid_x = self._grid_x(num_tiles, spec["super_tile"], eng.grid)
         return f"{kernel_symbol(eng.launch)}/g{eng.grid}/x{grid_x}"
 
