@@ -11,7 +11,7 @@ from flydsl.expr.typing import T
 @cache
 def build_rmsnorm(device, width):
     """Compile one workgroup per contiguous activation row."""
-    threads = 32 if width <= 512 else 256
+    threads = 32 if width < 512 else 128 if width == 512 else 256
     if width <= 0 or width % threads:
         raise ValueError("Width must be a positive multiple of the block size")
     waves = threads // 32
@@ -54,15 +54,14 @@ def build_rmsnorm(device, width):
         norm = fx.rsqrt(total / fx.Float32(width) + epsilon)
         for group in range_constexpr(count // vector_width):
             column = (thread + threads * group) * vector_width
-            rounded = []
+            normalized = []
             for item in range_constexpr(vector_width):
                 index = group * vector_width + item
                 value = values[index] * weights[group][item].to(fx.Float32) * norm
-                bits = value.bitcast(fx.Int32)
-                even = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
-                rounded.append(even.bitcast(fx.Float32).to(fx.BFloat16))
+                normalized.append(value)
             destination = fx.add_offset(fx.get_iter(output[row, None]), column)
-            destination.store(fx.Vector.from_elements(rounded, fx.BFloat16))
+            result = fx.Vector.from_elements(normalized, fx.Float32)
+            destination.store(result.to(fx.BFloat16))
 
     @flyc.jit
     def launch(
