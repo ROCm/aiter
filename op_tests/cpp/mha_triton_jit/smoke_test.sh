@@ -14,5 +14,7 @@ export TRITON_CACHE_DIR="$run/triton-cache"
 AITER_WHISPER_PYTHON="$run/no-such-python" \
   "$run/smoke" > "$run/warm.log" 2>&1 || { cat "$run/warm.log"; exit 1; }
 test "$(grep -c 'AITER Triton compiler invoked' "$run/cold.log")" -eq 1
-test "$(grep -c 'passed in' "$run/warm.log")" -eq 2
+for log in cold warm; do
+  test "$(grep -c 'passed, max abs error' "$run/$log.log")" -eq 3
+done
 cat "$run/cold.log" "$run/warm.log"
