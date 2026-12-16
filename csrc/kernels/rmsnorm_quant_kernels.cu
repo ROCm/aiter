@@ -754,8 +754,11 @@ __global__ void add_rmsnorm_quant_kernel(
         if(out.dtype() == AITER_DTYPE_bf16)
         {
             // More data per thread reduces the waves and LDS reduction traffic per row.
-            if(n == 4096 && m >= 4096 && input.dtype() == AITER_DTYPE_bf16 && !gemma_norm &&
-               get_gpu_arch() == "gfx1250")
+            // Rows >= 4096: a gfx1250 row sweep at n = 4096 found 128 x 32 no faster below.
+            // get_gpu_arch() queries the driver on every call, so cache it.
+            static const bool is_gfx1250 = get_gpu_arch() == "gfx1250";
+            if(is_gfx1250 && n == 4096 && m >= 4096 && input.dtype() == AITER_DTYPE_bf16 &&
+               !gemma_norm)
             {
                 ADD_RMSNORM_QUANT_KERNEL_IMPL(opus::bf16_t, 128, 32, false, false);
                 return;
