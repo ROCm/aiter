@@ -921,7 +921,7 @@ def initial_row_max(cfg, sink_ptr, query_offset_1, query_mask_1, segm_idx):
 
 @triton.jit
 def attention_loop(
-    pgm, kv_loader, M, L, acc, tile_start, tile_end, MASKED: tl.constexpr
+    pgm, kv_loader, M, L, acc, tile_start, tile_end, MASKED: tl.constexpr, seq_len
 ):
     """Online softmax over tiles [tile_start, tile_end)."""
     cfg = pgm.cfg
@@ -933,6 +933,14 @@ def attention_loop(
         v_load = kv_loader.prepare_v_load(j, seq_offset, block_idx, tile_mask)
         K = kv_loader.load_k(k_load, pgm.q.dtype)
         V = kv_loader.load_v(v_load, pgm.q.dtype)
+        # Shuffled-KV V loads are unmasked, so the last tile can read rows past
+        # the sequence; E4M3 tail bytes can decode to NaN. Zero those rows.
+        if (
+            cfg.SHUFFLED_KV_CACHE
+            and kv_loader.value_cache_ptr.dtype.element_ty.is_fp8()
+            and j == tile_end - 1
+        ):
+            V = tl.where(seq_offset[:, None] < seq_len, V, 0.0).to(V.dtype)
         # position-only, so it can overlap the QK dot
         if MASKED:
             seq_mask = pgm.causal_mask(seq_offset)
@@ -1225,11 +1233,19 @@ def kernel_unified_attention(
     masked_tile_start = pgm.tile_start
     if SPLIT_UNMASKED_LOOP:
         M, L, acc = attention_loop(
-            pgm, kv_loader, M, L, acc, pgm.tile_start, pgm.unmasked_tile_end, False
+            pgm,
+            kv_loader,
+            M,
+            L,
+            acc,
+            pgm.tile_start,
+            pgm.unmasked_tile_end,
+            False,
+            seq_len,
         )
         masked_tile_start = pgm.unmasked_tile_end
     M, L, acc = attention_loop(
-        pgm, kv_loader, M, L, acc, masked_tile_start, pgm.tile_end, True
+        pgm, kv_loader, M, L, acc, masked_tile_start, pgm.tile_end, True, seq_len
     )
 
     # epilogue
@@ -1262,6 +1278,32 @@ _reduce_segments_repr = make_kernel_repr(
         "BLOCK_D",
     ],
 )
+
+
+@triton.jit
+def _head_rms_gate(o, g, EPS: tl.constexpr, D: tl.constexpr):
+    """Muse Spark attention-output epilogue of one 64-dim head: o * rsqrt(mean(o^2) + EPS) * sigmoid(g).
+
+    o: [64] fp32 holding bf16-rounded values, g: [64] gate.  The sum of squares uses the lane order of
+    Muse Spark's separate output gate kernel (lane l holds dims 2l, 2l+1, 32+2l, 33+2l:
+    ((a0^2 + a1^2) + b0^2) + b1^2, then the xor butterfly 8, 4, 2, 1), so the result matches that kernel.
+    """
+    t = tl.reshape(o * o, [2, 16, 2])  # (half, lane, j): dim = 32 * half + 2 * lane + j
+    hh = tl.arange(0, 2)[:, None, None]
+    jj = tl.arange(0, 2)[None, None, :]
+    z = tl.zeros_like(t)
+    p00 = tl.sum(tl.sum(tl.where((hh == 0) & (jj == 0), t, z), axis=2), axis=0)
+    p01 = tl.sum(tl.sum(tl.where((hh == 0) & (jj == 1), t, z), axis=2), axis=0)
+    p10 = tl.sum(tl.sum(tl.where((hh == 1) & (jj == 0), t, z), axis=2), axis=0)
+    p11 = tl.sum(tl.sum(tl.where((hh == 1) & (jj == 1), t, z), axis=2), axis=0)
+    s = ((p00 + p01) + p10) + p11  # [16] lane partials
+    s = tl.sum(tl.reshape(s, [2, 8]), axis=0)  # lanes l, l^8
+    s = tl.sum(tl.reshape(s, [2, 4]), axis=0)  # l, l^4
+    s = tl.sum(tl.reshape(s, [2, 2]), axis=0)  # l, l^2
+    ss = tl.sum(s, axis=0)  # l, l^1
+    inv = tl.math.rsqrt(ss * (1.0 / D) + EPS)
+    sig = 1.0 / (1.0 + tl.exp(0.0 - g))
+    return (o * inv) * sig
 
 
 @triton.jit(repr=_reduce_segments_repr)
@@ -1299,6 +1341,9 @@ def reduce_segments(
     gate_stride_0=None,
     # Output row r is query token rows[r] (only those rows are reduced), or None.
     rows_ptr=None,
+    # > 0 with gate_ptr: Muse Spark's epilogue instead (per-head RMSNorm of the bf16 result with this eps, then
+    # * sigmoid(gate) in fp32, one bf16 store); the head (64) is one program (BLOCK_D 0).
+    GATE_NORM_EPS: tl.constexpr = 0.0,
 ):
     out_row_idx = tl.program_id(0)
     if rows_ptr is not None:
@@ -1460,8 +1505,13 @@ def reduce_segments(
 
     result = acc.to(output_ptr.type.element_ty)
     if gate_ptr is not None:
-        gate = tl.sigmoid(gate.to(tl.float32)).to(gate.dtype).to(tl.float32)
-        result = (result.to(tl.float32) * gate).to(output_ptr.type.element_ty)
+        if GATE_NORM_EPS > 0.0:
+            result = _head_rms_gate(
+                result.to(tl.float32), gate.to(tl.float32), GATE_NORM_EPS, V_HEAD_SIZE
+            ).to(output_ptr.type.element_ty)
+        else:
+            gate = tl.sigmoid(gate.to(tl.float32)).to(gate.dtype).to(tl.float32)
+            result = (result.to(tl.float32) * gate).to(output_ptr.type.element_ty)
 
     # write result
     output_offset = (
@@ -1500,6 +1550,33 @@ def attention_output_gate_rows(
         gate = tl.sigmoid(gate.to(tl.float32)).to(gate.dtype).to(tl.float32)
         x = (x.to(tl.float32) * gate).to(out_ptr.type.element_ty)
     tl.store(out_ptr + out_row.to(tl.int64) * out_stride_0 + cols, x, mask=mask)
+
+
+_attention_output_head_norm_gate_repr = make_kernel_repr(
+    "attention_output_head_norm_gate",
+    ["EPS"],
+)
+
+
+@triton.jit(repr=_attention_output_head_norm_gate_repr)
+def attention_output_head_norm_gate(
+    out_ptr,  # [num_tokens, num_heads * 64]
+    x_ptr,  # [num_tokens, num_heads * 64] (row stride x_stride_0)
+    gate_ptr,  # [num_tokens, num_heads * 64] (row stride gate_stride_0)
+    x_stride_0: tl.int64,
+    gate_stride_0: tl.int64,
+    out_stride_0: tl.int64,
+    EPS: tl.constexpr,
+):
+    """Muse Spark's epilogue for attention that ends without the split reduce (2d, or 3d with one segment):
+    out[t, h] = head_rms(x[t, h]) * sigmoid(gate[t, h]) per 64-dim head (see _head_rms_gate).
+    """
+    token = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * 64 + tl.arange(0, 64)
+    x = tl.load(x_ptr + token * x_stride_0 + cols).to(tl.float32)
+    g = tl.load(gate_ptr + token * gate_stride_0 + cols).to(tl.float32)
+    res = _head_rms_gate(x, g, EPS, 64).to(out_ptr.type.element_ty)
+    tl.store(out_ptr + token * out_stride_0 + cols, res)
 
 
 @triton.jit
