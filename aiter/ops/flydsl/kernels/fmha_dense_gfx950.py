@@ -117,9 +117,14 @@ def build_dense_fwd(
     D, DV = head_dim, value_dim
     GROUP = num_heads // num_kv_heads
     elem = torch_to_fx_dtype(dtype)
+    fp8 = dtype == torch.float8_e4m3fn
     fp32 = dtype == torch.float32
+    # Preserve the dense path's higher precision for per-head scales and
+    # FP32 output. Keep V in E4M3 in LDS and widen only the PV fragments.
+    wide_pv = fp8 and (fp32_output or any(per_head_scales or ()))
+    fp8_pv = fp8 and not wide_pv
     VEC = 128 // elem.width  # elements per 16-byte global load
-    out_elem = fx.Float32 if fp32_output else elem
+    out_elem = fx.Float32 if fp32_output else fx.BFloat16 if fp8 else elem
     padded_q, padded_k = cuq_dtype is not None, cuk_dtype is not None
     q_index = fx.Int32 if cuq_dtype == torch.int32 else fx.Int64
     k_index = fx.Int32 if cuk_dtype == torch.int32 else fx.Int64
@@ -128,18 +133,27 @@ def build_dense_fwd(
     BLOCK_M, BLOCK_N = block_m, block_n
     THREADS = waves * WAVE
     M = BLOCK_M // waves
-    LANE_K = 1 if fp32 else 8
+    LANE_K = 32 if fp8 else 1 if fp32 else 8
     KD = WAVE * LANE_K // M
+    PV_LANE_K = 8 if wide_pv else LANE_K
+    PV_KD = WAVE * PV_LANE_K // M
+    TR_N = 8 if fp8 else 4
+    if fp8:
+        assert D % 64 == 0 and DV % 32 == 0
+        assert not (has_sink or dropout_p or has_bias or alibi)
     GROUPS = WAVE // M
     ACC = M * M // WAVE
-    # The 16x16x32 / 32x32x16 or FP32 16x16x4 instruction consumes KD columns.
-    # Use 16-wide instructions for the tail, zeroing missing columns of Q.
-    QK_STEPS = [(o, KD) for o in range(0, D - D % KD, KD)]
-    QK_STEPS += [(o, 16) for o in range(D - D % KD, D, 16)]
+    # The FP8 MFMA consumes 64 or 128 columns. In the 16-bit path use
+    # 16-wide instructions for the tail, zeroing missing columns of Q.
+    if fp8:
+        QK_STEPS = [(o, KD) for o in range(0, D, KD)]
+    else:
+        QK_STEPS = [(o, KD) for o in range(0, D - D % KD, KD)]
+        QK_STEPS += [(o, 16) for o in range(D - D % KD, D, 16)]
     D_OFFS = list(range(0, DV - M + 1, M)) + ([DV - M] if DV % M else [])
     D_TILES = len(D_OFFS)
     N_BLK = BLOCK_N // M
-    PV_STEPS = BLOCK_N // KD
+    PV_STEPS = BLOCK_N // PV_KD
     RED_SHIFTS = [s for s in (16, 32) if s >= M]
     # Additive terms are already scaled and must be included in the max.
     # A runtime Q/K descale product need not be positive.
@@ -247,22 +261,43 @@ def build_dense_fwd(
             return Vec(fx.make_view(base + fx.Int32(off), fx.make_layout(n, 1)).load())
 
         if const_expr(not fp32):
-            tr_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans16_64b(), elem)
+            tr_atom = fx.make_copy_atom(
+                fx.rocdl.cdna4.LDSReadTrans(elem.width, 64), elem
+            )
 
         def lds_load_tr(base, off):
-            frag = fx.make_rmem_tensor(4, elem)
+            frag = fx.make_rmem_tensor(TR_N, elem)
             fx.copy(
-                tr_atom, fx.make_view(base + fx.Int32(off), fx.make_layout(4, 1)), frag
+                tr_atom,
+                fx.make_view(base + fx.Int32(off), fx.make_layout(TR_N, 1)),
+                frag,
             )
             return Vec(frag.load())
 
         c_frag = fx.make_rmem_tensor(ACC, fx.Float32)
 
-        def make_mfma(k):
+        def make_mfma(k, widen=False):
+            if const_expr(fp8 and not widen):
+                # CDNA4's unscaled F8F6F4 instruction takes eight packed i32
+                # operands per lane. Q/K/V descales stay in FP32 below.
+                atom = fx.make_mma_atom(fx.rocdl.cdna4.MFMA_Scale(M, M, k, elem))
+                a8 = fx.make_rmem_tensor(8, fx.Int32)
+                b8 = fx.make_rmem_tensor(8, fx.Int32)
+
+                def call_fp8(a, b, c):
+                    a8.store(Vec(a).bitcast(fx.Int32))
+                    b8.store(Vec(b).bitcast(fx.Int32))
+                    c_frag.store(Vec(c))
+                    fx.mma_atom_call(atom, c_frag, a8, b8, c_frag)
+                    return Vec(c_frag.load())
+
+                return call_fp8
+
             # MxMxk: a lane feeds M * k // 64 contiguous A / B elements.
-            mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(M, M, k, elem))
-            a_frag = fx.make_rmem_tensor(M * k // WAVE, elem)
-            b_frag = fx.make_rmem_tensor(M * k // WAVE, elem)
+            operand = fx.BFloat16 if widen else elem
+            mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(M, M, k, operand))
+            a_frag = fx.make_rmem_tensor(M * k // WAVE, operand)
+            b_frag = fx.make_rmem_tensor(M * k // WAVE, operand)
 
             def call(a, b, c):
                 a_frag.store(Vec(a))
@@ -274,6 +309,7 @@ def build_dense_fwd(
             return call
 
         mfma = {k: make_mfma(k) for k in sorted({KD} | {w for _, w in QK_STEPS})}
+        pv_mfma = make_mfma(PV_KD, True) if wide_pv else mfma[KD]
 
         tid = fx.Int32(gpu.thread_idx.x)
         # Issue the heaviest causal tiles first. Adjacent K/V heads
@@ -331,21 +367,34 @@ def build_dense_fwd(
         k_head = offset(k_s_batch, k_s_head, kv_head)
         v_head = offset(v_s_batch, v_s_head, kv_head)
 
-        # For an 8-element tail redirect missing lanes to its first column and
-        # zero the corresponding Q register. No extra padding tensor.
+        # Redirect missing lanes to the start of the tail and zero the
+        # corresponding Q register. The FP8 16x16x128 tail is 64 elements.
         def column(o, n):
             col = h * n + o
             if const_expr(o + n * GROUPS > D):
-                col = col % 8 + o
+                col = (h * n) % (D - o) + o
             return col
 
         q_frag = []
         for ks in range_constexpr(len(QK_STEPS)):
             o, w = QK_STEPS[ks]
             n = M * w // WAVE
-            frag = gload(q_base, q_off + fx.Int64(column(o, n)), n, elem, aligned_loads)
+            if const_expr(fp8):
+                off = q_off + fx.Int64(column(o, n))
+                frag = Vec.from_elements(
+                    [
+                        x[j]
+                        for x in (gload(q_base, off, 16), gload(q_base, off + 16, 16))
+                        for j in range_constexpr(16)
+                    ],
+                    elem,
+                )
+            else:
+                frag = gload(
+                    q_base, q_off + fx.Int64(column(o, n)), n, elem, aligned_loads
+                )
             if const_expr(o + w > D):
-                frag = (h * n < 8).select(frag, Vec.filled(n, 0.0, elem))
+                frag = (h * n < D - o).select(frag, Vec.filled(n, 0.0, elem))
             q_frag.append(frag)
 
         # The first and last rows bound the union and intersection of
@@ -421,10 +470,11 @@ def build_dense_fwd(
         def lds_col(r, col, layout):
             return ((col // VEC) ^ swz(r % layout[2], layout)) * VEC + col % VEC
 
-        # Each 16-lane group reads four rows and sixteen columns. The
-        # transposed read returns one column of those four rows per lane.
-        y = h * 4 + l16 // 4
-        vc = (lm // 16) * 16 + (l16 % 4) * 4
+        # A transposed 64-bit read spans four BF16 or eight FP8 keys.
+        # FP8's second group of four follows the score accumulator layout.
+        tr_row = l16 // (16 // TR_N)
+        y = h * 4 + (tr_row // 4) * (4 * GROUPS) + tr_row % 4
+        vc = (lm // 16) * 16 + (l16 % (16 // TR_N)) * TR_N
 
         # The P operand is packed in the score accumulator order. Read
         # the corresponding four-key groups of V in exactly that order.
@@ -434,14 +484,17 @@ def build_dense_fwd(
                 r = (c // ACC) * M + h * 4 + acc_row(c % ACC)
                 return lds_load(v_lds, r * DV + lds_col(r, lm + D_OFFS[dt], VL), 1)
             parts = []
-            for part in range_constexpr(LANE_K // 4):
-                f = c * LANE_K + part * 4
+            for part in range_constexpr(PV_LANE_K // TR_N):
+                f = c * PV_LANE_K + part * TR_N
                 kb = (f // ACC) * M + acc_row(f % ACC)
                 r = kb + y
                 off = r * DV + lds_col(r, vc + D_OFFS[dt], VL)
                 vec = lds_load_tr(v_lds, off)
-                parts.extend([vec[i] for i in range_constexpr(4)])
-            return Vec.from_elements(parts, elem)
+                parts.extend([vec[i] for i in range_constexpr(TR_N)])
+            v_frag = Vec.from_elements(parts, elem)
+            if const_expr(wide_pv):
+                return v_frag.to(fx.Float32).to(fx.BFloat16)
+            return v_frag
 
         neg_inf = fx.Float32(float("-inf"))
         f_zero = fx.Float32(0.0)
@@ -560,7 +613,19 @@ def build_dense_fwd(
                     o, w = QK_STEPS[ks]
                     n = M * w // WAVE
                     r = lm + b * M
-                    k_a = lds_load(k_lds, r * D + lds_col(r, column(o, n), KL), n)
+                    if const_expr(fp8):
+                        # The two 16-byte chunks have independent LDS swizzles.
+                        parts = [
+                            lds_load(
+                                k_lds, r * D + lds_col(r, column(o, n) + j * 16, KL), 16
+                            )
+                            for j in range_constexpr(2)
+                        ]
+                        k_a = Vec.from_elements(
+                            [p[i] for p in parts for i in range_constexpr(16)], elem
+                        )
+                    else:
+                        k_a = lds_load(k_lds, r * D + lds_col(r, column(o, n), KL), n)
                     s = mfma[w](k_a, q_frag[ks], s)
                 for i in range_constexpr(ACC):
                     score = s[i]
@@ -635,6 +700,10 @@ def build_dense_fwd(
                 e = [fx.math.fma(xi, c_scale, f_zero - m_use) for xi in x]
             else:
                 e = [xi - m_use for xi in x]
+            if const_expr(fp8_pv):
+                # Scale both numerator and denominator by 256 to keep small
+                # probabilities representable when the PV operand rounds to E4M3.
+                e = [ei + fx.Float32(8.0) for ei in e]
             p = [fx.Float32(fx.exp2(ei, fastmath="afn")) for ei in e]
             l_new = l_old * alpha
             for pi in p:
@@ -650,9 +719,9 @@ def build_dense_fwd(
                 ]
             else:
                 p_b = [
-                    Vec.from_elements(p[c * LANE_K : (c + 1) * LANE_K], fx.Float32).to(
-                        elem
-                    )
+                    Vec.from_elements(
+                        p[c * PV_LANE_K : (c + 1) * PV_LANE_K], fx.Float32
+                    ).to(fx.BFloat16 if wide_pv else elem)
                     for c in range_constexpr(PV_STEPS)
                 ]
 
@@ -662,7 +731,7 @@ def build_dense_fwd(
             for dt in range_constexpr(D_TILES):
                 acc = o_acc[dt]
                 for c in range_constexpr(PV_STEPS):
-                    acc = mfma[KD](read_v(dt, c), p_b[c], acc)
+                    acc = pv_mfma(read_v(dt, c), p_b[c], acc)
                 o_acc[dt] = acc
             return [m_new, l_new] + o_acc
 
@@ -687,6 +756,8 @@ def build_dense_fwd(
                 results = yield process_tile(state, t, True)
         rocdl.wait_asyncmark(0)
         m_fin = fx.Float32(results[0])
+        if const_expr(fp8_pv):
+            m_fin = m_fin - fx.Float32(8.0)
         l_sum = row_reduce(fx.Float32(results[1]), lambda a, b: a + b)
         l_pos = l_sum > f_zero
         inv = fx.Float32(l_pos.select(fx.Float32(1.0) / l_sum, f_zero))
@@ -712,7 +783,7 @@ def build_dense_fwd(
                     )
                     out = vec * inv4
                     if const_expr(not fp32_output and not fp32):
-                        out = out.to(elem)
+                        out = out.to(out_elem)
                     if const_expr(padded_q):
                         out = q_ok.select(out, Vec.filled(4, 0.0, out_elem))
                     col = h * 4 + acc_row(i * 4) + D_OFFS[dt]

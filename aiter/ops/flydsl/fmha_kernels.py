@@ -1522,7 +1522,14 @@ def _dense_inputs(q, k, v):
     dv = v.size(-1)
     _dense_tensor(k, q.device, (b, sk, hk, d), "k", q.dtype)
     _dense_tensor(v, q.device, (b, sk, hk, dv), "v", q.dtype)
-    if not b or not h or not hk or h % hk or not (0 < d <= 256 and 0 < dv <= 256):
+    wide_fp8 = q.dtype == torch.float8_e4m3fn and d == 320 and dv in (64, 96)
+    if (
+        not b
+        or not h
+        or not hk
+        or h % hk
+        or not ((0 < d <= 256 and 0 < dv <= 256) or wide_fp8)
+    ):
         raise ValueError("invalid dense attention batch, head count or head dimension")
     if sq + sk > _INT32_MAX - 256:
         raise ValueError("dense token indices must fit in int32")
@@ -1597,6 +1604,12 @@ def _dense_tiles(sq, d, dv, dtype):
     if dtype != torch.float32 and sq > 128 and min(d, dv) >= 32 and max(d, dv) <= 192:
         return 128, (128 if max(d, dv) <= 128 else 64), 4
     return 64, 64, 4
+
+
+def _dense_fp8_tiles(sq, batch_heads):
+    # On MI355X the 64-row grid fills all 256 CUs at 16K query rows.
+    # At twice that work, 128-row groups can reuse each KV tile more.
+    return (128, 128, 4) if sq * batch_heads >= 32768 else (64, 128, 4)
 
 
 def _dense_width(d):
@@ -1681,8 +1694,9 @@ def flydsl_mha_fwd(
     signed_scores=False,
     *,
     fp32_output=False,
+    fp8_mfma=True,
 ):
-    """Dense BSHD forward for gfx950. Called inside the mha_fwd custom op."""
+    """Dense BSHD forward on gfx950. fp8_mfma requests direct E4M3 input tiles."""
     from ...jit.utils.chip_info import get_gfx_runtime
 
     if get_gfx_runtime() != "gfx950":
@@ -1691,7 +1705,7 @@ def flydsl_mha_fwd(
     from .kernels.fmha_dense_gfx950 import build_dense_fwd
     from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
-    b, sq, sk, h, hk, _, dv = _dense_inputs(q, k, v)
+    b, sq, sk, h, hk, d, dv = _dense_inputs(q, k, v)
     scale = float(softmax_scale)
     if not math.isfinite(scale):
         raise ValueError("softmax_scale must be finite")
@@ -1705,9 +1719,10 @@ def flydsl_mha_fwd(
     ):
         raise ValueError("descales require FP8 Q/K/V and all three scale tensors")
     per_head_scales = None
+    direct_fp8 = False
     if fp8:
-        # E4M3 is exactly representable in BF16. Keep scales in FP32 and
-        # consume them in the kernel without expanding them across Q heads.
+        # Both the direct and converted paths consume FP32 scales in the
+        # kernel without expanding them across Q heads.
         if q_descale is not None:
             for descale in descales:
                 if descale.device != q.device or descale.dtype != torch.float32:
@@ -1716,8 +1731,28 @@ def flydsl_mha_fwd(
                     raise ValueError("expected a per-tensor or [B, Hkv] descale")
             descales = tuple(s.contiguous() for s in descales)
             per_head_scales = tuple(s.numel() != 1 for s in descales)
-        q, k, v = _dense_cast_fp8_qkv(q, k, v)
-    if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        direct_fp8 = (
+            fp8_mfma
+            and per_head_scales is not None
+            and d % 64 == 0
+            and dv % 32 == 0
+            and not dropout_p
+            and not sink_size
+            and all(
+                t is None
+                for t in (cu_seqlens_q, cu_seqlens_kv, bias, alibi_slopes, sink_ptr)
+            )
+            and all(
+                t.stride(-1) == 1
+                and t.data_ptr() % 16 == 0
+                and all(s % 16 == 0 for s in t.stride()[:-1])
+                for t in (q, k, v)
+            )
+        )
+        if not direct_fp8:
+            # E4M3 values are exactly representable in BF16.
+            q, k, v = _dense_cast_fp8_qkv(q, k, v)
+    elif q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError("expected BF16, FP16, FP32 or FP8 inputs")
     left, right, ns, sink, bias, slopes, cuq, cuk = _dense_features(
         q,
@@ -1732,7 +1767,7 @@ def flydsl_mha_fwd(
         cu_seqlens_q,
         cu_seqlens_kv,
     )
-    out_dtype = torch.float32 if fp32_output else q.dtype
+    out_dtype = torch.float32 if fp32_output else torch.bfloat16 if fp8 else q.dtype
     if out is not None:
         _dense_tensor(out, q.device, (b, sq, h, dv), "out", out_dtype)
     # On gfx950 the 16-byte DMA and Q loads also accept element-aligned
@@ -1777,6 +1812,8 @@ def flydsl_mha_fwd(
         rand.zero_()
     if sq and sk:
         bm, bn, waves = _dense_tiles(sq, width, value_width, q.dtype)
+        if direct_fp8:
+            bm, bn, waves = _dense_fp8_tiles(sq, b * h)
         plain_bf16 = (
             input_dtype == torch.bfloat16
             and (width, value_width) in ((64, 64), (128, 128), (192, 128))

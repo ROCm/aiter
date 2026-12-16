@@ -1367,22 +1367,53 @@ def check_dense_auto_dispatch():
             assert torch.equal(*outputs)
             assert torch.isfinite(outputs[0]).all()
 
-        # ASM must never receive the per-KV-head scales that failed the
-        # reference check, even when its D128 kernel wins for a single scale.
-        q, k, v = [
-            torch.randn(2, 1024, h, 128, device="cuda").to(torch.float8_e4m3fn)
-            for h in (8, 2, 2)
-        ]
-        for shape, causal, count in (
-            ((1,), False, 1),
-            ((1,), True, 0),
-            ((2, 2), False, 0),
+
+def check_dense_fp8_dispatch():
+    """Verify the automatic FP8 choices and the explicit dense override."""
+    from aiter.ops.flydsl import fmha_kernels as fm
+
+    torch.manual_seed(42)
+    with (
+        patch.object(mha, "ENABLE_CK", True),
+        patch.object(mha, "fmha_v3_fwd", wraps=mha.fmha_v3_fwd) as asm,
+        patch.object(
+            fm, "flydsl_flash_attn_batch_fwd", wraps=fm.flydsl_flash_attn_batch_fwd
+        ) as native,
+        patch.object(fm, "flydsl_mha_fwd", wraps=fm.flydsl_mha_fwd) as dense,
+        patch.object(
+            fm, "_dense_cast_fp8_qkv", side_effect=AssertionError("unexpected QKV cast")
+        ),
+        patch.dict(os.environ, {"AITER_FORCE_FLYDSL_MHA_FWD": "0"}),
+    ):
+        for d, dv, sq, sk, h, causal, per_head, expected in (
+            (128, 128, 1024, 1024, 16, False, False, dense),
+            (256, 256, 1024, 1024, 16, False, False, dense),
+            (128, 128, 2048, 2048, 32, False, False, asm),
+            (128, 128, 2048, 2048, 32, True, False, dense),
+            (256, 256, 4096, 4096, 16, False, False, asm),
+            (128, 128, 1, 4096, 32, False, False, native),
+            (128, 128, 1, 2048, 32, False, False, dense),
+            (192, 128, 4096, 4096, 16, False, False, native),
+            (192, 128, 3072, 3072, 32, False, False, dense),
+            (128, 128, 2048, 2048, 32, False, True, dense),
+            (192, 128, 4096, 4096, 16, False, True, dense),
         ):
-            asm.reset_mock()
+            q, k, v = [
+                torch.randn(1, s, heads, dim, device="cuda").to(torch.float8_e4m3fn)
+                for s, heads, dim in ((sq, h, d), (sk, h // 4, d), (sk, h // 4, dv))
+            ]
+            shape = (1, h // 4) if per_head else (1,)
             scales = [torch.rand(shape, device="cuda") * 0.4 + 0.8 for _ in range(3)]
-            out = aiter.flash_attn_fp8_pertensor_func(q, k, v, *scales, causal=causal)
-            assert asm.call_count == count
-            assert out.dtype == torch.bfloat16 and torch.isfinite(out).all()
+            for force in (False, True) if expected is not dense else (False,):
+                for fn in (asm, native, dense):
+                    fn.reset_mock()
+                os.environ["AITER_FORCE_FLYDSL_MHA_FWD"] = str(int(force))
+                out = aiter.flash_attn_fp8_pertensor_func(
+                    q, k, v, *scales, causal=causal
+                )
+                assert sum(fn.call_count for fn in (asm, native, dense)) == 1
+                (dense if force else expected).assert_called_once()
+                assert out.dtype == torch.bfloat16 and torch.isfinite(out).all()
 
 
 def check_dense_fast_paths():
@@ -1712,6 +1743,76 @@ def check_dense_long_forward():
             build.assert_not_called()
 
 
+def check_dense_fp8_mfma():
+    """Check the direct dense E4M3 path, including partial tiles and GQA."""
+    from aiter.ops.flydsl import fmha_kernels as fm
+
+    torch.manual_seed(123)
+    with (
+        patch.dict(os.environ, {"AITER_FORCE_FLYDSL_MHA_FWD": "1"}),
+        patch.object(mha, "fmha_v3_fwd", side_effect=AssertionError("unexpected ASM")),
+        patch.object(
+            fm,
+            "flydsl_flash_attn_batch_fwd",
+            side_effect=AssertionError("unexpected dual-wave"),
+        ),
+        patch.object(
+            fm, "_dense_cast_fp8_qkv", side_effect=AssertionError("unexpected QKV cast")
+        ),
+    ):
+        for d, dv, sq, sk, causal, per_head in (
+            (64, 96, 71, 259, True, False),
+            (128, 128, 512, 512, False, False),
+            (192, 128, 257, 193, True, False),
+            (256, 256, 257, 513, False, True),
+            (256, 256, 1024, 1024, False, False),
+            (320, 64, 128, 512, True, False),
+            (320, 96, 193, 217, False, False),
+        ):
+            qkv = [
+                (torch.randn(2, s, heads, dim, device="cuda") * 32).to(
+                    torch.float8_e4m3fn
+                )
+                for s, heads, dim in ((sq, 8, d), (sk, 2, d), (sk, 2, dv))
+            ]
+            scales = [
+                (torch.rand((2, 2) if per_head else (1,), device="cuda") * 0.4 + 0.75)
+                / 32
+                for _ in qkv
+            ]
+            inputs = [
+                x.float()
+                * (
+                    s.repeat_interleave(x.size(2) // 2, 1)[:, None, :, None]
+                    if per_head
+                    else s
+                )
+                for x, s in zip(qkv, scales)
+            ]
+            ref, ref_lse = run_torch_batch(
+                *inputs, d**-0.5, causal, True, None, (-1, -1)
+            )
+            out, lse = flash_attn_func(
+                *qkv,
+                causal=causal,
+                return_lse=True,
+                q_descale=scales[0],
+                k_descale=scales[1],
+                v_descale=scales[2],
+            )
+            assert out.dtype == torch.bfloat16
+            tol = 0.01 if per_head else 0.1
+            assert checkAllclose(ref, out.float(), rtol=tol, atol=tol) == 0
+            torch.testing.assert_close(lse, ref_lse, rtol=1e-3, atol=1e-3)
+            if per_head:
+                with patch.object(mha, "ENABLE_CK", False):
+                    fp32 = aiter.flash_attn_fp8_pertensor_func(
+                        *qkv, *scales, causal=causal
+                    )
+                assert fp32.dtype == torch.float32
+                assert checkAllclose(ref, fp32, rtol=0.01, atol=0.01) == 0
+
+
 def check_dense_fp8_cast():
     """Check the fused vector cast and the unaligned and strided fallbacks."""
     from aiter.ops.flydsl.fmha_kernels import _dense_cast_fp8_qkv
@@ -1883,11 +1984,13 @@ def check_dense_inference():
             ),
         ):
             check_dense_auto_dispatch()
+            check_dense_fp8_dispatch()
             check_dense_fast_paths()
             check_dense_long_forward()
             check_dense_graph_replay()
             check_dense_vector_inputs()
             check_dense_fp8_cast()
+            check_dense_fp8_mfma()
             check_dense_tiled_backward()
             check_direct_dense()
             check_dense_training(alibi=False, compiled=True)

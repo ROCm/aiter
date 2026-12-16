@@ -272,8 +272,14 @@ def _supports_dense_flydsl(q, v):
         _use_dense_flydsl()
         and q.dtype
         in (torch.bfloat16, torch.float16, torch.float32, torch.float8_e4m3fn)
-        and q.size(-1) <= 256
-        and v.size(-1) <= 256
+        and (
+            (q.size(-1) <= 256 and v.size(-1) <= 256)
+            or (
+                q.dtype == torch.float8_e4m3fn
+                and q.size(-1) == 320
+                and v.size(-1) in (64, 96)
+            )
+        )
     )
 
 
@@ -319,20 +325,48 @@ def _gfx950_bf16_fwd_backend(sq, sk, batch_heads, d, dv, causal):
     return "opus" if rows >= 49152 else "asm"
 
 
-def _gfx950_fp8_fwd_backend(sq, sk, batch_heads, d, causal, q_descale):
-    # Nonuniform [B, Hkv] scales failed the FP32 reference on gfx950 ASM.
-    if q_descale is None or q_descale.shape != (1,) or sq != sk or sq <= 128:
+def _gfx950_fp8_fwd_backend(sq, sk, batch_heads, d, dv, causal, descales):
+    """Prefer dense E4M3 except for measured MI355X fast paths."""
+    # Only per-tensor scales qualify. ASM failed the reference on nonuniform
+    # [B, Hkv] scales, and dual-wave only consumes per-tensor scales.
+    if any(s is None or s.shape != (1,) for s in descales):
         return "flydsl"
-    if d == 128:
+
+    rows = batch_heads * sq
+    if d == dv and d in (128, 256):
+        # Dual-wave can split a long KV reduction across workgroups.
+        if d == 128 and not causal and 0 < sq <= 128 and sk >= 4096:
+            return "native"
+        # At 128 rows per block, full attention crosses over at 384 blocks.
+        # D128 also benefits on long sequences with fewer query heads.
+        if d == 128 and not causal and sq == sk and sq >= 3072 and rows >= 24576:
+            return "asm"
+        if sq == sk and sq >= 1536 and rows >= (98304 if causal else 49152):
+            return "asm"
+        if not causal and sq > sk >= 2048 and rows >= 65536:
+            return "asm"
+        return "flydsl"
+
+    # For D192/V128, a partially occupied second grid of 256-row
+    # dual-wave blocks loses to dense. Keep the full-grid wins.
+    if d == 192 and dv == 128 and sq == sk:
         if causal:
-            return "asm" if sq >= 2048 and batch_heads * sq >= 65536 else "flydsl"
-        if sq >= 2048 and batch_heads * sq < 32768:
-            return "flydsl"
-        return "asm" if sq >= 512 else "flydsl"
-    if d == 256:
-        if causal and 256 < sq <= 1024 and batch_heads * sq <= 16384:
-            return "flydsl"
-        return "asm"
+            if (batch_heads <= 8 and sq >= 4096) or (batch_heads >= 32 and sq >= 3072):
+                return "native"
+        elif (sq >= 1536 and 49152 <= rows <= 65536) or (
+            sq >= 4096 and (batch_heads <= 8 or rows >= 131072)
+        ):
+            return "native"
+        return "flydsl"
+
+    # The remaining dual-wave wins have a narrow V and long context.
+    if (
+        dv <= 128
+        and min(sq, sk) >= 2048
+        and max(sq, sk) >= 4096
+        and (not causal or (d == 192 and dv == 96 and sq == sk))
+    ):
+        return "native"
     return "flydsl"
 
 
@@ -2797,7 +2831,13 @@ def _flash_attn_forward(
                 preferred = "flydsl"
         elif q.dtype == torch.float8_e4m3fn:
             preferred = _gfx950_fp8_fwd_backend(
-                seqlen_q, seqlen_k, batch_size * nhead_q, hdim_q, causal, q_descale
+                seqlen_q,
+                seqlen_k,
+                batch_size * nhead_q,
+                hdim_q,
+                hdim_v,
+                causal,
+                (q_descale, k_descale, v_descale),
             )
         else:
             preferred = "flydsl"
@@ -2936,7 +2976,8 @@ def _flash_attn_forward(
             sink_size,
             sink_ptr,
             return_lse,
-            False,
+            fp32_output=False,
+            prefer_native=preferred == "native",
         )
         S_dmask = q.new_empty((0,))
         rng_state = q.new_empty((2,), dtype=torch.int64)
@@ -3665,6 +3706,7 @@ def _dense_fp8_fake(
     sink,
     return_lse,
     fp32_output,
+    prefer_native=False,
 ):
     dtype = torch.float32 if fp32_output else torch.bfloat16
     return (
@@ -3692,13 +3734,14 @@ def _dense_fp8_forward(
     sink: Tensor | None,
     return_lse: bool,
     fp32_output: bool,
+    prefer_native: bool = False,
 ) -> tuple[Tensor, Tensor]:
-    """Use the native FP8 kernel when eligible, otherwise the dense kernel."""
+    """Use dual-wave only for eligible fast paths. Dense handles every decline."""
     from .flydsl.fmha_kernels import flydsl_flash_attn_batch_fwd, flydsl_mha_fwd
 
     if scale is None:
         scale = q.size(-1) ** -0.5
-    if not fp32_output:
+    if prefer_native and not fp32_output:
         native = flydsl_flash_attn_batch_fwd(
             q,
             k,
@@ -3763,7 +3806,9 @@ def flash_attn_func(
     On gfx950 with FlyDSL installed, dense attention selects OPUS, ASM v3 or
     FlyDSL by shape for either value of ENABLE_CK. ENABLE_CK=0 retains the
     Triton-style dropout scores and empty-KV LSE. AITER_FORCE_FLYDSL_MHA_FWD=1
-    bypasses OPUS and ASM for supported inputs, including backward.
+    bypasses OPUS and ASM for supported inputs, including backward. Dense
+    FlyDSL is the default for scaled E4M3 inference. The override also
+    bypasses the dual-wave FP8 fast paths.
 
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in KV with fewer heads
     than Q. Note that the number of heads in Q must be divisible by the number of heads in KV.

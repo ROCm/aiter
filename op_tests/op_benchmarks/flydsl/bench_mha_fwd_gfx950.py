@@ -6,6 +6,8 @@ Run e.g. HIP_VISIBLE_DEVICES=0 python op_tests/op_benchmarks/flydsl/bench_mha_fw
 Use --shard I --shards N for parallel runs. Each pair shares Q/K/V and GPU.
 Timing includes all GPU kernels (conversions and fills included), excluding
 compilation, warmup and host time. The GPU trace must contain the target kernel.
+Use --backend fp8 for a separate sweep of dense E4M3, the previous BF16
+conversion path, native dual-wave FlyDSL and ASM v3 on their valid shapes.
 """
 
 import argparse
@@ -67,6 +69,38 @@ def cases():
             yield Case("triton", d, dv, causal, dtype="fp32")
 
 
+def fp8_cases():
+    """Cover every native BSHD dimension pair plus ASM D256 and per-head scales."""
+    for causal in (False, True):
+        for d in (64, 128, 192, 256, 320):
+            max_dv = {256: 160, 320: 96}.get(d, 192)
+            for dv in range(64, max_dv + 1, 32):
+                yield Case("fp8", d, dv, causal, dtype="fp8", feature="tensor")
+            if d == 256:
+                yield Case("fp8", d, d, causal, dtype="fp8", feature="tensor")
+        for d in (128, 256):
+            for b, sq, sk, h, hk in (
+                (1, 256, 256, 16, 4),
+                (1, 512, 512, 16, 16),
+                (1, 2048, 2048, 16, 4),
+                (1, 4096, 4096, 16, 4),
+                (2, 128, 2048, 8, 2),
+                (2, 257, 513, 8, 2),
+                (1, 1024, 1024, 8, 1),
+            ):
+                yield Case("fp8", d, d, causal, b, sq, sk, h, hk, "fp8", "tensor")
+            for s in (512, 1024, 2048):
+                yield Case("fp8", d, d, causal, 2, s, s, 8, 2, "fp8", "head")
+        for sq, sk, d, dv, h, hk in (
+            (1, 4096, 128, 128, 32, 8),
+            (73, 317, 192, 128, 6, 2),
+            (2048, 2048, 64, 64, 16, 16),
+            (4096, 4096, 192, 128, 16, 4),
+            (2048, 2048, 128, 128, 32, 8),
+        ):
+            yield Case("fp8", d, dv, causal, 1, sq, sk, h, hk, "fp8", "tensor")
+
+
 def inputs(c):
     torch.manual_seed(42)
     dtype = {
@@ -112,7 +146,7 @@ def inputs(c):
             sink=sink,
         )
         return (baseline, public), ref
-    if c.backend == "asm":
+    if c.backend in ("asm", "fp8"):
 
         def asm():
             return mha.fmha_v3_fwd(
@@ -131,7 +165,38 @@ def inputs(c):
                 v_descale=args.get("v_descale"),
             )[0]
 
-        return (asm, public), ref
+        if c.backend == "asm":
+            return (asm, public), ref
+
+        from aiter.ops.flydsl.fmha_kernels import (
+            flydsl_flash_attn_batch_fwd,
+            flydsl_mha_fwd,
+        )
+
+        scales = {key: args[key] for key in ("q_descale", "k_descale", "v_descale")}
+        native = partial(
+            flydsl_flash_attn_batch_fwd, q, k, v, causal=c.causal, **scales
+        )
+
+        def cast():
+            return flydsl_mha_fwd(
+                q, k, v, 0.0, c.d**-0.5, c.causal, fp8_mfma=False, **scales
+            )[0]
+
+        candidates = {
+            "dense": (public, "dense_fwd_kernel"),
+            "cast": (cast, "dense_fwd_kernel"),
+        }
+        if native() is not None:
+            candidates["native"] = (native, "flash_attn_dualwave")
+        if (
+            c.sq > 128
+            and c.d == c.dv
+            and c.d in (128, 256)
+            and c.h // c.hk in (1, 2, 4, 8, 16)
+        ):
+            candidates["asm"] = (asm, "fmha_fwd_hd")
+        return candidates, ref
     if c.dtype == "fp8":
         from aiter.ops.triton.attention.mha_v3 import flash_attn_func as triton_fwd
 
@@ -143,7 +208,7 @@ def inputs(c):
     return (partial(triton_fwd, q, k, v, **args), public), ref
 
 
-def measure(fn, expected, repeat):
+def measure(fn, expected, repeat, *, single_kernel=False):
     for _ in range(3):
         fn()
     torch.cuda.synchronize()
@@ -158,6 +223,10 @@ def measure(fn, expected, repeat):
             torch.cuda.synchronize()
         events = [e for e in prof.key_averages() if e.device_time_total]
         hits = [e for e in events if expected in e.key]
+        if single_kernel and len(events) > 1:
+            raise RuntimeError(
+                f"Expected a single kernel, got {[e.key[:80] for e in events]}"
+            )
         if (
             len(hits) == 1
             and hits[0].count == repeat
@@ -183,11 +252,7 @@ def compare(c, repeat, rounds):
         "asm": "fmha_fwd_hd",
         "triton": "attn_fwd.kd" if fp8 else "_attn_fwd_IS_CAUSAL",
     }[c.backend]
-    fly = (
-        "flash_attn_dualwave"
-        if c.feature == "tensor" and c.d == 128
-        else "dense_fwd_kernel"
-    )
+    fly = "dense_fwd_kernel"
     settings = {"AITER_FORCE_FLYDSL_MHA_FWD": "1"}
     row = asdict(c)
     times = [[], []]
@@ -237,6 +302,47 @@ def compare(c, repeat, rounds):
     return row
 
 
+@torch.no_grad()
+def compare_fp8(c, repeat, rounds):
+    """Time all eligible implementations with identical FP8 values and scales."""
+    row = asdict(c)
+    with patch.object(mha, "ENABLE_CK", True), patch.dict(
+        os.environ, {"AITER_FORCE_FLYDSL_MHA_FWD": "1"}
+    ):
+        candidates, ref = inputs(c)
+        samples = {name: [] for name in candidates}
+        for name in ("dense", "cast", "native", "asm"):
+            for key in ("max_err", "rmse", "ok", "us", "main_us", "kernel"):
+                row[f"{name}_{key}"] = None
+            if name not in candidates:
+                continue
+            out = candidates[name][0]()
+            assert out.dtype == torch.bfloat16 and out.shape == ref.shape
+            err = (out.float() - ref).abs()
+            row[name + "_max_err"] = err.max().item()
+            row[name + "_rmse"] = err.square().mean().sqrt().item()
+            row[name + "_ok"] = torch.allclose(out.float(), ref, rtol=0.1, atol=0.1)
+            if name == "dense":
+                tol = 0.01 if c.feature == "head" else 0.1
+                torch.testing.assert_close(out.float(), ref, rtol=tol, atol=tol)
+        names = list(candidates)
+        for r in range(rounds):
+            j = r % len(names)
+            for name in names[j:] + names[:j]:
+                total, main, kernel = measure(
+                    *candidates[name], repeat, single_kernel=name == "dense"
+                )
+                samples[name].append((total, main))
+                row[name + "_kernel"] = kernel
+        for name in names:
+            row[name + "_us"], row[name + "_main_us"] = map(median, zip(*samples[name]))
+        for name in ("cast", "native", "asm"):
+            row[name + "_speedup"] = (
+                row[name + "_us"] / row["dense_us"] if row[name + "_ok"] else None
+            )
+    return row
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--csv", required=True)
@@ -244,7 +350,7 @@ def main():
     p.add_argument("--shards", type=int, default=1)
     p.add_argument("--repeat", type=int, default=20)
     p.add_argument("--rounds", type=int, default=3)
-    p.add_argument("--backend", choices=("opus", "asm", "triton"))
+    p.add_argument("--backend", choices=("opus", "asm", "triton", "fp8"))
     args = p.parse_args()
     if get_gfx_runtime() != "gfx950" or not mha._FLYDSL_AVAILABLE:
         p.error("FlyDSL on gfx950 required")
@@ -252,13 +358,15 @@ def main():
         p.error("invalid shard, rounds or repeat")
     writer = None
     with open(args.csv, "w", newline="") as f:
-        for n, c in enumerate(cases()):
+        suite = fp8_cases() if args.backend == "fp8" else cases()
+        for n, c in enumerate(suite):
             if n % args.shards != args.shard or (
                 args.backend and args.backend != c.backend
             ):
                 continue
             print(n, c, flush=True)
-            row = dict(case=n, **compare(c, args.repeat, args.rounds))
+            run = compare_fp8 if c.backend == "fp8" else compare
+            row = dict(case=n, **run(c, args.repeat, args.rounds))
             if writer is None:
                 writer = csv.DictWriter(f, fieldnames=row)
                 writer.writeheader()
