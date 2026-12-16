@@ -9,8 +9,9 @@ switched off with calling_eager_bodies_directly), checks them bit for bit
 against each other and within a row tolerance against the torch reference, and
 times them. The checks before it cover the path a fused_moe call takes, the
 bind that decides it and what its body receives, the profiler event,
-torch.compile, CUDA graph capture, the Opus sort workspace size, and that each
-of the size's three callers asks for it once per shape.
+torch.compile, CUDA graph capture, the Opus sort workspace size, and that the
+calls that need it (the moev2 sort, the gfx942 block-scale pipelines' aux sort,
+the NVFP4 fallback) ask for it once per shape.
 op_tests/test_eager_direct.py covers the direct-call rule itself.
 
 The MoE kernels add the top-k contributions with atomics, so two calls are not
@@ -266,20 +267,23 @@ _CONVERTED = (
 )
 
 
+def _bound(*args, **kwargs):
+    """fused_moe_'s parameters bound to a call as the dispatcher records them:
+    every parameter in signature order, defaults filled in."""
+    bound = inspect.signature(fm.fused_moe_).bind(*args, **kwargs)
+    bound.apply_defaults()
+    return bound.arguments
+
+
 def test_direct_call_only_with_the_schema_scalar_types():
     """fused_moe_'s schema covers every parameter with a type a call can match,
-    so its direct call is reachable through the bind generated for it, which
-    dispatches the scalars the schema converts and None for a tensor that is
-    not optional."""
-    eager_args = fm.fused_moe_._eager_args
-    params = tuple(inspect.signature(fm.fused_moe_).parameters)
-    assert eager_args.params == params
-    assert {params[i] for i in eager_args.tensor_at + eager_args.scalar_at} == set(
-        params
-    )
-    assert all(eager_args.exact)  # every scalar can take the direct call
-    bind = eager_args.bind
-    assert bind is not None
+    so the bind generated for it exists, and it runs a call with exact types
+    directly, recording every parameter as the dispatcher does. It checks each
+    parameter: a value of no schema type in any one place dispatches, and so do
+    the scalars the schema converts and None for a tensor that is not
+    optional."""
+    bind = fm.fused_moe_._eager_args.bind
+    assert bind is not None  # none if a scalar had no type to run directly
     x = torch.zeros(2, device=DEV)
     exact = {
         "hidden_states": x,
@@ -295,16 +299,20 @@ def test_direct_call_only_with_the_schema_scalar_types():
         "quant_type_a": None,
         "post_gemm2_rms_eps": 1e-6,
     }
-    assert bind(**exact)
+    call = bind(**exact)
+    assert call
+    assert list(map(id, call[2])) == list(map(id, _bound(**exact).values()))
+    for name in inspect.signature(fm.fused_moe_).parameters:
+        assert bind(**(exact | {name: object()})) is False, name
     for kwargs in [k for k, _ in _CONVERTED] + [{"w1": None}]:
         assert bind(**(exact | kwargs)) is False, kwargs
 
 
 def test_the_fused_moe_call_takes_the_generated_bind():
     """The bind generated for fused_moe_ runs the call fused_moe() makes (every
-    argument by keyword, enums as their values) directly, and records the very
-    objects that call passed."""
-    eager_args = fm.fused_moe_._eager_args
+    argument by keyword, enums as their values) directly: it records every
+    parameter in signature order, the very objects that call passed, and hands
+    the body those values."""
     calls = []
 
     def record(*args, **kwargs):
@@ -315,10 +323,15 @@ def test_the_fused_moe_call_takes_the_generated_bind():
     with mock.patch.object(fm, "fused_moe_", record):
         _call(QuantType.per_Token, *inputs)
     ((args, kwargs),) = calls
-    call = eager_args.bind(*args, **kwargs)
+    call = fm.fused_moe_._eager_args.bind(*args, **kwargs)
     assert call, "the call fused_moe() makes dispatches"
-    values = dict(zip(eager_args.params, call[2]))
-    assert all(values[name] is value for name, value in kwargs.items())
+    body_args, body_kwargs, values = call
+    bound = _bound(*args, **kwargs)
+    assert list(map(id, values)) == list(map(id, bound.values()))
+    assert list(map(id, body_args)) == list(map(id, values[: len(body_args)]))
+    names = list(bound)
+    for name, value in body_kwargs.items():
+        assert value is values[names.index(name)], name
 
 
 def test_fused_moe_body_gets_the_schema_types():
@@ -435,14 +448,24 @@ def test_moe_sort_asks_the_workspace_size_once():
 
 
 def test_gfx942_block_scale_sort_asks_the_workspace_size_once():
-    """So does the sort of the gfx942 FlyDSL block-scale pipelines."""
-    from aiter.ops.flydsl import fused_moe_gfx942
-
+    """So does the call the gfx942 FlyDSL block-scale pipelines make:
+    moe_sorting with the Opus aux output, here at a 32-row block."""
     _, w, ids, _ = _routes(300, False, seed=82)
-    problem = SimpleNamespace(batch=ids.shape[0], experts=E, topk=TOPK)
     with _workspace_queries() as calls:
         for _ in range(2):
-            fused_moe_gfx942._sort_block_scale(ids, w, problem, 32, None)
+            fm.moe_sorting(
+                ids,
+                w,
+                E,
+                D,
+                dtypes.bf16,
+                32,
+                None,
+                None,
+                0,
+                accumulate=False,
+                output_aux=fm.AUX_SORT_OPUS,
+            )
     assert len(calls) == 1, calls
 
 
