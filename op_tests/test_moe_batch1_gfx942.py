@@ -4,6 +4,7 @@
 import argparse
 import functools
 import statistics
+import sys
 
 import pandas as pd
 import pytest
@@ -263,6 +264,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--seeds", type=int, default=4)
     args = parser.parse_args()
+    if not torch.cuda.is_available() or get_gfx() != "gfx942":
+        print("[skip] moe_batch1_gfx942 runs on gfx942 only")
+        sys.exit(0)
     print(
         pd.DataFrame([run_case(seed) for seed in range(args.seeds)]).to_markdown(
             index=False
