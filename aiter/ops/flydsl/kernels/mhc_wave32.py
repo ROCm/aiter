@@ -83,13 +83,14 @@ def build_mhc(device, width, repeats, quantize, fuse_post, splits, prefill=False
                 for stream in range_constexpr(1, 4):
                     factor = fx.Vector.filled(16, previous_comb[safe_row, stream, source], fx.Float32)
                     mixed = fx.fma(inputs[stream], factor, mixed)
-                rounded = [_rounded(mixed[item]).to(fx.BFloat16) for item in range_constexpr(16)]
+                rounded = mixed.to(fx.BFloat16)
                 activation = fx.make_rmem_tensor(16, fx.BFloat16)
-                activation.store(fx.Vector.from_elements(rounded, fx.BFloat16))
+                activation.store(rounded)
                 if row < rows:
                     for segment in range_constexpr(2):
                         pointer = fx.add_offset(fx.get_iter(residual), destination + segment * 16)
-                        pointer.store(fx.Vector.from_elements(rounded[segment * 8:segment * 8 + 8], fx.BFloat16))
+                        lanes = list(range(segment * 8, segment * 8 + 8))
+                        pointer.store(rounded.shuffle(rounded, lanes))
             else:
                 activation = _fragment(residual, destination, 16)
             offset = tile * 1536 + half * 128 + lane % 16 * 8
