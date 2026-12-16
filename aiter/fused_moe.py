@@ -4318,7 +4318,7 @@ def get_2stage_cfgs(
             # The row key has no gate_mode: a row tuned for one gate/up layout
             # would read the other's w1 rows.
             logger.warning(
-                f"[fused_moe] discarding tuned config {kn1!r} for {keys}: "
+                f"[fused_moe] discarding FlyDSL tuned config for {keys}: "
                 f"{layout_mismatch}; using default heuristics"
             )
             cfg = None

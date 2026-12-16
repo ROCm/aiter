@@ -54,6 +54,15 @@ def _problem(m=64, comm="rs", gpu_model="mi350x"):
     return collective.CommProblem(local, 8, comm, True, gpu_model)
 
 
+def _keep_gui_rows(monkeypatch):
+    """Keep the table's FlyDSL "_gui" rows for `_problem`'s separated problems: the
+    rows serve calls passing gate_mode="interleave", for which the tuner builds no
+    inputs (`search.unsupported`)."""
+    from aiter.moev2.segments import mxfp4
+
+    monkeypatch.setattr(mxfp4, "_flydsl_stage1_layout_mismatch", lambda *_: None)
+
+
 # The rank group.
 
 
@@ -791,9 +800,10 @@ def test_the_search_picks_a_runner_that_beats_the_ordinary_call():
     assert {dict(t.runner[1]).get("grid_cap", 80) for t in runners} == {16, 32, 48, 80}
 
 
-def test_the_ordinary_call_wins_when_no_runner_beats_it():
+def test_the_ordinary_call_wins_when_no_runner_beats_it(monkeypatch):
     from aiter.moev2.tuning import comm_search
 
+    _keep_gui_rows(monkeypatch)
     outcomes = _tune(_problem(64, "rs"), _GroupFake(1.0, _direct_us))
     win = outcomes[0]
     assert comm_search.RUNNER not in win.candidates
@@ -830,9 +840,10 @@ def test_the_ranks_agree_on_a_wrong_output_over_a_failure_to_run():
     assert _agreed(["mismatch: first", "mismatch: b"]) == "mismatch: first"
 
 
-def test_a_near_tie_goes_to_the_ordinary_call_unless_a_runner_wins_again():
+def test_a_near_tie_goes_to_the_ordinary_call_unless_a_runner_wins_again(monkeypatch):
     from aiter.moev2.tuning import collective, comm_search
 
+    _keep_gui_rows(monkeypatch)
     problem = _problem(64, "rs")
     probe = _GroupFake(1000.0, _direct_us)
     best = _brute_force(problem, probe, (), None, comm_search.COMM_DEFAULTS)
@@ -970,9 +981,10 @@ def test_runner_sets_a_failure_leaves_apart_restart_the_group(monkeypatch, kept)
     )
 
 
-def test_this_gpu_models_shipped_runner_is_the_current_call():
+def test_this_gpu_models_shipped_runner_is_the_current_call(monkeypatch):
     from aiter.moev2.tuning import cli, comm_search
 
+    _keep_gui_rows(monkeypatch)
     problem = _problem(64, "rs", gpu_model="mi355x")
     seeds = cli.read_seeds([str(_TABLE)], problem, "gfx950", 256)
     shipped = dict(next(s for s in seeds if s.token == 64).spec[1])

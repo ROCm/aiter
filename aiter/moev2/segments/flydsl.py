@@ -873,6 +873,11 @@ def _flydsl_stage1_layout_mismatch(kernel_name, gate_mode, gate_up_interleave=No
     have no gate_mode column, so a tuned row may name a kernel for the other layout.
     """
     params = _get_flydsl_moe_kernels().get_flydsl_kernel_params(kernel_name) or {}
+    # The gfx942 a8w4 ("_g942") kernels read w1 relaid by shuffle_weight_a8w4_gfx942,
+    # which refuses interleaved gate/up, and check_a8w4_gfx942_inputs refuses any
+    # other w1, so their layout is checked where the weights are relaid.
+    if _get_flydsl_moe_kernels().is_a8w4_gfx942_kernel(params):
+        return None
     kernel_gate_mode = params.get("gate_mode")
     if kernel_gate_mode not in (GateMode.SEPARATED.value, GateMode.INTERLEAVE.value):
         return None
