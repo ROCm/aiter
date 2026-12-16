@@ -182,8 +182,8 @@ def test_fp32q_aot_specializes_only_epilogue(monkeypatch):
     from flydsl.expr import Stream
 
     from aiter.aot.flydsl import mxfp4_moe as aot
+    from aiter.aot.flydsl.aot_cache import _arg_signature
     from aiter.ops.flydsl import mxfp4_gemm1_kernels as g1
-    from aiter.ops.flydsl.aot_cache import _arg_signature
 
     row = {
         "token": 32768,

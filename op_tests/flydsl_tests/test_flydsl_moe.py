@@ -1268,8 +1268,15 @@ def test_flydsl_situv2_1rcp_edge_values(
             & ((gate / beta).abs() >= 1e-3)
             & ((up / linear_beta).abs() >= 1e-3)
         )
-        per_elem_rel = ((out[nz] - ref[nz]).abs() / ref[nz].abs()).max().item()
-        assert per_elem_rel < 5e-4, f"max per-elem rel err={per_elem_rel:.3e}"
+        err = checkAllclose(
+            out[nz].float(),
+            ref[nz],
+            rtol=5e-4,
+            atol=0,
+            tol_err_ratio=0,
+            msg="SiTUv2 1-rcp",
+        )
+        assert err == 0, f"SiTUv2 1-rcp: {err:.2%} of elements outside tolerance"
         if beta == 4.0 and linear_beta == 25.0:
             g87 = (gate == -87.0) & (up == 5.0)
             assert g87.any() and (out[g87].abs() > 1e-37).all()
