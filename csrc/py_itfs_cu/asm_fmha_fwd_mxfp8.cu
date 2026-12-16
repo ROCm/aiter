@@ -733,6 +733,12 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
         // workers get a task; shorter prefixes also benefit at 12..14 tiles.
         const int64_t prefix_bound = max_seqlen_k - q_len;
         const auto tail_tiles = (tiles - 1) % 16 + 1;
+        // Equal packed first prefills: each sequence fills unpaired rounds
+        // (2048 rows), or the batch fills paired rounds (4096 rows).
+        const bool pair_batch = cus == 256 && q_heads == 32 && kv_heads == 4 &&
+                                batch > 1 && total_q <= 16384 && total_q == batch * q_len &&
+                                window_size == 0 && prefix_bound == 0 && q_len >= 1024 &&
+                                q_len % 512 == 0 && (q_len % 2048 == 0 || total_q % 4096 == 0);
         const bool pair_full = muse_tp4 && window_size == 0 &&
                                ((q_len == 16384 && max_seqlen_k <= 131072) ||
                                 (q_len <= 12288 && prefix_bound <= 16384 && tail_tiles >= 15) ||
@@ -741,13 +747,14 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
         // The remaining 1..2 tiles get 4..8 independent 64-row groups per head
         // instead of leaving most CUs idle for an entire 256-row round.
         if(muse_tp4 && window_size == 0 && !small_tiles && tiles > 16 && tiles <= 34 &&
-           tail_tiles <= 2 && max_seqlen_k <= 131072)
+           tail_tiles <= 2 && max_seqlen_k <= 196608)
         {
             gdx        = (tiles - tail_tiles) / 2;
             middle_gdx = tail_tiles * (tile_q / kMiddleTileQ);
             opt        = kOptVarlenQ;
         }
-        else if(!small_tiles && tiles >= 2 && ((window_size > 0 && !unpair_tail) || pair_full))
+        else if(!small_tiles && tiles >= 2 &&
+                ((window_size > 0 && !unpair_tail) || pair_full || pair_batch))
         {
             gdx = ceil_div_u64(tiles, 2);
             opt = kOptVarlenQ; // paired: tile x and tiles_b - 1 - x of its sequence

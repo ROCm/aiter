@@ -787,6 +787,9 @@ PAGED_VARLEN_Q_CASES = [
     (32, 4, -1, "3585:19969"),
     # Two 256-row tiles between the outer pairs, last row on a partial KV page.
     (32, 4, -1, "4353:5000"),
+    # Paired first prefills must mirror tiles within each packed sequence.
+    (32, 4, -1, "2048:2048 2048:2048"),
+    (32, 4, -1, "1024:1024 1024:1024 1024:1024 1024:1024"),
     # first prefills (q == kv), 1-token chunks and windows below 64
     (32, 4, -1, "1:1 256:256 1000:1000 17:5017 1:300"),
     (128, 16, -1, "700:700 1:1 300:2348"),
@@ -1228,7 +1231,7 @@ PAGED_CI_CASES = [
     *PAGED_SPLIT_KV_CASES[-4:],
     *PAGED_SHORT_ROW_CASES,
 ]
-PAGED_VARLEN_Q_CI_CASES = [PAGED_VARLEN_Q_CASES[2], *PAGED_VARLEN_Q_CASES[-6:]]
+PAGED_VARLEN_Q_CI_CASES = [PAGED_VARLEN_Q_CASES[2], *PAGED_VARLEN_Q_CASES[-8:]]
 
 
 @_requires_gfx1250
