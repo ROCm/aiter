@@ -6,6 +6,7 @@ import torch
 
 from aiter.ops.triton.attention.pa_prefill_sparse import pa_prefill_sparse
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.device_info import get_num_sms
 
 DEVICE_ARCH = arch_info.get_arch()
 
@@ -411,9 +412,9 @@ def test_pa_prefill_sparse_extend_only(T, H, D, prefix_len, extend_len):
     torch.testing.assert_close(out, ref, atol=5e-3, rtol=5e-3)
 
 
-# H=32 and 64 take the single-pass kernel (H=64 as two head groups), H=16
-# mla_gluon. T=16384 with 512 slots per row gives an 8 GiB pool, so KV offsets
-# need 64 bits.
+# mla_gluon runs H=16 as bh16bn64, H=32 as bh32bn64 (one program per query row
+# at these T) and H=64 as bh64. T=16384 with 512 slots per row gives an 8 GiB
+# pool, so KV offsets need 64 bits.
 @pytest.mark.parametrize("T", [1024, 16384])
 @pytest.mark.parametrize("H", [16, 32, 64])
 @pytest.mark.parametrize("D", [512])
@@ -567,25 +568,36 @@ def test_pa_prefill_sparse_single_source(H, dtype, with_sink):
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
 
-def _check_gfx950_single_source(T, H, with_sink, scale):
-    """Ragged rows (partial last tiles, short and empty rows) against the
-    reference. Empty rows must write zeros into the NaN-filled out."""
+def _gfx950_only():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     if DEVICE_ARCH != "gfx950":
         pytest.skip("covers the gfx950 single-source branch")
 
+
+def _check_gfx950_single_source(T, H, with_sink, scale, row_len=None):
+    """Rows against the reference, written into a NaN-filled out: ragged rows
+    (partial last tiles, short and empty rows), or row_len slots in each row."""
+    _gfx950_only()
     D, max_len, num_kv, dev = 512, 640, 4096, "cuda"
     torch.manual_seed(0)
     q = torch.randn(T, H, D, dtype=torch.bfloat16, device=dev)
     kv = torch.randn(num_kv, D, dtype=torch.bfloat16, device=dev)
     # Sinks near the rows' log-denominators, so that a wrong sink moves the
-    # output past the tolerance. A strided view: the kernel reads the sink
-    # with its stride.
+    # output past the tolerance. A strided view: bh32bn64 reads the sink with
+    # its stride.
     sink = None
     if with_sink:
         sink = (torch.randn(2 * H, dtype=torch.float32, device=dev) + 5)[::2]
-    _, indptr, indices = _ragged_rows(T, max_len, num_kv, dev)
+    if row_len is None:
+        _, indptr, indices = _ragged_rows(T, max_len, num_kv, dev)
+    else:
+        indptr = torch.arange(
+            0, (T + 1) * row_len, row_len, dtype=torch.int32, device=dev
+        )
+        indices = torch.randint(
+            0, num_kv, (T * row_len,), dtype=torch.int32, device=dev
+        )
 
     ref = _sparse_prefill_attn_torch(
         q, kv, indices, indptr, None, None, None, sink, scale
@@ -595,22 +607,43 @@ def _check_gfx950_single_source(T, H, with_sink, scale):
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
 
-# The gfx950 single-pass kernel, also at softmax_scale=0, where a masked score
-# times the scale must not become NaN. T is not a multiple of 64.
+# Ragged rows, also at softmax_scale=0, where a masked score times the scale
+# must not become NaN. On 256 CUs mla_gluon runs H=32 at T=300, and H=64 at
+# both T (not multiples of 64), as bh32bn64; H=32 at T=48 as bh16bn64 with
+# several KV splits.
 @pytest.mark.parametrize("scale", [512**-0.5, 0.0], ids=["scaled", "zero-scale"])
 @pytest.mark.parametrize("with_sink", [True, False])
 @pytest.mark.parametrize("H", [32, 64])
 @pytest.mark.parametrize("T", [300, 48])
-def test_pa_prefill_sparse_gfx950_single_pass(T, H, with_sink, scale):
+def test_pa_prefill_sparse_gfx950_ragged(T, H, with_sink, scale):
     _check_gfx950_single_source(T, H, with_sink, scale)
 
 
-# The single-pass kernel masks scores to -inf before scaling them, so a
-# negative scale goes to mla_gluon, which serves H=32 at any T.
+# One slot in each row, as in the first rows of a causal top-k index list.
+@pytest.mark.parametrize("with_sink", [True, False])
+@pytest.mark.parametrize("H", [32, 64])
+def test_pa_prefill_sparse_gfx950_one_slot(H, with_sink):
+    _check_gfx950_single_source(300, H, with_sink, 512**-0.5, row_len=1)
+
+
+# bh32bn64 masks scores to -inf before scaling them, so mla_gluon runs a
+# negative scale as bh16bn64, at any T.
 @pytest.mark.parametrize("with_sink", [True, False])
 @pytest.mark.parametrize("T", [300, 48])
 def test_pa_prefill_sparse_gfx950_negative_scale(T, with_sink):
     _check_gfx950_single_source(T, 32, with_sink, -(512**-0.5))
+
+
+# Both sides of each bound of bh32bn64: at H=32 it takes T above CUs // 2 (one
+# KV split when a program computes 32 heads of a row), at H=64 a T that bh64
+# cannot run (not a multiple of 64). Rows of 256 slots keep bh64 within its
+# row-length bound.
+@pytest.mark.parametrize("side", ["outside", "inside"])
+@pytest.mark.parametrize("H", [32, 64])
+def test_pa_prefill_sparse_gfx950_regime_bounds(H, side):
+    _gfx950_only()
+    T = (get_num_sms() // 2 if H == 32 else 256) + (side == "inside")
+    _check_gfx950_single_source(T, H, True, 512**-0.5, row_len=256)
 
 
 # Head dims other than 512 take the autotuned launch on every arch; 576 also

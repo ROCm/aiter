@@ -1310,6 +1310,58 @@ def test_mla_gluon_prefill_attn_sink(num_queries, with_sink):
     torch.testing.assert_close(lse.view(lse_ref.shape), lse_ref, atol=1e-3, rtol=0)
 
 
+# The bh32bn64 regime: 32 heads with more queries than half the CUs, and 64
+# heads where bh64 cannot run (a query count that is not a multiple of 64, or a
+# min_kv_seq_len below its bound). Queries of 0 to 640 keys.
+@pytest.mark.parametrize("with_sink", [True, False])
+@pytest.mark.parametrize("nhead, num_queries", [(32, 300), (64, 300), (64, 256)])
+def test_mla_gluon_prefill_single_pass(nhead, num_queries, with_sink):
+    if DEVICE_ARCH != "gfx950":
+        pytest.skip("Gluon MLA decode is gfx950-only")
+    from aiter.ops.triton.gluon.mla_gluon import mla_gluon
+
+    random.seed(0)
+    torch.manual_seed(0)
+    lens = [random.randint(1, 640) for _ in range(num_queries)]
+    lens[2] = 0
+    lens[5] = 1
+    kv_c, block_table, q_nope, _ = _split_rebalance_inputs(
+        num_queries, 1, nhead, torch.bfloat16, max(lens)
+    )
+    kv_c = kv_c[:, :512].contiguous()
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
+    page_table, seq_info = _paged_seq_info(block_table, seq_lens, use_2d_view=False)
+    sm_scale = 1.0 / (kv_c.shape[-1] ** 0.5)
+    attn_sink = (
+        torch.randn(nhead, dtype=torch.float32, device="cuda") + 4.0
+        if with_sink
+        else None
+    )
+    o, lse = mla_gluon(
+        q_nope=q_nope[:, 0],
+        q_pe=None,
+        kv_c=kv_c,
+        # NaN, so that a row the kernel does not write fails
+        o=torch.full(
+            q_nope[:, 0].shape, float("nan"), dtype=torch.bfloat16, device="cuda"
+        ),
+        page_table=page_table,
+        seq_info=seq_info,
+        sm_scale=sm_scale,
+        min_kv_seq_len=0,
+        has_pe=False,
+        attn_sink=attn_sink,
+    )
+    assert lse is None
+    o_ref, _ = _mla_gluon_ref(
+        q_nope, q_nope[..., :0], kv_c, lens, block_table, sm_scale, 1.0, attn_sink
+    )
+    scale = o_ref.abs().max().item()
+    torch.testing.assert_close(
+        o.view(o_ref.shape).float(), o_ref, atol=2**-6 * scale, rtol=2**-6
+    )
+
+
 # 200 sequences: one KV split each by default; the shorter long sequence keeps
 # kv_c below 2 GB
 @pytest.mark.parametrize("batch, long_len", [(60, 12000), (200, 6000)])
