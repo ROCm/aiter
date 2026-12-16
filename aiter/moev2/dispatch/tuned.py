@@ -4,7 +4,8 @@
 
 `read_table` is the CSV reader the legacy `get_2stage_cfgs` also uses, so both see the
 same rows; `lookup` reproduces the legacy `_lookup_cfg` with its fallbacks, and
-`stage2_fp8_table` is the table legacy consults under AITER_FLYDSL_STAGE2_FP8=1.
+`stage2_fp8_table` is the table legacy consults under AITER_FLYDSL_STAGE2_FP8=1 or
+AITER_MXFP4_INTERMEDIATE=1.
 
 Every cache in v2 dispatch that depends on tuned tables, environment variables or the
 arch is declared with `@cached` (the default-parameter helpers in `segments/defaults.py`
@@ -58,7 +59,10 @@ def clear_cache():
 
 
 _ACT_TYPE_DISABLED_KEY = "__ignore__"
+# `_tag` of a row a FlyDSL row replaced, kept next to it (legacy `flydsl_fallback_tag`).
+FLYDSL_FALLBACK_TAG = "flydsl_fallback"
 
+# The columns a tuned-table row is keyed on.
 INDEX_COLUMNS = (
     "gfx",
     "cu_num",
@@ -123,7 +127,7 @@ def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
         tags = df["_tag"] if "_tag" in df.columns else pd.Series("", index=df.index)
         df = df[tags.fillna("").astype(str) == tag]
     elif "_tag" in df.columns:
-        df = df[df["_tag"].fillna("") != "flydsl_fallback"]
+        df = df[df["_tag"].fillna("") != FLYDSL_FALLBACK_TAG]
 
     # Primary dict: keep original act_type for exact-match lookup.
     df_primary = df.copy()
@@ -216,6 +220,15 @@ def _dedicated_table(tune_file):
     )
 
 
+@cached
+def flydsl_fallback_table():
+    """The default table's rows that its FlyDSL rows replaced, as `read_table` reads
+    them: the legacy `_replaced_ck_row` table."""
+    return read_table(
+        default_table_file(), index_columns(False), False, tag=FLYDSL_FALLBACK_TAG
+    )
+
+
 def table_for(problem):
     tune_file = problem.extras.get("tuned_table")
     return _default_table() if tune_file is None else _dedicated_table(tune_file)
@@ -232,7 +245,7 @@ _shared_stage2_fp8_table = None
 
 
 def share_stage2_fp8_table(source):
-    """Read the AITER_FLYDSL_STAGE2_FP8=1 table through `source()`, as
+    """Read the stage2 FP8 table through `source()`, as
     `share_default_table` does for the default table (aiter.fused_moe passes its
     `cfg_2stages_stage2_fp8` loader)."""
     global _shared_stage2_fp8_table
@@ -240,7 +253,7 @@ def share_stage2_fp8_table(source):
 
 
 def stage2_fp8_table():
-    """The AITER_FLYDSL_STAGE2_FP8=1 rows (the legacy `cfg_2stages_stage2_fp8`): exact
+    """The stage2 FP8 rows (the legacy `cfg_2stages_stage2_fp8`): exact
     `act_type` only, so the activation-agnostic dict is empty."""
     if _shared_stage2_fp8_table is not None:
         return _shared_stage2_fp8_table()
