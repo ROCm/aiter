@@ -252,6 +252,8 @@ def _asm_tile_for(m, hidden_size, mode, out_dtype, scalar_args, scale_row_major)
 
 @cache
 def backend_function(name):
+    if name == "wave32":
+        return mega_mhc
     if name in NATIVE_BACKENDS:
         return mega_mhc
     if name == "flydsl":
@@ -362,6 +364,9 @@ class _BenchmarkBackend:
             "norm_weight": weight,
             "residual_out": residual_out,
         }
+        if self.name == "wave32":
+            kw["w_preshuffle_bf16"] = True
+            kw["scale_row_major"] = True
         if self.name in NATIVE_BACKENDS:
             kw["workspace"] = self.workspace
             kw["w_preshuffle_bf16"] = True
@@ -474,7 +479,9 @@ def benchmark_mega_mhc(
                 assert workspace.asm_partials is None
             elif path != "hip":
                 assert workspace.asm_partials is not None
-        row_major = name in NATIVE_BACKENDS and scale_row_major
+        if name == "wave32":
+            backend_tensors = (tensors[0], mega_mhc_shuffle_fn(args[1]), *tensors[2:])
+        row_major = name == "wave32" or (name in NATIVE_BACKENDS and scale_row_major)
         caller = _BenchmarkBackend(
             name, args[4:], out_dtype, workspace, shuffled, row_major
         )
@@ -642,7 +649,7 @@ def main():
     )
     parser.add_argument(
         "--backends",
-        choices=BACKENDS + ("asm",),
+        choices=BACKENDS + ("asm", "wave32"),
         nargs="+",
         help="default: HIP/FlyDSL/Triton on gfx950; HIP/Triton on gfx942/gfx1250; "
         "Triton is omitted for MXFP8; asm: gfx1250 asm kernels",
@@ -716,6 +723,11 @@ def main():
     backends = tuple(
         name for name in backends if any(name in names for names in selected.values())
     )
+    if "wave32" in backends:
+        if (arch != "gfx1250" or args.res_preshuffle or any("identity" in mode for mode in args.mode)
+                or min(args.tokens) < 1 or any(width % 256 or not 256 <= width <= 8192 for width in args.hidden)):
+            parser.error("wave32 needs plain gfx1250 inputs, learned pre-mix and supported widths")
+        os.environ["AITER_FLYDSL_MHC_WAVE32"] = "1"
     if "flydsl" in backends and arch != "gfx950":
         parser.error("FlyDSL Mega-MHC requires gfx950")
     if "asm" in backends and arch != "gfx1250":
