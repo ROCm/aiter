@@ -31,7 +31,8 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
                           int dispatch_policy,
                           std::optional<aiter_tensor_t> local_topk_ids,
                           std::optional<aiter_tensor_t> m_indices,
-                          std::optional<aiter_tensor_t> reverse_sorted)
+                          std::optional<aiter_tensor_t> reverse_sorted,
+                          std::optional<aiter_tensor_t> shared_expert_ids)
 {
     aiter_detail::AiterThrowGuard throw_guard;
     AITER_CHECK(topk_weights.dtype() == AITER_DTYPE_fp32,
@@ -42,6 +43,20 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
     int topk       = topk_ids.size(1);
     // the sorted ids keep the topk slot in 8 bits
     AITER_CHECK(topk <= 256, "moe_sorting_opus: topk ", topk, " is not supported (max 256)");
+
+    aiter::SharedExpertIds shared{};
+    if(shared_expert_ids)
+    {
+        const auto& ids = *shared_expert_ids;
+        AITER_CHECK(
+            local_expert_mask && ids.device_id == topk_ids.device_id &&
+                ids.dtype() == AITER_DTYPE_i32 && ids.dim() == 2 && ids.size(0) == num_tokens &&
+                ids.size(1) > 0 && ids.size(1) <= topk && ids.size(1) <= num_experts &&
+                ids.stride(1) == 1,
+            "expected EP shared_expert_ids [tokens, shared columns] with unit inner stride");
+        shared = {
+            static_cast<const int*>(ids.data_ptr()), ids.stride(0), static_cast<int>(ids.size(1))};
+    }
 
     if(local_topk_ids.has_value())
     {
@@ -103,7 +118,8 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
          num_experts,
          topk,
          static_cast<int>(moe_buf.size(-1)),
-         static_cast<int>(moe_buf.element_size())},
+         static_cast<int>(moe_buf.element_size()),
+         shared},
         {stream});
     // a negative status means no kernel was launched: the outputs are unwritten
     AITER_CHECK(status >= 0, "moe_sorting_opus: unsupported configuration (tokens ", num_tokens,

@@ -639,6 +639,82 @@ def test_moe_sorting_opus_local_ids_large_expert_auto(dtype, model_dim):
         ), f"local_topk_ids mismatch at M={token}, E={E}"
 
 
+def test_moe_sorting_shared_expert_ids():
+    """Gathered source stripes must not determine ownership on the receiving rank."""
+    for m, policy in [(7, 1), (257, 2), (2051, 2)]:
+        _check_shared_expert_ids(m, policy)
+
+
+def _check_shared_expert_ids(m: int, policy: int) -> None:
+    device = "cuda"
+    rows = torch.arange(m, device=device)
+    # Two routed slots, two shared slots and the masked sentinel.
+    ids = torch.tensor([0, 2, 6, 6, 6], dtype=torch.int32, device=device).repeat(m, 1)
+    ids[::2, 2:4] = torch.tensor([4, 5], dtype=torch.int32, device=device)
+    gathered = ids.clone()
+    weights = torch.arange(ids.numel(), dtype=torch.float, device=device).view_as(ids)
+    mask = torch.tensor([1, 0, 1, 0, 1, 1, 0], dtype=torch.int32, device=device)
+    valid = torch.tensor([m], dtype=torch.int32, device=device)
+    shared = torch.full_like(ids, 6)[:, 2:]
+
+    def sort(routes, tail=None):
+        return moe_sorting(
+            routes,
+            weights,
+            7,
+            128,
+            dtypes.bf16,
+            16,
+            mask,
+            valid,
+            policy,
+            return_local_topk_ids=True,
+            shared_expert_ids=tail,
+        )
+
+    sort(ids, shared)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = sort(ids, shared)
+    for count in (m - 1, 0, m):
+        valid.fill_(count)
+        for rank in range(3):
+            shared.fill_(6)
+            shared[rows % 3 == rank, :2] = ids[0, 2:4]
+            expected = sort(torch.cat((ids[:, :2], shared), dim=1))
+            graph.replay()
+            assert torch.equal(actual[3], expected[3])
+            n = int(expected[3][0])
+            for i, size in ((0, n), (1, n), (2, n // 16), (5, count)):
+                assert torch.equal(actual[i][:size], expected[i][:size])
+            assert torch.equal(gathered, ids)
+
+
+def test_moe_sorting_shared_expert_ids_custom_impl():
+    # The caller's sort implementation uses the original signature.
+    ids = torch.tensor([[1, 2, 3], [0, 3, 3]], dtype=dtypes.i32)
+    shared = torch.tensor([[3, 3], [2, 3]], dtype=dtypes.i32)
+    mask = torch.tensor([1, 1, 1, 0], dtype=dtypes.i32)
+
+    def custom(routes, *args, **kwargs):
+        assert "shared_expert_ids" not in kwargs
+        return routes
+
+    result = moe_sorting(
+        ids,
+        torch.ones_like(ids, dtype=dtypes.fp32),
+        4,
+        128,
+        dtypes.bf16,
+        16,
+        mask,
+        impl=custom,
+        shared_expert_ids=shared,
+    )
+    assert torch.equal(result[:, :1], ids[:, :1])
+    assert torch.equal(result[:, 1:], shared)
+
+
 def test_moe_sorting_opus_contract():
     """Every output of the Opus sort, bit for bit, on shapes real models use.
 
@@ -1601,6 +1677,8 @@ def main():
     test_moe_sorting_opus_workspace_uses_explicit_device()
     test_moe_sorting_opus_workspace_switches_arch_policy()
     test_moe_sorting_opus_contract()
+    test_moe_sorting_shared_expert_ids()
+    test_moe_sorting_shared_expert_ids_custom_impl()
     test_moe_sorting_opus_repeated_experts()
     test_moe_sorting_opus_topk_limit()
     test_moe_sorting_opus_rejects_short_workspace()

@@ -23,11 +23,12 @@ void moe_sorting_opus_fwd(aiter_tensor_t& topk_ids,
                           int unit_size,
                           std::optional<aiter_tensor_t> local_expert_mask = std::nullopt,
                           std::optional<aiter_tensor_t> num_local_tokens  = std::nullopt,
-                          std::optional<aiter_tensor_t> workspace        = std::nullopt,
+                          std::optional<aiter_tensor_t> workspace         = std::nullopt,
                           int dispatch_policy                             = 0,
-                          std::optional<aiter_tensor_t> local_topk_ids   = std::nullopt,
-                          std::optional<aiter_tensor_t> m_indices        = std::nullopt,
-                          std::optional<aiter_tensor_t> reverse_sorted   = std::nullopt);
+                          std::optional<aiter_tensor_t> local_topk_ids    = std::nullopt,
+                          std::optional<aiter_tensor_t> m_indices         = std::nullopt,
+                          std::optional<aiter_tensor_t> reverse_sorted    = std::nullopt,
+                          std::optional<aiter_tensor_t> shared_expert_ids = std::nullopt);
 
 // Narrow gfx950 decode helper. It fuses route sorting, BF16->MXFP4 activation
 // quantization and routed-output zeroing for H=4096, block_m=32 batches of
@@ -419,6 +420,21 @@ OPUS_H opus::index_t moe_sorting_get_sub_token(int tokens_, int num_experts_)
     return sub_token_;
 }
 
+// Optional rank-local replacement for the trailing columns of gathered routes.
+// The final 'cols' experts have one dedicated slot each (including a masked sentinel).
+struct SharedExpertIds
+{
+    const int* ids;
+    int64_t stride;
+    int cols;
+
+    OPUS_D int load(const int* routes, int i, int token, int topk) const
+    {
+        const int col = i - token * topk - (topk - cols);
+        return ids && col >= 0 ? ids[token * stride + col] : routes[i];
+    }
+};
+
 struct MoeSortingHostArgs
 {
     const void* p_topk_ids;     // [token, topk]
@@ -452,7 +468,7 @@ struct MoeSortingHostArgs
     // Besides, we require inter_dim to be multiple of 16 byte(make sure when alloc ws for fmoe)
     opus::index_t moe_buf_interm_dim; // p_moe_buf interm_dim
     opus::index_t moe_buf_elem_bytes; // p_moe_buf byte size(8bit, 16bit, 32bit, etc.)
-
+    SharedExpertIds shared{};
 };
 
 template <typename Problem_>
@@ -472,6 +488,7 @@ struct MoeSortingKernel
 
     struct Kargs
     {
+        SharedExpertIds shared;
         const void* p_topk_ids;
         const void* p_weights;
         const void* p_local_expert_mask;
@@ -530,6 +547,7 @@ struct MoeSortingKernel
     OPUS_H static constexpr auto MakeKargs(const Hargs& h)
     {
         Kargs k;
+        k.shared = h.shared;
         k.p_topk_ids              = h.p_topk_ids;
         k.p_weights               = h.p_weights;
         k.p_local_expert_mask     = h.p_local_expert_mask;
@@ -761,6 +779,7 @@ struct MoeSortingKernel
                                                const opus::mdiv topk_mdiv,
                                                const opus::mdiv expert_mdiv,
                                                const opus::index_t smem_rows,
+                                               SharedExpertIds shared,
                                                void* smem) const
     {
         const opus::index_t tid = static_cast<opus::index_t>(threadIdx.x);
@@ -798,7 +817,7 @@ struct MoeSortingKernel
 
                 if(i_t < tokens)
                 {
-                    int eid = topk_id[i_t * topk + curr_topk_id];
+                    int eid = shared.load(topk_id, i_t * topk + curr_topk_id, i_t, topk);
 
                     if(eid >= 0 && eid < num_experts)
                     {
@@ -956,7 +975,7 @@ struct MoeSortingKernel
         {
             for(int i = tid; i < tokens * topk; i += block_size)
             {
-                int eid      = topk_id[i];
+                int eid      = shared.load(topk_id, i, topk_mdiv.div(i), topk);
                 int local_id = eid;
                 if constexpr(Problem::LocalExpertMasking)
                 {
@@ -1030,7 +1049,7 @@ struct MoeSortingKernel
                     int i_t           = i_token + curr_token_id;
                     if(i_t < tokens)
                     {
-                        int eid                         = topk_id[i_t * topk + curr_topk_id];
+                        int eid = shared.load(topk_id, i_t * topk + curr_topk_id, i_t, topk);
                         if(eid >= 0 && eid < num_experts)
                             smem_tokens(curr_token_id, eid) = curr_topk_id + 1; // at least 1
                     }
@@ -1168,6 +1187,7 @@ struct MoeSortingKernel
             kargs.topk_mdiv,
             kargs.expert_mdiv,
             kargs.smem_rows,
+            kargs.shared,
             smem);
     }
 };
@@ -1644,6 +1664,7 @@ struct MoeSortingMultiPhaseKernel_P0_v2
 
     struct Kargs
     {
+        SharedExpertIds shared;
         const void* p_topk_ids;     // [tokens, topk]
         const void* p_local_tokens; // [1], if not nullptr, use this as actual tokens
         void* p_expert_mesh;        // [expert, tokens]
@@ -1673,6 +1694,7 @@ struct MoeSortingMultiPhaseKernel_P0_v2
     OPUS_H static constexpr auto MakeKargs(const Hargs& h)
     {
         Kargs k;
+        k.shared          = h.shared;
         k.p_topk_ids      = h.p_topk_ids;
         k.p_local_tokens  = h.p_local_tokens;
         k.p_expert_mesh   = h.p_ws;
@@ -1749,13 +1771,20 @@ struct MoeSortingMultiPhaseKernel_P0_v2
         }
         MeshType* p_expert_mesh =
             reinterpret_cast<MeshType*>(kargs.p_expert_mesh) + eid * mesh_stride;
+        // A shared expert's block can fill its mesh directly from its own column.
+        // Never interpret the source rank's marking as token validity.
+        const auto shared = kargs.shared;
+        const int col     = eid - (kargs.num_experts - shared.cols);
+        const int slot    = kargs.topk_mdiv.divisor - shared.cols + col;
         for(opus::index_t i = threadIdx.x; i < mesh_stride; i += kBlockSize)
         {
-            p_expert_mesh[i] = 0;
+            const bool owned = col >= 0 && i < tokens && shared.ids[i * shared.stride + col] == eid;
+            p_expert_mesh[i] = owned ? slot + 1 : 0;
         }
         __syncthreads();
 
-        opus::index_t total_elem = rounded_tokens * kargs.topk_mdiv.divisor / index_pack;
+        opus::index_t total_elem =
+            col >= 0 ? 0 : rounded_tokens * kargs.topk_mdiv.divisor / index_pack;
 
 #pragma unroll index_pack
         for(opus::index_t i = threadIdx.x; i < total_elem; i += kBlockSize)
@@ -2261,6 +2290,7 @@ struct MoeSortingMultiPhaseKernel_P23
     using Hargs = MoeSortingHostArgs;
     struct Kargs
     {
+        SharedExpertIds shared;
         const void* p_topk_ids;
         const void* p_weights;
         const void* p_local_expert_mask; // [expert]
@@ -2297,6 +2327,7 @@ struct MoeSortingMultiPhaseKernel_P23
     OPUS_H static constexpr auto MakeKargs(const Hargs& h)
     {
         Kargs k;
+        k.shared              = h.shared;
         k.p_topk_ids          = h.p_topk_ids;
         k.p_weights           = h.p_weights;
         k.p_local_expert_mask = h.p_local_expert_mask;
@@ -2550,7 +2581,8 @@ struct MoeSortingMultiPhaseKernel_P23
 
             for(opus::index_t i = threadIdx.x; i < total_topk_ids; i += kBlockSize)
             {
-                IndexType eid      = p_topk_ids[i];
+                IndexType eid = kargs.shared.load(
+                    p_topk_ids, i, kargs.topk_mdiv.div(i), kargs.topk_mdiv.divisor);
                 IndexType local_id = -1;
                 if(eid >= 0 && eid < kargs.num_experts)
                 {
@@ -2897,6 +2929,7 @@ struct MoeSortingChunkCountKernel
     using Hargs = MoeSortingHostArgs;
     struct Kargs
     {
+        SharedExpertIds shared;
         const void* p_topk_ids;     // [tokens, topk]
         const void* p_local_tokens; // [1]
         void* p_group_cnt;          // [expert, group]
@@ -2912,6 +2945,7 @@ struct MoeSortingChunkCountKernel
     {
         const auto plan = impl::moe_sorting_chunk_plan(h.tokens);
         Kargs k;
+        k.shared         = h.shared;
         k.p_topk_ids     = h.p_topk_ids;
         k.p_local_tokens = h.p_local_tokens;
         k.p_group_cnt    = h.p_ws;
@@ -2975,8 +3009,8 @@ struct MoeSortingChunkCountKernel
             const opus::index_t r_end = routes_end(t_begin + kChunkTokens);
             for(opus::index_t r = t_begin * topk + threadIdx.x; r < r_end; r += kBlockSize)
             {
-                const IndexType eid         = p_topk_ids[r];
                 const opus::index_t i_token = kargs.topk_mdiv.div(r);
+                const IndexType eid         = kargs.shared.load(p_topk_ids, r, i_token, topk);
                 if(eid >= 0 && eid < kargs.num_experts && i_token < tokens)
                     impl::moe_sorting_chunk_mark(p_mask, eid, i_token - t_begin);
             }
@@ -3026,6 +3060,7 @@ struct MoeSortingChunkPlaceKernel
     using Hargs = MoeSortingHostArgs;
     struct Kargs
     {
+        SharedExpertIds shared;
         const void* p_topk_ids;
         const void* p_weights;
         const void* p_local_expert_mask; // [expert]
@@ -3073,6 +3108,7 @@ struct MoeSortingChunkPlaceKernel
     {
         const auto plan = impl::moe_sorting_chunk_plan(h.tokens);
         Kargs k;
+        k.shared                  = h.shared;
         k.p_topk_ids              = h.p_topk_ids;
         k.p_weights               = h.p_weights;
         k.p_local_expert_mask     = h.p_local_expert_mask;
@@ -3352,8 +3388,8 @@ struct MoeSortingChunkPlaceKernel
             uint32_t owner = 0;
             for(opus::index_t r = r_begin + threadIdx.x, j = 0; r < r_end; r += kBlockSize, j++)
             {
-                const IndexType eid         = p_topk_ids[r];
                 const opus::index_t i_token = kargs.topk_mdiv.div(r);
+                const IndexType eid         = kargs.shared.load(p_topk_ids, r, i_token, topk);
                 if(is_routed(eid, i_token) &&
                    impl::moe_sorting_chunk_mark(p_mask, eid, i_token - t_begin))
                     owner |= 1u << j;
@@ -3362,9 +3398,9 @@ struct MoeSortingChunkPlaceKernel
 
             for(opus::index_t r = r_begin + threadIdx.x, j = 0; r < r_end; r += kBlockSize, j++)
             {
-                const IndexType eid = p_topk_ids[r];
                 uint32_t i_token_u, i_topk;
                 kargs.topk_mdiv.divmod(r, i_token_u, i_topk);
+                const IndexType eid         = kargs.shared.load(p_topk_ids, r, i_token_u, topk);
                 const opus::index_t i_token = i_token_u;
                 if(emit_local_id && i_token < tokens)
                 {

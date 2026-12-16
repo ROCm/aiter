@@ -1073,6 +1073,76 @@ def _warn_flydsl_blockscale_fallback(reason: str) -> None:
     )
 
 
+@drop_presort_after
+def fused_moe_with_shared_expert_ids(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_mask: torch.Tensor,
+    activation: ActivationType,
+    quant_type: QuantType,
+    doweight_stage1: bool,
+    w1_scale: torch.Tensor | None,
+    w2_scale: torch.Tensor | None,
+    a1_scale: torch.Tensor | None,
+    a2_scale: torch.Tensor | None,
+    *,
+    shared_expert_ids: torch.Tensor,
+    **kwargs,
+) -> torch.Tensor:
+    """Block-scale FP8 MoE with destination-local EP routes.
+
+    See ``moe_sorting`` for the dedicated trailing slot layout. Only native
+    one-stage kernels consume the view directly. Preserve the versioned
+    provider contract and all other pipelines by materializing ids.
+    """
+    if expert_mask is None or quant_type != QuantType.per_128x128:
+        raise ValueError("expected block-scale FP8 EP with expert_mask")
+    native = (
+        not torch.compiler.is_compiling()
+        and not moev2_paths.any_active()
+        and not aiter.plugin._config().enabled
+        and get_gfx_runtime() in ("gfx942", "gfx950")
+        and w1.dtype == dtypes.fp8
+        and kwargs.keys()
+        <= {
+            "num_local_tokens",
+            "dtype",
+            "hidden_pad",
+            "intermediate_pad",
+            "bias1",
+            "bias2",
+            "moe_sorting_dispatch_policy",
+            "swiglu_limit",
+            "gate_mode",
+            "beta",
+            "linear_beta",
+        }
+    )
+    if native:
+        kwargs["_shared_expert_ids"] = shared_expert_ids
+    else:
+        topk_ids = moev2_sort._materialize_shared_ids(topk_ids, shared_expert_ids)
+    return (_fused_moe_impl if native else fused_moe)(
+        hidden_states,
+        w1,
+        w2,
+        topk_weight,
+        topk_ids,
+        expert_mask,
+        activation.value if native else activation,
+        quant_type.value if native else quant_type,
+        doweight_stage1,
+        w1_scale,
+        w2_scale,
+        a1_scale,
+        a2_scale,
+        **kwargs,
+    )
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic: the
 # validation and derived values and the get_2stage_cfgs key in
 # aiter/moev2/execute/executor.py (prologue) and aiter/moev2/api.py (dispatch_key), the
@@ -1127,6 +1197,7 @@ def _fused_moe_impl(
     _stage2_extra_args: dict | None = None,
     _stage2_override: Callable | None = None,
     _enforce_metadata_block_size: bool = False,
+    _shared_expert_ids: torch.Tensor | None = None,
     _config_shape: tuple[int, int] | None = None,
 ) -> torch.Tensor:
     # Consume a caller's presort first, so every path (including early returns
@@ -1705,6 +1776,15 @@ def _fused_moe_impl(
     if presorted_aux and not metadata.output_aux:
         presorted_moe_ignored("the selected MoE pipeline takes no BM=16 aux sort")
     asm_mode = AsmMoeMode(metadata.flat)
+    if _shared_expert_ids is not None and (
+        not metadata.run_1stage
+        or metadata.full_impl is not None
+        or metadata.output_aux
+        or not asm_mode.requires_host_sort
+    ):
+        # Other pipelines may consume the unsorted ids again after sorting.
+        topk_ids = moev2_sort._materialize_shared_ids(topk_ids, _shared_expert_ids)
+        _shared_expert_ids = None
     if metadata.full_impl is not None:
         if M == 0:
             # No tokens (an idle data-parallel rank's dummy step): the lookup
@@ -2006,6 +2086,7 @@ def _fused_moe_impl(
             and asm_mode is not AsmMoeMode.POST_REDUCE,
             flat=asm_mode,
             output=sort_output,
+            shared_expert_ids=_shared_expert_ids,
         )
         if need_local_topk_ids:
             (
