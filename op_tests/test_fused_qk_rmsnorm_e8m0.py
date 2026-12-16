@@ -28,6 +28,45 @@ FP8_MAX = torch.finfo(dtypes.fp8).max
 EPS = 1e-6
 
 
+@pytest.mark.parametrize("query_width,key_width", [(512, 256), (1280, 512), (1536, 1024)])
+@pytest.mark.parametrize("rows,padding", [(1, 0), (65, 0), (65, 3)])
+def test_flydsl_dual_rmsnorm_bytes(query_width, key_width, rows, padding):
+    """Check packed and pitched Q/K projections against the native Triton kernel."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx1250":
+        pytest.skip("FlyDSL dual RMSNorm requires gfx1250")
+    from aiter.ops.flydsl.dual_rmsnorm_mxfp8 import dual_norm
+    from aiter.ops.triton.quant.fused_mxfp8_quant import (
+        _fused_dual_rmsnorm_mxfp8_quant_native as triton_dual_norm,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(42)
+
+    def random_bf16(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+
+    packed = random_bf16(rows, query_width + key_width + padding)
+    query, key, _ = packed.split((query_width, key_width, padding), dim=1)
+    query[0, :32].zero_()
+    if rows > 1:
+        query[1].zero_()
+        key[1].zero_()
+        query[-1, -32:] *= 128
+    original = packed.clone()
+    operands = query, key, random_bf16(query_width), random_bf16(key_width), EPS, 1e-5
+    for floor in (1e-10, 0.5):
+        expected = triton_dual_norm(*operands, amax_floor=floor)
+        actual = dual_norm(*operands, amax_floor=floor)
+        assert actual is not None
+        for result, reference in zip(actual, expected, strict=True):
+            assert result.dtype == reference.dtype
+            torch.testing.assert_close(
+                result.view(torch.uint8), reference.view(torch.uint8), atol=0, rtol=0
+            )
+        torch.testing.assert_close(packed, original, atol=0, rtol=0)
+
+
 def _inputs(m, n1, n2, seed):
     g = torch.Generator(device="cuda").manual_seed(seed)
     r = lambda *s: torch.randn(*s, generator=g, device="cuda")
