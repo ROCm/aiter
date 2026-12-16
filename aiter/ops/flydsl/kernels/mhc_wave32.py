@@ -86,21 +86,6 @@ def build_mhc(device, width, repeats, quantize, small_batch, splits):
                 parts[row, split, 32] = norm
 
     @flyc.kernel
-    def mhc_fold(parts: fx.Tensor, sums: fx.Tensor):
-        row = fx.block_idx.x
-        lane = fx.thread_idx.x
-        total = fx.Float32(0.0)
-        squares = fx.Float32(0.0)
-        for split in range_constexpr(splits):
-            total = total + parts[row, split, lane]
-            squares = squares + parts[row, split, 32]
-        paired = total.shuffle_xor(8, 32)
-        if lane < 24:
-            sums[row, lane] = (lane < 16).select(total, total + paired)
-        if lane == 24:
-            sums[row, lane] = squares
-
-    @flyc.kernel
     def mhc_projection(residual: fx.Tensor, packed: fx.Tensor, sums: fx.Tensor):
         row = fx.block_idx.x
         gate = fx.block_idx.y
@@ -139,20 +124,38 @@ def build_mhc(device, width, repeats, quantize, small_batch, splits):
 
     @flyc.kernel
     def mhc_gates(
-        sums: fx.Tensor, scale: fx.Tensor, base: fx.Tensor, post: fx.Tensor,
+        sums: fx.Tensor, parts: fx.Tensor, scale: fx.Tensor, base: fx.Tensor, post: fx.Tensor,
         comb: fx.Tensor, pre: fx.Tensor, epsilon: fx.Float32, pre_eps: fx.Float32,
         sink_eps: fx.Float32, multiplier: fx.Float32,
     ):
         row = fx.block_idx.x
         lane = fx.thread_idx.x
         index = lane % 16
-        norm = fx.rsqrt(sums[row, 24] / fx.Float32(4 * width) + epsilon)
+        if const_expr(splits > 0):
+            total = fx.Float32(0.0)
+            squares = fx.Float32(0.0)
+            for split in range_constexpr(splits):
+                total = total + parts[row, split, lane]
+                squares = squares + parts[row, split, 32]
+            paired = total.shuffle_xor(8, 32)
+            projected = (lane < 16).select(total, total + paired)
+            before_sum = projected
+            after_sum = projected.shuffle_xor(4, 32)
+            lower = projected.shuffle_xor(8, 32)
+            upper = projected.shuffle_xor(24, 32)
+            combination_sum = (index < 8).select(lower, upper)
+        else:
+            squares = sums[row, 24]
+            before_sum = sums[row, lane % 4]
+            after_sum = sums[row, lane % 4 + 4]
+            combination_sum = sums[row, index + 8]
+        norm = fx.rsqrt(squares / fx.Float32(4 * width) + epsilon)
         if lane < 4:
-            before = sums[row, lane] * norm * scale[0] + base[lane]
-            after = sums[row, lane + 4] * norm * scale[1] + base[lane + 4]
+            before = before_sum * norm * scale[0] + base[lane]
+            after = after_sum * norm * scale[1] + base[lane + 4]
             pre[row, lane] = fx.Float32(1.0) / (fx.exp(-before) + 1.0) + pre_eps
             post[row, lane] = multiplier / (fx.exp(-after) + 1.0)
-        logit = sums[row, index + 8] * norm * scale[2] + base[index + 8]
+        logit = combination_sum * norm * scale[2] + base[index + 8]
         peak = fx.maxnumf(logit, logit.shuffle_xor(1, 32))
         peak = fx.maxnumf(peak, peak.shuffle_xor(2, 32))
         value = fx.exp(logit - peak)
@@ -215,12 +218,11 @@ def build_mhc(device, width, repeats, quantize, small_batch, splits):
             mhc_wmma(residual, packed, parts, rows).launch(
                 grid=((rows + 15) // 16, splits, 1), block=(32, 1, 1), stream=stream
             )
-            mhc_fold(parts, sums).launch(grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
         else:
             mhc_projection(residual, packed, sums).launch(
                 grid=(rows, 25, 1), block=(256, 1, 1), stream=stream
             )
-        mhc_gates(sums, scale, base, post, comb, pre, epsilon, pre_eps, sink_eps, multiplier).launch(
+        mhc_gates(sums, parts, scale, base, post, comb, pre, epsilon, pre_eps, sink_eps, multiplier).launch(
             grid=(rows, 1, 1), block=(32, 1, 1), stream=stream
         )
         mhc_normalize(residual, previous, weight, output, quant, scales, norm_eps).launch(
