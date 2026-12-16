@@ -740,9 +740,14 @@ def _framed(fn, site, signature, args, kwargs):
         local.call = outer
 
 
-def replayed_entry(name: str, **declared):
+def replayed_entry(name: str, *, outermost: bool = False, **declared):
     """Declare the function below as the entry ``name`` (fields of
-    :class:`Entry`); its calls are noted for :func:`warm_up_launch`."""
+    :class:`Entry`); its calls are noted for :func:`warm_up_launch`.
+    ``outermost``: a call inside another entry call pushes no frame, as
+    :func:`nested_frame_needed` decides at a call site. For an entry beneath
+    a custom op whose public caller is an entry too: the caller's warm-up
+    replays what the op launches, and under torch.compile, which traces the
+    caller's wrapper away, the op's body is what runs and warms up."""
 
     def wrap(fn):
         entry = _declare(name, fn, "call", declared)
@@ -762,6 +767,8 @@ def replayed_entry(name: str, **declared):
             # _framed, inlined: this runs at every call of the entry.
             local = _local
             outer = local.call
+            if outermost and outer is not None:
+                return fn(*args, **kwargs)
             local.call = [outer, site, args, kwargs, None]
             try:
                 return fn(*args, **kwargs)

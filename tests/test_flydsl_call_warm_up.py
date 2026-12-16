@@ -1074,6 +1074,120 @@ def test_a_nested_entry_pushes_a_frame_only_outside_entry_calls(monkeypatch):
     assert not call_warm_up.nested_frame_needed()
 
 
+def test_an_outermost_entry_pushes_a_frame_only_outside_entry_calls(entry_name):
+    """An entry beneath a custom op whose public caller is an entry: inside
+    that call the caller's warm-up replays what it launches."""
+    from aiter.aot.flydsl import call_warm_up
+
+    inner_name = f"{entry_name}_op"
+    frames = []
+
+    @call_warm_up.replayed_entry(inner_name, tokens=("x",), outermost=True)
+    def inner(x):
+        frames.append(call_warm_up._local.call)
+        return x
+
+    @call_warm_up.replayed_entry(entry_name, tokens=("x",))
+    def outer(x):
+        return inner(x)
+
+    try:
+        call_warm_up._ACTIVE, active = True, call_warm_up._ACTIVE
+        outer(1)
+        inner(2)
+    finally:
+        call_warm_up._ACTIVE = active
+        call_warm_up.ENTRIES.pop(inner_name, None)
+        call_warm_up._wrapped.pop(inner_name, None)
+    assert frames[0][1][0].name == entry_name and frames[0][0] is None
+    assert frames[1][1][0].name == inner_name and frames[1][0] is None
+
+
+def _small_moe_call():
+    import torch
+
+    torch.manual_seed(0)
+    return (
+        torch.randn(4, 64, dtype=torch.bfloat16),
+        torch.randn(8, 128, 64, dtype=torch.bfloat16),
+        torch.randn(8, 64, 64, dtype=torch.bfloat16),
+        torch.rand(4, 2),
+        torch.randint(0, 8, (4, 2), dtype=torch.int32),
+    )
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["routed", "fhmoe"])
+@pytest.mark.parametrize("backend", [None, "eager", "aot_eager"])
+def test_a_fused_moe_call_warms_up_once_eager_or_compiled(
+    warming, monkeypatch, backend, shared
+):
+    """Eager, the fused_moe entry warms a call up and the op entries beneath
+    it note nothing. Under torch.compile dynamo traces the public wrapper
+    away and only the custom op's body runs: its entry (fused_moe_op, or
+    fhmoe_op for shared experts) warms the call up there, with no graph
+    break and no recompile once the first call activated the warm-up (CPU,
+    the first launch stubbed as a miss)."""
+    import torch
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    from aiter import fhmoe
+    from aiter import fused_moe as fm
+    from aiter.aot.flydsl import call_warm_up
+
+    class Launched(Exception):
+        pass
+
+    def first_launch(*args, **kwargs):  # where the op's work starts: a miss
+        call_warm_up.warm_up_launch()
+        raise Launched
+
+    if shared:
+        monkeypatch.setattr(fhmoe, "_fhmoe_impl", first_launch)
+    else:
+        monkeypatch.setattr(fm, "pop_presorted_moe", first_launch)
+    monkeypatch.setattr(call_warm_up, "_ACTIVE", None)  # a fresh process
+
+    def activate():
+        call_warm_up._ACTIVE = True
+        return True
+
+    monkeypatch.setattr(call_warm_up, "_activate", activate)
+    call = _small_moe_call()  # one signature: alignment is part of it
+    kwargs = {}
+    if shared:
+        w1, w2 = call[1], call[2]
+        kwargs = {
+            "shared_w1": w1[0],
+            "shared_w2": w2[0],
+            "shared_w1_scale": torch.ones(1),
+            "shared_w2_scale": torch.ones(1),
+        }
+
+    def moe(h, w1, w2, topk_weight, topk_ids):
+        return fm.fused_moe(h, w1, w2, topk_weight, topk_ids, **kwargs)
+
+    counter = None
+    if backend is not None:
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend(backend)
+        moe = torch.compile(moe, backend=counter, fullgraph=True)
+    try:
+        for _ in range(2):
+            with pytest.raises(Launched):
+                moe(*call)
+    finally:
+        if backend is not None:
+            torch._dynamo.reset()
+    # Each call settles its one signature (the real warm_up_signature
+    # replays it once per process); the op's entry is not a second one.
+    entry = "fhmoe_op" if shared else "fused_moe_op"
+    entry = "fused_moe" if backend is None else entry
+    assert [s.entry for s in warming] == [entry, entry]
+    assert warming[0].digest() == warming[1].digest()
+    if counter is not None:
+        assert counter.frame_count == 1  # traced once, no recompile
+
+
 def test_an_entry_call_asks_dynamo_before_it_reads_any_state(monkeypatch, entry_name):
     """Under torch.compile the wrapper reads no global: a guard on _ACTIVE
     would recompile the graph when the first eager call sets it."""

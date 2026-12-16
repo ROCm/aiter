@@ -262,8 +262,16 @@ pick and launch FlyDSL kernels replay the call their caller really makes
 (`aiter/aot/flydsl/call_warm_up.py`). An entry is declared where it is
 defined with `@replayed_entry(name, tokens=..., ...)` (a class:
 `@replayed_instance`): the fused-MoE entries (`fused_moe`, `_fused_moe_impl`,
-`fused_moe_router`, moev2 `fused_moe`), `MegaMoEV2`, and the FlyDSL GEMM
-entries beneath their routed custom ops.
+`fused_moe_router`, moev2 `fused_moe`, and `fused_moe_op` / `fhmoe_op`
+beneath the `fused_moe_` / `fhmoe_` custom ops), `MegaMoEV2`, and the FlyDSL
+GEMM entries beneath their routed custom ops.
+- **torch.compile.** A wrapper does nothing while dynamo traces it (no frame,
+  no read of the module's state, so no guard or graph break), so an entry the
+  compiled region calls in Python is not warmed up there. What runs at the
+  call is the custom op's body, whose own entry warms the call up: the GEMM
+  entries, and `fused_moe_op` / `fhmoe_op` for a compiled `fused_moe`.
+  `fused_moe_op` and `fhmoe_op` are declared `outermost=True`: inside an entry call (an eager `fused_moe`)
+  they note nothing, the outer call's replay covering what they launch.
 
 - **Signature** (`call_signature.py`): every parameter of the entry by
   name, defaults applied, except the token count M, plus the device. Tensors
@@ -321,8 +329,10 @@ entries beneath their routed custom ops.
   Strict mode applies only where the call warm-up is on. FlyDSL has no
   compile hook, so `call_warm_up.watch_flydsl` wraps `JitFunction._trace`
   and `MlirCompiler.compile` in processes that warm calls up.
-- **Not replayed:** calls under `torch.compile` tracing, calls with the
-  gfx1250 EP scatter context (`stage2_scatter`), calls with no tokens,
+- **Not replayed:** the trace of a call under `torch.compile` (its custom
+  op's entry warms the compiled call up when it runs), calls with the
+  gfx1250 EP scatter context (`stage2_scatter`, `ep_source_token_map`),
+  calls with no tokens,
   calls of one token with a one-element token argument other than the one
   M is read from (a per-tensor scale cannot be told from a per-token one
   there: the first call of more tokens warms up),

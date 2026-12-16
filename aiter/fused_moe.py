@@ -890,6 +890,17 @@ def _can_use_bf16_g1u1_small_m_direct(
 # Version 3: adds the post_gemm2_rms_* arguments; a v2 provider would skip
 # the post-GEMM2 RMSNorm, so v2 is not superseded either.
 @torch_compile_guard(gen_fake=fused_moe_fake)
+# The entry of this op's real execution: under torch.compile it is all of a
+# fused_moe call that runs (the public wrapper is traced away), and a caller
+# of the op itself has no other. Inside the fused_moe entry it notes nothing.
+@replayed_entry(
+    "fused_moe_op",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    opaque_when_set=("ep_source_token_map",),
+    outermost=True,
+    **MOE_REPLAY,
+)
 @_route(op="fused_moe", version=3)
 def fused_moe_(
     hidden_states: torch.Tensor,
@@ -1024,7 +1035,8 @@ def fused_moe_(
             source_token_map=ep_source_token_map,
             combine_quant_bits=int(ep_combine_quant),
         )
-    # Inside fused_moe (or with the warm-up off) the entry wrapper is skipped.
+    # Inside fused_moe or fused_moe_op (or with the warm-up off) the entry
+    # wrapper is skipped.
     # getattr: a test may monkeypatch _fused_moe_impl with a plain function.
     impl = (
         _fused_moe_impl
