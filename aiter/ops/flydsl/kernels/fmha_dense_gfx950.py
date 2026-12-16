@@ -288,6 +288,11 @@ def build_dense_fwd(
             batch = fx.Int32(gpu.block_idx.z)
         head = (pos % num_kv_heads) * GROUP + pos // num_kv_heads
         q_tile = num_q_tiles - 1 - tile_pos
+        if const_expr(vertical and not padded_q and D in (128, 192)):
+            # Pair expensive causal tiles with short ones in the second
+            # half of the grid. This permutation also covers odd tile counts.
+            half = num_q_tiles // 2
+            q_tile = fx.Int32((tile_pos < half).select(q_tile, tile_pos - half))
         kv_head = head // GROUP
         wave = tid // WAVE
         lane = tid % WAVE

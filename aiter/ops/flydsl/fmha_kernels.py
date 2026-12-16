@@ -1777,6 +1777,56 @@ def flydsl_mha_fwd(
         rand.zero_()
     if sq and sk:
         bm, bn, waves = _dense_tiles(sq, width, value_width, q.dtype)
+        plain_bf16 = (
+            input_dtype == torch.bfloat16
+            and (width, value_width) in ((64, 64), (128, 128), (192, 128))
+            and not dropout_p
+            and left < 0
+            and right <= 0
+            and not ns
+            and all(t is None for t in (cuq, cuk, bias, slopes, sink))
+        )
+        if (
+            plain_bf16
+            and right < 0
+            and not return_lse
+            and not fp32_output
+            and scale > 0
+            and sq >= 2048
+            and sq % 256 == 0
+            and sk >= 2048
+            and sk % 128 == 0
+            and b * h * sq >= 65536
+            and max(b, h, sq // 256) < 65536
+            and max(sk * hk, 256 * h) * width * 2 <= _INT32_MAX
+            and aligned_loads
+            and result.data_ptr() % 16 == 0
+            and all(t.is_contiguous() for t in (q, k, v))
+        ):
+            from .kernels.fmha_dense_long_gfx950 import build_long_fwd
+
+            with torch.cuda.device(q.device):
+                _run_compiled(
+                    build_long_fwd(h, hk, width, value_width, scale, q.device.index),
+                    ptr_arg(q),
+                    ptr_arg(k),
+                    ptr_arg(v),
+                    ptr_arg(result),
+                    sq,
+                    sk,
+                    b,
+                    current_stream_arg(q.device),
+                )
+            if value_width != dv:
+                result = result[..., :dv].contiguous()
+            if out is not None and result is not out:
+                result = out.copy_(result)
+            return result, lse, rand, state
+        # A smaller query tile exposes more workgroups when few rows are live.
+        if plain_bf16 and width >= 128 and 64 <= sq <= 1024 and sk >= 512:
+            bm, bn, waves = 64, 128, 4
+        if plain_bf16 and width == 192 and sq == sk and sq >= 2048 and right == 0:
+            bm, bn, waves = 64, 64, 4
         # Smaller accumulators and more independent waves hide the bias
         # reads. Keep dropout tiling identical to the backward replay.
         if (

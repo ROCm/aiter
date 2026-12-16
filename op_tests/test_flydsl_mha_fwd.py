@@ -1602,6 +1602,33 @@ def check_dense_vector_inputs():
         )
 
 
+def check_dense_long_forward():
+    """Exercise both pipeline schedules, including a late softmax rebase."""
+    from aiter.ops.flydsl.kernels import fmha_dense_long_gfx950 as long_fwd
+
+    torch.manual_seed(73)
+    with (
+        patch.dict(os.environ, {"AITER_FORCE_FLYDSL_MHA_FWD": "1"}),
+        patch.object(
+            long_fwd, "build_long_fwd", wraps=long_fwd.build_long_fwd
+        ) as build,
+    ):
+        for d, dv in ((64, 64), (128, 128), (192, 128)):
+            q = torch.randn(2, 2048, 16, d, device="cuda", dtype=torch.bfloat16)
+            k = torch.randn(2, 2176, 4, d, device="cuda", dtype=q.dtype)
+            v = torch.randn(2, 2176, 4, dv, device="cuda", dtype=q.dtype)
+            q[..., 0] = 4
+            k[:, -64:, :, 0] = 32
+            out = flash_attn_func(q, k, v)
+            build.assert_called_once()
+            build.reset_mock()
+            ref = run_torch_batch(q, k, v, d**-0.5, False, False, None, (-1, -1))
+            assert checkAllclose(ref, out.float(), rtol=2e-2, atol=1e-2) == 0
+            # A partial final key tile still needs the masked kernel.
+            flash_attn_func(q, k[:, :-1].contiguous(), v[:, :-1].contiguous())
+            build.assert_not_called()
+
+
 def check_dense_fp8_cast():
     """Check the fused vector cast and the unaligned and strided fallbacks."""
     from aiter.ops.flydsl.fmha_kernels import _dense_cast_fp8_qkv
@@ -1774,6 +1801,7 @@ def check_dense_inference():
             ),
         ):
             check_dense_fast_paths()
+            check_dense_long_forward()
             check_dense_graph_replay()
             check_dense_vector_inputs()
             check_dense_fp8_cast()
