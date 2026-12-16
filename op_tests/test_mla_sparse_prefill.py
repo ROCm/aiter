@@ -1080,6 +1080,69 @@ def test_mla_sparse_prefill(prec, n, h, total_pages, total_tokens, topk):
     )
 
 
+@pytest.mark.parametrize(
+    "tokens,heads,width", [(4, 8, 128), (33, 64, 256), (65, 64, 512), (129, 64, 512)]
+)
+@pytest.mark.parametrize("prefix_length", [0, 3, 128, 2048])
+def test_flydsl_sparse_in_place(monkeypatch, tokens, heads, width, prefix_length):
+    """Check empty, padded, and mixed CSR rows against the unpadded reference."""
+    if _get_gpu_arch() != "gfx1250":
+        pytest.skip("wave32 FlyDSL sparse attention requires gfx1250")
+    monkeypatch.setenv("AITER_FLYDSL_SPARSE_MLA", "1")
+
+    def reject_fallback(*args, **kwargs):
+        pytest.fail("FlyDSL sparse attention unexpectedly fell back to OPUS")
+
+    monkeypatch.setattr(
+        "aiter.ops.mla_sparse_prefill._opus_sparse_prefill", reject_fallback
+    )
+    generator = torch.Generator(device="cuda").manual_seed(20)
+
+    def random_rows(*shape):
+        return torch.randn(
+            *shape, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+
+    def indices(values):
+        return torch.tensor(values, device="cuda", dtype=torch.int32)
+
+    query = random_rows(tokens, heads, width)
+    prefix = random_rows(prefix_length + 1, width)
+    extend = random_rows(129, width)
+    prefix[0].fill_(math.nan)
+    extend[0].fill_(math.nan)
+    prefix_ids = indices(list(range(1, prefix_length + 1)))
+    prefix_ptr = indices([0, 0] + [prefix_length] * (tokens - 1))
+    sink = torch.randn(heads, device="cuda", generator=generator)
+    scale = width**-0.5
+    expected = _ref_mla_sparse_prefill(
+        query,
+        prefix,
+        prefix_ids,
+        prefix_ptr,
+        extend,
+        indices(list(range(1, 129))),
+        indices([0, 0, 7, 7] + [128] * (tokens - 3)),
+        sink,
+        scale,
+    )
+    padded = indices([*range(1, 8), -1, *range(8, 129)])
+    result = mla_sparse_prefill(
+        query,
+        prefix,
+        prefix_ids,
+        prefix_ptr,
+        extend,
+        padded,
+        indices([0, 0, 7, 8] + [129] * (tokens - 3)),
+        sink,
+        scale,
+        out=query,
+    )
+    assert result.data_ptr() == query.data_ptr()
+    torch.testing.assert_close(query, expected, atol=_ATOL, rtol=_RTOL)
+
+
 # Cover the unsplit cases not exercised by the common BF16/FP8 matrix.
 @pytest.mark.parametrize(
     "total_pages,total_tokens,topk",
