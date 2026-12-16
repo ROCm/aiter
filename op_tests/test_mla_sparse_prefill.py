@@ -1148,6 +1148,48 @@ def test_flydsl_sparse_in_place(monkeypatch, tokens, heads, width, prefix_length
     torch.testing.assert_close(query, expected, atol=_ATOL, rtol=_RTOL)
 
 
+@pytest.mark.parametrize(
+    "tokens,extend_count,expected_splits", [(9, 0, 8), (9, 1, 9), (33, 1, 5)]
+)
+def test_flydsl_sparse_split_log_scale(monkeypatch, tokens, extend_count, expected_splits):
+    """Exercise unequal partition peaks, a second tile and a competing sink."""
+    if _get_gpu_arch() != "gfx1250":
+        pytest.skip("wave32 FlyDSL sparse attention requires gfx1250")
+    from aiter.ops.flydsl.kernels import sparse_mla_tile
+
+    monkeypatch.setenv("AITER_FLYDSL_SPARSE_MLA", "1")
+    build = sparse_mla_tile.build_tiled_sparse_mla
+    selected = []
+
+    def record_build(device, width, heads, waves, splits):
+        selected.append(splits)
+        return build(device, width, heads, waves, splits)
+
+    monkeypatch.setattr(sparse_mla_tile, "build_tiled_sparse_mla", record_build)
+    heads, width = 64, 512
+    query = torch.zeros(tokens, heads, width, device="cuda", dtype=torch.bfloat16)
+    query[:, :, 0] = 2
+    prefix = query.new_zeros((257, width))
+    prefix[:256, 0] = torch.arange(-4, 4, device="cuda").repeat_interleave(32)
+    prefix[256, 0] = 5
+    prefix[224:256, 1] = 1
+    prefix[256, 2] = 1
+    extend = query.new_zeros((1, width))
+    extend[0, 0] = 6
+    extend[0, 3] = 1
+    pointers = torch.arange(tokens + 1, device="cuda", dtype=torch.int32)
+    sink = torch.linspace(-12, 12, heads, device="cuda")
+    args = (
+        query, prefix, pointers.new_tensor(range(257)).repeat(tokens), pointers * 257,
+        extend, pointers.new_zeros(tokens * extend_count), pointers * extend_count,
+        sink, 0.5,
+    )
+    expected = _ref_mla_sparse_prefill(*args)
+    actual = mla_sparse_prefill(*args, out=query)
+    assert selected == [expected_splits]
+    torch.testing.assert_close(actual, expected, atol=_ATOL, rtol=_RTOL)
+
+
 # Cover the unsplit cases not exercised by the common BF16/FP8 matrix.
 @pytest.mark.parametrize(
     "total_pages,total_tokens,topk",
