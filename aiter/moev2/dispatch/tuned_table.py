@@ -117,6 +117,24 @@ _BOOL_COLUMNS = frozenset({"use_g1u1", "doweight_stage1"})
 MAIN, FHMOE, STAGE2_FP8, SWIGLU_LIMIT = "main", "fhmoe", "stage2_fp8", "swiglu_limit"
 
 
+def model_scope_key() -> str | None:
+    """The active model-scoped config key (``AITER_CONFIGS.model_key``), or None.
+
+    When set, legacy config resolution scans ``model_configs/common/`` and
+    ``model_configs/models/<key>/`` instead of the flat ``model_configs/``
+    directory.  The converted shipped tables are built from the flat stock
+    files, so they no longer mirror the legacy merge: v2 reads the legacy files
+    (`_live`) and the legacy entry points keep the calls that read them.
+    """
+    try:
+        from aiter.jit.core import AITER_CONFIGS
+
+        key = getattr(AITER_CONFIGS, "model_key", None)
+    except Exception:  # noqa: BLE001 - aiter.jit.core is not importable early
+        return None
+    return key if isinstance(key, str) and key else None
+
+
 def shipped_sources():
     """`(main, fhmoe)`: the legacy files the default table merges and the FHMoE
     table."""
@@ -730,13 +748,17 @@ _GROUP_VARIABLES = {
 def _live(group) -> tuple:
     """Why v2 reads the files the legacy code reads for a group of tables
     (`_live_tables`) instead of its converted copies (empty: it does not): a legacy
-    variable naming them is set, or a copy, or a power copy under AITER_SELECT=power,
-    is stale. `paths.route_to_v2` hands such calls back to the legacy code, so only
-    callers that cannot (`MoeEngine`, `aiter.moev2.api`) read them."""
+    variable naming them is set, a model scope is active (the legacy merge then
+    differs from the flat converted tables), or a copy, or a power copy under
+    AITER_SELECT=power, is stale. `paths.route_to_v2` hands such calls back to the
+    legacy code, so only callers that cannot (`MoeEngine`, `aiter.moev2.api`) read
+    them."""
     named = tuple(
         f"{n} set" for n in _GROUP_VARIABLES[group] if os.environ.get(n, "").strip()
     )
-    return named + _group(group)[1] + _power(group)[1]
+    scope = model_scope_key()
+    scoped = (f"model scope {scope!r} active",) if scope else ()
+    return named + scoped + _group(group)[1] + _power(group)[1]
 
 
 def _legacy_files(group) -> tuple:

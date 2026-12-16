@@ -432,6 +432,21 @@ def _unless_handed_back(path, call=None):
         tables = tables(call)
     if tables is None:
         return path
+    from .dispatch import tuned_table
+
+    scope = tuned_table.model_scope_key()
+    if scope:
+        with _lock:
+            warn = ("model-scope", scope) not in _warned_legacy_tables
+            _warned_legacy_tables.add(("model-scope", scope))
+        if warn:
+            logger.warning(
+                "[fused_moe] model-scoped tuned config %r is active: the calls "
+                "aiter.moev2 takes run on the legacy code, which reads the "
+                "model-scoped tables",
+                scope,
+            )
+        return None
     fhmoe = tables == FHMOE
     legacy = envs.legacy_tuned_tables(fhmoe=fhmoe)
     limited = _reads_limit_table(path, call, tables)
@@ -455,8 +470,6 @@ def _unless_handed_back(path, call=None):
                 envs.AITER_MOEV2_TUNED_TABLE,
             )
         return None
-    from .dispatch import tuned_table
-
     stale = tuned_table.stale(swiglu_limit=limited, fhmoe=fhmoe)
     if not stale:
         return path

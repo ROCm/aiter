@@ -333,21 +333,195 @@ def _runtime_power_selection() -> bool:
     return "aiter" in sys.modules
 
 
-def model_config_files(tuned_file_name: str) -> list[str]:
-    """Per-model tuned CSVs merged with the default one when no env var is set, in
-    name order: readers keep the first of a repeated key, and the merged columns
-    follow the files' order, so the filesystem's order must not decide them."""
+def _model_config_scan(directory, tuned_file_name: str) -> list[str]:
+    """Sorted tuned CSVs for one family in one directory (untuned excluded)."""
     from pathlib import Path
 
-    model_config_dir = Path(f"{AITER_ROOT_DIR}/aiter/configs/model_configs/")
+    directory = Path(directory)
+    if not directory.is_dir():
+        return []
     return sorted(
         str(p)
-        for p in model_config_dir.glob(f"*{tuned_file_name}*.csv")
+        for p in directory.glob(f"*{tuned_file_name}*.csv")
         if (p.is_file() and "untuned" not in p.name)
     )
 
 
+def _model_key_token(model_key: str) -> str:
+    token = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(model_key).strip()).strip("._")
+    if not token or token in (".", ".."):
+        raise ValueError(f"invalid model_key {model_key!r}")
+    return token
+
+
+def model_config_files(tuned_file_name: str, model_key: str | None = None) -> list[str]:
+    """Per-model tuned CSVs merged with the default one when no env var is set, in
+    name order: readers keep the first of a repeated key, and the merged columns
+    follow the files' order, so the filesystem's order must not decide them.
+
+    Legacy mode (``model_key`` None) scans the flat ``model_configs/`` tree as
+    before. Model-scoped mode (``model_key`` set through
+    ``AITER_CONFIGS.set_model_key``) scans only ``model_configs/common/`` and
+    ``model_configs/models/<model_key>/`` so one family's rows cannot leak into
+    another family's merge.
+    """
+    from pathlib import Path
+
+    model_config_dir = Path(f"{AITER_ROOT_DIR}/aiter/configs/model_configs/")
+    if model_key is None:
+        return sorted(
+            str(p)
+            for p in model_config_dir.glob(f"*{tuned_file_name}*.csv")
+            if (p.is_file() and "untuned" not in p.name)
+        )
+    token = _model_key_token(model_key)
+    common_dir = model_config_dir / "common"
+    family_dir = model_config_dir / "models" / token
+    if not family_dir.is_dir():
+        raise ValueError(
+            f"no model-scoped config directory {family_dir} for "
+            f"model_key={model_key!r}; create it or leave model_key unset"
+        )
+    return _model_config_scan(common_dir, tuned_file_name) + _model_config_scan(
+        family_dir, tuned_file_name
+    )
+
+
+_MODEL_SCOPE_CACHE_CLEARERS: list = []
+
+
+def register_model_scope_cache_clearer(fn):
+    """Register a callable that clears caches derived from AITER_CONFIGS paths.
+
+    Tuned modules may snapshot resolved config paths or parse the CSV into
+    module-level caches at import time.  Register a clearer here so
+    ``AITER_CONFIGS.set_model_key`` invalidates them too.
+    """
+    if fn not in _MODEL_SCOPE_CACHE_CLEARERS:
+        _MODEL_SCOPE_CACHE_CLEARERS.append(fn)
+    return fn
+
+
 class AITER_CONFIG:
+    # Process-level model scope, shared by every AITER_CONFIG instance (including
+    # subclasses such as mxfp8fp4gemm_common._Mxfp8Config): the active resolved
+    # merge set is derived from AITER_CONFIGS, so a separate config instance must
+    # see the same key.
+    _active_model_key: str | None = None
+
+    def __init__(self):
+        self._last_invalidation: list = []
+
+    @property
+    def model_key(self) -> str | None:
+        """Model family key for scoped model_configs resolution (None = legacy)."""
+        return AITER_CONFIG._active_model_key
+
+    def _invalidate_model_scope_caches(self):
+        """Drop every cache derived from the resolved tuned-config paths.
+
+        Clears get_config_file (which resolves the path) and the tuned-module
+        caches that may have been populated before set_model_key: notably
+        aiter.tuned_gemm's ``get_GEMM_A16W16_config_`` /
+        ``get_GEMM_A16W16_config`` lru_caches and its import-time tune_path,
+        plus aiter.ops.opus.policy's cached A16W16 loader when imported, and the
+        legacy/MoE v2 tuned-table caches when those modules are loaded.
+        """
+        for cls in {type(self), AITER_CONFIG}:
+            getter = getattr(cls, "get_config_file", None)
+            if getter is not None and hasattr(getter, "cache_clear"):
+                getter.cache_clear()
+        cleared = []
+        for fn in _MODEL_SCOPE_CACHE_CLEARERS:
+            try:
+                fn()
+                cleared.append(getattr(fn, "__qualname__", str(fn)))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        import sys as _sys
+
+        tg = _sys.modules.get("aiter.tuned_gemm")
+        if tg is not None:
+            for attr in ("get_GEMM_A16W16_config_", "get_GEMM_A16W16_config"):
+                fn = getattr(tg, attr, None)
+                if fn is not None and hasattr(fn, "cache_clear"):
+                    try:
+                        fn.cache_clear()
+                        cleared.append(f"aiter.tuned_gemm.{attr}")
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+            if hasattr(tg, "tune_path"):
+                try:
+                    tg.tune_path = self.AITER_CONFIG_GEMM_BF16_FILE
+                    cleared.append("aiter.tuned_gemm.tune_path")
+                except Exception:  # noqa: BLE001, S110
+                    pass
+            gemm = getattr(tg, "tgemm", None)
+            if gemm is not None and hasattr(gemm, "tune_path"):
+                try:
+                    gemm.tune_path = self.AITER_CONFIG_GEMM_BF16_FILE
+                    cleared.append("aiter.tuned_gemm.tgemm.tune_path")
+                except Exception:  # noqa: BLE001, S110
+                    pass
+        opus = _sys.modules.get("aiter.ops.opus.policy")
+        if opus is not None:
+            for attr in ("_load_a16w16_opus_tuned", "lookup_a16w16_opus_config"):
+                fn = getattr(opus, attr, None)
+                if fn is not None and hasattr(fn, "cache_clear"):
+                    try:
+                        fn.cache_clear()
+                        cleared.append(f"aiter.ops.opus.policy.{attr}")
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+        fm = _sys.modules.get("aiter.fused_moe")
+        if fm is not None:
+            if hasattr(fm, "cfg_2stages"):
+                try:
+                    fm.cfg_2stages = None
+                    cleared.append("aiter.fused_moe.cfg_2stages")
+                except Exception:  # noqa: BLE001, S110
+                    pass
+            by_file = getattr(fm, "cfg_2stages_by_file", None)
+            if hasattr(by_file, "clear"):
+                try:
+                    by_file.clear()
+                except Exception:  # noqa: BLE001, S110
+                    pass
+            fn = getattr(fm, "get_2stage_cfgs", None)
+            if fn is not None and hasattr(fn, "cache_clear"):
+                try:
+                    fn.cache_clear()
+                    cleared.append("aiter.fused_moe.get_2stage_cfgs")
+                except Exception:  # noqa: BLE001, S110
+                    pass
+        moev2_tuned = _sys.modules.get("aiter.moev2.dispatch.tuned")
+        if moev2_tuned is not None:
+            try:
+                moev2_tuned.clear_cache()
+                cleared.append("aiter.moev2.dispatch.tuned.clear_cache")
+            except Exception:  # noqa: BLE001, S110
+                pass
+        return cleared
+
+    def set_model_key(self, model_key: str | None):
+        """Scope ``model_configs/`` resolution to one model family, or None.
+
+        Process-level: the key is shared by every ``AITER_CONFIG`` instance and
+        subclass.  Call before the first tuned lookup (the model worker's init).
+        Clears get_config_file's cache AND every tuned-lookup cache populated
+        before the switch (aiter.tuned_gemm ``get_GEMM_A16W16_config_`` /
+        ``get_GEMM_A16W16_config`` + tune_path, opus policy loader, legacy and
+        MoE v2 tuned-table caches when loaded), so a key set after ``import
+        aiter``/``import aiter.tuned_gemm`` takes effect.  An explicitly set
+        AITER_CONFIG_* env var still takes precedence over the model_configs/
+        scan, as before.
+        """
+        if model_key is not None:
+            _model_key_token(model_key)
+        AITER_CONFIG._active_model_key = model_key
+        self._last_invalidation = self._invalidate_model_scope_caches()
+        return self._last_invalidation
+
     @property
     def AITER_CONFIG_GEMM_A4W4_FILE(self):
         return self.get_config_file(
@@ -788,7 +962,11 @@ class AITER_CONFIG:
         return [k for k in keys if k in merge_df.columns] or None
 
     def update_config_files(
-        self, file_path: str, merge_name: str, env_name: str | None = None
+        self,
+        file_path: str,
+        merge_name: str,
+        env_name: str | None = None,
+        output_name: str | None = None,
     ):
         path_list = file_path.split(os.pathsep) if file_path else []
         if len(path_list) <= 1:
@@ -887,7 +1065,7 @@ class AITER_CONFIG:
         config_path = Path(tempfile.gettempdir()) / "aiter_configs"
         if not config_path.exists():
             config_path.mkdir(parents=True, exist_ok=True)
-        new_file_path = str(config_path / f"{merge_name}.csv")
+        new_file_path = str(config_path / f"{output_name or merge_name}.csv")
         lock_path = f"{new_file_path}.lock"
         tmp_file_path = f"{new_file_path}.tmp"
 
@@ -903,9 +1081,15 @@ class AITER_CONFIG:
     @functools.lru_cache(maxsize=64)  # noqa: B019
     def get_config_file(self, env_name, default_file, tuned_file_name):
         config_env_file = (os.getenv(env_name) or "").strip()
+        model_key = self.model_key
+        output_name = None
+        if model_key is not None:
+            output_name = f"{tuned_file_name}__{_model_key_token(model_key)}"
         # default_file = f"{AITER_ROOT_DIR}/aiter/configs/{tuned_file_name}.csv"
         if not config_env_file:
-            op_tuned_file_list = model_config_files(tuned_file_name)
+            op_tuned_file_list = model_config_files(
+                tuned_file_name, model_key=model_key
+            )
 
             if not op_tuned_file_list:
                 # No per-model table to merge with, so the canonical CSV is used
@@ -920,8 +1104,17 @@ class AITER_CONFIG:
                 logger.info(
                     f"merge tuned file under model_configs/ and configs/ {tuned_files}"
                 )
+                # Pass output_name only in scoped mode so subclasses that
+                # override update_config_files with the legacy signature keep
+                # working on legacy (flat) resolution.
+                merge_kwargs = (
+                    {"output_name": output_name} if output_name is not None else {}
+                )
                 config_file = self.update_config_files(
-                    tuned_files, tuned_file_name, env_name
+                    tuned_files,
+                    tuned_file_name,
+                    env_name,
+                    **merge_kwargs,
                 )
             # Overlay only at runtime. The wheel build evaluates these
             # properties from ``jit.core`` with the aiter package not yet
@@ -934,8 +1127,18 @@ class AITER_CONFIG:
                     self, config_file, tuned_file_name, env_name
                 )
         else:
+            # A single env path is returned as-is; only a scoped multi-path
+            # merge needs the scoped output name.
+            merge_kwargs = (
+                {"output_name": output_name}
+                if output_name is not None and os.pathsep in config_env_file
+                else {}
+            )
             config_file = self.update_config_files(
-                config_env_file, tuned_file_name, env_name
+                config_env_file,
+                tuned_file_name,
+                env_name,
+                **merge_kwargs,
             )
             # print(f"get config file from environment ", config_file)
         return config_file

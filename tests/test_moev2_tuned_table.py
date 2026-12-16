@@ -938,3 +938,20 @@ def test_exact_cells_reads_the_exact_row_of_a_changed_key(tmp_path, monkeypatch)
     gelu = _problem(_row(40, act="Gelu"))
     assert _kernel(tuned_table.lookup(_problem(_row(48, act="Gelu")))) == _ASM
     assert tuned_table.exact_cells(gelu, expert=48) is None
+
+
+def test_model_scoped_tables_hand_calls_back_to_legacy(monkeypatch, caplog):
+    """With a model scope active, v2 reads legacy's scoped files (`_live`) and
+    hands the tuned-table calls back: the converted shipped tables are flat."""
+    monkeypatch.setattr(tuned_table, "model_scope_key", lambda: "muse_spark_open")
+    assert any(
+        "model scope" in reason for reason in tuned_table._live(tuned_table.MAIN)
+    )
+    path = types.SimpleNamespace(entry="api", tuned_tables=paths.FMOE)
+    monkeypatch.setattr(paths, "_warned_legacy_tables", set())
+    monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
+    caplog.set_level(logging.WARNING, logger="aiter")
+    assert paths._unless_handed_back(path) is None
+    assert paths._unless_handed_back(path) is None
+    warned = [r for r in caplog.records if "model-scoped tuned config" in r.message]
+    assert len(warned) == 1
