@@ -135,7 +135,7 @@ def _fwd_offsets_fit_int32(
     k: torch.Tensor,
     v: torch.Tensor,
     o: torch.Tensor,
-    lse: torch.Tensor,
+    lse: torch.Tensor | None,
     batch: int,
     max_seqlen_q: int,
     max_seqlen_k: int,
