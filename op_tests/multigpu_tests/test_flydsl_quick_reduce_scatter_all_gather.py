@@ -116,11 +116,7 @@ from aiter.ops.flydsl.allreduce_policy import (
     SUPPORTED_WORLDS,
     TwoShotRung,
 )
-from aiter.ops.flydsl.kernels.comm.allreduce_shared import (
-    BLOCK,
-    DEFAULT_GRID_CAP,
-    TILE_BYTES,
-)
+from aiter.ops.flydsl.kernels.comm.transport import BLOCK, TILE_BYTES
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 try:
@@ -128,6 +124,10 @@ try:
 except (KeyError, RuntimeError):
     ARCH = None
 SUPPORTED_ARCHS = ("gfx942", "gfx950")
+# The default grid cap of the one-rung engines: four workgroups on each of 304
+# CUs, above the resident grid of every supported device, so the residency clamp
+# (clamp_grid_cap) sets the grid.
+DEFAULT_GRID_CAP = 304 * 4
 # Expected NMSE of one INT4 group-16 E5M2-scale codec application on N(0, sigma)
 # data is about 6.5e-3 for the RS sum of two partials (and for an AG round trip),
 # and about 1.1e-2 on Student-t(3) data; 2e-2 is a bound a correct kernel stays
@@ -174,8 +174,8 @@ _INTERLEAVE_ROUNDS = 3
 _PINNED_CAP = 64
 _INTERLEAVE_SP_ROWS = {"pinned": 1024, "shipped": 4096}
 # All-reduce sizes tried for each engine, largest first: one is kept for every
-# binary the engine picks (at TP8 the shipping ladder has an ST=8 rung and, for
-# payloads under eight tiles, the ST=1 engine that the single-phase modes share).
+# distinct binary they select (_ar_rows). On the shipped xGMI ladders one of them
+# is the ST=1 engine that the single-phase modes share.
 _AR_ROW_CANDIDATES = (16384, 1024, 32)
 # fp32 matmuls the slowed rank runs on a side stream: real work that competes
 # with its kernels for the CUs, like the drag of the all-reduce test's run-ahead.
@@ -752,13 +752,21 @@ def _check_unsupported_engines(rank: int, tp: int, device, gloo) -> None:
         (
             "fine-grained inbox",
             "uncached inbox",
-            {"inbox_memory": "finegrained", "ladder": _sp_ladder(_PINNED_CAP)},
+            {
+                "algorithm": "mesh",
+                "inbox_memory": "finegrained",
+                "ladder": _sp_ladder(_PINNED_CAP),
+            },
         ),
         ("ring", "mesh algorithm", {"algorithm": "ring", "ladder": (ring_rung,)}),
         (
             "INT5 mesh",
             "codec='int4'",
-            {"rs_codec": "int5", "ladder": _sp_ladder(_PINNED_CAP)},
+            {
+                "algorithm": "mesh",
+                "rs_codec": "int5",
+                "ladder": _sp_ladder(_PINNED_CAP),
+            },
         ),
     ):
         with closing(
@@ -815,6 +823,7 @@ def _run_rank(
         device=device,
         rank=rank,
         world_size=tp,
+        algorithm="mesh",
         ladder=_sp_ladder(grid_cap),
     )
     rows = []
@@ -869,6 +878,7 @@ def _run_rank_extras(rank: int, tp: int, init_method: str) -> dict:
                         device=device,
                         rank=rank,
                         world_size=tp,
+                        algorithm="mesh",
                         ladder=_sp_ladder(_PINNED_CAP),
                     )
                 )
@@ -877,10 +887,18 @@ def _run_rank_extras(rank: int, tp: int, init_method: str) -> dict:
             res["interleave_pinned"] = _interleave(
                 pinned, rank, tp, device, _INTERLEAVE_SP_ROWS["pinned"]
             )
+            # min_bytes=0: the smallest all-reduce of _AR_ROW_CANDIDATES (160 KiB)
+            # is below the policy's floor on some platforms (512 KiB at gfx950
+            # TP2), and it is the size that reaches the ladder's smallest rung.
             shipped = stack.enter_context(
                 closing(
                     FlyQuickAllReduce(
-                        group=gloo, device=device, rank=rank, world_size=tp
+                        group=gloo,
+                        device=device,
+                        rank=rank,
+                        world_size=tp,
+                        algorithm="mesh",
+                        min_bytes=0,
                     )
                 )
             )
@@ -897,6 +915,7 @@ def _run_rank_extras(rank: int, tp: int, init_method: str) -> dict:
                         device=device,
                         rank=rank,
                         world_size=tp,
+                        algorithm="mesh",
                         ladder=_sp_ladder(_PINNED_CAP),
                     )
                 )
@@ -985,6 +1004,7 @@ def _run_rank_preflight(rank: int, tp: int, init_method: str) -> dict:
                 device=device,
                 rank=rank,
                 world_size=tp,
+                algorithm="mesh",
                 ladder=_sp_ladder(_PINNED_CAP),
             )
         )
@@ -1296,6 +1316,7 @@ def _run_rank_slow_reader(rank: int, tp: int, init_method: str, variant: str) ->
                         device=device,
                         rank=rank,
                         world_size=tp,
+                        algorithm="mesh",
                         ladder=_sp_ladder(_PINNED_CAP),
                     )
                 )
