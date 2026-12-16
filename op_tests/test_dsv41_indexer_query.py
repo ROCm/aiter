@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import sys
 
 import pandas as pd
 import pytest
@@ -118,6 +119,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--seeds", type=int, default=8)
     args = parser.parse_args()
+    if not torch.cuda.is_available() or get_gfx() != "gfx942":
+        print("[skip] dsv41_indexer_query runs on gfx942 only")
+        sys.exit(0)
     rows = [
         run_case(seed, position, pos_dtype)
         for seed in range(args.seeds)
