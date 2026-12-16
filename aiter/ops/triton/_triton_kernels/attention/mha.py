@@ -948,32 +948,26 @@ def _get_config(
     max_seqlen_q: int | None = None,
     max_seqlen_k: int | None = None,
     batch_heads: int | None = None,
-    dense_inference: bool = False,
 ):
     cfg_dir = resolve_config_dir("attention", "MHA", backend="triton")
     config = load_config_json(f"{cfg_dir}/DEFAULT.json")
     fwd_cfg = config["fwd"]
-    if "fp16_noncausal_head64" in fwd_cfg:
-        if (
-            dense_inference
-            and dtype == torch.float16
-            and not enable_dropout
-            and not has_pe
-            and not causal
-            and head_dim_v == 64
-        ):
-            return fwd_cfg["fp16_noncausal_head64"]
-        if "default" not in fwd_cfg:
-            raise NotImplementedError(
-                "The MHA config for this device covers only dense FP16 non-causal "
-                "inference with 64 elements per head"
-            )
     has_dropout_or_fp32 = enable_dropout or dtype == torch.float32
+    # fp32 inputs can have their own values: "fp32" without dropout, "fp32_dropout"
+    # with it ("pe_fp32", "pe_fp32_dropout" with a pe head). A config without the key
+    # keeps them on the value shared with bf16 / fp16 dropout.
+    fp32_key = None
+    if dtype == torch.float32:
+        fp32_key = "fp32_dropout" if enable_dropout else "fp32"
     # TODO: pe + dropout is not tuned on every arch.
-    if has_pe and has_dropout_or_fp32 and "pe_dropout_or_fp32" in fwd_cfg:
+    if has_pe and fp32_key and f"pe_{fp32_key}" in fwd_cfg:
+        return fwd_cfg[f"pe_{fp32_key}"]
+    elif has_pe and has_dropout_or_fp32 and "pe_dropout_or_fp32" in fwd_cfg:
         return fwd_cfg["pe_dropout_or_fp32"]
     elif has_pe and "pe" in fwd_cfg:
         return fwd_cfg["pe"]
+    elif fp32_key in fwd_cfg:
+        return fwd_cfg[fp32_key]
     elif enable_dropout or dtype == torch.float32:
         return fwd_cfg["dropout_or_fp32"]
     elif (

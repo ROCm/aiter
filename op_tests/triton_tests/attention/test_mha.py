@@ -1511,6 +1511,49 @@ def test_mha_fwd_fp8_large_head_selection(
         assert cfg == fwd_cfg[expected], dtype
 
 
+@pytest.mark.parametrize(
+    "enable_dropout, dtype, has_pe, keys",
+    [
+        (False, torch.float32, False, ("fp32", "dropout_or_fp32")),
+        (True, torch.float32, False, ("fp32_dropout", "dropout_or_fp32")),
+        (True, torch.bfloat16, False, ("dropout_or_fp32",)),  # never an fp32 key
+        (
+            False,
+            torch.float32,
+            True,
+            ("pe_fp32", "pe_dropout_or_fp32", "pe", "fp32", "dropout_or_fp32"),
+        ),
+        (
+            True,
+            torch.float32,
+            True,
+            (
+                "pe_fp32_dropout",
+                "pe_dropout_or_fp32",
+                "pe",
+                "fp32_dropout",
+                "dropout_or_fp32",
+            ),
+        ),
+        (True, torch.bfloat16, True, ("pe_dropout_or_fp32", "pe", "dropout_or_fp32")),
+    ],
+)
+def test_mha_fwd_fp32_selection(enable_dropout, dtype, has_pe, keys):
+    """Each case takes the first of `keys` that this arch's config defines."""
+    from aiter.ops.triton._triton_kernels.attention.mha import _get_config
+    from aiter.ops.triton.utils.config_utils import (
+        load_config_json,
+        resolve_config_dir,
+    )
+
+    fwd_cfg = load_config_json(
+        f"{resolve_config_dir('attention', 'MHA', backend='triton')}/DEFAULT.json"
+    )["fwd"]
+    expected = next(key for key in keys if key in fwd_cfg)
+    cfg = _get_config(enable_dropout, dtype, has_pe=has_pe)
+    assert cfg == fwd_cfg[expected], expected
+
+
 @pytest.mark.parametrize("FP8_FMT", ["e5m2", "e4m3"])
 @pytest.mark.parametrize("CAUSAL", [True, False])
 def test_mha_varlen_fp8_large_head(CAUSAL: bool, FP8_FMT: str, dtype=torch.bfloat16):

@@ -738,7 +738,6 @@ def _flash_attn_forward(
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
             batch_heads=batch * num_q_heads,
-            dense_inference=dense_inference,
         )
 
     can_skip_lse = (
