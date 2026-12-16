@@ -794,6 +794,8 @@ PAGED_VARLEN_Q_CASES = [
     (32, 4, -1, "1024:1024 1024:1024 1024:1024 1024:1024"),
     # TQ256: straddle the 384-block rescale threshold, including a one-row tail.
     (32, 4, -1, "257:49153 1:49151 1:49152 0:1"),
+    # Paired TQ256: nonzero window start, unmasked interior, then a partial KV page.
+    (32, 4, 49151, "257:65537 2:65535 1:65536 0:1"),
     # first prefills (q == kv), 1-token chunks and windows below 64
     (32, 4, -1, "1:1 256:256 1000:1000 17:5017 1:300"),
     (128, 16, -1, "700:700 1:1 300:2348"),
@@ -1227,6 +1229,37 @@ def test_fmha_fwd_mxfp8_paged_rejects_invalid_args():
             call_s(split_kv, ws)
 
 
+@_requires_gfx1250
+def test_paged_high_offset_window():
+    # The last TQ256 tile starts its window at 2**30. Reuse one zero page
+    # so the logical KV length only costs a 16 MiB page table.
+    sq, sk, window = 1025, (1 << 30) + 257, 257
+    q = torch.zeros((sq, 32, 64), dtype=dtypes.fp8)
+    kv = pa_decode_bf16_kv_cache(1, 4, device="cuda", fill=0)
+    table = torch.zeros((1, -(-sk // PAGE)), dtype=torch.int32)
+    out, lse = aiter.fmha_fwd_mxfp8_asm(
+        q,
+        kv[:, 0],
+        kv[:, 1],
+        1.0,
+        1.0,
+        1.0,
+        is_causal=True,
+        block_table=table,
+        seqlen_k=sk,
+        cu_seqlens_q=torch.tensor([0, sq], dtype=torch.int32),
+        max_seqlen_q=sq,
+        window_left=window - 1,
+    )
+    assert torch.count_nonzero(out) == 0
+    torch.testing.assert_close(
+        lse,
+        torch.full((32, sq), math.log(window), dtype=torch.float32),
+        atol=PAGED_LSE_ATOL,
+        rtol=PAGED_LSE_RTOL,
+    )
+
+
 # Bounded pytest selection for gfx1250 B0+ runs: every launch mode once
 # (multi-pass, per-batch KV lengths with a window, 128-row tiles, a 2-row chunk,
 # split-KV with and without short members) plus every first-prefill /
@@ -1240,7 +1273,7 @@ PAGED_CI_CASES = [
     *PAGED_SPLIT_KV_CASES[-4:],
     *PAGED_SHORT_ROW_CASES,
 ]
-PAGED_VARLEN_Q_CI_CASES = [PAGED_VARLEN_Q_CASES[2], *PAGED_VARLEN_Q_CASES[-10:]]
+PAGED_VARLEN_Q_CI_CASES = [PAGED_VARLEN_Q_CASES[2], *PAGED_VARLEN_Q_CASES[-11:]]
 
 
 @_requires_gfx1250
