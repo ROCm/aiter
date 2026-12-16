@@ -14,10 +14,24 @@ def gfx90a():
         pytest.skip("Requires gfx90a")
 
 
-@pytest.mark.parametrize("batch,length", [(1, 375), (1, 750), (1, 1500), (4, 1500)])
-def test_mha_gfx90a_fp16_forward(batch, length):
+@pytest.mark.parametrize(
+    "batch,heads,length",
+    [
+        (1, 8, 63),
+        (1, 12, 376),
+        (1, 12, 750),
+        (1, 16, 1023),
+        (12, 16, 256),
+        # Equal batch times heads. Only the second shape has an override.
+        (3, 16, 750),
+        (4, 12, 750),
+        (1, 12, 1500),
+        (4, 12, 1500),
+    ],
+)
+def test_mha_gfx90a_fp16_forward(batch, heads, length):
     generator = torch.Generator(device="cuda").manual_seed(12)
-    shape = (batch, length, 12, 64)
+    shape = (batch, length, heads, 64)
     q, k, v = [
         torch.randn(shape, device="cuda", dtype=torch.float16, generator=generator)
         for _ in range(3)
