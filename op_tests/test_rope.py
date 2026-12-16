@@ -1270,6 +1270,38 @@ dim_freqs: {freqs_h.shape!s:<20}
     )
 
 
+def test_flydsl_cached_interleaved_rope():
+    """Validate packed tail rotation, invalid cache positions and odd widths."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx1250":
+        return
+    from aiter.ops.flydsl.cached_interleaved_rope import try_cached_rope
+
+    generator = torch.Generator(device="cuda").manual_seed(17)
+    positions = torch.tensor([-1, 0, 1, 31, 32, 2**33], device="cuda")
+    for heads, width, pairs in (
+        (16, 512, 32), (1, 512, 32), (32, 128, 32), (3, 97, 15),
+        (6, 128, 30), (8, 256, 64), (4, 512, 256),
+    ):
+        hidden = torch.randn(
+            len(positions), heads, width, device="cuda", dtype=torch.bfloat16,
+            generator=generator,
+        )
+        angle = torch.randn(32, pairs, device="cuda", generator=generator)
+        cosine, sine = angle.cos().bfloat16(), angle.sin().bfloat16()
+        expected = hidden.clone()
+        tail = expected[1:4, :, -2 * pairs :]
+        original = tail.float()
+        even, odd = original[..., ::2], original[..., 1::2]
+        real = cosine[[0, 1, 31], None].float()
+        imag = sine[[0, 1, 31], None].float()
+        tail[..., ::2] = even * real - odd * imag
+        tail[..., 1::2] = even * imag + odd * real
+        assert try_cached_rope(hidden, positions, cosine, sine)
+        torch.testing.assert_close(hidden, expected, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     l_dtype = ("fp16", "bf16")
     parser = argparse.ArgumentParser(
