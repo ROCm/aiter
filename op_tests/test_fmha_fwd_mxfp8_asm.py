@@ -784,6 +784,7 @@ PAGED_VARLEN_Q_CASES = [
     (32, 4, -1, "4096:4096"),
     # Partial round with an unpaired center tile, at the prefix limit.
     (32, 4, -1, "3073:7169"),
+    (32, 4, -1, "3585:19969"),
     # first prefills (q == kv), 1-token chunks and windows below 64
     (32, 4, -1, "1:1 256:256 1000:1000 17:5017 1:300"),
     (128, 16, -1, "700:700 1:1 300:2348"),
