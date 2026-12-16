@@ -30,6 +30,7 @@ all-ones element; ints are token-id like with -1 padding.
 import argparse
 import itertools
 from multiprocessing import Pool, set_start_method
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -125,7 +126,7 @@ def make_inputs(tp, rank, seed, shape, dtype, dim, dense=False):
     xs[tp - 1].view(BITS[xs.element_size()]).view(-1)[xs[0].numel() // 3] = ones
     ref = torch.cat(xs.unbind(0), dim=dim)
     want = ref.clone()
-    if dtype in HALF_SENTINEL_DTYPES:
+    if dtype in HALF_SENTINEL_DTYPES and get_tp_group().device_communicator.ca_comm._flydsl_gather is None:
         bits = want.view(torch.int16)
         bits[bits == -1] = 0x7FFF
     return xs[rank].contiguous(), ref, want
@@ -289,6 +290,33 @@ def check_mixed_sequence(ca, tp, rank):
     return {"tp": tp, "calls": calls, "max bitdiff": worst}
 
 
+def check_chunked_peer_gather(ca, tp, rank):
+    """Check oversized last-axis gathers without permitting native dispatch."""
+    if ca._flydsl_gather is None:
+        return
+    width = 32320
+    rows = ca._lamport_max_bytes // (width * 2)
+    if rows < 1:
+        return
+    for shape in ((rows + 1, width), (2, rows + 1, width)):
+        inputs, reference, _ = make_inputs(tp, rank, 83, shape, torch.bfloat16, -1)
+        with (
+            mock.patch.object(ca, "all_gather_unreg", side_effect=AssertionError),
+            mock.patch.object(ca, "all_gather_reg", side_effect=AssertionError),
+        ):
+            actual = ca.custom_all_gather(inputs, len(shape) - 1)
+            assert bit_mismatch(actual, reference) == 0
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = ca.custom_all_gather(inputs, -1)
+            for seed in (84, 85):
+                fresh, reference, _ = make_inputs(tp, rank, seed, shape, torch.bfloat16, -1)
+                inputs.copy_(fresh)
+                graph.replay()
+                assert bit_mismatch(output, reference) == 0
+            graph.reset()
+
+
 def worker(tp, rank, cases, init_method):
     torch.cuda.set_device(rank)
     set_custom_all_reduce(True)
@@ -301,6 +329,7 @@ def worker(tp, rank, cases, init_method):
     assert ca._lamport_max_bytes > 0, "the Lamport inbox is off"
     dist.all_reduce(torch.zeros(1, device="cuda"), group=get_tp_group().device_group)
 
+    check_chunked_peer_gather(ca, tp, rank)
     cases = cases + cap_cases(ca._lamport_max_bytes)
     rows = [check_case(ca, tp, rank, *c) for c in cases]
     mixed = check_mixed_sequence(ca, tp, rank)

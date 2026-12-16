@@ -3487,6 +3487,22 @@ class CustomAllreduce:
         # as fp16 would take the 0xffff -> 0x7fff codec (see lamport_all_gather).
         if self.should_lamport_ag(inp, dim):
             return self.lamport_all_gather(inp, dim)
+        if (
+            self._flydsl_gather is not None
+            and inp.ndim >= 2
+            and dim in (-1, inp.ndim - 1)
+            and inp.numel() * inp.element_size() > self._lamport_max_bytes
+            and inp.is_contiguous()
+        ):
+            rows = inp.view(-1, inp.size(-1))
+            if self.should_lamport_ag(rows[:1], -1):
+                chunk = self._lamport_max_bytes // (inp.size(-1) * inp.element_size())
+                output = inp.new_empty(self._allgather_out_shape(inp, dim))
+                gathered = output.view(rows.size(0), -1)
+                for start in range(0, rows.size(0), chunk):
+                    end = start + chunk
+                    self.lamport_all_gather(rows[start:end], -1, gathered[start:end])
+                return output
         orig_dtype = inp.dtype
         view_dtype = self._INT_TO_FP_VIEW.get(orig_dtype) or orig_dtype
 
