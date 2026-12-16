@@ -1366,7 +1366,6 @@ def _launch_fp8_varlen_fwd(
     alibi_slopes,
     block_table,
     dropout_p,
-    long_prefill,
 ):
     """Launch the native gfx950 E4M3 kernel with packed Q and packed or paged KV."""
     from .kernels.fp8_pertensor_fwd_gfx950 import (
@@ -1398,23 +1397,44 @@ def _launch_fp8_varlen_fwd(
         bias_strides = (bias.stride(0) if bias.dim() == 2 else 0, 0, 0)
     paged = block_table is not None
 
-    # For small heads, share each KV tile across twice as many query rows
-    # when the grid is large enough to keep all CUs busy.
-    block_m = 64
-    if kd <= 64 and kdv <= 64 and not dropout_p:
-        cus = torch.cuda.get_device_properties(q.device).multi_processor_count
-        if num_heads * ((rows + 63) // 64) > cus:
-            block_m = 128
-    elif long_prefill:
-        # 128 Q rows amortize KV traffic. Causal tiles have less work
-        # and need several workgroups per CU to hide the imbalance.
-        cus = torch.cuda.get_device_properties(q.device).multi_processor_count
-        if right < 0:
-            enough_work = rows * num_heads >= 128 * cus
-        else:
-            enough_work = max_seqlen_k >= 4096 and rows * num_heads >= 768 * cus
-        if enough_work:
-            block_m = 128
+    # A 32-row wave consumes 64 keys per MFMA, a 16-row wave needs 128.
+    # Use larger Q tiles only when the grid can still occupy the device.
+    block_m, block_n = 64, 128
+    rescale_margin = 0
+    kv_load = "global"
+    cus = torch.cuda.get_device_properties(q.device).multi_processor_count
+    if (
+        kd <= 64
+        and kdv <= 64
+        and not dropout_p
+        and num_heads * ((rows + 63) // 64) > cus
+    ):
+        block_m = 128
+    if (
+        not paged
+        and min(max_seqlen_q, max_seqlen_k) >= 2048
+        and left < 0
+        and right <= 0
+        and not (dropout_p or softcap or bias_mode)
+        and sink_ptr is None
+        and (kd, kdv) in ((64, 64), (128, 64), (128, 128), (192, 128), (256, 256))
+    ):
+        if kd != 64:
+            # Causal square heads have a light tail. Leave more groups
+            # per CU to absorb the imbalance between query tiles.
+            if right == 0 and kd == kdv:
+                if max_seqlen_k >= 4096 and rows * num_heads >= 768 * cus:
+                    block_m = 128
+            elif rows * num_heads >= 128 * cus:
+                block_m = 128
+        if block_m == 128:
+            if kd == 64 and right < 0:
+                block_n = 256
+            elif kd == 256:
+                block_n = 64
+            if kd != 256 and (kd != kdv or right < 0):
+                rescale_margin = 4
+            kv_load = _varlen_kv_load(k, v, max_seqlen_k, block_n)
     exe = build_fp8_pertensor_fwd(
         num_heads,
         num_kv_heads,
@@ -1427,7 +1447,9 @@ def _launch_fp8_varlen_fwd(
         has_sink=sink_ptr is not None,
         has_lse=bool(lse.numel()),
         block_m=block_m,
-        buffer_kv=long_prefill and block_m == 128,
+        block_n=block_n,
+        kv_load=kv_load,
+        rescale_margin=rescale_margin,
         sink_tokens=sink_size > 0,
         bias=bias_mode,
         page_size=k.shape[1] if paged else 0,
@@ -1493,7 +1515,7 @@ def _varlen_aligned(t, dim, alignment):
     return _varlen_layout(t, alignment=alignment)
 
 
-def _varlen_buffer_fits(t, max_seqlen_k):
+def _varlen_buffer_fits(t, max_seqlen_k, block_n):
     """One aligned buffer per sequence and KV head, with 32-bit byte offsets."""
     row, head = t.stride()[:2]
     alignment = 16 // t.element_size()
@@ -1502,9 +1524,26 @@ def _varlen_buffer_fits(t, max_seqlen_k):
         and t.data_ptr() % 16 == 0
         and row % alignment == 0
         and head % alignment == 0
-        # Include the last partial tile of up to 128 rows.
-        and (max_seqlen_k + 127) * row * t.element_size() <= _INT32_MAX
+        # Include all lane offsets in the last partial tile.
+        and (max_seqlen_k + block_n - 1) * row * t.element_size() <= _INT32_MAX
     )
+
+
+def _varlen_kv_load(k, v, max_seqlen_k, block_n):
+    # A sequence-bounded descriptor can zero-fill the tail only if
+    # both K and V have aligned rows and all lane offsets fit.
+    if all(_varlen_buffer_fits(t, max_seqlen_k, block_n) for t in (k, v)):
+        return "buffer"
+    return "global"
+
+
+def _varlen_kv_splits(batch, heads, max_q, max_k, block_m, block_n, cus):
+    """Target two workgroups per CU and at least four KV tiles per split."""
+    groups = batch * heads * ((max_q + block_m - 1) // block_m)
+    if groups >= cus or max_k < 8 * block_n:
+        return 1
+    limit = min(16, 2 * cus // groups, max_k // (4 * block_n))
+    return 1 << (limit.bit_length() - 1)
 
 
 def flydsl_mha_varlen_fwd(
@@ -1680,20 +1719,6 @@ def flydsl_mha_varlen_fwd(
         for s in t.stride()[:-1]
     ):
         return reject("packed tensor strides exceed the int32 kernel limit")
-    long_prefill = (
-        not paged
-        and d == d_v
-        and d in (128, 256)
-        and min(max_seqlen_q, max_seqlen_k) >= 2048
-        and left < 0
-        and right <= 0
-        and not (dropout_p or softcap)
-        and bias is None
-        and alibi_slopes is None
-        and sink_ptr is None
-        and _varlen_buffer_fits(k, max_seqlen_k)
-        and _varlen_buffer_fits(v, max_seqlen_k)
-    )
     direct = (
         out is not None
         and d_v == dv
@@ -1751,7 +1776,6 @@ def flydsl_mha_varlen_fwd(
             alibi_slopes=alibi_slopes,
             block_table=block_table,
             dropout_p=dropout_p,
-            long_prefill=long_prefill,
         )
     elif total_q and max_seqlen_q:
         from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
@@ -1765,14 +1789,56 @@ def flydsl_mha_varlen_fwd(
         short_q = wide and max_seqlen_q <= 64 and max_seqlen_k >= 512
         block_m = 128 if wide and not short_q else 64
         block_n = 128 if short_q or (wide and d >= 120) else 64
-        if long_prefill and d == 128:
-            # A small grid, especially the light end of a causal triangle,
-            # benefits more from extra workgroups than from sharing KV.
-            cus = torch.cuda.get_device_properties(q.device).multi_processor_count
-            if total_q * num_heads < cus * 128 or (
-                masked and total_q * num_heads <= cus * 256
-            ):
+        kv_load = "global"
+        if (
+            not paged
+            and min(max_seqlen_q, max_seqlen_k) >= 2048
+            and d == d_v
+            and d in (64, 80, 128, 256)
+            and (left < 0 or d == 64)
+            and right <= 0
+            and not sink_size
+            and bias is None
+            and sink_ptr is None
+        ):
+            if d == 80:
+                # Five 16-column MFMA tiles exactly cover V. 128 keys
+                # fill all 256 DMA lanes without reading an extra row.
+                block_m, block_n = 64, 128
+            elif dropout_p:
+                # Leave register space for the Philox words and probability mask.
                 block_m = 64
+            elif d == 64 and alibi_slopes is not None:
+                block_n = 128
+            elif d == 128:
+                # A small grid benefits more from extra groups than sharing KV.
+                cus = torch.cuda.get_device_properties(q.device).multi_processor_count
+                if total_q * num_heads < cus * 128 or (
+                    masked and total_q * num_heads <= cus * 256
+                ):
+                    block_m = 64
+            kv_load = _varlen_kv_load(k, v, max_seqlen_k, block_n)
+        num_splits = 1
+        if (
+            (paged or max_seqlen_q <= 64)
+            and cu_seqlens_q_padded is None
+            and not dropout_p
+            and bias is None
+            and d == d_v
+            and d in (64, 128, 256)
+            and left < 0
+            and right <= 0
+            and sink_ptr is None
+        ):
+            num_splits = _varlen_kv_splits(
+                batch,
+                num_heads,
+                max_seqlen_q,
+                max_seqlen_k,
+                block_m,
+                block_n,
+                torch.cuda.get_device_properties(q.device).multi_processor_count,
+            )
         exe = build_varlen_fwd(
             num_heads,
             num_kv_heads,
@@ -1793,9 +1859,15 @@ def flydsl_mha_varlen_fwd(
             page_size=k.size(1) if paged else 0,
             dropout_p=float(dropout_p),
             store_rand=store_rand,
-            long_prefill=long_prefill,
+            kv_load=kv_load,
+            num_splits=num_splits,
         )
         pos = bias if bias is not None else alibi_slopes
+        partial_o, partial_stats = o, lse
+        if num_splits > 1:
+            workspace = (total_q, num_heads, num_splits)
+            partial_o = q.new_empty((*workspace, d_v), dtype=torch.float32)
+            partial_stats = q.new_empty((*workspace, 2), dtype=torch.float32)
 
         # Unused operands receive an unread pointer. Only constexprs and
         # device affect the compiled handle, all strides are launch arguments.
@@ -1809,6 +1881,8 @@ def flydsl_mha_varlen_fwd(
             ptr(v),
             ptr(o),
             ptr(lse),
+            ptr(partial_o),
+            ptr(partial_stats),
             ptr(cu_seqlens_q),
             ptr(cu_seqlens_k),
             ptr(sink_ptr),

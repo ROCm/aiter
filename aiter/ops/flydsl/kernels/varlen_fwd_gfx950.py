@@ -21,6 +21,9 @@ Algorithm:
   * online softmax in base 2: the key tiles every row of the workgroup sees whole run
     first and without the mask, the tiles on a mask edge after them; the softmax scale
     folds into the exp2 FMA (a soft cap turns the scores into log2 units instead).
+  * for a small query grid, multiple workgroups can cover disjoint KV tiles of
+    the same query block. A second kernel combines their FP32 numerators and
+    row sums at a common log2 origin before normalizing the output.
 """
 
 import functools
@@ -65,11 +68,20 @@ def build_varlen_fwd(
     page_size: int = 0,
     dropout_p: float = 0.0,
     store_rand: bool = False,
-    long_prefill: bool = False,
+    kv_load: str = "global",
+    num_splits: int = 1,
 ):
     """Specialize the arithmetic and memory layout, keeping lengths dynamic."""
-    if long_prefill:
-        assert not page_size and head_dim == head_dim_v and head_dim in (128, 256)
+    assert kv_load in ("global", "buffer")
+    if kv_load == "buffer":
+        assert not page_size and head_dim == head_dim_v
+        assert head_dim in (64, 128, 256) or (
+            head_dim == 80 and block_m == 64 and block_n == 128
+        )
+    if num_splits > 1:
+        assert head_dim_v in (64, 128, 256)
+        assert not (sink_tokens or has_sink or dropout_p or has_bias)
+    rescale_margin = 6 if kv_load == "buffer" and not (has_alibi or dropout_p) else 0
     GROUP = num_heads // num_kv_heads
     elem = torch_to_fx_dtype(dtype)
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -113,7 +125,7 @@ def build_varlen_fwd(
 
     # Rotate K's four bank-select bits right by one for the 32-chunk rows
     # of the long HD256 kernel. The transposed V read has its own layout.
-    K_ROT = 3 if long_prefill and D == 256 else 1
+    K_ROT = 3 if kv_load == "buffer" and D == 256 else 1
 
     def swz(x, period, rot=1):
         """XOR key of an LDS row, rotated left by rot bits."""
@@ -132,6 +144,25 @@ def build_varlen_fwd(
         k: fx.Array[elem, K_LOADS * THREADS * VEC, 16]
         v: fx.Array[elem, V_LOADS * THREADS * VEC, 16]
         rand: fx.Array[fx.Uint32, max(1, RAND_WORDS), 16]
+
+    def gptr(base, off, ty, align):
+        pt = fx.PointerType.get(
+            ty.ir_type, address_space=fx.AddressSpace.Global, alignment=align
+        )
+        return fx.inttoptr(pt, base + fx.Int64(off) * fx.Int64(ty.width // 8))
+
+    def gload(base, off, n, ty=elem):
+        view = fx.make_view(
+            gptr(base, off, ty, n * ty.width // 8), fx.make_layout(n, 1)
+        )
+        return Vec(view.load())
+
+    def gstore(base, off, vec, ty=elem):
+        n = vec.numel
+        view = fx.make_view(
+            gptr(base, off, ty, n * ty.width // 8), fx.make_layout(n, 1)
+        )
+        view.store(vec)
 
     @flyc.kernel(known_block_size=[THREADS, 1, 1])
     def varlen_fwd_kernel(
@@ -168,25 +199,6 @@ def build_varlen_fwd(
         window_right: fx.Int32,
         num_q_tiles: fx.Int32,
     ):
-        def gptr(base, off, ty, align):
-            pt = fx.PointerType.get(
-                ty.ir_type, address_space=fx.AddressSpace.Global, alignment=align
-            )
-            return fx.inttoptr(pt, base + fx.Int64(off) * fx.Int64(ty.width // 8))
-
-        def gload(base, off, n, ty=elem):
-            view = fx.make_view(
-                gptr(base, off, ty, n * ty.width // 8), fx.make_layout(n, 1)
-            )
-            return Vec(view.load())
-
-        def gstore(base, off, vec, ty=elem):
-            n = vec.numel
-            view = fx.make_view(
-                gptr(base, off, ty, n * ty.width // 8), fx.make_layout(n, 1)
-            )
-            view.store(vec)
-
         def load_i32(base, idx):
             return gload(base, idx, 1, fx.Int32)[0]
 
@@ -209,7 +221,7 @@ def build_varlen_fwd(
         k_lds = lds.k.ptr
         v_lds = lds.v.ptr
 
-        if const_expr(long_prefill):
+        if const_expr(kv_load == "buffer"):
             dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), elem)
         else:
             dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.GlobalLoadAsyncLDS128b(), elem)
@@ -249,6 +261,9 @@ def build_varlen_fwd(
         # Consecutive workgroups are dealt round-robin to the 8 XCDs; stepping the
         # kv head fastest keeps each GQA group on one XCD, sharing K/V in its L2.
         head_pos = fx.Int32(gpu.block_idx.x)
+        if const_expr(num_splits > 1):
+            split = head_pos // num_heads
+            head_pos = head_pos % num_heads
         head = (head_pos % num_kv_heads) * GROUP + head_pos // num_kv_heads
         # Workgroups dispatch in x, y, z order: within a sequence, the last q tiles
         # (most keys under causal) of every head go first, the lightest ones last.
@@ -340,6 +355,12 @@ def build_varlen_fwd(
                 all_hi = kv_len
             tile_lo = kv_lo // BLOCK_N
             tile_hi = (kv_hi + BLOCK_N - 1) // BLOCK_N
+            if const_expr(num_splits > 1):
+                # Partition only the visible tiles. A short sequence may have
+                # empty splits, which still write a zero sum and numerator.
+                count = tile_hi - tile_lo
+                tile_hi = tile_lo + count * (split + 1) // num_splits
+                tile_lo = tile_lo + count * split // num_splits
             # Key tiles [full_lo, full_hi) lie inside those keys and need no mask. They run
             # first; the tiles on a mask edge (below, then above them) run after, masked.
             full_lo = imin(imax((all_lo + BLOCK_N - 1) // BLOCK_N, tile_lo), tile_hi)
@@ -367,7 +388,7 @@ def build_varlen_fwd(
             kv_head64 = fx.Int64(kv_head)
 
             def kv_source(base, s_tok, s_head):
-                if const_expr(long_prefill):
+                if const_expr(kv_load == "buffer"):
                     # Rebase once per sequence and head. Each DMA then needs
                     # only a 32-bit lane offset and a shared tile offset.
                     start = fx.Int64(k_beg) * fx.Int64(s_tok) + kv_head64 * fx.Int64(
@@ -408,7 +429,7 @@ def build_varlen_fwd(
                         lds_buf + fx.Int32((wave_u * WAVE + i * THREADS) * VEC),
                         fx.make_layout(VEC, 1),
                     )
-                    if const_expr(long_prefill):
+                    if const_expr(kv_load == "buffer"):
                         src = fx.slice(base, (r * (s_tok // VEC) + slot, None))
                         fx.copy(dma_atom, src, dst, soffset=fx.Int32(kv0 * s_tok))
                     else:
@@ -637,13 +658,15 @@ def build_varlen_fwd(
                 if const_expr(not SCALE_FIRST):
                     row_max = row_max * c_scale
                 m_new = m_old.maximumf(row_max)
-                if const_expr(long_prefill):
+                if const_expr(rescale_margin > 0):
                     # Keep the previous log2 origin until a weight would
                     # exceed 2^6. O and the denominator must move together.
                     # FlyDSL 0.5.5 has no wave-any wrapper for this ballot.
                     bits = rocdl.ballot(
                         fx.Int64.ir_type,
-                        fx.as_ir_value(m_new - m_old > fx.Float32(6.0)),
+                        fx.as_ir_value(
+                            m_new - m_old > fx.Float32(float(rescale_margin))
+                        ),
                     )
                     update = fx.Int64(bits) != fx.Int64(0)
                     m_new = fx.Float32(update.select(m_new, m_old))
@@ -658,7 +681,7 @@ def build_varlen_fwd(
                 p = [fx.Float32(fx.exp2(ei, fastmath="afn")) for ei in e]
                 # Rescale O here, while V(t) is still landing, not inside the PV MFMA chain.
                 alpha_acc = Vec.from_elements([alpha], fx.Float32).broadcast_to(ACC)
-                if const_expr(long_prefill):
+                if const_expr(rescale_margin > 0):
                     l_new = l_old
                     if update:
                         o_acc = [o * alpha_acc for o in o_acc]
@@ -721,22 +744,38 @@ def build_varlen_fwd(
             o_off = fx.Int64(q_beg + q_row) * fx.Int64(o_s_tok) + fx.Int64(
                 head
             ) * fx.Int64(o_s_head)
+            if const_expr(num_splits > 1):
+                row = fx.Int64(q_beg + q_row) * num_heads + fx.Int64(head)
+                slot = row * num_splits + fx.Int64(split)
+                o_off = slot * head_dim_v
             if q_ok:
                 for dt in range_constexpr(D_TILES):
                     o_dt = Vec(results[2 + dt])
                     for q in range_constexpr(ACC // 4):
                         o4 = [o_dt[q * 4 + r] for r in range_constexpr(4)]
-                        out = (Vec.from_elements(o4, fx.Float32) * inv4).to(elem)
+                        raw = Vec.from_elements(o4, fx.Float32)
+                        if const_expr(num_splits == 1):
+                            out = (raw * inv4).to(elem)
                         start = dt * M + acc_row(q * 4)
                         col = h * 4 + start
-                        if const_expr(start + 4 * GROUPS <= head_dim_v):
+                        if const_expr(num_splits > 1):
+                            gstore(o_base, o_off + fx.Int64(col), raw, fx.Float32)
+                        elif const_expr(start + 4 * GROUPS <= head_dim_v):
                             gstore(o_base, o_off + fx.Int64(col), out)
                         elif const_expr(  # noqa: SIM102 - preserve DSL staging
                             start < head_dim_v
                         ):
                             if col < head_dim_v:
                                 gstore(o_base, o_off + fx.Int64(col), out)
-                if const_expr(has_lse):  # noqa: SIM102 - preserve DSL staging
+                if const_expr(num_splits > 1):
+                    if h == 0:
+                        gstore(
+                            lse_base,
+                            slot * 2,
+                            Vec.from_elements([m_fin, l_sum], fx.Float32),
+                            fx.Float32,
+                        )
+                elif const_expr(has_lse):  # noqa: SIM102 - preserve DSL staging
                     if h == 0:
                         lse = fx.Float32(
                             l_pos.select(
@@ -758,6 +797,69 @@ def build_varlen_fwd(
                             fx.Float32,
                         )
 
+    @flyc.kernel(known_block_size=[WAVE, 1, 1])
+    def merge_kv_kernel(
+        PartialO: fx.Pointer,
+        Stats: fx.Pointer,
+        O: fx.Pointer,
+        Lse: fx.Pointer,
+        o_s_tok: fx.Int32,
+        o_s_head: fx.Int32,
+        total_q: fx.Int32,
+        CuQ: fx.Pointer,
+        batch: fx.Int32,
+    ):
+        # One wave per packed (token, head). Keep partials unnormalized
+        # in FP32 and convert to the output type only once, after merging.
+        token = fx.Int64(gpu.block_idx.x)
+        # Leave unused rows of an oversized packed Q allocation untouched.
+        cu = fx.Int64(ptrtoint(CuQ))
+        first = fx.Int64(gload(cu, 0, 1, fx.Int32)[0])
+        last = fx.Int64(gload(cu, batch, 1, fx.Int32)[0])
+        if (first <= token) & (token < last):
+            head = fx.Int64(gpu.block_idx.y)
+            slot = (token * num_heads + head) * num_splits
+            cols = head_dim_v // WAVE
+            col = fx.Int64(gpu.thread_idx.x) * cols
+            stats = [
+                gload(fx.Int64(ptrtoint(Stats)), (slot + i) * 2, 2, fx.Float32)
+                for i in range_constexpr(num_splits)
+            ]
+            maximum = stats[0][0]
+            for i in range_constexpr(1, num_splits):
+                maximum = maximum.maximumf(stats[i][0])
+            empty = maximum == fx.Float32(float("-inf"))
+            origin = fx.Float32(empty.select(fx.Float32(0.0), maximum))
+            denom = fx.Float32(0.0)
+            acc = Vec.filled(cols, 0.0, fx.Float32)
+            for i in range_constexpr(num_splits):
+                weight = fx.Float32(fx.exp2(stats[i][0] - origin, fastmath="afn"))
+                denom = denom + weight * stats[i][1]
+                part = gload(
+                    fx.Int64(ptrtoint(PartialO)),
+                    (slot + i) * head_dim_v + col,
+                    cols,
+                    fx.Float32,
+                )
+                acc = acc + part * Vec.from_elements([weight], fx.Float32).broadcast_to(
+                    cols
+                )
+            safe = fx.Float32(empty.select(fx.Float32(1.0), denom))
+            inv = Vec.from_elements([fx.Float32(1.0) / safe], fx.Float32).broadcast_to(
+                cols
+            )
+            o_off = token * fx.Int64(o_s_tok) + head * fx.Int64(o_s_head) + col
+            gstore(fx.Int64(ptrtoint(O)), o_off, (acc * inv).to(elem))
+            if const_expr(has_lse):  # noqa: SIM102 - preserve DSL staging
+                if col == 0:
+                    lse = (maximum + fx.log2(safe)) * fx.Float32(LN2)
+                    gstore(
+                        fx.Int64(ptrtoint(Lse)),
+                        head * fx.Int64(total_q) + token,
+                        Vec.from_elements([lse], fx.Float32),
+                        fx.Float32,
+                    )
+
     @flyc.jit
     def launch(
         Q: fx.Pointer,
@@ -765,6 +867,8 @@ def build_varlen_fwd(
         V: fx.Pointer,
         O: fx.Pointer,
         Lse: fx.Pointer,
+        PartialO: fx.Pointer,
+        Stats: fx.Pointer,
         CuQ: fx.Pointer,
         CuK: fx.Pointer,
         Sink: fx.Pointer,
@@ -799,8 +903,8 @@ def build_varlen_fwd(
             Q,
             K,
             V,
-            O,
-            Lse,
+            PartialO,
+            Stats,
             CuQ,
             CuK,
             Sink,
@@ -829,9 +933,18 @@ def build_varlen_fwd(
             window_right,
             num_q_tiles,
         ).launch(
-            grid=(num_heads, fx.Int64(num_q_tiles), fx.Int64(batch)),
+            grid=(num_heads * num_splits, fx.Int64(num_q_tiles), fx.Int64(batch)),
             block=(THREADS, 1, 1),
             stream=stream,
         )
+
+        if const_expr(num_splits > 1):
+            merge_kv_kernel(
+                PartialO, Stats, O, Lse, o_s_tok, o_s_head, lse_s_head, CuQ, batch
+            ).launch(
+                grid=(fx.Int64(lse_s_head), num_heads, 1),
+                block=(WAVE, 1, 1),
+                stream=stream,
+            )
 
     return launch

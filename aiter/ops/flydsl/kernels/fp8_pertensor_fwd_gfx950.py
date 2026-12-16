@@ -26,7 +26,7 @@ Design:
 
   * one workgroup is 4 waves, 64 or 128 query rows (``block_m``) of one (batch, head);
     a wave owns 16 or 32 rows;
-  * for each tile of 64 or 128 keys, the K and V rows go to LDS by async DMA (one buffer
+  * for each tile of 64, 128 or 256 keys, the K and V rows go to LDS by async DMA (one buffer
     each), overlapped with the compute: V(t) lands during QK(t), K(t + 1) during the
     softmax and PV(t);
   * S^T = K Q^T and O^T = V^T P^T with the f8f6f4 MFMA (unit scales), 16x16x128 for 16
@@ -65,9 +65,9 @@ LANE_K = 32
 UNIT_SCALE = 0x7F7F7F7F  # E8M0 exponent 127 (2^0) for each block of an operand
 VEC = 16  # bytes of one K / V chunk: a global_load_lds_dwordx4 moves one for each lane
 LANE_CHUNKS = LANE_K // VEC  # chunks of an operand in one lane
-# P is at most 1. It goes to fp8 as P * 2^P_SHIFT (at most 256, the e4m3 maximum is
-# 448), so a probability down to 2^-17 of the row maximum is not rounded to zero. The
-# row sum has the same factor, which cancels in O / l.
+# Limit the scaled probability to 256 (E4M3 supports up to 448). Delayed
+# rescaling uses part of this exponent range for drift in the row maximum.
+# The row sum has the same scale, which cancels in O / l.
 P_SHIFT = 8
 LDS_BYTES = 160 * 1024  # of a workgroup on gfx950
 # Dropout: the random bytes of a key tile for the 64 query rows of a workgroup, as rows
@@ -112,7 +112,9 @@ def build_fp8_pertensor_fwd(
     dropout: bool = False,
     has_randval: bool = False,
     softsign: bool = False,
-    buffer_kv: bool = False,
+    kv_load: str = "global",
+    block_n: int = DEFAULT_BLOCK_N,
+    rescale_margin: int = 0,
 ):
     """Launcher of the kernel for one configuration.
 
@@ -129,6 +131,10 @@ def build_fp8_pertensor_fwd(
     ``has_randval`` stores those bytes. ``softsign``: the soft cap is
     ``x / (1 + |x| / cap)``, not tanh.
     """
+    # Reserve exponent headroom for skipping small online-max updates.
+    # Even at the largest allowed drift the scaled P stays <= 2**8.
+    assert 0 <= rescale_margin <= 4
+    shift = P_SHIFT - rescale_margin
     D = head_dim
     DV = head_dim_v
     GROUP = num_heads // num_kv_heads
@@ -141,13 +147,13 @@ def build_fp8_pertensor_fwd(
     assert masked or not sink_tokens
     assert dropout or not has_randval
     PAGED = page_size > 0
-    if buffer_kv:
-        assert (
-            not PAGED and not dropout and block_m == 128 and D == DV and D in (128, 256)
-        )
+    assert kv_load in ("global", "buffer")
+    if kv_load == "buffer":
+        assert not PAGED and not dropout and block_m == 128 and D % 16 == DV % 16 == 0
     # With 32 query rows per wave the PV MFMA consumes 64 keys. One
     # such step halves the live scores and the LDS footprint at HD256.
-    BLOCK_N = 64 if buffer_kv and D == 256 else DEFAULT_BLOCK_N
+    BLOCK_N = block_n
+    assert BLOCK_N in (64, 128, 256) and (not dropout or BLOCK_N == DEFAULT_BLOCK_N)
     # A key tile is inside one page: one block-table entry for a tile.
     PAGE_TILE = PAGED and page_size % BLOCK_N == 0
     M = block_m // NUM_WAVES  # query rows of a wave, and keys of an S^T tile
@@ -156,6 +162,7 @@ def build_fp8_pertensor_fwd(
     MFMA_K = LANE_K * GROUPS  # 128 for 16 rows, 64 for 32 rows
     ACC = M * M // WAVE  # f32 results of an MFMA in one lane
     STEP_CHUNKS = MFMA_K // VEC  # chunks of a K row that one QK MFMA takes
+    assert BLOCK_N % MFMA_K == 0
     PV_STEPS = BLOCK_N // MFMA_K  # PV MFMAs of an O^T tile for one key tile
     ROW_CHUNKS = M // VEC  # V chunks (16 head-dim columns) of an O^T tile
     # 16-byte chunks of a K / V row. When the head dim is not a multiple of 16 the last
@@ -304,7 +311,7 @@ def build_fp8_pertensor_fwd(
         if const_expr(dropout):
             rng_lds = lds.rng.ptr
 
-        if const_expr(buffer_kv):
+        if const_expr(kv_load == "buffer"):
             dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), fp8)
         else:
             dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.GlobalLoadAsyncLDS128b(), fp8)
@@ -514,7 +521,7 @@ def build_fp8_pertensor_fwd(
                         + batch64 * fx.Int64(s_batch)
                         + fx.Int64(k_beg) * fx.Int64(s_tok)
                     )
-                if const_expr(buffer_kv):
+                if const_expr(kv_load == "buffer"):
                     # A per-head descriptor zero-fills the tail of each
                     # sequence. The tile offset is common to all lanes.
                     view = ptr_buf_tensor(
@@ -530,7 +537,7 @@ def build_fp8_pertensor_fwd(
                     slot = c % chunks
                     if const_expr(period > 1):
                         slot = slot ^ swz(r % period, period)
-                    if const_expr(buffer_kv):
+                    if const_expr(kv_load == "buffer"):
                         out.append(
                             (r, fx.slice(view, (r * (s_tok // VEC) + slot, None)))
                         )
@@ -583,7 +590,7 @@ def build_fp8_pertensor_fwd(
                         lds_buf + fx.Int32((wave_u * WAVE + i * THREADS) * VEC),
                         fx.make_layout(VEC, 1),
                     )
-                    if const_expr(buffer_kv):
+                    if const_expr(kv_load == "buffer"):
                         fx.copy(dma_atom, row_addr, dst, soffset=fx.Int32(kv0 * s_tok))
                     else:
                         key = tile_key(r, kv0, whole)
@@ -672,7 +679,7 @@ def build_fp8_pertensor_fwd(
             c_scale = Vec.from_elements(
                 [scale * fx.Float32(LOG2E)], fx.Float32
             ).broadcast_to(ACC)
-            c_shift = fx.Float32(float(P_SHIFT))
+            c_shift = fx.Float32(float(shift))
             width = fx.Int32(WAVE)
             if const_expr(SOFT_CAP and softsign):
                 c_one = Vec.filled(ACC, 1.0, fx.Float32)
@@ -842,7 +849,7 @@ def build_fp8_pertensor_fwd(
             # share a row). A -inf sink drops out at the first rescale.
             if const_expr(has_sink):
                 m_init = load_f32(sink_base, head) * fx.Float32(LOG2E)
-                l_init = fx.Float32((g == 0).select(fx.Float32(2.0**P_SHIFT), f_zero))
+                l_init = fx.Float32((g == 0).select(fx.Float32(2.0**shift), f_zero))
             else:
                 m_init = neg_inf
                 l_init = f_zero
@@ -931,8 +938,9 @@ def build_fp8_pertensor_fwd(
                     x.append(xv)
 
                 # Every wave is done with K(t): K(t + 1) lands during the softmax and PV.
-                wave_barrier()
-                issue_kv(k_lds, k_plan, kv_next, not with_mask, k_pages)
+                if const_expr(rescale_margin == 0):
+                    wave_barrier()
+                    issue_kv(k_lds, k_plan, kv_next, not with_mask, k_pages)
 
                 maxv = x[0]
                 for j in range_constexpr(N_TILES - 1):
@@ -943,15 +951,46 @@ def build_fp8_pertensor_fwd(
                         tops[i].maximumf(tops[i + 1])
                         for i in range_constexpr(0, len(tops), 2)
                     ]
-                row_max = row_reduce(tops[0], lambda a, b: a.maximumf(b))
-                m_new = m_old.maximumf(row_max)
-                if const_expr(with_mask):
-                    # Every score of the row so far can be masked.
-                    m_use = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
-                else:
-                    m_use = m_new
-                alpha = fx.Float32(fx.exp2(m_old - m_use, fastmath="afn"))
 
+                def origin(m):
+                    if const_expr(with_mask):
+                        # Every score of the row so far can be masked.
+                        return fx.Float32((m == neg_inf).select(f_zero, m))
+                    return m
+
+                if const_expr(rescale_margin > 0):
+                    # Finish the lane-local max before synchronizing for the
+                    # next K load. Only shuffle across lanes when a row needs
+                    # a new origin. FlyDSL 0.5.5 has no wave-any wrapper.
+                    wave_barrier()
+                    issue_kv(k_lds, k_plan, kv_next, not with_mask, k_pages)
+                    bits = rocdl.ballot(
+                        fx.Int64.ir_type,
+                        fx.as_ir_value(
+                            tops[0] > m_old + fx.Float32(float(rescale_margin))
+                        ),
+                    )
+                    m_new = m_old
+                    l_new = l_old
+                    if fx.Int64(bits) != fx.Int64(0):
+                        row_max = row_reduce(tops[0], lambda a, b: a.maximumf(b))
+                        m_new = m_old.maximumf(row_max)
+                        alpha = fx.Float32(
+                            fx.exp2(m_old - origin(m_new), fastmath="afn")
+                        )
+                        factor = Vec.from_elements([alpha], fx.Float32).broadcast_to(
+                            ACC
+                        )
+                        o_acc = [o * factor for o in o_acc]
+                        l_new = l_old * alpha
+                else:
+                    row_max = row_reduce(tops[0], lambda a, b: a.maximumf(b))
+                    m_new = m_old.maximumf(row_max)
+                    alpha = fx.Float32(fx.exp2(m_old - origin(m_new), fastmath="afn"))
+                    alpha_acc = Vec.from_elements([alpha], fx.Float32).broadcast_to(ACC)
+                    l_new = l_old * alpha
+
+                m_use = origin(m_new)
                 m_p = Vec.from_elements([m_use - c_shift], fx.Float32).broadcast_to(ACC)
                 p = [Vec(fx.exp2(xv - m_p, fastmath="afn")) for xv in x]
                 # Row sum by pairs, with no chain of adds.
@@ -960,8 +999,7 @@ def build_fp8_pertensor_fwd(
                     sums = [
                         sums[i] + sums[i + 1] for i in range_constexpr(0, len(sums), 2)
                     ]
-                l_new = l_old * alpha + hsum(sums[0])
-                alpha_acc = Vec.from_elements([alpha], fx.Float32).broadcast_to(ACC)
+                l_new = l_new + hsum(sums[0])
 
                 if const_expr(dropout):
                     # After the row sum, as CK: the dropped probabilities are 0 for
@@ -1025,7 +1063,10 @@ def build_fp8_pertensor_fwd(
                 wave_barrier()
 
                 for dt in range_constexpr(DV_TILES):
-                    o = o_acc[dt] * alpha_acc
+                    if const_expr(rescale_margin > 0):
+                        o = o_acc[dt]
+                    else:
+                        o = o_acc[dt] * alpha_acc
                     for kk in range_constexpr(PV_STEPS):
                         v_a = join(
                             [
