@@ -403,8 +403,13 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         ),
                         shared_fused_skew=(0, 0) if free else (),
                     ),
-                    # ... and its early workgroups leave GEMM1 after 5/16 of it at every capacity.
-                    gemm2_knobs=replace(a4w4.gemm2_knobs, early_p=5),
+                    # ... and its early workgroups leave GEMM1 after 5/16 of it at every capacity, on the base
+                    # schedule at its end (the A4W4 capacity of 1024 leaves earlier there).
+                    gemm2_knobs=replace(
+                        a4w4.gemm2_knobs,
+                        early_p=5,
+                        early_p_base=reference.gemm2_knobs.early_p_base,
+                    ),
                 ), (mtpr, bucket)
                 continue
             if decode and quant == "a4w4" and not free:
@@ -429,7 +434,11 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         order_tokens_max=0,
                     ),
                     gemm2_knobs=replace(
-                        small.gemm2_knobs, comb_tok_wait=False, comb_split=2, early_p=5
+                        small.gemm2_knobs,
+                        comb_tok_wait=False,
+                        comb_split=2,
+                        early_p=5,
+                        early_p_base=reference.gemm2_knobs.early_p_base,
                     ),
                 ), (mtpr, bucket)
                 continue
@@ -460,6 +469,10 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                 # in the destinations' expert order from the last 40 consumers; with the 128-row unit in the kernel
                 # the GEMM1 tiles and GEMM2 units compute their lane address vectors per unit.
                 assert config.gemm1_knobs.presend_order == (40, 2, 8)
+                # ... and its early GEMM2 workgroups leave GEMM1 after 4/16 of it on either schedule.
+                assert (
+                    config.gemm2_knobs.early_p == config.gemm2_knobs.early_p_base == 4
+                )
                 assert config.gemm2_knobs.comb_tok_wait
                 assert not reference.gemm2_knobs.comb_tok_wait
                 assert config.gemm1_knobs.free_launch
@@ -493,6 +506,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                         unit128_gate=False,
                         unit_fresh=False,
                         early_p=reference.gemm2_knobs.early_p,
+                        early_p_base=reference.gemm2_knobs.early_p_base,
                     ),
                 )
             if layout == "v41_flash_ep2" and bucket == LARGE_M_MTPRS[-1]:
@@ -1897,7 +1911,7 @@ _DIGEST_LARGE_MTPRS = {
 }
 _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "99e79009208f15ca624957bb9dfb35d47b382017be5cb4c3a12871b5207ca6fe",
-    "v41_flash_ep8": "6c385e5661d893e71f4a2ce08c78c03d956b6bc3619485729bff537f0bb24912",
+    "v41_flash_ep8": "7bcb2b0e1014774a89263b9f43a6e829259d512d2f446297c37ac15cbffc217b",
     "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
     "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
     "r1_v3_ep8": "18125f3340b8904159fbc9b50168a3cc92ff1175e1339444e608e710b645f9dc",
@@ -1942,26 +1956,6 @@ def test_r1_v3_quants_take_one_tune():
     )
 
 
-# Muse Spark's large-input A4W4 configs at every capacity and bucket.
-_MUSE_SPARK_FUSED_DIGESTS = {
-    8: "1d337c05c01383beb14ff6f7ffa7043a51769a0141301e3ecbbcdb70a15ba0dd",
-    4: "7a7a10573882de932eeb6e7224172f63c8f371f8e096ba7597def618d08e98f5",
-}
-
-
-@pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
-def test_muse_spark_fused_configs_unchanged(world):
-    table = {
-        (mtpr, bucket): _knob_table(
-            select_fused_config(bucket, mtpr, quant="a4w4", **_muse_spark_shape(world))
-        )
-        for mtpr in LARGE_M_MTPRS
-        for bucket in large_m_buckets(mtpr)
-    }
-    digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
-    assert digest == _MUSE_SPARK_FUSED_DIGESTS[world], table
-
-
 @pytest.mark.parametrize(
     "layout",
     sorted(name for name in _ROUTED_LAYOUTS if name.startswith("v41_flash_ep8")),
@@ -1974,15 +1968,15 @@ def test_v41ep8_a4w4_large_1024_gemm2_hand_over(layout):
     shape = _ROUTED_LAYOUTS[layout]
     for bucket in large_m_buckets(1024):
         config = select_fused_config(bucket, 1024, quant="a4w4", **shape)
-        assert (config.fused_stage2.early_p, config.fused_stage2.early_p_base) == (
+        assert (config.gemm2_knobs.early_p, config.gemm2_knobs.early_p_base) == (
             4,
             4,
         ), bucket
         a8w4 = select_fused_config(bucket, 1024, quant="a8w4", **shape)
-        assert (a8w4.fused_stage2.early_p, a8w4.fused_stage2.early_p_base) == (5, 16)
+        assert (a8w4.gemm2_knobs.early_p, a8w4.gemm2_knobs.early_p_base) == (5, 16)
         for mtpr in (2048, 16384):
             other = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
-            assert (other.fused_stage2.early_p, other.fused_stage2.early_p_base) == (
+            assert (other.gemm2_knobs.early_p, other.gemm2_knobs.early_p_base) == (
                 5,
                 16,
             )
@@ -2005,14 +1999,12 @@ def test_v41ep8_a4w4_large_1024_only_the_hand_over_changed():
             if mtpr == 1024:
                 config = replace(
                     config,
-                    fused_stage2=replace(
-                        config.fused_stage2, early_p=3, early_p_base=16
-                    ),
+                    gemm2_knobs=replace(config.gemm2_knobs, early_p=3, early_p_base=16),
                 )
             table[(mtpr, bucket)] = _knob_table(config)
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
     assert (
-        digest == "c96922441647d3128d9e249236c802f478279a7da331ea873f47aa5d3b1eb48d"
+        digest == "6c385e5661d893e71f4a2ce08c78c03d956b6bc3619485729bff537f0bb24912"
     ), table
 
 

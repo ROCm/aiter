@@ -64,7 +64,8 @@ V41_FLASH_DRAFT_TOPK = 3
 # Its EP8, EP4 and EP2 layouts, 16 / 32 / 64 experts a rank (the target model's widths), and the one-rank layout
 # (all 128 experts on the rank): fused layouts whose small-input route takes up to 1024 rows a rank
 # (SMALL_M_LAYOUT_MAX_MTPR), the large-input one (BF16 rows, large_m_bf16_wire) the larger calls. Every route of
-# each returns BF16 rows (BF16_RETURN_LAYOUTS).
+# each returns BF16 rows (BF16_RETURN_LAYOUTS), except the EP8 A4W4 large-input route of an instance that opts in to
+# FP8 combine rows (MegaMoEV2 combine_wire="fp8", LARGE_M_FP8_OPT_IN).
 V41_FLASH_EP8_DRAFT_LAYOUT = (8, V41_FLASH_DRAFT_EXPERTS // 8, 5120, 2304)
 V41_FLASH_EP4_DRAFT_LAYOUT = (4, V41_FLASH_DRAFT_EXPERTS // 4, 5120, 2304)
 V41_FLASH_EP2_DRAFT_LAYOUT = (2, V41_FLASH_DRAFT_EXPERTS // 2, 5120, 2304)
@@ -142,6 +143,11 @@ FUSED_QUANTS = ("a8w4", "a4w4")
 # the default (non-mega) MoE backend, whose MoRI combine returns BF16: every V4.1-Flash draft layout, whatever its
 # expert-parallel width.
 BF16_RETURN_LAYOUTS = frozenset(V41_FLASH_DRAFT_LAYOUTS)
+# BF16_RETURN_LAYOUTS layout -> the FUSED_QUANTS whose large-input configs keep their tune's FP8 combine rows when
+# the instance opts in (MegaMoEV2 combine_wire="fp8"; the MoE output stays BF16). The EP8 DSpark draft with A4W4,
+# its deployed quant: the draft only proposes tokens and the target verifies every one, and the acceptance measured
+# identical with FP8 rows on ~1000-row draft calls (AL 3.685 vs 3.685). A8W4 was not measured.
+LARGE_M_FP8_OPT_IN = {V41_FLASH_EP8_DRAFT_LAYOUT: ("a4w4",)}
 # Execution routes of one MegaMoEV2 instance. Every EP rank must take the same
 # route for a call, so a route is chosen from EP-wide inputs only (the plan and
 # the call's max_tokens), never from a rank's own row count.
@@ -156,7 +162,11 @@ DEFAULT_SMALL_M_MTPRS = (256, 512)
 SMALL_M_ROUTE_MAX_TOKENS: dict = {(V41_FLASH_EP8_LAYOUT, 1024): 408}
 # Small-input capacities past SMALL_M_MAX_MTPR, per (world_size, experts_per_rank, model_dim, inter_dim). The EP8 /
 # EP4 / EP2 DSpark draft MoE (16 / 32 / 64 experts a rank, topk 3): its 1024-token small-input runtime takes the
-# 513..1024-row calls (a DEP8 decode step of ~86..170 rows x 6 MTP tokens).
+# 513..1024-row calls (a DEP8 decode step of ~86..170 rows x 6 MTP tokens), and a capacity it reaches builds no
+# large-input kernel (large_m_layout_mtpr). The DEP8 decode instance (MTPR 1024) keeps it for every call: with A4W4
+# the large-input kernel was faster from ~640 rows in the microbenchmark (uniform routing, 1008 rows 237 vs 211 us a
+# layer) and cut a long-context (47K / 189K) pure-decode D step by 1.1% / 0.9%, but on a short-context closed-loop
+# decode (GSM8K, ~166 requests a rank) the D step was 0.7% slower with it, acceptance unchanged.
 SMALL_M_LAYOUT_MAX_MTPR = {layout: 1024 for layout in V41_FLASH_DRAFT_LAYOUTS}
 
 
@@ -897,14 +907,7 @@ def fused_limit_violation(
 
 
 def large_m_layout_mtpr(
-    mtpr: int,
-    *,
-    world_size: int,
-    experts_per_rank: int,
-    model_dim: int,
-    inter_dim: int,
-    quant: str,
-    combine_wire: str = "auto",
+    mtpr: int, *, world_size: int, experts_per_rank: int, model_dim: int, inter_dim: int
 ) -> bool:
     """Whether the large-input kernel is built at capacity ``mtpr`` for a layout within the fused limits: every
     LARGE_M_MTPRS capacity past the layout's small-input ones."""
@@ -2022,7 +2025,7 @@ def _tune_v41_flash_ep8_a4w4_large(
             # also on a launch the gate leaves on the base schedule (measured on recorded DEP8 decode routing, R=8,
             # shared_in: 372.4 -> 365.8 us a layer at 1008 rows a rank, -1.8%; -1.9% at 720, -0.9% at 780 uniform).
             early_p=4 if free else 5,
-            early_p_base=4 if free else config.fused_stage2.early_p_base,
+            early_p_base=4 if free else config.gemm2_knobs.early_p_base,
             unit_fresh=True,
         ),
     )
@@ -2039,7 +2042,7 @@ def _tune_v41_flash_ep8_a8w4_large(
     if bucket >= EP8_PREFILL_MIN_BUCKET:
         return config
     # The A4W4 decode capacity's early_p_base is not measured with A8W4: keep the A8W4 base schedule's.
-    early_p_base = config.fused_stage2.early_p_base
+    early_p_base = config.gemm2_knobs.early_p_base
     config = _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
     senders = _ep8_decode_senders(mtpr, 48)
     # FP8 A operands take twice the registers: the GEMM1 epilogue's staging addresses stay out of the spill slots
@@ -2071,7 +2074,7 @@ def _tune_v41_flash_ep8_a8w4_large(
             ),
             shared_fused_skew=(0, 0) if mtpr <= 1024 else (),
         ),
-        gemm2_knobs=replace(config.gemm2_knobs, early_p=5),
+        gemm2_knobs=replace(config.gemm2_knobs, early_p=5, early_p_base=early_p_base),
     )
 
 
@@ -2681,7 +2684,9 @@ def select_fused_config(
     FUSED_QUANTS quant for ``tokens`` rows on a rank: its tune for a TUNED_LAYOUTS layout, else
     the default configs. An idle rank takes the 1-token config. The large-input route passes the
     call's EP-wide max_tokens, at least LARGE_M_MIN_TOKENS (or the capacity), so every rank of a
-    launch selects the same config."""
+    launch selects the same config. ``combine_wire`` is the instance's (MegaMoEV2's): "fp8" keeps
+    the FP8 combine rows of a LARGE_M_FP8_OPT_IN layout and quant on the large-input route.
+    """
     if quant not in FUSED_QUANTS:
         raise ValueError(f"quant={quant!r} must be one of {FUSED_QUANTS}")
     if mtpr <= 0 or mtpr & (mtpr - 1):
@@ -2694,8 +2699,6 @@ def select_fused_config(
         experts_per_rank=experts_per_rank,
         model_dim=model_dim,
         inter_dim=inter_dim,
-        quant=quant,
-        combine_wire=combine_wire,
     ):
         raise ValueError(f"no small- or large-input config for mtpr={mtpr}")
     if (
@@ -2723,14 +2726,14 @@ def select_fused_config(
         topk,
         quant,
     )
-    # The BF16-return layouts' large-input kernel sends BF16 rows (their small-input configs set bf16_rows_always).
+    # The BF16-return layouts' large-input kernel sends BF16 rows (their small-input configs set bf16_rows_always),
+    # unless the instance opts in to the FP8 rows (LARGE_M_FP8_OPT_IN).
+    layout = (world_size, experts_per_rank, model_dim, inter_dim)
+    fp8_opt_in = combine_wire == "fp8" and quant in LARGE_M_FP8_OPT_IN.get(layout, ())
     if (
-        world_size,
-        experts_per_rank,
-        model_dim,
-        inter_dim,
-    ) in BF16_RETURN_LAYOUTS and mtpr > small_m_max_mtpr(
-        world_size, experts_per_rank, model_dim, inter_dim
+        layout in BF16_RETURN_LAYOUTS
+        and mtpr > small_m_max_mtpr(*layout)
+        and not fp8_opt_in
     ):
         return large_m_bf16_wire(config)
     return config

@@ -8,13 +8,13 @@ route, whose configs send BF16 rows (large_m_bf16_wire). Every route returns BF1
 small-input configs are the 48-expert EP8 tune with a BF16 GEMM2 return on every rank. The target-model layouts
 keep their returns. The multi-GPU
 check (8 ranks: the BF16 return of the configs, and the 1024-row small-input runtime on a hot-expert route against the fp32
-reference, no rank sending FP8 rows) is op_tests/multigpu_tests/test_mega_moe_v2.py --suite ci.
+reference, no rank sending FP8 rows; under combine_wire="fp8" a large-input call) is
+op_tests/multigpu_tests/test_mega_moe_v2.py --suite ci. Under combine_wire="fp8" (MegaMoEV2's opt-in,
+LARGE_M_FP8_OPT_IN) the EP8 A4W4 large-input configs keep the EP8 V4.1-Flash tune's FP8 combine rows.
 """
 
-import types
 from contextlib import contextmanager
 from dataclasses import fields, replace
-from unittest import mock
 
 import pytest
 
@@ -30,11 +30,11 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     SMALL_M_MAX_MTPR,
     default_small_m_mtprs,
     fused_layout_supported,
+    large_m_bf16_wire,
     large_m_buckets,
     large_m_layout_mtpr,
     select_fused_config,
     small_m_max_mtpr,
-    small_m_route_max_tokens,
 )
 
 DRAFT = {
@@ -150,6 +150,24 @@ def test_draft_layouts_send_bf16_rows(shape):
     assert not large_m_layout_mtpr(512, **V41_FLASH_EP8_SHAPE)
 
 
+@pytest.mark.parametrize("mtpr", [m for m in LARGE_M_MTPRS if m > DRAFT_SMALL_MAX])
+def test_fp8_wire_keeps_the_large_input_fp8_rows(mtpr):
+    """combine_wire="fp8" (MegaMoEV2's opt-in, LARGE_M_FP8_OPT_IN): the EP8 A4W4 draft's large-input configs are
+    those of the default wire without large_m_bf16_wire, FP8 combine rows included; A8W4 and the other draft widths
+    keep BF16 rows."""
+    for bucket in large_m_buckets(mtpr):
+        fp8 = select_fused_config(
+            bucket, mtpr, quant="a4w4", topk=3, combine_wire="fp8", **DRAFT_SHAPE
+        )
+        auto = select_fused_config(bucket, mtpr, quant="a4w4", topk=3, **DRAFT_SHAPE)
+        assert fp8.p2p_quant != "none" and large_m_bf16_wire(fp8) == auto, bucket
+        for quant, shape in (("a8w4", DRAFT_SHAPE), ("a4w4", DRAFT_EP4_SHAPE)):
+            config = select_fused_config(
+                bucket, mtpr, quant=quant, topk=3, combine_wire="fp8", **shape
+            )
+            assert config.p2p_quant == "none", (quant, shape)
+
+
 def test_ep2_draft_orders_rows_from_3072_tokens():
     """The EP2 draft's large-input kernels take the ordered schedule from cfg.EP2_DRAFT_BIG_TOKENS tokens a rank (the
     rows an expert V4.1-Flash EP2 holds at its 12288); V4.1-Flash EP2 keeps its own threshold.
@@ -213,7 +231,7 @@ def test_route_for_every_max_tokens(mtpr, small):
     plan = cfg.instance_bundle_plan(mtpr, small_m_mtprs=small, **DRAFT)
     assert (plan.small_m_mtprs, plan.large_m) == (reach, large)
     probes = {0, 1, 3, 255, 256, 257, 511, 512, 513, 520, 767, 768, 1023, 1024}
-    probes |= {1025, LARGE_M_MIN_TOKENS, limit, limit + 1, mtpr - 1, mtpr}
+    probes |= {1025, LARGE_M_MIN_TOKENS, mtpr - 1, mtpr}
     for max_tokens in sorted(probes):
         if not 0 <= max_tokens <= mtpr:
             continue

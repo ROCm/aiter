@@ -499,20 +499,21 @@ def test_template_routes(device, kw, bucket, route):
 
 
 @pytest.mark.parametrize(
-    "world, experts, topk, small",
+    "experts, topk, quant, small",
     [
-        (8, 128, 3, (256, 512, 1024)),
-        (8, 384, 6, (256, 512)),
+        (128, 3, "a4w4", (256, 512, 1024)),
+        (128, 3, "a8w4", (256, 512, 1024)),
+        (384, 6, "a8w4", (256, 512)),
     ],
     ids=["draft_a4w4", "draft_a8w4", "target"],
 )
-def test_template_builds_the_draft_layout_routes(device, world, experts, topk, small):
-    """The V4.1-Flash draft EP8 layout (16 experts a rank) takes the small-input kernel
-    up to 1024 rows a rank, the target's (48 a rank, same dims) up to 512; both take the
-    large-input kernel above."""
+def test_template_builds_the_draft_layout_routes(device, experts, topk, quant, small):
+    """The V4.1-Flash draft EP8 layout (16 experts a rank, either quant) takes the small-input
+    kernel up to 1024 rows a rank, the target's (48 a rank, same dims) up to 512; both take
+    the large-input kernel above."""
     template = path.MegaMoEV2Template(
-        _meta_weights(experts // world, model=5120, inter=2304),
-        world_size=world,
+        _meta_weights(experts // 8, model=5120, inter=2304),
+        world_size=8,
         model_dim=5120,
         inter_dim=2304,
         experts=experts,
@@ -523,8 +524,7 @@ def test_template_builds_the_draft_layout_routes(device, world, experts, topk, s
     )
     plan = template.bundle_plan()
     assert plan.small_m_mtprs == small and plan.large_m
-    assert "route=large_m:8192" in template.resolve(8192, False).description
-    assert "route=small_m:256" in template.resolve(1, False).description
+    above = "large_m:8192"
     top = small[-1]
     assert f"route={above}" in template.resolve(8192, False).description
     assert f"route={above}" in template.resolve(top + 1, False).description

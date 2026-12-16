@@ -64,9 +64,10 @@ class MegaMoEV2:
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
         # combine_wire="bf16": every route this instance builds sends its combine rows as BF16. "auto": each
-        # route's tuned configs choose.
-        if combine_wire not in ("auto", "bf16"):
-            raise ValueError(f"combine_wire must be 'auto' or 'bf16', got {combine_wire!r}")
+        # route's tuned configs choose. "fp8": as "auto", and the large-input route of a layout whose routes return
+        # BF16 rows by default keeps its tune's FP8 combine rows (LARGE_M_FP8_OPT_IN: the EP8 DSpark draft, A4W4).
+        if combine_wire not in ("auto", "bf16", "fp8"):
+            raise ValueError(f"combine_wire must be 'auto', 'bf16' or 'fp8', got {combine_wire!r}")
         self.combine_wire = combine_wire
         if experts % world_size != 0:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
@@ -145,7 +146,7 @@ class MegaMoEV2:
                 w2_scale=self.w2_scale,
                 max_tok_per_rank=self.mtpr,
                 swiglu_limit=self.swiglu_limit,
-                bf16_wire=bf16_wire,
+                combine_wire=combine_wire,
                 state_slots=self.large_m_state_slots,
                 payload_arena=self._payload_arena if self._large_m_shares_payload else None,
                 g1_output_arena=self._g1_output_arena,

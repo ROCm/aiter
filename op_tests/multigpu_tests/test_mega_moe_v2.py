@@ -29,7 +29,8 @@ layers, and skewed (hot experts: the combine reads FP8 and BF16 rows); concurren
 uniform and skewed; a CUDA graph over both layers replayed against eager. DeepSeek-V4.1-Flash A8W4 and A4W4:
 concurrency 128 (small-input route) and 1024 (large-input route), each uniform and skewed. The V4.1-Flash DSpark
 draft MoE (128 experts, topk 3): the BF16 return of every route (configs) and a skewed concurrency-128 call, no
-rank sending FP8 rows.
+rank sending FP8 rows; A4W4 under the combine_wire="fp8" opt-in: the FP8 rows of its large-input configs and a
+skewed call on that route.
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite ci
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --bs-list 1,64,128
@@ -2238,6 +2239,7 @@ CI_V4_PRO_SMALL_ROWS = _ci_rows(128, 4)  # 64 rows: the small-input route
 CI_V4_PRO_LARGE_ROWS = _ci_rows(4096, 4)  # 2048 rows: the large-input route
 CI_V41_SMALL_ROWS = _ci_rows(128, 6)  # 96 rows: the small-input route
 CI_V41_LARGE_ROWS = _ci_rows(1024, 6)  # 768 rows: the large-input route
+CI_DRAFT_LARGE_ROWS = _ci_rows(2048, 6)  # 1536 rows: the draft's large-input route
 
 
 def _ci_inputs(ctx, rows, seed, hot=False):
@@ -2335,9 +2337,10 @@ def _ci_v41_flash(ctx, args):
 
 
 def _ci_draft(ctx, args):
-    """The draft MoE's configs return BF16 rows on every route (no large-input kernel, small-input
-    bf16_rows_always), then a skewed call at concurrency 128 (its target's rows):
-    against the reference, and no rank sent FP8 rows."""
+    """The draft MoE's configs return BF16 rows on every route (small-input bf16_rows_always, large-input
+    large_m_bf16_wire), but the A4W4 large-input ones of an instance that opts in to FP8 rows (combine_wire="fp8").
+    Then a skewed call at concurrency 128 (its target's rows): against the reference, and no rank sent FP8 rows; with
+    a large-input route, a skewed call above the 1024-row small-input runtime on it."""
     moe = ctx.moe
     layout = (moe.world_size, moe.epr, moe.model_dim, moe.inter_dim)
     small_rows = {
@@ -2345,24 +2348,26 @@ def _ci_draft(ctx, args):
         for runtime in moe._small_m_runtimes
         for c in runtime._configs.values()
     }
-    large = (
-        args.combine_wire == "fp8"
-        and args.quant == "a4w4"
-        and args.max_tok_per_rank > 1024
-    )
     large_quant = (
-        moe._large_m.launch_config(max(CI_LARGE_ROWS)).p2p_quant if large else None
+        moe._large_m.launch_config(max(CI_DRAFT_LARGE_ROWS)).p2p_quant
+        if ctx.large_m
+        else None
     )
+    fp8_rows = args.combine_wire == "fp8" and args.quant == "a4w4"
     _ci_report(
         ctx,
-        layout in BF16_RETURN_LAYOUTS and not ctx.large_m and small_rows == {True},
-        f"bf16_return layout={layout} large_m={ctx.large_m} small_m_bf16_rows_always={sorted(small_rows)}",
+        layout in BF16_RETURN_LAYOUTS
+        and bool(ctx.large_m) == (args.max_tok_per_rank > 1024)
+        and (not ctx.large_m or (large_quant != "none") == fp8_rows)
+        and small_rows == {True},
+        f"bf16_return layout={layout} large_m={ctx.large_m} large_m_p2p_quant={large_quant} "
+        f"small_m_bf16_rows_always={sorted(small_rows)}",
     )
     _ci_call(ctx, args, CI_V41_SMALL_ROWS, ROUTE_SMALL_M, args.seed + 6, hot=True)
     fp8_peers = _fp8_peers(moe, ctx.device)
     _ci_report(ctx, fp8_peers == 0, f"bf16_return fp8_peers={fp8_peers}")
-    if large:
-        _ci_call(ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 9, hot=True)
+    if ctx.large_m:
+        _ci_call(ctx, args, CI_DRAFT_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 9, hot=True)
 
 
 def _ci_muse_spark(ctx, args):
@@ -2425,7 +2430,7 @@ def _run_ci(args, rank, world, device):
         ("v41_flash", "a8w4", 8192, "auto", _ci_v41_flash),
         ("v41_flash", "a4w4", 8192, "auto", _ci_v41_flash),
         ("v41_flash_draft", "a8w4", 1024, "auto", _ci_draft),
-        # The draft's large-input route is opt-in: combine_wire="fp8".
+        # The draft's large-input route with its opt-in FP8 combine rows (combine_wire="fp8").
         ("v41_flash_draft", "a4w4", 8192, "fp8", _ci_draft),
         ("muse_spark", "a4w4", 2048, "auto", _ci_muse_spark),
     ):
@@ -2649,7 +2654,7 @@ def main():
         choices=("auto", "bf16", "fp8"),
         default="auto",
         help="MegaMoEV2(combine_wire=...); bf16 also checks no built route sends a non-BF16 combine row; fp8 opts "
-        "the DSpark draft into its large-input route",
+        "the DSpark draft's A4W4 large-input route into FP8 combine rows",
     )
     routes.add_argument("--alt-steps", type=int, default=600)
     routes.add_argument("--graph-layers", type=int, default=8)

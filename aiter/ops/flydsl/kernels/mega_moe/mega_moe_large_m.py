@@ -6352,7 +6352,7 @@ class LargeMRuntime:
         state_slots: int = 1, payload_arena=None, g1_output_arena=None, combine_input=None,
         device: int | None = None, post_gemm2_rmsnorm: bool = False,
         post_gemm2_rms_zero_centered: bool = False, w1_gate_up_separated: bool = False, act: str = "silu",
-        situ_beta: float = 1.0, situ_linear_beta: float = 1.0, bf16_wire: bool = False):
+        situ_beta: float = 1.0, situ_linear_beta: float = 1.0, combine_wire: str = "auto"):
     # fmt: on
         """``payload_arena`` / ``g1_output_arena`` / ``combine_input``: storage shared by the routes of one
         MegaMoEV2 (see GroupMajorPayloadArena, gemm1_output_buffers and FlyDSLDispatchCombineIntraNodeOp); None
@@ -6387,8 +6387,9 @@ class LargeMRuntime:
         self.epr = int(experts // world_size)
         self.topk = int(topk)
         self.mtpr = int(max_tok_per_rank)
-        # bf16_wire: every config sends BF16 combine rows (large_m_bf16_wire), whatever its tune says.
-        self._bf16_wire = bool(bf16_wire)
+        # combine_wire: MegaMoEV2's. "bf16": every config sends BF16 combine rows (large_m_bf16_wire), whatever its
+        # tune says; "fp8": the opt-in FP8 rows of select_fused_config (LARGE_M_FP8_OPT_IN).
+        self._combine_wire = combine_wire
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
         # Packed FP4 rows hold two values a byte; the quant kernel writes them as uint8.
         self._a_row_bytes = self.model_dim // 2 if self._a_dtype == "fp4" else self.model_dim
@@ -6696,8 +6697,9 @@ class LargeMRuntime:
         config = select_fused_config(
             tokens, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
             model_dim=self.model_dim, inter_dim=self.inter_dim, topk=self.topk, quant=fused_quant(self._a_dtype),
+            combine_wire=self._combine_wire,
         )
-        return large_m_bf16_wire(config) if self._bf16_wire else config
+        return large_m_bf16_wire(config) if self._combine_wire == "bf16" else config
 
     def _select_config(self, tokens: int) -> MegaMoEConfig:
         config = self._config_for(tokens)

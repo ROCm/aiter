@@ -361,7 +361,6 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
             V41_FLASH_DRAFT_LAYOUTS,
-            large_m_layout_mtpr,
         )
 
         draft = [job for job in mega_moe.production_jobs() if job["topk"] == 3]
@@ -386,6 +385,25 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
             )
             self.assertIn(layout, V41_FLASH_DRAFT_LAYOUTS)
             self.assertEqual(job["swiglu_limit"], mega_moe.SWIGLU_LIMIT)
+
+    def test_fp8_wire_jobs(self):
+        """--combine-wire fp8 (MegaMoEV2's opt-in FP8 combine rows on the EP8 A4W4 draft's large-input route): the
+        draft jobs under kernel names of their own."""
+        from aiter.aot.flydsl import mega_moe
+
+        jobs = mega_moe.default_jobs(
+            mega_moe.V41_FLASH_DRAFT_MTPRS,
+            (16,),
+            world_size=8,
+            topk=mega_moe.V41_FLASH_DRAFT_TOPK,
+            model_dim=5120,
+            inter_dim=2304,
+            combine_wire="fp8",
+        )
+        self.assertEqual({job["quant"] for job in jobs}, {"a8w4", "a4w4"})
+        for job in jobs:
+            self.assertEqual(job["combine_wire"], "fp8")
+            self.assertTrue(job["kernel_name"].endswith("_fp8wire"), job["kernel_name"])
 
     def test_v41_flash_ep8_profile(self):
         from aiter.aot.flydsl import mega_moe

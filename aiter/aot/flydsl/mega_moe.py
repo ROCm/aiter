@@ -499,8 +499,8 @@ def main():
     )
     parser.add_argument("--situ-beta", type=float, default=1.0)
     parser.add_argument("--situ-linear-beta", type=float, default=1.0)
-    # fp8: MegaMoEV2(combine_wire="fp8"), the opt-in that builds the EP8 DSpark draft's large-input kernel (A4W4,
-    # max tokens a rank above 1024).
+    # fp8: MegaMoEV2(combine_wire="fp8"), the opt-in FP8 combine rows of the EP8 DSpark draft's A4W4 large-input
+    # route.
     parser.add_argument(
         "--combine-wire", default="auto", choices=("auto", "bf16", "fp8")
     )
