@@ -2490,7 +2490,10 @@ def grouped_gemm_gfx1250_a8w4(
                     t for t in (512, 256, 128) if t <= _tk and _wk % t == 0
                 )
             _tdm_kw[_kw] = 1
-            _tdm_kw[f"waves_per_tensor_tdm{_sfx}"] = 2
+            # two waves share the issues, unless the row has a single wave
+            _mw, _nw = _tdm_kw.get(f"m_warp{_sfx}"), _tdm_kw.get(f"n_warp{_sfx}")
+            _waves = _mw * _nw if None not in (_mw, _nw) and _mw > 0 and _nw > 0 else 2
+            _tdm_kw[f"waves_per_tensor_tdm{_sfx}"] = min(2, _waves)
         data_format = "fp4" if tiles.is_grouped_a4w4 else "a8w4"
         _grouped_dbg(lambda: f"eligible data_format={data_format}")
         if cfg_row is not None:

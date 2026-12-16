@@ -388,8 +388,12 @@ def _place(w, w_scales, E, N, K):
 def mode() -> int:
     """1 on gfx1250 (place the MoE weights at load time and run the
     domain-parity persistent schedule on the IOD-local B), 0 elsewhere."""
+    import os
+
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
+    if os.environ.get("AITER_IOD_PLACE", "1") == "0":
+        return 0
     return 1 if get_gfx_runtime() == "gfx1250" else 0
 
 

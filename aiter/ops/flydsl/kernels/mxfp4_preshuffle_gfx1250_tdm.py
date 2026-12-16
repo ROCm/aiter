@@ -1520,10 +1520,25 @@ def build_gemm_a8w4_tdm_task(
                 # k-tile kt's units: LOC_NCOL x LOC_KB pieces the owners take
                 # in turn, each one contiguous box at its column's table address.
                 n_piece = LOC_NCOL * LOC_KB
-                n_round = ceildiv(n_piece, j.nw)
+                # The TDM_PER wait counts assume every owner issues the same
+                # number of boxes per stage. With fewer pieces than owners, each
+                # piece is cut into row slices; a narrow tile's scales may have
+                # fewer rows than that needs, and the owners left over re-issue
+                # an identical box (same bytes to the same LDS).
+                n_rows = LOC_ROWS if j.loc == "B" else LOC_ROWS // 2
+                n_slice = min(j.nw // n_piece, n_rows) if j.nw > n_piece else 1
+                n_box = n_piece * n_slice
+                n_round = ceildiv(n_box, j.nw)
                 wl = wave - j.waves[0]
                 for i in range_constexpr(n_round):
-                    p = wl + i * j.nw
+                    q = wl + i * j.nw
+                    if const_expr(n_box < j.nw):
+                        q = q - (q // n_box) * n_box
+                    if const_expr(n_slice > 1):
+                        p = q // n_slice
+                        sl = q - p * n_slice
+                    else:
+                        p = q
                     cp = p // LOC_KB
                     kb = p - cp * LOC_KB
                     offs = loc_unit(0, fx.Int32(kt) * LOC_KB + kb)
@@ -1533,15 +1548,18 @@ def build_gemm_a8w4_tdm_task(
                     lds0 = base + j.lds_off + s * j.lds_stage
                     if const_expr(j.loc == "B"):
                         g_ptr = j.g_base + offs[0] + fx.Int64(loc_r0 * 1024)
-                        tile = (LOC_ROWS, 1024)
+                        tile = (LOC_ROWS // n_slice, 1024)
                         lds0 = lds0 + kb * B_KBLOCK + cp * (LOC_ROWS * 1024)
                     else:
                         # 128 B of scales per super-row (two row groups).
                         g_ptr = j.g_base + ((offs[1] + fx.Int64(loc_r0 * 64)) >> 2)
-                        tile = (LOC_ROWS // 2, 32)
+                        tile = (LOC_ROWS // 2 // n_slice, 32)
                         lds0 = lds0 + kb * SB_KBLOCK + cp * (LOC_ROWS // 2 * 32)
-                    if const_expr(n_piece % j.nw and i == n_round - 1):
-                        if p < n_piece:
+                    if const_expr(n_slice > 1):
+                        g_ptr = g_ptr + fx.Int64(sl * (tile[0] * tile[1]))
+                        lds0 = lds0 + sl * (tile[0] * tile[1])
+                    if const_expr(n_box > j.nw and n_box % j.nw and i == n_round - 1):
+                        if q < n_box:
                             issue_box(j, g_ptr, tile, lds0)
                     else:
                         issue_box(j, g_ptr, tile, lds0)
