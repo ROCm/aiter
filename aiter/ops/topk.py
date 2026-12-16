@@ -633,6 +633,11 @@ def biased_grouped_topk_split(
     row stride divisible by eight. ``routed_scaling_factor`` scales the
     normalized weights.
     """
+    arch = get_gfx_runtime()
+    if arch not in MUSE_SPLIT_TOPK_ARCHS:
+        raise ValueError(
+            f"biased_grouped_topk_split supports {MUSE_SPLIT_TOPK_ARCHS}, not {arch}"
+        )
     weights, ids = _biased_grouped_topk_split_fake(
         parts, correction_bias, topk, input_scale, routed_scaling_factor
     )

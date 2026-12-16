@@ -2846,7 +2846,9 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
     }
     if(split_input)
     {
-        AITER_CHECK(!wave32 && get_gpu_arch() == "gfx950" && topk >= 1 && topk <= 32 &&
+        // get_gpu_arch() queries the driver on every call; the router runs every layer.
+        static const bool is_gfx950 = get_gpu_arch() == "gfx950";
+        AITER_CHECK(!wave32 && is_gfx950 && topk >= 1 && topk <= 32 &&
                         stride_gating % W32_EPL == 0 &&
                         reinterpret_cast<uintptr_t>(gating_output.data_ptr()) % vec_bytes == 0 &&
                         reinterpret_cast<uintptr_t>(correction_bias.data_ptr()) % vec_bytes == 0,
