@@ -173,6 +173,49 @@ def test_a_provider_still_serves_a_registered_op():
     assert seen.get("GRAPHS") == "1"
 
 
+def test_a_dry_run_can_make_a_registered_op_run_its_body():
+    """Under FakeTensorMode a registered op runs only its fake.
+
+    An AOT dry run replays public ops that way, and a fake never reaches the
+    host code that picks and compiles a kernel. The toggle must reach the
+    body on every call, including a repeat of an identical one, and leave the
+    fake in place once it is turned back off.
+    """
+
+    pytest.importorskip("torch")
+
+    seen = _run("""
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        calls = []
+
+        def fake(x):
+            calls.append("fake")
+            return torch.empty_like(x)
+
+        @plugin.route(op="probe.body", version=1, fake=fake)
+        def probe(x: torch.Tensor) -> torch.Tensor:
+            calls.append("body")
+            return x * 2
+
+        with FakeTensorMode():
+            x = torch.empty(8, 16)
+            probe(x)
+            previous = plugin.run_routed_bodies_for_real(True)
+            probe(x)
+            probe(x)
+            plugin.run_routed_bodies_for_real(previous)
+            probe(x)
+        print("REGISTERED", isinstance(probe, torch._ops.OpOverloadPacket))
+        print("CALLS", ",".join(calls))
+        """)
+    assert seen.get("REGISTERED") == "True", "the op was not registered at all"
+    assert seen.get("CALLS") == "fake,body,body,fake", (
+        f"calls under FakeTensorMode were {seen.get('CALLS')}: a dry run "
+        "would not reach the op's body"
+    )
+
+
 def test_an_op_registration_cannot_describe_stays_exactly_as_it_was():
     """Degrading is an outcome, not a failure.
 
