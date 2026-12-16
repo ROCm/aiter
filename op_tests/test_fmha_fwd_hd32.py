@@ -6,8 +6,8 @@ Op under test: aiter.fmha_fwd_hd32 / aiter.fmha_hd32_rope_k  (aiter/ops/mha_hd32
 Shapes are the SAM 3.1 video tracker's: q 5184 tokens, 8 heads, head dim 32, kv up to 36544 (batch 7 = multiplex buckets,
 batch 1 for up to 16 objects), plus ragged / tiny shapes for the tails.
 
-Reference: fp32 einsum attention. Candidates in the perf table: the kernel, CK through aiter.flash_attn_func
-(head dim 32 native CK tile, with the kernel's dispatch disabled), and torch SDPA.
+Reference: fp32 einsum attention. Candidates in the perf table: aiter.flash_attn_func (which routes eligible shapes to the kernel),
+CK through aiter.flash_attn_func with the kernel switched off (head dim 32 native CK tile), and torch SDPA.
 """
 
 import argparse
@@ -383,6 +383,7 @@ def check_dispatch():
     k = torch.randn(2, 5184, 8, 32, dtype=dtypes.bf16)
     v = torch.randn_like(k)
     ref = ref_attention(q, k, v, 32**-0.5)
+    mha_module._hd32_kernel_usable.cache_clear()
     try:
         with mock.patch.object(
             mha_module, "fmha_fwd_hd32", side_effect=RuntimeError("build failed")
@@ -398,7 +399,7 @@ def check_dispatch():
             )  # fmt: skip
             fails += int(err > 0)
     finally:
-        mha_module._hd32_failed = False
+        mha_module._hd32_kernel_usable.cache_clear()
     return fails
 
 
@@ -418,7 +419,9 @@ def test_perf(batch, sq, sk, heads):
         v = torch.randn(batch, sk, heads, D, dtype=dtypes.bf16)
     flops = 4.0 * batch * heads * sq * sk * D
     cands = {
-        "hd32": lambda: aiter.fmha_fwd_hd32(q, k, v),
+        "flash_attn_func": lambda: aiter.flash_attn_func(
+            q, k, v, softmax_scale=scale, causal=False
+        ),
         "ck_flash_attn_func": lambda: _ck_flash_attn_func(q, k, v, scale),
         "torch_sdpa": lambda: F.scaled_dot_product_attention(
             q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
@@ -432,8 +435,8 @@ def test_perf(batch, sq, sk, heads):
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} err"] = (o.float() - ref).abs().max().item()
-    ret["hd32 vs ck"] = ret["ck_flash_attn_func us"] / ret["hd32 us"]
-    ret["hd32 vs sdpa"] = ret["torch_sdpa us"] / ret["hd32 us"]
+    ret["vs ck"] = ret["ck_flash_attn_func us"] / ret["flash_attn_func us"]
+    ret["vs sdpa"] = ret["torch_sdpa us"] / ret["flash_attn_func us"]
     return ret
 
 

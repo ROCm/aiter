@@ -2237,19 +2237,18 @@ def _native_splitkv_heuristic(batch, nhead_q, seqlen_q, seqlen_k, num_cu):
 # Shortest query and KV lengths that go to the head-dim-32 kernel (see can_impl_fmha_fwd_hd32).
 _HD32_MIN_SEQLEN_Q = 512
 _HD32_MIN_SEQLEN_K = 4096
-_hd32_failed = False
 
 
-def _try_fmha_fwd_hd32(q, k, v, softmax_scale, out):
-    """The head-dim-32 kernel's output, or None once it has failed to build or launch: CK serves the call."""
-    global _hd32_failed
+@functools.lru_cache(maxsize=1)
+def _hd32_kernel_usable() -> bool:
+    """Whether the head-dim-32 kernel builds here; builds it on the first call."""
     try:
-        return fmha_fwd_hd32(q, k, v, softmax_scale=softmax_scale, out=out)
+        t = torch.zeros((1, 1, 1, 32), dtype=torch.bfloat16, device="cuda")
+        fmha_fwd_hd32(t, t, t)
     except (RuntimeError, OSError, ImportError) as e:
-        # a failed JIT build raises RuntimeError
-        _hd32_failed = True
-        logger.warning(f"fmha_fwd_hd32 failed, using CK from now on: {e!r}")
-        return None
+        logger.warning(f"fmha_fwd_hd32 is not usable, using CK: {e!r}")
+        return False
+    return True
 
 
 def _flash_attn_forward(
@@ -2534,8 +2533,7 @@ def _flash_attn_forward(
         ret = ret and (
             seqlen_q >= _HD32_MIN_SEQLEN_Q and seqlen_k >= _HD32_MIN_SEQLEN_K
         )
-        ret = ret and not _hd32_failed
-        return ret and can_use_fmha_hd32(q, k, v)
+        return ret and can_use_fmha_hd32(q, k, v) and _hd32_kernel_usable()
 
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
 
@@ -2638,10 +2636,8 @@ def _flash_attn_forward(
         )
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif (
-        can_impl_fmha_fwd_hd32()
-        and (out_ := _try_fmha_fwd_hd32(q, k, v, float(softmax_scale), out)) is not None
-    ):
+    elif can_impl_fmha_fwd_hd32():
+        out_ = fmha_fwd_hd32(q, k, v, softmax_scale=float(softmax_scale), out=out)
         softmax_lse = torch.empty((0,), dtype=torch.float32, device=q.device)
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
