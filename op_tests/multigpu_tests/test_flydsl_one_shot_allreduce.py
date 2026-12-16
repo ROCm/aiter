@@ -114,14 +114,19 @@ gfx942/gfx950 at TP in {2, 4, 8}; other archs skip.
 Arguments
 ---------
 The default run (what CI runs: no arguments) takes ONE world size, the largest
-of {2, 4, 8} that fits (8 on an 8-GPU gfx9 machine), and bf16, the only dtype:
-every verify sweep above, plain and fused, at that world size.
-``--full`` runs every world size in {2, 4, 8} that fits on the visible GPUs.
-``--tp`` names world sizes instead; one that is named but cannot run is an
-error. ``--extended`` is separate and adds to either run.
+of {2, 4, 8} that fits (8 on an 8-GPU gfx9 machine), and bf16, the only dtype,
+in ONE process group: one timed CUDA-graph case per kernel production
+dispatches there (``_verify_ci``) -- one payload per rung of the shipped plain
+ladder, graded like ``test_one_shot_allreduce``, and every shipped fused
+one-shot instance with split off, graded like
+``test_one_shot_allreduce_rmsnorm_shipped``.
+``--full`` runs every verify sweep above, plain and fused, at every world size
+in {2, 4, 8} that fits on the visible GPUs; so do ``--extended``, ``-s`` and a
+pinned ``--atoms`` / ``--grid-cap`` / ``--fanout`` / ``--block``. ``--tp``
+names world sizes instead; one that is named but cannot run is an error.
 
-    python3 test_flydsl_one_shot_allreduce.py              # TP8, bf16
-    python3 test_flydsl_one_shot_allreduce.py --full       # TP 2, 4, 8
+    python3 test_flydsl_one_shot_allreduce.py              # TP8, bf16, kernel cases
+    python3 test_flydsl_one_shot_allreduce.py --full       # TP 2, 4, 8, every sweep
     python3 test_flydsl_one_shot_allreduce.py --tp 2 --operation ar
 """
 
@@ -616,8 +621,10 @@ def _run_rank(
     cases: list[tuple],
     timing: tuple[int, int],
     window: tuple[int, int] | None = None,
+    extras: bool = True,
 ) -> dict:
-    """One rank of one verify spawn: every case, then the run-ahead loop.
+    """One rank of one verify spawn: every case, then (with *extras*) the
+    run-ahead loop and the fresh inputs.
 
     A case is ``(tokens, hidden)``. The engine is built once, so every case
     shares its compiled rungs and IPC inboxes. *timing* is ``(reps, rounds)``
@@ -660,6 +667,13 @@ def _run_rank(
             res["cfg"] = eng._pick_cfg(nbytes)
             del g
             rows.append(res)
+        if not extras:
+            return {
+                "rows": rows,
+                "run_ahead": None,
+                "fresh": None,
+                "production_cfgs": production_cfgs,
+            }
 
         # Run-ahead: many back-to-back calls with rank 0 deliberately late, so
         # the others get a chance to run ahead into the next inbox buffer.
@@ -2264,6 +2278,10 @@ def _run_rank_fused(args, rank, device, dist) -> None:
         # correctness limit, so it must not decide what this test covers.
         max_bytes=1 << 30,
     )
+    # (reps, rounds) to time each "fused" shape on a CUDA graph, as the plain
+    # verify does; per-shape microseconds on this rank.
+    timing = getattr(args, "timing", None)
+    us = {}
 
     def _check(m, hidden, tag):
         bad = []
@@ -2314,6 +2332,15 @@ def _run_rank_fused(args, rank, device, dist) -> None:
             r = _bits_agree(t, args.tp, dist)
             if r is not None:
                 bad.append(f"{tag}: {name} on rank {r} differs from rank 0")
+        if timing is not None:
+            g = fab.capture(
+                lambda: eng.allreduce_rmsnorm(inp, residual, weight, args.eps)
+            )
+            reps, rounds = timing
+            us[(m, hidden)] = fab.time_graphs(
+                {"fused": g}, dist.group.WORLD, reps=reps, rounds=rounds
+            )["fused"]
+            del g
         return bad
 
     failures = []
@@ -2390,6 +2417,9 @@ def _run_rank_fused(args, rank, device, dist) -> None:
             json.dump({"ranks": gathered}, fh)
     dist.barrier()
     eng.close()
+    if getattr(args, "persist", False):
+        # _ci_rank: the plain cases run next in the same process group.
+        return gathered, us
     dist.destroy_process_group()
 
 
@@ -3124,6 +3154,125 @@ def _summarize(name: str, rows: list[dict]) -> None:
         )
 
 
+def _ci_rank(
+    rank: int,
+    tp: int,
+    init_method: str,
+    cases: list[tuple[int, int]],
+    timing: tuple[int, int],
+    fused_pairs: list[tuple[int, int]],
+):
+    """One rank of the default run's only process group: the fused one-shot on
+    *fused_pairs*, then the plain one-shot on *cases*, each timed on a CUDA graph.
+
+    The world is gloo, as the fused ranks of ``_fused_spawn`` have it, and
+    aiter.dist's groups are built on top of it (``graph_capture`` needs them).
+    ``_run_rank`` tears everything down at the end. Returns ``(plain, fused)``:
+    ``_run_rank``'s result and ``(gathered failures, per-shape us)``, or None for
+    an operation not run.
+    """
+    import torch.distributed as dist
+
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    if ARCH is not None:
+        os.environ.setdefault("FLYDSL_GPU_ARCH", ARCH)
+    dist.init_process_group(
+        backend="gloo", init_method=init_method, world_size=tp, rank=rank
+    )
+    _init_dist(rank, tp, init_method, stock=False)
+    fused = None
+    if fused_pairs:
+        args = argparse.Namespace(
+            tp=tp,
+            tokens=[t for t, _ in fused_pairs],
+            hiddens=[h for _, h in fused_pairs],
+            mode="fused",
+            atoms=None,
+            grid_cap=None,
+            fanout=None,
+            block=None,
+            split=None,
+            input_scale=1.0,
+            repeat=1,
+            eps=RMS_EPS,
+            iters=RUN_AHEAD_ITERS,
+            out=None,
+            persist=True,
+            timing=timing,
+        )
+        fused = _run_rank_fused(args, rank, device, dist)
+    plain = None
+    if cases:
+        plain = _run_rank(rank, tp, init_method, {}, cases, timing, extras=False)
+    else:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+    return plain, fused
+
+
+def _one_payload_per_rung(tp: int, link: str) -> list[tuple[int, int]]:
+    """The smallest production payload each rung of the shipped plain ladder
+    serves (``_production_payloads``), as ``(tokens, ROW)`` shapes."""
+    payloads, _window = _production_payloads(tp, link)
+    ladder = oneshot_ladder(world_size=tp, link=link)
+    first = {}
+    for nbytes in payloads:
+        rung = max(i for i, r in enumerate(ladder) if r.min_bytes <= nbytes)
+        first.setdefault(rung, nbytes)
+    return [(nbytes // _ROW_BYTES, ROW) for nbytes in first.values()]
+
+
+def _verify_ci(args, tps, dts, link) -> None:
+    """The default run (what CI runs): one process group per world size, one
+    timed CUDA-graph case per kernel production dispatches -- one payload per
+    rung of the shipped plain ladder, and every shipped fused one-shot instance
+    with split off, as production runs it -- graded by
+    ``test_one_shot_allreduce`` and ``test_one_shot_allreduce_rmsnorm_shipped``.
+    Everything else is in --full."""
+    for tp in tps:
+        cases, pairs = [], []
+        if args.operation in (None, "ar"):
+            cases = _one_payload_per_rung(tp, link)
+        if args.operation in (None, "ar_rmsnorm"):
+            pairs = [
+                (c.tokens, c.hidden)
+                for c in fab.fused_ladder_cases("oneshot", tp, link)
+            ]
+        ranks = _spawn(_ci_rank, tp, cases=cases, timing=_TIMING, fused_pairs=pairs)
+        if cases:
+            key = _key(tp, {})
+            _CASES[key] = cases
+            _RESULTS[key] = [plain for plain, _fused in ranks]
+            for dtype in dts:
+                _summarize(
+                    f"flydsl one-shot allreduce tp={tp}",
+                    [test_one_shot_allreduce(t, h, dtype, tp) for t, h in cases],
+                )
+        if pairs:
+            gathered = ranks[0][1][0]
+            _BATCH_CACHE[(tp, "fused", None, "shipped", False)] = _index_by_shape(
+                gathered, pairs
+            )
+            _summarize(
+                f"fused allreduce + rmsnorm tp={tp}",
+                [test_one_shot_allreduce_rmsnorm_shipped(tp, False)],
+            )
+            _summarize(
+                f"fused allreduce + rmsnorm shipped instances tp={tp} (timed)",
+                [
+                    {
+                        "tp": tp,
+                        "tokens": m,
+                        "hidden": h,
+                        # The slowest rank is when the collective finishes.
+                        "flydsl us": max(r[1][1][(m, h)] for r in ranks),
+                    }
+                    for m, h in pairs
+                ],
+            )
+
+
 def _verify(args, tps, dts, configs, given, link) -> None:
     ladder = configs == [dict.fromkeys(KNOBS)]
     # Register every row before running any, so each (tp, config) is one spawn.
@@ -3788,10 +3937,19 @@ def main():
         if dts:
             _bench(args, tps, configs, given, link)
     else:
-        if args.operation in (None, "ar"):
-            _verify(args, tps, dts, configs, given, link)
-        if args.operation in (None, "ar_rmsnorm"):
-            _verify_fused(tps, args.extended)
+        sweeps = (
+            args.full
+            or args.extended
+            or given is not None
+            or configs != [dict.fromkeys(KNOBS)]
+        )
+        if not sweeps:
+            _verify_ci(args, tps, dts, link)
+        else:
+            if args.operation in (None, "ar"):
+                _verify(args, tps, dts, configs, given, link)
+            if args.operation in (None, "ar_rmsnorm"):
+                _verify_fused(tps, args.extended)
 
     if _FAILURES:
         raise SystemExit(
