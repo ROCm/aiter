@@ -8,6 +8,8 @@ from functools import lru_cache
 import torch
 from flydsl.expr import BFloat16, Float16, Float32
 
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
+
 from ..kernels.topk.topk_launch import run_topk_launcher
 from ..kernels.topk.topk_per_row_argmax import (
     VEC_BY_ELEM,
@@ -80,13 +82,15 @@ def topk_per_row_argmax(
         )
     rows, width = scores.shape
     vec = VEC_BY_ELEM[elem]
-    splits = topk_per_row_argmax_splits(rows, width, vec)
+    wave32 = get_gfx_runtime_for_device(scores.device) == "gfx1250"
+    splits = topk_per_row_argmax_splits(rows, width, vec, wave32=wave32)
     # The count goes in as an argument, not as a build parameter: it follows the
     # row count, so keying the build on it is keying it on the batch size.
     full_rows = row_lens is None
     slice_launch, fold_launch = build_topk_per_row_argmax_module(
         splits == 1,
         elem,
+        wave32=wave32,
         full_rows=full_rows,
         exact_rows=full_rows and topk_per_row_argmax_rows_are_exact(width, vec),
     )

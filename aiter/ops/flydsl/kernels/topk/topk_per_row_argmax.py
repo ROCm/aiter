@@ -97,7 +97,9 @@ _LONG_ROW_VECTORS = 16384
 _SPLITTABLE_ROW_COLUMNS = 16384
 
 
-def topk_per_row_argmax_splits(rows: int, width: int, vec: int = _VEC) -> int:
+def topk_per_row_argmax_splits(
+    rows: int, width: int, vec: int = _VEC, *, wave32: bool = False
+) -> int:
     """How many workgroups share one row.
 
     Enough of them to fill the part, and few enough that each still has a slice
@@ -107,7 +109,8 @@ def topk_per_row_argmax_splits(rows: int, width: int, vec: int = _VEC) -> int:
     `vec` is the caller's element count per vector, which the dtype sets. How
     far to split is thresholded in vectors, where a row reaches the bound at its
     byte count; whether to split at all is thresholded in columns, where the two
-    dtypes agree. Both are measured.
+    dtypes agree. On gfx1250, allow one vector per thread up to the number
+    of partials a single wave can fold without looping.
     """
     if width <= _SPLITTABLE_ROW_COLUMNS:
         return 1
@@ -116,12 +119,28 @@ def topk_per_row_argmax_splits(rows: int, width: int, vec: int = _VEC) -> int:
     by_work = (
         max(1, vectors // _MAX_SLICE_VECTORS) if vectors > _LONG_ROW_VECTORS else 1
     )
-    return min(max(by_fill, by_work), max(1, vectors // _MIN_SLICE_VECTORS))
+    ceiling = max(1, vectors // _MIN_SLICE_VECTORS)
+    if wave32:
+        ceiling = max(ceiling, min(32, -(-vectors // _BLOCK_THREADS)))
+    return min(max(by_fill, by_work), ceiling)
 
 
 def topk_per_row_argmax_rows_are_exact(width: int, vec: int = _VEC) -> bool:
     """Whether full rows of `width` are a whole number of `vec`-wide vectors."""
     return width % vec == 0
+
+
+def _wave_winner(key, column, stages):
+    """Reduce the score first, then minimize the index among tied lanes."""
+    best = key
+    for stage in range(stages):
+        peer = best.shuffle_xor(1 << stage, 32)
+        best = (peer > best).select(peer, best)
+    winner = (key == best).select(column, Int32(2147483647))
+    for stage in range(stages):
+        other = winner.shuffle_xor(1 << stage, 32)
+        winner = (other < winner).select(other, winner)
+    return best, winner
 
 
 @cache
@@ -132,6 +151,7 @@ def build_topk_per_row_argmax_module(
     vec: int | None = None,
     full_rows: bool = False,
     exact_rows: bool = False,
+    wave32: bool = False,
 ):
     """Compile the two halves of a per-row argmax.
 
@@ -159,6 +179,10 @@ def build_topk_per_row_argmax_module(
     against the same build without it, interleaved in one process: 0.978x at
     1..8 rows of a 129280-wide bf16 vocabulary, with no overlap between arms.
     """
+    if wave32 and not 32 <= block_threads <= 1024:
+        raise ValueError("wave32 requires between 1 and 32 whole waves")
+    fold_threads = 32 if wave32 else block_threads
+    slots = block_threads // 32 if wave32 else block_threads
     if exact_rows and not full_rows:
         raise ValueError("exact_rows is a full-rows build; pass full_rows=True")
     if block_threads & (block_threads - 1):
@@ -169,8 +193,8 @@ def build_topk_per_row_argmax_module(
 
     @fx.struct
     class SharedStorage:
-        red_key: fx.Array[Int32, block_threads, 16]
-        red_col: fx.Array[Int32, block_threads, 16]
+        red_key: fx.Array[Int32, slots, 16]
+        red_col: fx.Array[Int32, slots, 16]
 
     def make_kernel(folding: bool):
         """One kernel body for both passes.
@@ -183,18 +207,22 @@ def build_topk_per_row_argmax_module(
         bool and raises.
         """
 
+        threads = fold_threads if folding else block_threads
+        waves = threads // 32
+
         @flyc.kernel(
             name="topk_per_row_argmax_"
             + kernel_signature(
                 fold=folding,
                 single=single,
-                blk=block_threads,
+                blk=threads,
+                **({"wave": 32} if wave32 else {}),
                 vec=vec,
                 ty=_ELEM_TAG[elem],
                 **({"full": 1} if full_rows else {}),
                 **({"exact": 1} if exact_rows else {}),
             ),
-            known_block_size=[block_threads, 1, 1],
+            known_block_size=[threads, 1, 1],
         )
         def argmax_kernel(
             scores: fx.Tensor,
@@ -210,8 +238,8 @@ def build_topk_per_row_argmax_module(
             bottom = Int32(_INT32_MIN)
 
             storage = fx.SharedAllocator().allocate(SharedStorage)
-            red_key = storage.red_key.peek().view(fx.make_layout(block_threads, 1))
-            red_col = storage.red_col.peek().view(fx.make_layout(block_threads, 1))
+            red_key = storage.red_key.peek().view(fx.make_layout(slots, 1))
+            red_col = storage.red_col.peek().view(fx.make_layout(slots, 1))
 
             if const_expr(folding):
                 row = fx.block_idx.x
@@ -226,7 +254,7 @@ def build_topk_per_row_argmax_module(
                 # 256-thread block. A thread's slots ascend, so its columns do
                 # too, and a strict `>` keeps the earliest of a tie; the tree
                 # below has the column rule for across threads.
-                for slot in range(tid, splits, Int32(block_threads)):
+                for slot in range(tid, splits, Int32(threads)):
                     peer_key = row_key[slot]
                     better = peer_key > my_key
                     my_key = better.select(peer_key, my_key)
@@ -235,7 +263,7 @@ def build_topk_per_row_argmax_module(
                 part = fx.block_idx.x
                 row = fx.block_idx.y
                 row_len = _bounded_row_len(row_lens, row, width, full_rows)
-                vectors = (width + Int32(vec - 1)) // Int32(vec)
+                vectors = width // Int32(vec)
                 # Slice the row before building the descriptor: over the whole
                 # tensor `num_records` is a 32-bit byte count and wraps at 4 GiB,
                 # after which every load returns zero with nothing raised.
@@ -275,13 +303,35 @@ def build_topk_per_row_argmax_module(
                         my_key = better.select(key, my_key)
                         my_col = better.select(col, my_col)
 
-            # An LDS tree over the whole block, not the usual wave `shuffle_xor`
-            # fold with one cross-wave pass through LDS. The shuffle form trades
-            # log2(block) barriers for six shuffles, which only pays if those
-            # barriers are what the fold costs -- and they are not: a wider block
-            # adds a fold step and still wins where the fold is heaviest (one row
-            # of 129280, two vectors a thread, 5.77us at 512 threads against 6.60
-            # at 64). Revisit with a measurement, not with the argument above.
+                if const_expr(not exact_rows):
+                    tail = vectors * Int32(vec) + tid
+                    if (part == splits - 1) & (tail < row_len):
+                        value = scores[row, tail]
+                        key = ord_signed_f32(
+                            value if elem is Float32 else value.to(Float32)
+                        )
+                        better = key > my_key
+                        my_key = better.select(key, my_key)
+                        my_col = better.select(tail, my_col)
+
+            if const_expr(wave32):
+                best, winner = _wave_winner(my_key, my_col, 5)
+                if const_expr(waves > 1):
+                    if tid % 32 == zero:
+                        red_key[tid // 32] = best
+                        red_col[tid // 32] = winner
+                    gpu.barrier()
+                    best, winner = _wave_winner(
+                        red_key[tid % waves], red_col[tid % waves], waves.bit_length() - 1
+                    )
+                if tid == zero:
+                    if const_expr(folding or single):
+                        fx.slice(indices, (row, None))[zero] = winner
+                    else:
+                        fx.slice(part_key, (row, None))[part] = best
+                        fx.slice(part_col, (row, None))[part] = winner
+                return
+
             red_key[tid] = my_key
             red_col[tid] = my_col
             gpu.barrier()
@@ -350,7 +400,7 @@ def build_topk_per_row_argmax_module(
             scores, row_lens, indices, part_key, part_col, width, splits
         ).launch(
             grid=(rows, 1, 1),
-            block=(block_threads, 1, 1),
+            block=(fold_threads, 1, 1),
             stream=stream,
         )
 
