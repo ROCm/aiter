@@ -15,6 +15,7 @@ import importlib
 import math
 import multiprocessing as mp
 import os
+import pathlib
 import pickle
 import signal
 import subprocess
@@ -23,6 +24,12 @@ import time
 import unittest
 from multiprocessing import TimeoutError as MPTimeoutError
 from unittest.mock import patch
+
+try:
+    from tests import _process_owner
+except ImportError:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+    from tests import _process_owner
 
 
 def _wait_for_release(release, value):
@@ -474,8 +481,34 @@ class TestTaskWorkerExit(unittest.TestCase):
             # A killed worker awaiting reaping still answers kill(pid, 0); if it
             # is reported as alive the GPU-faulted task waits for its timeout.
             self.assertTrue(tuner._task_worker_exited([proc.pid], 0))
+            with _process_owner.pidfd_unavailable():
+                self.assertTrue(tuner._task_worker_exited([proc.pid], 0))
         finally:
             proc.wait()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "/proc is Linux only")
+    def test_unreliable_proc_state_does_not_report_worker_exit(self):
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        _process_owner.assert_conservative_proc_fallback(
+            self, lambda pid: not tuner._task_worker_exited([pid], 0)
+        )
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "pthread_exit is Linux only")
+    def test_zombie_leader_with_live_threads_has_not_exited(self):
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        baton_path = (
+            pathlib.Path(__file__).resolve().parents[2]
+            / "aiter"
+            / "jit"
+            / "utils"
+            / "file_baton.py"
+        )
+        with _process_owner.live_thread_group_leader(baton_path) as owner:
+            self.assertFalse(tuner._task_worker_exited([owner.pid], 0))
+            with _process_owner.pidfd_unavailable():
+                self.assertFalse(tuner._task_worker_exited([owner.pid], 0))
+            self.assertTrue(owner.lock_path.exists())
+            owner.wait_for_heartbeat()
 
     def test_worker_pid_recorded_when_task_starts(self):
         tuner = importlib.import_module("aiter.utility.mp_tuner")

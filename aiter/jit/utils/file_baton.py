@@ -108,28 +108,57 @@ class FileBaton:
         return int(lines[0].strip()), lines[1].strip()
 
     @staticmethod
-    def _is_zombie(pid):
-        """True if ``pid`` has already exited but was never reaped.
+    def _process_exited(pid):
+        """Return True only after the whole thread group has exited.
 
-        A zombie stays in the process table and still answers ``os.kill(pid, 0)``
-        with success, so without this check a lock left by a killed builder
-        would never be considered stale and waiters would spin forever. Only
-        Linux exposes the process state; elsewhere the kill probe decides.
+        A zombie thread-group leader can leave live worker threads behind, so
+        its Z/X state alone does not prove that the lock owner is gone. pidfd
+        becomes readable only when the process (all threads) exits. If pidfd is
+        unavailable, accept only a fully parsed, single-threaded Z/X entry.
+        Unknown or unreadable process state means "still alive".
         """
         if not sys.platform.startswith("linux"):
             return False
+        pidfd_open = getattr(os, "pidfd_open", None)
+        if pidfd_open is not None:
+            try:
+                pidfd = pidfd_open(pid, 0)
+            except OSError:
+                pass
+            else:
+                try:
+                    import select
+
+                    readable, _, _ = select.select([pidfd], [], [], 0)
+                    # A successful poll is authoritative: not readable means
+                    # the thread group is still alive.
+                    return bool(readable)
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    try:
+                        os.close(pidfd)
+                    except OSError:
+                        pass
         try:
             with open(f"/proc/{pid}/stat", "rb") as f:
                 data = f.read()
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
+        except OSError:
             return False
-        # "<pid> (<comm>) <state> ..." — the comm field is parenthesised and
-        # may itself contain spaces or ')', so slice between the outer parens.
+        # "<pid> (<comm>) <state> ..." — comm may contain spaces or ')'.
+        if not data.startswith(f"{pid} (".encode()):
+            return False
         rparen = data.rfind(b")")
         if rparen < 0:
             return False
-        rest = data[rparen + 1 :].split()
-        return bool(rest) and rest[0] in (b"Z", b"X")
+        fields = data[rparen + 1 :].split()
+        if len(fields) < 18 or fields[0] not in (b"Z", b"X"):
+            return False
+        try:
+            # field 20: number of threads, including live workers.
+            return int(fields[17]) == 1
+        except ValueError:
+            return False
 
     @staticmethod
     def _pid_alive(pid):
@@ -171,10 +200,10 @@ class FileBaton:
             return False
         except PermissionError:
             # Exists but owned by another user; /proc still reports its state.
-            return not FileBaton._is_zombie(pid)
+            return not FileBaton._process_exited(pid)
         # Success only proves the pid is taken: a zombie answers the probe but
         # has already exited and can never release the lock.
-        return not FileBaton._is_zombie(pid)
+        return not FileBaton._process_exited(pid)
 
     def _is_stale(self):
         """A lock is stale if its recorded holder is dead, or if it carries no

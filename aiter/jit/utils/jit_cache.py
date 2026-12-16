@@ -72,33 +72,60 @@ def _posix_path(path):
     return path.replace("\\", "/") if IS_WINDOWS else path
 
 
-def _is_zombie(pid):
-    """True if ``pid`` has already exited but was never reaped.
+def _process_exited(pid):
+    """Return True only after the whole thread group has exited.
 
-    A zombie stays in the process table and still answers ``os.kill(pid, 0)``
-    with success, so an incompletely published staging tree or a transaction
-    directory left by a killed builder would look owned by a live process and
-    never be reclaimed. Only Linux exposes the process state; elsewhere the
-    kill probe decides.
+    A zombie thread-group leader can leave live worker threads behind, so its
+    Z/X state alone does not prove that the codegen owner is gone. pidfd becomes
+    readable only when the process (all threads) exits. If pidfd is unavailable,
+    accept only a fully parsed, single-threaded Z/X entry. Unknown state means
+    "still alive".
 
-    Keep this in sync with ``FileBaton._is_zombie``: the two probes must agree
-    on liveness, otherwise whichever path kept the plain ``os.kill`` check
-    still hangs on a crashed peer.
+    Keep this in sync with ``FileBaton._process_exited``: the probes must agree
+    on liveness, otherwise one path can reclaim work still owned by another.
     """
     if not sys.platform.startswith("linux"):
         return False
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if pidfd_open is not None:
+        try:
+            pidfd = pidfd_open(pid, 0)
+        except OSError:
+            pass
+        else:
+            try:
+                import select
+
+                readable, _, _ = select.select([pidfd], [], [], 0)
+                # A successful poll is authoritative: not readable means the
+                # thread group is still alive.
+                return bool(readable)
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    os.close(pidfd)
+                except OSError:
+                    pass
     try:
         with open(f"/proc/{pid}/stat", "rb") as f:
             data = f.read()
-    except (FileNotFoundError, ProcessLookupError, PermissionError):
+    except OSError:
         return False
-    # "<pid> (<comm>) <state> ..." — the comm field is parenthesised and may
-    # itself contain spaces or ')', so slice between the outer parens.
+    # "<pid> (<comm>) <state> ..." — comm may contain spaces or ')'.
+    if not data.startswith(f"{pid} (".encode()):
+        return False
     rparen = data.rfind(b")")
     if rparen < 0:
         return False
-    rest = data[rparen + 1 :].split()
-    return bool(rest) and rest[0] in (b"Z", b"X")
+    fields = data[rparen + 1 :].split()
+    if len(fields) < 18 or fields[0] not in (b"Z", b"X"):
+        return False
+    try:
+        # field 20: number of threads, including live workers.
+        return int(fields[17]) == 1
+    except ValueError:
+        return False
 
 
 def _pid_alive(pid):
@@ -106,7 +133,7 @@ def _pid_alive(pid):
 
     Kept self-contained rather than shared with file_baton: this module is
     also loaded straight from its path, without its directory on sys.path.
-    Its zombie handling therefore has to stay in sync with
+    Its whole-process-exit handling therefore has to stay in sync with
     ``FileBaton._pid_alive`` by hand.
     """
     if IS_WINDOWS:
@@ -143,10 +170,10 @@ def _pid_alive(pid):
         return False
     except PermissionError:
         # Exists but owned by another user; /proc still reports its state.
-        return not _is_zombie(pid)
+        return not _process_exited(pid)
     # Success only proves the pid is taken: a zombie answers the probe but has
     # already exited and can never finish the codegen it marked as active.
-    return not _is_zombie(pid)
+    return not _process_exited(pid)
 
 
 def _remove_path(path):

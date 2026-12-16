@@ -27,6 +27,12 @@ from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
+try:
+    from tests import _process_owner
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tests import _process_owner
+
 JIT_CACHE_PATH = (
     Path(__file__).resolve().parents[1] / "aiter" / "jit" / "utils" / "jit_cache.py"
 )
@@ -793,6 +799,8 @@ class TestJitCacheRecovery(unittest.TestCase):
             marker = os.path.join(self.staging_dir, jit_cache.CODEGEN_INCOMPLETE_MARKER)
             _write(marker, f"{zombie.proc.pid}\n{socket.gethostname()}\ntoken\n")
             self.assertFalse(jit_cache._pid_alive(zombie.proc.pid))
+            with _process_owner.pidfd_unavailable():
+                self.assertFalse(jit_cache._pid_alive(zombie.proc.pid))
             self.assertFalse(jit_cache._marker_owner_is_active(marker))
             # A killed builder must not block the next build of this module
             # with "blob code generation is already active".
@@ -806,6 +814,29 @@ class TestJitCacheRecovery(unittest.TestCase):
             self.assertEqual(_transaction_artifacts(self.op_dir), [])
         finally:
             zombie.reap()
+
+    @unittest.skipUnless(_IS_LINUX, "/proc is Linux only")
+    def test_unreliable_proc_state_keeps_codegen_owner_active(self):
+        _process_owner.assert_conservative_proc_fallback(self, jit_cache._pid_alive)
+
+    @unittest.skipUnless(_IS_LINUX, "/proc and pthread_exit are Linux only")
+    def test_zombie_leader_with_live_threads_remains_active(self):
+        baton_path = JIT_CACHE_PATH.with_name("file_baton.py")
+        with _process_owner.live_thread_group_leader(baton_path) as owner:
+            marker = os.path.join(self.staging_dir, jit_cache.CODEGEN_INCOMPLETE_MARKER)
+            _write(marker, f"{owner.pid}\n{socket.gethostname()}\ntoken\n")
+            self.assertTrue(jit_cache._pid_alive(owner.pid))
+            self.assertTrue(jit_cache._marker_owner_is_active(marker))
+            with self.assertRaisesRegex(RuntimeError, "already active"):
+                jit_cache.stage_blob_sources(
+                    self.generator, self.op_dir, sys.executable
+                )
+            self.assertTrue(os.path.exists(marker))
+            with _process_owner.pidfd_unavailable():
+                self.assertTrue(jit_cache._pid_alive(owner.pid))
+                self.assertTrue(jit_cache._marker_owner_is_active(marker))
+            self.assertTrue(os.path.exists(owner.lock_path))
+            owner.wait_for_heartbeat()
 
     def test_abrupt_restore_owner_exit_is_recovered_and_reclaimed(self):
         worker = """import importlib.util
