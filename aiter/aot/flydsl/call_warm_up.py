@@ -665,21 +665,33 @@ def _activate() -> bool:
 
 # Replays of one entry's signatures a process starts at most (those found
 # stamped do not count): far more means a parameter follows M without being
-# declared a token one.
+# declared a token one. MAX_REPLAYS_ENV overrides it, read at each replay; 0
+# (or less) lifts it, for a sweep whose calls differ in more than M.
+MAX_REPLAYS_ENV = "AITER_FLYDSL_AOT_MAX_REPLAYS"
 _MAX_REPLAYS = 64
 _replays_started: Counter = Counter()
 
 
+def _max_replays() -> int:
+    raw = os.environ.get(MAX_REPLAYS_ENV, "").strip()
+    try:
+        return int(raw) if raw else _MAX_REPLAYS
+    except ValueError:
+        return _MAX_REPLAYS
+
+
 def _may_replay(signature: CallSignature) -> bool:
     name = signature.entry
-    if _replays_started[name] < _MAX_REPLAYS:
+    cap = _max_replays()
+    if cap <= 0 or _replays_started[name] < cap:
         _replays_started[name] += 1
         return True
     if _first("capped", name):
         logger.warning(
-            f"FlyDSL AOT warm-up: {_MAX_REPLAYS} replays of {name} calls; "
+            f"FlyDSL AOT warm-up: {cap} replays of {name} calls; "
             f"further ones are not warmed up. A parameter may follow the "
-            f"token count undeclared: {signature.describe()}"
+            f"token count undeclared ({MAX_REPLAYS_ENV}=0 lifts the cap): "
+            f"{signature.describe()}"
         )
     return False
 

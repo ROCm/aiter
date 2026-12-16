@@ -979,9 +979,8 @@ def test_a_whole_graph_moe_without_tokens_answers_the_caller_s_output(given):
 
     output = torch.empty(0, 8, dtype=torch.bfloat16) if given else None
     run = SimpleNamespace(
-        c=Call(output=output),
+        c=Call(hidden_states=torch.empty(0, 8, dtype=torch.bfloat16), output=output),
         metadata=SimpleNamespace(full_impl=object()),
-        token_num=0,
         values={},
         dtype=torch.bfloat16,
         device="cpu",
@@ -1123,6 +1122,28 @@ def test_only_replays_started_count_toward_an_entry_s_cap(monkeypatch):
         aot_warm_up.WARMED_UP,
         aot_warm_up.SKIPPED,
     ]
+
+
+@pytest.mark.parametrize("value, replayed", [("1", 1), ("0", 4), ("-1", 4), ("x", 2)])
+def test_the_replay_cap_follows_its_variable(monkeypatch, value, replayed):
+    """AITER_FLYDSL_AOT_MAX_REPLAYS sets the cap at each replay; 0 or less
+    lifts it (a run-only sweep), a value that is no number keeps the default."""
+    from collections import Counter
+
+    from aiter.aot.flydsl import aot_warm_up, call_warm_up
+    from aiter.aot.flydsl.call_signature import CallSignature
+
+    monkeypatch.setattr(call_warm_up, "_MAX_REPLAYS", 2)
+    monkeypatch.setattr(call_warm_up, "_replays_started", Counter())
+    monkeypatch.setattr(call_warm_up, "_logged", set())
+    monkeypatch.setenv(call_warm_up.MAX_REPLAYS_ENV, value)
+    monkeypatch.setattr(call_warm_up, "_pending", lambda sig: ("s", "gfx950", 256))
+    monkeypatch.setattr(call_warm_up, "_replay", lambda *a: aot_warm_up.WARMED_UP)
+    outcomes = [
+        call_warm_up._warm_up(CallSignature("e", "m", (("k", i),), 8, (), 16))[0]
+        for i in range(4)
+    ]
+    assert outcomes.count(aot_warm_up.WARMED_UP) == replayed
 
 
 def test_a_dead_naming_worker_fails_each_m_of_its_batch(monkeypatch):

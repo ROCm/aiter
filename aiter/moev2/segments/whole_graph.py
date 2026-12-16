@@ -222,7 +222,7 @@ class WholeGraph(Segment):
         metadata = run.metadata
         if metadata.full_impl is None:
             raise NotImplementedError(f"{self.name}: no whole-graph implementation")
-        if run.token_num == 0:
+        if c["hidden_states"].shape[0] == 0:
             # No tokens (an idle data-parallel rank's dummy step): the lookup
             # rounds 0 up to the 1-token row, whose whole-graph kernels plan for
             # at least one token, so answer here as legacy _fused_moe_impl does:

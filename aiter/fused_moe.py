@@ -1022,7 +1022,12 @@ def fused_moe_(
             combine_quant_bits=int(ep_combine_quant),
         )
     # Inside fused_moe (or with the warm-up off) the entry wrapper is skipped.
-    impl = _fused_moe_impl if nested_frame_needed() else _fused_moe_impl.__wrapped__
+    # getattr: a test may monkeypatch _fused_moe_impl with a plain function.
+    impl = (
+        _fused_moe_impl
+        if nested_frame_needed()
+        else getattr(_fused_moe_impl, "__wrapped__", _fused_moe_impl)
+    )
     return impl(
         hidden_states=hidden_states,
         w1=w1,
