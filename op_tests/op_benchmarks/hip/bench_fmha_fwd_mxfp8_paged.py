@@ -15,7 +15,8 @@ GPU, head dim 64, softmax scale 0.125, causal with Q at the tail of the KV
 sequence (chunked prefill of up to 16384 tokens over a long prefix), full causal
 or a 2048-token sliding window (window_left = 2047).
 Use ``--shapes packed`` for single-request TP4 chunks with token-major Q,
-device KV lengths and cu_seqlens_q, including SWA scheduling boundaries.
+device KV lengths and cu_seqlens_q, including SWA scheduling boundaries and
+Full chunks with a second grid of 64-row tiles. Timings include both grids.
 Above ``--ref-max``, packed rows report sampled FP64 errors (first, tile
 boundaries and final query); all output elements are checked for finiteness.
 For packed first prefills, ASM is checked against the FP8-rounded probabilities
@@ -236,7 +237,16 @@ def build_shapes(groups):
             (3585, 19970),
             (12287, 28671),
             (4095, 4095),
+            (4097, 98334),
+            (4334, 4334),
+            (4334, 96256),
+            (4352, 98334),
+            (4609, 98334),
             (7168, 7168),
+            (8193, 98334),
+            (8430, 98334),
+            (8449, 98334),
+            (8705, 98334),
             (15872, 15872),
         ):
             out.append(
@@ -729,6 +739,7 @@ def environment():
     for co in (
         "fmha_fwd_fp8_d64_page256_hm_causal.co",
         "fmha_fwd_fp8_d64_page256_hm_causal_tq128.co",
+        "fmha_fwd_fp8_d64_page256_hm_causal_mid64.co",
         "fmha_fwd_fp8_d64_page256_hm_causal_sk.co",
     ):
         p = os.path.join(co_dir, co)
@@ -869,6 +880,9 @@ def _bench_shape(s, cfgs, args, cus, flush, wr):
     elif s.group == "packed":
         last = s.seqlen_q - 1
         rows = {0, 127, 128, 255, 256, 4095, last // 256 * 256, last - 1, last}
+        if s.window_left < 0:
+            middle = last // 512 * 256
+            rows.update(middle + i for i in (-1, 0, 63, 64, 255, 256, 511, 512))
         sample = torch.tensor(
             sorted(i for i in rows if 0 <= i <= last),
             device="cuda",

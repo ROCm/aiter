@@ -3,4 +3,5 @@ mxfp8bf16,128,128,0,0,256,0,MXFP8_FMHA_FWD_D128_1TG_4W_64mx4_128nx1_KERNEL_FUNC,
 mxfp8bf16,128,128,1,0,256,0,MXFP8_FMHA_FWD_D128_1TG_4W_64mx4_128nx1_CAUSAL_KERNEL_FUNC,fmha_fwd_mxfp8_d128_causal.co
 fp8bf16,64,64,1,256,256,0,fmha_fwd_fp8_d64_page256_hm_causal,fmha_fwd_fp8_d64_page256_hm_causal.co
 fp8bf16,64,64,1,256,128,0,fmha_fwd_fp8_d64_page256_hm_causal_tq128,fmha_fwd_fp8_d64_page256_hm_causal_tq128.co
+fp8bf16,64,64,1,256,64,0,fmha_fwd_fp8_d64_page256_hm_causal_mid64,fmha_fwd_fp8_d64_page256_hm_causal_mid64.co
 fp8bf16,64,64,1,256,256,1,fmha_fwd_fp8_d64_page256_hm_causal_sk,fmha_fwd_fp8_d64_page256_hm_causal_sk.co

@@ -785,6 +785,8 @@ PAGED_VARLEN_Q_CASES = [
     # Partial round with an unpaired center tile, at the prefix limit.
     (32, 4, -1, "3073:7169"),
     (32, 4, -1, "3585:19969"),
+    # Two 256-row tiles between the outer pairs, last row on a partial KV page.
+    (32, 4, -1, "4353:5000"),
     # first prefills (q == kv), 1-token chunks and windows below 64
     (32, 4, -1, "1:1 256:256 1000:1000 17:5017 1:300"),
     (128, 16, -1, "700:700 1:1 300:2348"),
@@ -796,7 +798,7 @@ PAGED_VARLEN_Q_CASES = [
 
 @benchmark()
 def test_fmha_fwd_mxfp8_paged_varlen_q(nheads, nheads_k, window_left, seqs):
-    """One launch over sequences with different Q and KV lengths (cu_seqlens_q)."""
+    """Packed sequences with different Q and KV lengths (cu_seqlens_q)."""
     lens = [tuple(map(int, s.split(":"))) for s in seqs.split()]
     q_lens, kv_lens = [q for q, _ in lens], [kv for _, kv in lens]
     batch = len(lens)
@@ -904,6 +906,23 @@ def test_fmha_fwd_mxfp8_paged_varlen_q(nheads, nheads_k, window_left, seqs):
             out.view(batch, sq, nheads, 64).reshape(-1).view(torch.int16),
         )
         assert torch.equal(lse_u, lse.view(nheads, batch, sq).permute(1, 0, 2))
+
+    if batch == 1 and window_left == -1 and q_lens[0] > 4096:
+        # Shrink Q and KV together: the retained rows have identical causal
+        # positions. Replay with zero, one and two middle tiles on the same grid.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            _, lse_g = call(out_r)
+        for active in (4096, 4097, q_lens[0]):
+            cu_seqlens_q[1] = active
+            seqlens_k[0] = kv_lens[0] - q_lens[0] + active
+            out_r.fill_(float("nan"))
+            lse_g.fill_(float("nan"))
+            graph.replay()
+            assert torch.equal(out_r[:active], out[:active])
+            assert torch.equal(lse_g[:, :active], lse[:, :active])
+            assert torch.isnan(out_r[active:]).all()
+            assert torch.isnan(lse_g[:, active:]).all()
 
     _, us = run_perftest(call, torch.empty_like(out))
 
@@ -1209,7 +1228,7 @@ PAGED_CI_CASES = [
     *PAGED_SPLIT_KV_CASES[-4:],
     *PAGED_SHORT_ROW_CASES,
 ]
-PAGED_VARLEN_Q_CI_CASES = [PAGED_VARLEN_Q_CASES[2], *PAGED_VARLEN_Q_CASES[-5:]]
+PAGED_VARLEN_Q_CI_CASES = [PAGED_VARLEN_Q_CASES[2], *PAGED_VARLEN_Q_CASES[-6:]]
 
 
 @_requires_gfx1250

@@ -329,7 +329,8 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
 // The kernarg extends the dense one above. Per-tensor descales are folded into
 // `scalar` (q * k * softmax) and `value_scale`; the paged objects read no E8M0
 // scale buffer, so the three scale pointers are null. base.kv_seq_len is
-// max_seqlen_k and base.q_seq_len is the Q length (varlen: max_seqlen_q).
+// max_seqlen_k and base.q_seq_len is the Q length (varlen: grid extent;
+// the kernel reads the actual length from cu_seqlens_q before masking).
 // ===========================================================================
 #pragma pack(push, 1)
 struct KernelArgsPaged
@@ -369,10 +370,13 @@ constexpr int64_t kKvHeadBytes = kPagedPageSize * kPagedHeadDim; // one (page, K
 // launch, workgroup x runs Q tiles x, x + S, ... The split-KV object instead
 // splits the U KV units (2 blocks each, from the window start) of every
 // (head, batch) over min(S, U) of its S workgroups; the others exit, and the
-// scratch-slot layout keeps the launch S.
+// scratch-slot layout keeps the launch S. The packed mid64 object instead
+// takes its first 64-row Q tile in bits [31:16] and never splits KV.
 constexpr int32_t kOptUnpaired = 1;
 constexpr int32_t kOptVarlenQ = 4;
 constexpr int32_t kOptMultiPassShift = 16;
+constexpr int32_t kOptFirstTileShift = 16;
+constexpr int32_t kMiddleTileQ = 64;
 // Split-KV workspace: per (head, batch) and slot, a 32 KiB bf16 O partial (0xA8)
 // and a 1 KiB LSE partial (0xB0) after a fixed 256 KiB region of arrival
 // counters, one 128 B line per Q tile for up to 2048 (head, batch, tile)s. When
@@ -674,6 +678,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     // at least three workgroup rounds. Varlen Q launches one workgroup per tile of
     // the longest sequence (workgroups past a sequence's tiles exit). Pair
     // sliding windows by default and balance causal work on Muse TP4 below.
+    // A second grid can cover the middle of a partial round without splitting KV.
     const uint64_t cus   = get_num_cu_func();
     const uint64_t pairs = checked_mul_u64(q_heads, batch_u, "workgroups");
     auto rounds          = [&](uint64_t tiles) { return ceil_div_u64(tiles * pairs, cus); };
@@ -707,6 +712,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     const int tile_q       = small_tiles ? 128 : 256;
     const uint64_t tiles   = small_tiles ? t128 : t256;
     uint64_t gdx           = tiles;
+    uint64_t middle_gdx    = 0;
     int32_t opt            = kOptUnpaired;
     if(split_kv_on)
     {
@@ -731,7 +737,17 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                                ((q_len == 16384 && max_seqlen_k <= 131072) ||
                                 (q_len <= 12288 && prefix_bound <= 16384 && tail_tiles >= 15) ||
                                 (prefix_bound <= 4096 && tail_tiles >= 12));
-        if(!small_tiles && tiles >= 2 && ((window_size > 0 && !unpair_tail) || pair_full))
+        // For 17/18 or 33/34 tiles, pair complete rounds from the outside in.
+        // The remaining 1..2 tiles get 4..8 independent 64-row groups per head
+        // instead of leaving most CUs idle for an entire 256-row round.
+        if(muse_tp4 && window_size == 0 && !small_tiles && tiles > 16 && tiles <= 34 &&
+           tail_tiles <= 2 && max_seqlen_k <= 131072)
+        {
+            gdx        = (tiles - tail_tiles) / 2;
+            middle_gdx = tail_tiles * (tile_q / kMiddleTileQ);
+            opt        = kOptVarlenQ;
+        }
+        else if(!small_tiles && tiles >= 2 && ((window_size > 0 && !unpair_tail) || pair_full))
         {
             gdx = ceil_div_u64(tiles, 2);
             opt = kOptVarlenQ; // paired: tile x and tiles_b - 1 - x of its sequence
@@ -811,20 +827,45 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     args.batch_order   = i32_ptr(batch_order);
 
     static SynchronizedCache<std::string_view, AiterAsmKernel> impl_ptr_map;
-    const auto& cfg     = cfg_map->at(kernel_key);
-    const char* name    = cfg.knl_name.c_str();
-    const char* co_name = cfg.co_name.c_str();
-    AiterAsmKernel* impl_ptr =
-        &impl_ptr_map.get_or_create(name, [&]() { return AiterAsmKernel(name, co_name); });
+    auto load = [&](const std::string& key) -> AiterAsmKernel& {
+        const auto& cfg = cfg_map->at(key);
+        return impl_ptr_map.get_or_create(cfg.knl_name, [&]() {
+            return AiterAsmKernel(cfg.knl_name.c_str(), cfg.co_name.c_str());
+        });
+    };
+    auto launch = [&](AiterAsmKernel& kernel, uint64_t grid_x) {
+        size_t arg_size = sizeof(args);
+        kernel.launch_kernel({&args,
+                              &arg_size,
+                              checked_i32(grid_x, "grid.x"),
+                              static_cast<int>(q_heads),
+                              static_cast<int>(batch),
+                              128,
+                              1,
+                              1,
+                              stream});
+    };
+    auto& impl = load(kernel_key);
+    if(middle_gdx == 0)
+    {
+        launch(impl, gdx);
+        return;
+    }
 
-    size_t arg_size = sizeof(args);
-    impl_ptr->launch_kernel({&args,
-                             &arg_size,
-                             checked_i32(gdx, "grid.x"),
-                             static_cast<int>(q_heads),
-                             static_cast<int>(batch),
-                             128,
-                             1,
-                             1,
-                             stream});
+    const auto middle_key = find_kernel_fmha_fwd_mxfp8_paged(kMiddleTileQ, 0, arch_id, cfg_map);
+    AITER_CHECK(!middle_key.empty(), "fmha_fwd_mxfp8_paged_asm: no mid64 kernel for arch=", arch_id);
+    auto& middle = load(middle_key);
+
+    // XCD remapping needs the paired grid's extent. Both kernels still see
+    // the full device-side q_b and KV length, including on shorter replays.
+    const int32_t rows_per_side = checked_i32(gdx * tile_q, "paired Q rows per side");
+    a.q_seq_len = 2 * rows_per_side;
+    launch(impl, gdx);
+
+    // With T = ceil(q_b / 256), mid64 covers [gdx, T - gdx) in 256-row
+    // tiles. It exits on an empty interval; no pointer or causal offset moves.
+    a.q_seq_len   = static_cast<int32_t>(q_len);
+    a.stride_q_tg = checked_i32(kMiddleTileQ * q_seq_stride, "middle Q tile stride");
+    a.opt = kOptVarlenQ | kOptUnpaired | ((rows_per_side / kMiddleTileQ) << kOptFirstTileShift);
+    launch(middle, middle_gdx);
 }
