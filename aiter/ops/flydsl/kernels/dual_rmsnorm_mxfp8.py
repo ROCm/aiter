@@ -5,6 +5,7 @@ from functools import cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import range_constexpr
+from flydsl.expr.typing import T
 
 
 def _partial(values):
@@ -50,12 +51,24 @@ def build_dual_norm(device, query_width, key_width, query_stride, key_stride):
         partials = fx.SharedAllocator().allocate(Scratch).sums.peek().view(fx.make_layout(8, 1))
         active = thread < query_width // queries_per_thread
         start = active.select(thread * queries_per_thread, fx.Int32(0))
+        query_values = fx.add_offset(fx.get_iter(query), row * query_stride + start).load(
+            T.vec(queries_per_thread, T.bf16)
+        )
+        query_weights = fx.add_offset(fx.get_iter(query_weight), start).load(
+            T.vec(queries_per_thread, T.bf16)
+        )
+        key_values = fx.add_offset(
+            fx.get_iter(key), row * key_stride + thread * keys_per_thread
+        ).load(T.vec(keys_per_thread, T.bf16))
+        key_weights = fx.add_offset(fx.get_iter(key_weight), thread * keys_per_thread).load(
+            T.vec(keys_per_thread, T.bf16)
+        )
         queries, keys = [], []
         for index in range_constexpr(queries_per_thread):
-            value = query[row, start + index].to(fx.Float32)
+            value = query_values[index].to(fx.Float32)
             queries.append(active.select(value, fx.Float32(0.0)))
         for index in range_constexpr(keys_per_thread):
-            keys.append(key[row, thread * keys_per_thread + index].to(fx.Float32))
+            keys.append(key_values[index].to(fx.Float32))
         query_sum = _partial(queries)
         key_sum = _partial(keys)
         if thread % 32 == 0:
@@ -67,7 +80,7 @@ def build_dual_norm(device, query_width, key_width, query_stride, key_stride):
         if active:
             peak = floor
             for index in range_constexpr(queries_per_thread):
-                queries[index] = queries[index] * query_norm * query_weight[start + index].to(fx.Float32)
+                queries[index] = queries[index] * query_norm * query_weights[index].to(fx.Float32)
                 peak = fx.maxnumf(peak, fx.absf(queries[index]))
             for stage in range_constexpr(lanes_per_group.bit_length() - 1):
                 peak = fx.maxnumf(peak, peak.shuffle_xor(1 << stage, 32))
@@ -82,7 +95,7 @@ def build_dual_norm(device, query_width, key_width, query_stride, key_stride):
                 scales[row, thread // lanes_per_group] = scale.to(fx.Uint8)
         for group in range_constexpr(keys_per_thread):
             column = thread * keys_per_thread + group
-            value = keys[group] * key_norm * key_weight[column].to(fx.Float32)
+            value = keys[group] * key_norm * key_weights[group].to(fx.Float32)
             bits = value.bitcast(fx.Int32)
             rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
             normalized[row, column] = rounded.bitcast(fx.Float32).to(fx.BFloat16)
