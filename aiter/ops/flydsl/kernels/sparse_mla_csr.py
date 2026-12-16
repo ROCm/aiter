@@ -69,6 +69,29 @@ def build_sparse_mla(device, width, splits):
                 partials[token, head, split, width] = fx.Float32(result[count])
                 partials[token, head, split, width + 1] = fx.Float32(result[count + 1])
 
+    sparse_mla_merge = build_sparse_merge(width, splits)
+
+    @flyc.jit
+    def launch(
+        query: fx.Tensor, prefix: fx.Tensor, prefix_ids: fx.Tensor,
+        prefix_ptr: fx.Tensor, extend: fx.Tensor, extend_ids: fx.Tensor,
+        extend_ptr: fx.Tensor, sink: fx.Tensor, output: fx.Tensor,
+        scale: fx.Float32, tokens: fx.Int32, heads: fx.Int32, partials: fx.Tensor, stream: fx.Stream,
+    ):
+        sparse_mla_csr(
+            query, prefix, prefix_ids, prefix_ptr, extend, extend_ids,
+            extend_ptr, sink, output, scale, partials,
+        ).launch(grid=(tokens, heads, splits), block=(32, 1, 1), stream=stream)
+        if fx.const_expr(splits > 1):
+            sparse_mla_merge(partials, output).launch(
+                grid=(tokens, heads, 1), block=(256, 1, 1), stream=stream
+            )
+
+    return launch
+
+
+def build_sparse_merge(width, splits):
+    """Combine partial softmax numerators and denominators in FP32."""
     @flyc.kernel
     def sparse_mla_merge(partials: fx.Tensor, output: fx.Tensor):
         token = fx.block_idx.x
@@ -90,20 +113,4 @@ def build_sparse_mla(device, width, splits):
                 value = value + weights[split] * partials[token, head, split, column]
             output[token, head, column] = (value / denominator).to(fx.BFloat16)
 
-    @flyc.jit
-    def launch(
-        query: fx.Tensor, prefix: fx.Tensor, prefix_ids: fx.Tensor,
-        prefix_ptr: fx.Tensor, extend: fx.Tensor, extend_ids: fx.Tensor,
-        extend_ptr: fx.Tensor, sink: fx.Tensor, output: fx.Tensor,
-        scale: fx.Float32, tokens: fx.Int32, heads: fx.Int32, partials: fx.Tensor, stream: fx.Stream,
-    ):
-        sparse_mla_csr(
-            query, prefix, prefix_ids, prefix_ptr, extend, extend_ids,
-            extend_ptr, sink, output, scale, partials,
-        ).launch(grid=(tokens, heads, splits), block=(32, 1, 1), stream=stream)
-        if fx.const_expr(splits > 1):
-            sparse_mla_merge(partials, output).launch(
-                grid=(tokens, heads, 1), block=(256, 1, 1), stream=stream
-            )
-
-    return launch
+    return sparse_mla_merge

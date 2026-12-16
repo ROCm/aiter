@@ -7,6 +7,8 @@ import flydsl.expr as fx
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 
+from .sparse_mla_csr import build_sparse_merge
+
 
 def _registers(vector, size, dtype):
     result = fx.make_rmem_tensor(size, dtype)
@@ -21,11 +23,12 @@ def _pair(buffer, offset):
 
 
 @cache
-def build_tiled_sparse_mla(device, width, heads, waves):
+def build_tiled_sparse_mla(device, width, heads, waves, splits):
     """Share a tile of KV rows across the heads assigned to the workgroup."""
     pitch = width + 8
     elements = pitch * 32
     chunks = width // 16
+    merge = build_sparse_merge(width, splits)
 
     @fx.struct
     class Scratch:
@@ -37,8 +40,10 @@ def build_tiled_sparse_mla(device, width, heads, waves):
         query: fx.Tensor, prefix: fx.Tensor, prefix_ids: fx.Tensor,
         prefix_ptr: fx.Tensor, extend: fx.Tensor, extend_ids: fx.Tensor,
         extend_ptr: fx.Tensor, sink: fx.Tensor, output: fx.Tensor, scale: fx.Float32,
+        partials: fx.Tensor,
     ):
         token = fx.block_idx.x
+        split = fx.block_idx.z
         thread = fx.thread_idx.x
         lane = thread % 32
         half = lane // 16
@@ -49,14 +54,15 @@ def build_tiled_sparse_mla(device, width, heads, waves):
         atom = fx.make_mma_atom(fx.rocdl.WMMA(16, 16, 32, fx.BFloat16, fx.Float32))
         base = (token * heads + head) * width + half * 8
         results = [fx.Vector.filled(8, 0.0, fx.Float32).ir_value() for chunk in range_constexpr(chunks)]
-        results += [sink[head].ir_value(), fx.Float32(1.0).ir_value()]
+        initial = (split == 0).select(fx.Float32(1.0), fx.Float32(0.0))
+        results += [sink[head].ir_value(), initial.ir_value()]
         for source in range_constexpr(2):
             pool = (prefix, extend)[source]
             indices = (prefix_ids, extend_ids)[source]
             pointers = (prefix_ptr, extend_ptr)[source]
-            start = pointers[token]
+            start = pointers[token] + split * 32
             stop = pointers[token + 1]
-            for position, state in range(start, stop, fx.Int32(32), init=results):
+            for position, state in range(start, stop, fx.Int32(32 * splits), init=results):
                 offset = fx.Int32(position) + lane
                 slot = indices[(offset < stop).select(offset, start)]
                 live = (offset < stop) & (slot >= 0)
@@ -108,21 +114,31 @@ def build_tiled_sparse_mla(device, width, heads, waves):
                     fx.gemm(atom, accum, values, weights, accum)
                     updated.append(accum.load().ir_value())
                 results = yield updated + [peak.ir_value(), total.ir_value()]
-        inverse = fx.Float32(1.0) / fx.Float32(results[chunks + 1])
-        for chunk in range_constexpr(chunks):
-            normalized = fx.Vector(results[chunk]) * inverse
-            fx.add_offset(fx.get_iter(output), base + chunk * 16).store(normalized.to(fx.BFloat16))
+        if fx.const_expr(splits == 1):
+            inverse = fx.Float32(1.0) / fx.Float32(results[chunks + 1])
+            for chunk in range_constexpr(chunks):
+                normalized = fx.Vector(results[chunk]) * inverse
+                fx.add_offset(fx.get_iter(output), base + chunk * 16).store(normalized.to(fx.BFloat16))
+        else:
+            target = ((token * heads + head) * splits + split) * (width + 4) + half * 8
+            for chunk in range_constexpr(chunks):
+                fx.add_offset(fx.get_iter(partials), target + chunk * 16).store(fx.Vector(results[chunk]))
+            if half == 0:
+                partials[token, head, split, width] = fx.Float32(results[chunks])
+                partials[token, head, split, width + 1] = fx.Float32(results[chunks + 1])
 
     @flyc.jit
     def launch(
         query: fx.Tensor, prefix: fx.Tensor, prefix_ids: fx.Tensor,
         prefix_ptr: fx.Tensor, extend: fx.Tensor, extend_ids: fx.Tensor,
         extend_ptr: fx.Tensor, sink: fx.Tensor, output: fx.Tensor,
-        scale: fx.Float32, tokens: fx.Int32, stream: fx.Stream,
+        scale: fx.Float32, tokens: fx.Int32, partials: fx.Tensor, stream: fx.Stream,
     ):
         sparse_mla_tile(
             query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-            sink, output, scale,
-        ).launch(grid=(tokens, heads // (16 * waves), 1), block=(32 * waves, 1, 1), stream=stream)
+            sink, output, scale, partials,
+        ).launch(grid=(tokens, heads // (16 * waves), splits), block=(32 * waves, 1, 1), stream=stream)
+        if fx.const_expr(splits > 1):
+            merge(partials, output).launch(grid=(tokens, heads, 1), block=(256, 1, 1), stream=stream)
 
     return launch
