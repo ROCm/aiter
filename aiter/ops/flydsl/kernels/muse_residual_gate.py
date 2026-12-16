@@ -92,6 +92,7 @@ def _fuse_row(
     streaming,
     gfx950_tiled=False,
     coeffs=None,
+    reload=False,
 ):
     tid = fx.thread_idx.x
     if fx.const_expr(gfx950_tiled):
@@ -119,8 +120,7 @@ def _fuse_row(
     branch_values = []
     branch_square = fx.Float32(0.0)
 
-    for chunk in range(vectors_per_thread):
-        col = (tid + chunk * block_size) * _VECTOR_WIDTH
+    def load_branch(chunk, col):
         y = _load_vector(branch + col, fx.BFloat16, streaming).to(fx.Float32)
         if fx.const_expr(weighted_post):
             if coeffs is None:
@@ -128,7 +128,15 @@ def _fuse_row(
             else:
                 weight = coeffs["post"][chunk]
             y = (y * weight.to(fx.Float32)).to(fx.BFloat16).to(fx.Float32)
-        branch_values.append(y)
+        return y
+
+    for chunk in range(vectors_per_thread):
+        col = (tid + chunk * block_size) * _VECTOR_WIDTH
+        y = load_branch(chunk, col)
+        # With reload, the LDS tiles hold the row, so later passes re-read it
+        # instead of keeping it live in VGPRs.
+        if fx.const_expr(not reload):
+            branch_values.append(y)
         if fx.const_expr(gfx950_tiled):
             stream_values.append(_load_vector(stream + col, fx.Float32, streaming))
         branch_square = branch_square + (y * y).reduce(fx.ReductionOp.ADD)
@@ -152,9 +160,14 @@ def _fuse_row(
             b = _load_vector(beta + col, fx.Float32, False)
         else:
             a, b = coeffs["alpha"][chunk], coeffs["beta"][chunk]
-        y = (branch_values[chunk] * post_inv).to(fx.BFloat16).to(fx.Float32)
+        if fx.const_expr(reload):
+            y = load_branch(chunk, col)
+        else:
+            y = branch_values[chunk]
+        y = (y * post_inv).to(fx.BFloat16).to(fx.Float32)
         mixed = a * x + b * y
-        residual_values.append(mixed)
+        if fx.const_expr(not reload):
+            residual_values.append(mixed)
         residual_square = residual_square + (mixed * mixed).reduce(fx.ReductionOp.ADD)
         if fx.const_expr(gfx950_tiled):
             buf_copy_store(
@@ -180,7 +193,11 @@ def _fuse_row(
         else:
             weight = coeffs["pre"][chunk]
         weight = weight.to(fx.Float32)
-        output = (residual_values[chunk] * pre_inv * weight).to(fx.BFloat16)
+        if fx.const_expr(reload):
+            mixed = _load_vector(residual + col, fx.Float32, False)
+        else:
+            mixed = residual_values[chunk]
+        output = (mixed * pre_inv * weight).to(fx.BFloat16)
         if fx.const_expr(gfx950_tiled):
             buf_copy_store(
                 normalized_buf, col // _VECTOR_WIDTH, output, fx.BFloat16, _VECTOR_WIDTH
@@ -266,6 +283,7 @@ def _muse_norm_gate_tdm(
     pre_eps: fx.Constexpr[float],
     weighted_post: fx.Constexpr[bool],
     prefetch_coeff: fx.Constexpr[bool],
+    reload: fx.Constexpr[bool],
 ):
     @fx.struct
     class TileStorage:
@@ -317,6 +335,7 @@ def _muse_norm_gate_tdm(
         weighted_post,
         False,
         coeffs=coeffs,
+        reload=reload,
     )
     fx.barrier()
     _tdm_move_row(residual, x, row, hidden, waves, True)
@@ -386,6 +405,7 @@ def _launch_tdm(
     pre_eps: fx.Constexpr[float],
     weighted_post: fx.Constexpr[bool],
     prefetch_coeff: fx.Constexpr[bool],
+    reload: fx.Constexpr[bool],
     gpu_stream: fx.Stream,
 ):
     _muse_norm_gate_tdm(
@@ -403,4 +423,5 @@ def _launch_tdm(
         pre_eps,
         weighted_post,
         prefetch_coeff,
+        reload,
     ).launch(grid=(n_rows, 1, 1), block=(block_size, 1, 1), stream=gpu_stream)

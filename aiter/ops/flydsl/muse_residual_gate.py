@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import math
+from functools import cache
 
 import flydsl.expr as fx
 import torch
@@ -29,6 +30,42 @@ from .kernels.tensor_shim import (
 )
 
 MUSE_RESIDUAL_GATE_ARCHS = ("gfx950", "gfx1250")
+
+
+@cache
+def _cu_count(index: int) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def _tdm_config(n_rows: int, device: torch.device) -> tuple[int, bool, bool]:
+    """Pick (block size, coefficient prefetch, LDS reload) for the TDM kernel.
+
+    Each row holds 48 KiB of LDS, so a CU fits at most 6 rows. Block 128 uses
+    178 VGPRs and fits 5. Block 64 that re-reads the row from LDS fits 6, but
+    each wave of workgroups runs slower. Use it only where it saves a wave.
+    gfx1250 sweeps (CUDA Graph) back every threshold below.
+    """
+    # More lanes per row reduce latency when there are few workgroups.
+    # Heuristic 64-row threshold, not from a recorded sweep.
+    if n_rows <= 64:
+        return _TDM_SMALL_BLOCK_SIZE, False, False
+    # Up to 1,024 rows every workgroup is resident at once and latency
+    # dominates, so prefetch the coefficients. Above that, the extra VGPRs push
+    # rows into a second wave of workgroups (1,025 rows +11%). vs. block 128
+    # without prefetch: 256 rows -11 to -14%, 512 -3 to -6%, 768 -6 to -9%,
+    # 1,024 -9 to -11%.
+    if n_rows <= 256:
+        return _TDM_SMALL_BLOCK_SIZE, True, False
+    if n_rows <= 1024:
+        return _TDM_PREFETCH_BLOCK_SIZE, True, False
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    cus = _cu_count(index)
+    # 256 CUs: 1,281-1,536 rows (one wave instead of two) -15 to -17%, and
+    # 2,561-3,072 rows (two instead of three) -5 to -6%. Past three waves the
+    # slower waves cost more than the saved one (8,192 rows +6%).
+    if n_rows <= 12 * cus and -(-n_rows // (6 * cus)) < -(-n_rows // (5 * cus)):
+        return _TDM_PREFETCH_BLOCK_SIZE, False, True
+    return _TDM_BLOCK_SIZE, False, False
 
 
 def _muse_residual_gate_fake(stream, branch, *args, **kwargs):
@@ -139,21 +176,7 @@ def flydsl_muse_residual_gate_rmsnorm(
         if backend == "tdm":
             if stream.data_ptr() % 128 or branch.data_ptr() % 128:
                 raise ValueError("the TDM backend requires 128-byte-aligned inputs")
-            # More lanes per row reduce latency when there are few workgroups.
-            # Heuristic 64-row threshold, not from a recorded sweep.
-            # Up to 1,024 rows every workgroup is resident at once and latency
-            # dominates, so prefetch the coefficients. Above that, the extra
-            # VGPRs push rows into a second wave of workgroups (1,025 rows +11%).
-            # gfx1250 A/B (CUDA Graph) vs. block 128 without prefetch: 256 rows
-            # -11 to -14%, 512 -3 to -6%, 768 -6 to -9%, 1,024 -9 to -11%.
-            if n_rows <= 64:
-                block_size, prefetch_coeff = _TDM_SMALL_BLOCK_SIZE, False
-            elif n_rows <= 256:
-                block_size, prefetch_coeff = _TDM_SMALL_BLOCK_SIZE, True
-            elif n_rows <= 1024:
-                block_size, prefetch_coeff = _TDM_PREFETCH_BLOCK_SIZE, True
-            else:
-                block_size, prefetch_coeff = _TDM_BLOCK_SIZE, False
+            block_size, prefetch_coeff, reload = _tdm_config(n_rows, device)
             _run_compiled(
                 _launch_tdm,
                 stream.view(n_rows, hidden),
@@ -168,9 +191,15 @@ def flydsl_muse_residual_gate_rmsnorm(
                 pre_eps,
                 weighted_post,
                 prefetch_coeff,
+                reload,
                 gpu_stream,
-                # The row count is a launch argument: one launcher per block size.
-                specialization_key=(*specialization, block_size, prefetch_coeff),
+                # The row count is a launch argument: one launcher per config.
+                specialization_key=(
+                    *specialization,
+                    block_size,
+                    prefetch_coeff,
+                    reload,
+                ),
             )
         else:
             # Heuristic 1,024-row threshold, not from a recorded sweep.
