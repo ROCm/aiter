@@ -3,8 +3,8 @@
 """Native HIP head-dim-32 bf16 flash-attention forward for gfx942 (MI300X).
 
 aiter's other head-dim-32 options on gfx942 are the generic CK-tile FMHA tile and zero-padding to head dim 64. This op
-(csrc/kernels/fmha_fwd_hd32) is a dedicated kernel for head dim 32. It also splits the KV range inside the kernel when the
-grid would under-fill the GPU (small batch, long KV), so callers do not need a separate split-KV launch plus a log-sum-exp merge.
+(csrc/kernels/fmha_fwd_hd32) is a dedicated kernel for head dim 32. It does not split the KV range: for small q and a
+small batch, use the paged-KV ``flash_attn_varlen_func`` path, which splits the KV.
 
 Scope: bf16, head dim 32, non-causal, no mask / bias / dropout / sink, MHA (same head count for q, k, v), forward only.
 Layout: q [B, Sq, H, 32], k / v [B, Sk, H, 32] with unit stride on the last dim (any other strides, k and v identical),
@@ -25,19 +25,15 @@ import torch
 from torch import Tensor
 
 from ..jit.core import compile_ops
-from ..jit.utils.chip_info import get_cu_num
 from ..jit.utils.torch_guard import torch_compile_guard
 
 __all__ = [
     "can_use_fmha_hd32",
     "fmha_fwd_hd32",
-    "fmha_hd32_num_splits",
     "fmha_hd32_rope_k",
 ]
 
 _HEAD_DIM = 32
-_BLOCK_Q = 256  # queries per workgroup (8 waves x 32)
-_BLOCK_KV = 64  # kv tokens per tile
 # Test hook, not an option: False makes the kernel use the running maximum instead of the static softmax reference.
 _STATIC_MAX = True
 
@@ -48,12 +44,9 @@ def _fmha_fwd_hd32(
     k: Tensor,
     v: Tensor,
     o: Tensor,
-    scratch_o: Tensor,
-    scratch_lse: Tensor,
     rope_tab: Tensor,
     kmax: Tensor,
     softmax_scale: float,
-    num_splits: int,
     rope_k: int,
 ) -> None: ...
 
@@ -66,30 +59,6 @@ def _fmha_hd32_kmax(k: Tensor, kmax: Tensor) -> None: ...
 def _fmha_hd32_rope_k(
     k: Tensor, out: Tensor, rope_tab: Tensor, n_rope: int
 ) -> None: ...
-
-
-def fmha_hd32_num_splits(
-    batch: int, heads: int, seqlen_q: int, seqlen_k: int, cu_num: int | None = None
-) -> int:
-    """Split-KV count that minimizes wave-quantized time (2 workgroups resident per CU).
-
-    time ~ rounds * (kv tiles per split + 12) (+ 25 tile-equivalents for the partial traffic and merge pass when split).
-    Returns 1 when the grid already fills the machine (e.g. batch 7: 2296 workgroups).
-    """
-    cu = cu_num if cu_num is not None else get_cu_num()
-    slots = 2 * cu
-    qblocks = -(-seqlen_q // _BLOCK_Q)
-    ntiles = -(-seqlen_k // _BLOCK_KV)
-    bh = batch * heads
-    best, best_t = 1, float("inf")
-    for ns in range(1, min(16, ntiles) + 1):
-        tps = -(-ntiles // ns)
-        real_ns = -(-ntiles // tps)
-        rounds = -(-(qblocks * bh * real_ns) // slots)
-        t = rounds * (tps + 12) + (25.0 if real_ns > 1 else 0.0)
-        if t < best_t * 0.98:
-            best, best_t = ns, t
-    return best
 
 
 def _unsupported_reason(q: Tensor, k: Tensor, v: Tensor) -> str | None:
@@ -144,7 +113,6 @@ def _gen_fmha_fwd_hd32_fake(
     k: Tensor,
     v: Tensor,
     softmax_scale: float,
-    num_splits: int,
     rope_tab: Tensor | None,
     rope_k: int,
 ) -> Tensor:
@@ -158,7 +126,6 @@ def fmha_fwd_hd32_op(
     k: Tensor,
     v: Tensor,
     softmax_scale: float,
-    num_splits: int,
     rope_tab: Tensor | None,
     rope_k: int,
 ) -> Tensor:
@@ -166,7 +133,7 @@ def fmha_fwd_hd32_op(
     _check_args(q, k, v, softmax_scale, rope_tab, rope_k)
     # launch on the tensors' device (the kernel uses the current device / stream)
     with torch.cuda.device(q.device):
-        return _fmha_fwd_hd32_impl(q, k, v, softmax_scale, num_splits, rope_tab, rope_k)
+        return _fmha_fwd_hd32_impl(q, k, v, softmax_scale, rope_tab, rope_k)
 
 
 def _check_args(q, k, v, softmax_scale, rope_tab, rope_k) -> None:
@@ -194,29 +161,10 @@ def _check_args(q, k, v, softmax_scale, rope_tab, rope_k) -> None:
             raise ValueError("rope_k must be <= the kv length")
 
 
-def _fmha_fwd_hd32_impl(q, k, v, softmax_scale, num_splits, rope_tab, rope_k) -> Tensor:
-    batch, sq, heads, _ = q.shape
+def _fmha_fwd_hd32_impl(q, k, v, softmax_scale, rope_tab, rope_k) -> Tensor:
+    batch, _, heads, _ = q.shape
     sk = k.size(1)
     o = torch.empty_like(q, memory_format=torch.contiguous_format)
-    g = (
-        int(num_splits)
-        if num_splits and num_splits > 0
-        else fmha_hd32_num_splits(batch, heads, sq, sk)
-    )
-    ntiles = -(-sk // _BLOCK_KV)
-    g = max(1, min(g, ntiles))
-    g = -(
-        -ntiles // (-(-ntiles // g))
-    )  # the split count the kernel really uses (empty trailing splits dropped)
-    rows = batch * heads * sq
-    if g > 1:
-        scratch_o = torch.empty(
-            (g, rows, _HEAD_DIM), dtype=torch.float32, device=q.device
-        )
-        scratch_lse = torch.empty((g, rows), dtype=torch.float32, device=q.device)
-    else:
-        scratch_o = torch.empty((0,), dtype=torch.float32, device=q.device)
-        scratch_lse = torch.empty((0,), dtype=torch.float32, device=q.device)
     tab = (
         rope_tab
         if rope_tab is not None
@@ -233,9 +181,7 @@ def _fmha_fwd_hd32_impl(q, k, v, softmax_scale, num_splits, rope_tab, rope_k) ->
         _fmha_hd32_kmax(k, kmax)
     else:
         kmax = torch.empty((0,), dtype=torch.float32, device=q.device)
-    _fmha_fwd_hd32(
-        q, k, v, o, scratch_o, scratch_lse, tab, kmax, softmax_scale, g, rope_k
-    )
+    _fmha_fwd_hd32(q, k, v, o, tab, kmax, softmax_scale, rope_k)
     return o
 
 
@@ -244,7 +190,6 @@ def fmha_fwd_hd32(
     k: Tensor,
     v: Tensor,
     softmax_scale: float | None = None,
-    num_splits: int = 0,
     out: Tensor | None = None,
     rope_freqs: Tensor | None = None,
     rope_k: int = 0,
@@ -254,7 +199,6 @@ def fmha_fwd_hd32(
     Args:
         q: [B, Sq, H, 32] bf16. k, v: [B, Sk, H, 32] bf16 (identical strides, unit last stride).
         softmax_scale: default 1/sqrt(32).
-        num_splits: 0 = pick (``fmha_hd32_num_splits``), 1 = no split, N = split the kv range into N chunks.
         out: optional preallocated [B, Sq, H, 32] bf16 output.
         rope_freqs: optional complex [L, 16] / real [L, 16, 2] table: q is rotated in the kernel with row = token index;
             K tokens < rope_k are rotated with row = token % L (see module docstring: prefer ``fmha_hd32_rope_k``).
@@ -262,9 +206,7 @@ def fmha_fwd_hd32(
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(_HEAD_DIM)
     tab = _rope_table(rope_freqs) if rope_freqs is not None else None
-    res = fmha_fwd_hd32_op(
-        q, k, v, float(softmax_scale), int(num_splits), tab, int(rope_k)
-    )
+    res = fmha_fwd_hd32_op(q, k, v, float(softmax_scale), tab, int(rope_k))
     if (
         out is not None
     ):  # the guarded op always allocates (see above); `out` costs one copy

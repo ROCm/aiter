@@ -11,8 +11,6 @@ namespace aiter {
 //   q            [B, Sq, H, 32]  bf16, unit stride on the last dim (any other strides)
 //   k, v         [B, Sk, H, 32]  bf16, unit last stride, k and v must have identical strides
 //   o            [B, Sq, H, 32]  bf16, unit last stride
-//   scratch_o    [G, B*H*Sq, 32] fp32 split-KV partial outputs   (only read when num_splits > 1)
-//   scratch_lse  [G, B*H*Sq]     fp32 split-KV partial log2-lse  (only read when num_splits > 1)
 //   rope_tab     [L, 16, 2]      fp32 (cos, sin) per rotary pair, or an empty tensor for "no RoPE"
 //   kmax         [B*H, ceil(Sk/256)] fp32 per-block partial max_k |k|_2 from fmha_hd32_kmax
 //   (enables the static softmax reference),
@@ -20,17 +18,13 @@ namespace aiter {
 //                not usable together with rope_k > 0
 //   rope_k       number of leading kv tokens rotated (K token t uses table row t % L); q token i
 //   uses row i
-// num_splits >= 1 is the number of kv ranges (grid.z); > 1 adds a merge kernel.
 void fmha_fwd_hd32(aiter_tensor_t& q,
                    aiter_tensor_t& k,
                    aiter_tensor_t& v,
                    aiter_tensor_t& o,
-                   aiter_tensor_t& scratch_o,
-                   aiter_tensor_t& scratch_lse,
                    aiter_tensor_t& rope_tab,
                    aiter_tensor_t& kmax,
                    double softmax_scale,
-                   int64_t num_splits,
                    int64_t rope_k);
 
 // kmax[(b*H + h) * ceil(L/256) + blk] = max over the 256 tokens of block blk of |k[b, :, h]|_2

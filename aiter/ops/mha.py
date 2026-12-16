@@ -26,6 +26,7 @@ from ..jit.utils.mha_recipes import (
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
 from ..utility import dtypes
+from .mha_hd32 import can_use_fmha_hd32, fmha_fwd_hd32
 
 _FLYDSL_AVAILABLE = importlib.util.find_spec("flydsl") is not None
 
@@ -2232,6 +2233,11 @@ def _native_splitkv_heuristic(batch, nhead_q, seqlen_q, seqlen_k, num_cu):
     return min(g, kv_cap) if kv_cap > 0 else 0
 
 
+# Shortest query and KV lengths that go to the head-dim-32 kernel (see can_impl_fmha_fwd_hd32).
+_HD32_MIN_SEQLEN_Q = 512
+_HD32_MIN_SEQLEN_K = 4096
+
+
 def _flash_attn_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2496,6 +2502,27 @@ def _flash_attn_forward(
         )
         return ret
 
+    def can_impl_fmha_fwd_hd32():
+        # gfx942 bf16 head-dim-32 kernel (csrc/kernels/fmha_fwd_hd32): plain non-causal MHA only,
+        # no LSE output. Short queries or a short KV stay on CK, which is as fast or faster there
+        # because the kernel does not split the KV. AITER_DISABLE_FMHA_HD32=1 force-disables it.
+        ret = get_gfx() == "gfx942"
+        ret = ret and (q.dtype == dtypes.bf16)
+        ret = ret and (hdim_q == 32 and hdim_v == 32 and nhead_q == nhead_k)
+        ret = ret and (
+            not causal and window_size_left == -1 and window_size_right == -1
+        )
+        ret = ret and (cu_seqlens_q is None and cu_seqlens_kv is None)
+        ret = ret and (bias is None and alibi_slopes is None and dropout_p == 0.0)
+        ret = ret and (sink_size == 0 and sink_ptr is None)
+        ret = ret and (q_descale is None and k_descale is None and v_descale is None)
+        ret = ret and (not return_lse and not return_softmax)
+        ret = ret and (
+            seqlen_q >= _HD32_MIN_SEQLEN_Q and seqlen_k >= _HD32_MIN_SEQLEN_K
+        )
+        ret = ret and (int(os.environ.get("AITER_DISABLE_FMHA_HD32", "0")) == 0)
+        return ret and can_use_fmha_hd32(q, k, v)
+
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
 
     # Validate newly added optional cumulative length / padded arrays if provided.
@@ -2595,6 +2622,11 @@ def _flash_attn_forward(
             window_size_left=int(window_size_left),
             sink=sink_ptr,
         )
+        S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
+        rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
+    elif can_impl_fmha_fwd_hd32():
+        out_ = fmha_fwd_hd32(q, k, v, softmax_scale=float(softmax_scale), out=out)
+        softmax_lse = torch.empty((0,), dtype=torch.float32, device=q.device)
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
     elif can_impl_fmha_v3_fwd() and seqlen_q > 128:  # Prefer CK for decode cases

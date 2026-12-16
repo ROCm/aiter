@@ -6,13 +6,15 @@ Op under test: aiter.fmha_fwd_hd32 / aiter.fmha_hd32_rope_k  (aiter/ops/mha_hd32
 Shapes are the SAM 3.1 video tracker's: q 5184 tokens, 8 heads, head dim 32, kv up to 36544 (batch 7 = multiplex buckets,
 batch 1 for up to 16 objects), plus ragged / tiny shapes for the tails.
 
-Reference: fp32 einsum attention. Candidates in the perf table: the kernel (auto split), CK through aiter.flash_attn_func
-(head dim 32 native CK tile), and torch SDPA.
+Reference: fp32 einsum attention. Candidates in the perf table: the kernel, CK through aiter.flash_attn_func
+(head dim 32 native CK tile, with the kernel's dispatch disabled), and torch SDPA.
 """
 
 import argparse
 import math
+import os
 import sys
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -21,7 +23,6 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.mha_hd32 import fmha_hd32_num_splits
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
@@ -40,7 +41,7 @@ _CORRECTNESS_SHAPES = [
     (1, 127, 64, 8),
     (2, 257, 129, 8),
     (2, 300, 36545, 8),  # ragged kv
-    (1, 5184, 36544, 8),  # batch 1: auto split
+    (1, 5184, 36544, 8),
     (7, 5184, 5184, 8),
 ]
 # q = 5184 unless stated. Batch 1-7: tracker with 1-16 (batch 1) up to ~128 (batch 7) objects.
@@ -96,17 +97,16 @@ def check_correctness():
         k = torch.randn(b, sk, h, D, dtype=dtypes.bf16)
         v = torch.randn(b, sk, h, D, dtype=dtypes.bf16)
         ref = ref_attention(q, k, v, scale)
-        for ns in sorted({0, 1, 2, 5}):
-            o = aiter.fmha_fwd_hd32(q, k, v, num_splits=ns)
-            err = checkAllclose(
-                ref,
-                o.float(),
-                rtol=2e-2,
-                atol=2e-2,
-                tol_err_ratio=0.0,
-                msg=f"hd32 b{b} sq{sq} sk{sk} h{h} splits={ns}",
-            )
-            fails += int(err > 0)
+        o = aiter.fmha_fwd_hd32(q, k, v)
+        err = checkAllclose(
+            ref,
+            o.float(),
+            rtol=2e-2,
+            atol=2e-2,
+            tol_err_ratio=0.0,
+            msg=f"hd32 b{b} sq{sq} sk{sk} h{h}",
+        )
+        fails += int(err > 0)
     # token-major K/V (the SAM3 layout: q head-major view, K/V [B, L, H, D] contiguous) and a custom scale
     q = torch.randn(2, 1000, 8, D, dtype=dtypes.bf16)
     k = torch.randn(2, 3000, 8, D, dtype=dtypes.bf16)
@@ -319,6 +319,78 @@ def check_invalid_inputs():
     return fails
 
 
+def _ck_flash_attn_func(q, k, v, scale):
+    """flash_attn_func with the head-dim-32 kernel disabled, i.e. CK."""
+    os.environ["AITER_DISABLE_FMHA_HD32"] = "1"
+    try:
+        return aiter.flash_attn_func(q, k, v, softmax_scale=scale, causal=False)
+    finally:
+        del os.environ["AITER_DISABLE_FMHA_HD32"]
+
+
+def check_dispatch():
+    """aiter.flash_attn_func reaches the kernel for eligible calls and falls back to CK otherwise."""
+    import aiter.ops.mha as mha_module
+
+    base = {
+        "dtype": dtypes.bf16,
+        "hq": 8,
+        "hk": 8,
+        "d": 32,
+        "sq": 1024,
+        "sk": 5184,
+        "causal": False,
+    }
+    cases = [  # (name, the kernel is expected, overrides of base; "kw" goes to flash_attn_func, "env" to os.environ)
+        ("eligible", True, {}),
+        ("at the thresholds", True, {"sq": 512, "sk": 4096}),
+        ("sq below the threshold", False, {"sq": 511}),
+        ("sk below the threshold", False, {"sk": 4095}),
+        ("causal", False, {"causal": True}),
+        ("return_lse", False, {"kw": {"return_lse": True}}),
+        ("window", False, {"kw": {"window_size": (64, 64, 0)}}),
+        ("GQA", False, {"hk": 4}),
+        ("fp16", False, {"dtype": dtypes.fp16}),
+        ("head dim 64", False, {"d": 64}),
+        (
+            "AITER_DISABLE_FMHA_HD32=1",
+            False,
+            {"env": {"AITER_DISABLE_FMHA_HD32": "1"}},
+        ),
+    ]
+    fails = 0
+    torch.manual_seed(0)
+    for name, expect, over in cases:
+        c = {**base, **over}
+        q = torch.randn(2, c["sq"], c["hq"], c["d"], dtype=c["dtype"])
+        k = torch.randn(2, c["sk"], c["hk"], c["d"], dtype=c["dtype"])
+        v = torch.randn_like(k)
+        with (
+            mock.patch.object(
+                mha_module, "fmha_fwd_hd32", wraps=mha_module.fmha_fwd_hd32
+            ) as spy,
+            mock.patch.dict(os.environ, c.get("env", {})),
+        ):
+            out = aiter.flash_attn_func(q, k, v, causal=c["causal"], **c.get("kw", {}))
+        out = out[0] if isinstance(out, (tuple, list)) else out
+        if spy.called != expect:
+            print(
+                f"dispatch FAIL [{name}]: kernel used={spy.called}, expected {expect}"
+            )
+            fails += 1
+        if expect:  # the output of a routed call against the fp32 reference
+            err = checkAllclose(
+                ref_attention(q, k, v, c["d"] ** -0.5),
+                out.float(),
+                rtol=2e-2,
+                atol=2e-2,
+                tol_err_ratio=0.0,
+                msg=f"dispatch [{name}] output",
+            )
+            fails += int(err > 0)
+    return fails
+
+
 @benchmark()
 def test_perf(batch, sq, sk, heads):
     torch.manual_seed(0)
@@ -336,15 +408,13 @@ def test_perf(batch, sq, sk, heads):
     flops = 4.0 * batch * heads * sq * sk * D
     cands = {
         "hd32": lambda: aiter.fmha_fwd_hd32(q, k, v),
-        "ck_flash_attn_func": lambda: aiter.flash_attn_func(
-            q, k, v, softmax_scale=scale, causal=False
-        ),
+        "ck_flash_attn_func": lambda: _ck_flash_attn_func(q, k, v, scale),
         "torch_sdpa": lambda: F.scaled_dot_product_attention(
             q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
         ).transpose(1, 2),
     }
     ref = ref_attention(q, k, v, scale)
-    ret = {"splits": fmha_hd32_num_splits(batch, heads, sq, sk)}
+    ret = {}
     for name, fn in cands.items():
         out, us = run_perftest(fn, num_iters=_ITERS, num_warmup=_WARMUP)
         o = out[0] if isinstance(out, (tuple, list)) else out
@@ -388,7 +458,7 @@ def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         print(f"skip: fmha_fwd_hd32 needs {SUPPORTED_GFX}, got {get_gfx_runtime()}")
         return 0
-    fails = 0 if args.no_correctness else check_correctness()
+    fails = 0 if args.no_correctness else check_correctness() + check_dispatch()
     if not args.no_perf:
         df = pd.DataFrame([test_perf(*s) for s in perf_shapes])
         print(df.to_markdown(index=False))

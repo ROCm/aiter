@@ -16,9 +16,6 @@
 //  * Online softmax in the log2 domain; the O rescale is skipped when no row maximum changed; P is
 //  converted to bf16 by
 //    truncation (v_perm only).
-//  * Split-KV: blockIdx.z selects a contiguous range of kv tiles; partial (O, lse) go to fp32
-//  scratch and a small merge
-//    kernel combines them. The caller picks the split count (aiter/ops/mha_hd32.py).
 //  * Optional fused RoPE for Q (once per block, ~free). Fusing it for K as well is supported
 //  (rope_k > 0) but loses to a
 //    standalone pass because every q-block would rotate the same K again; prefer fmha_hd32_rope_k.
@@ -90,10 +87,7 @@ struct Params
     const float* rtab; // [rope_L, 16, 2] or nullptr
     int rope_k, rope_L;
     float rope_invL;
-    int H, NQ, NK, tps, nsplit;
-    float* opart;
-    float* lpart;
-    long rows;
+    int H, NQ, NK;
     const float* kmax; // [B*H, kmax_n] per-block partial max_k |k|_2 (fp32) for the static softmax
                        // reference, or nullptr (online max)
     int kmax_n;
@@ -106,18 +100,17 @@ __global__ void __launch_bounds__(NT, 2) fmha_fwd_hd32_kernel(Params p)
     __shared__ __align__(16) uint16_t Ks[2][BN * KSTR];
     __shared__ __align__(16) uint16_t Vt[2][D * VSTR];
     const int tid = threadIdx.x, w = tid >> 6, l = tid & 63, lq = l & 31, h = l >> 5;
-    int bx = blockIdx.x, by = blockIdx.y, bz = blockIdx.z;
+    int bx = blockIdx.x, by = blockIdx.y;
     {
         // Workgroups are dispatched round-robin to the 8 XCDs: give each XCD a contiguous range of
         // the linear id so that the q-blocks of one head (which stream the same K / V) run on the
         // same XCD and share its L2.
-        const int total = gridDim.x * gridDim.y * gridDim.z;
-        const int L     = bx + gridDim.x * (by + gridDim.y * bz);
+        const int total = gridDim.x * gridDim.y;
+        const int L     = bx + gridDim.x * by;
         const int xcd = L % 8, j = L / 8, per = total / 8, rem = total % 8;
         const int N = (xcd < rem ? xcd * (per + 1) : rem * (per + 1) + (xcd - rem) * per) + j;
         bx          = N % gridDim.x;
-        by          = (N / gridDim.x) % gridDim.y;
-        bz          = N / (gridDim.x * gridDim.y);
+        by          = N / gridDim.x;
     }
     const int bh = by, b = bh / p.H, hh = bh % p.H;
     const uint16_t* Kp = p.k + b * p.k_sb + hh * p.k_sh;
@@ -180,7 +173,6 @@ __global__ void __launch_bounds__(NT, 2) fmha_fwd_hd32_kernel(Params p)
     bool static_mode = false;  // wave-uniform, decided on the first tile
     float16_t o = {}, o1 = {}; // two accumulators halve the dependent MFMA chain
     const int ntiles = (p.NK + BN - 1) / BN;
-    const int split = bz, t0 = split * p.tps, t1 = min(ntiles, t0 + p.tps);
 
     auto gload = [&](int t, uint4& kr, uint4& vr) {
         int r = t * BN + srow;
@@ -210,13 +202,13 @@ __global__ void __launch_bounds__(NT, 2) fmha_fwd_hd32_kernel(Params p)
     };
 
     uint4 kr, vr;
-    gload(t0, kr, vr);
+    gload(0, kr, vr);
     sstore(0, kr, vr);
     __syncthreads();
     int cur = 0;
-    for(int t = t0; t < t1; t++)
+    for(int t = 0; t < ntiles; t++)
     {
-        const bool have_next = t + 1 < t1;
+        const bool have_next = t + 1 < ntiles;
         if(have_next)
             gload(t + 1, kr, vr);
 
@@ -262,7 +254,7 @@ __global__ void __launch_bounds__(NT, 2) fmha_fwd_hd32_kernel(Params p)
                 mx = fmaxf(mx, __shfl_xor(mx, 32));
                 return mx * p.c;
             };
-        if(t == t0)
+        if(t == 0)
         {
             const float mx2 = tile_max2();
             // a NaN bound (0 * inf from |q|^2 and |k|) also fails this test: running max
@@ -324,27 +316,6 @@ __global__ void __launch_bounds__(NT, 2) fmha_fwd_hd32_kernel(Params p)
     }
     lsum += __shfl_xor(lsum, 32);
     const float inv = 1.f / lsum;
-    if(p.nsplit > 1)
-    {
-        if(qrow < p.NQ)
-        {
-            const long rid = (long)bh * p.NQ + qrow;
-            float* po      = p.opart + ((long)split * p.rows + rid) * 32;
-#pragma unroll
-            for(int g = 0; g < 4; g++)
-            {
-                float4 r;
-                r.x                            = (o[4 * g] + o1[4 * g]) * inv;
-                r.y                            = (o[4 * g + 1] + o1[4 * g + 1]) * inv;
-                r.z                            = (o[4 * g + 2] + o1[4 * g + 2]) * inv;
-                r.w                            = (o[4 * g + 3] + o1[4 * g + 3]) * inv;
-                *(float4*)(po + 8 * g + 4 * h) = r;
-            }
-            if(h == 0) // log2-domain lse (__builtin_amdgcn_logf is log2)
-                p.lpart[(long)split * p.rows + rid] = m2 + __builtin_amdgcn_logf(lsum);
-        }
-        return;
-    }
     if(qrow < p.NQ)
     {
         uint16_t* op = p.o + b * p.o_sb + hh * p.o_sh + (long)qrow * p.o_sn;
@@ -359,44 +330,6 @@ __global__ void __launch_bounds__(NT, 2) fmha_fwd_hd32_kernel(Params p)
         }
     }
 #endif
-}
-
-__global__ void fmha_fwd_hd32_merge_kernel(Params p)
-{
-    const long rid = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if(rid >= p.rows)
-        return;
-    float M = -1e30f;
-    for(int s = 0; s < p.nsplit; s++)
-        M = fmaxf(M, p.lpart[(long)s * p.rows + rid]);
-    float acc[32];
-    for(int d = 0; d < 32; d++)
-        acc[d] = 0.f;
-    float den = 0.f;
-    for(int s = 0; s < p.nsplit; s++)
-    {
-        const float wgt = __builtin_amdgcn_exp2f(p.lpart[(long)s * p.rows + rid] - M);
-        den += wgt;
-        const float4* po = (const float4*)(p.opart + ((long)s * p.rows + rid) * 32);
-        for(int i = 0; i < 8; i++)
-        {
-            float4 x = po[i];
-            acc[4 * i] += wgt * x.x;
-            acc[4 * i + 1] += wgt * x.y;
-            acc[4 * i + 2] += wgt * x.z;
-            acc[4 * i + 3] += wgt * x.w;
-        }
-    }
-    const float inv = 1.f / den;
-    const int bh = (int)(rid / p.NQ), q = (int)(rid % p.NQ), b = bh / p.H, hh = bh % p.H;
-    uint16_t* op = p.o + b * p.o_sb + hh * p.o_sh + (long)q * p.o_sn;
-    for(int i = 0; i < 8; i++)
-    {
-        __hip_bfloat16 r[4];
-        for(int j = 0; j < 4; j++)
-            r[j] = __float2bfloat16(acc[4 * i + j] * inv);
-        *(uint2*)(op + 4 * i) = *(uint2*)r;
-    }
 }
 
 __global__ void fmha_hd32_rope_rows_kernel(const uint16_t* __restrict__ k,
@@ -482,12 +415,9 @@ void fmha_fwd_hd32(aiter_tensor_t& q,
                    aiter_tensor_t& k,
                    aiter_tensor_t& v,
                    aiter_tensor_t& o,
-                   aiter_tensor_t& scratch_o,
-                   aiter_tensor_t& scratch_lse,
                    aiter_tensor_t& rope_tab,
                    aiter_tensor_t& kmax,
                    double softmax_scale,
-                   int64_t num_splits,
                    int64_t rope_k)
 {
     AITER_CHECK(q.is_gpu() && k.is_gpu() && v.is_gpu() && o.is_gpu(),
@@ -518,7 +448,6 @@ void fmha_fwd_hd32(aiter_tensor_t& q,
                     (reinterpret_cast<uintptr_t>(k.data_ptr()) % 16) == 0 &&
                     (reinterpret_cast<uintptr_t>(v.data_ptr()) % 16) == 0,
                 "q/k/v strides and base pointers must be 16-byte aligned");
-    AITER_CHECK(num_splits >= 1, "num_splits must be >= 1");
     // The log2-domain softmax (max taken on c * s, -1e30 masking of the ragged tail, static
     // reference c * |q| * max|k|) is only valid for a positive scale; scale <= 0 gives NaN /
     // unmasked tokens.
@@ -592,29 +521,9 @@ void fmha_fwd_hd32(aiter_tensor_t& q,
         AITER_CHECK(rope_k == 0, "rope_k > 0 needs a rope table");
     }
 
-    const int qblocks = (p.NQ + BM - 1) / BM, bhn = (int)(q.size(0) * q.size(2)),
-              ntiles = (p.NK + BN - 1) / BN;
-    p.tps            = (ntiles + (int)num_splits - 1) / (int)num_splits;
-    p.nsplit         = (ntiles + p.tps - 1) / p.tps; // drop empty trailing splits
-    p.rows           = (long)bhn * p.NQ;
-    p.opart          = nullptr;
-    p.lpart          = nullptr;
-    if(p.nsplit > 1)
-    {
-        AITER_CHECK(scratch_o.dtype() == AITER_DTYPE_fp32 &&
-                        scratch_lse.dtype() == AITER_DTYPE_fp32 &&
-                        scratch_o.numel() >= (size_t)p.nsplit * p.rows * 32 &&
-                        scratch_lse.numel() >= (size_t)p.nsplit * p.rows,
-                    "scratch buffers too small for num_splits");
-        p.opart = (float*)scratch_o.data_ptr();
-        p.lpart = (float*)scratch_lse.data_ptr();
-    }
-    hipStream_t stream = aiter::getCurrentHIPStream();
-    dim3 grid(qblocks, bhn, p.nsplit);
-    hipLaunchKernelGGL(fmha_fwd_hd32_kernel, grid, dim3(NT), 0, stream, p);
-    if(p.nsplit > 1)
-        hipLaunchKernelGGL(
-            fmha_fwd_hd32_merge_kernel, dim3((p.rows + 255) / 256), dim3(256), 0, stream, p);
+    const int qblocks = (p.NQ + BM - 1) / BM, bhn = (int)(q.size(0) * q.size(2));
+    hipLaunchKernelGGL(
+        fmha_fwd_hd32_kernel, dim3(qblocks, bhn), dim3(NT), 0, aiter::getCurrentHIPStream(), p);
 }
 
 void fmha_hd32_kmax(aiter_tensor_t& k, aiter_tensor_t& kmax)
