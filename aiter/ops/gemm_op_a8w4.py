@@ -74,9 +74,18 @@ def _load_mxscale_tuned(tuned_file: str) -> dict:
     return df.set_index(_A8W4_MXSCALE_TUNED_KEYS).to_dict("index")
 
 
-def _mxscale_kernel_name_gfx950(tag, tuned_file, fits, pick, M, N, K):
-    """The tuned row's kernelName at M or a padded M (a row that cannot run the
-    real M is skipped), else the FlyDSL heuristic tile; None if no tile fits."""
+@functools.lru_cache(maxsize=2048)
+def _mxscale_kernel_name_gfx950(tag: str, M: int, N: int, K: int) -> str | None:
+    """gemm_{tag}_mxfp8's kernelName for a shape: the tuned row's at M or a padded
+    M (a row that cannot run the real M is skipped), else the FlyDSL heuristic
+    tile; None if no tile fits."""
+    mk = _mxscale_kernels()
+    if tag == "a4w8":
+        tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A4W8_MXSCALE_BPRESHUFFLE_FILE
+        launch_params, pick = mk.a4w8_launch_params, mk.pick_a4w8_kernel_name_gfx950
+    else:
+        tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W4_MXSCALE_BPRESHUFFLE_FILE
+        launch_params, pick = mk.a8w4_launch_params, mk.pick_a8w4_kernel_name_gfx950
     warm_up_tuned_shape(tuned_file, N, K)
     gfx, cu_num = get_gfx_runtime(), get_cu_num()
     rows = _load_mxscale_tuned(tuned_file)
@@ -86,7 +95,7 @@ def _mxscale_kernel_name_gfx950(tag, tuned_file, fits, pick, M, N, K):
         if (
             row is not None
             and row["libtype"] == "flydsl"
-            and fits(row["kernelName"], M, N, K)
+            and launch_params(row["kernelName"], M, N, K) is not None
         ):
             if AITER_LOG_TUNED_CONFIG:
                 logger.info(
@@ -101,44 +110,6 @@ def _mxscale_kernel_name_gfx950(tag, tuned_file, fits, pick, M, N, K):
         f"flydsl kernel '{name}'."
     )
     return name
-
-
-@functools.lru_cache(maxsize=1024)
-def _a8w4_mxscale_kernel_name_gfx950(M: int, N: int, K: int) -> str | None:
-    """gemm_a8w4_mxfp8's kernelName for a shape (``_mxscale_kernel_name_gfx950``)."""
-    from .flydsl.mxscale_preshuffle_kernels import (
-        a8w4_kernel_fits,
-        pick_a8w4_kernel_name_gfx950,
-    )
-
-    return _mxscale_kernel_name_gfx950(
-        "a8w4",
-        AITER_CONFIGS.AITER_CONFIG_GEMM_A8W4_MXSCALE_BPRESHUFFLE_FILE,
-        a8w4_kernel_fits,
-        pick_a8w4_kernel_name_gfx950,
-        M,
-        N,
-        K,
-    )
-
-
-@functools.lru_cache(maxsize=1024)
-def _a4w8_mxscale_kernel_name_gfx950(M: int, N: int, K: int) -> str | None:
-    """gemm_a4w8_mxfp8's kernelName for a shape (``_mxscale_kernel_name_gfx950``)."""
-    from .flydsl.mxscale_preshuffle_kernels import (
-        a4w8_kernel_fits,
-        pick_a4w8_kernel_name_gfx950,
-    )
-
-    return _mxscale_kernel_name_gfx950(
-        "a4w8",
-        AITER_CONFIGS.AITER_CONFIG_GEMM_A4W8_MXSCALE_BPRESHUFFLE_FILE,
-        a4w8_kernel_fits,
-        pick_a4w8_kernel_name_gfx950,
-        M,
-        N,
-        K,
-    )
 
 
 _LAYOUTS = ("nt", "nn", "tn", "tt")
@@ -262,13 +233,10 @@ def _gemm_mxscale_gfx950(
                 f"{(M, K // 32)}, got {tuple(ScaleA.shape)}"
             )
         ScaleA = shuffle_scale(ScaleA.view(dtypes.fp8_e8m0))
-    lookup = (
-        _a4w8_mxscale_kernel_name_gfx950 if a_fp4 else _a8w4_mxscale_kernel_name_gfx950
-    )
     launch_params = mk.a4w8_launch_params if a_fp4 else mk.a8w4_launch_params
     run = mk.run_gemm_a4w8_gfx950 if a_fp4 else mk.run_gemm_a8w4_gfx950
     if not kernelName:
-        kernelName = lookup(M, N, K)
+        kernelName = _mxscale_kernel_name_gfx950(tag, M, N, K)
         if kernelName is None:
             raise NotImplementedError(
                 f"gfx950 {tag} GEMM: no FlyDSL tile for M={M}, N={N}, K={K}"
@@ -279,42 +247,6 @@ def _gemm_mxscale_gfx950(
             f"gfx950 {tag} GEMM: splitk={splitk} disagrees with {kernelName!r}"
         )
     return run(A, B, ScaleA, ScaleB, Y, kernelName)
-
-
-def _gemm_a8w4_mxfp8_gfx950(
-    A,
-    B,
-    ScaleA,
-    ScaleB,
-    Y,
-    a_preshuffle,
-    kernelName,
-    splitk,
-    layout,
-    a_scale_preshuffled,
-    M,
-    K,
-):
-    """gfx950: the FlyDSL a8w4 mxpsh GEMM (``_gemm_mxscale_gfx950``); A is not
-    preshuffled, so ``a_preshuffle`` must be False."""
-    if a_preshuffle:
-        raise NotImplementedError(
-            "gfx950 a8w4 MXFP8xMXFP4 GEMM reads a row-major A: pass a_preshuffle=False"
-        )
-    return _gemm_mxscale_gfx950(
-        "a8w4",
-        A,
-        B,
-        ScaleA,
-        ScaleB,
-        Y,
-        kernelName,
-        splitk,
-        layout,
-        a_scale_preshuffled,
-        M,
-        K,
-    )
 
 
 def _gemm_a8w4_mxfp8_fake(
@@ -430,14 +362,18 @@ def gemm_a8w4_mxfp8(
             else torch.empty((0, N), dtype=dtype, device=A.device)
         )
     if get_gfx_runtime() == "gfx950":
+        if a_preshuffle:
+            raise NotImplementedError(
+                "gfx950 a8w4 MXFP8xMXFP4 GEMM reads a row-major A: pass a_preshuffle=False"
+            )
         Y = torch.empty((M, N), dtype=dtype, device=A.device) if out is None else out
-        return _gemm_a8w4_mxfp8_gfx950(
+        return _gemm_mxscale_gfx950(
+            "a8w4",
             A,
             B,
             ScaleA,
             ScaleB,
             Y,
-            a_preshuffle,
             kernelName,
             splitk,
             layout,

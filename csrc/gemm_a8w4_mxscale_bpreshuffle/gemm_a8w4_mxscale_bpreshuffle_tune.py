@@ -7,11 +7,14 @@ shuffle_weight(., (16, 16)) fp4 B and shuffle_scale'd 1x32 e8m0 scales. Every
 (fp8, fp4) catalog candidate that fits the shape is timed, as the mxfp8 tuner
 times its mxpsh pipeline; the fastest lands in the a8w4_mxscale_bpreshuffle
 table (gfx, cu_num, M, N, K -> libtype, kernelId, splitK, us, kernelName, ...),
-which gemm_a8w4_mxfp8 reads:
+which gemm_a8w4_mxfp8 reads. With no -i / -o both are the DeepSeek-V4.1 table
+(model_configs/dsv41_a8w4_mxscale_bpreshuffle_tuned_gemm.csv), whose (M, N, K)
+are the shape list: --all re-times every row of this GPU, and new shapes go in
+a separate -i file (columns M,N,K):
 
+    python3 csrc/gemm_a8w4_mxscale_bpreshuffle/gemm_a8w4_mxscale_bpreshuffle_tune.py --all
     python3 csrc/gemm_a8w4_mxscale_bpreshuffle/gemm_a8w4_mxscale_bpreshuffle_tune.py \\
-        -i aiter/configs/model_configs/dsv41_a8w4_mxscale_bpreshuffle_untuned_gemm.csv \\
-        -o aiter/configs/model_configs/dsv41_a8w4_mxscale_bpreshuffle_tuned_gemm.csv
+        -i <untuned.csv> -o <tuned.csv>
 
 --list prints the candidates and the kernels to compile per shape and exits;
 it needs no GPU. --wpe / --xcd keep only those waves_per_eu / XCD-swizzle
@@ -35,7 +38,6 @@ AITER_CONFIG_GEMM_A4W8_MXSCALE_BPRESHUFFLE). No a4w8 table ships yet, so -i and
 import argparse
 from typing import Any, ClassVar
 
-import pandas as pd
 import torch
 import torch.nn.functional as F
 
@@ -46,9 +48,7 @@ from aiter.utility.base_tuner import GemmCommonTuner
 from aiter.utility.mp_tuner import mp_tuner
 
 TUNED_FILE = "aiter/configs/model_configs/dsv41_a8w4_mxscale_bpreshuffle_tuned_gemm.csv"
-UNTUNED_FILE = (
-    "aiter/configs/model_configs/dsv41_a8w4_mxscale_bpreshuffle_untuned_gemm.csv"
-)
+UNTUNED_FILE = TUNED_FILE  # its (M, N, K) are the shape list
 A8W4, A4W8 = ("fp8", "fp4"), ("fp4", "fp8")
 GEMM_KEYS = ["x", "weight_shuffle", "x_scale", "w_scale", "out"]
 REF_ARGS = (["x_deq", "w_deq"], dtypes.bf16)
@@ -148,7 +148,7 @@ class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
     def _clear_op_caches(self):
         from aiter.ops import gemm_op_a8w4 as _op
 
-        getattr(_op, f"_{self.TAG}_mxscale_kernel_name_gfx950").cache_clear()
+        _op._mxscale_kernel_name_gfx950.cache_clear()
         _op._load_mxscale_tuned.cache_clear()
 
     def _setup_specific_arguments(self):
@@ -222,7 +222,7 @@ class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
             for kernel_id, ki in cands:
                 tasks.append(
                     (
-                        (info_keys, kernel_id, ki.split_k, ki.name, "flydsl"),
+                        (info_keys, kernel_id, ki.split_k, ki.name),
                         generate_data,
                         (m, n, k, 0, "cuda", self.COMBO),
                         self.RUN,
@@ -287,36 +287,9 @@ class GemmA8W4MxscaleBpreshuffleTuner(GemmCommonTuner):
         return self._run(top, gfx, cu_num, args, args.iters, False)
 
     def result_to_df(self, results):
-        rows = []
-        for el in results:
-            info, time, err_ratio = el
-            keys, kernelId, splitK, kernelName, libtype = info
-            if time in (self.INVALID_TIME, self.INF_TIME):
-                kernelName = "None"
-            tflops, bw = self.calculate(el)
-            key_dict = dict(zip(self.keys, keys))
-            if len(results) == self.topk:
-                print(
-                    f"Tuning result for {str(key_dict).strip('{}')} is "
-                    f"{kernelName} splitK={splitK}, {time}us, err_ratio={err_ratio}, "
-                    f"tflops={tflops} TFLOPS, bw={bw} GB/s"
-                )
-            key_dict.update(
-                {
-                    "libtype": [libtype],
-                    "kernelId": [kernelId],
-                    "splitK": [splitK],
-                    "us": [time],
-                    "kernelName": [kernelName],
-                    "tflops": [tflops],
-                    "bw": [bw],
-                    "errRatio": [err_ratio],
-                }
-            )
-            rows.append(key_dict)
-        if not rows:
-            return pd.DataFrame(columns=self.columns)
-        return pd.concat([pd.DataFrame(r) for r in rows], ignore_index=True)
+        df = super().result_to_df(results)
+        df["libtype"] = "flydsl"
+        return df[[c for c in self.columns if c in df.columns]]
 
     def run_config(self, args):
         """The production op on every shape: gemm_{a8w4,a4w8}_mxfp8 with the tuned

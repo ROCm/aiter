@@ -76,8 +76,7 @@ def _install(monkeypatch, combo=None):
     monkeypatch.setattr(op, "warm_up_tuned_shape", lambda *a, **kw: True)
     monkeypatch.setattr(op, "_load_mxscale_tuned", load)
     monkeypatch.setattr(mk, "flydsl_mxscale_preshuffle_gemm", launch)
-    op._a8w4_mxscale_kernel_name_gfx950.cache_clear()
-    op._a4w8_mxscale_kernel_name_gfx950.cache_clear()
+    op._mxscale_kernel_name_gfx950.cache_clear()
     return launches
 
 
@@ -85,15 +84,14 @@ def _install(monkeypatch, combo=None):
 def a8w4(monkeypatch):
     """``_install`` for a8w4 launches only."""
     yield _install(monkeypatch, ("fp8", "fp4"))
-    op._a8w4_mxscale_kernel_name_gfx950.cache_clear()
+    op._mxscale_kernel_name_gfx950.cache_clear()
 
 
 @pytest.fixture
 def mx(monkeypatch):
     """``_install`` for a8w4 and a4w8 launches."""
     yield _install(monkeypatch)
-    op._a8w4_mxscale_kernel_name_gfx950.cache_clear()
-    op._a4w8_mxscale_kernel_name_gfx950.cache_clear()
+    op._mxscale_kernel_name_gfx950.cache_clear()
 
 
 def _operands(m, n, k):

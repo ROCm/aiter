@@ -307,10 +307,7 @@ def test_scale_placement(m, n, k, combo="a8w4"):
 def test_gemm_a8w4_mxfp8(m, n, k, dtype):
     """The public op as a caller runs it: no kernelName, so the tuned row of this GPU
     or the heuristic picks the tile; once into a new tensor, once into out=."""
-    from aiter.ops.gemm_op_a8w4 import (
-        _a8w4_mxscale_kernel_name_gfx950,
-        gemm_a8w4_mxfp8,
-    )
+    from aiter.ops.gemm_op_a8w4 import _mxscale_kernel_name_gfx950, gemm_a8w4_mxfp8
 
     torch.manual_seed(SEED)
     xq, x_scale, wq, w_scale = a8w4_operands(m, n, k)
@@ -329,7 +326,7 @@ def test_gemm_a8w4_mxfp8(m, n, k, dtype):
     }
     ret = {
         "gfx": get_gfx_runtime(),
-        "kernel": _a8w4_mxscale_kernel_name_gfx950(m, n, k),
+        "kernel": _mxscale_kernel_name_gfx950("a8w4", m, n, k),
     }
     for name, fn in candidates.items():
         got, us = run_perftest(fn)
@@ -346,10 +343,7 @@ def test_gemm_a8w4_mxfp8(m, n, k, dtype):
 @benchmark()
 def test_gemm_a4w8_mxfp8(m, n, k, dtype):
     """test_gemm_a8w4_mxfp8 for gemm_a4w8_mxfp8 (fp4 A x fp8 B)."""
-    from aiter.ops.gemm_op_a8w4 import (
-        _a4w8_mxscale_kernel_name_gfx950,
-        gemm_a4w8_mxfp8,
-    )
+    from aiter.ops.gemm_op_a8w4 import _mxscale_kernel_name_gfx950, gemm_a4w8_mxfp8
 
     torch.manual_seed(SEED)
     xq, x_scale, wq, w_scale = a4w8_operands(m, n, k)
@@ -368,7 +362,7 @@ def test_gemm_a4w8_mxfp8(m, n, k, dtype):
     }
     ret = {
         "gfx": get_gfx_runtime(),
-        "kernel": _a4w8_mxscale_kernel_name_gfx950(m, n, k),
+        "kernel": _mxscale_kernel_name_gfx950("a4w8", m, n, k),
     }
     for name, fn in candidates.items():
         got, us = run_perftest(fn)

@@ -768,16 +768,6 @@ def a4w8_launch_params(kernel_name, M, N, K):
     return _mfma_tile_launch_params(_A4W8, kernel_name, M, N, K)
 
 
-def a8w4_kernel_fits(kernel_name, M, N, K):
-    """Whether ``kernel_name`` is an a8w4 mxpsh kernel that runs this shape."""
-    return a8w4_launch_params(kernel_name, M, N, K) is not None
-
-
-def a4w8_kernel_fits(kernel_name, M, N, K):
-    """Whether ``kernel_name`` is an a4w8 mxpsh kernel that runs this shape."""
-    return a4w8_launch_params(kernel_name, M, N, K) is not None
-
-
 def pick_a8w4_kernel_name_gfx950(M, N, K):
     """The heuristic a8w4 mxpsh kernelName for an untuned shape, or None."""
     ki = _heuristic_tile(*_A8W4, M, N, K, A8W4_MFMA_TILE_SCALES)
@@ -853,7 +843,7 @@ def run_gemm_a8w4_gfx950(A, B, a_scale, b_scale, Out, kernel_name):
     A [M, K] fp8 row-major; B [N, K // 2] fp4, shuffle_weight(., (16, 16));
     a_scale / b_scale the [M, K // 32] / [N, K // 32] e8m0 scales through
     aiter.ops.shuffle.shuffle_scale (rows padded to 256). ``kernel_name`` is an
-    a8w4 mxpsh kernelName (``a8w4_kernel_fits``).
+    a8w4 mxpsh kernelName that runs the shape (``a8w4_launch_params``).
     """
     M, K, N = int(A.shape[0]), int(A.shape[-1]), int(Out.shape[-1])
     params = a8w4_launch_params(kernel_name, M, N, K)
@@ -867,7 +857,8 @@ def run_gemm_a4w8_gfx950(A, B, a_scale, b_scale, Out, kernel_name):
 
     A [M, K // 2] fp4 row-major (two codes a byte along K); B [N, K] fp8,
     shuffle_weight(., (16, 16)); the scales as ``run_gemm_a8w4_gfx950``'s.
-    ``kernel_name`` is an a4w8 mxpsh kernelName (``a4w8_kernel_fits``).
+    ``kernel_name`` is an a4w8 mxpsh kernelName that runs the shape
+    (``a4w8_launch_params``).
     """
     M, K, N = int(A.shape[0]), 2 * int(A.shape[-1]), int(Out.shape[-1])
     params = a4w8_launch_params(kernel_name, M, N, K)
