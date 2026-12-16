@@ -241,11 +241,18 @@ def test_half_invariants(m, n):
         _, i = topk_select(x, 1, end=end, tie="low")
         torch.cuda.synchronize()
         want(int(i[3]) == -1, f"{tag}: an empty row yields -1")
-        for width in (7, 32327, 129287):
-            tail = torch.zeros(4, width + 7, dtype=dtype)[:, :width]
+        for width in (7, 32327, 129280, 129287):
+            pitch = width + (7 if width % 8 else 8)
+            storage = torch.full((4, pitch), float("nan"), dtype=dtype)
+            tail = storage[:, :width].zero_()
             tail[:, -1] = 3
             tail[1, 0] = 3
             tail[2, -2] = 2
+            full = topk_select(tail, 1, tie="low")[1]
+            want(
+                full.flatten().tolist() == [width - 1, 0, width - 1, width - 1],
+                f"{tag}: full rows exclude NaN padding at width {width}",
+            )
             lengths = torch.tensor([width, width, width - 1, 0], dtype=dtypes.i32)
             selected = topk_select(tail, 1, end=lengths, tie="low")[1]
             want(
