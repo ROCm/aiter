@@ -72,6 +72,27 @@ def test_biased_grouped_topk_split(tokens, input_scale):
     torch.testing.assert_close(actual_weights, weights, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("tokens,valid", [(64, 0), (64, 37), (64, 64), (4096, 4095)])
+def test_biased_grouped_topk_split_num_valid_rows(tokens, valid):
+    """Graph-padded steps: rows at or past num_valid_rows get id -1 and weight 0,
+    and real rows match the unpadded call exactly."""
+    if not torch.cuda.is_available() or get_gfx_runtime() not in MUSE_SPLIT_TOPK_ARCHS:
+        pytest.skip("gfx950 or gfx1250 required")
+
+    parts, bias = _inputs(tokens, 2.75)
+    count = torch.tensor([valid], dtype=torch.int32, device="cuda")
+    weights, ids = biased_grouped_topk_split(
+        parts, bias, _TOPK, 2.75, _ROUTE_SCALE, num_valid_rows=count
+    )
+    ref_weights, ref_ids = biased_grouped_topk_split(
+        parts, bias, _TOPK, 2.75, _ROUTE_SCALE
+    )
+    torch.testing.assert_close(ids[:valid], ref_ids[:valid], rtol=0, atol=0)
+    torch.testing.assert_close(weights[:valid], ref_weights[:valid], rtol=0, atol=0)
+    assert bool((ids[valid:] == -1).all()), "padding rows must route to -1"
+    assert bool((weights[valid:] == 0).all()), "padding rows must weigh 0"
+
+
 def test_biased_grouped_topk_split_rejects_other_archs(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")

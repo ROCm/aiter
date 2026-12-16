@@ -604,6 +604,7 @@ def _biased_grouped_topk_split_fake(
     topk: int,
     input_scale: float,
     routed_scaling_factor: float = 1.0,
+    num_valid_rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     shape = (parts.shape[0], topk)
     return (
@@ -624,6 +625,7 @@ def biased_grouped_topk_split(
     topk: int,
     input_scale: float,
     routed_scaling_factor: float = 1.0,
+    num_valid_rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route 256 experts from split FP32 logits on gfx950 and wave32.
 
@@ -632,6 +634,11 @@ def biased_grouped_topk_split(
     Logits and bias must be 32-byte aligned, with dense columns and a logit
     row stride divisible by eight. ``routed_scaling_factor`` scales the
     normalized weights.
+
+    ``num_valid_rows``: optional int32 device tensor whose first element is the
+    count of real rows. Rows at or past it are padding: their ids are written
+    -1 and their weights 0. Read on device, so a replayed CUDA graph follows
+    each step's count.
     """
     arch = get_gfx_runtime()
     if arch not in MUSE_SPLIT_TOPK_ARCHS:
@@ -639,7 +646,7 @@ def biased_grouped_topk_split(
             f"biased_grouped_topk_split supports {MUSE_SPLIT_TOPK_ARCHS}, not {arch}"
         )
     weights, ids = _biased_grouped_topk_split_fake(
-        parts, correction_bias, topk, input_scale, routed_scaling_factor
+        parts, correction_bias, topk, input_scale, routed_scaling_factor, num_valid_rows
     )
     biased_grouped_topk_hip(
         parts,
@@ -650,6 +657,7 @@ def biased_grouped_topk_split(
         1,
         True,
         routed_scaling_factor,
+        num_valid_rows,
         split_input_scale=input_scale,
     )
     return weights, ids
