@@ -264,23 +264,76 @@ def _dense_on_gfx950():
 
 
 def _use_dense_flydsl():
-    return (
-        _FLYDSL_AVAILABLE
-        and _dense_on_gfx950()
-        and os.getenv("AITER_DISABLE_FLYDSL_MHA_FWD") != "1"
-    )
+    return _FLYDSL_AVAILABLE and _dense_on_gfx950()
 
 
-def _force_dense_flydsl(q, v):
-    # Leave Triton-only dtypes and dimensions on their original path.
+def _supports_dense_flydsl(q, v):
     return (
-        os.getenv("AITER_FORCE_FLYDSL_MHA_FWD") == "1"
-        and _use_dense_flydsl()
+        _use_dense_flydsl()
         and q.dtype
         in (torch.bfloat16, torch.float16, torch.float32, torch.float8_e4m3fn)
         and q.size(-1) <= 256
         and v.size(-1) <= 256
     )
+
+
+def _force_dense_flydsl(q, v):
+    return os.getenv("AITER_FORCE_FLYDSL_MHA_FWD") == "1" and _supports_dense_flydsl(
+        q, v
+    )
+
+
+def _gfx950_bf16_fwd_backend(sq, sk, batch_heads, d, dv, causal):
+    """MI355X dense preference. The selected kernel must still pass its capability gate."""
+    if dv != 128 or d not in (128, 192) or sq <= 128 or sk == 0:
+        return "flydsl"
+
+    # With 128-row tiles, 32768 query rows give one block per CU on MI355X.
+    # The crossover differs for causal and full attention.
+    rows = batch_heads * sq
+    if sq != sk:
+        if min(sq, sk) >= 2048:
+            if sq < sk:
+                return "asm" if d == 192 and not causal else "opus"
+            return "asm" if d == 192 and causal else "flydsl"
+        return "asm" if d == 192 and not causal and sk >= 256 else "flydsl"
+    if d == 128:
+        if causal and sq <= 1536 and rows <= 32768:
+            return "flydsl"
+        if not causal and (sq <= 512 or (sq <= 1024 and rows < 32768)):
+            return "flydsl"
+        if causal and (sq >= 6144 or rows >= 98304):
+            return "asm"
+        if not causal and sq >= 1536 and rows < 32768:
+            return "asm"
+        return "opus"
+
+    # D192/V128 uses smaller FlyDSL causal tiles up to 1024 and from 2048
+    # onwards. ASM wins the intermediate lengths and larger GQA grids.
+    if causal:
+        if rows <= 32768 and (sq <= 1024 or sq >= 2048):
+            return "flydsl"
+        if 1024 < sq < 2048 and rows >= 98304:
+            return "flydsl"
+        return "opus" if rows >= 131072 else "asm"
+    return "opus" if rows >= 49152 else "asm"
+
+
+def _gfx950_fp8_fwd_backend(sq, sk, batch_heads, d, causal, q_descale):
+    # Nonuniform [B, Hkv] scales failed the FP32 reference on gfx950 ASM.
+    if q_descale is None or q_descale.shape != (1,) or sq != sk or sq <= 128:
+        return "flydsl"
+    if d == 128:
+        if causal:
+            return "asm" if sq >= 2048 and batch_heads * sq >= 65536 else "flydsl"
+        if sq >= 2048 and batch_heads * sq < 32768:
+            return "flydsl"
+        return "asm" if sq >= 512 else "flydsl"
+    if d == 256:
+        if causal and 256 < sq <= 1024 and batch_heads * sq <= 16384:
+            return "flydsl"
+        return "asm"
+    return "flydsl"
 
 
 def mha_fwd(
@@ -2357,7 +2410,7 @@ def _reject_sink_autograd(entry, bwd_entry, grad_enabled, sink_ptr, q, k, v):
     if (
         sink_ptr is not None
         and entry == "flash_attn_func"
-        and ((ENABLE_CK and _use_dense_flydsl()) or _force_dense_flydsl(q, v))
+        and _supports_dense_flydsl(q, v)
         and q.dtype in (torch.bfloat16, torch.float16, torch.float32)
     ):
         return
@@ -2512,13 +2565,12 @@ def _flash_attn_forward(
         # The fmha_v3_fwd ASM kernels take no sink arguments: dispatching a call
         # with sink_ptr or sink_size to them would silently drop the sink term.
         # `not swa` does not exclude sinks, since a window that covers the whole
-        # sequence is reset to -1 above, so route any sink request to CK
-        # (mha_fwd), which applies sinks under both causal and window masks.
+        # sequence is reset to -1 above. mha_fwd applies both sink variants.
         ret = ret and (sink_size == 0 and sink_ptr is None)
         ret = ret and (q.dtype == dtypes.bf16 or is_fmha_v3_fp8())
         ret = ret and (cu_seqlens_q is None and cu_seqlens_kv is None)
         # FP8 ASM kernels assemble the GQA-shift from a fixed log2 table
-        # (1,2,4,8,16); arbitrary divisor ratios route to CK.
+        # (1,2,4,8,16). Other divisor ratios need the fallback.
         if is_fmha_v3_fp8():
             gqa_ratio = nhead_q // nhead_k
             ret = ret and ((gqa_ratio & (gqa_ratio - 1)) == 0)
@@ -2639,7 +2691,8 @@ def _flash_attn_forward(
     def _can_impl_fmha_fwd_hd128_bf16_opus():
         # Symmetric D_QK == D_V in {64, 128}: one kernel template, only the head dim
         # differs. The sliding window exists at D=128 only, and not with a sink.
-        if int(os.environ.get("AITER_ENABLE_FMHA_OPUS", "0")) == 0:
+        default = "1" if _use_dense_flydsl() else "0"
+        if not int(os.getenv("AITER_ENABLE_FMHA_OPUS", default)):
             return False
         if hdim_q != hdim_v or hdim_q not in (64, 128):
             return False
@@ -2657,7 +2710,7 @@ def _flash_attn_forward(
         return not seqlen_k * kv_stride * k.element_size() >= 1 << 32
 
     def _can_impl_fmha_fwd_hd192_v128_bf16_opus():
-        # OPUS gfx950 dense D_QK=192 / D_V=128 bf16 forward. Enabled by DEFAULT (no env)
+        # OPUS gfx950 dense D_QK=192 / D_V=128 bf16 forward.
         if int(os.environ.get("AITER_DISABLE_FMHA_OPUS", "0")) != 0:
             return False
         # No sliding window or sink on this head-dim pair; only D=128 / symmetric do.
@@ -2717,8 +2770,38 @@ def _flash_attn_forward(
     _validate_cu("cu_seqlens_kv", cu_seqlens_kv)
 
     assert num_splits >= 0, f"num_splits must be >= 0 (0=auto), got {num_splits}"
-    force_flydsl = _force_dense_flydsl(q, v)
-    if not force_flydsl and can_impl_fmha_native():
+    # Keep the original dispatch on other architectures and when FlyDSL is
+    # unavailable. A rejected preference falls through to the dense kernel.
+    preferred = None
+    if _supports_dense_flydsl(q, v):
+        if _force_dense_flydsl(q, v):
+            preferred = "flydsl"
+        elif q.dtype == torch.bfloat16:
+            if int(os.getenv("AITER_ENABLE_FMHA_OPUS", "0")):
+                preferred = "opus"
+            elif window_size_left >= 0 or sink_ptr is not None:
+                preferred = "flydsl"
+            else:
+                preferred = _gfx950_bf16_fwd_backend(
+                    seqlen_q, seqlen_k, batch_size * nhead_q, hdim_q, hdim_v, causal
+                )
+                # OPUS rounds scaled Q to BF16. Keep the saved LSE consistent
+                # with the unrounded QK recomputation used by backward.
+                if (
+                    preferred == "opus"
+                    and return_lse
+                    and any(t.requires_grad for t in (q, k, v))
+                ):
+                    preferred = "flydsl"
+            if preferred == "opus" and int(os.getenv("AITER_DISABLE_FMHA_OPUS", "0")):
+                preferred = "flydsl"
+        elif q.dtype == torch.float8_e4m3fn:
+            preferred = _gfx950_fp8_fwd_backend(
+                seqlen_q, seqlen_k, batch_size * nhead_q, hdim_q, causal, q_descale
+            )
+        else:
+            preferred = "flydsl"
+    if preferred is None and can_impl_fmha_native():
         ns = (
             num_splits
             if num_splits >= 1
@@ -2741,7 +2824,7 @@ def _flash_attn_forward(
             return out_, softmax_lse, S_dmask, rng_state
         # ns <= 1 (0 = heuristic fallback, 1 = forced no-split) -> existing dispatch
     # can_impl_fmha_native() False -> num_splits ignored, existing dispatch
-    if not force_flydsl and can_impl_fmha_fwd_with_sink_asm():
+    if preferred is None and can_impl_fmha_fwd_with_sink_asm():
         # gfx1250 ASM bf16 path: q/k/v are bshd; kernel reads strides directly,
         # no API-side permute.  softmax_scale is forwarded as-is (kernel applies
         # it internally to Q·K^T).  sink_ptr is passed through verbatim -- it is
@@ -2764,7 +2847,7 @@ def _flash_attn_forward(
         )
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif not force_flydsl and can_impl_fmha_fwd_mxfp8_asm():
+    elif preferred is None and can_impl_fmha_fwd_mxfp8_asm():
         # gfx1250 ASM MXFP8 path: fp8 q/k/v with e8m0 block-scale descales.
         # q/k/v are bshd; the kernel reads strides directly (no API-side
         # permute).  Output is bf16; softmax_scale is forwarded as-is.
@@ -2782,7 +2865,7 @@ def _flash_attn_forward(
         )
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif not force_flydsl and can_impl_fmha_fwd_bf16_opus():
+    elif preferred in (None, "opus") and can_impl_fmha_fwd_bf16_opus():
         # OPUS gfx950 dense forward (shared entry point; dispatches symmetric D=64/128
         # vs D_QK=192/D_V=128 in C++ by head dim). The S_dmask/rng slots stay unused
         # placeholders (the gate guarantees no dropout mask).
@@ -2804,7 +2887,7 @@ def _flash_attn_forward(
         )
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif not force_flydsl and can_impl_fmha_v3_fwd() and seqlen_q > 128:
+    elif preferred in (None, "asm") and seqlen_q > 128 and can_impl_fmha_v3_fwd():
         out_, softmax_lse, S_dmask, rng_state = fmha_v3_fwd(
             q,
             k,
@@ -2825,6 +2908,38 @@ def _flash_attn_forward(
             v_descale,
             None,
         )
+    elif (
+        preferred is not None
+        and q.dtype == torch.float8_e4m3fn
+        and q_descale is not None
+        and k_descale is not None
+        and v_descale is not None
+        and out is None
+        and not dropout_p
+        and not return_softmax
+        and bias is None
+        and alibi_slopes is None
+        and cu_seqlens_q is None
+        and cu_seqlens_kv is None
+    ):
+        out_, softmax_lse = _dense_fp8_forward(
+            q,
+            k,
+            v,
+            q_descale,
+            k_descale,
+            v_descale,
+            softmax_scale,
+            causal,
+            window_size_left,
+            window_size_right,
+            sink_size,
+            sink_ptr,
+            return_lse,
+            False,
+        )
+        S_dmask = q.new_empty((0,))
+        rng_state = q.new_empty((2,), dtype=torch.int64)
     else:
         out_, softmax_lse, S_dmask, rng_state = mha_fwd(
             q,
@@ -2848,14 +2963,16 @@ def _flash_attn_forward(
             v_descale,
             sink_ptr,
             None,
-            signed_scores=force_flydsl and not ENABLE_CK and return_softmax,
+            signed_scores=preferred is not None and not ENABLE_CK and return_softmax,
         )
-        if force_flydsl and return_lse and seqlen_k == 0:
+        if preferred is not None and return_lse and seqlen_k == 0:
             # The frontends use different sentinels for an empty KV sequence.
             # Keep the +inf convention of the direct CK/ASM API.
             if not ENABLE_CK:
                 softmax_lse.zero_()
-            elif can_impl_fmha_fwd_bf16_opus():
+            elif (
+                hdim_q == 192 or int(os.getenv("AITER_ENABLE_FMHA_OPUS", "0"))
+            ) and can_impl_fmha_fwd_bf16_opus():
                 if sink_ptr is None:
                     softmax_lse.fill_(-torch.inf)
                 else:
@@ -3643,13 +3760,10 @@ def flash_attn_func(
 ):
     """dropout_p should be set to 0.0 during evaluation
 
-    On gfx950 FlyDSL serves the dense fallback, including compiled and
-    gradient-tracked calls. AITER_FORCE_FLYDSL_MHA_FWD=1 also routes dense
-    BF16/FP16 calls through FlyDSL ahead of OPUS, ASM and Triton (ENABLE_CK=0),
-    including FP32 through the Triton entry.
-    This choice is retained for backward. For scaled E4M3 inference it also
-    covers per-tensor and per-KV-head descales. AITER_DISABLE_FLYDSL_MHA_FWD=1
-    takes precedence and restores the original backend selection.
+    On gfx950 with FlyDSL installed, dense attention selects OPUS, ASM v3 or
+    FlyDSL by shape for either value of ENABLE_CK. ENABLE_CK=0 retains the
+    Triton-style dropout scores and empty-KV LSE. AITER_FORCE_FLYDSL_MHA_FWD=1
+    bypasses OPUS and ASM for supported inputs, including backward.
 
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in KV with fewer heads
     than Q. Note that the number of heads in Q must be divisible by the number of heads in KV.
@@ -3722,9 +3836,10 @@ def flash_attn_func(
 
     # The dedicated FP8 and gfx1250 kernels bypass FlashAttnFunc autograd.
     is_grad = torch.is_grad_enabled() and any(x.requires_grad for x in [q, k, v])
-    force_flydsl = _force_dense_flydsl(q, v)
+    dense_flydsl = _supports_dense_flydsl(q, v)
+    use_dense_dispatch = ENABLE_CK or dense_flydsl
     if (
-        force_flydsl
+        dense_flydsl
         and q.dtype == torch.float8_e4m3fn
         and _has_any_descale
         and not is_grad
@@ -3735,28 +3850,32 @@ def flash_attn_func(
         and cu_seqlens_q is None
         and cu_seqlens_kv is None
     ):
-        out, lse = _dense_fp8_forward(
+        out, lse, _, _ = _flash_attn_forward(
             q,
             k,
             v,
-            q_descale,
-            k_descale,
-            v_descale,
-            softmax_scale,
+            dropout_p,
+            q.size(-1) ** -0.5 if softmax_scale is None else softmax_scale,
             causal,
             window_size[0],
             window_size[1],
             window_size[2] if len(window_size) == 3 else 0,
-            sink_ptr,
+            bias,
+            alibi_slopes,
+            q_descale,
+            k_descale,
+            v_descale,
             return_lse,
             False,
+            sink_ptr=sink_ptr,
+            num_splits=num_splits,
         )
         return (out, lse) if return_lse else out
     if (
         _FLYDSL_AVAILABLE
         and not is_grad
         and not (
-            (ENABLE_CK or force_flydsl)
+            use_dense_dispatch
             and _dense_on_gfx950()
             and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
         )
@@ -3796,44 +3915,46 @@ def flash_attn_func(
             "configuration with descale support"
         )
 
-    if not ENABLE_CK and not force_flydsl:
-        from .triton.attention.mha import flash_attn_func as flash_attn_func_triton
-
-        return flash_attn_func_triton(
-            q=q,
-            k=k,
-            v=v,
-            dropout_p=dropout_p,
-            softmax_scale=softmax_scale,
-            causal=causal,
-            window_size=window_size,
-            bias=bias,
-            alibi_slopes=alibi_slopes,
-            deterministic=deterministic,
-            return_lse=return_lse,
-            return_attn_probs=return_attn_probs,
-            sink=sink_ptr,
+    if use_dense_dispatch:
+        return FlashAttnFunc.apply(
+            q,
+            k,
+            v,
+            dropout_p,
+            softmax_scale,
+            causal,
+            window_size,
+            bias,
+            alibi_slopes,
+            deterministic,
+            return_lse,
+            return_attn_probs,
+            torch.is_grad_enabled(),
+            True,  # is_v3_atomic_fp32
+            how_v3_bf16_cvt,
+            cu_seqlens_q,
+            cu_seqlens_kv,
+            sink_ptr,
+            num_splits,
         )
-    return FlashAttnFunc.apply(
-        q,
-        k,
-        v,
-        dropout_p,
-        softmax_scale,
-        causal,
-        window_size,
-        bias,
-        alibi_slopes,
-        deterministic,
-        return_lse,
-        return_attn_probs,
-        torch.is_grad_enabled(),
-        True,  # is_v3_atomic_fp32
-        how_v3_bf16_cvt,
-        cu_seqlens_q,
-        cu_seqlens_kv,
-        sink_ptr,
-        num_splits,
+
+    # CK-free builds on other GPUs and inputs outside FlyDSL's coverage.
+    from .triton.attention.mha import flash_attn_func as flash_attn_func_triton
+
+    return flash_attn_func_triton(
+        q=q,
+        k=k,
+        v=v,
+        dropout_p=dropout_p,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        window_size=window_size,
+        bias=bias,
+        alibi_slopes=alibi_slopes,
+        deterministic=deterministic,
+        return_lse=return_lse,
+        return_attn_probs=return_attn_probs,
+        sink=sink_ptr,
     )
 
 
@@ -5574,7 +5695,9 @@ def flash_attn_fp8_pertensor_func(
     sink_ptr=None,
 ):
     if (
-        _force_dense_flydsl(q, v)
+        not ENABLE_CK
+        and sink_ptr is None
+        and _supports_dense_flydsl(q, v)
         and q.dtype == torch.float8_e4m3fn
         and not (torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)))
     ):
@@ -5594,7 +5717,7 @@ def flash_attn_fp8_pertensor_func(
             window_size[2] if len(window_size) == 3 else 0,
             sink_ptr,
             False,
-            not ENABLE_CK and sink_ptr is None,
+            True,
         )
         return out
     if not ENABLE_CK and sink_ptr is None:

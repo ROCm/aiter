@@ -1262,9 +1262,10 @@ def test_dense_inference(B, sq, sk, h, hk, d, dtype, causal, lse, dropout_p, lay
     if dropout_p:
         nbytes += B * h * sq * sk
     ret = {"gfx": get_gfx_runtime()}
-    for name, disable in {"flydsl": "0", "ck": "1"}.items():
+    # Simulate a build without FlyDSL for the CK baseline.
+    for name in ("flydsl", "ck"):
         with (
-            patch.dict(os.environ, {"AITER_DISABLE_FLYDSL_MHA_FWD": disable}),
+            patch.object(mha, "_FLYDSL_AVAILABLE", name == "flydsl"),
             patch.object(mha, "_mha_fwd_ck", wraps=mha._mha_fwd_ck) as ck,
         ):
             data, us = run_perftest(
@@ -1301,31 +1302,91 @@ def test_dense_inference(B, sq, sk, h, hk, d, dtype, causal, lse, dropout_p, lay
 
 
 def check_dense_routing():
-    """Test the default and escape hatches at the actual CK boundary."""
+    """Check the architecture and optional dependency at the CK boundary."""
     q, k, v = torch.randn(3, 2, 129, 6, 80, dtype=dtypes.bf16, device="cuda")
-    with patch.dict(os.environ):
-        os.environ.pop("AITER_DISABLE_FLYDSL_MHA_FWD", None)
-        with patch.object(
-            mha, "_mha_fwd_ck", side_effect=AssertionError("unexpected CK")
-        ):
-            flash_attn_func(q, k, v, num_splits=2)
-            out, lse = flash_attn_func(q, k[:, :0], v[:, :0], return_lse=True)
-            assert out.count_nonzero() == 0 and torch.isposinf(lse).all()
+    with patch.object(mha, "_mha_fwd_ck", side_effect=AssertionError("unexpected CK")):
+        flash_attn_func(q, k, v, num_splits=2)
+        out, lse = flash_attn_func(q, k[:, :0], v[:, :0], return_lse=True)
+        assert out.count_nonzero() == 0 and torch.isposinf(lse).all()
 
-        with patch.object(
-            mha, "_mha_fwd_ck", return_value=(torch.empty_like(q), None, None, None)
-        ) as ck:
-            with patch.object(mha, "get_gfx_runtime", return_value="gfx942"):
-                flash_attn_func(q, k, v)
-                ck.assert_called_once()
-            ck.reset_mock()
-            os.environ["AITER_DISABLE_FLYDSL_MHA_FWD"] = "1"
+    with patch.object(
+        mha, "_mha_fwd_ck", return_value=(torch.empty_like(q), None, None, None)
+    ) as ck:
+        with patch.object(mha, "get_gfx_runtime", return_value="gfx942"):
+            flash_attn_func(q, k, v)
+            ck.assert_called_once()
+        ck.reset_mock()
+        with patch.object(mha, "_FLYDSL_AVAILABLE", False):
             flash_attn_func(q, k, v)
             ck.assert_called_once()
 
 
+def check_dense_auto_dispatch():
+    """Changing ENABLE_CK must not change the dense BF16 kernel or result."""
+    torch.manual_seed(19)
+    with (
+        patch.dict(os.environ, {"AITER_FORCE_FLYDSL_MHA_FWD": "0"}),
+        patch.object(
+            mha, "fmha_fwd_bf16_opus_fwd", wraps=mha.fmha_fwd_bf16_opus_fwd
+        ) as opus,
+        patch.object(mha, "fmha_v3_fwd", wraps=mha.fmha_v3_fwd) as asm,
+        patch.object(mha, "mha_fwd", wraps=mha.mha_fwd) as fly,
+    ):
+        os.environ.pop("AITER_ENABLE_FMHA_OPUS", None)
+        os.environ.pop("AITER_DISABLE_FMHA_OPUS", None)
+        for d, sq, causal, grad, expected in (
+            (64, 512, False, False, fly),
+            (128, 1024, False, False, fly),
+            (128, 2048, True, False, opus),
+            (128, 2048, True, True, fly),
+            (192, 512, False, False, asm),
+            (192, 512, True, False, fly),
+            (192, 4096, False, False, opus),
+            (192, 4096, True, False, asm),
+        ):
+            qkv = [
+                torch.randn(
+                    1,
+                    sq,
+                    h,
+                    dim,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    requires_grad=grad,
+                )
+                for h, dim in ((16, d), (4, d), (4, min(d, 128)))
+            ]
+            outputs = []
+            for ck in (True, False):
+                for fn in (opus, asm, fly):
+                    fn.reset_mock()
+                with patch.object(mha, "ENABLE_CK", ck):
+                    outputs.append(flash_attn_func(*qkv, causal=causal))
+                assert sum(fn.call_count for fn in (opus, asm, fly)) == 1
+                expected.assert_called_once()
+            assert torch.equal(*outputs)
+            assert torch.isfinite(outputs[0]).all()
+
+        # ASM must never receive the per-KV-head scales that failed the
+        # reference check, even when its D128 kernel wins for a single scale.
+        q, k, v = [
+            torch.randn(2, 1024, h, 128, device="cuda").to(torch.float8_e4m3fn)
+            for h in (8, 2, 2)
+        ]
+        for shape, causal, count in (
+            ((1,), False, 1),
+            ((1,), True, 0),
+            ((2, 2), False, 0),
+        ):
+            asm.reset_mock()
+            scales = [torch.rand(shape, device="cuda") * 0.4 + 0.8 for _ in range(3)]
+            out = aiter.flash_attn_fp8_pertensor_func(q, k, v, *scales, causal=causal)
+            assert asm.call_count == count
+            assert out.dtype == torch.bfloat16 and torch.isfinite(out).all()
+
+
 def check_dense_fast_paths():
-    """Force the original OPUS, ASM and ENABLE_CK=0 shapes through FlyDSL."""
+    """Check the unified dense route and the explicit FlyDSL override."""
     from aiter.ops.triton.attention import mha as triton_mha
     from aiter.ops.triton.attention import mha_v3 as triton_v3
 
@@ -1338,10 +1399,23 @@ def check_dense_fast_paths():
         return torch.randn(2, s, h, d, device="cuda", dtype=torch.bfloat16)
 
     q = rand(193, 4, 128)
+    with (
+        patch.object(mha, "ENABLE_CK", False),
+        patch.dict(os.environ, {"AITER_FORCE_FLYDSL_MHA_FWD": "0"}),
+        patch.object(triton_mha, "flash_attn_func", return_value=q) as fallback,
+    ):
+        assert mha._supports_dense_flydsl(q, q)
+        assert not mha._force_dense_flydsl(q, q)
+        with patch.object(mha, "_FLYDSL_AVAILABLE", False):
+            flash_attn_func(q, q, q)
+            fallback.assert_called_once()
+        fallback.reset_mock()
+        wide = rand(32, 4, 512)
+        flash_attn_func(wide, wide, wide)
+        fallback.assert_called_once()
+
     with patch.dict(os.environ, {"AITER_FORCE_FLYDSL_MHA_FWD": "1"}):
         assert mha._force_dense_flydsl(q, q)
-        with patch.dict(os.environ, {"AITER_DISABLE_FLYDSL_MHA_FWD": "1"}):
-            assert not mha._force_dense_flydsl(q, q)
         with patch.object(mha, "get_gfx_runtime", return_value="gfx942"):
             assert not mha._force_dense_flydsl(q, q)
         with patch.object(mha, "_FLYDSL_AVAILABLE", False):
@@ -1355,7 +1429,10 @@ def check_dense_fast_paths():
         patch.object(triton_mha, "flash_attn_func", unexpected),
         patch.object(triton_v3, "flash_attn_func", unexpected),
     ):
-        with patch.object(mha, "ENABLE_CK", False):
+        with (
+            patch.object(mha, "ENABLE_CK", False),
+            patch.dict(os.environ, {"AITER_FORCE_FLYDSL_MHA_FWD": "0"}),
+        ):
             k, v = rand(256, 2, 128), rand(256, 2, 128)
             out, lse, scores = torch.compile(flash_attn_func, fullgraph=True)(
                 q, k, v, dropout_p=0.25, return_lse=True, return_attn_probs=True
@@ -1402,6 +1479,7 @@ def check_dense_fast_paths():
             (True, True, 192, 128),
             (True, False, 128, 128),
             (False, False, 128, 128),
+            (False, True, 192, 128),
         ):
             os.environ["AITER_ENABLE_FMHA_OPUS"] = str(int(opus))
             os.environ["AITER_DISABLE_FMHA_OPUS"] = str(int(not opus))
@@ -1444,7 +1522,12 @@ def check_dense_fast_paths():
             ]
             ref, ref_lse = run_torch_batch(*inputs, d**-0.5, True, True, None, (-1, -1))
             for ck in ((True, False) if per_head else (True,)):
-                with patch.object(mha, "ENABLE_CK", ck):
+                with (
+                    patch.object(mha, "ENABLE_CK", ck),
+                    patch.dict(
+                        os.environ, {"AITER_FORCE_FLYDSL_MHA_FWD": str(int(ck))}
+                    ),
+                ):
                     out = aiter.flash_attn_fp8_pertensor_func(
                         *qkv, *scales, causal=True
                     )
@@ -1786,7 +1869,6 @@ def check_dense_inference():
             os.environ,
             {
                 "AITER_ENABLE_FMHA_OPUS": "0",
-                "AITER_DISABLE_FLYDSL_MHA_FWD": "0",
                 "AITER_FORCE_FLYDSL_MHA_FWD": "0",
             },
         ),
@@ -1800,6 +1882,7 @@ def check_dense_inference():
                 mha, "_mha_bwd_ck", side_effect=AssertionError("unexpected CK backward")
             ),
         ):
+            check_dense_auto_dispatch()
             check_dense_fast_paths()
             check_dense_long_forward()
             check_dense_graph_replay()

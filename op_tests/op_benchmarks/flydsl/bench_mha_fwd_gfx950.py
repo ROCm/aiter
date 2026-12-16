@@ -12,6 +12,7 @@ import argparse
 import csv
 import os
 from dataclasses import asdict, dataclass
+from functools import partial
 from statistics import median
 from unittest.mock import patch
 
@@ -96,7 +97,50 @@ def inputs(c):
                 ]
             ref_inputs[i] *= factor
     ref = attention_ref(*ref_inputs, causal=c.causal, window_size=window, sink=sink)[0]
-    return lambda: fn(q, k, v, **args), ref
+    public = partial(fn, q, k, v, **args)
+    # Call each baseline directly. The public route is now shape-dependent
+    # for both values of ENABLE_CK and may select FlyDSL on its own.
+    if c.backend == "opus":
+        baseline = partial(
+            mha.fmha_fwd_bf16_opus_fwd,
+            q,
+            k,
+            v,
+            c.d**-0.5,
+            c.causal,
+            window_size_left=window[0],
+            sink=sink,
+        )
+        return (baseline, public), ref
+    if c.backend == "asm":
+
+        def asm():
+            return mha.fmha_v3_fwd(
+                q,
+                k,
+                v,
+                0.0,
+                c.d**-0.5,
+                c.causal,
+                *window,
+                False,
+                False,
+                1,
+                q_descale=args.get("q_descale"),
+                k_descale=args.get("k_descale"),
+                v_descale=args.get("v_descale"),
+            )[0]
+
+        return (asm, public), ref
+    if c.dtype == "fp8":
+        from aiter.ops.triton.attention.mha_v3 import flash_attn_func as triton_fwd
+
+        args.pop("sink_ptr")
+    else:
+        from aiter.ops.triton.attention.mha import flash_attn_func as triton_fwd
+
+        args["sink"] = args.pop("sink_ptr")
+    return (partial(triton_fwd, q, k, v, **args), public), ref
 
 
 def measure(fn, expected, repeat):
@@ -131,7 +175,7 @@ def measure(fn, expected, repeat):
 
 @torch.no_grad()
 def compare(c, repeat, rounds):
-    fn, ref = inputs(c)
+    functions, ref = inputs(c)
     fp8 = c.dtype == "fp8"
     triton = c.backend == "triton"
     expected = {
@@ -144,18 +188,14 @@ def compare(c, repeat, rounds):
         if c.feature == "tensor" and c.d == 128
         else "dense_fwd_kernel"
     )
-    settings = {
-        "AITER_ENABLE_FMHA_OPUS": str(int(c.backend == "opus")),
-        "AITER_DISABLE_FMHA_OPUS": str(int(c.backend != "opus")),
-        "AITER_DISABLE_FLYDSL_MHA_FWD": "0",
-    }
+    settings = {"AITER_FORCE_FLYDSL_MHA_FWD": "1"}
     row = asdict(c)
     times = [[], []]
     core = [[], []]
     with patch.object(mha, "ENABLE_CK", not triton), patch.dict(os.environ, settings):
         for r in range(rounds):
             for i in ((0, 1) if r % 2 == 0 else (1, 0)):
-                os.environ["AITER_FORCE_FLYDSL_MHA_FWD"] = str(i)
+                fn = functions[i]
                 label = ("base", "fly")[i]
                 if r == 0:
                     out = fn()

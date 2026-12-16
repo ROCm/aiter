@@ -1293,14 +1293,12 @@ def test_flash_attn_func_opus(
     ids=_OPUS_BATCH_IDS,
 )
 def test_flash_attn_func_opus_d192_v128(
-    batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, causal
+    batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, causal, monkeypatch
 ):
-    """OPUS gfx950 dense D_QK=192/D_V=128 forward through flash_attn_func, with LSE.
-
-    Enabled by default (no env), so no monkeypatch.
-    """
+    """Exercise all supported OPUS D192/V128 shapes independently of tuning."""
     if get_gfx() != "gfx950":
         pytest.skip("opus D=192 kernel requires gfx950")
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
     _run_opus_batch_case(
         batch_size, seqlen_q, seqlen_kv, nheads, nheads_k, 192, 128, causal
     )
@@ -1537,9 +1535,7 @@ def test_flash_attn_func_sink_requires_grad(d, grad_on):
     sink = torch.randn(
         nheads, device="cuda", dtype=torch.float32, requires_grad=grad_on == "sink"
     )
-    if (
-        mha_ops.ENABLE_CK and mha_ops._use_dense_flydsl()
-    ) or mha_ops._force_dense_flydsl(q, v):
+    if mha_ops._supports_dense_flydsl(q, v):
         out = aiter.flash_attn_func(q, k, v, sink_ptr=sink)
         out.sum().backward()
         for x in (q, k, v) if grad_on == "qkv" else (sink,):
@@ -1630,6 +1626,9 @@ def test_flash_attn_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
     if get_gfx() not in ("gfx942", "gfx950"):
         pytest.skip("fmha_v3_fwd ASM kernels require gfx942/gfx950")
     batch_size, seqlen, nheads, nheads_k, hdim = 2, 256, 8, 2, 128
+    if mha_ops._use_dense_flydsl():
+        # Use a causal D128 shape in the ASM region of the gfx950 router.
+        seqlen, nheads, nheads_k = 2048, 32, 8
     sink_size = 4 if sink == "sink_size" else 0
     left = -1 if window == "unbounded" else seqlen
     window_size = (left, 0, sink_size)
