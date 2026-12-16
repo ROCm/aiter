@@ -492,8 +492,8 @@ If the `AITER_CUSTOM_AR_*` window and the one-shot window do not overlap,
 
 ## Tests and benchmarks
 
-Two multi-GPU tests check and time the kernels. The `--scenario` option selects
-what a test does:
+Two multi-GPU tests check and time the all-reduce kernels. The `--scenario`
+option selects what a test does:
 
 - `verify` is the default. It checks correctness and times the FlyDSL kernels.
 - `bench` compares the FlyDSL kernels with the stock kernels on the same
@@ -543,6 +543,13 @@ process. Each candidate is a CUDA graph of 10 back-to-back calls. The test
 times the replays in rounds and rotates the order of the candidates in each
 round. `op_tests/multigpu_tests/flydsl_allreduce_bench.py` describes the method
 and how it prevents bias in the comparison.
+
+`op_tests/multigpu_tests/test_flydsl_quick_reduce_scatter_all_gather.py` checks
+and times `reduce_scatter` and `all_gather`. It has no `--scenario` option. Its
+default run is one process group at TP2 that runs every check except the
+slow-reader test. `--full` runs every world size that fits, one process group
+each, and the slow-reader test. `--tp` names the world sizes, and `-s` adds the
+timed sweep.
 
 ## Notes
 
