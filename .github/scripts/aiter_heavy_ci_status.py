@@ -20,6 +20,8 @@ import urllib.request
 from collections.abc import Mapping
 from typing import Any
 
+from run_ci_label_gate import evaluate_run_ci_label
+
 CONTEXT = "Aiter Heavy CI Status"
 AITER_TEST_WORKFLOW = "Aiter Test"
 AITER_TEST_GATE_JOB = "Aiter Test Gate"
@@ -33,7 +35,9 @@ HEAVY_SUCCESS_JOB_PREFIXES = (
 )
 TRITON_LABELS = {"ci:triton-300x", "ci:triton-355"}
 TRITON_PATH_PREFIXES = (
+    "aiter/aot/triton/",
     "aiter/ops/triton/",
+    "aiter/utility/triton/",
     "op_tests/triton_tests/",
     "op_tests/op_benchmarks/triton/",
 )
@@ -41,15 +45,16 @@ TRITON_PATHS = {
     ".github/requirements/triton-test.txt",
     ".github/scripts/build_aiter_triton.sh",
     ".github/scripts/download_triton_wheel.sh",
+    ".github/scripts/ensure_zstd.sh",
     ".github/scripts/install_triton.sh",
     ".github/scripts/select_triton_tests.py",
     ".github/scripts/split_tests.sh",
     ".github/scripts/verify_triton_pin.py",
+    ".github/workflows/ci-config.yaml",
     ".github/workflows/prepare-triton-wheel.yaml",
     ".github/workflows/triton-test.yaml",
 }
 PR_EVENTS = {"pull_request", "pull_request_review"}
-BLOCKED_REVIEW_STATES = {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}
 MAX_PAGES = 30
 
 
@@ -155,37 +160,6 @@ def triton_tests_required(pr: dict[str, Any], paths: list[str]) -> tuple[bool, s
         if path in TRITON_PATHS or path.startswith(TRITON_PATH_PREFIXES):
             return True, "matching-changed-files"
     return False, "no-triton-changes"
-
-
-def current_review_decision(
-    api: GitHub, number: int, head_sha: str, author: str
-) -> str:
-    latest_terminal_state: dict[str, str] = {}
-    for review in api.pages(f"pulls/{number}/reviews"):
-        if review.get("commit_id") != head_sha:
-            continue
-        state = (review.get("state") or "").upper()
-        if state not in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
-            continue
-        login = ((review.get("user") or {}).get("login")) or ""
-        if login:
-            latest_terminal_state[login] = state
-
-    approvals = [
-        login
-        for login, state in latest_terminal_state.items()
-        if state == "APPROVED" and login != author
-    ]
-    changes_requested = [
-        login
-        for login, state in latest_terminal_state.items()
-        if state == "CHANGES_REQUESTED" and login != author
-    ]
-    if changes_requested:
-        return "CHANGES_REQUESTED"
-    if approvals:
-        return "APPROVED"
-    return "REVIEW_REQUIRED"
 
 
 def action_run_jobs(api: GitHub, run_id: int) -> list[dict[str, Any]]:
@@ -319,7 +293,6 @@ def evaluate_status(api: GitHub, number: int) -> tuple[str, str, str, str]:
     paths = [item.get("filename") or "" for item in files]
     head_sha = ((pr.get("head") or {}).get("sha")) or ""
     pr_url = pr.get("html_url") or ""
-    author = ((pr.get("user") or {}).get("login")) or ""
 
     if not head_sha:
         raise APIError("PR head SHA is missing")
@@ -334,11 +307,15 @@ def evaluate_status(api: GitHub, number: int) -> tuple[str, str, str, str]:
             head_sha,
         )
 
-    decision = current_review_decision(api, number, head_sha, author)
-    if decision in BLOCKED_REVIEW_STATES:
+    label_gate = evaluate_run_ci_label(
+        api,
+        number,
+        head_sha,
+    )
+    if not label_gate.authorized:
         return (
             "pending",
-            f"Waiting for non-author approval ({decision.lower()})",
+            f"Waiting for authorized run-ci label ({label_gate.reason})",
             pr_url,
             head_sha,
         )
@@ -384,18 +361,19 @@ def post_status(
 ) -> None:
     statuses = api.request(f"commits/{sha}/statuses?per_page=100")
     description = description[:140]
-    existing = next(
-        (
-            status
-            for status in statuses
-            if status.get("context") == CONTEXT
-            and status.get("state") == state
-            and status.get("description") == description
-            and status.get("target_url") == target_url
-        ),
-        None,
+    # The API lists statuses newest first, and only the newest one for a context
+    # counts. Skip the write only when that one already says the same thing: an
+    # identical older status (e.g. a success later overwritten by pending) must
+    # not stop the head from being set back to it.
+    latest = next(
+        (status for status in statuses if status.get("context") == CONTEXT), None
     )
-    if existing:
+    if (
+        latest
+        and latest.get("state") == state
+        and latest.get("description") == description
+        and latest.get("target_url") == target_url
+    ):
         return
     api.request(
         f"statuses/{sha}",

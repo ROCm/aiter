@@ -13,9 +13,9 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.runtime.device import get_rocm_arch
 
+from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
+from aiter.aot.flydsl.aot_launch import bind_aot
 from aiter.jit.utils.chip_info import get_cu_num
-from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
-from aiter.ops.flydsl.aot_launch import bind_aot
 from aiter.utility.graph_alloc import (
     capture_scoped_cache,
     is_capturing,
@@ -685,7 +685,10 @@ def gemm_a16w16_gfx950_kernel(
     num_pid_m = (m + block_m - 1) // block_m
     num_pid_n = (n + block_n - 1) // block_n
     block_swizzle = BlockSwizzle(
-        NUM_XCDS=8, NUM_PIDS_THRESHOLD=256, GROUP_M=param.group_m
+        NUM_XCDS=8,
+        NUM_PIDS_THRESHOLD=256,
+        GROUP_M=param.group_m,
+        GROUP_M_ON_ALL_GRIDS=True,
     )
     if const_expr(param.group_m <= 0):
         # Grid (n tiles, m tiles, splits): the same dispatch order as the linear

@@ -1,7 +1,7 @@
 gfx,cu_num,M,N,K,bias,dtype,outdtype,scaleAB,bpreshuffle,libtype,solidx,splitK,us,kernelName,err_ratio,tflops,bw
 gfx950,256,96,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,6434,7,6.0411,flydsl_hgemm_abf16_wbf16_bf16_t32x32x64x8_ks7_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0,87.48,1151.28
-gfx950,256,144,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,4648,7,8.6112,flydsl_hgemm_abf16_wbf16_bf16_t64x32x64x6_ks7_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0206,92.06,891.86
-gfx950,256,192,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,5841,7,9.8581,flydsl_hgemm_abf16_wbf16_bf16_t64x32x64x7_ks7_w2x1x1_bias0_ktail0_gm0_pft_gfx950,0.0203,107.22,852.6
+gfx950,256,144,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,0,8,7.3598,flydsl_hgemm_abf16_wbf16_bf16_t32x32x64x6_ks8_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0212,107.71,1043.5
+gfx950,256,192,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,0,7,8.0271,flydsl_hgemm_abf16_wbf16_bf16_t32x32x64x6_ks7_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0195,131.67,1047.08
 gfx950,256,208,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,17852,13,8.5589,flydsl_hgemm_abf16_wbf16_bf16_t64x96x64x4_ks13_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0,133.78,1010.25
 gfx950,256,256,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,139,7,10.2327,flydsl_hgemm_abf16_wbf16_bf16_t32x96x128x3_ks7_w2x2x2_bias0_ktail0_gm0_pft_gfx950,0.0,137.72,915.85
 gfx950,256,288,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,8552,7,9.4784,flydsl_hgemm_abf16_wbf16_bf16_t32x96x64x4_ks7_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0,167.27,1039.73
@@ -42,11 +42,11 @@ gfx950,256,88,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,64
 gfx950,256,104,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,12632,10,6.3029,flydsl_hgemm_abf16_wbf16_bf16_t64x32x64x5_ks10_w4x1x1_bias0_ktail0_gm0_pft_gfx950,0.0,90.83,1122.63
 gfx950,256,112,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,8187,5,6.6542,flydsl_hgemm_abf16_wbf16_bf16_t32x32x64x8_ks5_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0,92.66,1081.52
 gfx950,256,120,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,12577,10,6.4774,flydsl_hgemm_abf16_wbf16_bf16_t64x32x64x5_ks10_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0,101.99,1129.69
-gfx950,256,128,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,4083,7,8.5072,flydsl_hgemm_abf16_wbf16_bf16_t48x32x64x6_ks7_w1x2x1_bias0_ktail0_gm0_pft_gfx950,0.0203,82.83,874.36
-gfx950,256,136,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,4649,7,8.6471,flydsl_hgemm_abf16_wbf16_bf16_t64x32x64x6_ks7_w4x1x1_bias0_ktail0_gm0_pft_gfx950,0.0208,86.58,874.19
+gfx950,256,128,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,0,14,7.1943,flydsl_hgemm_abf16_wbf16_bf16_t32x96x64x4_ks14_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0287,97.94,1033.92
+gfx950,256,136,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,0,8,7.3275,flydsl_hgemm_abf16_wbf16_bf16_t32x32x64x6_ks8_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0206,102.18,1031.62
 gfx950,256,168,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,5803,7,9.0905,flydsl_hgemm_abf16_wbf16_bf16_t64x32x64x6_ks7_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0197,101.74,884.71
-gfx950,256,176,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,5843,7,9.4151,flydsl_hgemm_abf16_wbf16_bf16_t64x32x64x7_ks7_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0197,102.91,867.05
-gfx950,256,184,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,5764,7,9.6666,flydsl_hgemm_abf16_wbf16_bf16_t64x32x64x5_ks7_w4x1x1_bias0_ktail0_gm0_pft_gfx950,0.0204,104.79,856.99
+gfx950,256,176,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,0,7,7.8851,flydsl_hgemm_abf16_wbf16_bf16_t32x32x64x6_ks7_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0203,122.88,1035.29
+gfx950,256,184,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,0,7,7.9011,flydsl_hgemm_abf16_wbf16_bf16_t32x32x64x6_ks7_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0188,128.2,1048.49
 gfx950,256,200,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,17852,13,8.5219,flydsl_hgemm_abf16_wbf16_bf16_t64x96x64x4_ks13_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0,129.20,1000.46
 gfx950,256,216,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,18198,13,8.6778,flydsl_hgemm_abf16_wbf16_bf16_t64x96x64x4_ks13_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0,137.03,1010.34
 gfx950,256,224,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,18198,13,8.7091,flydsl_hgemm_abf16_wbf16_bf16_t64x96x64x4_ks13_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0,141.59,1020.58
@@ -58,7 +58,7 @@ gfx950,256,272,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,3
 gfx950,256,280,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,8318,7,9.4588,flydsl_hgemm_abf16_wbf16_bf16_t32x96x128x4_ks7_w1x2x4_bias0_ktail0_gm0_pft_gfx950,0.0,162.96,1029.12
 gfx950,256,296,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,10018,8,9.5058,flydsl_hgemm_abf16_wbf16_bf16_t48x96x128x3_ks8_w1x2x2_bias0_ktail0_gm0_pft_gfx950,0.0,171.42,1049.45
 gfx950,256,304,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,10018,8,9.4533,flydsl_hgemm_abf16_wbf16_bf16_t48x96x128x3_ks8_w1x2x2_bias0_ktail0_gm0_pft_gfx950,0.0,177.03,1068.06
-gfx950,256,312,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,5220,4,11.7897,flydsl_hgemm_abf16_wbf16_bf16_t64x32x64x7_ks4_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0137,145.68,866.64
+gfx950,256,312,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,0,8,9.7742,flydsl_hgemm_abf16_wbf16_bf16_t64x96x128x3_ks8_w2x2x2_bias0_ktail0_gm0_pft_gfx950,0.0279,175.72,1045.35
 gfx950,256,320,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,10490,8,9.9007,flydsl_hgemm_abf16_wbf16_bf16_t48x96x128x4_ks8_w1x2x2_bias0_ktail0_gm0_pft_gfx950,0.0,177.93,1044.2
 gfx950,256,328,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,16044,8,9.7117,flydsl_hgemm_abf16_wbf16_bf16_t64x96x64x4_ks8_w2x2x1_bias0_ktail0_gm0_pft_gfx950,0.0,185.92,1076.96
 gfx950,256,336,384,7168,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,10038,8,9.5506,flydsl_hgemm_abf16_wbf16_bf16_t48x96x128x3_ks8_w1x2x2_bias0_ktail0_gm0_pft_gfx950,0.0,193.67,1107.78
