@@ -59,10 +59,9 @@ def _buffer(ptr, dtype, layout):
 
 
 def _round_to_bf16_finite(value):
-    # These probabilities/normalized outputs are finite. Native .to(BFloat16)
-    # adds NaN compare/or/select instructions per value on gfx942/0.5.0 and
-    # regressed the cold/warm panel by ~2%. Keep the finite-only RNE conversion.
-    # Add half an ULP minus one, plus the retained LSB: exact ties round to even.
+    # For finite inputs, native .to(BFloat16) adds extraneous NaN compare/or/select
+    # instructions, so we implement the finite-only RNE manually.
+    # Add half an ULP minus one, plus the retained LSB. Exact ties round to even.
     bits = value.bitcast(fx.Uint32)
     retained_lsb = (bits >> fx.Uint32(16)) & fx.Uint32(1)
     rounded = bits + fx.Uint32(0x7FFF) + retained_lsb
@@ -70,9 +69,8 @@ def _round_to_bf16_finite(value):
 
 
 def _pack_fp8_as_bf16(v):
-    # Native unpack is FNUZ on gfx942 and OCP on gfx950; every finite value of
-    # either E4M3 format is exactly BF16. Select the high halfwords directly:
-    # a general .to(BFloat16) needlessly rounds these already-exact values.
+    # .to(BFloat16) emits unnecessary rounding/NaN-handling for gfx942.
+    # Convert manually instead, since we know the values to be exact.
     packed = fx.rocdl.perm_b32(
         v[1].bitcast(fx.Int32), v[0].bitcast(fx.Int32), fx.Int32(0x07060302)
     )
@@ -82,9 +80,8 @@ def _pack_fp8_as_bf16(v):
 
 
 def _defer_to_use(value):
-    # No public fx operation expresses an opaque identity. A plain value lets
-    # LLVM hoist K loads or epilogue addresses into the KV loop's live set.
-    # The baseline's large-row paths need this boundary to avoid VGPR spills.
+    # A plain value lets LLVM hoist K loads or epilogue addresses into the KV
+    # loop's live set, which we can avoid by wrapping it as an opaque instruction.
     from flydsl._mlir.dialects import llvm
 
     return fx.Int32(
