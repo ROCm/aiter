@@ -20,8 +20,10 @@ refused before any allocation. Numerics: x is quantized to FP8 per 1x128
 values more than about 2^15 below their row's amax, not their 128-column group's, fall
 into FP8's subnormals); per 1x128 the GEMM accumulators rescale by the ratio of
 consecutive 128-K group scales (a row's x scales must not drop by more than about 2^99
-along K). GEMM1's output is quantized per 1x128; every FP8 quantizer scales by
-max(amax, 2^-117) / 240.
+along K), except in large_M's tasks, which add each group's sum times its scale and
+apply W's per-channel scale after the K loop (their running sums along K must stay
+below 2^123 times the W channel's largest scale). GEMM1's output is quantized per
+1x128; every FP8 quantizer scales by max(amax, 2^-117) / 240.
 """
 
 import dataclasses
