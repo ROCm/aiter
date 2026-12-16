@@ -723,11 +723,13 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
         // unpaired. Keep the existing mapping for other shapes and padded grids.
         const bool unpair_tail = muse_tp4 && window_size == 2048 && tiles > 16 &&
                                  tiles % 16 >= 2 && tiles % 16 <= 8;
-        // Mirror full rounds to balance the causal triangle without changing
-        // KV order. Only a full 16K chunk amortizes pairing at long prefixes.
-        const bool pair_full = muse_tp4 && window_size == 0 && q_len % 4096 == 0 &&
-                               (q_len == 16384 ? max_seqlen_k <= 131072
-                                               : max_seqlen_k - q_len <= 16384);
+        // A round fits 8 mirror pairs. With a short prefix, 12..16 tiles
+        // still benefit from balancing the causal triangle across that round.
+        const int64_t prefix_bound = max_seqlen_k - q_len;
+        const bool full_round = q_len % 4096 == 0 &&
+                                (q_len == 16384 ? max_seqlen_k <= 131072 : prefix_bound <= 16384);
+        const bool near_full_round = prefix_bound <= 4096 && (tiles % 16 >= 12 || tiles % 16 == 0);
+        const bool pair_full = muse_tp4 && window_size == 0 && (full_round || near_full_round);
         if(!small_tiles && tiles >= 2 && ((window_size > 0 && !unpair_tail) || pair_full))
         {
             gdx = ceil_div_u64(tiles, 2);

@@ -226,6 +226,18 @@ def build_shapes(groups):
             )
         )
     if "packed" in groups:
+        for q, kv in (
+            (2816, 2816),
+            (2817, 2817),
+            (3073, 7169),
+            (3073, 7170),
+            (4095, 4095),
+            (7168, 7168),
+            (15872, 15872),
+        ):
+            out.append(
+                Shape("packed", f"packed q{q} kv{kv} full", hq, hkv, q, [kv], -1)
+            )
         for q in (4096, 8192, 12288, 16384):
             for kv in (q, q + 16384):
                 out.append(
@@ -433,13 +445,15 @@ class ShapeData:
 
 
 def check_first_prefill_rows(scores, values, valid, actual):
-    """Vectorized paged_fp8_softmax for aligned first prefills, unit descales."""
+    """Vectorized paged_fp8_softmax for first prefills, unit descales."""
     c = torch.tensor(math.log2(math.e), device=scores.device, dtype=torch.float32)
     scores = scores.float().double()
-    m = scores.unflatten(-1, (-1, 128)).amax(-1).cummax(-1).values
-    cm = (m * c - 8).float()
-    p = torch.exp2((scores * c - cm.repeat_interleave(128, -1)).float())
-    alpha = torch.exp2(cm - cm[..., -1:]).repeat_interleave(128, -1)
+    n = scores.size(-1)
+    padded = torch.nn.functional.pad(scores, (0, -n % 128), value=-torch.inf)
+    m = padded.unflatten(-1, (-1, 128)).amax(-1).cummax(-1).values
+    cm = (m * c - 8).float().repeat_interleave(128, -1)[..., :n]
+    p = torch.exp2((scores * c - cm).float())
+    alpha = torch.exp2(cm - cm[..., -1:])
     den = (p * alpha).sum(-1, keepdim=True)
     p8 = p.to(FP8)
     ref = (p8.double() * alpha) @ values / den
@@ -850,8 +864,9 @@ def _bench_shape(s, cfgs, args, cus, flush, wr):
         ref = d.reference()
     elif s.group == "packed":
         last = s.seqlen_q - 1
+        rows = {0, 127, 128, 255, 256, 4095, last // 256 * 256, last - 1, last}
         sample = torch.tensor(
-            sorted({0, 127, 128, 255, 256, 4095, last // 256 * 256, last - 1, last}),
+            sorted(i for i in rows if 0 <= i <= last),
             device="cuda",
         )
         ref = d.reference(sample=sample)
