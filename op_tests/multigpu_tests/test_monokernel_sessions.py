@@ -19,24 +19,25 @@ all ranks, with the number of calls slower than five times the median, and so ar
 a stand-in waits on no peer, so when it is slow too, the node paused the GPU (as kernel memory
 compaction does on some nodes), not the sessions.
 
-A world reruns, up to three times, when no rank reports an error and every rank that died by a
-signal was bootstrapping MORI, as in MORI's bootstrap port race. A death after that fails the run.
+The defaults are sized for CI (two ranks, 64 blocks of a small shape); a Wan2.2 A14B 720p video's
+self-attention calls on 8 ranks are -w 8 -s 9472,40,5120,5120 --iters 3200. A configuration
+either session does not support is skipped, with its reason. The ranks run under
+``monokernel_rank_harness``, which reruns a world whose ranks died while bootstrapping MORI, as in
+MORI's bootstrap port race.
 """
 
 from __future__ import annotations
 
 import argparse
 import itertools
-import queue
-import socket
 import time
 import traceback
-from multiprocessing import freeze_support, get_context
-from types import SimpleNamespace
+from multiprocessing import freeze_support
 
 import pandas as pd
 import torch
 import torch.distributed as dist
+from monokernel_rank_harness import CTX, agree, run_world
 
 import aiter
 from aiter.jit.utils.chip_info import get_gfx_runtime
@@ -47,16 +48,7 @@ EPS = 1e-6
 # Global tokens past the valid sequence for profiles with direct K/V output, as Wan2.2
 # 720p (75600 valid of 75776 on 8 ranks).
 KV_TRIM = 176
-ATTEMPTS = 3
 SLOW = 5
-
-_CTX = SimpleNamespace()
-
-
-def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def _bits(t):
@@ -84,7 +76,7 @@ def _pre_session(rows, heads, K, profile_name, sets):
         host_weight_order,
     )
 
-    rank, world, device = _CTX.rank, _CTX.world_size, _CTX.device
+    rank, world, device = CTX.rank, CTX.world_size, CTX.device
     profile = attention_a2a_profile(profile_name)
     prep = PrepSpec("rms_across_heads", "interleaved", True, profile.hadamard, EPS)
     R = heads * HEAD_DIM
@@ -116,7 +108,7 @@ def _pre_session(rows, heads, K, profile_name, sets):
         K=K,
         heads=heads,
         profile=profile,
-        group=_CTX.cpu_group,
+        group=CTX.cpu_group,
         prep=prep,
         valid_kv_len=valid_kv_len,
         gemm="a6w6",
@@ -138,7 +130,7 @@ def _post_session(rows, heads_local, n, sets):
     from aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host import host_weight_order
     from aiter.ops.flydsl.post_attention_monokernel import PostAttentionMonokernel
 
-    rank, world, device = _CTX.rank, _CTX.world_size, _CTX.device
+    rank, world, device = CTX.rank, CTX.world_size, CTX.device
     k = world * heads_local * HEAD_DIM
     gen = torch.Generator(device=device).manual_seed(rows + n)
     weight = (torch.randn(n, k, device=device, generator=gen) * k**-0.5).to(
@@ -196,7 +188,7 @@ def _post_session(rows, heads_local, n, sets):
 
 def _busy():
     """A BF16 GEMM standing in for a block's other work, and its time in us."""
-    a = torch.randn(4096, 4096, device=_CTX.device, dtype=torch.bfloat16)
+    a = torch.randn(4096, 4096, device=CTX.device, dtype=torch.bfloat16)
     out = torch.empty_like(a)
 
     def run():
@@ -217,7 +209,7 @@ def _busy():
 def _alone(call, s):
     """``call(s)`` with nothing else in flight on any rank, its results copied."""
     torch.cuda.synchronize()
-    dist.barrier(group=_CTX.cpu_group)
+    dist.barrier(group=CTX.cpu_group)
     got = call(s)
     torch.cuda.synchronize()
     return [t.clone() for t in got] if isinstance(got, list) else got.clone()
@@ -232,19 +224,19 @@ def _stats(us):
 
 
 def _gather(value):
-    values = [None] * _CTX.world_size
-    dist.all_gather_object(values, value, group=_CTX.cpu_group)
+    values = [None] * CTX.world_size
+    dist.all_gather_object(values, value, group=CTX.cpu_group)
     return values
 
 
 def _run_case(sessions, rows, heads, K, n, profile, iters, sets, attention_us, gap_us):
-    rank, world, device = _CTX.rank, _CTX.world_size, _CTX.device
-    _CTX.bootstrapping[rank] = 1
+    rank, world, device = CTX.rank, CTX.world_size, CTX.device
+    CTX.bootstrapping[rank] = 1
     pre, pre_call = _pre_session(rows, heads, K, profile, sets)
     sessions.append(pre)
     post, post_call, post_expected = _post_session(rows, heads // world, n, sets)
     sessions.append(post)
-    _CTX.bootstrapping[rank] = 0
+    CTX.bootstrapping[rank] = 0
     # The same stand-ins on every rank, so that they add no skew of their own.
     busy, busy_us = _busy()
     busy_us = sorted(_gather(busy_us))[world // 2]
@@ -261,14 +253,14 @@ def _run_case(sessions, rows, heads, K, n, profile, iters, sets, attention_us, g
     except AssertionError as exc:
         failure = exc
         traceback.print_exc()
-    _agree(world, failure, "the post-attention monokernel alone against the host ops")
+    agree(failure, "the post-attention monokernel alone against the host ops")
 
     events = [
         [torch.cuda.Event(enable_timing=True) for _ in range(4)] for _ in range(iters)
     ]
     bad = torch.zeros(2, dtype=torch.int64, device=device)
     torch.cuda.synchronize()
-    dist.barrier(group=_CTX.cpu_group)
+    dist.barrier(group=CTX.cpu_group)
     start = time.perf_counter()
     for i in range(iters):
         s, e = i % sets, events[i]
@@ -317,17 +309,6 @@ def _run_case(sessions, rows, heads, K, n, profile, iters, sets, attention_us, g
     return row
 
 
-def _agree(world_size, failure, label):
-    """Every rank raises if any failed: a call waits on every peer, so no rank may go on
-    alone."""
-    flags = torch.zeros(world_size, dtype=torch.int32)
-    flags[_CTX.rank] = failure is not None
-    dist.all_reduce(flags, group=_CTX.cpu_group)
-    failed = flags.nonzero().flatten().tolist()
-    if failed:
-        raise RuntimeError(f"{label}: failed on rank(s) {failed}")
-
-
 @benchmark()
 def test_sessions(
     world_size, rows, heads, K, n, profile, iters, sets, attention_us, gap_us
@@ -346,109 +327,43 @@ def test_sessions(
     except Exception as exc:  # noqa: BLE001
         failure = exc
         traceback.print_exc()
-    _agree(world_size, failure, label)
+    agree(failure, label)
     for session in reversed(sessions):
         session.close()
     return row
 
 
-def _run_rank(rank, world_size, port, cases, results, bootstrapping):
-    torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
-    dist.init_process_group(
-        "cpu:gloo,cuda:nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
-        rank=rank,
-        world_size=world_size,
-        device_id=device,
+def _unsupported(world_size, rows, heads, K, n, profile_name):
+    """Why either session cannot run this configuration, or None."""
+    from aiter.ops.flydsl.attention_a2a_profiles import attention_a2a_profile
+    from aiter.ops.flydsl.post_attention_monokernel import (
+        post_attention_monokernel_unsupported,
     )
-    _CTX.rank, _CTX.world_size, _CTX.device = rank, world_size, device
-    _CTX.bootstrapping = bootstrapping
-    try:
-        _CTX.cpu_group = dist.new_group(backend="gloo")
-        rows = []
-        with torch.inference_mode():
-            for case in cases:
-                rows.append(test_sessions(world_size, *case))
-        results.put((rank, rows, None))
-    except Exception:
-        results.put((rank, None, traceback.format_exc()))
-        raise
-    finally:
-        dist.destroy_process_group()
+    from aiter.ops.flydsl.pre_attention_monokernel import (
+        PrepSpec,
+        pre_attention_monokernel_unsupported,
+    )
 
-
-def _wait(procs, results, reports, grace=120):
-    """Exit codes when the first rank failed (or all finished); the rest are killed after
-    ``grace`` seconds, since they wait on the failed rank."""
-    first = None
-    failed_at = None
-    while True:
-        try:
-            rank, rows, error = results.get(timeout=1)
-            reports[rank] = (rows, error)
-            continue
-        except queue.Empty:
-            pass
-        codes = [proc.exitcode for proc in procs]
-        if all(code is not None for code in codes):
-            return first or codes
-        if failed_at is None and any(code not in (None, 0) for code in codes):
-            first, failed_at = codes, time.monotonic()
-        if failed_at is not None and time.monotonic() - failed_at > grace:
-            for proc in procs:
-                if proc.exitcode is None:
-                    proc.kill()
-            for proc in procs:
-                proc.join()
-            return first
-
-
-def _run_world(world_size, cases):
-    if torch.cuda.device_count() < world_size:
-        aiter.logger.warning(
-            "requires %d GPUs, found %d; skipping",
-            world_size,
-            torch.cuda.device_count(),
-        )
-        return []
-    context = get_context("spawn")
-    for attempt in range(1, ATTEMPTS + 1):
-        results = context.Queue()
-        # Per rank, set while it bootstraps MORI (the sessions' communicators). Shared
-        # memory rather than the queue, as a rank's last messages are lost when it dies.
-        bootstrapping = context.Array("b", [0] * world_size, lock=False)
-        port = _free_port()
-        procs = [
-            context.Process(
-                target=_run_rank,
-                args=(rank, world_size, port, cases, results, bootstrapping),
-            )
-            for rank in range(world_size)
-        ]
-        for proc in procs:
-            proc.start()
-        reports = {}
-        codes = _wait(procs, results, reports)
-        if all(code == 0 for code in codes):
-            return reports[0][0]
-        errors = [error for _, error in reports.values() if error]
-        died = [
-            rank for rank, code in enumerate(codes) if code is not None and code < 0
-        ]
-        if errors or not died or not all(bootstrapping[rank] for rank in died):
-            raise RuntimeError(
-                f"world {world_size} failed, exit codes {codes}:\n" + "\n".join(errors)
-            )
-        aiter.logger.warning(
-            "world %d attempt %d: rank(s) %s died by a signal while bootstrapping MORI "
-            "(exit codes %s), likely its bootstrap port race; rerunning",
-            world_size,
-            attempt,
-            died,
-            codes,
-        )
-    raise RuntimeError(f"world {world_size}: ranks died in all {ATTEMPTS} attempts")
+    if heads % world_size:
+        return f"{heads} heads do not split over {world_size} ranks"
+    profile = attention_a2a_profile(profile_name)
+    return pre_attention_monokernel_unsupported(
+        world_size=world_size,
+        rows=rows,
+        K=K,
+        heads=heads,
+        profile=profile_name,
+        gemm="a6w6",
+        prep=PrepSpec("rms_across_heads", "interleaved", True, profile.hadamard, EPS),
+        valid_kv_len=(
+            rows * world_size - KV_TRIM if profile.direct_kv_output else None
+        ),
+    ) or post_attention_monokernel_unsupported(
+        world_size=world_size,
+        rows=rows,
+        heads_local=heads // world_size,
+        out_features=n,
+    )
 
 
 def main():
@@ -462,16 +377,16 @@ def main():
         type=int,
         nargs="*",
         choices=(2, 4, 8),
-        default=[8],
+        default=[2],
         help="ranks per run",
     )
     parser.add_argument(
         "-s",
         "--shape",
         type=str,
-        default="9472,40,5120,5120",
+        default="1024,16,2048,2048",
         help="rows per rank, heads, the projections' K and the output projection's width "
-        "(default: Wan2.2 A14B 720p on 8 ranks)",
+        "(Wan2.2 A14B 720p on 8 ranks: 9472,40,5120,5120)",
     )
     parser.add_argument(
         "-p", "--profile", default="e4m3-e4m3", help="the Attention A2A profile"
@@ -479,8 +394,8 @@ def main():
     parser.add_argument(
         "--iters",
         type=int,
-        default=3200,
-        help="blocks (default: a 40-step Wan2.2 video's self-attention calls)",
+        default=64,
+        help="blocks (a 40-step Wan2.2 video's self-attention calls: 3200)",
     )
     parser.add_argument(
         "--inputs", type=int, default=4, help="input sets the blocks cycle through"
@@ -516,7 +431,11 @@ def main():
     )
     table = []
     for world_size in args.world_sizes:
-        table += _run_world(world_size, [case])
+        reason = _unsupported(world_size, rows, heads, K, n, args.profile)
+        if reason is not None:
+            aiter.logger.warning("skipping world %d: %s", world_size, reason)
+            continue
+        table += run_world(world_size, test_sessions, [case])
     df = pd.DataFrame(table)
     aiter.logger.info(
         "monokernel sessions summary (markdown):\n%s", df.to_markdown(index=False)

@@ -13,6 +13,15 @@ import torch
 
 import aiter
 
+try:
+    from a6w6_host_test_utils import a_masks, is_gfx950
+except ModuleNotFoundError as e:
+    if e.name != "a6w6_host_test_utils":
+        raise
+    from op_tests.a6w6_host_test_utils import a_masks, is_gfx950
+
+pytestmark = pytest.mark.skipif(not is_gfx950(), reason="the MXFP6 store needs gfx950")
+
 
 def _reference(x, mul, add, eps):
     xf = x.float()
@@ -49,11 +58,13 @@ def test_norm_quant(rows, add_one):
         fx.Stream(torch.cuda.current_stream()),
     )
     torch.cuda.synchronize()
-    from op_tests.test_gemm_a6w6_host_consumer import _a_masks
-
-    codes, scales = _a_masks(rows, D, a.numel(), s.numel())
+    codes, scales = a_masks(rows, D)
     bad_codes = int((a.view(-1) != want_a.view(-1))[codes].sum())
     bad_scales = int((s.view(-1) != want_s.view(-1))[scales].sum())
     # Each BF16 flip changes at most the 24-byte group it is in (and rarely its scale).
     assert bad_codes <= 24 * rows * D // 32 // 200, f"{bad_codes} code bytes differ"
     assert bad_scales <= rows * D // 32 // 2000, f"{bad_scales} scale bytes differ"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

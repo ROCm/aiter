@@ -98,6 +98,8 @@ skip_tests=(
     # CI one. Skipped until that is resolved; run it locally with the command in the
     # test_mega_moe_tp.py case below.
     "op_tests/multigpu_tests/test_mega_moe_tp.py"
+    # the rank harness the monokernel tests import, not a test
+    "op_tests/multigpu_tests/monokernel_rank_harness.py"
 )
 # Every other multi-GPU test runs at its defaults: one world size, one dtype, one process
 # group per file (aiter.test_common.add_multigpu_args). Do not pass --full or a list of
