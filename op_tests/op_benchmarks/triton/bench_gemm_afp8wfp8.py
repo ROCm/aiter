@@ -106,7 +106,7 @@ def bench_gemm_fn(
         config, _ = get_gemm_config(
             "GEMM-AFP8WFP8_PRESHUFFLED", M, N, K, backend="gluon"
         )
-        config.update(config_overrides)
+        config.update(config_overrides or {})
     scale_mode = (config or {}).get("SCALE_MODE", "block")
     if scale_mode != "block" and (x_scale_group_size != 32 or transpose_x_scale):
         raise ValueError(

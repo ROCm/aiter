@@ -1048,7 +1048,8 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             return True  # one row of tiles: grouping changes nothing
         # The K tiles of one split, rounded up as the wrapper does.
         k_tiles = cdiv(cdiv(K, num_ksplit), block_k)
-        return config["NUM_BUFFERS"] > k_tiles  # the wrapper clamps it there anyway
+        # The wrapper clamps NUM_BUFFERS to k_tiles; the smallest candidate stays for one K tile.
+        return config["NUM_BUFFERS"] > max(k_tiles, 2)
 
     return call, (x, w, x_scales, w_scales, y), should_skip
 
