@@ -2510,29 +2510,22 @@ def _flash_attn_forward(
         return ret
 
     def flydsl_fp8_pertensor():
-        # gfx950 FlyDSL kernel for the fp8 calls that reach CK: (out, lse), or None
-        # when it does not take the call. It comes after the ASM v3 test, so it
-        # does not copy that test.
-        if (
-            not _FLYDSL_AVAILABLE
-            or q.dtype != dtypes.fp8
-            or q_descale is None
-            or k_descale is None
-            or v_descale is None
-            or cu_seqlens_q is not None
-            or cu_seqlens_kv is not None
-            or return_softmax
-        ):
+        # gfx950 FlyDSL kernel for every fp8 call that reached CK: the four results
+        # of mha_fwd, or None on another GPU. It comes after the ASM v3 test, so
+        # it does not copy that test.
+        if not _FLYDSL_AVAILABLE or q.dtype != dtypes.fp8:
             return None
         from .flydsl.fmha_kernels import flydsl_fp8_pertensor_fwd
 
-        ret = flydsl_fp8_pertensor_fwd(
+        return flydsl_fp8_pertensor_fwd(
             q,
             k,
             v,
             q_descale,
             k_descale,
             v_descale,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_kv,
             softmax_scale=softmax_scale,
             causal=causal,
             dropout_p=dropout_p,
@@ -2540,12 +2533,10 @@ def _flash_attn_forward(
             bias=bias,
             alibi_slopes=alibi_slopes,
             return_lse=return_lse,
+            return_attn_probs=return_softmax,
             out=out,
             sink_ptr=sink_ptr,
         )
-        if ret is None or return_lse:
-            return ret
-        return ret, torch.empty((0,), dtype=torch.float32, device=q.device)
 
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
 
@@ -2670,9 +2661,7 @@ def _flash_attn_forward(
             None,
         )
     elif (flydsl_fp8 := flydsl_fp8_pertensor()) is not None:
-        out_, softmax_lse = flydsl_fp8
-        S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
-        rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
+        out_, softmax_lse, S_dmask, rng_state = flydsl_fp8
     else:
         # Only replace CK. The training path needs CK's Philox state for backward.
         if (
@@ -3759,24 +3748,14 @@ def _flash_attn_varlen_forward(
         return ret
 
     def flydsl_fp8_pertensor_varlen():
-        # gfx950 FlyDSL kernel for the fp8 calls that reach CK: (out, lse), or None
-        # when it does not take the call. It comes after the ASM v3 test, so it
-        # does not copy that test.
-        if (
-            not _FLYDSL_AVAILABLE
-            or q.dtype != dtypes.fp8
-            or q_descale is None
-            or k_descale is None
-            or v_descale is None
-            or cu_seqlens_q_padded is not None
-            or cu_seqlens_k_padded is not None
-            or return_softmax
-            or zero_tensors
-        ):
+        # gfx950 FlyDSL kernel for every fp8 call that reached CK: the four results
+        # of mha_varlen_fwd, or None on another GPU. It comes after the ASM v3
+        # test, so it does not copy that test.
+        if not _FLYDSL_AVAILABLE or q.dtype != dtypes.fp8:
             return None
         from .flydsl.fmha_kernels import flydsl_fp8_pertensor_fwd
 
-        ret = flydsl_fp8_pertensor_fwd(
+        return flydsl_fp8_pertensor_fwd(
             q,
             k,
             v,
@@ -3787,6 +3766,8 @@ def _flash_attn_varlen_forward(
             cu_seqlens_k=cu_seqlens_k,
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
+            cu_seqlens_q_padded=cu_seqlens_q_padded,
+            cu_seqlens_k_padded=cu_seqlens_k_padded,
             softmax_scale=softmax_scale,
             causal=causal,
             dropout_p=dropout_p,
@@ -3795,13 +3776,12 @@ def _flash_attn_varlen_forward(
             bias=bias,
             alibi_slopes=alibi_slopes,
             return_lse=return_lse,
+            return_attn_probs=return_softmax,
             block_table=block_table,
+            zero_tensors=zero_tensors,
             out=out,
             sink_ptr=sink_ptr,
         )
-        if ret is None or return_lse:
-            return ret
-        return ret, torch.empty((0,), dtype=torch.float32, device=q.device)
 
     q, k, v = [_one_token_row_stride(maybe_contiguous(x)) for x in (q, k, v)]
     gfx1250_asm = 0
@@ -3976,9 +3956,7 @@ def _flash_attn_varlen_forward(
             # custom_build_args={"md_name": md_name, "blob_gen_cmd": blob_gen_cmd},
         )
     elif (flydsl_fp8 := flydsl_fp8_pertensor_varlen()) is not None:
-        out, softmax_lse = flydsl_fp8
-        S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
-        rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
+        out, softmax_lse, S_dmask, rng_state = flydsl_fp8
     else:
         # Input validation for padded cumulative arrays if provided
         def _validate(name: str, t: torch.Tensor):
