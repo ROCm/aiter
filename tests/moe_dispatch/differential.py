@@ -14,7 +14,7 @@ although legacy runs it must be listed in `known_declines.py`.
 
 `--env NAME=VALUE` sets a dispatch-affecting variable for legacy and v2 alike; the legacy
 records are then generated live rather than read from the golden files (which hold the
-default environment).
+default environment). The keys are split across `--jobs` processes.
 
 GPU: `run_differential(path_name, call)` runs one call through AITER_MOEV2=off and
 AITER_MOEV2=<path> and compares the kernel launches and outputs (see
@@ -31,13 +31,34 @@ the PR.
 import argparse
 import contextlib
 import dataclasses
+import functools
 import json
 import os
 import pathlib
+import re
+import subprocess
 import sys
+import tempfile
 from collections import Counter
 
 _HERE = pathlib.Path(__file__).resolve().parent
+
+
+@functools.cache
+def _collector():
+    import logging
+
+    from aiter.moev2.paths import SELECTION_RECORD
+
+    class _Collect(logging.Handler):
+        records = None
+
+        def emit(self, record):
+            # The selection line, not a dispatch line; see `captured_logs`.
+            if not getattr(record, SELECTION_RECORD, False):
+                self.records.append((record.levelno, record.getMessage()))
+
+    return _Collect(logging.DEBUG)
 
 
 @contextlib.contextmanager
@@ -58,27 +79,23 @@ def captured_logs():
     """
     import logging
 
-    from aiter.moev2.paths import SELECTION_RECORD
-
     logger = logging.getLogger("aiter")
+    handler = _collector()
     records = []
-
-    class _Collect(logging.Handler):
-        def emit(self, record):
-            # The selection line, not a dispatch line; see the docstring.
-            if not getattr(record, SELECTION_RECORD, False):
-                records.append((record.levelno, record.getMessage()))
-
-    handler = _Collect(logging.DEBUG)
-    saved = logger.handlers[:], logger.level, logger.propagate
+    saved = logger.handlers[:], logger.level, logger.propagate, handler.records
+    handler.records = records
     logger.handlers[:] = [handler]
-    logger.setLevel(logging.INFO)
+    # `setLevel` clears the cache of every logger, too slow for the millions of
+    # captures of `compare`.
+    if logger.level != logging.INFO:
+        logger.setLevel(logging.INFO)
     logger.propagate = False
     try:
         yield records
     finally:
-        logger.handlers[:], level, logger.propagate = saved[0], saved[1], saved[2]
-        logger.setLevel(level)
+        logger.handlers[:], level, logger.propagate, handler.records = saved
+        if logger.level != level:
+            logger.setLevel(level)
 
 
 def forget_untuned_reports():
@@ -92,6 +109,68 @@ def forget_untuned_reports():
     base._untuned_reported.clear()
 
 
+# v2 holds a 1-stage row without its kernelName2 (`convert.cells`), which legacy logs as
+# the table reads it: "Null", a blank cell (nan) or empty.
+_ONE_STAGE_KERNEL2 = re.compile(
+    r"(using 1stage(?: xbf16)? \(kernelName1='[^']*', kernelName2=)(?:'Null'|nan|'')\)"
+)
+
+
+def legacy_stage1_as_v2(kernel_name1, kernel_name2) -> str:
+    """The stage 1 name v2 runs where legacy runs `kernel_name1` before the GEMM2
+    `kernel_name2` it launches: `convert.v2_kernel1` of the tuned names (an fp8 GEMM2
+    input renames an fp4 layout GEMM2 after an fp4 stage 1, `stage2_kernel`)."""
+    from aiter.moev2.dispatch.convert import v2_kernel1
+
+    if kernel_name1.startswith("flydsl_moe1_afp4_"):
+        kernel_name2 = kernel_name2.replace(
+            "flydsl_moe2_layout_afp8_", "flydsl_moe2_layout_afp4_", 1
+        )
+    return v2_kernel1(kernel_name1, kernel_name2)
+
+
+# A 2-stage row's names as both log them.
+_TWO_STAGE_KERNELS = re.compile(
+    r"(using 2stage \(kernelName1=')([^']*)(', kernelName2=')([^']*)('\))"
+)
+
+
+def _two_stage_as_v2(match):
+    head, kernel1, middle, kernel2, tail = match.groups()
+    return head + legacy_stage1_as_v2(kernel1, kernel2) + middle + kernel2 + tail
+
+
+def _as_v2_logs(logs):
+    """Legacy's log lines `logs` with a 1-stage row's kernelName2 and a 2-stage
+    row's kernelName1 (`legacy_stage1_as_v2`) as v2 logs them."""
+    return [
+        (
+            level,
+            _TWO_STAGE_KERNELS.sub(
+                _two_stage_as_v2, _ONE_STAGE_KERNEL2.sub(r"\1'')", line)
+            ),
+        )
+        for level, line in logs
+    ]
+
+
+def as_v2_record(record):
+    """Legacy's dispatch record with its stage 1 name as v2 runs it
+    (`legacy_stage1_as_v2`)."""
+    stage1, stage2 = record.get("stage1"), record.get("stage2")
+    if not (isinstance(stage1, dict) and isinstance(stage2, dict)):
+        return record
+    kernel1 = stage1.get("kw", {}).get("kernelName")
+    kernel2 = stage2.get("kw", {}).get("kernelName")
+    if not (isinstance(kernel1, str) and isinstance(kernel2, str)):
+        return record
+    renamed = legacy_stage1_as_v2(kernel1, kernel2)
+    if renamed == kernel1:
+        return record
+    kw = {**stage1["kw"], "kernelName": renamed}
+    return {**record, "stage1": {**stage1, "kw": kw}}
+
+
 def _legacy_logs(key):
     import aiter.fused_moe as fm
 
@@ -100,7 +179,7 @@ def _legacy_logs(key):
             fm.get_2stage_cfgs.__wrapped__(*key.args, **key.call_kwargs())
         except Exception:  # noqa: BLE001, S110
             pass
-    return logs
+    return _as_v2_logs(logs)
 
 
 # The stage-1 functions of the legacy 2-stage branches a ranking region hands back.
@@ -201,10 +280,10 @@ def legacy_fhmoe(key):
     with captured_logs() as logs:
         try:
             metadata = fm.get_2stage_cfgs.__wrapped__(*key.args, **key.call_kwargs())
-            got = record.normalize(_use_fhmoe_wrappers(metadata))
+            got = as_v2_record(record.normalize(_use_fhmoe_wrappers(metadata)))
         except Exception as exc:  # noqa: BLE001
             got = record.error_record(exc)
-    return got, logs
+    return got, _as_v2_logs(logs)
 
 
 def compare_fhmoe(path, key, check_logs=True):
@@ -258,10 +337,12 @@ OUTCOMES = {
 _LEGACY_RUNS = ("one_stage", "two_stage", "declined")
 
 
-def compare(arch, check_logs=True, live=False):
+def compare(arch, check_logs=True, live=False, shard=None):
     """`(outcomes, problems, known)`: `{outcome: {label: path name}}` for each of
     `OUTCOMES`, a list of strings, and the count of declines per `known_declines.py`
-    entry. `live`: generate the legacy records instead of reading golden/.
+    entry. `live`: generate the legacy records instead of reading golden/. `shard`:
+    `(index, count)` to check only every count-th distinct key from the index-th; the
+    shards of all indexes together check every key.
 
     `one_stage`: keys a path hands back as legacy 1-stage keys, which must be 1-stage
     in the legacy record. `two_stage`: keys a ranking region hands back to a named legacy
@@ -271,7 +352,6 @@ def compare(arch, check_logs=True, live=False):
     `known_declines.py`.
     """
     from aiter.moev2 import paths
-    from aiter.moev2.dispatch import tuned
     from moe_dispatch import arch_sim, known_declines, record, snapshot
 
     if live:
@@ -315,16 +395,18 @@ def compare(arch, check_logs=True, live=False):
 
     with arch_sim.simulated_arch(arch) as (gfx, cu_num):
         keys = snapshot.dispatch_keys(gfx, cu_num)
-        # Load the tuned table once up front so no key's logs include the load warnings.
+        # Load legacy's tuned tables once up front so no key's logs include their load
+        # lines: one key per variant, as the swiglu_limit table loads for a limit only.
         with captured_logs():
-            if keys:
-                _legacy_logs(keys[0])
-            tuned._default_table()
+            for key in {key.variant: key for key in reversed(keys)}.values():
+                _legacy_logs(key)
         for key in keys:
             label = key.label()
             if label in seen:  # a row repeated in the tuned table
                 continue
             seen.add(label)
+            if shard is not None and (len(seen) - 1) % shard[1] != shard[0]:
+                continue
             for path in checkers:
                 forget_untuned_reports()
                 with captured_logs() as v2_logs:
@@ -383,7 +465,7 @@ def compare(arch, check_logs=True, live=False):
                     continue
                 claimed[label] = path.name
                 got = plan if isinstance(plan, dict) else record.normalize(plan)
-                expected = snapshot.resolve_same_as_base(golden, label)
+                expected = as_v2_record(snapshot.resolve_same_as_base(golden, label))
                 if got != expected:
                     problems.append(
                         f"{label} [{path.name}]\n"
@@ -420,7 +502,17 @@ def main(argv=None):
         metavar="NAME=VALUE",
         help="set for legacy and v2; compares with live legacy records",
     )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=min(len(os.sched_getaffinity(0)), 16),
+        help="processes the keys are split across (default: the CPUs, at most 16)",
+    )
+    # A worker of --jobs: checks shard I/N and writes the results to --out.
+    parser.add_argument("--shard", help=argparse.SUPPRESS)
+    parser.add_argument("--out", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    environ = dict(os.environ)
 
     # `tests` so `moe_dispatch` imports, and the repository root so `aiter` is
     # this checkout rather than an installed copy, even one earlier on the path.
@@ -428,19 +520,33 @@ def main(argv=None):
     sys.path[:] = front + [p for p in sys.path if p not in front]
     from moe_dispatch import snapshot
 
-    snapshot._setup()
-    # After _setup, which drops the dispatch-affecting variables of the caller.
-    for item in args.env:
-        name, _, value = item.partition("=")
-        os.environ[name] = value
+    snapshot._setup(env=args.env)
     from moe_dispatch import arch_sim, known_declines
+
+    archs = args.arch or list(arch_sim.ARCHS)
+    if args.shard:
+        shard = tuple(int(n) for n in args.shard.split("/"))
+        results = {
+            arch: compare(
+                arch, check_logs=not args.no_logs, live=bool(args.env), shard=shard
+            )
+            for arch in archs
+        }
+        pathlib.Path(args.out).write_text(json.dumps(results))
+        return 0
+    results = _in_workers(args, environ) if args.jobs > 1 else None
+    if results is False:
+        return 1
 
     failed = False
     unmatched = {entry.name for entry in known_declines.KNOWN}
-    for arch in args.arch or list(arch_sim.ARCHS):
-        outcomes, problems, known = compare(
-            arch, check_logs=not args.no_logs, live=bool(args.env)
-        )
+    for arch in archs:
+        if results is None:
+            outcomes, problems, known = compare(
+                arch, check_logs=not args.no_logs, live=bool(args.env)
+            )
+        else:
+            outcomes, problems, known = results[arch]
         unmatched -= set(known)
 
         def summary(by_label):
@@ -467,6 +573,59 @@ def main(argv=None):
         for name in sorted(unmatched):
             print(f"known entry matching no decline here: {name}")
     return 1 if failed else 0
+
+
+def _in_workers(args, environ):
+    """`{arch: compare(arch)}` from `args.jobs` processes, each checking one shard of
+    every arch with the caller's environment; False, after printing why, if one fails.
+    """
+    command = [sys.executable, __file__, "--check"]
+    for arch in args.arch or ():
+        command += ["--arch", arch]
+    for item in args.env:
+        command += ["--env", item]
+    if args.no_logs:
+        command.append("--no-logs")
+    with tempfile.TemporaryDirectory(prefix="moe_differential_") as tmp:
+        tmp = pathlib.Path(tmp)
+        workers = []
+        for index in range(args.jobs):
+            out, log = tmp / f"{index}.json", tmp / f"{index}.log"
+            with open(log, "w") as stream:
+                workers.append(
+                    subprocess.Popen(
+                        command
+                        + ["--shard", f"{index}/{args.jobs}", "--out", str(out)],
+                        stdout=stream,
+                        stderr=subprocess.STDOUT,
+                        env=environ,
+                    )
+                )
+        failed = [i for i, worker in enumerate(workers) if worker.wait() != 0]
+        if failed:
+            log = (tmp / f"{failed[0]}.log").read_text()
+            print(f"worker {failed[0]} of {args.jobs} failed:\n{log[-6000:]}")
+            return False
+        return _merge(
+            json.loads((tmp / f"{index}.json").read_text())
+            for index in range(args.jobs)
+        )
+
+
+def _merge(parts):
+    """`{arch: (outcomes, problems, known)}` of all shards from `parts`, the
+    `{arch: [outcomes, problems, known]}` of each shard as its worker writes it."""
+    results = {}
+    for part in parts:
+        for arch, (outcomes, problems, known) in part.items():
+            merged = results.setdefault(
+                arch, ({name: {} for name in OUTCOMES}, [], Counter())
+            )
+            for name in OUTCOMES:
+                merged[0][name].update(outcomes[name])
+            merged[1].extend(problems)
+            merged[2].update(known)
+    return results
 
 
 @contextlib.contextmanager
@@ -512,6 +671,31 @@ def _expand(launch):
         else:
             expanded.append((where, x))
     return dict(expanded)
+
+
+def _without_plan_settings(launch, call):
+    """A stage 2 `launch` without the stage 2 settings v2 passes it from the plan
+    (`mxfp4._flydsl_stage2_args`), which legacy's launch reads itself, and why one
+    differs from that reading, or None. Legacy's launch passes none."""
+    import functools
+
+    from aiter.moev2.shapes import get_inter_dim
+
+    def out_over_4gib():
+        _, model_dim, _ = get_inter_dim(call["w1"].shape, call["w2"].shape)
+        return call["topk_ids"].shape[0] * model_dim * 2 > 0xFFFFFFFF
+
+    legacy_reads = {
+        "force_reduce": lambda: os.environ.get("AITER_FLYDSL_FORCE_REDUCE") == "1",
+        "stage2_fp8": lambda: os.environ.get("AITER_FLYDSL_STAGE2_FP8") == "1",
+        "mxfp4_intermediate": lambda: os.environ.get("AITER_MXFP4_INTERMEDIATE") == "1",
+        "requires_reduce": out_over_4gib,
+    }
+    passed = {k: v for k, v in launch.keywords.items() if k in legacy_reads}
+    differ = {k: v for k, v in passed.items() if v != legacy_reads[k]()}
+    rest = {k: v for k, v in launch.keywords.items() if k not in legacy_reads}
+    why = f"plan settings {differ} differ from legacy's reading" if differ else None
+    return functools.partial(launch.func, *launch.args, **rest), why
 
 
 def _float_gap(x, y, noise, z=None):
@@ -653,11 +837,29 @@ def _int_gap(x, y, noise):
     )
 
 
+def _without_v2_marker(launches):
+    """`launches` with `hooks.run_on_v2(fn, *args)` recorded as `fn(*args)`, as legacy
+    records it: v2 runs its whole-graph implementations under that marker."""
+    from aiter.moev2 import hooks
+
+    return [
+        (
+            (
+                name,
+                functools.partial(launch.args[0], *launch.args[1:], **launch.keywords),
+            )
+            if isinstance(launch, functools.partial) and launch.func is hooks.run_on_v2
+            else (name, launch)
+        )
+        for name, launch in launches
+    ]
+
+
 def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     """`{(stage, argument): problem}` between two `kernel_bench_callable` recordings.
 
-    Same stages, same functions, equal non-tensor arguments, and tensors over what the
-    kernels define. Sorted order is compared independently of the order of the rows
+    Same stages, same functions, the same keywords in the same order, equal non-tensor
+    arguments, and tensors over what the kernels define. Sorted order is compared independently of the order of the rows
     inside an expert (`_sort_view`): the sort layout exactly (`sorted_expert_ids`,
     `num_valid_ids`, the padding positions, the expert of each row), and every buffer in
     sorted order row by row, each run's rows taken in (token, slot) order: the sort
@@ -667,7 +869,9 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     (`_sorted_scale_defined`), and other sorted buffers at the routed rows (stage 1
     skips block padding). `[token, topk, inter]` buffers are compared at the slots in
     the sorted ids (stage 1 writes no others: not the slots of experts that are not
-    local, nor the repeats of an expert in one token's top-k), the fp8 rows and fp32
+    local, nor the repeats of an expert in one token's top-k), and under expert
+    parallelism `[token, ...]` buffers at the tokens with such a slot (stage 1 reads no
+    others, and the activation quant may leave them unwritten), the fp8 rows and fp32
     scales of the ASM 1x128 stage 1 buffer each in its own dtype (`_split_1x128_out`),
     and nothing for the output buffer, for the `out` argument of a stage 1 that writes a buffer of
     its own (`_own_stage1_buffer`), nor for the output of a split-K stage 1 (accumulated
@@ -688,6 +892,9 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     from aiter.moev2.segments.asm import fused_moe_1stage
     from aiter.moev2.shapes import get_inter_dim
 
+    legacy, v2 = _without_v2_marker(legacy), _without_v2_marker(v2)
+    if legacy2 is not None:
+        legacy2 = _without_v2_marker(legacy2)
     if [n for n, _ in legacy] != [n for n, _ in v2]:
         return {
             ("", ""): f"stages differ: {[n for n, _ in legacy]} vs {[n for n, _ in v2]}"
@@ -782,9 +989,18 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
         slots[ids & 0xFFFFFF, ids >> 24] = True
 
     def routed(t):
-        """`t` at the slots stage 1 writes if it is a `[token, topk, ...]` buffer."""
+        """`t` at the slots stage 1 writes if it is a `[token, topk, ...]` buffer, and
+        under expert parallelism at the tokens with such a slot if it is a
+        `[token, ...]` one."""
         if t.dim() == 3 and t.shape[:2] == topk_ids.shape and slots is not None:
             return _bits(t)[slots].view(t.dtype)
+        if (
+            expert_mask is not None
+            and slots is not None
+            and t.dim() == 2
+            and t.shape[0] == topk_ids.shape[0]
+        ):
+            return _bits(t)[slots.any(dim=1)].view(t.dtype)
         return t
 
     def spread(x, z):
@@ -838,14 +1054,31 @@ def compare_launches(legacy, v2, call, out_legacy, out_v2, legacy2=None):
     seconds = [None] * len(legacy) if legacy2 is None else [l for _, l in legacy2]
     for (name, a), (_, b), second_launch in zip(legacy, v2, seconds):
         second = {} if second_launch is None else _expand(second_launch)
+        if name == "stage2":
+            # Stage 2 of either run, which can be v2's (the engine tests compare two).
+            (a, why_a), (b, why_b) = (_without_plan_settings(x, call) for x in (a, b))
+            if why_a or why_b:
+                problems[name, "settings"] = why_a or why_b
         if a.func != b.func:
             problems[name, ""] = f"{name}: {a.func} vs {b.func}"
             continue
-        if len(a.args) != len(b.args) or set(a.keywords) != set(b.keywords):
+        if len(a.args) != len(b.args) or list(a.keywords) != list(b.keywords):
             problems[name, ""] = f"{name}: arguments differ: {a} vs {b}"
             continue
         pairs = [(i, x, y) for i, (x, y) in enumerate(zip(a.args, b.args))]
         pairs += [(k, a.keywords[k], b.keywords[k]) for k in a.keywords]
+        if name == "stage1" and isinstance(a.keywords.get("kernelName"), str):
+            kernel2 = dict(legacy).get("stage2")
+            kernel2 = getattr(kernel2, "keywords", {}).get("kernelName")
+            if isinstance(kernel2, str):
+                pairs = [
+                    (
+                        (k, legacy_stage1_as_v2(x, kernel2), y)
+                        if k == "kernelName"
+                        else (k, x, y)
+                    )
+                    for k, x, y in pairs
+                ]
         if name == "stage1" and _own_stage1_buffer(a):
             pairs = [pair for pair in pairs if pair[0] != 6]
         split = name == "stage1" and _split_1x128_out(a, topk_ids.shape[0])
@@ -956,8 +1189,9 @@ def _split_1x128_out(launch, token_num):
 
 
 def _own_stage1_buffer(launch) -> bool:
-    """The FlyDSL a16w-mix stage 1 (bf16 into fp4 or int4 weights) writes a sorted
-    intermediate it allocates and returns, and leaves its `out` argument unwritten."""
+    """The FlyDSL a16w-mix stage 1 (bf16 into fp4, int4 or bf16 weights) writes a
+    sorted intermediate it allocates and returns, and leaves its `out` argument
+    unwritten."""
     from aiter.moev2.segments.flydsl import _flydsl_stage1_wrapper
     from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
 
@@ -967,7 +1201,7 @@ def _own_stage1_buffer(launch) -> bool:
     return (
         parsed is not None
         and parsed.get("a_dtype") == "bf16"
-        and parsed.get("b_dtype") in ("fp4", "int4")
+        and parsed.get("b_dtype") in ("fp4", "int4", "bf16")
     )
 
 
