@@ -13,17 +13,27 @@ place in one pass for callers opting into ``kv_dma_layout=True`` in
 ``mla_sparse_prefill_v4`` or ``pa_sparse_prefill_fp8_opus``.
 """
 
+import functools
+
 import torch
 import triton
 
 from aiter.ops.triton._triton_kernels.attention.mla_v4_kv_rescale import (
     _to_dma_layout_kernel,
 )
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 _D_NOPE = 448
 _D_PADDED = 512
+_D_ROPE = _D_PADDED - _D_NOPE
 _BLK = 32
 _NBLK = _D_NOPE // _BLK  # 14
+
+
+@functools.cache
+def _get_block_rows() -> int:
+    cfg_dir = resolve_config_dir("attention", "MLA_V4_KV_RESCALE")
+    return load_config_json(f"{cfg_dir}/DEFAULT.json")["BLOCK_ROWS"]
 
 
 def to_dma_kv_layout(kv_nope: torch.Tensor, kv_rope: torch.Tensor) -> torch.Tensor:
@@ -58,11 +68,12 @@ def to_dma_kv_layout(kv_nope: torch.Tensor, kv_rope: torch.Tensor) -> torch.Tens
         kv_nope.dim() == 2 and kv_nope.shape[1] == _D_PADDED and kv_nope.stride(1) == 1
     )
     assert kv_rope.dtype == torch.bfloat16, kv_rope.dtype
-    assert kv_rope.shape == (kv_nope.shape[0], 64) and kv_rope.stride(1) == 1
+    assert kv_rope.shape == (kv_nope.shape[0], _D_ROPE) and kv_rope.stride(1) == 1
     rows = kv_nope.shape[0]
     out = torch.empty((rows, _D_PADDED), dtype=kv_nope.dtype, device=kv_nope.device)
     if rows:
-        _to_dma_layout_kernel[(triton.cdiv(rows, 64),)](
+        block_rows = _get_block_rows()
+        _to_dma_layout_kernel[(triton.cdiv(rows, block_rows),)](
             kv_nope,
             kv_nope.view(torch.uint8),
             kv_rope,
@@ -70,11 +81,11 @@ def to_dma_kv_layout(kv_nope: torch.Tensor, kv_rope: torch.Tensor) -> torch.Tens
             rows,
             kv_nope.stride(0),
             kv_rope.stride(0),
-            BLOCK_ROWS=64,
+            BLOCK_ROWS=block_rows,
             NBLK=_NBLK,
             BLK=_BLK,
             D_NOPE=_D_NOPE,
             D_PADDED=_D_PADDED,
-            D_ROPE=64,
+            D_ROPE=_D_ROPE,
         )
     return out
