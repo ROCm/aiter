@@ -15,8 +15,7 @@
       "PRELOAD_V": true,
       "num_warps": 4,
       "num_stages": 4,
-      "waves_per_eu": 3,
-      "INFERENCE_MODE": "omit_lse"
+      "waves_per_eu": 3
     },
     "pe": {
       "BLOCK_M": 32,
