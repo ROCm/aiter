@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Which gfx1250 TP4 kernel takes fused_allreduce_rmsnorm(_quant): the Gluon
+"""Which kernel takes fused_allreduce_rmsnorm(_quant). gfx1250 TP4: the Gluon
 all_reduce_rmsnorm_per_token_quant, the Lamport one-shot (FP8 in the same kernel),
-the Gluon all_reduce_rmsnorm_quant, the barrier fused kernel or the split path. No
-GPU or process group is needed: the production gates run on a stub communicator and
-the kernels are mocks.
+the Gluon all_reduce_rmsnorm_quant, the barrier fused kernel or the split path. gfx9
+TP8: the opt-in routes, the Lamport one-shot / two-shot (no quant) or the custom
+fused kernel. No GPU or process group is needed: the production gates run on a stub
+communicator and the kernels are mocks.
 """
 
 from types import MethodType, SimpleNamespace
@@ -180,6 +181,7 @@ def test_mxfp8_route(m, n, gluon, expected):
     out = (x, x, x)
     ca = SimpleNamespace(
         disabled=False,
+        _is_gfx1250=True,
         _lamport_max_bytes=8 << 20,
         lamport_fused_ar_rms_quant=Mock(return_value=out),
     )
@@ -211,6 +213,138 @@ def test_mxfp8_route(m, n, gluon, expected):
     if expected == "split":
         kwargs = quant.call_args.kwargs
         assert kwargs == {"quant_dtype": dtypes.fp8, "scale_type": dtypes.fp8_e8m0}
+
+
+def gfx9_stub(x, cap=2 << 20):
+    """A gfx9 TP8 communicator with the production gates and mocked kernels; the
+    C++ picker (car.ops.lamportAllReduceRMSNormKernel) is the caller's to patch."""
+    scale = torch.ones((x.shape[0], 1))
+    ca = SimpleNamespace(
+        disabled=False,
+        has_old_arch_fused_kernels=True,
+        _is_gfx1250=False,
+        _lamport_max_bytes=0,
+        _lamport_gfx9_rms_max_bytes=cap,
+        _ptr=0,
+        _fly_rms=None,
+        should_custom_ar=lambda *args: True,
+        lamport_fused_ar_rms=Mock(return_value=(x, x)),
+        lamport_fused_ar_rms_quant=Mock(return_value=(x, x, scale)),
+        custom_fused_ar_rms=Mock(return_value=(x, x)),
+        custom_fused_ar_rms_quant=Mock(return_value=(x, x, scale)),
+    )
+    for name in (
+        "can_fuse_ar_rms",
+        "should_fuse_ar_rms",
+        "should_lamport_ar_rms",
+        "should_fly_allreduce_rmsnorm",
+        "should_fly_pull_rmsnorm",
+    ):
+        setattr(ca, name, MethodType(getattr(CustomAllreduce, name), ca))
+    comm = SimpleNamespace(
+        ca_comm=ca,
+        qr_comm=None,
+        world_size=8,
+        cpu_group="group",
+        gluon_ar=None,
+        gluon_ar_plain=None,
+        _ar_quant_max_bytes=-1,
+        _ar_quant_no_prefill_max_bytes=-1,
+        _ar_1stage_max_bytes=-1,
+        _ar_1stage_override=None,
+        all_reduce=Mock(return_value=x),
+        fused_allreduce_rmsnorm=Mock(return_value=(x, x)),
+    )
+    return ca, comm
+
+
+@pytest.mark.parametrize(
+    "gfx1250,opt_in,expected",
+    [
+        (False, None, "lamport"),
+        (False, "fly_pull", "fly_pull"),
+        (False, "flydsl", "flydsl"),
+        (False, "quick_reduce", "quick_reduce"),
+        # gfx1250: the Lamport one-shot stays ahead of them
+        (True, "fly_pull", "lamport"),
+        (True, "flydsl", "lamport"),
+        (True, "quick_reduce", "lamport"),
+    ],
+)
+def test_opt_in_routes_win_over_gfx9_lamport(gfx1250, opt_in, expected):
+    # 896 KiB: past the one-stage kernel's size, where quick-reduce may run
+    x = torch.zeros((64, 7168), dtype=torch.bfloat16)
+    weight = torch.ones(7168, dtype=torch.bfloat16)
+    ca, comm = gfx9_stub(x)
+    if gfx1250:
+        ca._is_gfx1250, ca._lamport_max_bytes = True, 8 << 20
+    ca.should_fly_pull_rmsnorm = lambda *args: opt_in == "fly_pull"
+    ca.fly_pull_rmsnorm = Mock(return_value=(x, x))
+    ca.should_fly_allreduce_rmsnorm = lambda *args: opt_in == "flydsl"
+    ca.fly_allreduce_rmsnorm = Mock(return_value=(x, x))
+    comm.qr_comm = SimpleNamespace(
+        disabled=False,
+        should_fly_allreduce_rmsnorm=lambda *args: False,
+        should_quick_allreduce_rmsnorm=lambda *args: opt_in == "quick_reduce",
+        quick_all_reduce_rmsnorm=Mock(return_value=(x, x)),
+    )
+    with patch.object(car.ops, "lamportAllReduceRMSNormKernel", Mock(return_value=2)):
+        cc.CudaCommunicator.fused_allreduce_rmsnorm(
+            comm, x, x, weight, 1e-6, gemma_norm=opt_in == "fly_pull"
+        )
+    taken = {
+        "fly_pull": ca.fly_pull_rmsnorm.called,
+        "flydsl": ca.fly_allreduce_rmsnorm.called,
+        "quick_reduce": comm.qr_comm.quick_all_reduce_rmsnorm.called,
+        "lamport": ca.lamport_fused_ar_rms.called,
+    }
+    assert taken == {path: path == expected for path in taken}, taken
+
+
+def test_gfx9_quant_routes_never_take_lamport():
+    """The gfx9 Lamport kernels have no quant epilogue: where the plain route takes
+    them, the per-token and mxfp8 routes do not."""
+    x = torch.zeros((4, 7168), dtype=torch.bfloat16)
+    weight = torch.ones(7168, dtype=torch.bfloat16)
+    ca, comm = gfx9_stub(x)
+    with patch.object(
+        car.ops, "lamportAllReduceRMSNormKernel", Mock(return_value=1)
+    ), patch("aiter.rmsnorm2d_fwd_with_add"), patch.object(
+        cc, "get_hip_quant", return_value=Mock(return_value=(x, x[:, :1]))
+    ), patch(
+        "aiter.ops.quant.per_1x32_mx_quant_hip", return_value=(x, x)
+    ):
+        assert ca.should_lamport_ar_rms(x, x, weight, 7168)
+        cc.CudaCommunicator.fused_allreduce_rmsnorm_quant(comm, x, x, weight, 1e-6)
+        assert ca.custom_fused_ar_rms_quant.called
+        cc.CudaCommunicator.fused_allreduce_rmsnorm_group_quant(
+            comm, x, x, weight, 1e-6, "mxfp8"
+        )
+    assert not ca.lamport_fused_ar_rms_quant.called
+
+
+@pytest.mark.parametrize(
+    "arch,tp,env,expected",
+    [
+        ("gfx950", 8, None, 2 << 20),
+        ("gfx950", 4, None, 2 << 20),
+        ("gfx950", 2, None, 2 << 20),
+        ("gfx942", 8, None, 0),  # gfx942 is not measured
+        ("gfx950", 8, "0", 0),
+        ("gfx942", 4, "65536", 65536),
+    ],
+)
+def test_gfx9_lamport_rms_cap(monkeypatch, arch, tp, env, expected):
+    env_name = car._LAMPORT_GFX9_RMS_MAX_SIZE_ENV
+    if env is None:
+        monkeypatch.delenv(env_name, raising=False)
+    else:
+        monkeypatch.setenv(env_name, env)
+    # gfx1250's knob leaves the gfx9 cap alone
+    monkeypatch.setenv(car._LAMPORT_AR_RMS_MAX_SIZE_ENV, "16777216")
+    defaults = car._LAMPORT_GFX9_RMS_MAX_BYTES.get(arch, {})
+    got = car._resolve_lamport_ar_rms_max_size(tp, defaults, env_name)
+    assert got == expected
 
 
 @pytest.mark.parametrize("quant", [None, "mxfp8"])
@@ -334,6 +468,7 @@ def test_the_mxfp8_pull_route_hands_back_out_residual_scale(
     codes, scales, res = object(), object(), object()
     ca = SimpleNamespace(
         disabled=False,
+        _is_gfx1250=False,
         should_lamport_ar_rms=Mock(return_value=False),
         should_fly_pull_rmsnorm=Mock(return_value=served),
         fly_pull_rmsnorm_mxfp8=Mock(return_value=(codes, scales, res)),

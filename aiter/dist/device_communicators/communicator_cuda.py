@@ -520,9 +520,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 *self.gluon_ar,
             )
         ca_comm = self.ca_comm
-        # gfx1250 Lamport one-shot fused kernel: no barrier and no copy-in, so
-        # it beats the routes below up to its size cap (see
-        # _LAMPORT_AR_RMS_MAX_BYTES).
+        # The Lamport fused kernels: no barrier and no copy-in, so they beat the
+        # custom fused kernels below up to their size caps.
         lamport = (
             ca_comm is not None
             and x_pad_to_multiple == 0
@@ -535,7 +534,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return _gluon_ar_norm(
                 self, input_, res_inp_, weight_, eps, gemma_norm, quant=False
             )
-        if lamport:
+        # gfx1250 Lamport (_LAMPORT_AR_RMS_MAX_BYTES): ahead of every route below
+        if lamport and ca_comm._is_gfx1250:
             _route("fused_allreduce_rmsnorm", "lamport", input_, gemma_norm)
             return ca_comm.lamport_fused_ar_rms(
                 input_, res_inp_, weight_, eps, gemma_norm
@@ -619,6 +619,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
             assert out is not None
             assert res_out is not None
             return out, res_out
+
+        # gfx9 Lamport (_LAMPORT_GFX9_RMS_MAX_BYTES): the opt-in routes above win
+        if lamport and not ca_comm._is_gfx1250:
+            _route("fused_allreduce_rmsnorm", "lamport", input_, gemma_norm)
+            return ca_comm.lamport_fused_ar_rms(
+                input_, res_inp_, weight_, eps, gemma_norm
+            )
 
         if (
             not use_general_path
@@ -807,8 +814,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             else 64 * 1024 * 1024
         )
         ca_comm = self.ca_comm
-        lamport = ca_comm is not None and ca_comm.should_lamport_ar_rms(
-            input_, res_inp_, weight_, hidden_dim
+        lamport = (
+            ca_comm is not None
+            and ca_comm._is_gfx1250  # the gfx9 kernels have no quant epilogue
+            and ca_comm.should_lamport_ar_rms(input_, res_inp_, weight_, hidden_dim)
         )
         if not emit_bf16 and _use_gluon_ar_norm(
             self, input_, res_inp_, weight_, lamport
@@ -945,6 +954,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if (
             quant in _LAMPORT_GROUP_QUANTS
             and ca_comm is not None
+            and ca_comm._is_gfx1250  # the gfx9 kernels have no quant epilogue
             and ca_comm.should_lamport_ar_rms(
                 input_, res_inp_, weight_, input_.shape[-1]
             )

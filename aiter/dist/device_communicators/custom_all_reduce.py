@@ -332,17 +332,21 @@ _LAMPORT_AR_RMS_MAX_HIDDEN = 8192
 
 
 def _resolve_lamport_ar_rms_max_size(
-    world_size: int, defaults: dict[int, int] = _LAMPORT_AR_RMS_MAX_BYTES
+    world_size: int,
+    defaults: dict[int, int] = _LAMPORT_AR_RMS_MAX_BYTES,
+    env: str = _LAMPORT_AR_RMS_MAX_SIZE_ENV,
 ) -> int:
-    """Lamport fused AR + RMSNorm size cap (bytes) for this world size, or with
-    ``defaults=_LAMPORT_AR_MAX_BYTES`` plain all-reduce's.
+    """Lamport fused AR + RMSNorm size cap (bytes) for this world size: gfx1250's,
+    with ``defaults=_LAMPORT_AR_MAX_BYTES`` its plain all-reduce's, and with an
+    arch's ``_LAMPORT_GFX9_RMS_MAX_BYTES`` entry and ``_LAMPORT_GFX9_RMS_MAX_SIZE_ENV``
+    gfx9's.
 
-    ``AITER_CUSTOM_AR_LAMPORT_RMS_MAX_SIZE`` overrides the measured default for
-    every world size; 0 turns the path off. The value is rounded down to whole
-    waves of packs. It must be the same on every rank.
+    ``env`` overrides the measured default for every world size; 0 turns the path
+    off. The value is rounded down to whole waves of packs. It must be the same on
+    every rank.
     """
     default = defaults.get(world_size, 0)
-    raw = os.environ.get(_LAMPORT_AR_RMS_MAX_SIZE_ENV, "").strip()
+    raw = os.environ.get(env, "").strip()
     if raw == "":
         return default
     try:
@@ -352,7 +356,7 @@ def _resolve_lamport_ar_rms_max_size(
     if v < 0:
         logger.warning(
             "%s=%r is not a non-negative integer; using default %d bytes.",
-            _LAMPORT_AR_RMS_MAX_SIZE_ENV,
+            env,
             raw,
             default,
         )
@@ -389,12 +393,22 @@ _AR_RESIDUAL_MAX_BYTES = {
 
 
 # On the gfx9 archs in _LAMPORT_GFX, all_reduce takes the lamport one-shot /
-# two-shot kernels for the sizes in CustomAllreduce::lamportKernel unless this
-# is set; every rank must match. Read only there: gfx1250 has no lamport path
-# and ignores it.
+# two-shot kernels for the sizes in CustomAllreduce::lamportKernel, and the
+# fused AR + RMSNorm their fused forms, unless this is set; every rank must
+# match. Read only there: gfx1250 has no lamport path and ignores it.
 _DISABLE_LAMPORT_ENV = "AITER_CUSTOM_AR_DISABLE_LAMPORT"
 # Archs the lamport kernels run on (wave64, uncached inboxes + nontemporal ops).
 _LAMPORT_GFX = ("gfx942", "gfx950")
+# Largest input the gfx9 Lamport fused AR + RMSNorm takes, per arch and world
+# size. 2 MiB is the fused kernels' ceiling (kLamportTwoShotMaxBytes); within it
+# CustomAllreduce::lamportAllReduceRMSNormKernel picks the kernel, and its comment has
+# the measurements (MI350X). Unlisted archs, gfx942 among them, stay off unless
+# AITER_CUSTOM_AR_LAMPORT_GFX9_RMS_MAX_SIZE sets a size.
+_LAMPORT_GFX9_RMS_MAX_SIZE_ENV = "AITER_CUSTOM_AR_LAMPORT_GFX9_RMS_MAX_SIZE"
+_LAMPORT_GFX9_RMS_MAX_BYTES = {"gfx950": {tp: 2 * 1024 * 1024 for tp in (2, 4, 8)}}
+# The hidden sizes it takes (multiples of 512): measured at 1024, 1536, 2048,
+# 4096-8192, 12288, 16384 and 18432, every pick a win there, interpolated between.
+_LAMPORT_GFX9_RMS_HIDDEN = (1024, 18432)
 
 
 @functools.cache
@@ -1405,10 +1419,11 @@ class CustomAllreduce:
         self._register_for_capturing_requested = False
         self._register_for_capturing_opt_out = False
         self._is_gfx1250 = _is_gfx1250  # kernel dimension (arch)
-        # Lamport fused AR + RMSNorm size cap and plain all-reduce's; 0 until
-        # their inbox is set up.
+        # Lamport size caps, 0 until their inbox is set up: gfx1250's fused
+        # AR + RMSNorm and plain all-reduce, gfx9's fused AR + RMSNorm.
         self._lamport_max_bytes = 0
         self._lamport_ar_max_bytes = 0
+        self._lamport_gfx9_rms_max_bytes = 0
         self._use_vmm = _use_vmm  # transport dimension (arch + ROCm version)
         self._use_symm_mem = _use_symm_mem  # torch.symm_mem transport (mori backend)
         self._select_ops()
@@ -2179,21 +2194,6 @@ class CustomAllreduce:
         else:
             self._initLamport(world_size)
 
-    # TODO: the lamport init is one per arch:
-    #   gfx9    -> _initLamport          lamport all_reduce
-    #   gfx1250 -> _init_lamport_ar_rms  lamport fused AR + RMSNorm, AR + add,
-    #                                    all-gather and all_reduce, one inbox
-    # gfx9 is getting lamport AR + RMSNorm, so its init will set up both ops
-    # as the gfx1250 one does. Keeping one init per arch is fine
-    # (memory type, IPC mapping and C++ state already differ per arch), as is
-    # sharing one init. Either way, when the second op lands on an arch:
-    #   - both ops create the pool "lamport" today: give the second op its own
-    #     key, or let both ops share one inbox,
-    #   - keep each op's on/off and size switch, agreed across ranks:
-    #     AITER_CUSTOM_AR_DISABLE_LAMPORT / self.lamport_enabled for all_reduce,
-    #     AITER_CUSTOM_AR_LAMPORT_RMS_MAX_SIZE / self._lamport_max_bytes for
-    #     AR + RMSNorm,
-    #   - name the init after the arch, not the op.
     def _init_lamport_ar_rms(self, world_size: int):
         """Set up the Lamport inbox on the meta buffer's transport. The fused
         AR + RMSNorm, AR + add and all-gather take up to the RMSNorm cap, plain
@@ -2264,12 +2264,11 @@ class CustomAllreduce:
         self._pool.create("lamport", size, raw_cached=True)
         return self._pool.open_peer_buffers("lamport")
 
-    # TODO: the gfx9 lamport init, lamport all_reduce (and all_reduce_add, the
-    # same kernels and inboxes) only for now; it also sets up lamport AR +
-    # RMSNorm once gfx9 has it, see the TODO above _init_lamport_ar_rms.
     def _initLamport(self, world_size: int):
         """Set up the lamport one-shot / two-shot path of all_reduce, which
-        all_reduce_add also takes with the add fused (lamportAllReduceAdd).
+        all_reduce_add also takes with the add fused (lamportAllReduceAdd), and
+        lamport_fused_ar_rms with the add + RMSNorm fused (up to
+        _LAMPORT_GFX9_RMS_MAX_BYTES).
 
         On by default on the gfx9 archs in _LAMPORT_GFX with 2, 4 or 8 ranks;
         AITER_CUSTOM_AR_DISABLE_LAMPORT=1 keeps the original dispatch there.
@@ -2294,6 +2293,25 @@ class CustomAllreduce:
                     _DISABLE_LAMPORT_ENV,
                 )
             return
+        # the fused AR + RMSNorm cap and the CU count its picker reads too: a rank
+        # taking a kernel its peers do not would hang them
+        rms_max = _resolve_lamport_ar_rms_max_size(
+            world_size,
+            _LAMPORT_GFX9_RMS_MAX_BYTES.get(_runtime_gfx(), {}),
+            _LAMPORT_GFX9_RMS_MAX_SIZE_ENV,
+        )
+        cus = torch.cuda.get_device_properties(self.device).multi_processor_count
+        agreed = torch.tensor([rms_max, cus, -cus], dtype=torch.int64, device="cpu")
+        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=self.group)
+        rms_max, min_cus, neg_max_cus = agreed.tolist()
+        if rms_max and min_cus != -neg_max_cus:
+            logger.warning(
+                "Custom allreduce lamport fused AR + RMSNorm is off: the ranks have "
+                "%d to %d CUs, and its kernel pick depends on the CU count.",
+                min_cus,
+                -neg_max_cus,
+            )
+            rms_max = 0
         # Uncached for the same reason as the meta buffer; >= 2 MB (coarse
         # grained) so the IPC handle always exports, see the comment above.
         _COARSE_GRAIN = 2 * 1024 * 1024
@@ -2312,9 +2330,12 @@ class CustomAllreduce:
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
         self.lamport_enabled = True
+        self._lamport_gfx9_rms_max_bytes = rms_max
         logger.info(
-            "Custom allreduce lamport path on (%d MiB buffer); set %s=1 to disable",
+            "Custom allreduce lamport path on (%d MiB buffer, fused AR + RMSNorm "
+            "%s); set %s=1 to disable",
             size >> 20,
+            f"up to {rms_max} bytes" if rms_max else "off",
             _DISABLE_LAMPORT_ENV,
         )
 
@@ -2670,17 +2691,22 @@ class CustomAllreduce:
         w: torch.Tensor,
         out_hidden_dim: int,
     ) -> bool:
-        """Whether lamport_fused_ar_rms takes this call (gfx1250, IPC transport).
+        """Whether lamport_fused_ar_rms takes this call: on gfx1250 (IPC
+        transport) up to _LAMPORT_AR_RMS_MAX_BYTES, on gfx9 up to
+        _LAMPORT_GFX9_RMS_MAX_BYTES, for hidden in _LAMPORT_GFX9_RMS_HIDDEN, where
+        CustomAllreduce::lamportAllReduceRMSNormKernel has a kernel.
 
-        Depends only on shapes, dtypes and the size cap, never the operands'
-        addresses, so every rank decides the same; the kernel waits for its
-        peers, a rank taking another path would hang them.
+        Depends only on shapes, dtypes, the size caps, the arch and (gfx9) the CU
+        count, agreed across ranks, never the operands' addresses, so every rank
+        decides the same; the kernel waits for its peers, a rank taking another
+        path would hang them. The gfx9 two-shot takes res_inp to be the same on
+        every rank, as in TP decode.
         """
-        if self.disabled or self._lamport_max_bytes <= 0:
+        if self.disabled:
             return False
         hidden = w.numel()
         nbytes = inp.numel() * inp.element_size()
-        return (
+        shared = (
             inp.dtype in (torch.float16, torch.bfloat16)
             and res_inp.dtype == w.dtype == inp.dtype
             and inp.is_contiguous()
@@ -2688,6 +2714,17 @@ class CustomAllreduce:
             and w.is_contiguous()
             and inp.shape[-1] == res_inp.shape[-1] == hidden == out_hidden_dim
             and res_inp.numel() == inp.numel()
+        )
+        if not self._is_gfx1250:
+            return (
+                shared
+                and 0 < nbytes <= self._lamport_gfx9_rms_max_bytes
+                and _LAMPORT_GFX9_RMS_HIDDEN[0] <= hidden <= _LAMPORT_GFX9_RMS_HIDDEN[1]
+                and ops.lamportAllReduceRMSNormKernel(self._ptr, inp.numel(), hidden)
+                != 0
+            )
+        return (
+            shared
             and hidden % _LAMPORT_AR_RMS_HIDDEN_GRAIN == 0
             and hidden <= _LAMPORT_AR_RMS_MAX_HIDDEN
             and 0 < nbytes <= self._lamport_max_bytes
@@ -2701,14 +2738,31 @@ class CustomAllreduce:
         eps: float,
         gemma_norm: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Lamport one-shot all-reduce + residual add + RMSNorm.
+        """Lamport all-reduce + residual add + RMSNorm: gfx1250's one-shot, gfx9's
+        one-shot or two-shot (CustomAllreduce::lamportAllReduceRMSNormKernel).
 
-        Returns (out, residual_out), bit for bit those of fused_ar_rms. Needs
-        no registered input, so it runs the same eager, in warmup and in a
+        Returns (out, residual_out): on gfx1250 bit for bit those of
+        fused_ar_rms; on gfx9 the same bits on every rank, but not fused_ar_rms's.
+        The gfx9 two-shot takes res_inp to be the same on every rank (as in TP
+        decode): each rank normalizes every row with the owner's sums of squares.
+        Needs no registered input, so it runs the same eager, in warmup and in a
         captured graph. Check should_lamport_ar_rms first.
         """
         out = torch.empty_like(inp)
         res_out = torch.empty_like(inp)
+        if not self._is_gfx1250:
+            ops.lamportAllReduceRMSNorm(
+                self._ptr,
+                _lamport_aligned(inp),
+                _lamport_aligned(res_inp),
+                _lamport_aligned(w),
+                eps,
+                out,
+                res_out,
+                0,
+                gemma_norm,
+            )
+            return out, res_out
         ops.fused_allreduce_rmsnorm_lamport_gfx1250(
             self._ptr,
             _lamport_aligned(inp),
