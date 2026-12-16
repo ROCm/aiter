@@ -226,6 +226,40 @@ def _execute_a16w16(
     return Y
 
 
+def _launch_a16w16_gemm_resolved(
+    XQ: torch.Tensor,
+    WQ: torch.Tensor,
+    Y: torch.Tensor,
+    bias: torch.Tensor | None,
+    plan,
+) -> torch.Tensor:
+    """Fast internal 2D A16W16 GEMM launcher for callers with a pre-resolved plan.
+
+    Caller guarantees 2D K-contiguous XQ [M,K] and WQ [N,K], contiguous Y [M,N],
+    and a validated A16W16LaunchPlan from resolve_a16w16_tuned_candidate.
+    """
+    workspace_spec = plan.workspace_spec
+    workspace = (
+        None
+        if workspace_spec is None
+        else torch.empty(
+            workspace_spec.shape,
+            dtype=workspace_spec.dtype,
+            device=XQ.device,
+        )
+    )
+    _launch_a16w16_backend(
+        XQ.unsqueeze(0),
+        WQ.unsqueeze(0),
+        Y.unsqueeze(0),
+        bias,
+        workspace,
+        plan.resolved_kid,
+        plan.abi_split_k,
+    )
+    return Y
+
+
 # NT / NN / TT / TN: one launch path; the layout is read from the operand strides (batch-first
 # XQ [B,M,K] / WQ [B,N,K]). Every kid takes NT; NN / TT / TN need a kid whose launcher takes
 # M/N-contiguous operands (gfx950 4-wave: it loads that layout's image and checks the strides).

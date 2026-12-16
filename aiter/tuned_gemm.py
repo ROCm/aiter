@@ -34,8 +34,14 @@ from aiter.plugin import route as _route
 
 try:
     from aiter.ops.opus import opus_gemm as _opus_launch
+    from aiter.ops.opus.gemm_op_a16w16 import (
+        _launch_a16w16_gemm_resolved as _opus_launch_resolved,
+    )
 except Exception:  # noqa: BLE001  blanket catch is intentional here
     _opus_launch = None
+    _opus_launch_resolved = None
+
+_DEFAULT_OPUS_LAUNCH = _opus_launch
 
 
 @functools.lru_cache(maxsize=1)
@@ -280,6 +286,7 @@ def get_GEMM_A16W16_tuned_config(
                     continue
                 config = dict(config)
                 config["solidx"] = int(resolved.resolved_kid)
+                config["_opus_plan"] = resolved
             if AITER_LOG_TUNED_CONFIG:
                 kernelName = (
                     config["kernelName"] if config["libtype"] != "hipblaslt" else ""
@@ -399,13 +406,16 @@ def get_GEMM_A16W16_config(
     N: int,
     K: int,
     bias: bool,
-    dtype: str,
-    otype: str,
+    dtype: torch.dtype | str,
+    otype: torch.dtype | str,
     scaleAB: bool = False,
     bpreshuffle: bool = False,
     gfx: str | None = None,
     cu_num: int | None = None,
 ):
+    # Tensor callers key the LRU with dtype objects; CSV strings are needed only
+    # on a miss. Keep accepting the string keys used by tuning tools.
+    dtype, otype = str(dtype), str(otype)
     cu_num = get_cu_num() if cu_num is None else cu_num
     if gfx is None:
         gfx = get_gfx_runtime()
@@ -508,6 +518,12 @@ def get_GEMM_A16W16_config(
     return config
 
 
+@functools.cache
+def _record_gemm_shapes() -> bool:
+    """AITER_TUNE_GEMM, read once: shape recording is on or off for the run."""
+    return bool(int(os.environ.get("AITER_TUNE_GEMM", "0")))
+
+
 def save_shapes(
     M,
     N,
@@ -518,9 +534,8 @@ def save_shapes(
     scaleAB,
     bpreshuffle,
 ):
-    save_gemm = int(os.environ.get("AITER_TUNE_GEMM", "0"))
     global tuned_df
-    if save_gemm:
+    if _record_gemm_shapes():
         tuned_df = pd.concat(
             [
                 tuned_df,
@@ -589,6 +604,24 @@ def gemm_a16w16_out(
     # of its own would leave `out` unwritten; the native path asserts the same.
     if result.data_ptr() != out.data_ptr():
         raise RuntimeError("gemm_a16w16_out: the result was not written into out=")
+
+
+def _gemm_gfx_cu(device: torch.device) -> tuple[str, int]:
+    """The config lookup's architecture, scoped to the tensor's actual device."""
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return _gemm_gfx_cu_cached(device)
+
+
+@functools.lru_cache(maxsize=64)
+def _gemm_gfx_cu_cached(device: torch.device) -> tuple[str, int]:
+    from aiter.ops.opus._arch import SUPPORTED_OPUS_ARCHES, _device_arch_and_cu
+
+    gfx, cu_num = _device_arch_and_cu(device)
+    if gfx not in SUPPORTED_OPUS_ARCHES:
+        gfx = get_gfx_runtime()
+        cu_num = get_cu_num()
+    return gfx, cu_num
 
 
 def _opus_reads_layout(operand: Tensor, k: int) -> bool:
@@ -666,26 +699,21 @@ def _gemm_a16w16(
         if out is not None:
             return out.view(shape)
         return torch.empty(shape, dtype=otype, device=A.device)
-    from aiter.ops.opus._arch import SUPPORTED_OPUS_ARCHES, _device_arch_and_cu
-
     try:
-        gfx, cu_num = _device_arch_and_cu(inp_view.device)
+        gfx, cu_num = _gemm_gfx_cu(inp_view.device)
     except RuntimeError:
         # The arch lookup rejects non-GPU tensors; those keep the Torch fallback.
         if inp_view.is_cuda:
             raise
         config = {"libtype": "torch", "solidx": 0}
     else:
-        if gfx not in SUPPORTED_OPUS_ARCHES:
-            gfx = get_gfx_runtime()
-            cu_num = get_cu_num()
         config = get_GEMM_A16W16_config(
             M=m,
             N=n,
             K=k,
             bias=use_bias,
-            dtype=str(inp_view.dtype),
-            otype=str(otype),
+            dtype=inp_view.dtype,
+            otype=otype,
             scaleAB=scale_a is not None or scale_b is not None,
             bpreshuffle=bpreshuffle,
             gfx=gfx,
@@ -1026,6 +1054,15 @@ def opus_gemm(
     m, _k = inp.shape
     n = weights.shape[0]
     Y = _result_buffer(out, m, n, otype or inp.dtype, inp.device)
+    plan = config.get("_opus_plan") if config is not None else None
+    if (
+        _opus_launch is _DEFAULT_OPUS_LAUNCH
+        and _opus_launch_resolved is not None
+        and plan is not None
+        and (out is None or Y.is_contiguous())
+    ):
+        _opus_launch_resolved(inp, weights, Y, bias, plan)
+        return Y
     _opus_launch(
         inp,
         weights,
