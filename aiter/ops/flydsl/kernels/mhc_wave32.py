@@ -27,7 +27,7 @@ def _block_sum(total, thread, partials):
 
 
 @cache
-def build_mhc(device, width, repeats, quantize):
+def build_mhc(device, width, repeats, quantize, small_batch):
     """Specialize the four-stream operator for a hidden width and output mode."""
     @fx.struct
     class Scratch:
@@ -43,20 +43,30 @@ def build_mhc(device, width, repeats, quantize):
         low = (gate < 16).select(fx.Int32(1), fx.Int32(2))
         high_row = gate % 16
         low_row = (gate < 16).select(gate, gate % 8 + 8)
-        result = fx.Float32(0.0)
-        for step, state in range(fx.Int32(0), fx.Int32(width // 64), fx.Int32(1), init=[result.ir_value()]):
-            index = fx.Int32(step) * 256 + thread
+        elements = (8 if width % 512 == 0 else 4) if small_batch else 1
+        result = [fx.Float32(0.0).ir_value() for item in range_constexpr(elements)]
+        for step, state in range(fx.Int32(0), fx.Int32(width // (64 * elements)), fx.Int32(1), init=result):
+            index = (fx.Int32(step) * 256 + thread) * elements
             stream = index // width
             column = index % width
-            value = residual[row, stream, column].to(fx.Float32)
             tile = column // 32
             group = column % 32 // 8
             lane = column % 8
-            upper = packed[tile, stream, high, group, high_row, lane].to(fx.Float32)
-            lower = packed[tile, stream, low, group, low_row, lane].to(fx.Float32)
-            weight = (gate == 24).select(value, upper + lower)
-            result = yield [fx.Float32(state[0]) + value * weight]
-        total = _block_sum(fx.Float32(result), thread, partials)
+            updated = []
+            for item in range_constexpr(elements):
+                value = residual[row, stream, column + item].to(fx.Float32)
+                upper = packed[tile, stream, high, group, high_row, lane + item].to(fx.Float32)
+                lower = packed[tile, stream, low, group, low_row, lane + item].to(fx.Float32)
+                weight = (gate == 24).select(value, upper + lower)
+                updated.append(fx.fma(value, weight, fx.Float32(state[item])).ir_value())
+            result = yield updated
+        if const_expr(elements == 1):
+            local = fx.Float32(result)
+        else:
+            local = fx.Float32(result[0])
+        for item in range_constexpr(1, elements):
+            local = local + fx.Float32(result[item])
+        total = _block_sum(local, thread, partials)
         if thread == 0:
             sums[row, gate] = total
 
