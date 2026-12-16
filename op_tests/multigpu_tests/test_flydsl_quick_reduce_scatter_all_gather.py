@@ -3,15 +3,15 @@
 
 """Runtime correctness for ``FlyQuickAllReduce.reduce_scatter`` / ``all_gather``.
 
-Same layout as ``test_flydsl_quick_allreduce.py``: ``python3`` this file
-first runs untimed validity, then a ``@benchmark`` / markdown sweep. Every rank
-is a ``multiprocessing`` spawn worker with its own ``FlyQuickAllReduce``
-engine; the oracle is an untimed fp32 NCCL all-reduce / all-gather of the same
-per-rank inputs. INT4 is lossy, so accuracy is NMSE against the exact fp32
-result (plus ``checkAllclose`` with the all-reduce test's tolerances); the
-other checks are exact. Inputs are normal, heavy-tailed (Student-t, 3 degrees
-of freedom), ranged (rank r's partial is ``4**(r % 4)`` times as large, so that
-the rounding order of the sum shows) and all zeros:
+``python3`` this file runs untimed validity, then, with ``-s``, a timed sweep
+that ends in a markdown table. Every rank is a ``multiprocessing`` spawn worker
+with its own ``FlyQuickAllReduce`` engines; the oracle is an untimed fp32 NCCL
+all-reduce / all-gather of the same per-rank inputs. INT4 is lossy, so accuracy
+is NMSE against the exact fp32 result (plus ``checkAllclose`` with the
+all-reduce test's tolerances); the other checks are exact. Inputs are normal,
+heavy-tailed (Student-t, 3 degrees of freedom), ranged (rank r's partial is
+``4**(r % 4)`` times as large, so that the rounding order of the sum shows) and
+all zeros:
 
 * RS block placement and accuracy: rank r holds rows ``[r*T/W, (r+1)*T/W)`` of
   the sum, NMSE below a bound that a wrong block, offset or store would exceed
@@ -35,7 +35,9 @@ the rounding order of the sum shows) and all zeros:
 * after ``compile_sp`` (which launches nothing and leaves its tensors alone)
   both modes capture into one CUDA graph, and every replay with new inputs
   equals an eager run of the same inputs bit for bit; capturing on an engine
-  that has not passed the preflight is refused;
+  that has not passed the preflight is refused, also when the capture is open
+  only on the stream passed to the call (a torch stream, a FlyDSL ``Stream``
+  or a raw handle) or on the engine's device while another device is current;
 * ``compile_sp``, and the first eager call without it, is a collective
   preflight: when one rank's tensors are invalid, or valid but of another size
   or mode than its peers', or a build or its residency check fails on one rank
@@ -53,7 +55,8 @@ the rounding order of the sum shows) and all zeros:
   ordered pair, with each rank slowed in turn, and every output equals the
   isolated result of its call bit for bit: once on a one-rung ST=1 engine at a
   small grid cap (several tiles per block), once on the shipping ladder;
-* a slow reader (TP2, first, in pools that end after ``SLOW_READER_TIMEOUT_S``):
+* with ``--full``, a slow reader (TP2, first, in two process groups of its own,
+  which end after ``SLOW_READER_TIMEOUT_S``):
   a copy of the kernel source with one edit, which must match once, makes rank 1
   sleep between its data wait and its reads in every round of the single-phase
   loop. Built under its own FlyDSL cache (which must hold its kernels
@@ -71,9 +74,14 @@ the rounding order of the sum shows) and all zeros:
 ``rows * hidden * 2`` must be a whole number of 32 KiB tiles and ``rows`` a
 multiple of the world size; the default hidden 2560 needs rows % 32 == 0.
 Needs at least TP GPUs. Runs on gfx942/gfx950 at TP in {2, 4, 8}; other archs
-skip. ``--tp`` names the world sizes, for the validity checks and the sweep
-alike; without it every size the visible GPUs can run is run and the others are
-skipped, and a named size that cannot run is an error.
+skip.
+
+The default run (the CI run) is one process group at TP2 (``_DEFAULT_TP``),
+in which every check above but the slow reader runs. ``--full`` runs every
+world size that the visible GPUs can run, one process group each, and the slow
+reader. ``--tp`` names the world sizes instead, and a named size that cannot
+run is an error. ``-s`` adds the timed sweep inside the same process groups;
+``-s`` alone sweeps ``_SWEEP_SHAPES``.
 """
 
 from __future__ import annotations
@@ -114,18 +122,23 @@ from aiter.ops.flydsl.allreduce_policy import (
     SUPPORTED_WORLDS,
     TwoShotRung,
 )
-from aiter.ops.flydsl.kernels.comm.allreduce_shared import (
-    BLOCK,
-    DEFAULT_GRID_CAP,
-    TILE_BYTES,
+from aiter.ops.flydsl.kernels.comm.transport import BLOCK, TILE_BYTES
+from aiter.test_common import (
+    add_multigpu_args,
+    checkAllclose,
+    resolve_multigpu_args,
+    run_perftest,
 )
-from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 try:
     ARCH = get_gfx_runtime()
 except (KeyError, RuntimeError):
     ARCH = None
 SUPPORTED_ARCHS = ("gfx942", "gfx950")
+# The default grid cap of the one-rung engines: four workgroups on each of 304
+# CUs, above the resident grid of every supported device, so the residency clamp
+# (clamp_grid_cap) sets the grid.
+DEFAULT_GRID_CAP = 304 * 4
 # Expected NMSE of one INT4 group-16 E5M2-scale codec application on N(0, sigma)
 # data is about 6.5e-3 for the RS sum of two partials (and for an AG round trip),
 # and about 1.1e-2 on Student-t(3) data; 2e-2 is a bound a correct kernel stays
@@ -152,14 +165,18 @@ _REFUSE_HIDDEN = 2560
 # (tokens, hidden). At TP2 the grid is 3 resident workgroups on each of 256 CUs
 # (768; 4 per CU, 1024, at TP4/8): 1024 is 160 tiles (one per block), 4928 is
 # 770 tiles (just above the TP2 grid: some blocks run two) and 16384 gives 3-4
-# tiles per block. The cap-64 pass of main() gives many tiles per block at every
-# TP. The single-phase kernels are super_tile=1 only, so the engine is built
-# with it.
+# tiles per block. The validity pass at _PINNED_CAP gives many tiles per block.
+# The single-phase kernels are super_tile=1 only, so the engine is built with it.
 _VALIDITY_SHAPES = {
     2: [(1024, 2560), (4928, 2560), (16384, 2560)],
     4: [(1024, 2560), (4928, 2560)],
     8: [(1024, 2560), (4928, 2560)],
 }
+# The world size of the default run (CI's): the one with the most validity
+# shapes. --full runs every world size that fits, and the slow reader.
+_DEFAULT_TP = 2
+# The (tokens, hidden) pairs of the timed sweep when -s names none.
+_SWEEP_SHAPES = ((1024, 2560), (8192, 2560), (16384, 2560))
 # Graph test: rows of the full tensor (160 tiles at hidden 2560, a whole number
 # of tiles and of ranks at every TP) and replays, each with new inputs.
 _GRAPH_ROWS = 1024
@@ -172,8 +189,8 @@ _INTERLEAVE_ROUNDS = 3
 _PINNED_CAP = 64
 _INTERLEAVE_SP_ROWS = {"pinned": 1024, "shipped": 4096}
 # All-reduce sizes tried for each engine, largest first: one is kept for every
-# binary the engine picks (at TP8 the shipping ladder has an ST=8 rung and, for
-# payloads under eight tiles, the ST=1 engine that the single-phase modes share).
+# distinct binary they select (_ar_rows). On the shipped xGMI ladders one of them
+# is the ST=1 engine that the single-phase modes share.
 _AR_ROW_CANDIDATES = (16384, 1024, 32)
 # fp32 matmuls the slowed rank runs on a side stream: real work that competes
 # with its kernels for the CUs, like the drag of the all-reduce test's run-ahead.
@@ -580,6 +597,68 @@ def _cold_capture_refused(fly, tp: int, device) -> bool:
     return False
 
 
+def _capture_elsewhere_refused(fly, rank: int, tp: int, device) -> dict:
+    """A capture that the calling thread's current stream does not show is
+    refused too, before any vote or module load: one open on the stream passed
+    to the call (a torch stream, a FlyDSL ``Stream`` of it, its raw handle)
+    while another stream is current, and one open on the engine's device while
+    another device is current (``compile_sp``). The engine has not passed the
+    preflight and stays so. Whether each case was refused, by case."""
+    import torch.distributed as dist
+    from flydsl.expr.typing import Stream
+
+    from aiter.ops.flydsl import quick_allreduce as host
+
+    full = torch.zeros(
+        (_GRAPH_ROWS, _REFUSE_HIDDEN), dtype=torch.bfloat16, device=device
+    )
+    shard = torch.empty(
+        (_GRAPH_ROWS // tp, _REFUSE_HIDDEN), dtype=torch.bfloat16, device=device
+    )
+    capture = torch.cuda.Stream(device=device)
+    idle = torch.cuda.Stream(device=device)
+    other = torch.device(f"cuda:{(rank + 1) % tp}")
+    # (call, what is current inside the capture)
+    cases = {
+        "stream_torch": (
+            lambda: fly.reduce_scatter(full, shard, stream=capture),
+            lambda: torch.cuda.stream(idle),
+        ),
+        "stream_flydsl": (
+            lambda: fly.all_gather(shard, full, stream=Stream(capture)),
+            lambda: torch.cuda.stream(idle),
+        ),
+        "stream_handle": (
+            lambda: fly.reduce_scatter(full, shard, stream=capture.cuda_stream),
+            lambda: torch.cuda.stream(idle),
+        ),
+        "other_device": (
+            lambda: fly.compile_sp(full, shard),
+            lambda: torch.cuda.device(other),
+        ),
+    }
+    res = {}
+    for case, (call, current) in cases.items():
+        res[case] = False
+        with ExitStack() as stack:
+            votes = stack.enter_context(mock.patch.object(dist, "all_gather_object"))
+            loads = stack.enter_context(mock.patch.object(host, "preload_launcher"))
+            try:
+                with (
+                    torch.cuda.graph(torch.cuda.CUDAGraph(), stream=capture),
+                    current(),
+                ):
+                    call()
+            except Exception as exc:  # noqa: BLE001 -- its text is checked
+                res[case] = (
+                    not fly._sp_ready
+                    and not votes.called
+                    and not loads.called
+                    and "compile_sp" in _chain_text(exc)
+                )
+    return res
+
+
 def _op_rows(op: str, rows: int, tp: int) -> tuple[int, int]:
     """(input rows, output rows) of *op* on a *rows*-row full tensor."""
     return {"ar": (rows, rows), "rs": (rows, rows // tp), "ag": (rows // tp, rows)}[op]
@@ -688,13 +767,21 @@ def _check_unsupported_engines(rank: int, tp: int, device, gloo) -> None:
         (
             "fine-grained inbox",
             "uncached inbox",
-            {"inbox_memory": "finegrained", "ladder": _sp_ladder(_PINNED_CAP)},
+            {
+                "algorithm": "mesh",
+                "inbox_memory": "finegrained",
+                "ladder": _sp_ladder(_PINNED_CAP),
+            },
         ),
         ("ring", "mesh algorithm", {"algorithm": "ring", "ladder": (ring_rung,)}),
         (
             "INT5 mesh",
             "codec='int4'",
-            {"rs_codec": "int5", "ladder": _sp_ladder(_PINNED_CAP)},
+            {
+                "algorithm": "mesh",
+                "rs_codec": "int5",
+                "ladder": _sp_ladder(_PINNED_CAP),
+            },
         ),
     ):
         with closing(
@@ -731,32 +818,35 @@ def _sp_ladder(grid_cap: int):
     return (TwoShotRung(min_bytes=0, super_tile=1, grid_cap=grid_cap, block=BLOCK),)
 
 
-def _run_rank(
+def _validity(
     rank: int,
     tp: int,
-    init_method: str,
-    tokens: list[int],
-    hiddens: list[int],
+    device,
+    gloo,
+    pairs,
+    *,
     fills: tuple[str, ...],
     grid_cap: int,
     time_it: bool,
 ) -> list[dict]:
+    """The refusals, then ``_measure`` of each (tokens, hidden) pair of *pairs*
+    and each fill, on a one-rung engine at *grid_cap*: one row each."""
     import torch.distributed as dist
 
     from aiter.ops.flydsl import FlyQuickAllReduce
 
-    device, gloo = _init_rank(rank, tp, init_method)
     fly = FlyQuickAllReduce(
         group=gloo,
         device=device,
         rank=rank,
         world_size=tp,
+        algorithm="mesh",
         ladder=_sp_ladder(grid_cap),
     )
     rows = []
     try:
         _check_refusals(fly, tp, device)
-        for i, (ntok, hidden) in enumerate(zip(tokens, hiddens, strict=True)):
+        for i, (ntok, hidden) in enumerate(pairs):
             fly.compile_sp(
                 torch.zeros((ntok, hidden), dtype=torch.bfloat16, device=device),
                 torch.zeros((ntok // tp, hidden), dtype=torch.bfloat16, device=device),
@@ -782,65 +872,73 @@ def _run_rank(
                 torch.cuda.empty_cache()
     finally:
         fly.close()
-        dist.destroy_process_group()
     return rows
 
 
-def _run_rank_extras(rank: int, tp: int, init_method: str) -> dict:
-    """The graph, interleave and unsupported-engine checks of one rank."""
+def _extras(rank: int, tp: int, device, gloo) -> dict:
+    """The graph, interleave, unsupported-engine and capture checks of one rank."""
     import torch.distributed as dist
 
     from aiter.ops.flydsl import FlyQuickAllReduce
 
-    device, gloo = _init_rank(rank, tp, init_method)
     res = {}
-    try:
-        with ExitStack() as stack:
-            # Pinned: the one ST=1 rung the single-phase modes need, at a small
-            # grid cap; the all-reduce runs on the same engine.
-            pinned = stack.enter_context(
-                closing(
-                    FlyQuickAllReduce(
-                        group=gloo,
-                        device=device,
-                        rank=rank,
-                        world_size=tp,
-                        ladder=_sp_ladder(_PINNED_CAP),
-                    )
+    with ExitStack() as stack:
+        # Pinned: the one ST=1 rung the single-phase modes need, at a small
+        # grid cap; the all-reduce runs on the same engine.
+        pinned = stack.enter_context(
+            closing(
+                FlyQuickAllReduce(
+                    group=gloo,
+                    device=device,
+                    rank=rank,
+                    world_size=tp,
+                    algorithm="mesh",
+                    ladder=_sp_ladder(_PINNED_CAP),
                 )
             )
-            res["graph"] = _graph_replay(pinned, rank, tp, device, gloo)
-            res["interleave_pinned"] = _interleave(
-                pinned, rank, tp, device, _INTERLEAVE_SP_ROWS["pinned"]
-            )
-            shipped = stack.enter_context(
-                closing(
-                    FlyQuickAllReduce(
-                        group=gloo, device=device, rank=rank, world_size=tp
-                    )
+        )
+        res["graph"] = _graph_replay(pinned, rank, tp, device, gloo)
+        res["interleave_pinned"] = _interleave(
+            pinned, rank, tp, device, _INTERLEAVE_SP_ROWS["pinned"]
+        )
+        # min_bytes=0: the smallest all-reduce of _AR_ROW_CANDIDATES (160 KiB)
+        # is below the policy's floor on some platforms (512 KiB at gfx950
+        # TP2), and it is the size that reaches the ladder's smallest rung.
+        shipped = stack.enter_context(
+            closing(
+                FlyQuickAllReduce(
+                    group=gloo,
+                    device=device,
+                    rank=rank,
+                    world_size=tp,
+                    algorithm="mesh",
+                    min_bytes=0,
                 )
             )
-            res["interleave_shipped"] = _interleave(
-                shipped, rank, tp, device, _INTERLEAVE_SP_ROWS["shipped"]
-            )
-            _check_unsupported_engines(rank, tp, device, gloo)
-            # Last, on an engine nothing has launched on: a refused capture must
-            # not leave the others in a state that fails their checks.
-            cold = stack.enter_context(
-                closing(
-                    FlyQuickAllReduce(
-                        group=gloo,
-                        device=device,
-                        rank=rank,
-                        world_size=tp,
-                        ladder=_sp_ladder(_PINNED_CAP),
-                    )
+        )
+        res["interleave_shipped"] = _interleave(
+            shipped, rank, tp, device, _INTERLEAVE_SP_ROWS["shipped"]
+        )
+        _check_unsupported_engines(rank, tp, device, gloo)
+        # Last, on an engine nothing has launched on: a refused capture must
+        # not leave the others in a state that fails their checks.
+        cold = stack.enter_context(
+            closing(
+                FlyQuickAllReduce(
+                    group=gloo,
+                    device=device,
+                    rank=rank,
+                    world_size=tp,
+                    algorithm="mesh",
+                    ladder=_sp_ladder(_PINNED_CAP),
                 )
             )
-            res["cold_capture_refused"] = _cold_capture_refused(cold, tp, device)
-            dist.barrier()
-    finally:
-        dist.destroy_process_group()
+        )
+        res["capture_elsewhere_refused"] = _capture_elsewhere_refused(
+            cold, rank, tp, device
+        )
+        res["cold_capture_refused"] = _cold_capture_refused(cold, tp, device)
+        dist.barrier()
     return res
 
 
@@ -890,7 +988,7 @@ def _check_residency_stub() -> None:
             )
 
 
-def _run_rank_preflight(rank: int, tp: int, init_method: str) -> dict:
+def _preflight(rank: int, tp: int, device, gloo) -> dict:
     """One rank's side of the single-phase preflight checks.
 
     Each case builds a fresh engine and makes rank 1 differ from the others;
@@ -907,7 +1005,6 @@ def _run_rank_preflight(rank: int, tp: int, init_method: str) -> dict:
     from aiter.ops.flydsl import FlyQuickAllReduce
     from aiter.ops.flydsl import quick_allreduce as host
 
-    device, gloo = _init_rank(rank, tp, init_method)
     odd = rank == 1
     rows, shard_rows = 32 * tp, 32
 
@@ -918,6 +1015,7 @@ def _run_rank_preflight(rank: int, tp: int, init_method: str) -> dict:
                 device=device,
                 rank=rank,
                 world_size=tp,
+                algorithm="mesh",
                 ladder=_sp_ladder(_PINNED_CAP),
             )
         )
@@ -935,92 +1033,117 @@ def _run_rank_preflight(rank: int, tp: int, init_method: str) -> dict:
         return {"error": error, "text": text, "ready": fly._sp_ready}
 
     res = {}
-    try:
-        # Valid on every rank, then valid on each but of another size on rank 1:
-        # only the comparison of the sizes can tell, and the engine, ready after
-        # the first call, must stop being ready.
-        with engine() as fly:
-            res["first"] = outcome(
+    # Valid on every rank, then valid on each but of another size on rank 1:
+    # only the comparison of the sizes can tell, and the engine, ready after
+    # the first call, must stop being ready.
+    with engine() as fly:
+        res["first"] = outcome(
+            fly, lambda: fly.compile_sp(zeros(rows), zeros(shard_rows))
+        )
+        rows_here = 2 * rows if odd else rows
+        res["sizes"] = outcome(
+            fly,
+            lambda: fly.compile_sp(zeros(rows_here), zeros(rows_here // tp)),
+        )
+        res["sizes"]["capture_refused"] = _cold_capture_refused(fly, tp, device)
+    # Tensors that rank 1 alone cannot launch: through compile_sp, and
+    # through the first eager call, which runs the same preflight.
+    dtype = torch.float16 if odd else torch.bfloat16
+    with engine() as fly:
+        res["compile_invalid"] = outcome(
+            fly, lambda: fly.compile_sp(zeros(rows, dtype), zeros(shard_rows))
+        )
+    with engine() as fly:
+        res["lazy_invalid"] = outcome(
+            fly, lambda: fly.reduce_scatter(zeros(rows, dtype), zeros(shard_rows))
+        )
+        # The same engine, all ranks agreeing: the call passes the preflight
+        # (which checks the residency of both builds) and is correct.
+        x = _make_inp(
+            rows, _REFUSE_HIDDEN, rank=rank, salt=40, fill="normal", device=device
+        )
+        out, full = zeros(shard_rows), zeros(rows)
+        with mock.patch.object(
+            host, "_check_sp_residency", wraps=host._check_sp_residency
+        ) as residency:
+            fly.reduce_scatter(x, out)
+            torch.cuda.synchronize()
+        ref = x.float().clone()
+        dist.all_reduce(ref)
+        eng = fly._by_cfg[(1, BLOCK)]
+        calls = residency.call_args_list
+        res["retry"] = {
+            "ready": fly._sp_ready,
+            "nmse": _nmse(out.float(), ref[rank * shard_rows :][:shard_rows]),
+            # (grid, CUs) of each check, and whether the checks were made on
+            # the reduce-scatter build and then the all-gather build
+            "residency_args": [c.args[1:] for c in calls],
+            "residency_builds": [
+                c.args[0] is fly._sp_launch[mode]
+                for c, mode in zip(calls, (host.MODE_RS, host.MODE_AG))
+            ],
+            "grid_and_cus": (eng.grid, fly._cu_count),
+            "cu_count_matches_device": fly._cu_count
+            == torch.cuda.get_device_properties(device).multi_processor_count,
+        }
+        # Ready: the launches no longer vote.
+        with mock.patch.object(
+            dist, "all_gather_object", wraps=dist.all_gather_object
+        ) as votes:
+            fly.reduce_scatter(x, out)
+            fly.all_gather(out, full)
+            torch.cuda.synchronize()
+        res["steady_votes"] = votes.call_count
+    # A build, or the residency check of one, that fails on rank 1 alone:
+    # only the vote can tell the others.
+    for case, name in (
+        ("build_local", "preload_launcher"),
+        ("residency_local", "_check_sp_residency"),
+    ):
+        with engine() as fly, ExitStack() as stack:
+            if odd:
+                stack.enter_context(
+                    mock.patch.object(host, name, side_effect=RuntimeError(case))
+                )
+            res[case] = outcome(
                 fly, lambda: fly.compile_sp(zeros(rows), zeros(shard_rows))
             )
-            rows_here = 2 * rows if odd else rows
-            res["sizes"] = outcome(
-                fly,
-                lambda: fly.compile_sp(zeros(rows_here), zeros(rows_here // tp)),
+    # Different modes as the first call: valid on its own rank.
+    with engine() as fly:
+        full, shard = zeros(rows), zeros(shard_rows)
+        call = (
+            (lambda: fly.all_gather(shard, full))
+            if odd
+            else (lambda: fly.reduce_scatter(full, shard))
+        )
+        res["modes"] = outcome(fly, call)
+    dist.barrier()
+    return res
+
+
+def _run_rank(rank: int, tp: int, init_method: str, grid_cap: int, sweep) -> dict:
+    """One rank of the run at *tp*: every check but the slow reader, in one
+    process group. The validity pass runs at *grid_cap* and at the cap-64 grid,
+    then the timed pass over the (tokens, hidden) pairs of *sweep* if any, the
+    extras, and last the preflight cases, whose calls fail on purpose."""
+    import torch.distributed as dist
+
+    device, gloo = _init_rank(rank, tp, init_method)
+    validity = partial(_validity, rank, tp, device, gloo)
+    res = {}
+    try:
+        res["validity"] = {
+            cap: validity(
+                _VALIDITY_SHAPES[tp], fills=_FILLS, grid_cap=cap, time_it=False
             )
-            res["sizes"]["capture_refused"] = _cold_capture_refused(fly, tp, device)
-        # Tensors that rank 1 alone cannot launch: through compile_sp, and
-        # through the first eager call, which runs the same preflight.
-        dtype = torch.float16 if odd else torch.bfloat16
-        with engine() as fly:
-            res["compile_invalid"] = outcome(
-                fly, lambda: fly.compile_sp(zeros(rows, dtype), zeros(shard_rows))
+            for cap in dict.fromkeys((grid_cap, _PINNED_CAP))
+        }
+        if sweep:
+            res["sweep"] = validity(
+                sweep, fills=_FILLS[:1], grid_cap=grid_cap, time_it=True
             )
-        with engine() as fly:
-            res["lazy_invalid"] = outcome(
-                fly, lambda: fly.reduce_scatter(zeros(rows, dtype), zeros(shard_rows))
-            )
-            # The same engine, all ranks agreeing: the call passes the preflight
-            # (which checks the residency of both builds) and is correct.
-            x = _make_inp(
-                rows, _REFUSE_HIDDEN, rank=rank, salt=40, fill="normal", device=device
-            )
-            out, full = zeros(shard_rows), zeros(rows)
-            with mock.patch.object(
-                host, "_check_sp_residency", wraps=host._check_sp_residency
-            ) as residency:
-                fly.reduce_scatter(x, out)
-                torch.cuda.synchronize()
-            ref = x.float().clone()
-            dist.all_reduce(ref)
-            eng = fly._by_cfg[(1, BLOCK)]
-            calls = residency.call_args_list
-            res["retry"] = {
-                "ready": fly._sp_ready,
-                "nmse": _nmse(out.float(), ref[rank * shard_rows :][:shard_rows]),
-                # (grid, CUs) of each check, and whether the checks were made on
-                # the reduce-scatter build and then the all-gather build
-                "residency_args": [c.args[1:] for c in calls],
-                "residency_builds": [
-                    c.args[0] is fly._sp_launch[mode]
-                    for c, mode in zip(calls, (host.MODE_RS, host.MODE_AG))
-                ],
-                "grid_and_cus": (eng.grid, fly._cu_count),
-                "cu_count_matches_device": fly._cu_count
-                == torch.cuda.get_device_properties(device).multi_processor_count,
-            }
-            # Ready: the launches no longer vote.
-            with mock.patch.object(
-                dist, "all_gather_object", wraps=dist.all_gather_object
-            ) as votes:
-                fly.reduce_scatter(x, out)
-                fly.all_gather(out, full)
-                torch.cuda.synchronize()
-            res["steady_votes"] = votes.call_count
-        # A build, or the residency check of one, that fails on rank 1 alone:
-        # only the vote can tell the others.
-        for case, name in (
-            ("build_local", "preload_launcher"),
-            ("residency_local", "_check_sp_residency"),
-        ):
-            with engine() as fly, ExitStack() as stack:
-                if odd:
-                    stack.enter_context(
-                        mock.patch.object(host, name, side_effect=RuntimeError(case))
-                    )
-                res[case] = outcome(
-                    fly, lambda: fly.compile_sp(zeros(rows), zeros(shard_rows))
-                )
-        # Different modes as the first call: valid on its own rank.
-        with engine() as fly:
-            full, shard = zeros(rows), zeros(shard_rows)
-            call = (
-                (lambda: fly.all_gather(shard, full))
-                if odd
-                else (lambda: fly.reduce_scatter(full, shard))
-            )
-            res["modes"] = outcome(fly, call)
-        dist.barrier()
+        res["extras"] = _extras(rank, tp, device, gloo)
+        res["preflight"] = _preflight(rank, tp, device, gloo)
     finally:
         dist.destroy_process_group()
     return res
@@ -1229,6 +1352,7 @@ def _run_rank_slow_reader(rank: int, tp: int, init_method: str, variant: str) ->
                         device=device,
                         rank=rank,
                         world_size=tp,
+                        algorithm="mesh",
                         ladder=_sp_ladder(_PINNED_CAP),
                     )
                 )
@@ -1344,19 +1468,7 @@ def _run_pool(world_size, worker, *, timeout=None, **kwds):
     return ranks
 
 
-def _spawn(world_size, pairs, *, fills, time_it, grid_cap=DEFAULT_GRID_CAP):
-    return _run_pool(
-        world_size,
-        _run_rank,
-        tokens=[t for t, _ in pairs],
-        hiddens=[h for _, h in pairs],
-        fills=fills,
-        grid_cap=grid_cap,
-        time_it=time_it,
-    )
-
-
-def _assert_validity(ranks, *, world_size, label) -> dict:
+def _assert_validity(ranks, *, world_size, label) -> None:
     fails = []
     for rank, rows in enumerate(ranks):
         for row in rows:
@@ -1415,7 +1527,6 @@ def _assert_validity(ranks, *, world_size, label) -> dict:
                 )
     if fails:
         raise AssertionError("; ".join(fails))
-    return ranks[0][0]
 
 
 def _assert_extras(ranks, *, world_size) -> None:
@@ -1461,41 +1572,40 @@ def _assert_extras(ranks, *, world_size) -> None:
                 )
         if not res["cold_capture_refused"]:
             fails.append(f"{where}: capture without compile_sp was not refused")
+        for case, refused in res["capture_elsewhere_refused"].items():
+            if not refused:
+                fails.append(f"{where}: a capture open on {case} was not refused")
     if fails:
         raise AssertionError("; ".join(fails))
 
 
-@benchmark()
-def test_quick_reduce_scatter_all_gather(
-    tokens, hidden, dtype, tp, grid_cap=DEFAULT_GRID_CAP
-):
-    ranks = _spawn(
-        tp, [(tokens, hidden)], fills=_FILLS[:1], time_it=True, grid_cap=grid_cap
-    )
-    row = _assert_validity(ranks, world_size=tp, label="bench")
+def _sweep_row(cells, tp) -> dict:
+    """The summary row of one (tokens, hidden) pair of the sweep, from its row
+    on every rank: the slowest rank's time and the worst rank's error."""
+    tokens, hidden = cells[0]["tokens"], cells[0]["hidden"]
     nbytes = tokens * hidden * 2
     # (tp - 1) adds per element of the reduce-scatter sum, none in the
     # all-gather; codec ALU work is not counted. TB/s counts the full tensor.
     flops = tokens * hidden * (tp - 1)
-    us_rs = max(r[0]["us_rs"] for r in ranks)
-    us_ag = max(r[0]["us_ag"] for r in ranks)
+    us_rs = max(c["us_rs"] for c in cells)
+    us_ag = max(c["us_ag"] for c in cells)
     return {
-        "gfx": ARCH,
+        "tokens": tokens,
+        "hidden": hidden,
+        "dtype": torch.bfloat16,
         "tp": tp,
-        "grid_cap": row["grid_cap"],
+        "grid_cap": cells[0]["grid_cap"],
+        "gfx": ARCH,
         "flydsl rs us": us_rs,
         "flydsl rs TFLOPS": (flops / us_rs / 1e6) if us_rs else 0.0,
         "flydsl rs TB/s": (nbytes / us_rs / 1e6) if us_rs else 0.0,
-        "flydsl rs err": max(r[0]["rs_err"] for r in ranks),
-        "flydsl rs nmse": max(r[0]["rs_nmse"] for r in ranks),
+        "flydsl rs err": max(c["rs_err"] for c in cells),
+        "flydsl rs nmse": max(c["rs_nmse"] for c in cells),
         "flydsl ag us": us_ag,
         "flydsl ag TB/s": (nbytes / us_ag / 1e6) if us_ag else 0.0,
-        "flydsl ag err": max(r[0]["ag_err"] for r in ranks),
-        "flydsl ag nmse": max(r[0]["ag_nmse"] for r in ranks),
+        "flydsl ag err": max(c["ag_err"] for c in cells),
+        "flydsl ag nmse": max(c["ag_nmse"] for c in cells),
     }
-
-
-test_quick_reduce_scatter_all_gather.__test__ = False
 
 
 def main():
@@ -1506,65 +1616,71 @@ def main():
     parser = argparse.ArgumentParser(
         description="FlyDSL INT4 reduce-scatter / all-gather"
     )
-    parser.add_argument(
-        "--tp",
-        type=int,
-        nargs="*",
-        default=None,
-        help="World sizes to run (2, 4, 8). Default all, skipping sizes with\n"
-        "fewer visible GPUs. A size that is named but cannot run is an error.\n"
-        "    e.g.: --tp 2",
+    # --tp and --full; bf16 only, so no dtype argument. The default run is one
+    # process group at _DEFAULT_TP. A world size that is named but cannot run
+    # is an error.
+    add_multigpu_args(
+        parser,
+        tp_choices=SUPPORTED_WORLDS,
+        dtypes=None,
+        tp_flags=("--tp",),
+        default_max_tp=_DEFAULT_TP,
     )
     parser.add_argument(
         "-s",
         "--mnk",
         type=lambda v: tuple(int(p) for p in v.split(",")),
         nargs="*",
-        default=[(1024, 2560), (8192, 2560), (16384, 2560)],
-        help="(tokens, hidden) pairs for the timed sweep, e.g. -s 8192,2560",
+        default=None,
+        help="Run the timed sweep over these (tokens, hidden) pairs, or over\n"
+        f"{list(_SWEEP_SHAPES)} when none is given. No sweep without -s.\n"
+        "    e.g.: -s 8192,2560",
     )
     parser.add_argument("--grid-cap", type=int, default=DEFAULT_GRID_CAP)
     args = parser.parse_args()
+    if any(len(mnk) != 2 for mnk in args.mnk or ()):
+        parser.error("-s takes tokens,hidden pairs")
 
+    tps, _ = resolve_multigpu_args(args, gfx=ARCH, n_gpu=n_gpu)
     tps = fab.select_world_sizes(
-        args.tp or list(SUPPORTED_WORLDS),
+        args.tp or tps,
         explicit=bool(args.tp),
         n_gpu=n_gpu,
         supported=SUPPORTED_WORLDS,
     )
     _check_residency_stub()
-    # First: a defect of the slot-reuse handshake is reported here, by its
-    # outputs, before a phase that can hang on it is reached.
-    _check_slow_reader(tps)
-    for tp in tps:
-        for grid_cap in (args.grid_cap, 64):
-            ranks = _spawn(
-                tp, _VALIDITY_SHAPES[tp], fills=_FILLS, time_it=False, grid_cap=grid_cap
-            )
-            _assert_validity(
-                ranks,
-                world_size=tp,
-                label=f"validity cap={grid_cap}",
-            )
-        _assert_extras(_run_pool(tp, _run_rank_extras), world_size=tp)
-        _assert_preflight(_run_pool(tp, _run_rank_preflight), world_size=tp)
+    if args.full:
+        # First: a defect of the slot-reuse handshake is reported here, by its
+        # outputs, before a phase that can hang on it is reached.
+        _check_slow_reader(tps)
 
+    shapes = [] if args.mnk is None else args.mnk or list(_SWEEP_SHAPES)
     df = []
-    for tp, mnk in itertools.product(tps, args.mnk):
-        tokens, hidden = mnk
-        if tokens % tp or (tokens * hidden * 2) % TILE_BYTES:
-            aiter.logger.warning(
-                "skipping %sx%s: not a whole number of tiles at tp=%s",
-                tokens,
-                hidden,
-                tp,
+    for tp in tps:
+        sweep = []
+        for tokens, hidden in shapes:
+            if tokens % tp or (tokens * hidden * 2) % TILE_BYTES:
+                aiter.logger.warning(
+                    "skipping %sx%s: not a whole number of tiles at tp=%s",
+                    tokens,
+                    hidden,
+                    tp,
+                )
+            else:
+                sweep.append((tokens, hidden))
+        ranks = _run_pool(tp, _run_rank, grid_cap=args.grid_cap, sweep=sweep)
+        for cap in ranks[0]["validity"]:
+            _assert_validity(
+                [res["validity"][cap] for res in ranks],
+                world_size=tp,
+                label=f"validity cap={cap}",
             )
-            continue
-        df.append(
-            test_quick_reduce_scatter_all_gather(
-                tokens, hidden, torch.bfloat16, tp, grid_cap=args.grid_cap
-            )
-        )
+        _assert_extras([res["extras"] for res in ranks], world_size=tp)
+        _assert_preflight([res["preflight"] for res in ranks], world_size=tp)
+        if sweep:
+            rows = [res["sweep"] for res in ranks]
+            _assert_validity(rows, world_size=tp, label="sweep")
+            df += [_sweep_row(cells, tp) for cells in zip(*rows, strict=True)]
     if df:
         aiter.logger.info(
             "flydsl quick reduce-scatter / all-gather INT4 summary (markdown):\n%s",

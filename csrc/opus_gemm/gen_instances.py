@@ -28,8 +28,10 @@ from opus_gemm_common import (
     KERNEL_REGISTRY,
     KernelKey,
     OpusGemmInstance,
+    a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list,
     a8w8_kernels_list,
     a8w8_scale_kernels_list,
+    a16w16_co_kernels_list,
     a16w16_flatmm_kernels_list,
     a16w16_flatmm_splitk_kernels_list,
     a16w16_kernels_list,
@@ -44,6 +46,10 @@ from opus_gemm_common import (
     gfx1250_clusterlaunch_kernels_list,
     gfx1250_kernels_list,
     gfx1250_splitk_fuse_kernels_list,
+)
+from opus_gemm_grouped_common import (
+    A4W4_GROUPED_CO_DIR,
+    a4w4_k_grouped_kids,
 )
 
 
@@ -288,12 +294,28 @@ INPUT_DTYPE_MAP = {
     "a8w8_mxscale_bmm_wave4m2_selfload": ("fp8_t", "fp8_t"),
     "a8w8": ("fp8_t", "fp8_t"),
     "a8w8_blockscale_bpreshuffle_singlebuf": ("fp8_t", "fp8_t"),
+    "a8w8_blockscale_mxscale_gemm_bpreshuffle": ("fp8_t", "fp8_t"),
     **{tag: ("bf16_t", "bf16_t") for tag in _A16W16_TAGS},
 }
 
 # A16W16 uses separate direct-output and workspace launcher tables.
 A16W16_KID_DISPATCH_TAGS = set(_A16W16_TAGS)
-A8W8_BPRESHUFFLE_TAGS = {"a8w8_blockscale_bpreshuffle_singlebuf"}
+A8W8_BPRESHUFFLE_TAGS = {
+    "a8w8_blockscale_bpreshuffle_singlebuf",
+    "a8w8_blockscale_mxscale_gemm_bpreshuffle",
+}
+
+
+def _is_bpreshuffle_workspace_instance(k):
+    return (
+        k.arch_prefix == "gfx950"
+        and k.kernel_tag in A8W8_BPRESHUFFLE_TAGS
+        and k.bpreshuffle_entry is not None
+        and k.splitk_workspace_dtype is not None
+        and not k.direct_only
+    )
+
+
 # Three-tensor launchers: A16W16 and A8W8 no-scale.
 NOSCALE_TAGS = A16W16_KID_DISPATCH_TAGS | {"a8w8"}
 
@@ -307,6 +329,8 @@ SPLITK_TAGS = {
     "a16w16_clusterlaunch_tdm_splitk_ws",
     "a16w16_clusterlaunch_tdm_splitk_fuse",
     "a16w16_em3en4_lds1_pgr2_sk",
+    # gfx950 4-wave: pre-built fp32 split-K image + the shared gfx950 reduce.
+    "a16w16_4wave_ws",
     *_SPLITK,
 }
 
@@ -438,8 +462,8 @@ _INSTANCE_IMPL_HOST_TU_SPLIT_TEMPLATE = """#ifdef OPUS_FUSED_HOST_TU
 #include "{traits_header}"
 template<typename Traits{fwd_decl_kargs_tpl}>
 __global__ void {kernel_func}({fwd_decl_kargs_fnarg} kargs);
-#else
-#include "{pipeline_header}"
+{extra_forward_decls}#else
+{pipeline_includes}
 #endif"""
 
 
@@ -449,13 +473,18 @@ def instance_impl_host_tu_split(
     fwd_decl_kargs_tpl,
     kernel_func,
     fwd_decl_kargs_fnarg,
+    extra_forward_decls="",
 ):
+    headers = (
+        (pipeline_header,) if isinstance(pipeline_header, str) else pipeline_header
+    )
     return _INSTANCE_IMPL_HOST_TU_SPLIT_TEMPLATE.format(
         traits_header=traits_header,
-        pipeline_header=pipeline_header,
+        pipeline_includes="\n".join(f'#include "{header}"' for header in headers),
         fwd_decl_kargs_tpl=fwd_decl_kargs_tpl,
         kernel_func=kernel_func,
         fwd_decl_kargs_fnarg=fwd_decl_kargs_fnarg,
+        extra_forward_decls=extra_forward_decls + "\n" if extra_forward_decls else "",
     )
 
 
@@ -479,8 +508,11 @@ def _make_host_decl(kid_name, dtype, host_extra_params):
     )
 
 
-def _make_a8w8_bpreshuffle_host_decl(kid_name, dtype, _host_extra_params):
-    """Emit the ``XQ,WQ,x_scale,w_scale,Y`` host declaration."""
+def _make_a8w8_bpreshuffle_host_decl(kid_name, dtype, host_extra_params):
+    """Emit the bpreshuffle host declaration with an optional workspace tail."""
+    # gfx942 already includes the scale tensors below.
+    if host_extra_params == A8W8_BLOCKSCALE_HOST_EXTRA:
+        host_extra_params = ""
     return (
         f"template void\n"
         f"{kid_name}<{dtype}>(\n"
@@ -488,7 +520,7 @@ def _make_a8w8_bpreshuffle_host_decl(kid_name, dtype, _host_extra_params):
         f"    aiter_tensor_t &WQ,\n"
         f"    aiter_tensor_t &x_scale,\n"
         f"    aiter_tensor_t &w_scale,\n"
-        f"    aiter_tensor_t &Y);\n"
+        f"    aiter_tensor_t &Y{host_extra_params});\n"
     )
 
 
@@ -783,6 +815,27 @@ class opus_gemm_codegen:
                 _emit_non_workspace_map(f, arch, "fp32_t")
                 _emit_workspace_map(f, arch)
 
+    def gen_a4w4_grouped_kid_table(self):
+        """Emit the gfx950 MXFP4 K-grouped kid table {kid, B_M, B_N, image name stem} of the kids whose images
+        are present (opus_gemm_grouped_common.py), for opus_gemm_grouped.cu.
+        """
+        rows = [
+            f'    {{ {kid}, {k.B_M}, {k.B_N}, "{k.name}" }},'
+            for kid, k in sorted(a4w4_k_grouped_kids.items())
+        ]
+        header = "opus_gemm_a4w4_grouped_kid_table.h"
+        with open_if_changed(os.path.join(self.working_path, header)) as f:
+            f.write(
+                "#pragma once\n"
+                "// SPDX-License-Identifier: MIT\n"
+                "// Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.\n"
+                "//\n"
+                "// Auto-generated. Do not edit. See gen_instances.py:gen_a4w4_grouped_kid_table.\n"
+                "// gfx950 MXFP4 K-grouped kids (images <name>_tn_f32.co) present: { kid, B_M, B_N, name }.\n"
+                f'#define OPUS_A4W4_GROUPED_CO_DIR "{A4W4_GROUPED_CO_DIR}"\n'
+                "#define OPUS_A4W4_K_GROUPED_KID_TABLE \\\n" + " \\\n".join(rows) + "\n"
+            )
+
     def gen_a8w8_kid_dispatch(self, kernels_dict):
         """Emit sorted A8W8 launcher tables for each interface."""
         header = """#pragma once
@@ -798,12 +851,17 @@ class opus_gemm_codegen:
     {{ {kid}, &{kernel_name}<{ctype}> }},  \\
 """
 
-        def _rows(arch, tags, ctype):
+        def _rows(arch, tags, ctype, workspace=None):
             rows = []
             for kid, k in kernels_dict.items():
                 if not isinstance(kid, KernelKey) or k.kernel_tag not in tags:
                     continue
                 if kid.gfx != arch or ctype not in k.output_dtypes:
+                    continue
+                if workspace is not None and (
+                    kid.family != "a8w8_blockscale_bpreshuffle"
+                    or _is_bpreshuffle_workspace_instance(k) != workspace
+                ):
                     continue
                 rows.append((kid, k.name))
             rows.sort(key=lambda row: row[0])
@@ -852,9 +910,20 @@ class opus_gemm_codegen:
                     _emit_map(
                         f,
                         macro_name,
-                        _rows(arch, A8W8_BPRESHUFFLE_TAGS, ctype),
+                        _rows(
+                            arch,
+                            A8W8_BPRESHUFFLE_TAGS,
+                            ctype,
+                            workspace=False if arch == "gfx950" else None,
+                        ),
                         ctype,
                     )
+            _emit_map(
+                f,
+                "GENERATE_A8W8_BLOCKSCALE_BPRESHUFFLE_WORKSPACE_KID_DISPATCH_GFX950_BF16",
+                _rows("gfx950", A8W8_BPRESHUFFLE_TAGS, "bf16_t", workspace=True),
+                "bf16_t",
+            )
 
     def gen_bmm_mxscale_kid_dispatch(self, kernels_dict):
         """Emit exact (CU, local kid) routes for gfx950 MXFP8 BMM launchers."""
@@ -942,7 +1011,7 @@ void
     aiter_tensor_t &WQ,
     aiter_tensor_t &x_scale,
     aiter_tensor_t &w_scale,
-    aiter_tensor_t &Y);
+    aiter_tensor_t &Y{workspace_param});
 """
         # a8w8 noscale (3 args, no splitK) has its own exact-kid table.
         MANIFEST_NOSCALE_3ARG = """
@@ -1003,7 +1072,16 @@ void
             elif k.kernel_tag == "a8w8_scale":
                 parts.append(MANIFEST_BLOCKSCALE.format(kernel_name=k.name))
             elif k.kernel_tag in A8W8_BPRESHUFFLE_TAGS:
-                parts.append(MANIFEST_BLOCKSCALE_BPRESHUFFLE.format(kernel_name=k.name))
+                workspace_param = (
+                    ",\n    aiter_tensor_t &workspace"
+                    if _is_bpreshuffle_workspace_instance(k)
+                    else ""
+                )
+                parts.append(
+                    MANIFEST_BLOCKSCALE_BPRESHUFFLE.format(
+                        kernel_name=k.name, workspace_param=workspace_param
+                    )
+                )
             else:
                 raise ValueError(f"no manifest ABI for kernel tag {k.kernel_tag!r}")
         # Every TU includes this header, so rewriting it unconditionally would
@@ -1156,7 +1234,11 @@ void
         is the preferred fast path when its constraints hold.
         """
         # Bucket present archs from splitk kids.
-        present_archs = set()
+        present_archs = {
+            row["splitk_reduce_arch"]
+            for row in self._device_instantiations
+            if row.get("splitk_reduce_arch") in SPLITK_REDUCE_ARCHES
+        }
         for row in self._device_instantiations:
             name = row["kid_name"]
             for arch_prefix in SPLITK_REDUCE_ARCHES:
@@ -1260,7 +1342,9 @@ void
         # Only emit the standalone reduce TU if the build actually has a splitk kid (otherwise the fused
         # host TU will never reference any...
         needs_reduce_tu = any(
-            ("flatmm_splitk" in row["kid_name"]) or ("_splitk_" in row["kid_name"])
+            row.get("splitk_reduce_arch") in SPLITK_REDUCE_ARCHES
+            or ("flatmm_splitk" in row["kid_name"])
+            or ("_splitk_" in row["kid_name"])
             for row in self._device_instantiations
         )
         if needs_reduce_tu:
@@ -1268,6 +1352,7 @@ void
 
         self.gen_manifest_head(by_symbol)
         self.gen_a16w16_kid_dispatch(kernels_dict)
+        self.gen_a4w4_grouped_kid_table()
         self.gen_a8w8_kid_dispatch(kernels_dict)
         self.gen_bmm_mxscale_kid_dispatch(kernels_dict)
 
@@ -1309,9 +1394,9 @@ if __name__ == "__main__":
         default=None,
         required=False,
         help=(
-            "Colon-separated list of glob patterns pointing at tuned BF16 "
-            "GEMM CSVs (e.g. aiter/configs/bf16_tuned_gemm.csv and "
-            "aiter/configs/model_configs/*_bf16_tuned_gemm.csv). Each "
+            "Colon-separated paths or glob patterns for tuned GEMM CSVs, "
+            "including BF16 and MXFP8 bpreshuffle tables. Explicit files "
+            "must exist; unmatched model glob patterns are optional. Each "
             "file is filtered by `libtype == 'opus'`; surviving rows "
             "contribute their `solidx`/`kernelId` only to the subset-compile "
             "set S. Runtime callers provide the final kid explicitly. "
@@ -1365,6 +1450,7 @@ if __name__ == "__main__":
         args.tune_files = args.tune_file
 
     TAG_TO_LIST = {
+        "a8w8_blockscale_mxscale_gemm_bpreshuffle": a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list,
         "a8w8_scale": a8w8_scale_kernels_list,
         "a8w8": a8w8_kernels_list,
         "a16w16": a16w16_kernels_list,
@@ -1377,6 +1463,16 @@ if __name__ == "__main__":
         "a16w16_cluster_tdm_splitk_ws": gfx1250_kernels_list,
         "a16w16_clusterlaunch_tdm_splitk_ws": gfx1250_clusterlaunch_kernels_list,
         "a16w16_clusterlaunch_tdm_splitk_fuse": gfx1250_splitk_fuse_kernels_list,
+        "a16w16_4wave": {
+            kid: instance
+            for kid, instance in a16w16_co_kernels_list.items()
+            if instance.kernel_tag == "a16w16_4wave"
+        },
+        "a16w16_4wave_ws": {
+            kid: instance
+            for kid, instance in a16w16_co_kernels_list.items()
+            if instance.kernel_tag == "a16w16_4wave_ws"
+        },
         "a16w16_4wave_co": {
             kid: instance
             for kid, instance in gfx1250_4wave_co_kernels_list.items()
@@ -1403,7 +1499,10 @@ if __name__ == "__main__":
             pat = pat.strip()
             if not pat:
                 continue
-            for path in sorted(glob.glob(pat)):
+            matches = sorted(glob.glob(pat))
+            if not matches and not glob.has_magic(pat):
+                parser.error(f"tuned file not found: {pat}")
+            for path in matches:
                 if path in seen:
                     continue
                 seen.add(path)
@@ -1466,7 +1565,14 @@ if __name__ == "__main__":
     defaults = {
         key for gfx, cu in targets for key in default_compiled_keys(gfx, cu)
     } & available.keys()
-    mandatory = {key for key in available if key.family != "a16w16"}
+    # Select the gfx950 MXFP8 sweep from tuned rows, successful sidecars and
+    # explicit requests. Full sweep generation remains available via --tune.
+    mandatory = {
+        key
+        for key in available
+        if key.family != "a16w16"
+        and not (key.gfx == "gfx950" and key.family == "a8w8_blockscale_bpreshuffle")
+    }
     selected = (
         csv_keys | sidecar_keys | requested_keys | defaults | mandatory
     ) & available.keys()

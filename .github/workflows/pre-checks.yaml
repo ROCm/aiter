@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: 'recursive'
 
@@ -30,9 +30,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Set up Python environment
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install dependencies
@@ -45,25 +45,44 @@ jobs:
         # loads it directly when the full package is not built. That property
         # is what makes this gate possible, so this job is also what protects
         # it -- a third-party import in aiter/plugin turns this red.
-        run: python3 -m pytest -q tests/test_plugin.py tests/test_plugin_contracts.py tests/test_plugin_discovery.py tests/test_plugin_overhead.py
+        run: python3 -m pytest -q tests/test_plugin.py tests/test_plugin_cli.py tests/test_plugin_contracts.py tests/test_plugin_discovery.py tests/test_plugin_overhead.py
+
+  heavy-ci-gate:
+    name: Heavy CI Gate Script
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+      - name: Set up Python environment
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip3 install pytest==8.3.4
+      - name: Run heavy CI gate tests
+        run: |
+          python3 -m pytest -q tests/test_heavy_ci_gate.py
+          python3 .github/scripts/aiter_heavy_ci_status_selftest.py
 
   black:
     name: Check Code Style with Black
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Run Black
         uses: psf/black@stable
+        with:
+          version: "26.10.1"
 
   ruff:
     name: Check Code Style with Ruff
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Set up Python environment
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install dependencies
@@ -73,7 +92,7 @@ jobs:
         # findings burned down in the same or a follow-up PR.
         run: pip3 install ruff==0.16.0
       - name: Install reviewdog
-        uses: reviewdog/action-setup@e04ffabe3898a0af8d0fb1af00c188831c4b5893
+        uses: reviewdog/action-setup@d8a7baabd7f3e8544ee4dbde3ee41d0011c3a93f
       - name: Run ruff with reviewdog
         env:
           REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -89,4 +108,4 @@ jobs:
             -name="ruff" \
             -reporter="${REVIEWDOG_REPORTER}" \
             -filter-mode="${REVIEWDOG_FILTER_MODE}" \
-            -fail-on-error=true
+            -fail-level=any
