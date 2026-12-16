@@ -979,8 +979,9 @@ class GroupCoordinator:
         says it does not pay at this place ("after_attention" or "after_moe"),
         token count and nvb; the caller then runs its own all-reduce and read.
 
-        Whether it returns None depends only on the shapes, nvb, the GPU arch
-        and this group, so every rank makes the same choice; the kernel and the
+        Whether it returns None depends only on the shapes, nvb, the GPU arch,
+        this group and whether the call is captured into a CUDA graph, so
+        every rank makes the same choice; the kernel and the
         caller's fallback are both collectives. The first fused call at a new M
         is also a collective that sets up the kernel's IPC inbox: run it on
         every rank before CUDA-graph capture (a warm-up pass does).

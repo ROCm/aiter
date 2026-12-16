@@ -57,8 +57,8 @@ have the same two levels, keyed by the hidden width as well, and
 
 ``fused_allreduce_attn_res_ladders.json``, keyed ``(arch, link, world_size,
 hidden)`` like the RMSNorm ladders, says where the fused kernel replaces the
-all-reduce and a separate AttnRes read: per place in the layer, decode or
-eager or under CUDA graph capture, a token range and the smallest number of
+all-reduce and a separate AttnRes read: per place in the layer and per mode
+(eager or under CUDA graph capture), a token range and the smallest number of
 valid blocks (nvb) (``fused_attn_res_takes``), plus the prefill launch
 (``fused_attn_res_prefill_config``). A cell or width without an entry never
 fuses.

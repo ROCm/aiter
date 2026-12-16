@@ -373,19 +373,22 @@ has just written, so fused it stays on chip instead of a second pass over HBM.
   workgroups, placed by XCD, and the read runs in the same kernel: the scores of the nvb + 1 candidates come from their
   Gram matrix, built on the matrix core in one pass (mean(mix^2) = w^T G w), and the partials of a row are exchanged
   between its workgroups as epoch-tagged words instead of through a grid barrier.
-- **Prefill, from 29 tokens** (`fused_ar_attn_res_prefill.py` on top of `ar_2stage.py` here, host classes
+- **Prefill, above 8 tokens** (`fused_ar_attn_res_prefill.py` with the flag layout in `ar_2stage.py` here, host classes
   `FusedARAttnRes` and `FlyAR2Stage` in `aiter/ops/flydsl/`). The all-reduce is a port of aiter's exact two-stage
   custom all-reduce: a reduce-scatter in rank order into each rank's tmp buffer, bit-exact with main. The read
   replaces the all-gather: each rank reads the summed rows straight from their owner's tmp buffer, so the full sum
-  is never written to HBM. The launch (grid, waves, 8 knobs) is tuned for TP8 and comes from the policy file.
+  is never written to HBM. The launch (grid, waves, 8 knobs) is tuned for TP8 and comes from the policy file; the
+  token count is a launch argument, so one build per nvb serves every prompt length.
 - **Policy**: `configs/comm/fused_allreduce_attn_res_ladders.json`, read by `allreduce_policy.fused_attn_res_takes`,
   keyed `(arch, link, world_size, hidden)`. Per place (`after_attention`: o_proj's sum and the read before the FFN;
-  `after_moe`: the shared experts' sum and the next layer's read), decode or prefill, it gives the token ranges and
-  the smallest number of valid blocks (nvb) where the fusion pays. The saving grows with nvb, and after the MoE it
-  must beat an extra all-reduce of the latent. From 4096 tokens neither place fuses (parity end to end). Only the
-  measured cell (gfx950, xgmi, TP8, hidden 7168) has an entry.
-- **Benchmark**: `python op_tests/multigpu_tests/test_flydsl_allreduce_attn_res.py --tp 8 --bench [--shapes 1:8
-  2048:3] [--csv shapes.csv]` times the fused call against the custom all-reduce + aiter's Triton `attn_res_gate`
+  `after_moe`: the shared experts' sum and the next layer's read) and per mode, it gives the token ranges and the
+  smallest number of valid blocks (nvb) where the fusion pays. The entry point reads the mode from
+  `torch.cuda.is_current_stream_capturing()`: eagerly the fusion also saves launches and pays from 64 tokens; under
+  CUDA graph capture only GPU time counts and it pays only up to 8 tokens and from 2048 at nvb >= 3. The saving grows
+  with nvb, and after the MoE it must beat an extra all-reduce of the latent. From 4096 tokens neither place fuses
+  (parity end to end). Only the measured cell (gfx950, xgmi, TP8, hidden 7168) has an entry.
+- **Benchmark**: `python op_tests/multigpu_tests/test_flydsl_allreduce_attn_res.py --tp 8 --bench [--graph] [--shapes 1:8
+  2048:3] [--csv shapes.csv] [--hidden H]` times the fused call against the custom all-reduce + aiter's Triton `attn_res_gate`
   (and SGLang's `attn_res_hip` when SGLang is installed).
 
 ## Environment variables

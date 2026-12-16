@@ -29,7 +29,7 @@ class FusedARAttnRes(FlyAR2Stage):
         knobs=None,
         wpe=0,
     ):
-        """bank: [M, nvb, H] view (any row / block stride). One grid-barrier counter slot per NWG, so geometries
+        """bank: [M, nvb, H] view (even row / block strides, unit stride on H). One grid-barrier counter slot per NWG, so geometries
         can be interleaved (inside CUDA graphs too) without ever resetting a counter.
 
         ps_round is on unless knobs sets it to 0: without it the read scores the unrounded fp32 prefix + S and

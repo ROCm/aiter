@@ -10,7 +10,7 @@ from aiter.ops.flydsl.kernels.comm.ar_2stage import (
 
 
 class FlyAR2Stage:
-    """IPC buffers (registered input, tmp, flags) on a symmetric heap and the launch, one per (group, max size)."""
+    """IPC buffers (registered input, tmp, flags) on symmetric heaps, one set per (group, max size)."""
 
     def __init__(
         self, group, device, rank, max_numel, world=WORLD, data_mem="finegrained"

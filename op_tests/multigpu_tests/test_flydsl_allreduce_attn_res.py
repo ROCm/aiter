@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""Correctness of AllReduceAttnRes (aiter/ops/flydsl/fused_ar_attn_res.py) on one node.
+"""Correctness of the fused all-reduce + AttnRes read on one node: the decode kernel (AllReduceAttnRes) directly, and
+both kernels through the entry point CustomAllreduce.fused_allreduce_attn_res and its policy.
 
 The fused kernel runs up to FUSED_MAX_TOKENS tokens; above that the op returns None and the caller keeps its own
 all-reduce + read, which the test checks too. Every call gets new inputs, so a kernel that reads a peer's data
@@ -31,7 +32,7 @@ CASES_NVB = tuple(range(1, 9))
 GRAPH_M = (1, 8)
 GRAPH_NVB = (1, 5, 8)  # one call each, captured in one graph
 FACADE_M = (1, 8, 9)
-# The facade from the policy file (allreduce_policy.fused_attn_res_takes): (place, tokens, nvb, fused?)
+# Eager calls through the entry point and its policy (allreduce_policy.fused_attn_res_takes): (place, tokens, nvb, fused?)
 POLICY_CASES = (
     ("after_attention", 1024, 1, True),
     ("after_attention", 64, 8, True),
@@ -193,7 +194,7 @@ def _worker(rank, world, init_method, hidden=H):
             rows.append(check(tag, got, s, inp, residual, bank, nvb))
         else:
             rows.append((tag + " returns None (policy)", 0.0, True, got is None))
-    # The policy: prefill through FusedARAttnRes where it pays, None elsewhere, at both places of a layer.
+    # The policy, eager calls: prefill through FusedARAttnRes where it pays, None elsewhere, at both places of a layer.
     for place, m, nvb, fused in POLICY_CASES:
         inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
         residual = torch.empty_like(inp)

@@ -1620,8 +1620,9 @@ class CustomAllreduce:
         self._init_fly_rms()
         self._fly_pull = None
         self._init_fly_pull()
-        # AllReduceAttnRes per hidden size, built at the first call
-        # (fused_allreduce_attn_res); building it is local, not a collective.
+        # AllReduceAttnRes per hidden size, created at the first call
+        # (fused_allreduce_attn_res); its first call at each new token count
+        # is a collective (an IPC inbox with every peer, and the compile).
         self._fly_attn_res = {}
         # FusedARAttnRes (prefill) per hidden size, built at the first prefill
         # call; it exchanges IPC handles, which every rank's same call makes.
@@ -3918,20 +3919,21 @@ class CustomAllreduce:
         place: str = "after_attention",
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """The all-reduce of ``inp`` and the AttnRes read of the new residual in
-        one FlyDSL kernel: ``AllReduceAttnRes`` up to 8 tokens (decode),
-        ``FusedARAttnRes`` from 29 (prefill). Returns ``(out, prefix)``, the
+        one FlyDSL kernel: ``AllReduceAttnRes`` up to 8 tokens,
+        ``FusedARAttnRes`` above. Returns ``(out, prefix)``, the
         normed read and ``residual + all_reduce(inp)``, or None where the
-        policy (``allreduce_policy.fused_attn_res_takes``) does not fuse; the
-        caller then runs its own all-reduce and read. See ``AllReduceAttnRes``
-        for the arguments.
+        policy (``allreduce_policy.fused_attn_res_takes``) does not fuse,
+        with separate rules under CUDA graph capture and eager; the caller
+        then runs its own all-reduce and read. See ``AllReduceAttnRes`` for the
+        arguments.
 
         ``place``: ``after_attention`` (o_proj's partial sum, the read before
         the FFN) or ``after_moe`` (the shared experts' partial sum on top of the
         stream with the latent tail added, the next layer's attention read).
 
-        Every rank makes the same choice. The first fused call at a new token
-        count sets up IPC buffers with every peer: all ranks make it, outside
-        graph capture (a warm-up run does)."""
+        Every rank makes the same choice. The first decode call at a new token
+        count, and the first prefill call, set up IPC buffers with every peer:
+        all ranks make them, outside graph capture (a warm-up run does)."""
         if self.disabled or inp.dim() != 2:
             return None
         from aiter.jit.utils.chip_info import get_gfx

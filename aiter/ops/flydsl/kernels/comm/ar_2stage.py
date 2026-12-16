@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""Flag layout and 16 B load / store helpers of the exact two-stage all-reduce that fused_ar_attn_res_prefill.py
-runs: a FlyDSL port of aiter main's cross_device_reduce_2stage (csrc/include/custom_all_reduce.cuh), TP8 bf16.
-The fused kernel keeps its start / end sync and its reduce-scatter (rank-order fp32 sums, one bf16 rounding, so the
-sum is bit-exact with main) and replaces its all-gather by the AttnRes read.
-"""
+"""Flag-word layout and 16 B load / store helpers of the fused prefill kernel (fused_ar_attn_res_prefill.py): the
+start / end flags and the grid-barrier counters of its two-stage all-reduce, the cpq copy-in flags and the p2d row
+counters. The kernel itself is in fused_ar_attn_res_prefill.py."""
 
 import flydsl.expr as fx
 
