@@ -199,13 +199,23 @@ RESCALE_THRESHOLD = 8.0
 # global_store_async_from_lds_b128.
 
 
+def _vgpr_tight(num_q_tiles, qk_hdim, vo_hdim):
+    """128/128 at two q-tiles per wave: the one config the WMMA RAM bank hint pushes past
+    the 512-VGPR budget. With the hint on and ring 28 / f32 P carry, 46 of its 70
+    layout x page x mask variants spill (compile-only survey, 2026-12-16); ring 24 plus
+    the bf16 P carry is spill-free on all 70, at 441-480 VGPR. Every other config stays
+    spill-free with its normal ring and the f32 carry."""
+    return num_q_tiles == 2 and qk_hdim == 128 and vo_hdim == 128
+
+
 def get_pvqk_ring_size(num_q_tiles, qk_hdim, vo_hdim):
     """PV+QK ring depth. Empirical: tuned per (qk_hdim, vo_hdim) on sq=sk=16k/64k.
-    28 never spills on any config, but loses 0.6-3% on qk=256 and on v=64 unless
-    qk=128. num_q_tiles never changed the verdict."""
-    del num_q_tiles
+    28 by default, but loses 0.6-3% on qk=256 and on v=64 unless qk=128. 128/128 at two
+    q-tiles per wave drops to 24 to stay inside the VGPR budget (see _vgpr_tight)."""
     if qk_hdim >= 256 or (vo_hdim == 64 and qk_hdim != 128):
         return 20
+    if _vgpr_tight(num_q_tiles, qk_hdim, vo_hdim):
+        return 24
     return 28
 
 
@@ -377,7 +387,9 @@ _SPEC = FmhaSpec(
     rescale_threshold=RESCALE_THRESHOLD,
     defer_rescale=ENABLE_DEFER_RESCALE,
     q_scale_in_loader=True,
-    carry_p_narrow=False,
+    # The bf16 P carry halves the leading half's carried P (128 -> 64 VGPR); taken only
+    # where the f32 carry would spill, since elsewhere it measured ~2% slower.
+    carry_p_narrow=_vgpr_tight,
     tdm_carry=PVQK_TDM_CARRY,
     tap_tdm=True,
     describe=PVQK_USE_SCHED_GROUPS,
@@ -1394,6 +1406,10 @@ def _ensure_thd_kernel(
 
     _launch.compile_hints["llvm_options"] = {
         "amdgpu-expert-scheduling-mode": ENABLE_SCHED_MODE2,
+        # Start each 16-bit WMMA's srcB and srcC 4 VGPR RAM banks apart, so their halves
+        # read in one cycle (experimental LLVM; off by default there). Its VGPR cost is
+        # what _vgpr_tight pays for.
+        "amdgpu-wmma-ram-bank-hint": True,
         # "amdgpu-sched-strategy": "coexec",  # gfx1250 co-exec sched for warp specialization
     }
     _launch.compile_hints["waves_per_eu"] = 2
@@ -1519,6 +1535,10 @@ def _ensure_paged_kernel(
 
     _launch.compile_hints["llvm_options"] = {
         "amdgpu-expert-scheduling-mode": ENABLE_SCHED_MODE2,
+        # Start each 16-bit WMMA's srcB and srcC 4 VGPR RAM banks apart, so their halves
+        # read in one cycle (experimental LLVM; off by default there). Its VGPR cost is
+        # what _vgpr_tight pays for.
+        "amdgpu-wmma-ram-bank-hint": True,
         # "amdgpu-sched-strategy": "coexec",  # gfx1250 co-exec sched for warp specialization
     }
     _launch.compile_hints["waves_per_eu"] = 2
@@ -1635,6 +1655,10 @@ def _ensure_bshd_kernel(
 
     _launch.compile_hints["llvm_options"] = {
         "amdgpu-expert-scheduling-mode": ENABLE_SCHED_MODE2,
+        # Start each 16-bit WMMA's srcB and srcC 4 VGPR RAM banks apart, so their halves
+        # read in one cycle (experimental LLVM; off by default there). Its VGPR cost is
+        # what _vgpr_tight pays for.
+        "amdgpu-wmma-ram-bank-hint": True,
         # "amdgpu-sched-strategy": "coexec",  # gfx1250 co-exec sched for warp specialization
     }
     _launch.compile_hints["waves_per_eu"] = 2

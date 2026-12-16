@@ -613,7 +613,8 @@ class FmhaSpec:
       ring_size(num_q_tiles, qk_hdim, v_hdim) -> PV+QK ring depth
 
     Flags: ``q_scale_in_loader`` folds softmax_scale*LOG2E into Q (else softmax scales
-    S); ``carry_p_narrow`` always carries the leading half's P narrowed; ``tdm_carry``
+    S); ``carry_p_narrow`` carries the leading half's P narrowed -- a bool, or a
+    ``(num_q_tiles, qk_hdim, v_hdim) -> bool`` callable to choose per config; ``tdm_carry``
     builds each TDM descriptor a body early (``PVQK_TDM_CARRY``); ``tap_tdm`` places the
     leading half's descriptor build and issue in free wmma gaps; ``describe`` hands ring
     stretches and the lagging half's TDM issues to IGroupLP; ``unfence`` drops the
@@ -631,7 +632,7 @@ class FmhaSpec:
     rescale_threshold: float
     defer_rescale: bool = True
     q_scale_in_loader: bool = True
-    carry_p_narrow: bool = False
+    carry_p_narrow: object = False  # bool, or (num_q_tiles, qk_hdim, v_hdim) -> bool
     tdm_carry: bool = False
     tap_tdm: bool = False
     describe: bool = False
@@ -1493,9 +1494,14 @@ def attention_core_multi_kv_tiles(
         _nbar_join(NBAR_HI_WMMA if warp_type.is_lo else NBAR_LO_WMMA)
     # Only a wmma-paced leading half carries P already narrowed; everything else keeps
     # the f32 carry and narrows at the top of the consuming body.
-    # ``spec.carry_p_narrow`` makes that unconditional -- at 8 bit the narrowed P is a
-    # quarter of the f32 carry's registers, which outweighs where the v_cvt lands.
-    _carry_narrow = (_wmma_bound or spec.carry_p_narrow) and not _is_lagging_softmax
+    # ``spec.carry_p_narrow`` forces it -- at 8 bit everywhere (the narrowed P is a
+    # quarter of the f32 carry's registers), at 16 bit where the f32 carry would spill.
+    _narrow_p = (
+        spec.carry_p_narrow(num_q_tiles, qk_hdim, v_hdim)
+        if callable(spec.carry_p_narrow)
+        else spec.carry_p_narrow
+    )
+    _carry_narrow = (_wmma_bound or _narrow_p) and not _is_lagging_softmax
     if _is_lagging_softmax:
         # Barrier-count filler: re-pairs the two halves' barrier streams.
         _copy_fence(*_kv_drain)
