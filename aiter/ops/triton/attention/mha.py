@@ -738,7 +738,6 @@ def _flash_attn_forward(
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
             batch_heads=batch * num_q_heads,
-            num_q_heads=num_q_heads,
             dense_inference=dense_inference,
         )
 
@@ -757,9 +756,6 @@ def _flash_attn_forward(
     if config is not None and "INFERENCE_MODE" in config:
         config = config.copy()
         mode = config.pop("INFERENCE_MODE")
-        specialize = config.pop("SPECIALIZE_SEQLEN", False)
-    else:
-        specialize = False
     skip_lse = can_skip_lse and mode in ("omit_lse", "omit_lse_int32")
     # Dense noncausal self-attention stores every output element.
     allocate = torch.empty if skip_lse else torch.zeros
@@ -972,8 +968,6 @@ def _flash_attn_forward(
                 and k_strides[1] % 8 == 0
                 and v_strides[1] % 8 == 0
             ),
-            # Derive the length from the input even when a config is reused.
-            STATIC_SEQLEN=max_seqlen_q if skip_lse and specialize else 0,
             **config,
             enable_fp_fusion=True,
         )

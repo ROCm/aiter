@@ -371,11 +371,7 @@ def _attn_fwd(
     ENABLE_SINK: tl.constexpr,
     SLIDING_WINDOW: tl.constexpr,
     HEAD_STRIDE_ALIGNED_8: tl.constexpr = False,
-    STATIC_SEQLEN: tl.constexpr = 0,
 ):
-    if STATIC_SEQLEN:
-        SEQLEN_Q = STATIC_SEQLEN
-        SEQLEN_K = STATIC_SEQLEN
     NUM_BLOCKS = (SEQLEN_Q + BLOCK_M - 1) // BLOCK_M
     # calculate offsets
     wid = tl.program_id(
@@ -953,7 +949,6 @@ def _get_config(
     max_seqlen_k: int | None = None,
     batch_heads: int | None = None,
     dense_inference: bool = False,
-    num_q_heads: int | None = None,
 ):
     cfg_dir = resolve_config_dir("attention", "MHA", backend="triton")
     config = load_config_json(f"{cfg_dir}/DEFAULT.json")
@@ -967,24 +962,6 @@ def _get_config(
             and not causal
             and head_dim_v == 64
         ):
-            overrides = fwd_cfg.get("fp16_noncausal_head64_overrides", {})
-            if (
-                num_q_heads
-                and batch_heads is not None
-                and batch_heads % num_q_heads == 0
-                and max_seqlen_q is not None
-                and max_seqlen_q == max_seqlen_k
-            ):
-                key = f"{batch_heads // num_q_heads}x{num_q_heads}x{max_seqlen_q}"
-                if key in overrides:
-                    return overrides[key]
-                # Count 64-row tiles before the rule selects BLOCK_M.
-                tiles = batch_heads * triton.cdiv(max_seqlen_q, head_dim_v)
-                for rule in fwd_cfg.get("fp16_noncausal_head64_rules", []):
-                    if tiles > rule.get("max_query_tiles", tiles):
-                        continue
-                    if max_seqlen_q <= rule.get("max_seq", max_seqlen_q):
-                        return rule["config"]
             return fwd_cfg["fp16_noncausal_head64"]
         if "default" not in fwd_cfg:
             raise NotImplementedError(
