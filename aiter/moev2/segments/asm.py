@@ -10,7 +10,9 @@ aiter.fused_moe, run by legacy MoE calls): changes to them must keep legacy beha
 module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 """
 
+import csv
 import functools
+import os
 from dataclasses import replace
 
 import torch
@@ -34,14 +36,16 @@ from ..dispatch.ops import Op
 from ..execute.metadata import AsmMoeMode
 from ..problem import ScaleSpec, scale_spec
 from ..shapes import get_inter_dim
-from .base import Cap, Segment
+from .base import Cap, Params, Segment
 from .ck import (
     a8w8_blockscale_caps,
     a8w8_per_tensor_caps,
     a8w8_per_token_caps,
+    ck_module_builds,
     int8_per_tensor_caps,
     int8_per_token_caps,
 )
+from .defaults import BLOCK_SIZE_M, TUNE_BLOCK_MS, default_stage1_params, tunable
 from .flydsl import _get_flydsl_moe_kernels
 from .stage import Stage1
 
@@ -268,11 +272,12 @@ def fused_moe_1stage(
 
         E, model_dim, _inter_dim = get_inter_dim(w1.shape, w2.shape)
         if quant_type == QuantType.per_1x32:
-            # FLAT per_1x32 kernels are always xbf16: X stays bf16 and is
-            # dynamic-quantized to MXFP4 inside the kernel, so there is no host
-            # activation e8m0 scale to pack. Only the (not-yet-enabled) non-flat
-            # pre-quantized fp4 path and pre-quantized fp8 x for the gfx942 asm
-            # kernel carry a host scale that needs sorting.
+            # FLAT per_1x32 kernels work only with xbf16 on, non-flat ones only
+            # with xbf16 off. FLAT: X stays bf16 and is dynamic-quantized to MXFP4
+            # inside the kernel, so there is no host activation e8m0 scale to pack.
+            # Non-flat: the kernel reads fp4 X, with a host scale that needs
+            # sorting, as does pre-quantized fp8 X for the gfx942 asm kernel. The
+            # other pairing faults or gives NaN (todo 5.65).
             if not xbf16 and not mxfp8_sorted:
                 a1_scale = mxfp4_moe_sort_fwd(
                     a1_scale,
@@ -412,6 +417,30 @@ def stage2_block_m(block_m):
     return block_m
 
 
+def _stage1_kernel_table(p) -> str:
+    """The ASM stage 1 kernel table legacy's `gen_2stages_asm1_task` reads for `p`."""
+    from aiter.jit.core import AITER_ASM_DIR
+
+    quant = "Int8" if p.act_in.dtype == dtypes.i8 else "Fp8"
+    blockscale = "_blockscale" if p.quant_type == QuantType.per_1x128 else ""
+    doweight = "_doweight" if "doweight_stage1" in p.features else ""
+    return os.path.join(
+        AITER_ASM_DIR,
+        p.arch,
+        "fmoe_2stages",
+        f"fmoe_stage1_bf16_pertoken{quant}{blockscale}{doweight}_g1u1.csv",
+    )
+
+
+@functools.cache
+def _stage1_kernels(path):
+    """`(knl_name, tile_m)` rows of a kernel table; () when the arch ships none."""
+    if not os.path.exists(path):
+        return ()
+    with open(path, newline="") as f:
+        return tuple((row["knl_name"], int(row["tile_m"])) for row in csv.DictReader(f))
+
+
 class AsmStage1(Stage1):
     name = "asm.stage1"
     prefixes = (kernel_names.ASM,)
@@ -434,6 +463,9 @@ class AsmStage1(Stage1):
     def produces(self, p, params):
         return Buf("inter", ScaleSpec(dtypes.bf16))
 
+    def default_params(self, p):
+        return default_stage1_params(p) if self.reach == "ranked" else None
+
     def build(self, p, params):
         return functools.partial(
             asm_stage1,
@@ -447,23 +479,38 @@ class AsmStage1(Stage1):
             return {"swiglu_limit": activation.silu_limit}
         return {}
 
+    def param_space(self, p):
+        if not (self.accepts(p) and tunable(p)):
+            return ()
+        return tuple(
+            Params(kernel=name, block_m=tile_m)
+            for name, tile_m in _stage1_kernels(_stage1_kernel_table(p))
+            if tile_m in TUNE_BLOCK_MS
+        )
+
 
 class AsmStage1Blockscale(AsmStage1):
     """ASM stage 1 for 1x128 fp8: it writes the intermediate already quantized.
 
-    The a1 quantization writes its scale transposed for this kernel, which writes fp8
-    rows followed by their fp32 scales into one buffer (`out_buffer`); `split_out` cuts
-    that into the GEMM2 inputs.
+    It reads the A1 scales transposed (`quant.a1_transposed`) and writes fp8 rows
+    followed by their fp32 scales into one buffer (`out_buffer`); `split_out` cuts that
+    into the GEMM2 inputs.
     """
 
     name = "asm.stage1_1x128"
     reach = "hibernating"
     covers = (Op.GEMM1, Op.QUANT_INTER)
-    transpose_a1_scale = True
 
     @property
     def capabilities(self):
         return a8w8_blockscale_caps()
+
+    def param_space(self, p):
+        """None where its stage 2, CK, does not build (`ck.ck_module_builds`)."""
+        return super().param_space(p) if ck_module_builds(p) else ()
+
+    def reads(self, p):
+        return (Buf("sorted", None), Buf("tokens", p.act_in, scales="transposed"))
 
     def produces(self, p, params):
         return Buf("inter", p.act_in)
@@ -490,14 +537,47 @@ class AsmStage1Blockscale(AsmStage1):
         return a2[:token_num, :, :], a2_scale
 
 
-def fmoe_1stage_caps():
-    """One `Cap` per key of the legacy `fused_moe_1stage_dict`: the formats 1-stage
-    `fmoe` runs, on the arch that lists them."""
-    from ..dispatch.ranking import fmoe_1stage_keys
+# fmt: off
+# The formats a tuned 1-stage row runs beyond the keys of the legacy
+# `fused_moe_1stage_dict` (`ranking.FMOE_1STAGE_KEYS`), which only gate legacy's untuned
+# default: legacy's tuner times these kernel tables and legacy dispatch runs the row
+# without the dict. Same key layout; `_F8` stands for the arch's fp8.
+_S, _G = ActivationType.Silu, ActivationType.Gelu
+_TOK, _1X128 = QuantType.per_Token, QuantType.per_1x128
+_F8 = "fp8"
+_BF, _I8 = dtypes.bf16, dtypes.i8
+FMOE_1STAGE_TUNED_KEYS = {
+    "gfx942": frozenset({
+        (_G, _1X128, _BF, _F8, _F8, True, False),
+        (_S, _TOK,   _BF, _F8, _F8, True, True),
+        (_G, _TOK,   _BF, _F8, _F8, True, True),
+    }),
+    "gfx950": frozenset({
+        (_G, _TOK,   _BF, _F8, _F8, True, True),
+        (_S, _TOK,   _BF, _I8, _I8, True, False),
+        (_G, _TOK,   _BF, _I8, _I8, True, False),
+    }),
+}
+# fmt: on
 
+
+def fmoe_1stage_formats(arch):
+    """The formats 1-stage `fmoe` runs on `arch`: the `fused_moe_1stage_dict` keys and
+    `FMOE_1STAGE_TUNED_KEYS`."""
+    from ..dispatch import ranking
+
+    tuned = (
+        tuple(dtypes.fp8 if el is _F8 else el for el in key)
+        for key in FMOE_1STAGE_TUNED_KEYS.get(arch, ())
+    )
+    return ranking.fmoe_1stage_keys(arch) | frozenset(tuned)
+
+
+def fmoe_1stage_caps():
+    """One `Cap` per format of `fmoe_1stage_formats`, on the arch that lists it."""
     caps = []
     for arch in ("gfx942", "gfx950"):
-        for key in sorted(fmoe_1stage_keys(arch), key=str):
+        for key in sorted(fmoe_1stage_formats(arch), key=str):
             activation, quant_type, out_dtype, q_dtype_a, q_dtype_w, g1u1, doweight = (
                 key
             )
@@ -538,20 +618,30 @@ class AsmFmoe1Stage(Segment):
 
     def reads(self, p):
         # The plain sort, or the FLAT pass-through for FLAT rows.
-        return (Buf("sorted", None, frozenset({"default", "unsorted"})), CALL_INPUT)
+        return (
+            Buf("sorted", None, rows=frozenset({"expert_sorted", "flat"})),
+            CALL_INPUT,
+        )
 
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))
 
-    @staticmethod
-    def default_xbf16(p) -> bool:
-        """Legacy's default `xbf16`: the gfx950 1x128 kernels under AITER_XBFLOAT16=1."""
+    def default_params(self, p):
+        """Legacy's default 1-stage call: the launcher's heuristic kernel, `xbf16` for
+        the gfx950 1x128 kernels under AITER_XBFLOAT16=1."""
         from ..dispatch import overrides
 
-        return (
+        xbf16 = (
             p.quant_type == QuantType.per_1x128
             and p.arch == "gfx950"
             and overrides.xbf16()
+        )
+        return Params(
+            kernel="",
+            block_m=BLOCK_SIZE_M,
+            ksplit=0,
+            xbf16=xbf16,
+            flat=AsmMoeMode.SORTED,
         )
 
     def build(self, p, params):
@@ -602,3 +692,111 @@ class AsmFmoe1Stage(Segment):
         )
         hooks.record_kernel("stage1", _stage1_call)
         run.values["out"] = _stage1_call()
+
+    def param_space(self, p):
+        """Legacy's `gen_1stage_asm_task`: the kernels of the 1-stage tables (`xbf16`:
+        the `blockscaleBf16` table for 1x128 fp8, which legacy reads on gfx950 only),
+        `block_m` their `subGU_m`, `flat` from the table. A kernel whose `subGU_n` does
+        not divide `inter_dim`, or with `smf`, is left out. Per-1x32 reads the
+        `pertokenMXfp4` table: legacy times its post-reduce kernels, for MXFP4 x MXFP4
+        into bf16 with `inter_dim` equal to their `subGU_n`; v2 adds the others, which
+        legacy's tuner does not time: a FLAT kernel with `xbf16` unless the input is
+        fp4 already, a non-flat one without it and for fp4 X only."""
+        if not (
+            self.accepts(p)
+            and tunable(p)
+            and p.quant_type not in (QuantType.No, QuantType.per_Tensor)
+            and p.w1.dtype != torch.int4
+        ):
+            return ()
+        if p.quant_type == QuantType.per_1x32:
+            # A FLAT kernel works only with `xbf16` on, a non-flat one only with it
+            # off: a FLAT kernel quantizes bf16 X itself, a non-flat one reads fp4 X
+            # and its sorted host scales. The launcher takes either X for any kernel
+            # of the table, and the other pairing faults (non-flat, `xbf16` on) or
+            # gives NaN (FLAT, `xbf16` off) (todo 5.65). It raises unless `model_dim`
+            # is a positive multiple of 512.
+            if p.shape.model_dim < 512 or p.shape.model_dim % 512:
+                return ()
+            # Dispatch discards a SiTUv2 row on preshuffled weights
+            # (`resolver._situv2_asm_row`).
+            if p.activation.activation == ActivationType.Situv2 and p.any_shuffled:
+                return ()
+            fp4_x = p.act_in.dtype == dtypes.fp4x2
+            bf16_x = p.in_dtype != dtypes.fp4x2
+            post_reduce_fits = (
+                fp4_x and p.w1.dtype == dtypes.fp4x2 and p.out_dtype == dtypes.bf16
+            )
+            out = []
+            for name, tile_m, tile_n, flat in _fmoe_1stage_fits(p, "pertokenMXfp4"):
+                if flat == AsmMoeMode.POST_REDUCE:
+                    fits = post_reduce_fits and p.shape.inter_dim == tile_n
+                else:
+                    fits = bf16_x if flat else fp4_x
+                if fits:
+                    xbf16 = bool(flat) and flat != AsmMoeMode.POST_REDUCE
+                    out.append(
+                        Params(kernel=name, block_m=tile_m, xbf16=xbf16, flat=flat)
+                    )
+            return tuple(out)
+        quant = {dtypes.i8: "Int8", dtypes.fp8: "Fp8"}.get(p.act_in.dtype, "")
+        blockscale = p.quant_type == QuantType.per_1x128
+        tables = [(("blockscale" if blockscale else "pertoken") + quant, False)]
+        if blockscale and p.act_in.dtype == dtypes.fp8:
+            tables.append(("blockscaleBf16", True))
+        return tuple(
+            Params(kernel=name, block_m=tile_m, xbf16=xbf16, flat=flat)
+            for quant_name, xbf16 in tables
+            for name, tile_m, _, flat in _fmoe_1stage_fits(p, quant_name)
+        )
+
+
+def _fmoe_1stage_fits(p, quant):
+    """`(knl_name, subGU_m, subGU_n, flat)` of the table with quant part `quant` whose
+    `subGU_n` divides `inter_dim`, without `smf`."""
+    return tuple(
+        (name, tile_m, tile_n, flat)
+        for name, tile_m, tile_n, smf, flat in _fmoe_1stage_kernels(
+            _fmoe_1stage_table(p, quant)
+        )
+        if smf == 0 and p.shape.inter_dim % tile_n == 0
+    )
+
+
+def _fmoe_1stage_table(p, quant) -> str:
+    """The path of the 1-stage kernel table with quant part `quant` (`pertokenFp8`, ...)
+    for `p`, named as legacy's `gen_1stage_asm_task` names it, by output dtype as
+    `asm_fmoe.cu` picks it. Situv2 and Swiglu (`swiglu_oai`), which legacy's tuner
+    maps to no directory, have their per-1x32 tables."""
+    from aiter.jit.core import AITER_ASM_DIR
+
+    act = {
+        ActivationType.Silu: "silu",
+        ActivationType.Gelu: "gelu",
+        ActivationType.Situv2: "situv2",
+        ActivationType.Swiglu: "swiglu_oai",
+    }.get(p.activation.activation, "")
+    up = 1 if p.is_g1u1 else 0
+    tkw1 = "_tkw1" if "doweight_stage1" in p.features else ""
+    out = "fp16" if p.out_dtype == dtypes.fp16 else "bf16"
+    name = f"fmoe_{out}_{quant}_g1u{up}_{act}{tkw1}.csv"
+    return os.path.join(AITER_ASM_DIR, p.arch, "fmoe", act, name)
+
+
+@functools.cache
+def _fmoe_1stage_kernels(path):
+    """`(knl_name, subGU_m, subGU_n, smf, flat)` rows of a 1-stage kernel table; () when
+    the arch ships none."""
+    if not os.path.exists(path):
+        return ()
+    with open(path, newline="") as f:
+        return tuple(
+            (
+                row["knl_name"],
+                int(row["subGU_m"]),
+                int(row["subGU_n"]),
+                int(row["smf"]),
+                int(float(row.get("flat") or 0)),
+            )
+            for row in csv.DictReader(f)
+        )
