@@ -7,7 +7,7 @@ import flydsl.expr as fx
 
 
 @cache
-def build_sparse_mla(device, width):
+def build_sparse_mla(device, width, splits):
     """Assign a wave to each query head, retaining its entire output locally."""
     count = width // 32
 
@@ -16,23 +16,24 @@ def build_sparse_mla(device, width):
         query: fx.Tensor, prefix: fx.Tensor, prefix_ids: fx.Tensor,
         prefix_ptr: fx.Tensor, extend: fx.Tensor, extend_ids: fx.Tensor,
         extend_ptr: fx.Tensor, sink: fx.Tensor, output: fx.Tensor,
-        scale: fx.Float32,
+        scale: fx.Float32, partials: fx.Tensor,
     ):
         token = fx.block_idx.x
         head = fx.block_idx.y
+        split = fx.block_idx.z
         lane = fx.thread_idx.x
         columns = [lane + 32 * index for index in fx.range_constexpr(count)]
         queries = [query[token, head, col].to(fx.Float32) for col in columns]
         initial = [fx.Float32(0.0).ir_value() for index in fx.range_constexpr(count)]
-        initial += [sink[head].ir_value(), fx.Float32(1.0).ir_value()]
+        initial += [sink[head].ir_value(), (split == 0).select(fx.Float32(1.0), fx.Float32(0.0)).ir_value()]
         result = initial
         for source in fx.range_constexpr(2):
             pool = (prefix, extend)[source]
             indices = (prefix_ids, extend_ids)[source]
             pointers = (prefix_ptr, extend_ptr)[source]
-            start = pointers[token]
+            start = pointers[token] + split
             stop = pointers[token + 1]
-            for position, state in range(start, stop, fx.Int32(1), init=result):
+            for position, state in range(start, stop, fx.Int32(splits), init=result):
                 slot = indices[fx.Int32(position)]
                 valid = slot >= 0
                 safe = valid.select(slot, fx.Int32(0))
@@ -56,21 +57,53 @@ def build_sparse_mla(device, width):
                 ]
                 total = fx.Float32(state[count + 1]) * alpha + beta
                 result = yield updated + [maximum.ir_value(), total.ir_value()]
-        inverse = fx.Float32(1.0) / fx.Float32(result[count + 1])
-        for index in fx.range_constexpr(count):
-            value = fx.Float32(result[index]) * inverse
-            output[token, head, columns[index]] = value.to(fx.BFloat16)
+        if fx.const_expr(splits == 1):
+            inverse = fx.Float32(1.0) / fx.Float32(result[count + 1])
+            for index in fx.range_constexpr(count):
+                value = fx.Float32(result[index]) * inverse
+                output[token, head, columns[index]] = value.to(fx.BFloat16)
+        else:
+            for index in fx.range_constexpr(count):
+                partials[token, head, split, columns[index]] = fx.Float32(result[index])
+            if lane == 0:
+                partials[token, head, split, width] = fx.Float32(result[count])
+                partials[token, head, split, width + 1] = fx.Float32(result[count + 1])
+
+    @flyc.kernel
+    def sparse_mla_merge(partials: fx.Tensor, output: fx.Tensor):
+        token = fx.block_idx.x
+        head = fx.block_idx.y
+        lane = fx.thread_idx.x
+        maximum = partials[token, head, 0, width]
+        for split in fx.range_constexpr(1, splits):
+            maximum = fx.maxnumf(maximum, partials[token, head, split, width])
+        denominator = fx.Float32(0.0)
+        weights = []
+        for split in fx.range_constexpr(splits):
+            weight = fx.exp(partials[token, head, split, width] - maximum)
+            denominator = denominator + weight * partials[token, head, split, width + 1]
+            weights.append(weight)
+        for index in fx.range_constexpr(width // 256):
+            column = lane + 256 * index
+            value = fx.Float32(0.0)
+            for split in fx.range_constexpr(splits):
+                value = value + weights[split] * partials[token, head, split, column]
+            output[token, head, column] = (value / denominator).to(fx.BFloat16)
 
     @flyc.jit
     def launch(
         query: fx.Tensor, prefix: fx.Tensor, prefix_ids: fx.Tensor,
         prefix_ptr: fx.Tensor, extend: fx.Tensor, extend_ids: fx.Tensor,
         extend_ptr: fx.Tensor, sink: fx.Tensor, output: fx.Tensor,
-        scale: fx.Float32, tokens: fx.Int32, heads: fx.Int32, stream: fx.Stream,
+        scale: fx.Float32, tokens: fx.Int32, heads: fx.Int32, partials: fx.Tensor, stream: fx.Stream,
     ):
         sparse_mla_csr(
             query, prefix, prefix_ids, prefix_ptr, extend, extend_ids,
-            extend_ptr, sink, output, scale,
-        ).launch(grid=(tokens, heads, 1), block=(32, 1, 1), stream=stream)
+            extend_ptr, sink, output, scale, partials,
+        ).launch(grid=(tokens, heads, splits), block=(32, 1, 1), stream=stream)
+        if fx.const_expr(splits > 1):
+            sparse_mla_merge(partials, output).launch(
+                grid=(tokens, heads, 1), block=(256, 1, 1), stream=stream
+            )
 
     return launch

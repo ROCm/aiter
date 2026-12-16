@@ -822,11 +822,15 @@ def _mla_sparse_prefill_native(
         with torch.cuda.device(q.device):
             if out is None:
                 out = torch.empty_like(q)
+            splits = 1
+            if num_kv_splits is None and q.size(2) % 256 == 0 and q.size(0) <= 32:
+                splits = 16 if q.size(0) <= 8 else 4
+            partials = attn_sink.new_empty((*q.shape[:2], splits, q.size(2) + 4)) if splits > 1 else attn_sink
             _run_compiled(
-                build_sparse_mla(q.device.index, q.size(2)), q, unified_kv,
+                build_sparse_mla(q.device.index, q.size(2), splits), q, unified_kv,
                 kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend,
                 kv_indptr_extend, attn_sink, out, float(softmax_scale),
-                q.size(0), q.size(1), current_stream_arg(q.device),
+                q.size(0), q.size(1), partials, current_stream_arg(q.device),
             )
         return out
     return _opus_sparse_prefill(
