@@ -1116,22 +1116,22 @@ def test_paged_attn_page128_busy_v1_output(
 
 
 @pytest.mark.parametrize("SEQ_LEN", [256, 8192])
-def test_paged_attn_int64_kv_offsets(SEQ_LEN):
-    # One K or V page offset is kv_blk_num * stride_k_b. With 32 KV heads,
-    # head size 128 and 16-token pages a page holds 65536 elements, so page
-    # ids from 32768 on put the element offset past 2**31 - 1. Blocks ids
-    # come from the block table as int32; without the int64 cast the
-    # offsets wrap and the kernel reads outside the cache.
-    if torch.cuda.get_device_properties(0).total_memory < 16 * 1024**3:
-        pytest.skip("Needs 16 GiB of device memory (two 4.4 GB caches)")
-    B, H_Q, H_KV, D, KV_BLK_SZ = 2, 32, 32, 128, 16
-    elems_per_page = H_KV * KV_BLK_SZ * D
-    first_high_page = (2**31) // elems_per_page  # 32768
-    blks_per_seq = (SEQ_LEN + KV_BLK_SZ - 1) // KV_BLK_SZ
-    num_blocks = first_high_page + blks_per_seq
-    assert (num_blocks - 1) * elems_per_page > 2**31 - 1
-    torch.cuda.empty_cache()
+@pytest.mark.parametrize("H_Q", [4, 8])
+@pytest.mark.parametrize("per_token", [False, True])
+def test_paged_attn_int64_kv_offsets(SEQ_LEN, H_Q, per_token):
+    # Exercise both decode versions, with and without grouped queries and
+    # per-token scales. Keep the reference small and move one sequence high.
+    B, H_KV, D, KV_BLK_SZ = 2, 4, 128, 16
     dtype = torch.bfloat16
+    pages = 4
+    elems_per_page = H_KV * KV_BLK_SZ * D
+    first_high_page = (2**31) // elems_per_page
+    num_blocks = first_high_page + pages
+    torch.cuda.empty_cache()
+    cache_bytes = 2 * num_blocks * elems_per_page * dtype.itemsize
+    # Reserve space for scales, reference tensors and decode workspace.
+    if torch.cuda.mem_get_info()[0] < cache_bytes + 2 * 1024**3:
+        pytest.skip("Insufficient free memory for large KV page offsets")
     (
         query,
         triton_output,
@@ -1142,34 +1142,35 @@ def test_paged_attn_int64_kv_offsets(SEQ_LEN):
         context_lens,
         block_tables,
         max_context_len,
-    ) = input_helper(
-        B, H_Q, H_KV, D, KV_BLK_SZ, SEQ_LEN, dtype, dtype, dtype, num_blocks
+    ) = input_helper(B, H_Q, H_KV, D, KV_BLK_SZ, SEQ_LEN, dtype, dtype, dtype, pages)
+    torch_output = torch.empty_like(triton_output)
+    paged_attention_decode_ref(
+        torch_output, query, key_cache, value_cache, block_tables, context_lens
     )
-    # Sequence 1 reads only pages whose offsets pass 2**31; sequence 0 keeps
-    # the random low pages as a control.
-    block_tables[1] = torch.arange(
-        first_high_page,
-        first_high_page + blks_per_seq,
-        dtype=torch.int32,
-        device="cuda",
-    )
+
+    def place_pages(cache):
+        large = cache.new_empty((num_blocks, *cache.shape[1:]))
+        large[:pages].copy_(cache)
+        large[first_high_page:].copy_(cache)
+        return large
+
+    block_tables[1] += first_high_page
+    assert first_high_page * elems_per_page >= 2**31
+    scale_shape = (num_blocks, H_KV, KV_BLK_SZ) if per_token else (1,)
+    scale = torch.ones(scale_shape, dtype=torch.float32, device="cuda")
     paged_attention_decode(
         triton_output,
         query,
-        key_cache_tri,
-        value_cache_tri,
+        place_pages(key_cache_tri),
+        place_pages(value_cache_tri),
         context_lens,
         block_tables,
         1.0 / (D**0.5),
         max_context_len,
         tl.bfloat16,
-        k_scale=torch.tensor([1.0], dtype=torch.float32, device="cuda"),
-        v_scale=torch.tensor([1.0], dtype=torch.float32, device="cuda"),
+        k_scale=scale,
+        v_scale=scale,
         num_seq_partitions=0,
         alibi_slopes=None,
     )
-    torch_output = torch.zeros(B, H_Q, D, dtype=dtype, device="cuda")
-    paged_attention_decode_ref(
-        torch_output, query, key_cache, value_cache, block_tables, context_lens
-    )
-    torch.testing.assert_close(triton_output, torch_output, rtol=1e-02, atol=1e-02)
+    torch.testing.assert_close(triton_output, torch_output, rtol=1e-2, atol=1e-2)
