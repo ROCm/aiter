@@ -41,15 +41,9 @@ static BlockwiseKernel blockwise_dispatch(int id)
         }
     }();
 
-    TORCH_CHECK(id < lookup.size(), "Kernel id " + std::to_string(id) + " is out of range!");
     auto it = lookup.find(id);
-    // If we found an optimal kernel, use it.
-    if(it != lookup.end())
-    {
-        return it->second;
-    }
-    // Otherwise, use heuristics.
-    return lookup.find(0)->second;
+    TORCH_CHECK(it != lookup.end(), "Kernel id " + std::to_string(id) + " is out of range!");
+    return it->second;
 }
 
 torch::Tensor gemm_a8w8_blockscale_tune(torch::Tensor& XQ,
