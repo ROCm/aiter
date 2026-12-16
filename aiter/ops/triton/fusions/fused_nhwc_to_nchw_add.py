@@ -87,7 +87,7 @@ def fused_nhwc_to_nchw_add(
     if out.numel() == 0:
         return out
 
-    config = _get_config(C)
+    config = _get_config(C, P)
     BLOCK_P = config.pop("BLOCK_P")
     BLOCK_C = config.pop("BLOCK_C")
     out3 = out.view(B, C, P)

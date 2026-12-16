@@ -18,11 +18,11 @@ _fused_nhwc_to_nchw_add_repr = make_kernel_repr(
 )
 
 
-def _get_config(C: int) -> dict:
-    """Launch config for C channels."""
+def _get_config(C: int, P: int) -> dict:
+    """Launch config for C channels and P spatial positions per image."""
     config_dir = resolve_config_dir("fusions", "FUSED_NHWC_TO_NCHW_ADD")
     configs = load_config_json(f"{config_dir}/DEFAULT.json", required=True)
-    return select_leq_config(configs, C, prefix="C_LEQ_")
+    return select_leq_config(configs, axes=("C", "P"), C=C, P=P)
 
 
 @triton.jit(repr=_fused_nhwc_to_nchw_add_repr)
