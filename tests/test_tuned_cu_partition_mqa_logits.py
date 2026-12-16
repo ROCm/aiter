@@ -3,6 +3,7 @@
 """MQA logits tuned-row lookups on compute partitions, with the partition mocked."""
 
 import pytest
+import torch
 
 from aiter import mqa_logits, paged_mqa_logits
 from aiter.jit.utils import chip_info
@@ -97,23 +98,20 @@ def _clear_caches():
     ],
 )
 def test_lookup_follows_the_current_device(monkeypatch, module, shape, lens, backend):
-    """One process on an MI355X (device 0) and an MI355X DPX partition (device 1)."""
-    devices = {0: (256,), 1: MI355X_DPX}
-    current = [0]
+    """Both GPUs have 128 CUs, but only device 1 is a partition (MI355X DPX)."""
+    devices = {0: MI350P, 1: MI355X_DPX}
+    current = [1]
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
     monkeypatch.setattr(module, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setattr(module, "get_cu_num", lambda: devices[current[0]][0])
-    table = {
-        ("gfx950", 256, *shape): {lens: {"backend": "full_chip"}},
-        ("gfx950", 128, *shape): {lens: {"backend": "own"}},
-    }
+    monkeypatch.setattr(module, "get_cu_num", lambda: 128)
+    table = {("gfx950", 256, *shape): {lens: {"backend": "full_chip"}}}
     monkeypatch.setattr(module, "_load_tuned_table", lambda: table)
     _clear_caches()
     try:
         assert backend() == "full_chip"
-        current[0] = 1
-        assert backend() == "own"
+        current[0] = 0
+        assert backend() == module.DEFAULT_CONFIG["backend"]
     finally:
         _clear_caches()

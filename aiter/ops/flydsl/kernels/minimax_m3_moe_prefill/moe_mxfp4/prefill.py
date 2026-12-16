@@ -17,6 +17,9 @@ from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_flydsl_common.launch im
 )
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled as run_compiled
 
+# the SwiGLU clamp gemm1 is built with: a caller checks its experts use it
+from .gemm1_prefill import SWIGLU_LIMIT  # noqa: F401
+
 MIN_PREFILL_TOKENS = 3072
 MAX_PREFILL_TOKENS = 65536
 BM256_FROM_TOKENS = 16384
@@ -41,6 +44,20 @@ def supports_shapes(hidden_size: int, intermediate_size: int) -> bool:
         and (k_iters - 4) % 4 == 0
         and intermediate_size == _GEMM2_INTERMEDIATE
     )
+
+
+def supports_arch() -> bool:
+    """The GEMM2 pipeline needs 156 KiB of LDS and gfx950's scaled FP4 MFMA; gfx942 has
+    neither."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime() == "gfx950"
+
+
+def max_prefill_tokens(hidden_size: int, topk: int) -> int:
+    """The largest step at this hidden size and top-k: MAX_PREFILL_TOKENS, and the
+    padding sentinel's partial row within 2^32 bytes (see a4w4_prefill_moe)."""
+    return min(MAX_PREFILL_TOKENS, (2**32 // (2 * hidden_size) - 1) // topk)
 
 
 def block_m_for(n_tokens: int) -> int:
@@ -106,8 +123,7 @@ def a4w4_prefill_moe(
 
     from .gemm2_prefill import gemm2_grid
 
-    # the GEMM2 pipeline needs 156 KiB of LDS and gfx950's scaled FP4 MFMA; gfx942 has neither
-    assert get_gfx_runtime() == "gfx950", get_gfx_runtime()
+    assert supports_arch(), get_gfx_runtime()
     a_q, x_s = x_quant
     n_tokens = a_q.shape[0]
     hidden = hidden_size
@@ -143,7 +159,7 @@ def a4w4_prefill_moe(
     # buffer. The partial rows end with the padding sentinel (token n_tokens, row n_tokens *
     # topk), so the last byte is (n_tokens * topk + 1) * hidden * 2 - 1. Op test: 65536 tokens
     # at topk 4 is 3.2e9 bytes. shortcut: this only rules out the wrap; re-measure to raise it.
-    assert (n_tokens * topk + 1) * hidden * 2 <= 2**32, (n_tokens, topk, hidden)
+    assert n_tokens <= max_prefill_tokens(hidden, topk), (n_tokens, topk, hidden)
     for name, t in (
         ("w13", w13),
         ("w13_scale", w13_scale),

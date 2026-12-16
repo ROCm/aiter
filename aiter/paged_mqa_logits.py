@@ -140,20 +140,21 @@ def get_paged_mqa_logits_config(
     The rows of all CU counts of get_tuned_cu_nums() take part in the nearest
     match. At the same batch size, the row of the device CU count wins.
     """
+    cu_nums = get_tuned_cu_nums(get_cu_num())
     return _paged_mqa_logits_config(
-        get_cu_num(), batch_size, next_n, heads, head_dim, kv_block_size, preshuffle
+        cu_nums, batch_size, next_n, heads, head_dim, kv_block_size, preshuffle
     )
 
 
 @functools.lru_cache(maxsize=1024)
 def _paged_mqa_logits_config(
-    cu_num, batch_size, next_n, heads, head_dim, kv_block_size, preshuffle
+    cu_nums, batch_size, next_n, heads, head_dim, kv_block_size, preshuffle
 ) -> dict:
-    gfx = get_gfx_runtime()
+    gfx, cu_num = get_gfx_runtime(), cu_nums[0]
     table = _load_tuned_table()
     key = (next_n, heads, head_dim, kv_block_size, bool(preshuffle))
     rows = {}
-    for tuned_cu in reversed(get_tuned_cu_nums(cu_num)):
+    for tuned_cu in reversed(cu_nums):
         for batch, config in table.get((gfx, tuned_cu, *key), {}).items():
             rows[batch] = (tuned_cu, config)
     tuned_batch = max((b for b in rows if b <= batch_size), default=None)

@@ -100,15 +100,16 @@ def get_mqa_logits_config(
     The rows of all CU counts of get_tuned_cu_nums() take part in the nearest
     match. At the same sequence lengths, the row of the device CU count wins.
     """
-    return _mqa_logits_config(get_cu_num(), seq_len, seq_len_kv, heads, head_dim)
+    cu_nums = get_tuned_cu_nums(get_cu_num())
+    return _mqa_logits_config(cu_nums, seq_len, seq_len_kv, heads, head_dim)
 
 
 @functools.lru_cache(maxsize=4096)
-def _mqa_logits_config(cu_num, seq_len, seq_len_kv, heads, head_dim) -> dict:
-    gfx = get_gfx_runtime()
+def _mqa_logits_config(cu_nums, seq_len, seq_len_kv, heads, head_dim) -> dict:
+    gfx, cu_num = get_gfx_runtime(), cu_nums[0]
     table = _load_tuned_table()
     rows = {}
-    for tuned_cu in reversed(get_tuned_cu_nums(cu_num)):
+    for tuned_cu in reversed(cu_nums):
         for lens, config in table.get((gfx, tuned_cu, heads, head_dim), {}).items():
             rows[lens] = (tuned_cu, config)
     if rows:
