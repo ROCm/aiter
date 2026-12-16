@@ -62,8 +62,8 @@ head_major Checks
     the same metadata, GPU metadata == host metadata outputs, verify == decode (full and window,
     model-scale data);
   * sliding-window entry: FP64 reference (Hkv 4 / 2, window 2047 and 100, ragged lengths around the
-    window and page borders, model-scale data), the three objects bitwise equal and repeatable, the
-    default object across batch sizes (rs / rv / plain), zero-length padding requests, block-table
+    window and page borders, model-scale data), the four objects bitwise equal and repeatable, the
+    default object across batch sizes (q4 / rs / rv / plain), zero-length padding requests, block-table
     kv_indptr, epilogue;
   * non-resident workgroups: wait mode on a CU-masked stream with a 1 ms poll limit is bitwise equal
     to last-arrival mode on all CUs, counters zero;
@@ -76,7 +76,7 @@ copy above), interleaved rounds; data randn / model (unit-RMS q / k, q_scale 5.4
 use decode-weighted long-context lengths (Hkv 4, q_len 8) on the persistent kernels with GPU metadata
 (the metadata kernel timed separately), SWA shapes on the sliding-window kernels; "+gate" rows add the
 fused epilogue, "+torch" / "+compile" rows the epilogue as separate eager / torch.compile'd PyTorch ops
-in the same graph.
+in the same graph. Use full_c36_b48,swa_c36_b48 for 36 active requests in a 48-slot graph.
 """
 
 import argparse
@@ -1551,7 +1551,16 @@ def hm_persistent(inp, window_left, meta, out=None, sinks=None, scales=None, gat
 
 
 # sliding-window kernels by short object names (all give the same rows bitwise)
-SWA_KERNEL = dict(zip(("plain", "rs", "rv"), aiter.ops.attention._PA_HM_SWA_KERNELS))
+SWA_KERNEL = dict(
+    zip(("plain", "rs", "rv", "q4"), aiter.ops.attention._PA_HM_SWA_KERNELS)
+)
+
+
+def swa_rule(n, cus):
+    """The documented sliding-window object for N = B * Hkv (request, KV head) items on cus CUs."""
+    return (
+        "q4" if 4 * n <= cus else "rs" if 2 * n <= cus else "rv" if n < cus else "plain"
+    )
 
 
 def page_indptr(lengths, device="cuda"):
@@ -2317,20 +2326,18 @@ def check_refusals():
 
 
 def check_swa_rule(cus):
-    """pa_decode_bf16_swa_kernel (the launch's own rule, from C++): rs while 2 B Hkv <= CUs, rv while
-    8 B Hkv <= 5 CUs, else plain, for this device's CUs and others."""
+    """pa_decode_bf16_swa_kernel (the launch's own rule, from C++): q4 while 4 B Hkv <= CUs, rs while
+    2 B Hkv <= CUs, rv while B Hkv < CUs, else plain, for this device's CUs and others.
+    """
     short = {v: k for k, v in SWA_KERNEL.items()}
     ok, seen = True, []
     for num_cu in (None, 256, 80, 304):
         n_cu = cus if num_cu is None else num_cu
         for kv_heads in (4, 2):
-            for batch in (1, 8, 32, 33, 40, 41, 64, 80, 81, 160):
+            for batch in (1, 8, 16, 17, 32, 33, 40, 41, 63, 64, 76, 80, 81, 160):
                 got = short[aiter.pa_decode_bf16_swa_kernel(batch, kv_heads, num_cu)]
-                n = batch * kv_heads
-                ok &= got == (
-                    "rs" if 2 * n <= n_cu else "rv" if 8 * n <= 5 * n_cu else "plain"
-                )
-                if num_cu is None and kv_heads == 4 and batch in (32, 33, 41):
+                ok &= got == swa_rule(batch * kv_heads, n_cu)
+                if num_cu is None and kv_heads == 4 and batch in (16, 17, 33, 64):
                     seen.append(f"B{batch}:{got}")
     print(
         f"{'PASS' if ok else 'FAIL'} swa kernel rule (C++, {cus} CUs here: {' '.join(seen)}; num_cu 256 / 80 / 304)"
@@ -2613,11 +2620,11 @@ def check_padded_rows(
 def check_swa(
     lengths, kv_heads, window_left=2047, model=False, scales=None, gate=False, seed=0
 ):
-    """FP64 reference; the three objects bitwise equal and repeatable; the fused epilogue."""
+    """FP64 reference; the four objects bitwise equal and repeatable; the fused epilogue."""
     inp = Inputs(lengths, 8, kv_heads, seed=seed, model=model)
     ref, bound = reference(inp, window_left, None, scales)
     outs, ratio, ok = {}, 0.0, True
-    for obj in ("plain", "rs", "rv"):
+    for obj in SWA_KERNEL:
         for rep in range(2):
             out = torch.full(inp.q.shape, float("nan"), dtype=torch.bfloat16)
             swa(inp, window_left, out, scales, object=obj)
@@ -2641,24 +2648,22 @@ def check_swa(
     print(
         f"{'PASS' if ok else 'FAIL'} swa Hkv={kv_heads} window={window_left} lens={lens_txt(lengths)}"
         f"{f' scales={scales}' if scales else ''}{' model-data' if model else ''} err/tol={ratio:.3f} "
-        f"objects plain / rs / rv bitwise={same}, repeatable{epi}"
+        f"objects plain / rs / rv / q4 bitwise={same}, repeatable{epi}"
     )
     return ok
 
 
 def check_swa_choice(cus):
-    """Default kernel by batch (pa_decode_bf16_swa_kernel: rs while 2 B Hkv <= CUs, rv while 8 B
-    Hkv <= 5 CUs, else plain); the default launch == that kernel pinned == the plain kernel.
+    """Default kernel by batch (pa_decode_bf16_swa_kernel: q4 while 4 B Hkv <= CUs, rs while 2 B Hkv
+    <= CUs, rv while B Hkv < CUs, else plain); the default launch == that kernel pinned == the plain
+    kernel.
     """
     ok, seen = True, []
     short = {v: k for k, v in SWA_KERNEL.items()}
     for kv_heads in (4, 2):
-        for batch in (1, 8, 32, 33, 40, 41, 64, 80, 81, 160):
+        for batch in (1, 8, 16, 17, 32, 33, 40, 41, 63, 64, 80, 81, 160):
             want = short[aiter.pa_decode_bf16_swa_kernel(batch, kv_heads, cus)]
-            n = batch * kv_heads
-            ok &= want == (
-                "rs" if 2 * n <= cus else "rv" if 8 * n <= 5 * cus else "plain"
-            )
+            ok &= want == swa_rule(batch * kv_heads, cus)
             if batch > 64 and kv_heads == 4:
                 continue
             lengths = [2048 + 977 * i for i in range(batch)]
@@ -2924,19 +2929,16 @@ PERF_SHAPES = {
     "traced": (TRACE, 1, 4, -1),
     "b64v": ([131072] * 64, 8, 4, -1),
     "trace_h2": (TRACE, 8, 2, -1),
-    "full_b8": (model_contexts(8), 8, 4, -1),
-    "full_b16": (model_contexts(16), 8, 4, -1),
-    "full_b36": (model_contexts(36), 8, 4, -1),
-    "full_b48": (model_contexts(48), 8, 4, -1),
-    "full_b64": (model_contexts(64), 8, 4, -1),
+    "full_c36_b48": (model_contexts(36) + [0] * 12, 8, 4, -1),
+    "swa_c36_b48": (model_contexts(36) + [0] * 12, 8, 4, 2047),
     "full_b36_p90": ([632000] * 36, 8, 4, -1),
     "full_b16_1m": ([1000000] * 16, 8, 4, -1),
     "decode_b1024": ([16384] * 1024, 1, 4, -1),
-    "swa_b8": (model_contexts(8), 8, 4, 2047),
-    "swa_b16": (model_contexts(16), 8, 4, 2047),
-    "swa_b36": (model_contexts(36), 8, 4, 2047),
-    "swa_b48": (model_contexts(48), 8, 4, 2047),
-    "swa_b64": (model_contexts(64), 8, 4, 2047),
+    **{
+        f"{kind}_b{batch}": (model_contexts(batch), 8, 4, window)
+        for kind, window in (("full", -1), ("swa", 2047))
+        for batch in (1, 2, 4, 8, 16, 32, 36, 48, 64)
+    },
 }
 
 

@@ -1210,10 +1210,27 @@ __global__ void __launch_bounds__(kThreads) meta_kernel(const int32_t* __restric
     if(tid == 0)
         sh.item_base[B] = items, sh.max_items = 0, sh.stamps[3] = stamp();
     __syncthreads();
-    // every item: its request (binary search), piece, worker
+    // Every item: its request, piece, worker. For small batches probe three
+    // boundaries in parallel per level. item_base[B] == items is a sentinel.
     for(int32_t i = tid; i < items; i += kThreads)
     {
-        const int32_t b = upper_bound(sh.item_base, 0, B, i) - 1, j = i - sh.item_base[b];
+        int32_t b = 0;
+        if(B <= 64)
+        {
+#pragma unroll
+            for(int step = 16; step > 0; step /= 4)
+            {
+                if(B <= step)
+                    continue;
+                const int a1 = sh.item_base[min(b + step, B)];
+                const int a2 = sh.item_base[min(b + 2 * step, B)];
+                const int a3 = sh.item_base[min(b + 3 * step, B)];
+                b += step * ((a1 <= i) + (a2 <= i) + (a3 <= i));
+            }
+        }
+        else
+            b = upper_bound(sh.item_base, 0, B, i) - 1;
+        const int32_t j = i - sh.item_base[b];
         const Piece p  = bal ? piece_balanced(st[b], sh.blocks[b], kf, j)
                              : piece_aiter(ai, sh.rw0[b], sh.ip[b], sh.ip[b + 1], j);
         sh.item_req[i] = b;

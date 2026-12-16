@@ -375,7 +375,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
 //   main / q8 / h2: persistent, split merge fused into the launch; metadata from
 //       pa_decode_bf16_hm_metadata_gpu (device) or pa_decode_bf16_hm_metadata (host reference).
 //       Entry pa_decode_bf16_hm_asm.
-//   swa_plain / swa_rs / swa_rv: sliding-window verify, no metadata. Entry pa_decode_bf16_hm_swa_asm.
+//   swa_plain / swa_rs / swa_rv / swa_q4: sliding-window verify, no metadata. Entry pa_decode_bf16_hm_swa_asm.
 //
 // Contract:
 //   Q    [batch * q_len, kv_heads * 8, 64] fp8 e4m3fn, contiguous
@@ -555,13 +555,14 @@ bool stream_all_cus(hipStream_t stream)
 
 // head_major code objects by role (csv knl_name; csv rows with head_major 1). Persistent: main
 // (decode and verify), q8 (Hkv 4 verify), h2 (Hkv 2 verify). Sliding-window verify: swa_plain,
-// swa_rs (row split), swa_rv (row split, 256 VGPRs).
+// swa_rs (row split), swa_rv (row split, 256 VGPRs), swa_q4 (four-way row split).
 constexpr const char* kHmMain     = "_ZN5aiter50pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_mtp_msk1_psE";
 constexpr const char* kHmQ8       = "_ZN5aiter55pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_psE";
 constexpr const char* kHmH2       = "_ZN5aiter60pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_kvh2_psE";
 constexpr const char* kHmSwaPlain = "_ZN5aiter56pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_swaE";
 constexpr const char* kHmSwaRs    = "_ZN5aiter56pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swaE";
 constexpr const char* kHmSwaRv    = "_ZN5aiter61pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa_v256E";
+constexpr const char* kHmSwaQ4    = "_ZN5aiter56pa_fp8_pertensorFp8_gqa8_blk256_hm_4tg_8w_qlen8_msk1_swaE";
 
 // A head_major object of the csv for this arch, cached by object path.
 AiterAsmKernel* load_ps_kernel(const std::string& arch_id, const char* knl_name)
@@ -1688,16 +1689,18 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
 }
 
 // ---------------------------------------------------------------------------------------
-// Sliding-window verify (objects swa_plain / swa_rs / swa_rv), no metadata.
-// One workgroup per (request b, KV head h), or two with the row split (rs / rv: query rows 0-3 and 4-7,
-// no merge between them). Each workgroup reads context_lens[b] / kv_indptr[b] and computes its window's
+// Sliding-window verify (objects swa_plain / swa_rs / swa_rv / swa_q4), no metadata.
+// One workgroup per (request b, KV head h), or several with the row split (rs / rv: two, query rows 0-3
+// and 4-7; q4: four, query rows 2r and 2r+1 for r = 0..3; no merge between them; workgroup id =
+// r N + item). Each workgroup reads context_lens[b] / kv_indptr[b] and computes its window's
 // 64-token chunks [max(0, len - q_len - window_left) / 64, ceil(len / 64)); its 8 waves stream
 // contiguous sub-ranges into private LDS rings (no barrier in the loop) and one LDS merge writes the
 // rows. Kernel arguments 0x00-0x5f are hardware-preloaded into SGPRs (the launch is an ordinary kernarg
 // buffer); the epilogue fields sit after a 128-byte block.
 // Objects: plain (512 VGPRs, 3-slot rings, B * Hkv workgroups), rs (row split, 2 * B * Hkv workgroups,
-// one per CU), rv (row split, 256 VGPRs, 2-slot rings, two per CU). Default (N = B * Hkv):
-// 2 N <= CUs: rs; 8 N <= 5 CUs: rv; else plain (Hkv 4 on 256 CUs: B <= 32 rs, 33..40 rv, >= 41 plain).
+// one per CU), rv (row split, 256 VGPRs, 2-slot rings, two per CU), q4 (4 * B * Hkv workgroups, one
+// per CU). Default (N = B * Hkv): 4 N <= CUs: q4; 2 N <= CUs: rs; N < CUs: rv; else plain (Hkv 4 on
+// 256 CUs: B <= 16 q4, 17..32 rs, 33..63 rv, >= 64 plain).
 // Every object gives the same output bitwise and repeated launches are bitwise stable; rows do not
 // equal the persistent kernels' rows bitwise (the split between waves depends on the window).
 // ---------------------------------------------------------------------------------------
@@ -1736,11 +1739,11 @@ static_assert(offsetof(HmSwaKernelArgs, page_stride) == 0x30 && offsetof(HmSwaKe
 struct HmSwaObject
 {
     const char* knl_name;
-    bool row_split;
-    uint32_t slots; // LDS ring slots per wave (8 KiB each)
+    uint32_t row_groups; // workgroups per (request, KV head): 1 plain, 2 rs / rv, 4 q4
+    uint32_t slots;      // LDS ring slots per wave (8 KiB each)
 };
-constexpr HmSwaObject kHmSwaObjects[3] = {
-    {kHmSwaPlain, false, 3}, {kHmSwaRs, true, 3}, {kHmSwaRv, true, 2}};
+constexpr HmSwaObject kHmSwaObjects[4] = {
+    {kHmSwaPlain, 1, 3}, {kHmSwaRs, 2, 3}, {kHmSwaRv, 2, 2}, {kHmSwaQ4, 4, 3}};
 constexpr uint32_t kSwaWaves = 8;
 
 size_t swa_lds_bytes(uint32_t slots)
@@ -1753,7 +1756,7 @@ size_t swa_lds_bytes(uint32_t slots)
 int hm_swa_default_object(int64_t batch, int64_t kv_heads, int64_t cus)
 {
     const int64_t n = batch * kv_heads;
-    return 2 * n <= cus ? 1 : 8 * n <= 5 * cus ? 2 : 0;
+    return 4 * n <= cus ? 3 : 2 * n <= cus ? 1 : n < cus ? 2 : 0;
 }
 
 int64_t device_cus(int device)
@@ -1766,7 +1769,7 @@ int64_t device_cus(int device)
 } // namespace
 
 // The sliding-window object pa_decode_bf16_hm_swa_asm(object = -1) runs for `batch` requests:
-// 0 plain, 1 rs, 2 rv. num_cu <= 0: the CU count of the current device.
+// 0 plain, 1 rs, 2 rv, 3 q4. num_cu <= 0: the CU count of the current device.
 AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_swa_object,
                                (int batch, int kv_heads, int num_cu, hipStream_t stream),
                                (batch, kv_heads, num_cu, stream))
@@ -1781,14 +1784,14 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_swa_object,
 }
 
 // Sliding-window verify attention (+ the fused epilogue), one launch, no metadata. Returns the object used
-// (0 plain, 1 rs, 2 rv).
+// (0 plain, 1 rs, 2 rv, 3 q4).
 //   context_lens : int32 [B] (B = Q rows / q_len): every request is computed (CUDA-graph padding requests need a
 //                  length >= q_len and valid page-table entries, or length 0: no KV read, rows not meaningful).
 //   kv_indptr    : int32 [>= B]: request b's pages at kv_indices[kv_indptr[b] ..] (256-token page units: the
 //                  cumsum of ceil(len / 256), or b x row_stride of a block table); only the pages a window
 //                  touches are read.
 //   window_left  : 0 .. 2047 (2047: a 2048-token window incl. the query).
-//   object       : -1 auto (rule above), 0 plain, 1 rs, 2 rv.
+//   object       : -1 auto (rule above), 0 plain, 1 rs, 2 rv, 3 q4.
 //   gate / eps   : the fused epilogue as in pa_decode_bf16_hm_asm (null gate: plain output).
 AITER_CTYPES_DEFINE_ENTRYPOINT(
     pa_decode_bf16_hm_swa_asm,
@@ -1824,7 +1827,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
     AITER_CHECK(kv_heads == 2 || kv_heads == 4, fn, ": kv_heads must be 2 or 4, got ", kv_heads);
     AITER_CHECK(window_left >= 0 && window_left <= 2047, fn, ": window_left must be in [0, 2047], got ",
                 window_left);
-    AITER_CHECK(object >= -1 && object <= 2, fn, ": object must be -1 (auto), 0, 1 or 2, got ", object);
+    AITER_CHECK(object >= -1 && object <= 3, fn, ": object must be -1 (auto), 0, 1, 2 or 3, got ", object);
     const float scales[4] = {softmax_scale, q_scale, k_scale, v_scale};
     for(const float sc : scales)
         AITER_CHECK(std::isfinite(sc) && sc >= 0.0f, fn,
@@ -1848,7 +1851,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
     if(object < 0)
         object = hm_swa_default_object(batch, kv_heads, device_cus(device));
     const HmSwaObject& obj = kHmSwaObjects[object];
-    const int64_t grid   = obj.row_split ? 2 * n : n;
+    const int64_t grid   = int64_t(obj.row_groups) * n;
     AITER_CHECK(grid <= INT32_MAX, fn, ": batch too large");
 
     HmSwaKernelArgs args{};

@@ -1303,14 +1303,16 @@ _PA_HM_INFO_DROPPED = 18  # dropped requests; [19]: the first dropped request (-
 # KV cache [pages, 2, kv_heads, 16384]: one KV head's K (or V) block of a page
 _PA_HM_PAGE = 256
 _PA_HM_HEAD_BYTES = _PA_HM_PAGE * 64
-# Sliding-window objects plain / row split / row split 256 VGPRs (pa_decode_bf16_hm_swa_asm's codes
-# 0 / 1 / 2) by csv knl_name (kernelName of pa_decode_bf16_asm, pa_decode_bf16_swa_kernel).
+# Sliding-window objects plain / row split / row split 256 VGPRs / four-way row split
+# (pa_decode_bf16_hm_swa_asm's codes 0 / 1 / 2 / 3) by csv knl_name (kernelName of
+# pa_decode_bf16_asm, pa_decode_bf16_swa_kernel).
 _PA_HM_SWA_KERNELS = tuple(
     f"_ZN5aiter{len(stem)}{stem}E"
     for stem in (
         "pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_swa",
         "pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa",
         "pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa_v256",
+        "pa_fp8_pertensorFp8_gqa8_blk256_hm_4tg_8w_qlen8_msk1_swa",
     )
 )
 _PA_HM_Q8_SLOTS = 6  # q8 ring slots (the validated value)
@@ -2432,10 +2434,12 @@ def pa_decode_bf16_swa_kernel(
 ) -> str:
     """knl_name of the sliding-window kernel pa_decode_bf16 (kv_layout="head_major",
     window_left >= 0, mtp=7, no metadata) runs for `batch` requests (N = batch * kv_heads, CUs):
-    the row-split kernel (..._2tg_8w_qlen8_msk1_swa: two workgroups per request and KV head, one
-    per CU) while 2 N <= CUs, the row-split 256-VGPR kernel (..._swa_v256: two workgroups per CU)
-    while 8 N <= 5 CUs, else the plain kernel (..._1tg_8w_qlen8_msk1_swa: one workgroup per request
-    and KV head). Hkv 4 on 256 CUs: B <= 32 row split, 33..40 v256, >= 41 plain. CUs: num_cu, else
+    the four-way row-split kernel (..._4tg_8w_qlen8_msk1_swa: four workgroups per request and KV
+    head, two query rows each, one per CU) while 4 N <= CUs, the row-split kernel
+    (..._2tg_8w_qlen8_msk1_swa: two workgroups, one per CU) while 2 N <= CUs, the row-split 256-VGPR
+    kernel (..._swa_v256: two workgroups per CU) while N < CUs, else the plain kernel
+    (..._1tg_8w_qlen8_msk1_swa: one workgroup per request and KV head). Hkv 4 on 256 CUs: B <= 16
+    q4, 17..32 row split, 33..63 v256, >= 64 plain. CUs: num_cu, else
     those of `device` (None: the current device; the launch uses the query's device). The rule is
     the launch's own (pa_decode_bf16_hm_swa_object). Every kernel gives the same output bitwise;
     pass the name as pa_decode_bf16_asm(..., kernelName=...) to pin one.
