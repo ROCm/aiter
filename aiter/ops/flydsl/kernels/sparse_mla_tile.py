@@ -43,12 +43,13 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
 
     def gather(pool, pool_rows, indices, position, stop, tile, tile_base, wave):
         first_row = wave * 8
-        rows = []
-        for item in range_constexpr(8):
-            index = position + first_row + item
-            row = indices[(index < stop).select(index, position)]
-            valid_row = (row >= 0) & (row < pool_rows)
-            rows.append(valid_row.select(row, fx.Int32(0)))
+        index = position + first_row + fx.thread_idx.x % 8
+        row = indices[(index < stop).select(index, position)]
+        safe_row = ((row >= 0) & (row < pool_rows)).select(row, fx.Int32(0))
+        rows = [
+            fx.Int32(fx.gpu.shuffle_idx(safe_row, item, 32))
+            for item in range_constexpr(8)
+        ]
         descriptor = make_tensor_gather_descriptor(
             global_ptr=pool, lds_memref=tile, row_indices=rows,
             row_width=width, tensor_dim0=width, tensor_dim1=pool_rows,
