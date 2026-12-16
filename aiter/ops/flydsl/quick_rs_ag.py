@@ -26,7 +26,7 @@ and one object's calls must run one after another: on one stream, or ordered
 across streams by events. Two at once would share the colour array and the
 inbox regions.
 Construction is a collective too: it exchanges IPC handles over *group*, which
-must not be an NCCL group. So is the first load of each kernel: the ranks vote 
+must not be an NCCL group. So is the first load of each kernel: the ranks vote
 on it over *group*.
 """
 
@@ -285,8 +285,8 @@ class FlyQuickRsAg:
         See ``FlyQuickAllReduce._load_checked``.
 
         The first load of a kernel is a vote over the group. A compile or
-        load can fail on one rank alone, and that rank's peers would then 
-        wait in their launch forever, so every rank raises together. Every 
+        load can fail on one rank alone, and that rank's peers would then
+        wait in their launch forever, so every rank raises together. Every
         rank reaches the first load of a kernel at the same call."""
         launch = spec["launch"]
         hints = self._hints.get(spec["tag"])
@@ -386,7 +386,7 @@ class FlyQuickRsAg:
         on this rank, so that a later call can be captured in a graph. With
         *halo*, the reduce-scatter's halo variant too; with *stacked*, the
         segment-major all-gather; without *reduce_scatter*, the all-gathers
-        only. RAW has the all-gathers only. A collective: the first load of 
+        only. RAW has the all-gathers only. A collective: the first load of
         each kernel is voted (``_load_checked``)."""
         levels = (self.level,) if levels is None else tuple(levels)
         stream = fx.Stream(torch.cuda.current_stream(self._device_index))

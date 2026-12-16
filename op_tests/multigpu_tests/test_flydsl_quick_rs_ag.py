@@ -42,6 +42,14 @@ Every case runs on every rank of a spawn, and each rank grades its own output:
   synchronization between them and
   rank 0 late on every call, each on a fresh input and into its own output.
   A slot overwritten while a peer still reads it shows as a wrong answer.
+* ``gridcap`` -- the calls of ``seq`` (rs, halo rs, ag, stacked ag, RAW ag)
+  on an engine of one block (``grid_cap=1``), which runs every tile of a call,
+  hundreds of Lamport rounds, in that block: the pipelined reduce-scatter at
+  every TP, with partial and whole last tiles, and the inbox regions wrapping
+  many times in one launch. A different rank is late on each round, with no
+  synchronization between calls. Every output must equal, bit for bit, the
+  same call on the default engine: the wire bits do not depend on which
+  block runs a tile.
 * ``stress`` (extended) -- ``--stress-iters`` calls per level drawn at
   random from rs, halo rs, ag, stacked ag and RAW ag, the same draw on every
   rank, on a small and a prefill shape. A GEMM on a side stream keeps
@@ -131,6 +139,9 @@ HALO_ROWS = 5
 # Segments of the stacked all-gather.
 STACK_N = 3
 SEQ_ITERS = 20
+# gridcap: a partial last tile at every TP, and a whole one (but with a halo).
+GRIDCAP_SHAPES = (SHAPES[0], SHAPES[-1])
+GRIDCAP_ROUNDS = 2
 SEQ_PATTERN = ("rs", "rs", "ag", "ag", "raw", "ag", "rs", "raw", "raw", "ag")
 LATE_CYCLES = 200_000
 SPAWN_TIMEOUT_S = 1200
@@ -172,27 +183,29 @@ def _inputs(tp, rows, hidden, seed, device, integer=False):
     """Every rank's input, the same on every rank."""
     out = []
     for r in range(tp):
-        g = torch.Generator().manual_seed(seed * 131 + r)
+        g = torch.Generator(device=device).manual_seed(seed * 131 + r)
         if integer:
-            x = torch.randint(-8, 9, (rows, hidden), generator=g).to(torch.float32)
+            x = torch.randint(-8, 9, (rows, hidden), generator=g, device=device)
         else:
-            x = torch.randn((rows, hidden), generator=g)
-        out.append(x.to(torch.bfloat16).to(device))
+            x = torch.randn((rows, hidden), generator=g, device=device)
+        out.append(x.to(torch.bfloat16))
     return out
 
 
 def _raw_inputs(tp, rows, cols, seed, device, dtype):
     """Every rank's ``[rows, cols]`` *dtype* input, all ones (the inbox
     sentinel) in about a third of its elements and in every seventh row."""
-    g = torch.Generator(device="cpu").manual_seed(seed)
+    g = torch.Generator(device=device).manual_seed(seed)
     info = torch.iinfo(dtype)
     xs = []
     for _ in range(tp):
-        x = torch.randint(info.min, info.max, (rows, cols), generator=g, dtype=dtype)
-        ones = torch.rand((rows, cols), generator=g) < 0.33
+        x = torch.randint(
+            info.min, info.max, (rows, cols), generator=g, dtype=dtype, device=device
+        )
+        ones = torch.rand((rows, cols), generator=g, device=device) < 0.33
         x[ones] = -1 if info.min < 0 else info.max
         x[::7] = -1 if info.min < 0 else info.max
-        xs.append(x.to(device))
+        xs.append(x)
     return xs
 
 
@@ -238,10 +251,10 @@ def _halo_rows_match(alls, rows, h):
     for r, o in enumerate(bits):
         if r == 0:
             # rows [rows, rows + h): the first h rows rank 1 owns.
-            ok &= torch.equal(o[rows:rows + h], bits[1][h:2 * h])
+            ok &= torch.equal(o[rows : rows + h], bits[1][h : 2 * h])
         else:
             prev = bits[r - 1]
-            prev_own_tail = prev[rows - h:rows] if r == 1 else prev[rows:rows + h]
+            prev_own_tail = prev[rows - h : rows] if r == 1 else prev[rows : rows + h]
             ok &= torch.equal(o[:h], prev_own_tail)
     return bool(ok)
 
@@ -291,6 +304,48 @@ def _large_stacked(m, group, *, rank, tp, device):
     return dict(case="large", level="RAW", shape=(LARGE_N, seg), err=0.0, ok=ok)
 
 
+def _grid_cap(eng, m, group, *, level, rank, tp, device):
+    """Bit mismatches, per shape of ``GRIDCAP_SHAPES``, of the ``gridcap``
+    case's calls on a one-block engine against the same calls on *eng*."""
+    bad = []
+    with m.FlyQuickRsAg(
+        group, eng.max_bytes, level=level, device=device, grid_cap=1
+    ) as one:
+        assert one.grid == 1
+        for rows, hidden in GRIDCAP_SHAPES:
+            lo, hi = rank * rows, (rank + 1) * rows
+            h = min(HALO_ROWS, rows)
+            outs = ([], [])
+            for rnd in range(GRIDCAP_ROUNDS):
+                seed = 3000 + rows + hidden + rnd
+                xs = _inputs(tp, rows * tp, hidden, seed, device)
+                xr = _raw_inputs(tp, rows * tp, hidden // 2, seed, device, torch.int32)
+                shard = xs[rank][lo:hi].contiguous()
+                stk = torch.stack([xs[(rank + j) % tp][lo:hi] for j in range(STACK_N)])
+                raw = xr[rank][lo:hi].contiguous()
+                for e, (engine, got) in enumerate(zip((eng, one), outs)):
+                    late = rank == (rnd + e) % tp
+                    calls = (
+                        (engine.reduce_scatter, (xs[rank],), {}),
+                        (engine.reduce_scatter, (xs[rank],), {"halo_rows": h}),
+                        (engine.all_gather, (shard,), {}),
+                        (engine.all_gather, (stk,), {}),
+                        (engine.all_gather, (raw,), {"level": m.RAW}),
+                    )
+                    for fn, args, kw in calls:
+                        if late:
+                            torch.cuda._sleep(LATE_CYCLES)
+                        got.append(fn(*args, **kw))
+            torch.cuda.synchronize()
+            bad.append(
+                sum(
+                    int((a.view(torch.uint8) != b.view(torch.uint8)).sum())
+                    for a, b in zip(*outs)
+                )
+            )
+    return bad
+
+
 def _stress(eng, m, *, rank, tp, iters, rows, hidden, device, seed, log):
     """Bit mismatches of *iters* random calls against each call's first
     output; see ``stress`` in the module docstring."""
@@ -305,8 +360,12 @@ def _stress(eng, m, *, rank, tp, iters, rows, hidden, device, seed, log):
     ]
     calls = {
         "rs": [lambda o, x=x: eng.reduce_scatter(x[rank], o) for x in xs],
-        "halo": [lambda o, x=x: eng.reduce_scatter(x[rank], o, halo_rows=h) for x in xs],
-        "ag": [lambda o, x=x: eng.all_gather(x[rank][lo:hi].contiguous(), o) for x in xs],
+        "halo": [
+            lambda o, x=x: eng.reduce_scatter(x[rank], o, halo_rows=h) for x in xs
+        ],
+        "ag": [
+            lambda o, x=x: eng.all_gather(x[rank][lo:hi].contiguous(), o) for x in xs
+        ],
         "stacked": [
             lambda o, i=i: eng.all_gather(
                 torch.stack(
@@ -328,7 +387,9 @@ def _stress(eng, m, *, rank, tp, iters, rows, hidden, device, seed, log):
         "stacked": ((STACK_N, rows * tp, hidden), torch.bfloat16),
         "raw": ((rows * tp, hidden // 2), torch.int32),
     }
-    outs = {k: torch.empty(sh, dtype=dt, device=device) for k, (sh, dt) in shapes.items()}
+    outs = {
+        k: torch.empty(sh, dtype=dt, device=device) for k, (sh, dt) in shapes.items()
+    }
     # Each call's answer, unstressed.
     refs = {k: [] for k in calls}
     for k, fns in calls.items():
@@ -368,7 +429,9 @@ def _verify_worker(*, rank, tp, init_method, cases):
     import sys
 
     faulthandler.enable()
-    faulthandler.dump_traceback_later(int(os.environ.get("RSAG_DUMP_S", "240")), repeat=True)
+    faulthandler.dump_traceback_later(
+        int(os.environ.get("RSAG_DUMP_S", "240")), repeat=True
+    )
 
     def _log(msg):
         print(f"[rank{rank}] {msg}", file=sys.stderr, flush=True)
@@ -413,36 +476,56 @@ def _verify_worker(*, rank, tp, init_method, cases):
                 ok = False
             except (ValueError, RuntimeError) as e:
                 ok = ("max_bytes" if rank == 0 else "peer ranks") in str(e)
-            rows_out.append(dict(case="refused", level="-", shape=(0, 0), err=0.0, ok=ok))
+            rows_out.append(
+                dict(case="refused", level="-", shape=(0, 0), err=0.0, ok=ok)
+            )
         if "RAW" in cases["levels"] and cases["regular"]:
             eng = next(iter(engines.values()))
             for rows, hidden in cases["shapes"]:
                 _log(f"RAW {rows}x{hidden}")
                 lo, hi = rank * rows, (rank + 1) * rows
                 # As many bytes per row as the bf16 cases.
-                xs = _raw_inputs(tp, rows * tp, hidden // 2, rows + hidden, device, torch.int32)
+                xs = _raw_inputs(
+                    tp, rows * tp, hidden // 2, rows + hidden, device, torch.int32
+                )
                 out = eng.all_gather(xs[rank][lo:hi].contiguous(), level=m.RAW)
                 torch.cuda.synchronize()
-                want = torch.cat([x[r * rows:(r + 1) * rows] for r, x in enumerate(xs)])
+                want = torch.cat(
+                    [x[r * rows : (r + 1) * rows] for r, x in enumerate(xs)]
+                )
                 ok = _same_on_all_ranks(out) and torch.equal(out, want)
-                rows_out.append(dict(case="raw", level="RAW", shape=(rows, hidden), err=0.0, ok=ok))
+                rows_out.append(
+                    dict(case="raw", level="RAW", shape=(rows, hidden), err=0.0, ok=ok)
+                )
                 # Stacked bytes.
                 sets = [
-                    _raw_inputs(tp, rows * tp, 2 * hidden, 9000 + rows + i, device, torch.uint8)
+                    _raw_inputs(
+                        tp, rows * tp, 2 * hidden, 9000 + rows + i, device, torch.uint8
+                    )
                     for i in range(STACK_N)
                 ]
-                mine = torch.stack([sets[i][rank][lo:hi] for i in range(STACK_N)]).contiguous()
+                mine = torch.stack(
+                    [sets[i][rank][lo:hi] for i in range(STACK_N)]
+                ).contiguous()
                 out = eng.all_gather(mine, level=m.RAW)
                 torch.cuda.synchronize()
                 want = torch.stack(
                     [
-                        torch.cat([sets[i][r][r * rows:(r + 1) * rows] for r in range(tp)])
+                        torch.cat(
+                            [sets[i][r][r * rows : (r + 1) * rows] for r in range(tp)]
+                        )
                         for i in range(STACK_N)
                     ]
                 )
                 ok = _same_on_all_ranks(out) and torch.equal(out, want)
                 rows_out.append(
-                    dict(case="raw_stacked", level="RAW", shape=(rows, hidden), err=0.0, ok=ok)
+                    dict(
+                        case="raw_stacked",
+                        level="RAW",
+                        shape=(rows, hidden),
+                        err=0.0,
+                        ok=ok,
+                    )
                 )
 
         stress_runs = engines.items() if cases["stress"] else ()
@@ -450,12 +533,25 @@ def _verify_worker(*, rank, tp, init_method, cases):
             for rows, hidden in STRESS_SHAPES:
                 _log(f"stress {name} {rows}x{hidden}")
                 bad = _stress(
-                    eng, m, rank=rank, tp=tp, iters=cases["stress"], rows=rows,
-                    hidden=hidden, device=device, seed=rows + hidden, log=_log,
+                    eng,
+                    m,
+                    rank=rank,
+                    tp=tp,
+                    iters=cases["stress"],
+                    rows=rows,
+                    hidden=hidden,
+                    device=device,
+                    seed=rows + hidden,
+                    log=_log,
                 )
                 rows_out.append(
-                    dict(case="stress", level=name, shape=(rows, hidden), err=float(bad),
-                         ok=bad == 0)
+                    dict(
+                        case="stress",
+                        level=name,
+                        shape=(rows, hidden),
+                        err=float(bad),
+                        ok=bad == 0,
+                    )
                 )
         for name, eng in engines.items() if cases["regular"] else ():
             tol = TOLERANCE[name]
@@ -476,7 +572,9 @@ def _verify_worker(*, rank, tp, init_method, cases):
                 else:
                     err = _rel_l2(out, want)
                     ok = err <= tol
-                rows_out.append(dict(case="rs", level=name, shape=(rows, hidden), err=err, ok=ok))
+                rows_out.append(
+                    dict(case="rs", level=name, shape=(rows, hidden), err=err, ok=ok)
+                )
 
                 # rs_int
                 if name == "FP":
@@ -485,15 +583,22 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     torch.cuda.synchronize()
                     want = sum(x.float() for x in xi)[lo:hi].to(torch.bfloat16)
                     rows_out.append(
-                        dict(case="rs_int", level=name, shape=(rows, hidden), err=0.0,
-                             ok=torch.equal(out, want))
+                        dict(
+                            case="rs_int",
+                            level=name,
+                            shape=(rows, hidden),
+                            err=0.0,
+                            ok=torch.equal(out, want),
+                        )
                     )
 
                 # ag
                 shard = xs[rank][lo:hi].contiguous()
                 out = eng.all_gather(shard)
                 torch.cuda.synchronize()
-                want = torch.cat([x[r * rows:(r + 1) * rows] for r, x in enumerate(xs)])
+                want = torch.cat(
+                    [x[r * rows : (r + 1) * rows] for r, x in enumerate(xs)]
+                )
                 same = _same_on_all_ranks(out)
                 if name == "FP":
                     ok = torch.equal(out, want)
@@ -502,18 +607,31 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     err = _rel_l2(out, want)
                     ok = err <= tol
                 rows_out.append(
-                    dict(case="ag", level=name, shape=(rows, hidden), err=err, ok=ok and same)
+                    dict(
+                        case="ag",
+                        level=name,
+                        shape=(rows, hidden),
+                        err=err,
+                        ok=ok and same,
+                    )
                 )
 
                 # stacked: n segments per rank, gathered segment-major.
                 # Rank r's segment i is rows [r*rows, (r+1)*rows) of input set i.
-                sets = [_inputs(tp, full_rows, hidden, 5000 + rows + i, device) for i in range(STACK_N)]
-                mine = torch.stack([sets[i][rank][lo:hi] for i in range(STACK_N)]).contiguous()
+                sets = [
+                    _inputs(tp, full_rows, hidden, 5000 + rows + i, device)
+                    for i in range(STACK_N)
+                ]
+                mine = torch.stack(
+                    [sets[i][rank][lo:hi] for i in range(STACK_N)]
+                ).contiguous()
                 out = eng.all_gather(mine)
                 torch.cuda.synchronize()
                 want = torch.stack(
                     [
-                        torch.cat([sets[i][r][r * rows:(r + 1) * rows] for r in range(tp)])
+                        torch.cat(
+                            [sets[i][r][r * rows : (r + 1) * rows] for r in range(tp)]
+                        )
                         for i in range(STACK_N)
                     ]
                 )
@@ -525,7 +643,13 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     err = _rel_l2(out, want)
                     ok = err <= tol
                 rows_out.append(
-                    dict(case="stacked", level=name, shape=(rows, hidden), err=err, ok=ok and same)
+                    dict(
+                        case="stacked",
+                        level=name,
+                        shape=(rows, hidden),
+                        err=err,
+                        ok=ok and same,
+                    )
                 )
 
                 # halo
@@ -543,7 +667,15 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     ok &= torch.equal(own, out_n)
                 else:
                     ok &= err <= tol
-                rows_out.append(dict(case="halo", level=name, shape=(rows, hidden), err=err, ok=bool(ok)))
+                rows_out.append(
+                    dict(
+                        case="halo",
+                        level=name,
+                        shape=(rows, hidden),
+                        err=err,
+                        ok=bool(ok),
+                    )
+                )
 
                 # nan
                 xn = [_with_nans(x, r) for r, x in enumerate(xs)]
@@ -551,8 +683,12 @@ def _verify_worker(*, rank, tp, init_method, cases):
                 ag = eng.all_gather(xn[rank][lo:hi].contiguous())
                 out_h = eng.reduce_scatter(xn[rank], halo_rows=h)
                 torch.cuda.synchronize()
-                ok_rs, err_rs = _matches_but_nans(out, _sum_rank_order(xn)[lo:hi], name, tol)
-                want = torch.cat([x[r * rows:(r + 1) * rows] for r, x in enumerate(xn)])
+                ok_rs, err_rs = _matches_but_nans(
+                    out, _sum_rank_order(xn)[lo:hi], name, tol
+                )
+                want = torch.cat(
+                    [x[r * rows : (r + 1) * rows] for r, x in enumerate(xn)]
+                )
                 ok_ag, err_ag = _matches_but_nans(ag, want, name, tol)
                 # Collectives first: a rank must not skip one another enters.
                 same = _same_on_all_ranks(ag.view(torch.uint8))
@@ -561,9 +697,17 @@ def _verify_worker(*, rank, tp, init_method, cases):
                 halo_ok = _halo_rows_match(alls, rows, h)
                 ok = ok_rs and ok_ag and same and halo_ok
                 if not ok:
-                    _log(f"nan {name} {rows}x{hidden}: rs {ok_rs} ag {ok_ag} same {same} halo {halo_ok}")
+                    _log(
+                        f"nan {name} {rows}x{hidden}: rs {ok_rs} ag {ok_ag} same {same} halo {halo_ok}"
+                    )
                 rows_out.append(
-                    dict(case="nan", level=name, shape=(rows, hidden), err=max(err_rs, err_ag), ok=ok)
+                    dict(
+                        case="nan",
+                        level=name,
+                        shape=(rows, hidden),
+                        err=max(err_rs, err_ag),
+                        ok=ok,
+                    )
                 )
 
                 # staged
@@ -583,7 +727,11 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     and torch.equal(out_o, rs_plain)
                     and torch.equal(ag_s, ag_plain)
                 )
-                rows_out.append(dict(case="staged", level=name, shape=(rows, hidden), err=0.0, ok=ok))
+                rows_out.append(
+                    dict(
+                        case="staged", level=name, shape=(rows, hidden), err=0.0, ok=ok
+                    )
+                )
 
             # seq: back to back, rank 0 late on every call.
             rows, hidden = cases["shapes"][-1]
@@ -594,7 +742,9 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     seed = 1000 + it * 17 + j
                     lo, hi = rank * rows, (rank + 1) * rows
                     if op == "raw":
-                        xr = _raw_inputs(tp, full_rows, hidden // 2, seed, device, torch.int32)
+                        xr = _raw_inputs(
+                            tp, full_rows, hidden // 2, seed, device, torch.int32
+                        )
                     else:
                         xs = _inputs(tp, full_rows, hidden, seed, device)
                     if rank == 0:
@@ -602,8 +752,15 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     if op == "raw":
                         raws.append(
                             (
-                                eng.all_gather(xr[rank][lo:hi].contiguous(), level=m.RAW),
-                                torch.cat([x[r * rows:(r + 1) * rows] for r, x in enumerate(xr)]),
+                                eng.all_gather(
+                                    xr[rank][lo:hi].contiguous(), level=m.RAW
+                                ),
+                                torch.cat(
+                                    [
+                                        x[r * rows : (r + 1) * rows]
+                                        for r, x in enumerate(xr)
+                                    ]
+                                ),
                             )
                         )
                     elif op == "rs":
@@ -612,7 +769,9 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     else:
                         outs.append(eng.all_gather(xs[rank][lo:hi].contiguous()))
                         wants.append(
-                            torch.cat([x[r * rows:(r + 1) * rows] for r, x in enumerate(xs)])
+                            torch.cat(
+                                [x[r * rows : (r + 1) * rows] for r, x in enumerate(xs)]
+                            )
                         )
             torch.cuda.synchronize()
             worst = max(_rel_l2(o, w) for o, w in zip(outs, wants))
@@ -623,7 +782,25 @@ def _verify_worker(*, rank, tp, init_method, cases):
             else:
                 ok = worst <= tol
             ok = ok and all(torch.equal(o, w) for o, w in raws)
-            rows_out.append(dict(case="seq", level=name, shape=(rows, hidden), err=worst, ok=ok))
+            rows_out.append(
+                dict(case="seq", level=name, shape=(rows, hidden), err=worst, ok=ok)
+            )
+
+            # gridcap: the same calls on one block, bit for bit.
+            _log(f"gridcap {name}")
+            bad = _grid_cap(
+                eng, m, gloo, level=level_of[name], rank=rank, tp=tp, device=device
+            )
+            for (rows, hidden), b in zip(GRIDCAP_SHAPES, bad):
+                rows_out.append(
+                    {
+                        "case": "gridcap",
+                        "level": name,
+                        "shape": (rows, hidden),
+                        "err": float(b),
+                        "ok": b == 0,
+                    }
+                )
         for eng in engines.values():
             eng.close()
     finally:
@@ -784,7 +961,9 @@ def _bench_worker(
                 outs[f"fly_{lv}"] = o
             if raw_eng is not None:
                 o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
-                thunks["fly_RAW"] = lambda o=o: raw_eng.all_gather(shard, o, level=m.RAW)
+                thunks["fly_RAW"] = lambda o=o: raw_eng.all_gather(
+                    shard, o, level=m.RAW
+                )
                 outs["fly_RAW"] = o
         else:
             mid = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
@@ -869,7 +1048,9 @@ def _bench_rows(per_rank, tp, gfx):
                 out[f"{name} {field}"] = v
             out[f"{name} GB/s"] = moved / got["us"] / 1e3
             if "eager_us" in row["res"][name]:
-                out[f"{name} eager us"] = max(r[i]["res"][name]["eager_us"] for r in per_rank)
+                out[f"{name} eager us"] = max(
+                    r[i]["res"][name]["eager_us"] for r in per_rank
+                )
             if name == "rccl":
                 base = got["us"]
             else:
@@ -920,7 +1101,11 @@ def _bench(args, tps, link):
             candidates=names,
             title=f"FlyQuickRsAg {op}",
             geomean=[f"{n} vs rccl" for n in names if n != "rccl"]
-            + [f"{n} vs car" for n in names if "car" in names and n not in ("rccl", "car")],
+            + [
+                f"{n} vs car"
+                for n in names
+                if "car" in names and n not in ("rccl", "car")
+            ],
         )
     for title, df in tables:
         aiter.logger.info("%s (markdown):\n%s", title, fab.to_markdown(df))
@@ -991,7 +1176,9 @@ def _verify(args, tps):
             err = max(r[i]["err"] for r in per_rank)
             failed += not ok
             shape = f"{row['shape'][0]}x{row['shape'][1]}"
-            print(f"| {row['case']} | {row['level']} | {shape} | {err:.4g} | {'yes' if ok else '**NO**'} |")
+            print(
+                f"| {row['case']} | {row['level']} | {shape} | {err:.4g} | {'yes' if ok else '**NO**'} |"
+            )
     print(f"\n{failed} failed")
     raise SystemExit(1 if failed else 0)
 
@@ -1027,9 +1214,7 @@ def main():
         choices=OPERATIONS,
         help="bench: the operations to time. Default every one.",
     )
-    ap.add_argument(
-        "--eager", action="store_true", help="bench: also time eager calls"
-    )
+    ap.add_argument("--eager", action="store_true", help="bench: also time eager calls")
     ap.add_argument(
         "--no-car",
         action="store_true",
@@ -1041,7 +1226,9 @@ def main():
         action="store_true",
         help="verify: add the stress and large cases to the run",
     )
-    ap.add_argument("--stress", action="store_true", help="verify: run the stress case only")
+    ap.add_argument(
+        "--stress", action="store_true", help="verify: run the stress case only"
+    )
     ap.add_argument(
         "--large",
         action="store_true",

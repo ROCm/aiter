@@ -2,7 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Host-side checks on the FlyDSL Lamport reduce-scatter and all-gather
 (``kernels/comm/quick_rs_ag_mesh.py``) that need no GPU: which kernels the
-builder accepts.
+builder accepts, which kernels a call launches and construction compiles, and
+the vote on the first load of a kernel.
 
 Run with ``pytest op_tests/flydsl_tests/test_flydsl_quick_rs_ag_host.py``.
 """
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import pytest
 
+from aiter.ops.flydsl import quick_rs_ag as F
 from aiter.ops.flydsl.kernels.comm import quick_rs_ag_mesh as K
 from aiter.ops.flydsl.kernels.comm.shared_codec import GROUP
 
@@ -65,3 +67,104 @@ def test_supported_checks_world_arch_and_link(monkeypatch, world, arch, link, ex
     monkeypatch.setattr(F, "resolve_link", lambda link_=None: link)
     assert F.FlyQuickRsAg.supported(world) is expect
     assert FlyDSLQuickRsAg.supported(world) is expect
+
+
+# ---- which kernels a call takes ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tiles, grid, pipelined",
+    [(1, 1, False), (2, 1, True), (512, 512, False), (513, 512, True)],
+)
+def test_rs_prefetch_is_quantized_and_more_tiles_than_blocks(tiles, grid, pipelined):
+    """The pipelined reduce-scatter runs only where it can hide a quantize
+    behind a block's next tile: a quantized level with more tiles than
+    blocks. The exact codec never takes it."""
+    assert not F._rs_prefetch("bf16", tiles, grid)
+    for codec in K.RS_CODECS:
+        if codec != "bf16":
+            assert F._rs_prefetch(codec, tiles, grid) is pipelined
+
+
+@pytest.mark.parametrize("level", [F.FP, F.INT8, F.INT6, F.INT4])
+def test_compile_builds_every_reduce_scatter_a_call_picks(level):
+    """``compile`` builds every kernel a call at its level can launch, so no
+    call compiles inside a graph capture: both reduce-scatters of a quantized
+    level, with and without a halo, and both all-gathers."""
+    codec = F.LEVEL_CODECS[level]
+    built = set(
+        F.FlyQuickRsAg._compile_variants(
+            (level,), halo=True, stacked=True, reduce_scatter=True
+        )
+    )
+    for tiles in (1, 512, 513):
+        for halo in (False, True):
+            assert F._rs_variant(codec, tiles, 512, halo) in built
+    assert {("ag", codec, False, stk, False) for stk in (False, True)} <= built
+    gathers = F.FlyQuickRsAg._compile_variants(
+        (level,), halo=True, stacked=True, reduce_scatter=False
+    )
+    assert {v for v in gathers} == {v for v in built if v[0] == "ag"}
+
+
+def test_raw_compiles_all_gathers_only():
+    built = F.FlyQuickRsAg._compile_variants(
+        (F.RAW,), halo=True, stacked=True, reduce_scatter=True
+    )
+    assert built == [
+        ("ag", "raw", False, False, False),
+        ("ag", "raw", False, True, False),
+    ]
+
+
+# ---- the vote on a kernel's first load -------------------------------------------
+
+_SPEC = {"launch": object(), "tag": "rs_int4"}
+_HINTS = {"waves_per_eu": 2}
+
+
+def _engine(monkeypatch, *, fail=None, peers_ok=True):
+    """An engine on the CPU whose loads succeed unless *fail* is given, and
+    whose peers vote *peers_ok*. Returns it and the votes it cast."""
+    eng = object.__new__(F.FlyQuickRsAg)
+    eng._hints = {}
+    eng.group = None
+    eng.grid, eng.block, eng._cu_count = 1, 256, 1
+    votes = []
+
+    def _all_reduce(t, op=None, group=None):
+        votes.append(int(t.item()))
+        if not peers_ok:
+            t.zero_()
+
+    def _load(*_, **__):
+        if fail is not None:
+            raise fail
+        return dict(_HINTS)
+
+    monkeypatch.setattr(F.dist, "all_reduce", _all_reduce)
+    monkeypatch.setattr(F, "load_resident", _load)
+    monkeypatch.setattr(F, "check_launch_outside_capture", lambda *_, **__: None)
+    monkeypatch.setattr(F, "kernel_symbol", lambda _: "quick_rs_ag_rs_int4")
+    return eng, votes
+
+
+def test_first_load_is_voted_once(monkeypatch):
+    eng, votes = _engine(monkeypatch)
+    assert eng._load_checked(_SPEC, ()) == _HINTS
+    assert eng._load_checked(_SPEC, ()) == _HINTS
+    assert votes == [1]
+
+
+def test_a_load_that_fails_on_one_rank_raises_on_every_rank(monkeypatch):
+    """A compile or load that fails on one rank alone would leave its peers
+    waiting in their launch: the failing rank raises its own error, and its
+    peers raise too."""
+    eng, votes = _engine(monkeypatch, fail=OSError("no space left on device"))
+    with pytest.raises(OSError, match="no space left"):
+        eng._load_checked(_SPEC, ())
+    assert votes == [0]
+    eng, votes = _engine(monkeypatch, peers_ok=False)
+    with pytest.raises(RuntimeError, match="on a peer rank"):
+        eng._load_checked(_SPEC, ())
+    assert votes == [1] and eng._hints == {}

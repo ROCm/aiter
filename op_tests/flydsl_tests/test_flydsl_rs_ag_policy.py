@@ -16,6 +16,7 @@ import torch
 from aiter.dist.device_communicators import flydsl_backends as B
 from aiter.ops.flydsl import allreduce_policy as AP
 from aiter.ops.flydsl import rs_ag_policy as P
+from aiter.ops.flydsl.collectives_shared_policy import MAX_PAYLOAD_BYTES
 from aiter.ops.flydsl.rs_ag_policy import RsAgOp, Window
 
 _ENV = (
@@ -170,13 +171,14 @@ def test_split_dim(shape, dim, expect):
     assert B._split_dim(torch.empty(shape), dim) == expect
 
 
-def _backend(world, windows):
+def _backend(world, windows, max_bytes=MAX_PAYLOAD_BYTES):
     """A served backend on the CPU, without an engine."""
     b = object.__new__(B.FlyDSLQuickRsAg)
     b.disabled = False
     b.engine = None
     b.policy = None
     b.world_size = world
+    b.max_bytes = max_bytes
     b.device = torch.device("cpu")
     b.windows = windows
     return b
@@ -246,6 +248,21 @@ def test_gates_decline_when_disabled_or_missing():
     assert not b.should_fly_ag(x.to(torch.int16), 0)  # no raw window
     b.disabled = True
     assert not b.should_fly_rs(x, 0)
+
+
+def test_gates_decline_past_max_bytes():
+    """An open window has no upper end, but the engine refuses a call past
+    its max_bytes, on every rank: the gates send that call to the fallback."""
+    x = torch.empty((64, 512), dtype=torch.bfloat16)  # 64 KiB
+    shard, raw = x[:16], torch.empty((16, 256), dtype=torch.int32)
+    b = _backend(4, {op: _OPEN for op in RsAgOp}, max_bytes=64 << 10)
+    assert b.should_fly_rs(x, 0)
+    assert b.should_fly_ag(shard, 0)  # 64 KiB gathered
+    assert b.should_fly_ag(raw, 0)
+    b.max_bytes -= 16
+    assert not b.should_fly_rs(x, 0)
+    assert not b.should_fly_ag(shard, 0)
+    assert not b.should_fly_ag(raw, 0)
 
 
 @pytest.mark.parametrize(
@@ -357,6 +374,51 @@ def test_direct_raises_with_a_peer_that_refused_or_differs(_gfx950_xgmi, monkeyp
     _direct_vote(monkeypatch, peers=lambda d: (d + 1, d))
     with pytest.raises(ValueError, match="differ across ranks"):
         _direct()._agree_direct(None, 2, "INT4", 1 << 20)
+
+
+@pytest.mark.parametrize("level", ["FP", "INT8", "INT6", "INT4"])
+def test_direct_setup_compiles_every_kernel_a_call_takes(
+    _gfx950_xgmi, monkeypatch, level
+):
+    """Set up directly, any call may be the first inside a graph capture, so
+    construction compiles every kernel a row-block call can launch: the
+    reduce-scatters of its level, with and without a halo, and the plain and
+    stacked all-gathers of every level ``all_gather`` takes."""
+    F = B.quick_rs_ag
+    variants = F.FlyQuickRsAg._compile_variants
+    built = set()
+
+    class _Fly:
+        device = torch.device("cpu")
+        inbox_bytes = 0
+
+        def __init__(self, group, max_bytes, level, device=None):
+            self.level = level
+
+        def compile(self, levels, *, halo=False, stacked=False, reduce_scatter=True):
+            built.update(
+                variants(
+                    levels, halo=halo, stacked=stacked, reduce_scatter=reduce_scatter
+                )
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(F, "FlyQuickRsAg", _Fly)
+    monkeypatch.setattr(B.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(B, "all_ranks_agree", lambda ok, group: ok)
+    _direct_vote(monkeypatch)
+    b = B.FlyDSLQuickRsAg(None, level=level, max_bytes=1 << 20)
+    assert not b.disabled
+    codec = F.LEVEL_CODECS[getattr(F, level)]
+    for tiles in (1, 1 << 20):
+        for halo in (False, True):
+            assert F._rs_variant(codec, tiles, 512, halo) in built
+    for name in B._GATHER_LEVELS:
+        c = F.LEVEL_CODECS[getattr(F, name)]
+        assert {("ag", c, False, stk, False) for stk in (False, True)} <= built
+    assert {v[1] for v in built if v[0] == "rs"} == {codec}
 
 
 def test_max_bytes_needs_a_level():
