@@ -2726,7 +2726,10 @@ def _flash_attn_forward(
     def _can_impl_fmha_fwd_hd128_bf16_opus():
         # Symmetric D_QK == D_V in {64, 128}: one kernel template, only the head dim
         # differs. The sliding window exists at D=128 only, and not with a sink.
-        if not int(os.getenv("AITER_ENABLE_FMHA_OPUS", "0")):
+        # Only the measured gfx950 preference opts in automatically.
+        # Explicit 0 still disables symmetric OPUS.
+        default = "1" if preferred == "opus" else "0"
+        if not int(os.getenv("AITER_ENABLE_FMHA_OPUS", default)):
             return False
         if hdim_q != hdim_v or hdim_q not in (64, 128):
             return False
@@ -2826,15 +2829,8 @@ def _flash_attn_forward(
                 and any(t.requires_grad for t in (q, k, v))
             ):
                 preferred = "flydsl"
-            if preferred == "opus" and not can_impl_fmha_fwd_bf16_opus():
-                # D128 OPUS is opt-in. Preserve v3 for causal and cross
-                # attention and use the pipelined Dense kernel for long prefill.
-                if hdim_q == 128 and (
-                    causal or seqlen_q != seqlen_k or seqlen_q % 256 or return_lse
-                ):
-                    preferred = "asm"
-                else:
-                    preferred = "flydsl"
+            if preferred == "opus" and int(os.getenv("AITER_DISABLE_FMHA_OPUS", "0")):
+                preferred = "flydsl"
         elif q.dtype == torch.float8_e4m3fn:
             preferred = _gfx950_fp8_fwd_backend(
                 seqlen_q,
@@ -2911,7 +2907,7 @@ def _flash_attn_forward(
         )
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif preferred == "opus" or (preferred is None and can_impl_fmha_fwd_bf16_opus()):
+    elif preferred in (None, "opus") and can_impl_fmha_fwd_bf16_opus():
         # OPUS gfx950 dense forward (shared entry point; dispatches symmetric D=64/128
         # vs D_QK=192/D_V=128 in C++ by head dim). The S_dmask/rng slots stay unused
         # placeholders (the gate guarantees no dropout mask).
@@ -3807,8 +3803,8 @@ def flash_attn_func(
     On gfx950 with FlyDSL installed, dense attention selects OPUS, ASM v3 or
     FlyDSL by shape for either value of ENABLE_CK. ENABLE_CK=0 retains the
     Triton-style dropout scores and empty-KV LSE. Symmetric BF16 OPUS
-    requires AITER_ENABLE_FMHA_OPUS=1 and a matching shape. Dense FlyDSL
-    is the default for scaled E4M3 inference.
+    is enabled on measured fast paths unless AITER_ENABLE_FMHA_OPUS=0.
+    Dense FlyDSL is the default for scaled E4M3 inference.
 
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in KV with fewer heads
     than Q. Note that the number of heads in Q must be divisible by the number of heads in KV.

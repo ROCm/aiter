@@ -1296,13 +1296,15 @@ def check_dense_routing():
     """Check actual launch boundaries without compiling a kernel per shape."""
     from aiter.ops.flydsl import fmha_kernels as fm
 
-    # Sq, Sk, Hq, Dqk, Dv, causal, symmetric OPUS opt-in, expected backend.
+    # Sq, Sk, Hq, Dqk, Dv, causal, OPUS env override, expected backend.
     bf16 = [
         (512, 512, 16, 64, 64, False, "1", "dense"),
         (2048, 2048, 16, 128, 128, True, "1", "dense"),
         (2049, 2049, 16, 128, 128, True, "1", "opus"),
-        (2049, 2049, 16, 128, 128, True, None, "asm"),
-        (4096, 4096, 16, 128, 128, False, None, "dense"),
+        (2049, 2049, 16, 128, 128, True, None, "opus"),
+        (2049, 2049, 16, 128, 128, True, "0", "dense"),
+        (4096, 4096, 16, 128, 128, False, None, "opus"),
+        (4096, 4096, 16, 128, 128, False, "0", "dense"),
         (4096, 4096, 16, 128, 128, False, "1", "opus"),
         (6144, 6144, 16, 128, 128, True, "1", "asm"),
         (3071, 3071, 16, 192, 128, False, None, "asm"),
