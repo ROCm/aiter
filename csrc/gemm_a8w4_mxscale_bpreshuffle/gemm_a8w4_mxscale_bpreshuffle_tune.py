@@ -24,8 +24,9 @@ iterations first and then only the N fastest of each shape at --iters:
 Check the result with --run_config <tuned.csv> (the production op on every
 shape) and op_tests/tuning_tests/test_config_shape_collision.py.
 
---combo fp4,fp8 tunes gemm_a4w8_mxfp8 instead (fp4 A x fp8 B, the
-a4w8_mxscale_bpreshuffle table, AITER_CONFIG_GEMM_A4W8_MXSCALE_BPRESHUFFLE):
+--combo fp4,fp8 tunes gemm_a4w8_mxfp8 instead (fp4 A x fp8 B, read through
+AITER_CONFIG_GEMM_A4W8_MXSCALE_BPRESHUFFLE). No a4w8 table ships yet, so -i and
+-o have no default and must be given (--list needs only -i):
 
     python3 csrc/gemm_a8w4_mxscale_bpreshuffle/gemm_a8w4_mxscale_bpreshuffle_tune.py \\
         --combo fp4,fp8 -i <untuned.csv> -o <a4w8 tuned.csv>
@@ -49,8 +50,6 @@ UNTUNED_FILE = (
     "aiter/configs/model_configs/dsv41_a8w4_mxscale_bpreshuffle_untuned_gemm.csv"
 )
 A8W4, A4W8 = ("fp8", "fp4"), ("fp4", "fp8")
-A4W8_TUNED_FILE = "aiter/configs/a4w8_mxscale_bpreshuffle_tuned_gemm.csv"
-A4W8_UNTUNED_FILE = "aiter/configs/a4w8_mxscale_bpreshuffle_untuned_gemm.csv"
 GEMM_KEYS = ["x", "weight_shuffle", "x_scale", "w_scale", "out"]
 REF_ARGS = (["x_deq", "w_deq"], dtypes.bf16)
 
@@ -372,10 +371,22 @@ class GemmA4W8MxscaleBpreshuffleTuner(GemmA8W4MxscaleBpreshuffleTuner):
     RUN = staticmethod(run_gemm_flydsl_a4w8)
     ARG_DEFAULTS: ClassVar[dict[str, Any]] = {
         **GemmA8W4MxscaleBpreshuffleTuner.ARG_DEFAULTS,
-        "tune_file": A4W8_TUNED_FILE,
-        "untune_file": A4W8_UNTUNED_FILE,
+        "tune_file": "",
+        "untune_file": "",
         "config_env_name": "AITER_CONFIG_GEMM_A4W8_MXSCALE_BPRESHUFFLE",
     }
+
+    def parse_args(self):
+        args = super().parse_args()
+        missing = ["-i <untuned.csv>"] if not args.untune_file else []
+        if not args.tune_file and not args.list:
+            missing.append("-o <tuned.csv>")
+        if missing:
+            self.parser.error(
+                "--combo fp4,fp8 has no default a4w8 table yet; pass "
+                + " and ".join(missing)
+            )
+        return args
 
 
 if __name__ == "__main__":

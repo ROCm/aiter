@@ -9,8 +9,9 @@
 # gfx950: the FlyDSL mxscale preshuffle GEMM (flydsl_mxpsh_*_F8_F4_*); its own
 # tuned CSV (a8w4_mxscale_bpreshuffle_tuned_gemm) selects the kernelName, misses
 # use the FlyDSL heuristic tile. gemm_a4w8_mxfp8 is the same GEMM with an fp4 A
-# and an fp8 B (flydsl_mxpsh_*_F4_F8_*, a4w8_mxscale_bpreshuffle_tuned_gemm),
-# gfx950 only. Both take the DeepGEMM layouts nt / nn / tn / tt and plain or
+# and an fp8 B (flydsl_mxpsh_*_F4_F8_*), gfx950 only; no a4w8 tuned table ships
+# yet, so it takes the heuristic tile unless AITER_CONFIG_GEMM_A4W8_MXSCALE_BPRESHUFFLE
+# names one. Both take the DeepGEMM layouts nt / nn / tn / tt and plain or
 # preshuffled activation scales; prepare_a8w4_weight / prepare_a4w8_weight bring
 # a weight into the one layout the kernel reads, once at load.
 
@@ -533,8 +534,9 @@ def gemm_a4w8_mxfp8(
     B^T with e8m0 block scales, the FlyDSL mxscale preshuffle GEMM on an fp4 A and
     an fp8 B. Everything else is gemm_a8w4_mxfp8's gfx950 path: ``layout``,
     ``a_scale_preshuffled``, ``out`` / ``dtype``, N % 32 == 0, and a
-    ``flydsl_mxpsh_*_F4_F8_*`` ``kernelName`` or the gfx950 row of
-    a4w8_mxscale_bpreshuffle_tuned_gemm, else the FlyDSL heuristic. A ``t``
+    ``flydsl_mxpsh_*_F4_F8_*`` ``kernelName`` or the gfx950 row of the table
+    AITER_CONFIG_GEMM_A4W8_MXSCALE_BPRESHUFFLE names (none ships yet), else the
+    FlyDSL heuristic. A ``t``
     layout's A is [K, M/2], two codes a byte along M (low nibble first); it is
     repacked along K on every call, measured +21-24 us a call on MI350X (e.g.
     4.4 -> 25.7 us at 64x512x1024): latency-bound callers should pass a K-major
