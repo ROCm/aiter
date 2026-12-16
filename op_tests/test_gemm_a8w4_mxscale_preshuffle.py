@@ -788,7 +788,7 @@ def dsv41_shapes():
 
 def tuned_shapes():
     """The (M, N, K) of this GPU's rows in gemm_a8w4_mxfp8's tuned table (the
-    merged table: 1738 DeepSeek-V4.1 rows on a gfx950 with 256 CUs); opt-in with
+    merged table: 1454 DeepSeek-V4.1 rows on a gfx950 with 256 CUs); opt-in with
     -op_shapes tuned, as the whole table takes far longer than a CI file's budget."""
     from aiter.jit.core import AITER_CONFIGS
     from aiter.jit.utils.chip_info import get_cu_num
