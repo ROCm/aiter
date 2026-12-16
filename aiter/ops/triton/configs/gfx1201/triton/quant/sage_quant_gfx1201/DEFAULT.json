@@ -1,0 +1,13 @@
+{
+    "colstats": {
+        "ROWS": 256,
+        "num_warps": 8
+    },
+    "ksum": {
+        "num_warps": 4
+    },
+    "quant": {
+        "KB": 4,
+        "num_warps": 8
+    }
+}
