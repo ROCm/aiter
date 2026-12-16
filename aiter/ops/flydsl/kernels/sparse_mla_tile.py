@@ -1,0 +1,128 @@
+"""Wave32 WMMA two-source sparse attention over groups of sixteen heads."""
+
+from functools import cache
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl.expr import range_constexpr
+from flydsl.expr.typing import T
+
+
+def _registers(vector, size, dtype):
+    result = fx.make_rmem_tensor(size, dtype)
+    result.store(vector)
+    return result
+
+
+def _pair(buffer, offset):
+    first = fx.add_offset(fx.get_iter(buffer), offset).load(T.vec(8, T.bf16))
+    second = fx.add_offset(fx.get_iter(buffer), offset + 16).load(T.vec(8, T.bf16))
+    return _registers(first.shuffle(second, list(range(16))), 16, fx.BFloat16)
+
+
+@cache
+def build_tiled_sparse_mla(device, width, heads, waves):
+    """Share a tile of KV rows across the heads assigned to the workgroup."""
+    pitch = width + 8
+    elements = pitch * 32
+    chunks = width // 16
+
+    @fx.struct
+    class Scratch:
+        values: fx.Array[fx.BFloat16, elements, 16]
+        valid: fx.Array[fx.Int32, 32 * waves, 16]
+
+    @flyc.kernel
+    def sparse_mla_tile(
+        query: fx.Tensor, prefix: fx.Tensor, prefix_ids: fx.Tensor,
+        prefix_ptr: fx.Tensor, extend: fx.Tensor, extend_ids: fx.Tensor,
+        extend_ptr: fx.Tensor, sink: fx.Tensor, output: fx.Tensor, scale: fx.Float32,
+    ):
+        token = fx.block_idx.x
+        thread = fx.thread_idx.x
+        lane = thread % 32
+        half = lane // 16
+        head = (fx.block_idx.y * waves + thread // 32) * 16 + lane % 16
+        shared = fx.SharedAllocator().allocate(Scratch)
+        tile = shared.values.peek().view(fx.make_layout(elements, 1))
+        flags = shared.valid.peek().view(fx.make_layout(32 * waves, 1))
+        atom = fx.make_mma_atom(fx.rocdl.WMMA(16, 16, 32, fx.BFloat16, fx.Float32))
+        base = (token * heads + head) * width + half * 8
+        results = [fx.Vector.filled(8, 0.0, fx.Float32).ir_value() for chunk in range_constexpr(chunks)]
+        results += [sink[head].ir_value(), fx.Float32(1.0).ir_value()]
+        for source in range_constexpr(2):
+            pool = (prefix, extend)[source]
+            indices = (prefix_ids, extend_ids)[source]
+            pointers = (prefix_ptr, extend_ptr)[source]
+            start = pointers[token]
+            stop = pointers[token + 1]
+            for position, state in range(start, stop, fx.Int32(32), init=results):
+                offset = fx.Int32(position) + lane
+                slot = indices[(offset < stop).select(offset, start)]
+                live = (offset < stop) & (slot >= 0)
+                safe = live.select(slot, fx.Int32(0))
+                fx.gpu.barrier()
+                flags[thread] = live.select(fx.Int32(1), fx.Int32(0))
+                for item in range_constexpr(width // (8 * waves)):
+                    column = (item * waves + thread // 32) * 8
+                    pointer = fx.add_offset(fx.get_iter(pool), fx.Int64(safe) * width + fx.Int64(column))
+                    values = pointer.load(T.vec(8, T.bf16))
+                    values = live.select(values, fx.Vector.filled(8, 0.0, fx.BFloat16))
+                    fx.add_offset(fx.get_iter(tile), lane * pitch + column).store(values)
+                fx.gpu.barrier()
+                scores = [_registers(fx.Vector.filled(8, 0.0, fx.Float32), 8, fx.Float32) for block in range_constexpr(2)]
+                for step in range_constexpr(width // 32):
+                    queries = _pair(query, base + step * 32)
+                    for block in range_constexpr(2):
+                        keys = _pair(tile, (lane % 16 + 16 * block) * pitch + half * 8 + step * 32)
+                        fx.gemm(atom, scores[block], keys, queries, scores[block])
+                previous = fx.Float32(state[chunks])
+                peak = previous
+                logits = []
+                for block in range_constexpr(2):
+                    vector = scores[block].load()
+                    for item in range_constexpr(8):
+                        valid = flags[thread // 32 * 32 + block * 16 + half * 8 + item] != 0
+                        logit = valid.select(vector[item] * scale, fx.Float32(float('-inf')))
+                        logits.append(logit)
+                        peak = fx.maxnumf(peak, logit)
+                peak = fx.maxnumf(peak, peak.shuffle_xor(16, 32))
+                factor = fx.exp(previous - peak)
+                probabilities = []
+                total = fx.Float32(0.0)
+                for item in range_constexpr(16):
+                    weight = fx.exp(logits[item] - peak)
+                    total = total + weight
+                    probabilities.append(weight.to(fx.BFloat16))
+                total = total + total.shuffle_xor(16, 32) + factor * fx.Float32(state[chunks + 1])
+                weights = _registers(fx.Vector.from_elements(probabilities, fx.BFloat16), 16, fx.BFloat16)
+                updated = []
+                for chunk in range_constexpr(chunks):
+                    transposed = []
+                    for block in range_constexpr(2):
+                        address = (block * 16 + half * 8 + lane % 8) * pitch + chunk * 16 + (lane % 16 // 8) * 8
+                        pointer = fx.to_llvm_ptr(fx.add_offset(fx.get_iter(tile), address))
+                        transposed.append(fx.Vector(fx.rocdl.ds_load_tr16_b128(T.vec(8, T.bf16), pointer)))
+                    values = _registers(transposed[0].shuffle(transposed[1], list(range(16))), 16, fx.BFloat16)
+                    accum = _registers(fx.Vector(state[chunk]) * factor, 8, fx.Float32)
+                    fx.gemm(atom, accum, values, weights, accum)
+                    updated.append(accum.load().ir_value())
+                results = yield updated + [peak.ir_value(), total.ir_value()]
+        inverse = fx.Float32(1.0) / fx.Float32(results[chunks + 1])
+        for chunk in range_constexpr(chunks):
+            normalized = fx.Vector(results[chunk]) * inverse
+            fx.add_offset(fx.get_iter(output), base + chunk * 16).store(normalized.to(fx.BFloat16))
+
+    @flyc.jit
+    def launch(
+        query: fx.Tensor, prefix: fx.Tensor, prefix_ids: fx.Tensor,
+        prefix_ptr: fx.Tensor, extend: fx.Tensor, extend_ids: fx.Tensor,
+        extend_ptr: fx.Tensor, sink: fx.Tensor, output: fx.Tensor,
+        scale: fx.Float32, tokens: fx.Int32, stream: fx.Stream,
+    ):
+        sparse_mla_tile(
+            query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
+            sink, output, scale,
+        ).launch(grid=(tokens, heads // (16 * waves), 1), block=(32 * waves, 1, 1), stream=stream)
+
+    return launch

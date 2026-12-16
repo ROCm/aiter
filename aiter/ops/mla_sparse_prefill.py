@@ -822,6 +822,16 @@ def _mla_sparse_prefill_native(
         with torch.cuda.device(q.device):
             if out is None:
                 out = torch.empty_like(q)
+            if q.size(0) > 32 and q.size(1) % 64 == 0:
+                from .flydsl.kernels.sparse_mla_tile import build_tiled_sparse_mla
+
+                _run_compiled(
+                    build_tiled_sparse_mla(q.device.index, q.size(2), q.size(1), 4),
+                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
+                    kv_indices_extend, kv_indptr_extend, attn_sink, out,
+                    float(softmax_scale), q.size(0), current_stream_arg(q.device),
+                )
+                return out
             splits = 1
             if num_kv_splits is None and q.size(2) % 256 == 0 and q.size(0) <= 32:
                 splits = 32 if q.size(0) == 1 else (16 if q.size(0) <= 8 else 4)
