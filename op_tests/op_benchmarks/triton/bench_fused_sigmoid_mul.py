@@ -41,6 +41,8 @@ _ARRAYS = {"fused": 3, "eager": 5, "two_launch": 5}
 _GATE_WIDTH = 4096
 # Kimi-K3 at TP8: the gate is a 1536-wide slice of the 3648-wide merged q_a|kv_a|gate row.
 _STRIDED_WIDTH, _STRIDED_ROW = 1536, 3648
+# Muse Spark attention-output gate: 32 heads x 64, the width the gfx1250 TDM path takes.
+_MUSE_GATE_WIDTH = 2048
 _DECODE_TOKENS = (1, 2, 4, 8, 16, 32, 64, 128)
 _PREFILL_TOKENS = (1166, 4096, 8192, 16384)
 
@@ -54,7 +56,12 @@ def get_benchmark_shapes(args):
         tokens += _DECODE_TOKENS
     if args.sweep in ("prefill", "all"):
         tokens += _PREFILL_TOKENS
-    width = _STRIDED_WIDTH if args.layout == "strided" else _GATE_WIDTH
+    if args.rms_group_size:
+        width = _MUSE_GATE_WIDTH
+    elif args.layout == "strided":
+        width = _STRIDED_WIDTH
+    else:
+        width = _GATE_WIDTH
     return [(n, width) for n in tokens]
 
 

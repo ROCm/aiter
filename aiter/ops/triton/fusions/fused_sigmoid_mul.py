@@ -21,6 +21,9 @@ _LOGGER = AiterTritonLogger()
 
 __all__ = ["fused_sigmoid_mul"]
 
+# Both archs run the gfx1250 Gluon kernel and read its config tree.
+_GLUON_SUPPORTED_ARCHS = ("gfx1250", "gfx1250-strict")
+
 
 def _is_row_strided_2d(t: torch.Tensor) -> bool:
     return t.dim() == 2 and t.stride(1) == 1 and t.stride(0) >= t.shape[1]
@@ -82,9 +85,11 @@ def fused_sigmoid_mul(
             and x.dtype == torch.bfloat16
             and x.shape[1] == 2048
             and not torch.compiler.is_compiling()
-            and get_arch() == "gfx1250"
+            and get_arch() in _GLUON_SUPPORTED_ARCHS
         ):
-            path = resolve_config_dir("fusions", "FUSED_SIGMOID_MUL", backend="gluon")
+            path = resolve_config_dir(
+                "fusions", "FUSED_SIGMOID_MUL", backend="gluon", arch="gfx1250"
+            )
             tdm = dict(load_config_json(f"{path}/DEFAULT.json", required=True))
             if x.shape[0] >= tdm.pop("MIN_ROWS") and all(
                 t.data_ptr() % 16 == 0 and t.stride(0) % 8 == 0 for t in (x, gate, out)
