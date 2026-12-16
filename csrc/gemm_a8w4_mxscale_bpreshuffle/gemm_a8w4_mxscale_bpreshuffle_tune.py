@@ -7,14 +7,16 @@ shuffle_weight(., (16, 16)) fp4 B and shuffle_scale'd 1x32 e8m0 scales. Every
 (fp8, fp4) catalog candidate that fits the shape is timed, as the mxfp8 tuner
 times its mxpsh pipeline; the fastest lands in the a8w4_mxscale_bpreshuffle
 table (gfx, cu_num, M, N, K -> libtype, kernelId, splitK, us, kernelName, ...),
-which gemm_a8w4_mxfp8 reads. With no -i / -o both are the DeepSeek-V4.1 table
-(model_configs/dsv41_a8w4_mxscale_bpreshuffle_tuned_gemm.csv), whose (M, N, K)
-are the shape list: --all re-times every row of this GPU, and new shapes go in
-a separate -i file (columns M,N,K):
+which gemm_a8w4_mxfp8 reads. As for the mxfp8 tuner, -o defaults to the
+DeepSeek-V4.1 table (model_configs/dsv41_a8w4_mxscale_bpreshuffle_tuned_gemm.csv)
+and -i to the header-only aiter/configs/a8w4_mxscale_bpreshuffle_untuned_gemm.csv
+(columns M,N,K); new shapes go in an -i file of their own. To re-time the shapes
+already tuned, name the tuned table as -i too and pass --all (every row of this GPU):
 
-    python3 csrc/gemm_a8w4_mxscale_bpreshuffle/gemm_a8w4_mxscale_bpreshuffle_tune.py --all
     python3 csrc/gemm_a8w4_mxscale_bpreshuffle/gemm_a8w4_mxscale_bpreshuffle_tune.py \\
-        -i <untuned.csv> -o <tuned.csv>
+        -i <untuned.csv>
+    python3 csrc/gemm_a8w4_mxscale_bpreshuffle/gemm_a8w4_mxscale_bpreshuffle_tune.py \\
+        -i aiter/configs/model_configs/dsv41_a8w4_mxscale_bpreshuffle_tuned_gemm.csv --all
 
 --list prints the candidates and the kernels to compile per shape and exits;
 it needs no GPU. --wpe / --xcd keep only those waves_per_eu / XCD-swizzle
@@ -48,7 +50,7 @@ from aiter.utility.base_tuner import GemmCommonTuner
 from aiter.utility.mp_tuner import mp_tuner
 
 TUNED_FILE = "aiter/configs/model_configs/dsv41_a8w4_mxscale_bpreshuffle_tuned_gemm.csv"
-UNTUNED_FILE = TUNED_FILE  # its (M, N, K) are the shape list
+UNTUNED_FILE = "aiter/configs/a8w4_mxscale_bpreshuffle_untuned_gemm.csv"
 A8W4, A4W8 = ("fp8", "fp4"), ("fp4", "fp8")
 GEMM_KEYS = ["x", "weight_shuffle", "x_scale", "w_scale", "out"]
 REF_ARGS = (["x_deq", "w_deq"], dtypes.bf16)

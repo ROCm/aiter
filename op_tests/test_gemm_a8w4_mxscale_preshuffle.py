@@ -14,6 +14,15 @@ criterion follow op_tests/test_gemm_a8w8_mxfp8_bpreshuffle.py: an fp32 reference
 over the quantized operands, checkAllclose at its default rtol / atol, and no
 element may miss.
 
+The public ops' gfx950 dispatch is checked on the GPU too:
+- test_tuned_dispatch pins small a8w4 / a4w8 tuned tables: a row's kernelName runs
+  with the split count it names (an explicit splitk must agree), and a shape with
+  no row, or a row whose tile cannot run the shape, takes the heuristic tile;
+- test_gemm_mxscale_layout's every layout / scale case is bitwise equal to nt with
+  preshuffled scales, i.e. it runs the nt kernel on the nt operands;
+- test_rejected_inputs: calls the gfx950 path refuses before any launch;
+- test_catalog_ids: a8w4 kernel ids follow every older combo's, a4w8's follow a8w4's.
+
 Usage:
     python3 op_tests/test_gemm_a8w4_mxscale_preshuffle.py
     python3 op_tests/test_gemm_a8w4_mxscale_preshuffle.py -s 32,4608,5120
@@ -22,7 +31,11 @@ Usage:
 """
 
 import argparse
+import contextlib
 import itertools
+import os
+import re
+import tempfile
 
 import pandas as pd
 import torch
@@ -101,6 +114,27 @@ DSV41_DENSE_NK = [
     (32768, 1280),
 ]
 DSV41_M = [1, 32, 256]
+# test_tuned_dispatch's pinned tuned rows, (M, N, K) -> kernelName. Each runnable row
+# names a tile the heuristic does not pick, so running it shows the table was read;
+# the a8w4 (32, 5120, 2304) row splits K = 2304 seven ways, which it cannot.
+PINNED_ROWS = {
+    "a8w4": {
+        (32, 4608, 5120): "flydsl_mxpsh_32x64x128_F8_F4_B16_w0_x0_sk2",
+        (32, 5120, 2304): "flydsl_mxpsh_32x512x256_F8_F4_B16_w0_x0_sk7",
+    },
+    "a4w8": {(64, 4608, 5120): "flydsl_mxpsh_64x64x256_F4_F8_B16_w0_x0_sk2"},
+}
+# The pinned rows' shapes and one shape per combo with no row.
+TUNED_DISPATCH_CASES = [
+    ("a8w4", 32, 4608, 5120),
+    ("a8w4", 32, 5120, 2304),
+    ("a8w4", 77, 4608, 5120),
+    ("a4w8", 64, 4608, 5120),
+    ("a4w8", 77, 512, 1024),
+]
+TUNED_HEADER = (
+    "gfx,cu_num,M,N,K,libtype,kernelId,splitK,us,kernelName,tflops,bw,errRatio"
+)
 
 
 def calc_diff(x, y):
@@ -144,6 +178,16 @@ def a4w8_operands(m, n, k):
 
 
 OPERANDS = {"a8w4": a8w4_operands, "a4w8": a4w8_operands}
+
+
+def op_args(xq, x_scale, wq, w_scale):
+    """The public op's operands: shuffle_weight'd B and shuffle_scale'd scales."""
+    return (
+        xq,
+        shuffle_weight(wq, layout=(16, 16)),
+        shuffle_scale(x_scale.view(dtypes.fp8_e8m0)),
+        shuffle_scale(w_scale.view(dtypes.fp8_e8m0)),
+    )
 
 
 def _deq(q):
@@ -411,6 +455,9 @@ def test_gemm_mxscale_layout(m, n, k, combo, layout, scale):
     err = checkAllclose(ref, got.float(), msg=f"{msg}: ")
     assert err == 0, f"{msg}: {err:.2%} off the fp32 reference"
     assert got.shape == (m, n)
+    b_nt, b_scale_nt = prepare(wq, w_scale.view(dtypes.fp8_e8m0), "nt")
+    nt = gemm(xq, b_nt, shuffle_scale(x_scale.view(dtypes.fp8_e8m0)), b_scale_nt)
+    assert torch.equal(got, nt), f"{msg}: differs from nt, so it ran another path"
     a_bytes, b_bytes = (m * k // 2, n * k) if a_fp4 else (m * k, n * k // 2)
     nbytes = a_bytes + b_bytes + m * n * got.element_size()
     return {
@@ -420,6 +467,232 @@ def test_gemm_mxscale_layout(m, n, k, combo, layout, scale):
         "TB/s": round(nbytes / us / 1e6, 2),
         "err": err,
     }
+
+
+@contextlib.contextmanager
+def pinned_tuned_tables(rows=PINNED_ROWS):
+    """Point the a8w4 / a4w8 tuned lookups at tables holding only ``rows`` for this
+    GPU, and back at the shipped ones afterwards."""
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops import gemm_op_a8w4 as op
+
+    def clear():
+        AITER_CONFIGS.get_config_file.cache_clear()
+        op._load_mxscale_tuned.cache_clear()
+        op._mxscale_kernel_name_gfx950.cache_clear()
+
+    envs = {
+        combo: f"AITER_CONFIG_GEMM_{combo.upper()}_MXSCALE_BPRESHUFFLE"
+        for combo in rows
+    }
+    saved = {env: os.environ.get(env) for env in envs.values()}
+    with tempfile.TemporaryDirectory() as directory:
+        for combo, table in rows.items():
+            path = os.path.join(
+                directory, f"{combo}_mxscale_bpreshuffle_tuned_gemm.csv"
+            )
+            with open(path, "w") as f:
+                f.write(TUNED_HEADER + "\n")
+                for (m, n, k), name in table.items():
+                    sk = re.search(r"_sk(\d+)", name).group(1)
+                    f.write(
+                        f"{get_gfx_runtime()},{get_cu_num()},{m},{n},{k},flydsl,0,"
+                        f"{sk},0,{name},0,0,0\n"
+                    )
+            os.environ[envs[combo]] = path
+        clear()
+        try:
+            yield
+        finally:
+            for env, value in saved.items():
+                if value is None:
+                    os.environ.pop(env, None)
+                else:
+                    os.environ[env] = value
+            clear()
+
+
+@benchmark()
+def test_tuned_dispatch(combo, m, n, k):
+    """The public op with no kernelName under pinned_tuned_tables: a runnable row's
+    kernelName runs, with the split count the name carries (an explicit splitk
+    must agree with it); no row, or a row that cannot run the shape, runs the
+    heuristic tile."""
+    from aiter.ops import gemm_op_a8w4 as op
+    from aiter.ops.flydsl import mxscale_preshuffle_kernels as mk
+
+    a_fp4 = combo == "a4w8"
+    gemm = op.gemm_a4w8_mxfp8 if a_fp4 else op.gemm_a8w4_mxfp8
+    launch_params = mk.a4w8_launch_params if a_fp4 else mk.a8w4_launch_params
+    pick = mk.pick_a4w8_kernel_name_gfx950 if a_fp4 else mk.pick_a8w4_kernel_name_gfx950
+    row = PINNED_ROWS[combo].get((m, n, k))
+    tuned = row is not None and launch_params(row, m, n, k) is not None
+    want = row if tuned else pick(m, n, k)
+    assert not tuned or want != pick(m, n, k), f"{row} is the heuristic tile too"
+    name = op._mxscale_kernel_name_gfx950(combo, m, n, k)
+    msg = f"{combo} M={m} N={n} K={k}"
+    assert name == want, f"{msg}: dispatched {name}, expected {want}"
+    split_k = launch_params(name, m, n, k)[-1]
+
+    torch.manual_seed(SEED)
+    xq, x_scale, wq, w_scale = OPERANDS[combo](m, n, k)
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    args = op_args(xq, x_scale, wq, w_scale)
+    got, us = run_perftest(gemm, *args)
+    err = checkAllclose(ref, got.float(), msg=f"{msg}: ")
+    assert err == 0, f"{msg}: {err:.2%} off the fp32 reference"
+    assert torch.equal(gemm(*args, splitk=split_k), got)
+    try:
+        gemm(*args, splitk=split_k + 1)
+    except ValueError as e:
+        assert "disagrees" in str(e), f"{msg}: {e}"
+    else:
+        raise AssertionError(f"{msg}: splitk={split_k + 1} ran against {name}")
+    a_bytes, b_bytes = (m * k // 2, n * k) if a_fp4 else (m * k, n * k // 2)
+    return {
+        "gfx": get_gfx_runtime(),
+        "source": "tuned" if tuned else "heuristic",
+        "kernel": name,
+        "splitK": split_k,
+        "us": round(us, 2),
+        "TFLOPS": round(2 * m * n * k / us / 1e6, 1),
+        "TB/s": round((a_bytes + b_bytes + m * n * 2) / us / 1e6, 2),
+        "err": err,
+    }
+
+
+def test_rejected_inputs(m=64, n=512, k=1024):
+    """Calls the gfx950 path must refuse before any launch: the kernels read raw
+    addresses and bytes, so a wrong shape, dtype, device, kernel or split would
+    otherwise run on the wrong data."""
+    from aiter.ops import gemm_op_a8w4 as op
+
+    torch.manual_seed(SEED)
+    xq, x_scale, wq, w_scale = a8w4_operands(m, n, k)
+    a8 = op_args(xq, x_scale, wq, w_scale)
+    a4 = op_args(*a4w8_operands(m, n, k))
+    g8, g4 = op.gemm_a8w4_mxfp8, op.gemm_a4w8_mxfp8
+    b, sa, sb = a8[1:]
+    bf16 = dtypes.bf16
+    cases = [
+        (
+            "a_preshuffle=True",
+            lambda: g8(*a8, a_preshuffle=True),
+            NotImplementedError,
+            "row-major A",
+        ),
+        ("N % 32", lambda: g8(xq, b[: n - 16], sa, sb), NotImplementedError, r"N % 32"),
+        (
+            "fp32 output",
+            lambda: g8(*a8, dtype=torch.float32),
+            NotImplementedError,
+            "dtype",
+        ),
+        (
+            "out shape",
+            lambda: g8(*a8, out=torch.empty(m // 2, n, dtype=bf16)),
+            ValueError,
+            "out must be",
+        ),
+        (
+            "a4w8 kernelName",
+            lambda: g8(*a8, kernelName=PINNED_ROWS["a4w8"][(64, 4608, 5120)]),
+            ValueError,
+            "not an a8w4",
+        ),
+        (
+            "splitk vs kernelName",
+            lambda: g8(
+                *a8, kernelName="flydsl_mxpsh_32x64x128_F8_F4_B16_w0_x0_sk1", splitk=2
+            ),
+            ValueError,
+            "disagrees",
+        ),
+        (
+            "int8 A",
+            lambda: g8(xq.view(torch.int8), b, sa, sb),
+            ValueError,
+            "A must be fp8",
+        ),
+        ("short a_scale", lambda: g8(xq, b, sa[:16], sb), ValueError, "a_scale holds"),
+        (
+            "plain ScaleA shape",
+            lambda: g8(
+                xq,
+                b,
+                x_scale.view(dtypes.fp8_e8m0)[:, :-1],
+                sb,
+                a_scale_preshuffled=False,
+            ),
+            ValueError,
+            "plain ScaleA",
+        ),
+        ("layout", lambda: g8(*a8, layout="NT"), ValueError, "layout"),
+        (
+            "a4w8 N % 32",
+            lambda: g4(a4[0], torch.empty(n + 16, k, dtype=dtypes.fp8), *a4[2:]),
+            NotImplementedError,
+            r"N%32",
+        ),
+        ("a4w8 fp8 A", lambda: g4(xq, *a4[1:]), ValueError, "A must be fp4"),
+        # The dispatcher reports an extra positional argument as a RuntimeError.
+        (
+            "a4w8 positional kernelName",
+            lambda: g4(*a4, bf16, "x"),
+            (TypeError, RuntimeError),
+            "positional",
+        ),
+    ]
+    if xq.is_cuda:  # a host out next to a device A
+        cases.append(
+            (
+                "out device",
+                lambda: g8(*a8, out=torch.empty(m, n, dtype=bf16, device="cpu")),
+                ValueError,
+                "out is on",
+            )
+        )
+    for label, call, exc, match in cases:
+        try:
+            call()
+        except exc as e:
+            assert re.search(match, str(e)), f"{label}: raised {e!r}"
+            continue
+        raise AssertionError(f"{label}: not rejected")
+    assert g8(xq[:0], b, sa, sb).shape == (0, n)
+    aiter.logger.info("gfx950 a8w4 / a4w8: %d invalid calls rejected", len(cases))
+
+
+def test_catalog_ids():
+    """The combos appended to the mxpsh catalog are numbered after every older
+    base entry, a8w4 then a4w8, so the kernel ids tuned CSVs record keep their
+    meaning; neither has an _fsk / _pf variant."""
+    from aiter.ops.flydsl.gemm_tune import flydsl_gemm_mxscale_preshuffle_common as cat
+
+    base = {i: ki for i, ki in cat.kernels_list.items() if i < cat.KERNEL_ID_BASE_8WAVE}
+    ids = {
+        combo: [i for i, ki in base.items() if (ki.a_dtype, ki.b_dtype) == dts]
+        for combo, dts in COMBO_DTYPES.items()
+    }
+    appended = set(cat._APPENDED_COMBOS)
+    older = [i for i, ki in base.items() if (ki.a_dtype, ki.b_dtype) not in appended]
+    assert ids["a8w4"] and min(ids["a8w4"]) > max(older), "a8w4 ids interleave"
+    assert ids["a4w8"] and min(ids["a4w8"]) > max(ids["a8w4"]), "a4w8 ids interleave"
+    assert max(base) == max(ids["a4w8"]), "a4w8 is the last appended combo"
+    for combo, dts in COMBO_DTYPES.items():
+        every = [
+            ki for ki in cat.kernels_list.values() if (ki.a_dtype, ki.b_dtype) == dts
+        ]
+        assert len(every) == len(ids[combo]), f"{combo} has an _fsk / _pf variant"
+    aiter.logger.info(
+        "catalog ids: older <= %d < a8w4 %d-%d < a4w8 %d-%d",
+        max(older),
+        min(ids["a8w4"]),
+        max(ids["a8w4"]),
+        min(ids["a4w8"]),
+        max(ids["a4w8"]),
+    )
 
 
 def dsv41_shapes():
@@ -564,6 +837,11 @@ def main():
         ]
     )
     aiter.logger.info("layout summary (markdown):\n%s", _markdown(df))
+    with pinned_tuned_tables():
+        df = pd.DataFrame([test_tuned_dispatch(*case) for case in TUNED_DISPATCH_CASES])
+    aiter.logger.info("tuned dispatch summary (markdown):\n%s", _markdown(df))
+    test_rejected_inputs()
+    test_catalog_ids()
 
 
 if __name__ == "__main__":
