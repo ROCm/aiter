@@ -15,6 +15,7 @@ rows of another machine never reach this machine's lookups: each machine convert
 own. `tuned_table` lays them over the shipped tables as legacy does.
 """
 
+import contextlib
 import csv
 import hashlib
 import io
@@ -30,6 +31,8 @@ CONVERTED = POWER / "moev2"
 # Columns name (one of `NAMES`), source (relative to `POWER`), sha256, shape (the shape
 # key columns, space separated; empty when the files hold no power row).
 SOURCES = "sources.csv"
+# Held by the conversion into the directory (`convert`).
+LOCK = ".convert.lock"
 # The legacy tables a power table lays over: the main, FHMoE, stage-2 FP8 and
 # swiglu_limit tables, by the name legacy globs for.
 FHMOE = "tuned_fhmoe"
@@ -233,11 +236,33 @@ def convert(arch=None, cu_num=None) -> dict:
     (`convert.convert_table`)."""
     from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
-    from . import tuned
-
     arch = get_gfx_runtime() if arch is None else arch
     cu_num = get_cu_num() if cu_num is None else cu_num
     target = converted(arch, cu_num)
+    with _converting(target):
+        return _convert(target, arch, cu_num)
+
+
+@contextlib.contextmanager
+def _converting(target):
+    """Hold the conversion lock of `target` (across processes, released by the system
+    if its holder dies): the copies and SOURCES of one conversion are of the same
+    legacy files only if no other conversion publishes in between."""
+    import fcntl
+
+    target.mkdir(parents=True, exist_ok=True)
+    with open(target / LOCK, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _convert(target, arch, cu_num) -> dict:
+    """`convert` into `target`, its lock held."""
+    from . import tuned
+
     tuned.clear_cache()
     texts, sources, skipped = {}, [], {}
     for name in NAMES:
@@ -274,7 +299,6 @@ def convert(arch=None, cu_num=None) -> dict:
     )
     writer.writeheader()
     writer.writerows(sources)
-    target.mkdir(parents=True, exist_ok=True)
     writes = [(target / f"{name}.csv", text) for name, text in texts.items()]
     writes.append((target / SOURCES, out.getvalue()))
     staged = []

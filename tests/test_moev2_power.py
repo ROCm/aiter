@@ -414,6 +414,55 @@ def test_a_failed_convert_leaves_the_published_copy_whole(monkeypatch):
     assert tuned_table.stale() == ("power_configs/m_tuned_fmoe.csv (changed)",)
 
 
+def test_one_conversion_at_a_time_reads_and_publishes(monkeypatch):
+    """A conversion holds its directory's lock from reading the legacy files to
+    publishing SOURCES, so another (another tuner) cannot publish copies or SOURCES
+    in between: it waits, then converts the files as they are."""
+    import fcntl
+    import threading
+
+    _, blank = _rows()["blank"]
+    name = _write(power.POWER / "m_tuned_fmoe.csv", [_power_row(blank)])
+    new_token = blank["token"] + 7919
+    real = power._convert_name
+    converting, resume, order = threading.Event(), threading.Event(), []
+
+    def first_waits(*args):
+        who = threading.current_thread().name
+        order.append(f"{who} converts")
+        if who == "first":
+            converting.set()
+            assert resume.wait(30)
+        return real(*args)
+
+    def run():
+        power.convert(*_ARCH)
+        order.append(f"{threading.current_thread().name} published")
+
+    monkeypatch.setattr(power, "_convert_name", first_waits)
+    first = threading.Thread(target=run, name="first")
+    second = threading.Thread(target=run, name="second")
+    first.start()
+    try:
+        assert converting.wait(30)
+        lock = power.converted(*_ARCH) / power.LOCK
+        with open(lock, "a") as f, pytest.raises(BlockingIOError):
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Another tune writes the file; its conversion waits for the first's.
+        _write(name, [_power_row(blank), _power_row(blank, token=new_token)])
+        second.start()
+    finally:
+        resume.set()
+        first.join(60)
+        if second.is_alive():
+            second.join(60)
+    assert order.index("first published") < order.index("second converts")
+    assert order[-1] == "second published"
+    tuned.clear_cache()
+    assert tuned_table.stale() == ()
+    assert str(new_token) in (power.converted(*_ARCH) / "tuned_fmoe.csv").read_text()
+
+
 def test_convert_resolves_duplicate_power_rows_by_energy_whatever_aiter_select():
     """The tuner converts after a power tune whatever AITER_SELECT is; duplicate power
     rows resolve as legacy resolves them under AITER_SELECT=power: the source file keeps
