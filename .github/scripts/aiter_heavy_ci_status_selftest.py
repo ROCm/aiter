@@ -612,6 +612,58 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
         )
         self.assertEqual(len(api.requests), 1)
 
+    def test_status_write_compares_only_latest_status(self) -> None:
+        # A success overwritten by pending must be restored when the
+        # evaluator computes success again.
+        api = RequestAPI(
+            {
+                "commits/head/statuses?per_page=100": [
+                    {
+                        "context": status.CONTEXT,
+                        "state": "pending",
+                        "description": "Aiter heavy CI is running",
+                        "target_url": "https://example/run",
+                    },
+                    {
+                        "context": status.CONTEXT,
+                        "state": "success",
+                        "description": "Aiter heavy CI passed",
+                        "target_url": "https://example/run",
+                    },
+                ]
+            }
+        )
+        status.post_status(
+            api, "head", "success", "Aiter heavy CI passed", "https://example/run"
+        )
+        self.assertEqual(len(api.requests), 2)
+        self.assertEqual(api.requests[1][:2], ("statuses/head", "POST"))
+        self.assertEqual(api.requests[1][2]["state"], "success")
+
+    def test_status_write_ignores_other_contexts(self) -> None:
+        api = RequestAPI(
+            {
+                "commits/head/statuses?per_page=100": [
+                    {
+                        "context": "ci/other",
+                        "state": "success",
+                        "description": "Aiter heavy CI passed",
+                        "target_url": "https://example/run",
+                    },
+                    {
+                        "context": status.CONTEXT,
+                        "state": "success",
+                        "description": "Aiter heavy CI passed",
+                        "target_url": "https://example/run",
+                    },
+                ]
+            }
+        )
+        status.post_status(
+            api, "head", "success", "Aiter heavy CI passed", "https://example/run"
+        )
+        self.assertEqual(len(api.requests), 1)
+
     def test_workflow_run_resolution_uses_global_search_api(self) -> None:
         api = RequestAPI(
             {
