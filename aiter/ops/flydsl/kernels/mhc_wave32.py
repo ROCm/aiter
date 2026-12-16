@@ -37,14 +37,18 @@ def _block_sum(total, thread, partials):
 
 
 @cache
-def build_mhc(device, width, repeats, quantize, small_batch, splits):
+def build_mhc(device, width, repeats, quantize, fuse_post, splits):
     """Specialize the four-stream operator for a hidden width and output mode."""
     @fx.struct
     class Scratch:
         sums: fx.Array[fx.Float32, 8, 16]
 
     @flyc.kernel
-    def mhc_wmma(residual: fx.Tensor, packed: fx.Tensor, parts: fx.Tensor, rows: fx.Int32):
+    def mhc_wmma(
+        residual: fx.Tensor, packed: fx.Tensor, parts: fx.Tensor, rows: fx.Int32,
+        original: fx.Tensor, hidden: fx.Tensor, previous_post: fx.Tensor,
+        previous_comb: fx.Tensor,
+    ):
         lane = fx.thread_idx.x
         split = fx.block_idx.y
         row = fx.block_idx.x * 16 + lane % 16
@@ -57,9 +61,28 @@ def build_mhc(device, width, repeats, quantize, small_batch, splits):
             tile = split + fx.Int32(step) * splits
             source = tile % 4
             group = tile // 4
-            activation = _fragment(
-                residual, (safe_row * 4 + source) * width + group * 32 + half * 8, 16
-            )
+            column = group * 32 + half * 8
+            destination = (safe_row * 4 + source) * width + column
+            if const_expr(fuse_post):
+                inputs = []
+                for stream in range_constexpr(4):
+                    address = (safe_row * 4 + stream) * width + column
+                    inputs.append(_fragment(original, address, 16).load().to(fx.Float32))
+                value = _fragment(hidden, safe_row * width + column, 16).load().to(fx.Float32)
+                factor = fx.Vector.filled(16, previous_post[safe_row, source], fx.Float32)
+                mixed = fx.fma(value, factor, inputs[0] * previous_comb[safe_row, 0, source])
+                for stream in range_constexpr(1, 4):
+                    factor = fx.Vector.filled(16, previous_comb[safe_row, stream, source], fx.Float32)
+                    mixed = fx.fma(inputs[stream], factor, mixed)
+                rounded = [_rounded(mixed[item]).to(fx.BFloat16) for item in range_constexpr(16)]
+                activation = fx.make_rmem_tensor(16, fx.BFloat16)
+                activation.store(fx.Vector.from_elements(rounded, fx.BFloat16))
+                if row < rows:
+                    for segment in range_constexpr(2):
+                        pointer = fx.add_offset(fx.get_iter(residual), destination + segment * 16)
+                        pointer.store(fx.Vector.from_elements(rounded[segment * 8:segment * 8 + 8], fx.BFloat16))
+            else:
+                activation = _fragment(residual, destination, 16)
             offset = tile * 1536 + half * 128 + lane % 16 * 8
             accumulators = []
             for index in range_constexpr(2):
@@ -95,7 +118,7 @@ def build_mhc(device, width, repeats, quantize, small_batch, splits):
         low = (gate < 16).select(fx.Int32(1), fx.Int32(2))
         high_row = gate % 16
         low_row = (gate < 16).select(gate, gate % 8 + 8)
-        elements = (8 if width % 512 == 0 else 4) if small_batch else 1
+        elements = 8 if width % 512 == 0 else 4
         result = [fx.Float32(0.0).ir_value() for item in range_constexpr(elements)]
         for step, state in range(fx.Int32(0), fx.Int32(width // (64 * elements)), fx.Int32(1), init=result):
             index = (fx.Int32(step) * 256 + thread) * elements
@@ -228,10 +251,11 @@ def build_mhc(device, width, repeats, quantize, small_batch, splits):
         previous: fx.Tensor, weight: fx.Tensor, output: fx.Tensor, quant: fx.Tensor,
         scales: fx.Tensor, epsilon: fx.Float32, pre_eps: fx.Float32,
         sink_eps: fx.Float32, multiplier: fx.Float32, norm_eps: fx.Float32,
-        parts: fx.Tensor, rows: fx.Int32, stream: fx.Stream,
+        parts: fx.Tensor, rows: fx.Int32, original: fx.Tensor, hidden: fx.Tensor,
+        previous_post: fx.Tensor, previous_comb: fx.Tensor, stream: fx.Stream,
     ):
         if const_expr(splits > 0):
-            mhc_wmma(residual, packed, parts, rows).launch(
+            mhc_wmma(residual, packed, parts, rows, original, hidden, previous_post, previous_comb).launch(
                 grid=((rows + 15) // 16, splits, 1), block=(32, 1, 1), stream=stream
             )
         else:

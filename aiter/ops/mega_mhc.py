@@ -765,12 +765,18 @@ def mega_mhc(
             from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
             from .flydsl.mhc_post import try_post
 
-            if has_post and not try_post(
+            fuse_post = (
+                has_post and 16 < t <= 64 and h % 1024 == 0
+                and not any(torch._C._overlaps(residual_out, operand) for operand in (
+                    sublayer_out, post_layer_mix, comb_res_mix
+                ))
+            )
+            if has_post and not fuse_post and not try_post(
                 residual_out, sublayer_out, residual, post_layer_mix.view(t, 4, 1), comb_res_mix
             ):
                 raise ValueError("Unsupported mHC post layout")
             sums = hc_base.new_empty((t, 25))
-            splits = 32 if t > 16 else 0
+            splits = 128 if fuse_post else (32 if t > 16 else 0)
             parts = hc_base.new_empty((t, splits, 33)) if splits else sums
             gates = hc_base.new_empty((t, 4))
             matrix = hc_base.new_empty((t, 16))
@@ -780,11 +786,13 @@ def mega_mhc(
             quant = norm.new_empty((t, h), dtype=torch.float8_e4m3fn) if quantize else norm
             scales = norm.new_empty((t, h // 32), dtype=torch.uint8) if quantize else norm
             _run_compiled(
-                build_mhc(device.index, h, sinkhorn_repeat, quantize, t <= 64, splits), residual_out,
+                build_mhc(device.index, h, sinkhorn_repeat, quantize, fuse_post, splits), residual_out,
                 fn.view(torch.bfloat16), sums, hc_scale, hc_base, gates, matrix,
                 next_pre, pre_mix, norm_weight, norm, quant, scales, float(rms_eps),
                 float(hc_pre_eps), float(hc_sinkhorn_eps), float(hc_post_mult_value),
-                float(norm_eps), parts, t, current_stream_arg(device),
+                float(norm_eps), parts, t, residual, sublayer_out if fuse_post else norm,
+                post_layer_mix.view(t, 4) if fuse_post else gates,
+                comb_res_mix if fuse_post else matrix.view(t, 4, 4), current_stream_arg(device),
             )
             layer_input = (norm, quant, scales) if quantize else norm
             return residual_out, gates.unsqueeze(-1), matrix.view(t, 4, 4), layer_input, next_pre
