@@ -3176,29 +3176,38 @@ _M31_RING = (2, 4, 2, 4)
 _M31_SH_FIRST = {"head_uniform": True, "sh_g2_pre": True}
 # Per-bucket small-input knobs of MiniMax-M3.1 A8W4 on top of _tune_m31_ep4_small / _tune_m31_ep8_small, with the
 # arrive dispatch on every bucket (_tune_m31_a8w4_small). Rank-local knobs only (who runs a unit and in which order,
-# the bodies' heights, rings and weight cache policy): none changes a product or a row's K order.
+# the bodies' heights, rings and weight cache policy, the combine's flag order, a 1-token rank's combine wait): none
+# changes a product or a row's K order.
+# The 1-token bucket is also that of a rank without rows (fewer requests than ranks): its combine waits for the
+# flags, not the per-token counters, and its GEMM2 epilogue keeps the LDS round trip. EP8 runs it two CTAs a CU too,
+# the second taking units only past 32 of its XCD (pair_gate). Measured on gfx950 on top of the tables without
+# them (in-kernel SwiGLU-OAI shared expert, 8 rows a request, 1 .. 256 requests): EP8 1.03-1.05x at 1 request and
+# 1.13x at 4 uniform requests, the other points of both layouts within 2%.
 _M31_A8W4_SMALL_KNOBS = {
     M31_EP4_LAYOUT: {
         # 1 token and idle ranks: two CTAs a CU, the second one idle on a launch of few units.
         1: {
             "stage1": {"grid_mult": 2, "waves_per_eu_hint": 2, "num_dispatch_cu": 32},
-            "fused_stage1": {"pair_gate": 28},
+            "fused_stage1": {"pair_gate": 28, "tok_done": False, "g2_epi_lean": 0},
+            "fused_stage2": {"comb_flag_first": True},
         },
         8: {
             "stage1": {"b_nt": 2},
             "fused_stage1": {**_M31_SH_FIRST, "routed_ring": _M31_RING, "tile16": True},
+            "fused_stage2": {"comb_flag_first": True},
         },
         16: {
             "stage1": {"b_nt": 2},
             "fused_stage1": {**_M31_SH_FIRST, "sh_shard": True},
+            "fused_stage2": {"comb_flag_first": True},
         },
         32: {
-            "fused_stage1": {**_M31_SH_FIRST, "sh_shard": True},
-            "fused_stage2": {"early_k": 2, "early_p": 8},
+            "fused_stage1": {**_M31_SH_FIRST, "sh_shard": True, "epi_tight": 19},
+            "fused_stage2": {"early_k": 2, "early_p": 8, "comb_flag_first": True},
         },
         64: {
             "fused_stage1": {**_M31_SH_FIRST, "shared_tile": (64, 64, 128)},
-            "fused_stage2": {"early_k": 2, "early_p": 8},
+            "fused_stage2": {"early_k": 2, "early_p": 8, "comb_flag_first": True},
         },
         128: {
             "stage1": {"b_nt": 3},
@@ -3233,6 +3242,10 @@ _M31_A8W4_SMALL_KNOBS = {
         },
     },
     M31_EP8_LAYOUT: {
+        1: {
+            "stage1": {"grid_mult": 2, "waves_per_eu_hint": 2},
+            "fused_stage1": {"pair_gate": 32, "tok_done": False, "g2_epi_lean": 0},
+        },
         8: {
             "fused_stage1": {
                 **_M31_SH_FIRST,
@@ -3241,7 +3254,10 @@ _M31_A8W4_SMALL_KNOBS = {
                 "shared_in_only": True,
             }
         },
-        16: {"fused_stage1": {**_M31_SH_FIRST, "sh_shard": True}},
+        16: {
+            "fused_stage1": {**_M31_SH_FIRST, "sh_shard": True},
+            "fused_stage2": {"comb_flag_first": True},
+        },
         32: {
             "stage1": {"sort_block_m": 32},
             "fused_stage1": {
@@ -3250,6 +3266,7 @@ _M31_A8W4_SMALL_KNOBS = {
                 "tile16": True,
                 "sh_shard": True,
             },
+            "fused_stage2": {"comb_flag_first": True},
         },
         64: {
             "stage1": {"num_dispatch_cu": 96},
