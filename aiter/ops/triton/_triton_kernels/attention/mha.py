@@ -371,7 +371,11 @@ def _attn_fwd(
     ENABLE_SINK: tl.constexpr,
     SLIDING_WINDOW: tl.constexpr,
     HEAD_STRIDE_ALIGNED_8: tl.constexpr = False,
+    STATIC_SEQLEN: tl.constexpr = 0,
 ):
+    if STATIC_SEQLEN:
+        SEQLEN_Q = STATIC_SEQLEN
+        SEQLEN_K = STATIC_SEQLEN
     NUM_BLOCKS = (SEQLEN_Q + BLOCK_M - 1) // BLOCK_M
     # calculate offsets
     wid = tl.program_id(

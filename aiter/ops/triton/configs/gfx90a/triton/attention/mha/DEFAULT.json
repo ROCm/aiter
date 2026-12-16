@@ -3,11 +3,11 @@
     "fp16_noncausal_head64": {
       "BLOCK_M": 128,
       "BLOCK_N": 32,
-      "PRELOAD_V": false,
+      "PRELOAD_V": true,
       "num_warps": 4,
-      "num_stages": 3,
-      "waves_per_eu": 0,
-      "INFERENCE_MODE": "omit_lse_int32"
+      "num_stages": 4,
+      "waves_per_eu": 3,
+      "INFERENCE_MODE": "omit_lse"
     },
     "fp16_noncausal_head64_rules": [
       {
@@ -35,16 +35,41 @@
         }
       },
       {
-        "max_query_tiles": 208,
+        "max_query_tiles": 144,
         "config": {
           "BLOCK_M": 32,
           "BLOCK_N": 64,
-          "PRELOAD_V": false,
+          "PRELOAD_V": true,
           "num_warps": 2,
+          "num_stages": 2,
+          "waves_per_eu": 2,
+          "matrix_instr_nonkdim": 16,
+          "INFERENCE_MODE": "omit_lse"
+        }
+      },
+      {
+        "max_query_tiles": 200,
+        "config": {
+          "BLOCK_M": 128,
+          "BLOCK_N": 32,
+          "PRELOAD_V": true,
+          "num_warps": 4,
+          "num_stages": 4,
+          "waves_per_eu": 3,
+          "INFERENCE_MODE": "omit_lse"
+        }
+      },
+      {
+        "max_query_tiles": 208,
+        "config": {
+          "BLOCK_M": 64,
+          "BLOCK_N": 64,
+          "PRELOAD_V": true,
+          "num_warps": 4,
           "num_stages": 2,
           "waves_per_eu": 0,
           "matrix_instr_nonkdim": 16,
-          "INFERENCE_MODE": "omit_lse_int32"
+          "INFERENCE_MODE": "omit_lse"
         }
       },
       {
@@ -94,6 +119,38 @@
         "matrix_instr_nonkdim": 16,
         "INFERENCE_MODE": "omit_lse_int32"
       },
+      "16x1x575": {
+        "BLOCK_M": 32,
+        "BLOCK_N": 64,
+        "PRELOAD_V": true,
+        "num_warps": 2,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+        "matrix_instr_nonkdim": 16,
+        "INFERENCE_MODE": "omit_lse",
+        "SPECIALIZE_SEQLEN": true
+      },
+      "16x1x576": {
+        "BLOCK_M": 32,
+        "BLOCK_N": 64,
+        "PRELOAD_V": true,
+        "num_warps": 2,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+        "matrix_instr_nonkdim": 16,
+        "INFERENCE_MODE": "omit_lse",
+        "SPECIALIZE_SEQLEN": true
+      },
+      "16x1x577": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "PRELOAD_V": true,
+        "num_warps": 4,
+        "num_stages": 4,
+        "waves_per_eu": 3,
+        "INFERENCE_MODE": "omit_lse",
+        "SPECIALIZE_SEQLEN": true
+      },
       "1x10x512": {
         "BLOCK_M": 64,
         "BLOCK_N": 64,
@@ -114,25 +171,6 @@
         "matrix_instr_nonkdim": 16,
         "INFERENCE_MODE": "omit_lse_int32"
       },
-      "1x12x1024": {
-        "BLOCK_M": 128,
-        "BLOCK_N": 64,
-        "PRELOAD_V": false,
-        "num_warps": 4,
-        "num_stages": 2,
-        "waves_per_eu": 2,
-        "INFERENCE_MODE": "omit_lse_int32"
-      },
-      "1x12x1025": {
-        "BLOCK_M": 64,
-        "BLOCK_N": 64,
-        "PRELOAD_V": true,
-        "num_warps": 4,
-        "num_stages": 2,
-        "waves_per_eu": 0,
-        "matrix_instr_nonkdim": 16,
-        "INFERENCE_MODE": "omit_lse"
-      },
       "1x12x1500": {
         "BLOCK_M": 64,
         "BLOCK_N": 32,
@@ -152,6 +190,16 @@
         "matrix_instr_nonkdim": 16,
         "INFERENCE_MODE": "omit_lse"
       },
+      "1x13x513": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "PRELOAD_V": true,
+        "num_warps": 4,
+        "num_stages": 4,
+        "waves_per_eu": 3,
+        "INFERENCE_MODE": "omit_lse",
+        "SPECIALIZE_SEQLEN": true
+      },
       "1x16x1024": {
         "BLOCK_M": 32,
         "BLOCK_N": 32,
@@ -162,6 +210,43 @@
         "matrix_instr_nonkdim": 16,
         "INFERENCE_MODE": "omit_lse_int32"
       },
+      "1x16x1535": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "PRELOAD_V": true,
+        "num_warps": 4,
+        "num_stages": 4,
+        "waves_per_eu": 3,
+        "INFERENCE_MODE": "omit_lse"
+      },
+      "1x16x1536": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "PRELOAD_V": true,
+        "num_warps": 4,
+        "num_stages": 4,
+        "waves_per_eu": 3,
+        "INFERENCE_MODE": "omit_lse"
+      },
+      "1x16x1537": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "PRELOAD_V": true,
+        "num_warps": 4,
+        "num_stages": 4,
+        "waves_per_eu": 3,
+        "INFERENCE_MODE": "omit_lse"
+      },
+      "1x17x511": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "PRELOAD_V": false,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+        "INFERENCE_MODE": "omit_lse_int32",
+        "SPECIALIZE_SEQLEN": true
+      },
       "1x17x512": {
         "BLOCK_M": 128,
         "BLOCK_N": 64,
@@ -169,9 +254,30 @@
         "num_warps": 4,
         "num_stages": 2,
         "waves_per_eu": 2,
-        "INFERENCE_MODE": "omit_lse_int32"
+        "INFERENCE_MODE": "omit_lse_int32",
+        "SPECIALIZE_SEQLEN": true
+      },
+      "1x18x513": {
+        "BLOCK_M": 32,
+        "BLOCK_N": 64,
+        "PRELOAD_V": true,
+        "num_warps": 2,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+        "matrix_instr_nonkdim": 16,
+        "INFERENCE_MODE": "omit_lse"
       },
       "1x20x512": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "PRELOAD_V": true,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 0,
+        "matrix_instr_nonkdim": 16,
+        "INFERENCE_MODE": "omit_lse"
+      },
+      "1x20x513": {
         "BLOCK_M": 64,
         "BLOCK_N": 64,
         "PRELOAD_V": true,
@@ -191,15 +297,6 @@
         "matrix_instr_nonkdim": 16,
         "INFERENCE_MODE": "omit_lse"
       },
-      "1x25x512": {
-        "BLOCK_M": 128,
-        "BLOCK_N": 64,
-        "PRELOAD_V": false,
-        "num_warps": 4,
-        "num_stages": 2,
-        "waves_per_eu": 2,
-        "INFERENCE_MODE": "omit_lse_int32"
-      },
       "1x6x511": {
         "BLOCK_M": 32,
         "BLOCK_N": 64,
@@ -210,50 +307,12 @@
         "matrix_instr_nonkdim": 16,
         "INFERENCE_MODE": "omit_lse"
       },
-      "1x8x1023": {
-        "BLOCK_M": 32,
-        "BLOCK_N": 64,
-        "PRELOAD_V": true,
-        "num_warps": 2,
-        "num_stages": 2,
-        "waves_per_eu": 0,
-        "matrix_instr_nonkdim": 16,
-        "INFERENCE_MODE": "omit_lse"
-      },
-      "1x8x1025": {
-        "BLOCK_M": 32,
-        "BLOCK_N": 64,
-        "PRELOAD_V": true,
-        "num_warps": 2,
-        "num_stages": 2,
-        "waves_per_eu": 0,
-        "matrix_instr_nonkdim": 16,
-        "INFERENCE_MODE": "omit_lse_int32"
-      },
       "1x8x127": {
         "BLOCK_M": 16,
         "BLOCK_N": 128,
         "PRELOAD_V": true,
         "num_warps": 2,
         "num_stages": 2,
-        "waves_per_eu": 0,
-        "INFERENCE_MODE": "omit_lse"
-      },
-      "1x8x1280": {
-        "BLOCK_M": 128,
-        "BLOCK_N": 64,
-        "PRELOAD_V": false,
-        "num_warps": 4,
-        "num_stages": 2,
-        "waves_per_eu": 2,
-        "INFERENCE_MODE": "omit_lse"
-      },
-      "1x8x1281": {
-        "BLOCK_M": 128,
-        "BLOCK_N": 32,
-        "PRELOAD_V": false,
-        "num_warps": 4,
-        "num_stages": 3,
         "waves_per_eu": 0,
         "INFERENCE_MODE": "omit_lse"
       },
@@ -266,78 +325,35 @@
         "waves_per_eu": 0,
         "INFERENCE_MODE": "omit_lse_int32"
       },
-      "2x10x4096": {
+      "20x1x512": {
         "BLOCK_M": 128,
-        "BLOCK_N": 32,
-        "PRELOAD_V": false,
-        "num_warps": 4,
-        "num_stages": 2,
-        "waves_per_eu": 0,
-        "INFERENCE_MODE": "omit_lse_int32"
-      },
-      "2x16x1088": {
-        "BLOCK_M": 64,
-        "BLOCK_N": 32,
-        "PRELOAD_V": false,
-        "num_warps": 2,
-        "num_stages": 2,
-        "waves_per_eu": 0,
-        "INFERENCE_MODE": "omit_lse_int32"
-      },
-      "2x16x2048": {
-        "BLOCK_M": 128,
-        "BLOCK_N": 32,
-        "PRELOAD_V": false,
-        "num_warps": 4,
-        "num_stages": 2,
-        "waves_per_eu": 0,
-        "INFERENCE_MODE": "omit_lse_int32"
-      },
-      "2x8x768": {
-        "BLOCK_M": 64,
         "BLOCK_N": 64,
-        "PRELOAD_V": true,
-        "num_warps": 4,
-        "num_stages": 2,
-        "waves_per_eu": 0,
-        "matrix_instr_nonkdim": 16,
-        "INFERENCE_MODE": "omit_lse"
-      },
-      "4x12x1500": {
-        "BLOCK_M": 128,
-        "BLOCK_N": 32,
-        "PRELOAD_V": true,
-        "num_warps": 4,
-        "num_stages": 3,
-        "waves_per_eu": 0,
-        "INFERENCE_MODE": "omit_lse_int32"
-      },
-      "4x12x749": {
-        "BLOCK_M": 128,
-        "BLOCK_N": 32,
         "PRELOAD_V": false,
         "num_warps": 4,
         "num_stages": 2,
-        "waves_per_eu": 0,
-        "INFERENCE_MODE": "omit_lse"
+        "waves_per_eu": 2,
+        "INFERENCE_MODE": "omit_lse_int32",
+        "SPECIALIZE_SEQLEN": true
       },
-      "4x12x750": {
+      "24x1x512": {
         "BLOCK_M": 128,
-        "BLOCK_N": 32,
+        "BLOCK_N": 64,
         "PRELOAD_V": false,
         "num_warps": 4,
         "num_stages": 2,
-        "waves_per_eu": 0,
-        "INFERENCE_MODE": "omit_lse"
+        "waves_per_eu": 2,
+        "INFERENCE_MODE": "omit_lse_int32",
+        "SPECIALIZE_SEQLEN": true
       },
-      "4x16x1024": {
+      "25x1x512": {
         "BLOCK_M": 128,
-        "BLOCK_N": 32,
+        "BLOCK_N": 64,
         "PRELOAD_V": false,
         "num_warps": 4,
         "num_stages": 2,
-        "waves_per_eu": 0,
-        "INFERENCE_MODE": "omit_lse_int32"
+        "waves_per_eu": 2,
+        "INFERENCE_MODE": "omit_lse_int32",
+        "SPECIALIZE_SEQLEN": true
       },
       "4x16x512": {
         "BLOCK_M": 64,
@@ -348,6 +364,96 @@
         "waves_per_eu": 0,
         "matrix_instr_nonkdim": 16,
         "INFERENCE_MODE": "omit_lse_int32"
+      },
+      "8x1x1023": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "PRELOAD_V": false,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+        "INFERENCE_MODE": "omit_lse_int32",
+        "SPECIALIZE_SEQLEN": true
+      },
+      "8x1x1024": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "PRELOAD_V": false,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+        "INFERENCE_MODE": "omit_lse_int32",
+        "SPECIALIZE_SEQLEN": true
+      },
+      "8x1x1025": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "PRELOAD_V": false,
+        "num_warps": 4,
+        "num_stages": 4,
+        "waves_per_eu": 3,
+        "INFERENCE_MODE": "omit_lse",
+        "SPECIALIZE_SEQLEN": true
+      },
+      "8x1x1087": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "PRELOAD_V": false,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+        "INFERENCE_MODE": "omit_lse_int32",
+        "SPECIALIZE_SEQLEN": true
+      },
+      "8x1x1088": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "PRELOAD_V": false,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+        "INFERENCE_MODE": "omit_lse_int32",
+        "SPECIALIZE_SEQLEN": true
+      },
+      "8x1x1089": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "PRELOAD_V": false,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+        "INFERENCE_MODE": "omit_lse_int32",
+        "SPECIALIZE_SEQLEN": true
+      },
+      "8x1x1152": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "PRELOAD_V": false,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+        "INFERENCE_MODE": "omit_lse_int32",
+        "SPECIALIZE_SEQLEN": true
+      },
+      "8x1x1280": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "PRELOAD_V": false,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+        "INFERENCE_MODE": "omit_lse_int32",
+        "SPECIALIZE_SEQLEN": true
+      },
+      "8x1x1281": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "PRELOAD_V": false,
+        "num_warps": 4,
+        "num_stages": 2,
+        "waves_per_eu": 2,
+        "INFERENCE_MODE": "omit_lse_int32",
+        "SPECIALIZE_SEQLEN": true
       },
       "8x8x512": {
         "BLOCK_M": 64,
