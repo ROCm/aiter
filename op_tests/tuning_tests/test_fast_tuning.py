@@ -2379,6 +2379,184 @@ class TestPowerTableSeparation(unittest.TestCase):
         self.assertEqual(list(merged["kernel"]), ["cool", "shipped_2", "shipped_3"])
         self.assertEqual(only_unstamped, latency_file)
 
+    def test_power_overlay_replaces_the_row_of_the_same_tag(self):
+        import tempfile
+
+        import pandas as pd
+
+        from aiter.jit.core import AITER_CONFIG, AITER_CONFIGS
+        from aiter.utility.power_configs import _overlay_power_tables
+
+        with tempfile.TemporaryDirectory() as tmp:
+            latency_file = f"{tmp}/latency.csv"
+            power_file = f"{tmp}/tuned_demo.csv"
+            pd.DataFrame(
+                [
+                    {"M": 1, "kernel": "shipped_blank", "_tag": ""},
+                    {"M": 2, "kernel": "shipped_labeled", "_tag": "asm_label"},
+                    {"M": 3, "kernel": "shipped_replaced", "_tag": "flydsl_fallback"},
+                    {"M": 3, "kernel": "shipped_flydsl", "_tag": ""},
+                    # The model_configs/ merge's fill for a file without _tag.
+                    {"M": 4, "kernel": "shipped_merged", "_tag": "0"},
+                ]
+            ).to_csv(latency_file, index=False)
+            pd.DataFrame(
+                [
+                    {"M": m, "kernel": f"power_{m}", "_tag": "", "select": "power"}
+                    for m in (1, 2, 3, 4)
+                ]
+            ).to_csv(power_file, index=False)
+            with (
+                mock.patch.object(
+                    AITER_CONFIG, "_shape_dedup_keys", return_value=["M", "_tag"]
+                ),
+                mock.patch("tempfile.gettempdir", return_value=tmp),
+            ):
+                merged_path = _overlay_power_tables(
+                    AITER_CONFIGS, latency_file, [power_file], "tuned_demo", None
+                )
+            merged = pd.read_csv(merged_path, keep_default_na=False)
+        # No tag (blank or the merge's 0) matches no tag; another tag keeps its row.
+        self.assertEqual(
+            sorted(merged["kernel"]),
+            [
+                "power_1",
+                "power_2",
+                "power_3",
+                "power_4",
+                "shipped_labeled",
+                "shipped_replaced",
+            ],
+        )
+
+    def test_power_overlay_reads_a_float_tag_column_as_untagged(self):
+        import tempfile
+
+        import numpy as np
+        import pandas as pd
+
+        from aiter.jit.core import AITER_CONFIG, AITER_CONFIGS
+        from aiter.utility.power_configs import _overlay_power_tables
+        from aiter.utility.tune_result import row_tag
+
+        for none in (None, np.nan, "", " ", 0, 0.0, -0.0, "0", "0.0", np.float32(0)):
+            self.assertEqual(row_tag(none), "", repr(none))
+        for tag in ("asm_label", "flydsl_fallback", "swiglu_limit=7", 1, "1.5"):
+            self.assertEqual(row_tag(tag), str(tag))
+        with tempfile.TemporaryDirectory() as tmp:
+            latency_file = f"{tmp}/latency.csv"
+            power_file = f"{tmp}/tuned_demo.csv"
+            # Only blanks and zeros: pandas reads the column as floats (NaN, 0.0).
+            pd.DataFrame(
+                [
+                    {"M": 1, "kernel": "shipped_blank", "_tag": ""},
+                    {"M": 2, "kernel": "shipped_merged", "_tag": "0"},
+                ]
+            ).to_csv(latency_file, index=False)
+            self.assertEqual(pd.read_csv(latency_file)["_tag"].dtype, np.float64)
+            pd.DataFrame(
+                [
+                    {"M": m, "kernel": f"power_{m}", "_tag": "", "select": "power"}
+                    for m in (1, 2)
+                ]
+            ).to_csv(power_file, index=False)
+            with (
+                mock.patch.object(
+                    AITER_CONFIG, "_shape_dedup_keys", return_value=["M", "_tag"]
+                ),
+                mock.patch("tempfile.gettempdir", return_value=tmp),
+            ):
+                merged_path = _overlay_power_tables(
+                    AITER_CONFIGS, latency_file, [power_file], "tuned_demo", None
+                )
+            merged = pd.read_csv(merged_path, keep_default_na=False)
+        self.assertEqual(sorted(merged["kernel"]), ["power_1", "power_2"])
+
+    def test_power_rows_of_a_shape_tagged_blank_and_zero_are_duplicates(self):
+        import tempfile
+
+        import pandas as pd
+
+        from aiter.jit.core import AITER_CONFIG, AITER_CONFIGS
+        from aiter.utility.power_configs import power_rows
+
+        def write(path, kernel, us, watts, tag, cap=300):
+            row = {"M": 1, "kernel": kernel, "us": us, "watts": watts}
+            row.update(select="power", power_cap_w=cap, _tag=tag)
+            pd.DataFrame([row]).to_csv(path, index=False)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                AITER_CONFIG, "_shape_dedup_keys", return_value=["M", "_tag"]
+            ),
+        ):
+            blank, zero = f"{tmp}/a_tuned_demo.csv", f"{tmp}/b_tuned_demo.csv"
+            # The same conditions: the lowest energy row stays, the other is removed.
+            write(blank, "fast", 1.0, 900.0, "")
+            write(zero, "frugal", 2.0, 100.0, "0")
+            with self.assertRaisesRegex(RuntimeError, "lowest package energy"):
+                power_rows(AITER_CONFIGS, [blank, zero], "tuned_demo", None)
+            self.assertTrue(pd.read_csv(blank).empty)
+            self.assertEqual(list(pd.read_csv(zero)["kernel"]), ["frugal"])
+            # Other conditions: raises, rewriting no file.
+            write(blank, "capped", 1.0, 900.0, "", cap=200)
+            with self.assertRaisesRegex(RuntimeError, "No config file was rewritten"):
+                power_rows(AITER_CONFIGS, [blank, zero], "tuned_demo", None)
+            self.assertEqual(list(pd.read_csv(blank)["kernel"]), ["capped"])
+
+    def test_mxfp4_power_tune_into_power_configs_writes_the_moev2_copy(self):
+        import tempfile
+
+        import pandas as pd
+
+        from aiter.moev2.dispatch import power
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
+
+        tuner = gemm_moe_tune.Mxfp4FlydslTuner(
+            "testMxfp4", ["token"], ["us", "kernelName1"], "test parser"
+        )
+        tuner.policy = SimpleNamespace(measures_power=True)
+        results = pd.DataFrame([{"token": 1, "us": 10.0, "kernelName1": "k"}])
+        with tempfile.TemporaryDirectory() as tmp:
+            file = f"{tmp}/tuned_fmoe_mx.csv"
+            read = []
+            with (
+                mock.patch.object(power, "POWER", Path(tmp).resolve()),
+                mock.patch.object(
+                    power, "convert", side_effect=lambda: read.append(pd.read_csv(file))
+                ) as convert,
+            ):
+                tuner.result_to_csv(results, file)
+            convert.assert_called_once_with()
+        # Converted after the table is written.
+        self.assertEqual(list(read[0]["kernelName1"]), ["k"])
+
+    def test_power_tune_into_power_configs_writes_the_moev2_copy(self):
+        from aiter.moev2.dispatch import power
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
+
+        tuner = gemm_moe_tune.FmoeTuner.__new__(gemm_moe_tune.FmoeTuner)
+        inside = str(power.POWER / "tuned_fmoe_demo.csv")
+        for measures_power, file, converted in (
+            (True, inside, True),
+            (False, inside, False),
+            (True, "/tmp/tuned_fmoe.csv", False),
+        ):
+            tuner.policy = SimpleNamespace(measures_power=measures_power)
+            with mock.patch.object(power, "convert") as convert:
+                tuner._write_v2_power_copy(file)
+            self.assertEqual(convert.called, converted, (measures_power, file))
+
+        tuner.policy = SimpleNamespace(measures_power=True)
+        with (
+            mock.patch.object(power, "convert", side_effect=ValueError("bad row")),
+            self.assertLogs("aiter", "WARNING") as logs,
+        ):
+            tuner._write_v2_power_copy(inside)
+        self.assertIn("bad row", logs.output[0])
+        self.assertIn(power.COMMAND, logs.output[0])
+
     def test_prebuild_config_load_does_not_import_aiter_package(self):
         import subprocess
 
