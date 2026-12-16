@@ -77,4 +77,8 @@ def build_rmsnorm(device, width, row_stride, threads, rows_per_block):
             block=(threads, rows_per_block, 1), stream=stream
         )
 
+    launch.compile_hints["llvm_options"] = {
+        "amdgpu-kernarg-preload": True,
+        "amdgpu-kernarg-preload-count": 7,
+    }
     return launch
