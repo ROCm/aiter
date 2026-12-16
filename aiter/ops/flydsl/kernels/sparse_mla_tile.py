@@ -34,7 +34,7 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
     chunks = width // 16
     separate_extend = splits in (5, 7, 9)
     use_exp2 = width == 512 and heads == 64 and splits == 8
-    vector_merge = width == 512 and heads == 64 and splits in (5, 7, 8, 9)
+    vector_merge = pipeline and width == 512 and heads == 64 and splits in (5, 7, 8, 9)
     merge = build_sparse_merge(width, splits, heads if vector_merge else None)
     merge_threads = 128 if vector_merge else 256
 
@@ -178,7 +178,7 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
                 normalized = fx.Vector(results[chunk]) * inverse
                 fx.add_offset(fx.get_iter(output), base + chunk * 16).store(normalized.to(fx.BFloat16))
         else:
-            if fx.const_expr(vector_merge and pipeline):
+            if fx.const_expr(vector_merge):
                 wave = thread // 32
                 write_row = wave * 16 + lane % 16
                 for phase in range_constexpr(2):
@@ -193,7 +193,7 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
                         read_row = wave * 16 + local_head
                         address = read_row * pitch + lane * 16
                         bits = fx.add_offset(fx.get_iter(tile), address).load(T.vec(16, T.bf16))
-                        target = ((token * heads + read_row) * splits + split) * (width + 4)
+                        target = token * heads * splits * (width + 4) + (read_row * splits + split) * width
                         offset = target + phase * (width // 2) + lane * 8
                         fx.add_offset(fx.get_iter(partials), offset).store(fx.Vector(bits).bitcast(fx.Float32))
             else:
@@ -202,8 +202,17 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
                     fx.add_offset(fx.get_iter(partials), target + chunk * 16).store(fx.Vector(results[chunk]))
             if half == 0:
                 maximum = fx.Float32(results[chunks])
-                partials[token, head, split, width] = maximum / log2e if use_exp2 else maximum
-                partials[token, head, split, width + 1] = fx.Float32(results[chunks + 1])
+                if fx.const_expr(vector_merge):
+                    stats = token * heads * splits * (width + 4) + heads * splits * width
+                    offset = stats + (head * splits + split) * 4
+                    pair = fx.Vector.from_elements([
+                        maximum / log2e if use_exp2 else maximum,
+                        fx.Float32(results[chunks + 1]),
+                    ], fx.Float32)
+                    fx.add_offset(fx.get_iter(partials), offset).store(pair)
+                else:
+                    partials[token, head, split, width] = maximum / log2e if use_exp2 else maximum
+                    partials[token, head, split, width + 1] = fx.Float32(results[chunks + 1])
 
     @flyc.jit
     def launch(

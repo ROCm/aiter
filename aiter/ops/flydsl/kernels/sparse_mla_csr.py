@@ -98,20 +98,33 @@ def build_sparse_merge(width, splits, vector_heads=None):
         token = fx.block_idx.x
         head = fx.block_idx.y
         lane = fx.thread_idx.x
-        maximum = partials[token, head, 0, width]
+        peaks = []
+        totals = []
+        if fx.const_expr(vector_heads is not None):
+            token_start = token * vector_heads * splits * (width + 4)
+            stats = token_start + vector_heads * splits * width + head * splits * 4
+            for split in fx.range_constexpr(splits):
+                pair = fx.add_offset(fx.get_iter(partials), stats + split * 4).load(T.vec(2, T.f32))
+                peaks.append(fx.Vector(pair)[0])
+                totals.append(fx.Vector(pair)[1])
+        else:
+            for split in fx.range_constexpr(splits):
+                peaks.append(partials[token, head, split, width])
+                totals.append(partials[token, head, split, width + 1])
+        maximum = peaks[0]
         for split in fx.range_constexpr(1, splits):
-            maximum = fx.maxnumf(maximum, partials[token, head, split, width])
+            maximum = fx.maxnumf(maximum, peaks[split])
         denominator = fx.Float32(0.0)
         weights = []
         for split in fx.range_constexpr(splits):
-            weight = fx.exp(partials[token, head, split, width] - maximum)
-            denominator = denominator + weight * partials[token, head, split, width + 1]
+            weight = fx.exp(peaks[split] - maximum)
+            denominator = denominator + weight * totals[split]
             weights.append(weight)
         if fx.const_expr(vector_heads is not None):
             row = token * vector_heads + head
             value = fx.Vector.filled(4, 0.0, fx.Float32)
             for split in fx.range_constexpr(splits):
-                offset = (row * splits + split) * (width + 4) + lane * 4
+                offset = token_start + (head * splits + split) * width + lane * 4
                 part = fx.add_offset(fx.get_iter(partials), offset).load(T.vec(4, T.f32))
                 value = value + fx.Vector(part) * weights[split]
             result = value * (fx.Float32(1.0) / denominator)
