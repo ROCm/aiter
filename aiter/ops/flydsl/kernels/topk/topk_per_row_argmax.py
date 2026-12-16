@@ -130,12 +130,14 @@ def topk_per_row_argmax_rows_are_exact(width: int, vec: int = _VEC) -> bool:
     return width % vec == 0
 
 
-def _wave_winner(key, column, stages):
+def _wave_winner(key, column, stages, packed):
     """Reduce the score first, then minimize the index among tied lanes."""
     best = key
     for stage in range(stages):
         peer = best.shuffle_xor(1 << stage, 32)
         best = (peer > best).select(peer, best)
+    if packed:
+        return best, Int32(65535) - (best & Int32(65535))
     winner = (key == best).select(column, Int32(2147483647))
     for stage in range(stages):
         other = winner.shuffle_xor(1 << stage, 32)
@@ -152,6 +154,7 @@ def build_topk_per_row_argmax_module(
     full_rows: bool = False,
     exact_rows: bool = False,
     wave32: bool = False,
+    packed_row: bool = False,
 ):
     """Compile the two halves of a per-row argmax.
 
@@ -179,6 +182,8 @@ def build_topk_per_row_argmax_module(
     against the same build without it, interleaved in one process: 0.978x at
     1..8 rows of a 129280-wide bf16 vocabulary, with no overlap between arms.
     """
+    if packed_row and not (wave32 and exact_rows and elem is BFloat16):
+        raise ValueError("packed argmax requires exact wave32 BF16 rows")
     if wave32 and not 32 <= block_threads <= 1024:
         raise ValueError("wave32 requires between 1 and 32 whole waves")
     fold_threads = 32 if wave32 else block_threads
@@ -221,6 +226,7 @@ def build_topk_per_row_argmax_module(
                 ty=_ELEM_TAG[elem],
                 **({"full": 1} if full_rows else {}),
                 **({"exact": 1} if exact_rows else {}),
+                **({"packed": 1} if packed_row else {}),
             ),
             known_block_size=[threads, 1, 1],
         )
@@ -258,7 +264,8 @@ def build_topk_per_row_argmax_module(
                     peer_key = row_key[slot]
                     better = peer_key > my_key
                     my_key = better.select(peer_key, my_key)
-                    my_col = better.select(row_col[slot], my_col)
+                    if const_expr(not packed_row):
+                        my_col = better.select(row_col[slot], my_col)
             else:
                 part = fx.block_idx.x
                 row = fx.block_idx.y
@@ -297,6 +304,8 @@ def build_topk_per_row_argmax_module(
                         key = ord_signed_f32(
                             value if elem is Float32 else value.to(Float32)
                         )
+                        if const_expr(packed_row):
+                            key = (key & Int32(-65536)) | (Int32(65535) - col)
                         better = key > my_key
                         if const_expr(not exact_rows):
                             better = better & (col < row_len)
@@ -315,21 +324,25 @@ def build_topk_per_row_argmax_module(
                         my_col = better.select(tail, my_col)
 
             if const_expr(wave32):
-                best, winner = _wave_winner(my_key, my_col, 5)
+                best, winner = _wave_winner(my_key, my_col, 5, packed_row)
                 if const_expr(waves > 1):
                     if tid % 32 == zero:
                         red_key[tid // 32] = best
-                        red_col[tid // 32] = winner
+                        if const_expr(not packed_row):
+                            red_col[tid // 32] = winner
                     gpu.barrier()
+                    if const_expr(not packed_row):
+                        winner = red_col[tid % waves]
                     best, winner = _wave_winner(
-                        red_key[tid % waves], red_col[tid % waves], waves.bit_length() - 1
+                        red_key[tid % waves], winner, waves.bit_length() - 1, packed_row
                     )
                 if tid == zero:
                     if const_expr(folding or single):
                         fx.slice(indices, (row, None))[zero] = winner
                     else:
                         fx.slice(part_key, (row, None))[part] = best
-                        fx.slice(part_col, (row, None))[part] = winner
+                        if const_expr(not packed_row):
+                            fx.slice(part_col, (row, None))[part] = winner
                 return
 
             red_key[tid] = my_key

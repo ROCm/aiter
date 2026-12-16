@@ -87,12 +87,17 @@ def topk_per_row_argmax(
     # The count goes in as an argument, not as a build parameter: it follows the
     # row count, so keying the build on it is keying it on the batch size.
     full_rows = row_lens is None
+    exact_rows = full_rows and topk_per_row_argmax_rows_are_exact(width, vec)
+    packed_row = (
+        wave32 and exact_rows and elem is BFloat16 and splits > 1 and width <= 65536
+    )
     slice_launch, fold_launch = build_topk_per_row_argmax_module(
         splits == 1,
         elem,
         wave32=wave32,
         full_rows=full_rows,
-        exact_rows=full_rows and topk_per_row_argmax_rows_are_exact(width, vec),
+        exact_rows=exact_rows,
+        packed_row=packed_row,
     )
     stream = torch.cuda.current_stream(scores.device)
     len_slot = row_len_slot(row_lens, scores.device)
@@ -119,7 +124,7 @@ def topk_per_row_argmax(
     # rather than kept, the way `get_topk_scratch_workspace` argues for -- a kept
     # buffer would be shared across streams.
     part_key = torch.empty((rows, splits), dtype=torch.int32, device=scores.device)
-    part_col = torch.empty_like(part_key)
+    part_col = part_key if packed_row else torch.empty_like(part_key)
     run_topk_launcher(
         slice_launch,
         scores,
