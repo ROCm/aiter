@@ -446,6 +446,17 @@ def default_split_kv(batch_size, max_model_len, total_cu):
     return max(1, min(target, tiles // 12))
 
 
+def _default_waves(batch_size, max_model_len, block_size, heads, next_n):
+    """Use larger workgroups when single-token decode has enough KV tiles."""
+    if next_n == 1 and heads == 32 and batch_size >= 256 and max_model_len >= 1024:
+        tokens = batch_size * max_model_len
+        if block_size == 8 and tokens >= 1048576:
+            return 8
+        if block_size == 16 and tokens >= 524288:
+            return 8
+    return DEFAULT_WAVES
+
+
 def flydsl_fp8_paged_mqa_logits_gfx1250(
     q_fp8,
     kv_cache,
@@ -461,7 +472,7 @@ def flydsl_fp8_paged_mqa_logits_gfx1250(
     SplitKV=None,
     TotalCuCount=None,
     Unroll=DEFAULT_UNROLL,
-    Waves=DEFAULT_WAVES,
+    Waves=None,
     _wide_cache=False,
     stream=None,
     **_ignored,
@@ -551,6 +562,8 @@ def flydsl_fp8_paged_mqa_logits_gfx1250(
     else:
         split_kv = int(SplitKV)
 
+    if Waves is None:
+        Waves = _default_waves(batch_size, max_model_len, block_size, heads, next_n)
     launcher = _build_kernel(
         heads,
         next_n,

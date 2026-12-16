@@ -444,6 +444,21 @@ def _time_candidates(candidates, ref, flops, nbytes, msg):
     return ret
 
 
+def test_gfx1250_decode_waves():
+    from aiter.ops.flydsl.kernels.mqa_logits.fp8_paged_mqa_logits_gfx1250 import (
+        _default_waves,
+    )
+
+    for page, batch in ((8, 512), (16, 256)):
+        assert _default_waves(batch, 2048, page, 32, 1) == 8
+        assert _default_waves(batch, 2047, page, 32, 1) == 4
+        assert _default_waves(batch, 2048, page, 64, 1) == 4
+        assert _default_waves(batch, 2048, page, 32, 2) == 4
+    assert _default_waves(512, 2048, 64, 32, 1) == 4
+    assert _default_waves(128, 8192, 8, 32, 1) == 4
+    assert _default_waves(1024, 512, 16, 32, 1) == 4
+
+
 def _context_lens_arg(context_lens, next_n, layout):
     """``[B]`` lengths as the kernel takes them: ``1d`` as is, ``2d`` as the
     ``(B, next_n)`` table vLLM builds (row ``b`` = ``[L_b - next_n + 1, ..., L_b]``)."""
@@ -1068,6 +1083,7 @@ def main():
     test_fp8_paged_mqa_logits_mixed_context_lens()
     test_fp8_paged_mqa_logits_bad_context_lens()
     if get_gfx() == "gfx1250":
+        test_gfx1250_decode_waves()
         test_fp8_paged_mqa_logits_padded_rows()
     if compact:
         _summarize("fp8_paged_mqa_logits", compact)
