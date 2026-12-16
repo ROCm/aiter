@@ -1911,7 +1911,10 @@ def test_flash_attn_varlen_func_flydsl_dispatch_order():
             )
         assert seen == expected * 2
         v_ref = torch.cat(
-            [x.float() * s[:, None] for x, s in zip(v.split(lens), v_scale.expand(2, 2))]
+            [
+                x.float() * s[:, None]
+                for x, s in zip(v.split(lens), v_scale.expand(2, 2))
+            ]
         )
         ref, _, _ = _flydsl_varlen_ref(
             q, k, v_ref, lens, lens, 128**-0.5, True, opts["window_size"], 0.0, None

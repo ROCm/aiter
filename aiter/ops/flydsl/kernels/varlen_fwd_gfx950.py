@@ -674,7 +674,9 @@ def build_varlen_fwd(
                         col = h * 4 + start
                         if const_expr(start + 4 * GROUPS <= head_dim_v):
                             gstore(o_base, o_off + fx.Int64(col), out)
-                        elif const_expr(start < head_dim_v):  # noqa: SIM102 - preserve DSL staging
+                        elif const_expr(  # noqa: SIM102 - preserve DSL staging
+                            start < head_dim_v
+                        ):
                             if col < head_dim_v:
                                 gstore(o_base, o_off + fx.Int64(col), out)
                 if const_expr(has_lse):  # noqa: SIM102 - preserve DSL staging
