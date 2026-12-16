@@ -106,6 +106,8 @@ MUSE_SPARK_EP4_LAYOUT = (
 ERGO_FUSED_LAYOUT = (8, 8192, 4096, 256, 8)
 ERGO_PROXY_FUSED_LAYOUT = (8, 8192, 2048, 256, 8)
 ERGO_FUSED_LAYOUTS = frozenset({ERGO_FUSED_LAYOUT, ERGO_PROXY_FUSED_LAYOUT})
+# Their (world_size, experts_per_rank, model_dim, inter_dim).
+ERGO_EP8_LAYOUTS = frozenset({(8, 32, 8192, inter) for inter in (2048, 4096)})
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
@@ -2502,6 +2504,31 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
     )
 
 
+def _tune_ergo_ep8_large(config: MegaMoEConfig) -> MegaMoEConfig:
+    """EP8 Amazon Ergo large-input kernel (32 experts per rank, hidden 8192, top-8, A8W4) and its I=2048 proxy.
+
+    The EP8 hidden-7168 tune (_tune_ep8_h7168_large) without the knobs Ergo's BF16 combine rows exclude (the FP8
+    scale staging, the lean GEMM2 epilogue, int8 rows) and the 128-row GEMM2 units built on the staging. Measured on
+    gfx950 (8 ranks, MTPR 1024, relu2 with BF16 rows and the per-expert output norm, a layer alone), untuned ->
+    tuned: 699 -> 460 us at 64 rows a rank, 699 -> 480 at 128, 714 -> 545 at 256, 926 -> 633 at 512, 1331 -> 930 at
+    1024 (uniform routing); 713 -> 481 at 128, 1029 -> 688 at 512, 1628 -> 1016 at 1024 (Zipf 0.3). Every bucket
+    takes it: streamed W1 (b_nt 3), more or fewer producer CTAs and other early-GEMM2 exits measured within noise
+    or slower.
+    """
+    config = _tune_ep8_h7168_large(config, 1)
+    return replace(
+        config,
+        fused_stage2=replace(
+            config.fused_stage2,
+            scale_stage=False,
+            epi_lean=False,
+            route_i8=False,
+            unit128=0,
+            unit128_a_look=0,
+        ),
+    )
+
+
 # Per-bucket small-input knobs of EP8 DeepSeek-V4.1-Flash (48 experts a rank) on top of _tune_v41_flash_ep8_small
 # (A8W4): bucket -> group -> field -> value; the buckets not listed keep that tune. None of them changes what the
 # ranks and launches exchange or what a tile computes (grid, producer CTAs, unit order), so the outputs are those of
@@ -3378,6 +3405,8 @@ def _fused_config(
             if layout == V4_PRO_EP8_LAYOUT:
                 config = _with_v4_pro_a8w4_gemm_pipe(config)
             return config
+        if layout in ERGO_EP8_LAYOUTS:
+            return _tune_ergo_ep8_large(config)
         if layout == V41_FLASH_EP8_LAYOUT:
             return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
         return config
