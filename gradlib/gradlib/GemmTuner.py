@@ -168,6 +168,7 @@ class Gemm:
         err_ratio=0.01,
         profile_file="",
         num_warmup=10,
+        num_iters=50,
         timeout=None,
         verbose=False,
         rtol=None,
@@ -208,6 +209,7 @@ class Gemm:
         self.timeout = timeout
         self.verbose = verbose
         self.num_warmup = num_warmup
+        self.num_iters = num_iters
 
     def find_hipblas_sols(self):
         init_hipblas()
@@ -258,7 +260,7 @@ class Gemm:
         self.hipb_sols = sols
 
     def hipb_time_all_sols(self, fast_mode=0, top_sols=0):
-        coldi = 50
+        coldi = self.num_iters
         warmi = self.num_warmup
         if fast_mode:
             coldi = 2
