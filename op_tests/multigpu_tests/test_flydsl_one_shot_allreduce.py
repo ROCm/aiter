@@ -2209,7 +2209,7 @@ def _fused_spawn(
         raise RuntimeError(
             f"OneShotAllReduceRMSNorm needs {world_size} GPUs, have {n_gpu}"
         )
-    if mode not in _COLD_FUSED_MODES:
+    if mode not in _COLD_FUSED_MODES and split is None:
         gathered = _shared(
             world_size,
             _fused_job,
@@ -2347,7 +2347,8 @@ def _fused_job(rank, tp, init_method, *, pairs, **knobs):
         persist=True,
         **knobs,
     )
-    return _run_rank_fused(args, rank, torch.device(f"cuda:{rank}"), dist)
+    gathered, _us = _run_rank_fused(args, rank, torch.device(f"cuda:{rank}"), dist)
+    return gathered
 
 
 def _run_rank_fused(args, rank, device, dist):

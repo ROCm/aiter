@@ -810,7 +810,21 @@ def _test_ladder(
     bounding every rung.
     """
     link = fly_policy.detect_link()
-    ladder = _ladder(algorithm, world_size, link)
+    try:
+        ladder = _ladder(algorithm, world_size, link)
+    except fly_policy.NoPolicyError:
+        # A schedule production never builds here (e.g. ring at gfx950 TP8):
+        # a fully pinned geometry still runs its kernel, as one rung.
+        if super_tile is None or grid_cap is None or block is None:
+            raise
+        return (
+            fly_policy.TwoShotRung(
+                min_bytes=0,
+                super_tile=int(super_tile),
+                grid_cap=int(grid_cap),
+                block=int(block),
+            ),
+        )
     return tuple(
         dataclasses.replace(
             r,
