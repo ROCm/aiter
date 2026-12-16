@@ -9,10 +9,10 @@ from flydsl.utils import env
 
 import aiter
 from aiter import ActivationType, QuantType
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.fused_moe import AUX_SORT_OPUS, moe_sorting
 from aiter.fused_moe_registry import FusedMoeRequest
 from aiter.jit.utils.chip_info import get_cu_num
-from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import (
     absmax_workgroups,
     flydsl_absmax,
@@ -256,6 +256,9 @@ class Config:
                 return "block-scaled batch-1 Down exceeds the 64 KiB LDS capacity"
             if self.batch1_splitk_down and problem.inter_dim % 256:
                 return "the split-K batch-1 Down requires inter_dim divisible by 256"
+            if not self.batch1_splitk_down and problem.topk > 16:
+                # One 64-lane wave per route in a workgroup of at most 1024.
+                return "the block-scaled batch-1 Down runs at most 16 routes"
         if self.down_path == "atomic" and problem.quant_type != "per_1x128":
             return "the atomic-output Down is tuned for per_1x128 only"
         if not self.default_down:
@@ -377,6 +380,24 @@ def runs_clamped_silu(kernel_name: str, quant_type: QuantType) -> bool:
         row_config(kernel_name)
         return True
     return False
+
+
+def config_runs(
+    config_string, batch, model_dim, inter_dim, experts, topk, quant_type
+) -> bool:
+    """Whether ``config_string`` runs a call of this shape (no exception)."""
+    try:
+        _plan(
+            config_string,
+            batch,
+            (experts, 2 * inter_dim, model_dim),
+            (experts, model_dim, inter_dim),
+            topk,
+            quant_type,
+        )
+    except (RuntimeError, ValueError, KeyError, AssertionError):
+        return False
+    return True
 
 
 @lru_cache(maxsize=1024)
@@ -590,7 +611,11 @@ _ACTIVATION_STR = {
 
 @cache
 def _ones(size, device):
-    return torch.ones(size, dtype=torch.float32, device=device)
+    ones = torch.ones(size, dtype=torch.float32, device=device)
+    # Kept for every stream: wait for the fill once, so another stream (two
+    # micro-batches on two streams) never reads it before it lands.
+    torch.cuda.current_stream(device).synchronize()
+    return ones
 
 
 def _unit_weights(weights: torch.Tensor):
@@ -624,76 +649,6 @@ def _quant_per_tensor(
         amax[1:] = torch.where(valid, x.abs(), 0).amax()
     flydsl_quant_per_tensor(quant_dtype)(x, amax, xq, stream)
     return xq, amax[:1]
-
-
-def _device_sort_workspace_bytes(batch, experts, topk, device_index):
-    return aiter.moe_sorting_opus_get_workspace_size(
-        batch, experts, topk, 0, device_index
-    )
-
-
-_kept_sort_workspace_bytes = cache(_device_sort_workspace_bytes)
-
-
-def _sort_workspace_bytes(batch, experts, topk, device_index):
-    """The Opus sort's workspace size for the device, asked once per shape.
-    An AOT dry run answers this query itself (it launches no sort), so under
-    COMPILE_ONLY the size is neither kept nor read from what a real call kept:
-    a kept dry-run answer would leave a real sort without its workspace."""
-    if env.compile.compile_only:
-        return _device_sort_workspace_bytes(batch, experts, topk, device_index)
-    return _kept_sort_workspace_bytes(batch, experts, topk, device_index)
-
-
-def _sort_block_scale(
-    topk_ids, topk_weight, problem, block_m, num_local_tokens, moe_buf=None
-):
-    """``moe_sorting(..., accumulate=False, output_aux=AUX_SORT_OPUS)`` for a
-    row block other than 16, where that call always takes the Opus sort with
-    its own kernel choice: the same buffers and the same sort launch, with the
-    workspace size asked once per shape. A ``moe_buf`` is zeroed by the sort
-    (``accumulate=True``) for a Down that adds into it."""
-    device = topk_ids.device
-    rows = problem.batch * problem.topk
-    blocks = (rows + problem.experts * block_m - problem.topk + block_m - 1) // block_m
-    sorted_ids = torch.empty(blocks * block_m, dtype=torch.int32, device=device)
-    sorted_weights = torch.empty(blocks * block_m, dtype=torch.float32, device=device)
-    sorted_expert_ids = torch.empty(blocks, dtype=torch.int32, device=device)
-    num_valid_ids = torch.empty(2, dtype=torch.int32, device=device)
-    route_rows = torch.empty(blocks * block_m, dtype=torch.int32, device=device)
-    loc_ids = torch.empty(rows, dtype=torch.int32, device=device)
-    workspace_bytes = _sort_workspace_bytes(
-        problem.batch, problem.experts, problem.topk, topk_ids.get_device()
-    )
-    aiter.moe_sorting_opus_fwd(
-        topk_ids,
-        topk_weight,
-        sorted_ids,
-        sorted_weights,
-        sorted_expert_ids,
-        num_valid_ids,
-        # Without one there is no output buffer to clear: sorted_sum writes
-        # every output row.
-        (
-            moe_buf
-            if moe_buf is not None
-            else torch.empty((0, 0), dtype=torch.bfloat16, device=device)
-        ),
-        problem.experts,
-        block_m,
-        None,
-        num_local_tokens,
-        (
-            torch.empty(workspace_bytes, dtype=torch.uint8, device=device)
-            if workspace_bytes > 0
-            else None
-        ),
-        0,
-        None,
-        route_rows,
-        loc_ids,
-    )
-    return sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, loc_ids
 
 
 def _quant_block_scale(
@@ -773,55 +728,39 @@ def _run_prefill(
         device=hidden_states.device,
     )
     # Opus also returns each route's sorted row; merged repeated expert IDs get -1.
-    if quant_type == QuantType.per_1x128 and config.BLOCK_M != 16:
-        (
-            sorted_ids,
-            sorted_weights,
-            sorted_expert_ids,
-            num_valid_ids,
-            loc_ids,
-        ) = _sort_block_scale(
-            topk_ids,
-            topk_weight,
-            problem,
-            config.BLOCK_M,
-            num_local_tokens,
-            cur_out if atomic_output else None,
-        )
-    else:
-        (
-            sorted_ids,
-            sorted_weights,
-            sorted_expert_ids,
-            num_valid_ids,
-            moe_buf,
-            _,
-            loc_ids,
-        ) = moe_sorting(
-            topk_ids,
-            topk_weight,
-            problem.experts,
-            problem.model_dim,
-            hidden_states.dtype,
-            config.BLOCK_M,
-            expert_mask,
-            num_local_tokens,
-            moe_sorting_dispatch_policy,
-            # sorted_sum writes every output row, so only the atomic Down
-            # needs the sort to clear the output.
-            accumulate=atomic_output,
-            output_aux=AUX_SORT_OPUS,
-            output=cur_out if atomic_output else None,
-        )
-        if atomic_output:
-            # The sort zeroed the buffer it returns, which may not be ours.
-            if zero_padding and moe_buf is not cur_out:
-                padding_rows = (
-                    torch.arange(problem.batch, device=moe_buf.device)[:, None]
-                    >= num_local_tokens
-                )
-                moe_buf.masked_fill_(padding_rows, 0)
-            cur_out = moe_buf
+    (
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        moe_buf,
+        _,
+        loc_ids,
+    ) = moe_sorting(
+        topk_ids,
+        topk_weight,
+        problem.experts,
+        problem.model_dim,
+        hidden_states.dtype,
+        config.BLOCK_M,
+        expert_mask,
+        num_local_tokens,
+        moe_sorting_dispatch_policy,
+        # sorted_sum writes every output row, so only the atomic Down
+        # needs the sort to clear the output.
+        accumulate=atomic_output,
+        output_aux=AUX_SORT_OPUS,
+        output=cur_out if atomic_output else None,
+    )
+    if atomic_output:
+        # The sort zeroed the buffer it returns, which may not be ours.
+        if zero_padding and moe_buf is not cur_out:
+            padding_rows = (
+                torch.arange(problem.batch, device=moe_buf.device)[:, None]
+                >= num_local_tokens
+            )
+            moe_buf.masked_fill_(padding_rows, 0)
+        cur_out = moe_buf
     weight_dtype_str = "bf16" if w1.dtype == torch.bfloat16 else "fp8"
     act_quant_type_str = problem.quant_type
     stream = current_stream_arg()
@@ -1218,6 +1157,24 @@ def _run_decode(
     return cur_out
 
 
+def _kernel_swiglu_limit(activation_str: str, swiglu_limit):
+    """The swiglu_limit compile key: one value per kernel the call runs.
+
+    SiLU clamps only at a finite positive bound, so 0 (vLLM's "no limit"), inf
+    and None all run the unclamped kernel, the one AOT prebuilds (None).
+    SwiGLU clamps at 7 for None and 0, and only inf turns its clamp off, so
+    only 0 folds into None there. GELU takes no limit. Values come back as
+    floats so equal limits share a key; a negative or NaN SiLU limit raises.
+    """
+    if activation_str == "gelu" or swiglu_limit is None:
+        return None
+    if activation_str == "swiglu":
+        return float(swiglu_limit) if swiglu_limit else None
+    from aiter.ops.moe_limits import normalize_swiglu_limit
+
+    return normalize_swiglu_limit(swiglu_limit)
+
+
 def run_flydsl_moe_gfx942(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1303,9 +1260,7 @@ def run_flydsl_moe_gfx942(
         topk_ids = topk_ids.to(torch.int32)
     if topk_weight.dtype != torch.float32:
         topk_weight = topk_weight.float()
-    if activation_str == "gelu":
-        # The clamp is a SiLU/SwiGLU option.
-        swiglu_limit = None
+    swiglu_limit = _kernel_swiglu_limit(activation_str, swiglu_limit)
     config, problem = _plan(
         config_string,
         hidden_states.shape[0],

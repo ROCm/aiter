@@ -14,7 +14,8 @@ inside :func:`aiter.aot.flydsl.dry_run.dry_run` (see ``replay.py``), one job per
 key, so the router's own host code picks the key and a router change that
 strands a job fails the build (the replay raises when the router declines).
 Decode calls (``max_seqlen_q == 1``) reach the same packed keys as prefill, so
-these jobs cover them.
+these jobs cover them. The linear layout is enrolled dense and as vLLM's K|V-packed
+page (K and V as strided views of one ``[pages, Hkv, page, 2 * D]`` buffer).
 
 Usage:
     python -m aiter.aot.flydsl.unified_attention
@@ -36,6 +37,8 @@ _NUM_KV_HEADS = 4  # Qwen3-VL production KV heads
 # GQA group sizes the router packs into BN64 (_PACKED_BN64_GROUPS); Q heads = 4 * group.
 _GROUPS = (16, 8, 4)
 _OUT_DTYPES = ("bf16", "f16")
+# Linear dense, linear K|V-packed (vLLM, a strided key), 5D shuffled.
+_KV_LAYOUTS = ("dense", "packed", "shuffled")
 _PAGE = 64
 _VEC = 16  # 5D-shuffled vectorization width
 # Query length of the prefill jobs. Above 2 so that a ragged batch (fewer rows than
@@ -69,7 +72,8 @@ def default_jobs(cu_num: int = _CU_NUM) -> list[dict]:
     for group in _GROUPS:
         for causal in (True, False):
             for out_dtype in _OUT_DTYPES:
-                for shuffled in (False, True):
+                for layout in _KV_LAYOUTS:
+                    shuffled = layout == "shuffled"
                     for threshold, kv_len in kv_lens.items():
                         for chunks in _buckets_for(causal):
                             # Rank-major order is causal only; the router never sets
@@ -82,12 +86,18 @@ def default_jobs(cu_num: int = _CU_NUM) -> list[dict]:
                                             f"_c{int(causal)}_{out_dtype}_g{group}"
                                             f"_shuf{int(shuffled)}_thr{threshold:g}"
                                             f"_bc{chunks}_il{int(uniform)}"
+                                            + (
+                                                "_kvpacked"
+                                                if layout == "packed"
+                                                else ""
+                                            )
                                         ),
                                         "gfx": AOT_ARCH_DEFAULT,
                                         "cu_num": cu_num,
                                         "group": group,
                                         "causal": causal,
                                         "out_dtype_str": out_dtype,
+                                        "kv_layout": layout,
                                         "shuffled_kv_cache": shuffled,
                                         "max_seqlen_k": kv_len,
                                         # Largest batch of the bucket: need =
@@ -99,11 +109,17 @@ def default_jobs(cu_num: int = _CU_NUM) -> list[dict]:
     return jobs
 
 
-def _fake_kv(torch, shuffled_kv_cache: bool):
+def _fake_kv(torch, layout: str):
     """Fake paged K/V pools in the layout the router expects."""
     fp8 = torch.float8_e4m3fn
     d, hkv = _HEAD_DIM, _NUM_KV_HEADS
-    if shuffled_kv_cache:
+    if layout == "packed":
+        # vLLM's ROCM_AITER_FA cache: K and V are halves of each [page, 2 * D] head row.
+        kv = torch.empty(
+            (_FAKE_NUM_BLOCKS, hkv, _PAGE, 2 * d), dtype=fp8, device="cuda"
+        )
+        return kv[..., :d].permute(0, 2, 1, 3), kv[..., d:].permute(0, 2, 1, 3)
+    if layout == "shuffled":
         # 5D shuffled: K [nb, Hkv, D//x, PAGE, x]; V [nb, Hkv, PAGE//x, D, x].
         shapes = (
             (_FAKE_NUM_BLOCKS, hkv, d // _VEC, _PAGE, _VEC),
@@ -129,7 +145,7 @@ def replay(job: dict) -> None:
     # A uniform batch fills q at max_seqlen_q per sequence (the router's interleaved
     # hint); one row fewer is ragged, with the same grid.
     total_q = max_seqlen_q * num_seqs - (0 if job["uniform"] else 1)
-    k, v = _fake_kv(torch, job["shuffled_kv_cache"])
+    k, v = _fake_kv(torch, job["kv_layout"])
     descales = [empty(1, dtype=torch.float32) for _ in range(3)]
     unified_attention(
         empty(total_q, heads, _HEAD_DIM, dtype=torch.float8_e4m3fn),
