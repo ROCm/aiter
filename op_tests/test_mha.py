@@ -5,6 +5,7 @@ import argparse
 import ast
 import inspect
 import itertools
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -15,7 +16,7 @@ from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops import mha as mha_ops
 from aiter.ops.mha import fmha_fwd_bf16_opus_fwd
-from aiter.test_common import benchmark, run_perftest
+from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.test_mha_common import (
     attention_ref,
     attn_bias_from_alibi_slopes,
@@ -1530,6 +1531,7 @@ def test_flash_attn_func_sink_requires_grad(d, grad_on):
     """Dense FlyDSL differentiates the sink. Other backends retain their guard."""
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU to build q/k/v")
+    torch.manual_seed(42)
     nheads, nheads_k = 8, 2
     qkv_kw = {
         "device": "cuda",
@@ -1544,16 +1546,165 @@ def test_flash_attn_func_sink_requires_grad(d, grad_on):
     )
     if mha_ops._supports_dense_flydsl(q, v):
         out = aiter.flash_attn_func(q, k, v, sink_ptr=sink)
-        out.sum().backward()
-        for x in (q, k, v) if grad_on == "qkv" else (sink,):
-            assert (
-                x.grad is not None
-                and x.grad.isfinite().all()
-                and x.grad.abs().max() > 0
-            )
+        ref = attention_ref(q.float(), k.float(), v.float(), sink=sink)[0]
+        inputs = (q, k, v) if grad_on == "qkv" else (sink,)
+        dout = torch.randn_like(out) * 0.25
+        actual = torch.autograd.grad(out, inputs, dout)
+        expected = torch.autograd.grad(ref, inputs, dout.float())
+        for grad, target in zip(actual, expected):
+            torch.testing.assert_close(grad, target, atol=0.01, rtol=0.02)
     else:
         with pytest.raises(NotImplementedError, match="sink"):
             aiter.flash_attn_func(q, k, v, sink_ptr=sink)
+
+
+def test_dense_fp8_ck_disabled_output(monkeypatch):
+    """The CK-free per-tensor interface preserves its FP32 accumulator."""
+    if get_gfx_runtime() != "gfx950" or not mha_ops._FLYDSL_AVAILABLE:
+        pytest.skip("requires gfx950 dense FlyDSL")
+    monkeypatch.setattr(mha_ops, "ENABLE_CK", False)
+    torch.manual_seed(42)
+    scales = [torch.tensor([x], device="cuda") for x in (0.125, 0.25, 0.0625)]
+    qkv = [
+        (torch.randn(2, s, h, 64, device="cuda") / scale).to(dtypes.fp8)
+        for (s, h), scale in zip(((17, 4), (33, 2), (33, 2)), scales)
+    ]
+    out = mha_ops.flash_attn_fp8_pertensor_func(*qkv, *scales)
+    ref = attention_ref(*(x.float() * s for x, s in zip(qkv, scales)))[0]
+    assert out.dtype == torch.float32
+    assert checkAllclose(ref, out, atol=0.005, rtol=0.01) == 0
+
+
+@pytest.mark.parametrize("enable_ck", [True, False])
+@pytest.mark.parametrize(
+    "feature",
+    [
+        "mha",
+        "gqa",
+        "dropout",
+        "sink",
+        "bias",
+        "broadcast_bias",
+        "alibi",
+        "causal_alibi",
+        "window",
+    ],
+)
+def test_dense_autograd_gfx950(feature, enable_ck, monkeypatch):
+    """Compare output-only, LSE-only and combined gradients with FP32 autograd."""
+    if get_gfx_runtime() != "gfx950" or not mha_ops._FLYDSL_AVAILABLE:
+        pytest.skip("requires gfx950 dense FlyDSL")
+    from aiter.ops.flydsl import fmha_kernels as fm
+    from aiter.ops.flydsl.kernels import fmha_dense_bwd_gfx950 as general
+
+    monkeypatch.setattr(mha_ops, "ENABLE_CK", enable_ck)
+    torch.manual_seed(42)
+    # Aligned D64 uses the tiled implementation. Odd lengths and unequal
+    # head dimensions exercise the general backward and its tail masks.
+    tiled = feature in ("mha", "gqa", "dropout")
+    b, h, hk = 2, 4, 4 if feature == "mha" else 2
+    sq, sk, d, dv = (32, 96, 64, 64) if tiled else (17, 23, 32, 24)
+    causal = feature in ("causal_alibi", "broadcast_bias")
+    window = (4, 2) if feature == "window" else (-1, -1)
+    dropout = 0.25 if feature == "dropout" else 0.0
+
+    def tensor(*shape, dtype=torch.float32):
+        return (torch.randn(*shape, device="cuda", dtype=dtype) * 0.5).requires_grad_()
+
+    q = tensor(b, sq, h, d, dtype=torch.bfloat16)
+    k = tensor(b, sk, hk, d, dtype=torch.bfloat16)
+    v = tensor(b, sk, hk, dv, dtype=torch.bfloat16)
+    params = {}
+    if feature == "sink":
+        params["sink_ptr"] = tensor(h)
+    elif feature == "bias":
+        params["bias"] = tensor(b, h, sq, sk)
+    elif feature == "broadcast_bias":
+        params["bias"] = tensor(sq, sk)
+    elif feature in ("alibi", "causal_alibi"):
+        shape = (h,) if causal else (b, h)
+        params["alibi_slopes"] = (
+            torch.linspace(0.01, 0.1, b * h if not causal else h, device="cuda")
+            .view(shape)
+            .requires_grad_()
+        )
+
+    out, lse, scores = aiter.flash_attn_func(
+        q,
+        k,
+        v,
+        dropout_p=dropout,
+        causal=causal,
+        window_size=window,
+        return_lse=True,
+        return_attn_probs=True,
+        **params,
+    )
+    mask = None
+    if dropout:
+        if enable_ck:
+            assert scores.dtype == torch.uint8
+            mask = ck_randval_to_dropout_mask(scores, dropout) >= 0
+        else:
+            assert scores.dtype == torch.float32
+            mask = ~torch.signbit(scores)
+        assert mask.any() and not mask.all()
+    elif not enable_ck:
+        assert scores is None
+
+    inputs = [q, k, v, *params.values()]
+    refs = [x.detach().float().requires_grad_() for x in inputs]
+    ref_params = dict(zip(params, refs[3:]))
+    bias = ref_params.get("bias")
+    if "alibi_slopes" in ref_params:
+        slopes = ref_params["alibi_slopes"].expand(b, h)
+        # CK's vertical ALiBi uses the absolute key index. Shifting
+        # every row by a constant would change LSE and its gradient.
+        if causal:
+            bias = slopes[:, :, None, None] * torch.arange(sk, device=q.device)
+        else:
+            bias = attn_bias_from_alibi_slopes(slopes, sq, sk)
+    ref_out, _, ref_lse = attention_ref(
+        *refs[:3],
+        attn_bias=bias,
+        sink=ref_params.get("sink_ptr"),
+        causal=causal,
+        window_size=window,
+        dropout_p=dropout,
+        dropout_mask=mask,
+    )
+    torch.testing.assert_close(out.float(), ref_out, atol=0.01, rtol=0.02)
+    torch.testing.assert_close(lse, ref_lse, atol=1e-4, rtol=1e-4)
+
+    dout = torch.randn_like(out) * 0.25
+    dlse = torch.randn_like(lse) * 0.25
+
+    def losses(o, l):
+        output_loss = (o.float() * dout).sum()
+        lse_loss = (l * dlse).sum()
+        return output_loss, lse_loss, output_loss + lse_loss
+
+    module, name = (fm, "_dense_tiled_bwd") if tiled else (general, "build_dense_bwd")
+    for mode, loss, ref_loss in zip(
+        ("out", "lse", "both"), losses(out, lse), losses(ref_out, ref_lse)
+    ):
+        with patch.object(module, name, wraps=getattr(module, name)) as backend:
+            grads = torch.autograd.grad(loss, inputs, retain_graph=True)
+            assert backend.called
+        targets = torch.autograd.grad(
+            ref_loss, refs, retain_graph=True, allow_unused=True
+        )
+        for param, grad, target in zip(("q", "k", "v", *params), grads, targets):
+            if mode == "lse" and param == "v":
+                assert target is None and grad.count_nonzero() == 0
+                continue
+            assert target is not None
+            assert (
+                checkAllclose(
+                    target, grad.float(), atol=0.005, rtol=0.02, msg=f"{mode} d{param}"
+                )
+                == 0
+            )
 
 
 @pytest.mark.parametrize("grad_on", ["qkv", "sink"])
