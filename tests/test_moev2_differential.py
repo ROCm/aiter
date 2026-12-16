@@ -967,6 +967,58 @@ def test_the_shards_together_check_what_the_serial_run_checks():
     assert any("known_declines.py does not list it" in p for p in serial[1])
 
 
+# Prints `compare(sys.argv[3])` in a fresh process for two of the arch's
+# swiglu_limit=7 keys: a per_1x32 one, its variant's preload key, which does not read
+# the swiglu_limit table, then the first SiLU per_1x128 one, which does. Arguments:
+# the tests directory, the repository root and the arch.
+_TWO_LIMIT_KEYS = """
+import json, sys
+
+sys.path[:0] = sys.argv[1:3]
+from moe_dispatch import snapshot
+
+snapshot._setup()
+from moe_dispatch import differential
+
+every_key = snapshot.dispatch_keys
+
+
+def two_keys(gfx, cu_num):
+    limited = [key for key in every_key(gfx, cu_num) if key.variant == "limit7"]
+    first = next(key for key in limited if "|per_1x32|" in key.label())
+    reads = next(
+        key for key in limited
+        if "|Silu|" in key.label() and "|per_1x128|" in key.label()
+    )
+    print(reads.label())
+    return [first, reads]
+
+
+snapshot.dispatch_keys = two_keys
+print(json.dumps(differential.compare(sys.argv[3])))
+"""
+
+
+def test_a_lone_arch_logs_as_after_the_others():
+    """Legacy logs its merge of a tuned table once per process: an arch checked alone
+    (`--arch gfx950`) would log the swiglu_limit table's at its first key that reads
+    it, which no variant's preload key may do, unless the comparison loads the table
+    up front (an earlier gfx942 used to)."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _TWO_LIMIT_KEYS, str(_HERE), str(_HERE.parent)]
+        + ["gfx950"],
+        cwd=_HERE.parent,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    reads, result = proc.stdout.splitlines()[-2:]
+    outcomes, problems, _ = json.loads(result)
+    assert outcomes["claimed"].get(reads) == "a8w8_blockscale"
+    assert not problems, "\n".join(problems)
+
+
 def _shard(claimed, problems=(), known=None):
     from moe_dispatch.differential import OUTCOMES
 
