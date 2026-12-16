@@ -50,8 +50,8 @@ already in its inbox when its kernel starts, so its first wave finishes a round
 in a few microseconds, and a wave that the GEMMs keep from starting can read the
 block's colour after that first wave has stored the next one. Such a wave works
 a round ahead and the group hangs. The colour store must wait for every wave of
-the block; without that, this has hung within 13k calls in every run so far.
-It runs under ``--full`` only.
+the block; without that barrier, a late wave hangs the group. It runs under
+``--full`` only.
 
 ``--extended`` adds what production does not run: spot checks of pinned
 configurations no shipped rung uses, at each world size run, and the spot-check
@@ -359,10 +359,11 @@ LATE_RANK_CALLS = 50_000
 LATE_RANK_SLEEP_CYCLES = 20_000
 LATE_RANK_GEMMS = 4
 LATE_RANK_GEMM_DIM = 2048
-# Calls between checks that the GPU is still making progress, and how long one
-# check waits before calling it a hang.
-LATE_RANK_CHECK_EVERY = 64
-LATE_RANK_HANG_S = 20.0
+# Calls per batch: each ends with a stream sync, which paces the CPU against the
+# GPU, and a check of the last call's result. The spawn timeout is the hang
+# deadline; the run takes well under a minute with a cold JIT cache.
+LATE_RANK_BATCH = 64
+LATE_RANK_TIMEOUT_S = 180
 
 ZERO_BYTES_TIMEOUT_S = 300
 ZERO_BYTES_HIDDENS = (4096, 2880)
@@ -1125,13 +1126,14 @@ def _zero_bytes_rank(rank: int, tp: int, init_method: str, operation: str) -> di
     return {"rows": rows}
 
 
-def _late_rank(rank: int, tp: int, init_method: str) -> dict:
+def _late_rank(rank: int, tp: int, init_method: str, calls: int) -> dict:
     """One rank of the late-rank spawn.
 
     The last rank sleeps on its stream before every call and keeps GEMMs queued
-    on a side stream; every rank runs the same pinned 8-wave rung. A hang raises
-    rather than tearing down, since teardown would wait on the stuck kernel; the
-    spawn then terminates the pool.
+    on a side stream; every rank runs the same pinned 8-wave rung. The result of
+    the last call of every batch is checked, after ``out`` is filled with NaN.
+    A hang blocks the batch sync; the spawn's timeout then terminates the pool,
+    since a teardown would wait on the stuck kernel as well.
     """
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
@@ -1142,38 +1144,39 @@ def _late_rank(rank: int, tp: int, init_method: str) -> dict:
     out = torch.empty_like(inp)
     exact = _rank_order_sum(parts)
     late = rank == tp - 1
-    side = torch.cuda.Stream(device=device)
-    gemm = torch.randn(
-        LATE_RANK_GEMM_DIM, LATE_RANK_GEMM_DIM, dtype=torch.bfloat16, device=device
-    )
-    # The first GEMM pays the BLAS start-up; keep it out of the loop.
-    with torch.cuda.stream(side):
-        gemm = gemm @ gemm
+    if late:
+        # Side-stream GEMMs only contend for the CUs; their values are noise.
+        side = torch.cuda.Stream(device=device)
+        gemm = torch.randn(
+            LATE_RANK_GEMM_DIM, LATE_RANK_GEMM_DIM, dtype=torch.bfloat16, device=device
+        )
+        gemm_out = torch.empty_like(gemm)
+        # The first GEMM pays the BLAS start-up; keep it out of the loop.
+        with torch.cuda.stream(side):
+            torch.matmul(gemm, gemm, out=gemm_out)
+        side_done = None
     torch.cuda.synchronize()
     import torch.distributed as dist
 
     dist.barrier(group=cpu_group)
-    side_done = None
     mismatches = 0
-    for call in range(LATE_RANK_CALLS):
-        if late:
-            if side_done is None or side_done.query():
-                with torch.cuda.stream(side):
-                    for _ in range(LATE_RANK_GEMMS):
-                        gemm = (gemm @ gemm) * 1e-3
-                side_done = side.record_event()
-            torch.cuda._sleep(LATE_RANK_SLEEP_CYCLES)
-        eng.allreduce(inp, out)
-        if call % LATE_RANK_CHECK_EVERY == LATE_RANK_CHECK_EVERY - 1:
-            done = torch.cuda.current_stream().record_event()
-            deadline = time.monotonic() + LATE_RANK_HANG_S
-            while not done.query():
-                if time.monotonic() > deadline:
-                    raise RuntimeError(f"rank {rank}: hung near call {call}")
-                time.sleep(1e-4)
-            mismatches += int((out.view(torch.int16) != exact.view(torch.int16)).sum())
+    for start in range(0, calls, LATE_RANK_BATCH):
+        stop = min(start + LATE_RANK_BATCH, calls)
+        for call in range(start, stop):
+            if late:
+                if side_done is None or side_done.query():
+                    with torch.cuda.stream(side):
+                        for _ in range(LATE_RANK_GEMMS):
+                            torch.matmul(gemm, gemm, out=gemm_out)
+                    side_done = side.record_event()
+                torch.cuda._sleep(LATE_RANK_SLEEP_CYCLES)
+            if call == stop - 1:
+                out.fill_(float("nan"))
+            eng.allreduce(inp, out)
+        torch.cuda.current_stream().synchronize()
+        mismatches += int((out.view(torch.int16) != exact.view(torch.int16)).sum())
     _teardown(eng, cpu_group)
-    return {"calls": LATE_RANK_CALLS, "mismatches": mismatches}
+    return {"calls": calls, "mismatches": mismatches}
 
 
 def _spawn(target, world_size: int, *, timeout: float | None = None, **kwds) -> list:
@@ -3225,19 +3228,19 @@ def test_one_shot_allreduce_late_rank(tp, calls):
     """One rank always late, with GEMMs beside it: no wave may start a round
     ahead of its block (see the module docstring)."""
     try:
-        ranks = _spawn(_late_rank, tp)
+        ranks = _spawn(_late_rank, tp, timeout=LATE_RANK_TIMEOUT_S, calls=calls)
         fails = [
             f"rank {rank}: {r['mismatches']} bf16 lanes differ from the rank-order "
             "reference"
             for rank, r in enumerate(ranks)
             if r["mismatches"]
         ]
-    except (RuntimeError, multiprocessing.TimeoutError) as e:
+    except multiprocessing.TimeoutError:
         ranks = None
         fails = [
             (
-                f"hang: {e or 'timed out'}; a wave of an 8-wave block most likely read "
-                "the colour after thread 0 had stored the next one"
+                "hang: timed out; a wave of an 8-wave block most likely read the "
+                "colour after thread 0 had stored the next one"
             )
         ]
     _check(f"tp={tp} late rank", fails)
