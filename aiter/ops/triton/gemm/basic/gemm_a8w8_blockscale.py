@@ -129,6 +129,7 @@ def _launch_gemm_a8w8_blockscale_gfx1250(
         GROUP_SIZE_M=config["GROUP_SIZE_M"],
         NUM_KSPLIT=num_ksplit,
         SPLITK_BLOCK_SIZE=config["SPLITK_BLOCK_SIZE"],
+        EVEN_SPLITS=K % config["SPLITK_BLOCK_SIZE"] == 0,
         num_warps=num_warps,
         warp_bases=tuple(warp_bases),
         cache_modifier=config["cache_modifier"],

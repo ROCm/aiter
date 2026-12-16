@@ -33,6 +33,7 @@ _gemm_a8w8_blockscale_repr = make_kernel_repr(
         "NUM_KSPLIT",
         "SPLITK_BLOCK_SIZE",
         "EVEN_K",
+        "EVEN_SPLITS",
         "num_warps",
         "cache_modifier",
         "NUM_BUFFERS",
@@ -133,6 +134,19 @@ def _load_scales(
 
 
 @gluon.jit
+def _clamped_scale_ptrs(
+    a_scale_base, b_scale_base, k_group, last_group, stride_ascale_k, stride_bscale_k
+):
+    """Scale pointers of K group min(k_group, last_group): a group past the split has
+    zero-filled TDM tiles, so the scales of the last group serve it."""
+    k_group = gl.minimum(k_group, last_group)
+    return (
+        a_scale_base + k_group * stride_ascale_k,
+        b_scale_base + k_group * stride_bscale_k,
+    )
+
+
+@gluon.jit
 def _scaled_wmma(
     acc,
     zeros,
@@ -195,6 +209,7 @@ def _k_loop_preshuffled(
     NUM_BUFFERS: gl.constexpr,
     TDM_OPS_PER_STAGE: gl.constexpr,
     SCALAR_B_SCALE: gl.constexpr,
+    EVEN_SPLITS: gl.constexpr,
     TDM_FUSION: gl.constexpr,
     num_warps: gl.constexpr,
     num_ctas: gl.constexpr,
@@ -205,6 +220,8 @@ def _k_loop_preshuffled(
 ):
     """K loop for preshuffled B: the A scales stay in registers, the scales of the next tile
     load before its TDM copy, and one a_scale x b_scale tile scales each WMMA."""
+    a_scale_base = a_scale_ptr
+    b_scale_base = b_scale_ptr
     a_scale, b_scale = _load_scales(a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, SCALAR_B_SCALE, True, cache_modifier)  # fmt: skip
     num_loads = 0
     num_computes = 0
@@ -239,12 +256,17 @@ def _k_loop_preshuffled(
 
     # Drain the tiles in flight.
     for i in gl.static_range(NUM_BUFFERS - 2):
-        a_scale_ptr += stride_ascale_k
-        b_scale_ptr += stride_bscale_k
+        if EVEN_SPLITS:
+            a_scale_ptr += stride_ascale_k
+            b_scale_ptr += stride_bscale_k
+            a_ptr, b_ptr = a_scale_ptr, b_scale_ptr
+        else:
+            # A split shorter than the pipeline has no scales past its last group.
+            a_ptr, b_ptr = _clamped_scale_ptrs(a_scale_base, b_scale_base, gl.maximum(NUM_K_ITER - (NUM_BUFFERS - 1), 0) + i + 1, NUM_K_ITER - 1, stride_ascale_k, stride_bscale_k)  # fmt: skip
         if not SCALAR_B_SCALE:
             cur_b_scale = smem_b_scale.load(layout=gl.SliceLayout(0, wmma_layout))
         acc = _scaled_wmma(acc, zeros, cur_a, cur_b, cur_a_scale, cur_b_scale, SCALAR_B_SCALE, True)  # fmt: skip
-        a_scale, b_scale = _load_scales(a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, SCALAR_B_SCALE, True, cache_modifier)  # fmt: skip
+        a_scale, b_scale = _load_scales(a_ptr, b_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, SCALAR_B_SCALE, True, cache_modifier)  # fmt: skip
         _wait_tiles((NUM_BUFFERS - 3 - i) * TDM_OPS_PER_STAGE, num_ctas)
         num_computes += 1
         cur_a, cur_b = _read_tile(smem_a, smem_b, num_computes % NUM_BUFFERS, BLOCK_SIZE_N, BLOCK_SIZE_K, True, dot_a_layout, dot_b_layout)  # fmt: skip
@@ -282,8 +304,11 @@ def _k_loop_plain(
     BLOCK_SIZE_N: gl.constexpr,
     BLOCK_SIZE_K: gl.constexpr,
     NUM_BUFFERS: gl.constexpr,
+    B_PRESHUFFLED: gl.constexpr,
+    B_K_ELEMS: gl.constexpr,
     TDM_OPS_PER_STAGE: gl.constexpr,
     SCALAR_B_SCALE: gl.constexpr,
+    EVEN_SPLITS: gl.constexpr,
     TDM_FUSION: gl.constexpr,
     num_warps: gl.constexpr,
     num_ctas: gl.constexpr,
@@ -292,16 +317,19 @@ def _k_loop_plain(
     dot_a_layout: gl.constexpr,
     dot_b_layout: gl.constexpr,
 ):
-    """K loop for B as (N, K): both scales go through LDS, the scales of the next tile load
-    after its LDS read, and each WMMA is scaled by the two broadcast scale vectors."""
+    """K loop that keeps both scales in LDS: the scales of the next tile load after its LDS
+    read, and each WMMA is scaled by the two broadcast scale vectors. It runs B as (N, K),
+    and preshuffled B in a cluster (B_K_ELEMS, B_PRESHUFFLED give the B layout)."""
+    a_scale_base = a_scale_ptr
+    b_scale_base = b_scale_ptr
     a_scale, b_scale = _load_scales(a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, SCALAR_B_SCALE, False, cache_modifier)  # fmt: skip
     num_loads = 0
     num_computes = 0
     for _ in gl.static_range(NUM_BUFFERS - 1):
-        _issue_tile_loads(a_desc, b_desc, smem_a, smem_b, num_loads, off_am, off_bn, BLOCK_SIZE_K, 1, NUM_BUFFERS, num_warps, TDM_FUSION)  # fmt: skip
+        _issue_tile_loads(a_desc, b_desc, smem_a, smem_b, num_loads, off_am, off_bn, BLOCK_SIZE_K, B_K_ELEMS, NUM_BUFFERS, num_warps, TDM_FUSION)  # fmt: skip
         num_loads += 1
     _wait_tiles((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE, num_ctas)
-    cur_a, cur_b = _read_tile(smem_a, smem_b, 0, BLOCK_SIZE_N, BLOCK_SIZE_K, False, dot_a_layout, dot_b_layout)  # fmt: skip
+    cur_a, cur_b = _read_tile(smem_a, smem_b, 0, BLOCK_SIZE_N, BLOCK_SIZE_K, B_PRESHUFFLED, dot_a_layout, dot_b_layout)  # fmt: skip
     smem_a_scale.store(a_scale)
     if not SCALAR_B_SCALE:
         smem_b_scale.store(b_scale)
@@ -312,11 +340,11 @@ def _k_loop_plain(
         if not SCALAR_B_SCALE:
             cur_b_scale = smem_b_scale.load(layout=gl.SliceLayout(0, wmma_layout))
         acc = _scaled_wmma(acc, zeros, cur_a, cur_b, cur_a_scale, cur_b_scale, SCALAR_B_SCALE, False)  # fmt: skip
-        _issue_tile_loads(a_desc, b_desc, smem_a, smem_b, num_loads, off_am, off_bn, BLOCK_SIZE_K, 1, NUM_BUFFERS, num_warps, TDM_FUSION)  # fmt: skip
+        _issue_tile_loads(a_desc, b_desc, smem_a, smem_b, num_loads, off_am, off_bn, BLOCK_SIZE_K, B_K_ELEMS, NUM_BUFFERS, num_warps, TDM_FUSION)  # fmt: skip
         _wait_tiles((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE, num_ctas)
         num_loads += 1
         num_computes += 1
-        cur_a, cur_b = _read_tile(smem_a, smem_b, num_computes % NUM_BUFFERS, BLOCK_SIZE_N, BLOCK_SIZE_K, False, dot_a_layout, dot_b_layout)  # fmt: skip
+        cur_a, cur_b = _read_tile(smem_a, smem_b, num_computes % NUM_BUFFERS, BLOCK_SIZE_N, BLOCK_SIZE_K, B_PRESHUFFLED, dot_a_layout, dot_b_layout)  # fmt: skip
         a_scale_ptr += stride_ascale_k
         b_scale_ptr += stride_bscale_k
         a_scale, b_scale = _load_scales(a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, SCALAR_B_SCALE, False, cache_modifier)  # fmt: skip
@@ -331,10 +359,15 @@ def _k_loop_plain(
         cur_b_scale = smem_b_scale.load(layout=gl.SliceLayout(0, wmma_layout))
     for i in gl.static_range(NUM_BUFFERS - 2):
         _wait_tiles((NUM_BUFFERS - 3 - i) * TDM_OPS_PER_STAGE, num_ctas)
-        a_scale_ptr += stride_ascale_k
-        b_scale_ptr += stride_bscale_k
-        a_scale, b_scale = _load_scales(a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, SCALAR_B_SCALE, False, cache_modifier)  # fmt: skip
-        next_a, next_b = _read_tile(smem_a, smem_b, (num_computes + 1) % NUM_BUFFERS, BLOCK_SIZE_N, BLOCK_SIZE_K, False, dot_a_layout, dot_b_layout)  # fmt: skip
+        if EVEN_SPLITS:
+            a_scale_ptr += stride_ascale_k
+            b_scale_ptr += stride_bscale_k
+            a_ptr, b_ptr = a_scale_ptr, b_scale_ptr
+        else:
+            # A split shorter than the pipeline has no scales past its last group.
+            a_ptr, b_ptr = _clamped_scale_ptrs(a_scale_base, b_scale_base, gl.maximum(NUM_K_ITER - (NUM_BUFFERS - 1), 0) + i + 1, NUM_K_ITER - 1, stride_ascale_k, stride_bscale_k)  # fmt: skip
+        a_scale, b_scale = _load_scales(a_ptr, b_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, SCALAR_B_SCALE, False, cache_modifier)  # fmt: skip
+        next_a, next_b = _read_tile(smem_a, smem_b, (num_computes + 1) % NUM_BUFFERS, BLOCK_SIZE_N, BLOCK_SIZE_K, B_PRESHUFFLED, dot_a_layout, dot_b_layout)  # fmt: skip
         acc = _scaled_wmma(acc, zeros, cur_a, cur_b, cur_a_scale, cur_b_scale, SCALAR_B_SCALE, False)  # fmt: skip
         cur_a = next_a
         cur_b = next_b
@@ -386,6 +419,7 @@ def gemm_a8w8_blockscale_gfx1250(
     NUM_KSPLIT: gl.constexpr,
     SPLITK_BLOCK_SIZE: gl.constexpr,
     EVEN_K: gl.constexpr,
+    EVEN_SPLITS: gl.constexpr,
     num_warps: gl.constexpr,
     warp_bases: gl.constexpr,
     cache_modifier: gl.constexpr,
@@ -402,12 +436,13 @@ def gemm_a8w8_blockscale_gfx1250(
     (N // 16, K * 16). a_scale has one value per row and GROUP_K elements of K;
     b_scale one per GROUP_N x GROUP_K block. A K tile is one scale group
     (BLOCK_SIZE_K == GROUP_K), so each WMMA result is scaled before it is added.
-    Each B layout has its own K-loop schedule of the scales (_k_loop_preshuffled,
-    _k_loop_plain).
+    Each B layout has its own K-loop schedule of the scales: _k_loop_preshuffled for
+    preshuffled B in one CTA, _k_loop_plain otherwise.
 
     BLOCK_SIZE_M x BLOCK_SIZE_N is the tile of a cluster of num_ctas CTAs. TDM streams
     the K tiles NUM_BUFFERS - 1 deep. With split-K, c_ptr is the fp32 (NUM_KSPLIT, M, N)
-    slab of the partial tiles.
+    slab of the partial tiles. EVEN_SPLITS: every split has SPLITK_BLOCK_SIZE elements of K
+    (the host knows K); else the last split is shorter.
     """
     CTAS_M: gl.constexpr = cluster_shape(num_ctas, BLOCK_SIZE_M, BLOCK_SIZE_N)[0]
     CTAS_N: gl.constexpr = num_ctas // CTAS_M
@@ -444,7 +479,11 @@ def gemm_a8w8_blockscale_gfx1250(
     k_split_offset = pid_k * SPLITK_BLOCK_SIZE
     K_local = K - k_split_offset
     if NUM_KSPLIT > 1:
-        K_local = SPLITK_BLOCK_SIZE
+        if EVEN_SPLITS:
+            K_local = SPLITK_BLOCK_SIZE
+        else:
+            # The last split is shorter than SPLITK_BLOCK_SIZE.
+            K_local = gl.minimum(K_local, SPLITK_BLOCK_SIZE)
     NUM_K_ITER = gl.cdiv(K_local, BLOCK_SIZE_K)
 
     # ---- layouts. The CGA bases are [] for one CTA. ----
@@ -525,13 +564,15 @@ def gemm_a8w8_blockscale_gfx1250(
     acc = gl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype, layout=wmma_layout)
     zeros = gl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype, layout=wmma_layout)
 
-    if B_PRESHUFFLED:
-        acc = _k_loop_preshuffled(acc, zeros, a_desc, b_desc, smem_a, smem_b, smem_b_scale, a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, stride_ascale_k, stride_bscale_k, off_am, off_bn, NUM_K_ITER, BLOCK_SIZE_N, BLOCK_SIZE_K, NUM_BUFFERS, TDM_OPS_PER_STAGE, SCALAR_B_SCALE, TDM_FUSION, num_warps, num_ctas, cache_modifier, wmma_layout, dot_a_layout, dot_b_layout)  # fmt: skip
+    # With a cluster, the preshuffled schedule deadlocks on large grids: both B layouts
+    # then take the plain schedule.
+    if B_PRESHUFFLED and num_ctas == 1:
+        acc = _k_loop_preshuffled(acc, zeros, a_desc, b_desc, smem_a, smem_b, smem_b_scale, a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, stride_ascale_k, stride_bscale_k, off_am, off_bn, NUM_K_ITER, BLOCK_SIZE_N, BLOCK_SIZE_K, NUM_BUFFERS, TDM_OPS_PER_STAGE, SCALAR_B_SCALE, EVEN_SPLITS, TDM_FUSION, num_warps, num_ctas, cache_modifier, wmma_layout, dot_a_layout, dot_b_layout)  # fmt: skip
     else:
         smem_a_scale = gl.allocate_shared_memory(
             gl.float32, [BLOCK_SIZE_M], layout=shared_scale_m
         )
-        acc = _k_loop_plain(acc, zeros, a_desc, b_desc, smem_a, smem_b, smem_a_scale, smem_b_scale, a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, stride_ascale_k, stride_bscale_k, off_am, off_bn, NUM_K_ITER, BLOCK_SIZE_N, BLOCK_SIZE_K, NUM_BUFFERS, TDM_OPS_PER_STAGE, SCALAR_B_SCALE, TDM_FUSION, num_warps, num_ctas, cache_modifier, wmma_layout, dot_a_layout, dot_b_layout)  # fmt: skip
+        acc = _k_loop_plain(acc, zeros, a_desc, b_desc, smem_a, smem_b, smem_a_scale, smem_b_scale, a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, stride_ascale_k, stride_bscale_k, off_am, off_bn, NUM_K_ITER, BLOCK_SIZE_N, BLOCK_SIZE_K, NUM_BUFFERS, B_PRESHUFFLED, B_K_ELEMS, TDM_OPS_PER_STAGE, SCALAR_B_SCALE, EVEN_SPLITS, TDM_FUSION, num_warps, num_ctas, cache_modifier, wmma_layout, dot_a_layout, dot_b_layout)  # fmt: skip
 
     # The padding interval of the TDM store is the row of the per-CTA tile.
     tdm_shared_c: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
