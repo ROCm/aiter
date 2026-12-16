@@ -92,7 +92,7 @@ def build_sparse_mla(device, width, splits):
 
 
 def build_sparse_merge(width, splits, vector_heads=None):
-    """Combine partial softmax numerators and denominators in FP32."""
+    """Merge packed BF16 vectors or scalar FP32 numerators with FP32 statistics."""
     @flyc.kernel
     def sparse_mla_merge(partials: fx.Tensor, output: fx.Tensor):
         token = fx.block_idx.x
@@ -111,9 +111,10 @@ def build_sparse_merge(width, splits, vector_heads=None):
             row = token * vector_heads + head
             value = fx.Vector.filled(4, 0.0, fx.Float32)
             for split in fx.range_constexpr(splits):
-                offset = (row * splits + split) * (width + 4) + lane * 4
-                part = fx.add_offset(fx.get_iter(partials), offset).load(T.vec(4, T.f32))
-                value = value + fx.Vector(part) * weights[split]
+                offset = (row * splits + split) * (width + 4) + lane * 2
+                part = fx.add_offset(fx.get_iter(partials), offset).load(T.vec(2, T.f32))
+                numerator = fx.Vector(part).bitcast(fx.BFloat16).to(fx.Float32)
+                value = value + numerator * weights[split]
             result = value * (fx.Float32(1.0) / denominator)
             target = fx.add_offset(fx.get_iter(output), row * width + lane * 4)
             target.store(result.to(fx.BFloat16))

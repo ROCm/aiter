@@ -178,9 +178,15 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
                 normalized = fx.Vector(results[chunk]) * inverse
                 fx.add_offset(fx.get_iter(output), base + chunk * 16).store(normalized.to(fx.BFloat16))
         else:
-            target = ((token * heads + head) * splits + split) * (width + 4) + half * 8
+            target = ((token * heads + head) * splits + split) * (width + 4)
             for chunk in range_constexpr(chunks):
-                fx.add_offset(fx.get_iter(partials), target + chunk * 16).store(fx.Vector(results[chunk]))
+                column = half * 8 + chunk * 16
+                numerator = fx.Vector(results[chunk])
+                if fx.const_expr(vector_merge):
+                    packed = numerator.to(fx.BFloat16).bitcast(fx.Float32)
+                    fx.add_offset(fx.get_iter(partials), target + column // 2).store(packed)
+                else:
+                    fx.add_offset(fx.get_iter(partials), target + column).store(numerator)
             if half == 0:
                 maximum = fx.Float32(results[chunks])
                 partials[token, head, split, width] = maximum / log2e if use_exp2 else maximum
