@@ -6,10 +6,21 @@ import pytest
 import torch
 
 from aiter.ops.triton.gated_delta_net import fused_rearrange_sigmoid_gated_delta_rule
+from aiter.ops.triton.gated_delta_net.fused_rearrange_sigmoid_gdr import (
+    _defer_spec_state_config,
+)
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 cuda_ok = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA/HIP device required"
 )
+
+
+def _requires_defer_spec_state_table():
+    # The deferred mode runs only on an arch with its launch table; elsewhere
+    # the wrapper raises.
+    if _defer_spec_state_config() is None:
+        pytest.skip(f"no defer_spec_state launch table for {get_arch()}")
 
 
 def _softplus(x: torch.Tensor, beta: float, threshold: float) -> torch.Tensor:
@@ -326,6 +337,7 @@ def test_fused_rearrange_sigmoid_gdr_defer_spec_state(N: int, max_t: int):
     # Every sequence replays every (T, accepted) case of _replay_schedule. The
     # outputs of each step match the reference only if the replay gives the
     # state after the accepted tokens of the previous step.
+    _requires_defer_spec_state_table()
     device = "cuda"
     H, HV, K, V, dtype = 2, 6, 128, 128, torch.bfloat16
     key_dim, value_dim = H * K, HV * V
@@ -418,6 +430,7 @@ def _defer_inputs(
 def test_fused_rearrange_sigmoid_gdr_defer_spec_state_record_slot():
     # A row whose record slot is -1 keeps no records; nothing outside the
     # state pool (here the slot just before it) is written.
+    _requires_defer_spec_state_table()
     torch.manual_seed(0)
     HV, V = 6, 128
     pool = 0.1 * torch.randn(4, HV, V, 128, device="cuda", dtype=torch.float32)
@@ -446,6 +459,7 @@ def test_fused_rearrange_sigmoid_gdr_defer_spec_state_record_capacity():
     # one record (1,168 floats per head), but 15 records need 17,520 floats.
     # The kernel drops the records past the slot, so the slot after the record
     # slot is not written.
+    _requires_defer_spec_state_table()
     torch.manual_seed(0)
     pool = 0.1 * torch.randn(4, 1, 128, 128, device="cuda", dtype=torch.float32)
     canary = pool[3].clone()

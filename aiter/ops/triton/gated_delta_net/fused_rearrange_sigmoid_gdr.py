@@ -16,6 +16,7 @@ import triton
 from aiter.ops.triton._triton_kernels.gated_delta_net.decode.fused_rearrange_sigmoid_gdr import (
     fused_rearrange_sigmoid_gated_delta_rule_update_kernel,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.config_utils import (
     load_config_json,
     resolve_config_dir,
@@ -23,14 +24,20 @@ from aiter.ops.triton.utils.config_utils import (
 )
 
 
+def _defer_spec_state_config_path() -> str:
+    cfg_dir = resolve_config_dir("attention", "FUSED_REARRANGE_SIGMOID_GDR")
+    return f"{cfg_dir}/DEFAULT.json"
+
+
 @functools.cache
-def _defer_spec_state_config() -> dict:
+def _defer_spec_state_config() -> dict | None:
     """Deferred spec-decode launch table of this arch: ``BV`` and, per number
     of sequences, ``num_warps`` and ``num_stages``. The deferred mode is bound
     by its token loop, so it runs more, smaller programs than per-token mode.
+    ``None`` on an arch without the table, where the mode is not available.
     """
-    cfg_dir = resolve_config_dir("attention", "FUSED_REARRANGE_SIGMOID_GDR")
-    return load_config_json(f"{cfg_dir}/DEFAULT.json")["defer_spec_state"]
+    table = load_config_json(_defer_spec_state_config_path(), required=False)
+    return None if table is None else table["defer_spec_state"]
 
 
 def _flydsl_gdr_enabled() -> bool:
@@ -236,7 +243,10 @@ def fused_rearrange_sigmoid_gated_delta_rule(
     row whose slot 1 is -1 keeps no records, so it must accept one token. A
     sequence must have at most ``ssm_state_indices.size(1)`` tokens. The kernel
     does not write the records of extra tokens, so they do not corrupt memory,
-    but the next step then cannot replay them.
+    but the next step then cannot replay them. The mode needs the launch table
+    of the running arch,
+    ``configs/<arch>/triton/attention/fused_rearrange_sigmoid_gdr/DEFAULT.json``;
+    without it, the call raises ``FileNotFoundError``.
     """
     # Spelled as raised ``AssertionError``s rather than ``assert`` statements,
     # keeping the type a caller may already handle while ``python -O`` can no
@@ -305,6 +315,11 @@ def fused_rearrange_sigmoid_gated_delta_rule(
         # BV sets the record layout, so it must not change between steps: the
         # config has one BV per arch, and only the launch is keyed by N.
         defer_cfg = _defer_spec_state_config()
+        if defer_cfg is None:
+            raise FileNotFoundError(
+                f"defer_spec_state has no launch table for {get_arch()}: "
+                f"{_defer_spec_state_config_path()} does not exist"
+            )
         BV = min(triton.next_power_of_2(V), defer_cfg["BV"])
         launch = select_leq_config(defer_cfg["launch"], N, prefix="N_LEQ_")
         num_warps, num_stages = launch["num_warps"], launch["num_stages"]
