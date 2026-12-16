@@ -45,6 +45,21 @@ def test_a_compiled_op_reports_its_own_parameters():
     assert parameters["gemma_norm"].default is False
 
 
+def test_legacy_schema_receives_explicit_mutations(monkeypatch):
+    from torch._custom_op import impl
+
+    from aiter.jit.utils.torch_guard import generate_schema
+    from aiter.ops.rmsnorm import rmsnorm
+
+    def legacy_schema(func, mutations):
+        assert mutations == ["out"]
+        return generate_schema(func, mutations)
+
+    monkeypatch.delattr(torch.library, "infer_schema", raising=False)
+    monkeypatch.setattr(impl, "infer_schema", legacy_schema, raising=False)
+    torch_compile_guard(mutates_args=["out"])(rmsnorm.__wrapped__)
+
+
 def test_a_compiled_op_can_be_routed_without_the_generic_binder():
     """The contract is only usable if a binder can be generated against it."""
 

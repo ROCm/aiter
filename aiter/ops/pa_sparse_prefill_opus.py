@@ -12,6 +12,7 @@ import torch
 from ..jit.utils.torch_guard import torch_compile_guard
 from .mla_sparse_prefill import (
     _mla_sparse_prefill_routed,
+    _mla_sparse_prefill_v4_native,
     _mla_sparse_prefill_v4_routed,
     _opus_sparse_prefill_v4,
     _v4_auto_tries_asm,
@@ -166,6 +167,10 @@ def pa_sparse_prefill_fp8_opus(
     enters the routed ``mla_sparse_prefill_v4`` layer, so a provider serving
     that contract serves callers of this name. Where the default would try asm
     first, or when ``kv_dma_layout=True`` is requested, it runs opus directly.
+
+    ``out`` is a pre-allocated output buffer, and (as on ``mla_sparse_prefill_v4``
+    itself) naming it bypasses the routed contract, which carries no output
+    buffer: a provider is only offered the allocating form.
     """
     args = (
         q_nope,
@@ -183,7 +188,9 @@ def pa_sparse_prefill_fp8_opus(
         out,
     )
     if not kv_dma_layout and not _v4_auto_tries_asm(q_nope, attn_sink, None):
-        return _mla_sparse_prefill_v4_routed(*args)
+        if out is None:
+            return _mla_sparse_prefill_v4_routed(*args[:-1])
+        return _mla_sparse_prefill_v4_native(*args, None)
     return _opus_sparse_prefill_v4(*args, kv_dma_layout=kv_dma_layout)
 
 

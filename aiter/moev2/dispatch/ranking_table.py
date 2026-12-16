@@ -121,8 +121,8 @@ RANKING = (
     # get_2stage_cfgs without a tuned row, 1x128 fp8: keys in fused_moe_1stage_dict run
     # 1-stage ASM `fmoe_fp8_blockscale_g1u1` when `token > 32`, `inter_dim % 128 == 0`
     # and the kernel library has a kernel for the shape; everything else takes the CK
-    # branch, with the 1x128 block_m and split-K defaults. Legacy also requires no
-    # clamping swiglu_limit there, which holds for every 1x128 key a local path takes.
+    # branch, with the 1x128 block_m and split-K defaults. A clamped SiLU
+    # (`clamps_silu`) never runs it.
     Entry(
         "fp8_blockscale",
         match(quant_type=QuantType.per_1x128, w1_dtype=FP8),
@@ -133,6 +133,7 @@ RANKING = (
                     m__gt=32,
                     inter_dim_128=True,
                     blockscale_1stage_kernel=True,
+                    clamps_silu=False,
                 ),
                 prefer=[ASM_1STAGE],
             ),
