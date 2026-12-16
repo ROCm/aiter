@@ -239,6 +239,25 @@ def _expect_value_error(fn, text):
         raise AssertionError(f"expected ValueError: {text}")
 
 
+def _expect_setup_failure_everywhere(heads, seq_local, node_size, recipe):
+    """A Q exchange that fails to set up raises on every rank instead of hanging the rest."""
+
+    class Broken:
+        def __init__(self, *args, **kwargs):
+            raise OSError("simulated Q exchange failure")
+
+    saved = fused_gather_attention.SdmaExchange, fused_gather_attention.RdmaExchange
+    fused_gather_attention.SdmaExchange = fused_gather_attention.RdmaExchange = Broken
+    try:
+        FusedGatherAttention(heads, seq_local, node_size=node_size, recipe=recipe)
+    except (OSError, RuntimeError) as error:
+        assert "simulated Q exchange failure" in str(error), error
+    else:
+        raise AssertionError("expected the Q exchange setup failure on every rank")
+    finally:
+        fused_gather_attention.SdmaExchange, fused_gather_attention.RdmaExchange = saved
+
+
 def worker(rank, world, case, calls, iters, results):
     os.environ["LOCAL_RANK"] = str(rank)
     torch.cuda.set_device(rank)
@@ -339,6 +358,8 @@ def worker(rank, world, case, calls, iters, results):
         ms = _ms_per_call(lambda: op(q, k, v, outs[0], valid_kv_len=valid), iters)
         assert not op.timed_out(), "an arrival wait timed out during timing"
         op.close()
+        if node_size < world:
+            _expect_setup_failure_everywhere(heads, seq_local, node_size, recipe)
         if rank == 0:
             results.put(
                 {

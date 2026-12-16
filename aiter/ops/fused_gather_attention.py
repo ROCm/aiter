@@ -899,6 +899,27 @@ def _ranks_per_host(group):
     return size
 
 
+def _in_turns(turns, mine, make, group, what):
+    """make() in turn `mine` of `turns`, with every rank of `group` in step between turns. If it
+    raises on some ranks, they re-raise and every other rank raises RuntimeError, where a plain
+    barrier would leave the others waiting."""
+    built, cause = None, None
+    for turn in range(turns):
+        if turn == mine:
+            try:
+                built = make()
+            except Exception as exc:  # noqa: BLE001 (re-raised once every rank knows)
+                cause = exc
+        errs = [None] * dist.get_world_size(group)
+        dist.all_gather_object(errs, repr(cause) if cause else "", group=group)
+        if cause is not None:
+            raise cause
+        bad = {r: e for r, e in enumerate(errs) if e}
+        if bad:
+            raise RuntimeError(f"{what} setup failed on ranks {bad}")
+    return built
+
+
 _RESERVED = []
 
 
@@ -1029,34 +1050,38 @@ class FusedGatherAttention:
                 group,
                 torch.device("cuda", torch.cuda.current_device()),
             )
+
+        def make_gather():
+            if self.quant is None:
+                return SdmaGather(
+                    heads,
+                    local_seq,
+                    head_dim=head_dim,
+                    num_queues=num_queues,
+                    group=kv_group,
+                    dtype=dtype,
+                    buffers=2,
+                )
+            fr = SdmaPieceGather(
+                heads,
+                self.quant.regions(),
+                self.quant.pieces,
+                num_queues=num_queues,
+                group=kv_group,
+                buffers=2,
+                name=f"{recipe}_h{heads}_s{local_seq}",
+            )
+            fr.SL, fr.S = local_seq, node_size * local_seq
+            return fr
+
         # One group at a time: MORI's bootstrap roots, set up at the same time on one host, can
         # pick the same port.
-        for b in range(self.M):
-            if self.M == 1 or b == self.node:
-                if self.quant is None:
-                    fr = SdmaGather(
-                        heads,
-                        local_seq,
-                        head_dim=head_dim,
-                        num_queues=num_queues,
-                        group=kv_group,
-                        dtype=dtype,
-                        buffers=2,
-                    )
-                else:
-                    fr = SdmaPieceGather(
-                        heads,
-                        self.quant.regions(),
-                        self.quant.pieces,
-                        num_queues=num_queues,
-                        group=kv_group,
-                        buffers=2,
-                        name=f"{recipe}_h{heads}_s{local_seq}",
-                    )
-                    fr.SL, fr.S = local_seq, node_size * local_seq
-                self.fr = fr
-            if self.M > 1:
-                dist.barrier(group=group)
+        if self.M == 1:
+            fr = self.fr = make_gather()
+        else:
+            fr = self.fr = _in_turns(
+                self.M, self.node, make_gather, group, "K/V gather"
+            )
         if fr.puts_per_queue != puts * -(-heads // num_queues):
             raise RuntimeError(
                 f"the gather puts {fr.puts_per_queue} times per queue but the ARRIVAL_WAIT "
@@ -1083,18 +1108,21 @@ class FusedGatherAttention:
             q_parts = (("q", self.quant.q_row, torch.uint8),)
             if self.quant.scale_travels:
                 q_parts += (("qs", 4, torch.uint8),)
-        for c in range(node_size):
-            if c == local:
-                self.ex = Exchange(
-                    heads,
-                    local_seq,
-                    head_dim=head_dim,
-                    num_queues=num_queues,
-                    group=q_group,
-                    q_parts=q_parts,
-                    puts=puts,
-                )
-            dist.barrier(group=group)
+        self.ex = _in_turns(
+            node_size,
+            local,
+            lambda: Exchange(
+                heads,
+                local_seq,
+                head_dim=head_dim,
+                num_queues=num_queues,
+                group=q_group,
+                q_parts=q_parts,
+                puts=puts,
+            ),
+            group,
+            f"{self.cross} Q exchange",
+        )
         ex, n_rem = self.ex, self.M - 1
         self.o4 = [_bshd(ex.all_o[j]) for j in range(2)]
         self.l3 = [ex.all_lse[j].unsqueeze(0) for j in range(2)]
