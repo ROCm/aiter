@@ -448,7 +448,9 @@ class NvFp4MoeWeights:
 
 def _fused_moe_nvfp4(req) -> Tensor:
     """fused_moe full_impl of fp4x2 weights with w1/w2_global_scale (FusedMoeRequest
-    req): its shuffled weights and scales wrapped as NvFp4MoeWeights."""
+    req): its shuffled weights and scales wrapped as NvFp4MoeWeights; writes
+    req.output when given (no copy back in fused_moe; fused_moe has checked that
+    it does not overlap the inputs)."""
     from aiter import ActivationType
 
     unsupported = None
@@ -492,7 +494,9 @@ def _fused_moe_nvfp4(req) -> Tensor:
         req.w2_global_scale,
         shuffled=True,
     )
-    return moe_nvfp4(W, req.hidden_states, req.topk_ids, req.topk_weight)
+    return moe_nvfp4(
+        W, req.hidden_states, req.topk_ids, req.topk_weight, out=req.output
+    )
 
 
 def _gemm(kernel, sort, T, topk, E, x, w, w_sc, inv_gs, out, K, ntiles, n_out):
