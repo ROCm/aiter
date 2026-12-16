@@ -45,6 +45,7 @@ from .gemm_op_a4w4 import (
     _SPLITK_REDUCE_ROWS_MAX,
     _check_a4w4_shape,
     _small_grid_fits,
+    _splitk_partials_fit,
     _tile_ranges_fit,
 )
 from .launch_plan import (
@@ -1075,8 +1076,11 @@ def a4w4_heuristic_kid(
 ) -> int:
     """Kid the OPUS a4w4 layout="plain" (row-major MXFP4) GEMM runs for a shape.
 
-    The shape must be one the family runs (M >= 1, N % 8 == 0, K % 256 == 0):
-    anything else raises here, before a kid is picked.
+    The shape must be one the entry takes (M >= 1, N % 8 == 0, K % 256 == 0):
+    anything else raises here, before a kid is picked. Only kids that run the
+    shape are candidates: a kid whose tile is over its 2 GiB buffer range, a
+    small-tile kid whose launch grid does not fit, and the "nob" kid (130) on M / N
+    that are not tile multiples are left out.
 
     M <= 64: the small-tile pipeline (B_M need not cover M; more M blocks beat a
     taller tile): 16x32 KS2 (500) for M <= 32, else 32x32 KS2 (501).
@@ -1096,7 +1100,9 @@ def a4w4_heuristic_kid(
     split K, so the .co kids are not candidates. Their estimate then counts
     split_k blocks per tile, each over K / split_k; this extension of the model is
     not calibrated (the fit above is for unsplit launches). They share one split-K
-    reduce kernel, which takes batch * M <= 65535 rows: more raises here.
+    reduce kernel, which takes batch * M <= 65535 rows and under 4 GiB of fp32
+    partials (padded to whole tiles): a kid over that is left out, and a shape no
+    kid fits raises here.
     """
     _check_a4w4_shape(M, N, K, batch)
     if split_k > 1 and batch * M > _SPLITK_REDUCE_ROWS_MAX:
@@ -1137,6 +1143,20 @@ def a4w4_heuristic_kid(
             f"no OPUS a4w4 kid splits K for batch={batch} split_k={split_k}: the "
             f"launch grid needs batch * split_k <= {_GRID_DIM_MAX}; do not split K"
         )
+    if S > 1:
+        # ... and its fp32 partials, padded to whole tiles, stay in the range the
+        # split-K reduce kernel addresses (a smaller tile can pad less).
+        smalls = {
+            k: i
+            for k, i in smalls.items()
+            if _splitk_partials_fit(i.B_M, i.B_N, M, N, batch, S)
+        }
+        if not smalls:
+            raise ValueError(
+                f"no OPUS a4w4 kid splits K for M={M} N={N} batch={batch} "
+                f"split_k={split_k}: the fp32 partials are over the 4 GiB the "
+                "split-K reduce kernel addresses; lower split_k or do not split K"
+            )
     if M <= 64:
         want = 500 if M <= 32 else 501
         if want in smalls:
