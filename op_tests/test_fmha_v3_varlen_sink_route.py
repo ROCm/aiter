@@ -4,8 +4,10 @@
 
 fmha_v3_varlen_fwd has no sink argument and the launcher hardcodes a null
 sink. On gfx942/gfx950, hdim 128 and hdim 192 used to take that path and
-silently drop sink_ptr. Those calls belong on CK mha_varlen_fwd. Calls with
-no sink stay on v3, except gfx950 hdim 192, which the OPUS kernel claims first.
+silently drop sink_ptr. Those calls belong on CK mha_varlen_fwd, or on gfx950
+with hdim_q == hdim_v on the FlyDSL varlen kernel, which runs ahead of both.
+Calls with no sink stay on v3, except gfx950 hdim 192, which the OPUS kernel
+claims first.
 """
 
 import pytest
@@ -43,9 +45,11 @@ def _ref_varlen(q, k, v, cu_q, cu_k, causal, sink, scale):
     return torch.cat(outs, dim=0)
 
 
-def _expected_route(use_sink, hdim_q, gfx):
+def _expected_route(use_sink, hdim_q, hdim_v, gfx):
     if use_sink:
-        return "ck"
+        # The gfx950 FlyDSL varlen kernel takes a sink, at hdim_q == hdim_v only.
+        flydsl = gfx == "gfx950" and hdim_q == hdim_v and mha._FLYDSL_AVAILABLE
+        return "flydsl" if flydsl else "ck"
     # gfx950 OPUS varlen claims hdim 192 before v3, and it rejects a sink.
     if hdim_q == 192 and gfx == "gfx950":
         return "opus"
@@ -104,6 +108,18 @@ def test_varlen_fmha_v3_sink_routing(hdim_q, hdim_v, nhead_q, nhead_k, use_sink)
 
     mha.fmha_v3_varlen_fwd = wrap_v3
     mha.mha_varlen_fwd = wrap_ck
+    if mha._FLYDSL_AVAILABLE:
+        from aiter.ops.flydsl import fmha_kernels
+
+        real_flydsl = fmha_kernels.flydsl_mha_varlen_fwd
+
+        def wrap_flydsl(*args, **kwargs):
+            res = real_flydsl(*args, **kwargs)
+            if res is not None:
+                calls.append("flydsl")
+            return res
+
+        fmha_kernels.flydsl_mha_varlen_fwd = wrap_flydsl
     try:
         out = aiter.flash_attn_varlen_func(
             q,
@@ -124,9 +140,11 @@ def test_varlen_fmha_v3_sink_routing(hdim_q, hdim_v, nhead_q, nhead_k, use_sink)
     finally:
         mha.fmha_v3_varlen_fwd = real_v3
         mha.mha_varlen_fwd = real_ck
+        if mha._FLYDSL_AVAILABLE:
+            fmha_kernels.flydsl_mha_varlen_fwd = real_flydsl
 
     route = calls[-1] if calls else "opus"
-    expect = _expected_route(use_sink, hdim_q, gfx)
+    expect = _expected_route(use_sink, hdim_q, hdim_v, gfx)
     assert route == expect, f"route {route}, expected {expect}"
 
     ref_sink = _ref_varlen(q, k, v, cu_q, cu_k, True, sink, scale)
