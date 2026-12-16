@@ -166,23 +166,48 @@ def build_dense_fwd(
     )
     SCALE_LOG2E = softmax_scale * LOG2E
     MASK = window or right_bounded or padded_k or not aligned
+    # Interleave batches at each query position so a later batch does not
+    # restart the causal schedule at its most expensive tile.
+    bf16_n128 = (
+        dtype == torch.bfloat16
+        and BLOCK_N == 128
+        and (
+            (D in (64, 128) and DV == 64)
+            or (D in (128, 192) and DV == 128 and BLOCK_M == 64)
+        )
+        and per_head_scales is None
+        and (vertical or not right_bounded)
+        and not (
+            window or padded_q or padded_k or has_sink or has_bias or alibi or dropout_p
+        )
+    )
 
     # Each DMA writes a wave of contiguous 16-byte chunks. Allocate
     # space for any lanes past the last complete row. K and V can have
     # different pitches and therefore different XOR swizzles.
-    def layout(dim):
+    def layout(dim, key):
         chunks = dim // VEC
         loads = (BLOCK_N * chunks + THREADS - 1) // THREADS
         swz = min(chunks & -chunks, 16)
-        return chunks, loads, swz, max(0, swz.bit_length() - 2)
+        shift = max(0, swz.bit_length() - 2)
+        if bf16_n128 and M == 32:
+            # D64 has eight 16-byte chunks per row, D128 has sixteen.
+            # V is read transposed and uses a different row grouping.
+            if key:
+                shift = 1 if D == 64 else 0
+            else:
+                shift = 0 if D == 128 and BLOCK_M == 256 else 2
+        return chunks, loads, swz, shift
 
-    KL, VL = layout(D), layout(DV)
+    KL, VL = layout(D, True), layout(DV, False)
     K_SIZE, V_SIZE = KL[1] * THREADS * VEC, VL[1] * THREADS * VEC
     assert BLOCK_N % KD == 0 and min(D, DV) >= M and M in (16, 32)
     assert BLOCK_N % (GROUPS * 16) == 0
     assert (K_SIZE + V_SIZE) * (elem.width // 8) <= get_lds_capacity_bytes("gfx950")
 
     def swz(row, layout):
+        if bf16_n128 and M == 32:
+            return (row >> layout[3]) & (layout[2] - 1)
         if fp8_pv and layout[2] in (4, 8):
             # XOR the 16-byte chunks across groups of eight rows for
             # D64/D192 and pairs of rows for transposed V128 reads.
@@ -330,7 +355,7 @@ def build_dense_fwd(
             tile_pos = (pos // num_heads) % num_q_tiles
             batch = (pos // num_heads) // num_q_tiles
             pos = pos % num_heads
-        elif const_expr(fp8_pv):
+        elif const_expr(fp8_pv or bf16_n128):
             # Schedule each query tile across all batches before moving
             # to the next tile, keeping the longest causal blocks first.
             tile_pos = fx.Int32(gpu.block_idx.z)
@@ -341,7 +366,10 @@ def build_dense_fwd(
         head = (pos % num_kv_heads) * GROUP + pos // num_kv_heads
         q_tile = num_q_tiles - 1 - tile_pos
         if const_expr(
-            vertical and not padded_q and (D == 128 or (D == 192 and not fp8_pv))
+            vertical
+            and not padded_q
+            and (D == 128 or (D == 192 and not fp8_pv))
+            and not (bf16_n128 and BLOCK_M == 256)
         ):
             # Pair expensive causal tiles with short ones in the second
             # half of the grid. This permutation also covers odd tile counts.
@@ -724,7 +752,7 @@ def build_dense_fwd(
             else:
                 e = [xi - m_use for xi in x]
             p = [fx.Float32(fx.exp2(ei, fastmath="afn")) for ei in e]
-            if const_expr(fp8_pv):
+            if const_expr(fp8_pv or (bf16_n128 and (vertical or M == 32))):
                 # Reduce this tile independently of the running denominator.
                 tile_sum = Vec.from_elements(p, fx.Float32).reduce(
                     "add", init_val=f_zero, fastmath="reassoc"
@@ -884,7 +912,7 @@ def build_dense_fwd(
     ):
         if const_expr(flat):
             grid = (fx.Int64(num_q_tiles) * fx.Int64(batch) * num_heads, 1, 1)
-        elif const_expr(fp8_pv):
+        elif const_expr(fp8_pv or bf16_n128):
             grid = (num_heads, fx.Int64(batch), fx.Int64(num_q_tiles))
         else:
             grid = (num_heads, fx.Int64(num_q_tiles), fx.Int64(batch))

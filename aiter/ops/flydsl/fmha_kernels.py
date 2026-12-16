@@ -1606,27 +1606,35 @@ def _dense_tiles(sq, d, dv, dtype):
     return 64, 64, 4
 
 
-def _dense_fp8_tiles(sq, sk, batch_heads, d, dv, causal, num_cu):
-    # Keep enough independent query blocks for small grids and short Q.
-    # Full attention has uniform work, so a 3/4-full grid suffices.
+def _dense_mfma_tiles(sq, sk, batch_heads, d, dv, causal, num_cu, dtype):
     rows = batch_heads * sq
-    if rows < (128 if causal else 96) * num_cu:
-        return 64, 128, 4
-    # D128 fits one 16x16x128 MFMA per QK fragment. Halve the row
-    # tile if the second batch of 128-row blocks fills at most half the CUs.
-    if d == dv == 128 and 128 * num_cu < rows <= 192 * num_cu:
-        return 64, 128, 4
-
     # Count complete blocks so a one-row tail cannot double the tile size.
-    # Longer KV reductions amortize the cost of sharing KV across 8 waves.
     full_blocks = batch_heads * (sq // 256)
+    if dtype == torch.bfloat16:
+        # V64 benefits from two 64-row blocks per CU. Full D128/V64
+        # starts reusing KV across 128 queries at a smaller grid size.
+        if rows <= (128 if causal or d == 64 else 64) * num_cu:
+            return 64, 128, 4
+        # For uniform full attention a partial last group of 256-row
+        # blocks leaves CUs idle. Prefer 128 rows for those grids and tails.
+        if not causal and (sq % 256 or sk % 128 or full_blocks % num_cu):
+            return 128, 128, 4
+    else:
+        if rows < (128 if causal else 96) * num_cu:
+            return 64, 128, 4
+        # FP8 D128 fits one 16x16x128 MFMA per QK fragment.
+        if d == dv == 128 and 128 * num_cu < rows <= 192 * num_cu:
+            return 64, 128, 4
+
+    # Longer KV reductions amortize the cost of sharing KV across 8 waves.
     if sk > 3072:
         bm = 256 if full_blocks > num_cu else 128
     else:
         bm = 256 if full_blocks >= 2 * num_cu else 128
-    # Full D64 can double the KV tile without increasing the LDS footprint
-    # beyond that of D128. Keep smaller tiles along the causal diagonal.
-    bn = 256 if d == dv == 64 and not causal and sk % 256 == 0 else 128
+    # Only full FP8 D64 doubles the KV tile.
+    bn = 128
+    if dtype == torch.float8_e4m3fn and d == dv == 64 and not causal and sk % 256 == 0:
+        bn = 256
     return bm, bn, bm // 32
 
 
@@ -1840,15 +1848,14 @@ def flydsl_mha_fwd(
                 and left < 0
                 and right <= 0
             ):
-                bm, bn, waves = _dense_fp8_tiles(
-                    sq, sk, b * h, d, dv, right == 0, num_cu
+                bm, bn, waves = _dense_mfma_tiles(
+                    sq, sk, b * h, d, dv, right == 0, num_cu, q.dtype
                 )
             else:
                 bm = 128 if sq * b * h >= 128 * num_cu else 64
                 bn, waves = 128, 4
         plain_bf16 = (
             input_dtype == torch.bfloat16
-            and (width, value_width) in ((64, 64), (128, 128), (192, 128))
             and not dropout_p
             and left < 0
             and right <= 0
@@ -1857,6 +1864,7 @@ def flydsl_mha_fwd(
         )
         if (
             plain_bf16
+            and (width, value_width) in ((64, 64), (128, 128), (192, 128))
             and right < 0
             and not return_lse
             and not fp32_output
@@ -1892,10 +1900,22 @@ def flydsl_mha_fwd(
                 result = out.copy_(result)
             return result, lse, rand, state
         # A smaller query tile exposes more workgroups when few rows are live.
-        if plain_bf16 and width >= 128 and 64 <= sq <= 1024 and sk >= 512:
-            bm, bn, waves = 64, 128, 4
-        if plain_bf16 and width == 192 and sq == sk and sq >= 2048 and right == 0:
-            bm, bn, waves = 64, 64, 4
+        if plain_bf16 and dv == 64 and d in (64, 128) and sq > 128 and sk >= 512:
+            bm, bn, waves = _dense_mfma_tiles(
+                sq,
+                sk,
+                b * h,
+                d,
+                dv,
+                right == 0,
+                get_cu_num_device(q.device.index),
+                q.dtype,
+            )
+        elif plain_bf16 and value_width == 128 and width in (128, 192):
+            if 64 <= sq <= 1024 and sk >= 512:
+                bm, bn, waves = 64, 128, 4
+            elif width == 192 and sq == sk and sq >= 2048 and right == 0:
+                bm, bn, waves = 64, 64, 4
         # Smaller accumulators and more independent waves hide the bias
         # reads. Keep dropout tiling identical to the backward replay.
         if (
