@@ -29,6 +29,16 @@ fails the run.
 Timing: run_perftest times kernels on one rank and adds calls of its own, which a
 cross-rank collective cannot take. Instead a CUDA graph of CALLS calls is
 replayed REPLAYS times back to back; median per rank, slowest rank reported.
+
+Arguments:
+  default  one TP, the largest of 2/4 that fits (TP4 with 4 or more GPUs), bf16,
+           the default -m x -n sizes at -q 0 and 1, and the mixed sequence: one
+           process group (what CI runs). gfx1250 only.
+  --full   TP2 and TP4 (those that fit) and bf16 and fp16, one process group per
+           (dtype, TP).
+  -t / -d given explicitly override the above; -m / -n / -q are swept inside the
+  group as before.
+  Example: python3 op_tests/multigpu_tests/test_fused_ar_rms_lamport.py -t 2 4 -q 0
 """
 
 import argparse
@@ -57,7 +67,11 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.test_common import checkAllclose
+from aiter.test_common import (
+    add_multigpu_args,
+    checkAllclose,
+    resolve_multigpu_args,
+)
 
 SUPPORTED_GFX = ["gfx1250"]
 EPS = 1e-6
@@ -378,16 +392,13 @@ def main():
         return
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="Lamport fused allreduce + RMSNorm vs the other gfx1250 routes",
+        description=__doc__,
     )
-    parser.add_argument("-t", "--tp", type=int, nargs="*", default=[2, 4])
+    add_multigpu_args(parser, tp_choices=(2, 4), dtypes=("bf16", "fp16"))
     parser.add_argument(
         "-m", type=int, nargs="*", default=[1, 4, 16, 64, 128, 256, 512, 1024]
     )
     parser.add_argument("-n", type=int, nargs="*", default=[2048, 4096, 7168, 8192])
-    parser.add_argument(
-        "-d", "--dtype", type=dtypes.str2Dtype, nargs="*", default=[dtypes.bf16]
-    )
     parser.add_argument(
         "-q",
         "--quant",
@@ -399,12 +410,13 @@ def main():
     )
     args = parser.parse_args()
     ngpus = torch.cuda.device_count()
+    tps, dts = resolve_multigpu_args(args)
 
     set_start_method("spawn", force=True)
     bad = []
-    for dtype in args.dtype:
+    for dtype in dts:
         rows, mixed = [], []
-        for tp in args.tp:
+        for tp in tps:
             if tp > ngpus:
                 aiter.logger.warning("tp%d needs %d GPUs, have %d", tp, tp, ngpus)
                 continue

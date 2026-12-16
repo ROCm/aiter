@@ -122,6 +122,7 @@ from aiter.tuning.moe.reference import (
 from aiter.utility import fp4_utils
 from aiter.utility.base_tuner import TunerCommon
 from aiter.utility.mp_tuner import mp_tuner
+from aiter.utility.tune_result import row_tag
 
 
 def _candidate_dump_tag(
@@ -1209,7 +1210,7 @@ class FmoeTuner(TunerCommon):
         if self.swiglu_limit_tag:
             # Rows tuned for another swiglu_limit share the keys; keep them as is.
             old_tags = (
-                old_tunedf["_tag"].fillna("").astype(str)
+                old_tunedf["_tag"].map(row_tag)
                 if "_tag" in old_tunedf.columns
                 else pd.Series("", index=old_tunedf.index)
             )
@@ -1258,6 +1259,27 @@ class FmoeTuner(TunerCommon):
         ordered_cols += [c for c in resultdf.columns if c not in ordered_cols]
         resultdf = resultdf[ordered_cols]
         resultdf.to_csv(file, index=False)
+        self._write_v2_power_copy(file)
+
+    def _write_v2_power_copy(self, file):
+        """After a power tune into aiter/configs/power_configs/, convert the power
+        tables there for aiter.moev2, which reads that copy under AITER_SELECT=power."""
+        from aiter import logger
+        from aiter.moev2.dispatch import power
+
+        if not self.policy.measures_power:
+            return
+        if Path(file).resolve().parent != power.POWER:
+            return
+        try:
+            power.convert()
+        except (ValueError, RuntimeError, OSError) as error:
+            # The legacy table is written; without the copy, v2 hands its calls back.
+            logger.warning(
+                f"select=power: the aiter.moev2 copy of {power.POWER} was not written "
+                f"({error}); until {power.COMMAND} succeeds, the calls aiter.moev2 "
+                "takes run on the legacy code under AITER_SELECT=power"
+            )
 
     @staticmethod
     def _pair_nt_agnostic(profileDF, kernel_col):

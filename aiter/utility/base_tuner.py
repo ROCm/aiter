@@ -21,6 +21,7 @@ from aiter.jit.core import model_config_files
 from aiter.jit.utils import chip_info
 from aiter.utility import dispatch_verification
 from aiter.utility.selection_policy import LATENCY, make_policy, use_policy
+from aiter.utility.tune_result import row_tag
 
 _REPOSITORY_ROOT = str(Path(__file__).resolve().parents[2])
 
@@ -869,8 +870,13 @@ class TunerCommon:
             raise ValueError(f"unknown TAG_ROWS_DROPPED: {rule!r}")
         if rule == "none" or "_tag" not in tunedf:
             return tunedf
+        # A row without a tag is untagged wherever tags are compared: blank, NaN
+        # and the 0 the model_configs/ merge fills into a file without the column
+        # all mean no tag (tune_result.row_tag). So a power tune written without
+        # the column replaces every shipped row of its shapes under
+        # AITER_SELECT=power, and one with it the shipped rows of its own tag.
         if rule == "all":
-            return tunedf[tunedf["_tag"].fillna("") == ""].drop(columns=["_tag"])
+            return tunedf[tunedf["_tag"].map(row_tag) == ""].drop(columns=["_tag"])
         tags = tunedf["_tag"].fillna("").astype(str).str.strip()
         return tunedf[tags.ne("flydsl_fallback")]
 

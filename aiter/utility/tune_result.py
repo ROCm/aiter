@@ -80,6 +80,20 @@ def row_select_mode(value) -> str:
     return normalize_select(text)
 
 
+def row_tag(value) -> str:
+    """A tuned row's ``_tag``, "" for none: blank, NaN, or the 0 a merge fills into a
+    file without the column (0.0 where the column reads as floats) all mean no tag."""
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return ""
+    text = str(value).strip()
+    if text in ("", "nan", "None"):
+        return ""
+    try:
+        return "" if float(text) == 0 else text
+    except ValueError:
+        return text
+
+
 def efficiency_cost(us, watts) -> float:
     """Lower is better. For a fixed shape, TFLOP/s/W is proportional to 1/(us * watts)."""
     try:
