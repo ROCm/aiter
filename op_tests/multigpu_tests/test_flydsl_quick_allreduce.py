@@ -33,7 +33,7 @@ sweep ends in a markdown table:
   flag-protocol bug from a codec one. Run through each production schedule's
   ladder on the shipping payloads, so it covers the geometry that ships.
 
-``--extended`` adds what production never selects: the legacy fixed shipping
+``--full`` adds what production never selects: the legacy fixed shipping
 shapes; ``test_quick_allreduce`` again, as a second table, with ``block``
 overridden on every rung of the shipping ladder (``KNOB_CASES``), including
 the narrow blocks where a VMEM store-data hazard once showed up; the fp16
@@ -80,7 +80,7 @@ A retuned ladder is covered without editing the test. Each shape is graded on
 SQNR against an fp32 oracle. The transport is guarded by the
 bit-exactness of ``residual_out`` on the lossless wire (native, padded-width
 and pinned-super-tile geometries), a run-ahead and graph-replay check, and
-``test_quick_allreduce_host_checks``. ``--extended`` adds padded widths on the INT4
+``test_quick_allreduce_host_checks``. ``--full`` adds padded widths on the INT4
 wire (SQNR),
 ``test_quick_allreduce_rmsnorm_low_latency``, the mesh with the low-latency
 build pinned on every rung, and ``test_quick_allreduce_rmsnorm_wide_rows``, the
@@ -129,8 +129,22 @@ The kernels see a flat payload, so the derived shapes use one width, 4096,
 whose rows land exactly on every policy and ladder boundary.
 FlyQuickAllReduce runs on gfx942/gfx950 at TP in {2, 4, 8}; ``main()`` fails on
 an unsupported arch, and on a world size that is named with ``--tp`` but has
-fewer GPUs than ranks. The default sweep skips the world sizes that do not fit,
-and fails if none does.
+fewer GPUs than ranks. ``--full`` skips the world sizes that do not fit, and
+fails if none does.
+
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE world size, the largest
+of {2, 4, 8} that fits (8 on an 8-GPU gfx9 machine), and bf16, the only dtype:
+every verify sweep above, plain and fused, both schedules, at that world size.
+Rows pinned to another world size (e.g. the TP8 divisor rows) run only when
+that world size does. ``--full`` runs every world size in {2, 4, 8} that fits
+on the visible GPUs, with the extra sweeps above. ``--tp`` names world sizes
+instead.
+
+    python3 test_flydsl_quick_allreduce.py              # TP8, bf16
+    python3 test_flydsl_quick_allreduce.py --full       # TP 2, 4, 8
+    python3 test_flydsl_quick_allreduce.py --tp 4 -a mesh --operation ar
 """
 
 from __future__ import annotations
@@ -170,7 +184,12 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.test_common import benchmark, checkAllclose
+from aiter.test_common import (
+    add_multigpu_args,
+    benchmark,
+    checkAllclose,
+    resolve_multigpu_args,
+)
 
 set_start_method("spawn", force=True)
 
@@ -278,7 +297,7 @@ TOP_PAYLOAD_BYTES = 64 << 20
 SUB_TILE_SHAPE = (8, 1024)
 
 # The fixed shapes the shipping sweep used before it was derived from the
-# policy. ``--extended`` only: they time the schedules outside the windows
+# policy. ``--full`` only: they time the schedules outside the windows
 # production routes to them.
 LEGACY_SHAPES_PER_WORLD_SIZE = {
     8: [(8, 1024), (512, 5120), (9216, 4096), (32768, 5120)],
@@ -304,7 +323,7 @@ EDGE_CASES = (
     (8, "ring", 512, 5120, "degenerate"),
 )
 
-# (tp, algorithm, tokens, hidden, rs_codec, ag_codec). ``--extended`` only:
+# (tp, algorithm, tokens, hidden, rs_codec, ag_codec). ``--full`` only:
 # production leaves both laps at the per-world default.
 PINNED_CODEC_CASES = (
     (8, "ring", 512, 5120, "int4", "int4"),
@@ -327,7 +346,7 @@ PINNED_CODEC_CASES = (
 MESH_PINNED_SQNR_MIN_DB = {"int5": 23.0, "int6": 29.0}
 
 # (tp, algorithm, tokens, hidden, super_tile, block) on the lossless
-# fp16 wire, with the geometry pinned. ``--extended`` only: a default run
+# fp16 wire, with the geometry pinned. ``--full`` only: a default run
 # drives the fp16 wire through each schedule's own ladder instead, on the
 # payloads that reach every kernel production selects.
 TRANSPORT_CASES = (
@@ -366,7 +385,7 @@ TRANSPORT_CASES = (
 TRANSPORT_GRID_CAP = 64
 
 # (tp, algorithm, tokens, hidden, block): the shipping INT4 ladder with
-# ``block`` overridden on every rung. ``--extended`` only: no production rung
+# ``block`` overridden on every rung. ``--full`` only: no production rung
 # uses most of these widths.
 #
 # The TP4 mesh rows at blocks 64 and 128 are where the VMEM store-data hazard in
@@ -2452,7 +2471,7 @@ FUSED_EXACT_OUT_SQNR_MIN_DB = 60.0
 
 
 #: Cases of the pinned low-latency build and of the default mesh build at the
-#: same block (``--extended``), kept at the widths that have one
+#: same block (``--full``), kept at the widths that have one
 #: (``_low_latency_hidden_ok``).
 _FUSED_LOW_LATENCY_CASES = (
     (1, 2048, False, False),
@@ -3823,10 +3842,10 @@ def _summarize(name: str, rows: list[dict]) -> None:
         )
 
 
-def _smallest_world(tps, extended: bool) -> list[int]:
+def _smallest_world(tps, full: bool) -> list[int]:
     """The world sizes a check that does not depend on the world size runs at:
-    the smallest requested one, or every one with ``--extended``."""
-    return list(tps) if extended else [min(tps)]
+    the smallest requested one, or every one with ``--full``."""
+    return list(tps) if full else [min(tps)]
 
 
 def _verify(args, tps, algos, dts, link) -> None:
@@ -3851,7 +3870,7 @@ def _verify(args, tps, algos, dts, link) -> None:
             shapes = [(int(t), int(h)) for t, h in args.mnk]
         else:
             shapes = [(nbytes // _ROW_BYTES, HIDDEN) for nbytes in payloads]
-            if args.extended:
+            if args.full:
                 shapes += [
                     s for s in LEGACY_SHAPES_PER_WORLD_SIZE[tp] if s not in shapes
                 ]
@@ -3865,10 +3884,10 @@ def _verify(args, tps, algos, dts, link) -> None:
             lo, hi = window
             label = f"[{_fmt_bytes(lo)}, {_fmt_bytes(hi)}]"
             coverage.append((tp, algorithm, label))
-    # Knob rows with --extended, unless --block already sweeps the block over
+    # Knob rows with --full, unless --block already sweeps the block over
     # the shipping shapes.
     knobs = []
-    if args.extended and args.block == [None]:
+    if args.full and args.block == [None]:
         knobs = [
             (tokens, hidden, tp, algorithm, None, block)
             for tp, algorithm, tokens, hidden, block in KNOB_CASES
@@ -3907,7 +3926,7 @@ def _verify(args, tps, algos, dts, link) -> None:
         if fill == "outlier":
             _register(key, (tokens, hidden, fill, False, DEFAULT_DIVISOR))
     pinned = []
-    if args.extended:
+    if args.full:
         pinned = [c for c in PINNED_CODEC_CASES if (c[0], c[1]) in plans]
     for tp, algorithm, tokens, hidden, rs, ag in pinned:
         _register(
@@ -3922,7 +3941,7 @@ def _verify(args, tps, algos, dts, link) -> None:
         if window is not None
         for shape in [SUB_TILE_SHAPE] + [(n // _ROW_BYTES, HIDDEN) for n in payloads]
     ]
-    if args.extended:
+    if args.full:
         transport += [c for c in TRANSPORT_CASES if c[0] in tps and c[1] in algos]
     for tp, algorithm, tokens, hidden, st, block in transport:
         _register(
@@ -3968,7 +3987,7 @@ def _verify(args, tps, algos, dts, link) -> None:
         [
             test_quick_allreduce_zero_bytes(tp, algorithm, "ar")
             for tp, algorithm in itertools.product(
-                _smallest_world(tps, args.extended), algos
+                _smallest_world(tps, args.full), algos
             )
             if _ships(tp, algorithm, link)
         ],
@@ -4007,7 +4026,7 @@ def _verify(args, tps, algos, dts, link) -> None:
         "flydsl quick allreduce production dispatch",
         [test_quick_allreduce_dispatch(tp) for tp in tps],
     )
-    if args.extended:
+    if args.full:
         _summarize(
             "flydsl quick allreduce dispatch with one rank skewed",
             [test_quick_allreduce_dispatch_skewed_rank(tp) for tp in tps],
@@ -4016,12 +4035,12 @@ def _verify(args, tps, algos, dts, link) -> None:
         "flydsl quick allreduce first call in capture",
         [
             test_quick_allreduce_first_call_in_capture(tp)
-            for tp in _smallest_world(tps, args.extended)
+            for tp in _smallest_world(tps, args.full)
         ],
     )
 
 
-def _verify_fused(tps, algos, extended: bool) -> None:
+def _verify_fused(tps, algos, full: bool) -> None:
     """The fused (all-reduce + residual add + RMSNorm) verify sweeps. The
     mesh-only rows need the mesh among the requested schedules."""
     pad = [c for c in _FUSED_PAD_CASES if c[0] in tps]
@@ -4052,7 +4071,7 @@ def _verify_fused(tps, algos, extended: bool) -> None:
                 tp, tokens, hidden, label, algorithm
             )
             for (tp, tokens, hidden, label), algorithm in itertools.product(pad, algos)
-            if extended
+            if full
         ],
     )
     _summarize(
@@ -4091,7 +4110,7 @@ def _verify_fused(tps, algos, extended: bool) -> None:
         [
             test_quick_allreduce_rmsnorm_low_latency(tp, *case)
             for tp in tps
-            if extended and mesh
+            if full and mesh
             for case in _FUSED_LOW_LATENCY_CASES
             if _low_latency_hidden_ok(case[1], tp)
         ],
@@ -4101,7 +4120,7 @@ def _verify_fused(tps, algos, extended: bool) -> None:
         [
             test_quick_allreduce_rmsnorm_wide_rows(tp, *case)
             for tp in tps
-            if extended and mesh
+            if full and mesh
             for case in _FUSED_LOW_LATENCY_CASES
             if _wide_row_case(case[1], tp)
         ],
@@ -4111,7 +4130,7 @@ def _verify_fused(tps, algos, extended: bool) -> None:
         [
             test_quick_allreduce_zero_bytes(tp, algorithm, "ar_rmsnorm")
             for tp, algorithm in itertools.product(
-                _smallest_world(tps, extended), algos
+                _smallest_world(tps, full), algos
             )
         ],
     )
@@ -4119,7 +4138,7 @@ def _verify_fused(tps, algos, extended: bool) -> None:
         "flydsl quick allreduce rmsnorm first call in capture",
         [
             test_quick_allreduce_rmsnorm_first_call_in_capture(tp)
-            for tp in _smallest_world(tps, extended)
+            for tp in _smallest_world(tps, full)
         ],
     )
     _summarize(
@@ -4905,22 +4924,14 @@ def main():
         formatter_class=argparse.RawTextHelpFormatter,
         description=__doc__,
     )
-    parser.add_argument(
-        "-d",
-        "--dtype",
-        type=dtypes.str2Dtype,
-        nargs="*",
-        default=[dtypes.d_dtypes["bf16"]],
-        help="Payload dtype (bf16 only).\n    e.g.: -d bf16",
-    )
-    parser.add_argument(
-        "--tp",
-        type=int,
-        nargs="*",
-        default=None,
-        help="World sizes to sweep (2, 4, 8). Default all, skipping sizes with\n"
-        "fewer visible GPUs. A size that is named but cannot run is an error.\n"
-        "    e.g.: --tp 8",
+    # --tp, -d/--dtype (bf16 only) and --full. A world size that is named but
+    # cannot run is an error.
+    add_multigpu_args(
+        parser,
+        tp_choices=SUPPORTED_WORLDS,
+        dtypes=("bf16",),
+        tp_flags=("--tp",),
+        dtype_flags=("-d", "--dtype"),
     )
     parser.add_argument(
         "-a",
@@ -4936,7 +4947,7 @@ def main():
         type=dtypes.str2tuple,
         nargs="*",
         default=None,
-        help="(tokens, hidden) pairs for the shipping sweep, at every TP.\n"
+        help="(tokens, hidden) pairs for the shipping sweep, at each TP run.\n"
         "Default: derived from the dispatch policy, one payload per kernel\n"
         "production selects on this host.\n"
         "    e.g.: -s 512,5120 9216,5120",
@@ -4967,15 +4978,6 @@ def main():
         "the bench rows.",
     )
     parser.add_argument(
-        "--extended",
-        action="store_true",
-        help="Also run what production never selects: the legacy fixed\n"
-        "shipping shapes, the block sweep, the pinned-codec ring and the\n"
-        "pinned-geometry fp16 transport matrix. Also run, at every world\n"
-        "size, the checks a default run does only at the smallest one (zero\n"
-        "bytes, first call in capture), and the dispatch with one rank skewed.",
-    )
-    parser.add_argument(
         "--operation",
         choices=OPERATIONS,
         default=None,
@@ -5004,16 +5006,16 @@ def main():
     _TIMING = (args.reps, args.rounds)
     _BASELINES = args.baselines
 
+    # The default run takes one world size (the largest that fits), --full every
+    # supported one that fits, and --tp the ones named.
+    tps, dts = resolve_multigpu_args(args, n_gpu=n_gpu)
     tps = fab.select_world_sizes(
-        args.tp or list(SUPPORTED_WORLDS),
+        args.tp or tps,
         explicit=bool(args.tp),
         n_gpu=n_gpu,
         supported=SUPPORTED_WORLDS,
     )
     algos = args.algorithm
-    dts = [d for d in args.dtype if d == dtypes.bf16]
-    if len(dts) != len(args.dtype):
-        aiter.logger.warning("FlyQuickAllReduce payload is bf16; skipping others")
 
     if args.mnk is not None:
         for mnk in args.mnk:
@@ -5034,7 +5036,7 @@ def main():
         if args.operation in (None, "ar"):
             _verify(args, tps, algos, dts, link)
         if args.operation in (None, "ar_rmsnorm"):
-            _verify_fused(tps, algos, args.extended)
+            _verify_fused(tps, algos, args.full)
     _FAILURES.extend(fab.close_rank_servers())
 
     if _FAILURES:

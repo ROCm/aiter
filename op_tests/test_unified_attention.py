@@ -13,6 +13,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from functools import partial
+from types import ModuleType
 from unittest import mock
 
 import pandas as pd
@@ -160,6 +161,34 @@ def shuffle_kv_cache(
     value_cache_shuffled = value_cache_shuffled.permute(0, 1, 2, 4, 3).contiguous()
 
     return key_cache_shuffled, value_cache_shuffled
+
+
+def pack_kv_cache(key_cache, value_cache):
+    """vLLM's ROCM_AITER_UNIFIED_ATTN layout: one [pages, kv_heads, PAGE, 2 * D]
+    buffer with K and V in the two halves of the last dim, passed as strided
+    [pages, PAGE, kv_heads, D] views."""
+    kv = torch.cat((key_cache.view(torch.uint8), value_cache.view(torch.uint8)), -1)
+    kv = kv.transpose(1, 2).contiguous().view(key_cache.dtype)
+    return kv[..., :D].transpose(1, 2), kv[..., D:].transpose(1, 2)
+
+
+def pad_pages(cache):
+    """The same linear pages one token row apart: a strided layout AOT does not build."""
+    padded = cache.new_zeros(cache.shape[0], cache.shape[1] + 1, *cache.shape[2:])
+    padded[:, : cache.shape[1]] = cache
+    return padded[:, : cache.shape[1]]
+
+
+LAYOUTS = ("linear", "vectorized", "packed")
+
+
+def apply_layout(case, layout):
+    """Rewrite the case's dense linear K/V pools into ``layout``."""
+    if layout == "vectorized":
+        case["k"], case["v"] = shuffle_kv_cache(case["k"], case["v"])
+    elif layout == "packed":
+        case["k"], case["v"] = pack_kv_cache(case["k"], case["v"])
+    case["shuffled_kv_cache"] = layout == "vectorized"
 
 
 def q8(x):
@@ -316,9 +345,7 @@ def test_prefill(dtype, causal, kind, layout):
         case["out"] = storage[:total]
     # An empty-KV row has no softmax support; the kernel writes zeros there.
     want = torch.nan_to_num(reference(case, query_lens, kv_lens))
-    if layout == "vectorized":
-        case["k"], case["v"] = shuffle_kv_cache(case["k"], case["v"])
-    case["shuffled_kv_cache"] = layout == "vectorized"
+    apply_layout(case, layout)
     call = partial(ua.unified_attention, **case, backend="flydsl")
     ret = measure({"flydsl": call}, case, want, query_lens, kv_lens)
     if kind.startswith("ragged"):
@@ -351,9 +378,7 @@ def test_decode(dtype, depth, layout):
     kv_lens = [depth, max(1, depth // 2 + 3), depth, 65, depth, 1, depth, empty_kv]
     case = make_case(query_lens, kv_lens, dtype)
     want = reference(case, query_lens, kv_lens)
-    if layout == "vectorized":
-        case["k"], case["v"] = shuffle_kv_cache(case["k"], case["v"])
-    case["shuffled_kv_cache"] = layout == "vectorized"
+    apply_layout(case, layout)
     backend = "flydsl" if layout == "vectorized" else None
     name = "flydsl" if layout == "vectorized" else "triton_fallback"
     candidates = {name: partial(ua.unified_attention, **case, backend=backend)}
@@ -367,7 +392,7 @@ def test_decode(dtype, depth, layout):
             if pa_decode_route_live():
                 check_decode_layer_graphs(dtype)
                 check_decode_workspace_growth(dtype)
-    if layout == "linear":
+    if layout != "vectorized":
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             candidates[name]()
@@ -429,9 +454,7 @@ def decode_case(
 ):
     case = make_case(query_lens, kv_lens, dtype, causal=causal, group=group)
     want = reference(case, query_lens, kv_lens) if with_reference else None
-    if layout == "vectorized":
-        case["k"], case["v"] = shuffle_kv_cache(case["k"], case["v"])
-    case["shuffled_kv_cache"] = layout == "vectorized"
+    apply_layout(case, layout)
     return case, want
 
 
@@ -452,7 +475,7 @@ def check_decode_routing(dtype):
     # G2 is not a packed-BN64 group, so it runs the default fmha body.
     for group, env in itertools.product((H // HKV, 2), (None, "1")):
         for causal, backend, layout in itertools.product(
-            (True, False), (None, "flydsl"), ("linear", "vectorized")
+            (True, False), (None, "flydsl"), LAYOUTS
         ):
             if group == 2 and env == "1":
                 continue
@@ -494,20 +517,36 @@ def check_decode_routing(dtype):
             f"decode fallthrough with flag set {layout} env={env}",
         )
 
-    # Under FLYDSL_RUNTIME_RUN_ONLY only the AOT-built packed Hkv=4 decode keys serve;
-    # any other decode shape declines instead of compiling.
+    # Under FLYDSL_RUNTIME_RUN_ONLY only the AOT-built packed Hkv=4 decode keys serve,
+    # on the dense and the vLLM K|V-packed linear layouts; any other decode shape or
+    # strides decline instead of compiling.
     run_only = mock.patch.object(kernels, "_flydsl_runtime", mock.Mock(run_only=True))
-    for group, serves in ((H // HKV, True), (2, False)):
-        case, want = decode_case(query_lens, kv_lens, dtype, False, "linear", group)
+    for group, layout, serves in (
+        (H // HKV, "linear", True),
+        (H // HKV, "packed", True),
+        (H // HKV, "padded", False),
+        (2, "linear", False),
+    ):
+        case, want = decode_case(
+            query_lens,
+            kv_lens,
+            dtype,
+            False,
+            "packed" if layout == "packed" else "linear",
+            group,
+        )
+        if layout == "padded":
+            case["k"], case["v"] = pad_pages(case["k"]), pad_pages(case["v"])
+        label = f"run-only decode G{group} {layout}"
         with run_only, spy_backends() as spies:
             if serves:
                 ua.unified_attention(**case, backend="flydsl")
-                assert called(spies) == {"fmha"}
+                assert called(spies) == {"fmha"}, f"{label}: ran {called(spies)}"
                 compare(
                     want,
                     case["out"],
                     FP8_REL_ERR[dtype] * want.abs().max().item(),
-                    "run-only packed decode",
+                    label,
                 )
             else:
                 try:
@@ -515,15 +554,25 @@ def check_decode_routing(dtype):
                 except RuntimeError as error:
                     assert "does not support this configuration" in str(error)
                 else:
-                    raise AssertionError("run-only default-body decode did not decline")
-                assert not called(spies)
+                    raise AssertionError(f"{label} did not decline")
+                assert not called(spies), label
 
 
 def check_triton_only_arg_routing(dtype):
     """Host-side routing of the Triton-only arguments; no kernel launches. The
     FlyDSL entry and Triton are mocked at their source modules because the wrapper
     imports both inside the function."""
-    from aiter.ops.flydsl import unified_attention as fly_ua
+    try:
+        from aiter.ops.flydsl import unified_attention as fly_ua
+    except ModuleNotFoundError as error:
+        if error.name != "flydsl":
+            raise
+        fly_ua = ModuleType("aiter.ops.flydsl.unified_attention")
+        fly_ua.unified_attention_flydsl = mock.Mock()
+        flydsl_package = ModuleType("aiter.ops.flydsl")
+        flydsl_package.unified_attention = fly_ua
+        sys.modules["aiter.ops.flydsl"] = flydsl_package
+        sys.modules["aiter.ops.flydsl.unified_attention"] = fly_ua
     from aiter.ops.triton.attention import unified_attention as triton_ua
 
     sentinel = object()
@@ -534,6 +583,7 @@ def check_triton_only_arg_routing(dtype):
         "output_gate": gate,
         "output_rows": rows,
         "force_fp8_pv_on_fp4_kv_cache": True,
+        "bidirectional_query_block": True,
     }
 
     def run(backend, **extra):
@@ -559,6 +609,13 @@ def check_triton_only_arg_routing(dtype):
         assert isinstance(result, RuntimeError) and name in str(result), (name, result)
         assert not fly.called and not triton.called, f"{name}: flydsl did not raise"
 
+    # 14 query rows leave the device idle, so auto routing would send them to
+    # Triton for occupancy; lift that rule to test only the flag.
+    with mock.patch.object(ua, "_flydsl_fills_device", return_value=True):
+        fly, triton, result = run(None, bidirectional_query_block=False)
+    assert fly.called and not triton.called
+    assert result is fly.return_value
+
     # equal_seqlen_q / attn_work reach Triton and do not change the FlyDSL decision.
     fly, triton, result = run(
         "triton", equal_seqlen_q=True, attn_work=123, output_rows=rows
@@ -572,6 +629,10 @@ def check_triton_only_arg_routing(dtype):
     fly, triton, result = run("triton")
     assert triton.call_args.kwargs["equal_seqlen_q"] is False
     assert triton.call_args.kwargs["attn_work"] is None
+
+
+def test_bidirectional_query_block_flydsl_routing():
+    check_triton_only_arg_routing(torch.bfloat16)
 
 
 def check_noncausal_decline(dtype):
@@ -695,6 +756,101 @@ def check_batch_limits(dtype):
         )
 
 
+def check_strided_kv_gate(dtype):
+    """Which linear K/V strides FlyDSL addresses: the dense layout (the AOT keys),
+    vLLM's K|V-packed page, and nothing whose head tile leaves its page."""
+    kernels = _kernels()
+    case, _ = decode_case([5, 9], [64, 80], dtype, True, "linear", with_reference=False)
+    k, v = case["k"], case["v"]
+    strides = partial(kernels._linear_kv_strides, num_kv_heads=HKV, head_size=D)
+    assert strides(k, v) is None
+    # One KV head never steps the head stride, so an expanded head axis keeps the dense key.
+    one = torch.zeros(k.shape[0], PAGE, D, device=k.device, dtype=k.dtype)
+    for head_stride in (0, D, 7):
+        view = one.as_strided((k.shape[0], PAGE, 1, D), (PAGE * D, D, head_stride, 1))
+        assert kernels._linear_kv_strides(view, view, 1, D) is None, head_stride
+    pk, pv = pack_kv_cache(k, v)
+    assert strides(pk, pv) == (HKV * PAGE * 2 * D, 2 * D, PAGE * 2 * D)
+    # K and V share one set of compile-time strides.
+    assert strides(pk, v) is False
+    # A head stride that is not a 16-byte multiple.
+    wide = torch.zeros(k.shape[0], PAGE, HKV, D + 8, device=k.device, dtype=k.dtype)
+    assert strides(wide[..., :D], wide[..., :D]) is False
+    # Head-major across pages (vLLM's LHBNC): a head's tile lies pages apart.
+    kv = torch.zeros(HKV, k.shape[0], PAGE, 2 * D, device=k.device, dtype=k.dtype)
+    hk, hv = (kv[..., :D].permute(1, 2, 0, 3), kv[..., D:].permute(1, 2, 0, 3))
+    assert strides(hk, hv) is False
+    try:
+        ua.unified_attention(**dict(case, k=hk, v=hv), backend="flydsl")
+    except RuntimeError as error:
+        assert "does not support this configuration" in str(error)
+    else:
+        raise AssertionError("head-major KV did not decline")
+
+
+def check_auto_occupancy_guard(dtype):
+    """Auto causal prefill below two FlyDSL workgroups per CU runs Triton; a device
+    it fills and forced FlyDSL run the fmha kernel."""
+    query_lens, kv_lens = [64, 64], [2048, 2048]
+    case, want = decode_case(query_lens, kv_lens, dtype, True, "packed")
+    atol = FP8_REL_ERR[dtype] * want.abs().max().item()
+    # The launched grid, idle compact slots included.
+    wgs = _kernels().packed_bn64_workgroups(sum(query_lens), H, HKV, len(query_lens))
+    assert wgs == HKV * (sum(query_lens) // (128 // (H // HKV)) + len(query_lens))
+    for num_cu, backend, ran in (
+        (wgs, None, "triton"),
+        (wgs // 2, None, "fmha"),
+        (wgs, "flydsl", "fmha"),
+    ):
+        case["out"].fill_(float("nan"))
+        with (
+            mock.patch.object(ua, "_device_info", return_value=("gfx950", num_cu)),
+            spy_backends() as spies,
+        ):
+            ua.unified_attention(**case, backend=backend)
+        label = f"occupancy guard {wgs} WGs on {num_cu} CUs backend={backend}"
+        assert called(spies) == {ran}, f"{label}: ran {called(spies)}, expected {ran}"
+        compare(want, case["out"], atol, label)
+
+
+def check_auto_precheck(dtype):
+    """Auto routing skips FlyDSL's entry point on another arch and on a causal batch
+    that may hold a length-1 query row; forced FlyDSL is not pre-checked."""
+    from aiter.ops.flydsl import unified_attention as flydsl_entry
+
+    for label, query_lens, arch, backend, ran in (
+        ("gfx942 prefill", [256, 256], "gfx942", None, "triton"),
+        # 256 rows over 2 sequences of at most 255 may be 255 + 1.
+        ("possible decode row", [255, 1], "gfx950", None, "triton"),
+        ("forced possible decode row", [255, 1], "gfx950", "flydsl", None),
+    ):
+        kv_lens = [1024] * len(query_lens)
+        case, want = decode_case(query_lens, kv_lens, dtype, True, "packed")
+        case["out"].fill_(float("nan"))
+        with (
+            mock.patch.object(ua, "_device_info", return_value=(arch, 256)),
+            mock.patch.object(
+                flydsl_entry,
+                "unified_attention_flydsl",
+                wraps=flydsl_entry.unified_attention_flydsl,
+            ) as entry,
+            spy_backends() as spies,
+        ):
+            try:
+                ua.unified_attention(**case, backend=backend)
+            except RuntimeError as error:
+                # FlyDSL's own gate declines a possible decode row.
+                assert ran is None and "does not support" in str(error), (label, error)
+            else:
+                assert ran is not None, f"{label}: forced FlyDSL did not decline"
+        if ran is None:
+            assert entry.call_count == 1, f"{label}: entry called {entry.call_count}x"
+            continue
+        assert not entry.called, f"{label}: reached the FlyDSL entry point"
+        assert called(spies) == {ran}, f"{label}: ran {called(spies)}, expected {ran}"
+        compare(want, case["out"], FP8_REL_ERR[dtype] * want.abs().max().item(), label)
+
+
 def check_bucket_crossings(dtype):
     """Prefill at batch sizes on both sides of each batch_chunks bucket edge. Causal
     batches are uniform (the no-decode proof rejects a ragged one, which has fewer
@@ -710,11 +866,9 @@ def check_bucket_crossings(dtype):
             case = make_case(query_lens, kv_lens, dtype, causal=causal)
             want = reference(case, query_lens, kv_lens)
             atol = FP8_REL_ERR[dtype] * want.abs().max().item()
-            for layout in ("linear", "vectorized"):
+            for layout in LAYOUTS:
                 got = dict(case, out=torch.full_like(case["out"], float("nan")))
-                if layout == "vectorized":
-                    got["k"], got["v"] = shuffle_kv_cache(case["k"], case["v"])
-                got["shuffled_kv_cache"] = layout == "vectorized"
+                apply_layout(got, layout)
                 ua.unified_attention(**got, backend="flydsl")
                 compare(
                     want,
@@ -730,12 +884,10 @@ def check_uniform_capture_ragged_replay(dtype):
     graph with a ragged cu_seqlens_q of the same total must stay correct."""
     kv_lens = [300, 777, 100, 2048]
     capture_lens, replay_lens = [32] * 4, [64, 16, 32, 16]
-    for layout in ("linear", "vectorized"):
+    for layout in LAYOUTS:
         case = make_case(capture_lens, kv_lens, dtype, causal=True)
         linear = dict(case)  # the reference reads the linear pools
-        if layout == "vectorized":
-            case["k"], case["v"] = shuffle_kv_cache(case["k"], case["v"])
-        case["shuffled_kv_cache"] = layout == "vectorized"
+        apply_layout(case, layout)
         call = partial(ua.unified_attention, **case, backend="flydsl")
         call()  # warm the kernel outside capture
         graph = torch.cuda.CUDAGraph()
@@ -980,8 +1132,8 @@ def check_decode_workspace_growth(dtype):
 
 @benchmark()
 def test_paged_addressing(pool_blocks, layout):
-    # Shuffling temporarily holds both linear pools and both shuffled pools.
-    required_bytes = (4 if layout == "vectorized" else 2) * pool_blocks * PAGE * HKV * D
+    # Shuffling or packing temporarily holds both linear pools and their rewrite.
+    required_bytes = (2 if layout == "linear" else 4) * pool_blocks * PAGE * HKV * D
     free_bytes, _ = torch.cuda.mem_get_info()
     if required_bytes + 256 * 1024**2 > free_bytes:
         aiter.logger.warning(
@@ -1006,9 +1158,7 @@ def test_paged_addressing(pool_blocks, layout):
             pool[pid] = original[key][int(original["block_table"][0, logical])]
         case[key] = pool
     case["block_table"] = torch.tensor([ids], device="cuda", dtype=torch.int32)
-    if layout == "vectorized":
-        case["k"], case["v"] = shuffle_kv_cache(case["k"], case["v"])
-    case["shuffled_kv_cache"] = layout == "vectorized"
+    apply_layout(case, layout)
     candidates = {"reversed": partial(ua.unified_attention, **case, backend="flydsl")}
     ret = measure(candidates, case, want, query_lens, kv_lens, atol=0.055)
     return ret
@@ -1046,9 +1196,9 @@ def main():
     parser.add_argument("--decode-depth", type=int, nargs="+", default=[64, 8192])
     parser.add_argument(
         "--layout",
-        choices=["linear", "vectorized"],
+        choices=list(LAYOUTS),
         nargs="+",
-        default=["linear", "vectorized"],
+        default=list(LAYOUTS),
     )
     args = parser.parse_args()
     sweeps = [
@@ -1087,6 +1237,9 @@ def main():
         check_triton_only_arg_routing(dtype)
         check_noncausal_decline(dtype)
         check_batch_limits(dtype)
+        check_strided_kv_gate(dtype)
+        check_auto_occupancy_guard(dtype)
+        check_auto_precheck(dtype)
         check_bucket_crossings(dtype)
         check_uniform_capture_ragged_replay(dtype)
     aiter.logger.info(

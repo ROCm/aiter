@@ -2,15 +2,16 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Path `a16w16`: bf16/fp16 activations and weights, unquantized (`QuantType.No`).
 
-Claims `fused_moe_` calls with bf16/fp16 weights (g1u1 or g1u0) on gfx942/gfx950, Silu
-or Gelu, separated gate/up, no bias, padding, scatter, caller-chosen activation dtypes,
-clamping swiglu_limit (None, 0 and inf do not clamp), beta or linear_beta, HERD routing,
-deterministic mode or registered presort, outside AITER_ONLINE_TUNE. Today g1u1 resolves
-to CK 2-stage (default and tuned rows), FlyDSL 2-stage or the FlyDSL gfx942 whole graph
-(tuned rows), g1u0 to the 1-stage ASM `fmoe` (gfx942, Silu, fewer than 256 tokens, or a tuned 1-stage
-row naming an ASM kernel); other g1u0 calls (legacy's CK 2-stage, wrong for g1u0, todo
-5.3), any other tuned row and a 2-stage call whose second lookup after the sort raises
-or is declined are declined back to the legacy code.
+Claims `fused_moe_` calls with bf16/fp16 weights (g1u1 or g1u0) on gfx942/gfx950, Silu,
+Gelu, Swiglu or GeluTanh, separated gate/up, no bias, padding, scatter, caller-chosen
+activation dtypes, clamping swiglu_limit (None, 0 and inf do not clamp), beta or
+linear_beta, HERD routing, deterministic mode or registered presort, outside
+AITER_ONLINE_TUNE. Today g1u1 resolves to CK 2-stage (default and tuned rows), FlyDSL
+2-stage or the FlyDSL gfx942 whole graph (tuned rows), g1u0 to the 1-stage ASM `fmoe`
+(gfx942, Silu, fewer than 256 tokens, or a tuned 1-stage row naming an ASM kernel);
+other g1u0 calls (legacy's CK 2-stage, wrong for g1u0, todo 5.3), any other tuned row
+and a 2-stage call whose second lookup after the sort raises or is declined are declined
+back to the legacy code.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See
@@ -60,6 +61,7 @@ def takes(problem) -> bool:
         local.key_args_supported(problem, ARCHS, g1u0=True)
         and problem.quant_type == QuantType.No
         and problem.w1.dtype in (dtypes.bf16, dtypes.fp16)
+        and problem.act_in == problem.w1
     )
 
 
