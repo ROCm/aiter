@@ -212,8 +212,9 @@ _SORT_IMPL = _moe_sorting_impl
 def moe_sorting(*args, **kwargs):
     """`aiter.moev2.segments.sort.moe_sorting`. Code written before the sort moved there
     rebinds `aiter.fused_moe._moe_sorting_impl`; that still takes effect, with a warning,
-    for the legacy callers of this function, not inside a v2 call (#9070). It is not a
-    supported API."""
+    for the legacy callers of this function where the sort runs on the host with the Opus
+    or CK sort: not inside a v2 call, with AITER_USE_FLYDSL_MOE_SORTING=1, the
+    one-workgroup sort or the FLAT ASM layouts (#9070). It is not a supported API."""
     if _moe_sorting_impl is not _SORT_IMPL and not moev2_hooks.on_v2():
         _warn_sort_impl_rebound()
         kwargs["impl"] = _moe_sorting_impl
@@ -224,8 +225,10 @@ def moe_sorting(*args, **kwargs):
 def _warn_sort_impl_rebound():
     logger.warning(
         "aiter.fused_moe._moe_sorting_impl is rebound. This is not a supported API: it "
-        "takes effect only for the legacy MoE path (not with AITER_MOEV2) and will be "
-        "removed when aiter.moev2 replaces that path. See "
+        "takes effect only where the legacy MoE path sorts on the host with the Opus or "
+        "CK sort (not with AITER_MOEV2, AITER_USE_FLYDSL_MOE_SORTING=1, the one-workgroup "
+        "sort or the FLAT ASM layouts) and will be removed when aiter.moev2 replaces "
+        "that path. See "
         "https://github.com/ROCm/aiter/issues/9070 for the supported alternative."
     )
 
