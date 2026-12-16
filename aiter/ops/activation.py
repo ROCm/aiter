@@ -1,15 +1,51 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import os
+
+import torch
 from torch import Tensor
 
 from ..jit.core import compile_ops
+from ..jit.utils.chip_info import get_gfx_runtime
+from ..jit.utils.torch_guard import torch_compile_guard
 
 MD_NAME = "module_activation"
 
 
 @compile_ops("module_activation", develop=True)
 def silu_and_mul(out: Tensor, input: Tensor, limit: float = 0.0) -> None: ...
+
+
+_hip_silu_and_mul = silu_and_mul
+
+
+if os.getenv("AITER_FLYDSL_SILU_MUL") == "1":
+
+    @torch_compile_guard(
+        device="cuda", mutates_args=["out"], gen_fake=lambda *args, **kwargs: None
+    )
+    def _dispatch_silu_and_mul(out: Tensor, input: Tensor, limit: float = 0.0) -> None:
+        """Use FlyDSL for contiguous gfx1250 BF16 rows of whole 128-bit vectors."""
+        if (
+            input.is_cuda
+            and input.device == out.device
+            and input.dtype == out.dtype == torch.bfloat16
+            and input.ndim > 0
+            and input.numel() > 0
+            and input.size(-1) % 16 == 0
+            and out.shape == (*input.shape[:-1], input.size(-1) // 2)
+            and input.is_contiguous()
+            and out.is_contiguous()
+            and limit >= 0.0
+            and get_gfx_runtime() == "gfx1250"
+        ):
+            from .flydsl.activation import silu_and_mul as flydsl_silu_and_mul
+
+            return flydsl_silu_and_mul(out, input, limit)
+        return _hip_silu_and_mul(out, input, limit)
+
+    silu_and_mul = _dispatch_silu_and_mul
 
 
 @compile_ops("module_activation", develop=True)

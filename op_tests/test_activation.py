@@ -614,6 +614,58 @@ def test_scaled_silu_and_mul_mixed_dtype(m, n, input_dtype, output_dtype):
     return ret
 
 
+def test_flydsl_silu_graph():
+    """Replay higher-rank BF16 inputs and HIP fallback cases on fresh data."""
+    from aiter.ops import activation
+
+    for dtype, width in [
+        (torch.bfloat16, 2304),
+        (torch.bfloat16, 14),
+        (torch.half, 64),
+    ]:
+        inputs = torch.randn(3, 5, width * 2, device="cuda", dtype=dtype)
+        out = torch.empty_like(inputs[..., :width])
+        reference = torch.empty_like(out)
+        aiter.silu_and_mul(out, inputs, 10.0)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            aiter.silu_and_mul(out, inputs, 10.0)
+        inputs.normal_()
+        graph.replay()
+        activation._hip_silu_and_mul(reference, inputs, 10.0)
+        torch.testing.assert_close(out, reference, rtol=0, atol=0)
+
+
+@benchmark()
+def test_flydsl_silu_and_mul(rows, width, limit):
+    """Compare the public split-row path with HIP and an FP32 torch reference."""
+    from aiter.ops import activation
+    from aiter.ops.flydsl.activation import _silu_launcher
+
+    inputs = torch.randn(rows, 2 * width, device="cuda", dtype=torch.bfloat16) * 6
+    gate, up = inputs.float().chunk(2, dim=-1)
+    if limit:
+        gate = gate.clamp_max(limit).bfloat16().float()
+        up = up.clamp(-limit, limit)
+    reference = (F.silu(gate) * up).bfloat16()
+    candidates = {"hip": activation._hip_silu_and_mul, "flydsl": aiter.silu_and_mul}
+    results = {}
+    outputs = {}
+    hits = _silu_launcher.cache_info().hits
+    for name, candidate in candidates.items():
+        out = torch.empty_like(reference)
+        outputs[name] = out
+        _, elapsed = run_perftest(candidate, out, inputs, limit)
+        torch.testing.assert_close(out, reference, rtol=0.01, atol=1e-6)
+        results[f"{name} us"] = elapsed
+        results[f"{name} TFLOPS"] = rows * width * (9 if limit else 6) / elapsed / 1e6
+        results[f"{name} TB/s"] = (inputs.nbytes + out.nbytes) / elapsed / 1e6
+        results[f"{name} err"] = checkAllclose(reference, out)
+    assert _silu_launcher.cache_info().hits > hits, "FlyDSL dispatch was bypassed"
+    torch.testing.assert_close(outputs["flydsl"], outputs["hip"], atol=0, rtol=0)
+    return results
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of test",
@@ -648,7 +700,19 @@ parser.add_argument(
     e.g.: -n 1024""",
 )
 
+parser.add_argument("--flydsl-silu-only", action="store_true")
 args = parser.parse_args()
+
+if args.flydsl_silu_only:
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx1250":
+        raise SystemExit("FlyDSL SiLU-mul requires gfx1250")
+    test_flydsl_silu_graph()
+    cases = [(1, 72, 2.4), (33, 4104, 0.0), (16384, 2304, 10.0)]
+    summary = pd.DataFrame([test_flydsl_silu_and_mul(*case) for case in cases])
+    aiter.logger.info("SiLU-mul:\n%s", summary.to_markdown(index=False))
+    raise SystemExit(0)
 
 test_scaled_silu_and_mul_edge_cases()
 
