@@ -642,12 +642,6 @@ _NOT_REGISTERED = {
         "out-buffer in the contract (`y`), and no schema can express it "
         "(`config` is a dict)"
     ),
-    "mla_decode_fwd_v4_nm": "unannotated contract, and an out-buffer in it",
-    "mla_decode_fwd_v4_nm_ps": "unannotated contract, and an out-buffer in it",
-    "mla_decode_fwd": (
-        "unannotated contract, and an out-buffer in it (`o`, which the first "
-        "result may be a view of)"
-    ),
     "fp8_paged_mqa_logits": (
         "it returns the Triton cache key, a str, which a custom op cannot "
         "return (bench_deepgemm_attention.py reads it)"

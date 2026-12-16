@@ -29,6 +29,7 @@ from op_tests.test_mla_sparse_prefill import (
 )
 
 native = importlib.import_module("aiter.ops.mla_sparse_prefill_v41_asm")
+public = importlib.import_module("aiter.ops.mla_sparse_prefill")
 _SCALE = 512**-0.5
 _ORDER = [
     "q_nope",
@@ -76,7 +77,7 @@ def _invoke(
     partial_lse=None,
     softmax_scale=_SCALE,
 ):
-    return native._asm_sparse_prefill_v41(
+    return public.mla_sparse_prefill_v41_fused(
         **inputs,
         softmax_scale=softmax_scale,
         num_kv_splits=splits,
@@ -510,9 +511,6 @@ def test_native_entry_checks_before_launch(bad):
 
 # Metadata-only capability and dispatcher checks share this existing suite.
 
-public = importlib.import_module("aiter.ops.mla_sparse_prefill")
-
-
 query = public.get_mla_sparse_prefill_v41_backend
 
 
@@ -634,7 +632,8 @@ class TestV41Capability:
         assert "get_mla_sparse_prefill_v41_backend" in public.__all__
         if not aiter.AITER_AOT_IMPORT:
             assert aiter.get_mla_sparse_prefill_v41_backend is query
-        assert "_asm_sparse_prefill_v41" in public.__all__
+        assert "mla_sparse_prefill_v41_fused" in public.__all__
+        assert public.mla_sparse_prefill_v41_fused is native._asm_sparse_prefill_v41
 
     @pytest.mark.parametrize("gfx,n,h,d,prefix,scale,layout,asm,expected", CASES)
     def test_query_matches_automatic_dispatch(
@@ -710,7 +709,7 @@ class TestV41Capability:
         for name in ("empty", "zeros", "full", "tensor"):
             monkeypatch.setattr(torch, name, forbidden)
         monkeypatch.setattr(torch.Tensor, "item", forbidden)
-        monkeypatch.setattr(public, "_asm_sparse_prefill_v41", forbidden)
+        monkeypatch.setattr(public, "mla_sparse_prefill_v41_fused", forbidden)
         monkeypatch.setattr(public, "_opus_sparse_prefill_v41", forbidden)
         monkeypatch.setattr(public, "compile_ops", forbidden)
         assert (
@@ -820,7 +819,7 @@ class TestV41Capability:
             pytest.fail("provider path should not probe or execute a native backend")
 
         monkeypatch.setattr(public, "get_mla_sparse_prefill_v41_backend", unexpected)
-        monkeypatch.setattr(public, "_asm_sparse_prefill_v41", unexpected)
+        monkeypatch.setattr(public, "mla_sparse_prefill_v41_fused", unexpected)
         monkeypatch.setattr(public, "_opus_sparse_prefill_v41", unexpected)
         # The public spelling still takes `out`; v3 is what a provider is offered,
         # and it carries no output buffer. A call that names one does not reach
@@ -867,6 +866,31 @@ class TestV41Capability:
                 q_dtype=torch.bfloat16,
             )
             == "asm"
+        )
+
+    @pytest.mark.parametrize(
+        "rope_dim,cos_dtype,sin_dtype,expected",
+        [
+            (64, torch.bfloat16, torch.bfloat16, "asm"),
+            (32, torch.bfloat16, torch.bfloat16, None),
+            (64, torch.float32, torch.bfloat16, None),
+            (64, torch.bfloat16, torch.float32, None),
+        ],
+    )
+    def test_asm_query_checks_rope_metadata(
+        self, runtime, rope_dim, cos_dtype, sin_dtype, expected
+    ):
+        assert (
+            query(
+                "cuda:0",
+                (8, 64, 512),
+                unified_kv_dtype=torch.uint8,
+                q_dtype=torch.bfloat16,
+                rope_dim=rope_dim,
+                cos_dtype=cos_dtype,
+                sin_dtype=sin_dtype,
+            )
+            == expected
         )
 
     def test_asm_query_checks_kv_dtypes_without_q_scale(self, runtime):

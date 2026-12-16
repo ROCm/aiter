@@ -76,6 +76,71 @@ def test_whole_graph_launches_are_compared_without_a_stage1_record(monkeypatch):
     assert not problems
 
 
+def test_whole_graph_recording_matches_legacy(monkeypatch):
+    """v2 runs and records its whole-graph launch under `hooks.run_on_v2`; legacy records
+    `partial(full_impl, request)`. The comparison sees through the marker, and the
+    recorded launch keeps it when a benchmark replays it."""
+    import dataclasses
+
+    import torch
+    from moe_dispatch.differential import compare_launches
+
+    import aiter.fused_moe_registry as registry
+    from aiter.moev2 import hooks
+    from aiter.moev2.segments.whole_graph import WholeGraph
+
+    on_v2 = []
+
+    def whole_graph(request, config):
+        on_v2.append(hooks.on_v2())
+        return request.hidden_states
+
+    monkeypatch.setitem(registry._IMPLEMENTATIONS, "differential_test", whole_graph)
+    impl = registry.resolve_fused_moe_impl(
+        registry.make_fused_moe_impl_kernel_name("differential_test", "unit_config")
+    )
+
+    class Call(dict):
+        activation = quant_type = gate_mode = None
+        dtype = torch.bfloat16
+
+        def __missing__(self, key):
+            return None
+
+    call = Call(
+        hidden_states=torch.ones(1, 2),
+        w1=torch.ones(1, 2, 2),
+        w2=torch.ones(1, 2, 2),
+        topk_weight=torch.ones(1, 1),
+        topk_ids=torch.zeros(1, 1, dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(full_impl=impl, ksplit=0)
+    run = SimpleNamespace(
+        c=call,
+        metadata=metadata,
+        token_num=1,
+        block_size_M=None,
+        q_dtype_a=None,
+        values={},
+    )
+    with hooks.set_kernel_bench_callable() as v2:
+        WholeGraph().execute(run, None)
+    (_, launch), request = v2[0], v2[0][1].args[1]
+    launch()
+    assert on_v2 == [True, True] and not hooks.on_v2()
+    legacy_request = dataclasses.replace(
+        request,
+        **{
+            f.name: getattr(request, f.name).clone()
+            for f in dataclasses.fields(request)
+            if isinstance(getattr(request, f.name), torch.Tensor)
+        },
+    )
+    legacy = [("whole_graph", partial(impl, legacy_request))]
+    out = torch.empty(1, 2)
+    assert not compare_launches(legacy, v2, call, out, out)
+
+
 def test_whole_graph_gpu_case_only_runs_on_its_tuned_architecture():
     from moe_dispatch import gpu_differential
 
@@ -84,6 +149,236 @@ def test_whole_graph_gpu_case_only_runs_on_its_tuned_architecture():
     assert whole_graph not in gpu_differential.cases(
         "a8w8_pt", gfx="gfx950", cu_num=304
     )
+
+
+def test_an_unsorted_mxmoe_row_runs_as_legacy_does():
+    """The shipped tuned row for this call names an `_unsorted` stage 1, which legacy
+    launches without a sort."""
+    import torch
+    from moe_dispatch import gpu_differential
+    from moe_dispatch.differential import captured_logs, moev2_mode
+
+    import aiter.fused_moe as fm
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    if not _path_supports_device("a4w4"):
+        pytest.skip("a4w4 does not support this GPU architecture")
+    if get_cu_num() != 256:
+        # The tuned lookup does not fall back across CU counts.
+        pytest.skip("the shipped _unsorted row is tuned for 256 CUs")
+    case = (2, 5120, 640, 384, 6, "Silu", False, "bf16", False, "fp4")
+    with moev2_mode("off"), captured_logs() as logs:
+        fm.fused_moe(**gpu_differential._make_call("a4w4", case))
+    assert any("_unsorted" in msg for _, msg in logs), logs
+    assert gpu_differential.run_case("a4w4", case) is None
+
+
+_ZERO_TOKEN_CASES = {
+    "two-stage": ("a16w16", (5, 2048, 256, 64, 6, "Silu", False, "bf16", False)),
+    "mxfp4": ("a4w4", (5, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4")),
+    # The shipped row (256 CUs) names an `_unsorted` stage 1, which also sorts.
+    "mxfp4 unsorted": (
+        "a4w4",
+        (2, 5120, 640, 384, 6, "Silu", False, "bf16", False, "fp4"),
+    ),
+}
+
+
+@pytest.mark.parametrize("output", [False, True], ids=["new", "callers"])
+@pytest.mark.parametrize("kind", list(_ZERO_TOKEN_CASES))
+def test_a_zero_token_call_returns_after_the_sort_as_legacy_does(
+    monkeypatch, kind, output
+):
+    """The dummy step of an idle data-parallel rank (#8998): v2 returns an empty
+    `(0, model_dim)` output, the caller's where given, as legacy does, without the
+    second tuned lookup or a GEMM launch."""
+    import importlib
+
+    import torch
+    from moe_dispatch import gpu_differential
+    from moe_dispatch.differential import moev2_mode
+
+    import aiter.fused_moe as fm
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.moev2 import hooks
+    from aiter.moev2.execute import executor
+
+    path_name, case = _ZERO_TOKEN_CASES[kind]
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    if not _path_supports_device(path_name):
+        pytest.skip(f"{path_name} does not support this GPU architecture")
+    if kind == "mxfp4 unsorted" and get_cu_num() != 256:
+        pytest.skip("the shipped _unsorted row is tuned for 256 CUs")
+    call = gpu_differential._make_call(path_name, case)
+    for name in ("hidden_states", "topk_ids", "topk_weight"):
+        call[name] = call[name][:0]
+    model_dim = call["w2"].shape[1]
+    if output:
+        call["output"] = torch.empty(
+            (0, model_dim), dtype=call["hidden_states"].dtype, device="cuda"
+        )
+    local = importlib.import_module(f"aiter.moev2.migration.{path_name}").LOCAL
+    runs, relookups, launches = [], [], []
+    run, relookup = executor.run, local.relookup
+
+    def counted_run(c, metadata, plan, *args, **kwargs):
+        runs.append((metadata, plan))
+        return run(c, metadata, plan, *args, **kwargs)
+
+    gpu_differential._clear_dispatch_caches()
+    monkeypatch.setattr(executor, "run", counted_run)
+    monkeypatch.setattr(
+        local, "relookup", lambda *a: relookups.append(a) or relookup(*a)
+    )
+    with moev2_mode("off"):
+        expected = fm.fused_moe(**call)
+    with moev2_mode(path_name), hooks.legacy_kernel_bench(launches):
+        out = fm.fused_moe(**call)
+
+    [(metadata, plan)] = runs
+    assert not metadata.run_1stage
+    if kind == "mxfp4 unsorted":
+        assert plan.segments[0].segment.name == "mxmoe.gemm1_unsorted"
+    assert out.shape == expected.shape == (0, model_dim)
+    assert out.dtype == expected.dtype
+    if output:
+        assert out is call["output"] and expected is call["output"]
+    assert relookups == []
+    assert launches == []
+
+
+@pytest.mark.parametrize("env_read", ["once", "call"])
+@pytest.mark.parametrize(
+    "path_name, case, kernel_name",
+    [
+        (
+            "a4w4",
+            (5, 2048, 256, 64, 6, "Silu", False, "bf16", False, "fp4"),
+            "flydsl_moe2_afp4_wfp4_bf16_t32x128x256_atomic_bnt2",
+        ),
+        (
+            "fhmoe",
+            (64, 256, 128, 9, 2, "Silu", False, "bf16", False, "fp4"),
+            "flydsl_moe2_afp8_wfp4_bf16_t32x128x128_atomic_bnt2",
+        ),
+    ],
+    ids=["a4w4", "fhmoe"],
+)
+def test_stage2_reduces_as_the_sort_prepared_its_output(
+    monkeypatch, env_read, path_name, case, kernel_name
+):
+    """AITER_FLYDSL_FORCE_REDUCE from 1 to 0 between two calls of one process, on a
+    FlyDSL kernel whose GEMM2 is atomic: a shipped a4w4 row, and the FHMoE heuristic's
+    kernel (its stage 2 runs through the FHMoE wrappers). With AITER_MOEV2_ENV_READ=once
+    the second call keeps the first call's plan: its sort leaves the output unzeroed
+    for a route reduction, so stage 2 must take the plan's reading and reduce. With
+    `call` the second call zeroes the output and accumulates. The caller's output
+    starts as NaN, so an accumulation into an output the sort did not zero shows."""
+    import torch
+    from moe_dispatch import gpu_differential
+    from moe_dispatch.differential import moev2_mode
+
+    import aiter.fused_moe as fm
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+    from aiter.moev2 import hooks
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("the FlyDSL kernels are gfx950's")
+    if path_name == "a4w4" and get_cu_num() != 256:
+        # The tuned lookup does not fall back across CU counts.
+        pytest.skip("the shipped atomic FlyDSL row is tuned for gfx950 with 256 CUs")
+    call = gpu_differential._make_call(path_name, case)
+    monkeypatch.setenv("AITER_MOEV2_ENV_READ", env_read)
+    gpu_differential._clear_dispatch_caches()
+    expected = {}
+    for force_reduce in ("1", "0"):
+        monkeypatch.setenv("AITER_FLYDSL_FORCE_REDUCE", force_reduce)
+        with moev2_mode("off"):
+            expected[force_reduce == "1"] = fm.fused_moe(**call).clone()
+
+    launches, outputs = [], []
+    # One mode switch: switching reloads the environment v2 read once.
+    with moev2_mode(path_name):
+        for force_reduce in ("1", "0"):
+            monkeypatch.setenv("AITER_FLYDSL_FORCE_REDUCE", force_reduce)
+            nan = torch.full_like(expected[True], float("nan"))
+            with hooks.legacy_kernel_bench(launches):
+                outputs.append(fm.fused_moe(**call, output=nan).clone())
+
+    stage2 = [launch for name, launch in launches if name == "stage2"]
+    assert [s.keywords["kernelName"] for s in stage2] == [kernel_name] * 2
+    reduced = [s.keywords["force_reduce"] for s in stage2]
+    assert reduced == [True, env_read == "once"]
+    for out, reduce in zip(outputs, reduced):
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(out, expected[reduce], atol=1e-2, rtol=1.6e-2)
+
+
+def test_an_asm_1x128_stage1_row_runs_as_legacy_does(monkeypatch, tmp_path):
+    """The GPU test of the hibernating `asm.stage1_1x128`: the shipped rows that named
+    it name FlyDSL now, so the call gets the row they replaced, for the running GPU."""
+    import pandas as pd
+    import torch
+    from moe_dispatch import gpu_differential
+    from moe_dispatch.differential import captured_logs, moev2_mode
+
+    import aiter.fused_moe as fm
+    from aiter import dtypes
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+    from aiter.moev2.dispatch import tuned
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    if not _path_supports_device("a8w8_blockscale"):
+        pytest.skip("a8w8_blockscale does not support this GPU architecture")
+    if get_gfx_runtime() != "gfx942":
+        # Elsewhere its fp8 rows and scales differ from run to run (todo 5.128).
+        pytest.skip("legacy's ASM 1x128 stage 1 repeats itself on gfx942 only")
+    case = (16, 7168, 2048, 33, 10, "Silu", False, "bf16", False)
+    stem = (
+        "256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1_Nswizzle0_Quant4_"
+        "MulRoutedWeight"
+    )
+    row = {
+        "gfx": get_gfx_runtime(),
+        "cu_num": get_cu_num(),
+        "token": 16,
+        "model_dim": 7168,
+        "inter_dim": 2048,
+        "expert": 33,
+        "topk": 10,
+        "act_type": "ActivationType.Silu",
+        "dtype": "torch.bfloat16",
+        "q_dtype_a": str(dtypes.fp8),
+        "q_dtype_w": str(dtypes.fp8),
+        "q_type": "QuantType.per_1x128",
+        "use_g1u1": 1,
+        "doweight_stage1": 0,
+        "block_m": 16,
+        "ksplit": 0,
+        "run_1stage": 0,
+        "kernelName1": (
+            "_ZN5aiter59fmoe_stage1_bf16_pertokenFp8_blockscale_g1u1_16x256_2tg_pf3E"
+        ),
+        "kernelName2": f"moe_ck2stages_gemm2_{stem}1_F8_F8_B16",
+    }
+    table = tmp_path / "tuned_fmoe.csv"
+    pd.DataFrame([row]).to_csv(table, index=False)
+    columns = tuned.index_columns(False)
+    monkeypatch.setattr(fm, "cfg_2stages", tuned.read_table(str(table), columns, False))
+    monkeypatch.setenv("AITER_MOEV2_TUNED_TABLE", str(table))
+    monkeypatch.setenv("AITER_MOEV2_TUNED_TABLE_MODE", "replace")
+    fm.get_2stage_cfgs.cache_clear()
+    tuned.clear_cache()
+    with moev2_mode("off"), captured_logs() as logs:
+        fm.fused_moe(**gpu_differential._make_call("a8w8_blockscale", case))
+    assert any("pertokenFp8_blockscale" in msg for _, msg in logs), logs
+    assert gpu_differential.run_case("a8w8_blockscale", case) is None
 
 
 def _kernel(*args, **kwargs):
@@ -597,6 +892,141 @@ def test_dispatch_plans_match_legacy():
         proc.stdout[-6000:]
         + proc.stderr[-3000:]
         + "\nv2 must make the same choice as legacy for every key it claims."
+    )
+
+
+# Prints `{"gfx950": compare("gfx950", shard=...)}` for some gfx950 keys, each fifth
+# repeated as a row repeated in the tuned table is, with one known_declines.py entry
+# left out so that problems arise. Arguments: the tests directory, the repository
+# root, "serial" or the shard "I/N", and the name of the entry left out.
+_SOME_KEYS = """
+import json, sys
+
+sys.path[:0] = sys.argv[1:3]
+from moe_dispatch import snapshot
+
+snapshot._setup()
+from moe_dispatch import differential, known_declines
+
+every_key, find = snapshot.dispatch_keys, known_declines.find
+
+
+def some_keys(gfx, cu_num):
+    keys = every_key(gfx, cu_num)[::250]
+    return keys + keys[::5]
+
+
+def find_but_one(path_name, problem, reason):
+    entry = find(path_name, problem, reason)
+    return None if entry is not None and entry.name == sys.argv[4] else entry
+
+
+snapshot.dispatch_keys, known_declines.find = some_keys, find_but_one
+shard = None if sys.argv[3] == "serial" else tuple(map(int, sys.argv[3].split("/")))
+print(json.dumps({"gfx950": differential.compare("gfx950", shard=shard)}))
+"""
+
+
+def test_the_shards_together_check_what_the_serial_run_checks():
+    """`differential.py --check --jobs N` merges the results of N worker processes,
+    each checking one shard of the keys: the merged results must equal the serial
+    run's, outcome, problem and known-decline count alike."""
+    from moe_dispatch import differential
+
+    left_out = "per_1x32 calls with activation scales or num_local_tokens (5.103)"
+    runs = {
+        run: subprocess.Popen(
+            [sys.executable, "-c", _SOME_KEYS, str(_HERE), str(_HERE.parent)]
+            + [run, left_out],
+            cwd=_HERE.parent,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for run in ("serial", "0/3", "1/3", "2/3")
+    }
+    results = {}
+    for run, proc in runs.items():
+        stdout, stderr = proc.communicate()
+        assert proc.returncode == 0, stderr[-3000:]
+        results[run] = json.loads(stdout.splitlines()[-1])
+    serial = results.pop("serial")["gfx950"]
+    shards = list(results.values())
+    outcomes, problems, known = differential._merge(shards)["gfx950"]
+    assert outcomes == serial[0]
+    assert sorted(problems) == sorted(serial[1])
+    assert known == serial[2]
+    labels = [
+        {label for by_label in shard["gfx950"][0].values() for label in by_label}
+        for shard in shards
+    ]
+    assert sum(map(len, labels)) == len(set().union(*labels))
+    # The keys cover claims, the |fhmoe variants, known and unlisted declines.
+    assert serial[0]["claimed"] and serial[2]
+    assert any(label.endswith("|fhmoe") for label in serial[0]["claimed"])
+    assert any("known_declines.py does not list it" in p for p in serial[1])
+
+
+def _shard(claimed, problems=(), known=None):
+    from moe_dispatch.differential import OUTCOMES
+
+    outcomes = {name: {} for name in OUTCOMES}
+    outcomes["claimed"] = claimed
+    return {"gfx942": [outcomes, list(problems), known or {}]}
+
+
+@pytest.fixture
+def workers(monkeypatch):
+    """`differential.main` with fake `--jobs` workers: the test appends the results
+    of each shard as a worker writes them, or None for a worker that fails."""
+    from moe_dispatch import differential, snapshot
+
+    shards = []
+
+    class Worker:
+        def __init__(self, command, stdout, **_):
+            index = int(command[command.index("--shard") + 1].split("/")[0])
+            self.code = 1 if shards[index] is None else 0
+            if self.code:
+                stdout.write("Traceback: the worker failed\n")
+            else:
+                out = pathlib.Path(command[command.index("--out") + 1])
+                out.write_text(json.dumps(shards[index]))
+
+        def wait(self):
+            return self.code
+
+    monkeypatch.setattr(differential.subprocess, "Popen", Worker)
+    monkeypatch.setattr(snapshot, "_setup", lambda env=(): None)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    return shards
+
+
+def test_main_reports_the_merged_results_of_its_workers(workers, capsys):
+    from moe_dispatch import differential
+
+    argv = ["--check", "--arch", "gfx942", "--jobs", "2"]
+    workers += [
+        _shard({"a": "a8w8_pt"}, known={"an entry": 1}),
+        _shard({"b": "a16w16"}, known={"an entry": 2}),
+    ]
+    assert differential.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "gfx942: 2 claimed by v2 (a16w16=1, a8w8_pt=1)" in out
+    assert ", 0 problems\n" in out and "     3 an entry\n" in out
+    workers[1] = _shard({"b": "a16w16"}, ["b [a16w16] log lines differ"])
+    assert differential.main(argv) == 1
+    out = capsys.readouterr().out
+    assert ", 1 problems\n" in out and "\n  b [a16w16] log lines differ\n" in out
+
+
+def test_main_fails_when_a_worker_fails(workers, capsys):
+    from moe_dispatch import differential
+
+    workers += [_shard({"a": "a8w8_pt"}), None]
+    assert differential.main(["--check", "--arch", "gfx942", "--jobs", "2"]) == 1
+    assert "worker 1 of 2 failed:\nTraceback: the worker failed\n" in (
+        capsys.readouterr().out
     )
 
 
