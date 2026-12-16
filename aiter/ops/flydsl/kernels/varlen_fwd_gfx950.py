@@ -2,16 +2,11 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """FlyDSL varlen flash-attention forward for gfx950.
 
-Same contract as ``aiter.flash_attn_varlen_func`` for the bf16 / fp16 calls that would
-otherwise reach CK's ``mha_varlen_fwd`` (``fmha_fwd`` group mode), with CK's semantics:
-packed Q ``[total_q, Hq, D]`` and K/V ``[total_k, Hk, D]`` with ``cu_seqlens_q`` /
-``cu_seqlens_k``, any head dim that is a multiple of 16 up to 256, GQA / MQA,
-bottom-right causal and sliding windows (left, right) with CK's per-sequence mask, a
-learned per-head sink logit (``sink_ptr``, gpt-oss), the tanh logits soft cap, and
-optionally the softmax LSE (natural log, ``[Hq, total_q]``). StreamingLLM sink tokens
-(``window_size[2]``) are not implemented. The launch wrapper and its feature gate are
-``aiter.ops.flydsl.fmha_kernels.flydsl_mha_varlen_fwd``; the gate leaves to CK the
-sink-token calls and the calls CK runs faster (a soft cap on 128-row tiles).
+Packed Q and packed or paged K/V. Logical lengths drive the bottom-right
+mask, physical starts address Q/K/V, O and LSE. K and V have independent
+row widths. Streaming sink tokens are real keys, whereas a learned sink
+contributes only to the softmax denominator. Dropout uses CK's Philox
+mapping so its backward can reconstruct the mask from the saved state.
 
 Algorithm:
   * one workgroup = 4 waves = block_m query rows of one (batch, head); a wave owns
@@ -54,6 +49,7 @@ def build_varlen_fwd(
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
+    head_dim_v: int,
     dtype: torch.dtype,
     softmax_scale: float,
     masked: bool,
@@ -62,55 +58,71 @@ def build_varlen_fwd(
     has_lse: bool = False,
     block_m: int = 64,
     block_n: int = 64,
+    sink_tokens: bool = False,
+    softsign: bool = False,
+    has_bias: bool = False,
+    has_alibi: bool = False,
+    page_size: int = 0,
+    dropout_p: float = 0.0,
+    store_rand: bool = False,
 ):
-    """Launcher for one specialization. ``masked`` selects CK's generic mask (causal and /
-    or windows, read from the launch arguments) over no mask; ``has_sink`` reads the
-    learned sink logits; ``softmax_scale`` must be positive."""
-    D = head_dim
+    """Specialize the arithmetic and memory layout, keeping lengths dynamic."""
     GROUP = num_heads // num_kv_heads
     elem = torch_to_fx_dtype(dtype)
     BLOCK_M, BLOCK_N = block_m, block_n
     M = BLOCK_M // NUM_WAVES  # MFMA M = N, also the query rows of one wave
-    assert M in (16, 32) and D >= M
+    assert M in (16, 32) and head_dim % VEC == head_dim_v % VEC == 0
+    # Round only the LDS layout to MFMA tiles. Global rows can end at any
+    # 16-byte chunk, including halfway through a 16-wide MFMA.
+    D = (head_dim + 15) // 16 * 16
+    DV = (head_dim_v + M - 1) // M * M
     KD = 512 // M  # MFMA K
     GROUPS = WAVE // M  # lanes sharing one query row
     ACC = M * M // WAVE  # accumulator values per lane
-    CHUNKS = D // VEC  # 16-byte chunks per K/V row
-    SWZ = min(
-        CHUNKS & -CHUNKS, 16
-    )  # XOR swizzle period: a power of two dividing CHUNKS
-    SWZ_BITS = SWZ.bit_length() - 1
+    K_CHUNKS, V_CHUNKS = D // VEC, DV // VEC
+    K_SWZ = min(K_CHUNKS & -K_CHUNKS, 16)
+    V_SWZ = min(V_CHUNKS & -V_CHUNKS, 16)
     # QK steps as (head-dim offset, MFMA K); with M = 16, one 16x16x16 closes D % 32 == 16.
     QK_STEPS = [(o, KD) for o in range(0, D - D % KD, KD)]
     QK_STEPS += [(D - 16, 16)] if D % KD else []
-    # O^T tiles of M head-dim columns; when D % M != 0 the last one overlaps its neighbour.
-    D_OFFS = list(range(0, D - M + 1, M)) + ([D - M] if D % M else [])
-    D_TILES = len(D_OFFS)
+    D_TILES = DV // M
     N_BLK = BLOCK_N // M
     PV_STEPS = BLOCK_N // KD
     RED_SHIFTS = [s for s in (16, 32) if s >= M]
     # Every thread issues the same number of DMA chunks; those past the tile land behind it.
-    LOADS_PER_THREAD = (BLOCK_N * CHUNKS + THREADS - 1) // THREADS
+    K_LOADS = (BLOCK_N * K_CHUNKS + THREADS - 1) // THREADS
+    V_LOADS = (BLOCK_N * V_CHUNKS + THREADS - 1) // THREADS
     assert BLOCK_N % KD == 0
     SOFT_CAP = logits_soft_cap > 0.0
-    # Without a soft cap the row max is taken on raw scores and the scale folds into the
-    # exp2 FMA; a max and a multiply only commute for a positive scale.
-    assert softmax_scale > 0.0
+    # For a large cap the subtraction in 1 - 2/(1 + exp(2x)) loses
+    # precision near zero. Use the regular tanh there.
+    FAST_CAP = (
+        0.0 < logits_soft_cap <= 128.0
+        and not softsign
+        and not has_bias
+        and not has_alibi
+    )
+    # Fold a positive scale into exp2 only when no score transform
+    # intervenes between the dot product and the row maximum.
+    SCALE_FIRST = SOFT_CAP or has_bias or has_alibi or softmax_scale <= 0
     SCALE_LOG2E = softmax_scale * LOG2E
+    RAND_WORDS = BLOCK_M * BLOCK_N // 4 if dropout_p else 0
 
-    def swz(x):
-        """XOR key of LDS row x (x < SWZ): x rotated left by one bit."""
+    def swz(x, period):
+        """XOR key of an LDS row, rotated left by one bit."""
+        bits = period.bit_length() - 1
         if isinstance(x, int):
-            return ((x << 1) | (x >> (SWZ_BITS - 1))) & (SWZ - 1)
-        return ((x << fx.Int32(1)) | (x >> fx.Int32(SWZ_BITS - 1))) & fx.Int32(SWZ - 1)
+            return ((x << 1) | (x >> (bits - 1))) & (period - 1)
+        return ((x << fx.Int32(1)) | (x >> fx.Int32(bits - 1))) & fx.Int32(period - 1)
 
     # LDS DMA lands lane i of a wave at base + 16 * i, so K / V rows are unpadded:
     # 16-byte chunk s of row r holds global chunk s ^ swz(r % SWZ). The rotation keeps
     # the rows of a K read and the 4 rows x 2 chunks of a V^T read on distinct banks.
     @fx.struct
     class SharedStorage:
-        k: fx.Array[elem, LOADS_PER_THREAD * THREADS * VEC, 16]
-        v: fx.Array[elem, LOADS_PER_THREAD * THREADS * VEC, 16]
+        k: fx.Array[elem, K_LOADS * THREADS * VEC, 16]
+        v: fx.Array[elem, V_LOADS * THREADS * VEC, 16]
+        rand: fx.Array[fx.Uint32, max(1, RAND_WORDS), 16]
 
     @flyc.kernel(known_block_size=[THREADS, 1, 1])
     def varlen_fwd_kernel(
@@ -122,6 +134,12 @@ def build_varlen_fwd(
         CuQ: fx.Pointer,
         CuK: fx.Pointer,
         Sink: fx.Pointer,
+        PadQ: fx.Pointer,
+        PadK: fx.Pointer,
+        Pos: fx.Pointer,
+        Table: fx.Pointer,
+        Rng: fx.Pointer,
+        Rand: fx.Pointer,
         q_s_tok: fx.Int32,
         q_s_head: fx.Int32,
         k_s_tok: fx.Int32,
@@ -131,6 +149,12 @@ def build_varlen_fwd(
         o_s_tok: fx.Int32,
         o_s_head: fx.Int32,
         lse_s_head: fx.Int32,
+        pos_stride: fx.Int32,
+        table_stride: fx.Int32,
+        k_page: fx.Int32,
+        v_page: fx.Int32,
+        max_k: fx.Int32,
+        sink_size: fx.Int32,
         window_left: fx.Int32,
         window_right: fx.Int32,
         num_q_tiles: fx.Int32,
@@ -237,6 +261,22 @@ def build_varlen_fwd(
         k_beg = load_i32(cuk_base, batch)
         kv_len = load_i32(cuk_base, batch + 1) - k_beg
 
+        q_beg = load_i32(fx.Int64(ptrtoint(PadQ)), batch)
+        k_beg = load_i32(fx.Int64(ptrtoint(PadK)), batch)
+        if const_expr(has_bias or has_alibi):
+            pos_base = fx.Int64(ptrtoint(Pos))
+        if const_expr(has_alibi):
+            slope = gload(pos_base, batch * pos_stride + head, 1, fx.Float32)[0]
+        score_scale = fx.Float32(softmax_scale)
+        if const_expr(dropout_p > 0):
+            rng_base = fx.Int64(ptrtoint(Rng))
+            seed = gload(rng_base, 0, 1, fx.Int64)[0]
+            offset = (
+                gload(rng_base, 1, 1, fx.Int64)[0]
+                + fx.Int64(batch * num_heads + head) * 64
+            )
+            rand_base = fx.Int64(ptrtoint(Rand))
+
         q0 = q_tile * BLOCK_M
         q_row = q0 + wave * M + lm
         q_ok = q_row < q_len
@@ -246,10 +286,24 @@ def build_varlen_fwd(
             q_off = fx.Int64(q_tok) * fx.Int64(q_s_tok) + fx.Int64(head) * fx.Int64(
                 q_s_head
             )
-            q_frag = [
-                gload(q_base, q_off + fx.Int64(h * (M * w // WAVE) + o), M * w // WAVE)
-                for o, w in QK_STEPS
-            ]
+
+            def load_q(o, w):
+                n = M * w // WAVE
+                col = h * n + o
+                if const_expr(o + w > head_dim):
+                    # A zero Q fragment cancels the repeated last K chunk.
+                    q_col = imin(col, fx.Int32(head_dim - n))
+                    frag = gload(q_base, q_off + fx.Int64(q_col), n)
+                    return Vec.from_elements(
+                        [
+                            (col < head_dim).select(frag[i], elem(0.0))
+                            for i in range_constexpr(n)
+                        ],
+                        elem,
+                    )
+                return gload(q_base, q_off + fx.Int64(col), n)
+
+            q_frag = [load_q(o, w) for o, w in QK_STEPS]
 
             # CK's bottom-right generic mask (block_masking.hpp) for this sequence:
             # row i sees keys [i + 1 - y, min(i + x, kv_len)). Causal is left < 0, right = 0.
@@ -278,28 +332,55 @@ def build_varlen_fwd(
             # first; the tiles on a mask edge (below, then above them) run after, masked.
             full_lo = imin(imax((all_lo + BLOCK_N - 1) // BLOCK_N, tile_lo), tile_hi)
             full_hi = imax(imin(all_hi // BLOCK_N, tile_hi), full_lo)
-            n_tiles = tile_hi - tile_lo
+            # Append only prefix tiles strictly before the sliding window.
+            # The boundary tile may contain both regions and is visited once.
+            window_tiles = tile_hi - tile_lo
+            n_tiles = window_tiles
+            if const_expr(sink_tokens):
+                prefix_tiles = imin((sink_size + BLOCK_N - 1) // BLOCK_N, tile_lo)
+                n_tiles = window_tiles + prefix_tiles
             n_full = full_hi - full_lo
             n_head = full_lo - tile_lo
 
             def tile_at(step):
                 j = step - n_full
                 edge = fx.Int32((j < n_head).select(tile_lo + j, full_hi + j - n_head))
-                return fx.Int32((step < n_full).select(full_lo + step, edge))
+                tile = fx.Int32((step < n_full).select(full_lo + step, edge))
+                if const_expr(sink_tokens):
+                    tile = fx.Int32(
+                        (step < window_tiles).select(tile, step - window_tiles)
+                    )
+                return tile
 
             kv_head64 = fx.Int64(kv_head)
 
-            def issue_kv(lds_buf, base, s_tok, s_head, kv0):
+            def issue_kv(lds_buf, base, s_tok, s_head, kv0, is_k):
                 """Async DMA of one K or V tile into LDS. Rows past kv_len repeat the last
                 key: finite data, which the mask and P = 0 discard."""
-                for i in range_constexpr(LOADS_PER_THREAD):
+                chunks = K_CHUNKS if is_k else V_CHUNKS
+                period = K_SWZ if is_k else V_SWZ
+                width = head_dim if is_k else head_dim_v
+                # Each tile lies in one page since BLOCK_N divides page_size.
+                if const_expr(page_size > 0):
+                    page_id = load_i32(
+                        fx.Int64(ptrtoint(Table)),
+                        batch * table_stride + kv0 // page_size,
+                    )
+                    page_offset = fx.Int64(page_id) * fx.Int64(
+                        k_page if is_k else v_page
+                    )
+                for i in range_constexpr(K_LOADS if is_k else V_LOADS):
                     c = tid + i * THREADS
-                    r = c // CHUNKS
+                    r = c // chunks
                     key = imax(imin(kv0 + r, kv_len - 1), fx.Int32(0))
-                    col = ((c % CHUNKS) ^ swz(r % SWZ)) * VEC
-                    off = fx.Int64(k_beg + key) * fx.Int64(
-                        s_tok
-                    ) + kv_head64 * fx.Int64(s_head)
+                    col = ((c % chunks) ^ swz(r % period, period)) * VEC
+                    if const_expr(width < chunks * VEC):
+                        col = imin(col, fx.Int32(width - VEC))
+                    if const_expr(page_size > 0):
+                        off = page_offset + fx.Int64(key % page_size) * fx.Int64(s_tok)
+                    else:
+                        off = fx.Int64(k_beg + key) * fx.Int64(s_tok)
+                    off = off + kv_head64 * fx.Int64(s_head)
                     src = fx.make_view(
                         gptr(base, off + fx.Int64(col), elem, 16),
                         fx.make_layout(VEC, 1),
@@ -321,7 +402,7 @@ def build_varlen_fwd(
 
             # K read: the lane's n elements at head-dim offset o + h*n of row lm + b*M sit in
             # global chunk o/8 + h*n/8 (disjoint bits), XOR swz(row).
-            k_swz = swz(lm % SWZ)
+            k_swz = swz(lm % K_SWZ, K_SWZ)
 
             def k_off(o, n):
                 if const_expr(n == VEC):
@@ -331,11 +412,11 @@ def build_varlen_fwd(
             # ds_read_b64_tr_b16 within a 16-lane group: lane l16 addresses row R + l16 // 4,
             # cols C + 4 * (l16 % 4) + [0..3], and receives col C + l16 of rows R + [0..3].
             # Here R = key base + 4h and C = the group's 16 of this wave's M V^T rows, so the
-            # lane reads row key_base + y, half v_half of global chunk D_OFFS[dt]/8 + v_chunk.
+            # lane reads row key_base + y, half v_half of global chunk dt*M/8 + v_chunk.
             y = h * 4 + l16 // 4
             v_chunk = (lm // 16) * 2 + (l16 % 4) // 2
             v_half = (l16 % 4) % 2 * 4
-            v_swz = swz(y % SWZ)
+            v_swz = swz(y % V_SWZ, V_SWZ)
 
             neg_inf = fx.Float32(float("-inf"))
             f_zero = fx.Float32(0.0)
@@ -363,16 +444,69 @@ def build_varlen_fwd(
             # No key tile at all (kv_len may be 0): nothing to load, the loops do not run.
             if n_tiles > 0:
                 issue_kv(
-                    k_lds, k_base, k_s_tok, k_s_head, tile_at(fx.Int32(0)) * BLOCK_N
+                    k_lds,
+                    k_base,
+                    k_s_tok,
+                    k_s_head,
+                    tile_at(fx.Int32(0)) * BLOCK_N,
+                    True,
                 )
 
             def v_tr_off(dt, c, part):
                 f = c * LANE_K + part * 4
                 kb = (f // ACC) * M + (f % ACC) // 4 * 4 * GROUPS
                 # swz is linear over XOR, and kb carries no bits of y below SWZ.
-                assert (kb % SWZ) % min(SWZ, 4 * GROUPS) == 0
-                chunk = (v_chunk + D_OFFS[dt] // VEC) ^ fx.Int32(swz(kb % SWZ)) ^ v_swz
-                return (kb + y) * D + chunk * VEC + v_half
+                assert (kb % V_SWZ) % min(V_SWZ, 4 * GROUPS) == 0
+                chunk = (
+                    (v_chunk + dt * M // VEC) ^ fx.Int32(swz(kb % V_SWZ, V_SWZ)) ^ v_swz
+                )
+                return (kb + y) * DV + chunk * VEC + v_half
+
+            def draw_random(kv0):
+                # CK's reference_batched_dropout_randval maps one Philox
+                # counter to 16 rows of a column of a 32x32 score tile.
+                # Transpose these bytes in shared memory for S^T.
+                for draw in range_constexpr(RAND_WORDS // (4 * THREADS)):
+                    tile = wave + draw * NUM_WAVES
+                    row = tile // (BLOCK_N // 32) * 32
+                    col = tile % (BLOCK_N // 32) * 32
+                    counter = fx.Uint64(offset + fx.Int64(lane))
+                    words = fx.random.universal.philox(
+                        seed,
+                        fx.Uint32(counter),
+                        fx.Uint32(counter >> fx.Uint64(32)),
+                        fx.Uint32((q0 + row) // 32),
+                        fx.Uint32((kv0 + col) // 32),
+                        7,
+                    )
+                    for i in range_constexpr(4):
+                        r = row + (lane // 32) * 8 + (i // 2) * 16 + (i % 2) * 4
+                        idx = (r // 4) * BLOCK_N + col + lane % 32
+                        fx.make_view(
+                            lds.rand.ptr + fx.Int32(idx), fx.make_layout(1, 1)
+                        ).store(Vec.from_elements([words[i]], fx.Uint32))
+
+            def dropout(p, kv0):
+                keep = math.floor(255 * (1 - dropout_p))
+                row = fx.Int64(head) * fx.Int64(lse_s_head) + fx.Int64(q_beg + q_row)
+                result = []
+                for i in range_constexpr(BLOCK_N // GROUPS):
+                    k = (i // ACC) * M + h * 4 + acc_row(i % ACC)
+                    idx = ((q_row - q0) // 4) * BLOCK_N + k
+                    word = lds_load(lds.rand.ptr, idx, 1)[0]
+                    byte = fx.Int32(
+                        (word >> fx.Uint32((q_row % 4) * 8)) & fx.Uint32(255)
+                    )
+                    if const_expr(store_rand):  # noqa: SIM102 - staged DSL branch
+                        if q_ok & (kv0 + k < kv_len):
+                            gstore(
+                                rand_base,
+                                row * fx.Int64(max_k) + fx.Int64(kv0 + k),
+                                Vec.from_elements([fx.Uint8(byte)], fx.Uint8),
+                                fx.Uint8,
+                            )
+                    result.append(fx.Float32((byte <= keep).select(p[i], f_zero)))
+                return result
 
             def tile_step(state, step, with_mask):
                 m_old = fx.Float32(state[0])
@@ -386,7 +520,10 @@ def build_varlen_fwd(
                 # K(t) has landed for every wave, and every wave is done with V(t-1).
                 rocdl.wait_asyncmark(0)
                 wave_barrier()
-                issue_kv(v_lds, v_base, v_s_tok, v_s_head, kv0)
+                issue_kv(v_lds, v_base, v_s_tok, v_s_head, kv0, False)
+
+                if const_expr(dropout_p > 0):
+                    draw_random(kv0)
 
                 # S^T block b: value v of this lane is key kv0 + b*M + 4h + acc_row(v) of row q_row.
                 x = []
@@ -398,17 +535,51 @@ def build_varlen_fwd(
                         k_a = lds_load(k_lds, (lm + b * M) * D + k_off(o, n), n)
                         s = mfma[w](k_a, q_frag[ks], s)
                     for v in range_constexpr(ACC):
-                        if const_expr(SOFT_CAP):
-                            z = fx.Float32(logits_soft_cap) * fx.tanh(
-                                s[v] * fx.Float32(softmax_scale / logits_soft_cap)
+                        key = kv0 + h * 4 + (b * M + acc_row(v))
+                        xl = s[v]
+                        if const_expr(FAST_CAP):
+                            # Evaluate the capped logit directly in log2 units,
+                            # as in batch_prefill_gfx950's CK-compatible tanh.
+                            cap2 = fx.Float32(LOG2E * logits_soft_cap)
+                            factor = score_scale * fx.Float32(
+                                2.0 * LOG2E / logits_soft_cap
                             )
+                            with fx.arith.fastmath("afn,arcp"):
+                                exp = fx.Float32(fx.exp2(xl * factor, fastmath="afn"))
+                                xl = cap2 - (cap2 + cap2) / (fx.Float32(1.0) + exp)
+                        elif const_expr(SCALE_FIRST):
+                            z = xl * score_scale
+                            if const_expr(SOFT_CAP):
+                                norm = z * fx.Float32(1.0 / logits_soft_cap)
+                                if const_expr(softsign):
+                                    z = z / (fx.Float32(1.0) + fx.absf(norm))
+                                else:
+                                    z = fx.Float32(logits_soft_cap) * fx.tanh(norm)
+                            if const_expr(has_bias):
+                                idx = fx.Int64(q_tok) * fx.Int64(pos_stride) + fx.Int64(
+                                    imin(key, kv_len - 1)
+                                )
+                                z = z + fx.Float32(gload(pos_base, idx, 1)[0])
+                            if const_expr(has_alibi):
+                                # CK uses slope * key for pure causal masks,
+                                # including the row constant in the returned LSE.
+                                delta = q_row + kv_len - q_len - key
+                                dist = imax(delta, fx.Int32(0) - delta)
+                                vertical = (window_left < 0) & (window_right == 0)
+                                z = z + slope * fx.Float32(
+                                    vertical.select(key, fx.Int32(0) - dist)
+                                )
                             xl = z * fx.Float32(LOG2E)
-                        else:
-                            xl = s[v]
                         if const_expr(with_mask):
-                            key = kv0 + h * 4 + (b * M + acc_row(v))
                             if const_expr(masked):
                                 vis = (key >= x_start) & (key < x_end)
+                                if const_expr(sink_tokens):
+                                    vis = vis | (
+                                        (key < sink_size)
+                                        & (key < x_end)
+                                        & (my < q_len)
+                                        & (q_row < kv_len)
+                                    )
                             else:
                                 vis = key < kv_len
                             xl = vis.select(xl, neg_inf)
@@ -416,19 +587,19 @@ def build_varlen_fwd(
 
                 # Every wave is done reading K(t): stream K(t+1) under the softmax and PV.
                 wave_barrier()
-                issue_kv(k_lds, k_base, k_s_tok, k_s_head, kv_next)
+                issue_kv(k_lds, k_base, k_s_tok, k_s_head, kv_next, True)
 
                 row_max = x[0]
                 for i in range_constexpr(len(x) - 1):
                     row_max = row_max.maximumf(x[i + 1])
                 row_max = row_reduce(row_max, lambda a, b: a.maximumf(b))
-                if const_expr(not SOFT_CAP):
+                if const_expr(not SCALE_FIRST):
                     row_max = row_max * c_scale
                 m_new = m_old.maximumf(row_max)
                 m_use = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
                 alpha = fx.Float32(fx.exp2(m_old - m_use, fastmath="afn"))
 
-                if const_expr(SOFT_CAP):
+                if const_expr(SCALE_FIRST):
                     e = [xi - m_use for xi in x]
                 else:
                     # 2^(x * scale - m) with one fused multiply-add per score.
@@ -440,6 +611,9 @@ def build_varlen_fwd(
                 # Rescale O here, while V(t) is still landing, not inside the PV MFMA chain.
                 alpha_acc = Vec.from_elements([alpha], fx.Float32).broadcast_to(ACC)
                 o_acc = [o * alpha_acc for o in o_acc]
+
+                if const_expr(dropout_p > 0):
+                    p = dropout(p, kv0)
 
                 # PV step c takes P values x[8c : 8c + 8]: operand slot e of this lane is the
                 # key of value 8c + e, i.e. the S^T accumulator order. V must read the same keys.
@@ -483,6 +657,8 @@ def build_varlen_fwd(
             l_sum = row_reduce(fx.Float32(results[1]), lambda a, b: a + b)
             l_pos = l_sum > f_zero
             inv = fx.Float32(l_pos.select(fx.Float32(1.0) / l_sum, f_zero))
+            if const_expr(dropout_p > 0):
+                inv = inv * fx.Float32(1.0 / (1.0 - dropout_p))
             inv4 = Vec.from_elements([inv], fx.Float32).broadcast_to(4)
 
             o_off = fx.Int64(q_beg + q_row) * fx.Int64(o_s_tok) + fx.Int64(
@@ -494,11 +670,13 @@ def build_varlen_fwd(
                     for q in range_constexpr(ACC // 4):
                         o4 = [o_dt[q * 4 + r] for r in range_constexpr(4)]
                         out = (Vec.from_elements(o4, fx.Float32) * inv4).to(elem)
-                        gstore(
-                            o_base,
-                            o_off + fx.Int64(h * 4 + (acc_row(q * 4) + D_OFFS[dt])),
-                            out,
-                        )
+                        start = dt * M + acc_row(q * 4)
+                        col = h * 4 + start
+                        if const_expr(start + 4 * GROUPS <= head_dim_v):
+                            gstore(o_base, o_off + fx.Int64(col), out)
+                        elif const_expr(start < head_dim_v):  # noqa: SIM102 - preserve DSL staging
+                            if col < head_dim_v:
+                                gstore(o_base, o_off + fx.Int64(col), out)
                 if const_expr(has_lse):  # noqa: SIM102 - preserve DSL staging
                     if h == 0:
                         lse = fx.Float32(
@@ -531,6 +709,12 @@ def build_varlen_fwd(
         CuQ: fx.Pointer,
         CuK: fx.Pointer,
         Sink: fx.Pointer,
+        PadQ: fx.Pointer,
+        PadK: fx.Pointer,
+        Pos: fx.Pointer,
+        Table: fx.Pointer,
+        Rng: fx.Pointer,
+        Rand: fx.Pointer,
         q_s_tok: fx.Int32,
         q_s_head: fx.Int32,
         k_s_tok: fx.Int32,
@@ -540,6 +724,12 @@ def build_varlen_fwd(
         o_s_tok: fx.Int32,
         o_s_head: fx.Int32,
         lse_s_head: fx.Int32,
+        pos_stride: fx.Int32,
+        table_stride: fx.Int32,
+        k_page: fx.Int32,
+        v_page: fx.Int32,
+        max_k: fx.Int32,
+        sink_size: fx.Int32,
         window_left: fx.Int32,
         window_right: fx.Int32,
         num_q_tiles: fx.Int32,
@@ -555,6 +745,12 @@ def build_varlen_fwd(
             CuQ,
             CuK,
             Sink,
+            PadQ,
+            PadK,
+            Pos,
+            Table,
+            Rng,
+            Rand,
             q_s_tok,
             q_s_head,
             k_s_tok,
@@ -564,6 +760,12 @@ def build_varlen_fwd(
             o_s_tok,
             o_s_head,
             lse_s_head,
+            pos_stride,
+            table_stride,
+            k_page,
+            v_page,
+            max_k,
+            sink_size,
             window_left,
             window_right,
             num_q_tiles,
