@@ -1060,6 +1060,7 @@ def opus_gemm(
         and _opus_launch_resolved is not None
         and plan is not None
         and (out is None or Y.is_contiguous())
+        and (bias is None or bias.is_contiguous())
     ):
         _opus_launch_resolved(inp, weights, Y, bias, plan)
         return Y

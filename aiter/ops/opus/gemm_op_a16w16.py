@@ -54,6 +54,9 @@ def _opus_gemm_a16w16_launch_raw(
 ) -> torch.Tensor: ...
 
 
+# Intentionally omits gen_fake: registered in NONE_WRAPPED_OP (never a torch.ops
+# custom op), and _launch_a16w16_gemm_resolved routes compiling/meta/fake calls
+# to _opus_gemm_a16w16_launch_raw above.
 @compile_ops(
     "module_deepgemm_opus",
     fc_name="opus_gemm_a16w16_launch",
