@@ -1310,7 +1310,7 @@ def test_mla_gluon_prefill_attn_sink(num_queries, with_sink):
     torch.testing.assert_close(lse.view(lse_ref.shape), lse_ref, atol=1e-3, rtol=0)
 
 
-# The bh32bn64 regime: 32 heads with more queries than half the CUs, and 64
+# The bh32bn64 regime: 32 heads with at least as many queries as CUs, and 64
 # heads where bh64 cannot run (a query count that is not a multiple of 64, or a
 # min_kv_seq_len below its bound). Queries of 0 to 640 keys.
 @pytest.mark.parametrize("with_sink", [True, False])

@@ -634,15 +634,15 @@ def test_pa_prefill_sparse_gfx950_negative_scale(T, with_sink):
     _check_gfx950_single_source(T, 32, with_sink, -(512**-0.5))
 
 
-# Both sides of each bound of bh32bn64: at H=32 it takes T above CUs // 2 (one
-# KV split when a program computes 32 heads of a row), at H=64 a T that bh64
-# cannot run (not a multiple of 64). Rows of 256 slots keep bh64 within its
+# Both sides of each bound of bh32bn64: at H=32 it takes T of at least the CUs
+# (one program per row then fills the GPU), at H=64 a T that bh64 cannot run
+# (not a multiple of 64). Rows of 256 slots keep bh64 within its
 # row-length bound.
 @pytest.mark.parametrize("side", ["outside", "inside"])
 @pytest.mark.parametrize("H", [32, 64])
 def test_pa_prefill_sparse_gfx950_regime_bounds(H, side):
     _gfx950_only()
-    T = (get_num_sms() // 2 if H == 32 else 256) + (side == "inside")
+    T = (get_num_sms() - 1 if H == 32 else 256) + (side == "inside")
     _check_gfx950_single_source(T, H, True, 512**-0.5, row_len=256)
 
 
