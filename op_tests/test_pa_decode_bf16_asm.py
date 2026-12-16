@@ -59,8 +59,8 @@ head_major Checks
     qkvg-like projection whose other columns are NaN; gate None == the plain output;
   * bitwise stability: repeated launches on the shared counters (counters zero after every launch),
     q8 records on / off, the q8 object == the main object and the h2 object == the main object on
-    the same metadata, GPU metadata == host metadata outputs, verify == decode (full and window,
-    model-scale data);
+    the same metadata, a q8 merge across two full 32-piece chunks and a tail with relocated partial
+    rows, GPU metadata == host metadata outputs, verify == decode (full and window, model-scale data);
   * sliding-window entry: FP64 reference (Hkv 4 / 2, window 2047 and 100, ragged lengths around the
     window and page borders, model-scale data), the four objects bitwise equal and repeatable, the
     default object across batch sizes (q4 / rs / rv / plain), zero-length padding requests, block-table
@@ -2441,6 +2441,34 @@ def check_same_metadata(
     return ok
 
 
+def check_q8_partial_map():
+    """Moving partials without changing their reduction order must not change the result."""
+    pieces = 65
+    lengths = [pieces * 4 * CHUNK - 1]
+    inp = Inputs(lengths, 8, 4, seed=17, model=True)
+    meta = gpu_meta(lengths, 8, 4, num_workers=pieces, cluster=0, pipe=1)
+    assert int(meta.request_table[0, 1]) == pieces
+    gate = make_gate(8, 4, 17)
+    ref = hm_persistent(inp, -1, meta, scales=MODEL_SCALES, gate=gate)
+    ok = meta.last_launch["q8"] and not bool(meta.counters.any())
+
+    # Keep both endpoints of the second chunk unchanged, but move one interior piece
+    # into spare capacity. Reading the old location would now consume NaNs.
+    spare = pieces * meta.q_len
+    assert spare + meta.q_len <= meta.split_o.shape[0]
+    meta.reduce_partial_map[47] = spare
+    meta.work_info[47, 1] = spare
+    meta.split_o.fill_(float("nan"))
+    meta.split_lse.fill_(float("nan"))
+    out = hm_persistent(inp, -1, meta, scales=MODEL_SCALES, gate=gate, records=False)
+    ok &= bool(ref.isfinite().all()) and torch.equal(bits(out), bits(ref))
+    ok &= not bool(meta.counters.any())
+    print(
+        f"{'PASS' if ok else 'FAIL'} q8 merge: {pieces} pieces, relocated partial rows"
+    )
+    return ok
+
+
 def check_gpu_vs_host_output(lengths, q_len, kv_heads, window_left=-1, model=False):
     """The same launch on GPU and on host metadata (same schedule): bitwise equal rows."""
     inp = Inputs(lengths, q_len, kv_heads, seed=31, model=model)
@@ -3245,6 +3273,7 @@ def run_head_major(args):
         for h in (4, 2):
             results.append(check_const_v([9000, 70001, 300000], h))
         # bitwise across objects / generators on the same split points, verify == decode
+        results.append(check_q8_partial_map())
         results.append(check_same_metadata(RAGGED, 8, 4, workers=cus))
         results.append(
             check_same_metadata([300, 70000, 200000], 8, 4, workers=cus, sinks=True)
