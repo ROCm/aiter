@@ -489,7 +489,7 @@ def _flydsl_bf16_options(rows: int, columns: int, depth: int) -> dict:
         and rows % 256 == 0 and columns % 256 == 0
     ):
         return dict(
-            tile_m=256, tile_n=256, tile_k=64, m_warp=2, n_warp=2,
+            tile_m=256, tile_n=256, tile_k=64, m_warp=2, n_warp=4,
             num_buffers=3, variant="compute_bound",
         )
     return dict(
