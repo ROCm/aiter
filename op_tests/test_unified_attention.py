@@ -7,12 +7,11 @@ On gfx950 this covers the FlyDSL fmha backend; on gfx942, the FlyDSL gfx942
 backend on Gemma-4's two layer shapes against the Triton suite's fp32
 paged-attention oracle. The gfx942 routing and support-gate checks run on every
 architecture with stubbed kernels and CPU tensors. The gfx942 AOT matrix runs
-first and loads every prebuilt kernel with JIT disabled, so it needs the cache
-aiter's build writes, or one from
-``python -m aiter.aot.flydsl.unified_attention_gfx942`` in
-``FLYDSL_RUNTIME_CACHE_DIR``. Timings use warm, fixed buffers; TB/s is logical
-traffic, not measured HBM bandwidth. Performance of the gfx942 backend against
-Triton is op_tests/op_benchmarks/flydsl/bench_unified_attention.py.
+first: it prebuilds ``aiter.aot.flydsl.unified_attention_gfx942`` into an empty
+cache, then loads every kernel from it with JIT disabled in a new process.
+Timings use warm, fixed buffers; TB/s is logical traffic, not measured HBM
+bandwidth. Performance of the gfx942 backend against Triton is
+op_tests/op_benchmarks/flydsl/bench_unified_attention.py.
 """
 
 import argparse
@@ -21,6 +20,7 @@ import itertools
 import os
 import subprocess
 import sys
+import tempfile
 from contextlib import contextmanager
 from functools import partial
 from types import ModuleType, SimpleNamespace
@@ -36,6 +36,7 @@ import aiter
 import aiter.ops.unified_attention as ua
 from aiter import dtypes
 from aiter.aot.flydsl.common import run_only_env
+from aiter.jit.utils import chip_info
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.quant import per_tensor_quant
 from aiter.test_common import benchmark, checkAllclose, run_perftest
@@ -1444,21 +1445,58 @@ def measure_gfx942(candidates, case, want, query_lens, kv_lens):
 def test_aot_matrix(shape, page, layout, path):
     """Every prebuilt attention and combine kernel loads with JIT disabled.
 
-    Runs before the other cases: a launcher this process already compiled
-    returns before FlyDSL's run-only cache check.
+    Runs in the process check_aot_matrix starts in run-only mode: a launcher a
+    process already compiled returns before FlyDSL's run-only cache check.
     """
-    if path == "prefill":
-        # A prefix chunk: the unified build, and its KV splits' combine.
-        query_lens, kv_lens = [64], [1024]
-    else:
-        query_lens, kv_lens = [1] * 4, [1024] * 4
+    from aiter.aot.flydsl.unified_attention_gfx942 import CALLS
+    from aiter.ops.flydsl import unified_attention_kernels_gfx942 as adapter
+
+    assert adapter._run_only(), "the AOT matrix needs FLYDSL_RUNTIME_RUN_ONLY=1"
+    # The AOT module's calls: a prefix chunk reaches the unified build and its
+    # KV splits' combine, a decode batch the decode-only build and its combine.
+    query_lens, kv_lens = CALLS["unified" if path == "prefill" else "decode"]
     case = make_case_gfx942(query_lens, kv_lens, shape, page=page, seed=23)
     want = reference_gfx942(case, query_lens, kv_lens)
     if layout == "vllm":
         case["k"], case["v"] = interleave_kv(case["k"], case["v"])
     call = direct_candidate(case, kv_lens)
-    with run_only_env():
-        return measure_gfx942({"aot_run_only": call}, case, want, query_lens, kv_lens)
+    return measure_gfx942({"aot_run_only": call}, case, want, query_lens, kv_lens)
+
+
+def run_aot_matrix(shapes, pages, layouts):
+    rows = [
+        test_aot_matrix(*values)
+        for values in itertools.product(shapes, pages, layouts, ["prefill", "decode"])
+    ]
+    aiter.logger.info(
+        "TP1 AOT matrix, run-only summary (markdown):\n%s",
+        pd.DataFrame(rows).to_markdown(index=False, missingval=""),
+    )
+
+
+def check_aot_matrix(shapes, pages, layouts):
+    """Prebuild the AOT module into an empty cache, as no aiter build does, then
+    run the AOT matrix from it in a new process started in run-only mode."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    child = (
+        f"import sys; sys.path.insert(0, {here!r}); import test_unified_attention; "
+        f"test_unified_attention.run_aot_matrix({list(shapes)!r}, {list(pages)!r}, "
+        f"{list(layouts)!r})"
+    )
+    cu_num = chip_info.get_cu_num_device(torch.cuda.current_device())
+    with tempfile.TemporaryDirectory() as cache:
+        env = dict(os.environ, FLYDSL_RUNTIME_CACHE_DIR=cache)
+        subprocess.run(
+            [sys.executable, "-m", "aiter.aot.flydsl.unified_attention_gfx942"]
+            + ["--cu-num", str(cu_num)],
+            env=dict(env, GPU_ARCHS="gfx942"),
+            check=True,
+        )
+        subprocess.run(
+            [sys.executable, "-c", child],
+            env=dict(env, FLYDSL_RUNTIME_RUN_ONLY="1"),
+            check=True,
+        )
 
 
 @benchmark()
@@ -1769,6 +1807,32 @@ def check_window_boundary():
     aiter.logger.info("window boundary checks: passed")
 
 
+def check_singleton_strides():
+    """A size-1 dimension may have any stride, while FlyDSL keys a kernel on each
+    tensor's first unit-stride dimension: a lone decode whose q and out have
+    stride 1 on the token dimension, whose seqused_k is a step-2 slice and whose
+    descales are expanded scalars writes what new tensors give."""
+    query_lens, kv_lens = [1], [4096]
+    for shape in SHAPES:
+        case = make_case_gfx942(query_lens, kv_lens, shape, seed=29)
+        want = ua.unified_attention(**case, backend="flydsl").clone()
+        reference = reference_gfx942(case, query_lens, kv_lens)
+        compare_gfx942(reference, want, query_lens, f"{shape}: new tensors")
+        views = dict(case, out=torch.full_like(case["out"], float("nan")))
+        for name in ("q", "out"):
+            views[name] = views[name].as_strided(
+                views[name].shape, (1,) + views[name].stride()[1:]
+            )
+        seqused_k = torch.zeros(2, device="cuda", dtype=torch.int32)
+        seqused_k[0] = case["seqused_k"][0]
+        views["seqused_k"] = seqused_k[::2]
+        for name in ("q_descale", "k_descale", "v_descale"):
+            views[name] = case[name].reshape(()).expand(1)
+        got = ua.unified_attention(**views, backend="flydsl")
+        assert_same(want, got, f"{shape}: singleton strides")
+    aiter.logger.info("singleton-stride checks: passed")
+
+
 def router_case(
     shape="full", page=PAGE, query_lens=(1, 1), kv_lens=(4096, 4096), **overrides
 ):
@@ -1801,11 +1865,18 @@ def router_case(
 
 def check_routing():
     """Backend precedence, and the gfx942 backend's support gate, cede policy
-    and AOT layouts, with stubbed kernels and CPU tensors: no GPU is needed."""
-    from aiter.aot.flydsl.unified_attention_gfx942 import DEFAULT_SHAPES, _fake_kv
+    and AOT coverage, with stubbed kernels and CPU tensors: no GPU is needed."""
+    from aiter.aot.flydsl.replay import DEVICE_PARTS
+    from aiter.aot.flydsl.unified_attention_gfx942 import (
+        CALLS,
+        DEFAULT_SHAPES,
+        _fake_kv,
+        collect_jobs,
+    )
     from aiter.ops.flydsl import unified_attention as entry
     from aiter.ops.flydsl import unified_attention_kernels_gfx942 as adapter
     from aiter.ops.flydsl.kernels.unified_attention_fp8_gfx942 import (
+        plan_num_kv_splits,
         plan_prefill_splits,
     )
 
@@ -1818,12 +1889,29 @@ def check_routing():
 
         return run
 
-    def routed(arch="gfx942", env="auto", **overrides):
+    @contextmanager
+    def host_gpu(arch):
+        """get_gfx_runtime, the host's first GPU, reports ``arch``."""
+        chip_info.get_gfx_runtime.cache_clear()
+        try:
+            with mock.patch.object(chip_info, "_detect_native", return_value=[arch]):
+                yield
+        finally:
+            chip_info.get_gfx_runtime.cache_clear()
+
+    def routed(arch="gfx942", env="auto", cus=304, target=None, **overrides):
+        """The backends one call reaches on an ``arch`` GPU with ``cus`` CUs, for
+        which FlyDSL compiles ``target`` (default ``arch``), on a host whose first
+        GPU is the other arch."""
         calls.clear()
         with (
             mock.patch.object(ua, "_arch_of", return_value=arch),
-            mock.patch.object(entry, "get_gfx_runtime", return_value=arch),
-            mock.patch.object(adapter, "get_gfx_runtime", return_value=arch),
+            mock.patch.object(ua, "_device_of", return_value=(arch, cus)),
+            mock.patch.object(entry, "_device_arch", return_value=arch),
+            mock.patch.object(adapter, "_device_index", return_value=0),
+            mock.patch.object(adapter, "_device_arch", return_value=arch),
+            mock.patch.object(adapter, "_compile_target", return_value=target or arch),
+            host_gpu("gfx950" if arch == "gfx942" else "gfx942"),
             mock.patch.object(ua, "_BACKEND_OVERRIDE", env),
         ):
             ua.unified_attention(**router_case(**overrides))
@@ -1899,6 +1987,17 @@ def check_routing():
         # Other archs never launch the gfx942 kernel.
         assert routed(arch="gfx950") == ["triton"]
         assert raises(RuntimeError, arch="gfx950", backend="flydsl")
+        # The query's GPU decides, not the host's first GPU, and FlyDSL must
+        # compile for it.
+        assert routed(target="gfx950") == ["triton"]
+        assert raises(RuntimeError, target="gfx950", backend="flydsl")
+        # Auto routing tries the kernel on 304-CU parts only.
+        assert routed(cus=228) == ["triton"]
+        assert routed(cus=228, backend="flydsl") == ["flydsl"]
+        # A call with no query token has nothing to write or launch.
+        empty = {"query_lens": (0,), "kv_lens": (16384,), "max_seqlen_q": 256}
+        assert routed(**empty) == []
+        assert routed(**empty, backend="flydsl") == []
         for name, overrides in declined.items():
             assert routed(**overrides) == ["triton"], name
             assert raises(RuntimeError, backend="flydsl", **overrides), name
@@ -1922,6 +2021,10 @@ def check_routing():
         with run_only_env():
             assert routed(**one_page, block_table=alone) == ["triton"]
             assert routed(**one_page, block_table=column) == ["flydsl"]
+            # A one-row table's row stride is free: it launches as the width.
+            row = torch.zeros(4, dtype=torch.int32).as_strided((1, 4), (1, 1))
+            lone = {"query_lens": (1,), "kv_lens": (4096,)}
+            assert routed(**lone, block_table=row) == ["flydsl"]
         # One boundary per cede rule: tiny head-512 decode, sliding decode past
         # 47 sequences at page 32 and 57 at page 64, a short fresh prefill, and
         # a mixed batch's short chunk.
@@ -1941,6 +2044,35 @@ def check_routing():
     # prefix does.
     assert plan_prefill_splits(4096, 4096, 4096, 32, 4, None, 512, 304) == 1
     assert plan_prefill_splits(16, 4096, 16, 32, 4, None, 512, 304) > 1
+    # The AOT module makes its jobs for the CU count it is given, and each of
+    # its calls plans more than one split on every gfx942 part and partition
+    # mode, so its replay reaches both combines there.
+    (_, decode_kv), (chunk_q, chunk_kv) = CALLS["decode"], CALLS["unified"]
+    parts = {cus for _, cus in DEVICE_PARTS["gfx942"]} | {304 // n for n in (2, 4, 8)}
+    for cus in sorted(parts):
+        jobs = collect_jobs([], SimpleNamespace(cu_num=cus))
+        assert {job["cu_num"] for job in jobs} == {cus}, cus
+        for head_dim, num_heads, num_kv_heads, window in SHAPES.values():
+            decode = plan_num_kv_splits(
+                len(decode_kv),
+                max(decode_kv),
+                num_kv_heads,
+                window,
+                head_dim,
+                decode_only=True,
+                num_cus=cus,
+            )
+            chunk = plan_prefill_splits(
+                max(chunk_q),
+                max(chunk_kv),
+                sum(chunk_q),
+                num_heads,
+                num_kv_heads,
+                window,
+                head_dim,
+                cus,
+            )
+            assert decode > 1 and chunk > 1, (cus, head_dim, decode, chunk)
     # The gate's prebuilt strides are the layouts AOT compiles.
     for entries in DEFAULT_SHAPES.values():
         for _, num_kv_heads, head_dim, _ in entries:
@@ -1971,14 +2103,8 @@ def main_gfx942():
     parser.add_argument("--splits", type=int, nargs="+", default=[1, 5, 16, 64])
     parser.add_argument("--boundary-gib", type=int, nargs="+", default=[2, 4])
     args = parser.parse_args()
+    check_aot_matrix(args.shape, args.page, args.layout)
     sweeps = [
-        (
-            "TP1 AOT matrix, run-only",
-            test_aot_matrix,
-            itertools.product(
-                args.shape, args.page, args.layout, ["prefill", "decode"]
-            ),
-        ),
         ("prefill", test_prefill_gfx942, itertools.product(args.shape, args.page)),
         (
             "decode",
@@ -2035,6 +2161,7 @@ def main_gfx942():
             df.to_markdown(index=False, missingval=""),
         )
     check_window_boundary()
+    check_singleton_strides()
     aiter.logger.info(
         "PASS: all unified-attention test groups; all candidate timings non-zero"
     )

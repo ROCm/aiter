@@ -65,7 +65,6 @@ import triton
 
 import aiter
 import aiter.ops.triton.utils.unified_attention_utils as ua_configs
-from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.unified_attention_kernels_gfx942 import (
     _launch,
     is_flydsl_available,
@@ -641,9 +640,10 @@ def main():
                 "--triton-config must be an existing file named DEFAULT.json"
             )
         args.triton_config = str(config_path)
-    if get_gfx() != "gfx942" or not is_flydsl_available():
+    if not is_flydsl_available(torch.cuda.current_device()):
         aiter.logger.warning(
-            "FlyDSL unified attention needs gfx942 and FlyDSL; skipping (%s)", get_gfx()
+            "FlyDSL unified attention needs a gfx942 GPU and FlyDSL compiling for "
+            "it; skipping"
         )
         return
     suite = SUITES[args.suite]

@@ -22,6 +22,10 @@ _BACKEND_OVERRIDE = os.environ.get("AITER_UNIFIED_ATTENTION_BACKEND", "auto").lo
 # misrouting other cells.
 _FLYDSL_MIN_WGS_PER_CU = 2
 
+# The gfx942 backend's cede thresholds were measured on 304-CU parts (MI300X,
+# MI325X); auto routing keeps other gfx942 parts and partition modes on Triton.
+_GFX942_FLYDSL_CU_NUMS = (304,)
+
 
 @functools.lru_cache(maxsize=16)
 def _device_info(index: int) -> tuple[str, int]:
@@ -43,11 +47,15 @@ def _flydsl_may_serve(q, causal, max_seqlen_q, seqused_k) -> bool:
 
     FlyDSL serves only fp8 e4m3fn on gfx950 and e4m3fnuz on gfx942, so every other
     call skips it here. The gfx950 gate also declines a causal batch that may hold
-    decode rows.
+    decode rows; the gfx942 gate declines a GPU without 304 CUs.
     """
     arch = _arch_of(q)
     if arch == "gfx942":
-        return q.dtype == torch.float8_e4m3fnuz and q.dim() == 3
+        return (
+            q.dtype == torch.float8_e4m3fnuz
+            and q.dim() == 3
+            and _device_of(q)[1] in _GFX942_FLYDSL_CU_NUMS
+        )
     if arch != "gfx950" or q.dtype != torch.float8_e4m3fn or q.dim() != 3:
         return False
     if not causal or max_seqlen_q == 1:
@@ -157,6 +165,9 @@ def unified_attention(
 
     gfx942 FlyDSL serves Gemma-4's TP1 layer shapes; its contract is the
     module docstring of ``aiter/ops/flydsl/unified_attention_kernels_gfx942.py``.
+    Auto routing tries it only on 304-CU parts (MI300X, MI325X), where its cede
+    thresholds were measured; other gfx942 parts and partition modes run
+    Triton/Gluon unless ``backend="flydsl"``.
 
     Triton/Gluon-only arguments: ``equal_seqlen_q`` (every sequence has query
     length ``max_seqlen_q``), ``attn_work`` (host-computed causal query-key pair

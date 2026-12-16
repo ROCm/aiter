@@ -8,10 +8,11 @@
 Replays ``unified_attention`` on FakeTensors inside ``dry_run`` (see
 ``replay.py``) with each call in ``CALLS``, per layer shape in
 ``DEFAULT_SHAPES``, served page size and canonical K/V layout (two contiguous
-caches, or vLLM's views of one): the all-decode batch reaches the decode-only
-build and its combine, the lone chunk over a prefix the unified build and its
-combine. Other K/V strides, such as a padded cache, and a block table with row
-stride 1 (one column, allocated on its own) compile on first use, and under
+caches, or vLLM's views of one), for a device with ``--cu-num`` CUs (default
+304): the all-decode batch reaches the decode-only build and its combine, the
+lone chunk over a prefix the unified build and its combine. Other K/V strides,
+such as a padded cache, and a block table with row stride 1 (one column,
+allocated on its own) compile on first use, and under
 ``FLYDSL_RUNTIME_RUN_ONLY=1`` the gate sends them to Triton.
 
 Usage:
@@ -31,7 +32,8 @@ LABEL = "UNIFIED_ATTENTION_GFX942"
 # No tuned table: the jobs come from DEFAULT_SHAPES.
 DEFAULT_CSVS: list[str] = []
 AOT_ARCH_DEFAULT = "gfx942"
-# MI300X. The split planners read the CU count; the compile keys do not.
+# MI300X and MI325X. The split planners read the CU count; the compile keys
+# do not.
 _CU_NUM = 304
 # Layer shapes per model: (num_heads, num_kv_heads, head_dim, window keys or
 # None).
@@ -39,10 +41,11 @@ DEFAULT_SHAPES = {
     "gemma4_31b_tp1": [(32, 4, 512, None), (32, 16, 256, 1024)],
 }
 # (query lengths, key lengths) of each replayed call. Both are served, not ceded
-# to Triton, and plan more than one split, so each reaches its combine as well.
+# to Triton, and plan more than one split down to a 38-CU partition, so each
+# reaches its combine as well.
 CALLS = {
     "decode": ([1] * 4, [1024] * 4),
-    "unified": ([64], [1024]),
+    "unified": ([16], [1024]),
 }
 
 
@@ -64,8 +67,11 @@ def _fake_kv(layout, page_size, num_kv_heads, head_dim, blocks=8, device=None):
     return kv[..., :head_dim], kv[..., head_dim:]
 
 
-def default_jobs(shapes: dict[str, list] = DEFAULT_SHAPES) -> list[dict]:
-    """A job per layer shape, served page size, canonical K/V layout and call."""
+def default_jobs(
+    shapes: dict[str, list] = DEFAULT_SHAPES, cu_num: int = _CU_NUM
+) -> list[dict]:
+    """A job per layer shape, served page size, canonical K/V layout and call,
+    for a device with ``cu_num`` CUs."""
     from aiter.ops.flydsl.unified_attention_kernels_gfx942 import (
         _PAGE_SIZES,
         KV_LAYOUTS,
@@ -85,7 +91,7 @@ def default_jobs(shapes: dict[str, list] = DEFAULT_SHAPES) -> list[dict]:
                             f"_p{page_size}_{layout}_{call}"
                         ),
                         "gfx": AOT_ARCH_DEFAULT,
-                        "cu_num": _CU_NUM,
+                        "cu_num": cu_num,
                         "num_heads": num_heads,
                         "num_kv_heads": num_kv_heads,
                         "head_dim": head_dim,
@@ -145,8 +151,8 @@ def describe(job: dict) -> str:
     )
 
 
-def collect_jobs(_csv_paths: list[str], _args: argparse.Namespace | None) -> list:
-    return default_jobs()
+def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list:
+    return default_jobs(cu_num=_replay.job_cu_num(args, _CU_NUM))
 
 
 def main() -> None:

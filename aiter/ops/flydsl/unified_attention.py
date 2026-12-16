@@ -3,9 +3,24 @@
 
 """FlyDSL unified-attention entrypoint."""
 
+import functools
+
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
+
+
+@functools.lru_cache(maxsize=16)
+def _arch_of_index(index: int) -> str:
+    return get_gfx_runtime_for_device(index)
+
+
+def _device_arch(q) -> str | None:
+    """The architecture of ``q``'s GPU, or None when ``q`` is not on a GPU."""
+    if not q.is_cuda:
+        return None
+    index = q.device.index
+    return _arch_of_index(torch.cuda.current_device() if index is None else index)
 
 
 def unified_attention_flydsl(
@@ -34,7 +49,7 @@ def unified_attention_flydsl(
     shuffled_kv_cache: bool = False,
     skip_reduce: bool = False,
 ) -> torch.Tensor | None:
-    if get_gfx_runtime() == "gfx942":
+    if _device_arch(q) == "gfx942":
         try:
             from aiter.ops.flydsl.unified_attention_kernels_gfx942 import (
                 flydsl_unified_attention as flydsl_unified_attention_gfx942,

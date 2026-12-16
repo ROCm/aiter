@@ -23,11 +23,14 @@ causal position needs (including zero keys), is written as zeros.
 
 from __future__ import annotations
 
+import itertools
+import operator
 from functools import cache
 
 import torch
+from flydsl.runtime.device import get_rocm_arch
 
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 
 from .kernels.tensor_shim import _run_compiled
 from .kernels.unified_attention_fp8_gfx942 import (
@@ -67,9 +70,28 @@ def kv_layout_strides(layout, page_size, num_kv_heads, head_dim):
     )
 
 
-def is_flydsl_available() -> bool:
-    """The kernel is built for gfx942 only."""
-    return get_gfx_runtime() == "gfx942"
+@cache
+def _device_arch(device_index: int) -> str:
+    return get_gfx_runtime_for_device(device_index)
+
+
+def _compile_target() -> str:
+    """The arch FlyDSL compiles every kernel of this process for: FLYDSL_GPU_ARCH
+    or HSA_OVERRIDE_GFX_VERSION, else the first GPU ROCm lists; "" for none."""
+    try:
+        return get_rocm_arch().split(":", 1)[0]
+    except RuntimeError:
+        return ""
+
+
+def is_flydsl_available(device_index: int) -> bool:
+    """The kernel is built for gfx942 only: the device and FlyDSL's compile
+    target must both be gfx942."""
+    return _device_arch(device_index) == "gfx942" and _compile_target() == "gfx942"
+
+
+def _device_index(device: torch.device) -> int:
+    return torch.cuda.current_device() if device.index is None else device.index
 
 
 @cache
@@ -134,8 +156,23 @@ def _devices_ok(q, *tensors) -> bool:
 
 
 def _as_1d_descale(d):
-    """FlyDSL's from_dlpack needs the singleton descale to be rank one."""
-    return d.reshape(1)
+    """FlyDSL needs the one-element descale as rank one with unit stride, which
+    reshape keeps from neither an expanded scalar nor a strided slice."""
+    return d.as_strided((1,), (1,))
+
+
+def _dense(t):
+    """A contiguous ``t`` as a view with the strides of a new tensor of its shape.
+
+    PyTorch counts a size-1 dimension as contiguous whatever its stride; FlyDSL
+    keys a kernel on each tensor's first unit-stride dimension and needs one.
+    """
+    if 1 not in t.shape or not t.is_contiguous():
+        return t
+    strides = tuple(
+        itertools.accumulate(reversed(t.shape[1:]), operator.mul, initial=1)
+    )[::-1]
+    return t if t.stride() == strides else t.as_strided(t.shape, strides)
 
 
 def _geometry_ok(
@@ -215,12 +252,12 @@ def _run_only() -> bool:
 def _prebuilt_ok(k, v, block_table, num_kv_heads, block_size) -> bool:
     """FLYDSL_RUNTIME_RUN_ONLY=1 loads prebuilt kernels and never compiles,
     so serve only the K/V strides AOT enumerates and, as in its calls, a
-    block table whose row stride is not 1: FlyDSL keys a tensor on its first
-    unit-stride dimension. Others go to Triton."""
+    block table whose row stride as launched is not 1: FlyDSL keys a tensor on
+    its first unit-stride dimension. Others go to Triton."""
     if not _run_only():
         return True
     strides = k.stride()[:3] + v.stride()[:3]
-    return block_table.stride(0) != 1 and any(
+    return _dense(block_table).stride(0) != 1 and any(
         strides == 2 * kv_layout_strides(layout, block_size, num_kv_heads, k.shape[3])
         for layout in KV_LAYOUTS
     )
@@ -288,7 +325,7 @@ def _supported(
         v_descale,
     ):
         return False
-    if not is_flydsl_available():
+    if not is_flydsl_available(_device_index(q.device)):
         return False
     return (
         _dispatch_mode_ok(
@@ -383,8 +420,11 @@ def _warm_up() -> None:
     launch of a process runs the replay that compiles the served shapes into
     FlyDSL's cache (``aiter.aot.flydsl.unified_attention_gfx942``), so each
     key then only traces. Not settled under ``COMPILE_ONLY``: a later launch
-    asks."""
+    asks. Not run under ``FLYDSL_RUNTIME_RUN_ONLY=1``, whose replay would build
+    nothing: each launch then loads its kernel or raises."""
     global _warmed_up
+    if _run_only():
+        return
     from aiter.aot.flydsl.aot_warm_up import warm_up_module
 
     _warmed_up = warm_up_module("unified_attention_gfx942") is not None
@@ -475,15 +515,16 @@ def _launch(
             k.stride()[:3] + v.stride()[:3],
             decode_only=decode_only,
         )
+        dense_out, table = _dense(out), _dense(block_table)
         tensors = (
-            _as_i8(q),
+            _as_i8(_dense(q)),
             _as_i8(k),
             _as_i8(v),
-            out,
+            dense_out,
             workspace,
             cu_seqlens_q,
-            seqused_k,
-            block_table,
+            _dense(seqused_k),
+            table,
             _as_1d_descale(q_descale),
             _as_1d_descale(k_descale),
             _as_1d_descale(v_descale),
@@ -497,13 +538,13 @@ def _launch(
             groups,
             # Binary-search steps over cu_seqlens_q's num_seqs + 1 entries.
             (num_seqs - 1).bit_length(),
-            block_table.stride(0),
+            table.stride(0),
             float(softmax_scale),
             tile_slots * psplits + decode_slots,
             stream,
             specialization_key=_launch_key(q.device, tensors),
         )
-        combine_tensors = (workspace, out, cu_seqlens_q)
+        combine_tensors = (workspace, dense_out, cu_seqlens_q)
         if psplits > 1:
             combine = build_unified_attention_fp8_gfx942_combine_module(
                 head_size, num_query_heads, prefill=True
@@ -598,6 +639,9 @@ def flydsl_unified_attention(
         skip_reduce,
     ):
         return None
+    # Nothing to write, and _launch's split planners divide by the token count.
+    if q.shape[0] == 0:
+        return out
     window = _window_keys(window_size)
     # A graph-capture bound may exceed the lone sequence's actual query length.
     # Normalize the only host-observable case so routing and launch agree.
