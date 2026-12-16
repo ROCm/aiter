@@ -45,11 +45,14 @@ def _split_silu(gate, up, limit):
         [gates[idx] for idx in range(V // 2)],
         [ups[idx] for idx in range(V // 2)],
         limit or float("inf"),
+        gate_up_first=True,
     )
     return fx.Vector.from_elements(words, fx.Int32).bitcast(fx.BFloat16)
 
 
-def build_swiglu_and_mul_module(inter_dim: int, *, silu_limit: float | None = None):
+def build_swiglu_and_mul_module(
+    inter_dim: int, *, silu_limit: float | None = None, pack: int = 1
+):
     """Build interleaved SwiGLU or, with silu_limit, split-row SiLU-mul.
 
     inter_dim is the output column count; input has inter_dim*2 columns.
@@ -66,43 +69,50 @@ def build_swiglu_and_mul_module(inter_dim: int, *, silu_limit: float | None = No
     # else 128 block-rows per tile with the ragged remainder dropped by the V#
     # descriptor (out-of-row loads read 0, their stores are OOB-dropped).
     BM = N0 if split and N0 <= 512 else min(N0, 256 // NT)
-    THREADS = BM * NT
+    assert pack == 1 or (split and pack == 4 and N0 == BM and BM * pack <= 512)
+    THREADS = BM * NT * pack
     GY = (N0 + BM - 1) // BM
+    input_rows = 2 * pack if pack > 1 else 1
+    gate_bytes = row_in * 2 * pack if pack > 1 or not split else up_bytes
 
     @flyc.kernel
     def swiglu_and_mul_kernel(x: fx.Pointer, out: fx.Pointer, num_rows: fx.Int32):
-        row = fx.Int64(gpu.block_id("x"))
+        row = fx.Int64(gpu.block_id("x")) * pack
         tile = gpu.block_id("y")
         tid = gpu.thread_id("x")
 
-        def _view(base_i64, strides, nbytes):
+        def _view(base_i64, strides, nbytes, vectors):
             pt = fx.PointerType.get(
                 fx.BFloat16.ir_type, address_space=fx.AddressSpace.Global, alignment=2
             )
             view = fx.make_view(
-                fx.inttoptr(pt, base_i64), fx.make_layout((N0, lanes), strides)
+                fx.inttoptr(pt, base_i64), fx.make_layout((vectors, lanes), strides)
             )
             return fx.rocdl.make_buffer_tensor(view, num_records_bytes=fx.Int64(nbytes))
 
         # Fold the per-row byte offset into each base ptr (i32-safe voffsets).
         xrow = fx.Int64(ptrtoint(x)) + row * fx.Int64(row_in * 2)
         orow = fx.Int64(ptrtoint(out)) + row * fx.Int64(inter_dim * 2)
-        gate = _view(xrow, (stride, 1), up_bytes if split else row_in * 2)
-        up = _view(xrow + fx.Int64(up_bytes), (stride, 1), row_in * 2 - up_bytes)
-        ybuf = _view(orow, (lanes, 1), inter_dim * 2)
+        gate = _view(xrow, (stride, 1), gate_bytes, N0 * input_rows)
+        up = _view(
+            xrow + fx.Int64(up_bytes), (stride, 1), row_in * 2 * pack - up_bytes,
+            N0 * input_rows,
+        )
+        ybuf = _view(orow, (lanes, 1), inter_dim * 2 * pack, N0 * pack)
 
         copy = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
-        tile_mn, tv = fx.make_layout_tv(
-            fx.make_layout((BM, NT), (NT, 1)), fx.make_layout((1, V), (V, 1))
-        )
-        thr = fx.make_tiled_copy(copy, tv, tile_mn).get_slice(tid)
-
-        def _part(buf, fn):
+        def _part(buf, count, index, source):
+            tile_mn, tv = fx.make_layout_tv(
+                fx.make_layout((count, NT), (NT, 1)), fx.make_layout((1, V), (V, 1))
+            )
+            thr = fx.make_tiled_copy(copy, tv, tile_mn).get_slice(index)
+            fn = thr.partition_S if source else thr.partition_D
             return fn(fx.slice(fx.zipped_divide(buf, tile_mn), (None, (tile, 0))))
 
-        p_gate = _part(gate, thr.partition_S)
-        p_up = _part(up, thr.partition_S)
-        p_out = _part(ybuf, thr.partition_D)
+        index = tid + (tid // BM) * BM if const_expr(pack > 1) else tid
+        p_gate = _part(gate, BM * input_rows, index, True)
+        p_up = _part(up, BM * input_rows, index, True)
+        p_out = _part(ybuf, BM * pack, tid, False)
         gf, uf = fx.make_fragment_like(p_gate), fx.make_fragment_like(p_up)
         fx.copy(copy, p_gate, gf)
         fx.copy(copy, p_up, uf)
@@ -128,7 +138,7 @@ def build_swiglu_and_mul_module(inter_dim: int, *, silu_limit: float | None = No
         x: fx.Pointer, out: fx.Pointer, num_rows: fx.Int32, stream: fx.Stream
     ):
         swiglu_and_mul_kernel(x, out, num_rows).launch(
-            grid=(fx.Int64(num_rows), GY, 1), block=(THREADS, 1, 1), stream=stream
+            grid=(fx.Int64(num_rows) // pack, GY, 1), block=(THREADS, 1, 1), stream=stream
         )
 
     return launch_swiglu_and_mul

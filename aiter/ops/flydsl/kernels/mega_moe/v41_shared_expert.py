@@ -271,7 +271,7 @@ def _exp_neg(x):
     return (x > _f32(_EXP_UNDERFLOW)).select(fx.Float32(0.0), scaled)
 
 
-def _silu_mul_bf16(gate_words, up_words, limit):
+def _silu_mul_bf16(gate_words, up_words, limit, *, gate_up_first=False):
     """Clamped SiLU-mul of BF16 pairs (i32 words), each result rounded to BF16 (i32 words)."""
     lim = fx.Float32(float(limit))
     neg = fx.Float32(-float(limit))
@@ -297,12 +297,16 @@ def _silu_mul_bf16(gate_words, up_words, limit):
             fx.Float32(rocdl_ops.fmed3(T.f32, _raw(neg), _raw(u[e]), _raw(lim)))
             for e in range_constexpr(2)
         ]
-        act = [
+        reciprocal = [
             fx.Float32(rocdl_ops.rcp(T.f32, _raw(fx.Float32(1.0) + _exp_neg(x[e]))))
-            * x[e]
             for e in range_constexpr(2)
         ]
-        prod = Vec.from_elements(act, fx.Float32) * Vec.from_elements(y, fx.Float32)
+        sigmoid = Vec.from_elements(reciprocal, fx.Float32)
+        up = Vec.from_elements(y, fx.Float32)
+        if const_expr(gate_up_first):
+            prod = (x * up) * sigmoid
+        else:
+            prod = (sigmoid * x) * up
         out.append(prod.to(fx.BFloat16).bitcast(fx.Int32)[0])
     return out
 

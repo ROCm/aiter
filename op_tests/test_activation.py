@@ -618,22 +618,27 @@ def test_flydsl_silu_graph():
     """Replay higher-rank BF16 inputs and HIP fallback cases on fresh data."""
     from aiter.ops import activation
 
-    for dtype, width in [
-        (torch.bfloat16, 2304),
-        (torch.bfloat16, 14),
-        (torch.half, 64),
+    for dtype, width, shape in [
+        (torch.bfloat16, 2304, (3, 5)),
+        (torch.bfloat16, 14, (3, 5)),
+        (torch.half, 64, (3, 5)),
+        (torch.bfloat16, 576, (8, 8)),
+        (torch.bfloat16, 576, (5, 13)),
     ]:
-        inputs = torch.randn(3, 5, width * 2, device="cuda", dtype=dtype)
-        out = torch.empty_like(inputs[..., :width])
+        inputs = torch.randn(*shape, width * 2, device="cuda", dtype=dtype)
+        guarded = torch.full((inputs.numel() // 2 + 32,), -31, device="cuda", dtype=dtype)
+        out = guarded[16:-16].view(*shape, width)
         reference = torch.empty_like(out)
         aiter.silu_and_mul(out, inputs, 10.0)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             aiter.silu_and_mul(out, inputs, 10.0)
         inputs.normal_()
+        out.fill_(float("nan"))
         graph.replay()
         activation._hip_silu_and_mul(reference, inputs, 10.0)
         torch.testing.assert_close(out, reference, rtol=0, atol=0)
+        assert (guarded[:16] == -31).all() and (guarded[-16:] == -31).all()
 
 
 @benchmark()
@@ -709,7 +714,10 @@ if args.flydsl_silu_only:
     if get_gfx_runtime() != "gfx1250":
         raise SystemExit("FlyDSL SiLU-mul requires gfx1250")
     test_flydsl_silu_graph()
-    cases = [(1, 72, 2.4), (33, 4104, 0.0), (16384, 2304, 10.0)]
+    cases = [
+        (1, 72, 2.4), (33, 4104, 0.0), (16384, 2304, 10.0),
+        (64, 320, 0.0), (65, 576, 10.0), (512, 832, 0.0), (2048, 576, 10.0),
+    ]
     summary = pd.DataFrame([test_flydsl_silu_and_mul(*case) for case in cases])
     aiter.logger.info("SiLU-mul:\n%s", summary.to_markdown(index=False))
     raise SystemExit(0)
