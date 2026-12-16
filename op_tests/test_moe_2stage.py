@@ -3874,6 +3874,7 @@ else:
     run_plain_fp8_limit_cases()
     test_relu2_gate_only_regression()
     test_relu2_rejects_unsupported_quant_configs()
+    test_relu2_rejects_mixed_input_dtype()
     test_relu2_fp8_per_tensor_regression()
     test_relu2_stage1_rejects_unsafe_args()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
