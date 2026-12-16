@@ -777,7 +777,7 @@ jobs:
         include: ${{ fromJSON(needs.split_aiter_tests.outputs.standard_matrix) }}
     runs-on: ${{ matrix.runner }}
     container:
-      image: ${{ needs.ci_config.outputs.pytorch_py312_image }}
+      image: ${{ needs.ci_config.outputs.pytorch_py312_image }} # zizmor: ignore[unpinned-images]
       credentials:
         username: ${{ secrets.DOCKERHUB_USERNAME }}
         password: ${{ secrets.DOCKERHUB_PASSWORD }}
@@ -788,7 +788,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
@@ -827,7 +827,7 @@ jobs:
 
       - name: Download test shard lists
         id: download_aiter_shards
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 15
         with:
           name: aiter_shards
@@ -845,7 +845,7 @@ jobs:
       - name: Restore Aiter wheel cache
         id: restore_aiter_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -855,7 +855,7 @@ jobs:
       - name: Download Aiter wheel artifact
         if: steps.restore_aiter_wheel.outputs.cache-hit != 'true'
         id: download_aiter_wheel
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -865,7 +865,7 @@ jobs:
       - name: Retry Download Aiter wheel artifact
         if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel.outcome == 'failure'
         id: retry_aiter_wheel
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}-py3.12
@@ -878,7 +878,7 @@ jobs:
       - name: Restore Triton wheel cache
         id: restore_triton_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -888,7 +888,7 @@ jobs:
       - name: Download Triton wheel artifact
         if: steps.restore_triton_wheel.outputs.cache-hit != 'true'
         id: download_triton_wheel
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         continue-on-error: true
         with:
@@ -919,7 +919,7 @@ jobs:
         id: restore_ck_submodule
         if: ${{ github.event_name != 'schedule' }}
         continue-on-error: true
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -991,7 +991,7 @@ jobs:
       - name: Save CK submodule cache
         if: ${{ github.event_name != 'schedule' && steps.sync_ck_submodule.outputs.fetched == 'true' }}
         continue-on-error: true
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             .git/modules/3rdparty/composable_kernel
@@ -1100,7 +1100,7 @@ jobs:
           python3 ./.github/scripts/collect_logs.py latest_test.log >> $GITHUB_STEP_SUMMARY
 
       - name: Upload test logs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: standard-test-log-${{ matrix.runner }}-shard-${{ matrix.shard_idx }}
@@ -1115,7 +1115,7 @@ jobs:
           always() &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
           matrix.label == 'MI35X'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: moe-2stage-full-matrix-log-${{ github.run_id }}
           path: full_matrix.log

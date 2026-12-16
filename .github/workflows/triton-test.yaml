@@ -379,7 +379,7 @@ jobs:
     runs-on: linux-aiter-oci-mi300x-1.no-dind-trial
     timeout-minutes: 90
     container:
-      image: ${{ needs.ci_config.outputs.pytorch_py312_image }}
+      image: ${{ needs.ci_config.outputs.pytorch_py312_image }} # zizmor: ignore[unpinned-images]
       credentials:
         username: ${{ secrets.DOCKERHUB_USERNAME }}
         password: ${{ secrets.DOCKERHUB_PASSWORD }}
