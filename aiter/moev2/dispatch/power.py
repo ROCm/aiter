@@ -18,6 +18,7 @@ own. `tuned_table` lays them over the shipped tables as legacy does.
 import csv
 import hashlib
 import io
+import os
 import pathlib
 import sys
 import tempfile
@@ -78,6 +79,23 @@ def _snapshot(name) -> list:
         except FileNotFoundError:
             pass
     return found
+
+
+def _stage(path, text) -> pathlib.Path:
+    """A temporary file beside `path` holding `text`, on disk, for `os.replace` onto
+    `path`: on one filesystem, a reader sees the old file or the new one."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    staged = pathlib.Path(name)
+    try:
+        with os.fdopen(fd, "w", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(staged, path.stat().st_mode & 0o777 if path.exists() else 0o644)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    return staged
 
 
 def listed() -> dict:
@@ -250,20 +268,31 @@ def convert(arch=None, cu_num=None) -> dict:
             }
             for p, sha256 in files
         ]
-    target.mkdir(parents=True, exist_ok=True)
-    for name in NAMES:
-        path = target / f"{name}.csv"
-        if name in texts:
-            path.write_text(texts[name])
-        elif path.exists():
-            path.unlink()
     out = io.StringIO()
     writer = csv.DictWriter(
         out, ("name", "source", "sha256", "shape"), lineterminator="\n"
     )
     writer.writeheader()
     writer.writerows(sources)
-    (target / SOURCES).write_text(out.getvalue())
+    target.mkdir(parents=True, exist_ok=True)
+    writes = [(target / f"{name}.csv", text) for name, text in texts.items()]
+    writes.append((target / SOURCES, out.getvalue()))
+    staged = []
+    try:
+        for path, text in writes:
+            staged.append((_stage(path, text), path))
+        # SOURCES last: until it is replaced, the old one names the files the old
+        # copies came from, so a copy whose files have since changed reads as stale.
+        *copies, manifest = staged
+        for done, path in copies:
+            os.replace(done, path)
+        for name in NAMES:
+            if name not in texts:
+                (target / f"{name}.csv").unlink(missing_ok=True)
+        os.replace(*manifest)
+    finally:
+        for done, _ in staged:
+            done.unlink(missing_ok=True)
     tuned.clear_cache()
     return skipped
 

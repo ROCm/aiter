@@ -347,6 +347,73 @@ def test_convert_records_the_power_tables_it_converted(monkeypatch):
     assert tuned_table.stale() == ("power_configs/m_tuned_fmoe.csv (changed)",)
 
 
+def test_a_failed_convert_leaves_the_published_copy_whole(monkeypatch):
+    """Each file is written beside its destination, then replaced, SOURCES last: a
+    write cut short (a full disk, a killed tuner) leaves the copy and SOURCES as they
+    were, and no file of its own."""
+    import io
+    import os
+
+    _, blank = _rows()["blank"]
+    name = _write(power.POWER / "m_tuned_fmoe.csv", [_power_row(blank)])
+    table = _v2(monkeypatch)
+    target = power.converted(*_ARCH)
+    published = {p.name: p.read_text() for p in target.iterdir()}
+    assert published[power.SOURCES] and published["tuned_fmoe.csv"].count("\n") > 1
+    real_open = io.open
+
+    class Cut:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+            return False
+
+        def write(self, text):
+            self.f.write(text[: len(text) // 2])
+            self.f.flush()
+            raise OSError("no space left on device")
+
+        def __getattr__(self, attr):
+            return getattr(self.f, attr)
+
+    def cut_writes(file, mode="r", *args, **kwargs):
+        f = real_open(file, mode, *args, **kwargs)
+        # The copies' writes (by path or descriptor), not the conversion's scratch.
+        mine = isinstance(file, int) or pathlib.Path(file).parent == target
+        return Cut(f) if "w" in mode and mine else f
+
+    with monkeypatch.context() as patch:
+        patch.setattr(io, "open", cut_writes)
+        with pytest.raises(OSError, match="no space left"):
+            power.convert(*_ARCH)
+    assert {p.name: p.read_text() for p in target.iterdir()} == published
+    tuned.clear_cache()
+    assert tuned_table.stale() == () and tuned_table._default() == table
+    # Stopped before SOURCES: the old one, of the old file, calls the new copy stale.
+    new_token = blank["token"] + 7919
+    _write(name, [_power_row(blank), _power_row(blank, token=new_token)])
+    real_replace = os.replace
+
+    def no_manifest(src, dst):
+        if pathlib.Path(dst).name == power.SOURCES:
+            raise OSError("killed")
+        real_replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(power.os, "replace", no_manifest)
+        with pytest.raises(OSError, match="killed"):
+            power.convert(*_ARCH)
+    assert (target / power.SOURCES).read_text() == published[power.SOURCES]
+    assert str(new_token) in (target / "tuned_fmoe.csv").read_text()
+    tuned.clear_cache()
+    assert tuned_table.stale() == ("power_configs/m_tuned_fmoe.csv (changed)",)
+
+
 def test_convert_resolves_duplicate_power_rows_by_energy_whatever_aiter_select():
     """The tuner converts after a power tune whatever AITER_SELECT is; duplicate power
     rows resolve as legacy resolves them under AITER_SELECT=power: the source file keeps
