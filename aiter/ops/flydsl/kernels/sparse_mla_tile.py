@@ -32,9 +32,9 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
     tile_size = pitch * 32
     elements = tile_size * (2 if pipeline else 1)
     chunks = width // 16
-    separate_extend = splits in (5, 9)
+    separate_extend = splits in (5, 7, 9)
     use_exp2 = width == 512 and heads == 64 and splits == 8
-    vector_merge = width == 512 and heads == 64 and splits in (5, 8, 9)
+    vector_merge = width == 512 and heads == 64 and splits in (5, 7, 8, 9)
     merge = build_sparse_merge(width, splits, heads if vector_merge else None)
     merge_threads = 128 if vector_merge else 256
 

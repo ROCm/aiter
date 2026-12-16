@@ -1149,7 +1149,8 @@ def test_flydsl_sparse_in_place(monkeypatch, tokens, heads, width, prefix_length
 
 
 @pytest.mark.parametrize(
-    "tokens,extend_count,expected_splits", [(9, 0, 8), (9, 1, 9), (33, 1, 5)]
+    "tokens,extend_count,expected_splits",
+    [(9, 0, 8), (9, 1, 9), (29, 1, 9), (30, 1, 7), (32, 1, 7), (33, 1, 5)],
 )
 def test_flydsl_sparse_split_log_scale(monkeypatch, tokens, extend_count, expected_splits):
     """Exercise unequal partition peaks, a second tile and a competing sink."""
