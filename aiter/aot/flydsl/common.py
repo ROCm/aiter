@@ -649,7 +649,7 @@ def run_jobs_parallel(
 
 # The replay modules whose tuned shapes the runtime warms up, each at its
 # first lookup on the device (``gemm_op_common.warm_up_tuned_shape``,
-# ``aiter/ops/flydsl/aot_warm_up.py``): no build runs them, so a wheel carries
+# ``aiter/aot/flydsl/aot_warm_up.py``): no build runs them, so a wheel carries
 # no GEMM kernel, unless ``AITER_FLYDSL_AOT_PREBUILD_GEMM=1`` asks for it,
 # e.g. for an image whose cache directory cannot be written at run time.
 SHAPE_WARM_UP_MODULES = ("aiter.aot.flydsl.gemm",)
@@ -883,7 +883,7 @@ def run_aot(cache_dir: str) -> None:
     assert_no_strict_errata_products(cache_dir)
     import glob
 
-    from aiter.ops.flydsl.aot_cache import cache_root
+    from aiter.aot.flydsl.aot_cache import cache_root
 
     jit = glob.glob(os.path.join(cache_dir, "*", "*.pkl"))
     aot = glob.glob(os.path.join(cache_root(), "*", "*", "*.o"))
