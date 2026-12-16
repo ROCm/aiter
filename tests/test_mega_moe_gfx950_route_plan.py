@@ -1828,6 +1828,19 @@ def test_routed_instance_routes(layout, quant, mtpr):
                 ROUTE_LARGE_M,
                 mtpr,
             )
+    # Without max_tokens: main's staged route, except on a fused_only plan (EP8 Kimi-K3, built without a staged
+    # GEMM1 output), where it is a call of the instance capacity.
+    if plan.fused_only:
+        assert moe._s1_out is None
+        assert moe._route(1, None) == moe._route(1, mtpr)
+        if large:
+            assert moe._large_m.mtpr == mtpr
+            assert (
+                moe.m_tile(None, 1)
+                == moe._large_m.launch_config(mtpr).stage1.sort_block_m
+            )
+    else:
+        assert moe._route(1, None) == (ROUTE_STAGED, mtpr)
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
@@ -2641,49 +2654,3 @@ def test_kimi_k3_large_m_configs(quant):
             else:
                 assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
                 assert config == tuned, (mtpr, bucket)
-
-
-@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
-def test_kimi_k3_large_m_at_instance_capacity(quant):
-    """A routed EP8 Kimi-K3 instance (built offline, as the AOT replay does) at each capacity the AOT profile builds
-    holds the large-input runtime of the instance capacity and no staged GEMM1 output (FUSED_ONLY_LAYOUTS): every
-    call above the small-input route, and a call without max_tokens, takes the large-input route in one launch.
-    """
-    import torch
-
-    from aiter.aot.flydsl import mega_moe as aot
-    from aiter.aot.flydsl.dry_run import dry_run
-
-    job = {"experts_per_rank": 112, "model_dim": 3584, "inter_dim": 3072}
-    device = torch.device("cuda", 0)
-    kw = dict(
-        rank=0,
-        world_size=8,
-        model_dim=3584,
-        inter_dim=3072,
-        experts=896,
-        quant=quant,
-        routed=True,
-        **_ROUTED_INSTANCE_KW["kimi_k3_ep8"],
-    )
-    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
-
-        weights = aot._weights(job, device)
-        built = {
-            mtpr: MegaMoEV2(**kw, **weights, max_tok_per_rank=mtpr)
-            for mtpr in aot.DEFAULT_MTPRS
-        }
-    for mtpr, moe in built.items():
-        plan = moe._bundle_plan
-        assert plan.fused_only and plan.large_m and moe._large_m.mtpr == mtpr
-        assert moe._s1_out is None
-        for max_tokens in (512, 513, mtpr // 2 + 1, mtpr, None):
-            route = moe._route(1, max_tokens)
-            if max_tokens is not None and max_tokens <= 512:
-                assert route == (ROUTE_SMALL_M, 512), (mtpr, max_tokens)
-            else:
-                assert route == (ROUTE_LARGE_M, mtpr), (mtpr, max_tokens)
-        assert (
-            moe.m_tile(None, 1) == moe._large_m.launch_config(mtpr).stage1.sort_block_m
-        )

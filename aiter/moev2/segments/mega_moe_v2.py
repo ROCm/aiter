@@ -424,13 +424,9 @@ class MegaMoEV2Segment(Segment):
 
     # `MegaMoEV2.forward` and `forward_prequant`, in their order.
 
-    def call_max_tokens(self, max_tokens):
-        """The call's `max_tokens` (`_call_max_tokens`: None stays None, the staged
-        route, except on a `fused_only` plan, where it is the instance capacity)."""
-        return self.mega._call_max_tokens(max_tokens)
-
     def route(self, run_tokens: int, max_tokens, small_m: bool = True) -> tuple:
-        """`(route, capacity)` of the call (`_route`; None: the staged route)."""
+        """`(route, capacity)` of the call (`_route`; None: the staged route, or on a
+        `fused_only` plan the instance capacity)."""
         return self.mega._route(run_tokens, max_tokens, small_m=small_m)
 
     def check_prequant(self, run_tokens: int) -> None:

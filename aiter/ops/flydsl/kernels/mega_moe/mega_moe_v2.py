@@ -388,23 +388,18 @@ class MegaMoEV2:
         graph padding), identical on every rank. Without it the route depends on
         the instance capacity alone, never on this rank's own row count.
         """
-        max_tokens = self._call_max_tokens(max_tokens)
         if max_tokens is None:
-            # Without the row bound a call keeps main's staged route (fixed-slot or compact).
-            return ROUTE_STAGED, self.mtpr
+            if not self._bundle_plan.fused_only:
+                # Without the row bound a call keeps main's staged route (fixed-slot or compact).
+                return ROUTE_STAGED, self.mtpr
+            # A fused_only plan (no staged route): a call of the instance capacity, the bound every rank shares.
+            max_tokens = self.mtpr
         max_tokens = int(max_tokens)
         if not run_tokens <= max_tokens <= self.mtpr:
             raise ValueError(
                 f"max_tokens={max_tokens} must be in [{run_tokens} (this rank's rows), {self.mtpr}]"
             )
         return self._bundle_plan.route_for(max_tokens, small_m=small_m)
-
-    def _call_max_tokens(self, max_tokens):
-        """The call's max_tokens: on a fused_only plan (no staged route) a call without one is a call of the
-        instance capacity, the bound every rank shares."""
-        if max_tokens is None and self._bundle_plan.fused_only:
-            return self.mtpr
-        return max_tokens
 
     def _small_m_runtime(self, capacity):
         return self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
@@ -419,7 +414,7 @@ class MegaMoEV2:
         ``max_tokens=None`` keeps forward()'s staged route (on a fused_only plan, a call of the instance
         capacity). Describes forward() only, not forward_prequant().
         """
-        max_tokens = self._call_max_tokens(None if max_tokens is None else int(max_tokens))
+        max_tokens = None if max_tokens is None else int(max_tokens)
         if run_tokens is None:
             run_tokens = self.mtpr if max_tokens is None else max_tokens
         run_tokens = int(run_tokens)
@@ -1347,7 +1342,6 @@ class MegaMoEV2:
         )
         if out is not None:
             return out
-        max_tokens = self._call_max_tokens(max_tokens)
         route = self._route(int(x_bf16.shape[0]), max_tokens)
         if shared_in is not None:
             return self._forward_shared(
@@ -1499,7 +1493,6 @@ class MegaMoEV2:
         run_tokens = int(x_q.shape[0])
         if run_tokens > self.mtpr:
             raise ValueError(f"run_tokens={run_tokens} > max_tok_per_rank={self.mtpr}")
-        max_tokens = self._call_max_tokens(max_tokens)
         route, _ = self._route(run_tokens, max_tokens, small_m=False)
         if route == ROUTE_LARGE_M:
             return self._large_m.forward_prequant(

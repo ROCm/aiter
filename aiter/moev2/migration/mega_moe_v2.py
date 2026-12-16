@@ -53,7 +53,6 @@ def _torch_stream(stream):
 def forward(segment: MegaMoEV2Segment, call):
     """`MegaMoEV2.forward` (or `forward_prequant`) over the segment, in its order
     (`call`: the hook's arguments by name)."""
-    call = {**call, "max_tokens": segment.call_max_tokens(call["max_tokens"])}
     if call["prequant"]:
         return _forward_prequant(segment, call)
     route = segment.route(int(call["x"].shape[0]), call["max_tokens"])
