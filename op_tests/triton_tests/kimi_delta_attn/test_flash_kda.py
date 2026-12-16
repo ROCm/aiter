@@ -640,6 +640,53 @@ def test_final_state_matches_fp32_recurrence(lower_bound):
     assert e_fkda < 1.3 * e_ref, f"flash_kda state {e_fkda:.2e} vs default {e_ref:.2e}"
 
 
+def _slow_decay_inputs(T, H, seed=0, dev=device):
+    """Heads with half their channels decaying by 0.99999 to 0.999999 per token
+    and barely reached by the keys, and an initial state."""
+    torch.manual_seed(seed)
+    K = V = K_DIM
+    f32 = {"device": dev, "dtype": torch.float32}
+    slow = torch.rand(H, K, **f32) < 0.5
+    q = torch.randn(1, T, H, K, device=dev, dtype=dtype)
+    k = torch.randn(1, T, H, K, device=dev, dtype=dtype)
+    k = k * torch.where(slow, 0.03, 1.0).to(dtype)
+    v = torch.randn(1, T, H, V, device=dev, dtype=dtype)
+    g = torch.randn(1, T, H, K, device=dev, dtype=dtype) * 0.3
+    beta = torch.randn(1, T, H, **f32)
+    A_log = torch.zeros(H, **f32)
+    # lower_bound * sigmoid(x) decays by 0.99999 per token at x = -13.1 and by
+    # 0.999999 at x = -15.4.
+    dt_bias = torch.where(
+        slow,
+        -13.1 - 2.3 * torch.rand(H, K, **f32),
+        -6.0 + 7.0 * torch.rand(H, K, **f32),
+    ).flatten()
+    h0 = torch.randn(1, H, K, V, **f32)
+    return (q, k, v, g, beta, A_log, dt_bias, K**-0.5), h0
+
+
+# Gaussian keys reach every channel, so the delta rule damps the whole state and
+# hides how the scan rounds A_seg. Here A_seg stays near the identity, and in a
+# CPU simulation of these inputs the final state is 5% off with A_seg in fp8,
+# 1.5% in bf16, and 0.17% with A_seg - I in bf16 (21 segments of 5 to 8 chunks).
+@pytest.mark.parametrize("chunks_per_seg", [0, 12])
+def test_slow_decay_matches_fp32_recurrence(chunks_per_seg):
+    if _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("only the gfx950 Gluon scan factors the identity out of A_seg")
+    args, h0 = _slow_decay_inputs(4096, 2)
+    kw = {"initial_state": h0, "output_final_state": True}
+    o_gold, ht_gold = fp32_gold(*args, **kw)
+    with (
+        _route(k1=True, k2=True),
+        _count_launches(_gluon_k2_module(), ["k2_ab_fused_fast"]) as calls,
+    ):
+        o, ht = run_flash(*args, **kw, chunks_per_seg=chunks_per_seg)
+    assert calls["k2_ab_fused_fast"] == (1 if chunks_per_seg else 0)
+    e_ht, e_o = rel_err(ht, ht_gold), rel_err(o, o_gold)
+    assert e_ht < 5e-3, f"final state {e_ht:.2e} against the fp32 recurrence"
+    assert e_o < 1e-2, f"output {e_o:.2e} against the fp32 recurrence"
+
+
 def test_public_wrapper_routes_to_flash_kda(monkeypatch):
     """``chunk_kimi_delta_attn`` must actually reach the fast path.
 

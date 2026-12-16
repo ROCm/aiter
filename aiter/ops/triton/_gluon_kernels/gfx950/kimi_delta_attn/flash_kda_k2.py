@@ -653,18 +653,26 @@ def _scf_rel(pfl, pst, seg, val, N: gl.constexpr, CM: gl.constexpr = ""):
 def _sv2_step(h, j, n_upd, sc, ra, rb, s_hh, MASKED: gl.constexpr):
     s0, s_last, A_base, b_base, h_base, a_off, b_off, HKK, HKV, pfl, pst, pep = sc
     MMA: gl.constexpr = h.type.layout
-    # Publish h_in of segment s0 + j - 1 (its store is older than the last loads).
+    # A step's VMEM ops per thread: the flag store, NA 16 B loads of A, and NB
+    # accesses of 4 elements each to load b and to store h_in.
+    NW: gl.constexpr = gl.num_warps()
+    A_BITS: gl.constexpr = A_base.dtype.element_ty.primitive_bitwidth
+    NA: gl.constexpr = 128 * 128 * A_BITS // (8 * 16 * 64 * NW)
+    NB: gl.constexpr = 128 * s_hh.shape[1] // (4 * 64 * NW)
+    # Publish h_in of segment s0 + j - 1: with one step's ops left in flight, its
+    # store has retired.
     _scf_rel(
         pfl,
         pst,
         s0 + gl.maximum(j - 1, 0),
         gl.where(j >= 1, pep, 0),
-        5 if s_hh.shape[1] == 16 else 7,
+        1 + NA + 2 * NB,
     )
     # [8 t, 2 h, 4 g, 16 r, 16 b] memory order -> the [128, 128] A operand (register no-op)
     x = ra.reshape([8, 2, 4, 16, 2, 8]).permute((0, 3, 1, 4, 2, 5)).reshape([128, 128])
     a_op = gl.convert_layout(x, gl.DotOperandLayout(0, MMA, 8)).to(gl.bfloat16)
-    b_cur = rb.to(gl.float32)
+    # A_seg holds A - I, so the identity part of the update, h itself, is added in fp32.
+    b_cur = rb.to(gl.float32) + h
     sl = gl.minimum(s0 + j + 2, s_last)
     s_hh.store(h.to(gl.bfloat16))
     gl.barrier()
@@ -878,11 +886,16 @@ def k2_ab_fused_gluon(
     s_base = (i_seg * H + i_h) * (K * V)
     gl.amd.cdna4.async_copy.wait_group(0)
     gl.barrier()
-    # Store A_seg and b_seg in the scan's load order, 16 B per thread.
+    # Store A_seg - I and b_seg in the scan's load order, 16 and 8 elements per
+    # thread. On channels that barely decay A_seg stays near I, so rounding A_seg
+    # itself compounds over the segments; A_seg - I is small there.
     NH: gl.constexpr = BW // 64
     LA: gl.constexpr = gl.BlockedLayout(
         [1, 1, 1, 16], [1, 1, 64, 1], [NUM_WARPS, 1, 1, 1], [3, 2, 1, 0]
     )
+    # A select: subtracting an identity tile here took the 4-warp kernel from 146
+    # to 256 VGPRs on gfx950.
+    h_a = gl.where(o_k_m[:, None] == o_w_m[None, :], h_a - 1.0, h_a)
     xa = h_a.to(h_out_a.dtype.element_ty).reshape([8, 16, NH, 2, 4, 8])
     xa = xa.permute((0, 2, 4, 1, 3, 5)).reshape([8, NH, 64, 16])
     oa = _offs(LA, [8, NH, 64, 16], [2048, 1024, 16, 1])
