@@ -3,6 +3,11 @@
 MHA v4 is the BF16-output attention path backed by explicit format, scale, packing, and sparse
 dispatch metadata. Unsupported recipes fail instead of falling back to another attention engine.
 
+The quantized kernels implement Fused-Softmax Attention
+([arXiv 2611.09225](https://arxiv.org/abs/2611.09225)): a frozen row maximum with exact rollback,
+Schraudolph's exponential folded into the score MFMA, a two-stage conversion of P, and the row sum
+as an MFMA. Please cite the paper when building on these kernels or their softmax.
+
 ## Scope
 
 - Contiguous BF16 BSHD inputs with head dimension 128, or 256 for dense BF16 and MXFP4/6/8 on
@@ -11,7 +16,7 @@ dispatch metadata. Unsupported recipes fail instead of falling back to another a
 - Dense, sorted block-sparse, and Sol-Attn inference.
 - Each sparse and Sol-Attn row declares the KV tiles per sequence it can traverse (`lut_max`);
   the launcher refuses longer sequences instead of overrunning a staged LUT.
-- Grouped-query ratios `1, 2, 4, 8, 16`.
+- Grouped-query ratios `1, 2, 4, 8, 16` (THD takes any `Hq % Hkv == 0`).
 - Per-batch key lengths via `seqlens_k`, on every dense GFX950 row and the dense `BF16 Q/K` rows
   of GFX942. Entries clamp to the padded key extent, and a null pointer lets one object serve calls
   with and without them. Every other GFX942 recipe and the sorted-sparse path reject it.
@@ -68,7 +73,8 @@ THD rows there, which exist at no other head dimension.
 - rotation and quantization producers;
 - packed-buffer allocation and sizing;
 - MXFP4/MXFP6 layout constants;
-- `mxfp4_k_view`, `mxfp6_k_view`, and `mxfp4_v_view`.
+- `mxfp4_k_view`, `mxfp6_k_view`, `mxfp4_v_view`, `mxfp6_k_view_hd256`, and
+  `mxfp8_k_view_hd256`.
 
 The dependency is one-way: `mha_v4` imports `mha_v4_quant`. The entrypoint re-exports the
 established producer API for compatibility, but new implementation-facing code should import
@@ -235,10 +241,9 @@ Packed callers pass all or none of the int32 LUT triple: `kv_block_indices`, `lu
 `lut_count`, and with it the `block_tile` the LUT was built for. It is required: a LUT holds block
 numbers, not their size, so one read at another KV tile attends to the wrong keys with every index
 still in range, and a default that moves with the manifest would do exactly that to an old LUT.
-LUT/work-table rows are per query head,
-including under GQA. Dense uses manifest `mode=0`; sorted sparse uses `mode=1` and a separate
-launcher/code object. A row declaring `ragged_kv` accepts a key length that is not a multiple of
-its KV tile; the others refuse it.
+LUT/work-table rows are per query head, including under GQA. Dense uses manifest `mode=0`; sorted
+sparse uses `mode=1` and a separate launcher/code object. A row declaring `ragged_kv` accepts a key
+length that is not a multiple of its KV tile; the others refuse it.
 
 Each LUT row lists distinct KV blocks in ascending order, as `block_attn_mask_to_ragged_lut`
 builds it. The kernels stage a row in a region sized for the key length's blocks, so a row that
@@ -289,10 +294,11 @@ so the launch ignores `mean_k_scale` and `mean_k_var_scale` there and checks ins
 `mean_k` and `mean_k_var` are views of whole records with the packer's 256-byte slack behind
 them. `sol_prepare()` still returns those scale images, which `sol_jensen_cap()` and
 `sol_tilt_planes()` work from. MXFP6/FP8's V descale is per channel, so it passes no pooled scale
-at all. MX operands are not element addressable, so name them in `k_packed_format` / `v_packed_format` and
-pass the pre-quantization tensors as `k_source` / `v_source`; FP6-P V rows take `mxfp4_fp6_p` or
-`mxfp6_fp6_p`, and MXFP6/FP8's FP8 V needs neither. A pooled V keeps V's 128-token packing
-whatever the KV tile, so at 64x64 its scale image covers the pooled rows rounded up to 128.
+at all. MX operands are not element addressable, so name them in `k_packed_format` /
+`v_packed_format` and pass the pre-quantization tensors as `k_source` / `v_source`; FP6-P V rows
+take `mxfp4_fp6_p` or `mxfp6_fp6_p`, and MXFP6/FP8's FP8 V needs neither. A pooled V keeps V's
+128-token packing whatever the KV tile, so at 64x64 its scale image covers the pooled rows rounded
+up to 128.
 
 Rows declaring `sorted` launch over a work table ordered by `lut_count` (`sorted_dispatch`), as
 sorted-sparse rows always do. A 256-row query tile reuses each K/V tile enough that load balance
