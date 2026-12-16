@@ -127,12 +127,12 @@ def _select_wave32(x_buf, bias_buf, scores, row, x_stride, lane, scale, renorm):
         use_right = right[0] > left[0]
         best = use_right.select(right[0], left[0])
         winner = use_right.select(right_ids[0], left_ids[0])
+        local_best = best
         for offset in (1, 2, 4, 8, 16):
-            peer = best.shuffle_xor(offset, 32)
-            peer_id = winner.shuffle_xor(offset, 32)
-            take = (peer > best) | ((peer == best) & ((peer_id & 63) < (winner & 63)))
-            winner = take.select(peer_id, winner)
-            best = take.select(peer, best)
+            best = fx.maxnumf(best, best.shuffle_xor(offset, 32))
+        mask = Int32(fx.rocdl.ballot(T.i32, (local_best == best).ir_value()))
+        first = Int32(fx.cttz(mask))
+        winner = Int32(fx.rocdl.readlane(T.i32, winner.ir_value(), first.ir_value()))
         selected = (lane == rank).select(winner, selected)
         for values, indices in ((left, left_ids), (right, right_ids)):
             won = indices[0] == winner
