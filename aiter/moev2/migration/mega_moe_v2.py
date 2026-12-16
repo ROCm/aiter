@@ -53,6 +53,7 @@ def _torch_stream(stream):
 def forward(segment: MegaMoEV2Segment, call):
     """`MegaMoEV2.forward` (or `forward_prequant`) over the segment, in its order
     (`call`: the hook's arguments by name)."""
+    call = {**call, "max_tokens": segment.call_max_tokens(call["max_tokens"])}
     if call["prequant"]:
         return _forward_prequant(segment, call)
     route = segment.route(int(call["x"].shape[0]), call["max_tokens"])
@@ -81,6 +82,7 @@ def _forward_shared(segment, route, call):
             fused
             and kind == cfg.ROUTE_LARGE_M
             and slice_output
+            and (call["max_tokens"] is None or call["max_tokens"] <= capacity)
             and segment.large_m().shared_in_ready(rows, shared_in)
         ):
             return segment.large_m().forward(
@@ -113,7 +115,7 @@ def _launch_route(segment, route, call, stream):
     slice_output = call["slice_output"]
     kind, capacity = route
     if kind == cfg.ROUTE_LARGE_M:
-        return segment.large_m().forward(
+        return segment.large_m_forward(
             x, wts, ids, slice_output=slice_output, max_tokens=call["max_tokens"]
         )
     if kind == cfg.ROUTE_SMALL_M:
@@ -150,11 +152,11 @@ def _forward_prequant(segment, call):
     segment.check_prequant(run_tokens)
     kind, _ = segment.route(run_tokens, call["max_tokens"], small_m=False)
     if kind == _config().ROUTE_LARGE_M:
-        return segment.large_m().forward_prequant(
+        return segment.large_m_forward(
             x_q,
-            call["scales"],
             call["wts"],
             call["topk_ids"],
+            scales=call["scales"],
             stream=stream,
             slice_output=call["slice_output"],
             max_tokens=call["max_tokens"],
@@ -191,7 +193,10 @@ class MegaMoEV2Template(PlanSource):
 
     One instance. A bucket's forwards pass `max_tokens` = the bucket's padded count
     (at most the capacity; legacy's graph-padding bound, the same on every rank), so the
-    bucket has one route (`route` in its plan); without `routed`, the staged route.
+    bucket has one route (`route` in its plan); without `routed`, the staged route. A
+    routed EP8 Kimi-K3 instance (a `fused_only` plan) takes no staged route: a bucket
+    above its large-input capacity runs as several large-input launches (route
+    `large_m:<capacity>`, a new output tensor), and `large_m_mtpr=0` is refused.
     Optional side input `shared_in` (a `SharedExpertInput`; not with
     `fuse_shared_expert`). The result is a view of the route's output buffer, which the
     next forward overwrites (a new tensor where the large-input route adds `shared_in`).

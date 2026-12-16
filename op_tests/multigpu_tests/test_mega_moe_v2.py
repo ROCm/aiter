@@ -14,7 +14,9 @@ each call's route picked by forward(max_tokens=...). Accuracy against the fp32
 reference and the pinned staged route (uneven, idle, padded ranks), per-layer
 weight rebinding with interleaved staged calls, the 32-bit epoch wrap with zero
 rows, CUDA graph replay against eager, m_tile() against the m-tile each routed call
-launched, and paired timing against the staged route.
+launched, and paired timing against the staged route. On EP8 Kimi-K3 (a FUSED_ONLY_LAYOUTS layout) no routed
+call takes the staged route ([FUSED-ONLY]): a call above the large-input capacity runs as several large-input
+launches; the staged route is still pinned as a reference.
 The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an
 8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro), Kimi-K2.6 (--network kimi_k26, a8w4 only), DeepSeek-R1 / V3
 (--network r1_v3: R1 a4w4, V3 a8w4) or Kimi-K3 (--network kimi_k3_route: top-16, SiTUv2) on 8 ranks,
@@ -46,7 +48,7 @@ staged route once through forward(); no other call takes the staged route (--sui
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --quant a4w4
     # Kimi-K3 EP8 (112 experts a rank, top-16, SiTUv2):
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network kimi_k3_route --mtpr 16384
-    # ... its large-input route capped at 16384 rows a rank (larger calls go staged):
+    # ... its large-input route capped at 16384 rows a rank (larger calls run as two large-input launches):
     AITER_MEGA_LARGE_M_MTPR=16384 torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes \
         --network kimi_k3_route --quant a4w4 --mtpr 32768 --check-time-acc --time-bs 16384,16385,32768
     # V4.1-Flash's FP8 shared expert (shared_in) against routed + dense, bit for bit, and timed:
@@ -2344,9 +2346,25 @@ def _shared_in_applies(args):
     return args.network == "v41_flash" and args.quant == "a8w4" and not args.time_only
 
 
+def _count_staged_routes(moe):
+    """[staged routes, routes] the instance's _route has returned (forward's route choice) from now on."""
+    counts = [0, 0]
+    route = moe._route
+
+    def counted(run_tokens, max_tokens, **kw):
+        chosen = route(run_tokens, max_tokens, **kw)
+        counts[0] += chosen[0] == ROUTE_STAGED
+        counts[1] += 1
+        return chosen
+
+    moe._route = counted
+    return counts
+
+
 def _run_routes(args, rank, world, device):
     ctx = _routes_instance(args, rank, world, device)
     moe = ctx.moe
+    staged_calls = _count_staged_routes(moe)
     if rank == 0:
         print(
             f"[SETUP] network={args.network} quant={args.quant} mtpr={moe.mtpr} small_m_mtpr={moe.small_m_mtpr} "
@@ -2396,6 +2414,18 @@ def _run_routes(args, rank, world, device):
         _routes_m_tile(ctx, args)
     _routes_timing(ctx, args)
     _barrier()
+    if moe._bundle_plan.fused_only:
+        # Every routed call (forward, _routed's route check) asked the plan; the pinned staged references do not.
+        total = torch.tensor(staged_calls[0], device=device)
+        dist.all_reduce(total)
+        if rank == 0:
+            print(
+                f"[FUSED-ONLY] routed calls={staged_calls[1]} staged={int(total.item())} "
+                f"{'PASS' if not total.item() else 'FAIL'}",
+                flush=True,
+            )
+        if total.item():
+            ctx.failures.append("fused-only")
     if ctx.failures:
         raise AssertionError("FAILED: " + ", ".join(ctx.failures))
     if rank == 0:

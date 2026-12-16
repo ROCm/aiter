@@ -27,6 +27,7 @@ from .mega_moe_config import (
     INDEXED_PAYLOAD_MIN_MTPR,
     LARGE_M_FIT_LAYOUTS,
     LARGE_M_FIT_MIN_MTPR,
+    LARGE_M_MTPRS,
     LARGE_M_ONLY_LAYOUTS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
@@ -46,7 +47,7 @@ from .mega_moe_config import (
     small_m_cu_supported,
     with_large_m_capacity,
 )
-from .mega_moe_stage1 import stage1_output_nbytes
+from .mega_moe_stage1 import stage1_output_buffers, stage1_output_nbytes
 from .mega_moe_stage2_aligned_pair import ALIGNED_PAIR_SCATTER_VEC
 from .quant import per_1x32_mx_quant
 from .v41_shared_expert import v41_shared_enabled
@@ -166,7 +167,9 @@ class MegaMoEV2:
         # routed=True: the caller passes forward(max_tokens=...), so the fused routes this layout supports are
         # built and the plan picks one route per call (see MegaMoEBundlePlan.route_for). Without it the instance
         # holds the staged route only, the memory of a caller that never routes. small_m_mtprs pins the
-        # small-input capacities either way.
+        # small-input capacities either way. On FUSED_ONLY_LAYOUTS (EP8 Kimi-K3) an instance with fused routes
+        # takes no staged route (MegaMoEBundlePlan.fused_only): a call above the large-input capacity runs as
+        # several large-input launches, one without max_tokens as a call of max_tokens=mtpr.
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
         if self.post_gemm2_rmsnorm:
@@ -209,7 +212,9 @@ class MegaMoEV2:
                 combine_wire=combine_wire,
             )
         )
-        # The large-input kernel sends FP8 combine rows only: under "bf16" the calls it would take go staged.
+        # The large-input kernel sends FP8 combine rows only: under "bf16" the calls it would take go staged (on
+        # FUSED_ONLY_LAYOUTS, which take no staged route, build_mega_moe_bundle_plan then raises above the
+        # small-input capacities).
         self.large_m_dropped = large_m and combine_wire == "bf16"
         if self.post_gemm2_rmsnorm and large_m and not self.large_m_dropped:
             # Refuse here: a bucket's config with comb_split / ret_merge fails only at its first call.
@@ -356,9 +361,10 @@ class MegaMoEV2:
         if self.rank == 0:
             plan = self._bundle_plan
             logger.info(
-                "MegaMoEV2 mtpr=%d experts=%d topk=%d: staged route (%s)%s%s",
+                "MegaMoEV2 mtpr=%d experts=%d topk=%d: %s%s%s",
                 self.mtpr, self.experts, self.topk,
-                "fixed-slot" if self._s1_fixed_slot else "compact",
+                "fused routes only (no staged route)" if plan.fused_only
+                else f"staged route ({'fixed-slot' if self._s1_fixed_slot else 'compact'})",
                 f", small-input capacities {plan.small_m_mtprs}" if plan.small_m_mtprs else "",
                 ", large-input route" if plan.large_m else "",
             )
@@ -396,6 +402,7 @@ class MegaMoEV2:
         graph padding), identical on every rank. Without it the route depends on
         the instance capacity alone, never on this rank's own row count.
         """
+        max_tokens = self._call_max_tokens(max_tokens)
         if max_tokens is None:
             # Without the row bound a call keeps main's staged route (fixed-slot or compact).
             return ROUTE_STAGED, self.mtpr
@@ -406,8 +413,62 @@ class MegaMoEV2:
             )
         return self._bundle_plan.route_for(max_tokens, small_m=small_m)
 
+    def _call_max_tokens(self, max_tokens):
+        """The call's max_tokens: on a fused_only plan (no staged route) a call without one is a call of the
+        instance capacity, the bound every rank shares."""
+        if max_tokens is None and self._bundle_plan.fused_only:
+            return self.mtpr
+        return max_tokens
+
     def _small_m_runtime(self, capacity):
         return self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
+
+    def _large_m_step(self, max_tokens):
+        """Rows a rank of each launch of a large-input call: ``max_tokens`` (None: the capacity's config) when
+        the capacity holds it, else, on a fused_only plan, an equal share of ceil(max_tokens / capacity)
+        launches."""
+        capacity = self._large_m.mtpr
+        if max_tokens is None or int(max_tokens) <= capacity:
+            return max_tokens
+        launches = -(-int(max_tokens) // capacity)
+        return -(-int(max_tokens) // launches)
+
+    def _large_m_forward(self, x, wts, topk_ids, *, slice_output, max_tokens, scales=None, stream=None, **norm):
+        """The large-input route of a call (``scales``: of a prequantized ``x``, forward_prequant). Above the
+        capacity (fused_only plans) the call runs as launches of _large_m_step rows a rank: every rank passes
+        the same max_tokens, so every rank runs as many launches with the same configs (a rank whose rows ran
+        out launches with none, as an empty rank does). Each launch's rows are copied out of the route's
+        combine buffer into the call's output, a new tensor of this rank's rows (also under
+        ``slice_output=False``). ``norm``: the post_norm keyword (_large_m_norm)."""
+        runtime = self._large_m
+        step = self._large_m_step(max_tokens)
+        if step is None or step == int(max_tokens):
+            if scales is None:
+                return runtime.forward(x, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens, **norm)
+            return runtime.forward_prequant(
+                x, scales, wts, topk_ids, stream=stream, slice_output=slice_output, max_tokens=max_tokens, **norm
+            )
+        max_tokens = int(max_tokens)
+        rows = int(x.shape[0])
+        if scales is None:
+            rows = check_forward_inputs(
+                x, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim, topk=self.topk, device=self.dev
+            )
+        if not rows <= max_tokens <= self.mtpr:
+            raise ValueError(f"max_tokens={max_tokens} must be in [{rows} (this rank's rows), {self.mtpr}]")
+        out = torch.empty((rows, self.model_dim), dtype=torch.bfloat16, device=self.dev)
+        with torch.cuda.stream(torch_stream(stream)):
+            for start in range(0, max_tokens, step):
+                part = slice(min(start, rows), min(start + step, rows))
+                if scales is None:
+                    routed = runtime.forward(x[part], wts[part], topk_ids[part], max_tokens=step, **norm)
+                else:
+                    routed = runtime.forward_prequant(
+                        x[part], scales[part], wts[part], topk_ids[part], max_tokens=step, **norm
+                    )
+                if part.stop > part.start:
+                    out[part].copy_(routed)
+        return out
 
     def m_tile(self, max_tokens: int | None = None, run_tokens: int | None = None) -> int:
         """Rows of one expert m-tile (the Stage1 sort_block_m) of the config forward(max_tokens=max_tokens)
@@ -415,16 +476,17 @@ class MegaMoEV2:
         instance capacity when both are None).
 
         The route and its config are selected as forward() selects them: the large-input route by
-        ``max_tokens`` (the same on every rank), the small-input and staged routes by this rank's rows;
-        ``max_tokens=None`` keeps forward()'s staged route. Describes forward() only, not forward_prequant().
+        ``max_tokens`` (the same on every rank; each of its launches above the capacity), the small-input and
+        staged routes by this rank's rows; ``max_tokens=None`` keeps forward()'s staged route (on a fused_only
+        plan, a call of the instance capacity). Describes forward() only, not forward_prequant().
         """
-        max_tokens = None if max_tokens is None else int(max_tokens)
+        max_tokens = self._call_max_tokens(None if max_tokens is None else int(max_tokens))
         if run_tokens is None:
             run_tokens = self.mtpr if max_tokens is None else max_tokens
         run_tokens = int(run_tokens)
         route, capacity = self._route(run_tokens, max_tokens)
         if route == ROUTE_LARGE_M:
-            config = self._large_m.launch_config(max_tokens)
+            config = self._large_m.launch_config(self._large_m_step(max_tokens))
         elif route == ROUTE_SMALL_M:
             config = self._small_m_runtime(capacity).launch_config(run_tokens)
         else:
@@ -539,9 +601,11 @@ class MegaMoEV2:
         large-input kernels when this instance built them.
 
         Building an instance never preloads; without this call each kernel loads
-        at its first launch."""
-        self.preload_stage1_bundle()
-        self.preload_stage2_bundle()
+        at its first launch. A fused_only instance (no staged route) loads its
+        fused routes' kernels only."""
+        if not self._bundle_plan.fused_only:
+            self.preload_stage1_bundle()
+            self.preload_stage2_bundle()
         for runtime in self._small_m_runtimes:
             runtime.preload_aot_bundle()
         if self._large_m is not None:
@@ -562,7 +626,8 @@ class MegaMoEV2:
         own combine input, whose rows their combine leaves poisoned
         (bf16_head_tokens). The GEMM1 output is rank-local, so it stays shared,
         sized for each route's output dtype (the fused routes write FP8 for
-        A4W4 too, the staged route packed FP4).
+        A4W4 too, the staged route packed FP4); a fused_only plan's arena leaves
+        the staged route out (_staged_stage1_output).
         """
         self._payload_arena = None
         self._s1_output_arena = None
@@ -576,7 +641,7 @@ class MegaMoEV2:
         self._large_m_shares_payload = any(r == ROUTE_LARGE_M and shared for r, _, _, shared in routes)
         self._small_m_shared = tuple(r for r, _, _, shared in routes if shared and isinstance(r, int))
         self._payload_arena = GroupMajorPayloadArena([c for _, c, _, shared in routes if shared])
-        out_bytes, osd_bytes = self._s1_output_nbytes(routes)
+        out_bytes, osd_bytes = self._s1_output_nbytes(plan, routes)
         self._s1_output_arena = (
             torch.zeros(out_bytes, dtype=torch.uint8, device=self.dev),
             torch.zeros(osd_bytes, dtype=torch.uint8, device=self.dev),
@@ -592,18 +657,26 @@ class MegaMoEV2:
         )
 
     def _fit_large_m(self, large_m_mtpr, w1):
-        """Sizes the plan's large-input route (calls of more rows a rank go staged): ``large_m_mtpr`` (0: none) or,
-        on LARGE_M_FIT_LAYOUTS only, AITER_MEGA_LARGE_M_MTPR caps it (large_m_mtpr_request); without either those
-        layouts fit it to the free device memory (large_m_fit_mtpr). On LARGE_M_FIT_LAYOUTS every rank then takes
-        the minimum over the EP ranks, and a rank whose request is invalid takes part in that exchange before it
-        raises, so its peers raise too. A dry run does no fit and no exchange. Serving stacks size their KV cache
-        from the memory left, so there a fit costs KV-cache capacity: a stack that prefers the KV cache passes a cap.
+        """Sizes the plan's large-input route (calls of more rows a rank go staged, or on a fused_only plan run as
+        several large-input launches): ``large_m_mtpr`` (0: none; not on a fused_only plan) or, on
+        LARGE_M_FIT_LAYOUTS only, AITER_MEGA_LARGE_M_MTPR caps it (large_m_mtpr_request); without either those
+        layouts fit it to the free device memory (large_m_fit_mtpr; a fused_only plan raises when no capacity
+        fits). On LARGE_M_FIT_LAYOUTS every rank then takes the minimum over the EP ranks, and a rank whose request
+        is invalid takes part in that exchange before it raises, so its peers raise too. A dry run does no fit and
+        no exchange. Serving stacks size their KV cache from the memory left, so there a fit costs KV-cache
+        capacity: a stack that prefers the KV cache passes a cap.
         """
         plan = self._bundle_plan
         layout = (self.world_size, self.model_dim, self.inter_dim, self.experts, self.topk)
         exchange = plan.large_m and layout in LARGE_M_FIT_LAYOUTS and not isinstance(w1, _FakeTensor)
         try:
             capacity = large_m_mtpr_request(self.mtpr, large_m_mtpr, layout)
+            if plan.large_m and plan.fused_only and capacity == 0:
+                asked = "large_m_mtpr=0" if large_m_mtpr is not None else "AITER_MEGA_LARGE_M_MTPR=0"
+                raise ValueError(
+                    f"{asked}: this layout takes every call on its fused routes (FUSED_ONLY_LAYOUTS) and keeps its "
+                    f"large-input route; cap it at one of {LARGE_M_MTPRS} instead"
+                )
         except ValueError:
             if exchange:
                 self._ep_values(-1)
@@ -622,21 +695,35 @@ class MegaMoEV2:
                 # Blocks the caching allocator holds unused are free to this instance too.
                 free += torch.cuda.memory_reserved(self.dev) - torch.cuda.memory_allocated(self.dev)
                 capacity = large_m_fit_mtpr(
-                    self.mtpr, free, lambda c: self._route_nbytes(with_large_m_capacity(plan, c))
+                    self.mtpr,
+                    free,
+                    lambda c: self._route_nbytes(with_large_m_capacity(plan, c)),
+                    fused_only=plan.fused_only,
                 )
             values = self._ep_values(capacity)
             if min(values) < 0:
                 raise ValueError(f"large_m_mtpr: rank {values.index(-1)} asked for an invalid large-input capacity")
             capacity = min(values)
             source += f", EP ranks {values}"
+            if plan.fused_only and not capacity:
+                raise ValueError(
+                    f"MegaMoEV2 mtpr={self.mtpr}: no large-input capacity of {LARGE_M_MTPRS} fits the free device "
+                    f"memory of every EP rank ({source}), and this layout takes no staged route "
+                    "(FUSED_ONLY_LAYOUTS): free device memory or build a smaller instance"
+                )
         if capacity is None or capacity == self.mtpr:
             return
         self._bundle_plan = with_large_m_capacity(plan, capacity)
         if self.rank == 0:
             built = f"up to {capacity} rows a rank" if capacity else "not built"
             late = ", compiled at its first call" if 0 < capacity < LARGE_M_FIT_MIN_MTPR else ""
+            larger = (
+                f"larger calls run as ceil(max_tokens / {capacity}) launches"
+                if plan.fused_only
+                else "larger calls go staged"
+            )
             logger.warning(
-                "MegaMoEV2 mtpr=%d: large-input route %s (%s)%s, larger calls go staged", self.mtpr, built, source, late
+                "MegaMoEV2 mtpr=%d: large-input route %s (%s)%s, %s", self.mtpr, built, source, late, larger
             )
 
     def _ep_values(self, value: int) -> list[int]:
@@ -698,8 +785,11 @@ class MegaMoEV2:
                 routes.append((m, SmallMRuntime.payload_capacity(**size), "fp8", SmallMRuntime.ends_all_ranks(**size)))
         return routes
 
-    def _s1_output_nbytes(self, routes):
-        """(GEMM1 output, scale) bytes of the GEMM1-output arena of ``routes``."""
+    def _s1_output_nbytes(self, plan, routes):
+        """(GEMM1 output, scale) bytes of the GEMM1-output arena of ``plan``'s ``routes`` (_route_storage): all of
+        them, or on a fused_only plan, whose calls never take the staged route, its fused routes."""
+        if plan.fused_only:
+            routes = [r for r in routes if r[0] != ROUTE_STAGED]
         return tuple(
             max(sizes)
             for sizes in zip(*(stage1_output_nbytes(c[0], self.inter_dim, dt) for _, c, dt, _ in routes))
@@ -710,7 +800,7 @@ class MegaMoEV2:
         estimate: the GEMM1-output arena and the large-input route's pair order and A-scale staging. The symmetric
         buffers come from the heap mori reserves when shmem starts."""
         routes = self._route_storage(plan)
-        nbytes = sum(self._s1_output_nbytes(routes))
+        nbytes = sum(self._s1_output_nbytes(plan, routes))
         if plan.large_m:
             rows = routes[1][1][0]
             nbytes += 4 * plan.large_m_capacity * self.experts + rows * self.model_dim // 32
@@ -725,7 +815,6 @@ class MegaMoEV2:
             preload_mega_moe_stage1_bundle,
             run_mega_moe_stage1,
             run_mega_moe_stage1_bundle,
-            stage1_output_buffers,
         )
 
         self.sort_block_m = 32
@@ -786,12 +875,9 @@ class MegaMoEV2:
             else self._s1_scale_i32
         )
 
-        self._s1_out, self._s1_osd = stage1_output_buffers(
-            self._s1_nvm, self.inter_dim, self.dev, self._a_dtype, self._s1_output_arena
-        )
-        self._s1_out_kernel = (
-            self._s1_out.view(torch.uint8) if self._a_dtype == "fp4" else self._s1_out
-        )
+        self._s1_out = self._s1_osd = self._s1_out_kernel = None
+        if not self._bundle_plan.fused_only:
+            self._staged_stage1_output()
         if self._a_dtype == "fp4":
             self._s1_quant_x = torch.empty(
                 self.mtpr,
@@ -813,6 +899,21 @@ class MegaMoEV2:
             device=self.dev,
         )
         self._build_v2_disp_table()
+
+    def _staged_stage1_output(self):
+        """The staged route's GEMM1 output and scales, a view of the GEMM1-output arena. A fused_only plan's
+        arena leaves them out (its calls never take the staged route): a staged call pinned there (tests,
+        _forward_route) allocates them at its first launch, outside a CUDA graph capture."""
+        if self._s1_out is None:
+            arena = self._s1_output_arena
+            if self._bundle_plan.fused_only:
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("the first staged call of a fused_only instance cannot be captured")
+                arena = None
+            self._s1_out, self._s1_osd = stage1_output_buffers(
+                self._s1_nvm, self.inter_dim, self.dev, self._a_dtype, arena
+            )
+            self._s1_out_kernel = self._s1_out.view(torch.uint8) if self._a_dtype == "fp4" else self._s1_out
 
     def _allocate_dispatch_workspace(self, op, metadata_blocks):
         total_experts = self.world_size * self.epr
@@ -999,6 +1100,7 @@ class MegaMoEV2:
 
     def preload_stage1_bundle(self):
         """Load every production Stage1/prepare variant without GPU dispatch."""
+        self._staged_stage1_output()
         stream = fx.Stream(torch.cuda.current_stream().cuda_stream)
         for entry in self._bundle_plan.entries:
             config = entry.config.stage1
@@ -1216,6 +1318,7 @@ class MegaMoEV2:
                 )
         if prepared and self._s1_fixed_slot:
             raise ValueError("fixed-slot Stage1 cannot consume compact prepare")
+        self._staged_stage1_output()
         if not prepared:
             self._run_compact_prepare(topk_ids, cur_tok, config, stream)
         op = self._s1_op
@@ -1373,12 +1476,16 @@ class MegaMoEV2:
         ``max_tokens``: rows of this call on its largest EP rank, counting graph
         padding, passed identically on every rank; it selects the route among
         those built (routed=True builds them). None takes the staged route
-        (fixed-slot or compact).
+        (fixed-slot or compact); on a FUSED_ONLY_LAYOUTS instance with fused
+        routes (EP8 Kimi-K3), which takes no staged route, None is the instance
+        capacity, and a max_tokens above the large-input capacity runs as several
+        large-input launches (_large_m_forward).
 
         The output is a view of the route's combine buffer, valid until the next
         call. ``slice_output=False`` returns the whole buffer: as many rows as
         the route's capacity (the instance MTPR, or the small-input capacity the
-        route took), of which rows past this rank's own are undefined.
+        route took), of which rows past this rank's own are undefined. A call run
+        as several large-input launches returns a new tensor of this rank's rows.
 
         ``shared_in`` (a weights.SharedExpertInput, V4.1-Flash's FP8 shared
         expert): the output is ``routed + shared``, bit for bit
@@ -1401,6 +1508,7 @@ class MegaMoEV2:
         )
         if out is not None:
             return out
+        max_tokens = self._call_max_tokens(max_tokens)
         route = self._route(int(x_bf16.shape[0]), max_tokens)
         if shared_in is not None:
             return self._forward_shared(
@@ -1428,7 +1536,13 @@ class MegaMoEV2:
                 runtime = self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
                 if runtime.shared_in_ready(rows, shared_in):
                     return runtime.forward(x_bf16, wts, topk_ids, slice_output=slice_output, shared_in=shared_in)
-            elif fused and kind == ROUTE_LARGE_M and slice_output and self._large_m.shared_in_ready(rows, shared_in):
+            elif (
+                fused
+                and kind == ROUTE_LARGE_M
+                and slice_output
+                and (max_tokens is None or max_tokens <= capacity)
+                and self._large_m.shared_in_ready(rows, shared_in)
+            ):
                 return self._large_m.forward(
                     x_bf16, wts, topk_ids, slice_output=True, max_tokens=max_tokens, shared_in=shared_in
                 )
@@ -1473,7 +1587,7 @@ class MegaMoEV2:
         (the current stream) and check their inputs themselves."""
         route, capacity = route
         if route == ROUTE_LARGE_M:
-            return self._large_m.forward(
+            return self._large_m_forward(
                 x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens,
                 **self._large_m_norm(post_norm),
             )
@@ -1538,7 +1652,10 @@ class MegaMoEV2:
         The small-input route takes bf16 input only, so this entry plans among the
         staged and large-input routes: for a max_tokens the small-input route would
         serve, forward() and forward_prequant() take different routes (and every
-        rank must use the same entry for a call).
+        rank must use the same entry for a call). On a FUSED_ONLY_LAYOUTS instance
+        (no staged route) every call takes the large-input route, in several
+        launches above its capacity as forward(); without the large-input route
+        (a capacity of at most the layout's small-input one) it raises.
         """
         post_norm = self._post_norm(post_gemm2_rms_weight, post_gemm2_rms_eps)
         out = self._moev2(
@@ -1550,13 +1667,14 @@ class MegaMoEV2:
         run_tokens = int(x_q.shape[0])
         if run_tokens > self.mtpr:
             raise ValueError(f"run_tokens={run_tokens} > max_tok_per_rank={self.mtpr}")
+        max_tokens = self._call_max_tokens(max_tokens)
         route, _ = self._route(run_tokens, max_tokens, small_m=False)
         if route == ROUTE_LARGE_M:
-            return self._large_m.forward_prequant(
+            return self._large_m_forward(
                 x_q,
-                scales,
                 wts,
                 topk_ids,
+                scales=scales,
                 stream=stream,
                 slice_output=slice_output,
                 max_tokens=max_tokens,
@@ -1684,6 +1802,7 @@ class MegaMoEV2:
 
     def _fused_stage2_call(self, launcher, config, stream, *, runtime_pair_skip, scatter_vec):
         """Invoke one normal Stage2 variant through its shared ABI."""
+        self._staged_stage1_output()
         op = self._s1_op
         workspace = self._s1_dispatch_workspace
         stage2 = config.stage2
@@ -1745,6 +1864,7 @@ class MegaMoEV2:
 
     def _aligned_pair_stage2_call(self, launcher, config: MegaMoEConfig, stream):
         """Invoke the aligned-pair Stage2 kernel through its shared ABI."""
+        self._staged_stage1_output()
         stage2 = config.stage2
         invariants = self._g2_invariants_by_quant[config.p2p_quant]
         workspace = self._s1_dispatch_workspace

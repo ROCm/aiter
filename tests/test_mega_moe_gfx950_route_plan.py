@@ -1836,7 +1836,9 @@ def test_routed_calls_never_stage(layout, quant):
     """On a fused layout every call of a routed instance (both fused routes built) at a power-of-two capacity up to
     32768 that passes max_tokens takes a fused route: the small-input route up to 512 rows a rank, the large-input
     route for the rest, launching a config its runtime builds. Without the small-input route (prequantized input, or
-    a part without 256 CUs) the large-input route takes every call from capacity 1024; below it such a call stages.
+    a part without 256 CUs) the large-input route takes every call from capacity 1024; below it such a call stages,
+    except where the instance has the small-input route on a FUSED_ONLY_LAYOUTS layout (EP8 Kimi-K3): there a
+    prequantized call, which no fused route takes, raises.
     """
     shape = _ROUTED_LAYOUTS[layout]
     for log2 in range(16):
@@ -1863,15 +1865,19 @@ def test_routed_calls_never_stage(layout, quant):
                     max(max_tokens, LARGE_M_MIN_TOKENS), FUSED_TOKEN_BUCKETS
                 )
                 assert bucket in built, (mtpr, max_tokens)
-            for other in (
-                plan.route_for(max_tokens, small_m=False),
-                no_small.route_for(max_tokens),
-            ):
-                assert other == (
-                    (ROUTE_LARGE_M, mtpr)
-                    if mtpr in LARGE_M_MTPRS
-                    else (ROUTE_STAGED, mtpr)
-                ), (mtpr, max_tokens)
+            expected = (
+                (ROUTE_LARGE_M, mtpr) if mtpr in LARGE_M_MTPRS else (ROUTE_STAGED, mtpr)
+            )
+            assert no_small.route_for(max_tokens) == expected, (mtpr, max_tokens)
+            if plan.fused_only and mtpr not in LARGE_M_MTPRS:
+                with pytest.raises(ValueError, match="no fused route"):
+                    plan.route_for(max_tokens, small_m=False)
+            else:
+                assert plan.route_for(max_tokens, small_m=False) == expected, (
+                    mtpr,
+                    max_tokens,
+                )
+        assert plan.fused_only == (layout == "kimi_k3_ep8")
 
 
 @pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)
@@ -2712,23 +2718,33 @@ def _k3_route_nbytes(capacity):
         (9 << 30, (), 32768),  # 8 GiB of route buffers and the 1 GiB margin fit
         ((9 << 30) - 1, (), 16384),  # one byte less: the largest capacity that fits
         (64 << 30, (32768, 8192), 8192),  # another rank fits less: the minimum
-        (5 << 29, (), 0),  # 4096 would fit, below the floor: no large-input route
-        (1 << 30, (), 0),  # none fits
+        (
+            5 << 29,
+            (),
+            4096,
+        ),  # none from the floor fits: the largest below it (no staged route on K3)
+        ((1 << 30) + (1 << 28), (), 1024),
+        (1 << 30, (), 0),  # none fits: raises
     ),
 )
 def test_kimi_k3_large_m_fit(free, peers, capacity):
     """On LARGE_M_FIT_LAYOUTS (EP8 Kimi-K3) the large-input route takes the largest capacity from
     LARGE_M_FIT_MIN_MTPR whose buffers fit the free memory of every EP rank with LARGE_M_FIT_MARGIN to spare (the EP
-    minimum); the plan sends larger calls staged.
+    minimum), else, as K3 takes no staged route (FUSED_ONLY_LAYOUTS), the largest smaller one; when none fits every
+    rank raises after the exchange. The plan runs larger calls as several large-input launches.
     """
     moe = _fit_instance(_k3_route_nbytes, peers)
+    if not capacity:
+        with pytest.raises(ValueError, match="no large-input capacity"):
+            _fit(moe, free=free)
+        assert moe.exchanged == [0]
+        return
     assert _fit(moe, free=free) == capacity
     plan = moe._bundle_plan
     assert moe.exchanged == [capacity if not peers else 32768]
-    if capacity:
-        assert plan.route_for(capacity) == (ROUTE_LARGE_M, capacity)
-    if capacity < 32768:
-        assert plan.route_for(32768) == (ROUTE_STAGED, 32768)
+    assert plan.fused_only
+    for max_tokens in {513, capacity, min(capacity + 1, 32768), 32768}:
+        assert plan.route_for(max_tokens) == (ROUTE_LARGE_M, capacity), max_tokens
 
 
 _V4_PRO_FIT = {"model_dim": 7168, "experts": 384, "topk": 6}
@@ -2737,16 +2753,18 @@ _V4_PRO_FIT = {"model_dim": 7168, "experts": 384, "topk": 6}
 @pytest.mark.parametrize(
     "layout, cap, env, mtpr, peers, capacity, exchanged",
     (
-        # EP8 Kimi-K3: large_m_mtpr pins the capacity (0: none; below the fit's floor too), before the variable.
-        ({}, 0, "", 32768, (), 0, [0]),
+        # EP8 Kimi-K3: large_m_mtpr pins the capacity (below the fit's floor too), before the variable; 0 (no
+        # large-input route, as no staged route takes its calls) raises after the exchange (-1).
+        ({}, 0, "", 32768, (), ValueError, [-1]),
         ({}, 4096, "", 32768, (), 4096, [4096]),
         ({}, 32768, "8192", 32768, (), 32768, [32768]),
         ({}, 32768, "", 32768, (16384,), 16384, [32768]),  # a peer asked for less
-        # Else AITER_MEGA_LARGE_M_MTPR (0: none; at most the instance capacity), else the fit (nothing is free).
+        # Else AITER_MEGA_LARGE_M_MTPR (0 raises; at most the instance capacity), else the fit (nothing is free:
+        # raises after the exchange).
         ({}, None, "16384", 32768, (), 16384, [16384]),
-        ({}, None, "0", 32768, (), 0, [0]),
+        ({}, None, "0", 32768, (), ValueError, [-1]),
         ({}, None, "32768", 8192, (), 8192, [8192]),
-        ({}, None, " ", 32768, (), 0, [0]),
+        ({}, None, " ", 32768, (), ValueError, [0]),
         # Elsewhere the variable is ignored and nothing is fitted or exchanged.
         (_V4_PRO_FIT, None, "16384", 32768, (), 32768, []),
         (_V4_PRO_FIT, None, "0", 32768, (), 32768, []),
@@ -2758,7 +2776,13 @@ def test_large_m_caps(layout, cap, env, mtpr, peers, capacity, exchanged):
     """large_m_mtpr caps the large-input route; on LARGE_M_FIT_LAYOUTS AITER_MEGA_LARGE_M_MTPR does too, and every
     rank exchanges its capacity and takes the minimum."""
     moe = _fit_instance(_k3_route_nbytes, peers, mtpr=mtpr, **layout)
-    assert _fit(moe, cap, free=0, env=env) == capacity
+    if capacity is ValueError:
+        with pytest.raises(
+            ValueError, match="large_m_mtpr|LARGE_M_MTPR|no large-input"
+        ):
+            _fit(moe, cap, free=0, env=env)
+    else:
+        assert _fit(moe, cap, free=0, env=env) == capacity
     assert moe.exchanged == exchanged
 
 
@@ -2811,9 +2835,10 @@ def _large_m_kernel_keys(runtime):
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 def test_kimi_k3_large_m_cap_instance(quant):
     """A routed MTPR 32768 EP8 Kimi-K3 instance capped at 16384 or 8192 (built offline, as the AOT replay does,
-    which itself keeps the instance capacity) builds the large-input runtime of the cap and its GEMM1-output arena,
-    whose kernels are those of an instance of that capacity (which the AOT profile builds), and sends calls of more
-    rows a rank to the staged route."""
+    which itself keeps the instance capacity) builds the large-input runtime of the cap and its GEMM1-output arena
+    (sized for the fused routes only: no staged GEMM1 output), whose kernels are those of an instance of that
+    capacity (which the AOT profile builds), and runs calls of more rows a rank as several large-input launches of
+    an equal share each (never the staged route)."""
     import torch
 
     from aiter.aot.flydsl import mega_moe as aot
@@ -2851,25 +2876,32 @@ def test_kimi_k3_large_m_cap_instance(quant):
         assert full._route_nbytes(moe._bundle_plan) < full._route_nbytes(
             full._bundle_plan
         )
-        assert (moe._s1_output_arena[0].numel() < full._s1_output_arena[0].numel()) == (
-            quant == "a4w4"
-        )
-        for max_tokens in (512, 513, cap, cap + 1, 32768):
+        assert moe._s1_output_arena[0].numel() < full._s1_output_arena[0].numel()
+        assert moe._s1_out is None and moe._bundle_plan.fused_only
+        for max_tokens in (512, 513, cap, cap + 1, 32768, None):
             route = moe._route(1, max_tokens)
-            if max_tokens <= 512:
+            if max_tokens is not None and max_tokens <= 512:
                 assert route == full._route(1, max_tokens) == (ROUTE_SMALL_M, 512)
-            elif max_tokens <= cap:
-                assert route == (ROUTE_LARGE_M, cap)
             else:
-                assert route == (ROUTE_STAGED, 32768)
+                assert route == (ROUTE_LARGE_M, cap)
+        assert full._route(1, None) == (ROUTE_LARGE_M, 32768)
+        assert moe._large_m_step(cap) == cap
+        assert moe._large_m_step(cap + 1) == cap // 2 + 1
+        assert moe._large_m_step(32768) == cap
+        assert moe._large_m_step(None) is None
+        # m_tile: the config of each (equal) launch.
+        assert (
+            moe.m_tile(32768, 1) == moe._large_m.launch_config(cap).stage1.sort_block_m
+        )
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 def test_route_nbytes_matches_the_dry_run(quant):
     """_route_nbytes, the fit's estimate, against the device storages an EP8 Kimi-K3 instance holds (built offline,
     counted as aiter.moev2 instance_need counts them; its symmetric buffers come from the MORI heap), at MTPR 16384
-    without the large-input route and at each capacity a fit gives: the estimate leaves out a small part of the
-    instance and next to nothing of the route's increment, well inside LARGE_M_FIT_MARGIN.
+    with the smallest large-input capacity (K3 keeps the route: FUSED_ONLY_LAYOUTS) and at each capacity a fit gives
+    from LARGE_M_FIT_MIN_MTPR: the estimate leaves out a small part of the instance and next to nothing of the
+    route's increment, well inside LARGE_M_FIT_MARGIN.
     """
     import torch
 
@@ -2881,7 +2913,7 @@ def test_route_nbytes_matches_the_dry_run(quant):
     job = {"experts_per_rank": 112, "model_dim": 3584, "inter_dim": 3072}
     device = torch.device("cuda", 0)
     held, estimate = {}, {}
-    for cap in (0, 8192, 16384):
+    for cap in (1024, 8192, 16384):
         spec = seg.MegaV2Spec(
             world_size=8,
             model_dim=3584,
@@ -2906,9 +2938,9 @@ def test_route_nbytes_matches_the_dry_run(quant):
                 n for key, n in seg._held_storages(mega).items() if key not in skip
             )
             estimate[cap] = mega._route_nbytes(mega._bundle_plan)
-        assert mega._bundle_plan.large_m == bool(cap)
+        assert mega._bundle_plan.large_m_capacity == cap
     for cap, nbytes in held.items():
         assert 0 <= nbytes - estimate[cap] <= LARGE_M_FIT_MARGIN // 8, cap
     for cap in (8192, 16384):
-        increment = held[cap] - held[0]
-        assert 0 <= increment - (estimate[cap] - estimate[0]) <= 16 << 20, cap
+        increment = held[cap] - held[1024]
+        assert 0 <= increment - (estimate[cap] - estimate[1024]) <= 16 << 20, cap
