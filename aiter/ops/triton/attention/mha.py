@@ -632,7 +632,7 @@ def _flash_attn_forward(
     window_size_right: int,
     bias: torch.Tensor | None,
     alibi_slopes: torch.Tensor | None,
-    return_lse: bool,  # Not used
+    return_lse: bool,
     return_softmax: bool,
     max_seqlen_q: int,
     max_seqlen_k: int,
@@ -646,7 +646,12 @@ def _flash_attn_forward(
     out_dtype: torch.dtype | None = None,
     implementation: Literal["default", "dao_ai"] | None = None,
 ) -> tuple[
-    torch.Tensor, torch.Tensor, torch.Tensor | None, int, int, torch.Tensor | None
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    int,
+    int,
+    torch.Tensor | None,
 ]:
 
     implementation = _resolve_implementation(implementation)
@@ -671,7 +676,6 @@ def _flash_attn_forward(
         raise ValueError(
             f"out_dtype must be float32, bfloat16 or float16, got {out_dtype}"
         )
-    o = torch.zeros((q.shape[:-1] + v.shape[-1:]), dtype=out_dtype, device=q.device)
     if is_varlen:
         # Layout is thd.
         # q and k are [total_tokens, num_head, head_dim_qk].
@@ -685,7 +689,6 @@ def _flash_attn_forward(
         q_strides = (0, q.stride(1), q.stride(0), q.stride(2))
         k_strides = (0, k.stride(1), k.stride(0), k.stride(2))
         v_strides = (0, v.stride(1), v.stride(0), v.stride(2))
-        o_strides = (0, o.stride(1), o.stride(0), o.stride(2))
     else:
         # Layout is bshd.
         # q and k are [batch, seq_len, num_head, head_dim_qk].
@@ -695,7 +698,6 @@ def _flash_attn_forward(
         q_strides = (q.stride(0), q.stride(2), q.stride(1), q.stride(3))
         k_strides = (k.stride(0), k.stride(2), k.stride(1), k.stride(3))
         v_strides = (v.stride(0), v.stride(2), v.stride(1), v.stride(3))
-        o_strides = (o.stride(0), o.stride(2), o.stride(1), o.stride(3))
 
     qk_head_dim = q.shape[-1]
     v_head_dim = v.shape[-1]
@@ -716,9 +718,57 @@ def _flash_attn_forward(
         sink is not None and sink.dim() == 1 and sink.shape[0] == num_q_heads
     ), "Sink must be 1D and have one element per query head."
 
+    enable_dropout = dropout_p > 0.0
+    dense_inference = (
+        not is_varlen
+        and q.shape == k.shape == v.shape
+        and sliding_window == 0
+        and alibi_slopes is None
+        and sink is None
+        and not return_softmax
+        and not any(tensor.requires_grad for tensor in (q, k, v))
+    )
+    if implementation == "default" and config is None:
+        config = _get_config(
+            enable_dropout,
+            q.dtype,
+            has_pe=pe_head_dim > 0,
+            head_dim_v=v_head_dim,
+            causal=bool(causal),
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            batch_heads=batch * num_q_heads,
+        )
+
+    can_skip_lse = (
+        implementation == "default"
+        and dense_inference
+        and q.dtype == k.dtype == v.dtype == out_dtype == torch.float16
+        and q.shape[-1] == 64
+        and max_seqlen_q == max_seqlen_k == q.shape[1]
+        and not causal
+        and dropout_p == 0
+        and not return_lse
+    )
+    # Consume the host option without changing the cached launch parameters.
+    mode = None
+    if config is not None and "INFERENCE_MODE" in config:
+        config = config.copy()
+        mode = config.pop("INFERENCE_MODE")
+    skip_lse = can_skip_lse and mode in ("omit_lse", "omit_lse_int32")
+    # Dense noncausal self-attention stores every output element.
+    allocate = torch.empty if skip_lse else torch.zeros
+    o = allocate((q.shape[:-1] + v.shape[-1:]), dtype=out_dtype, device=q.device)
+    if is_varlen:
+        o_strides = (0, o.stride(1), o.stride(0), o.stride(2))
+    else:
+        o_strides = (o.stride(0), o.stride(2), o.stride(1), o.stride(3))
+
     # softmax_lse [batch, num_q_heads, seqlen_q]. Varlen: [total_q, num_q_heads], and
     # FA2's [num_q_heads, total_q] for dao_ai.
-    if is_varlen and implementation == "dao_ai":
+    if skip_lse:
+        softmax_lse = None
+    elif is_varlen and implementation == "dao_ai":
         softmax_lse = torch.zeros(
             (num_q_heads, q.shape[0]), device=q.device, dtype=torch.float32
         )
@@ -738,7 +788,6 @@ def _flash_attn_forward(
         stride_lse_z, stride_lse_h, stride_lse_m = softmax_lse.stride()
 
     # exp_scores [batch, num_q_heads, seqlen_q, seqlen_k]
-    enable_dropout = dropout_p > 0.0
     rng_state = None
     if enable_dropout and implementation != "dao_ai":
         # Make the seeds on the CPU. A GPU tensor would sync the device in .item().
@@ -821,20 +870,8 @@ def _flash_attn_forward(
                 sd_mask=s_dmask,
             )
     else:
-        if config is None:
-            config = _get_config(
-                enable_dropout,
-                q.dtype,
-                has_pe=pe_head_dim > 0,
-                head_dim_v=v_head_dim,
-                causal=bool(causal),
-                max_seqlen_q=max_seqlen_q,
-                max_seqlen_k=max_seqlen_k,
-                batch_heads=batch * num_q_heads,
-            )
-
         use_int64_strides = _USE_INT64_STRIDES
-        if (
+        if (use_int64_strides and skip_lse and mode == "omit_lse_int32") or (
             use_int64_strides
             and get_arch() == "gfx950"
             and q.dtype == torch.bfloat16
@@ -1325,6 +1362,11 @@ def flash_attn_func(
             backend="gluon". Leaving these arguments unset keeps the existing behavior.
         p_scale: keyword-only softmax-probability scale for the block-scale
             path. Defaults to 1.0. It is only used when the block scales are set.
+        config: optional Triton launch parameters. For dense FP16 D64 non-causal
+            inference, INFERENCE_MODE="omit_lse" skips the output clear and
+            unrequested log-sum-exp. "omit_lse_int32" also uses 32-bit offsets
+            when the padded address range fits. Both require equal Q/K/V shapes,
+            no dropout, window, bias, sink or gradient, and return_lse=False.
     Return:
         out: (batch_size, seqlen, nheads, headdim).
         softmax_lse [optional, if return_lse=True]: (batch_size, nheads, seqlen). The
