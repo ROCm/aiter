@@ -649,7 +649,8 @@ def _slow_decay_inputs(T, H, seed=0, dev=device):
     slow = torch.rand(H, K, **f32) < 0.5
     q = torch.randn(1, T, H, K, device=dev, dtype=dtype)
     k = torch.randn(1, T, H, K, device=dev, dtype=dtype)
-    k = k * torch.where(slow, 0.03, 1.0).to(dtype)
+    key_scale = torch.where(slow, torch.tensor(0.03, **f32), torch.tensor(1.0, **f32))
+    k = k * key_scale.to(dtype)
     v = torch.randn(1, T, H, V, device=dev, dtype=dtype)
     g = torch.randn(1, T, H, K, device=dev, dtype=dtype) * 0.3
     beta = torch.randn(1, T, H, **f32)
