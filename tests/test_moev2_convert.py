@@ -10,6 +10,7 @@ base call as the legacy row does, except that a 1-stage row's stage 2 (a blank c
 import csv
 import json
 import math
+import os
 import pathlib
 import re
 import subprocess
@@ -407,12 +408,17 @@ def test_a_row_whose_cells_do_not_come_back_is_held_as_its_cells(tmp_path):
 
 
 def test_the_committed_converted_tables_are_the_shipped_ones():
+    # The checkout's tables, whichever aiter this process imported (CI: the wheel).
+    path = os.pathsep.join(
+        filter(None, (str(_HERE.parent), os.environ.get("PYTHONPATH")))
+    )
     proc = subprocess.run(
         [sys.executable, str(_HERE / "moe_dispatch" / "convert_tables.py"), "--check"],
         cwd=_HERE.parent,
         capture_output=True,
         text=True,
         check=False,
+        env={**os.environ, "PYTHONPATH": path},
     )
     assert proc.returncode == 0, (
         "the converted tuned tables under aiter/configs/moev2/ are out of date with "

@@ -1101,6 +1101,10 @@ def _template(monkeypatch, comm):
         if entry is not None:
             shipped[m] = host._config(entry, shape.kernel_shape(), m, comm)
     monkeypatch.setattr(host, "get_gpu_model", lambda: "mi355x")
+    # The winner table is read as on an MI355X, with or without the runtime (mori)
+    # here; `arch_sim` misses `host`'s `get_cu_num` when it is imported later.
+    monkeypatch.setattr(host, "is_flydsl_comm_fused_moe_available", lambda: True)
+    monkeypatch.setattr(host, "get_cu_num", lambda: 256)
     monkeypatch.setenv("AITER_BF16_FP8_MOE_BOUND", "0")  # as comm_fused runs
     weights = engine_mod.MoeWeights(
         torch.empty(384, 768, 3584, dtype=dtypes.fp4x2, device="meta"),
