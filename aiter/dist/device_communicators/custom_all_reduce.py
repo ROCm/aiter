@@ -1408,6 +1408,7 @@ class CustomAllreduce:
         # Lamport fused AR + RMSNorm size cap and plain all-reduce's; 0 until
         # their inbox is set up.
         self._lamport_max_bytes = 0
+        self._flydsl_gather = None
         self._lamport_ar_max_bytes = 0
         self._use_vmm = _use_vmm  # transport dimension (arch + ROCm version)
         self._use_symm_mem = _use_symm_mem  # torch.symm_mem transport (mori backend)
@@ -2193,10 +2194,31 @@ class CustomAllreduce:
         _COARSE_GRAIN = 2 * 1024 * 1024
         size = ops.lamport_ar_rms_buffer_size_gfx1250(world_size, max_bytes)
         size = (size + _COARSE_GRAIN - 1) // _COARSE_GRAIN * _COARSE_GRAIN
-        ptrs = self._alloc_lamport_inbox(world_size, size)
+        gather_bytes = 0
+        if rms_max and os.getenv("AITER_FLYDSL_PEER_GATHER") == "1":
+            gather_bytes = (rms_max + 128 + _COARSE_GRAIN - 1) // _COARSE_GRAIN * _COARSE_GRAIN
+        ptrs = self._alloc_lamport_inbox(world_size, size + gather_bytes)
         if ptrs is None:
             return
         ops.init_lamport_ar_rms_gfx1250(self._ptr, ptrs, max_bytes)
+        if gather_bytes:
+            from .vmm_allocator import load_hip_runtime
+
+            addresses = [int(pointer) + size for pointer in ptrs]
+            runtime = load_hip_runtime()
+            with torch.cuda.device(self.device):
+                stream = torch.cuda.current_stream(self.device)
+                status = runtime.hipMemsetAsync(
+                    ctypes.c_void_p(addresses[self.rank]), 0, 128,
+                    ctypes.c_void_p(stream.cuda_stream),
+                )
+                if status:
+                    raise RuntimeError(f"Cannot initialize gather flags: {status}")
+                self._flydsl_gather = (
+                    torch.tensor(addresses, device=self.device, dtype=torch.int64),
+                    torch.zeros(1, device=self.device, dtype=torch.int64),
+                )
+                stream.synchronize()
         # every rank's 0xff memset must land before any rank's first push
         dist.barrier(group=self.group)
         self._lamport_max_bytes = rms_max
@@ -2892,6 +2914,30 @@ class CustomAllreduce:
             out = torch.empty(
                 self._allgather_out_shape(inp, dim), dtype=inp.dtype, device=inp.device
             )
+        if self._flydsl_gather is not None:
+            from aiter.ops.flydsl.kernels.peer_gather import build_peer_gather
+            from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+
+            if not self.should_lamport_ag(inp, dim) or inp.device != self.device:
+                raise ValueError("Invalid peer gather input")
+            if (out.device != inp.device or out.dtype != inp.dtype or not out.is_contiguous()
+                    or out.shape != self._allgather_out_shape(inp, dim)):
+                raise ValueError("Invalid peer gather output")
+            with torch.cuda.device(self.device):
+                source = inp.flatten()
+                if source.data_ptr() % 4:
+                    source = source.clone()
+                target = out if out.data_ptr() % 4 == 0 else torch.empty_like(out)
+                words = source.view(torch.int32)
+                width = words.numel() if dim == 0 else inp.shape[-1] * inp.element_size() // 4
+                _run_compiled(
+                    build_peer_gather(self.device.index, self.rank, self.world_size),
+                    words, *self._flydsl_gather, target.flatten().view(torch.int32),
+                    words.numel(), width, current_stream_arg(self.device),
+                )
+                if target is not out:
+                    out.copy_(target)
+            return out
         pool = self._pool["input"]
         ops.all_gather_lamport_gfx1250(
             self._ptr, inp, out, dim, pool.data_ptr, pool.max_size
