@@ -8,6 +8,14 @@ arch and dtype: gfx950 fp8 to ``kernels/fmha_gfx950``, gfx1250 bf16/f16 to the
 m32x8 prefill kernel, anything else ``None`` so the caller falls through to
 CK/Triton.
 
+``flydsl_mha_varlen_fwd`` serves ``flash_attn_varlen_func`` on gfx950 for the
+forward-only bf16/f16 calls that would otherwise reach CK
+(``kernels/varlen_fwd_gfx950.py``), and returns ``None`` for the rest;
+``flydsl_flash_attn_varlen_fwd`` hands it every gfx950 bf16/f16 call.
+
+``flydsl_mha_fwd`` handles dense gfx950 bf16/fp16 inference at the CK
+fallback in ``_flash_attn_forward``, after the native, OPUS and ASM paths.
+
 ``flydsl_mha_batch_prefill`` serves ``mha_batch_prefill_func`` on gfx950 for the
 bf16/f16 and fp8 per-tensor linear-KV configurations that would otherwise reach CK
 (``kernels/batch_prefill_gfx950.py``), and returns ``None`` for the rest.
@@ -75,6 +83,8 @@ __all__ = [
     "flydsl_flash_attn_varlen_bwd",
     "flydsl_flash_attn_varlen_fwd",
     "flydsl_mha_batch_prefill",
+    "flydsl_mha_fwd",
+    "flydsl_mha_varlen_fwd",
 ]
 
 _FP8_DTYPES = (torch.float8_e4m3fn,)
@@ -690,6 +700,7 @@ def flydsl_flash_attn_varlen_fwd(
     q_descale=None,
     k_descale=None,
     v_descale=None,
+    logits_soft_cap: float = 0.0,
 ):
     """FlyDSL MHA forward, varlen THD layout.
 
@@ -699,6 +710,34 @@ def flydsl_flash_attn_varlen_fwd(
     from ...jit.utils.chip_info import get_gfx_runtime
 
     gfxip = get_gfx_runtime()
+    if gfxip == "gfx950" and q.dtype in _VARLEN_GFX950_DTYPES:
+        return flydsl_mha_varlen_fwd(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            dropout_p=dropout_p,
+            logits_soft_cap=logits_soft_cap,
+            window_size=window_size,
+            bias=bias,
+            alibi_slopes=alibi_slopes,
+            return_lse=return_lse,
+            return_attn_probs=return_attn_probs,
+            block_table=block_table,
+            out=out,
+            sink_ptr=sink,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+        )
+    # The kernels below take neither a soft cap nor sink tokens.
+    if logits_soft_cap != 0.0 or (len(window_size) > 2 and window_size[2] != 0):
+        return None
     if gfxip == "gfx950":
         if (
             q.dtype is torch.float8_e4m3fn
@@ -1213,6 +1252,383 @@ def flydsl_mha_batch_prefill(
         specialization_key=q.device.index,
     )
     return res
+
+
+_VARLEN_GFX950_DTYPES = (torch.bfloat16, torch.float16)
+
+
+def flydsl_mha_varlen_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    *,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    dropout_p: float = 0.0,
+    logits_soft_cap: float = 0.0,
+    window_size=(-1, -1, 0),
+    bias=None,
+    alibi_slopes=None,
+    return_lse: bool = False,
+    return_attn_probs: bool = False,
+    block_table=None,
+    out: torch.Tensor | None = None,
+    sink_ptr: torch.Tensor | None = None,
+    q_descale=None,
+    k_descale=None,
+    v_descale=None,
+):
+    """gfx950 FlyDSL path of ``flash_attn_varlen_func`` for the forward-only bf16 / fp16
+    calls that would otherwise reach CK's ``mha_varlen_fwd``.
+
+    Serves packed Q ``[total_q, Hq, D]`` and K/V ``[total_k, Hk, D]`` of one dtype, head
+    dim a multiple of 16 from 32 to 256 with ``hd_v == hd_q``, GQA / MQA, causal
+    (bottom-right), sliding windows, a learned sink (``sink_ptr``), the tanh
+    ``logits_soft_cap`` and ``return_lse``. Returns the output (and the ``[Hq, total_q]``
+    natural-log LSE with ``return_lse``), or None so the caller keeps its dispatch: for
+    any other option, for the bf16 calls another kernel serves (ASM v3 at head dim 128
+    and at head dim 256 MHA, mha_v4 at head dim 256 self-attention, OPUS at head dim
+    64 / 128 under ``AITER_ENABLE_FMHA_OPUS``), for sink tokens (``window_size[2]``)
+    under a left window, which the kernel does not implement, and for a soft cap on
+    128-row tiles, which CK runs faster. Never raises on an unsupported configuration.
+    ``AITER_DISABLE_FLYDSL_VARLEN=1`` always returns None.
+    """
+    if int(os.environ.get("AITER_DISABLE_FLYDSL_VARLEN", "0")):
+        return None
+    from ...jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx950":
+        return None
+    # Options the kernel does not implement fall through rather than being dropped.
+    # CK applies only a cap > 0, as tanh unless it was built with
+    # CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT=1 (softsign).
+    softcap = float(logits_soft_cap) if logits_soft_cap > 0.0 else 0.0
+    if (
+        dropout_p > 0.0
+        or (
+            softcap
+            and int(os.environ.get("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "0"))
+        )
+        or bias is not None
+        or alibi_slopes is not None
+        or return_attn_probs
+        or block_table is not None
+        or any(d is not None for d in (q_descale, k_descale, v_descale))
+    ):
+        return None
+    if (
+        q.dtype not in _VARLEN_GFX950_DTYPES
+        or k.dtype != q.dtype
+        or v.dtype != q.dtype
+        or not q.is_cuda
+        or k.device != q.device
+        or v.device != q.device
+    ):
+        return None
+    if q.dim() != 3 or k.dim() != 3 or k.shape != v.shape:
+        return None
+    total_q, num_heads, head_dim = q.shape
+    num_kv_heads = k.size(1)
+    if head_dim % 16 or not 32 <= head_dim <= 256 or k.size(-1) != head_dim:
+        return None
+    if num_heads == 0 or num_kv_heads == 0 or num_heads % num_kv_heads:
+        return None
+    if softmax_scale is None:
+        softmax_scale = head_dim**-0.5
+    # The scale folds into the exp2 argument after the row max, which needs it positive.
+    if not 0.0 < softmax_scale < float("inf"):
+        return None
+    # 16-byte Q/K/V loads and LDS DMA; i32 strides.
+    if any(t.stride(-1) != 1 or t.data_ptr() % 16 for t in (q, k, v)):
+        return None
+    qkv_strides = q.stride()[:2] + k.stride()[:2] + v.stride()[:2]
+    if any(s % (16 // q.element_size()) or s > _INT32_MAX for s in qkv_strides):
+        return None
+    if out is not None and (
+        out.shape != q.shape
+        or out.dtype != q.dtype
+        or out.device != q.device
+        or out.stride(-1) != 1
+        or out.data_ptr() % 8
+        # 8-byte O stores.
+        or any(s % 4 or s > _INT32_MAX for s in out.stride()[:2])
+    ):
+        return None
+    if any(
+        t.dtype != torch.int32
+        or t.dim() != 1
+        or not t.is_contiguous()
+        or t.device != q.device
+        for t in (cu_seqlens_q, cu_seqlens_k)
+    ):
+        return None
+    batch = cu_seqlens_q.numel() - 1
+    if batch < 0 or cu_seqlens_k.numel() != batch + 1 or max_seqlen_q <= 0:
+        return None
+    if sink_ptr is not None:
+        if sink_ptr.shape != (num_heads,) or sink_ptr.device != q.device:
+            return None
+        sink_ptr = sink_ptr.to(torch.float32).contiguous()
+
+    # The window as _flash_attn_varlen_forward reads it: a side or a sink count of at
+    # least max_seqlen_k is none.
+    left, right = int(window_size[0]), int(window_size[1])
+    sink_size = int(window_size[2]) if len(window_size) > 2 else 0
+    left = -1 if left >= max_seqlen_k else left
+    right = -1 if right >= max_seqlen_k else right
+    sink_size = 0 if sink_size >= max_seqlen_k else sink_size
+    # bf16 calls that _flash_attn_varlen_forward sends to another kernel than CK stay
+    # there. Its conditions (can_impl_fmha_fwd_bf16_opus_varlen, can_impl_fmha_v4_thd,
+    # can_impl_fmha_v3_fwd) are mirrored here, a little wider where a narrower test
+    # would only move calls between those kernels and CK.
+    if q.dtype == torch.bfloat16:
+        if head_dim in (64, 128) and int(os.environ.get("AITER_ENABLE_FMHA_OPUS", "0")):
+            return None
+        plain = (
+            not (left > 0 or right > 0)
+            and sink_size == 0
+            and sink_ptr is None
+            and not softcap
+        )
+        if plain and head_dim == 128:
+            return None
+        if (
+            plain
+            and head_dim == 256
+            and (
+                num_heads == num_kv_heads
+                or (
+                    os.environ.get("AITER_FMHA_V4_THD", "1") != "0"
+                    and left == -1
+                    and right in (-1, 0)
+                    and max_seqlen_q == max_seqlen_k
+                    and cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr()
+                )
+            )
+        ):
+            return None
+
+    # CK's mask: with one query row per sequence causal sees every key, causal bounds
+    # the right side at 0, and sink tokens exist only left of a left bound.
+    left = max(left, -1)
+    right = max(right, -1)
+    if max_seqlen_q == 1:
+        causal = False
+    if causal:
+        right = 0
+    masked = causal or left >= 0 or right >= 0
+    if left < 0:
+        sink_size = 0
+    # The kernel has no sink tokens. CK skips the key tiles between them and the window,
+    # and a kernel that walks those tiles was 1.4x (seqlen 1024) to 12x (8192) slower.
+    if sink_size > 0:
+        return None
+    # 128-row tiles (32x32x16 MFMA) halve the LDS reads per FLOP, but along a mask edge
+    # they compute more masked-out scores than two 64-row tiles: masked calls take them
+    # only when a row sees 512+ keys on average. Above head dim 128 they are not a
+    # consistent win. 128-key tiles halve the barriers per key and pay off only at head
+    # dim 128 (~4%); with 64-row tiles they are far slower.
+    span = left + right + 1 if left >= 0 and right >= 0 else max_seqlen_k // 2
+    block_m = 128 if head_dim <= 128 and (not masked or span >= 512) else 64
+    block_n = 128 if block_m == 128 and head_dim == 128 else 64
+    # The kernel's tanh costs more than CK's. On 64-row tiles the kernel still wins
+    # (0.2x to 1.0x of CK's time); on 128-row tiles it is 1.02x to 1.7x slower.
+    if softcap and block_m == 128:
+        return None
+
+    if out is None:
+        out = q.new_empty((total_q, num_heads, head_dim))
+    lse = q.new_empty((num_heads, total_q), dtype=torch.float32) if return_lse else None
+    res = (out, lse) if return_lse else out
+    if total_q == 0 or batch == 0:
+        return res
+    if max_seqlen_k <= 0:
+        # As CK: no key at all gives O = 0 and LSE = +inf.
+        out.zero_()
+        if return_lse:
+            lse.fill_(float("inf"))
+        return res
+    # Imported here, not at module level, so a FlyDSL API change that breaks this
+    # kernel does not also break importing the other FlyDSL attention paths.
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+    from .kernels.varlen_fwd_gfx950 import build_varlen_fwd
+
+    exe = build_varlen_fwd(
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        q.dtype,
+        float(softmax_scale),
+        bool(masked),
+        softcap,
+        sink_ptr is not None,
+        bool(return_lse),
+        block_m,
+        block_n,
+    )
+    # Unread pointers (the LSE without return_lse, the sink without sink_ptr) take any
+    # pointer.
+    _run_compiled(
+        exe,
+        ptr_arg(q),
+        ptr_arg(k),
+        ptr_arg(v),
+        ptr_arg(out),
+        ptr_arg(lse if return_lse else out),
+        ptr_arg(cu_seqlens_q),
+        ptr_arg(cu_seqlens_k),
+        ptr_arg(sink_ptr if sink_ptr is not None else out),
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        v.stride(0),
+        v.stride(1),
+        out.stride(0),
+        out.stride(1),
+        lse.stride(0) if return_lse else 0,
+        left,
+        right,
+        (max_seqlen_q + block_m - 1) // block_m,
+        batch,
+        current_stream_arg(q.device),
+        # Every tensor goes in as a raw pointer and the build is keyed by its constexprs;
+        # only the device is left for the compiled handle.
+        specialization_key=q.device.index,
+    )
+    return res
+
+
+def flydsl_mha_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    dropout_p: float,
+    softmax_scale: float,
+    causal: bool,
+    return_lse: bool,
+    return_attn_probs: bool,
+):
+    """Dense BSHD inference on gfx950, or None to keep the CK path.
+
+    The caller excludes gradient requests, bias, sinks, windows and
+    variable-length metadata. The dropout bytes follow CK's uint8 keep
+    threshold, but the Philox counters are private to this forward kernel.
+    """
+    from ...jit.utils.chip_info import get_gfx_runtime
+
+    if (
+        get_gfx_runtime() != "gfx950"
+        or os.getenv("AITER_DISABLE_FLYDSL_MHA_FWD") == "1"
+    ):
+        return None
+    if not q.is_cuda or q.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    if torch.is_tensor(softmax_scale) or torch.is_tensor(dropout_p):
+        return None
+    if not 0 <= dropout_p < 1 or not math.isfinite(softmax_scale):
+        return None
+    # Vector loads require 16-byte alignment and int32 element strides.
+    for x in (q, k, v):
+        if (
+            x.ndim != 4
+            or x.device != q.device
+            or x.dtype != q.dtype
+            or x.stride(-1) != 1
+            or x.data_ptr() % 16
+            or any(s % 8 or s > _INT32_MAX for s in x.stride()[:-1])
+        ):
+            return None
+    b, sq, h, d = q.shape
+    _, sk, hk, _ = k.shape
+    if (
+        not 0 < b < 65536
+        or not 0 < h < 65536
+        or not hk
+        or h % hk
+        or k.shape != (b, sk, hk, d)
+        or k.shape != v.shape
+        or not 16 <= d <= 256
+        or d % 8
+    ):
+        return None
+    # The grid is (Hq, query tiles, B). Only the token bounds and
+    # strides use int32. All products contributing to offsets use int64.
+    if sq <= 32:
+        bm, bn, waves = 32, 64, 2
+    elif sq > 128 and 32 <= d <= 192:
+        bm, bn, waves = 128, (128 if d <= 128 else 64), 4
+    else:
+        bm, bn, waves = 64, 64, 4
+    tiles = (sq + bm - 1) // bm
+    if tiles >= 65536 or sq + sk > _INT32_MAX - 256:
+        return None
+
+    out = q.new_empty(q.shape)
+    lse = q.new_empty((b, h, sq) if return_lse else (0,), dtype=torch.float32)
+    store_rand = return_attn_probs and dropout_p > 0
+    rand = (
+        q.new_empty((b, h, sq, sk), dtype=torch.uint8)
+        if store_rand
+        else q.new_empty((0,))
+    )
+    if store_rand and causal:
+        # Whole future tiles are skipped, including their random-byte stores.
+        rand.zero_()
+    if not sk:
+        out.zero_()
+        lse.fill_(float("inf"))
+    elif sq:
+        from .kernels.fmha_dense_gfx950 import build_dense_fwd
+        from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+
+        # Generate a fresh Philox key on device. This advances the Torch RNG
+        # on graph replay without allocating the quadratic mask for normal calls.
+        seed = q.new_empty((1,), dtype=torch.int64).random_() if dropout_p else out
+        exe = build_dense_fwd(
+            h,
+            hk,
+            d,
+            q.dtype,
+            float(softmax_scale),
+            causal,
+            return_lse,
+            bm,
+            bn,
+            waves,
+            sk % bn == 0,
+            float(dropout_p),
+            store_rand,
+            q.device.index,
+        )
+        with torch.cuda.device(q.device):
+            _run_compiled(
+                exe,
+                ptr_arg(q),
+                ptr_arg(k),
+                ptr_arg(v),
+                ptr_arg(out),
+                ptr_arg(lse if return_lse else out),
+                ptr_arg(seed),
+                ptr_arg(rand if store_rand else out),
+                sq,
+                sk,
+                q.stride(0),
+                k.stride(0),
+                v.stride(0),
+                *q.stride()[1:3],
+                *k.stride()[1:3],
+                *v.stride()[1:3],
+                tiles,
+                b,
+                current_stream_arg(q.device),
+            )
+    return out, lse, rand, None
 
 
 def flydsl_flash_attn_batch_fwd(

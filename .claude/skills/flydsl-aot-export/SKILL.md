@@ -15,7 +15,7 @@ allowed-tools: Read Edit Bash Grep Glob
 # FlyDSL AOT cache: converting a launch to export_to_c
 
 How to move a `_run_compiled(launcher, ...)` launch onto
-`aiter/ops/flydsl/aot_cache.py`, and how to check the result. The design, the
+`aiter/aot/flydsl/aot_cache.py`, and how to check the result. The design, the
 invalidation rules and the validated cases are in `docs/flydsl_aot_cache.md`;
 read its §4.1 (keys), §4.2 (invalidation) and §6 (adopting) before a
 non-trivial conversion. This file is the procedure and the checks.
@@ -192,7 +192,7 @@ Two more rules that are not about the key:
 
 - **A launch builds the entry it misses**, so its next process hits, unless
   a declared source no longer has the contents the process
-  imported (`aiter/ops/flydsl/source_snapshot.py`), was imported again with
+  imported (`aiter/aot/flydsl/source_snapshot.py`), was imported again with
   other contents or before it could be hashed, a declared variable changed
   since, the cache directory cannot be written, or
   `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`: it then traces on the
