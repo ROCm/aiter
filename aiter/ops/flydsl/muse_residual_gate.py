@@ -15,8 +15,8 @@ from .kernels.muse_residual_gate import (
     _VMEM_BLOCK_SIZE,
     _VMEM_BLOCK_SIZE_GFX950,
     _VMEM_ROWS_PER_BLOCK_GFX950,
-    _VMEM_WAVES_PER_ROW_GFX950,
     _VMEM_WAVE_SIZE_GFX950,
+    _VMEM_WAVES_PER_ROW_GFX950,
     _launch_tdm,
     _launch_vmem,
 )
@@ -152,6 +152,11 @@ def flydsl_muse_residual_gate_rmsnorm(
                 streaming,
                 gpu_stream,
                 gfx950_tiled,
-                specialization_key=(*specialization, block_size, streaming, gfx950_tiled),
+                specialization_key=(
+                    *specialization,
+                    block_size,
+                    streaming,
+                    gfx950_tiled,
+                ),
             )
     return residual, normalized

@@ -167,7 +167,9 @@ def _muse_post_expert_combine_vmem_staged(
             fx.barrier()
         acc = fx.Vector.from_elements([fx.Float32(0.0)] * output_vector, fx.Float32)
         for expert in fx.range_constexpr(_TOP_K):
-            val = fx.ptr_load(shared + expert * half_width + col, out_type).to(fx.Float32)
+            val = fx.ptr_load(shared + expert * half_width + col, out_type).to(
+                fx.Float32
+            )
             acc = acc + val * coeffs[expert]
         fx.ptr_store(
             acc.to(fx.BFloat16).ir_value(), destination + half * half_width + col

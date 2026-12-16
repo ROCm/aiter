@@ -89,7 +89,11 @@ def flydsl_muse_post_expert_combine(
             use_staged_vmem,
             # Token counts share a launcher within each dispatch configuration.
             specialization_key=(
-                slots.device.index, eps, wave_size, use_tdm, use_staged_vmem
+                slots.device.index,
+                eps,
+                wave_size,
+                use_tdm,
+                use_staged_vmem,
             ),
         )
     return out
