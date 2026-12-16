@@ -51,6 +51,7 @@ in a few microseconds, and a wave that the GEMMs keep from starting can read the
 block's colour after that first wave has stored the next one. Such a wave works
 a round ahead and the group hangs. The colour store must wait for every wave of
 the block; without that, this has hung within 13k calls in every run so far.
+It runs under ``--full`` only.
 
 ``--extended`` adds what production does not run: spot checks of pinned
 configurations no shipped rung uses, at each world size run, and the spot-check
@@ -3234,8 +3235,10 @@ def test_one_shot_allreduce_late_rank(tp, calls):
     except (RuntimeError, multiprocessing.TimeoutError) as e:
         ranks = None
         fails = [
-            (f"hang: {e or 'timed out'}; a wave of an 8-wave block most likely read "
-            "the colour after thread 0 had stored the next one")
+            (
+                f"hang: {e or 'timed out'}; a wave of an 8-wave block most likely read "
+                "the colour after thread 0 had stored the next one"
+            )
         ]
     _check(f"tp={tp} late rank", fails)
     return {"gfx": ARCH, "hung": ranks is None}
@@ -3438,6 +3441,8 @@ def _verify(args, tps, dts, configs, given, link) -> None:
             "flydsl one-shot allreduce zero bytes",
             [test_one_shot_allreduce_zero_bytes(tp, "ar") for tp in tps],
         )
+    # The stress test runs tens of thousands of calls per world size: --full only.
+    if ladder and given is None and args.full:
         _summarize(
             "flydsl one-shot allreduce late rank",
             [test_one_shot_allreduce_late_rank(tp, LATE_RANK_CALLS) for tp in tps],
