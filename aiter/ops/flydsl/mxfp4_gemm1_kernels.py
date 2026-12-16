@@ -3,12 +3,21 @@
 
 
 import functools
+import os
 
 import torch
 
 from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl import moe_kernels as _moe_kernels
 from aiter.ops.flydsl.mxfp4_kname import MXFP4_G1_VARIANTS
+
+# SiTUv2 with beta 4 on FP4 activations (A4W4) runs the shared-exponential
+# epilogue (act "situv2f"), at every token count: 3 transcendentals per output
+# instead of 6, small numeric change, checked on Kimi-K3.1 A4W4 only (A8W4 keeps
+# situv2). AITER_MOE_SITUV2_FAST=0, read at import, keeps the situv2 epilogue:
+# a rollback switch, to be removed with that path once a release has run with
+# situv2f.
+_SITUV2_FAST = os.environ.get("AITER_MOE_SITUV2_FAST", "1") == "1"
 
 
 @aot_factory("mxfp4_moe_gemm1")
@@ -87,6 +96,13 @@ def _assert_supported(
     native_scale_layout=False,
     k_wave=1,
 ):
+    # situv2f is situv2 at beta 4 with the shared-exponential epilogue.
+    if act == "situv2f":
+        if situ_beta != 4.0:
+            raise NotImplementedError(
+                f"situv2f needs situ_beta == 4, got {situ_beta!r}"
+            )
+        act = "situv2"
     if a_dtype not in MXFP4_G1_VARIANTS:
         raise NotImplementedError(
             f"flydsl mxfp4 gemm1 requires a_dtype in {tuple(MXFP4_G1_VARIANTS)}, "
@@ -256,6 +272,13 @@ def flydsl_mxfp4_gemm1(
     ``cumsum_tensor`` (one BM block per route) and zeroes ``moe_buf``.
     """
     unsorted = topk_weights is not None
+    if (
+        _SITUV2_FAST
+        and act == "situv2"
+        and float(situ_beta) == 4.0
+        and a_dtype == "fp4"
+    ):
+        act = "situv2f"
     _assert_supported(
         D_HIDDEN=D_HIDDEN,
         D_INTER=D_INTER,

@@ -11,6 +11,7 @@ from aiter.ops.flydsl.kernels import buffer_ops
 from . import dpp_utils
 from .act import sigmoid_batch, sigmoid_f32, tanh_f32
 from .act import silu_mul_batch as _silu_mul_batch
+from .kernels_common import LOG2E
 from .layout_utils import crd2idx
 
 kStages = 2
@@ -289,6 +290,40 @@ def _situ_mul_batch(gate_values, up_values, beta=1.0, linear_beta=1.0):
     ]
 
 
+def _situ_fast_mul_batch(gate_values, up_values, beta=4.0, linear_beta=1.0):
+    # One-reciprocal SiTUv2 at beta == 4: sigmoid's exp(-|g|) is the square of
+    # tanh(g/4)'s exp(-|g|/2), so 2 exp2 + 1 rcp per output, the denominator in
+    # [1, 8]. Not bitwise equal to _situ_mul_batch (rounding order).
+    assert float(beta) == 4.0, beta
+    scale_f32 = fx.Float32(4.0 * float(linear_beta))
+    neg_half_log2e = fx.Float32(-0.5 * LOG2E)
+    neg_two_log2e_lbeta = fx.Float32(-2.0 * LOG2E / float(linear_beta))
+    zero = fx.Float32(0.0)
+    one = fx.Float32(1.0)
+    sign_mask = fx.Int32(-0x80000000)
+    t_gates = [
+        fx.exp2(_fabs_f32(gate) * neg_half_log2e, fastmath="afn")
+        for gate in gate_values
+    ]
+    t_ups = [
+        fx.exp2(_fabs_f32(up) * neg_two_log2e_lbeta, fastmath="afn") for up in up_values
+    ]
+    e_gates = [tg * tg for tg in t_gates]
+    rcps = [
+        fx.Float32(fx.rocdl.rcp(T.f32, _raw((one + tg) * (one + tu) * (one + eg))))
+        for tg, tu, eg in zip(t_gates, t_ups, e_gates, strict=True)
+    ]
+    out = []
+    for gate, up, tg, tu, eg, rcp_val in zip(
+        gate_values, up_values, t_gates, t_ups, e_gates, rcps, strict=True
+    ):
+        sig_num = (gate >= zero).select(one, eg)
+        mag = (scale_f32 * sig_num) * (one - tg) * (one - tu) * rcp_val
+        sign_xor = (gate.bitcast(fx.Int32) ^ up.bitcast(fx.Int32)) & sign_mask
+        out.append((mag.bitcast(fx.Int32) ^ sign_xor).bitcast(fx.Float32))
+    return out
+
+
 def _activation_mul_batch(
     gate_values,
     up_values,
@@ -301,6 +336,13 @@ def _activation_mul_batch(
     if act == "swiglu":
         return _swiglu_mul_batch(
             gate_values, up_values, limit=swiglu_limit, alpha_first=swiglu_alpha_first
+        )
+    if act == "situv2f":
+        return _situ_fast_mul_batch(
+            gate_values,
+            up_values,
+            beta=situ_beta,
+            linear_beta=situ_linear_beta,
         )
     if act == "situv2":
         return _situ_mul_batch(
