@@ -29,9 +29,9 @@ Design:
   * V stays row-major in LDS; a V^T operand is 4 ds_read_b64_tr_b8;
   * the grid is (head, q tile, batch) with the kv head fastest and the last q tile
     first: an XCD has few kv heads in its L2 and the longest workgroups start first;
-  * online softmax in base 2. The key tiles that every row of the workgroup sees
-    whole run first, with no mask; the tiles on a mask edge run after them, with a
-    mask test for each score.
+  * online softmax in base 2. The key tiles on a mask edge run first, with a mask
+    test for each score. The tiles that every row of the workgroup sees whole run
+    after them with no mask, and the address of a K / V chunk is one multiply-add.
 """
 
 import functools
@@ -334,43 +334,61 @@ def build_fp8_pertensor_fwd(
                 all_hi = kv_len
             tile_lo = kv_lo // BLOCK_N
             tile_hi = (kv_hi + BLOCK_N - 1) // BLOCK_N
-            # Key tiles [whole_lo, whole_hi) are inside those keys and need no mask. They
-            # run first; the tiles on a mask edge (before them, then after them) run last.
+            # Key tiles [whole_lo, whole_hi) are inside those keys and need no mask. The
+            # tiles on a mask edge (before them, then after them) run first.
             whole_lo = imin(imax((all_lo + BLOCK_N - 1) // BLOCK_N, tile_lo), tile_hi)
             whole_hi = imax(imin(all_hi // BLOCK_N, tile_hi), whole_lo)
             n_tiles = tile_hi - tile_lo
             n_whole = whole_hi - whole_lo
+            n_edge = n_tiles - n_whole
             n_before = whole_lo - tile_lo
 
-            def tile_at(step):
-                """Key tile of a step of the two loops."""
-                j = step - n_whole
-                edge = fx.Int32(
-                    (j < n_before).select(tile_lo + j, whole_hi + j - n_before)
+            def edge_tile(step):
+                """Key tile of a step of the loop over the tiles on a mask edge."""
+                return fx.Int32(
+                    (step < n_before).select(tile_lo + step, whole_hi + step - n_before)
                 )
-                return fx.Int32((step < n_whole).select(whole_lo + step, edge))
 
-            def issue_kv(lds_buf, base, strides, kv0, chunks, period, dim, loads):
-                """Async DMA of one K or V tile to LDS. A row after kv_len repeats the last
-                key: finite data, which the mask and P = 0 discard."""
+            def kv_chunks(base, strides, chunks, period, dim, loads):
+                """The DMA chunks of a thread for one K or V tile: for each, the row of the
+                tile and the address of the chunk in that row of key tile 0."""
                 s_batch, s_tok, s_head = strides
-                row_off = batch64 * fx.Int64(s_batch) + kv_head64 * fx.Int64(s_head)
+                seq = (
+                    base
+                    + batch64 * fx.Int64(s_batch)
+                    + kv_head64 * fx.Int64(s_head)
+                    + fx.Int64(k_beg) * fx.Int64(s_tok)
+                )
+                out = []
                 for i in range_constexpr(loads):
                     c = tid + i * THREADS
                     r = c // chunks
-                    key = imax(imin(kv0 + r, kv_len - 1), fx.Int32(0))
                     slot = c % chunks
                     if const_expr(period > 1):
                         slot = slot ^ swz(r % period, period)
                     col = slot * VEC
                     if const_expr(dim % VEC != 0):
                         col = imin(col, fx.Int32(dim - VEC))
-                    off = (
-                        row_off
-                        + fx.Int64(k_beg + key) * fx.Int64(s_tok)
-                        + fx.Int64(col)
+                    # A chunk after the tile (the last thread loads) repeats its last row.
+                    r = imin(r, fx.Int32(BLOCK_N - 1))
+                    out.append((r, seq + fx.Int64(col) + fx.Int64(r) * fx.Int64(s_tok)))
+                return s_tok, out
+
+            def issue_kv(lds_buf, plan, kv0, whole):
+                """Async DMA of one K or V tile to LDS. On a whole tile every key exists.
+                Else a row after kv_len repeats the last key: finite data, which the mask
+                and P = 0 discard."""
+                s_tok, chunks = plan
+                for i in range_constexpr(len(chunks)):
+                    r, row_addr = chunks[i]
+                    if const_expr(whole):
+                        key = kv0
+                    else:
+                        key = imax(imin(kv0 + r, kv_len - 1), fx.Int32(0)) - r
+                    addr = row_addr + fx.Int64(key) * fx.Int64(s_tok)
+                    src = fx.make_view(
+                        gptr(addr, fx.Int64(0), fp8, 1), fx.make_layout(VEC, 1)
                     )
-                    src = fx.make_view(gptr(base, off, fp8, 1), fx.make_layout(VEC, 1))
                     dst = fx.make_view(
                         lds_buf + fx.Int32((wave_u * WAVE + i * THREADS) * VEC),
                         fx.make_layout(VEC, 1),
@@ -380,13 +398,12 @@ def build_fp8_pertensor_fwd(
                 # wait_asyncmark(n) waits for all the groups but the last n.
                 rocdl.asyncmark()
 
-            def issue_k(kv0):
-                strides = (k_s_batch, k_s_tok, k_s_head)
-                issue_kv(k_lds, k_base, strides, kv0, K_CHUNKS, K_SWZ, D, K_LOADS)
-
-            def issue_v(kv0):
-                strides = (v_s_batch, v_s_tok, v_s_head)
-                issue_kv(v_lds, v_base, strides, kv0, V_CHUNKS, V_SWZ, DV, V_LOADS)
+            k_plan = kv_chunks(
+                k_base, (k_s_batch, k_s_tok, k_s_head), K_CHUNKS, K_SWZ, D, K_LOADS
+            )
+            v_plan = kv_chunks(
+                v_base, (v_s_batch, v_s_tok, v_s_head), V_CHUNKS, V_SWZ, DV, V_LOADS
+            )
 
             def wave_barrier():
                 # Raw s_barrier: gpu.barrier waits vmcnt(0) first, which also waits for the
@@ -418,7 +435,9 @@ def build_fp8_pertensor_fwd(
                 * load_f32(fx.Int64(ptrtoint(QDescale)), 0)
                 * load_f32(fx.Int64(ptrtoint(KDescale)), 0)
             )
-            c_scale = scale * fx.Float32(LOG2E)
+            c_scale4 = Vec.from_elements(
+                [scale * fx.Float32(LOG2E)], fx.Float32
+            ).broadcast_to(4)
             c_shift = fx.Float32(float(P_SHIFT))
             sh16 = fx.Int32(16)
             sh32 = fx.Int32(32)
@@ -436,23 +455,23 @@ def build_fp8_pertensor_fwd(
 
             # No key tile (kv_len can be 0): nothing to load, the loops do not run.
             if n_tiles > 0:
-                issue_k(tile_at(fx.Int32(0)) * BLOCK_N)
+                first = fx.Int32((n_edge > 0).select(edge_tile(fx.Int32(0)), whole_lo))
+                issue_kv(k_lds, k_plan, first * BLOCK_N, False)
 
-            def tile_step(state, step, with_mask):
+            def tile_step(state, kv0, kv_next, with_mask):
+                """One key tile. ``with_mask`` is False on a whole tile, whose next tile
+                (``kv_next``) is whole too."""
                 m_old = fx.Float32(state[0])
                 l_old = fx.Float32(state[1])
                 o_acc = [Vec(state[2 + i]) for i in range_constexpr(DV_TILES)]
-                step = fx.Int32(step)
-                kv0 = tile_at(step) * BLOCK_N
-                # The last step loads its K again: no branch around the prefetch.
-                kv_next = tile_at(imin(step + 1, n_tiles - 1)) * BLOCK_N
 
                 # K(t) is in LDS for every wave, and every wave is done with V(t - 1).
                 rocdl.wait_asyncmark(0)
                 wave_barrier()
-                issue_v(kv0)
+                issue_kv(v_lds, v_plan, kv0, not with_mask)
 
                 # S^T tile j: the lane holds keys kv0 + j * 16 + g * 4 + [0..3] of q_row.
+                # The 4 scores stay one vector, in the registers of the MFMA result.
                 x = []
                 for j in range_constexpr(N_TILES):
                     s = zero4
@@ -464,44 +483,62 @@ def build_fp8_pertensor_fwd(
                             ]
                         )
                         s = mfma(k_a, q_frag[ks], s)
-                    for i in range_constexpr(4):
-                        if const_expr(SOFT_CAP):
-                            z = fx.Float32(logits_soft_cap) * fx.tanh(
+                    if const_expr(SOFT_CAP):
+                        z = [
+                            fx.Float32(logits_soft_cap * LOG2E)
+                            * fx.tanh(
                                 s[i] * (scale * fx.Float32(1.0 / logits_soft_cap))
                             )
-                            xl = z * fx.Float32(LOG2E)
-                        else:
-                            xl = s[i] * c_scale
-                        if const_expr(with_mask):
+                            for i in range_constexpr(4)
+                        ]
+                        xv = Vec.from_elements(z, fx.Float32)
+                    else:
+                        xv = s * c_scale4
+                    if const_expr(with_mask):
+                        xl = []
+                        for i in range_constexpr(4):
                             key = kv0 + g * 4 + (j * 16 + i)
                             if const_expr(masked):
                                 vis = (key >= x_start) & (key < x_end)
                             else:
                                 vis = key < kv_len
-                            xl = vis.select(xl, neg_inf)
-                        x.append(fx.Float32(xl))
+                            xl.append(fx.Float32(vis.select(xv[i], neg_inf)))
+                        xv = Vec.from_elements(xl, fx.Float32)
+                    x.append(xv)
 
                 # Every wave is done with K(t): K(t + 1) lands during the softmax and PV.
                 wave_barrier()
-                issue_k(kv_next)
+                issue_kv(k_lds, k_plan, kv_next, not with_mask)
 
-                row_max = x[0]
-                for i in range_constexpr(len(x) - 1):
-                    row_max = row_max.maximumf(x[i + 1])
+                max4 = x[0]
+                for j in range_constexpr(N_TILES - 1):
+                    max4 = max4.maximumf(x[j + 1])
+                row_max = max4[0].maximumf(max4[1]).maximumf(max4[2].maximumf(max4[3]))
                 row_max = row_max.maximumf(row_max.shuffle_xor(sh16, width))
                 row_max = row_max.maximumf(row_max.shuffle_xor(sh32, width))
                 m_new = m_old.maximumf(row_max)
-                m_use = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
+                if const_expr(with_mask):
+                    # Every score of the row so far can be masked.
+                    m_use = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
+                else:
+                    m_use = m_new
                 alpha = fx.Float32(fx.exp2(m_old - m_use, fastmath="afn"))
 
-                m_p = m_use - c_shift
-                p = [fx.Float32(fx.exp2(xi - m_p, fastmath="afn")) for xi in x]
-                l_new = l_old * alpha
-                for pi in p:
-                    l_new = l_new + pi
+                m_p4 = Vec.from_elements([m_use - c_shift], fx.Float32).broadcast_to(4)
+                p = [Vec(fx.exp2(xv - m_p4, fastmath="afn")) for xv in x]
+                # Row sum by pairs: 2-float adds and no chain of 32 adds.
+                sums = p
+                while const_expr(len(sums) > 1):
+                    sums = [
+                        sums[i] + sums[i + 1] for i in range_constexpr(0, len(sums), 2)
+                    ]
+                sum4 = sums[0]
+                l_new = l_old * alpha + ((sum4[0] + sum4[1]) + (sum4[2] + sum4[3]))
                 alpha4 = Vec.from_elements([alpha], fx.Float32).broadcast_to(4)
 
-                p_b = Vec.from_elements(p, fx.Float32).to(fp8)
+                p_b = Vec.from_elements(
+                    [pv[i] for pv in p for i in range_constexpr(4)], fx.Float32
+                ).to(fp8)
 
                 # V(t) is in LDS for every wave; K(t + 1) can still be in flight.
                 rocdl.wait_asyncmark(1)
@@ -519,11 +556,24 @@ def build_fp8_pertensor_fwd(
                 return [m_new, l_new] + o_acc
 
             init = [m_init, l_init] + [zero4 for _ in range_constexpr(DV_TILES)]
-            for step, state in range(fx.Int32(0), n_whole, fx.Int32(1), init=init):
-                mid = yield tile_step(state, step, False)
-            init_edge = [mid[i] for i in range_constexpr(len(init))]
-            for step, state in range(n_whole, n_tiles, fx.Int32(1), init=init_edge):
-                results = yield tile_step(state, step, True)
+            for step, state in range(fx.Int32(0), n_edge, fx.Int32(1), init=init):
+                step = fx.Int32(step)
+                # The K of the next step: the next edge tile, then the first whole tile.
+                # With no tile after it, the last step loads its K again: no branch.
+                after = fx.Int32((n_whole > 0).select(whole_lo, edge_tile(step)))
+                nxt = fx.Int32((step + 1 < n_edge).select(edge_tile(step + 1), after))
+                mid = yield tile_step(
+                    state, edge_tile(step) * BLOCK_N, nxt * BLOCK_N, True
+                )
+            init_whole = [mid[i] for i in range_constexpr(len(init))]
+            for step, state in range(
+                fx.Int32(0), n_whole, fx.Int32(1), init=init_whole
+            ):
+                step = fx.Int32(step)
+                nxt = whole_lo + imin(step + 1, n_whole - 1)
+                results = yield tile_step(
+                    state, (whole_lo + step) * BLOCK_N, nxt * BLOCK_N, False
+                )
 
             # The K load that the last step issued is still in flight.
             rocdl.wait_asyncmark(0)
