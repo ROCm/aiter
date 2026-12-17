@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import contextlib
 import os
 import sys
 import threading
 from abc import ABC, abstractmethod
-from functools import lru_cache
+from functools import cache, lru_cache
 from itertools import product
 
 import flydsl.compiler as flyc
@@ -323,6 +324,27 @@ def current_raw_stream(device=None) -> int:
     if _get_current_raw_stream is None:
         return torch.cuda.current_stream(index).cuda_stream
     return _get_current_raw_stream(index)
+
+
+@cache
+def _device_arch(index: int) -> str:
+    from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
+
+    return get_gfx_runtime_for_device(torch.device("cuda", index))
+
+
+def device_arch(device: torch.device) -> str:
+    """Runtime arch of ``device``, cached per device index (one property query each)."""
+    index = device.index
+    return _device_arch(torch.cuda.current_device() if index is None else index)
+
+
+def on_device(device: torch.device):
+    """``torch.cuda.device(device)``, or a no-op when it is already current."""
+    index = device.index
+    if index is None or index == torch.cuda.current_device():
+        return contextlib.nullcontext()
+    return torch.cuda.device(device)
 
 
 def current_stream_arg(device=None):
