@@ -64,6 +64,7 @@ def compile_pa_decode_ps_reduce(
     query_map: bool = False,
     quant_dtype: str | None = None,
     store_output: bool = True,
+    query_offsets: bool = False,
 ):
     """Build PA decode's partitioned-softmax reducer.
 
@@ -100,7 +101,9 @@ def compile_pa_decode_ps_reduce(
     ``query_map`` builds ``launch_varlen``, which takes an int32 [batch, 4] map
     of (first output row, table row, valid queries, unused) per sequence:
     query q of a sequence is output row first + q, and rows q >= valid are not
-    stored. ``stride_output_bs`` is then unused.
+    stored. ``stride_output_bs`` is then unused. With ``query_offsets`` the
+    map is instead int32 [batch + 1] query offsets (``cu_seqlens_q``):
+    sequence b's valid queries are output rows [map[b], map[b + 1]).
 
     ``quant_dtype="mxfp8"`` (gfx1250) also writes the MXFP8 output
     (``pa_decode.op_mxfp8``) of the rows it reduces, from the values it stores,
@@ -153,6 +156,8 @@ def compile_pa_decode_ps_reduce(
         raise ValueError("store_output=False requires quant_dtype")
     if query_map and quant_mx:
         raise NotImplementedError("query_map does not take the MXFP8 output")
+    if query_offsets and not query_map:
+        raise ValueError("query_offsets requires query_map")
 
     output_dtype = _FX_ELEM[output_dtype_str]
     logits_dtype = _FX_ELEM[logits_dtype_str]
@@ -225,7 +230,7 @@ def compile_pa_decode_ps_reduce(
     if num_xcds:
         kernel_name += f"_xcd{num_xcds}"
     if query_map:
-        kernel_name += "_qmap"
+        kernel_name += "_qcu" if query_offsets else "_qmap"
     if quant_mx:
         kernel_name += "_mxfp8" if store_output else "_mxfp8only"
     out_bytes = output_dtype.width // 8
@@ -297,8 +302,12 @@ def compile_pa_decode_ps_reduce(
         query_idx = udiv_const(row_idx, query_group_size)
         if fx.const_expr(query_map):
             qmap = fx.recast_iter(fx.Int32, query_map_ptr)
-            first_row = fx.Int32(qmap[batch_idx * 4])
-            valid_rows = fx.Int32(qmap[batch_idx * 4 + 2])
+            if fx.const_expr(query_offsets):
+                first_row = fx.Int32(qmap[batch_idx])
+                valid_rows = fx.Int32(qmap[batch_idx + 1]) - first_row
+            else:
+                first_row = fx.Int32(qmap[batch_idx * 4])
+                valid_rows = fx.Int32(qmap[batch_idx * 4 + 2])
             row_elem = (
                 (first_row + query_idx) * stride_output_len
                 + kv_head_idx * stride_output_kv_head
@@ -1190,6 +1199,7 @@ def pa_decode_ps_reduce_launcher(
     parallel_groups: int = 1,
     num_xcds: int = 0,
     query_map: bool = False,
+    query_offsets: bool = False,
 ):
     """The launch ``compile_pa_decode_ps_reduce`` builds for these arguments:
     its varlen launch (which takes the query map) when ``query_map``. The AOT
@@ -1207,5 +1217,6 @@ def pa_decode_ps_reduce_launcher(
         parallel_groups=parallel_groups,
         num_xcds=num_xcds,
         query_map=query_map,
+        query_offsets=query_offsets,
     )
     return compiled["launch_varlen" if query_map else "launch"]

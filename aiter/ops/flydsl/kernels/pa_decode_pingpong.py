@@ -12,9 +12,8 @@ SIMD work on the same rows. Each wave keeps its own online softmax, P stays in
 registers (the QK accumulator layout is PV's B operand), and the token slots
 merge through LDS at the end, into the shared reducer's partial layout or, for
 window and direct-output launches, into normalized output.
-Query lengths that do not fill the last row block pad it. Uniform padded rows
-are computed but never stored; varlen padded queries repeat the last valid one
-and the reducer drops them.
+Query lengths that do not fill the last row block pad it: padded queries
+repeat the last valid one and are never stored.
 """
 
 from functools import cache
@@ -85,7 +84,9 @@ def compile_pa_decode_pingpong(
     ``varlen`` reads an int32 [num_seqs, 4] query map of (first query row,
     block-table row, valid queries, unused) per work-info sequence; queries at
     or past the valid count repeat the last one and the reducer drops them.
-    Without it sequence s owns query rows [s * QLEN, (s + 1) * QLEN).
+    Without it the query map is int32 [num_seqs + 1] query offsets
+    (``cu_seqlens_q``): sequence s owns rows [map[s], map[s + 1]), at most
+    ``query_length`` (``seq_query_length`` for split window launches) of them.
 
     ``direct_output`` (varlen, plans with one task per pseudo-sequence) writes
     normalized rows to a contiguous [tokens, heads, DV] output passed in the
@@ -235,9 +236,38 @@ def compile_pa_decode_pingpong(
             table_seq = _uni(fx.Int32(qmap[1]))
             valid = _uni(fx.Int32(qmap[2]))
         else:
-            first_row = seq * QLEN
             table_seq = seq // SPLIT if const_expr(SPLIT > 1) else seq
-            valid = QLEN
+            offsets = fx.recast_iter(fx.Int32, query_map_ptr)
+            seq_first = _uni(
+                fx.Int32(
+                    fx.ptr_load(
+                        fx.add_offset(offsets, table_seq),
+                        result_type=fx.Vector.make_type(1, fx.Int32),
+                    )[0]
+                )
+            )
+            seq_end = _uni(
+                fx.Int32(
+                    fx.ptr_load(
+                        fx.add_offset(offsets, table_seq + 1),
+                        result_type=fx.Vector.make_type(1, fx.Int32),
+                    )[0]
+                )
+            )
+            seq_queries = seq_end - seq_first
+            first_query = (seq % SPLIT) * QLEN if const_expr(SPLIT > 1) else 0
+            valid = fx.min(
+                fx.max(seq_queries - first_query, fx.Int32(0)), fx.Int32(QLEN)
+            )
+            # An empty block reads row 0, which q always has.
+            first_row = (valid > 0).select(seq_first + first_query, 0)
+            if const_expr(SPLIT > 1):
+                # The block's last query sees the context minus the queries
+                # after it. Unsplit, none follow: keeping the context free of
+                # the offset loads lets the first KV DMAs issue without them.
+                context = context - (seq_queries - first_query - valid)
+            if const_expr(window):
+                context = (valid > 0).select(context, 0)
 
         # Q: B operand of QK, lane (g, l16) holds head l16, dims 32kk + 8g.
         q_buf = ptr_buf_tensor(query_ptr, fx.BFloat16)
@@ -247,11 +277,8 @@ def compile_pa_decode_pingpong(
         q_ops = []
         for m in range_constexpr(M):
             q_idx = queries[m]
-            if const_expr(varlen):
-                # An empty pseudo-sequence (valid 0) may sit on row 0.
-                q_idx = (q_idx < valid).select(q_idx, fx.max(valid - 1, fx.Int32(0)))
-            elif const_expr(R * M > QLEN):
-                q_idx = (q_idx < QLEN).select(q_idx, QLEN - 1)
+            # An empty block (valid 0) sits on row 0.
+            q_idx = (q_idx < valid).select(q_idx, fx.max(valid - 1, fx.Int32(0)))
             q_row = first_row + q_idx
             head = kv_h * GQA + l16
             row_elem = q_row * stride_q_row + head * stride_q_head + g * 8
@@ -1004,9 +1031,6 @@ def compile_pa_decode_pingpong(
                 )[0]
             )
         )
-        if const_expr(SPLIT > 1):
-            # Query block j of a sequence ends SPLIT - 1 - j blocks early.
-            context = context - (SPLIT - 1 - seq % SPLIT) * QLEN
         # Unguarded, so the loads overlap: an empty pseudo-sequence runs no
         # tiles and its zero-record output resource drops the stores.
         _task(

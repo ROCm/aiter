@@ -563,15 +563,61 @@ def test_uniform_route_requires_cu_seqlens_q():
     q, k, v, out, _, used, table = _inputs((300, 129, 64), 64)
     common = (8, used, 300, D**-0.5, True)
     tail = (table, 0, None, None, None)
-    reason = flydsl_ua.flydsl_decline_reason(
-        q, k, v, out, None, *common, (-1, -1), *tail
+    for window in ((-1, -1), WINDOW):
+        reason = flydsl_ua.flydsl_decline_reason(
+            q, k, v, out, None, *common, window, *tail
+        )
+        assert reason is not None and "cu_seqlens_q" in reason
+
+
+@pytest.mark.parametrize("window", [(-1, -1), WINDOW], ids=["full", "window"])
+@pytest.mark.parametrize("sinks", [False, True], ids=["no-sinks", "sinks"])
+@pytest.mark.parametrize(
+    "query_lengths,lengths",
+    [
+        pytest.param((1, 2), (300, 129), id="short-first"),
+        pytest.param((3, 1, 4, 2), (300, 129, 4097, 64), id="ragged"),
+        pytest.param((2, 1, 0), (300, 129, 0), id="trailing-empty"),
+        # 64 sequences of up to 8 queries split each window over CTAs.
+        pytest.param((8, 5, 7, 1) * 16, (300, 129, 4097, 64) * 16, id="split"),
+    ],
+)
+def test_padded_uniform_shape_follows_cu_seqlens_q(
+    window, sinks, query_lengths, lengths, route_spy
+):
+    # q padded to num_seqs * max_seqlen_q rows looks uniform to the router.
+    q, k, v, _, cu, used, table = _ragged_inputs(query_lengths, lengths, 64)
+    qlen = max(query_lengths)
+    rows = len(query_lengths) * qlen
+    pad = torch.randn(rows - q.shape[0], *q.shape[1:], device="cuda").bfloat16()
+    padded = torch.cat((q, pad))
+    out = torch.full((rows, HQ, DV), float("nan"), device="cuda").bfloat16()
+    sink = torch.randn(HQ, device="cuda") * 2 if sinks else None
+    _call(
+        padded,
+        k,
+        v,
+        out,
+        cu,
+        used,
+        table,
+        qlen=qlen,
+        backend="flydsl",
+        window_size=window,
+        sinks=sink,
     )
-    assert reason is not None and "cu_seqlens_q" in reason
-    # The uniform sliding-window route takes query rows from the shapes.
-    assert (
-        flydsl_ua.flydsl_decline_reason(q, k, v, out, None, *common, WINDOW, *tail)
-        is None
+    assert route_spy == ["uniform" if window == (-1, -1) else "window"]
+    ref = _reference(
+        q,
+        k,
+        v,
+        used,
+        table,
+        cu_seqlens_q=cu.cpu(),
+        window=0 if window == (-1, -1) else window[0] + 1,
+        sinks=sink,
     )
+    _check(out[: q.shape[0]], ref)
 
 
 # (query lengths, KV lengths): prefill chunks on prefixes, MTP-style queries

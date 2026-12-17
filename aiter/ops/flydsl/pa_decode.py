@@ -234,15 +234,22 @@ def launch_pa_decode_ps_reduce(
     quantized_output: torch.Tensor | None = None,
     output_scale: torch.Tensor | None = None,
     store_output: bool = True,
+    cu_seqlens_q: torch.Tensor | None = None,
 ) -> None:
     """Reduce packed partials; every sequence has at most ``max_partitions``.
 
-    ``query_map`` (int32 [batch, 4]) places each sequence's query rows.
+    ``query_map`` (int32 [batch, 4]) places each sequence's query rows;
+    ``cu_seqlens_q`` (int32 [batch + 1]) instead puts sequence b's valid
+    queries at rows [cu_seqlens_q[b], cu_seqlens_q[b + 1]).
     ``quantized_output`` / ``output_scale`` (contiguous, the former with
     ``output``'s strides) also take the MXFP8 output of the reduced rows
     (``kernels.pa_decode.op_mxfp8``); ``store_output=False`` then skips the
     BF16/FP16 store."""
     quant_mx = quantized_output is not None
+    if cu_seqlens_q is not None:
+        if query_map is not None:
+            raise ValueError("pass query_map or cu_seqlens_q, not both")
+        query_map = cu_seqlens_q
     props = torch.cuda.get_device_properties(output.device)
     if max_partitions > props.multi_processor_count:
         raise ImportError(
@@ -343,6 +350,7 @@ def launch_pa_decode_ps_reduce(
         parallel_groups=groups,
         num_xcds=num_xcds,
         query_map=query_map is not None,
+        **({"query_offsets": True} if cu_seqlens_q is not None else {}),
         **({"quant_dtype": "mxfp8", "store_output": store_output} if quant_mx else {}),
     )
     sink_ptr = (
