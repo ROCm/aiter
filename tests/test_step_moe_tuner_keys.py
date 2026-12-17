@@ -185,6 +185,7 @@ def test_step_winners_round_trip_through_fused_moe(case, monkeypatch):
             {
                 "status": "ok",
                 "e2e_us": 1 if config_string == expected[t] else 20,
+                "calc_diff": 0.0,
                 "tflops": 1.0,
                 "bw": 1.0,
             }
