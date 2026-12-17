@@ -712,6 +712,9 @@ class PaDecodeSchedule:
                 is_gfx950
                 and kv_dtype != MXFP4_KV_DTYPE
                 and (kv_dtype in FP8_KV_DTYPES or head_dim <= 128)
+                # Per-token FP8 query splits (TUNED_PER_TOKEN) ran 1.05-1.10x
+                # slower split-major (UT mtp4-g16-page128-merge, cold KV).
+                and not per_token_kv
                 and split_workgroups <= num_compute_units // 4
             )
         ) and (
@@ -1166,7 +1169,10 @@ class PaDecodeTraits:
             and (
                 kv_row_bytes >= STREAM_KV_MTILES_ROW_BYTES
                 or (
-                    M_TILES == 1 and stream_busy and kv_row_bytes >= STREAM_KV_ROW_BYTES
+                    M_TILES == 1
+                    and stream_busy
+                    # gfx950 384 B rows (BF16 D192) ran 1.04x slower streamed.
+                    and kv_row_bytes >= (512 if is_gfx950 else STREAM_KV_ROW_BYTES)
                 )
                 or (
                     M_TILES == 2
