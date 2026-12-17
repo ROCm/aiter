@@ -3874,14 +3874,24 @@ void fused_dynamic_mx_quant_moe_sort_hip_bounded(aiter_tensor_t& output,
 // mxfp4_moe_sort_kernel (see below). The LDS staging + double __syncthreads
 // cost scales with the LDS footprint per row (scaleN_pad bytes) times the
 // number of grid tiles (num_blocks). On MI355X/gfx950 uncoalesced byte stores
-// are already cheap, so the coalesced path is a net win for small/mid
-// (scaleN_pad x num_blocks) but loses once that product is large (empirically
-// the only regressor is dim=7168 @ M=16384: 224*4352=974,848; the largest
-// winner is dim=7168 @ M=8192: 224*2304=516,096). The threshold sits between
-// them with ~35% margin. This is a PURE PERFORMANCE knob: both the coalesced
-// and the scatter paths are byte-exact, so the value only affects speed, never
-// correctness.
+// are already cheap. The bound was fitted on 224-byte rows (dim 7168) only:
+// there the coalesced path wins at small/mid (scaleN_pad x num_blocks) and
+// loses once that product is large (the only regressor is dim=7168 @ M=16384:
+// 224*4352=974,848; the largest winner is dim=7168 @ M=8192:
+// 224*2304=516,096). The threshold sits between them with ~35% margin. Other
+// widths need not follow it: 112-byte rows win on gfx950 at products of
+// 1.3M-1.7M, see MXFP4_MOE_SORT_COALESCE_COLS. This is a PURE PERFORMANCE
+// knob: the coalesced path's output is identical in every byte the scatter
+// path writes, so the value only affects speed, never correctness.
 constexpr long MXFP4_MOE_SORT_COALESCED_LDS_WORK_MAX = 700000;
+
+// On gfx950, rows of exactly this many scale bytes (scaleN_pad) take the
+// coalesced path whatever the grid: Kimi-K3.1's prefill MoE (dim 3584 -> 112
+// bytes, 896 experts, top-16, M = 16384) has a product of 1.3M (block_m 128)
+// to 1.7M (block_m 256), and on MI355X the per-byte scatter takes 51.4 / 52.5
+// us (block_m 128 / 256) against 32.1 / 34.1 us coalesced. Only that width and
+// arch were timed; the rest keep the product gate above.
+constexpr int MXFP4_MOE_SORT_COALESCE_COLS = 112;
 
 // Bytes per buffer load of a mxfp4_moe_sort_kernel thread's scale bytes.
 __host__ __device__ constexpr int mxfp4_moe_sort_load_bytes(int vec_size)
@@ -3945,13 +3955,19 @@ __global__ void mxfp4_moe_sort_kernel(
     //
     // The coalesced path is gated by a pure perf heuristic computed here from
     // values already in scope (scaleN_pad = LDS footprint per row, num_blocks =
-    // grid tiles); see MXFP4_MOE_SORT_COALESCED_LDS_WORK_MAX above. When the
-    // gate is off we fall through to the original per-byte scatter path below.
-    // Both paths are byte-exact; the gate only selects the faster one. The
-    // (long) casts avoid int32 overflow of the product.
+    // grid tiles); see MXFP4_MOE_SORT_COALESCED_LDS_WORK_MAX above. On gfx950,
+    // rows of MXFP4_MOE_SORT_COALESCE_COLS bytes skip the product and always
+    // take the coalesced path. When the gate is off we fall through to the
+    // original per-byte scatter path below. The coalesced output is identical
+    // in every byte the scatter writes; the gate only selects the faster one.
+    // The (long) casts avoid int32 overflow of the product.
     if constexpr (num_rows == 32)
     {
-      if(((long)scaleN_pad * (long)num_blocks) <= MXFP4_MOE_SORT_COALESCED_LDS_WORK_MAX)
+      if(
+#if defined(__gfx950__)
+         scaleN_pad == MXFP4_MOE_SORT_COALESCE_COLS ||
+#endif
+         ((long)scaleN_pad * (long)num_blocks) <= MXFP4_MOE_SORT_COALESCED_LDS_WORK_MAX)
       {
         // LDS holds 32 rows x scaleN_pad bytes (upper bound is compile-time:
         // threads_per_row * thread_data_size columns). Zero-staged so invalid
@@ -3976,9 +3992,9 @@ __global__ void mxfp4_moe_sort_kernel(
         for(; block_idx < num_blocks; block_idx += num_tg)
         {
             // Skip tiles whose 32 rows are entirely in the padding region
-            // (all rows >= num_valid_ids -> all invalid). The output buffer is
-            // pre-zeroed, so leaving such tiles untouched is byte-exact with the
-            // reference, and matches the original kernel's per-row guard. This
+            // (all rows >= num_valid_ids -> all invalid). The scatter writes no
+            // byte of such tiles either (its per-row guard), so skipping them
+            // keeps the output identical in every byte the scatter writes. This
             // avoids streaming zeros to the large E*block_m padding region.
             // block_idx is uniform across the block, so no __syncthreads hazard.
             if(block_idx * num_rows >= num_valid_ids_value)
