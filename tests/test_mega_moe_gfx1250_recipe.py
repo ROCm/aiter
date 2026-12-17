@@ -1194,6 +1194,39 @@ def test_slots_variants_split_the_steps_of_a_shape_with_tile_steps(monkeypatch):
         assert sum(lo < b <= hi for lo, hi, _ in v) == 1
 
 
+@pytest.mark.parametrize("placed", [None, "placed"])
+def test_slots_variants_dsv41_flash_step_tiles(monkeypatch, placed):
+    """DSV4.1 Flash at EP4: a real instance (slots cap 512 tokens per rank,
+    768 placed) runs each step on its own tile, not the cap's 64-row one."""
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
+
+    monkeypatch.setattr(
+        "aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl.iod_placement_reason",
+        lambda: placed,
+    )
+    cfg = _slots_cfg(4, 384, 6, hidden=5120, inter=2304)
+    v = mk.slots_variants(cfg)
+    assert [(t["tile_m"], t["tile_n"]) for _, _, t in v] == [
+        (16, 256),
+        (16, 512),
+        (32, 512),
+        (64, 512),
+    ]
+    cap = mk.slots_recv_cap(cfg)
+    assert cap == (3072 if placed else 2048)
+    assert [(lo, hi) for lo, hi, _ in v] == [
+        (-1, 256),
+        (256, 512),
+        (512, 1024),
+        (1024, cap),
+    ]
+    if placed:
+        assert all(mk._reads_placed(t, cfg) for _, _, t in v)
+    # A bench-sized instance (max_tpr = the step) keeps its one tile.
+    small = _slots_cfg(4, 384, 6, hidden=5120, inter=2304, max_tpr=64)
+    assert [t for _, _, t in mk.slots_variants(small)] == [mk.slots_tile(small)]
+
+
 def test_slots_variants_one_kernel_without_steps_or_in_a_small_instance(monkeypatch):
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250.megakernel import config as mk
 
