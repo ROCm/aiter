@@ -15,7 +15,6 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "aiter-run-ci-approval.yml"
 SCRIPT_INDENT = " " * 12
@@ -144,7 +143,9 @@ main().catch(error => {{
 """
 
 
-def base_payload(action: str, *, head: str = "head", before: str = "") -> dict[str, object]:
+def base_payload(
+    action: str, *, head: str = "head", before: str = ""
+) -> dict[str, object]:
     payload: dict[str, object] = {
         "action": action,
         "pull_request": {
@@ -194,7 +195,10 @@ def commit(
         "commit": {
             "message": "Merge branch 'main' into feature",
             "committer": {"name": committer_name, "email": committer_email},
-            "verification": {"verified": verified, "reason": "valid" if verified else "unsigned"},
+            "verification": {
+                "verified": verified,
+                "reason": "valid" if verified else "unsigned",
+            },
         },
     }
 
