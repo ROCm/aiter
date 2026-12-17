@@ -29,6 +29,7 @@ from aiter.ops.kda.context_parallel import (
 )
 
 __all__ = [
+    "KdaBackendUnavailableError",
     "KdaKernels",
     "KdaOptions",
     "get_kda_kernels",
@@ -83,11 +84,16 @@ class KdaKernels:
     cu_seqlens, **KdaOptions.kwargs())`` returns
     ``(dq, dk, dv, dg, dbeta, dA_log, ddt_bias, dh0)``. ``dht`` and
     ``initial_state`` may be ``None``.
+
+    ``bwd_ready()``, when set, raises ``KdaBackendUnavailableError`` if
+    ``bwd`` cannot run in this build; a training call checks it before the
+    forward.
     """
 
     name: str
     fwd: Callable
     bwd: Callable
+    bwd_ready: Callable | None = None
 
 
 def _triton_fwd(fwd_backend: str):
@@ -110,9 +116,15 @@ def _triton_fwd(fwd_backend: str):
             backend = fwd_backend
         with torch.no_grad():
             if backend == "flydsl":
-                from aiter.ops.flydsl.kda_chunk import chunk_kda_flydsl
+                from aiter.ops.flydsl.kda_chunk_fwd import chunk_kda_fwd_flydsl
 
-                return chunk_kda_flydsl(q, k, v, g, beta, fwd_backend="flydsl", **kw)
+                kw = dict(kw)
+                scale, chunk_size = kw.pop("scale"), kw.pop("chunk_size")
+                # The bounded gate is selected by lower_bound alone here.
+                kw.pop("safe_gate")
+                if chunk_size is not None:
+                    kw["chunk_size"] = chunk_size
+                return chunk_kda_fwd_flydsl(q, k, v, g, beta, scale, **kw)
             if kw["chunk_size"] is None and _flash_kda_blocker():
                 kw = dict(kw, chunk_size=_PIPELINE_CHUNK_SIZE)
             try:
@@ -183,16 +195,83 @@ def _gluon_errors() -> tuple[type[BaseException], ...]:
     )
 
 
-def _triton_bwd(bwd_backend: str):
-    def bwd(do, dht, q, k, v, g, beta, *, chunk_size, **kw):
-        if bwd_backend == "flydsl":
-            # Falls back to the Triton backward for calls FlyDSL does not serve.
-            from aiter.ops.flydsl.kda_chunk import chunk_kda_bwd as chunk_bwd
-        else:
-            from aiter.ops.triton._triton_kernels.kimi_delta_attn import (
-                chunk_delta_attn_bwd as chunk_bwd,
-            )
+class KdaBackendUnavailableError(RuntimeError):
+    """The selected KDA backward is not part of this aiter build."""
 
+
+_TRITON_BWD_MISSING = (
+    "the Triton KDA chunk backward (chunk_delta_attn_bwd, ROCm/aiter#6498) is "
+    "not in this aiter build"
+)
+_FLYDSL_BWD_MISSING = (
+    "the FlyDSL KDA chunk backward (aiter.ops.flydsl.kda_chunk_bwd."
+    "chunk_kda_bwd_flydsl_full) is not in this aiter build; it lands with "
+    "ROCm/aiter#8740"
+)
+
+
+def _flydsl_bwd_impl():
+    # Only a missing module means "not in this build"; when it is present, its
+    # own import errors (e.g. no flydsl installed) surface unchanged. Checked
+    # by file because importing aiter.ops.flydsl already needs flydsl.
+    import aiter.ops
+
+    if not any(
+        os.path.isfile(os.path.join(p, "flydsl", "kda_chunk_bwd.py"))
+        for p in aiter.ops.__path__
+    ):
+        raise KdaBackendUnavailableError(
+            f"KDA backend 'flydsl' cannot train: {_FLYDSL_BWD_MISSING}."
+        )
+    from aiter.ops.flydsl.kda_chunk_bwd import (
+        chunk_kda_bwd_flydsl_full,
+        kda_bwd_flydsl_supported,
+    )
+
+    return chunk_kda_bwd_flydsl_full, kda_bwd_flydsl_supported
+
+
+def _triton_bwd_impl():
+    from aiter.ops.triton._triton_kernels import kimi_delta_attn
+
+    if not hasattr(kimi_delta_attn, "chunk_delta_attn_bwd"):
+        raise KdaBackendUnavailableError(
+            f"KDA backend 'triton' cannot train: {_TRITON_BWD_MISSING}; use "
+            "backend='flydsl' with ROCm/aiter#8740."
+        )
+    return kimi_delta_attn.chunk_delta_attn_bwd
+
+
+def _chunk_bwd(bwd_backend: str):
+    impl = _flydsl_bwd_impl if bwd_backend == "flydsl" else _triton_bwd_impl
+
+    def bwd(do, dht, q, k, v, g, beta, *, chunk_size, **kw):
+        chunk_size = chunk_size or _BWD_DEFAULT_CHUNK_SIZE
+        if bwd_backend == "flydsl":
+            chunk_bwd, supported = impl()
+            if not supported(
+                H=q.shape[2],
+                HV=v.shape[2],
+                K=q.shape[-1],
+                V=v.shape[-1],
+                chunk_size=chunk_size,
+                is_varlen=kw["cu_seqlens"] is not None,
+                dtype=q.dtype,
+                B=q.shape[0],
+                cu_seqlens=kw["cu_seqlens"],
+                T=q.shape[1],
+            ):
+                # Calls FlyDSL does not serve fall back to the Triton backward.
+                try:
+                    chunk_bwd = _triton_bwd_impl()
+                except KdaBackendUnavailableError as e:
+                    raise KdaBackendUnavailableError(
+                        "the FlyDSL KDA backward does not serve this call "
+                        f"(q {tuple(q.shape)} {q.dtype}, v {tuple(v.shape)}, "
+                        f"chunk {chunk_size}) and {_TRITON_BWD_MISSING}."
+                    ) from e
+        else:
+            chunk_bwd = impl()
         return chunk_bwd(
             do=do,
             dht=dht,
@@ -201,20 +280,24 @@ def _triton_bwd(bwd_backend: str):
             v=v,
             g=g,
             beta=beta,
-            chunk_size=chunk_size or _BWD_DEFAULT_CHUNK_SIZE,
+            chunk_size=chunk_size,
             **kw,
         )
 
-    return bwd
+    return bwd, impl
 
 
 def get_kda_kernels(backend: str | KdaKernels | None = None) -> KdaKernels:
     """Resolve ``"triton"``, ``"flydsl"`` or ``"auto"``; a ``KdaKernels`` passes through.
 
     ``None`` reads ``AITER_KDA_BACKEND`` (default ``"triton"``). ``"flydsl"``
-    runs the FlyDSL forward (gfx950, bf16, ``K = V = 128``, chunk 64, no GVA;
-    other calls raise) and the FlyDSL backward, which falls back to Triton per
-    call. ``"auto"`` takes the FlyDSL forward only where it is supported.
+    runs the FlyDSL forward (``aiter.ops.flydsl.kda_chunk_fwd``: gfx950, bf16,
+    ``K = V = 128``, chunk 64, no GVA; other calls raise) and the FlyDSL
+    backward (``aiter.ops.flydsl.kda_chunk_bwd``, ROCm/aiter#8740), which
+    falls back to the Triton backward for calls it does not serve. ``"auto"``
+    takes the FlyDSL forward only where it is supported. A backward that is
+    not in this build raises ``KdaBackendUnavailableError`` naming what is
+    missing when a training call starts.
 
     The Triton forward with an unset ``chunk_size`` may pick the gluon
     FlashKDA path; without gluon or below triton 3.7, or once that path
@@ -224,10 +307,9 @@ def get_kda_kernels(backend: str | KdaKernels | None = None) -> KdaKernels:
         return backend
     if backend is None:
         backend = os.environ.get("AITER_KDA_BACKEND", "triton")
-    if backend == "triton":
-        return KdaKernels("triton", _triton_fwd("triton"), _triton_bwd("triton"))
-    if backend in ("flydsl", "auto"):
-        return KdaKernels(backend, _triton_fwd(backend), _triton_bwd("flydsl"))
+    if backend in ("triton", "flydsl", "auto"):
+        bwd, bwd_ready = _chunk_bwd("triton" if backend == "triton" else "flydsl")
+        return KdaKernels(backend, _triton_fwd(backend), bwd, bwd_ready)
     raise ValueError(
         f"KDA backend must be 'triton', 'flydsl' or 'auto', got {backend!r}."
     )
@@ -616,6 +698,10 @@ def kda_recurrence(
         dt_bias = dt_bias.reshape(-1).contiguous()
     if initial_state is not None:
         initial_state = initial_state.contiguous()
+    if kernels.bwd_ready is not None and torch.is_grad_enabled():
+        inputs = (q, k, v, g, beta, A_log, dt_bias, initial_state)
+        if any(t is not None and t.requires_grad for t in inputs):
+            kernels.bwd_ready()
     return _KdaRecurrenceFunction.apply(
         q,
         k,

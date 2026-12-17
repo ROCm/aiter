@@ -20,6 +20,7 @@ from aiter.ops.kda.context_parallel import (
 )
 from aiter.ops.kda.megatron import chunk_kda, make_chunk_kda, patch_megatron_kda_backend
 from aiter.ops.kda.recurrence import (
+    KdaBackendUnavailableError,
     KdaKernels,
     KdaOptions,
     get_kda_kernels,
@@ -32,6 +33,7 @@ from aiter.ops.kda.recurrence import (
 )
 
 __all__ = [
+    "KdaBackendUnavailableError",
     "KdaCPBoundary",
     "KdaCPContext",
     "KdaKernels",
