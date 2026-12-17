@@ -39,6 +39,7 @@ from functools import cache, lru_cache
 import torch
 import torch.nn.functional as F
 
+from ...jit.utils import chip_info
 from .fmha_bwd_gfx942 import flash_attn_varlen_bwd_gfx942
 from .kernels.fmha_gfx1201.flash_attn_func import (
     build_flash_attn_func_module,
@@ -75,6 +76,8 @@ from .kernels.fmha_gfx1250.fmha_fwd_prefill_a16w16_m32x8 import (
 from .kernels.fmha_gfx1250.fmha_fwd_prefill_a16w16_m32x8 import (
     flash_attn_varlen_m32x8 as flash_attn_varlen_a16w16_gfx1250,
 )
+from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+from .kernels.varlen_fwd_gfx950 import build_varlen_fwd
 
 __all__ = [
     "flydsl_flash_attn_batch_fwd",
@@ -1256,6 +1259,40 @@ def flydsl_mha_batch_prefill(
 _VARLEN_GFX950_DTYPES = (torch.bfloat16, torch.float16)
 
 
+@cache
+def _varlen_cus(device):
+    """Compute units of ``device``; get_device_properties takes about 1 us."""
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+@cache
+def _varlen_spare_outputs(device):
+    """The LSE, dropout mask and RNG state returned for outputs a call does not
+    compute: two empty tensors and CK's unused (2,) int64 state.
+
+    Shared by every call on ``device``, they save three 1 us allocations. Nothing
+    writes them: the kernel gets no pointer to them, and the empty ones have no
+    element. Made outside inference mode, so autograd can save the RNG state.
+    """
+    with torch.inference_mode(False):
+        return (
+            torch.empty(0, dtype=torch.float32, device=device),
+            torch.empty(0, dtype=torch.float32, device=device),
+            torch.empty(2, dtype=torch.int64, device=device),
+        )
+
+
+def _varlen_unused_outputs(q, device):
+    # A fake tensor or dispatch mode would turn the cached tensors into fakes.
+    if type(q) is torch.Tensor and not torch._C._len_torch_dispatch_stack():
+        return _varlen_spare_outputs(device)
+    return (
+        q.new_empty(0, dtype=torch.float32),
+        q.new_empty(0, dtype=torch.float32),
+        q.new_empty(2, dtype=torch.int64),
+    )
+
+
 def _varlen_rng_state(device, increment):
     """Use CK's generator increment and save the seed/offset for its backward."""
     generator = torch.cuda.default_generators[device.index]
@@ -1373,7 +1410,6 @@ def _launch_fp8_varlen_fwd(
         build_fp8_pertensor_fwd,
         lds_bytes,
     )
-    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
     rows, num_heads, kd = q.shape
     num_kv_heads, kdv = v.shape[-2:]
@@ -1402,7 +1438,7 @@ def _launch_fp8_varlen_fwd(
     block_m, block_n = 64, 128
     rescale_margin = 0
     kv_load = "global"
-    cus = torch.cuda.get_device_properties(q.device).multi_processor_count
+    cus = _varlen_cus(q.device)
     if (
         kd <= 64
         and kdv <= 64
@@ -1510,9 +1546,26 @@ def _launch_fp8_varlen_fwd(
 
 
 def _varlen_aligned(t, dim, alignment):
+    """``t`` with ``dim`` columns in directly addressable rows, and its strides.
+
+    One read of the strides and pointer accepts the usual operand: unit last
+    stride, aligned 32-bit row strides and an aligned base.
+    """
+    strides = t.stride()
+    lead = strides[:-1]
+    if (
+        t.size(-1) == dim
+        and strides[-1] == 1
+        and math.gcd(*lead) % alignment == 0
+        and max(lead) <= _INT32_MAX
+        and t.data_ptr() % (alignment * t.element_size()) == 0
+    ):
+        return t, strides
     if t.size(-1) != dim:
-        return F.pad(t, (0, dim - t.size(-1)))
-    return _varlen_layout(t, alignment=alignment)
+        t = F.pad(t, (0, dim - t.size(-1)))
+    else:
+        t = _varlen_layout(t, alignment=alignment)
+    return t, t.stride()
 
 
 def _varlen_buffer_fits(t, max_seqlen_k, block_n):
@@ -1581,32 +1634,38 @@ def flydsl_mha_varlen_fwd(
     The public fallback is strict. A direct eligibility probe can
     still return None when this kernel cannot serve the request.
     """
-    from ...jit.utils.chip_info import get_gfx_runtime
 
     def reject(reason):
         if strict:
             raise ValueError(f"gfx950 varlen forward: {reason}")
 
-    if get_gfx_runtime() != "gfx950":
+    # Looked up per call, so a test can substitute the architecture.
+    if chip_info.get_gfx_runtime() != "gfx950":
         return None
-    fp8 = q.dtype == torch.float8_e4m3fn
+    # Small calls are host bound: read each tensor attribute once (0.05-0.09 us a read).
+    device, in_dtype = q.device, q.dtype
+    q_shape, k_shape, v_shape = q.shape, k.shape, v.shape
+    fp8 = in_dtype == torch.float8_e4m3fn
     paged = block_table is not None
     if (
-        (q.dtype not in _VARLEN_GFX950_DTYPES and not fp8)
-        or not q.is_cuda
-        or q.ndim != 3
-        or k.ndim != (4 if paged else 3)
-        or v.shape[:-1] != k.shape[:-1]
-        or k.size(-1) != q.size(-1)
-        or any(x.device != q.device or x.dtype != q.dtype for x in (k, v))
+        (in_dtype not in _VARLEN_GFX950_DTYPES and not fp8)
+        or device.type != "cuda"
+        or len(q_shape) != 3
+        or len(k_shape) != (4 if paged else 3)
+        or v_shape[:-1] != k_shape[:-1]
+        or k_shape[-1] != q_shape[-1]
+        or k.dtype != in_dtype
+        or v.dtype != in_dtype
+        or k.device != device
+        or v.device != device
     ):
         return reject("invalid Q/K/V dtype, device or packed/paged layout")
     if not 0 <= dropout_p < 1:
         return reject("dropout_p must be in [0, 1)")
     if bias is not None and alibi_slopes is not None:
         return reject("bias and alibi_slopes are mutually exclusive")
-    total_q, num_heads, dq = q.shape
-    num_kv_heads, dv = v.shape[-2:]
+    total_q, num_heads, dq = q_shape
+    num_kv_heads, dv = v_shape[-2:]
     if not (
         dq > 0
         and dv > 0
@@ -1625,12 +1684,12 @@ def flydsl_mha_varlen_fwd(
         softcap
         and int(os.environ.get("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "0"))
     )
-    dtype = torch.bfloat16 if fp8 else q.dtype
+    dtype = torch.bfloat16 if fp8 else in_dtype
     shape = (total_q, num_heads, dv)
     if out is not None and (
         out.shape != shape
         or out.dtype != dtype
-        or out.device != q.device
+        or out.device != device
         or out.stride(-1) != 1
     ):
         return reject(
@@ -1641,12 +1700,13 @@ def flydsl_mha_varlen_fwd(
     batch = cu_seqlens_q.numel() - 1
     if batch < 1 or max_seqlen_q < 0 or max_seqlen_k < 0:
         return reject("batch must be positive and maximum lengths nonnegative")
+    cu_shape = (batch + 1,)
     for t in (cu_seqlens_q, cu_seqlens_k, cu_seqlens_q_padded, cu_seqlens_k_padded):
         if t is not None and (
-            t.shape != (batch + 1,)
+            t.shape != cu_shape
             or t.dtype != torch.int32
             or not t.is_contiguous()
-            or t.device != q.device
+            or t.device != device
         ):
             return reject(
                 "cumulative lengths must be contiguous int32 arrays of size batch + 1 on the Q device"
@@ -1654,7 +1714,7 @@ def flydsl_mha_varlen_fwd(
     if paged and not fp8 and (dropout_p or bias is not None):
         return reject("paged KV does not support dropout or bias")
     if paged and (
-        block_table.device != q.device
+        block_table.device != device
         or block_table.dtype != torch.int32
         or block_table.ndim != 2
         or block_table.size(0) != batch
@@ -1667,7 +1727,7 @@ def flydsl_mha_varlen_fwd(
             "paged KV requires an int32 block table and valid page size (multiple of 128 for BF16/FP16)"
         )
     if bias is not None and (
-        bias.device != q.device
+        bias.device != device
         or (not fp8 and bias.dtype != dtype)
         or bias.ndim != 2
         or bias.size(0) < total_q
@@ -1677,7 +1737,7 @@ def flydsl_mha_varlen_fwd(
             "bias must cover (total_q, max_seqlen_k) on the Q device and match the dtype for 16-bit attention"
         )
     if alibi_slopes is not None and (
-        alibi_slopes.device != q.device
+        alibi_slopes.device != device
         or alibi_slopes.dtype != torch.float32
         or alibi_slopes.shape not in ((num_heads,), (batch, num_heads))
     ):
@@ -1685,7 +1745,7 @@ def flydsl_mha_varlen_fwd(
             "alibi_slopes must be FP32 of shape (Hq,) or (batch, Hq) on the Q device"
         )
     if sink_ptr is not None:
-        if sink_ptr.shape != (num_heads,) or sink_ptr.device != q.device:
+        if sink_ptr.shape != (num_heads,) or sink_ptr.device != device:
             return reject("sink_ptr must have shape (Hq,) on the Q device")
         sink_ptr = sink_ptr.to(torch.float32).contiguous()
     descales = (q_descale, k_descale, v_descale)
@@ -1705,50 +1765,53 @@ def flydsl_mha_varlen_fwd(
     # The 16-bit kernel uses aligned 16-byte loads.
     d = max(16, dq) if fp8 else (dq + 7) // 8 * 8
     d_v = max(16, dv) if fp8 else (dv + 7) // 8 * 8
-    q, k, v = (
-        _varlen_aligned(x, width, 1 if fp8 else 8)
-        for x, width in ((q, d), (k, d), (v, d_v))
-    )
+    alignment = 1 if fp8 else 8
+    q, q_st = _varlen_aligned(q, d, alignment)
+    k, k_st = _varlen_aligned(k, d, alignment)
+    v, v_st = _varlen_aligned(v, d_v, alignment)
     bias = _varlen_layout(bias)
     alibi_slopes = _varlen_layout(alibi_slopes)
     block_table = _varlen_layout(block_table)
-    if any(
-        s > _INT32_MAX
-        for t in (q, k, v, bias, alibi_slopes, block_table)
-        if t is not None
-        for s in t.stride()[:-1]
-    ):
+    # The usual Q/K/V pass the 32-bit check in _varlen_aligned. Padded or
+    # copied ones, and the optional operands, are checked here.
+    lead = q_st[:-1] + k_st[:-1] + v_st[:-1]
+    for t in (bias, alibi_slopes, block_table):
+        if t is not None:
+            lead += t.stride()[:-1]
+    if max(lead) > _INT32_MAX:
         return reject("packed tensor strides exceed the int32 kernel limit")
-    direct = (
-        out is not None
-        and d_v == dv
-        and out.data_ptr() % 8 == 0
-        and all(s % 4 == 0 and s <= _INT32_MAX for s in out.stride()[:2])
-    )
+    direct = False
+    if out is not None and d_v == dv and out.data_ptr() % 8 == 0:
+        out_st = out.stride()[:2]
+        direct = math.gcd(*out_st) % 4 == 0 and max(out_st) <= _INT32_MAX
     o = out if direct else q.new_empty((total_q, num_heads, d_v), dtype=dtype)
-    lse = q.new_empty((num_heads, total_q) if return_lse else (0,), dtype=torch.float32)
     store_rand = bool(dropout_p and return_attn_probs)
+    spare_lse, spare_rand, spare_rng = _varlen_unused_outputs(q, device)
+    lse = (
+        q.new_empty((num_heads, total_q), dtype=torch.float32)
+        if return_lse
+        else spare_lse
+    )
     rand = (
         q.new_empty((num_heads, total_q, max_seqlen_k), dtype=torch.uint8)
         if store_rand
-        else q.new_empty(0, dtype=torch.float32)
+        else spare_rand
     )
-    rng = (
-        _varlen_rng_state(q.device, batch * num_heads * 64)
-        if dropout_p
-        else q.new_empty(2, dtype=torch.int64)
-    )
+    rng = _varlen_rng_state(device, batch * num_heads * 64) if dropout_p else spare_rng
     if store_rand and (zero_tensors or fp8):
         rand.zero_()
+    # A shared empty LSE has nothing to fill; skipping keeps its version unchanged.
     if zero_tensors:
         o.zero_()
-        lse.fill_(-float("inf"))
+        if return_lse:
+            lse.fill_(-float("inf"))
     elif cu_seqlens_q_padded is not None and out is not None and not direct:
         # Preserve the caller's padding when a scratch output is needed.
         o[..., :dv].copy_(out)
     if max_seqlen_k == 0:
         o.zero_()
-        lse.fill_(float("inf"))
+        if return_lse:
+            lse.fill_(float("inf"))
     elif total_q and max_seqlen_q and fp8:
         _launch_fp8_varlen_fwd(
             q,
@@ -1778,9 +1841,6 @@ def flydsl_mha_varlen_fwd(
             dropout_p=dropout_p,
         )
     elif total_q and max_seqlen_q:
-        from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
-        from .kernels.varlen_fwd_gfx950 import build_varlen_fwd
-
         span = left + right + 1 if left >= 0 and right >= 0 else max_seqlen_k // 2
 
         # A short query fits in one 64-row tile. Spend the spare LDS on a
@@ -1803,12 +1863,7 @@ def flydsl_mha_varlen_fwd(
             # The head-dim-80 buffer tiles below have 64 rows, so they read K/V twice
             # as often as the 128x64 global-load tiles above. Past 512 query rows per
             # CU the global tiles win: 0.80x of CK's time at 16 heads x 32k, not 1.24x.
-            and (
-                d != 80
-                or total_q * num_heads
-                <= 512
-                * torch.cuda.get_device_properties(q.device).multi_processor_count
-            )
+            and (d != 80 or total_q * num_heads <= 512 * _varlen_cus(device))
         ):
             if d == 80:
                 # Five 16-column MFMA tiles exactly cover V. 128 keys
@@ -1821,7 +1876,7 @@ def flydsl_mha_varlen_fwd(
                 block_n = 128
             elif d == 128:
                 # A small grid benefits more from extra groups than sharing KV.
-                cus = torch.cuda.get_device_properties(q.device).multi_processor_count
+                cus = _varlen_cus(device)
                 if total_q * num_heads < cus * 128 or (
                     masked and total_q * num_heads <= cus * 256
                 ):
@@ -1846,7 +1901,7 @@ def flydsl_mha_varlen_fwd(
                 max_seqlen_k,
                 block_m,
                 block_n,
-                torch.cuda.get_device_properties(q.device).multi_processor_count,
+                _varlen_cus(device),
             )
         exe = build_varlen_fwd(
             num_heads,
@@ -1872,56 +1927,66 @@ def flydsl_mha_varlen_fwd(
             num_splits=num_splits,
         )
         pos = bias if bias is not None else alibi_slopes
-        partial_o, partial_stats = o, lse
+        o_st = o.stride()
+        # A pointer argument costs about 0.5 us to build. The kernel reads none
+        # for a feature this build leaves off, so all those slots share o's.
+        # Only constexprs and the device affect the compiled handle; all strides
+        # are launch arguments.
+        p_o = ptr_arg(o)
+        p_lse = ptr_arg(lse) if return_lse else p_o
+        p_cu_q, p_cu_k = ptr_arg(cu_seqlens_q), ptr_arg(cu_seqlens_k)
+
+        def ptr(t):
+            return p_o if t is None else ptr_arg(t)
+
+        # Without a split the attention kernel writes o and lse through the
+        # partial slots, and the launcher's O and Lse go unread.
+        p_partial_o, p_partial_stats = p_o, p_lse
         if num_splits > 1:
             workspace = (total_q, num_heads, num_splits)
             partial_o = q.new_empty((*workspace, d_v), dtype=torch.float32)
             partial_stats = q.new_empty((*workspace, 2), dtype=torch.float32)
-
-        # Unused operands receive an unread pointer. Only constexprs and
-        # device affect the compiled handle, all strides are launch arguments.
-        def ptr(t, default=o):
-            return ptr_arg(default if t is None else t)
+            p_partial_o, p_partial_stats = ptr_arg(partial_o), ptr_arg(partial_stats)
 
         _run_compiled(
             exe,
-            ptr(q),
-            ptr(k),
-            ptr(v),
-            ptr(o),
-            ptr(lse),
-            ptr(partial_o),
-            ptr(partial_stats),
-            ptr(cu_seqlens_q),
-            ptr(cu_seqlens_k),
+            ptr_arg(q),
+            ptr_arg(k),
+            ptr_arg(v),
+            p_o,
+            p_lse,
+            p_partial_o,
+            p_partial_stats,
+            p_cu_q,
+            p_cu_k,
             ptr(sink_ptr),
-            ptr(cu_seqlens_q_padded, cu_seqlens_q),
-            ptr(cu_seqlens_k_padded, cu_seqlens_k),
+            p_cu_q if cu_seqlens_q_padded is None else ptr_arg(cu_seqlens_q_padded),
+            p_cu_k if cu_seqlens_k_padded is None else ptr_arg(cu_seqlens_k_padded),
             ptr(pos),
             ptr(block_table),
-            ptr(rng),
-            ptr(rand),
-            q.stride(0),
-            q.stride(1),
-            k.stride(-3),
-            k.stride(-2),
-            v.stride(-3),
-            v.stride(-2),
-            o.stride(0),
-            o.stride(1),
+            ptr_arg(rng) if dropout_p else p_o,
+            ptr_arg(rand) if store_rand else p_o,
+            q_st[0],
+            q_st[1],
+            k_st[-3],
+            k_st[-2],
+            v_st[-3],
+            v_st[-2],
+            o_st[0],
+            o_st[1],
             total_q,
             pos.stride(0) if pos is not None and pos.ndim == 2 else 0,
             block_table.stride(0) if paged else 0,
-            k.stride(0) if paged else 0,
-            v.stride(0) if paged else 0,
+            k_st[0] if paged else 0,
+            v_st[0] if paged else 0,
             max_seqlen_k,
             sink_size,
             left,
             right,
             (max_seqlen_q + block_m - 1) // block_m,
             batch,
-            current_stream_arg(q.device),
-            specialization_key=q.device.index,
+            current_stream_arg(device),
+            specialization_key=device.index,
         )
     if out is None:
         out = o if dv == d_v else o[..., :dv].contiguous()

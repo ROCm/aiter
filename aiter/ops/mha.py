@@ -4546,6 +4546,16 @@ def _flash_attn_varlen_forward(
         if cu_seqlens_k_padded is not None:
             _validate("cu_seqlens_k_padded", cu_seqlens_k_padded)
         fallback = _gfx950_varlen_fwd if _FMHA_ARCH == "gfx950" else mha_varlen_fwd
+        if (
+            fallback is _gfx950_varlen_fwd
+            and type(q) is torch.Tensor
+            and not torch.compiler.is_compiling()
+            and not torch._C._len_torch_dispatch_stack()
+        ):
+            # An eager call runs the op body directly: the torch.ops dispatch costs
+            # about 6 us a call, and short calls are host bound. Tracing, fake
+            # tensors and dispatch modes still go through the op.
+            fallback = getattr(fallback, "_eager_body", fallback)
         out, softmax_lse, S_dmask, rng_state = fallback(
             q,
             k,
