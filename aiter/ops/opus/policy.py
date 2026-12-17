@@ -21,7 +21,6 @@ import pandas as pd
 
 from aiter import logger
 from csrc.opus_gemm.opus_gemm_common import (
-    A4W4_TAGS,
     DEFAULT_COMPILED_KIDS_BY_NAMESPACE,
     GFX942_BF16WS_EXACT_N,
     MX32_KID_STRIDE,
@@ -44,6 +43,7 @@ from ._arch import GFX942, GFX950, GFX1250
 from .gemm_op_a4w4 import (
     _GRID_DIM_MAX,
     _SPLITK_REDUCE_ROWS_MAX,
+    _a4w4_plain_kids,
     _check_a4w4_shape,
     _small_grid_fits,
     _splitk_partials_fit,
@@ -1113,11 +1113,7 @@ def a4w4_heuristic_kid(
             "block per output row); do not split K"
         )
     # The a4w4 namespace also holds the layout="bpreshuffle" kids.
-    kids = {
-        k: i
-        for k, i in get_registry("a4w4", gfx, cu_num, enabled_only=True).items()
-        if i.kernel_tag in A4W4_TAGS
-    }
+    kids = _a4w4_plain_kids(gfx, cu_num)
     if not kids:
         raise ValueError(
             f"no OPUS a4w4 plain kernels are enabled on {gfx} with {cu_num} CUs: "

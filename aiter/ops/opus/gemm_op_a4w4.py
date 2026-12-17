@@ -106,6 +106,7 @@ from csrc.opus_gemm.opus_gemm_common import (
     A4W4_BPRESHUFFLE_TAGS,
     A4W4_TAGS,
     get_kernel_instance,
+    get_registry,
 )
 
 from ...jit.core import compile_ops
@@ -227,6 +228,14 @@ def _bpreshuffle_small_scale_ranges_fit(M: int, N: int, K: int) -> bool:
     The .co kids bind the tile's own blocks only.
     """
     return _cdiv(M, 32) * K <= _INT32_MAX and _cdiv(N, 32) * K <= _INT32_MAX
+
+
+def _a4w4_plain_kids(gfx: str, cu_num: int) -> dict:
+    """The layout="plain" kids (kid -> registry record) enabled on a ``gfx`` device
+    with ``cu_num`` CUs. The a4w4 namespace also holds the layout="bpreshuffle"
+    kids, which :func:`aiter.ops.opus.policy.a4w4_heuristic_kid` must not pick."""
+    registry = get_registry(A4W4_FAMILY, gfx, cu_num, enabled_only=True)
+    return {kid: inst for kid, inst in registry.items() if inst.kernel_tag in A4W4_TAGS}
 
 
 def _small_grid_fits(B_M: int, M: int, batch: int, S: int) -> bool:
