@@ -123,8 +123,12 @@ def resolve_flydsl_stage2_mode(
     *,
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
+    requires_reduce: bool | None = None,
 ) -> str:
-    """Resolve runtime reduce overrides shared by sorting and stage 2."""
+    """Resolve runtime reduce overrides shared by sorting and stage 2.
+
+    `requires_reduce`: `requires_flydsl_stage2_reduce` of the call, if already known
+    (`token_num` is then not read)."""
     if force_reduce is None:
         force_reduce = os.environ.get("AITER_FLYDSL_FORCE_REDUCE", "0") == "1"
     if stage2_fp8 is None:
@@ -135,7 +139,11 @@ def resolve_flydsl_stage2_mode(
     if (
         mode != "reduce"
         and not return_per_slot
-        and requires_flydsl_stage2_reduce(token_num, model_dim, element_size)
+        and (
+            requires_flydsl_stage2_reduce(token_num, model_dim, element_size)
+            if requires_reduce is None
+            else requires_reduce
+        )
     ):
         return "reduce"
     return mode
@@ -1676,13 +1684,13 @@ def _get_compiled_silu_fused(
     """Compile and cache the fused gate activation + quant + scale-sort kernel."""
     from aiter.ops.flydsl.kernels.silu_and_mul_fq import build_silu_and_mul_fq_module
 
-    return build_silu_and_mul_fq_module(
-        inter_dim,
-        topk,
-        quant_mode,
-        gui_layout,
-        act=act,
-        enable_bias=enable_bias,
+    return build_silu_and_mul_fq_module.lazy(
+        int(inter_dim),
+        int(topk),
+        str(quant_mode),
+        bool(gui_layout),
+        act=str(act),
+        enable_bias=bool(enable_bias),
     )
 
 
@@ -1691,7 +1699,7 @@ def _get_compiled_swiglu(inter_dim: int):
     """Compile and cache the fused swiglu_and_mul kernel (interleaved input)."""
     from aiter.ops.flydsl.kernels.swiglu_and_mul import build_swiglu_and_mul_module
 
-    return build_swiglu_and_mul_module(inter_dim)
+    return build_swiglu_and_mul_module.lazy(int(inter_dim))
 
 
 def flydsl_swiglu_and_mul_interleaved(
@@ -2489,6 +2497,9 @@ def _flydsl_moe_stage2_impl(
     fused_shared_w2_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    force_reduce: bool | None = None,
+    stage2_fp8: bool | None = None,
+    requires_reduce: bool | None = None,
     _compile_kernel=compile_flydsl_moe_stage2,
     _build_mx_args=_s2_args_fp4,
 ) -> torch.Tensor:
@@ -2601,6 +2612,8 @@ def _flydsl_moe_stage2_impl(
     model_dim = w2.shape[1]
     inter_dim = inter_states.shape[2]
 
+    if stage2_fp8 is None:
+        stage2_fp8 = os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
     mode = resolve_flydsl_stage2_mode(
         mode,
         token_num,
@@ -2608,6 +2621,9 @@ def _flydsl_moe_stage2_impl(
         2,
         b_dtype,
         return_per_slot,
+        force_reduce=force_reduce,
+        stage2_fp8=stage2_fp8,
+        requires_reduce=requires_reduce,
     )
 
     accumulate = mode != "reduce" and not return_per_slot
@@ -2680,10 +2696,7 @@ def _flydsl_moe_stage2_impl(
 
     target = out
     _s2_fp8_inter = (
-        (not accumulate)
-        and (not return_per_slot)
-        and use_mx_gemm
-        and os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
+        (not accumulate) and (not return_per_slot) and use_mx_gemm and stage2_fp8
     )
     _s2_gemm_out_dtype = "fp8" if _s2_fp8_inter else out_dtype
 
@@ -2835,6 +2848,9 @@ def flydsl_moe_stage2(
     fused_shared_w2_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    force_reduce: bool | None = None,
+    stage2_fp8: bool | None = None,
+    requires_reduce: bool | None = None,
 ) -> torch.Tensor:
     """Down-projection GEMM (MOE stage2). Supports atomic/reduce modes.
 
@@ -2861,6 +2877,11 @@ def flydsl_moe_stage2(
         negative (dropped routes), whose per-slot rows the GEMM never writes.
     use_valid_token_count: atomic a16w-mix only; bound scatter rows by
         num_valid_ids[1] (the sort's real token count) when out is padded.
+
+    force_reduce, stage2_fp8, requires_reduce: as `resolve_flydsl_stage2_mode`
+        takes them; None reads AITER_FLYDSL_FORCE_REDUCE and AITER_FLYDSL_STAGE2_FP8
+        here. A caller whose sort zeroed `out` (or not) by an earlier reading passes
+        that reading, so that the mode here agrees with it.
     """
     return _flydsl_moe_stage2_impl(
         inter_states=inter_states,
@@ -2899,6 +2920,9 @@ def flydsl_moe_stage2(
         fused_shared_w2_scale=fused_shared_w2_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
+        force_reduce=force_reduce,
+        stage2_fp8=stage2_fp8,
+        requires_reduce=requires_reduce,
     )
 
 
