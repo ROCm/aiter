@@ -32,19 +32,22 @@ SCALE_GROUP = 32
 _I32_MAX = 2**31
 
 NAME_PREFIX = "flydsl_mxfp8_4w"
-# flydsl_mxfp8_4w_{BM}x{BN}x{BK}_{QA}_{QW}_{OUT}_xcd{0|1}[_nt]
+# flydsl_mxfp8_4w_{BM}x{BN}x{BK}_{QA}_{QW}_{OUT}_xcd{0|1}[_nt][_gm{G}] (G != 4)
 _KERNEL_NAME_RE = re.compile(
     rf"^{NAME_PREFIX}_"
     r"(?P<block_m>\d+)x(?P<block_n>\d+)x(?P<block_k>\d+)_"
     r"(?P<qa>[A-Z0-9]+)_(?P<qw>[A-Z0-9]+)_(?P<out>[A-Z0-9]+)_"
-    r"xcd(?P<xcd>[01])(?P<nt>_nt)?$"
+    r"xcd(?P<xcd>[01])(?P<nt>_nt)?(?:_gm(?P<gm>\d+))?$"
 )
 
 
-def make_mxfp8_4wave_kernel_name(xcd_remap: bool, store_nt: bool = False) -> str:
+def make_mxfp8_4wave_kernel_name(
+    xcd_remap: bool, store_nt: bool = False, group_m: int = 4
+) -> str:
     return (
         f"{NAME_PREFIX}_{BLOCK_M}x{BLOCK_N}x{BLOCK_K}_F8_F8_B16_"
         f"xcd{int(bool(xcd_remap))}{'_nt' if store_nt else ''}"
+        f"{f'_gm{group_m}' if group_m != 4 else ''}"
     )
 
 
@@ -63,6 +66,7 @@ def parse_mxfp8_4wave_kernel_name(name: str) -> dict | None:
         "dtype": g["out"],
         "xcd_remap": g["xcd"] == "1",
         "store_nt": g["nt"] is not None,
+        "group_m": int(g["gm"]) if g["gm"] else 4,
     }
 
 
@@ -92,6 +96,7 @@ def compile_mxfp8_4wave_gemm(
     a_scale_rowmajor: bool = False,
     fuse_quant: bool = False,
     b_scale_32x32: bool = False,
+    group_m: int = 4,
 ):
     """Compile (and memoize) a 4-wave launcher; ``tiles`` = (n_a, n_b) 16-row / 16-column
     MFMA tiles per wave quadrant: (4, 4) the 256x256 tile, (2, 4) / (2, 2) the sub-tiles of
@@ -109,6 +114,7 @@ def compile_mxfp8_4wave_gemm(
         a_scale_rowmajor=bool(a_scale_rowmajor),
         fuse_quant=bool(fuse_quant),
         b_scale_32x32=bool(b_scale_32x32),
+        group_m=int(group_m),
     )
 
 
@@ -217,6 +223,12 @@ def _w_scale_shuffled(w_scale: Tensor) -> Tensor:
     return shuffled
 
 
+def _group_kw(group_m: int) -> dict:
+    """``group_m`` for ``compile_mxfp8_4wave_gemm`` only when it is not the default 4, so the
+    default kernels keep their compile / AOT cache keys."""
+    return {} if int(group_m) == 4 else {"group_m": int(group_m)}
+
+
 def _launch(a, w, c, xs, ws, m, n_tot, k, device, *, xcd_remap, store_nt, **variant):
     """The persistent launches of one GEMM over ``n_tot`` columns (``launch_plan``: full
     rounds of 256x256 tiles, then the remainder round as sub-tiles) on flat operands and
@@ -277,6 +289,7 @@ def flydsl_mxfp8_4wave_gemm(
     *,
     xcd_remap: bool = True,
     store_nt: bool = False,
+    group_m: int = 4,
 ) -> Tensor:
     """Run the 4-wave mxfp8 GEMM; writes into ``Out`` and returns it.
 
@@ -314,6 +327,7 @@ def flydsl_mxfp8_4wave_gemm(
                 Out,
                 xcd_remap=xcd_remap,
                 store_nt=store_nt,
+                group_m=group_m,
             )
         _launch(
             XQ.contiguous().view(torch.int8).view(-1),
@@ -328,6 +342,7 @@ def flydsl_mxfp8_4wave_gemm(
             xcd_remap=xcd_remap,
             store_nt=store_nt,
             b_scale_32x32=True,
+            **_group_kw(group_m),
         )
         return Out
 
@@ -341,6 +356,7 @@ def launch_mxfp8_4wave_shuffled(
     *,
     xcd_remap: bool = True,
     store_nt: bool = False,
+    group_m: int = 4,
 ) -> Tensor:
     """The launches of one GEMM on scales already in the kernel's order (flat uint8, rows
     padded to 32): for a producer that emits them (a quantizer) and for the wrappers above.
@@ -376,6 +392,7 @@ def launch_mxfp8_4wave_shuffled(
         XQ.device,
         xcd_remap=xcd_remap,
         store_nt=store_nt,
+        **_group_kw(group_m),
     )
     return Out
 
@@ -413,7 +430,7 @@ def run_gemm_a8w8_mxfp8_4wave(
     )
     flydsl_mxfp8_4wave_gemm(
         XQ, WQ, x_scale, w_scale, out_c,
-        xcd_remap=cfg["xcd_remap"], store_nt=cfg["store_nt"],
+        xcd_remap=cfg["xcd_remap"], store_nt=cfg["store_nt"], group_m=cfg["group_m"],
     )  # fmt: skip
     if out_c is not Out:
         Out.copy_(out_c)

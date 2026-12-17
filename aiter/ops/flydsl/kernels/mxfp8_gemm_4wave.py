@@ -286,17 +286,19 @@ def _divmod_nonneg(a, b):
     return (a // b, a % b)
 
 
-def _xcd_swizzle(num_pid_m, num_pid_n, wgid):
+def _xcd_swizzle(num_pid_m, num_pid_n, wgid, group_m=4):
     """Tile index -> (tile_i, tile_j), aiter's XCD-aware grouping for any grid: workgroup
     ``w`` runs on XCD ``w % 8``, so XCD ``x`` gets the indices ``8 q + x`` and walks its
-    own eighth of the tiles in groups of 4 rows, column-major -- its 32 CUs hold about 8
-    column tiles of W and 4 row tiles of A at a time. (The row-major order below 1024
+    own eighth of the tiles in groups of ``group_m`` (default 4) rows, column-major -- its 32
+    CUs hold about 32 / group_m column tiles of W and group_m row tiles of A at a time
+    (group_m 8 keeps W longer in the XCD's L2: MI355X DSV4.1 wo_b M 16384 N 5120 K 8192
+    -3% cold cache, but +1-2% on other shapes, so it is a tuned per-shape choice). (The row-major order below 1024
     tiles spread an XCD over every column unless the column count was a multiple of 8:
     N 9856 = 39 columns ran 10% slower than N 10240 = 40 at M 4096.) An index beyond the
     grid lands on row ``num_pid_m``, beyond M, where the buffer bounds drop its stores.
     """
     NUM_XCDS = 8
-    WGM = 4
+    WGM = group_m
     num_wg = num_pid_m * num_pid_n
     in_grid = (wgid >= 0) & (wgid < num_wg)
     wgid = fx.arith.select(in_grid, wgid, 0)
@@ -889,6 +891,7 @@ def compile_mxfp8_gemm_4w(
     a_scale_rowmajor: bool = False,
     fuse_quant: bool = False,
     b_scale_32x32: bool = False,
+    group_m: int = 4,
 ):
     """``store_nt`` = non-temporal output stores (pays when the output is larger than the
     256 MB infinity cache: o_proj at M 32768 -2.5%, nothing at qkv); ``tiles`` = (n_a, n_b)
@@ -909,6 +912,9 @@ def compile_mxfp8_gemm_4w(
     and the new accumulators share the 256 AGPRs half and half). Scale blocks are
     gathered one block ahead (at even steps) and read at the following odd step."""
     N_TILES_A, N_TILES_B = tiles
+    # group_m: rows of parent tiles per XCD group in ``_xcd_swizzle`` (use_xcd_remap only)
+    GROUP_M = int(group_m)
+    assert GROUP_M >= 1, group_m
     # batch > 1: a batched GEMM C[M, b, N] = A[M, b, K] @ W[b, N, K]^T run as one GEMM over
     # N_total = batch * n_per_batch columns: W [b, N, K] preshuffled, its scales
     # and C [M, b * N] are laid out as the dense N_total case; only A differs -- a column
@@ -954,7 +960,8 @@ def compile_mxfp8_gemm_4w(
             + (f"_b{BATCH}n{N_PER_B}" if BATCH > 1 else "")
             + ("_asrm" if A_SCALE_RM else "")
             + ("_w32" if B_32X32 else "")
-            + ("_fq" if FUSE_Q else ""))  # fmt: skip
+            + ("_fq" if FUSE_Q else "")
+            + (f"_gm{GROUP_M}" if GROUP_M != 4 else ""))  # fmt: skip
     SCALE_SLOTS = _SCALE_SLOTS
     OUT_LDS_BYTES = _N_WAVES * 2 * 16 * 32 * N_TILES_B
 
@@ -1012,7 +1019,7 @@ def compile_mxfp8_gemm_4w(
                 parent, sub = _divmod_nonneg(t, SUB_SPLIT)
                 parent = fx.Int32(tile_off) + parent
             if const_expr(use_xcd_remap):
-                pi, pj = _xcd_swizzle(n_pid_m, n_blocks, parent)
+                pi, pj = _xcd_swizzle(n_pid_m, n_blocks, parent, GROUP_M)
             else:
                 pi, pj = parent // n_blocks, parent % n_blocks
             si, sj = _divmod_nonneg(sub, SUB_N)

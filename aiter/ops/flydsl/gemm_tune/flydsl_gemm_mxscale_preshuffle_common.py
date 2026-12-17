@@ -633,10 +633,11 @@ class FourWaveKernelInstance:
     xcd_remap: bool
     store_nt: bool
     split_k: int = 1
+    group_m: int = 4
 
     @property
     def name(self) -> str:
-        return make_mxfp8_4wave_kernel_name(self.xcd_remap, self.store_nt)
+        return make_mxfp8_4wave_kernel_name(self.xcd_remap, self.store_nt, self.group_m)
 
 
 def fits_shape_4wave(
@@ -654,6 +655,15 @@ kernels_list_4wave = {
     KERNEL_ID_BASE_4WAVE + i: FourWaveKernelInstance(xcd, nt)
     for i, (xcd, nt) in enumerate((x, n) for x in (True, False) for n in (False, True))
 }
+# XCD groups of 8 parent-tile rows (``_xcd_swizzle``; the default is 4) keep W longer in
+# an XCD's L2 -- a per-shape win (large N / K weights), so extra candidates with ids after
+# the original four.
+kernels_list_4wave.update(
+    {
+        KERNEL_ID_BASE_4WAVE + 4 + i: FourWaveKernelInstance(True, nt, group_m=8)
+        for i, nt in enumerate((False, True))
+    }
+)
 
 
 # ===========================================================================
