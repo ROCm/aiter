@@ -5,7 +5,12 @@
         "BLOCK_K": 64,
         "NUM_BUFFERS": 5,
         "num_warps": 2,
-        "kernel_type": "bandwidth_bound"
+        "waves_per_eu": 0,
+        "READ_AHEAD": 0,
+        "REGISTER_STORE": 1,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     },
     "any": {
         "BLOCK_M": 64,
@@ -13,6 +18,11 @@
         "BLOCK_K": 64,
         "NUM_BUFFERS": 4,
         "num_warps": 2,
-        "kernel_type": "bandwidth_bound"
+        "waves_per_eu": 0,
+        "READ_AHEAD": 0,
+        "REGISTER_STORE": 1,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "B2B_WMMA": 0
     }
 }
