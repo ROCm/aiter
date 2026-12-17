@@ -140,6 +140,7 @@ def common_mha_fwd_fake_tensors(
     return_softmax_lse: bool,
     return_dropout_randval: bool,
     out: torch.Tensor | None = None,
+    signed_scores: bool = False,
 ):
     batch_size = q.size(0)
     seqlen_q = q.size(1)
@@ -178,11 +179,11 @@ def common_mha_fwd_fake_tensors(
         assert dropout_p > 0, "return_dropout_randval requires p_dropout > 0"
         p = torch.empty(
             (batch_size, num_heads, seqlen_q, seqlen_k),
-            dtype=torch.uint8,
+            dtype=torch.float32 if signed_scores else torch.uint8,
             device=q.device,
         )
     else:
-        p = torch.empty((0,), device=q.device)
+        p = q.new_empty((0,))
 
     rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
 
@@ -211,9 +212,17 @@ def gen_mha_fwd_fake_tensors(
     v_descale: Tensor | None = None,
     sink_ptr: Tensor | None = None,
     gen: torch.Generator | None = None,
+    signed_scores: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return common_mha_fwd_fake_tensors(
-        q, k, v, dropout_p, return_softmax_lse, return_dropout_randval, out
+        q,
+        k,
+        v,
+        dropout_p,
+        return_softmax_lse,
+        return_dropout_randval,
+        out,
+        signed_scores,
     )
 
 
@@ -223,7 +232,7 @@ def gen_mha_fwd_fake_tensors(
     gen_func=cmdGenFunc_mha_fwd,
     gen_fake=gen_mha_fwd_fake_tensors,
 )
-def mha_fwd(
+def _mha_fwd_ck(
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -246,6 +255,198 @@ def mha_fwd(
     sink_ptr: Tensor | None = None,
     gen: Generator | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]: ...
+
+
+@torch.compiler.assume_constant_result
+def _dense_on_gfx950():
+    # Keep ROCm device discovery outside the Dynamo graph.
+    return get_gfx_runtime() == "gfx950"
+
+
+def _use_dense_flydsl():
+    return _FLYDSL_AVAILABLE and _dense_on_gfx950()
+
+
+def _supports_dense_flydsl(q, v):
+    return (
+        _use_dense_flydsl()
+        and q.dtype
+        in (torch.bfloat16, torch.float16, torch.float32, torch.float8_e4m3fn)
+        and (
+            (q.size(-1) <= 256 and v.size(-1) <= 256)
+            or (
+                q.dtype == torch.float8_e4m3fn
+                and q.size(-1) == 320
+                and v.size(-1) in (64, 96)
+            )
+        )
+    )
+
+
+def _gfx950_bf16_fwd_backend(
+    sq, sk, batch_heads, d, dv, causal, *, window_left=-1, sink=None
+):
+    """MI355X preference. The selected kernel must also pass its capability gate."""
+    if window_left >= 0 or sink is not None:
+        return "flydsl"
+    if dv != 128 or d not in (128, 192) or sq <= 128 or sk == 0:
+        return "flydsl"
+
+    # With 128-row tiles, 32768 query rows give one block per CU on MI355X.
+    # The crossover differs for causal and full attention.
+    rows = batch_heads * sq
+    if sq != sk:
+        if min(sq, sk) >= 2048:
+            if sq < sk:
+                return "asm" if d == 192 and not causal else "opus"
+            return "asm" if d == 192 and causal else "flydsl"
+        return "asm" if d == 192 and not causal and sk >= 256 else "flydsl"
+
+    # Dense uses 64-row tiles on small grids. Causal tiles can use two
+    # blocks per CU to balance the work along the diagonal.
+    if causal and rows <= 32768:
+        return "flydsl"
+    if d == 128:
+        if causal:
+            return "asm" if sq >= 6144 or rows >= 98304 else "opus"
+        if rows <= 16384 or sq <= 512 or (sq <= 1024 and rows < 32768):
+            return "flydsl"
+        return "asm" if sq >= 1536 and rows < 32768 else "opus"
+
+    if causal:
+        if 1024 < sq < 2048 and rows >= 98304:
+            return "flydsl"
+        return "opus" if rows >= 131072 else "asm"
+    return "opus" if rows >= 49152 else "asm"
+
+
+def _gfx950_fp8_fwd_backend(sq, sk, batch_heads, d, dv, causal, descales):
+    """Prefer dense E4M3 except for measured MI355X fast paths."""
+    # Only per-tensor scales qualify. ASM failed the reference on nonuniform
+    # [B, Hkv] scales, and dual-wave only consumes per-tensor scales.
+    if any(s is None or s.shape != (1,) for s in descales):
+        return "flydsl"
+
+    rows = batch_heads * sq
+    if d == dv and d in (128, 256):
+        # Dual-wave can split a long KV reduction across workgroups.
+        if d == 128 and not causal and 0 < sq <= 128 and sk >= 4096:
+            return "native"
+        # At 128 rows per block, full attention crosses over at 384 blocks.
+        # D128 also benefits on long sequences with fewer query heads.
+        if d == 128 and not causal and sq == sk and sq >= 3072 and rows >= 24576:
+            return "asm"
+        if sq == sk and sq >= 1536 and rows >= (98304 if causal else 49152):
+            return "asm"
+        if not causal and sq > sk >= 2048 and rows >= 65536:
+            return "asm"
+        return "flydsl"
+
+    # On wide self-attention grids Dense wins for D64 and D192/V128.
+    # D192 needs more than one grid of 256-row blocks on 256 CUs.
+    if (
+        sq == sk
+        and batch_heads >= 16
+        and (d == dv == 64 or (d == 192 and dv == 128 and rows > 65536))
+    ):
+        return "flydsl"
+
+    # Keep dual-wave for small head counts and the intermediate full
+    # D192/V128 grids where it still beats Dense.
+    if sq == sk and d == 192 and dv == 128:
+        if not causal and sq >= 1536 and 49152 <= rows <= 65536:
+            return "native"
+        if sq >= 4096 and (batch_heads <= 8 or (not causal and rows >= 131072)):
+            return "native"
+        return "flydsl"
+
+    # The remaining dual-wave wins have a narrow V and long context.
+    if (
+        dv <= 128
+        and min(sq, sk) >= 2048
+        and max(sq, sk) >= 4096
+        and (not causal or (d == 192 and dv == 96 and sq == sk))
+    ):
+        return "native"
+    return "flydsl"
+
+
+def mha_fwd(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    dropout_p: float,
+    softmax_scale: float,
+    is_causal: bool,
+    window_size_left: int,
+    window_size_right: int,
+    sink_size: int,
+    return_softmax_lse: bool,
+    return_dropout_randval: bool,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_kv: torch.Tensor | None = None,
+    out: Tensor | None = None,
+    bias: Tensor | None = None,
+    alibi_slopes: Tensor | None = None,
+    q_descale: Tensor | None = None,
+    k_descale: Tensor | None = None,
+    v_descale: Tensor | None = None,
+    sink_ptr: Tensor | None = None,
+    gen: Generator | None = None,
+    signed_scores: bool = False,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    if signed_scores and not _use_dense_flydsl():
+        raise ValueError("signed dropout scores require gfx950 FlyDSL")
+    # Keep aliases visible to Inductor. A custom op cannot both mutate a
+    # supplied buffer and return that same tensor as a fresh result.
+    compiled = torch.compiler.is_compiling()
+    result = _dispatch_mha_fwd(
+        q,
+        k,
+        v,
+        dropout_p,
+        softmax_scale,
+        is_causal,
+        window_size_left,
+        window_size_right,
+        sink_size,
+        return_softmax_lse,
+        return_dropout_randval,
+        cu_seqlens_q,
+        cu_seqlens_kv,
+        None if compiled else out,
+        bias,
+        alibi_slopes,
+        q_descale,
+        k_descale,
+        v_descale,
+        sink_ptr,
+        gen,
+        signed_scores=signed_scores,
+    )
+    if compiled and out is not None:
+        value, lse, rand, state = result
+        if (
+            out.shape != value.shape
+            or out.dtype != value.dtype
+            or out.device != value.device
+        ):
+            raise ValueError("invalid output buffer")
+        return out.copy_(value), lse, rand, state
+    return result
+
+
+@torch_compile_guard(
+    mutates_args=["out"], gen_fake=gen_mha_fwd_fake_tensors, calling_func_=mha_fwd
+)
+def _dispatch_mha_fwd(*args, **kwargs):
+    # Both flash_attn_func's final else and direct calls arrive here. Dynamo
+    # traces the custom op and runs this dispatch with concrete device data.
+    if _use_dense_flydsl():
+        from .flydsl.fmha_kernels import flydsl_mha_fwd
+
+        return flydsl_mha_fwd(*args, **kwargs)
+    return _mha_fwd_ck(*args, **kwargs)
 
 
 def gen_mha_fwd_native_splitkv_fake_tensors(
@@ -1699,7 +1900,7 @@ def gen_mha_bwd_fake_tensors(
     gen_func=cmdGenFunc_mha_bwd,
     gen_fake=gen_mha_bwd_fake_tensors,
 )
-def mha_bwd(
+def _mha_bwd_ck(
     dout: Tensor,
     q: Tensor,
     k: Tensor,
@@ -1723,6 +1924,81 @@ def mha_bwd(
     sink: Tensor | None = None,
     d_sink: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]: ...
+
+
+def mha_bwd(
+    dout: Tensor,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    out: Tensor,
+    softmax_lse: Tensor,
+    dropout_p: float,
+    softmax_scale: float,
+    is_causal: bool,
+    window_size_left: int,
+    window_size_right: int,
+    deterministic: bool,
+    dq: Tensor | None = None,
+    dk: Tensor | None = None,
+    dv: Tensor | None = None,
+    dbias: Tensor | None = None,
+    bias: Tensor | None = None,
+    alibi_slopes: Tensor | None = None,
+    rng_state: Tensor | None = None,
+    gen: Generator | None = None,
+    sink: Tensor | None = None,
+    d_sink: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    # Keep aliases visible to Inductor. A custom op cannot both mutate a
+    # supplied buffer and return that same tensor as a fresh result.
+    compiled = torch.compiler.is_compiling()
+    result = _dispatch_mha_bwd(
+        dout,
+        q,
+        k,
+        v,
+        out,
+        softmax_lse,
+        dropout_p,
+        softmax_scale,
+        is_causal,
+        window_size_left,
+        window_size_right,
+        deterministic,
+        None if compiled else dq,
+        None if compiled else dk,
+        None if compiled else dv,
+        dbias,
+        bias,
+        alibi_slopes,
+        rng_state,
+        gen,
+        sink,
+        d_sink,
+    )
+    if compiled:
+        gq, gk, gv, delta = result
+        return (
+            dq.copy_(gq) if dq is not None else gq,
+            dk.copy_(gk) if dk is not None else gk,
+            dv.copy_(gv) if dv is not None else gv,
+            delta,
+        )
+    return result
+
+
+@torch_compile_guard(
+    mutates_args=["dq", "dk", "dv", "dbias", "d_sink"],
+    gen_fake=gen_mha_bwd_fake_tensors,
+    calling_func_=mha_bwd,
+)
+def _dispatch_mha_bwd(*args, **kwargs):
+    if _use_dense_flydsl():
+        from .flydsl.fmha_kernels import flydsl_mha_bwd
+
+        return flydsl_mha_bwd(*args, **kwargs)
+    return _mha_bwd_ck(*args, **kwargs)
 
 
 def gen_fmha_v3_bwd_fake_tensors(
@@ -2164,16 +2440,19 @@ def fmha_v3_varlen_bwd(
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]: ...
 
 
-def _reject_sink_autograd(entry, bwd_entry, grad_enabled, sink_ptr, *tensors):
-    """The forward applies the sink but every backward hard-codes sink=None, so a
-    gradient-tracked sink call would get dQ/dK/dV from a different softmax (and no
-    d_sink). Reject it instead. `grad_enabled` is passed in because grad mode is already
-    off inside autograd.Function.forward, where torch.is_grad_enabled() reads False.
-    """
+def _reject_sink_autograd(entry, bwd_entry, grad_enabled, sink_ptr, q, k, v):
+    """Only the gfx950 dense backward can return a sink gradient to autograd."""
+    if (
+        sink_ptr is not None
+        and entry == "flash_attn_func"
+        and _supports_dense_flydsl(q, v)
+        and q.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return
     if (
         sink_ptr is not None
         and grad_enabled
-        and any(t.requires_grad for t in (*tensors, sink_ptr))
+        and any(t.requires_grad for t in (q, k, v, sink_ptr))
     ):
         raise NotImplementedError(
             f"attention sink is not differentiable through {entry}; call under "
@@ -2244,6 +2523,25 @@ def _native_splitkv_heuristic(batch, nhead_q, seqlen_q, seqlen_k, num_cu):
     return min(g, kv_cap) if kv_cap > 0 else 0
 
 
+def _empty_kv_lse(q, sink, *, scaled_fp8, opus_compatible):
+    """Preserve the public empty-KV contract independently of kernel selection."""
+    shape = (q.size(0), q.size(2), q.size(1))
+    if scaled_fp8 or (ENABLE_CK and opus_compatible):
+        # The scaled FP8 and OPUS interfaces report the log of the
+        # denominator, including the virtual sink when one is present.
+        if sink is not None:
+            return (
+                sink[None, :, None]
+                .expand(shape)
+                .clone(memory_format=torch.contiguous_format)
+            )
+        value = -torch.inf
+    else:
+        # Historical CK and CK-free frontends use different sentinels.
+        value = torch.inf if ENABLE_CK else 0.0
+    return q.new_full(shape, value, dtype=torch.float32)
+
+
 def _flash_attn_forward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2267,7 +2565,6 @@ def _flash_attn_forward(
     sink_ptr: Tensor | None = None,
     out: torch.Tensor | None = None,
     num_splits: int = 0,
-    inference: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     batch_size, seqlen_q, nhead_q, hdim_q = q.shape
     _, seqlen_k, nhead_k, hdim_v = v.shape
@@ -2316,16 +2613,18 @@ def _flash_attn_forward(
         )
         ret = ret and (nhead_q % nhead_k == 0)
         ret = ret and (not swa)
+        # A zero bound still masks scores, except the normal causal right edge.
+        if _use_dense_flydsl():
+            ret = ret and window_size_left < 0 and (causal or window_size_right < 0)
         # The fmha_v3_fwd ASM kernels take no sink arguments: dispatching a call
         # with sink_ptr or sink_size to them would silently drop the sink term.
         # `not swa` does not exclude sinks, since a window that covers the whole
-        # sequence is reset to -1 above, so route any sink request to CK
-        # (mha_fwd), which applies sinks under both causal and window masks.
+        # sequence is reset to -1 above. mha_fwd applies both sink variants.
         ret = ret and (sink_size == 0 and sink_ptr is None)
         ret = ret and (q.dtype == dtypes.bf16 or is_fmha_v3_fp8())
         ret = ret and (cu_seqlens_q is None and cu_seqlens_kv is None)
         # FP8 ASM kernels assemble the GQA-shift from a fixed log2 table
-        # (1,2,4,8,16); arbitrary divisor ratios route to CK.
+        # (1,2,4,8,16). Other divisor ratios need the fallback.
         if is_fmha_v3_fp8():
             gqa_ratio = nhead_q // nhead_k
             ret = ret and ((gqa_ratio & (gqa_ratio - 1)) == 0)
@@ -2446,7 +2745,10 @@ def _flash_attn_forward(
     def _can_impl_fmha_fwd_hd128_bf16_opus():
         # Symmetric D_QK == D_V in {64, 128}: one kernel template, only the head dim
         # differs. The sliding window exists at D=128 only, and not with a sink.
-        if int(os.environ.get("AITER_ENABLE_FMHA_OPUS", "0")) == 0:
+        # Only the measured gfx950 preference opts in automatically.
+        # Explicit 0 still disables symmetric OPUS.
+        default = "1" if preferred == "opus" else "0"
+        if not int(os.getenv("AITER_ENABLE_FMHA_OPUS", default)):
             return False
         if hdim_q != hdim_v or hdim_q not in (64, 128):
             return False
@@ -2464,7 +2766,7 @@ def _flash_attn_forward(
         return not seqlen_k * kv_stride * k.element_size() >= 1 << 32
 
     def _can_impl_fmha_fwd_hd192_v128_bf16_opus():
-        # OPUS gfx950 dense D_QK=192 / D_V=128 bf16 forward. Enabled by DEFAULT (no env)
+        # OPUS gfx950 dense D_QK=192 / D_V=128 bf16 forward.
         if int(os.environ.get("AITER_DISABLE_FMHA_OPUS", "0")) != 0:
             return False
         # No sliding window or sink on this head-dim pair; only D=128 / symmetric do.
@@ -2512,7 +2814,7 @@ def _flash_attn_forward(
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
 
     # Validate newly added optional cumulative length / padded arrays if provided.
-    # They are currently only plumbed through for future CK support enabling per-batch padding.
+    # Differences give the logical lengths of padded BSHD sequences.
     def _validate_cu(name: str, x: torch.Tensor | None):
         if x is None:
             return
@@ -2524,7 +2826,56 @@ def _flash_attn_forward(
     _validate_cu("cu_seqlens_kv", cu_seqlens_kv)
 
     assert num_splits >= 0, f"num_splits must be >= 0 (0=auto), got {num_splits}"
-    if can_impl_fmha_native():
+    # Keep the original dispatch on other architectures and when FlyDSL is
+    # unavailable. A rejected preference falls through to the dense kernel.
+    preferred = None
+    empty_lse = None
+    if _supports_dense_flydsl(q, v):
+        if seqlen_k == 0:
+            # Keep normal argument validation, output and RNG handling in
+            # Dense. Allocate the public LSE once, without a backend rewrite.
+            preferred = "flydsl"
+            if return_lse:
+                empty_lse = _empty_kv_lse(
+                    q,
+                    sink_ptr,
+                    scaled_fp8=q.dtype == torch.float8_e4m3fn and q_descale is not None,
+                    opus_compatible=can_impl_fmha_fwd_bf16_opus(),
+                )
+                return_lse = False
+        elif q.dtype == torch.bfloat16:
+            preferred = _gfx950_bf16_fwd_backend(
+                seqlen_q,
+                seqlen_k,
+                batch_size * nhead_q,
+                hdim_q,
+                hdim_v,
+                causal,
+                window_left=window_size_left,
+                sink=sink_ptr,
+            )
+            # OPUS rounds scaled Q to BF16. Backward recomputes unrounded QK.
+            if (
+                preferred == "opus"
+                and return_lse
+                and any(t.requires_grad for t in (q, k, v))
+            ):
+                preferred = "flydsl"
+            if preferred == "opus" and int(os.getenv("AITER_DISABLE_FMHA_OPUS", "0")):
+                preferred = "flydsl"
+        elif q.dtype == torch.float8_e4m3fn:
+            preferred = _gfx950_fp8_fwd_backend(
+                seqlen_q,
+                seqlen_k,
+                batch_size * nhead_q,
+                hdim_q,
+                hdim_v,
+                causal,
+                (q_descale, k_descale, v_descale),
+            )
+        else:
+            preferred = "flydsl"
+    if preferred is None and can_impl_fmha_native():
         ns = (
             num_splits
             if num_splits >= 1
@@ -2547,7 +2898,7 @@ def _flash_attn_forward(
             return out_, softmax_lse, S_dmask, rng_state
         # ns <= 1 (0 = heuristic fallback, 1 = forced no-split) -> existing dispatch
     # can_impl_fmha_native() False -> num_splits ignored, existing dispatch
-    if can_impl_fmha_fwd_with_sink_asm():
+    if preferred is None and can_impl_fmha_fwd_with_sink_asm():
         # gfx1250 ASM bf16 path: q/k/v are bshd; kernel reads strides directly,
         # no API-side permute.  softmax_scale is forwarded as-is (kernel applies
         # it internally to Q·K^T).  sink_ptr is passed through verbatim -- it is
@@ -2570,7 +2921,7 @@ def _flash_attn_forward(
         )
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif can_impl_fmha_fwd_mxfp8_asm():
+    elif preferred is None and can_impl_fmha_fwd_mxfp8_asm():
         # gfx1250 ASM MXFP8 path: fp8 q/k/v with e8m0 block-scale descales.
         # q/k/v are bshd; the kernel reads strides directly (no API-side
         # permute).  Output is bf16; softmax_scale is forwarded as-is.
@@ -2588,7 +2939,7 @@ def _flash_attn_forward(
         )
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif can_impl_fmha_fwd_bf16_opus():
+    elif preferred in (None, "opus") and can_impl_fmha_fwd_bf16_opus():
         # OPUS gfx950 dense forward (shared entry point; dispatches symmetric D=64/128
         # vs D_QK=192/D_V=128 in C++ by head dim). The S_dmask/rng slots stay unused
         # placeholders (the gate guarantees no dropout mask).
@@ -2610,7 +2961,7 @@ def _flash_attn_forward(
         )
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif can_impl_fmha_v3_fwd() and seqlen_q > 128:  # Prefer CK for decode cases
+    elif preferred in (None, "asm") and seqlen_q > 128 and can_impl_fmha_v3_fwd():
         out_, softmax_lse, S_dmask, rng_state = fmha_v3_fwd(
             q,
             k,
@@ -2631,40 +2982,40 @@ def _flash_attn_forward(
             v_descale,
             None,
         )
+    elif (
+        preferred is not None
+        and q.dtype == torch.float8_e4m3fn
+        and q_descale is not None
+        and k_descale is not None
+        and v_descale is not None
+        and out is None
+        and not dropout_p
+        and not return_softmax
+        and bias is None
+        and alibi_slopes is None
+        and cu_seqlens_q is None
+        and cu_seqlens_kv is None
+    ):
+        out_, softmax_lse = _dense_fp8_forward(
+            q,
+            k,
+            v,
+            q_descale,
+            k_descale,
+            v_descale,
+            softmax_scale,
+            causal,
+            window_size_left,
+            window_size_right,
+            sink_size,
+            sink_ptr,
+            return_lse,
+            fp32_output=False,
+            prefer_native=preferred == "native",
+        )
+        S_dmask = q.new_empty((0,))
+        rng_state = q.new_empty((2,), dtype=torch.int64)
     else:
-        # Only replace CK. The training path needs CK's Philox state for backward.
-        if (
-            inference
-            and _FLYDSL_AVAILABLE
-            and not torch.compiler.is_compiling()
-            and window_size_left == -1
-            and (window_size_right == -1 or (causal and window_size_right == 0))
-            and sink_size == 0
-            and sink_ptr is None
-            and bias is None
-            and alibi_slopes is None
-            and cu_seqlens_q is None
-            and cu_seqlens_kv is None
-            and q_descale is None
-            and k_descale is None
-            and v_descale is None
-            and out is None
-            and num_splits <= 1
-        ):
-            from .flydsl.fmha_kernels import flydsl_mha_fwd
-
-            result = flydsl_mha_fwd(
-                q,
-                k,
-                v,
-                dropout_p=dropout_p,
-                softmax_scale=softmax_scale,
-                causal=causal,
-                return_lse=return_lse,
-                return_attn_probs=return_softmax,
-            )
-            if result is not None:
-                return result
         out_, softmax_lse, S_dmask, rng_state = mha_fwd(
             q,
             k,
@@ -2687,8 +3038,10 @@ def _flash_attn_forward(
             v_descale,
             sink_ptr,
             None,
-            # custom_build_args={"md_name": md_name, "blob_gen_cmd": blob_gen_cmd},
+            signed_scores=preferred is not None and not ENABLE_CK and return_softmax,
         )
+    if empty_lse is not None:
+        softmax_lse = empty_lse
     return out_, softmax_lse, S_dmask, rng_state
 
 
@@ -2913,6 +3266,12 @@ def _flash_attn_backward_fake(
     how_v3_bf16_cvt: int | None = 1,
     sink: Tensor | None = None,
     d_sink: Tensor | None = None,
+    cu_q: Tensor | None = None,
+    cu_k: Tensor | None = None,
+    sink_size: int = 0,
+    dslopes: Tensor | None = None,
+    dlse: Tensor | None = None,
+    use_flydsl: bool = False,
 ) -> torch.Tensor:
     batch_size = q.size(0)
     seqlen_q = q.size(1)
@@ -2927,7 +3286,8 @@ def _flash_attn_backward_fake(
 
 
 @torch_compile_guard(
-    mutates_args=["dq", "dk", "dv"], gen_fake=_flash_attn_backward_fake
+    mutates_args=["dq", "dk", "dv", "dbias", "d_sink", "dslopes"],
+    gen_fake=_flash_attn_backward_fake,
 )
 def _flash_attn_backward(
     dout: torch.Tensor,
@@ -2953,6 +3313,12 @@ def _flash_attn_backward(
     how_v3_bf16_cvt: int | None = 1,
     sink: Tensor | None = None,
     d_sink: Tensor | None = None,
+    cu_q: Tensor | None = None,
+    cu_k: Tensor | None = None,
+    sink_size: int = 0,
+    dslopes: Tensor | None = None,
+    dlse: Tensor | None = None,
+    use_flydsl: bool = False,
 ) -> torch.Tensor:
     # rtna & rtz are deprecated in gfx950
     if get_gfx() == "gfx950" and how_v3_bf16_cvt != 0:
@@ -3041,6 +3407,49 @@ def _flash_attn_backward(
     if get_gfx() == "gfx1250":
         is_v3_atomic_fp32 = True
 
+    # ASM cannot consume padding, sink tokens or a gradient of the LSE.
+    if use_flydsl and (
+        seqlen_k == 0
+        or q.dtype == torch.float32
+        or not can_impl_fmha_v3_bwd_
+        or cu_q is not None
+        or cu_k is not None
+        or sink_size
+        or sink is not None
+        or dlse is not None
+        or (not causal and window_size_right == 0)
+    ):
+        from .flydsl.fmha_kernels import flydsl_mha_bwd
+
+        return flydsl_mha_bwd(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            softmax_lse,
+            dropout_p,
+            softmax_scale,
+            causal,
+            window_size_left,
+            window_size_right,
+            deterministic,
+            dq,
+            dk,
+            dv,
+            dbias,
+            bias,
+            alibi_slopes,
+            rng_state,
+            sink=sink,
+            d_sink=d_sink,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_kv=cu_k,
+            sink_size=sink_size,
+            dslopes=dslopes,
+            dlse=dlse,
+        )[3]
+
     if can_impl_fmha_v3_bwd_:
         if dq is not None:
             dq.zero_()
@@ -3077,7 +3486,7 @@ def _flash_attn_backward(
             dk,
             dv,
             softmax_d,
-        ) = mha_bwd(
+        ) = _mha_bwd_ck(
             dout,
             q,
             k,
@@ -3129,7 +3538,10 @@ class FlashAttnFunc(torch.autograd.Function):
         sink_ptr: Tensor | None = None,
         num_splits: int = 0,
     ):
-        is_grad = is_grad_enabled and any(x.requires_grad for x in [q, k, v])
+        is_grad = is_grad_enabled and any(
+            t is not None and t.requires_grad
+            for t in (q, k, v, bias, alibi_slopes, sink_ptr)
+        )
         _reject_sink_autograd(
             "flash_attn_func", "mha_bwd", is_grad_enabled, sink_ptr, q, k, v
         )
@@ -3157,24 +3569,37 @@ class FlashAttnFunc(torch.autograd.Function):
             q_descale=None,
             k_descale=None,
             v_descale=None,
-            return_lse=return_lse,
+            return_lse=return_lse or is_grad,
             return_softmax=return_softmax and dropout_p > 0,
             how_v3_bf16_cvt=how_v3_bf16_cvt,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_kv=cu_seqlens_kv,
             sink_ptr=sink_ptr,  # fwd kernel still uses sink_ptr naming
             num_splits=num_splits,
-            inference=not is_grad,
         )
         if is_grad:
-            assert return_lse
-            ctx.save_for_backward(q, k, v, out_padded, softmax_lse, rng_state)
+            ctx.set_materialize_grads(False)
+            ctx.save_for_backward(
+                q,
+                k,
+                v,
+                out_padded,
+                softmax_lse,
+                rng_state,
+                bias,
+                alibi_slopes,
+                cu_seqlens_q,
+                cu_seqlens_kv,
+                sink_ptr,
+            )
+            ctx.use_flydsl = _use_dense_flydsl()
+            # The CK-free empty-KV zero is a constant, even with a sink.
+            ctx.use_dlse = return_lse and (k.size(1) != 0 or ENABLE_CK)
+            ctx.head_size_v_og = head_size_v_og
             ctx.dropout_p = dropout_p
             ctx.softmax_scale = softmax_scale
             ctx.causal = causal
             ctx.window_size = window_size
-            ctx.bias = bias
-            ctx.alibi_slopes = alibi_slopes
             ctx.deterministic = deterministic
             ctx.head_size_q_og = head_size_q_og
             ctx.is_v3_atomic_fp32 = is_v3_atomic_fp32
@@ -3185,18 +3610,27 @@ class FlashAttnFunc(torch.autograd.Function):
         if return_lse:
             result.append(softmax_lse)
         if return_softmax:
-            result.append(S_dmask)
+            result.append(None if not ENABLE_CK and not dropout_p else S_dmask)
 
         return result[0] if len(result) == 1 else tuple(result)
 
     @staticmethod
     def backward(ctx, dout, *args):
-        q, k, v, out, softmax_lse, rng_state = ctx.saved_tensors
+        q, k, v, out, softmax_lse, rng_state, bias, slopes, cuq, cuk, sink = (
+            ctx.saved_tensors
+        )
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-        bias = ctx.bias
-        dbias = torch.empty_like(bias) if bias is not None else None
+        dbias = torch.empty_like(bias) if ctx.needs_input_grad[7] else None
+        dslopes = (
+            torch.empty_like(slopes)
+            if ctx.use_flydsl and ctx.needs_input_grad[8]
+            else None
+        )
+        d_sink = torch.empty_like(sink) if ctx.needs_input_grad[17] else None
         head_size_q_og = ctx.head_size_q_og
-        head_size_v_og = dout.size(3)
+        head_size_v_og = ctx.head_size_v_og
+        if dout is None:
+            dout = torch.zeros_like(out[..., :head_size_v_og])
         dout_padded = dout
         if head_size_v_og % 8 != 0:
             dout_padded = torch.nn.functional.pad(dout, [0, 8 - head_size_v_og % 8])
@@ -3216,14 +3650,20 @@ class FlashAttnFunc(torch.autograd.Function):
             ctx.causal,
             int(ctx.window_size[0]),
             int(ctx.window_size[1]),
-            ctx.bias,
-            ctx.alibi_slopes,
+            bias,
+            slopes,
             ctx.deterministic,
             rng_state,
             ctx.is_v3_atomic_fp32,
             ctx.how_v3_bf16_cvt,
-            sink=None,
-            d_sink=None,
+            sink=sink,
+            d_sink=d_sink,
+            cu_q=cuq,
+            cu_k=cuk,
+            sink_size=int(ctx.window_size[2]) if len(ctx.window_size) == 3 else 0,
+            dslopes=dslopes,
+            dlse=args[0] if ctx.use_dlse else None,
+            use_flydsl=ctx.use_flydsl,
         )
         dq = dq[..., :head_size_q_og]  # We could have padded the head dimension
         dk = dk[..., :head_size_q_og]
@@ -3246,9 +3686,7 @@ class FlashAttnFunc(torch.autograd.Function):
         # 15 how_v3_bf16_cvt
         # 16 cu_seqlens_q
         # 17 cu_seqlens_kv
-        # 18 sink_ptr (fwd-only sink scores; not differentiable via autograd.
-        #              bwd sink gradient d_sink is computed inside mha_bwd kernel,
-        #              not returned here as a positional gradient.)
+        # 18 sink_ptr
         # 19 num_splits
         # Need to return exactly 19 gradient entries.
         return (
@@ -3260,7 +3698,7 @@ class FlashAttnFunc(torch.autograd.Function):
             None,  # causal
             None,  # window_size
             dbias,  # bias
-            None,  # alibi_slopes
+            dslopes,  # alibi_slopes
             None,  # deterministic
             None,  # return_lse
             None,  # return_softmax
@@ -3269,9 +3707,97 @@ class FlashAttnFunc(torch.autograd.Function):
             None,  # how_v3_bf16_cvt
             None,  # cu_seqlens_q
             None,  # cu_seqlens_kv
-            None,  # sink_ptr (not differentiable; bwd uses sink/d_sink args separately)
+            d_sink,  # sink_ptr
             None,  # num_splits
         )
+
+
+def _dense_fp8_fake(
+    q,
+    k,
+    v,
+    q_descale,
+    k_descale,
+    v_descale,
+    scale,
+    causal,
+    left,
+    right,
+    sink_size,
+    sink,
+    return_lse,
+    fp32_output,
+    prefer_native=False,
+):
+    dtype = torch.float32 if fp32_output else torch.bfloat16
+    return (
+        q.new_empty((*q.shape[:-1], v.size(-1)), dtype=dtype),
+        q.new_empty(
+            (q.size(0), q.size(2), q.size(1)) if return_lse else (0,),
+            dtype=torch.float32,
+        ),
+    )
+
+
+@torch_compile_guard(mutates_args=[], gen_fake=_dense_fp8_fake)
+def _dense_fp8_forward(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    q_descale: Tensor,
+    k_descale: Tensor,
+    v_descale: Tensor,
+    scale: float | None,
+    causal: bool,
+    left: int,
+    right: int,
+    sink_size: int,
+    sink: Tensor | None,
+    return_lse: bool,
+    fp32_output: bool,
+    prefer_native: bool = False,
+) -> tuple[Tensor, Tensor]:
+    """Use dual-wave only for eligible fast paths. Dense handles every decline."""
+    from .flydsl.fmha_kernels import flydsl_flash_attn_batch_fwd, flydsl_mha_fwd
+
+    if scale is None:
+        scale = q.size(-1) ** -0.5
+    if prefer_native and not fp32_output:
+        native = flydsl_flash_attn_batch_fwd(
+            q,
+            k,
+            v,
+            softmax_scale=scale,
+            causal=causal,
+            return_lse=return_lse,
+            window_size=(left, right, sink_size),
+            sink=sink,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+        )
+        if native is not None:
+            return (
+                native if return_lse else (native, q.new_empty(0, dtype=torch.float32))
+            )
+    out, lse, _, _ = flydsl_mha_fwd(
+        q,
+        k,
+        v,
+        0.0,
+        scale,
+        causal,
+        left,
+        right,
+        sink_size,
+        return_lse,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        sink_ptr=sink,
+        fp32_output=fp32_output,
+    )
+    return out, lse
 
 
 def flash_attn_func(
@@ -3298,8 +3824,17 @@ def flash_attn_func(
 ):
     """dropout_p should be set to 0.0 during evaluation
 
-    On gfx950, eligible dense bf16/fp16 inference calls use FlyDSL in place of
-    the CK fallback. Set AITER_DISABLE_FLYDSL_MHA_FWD=1 to retain CK.
+    On gfx950 with FlyDSL installed, dense attention selects OPUS, ASM v3 or
+    FlyDSL by shape for either value of ENABLE_CK. ENABLE_CK=0 retains the
+    Triton-style dropout scores and empty-KV LSE. Symmetric BF16 OPUS
+    is enabled on measured fast paths unless AITER_ENABLE_FMHA_OPUS=0.
+    Dense FlyDSL is the default for scaled E4M3 inference.
+
+    On gfx950 with FlyDSL, an empty KV tensor produces zero output. With
+    return_lse=True, scaled FP8 and OPUS-compatible BF16 with CK enabled
+    return -inf or the sink logit. Other inputs use +inf with CK enabled
+    and zero with CK disabled. Scaled FP8 keeps its convention in both modes.
+    A fully masked row in a nonempty KV tensor has LSE -inf or the sink logit.
 
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in KV with fewer heads
     than Q. Note that the number of heads in Q must be divisible by the number of heads in KV.
@@ -3343,7 +3878,7 @@ def flash_attn_func(
         cu_seqlens_q: (batch_size + 1,). The cumulative sequence lengths of the query sequences.
         cu_seqlens_kv: (batch_size + 1,). The cumulative sequence lengths of the key/value sequences.
         sink_ptr: (nheads,), fp32. Optional valueless attention-sink logit per query
-            head. Sink-enabled calls are forward-only and must run without autograd.
+            head. The gfx950 FlyDSL dense path also supports sink gradients.
         num_splits: int. Number of key/value splits for the native split-K forward path.
             0 (default) lets aiter decide via a heuristic; 1 disables split-K (uses the
             standard CK/ASM dispatch); >=2 forces the native split-K kernel with that many
@@ -3361,9 +3896,8 @@ def flash_attn_func(
         "flash_attn_func", "mha_bwd", torch.is_grad_enabled(), sink_ptr, q, k, v
     )
 
-    # FlyDSL path returns result if supported, None otherwise. window_size[2] (sink
-    # size) is unsupported: the FlyDSL gate rejects it, and this screen keeps it off
-    # the path so a sink-token request is never silently dropped.
+    # Only the dense kernel consumes sink tokens. The dedicated FP8 and
+    # gfx1250 paths must decline them without dropping the mask.
     _descales = (q_descale, k_descale, v_descale)
     _has_any_descale = any(d is not None for d in _descales)
     if _has_any_descale and not all(d is not None for d in _descales):
@@ -3371,12 +3905,51 @@ def flash_attn_func(
             "FP8 attention requires q_descale, k_descale, and v_descale together"
         )
 
-    # The FlyDSL forward returns a plain tensor with no autograd graph, so it must
-    # not take requests that need gradients.
+    # The dedicated FP8 and gfx1250 kernels bypass FlashAttnFunc autograd.
     is_grad = torch.is_grad_enabled() and any(x.requires_grad for x in [q, k, v])
+    dense_flydsl = _supports_dense_flydsl(q, v)
+    use_dense_dispatch = ENABLE_CK or dense_flydsl
+    if (
+        dense_flydsl
+        and q.dtype == torch.float8_e4m3fn
+        and _has_any_descale
+        and not is_grad
+        and not dropout_p
+        and not return_attn_probs
+        and bias is None
+        and alibi_slopes is None
+        and cu_seqlens_q is None
+        and cu_seqlens_kv is None
+    ):
+        out, lse, _, _ = _flash_attn_forward(
+            q,
+            k,
+            v,
+            dropout_p,
+            q.size(-1) ** -0.5 if softmax_scale is None else softmax_scale,
+            causal,
+            window_size[0],
+            window_size[1],
+            window_size[2] if len(window_size) == 3 else 0,
+            bias,
+            alibi_slopes,
+            q_descale,
+            k_descale,
+            v_descale,
+            return_lse,
+            False,
+            sink_ptr=sink_ptr,
+            num_splits=num_splits,
+        )
+        return (out, lse) if return_lse else out
     if (
         _FLYDSL_AVAILABLE
         and not is_grad
+        and not (
+            use_dense_dispatch
+            and _dense_on_gfx950()
+            and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        )
         and cu_seqlens_q is None
         and cu_seqlens_kv is None
         and num_splits <= 1
@@ -3409,49 +3982,50 @@ def flash_attn_func(
     # would be served unscaled. Say so rather than return a wrong answer.
     if _has_any_descale:
         raise RuntimeError(
-            "batched prequantized FP8 attention is served only by the gfx1250 FlyDSL "
-            "kernel; this configuration fell through to a backend without descale "
-            "support"
+            "batched prequantized FP8 attention requires a supported FlyDSL "
+            "configuration with descale support"
         )
 
-    if not ENABLE_CK:
-        from .triton.attention.mha import flash_attn_func as flash_attn_func_triton
-
-        return flash_attn_func_triton(
-            q=q,
-            k=k,
-            v=v,
-            dropout_p=dropout_p,
-            softmax_scale=softmax_scale,
-            causal=causal,
-            window_size=window_size,
-            bias=bias,
-            alibi_slopes=alibi_slopes,
-            deterministic=deterministic,
-            return_lse=return_lse,
-            return_attn_probs=return_attn_probs,
-            sink=sink_ptr,
+    if use_dense_dispatch:
+        return FlashAttnFunc.apply(
+            q,
+            k,
+            v,
+            dropout_p,
+            softmax_scale,
+            causal,
+            window_size,
+            bias,
+            alibi_slopes,
+            deterministic,
+            return_lse,
+            return_attn_probs,
+            torch.is_grad_enabled(),
+            True,  # is_v3_atomic_fp32
+            how_v3_bf16_cvt,
+            cu_seqlens_q,
+            cu_seqlens_kv,
+            sink_ptr,
+            num_splits,
         )
-    return FlashAttnFunc.apply(
-        q,
-        k,
-        v,
-        dropout_p,
-        softmax_scale,
-        causal,
-        window_size,
-        bias,
-        alibi_slopes,
-        deterministic,
-        return_lse,
-        return_attn_probs,
-        torch.is_grad_enabled(),
-        True,  # is_v3_atomic_fp32
-        how_v3_bf16_cvt,
-        cu_seqlens_q,
-        cu_seqlens_kv,
-        sink_ptr,
-        num_splits,
+
+    # CK-free builds on other GPUs and inputs outside FlyDSL's coverage.
+    from .triton.attention.mha import flash_attn_func as flash_attn_func_triton
+
+    return flash_attn_func_triton(
+        q=q,
+        k=k,
+        v=v,
+        dropout_p=dropout_p,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        window_size=window_size,
+        bias=bias,
+        alibi_slopes=alibi_slopes,
+        deterministic=deterministic,
+        return_lse=return_lse,
+        return_attn_probs=return_attn_probs,
+        sink=sink_ptr,
     )
 
 
@@ -5191,6 +5765,32 @@ def flash_attn_fp8_pertensor_func(
     softmax_scale=None,
     sink_ptr=None,
 ):
+    if (
+        not ENABLE_CK
+        and sink_ptr is None
+        and _supports_dense_flydsl(q, v)
+        and q.dtype == torch.float8_e4m3fn
+        and not (torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)))
+    ):
+        # The Triton v3 interface returns FP32. Store its accumulator directly
+        # instead of rounding through the BF16 result used by ASM.
+        out, _ = _dense_fp8_forward(
+            q,
+            k,
+            v,
+            q_descale,
+            k_descale,
+            v_descale,
+            softmax_scale,
+            causal,
+            window_size[0],
+            window_size[1],
+            window_size[2] if len(window_size) == 3 else 0,
+            sink_ptr,
+            False,
+            True,
+        )
+        return out
     if not ENABLE_CK and sink_ptr is None:
         from .triton.attention.mha_v3 import (
             flash_attn_func as flash_attn_func_v3_triton,
