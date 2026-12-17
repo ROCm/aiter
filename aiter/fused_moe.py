@@ -3881,9 +3881,9 @@ def _get_2stage_cfgs(
         logger.info("\033[0m")
 
     def _lookup_cfg(c2s):
-        """Return the row for `keys` and the token tier of that row."""
+        """Return the row for `keys`, and the token tier and CU count of that row."""
         if not c2s:
-            return None, None
+            return None, None, None
         primary, fallback = c2s
         lookup_keys = keys[:7] + (str(activation),) + keys[8:]
         tokens = [token]
@@ -3901,10 +3901,10 @@ def _get_2stage_cfgs(
             if result is not None:
                 if tuned_cu != cu_num:
                     log_tuned_cu_fallback("fused_moe", gfx, cu_num, tuned_cu)
-                return result, tier
-        return None, None
+                return result, tier, tuned_cu
+        return None, None, None
 
-    cfg, cfg_tier = _lookup_cfg(active_cfg_2stages)
+    cfg, cfg_tier, cfg_cu = _lookup_cfg(active_cfg_2stages)
     # The table the row comes from: the swiglu_limit table when it has one.
     cfg_tables = active_cfg_2stages
     limit_tag = (
@@ -3921,7 +3921,7 @@ def _get_2stage_cfgs(
         if limit_cfgs is None:
             limit_cfgs = get_cfg_2stages(limit_tune_file, tag=limit_tag)
             cfg_2stages_by_limit_tag[(limit_tune_file, limit_tag)] = limit_cfgs
-        limit_cfg, limit_tier = _lookup_cfg(limit_cfgs)
+        limit_cfg, limit_tier, limit_cu = _lookup_cfg(limit_cfgs)
         if limit_cfg is not None:
             if not _limit_row_clamps_silu(limit_cfg, gfx, q_type, q_dtype_w):
                 raise ValueError(
@@ -3930,7 +3930,8 @@ def _get_2stage_cfgs(
                     "swiglu_limit; retune with non-split CK SiLU instances or a "
                     "gfx942 FlyDSL config whose pipeline clamps"
                 )
-            cfg, cfg_tier, cfg_tables = limit_cfg, limit_tier, limit_cfgs
+            cfg, cfg_tier, cfg_cu = limit_cfg, limit_tier, limit_cu
+            cfg_tables = limit_cfgs
         else:
             logger.info(
                 f"[fused_moe] no row for {keys} with {limit_tag}; using default config"
@@ -3947,7 +3948,7 @@ def _get_2stage_cfgs(
         if replaced_tables is None:
             replaced_tables = get_cfg_2stages(table_file, tag=tag)
             cfg_2stages_by_limit_tag[(table_file, tag)] = replaced_tables
-        row, tier = _lookup_cfg(replaced_tables)
+        row, tier, _ = _lookup_cfg(replaced_tables)
         if (
             row is None
             or tier != cfg_tier
@@ -3960,7 +3961,7 @@ def _get_2stage_cfgs(
         """Whether ``tables`` hold the row under the call's own activation:
         a row found only through the act_type-agnostic table is not."""
         return bool(tables) and (
-            keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
+            keys[:1] + (cfg_cu, cfg_tier) + keys[3:7] + (str(activation),) + keys[8:]
             in tables[0]
         )
 
@@ -3980,7 +3981,7 @@ def _get_2stage_cfgs(
                 get_cfg_2stages(AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE)[0],
                 {},
             )
-        fp8_cfg, fp8_tier = _lookup_cfg(cfg_2stages_stage2_fp8)
+        fp8_cfg, fp8_tier, _ = _lookup_cfg(cfg_2stages_stage2_fp8)
         # A row of a smaller token tier does not replace a row of this tier.
         if fp8_cfg is not None and (cfg is None or fp8_tier >= cfg_tier):
             logger.info(
@@ -3996,7 +3997,7 @@ def _get_2stage_cfgs(
         lock_path = os.path.join(bd_dir, f"lock_fmoe_tune_{lock_name}")
         mp_lock(lock_path, MainFunc=MainFunc, FinalFunc=FinalFunc)
         cfg_2stages = get_cfg_2stages(tune_file)
-        cfg, _ = _lookup_cfg(cfg_2stages)
+        cfg, _, _ = _lookup_cfg(cfg_2stages)
         if cfg is None:
             logger.warning(f"Fmoe tuning not support for {keys}")
 

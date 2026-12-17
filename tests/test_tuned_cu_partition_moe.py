@@ -7,7 +7,7 @@ import importlib
 import pytest
 import torch
 
-from aiter import ActivationType, QuantType
+from aiter import ActivationType, QuantType, dtypes
 from aiter.jit.utils import chip_info
 from aiter.ops.flydsl import moe_a16w4_policy
 
@@ -77,6 +77,28 @@ def test_fused_moe_lookup_order(monkeypatch, cu_nums, token, rows, expected):
         )
     fused_moe.get_2stage_cfgs.cache_clear()
     assert hit.value.args[0] == expected
+
+
+def test_full_chip_flydsl_blockscale_row_runs_on_a_partition(monkeypatch):
+    """The row is tuned for the call's activation at the full chip's CU count."""
+    monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", lambda _: MI300X_DPX)
+    monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: MI300X_DPX)
+    monkeypatch.setattr(fused_moe, "get_cu_num", lambda: MI300X_DPX[0])
+    monkeypatch.setattr(fused_moe, "get_gfx_runtime", lambda: "gfx942")
+    fp8 = str(dtypes.fp8)
+    key = ("gfx942", 304, 64, 6144, 768, 128, 4, str(ActivationType.Silu), BF16, fp8)
+    key += (fp8, str(QuantType.per_1x128), True, False)
+    name = "impl__flydsl_gfx942__16_256_256_True:atomic:0:nt-s8"
+    row = {"block_m": 16, "ksplit": 0, "kernelName1": name}
+    monkeypatch.setattr(fused_moe, "cfg_2stages", ({key: row}, {}))
+    args = (64, 6144, 768, 128, 4, torch.bfloat16, dtypes.fp8, dtypes.fp8)
+    args += (QuantType.per_1x128, True, ActivationType.Silu, False, 0, 0)
+    fused_moe.get_2stage_cfgs.cache_clear()
+    try:
+        metadata = fused_moe.get_2stage_cfgs(*args)
+    finally:
+        fused_moe.get_2stage_cfgs.cache_clear()
+    assert metadata.full_impl is not None and metadata.block_m == 16
 
 
 @pytest.mark.parametrize(
