@@ -166,6 +166,24 @@ def get_gfx_runtime_for_device(device=None) -> str:
     return torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0].lower()
 
 
+# RDNA3 and RDNA3.5 targets: wave32, WMMA, 64 KB of LDS per workgroup.
+GFX11_ARCHS = (
+    "gfx1100",
+    "gfx1101",
+    "gfx1102",
+    "gfx1103",
+    "gfx1150",
+    "gfx1151",
+    "gfx1152",
+    "gfx1153",
+)
+
+
+def is_gfx11(gfx: str) -> bool:
+    """Whether ``gfx`` is one of ``GFX11_ARCHS``."""
+    return gfx in GFX11_ARCHS
+
+
 def _parse_asic_revision(value: str) -> int:
     """Parse rocminfo/hipinfo decimal or hex ASIC Revision, not chip revision."""
     token = value.split("(", 1)[0].strip()

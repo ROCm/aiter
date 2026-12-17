@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""FlyDSL W4A16 grouped (MoE) GEMM for RDNA3.5 (gfx115x, wave32).
+"""FlyDSL W4A16 grouped (MoE) GEMM for gfx11 (RDNA3 / RDNA3.5, wave32).
 
 One kernel serves both MoE GEMMs: ``out[r, :] = W[expert(r)] @ x[row(r), :]``
 for every routed row ``r``, with rows grouped by expert into 16-row blocks by
@@ -33,7 +33,7 @@ MAX_REDUCE_ROWS = 8
 # reduce kernels); more tokens are grouped into BLOCK_M-row blocks per expert.
 # The default; gfx1150 uses 3 at intermediate sizes above 512
 # (moe_w4a16_rdna._row_path_max_tokens).
-ROW_PATH_MAX_TOKENS = 5
+ROW_PATH_MAX_TOKENS = 8
 
 # A packed dword holds the nibbles of four element pairs, pair p at bits 4p
 # and 4p + 16. In an operand pair a nibble sits in the top mantissa bits of
@@ -850,8 +850,8 @@ def _build_gemm_reduce(
 
 
 # Columns of one top-k-sum workgroup: one wave, 8 elements (16 B) per lane.
-# More waves per workgroup measured no faster on gfx1151 and up to 13% slower
-# on gfx1150.
+# More waves per workgroup measured no faster, and up to 13% slower on
+# gfx1150.
 TOPK_SUM_COLS = 32 * 8
 
 
@@ -905,9 +905,8 @@ def _build_topk_sum(top_k: int, fp16: bool, has_ids: bool):
                 fx.Int32,
                 (r * rows_stride + col_ld) // 2,
                 vec=4,
-                # Each row is read once. Non-temporal loads make the stage
-                # 40-49% faster than plain ones on gfx1151 at 64-512 tokens
-                # (equal on gfx1150).
+                # Each row is read once. Non-temporal loads measured up to
+                # 40-49% faster than plain ones at 64-512 tokens.
                 cache_modifier=_NON_TEMPORAL,
             )
             if has_ids:

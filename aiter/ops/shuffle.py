@@ -576,10 +576,10 @@ def shuffle_scale_for_int4(scale: torch.Tensor, group_size: int = 32) -> torch.T
 def shuffle_weight_a16wi4_gfx11(
     w_qt: torch.Tensor, w_scale: torch.Tensor, gate_up: bool
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack symmetric int4 MoE weights for ``fused_moe`` on gfx1151.
+    """Pack symmetric int4 MoE weights for ``fused_moe`` on gfx11.
 
     ``fused_moe`` runs ``dtypes.i4x2`` weights with ``QuantType.per_1x32`` or
-    ``per_1x128`` on gfx1151 on the RDNA FlyDSL MoE
+    ``per_1x128`` on gfx11 on the RDNA FlyDSL MoE
     (``aiter.ops.flydsl.moe_w4a16_rdna``), which reads this layout instead of
     the CDNA a16wi4 preshuffle.
 

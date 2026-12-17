@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""W4A16 MoE for RDNA3.5 (gfx115x) on the FlyDSL WMMA kernels in
+"""W4A16 MoE for gfx11 (RDNA3 / RDNA3.5) on the FlyDSL WMMA kernels in
 ``kernels/moe_w4a16_rdna.py``.
 
-``aiter.fused_moe`` runs it on gfx1151 for symmetric int4 (``dtypes.i4x2``)
+``aiter.fused_moe`` runs it on gfx11 for symmetric int4 (``dtypes.i4x2``)
 weights packed by ``aiter.ops.shuffle.shuffle_weight_a16wi4_gfx11``, through
 ``fused_moe_a16wi4_gfx11``. The kernels themselves take int4 with a group size
 that is a multiple of 16, with or without zero points, packed by
@@ -15,7 +15,11 @@ import os
 
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx_runtime, get_gfx_runtime_for_device
+from aiter.jit.utils.chip_info import (
+    get_gfx_runtime,
+    get_gfx_runtime_for_device,
+    is_gfx11,
+)
 from aiter.ops.flydsl.kernels.moe_w4a16_rdna import (
     A16WI4_GFX11_LAYOUT,
     BLOCK_M,
@@ -59,10 +63,6 @@ __all__ = [
 ]
 
 
-# gfx115x targets with a known LDS capacity, both tested.
-_SUPPORTED_GFX = ("gfx1150", "gfx1151")
-
-
 def _target_arch() -> str:
     """FlyDSL's compile target, which also sizes the LDS budget."""
     from flydsl.runtime.device import get_rocm_arch
@@ -94,7 +94,7 @@ def flydsl_rdna_moe_supported() -> bool:
     so with another GPU first in the system or an override such as
     FLYDSL_GPU_ARCH). Queries the device, so it initializes the GPU runtime."""
     gfx, target = _arches()
-    return gfx in _SUPPORTED_GFX and target == gfx
+    return is_gfx11(gfx) and target == gfx
 
 
 # Buffer offsets are 32-bit, so a tensor must span less than this.
@@ -104,10 +104,10 @@ _MAX_SPAN_BYTES = 2**31
 def _check_arch() -> str:
     """The current device's arch, after checking it."""
     gfx, target = _arches()
-    if gfx not in _SUPPORTED_GFX or target != gfx:
+    if not is_gfx11(gfx) or target != gfx:
         raise ValueError(
-            f"the RDNA FlyDSL MoE needs {' or '.join(_SUPPORTED_GFX)} as the device "
-            f"and FlyDSL target, not {gfx} / {target}"
+            "the RDNA FlyDSL MoE needs a gfx11 device and the same FlyDSL "
+            f"target, not {gfx} / {target}"
         )
     return gfx
 
@@ -748,7 +748,7 @@ def fused_moe_a16wi4_gfx11(
     group_size: int,
     output: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``aiter.fused_moe``'s gfx1151 a16wi4 backend: SiLU-and-multiply MoE of
+    """``aiter.fused_moe``'s gfx11 a16wi4 backend: SiLU-and-multiply MoE of
     bf16 / fp16 ``hidden_states`` ``[M, K]`` with symmetric int4 weights.
 
     ``w1`` / ``w1_scale`` (rows gate then up) and ``w2`` / ``w2_scale`` come

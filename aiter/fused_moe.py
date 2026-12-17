@@ -41,6 +41,7 @@ from aiter.jit.utils.chip_info import (  # noqa: F401
     get_gfx,
     get_gfx_runtime,
     gfx_from_cu_num,
+    is_gfx11,
 )
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
@@ -441,7 +442,7 @@ def fused_moe(
     ``post_gemm2_rms_zero_centered`` treats the weight as zero-centred, so
     ``w + 1`` is applied.
 
-    On gfx1151, ``dtypes.i4x2`` weights with ``QuantType.per_1x32`` or
+    On gfx11, ``dtypes.i4x2`` weights with ``QuantType.per_1x32`` or
     ``per_1x128`` (symmetric int4 in groups of 32 or 128) run the RDNA FlyDSL
     MoE: w1 / w2 and their scales packed by
     ``aiter.ops.shuffle.shuffle_weight_a16wi4_gfx11``, bf16 or fp16
@@ -1080,7 +1081,7 @@ def _warn_flydsl_blockscale_fallback(reason: str) -> None:
     )
 
 
-# gfx1151 a16wi4: the RDNA FlyDSL MoE (aiter.ops.flydsl.moe_w4a16_rdna) runs
+# gfx11 a16wi4: the RDNA FlyDSL MoE (aiter.ops.flydsl.moe_w4a16_rdna) runs
 # symmetric int4 weights packed by shuffle_weight_a16wi4_gfx11, in groups of 32
 # or 128 along K.
 _A16WI4_GFX11_GROUP = {QuantType.per_1x32: 32, QuantType.per_1x128: 128}
@@ -1104,7 +1105,7 @@ def _fused_moe_a16wi4_gfx11(
     w2_scale,
     unsupported,
 ):
-    """Run a gfx1151 a16wi4 call on the RDNA FlyDSL MoE, or raise
+    """Run a gfx11 a16wi4 call on the RDNA FlyDSL MoE, or raise
     NotImplementedError for what it does not support. ``unsupported`` lists
     ``(name, used)`` pairs of the call's other options."""
     from aiter.ops.flydsl.moe_w4a16_rdna import BLOCK_M, fused_moe_a16wi4_gfx11
@@ -1124,7 +1125,7 @@ def _fused_moe_a16wi4_gfx11(
             why.append(name)
     if why:
         raise NotImplementedError(
-            "a16wi4 (int4 W) fused_moe on gfx1151 does not support: " + ", ".join(why)
+            "a16wi4 (int4 W) fused_moe on gfx11 does not support: " + ", ".join(why)
         )
     _validate_output_buffer_metadata(
         output, (topk_ids.shape[0], w2.shape[1]), act, hidden_states.device
@@ -1281,7 +1282,7 @@ def _fused_moe_impl(
         # uint8 on a torch without int4, which other weights use too.
         and dtypes.i4x2 != torch.uint8
         and quant_type in _A16WI4_GFX11_GROUP
-        and get_gfx_runtime() == "gfx1151"
+        and is_gfx11(get_gfx_runtime())
     ):
         return _fused_moe_a16wi4_gfx11(
             hidden_states,

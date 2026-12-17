@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""W4A16 MoE on the gfx115x FlyDSL WMMA kernels against a dequantized torch
+"""W4A16 MoE on the gfx11 FlyDSL WMMA kernels against a dequantized torch
 reference.
 
 The sweep covers the three routing paths: the row and fused-reduce kernels
@@ -217,7 +217,7 @@ def test_flydsl_moe_w4a16_rdna(
 
 
 def symmetric_weights(n_out, n_in, experts, group_size, gate_up):
-    """Symmetric int4 weights packed for ``fused_moe`` on gfx1151, from the
+    """Symmetric int4 weights packed for ``fused_moe`` on gfx11, from the
     inputs a caller has: signed values and ``[E, K // group, N]`` scales.
     Returns ``(w, scale, dequant)``."""
     q, s, _, d = quantize(n_out, n_in, experts, group_size, False, "cuda")
@@ -231,7 +231,7 @@ def symmetric_weights(n_out, n_in, experts, group_size, gate_up):
 def test_fused_moe_a16wi4_gfx11(
     tokens, hidden, inter, experts, top_k, group_size, dtype, invalid_routes=False
 ):
-    """``aiter.fused_moe`` with symmetric int4 weights on gfx1151 against the
+    """``aiter.fused_moe`` with symmetric int4 weights on gfx11 against the
     dequantized reference, and bit-identical to the kernels called directly."""
     torch.manual_seed(0)
     w1, c1, d1 = symmetric_weights(2 * inter, hidden, experts, group_size, True)
@@ -275,7 +275,7 @@ def test_fused_moe_a16wi4_gfx11(
         out.to(dtypes.fp32),
         rtol=2e-2,
         atol=2e-2 * ref.std().item(),
-        msg="fused_moe a16wi4 gfx1151",
+        msg="fused_moe a16wi4 gfx11",
     )
     bad = round(err * out.numel())
     assert bad <= MAX_MISMATCHED_ELEMENTS, f"fused_moe a16wi4: {bad} elements off"
@@ -314,7 +314,7 @@ def test_fused_moe_a16wi4_gfx11(
 
 
 def check_fused_moe_declines():
-    """``fused_moe`` refuses gfx1151 a16wi4 calls it cannot run, by name, and
+    """``fused_moe`` refuses gfx11 a16wi4 calls it cannot run, by name, and
     weights not packed by ``shuffle_weight_a16wi4_gfx11``."""
     hidden, inter, experts, top_k = 256, 128, 4, 2
     w1, c1, _ = symmetric_weights(2 * inter, hidden, experts, 32, True)
@@ -386,9 +386,9 @@ def check_fused_moe_declines():
 
 
 def check_fused_moe_chunks():
-    """Calls past the 32-bit offset limit run in chunks: with the limit at 8
-    tokens, 20 tokens (one without experts) run as 8 + 8 (grouped) + 4 (row)
-    into ``output`` and still match the reference."""
+    """Calls past the 32-bit offset limit run in chunks: with the limit just
+    above the row path, 20 tokens (two without experts) run as two grouped
+    chunks and a row chunk into ``output`` and still match the reference."""
     import aiter.ops.flydsl.moe_w4a16_rdna as rdna
 
     hidden, inter, experts, top_k, group = *MODEL_SHAPES[1], 128
@@ -399,12 +399,13 @@ def check_fused_moe_chunks():
     logits = torch.randn((20, experts), device="cuda")
     weights, ids = torch.softmax(logits, dim=-1).topk(top_k)
     ids = ids.to(torch.int32)
-    ids[9] = -1
+    ids[9] = ids[19] = -1
     ref = run_torch(x, d1, d2, weights, ids, round_gate_up=False, round_down=False)
     out = torch.full_like(x, torch.nan)
+    size = ROW_PATH_MAX_TOKENS + 1
     limit, moe = rdna._max_chunk_tokens, rdna._flydsl_rdna_moe
     chunks = []
-    rdna._max_chunk_tokens = lambda *args: 8
+    rdna._max_chunk_tokens = lambda *args: size
     rdna._flydsl_rdna_moe = lambda o, *args: chunks.append(o.size(0)) or moe(o, *args)
     try:
         fused_moe(
@@ -420,7 +421,7 @@ def check_fused_moe_chunks():
         )
     finally:
         rdna._max_chunk_tokens, rdna._flydsl_rdna_moe = limit, moe
-    assert chunks == [8, 8, 4], chunks
+    assert chunks == [size, size, 20 - 2 * size], chunks
     assert out.isfinite().all(), "fused_moe in chunks: rows left unwritten"
     err = checkAllclose(
         ref, out.float(), rtol=2e-2, atol=2e-2 * ref.std().item(), msg="chunks"
@@ -754,7 +755,7 @@ def main():
 
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="W4A16 MoE on the gfx115x FlyDSL kernels",
+        description="W4A16 MoE on the gfx11 FlyDSL kernels",
     )
     parser.add_argument(
         "-d",
@@ -768,7 +769,7 @@ def main():
         "--tokens",
         type=int,
         nargs="+",
-        default=[1, 2, ROW_PATH_MAX_TOKENS, ROW_PATH_MAX_TOKENS + 1, 64, 512],
+        default=[1, 2, 5, 6, 7, ROW_PATH_MAX_TOKENS, ROW_PATH_MAX_TOKENS + 1, 64, 512],
     )
     parser.add_argument("-g", "--group_size", type=int, nargs="+", default=[32, 128])
     parser.add_argument(
@@ -780,28 +781,26 @@ def main():
     args = parser.parse_args()
     check_rejects_raw_pointer_misuse()
     check_zero_weights_cancel()
-    # fused_moe routes a16wi4 to these kernels on gfx1151 only.
-    if get_gfx_runtime() == "gfx1151":
-        check_fused_moe_declines()
-        check_fused_moe_chunks()
-        for dtype in args.dtype:
-            rows = [
-                test_fused_moe_a16wi4_gfx11(tokens, *shape, group, dtype)
-                for shape, tokens, group in itertools.product(
-                    MODEL_SHAPES, args.tokens, args.group_size
-                )
-                if shape[0] % group == 0 and shape[1] % group == 0
-            ]
-            # Padded rows (expert id -1).
-            rows += [
-                test_fused_moe_a16wi4_gfx11(
-                    tokens, *MODEL_SHAPES[1], group, dtype, True
-                )
-                for tokens, group in itertools.product(
-                    (1, ROW_PATH_MAX_TOKENS, 64), args.group_size
-                )
-            ]
-            summarize(f"fused_moe a16wi4 gfx1151 {dtype}", rows)
+    # fused_moe routes a16wi4 on gfx11 to these kernels.
+    check_fused_moe_declines()
+    check_fused_moe_chunks()
+    for dtype in args.dtype:
+        rows = [
+            test_fused_moe_a16wi4_gfx11(tokens, *shape, group, dtype)
+            for shape, tokens, group in itertools.product(
+                MODEL_SHAPES, args.tokens, args.group_size
+            )
+            if shape[0] % group == 0 and shape[1] % group == 0
+        ]
+        # Padded rows (expert id -1), on both sides of the row/grouped boundary.
+        rows += [
+            test_fused_moe_a16wi4_gfx11(tokens, *MODEL_SHAPES[1], group, dtype, True)
+            for tokens, group in itertools.product(
+                (1, 6, 7, ROW_PATH_MAX_TOKENS, ROW_PATH_MAX_TOKENS + 1, 64),
+                args.group_size,
+            )
+        ]
+        summarize(f"fused_moe a16wi4 {dtype}", rows)
 
     for dtype in args.dtype:
         summarize(
