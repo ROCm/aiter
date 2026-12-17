@@ -2068,6 +2068,33 @@ def test_an_empty_kernel_name1_on_int8_weights_is_declined(monkeypatch, quant):
             assert v2 is None or v2.block_m == ref.block_m
 
 
+def test_v2_prefers_the_row_keyed_on_the_call_pad(monkeypatch):
+    from aiter.moev2.dispatch import tuned_table
+
+    args, kw = _key()
+    p = MoeProblem.from_legacy_key(*args[:-1], 32, **kw, arch="gfx950", cu_num=256)
+    key = tuned.exact_key(p)
+    row = {"kernelName1": "", "kernelName2": "", "block_m": 64, "ksplit": 0}
+    padded_row = dict(row, block_m=32)
+    _v2_reads(monkeypatch, ({key: row}, {}), raw=True)
+    found = tuned_table.lookup(p)
+    assert (found.cells, found.pad) == (row, 0)
+    _v2_reads(monkeypatch, ({key: row, key + (32,): padded_row}, {}), raw=True)
+    found = tuned_table.lookup(p)
+    assert (found.cells, found.tier, found.exact, found.pad) == (
+        padded_row,
+        p.shape.m,
+        True,
+        32,
+    )
+    # A call with another pad, or none, does not read the row keyed on 32.
+    for pad in (0, 64):
+        other = MoeProblem.from_legacy_key(
+            *args[:-1], pad, **kw, arch="gfx950", cu_num=256
+        )
+        assert tuned_table.lookup(other).cells == row
+
+
 def test_the_log_only_relookup_runs_after_the_sort(monkeypatch, caplog):
     from aiter.moev2 import hooks
     from aiter.moev2.migration import a8w8_pt, local

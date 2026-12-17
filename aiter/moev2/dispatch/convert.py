@@ -311,6 +311,9 @@ def convert_table(table, arch, cu_num, fhmoe_table=None, mode=MODE):
     rows, skipped = [], []
     for key, row in primary.items():
         named = {c: "" if _blank(v) else v for c, v in zip(columns, key)}
+        if len(key) == len(columns) + 1:
+            # A main-table row keyed on a nonzero intermediate_pad.
+            named["intermediate_pad"] = key[-1]
         if named["gfx"] != arch or int(named["cu_num"] or -1) != cu_num:
             continue
         if fhmoe_table is not None and tuned_table.has_comm_configs(row):
@@ -360,8 +363,10 @@ def _convert_row(key, row, named, fhmoe_table, mode, rows, skipped):
     if fhmoe_table is not None and problem.extras.get("tuned_table") is None:
         skipped.append((key, "an FHMoE key its calls look up in the main table"))
         return problem, None
-    if tuned.exact_key(problem) != key:
-        skipped.append((key, f"looked up as {tuned.exact_key(problem)}"))
+    pad = int(named.get("intermediate_pad") or 0) if fhmoe_table is None else 0
+    looked_up = tuned.exact_key(problem) + ((pad,) if pad else ())
+    if looked_up != key:
+        skipped.append((key, f"looked up as {looked_up}"))
         return problem, None
     names = paths_taking(problem)
     if not names:
@@ -375,6 +380,8 @@ def _convert_row(key, row, named, fhmoe_table, mode, rows, skipped):
     local = None
     for name, plan in converted.items():
         out = dict(zip(tuned_plans.KEY_COLUMNS, tuned_plans.key_values(problem)))
+        if pad:
+            out["intermediate_pad"] = str(pad)
         out.update(path=name, e2e_us=_text(row.get("us")), mode=mode)
         out.update({c: _text(row.get(c)) for c in INFO_COLUMNS})
         out[tuned_plans.TAG] = row_tag(row.get("_tag"))
@@ -438,6 +445,10 @@ def merged_tables(files, tag=None, by_tag=False) -> dict:
 
     index = tuned.index_columns(False)
     keys = merged[index].apply(as_numbers)
+    if "intermediate_pad" in merged:
+        # `read_table` keys a row with a nonzero pad on it too.
+        pad = pd.to_numeric(merged["intermediate_pad"], errors="coerce").fillna(0)
+        keys = keys.assign(intermediate_pad=pad.astype(int))
     tags = merged.get("_tag", pd.Series("", index=merged.index))
     same_tag = keys.assign(_tag=tags).duplicated(keep=False)
     fallback = tags.str.endswith(tuned.FLYDSL_FALLBACK_TAG)

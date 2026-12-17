@@ -97,6 +97,7 @@ _LOCAL = len(tuned_plans.LOCAL_KEY_COLUMNS)
 _MAIN = len(tuned.INDEX_COLUMNS)
 _ACT = tuned.INDEX_COLUMNS.index("act_type")
 _TOKEN = tuned.INDEX_COLUMNS.index("token")
+_PAD = tuned_plans.LOCAL_KEY_COLUMNS.index("intermediate_pad")
 _WHOLE_COLUMNS = frozenset(
     {
         "cu_num",
@@ -184,14 +185,16 @@ class CommCells:
 class Found:
     """A key's rows in the table: the tuner's (structure names, candidates) per path
     tuned, and the legacy row's cells (None: no row), with the token tier they were
-    found at, whether at the call's activation (not the activation-agnostic row), and
-    `(cells, tier)` of the CK row a FlyDSL row replaced in the same table."""
+    found at, whether at the call's activation (not the activation-agnostic row),
+    `(cells, tier)` of the CK row a FlyDSL row replaced in the same table, and the
+    intermediate_pad the row is keyed on (0: none, it matches any pad)."""
 
     tuner: tuple = ()
     cells: dict | None = None
     tier: int | None = None
     exact: bool = False
     replaced: tuple = (None, None)
+    pad: int = 0
 
 
 def _blank(value) -> bool:
@@ -206,6 +209,10 @@ def _at_token(key, token) -> tuple:
     return key[:_TOKEN] + (str(token),) + key[_TOKEN + 1 :]
 
 
+def _with_pad(key, pad) -> tuple:
+    return key[:_PAD] + (_key_text("intermediate_pad", pad),) + key[_PAD + 1 :]
+
+
 def _falls_back(cells) -> bool:
     """Whether the legacy reader puts a row with `cells` in the activation-agnostic
     table (a blank kernel name, as pandas reads it, is none of these)."""
@@ -217,10 +224,16 @@ def _falls_back(cells) -> bool:
     )
 
 
+def _fhmoe(key) -> bool:
+    """Whether local `key` is an FHMoE key; a main-table row keyed on an
+    intermediate_pad (`legacy_key`) sets only that column."""
+    return any(key[_MAIN:_PAD] + key[_PAD + 1 : _LOCAL])
+
+
 def _fallback(cells) -> dict:
     fallback = {}
     for key, row_cells in cells.items():
-        if not any(key[_MAIN:]) and _falls_back(row_cells):
+        if not _fhmoe(key) and _falls_back(row_cells):
             fallback.setdefault(_disabled(key), row_cells)
     return fallback
 
@@ -244,9 +257,14 @@ def _key_text(column, value) -> str:
 
 
 def legacy_key(columns, key) -> tuple:
-    """The local key of a legacy table's row keyed `key` on `columns`."""
+    """The local key of a legacy table's row keyed `key` on `columns`. A default-table
+    row keyed on a nonzero intermediate_pad (`key` ends with it, `tuned.read_table`)
+    holds the pad in its column."""
     text = tuple(_key_text(c, v) for c, v in zip(columns, key))
-    return text + ("",) * (_LOCAL - len(text))
+    text += ("",) * (_LOCAL - len(text))
+    if len(key) == len(columns) + 1:
+        text = _with_pad(text, key[-1])
+    return text
 
 
 def legacy_cells(row, where) -> dict:
@@ -542,7 +560,9 @@ def _legacy_table(name, header, tag=None) -> Table:
     """The rows of legacy table `name` (columns `header`) the legacy reader reads, of
     swiglu_limit `tag` if given (their replaced rows: `<tag>;flydsl_fallback`)."""
     missing = [c for c in tuned.DEDICATED_INDEX_COLUMNS if c not in header]
-    if 0 < len(missing) < len(tuned.DEDICATED_INDEX_COLUMNS):
+    # A main table may hold intermediate_pad alone, for its rows keyed on a pad.
+    pad_only = set(tuned.DEDICATED_INDEX_COLUMNS) - set(missing) == {"intermediate_pad"}
+    if 0 < len(missing) < len(tuned.DEDICATED_INDEX_COLUMNS) and not pad_only:
         raise ValueError(
             f"{name} has some of the FHMoE key columns but not {', '.join(missing)}, "
             "which legacy's FHMoE reader requires"
@@ -859,7 +879,7 @@ def _overlay(base, laid, shape, dedicated, covered=None) -> Table:
         covered = _covered(laid, shape)
 
     def kept(key, replaced):
-        theirs = bool(any(key[_MAIN:])) == dedicated
+        theirs = _fhmoe(key) == dedicated
         return not (theirs and of(base, key, replaced) in covered)
 
     out = Table(tuner=dict(base.tuner))
@@ -869,7 +889,7 @@ def _overlay(base, laid, shape, dedicated, covered=None) -> Table:
     # the power rows after the shipped ones, a power row whose key a shipped row kept
     # included.
     for key, row_cells in [*out.cells.items(), *laid.cells.items()]:
-        if not any(key[_MAIN:]) and _falls_back(row_cells):
+        if not _fhmoe(key) and _falls_back(row_cells):
             out.fallback.setdefault(_disabled(key), row_cells)
     for key, row_cells in laid.cells.items():
         out.cells.setdefault(key, row_cells)
@@ -1088,6 +1108,24 @@ def _merged_cells(tables, problem, key) -> tuple:
     return None
 
 
+def _padded_cells(tables, problem, key) -> tuple | None:
+    """`(table, cells, tier, exact)` of the main-table row keyed on the call's nonzero
+    intermediate_pad (the legacy `_lookup_padded_cfg`: the call's activation, then the
+    activation-agnostic row, at the call's token count only), or None."""
+    pad = problem.layout.intermediate_pad
+    if not pad or _dedicated(problem):
+        return None
+    at = _with_pad(key, pad)
+    hit = next(((t, t.cells[at]) for t in tables if at in t.cells), None)
+    if hit is not None:
+        return (*hit, problem.shape.m, True)
+    at = _disabled(at)
+    hit = next(((t, t.fallback[at]) for t in tables if at in t.fallback), None)
+    if hit is not None:
+        return (*hit, problem.shape.m, False)
+    return None
+
+
 def _dedicated(problem) -> bool:
     """Whether `problem` names the dedicated FHMoE table (an FHMoE call may read the main
     table instead)."""
@@ -1111,7 +1149,10 @@ def lookup(problem) -> Found:
             )
             if tuner:
                 break
-    hit = _merged_cells(tables, problem, key[:_LOCAL])
+    hit = _padded_cells(tables, problem, key[:_LOCAL])
+    pad = 0 if hit is None else problem.layout.intermediate_pad
+    if hit is None:
+        hit = _merged_cells(tables, problem, key[:_LOCAL])
     if hit is None:
         return Found(tuner)
     table, cells, tier, exact = hit
@@ -1122,7 +1163,7 @@ def lookup(problem) -> Found:
     )
     if row is not None:
         replaced = (dict(row), at)
-    return Found(tuner, dict(cells), tier, exact, replaced)
+    return Found(tuner, dict(cells), tier, exact, replaced, pad)
 
 
 def stage2_fp8(problem) -> tuple:
@@ -1249,7 +1290,7 @@ def fhmoe_keys() -> tuple:
         k[:_LOCAL]: None
         for table in _active(fhmoe=True)
         for k in [*table.cells, *table.tuner]
-        if any(k[_MAIN:_LOCAL])
+        if _fhmoe(k)
     }
     return tuple(dict(zip(tuned_plans.LOCAL_KEY_COLUMNS, k)) for k in keys)
 

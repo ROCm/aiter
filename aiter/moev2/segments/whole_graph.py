@@ -86,7 +86,8 @@ _FP8_QUANT_NAMES = {
 def _flydsl_unsupported(p, gfx942_impl, gelu_row):
     """What of the call a FlyDSL whole-graph row cannot run, as `fused_moe.get_2stage_cfgs`
     discards it (None: nothing). The gfx942 backend (`gfx942_impl`) also runs
-    num_local_tokens and doweight_stage1, and GELU on a row keyed on it (`gelu_row`)."""
+    num_local_tokens and doweight_stage1, GELU on a row keyed on it (`gelu_row`), and an
+    intermediate_pad where its config can (`_intermediate_pad_reason`)."""
     if not p.fully_shuffled:
         return "both w1 and w2 must be marked is_shuffled=True"
     if "bias1" in p.features or "bias2" in p.features:
@@ -101,7 +102,7 @@ def _flydsl_unsupported(p, gfx942_impl, gelu_row):
         return "prequantized activations"
     if "num_local_tokens" in p.features and not gfx942_impl:
         return "num_local_tokens"
-    if p.layout.hidden_pad or p.layout.intermediate_pad:
+    if p.layout.hidden_pad or (p.layout.intermediate_pad and not gfx942_impl):
         return "hidden/intermediate padding"
     if p.gate_mode is not GateMode.SEPARATED:
         return f"gate mode {p.gate_mode.value!r}"
@@ -111,6 +112,21 @@ def _flydsl_unsupported(p, gfx942_impl, gelu_row):
     ):
         return f"activation {p.activation.activation}"
     return None
+
+
+def _intermediate_pad_reason(p, config_string):
+    """Why gfx942 config `config_string` cannot run the call's intermediate_pad, or
+    None."""
+    if not p.layout.intermediate_pad:
+        return None
+    from aiter.ops.flydsl.fused_moe_gfx942 import intermediate_pad_reason
+
+    return intermediate_pad_reason(
+        config_string,
+        p.shape.inter_dim,
+        p.layout.intermediate_pad,
+        p.quant_type == QuantType.No and p.w1.dtype == dtypes.bf16,
+    )
 
 
 def gfx942_blockscale(p, row, logs, found):
@@ -214,10 +230,11 @@ class WholeGraph(Segment):
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))
 
-    def check_row(self, p, row, kernel_name1="", fallback=None, exact=False):
+    def check_row(self, p, row, kernel_name1="", fallback=None, exact=False, keys=None):
         """As `Segment.check_row`; `fallback` is the CK pair a rejected gfx942
         block-scale row runs instead (`gfx942_blockscale`), for the warning; `exact`:
-        the row is keyed on the call's activation (a GELU row runs only then)."""
+        the row is keyed on the call's activation (a GELU row runs only then); `keys`:
+        the keys the warning names (by default `p.log_keys()`)."""
         if kernel_name1.startswith("impl__flydsl_"):
             gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
             unsupported = _flydsl_unsupported(
@@ -227,6 +244,10 @@ class WholeGraph(Segment):
                 and p.activation.activation == ActivationType.Gelu
                 and exact,
             )
+            if unsupported is None and gfx942_impl:
+                unsupported = _intermediate_pad_reason(
+                    p, kernel_name1.removeprefix("impl__flydsl_gfx942__")
+                )
             if unsupported is not None:
                 using = (
                     "default heuristics"
@@ -235,7 +256,7 @@ class WholeGraph(Segment):
                 )
                 return RowRejection(
                     f"[fused_moe] discarding FlyDSL whole-graph config for "
-                    f"{p.log_keys()}: unsupported {unsupported}; using {using}"
+                    f"{keys or p.log_keys()}: unsupported {unsupported}; using {using}"
                 )
         if p.is_ep:
             return RowRejection(None)
@@ -298,6 +319,8 @@ class WholeGraph(Segment):
             if not config.use_prefill and (
                 s.m > 256 or s.model_dim % 256 or s.inter_dim % 64 or block_scale_swiglu
             ):
+                continue
+            if _intermediate_pad_reason(p, config_string) is not None:
                 continue
             name = make_fused_moe_impl_kernel_name("flydsl_gfx942", config_string)
             out.append(Params(kernel=name, block_m=config.BLOCK_M))

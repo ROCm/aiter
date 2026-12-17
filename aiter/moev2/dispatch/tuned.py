@@ -120,7 +120,27 @@ def read_table(tune_file, _INDEX_COLS, dedicated, tag=None):
         df = df[tags.fillna("").astype(str) == tag]
     elif "_tag" in df.columns:
         df = df[df["_tag"].fillna("") != FLYDSL_FALLBACK_TAG]
+    if dedicated or "intermediate_pad" not in df.columns:
+        result = _table_dicts(df, _INDEX_COLS, dedicated, tune_file)
+    else:
+        # A default-table row with a nonzero intermediate_pad is keyed on
+        # `_INDEX_COLS` plus that pad and only matches calls with it. Other rows
+        # (blank or 0) keep the `_INDEX_COLS` key and match any pad.
+        pad = pd.to_numeric(df["intermediate_pad"], errors="coerce").fillna(0)
+        pad = pad.astype(int)
+        df = df.drop(columns="intermediate_pad")
+        result = _table_dicts(df[pad == 0], _INDEX_COLS, dedicated, tune_file)
+        padded = df[pad != 0].assign(intermediate_pad=pad[pad != 0])
+        if not padded.empty:
+            padded = _table_dicts(
+                padded, _INDEX_COLS + ["intermediate_pad"], dedicated, tune_file
+            )
+            for table, rows in zip(result, padded):
+                table.update(rows)
+    return result
 
+
+def _table_dicts(df, _INDEX_COLS, dedicated, tune_file):
     # Primary dict: keep original act_type for exact-match lookup.
     df_primary = df.copy()
     dup_mask = df_primary.duplicated(subset=_INDEX_COLS, keep="first")
