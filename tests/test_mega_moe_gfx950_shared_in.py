@@ -188,9 +188,10 @@ def _v41_tuned_rows():
 
 
 def test_v41_tuned_rows_are_ones_the_tiles_reproduce():
-    """The small-input route computes the shared expert in its tiles for up to 512 rows a rank: every V4.1-Flash
-    tuned row there names a kernel family op_tests/test_mega_moe_v41_shared.py checks (gate_up unsplit or split-K
-    2, down unsplit). A re-tuned row outside them only turns those calls dense; this test flags it for that check.
+    """The small-input route computes the shared expert in its tiles for up to 512 rows a rank. A V4.1-Flash tuned
+    row there names a kernel family op_tests/test_mega_moe_v41_shared.py checks (gate_up unsplit or split-K 2, down
+    unsplit), or one the tiles do not reproduce (split 0), whose calls run dense. Each shape keeps at least one row
+    the tiles reproduce, so that check still compares the tiles against a dense kernel.
     """
     rows = _v41_tuned_rows()
     shapes = {(2 * INTER_DIM, MODEL_DIM): (1, 2), (MODEL_DIM, INTER_DIM): (1,)}
@@ -198,8 +199,9 @@ def test_v41_tuned_rows_are_ones_the_tiles_reproduce():
     for row in rows:
         shape = (int(row["N"]), int(row["K"]))
         if shape in shapes and int(row["M"]) <= 512:
-            seen[shape] += 1
-            assert v41.kernel_name_ksplit(row["kernelName"]) in shapes[shape], row
+            ksplit = v41.kernel_name_ksplit(row["kernelName"])
+            assert ksplit == 0 or ksplit in shapes[shape], row
+            seen[shape] += ksplit != 0
     assert all(seen.values()), seen
 
 

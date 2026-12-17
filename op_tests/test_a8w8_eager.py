@@ -156,6 +156,28 @@ def _check_bits(y, op_call, what):
     return exact
 
 
+def _without_backtrace(message):
+    """``message`` up to and including its first "Exception raised from
+    <function> at <file>:<line>" line, after which c10 lists the C++ backtrace;
+    the whole ``message`` if it has no such line."""
+    lines = message.split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith("Exception raised from"):
+            return "\n".join(lines[: i + 1])
+    return message
+
+
+def _same_error(direct, dispatched, what):
+    """The same exception type and message, but for the C++ backtrace: a
+    dispatched call raises a kernel's c10 error through libtorch's dispatcher,
+    so its backtrace lists more frames than a direct call's, in whichever
+    format torch prints it."""
+    assert type(direct) is type(dispatched), f"{what}: {direct!r} vs {dispatched!r}"
+    assert _without_backtrace(str(direct)) == _without_backtrace(
+        str(dispatched)
+    ), f"{what}: {direct} vs {dispatched}"
+
+
 def _same_outcome(fn, what):
     """``fn()`` direct and dispatched: the same exception, or the same bits.
     Returns the direct call's custom-op calls and whether bits were compared."""
@@ -171,8 +193,7 @@ def _same_outcome(fn, what):
     ) as e:
         dispatched = e
     if isinstance(direct, Exception) or isinstance(dispatched, Exception):
-        assert type(direct) is type(dispatched), f"{what}: {direct!r} vs {dispatched!r}"
-        assert str(direct) == str(dispatched), f"{what}: {direct} vs {dispatched}"
+        _same_error(direct, dispatched, what)
         return calls, None
     return calls, _check_bits(direct, fn, what)
 
@@ -296,6 +317,71 @@ def test_quant(shape, in_dtype, quant_dtype):
         ret[f"{name} host us"] = host_us
         ret[f"{name} TB/s"] = nbytes / us / 1e6
     return ret
+
+
+def check_error_comparison():
+    """How `_same_outcome` compares errors, without a GPU: a direct call's c10
+    error and the dispatched call's are the same error when only the backtrace
+    after their "Exception raised from" line differs, in either format below,
+    and not when the message, that line or the type differs."""
+
+    def c10(backtrace, message="This GEMM is not supported!", line=207):
+        where = f"Exception raised from impl at common.cuh:{line}"
+        return RuntimeError(
+            "\n".join([message, f"{where} (most recent call first):", *backtrace, ""])
+        )
+
+    # The direct and the dispatched call's backtrace: c10's frames as heavy
+    # CI's gfx950 run printed them, and torch's symbolized traceback (made up,
+    # in its format).
+    frames = [
+        "frame #0: c10::Error::Error(c10::SourceLocation, std::string) + 0x98",
+        "frame #2: <unknown function> + 0x16426d (0x7f in module.so)",
+        "<omitting python frames>",
+    ]
+    symbolized = [
+        "C++ CapturedTraceback:",
+        "#5 c10::Error::Error(c10::SourceLocation, std::string) from ??:0",
+        "#7 rowwise_heuristic_dispatch(int, int, int) from gemm.cu:99",
+    ]
+    backtraces = {
+        "frames": (
+            frames,
+            frames + ["frame #9: <unknown function> + 0xaec40f (libtorch_python.so)"],
+        ),
+        "symbolized": (
+            symbolized,
+            symbolized + ["#12 c10::Dispatcher::callBoxed(...) from ??:0"],
+        ),
+    }
+
+    def outcome(*errors):
+        pending = list(errors)
+
+        def fn():
+            raise pending.pop(0)
+
+        return _same_outcome(fn, "check_error_comparison")
+
+    same = RuntimeError("no backtrace")
+    assert outcome(same, RuntimeError(str(same))) == (0, None)
+    differing = {
+        "message without a backtrace": (RuntimeError("a"), RuntimeError("b")),
+    }
+    for form, (direct, dispatched) in backtraces.items():
+        assert outcome(c10(direct), c10(dispatched)) == (0, None), form
+        differing[f"message, {form}"] = (
+            c10(direct),
+            c10(dispatched, message="Unsupported K!"),
+        )
+        differing[f"place raised, {form}"] = (c10(direct), c10(dispatched, line=203))
+        differing[f"type, {form}"] = (c10(direct), ValueError(str(c10(dispatched))))
+    for case, errors in differing.items():
+        try:
+            outcome(*errors)
+        except AssertionError:
+            continue
+        raise AssertionError(f"errors of a different {case} compared as the same")
 
 
 def _first_calls():
@@ -911,6 +997,7 @@ def main():
     )
     args = parser.parse_args()
 
+    check_error_comparison()
     paths = check_first_calls()
 
     df = [

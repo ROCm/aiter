@@ -23,7 +23,10 @@ this_dir = os.path.dirname(os.path.abspath(__file__))
 if __package__:
     # The op modules import aiter.jit.utils.torch_guard and the imports below
     # (chip_info's too) the top-level torch_guard: make both names one module,
-    # so its state (the switches, aiter_lib) exists once.
+    # so its state (the switches, aiter_lib) exists once. That holds only when
+    # this file is aiter.jit.core: imported as jit.core with aiter/ on sys.path
+    # (setup.py and a few tools), the alias is jit.utils.torch_guard and the op
+    # modules still load their own copy (see aiter/aot/flydsl/dry_run.py).
     from .utils import torch_guard as _torch_guard
 
     sys.modules.setdefault("torch_guard", _torch_guard)
