@@ -23,8 +23,8 @@ the moev2 docstrings and comments still exists.
 
 - **op**, **op chain**: sort, activation quant, GEMM1, activation, intermediate quant,
   GEMM2, reduce. `dispatch.ops.Op`, `ops.chain`
-- **Buf**, **kind**, **layout**: a boundary between segments and its format.
-  `buf.Buf`, `buf.KINDS`, `buf.LAYOUTS`
+- **Buf**, **kind**, **rows**, **scales**, **pad**: a boundary between segments and
+  its format. `buf.Buf`, `buf.KINDS`, `buf.ROWS`, `buf.SCALES`
 - **primary output**, **side output**, **internal output**, **reads**: what a segment
   hands on and takes. The `dispatch/ops.py` module docstring; checked by
   `ops.span_errors` and `coverage.boundary_errors`.
@@ -54,12 +54,46 @@ the moev2 docstrings and comments still exists.
 - **source**: where a plan came from. `plan.SOURCES`
 - **resolution**: a plan with its metadata and legacy log lines, or a decline.
   `resolver.Resolution`, `resolver.resolve`
-- **tuned row**: the tuned-table row a problem's key finds. `tuned.lookup`;
+- **tuned row**: the tuned-table row a problem's key finds. `tuned_table.lookup`;
   `resolver.match_row` picks the structure that runs it.
+- **plan file**, **cells**: v2's tuned-table format, one row per (key, path) with the
+  structure and each tunable segment's candidate; the values dispatch reads from it.
+  `tuned_plans.COLUMNS`, `resolver.candidate_row`; a TP row adds
+  `tuned_plans.PARALLEL_COLUMNS` (`tuned_table.comm_lookup`).
+- **converted table**, **user table**, **mode**: the shipped legacy tables converted to
+  plan files under `aiter/configs/moev2/`; the user's `AITER_MOEV2_TUNED_TABLE`, which
+  replaces, overrides or extends them. `convert.convert_table`,
+  `convert.shipped_sources`, `envs.TUNED_TABLE_MODES`
+- **power copy**: legacy's power tables (`aiter/configs/power_configs/`) converted for
+  this machine, which v2 lays over the shipped tables under AITER_SELECT=power: a power
+  row replaces the shipped rows of its shape and `_tag`. `power.convert`,
+  `tuned_table._overlay`
+- **clamped SiLU**, **swiglu_limit table**: a SiLU call of a per-tensor, per-token or
+  1x128 quant type with a positive finite `swiglu_limit`; the tuned rows of such calls,
+  one table per limit, which it reads before the main table. `ranking.clamps_silu`,
+  `tuned_table.limit_lookup`
+- **plan mismatch**, **boundary flags**: a plan whose segments disagree once their
+  kernels are chosen; the metadata flags its boundaries set.
+  `resolver.plan_mismatch`, `resolver.boundary_flags`, `base.Segment.reads_with`
 - **default ranking**, **entry**, **region**: what runs without a tuned row.
   `ranking.Entry`, `ranking.Region`; the table is `ranking_table.py`.
 - **call plan**: the plan for a call's facts, as the call runs it.
   `local.LocalDispatch.call_plan`, `resolver.for_call`
+
+## Tuning
+
+- **candidate**, **param space**, **default params**: a tunable segment's `Params`
+  for one problem; all the candidates the tuner may try; what a ranked segment runs at
+  without a tuned row. `base.Segment.param_space`, `base.Segment.default_params`,
+  `resolver.tunable`
+- **build**, **default plan**: the plan of chosen candidates on a structure; a
+  structure at its default params. `resolver.build`, `resolver.default_plan`
+- **two-level search**: per structure, each segment's candidates timed in context, then
+  the fastest combinations end to end. `search.tune`, `candidates.structures`; for a
+  TP call with its collective `comm_search.tune`.
+- **regret**, **refit report**: the time of the ranking's pick at its default params
+  over the fastest measured for a key; the report of it per ranking entry.
+  `refit_ranking.regret`, `refit_ranking.report`
 
 ## Execution
 

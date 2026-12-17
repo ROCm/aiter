@@ -5,7 +5,9 @@
 
     python aot_warm_up_child.py <sys.path> <parent pid> <module> [argument ...]
 
-It runs ``module`` as ``python -m`` does, with two differences. ``sys.path``
+It imports ``module`` and calls its ``main()`` (every replay module has
+one), unlike ``python -m``, which would run a second copy of it as
+``__main__``, apart from the module its hooks are resolved in. ``sys.path``
 is the parent's, joined with ``os.pathsep``, so that the replay imports the
 aiter, FlyDSL and torch its parent did: ``python -m`` would look in the
 working directory first, where another checkout may be, and nowhere a path
@@ -19,8 +21,8 @@ This file imports nothing of aiter: it runs before the path is set.
 """
 
 import ctypes
+import importlib
 import os
-import runpy
 import signal
 import sys
 
@@ -37,7 +39,8 @@ def main() -> None:
     if os.getppid() != int(parent):
         sys.exit("the process that started this warm-up has ended")
     sys.path[:] = paths.split(os.pathsep)
-    runpy.run_module(module, run_name="__main__", alter_sys=True)
+    sys.argv[0] = module
+    importlib.import_module(module).main()
 
 
 if __name__ == "__main__":
