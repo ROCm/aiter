@@ -12,7 +12,7 @@ from aiter.ops.flydsl.kernels.comm.fused_ar_attn_res_prefill import (
 from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 
 
-class FusedARAttnRes(FlyAR2Stage):
+class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
     def fused(
         self,
         inp,
@@ -45,7 +45,7 @@ class FusedARAttnRes(FlyAR2Stage):
         if int(nwg) not in slots:
             if len(slots) >= 64:
                 raise ValueError(
-                    "FusedARAttnRes: grid-barrier slots exhausted (64 geometries)"
+                    "FlyQuickAllReduceAttnResPrefill: grid-barrier slots exhausted (64 geometries)"
                 )
             slots[int(nwg)] = len(slots)
         gb = slots[int(nwg)]
@@ -105,12 +105,12 @@ class FusedARAttnRes(FlyAR2Stage):
         out of place without an error."""
         if inp.dim() != 2:
             raise ValueError(
-                f"FusedARAttnRes: inp must be [M, H], got {tuple(inp.shape)}"
+                f"FlyQuickAllReduceAttnResPrefill: inp must be [M, H], got {tuple(inp.shape)}"
             )
         m, h = inp.shape
         if m % self.world or h % 512 or inp.numel() > self.max_numel:
             raise ValueError(
-                f"FusedARAttnRes: M % {self.world} == 0, H % 512 == 0 and M * H <= {self.max_numel} needed, "
+                f"FlyQuickAllReduceAttnResPrefill: M % {self.world} == 0, H % 512 == 0 and M * H <= {self.max_numel} needed, "
                 f"got M={m} H={h}"
             )
         bf16, f32 = torch.bfloat16, torch.float32
@@ -124,12 +124,12 @@ class FusedARAttnRes(FlyAR2Stage):
         ):
             if t.dtype != dtype or tuple(t.shape) != shape or not t.is_contiguous():
                 raise ValueError(
-                    f"FusedARAttnRes: {name} must be a contiguous {dtype} tensor of shape {shape}, "
+                    f"FlyQuickAllReduceAttnResPrefill: {name} must be a contiguous {dtype} tensor of shape {shape}, "
                     f"got {t.dtype} {tuple(t.shape)} contiguous={t.is_contiguous()}"
                 )
             if t.device != inp.device:
                 raise ValueError(
-                    f"FusedARAttnRes: {name} is on {t.device}, inp on {inp.device}"
+                    f"FlyQuickAllReduceAttnResPrefill: {name} is on {t.device}, inp on {inp.device}"
                 )
         if (
             bank.dtype != bf16
@@ -142,6 +142,6 @@ class FusedARAttnRes(FlyAR2Stage):
             or bank.device != inp.device
         ):
             raise ValueError(
-                f"FusedARAttnRes: bank must be a bf16 [>= {m}, nvb, {h}] view with unit stride on H and even strides "
+                f"FlyQuickAllReduceAttnResPrefill: bank must be a bf16 [>= {m}, nvb, {h}] view with unit stride on H and even strides "
                 f"on {inp.device}, got {bank.dtype} {tuple(bank.shape)} strides {bank.stride()} on {bank.device}"
             )

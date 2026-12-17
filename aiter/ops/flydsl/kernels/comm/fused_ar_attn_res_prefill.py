@@ -12,7 +12,7 @@ layout is in fused_attn_res_layout.py.
 
 Knobs (off = the build above; the shipped launch is in the policy file):
   ps_round  round ps to bf16 before scoring and mixing, as the reference and SGLang's attn_res_hip do (changes out,
-            closer to the reference); FusedARAttnRes.fused() turns it on unless knobs sets ps_round=0
+            closer to the reference); FlyQuickAllReduceAttnResPrefill.fused() turns it on unless knobs sets ps_round=0
   row_map   order of the rows a rank walks in phase 2: 0 row = bid + turn * NWG; 1 rotate by this rank's rows;
             2 interleave the owners (logical row l -> owner (l + rank) % WORLD), so the rows in flight read S from
             every peer at once; 3 as 2, the owner also rotated per turn (needs NWG % WORLD == 0)

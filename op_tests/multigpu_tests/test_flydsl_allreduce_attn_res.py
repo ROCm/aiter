@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Correctness of the fused all-reduce + AttnRes read on one node: the decode kernel (AllReduceAttnRes) directly, and
+"""Correctness of the fused all-reduce + AttnRes read on one node: the decode kernel (FlyQuickAllReduceAttnResDecode) directly, and
 both kernels through the entry point CustomAllreduce.fused_allreduce_attn_res and its policy.
 
 The fused kernel runs up to FUSED_MAX_TOKENS tokens; above that the op returns None and the caller keeps its own
@@ -69,7 +69,10 @@ def _worker(rank, world, init_method, hidden=H):
     from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
     from aiter.jit.utils.chip_info import get_gfx
     from aiter.ops.flydsl import allreduce_policy as policy
-    from aiter.ops.flydsl.fused_ar_attn_res import FUSED_MAX_TOKENS, AllReduceAttnRes
+    from aiter.ops.flydsl.fused_ar_attn_res import (
+        FUSED_MAX_TOKENS,
+        FlyQuickAllReduceAttnResDecode,
+    )
 
     def policy_fuses(place, m, nvb):
         return policy.fused_attn_res_takes(
@@ -84,7 +87,7 @@ def _worker(rank, world, init_method, hidden=H):
         )
 
     ca = CustomAllreduce(group, dev)
-    op = AllReduceAttnRes(
+    op = FlyQuickAllReduceAttnResDecode(
         group=group,
         device=dev,
         rank=rank,
@@ -194,7 +197,7 @@ def _worker(rank, world, init_method, hidden=H):
             rows.append(check(tag, got, s, inp, residual, bank, nvb))
         else:
             rows.append((tag + " returns None (policy)", 0.0, True, got is None))
-    # The policy, eager calls: prefill through FusedARAttnRes where it pays, None elsewhere, at both places of a layer.
+    # The policy, eager calls: prefill through FlyQuickAllReduceAttnResPrefill where it pays, None elsewhere, at both places of a layer.
     for place, m, nvb, fused in POLICY_CASES:
         inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
         residual = torch.empty_like(inp)

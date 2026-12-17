@@ -1775,7 +1775,7 @@ def fused_attn_res_takes(
 def fused_attn_res_prefill_config(
     *, arch: str, link: str, world_size: int, hidden: int
 ) -> dict | None:
-    """The tuned FusedARAttnRes launch (nwg, nwaves, wpe, data_mem, knobs), or None."""
+    """The tuned FlyQuickAllReduceAttnResPrefill launch (nwg, nwaves, wpe, data_mem, knobs), or None."""
     return (
         _attn_res_table()
         .get((arch, link, world_size, hidden), {})

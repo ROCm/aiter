@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""IPC buffers and flags of the exact two-stage all-reduce, the base of FusedARAttnRes. Layout: kernels/comm/fused_attn_res_layout.py."""
+"""IPC buffers and flags of the exact two-stage all-reduce, the base of FlyQuickAllReduceAttnResPrefill. Layout: kernels/comm/fused_attn_res_layout.py."""
 
 import torch
 

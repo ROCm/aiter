@@ -93,7 +93,7 @@ class _FusedRows:
         if (entry := self._by_key.get((nvb, eps))) is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
-                    f"AllReduceAttnRes: M={self.M} nvb={nvb} eps={eps} was not warmed up before graph capture"
+                    f"FlyQuickAllReduceAttnResDecode: M={self.M} nvb={nvb} eps={eps} was not warmed up before graph capture"
                 )
             self._by_key[(nvb, eps)] = entry = self._prepare(self._build(nvb, eps), nvb)
         launch, gpart, compiled = entry
@@ -124,7 +124,7 @@ class _FusedRows:
         self._eng.close()
 
 
-class AllReduceAttnRes:
+class FlyQuickAllReduceAttnResDecode:
     """The decode all-reduce of a TP group followed by the attention-residual read, as one call.
 
     ``__call__(inp, residual, bank, nvb, cw, ow)`` takes this rank's partial ``inp`` [M, H] bf16, the running
@@ -161,7 +161,7 @@ class AllReduceAttnRes:
         if not 0 <= int(max_fused_tokens) <= FUSED_MAX_TOKENS:
             # a row's workgroups wait on each other, so the grid (8 per token) must stay small enough to be resident
             raise ValueError(
-                f"AllReduceAttnRes: max_fused_tokens must be in [0, {FUSED_MAX_TOKENS}], got {max_fused_tokens}"
+                f"FlyQuickAllReduceAttnResDecode: max_fused_tokens must be in [0, {FUSED_MAX_TOKENS}], got {max_fused_tokens}"
             )
         self.max_fused_tokens = int(max_fused_tokens)
         # the fused kernel uses gfx950-only instructions (permlane swaps, 16x16x32 bf16 MFMA)
@@ -186,7 +186,7 @@ class AllReduceAttnRes:
         if (rows := self._rows.get(m)) is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
-                    f"AllReduceAttnRes: M={m} was not warmed up before graph capture"
+                    f"FlyQuickAllReduceAttnResDecode: M={m} was not warmed up before graph capture"
                 )
             rows = self._rows[m] = _FusedRows(
                 group=self.group,
@@ -218,12 +218,12 @@ class AllReduceAttnRes:
         ):
             if t.dtype != dtype or tuple(t.shape) != shape or not t.is_contiguous():
                 raise ValueError(
-                    f"AllReduceAttnRes: {name} must be a contiguous {dtype} tensor of shape {shape}, "
+                    f"FlyQuickAllReduceAttnResDecode: {name} must be a contiguous {dtype} tensor of shape {shape}, "
                     f"got {t.dtype} {tuple(t.shape)} contiguous={t.is_contiguous()}"
                 )
             if t.device != inp.device:
                 raise ValueError(
-                    f"AllReduceAttnRes: {name} is on {t.device}, inp on {inp.device}"
+                    f"FlyQuickAllReduceAttnResDecode: {name} is on {t.device}, inp on {inp.device}"
                 )
         if (
             bank.dtype != bf16
@@ -235,7 +235,7 @@ class AllReduceAttnRes:
             or bank.device != inp.device
         ):
             raise ValueError(
-                f"AllReduceAttnRes: bank must be bf16 [>= {m}, >= {nvb}, {h}] with unit stride on H and on "
+                f"FlyQuickAllReduceAttnResDecode: bank must be bf16 [>= {m}, >= {nvb}, {h}] with unit stride on H and on "
                 f"{inp.device}, got {bank.dtype} {tuple(bank.shape)} strides {bank.stride()} on {bank.device}"
             )
 

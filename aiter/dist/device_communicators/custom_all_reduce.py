@@ -1620,11 +1620,11 @@ class CustomAllreduce:
         self._init_fly_rms()
         self._fly_pull = None
         self._init_fly_pull()
-        # AllReduceAttnRes per hidden size, created at the first call
+        # FlyQuickAllReduceAttnResDecode per hidden size, created at the first call
         # (fused_allreduce_attn_res); its first call at each new token count
         # is a collective (an IPC inbox with every peer, and the compile).
         self._fly_attn_res = {}
-        # FusedARAttnRes (prefill) per hidden size, built at the first prefill
+        # FlyQuickAllReduceAttnResPrefill (prefill) per hidden size, built at the first prefill
         # call; it exchanges IPC handles, which every rank's same call makes.
         self._fly_attn_res_pf = {}
 
@@ -3919,12 +3919,12 @@ class CustomAllreduce:
         place: str = "after_attention",
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """The all-reduce of ``inp`` and the AttnRes read of the new residual in
-        one FlyDSL kernel: ``AllReduceAttnRes`` up to 8 tokens,
-        ``FusedARAttnRes`` above. Returns ``(out, prefix)``, the
+        one FlyDSL kernel: ``FlyQuickAllReduceAttnResDecode`` up to 8 tokens,
+        ``FlyQuickAllReduceAttnResPrefill`` above. Returns ``(out, prefix)``, the
         normed read and ``residual + all_reduce(inp)``, or None where the
         policy (``allreduce_policy.fused_attn_res_takes``) does not fuse,
         with separate rules under CUDA graph capture and eager; the caller
-        then runs its own all-reduce and read. See ``AllReduceAttnRes`` for the
+        then runs its own all-reduce and read. See ``FlyQuickAllReduceAttnResDecode`` for the
         arguments.
 
         ``place``: ``after_attention`` (o_proj's partial sum, the read before
@@ -3960,11 +3960,11 @@ class CustomAllreduce:
             if pf is None:
                 try:
                     from aiter.ops.flydsl.fused_ar_attn_res_prefill import (
-                        FusedARAttnRes,
+                        FlyQuickAllReduceAttnResPrefill,
                     )
                 except ImportError:  # FlyDSL is optional; the same on every rank
                     return None
-                pf = self._fly_attn_res_pf[hidden] = FusedARAttnRes(
+                pf = self._fly_attn_res_pf[hidden] = FlyQuickAllReduceAttnResPrefill(
                     self.group,
                     self.device,
                     self.rank,
@@ -3995,10 +3995,12 @@ class CustomAllreduce:
         op = self._fly_attn_res.get(hidden)
         if op is None:
             try:
-                from aiter.ops.flydsl.fused_ar_attn_res import AllReduceAttnRes
+                from aiter.ops.flydsl.fused_ar_attn_res import (
+                    FlyQuickAllReduceAttnResDecode,
+                )
             except ImportError:  # FlyDSL is optional; the same on every rank
                 return None
-            op = self._fly_attn_res[hidden] = AllReduceAttnRes(
+            op = self._fly_attn_res[hidden] = FlyQuickAllReduceAttnResDecode(
                 group=self.group,
                 device=self.device,
                 rank=self.rank,

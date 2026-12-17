@@ -367,14 +367,14 @@ adds it to the residual and runs the attention-residual (AttnRes) read of the re
 caller then runs its own all-reduce and read. The point of the fusion: the read needs the summed row the all-reduce
 has just written, so fused it stays on chip instead of a second pass over HBM.
 
-- **Decode, up to 8 tokens** (`fused_ar_attn_res.py` here, host class `AllReduceAttnRes` in
+- **Decode, up to 8 tokens** (`fused_ar_attn_res.py` here, host class `FlyQuickAllReduceAttnResDecode` in
   `aiter/ops/flydsl/fused_ar_attn_res.py`). The all-reduce is the Lamport one-shot of `one_shot_allreduce.py`: every
   rank pushes its 16 B atoms to every peer and sums the received ones in rank order. A row is split over 8
   workgroups, placed by XCD, and the read runs in the same kernel: the scores of the nvb + 1 candidates come from their
   Gram matrix, built on the matrix core in one pass (mean(mix^2) = w^T G w), and the partials of a row are exchanged
   between its workgroups as epoch-tagged words instead of through a grid barrier.
 - **Prefill, above 8 tokens** (`fused_ar_attn_res_prefill.py` with the flag layout in `fused_attn_res_layout.py` here, host classes
-  `FusedARAttnRes` and `FlyAR2Stage` in `aiter/ops/flydsl/`). The all-reduce is a port of aiter's exact two-stage
+  `FlyQuickAllReduceAttnResPrefill` and `FlyAR2Stage` in `aiter/ops/flydsl/`). The all-reduce is a port of aiter's exact two-stage
   custom all-reduce: a reduce-scatter in rank order into each rank's tmp buffer, bit-exact with main. The read
   replaces the all-gather: each rank reads the summed rows straight from their owner's tmp buffer, so the full sum
   is never written to HBM. The launch (grid, waves, 8 knobs) is tuned for TP8 and comes from the policy file; the
