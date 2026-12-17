@@ -126,12 +126,39 @@ SLOTS_TILE_M32_ROWS = {
 #: / 78.0, 32 96.6 / 91.2 / 88.9, 64 95.6 / 91.7 / 90.2, 128 96.8 / 92.7 /
 #: 104.4, 192 99.0 / 95.2 / 131.7, 256 100.8 / 114.5 / 155.3. The 16 -> 32
 #: switch is at about 13 rows an expert, 32 -> 64 at about 23.
+#: DSV4.1 Flash (by_shape): a real instance caps slots at SLOTS_RECV (512
+#: tokens per rank at EP4, 1024 at EP2), so its one tile was the 64-row one at
+#: every step. EP4, uniform, MoE alone, us a layer, the step's own tile
+#: against the 64-row tile: 16 tokens per rank 126.4 / 135.5, 32 150.0 /
+#: 162.9, 64 161.6 / 174.1, 128 164.0 / 176.4, 256 173.7 / 180.8. The steps
+#: are the tiles SLOTS_TILE_M32_TOKENS / SLOTS_TILE_M64_TOKENS pick for an
+#: instance of the step's size (16 rows to 8 an expert, 32 to 16); EP4 also
+#: cuts the 16-row tile at 4 rows, past which SLOTS_TILE_N512_TOKENS runs
+#: 512-wide n tiles.
 SLOTS_TILE_STEPS = {
     (6144, 3072): ((13, 16), (23, 32), (None, 64)),  # MiniMax-M3.1
+    (5120, 2304, 2): ((8, 16), (16, 32), (None, 64)),  # DSV4.1 Flash, EP2
+    (5120, 2304, 4): ((4, 16), (8, 16), (16, 32), (None, 64)),  # DSV4.1, EP4
+    None: (),
+}
+#: SLOTS_TILE_STEPS with IOD-placed weights (by_shape; a shape without a row
+#: keeps the instance's one tile). Every step's tile reads the placed layouts
+#: (_slots_tile keeps the placed GEMM2 and the 512 x 128 GEMM1). DSV4.1 Flash
+#: at EP2 at the placed switches of SLOTS_TILE_M_TOKENS_PLACED (320 and 896
+#: tokens per rank: 10 and 28 rows an expert); EP4, without placed switches of
+#: its own, at the unplaced ones. Real instance (max_tpr 16384, receive bound
+#: world x tokens), uniform, 61 layers, us a layer, two interleaved repeats,
+#: one tile -> steps: EP4 16 tokens per rank 137.0 -> 120.9, 32 159.4 ->
+#: 140.3, 64 165.4 -> 153.5, 128 169.8 -> 157.6, 256 177.3 -> 169.2, flat at
+#: 512 and 768; EP2 16 144.8 -> 135.9, 64 232.1 -> 214.0, 256 264.0 -> 246.6,
+#: 512 288.8 -> 275.5, flat at 1024 and 1536.
+SLOTS_TILE_STEPS_PLACED = {
+    (5120, 2304, 2): ((10, 16), (28, 32), (None, 64)),  # DSV4.1 Flash, EP2
+    (5120, 2304, 4): ((4, 16), (8, 16), (16, 32), (None, 64)),  # DSV4.1, EP4
     None: (),
 }
 #: Slots kernels one instance may build (arena slots_ctl, slots_ctl1, ...).
-SLOTS_MAX_KERNELS = 3
+SLOTS_MAX_KERNELS = 4
 #: The 64-row tile's GEMM2 by (hidden, inter). MiniMax-M3.1, EP4, 256 tokens
 #: per rank, us a layer: 512 x 128 b3 99.6 -> 512 x 256 b2 98.0 (with
 #: SLOTS_WEIGHT_TDM_TOKENS); 512 tokens per rank 130.0 -> 128.9.
@@ -484,16 +511,19 @@ def slots_variants(config) -> list:
     """(recv_lo, recv_hi, tile) of each slots kernel: the rows of
     SLOTS_TILE_STEPS cut to the receive bounds slots serves (up to
     slots_recv_cap). A step runs the kernel whose (recv_lo, recv_hi] holds its
-    bound. One row (the instance's tile) when the shape has no steps, fewer
-    than two steps are in the instance's range, or the weights are
-    IOD-placed."""
+    bound. One row (the instance's tile) when the shape has no steps (with
+    IOD-placed weights, no SLOTS_TILE_STEPS_PLACED row), fewer than two steps
+    are in the instance's range, or a step's tile cannot read the placed
+    weights."""
     from ..s1f_ctl import iod_placement_reason
 
     cap = slots_recv_cap(config)
     shape = (config.hidden_dim, config.geometry.inter_dim)
-    steps = by_shape(SLOTS_TILE_STEPS, *shape, config.world_size)
+    placed = iod_placement_reason() is not None
+    table = SLOTS_TILE_STEPS_PLACED if placed else SLOTS_TILE_STEPS
+    steps = by_shape(table, *shape, config.world_size)
     out, lo = [], -1
-    if steps and iod_placement_reason() is None:
+    if steps:
         for rows, tm in steps:
             hi = cap
             if rows is not None:
@@ -504,7 +534,11 @@ def slots_variants(config) -> list:
                 lo = hi
             if lo >= cap:
                 break
-    if len(out) < 2 or len(out) > SLOTS_MAX_KERNELS:
+    if (
+        len(out) < 2
+        or len(out) > SLOTS_MAX_KERNELS
+        or (placed and not all(_reads_placed(t, config) for _, _, t in out))
+    ):
         return [(-1, cap, slots_tile(config))]
     return out
 
