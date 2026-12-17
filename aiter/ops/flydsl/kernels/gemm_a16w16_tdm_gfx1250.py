@@ -13,6 +13,7 @@ from flydsl.expr.typing import T
 from .act import silu_mul_batch
 from .gemm_a16w16_gfx950_utils import BlockSwizzle
 from .gemm_a16w16_kernel_gfx1250 import CPOL_DEV
+from .gemm_common_gfx1250 import SCHED_BARRIER_LOCK_WMMA, k_zigzag_quad_schedule
 
 WAVE_SIZE = 32
 LDS_PAD = 8
@@ -25,40 +26,6 @@ SUPPORTED_MMA = {GEMM_DTYPE_BF16: ((16, 16, 32),), GEMM_DTYPE_FP16: ((16, 16, 32
 GEMM_DTYPE_BITS = {GEMM_DTYPE_BF16: 16, GEMM_DTYPE_FP16: 16}
 FRAGMENT_LOAD_BITS = 128
 STORE_VEC_BITS = 128
-# Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA order
-# (bits 0x1 ALL_ALU and 0x8 MFMA/WMMA cleared).
-_SCHED_BARRIER_LOCK_WMMA = 0x3F6
-
-
-def _interleaved_quadrant_schedule(k_group, half_m_steps, half_n_steps, n_fast):
-    """Return (local_k, m_idx, n_idx) issue order for one interleaved quadrant.
-
-    For k_group > 1, pairs consecutive K-steps on the same accumulator (d1
-    Source C Reuse) with K-zigzag serpentine traversal for A/B operand reuse.
-    """
-    if k_group == 1:
-        quadrant_steps = half_m_steps * half_n_steps
-        return [
-            (
-                (0, step // half_n_steps, step % half_n_steps)
-                if n_fast
-                else (0, step % half_m_steps, step // half_m_steps)
-            )
-            for step in range(quadrant_steps)
-        ]
-    n_outer = half_m_steps if n_fast else half_n_steps
-    n_inner = half_n_steps if n_fast else half_m_steps
-    schedule = []
-    tile_pos = 0
-    for outer in range(n_outer):
-        inners = range(n_inner) if outer % 2 == 0 else range(n_inner - 1, -1, -1)
-        for inner in inners:
-            m_idx, n_idx = (outer, inner) if n_fast else (inner, outer)
-            ks = range(k_group) if tile_pos % 2 == 0 else range(k_group - 1, -1, -1)
-            for lk in ks:
-                schedule.append((lk, m_idx, n_idx))
-            tile_pos += 1
-    return schedule
 
 
 def _validate_interleaved_tile(
@@ -597,8 +564,8 @@ def build_gemm_gfx1250(
                     fragment_pointer("b", stage, k_start + lk)
                     for lk in range_constexpr(k_group)
                 ]
-                q3_sched = _interleaved_quadrant_schedule(
-                    k_group, half_m_steps, half_n_steps, parity == 0
+                q3_sched = k_zigzag_quad_schedule(
+                    half_m_steps, half_n_steps, parity == 0, k_group
                 )
                 late_count = k_group * (half_n_steps if parity == 0 else half_m_steps)
                 late_order = [
@@ -609,31 +576,26 @@ def build_gemm_gfx1250(
                 early_order = [
                     (lk, idx) for lk in range(k_group) for idx in range(early_count)
                 ]
-                a_early = [
-                    lambda lk=lk, index=idx: a_first_half[lk][index].store(
-                        load_packed_fragment(a_ptrs[lk][0], index * a_ptrs[lk][1])
+
+                def _make_loads(buf, ptrs, order):
+                    return [
+                        lambda lk=lk, index=idx: buf[lk][index].store(
+                            load_packed_fragment(ptrs[lk][0], index * ptrs[lk][1])
+                        )
+                        for lk, idx in order
+                    ]
+
+                return (
+                    (
+                        _make_loads(a_first_half, a_ptrs, early_order),
+                        _make_loads(b_first_half, b_ptrs, late_order),
                     )
-                    for lk, idx in early_order
-                ]
-                b_late = [
-                    lambda lk=lk, index=idx: b_first_half[lk][index].store(
-                        load_packed_fragment(b_ptrs[lk][0], index * b_ptrs[lk][1])
+                    if parity == 0
+                    else (
+                        _make_loads(b_first_half, b_ptrs, early_order),
+                        _make_loads(a_first_half, a_ptrs, late_order),
                     )
-                    for lk, idx in late_order
-                ]
-                b_early = [
-                    lambda lk=lk, index=idx: b_first_half[lk][index].store(
-                        load_packed_fragment(b_ptrs[lk][0], index * b_ptrs[lk][1])
-                    )
-                    for lk, idx in early_order
-                ]
-                a_late = [
-                    lambda lk=lk, index=idx: a_first_half[lk][index].store(
-                        load_packed_fragment(a_ptrs[lk][0], index * a_ptrs[lk][1])
-                    )
-                    for lk, idx in late_order
-                ]
-                return (a_early, b_late) if parity == 0 else (b_early, a_late)
+                )
 
             def second_half_loads(operand, stage, k_start):
                 count = half_m_steps if operand == "a" else half_n_steps
@@ -681,8 +643,8 @@ def build_gemm_gfx1250(
             ):
                 if const_expr(before is not None):
                     before()
-                sched = _interleaved_quadrant_schedule(
-                    k_group, half_m_steps, half_n_steps, n_fast
+                sched = k_zigzag_quad_schedule(
+                    half_m_steps, half_n_steps, n_fast, k_group
                 )
                 for step in range_constexpr(q_wmma_steps):
                     lk, m_index, n_index = sched[step]
@@ -697,7 +659,7 @@ def build_gemm_gfx1250(
                         acc,
                     )
                     if const_expr(k_group > 1 and (step + 1) % k_group == 0):
-                        rocdl.sched_barrier(_SCHED_BARRIER_LOCK_WMMA)
+                        rocdl.sched_barrier(SCHED_BARRIER_LOCK_WMMA)
                     if const_expr(step in loads):
                         loads[step]()
                     if const_expr(step == max(loads, default=-1)):

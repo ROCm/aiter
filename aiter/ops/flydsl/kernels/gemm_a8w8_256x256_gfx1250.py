@@ -16,14 +16,17 @@ from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 
 from . import tdm_ops_gfx1250 as tdm_ops
 from .gemm_common_gfx1250 import (
+    SCHED_BARRIER_LOCK_WMMA,
     compute_kernel_k_pair,
     flush_lds_store,
     get_flush_lds_size,
+    k_zigzag_quad_schedule,
     make_lds_copy_ops,
     pipeline_fence,
     pipeline_fence_signal,
     pipeline_fence_wait,
     prefetch_kernel_code,
+    rolling_quad_producers,
     workgroup_barrier,
 )
 from .gfx1250_cluster import compute_mcast_masks_runtime
@@ -123,31 +126,6 @@ def _sa_panel_stages(num_buffers, k_tiles_class, persistent_n_tiles, rotate_n, k
     if num_buffers == 3:
         return 4 if k_tiles_class == 0 else 8
     return 16 if kpair == 1 and k_tiles_class >= 1 else 1
-
-
-# Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA order
-# (bits 0x1 ALL_ALU and 0x8 MFMA/WMMA cleared).
-_SCHED_BARRIER_LOCK_WMMA = 0x3F6
-
-
-def _quad_src_c_schedule(half_m, half_n, n_fast):
-    """Return (local_k, i, j) K-zigzag serpentine order for a KPAIR=2 quadrant.
-
-    Pairs consecutive K-steps on each accumulator (d1 Source C Reuse) while
-    preserving A/B operand reuse across accumulator boundaries.
-    """
-    n_outer = half_m if n_fast else half_n
-    n_inner = half_n if n_fast else half_m
-    sched = []
-    t = 0
-    for outer in range(n_outer):
-        inners = range(n_inner) if outer % 2 == 0 else range(n_inner - 1, -1, -1)
-        for inner in inners:
-            i, j = (outer, inner) if n_fast else (inner, outer)
-            for lk in (0, 1) if t % 2 == 0 else (1, 0):
-                sched.append((lk, i, j))
-            t += 1
-    return sched
 
 
 @flyc.jit
@@ -296,15 +274,10 @@ def launch_gemm_a8w8_256x256(
     KPAIR = compute_kernel_k_pair(num_buffers, tile_n, tile_m)
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
-    # Full 4-quadrant KPAIR=2 Source C Reuse for power-bound 32-acc tiles (128x256 nb3),
-    # keeping 0 spills while skipping smaller 16-acc tiles (128x128 nb4) that are DS-bound.
-    _QUAD_SRC_C = const_expr(
-        KPAIR == 2
-        and persistent_n_tiles == 1
-        and mx32
-        and n_acc == 32
-        and not (a_scale_preshuffled or batched or fuse_quant_out)
-    )
+    # 3-half rolling-overwrite KPAIR=2 Source C Reuse for power-bound 32-acc tiles
+    # (128x256 nb3 across mx32/mx128/bmm/fsk/apre/fq/ps; skips DS-bound 16-acc tiles
+    # and 64-acc tiles where 16-VGPR fragments exceed the 1024-VGPR ceiling).
+    _QUAD_SRC_C = const_expr(KPAIR == 2 and n_acc == 32)
     # Pins pay off for mx32 and the 128x128 mx128 tile; larger mx128 tiles gain nothing or lose.
     _PIN_VGPR_ACTIVE = const_expr(
         _HAS_SCHED_VGPR
@@ -1730,84 +1703,77 @@ def launch_gemm_a8w8_256x256(
             rocdl.sched_barrier(0)
 
         if const_expr(_QUAD_SRC_C):
-            q_seed_a = [
-                [
-                    [fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(half_m)]
+            # 3-half rolling-overwrite KPAIR=2 Source C Reuse: persistent seeds
+            # (r_a, r_b, r_sa, r_sb) plus one per-parity temp half (a1 or b1).
+            # Every kslot starts and ends with (A_top, B_left) in (r_a, r_b), so
+            # odd buffer counts (nb=3) need no revolution unrolling or bank parity.
+            def _pair_regs(count, width):
+                return [
+                    [
+                        fx.make_rmem_tensor(width, fx.Int32)
+                        for _ in range_constexpr(count)
+                    ]
                     for _ in range_constexpr(2)
                 ]
-                for _ in range_constexpr(2)
-            ]
-            q_seed_b = [
-                [
-                    [fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(half_n)]
-                    for _ in range_constexpr(2)
-                ]
-                for _ in range_constexpr(2)
-            ]
-            q_seed_sa = [
-                [
-                    [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(N_SA)]
-                    for _ in range_constexpr(2)
-                ]
-                for _ in range_constexpr(2)
-            ]
-            q_seed_sb = [
-                [
-                    [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(N_SB)]
-                    for _ in range_constexpr(2)
-                ]
-                for _ in range_constexpr(2)
-            ]
 
-            def _q_scale_seeds(kslot, bank, sa_pos):
-                s0, s1 = 2 * kslot, 2 * kslot + 1
+            r_a, r_b = _pair_regs(half_m, 16), _pair_regs(half_n, 16)
+            r_sa, r_sb = _pair_regs(N_SA, 1), _pair_regs(N_SB, 1)
 
-                def _go():
-                    for lk, stg in ((0, s0), (1, s1)):
-                        for sm in range_constexpr(N_SA):
-                            q_seed_sa[bank][lk][sm].store(
-                                Vec.from_elements(
-                                    [_stage_load_sa_raw(stg, sm, sa_pos)], fx.Int32
-                                )
+            def _load_pair_scales(kslot, sa_pos):
+                for lk, stg in ((0, 2 * kslot), (1, 2 * kslot + 1)):
+                    for sm in range_constexpr(N_SA):
+                        r_sa[lk][sm].store(
+                            Vec.from_elements(
+                                [_stage_load_sa_raw(stg, sm, sa_pos)], fx.Int32
                             )
-                        for sn in range_constexpr(N_SB):
-                            q_seed_sb[bank][lk][sn].store(
-                                Vec.from_elements(
-                                    [_stage_load_sb_raw(stg, sn, sa_pos)], fx.Int32
-                                )
+                        )
+                    for sn in range_constexpr(N_SB):
+                        r_sb[lk][sn].store(
+                            Vec.from_elements(
+                                [_stage_load_sb_raw(stg, sn, sa_pos)], fx.Int32
                             )
-
-                return [_go]
-
-            def _q_frag_seeds(kind, kslot, bank):
-                s0, s1 = 2 * kslot, 2 * kslot + 1
-                n_cnt = half_m if kind == "a" else half_n
-                dst = q_seed_a[bank] if kind == "a" else q_seed_b[bank]
-                thunks = []
-                for lk, stg in ((0, s0), (1, s1)):
-                    for i in range_constexpr(n_cnt):
-                        thunks.extend(
-                            _frag_loads(kind, stg, i, dst[lk][i].store, DS_PER_FRAG)
                         )
-                return thunks
 
-            def _q_second_half(kind, kslot):
+            def _roll_loads(kind, kslot, base_idx, dst, n_outer, n_inner):
                 s0, s1 = 2 * kslot, 2 * kslot + 1
-                n_cnt = half_m if kind == "a" else half_n
-                out_frags = [[None] * n_cnt for _ in range(2)]
-                thunks = []
-                for lk, stg in ((0, s0), (1, s1)):
-                    for i in range_constexpr(n_cnt):
+                return rolling_quad_producers(
+                    n_outer,
+                    n_inner,
+                    lambda o: (
+                        _frag_loads(
+                            kind, s0, base_idx + o, dst[0][o].store, DS_PER_FRAG
+                        ),
+                        _frag_loads(
+                            kind, s1, base_idx + o, dst[1][o].store, DS_PER_FRAG
+                        ),
+                    ),
+                )
 
-                        def _put(v, lk=lk, i=i):
-                            out_frags[lk][i] = _rmem(16, v)
+            def _prep_pair_tdm(kslot, future_kt, sa_super):
+                if const_expr(SA_PANEL_STAGES > 1):
+                    panel, step, step_c = _sa_panel(sa_super)
+                    sa_next_panel = panel + SA_RING
+                    sa_refill = (
+                        fx.Int32(0)
+                        if const_expr(SA_REV_PANEL and step_c != num_buffers - 1)
+                        else (
+                            (step + step_c == SA_PANEL_STAGES - 1)
+                            & (
+                                sa_next_panel
+                                < (SUPERS + SA_PANEL_STAGES - 1) // SA_PANEL_STAGES
+                            )
+                        ).select(fx.Int32(1), fx.Int32(0))
+                    )
+                    return _prepare_tdm(kslot, future_kt, sa_next_panel, sa_refill)
+                prep = _prepare_tdm(kslot, future_kt)
+                if const_expr(short_drain and kslot == 1):
+                    valid = ((sa_super[0] + 1) * num_buffers + kslot < SUPERS).select(
+                        fx.Int32(1), fx.Int32(0)
+                    )
+                    prep = tdm_ops.update_tensor_descriptor_2d_pred(prep, valid)
+                return prep
 
-                        thunks.extend(
-                            _frag_loads(kind, stg, n_cnt + i, _put, DS_PER_FRAG)
-                        )
-                return thunks, out_frags
-
-            def _q_step(
+            def _k_pair_step(
                 kslot,
                 next_kslot,
                 future_kt,
@@ -1815,62 +1781,69 @@ def launch_gemm_a8w8_256x256(
                 has_next,
                 parity,
                 sa_super,
-                bank,
+                prefetch=False,
+                fence_extra=0,
+                pref_gate=None,
+                first_hook=None,
             ):
-                nxt_bank = 1 - bank
                 sa_cur = [
-                    [q_seed_sa[bank][lk][sm].load()[0] for sm in range_constexpr(N_SA)]
+                    [_sa_of(r_sa[lk][sm].load()[0]) for sm in range_constexpr(N_SA)]
                     for lk in range_constexpr(2)
                 ]
                 sb_cur = [
-                    [q_seed_sb[bank][lk][sn].load()[0] for sn in range_constexpr(N_SB)]
+                    [_sb_of(r_sb[lk][sn].load()[0]) for sn in range_constexpr(N_SB)]
                     for lk in range_constexpr(2)
                 ]
-                a0 = q_seed_a[bank]
-                b0 = q_seed_b[bank]
                 rocdl.sched_barrier(0)
-
                 refill = const_expr(future_kt is not None)
-                prep_box = [None]
-                if const_expr(refill):
-                    if const_expr(SA_PANEL_STAGES > 1):
-                        panel, step, step_c = _sa_panel(sa_super)
-                        sa_next_panel = panel + SA_RING
-                        if const_expr(SA_REV_PANEL and step_c != num_buffers - 1):
-                            sa_refill = fx.Int32(0)
-                        else:
-                            sa_refill = (
-                                (step + step_c == SA_PANEL_STAGES - 1)
-                                & (
-                                    sa_next_panel
-                                    < (SUPERS + SA_PANEL_STAGES - 1) // SA_PANEL_STAGES
-                                )
-                            ).select(fx.Int32(1), fx.Int32(0))
-                        prep_box[0] = _prepare_tdm(
-                            kslot, future_kt, sa_next_panel, sa_refill
-                        )
-                    else:
-                        prep_box[0] = _prepare_tdm(kslot, future_kt)
+                prep = (
+                    _prep_pair_tdm(kslot, future_kt, sa_super)
+                    if const_expr(refill)
+                    else None
+                )
 
                 def _sig():
                     rocdl.sched_barrier(0)
                     rocdl.s_wait_dscnt(0)
-                    if const_expr(has_next):
-                        pipeline_fence_signal(outstanding=fence_out, use_cluster=False)
+                    if const_expr(has_next or prefetch):
+                        if const_expr(fence_extra > 0):
+                            if has_next_tile:
+                                pipeline_fence_signal(
+                                    outstanding=fence_out + fence_extra,
+                                    use_cluster=False,
+                                )
+                            else:
+                                pipeline_fence_signal(
+                                    outstanding=fence_out, use_cluster=False
+                                )
+                        else:
+                            pipeline_fence_signal(
+                                outstanding=fence_out, use_cluster=False
+                            )
                     rocdl.sched_barrier(0)
 
                 def _wait_refill():
-                    if const_expr(has_next):
+                    if const_expr(has_next or prefetch):
                         rocdl.sched_barrier(0)
                         pipeline_fence_wait(use_cluster=False)
-                        if const_expr(refill):
-                            tdm_ops.tensor_load_2d(prep_box[0])
+                        if const_expr(first_hook is not None):
+                            first_hook()
+                        if const_expr(refill and prefetch and pref_gate is not None):
+                            if pref_gate == 1:
+                                tdm_ops.tensor_load_2d(prep)
+                        elif const_expr(refill and prefetch):
+                            if has_next_tile:
+                                tdm_ops.tensor_load_2d(prep)
+                        elif const_expr(refill):
+                            tdm_ops.tensor_load_2d(prep)
+                        if const_expr(has_next):
+                            _load_pair_scales(next_kslot, _sa_next(sa_super, 1))
                     rocdl.sched_barrier(0)
 
                 def _run_q(wm0, wn0, act, wt, prod, n_fast, pre=None):
                     if const_expr(pre is not None):
                         pre()
-                    sched = _quad_src_c_schedule(half_m, half_n, n_fast)
+                    sched = k_zigzag_quad_schedule(half_m, half_n, n_fast)
                     for pos in range_constexpr(len(sched)):
                         lk, i, j = sched[pos]
                         _mma_one(
@@ -1882,171 +1855,64 @@ def launch_gemm_a8w8_256x256(
                             sb_cur[lk],
                         )
                         if const_expr((pos + 1) % 2 == 0):
-                            rocdl.sched_barrier(_SCHED_BARRIER_LOCK_WMMA)
+                            rocdl.sched_barrier(SCHED_BARRIER_LOCK_WMMA)
                         if const_expr(pos in prod):
-                            prod[pos]()
+                            for fn in prod[pos]:
+                                fn()
                     rocdl.sched_barrier(0)
 
-                n_slots = half_m * half_n * 2
-                slack = max(2, n_slots // 4)
-                if const_expr(has_next):
-                    sa_nxt = _sa_next(sa_super, 1)
-                    sc_t = _q_scale_seeds(next_kslot, nxt_bank, sa_nxt)
-                    a_t = _q_frag_seeds("a", next_kslot, nxt_bank)
-                    b_t = _q_frag_seeds("b", next_kslot, nxt_bank)
-                    early_t, tail_t = (
-                        (sc_t + a_t, b_t)
-                        if const_expr(parity == 0)
-                        else (sc_t + b_t, a_t)
-                    )
-                else:
-                    early_t, tail_t = [], []
-                n_q2 = n_slots - slack
-                q2_prod = {slack - 1: _wait_refill}
-                q2_prod.update({slack + i: t for i, t in enumerate(early_t[:n_q2])})
-                q3_prod = {i: t for i, t in enumerate(early_t[n_q2:])}
-                t_base = len(q3_prod)
-                q3_prod.update({t_base + i: t for i, t in enumerate(tail_t)})
+                # parity 0: temp a1, roll r_b in Q1/Q3 & r_a in Q2; parity 1: symmetric dual.
+                s0, s1 = 2 * kslot, 2 * kslot + 1
+                is_p0 = const_expr(parity == 0)
+                t_kind, t_n = ("a", half_m) if is_p0 else ("b", half_n)
+                r_kind, r_n, r_dst = ("b", half_n, r_b) if is_p0 else ("a", half_m, r_a)
+                t_dst = r_a if is_p0 else r_b
+                tmp = [[None] * t_n for _ in range(2)]
+                q0_prod = {}
+                slot_i = 0
+                for lk, stg in ((0, s0), (1, s1)):
+                    for idx in range_constexpr(t_n):
 
-                b1_t, b1 = _q_second_half("b", kslot)
-                a1_t, a1 = _q_second_half("a", kslot)
-                q0_prod = {
-                    i: t
-                    for i, t in enumerate(b1_t if const_expr(parity == 0) else a1_t)
-                }
-                q1_prod = {
-                    i: t
-                    for i, t in enumerate(a1_t if const_expr(parity == 0) else b1_t)
-                }
-                sf = lambda: rocdl.sched_barrier(0)
-                if const_expr(parity == 0):
-                    _run_q(0, 0, a0, b0, q0_prod, False, None)
-                    _run_q(0, half_n, a0, b1, q1_prod, True, sf)
-                    _run_q(half_m, half_n, a1, b1, q2_prod, True, _sig)
-                    _run_q(half_m, 0, a1, b0, q3_prod, True, sf)
-                else:
-                    _run_q(0, 0, a0, b0, q0_prod, True, None)
-                    _run_q(half_m, 0, a1, b0, q1_prod, False, sf)
-                    _run_q(half_m, half_n, a1, b1, q2_prod, False, _sig)
-                    _run_q(0, half_n, a0, b1, q3_prod, False, sf)
+                        def _put(v, lk=lk, idx=idx):
+                            tmp[lk][idx] = _rmem(16, v)
 
-            for fn in _q_scale_seeds(0, 0, (fx.Int32(0), 0)):
-                fn()
-            for fn in _q_frag_seeds("a", 0, 0):
-                fn()
-            for fn in _q_frag_seeds("b", 0, 0):
-                fn()
-
-            slot_delta = [
-                fx.Int32(c + num_buffers) * tdm_global_step
-                for c in range_constexpr(num_buffers)
-            ]
-            rev_unroll = 2 if const_expr(num_buffers % 2 == 1) else 1
-
-            def _run_q_steady(owner_parity):
-                n_pairs_rev = n_full // rev_unroll
-                for rblk in range(n_pairs_rev):
-                    for sub in range_constexpr(rev_unroll):
-                        rev = rblk * rev_unroll + sub
-                        rev_delta = (rev * num_buffers) * tdm_global_step
-                        do_sync = (rev % cluster_sync_revs) == (cluster_sync_revs - 1)
-                        for kslot in range_constexpr(num_buffers):
-                            bank = (sub * num_buffers + kslot) % 2
-                            _q_step(
-                                kslot,
-                                (kslot + 1) % num_buffers,
-                                _min_i32(rev_delta + slot_delta[kslot], last_delta),
-                                num_buffers - 2,
-                                has_next=True,
-                                parity=owner_parity,
-                                sa_super=(rev, kslot),
-                                bank=bank,
-                            )
-                        if const_expr(use_cluster):  # noqa: SIM102
-                            if do_sync:
-                                cluster.cluster_barrier()
-                if const_expr(rev_unroll == 2):  # noqa: SIM102
-                    if (n_full % 2) == 1:
-                        rev = n_full - 1
-                        rev_delta = (rev * num_buffers) * tdm_global_step
-                        do_sync = (rev % cluster_sync_revs) == (cluster_sync_revs - 1)
-                        for kslot in range_constexpr(num_buffers):
-                            _q_step(
-                                kslot,
-                                (kslot + 1) % num_buffers,
-                                _min_i32(rev_delta + slot_delta[kslot], last_delta),
-                                num_buffers - 2,
-                                has_next=True,
-                                parity=owner_parity,
-                                sa_super=(rev, kslot),
-                                bank=kslot % 2,
-                            )
-                        if const_expr(use_cluster):  # noqa: SIM102
-                            if do_sync:
-                                cluster.cluster_barrier()
-
-            wave_parity = fx.Int32(
-                llvm_dialect.inline_asm(
-                    T.i32,
-                    [as_ir_value(rocdl.wave_id())],
-                    "s_and_b32 $0, $1, 1",
-                    "=s,s,~{scc}",
-                    has_side_effects=True,
+                        for fn in _frag_loads(
+                            t_kind, stg, t_n + idx, _put, DS_PER_FRAG
+                        ):
+                            q0_prod.setdefault(2 * slot_i + 1, []).append(fn)
+                            slot_i += 1
+                q1_prod = _roll_loads(r_kind, kslot, r_n, r_dst, r_n, t_n)
+                q2_prod = (
+                    _roll_loads(t_kind, next_kslot, 0, t_dst, t_n, r_n)
+                    if const_expr(has_next)
+                    else {}
                 )
-            )
-            if wave_parity == 0:
-                _run_q_steady(0)
-            else:
-                _run_q_steady(1)
-            rocdl.s_wait_dscnt(0)
-            rocdl.sched_barrier(0)
-
-            def _run_q_drain(start_bank):
-                for kslot in range_constexpr(num_buffers):
-                    if kslot < drain_s:
-                        bank = (start_bank + kslot) % 2
-                        if const_expr(kslot < num_buffers - 1):
-                            if kslot + 1 < drain_s:
-                                _q_step(
-                                    kslot,
-                                    (kslot + 1) % num_buffers,
-                                    None,
-                                    num_buffers - 2 - kslot,
-                                    has_next=True,
-                                    parity=0,
-                                    sa_super=(fx.Int32(n_full), kslot),
-                                    bank=bank,
-                                )
-                            else:
-                                _q_step(
-                                    kslot,
-                                    (kslot + 1) % num_buffers,
-                                    None,
-                                    0,
-                                    has_next=False,
-                                    parity=0,
-                                    sa_super=(fx.Int32(n_full), kslot),
-                                    bank=bank,
-                                )
-                        else:
-                            _q_step(
-                                kslot,
-                                (kslot + 1) % num_buffers,
-                                None,
-                                0,
-                                has_next=False,
-                                parity=0,
-                                sa_super=(fx.Int32(n_full), kslot),
-                                bank=bank,
-                            )
-
-            if const_expr(num_buffers % 2 == 1):
-                if (n_full % 2) == 0:
-                    _run_q_drain(0)
+                wait_pos = 2 * r_n - 1
+                q2_prod[wait_pos] = [_wait_refill] + q2_prod.get(wait_pos, [])
+                q3_prod = (
+                    _roll_loads(r_kind, next_kslot, 0, r_dst, r_n, t_n)
+                    if const_expr(has_next)
+                    else {}
+                )
+                if is_p0:
+                    _run_q(0, 0, r_a, r_b, q0_prod, True)
+                    _run_q(half_m, 0, tmp, r_b, q1_prod, False)
+                    _run_q(0, half_n, r_a, r_b, q2_prod, True, _sig)
+                    _run_q(half_m, half_n, tmp, r_b, q3_prod, False)
                 else:
-                    _run_q_drain(1)
-            else:
-                _run_q_drain(0)
+                    _run_q(0, 0, r_a, r_b, q0_prod, False)
+                    _run_q(0, half_n, r_a, tmp, q1_prod, True)
+                    _run_q(half_m, 0, r_a, r_b, q2_prod, False, _sig)
+                    _run_q(half_m, half_n, r_a, tmp, q3_prod, True)
+
+            _load_pair_scales(0, (fx.Int32(0), 0))
+            for lk, stg in ((0, 0), (1, 1)):
+                for kind, cnt, dst in (("a", half_m, r_a), ("b", half_n, r_b)):
+                    for idx in range_constexpr(cnt):
+                        for fn in _frag_loads(
+                            kind, stg, idx, dst[lk][idx].store, DS_PER_FRAG
+                        ):
+                            fn()
         else:
             for group in _seed_thunks(0, 0, (fx.Int32(0), 0)):
                 for thunk in group:
@@ -2054,20 +1920,37 @@ def launch_gemm_a8w8_256x256(
             if const_expr(WAR_SCHED):
                 _broadcast_seed_scales()
 
-            slot_delta = [
-                fx.Int32(c + num_buffers) * tdm_global_step
-                for c in range_constexpr(num_buffers)
-            ]
+        slot_delta = [
+            fx.Int32(c + num_buffers) * tdm_global_step
+            for c in range_constexpr(num_buffers)
+        ]
 
-            def _run_steady(owner_parity):
-                for rev in range(n_full):
-                    rev_delta = (rev * num_buffers) * tdm_global_step
-                    do_sync = (rev % cluster_sync_revs) == (cluster_sync_revs - 1)
+        def _run_steady(owner_parity):
+            for rev in range(n_full):
+                rev_delta = (rev * num_buffers) * tdm_global_step
+                do_sync = (rev % cluster_sync_revs) == (cluster_sync_revs - 1)
 
-                    def _first_refill(rev=rev):
-                        if (rev == 0).select(defer, fx.Int32(0)) == 1:
-                            _deferred_slots()
+                def _first_refill(rev=rev):
+                    if (rev == 0).select(defer, fx.Int32(0)) == 1:
+                        _deferred_slots()
 
+                if const_expr(_QUAD_SRC_C):
+                    for kslot in range_constexpr(num_buffers):
+                        _k_pair_step(
+                            kslot,
+                            (kslot + 1) % num_buffers,
+                            _min_i32(rev_delta + slot_delta[kslot], last_delta),
+                            num_buffers - 2,
+                            has_next=True,
+                            parity=owner_parity,
+                            sa_super=(rev, kslot),
+                            first_hook=(
+                                _first_refill
+                                if const_expr(BB_OK and kslot == 0)
+                                else None
+                            ),
+                        )
+                else:
                     for g in range_constexpr(UNROLL):
                         kslot = g // KPAIR
                         _k_step(
@@ -2084,27 +1967,58 @@ def launch_gemm_a8w8_256x256(
                                 _first_refill if const_expr(BB_OK and g == 0) else None
                             ),
                         )
-                    if const_expr(use_cluster):  # noqa: SIM102
-                        if do_sync:
-                            cluster.cluster_barrier()
+                if const_expr(use_cluster):  # noqa: SIM102
+                    if do_sync:
+                        cluster.cluster_barrier()
 
-            wave_parity = fx.Int32(
-                llvm_dialect.inline_asm(
-                    T.i32,
-                    [as_ir_value(rocdl.wave_id())],
-                    "s_and_b32 $0, $1, 1",
-                    "=s,s,~{scc}",
-                    has_side_effects=True,
-                )
+        wave_parity = fx.Int32(
+            llvm_dialect.inline_asm(
+                T.i32,
+                [as_ir_value(rocdl.wave_id())],
+                "s_and_b32 $0, $1, 1",
+                "=s,s,~{scc}",
+                has_side_effects=True,
             )
-            if wave_parity == 0:
-                _run_steady(0)
-            else:
-                _run_steady(1)
+        )
+        if wave_parity == 0:
+            _run_steady(0)
+        else:
+            _run_steady(1)
 
-            # Retire the last steady producer before the shared drain.
-            rocdl.s_wait_dscnt(0)
-            rocdl.sched_barrier(0)
+        # Retire the last steady producer before the shared drain.
+        rocdl.s_wait_dscnt(0)
+        rocdl.sched_barrier(0)
+
+        if const_expr(_QUAD_SRC_C):
+
+            def _drain_pair(kslot, has_next):
+                g_end = kslot * KPAIR + KPAIR - 1
+                prefetch = const_expr(DRAIN_PREF[g_end] or (BB_OK and g_end == BB_SLOT))
+                _k_pair_step(
+                    kslot,
+                    (kslot + 1) % num_buffers,
+                    pref_delta[kslot] if prefetch else None,
+                    num_buffers - 2 - kslot,
+                    has_next=has_next,
+                    parity=0,
+                    sa_super=(fx.Int32(n_full), kslot),
+                    prefetch=prefetch,
+                    fence_extra=DRAIN_PREF_BEFORE[g_end],
+                    pref_gate=(
+                        pref_bb if const_expr(BB_OK and g_end == BB_SLOT) else None
+                    ),
+                )
+
+            for kslot in range_constexpr(num_buffers):
+                if kslot < drain_s:
+                    if const_expr(kslot < num_buffers - 1):
+                        if kslot + 1 < drain_s:
+                            _drain_pair(kslot, True)
+                        else:
+                            _drain_pair(kslot, False)
+                    else:
+                        _drain_pair(kslot, False)
+        else:
 
             def _drain_step(g, has_next):
                 kslot = g // KPAIR

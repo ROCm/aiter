@@ -19,46 +19,19 @@ from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
 from . import tdm_ops_gfx1250 as tdm_ops
 from .gemm_common_gfx1250 import (
+    SCHED_BARRIER_LOCK_WMMA,
     make_gemm_grid,
     make_lds_copy_ops,
     pipeline_fence,
     pipeline_fence_signal,
     pipeline_fence_wait,
     prefetch_kernel_code,
+    snake_operand_reuse_schedule,
     workgroup_barrier,
 )
 from .gfx1250_cluster import compute_mcast_masks_runtime
 from .kernels_common import format_kernel_name
 from .splitk_fused_epilogue_gfx1250 import emit_fused_splitk_epilogue
-
-# Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA order
-# (bits 0x1 ALL_ALU and 0x8 MFMA/WMMA cleared) so operand reuse hints stay legal.
-_SCHED_BARRIER_LOCK_WMMA = 0x3F6
-
-
-def _quadrant_snake_schedule(n_m, n_n, k_steps):
-    """Return (i, j, k, reuse_a, reuse_b) for one MXFP4 quadrant.
-
-    Holds the 16-VGPR weight operand (matrix_a = wt[j][k]) across serpentine
-    activation rows (matrix_b = act[i][k]), achieving 87.5% legal operand reuse
-    without FP4 d1 Source C Reuse stalls.
-    """
-    seq = [
-        (i, j, k)
-        for k in range(k_steps)
-        for j in range(n_n)
-        for i in (range(n_m) if j % 2 == 0 else range(n_m - 1, -1, -1))
-    ]
-    out = []
-    for idx, (i, j, k) in enumerate(seq):
-        if idx + 1 < len(seq):
-            ni, nj, nk = seq[idx + 1]
-            ra = nj == j and nk == k
-            rb = ni == i and nk == k
-        else:
-            ra = rb = False
-        out.append((i, j, k, ra, rb))
-    return out
 
 
 class _Operand(NamedTuple):
@@ -426,10 +399,10 @@ def launch_gemm_a4w4_256x256(
 
         def _mma_at(wm0, wn0, act, wt, sa_k, sb_k, pos, n_fast):
             """WMMA at linear position `pos` using serpentine operand-reuse order."""
-            sched = _quadrant_snake_schedule(len(act), len(wt), K_STEPS)
+            sched = snake_operand_reuse_schedule(len(act), len(wt), K_STEPS)
             i, j, k, ra, rb = sched[pos]
             _mma_one(wm0 + i, wn0 + j, k, act[i][k], wt[j][k], sa_k, sb_k, ra=ra, rb=rb)
-            rocdl.sched_barrier(_SCHED_BARRIER_LOCK_WMMA)
+            rocdl.sched_barrier(SCHED_BARRIER_LOCK_WMMA)
 
         cluster.cluster_barrier()
         # Keep fragment displacements as DS immediates inside the K loop.

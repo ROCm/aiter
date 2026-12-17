@@ -504,8 +504,87 @@ def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int) -> int:
     return 1 if num_buffers == 4 and (tile_m == 256 or tile_n == 256) else 2
 
 
+# Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA
+# issue order (bits 0x1 ALL_ALU and 0x8 MFMA/WMMA cleared).
+SCHED_BARRIER_LOCK_WMMA = 0x3F6
+
+
+def k_zigzag_quad_schedule(
+    n_m: int, n_n: int, n_fast: bool, k_group: int = 2
+) -> list[tuple[int, int, int]]:
+    """Return ``(local_k, i, j)`` WMMA issue order for one quadrant.
+
+    ``k_group == 1`` emits raster order; ``k_group > 1`` pairs consecutive
+    K-steps on each accumulator (d1 Source C Reuse) with K-zigzag serpentine
+    traversal across the inner axis to preserve A/B operand reuse while keeping
+    each outer index contiguous for safe rolling fragment overwrite.
+    """
+    if k_group == 1:
+        return [
+            ((0, pos // n_n, pos % n_n) if n_fast else (0, pos % n_m, pos // n_m))
+            for pos in range(n_m * n_n)
+        ]
+    n_outer, n_inner = (n_m, n_n) if n_fast else (n_n, n_m)
+    sched: list[tuple[int, int, int]] = []
+    tile_pos = 0
+    for outer in range(n_outer):
+        inners = range(n_inner) if outer % 2 == 0 else range(n_inner - 1, -1, -1)
+        for inner in inners:
+            i, j = (outer, inner) if n_fast else (inner, outer)
+            ks = range(k_group) if tile_pos % 2 == 0 else range(k_group - 1, -1, -1)
+            for lk in ks:
+                sched.append((lk, i, j))
+            tile_pos += 1
+    return sched
+
+
+def snake_operand_reuse_schedule(
+    n_m: int, n_n: int, k_steps: int
+) -> list[tuple[int, int, int, bool, bool]]:
+    """Return ``(i, j, k, reuse_a, reuse_b)`` serpentine order for MXFP4 quadrants.
+
+    Holds the wider 16-VGPR operand (``matrix_a`` = weight) across serpentine
+    ``matrix_b`` (activation) rows, giving 87.5% legal operand reuse without
+    FP4 d1 Source C Reuse hardware stalls.
+    """
+    seq = [
+        (i, j, k)
+        for k in range(k_steps)
+        for j in range(n_n)
+        for i in (range(n_m) if j % 2 == 0 else range(n_m - 1, -1, -1))
+    ]
+    out: list[tuple[int, int, int, bool, bool]] = []
+    for idx, (i, j, k) in enumerate(seq):
+        if idx + 1 < len(seq):
+            ni, nj, nk = seq[idx + 1]
+            ra, rb = (nj == j and nk == k), (ni == i and nk == k)
+        else:
+            ra = rb = False
+        out.append((i, j, k, ra, rb))
+    return out
+
+
+def rolling_quad_producers(n_outer: int, n_inner: int, load_pair_fn) -> dict[int, list]:
+    """Schedule K-pair rolling-overwrite loads at odd last-use WMMA slots.
+
+    Each outer index ``o`` finishes its last WMMA at odd step
+    ``dead = (o + 1) * 2 * n_inner - 1``; scheduling ``lk=0`` at ``dead`` and
+    ``lk=1`` at the next odd step preserves strict d1 pairs with zero WAR hazards.
+    """
+    n_slots = 2 * n_outer * n_inner
+    prod: dict[int, list] = {}
+    for o in range(n_outer):
+        dead_odd = (o + 1) * 2 * n_inner - 1
+        next_odd = min(dead_odd + 2, n_slots - 1)
+        t0, t1 = load_pair_fn(o)
+        prod.setdefault(dead_odd, []).extend(t0)
+        prod.setdefault(next_odd, []).extend(t1)
+    return prod
+
+
 __all__ = [
     "LOG2E",
+    "SCHED_BARRIER_LOCK_WMMA",
     "SituV2Consts",
     "batched_silu_swiglu",
     "batched_situv2",
@@ -514,6 +593,7 @@ __all__ = [
     "fmin_f32",
     "fused_silu_swiglu_elem",
     "fused_situv2_elem",
+    "k_zigzag_quad_schedule",
     "lds_load_b32_raw",
     "lds_load_b128_raw",
     "lds_store_b128_raw",
@@ -522,6 +602,8 @@ __all__ = [
     "pipeline_fence",
     "pipeline_fence_signal",
     "pipeline_fence_wait",
+    "rolling_quad_producers",
     "situv2_consts",
+    "snake_operand_reuse_schedule",
     "workgroup_barrier",
 ]
