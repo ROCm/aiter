@@ -265,10 +265,10 @@ def make_megakernel(
         NXCC = 8
         # config.GEMM1_XCC_BY_MTILE: the XCC queues carry whole m-tiles
         # instead (unplaced weights only: the IOD-placed order is by n-tile).
-        from .config import GEMM1_XCC_BY_MTILE
+        from .config import GEMM1_XCC_BY_MTILE, by_shape
 
         XM = int(
-            GEMM1_XCC_BY_MTILE.get((H, I), GEMM1_XCC_BY_MTILE[None])
+            by_shape(GEMM1_XCC_BY_MTILE, H, I, npes)
             and NT1 % NXCC == 0
             and not (b_placed1 or b_placed2)
         )
@@ -403,9 +403,9 @@ def make_megakernel(
     # (SLOTS_PREFETCH_MIN_TOK) has every CTA but 0 read the first 256 KB of
     # the W1 slice its first item most likely needs.
     # (Off on a placed W1, whose slice is not at the unplaced address.)
-    from .config import SLOTS_PREFETCH_MIN_TOK
+    from .config import SLOTS_PREFETCH_MIN_TOK, by_shape
 
-    PREF_MIN_TOK = SLOTS_PREFETCH_MIN_TOK.get((H, I), SLOTS_PREFETCH_MIN_TOK[None])
+    PREF_MIN_TOK = by_shape(SLOTS_PREFETCH_MIN_TOK, H, I, npes)
     PREF_B = 0 if (COMPACT or b_placed1) else min(256 * 1024, int(tile_n) * (H // 2))
     # Every CTA of the grid must be resident: a 4-wave CTA puts one wave on
     # each SIMD, so ctas_per_cu CTAs need that many waves per EU, which caps
@@ -415,13 +415,13 @@ def make_megakernel(
     # by shape, for compact).
     from .config import REDUCE_ITEMS
 
-    RED_UN = REDUCE_ITEMS.get((H, I), REDUCE_ITEMS[None]) if COMPACT else 1
+    RED_UN = by_shape(REDUCE_ITEMS, H, I, npes) if COMPACT else 1
     from .config import WEIGHT_TDM_TH
 
     if weight_th is None:
-        weight_th = WEIGHT_TDM_TH.get((H, I), WEIGHT_TDM_TH[None])
+        weight_th = by_shape(WEIGHT_TDM_TH, H, I, npes)
     TH1, TH2 = (int(t) for t in weight_th)
-    from .config import GEMM_SHORT_ROWS, by_shape
+    from .config import GEMM_SHORT_ROWS
 
     # The short mainloop keeps the first half of the tile's row groups.
     MV1, MV2 = (

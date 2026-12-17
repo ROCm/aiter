@@ -86,9 +86,11 @@ SLOTS_TILE_M16 = dict(  # noqa: C408 - the builder's keyword names
 #: interleaved repeats, us a layer) keeps the 16-row tile to 256 tokens per
 #: rank and the 32-row tile to 512: 128 tokens 32 -> 16 rows (with
 #: SLOTS_WEIGHT_TDM_TOKENS) 269.2 -> 263.3, 256 281.7 -> 275.0, 512 64 -> 32
-#: rows 314.5 -> 296.9; 1024 stays on 64 (32 rows 394.9 against 345.8).
+#: rows 314.5 -> 296.9; 1024 stays on 64 (32 rows 394.9 against 345.8). At
+#: EP4 (96 a rank) the 16-row tile also serves 128: 170.6 -> 167.7.
 SLOTS_TILE_M32_TOKENS = {
     (5120, 2304, 2): 256,  # DSV4.1 Flash, EP2
+    (5120, 2304, 4): 128,  # DSV4.1 Flash, EP4
     None: 64,
 }
 SLOTS_TILE_M64_TOKENS = {
@@ -133,6 +135,18 @@ SLOTS_MAX_KERNELS = 3
 #: The 64-row tile's GEMM2 by (hidden, inter). MiniMax-M3.1, EP4, 256 tokens
 #: per rank, us a layer: 512 x 128 b3 99.6 -> 512 x 256 b2 98.0 (with
 #: SLOTS_WEIGHT_TDM_TOKENS); 512 tokens per rank 130.0 -> 128.9.
+#: Tokens per rank past which slots' GEMM1 runs 512-wide n tiles (every m
+#: tile), by (hidden, inter[, world]); 0 = never. DSV4.1 Flash at EP4 (96
+#: experts a rank, uniform routing, MoE alone, us a layer), 256 -> 512: 16
+#: tokens per rank 127.6 -> 133.3, 128 (16-row tile) 166.0 -> 164.0, 256 179.0
+#: -> 176.9, 512 208.6 -> 205.8. EP2 (192 a rank): 16 139.4 -> 141.7, 32
+#: 187.6 -> 186.0, 64 236.7 -> 231.6, 128 263.3 -> 256.9, 256 275.1 -> 269.6,
+#: 512 297.0 -> 292.5, 1024 flat.
+SLOTS_TILE_N512_TOKENS = {
+    (5120, 2304, 2): 16,  # DSV4.1 Flash, EP2
+    (5120, 2304, 4): 64,  # DSV4.1 Flash, EP4
+    None: 0,
+}
 SLOTS_TILE_M64 = {
     (6144, 3072): dict(tile_k2=256, num_buffers2=2),  # noqa: C408
     # Kimi-K3, EP8 simulated (max_tpr 2t): 192 tokens per rank 124.3 -> 120.8
@@ -148,10 +162,14 @@ SLOTS_TILE_M64 = {
 #: 128 94.9 -> 91.7, 192 96.7 -> 94.5, 256 102.6 -> 99.6, 384 104.3 -> 102.3,
 #: 512 128.9 -> 134.2 (the 64-row tile then holds about 78 rows an expert).
 #: DSV4.1 Flash at EP2 (16-row tile): 128 tokens per rank 265.4 -> 262.1, 256
-#: 276.8 -> 275.3; 512 (32-row tile) 295.4 -> 294.8, within noise.
+#: 276.8 -> 275.3; 512 (32-row tile) 295.4 -> 294.8, within noise. EP4 (with
+#: SLOTS_TILE_N512_TOKENS): 16 127.6 -> 126.1, 64 163.6 -> 161.2, 128 167.7 ->
+#: 166.0, 256 176.9 -> 173.4, 512 205.8 -> 203.8. EP2 with the 512-wide n
+#: tiles: 512 tokens per rank 292.5 -> 290.4.
 SLOTS_WEIGHT_TDM_TOKENS = {
     (6144, 3072): 384,  # MiniMax-M3.1
-    (5120, 2304, 2): 256,  # DSV4.1 Flash, EP2
+    (5120, 2304, 2): 512,  # DSV4.1 Flash, EP2
+    (5120, 2304, 4): 512,  # DSV4.1 Flash, EP4
     None: 0,
 }
 #: The fewest tokens in a step for slots' W1 prefetch while the plan is
@@ -165,9 +183,14 @@ SLOTS_WEIGHT_TDM_TOKENS = {
 #: tokens per rank 144.7 -> 143.0 off, 64 150.6 -> 147.0, 128 155.4 -> 152.3,
 #: 160 163.5 -> 161.3; flat at 8, 16 and from 192 (compact takes over). EP4
 #: (-e 448): 32 140.5 -> 138.4, 64 147.0 -> 142.2, 128 151.1 -> 147.2.
+#: DSV4.1 Flash at EP4 prefetches from the first token: 16 tokens per rank
+#: flat, 512 203.8 -> 201.1 (by_shape). At EP2 it never prefetches: 32 186.0
+#: -> 184.2, 64 231.6 -> 229.9, 256 268.1 -> 266.7; flat at 16, 128 and 1024.
 SLOTS_PREFETCH_MIN_TOK = {
     (6144, 3072): 224,  # MiniMax-M3.1
     (3584, 3072): 224,  # Kimi-K3
+    (5120, 2304, 2): 1 << 30,  # DSV4.1 Flash, EP2
+    (5120, 2304, 4): 0,  # DSV4.1 Flash, EP4
     None: 32,
 }
 #: The most rows an expert (tokens per rank x world x topk / experts, shared
@@ -221,7 +244,7 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
         )
     ):
         tile["tile_m"] = 64
-        tile.update(SLOTS_TILE_M64.get(shape, SLOTS_TILE_M64[None]))
+        tile.update(by_shape(SLOTS_TILE_M64, *wshape))
     elif tile_m == 32 or (
         tile_m is None
         and (
@@ -242,6 +265,8 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
         tile.update(
             tile_k2=SLOTS_TILE["tile_k2"], num_buffers2=SLOTS_TILE["num_buffers2"]
         )
+    if 0 < by_shape(SLOTS_TILE_N512_TOKENS, *wshape) < max_tokens_per_rank:
+        tile["tile_n"] = 512
     if max_tokens_per_rank <= by_shape(SLOTS_WEIGHT_TDM_TOKENS, *wshape):
         tile["weight_th"] = (1, 1)
     return tile
@@ -422,7 +447,7 @@ def slots_variants(config) -> list:
 
     cap = slots_recv_cap(config)
     shape = (config.hidden_dim, config.geometry.inter_dim)
-    steps = SLOTS_TILE_STEPS.get(shape, SLOTS_TILE_STEPS[None])
+    steps = by_shape(SLOTS_TILE_STEPS, *shape, config.world_size)
     out, lo = [], -1
     if steps and iod_placement_reason() is None:
         for rows, tm in steps:
@@ -540,8 +565,11 @@ def compact_variants(config) -> list:
         and stream_reason(config, *out[-1][2:]) is None
     ):
         out[-1][2].update(
-            STREAM_TILES.get(
-                (config.hidden_dim, config.geometry.inter_dim), STREAM_TILES[None]
+            by_shape(
+                STREAM_TILES,
+                config.hidden_dim,
+                config.geometry.inter_dim,
+                config.world_size,
             )
         )
     return _split_g2_early(config, out)
@@ -569,8 +597,11 @@ def _split_g2_early(config, variants) -> list:
     instance's shape, each with its ``g2_early`` / ``g2_early_after``.
     Splitting stops at COMPACT_MAX_KERNELS kernels; a row past it keeps the
     setting of its upper bound."""
-    rows = G2_EARLY_TILES.get(
-        (config.hidden_dim, config.geometry.inter_dim), G2_EARLY_TILES[None]
+    rows = by_shape(
+        G2_EARLY_TILES,
+        config.hidden_dim,
+        config.geometry.inter_dim,
+        config.world_size,
     )
     bounds = [
         (None if upto is None else config.world_size * int(upto), int(ke))
@@ -645,10 +676,13 @@ STREAM_TILES = {
 #: EP8 512 tokens per rank 263.7 -> 257.0, 640 277.1 -> 270.9, 1024 408.5 ->
 #: 403.5; EP16 256 162.9 -> 161.9, 512 235.2 -> 232.2. MiniMax-M3.1 (top-4),
 #: EP4 simulating EP8, FP8 shared, 384 tokens per rank, uniform / zipf 1.0:
-#: 171.6 -> 168.3 / 176.5 -> 174.6.
+#: 171.6 -> 168.3 / 176.5 -> 174.6. DSV4.1 Flash at EP4 (top-6, uniform):
+#: 1024 tokens per rank 263.5 -> 258.0, 4096 537.5 -> 532.6, flat at 2048 and
+#: 6144 (by_shape).
 REDUCE_ITEMS = {
     (3584, 3072): 1,  # Kimi-K3
     (6144, 3072): 1,  # MiniMax-M3.1
+    (5120, 2304, 4): 1,  # DSV4.1 Flash, EP4
     None: 2,
 }
 
