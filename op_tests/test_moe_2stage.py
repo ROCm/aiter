@@ -17,6 +17,7 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes, presorted_moe
 from aiter.aot.flydsl.call_warm_up import MAX_REPLAYS_ENV
+from aiter.aot.flydsl.call_warm_up import SWITCH as CALL_WARM_UP_ENV
 from aiter.aot.flydsl.common import override_env, run_only_env
 from aiter.fhmoe_contract import FHMOE_BUFFER_MAX_BYTES
 from aiter.fused_moe import (
@@ -1014,6 +1015,12 @@ parser.add_argument(
     "--bm16-scale-boundary",
     action="store_true",
     help="Run only the deterministic BM16 tiled-scale boundary regression.",
+)
+parser.add_argument(
+    "--padded-stage1",
+    action="store_true",
+    help="Run only the padded stage-1 regression (#6565): tuned stage 1s before a "
+    "stage 2 that reads every intermediate column, with intermediate_pad.",
 )
 parser.add_argument(
     "--swiglu-limit",
@@ -2656,6 +2663,211 @@ def test_bm16_tiled_scale_boundary():
             os.environ["AITER_BF16_FP8_MOE_BOUND"] = old_moe_bound
 
 
+# Tuned gfx950 A8W4 rows whose stage 2 reads every column of the padded intermediate,
+# each with an intermediate_pad at which a stage 1 given the full pad leaves columns
+# unwritten that stage 2 reads (#6565); get_2stage_cfgs gives it pad 0:
+# (model_dim, inter_dim, intermediate_pad, row). Each runs as a call of
+# _PADDED_STAGE1_CALL (token, E, topk).
+_PADDED_STAGE1_CALL = (2, 16, 4)
+_PADDED_STAGE1_CASES = (
+    # #6565's pair, dsv41_fp8_tuned_fmoe.csv: a tile_n 64 FlyDSL stage 1, which with
+    # the pad leaves trailing columns unwritten, before the v2 layout stage 2.
+    (
+        5120,
+        640,
+        64,
+        {
+            "block_m": 32,
+            "ksplit": 0,
+            "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t32x64x256_w3_gui_kw4_fp8",
+            "kernelName2": "flydsl_moe2_layout_afp8_wfp4_bf16_t32x128x128_atomic_sbm32",
+            "run_1stage": False,
+        },
+    ),
+    # dsv41_fp8fp4_tuned_fmoe.csv: an Opus stage 1 of 192-column tiles, which with the
+    # pad writes 2112 of the 2304 columns, before the v2 layout stage 2.
+    (
+        5120,
+        2304,
+        192,
+        {
+            "block_m": 64,
+            "ksplit": 0,
+            "kernelName1": "opus_moe1_afp8_wfp4_bf16_t64x384_gs_qgb3_aff32_p2_fp8",
+            "kernelName2": "flydsl_moe2_layout_afp8_wfp4_bf16_t64x256x128_atomic_sbm64",
+            "run_1stage": False,
+        },
+    ),
+)
+
+# The torch.empty results inside fused_moe that each run of
+# test_padded_stage1_regression fills with 0xFF (the others with 0x00), and what a
+# failure under that fill means.
+_PADDED_STAGE1_FILLS = {
+    "none": (
+        "the kernels and the reference disagree even where unwritten memory is zero"
+    ),
+    "stage 1": (
+        "stage 1 leaves intermediate columns or scales unwritten that stage 2 reads"
+    ),
+    "elsewhere": (
+        "a buffer outside stage 1 is read before it is written; the stage-1 pad does "
+        "not cause this"
+    ),
+}
+
+
+@contextmanager
+def _filled_empty(nan_fill, filled, stage1_launches):
+    """Fill every torch.empty result inside the block: with 0xFF (NaN in bf16, fp8
+    e4m3fn and e8m0) those `nan_fill` selects, with 0x00 the others.
+
+    `nan_fill` is "none", "stage 1" (the results a FlyDSL or Opus stage-1 wrapper
+    allocates, its output and scales among them) or "elsewhere" (the others). The call
+    site of each 0xFF-filled result is appended to `filled`. Each stage-1 wrapper that
+    allocates adds its (kernelName, inter_dim_pad) to `stage1_launches`: the binding
+    fused_moe launched.
+    """
+    stage1_codes = {
+        aiter.fused_moe._flydsl_stage1_wrapper.__code__,
+        aiter.fused_moe._opus_a8w4_stage1_wrapper.__code__,
+    }
+    real_empty = torch.empty
+
+    def empty(*args, **kwargs):
+        tensor = real_empty(*args, **kwargs)
+        caller = frame = sys._getframe(1)
+        while frame is not None and frame.f_code not in stage1_codes:
+            frame = frame.f_back
+        in_stage1 = frame is not None
+        if in_stage1:
+            stage1_launches.add(
+                (frame.f_locals["kernelName"], int(frame.f_locals["inter_dim_pad"]))
+            )
+        nan = nan_fill != "none" and in_stage1 == (nan_fill == "stage 1")
+        if tensor.numel() and "out" not in kwargs:
+            tensor.untyped_storage().fill_(0xFF if nan else 0x00)
+            if nan:
+                path = "/".join(caller.f_code.co_filename.split(os.sep)[-2:])
+                filled.append(f"{path}:{caller.f_lineno}")
+        return tensor
+
+    torch.empty = empty
+    try:
+        yield
+    finally:
+        torch.empty = real_empty
+
+
+def test_padded_stage1_regression():
+    """A tuned stage 1 writes every intermediate column its stage 2 reads (#6565).
+
+    Each case of _PADDED_STAGE1_CASES runs through test_fmoe (weights zero in their
+    padding) three times, with every torch.empty result inside fused_moe filled
+    (_filled_empty): all with 0x00, then stage 1's with 0xFF, then the others with
+    0xFF. So the result depends on what the kernels write, not on allocator history,
+    and a failure under each fill names its own cause (_PADDED_STAGE1_FILLS). Every
+    fill of every case runs; the failures are reported together at the end.
+    """
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info("skip padded stage-1 regression on %s", get_gfx_runtime())
+        return
+    global fused_moe
+    fm = aiter.fused_moe
+    real_fused_moe, real_cfgs = fused_moe, fm.cfg_2stages
+    token, E, topk = _PADDED_STAGE1_CALL
+    failures = []
+    for model_dim, inter_dim, pad, row in _PADDED_STAGE1_CASES:
+        key = (
+            get_gfx_runtime(),
+            get_cu_num(),
+            get_padded_M(token),
+            model_dim,
+            inter_dim,
+            E,
+            topk,
+            str(aiter.ActivationType.Silu),
+            str(dtypes.bf16),
+            str(dtypes.fp8),
+            str(dtypes.fp4x2),
+            str(aiter.QuantType.per_1x32),
+            True,
+            False,
+        )
+        case = (
+            f"{row['kernelName1']} -> {row['kernelName2']}, inter_dim {inter_dim}, "
+            f"intermediate_pad {pad}"
+        )
+        for fill, meaning in _PADDED_STAGE1_FILLS.items():
+            filled, launches = [], set()
+            aiter.logger.info("padded stage-1 regression: %s, fill %s", case, fill)
+            error = None
+            try:
+                # test_fmoe calls this module's fused_moe; each call runs inside
+                # _filled_empty (a @contextmanager result is also a decorator).
+                fused_moe = _filled_empty(fill, filled, launches)(real_fused_moe)
+                fm.cfg_2stages = ({key: row}, {})
+                get_2stage_cfgs.cache_clear()
+                torch.manual_seed(0)
+                # The call warm-up replays fused_moe in a process of its own, which
+                # does not see the injected row.
+                with override_env("AITER_BF16_FP8_MOE_BOUND", "0"), override_env(
+                    CALL_WARM_UP_ENV, "0"
+                ):
+                    ret = test_fmoe(
+                        dtype=dtypes.bf16,
+                        token=token,
+                        model_dim=model_dim,
+                        inter_dim=inter_dim,
+                        E=E,
+                        topk=topk,
+                        actType=aiter.ActivationType.Silu,
+                        gateMode=GateMode.INTERLEAVE.value,
+                        qType=aiter.QuantType.per_1x32,
+                        AQDType=dtypes.fp8,
+                        WQDType=dtypes.fp4x2,
+                        use_g1u1=True,
+                        intermediate_pad=pad,
+                        strict_accuracy=True,
+                        check_aot_cache=False,
+                        disable_stage1_bias=True,
+                        disable_stage2_bias=True,
+                    )
+                assert "logits_diff" in ret, "test_fmoe returned before fused_moe"
+            except Exception as e:  # noqa: BLE001  reported below, with its cause
+                error = e
+            finally:
+                fused_moe = real_fused_moe
+                fm.cfg_2stages = real_cfgs
+                get_2stage_cfgs.cache_clear()
+                gc.collect()
+                torch.cuda.empty_cache()
+            sites = sorted(set(filled), key=filled.index)
+            aiter.logger.info(
+                "padded stage-1 regression: %s, fill %s: %s; stage 1 launched %s; "
+                "%d allocations 0xFF at %s",
+                case,
+                fill,
+                "passed" if error is None else f"failed ({error})",
+                sorted(launches),
+                len(filled),
+                sites,
+            )
+            ran_row = [name for name, _ in launches] == [row["kernelName1"]]
+            if error is None and ran_row:
+                continue
+            if not ran_row:
+                meaning = "the row's stage 1 did not run, or not alone"
+            failures.append(
+                f"{case}, fill {fill} ({len(filled)} allocations 0xFF at {sites}, "
+                f"the others 0x00), stage 1 launched as {sorted(launches)}: "
+                f"{type(error).__name__ if error else 'no error'}: {error}. "
+                f"Meaning: {meaning}."
+            )
+    assert not failures, "padded stage-1 regression failed:\n" + "\n".join(failures)
+    aiter.logger.info("moe_2stage: padded stage-1 regression passed")
+
+
 def test_output_buffer_contract():
     """Validate output identity, copy-back, validation, and compile contracts."""
     torch.manual_seed(0)
@@ -3823,6 +4035,8 @@ _case_iters = []
 test_route_workspace_token_capacity()
 if args.bm16_scale_boundary:
     test_bm16_tiled_scale_boundary()
+elif args.padded_stage1:
+    test_padded_stage1_regression()
 else:
     test_output_buffer_contract()
     test_swiglu_limit_guards()
@@ -3837,6 +4051,7 @@ else:
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
     test_swiglu_mxfp4_untagged_layout_dispatch()
     test_swiglu_oai_flat_dispatch()
+    test_padded_stage1_regression()
     # Skip unrelated tuned-CSV validation for an explicit CLI quant sweep.
     if not args.no_flydsl_csv and args.quant is None:
         _csv_cases = _iter_csv_cases()
