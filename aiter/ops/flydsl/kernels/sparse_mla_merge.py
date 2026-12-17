@@ -95,9 +95,11 @@ def _tree(values, maximum=False):
 
 
 @cache
-def build_aligned(width, heads, splits):
+def build_aligned(width, heads, splits, groups=None):
     per_head = 128
-    groups = 2 if splits == 4 else 1
+    if groups is None:
+        groups = 2 if splits == 4 else 1
+    assert groups in (1, 2)
     assert width == 512 and heads % groups == 0 and splits in (4, 8)
     threads = per_head * groups
     vector = 4

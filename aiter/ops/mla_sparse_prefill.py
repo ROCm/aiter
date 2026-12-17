@@ -913,6 +913,23 @@ def _mla_sparse_prefill_native(
                     q.size(0), q.size(1), unified_kv.size(0), kv.size(0), current_stream_arg(q.device),
                 )
                 return out
+            if (
+                num_kv_splits is None and q.size(0) == 8
+                and q.size(1) == 64 and q.size(2) == 512
+                and kv_indices_prefix.numel() == 4096
+                and kv_indices_extend.numel() == 1024
+            ):
+                from .flydsl.kernels.sparse_mla_csr_wmma import build_wmma_sparse_mla
+
+                partials = attn_sink.new_empty((*q.shape[:2], 8, q.size(2) + 4))
+                _run_compiled(
+                    build_wmma_sparse_mla(q.device.index, q.size(2), q.size(1), 1, 8),
+                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
+                    kv_indices_extend, kv_indptr_extend, attn_sink, out,
+                    float(softmax_scale), q.size(0), partials, unified_kv.size(0),
+                    kv.size(0), current_stream_arg(q.device),
+                )
+                return out
             splits = 1
             if num_kv_splits is None and q.size(2) % 256 == 0 and q.size(0) <= 32:
                 splits = 32 if q.size(0) == 1 else (16 if q.size(0) <= 8 else 4)
