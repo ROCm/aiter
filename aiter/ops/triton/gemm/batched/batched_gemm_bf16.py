@@ -305,8 +305,11 @@ def batched_gemm_bf16(
         # store-bound (small K). The TILE_MAJOR path uses int32 offsets inside a
         # batch, so it runs only when they fit.
         out = YQ if num_ksplit == 1 else y_pp
-        tile_major = config.get("TILE_MAJOR", False) and _fits_int32_per_batch(
-            XQ, WQ, out
+        tile_major = (
+            config.get("TILE_MAJOR", False)
+            and torch.cuda.get_device_properties(XQ.device).gcnArchName.split(":")[0]
+            == "gfx1151"
+            and _fits_int32_per_batch(XQ, WQ, out)
         )
         config = {**config, "TILE_MAJOR": tile_major}
         if tile_major:
