@@ -396,7 +396,8 @@ def test_segmented_chunked_prefill_long_memory():
     the boundaries a token's state crosses, and each call adds its own. With
     fp8 A / bf16 b this was 3.9e-2 off the fp32 recurrence (Kimi-K3.1 at 4K
     prefill chunks over 110K tokens: garbage); bf16 A / fp32 b is 5.5e-3, the
-    unsegmented walk 3.9e-3."""
+    unsegmented walk 3.9e-3. Both kernels are pinned to Gluon, so the gfx950
+    pipeline is the one under test whatever AITER_FDA_USE_GLUON says."""
     T, H, calls = 4096, 4, 8
     q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, T, H)
     g = g.clone()
@@ -404,15 +405,16 @@ def test_segmented_chunked_prefill_long_memory():
     args = (q, k, v, g, beta, A_log, dt_bias, scale)
     kw = {"output_final_state": True, "state_v_first": True}
     gold, _ = fp32_gold(*args, **kw)
-    o_plain, ht_plain = run_flash(*args, **kw, chunks_per_seg=0)
-    h = torch.zeros(1, H, K_DIM, K_DIM, device=device, dtype=torch.float32)
-    outs, step = [], T // calls
-    for lo in range(0, T, step):
-        part = [x[:, lo : lo + step] for x in (q, k, v, g, beta)]
-        o, h = run_flash(
-            *part, A_log, dt_bias, scale, **kw, initial_state=h, chunks_per_seg=1
-        )
-        outs.append(o)
+    with _route(k1=True, k2=True):
+        o_plain, ht_plain = run_flash(*args, **kw, chunks_per_seg=0)
+        h = torch.zeros(1, H, K_DIM, K_DIM, device=device, dtype=torch.float32)
+        outs, step = [], T // calls
+        for lo in range(0, T, step):
+            part = [x[:, lo : lo + step] for x in (q, k, v, g, beta)]
+            o, h = run_flash(
+                *part, A_log, dt_bias, scale, **kw, initial_state=h, chunks_per_seg=1
+            )
+            outs.append(o)
     o_split = torch.cat(outs, dim=1)
     e_split, e_plain = rel_err(o_split, gold), rel_err(o_plain, gold)
     assert (
