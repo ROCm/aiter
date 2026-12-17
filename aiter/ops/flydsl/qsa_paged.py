@@ -1273,9 +1273,14 @@ def flydsl_qsa_paged_gqa(
     if num_cus is None:
         num_cus = int(get_cu_num())
     # The BN32 decode tile is gfx950-only and reads K/V through one uniform
-    # descriptor, so a wide cache keeps the ladder's launch.
+    # contiguous descriptor, so wide or non-contiguous caches keep the ladder.
     decode_splits = None
-    if use_k32 and not wide_cache:
+    if (
+        use_k32
+        and not wide_cache
+        and k_cache.is_contiguous()
+        and v_cache.is_contiguous()
+    ):
         decode_splits = _decode_splits(rows, n_sel, n_kv_heads, head_dim, num_cus)
     if decode_splits is None:
         block_n, block_threads, n_splits = _launch_config(

@@ -59,6 +59,11 @@ _WAVES_PER_EU = 3
 _KV_CACHE_POLICY = 3
 
 
+def _addr(t):
+    """A tensor argument's device address (in a launch body)."""
+    return Int64(fx.ptrtoint(fx.get_iter(t)))
+
+
 def _decode_splits(
     rows: int, n_sel: int, n_kv_heads: int, head_dim: int, num_cus: int
 ) -> int | None:
@@ -132,19 +137,20 @@ def build_qsa_sparse_gqa_decode_module(
         known_block_size=[_THREADS, 1, 1],
     )
     def split_kernel(
-        q: fx.Tensor,
-        k_cache: fx.Tensor,
-        v_cache: fx.Tensor,
-        indices: fx.Tensor,
-        page_table: fx.Tensor,
-        token_to_req: fx.Tensor,
-        partial_out: fx.Tensor,
-        partial_lse: fx.Tensor,
-        out: fx.Tensor,
-        n_sel: Int32,
+        token_to_req_p: Int64,
+        q_p: Int64,
+        indices_p: Int64,
+        page_table_p: Int64,
+        k_cache_p: Int64,
+        v_cache_p: Int64,
         n_req: Int32,
+        n_sel: Int32,
+        partial_out_p: Int64,
+        partial_lse_p: Int64,
+        out_p: Int64,
         table_width: Int32,
         n_cache_blocks: Int32,
+        rows: Int32,
         softmax_scale_log2: Float32,
     ):
         row = fx.block_idx.x
@@ -171,8 +177,38 @@ def build_qsa_sparse_gqa_decode_module(
         kv_copy = buf_copy_atom(16, BFloat16, cache_modifier=_KV_CACHE_POLICY)
         lds_copy = fx.make_copy_atom(fx.UniversalCopy128b(), BFloat16)
         pv_a_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans(16, 64), BFloat16)
-        k_buf = fx.rocdl.make_buffer_tensor(k_cache)
-        v_buf = fx.rocdl.make_buffer_tensor(v_cache)
+        # Contiguous [pages, page, kv_heads, D]. The span is at most 4 GiB.
+        kv_pages = (1 << 31) // (page_size * n_kv_heads * head_dim)
+        kv_layout4 = fx.make_layout(
+            (kv_pages, page_size, n_kv_heads, head_dim),
+            (page_size * n_kv_heads * head_dim, n_kv_heads * head_dim, head_dim, 1),
+        )
+        kv_ptr_ty = fx.PointerType.get(
+            BFloat16.ir_type, address_space=fx.AddressSpace.Global, alignment=16
+        )
+        k_buf = fx.rocdl.make_buffer_tensor(
+            fx.make_view(fx.inttoptr(kv_ptr_ty, k_cache_p), kv_layout4)
+        )
+        v_buf = fx.rocdl.make_buffer_tensor(
+            fx.make_view(fx.inttoptr(kv_ptr_ty, v_cache_p), kv_layout4)
+        )
+
+        def flat_view(ptr, elem):
+            ty = fx.PointerType.get(
+                elem.ir_type,
+                address_space=fx.AddressSpace.Global,
+                alignment=elem.width // 8,
+            )
+            return fx.make_view(
+                fx.inttoptr(ty, ptr), fx.make_layout((0x7FFFFFFF,), (1,))
+            )
+
+        t2r_buf = flat_view(token_to_req_p, fx.Int32)
+        idx_buf = flat_view(indices_p, fx.Int32)
+        pt_buf = flat_view(page_table_p, fx.Int32)
+        out_buf = flat_view(out_p, BFloat16)
+        pout_buf = flat_view(partial_out_p, Float32)
+        plse_buf = flat_view(partial_lse_p, Float32)
 
         storage = fx.SharedAllocator().allocate(SharedStorage).peek()
         k_arr = storage.k
@@ -234,7 +270,7 @@ def build_qsa_sparse_gqa_decode_module(
             fx.copy(lds_copy, fx.make_view(arr.ptr + elem, vec_layout), frag)
             return fx.Vector(fx.memref_load_vec(frag))
 
-        req = token_to_req[row]
+        req = t2r_buf[row]
         valid_req = (req >= zero) & (req < n_req)
         safe_req = valid_req.select(req, zero)
 
@@ -251,7 +287,7 @@ def build_qsa_sparse_gqa_decode_module(
             fx.make_view(
                 fx.inttoptr(
                     q_ptr_ty,
-                    buf_base_i64(q) + Int64(q_head) * Int64(head_dim * 2),
+                    buf_base_i64(q_p) + Int64(q_head) * Int64(head_dim * 2),
                 ),
                 fx.make_layout((group_size, head_dim), (head_dim, 1)),
             ),
@@ -302,12 +338,12 @@ def build_qsa_sparse_gqa_decode_module(
             t = Int32(tile64)
             col_i = col_start + t * Int32(_BLOCK_N) + tok_row
             in_col = col_i < col_end
-            tok = indices[row, in_col.select(col_i, col_start)]
+            tok = idx_buf[row * n_sel + in_col.select(col_i, col_start)]
             safe_tok = (tok >= zero).select(tok, zero)
             lp = div_nonneg(safe_tok, page)
             page_off = safe_tok - lp * page
             lp_live = lp < table_width
-            phys = page_table[safe_req, lp_live.select(lp, zero)]
+            phys = pt_buf[safe_req * table_width + lp_live.select(lp, zero)]
             phys_live = (phys >= zero) & (phys < n_cache_blocks)
             live = valid_req & in_col & (tok >= zero) & lp_live & phys_live
             safe_phys = phys_live.select(phys, zero)
@@ -460,9 +496,15 @@ def build_qsa_sparse_gqa_decode_module(
                     d = d_base + lane_kg * Int32(4) + Int32(i)
                     value = has.select(fx.Vector(results[c])[i] / l_final, zero_f)
                     if n_splits == 1:
-                        out[row, head, d] = value.to(BFloat16)
+                        out_buf[
+                            (row * Int32(n_q_heads) + head) * Int32(head_dim) + d
+                        ] = value.to(BFloat16)
                     else:
-                        partial_out[split, row, head, d] = value
+                        pout_buf[
+                            ((split * rows + row) * Int32(n_q_heads) + head)
+                            * Int32(head_dim)
+                            + d
+                        ] = value
         # Every wave holds the same max and sum; wave 0 stores the LSE.
         if (
             n_splits > 1
@@ -481,7 +523,7 @@ def build_qsa_sparse_gqa_decode_module(
                 lse_m + fxmath.log(lse_den) * Float32(LOG2E),
                 neg_inf,
             )
-            partial_lse[split, row, head] = lse
+            plse_buf[(split * rows + row) * Int32(n_q_heads) + head] = lse
 
     merge_kernel = _build_merge_kernel(n_splits, head_dim)
 
@@ -507,19 +549,20 @@ def build_qsa_sparse_gqa_decode_module(
         stream: fx.Stream,
     ):
         split_kernel(
-            q,
-            k_cache,
-            v_cache,
-            indices,
-            page_table,
-            token_to_req,
-            partial_out,
-            partial_lse,
-            out,
-            n_sel,
+            _addr(token_to_req),
+            _addr(q),
+            _addr(indices),
+            _addr(page_table),
+            _addr(k_cache),
+            _addr(v_cache),
             n_req,
+            n_sel,
+            _addr(partial_out),
+            _addr(partial_lse),
+            _addr(out),
             table_width,
             n_cache_blocks,
+            rows,
             softmax_scale_log2,
         ).launch(
             grid=(rows, kv_heads, n_splits),
@@ -537,5 +580,9 @@ def build_qsa_sparse_gqa_decode_module(
         "fast_fp_math": True,
         "unsafe_fp_math": True,
         "waves_per_eu": _WAVES_PER_EU,
+        "llvm_options": {
+            "amdgpu-kernarg-preload": True,
+            "amdgpu-kernarg-preload-count": 32,
+        },
     }
     return launch
