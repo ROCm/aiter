@@ -21,8 +21,15 @@ import torch
 
 from .kernels.qsa.sparse_decode_attn import (
     HEAD_DIM,
+    LOG2E,
     SPLIT_TOKEN_ALIGN,
     build_sparse_decode_attn,
+)
+from .kernels.qsa.sparse_decode_attn_fp8 import (
+    SPLIT_TOKEN_ALIGN as SPLIT_TOKEN_ALIGN_FP8,
+)
+from .kernels.qsa.sparse_decode_attn_fp8 import (
+    build_sparse_decode_attn_fp8,
 )
 from .kernels.qsa.sparse_decode_reduce import build_sparse_decode_reduce
 from .kernels.tensor_shim import _run_compiled, ptr_arg
@@ -49,11 +56,13 @@ def _device_info(index: int) -> tuple[str, int]:
     return props.gcnArchName.split(":", 1)[0], props.multi_processor_count
 
 
-def _split_layout(topk: int, num_splits: int) -> tuple[int, int]:
+def _split_layout(
+    topk: int, num_splits: int, align: int = SPLIT_TOKEN_ALIGN
+) -> tuple[int, int]:
     """Tokens per split (whole wave rounds) and the split count that covers topk."""
     topk = max(1, topk)
     per_split = -(-topk // max(1, num_splits))
-    per_split = -(-per_split // SPLIT_TOKEN_ALIGN) * SPLIT_TOKEN_ALIGN
+    per_split = -(-per_split // align) * align
     return per_split, -(-topk // per_split)
 
 
@@ -178,7 +187,16 @@ def flydsl_qsa_sparse_decode(
     if rows == 0 or topk == 0:
         # No selected tokens: the same zeros the kernel writes for an empty row.
         return out.zero_()
-    tokens_per_split, num_splits = _split_layout(topk, num_splits)
+    kv_fp8 = k_cache.dtype == torch.float8_e4m3fn
+    tokens_per_split, num_splits = _split_layout(
+        topk, num_splits, SPLIT_TOKEN_ALIGN_FP8 if kv_fp8 else SPLIT_TOKEN_ALIGN
+    )
+    # The fp8 kernel keeps its running maxima in the unscaled sign-normalized
+    # logit domain (a negative scale tracks the extremum of sign(scale) * QK),
+    # so the reduce applies |scale * log2(e)| to its split differences; the
+    # bf16 kernel's maxima are already scaled (QK * scale * log2(e)), so its
+    # differences need none.
+    reduce_m_scale = abs(float(softmax_scale) * LOG2E) if kv_fp8 else 1.0
     single_split = num_splits == 1
     partial_rows = rows * num_q_heads * num_splits
     if single_split:
@@ -208,16 +226,29 @@ def flydsl_qsa_sparse_decode(
                     f"batch and split count, got {tensor.numel()}."
                 )
 
-    attn = build_sparse_decode_attn(
-        group_size=group_size,
-        topk=topk,
-        softmax_scale=float(softmax_scale),
-        single_split=single_split,
-        row_req_i64=row_req_pool_indices.dtype == torch.int64,
-        seq_lens_i64=seq_lens.dtype == torch.int64,
-        kv_fp8=k_cache.dtype == torch.float8_e4m3fn,
-    )
-    kv_ptr_dtype = fx.Int8 if k_cache.dtype == torch.float8_e4m3fn else fx.BFloat16
+    if kv_fp8:
+        attn = build_sparse_decode_attn_fp8(
+            group_size=group_size,
+            topk=topk,
+            softmax_scale=float(softmax_scale),
+            single_split=single_split,
+            row_req_i64=row_req_pool_indices.dtype == torch.int64,
+            seq_lens_i64=seq_lens.dtype == torch.int64,
+            num_splits=num_splits,
+            tokens_per_split=tokens_per_split,
+            slot_offsets_i32=k_cache.numel() < (1 << 31),
+        )
+    else:
+        attn = build_sparse_decode_attn(
+            group_size=group_size,
+            topk=topk,
+            tokens_per_split_cap=tokens_per_split,
+            softmax_scale=float(softmax_scale),
+            single_split=single_split,
+            row_req_i64=row_req_pool_indices.dtype == torch.int64,
+            seq_lens_i64=seq_lens.dtype == torch.int64,
+        )
+    kv_ptr_dtype = fx.Int8 if kv_fp8 else fx.BFloat16
     # FlyDSL loads and launches on the current HIP device, not the stream's.
     with torch.cuda.device(q.device):
         stream = torch.cuda.current_stream(q.device)
@@ -245,7 +276,9 @@ def flydsl_qsa_sparse_decode(
         if not single_split:
             _run_compiled(
                 build_sparse_decode_reduce(
-                    group_size=group_size, num_splits=num_splits
+                    group_size=group_size,
+                    num_splits=num_splits,
+                    m_scale=reduce_m_scale,
                 ),
                 ptr_arg(part_m, fx.Float32),
                 ptr_arg(part_l, fx.Float32),

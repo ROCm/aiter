@@ -15,6 +15,10 @@ Per tile and wave (lane ``l``, ``g = l // 16``, ``s = l % 16``):
   A operand is K row ``s`` read straight from the pool, the B operand is Q.
 * The QK accumulator holds ``S^T[token 4g+v][head s]``, which is exactly the B
   operand layout of ``mfma_f32_16x16x16bf16_1k``, so P never leaves registers.
+* Scores are ``QK * softmax_scale * log2(e)`` (log2 units) and every running
+  max (tile, wave, split) is kept in that scaled domain; the split partial
+  ``part_m`` is in it too, so the reduce kernel merges with a unit factor.
+  (The fp8 kernel keeps its maxima unscaled; see sparse_decode_attn_fp8.)
 * V is written to a wave-private LDS tile ``[32 chunks of 8 dims][16 tokens][16 B]``
   and read back transposed with ``ds_read_b64_tr_b16`` as the PV A operand.
 
@@ -51,16 +55,16 @@ def build_sparse_decode_attn(
     *,
     group_size: int,
     topk: int,
+    tokens_per_split_cap: int,
     softmax_scale: float,
     single_split: bool,
     row_req_i64: bool,
     seq_lens_i64: bool,
-    kv_fp8: bool,
 ):
     """Compile-time specialization of the attention kernel and its launcher."""
     assert 1 <= group_size <= 16, group_size
     G = group_size
-    slot_cap = _round_up(topk, SPLIT_TOKEN_ALIGN)
+    slot_cap = _round_up(min(topk, tokens_per_split_cap), SPLIT_TOKEN_ALIGN)
     prologue_iters = (slot_cap + BLOCK_THREADS - 1) // BLOCK_THREADS
     scale_log2e = float(softmax_scale) * LOG2E
 
@@ -121,40 +125,14 @@ def build_sparse_decode_attn(
         num_splits = fx.Int32(gpu.grid_dim.z)
 
         q = _gptr(q_ptr, fx.BFloat16, 16)
-        kv_elem = fx.Int8 if kv_fp8 else fx.BFloat16
-        k_cache = _gptr(k_ptr, kv_elem, 8 if kv_fp8 else 16)
-        v_cache = _gptr(v_ptr, kv_elem, 8 if kv_fp8 else 16)
+        k_cache = _gptr(k_ptr, fx.BFloat16, 16)
+        v_cache = _gptr(v_ptr, fx.BFloat16, 16)
         req_to_token = _gptr(req_to_token_ptr, fx.Int32, 4)
         indices = _gptr(indices_ptr, fx.Int32, 4)
         v8_bf16 = fx.Vector.make_type(8, fx.BFloat16)
-        v8_kv = fx.Vector.make_type(8, kv_elem)
 
         def _kv_load_raw(cache, elem_off):
-            return fx.ptr_load(fx.add_offset(cache, elem_off), result_type=v8_kv)
-
-        fp8_unit_scale = fx.Float32(1.0)
-
-        def _fp8_to_bf16(raw):
-            # The pool carries no scales, so an FP8 pool is a plain cast to bf16.
-            words = fx.Vector(raw).bitcast(fx.Int32)
-            halves = []
-            for w in range_constexpr(2):
-                for hi_half in (False, True):
-                    pair = fx.Vector(
-                        rocdl.cvt_scalef32_pk_bf16_fp8(
-                            T.vec(2, T.bf16),
-                            words[w].ir_value(),
-                            fp8_unit_scale.ir_value(),
-                            hi_half,
-                        )
-                    )
-                    halves += [pair[0], pair[1]]
-            return fx.Vector.from_elements(halves, dtype=fx.BFloat16)
-
-        def _bf16_identity(raw):
-            return fx.Vector(raw)
-
-        _kv_to_bf16 = _fp8_to_bf16 if kv_fp8 else _bf16_identity
+            return fx.ptr_load(fx.add_offset(cache, elem_off), result_type=v8_bf16)
 
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         lds_base = fx.recast_iter(fx.Uint8, lds.buf.ptr)
@@ -284,7 +262,7 @@ def build_sparse_decode_attn(
                 )
                 acc = fx.Vector(
                     rocdl.mfma_f32_16x16x32_bf16(
-                        T.f32x4, [_kv_to_bf16(k_cur[step]), q_op, acc, 0, 0, 0]
+                        T.f32x4, [fx.Vector(k_cur[step]), q_op, acc, 0, 0, 0]
                     )
                 )
 
@@ -292,7 +270,7 @@ def build_sparse_decode_attn(
             my_valid = _lds_load(slot_off + (tile_tok + s) * 4, fx.Int32) >= 0
             for i in range_constexpr(HEAD_DIM // 32):
                 chunk = 4 * i + g
-                v_row = my_valid.select(_kv_to_bf16(v_cur[i]), zero_v8)
+                v_row = my_valid.select(fx.Vector(v_cur[i]), zero_v8)
                 _lds_store(wave_v_off + chunk * 256 + s * 16, fx.BFloat16, v_row)
 
             tok_slots = _lds_load_vec(slot_off + (tile_tok + 4 * g) * 4, fx.Int32, 4)
@@ -366,35 +344,43 @@ def build_sparse_decode_attn(
                 )
         gpu.barrier()
 
-        d = tid
-        out = _gptr(out_ptr, fx.BFloat16, 2)
+        # 64-lane groups drain 4 dims each; group dgrp takes heads h % 4 == dgrp.
+        out = _gptr(out_ptr, fx.BFloat16, 8)
         part_m = _gptr(part_m_ptr, fx.Float32, 4)
         part_l = _gptr(part_l_ptr, fx.Float32, 4)
-        part_o = _gptr(part_o_ptr, fx.Float32, 4)
+        part_o = _gptr(part_o_ptr, fx.Float32, 16)
+        d4 = (tid % (HEAD_DIM // 4)) * 4
+        dgrp = tid // (HEAD_DIM // 4)
+
         for h in range_constexpr(G):
-            hm = _per_wave(m_off, h)
-            hl = _per_wave(l_off, h)
-            h_max = _max4(hm)
-            h_max_safe = (h_max > neg_inf).select(h_max, zero_f)
-            h_sum = zero_f
-            o_sum = zero_f
-            for w in range_constexpr(NUM_WAVES):
-                h_sum = h_sum + hl[w] * fx.exp2(hm[w] - h_max_safe, fastmath="fast")
-                o_off = v_off + ((w * G + h) * HEAD_DIM + d) * 4
-                o_sum = o_sum + _lds_load(o_off, fx.Float32)
-            o_val = (h_sum > zero_f).select(o_sum / h_sum, zero_f)
-            if const_expr(single_split):
-                fx.ptr_store(
-                    o_val.to(fx.BFloat16),
-                    fx.add_offset(out, (row * hq + kvh * G + h) * HEAD_DIM + d),
-                )
-            else:
-                part = ((row * num_kv_heads + kvh) * num_splits + split) * G + h
-                o_dst = fx.Int64(part) * HEAD_DIM + d
-                fx.ptr_store(o_val, fx.add_offset(part_o, o_dst))
-                if tid == 0:
-                    fx.ptr_store(h_max, fx.add_offset(part_m, part))
-                    fx.ptr_store(h_sum, fx.add_offset(part_l, part))
+            if (h % (BLOCK_THREADS // (HEAD_DIM // 4))) == dgrp:
+                hm = _per_wave(m_off, h)
+                hl = _per_wave(l_off, h)
+                h_max = _max4(hm)
+                h_max_safe = (h_max > neg_inf).select(h_max, zero_f)
+                h_sum = zero_f
+                o_sum = fx.Vector.filled(4, 0.0, fx.Float32)
+                for w in range_constexpr(NUM_WAVES):
+                    h_sum = h_sum + hl[w] * fx.exp2(hm[w] - h_max_safe, fastmath="fast")
+                    o_off = v_off + ((w * G + h) * HEAD_DIM + d4) * 4
+                    o_sum = o_sum + _lds_load_vec(o_off, fx.Float32, 4)
+                if const_expr(single_split):
+                    o_vec = o_sum / h_sum
+                    o_vec = (h_sum > zero_f).select(
+                        o_vec, fx.Vector.filled(4, 0.0, fx.Float32)
+                    )
+                    fx.ptr_store(
+                        o_vec.to(fx.BFloat16),
+                        fx.add_offset(out, (row * hq + kvh * G + h) * HEAD_DIM + d4),
+                    )
+                else:
+                    # Partial sums stay unnormalized; the merge divides once.
+                    part = ((row * num_kv_heads + kvh) * num_splits + split) * G + h
+                    o_dst = fx.Int64(part) * HEAD_DIM + d4
+                    fx.ptr_store(o_sum, fx.add_offset(part_o, o_dst))
+                    if d4 == 0:
+                        fx.ptr_store(h_max, fx.add_offset(part_m, part))
+                        fx.ptr_store(h_sum, fx.add_offset(part_l, part))
 
     @flyc.jit
     def launch(

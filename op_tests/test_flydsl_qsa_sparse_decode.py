@@ -207,9 +207,13 @@ test_qsa_sparse_decode.__test__ = False
         (7, 3, 1, dtypes.bf16, None),  # TP8
         (64, 24, 2, dtypes.bf16, None),
         (129, 3, 1, dtypes.bf16, 1),  # single split writes the output directly
+        (129, 3, 1, dtypes.fp8, 1),  # fp8 single split
         (5, 24, 2, dtypes.fp8, None),
         (3, 3, 1, dtypes.fp8, 33),  # one wave round per split
+        (48, 24, 2, dtypes.fp8, None),  # production batch, several tiles per split
         (4, 16, 1, dtypes.bf16, None),  # largest supported GQA group
+        (4, 16, 1, dtypes.fp8, None),
+        (4, 2, 2, dtypes.fp8, None),  # group 1
     ],
 )
 def test_masking(rows, num_q_heads, num_kv_heads, kv_dtype, num_splits):
@@ -223,22 +227,448 @@ def test_masking(rows, num_q_heads, num_kv_heads, kv_dtype, num_splits):
         assert torch.count_nonzero(out[0]) == 0, "an empty row must produce zeros"
 
 
+@pytest.mark.parametrize("kv_dtype", [dtypes.bf16, dtypes.fp8])
 @pytest.mark.parametrize("topk", [1, 64, 65, 512])
-def test_small_topk(topk):
-    inputs = make_inputs(6, 24, 2, topk=topk, mixed=True)
+def test_small_topk(topk, kv_dtype):
+    inputs = make_inputs(6, 24, 2, topk=topk, kv_dtype=kv_dtype, mixed=True)
     scale = HEAD_DIM**-0.5
     num_splits = recommended_num_splits(6, 2, topk, inputs[0].device)
     out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=num_splits)
-    assert check(inputs, out, scale, msg=f"topk={topk}") == 0
+    assert check(inputs, out, scale, msg=f"topk={topk} {kv_dtype}") == 0
 
 
-def test_int32_index_tensors():
+@pytest.mark.parametrize("topk, num_splits", [(129, 1), (513, 5), (2051, 5), (2051, 9)])
+def test_fp8_split_tiles(topk, num_splits):
+    # fp8 splits round their token count up to the 128-token split tile
+    # (four 32-token waves), so the last split is partial for most top-k values.
+    inputs = make_inputs(6, 24, 2, topk=topk, kv_dtype=dtypes.fp8, mixed=True)
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=num_splits)
+    assert check(inputs, out, scale, msg=f"fp8 topk={topk} splits={num_splits}") == 0
+
+
+def test_fp8_split_merge_keeps_fp32_partials():
+    """Two 128-token fp8 splits whose outputs nearly cancel. With K zero every
+    weight is equal; dim 0 of V is 127 x 448 and one 416 in the first split and
+    128 x -448 in the second, so the split means are 447.75 and -448 and the
+    answer is -0.125. Rounding a split output to bf16 before the merge (447.75 to
+    448) would cancel it to 0."""
+    topk = 256
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    q = torch.randn(1, 1, HEAD_DIM, generator=gen).to(dtypes.bf16)
+    k = torch.zeros(topk + 1, 1, HEAD_DIM).to(dtypes.fp8)
+    v = torch.zeros(topk + 1, 1, HEAD_DIM)
+    v[1:128, 0, 0] = 448.0
+    v[128, 0, 0] = 416.0
+    v[129:, 0, 0] = -448.0
+    v = v.to(dtypes.fp8)
+    req_to_token = torch.arange(1, topk + 1, dtype=dtypes.i32)[None]
+    row_req = torch.zeros(1, dtype=dtypes.i32)
+    indices = torch.arange(topk, dtype=dtypes.i32)[None]
+    seq_lens = torch.full((1,), topk, dtype=dtypes.i32)
+    inputs = (q, k, v, req_to_token, row_req, indices, seq_lens)
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=2)
+    ref = run_torch(*inputs, scale)
+    assert ref[0, 0, 0].item() == -0.125
+    assert abs(out[0, 0, 0].item() + 0.125) <= ATOL, out[0, 0, 0].item()
+    assert check(inputs, out, scale, msg="fp8 split merge in fp32") == 0
+
+
+def probe_inputs(num_tokens):
+    """One row, one head, 256 dims, one split: the precision-probe harness."""
+    q = torch.zeros(1, 1, HEAD_DIM, dtype=dtypes.bf16)
+    k = torch.zeros(num_tokens, 1, HEAD_DIM, dtype=dtypes.fp8)
+    v = torch.zeros(num_tokens, 1, HEAD_DIM, dtype=dtypes.fp8)
+    req_to_token = torch.arange(num_tokens, dtype=dtypes.i32)[None]
+    row_req = torch.zeros(1, dtype=dtypes.i32)
+    indices = torch.arange(num_tokens, dtype=dtypes.i32)[None]
+    seq_lens = torch.full((1,), num_tokens, dtype=dtypes.i32)
+    return q, k, v, req_to_token, row_req, indices, seq_lens
+
+
+def test_fp8_probe_small_query_component():
+    """A query component 2^-21 below the head's largest one decides the
+    output; QK must keep it (an fp8 query with a per-head scale loses it)."""
+    inputs = probe_inputs(2)
+    q, k, v = inputs[:3]
+    q[0, 0, 0] = 448.0
+    q[0, 0, 1] = 147.0 * 2**-21
+    k[0, 0, 1] = 448.0
+    k[1, 0, 1] = -448.0
+    v[0, 0, 0] = 448.0
+    v[1, 0, 0] = -448.0
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=1)
+    ref = run_torch(*inputs, scale)
+    assert abs(ref[0, 0, 0].item() - 0.879) < 1e-3, ref[0, 0, 0].item()
+    assert check(inputs, out, scale, msg="fp8 small query component") == 0
+
+
+def test_fp8_probe_query_scale_dominated():
+    """As above with a third, unused component of 396: a second large
+    component must not change how the small decisive one is kept."""
+    inputs = probe_inputs(2)
+    q, k, v = inputs[:3]
+    q[0, 0, 0] = 448.0
+    q[0, 0, 1] = 147.0 * 2**-21
+    q[0, 0, 2] = 396.0
+    k[0, 0, 1] = 448.0
+    k[1, 0, 1] = -448.0
+    v[0, 0, 0] = 448.0
+    v[1, 0, 0] = -448.0
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=1)
+    ref = run_torch(*inputs, scale)
+    assert abs(ref[0, 0, 0].item() - 0.879) < 1e-3, ref[0, 0, 0].item()
+    assert check(inputs, out, scale, msg="fp8 query with a second large component") == 0
+
+
+def test_fp8_probe_p_bf16_rounding():
+    """Probabilities 1 and exp(-3/128) with V = +-128: the PV probabilities
+    need bf16 precision (a two-term fp8 P lands 0.055 off)."""
+    inputs = probe_inputs(2)
+    q, k, v = inputs[:3]
+    q[0, 0, 0] = 1.0
+    k[1, 0, 0] = -0.375
+    v[0, 0, 0] = 128.0
+    v[1, 0, 0] = -128.0
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=1)
+    ref = run_torch(*inputs, scale)
+    assert abs(ref[0, 0, 0].item() - 1.5) < 1e-3, ref[0, 0, 0].item()
+    assert check(inputs, out, scale, msg="fp8 rounding-sensitive probabilities") == 0
+
+
+def test_fp8_probe_p_underflow_mass():
+    """2047 tokens at p = exp(-14) next to one token at p = 1 carry the whole
+    output (V = 448 only on them); P must not flush them to zero."""
+    inputs = probe_inputs(2048)
+    q, k, v = inputs[:3]
+    q[0, 0, 0] = 1.0
+    k[1:, 0, 0] = -224.0
+    v[1:, 0, 0] = 448.0
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=1)
+    ref = run_torch(*inputs, scale)
+    assert abs(ref[0, 0, 0].item() - 0.761) < 1e-2, ref[0, 0, 0].item()
+    assert check(inputs, out, scale, msg="fp8 many small probabilities") == 0
+
+
+@pytest.mark.parametrize("j", [16, 31])
+def test_fp8_probe_tile_boundary(j):
+    """Tokens 0 and j share a 32-token tile when j < 32, so their
+    probabilities are rounded against one running max; p_j = exp(-2^-9) lies
+    just above the bf16 midpoint between 0.99609375 and 1.0, so one bf16 P term
+    rounds it to 1.0 (output 0, not 0.125)."""
+    inputs = probe_inputs(128)
+    q, k, v = inputs[:3]
+    q[0, 0, 0] = 1.0
+    k[:, 0, 0] = -448.0
+    k[0, 0, 0] = 0.0
+    k[j, 0, 0] = -1.0 / 32.0
+    v[0, 0, 0] = 128.0
+    v[j, 0, 0] = -128.0
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=1)
+    ref = run_torch(*inputs, scale)
+    assert abs(ref[0, 0, 0].item() - 0.125) < 1e-3, ref[0, 0, 0].item()
+    assert check(inputs, out, scale, msg=f"fp8 tile boundary j={j}") == 0
+
+
+def test_fp8_probe_common_shift():
+    """Two tokens share a large common QK (122880) with a 1/16 logit
+    difference. Scaled before the max subtraction, the logits are 11080 and
+    the fp32 exp2 argument quantizes to -0.0048828125 instead of
+    -0.0056355274 (P = 0.99662 instead of 0.99610): one bf16 P term rounds
+    both to 0.99609375 (0.875), but P's two bf16 terms carry the quantized
+    value (0.758). The fp8 kernel subtracts the max from unscaled logits, so
+    the difference stays exact."""
+    inputs = probe_inputs(2)
+    q, k, v = inputs[:3]
+    q[0, 0, 0] = 320.0
+    q[0, 0, 1] = 1.0
+    k[0, 0, 0] = 384.0
+    k[1, 0, 0] = 384.0
+    k[1, 0, 1] = -1.0 / 16.0
+    v[0, 0, 0] = 448.0
+    v[1, 0, 0] = -448.0
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=1)
+    ref = run_torch(*inputs, scale)
+    assert abs(ref[0, 0, 0].item() - 0.875) < 1e-3, ref[0, 0, 0].item()
+    assert check(inputs, out, scale, msg="fp8 common-shift probabilities") == 0
+
+
+def test_fp8_probe_common_shift_control():
+    """The common-shift probe with Q[0] = 0: the same 1/16 logit difference,
+    but the scaled logits are small, so the subtraction is exact either way."""
+    inputs = probe_inputs(2)
+    q, k, v = inputs[:3]
+    q[0, 0, 1] = 1.0
+    k[0, 0, 0] = 384.0
+    k[1, 0, 0] = 384.0
+    k[1, 0, 1] = -1.0 / 16.0
+    v[0, 0, 0] = 448.0
+    v[1, 0, 0] = -448.0
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=1)
+    ref = run_torch(*inputs, scale)
+    assert abs(ref[0, 0, 0].item() - 0.875) < 1e-3, ref[0, 0, 0].item()
+    assert check(inputs, out, scale, msg="fp8 common-shift control") == 0
+
+
+@pytest.mark.parametrize(
+    "topk, j, num_splits",
+    [(33, 32, 1), (256, 128, 2)],
+    ids=["j32-one-split", "j128-two-splits"],
+)
+def test_fp8_probe_common_shift_fp32_merge(topk, j, num_splits):
+    """The common-shift pair with the second live token across a wave/tile
+    boundary (topk=33, j=32, one split) or a split boundary (topk=256, j=128,
+    two splits of 128 tokens). The wave merge and the split reduce re-weight
+    in fp32 by a difference of running maxima; scaled maxima quantize the
+    1/256 scaled gap to 5 ulps (0.758), so the fp8 kernel keeps them
+    unscaled."""
+    inputs = probe_inputs(topk)
+    q, k, v = inputs[:3]
+    q[0, 0, 0] = 320.0
+    q[0, 0, 1] = 1.0
+    k[:, 0, 1] = -448.0
+    k[0, 0, 0] = 384.0
+    k[0, 0, 1] = 0.0
+    k[j, 0, 0] = 384.0
+    k[j, 0, 1] = -1.0 / 16.0
+    v[0, 0, 0] = 448.0
+    v[j, 0, 0] = -448.0
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=num_splits)
+    ref = run_torch(*inputs, scale)
+    assert abs(ref[0, 0, 0].item() - 0.875) < 1e-3, ref[0, 0, 0].item()
+    assert check(inputs, out, scale, msg=f"fp8 common-shift topk={topk} j={j}") == 0
+
+
+def common_offset_inputs(kv_dtype, num_tokens, positions, common_offset=True):
+    """One row, one head, 256 dims: the three live tokens at ``positions``
+    share a large common QK, QK = 2896 - [0, 1/32, 3/32], with V rows -24,
+    +12, +12 on every dim; every other token has QK = -2896 and no softmax
+    mass. All values are exact in bf16 and fp8 e4m3fn. The reference is
+    -0.031255; weighting the second token with a bf16 P of 1 instead of
+    0.99609375 gives -0.015625. ``common_offset=False`` zeroes q[:181] (QK =
+    -[0, 1/32, 3/32]; same softmax, same reference) and needs ``num_tokens``
+    == 3, since the far tokens would then carry mass."""
+    q = torch.zeros(1, 1, HEAD_DIM)
+    k = torch.zeros(num_tokens, 1, HEAD_DIM)
+    v = torch.zeros(num_tokens, 1, HEAD_DIM)
+    if common_offset:
+        q[0, 0, :181] = 4.0
+    else:
+        assert num_tokens == 3, num_tokens
+    q[0, 0, 255] = 1.0
+    k[:, 0, :181] = -4.0
+    for pos, k255, val in zip(
+        positions, (0.0, -1.0 / 32.0, -3.0 / 32.0), (-24.0, 12.0, 12.0)
+    ):
+        k[pos, 0, :181] = 4.0
+        k[pos, 0, 255] = k255
+        v[pos, 0, :] = val
+    req_to_token = torch.arange(num_tokens, dtype=dtypes.i32)[None]
+    row_req = torch.zeros(1, dtype=dtypes.i32)
+    indices = torch.arange(num_tokens, dtype=dtypes.i32)[None]
+    seq_lens = torch.full((1,), num_tokens, dtype=dtypes.i32)
+    return (
+        q.to(dtypes.bf16),
+        k.to(kv_dtype),
+        v.to(kv_dtype),
+        req_to_token,
+        row_req,
+        indices,
+        seq_lens,
+    )
+
+
+@pytest.mark.parametrize("layout", ["one-tile", "three-waves", "two-splits"])
+@pytest.mark.parametrize("kv_dtype", [dtypes.bf16, dtypes.fp8])
+def test_probe_common_offset(kv_dtype, layout):
+    """With the three live tokens in one tile the result hinges on how the
+    second token's P (0.9980488, just above the bf16 midpoint 0.998046875)
+    rounds: the bf16 kernel computes P from scaled scores and returns
+    -0.03125, while P from unscaled logits rounds to 1 in one bf16 term and
+    returns -0.015625, outside the tolerance. The fp8 kernel's two-term P is
+    close enough either way. With one live token per wave (three-waves) or per
+    split (two-splits) every in-tile P is 1 and only the fp32 wave merge or
+    split reduce weighs the tokens, so a wrong scale on the running maxima
+    there fails."""
+    tile = 16 if kv_dtype == dtypes.bf16 else 32
+    num_tokens, positions, num_splits = {
+        "one-tile": (3, (0, 1, 2), 1),
+        "three-waves": (3 * tile, (0, tile, 2 * tile), 1),
+        "two-splits": (256, (0, 128, 128 + tile), 2),
+    }[layout]
+    inputs = common_offset_inputs(kv_dtype, num_tokens, positions)
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=num_splits)
+    ref = run_torch(*inputs, scale)
+    assert abs(ref[0, 0, 0].item() + 0.031255) < 1e-5, ref[0, 0, 0].item()
+    assert check(inputs, out, scale, msg=f"common offset {layout}") == 0
+
+
+def test_fp8_probe_common_offset_control():
+    """The same three tokens without the common offset (q[:181] = 0): one
+    bf16 P term rounds the second token's 0.9980488 to 1 (-0.015625); the fp8
+    kernel's two-term P keeps it."""
+    inputs = common_offset_inputs(dtypes.fp8, 3, (0, 1, 2), common_offset=False)
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=1)
+    ref = run_torch(*inputs, scale)
+    assert abs(ref[0, 0, 0].item() + 0.031255) < 1e-5, ref[0, 0, 0].item()
+    assert check(inputs, out, scale, msg="fp8 common offset control") == 0
+
+
+def _mask_case_inputs(indices, seq_len, v_kind):
+    """One row, one head, 256 dims.  Unless ``linear`` (position -> slot =
+    position), position p maps to slot p + 1 and
+    slot 0 (the padding page) holds NaN, so any masked lane that leaks it
+    into PV shows up as NaN."""
+    if v_kind == "linear":
+        num_slots = len(indices) + 1
+        req_to_token = torch.arange(num_slots, dtype=dtypes.i32)[None]
+    else:
+        num_slots = len(indices) + 2
+        req_to_token = torch.arange(1, num_slots, dtype=dtypes.i32)[None]
+    q = torch.zeros(1, 1, HEAD_DIM, dtype=dtypes.bf16)
+    k = torch.zeros(num_slots, 1, HEAD_DIM, dtype=dtypes.fp8)
+    v = torch.zeros(num_slots, 1, HEAD_DIM, dtype=torch.float32)
+    if v_kind == "linear":
+        # V[slot] = slot + 1, so ref = mean(valid slots + 1).
+        v[:, 0, 0] = torch.arange(1, num_slots + 1, dtype=torch.float32)
+    elif v_kind == "onehot":
+        # Output dim d is the mean over valid rows of [slot == d], so every
+        # dimension shows which V row was read for that token.
+        v[0] = float("nan")
+        for slot in range(1, min(num_slots, HEAD_DIM)):
+            v[slot, 0, slot] = 1.0
+    else:
+        # Unique small fp8-exact signature per slot on dims 0..2.
+        v[0] = float("nan")
+        t = torch.arange(num_slots - 1, dtype=torch.float32)
+        v[1:, 0, 0] = t % 31 + 1
+        v[1:, 0, 1] = (t // 31) % 31 + 1
+        v[1:, 0, 2] = (t // 961) % 7 + 1
+    row_req = torch.zeros(1, dtype=dtypes.i32)
+    indices = torch.tensor([indices], dtype=dtypes.i32)
+    seq_lens = torch.tensor([seq_len], dtype=dtypes.i32)
+    return q, k, v.to(dtypes.fp8), req_to_token, row_req, indices, seq_lens
+
+
+def test_fp8_masked_index_before_valid_in_group():
+    """A masked (-1) index before a valid one in the same 4-token DMA group.
+
+    The fp8 kernel stages V with one wave-wide async global_load_lds_dwordx4
+    per 4-token group. The instruction writes lane i at M0 + i*16, where M0 is
+    the lowest active lane's LDS pointer (v_readfirstlane), so the destination
+    must be the wave-uniform group base: with a per-lane pointer a masked
+    lane 0 makes M0 the next active lane's row and the group's V rows shift
+    across groups. Covers the minimal [-1,1,...,7] list, one-hot row identification
+    with -1 at the head vs the tail, each lane of a 4-token group, several
+    masks, whole masked groups, the last group's first lane, tile/wave/split
+    boundaries, the PIPELINE V site and SGLang's QSAMTPSharedSparseIndices
+    layout (frozen 2051-column selection then the drafted tail)."""
+    scale = HEAD_DIM**-0.5
+
+    def masked(n, positions):
+        idx = list(range(n))
+        for p in positions:
+            idx[p] = -1
+        return idx
+
+    def run(indices, seq_len, num_splits=1, v_kind="values"):
+        inputs = _mask_case_inputs(indices, seq_len, v_kind)
+        out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=num_splits)
+        torch.cuda.synchronize()
+        assert not torch.isnan(out).any(), f"NaN leaked into output: {indices[:8]}"
+        assert check(inputs, out, scale, msg=f"masked V {indices[:8]}") == 0
+        return out, inputs
+
+    # The minimal case and its controls: all valid, and the
+    # same valid set with -1 moved to the tail.
+    _, inputs = run([-1, 1, 2, 3, 4, 5, 6, 7], 8, v_kind="linear")
+    assert abs(run_torch(*inputs, scale)[0, 0, 0].item() - 5.0) < 1e-6
+    run([0, 1, 2, 3, 4, 5, 6, 7], 8, v_kind="linear")
+    run([1, 2, 3, 4, 5, 6, 7, -1], 8, v_kind="linear")
+    run(list(range(32)), 32)
+    run(list(range(31)) + [-1], 31)
+
+    # One-hot: the same valid set {1..7} with -1 at the head vs the tail must
+    # give identical output in every one of the 256 dimensions.
+    head, _ = run([-1, 1, 2, 3, 4, 5, 6, 7], 8, v_kind="onehot")
+    tail, _ = run([1, 2, 3, 4, 5, 6, 7, -1], 8, v_kind="onehot")
+    assert torch.equal(
+        head.to(dtypes.fp32), tail.to(dtypes.fp32)
+    ), "one-hot output differs when -1 moves from head to tail"
+
+    # -1 at each lane of a 4-token group, several -1 in a group, whole groups.
+    for p in range(8):
+        run(masked(16, [p]), 16)
+    for ms in (
+        [0, 1],
+        [1, 2],
+        [2, 3],
+        [0, 2],
+        [0, 3],
+        [1, 3],
+        [0, 1, 2],
+        [0, 1, 2, 3],
+        [4, 5, 6, 7],
+    ):
+        run(masked(16, ms), 16)
+
+    # Last group of a 32-token tile: its first lane masked writes row 32 of the
+    # wave V tile (the next group; the K tile for warp 3), plus the other lanes.
+    for p in (28, 29, 30, 31):
+        run(masked(32, [p]), 32)
+    run(masked(32, range(28, 32)), 32)
+    # Only lane 3 of group 0 valid: the copy's lane 0 is inactive.
+    run([-1, -1, -1, 3] + [-1] * 28, 4)
+
+    # Tile / wave / split boundaries: T=256, 2 real splits of 128 tokens.
+    for p in (31, 32, 63, 64, 95, 96, 127, 128, 159, 160, 191, 192, 223, 224, 255):
+        run(masked(256, [p]), 256, num_splits=2)
+    # PIPELINE V site (TPS > 128): one split of 256 tokens and the production
+    # topk 2051 / 3 splits (768 tokens per split).
+    for p in (0, 32, 252):
+        run(masked(256, [p]), 256, num_splits=1)
+    for p in (0, 2048):
+        run(masked(2051, [p]), 2051, num_splits=3)
+    # Sharp versions (2-3 valid tokens) make one wrong V row visible above the
+    # bound at the PIPELINE site, a split/tile boundary and the MTP tail.
+    run([-1, 1, 2, 3] + [-1] * 252, 4, num_splits=1)
+    run([-1] * 33 + [33, 34, 35] + [-1] * 220, 36, num_splits=2)
+    run([-1] * 129 + [129, 130, 131] + [-1] * 124, 132, num_splits=2)
+    run([-1, 1, 2, 3] + [-1] * 2047, 4, num_splits=3)
+    run([-1] * 2049 + [2049, 2050], 2051, num_splits=3)
+    run([-1] * 2051 + [2048, -1, -1, -1], 2052, num_splits=1)
+    run([-1] * 2048 + [2048, -1, -1] + [2048, -1, -1, -1], 2052, num_splits=1)
+    # SGLang QSAMTPSharedSparseIndices.lookup output: the frozen 2051-column
+    # selection's -1 padding followed by the drafted tail (frozen count 2048
+    # masks lanes 0..2 of group 512 and leaves the tail in lane 3).
+    for frozen in (2048, 2049, 2051):
+        idx = list(range(frozen)) + [-1] * (2051 - frozen) + [frozen, -1, -1, -1]
+        run(idx, frozen + 1, num_splits=1)
+
+
+@pytest.mark.parametrize("kv_dtype", [dtypes.bf16, dtypes.fp8])
+def test_int32_index_tensors(kv_dtype):
     # The kernel is specialized on the request-map and length dtypes.
-    q, k, v, req_to_token, row_req, indices, seq_lens = make_inputs(5, 24, 2)
+    q, k, v, req_to_token, row_req, indices, seq_lens = make_inputs(
+        5, 24, 2, kv_dtype=kv_dtype
+    )
     inputs = (q, k, v, req_to_token, row_req.int(), indices, seq_lens.long())
     scale = HEAD_DIM**-0.5
     out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=4)
-    assert check(inputs, out, scale, msg="int32 row_req, int64 seq_lens") == 0
+    assert (
+        check(inputs, out, scale, msg=f"int32 row_req, int64 seq_lens {kv_dtype}") == 0
+    )
 
 
 def test_slot_offsets_beyond_int32():
@@ -261,11 +691,16 @@ def test_slot_offsets_beyond_int32():
     assert check(inputs, out, scale, msg="pool offsets beyond int32") == 0
 
 
-def test_cuda_graph_replay_tracks_new_inputs():
+@pytest.mark.parametrize("kv_dtype", [dtypes.bf16, dtypes.fp8])
+def test_cuda_graph_replay_tracks_new_inputs(kv_dtype):
     """A captured launch must re-read indices, lengths and the request map."""
     rows, num_q_heads, num_kv_heads = 8, 24, 2
-    first = make_inputs(rows, num_q_heads, num_kv_heads, mixed=True, seed=0)
-    second = make_inputs(rows, num_q_heads, num_kv_heads, mixed=True, seed=1)
+    first = make_inputs(
+        rows, num_q_heads, num_kv_heads, kv_dtype=kv_dtype, mixed=True, seed=0
+    )
+    second = make_inputs(
+        rows, num_q_heads, num_kv_heads, kv_dtype=kv_dtype, mixed=True, seed=1
+    )
     live = tuple(t.clone() for t in first)
     scale = HEAD_DIM**-0.5
     num_splits = recommended_num_splits(rows, num_kv_heads, TOPK, live[0].device)
