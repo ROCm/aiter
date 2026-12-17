@@ -93,9 +93,23 @@ class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
         with compile_hints(wpe), torch.cuda.device(self.device):
             preload_launcher(launch, *self._args(*self._zeros(H, nvb)))
 
-    def warm(self, H, nvb, nwg, nwaves, eps=1e-6, out_eps=1e-6, knobs=None, wpe=0):
-        """One call on zeros, after compile_only on every rank; a collective, like every call."""
-        inp, prefix, bank, cw, ow, out, pout = self._zeros(H, nvb)
+    def warm(
+        self,
+        H,
+        nvb,
+        nwg,
+        nwaves,
+        eps=1e-6,
+        out_eps=1e-6,
+        knobs=None,
+        wpe=0,
+        zeros=None,
+    ):
+        """One call on zeros (_zeros(H, nvb) unless given), after compile_only on every rank; a collective, like
+        every call."""
+        inp, prefix, bank, cw, ow, out, pout = (
+            self._zeros(H, nvb) if zeros is None else zeros
+        )
         self.fused(
             inp, prefix, bank, cw, ow, out, pout, nwg, nwaves, eps, out_eps, knobs, wpe
         )

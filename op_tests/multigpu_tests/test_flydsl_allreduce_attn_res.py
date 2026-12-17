@@ -197,6 +197,22 @@ def _worker(rank, world, init_method, hidden=H):
             rows.append(check(tag, got, s, inp, residual, bank, nvb))
         else:
             rows.append((tag + " returns None (policy)", 0.0, True, got is None))
+    # Inputs the kernels do not take (an fp16 stream, a strided residual) get None, so the caller keeps its own
+    # path, instead of an error.
+    for tag, dt, strided in (
+        ("fp16 input", torch.float16, False),
+        ("strided residual", torch.bfloat16, True),
+    ):
+        m, nvb = 8, 8
+        inp = torch.zeros(m, H, dtype=dt, device=dev)
+        residual = (
+            torch.zeros(m, 2 * H, dtype=dt, device=dev)[:, ::2]
+            if strided
+            else torch.zeros_like(inp)
+        )
+        bank = torch.zeros(m, NB, H, dtype=torch.bfloat16, device=dev)
+        got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow)
+        rows.append((f"M={m} nvb={nvb} {tag} returns None", 0.0, True, got is None))
     # The policy, eager calls: prefill through FlyQuickAllReduceAttnResPrefill where it pays, None elsewhere, at both places of a layer.
     for place, m, nvb, fused in POLICY_CASES:
         inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)

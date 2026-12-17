@@ -227,14 +227,19 @@ class FlyQuickAllReduceAttnResDecode:
         """Compile and load the launch of (m, nvb, eps) without launching it (rows(m) first)."""
         self._rows[m].compile_only(nvb, tuple(float(e) for e in eps))
 
-    def warm(self, m, nvb, eps=(1e-6, 1e-6)):
-        """One call on zeros at (m, nvb, eps), after compile_only on every rank: keeps the launch handle, so later
-        calls (inside a graph capture too) only launch. A collective, like every call.
-        """
+    def zeros(self, m, nvb):
+        """The inputs of warm(m, nvb): inp / residual, bank and the weights, all zeros."""
         h = self.hidden
         z = torch.zeros((m, h), dtype=torch.bfloat16, device=self.device)
         bank = torch.zeros((m, nvb, h), dtype=torch.bfloat16, device=self.device)
         w = torch.zeros(h, dtype=torch.float32, device=self.device)
+        return z, bank, w
+
+    def warm(self, m, nvb, eps=(1e-6, 1e-6), zeros=None):
+        """One call on zeros at (m, nvb, eps), after compile_only on every rank: keeps the launch handle, so later
+        calls (inside a graph capture too) only launch. A collective, like every call.
+        """
+        z, bank, w = self.zeros(m, nvb) if zeros is None else zeros
         self(z, z, bank, nvb, w, w, *eps)
 
     def fuses(self, num_tokens, nvb):

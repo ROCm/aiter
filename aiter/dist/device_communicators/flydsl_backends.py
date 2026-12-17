@@ -756,7 +756,7 @@ class FlyDSLAllReduceAttnRes:
     * The ranks vote a digest of the policy they resolved before anything is
       built; a rank that declines or disagrees disables the path on every rank.
     * Engines are per (hidden, eps). A width is made ready before HIP graph
-      capture by ``hiddens=`` / ``AITER_FLY_AR_FUSED_HIDDENS`` at construction,
+      capture by ``hiddens=`` / ``AITER_FLY_AR_ATTN_RES_HIDDENS`` at construction,
       by :meth:`prime`, or by its first eager call. Making it ready builds the
       engines (IPC buffers, a collective that votes its own failures), compiles
       every launch the policy can run without launching it, has every rank
@@ -806,7 +806,9 @@ class FlyDSLAllReduceAttnRes:
                             link,
                             world_size,
                             sorted(platform.items(), key=lambda kv: kv[0]),
-                            fly_policy.fused_hiddens(hiddens),
+                            fly_policy.fused_hiddens(
+                                hiddens, fly_policy.ATTN_RES_HIDDENS_ENV
+                            ),
                         )
                     )
                 else:
@@ -835,8 +837,43 @@ class FlyDSLAllReduceAttnRes:
             link,
             sorted(platform),
         )
-        for h in fly_policy.fused_hiddens(hiddens):
+        for h in fly_policy.fused_hiddens(hiddens, fly_policy.ATTN_RES_HIDDENS_ENV):
             self.prime(h)
+
+    def accepts(self, inp, residual, bank, nvb, cw, ow) -> bool:
+        """Whether the inputs have the dtypes and layouts the kernels take;
+        anything else is the caller's path (None), not an error. Never raises."""
+        if self.disabled:
+            return False
+        try:
+            m, h = inp.shape
+            bf16 = torch.bfloat16
+            dev = inp.device
+            return (
+                inp.dtype == bf16
+                and residual.dtype == bf16
+                and bank.dtype == bf16
+                and tuple(residual.shape) == (m, h)
+                and inp.is_contiguous()
+                and residual.is_contiguous()
+                and bank.dim() == 3
+                and bank.shape[0] >= m
+                and 1 <= int(nvb) <= bank.shape[1]
+                and bank.shape[2] == h
+                and bank.stride(2) == 1
+                and bank.stride(0) % 2 == 0
+                and bank.stride(1) % 2 == 0
+                and cw.is_floating_point()
+                and ow.is_floating_point()
+                and tuple(cw.shape) == (h,)
+                and tuple(ow.shape) == (h,)
+                and residual.device == dev
+                and bank.device == dev
+                and cw.device == dev
+                and ow.device == dev
+            )
+        except Exception:  # noqa: BLE001
+            return False
 
     def takes(self, place, num_tokens, nvb, hidden, *, graph) -> bool:
         """Whether the policy fuses this call (the same answer on every rank)."""
@@ -982,11 +1019,28 @@ class FlyDSLAllReduceAttnRes:
             self._close_width(hidden)
             return self._fail(key, ok)
         # 3. every rank compiled everything: one call per launch on zeros keeps
-        # the handles, so calls inside a capture only launch
-        for m, nvb in decode:
-            dec.warm(m, nvb, eps)
-        for nvb in prefill_nvbs:
-            pf.warm(hidden, nvb, *self._pf_launch(cfg, eps))
+        # the handles, so calls inside a capture only launch. The zeros are
+        # allocated first and agreed on, so no rank fails between the peers'
+        # launches of these collective kernels.
+        ok = True
+        try:
+            dec_zeros = [(m, nvb, dec.zeros(m, nvb)) for m, nvb in decode]
+            pf_zeros = [(nvb, pf._zeros(hidden, nvb)) for nvb in prefill_nvbs]
+        except Exception:
+            logger.warning(
+                "%s: could not allocate the warm-up of hidden=%d.",
+                self._tag,
+                hidden,
+                exc_info=True,
+            )
+            ok = False
+        if not all_ranks_agree(ok, self.group):
+            self._close_width(hidden)
+            return self._fail(key, ok)
+        for m, nvb, z in dec_zeros:
+            dec.warm(m, nvb, eps, z)
+        for nvb, z in pf_zeros:
+            pf.warm(hidden, nvb, *self._pf_launch(cfg, eps), zeros=z)
         torch.cuda.synchronize(self.device)
         self._ready.add(key)
         self._plans = getattr(self, "_plans", {})
@@ -1034,7 +1088,7 @@ class FlyDSLAllReduceAttnRes:
             logger.warning(
                 "%s: declining hidden=%d inside a graph capture because it is "
                 "not built yet, so this capture will not fuse. Pre-build it "
-                "with AITER_FLY_AR_FUSED_HIDDENS=%d or a warmup call before "
+                "with AITER_FLY_AR_ATTN_RES_HIDDENS=%d or a warmup call before "
                 "capture.",
                 self._tag,
                 key[0],

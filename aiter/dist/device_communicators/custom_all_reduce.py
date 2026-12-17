@@ -1658,7 +1658,7 @@ class CustomAllreduce:
         """Build the fused all-reduce + AttnRes read backend.
 
         Like ``_init_fly_rms``, the construction votes, so it is not gated on
-        the local settings. Widths in ``AITER_FLY_AR_FUSED_HIDDENS`` are built
+        the local settings. Widths in ``AITER_FLY_AR_ATTN_RES_HIDDENS`` are built
         here; any other width at its first call outside graph capture."""
         if self.disabled:
             return
@@ -3959,12 +3959,14 @@ class CustomAllreduce:
         stream with the latent tail added, the next layer's attention read).
 
         Every rank makes the same choice. A width is built and compiled before
-        graph capture (``AITER_FLY_AR_FUSED_HIDDENS``,
+        graph capture (``AITER_FLY_AR_ATTN_RES_HIDDENS``,
         ``prime_fused_allreduce_attn_res`` or its first eager call, a
         collective); inside a capture an unbuilt width returns None, and a
         width that failed on any rank returns None on every rank."""
         backend = self._fly_attn_res
         if self.disabled or backend is None or inp.dim() != 2:
+            return None
+        if not backend.accepts(inp, residual, bank, nvb, cw, ow):
             return None
         m, hidden = int(inp.shape[0]), int(inp.shape[1])
         capturing = torch.cuda.is_current_stream_capturing()

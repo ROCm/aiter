@@ -984,7 +984,7 @@ class GroupCoordinator:
         every rank makes the same choice; the kernel and the
         caller's fallback are both collectives. Building a width is a
         collective too, done before CUDA-graph capture
-        (AITER_FLY_AR_FUSED_HIDDENS, or the first eager call on every rank);
+        (AITER_FLY_AR_ATTN_RES_HIDDENS, or the first eager call on every rank);
         a failure on any rank makes every rank return None.
         """
         if self.world_size == 1 or self.device_communicator is None:

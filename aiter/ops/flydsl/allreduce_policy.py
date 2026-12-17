@@ -1648,6 +1648,11 @@ def fused_platform_ladders(
 # is known, and building inside a HIP graph capture is not possible.
 FUSED_HIDDENS_ENV = "AITER_FLY_AR_FUSED_HIDDENS"
 
+# Comma-separated hidden sizes to build the fused all-reduce + AttnRes read
+# for at startup; its own variable, so a width set for the RMSNorm fusion does
+# not also build the AttnRes engines.
+ATTN_RES_HIDDENS_ENV = "AITER_FLY_AR_ATTN_RES_HIDDENS"
+
 # The prefix of the fused window overrides, ``<prefix>_<ALG>_{MIN,MAX}_BYTES``.
 FUSED_ENV_PREFIX = "AITER_FLY_AR_FUSED"
 
@@ -1662,14 +1667,17 @@ def fused_split_enabled() -> bool:
     return os.environ.get(FUSED_SPLIT_ENV, "").strip() == "1"
 
 
-def fused_hiddens(extra: tuple[int, ...] = ()) -> tuple[int, ...]:
+def fused_hiddens(
+    extra: tuple[int, ...] = (), env: str = FUSED_HIDDENS_ENV
+) -> tuple[int, ...]:
     """Widths to build the fused engines for up front, sorted and deduped.
 
-    ``AITER_FLY_AR_FUSED_HIDDENS`` plus *extra*. Sorted so every rank builds in
-    the same order: each build is a collective.
+    The comma-separated widths in *env* (``AITER_FLY_AR_FUSED_HIDDENS`` by
+    default) plus *extra*. Sorted so every rank builds in the same order: each
+    build is a collective.
     """
     out = {int(h) for h in extra if int(h) > 0}
-    raw = os.environ.get(FUSED_HIDDENS_ENV, "")
+    raw = os.environ.get(env, "")
     for tok in raw.replace(" ", "").split(","):
         if not tok:
             continue
@@ -1679,7 +1687,7 @@ def fused_hiddens(extra: tuple[int, ...] = ()) -> tuple[int, ...]:
             logger.warning(
                 "FlyDSL all-reduce: ignoring %r in %s, expected an integer",
                 tok,
-                FUSED_HIDDENS_ENV,
+                env,
             )
             continue
         if val > 0:
