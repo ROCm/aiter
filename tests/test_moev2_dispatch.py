@@ -3916,6 +3916,34 @@ def test_post_reduction_rows_discarded_for_other_layouts(monkeypatch):
     assert res.plan is None and res.declined == "post-reduction tuned row"
 
 
+def test_mxfp4_flydsl_rows_discarded_on_weights_not_preshuffled(monkeypatch):
+    row = {
+        "block_m": 32,
+        "ksplit": 0,
+        "run_1stage": 0,
+        "kernelName1": "flydsl_moe1_afp4_wfp4_bf16_t32x64x256_w4_fp4",
+        "kernelName2": "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x128_reduce_nt_sbm32",
+    }
+    shape = (4096, 2048, 37, 10)
+    p = _a4w4_problem(token=2, shape=shape, is_shuffled=False)
+    res = _a4w4_resolve(monkeypatch, p, row)
+    assert res.plan.structure()[0][2:] == ("ck.gemm1", "quant.inter", "ck.gemm2")
+    warning = (
+        f"[fused_moe] discarding FlyDSL tuned config for {p.log_keys()}: its kernels "
+        "read preshuffled weights (is_shuffled=True); using default heuristics"
+    )
+    assert res.logs[0] == (logging.WARNING, warning)
+    p = _a4w4_problem(token=2, shape=shape, is_shuffled=True)
+    res = _a4w4_resolve(monkeypatch, p, row)
+    assert res.metadata.stage1.keywords["kernelName"] == row["kernelName1"]
+    assert not any("discarding" in m for _, m in res.logs)
+    # Off 256-multiple dims the CK fp4 instances cannot launch on such weights.
+    p = _a4w4_problem(token=16, shape=(3072, 384, 256, 8), is_shuffled=False)
+    res = _a4w4_resolve(monkeypatch, p)
+    assert res.plan is None
+    assert "ck.gemm1, ck.gemm2: no default params" in res.declined
+
+
 def test_situv2_asm_rows_discarded_on_preshuffled_weights(monkeypatch):
     from aiter.moev2.migration import a16w4
 

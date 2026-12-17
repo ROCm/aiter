@@ -418,6 +418,17 @@ def _silu_clamp_unsupported(p, kernel_name="", ksplit=0) -> str | None:
     return None
 
 
+def _fp4_shape_unsupported(p) -> bool:
+    """The CK fp4 x fp4 instances on weights not preshuffled launch only for
+    `model_dim` and `inter_dim` multiples of 256 (elsewhere they raise)."""
+    return (
+        p.quant_type == QuantType.per_1x32
+        and p.act_in.dtype == p.w1.dtype == dtypes.fp4x2
+        and not p.any_shuffled
+        and bool(p.shape.model_dim % 256 or p.shape.inter_dim % 256)
+    )
+
+
 class CkGemm1(Stage1):
     name = "ck.gemm1"
     prefixes = (kernel_names.CK2STAGES,)
@@ -480,7 +491,7 @@ class CkGemm1(Stage1):
         return Buf("inter", ScaleSpec(p.out_dtype))
 
     def default_params(self, p):
-        if _silu_clamp_unsupported(p) is not None:
+        if _silu_clamp_unsupported(p) is not None or _fp4_shape_unsupported(p):
             return None
         params = default_stage1_params(p)
         if _silu_clamp(p) is None:
@@ -525,7 +536,7 @@ class CkGemm2(Stage2):
         return Buf("out", ScaleSpec(p.out_dtype))
 
     def default_params(self, p):
-        return Params(kernel="")
+        return None if _fp4_shape_unsupported(p) else Params(kernel="")
 
     def build(self, p, params):
         return functools.partial(

@@ -76,6 +76,10 @@ def _clamp_ck_skips(problem):
     return _silu_clamp(problem) or _swiglu_clamp_not_7(problem)
 
 
+def _unshuffled(problem):
+    return not problem.any_shuffled
+
+
 def _interleaved(problem):
     from aiter.ops.flydsl.moe_common import GateMode
 
@@ -249,6 +253,24 @@ KNOWN = (
         "clamp on gfx942 only, for fnuz weights and activations in its layouts and the "
         "shapes its default config runs (`whole_graph.flydsl_applies_swiglu`); no "
         "untuned kernel does elsewhere",
+    ),
+    Known(
+        "MXFP4 weights not preshuffled off the CK shapes (5.158)",
+        frozenset({"a4w4"}),
+        r"^ranking a4w4\[[^]]*\]: ck\.gemm1, ck\.gemm2: no default params",
+        _unshuffled,
+        "the CK fp4 instances on weights not preshuffled launch only for model_dim and "
+        "inter_dim multiples of 256 (`ck._fp4_shape_unsupported`); legacy runs CK "
+        "there, which raises, or a tuned FlyDSL row, whose output is wrong (v2 "
+        "discards it): a legacy bug",
+    ),
+    Known(
+        "FHMoE on weights not preshuffled (5.158)",
+        frozenset({"fhmoe"}),
+        r"^ranking fhmoe\[not flydsl_mxfp4\]",
+        _unshuffled,
+        "the FlyDSL kernels read preshuffled weights; legacy runs the tuned FlyDSL row, "
+        "whose output is wrong (v2 discards it), and raises without one: a legacy bug",
     ),
     Known(
         "a16w4 interleaved gate/up on FlyDSL rows (5.8)",

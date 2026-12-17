@@ -65,6 +65,16 @@ def _swiglu_clamp_not_7(problem, limit):
     )
 
 
+def _flydsl_row_unshuffled(problem, limit):
+    from aiter import QuantType, dtypes
+
+    return (
+        problem.quant_type == QuantType.per_1x32
+        and problem.act_in.dtype == problem.w1.dtype == dtypes.fp4x2
+        and not problem.any_shuffled
+    )
+
+
 def _swiglu_limit_zero(problem, limit):
     return problem.activation.kind == "swiglu" and limit == 0
 
@@ -111,6 +121,15 @@ KNOWN = (
         "the problem has no clamp there (`moe_limits.activation_clamp`), so it runs as "
         "without the limit; legacy reads the value (it declines MXMOE for a SiTUv2 "
         "limit, and passes a g1u0 SiLU one to its kernels)",
+    ),
+    Intended(
+        "a tuned FlyDSL row for MXFP4 on weights not preshuffled (5.158)",
+        _flydsl_row_unshuffled,
+        "the per_1x32 FlyDSL kernels read preshuffled weights (their untuned "
+        "heuristics run only on them); legacy runs the row, warning that its output may "
+        "be wrong, which it is (checked against the torch reference); v2 discards it "
+        "and runs the default heuristics (CK, right on such weights for fp4 "
+        "activations), as legacy does an inline-sort row",
     ),
 )
 

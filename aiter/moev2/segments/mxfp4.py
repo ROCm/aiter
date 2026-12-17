@@ -249,8 +249,32 @@ TUNED_ROW_ACTIVATIONS = (
 
 def mxfp4_row_rejection(p, row) -> RowRejection | None:
     """The legacy `get_2stage_cfgs` checks, in its order, that discard a tuned row with
-    an Opus, FlyDSL or MXMOE kernel. (Its stage 2 checks are with `cktile.gemm2` and
-    `opus.gemm2`, its post-reduction check with the resolver.)"""
+    an Opus, FlyDSL or MXMOE kernel (`_legacy_row_rejection`), then one it lacks: a
+    FlyDSL row for fp4 activations on weights not preshuffled (5.158), but for an
+    inline-sort one, which legacy discards when it runs the call. (With other
+    activations the default heuristics are no better on such weights: 5.160.)"""
+    rejection = _legacy_row_rejection(p, row)
+    if rejection is not None:
+        return rejection
+    kn1, kn2 = _row_names(row)
+    if (
+        p.quant_type == QuantType.per_1x32
+        and p.act_in.dtype == p.w1.dtype == dtypes.fp4x2
+        and not p.any_shuffled
+        and (kn1.startswith("flydsl_") or kn2.startswith("flydsl_"))
+        and not _is_inline_sort_cfg(kn1, kn2)
+    ):
+        return RowRejection(
+            f"[fused_moe] discarding FlyDSL tuned config for {p.log_keys()}: its "
+            "kernels read preshuffled weights (is_shuffled=True); using default "
+            "heuristics"
+        )
+    return None
+
+
+def _legacy_row_rejection(p, row) -> RowRejection | None:
+    """The legacy checks of `mxfp4_row_rejection`. (Its stage 2 checks are with
+    `cktile.gemm2` and `opus.gemm2`, its post-reduction check with the resolver.)"""
     kn1, kn2 = _row_names(row)
     activation = p.activation.activation
     inline = _is_inline_sort_cfg(kn1, kn2)
