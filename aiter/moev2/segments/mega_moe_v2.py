@@ -32,7 +32,7 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec
-from .base import Cap, MemoryNeed, Params, Segment
+from .base import RUNTIME_CLAMPS, Cap, MemoryNeed, Params, Segment
 from .mxfp4 import mxfp4
 
 
@@ -299,6 +299,7 @@ class MegaMoEV2Segment(Segment):
             features=frozenset({"invalid_slots"}),
             shared=True,
             parallel=True,
+            clamps=RUNTIME_CLAMPS,
         ),
     )
     structure_params = frozenset(
