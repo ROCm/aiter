@@ -3578,21 +3578,30 @@ def gen_a8w8_mxfp8_co_instance(
         )
     if mode == 2:
         mode_code = f"""const int S = splitK < 1 ? 1 : splitK;
+    // S segments of whole K tile pairs: S * {2 * k.B_K} divides K. splitK is any int here (a caller reaches this launcher
+    // without the Python planner), so each check computes only what the ones before it bound: K / {2 * k.B_K} bounds S
+    // first, which keeps S * {2 * k.B_K} at most K.
+    AITER_CHECK(S <= K / {2 * k.B_K}, "{k.name}: splitK=", S, " exceeds K / {2 * k.B_K} = ", K / {2 * k.B_K}, " (K=", K, ")");
     AITER_CHECK(K % (S * {2 * k.B_K}) == 0, "{k.name}: K=", K, " is not a multiple of splitK * {2 * k.B_K} (splitK=", S, ")");
-    kargs.split_k = S;
-    const dim3 grid(tiles * S);
     const int padded_m = (M + {k.B_M} - 1) / {k.B_M} * {k.B_M}, padded_n = (N + {k.B_N} - 1) / {k.B_N} * {k.B_N};
     if (S > 1) {{
         AITER_CHECK(workspace.has_value(), "{k.name}: splitK > 1 requires a workspace");
         // splitk_reduce_kernel runs one row per grid.y block.
         AITER_CHECK((int64_t)batch * M <= 65535,
                     "{k.name}: split-K reduce requires batch * M <= 65535 (M=", M, " batch=", batch, ")");
-        // splitk_reduce_kernel reads the partials through one 32-bit buffer range.
-        AITER_CHECK((size_t)S * batch * padded_m * padded_n * 4 <= UINT32_MAX,
+        // splitk_reduce_kernel reads the fp32 partials [S][batch][padded_M][padded_N] through one 32-bit buffer
+        // range. One segment's elements are exact in 64 bits (batch * M <= 65535); the limit is divided by S
+        // instead of the size multiplied by it.
+        const uint64_t ws_segment = (uint64_t)batch * padded_m * padded_n;
+        AITER_CHECK(ws_segment <= UINT32_MAX / 4 / (uint64_t)S,
                     "{k.name}: split-K workspace of splitK=", S, " exceeds 4 GiB");
         kargs.ptr_ws = opus_validate_workspace(workspace.value(), XQ, AITER_DTYPE_fp32,
-                                               (size_t)S * batch * padded_m * padded_n, 256, "{k.name}");
-    }}"""
+                                               ws_segment * S, 256, "{k.name}");
+    }}
+    // One block per (tile, K segment). S > 1: the workspace limit above bounds S * tiles * {k.B_M} * {k.B_N} * 4 bytes,
+    // so tiles * S is below 2^16.
+    kargs.split_k = S;
+    const dim3 grid(tiles * S);"""
         reduce_code = """if (S > 1) {
         // fp32 partials [S][batch][padded_M][padded_N] -> Y.
         splitk_reduce_kernel<16, 64, __bf16, false, __bf16, true>

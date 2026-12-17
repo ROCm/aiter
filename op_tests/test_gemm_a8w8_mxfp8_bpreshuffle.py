@@ -28,7 +28,8 @@ gfx950 also checks the OPUS MXFP8 1x32 backends: every kid of a8w8_mxfp8
 (injected, not read from the production CSVs), outputs and operands of 4 GiB
 and more, K that is not a multiple of 256, overlapped last M / N tiles, any
 positive M / N / K through the plain API, the
-shapes the launchers must reject and the gemm_a8w8_mxfp8_opus API.
+shapes the launchers must reject, the split-K launchers called directly (a
+split_k the Python planner never passes) and the gemm_a8w8_mxfp8_opus API.
 
 Every OPUS regression case is labelled with the path it runs, read off a spy on
 the kid launchers, and the three are checked apart:
@@ -814,7 +815,7 @@ def check_opus_rejects():
         ),
         "nob kid on a ragged M": (xq, b, x_scale, w_scale, PLAIN, nob, 0),
         "split_k on a non-split-K kid": (xq, b, x_scale, w_scale, PLAIN, np_kid, 2),
-        "K not a multiple of split_k * 256": (xq, b, x_scale, w_scale, PLAIN, sk, 8),
+        "K not a multiple of split_k * 256": (xq, b, x_scale, w_scale, PLAIN, sk, 2),
         "bpreshuffle with B stored [K, N]": (
             a_nn,
             b_nn,
@@ -900,6 +901,129 @@ def check_opus_rejects():
         pass
     assert wide, f"short M on N={wide_n} accepted (tile rows past M wrap into C)"
     rows.append({"case": f"M=16 on N={wide_n}", "kid": np_kid, "rejected": wide})
+    return rows
+
+
+def opus_raw_launch(family, a, b, y, x_scale, w_scale, workspace, kid, split_k):
+    """A kid's launcher called directly, as a caller that skips the Python
+    planner reaches it: split_k and the workspace go in as given. Returns the
+    launcher's refusal, or None when it launched."""
+    from aiter.ops.opus import gemm_op_a8w8 as opus_mod
+
+    launch = getattr(opus_mod, OPUS_LAUNCHERS[family])
+    try:
+        launch(a[None], b[None], y[None], x_scale, w_scale, workspace, kid, split_k)
+        torch.cuda.synchronize()
+    except RuntimeError as e:
+        return str(e)
+    return None
+
+
+# split_k whose product with 256 leaves int32. Wrapped, 2^23 * 256 is INT32_MIN
+# and 2^24 * 256 is 0 (a K % 0 in the launcher); (2^24 + 1) * 256 is 256 and
+# (2^31 - 1) * 256 is -256, which both divide every K the split-K kids take.
+OPUS_SPLIT_K_PAST_INT32 = {
+    "2^23": 1 << 23,
+    "2^24": 1 << 24,
+    "2^24 + 1": (1 << 24) + 1,
+    "2^31 - 1": (1 << 31) - 1,
+}
+
+
+def check_opus_raw_split_k():
+    """split_k and the workspace as every split-K kid's launcher checks them,
+    both families, on direct calls: run_opus plans both (and would allocate
+    split_k segments of workspace before the launcher sees split_k).
+
+    - K / 256 segments, one K tile pair each and the most a K splits into, run.
+    - One segment more is refused, and so is a split_k whose product with 256
+      leaves int32: on split_k against K / 256, before anything multiplies by it.
+    - Then a split_k that does not divide K / 256, a missing workspace, and a
+      workspace of 4 GiB.
+    A refused call launches nothing: Y and the workspace, NaN before it, are
+    still NaN. The planner (a8w8_mxfp8_kid_runs) agrees on every split_k."""
+    from aiter.ops.opus.gemm_op_a8w8 import a8w8_mxfp8_kid_runs
+
+    over = "exceeds K / 256"
+    small = (16, 128)
+    # (case, (M, N, K), split_k, workspace segments (None: no workspace),
+    #  the launcher's refusal (None: it runs))
+    cases = [
+        ("K / 256 segments", (*small, k), k // 256, k // 256, None) for k in (256, 512)
+    ]
+    cases += [
+        ("one segment over K / 256", (*small, k), k // 256 + 1, 1, over)
+        for k in (256, 512)
+    ]
+    cases += [
+        (f"split_k = {name}", (*small, 256), split_k, 1, over)
+        for name, split_k in OPUS_SPLIT_K_PAST_INT32.items()
+    ]
+    cases += [
+        (
+            "split_k does not divide K / 256",
+            (*small, 768),
+            2,
+            2,
+            "is not a multiple of splitK * 256",
+        ),
+        ("no workspace", (*small, 512), 2, None, "requires a workspace"),
+        ("workspace of 4 GiB", (4096, 4096, 16384), 64, 1, "exceeds 4 GiB"),
+    ]
+    sk_kids = [
+        (family, kid, inst)
+        for family in (PLAIN, BPRESHUFFLE)
+        for kid, inst in sorted(opus_registry(family).items())
+        if inst.co_variant == "sk"
+    ]
+    assert {family for family, _, _ in sk_kids} == {PLAIN, BPRESHUFFLE}
+    rows = []
+    for case, (m, n, k), split_k, segments, refusal in cases:
+        inputs = {
+            family: opus_inputs(m, n, k, "NT", family)
+            for family in (PLAIN, BPRESHUFFLE)
+        }
+        for family, kid, inst in sk_kids:
+            what = f"{inst.name} M={m} N={n} K={k} split_k={split_k} ({case})"
+            xq, x_scale, wq, w_scale, a, b = inputs[family]
+            segment = (-(-m // inst.B_M) * inst.B_M) * (-(-n // inst.B_N) * inst.B_N)
+            y = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+            work = None
+            if segments is not None:
+                work = torch.full(
+                    (segments * segment,), float("nan"), dtype=torch.float32
+                )
+                runs = a8w8_mxfp8_kid_runs(inst, m, n, k, split_k)
+                assert runs == (refusal is None), f"{what}: planner says {runs}"
+            got = opus_raw_launch(family, a, b, y, x_scale, w_scale, work, kid, split_k)
+            if refusal is None:
+                assert got is None, f"{what} refused: {got}"
+                err = opus_err(xq, x_scale, wq, w_scale, y)
+                assert err == 0, f"{what}: err {err}"
+                continue
+            assert got is not None and refusal in got, f"{what} not refused: {got}"
+            written = [
+                name
+                for name, t in (("Y", y), ("workspace", work))
+                if t is not None and not bool(t.isnan().all())
+            ]
+            assert not written, f"{what}: refused, but {written} was written"
+        rows.append(
+            {
+                "case": case,
+                "M": m,
+                "N": n,
+                "K": k,
+                "split_k": split_k,
+                "workspace": "none" if segments is None else f"{segments} segment(s)",
+                "kids": len(sk_kids),
+                "launcher": (
+                    "runs, err 0"
+                    if refusal is None
+                    else f"refuses ({refusal}), nothing launched"
+                ),
+            }
+        )
     return rows
 
 
@@ -1595,6 +1719,9 @@ def main():
         check_opus_route_paths(),
     )
     summarize("OPUS MXFP8 1x32 rejects", check_opus_rejects())
+    summarize(
+        "OPUS MXFP8 1x32 split-K launchers called directly", check_opus_raw_split_k()
+    )
     summarize(
         "gemm_a8w8_mxfp8_opus",
         [
