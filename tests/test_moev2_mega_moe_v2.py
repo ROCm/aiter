@@ -823,6 +823,38 @@ def test_small_engine_binds_and_runs(streams, device, monkeypatch, shared):
     assert template.segment().mega is None
 
 
+def test_engine_prepares_shared_in_at_its_first_call(streams, device, monkeypatch):
+    """The first forward with shared_in prepares the instance for it, then loads its
+    kernels again inside it (the routes' launches run outside the instance: this load is
+    where its AOT warm-up builds the shared_in kernels); a forward without shared_in, or a
+    later one with it, does neither."""
+    monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
+    layer = _cpu_weights(4)
+    template = path.MegaMoEV2Template(
+        layer,
+        world_size=2,
+        model_dim=MODEL,
+        inter_dim=INTER,
+        experts=8,
+        topk=TOPK,
+        max_tokens_per_rank=16,
+    )
+    built = []
+    engine = _engine(template, built, world=2, rank=1)
+    (mega,) = built
+    engine.capture()
+    prepared = []
+    monkeypatch.setattr(
+        mega, "prepare_shared_in", lambda: prepared.append(mega.preloads)
+    )
+    streams.log = mega.log
+    x, wts, ids = _inputs(5)
+    step = eng.StepInfo(max_tokens_across_ranks=9)
+    for side in ({}, {"shared_in": _Shared(5)}, {"shared_in": _Shared(5)}):
+        engine.forward(x, ids, wts, weights=layer, step=step, side_inputs=side)
+    assert prepared == [1] and mega.preloads == 2
+
+
 def test_prepare_refuses_an_instance_unlike_the_plans(streams, device, monkeypatch):
     monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
     template = path.MegaMoEV2Template(

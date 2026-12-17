@@ -265,6 +265,7 @@ class MegaMoEV2Segment(Segment):
         self.rank = None if mega is None else mega.rank
         self.device = None
         self._preloaded = False
+        self._shared_in = False
         self._need = None
 
     @classmethod
@@ -341,12 +342,14 @@ class MegaMoEV2Segment(Segment):
             )
         self.rank, self.device = ctx.rank, device
         self._preloaded = False
+        self._shared_in = False
         self.mega = mega
 
     def release(self) -> None:
         if self.spec is not None:
             self.mega = None
             self._preloaded = False
+            self._shared_in = False
 
     def abort(self) -> None:
         # No collective here: drop a built instance, so that a prepare after a peer's
@@ -370,6 +373,19 @@ class MegaMoEV2Segment(Segment):
         )
 
     # `MegaMoEV2.forward`, in its order.
+
+    def prepare_shared_in(self) -> None:
+        """At the first call with `shared_in`: `MegaMoEV2.prepare_shared_in` (the routes'
+        workspace and the instance's state), then, on an instance whose kernels are
+        loaded, its shared_in kernels too (`preload_aot_bundles`, inside the instance:
+        the routes' launches run outside it, so this load is where the AOT warm-up
+        builds them)."""
+        if self._shared_in:
+            return
+        self.mega.prepare_shared_in()
+        self._shared_in = True
+        if self._preloaded:
+            self.mega.preload_aot_bundles()
 
     def route(self, run_tokens: int, max_tokens) -> tuple:
         """`(route, capacity)` of the call (`_route`)."""

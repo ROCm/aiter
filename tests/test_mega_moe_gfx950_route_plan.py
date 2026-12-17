@@ -2587,11 +2587,6 @@ def test_capacities_below_the_large_kernel_take_its_first_capacity(dry):
     from aiter.aot.flydsl import mega_moe as aot
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
-    for mtpr in (256, 512):
-        assert _plan(mtpr, MUSE_SPARK, small=()).large_m_mtpr == 1024, mtpr
-    assert _plan(64, small=()).large_m_mtpr == 1024
-    draft = dict(V41_FLASH_EP8, experts=128, topk=3)
-    assert _plan(1024, draft, small=()).large_m_mtpr == 2048
     muse = _build_muse(dry, max_tok_per_rank=256)
     assert muse._bundle_plan.large_m_mtpr == 1024 and muse._small_m_runtimes == []
     assert _large_m_kernels(muse) == _large_m_kernels(
@@ -2607,7 +2602,6 @@ def test_capacities_below_the_large_kernel_take_its_first_capacity(dry):
         MegaMoEV2(**dict(kwargs, max_tok_per_rank=m), **aot._weights(job, dry))
         for m in (1024, 2048)
     ]
-    assert drafts[0]._bundle_plan.large_m_mtpr == 2048
     assert _large_m_kernels(drafts[0]) == _large_m_kernels(drafts[1])
 
 

@@ -301,7 +301,10 @@ GEMM entries beneath their routed custom ops.
   `shared_in`), so `load_mega_moe` builds the shared_in kernel variants of
   an instance that takes them and only those: the new state is a new
   signature, replayed at the instance's next launch that misses, and an
-  instance never called with `shared_in` builds none.
+  instance never called with `shared_in` builds none. MoeEngine's
+  `mega_moe_v2` segment launches the routes outside the instance, so its
+  first call with `shared_in` loads the instance's kernels again
+  (`preload_aot_bundles`, inside it): that load is the launch that misses.
 - **Replay** (`call_replay.py`, in a process of its own): calls the wrapped
   function under `dry_run` on FakeTensors at every M the runtime may tell
   apart (0-16, powers of two and neighbours up to

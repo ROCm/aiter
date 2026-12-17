@@ -433,7 +433,7 @@ class GroupMajorPayloadArena:
 
 
 class FlyDSLDispatchGroupMajorOp:
-    """Own expert-major dispatch buffers and metadata for fused stage1."""
+    """Own expert-major dispatch buffers and metadata for the fused MegaMoE routes."""
 
     def __init__(
         self,
@@ -544,7 +544,7 @@ class FlyDSLDispatchGroupMajorOp:
             self.max_blocks, dtype=torch.int32, device=self._dev
         )
         self.num_valid = torch.zeros(2, dtype=torch.int32, device=self._dev)
-        # Fused dispatch writes the distinct receive count consumed by stage2.
+        # The dispatch accumulates the distinct receive count; the combine reads it.
         self.total_recv = torch.zeros(
             1, dtype=torch.int32, device=self._dev
         )  # local; kernel accumulates
@@ -1135,9 +1135,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
                     f"num_experts_per_rank * max_recv = {expected_rows}"
                 )
 
-    def _check_combine_inputs(
-        self, input, weights, indices, packed_recv_x, strict_input_dtype: bool = True
-    ):
+    def _check_combine_inputs(self, input, weights, indices, packed_recv_x):
         cfg = self.cfg
         self._check_tensor_device("input", input)
 
@@ -1145,18 +1143,16 @@ class FlyDSLDispatchCombineIntraNodeOp:
             raise ValueError(
                 f"combine input must be 2-D, got shape {tuple(input.shape)}"
             )
-        # The fused skip-stage1 path treats input as a placeholder.
-        if strict_input_dtype and input.dtype != cfg.combine_dtype:
+        if input.dtype != cfg.combine_dtype:
             raise ValueError(
                 f"combine input.dtype={input.dtype} != cfg.combine_dtype="
                 f"{cfg.combine_dtype}; buffers are sized for the pinned combine dtype"
             )
-        view_dtype = input.dtype if strict_input_dtype else cfg.combine_dtype
-        expected_hdim = _token_view_dim_for(view_dtype, cfg.hidden_dim)
+        expected_hdim = _token_view_dim_for(input.dtype, cfg.hidden_dim)
         if input.shape[1] != expected_hdim:
             raise ValueError(
                 f"combine input.shape[1]={input.shape[1]} != expected "
-                f"{expected_hdim} (hidden_dim={cfg.hidden_dim}, dtype={view_dtype})"
+                f"{expected_hdim} (hidden_dim={cfg.hidden_dim}, dtype={input.dtype})"
             )
         if input.shape[0] > cfg.max_recv:
             raise ValueError(
@@ -1420,9 +1416,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
         """Launch the combine."""
         cfg = self.cfg
         stream = torch.cuda.current_stream()
-        self._check_combine_inputs(
-            input, weights, indices, packed_recv_x, strict_input_dtype=True
-        )
+        self._check_combine_inputs(input, weights, indices, packed_recv_x)
 
         # fp8_direct_cast fires only when cfg asks AND launch dtype is bf16.
         fp8_dc = (

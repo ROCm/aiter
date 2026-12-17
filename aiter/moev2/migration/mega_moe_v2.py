@@ -3,9 +3,9 @@
 """Path `mega_moe_v2`: `MegaMoEV2.forward` (gfx950, EP).
 
 The plan is one segment, `mega_moe_v2`, over the instance: `forward` runs its steps in
-legacy's order (the call's fused route, the launch stream, then the route's runtime,
-with `shared_in` in its kernel), with the instance's own kernels. `claims`: a gfx950
-device; elsewhere the call stays legacy.
+legacy's order (the instance prepared for `shared_in`, the call's fused route, the
+launch stream, then the route's runtime, with `shared_in` in its kernel), with the
+instance's own kernels. `claims`: a gfx950 device; elsewhere the call stays legacy.
 
 `MegaMoEV2Template` serves the segment to `MoeEngine` with one instance and a caller's
 per-layer handling: the shared-expert route, then the layer's weights bound, then the
@@ -50,6 +50,8 @@ def _torch_stream(stream):
 def forward(segment: MegaMoEV2Segment, call):
     """`MegaMoEV2.forward` over the segment, in its order (`call`: the hook's arguments
     by name)."""
+    if call["shared_in"] is not None:
+        segment.prepare_shared_in()
     route = segment.route(int(call["x"].shape[0]), call["max_tokens"])
     return _forward_route(segment, route, call)
 
@@ -104,7 +106,9 @@ class MegaMoEV2Template(PlanSource):
     `fuse_shared_expert`). The result is a view of the route's output buffer, which the
     next forward overwrites (a new tensor where the large-input route adds `shared_in`).
     `capture()` loads the instance's kernels once (legacy's `preload_aot_bundles`, no
-    GPU dispatch) and compiles the shared route. The weight layout is the one the AOT
+    GPU dispatch) and compiles the shared route; the first forward with `shared_in`
+    prepares the instance for it (legacy's `prepare_shared_in`: not inside a graph
+    capture) and loads its shared_in kernels. The weight layout is the one the AOT
     replay shuffles to (`shuffle_weight_a16w4(16)`); `weight_layout()` does not name it
     yet (4.10). Weights with `bias1` or `bias2` are refused, and counts above
     `max_tokens_per_rank` are not served (`engine.supports`)."""

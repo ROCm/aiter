@@ -17,6 +17,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import mori.shmem as ms
 import torch
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.rocdl import cvt_pk_f32_fp8, ds_bpermute
@@ -3456,6 +3457,14 @@ def _wave_uniform_i64(addr):
     return (fx.Uint64(hi) << 32) | fx.Uint64(lo)
 
 
+def _f32_add(a, b):
+    """``a + b`` as one unpacked v_add_f32, spelled in asm so the compiler cannot pack it: a v_pk_add_f32 of the two
+    halves of one register pair reads a high dword into its low half (op_sel), which reads 0 in lanes 48-63 on gfx950
+    while another wave of the SIMD runs MFMA (ROCm/aiter#7818). The same IEEE add: the same bits."""
+    operands = [fx.Float32(v).ir_value() for v in (a, b)]
+    return fx.Float32(llvm.inline_asm(T.f32, operands, "v_add_f32 $0, $1, $2", "=v,v,v"))
+
+
 # fmt: off
 @aot_factory("mega_moe_large_m")
 @functools.cache
@@ -4025,7 +4034,8 @@ def compile_mega_moe_large_m(
                 else:
                     z = _c_bf16(words[c_k], c_valid[c_k]) * g
                 zz = z * z
-                sumsq[c_k] = sumsq[c_k] + ((zz[0] + zz[1]) + (zz[2] + zz[3]))
+                # The row's sum of squares adds lanes of one register pair: unpacked adds (_f32_add), same order.
+                sumsq[c_k] = _f32_add(sumsq[c_k], _f32_add(_f32_add(zz[0], zz[1]), _f32_add(zz[2], zz[3])))
         coefs = []
         for c_k in range_constexpr(C_TOPK):
             s = sumsq[c_k]
