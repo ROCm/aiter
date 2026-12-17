@@ -881,6 +881,17 @@ def test_cktile_stage1_split_k_error_at_k_batch_1(activation, bias):
     # k_batch == 1 keeps the BF16 workspace.
     assert workspace_one.dtype == torch.bfloat16
     ref = act_torch(_gate_up_torch(x, topk_ids, w1[2], b[0]), activation, INTER_DIM)
+    for name, out in (("default k_batch", a2), ("k_batch 1", a2_one)):
+        mismatch = checkAllclose(
+            ref.to(dtypes.fp32),
+            out.to(dtypes.fp32),
+            rtol=1e-2,
+            atol=1e-2,
+            tol_err_ratio=MAX_ERR_RATIO,
+            msg=f"{activation} bias={bias}, {name}: CK-Tile MXFP4 stage 1",
+        )
+        # checkAllclose logs and returns the mismatch ratio; it does not raise.
+        assert mismatch <= MAX_ERR_RATIO, f"{name}: {mismatch:.2%} outside rtol/atol"
     err, err_one = _rel(a2, ref), _rel(a2_one, ref)
     # The ratio alone passes two all-zero outputs (err == err_one == 1).
     assert err_one < 1e-2, f"k_batch=1: {err_one:.3e}"
