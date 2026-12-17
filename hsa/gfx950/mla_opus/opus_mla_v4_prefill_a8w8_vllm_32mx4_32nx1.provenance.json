@@ -1,8 +1,8 @@
 {
   "code_object": "hsa/gfx950/mla_opus/opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1.co",
   "arch": "gfx950",
-  "bytes": 59984,
-  "sha256": "5b07a1596ef396d11e19c19eb2f7a2fbe60b7754501a1a1b36e3ec3e60151e03",
+  "bytes": 95800,
+  "sha256": "cef43757ddd7af75e32475ae3e61794ec49f6b8700026e926c5c3a95e661e2c2",
   "build_command": "LLVM_BIN=/scratch/users/avirgoel/llvm-reg-pin/build/bin ARCH=gfx950 bash csrc/kernels/mla/opus/build_co.sh mla_v4_prefill_a8w8_vllm_32mx4_32nx1",
   "compiler": {
     "clang": "clang version 24.0.0git (https://github.com/yuyzhang512/llvm-project 583640bc544035fcc87177fee0410e0d87693919)",
@@ -39,24 +39,25 @@
   },
   "inputs_sha256": {
     "csrc/kernels/mla/opus/build_co.sh": "2d978267c0de5162ad2ea8ea67ec9f74ec045641c9e57f704b18ca5f3ec7142b",
-    "csrc/kernels/mla/opus/mla_prefill_kargs.h": "96c9f78f7d818e3ad19da69cd1e4a176e53accea6fe3e07b134eb17edd210fd7",
+    "csrc/kernels/mla/opus/mla_prefill_kargs.h": "548d3083de17aa007b0e83ab5cec01b2f44e1c723eaff2ecb60f9b484b8a4c27",
     "csrc/kernels/mla/opus/mla_prefill_split.h": "f23462e827a3dff4c63c76d9e620857244d686b1909e548be1b44c9113ac7adf",
-    "csrc/kernels/mla/opus/gfx950/mla_v4_prefill_traits.h": "0005805d98d276d7281798a7fe2d175aa3c99b228aefb95961404c17939684dd",
-    "csrc/kernels/mla/opus/gfx950/mla_v4_prefill_a8w8_vllm_32mx4_32nx1.hpp": "19e6ed34621dbbadd7b1f4e3e2475b9bcf8757c26c97446e3c3fafd5f072afcd",
-    "csrc/kernels/mla/opus/gfx950/mla_v4_prefill_a8w8_vllm_32mx4_32nx1.cu": "450ba03423e999cdd0b0e76c2fd48ad1f4f1a30f119a20851c0d3b285ae14624"
+    "csrc/kernels/mla/opus/gfx950/mla_v4_prefill_traits.h": "987a1405f5ebe1d527c41566508c30ecb36fd825a764879a66b52dce968c585f",
+    "csrc/kernels/mla/opus/gfx950/mla_mxfp8_epilogue.hpp": "20775af79c984c087cf4c42884e53c83b69d673f661a34fea6572ccc916fdc08",
+    "csrc/kernels/mla/opus/gfx950/mla_v4_prefill_a8w8_vllm_32mx4_32nx1.hpp": "4ed1c7fd0cc388d679506237f8f04adf0f1457e84c20f3c76823049c7e854594",
+    "csrc/kernels/mla/opus/gfx950/mla_v4_prefill_a8w8_vllm_32mx4_32nx1.cu": "f049fe4af066d60ec1a33c4b006c5a49d3b27e9916d3927a2f8b542b6da7eb61"
   },
   "elf_sections": {
     ".text": {
-      "bytes": 51200,
-      "sha256": "8d9d95951448466468b22994972bbb9c9ee99f5e6408bb7175d42a6c738902e3"
+      "bytes": 86080,
+      "sha256": "8f90cb16bfec55345a579fa94f4900b1d564ac93a91411ba0db4cd8385244d35"
     },
     ".rodata": {
-      "bytes": 128,
-      "sha256": "5919baa974bb8865b461bf2bceb50b2c4f78d705426e5f5b0b06cc94afa91a2b"
+      "bytes": 192,
+      "sha256": "34190fb78fcfcdb802cb03091444ecb0e583ffd7e585b4e24c72dbb23c7a01f0"
     },
     ".note": {
-      "bytes": 1044,
-      "sha256": "30783ea1120072b13932bff8dd5d0880c7f9dbf068e9eb34623efbd46353f1cb"
+      "bytes": 1516,
+      "sha256": "2706eddd4b1db114dd9333f940743fb60846912f9d93c76581042eb16cb6115e"
     }
   },
   "kernels": {
@@ -79,13 +80,22 @@
       "scratch_bytes": 0,
       "kernarg_bytes": 160,
       "occupancy_waves_per_simd": 1
+    },
+    "opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_mxfp8_kernel": {
+      "arch_vgprs": 228,
+      "agprs": 256,
+      "combined_vgpr_count": 484,
+      "sgpr_count": 82,
+      "lds_bytes": 111584,
+      "scratch_bytes": 0,
+      "kernarg_bytes": 176,
+      "occupancy_waves_per_simd": 1
     }
   },
   "gpu_evidence_equivalence": {
-    "superseded_co_sha256": "b61823c2651e2957ed9a47ca8600a9ab090e526b0014e3b9875c245b8f9238ab",
+    "superseded_co_sha256": "5b07a1596ef396d11e19c19eb2f7a2fbe60b7754501a1a1b36e3ec3e60151e03",
     "earlier_gpu_evidence_co_sha256": "48dbef95d3598db65db121d6d676321e7f754af00338719afe69618f8b7794bd",
     "text_changed": true,
-    "rodata_note_byte_identical_to_superseded": true,
-    "reason": "Only the no-sink softmax finalization changed (finite sink_log2 = m_row and an explicit 0 sink term instead of -inf through max/exp2 under -ffast-math). Same size (59,984 B), same VGPR/AGPR/SGPR/LDS/scratch/occupancy; .text differs, .rodata and .note are byte-identical to the superseded build. GPU verification of this exact .co: see the pkgverify-fix1 evidence."
+    "reason": "Adds the opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_mxfp8_kernel entry (fused inverse-RoPE + per-32 UE8M0 MXFP8 output, unsplit). The _kernel and _split_kernel entries keep the same VGPR/AGPR/SGPR/LDS/scratch/kernarg figures as the superseded build (231/256/69, 227/256/70, 0 scratch, occupancy 1); the code object grew from 59,984 B to 95,800 B. GPU verification of this exact .co: see the fused-mxfp8 pkgverify evidence."
   }
 }

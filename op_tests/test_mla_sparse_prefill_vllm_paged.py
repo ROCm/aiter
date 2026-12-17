@@ -642,6 +642,214 @@ def test_pa_sparse_prefill_fp8_opus_vllm_paged_stress_r2(case_name: str, splits:
     assert ok, f"{case_name} (splits={splits}) failed R2 stress gate: {metrics}"
 
 
+# ---------------------------------------------------------------------------
+# Fused inverse-RoPE + per-32 UE8M0 MXFP8 output (``out_mxfp8``)
+# ---------------------------------------------------------------------------
+#
+# Contract (vLLM ``rocm_inverse_rope_mxfp8_rows`` / AITER Triton MXFP8 epilogue): the attention output is rounded to
+# bf16, the trailing 64 columns of every head are inverse-GPT-J rotated by ``cos_sin_cache[positions[token]]``
+# (``out_even = even * cos + odd * sin``, ``out_odd = odd * cos - even * sin``), and every 32 contiguous columns get
+# one UE8M0 byte ``0 if amax / 448 < FLT_MIN else min(ceil(log2(amax / 448)) + 127, 254)`` and E4M3FN codes
+# ``RNE(x / 2^(byte - 127))``. Split-K merges fp32 partials first; only the merged output is rotated and quantized.
+
+_FLT_MIN = np.float32(1.1754943508222875e-38)
+
+
+def _mxfp8_epilogue_np(out_bf16_bits: np.ndarray, cos_sin: np.ndarray | None, positions: np.ndarray | None):
+    """Reference epilogue on a bf16 [N, H, 512] output -> (codes u8 [N, H * 512], scale bytes u8 [N, H * 16])."""
+    n, h, _ = out_bf16_bits.shape
+    x = bf16_bits_to_f32(out_bf16_bits).astype(np.float32)
+    if cos_sin is not None:
+        c = cos_sin[positions][:, None, :32]
+        s = cos_sin[positions][:, None, 32:]
+        even, odd = x[..., D_NOPE::2].copy(), x[..., D_NOPE + 1 :: 2].copy()
+        x = x.copy()
+        x[..., D_NOPE::2] = even * c + odd * s
+        x[..., D_NOPE + 1 :: 2] = odd * c - even * s
+    g = x.reshape(n, h, D // 32, 32)
+    amax = np.maximum(np.abs(g).max(axis=-1), _FLT_MIN).astype(np.float64)
+    e = np.clip(np.ceil(np.log2(amax / 448.0)) + 127, 0, 254).astype(np.int64)
+    dq = np.ldexp(1.0, e - 127)
+    codes = fp8_e4m3fn_encode(g.astype(np.float64) / dq[..., None])
+    return codes.reshape(n, h * D), e.astype(np.uint8).reshape(n, h * (D // 32))
+
+
+def _mxfp8_dequant_np(codes: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    n = codes.shape[0]
+    dq = np.ldexp(1.0, scale.astype(np.int64) - 127)
+    return (fp8_e4m3fn_decode(codes).reshape(n, -1, 32).astype(np.float64) * dq[..., None]).reshape(n, -1)
+
+
+def _rope_tables(n: int, seed: int = 3):
+    """Non-trivial rotary cos/sin [N, 64] and a shuffled int64 position per token."""
+    inv_freq = 1.0 / (10000.0 ** (np.arange(0, 64, 2, dtype=np.float64) / 64.0))
+    freqs = np.outer(np.arange(n, dtype=np.float64), inv_freq)
+    cs = np.concatenate([np.cos(freqs), np.sin(freqs)], axis=-1).astype(np.float32)
+    pos = np.random.default_rng(seed).permutation(n).astype(np.int64)
+    return cs, pos
+
+
+def _run_mxfp8_on_gpu(case: Case, splits: int, *, rope: bool = True, pos_dtype: str = "int64"):
+    """Runs the bf16 kernel and the fused MXFP8 kernel on the same inputs.
+
+    Returns (bf16 bits [N, H, 512], codes u8 [N, H * 512], scale u8 [N, H * 16], cos_sin, positions).
+    The MXFP8 output buffers are pre-filled with 0xA5 so unwritten bytes are caught.
+    """
+    torch = _require_gfx950()
+    from aiter.ops.mla_sparse_prefill import pa_sparse_prefill_fp8_opus_vllm_paged
+
+    sp = case.spec
+    q = torch.from_numpy(case.q_bf16.view(np.uint16)).view(torch.bfloat16).to("cuda")
+    comp = _view_cache_tensor(torch, case.comp_cache, sp.bs_pre)
+    swa = _view_cache_tensor(torch, case.swa_cache, sp.bs_ext)
+    tk_ri = torch.from_numpy(case.tk_ri).to("cuda")
+    tk_rp = torch.from_numpy(case.tk_rp).to("cuda")
+    swa_ri = torch.from_numpy(case.swa_ri).to("cuda")
+    swa_rp = torch.from_numpy(case.swa_rp).to("cuda")
+    sink = None if case.sink is None else torch.from_numpy(case.sink).to("cuda")
+    num_kv_splits = None if splits == AUTO_SPLITS else int(splits)
+    args = (q, comp, tk_ri, tk_rp, swa, swa_ri, swa_rp, sink, case.softmax_scale)
+
+    out = pa_sparse_prefill_fp8_opus_vllm_paged(*args, num_kv_splits=num_kv_splits)
+    torch.cuda.synchronize()
+    bits = out.cpu().view(torch.uint16).numpy()
+
+    n, h = sp.N, sp.H
+    data = torch.empty((n, h * D), dtype=torch.uint8, device="cuda").fill_(0xA5).view(torch.float8_e4m3fn)
+    scale = torch.empty((n, h * (D // 32)), dtype=torch.uint8, device="cuda").fill_(0xA5)
+    cs_np = pos_np = None
+    kw = {}
+    if rope:
+        cs_np, pos_np = _rope_tables(n)
+        pos = torch.from_numpy(pos_np).to("cuda")
+        kw = {
+            "positions": pos.to(torch.int32) if pos_dtype == "int32" else pos,
+            "cos_sin_cache": torch.from_numpy(cs_np).to("cuda"),
+        }
+    ret = pa_sparse_prefill_fp8_opus_vllm_paged(*args, num_kv_splits=num_kv_splits, out_mxfp8=(data, scale), **kw)
+    torch.cuda.synchronize()
+    assert ret.data_ptr() == data.data_ptr()
+    return bits, data.view(torch.uint8).cpu().numpy(), scale.cpu().numpy(), cs_np, pos_np
+
+
+def _check_fused_mxfp8(case: Case, bits, codes, scale, cs_np, pos_np, *, splits: int):
+    ref_codes, ref_scale = _mxfp8_epilogue_np(bits, cs_np, pos_np)
+    assert not np.any(scale == 0xFF), "E8M0 NaN scale byte written"
+    bad = np.abs(scale.astype(np.int64) - ref_scale.astype(np.int64))
+    assert bad.max() <= 1, f"scale byte differs by more than 1 from the bf16+epilogue reference: {bad.max()}"
+    exact = float((bad == 0).mean())
+    assert exact >= 0.99, f"scale exact-match rate {exact:.4f} < 0.99"
+    got = _mxfp8_dequant_np(codes, scale)
+    ref = _mxfp8_dequant_np(ref_codes, ref_scale)
+    nref = float(np.linalg.norm(ref))
+    if nref > 0.0:
+        rel_l2 = float(np.linalg.norm(got - ref) / nref)
+        cos = float((got * ref).sum() / (np.linalg.norm(got) * nref + 1e-30))
+        assert rel_l2 <= 0.02 and cos >= 0.9995, f"fused vs bf16+epilogue: rel_l2={rel_l2:.5f} cos={cos:.6f}"
+    else:
+        assert not got.any(), "reference is all zero but the fused output is not"
+    # Against the fp32 R1 oracle (independent quantization): the unfused MXFP8 tolerances.
+    sp = case.spec
+    rows = check_rows(sp)
+    # Normal-amplitude cases use the unrequantized R1 oracle; the extreme synthetic stress units diverge from R1 by
+    # intrinsic FP8-Q quantization (scale_hi cosine 0.978 against R1), so they use the mixed-precision R2 oracle.
+    r1 = reference_rows_r2(case, rows) if (sp.name, splits) in STRESS_R2_UNITS else reference_rows_r1(case, rows)
+    r1_bits = f32_to_bf16_bits(r1)
+    o_codes, o_scale = _mxfp8_epilogue_np(r1_bits, cs_np, None if pos_np is None else pos_np[rows])
+    oracle = _mxfp8_dequant_np(o_codes, o_scale)
+    got_rows = got[rows]
+    norm = float(np.linalg.norm(oracle))
+    if norm > 0.0:
+        rel = float(np.linalg.norm(got_rows - oracle) / norm)
+        cos = float((got_rows * oracle).sum() / (np.linalg.norm(got_rows) * norm + 1e-30))
+        assert rel <= 0.05 and cos >= 0.9985, f"fused vs R1 oracle: rel_l2={rel:.5f} cos={cos:.6f}"
+
+
+MXFP8_PARAMS = [
+    pytest.param(name, splits, id=f"{name}-s{splits}")
+    for name, splits in [
+        ("tp8_h16", 1),
+        ("tp8_h16", 4),
+        ("prefix_only_h32", 1),
+        ("prefix_only_h32", 4),
+        ("neg_logits", 1),
+        ("neg_logits", 4),
+        ("h24_nonpow2", 1),
+        ("h96_split", 1),
+        ("h96_split", 4),
+        ("dsv4_h128", 1),
+        ("dsv4_h128", 4),
+        ("no_sink", 1),
+        ("no_sink", 4),
+        ("empty_kv", 1),
+        ("empty_kv", 4),
+        ("scale_hi", 1),
+    ]
+]
+
+
+@pytest.mark.parametrize("case_name,splits", MXFP8_PARAMS)
+def test_pa_sparse_prefill_fp8_opus_vllm_paged_fused_mxfp8(case_name: str, splits: int):
+    _require_gfx950()
+    case = make_case(CASES[case_name])
+    _check_fused_mxfp8(case, *_run_mxfp8_on_gpu(case, splits), splits=splits)
+
+
+@pytest.mark.parametrize(
+    "case_name,splits,rope,pos_dtype",
+    [
+        pytest.param("tp8_h16", 4, True, "int32", id="tp8_h16-s4-int32-positions"),
+        pytest.param("h96_split", 4, True, "int32", id="h96_split-s4-int32-positions"),
+        pytest.param("tp8_h16", 1, False, "int64", id="tp8_h16-s1-quant-only"),
+        pytest.param("h96_split", 4, False, "int64", id="h96_split-s4-quant-only"),
+    ],
+)
+def test_pa_sparse_prefill_fp8_opus_vllm_paged_fused_mxfp8_variants(case_name, splits, rope, pos_dtype):
+    _require_gfx950()
+    case = make_case(CASES[case_name])
+    _check_fused_mxfp8(case, *_run_mxfp8_on_gpu(case, splits, rope=rope, pos_dtype=pos_dtype), splits=splits)
+
+
+def test_mxfp8_reference_exponent_zero_groups_keep_their_values():
+    """A nonzero group whose amax / 448 is below the smallest normal gets byte 0 (= 2^-127) and still decodes to
+    its values: the byte scales by 2^(byte - 127) exactly, with no clamp of the exponent to 1."""
+    x = np.zeros((1, 1, D), dtype=np.float32)
+    x[..., :32] = np.linspace(-1e-36, 1e-36, 32, dtype=np.float32)
+    bits = f32_to_bf16_bits(x)
+    codes, scale = _mxfp8_epilogue_np(bits, None, None)
+    assert scale[0, 0] == 0 and scale[0, 1] == 0  # both the tiny group and the all-zero group
+    got = _mxfp8_dequant_np(codes, scale)[0, :32]
+    ref = bf16_bits_to_f32(bits)[0, 0, :32].astype(np.float64)
+    assert np.abs(got - ref).max() <= 0.07 * np.abs(ref).max()
+
+
+
+def test_pa_sparse_prefill_fp8_opus_vllm_paged_fused_mxfp8_rejects_bad_arguments():
+    torch = _require_gfx950()
+    from aiter.ops.mla_sparse_prefill import pa_sparse_prefill_fp8_opus_vllm_paged
+
+    spec = CASES["tp8_h16"]
+    case = make_case(spec)
+    q = torch.from_numpy(case.q_bf16.view(np.uint16)).view(torch.bfloat16).to("cuda")
+    comp = _view_cache_tensor(torch, case.comp_cache, spec.bs_pre)
+    swa = _view_cache_tensor(torch, case.swa_cache, spec.bs_ext)
+    t = lambda a: torch.from_numpy(a).to("cuda")  # noqa: E731
+    args = (q, comp, t(case.tk_ri), t(case.tk_rp), swa, t(case.swa_ri), t(case.swa_rp), None, case.softmax_scale)
+    data = torch.empty((spec.N, spec.H * D), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    scale = torch.empty((spec.N, spec.H * (D // 32)), dtype=torch.uint8, device="cuda")
+    with pytest.raises(ValueError):  # bf16 out and the MXFP8 pair are mutually exclusive
+        pa_sparse_prefill_fp8_opus_vllm_paged(*args, out=torch.empty_like(q), out_mxfp8=(data, scale))
+    with pytest.raises(ValueError):  # positions without cos_sin_cache
+        pa_sparse_prefill_fp8_opus_vllm_paged(
+            *args, out_mxfp8=(data, scale), positions=torch.zeros(spec.N, dtype=torch.int64, device="cuda")
+        )
+    with pytest.raises(ValueError):  # rotary inputs without a MXFP8 output
+        pa_sparse_prefill_fp8_opus_vllm_paged(
+            *args, positions=torch.zeros(spec.N, dtype=torch.int64, device="cuda"),
+            cos_sin_cache=torch.zeros((spec.N, 64), dtype=torch.float32, device="cuda"),
+        )
+
+
 def _cli(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Verify pa_sparse_prefill_fp8_opus_vllm_paged.")
     ap.add_argument("--cpu-only", action="store_true", help="Run CPU layout/reference checks only.")

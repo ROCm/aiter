@@ -4,6 +4,7 @@
 #include "../mla_prefill_split.h"
 #include "mla_v4_prefill_traits.h"
 #include <bit>
+#include "mla_mxfp8_epilogue.hpp"
 
 using opus::operator""_I;
 
@@ -660,6 +661,17 @@ __device__ inline void opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_fwd(typename Tr
                          warp_id * T::Q_TILE_SIZE * T::D_HEAD_SIZE + (i.value * T::WARP_SIZE + lane_id) * 4);
             });
             if (g == 0 && h_block_start + head_rel < kargs.H) opus_mla_prefill_split_store_ml(split, row + head_rel, m_row, D_ACC(0.0f));
+        } else if constexpr (T::MXFP8_OUT) {
+            // Zero codes and zero (E8M0 0) scales, like the unfused flow on an all-zero bf16 tile.
+            const auto& mx = args.mxfp8;
+            unsigned char* data = reinterpret_cast<unsigned char*>(mx.out_data_ptr) + static_cast<int64_t>(tok) * mx.stride_data_n;
+            unsigned char* scl  = reinterpret_cast<unsigned char*>(mx.out_scale_ptr) + static_cast<int64_t>(tok) * mx.stride_scale_n;
+            static_for<T::Q_TILE_SIZE>([&](auto r) {
+                const int head = h_block_start + warp_id * T::Q_TILE_SIZE + r.value;
+                if (head < kargs.H) *reinterpret_cast<unsigned long long*>(data + static_cast<int64_t>(head) * T::D_HEAD_SIZE + lane_id * 8) = 0ull;
+            });
+            if (g == 0 && h_block_start + head_rel < kargs.H)
+                *reinterpret_cast<u32x4*>(scl + static_cast<int64_t>(h_block_start + head_rel) * (T::D_HEAD_SIZE / 32)) = u32x4{0u, 0u, 0u, 0u};
         } else {
             auto g_o = make_gmem(reinterpret_cast<D_OUT*>(kargs.out_ptr) + static_cast<int64_t>(tok) * kargs.stride_o_n
                                      + static_cast<int64_t>(h_block_start) * kargs.stride_o_h,
@@ -824,6 +836,54 @@ __device__ inline void opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_fwd(typename Tr
     static_for<NH - 1>([&](auto j) {
         os[j.value + 1] = lds_load<1, D_ACC>(xsm + X_OSC + (warp_id ^ (j.value + 1)) * T::WARP_SIZE * 4, lane_id * 4)[0];
     });
+    if constexpr (T::MXFP8_OUT) {
+        // Fused inverse-RoPE + per-32 UE8M0 MXFP8 output. Lane (head = l % 32, g = l / 32) of O tile (j, nt) holds, in
+        // element 4 b + r, column 8 b + 4 g + r of the 32-column group 128 w + 32 nt of head tile w ^ j. Columns 448..
+        // (RoPE) are wave 3, nt 2..3, and hold whole GPT-J pairs per lane. Each group is quantized from the bf16-rounded
+        // values; a permlane32 swap gives each half-wave 16 contiguous codes.
+        namespace epi = opus_mla_mxfp8_epilogue;
+        const auto& mx = args.mxfp8;
+        unsigned char* data = reinterpret_cast<unsigned char*>(mx.out_data_ptr) + static_cast<int64_t>(tok) * mx.stride_data_n;
+        unsigned char* scl  = reinterpret_cast<unsigned char*>(mx.out_scale_ptr) + static_cast<int64_t>(tok) * mx.stride_scale_n;
+        const float* cs = warp_id == 3 ? epi::rope_row(mx, tok) : nullptr;
+        static_for<NH>([&](auto j) {
+            const int head = h_block_start + (warp_id ^ j.value) * T::Q_TILE_SIZE + i32;
+            const bool head_ok = head < kargs.H;
+            unsigned sc_word = 0;
+            static_for<ND>([&](auto nt) {
+                constexpr int k = j.value * ND + nt.value;
+                const acc_t<T> v = pin_o<T, k>(o[k]) * os[j.value];
+                float x[ACC<T>];
+                static_for<ACC<T>>([&](auto r) { x[r.value] = epi::bf16_round(v[r.value]); });
+                if constexpr (nt.value >= 2) {
+                    if (cs != nullptr) {
+                        static_for<4>([&](auto b) {
+                            const int k0 = 16 * (nt.value - 2) + 4 * b.value + 2 * g;
+                            epi::inverse_rope_pair(x[4 * b.value + 0], x[4 * b.value + 1], cs[k0], cs[32 + k0]);
+                            epi::inverse_rope_pair(x[4 * b.value + 2], x[4 * b.value + 3], cs[k0 + 1], cs[32 + k0 + 1]);
+                        });
+                    }
+                }
+                float amax = 0.0f;
+                static_for<ACC<T>>([&](auto r) { amax = fmaxf(amax, fabsf(x[r.value])); });
+                amax = lane_swap_max32(amax);
+                const int e = epi::e8m0_exponent(amax);
+
+                sc_word |= static_cast<unsigned>(e) << (8 * nt.value);
+                u32_t q[4];
+                static_for<4>([&](auto b) {
+                    q[b.value] = epi::pack_fp8x4(x[4 * b.value + 0], x[4 * b.value + 1], x[4 * b.value + 2], x[4 * b.value + 3], e);
+                });
+                auto r0 = __builtin_amdgcn_permlane32_swap(q[0], q[2], false, true);
+                auto r1 = __builtin_amdgcn_permlane32_swap(q[1], q[3], false, true);
+                if (head_ok)
+                    *reinterpret_cast<u32x4*>(data + static_cast<int64_t>(head) * T::D_HEAD_SIZE + warp_id * ND * T::W_N + nt.value * T::W_N + 16 * g) =
+                        u32x4{r0[0], r0[1], r1[0], r1[1]};
+            });
+            if (g == 0 && head_ok)
+                *reinterpret_cast<unsigned*>(scl + static_cast<int64_t>(head) * (T::D_HEAD_SIZE / 32) + 4 * warp_id) = sc_word;
+        });
+    } else {
     auto g_o = make_gmem(reinterpret_cast<D_OUT*>(kargs.out_ptr) + static_cast<int64_t>(tok) * kargs.stride_o_n
                              + static_cast<int64_t>(h_block_start) * kargs.stride_o_h,
                          (kargs.H - h_block_start) * kargs.stride_o_h * sizeof(D_OUT));
@@ -857,4 +917,5 @@ __device__ inline void opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_fwd(typename Tr
             store<8>(g_o, out, (head0 + row) * kargs.stride_o_h + warp_id * ND * T::W_N + H * 64 + (lane_id % 8) * 8);
         });
     });
+    }
 }

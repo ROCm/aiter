@@ -214,3 +214,35 @@ static_assert(offsetof(opus_mla_v4_prefill_vllm_kargs, extend_block_stride_bytes
 static_assert(offsetof(opus_mla_v4_prefill_vllm_kargs, softmax_scale) == 120);
 static_assert(sizeof(opus_mla_prefill_split_kargs<opus_mla_v4_prefill_vllm_kargs>) == 160);
 static_assert(offsetof(opus_mla_prefill_split_kargs<opus_mla_v4_prefill_vllm_kargs>, split) == 128);
+
+// Optional fused inverse-RoPE + per-32 UE8M0 MXFP8 output of the vLLM direct-paged kernels (unsplit only).
+// Replaces the bf16 [N, H, 512] store: out_data is [N, H * 512] e4m3 and out_scale [N, H * 16] UE8M0 bytes, each
+// row `stride_*_n` bytes apart. A null pos_ptr / cs_ptr quantizes without rotating; otherwise the trailing 64
+// columns of every head get the inverse GPT-J rotation by cs_ptr[pos[token]] = [cos(32) | sin(32)].
+struct opus_mla_prefill_mxfp8_args
+{
+    void* __restrict__ out_data_ptr;
+    void* __restrict__ out_scale_ptr;
+    const void* __restrict__ pos_ptr;  // [N] int64 or int32, may be nullptr
+    const float* __restrict__ cs_ptr;  // [P, 64] fp32, may be nullptr
+    int stride_data_n;                 // bytes
+    int stride_scale_n;                // bytes
+    int stride_cs_pos;                 // fp32 elements
+    int pos_is_i64;                    // 1: int64 positions, 0: int32
+};
+
+template <class Kargs>
+struct opus_mla_prefill_mxfp8_kargs
+{
+    Kargs base;
+    opus_mla_prefill_mxfp8_args mxfp8;
+};
+
+template <class Kargs>
+__host__ __device__ inline const Kargs&
+opus_mla_prefill_base(const opus_mla_prefill_mxfp8_kargs<Kargs>& kargs)
+{ return kargs.base; }
+
+static_assert(sizeof(opus_mla_prefill_mxfp8_args) == 48);
+static_assert(sizeof(opus_mla_prefill_mxfp8_kargs<opus_mla_v4_prefill_vllm_kargs>) == 176);
+static_assert(offsetof(opus_mla_prefill_mxfp8_kargs<opus_mla_v4_prefill_vllm_kargs>, mxfp8) == 128);

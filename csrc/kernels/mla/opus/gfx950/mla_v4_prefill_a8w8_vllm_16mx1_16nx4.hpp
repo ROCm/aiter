@@ -11,6 +11,7 @@ __global__ void opus_mla_v4_prefill_a8w8_vllm_16mx1_16nx4_kernel(typename Traits
 #else
 #include "mla_global_load.hpp"
 #include <bit>
+#include "mla_mxfp8_epilogue.hpp"
 
 using opus::operator""_I;
 
@@ -671,12 +672,59 @@ __global__ __launch_bounds__(Traits::BLOCK_SIZE, 2) void opus_mla_v4_prefill_a8w
     D_ACC o_scale = (l_final > D_ACC(0.0f)) ? (alpha / l_final) : D_ACC(0.0f);
     scale_output_tile<T>(v_o, o_scale);
 
-    using D_OUT = typename T::D_OUT;
-    const int64_t o_gmem_offset = static_cast<int64_t>(q_token_idx) * kargs.stride_o_n + static_cast<int64_t>(h_block_start) * kargs.stride_o_h;
-    auto g_o = make_gmem(reinterpret_cast<D_OUT*>(kargs.out_ptr) + o_gmem_offset, (kargs.H - h_block_start) * kargs.stride_o_h * sizeof(D_OUT));
     int warp_id = __builtin_amdgcn_readfirstlane(thread_id_x() / T::WARP_SIZE);
-    auto u_o = make_layout_o<T>(warp_id, lane_id, kargs.stride_o_h);
-    auto v_o_out = cast<D_OUT>(v_o);
-    store<T::VEC_O>(g_o, v_o_out, u_o);
+    if constexpr (T::MXFP8_OUT) {
+        // Fused inverse-RoPE + per-32 UE8M0 MXFP8 output. Lane (head = l % 16, g = l / 16) of wave w holds, for tile
+        // en in [0, 8), the 4 consecutive columns 128 w + 16 en + 4 g + [0, 4) of its head; a 32-column group is the
+        // tile pair (2 grp, 2 grp + 1) over the 4 lane groups g. Columns 448.. (RoPE) are wave 3, tiles 4..7, and
+        // hold whole GPT-J pairs per lane.
+        namespace epi = opus_mla_mxfp8_epilogue;
+        const auto& mx = args.mxfp8;
+        const int head = lane_id % T::W_M;
+        const int g = lane_id / T::W_M;
+        float x[32];
+        static_for<32>([&](auto i) { x[i.value] = epi::bf16_round(v_o[i.value]); });
+        if (warp_id == 3) {
+            if (const float* cs = epi::rope_row(mx, q_token_idx)) {
+                static_for<4>([&](auto r) {
+                    const int k0 = 8 * r.value + 2 * g;
+                    epi::inverse_rope_pair(x[16 + 4 * r.value + 0], x[16 + 4 * r.value + 1], cs[k0], cs[32 + k0]);
+                    epi::inverse_rope_pair(x[16 + 4 * r.value + 2], x[16 + 4 * r.value + 3], cs[k0 + 1], cs[32 + k0 + 1]);
+                });
+            }
+        }
+        unsigned sc_word = 0;
+        const bool head_ok = h_block_start + head < kargs.H;
+        unsigned char* row_data = reinterpret_cast<unsigned char*>(mx.out_data_ptr)
+            + static_cast<int64_t>(q_token_idx) * mx.stride_data_n + static_cast<int64_t>(h_block_start + head) * T::D_HEAD_SIZE;
+        static_for<4>([&](auto grp) {
+            float amax = 0.0f;
+            static_for<8>([&](auto i) { amax = fmaxf(amax, fabsf(x[8 * grp.value + i.value])); });
+            amax = lane_reduce<16>(lane_reduce<32>(amax, [](float a, float b) { return fmaxf(a, b); }),
+                                   [](float a, float b) { return fmaxf(a, b); });
+            const int e = epi::e8m0_exponent(amax);
+
+            sc_word |= static_cast<unsigned>(e) << (8 * grp.value);
+            if (head_ok) {
+                const int col = 128 * warp_id + 32 * grp.value + 4 * g;
+                *reinterpret_cast<unsigned*>(row_data + col) = epi::pack_fp8x4(
+                    x[8 * grp.value + 0], x[8 * grp.value + 1], x[8 * grp.value + 2], x[8 * grp.value + 3], e);
+                *reinterpret_cast<unsigned*>(row_data + col + 16) = epi::pack_fp8x4(
+                    x[8 * grp.value + 4], x[8 * grp.value + 5], x[8 * grp.value + 6], x[8 * grp.value + 7], e);
+            }
+        });
+        if (g == 0 && head_ok) {
+            unsigned char* row_scale = reinterpret_cast<unsigned char*>(mx.out_scale_ptr)
+                + static_cast<int64_t>(q_token_idx) * mx.stride_scale_n + static_cast<int64_t>(h_block_start + head) * (T::D_HEAD_SIZE / 32);
+            *reinterpret_cast<unsigned*>(row_scale + 4 * warp_id) = sc_word;
+        }
+    } else {
+        using D_OUT = typename T::D_OUT;
+        const int64_t o_gmem_offset = static_cast<int64_t>(q_token_idx) * kargs.stride_o_n + static_cast<int64_t>(h_block_start) * kargs.stride_o_h;
+        auto g_o = make_gmem(reinterpret_cast<D_OUT*>(kargs.out_ptr) + o_gmem_offset, (kargs.H - h_block_start) * kargs.stride_o_h * sizeof(D_OUT));
+        auto u_o = make_layout_o<T>(warp_id, lane_id, kargs.stride_o_h);
+        auto v_o_out = cast<D_OUT>(v_o);
+        store<T::VEC_O>(g_o, v_o_out, u_o);
+    }
 }
 #endif

@@ -239,7 +239,8 @@ template <int Q_TILE_SIZE_  = 32,
           typename D_ROPE_  = bf16_t,
           typename D_OUT_   = bf16_t,
           bool SPLIT_       = false,
-          bool Q_PER_32_    = true>
+          bool Q_PER_32_    = true,
+          bool MXFP8_OUT_   = false>
 struct opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_traits
 {
     static constexpr int Q_TILE_SIZE  = Q_TILE_SIZE_;
@@ -247,10 +248,15 @@ struct opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_traits
     static constexpr int NUM_WARPS    = NUM_WARPS_;
     static constexpr bool SPLIT       = SPLIT_;
     static constexpr bool Q_PER_32    = Q_PER_32_; // false: one Q scale per 64 (as fused_deepseek_v4_mxfp8_quant_q_pack)
+    // Fused inverse-RoPE + per-32 UE8M0 MXFP8 output instead of the bf16 store (unsplit only).
+    static constexpr bool MXFP8_OUT   = MXFP8_OUT_;
+    static_assert(!(SPLIT_ && MXFP8_OUT_), "the fused MXFP8 output needs the unsplit kernel");
     using kargs_type =
         std::conditional_t<SPLIT_,
                            opus_mla_prefill_split_kargs<opus_mla_v4_prefill_vllm_kargs>,
-                           opus_mla_v4_prefill_vllm_kargs>;
+                           std::conditional_t<MXFP8_OUT_,
+                                              opus_mla_prefill_mxfp8_kargs<opus_mla_v4_prefill_vllm_kargs>,
+                                              opus_mla_v4_prefill_vllm_kargs>>;
 
     static constexpr int WARP_SIZE  = 64;
     static constexpr int BLOCK_SIZE = NUM_WARPS * WARP_SIZE;
@@ -405,14 +411,20 @@ template <int Q_TILE_SIZE_  = 16,
           typename D_NOPE_  = fp8_t,
           typename D_ROPE_  = bf16_t,
           typename D_OUT_   = bf16_t,
-          bool SPLIT_       = false>
+          bool SPLIT_       = false,
+          bool MXFP8_OUT_   = false>
 struct opus_mla_v4_prefill_a8w8_vllm_16mx1_16nx4_traits
     : opus_mla_v4_prefill_a8w8_16mx1_16nx4_traits<Q_TILE_SIZE_, KV_TILE_SIZE_, NUM_WARPS_, D_NOPE_, D_ROPE_, D_OUT_, SPLIT_>
 {
+    // Fused inverse-RoPE + per-32 UE8M0 MXFP8 output instead of the bf16 store (unsplit only).
+    static constexpr bool MXFP8_OUT = MXFP8_OUT_;
+    static_assert(!(SPLIT_ && MXFP8_OUT_), "the fused MXFP8 output needs the unsplit kernel");
     using kargs_type =
         std::conditional_t<SPLIT_,
                            opus_mla_prefill_split_kargs<opus_mla_v4_prefill_vllm_kargs>,
-                           opus_mla_v4_prefill_vllm_kargs>;
+                           std::conditional_t<MXFP8_OUT_,
+                                              opus_mla_prefill_mxfp8_kargs<opus_mla_v4_prefill_vllm_kargs>,
+                                              opus_mla_v4_prefill_vllm_kargs>>;
 };
 
 __host__ __device__ inline int ceil_div(int a, int b) { return (a + b - 1) / b; }
