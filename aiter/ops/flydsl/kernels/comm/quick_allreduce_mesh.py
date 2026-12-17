@@ -164,16 +164,30 @@ class _LazyPolled:
         self._finish()
 
 
+def mesh_stripe_width(block: int, world_size: int, knobs: MeshKnobs) -> int:
+    """Sectors per fanout stripe: as many as give every ``(peer, sector)`` of
+    the stripe its own quad, capped at 8 unless ``stripe=full``.
+
+    The stripes loop (``fanout_striped``), so a narrow block only takes more
+    passes over the rank-tile; at block 128 and TP8 it is 4 sectors a stripe
+    (28 of the 32 quads), three stripes for INT4's 9 sectors.
+    """
+    width = (int(block) // QUAD_LANES) // (int(world_size) - 1)
+    if knobs.stripe == "cap8":
+        width = min(8, width)
+    return width
+
+
 def mesh_fanout_quads(block: int, world_size: int, codec: str) -> tuple[int, int]:
     """``(quads the block has, quads the mesh fanout needs)`` at this geometry.
 
-    A rank-tile's sectors go out in stripes of up to 8, one quad per
-    ``(peer, sector)`` of a stripe, in a single pass. A block with fewer quads
-    than that would silently drop the sectors past the end.
+    The fanout covers a rank-tile in stripes of ``mesh_stripe_width`` sectors,
+    one quad per ``(peer, sector)`` of a stripe, as many stripes as it takes.
+    So it needs one quad per destination, for a one-sector stripe; any block
+    with that many builds, and a narrower one only runs more stripes.
     """
-    c = codecs_for_block(int(block))[codec]
-    stripes = [(b, min(8, c.n_sectors - b)) for b in range(0, c.n_sectors, 8)]
-    return int(block) // QUAD_LANES, max(int(world_size) * w for _, w in stripes)
+    codecs_for_block(int(block))[codec]  # validates block and codec
+    return int(block) // QUAD_LANES, int(world_size) - 1
 
 
 def mesh_lds_bytes(
@@ -293,29 +307,21 @@ def make_quick_allreduce_mesh_kernel(
     push_peers = [p for p in range(world_size) if p != self_rank]
     n_push = len(push_peers)
 
-    # One quad per (destination, sector) of a stripe, in a single pass -- unlike
-    # the ring, which loops rounds. A block narrower than the shipped 256 would
-    # run out of quads and silently drop the sectors past the end, so a fused
-    # build that lands there is rejected rather than built. (The plain path can
-    # still narrow ``stripe_width`` below; only fused derives its own block.)
-    if fusion != "none":
-        _, need_quads = mesh_fanout_quads(block, world_size, codec)
-        if quads_per_block < need_quads:
-            raise ValueError(
-                f"fused hidden={hidden} gives BLOCK={block} ({quads_per_block} "
-                f"quads), under the {need_quads} the {codec} fanout needs at "
-                f"world_size={world_size}; use a wider hidden or the ring schedule"
-            )
+    # A stripe needs one quad per destination; every block of BLOCK_ALIGN or
+    # more has that, so this only guards the predicate and the factory agreeing.
+    _, need_quads = mesh_fanout_quads(block, world_size, codec)
+    if quads_per_block < need_quads:
+        raise ValueError(
+            f"BLOCK={block} ({quads_per_block} quads) is under the {need_quads} "
+            f"the {codec} fanout needs at world_size={world_size}"
+        )
 
-    # A rank-tile's sectors, in stripes of up to 8, one quad per (destination,
-    # sector) of a stripe, in a single pass.
-    # ``stripe=full`` (Lamport tuning knob) lifts the cap of 8: any stripe
-    # width up to ``quads_per_block // n_push`` still gives every (destination,
-    # sector) of the stripe its own quad, so no sector is dropped or doubled;
-    # it only changes how many store instructions cover the rank-tile.
-    stripe_width = quads_per_block // n_push
-    if knobs.stripe == "cap8":
-        stripe_width = min(8, stripe_width)
+    # A rank-tile's sectors, in stripes of ``mesh_stripe_width`` sectors, one
+    # quad per (destination, sector) of a stripe, the stripes in turn: no
+    # sector is dropped or doubled at any width, which only changes how many
+    # store instructions cover the rank-tile. ``stripe=full`` (Lamport tuning
+    # knob) lifts the cap of 8.
+    stripe_width = mesh_stripe_width(block, world_size, knobs)
     stripes = fanout_stripes(c.n_sectors, stripe_width)
     # ``fanout`` knob: either quad order is a bijection of the stripe's
     # (destination, sector) pairs onto quads (see ``_fanout_nt``), so forcing

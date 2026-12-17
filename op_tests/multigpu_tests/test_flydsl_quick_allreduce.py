@@ -101,6 +101,9 @@ wire (SQNR),
 build pinned on every rung, and ``test_quick_allreduce_rmsnorm_wide_rows``, the
 default mesh build at the same 256-thread block where its row spans several
 ranks' reduce-scatter chunks (a geometry only the mesh has).
+``test_quick_allreduce_rmsnorm_mesh_narrow_block`` pins the TP8 mesh to a
+128-thread block, where the fanout covers a rank-tile in several stripes, on
+both handshakes, both inbox types and both super-tile paths.
 
 With ``--operation ar_rmsnorm``, bench times each fused schedule
 (``FlyQuickAllReduceRMSNorm`` as production builds it) against two sets of
@@ -2727,8 +2730,12 @@ def _run_rank_fused(
             # Build and JIT this width up front, so the checked call below is
             # never the one that compiles. It must cover every build the calls
             # below pick.
+            # MXFP4 cannot pad, so a width with no native geometry has no MXFP4
+            # build (production raises for it too); its rows are not graded on it.
+            native = getattr(eng, "_native_opts", None)
+            case_mxfp4 = mxfp4 and (native is None or bool(native(hidden)))
             eng.preload(hidden)
-            if mxfp4:
+            if case_mxfp4:
                 eng.preload(hidden, mxfp4=True)
             preloaded = set(eng._by_cfg)
 
@@ -2846,7 +2853,7 @@ def _run_rank_fused(
                     )
                 del ar_q, xq, rstd_q
 
-            if mxfp4:
+            if case_mxfp4:
                 out_q = torch.empty_like(out)
                 res_out_q = torch.empty_like(res_out)
                 res_in_q = residual
@@ -3724,6 +3731,69 @@ def test_quick_allreduce_rmsnorm_mesh_pinned_st_is_bit_exact(
     return _fused_summary(rows)
 
 
+#: The fused mesh pinned to a 128-thread block at TP8, where the fanout needs
+#: several stripes per rank-tile (32 quads for 7 destinations). ``(tokens,
+#: hidden)`` per super-tile: the block-128 row geometry of every width that has
+#: one, 8, 4, 2 and 1 rows a tile; the odd token counts leave a partial last
+#: tile. The host runs ST=1 while the tiles fit the grid, so the ST=8 cases are
+#: at least 1024 tiles of 8192 elements, four per workgroup of the 256 grid.
+_FUSED_NARROW_BLOCK = 128
+_FUSED_NARROW_BLOCK_CASES = {
+    1: ((512, 1024), (11, 1024), (1024, 2048), (512, 4096), (11, 4096), (2048, 8192)),
+    8: ((8192, 1024), (8195, 1024), (4096, 2048), (2048, 4096), (2051, 4096), (1024, 8192)),
+}
+#: ``(handshake, inbox_memory, super_tile)`` of the narrow-block mesh: both
+#: handshakes, both inbox types, both super-tile paths.
+_FUSED_NARROW_BLOCK_BUILDS = tuple(
+    itertools.product(("flag", "lamport"), ("uncached", "finegrained"), (1, 8))
+)
+
+
+@benchmark()
+def test_quick_allreduce_rmsnorm_mesh_narrow_block(
+    tp, tokens, hidden, handshake, inbox_memory, super_tile, wire
+):
+    """The fused mesh at ``_FUSED_NARROW_BLOCK`` threads, where the fanout
+    covers a rank-tile in several stripes.
+
+    *wire* ``"fp16"``: lossless, one live rank, ``residual_out`` bit-exact, so a
+    dropped or doubled sector is an inequality. ``"int4"``: every rank live,
+    SQNR floors and the same bits on every rank.
+    """
+    exact = wire == "fp16"
+    batch = _fused_batch(
+        (tp, "narrow-block", wire, handshake, inbox_memory, super_tile),
+        list(_FUSED_NARROW_BLOCK_CASES[super_tile]),
+        algorithm="mesh",
+        codecs=("fp16", "fp16") if exact else (None, None),
+        solo=exact,
+        engine_kw={
+            "block": _FUSED_NARROW_BLOCK,
+            "handshake": handshake,
+            "inbox_memory": inbox_memory,
+            **_pinned_st_kw(super_tile),
+        },
+    )
+    rows = batch[(tokens, hidden)]
+    fails = [
+        f"rank {r['rank']} ran {r['variant']}, not a b{_FUSED_NARROW_BLOCK} "
+        f"st{super_tile} build"
+        for r in rows
+        if f"_b{_FUSED_NARROW_BLOCK}_" not in r["variant"]
+        or f"_st{super_tile}_" not in r["variant"]
+    ]
+    if exact:
+        fails += _fused_exact_fails(rows, "the multi-stripe fanout lost a sector")
+    else:
+        fails += _fused_sqnr_fails(rows) + _fused_disagree_fails(rows)
+    _check(
+        f"tp{tp} {tokens}x{hidden} b{_FUSED_NARROW_BLOCK} {handshake} "
+        f"{inbox_memory} st{super_tile} {wire}",
+        fails,
+    )
+    return _fused_summary(rows)
+
+
 # The fused mesh on the Lamport handshake and a fine-grained inbox, which
 # re-arms a round late, one row per world size where that ships (gfx950/PCIe
 # TP4 and TP8): ``(tp, algorithm, super_tile)`` on a lossless wire, one live
@@ -4229,28 +4299,55 @@ def _padded_pick(hidden: int, world_size: int):
 
 
 def _host_mesh_fanout_quad_budget_gates_narrow_blocks() -> list[str]:
-    """The mesh needs a quad per (peer, sector) of a stripe, and the gate knows.
+    """The mesh fanout stores every (peer, sector) of a rank-tile exactly once
+    at every block, and the gate and the factory agree.
 
-    The row geometry is necessary but not sufficient: ``hidden=1024`` at TP8
-    gives a 128-thread block, which passes every row constraint and then has
-    too few quads for the fanout to issue in one pass. Before this predicate
-    existed the host advertised that width and the factory raised on it.
+    The stripes loop, so a block too narrow for one pass (128 threads at TP8:
+    32 quads for 7 peers) runs more stripes rather than dropping sectors.
+    Checked on the host by replaying ``fanout_stripes`` and ``fanout_quad``'s
+    quad-to-(destination, sector) map in plain integers.
     """
+    from aiter.ops.flydsl.allreduce_policy import MESH_CODECS, MeshKnobs
+    from aiter.ops.flydsl.kernels.comm.quick_allreduce_codec import codecs_for_block
     from aiter.ops.flydsl.kernels.comm.quick_allreduce_mesh import (
         make_quick_allreduce_mesh_kernel,
         mesh_fanout_fits,
+        mesh_stripe_width,
     )
+    from aiter.ops.flydsl.kernels.comm.transport import QUAD_LANES, fanout_stripes
 
     fails = []
-    if mesh_fanout_fits(128, 8, "int4"):
-        fails.append("mesh_fanout_fits(128, 8, 'int4') is True")
-    if not mesh_fanout_fits(256, 8, "int4"):
-        fails.append("mesh_fanout_fits(256, 8, 'int4') is False")
-    # The predicate and the factory must agree, or the gate lies again.
-    fails += _expect_raises(
-        "hidden=1024 tp=8 factory",
-        "quads",
-        lambda: make_quick_allreduce_mesh_kernel(
+    for world_size in SUPPORTED_WORLDS:
+        n_push = world_size - 1
+        for block in range(128, 1024 + 1, 128):
+            if not mesh_fanout_fits(block, world_size, "int4"):
+                fails.append(f"mesh_fanout_fits({block}, {world_size}) is False")
+            quads = block // QUAD_LANES
+            for codec in MESH_CODECS:
+                n_sectors = codecs_for_block(block)[codec].n_sectors
+                for stripe in ("cap8", "full"):
+                    width = mesh_stripe_width(
+                        block, world_size, MeshKnobs.parse(f"stripe={stripe}")
+                    )
+                    for sector_fastest in (True, False):
+                        seen = []
+                        for base, w in fanout_stripes(n_sectors, width):
+                            for q in range(min(quads, n_push * w)):
+                                if sector_fastest:
+                                    j, s = q % n_push, q // n_push
+                                else:
+                                    j, s = q // w, q % w
+                                seen.append((j, base + s))
+                        want = [(j, s) for j in range(n_push) for s in range(n_sectors)]
+                        if sorted(seen) != want or width * n_push > quads:
+                            fails.append(
+                                f"tp={world_size} block={block} {codec} "
+                                f"stripe={stripe} sector_fastest={sector_fastest}:"
+                                f" {len(seen)} stores for {len(want)} pairs"
+                            )
+    # The predicate and the factory must agree: hidden=1024 at TP8 is block 128.
+    try:
+        make_quick_allreduce_mesh_kernel(
             world_size=8,
             grid=64,
             inbox_memory="uncached",
@@ -4258,31 +4355,9 @@ def _host_mesh_fanout_quad_budget_gates_narrow_blocks() -> list[str]:
             rank=0,
             fusion="rmsnorm",
             hidden=1024,
-        ),
-    )
-    for world_size in SUPPORTED_WORLDS:
-        for block in range(128, 1024 + 1, 128):
-            fits = mesh_fanout_fits(block, world_size, "int4")
-            try:
-                make_quick_allreduce_mesh_kernel(
-                    world_size=world_size,
-                    grid=64,
-                    inbox_memory="uncached",
-                    codec="int4",
-                    rank=0,
-                    fusion="rmsnorm",
-                    hidden=block * 8,
-                )
-                built = True
-            except ValueError as exc:
-                if "quads" not in str(exc):
-                    continue  # LDS or another limit; not what this check is about
-                built = False
-            if built != fits:
-                fails.append(
-                    f"tp={world_size} block={block}: predicate says {fits}, "
-                    f"factory built={built}"
-                )
+        )
+    except ValueError as exc:
+        fails.append(f"hidden=1024 tp=8 factory raised: {exc}")
     return fails
 
 
@@ -4900,6 +4975,17 @@ def _verify_fused(tps, algos, extended: bool) -> None:
                 [c for c in _FUSED_MESH_ST_EXACT_CASES if c[0] in tps and mesh],
                 _FUSED_MESH_STS,
             )
+        ],
+    )
+    _summarize(
+        "flydsl quick allreduce rmsnorm mesh narrow block (multi-stripe fanout)",
+        [
+            test_quick_allreduce_rmsnorm_mesh_narrow_block(tp, *case, *build, wire)
+            for tp in tps
+            if tp == 8 and mesh
+            for wire in ("fp16", "int4")
+            for build in _FUSED_NARROW_BLOCK_BUILDS
+            for case in _FUSED_NARROW_BLOCK_CASES[build[2]]
         ],
     )
     _summarize(

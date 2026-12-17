@@ -326,6 +326,15 @@ MXFP4 build never pads, so it keeps the width's own geometry. On a padded
 low-latency rung that geometry is not 256 threads wide, so the MXFP4 build of
 that rung runs without the low-latency prefetch.
 
+Every block from 128 threads up builds at every TP, TP8 included. The mesh
+fanout stores one quad per (destination, sector) of a stripe and covers a
+rank-tile in as many stripes as it takes (`mesh_stripe_width`): at block 128
+and TP8 that is 4 sectors a stripe, three stripes for INT4's 9 sectors. A
+128-thread tile is 16 KiB, so a grid of 256 workgroups covers 4 MiB in one
+pass. That is why the TP8 xGMI ladders run block 128 only up to 4 MiB: past
+it the workgroups take a second tile, and the build is about 40 % slower than
+block 256.
+
 A split row (one token row over several workgroups, from a `split` rung of
 the one-shot ladder) joins its sum of squares through HBM:
 
