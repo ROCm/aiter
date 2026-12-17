@@ -192,6 +192,13 @@ def buf_scalar_load(t, index, cache_modifier=0):
     )
 
 
+def sload_i32(mem, index):
+    """The 32-bit word at dword *index* of a kernel tensor of any dtype, as an
+    Int32, through the scalar unit (``buf_scalar_load``); callers bitcast it.
+    *index* must be wave-uniform."""
+    return fx.Int32(buf_scalar_load(ptr_buf_tensor(mem, fx.Int32), index))
+
+
 # GTensor takes MLIR scalar types (``T.f32``); the buffer views take fx classes.
 _FX_ELEM = {
     "i8": fx.Int8,
@@ -339,6 +346,16 @@ def ptr_arg(t: torch.Tensor, dtype=None):
     if type_name == "FakeTensor" or "fake_tensor" in module_name:
         return flyc.from_c_void_p(dtype, 0)
     return flyc.from_c_void_p(dtype, t.data_ptr())
+
+
+def span_bytes(t: torch.Tensor, dims=None) -> int:
+    """Bytes from element 0 to the end of the last element reached along ``dims``
+    (every dim when None)."""
+    if t.numel() == 0:
+        return 0
+    if dims is None:
+        dims = range(t.dim())
+    return (sum((t.shape[d] - 1) * t.stride(d) for d in dims) + 1) * t.element_size()
 
 
 def _pop_leaked_contexts():
