@@ -109,12 +109,12 @@ for _path in (_REPO_ROOT, _HERE):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-import flydsl_collectives_bench as fab  # noqa: E402
-import torch  # noqa: E402
+import flydsl_collectives_bench as fab
+import torch
 
-import aiter  # noqa: E402
-from aiter import dtypes  # noqa: E402
-from aiter.dist.parallel_state import (  # noqa: E402
+import aiter
+from aiter import dtypes
+from aiter.dist.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
     ensure_model_parallel_initialized,
@@ -122,7 +122,7 @@ from aiter.dist.parallel_state import (  # noqa: E402
     init_distributed_environment,
     set_custom_all_reduce,
 )
-from aiter.dist.utils import (  # noqa: E402
+from aiter.dist.utils import (
     get_distributed_init_method,
     get_ip,
     get_open_port,
@@ -299,7 +299,13 @@ def _large_stacked(m, group, *, rank, tp, device):
         for i in range(LARGE_N)
         for r in range(tp)
     )
-    return dict(case="large", level="RAW", shape=(LARGE_N, seg), err=0.0, ok=ok)
+    return {
+        "case": "large",
+        "level": "RAW",
+        "shape": (LARGE_N, seg),
+        "err": 0.0,
+        "ok": ok,
+    }
 
 
 def _grid_cap(eng, m, group, *, level, rank, tp, device):
@@ -419,12 +425,12 @@ def _stress(eng, m, *, rank, tp, iters, rows, hidden, device, seed, log):
 
 
 def _verify_worker(*, rank, tp, init_method, cases):
+    import faulthandler
+    import sys
+
     import torch.distributed as dist
 
     from aiter.ops.flydsl import quick_rs_ag as m
-
-    import faulthandler
-    import sys
 
     faulthandler.enable()
     faulthandler.dump_traceback_later(
@@ -475,7 +481,7 @@ def _verify_worker(*, rank, tp, init_method, cases):
             except (ValueError, RuntimeError) as e:
                 ok = ("max_bytes" if rank == 0 else "peer ranks") in str(e)
             rows_out.append(
-                dict(case="refused", level="-", shape=(0, 0), err=0.0, ok=ok)
+                {"case": "refused", "level": "-", "shape": (0, 0), "err": 0.0, "ok": ok}
             )
         if "RAW" in cases["levels"] and cases["regular"]:
             eng = next(iter(engines.values()))
@@ -493,7 +499,13 @@ def _verify_worker(*, rank, tp, init_method, cases):
                 )
                 ok = _same_on_all_ranks(out) and torch.equal(out, want)
                 rows_out.append(
-                    dict(case="raw", level="RAW", shape=(rows, hidden), err=0.0, ok=ok)
+                    {
+                        "case": "raw",
+                        "level": "RAW",
+                        "shape": (rows, hidden),
+                        "err": 0.0,
+                        "ok": ok,
+                    }
                 )
                 # Stacked bytes.
                 sets = [
@@ -517,13 +529,13 @@ def _verify_worker(*, rank, tp, init_method, cases):
                 )
                 ok = _same_on_all_ranks(out) and torch.equal(out, want)
                 rows_out.append(
-                    dict(
-                        case="raw_stacked",
-                        level="RAW",
-                        shape=(rows, hidden),
-                        err=0.0,
-                        ok=ok,
-                    )
+                    {
+                        "case": "raw_stacked",
+                        "level": "RAW",
+                        "shape": (rows, hidden),
+                        "err": 0.0,
+                        "ok": ok,
+                    }
                 )
 
         stress_runs = engines.items() if cases["stress"] else ()
@@ -543,13 +555,13 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     log=_log,
                 )
                 rows_out.append(
-                    dict(
-                        case="stress",
-                        level=name,
-                        shape=(rows, hidden),
-                        err=float(bad),
-                        ok=bad == 0,
-                    )
+                    {
+                        "case": "stress",
+                        "level": name,
+                        "shape": (rows, hidden),
+                        "err": float(bad),
+                        "ok": bad == 0,
+                    }
                 )
         for name, eng in engines.items() if cases["regular"] else ():
             tol = TOLERANCE[name]
@@ -571,7 +583,13 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     err = _rel_l2(out, want)
                     ok = err <= tol
                 rows_out.append(
-                    dict(case="rs", level=name, shape=(rows, hidden), err=err, ok=ok)
+                    {
+                        "case": "rs",
+                        "level": name,
+                        "shape": (rows, hidden),
+                        "err": err,
+                        "ok": ok,
+                    }
                 )
 
                 # rs_int
@@ -581,13 +599,13 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     torch.cuda.synchronize()
                     want = sum(x.float() for x in xi)[lo:hi].to(torch.bfloat16)
                     rows_out.append(
-                        dict(
-                            case="rs_int",
-                            level=name,
-                            shape=(rows, hidden),
-                            err=0.0,
-                            ok=torch.equal(out, want),
-                        )
+                        {
+                            "case": "rs_int",
+                            "level": name,
+                            "shape": (rows, hidden),
+                            "err": 0.0,
+                            "ok": torch.equal(out, want),
+                        }
                     )
 
                 # ag
@@ -605,13 +623,13 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     err = _rel_l2(out, want)
                     ok = err <= tol
                 rows_out.append(
-                    dict(
-                        case="ag",
-                        level=name,
-                        shape=(rows, hidden),
-                        err=err,
-                        ok=ok and same,
-                    )
+                    {
+                        "case": "ag",
+                        "level": name,
+                        "shape": (rows, hidden),
+                        "err": err,
+                        "ok": ok and same,
+                    }
                 )
 
                 # stacked: n segments per rank, gathered segment-major.
@@ -641,13 +659,13 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     err = _rel_l2(out, want)
                     ok = err <= tol
                 rows_out.append(
-                    dict(
-                        case="stacked",
-                        level=name,
-                        shape=(rows, hidden),
-                        err=err,
-                        ok=ok and same,
-                    )
+                    {
+                        "case": "stacked",
+                        "level": name,
+                        "shape": (rows, hidden),
+                        "err": err,
+                        "ok": ok and same,
+                    }
                 )
 
                 # halo
@@ -666,13 +684,13 @@ def _verify_worker(*, rank, tp, init_method, cases):
                 else:
                     ok &= err <= tol
                 rows_out.append(
-                    dict(
-                        case="halo",
-                        level=name,
-                        shape=(rows, hidden),
-                        err=err,
-                        ok=bool(ok),
-                    )
+                    {
+                        "case": "halo",
+                        "level": name,
+                        "shape": (rows, hidden),
+                        "err": err,
+                        "ok": bool(ok),
+                    }
                 )
 
                 # nan
@@ -699,13 +717,13 @@ def _verify_worker(*, rank, tp, init_method, cases):
                         f"nan {name} {rows}x{hidden}: rs {ok_rs} ag {ok_ag} same {same} halo {halo_ok}"
                     )
                 rows_out.append(
-                    dict(
-                        case="nan",
-                        level=name,
-                        shape=(rows, hidden),
-                        err=max(err_rs, err_ag),
-                        ok=ok,
-                    )
+                    {
+                        "case": "nan",
+                        "level": name,
+                        "shape": (rows, hidden),
+                        "err": max(err_rs, err_ag),
+                        "ok": ok,
+                    }
                 )
 
                 # staged
@@ -726,9 +744,13 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     and torch.equal(ag_s, ag_plain)
                 )
                 rows_out.append(
-                    dict(
-                        case="staged", level=name, shape=(rows, hidden), err=0.0, ok=ok
-                    )
+                    {
+                        "case": "staged",
+                        "level": name,
+                        "shape": (rows, hidden),
+                        "err": 0.0,
+                        "ok": ok,
+                    }
                 )
 
             # seq: back to back, rank 0 late on every call.
@@ -781,7 +803,13 @@ def _verify_worker(*, rank, tp, init_method, cases):
                 ok = worst <= tol
             ok = ok and all(torch.equal(o, w) for o, w in raws)
             rows_out.append(
-                dict(case="seq", level=name, shape=(rows, hidden), err=worst, ok=ok)
+                {
+                    "case": "seq",
+                    "level": name,
+                    "shape": (rows, hidden),
+                    "err": worst,
+                    "ok": ok,
+                }
             )
 
             # gridcap: the same calls on one block, bit for bit.
@@ -935,19 +963,25 @@ def _bench_worker(
         thunks, outs, last = {}, {}, {}
         if op == "rs":
             o = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
-            thunks["rccl"] = lambda o=o: dist.reduce_scatter_tensor(o, full)
+            thunks["rccl"] = lambda o=o, full=full: dist.reduce_scatter_tensor(o, full)
             outs["rccl"] = o
             if ca is not None and ca.should_custom_rs(full, 0):
                 o = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
-                thunks["car"] = lambda o=o: ca.custom_reduce_scatter(full, o, 0)
+                thunks["car"] = lambda o=o, full=full: ca.custom_reduce_scatter(
+                    full, o, 0
+                )
                 outs["car"] = o
             for lv, eng in rsag.items():
                 o = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
-                thunks[f"fly_{lv}"] = lambda o=o, eng=eng: eng.reduce_scatter(full, o)
+                thunks[f"fly_{lv}"] = (
+                    lambda o=o, eng=eng, full=full: eng.reduce_scatter(full, o)
+                )
                 outs[f"fly_{lv}"] = o
         elif op == "ag":
             o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
-            thunks["rccl"] = lambda o=o: dist.all_gather_into_tensor(o, shard)
+            thunks["rccl"] = lambda o=o, shard=shard: dist.all_gather_into_tensor(
+                o, shard
+            )
             outs["rccl"] = o
             if ca is not None and ca.should_custom_ag(shard):
                 # custom_all_gather returns a new tensor each call; keep the last
@@ -955,11 +989,13 @@ def _bench_worker(
                 thunks["car"] = _car_ag(ca, shard, last)
             for lv, eng in rsag.items():
                 o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
-                thunks[f"fly_{lv}"] = lambda o=o, eng=eng: eng.all_gather(shard, o)
+                thunks[f"fly_{lv}"] = lambda o=o, eng=eng, shard=shard: eng.all_gather(
+                    shard, o
+                )
                 outs[f"fly_{lv}"] = o
             if raw_eng is not None:
                 o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
-                thunks["fly_RAW"] = lambda o=o: raw_eng.all_gather(
+                thunks["fly_RAW"] = lambda o=o, shard=shard: raw_eng.all_gather(
                     shard, o, level=m.RAW
                 )
                 outs["fly_RAW"] = o
@@ -967,7 +1003,7 @@ def _bench_worker(
             mid = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
             o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
 
-            def _rccl_pair(o=o, mid=mid):
+            def _rccl_pair(o=o, mid=mid, full=full):
                 dist.reduce_scatter_tensor(mid, full)
                 dist.all_gather_into_tensor(o, mid)
 
@@ -983,7 +1019,7 @@ def _bench_worker(
                 mid = torch.empty((s, hidden), dtype=torch.bfloat16, device=device)
                 o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
 
-                def _fly_pair(o=o, mid=mid, eng=eng):
+                def _fly_pair(o=o, mid=mid, eng=eng, full=full):
                     eng.reduce_scatter(full, mid)
                     eng.all_gather(mid, o)
 
@@ -991,7 +1027,9 @@ def _bench_worker(
                 outs[f"fly_{lv}"] = o
             for codec, eng in ar.items():
                 o = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
-                thunks[f"fly_ar_{codec}"] = lambda o=o, eng=eng: eng.allreduce(full, o)
+                thunks[f"fly_ar_{codec}"] = (
+                    lambda o=o, eng=eng, full=full: eng.allreduce(full, o)
+                )
                 outs[f"fly_ar_{codec}"] = o
 
         # ``graph_capture()`` is a collective when CustomAllreduce is built:
@@ -1009,7 +1047,7 @@ def _bench_worker(
         if eager:
             for name, e_us in _time_eager(thunks, gloo, rounds=rounds).items():
                 res[name]["eager_us"] = e_us
-        rows.append(dict(op=op, tokens=tokens, hidden=hidden, res=res))
+        rows.append({"op": op, "tokens": tokens, "hidden": hidden, "res": res})
         del graphs
     engines = list(rsag.values()) + list(ar.values())
     if raw_eng is not None and raw_eng not in engines:
@@ -1063,7 +1101,6 @@ def _bench_rows(per_rank, tp, gfx):
 
 def _bench(args, tps, link):
     from aiter.jit.utils.chip_info import get_gfx
-
     from aiter.ops.flydsl.quick_rs_ag import FlyQuickRsAg
 
     operations = args.operation or list(OPERATIONS)
@@ -1111,13 +1148,19 @@ def _bench(args, tps, link):
         args,
         link,
         [
-            "- rccl: `reduce_scatter_tensor` / `all_gather_into_tensor`; rs_ag "
-            "adds `fly_ar_<codec>`, the Lamport mesh all-reduce, as the lower bound",
-            "- car: aiter `CustomAllreduce` `custom_reduce_scatter` / "
-            "`custom_all_gather`, as production dispatch calls them; absent "
-            "where its size gates decline the payload",
-            "- `X vs rccl` is `rccl us / X us` (`X vs car` likewise): above 1.0 "
-            "the candidate is faster",
+            (
+                "- rccl: `reduce_scatter_tensor` / `all_gather_into_tensor`; rs_ag "
+                "adds `fly_ar_<codec>`, the Lamport mesh all-reduce, as the lower bound"
+            ),
+            (
+                "- car: aiter `CustomAllreduce` `custom_reduce_scatter` / "
+                "`custom_all_gather`, as production dispatch calls them; absent "
+                "where its size gates decline the payload"
+            ),
+            (
+                "- `X vs rccl` is `rccl us / X us` (`X vs car` likewise): above 1.0 "
+                "the candidate is faster"
+            ),
         ],
     )
     fab.write_outputs(args, "FlyQuickRsAg bench", header, tables, rows)
@@ -1158,13 +1201,13 @@ def _verify(args, tps):
             tp,
             _verify_worker,
             SPAWN_TIMEOUT_S,
-            cases=dict(
-                levels=args.level,
-                shapes=SHAPES,
-                regular=regular,
-                stress=(args.stress_iters or STRESS_ITERS) if stress else 0,
-                large=large,
-            ),
+            cases={
+                "levels": args.level,
+                "shapes": SHAPES,
+                "regular": regular,
+                "stress": (args.stress_iters or STRESS_ITERS) if stress else 0,
+                "large": large,
+            },
         )
         print(f"\n### tp={tp}\n")
         print("| case | level | rows/rank x hidden | worst rel L2 | ok (all ranks) |")

@@ -1162,7 +1162,7 @@ class FlyDSLQuickRsAg:
                 )
             else:
                 self.engine.compile(_rs_ag_compile_levels(lv, windows))
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             error = e
             logger.warning(
                 "%s: engine construction or warmup failed.", self._tag, exc_info=True

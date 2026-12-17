@@ -58,8 +58,8 @@ def test_accepted_blocks_push_only_polled_dwords(block, codec):
 )
 def test_supported_checks_world_arch_and_link(monkeypatch, world, arch, link, expect):
     """``supported`` is true only where the constructor accepts the platform."""
-    import aiter.jit.utils.chip_info as chip_info
     from aiter.dist.device_communicators.flydsl_backends import FlyDSLQuickRsAg
+    from aiter.jit.utils import chip_info
     from aiter.ops.flydsl import quick_rs_ag as F
 
     monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: arch)

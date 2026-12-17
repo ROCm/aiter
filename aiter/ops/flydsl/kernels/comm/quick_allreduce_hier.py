@@ -90,6 +90,16 @@ from ...allreduce_policy import (
     HIER_LOCAL_SCHEDULES,
     HIER_SUPER_TILES,
 )
+from .quick_allreduce_epilogue import QuickReducePlainEpilogue
+from .quick_allreduce_lamport import (
+    check_handshake,
+    lamport_offsets,
+    lamport_packets,
+    lamport_poll,
+    lamport_pushed,
+    lamport_rearm_modifier,
+    lamport_rearm_span,
+)
 from .shared_codec import (
     SCALE_CODEC_TAG,
     _clamp_fp16_overflow,
@@ -103,16 +113,6 @@ from .shared_codec import (
     lamport_safe_plane_words,
     scale_slot_of,
     thread_lane,
-)
-from .quick_allreduce_epilogue import QuickReducePlainEpilogue
-from .quick_allreduce_lamport import (
-    check_handshake,
-    lamport_offsets,
-    lamport_packets,
-    lamport_poll,
-    lamport_pushed,
-    lamport_rearm_modifier,
-    lamport_rearm_span,
 )
 from .transport import (
     _CM_SC1,
