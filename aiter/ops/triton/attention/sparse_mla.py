@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import math
+import os
 
 import torch
 import triton
@@ -788,8 +789,9 @@ def sparse_mla_fwd(
         qk_rope_head_dim: width of the appended rope. 0 means rope-free, and
             the QK contraction becomes a single dot over kv_lora_rank.
         kv_buffer: the KV pool, one of the formats in the table above.
-        kv_indptr: [C + 1] int32 prefix sum of per-query index counts.
-        kv_indices: flat int32 GLOBAL slot ids into the pool.
+        kv_indptr: [C + 1] int32 or int64 prefix sum of per-query index counts.
+        kv_indices: flat int32 or int64 GLOBAL slot ids into the pool.
+            Both index tensors must contain values that fit in int32.
         softmax_scale: the layer's softmax scale.
         kv_scale: f32 cache scale, shape per the table; the packed formats
             carry their own scales and take None.
@@ -845,6 +847,12 @@ def sparse_mla_fwd(
     Returns:
         (out, lse), out is
         [C, H, kv_lora_rank] bf16 (the latent V), lse is None unless return_lse.
+
+    Set AITER_SPARSE_MLA_PP=1 to enable gfx950 assembly for eligible FP8
+    H32/D512 inputs with at least 512 queries. For 1 to 512 queries, set
+    kv_splits to 1, 2, 4, 8, 16, or 32 to select the PP split count.
+    PP requires finite, strictly positive q_scale and kv_scale values.
+    Other inputs use the usual path.
     """
     if q.ndim != 3:
         raise ValueError(f"expected q=[C, H, d_qk], got {tuple(q.shape)}")
@@ -963,13 +971,44 @@ def sparse_mla_fwd(
         extra_indices = _as_int32_contiguous_1d(extra_indices)
         extra_indptr = _as_int32_contiguous_1d(extra_indptr)
     fp8_dots = _resolve_dot_precision(dot_precision, fmt, arch)
+    kv_indices = _as_int32_contiguous_1d(kv_indices)
+    kv_indptr = _as_int32_contiguous_1d(kv_indptr)
+    if (
+        arch == "gfx950"
+        and fmt == "fp8_scalar"
+        and q_is_fp8
+        and fp8_dots
+        and (num_heads, kv_lora_rank, qk_rope_head_dim) == (32, 512, 0)
+        and block_size == 1
+        and not skip_reduce
+        and not has_extra
+        and attn_sink is None
+        and inv_rope_positions is None
+        and inv_rope_cos_sin_cache is None
+        and out_mxfp8 is None
+        and os.environ.get("AITER_SPARSE_MLA_PP") == "1"
+    ):
+        from aiter.ops.asm.mla_pp import try_mla_pp
+
+        result = try_mla_pp(
+            q,
+            cache,
+            kv_indptr,
+            kv_indices,
+            q_scale,
+            scl,
+            out,
+            return_lse,
+            softmax_scale,
+            kv_splits=kv_splits,
+        )
+        if result is not None:
+            return result
     if not q_is_fp8:
         # q_scale describes an fp8 q's encoding. With bf16 q the kernel quantizes
         # per (query, head-block) tile when the dots are fp8, so a caller-supplied
         # scale has nothing to apply to; callers pass layer._q_scale regardless.
         q_scale = None
-    kv_indices = _as_int32_contiguous_1d(kv_indices)
-    kv_indptr = _as_int32_contiguous_1d(kv_indptr)
     has_sink = attn_sink is not None
     if has_sink:
         attn_sink = attn_sink.reshape(-1).to(torch.float32).contiguous()
