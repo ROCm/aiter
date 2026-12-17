@@ -4,7 +4,7 @@ aiter's exact two-stage custom all-reduce (cross_device_reduce_2stage): bf16 on 
 order, so the prefix is bit-exact with it; the AttnRes read takes the place of its second (all-gather) stage. The flag
 layout is in fused_attn_res_layout.py.
 
-  phase 1   reduce-scatter: this rank's 1/WORLD of the rows (M % WORLD == 0, a row is whole on one rank), summed in
+  phase 1   reduce-scatter: this rank's 1/WORLD of the rows (M padded up to a multiple of WORLD; a row is whole on one rank), summed in
             rank order, rounded to bf16, into its tmp buffer
   sync      per-workgroup end flags with every peer, then a grid barrier on this rank
   phase 2   AttnRes read per row: S comes straight from the tmp of the rank that owns the row, ps = prefix + S,
@@ -150,7 +150,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
     ODD = NSUM % 2 == 1
     EPS = float(eps)
     OUT_EPS = float(out_eps)
-    # the token count is a launch argument, so one build serves every M (M % WORLD == 0, checked by the host)
+    # the token count is a launch argument, so one build serves every M
     name = f"fused_ar_attnres_v{nvb}_g{NWG}_w{NWAVES}_r{RANK}"
     if WORLD_ != 8:
         name += f"_W{WORLD_}"
@@ -182,13 +182,17 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
     ):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
-        # sizes from the token count M (a launch argument): rows owned per rank, packs per rank's part, its first
-        # pack, phase-2 turns
+        # sizes from the token count M (a launch argument): the rows are split over the ranks as M padded up to a
+        # multiple of WORLD (MP_), MR_ rows each, so any M works; the up to WORLD - 1 padding rows are summed from
+        # whatever the input buffer holds past M and never read or written in phase 2. Packs per rank's part, its
+        # first pack, the packs of the real rows, phase-2 turns.
         M_ = fx.Int32(m_rows)
-        MR_ = M_ // fx.Int32(WORLD_)
+        MR_ = (M_ + fx.Int32(WORLD_ - 1)) // fx.Int32(WORLD_)
+        MP_ = MR_ * fx.Int32(WORLD_)
         PART_ = MR_ * fx.Int32(A_TOTAL)
         START_ = fx.Int32(RANK) * PART_
-        TURNS_ = (M_ + fx.Int32(NWG - 1)) // fx.Int32(NWG)
+        TOTAL_ = M_ * fx.Int32(A_TOTAL)
+        TURNS_ = (MP_ + fx.Int32(NWG - 1)) // fx.Int32(NWG)
         warp_id = tid // fx.Int32(TNUM)
         lane = tid % fx.Int32(TNUM)
         wave = tid // fx.Int32(WAVE)
@@ -260,8 +264,13 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                                     fx.Int32(1), fx.Int32(0)
                                 )
                             po = cq * CQ_CHL + (item - jo * CQ_CHL)
-                            okc = (jo < fx.Int32(WORLD_ - 1)) & (po < PART_)
                             owc = (fx.Int32(RANK + 1) + jo) % fx.Int32(WORLD_)
+                            # past the input's M rows (padding rows): nothing to copy
+                            okc = (
+                                (jo < fx.Int32(WORLD_ - 1))
+                                & (po < PART_)
+                                & (owc * PART_ + po < TOTAL_)
+                            )
                             gpc = okc.select(owc * PART_ + po, fx.Int32(0))
                             cgi.append((gpc, okc))
                             cvv.append(_ld16(cq_x, gpc))
@@ -355,7 +364,12 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                         _barrier()
                 idxw = START_ + bid * fx.Int32(TNUM) + lane + itw * fx.Int32(STRIDE_R)
                 livew = idxw < (START_ + PART_)
-                vw = _ld16(src_in, livew.select(idxw, START_))
+                if const_expr(CPQ):
+                    # this rank's own rows are read from the input, which ends at M rows: a padding pack reads pack
+                    # START_ instead (its sum is never used)
+                    vw = _ld16(src_in, (livew & (idxw < TOTAL_)).select(idxw, START_))
+                else:
+                    vw = _ld16(src_in, livew.select(idxw, START_))
                 for e in range_constexpr(4):
                     fx.ptr_store(vw[e], sh + fx.Int64(tid * fx.Int32(4) + fx.Int32(e)))
                 _lds_barrier()
@@ -405,7 +419,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
         def phys(l):
             """logical row (the walk order) -> physical row; identity when row_map is off"""
             if const_expr(ROW_MAP == 1):
-                return (l + fx.Int32(RANK) * MR_) % M_
+                return (l + fx.Int32(RANK) * MR_) % MP_
             if const_expr(ROW_MAP == 2):
                 return ((l + fx.Int32(RANK)) % fx.Int32(WORLD_)) * MR_ + l // fx.Int32(
                     WORLD_
@@ -549,6 +563,10 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
 
         def row_body(lrow, turn):
             row = phys(lrow)
+            if row < M_:  # a padding row (M_ <= row < MP_): nothing to read or write
+                row_body_real(row, turn)
+
+        def row_body_real(row, turn):
             rbase = row * fx.Int32(ROW_I32)
             bbase = row * fx.Int32(bank_stride_t)
             owner = row // MR_
@@ -634,7 +652,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
             p2_done = faddr(fx.Int32(P2D_OFF + GB * 2 + 1))
             turn = fx.Int32(0)
             row = bid
-            while row < M_:
+            while row < MP_:
                 p2_nx = fx.Int32(0)
                 if tid == fx.Int32(0):
                     p2_nx = fx.Int32(C.atomic_add_agent_one_as(p2_cnt, 1))
@@ -653,7 +671,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
             turn = fx.Int32(0)
             while turn < TURNS_:
                 row = bid + turn * fx.Int32(NWG)
-                if row < M_:
+                if row < MP_:
                     row_body(row, turn)
                 turn = turn + fx.Int32(1)
 

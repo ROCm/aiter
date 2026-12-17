@@ -174,10 +174,12 @@ class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
                 f"FlyQuickAllReduceAttnResPrefill: inp must be [M, H], got {tuple(inp.shape)}"
             )
         m, h = inp.shape
-        if m % self.world or h % 512 or inp.numel() > self.max_numel:
+        # the rows are split over the ranks as M padded up to a multiple of the world size: the input buffer holds those
+        mp = -(-m // self.world) * self.world
+        if h % 512 or mp * h > self.max_numel:
             raise ValueError(
-                f"FlyQuickAllReduceAttnResPrefill: M % {self.world} == 0, H % 512 == 0 and M * H <= {self.max_numel} needed, "
-                f"got M={m} H={h}"
+                f"FlyQuickAllReduceAttnResPrefill: H % 512 == 0 and M (padded to a multiple of {self.world}) * H <= "
+                f"{self.max_numel} needed, got M={m} H={h}"
             )
         bf16, f32 = torch.bfloat16, torch.float32
         for name, t, dtype, shape in (

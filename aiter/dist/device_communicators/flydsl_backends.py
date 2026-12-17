@@ -880,8 +880,7 @@ class FlyDSLAllReduceAttnRes:
         if self.disabled:
             return False
         if num_tokens > self._decode_max() and (
-            num_tokens % self.world_size
-            or hidden % 512
+            hidden % 512
             or num_tokens
             > fly_policy.fused_attn_res_max_tokens(hidden=hidden, **self._cell)
         ):

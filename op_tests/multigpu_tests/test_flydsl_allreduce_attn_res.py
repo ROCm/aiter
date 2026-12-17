@@ -43,6 +43,12 @@ POLICY_CASES = (
     ("after_moe", 4096, 8, False),
     ("after_attention", 4096, 8, False),
     ("after_moe", 4, 8, False),
+    # token counts that are not a multiple of the world size (padded inside the kernel)
+    ("after_attention", 65, 1, True),
+    ("after_attention", 1027, 8, True),
+    ("after_attention", 2049, 3, True),
+    ("after_moe", 2055, 8, True),
+    ("after_attention", 4001, 8, True),
 )
 
 
