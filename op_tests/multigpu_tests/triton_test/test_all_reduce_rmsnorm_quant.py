@@ -155,7 +155,7 @@ PT_CASES += [(t, h) for h in (2048, 6152, 16384) for t in (1, 64, (2 << 20) // h
 
 
 def _pt_inputs(tokens, hidden, seed, device, edge=False):
-    """The x of all ranks, the residual and a Gemma weight. Edge rows: 0 (scale 0),
+    """The x of all ranks, the residual and a Gemma weight. Edge rows: 0 (unit scale),
     large, tiny, and one that cancels to 0."""
     gen = torch.Generator(device=device).manual_seed(seed)
     shape = (tokens, hidden)
@@ -199,9 +199,8 @@ def _pt_wrong(outs, xs, res, w, quant, rank, ar, gemma=True):
         bad = int((outs[1] != h.bfloat16()).sum())
         if quant:
             amax = y.float().abs().amax(-1, keepdim=True)
-            if res.shape[1] in (32, 64, 128):  # the HIP group path floors the amax
-                amax = amax.clamp_min(1e-10)
             scale = amax / 448.0
+            scale = torch.where(scale == 0, 1.0, scale)
             y = (y.float() / scale).clamp(-448, 448).to(outs[0].dtype)
             bad += int((~torch.isclose(outs[2], scale, rtol=2**-7, atol=0)).sum())
         bits = torch.int8 if quant else torch.int16
@@ -248,7 +247,7 @@ def _per_token_worker(rank, init_method):
         for quant in (True, False):
             for tokens, hidden in PT_CASES:
                 check(f"tokens {tokens} hidden {hidden}", tokens, hidden, tokens, quant)
-            for h in (PT_HIDDEN, 32, 64, 128):  # 32 to 128: the HIP group path
+            for h in (PT_HIDDEN, 32, 64, 128):
                 check(
                     f"edge rows {h}", 16 if h == PT_HIDDEN else 256, h, 7, quant, True
                 )
