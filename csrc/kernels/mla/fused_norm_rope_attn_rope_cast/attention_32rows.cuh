@@ -2511,11 +2511,11 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
 
     auto compute_qk = [&](auto& s) {
         vector_t<float, 4> score[2]{};
-        // Two K operand slots overlap the next LDS read with the current MFMA.
-        // Each K operand has two data reads. The unpacked layout also issues
-        // a scale-byte read per operand. Partial waits count the younger slot.
+        // The T257-264 whole-row path issues one extra K operand ahead of MFMA.
+        // Only packed scales are shared by multiple K steps.
+        constexpr int KSlots = PackQkScales && PrefetchV == VPrefetch::LongRows ? 3 : 2;
         static_assert(!PackQkScales || (H64Schedule && WaveGroups == 1 && PVReuse == 1));
-        vector_t<fp8_t, 32> keys[2];
+        vector_t<fp8_t, 32> keys[KSlots];
         uint32_t scales[2];
         if constexpr(PackQkScales)
         {
@@ -2534,7 +2534,7 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
             });
         }
         auto load_k = [&](auto index) {
-            constexpr int i = int(index), slot = i % 2, step = i / 2, n = i % 2;
+            constexpr int i = int(index), slot = i % KSlots, step = i / 2, n = i % 2;
             const int row = n * 16 + lane_id % 16;
             static_for<2>([&](auto half) {
                 const int kd = step * 128 + (lane_id / 16) * 16 + int(half) * 64;
@@ -2572,33 +2572,29 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
             }
         };
         auto issue_qk = [&](auto index) {
-            constexpr int i = int(index), slot = i % 2, step = i / 2, n = i % 2;
+            constexpr int i = int(index), slot = i % KSlots, step = i / 2, n = i % 2;
             auto kw  = __builtin_bit_cast(vector_t<uint32_t, 8>, keys[slot]);
             auto qw  = __builtin_bit_cast(vector_t<uint32_t, 8>, v_q[step]);
             auto acc = score[n];
-            int ks   = scales[slot];
-            if constexpr(PackQkScales)
-                ks = (scales[n] >> (step * 8)) & 255u;
+            int ks = PackQkScales ? (scales[n] >> (step * 8)) & 255u : scales[slot];
             int qs = q_scales[step];
             asm volatile("v_mfma_scale_f32_16x16x128_f8f6f4 %0, %1, %2, %0, %3, %4"
                          : "+v"(acc)
                          : "v"(kw), "v"(qw), "v"(ks), "v"(qs));
             score[n] = acc;
         };
-        load_k(0_I);
-        load_k(1_I);
-        s_waitcnt_lgkmcnt(number < PackQkScales ? 2 : 3 > {});
-        __builtin_amdgcn_sched_barrier(0);
-        static_for<6>([&](auto i) {
-            issue_qk(i);
-            load_k(number<int(i) + 2>{});
-            s_waitcnt_lgkmcnt(number < PackQkScales ? 2 : 3 > {});
+        constexpr int reads = PackQkScales ? 2 : 3;
+        static_for<KSlots>([&](auto i) { load_k(i); });
+        static_for<8>([&](auto i) {
+            constexpr int left = 7 - int(i);
+            // Count only younger operands. Unpacked scales add one read per operand.
+            constexpr int wait = left < KSlots - 1 ? left : KSlots - 1;
+            s_waitcnt_lgkmcnt(number<wait * reads>{});
             __builtin_amdgcn_sched_barrier(0);
+            issue_qk(i);
+            if constexpr(int(i) + KSlots < 8)
+                load_k(number<int(i) + KSlots>{});
         });
-        issue_qk(6_I);
-        s_waitcnt_lgkmcnt(0_I);
-        __builtin_amdgcn_sched_barrier(0);
-        issue_qk(7_I);
         static_for<2>([&](auto n) {
             set_slice(s, score[int(n)], number<int(n) * 4>{}, number<int(n) * 4 + 4>{});
         });

@@ -84,7 +84,7 @@ __global__ __launch_bounds__(256, 1) void fused_norm_rope_attn_rope_cast_decode_
 #endif
 }
 
-template <int Splits>
+template <int Splits, bool ShortPlan = false>
 __global__ __launch_bounds__(128) void fused_norm_rope_attn_rope_cast_reduce_head_kernel(
     FusedNormRopeAttnRopeCastParams a, const int* planned_tiles = nullptr)
 {
@@ -98,6 +98,21 @@ __global__ __launch_bounds__(128) void fused_norm_rope_attn_rope_cast_reduce_hea
     const int local_head = head % 64;
     const int64_t stride = int64_t(a.H) * 516;
     const float* base = a.partial_ptr + int64_t(token) * Splits * stride + (head / 64) * 64 * 516;
+    // Each thread owns four consecutive channels. Launch the four partial
+    // reads before the statistics shuffles for the T257-264 planned tail.
+    auto load_partial = [&](int split) {
+        const int warp        = d / 128;
+        const int source_lane = local_head % 16 + (d % 16) / 4 * 16;
+        const int group       = (local_head / 16 + 4 - warp) % 4;
+        const int chunk       = group * 8 + (d % 128) / 16;
+        return *reinterpret_cast<const vector_t<float, Values>*>(
+            base + split * stride + chunk * 1024 + (warp * 64 + source_lane) * Values);
+    };
+    static_assert(!ShortPlan || Splits == 4);
+    vector_t<float, Values> partials[Splits];
+    if constexpr(ShortPlan)
+        static_for<Splits>([&](auto s) { partials[s.value] = load_partial(s.value); });
+
     const auto stats  = *reinterpret_cast<const vector_t<float, 4>*>(
         base + (lane < Splits ? lane : 0) * stride + 64 * 512 + local_head * 4);
     const float sum = lane < Splits ? stats[1] : 0.0f;
@@ -118,18 +133,9 @@ __global__ __launch_bounds__(128) void fused_norm_rope_attn_rope_cast_reduce_hea
     vector_t<float, Values> output{};
     static_for<Splits>([&](auto s) {
         const float w = __shfl(factor, s.value);
-        static_for<Values / 4>([&](auto v) {
-            const int col         = d + v.value * 4;
-            const int warp        = col / 128;
-            const int source_lane = local_head % 16 + (col % 16) / 4 * 16;
-            const int group       = (local_head / 16 + 4 - warp) % 4;
-            const int chunk       = group * 8 + (col % 128) / 16;
-            const auto x          = *reinterpret_cast<const vector_t<float, 4>*>(
-                base + s.value * stride + chunk * 1024 + (warp * 64 + source_lane) * 4);
-            static_for<4>([&](auto j) {
-                output[v.value * 4 + j.value] =
-                    __builtin_fmaf(x[j.value], w, output[v.value * 4 + j.value]);
-            });
+        const auto x = ShortPlan ? partials[s.value] : load_partial(s.value);
+        static_for<Values>([&](auto j) {
+            output[j.value] = __builtin_fmaf(x[j.value], w, output[j.value]);
         });
     });
     output = cast<float>(cast<dtypes::bf16>(output * reciprocal));
@@ -735,6 +741,15 @@ static hipError_t reduce_split_tail(const FusedNormRopeAttnRopeCastArgs& args,
         {
             fused_decode_wave_reduce<heads, Splits, false>
                 <<<dim3(tail.N, 4, 4), 64, 0, stream>>>(tail, plan);
+            return hipGetLastError();
+        }
+    }
+    if constexpr(Splits == 4)
+    {
+        if(plan && bulk == 256)
+        {
+            fused_norm_rope_attn_rope_cast_reduce_head_kernel<4, true>
+                <<<dim3(tail.N, heads), 128, 0, stream>>>(tail, plan);
             return hipGetLastError();
         }
     }
