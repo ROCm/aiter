@@ -1912,6 +1912,34 @@ def check_gpu_metadata_random(count, cus, seed=11):
     return ok
 
 
+def check_gpu_metadata_short():
+    # At caps just below 94 and 66 the host takes one fewer chunk on a shared
+    # worker than a plain integer fill. Check all records, including mergers.
+    cases = (
+        ([1370, 4492], 1, 63, 12),
+        ([2862, 365, 155, 763], 8, 64, 16),
+        ([1], 1, 33, 12),
+        ([45, 1, 1, 50], 8, 32, 0),
+    )
+    for chunks, q_len, workers, charge in cases:
+        ok, why = gpu_vs_host(
+            [n * 64 - 1 for n in chunks],
+            q_len,
+            4,
+            workers=workers,
+            item_pages=charge,
+            max_batch=8,
+            pad_zeros=4 - len(chunks),
+        )
+        if not ok:
+            print(f"FAIL short GPU metadata {chunks} q{q_len} W{workers}: {why}")
+            return False
+    print(
+        "PASS short GPU metadata: rounded caps, shared workers, padding, serial split"
+    )
+    return True
+
+
 def check_gpu_metadata_edges(cus):
     """Zero-length padding, num_requests, empty batch, block-table mode (kv_indptr[b] = 4 b
     row_stride, items shifted with it); tables only."""
@@ -3183,6 +3211,7 @@ def run_head_major(args):
                     30 if args.quick else args.random_metadata, cus
                 )
             )
+            results.append(check_gpu_metadata_short())
             results.append(check_gpu_metadata_edges(cus))
             results.append(check_gpu_metadata_drop(cus, 10 if args.quick else 40))
         if not HM_KERNELS:

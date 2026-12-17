@@ -35,7 +35,8 @@
 //   feasible, mid + 1e-9 < K* - ulp(K*) -> infeasible (the greedy is monotone), and the <= 3 doubles
 //   in between are evaluated with the exact fp64 fill (slow path, only when the walk hits one). The
 //   final cap's per-request state (worker and first take) comes from the stored lane scan; every item
-//   is then emitted in parallel.
+//   is then emitted in parallel. With at most four input slots a single wave can search all
+//   candidates at once for the usual worker counts and charges; see small_plan below.
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -45,6 +46,7 @@ namespace pa_decode_bf16_ps_meta {
 
 constexpr int kThreads = 256, kWave = 32, kWaves = kThreads / kWave;
 constexpr int kMaxBatch = 1024, kMaxWorkers = 1024, kMaxItems = kMaxBatch + kMaxWorkers;
+constexpr int kSmallBatch = 4; // one thread's four lengths
 constexpr int kMaxCand    = 64; // candidate caps per pass (one lane each)
 constexpr int kMaxMembers = 4;  // zone enumeration bound of the reference fp64 search
 constexpr uint32_t kStateBytes = 64 * 1024; // LDS for per-lane scan states (else the chosen lane reruns)
@@ -751,6 +753,146 @@ __device__ inline int32_t window_first(int32_t len, int32_t q_len, int32_t windo
     return window_left < 0 ? 0 : max(0, len - q_len - window_left) / 64;
 }
 
+struct PlanSize
+{
+    int32_t items, splits, groups;
+    bool balanced;
+};
+__device__ inline void write_schedule(const int32_t* lens, const Args& a, const Shared& sh,
+                                      int32_t Wp, int32_t nreq, bool any_dropped, int32_t dropped,
+                                      int32_t first_dropped, PlanSize plan, uint64_t t_start);
+
+// Each worker has at most one piece of each request. For a short list,
+// accumulate its item offsets directly instead of scanning the whole CTA
+// and then looking up the request of each item.
+__device__ inline bool small_plan(Shared& sh, uint32_t* states, const Aiter& ai, int32_t B,
+                                  int32_t W, int32_t c, PlanSize& plan)
+{
+    const int32_t w    = threadIdx.x;
+    const int32_t k_lo = ai.avg + (ai.rem != 0);
+    bool balanced      = false;
+    if(B > 1 && c > 0)
+    {
+        // W >= 32, B <= 4, c <= 16: K* - k_lo <= c + c*(B-1)/W + 1 < 32.
+        // Each request has < 2^21 chunks, so K + max request + c < 2^22.
+        if(w < kWave)
+        {
+            const int32_t k   = k_lo + w;
+            const auto fill   = scan_int_fast<float>(k, c, B, sh.fb, W, states + w * B);
+            const uint32_t ok = __ballot(fill.w < W);
+            if(w == __ffs(ok) - 1)
+            {
+                sh.kstar        = k;
+                sh.state_row    = w;
+                sh.max_cost_bal = fill.max_cost;
+
+                // Only the predecessor of theta(k) can round up for a fresh worker
+                // but down for a shared one. Below it even the widest spacing
+                // (below k) rounds down, so the infeasible k-1 bounds the fill.
+                // At k <= c+1 no worker can take a second request.
+                const uint64_t prev = theta_bits(double(k)) - 1;
+                if(k > c + 1 && dadd(dfrom(prev), kEps) == double(k))
+                {
+                    // Replay with prev assumed feasible. Until the walk visits
+                    // prev every decision is exact; if it visits and prev fails,
+                    // the real walk must finish in the regular integer interval.
+                    const double lo = ddiv(double(sh.ip[B]), double(W));
+                    const double hi = dadd(dadd(lo, double(c * B)), 2.0);
+                    if(walk2(dbits(lo), dbits(hi), prev, prev, nullptr).hi == prev)
+                    {
+                        sh.flags         = 1;
+                        const int32_t vt = member_vt(double(k), dfrom(prev));
+                        const auto alt = scan_lane<float>(k, vt, c, B, sh.fb, W, states + kWave * B);
+                        if(alt.w < W)
+                        {
+                            sh.flags        = 3;
+                            sh.state_row    = kWave;
+                            sh.max_cost_bal = alt.max_cost;
+                        }
+                    }
+                }
+            }
+        }
+        const int32_t lo = ai.start(w), hi = ai.start(w + 1);
+        int32_t cost = hi - lo;
+        for(int32_t b = 1; b < B; ++b)
+            cost += lo < sh.ip[b] && sh.ip[b] < hi ? c : 0;
+        __syncthreads();
+        if(!sh.kstar)
+            return false;
+        balanced = __syncthreads_or(w < W && cost > sh.max_cost_bal);
+    }
+    if(w == 0)
+    {
+        // With one request the serial split already attains ceil(P / W).
+        if(B == 1 && c > 0)
+            sh.kstar = k_lo;
+        sh.stamps[1] = sh.stamps[2] = stamp();
+    }
+    const int32_t k    = balanced ? sh.kstar : k_lo;
+    const uint32_t* st = balanced ? states + sh.state_row * B : nullptr;
+    int32_t items = 0, splits = 0, groups = 0;
+    int32_t wi = 0, owned = 0, last_worker = -1;
+    for(int32_t b = 0; b < B; ++b)
+    {
+        const uint32_t s = balanced ? st[b] : 0;
+        int32_t w0 = 0, np = min(sh.blocks[b], W);
+        if(balanced)
+        {
+            w0 = int32_t(s >> kTBits);
+            const int32_t left = sh.blocks[b] - int32_t(s & ((1u << kTBits) - 1));
+            np = 1 + (left + k - 1) / k;
+        }
+        else if(B > 1)
+        {
+            w0 = ai.worker_of(sh.ip[b]);
+            np = ai.worker_of(sh.ip[b + 1] - 1) - w0 + 1;
+        }
+        const int32_t j = w - w0;
+        wi += min(max(j, 0), np);
+        if(j >= 0 && j < np)
+        {
+            const auto p = balanced ? piece_balanced(s, sh.blocks[b], k, j)
+                                    : piece_aiter(ai, w0, sh.ip[b], sh.ip[b + 1], j);
+            sh.item_req[items + j] = b;
+            sh.pstart[items + j]   = p.start;
+            sh.pend[items + j]     = p.end;
+            ++owned;
+        }
+        if(w == 0)
+        {
+            sh.item_base[b]  = items;
+            sh.pieces[b]     = np;
+            sh.group[b]      = np == 1 ? -1 : groups;
+            sh.split_base[b] = splits;
+            // Only a worker's final piece can merge. The next request
+            // displaces the previous merger if it shares that worker.
+            if(b && w0 == last_worker)
+                --sh.mergers[b - 1];
+            sh.mergers[b] = np;
+            last_worker   = w0 + np - 1;
+        }
+        items += np;
+        splits += np > 1 ? np : 0;
+        groups += np > 1;
+    }
+    sh.wi[w] = wi;
+    if(w == 0)
+    {
+        sh.wi[kThreads] = items;
+        sh.stamps[3] = sh.stamps[4] = stamp();
+    }
+    owned = warp_max(owned);
+    if(w % kWave == 0)
+        atomicMax(&sh.max_items, owned);
+    __syncthreads();
+    if(w == 0)
+        sh.stamps[5] = stamp();
+    plan = {items, splits, groups, balanced};
+    return true;
+}
+
+template <bool SmallBatch>
 __global__ void __launch_bounds__(kThreads) meta_kernel(const int32_t* __restrict__ lens, Args a)
 {
     extern __shared__ __align__(16) uint8_t lds_raw[];
@@ -835,6 +977,42 @@ __global__ void __launch_bounds__(kThreads) meta_kernel(const int32_t* __restric
         ln4 += n4[k];
         lk += keep[k];
         mxn = max(mxn, n[k]);
+    }
+    // At most four valid lengths are already in thread 0. Avoid a 256-thread
+    // prefix sum in the common case. Drops still use the general compaction.
+    if(SmallBatch && B <= kSmallBatch && !any_dropped && Wp <= kThreads && W >= kWave && c <= 16 &&
+       B + W - 1 <= a.cap_items)
+    {
+        if(tid == 0)
+        {
+            int32_t e = 0, e4 = 0;
+            for(int32_t b = 0; b < B; ++b)
+            {
+                sh.ip[b]  = e;
+                sh.ip4[b] = a.row_stride ? C4 * b * a.row_stride : e4;
+                e += n[b];
+                e4 += n4[b];
+            }
+            sh.ip[B]  = e;
+            sh.ip4[B] = a.row_stride ? C4 * B * a.row_stride : e4;
+            sh.status = bad ? kBadArgs : kOk;
+            sh.kstar = sh.flags = sh.max_items = 0;
+            sh.stamps[0] = stamp();
+        }
+        __syncthreads();
+        if(sh.status != kOk)
+        {
+            empty_schedule(a, Wp, sh.status);
+            return;
+        }
+        const int32_t P = sh.ip[B];
+        const Aiter ai{P / W, P % W};
+        PlanSize plan;
+        if(small_plan(sh, states, ai, B, W, c, plan))
+        {
+            write_schedule(lens, a, sh, Wp, B, false, 0, -1, plan, t_start);
+            return;
+        }
     }
     if(tid < 16)
         sh.fb[kMaxBatch + tid] = 0, sh.db[kMaxBatch + tid] = 0;
@@ -1267,6 +1445,16 @@ __global__ void __launch_bounds__(kThreads) meta_kernel(const int32_t* __restric
         sh.stamps[5] = stamp();
     __syncthreads();
 
+    write_schedule(lens, a, sh, Wp, nreq, any_dropped, dropped, first_dropped,
+                   {items, splits, groups, bal}, t_start);
+}
+
+__device__ inline void write_schedule(const int32_t* lens, const Args& a, const Shared& sh,
+                                      int32_t Wp, int32_t nreq, bool any_dropped, int32_t dropped,
+                                      int32_t first_dropped, PlanSize plan, uint64_t t_start)
+{
+    const int32_t tid = threadIdx.x, q_len = a.q_len;
+    const auto [items, splits, groups, bal] = plan;
     // ---- 4. global stores only (no barrier after them); b: scheduled index, r: request index
     // (sh.orig[b] when requests were dropped, else b)
     const int32_t gqa_range = a.gqa << 16;

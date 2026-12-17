@@ -1292,9 +1292,10 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
         std::lock_guard<std::mutex> guard(lock);
         if(std::find(ready.begin(), ready.end(), device) == ready.end())
         {
-            HIP_CALL(hipFuncSetAttribute(reinterpret_cast<const void*>(pm::meta_kernel),
-                                         hipFuncAttributeMaxDynamicSharedMemorySize,
-                                         int(pm::lds_bytes())));
+            for(auto kernel : {pm::meta_kernel<false>, pm::meta_kernel<true>})
+                HIP_CALL(hipFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+                                             hipFuncAttributeMaxDynamicSharedMemorySize,
+                                             int(pm::lds_bytes())));
             ready.push_back(device);
         }
     }
@@ -1321,8 +1322,13 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
     a.request_table      = base + L.request_table;
     a.records            = base + L.records;
     a.info               = base + L.info;
-    hipLaunchKernelGGL(pm::meta_kernel, dim3(1), dim3(pm::kThreads), uint32_t(pm::lds_bytes()), stream,
-                       a.context_lens, a);
+    // Capacity is fixed at capture; the device still determines the active batch on every replay.
+    if(capacity <= pm::kSmallBatch)
+        hipLaunchKernelGGL(pm::meta_kernel<true>, dim3(1), dim3(pm::kThreads),
+                           uint32_t(pm::lds_bytes()), stream, a.context_lens, a);
+    else
+        hipLaunchKernelGGL(pm::meta_kernel<false>, dim3(1), dim3(pm::kThreads),
+                           uint32_t(pm::lds_bytes()), stream, a.context_lens, a);
     HIP_CALL(hipGetLastError());
     return 0;
 }
