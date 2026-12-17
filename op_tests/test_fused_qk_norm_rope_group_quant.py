@@ -158,7 +158,8 @@ def _norm_rope_nope_fp8(x, weight, cos, sin, pos, eps, *, is_neox, group_size):
 
 def _ref(q, kv, kw, cos, sin, pos, eps, *, is_neox, q_group_size, k_group_size):
     """V4 Q/K reference. Q is weightless (V4-Pro); K uses the RMSNorm weight kw.
-    fp8 Q mirrors K (nope fp8 + pe bf16); the full bf16-rotated Q is the bf16-Q reference.
+    fp8 Q mirrors K (nope fp8 + pe bf16); the full bf16-rotated Q is the bf16-Q reference,
+    and the full bf16-rotated K is the bf16-K-cache reference.
 
     NOTE: only Q honours ``quant_group_size``; the kernel's K NoPE quant is always
     1x64 (the v4 asm reader's 14-byte scale format is hardcoded), so the K reference
@@ -167,10 +168,19 @@ def _ref(q, kv, kw, cos, sin, pos, eps, *, is_neox, q_group_size, k_group_size):
     q_nope_fp8, q_scale, q_pe_bf16, q_full_bf16 = _norm_rope_nope_fp8(
         q, None, cos, sin, pos, eps, is_neox=is_neox, group_size=q_group_size
     )
-    k_nope_fp8, k_scale, k_pe_bf16, _ = _norm_rope_nope_fp8(
+    k_nope_fp8, k_scale, k_pe_bf16, k_full_bf16 = _norm_rope_nope_fp8(
         kv, kw, cos, sin, pos, eps, is_neox=is_neox, group_size=k_group_size
     )
-    return q_nope_fp8, q_scale, q_pe_bf16, k_nope_fp8, k_scale, k_pe_bf16, q_full_bf16
+    return (
+        q_nope_fp8,
+        q_scale,
+        q_pe_bf16,
+        k_nope_fp8,
+        k_scale,
+        k_pe_bf16,
+        q_full_bf16,
+        k_full_bf16,
+    )
 
 
 # ============================================================================
@@ -180,7 +190,7 @@ def _ref(q, kv, kw, cos, sin, pos, eps, *, is_neox, q_group_size, k_group_size):
 
 @benchmark()
 def test_fused_qk_norm_rope_group_quant(
-    T, H, D, RD, *, is_neox, q_fp8, G, GK=64, compare_flydsl=True
+    T, H, D, RD, *, is_neox, q_fp8, G, GK=64, k_dtype="fp8", compare_flydsl=True
 ):
     NK = 1  # DeepSeek V4 is MQA: exactly one KV head (kernel hardcodes this)
     torch.manual_seed(0)
@@ -200,19 +210,26 @@ def test_fused_qk_norm_rope_group_quant(
     kw = (torch.randn(D, device=_DEV).abs() + 0.5).bfloat16()
 
     # Reference
-    ref_q_nope, ref_q_scale, ref_q_pe, ref_k_nope, ref_k_scale, ref_k_pe, ref_q_bf16 = (
-        _ref(
-            q,
-            kv,
-            kw,
-            cos,
-            sin,
-            pos,
-            eps,
-            is_neox=is_neox,
-            q_group_size=G,
-            k_group_size=GK,
-        )
+    (
+        ref_q_nope,
+        ref_q_scale,
+        ref_q_pe,
+        ref_k_nope,
+        ref_k_scale,
+        ref_k_pe,
+        ref_q_bf16,
+        ref_k_bf16,
+    ) = _ref(
+        q,
+        kv,
+        kw,
+        cos,
+        sin,
+        pos,
+        eps,
+        is_neox=is_neox,
+        q_group_size=G,
+        k_group_size=GK,
     )
 
     # Kernel + perf (pre-allocate outputs so we time the kernel, not torch.empty)
@@ -225,7 +242,13 @@ def test_fused_qk_norm_rope_group_quant(
     q_rope_buff = (
         torch.empty(T, H, RD, dtype=torch.bfloat16, device=_DEV) if q_fp8 else None
     )
-    k_nope_scale_buff = torch.zeros(T, NK, entry, dtype=_FP8, device=_DEV)
+    # bf16 K cache (kv_dt=kAuto): K nope stays unquantized in [0:nope). NaN-filled so a
+    # lane whose store is dropped (the wave32 32-byte vector) fails the K check.
+    k_nope_scale_buff = (
+        torch.full((T, NK, D), float("nan"), dtype=torch.bfloat16, device=_DEV)
+        if k_dtype == "bf16"
+        else torch.zeros(T, NK, entry, dtype=_FP8, device=_DEV)
+    )
     k_rope_buff = torch.empty(T, NK, RD, dtype=torch.bfloat16, device=_DEV)
     (q_nope_scale_buff, q_rope_buff, k_nope_scale_buff, k_rope_buff), us = run_perftest(
         aiter.fused_qk_norm_rope_group_quant,
@@ -298,38 +321,51 @@ def test_fused_qk_norm_rope_group_quant(
             msg="Q bf16",
         )
 
-    # K nope fp8 from k_nope_scale_buff[..., 0:nope]; e8m0 scale @[nope:nope+2*n_groups),
-    # written as each tile-scale duplicated x2 (s0,s0,s1,s1,...). Take the first of
-    # each pair for dequant; verify BOTH halves equal the reference scale.
-    k_nope_got = k_nope_scale_buff[..., :nope]
-    k_scale_pairs = (
-        k_nope_scale_buff.view(torch.uint8)[..., nope : nope + 2 * n_groups_k]
-        .contiguous()
-        .reshape(T, NK, n_groups_k, 2)
-    )
-    got_k_scale_f32 = (k_scale_pairs[..., 0].to(torch.int32) << 23).view(torch.float32)
-    ref_k_scale_f32 = (ref_k_scale.to(torch.int32) << 23).view(torch.float32)
-    k_deq = k_nope_got.float() * got_k_scale_f32.unsqueeze(-1).expand(
-        T, NK, n_groups_k, GK
-    ).reshape(T, NK, nope)
-    ref_k_deq = ref_k_nope.float() * ref_k_scale_f32.unsqueeze(-1).expand(
-        T, NK, n_groups_k, GK
-    ).reshape(T, NK, nope)
-    err_k = checkAllclose(k_deq, ref_k_deq, atol=0.05, rtol=0.02, msg="K-nope fp8")
-    checkAllclose(
-        k_scale_pairs[..., 0].float(),
-        ref_k_scale.float(),
-        atol=0.0,
-        rtol=0.0,
-        msg="K scale e8m0",
-    )
-    checkAllclose(
-        k_scale_pairs[..., 1].float(),
-        ref_k_scale.float(),
-        atol=0.0,
-        rtol=0.0,
-        msg="K scale e8m0 dup",
-    )
+    if k_dtype == "bf16":
+        # bf16 K cache: the normed K nope, unquantized, in [0:nope); no scale is written.
+        err_k = checkAllclose(
+            k_nope_scale_buff[..., :nope].float(),
+            ref_k_bf16[..., :nope].float(),
+            atol=0.02,
+            rtol=0.01,
+            msg="K-nope bf16",
+        )
+        assert err_k == 0, f"K-nope bf16: {err_k:.2%} of elements outside rtol/atol"
+    else:
+        # K nope fp8 from k_nope_scale_buff[..., 0:nope]; e8m0 scale @[nope:nope+2*n_groups),
+        # written as each tile-scale duplicated x2 (s0,s0,s1,s1,...). Take the first of
+        # each pair for dequant; verify BOTH halves equal the reference scale.
+        k_nope_got = k_nope_scale_buff[..., :nope]
+        k_scale_pairs = (
+            k_nope_scale_buff.view(torch.uint8)[..., nope : nope + 2 * n_groups_k]
+            .contiguous()
+            .reshape(T, NK, n_groups_k, 2)
+        )
+        got_k_scale_f32 = (k_scale_pairs[..., 0].to(torch.int32) << 23).view(
+            torch.float32
+        )
+        ref_k_scale_f32 = (ref_k_scale.to(torch.int32) << 23).view(torch.float32)
+        k_deq = k_nope_got.float() * got_k_scale_f32.unsqueeze(-1).expand(
+            T, NK, n_groups_k, GK
+        ).reshape(T, NK, nope)
+        ref_k_deq = ref_k_nope.float() * ref_k_scale_f32.unsqueeze(-1).expand(
+            T, NK, n_groups_k, GK
+        ).reshape(T, NK, nope)
+        err_k = checkAllclose(k_deq, ref_k_deq, atol=0.05, rtol=0.02, msg="K-nope fp8")
+        checkAllclose(
+            k_scale_pairs[..., 0].float(),
+            ref_k_scale.float(),
+            atol=0.0,
+            rtol=0.0,
+            msg="K scale e8m0",
+        )
+        checkAllclose(
+            k_scale_pairs[..., 1].float(),
+            ref_k_scale.float(),
+            atol=0.0,
+            rtol=0.0,
+            msg="K scale e8m0 dup",
+        )
 
     # K pe bf16 (NOT quantized) from the separate k_rope_buff
     err_kpe = checkAllclose(
@@ -371,9 +407,12 @@ def test_fused_qk_norm_rope_group_quant(
         )  # Q nope+scale + Q rope bf16
     else:
         bytes_out = T * H * D * 2  # Q bf16 full head
-    bytes_out += (
-        T * NK * (nope + 2 * n_groups_k) + T * NK * RD * 2
-    )  # K nope+scale + K rope bf16
+    if k_dtype == "bf16":
+        bytes_out += T * NK * nope * 2 + T * NK * RD * 2  # K nope bf16 + K rope bf16
+    else:
+        bytes_out += (
+            T * NK * (nope + 2 * n_groups_k) + T * NK * RD * 2
+        )  # K nope+scale + K rope bf16
     gbps = (bytes_in + bytes_out) / (us * 1e-6) / 1e9
     ratio = (
         (us / fly_us)
@@ -825,6 +864,15 @@ def main():
         "--q-bf16", action="store_true", help="use bf16 Q (default: fp8 Q)."
     )
     parser.add_argument(
+        "--k-dtype",
+        type=str,
+        nargs="*",
+        default=["fp8", "bf16"],
+        choices=["fp8", "bf16"],
+        help="K cache dtype sweep: fp8 (nope + e8m0 scale) or bf16 (unquantized nope).\n"
+        "    e.g. --k-dtype fp8",
+    )
+    parser.add_argument(
         "--swa",
         action="store_true",
         help="run ONLY the fused paged-SWA write test (decode-only).",
@@ -841,7 +889,9 @@ def main():
     rows = []
     q_fp8 = not args.q_bf16
     if not args.swa:
-        for G, H, neox in itertools.product(args.G, args.H, neox_modes):
+        for k_dtype, G, H, neox in itertools.product(
+            args.k_dtype, args.G, args.H, neox_modes
+        ):
             for T in args.T:
                 rows.append(
                     test_fused_qk_norm_rope_group_quant(
@@ -853,6 +903,7 @@ def main():
                         q_fp8=q_fp8,
                         G=G,
                         GK=64,
+                        k_dtype=k_dtype,
                         compare_flydsl=not args.no_flydsl,
                     )
                 )
