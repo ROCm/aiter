@@ -85,6 +85,9 @@ MANUAL_SCHEMA_OPS = [
 
 
 NONE_WRAPPED_OP = [
+    # The public mha operators already supply the dispatcher and fake kernels.
+    "_mha_fwd_ck",
+    "_mha_bwd_ck",
     # "hipb_create_extension",
     # "hipb_destroy_extension",
     "getHipblasltKernelName",
@@ -115,9 +118,18 @@ NONE_WRAPPED_OP = [
     "fused_allreduce_rmsnorm",
     "fused_allreduce_rmsnorm_quant",
     "fused_qknorm_allreduce",
+    # Host-only route queries also return their real layout under fake dispatch.
+    "_h64_tail_plan_field",
+    "_wide_decode_geometry",
+    "_wide_decode_min_rows",
     "get_mla_decode_head_plan_v1",
     "mla_metadata_cluster_multiplier_v1",
     "mla_reduce_v1_supports",
+    # Bound once per NVFP4 MoE JIT module (one torch op name for many modules)
+    "_moe_nvfp4_cfg_index",
+    "_moe_nvfp4_cfg_field",
+    "_moe_nvfp4_cfg_fits",
+    "_moe_nvfp4_gemm",
 ]
 
 
@@ -238,6 +250,18 @@ def torch_compile_guard(
         # In core.py, we calling wrapper, but actually we need use aiter.op func
         calling_func = calling_func_ if calling_func_ is not None else func
 
+        def _as_public(wrapped):
+            """Report the op's own signature rather than the wrapper's.
+
+            Every wrapper here takes (*args, **kwargs), so without this
+            inspect.signature() of a guarded op shows no parameter names and no
+            defaults. Anything reading the public surface needs them -- the
+            kernel provider interface captures the signature as the op contract.
+            """
+
+            wrapped.__wrapped__ = calling_func
+            return wrapped
+
         def wrapper(*args, **kwargs):
             return func(*args, **kwargs)
 
@@ -247,10 +271,10 @@ def torch_compile_guard(
             import torch
             from torch.library import Library  # noqa: F401  availability probe
         except ImportError:
-            return wrapper
+            return _as_public(wrapper)
 
         if calling_func.__name__ in NONE_WRAPPED_OP:
-            return wrapper
+            return _as_public(wrapper)
 
         def wrapper_register(calling_func):
             import inspect
@@ -263,7 +287,7 @@ def torch_compile_guard(
             aiter_lib = Library("aiter", "FRAGMENT") if aiter_lib is None else aiter_lib
             schema = ""
             if calling_func.__name__ in MANUAL_SCHEMA_OPS:
-                schema = generate_schema(calling_func)
+                schema = generate_schema(calling_func, mutates_args)
             else:
                 sig = inspect.signature(calling_func)
                 if hasattr(torch.library, "infer_schema"):
@@ -281,6 +305,8 @@ def torch_compile_guard(
                         for param_name, param in sig.parameters.items():
                             if param.annotation == torch.Tensor:
                                 mutates_args_custom.append(param_name)
+                    else:
+                        mutates_args_custom = mutates_args
 
                     schema = torch._custom_op.impl.infer_schema(
                         calling_func, mutates_args_custom
@@ -343,7 +369,7 @@ def torch_compile_guard(
                 return dispatch_custom(*args, **kwargs)
 
         if hasattr(torch.ops.aiter, loadName):
-            return wrapper_custom
+            return _as_public(wrapper_custom)
 
         def abstract_impl(*args, **kwargs):
             if gen_fake is not None:
@@ -402,6 +428,6 @@ def torch_compile_guard(
             # the op: a pre-existing registration may run a different body.
             wrapper_custom._eager_body = func
 
-        return wrapper_custom
+        return _as_public(wrapper_custom)
 
     return decorator

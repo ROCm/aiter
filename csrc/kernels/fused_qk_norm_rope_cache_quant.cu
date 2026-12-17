@@ -106,16 +106,6 @@ using mrope_utils::vec_t;
 // kernel, so the two must agree -- it sits immediately after the Q-head TDM ring.
 static constexpr size_t kQScaleGatherBytes = 32;
 
-// HW-native fp8 e4m3 element dtype, selected by the compile target (same idiom as
-// quant_kernels.cu): gfx942 ships e4m3fnuz (max_pos=240), gfx950+ ships OCP e4m3fn
-// (max_pos=448). Used as the MX dtype tag for the e8m0 block-scale helpers. Keyed on the
-// arch macro rather than an ad-hoc finfo<>::max() threshold, matching opus::finfo<fp8_t>.
-static constexpr aiter::MxDtype kHwFp8E4m3Dtype =
-#if defined(__gfx942__)
-    aiter::MxDtype::FP8_E4M3_FNUZ;
-#else
-    aiter::MxDtype::FP8_E4M3;
-#endif
 
 template <typename Func, typename T>
 __inline__ __device__ T warpReduceSum(Func func, T val)
@@ -310,7 +300,12 @@ __global__ void fusedQKNormRopeQuantCacheShuffleKernel(
             scalar_t elements2[numElemsPerThread]; // Additional buffer required for RoPE.
             // Before data exchange within warp, we need to sync.
             __syncwarp();
+            // The partner of a rotary lane is laneId +/- partner_lane_delta. An XOR mask finds
+            // it only when the delta is a power of two (e.g. not for rotary_dim 96 of head 128).
             int const partner_lane_delta = embed_dim / numElemsPerThread;
+            int const partner_lane       = laneId < partner_lane_delta
+                                               ? laneId + partner_lane_delta
+                                               : laneId - partner_lane_delta;
             // Get the data from the other half of the warp. Use pre-computed cos/sin values.
 #pragma unroll
             for(int i = 0; i < numElemsPerThread; i++)
@@ -319,7 +314,7 @@ __global__ void fusedQKNormRopeQuantCacheShuffleKernel(
                 if(dim_idx < rotary_dim)
                 {
                     elements2[i] = static_cast<scalar_t>(
-                        __shfl_xor(float(elements[i]), partner_lane_delta, 32));
+                        __shfl(float(elements[i]), partner_lane, 32));
                     if(dim_idx < embed_dim)
                     {
                         elements2[i] = -elements2[i];
@@ -2726,10 +2721,10 @@ __global__ void static_fp8_quant_perhead_kernel(mrope_utils::fp8e4m3fnuz* out,
     }
 }
 
-template <typename scalar_t, int PackSize>
+template <typename scalar_t, int PackSize, typename cache_t>
 __device__ __forceinline__ vec_t<scalar_t, PackSize>
 minimax_apply_neox_rope_pack(vec_t<scalar_t, PackSize> x,
-                             scalar_t const* __restrict__ cos_sin_cache,
+                             cache_t const* __restrict__ cos_sin_cache,
                              int64_t const* __restrict__ position_ids,
                              int token_idx,
                              int access_id_in_head,
@@ -2737,12 +2732,17 @@ minimax_apply_neox_rope_pack(vec_t<scalar_t, PackSize> x,
 {
     int const embed_dim       = rotary_dim / 2;
     int64_t const pos_id      = position_ids[token_idx];
-    scalar_t const* cache_ptr = cos_sin_cache + pos_id * rotary_dim;
-    scalar_t const* cos_ptr   = cache_ptr;
-    scalar_t const* sin_ptr   = cache_ptr + embed_dim;
+    cache_t const* cache_ptr  = cos_sin_cache + pos_id * rotary_dim;
+    cache_t const* cos_ptr    = cache_ptr;
+    cache_t const* sin_ptr    = cache_ptr + embed_dim;
     int const cos_base =
         access_id_in_head < embed_dim ? access_id_in_head : access_id_in_head - embed_dim;
+    // The partner pack is one partner_delta lanes away; an XOR mask finds it only when
+    // partner_delta is a power of two.
     int const partner_delta = embed_dim / PackSize;
+    int const lane          = threadIdx.x % WARP_SIZE;
+    int const partner_lane  = access_id_in_head < embed_dim ? lane + partner_delta
+                                                            : lane - partner_delta;
 
     vec_t<scalar_t, PackSize> y;
 #pragma unroll
@@ -2752,7 +2752,7 @@ minimax_apply_neox_rope_pack(vec_t<scalar_t, PackSize> x,
         if(dim < rotary_dim)
         {
             float const self = static_cast<float>(x[i]);
-            float const peer = __shfl_xor(self, partner_delta, WARP_SIZE);
+            float const peer = __shfl(self, partner_lane, WARP_SIZE);
             float const c    = static_cast<float>(cos_ptr[cos_base + i]);
             float const s    = static_cast<float>(sin_ptr[cos_base + i]);
             y[i]             = dim < embed_dim ? static_cast<scalar_t>(self * c - peer * s)
@@ -2766,10 +2766,10 @@ minimax_apply_neox_rope_pack(vec_t<scalar_t, PackSize> x,
     return y;
 }
 
-template <typename scalar_t, int PackSize>
+template <typename scalar_t, int PackSize, typename cache_t>
 __device__ __forceinline__ vec_t<scalar_t, PackSize>
 minimax_apply_gptj_rope_pack(vec_t<scalar_t, PackSize> x,
-                             scalar_t const* __restrict__ cos_sin_cache,
+                             cache_t const* __restrict__ cos_sin_cache,
                              int64_t const* __restrict__ position_ids,
                              int token_idx,
                              int access_id_in_head,
@@ -2777,9 +2777,9 @@ minimax_apply_gptj_rope_pack(vec_t<scalar_t, PackSize> x,
 {
     int const embed_dim       = rotary_dim / 2;
     int64_t const pos_id      = position_ids[token_idx];
-    scalar_t const* cache_ptr = cos_sin_cache + pos_id * rotary_dim;
-    scalar_t const* cos_ptr   = cache_ptr;
-    scalar_t const* sin_ptr   = cache_ptr + embed_dim;
+    cache_t const* cache_ptr  = cos_sin_cache + pos_id * rotary_dim;
+    cache_t const* cos_ptr    = cache_ptr;
+    cache_t const* sin_ptr    = cache_ptr + embed_dim;
 
     vec_t<scalar_t, PackSize> y = x;
 #pragma unroll
@@ -2799,22 +2799,41 @@ minimax_apply_gptj_rope_pack(vec_t<scalar_t, PackSize> x,
     return y;
 }
 
-template <typename scalar_t, typename weight_t, int BlockSize>
-__global__ void minimax_qk_norm_rope_kernel(
-    scalar_t const* __restrict__ qkv,
-    weight_t const* __restrict__ q_weight,
-    weight_t const* __restrict__ k_weight,
-    scalar_t const* __restrict__ cos_sin_cache,
-    int64_t const* __restrict__ position_ids,
-    int const num_heads_q,
-    int const num_heads_k,
-    int const head_dim,
-    int const rotary_dim,
-    float const eps,
-    bool const is_neox,
-    scalar_t* __restrict__ q_out,
-    scalar_t* __restrict__ k_out,
-    scalar_t* __restrict__ v_out)
+template <typename scalar_t, int PackSize, typename cache_t>
+__device__ __forceinline__ vec_t<scalar_t, PackSize>
+minimax_apply_rope_pack(vec_t<scalar_t, PackSize> x,
+                        bool is_neox,
+                        cache_t const* __restrict__ cos_sin_cache,
+                        int64_t const* __restrict__ position_ids,
+                        int token_idx,
+                        int access_id_in_head,
+                        int rotary_dim)
+{
+    return is_neox ? minimax_apply_neox_rope_pack<scalar_t, PackSize>(
+                         x, cos_sin_cache, position_ids, token_idx, access_id_in_head, rotary_dim)
+                   : minimax_apply_gptj_rope_pack<scalar_t, PackSize>(
+                         x, cos_sin_cache, position_ids, token_idx, access_id_in_head, rotary_dim);
+}
+
+// One block per token. Thread t holds the 16-byte packs t, t + BlockSize, ...,
+// t + (PacksPerThread - 1) * BlockSize of the qkv row, so a row can have up to
+// BlockSize * PacksPerThread packs. PacksPerThread == 1 (one pack per thread)
+// is the only layout of the kernel before wider rows were added.
+template <typename scalar_t, typename weight_t, typename cache_t, int BlockSize, int PacksPerThread>
+__global__ void minimax_qk_norm_rope_kernel(scalar_t const* __restrict__ qkv,
+                                            weight_t const* __restrict__ q_weight,
+                                            weight_t const* __restrict__ k_weight,
+                                            cache_t const* __restrict__ cos_sin_cache,
+                                            int64_t const* __restrict__ position_ids,
+                                            int const num_heads_q,
+                                            int const num_heads_k,
+                                            int const head_dim,
+                                            int const rotary_dim,
+                                            float const eps,
+                                            bool const is_neox,
+                                            scalar_t* __restrict__ q_out,
+                                            scalar_t* __restrict__ k_out,
+                                            scalar_t* __restrict__ v_out)
 {
     constexpr int PackSize = 16 / sizeof(scalar_t);
     using pack_t           = vec_t<scalar_t, PackSize>;
@@ -2828,40 +2847,37 @@ __global__ void minimax_qk_norm_rope_kernel(
     int const q_packs    = q_size / PackSize;
     int const k_packs    = kv_size / PackSize;
     int const qk_packs   = q_packs + k_packs;
-    int const all_packs  = hidden_dim / PackSize;
-    int const pack_start = tid * PackSize;
+    int const all_packs          = hidden_dim / PackSize;
     int64_t const qkv_row_stride = static_cast<int64_t>(hidden_dim);
 
     scalar_t const* q_ptr = qkv + static_cast<int64_t>(token_idx) * qkv_row_stride;
-    scalar_t const* k_ptr = q_ptr + q_size;
-    scalar_t const* v_ptr = k_ptr + kv_size;
 
-    pack_t x{};
-    if(tid < all_packs)
-    {
-        x = *reinterpret_cast<pack_t const*>(q_ptr + pack_start);
-    }
-    float acc[PackSize];
-#pragma unroll
-    for(int i = 0; i < PackSize; ++i)
-    {
-        acc[i] = static_cast<float>(x[i]);
-    }
-
+    pack_t x[PacksPerThread];
     float q_square_sum = 0.0f;
     float k_square_sum = 0.0f;
-    if(tid < qk_packs)
-    {
 #pragma unroll
-        for(int i = 0; i < PackSize; ++i)
+    for(int j = 0; j < PacksPerThread; ++j)
+    {
+        int const pack_id = tid + j * BlockSize;
+        x[j]              = pack_t{};
+        if(pack_id < all_packs)
         {
-            if(tid < q_packs)
+            x[j] = *reinterpret_cast<pack_t const*>(q_ptr + pack_id * PackSize);
+        }
+        if(pack_id < qk_packs)
+        {
+#pragma unroll
+            for(int i = 0; i < PackSize; ++i)
             {
-                q_square_sum += acc[i] * acc[i];
-            }
-            else
-            {
-                k_square_sum += acc[i] * acc[i];
+                float const val = static_cast<float>(x[j][i]);
+                if(pack_id < q_packs)
+                {
+                    q_square_sum += val * val;
+                }
+                else
+                {
+                    k_square_sum += val * val;
+                }
             }
         }
     }
@@ -2872,46 +2888,56 @@ __global__ void minimax_qk_norm_rope_kernel(
     float const q_rstd = rsqrtf(q_square_sum / static_cast<float>(q_size) + eps);
     float const k_rstd = rsqrtf(k_square_sum / static_cast<float>(kv_size) + eps);
 
-    if(tid < q_packs)
-    {
-        weight_pack_t w = *reinterpret_cast<weight_pack_t const*>(q_weight + pack_start);
 #pragma unroll
-        for(int i = 0; i < PackSize; ++i)
-        {
-            x[i] = static_cast<scalar_t>(acc[i] * q_rstd * static_cast<float>(w[i]));
-        }
-        int const access_id_in_head = pack_start % head_dim;
-        x = is_neox ? minimax_apply_neox_rope_pack<scalar_t, PackSize>(
-                          x, cos_sin_cache, position_ids, token_idx, access_id_in_head, rotary_dim)
-                    : minimax_apply_gptj_rope_pack<scalar_t, PackSize>(
-                          x, cos_sin_cache, position_ids, token_idx, access_id_in_head, rotary_dim);
-        *reinterpret_cast<pack_t*>(q_out + static_cast<int64_t>(token_idx) * q_size + pack_start) =
-            x;
-    }
-    else if(tid < qk_packs)
+    for(int j = 0; j < PacksPerThread; ++j)
     {
-        int const k_pack_id = tid - q_packs;
-        int const k_start   = k_pack_id * PackSize;
-        weight_pack_t w     = *reinterpret_cast<weight_pack_t const*>(k_weight + k_start);
+        int const pack_id    = tid + j * BlockSize;
+        int const pack_start = pack_id * PackSize;
+        pack_t y             = x[j];
+        if(pack_id < q_packs)
+        {
+            weight_pack_t w = *reinterpret_cast<weight_pack_t const*>(q_weight + pack_start);
 #pragma unroll
-        for(int i = 0; i < PackSize; ++i)
-        {
-            x[i] = static_cast<scalar_t>(acc[i] * k_rstd * static_cast<float>(w[i]));
+            for(int i = 0; i < PackSize; ++i)
+            {
+                y[i] = static_cast<scalar_t>(static_cast<float>(x[j][i]) * q_rstd *
+                                             static_cast<float>(w[i]));
+            }
+
+            y = minimax_apply_rope_pack<scalar_t, PackSize>(y,
+                                                            is_neox,
+                                                            cos_sin_cache,
+                                                            position_ids,
+                                                            token_idx,
+                                                            pack_start % head_dim,
+                                                            rotary_dim);
+
+            scalar_t* dst = q_out + static_cast<int64_t>(token_idx) * q_size + pack_start;
+            *reinterpret_cast<pack_t*>(dst) = y;
         }
-        int const access_id_in_head = k_start % head_dim;
-        x = is_neox ? minimax_apply_neox_rope_pack<scalar_t, PackSize>(
-                          x, cos_sin_cache, position_ids, token_idx, access_id_in_head, rotary_dim)
-                    : minimax_apply_gptj_rope_pack<scalar_t, PackSize>(
-                          x, cos_sin_cache, position_ids, token_idx, access_id_in_head, rotary_dim);
-        *reinterpret_cast<pack_t*>(k_out + static_cast<int64_t>(token_idx) * kv_size + k_start) =
-            x;
-    }
-    else if(tid < all_packs)
-    {
-        int const v_pack_id = tid - qk_packs;
-        int const v_start   = v_pack_id * PackSize;
-        *reinterpret_cast<pack_t*>(v_out + static_cast<int64_t>(token_idx) * kv_size + v_start) =
-            x;
+        else if(pack_id < qk_packs)
+        {
+            int const k_start = (pack_id - q_packs) * PackSize;
+            weight_pack_t w   = *reinterpret_cast<weight_pack_t const*>(k_weight + k_start);
+#pragma unroll
+            for(int i = 0; i < PackSize; ++i)
+            {
+                y[i] = static_cast<scalar_t>(static_cast<float>(x[j][i]) * k_rstd *
+                                             static_cast<float>(w[i]));
+            }
+
+            y = minimax_apply_rope_pack<scalar_t, PackSize>(
+                y, is_neox, cos_sin_cache, position_ids, token_idx, k_start % head_dim, rotary_dim);
+
+            scalar_t* dst = k_out + static_cast<int64_t>(token_idx) * kv_size + k_start;
+            *reinterpret_cast<pack_t*>(dst) = y;
+        }
+        else if(pack_id < all_packs)
+        {
+            int const v_start = (pack_id - qk_packs) * PackSize;
+            scalar_t* dst     = v_out + static_cast<int64_t>(token_idx) * kv_size + v_start;
+            *reinterpret_cast<pack_t*>(dst) = y;
+        }
     }
 }
 
@@ -2932,6 +2958,10 @@ void minimax_qk_norm_rope(aiter_tensor_t& qkv,
                               aiter_tensor_t& k_out,
                               aiter_tensor_t& v_out)
 {
+    // Called from Python: a failed check below raises a Python exception
+    // instead of aborting the process.
+    aiter_detail::AiterThrowGuard throw_guard;
+
     CHECK_INPUT(qkv);
     CHECK_INPUT(q_weight);
     CHECK_INPUT(k_weight);
@@ -2978,13 +3008,16 @@ void minimax_qk_norm_rope(aiter_tensor_t& qkv,
                 "q_weight and k_weight must have the same dtype");
     AITER_CHECK(q_weight.dtype() == qkv.dtype() || q_weight.dtype() == AITER_DTYPE_fp32,
                 "MiniMax TP1 fused kernel supports q/k weights in qkv dtype or fp32");
-    AITER_CHECK(qkv.dtype() == cos_sin_cache.dtype() && qkv.dtype() == q_out.dtype() &&
-                    qkv.dtype() == k_out.dtype() && qkv.dtype() == v_out.dtype(),
-                "qkv, cos_sin_cache and outputs must have the same dtype");
+    AITER_CHECK(cos_sin_cache.dtype() == qkv.dtype() || cos_sin_cache.dtype() == AITER_DTYPE_fp32,
+                "cos_sin_cache must have the qkv dtype or fp32");
+    AITER_CHECK(qkv.dtype() == q_out.dtype() && qkv.dtype() == k_out.dtype() &&
+                    qkv.dtype() == v_out.dtype(),
+                "qkv and outputs must have the same dtype");
 
     HipDeviceGuard device_guard(qkv.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
-    constexpr int block_size = 1024;
+    constexpr int block_size           = 1024;
+    constexpr int max_packs_per_thread = 4;
 
     VLLM_DISPATCH_FLOATING_TYPES_rmTorch(qkv.dtype(), "minimax_qk_norm_rope", [&] {
         constexpr int pack_size = 16 / sizeof(scalar_t);
@@ -2993,47 +3026,73 @@ void minimax_qk_norm_rope(aiter_tensor_t& qkv,
                     "MiniMax TP1 fused kernel requires q/k/head dims to be 16B-pack aligned");
         AITER_CHECK((rotary_dim / 2) % pack_size == 0,
                     "MiniMax TP1 fused kernel requires rotary_dim / 2 to be pack aligned");
-        AITER_CHECK((q_size + 2 * kv_size) / pack_size <= block_size,
-                    "MiniMax TP1 fused kernel supports at most 1024 packs per token");
+        int64_t const packs_per_token = (q_size + 2 * kv_size) / pack_size;
+        AITER_CHECK(packs_per_token <= block_size * max_packs_per_thread,
+                    "MiniMax TP1 fused kernel supports at most ",
+                    block_size * max_packs_per_thread,
+                    " packs of 16 bytes per token (q_size + 2 * kv_size <= ",
+                    block_size * max_packs_per_thread * pack_size,
+                    "), got ",
+                    packs_per_token);
+        int64_t const packs_per_thread = (packs_per_token + block_size - 1) / block_size;
         dim3 grid(num_tokens);
         dim3 block(block_size);
+
+        auto launch = [&](auto weight_tag, auto cache_tag, auto packs_tag) {
+            using weight_t = typename decltype(weight_tag)::type;
+            using cache_t  = typename decltype(cache_tag)::type;
+            minimax_qk_norm_rope_kernel<scalar_t,
+                                        weight_t,
+                                        cache_t,
+                                        block_size,
+                                        decltype(packs_tag)::value><<<grid, block, 0, stream>>>(
+                reinterpret_cast<scalar_t const*>(qkv.data_ptr()),
+                reinterpret_cast<weight_t const*>(q_weight.data_ptr()),
+                reinterpret_cast<weight_t const*>(k_weight.data_ptr()),
+                reinterpret_cast<cache_t const*>(cos_sin_cache.data_ptr()),
+                reinterpret_cast<int64_t const*>(position_ids.data_ptr()),
+                static_cast<int>(num_heads_q),
+                static_cast<int>(num_heads_k),
+                static_cast<int>(head_dim),
+                static_cast<int>(rotary_dim),
+                static_cast<float>(eps),
+                is_neox,
+                reinterpret_cast<scalar_t*>(q_out.data_ptr()),
+                reinterpret_cast<scalar_t*>(k_out.data_ptr()),
+                reinterpret_cast<scalar_t*>(v_out.data_ptr()));
+        };
+        // Rows of up to 1024 packs keep one pack per thread; wider rows use 2 or 4.
+        auto launch_packs = [&](auto weight_tag, auto cache_tag) {
+            if(packs_per_thread == 1)
+            {
+                launch(weight_tag, cache_tag, std::integral_constant<int, 1>{});
+            }
+            else if(packs_per_thread == 2)
+            {
+                launch(weight_tag, cache_tag, std::integral_constant<int, 2>{});
+            }
+            else
+            {
+                launch(weight_tag, cache_tag, std::integral_constant<int, max_packs_per_thread>{});
+            }
+        };
+        auto launch_cache = [&](auto weight_tag) {
+            if(cos_sin_cache.dtype() == AITER_DTYPE_fp32)
+            {
+                launch_packs(weight_tag, std::type_identity<float>{});
+            }
+            else
+            {
+                launch_packs(weight_tag, std::type_identity<scalar_t>{});
+            }
+        };
         if(q_weight.dtype() == AITER_DTYPE_fp32)
         {
-            minimax_qk_norm_rope_kernel<scalar_t, float, block_size>
-                <<<grid, block, 0, stream>>>(
-                    reinterpret_cast<scalar_t const*>(qkv.data_ptr()),
-                    reinterpret_cast<float const*>(q_weight.data_ptr()),
-                    reinterpret_cast<float const*>(k_weight.data_ptr()),
-                    reinterpret_cast<scalar_t const*>(cos_sin_cache.data_ptr()),
-                    reinterpret_cast<int64_t const*>(position_ids.data_ptr()),
-                    static_cast<int>(num_heads_q),
-                    static_cast<int>(num_heads_k),
-                    static_cast<int>(head_dim),
-                    static_cast<int>(rotary_dim),
-                    static_cast<float>(eps),
-                    is_neox,
-                    reinterpret_cast<scalar_t*>(q_out.data_ptr()),
-                    reinterpret_cast<scalar_t*>(k_out.data_ptr()),
-                    reinterpret_cast<scalar_t*>(v_out.data_ptr()));
+            launch_cache(std::type_identity<float>{});
         }
         else
         {
-            minimax_qk_norm_rope_kernel<scalar_t, scalar_t, block_size>
-                <<<grid, block, 0, stream>>>(
-                    reinterpret_cast<scalar_t const*>(qkv.data_ptr()),
-                    reinterpret_cast<scalar_t const*>(q_weight.data_ptr()),
-                    reinterpret_cast<scalar_t const*>(k_weight.data_ptr()),
-                    reinterpret_cast<scalar_t const*>(cos_sin_cache.data_ptr()),
-                    reinterpret_cast<int64_t const*>(position_ids.data_ptr()),
-                    static_cast<int>(num_heads_q),
-                    static_cast<int>(num_heads_k),
-                    static_cast<int>(head_dim),
-                    static_cast<int>(rotary_dim),
-                    static_cast<float>(eps),
-                    is_neox,
-                    reinterpret_cast<scalar_t*>(q_out.data_ptr()),
-                    reinterpret_cast<scalar_t*>(k_out.data_ptr()),
-                    reinterpret_cast<scalar_t*>(v_out.data_ptr()));
+            launch_cache(std::type_identity<scalar_t>{});
         }
     });
 }
@@ -3281,7 +3340,8 @@ void fused_qk_norm_rope_cache_pts_quant_shuffle(aiter_tensor_t& qkv,
                                                 int64_t rotary_dim,
                                                 bool v_norm,
                                                 std::optional<aiter_tensor_t> q_out_fp8,
-                                                std::optional<aiter_tensor_t> per_tensor_q_scale)
+                                                std::optional<aiter_tensor_t> per_tensor_q_scale,
+                                                std::optional<aiter_tensor_t> k_out_unquantized)
 {
     AITER_CHECK(qkv.is_contiguous() && qw.is_contiguous() && kw.is_contiguous() &&
                 cos_sin.is_contiguous());
@@ -3297,6 +3357,22 @@ void fused_qk_norm_rope_cache_pts_quant_shuffle(aiter_tensor_t& qkv,
     AITER_CHECK(has_q_out_fp8 == has_q_scale,
                 "q_out_fp8 and per_tensor_q_scale must be provided together");
 
+    AITER_CHECK(num_tokens >= 0 && head_size > 0,
+                "num_tokens must be non-negative and head_size must be positive");
+    const size_t tokens = static_cast<size_t>(num_tokens);
+    const size_t dim    = static_cast<size_t>(head_size);
+    // Element count of a [num_tokens, heads, head_size] output, guarding overflow.
+    auto required_numel = [&](int64_t heads) {
+        AITER_CHECK(heads > 0, "head count must be positive");
+        AITER_CHECK(tokens == 0 ||
+                        static_cast<size_t>(heads) <= std::numeric_limits<size_t>::max() / tokens,
+                    "num_tokens * heads overflows size_t");
+        const size_t token_heads = tokens * static_cast<size_t>(heads);
+        AITER_CHECK(token_heads == 0 || dim <= std::numeric_limits<size_t>::max() / token_heads,
+                    "num_tokens * heads * head_size overflows size_t");
+        return token_heads * dim;
+    };
+
     if(has_q_out_fp8)
     {
         const auto& q_fp8   = *q_out_fp8;
@@ -3308,18 +3384,7 @@ void fused_qk_norm_rope_cache_pts_quant_shuffle(aiter_tensor_t& qkv,
         CHECK_TYPE(q_scale, AITER_DTYPE_fp32);
         AITER_CHECK(q_fp8.device_id == qkv.device_id && q_scale.device_id == qkv.device_id,
                     "q_out_fp8 and per_tensor_q_scale must be on the same GPU as qkv");
-        AITER_CHECK(num_tokens >= 0 && num_heads_q > 0 && head_size > 0,
-                    "num_tokens must be non-negative and num_heads_q/head_size must be positive");
-
-        const size_t tokens = static_cast<size_t>(num_tokens);
-        const size_t heads  = static_cast<size_t>(num_heads_q);
-        const size_t dim    = static_cast<size_t>(head_size);
-        AITER_CHECK(tokens == 0 || heads <= std::numeric_limits<size_t>::max() / tokens,
-                    "num_tokens * num_heads_q overflows size_t");
-        const size_t token_heads = tokens * heads;
-        AITER_CHECK(token_heads == 0 || dim <= std::numeric_limits<size_t>::max() / token_heads,
-                    "num_tokens * num_heads_q * head_size overflows size_t");
-        const size_t required_q_elements = token_heads * dim;
+        const size_t required_q_elements = required_numel(num_heads_q);
         AITER_CHECK(q_fp8.numel() >= required_q_elements,
                     "q_out_fp8 must contain at least ",
                     required_q_elements,
@@ -3330,6 +3395,25 @@ void fused_qk_norm_rope_cache_pts_quant_shuffle(aiter_tensor_t& qkv,
                     q_scale.numel());
         AITER_CHECK(k_cache.dtype() == AITER_DTYPE_fp8,
                     "q_out_fp8 is supported only with an fp8 KV cache");
+    }
+
+    if(k_out_unquantized.has_value())
+    {
+        const auto& k_out_unquantized_ = *k_out_unquantized;
+
+        AITER_CHECK(return_kv, "k_out_unquantized requires return_kv=True");
+        CHECK_INPUT(k_out_unquantized_);
+        CHECK_TYPE(k_out_unquantized_, qkv.dtype());
+        AITER_CHECK(k_out_unquantized_.device_id == qkv.device_id,
+                    "k_out_unquantized must be on the same GPU as qkv");
+        AITER_CHECK(k_cache.dtype() == AITER_DTYPE_fp8,
+                    "k_out_unquantized is supported only with an fp8 KV cache");
+        const size_t required_k_elements = required_numel(num_heads_k);
+        AITER_CHECK(k_out_unquantized_.numel() >= required_k_elements,
+                    "k_out_unquantized must contain at least ",
+                    required_k_elements,
+                    " elements, got ",
+                    k_out_unquantized_.numel());
     }
 
     HipDeviceGuard device_guard(qkv.device_id);
@@ -3355,6 +3439,9 @@ void fused_qk_norm_rope_cache_pts_quant_shuffle(aiter_tensor_t& qkv,
     VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
         qkv_dtype, "fused_qk_norm_rope_cache_pts_quant_shuffle", [&] {
             using T = scalar_t;
+            T* k_out_unquantized_ptr = k_out_unquantized.has_value()
+                                           ? reinterpret_cast<T*>(k_out_unquantized->data_ptr())
+                                           : nullptr;
             if(kv_cache_dtype == qkv_dtype)
             {
                 T* k_out_ptr = (return_kv && k_out.has_value())
@@ -3455,7 +3542,8 @@ void fused_qk_norm_rope_cache_pts_quant_shuffle(aiter_tensor_t& qkv,
                             v_cache_head_stride,
                             v_norm,
                             q_out_fp8_ptr,
-                            per_tensor_q_scale_ptr);
+                            per_tensor_q_scale_ptr,
+                            k_out_unquantized_ptr);
                     }
                     else
                     {
@@ -3509,7 +3597,8 @@ void fused_qk_norm_rope_cache_pts_quant_shuffle(aiter_tensor_t& qkv,
                             v_cache_head_stride,
                             v_norm,
                             q_out_fp8_ptr,
-                            per_tensor_q_scale_ptr);
+                            per_tensor_q_scale_ptr,
+                            k_out_unquantized_ptr);
                     }
                 }
                 else
@@ -4747,7 +4836,7 @@ namespace aiter {
         if constexpr (std::is_same_v<cache_t, opus::fp8_t>) {
           // E8M0 block scale via the shared MX helper, RoundUp mode (matches
           // V4-Pro / NV ROUND_UP / torchao RCEIL: dq_scale = ceil_pow2(amax / fp8_max)).
-          constexpr MxDtype kMxDt = kHwFp8E4m3Dtype;
+          constexpr MxDtype kMxDt = aiter::kHwFp8MxDtype;
           const E8m0BlockScale s =
               fp_f32_to_e8m0_block_scale<MxScaleRoundMode::RoundUp, kMxDt>(thread_max);
           // v4 nm asm reader reads each tile scale TWICE consecutively
@@ -5419,7 +5508,7 @@ namespace aiter {
           //
           // Measured a real win at T=16384 H=128 G=64.
           thread_max = multithread_reduce_max_dpp<Q_REDUCE>(thread_max);
-          constexpr MxDtype kQMxDt = kHwFp8E4m3Dtype;
+          constexpr MxDtype kQMxDt = aiter::kHwFp8MxDtype;
           const E8m0BlockScale qs_scale =
               fp_f32_to_e8m0_block_scale<MxScaleRoundMode::RoundUp, kQMxDt>(thread_max);
           const float inv_scale = is_nope_thr ? qs_scale.inv_scale() : 1.0f;
@@ -5796,7 +5885,7 @@ namespace aiter {
           const float amax_norm = amax_raw * rms_scale;  // == amax(|x_norm|) over the group
           float factor;
           if constexpr (std::is_same_v<cache_t, opus::fp8_t>) {
-            constexpr MxDtype kMxDt = kHwFp8E4m3Dtype;
+            constexpr MxDtype kMxDt = aiter::kHwFp8MxDtype;
             // Floor the group amax to guard the e8m0 scale against zero/near-zero input.
             const E8m0BlockScale s =
                 fp_f32_to_e8m0_block_scale<MxScaleRoundMode::RoundUp, kMxDt>(
@@ -5974,7 +6063,7 @@ namespace aiter {
 
       if constexpr (Q_QUANT) {
         const float amax_norm = amax_raw * q_rms_scale;  // == amax(|q_norm|) over the group
-        constexpr MxDtype kQMxDt = kHwFp8E4m3Dtype;
+        constexpr MxDtype kQMxDt = aiter::kHwFp8MxDtype;
         // Floor the group amax to guard the e8m0 scale against zero/near-zero input.
         const E8m0BlockScale qs_scale =
             fp_f32_to_e8m0_block_scale<MxScaleRoundMode::RoundUp, kQMxDt>(
