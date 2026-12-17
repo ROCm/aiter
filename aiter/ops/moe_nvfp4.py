@@ -449,8 +449,9 @@ class NvFp4MoeWeights:
 def _fused_moe_nvfp4(req) -> Tensor:
     """fused_moe full_impl of fp4x2 weights with w1/w2_global_scale (FusedMoeRequest
     req): its shuffled weights and scales wrapped as NvFp4MoeWeights; writes
-    req.output when given and 16-byte aligned (no copy back in fused_moe; fused_moe
-    has checked that it does not overlap the inputs)."""
+    req.output when given and 16-byte aligned (no copy back in fused_moe); like the
+    other in-place fused_moe paths, it must not overlap any input (fused_moe checks
+    hidden_states only)."""
     from aiter import ActivationType
 
     unsupported = None
@@ -529,7 +530,7 @@ def moe_nvfp4(
         fallback: None: the fallback path iff uses_fallback(T, topk, E); True /
             False: force it on / off.
         out: contiguous, 16-byte aligned [T, H] output in the x dtype on the x
-            device, not overlapping x; allocated if None.
+            device, not overlapping any input; allocated if None.
 
     Returns:
         [T, H] in the x dtype (out if given).
