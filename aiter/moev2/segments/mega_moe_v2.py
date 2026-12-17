@@ -32,7 +32,7 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec
-from .base import Cap, MemoryNeed, Params, Segment
+from .base import RUNTIME_CLAMPS, Cap, MemoryNeed, Params, Segment
 from .mxfp4 import mxfp4
 
 
@@ -108,7 +108,12 @@ class MegaV2Spec:
             inter_dim=self.inter_dim,
             world_size=self.world_size,
             small_m_mtprs=(
-                tuple(small) if fused and cfg.small_m_cu_supported(num_cu) else ()
+                tuple(small)
+                if fused
+                and cfg.small_m_cu_supported(num_cu)
+                and (self.world_size, epr, self.model_dim, self.inter_dim)
+                not in cfg.LARGE_M_ONLY_LAYOUTS
+                else ()
             ),
             large_m=fused
             and self.routed
@@ -291,6 +296,7 @@ class MegaMoEV2Segment(Segment):
             features=frozenset({"invalid_slots"}),
             shared=True,
             parallel=True,
+            clamps=RUNTIME_CLAMPS,
         ),
     )
     structure_params = frozenset(
