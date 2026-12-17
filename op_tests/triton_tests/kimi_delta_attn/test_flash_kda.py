@@ -415,8 +415,12 @@ def test_segmented_chunked_prefill_long_memory():
         outs.append(o)
     o_split = torch.cat(outs, dim=1)
     e_split, e_plain = rel_err(o_split, gold), rel_err(o_plain, gold)
-    assert e_split < 1e-2, f"chunked segmented {e_split:.2e} against the fp32 recurrence"
-    assert e_split < 1.5 * e_plain, f"chunked segmented {e_split:.2e} vs unsegmented {e_plain:.2e}"
+    assert (
+        e_split < 1e-2
+    ), f"chunked segmented {e_split:.2e} against the fp32 recurrence"
+    assert (
+        e_split < 1.5 * e_plain
+    ), f"chunked segmented {e_split:.2e} vs unsegmented {e_plain:.2e}"
     assert rel_err(h, ht_plain) < 1e-2
 
 
