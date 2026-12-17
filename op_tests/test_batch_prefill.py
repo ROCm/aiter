@@ -1607,6 +1607,72 @@ def test_batch_prefill_hd128_bf16_page128_asm(
     assert_output_matches_reference(out, q_indptr_cpu, o_ref, rtol, atol)
 
 
+def _batch_prefill_gate_inputs(sq, hq, k, v):
+    """bf16 page-128 K/V and fp8 hd256 page-64 Q/K/V with a power-of-two GQA ratio."""
+    sk, hk, d = k.shape
+    page128 = {
+        "k": k.view(sk // 128, 128, hk, d),
+        "v": v.view(sk // 128, 128, hk, d),
+        "indptr": torch.tensor([0, sk // 128], dtype=torch.int32, device="cuda"),
+        "indices": torch.arange(sk // 128, dtype=torch.int32, device="cuda"),
+        "kv_last_page_lens": torch.tensor([128], dtype=torch.int32, device="cuda"),
+    }
+    one = torch.ones(1, device="cuda")
+    k8 = torch.randn(sk // 64, 64, hk, 256, device="cuda").to(dtypes.fp8)
+    asm_fp8 = {
+        "q": torch.randn(sq, hq, 256, device="cuda").to(dtypes.fp8),
+        "k": k8,
+        "v": k8,
+        "indptr": torch.tensor([0, sk // 64], dtype=torch.int32, device="cuda"),
+        "indices": torch.arange(sk // 64, dtype=torch.int32, device="cuda"),
+        "kv_last_page_lens": torch.tensor([64], dtype=torch.int32, device="cuda"),
+        "q_descale": one,
+        "k_descale": one,
+        "v_descale": one,
+    }
+    return page128, asm_fp8
+
+
+def test_batch_prefill_asm_gate():
+    """The configurations that the batch-prefill ASM check accepts and rejects."""
+    if skip_test_if(get_gpu_arch() != "gfx950", "batch prefill asm is gfx950-only"):
+        return
+    from aiter.ops.mha import _can_impl_batch_prefill_asm
+
+    hq, hk, d, sq, sk = 8, 2, 128, 256, 512
+    q = torch.randn(sq, hq, d, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(sk, hk, d, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn_like(k)
+    page128, asm_fp8 = _batch_prefill_gate_inputs(sq, hq, k, v)
+    one = torch.ones(1, device="cuda")
+
+    def asm(
+        q=q,
+        k=k,
+        v=v,
+        max_q=sq,
+        indptr=None,
+        indices=None,
+        k_descale=None,
+        v_descale=None,
+        causal=True,
+        **kw,
+    ):
+        return _can_impl_batch_prefill_asm(q, k, v, max_q, sk, causal=causal, **kw)
+
+    assert asm(**page128)
+    assert asm(**asm_fp8)
+    assert asm(window_size=(-1, -1, 0), **page128)
+    assert not asm(return_lse=True, **page128)
+    assert not asm(logits_soft_cap=30.0, **page128)
+    assert not asm(max_q=1, **page128)
+    assert asm(max_q=1, window_size=(-1, 0), **page128)
+    assert asm(max_q=1, window_size=(-1, 0), causal=False, **page128)
+    assert asm(max_q=1, window_size=(-1, 0), **asm_fp8)
+    assert asm(return_lse=True, **asm_fp8)
+    assert not asm(kv_block_descale=one.expand(sk, hk, 2), **asm_fp8)
+
+
 @pytest.mark.parametrize("table_layout", ["sglang", "vllm"])
 @pytest.mark.parametrize("input_dtype", ["bf16", "fp8"])
 @pytest.mark.parametrize("batch_size", [1, 3])
@@ -3046,35 +3112,18 @@ def test_batch_prefill_flydsl_gate():
         kw = {"softmax_scale": d**-0.5, "causal": True, **kw}
         return flydsl_mha_batch_prefill(q, k, v, cu_q, indptr, indices, sq, max_k, **kw)
 
-    page128 = {
-        "k": k.view(sk // 128, 128, hk, d),
-        "v": v.view(sk // 128, 128, hk, d),
-        "indptr": torch.tensor([0, sk // 128], dtype=torch.int32, device="cuda"),
-        "indices": torch.arange(sk // 128, dtype=torch.int32, device="cuda"),
-        "kv_last_page_lens": torch.tensor([128], dtype=torch.int32, device="cuda"),
-    }
+    page128, asm_fp8 = _batch_prefill_gate_inputs(sq, hq, k, v)
     one = torch.ones(1, device="cuda")
     q8, k8 = q.to(dtypes.fp8), k.to(dtypes.fp8)
     fp8 = {"q": q8, "k": k8, "v": k8, "q_descale": one, "k_descale": one}
-    # fp8 hd256 page 64 with a power-of-two GQA ratio: the C++ dispatch's ASM kernel.
-    asm_fp8 = {
-        "q": torch.randn(sq, hq, 256, device="cuda").to(dtypes.fp8),
-        "k": torch.randn(sk // 64, 64, hk, 256, device="cuda").to(dtypes.fp8),
-        "indptr": torch.tensor([0, sk // 64], dtype=torch.int32, device="cuda"),
-        "indices": torch.arange(sk // 64, dtype=torch.int32, device="cuda"),
-        "kv_last_page_lens": torch.tensor([64], dtype=torch.int32, device="cuda"),
-        "q_descale": one,
-        "k_descale": one,
-        "v_descale": one,
-    }
-    asm_fp8["v"] = asm_fp8["k"]
+
     assert gate() is not None, "the FlyDSL gate declined a supported call"
     _, lse = gate(return_lse=True)
     assert lse.shape == (hq, sq) and lse.dtype == torch.float32
-    # The ASM kernel has no LSE.
+    assert gate(**page128) is not None
     assert gate(return_lse=True, **page128) is not None
     assert gate(v_descale=one, **fp8).dtype == torch.bfloat16
-    # The ASM kernels have no soft cap.
+    assert gate(**asm_fp8) is not None
     assert gate(logits_soft_cap=30.0, **page128) is not None
     assert gate(logits_soft_cap=30.0, **asm_fp8) is not None
     declined = {
@@ -3085,7 +3134,6 @@ def test_batch_prefill_flydsl_gate():
         "fp8 kv_block_descale": gate(
             q=q8, k=k8, v=k8, q_descale=one, kv_block_descale=one.expand(sk, hk, 2)
         ),
-        "asm fp8 hd256 page 64": gate(**asm_fp8),
         "vllm block table": gate(block_table=indptr.view(1, -1)),
         # Every workgroup reads one page id before it checks its length.
         "empty page table": gate(
@@ -3093,8 +3141,6 @@ def test_batch_prefill_flydsl_gate():
             indices=indices[:0],
             max_k=0,
         ),
-        # The C++ dispatch serves bf16 hd128 page-128 causal with its ASM kernel.
-        "asm page 128": gate(**page128),
     }
     with _env_var("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "1"):
         declined["disabled by env"] = gate()
@@ -4468,6 +4514,7 @@ if __name__ == "__main__":
         test_batch_prefill_full_attention(qo_len, with_sink, causal, window)
 
     if get_gfx_runtime() == "gfx950":
+        test_batch_prefill_asm_gate()
         test_batch_prefill_flydsl_gate()
         flydsl_rows = [
             test_batch_prefill_flydsl(
