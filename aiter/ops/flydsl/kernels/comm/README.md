@@ -387,6 +387,14 @@ has just written, so fused it stays on chip instead of a second pass over HBM.
   CUDA graph capture only GPU time counts and it pays only up to 8 tokens and from 2048 at nvb >= 3. The saving grows
   with nvb, and after the MoE it must beat an extra all-reduce of the latent. From 4096 tokens neither place fuses
   (parity end to end). Only the measured cell (gfx950, xgmi, TP8, hidden 7168) has an entry.
+- **Lifecycle and limits**: `FlyDSLAllReduceAttnRes` (`aiter/dist/device_communicators/flydsl_backends.py`) builds a
+  width before capture (`AITER_FLY_AR_ATTN_RES_HIDDENS`, `CustomAllreduce.prime_fused_allreduce_attn_res`, or its
+  first eager call), with the ranks agreeing at every step; a failure on any rank, or inputs the kernels do not take
+  (not bf16, strided), give `None`. Any prefill token count fuses (the rows are split as M padded up to a multiple of
+  the TP size). Both kernels wait on other workgroups of the same launch (the prefill grid barrier over its 512
+  workgroups, the decode exchange between a row's 8): they assume every workgroup of the launch is resident at once,
+  which holds when the launch has the GPU's compute units to itself, but is not checked against a concurrent stream
+  holding them.
 - **Benchmark**: `python op_tests/multigpu_tests/test_flydsl_allreduce_attn_res.py --tp 8 --bench [--graph] [--shapes 1:8
   2048:3] [--csv shapes.csv] [--hidden H]` times the fused call against the custom all-reduce + aiter's Triton `attn_res_gate`
   (and SGLang's `attn_res_hip` when SGLang is installed).
