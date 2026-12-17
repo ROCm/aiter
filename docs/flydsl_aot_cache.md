@@ -293,6 +293,15 @@ GEMM entries beneath their routed custom ops.
   captures its constructor's signature and is warmed up the same way, at
   the first launch inside it that misses: an instance whose entries are on
   disk starts no replay.
+- **Instance state.** The replay makes the instance from its constructor's
+  signature and passes the entry's `load` the state the instance recorded
+  (`call_warm_up.note_instance_state`, sorted name/value pairs in the
+  signature; none keeps its digest). A MegaMoE instance records
+  `shared_in=True` once `prepare_shared_in()` ran (its first call with
+  `shared_in`), so `load_mega_moe` builds the shared_in kernel variants of
+  an instance that takes them and only those: the new state is a new
+  signature, replayed at the instance's next launch that misses, and an
+  instance never called with `shared_in` builds none.
 - **Replay** (`call_replay.py`, in a process of its own): calls the wrapped
   function under `dry_run` on FakeTensors at every M the runtime may tell
   apart (0-16, powers of two and neighbours up to

@@ -189,6 +189,9 @@ LARGE_M_FP8_OPT_IN = {V41_FLASH_EP8_DRAFT_LAYOUT: ("a4w4",)}
 # the call's max_tokens), never from a rank's own row count.
 ROUTE_SMALL_M = "small_m"
 ROUTE_LARGE_M = "large_m"
+# CUs of a whole gfx950 (8 XCDs of 32): the small-input kernel's grid, and the one the large-input tunes count their
+# workgroups in (large_m_cu_fit scales those counts to a partition with fewer).
+GFX950_CUS = 256
 # Single-kernel small-input runtimes: power-of-two capacities up to this bound.
 SMALL_M_MAX_MTPR = 512
 DEFAULT_SMALL_M_MTPRS = (256, 512)
@@ -783,14 +786,20 @@ class MegaMoEConfig:
 @dataclass(frozen=True, slots=True)
 class MegaMoEBundlePlan:
     """The fused routes of a MegaMoEV2 instance of capacity ``mtpr``: its small-input capacities and the large-input
-    kernel, which together take every max_tokens up to ``mtpr`` (instance_bundle_plan checks).
+    kernel of capacity ``large_m_mtpr`` (0: none), which together take every max_tokens up to ``mtpr``
+    (instance_bundle_plan, large_m_capacity).
     """
 
     mtpr: int
     small_m_mtprs: tuple[int, ...]
-    large_m: bool
+    large_m_mtpr: int
     # Largest max_tokens the small-input route takes when the instance also has the large-input kernel.
     small_m_max_tokens: int = SMALL_M_MAX_MTPR
+
+    @property
+    def large_m(self) -> bool:
+        """Whether the instance builds the large-input kernel."""
+        return self.large_m_mtpr > 0
 
     def route_for(self, max_tokens: int) -> tuple[str, int]:
         """(route, capacity) of a call whose largest EP rank has ``max_tokens`` rows.
@@ -804,7 +813,7 @@ class MegaMoEBundlePlan:
             for capacity in self.small_m_mtprs:
                 if max_tokens <= capacity:
                     return ROUTE_SMALL_M, capacity
-        return ROUTE_LARGE_M, self.mtpr
+        return ROUTE_LARGE_M, self.large_m_mtpr
 
 
 def v41_flash_base_layout(
@@ -953,25 +962,38 @@ def large_m_layout_mtpr(
     )
 
 
+def large_m_capacity(
+    mtpr: int,
+    small_m_mtprs: tuple[int, ...],
+    *,
+    world_size: int,
+    experts_per_rank: int,
+    model_dim: int,
+    inter_dim: int,
+) -> int:
+    """Capacity of the large-input kernel of an instance of capacity ``mtpr`` with the small-input capacities
+    ``small_m_mtprs`` (0: none): ``mtpr`` where the kernel is built at it (large_m_layout_mtpr), none when a
+    small-input capacity reaches ``mtpr``, else the layout's first large-input capacity, whose kernel takes the calls
+    past the small-input capacities (at most ``mtpr`` rows a rank, below it)."""
+    layout = {
+        "world_size": world_size,
+        "experts_per_rank": experts_per_rank,
+        "model_dim": model_dim,
+        "inter_dim": inter_dim,
+    }
+    if large_m_layout_mtpr(mtpr, **layout):
+        return mtpr
+    if max(small_m_mtprs, default=0) >= mtpr:
+        return 0
+    return next(c for c in LARGE_M_MTPRS if large_m_layout_mtpr(c, **layout))
+
+
 def large_m_buckets(mtpr: int) -> tuple[int, ...]:
     """Token buckets whose configs a large-input runtime of capacity ``mtpr`` launches: those of the EP-wide
     max_tokens it serves (LARGE_M_MIN_TOKENS up to mtpr, fewer rows taking LARGE_M_MIN_TOKENS').
     """
     first = nearest_token_bucket(LARGE_M_MIN_TOKENS, FUSED_TOKEN_BUCKETS)
     return tuple(b for b in FUSED_TOKEN_BUCKETS if first <= b <= mtpr)
-
-
-def post_norm_supported(config: "MegaMoEConfig") -> bool:
-    """Whether a large-input config takes the post-GEMM2 RMSNorm. The norm takes each route's RMS over its whole
-    unweighted FP8 row: BF16 combine rows (large_m_bf16_wire) have no norm, a column-split Combine (comb_split > 1)
-    sees part of the row, and ret_merge returns several routes already weighted and summed into one.
-    """
-    k2 = config.gemm2_knobs
-    return (
-        config.p2p_quant == P2P_QUANT_FP8_BLOCKWISE
-        and k2.comb_split <= 1
-        and not k2.ret_merge
-    )
 
 
 def large_m_runtime_knobs(config: "MegaMoEConfig") -> tuple:
@@ -991,7 +1013,7 @@ def large_m_runtime_knobs(config: "MegaMoEConfig") -> tuple:
 
 def small_m_cu_supported(num_cu: int) -> bool:
     """The small-input kernel splits its work over 8 XCDs by XCC id (256-CU parts)."""
-    return num_cu == 256
+    return num_cu == GFX950_CUS
 
 
 def small_m_route_max_tokens(mtpr: int, layout: tuple) -> int:
@@ -1036,6 +1058,7 @@ def instance_bundle_plan(
     mtpr: int,
     *,
     arch: str,
+    num_cu: int,
     world_size: int,
     model_dim: int,
     inter_dim: int,
@@ -1046,11 +1069,11 @@ def instance_bundle_plan(
     act: str = "silu",
     small_m_mtprs: tuple[int, ...] | None = None,
 ) -> MegaMoEBundlePlan:
-    """The fused routes of a MegaMoEV2 instance on ``arch``, as its constructor builds them, for any layout within
-    the fused kernels' limits (a layout past one raises, naming it: fused_limit_violation). ``small_m_mtprs`` pins
-    the small-input capacities (default: default_small_m_mtprs whose payload fits). The routes must take every
-    max_tokens up to ``mtpr``: an instance whose small-input capacities end below it with no large-input kernel at
-    this capacity raises.
+    """The fused routes of a MegaMoEV2 instance on ``arch`` with ``num_cu`` CUs, as its constructor builds them, for
+    any layout within the fused kernels' limits (a layout past one raises, naming it: fused_limit_violation).
+    ``small_m_mtprs`` pins the small-input capacities (default: default_small_m_mtprs whose payload fits); a part
+    without the small-input kernel's CUs (small_m_cu_supported) builds none. The large-input kernel takes every
+    max_tokens up to ``mtpr`` past them (large_m_capacity).
     """
     violation = fused_limit_violation(
         arch=arch,
@@ -1089,29 +1112,19 @@ def instance_bundle_plan(
         if small
         else ()
     )
-    large_m = large_m_layout_mtpr(
-        mtpr,
-        world_size=world_size,
-        experts_per_rank=epr,
-        model_dim=model_dim,
-        inter_dim=inter_dim,
-    )
-    if not large_m and max(small, default=0) < mtpr:
-        if small_m_mtprs is not None:
-            raise ValueError(
-                f"max_tok_per_rank={mtpr}: the small-input capacities {tuple(small_m_mtprs)} end below it, and "
-                f"the large-input kernel takes the capacities {LARGE_M_MTPRS} past {small_m_max_mtpr(*layout)}"
-            )
-        raise ValueError(
-            f"the fused MegaMoE kernels cannot serve this layout: max_tok_per_rank={mtpr}: the small-input payload "
-            f"({epr} experts x {world_size} x {max(mtpr, DEFAULT_SMALL_M_MTPRS[0])} fixed-slot rows of {model_dim} "
-            f"{quant} columns) passes the 32-bit buffer offsets, and the large-input kernel starts at "
-            f"{LARGE_M_MTPRS[0]}"
-        )
+    if not small_m_cu_supported(num_cu):
+        small = ()
     return MegaMoEBundlePlan(
         mtpr=mtpr,
         small_m_mtprs=small,
-        large_m=large_m,
+        large_m_mtpr=large_m_capacity(
+            mtpr,
+            small,
+            world_size=world_size,
+            experts_per_rank=epr,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+        ),
         small_m_max_tokens=small_m_route_max_tokens(mtpr, layout),
     )
 
@@ -2724,6 +2737,95 @@ def large_m_bf16_wire(config: MegaMoEConfig) -> MegaMoEConfig:
             route_i8=False,
             ret_merge=0,
             row_align=0,
+        ),
+    )
+
+
+def large_m_post_norm(config: MegaMoEConfig) -> MegaMoEConfig:
+    """Large-input ``config`` under the post-GEMM2 RMSNorm, which takes each route's RMS over its whole unweighted
+    row: GEMM2 returns every route on its own, without the return merge (which sends a rank's routes of a token
+    summed into one row)."""
+    k2 = config.gemm2_knobs
+    if not k2.ret_merge:
+        return config
+    return replace(config, gemm2_knobs=replace(k2, ret_merge=0))
+
+
+def large_m_cu_fit(
+    config: MegaMoEConfig, *, num_cu: int, world_size: int, inter_dim: int, mtpr: int
+) -> MegaMoEConfig:
+    """Large-input ``config`` of capacity ``mtpr``, whose counts of workgroups are of a GFX950_CUS grid, on a gfx950
+    partition of ``num_cu`` CUs: every such count scaled to the partition's grid, every order and protocol knob kept.
+    The producers stay a multiple of world_size, and past 32 where the config's are (the planned payload, early
+    counts and exact chunks need more); the ordered and presend senders, the shared expert's claimers and its skewed
+    launch's counts scale, the claimers that stop before the senders on GFX950_CUS CUs still do, and an SH_MID 4
+    front still claims every shared GEMM1 unit of its launches. The ordered presend keeps a thread for each of its
+    mtpr x world_size (token, destination) items; past the partition's consumers its rows go by the plain presend,
+    as those of a tuned capacity whose senders would take every consumer (_ep8_decode_senders). A partition without
+    room for the producers and a consumer, or for the GEMM2 XCD claims, is past the kernel's limits
+    (ValueError)."""
+
+    def scaled(count):
+        return 0 if count <= 0 else max(1, count * num_cu // GFX950_CUS)
+
+    g1, k1, k2 = config.gemm1, config.gemm1_knobs, config.gemm2_knobs
+    grid = num_cu * g1.grid_mult
+    producers = g1.num_dispatch_cu * num_cu // GFX950_CUS // world_size * world_size
+    if g1.num_dispatch_cu > 32:
+        producers = max(producers, (32 // world_size + 1) * world_size)
+    producers = max(producers, world_size)
+    consumers = grid - 1 - producers
+    claims = 8 * k2.early_k * g1.work_shards
+    if consumers < 1 or producers >= num_cu or (k2.early_xcd and grid % claims):
+        need = f"{producers} producer workgroups, at least one consumer"
+        if k2.early_xcd:
+            need += f", and a grid of whole {claims}-workgroup GEMM2 claims"
+        raise ValueError(
+            f"the large-input kernel needs more than the {num_cu} CUs of this part: {need}"
+        )
+    ordered_senders = k1.ordered_senders
+    if k1.ordered_rows:
+        ordered_senders = scaled(ordered_senders)
+    presend_order = k1.presend_order
+    if presend_order:
+        need = -(-mtpr * world_size // (g1.num_waves * 64))  # emit_presend_ordered
+        po_senders = min(max(scaled(presend_order[0]), need), consumers)
+        presend_order = (po_senders, *presend_order[1:]) if need <= consumers else ()
+    shared, skew = k1.shared_fused, k1.shared_fused_skew
+    if shared:
+        senders = max(
+            ordered_senders if k1.ordered_rows else 0,
+            presend_order[0] if presend_order else 0,
+        )
+        tuned_senders = max(
+            k1.ordered_senders if k1.ordered_rows else 0,
+            k1.presend_order[0] if k1.presend_order else 0,
+        )
+        tuned_free = GFX950_CUS * g1.grid_mult - 1 - g1.num_dispatch_cu - tuned_senders
+
+        def claimers(count):
+            room = max(1, consumers - senders) if count <= tuned_free else consumers
+            return min(scaled(count), room)
+
+        shared = list(shared)
+        shared[3] = claimers(shared[3])
+        shared[6] = min(scaled(shared[6]), producers - 1)
+        shared[8] = claimers(shared[8])
+        if skew:
+            skew = (min(scaled(skew[0]), shared[6]), min(scaled(skew[1]), shared[8]))
+        if shared[10] == 4:
+            units = -(-k1.order_tokens_max // shared[0]) * (inter_dim // shared[1])
+            shared[4] = max(shared[4], -(-units // shared[3]))
+        shared = tuple(shared)
+    return replace(
+        config,
+        gemm1=replace(g1, num_dispatch_cu=producers),
+        gemm1_knobs=replace(
+            k1,
+            ordered_senders=ordered_senders,
+            presend_order=presend_order,
+            shared_fused=shared,
+            shared_fused_skew=skew,
         ),
     )
 

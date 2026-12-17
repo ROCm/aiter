@@ -6,7 +6,7 @@ import mori.shmem as ms
 import torch
 
 from aiter import logger
-from aiter.aot.flydsl.call_warm_up import replayed_instance
+from aiter.aot.flydsl.call_warm_up import note_instance_state, replayed_instance
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.moev2 import paths as moev2_paths
 
@@ -39,9 +39,11 @@ __all__ = ["MegaMoEV2"]
 class MegaMoEV2:
     """Fused dispatch, GEMM1, GEMM2, and combine with one in-flight launch per instance.
 
-    An instance builds the fused routes of its layout: the small-input kernel at its small-input capacities and the
-    large-input kernel at the LARGE_M_MTPRS capacities past them (mega_moe_config.instance_bundle_plan). Every call
-    passes ``max_tokens`` (the rows of its largest EP rank), which picks the route, the same on every rank.
+    An instance builds the fused routes of its layout: the small-input kernel at its small-input capacities (none on
+    a part with fewer CUs than a whole gfx950) and the large-input kernel for the calls past them, at the instance
+    capacity, or at the layout's first LARGE_M_MTPRS capacity when the kernel is not built at the instance's
+    (mega_moe_config.instance_bundle_plan). Every call passes ``max_tokens`` (the rows of its largest EP rank), which
+    picks the route, the same on every rank.
     """
 
     # fmt: off
@@ -55,11 +57,13 @@ class MegaMoEV2:
         """``post_gemm2_rmsnorm``: forward() returns ``sum_k w_k * rms_norm(weight * y_k)``, each expert
         output ``y_k`` scaled by the bf16 ``post_gemm2_rms_weight`` the call passes (by ``1 + weight`` with
         ``post_gemm2_rms_zero_centered``) and RMS-normalized before the router-weighted sum, as the gfx1250
-        MegaMoE's post-GEMM2 RMSNorm. No small-input route is built with it.
+        MegaMoE's post-GEMM2 RMSNorm. No small-input route is built with it: the large-input kernel takes every
+        call.
 
         ``w1_gate_up``: the order of each expert's W1 stripes. "interleaved" (g0, u0, g1, u1, ...) or
         "separated" (all gate stripes then all up stripes, AITER's 16x16 ``shuffle_weight`` of the
-        ``[gate; up]`` rows). The small-input route reads "interleaved" only. ``w1_scale`` is always
+        ``[gate; up]`` rows). The small-input route reads "interleaved" only: with "separated" the large-input kernel
+        takes every call. ``w1_scale`` is always
         ``shuffle_scale_a16w4(..., gate_up=True)``; see ``_check_w1_tags``."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
@@ -120,6 +124,7 @@ class MegaMoEV2:
         self._bundle_plan = instance_bundle_plan(
             self.mtpr,
             arch=get_gfx_runtime(),
+            num_cu=torch.cuda.get_device_properties(self.dev).multi_processor_count,
             world_size=self.world_size,
             model_dim=self.model_dim,
             inter_dim=self.inter_dim,
@@ -158,7 +163,7 @@ class MegaMoEV2:
                 w1_scale=w1_scale,
                 w2=self.w2,
                 w2_scale=self.w2_scale,
-                max_tok_per_rank=self.mtpr,
+                max_tok_per_rank=self._bundle_plan.large_m_mtpr,
                 swiglu_limit=self.swiglu_limit,
                 combine_wire=combine_wire,
                 state_slots=self.large_m_state_slots,
@@ -207,7 +212,7 @@ class MegaMoEV2:
             logger.info(
                 "MegaMoEV2 mtpr=%d experts=%d topk=%d: small-input capacities %s%s",
                 self.mtpr, self.experts, self.topk, plan.small_m_mtprs,
-                ", large-input route" if plan.large_m else "",
+                f", large-input capacity {plan.large_m_mtpr}" if plan.large_m else "",
             )
 
     @property
@@ -361,9 +366,12 @@ class MegaMoEV2:
         need not call it together) and have preload_aot_bundles() load its shared_in kernels too. An instance
         never called with shared_in holds neither. The first forward with shared_in calls it; that forward must not
         be inside a graph capture (RuntimeError), else call this before the capture. ValueError past the shared
-        expert's limits (weights.shared_in_limit_violation)."""
+        expert's limits (weights.shared_in_limit_violation). The AOT warm-up then replays the instance prepared too,
+        so its first cache miss builds the shared_in kernels with the others (call_warm_up.note_instance_state).
+        """
         for runtime in self._fused_runtimes():
             runtime.prepare_shared_in()
+        note_instance_state(self, shared_in=True)
 
     def preload_aot_bundles(self):
         """Load the small- and large-input kernels this instance built (after prepare_shared_in(): with their
@@ -419,9 +427,9 @@ class MegaMoEV2:
         if plan.large_m:
             from .mega_moe_large_m import LargeMRuntime
 
-            capacity = LargeMRuntime.payload_capacity(max_tok_per_rank=self.mtpr, **fused)
+            capacity = LargeMRuntime.payload_capacity(max_tok_per_rank=plan.large_m_mtpr, **fused)
             route_rows.append(capacity[0])
-            self._large_m_shares_payload = LargeMRuntime.ends_all_ranks(max_tok_per_rank=self.mtpr, **fused)
+            self._large_m_shares_payload = LargeMRuntime.ends_all_ranks(max_tok_per_rank=plan.large_m_mtpr, **fused)
             if self._large_m_shares_payload:
                 capacities.append(capacity)
         self._small_m_shared = ()
@@ -447,7 +455,7 @@ class MegaMoEV2:
         # Every route writes a peer's combine input only after that peer has
         # entered the same call and reads its own before the call ends, so one
         # copy sized for the route of largest capacity serves all of them.
-        combine_mtprs = ((self.mtpr,) if plan.large_m else ()) + self._small_m_shared
+        combine_mtprs = ((plan.large_m_mtpr,) if plan.large_m else ()) + self._small_m_shared
         self._combine_input = (
             FlyDSLDispatchCombineIntraNodeOp.allocate_combine_input(
                 [self._combine_config(m) for m in combine_mtprs]
@@ -468,8 +476,8 @@ class MegaMoEV2:
 
         The output is a view of the route's combine buffer, valid until the next
         call. ``slice_output=False`` returns the whole buffer: as many rows as
-        the route's capacity (the instance MTPR, or the small-input capacity the
-        route took), of which rows past this rank's own are undefined.
+        the route's capacity (the plan's large-input capacity, or the small-input
+        capacity the route took), of which rows past this rank's own are undefined.
 
         ``shared_in`` (a weights.SharedExpertInput, an MXFP8 shared expert): the
         output is ``routed + shared``, the shared expert computed in the route's

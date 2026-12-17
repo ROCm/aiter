@@ -65,17 +65,28 @@ with -1 slots.
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --time-only --time-bs 140,168,196,224,252
 
 --suite norm (the full run of what --suite ci checks once on Muse Spark EP8): the post-GEMM2 RMSNorm,
-sum_k w_k * rms_norm((1 + weight) * y_k), on the large-input route (a norm instance's only route, so its capacity
-is a LARGE_M_MTPRS one) against the fp32 reference, with -1 slots carrying NaN weights and the norm weight and eps
-changing between calls, eps also alone (default --mtpr 2048), on the separated gate/up W1 Muse Spark serves
-(--w1-gate-up interleaved for the other):
+sum_k w_k * rms_norm(g * y_k) with g = 1 + weight (--norm zero-centered, Muse Spark's) or the weight itself
+(--norm plain), on the large-input route (a norm instance's only route: at the instance capacity, or at the
+layout's first LARGE_M_MTPRS capacity when the instance capacity is below it) against the fp32 reference, with -1
+slots carrying NaN weights and the norm weight and eps changing between calls, eps also alone (default --mtpr
+2048), on the separated gate/up W1 Muse Spark serves (--w1-gate-up interleaved for the other), then one CUDA graph
+replay against eager, bit for bit.
+--norm off runs the large-input route with --w1-gate-up alone; --norm-shared-in passes every call a shared expert,
+whose rows the combine adds to the normalized sum (the reference adds the dense shared expert's):
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4
     # EP4 Muse Spark at TEP4's capacity (--max-num-batched-tokens 16384 over 4 ranks):
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4 --mtpr 4096
+    # A capacity below the large-input kernel's (its 1024 kernel), and BF16 combine rows:
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4 --mtpr 256
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4 \
+        --combine-wire bf16
     # V4-Pro A8W4, whose large-input tune prefetches the next GEMM2 unit's route rows (unit128_pre):
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network v4_pro --quant a8w4 \
         --w1-gate-up interleaved
+    # V4.1-Flash EP8 (split Combine), plain norm, with the shared expert:
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network v41_flash --quant a8w4 \
+        --w1-gate-up interleaved --norm plain --norm-shared-in
 
 The routes suite takes the flags of the former test_mega_moe_small_m.py; its
 --mtpr and --slots are aliases of --max-tok-per-rank and --large-m-state-slots.
@@ -2253,7 +2264,8 @@ def _run_routes(args, rank, world, device):
 
 
 def _norm_instance(args, rank, world, device):
-    """Norm instance and three (weight, eps) norms, the same on every rank; norm1 changes only eps."""
+    """Norm-suite instance (--norm, --w1-gate-up; no small-input capacity) and three (weight, eps) norms, the same on
+    every rank, norm1 changing only eps; under --norm off, no norm (one None)."""
     net = NETWORKS[args.network]
     packed = _quantize_weights(
         net["model_dim"],
@@ -2278,6 +2290,8 @@ def _norm_instance(args, rank, world, device):
         for _ in range(2)
     ]
     norms = [(gains[0], 1e-6), (gains[0], 3e5), (gains[1], 1e-5)]
+    if args.norm == "off":
+        norms = [None]
     moe = MegaMoEV2(
         rank=rank,
         world_size=world,
@@ -2289,8 +2303,8 @@ def _norm_instance(args, rank, world, device):
         max_tok_per_rank=args.max_tok_per_rank,
         large_m_state_slots=args.large_m_state_slots,
         small_m_mtprs=(),
-        post_gemm2_rmsnorm=True,
-        post_gemm2_rms_zero_centered=True,
+        post_gemm2_rmsnorm=args.norm != "off",
+        post_gemm2_rms_zero_centered=args.norm == "zero-centered",
         w1_gate_up=args.w1_gate_up,
         combine_wire=args.combine_wire,
         **net,
@@ -2298,16 +2312,79 @@ def _norm_instance(args, rank, world, device):
     return moe, packed, net, norms
 
 
+def _norm_call(moe, x, w, ids, max_tokens, norm, shared_in):
+    """forward() of the norm suite: the large-input route, with the norm and shared_in of the case."""
+    kw = {} if norm is None else _norm_kw(norm)
+    if shared_in is not None:
+        kw["shared_in"] = shared_in(x)
+    return _routed(moe, x, w, ids, max_tokens, ROUTE_LARGE_M, **kw)
+
+
+def _norm_graph(moe, net, norm, shared_in, args, rank, world, device):
+    """One CUDA graph of an uneven norm-suite call, replayed on new inputs: the eager call's output bit for bit.
+    Returns the mismatched rows over all ranks."""
+    rows = [64, 1, 33, 7, 50, 64, 2, 17][:world]
+    n, max_tokens = rows[rank], max(rows)
+
+    def inputs(seed):
+        x, w, ids = _make_inputs(
+            n,
+            net["model_dim"],
+            net["experts"],
+            net["topk"],
+            rank,
+            seed,
+            device,
+            force_fanout_boundary=False,
+            inject_invalid_route=False,
+            force_padding_boundary=False,
+        )
+        return x[:n].contiguous(), w[:n].contiguous(), ids[:n].contiguous()
+
+    sx, sw, si = inputs(args.seed + 50)
+    out = []
+
+    def body():
+        out[:] = [_norm_call(moe, sx, sw, si, max_tokens, norm, shared_in).clone()]
+
+    body()
+    _barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+        body()
+    gx, gw, gi = inputs(args.seed + 51)
+    for static, new in ((sx, gx), (sw, gw), (si, gi)):
+        static.copy_(new)
+    _barrier()
+    graph.replay()
+    torch.cuda.synchronize()
+    replay = out[0].clone()
+    _barrier()
+    eager = _norm_call(moe, gx, gw, gi, max_tokens, norm, shared_in)
+    mism = torch.tensor(int((eager != replay).any(dim=-1).sum().item()), device=device)
+    dist.all_reduce(mism)
+    del graph
+    _barrier()
+    return int(mism.item())
+
+
 def _run_norm(args, rank, world, device):
-    """Post-GEMM2 RMSNorm: the large-input route (a norm instance's only one) against the fp32 reference."""
+    """Post-GEMM2 RMSNorm: the large-input route (the norm instance's only one) against the fp32 reference (+ the
+    dense shared expert under --norm-shared-in), then a graph replay against eager."""
     moe, packed, net, norms = _norm_instance(args, rank, world, device)
+    shared_in = dense = None
+    if args.norm_shared_in:
+        shared_in, dense = _shared_in_expert(device, args.seed + 5, net)
     if rank == 0:
         print(
             f"[SETUP] network={args.network} quant={args.quant} mtpr={moe.mtpr} "
+            f"large_m_mtpr={moe._bundle_plan.large_m_mtpr} norm={args.norm} shared_in={args.norm_shared_in} "
             f"w1_gate_up={args.w1_gate_up} world={world} combine_wire={moe.combine_wire}",
             flush=True,
         )
-    # Every bucket's large-input kernel of the norm instance builds.
+    # Every bucket's large-input kernel of the instance builds.
+    if shared_in is not None:
+        moe.prepare_shared_in()
     moe._large_m.preload_aot_bundle()
     x, w, ids = _make_inputs(
         moe.mtpr,
@@ -2331,7 +2408,7 @@ def _run_norm(args, rank, world, device):
     failures = []
     for name, tpr in cases:
         max_tokens = max(max(tpr), 1)
-        for which, (weight, eps) in enumerate(norms):
+        for which, norm in enumerate(norms):
             for masked in (False, True):
                 xi, wi, ii, real = _rank_case(tpr, rank, x, w, ids, net["experts"])
                 if masked and real:
@@ -2340,23 +2417,11 @@ def _run_norm(args, rank, world, device):
                 ref = None
                 if max(tpr):
                     ref = _moe_reference(
-                        moe,
-                        xi[:real],
-                        wi[:real],
-                        ii[:real],
-                        packed[4:],
-                        post_norm=(weight, eps),
+                        moe, xi[:real], wi[:real], ii[:real], packed[4:], post_norm=norm
                     )
-                out = _routed(
-                    moe,
-                    xi,
-                    wi,
-                    ii,
-                    max_tokens,
-                    ROUTE_LARGE_M,
-                    post_gemm2_rms_weight=weight,
-                    post_gemm2_rms_eps=eps,
-                )
+                    if shared_in is not None and real:
+                        ref = ref + dense(shared_in(xi[:real])).float()
+                out = _norm_call(moe, xi, wi, ii, max_tokens, norm, shared_in)
                 out = out[:real].clone()
                 _barrier()
                 finite = _all_ranks(torch.isfinite(out).all(), device)
@@ -2378,6 +2443,15 @@ def _run_norm(args, rank, world, device):
                     )
                 if not ok:
                     failures.append(f"{name} norm{which} masked={masked}")
+    mism = _norm_graph(moe, net, norms[0], shared_in, args, rank, world, device)
+    if rank == 0:
+        print(
+            f"[NORM_GRAPH] replay_vs_eager_mismatched_rows={mism} "
+            f"{'PASS' if mism == 0 else 'FAIL'}",
+            flush=True,
+        )
+    if mism:
+        failures.append("graph")
     _barrier()
     if failures:
         raise AssertionError("FAILED: " + ", ".join(failures))
@@ -2845,6 +2919,19 @@ def main():
         choices=("separated", "interleaved"),
         default="separated",
         help="MegaMoEV2 w1_gate_up; separated (AITER's 16x16 shuffle of [gate; up]) as Muse Spark serves it",
+    )
+    norm.add_argument(
+        "--norm",
+        choices=("zero-centered", "plain", "off"),
+        default="zero-centered",
+        help="the post-GEMM2 RMSNorm: gain 1 + weight (Muse Spark), the weight itself, or none (the large-input "
+        "route with --w1-gate-up alone)",
+    )
+    norm.add_argument(
+        "--norm-shared-in",
+        action="store_true",
+        help="every call with a shared expert (forward(shared_in=)), its rows added to the normalized sum: the "
+        "reference adds the dense shared expert",
     )
     args = parser.parse_args()
     if args.quant is None:

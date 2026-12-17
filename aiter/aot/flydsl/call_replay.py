@@ -293,19 +293,11 @@ def mega_moe_context():
         yield
 
 
-def load_mega_moe(instance) -> None:
+def load_mega_moe(instance, shared_in: bool = False) -> None:
     """Request every kernel a MegaMoE instance may launch (``Entry.load``): its
-    routes' kernels, with their shared_in variants where the layout's shared
-    expert runs in the kernels (``weights.shared_in_limit_violation``)."""
-    from aiter.ops.flydsl.kernels.mega_moe.weights import shared_in_limit_violation
-
-    violation = shared_in_limit_violation(
-        model_dim=instance.model_dim,
-        inter_dim=instance.inter_dim,
-        act=instance.act,
-        swiglu_limit=instance.swiglu_limit,
-    )
-    if violation is None:
+    routes' kernels, with their shared_in variants when the replayed instance
+    took shared_in (its state, ``MegaMoEV2.prepare_shared_in``)."""
+    if shared_in:
         instance.prepare_shared_in()
     instance.preload_aot_bundles()
 
@@ -319,7 +311,7 @@ def _run(signature, m) -> None:
     target = target_of(signature.entry)
     kwargs = remake_call(signature, m)
     if entry.kind == "instance":
-        resolve(entry.load)(target(**kwargs))
+        resolve(entry.load)(target(**kwargs), **dict(signature.state))
         return
     target(**kwargs)
 

@@ -205,7 +205,10 @@ class MegaMoEV2Template(PlanSource):
                     f"{NAME}: MegaMoEV2 runs on gfx950; this device is "
                     f"{get_gfx_runtime()}"
                 )
-            self._plan = self.spec().bundle_plan(get_gfx_runtime())
+            properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+            self._plan = self.spec().bundle_plan(
+                get_gfx_runtime(), properties.multi_processor_count
+            )
         return self._plan
 
     def segment(self) -> MegaMoEV2Segment:

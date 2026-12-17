@@ -66,11 +66,12 @@ class MegaV2Spec:
     small_m_mtprs: tuple | None = None
     combine_wire: str = "auto"
 
-    def bundle_plan(self, arch: str):
-        """The instance's bundle plan, as its constructor builds it on `arch`."""
+    def bundle_plan(self, arch: str, num_cu: int):
+        """The instance's bundle plan, as its constructor builds it on `arch` with `num_cu` CUs."""
         return _config().instance_bundle_plan(
             self.max_tok_per_rank,
             arch=arch,
+            num_cu=num_cu,
             world_size=self.world_size,
             model_dim=self.model_dim,
             inter_dim=self.inter_dim,

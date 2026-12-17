@@ -220,16 +220,14 @@ def test_instance_small_m_mtprs():
 @pytest.mark.parametrize("small", [(256, 512), (256, 512, 1024)], ids=["s512", "s1024"])
 def test_route_for_every_max_tokens(mtpr, small):
     """As MegaMoEV2 builds it (small_m_mtprs): small-input route up to its last capacity, the large-input one above
-    on its capacities (past 1024 rows); a capacity neither covers is refused."""
+    on its capacities (past 1024 rows), or at its first one (2048) past small-input capacities that end below a smaller
+    capacity."""
     reach = cfg.small_m_mtprs_for(mtpr, small, max_mtpr=DRAFT_SMALL_MAX)
-    large = large_m_layout_mtpr(mtpr, **DRAFT_SHAPE)
-    assert large == (mtpr > DRAFT_SMALL_MAX and mtpr in LARGE_M_MTPRS)
-    if not large and max(reach) < mtpr:
-        with pytest.raises(ValueError, match="end below it"):
-            cfg.instance_bundle_plan(mtpr, small_m_mtprs=small, **DRAFT)
-        return
-    plan = cfg.instance_bundle_plan(mtpr, small_m_mtprs=small, **DRAFT)
-    assert (plan.small_m_mtprs, plan.large_m) == (reach, large)
+    on_large = large_m_layout_mtpr(mtpr, **DRAFT_SHAPE)
+    assert on_large == (mtpr > DRAFT_SMALL_MAX and mtpr in LARGE_M_MTPRS)
+    large = mtpr if on_large else (0 if max(reach) >= mtpr else 2 * DRAFT_SMALL_MAX)
+    plan = cfg.instance_bundle_plan(mtpr, num_cu=256, small_m_mtprs=small, **DRAFT)
+    assert (plan.small_m_mtprs, plan.large_m_mtpr) == (reach, large)
     probes = {0, 1, 3, 255, 256, 257, 511, 512, 513, 520, 767, 768, 1023, 1024}
     probes |= {1025, LARGE_M_MIN_TOKENS, mtpr - 1, mtpr}
     for max_tokens in sorted(probes):
@@ -240,7 +238,7 @@ def test_route_for_every_max_tokens(mtpr, small):
             assert route == ROUTE_SMALL_M, max_tokens
             assert capacity == min(m for m in reach if m >= max_tokens)
         else:
-            assert (route, capacity) == (ROUTE_LARGE_M, mtpr), max_tokens
+            assert (route, capacity) == (ROUTE_LARGE_M, large), max_tokens
 
 
 def test_small_m_1024_configs():

@@ -38,7 +38,6 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     large_m_buckets,
     large_m_layout_mtpr,
     nearest_token_bucket,
-    post_norm_supported,
     select_fused_config,
     small_m_cu_supported,
     small_m_mtprs_for,
@@ -116,8 +115,9 @@ MTPRS = tuple(b for b in FUSED_TOKEN_BUCKETS if b >= 16)
 
 
 def _plan(mtpr, layout=V4_PRO, *, small=None):
-    """The routes of an instance of ``layout`` at capacity ``mtpr`` (``small``: pinned small-input capacities)."""
-    return instance_bundle_plan(mtpr, small_m_mtprs=small, **layout)
+    """The routes of an instance of ``layout`` at capacity ``mtpr`` on 256 CUs (``small``: pinned small-input
+    capacities)."""
+    return instance_bundle_plan(mtpr, num_cu=256, small_m_mtprs=small, **layout)
 
 
 @pytest.mark.parametrize("world, epr", ((4, 32), (8, 16)))
@@ -256,10 +256,6 @@ def test_muse_spark_large_m_specs(world):
         )
         assert g2_norm == g2_spec
         assert dict(c_norm)["post_norm"] and dict(c_norm)["post_norm_zero_centered"]
-        for knobs in ({"comb_split": 2}, {"ret_merge": 2}):
-            split = replace(config, gemm2_knobs=replace(config.gemm2_knobs, **knobs))
-            with pytest.raises(ValueError, match="post_norm takes FP8 combine rows"):
-                large_m_kernel_specs(split, **kw, post_norm=True)
 
 
 def _w1_scale_kinds():
@@ -496,7 +492,7 @@ def test_small_route_max_tokens():
         eplb = plan(1024, epr)
         assert eplb.route_for(408) == (ROUTE_SMALL_M, 512)
         assert eplb.route_for(409) == (ROUTE_LARGE_M, 1024)
-    assert replace(flash, large_m=False).route_for(512) == (ROUTE_SMALL_M, 512)
+    assert replace(flash, large_m_mtpr=0).route_for(512) == (ROUTE_SMALL_M, 512)
     assert _plan(1024).route_for(512) == (ROUTE_SMALL_M, 512)
 
 
@@ -508,9 +504,12 @@ def test_route_exclusions():
     assert _plan(8192, small=()).route_for(1) == (ROUTE_LARGE_M, 8192)
     assert plan.route_for(4096) == (ROUTE_LARGE_M, 8192)
     assert plan.route_for(plan.mtpr) == (ROUTE_LARGE_M, 8192)
-    # Routes that end below the capacity are refused: no other route takes the rest.
-    with pytest.raises(ValueError, match="end below it"):
-        _plan(512, small=(256,))
+    # Small-input capacities that end below the capacity: the large-input kernel takes the rest at its first
+    # capacity.
+    short = _plan(512, small=(256,))
+    assert short.large_m_mtpr == LARGE_M_MTPRS[0]
+    assert short.route_for(256) == (ROUTE_SMALL_M, 256)
+    assert short.route_for(300) == (ROUTE_LARGE_M, LARGE_M_MTPRS[0])
 
 
 def _no_fresh(config):
@@ -853,12 +852,10 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
 
 
 def test_large_m_capacity_validated():
+    """The large-input kernel runs at a LARGE_M_MTPRS capacity: the instance's, else its first one."""
     for mtpr in MTPRS:
-        if mtpr in LARGE_M_MTPRS:
-            assert _plan(mtpr).large_m
-        else:
-            with pytest.raises(ValueError):
-                _plan(mtpr, small=())
+        large = mtpr if mtpr in LARGE_M_MTPRS else LARGE_M_MTPRS[0]
+        assert _plan(mtpr, small=()).large_m_mtpr == large, mtpr
 
 
 # Every EP8 V4-Pro A8W4 fused launch config (the untuned small-input configs and
@@ -1658,8 +1655,8 @@ def _routed_instance_kw(layout):
     return _ROUTED_INSTANCE_KW.get(layout, {"topk": 6, "swiglu_limit": 10.0})
 
 
-def _offline_moe(world, epr, model_dim, inter_dim, **kw):
-    """A MegaMoEV2 instance built offline, as the AOT replay builds it."""
+def _offline_moe(world, epr, model_dim, inter_dim, num_cu=256, **kw):
+    """A MegaMoEV2 instance built offline, as the AOT replay builds it, on a part of ``num_cu`` CUs."""
     import torch
 
     from aiter.aot.flydsl import mega_moe as aot
@@ -1669,10 +1666,10 @@ def _offline_moe(world, epr, model_dim, inter_dim, **kw):
         "experts_per_rank": epr,
         "model_dim": model_dim,
         "inter_dim": inter_dim,
-        "w1_gate_up": "interleaved",
+        "w1_gate_up": kw.get("w1_gate_up", "interleaved"),
     }
     device = torch.device("cuda", 0)
-    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
+    with dry_run(aot.ARCH, num_cu, name=aot.DEVICE_NAME), aot._fake_shmem(device):
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
         return MegaMoEV2(
@@ -1803,8 +1800,8 @@ def test_every_call_takes_a_built_route():
     """Every production profile (aiter.aot.flydsl.mega_moe), borrowed-tune, routed and untuned layout, routed as ATOM
     builds it at every power-of-two capacity up to 32768: each call takes a route the instance built -- the small-input
     route up to its capacities (and small_m_max_tokens), the large-input route for the rest -- launching a config its
-    kernel has. Without the small-input route (small_m_mtprs=()) the large-input route takes every call at a capacity
-    it serves; below it the instance is refused. Route and token bucket change only at the probed edges.
+    kernel has. Without the small-input route (small_m_mtprs=()) the large-input route takes every call (at its first
+    capacity on an instance of a smaller one). Route and token bucket change only at the probed edges.
     """
     from aiter.aot.flydsl import mega_moe as aot
 
@@ -1853,7 +1850,7 @@ def test_every_call_takes_a_built_route():
         shape["experts_per_rank"] = net["experts"] // net["world_size"]
         for mtpr in _ALL_MTPRS:
             try:
-                plan = instance_bundle_plan(mtpr, **net)
+                plan = instance_bundle_plan(mtpr, num_cu=256, **net)
             except ValueError:
                 # The untuned refusals: test_untuned_layouts_take_the_fused_routes.
                 if net in untuned:
@@ -1879,22 +1876,20 @@ def test_every_call_takes_a_built_route():
                     launched.add((capacity, nearest_token_bucket(max(t, 1))))
                 else:
                     assert plan.large_m, (net, mtpr, t)
-                    assert route == (ROUTE_LARGE_M, mtpr), (net, mtpr, t)
+                    assert route == (ROUTE_LARGE_M, plan.large_m_mtpr), (net, mtpr, t)
                     bucket = nearest_token_bucket(max(t, LARGE_M_MIN_TOKENS))
-                    assert bucket in large_m_buckets(mtpr), (net, mtpr, t)
-                    launched.add((mtpr, bucket))
+                    assert bucket in large_m_buckets(plan.large_m_mtpr), (net, mtpr, t)
+                    launched.add((plan.large_m_mtpr, bucket))
             for capacity, bucket in launched:
                 select_fused_config(bucket, capacity, **shape)
             for t in (-1, mtpr + 1):
                 with pytest.raises(ValueError):
                     plan.route_for(t)
-            if not plan.large_m:
-                with pytest.raises(ValueError, match="end below it"):
-                    instance_bundle_plan(mtpr, small_m_mtprs=(), **net)
-                continue
-            no_small = instance_bundle_plan(mtpr, small_m_mtprs=(), **net)
+            no_small = instance_bundle_plan(mtpr, num_cu=256, small_m_mtprs=(), **net)
             assert no_small.small_m_mtprs == () and no_small.large_m
-            assert {no_small.route_for(t) for t in probes} == {(ROUTE_LARGE_M, mtpr)}
+            assert {no_small.route_for(t) for t in probes} == {
+                (ROUTE_LARGE_M, no_small.large_m_mtpr)
+            }
 
 
 @pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)
@@ -2344,7 +2339,8 @@ def test_untuned_layouts_take_the_fused_routes(layout, quant):
     test_every_call_takes_a_built_route); the small-input configs keep one launch protocol and tok_done up to top-8, the
     large-input ones send a token row to a destination once (dedup_rows: npes x mtpr payload rows at every capacity),
     without skip_pad or the top-k / expert-bound knobs, with token rows within the 32-bit buffer offsets; a capacity past
-    them is refused naming the dispatched token rows or the small-input payload.
+    them is refused naming the dispatched token rows. A capacity below LARGE_M_MTPRS past the small-input capacities
+    whose payload fits builds the large-input kernel at its first capacity.
     """
     import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import LargeMRuntime
@@ -2363,17 +2359,17 @@ def test_untuned_layouts_take_the_fused_routes(layout, quant):
     fits = _small_fits(*layout, quant)
     for mtpr in _ALL_MTPRS:
         small = small_m_mtprs_for(mtpr, fits) if fits else ()
-        if _token_rows_refused(world, model_dim, quant, mtpr) or (
-            mtpr not in LARGE_M_MTPRS and max(small, default=0) < mtpr
-        ):
+        if _token_rows_refused(world, model_dim, quant, mtpr):
             with pytest.raises(
-                ValueError,
-                match=f"max_tok_per_rank={mtpr}: the (dispatched token rows|small-input payload)",
+                ValueError, match=f"max_tok_per_rank={mtpr}: the dispatched token rows"
             ):
-                instance_bundle_plan(mtpr, **net)
+                instance_bundle_plan(mtpr, num_cu=256, **net)
             continue
-        plan = instance_bundle_plan(mtpr, **net)
-        assert plan.large_m == (mtpr in LARGE_M_MTPRS), mtpr
+        plan = instance_bundle_plan(mtpr, num_cu=256, **net)
+        large = mtpr
+        if mtpr not in LARGE_M_MTPRS:
+            large = 0 if max(small, default=0) >= mtpr else LARGE_M_MTPRS[0]
+        assert plan.large_m_mtpr == large, mtpr
         assert plan.small_m_mtprs == small, mtpr
         for capacity in plan.small_m_mtprs:
             configs = [
@@ -2391,10 +2387,10 @@ def test_untuned_layouts_take_the_fused_routes(layout, quant):
                 assert topk <= 8 or not config.gemm1_knobs.tok_done
                 assert gemm1.num_dispatch_cu % world == 0
                 assert 0 < gemm1.num_dispatch_cu < 256 * gemm1.grid_mult - 1
-        if not plan.large_m:
+        if not large:
             continue
         configs = [
-            cfg.select_fused_config(b, mtpr, **shape) for b in large_m_buckets(mtpr)
+            cfg.select_fused_config(b, large, **shape) for b in large_m_buckets(large)
         ]
         knobs = {cfg.large_m_runtime_knobs(c) for c in configs}
         assert len(knobs) == 1, mtpr
@@ -2404,11 +2400,11 @@ def test_untuned_layouts_take_the_fused_routes(layout, quant):
             inter_dim=inter_dim,
             experts=experts,
             topk=topk,
-            max_tok_per_rank=mtpr,
+            max_tok_per_rank=large,
             a_dtype="fp4" if quant == "a4w4" else "fp8",
         )
-        assert payload_rows == world * mtpr + 1, mtpr
-        assert world * mtpr * row_bytes < 1 << 31, mtpr
+        assert payload_rows == world * large + 1, mtpr
+        assert world * large * row_bytes < 1 << 31, mtpr
         for config in configs:
             k1, k2 = config.gemm1_knobs, config.gemm2_knobs
             assert k1.dedup_rows and k1.batch_rows, mtpr
@@ -2503,34 +2499,30 @@ def test_norm_instance_shape(dry):
     assert moe._large_m.post_gemm2_rmsnorm and moe._large_m.w1_gate_up_separated
 
 
-def test_norm_instance_refuses_bf16_combine_rows(dry):
-    """The norm reads each route's FP8 row: combine_wire="bf16" (BF16 rows on every route) is refused."""
-    with pytest.raises(ValueError, match="p2p_quant='none'"):
-        _build_muse(dry, combine_wire="bf16")
+def test_norm_instance_takes_bf16_combine_rows(dry):
+    """The norm takes each route's RMS over its BF16 row as over its FP8 one: combine_wire="bf16" builds."""
+    moe = _build_muse(dry, combine_wire="bf16")
+    assert moe._large_m.post_gemm2_rmsnorm
+    assert {c.p2p_quant for c in moe._large_m._bucket_configs} == {"none"}
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize("layout", sorted(_ROUTED_LAYOUTS))
-def test_post_norm_excludes_the_v41_flash_large_input_tunes(layout, quant):
-    """V4.1-Flash large-input tunes split columns or merge rows, which the norm excludes."""
+def test_post_norm_configs_drop_ret_merge(layout, quant):
+    """Under the norm a large-input config returns each route on its own row: the return merge of the V4.1-Flash EP4 /
+    EP2 tunes goes, every other knob (a split Combine too) stays."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_post_norm
+
     shape = _ROUTED_LAYOUTS[layout]
-    unsupported = {
-        (mtpr, bucket)
-        for mtpr in LARGE_M_MTPRS
-        for bucket in large_m_buckets(mtpr)
-        if not post_norm_supported(
-            select_fused_config(bucket, mtpr, quant=quant, **shape)
-        )
-    }
-    assert bool(unsupported) == layout.startswith("v41_flash"), unsupported
-    for world in MUSE_SPARK_WORLDS:
-        for mtpr in LARGE_M_MTPRS:
-            for bucket in large_m_buckets(mtpr):
-                assert post_norm_supported(
-                    select_fused_config(
-                        bucket, mtpr, quant="a4w4", **_muse_spark_shape(world)
-                    )
-                )
+    merged = False
+    for mtpr in LARGE_M_MTPRS:
+        for bucket in large_m_buckets(mtpr):
+            config = select_fused_config(bucket, mtpr, quant=quant, **shape)
+            k2 = config.gemm2_knobs
+            merged |= bool(k2.ret_merge)
+            normed = replace(config, gemm2_knobs=replace(k2, ret_merge=0))
+            assert large_m_post_norm(config) == normed, (mtpr, bucket)
+    assert merged == (shape["world_size"] < 8), layout
 
 
 @pytest.mark.parametrize(
@@ -2542,9 +2534,10 @@ def test_post_norm_excludes_the_v41_flash_large_input_tunes(layout, quant):
     ],
     ids=["ep8", "ep4", "ep2"],
 )
-def test_norm_instance_refuses_a_v41_flash_layout_at_construction(dry, shape, mtpr):
-    """A norm instance with a comb_split / ret_merge bucket is refused at construction."""
+def test_norm_instance_builds_a_v41_flash_layout(dry, shape, mtpr):
+    """A norm instance of a V4.1-Flash layout builds its tune's large-input configs without the return merge."""
     from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_post_norm
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
     job = next(
@@ -2555,10 +2548,166 @@ def test_norm_instance_refuses_a_v41_flash_layout_at_construction(dry, shape, mt
         and all(job[key] == value for key, value in shape.items())
     )
     kwargs = aot._moe_kwargs(job)
-    with pytest.raises(ValueError, match="post_gemm2_rmsnorm: the large-input config"):
-        MegaMoEV2(**dict(kwargs, post_gemm2_rmsnorm=True), **aot._weights(job, dry))
-    # The same instance without the norm builds.
-    MegaMoEV2(**kwargs, **aot._weights(job, dry))
+    norm = MegaMoEV2(**dict(kwargs, post_gemm2_rmsnorm=True), **aot._weights(job, dry))
+    plain = MegaMoEV2(**kwargs, **aot._weights(job, dry))
+    configs = plain._large_m._bucket_configs
+    assert norm._large_m._bucket_configs == tuple(
+        dict.fromkeys(large_m_post_norm(c) for c in configs)
+    )
+
+
+def _large_m_kernels(moe):
+    """What the large-input kernels of an instance are compiled for: the runtime's capacity and payload, each bucket's
+    config and its GEMM2 / Combine specs."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import large_m_kernel_specs
+
+    rt = moe._large_m
+    specs = [
+        large_m_kernel_specs(
+            config,
+            model_dim=rt.model_dim,
+            inter_dim=rt.inter_dim,
+            topk=rt.topk,
+            npes=rt.world_size,
+            mtpr=rt.mtpr,
+            experts_per_rank=rt.epr,
+            num_valid_max=int(rt._g1_nvm),
+            post_norm=rt.post_gemm2_rmsnorm,
+            post_norm_zero_centered=rt.post_gemm2_rms_zero_centered,
+        )
+        for config in rt._bucket_configs
+    ]
+    return rt.mtpr, rt._g1_cap, rt._bucket_configs, specs
+
+
+def test_capacities_below_the_large_kernel_take_its_first_capacity(dry):
+    """An instance whose small-input capacities (none with the norm or separated W1) end below its capacity builds the
+    large-input kernel at the layout's first capacity: the kernels an instance of that capacity
+    compiles."""
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    for mtpr in (256, 512):
+        assert _plan(mtpr, MUSE_SPARK, small=()).large_m_mtpr == 1024, mtpr
+    assert _plan(64, small=()).large_m_mtpr == 1024
+    draft = dict(V41_FLASH_EP8, experts=128, topk=3)
+    assert _plan(1024, draft, small=()).large_m_mtpr == 2048
+    muse = _build_muse(dry, max_tok_per_rank=256)
+    assert muse._bundle_plan.large_m_mtpr == 1024 and muse._small_m_runtimes == []
+    assert _large_m_kernels(muse) == _large_m_kernels(
+        _build_muse(dry, max_tok_per_rank=1024)
+    )
+    job = next(
+        job
+        for job in aot.production_jobs(quants=("a8w4",))
+        if (job["world_size"], job["experts_per_rank"], job["topk"]) == (8, 16, 3)
+    )
+    kwargs = dict(aot._moe_kwargs(job), post_gemm2_rmsnorm=True)
+    drafts = [
+        MegaMoEV2(**dict(kwargs, max_tok_per_rank=m), **aot._weights(job, dry))
+        for m in (1024, 2048)
+    ]
+    assert drafts[0]._bundle_plan.large_m_mtpr == 2048
+    assert _large_m_kernels(drafts[0]) == _large_m_kernels(drafts[1])
+
+
+def _cu_fit_violations(config, num_cu, mtpr, shape):
+    """What large_m_cu_fit breaks of the large-input ``config`` on a part of ``num_cu`` CUs: a knob that is not a
+    count of workgroups, a runtime knob, or an assert on counts of workgroups of
+    compile_mega_moe_large_m."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        large_m_cu_fit,
+        large_m_runtime_knobs,
+    )
+
+    world_size, inter_dim = shape["world_size"], shape["inter_dim"]
+    fit = large_m_cu_fit(
+        config, num_cu=num_cu, world_size=world_size, inter_dim=inter_dim, mtpr=mtpr
+    )
+    g1, k1, k2 = fit.gemm1, fit.gemm1_knobs, fit.gemm2_knobs
+    counts = ("ordered_senders", "presend_order", "shared_fused", "shared_fused_skew")
+    restored = replace(
+        fit,
+        gemm1=replace(g1, num_dispatch_cu=config.gemm1.num_dispatch_cu),
+        gemm1_knobs=replace(k1, **{f: getattr(config.gemm1_knobs, f) for f in counts}),
+    )
+    grid, producers = num_cu * g1.grid_mult, g1.num_dispatch_cu
+    consumers = grid - 1 - producers
+    sh, skew = k1.shared_fused, k1.shared_fused_skew
+    checks = {
+        "counts only": restored == config,
+        "runtime knobs": large_m_runtime_knobs(fit) == large_m_runtime_knobs(config),
+        "producers": 0 < producers < num_cu and not producers % world_size,
+        "consumers": consumers > 0,
+        "early_counts": not (k1.early_counts or k1.exact_chunks) or producers > 32,
+        "early_xcd": not k2.early_xcd or not grid % (8 * k2.early_k * g1.work_shards),
+        "team": not k1.team or grid == 256,
+        "fast_gate": not k1.fast_gate
+        or mtpr * shape["topk"] <= (producers - 1) * g1.num_waves * 64,
+        "presend_order": not k1.presend_order
+        or mtpr * world_size <= k1.presend_order[0] * g1.num_waves * 64
+        and k1.presend_order[0] <= consumers,
+        "ordered": not k1.ordered_rows or 0 < k1.ordered_senders < grid,
+    }
+    if sh:
+        units = -(-k1.order_tokens_max // sh[0]) * (inter_dim // sh[1])
+        checks["shared"] = (
+            (not k1.fast_gate or sh[6] <= producers - 1)
+            and (not skew or (skew[0] <= sh[6] and skew[1] <= sh[8]))
+            and (sh[10] != 4 or units <= sh[3] * sh[4])
+            and max(sh[3], sh[8]) <= consumers
+        )
+    return [name for name, ok in checks.items() if not ok]
+
+
+def test_large_m_cu_fit():
+    """On a gfx950 partition (128 or 64 CUs) an instance builds no small-input route, and the large-input configs of
+    every layout, capacity and bucket keep every knob but their counts of workgroups (and an ordered presend the
+    partition cannot hold), which fit the kernel's asserts. 32 CUs are too few."""
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        large_m_bf16_wire,
+        large_m_cu_fit,
+    )
+
+    for num_cu in (128, 64):
+        for mtpr in (512, 4096):
+            moe = _offline_moe(
+                8, 48, 7168, 3072, num_cu=num_cu, topk=6, quant="a8w4",
+                max_tok_per_rank=mtpr, swiglu_limit=10.0,
+            )  # fmt: skip
+            assert moe._small_m_runtimes == [] and moe._large_m._g1_num_cu == num_cu
+        muse = _offline_moe(
+            8, 32, 4096, 4096, num_cu=num_cu, topk=8, quant="a4w4", max_tok_per_rank=512,
+            post_gemm2_rmsnorm=True, post_gemm2_rms_zero_centered=True, w1_gate_up="separated",
+        )  # fmt: skip
+        assert muse._bundle_plan.small_m_mtprs == () and muse._large_m.mtpr == 1024
+    keys = ("world_size", "experts_per_rank", "model_dim", "inter_dim", "topk", "quant")
+    layouts = {tuple(job[k] for k in keys) for job in aot.production_jobs()}
+    layouts |= {
+        (s["world_size"], s["experts_per_rank"], s["model_dim"], s["inter_dim"], 6, q)
+        for s in _ROUTED_LAYOUTS.values()
+        for q in FUSED_QUANTS
+    }
+    for layout in sorted(layouts):
+        shape = dict(zip(keys, layout))
+        for mtpr in LARGE_M_MTPRS:
+            if not large_m_layout_mtpr(mtpr, **{k: shape[k] for k in keys[:4]}):
+                continue
+            for bucket in large_m_buckets(mtpr):
+                plain = select_fused_config(bucket, mtpr, **shape)
+                for config in (plain, large_m_bf16_wire(plain)):
+                    for num_cu in (128, 64):
+                        violations = _cu_fit_violations(config, num_cu, mtpr, shape)
+                        assert not violations, (layout, mtpr, bucket, num_cu)
+                    with pytest.raises(ValueError, match="32 CUs"):
+                        large_m_cu_fit(
+                            config,
+                            num_cu=32,
+                            world_size=shape["world_size"],
+                            inter_dim=shape["inter_dim"],
+                            mtpr=mtpr,
+                        )
 
 
 def test_bind_weights_refuses_w1_tags_against_the_layout(dry):

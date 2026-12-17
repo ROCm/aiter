@@ -1381,8 +1381,6 @@ class FlyDSLDispatchCombineIntraNodeOp:
         )
         tail = (self._fx_comb_inp_wts, self._fx_comb_out_wts, self._fx_p2p_comb_inp_wts)
         std = (self._fx_disp_tok_map, self._fx_disp_out_wts)
-        # The kernel's post_norm arguments (route weights, gain, eps): no norm here.
-        no_norm = (fx.Int64(0), fx.Int64(0), fx.Float32(0.0))
         compiled = cache.get(key)
         if compiled is None:
             cache[key] = _compile_and_keep(
@@ -1395,7 +1393,6 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 *std,
                 cur_tok,
                 self._fx_rank,
-                *no_norm,
                 stream,
             )
         else:
@@ -1408,7 +1405,6 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 *std,
                 cur_tok,
                 self._fx_rank,
-                *no_norm,
                 stream,
             )
 

@@ -73,6 +73,7 @@ from .gemm2 import (
 from .gemm_util import situv2_name_suffix
 from .mega_moe_config import (
     FUSED_QUANTS,
+    GFX950_CUS,
     K26_INTER_DIM,
     K26_MODEL_DIM,
     LARGE_M_MIN_TOKENS,
@@ -81,9 +82,10 @@ from .mega_moe_config import (
     fused_quant,
     large_m_bf16_wire,
     large_m_buckets,
+    large_m_cu_fit,
     large_m_layout_mtpr,
+    large_m_post_norm,
     large_m_runtime_knobs,
-    post_norm_supported,
     select_fused_config,
 )
 from .mega_moe_fused_gemm import (
@@ -3167,9 +3169,6 @@ def large_m_kernel_specs(
     """
     gemm1, gemm2 = config.gemm1, config.gemm2
     k1, k2 = config.gemm1_knobs, config.gemm2_knobs
-    if post_norm and not post_norm_supported(config):
-        # Backstop: MegaMoEV2 refuses these at construction.
-        raise ValueError("post_norm takes FP8 combine rows, without comb_split > 1 or ret_merge")
     nw = int(gemm1.num_waves)
     if nw not in (4, 8):
         raise ValueError(f"fused path needs 4 or 8 GEMM1 waves, got {nw}")
@@ -3873,10 +3872,11 @@ def compile_mega_moe_large_m(
     C_ROUTE_I8 = bool(_c.get("route_i8", False))
     assert C_BLOCKWISE or not C_ROUTE_I8
     # post_norm: out = sum_k w_k * rms_norm(g * y_k) (+ the shared expert's row under shared_add); GEMM2 rows y_k
-    # arrive unweighted, as FP8 rows.
+    # arrive unweighted (FP8 or BF16), each route on its own row: every wave of a split token takes the RMS of the
+    # whole row.
     C_NORM = bool(_c.get("post_norm", False))
     C_NORM_ZERO_CENTERED = bool(_c.get("post_norm_zero_centered", False))
-    assert C_BLOCKWISE or not C_NORM
+    assert not (C_NORM and RET_MERGE)
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
     fz_cap, fz_mtpr = int(fuse_cap), int(fuse_mtpr)
@@ -3993,7 +3993,16 @@ def compile_mega_moe_large_m(
             g = g + Vec.filled(4, 1.0, fx.Float32)
         return g
 
+    def _c_bf16(c_word, c_valid_k):
+        # The 4 BF16 values of a lane step (two i32). An invalid (-1) slot's row is never written this launch: zero
+        # its words.
+        c_w = Vec(c_word)
+        c_w = Vec.from_elements(
+            [c_valid_k.select(fx.Int32(c_w[e]), fx.Int32(0)) for e in range_constexpr(2)], fx.Int32)
+        return c_w.bitcast(fx.BFloat16).to(fx.Float32)
+
     def _c_norm_coefs(c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, c_wts_addr, c_eps):
+        # Each route's coefficient over its whole row (row-base resources, whatever part of it the wave combines);
         # 0 for an invalid slot, whose weight may be NaN.
         sumsq = [fx.Float32(0.0) for _ in range(C_TOPK)]
         for j in range_constexpr(C_N_I32 // 64):
@@ -4001,13 +4010,20 @@ def compile_mega_moe_large_m(
             words = []
             sc_raw = []
             for c_k in range_constexpr(C_TOPK):
+                if const_expr(not C_BLOCKWISE):
+                    words.append(buffer_load(c_rsrcs[c_k], c_ec * fx.Int32(2), vec_width=2, dtype=T.i32,
+                        cache_modifier=C_LOAD_CACHE))
+                    continue
                 words.append(buffer_load(c_rsrcs[c_k], c_ec, vec_width=1, dtype=T.i32, cache_modifier=C_LOAD_CACHE))
                 sc_b = buffer_load(c_srsrcs[c_k], c_ec // fx.Int32(8), vec_width=1, dtype=T.i8,
                     mask=(c_lane & fx.Int32(7)) == fx.Int32(0), cache_modifier=C_LOAD_CACHE)
                 sc_raw.append(fx.Uint8(sc_b).to(fx.Uint32).bitcast(fx.Int32))
             g = _c_gain(c_gain_rsrc, c_ec)
             for c_k in range_constexpr(C_TOPK):
-                z = _c_decode(words[c_k], sc_raw[c_k], c_lane, c_valid[c_k]) * g
+                if const_expr(C_BLOCKWISE):
+                    z = _c_decode(words[c_k], sc_raw[c_k], c_lane, c_valid[c_k]) * g
+                else:
+                    z = _c_bf16(words[c_k], c_valid[c_k]) * g
                 zz = z * z
                 sumsq[c_k] = sumsq[c_k] + ((zz[0] + zz[1]) + (zz[2] + zz[3]))
         coefs = []
@@ -4091,7 +4107,7 @@ def compile_mega_moe_large_m(
         buffer_store(c_res.bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
             cache_modifier=C_STORE_CACHE, **skw)
 
-    def _c_accum_bf16(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid):
+    def _c_accum_bf16(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs=None, c_gain_rsrc=None):
         # BF16 rows: the 4 values of a lane step are two i32, the output's columns.
         vals = [[buffer_load(c_rsrcs[c_k], c_ec * fx.Int32(2), vec_width=2, dtype=T.i32, cache_modifier=C_LOAD_CACHE,
             **({"soffset_bytes": u * 512} if u > 0 else {})) for c_k in range_constexpr(C_TOPK)]
@@ -4099,12 +4115,13 @@ def compile_mega_moe_large_m(
         c_shared = _c_shared_rows(c_ec, U, c_out_rsrc)
         for u in range_constexpr(U):
             c_acc = Vec.filled(4, 0.0, fx.Float32)
+            if const_expr(C_NORM):
+                for c_k in range_constexpr(C_TOPK):
+                    c_acc = c_acc + _c_bf16(vals[u][c_k], c_valid[c_k]) * c_coefs[c_k]
+                _c_store(c_ec, u, c_acc * _c_gain(c_gain_rsrc, c_ec + fx.Int32(u * 64)), c_shared, c_out_rsrc)
+                continue
             for c_k in range_constexpr(C_TOPK):
-                # An invalid (-1) slot's row is never written this launch: zero its words.
-                c_w = Vec(vals[u][c_k])
-                c_w = Vec.from_elements(
-                    [c_valid[c_k].select(fx.Int32(c_w[e]), fx.Int32(0)) for e in range_constexpr(2)], fx.Int32)
-                c_acc = c_acc + c_w.bitcast(fx.BFloat16).to(fx.Float32)
+                c_acc = c_acc + _c_bf16(vals[u][c_k], c_valid[c_k])
             _c_store(c_ec, u, c_acc, c_shared, c_out_rsrc)
 
     _c_accum_step = _c_accum_fp8 if C_BLOCKWISE else _c_accum_bf16
@@ -6088,7 +6105,7 @@ def compile_mega_moe_large_m(
                         c_first.append(c_valid[c_k] & ~((c_before > fx.Int32(0)) & (c_before < fx.Int32(RET_MERGE))
                             & (c_dest[c_k] != i32_rank)))
                     c_valid = c_first
-                # post_norm: each route's coefficient and the gain rows, past _c_accum_fp8's other arguments.
+                # post_norm: each route's coefficient and the gain rows, past _c_accum_step's other arguments.
                 c_norm = ()
                 if const_expr(C_NORM):
                     c_gain_rsrc = create_buffer_resource_from_addr(c_norm_gain)
@@ -6102,7 +6119,7 @@ def compile_mega_moe_large_m(
                 # 8-lane group (8 lanes x 4 FP8 = one 32-element block) and broadcast.
                 if const_expr(C_SPLIT > 1):
                     for c_ec in range(c_col0 + c_lane, c_col0 + fx.Int32(C_SPAN), 64 * C_U):
-                        _c_accum_step(c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid)
+                        _c_accum_step(c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, *c_norm)
                 else:
                     for c_ec in range(c_lane, fx.Int32(C_MAIN_END), 64 * C_U):
                         _c_accum_step(c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, *c_norm)
@@ -6452,6 +6469,13 @@ class LargeMRuntime:
         self.epr = int(experts // world_size)
         self.topk = int(topk)
         self.mtpr = int(max_tok_per_rank)
+        self.dev = torch.device("cuda", rank if device is None else device)
+        # The launches' grid: on a part with fewer CUs than a whole gfx950 the configs' counts of workgroups fit it
+        # (large_m_cu_fit).
+        self._g1_num_cu = torch.cuda.get_device_properties(self.dev).multi_processor_count
+        # post_gemm2_rmsnorm: every config returns each route on its own row (large_m_post_norm).
+        self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
+        self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
         # combine_wire: MegaMoEV2's. "bf16": every config sends BF16 combine rows (large_m_bf16_wire), whatever its
         # tune says; "fp8": the opt-in FP8 rows of select_fused_config (LARGE_M_FP8_OPT_IN).
         self._combine_wire = combine_wire
@@ -6467,17 +6491,6 @@ class LargeMRuntime:
         )
         if any(large_m_runtime_knobs(c) != runtime_knobs for c in self._bucket_configs):
             raise ValueError("the large-input configs of a capacity must agree on large_m_runtime_knobs")
-        if post_gemm2_rmsnorm:
-            # Refused here, not at the first call of a bucket whose config the norm excludes (large_m_kernel_specs).
-            for bucket in large_m_buckets(self.mtpr):
-                config = self._config_for(bucket)
-                if not post_norm_supported(config):
-                    k2 = config.gemm2_knobs
-                    raise ValueError(
-                        f"post_gemm2_rmsnorm: the large-input config of the {bucket}-token bucket has "
-                        f"p2p_quant={config.p2p_quant!r}, comb_split={k2.comb_split}, ret_merge={k2.ret_merge}, which "
-                        "the post-GEMM2 RMSNorm excludes (it needs each route's whole unweighted FP8 row)"
-                    )
         # The combine input (mtpr x topk return rows) is one buffer resource: its byte offsets are 32-bit.
         p2p_quant, row_align = runtime_knobs[0], int(runtime_knobs[4])
         row_nbytes = scatter_row_nbytes(self.model_dim, p2p_quant)
@@ -6498,9 +6511,6 @@ class LargeMRuntime:
         self.act = act
         # shared_in's workspace and kernel variants: none until prepare_shared_in().
         self._shared_ready = False
-        self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
-        self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
-        self.dev = torch.device("cuda", rank if device is None else device)
         self.max_recv = self.world_size * self.mtpr
         self._g1_scale_dim = self.model_dim // 32
         # fmt: off
@@ -6566,7 +6576,6 @@ class LargeMRuntime:
         self._g1_epoch_expected_arena = torch.zeros(
             self.state_slots, 2, dtype=torch.int32, device=self.dev
         )
-        self._g1_num_cu = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
         # The pair order is rank-local, and a launch reads only the entries its own routes wrote, so the layer
         # slots share one copy.
         pair_order = self._allocate_pair_order()
@@ -6775,7 +6784,15 @@ class LargeMRuntime:
             model_dim=self.model_dim, inter_dim=self.inter_dim, topk=self.topk, quant=fused_quant(self._a_dtype),
             combine_wire=self._combine_wire,
         )
-        return large_m_bf16_wire(config) if self._combine_wire == "bf16" else config
+        if self._combine_wire == "bf16":
+            config = large_m_bf16_wire(config)
+        if self.post_gemm2_rmsnorm:
+            config = large_m_post_norm(config)
+        if self._g1_num_cu != GFX950_CUS:
+            config = large_m_cu_fit(
+                config, num_cu=self._g1_num_cu, world_size=self.world_size, inter_dim=self.inter_dim, mtpr=self.mtpr
+            )
+        return config
 
     def _select_config(self, tokens: int) -> MegaMoEConfig:
         config = self._config_for(tokens)

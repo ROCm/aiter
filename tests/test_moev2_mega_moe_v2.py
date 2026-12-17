@@ -130,6 +130,7 @@ def _plan(mtpr, small=None, quant="a8w4", world=8):
     return cfg.instance_bundle_plan(
         mtpr,
         arch="gfx950",
+        num_cu=256,
         world_size=world,
         model_dim=7168,
         inter_dim=3072,
@@ -438,9 +439,11 @@ def _v4_template(max_tokens, shared=False, weights=None, **kw):
 
 @pytest.fixture
 def device(monkeypatch):
-    """A gfx950, as the template reads it."""
+    """A gfx950 with 256 CUs, as the template reads it."""
     monkeypatch.setattr(path, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    properties = types.SimpleNamespace(multi_processor_count=256)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a: properties)
 
 
 def _plan_routes(plans, plan, mtpr):
@@ -564,7 +567,7 @@ def test_the_spec_plans_what_the_constructor_builds(spec):
             for t in (weights.w1, weights.w1_scale, weights.w2, weights.w2_scale)
         ]
         built = seg_mod._build(spec, 0, *fake)._bundle_plan
-    assert built == spec.bundle_plan("gfx950")
+    assert built == spec.bundle_plan("gfx950", 256)
 
 
 @pytest.mark.parametrize(
@@ -654,7 +657,7 @@ def _fake_module(built, small=None):
         if small is not None:
             spec = dataclasses.replace(spec, small_m_mtprs=small)
         mega = _Fake(
-            spec.bundle_plan("gfx950"),
+            spec.bundle_plan("gfx950", 256),
             quant=kw["quant"],
             rank=kw["rank"],
             ctor=kw,
