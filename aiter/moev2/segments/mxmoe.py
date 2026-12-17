@@ -219,11 +219,11 @@ def _mxfp4_a4w4_stage1(
     sorted_weights=None,
     moe_buf=None,
 ):
-    if a_dtype == "fp8" and not inline_quant:
+    if a_dtype in ("fp8", "fp6") and not inline_quant:
         if a_scale is None:
             raise ValueError("MXMOE FP8 input requires sorted E8M0 activation scales")
         a_scale_sorted_shuffled = a_scale
-    elif a_dtype == "fp8":
+    elif a_dtype in ("fp8", "fp6"):
         # Inline quant reads hidden_states directly and ignores both A buffers.
         a_scale_sorted_shuffled = _empty_u8(device)
     elif prequantized:
@@ -266,7 +266,8 @@ def _mxfp4_a4w4_stage1(
     # -- gemm1: A_q x w1 -> inter (packed MXFP4, sorted layout) ----------
     # The flydsl port reads/writes D_INTER directly (no K-pad tail to zero).
     BM_MIN = 64
-    inter_cols = D_INTER if out_dtype == "fp8" else D_INTER // 2
+    # fp6 cells are 32 B per 32 values, the fp8 row pitch.
+    inter_cols = D_INTER if out_dtype in ("fp8", "fp6") else D_INTER // 2
     inter_scale_cols = D_INTER // 32
     inter_scale_bytes = max_sorted * max((1024 // BM_MIN) * 4, inter_scale_cols * 2)
     from aiter.ops.flydsl.kernels.mxfp4_gemm_common import kas_per_chunk_dw_for
@@ -288,13 +289,13 @@ def _mxfp4_a4w4_stage1(
         inter_scale_bytes = max(
             inter_scale_bytes, ((max_sorted + 31) // 32) * chunk_bytes
         )
-    inter_dtype = dtypes.fp8 if out_dtype == "fp8" else torch.uint8
+    inter_dtype = dtypes.fp8 if out_dtype in ("fp8", "fp6") else torch.uint8
     inter_sorted_quant = torch.empty(
         (max_sorted, inter_cols), device=device, dtype=inter_dtype
     )
     inter_scale_rows = (inter_scale_bytes + inter_scale_cols - 1) // inter_scale_cols
     inter_scale_rows = (inter_scale_rows + 31) // 32 * 32
-    inter_scale_dtype = dtypes.fp8_e8m0 if out_dtype == "fp8" else torch.uint8
+    inter_scale_dtype = dtypes.fp8_e8m0 if out_dtype in ("fp8", "fp6") else torch.uint8
     inter_sorted_shuffled_scale = torch.empty(
         (inter_scale_rows, inter_scale_cols),
         device=device,
@@ -552,7 +553,7 @@ def _mxfp4_a4w4_stage1_fw(
         and hidden_states.dtype == dtypes.fp4x2
         and a1_scale is not None
     )
-    if p1["a_dtype"] == "fp8" or prequantized:
+    if p1["a_dtype"] in ("fp8", "fp6") or prequantized:
         a_quant = hidden_states
         a_scale = a1_scale
     else:
@@ -793,7 +794,7 @@ def _make_mxfp4_metadata(
         run_1stage=bool(run_1stage),
         fuse_quant=p1["out_dtype"],
         output_aux=AUX_SORT_OPUS,
-        prequant=p1["a_dtype"] == "fp8" and not p1["inline_quant"],
+        prequant=p1["a_dtype"] in ("fp8", "fp6") and not p1["inline_quant"],
         has_bias=has_stage1_bias,
         stage2_has_bias=has_stage2_bias and is_layout_gemm2,
         **(route_bucket_metadata or {}),

@@ -13,6 +13,9 @@
  "model_configs/kimik3_a8w4_tuned_fmoe.csv": {
   "no path takes the key": 32
  },
+ "model_configs/minimax_m3_a6w4_tuned_fmoe.csv": {
+  "no path takes the key": 32
+ },
  "model_configs/qwen3_5_397b_fp4_tuned_fmoe.csv": {
   "a4w4: dispatch declines the row: post-reduction tuned row (cells kept)": 3
  },

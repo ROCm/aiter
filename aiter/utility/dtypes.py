@@ -74,6 +74,11 @@ i4x2 = getattr(torch, "int4", _8bit_fallback)
 fp4x2 = getattr(torch, "float4_e2m1fn_x2", _8bit_fallback)
 fp8 = get_dtype_fp8()
 fp8_e8m0 = getattr(torch, "float8_e8m0fnu", _8bit_fallback)
+# torch has no MXFP6 (E2M3) dtype. This is a request token, not a tensor dtype:
+# fused_moe(quant_dtype_a=dtypes.fp6) selects the W4A6 MoE kernels. uint16 is used
+# by no other MoE activation or weight format, and, unlike a uint8 alias, it
+# never equals the arch-less fp8 fallback.
+fp6 = torch.uint16
 fp16 = torch.float16
 bf16 = torch.bfloat16
 fp32 = torch.float32
