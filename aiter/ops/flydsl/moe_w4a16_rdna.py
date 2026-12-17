@@ -70,10 +70,10 @@ def _target_arch() -> str:
     return get_rocm_arch()
 
 
-def _arches() -> tuple[str, str]:
-    """(arch of the current device, FlyDSL target), "unknown" without a GPU
-    or target; errors of an existing device propagate. In the entry points
-    the current device is that of the inputs."""
+def _arches(device: torch.device | None = None) -> tuple[str, str]:
+    """(arch of ``device`` or the current device, FlyDSL target), "unknown"
+    without a GPU or target; errors of an existing device propagate. In the
+    entry points the current device is that of the inputs."""
     gfx = target = "unknown"
     if os.getenv("AITER_AOT_REPLAY") == "1":  # no GPU, GPU_ARCHS stands in
         try:
@@ -81,7 +81,7 @@ def _arches() -> tuple[str, str]:
         except (RuntimeError, KeyError):
             pass
     elif torch.version.hip is not None and torch.cuda.is_available():
-        gfx = get_gfx_runtime_for_device()
+        gfx = get_gfx_runtime_for_device(device)
     try:
         target = _target_arch()
     except RuntimeError:  # no GPU found and no FLYDSL_GPU_ARCH
@@ -101,14 +101,26 @@ def flydsl_rdna_moe_supported() -> bool:
 _MAX_SPAN_BYTES = 2**31
 
 
-def _check_arch() -> str:
-    """The current device's arch, after checking it."""
-    gfx, target = _arches()
+# Arch of each GPU index that passed _check_arch, which a call then need not
+# query again.
+_ARCH_OK: dict = {}
+
+
+def _check_arch(device: torch.device | None = None) -> str:
+    """The arch of GPU ``device`` (otherwise: of the current device), after
+    checking it. Cached for a given GPU."""
+    index = device.index if device is not None and device.type == "cuda" else None
+    gfx = _ARCH_OK.get(index)
+    if gfx is not None:
+        return gfx
+    gfx, target = _arches(None if index is None else device)
     if not is_gfx11(gfx) or target != gfx:
         raise ValueError(
             "the RDNA FlyDSL MoE needs a gfx11 device and the same FlyDSL "
             f"target, not {gfx} / {target}"
         )
+    if index is not None:
+        _ARCH_OK[index] = gfx
     return gfx
 
 
@@ -124,9 +136,10 @@ def _check_dense(device: torch.device, *tensors) -> None:
     """The kernels index raw data pointers: contiguous tensors on one GPU."""
     _require(device.type == "cuda", "tensors must be on the GPU")
     for t in tensors:
-        _require(t.device == device, "tensors must be on one device")
-        _require(t.is_contiguous(), "tensors must be contiguous")
-        _require(t.numel() * t.element_size() < _MAX_SPAN_BYTES, "tensor too large")
+        if t.device != device or not t.is_contiguous() or t.nbytes >= _MAX_SPAN_BYTES:
+            _require(t.device == device, "tensors must be on one device")
+            _require(t.is_contiguous(), "tensors must be contiguous")
+            _require(False, "tensor too large")
 
 
 def _check_packed(
@@ -609,7 +622,7 @@ def _flydsl_rdna_moe(
     same size, and so can small K at different groups, so neither can be checked.
     ``output`` may alias ``x`` but neither may overlap the used workspace.
     """
-    gfx = _check_arch()
+    gfx = _check_arch(output.device)
     _require(w1_pairs is not None and w2_pairs is not None, "w1/w2_pairs required")
     silu_mul = activation is None
     _require(x.dim() == 2, "x must be [M, K]")
@@ -665,12 +678,17 @@ def _flydsl_rdna_moe(
     )
     if M == 0:
         return
-    gate_up_out, act_out, down_out = (
-        t.view(rows, n)
-        for t, n in zip(workspace.view(-1)[: sum(sizes)].split(sizes), widths)
-    )
     ids = topk_ids.to(torch.int32)
     path = _path(M, K, N, top_k, group_size, topk_weights.dtype, gfx)
+    base = workspace.storage_offset()
+
+    def carve(i):
+        """Intermediate i of the workspace; only the ones used are made."""
+        return workspace.as_strided(
+            (rows, widths[i]), (widths[i], 1), base + sum(sizes[:i])
+        )
+
+    act_out = carve(1)
     if path != "grouped":
         # Few tokens seldom share an expert, so every row is its own block
         # and the alignment kernel is not needed.
@@ -679,8 +697,9 @@ def _flydsl_rdna_moe(
         # The alignment indexes per-expert arrays with the ids: send routes
         # without an expert (-1) to expert 0; the top-k sum drops them.
         route = _align(ids.clamp(min=0), BLOCK_M, num_experts)
+    gemm1_out = act_out if silu_mul else carve(0)
     _gemm(
-        act_out if silu_mul else gate_up_out,
+        gemm1_out,
         x,
         w1,
         coef1,
@@ -691,13 +710,14 @@ def _flydsl_rdna_moe(
         w1_pairs,
     )
     if not silu_mul:
-        activation(act_out, gate_up_out)
+        activation(act_out, gemm1_out)
     if path == "reduce":
         # GEMM2 also does the weighted sum over the experts of a token.
         _gemm_reduce(
             output, act_out, w2, coef2, route[1], topk_weights, group_size, w2_pairs
         )
         return
+    down_out = carve(2)
     _gemm(down_out, act_out, w2, coef2, *route, 1, group_size, False, w2_pairs)
     # Rows are in routing order, so the top-k sum needs no permutation.
     _topk_sum(output, down_out, topk_weights, ids)
@@ -758,11 +778,16 @@ def fused_moe_a16wi4_gfx11(
     32-bit offsets reach run in chunks. Returns ``output``, or a new tensor of
     the activation dtype.
     """
-    for t, gate_up in ((w1, True), (w1_scale, True), (w2, False), (w2_scale, False)):
-        _require(
-            getattr(t, A16WI4_GFX11_LAYOUT, None) == (group_size, gate_up),
+    w1_tag, w2_tag = (group_size, True), (group_size, False)
+    if not (
+        getattr(w1, A16WI4_GFX11_LAYOUT, None) == w1_tag
+        and getattr(w1_scale, A16WI4_GFX11_LAYOUT, None) == w1_tag
+        and getattr(w2, A16WI4_GFX11_LAYOUT, None) == w2_tag
+        and getattr(w2_scale, A16WI4_GFX11_LAYOUT, None) == w2_tag
+    ):
+        raise ValueError(
             "w1 / w2 and their scales must come from shuffle_weight_a16wi4_gfx11 "
-            f"with group {group_size}, gate_up True for w1 and False for w2",
+            f"with group {group_size}, gate_up True for w1 and False for w2"
         )
     _require(hidden_states.dim() == 2, "hidden_states must be [M, K]")
     x = hidden_states.contiguous()

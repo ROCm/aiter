@@ -293,13 +293,19 @@ def pack_w4a16_weights(
         N % TILE_N == 0 and K % G == 0 and (K // G) % 16 == 0,
         "N a multiple of 64, group size a multiple of 16 dividing K",
     )
-    # [E, tile, rn, lane, kstep, dword, half, pair] -> nibble at 4 * pair + 16 * half
-    qv = q.to(torch.int64).view(E, tiles, REG_N, 16, K // 16, 2, 4, 2)
     pair = torch.arange(4, device=q.device).view(4, 1)
     half = torch.arange(2, device=q.device).view(1, 2)
-    w = (qv << (4 * pair + 16 * half)).sum(dim=(-1, -2))
-    w = torch.where(w >= 2**31, w - 2**32, w).to(torch.int32)
-    w = w.permute(0, 1, 4, 2, 3, 5).reshape(E, tiles, -1)
+
+    def nibbles(qe: torch.Tensor) -> torch.Tensor:
+        # [E, tile, rn, lane, kstep, dword, half, pair] -> nibble at 4 * pair + 16 * half
+        qv = qe.to(torch.int64).view(-1, tiles, REG_N, 16, K // 16, 2, 4, 2)
+        w = (qv << (4 * pair + 16 * half)).sum(dim=(-1, -2))
+        w = torch.where(w >= 2**31, w - 2**32, w).to(torch.int32)
+        return w.permute(0, 1, 4, 2, 3, 5).reshape(qe.size(0), tiles, -1)
+
+    # A few experts at a time: the int64 temporaries take 16 B per weight.
+    step = max(1, 2**24 // (N * K))
+    w = torch.cat([nibbles(q[e : e + step]) for e in range(0, E, step)])
 
     s16 = (16.0 * scale.to(torch.float32)).to(torch.float16)
     # Rejected rather than packed as inf: the kernel would compute inf - inf.

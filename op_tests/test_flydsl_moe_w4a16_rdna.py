@@ -77,17 +77,19 @@ EDGE_SHAPES = [
 def quantize(n_out, n_in, num_experts, group_size, zero_points, device):
     """Random unsigned int4 weights; returns ``(q, scale, zp, dequant)``."""
     shape = (num_experts, n_out, n_in)
-    q = torch.randint(0, 16, shape, device=device)
+    # int8 and broadcast groups: the largest model shape has 512 Mi weights.
+    q = torch.randint(0, 16, shape, dtype=torch.int8, device=device)
     groups = (num_experts, n_out, n_in // group_size)
     scale = torch.rand(groups, dtype=torch.float32, device=device) * 0.02 + 0.001
     scale = scale.to(dtypes.bf16)
     if zero_points:
-        zp = torch.randint(0, 16, groups, device=device)
+        zp = torch.randint(0, 16, groups, dtype=torch.int8, device=device)
     else:
-        zp = torch.full(groups, 8, device=device)
-    dequant = (q - zp.repeat_interleave(group_size, dim=2)).float()
-    dequant *= scale.float().repeat_interleave(group_size, dim=2)
-    return q, scale, (zp if zero_points else None), dequant
+        zp = torch.full(groups, 8, dtype=torch.int8, device=device)
+    dequant = q.view(*groups, group_size).float()
+    dequant -= zp.float().unsqueeze(-1)
+    dequant *= scale.float().unsqueeze(-1)
+    return q, scale, (zp if zero_points else None), dequant.view(shape)
 
 
 def run_torch(x, d1, d2, topk_weights, topk_ids, round_gate_up, round_down):

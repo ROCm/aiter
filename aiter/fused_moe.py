@@ -1112,18 +1112,26 @@ def _fused_moe_a16wi4_gfx11(
 
     act = hidden_states.dtype
     why = [name for name, used in unsupported if used]
-    for bad, name in (
-        (act not in (dtypes.bf16, dtypes.fp16), f"{act} activations"),
-        (dtype not in (None, act), f"{dtype} output from {act} activations"),
-        (activation != ActivationType.Silu, f"activation {activation}"),
-        (gate_mode != GateMode.SEPARATED, f"gate_mode {gate_mode.value!r}"),
-        (not is_g1u1, "w1 without gate and up"),
-        (block_size_M not in (None, BLOCK_M), f"block_size_M={block_size_M}"),
-        (w1_scale is None or w2_scale is None, "missing w1_scale / w2_scale"),
-    ):
-        if bad:
-            why.append(name)
-    if why:
+    bad = (
+        act not in (dtypes.bf16, dtypes.fp16),
+        dtype not in (None, act),
+        activation != ActivationType.Silu,
+        gate_mode != GateMode.SEPARATED,
+        not is_g1u1,
+        block_size_M not in (None, BLOCK_M),
+        w1_scale is None or w2_scale is None,
+    )
+    if why or any(bad):
+        names = (
+            f"{act} activations",
+            f"{dtype} output from {act} activations",
+            f"activation {activation}",
+            f"gate_mode {gate_mode.value!r}",
+            "w1 without gate and up",
+            f"block_size_M={block_size_M}",
+            "missing w1_scale / w2_scale",
+        )
+        why += [name for b, name in zip(bad, names) if b]
         raise NotImplementedError(
             "a16wi4 (int4 W) fused_moe on gfx11 does not support: " + ", ".join(why)
         )
