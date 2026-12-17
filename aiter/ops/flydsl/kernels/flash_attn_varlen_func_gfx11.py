@@ -43,7 +43,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from . import buffer_ops
-from .flash_attn_func_gfx11 import (
+from .fmha_gfx1100.flash_attn_func_gfx11 import (
     LDS_LIMIT_BYTES,
     LDS_PAD,
     WAVE_SIZE,

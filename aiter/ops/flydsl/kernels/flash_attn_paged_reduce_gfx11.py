@@ -21,7 +21,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from . import buffer_ops
-from .flash_attn_func_gfx11 import WAVE_SIZE, WMMA_MNK
+from .fmha_gfx1100.flash_attn_func_gfx11 import WAVE_SIZE, WMMA_MNK
 from .tensor_shim import (
     _run_compiled,
     buf_base_i64,

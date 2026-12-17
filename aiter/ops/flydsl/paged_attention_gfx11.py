@@ -24,7 +24,6 @@ import math
 
 import torch
 
-from aiter.ops.flydsl.fmha_gfx11 import _MIN_SOFTMAX_SCALE, _gfx11_varlen_config
 from aiter.ops.flydsl.kernels.flash_attn_paged_decode_gfx11 import (
     build_flash_attn_paged_decode_module_gfx11,
 )
@@ -33,6 +32,10 @@ from aiter.ops.flydsl.kernels.flash_attn_paged_gfx11 import (
 )
 from aiter.ops.flydsl.kernels.flash_attn_paged_reduce_gfx11 import (
     build_flash_attn_paged_reduce_module_gfx11,
+)
+from aiter.ops.flydsl.kernels.fmha_gfx1100.fmha_gfx11 import (
+    _MIN_SOFTMAX_SCALE,
+    _gfx11_varlen_config,
 )
 
 __all__ = [

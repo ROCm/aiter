@@ -41,9 +41,9 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from . import buffer_ops
-from .flash_attn_func_gfx11 import LDS_LIMIT_BYTES, WAVE_SIZE, WMMA_MNK
 from .flash_attn_paged_gfx11 import MIN_SCALE_LOG2
 from .flash_attn_varlen_func_gfx11 import NEG_BIG, POS_BIG
+from .fmha_gfx1100.flash_attn_func_gfx11 import LDS_LIMIT_BYTES, WAVE_SIZE, WMMA_MNK
 from .kernels_common import LOG2E as _LOG2E
 from .tensor_shim import (
     _run_compiled,

@@ -4,7 +4,7 @@
 """``flydsl_flash_attn_func`` on gfx11 (RDNA3 / RDNA3.5: gfx110x, gfx115x).
 
 ``flash_attn_func_gfx11`` validates the call and launches
-``kernels/flash_attn_func_gfx11``: BSHD bf16 / f16, any sequence lengths with
+``flash_attn_func_gfx11.py``: BSHD bf16 / f16, any sequence lengths with
 no padding, self- and cross-attention, causal, GQA / MQA, ``head_dim % 8 ==
 0``, packed QKV and fused projection views read in place, ``softmax_scale``,
 ``out=`` and an optional fp32 LSE. ``fmha_kernels.flydsl_flash_attn_func``
@@ -29,19 +29,19 @@ from functools import lru_cache
 
 import torch
 
-from .fmha_kernels import (
+from ...fmha_kernels import (
     _FP8_DTYPES,
     _has_unsupported_internal_overlap,
     _storage_overlaps,
     _torch_dtype_to_str,
 )
-from .kernels.flash_attn_func_gfx11 import (
+from ..flash_attn_varlen_func_gfx11 import (
+    build_flash_attn_varlen_func_module_gfx11,
+)
+from .flash_attn_func_gfx11 import (
     LDS_LIMIT_BYTES,
     build_flash_attn_func_module_gfx11,
     lds_bytes,
-)
-from .kernels.flash_attn_varlen_func_gfx11 import (
-    build_flash_attn_varlen_func_module_gfx11,
 )
 
 __all__ = [
