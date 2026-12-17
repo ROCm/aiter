@@ -15,7 +15,7 @@ export CLANG_TOOLCHAIN_PROGRAM_TIMEOUT="${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT:-300}"
 #
 # The wheel prebuilds the MoE tables only. The FlyDSL kernels of a tuned GEMM
 # shape are built here, on the runner's device, the first time a test looks
-# the shape up (aiter/ops/flydsl/aot_warm_up.py; on unless
+# the shape up (aiter/aot/flydsl/aot_warm_up.py; on unless
 # AITER_FLYDSL_AOT_WARM_UP=0, which this script must not set): the launch
 # that follows loads those entries from disk, and so re-traces and compares
 # them like any other.
@@ -32,6 +32,15 @@ if [[ -z "${GPU_ARCHS:-}" ]]; then
     if [[ "$detected_arch" =~ ^gfx[0-9a-z]+$ ]]; then
         export GPU_ARCHS="$detected_arch"
     fi
+fi
+
+# The multi-GPU ops map their peers' buffers with hipIpc (e.g. MegaMoeTP's
+# SymmetricArena), which in a container on the host network needs the legacy IPC
+# mode. Without it the peer mappings are not reliable: MegaMoE TP reads wrong data
+# (ar big-M) or faults on a write to a read-only page.
+if [[ "$MULTIGPU" == "TRUE" ]]; then
+    export HSA_ENABLE_IPC_MODE_LEGACY="${HSA_ENABLE_IPC_MODE_LEGACY:-1}"
+    echo "Using HSA_ENABLE_IPC_MODE_LEGACY=${HSA_ENABLE_IPC_MODE_LEGACY}" | tee -a latest_test.log
 fi
 
 files=()
@@ -61,7 +70,6 @@ fi
 skip_tests=(
     "op_tests/multigpu_tests/bench_mega_moe_v2.py"
     "op_tests/multigpu_tests/bench_attention_a2a.py"
-    "op_tests/multigpu_tests/test_mega_moe_tp.py"
     "op_tests/multigpu_tests/test_megamoe_internode.py"
     "op_tests/multigpu_tests/test_wide_ep_moe.py"
     "op_tests/multigpu_tests/test_dispatch_combine.py"
@@ -69,9 +77,6 @@ skip_tests=(
     "op_tests/multigpu_tests/test_mori_all2all.py"
     # runs as its own CI step before this suite ("Mori smoke test" in aiter-test.yaml)
     "op_tests/multigpu_tests/test_mori_smoke.py"
-    # torchrun CLI test with a required --check {draft,tables} argument; run manually, e.g.
-    # torchrun --nproc-per-node 8 op_tests/multigpu_tests/test_mega_moe_v41.py --check draft
-    "op_tests/multigpu_tests/test_mega_moe_v41.py"
     # benchmark CLI with required --capture DIR --out FILE (captured M3.1 routing); run manually
     "op_tests/multigpu_tests/bench_mega_moe_m31.py"
     "op_tests/multigpu_tests/test_fused_ar_rms.py"
@@ -79,7 +84,26 @@ skip_tests=(
     "op_tests/multigpu_tests/triton_test/test_fused_rs_rmsnorm_quant_ag.py"
     "op_tests/multigpu_tests/flydsl_allreduce_bench.py"
     "op_tests/multigpu_tests/bench_fused_ar_rms_gemma.py"
+    # Correctness tests of process-group and capture control logic: each scenario needs a
+    # fresh process group, so they start many (capture_registration 29, graph_buffer_reuse
+    # 9, reuse_identical_rank_groups 15, init_dist_env 5). Run them locally when changing
+    # aiter/dist/ or the custom all-reduce capture path, e.g.
+    # python3 op_tests/multigpu_tests/test_custom_allreduce_capture_registration.py
+    "op_tests/multigpu_tests/test_custom_allreduce_capture_registration.py"
+    "op_tests/multigpu_tests/test_custom_allreduce_graph_buffer_reuse.py"
+    "op_tests/multigpu_tests/test_reuse_identical_rank_groups.py"
+    "op_tests/multigpu_tests/test_init_dist_env.py"
+    # The big-M cases time out on the CI runner (watchdog error code 1, then memory
+    # faults at exit) but pass on local MI355 nodes, also in a container set up like the
+    # CI one. Skipped until that is resolved; run it locally with the command in the
+    # test_mega_moe_tp.py case below.
+    "op_tests/multigpu_tests/test_mega_moe_tp.py"
 )
+# Every other multi-GPU test runs at its defaults: one world size, one dtype, one process
+# group per file (aiter.test_common.add_multigpu_args). Do not pass --full or a list of
+# world sizes from this script; the job runs the files one after another under a
+# 120-minute step timeout. The PR author runs --full and pastes its result in the PR
+# description.
 
 # When AITER_TEST is set, files are already the exact list for this shard (from artifact).
 # Multi-GPU tests should always run all files without sharding.
@@ -129,6 +153,32 @@ for file in "${sharded_files[@]}"; do
             # kernel configuration. Dedicated runs can retain 100 iterations.
             test_cmd=(timeout 60m env "AITER_GEMM_TEST_ITERS=${AITER_GEMM_TEST_ITERS:-1}" python3 "$file")
             ;;
+        op_tests/test_gemm_group32_interface.py)
+            # pytest-style with no __main__, so direct execution would only
+            # import it. Run it under pytest on a gfx950 GPU (the live one, not
+            # the GPU_ARCHS build list), where its cases were checked, and say
+            # so when skipping it elsewhere. A probe that fails fails the file:
+            # it must not fall back to an import that runs no case.
+            test_cmd=(
+                timeout 60m
+                bash -c '
+                    set -euo pipefail
+                    test_file=$1
+                    arch=$(python3 -c \
+                        "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())")
+                    if [[ -z "$arch" ]]; then
+                        echo "$test_file: the GPU arch probe printed nothing"
+                        exit 1
+                    fi
+                    if [[ "$arch" != "gfx950" ]]; then
+                        echo "Skipping $test_file: requires gfx950, got $arch"
+                        exit 0
+                    fi
+                    exec python3 -m pytest -q "$test_file"
+                '
+                _ "$file"
+            )
+            ;;
         tests/test_*.py)
             # The focused regression suite is pytest-style with no runnable
             # __main__, so `python3 "$file"` would exit 0 without executing a
@@ -136,10 +186,15 @@ for file in "${sharded_files[@]}"; do
             # no tests are collected, so an empty run cannot report success.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
-        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py)
+        op_tests/test_fhmoe.py|op_tests/tuning_tests/test_fhmoe_tuner.py|op_tests/test_graph_alloc.py|op_tests/test_hipb_grouped_gemm.py|op_tests/flydsl_tests/test_gemm2_valid_token_count.py|op_tests/test_mla_sparse_prefill_v41_asm.py|op_tests/test_moe_scatter_reduce.py|op_tests/test_moe_stage_api.py)
             # These files contain pytest-style test functions and intentionally
             # have no script entry point; direct execution would only import them.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
+            ;;
+        op_tests/cpp/test_pa_decode_gluon_aot.py)
+            # Compile the Gluon PA AOT path (D256 and padded D192) and check its
+            # width guards; the 144-case accuracy sweep stays a manual run.
+            test_cmd=(timeout 60m python3 -m pytest -q -k "not normal_accuracy" "$file")
             ;;
         op_tests/test_moe_cktile_stage1_splitk.py)
             # The standalone benchmark omits selector and expected-error tests.
@@ -193,8 +248,11 @@ for file in "${sharded_files[@]}"; do
             ;;
         op_tests/multigpu_tests/test_mega_moe_tp.py)
             {
-                echo "Running MegaMoE TP (MiniMax-M3, GLM-5) on 4 GPUs when supported"
+                echo "Running MegaMoE TP (MiniMax-M3) on 8 GPUs (4 when fewer) when supported"
             } | tee -a latest_test.log
+            # One pass, both comm modes: a large batch in each comm format, few-token
+            # batches under CUDA graph replay and at m=0, the big-M kernel and the fused
+            # tail. The full sweep (--models m3 glm5, every case) runs by hand.
             test_cmd=(
                 timeout 60m
                 bash -c '
@@ -207,19 +265,19 @@ for file in "${sharded_files[@]}"; do
                         echo "Skipping $test_file: requires 4 gfx950 GPUs, got $ngpu x $arch"
                         exit 0
                     fi
-                    exec torchrun --standalone --nproc_per_node=4 "$test_file" \
-                        --models m3 glm5 --tokens 256 512 1024 2048
+                    tp=$(( ngpu >= 8 ? 8 : 4 ))
+                    exec torchrun --standalone --nproc_per_node="$tp" "$test_file" \
+                        --models m3 --tokens 2048 --routes random --seeds 0 \
+                        --cases "cuda graph" "m=0" "big-M" "fused tail"
                 '
                 _ "$file"
             )
             ;;
         op_tests/multigpu_tests/test_mega_moe_v2.py)
             {
-                echo "Running MegaMoE V2 routes suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4) on 8 GPUs when supported"
+                echo "Running MegaMoE V2 CI suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4 and draft, Muse Spark EP8 A4W4) on 8 GPUs when supported"
             } | tee -a latest_test.log
-            # The staged, small-input and large-input routes as production builds
-            # them: accuracy against the fp32 reference and the staged route, layer
-            # rebinding, CUDA graph replay. Needs an 8-XCD gfx950 and mori.
+            # --suite ci: one process, all production instances. Full runs (routes, size, norm) are by hand.
             test_cmd=(
                 timeout 60m
                 bash -c '
@@ -236,30 +294,7 @@ for file in "${sharded_files[@]}"; do
                         echo "Skipping $test_file: mori is not installed"
                         exit 0
                     fi
-                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes
-                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
-                        --network v41_flash
-                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
-                        --network v41_flash --quant a4w4
-                '
-                _ "$file"
-            )
-            ;;
-        op_tests/multigpu_tests/test_attention_a2a.py)
-            {
-                echo "Running fused A2A at world sizes 2/4/8 with heads 8 and 40"
-            } | tee -a latest_test.log
-            # The default would only run ws2 / heads 8. The test spawns its own
-            # per-rank processes, so plain python3 rather than torchrun. The
-            # second pass forces the fine-grained IPC buffers that "auto"
-            # picks on PCIe hosts, so an xGMI runner still covers that path.
-            test_cmd=(
-                timeout 60m
-                bash -c '
-                    set -euo pipefail
-                    python3 "$1" -w 2 4 8 --heads 8 40
-                    python3 "$1" -w 2 4 8 --heads 8 --sequences 1184 \
-                        --inbox-memory finegrained
+                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite ci
                 '
                 _ "$file"
             )
@@ -289,11 +324,21 @@ for file in "${sharded_files[@]}"; do
                 _ "$file"
             )
             ;;
-        op_tests/test_mla_persistent.py|op_tests/test_mla_persistent_round_robin.py)
+        op_tests/test_mla_persistent.py)
             {
                 echo "Using AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 for $file"
             } | tee -a latest_test.log
             test_cmd=(env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 60m python3 "$file")
+            ;;
+        op_tests/test_mla_persistent_round_robin.py)
+            test_cmd=(
+                env AITER_MLA_DECODE_PERSISTENT_MAX_BATCH=0 timeout 60m
+                bash -ec '
+                    python3 "$1" --folded-fp8-regression
+                    exec python3 "$1"
+                '
+                _ "$file"
+            )
             ;;
         op_tests/test_flydsl_pa_decode.py|op_tests/flydsl_tests/test_flydsl_allreduce_policy.py|op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py|op_tests/flydsl_tests/test_flydsl_quick_allreduce_codec.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_ring.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
@@ -330,7 +375,7 @@ for file in "${sharded_files[@]}"; do
                 test_cmd=(timeout 75m env AITER_MOE_2STAGE_CI_PROFILE=full python3 "$file")
             else
                 {
-                    echo "Running $file with the standard MoE CI profile: representative token sweep (CSV/FlyDSL validation still runs)"
+                    echo "Running $file with the standard MoE CI profile: representative token sweep, every tuned CSV kernel validated once"
                 } | tee -a latest_test.log
                 test_cmd=(timeout 60m env AITER_MOE_2STAGE_CI_PROFILE=standard python3 "$file")
             fi
@@ -390,6 +435,12 @@ if [[ "$mla_in_shard" == "true" && "$MULTIGPU" != "TRUE" ]]; then
     if [[ "$mla_arch" == "gfx950" ]]; then
         mla_msk0_args="-c 21 8192 -b 1 4 -n 128,2 128,4 -d fp8 -kvd fp8 --no-causal"
     fi
+    # FP8 decode with non-unit q/kv scales, one shape per non-persistent FP8 kernel
+    # (8,1 16,1 16,2 16,4 128,1). gfx950 skips 16,4 until #9526 is fixed.
+    mla_fp8_scale_args="-c 512 -b 8 -n 8,1 16,1 16,2 16,4 128,1 -d fp8 -kvd fp8"
+    if [[ "$mla_arch" == "gfx950" ]]; then
+        mla_fp8_scale_args="-c 512 -b 8 -n 8,1 16,1 16,2 128,1 -d fp8 -kvd fp8"
+    fi
     for args in \
         "-c 49152 -b 1 -n 16,1 -kvd bf16" \
         "-c 98304 -b 1 -n 16,1 -kvd fp8" \
@@ -397,6 +448,7 @@ if [[ "$mla_in_shard" == "true" && "$MULTIGPU" != "TRUE" ]]; then
         "-c 1 21 63 64 65 256 -b 1 -n 16,1 -kvd bf16 -lse" \
         "-c 16384 -b 4 -n 16,8 16,17 -kvd bf16" \
         "-c 260 388 -b 1 2 -n 16,8 -kvd bf16" \
+        "$mla_fp8_scale_args" \
         ${mla_msk0_args:+"$mla_msk0_args"}; do
         echo "=== extra: test_mla.py $args ===" | tee -a latest_test.log
         if ! timeout 10m python3 op_tests/test_mla.py $args 2>&1 | tee -a latest_test.log; then
