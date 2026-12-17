@@ -2262,6 +2262,7 @@ struct Fp8QkSource64 : PackedDecodeSource64<true, KvLayout>
     template <bool CacheScales,
               int WaveGroups = 1,
               bool DirectK   = false,
+              bool PrefetchV = false,
               class Pointer,
               class RawPointer>
     __device__ __forceinline__ void
@@ -2275,10 +2276,22 @@ struct Fp8QkSource64 : PackedDecodeSource64<true, KvLayout>
             reinterpret_cast<OPUS_LDS_ADDR const uint8_t*>(reinterpret_cast<uintptr_t>(raw_src));
         const int row = (lane / 8) * 4 + wave;
         // Invalid rows were committed as zero bytes with scale 127, so they
-        // dequantize to zero without a divergent validity branch. Load/convert
-        // each 16-value piece directly: rebuilding RawTile prolongs register
-        // lifetimes and crosses the measured residency threshold.
+        // dequantize to zero without a divergent validity branch.
         auto* lds = reinterpret_cast<OPUS_LDS_ADDR bf16_t*>(reinterpret_cast<uintptr_t>(dst));
+        auto direct_offset = [&](auto j) {
+            return (int(j) * 4 + wave) * H64DirectKLayout::wave_stride + lane * 16;
+        };
+        // For whole queries in the short-tail H64 kernel, issue all four LDS
+        // reads before converting V. Other workers load one fragment at a time.
+        using Raw = opus::vector_t<uint32_t, 4>;
+        Raw raw[4];
+        if constexpr(PrefetchV)
+        {
+            static_assert(DirectK && CacheScales && WaveGroups == 1);
+            opus::static_for<4>([&](auto j) {
+                raw[int(j)] = *reinterpret_cast<OPUS_LDS_ADDR const Raw*>(bytes + direct_offset(j));
+            });
+        }
         opus::static_for<4>([&](auto j) {
             // The two wave groups dequantize opposite halves of V into disjoint
             // LDS addresses. Both groups use the same four row-owner wave IDs.
@@ -2286,11 +2299,9 @@ struct Fp8QkSource64 : PackedDecodeSource64<true, KvLayout>
                 if(__builtin_amdgcn_readfirstlane(threadIdx.x / 256) != int(j) / 2)
                     return;
             const int d = int(j) * 128 + (lane % 8) * 16;
-            const int offset = DirectK
-                                   ? (int(j) * 4 + wave) * H64DirectKLayout::wave_stride + lane * 16
-                                   : row * RawPitch + d;
-            auto bits =
-                *reinterpret_cast<OPUS_LDS_ADDR const opus::vector_t<uint32_t, 4>*>(bytes + offset);
+            const int offset = DirectK ? direct_offset(j) : row * RawPitch + d;
+            auto bits = PrefetchV ? raw[int(j)]
+                                  : *reinterpret_cast<OPUS_LDS_ADDR const Raw*>(bytes + offset);
             float scale;
             if constexpr(CacheScales)
                 scale =
@@ -2395,6 +2406,7 @@ template <class Traits,
           int PVReuse       = 1,
           bool PackQkScales = false,
           bool DirectK      = false,
+          bool PrefetchV    = false,
           class Source>
 __device__ void fp8_qk_decode_accum64(const Source& source,
                                       int valid_kv_len,
@@ -2705,8 +2717,19 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
         // Reuse the sole V slot only after the previous iteration's barrier.
         // The H64 schedule carries scale words across iterations; H128 keeps
         // native LDS scale reads to avoid its measured register-pressure cost.
-        source.template dequant_current<H64Schedule, WaveGroups, DirectK>(
-            raw_cur, s_kv.ptr, warp_id, lane_id, current_scales);
+        auto convert_v = [&](auto prefetch) {
+            source.template dequant_current<H64Schedule, WaveGroups, DirectK, bool(prefetch)>(
+                raw_cur, s_kv.ptr, warp_id, lane_id, current_scales);
+        };
+        if constexpr(PrefetchV)
+        {
+            if(num_kv_tiles >= 6)
+                convert_v(number<1>{});
+            else
+                convert_v(number<0>{});
+        }
+        else
+            convert_v(number<0>{});
 
         D_ACC row_max = track_max<T>(v_s, temperature_scale, actual_max);
         bool below =

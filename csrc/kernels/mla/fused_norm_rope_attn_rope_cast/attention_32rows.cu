@@ -679,7 +679,8 @@ template <bool RotateQ,
           int TailSplits       = 4,
           bool Scheduled       = false,
           bool RangePlan       = false,
-          bool MultiTail       = false>
+          bool MultiTail       = false,
+          bool PrefetchV       = false>
 __device__ __forceinline__ void
 fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {})
 {
@@ -866,18 +867,19 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
                                   HeadTile / 64,
                                   PVReuse,
                                   SeparateH64Rows,
-                                  SeparateH64Rows>(src,
-                                                   end - begin + extend_end - extend_begin,
-                                                   tiles,
-                                                   reinterpret_cast<char*>(kv_tile),
-                                                   q,
-                                                   q_scales,
-                                                   raw_k,
-                                                   o,
-                                                   actual_max,
-                                                   m,
-                                                   l,
-                                                   a.softmax_scale * log2e);
+                                  SeparateH64Rows,
+                                  PrefetchV>(src,
+                                             end - begin + extend_end - extend_begin,
+                                             tiles,
+                                             reinterpret_cast<char*>(kv_tile),
+                                             q,
+                                             q_scales,
+                                             raw_k,
+                                             o,
+                                             actual_max,
+                                             m,
+                                             l,
+                                             a.softmax_scale * log2e);
         }
     }
     else
@@ -1279,7 +1281,10 @@ __global__ __launch_bounds__(256, 2) void forward(FusedNormRopeAttnRopeCastArgs 
                               false,
                               Base,
                               Parts,
-                              true>(a, make_int4(token, -1, 0, 0));
+                              true,
+                              false, // RangePlan
+                              false, // MultiTail
+                              (Base == 256)>(a, make_int4(token, -1, 0, 0)); // PrefetchV
         return;
     }
     else
