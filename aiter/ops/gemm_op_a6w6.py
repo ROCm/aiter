@@ -12,7 +12,7 @@ from torch import Tensor
 from aiter import logger
 
 from ..jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG, compile_ops
-from ..jit.utils.chip_info import find_tuned_cu_row, get_cu_num
+from ..jit.utils.chip_info import find_tuned_cu_row, get_cu_num, get_tuned_cu_nums
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..utility import dtypes
@@ -805,6 +805,7 @@ def _get_GEMM_A6W6_config_cached(
     gfx: str,
     cu_num: int,
     device_index: int | None = None,
+    cu_nums: tuple[int, ...] = (),
 ) -> dict[str, object] | None:
     configs = _load_gemm_a6w6_configs(tuned_file)
     candidates = [(M, N, K, "exact")]
@@ -864,10 +865,12 @@ def get_GEMM_A6W6_config(
     tuned_file = os.path.abspath(
         tuned_file or AITER_CONFIGS.AITER_CONFIG_GEMM_A6W6_FILE
     )
-    device_index = None
+    device_index, cu_nums = None, ()
     try:
         if device is None:
             gfx, cu_num = get_gfx(), get_cu_num()
+            # These follow the current device, so they are part of the cache key.
+            cu_nums = get_tuned_cu_nums(cu_num)
         else:
             device_index = (
                 torch.cuda.current_device() if device.index is None else device.index
@@ -875,7 +878,9 @@ def get_GEMM_A6W6_config(
             gfx, cu_num = _get_device_gfx_cu(device_index)
     except (AssertionError, IndexError, KeyError, RuntimeError):
         return None
-    return _get_GEMM_A6W6_config_cached(M, N, K, tuned_file, gfx, cu_num, device_index)
+    return _get_GEMM_A6W6_config_cached(
+        M, N, K, tuned_file, gfx, cu_num, device_index, cu_nums
+    )
 
 
 @torch.compiler.assume_constant_result
