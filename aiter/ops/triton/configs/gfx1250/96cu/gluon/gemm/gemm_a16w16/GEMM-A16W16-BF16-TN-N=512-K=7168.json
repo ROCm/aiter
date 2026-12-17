@@ -29,9 +29,9 @@
         "BLOCK_K": 64,
         "NUM_KSPLIT": 16,
         "M_PEERS": 1,
-        "NUM_BUFFERS": 5,
-        "num_warps": 1,
-        "LOOP_UNROLL": false
+        "NUM_BUFFERS": 8,
+        "num_warps": 2,
+        "A_IN_REGS": true
     },
     "M_LEQ_16": {
         "kernel_type": "cluster_splitk",
@@ -40,8 +40,8 @@
         "BLOCK_K": 64,
         "NUM_KSPLIT": 16,
         "M_PEERS": 1,
-        "NUM_BUFFERS": 5,
-        "num_warps": 1,
-        "LOOP_UNROLL": false
+        "NUM_BUFFERS": 8,
+        "num_warps": 2,
+        "A_IN_REGS": true
     }
 }
