@@ -607,7 +607,13 @@ def test_gemm(
                 y=y,
             )
 
-        asm_args = (inp["A"], inp["B"], inp["sA"], inp["sB"], y)
+        if knl and "_iod6k" in knl:
+            from aiter.ops.gemm_iod_locality import prepare_mxfp4_iod
+
+            b_iod, sb_iod = prepare_mxfp4_iod(inp["B"], inp["sB"], M, N, K)
+            asm_args = (inp["A"], b_iod, inp["sA"], sb_iod, y)
+        else:
+            asm_args = (inp["A"], inp["B"], inp["sA"], inp["sB"], y)
 
     # Only the low-level asm entry is timed/tabled. (fn, args); args are rotated.
     candidates = {"asm": (run_asm, asm_args)}

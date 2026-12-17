@@ -487,7 +487,13 @@ def test_gemm(
             splitk=splitk if knl_name == "auto" else requested_splitk,
         )
 
-    asm_args = (inp["A"], inp["B"], inp["sA"], inp["sB"])
+    if knl and "_iod" in knl:
+        from aiter.ops.gemm_iod_locality import prepare_mxfp8_iod
+
+        b_iod, sb_iod = prepare_mxfp8_iod(inp["B"], inp["sB"], N, K)
+        asm_args = (inp["A"], b_iod, inp["sA"], sb_iod)
+    else:
+        asm_args = (inp["A"], inp["B"], inp["sA"], inp["sB"])
     candidates = {"asm": (run_asm, asm_args)}
 
     flops = 2 * M * N * K
