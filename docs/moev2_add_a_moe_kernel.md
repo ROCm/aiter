@@ -380,11 +380,12 @@ Legacy's one-off variables are read only during the migration (section 3.9).
   checked unless the mode is `replace`, the stage-2 FP8 tables only while
   AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1, the swiglu_limit tables only
   for a call that reads them;
-- **the swiglu_limit tables**, for a clamped SiLU call (`ranking.clamps_silu`): legacy's
-  rows tuned at one limit (`_tag` `swiglu_limit=<limit>`), one table per limit, read
-  before the main table by `tuned_table.limit_lookup` whatever the user's tables are,
-  as legacy reads them apart; a row whose kernels cannot clamp raises. The MoE tuner
-  writes them under `--swiglu_limit`;
+- **the swiglu_limit tables**, for a SiLU call clamped on per-tensor, per-token or
+  1x128 fp8 (`tuned_table.limit_tag`): legacy's rows tuned at one limit (`_tag`
+  `swiglu_limit=<limit>`), one table per limit, read before the main table by
+  `tuned_table.limit_lookup` whatever the user's tables are, as legacy reads them
+  apart; a row whose kernels cannot apply the clamp is discarded with a warning. The
+  MoE tuner writes them under `--swiglu_limit`;
 - **the power tables**, under AITER_SELECT=power: legacy's power tables
   (`aiter/configs/power_configs/`) converted for this machine to
   `power_configs/moev2/<gfx>_cu<cu_num>/` (`python -m aiter.moev2.dispatch.power`,
@@ -979,6 +980,18 @@ To add, say, Gelu to a stage 1 that now supports it:
    `ActivationType` values, `key_args_supported` lower-case
    names (`"gelu"`). Widening a `Cap` alone does not route a new activation or feature
    to v2; widen the path's arguments too, in both functions.
+
+An activation clamp (`swiglu_limit`) is a capability too. `moe_limits.activation_clamp`
+reads the caller's value once, at the entry, into `ActSpec.swiglu_limit` (the clamp, or
+None): SiLU clamps at a positive finite value (None, 0 and inf do not clamp); Swiglu
+clamps at 7.0 for None and 0, not at all for inf, else at the value; other activations
+and g1u0 calls ignore it. A stage 1 that covers `Op.ACT` lists in `Cap.clamps` what its
+kernels apply per activation kind: `RUNTIME` for a kernel that takes the call's value
+(and runs unclamped), or the fixed values it builds in (`FIXED_SWIGLU`: Swiglu at 7.0
+only). A kind it does not list runs unclamped only. A kernel that clamps only under
+conditions a `Cap` cannot express (CK's SiLU: no split-K, `inter_dim % 128 == 0`)
+rejects such rows in `check_row` and returns no `default_params` there; the ranking then
+needs a later structure that applies the clamp, or the call is declined.
 5. Run `coverage_checks.py --check` (section 8). It prints, per path, the grid keys of
    each kind (`plan`, `gap`, `legacy`, `row`); compare the counts before and after.
 
@@ -1296,6 +1309,9 @@ Then register the path's name where the code and the tests list paths:
 - (not in this PR yet) `tests/moe_dispatch/cross_checkout.py`: `PATHS`;
 - ranking entries for the keys it takes, or `tests/moe_dispatch/known_declines.py`
   entries; otherwise `coverage_checks.py` reports each key legacy runs as a gap.
+- `tests/moe_dispatch/known_unclaimed.py`: the entries of the keys the path now takes
+  go (the check fails on an entry no key matches). A key legacy runs that no path takes
+  must be listed there.
 
 ### 6.5 Decide how dispatch reaches it: `reach`
 
@@ -1469,7 +1485,7 @@ What each gate guards:
 |---|---|
 | `differential.py` | v2 and legacy dispatch a grid key differently (any path) |
 | `snapshot.py` | legacy's dispatch decisions changed |
-| `coverage_checks.py` | a key legacy runs has no v2 plan (unless in `known_declines.py`), a segment's `reach` is wrong, or its boundaries break the op chain's dependencies (`coverage.boundary_errors`) |
+| `coverage_checks.py` | a key legacy runs has no v2 plan (unless in `known_declines.py`) or no path takes it (unless in `known_unclaimed.py`), a segment's `reach` is wrong, or its boundaries break the op chain's dependencies (`coverage.boundary_errors`) |
 | `key_checks.py` | a key's problem does not round-trip to the legacy key, or v2's tuned-table lookup gives other cells than legacy's |
 | `ranking_checks.py` | the ranking table breaks a rule, or `default_plan` of the pick differs from `resolve` |
 | `build_checks.py` | building a shipped row's chosen candidates (`resolver.build`) differs from what `resolve` runs for the row |

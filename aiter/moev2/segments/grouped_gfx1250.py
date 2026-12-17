@@ -27,7 +27,7 @@ from aiter.ops.flydsl.moe_common import (
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec
-from .base import Cap, Segment
+from .base import RUNTIME_CLAMPS, Cap, Segment
 from .mxfp4 import mxfp4, mxfp8
 
 ACTIVATIONS = (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2)
@@ -134,6 +134,7 @@ class GroupedGfx1250(Segment):
                 features=frozenset(features),
                 pads=True,
                 parallel=self.p2p,
+                clamps=RUNTIME_CLAMPS,
             ),
         )
 
