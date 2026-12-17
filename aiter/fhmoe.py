@@ -27,6 +27,7 @@ from dataclasses import replace
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
+from aiter.aot.flydsl.call_warm_up import MOE_REPLAY, replayed_entry
 from aiter.fhmoe_contract import (
     FHMOE_BUFFER_MAX_BYTES,
 )
@@ -638,6 +639,14 @@ def _fhmoe_impl(
 
 
 @torch_compile_guard(gen_fake=fhmoe_fake)
+# As fused_moe_op: the entry of the op's real execution, for torch.compile.
+@replayed_entry(
+    "fhmoe_op",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    outermost=True,
+    **MOE_REPLAY,
+)
 def fhmoe_(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
