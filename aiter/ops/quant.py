@@ -14,7 +14,7 @@ from torch import Tensor
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from ..jit.core import compile_ops
-from ..jit.utils.chip_info import get_cu_num, get_gfx
+from ..jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from ..plugin import route as _route
 from ..utility import dtypes, fp4_utils
 from ..utility import mx_types as _mx_types
@@ -45,6 +45,21 @@ def __getattr__(name):
 # (row length not a multiple of 4), so the interfaces refuse first.
 _SMOOTHQUANT_MAX_COLS = 8192
 
+# GPUs whose kernel converts to fp8: the ones with the fp8 conversion
+# instruction (fp32_to_fp8_scaled_x2 in csrc/include/aiter_opus_plus.h). On any
+# other GPU that conversion is a stub and the kernel writes zeros.
+_SMOOTHQUANT_FP8_ARCHS = frozenset(
+    ("gfx942", "gfx950", "gfx1200", "gfx1201", "gfx1250", "gfx1250-strict")
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _smoothquant_fp8_served() -> bool:
+    """Whether the smoothquant interfaces take an fp8 ``out`` on this GPU: its
+    kernel converts to fp8 and aiter has an fp8 dtype for it (where it has
+    none, dtypes.fp8 is uint8, which the kernel takes for fp4)."""
+    return dtypes.fp8 != torch.uint8 and get_gfx_runtime() in _SMOOTHQUANT_FP8_ARCHS
+
 
 def _smoothquant_operands(
     name: str,
@@ -71,12 +86,15 @@ def _smoothquant_operands(
         raise RuntimeError(
             f"{name}: only fp16 and bf16 input is supported, got {input.dtype}"
         )
-    # Where aiter has no fp8 dtype for the GPU, dtypes.fp8 is uint8, which the
-    # kernel takes for fp4: only int8 is served there.
-    fp8_served = dtypes.fp8 != torch.uint8
-    if out.dtype != dtypes.i8 and not (fp8_served and out.dtype == dtypes.fp8):
-        served = f"int8 and fp8 ({dtypes.fp8})" if fp8_served else "int8"
-        raise RuntimeError(f"{name}: only {served} out is supported, got {out.dtype}")
+    # fp8 only where the kernel converts to it (see _smoothquant_fp8_served).
+    if out.dtype != dtypes.i8 and not (
+        out.dtype == dtypes.fp8 and _smoothquant_fp8_served()
+    ):
+        fp8 = f" and fp8 ({dtypes.fp8})" if _smoothquant_fp8_served() else ""
+        raise RuntimeError(
+            f"{name}: only int8{fp8} out is supported on {get_gfx_runtime()}, "
+            f"got {out.dtype}"
+        )
     # The kernel reads and writes these as fp32 / int32 whatever their dtype.
     for arg, t, dtype in (
         ("x_scale", x_scale, dtypes.fp32),
@@ -105,10 +123,12 @@ def _smoothquant_operands(
         if rows == 0:
             return None
     # Rows of out: flat rows of n for moe (and for a 1D out), else the first n
-    # elements of each last-dim row. Their elements must be adjacent.
+    # elements of each last-dim row. Their elements must be adjacent and the
+    # rows at least n apart (the rows of an expanded out share their memory).
     out_rows = None
     if out.dim() == 2 and out.shape[1] == n:
-        if out.stride(1) == 1:
+        row_stride, stride = out.stride()
+        if stride == 1 and (row_stride >= n or rows == 1):
             out_rows = out
     elif out.dim() > 0:
         width = n if topk_ids is not None or out.dim() < 2 else out.shape[-1]
@@ -117,8 +137,11 @@ def _smoothquant_operands(
                 out_rows = out.view(-1, width)
             except RuntimeError:
                 pass
-            if out_rows is not None and width != n:
-                out_rows = out_rows[:, :n]
+            if out_rows is not None:
+                if out_rows.stride(0) < n and rows > 1:
+                    out_rows = None
+                elif width != n:
+                    out_rows = out_rows[:, :n]
     if out_rows is None or out_rows.shape[0] < rows:
         raise ValueError(
             f"{name}: out must hold {rows} rows of {n} elements, got shape "

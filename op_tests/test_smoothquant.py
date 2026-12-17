@@ -9,6 +9,7 @@ import torch
 
 import aiter
 from aiter import dtypes
+from aiter.ops.quant import _smoothquant_fp8_served
 from aiter.test_common import benchmark, checkAllclose, perftest
 
 # smoothquant_fwd / moe_smoothquant_fwd are served by the HIP kernels of
@@ -16,7 +17,11 @@ from aiter.test_common import benchmark, checkAllclose, perftest
 MAX_COLS = 8192
 YSCALE_RTOL = 1e-5
 I8_SENTINEL = -128  # the kernels write [-127, 127]
-DTYPES = list(itertools.product([dtypes.fp16, dtypes.bf16], [dtypes.i8, dtypes.fp8]))
+# fp8 output is tested on the GPUs whose kernel converts to fp8. On the others
+# the interfaces must refuse it and only int8 is served.
+FP8 = _smoothquant_fp8_served()
+QDTYPES = [dtypes.i8, dtypes.fp8] if FP8 else [dtypes.i8]
+DTYPES = list(itertools.product([dtypes.fp16, dtypes.bf16], QDTYPES))
 
 
 @perftest(num_iters=2)
@@ -308,7 +313,7 @@ def test_moe_v1_wide_topk():
         perm = torch.randperm(expert, generator=g, device="cuda")
         l_ids = ids.long().clamp_min(0)
         for qdtype, use_hash, transpose in itertools.product(
-            [dtypes.i8, dtypes.fp8], [False, True], [False, True]
+            QDTYPES, [False, True], [False, True]
         ):
             ref = x.float().unsqueeze(1) * xscale[perm[l_ids] if use_hash else l_ids]
             skip = ids < 0  # [m, topk], as ref
@@ -328,8 +333,9 @@ def test_smoothquant_layouts():
     numel / n rows whatever its shape and write only the rows they need of an
     ``out`` / ``y_scale`` that may be larger; a strided ``input`` or
     ``x_scale`` gives the result of its contiguous copy. Buffers too small, an
-    ``out`` whose row elements are not adjacent, a strided ``y_scale`` and an
-    ``x_scale`` shorter than a row raise ValueError untouched."""
+    ``out`` whose row elements are not adjacent or whose rows overlap, a
+    strided ``y_scale`` and an ``x_scale`` shorter than a row raise ValueError
+    untouched."""
     m, n, topk, expert = 6, 64, 3, 8
     rows = topk * m
     sq, moe = aiter.smoothquant_fwd, aiter.moe_smoothquant_fwd
@@ -367,8 +373,8 @@ def test_smoothquant_layouts():
             buf, ys = _buffers(m + 1, n, qdtype, pad)
             sq(view(buf).view(qdtype), xi, xs, ys)
             _check(f"smoothquant_fwd {what} pad={pad}", buf, ys, qdtype, ref)
-        buf, ys = _buffers(1, n, qdtype)  # one row given as [n]
-        sq(buf[:1].view(qdtype), x[0].contiguous(), xs0, ys.view(-1)[:1])
+        buf, ys = _buffers(1, n, qdtype)  # one row given as [n], out expanded
+        sq(buf[0].view(qdtype).expand(1, n), x[0].contiguous(), xs0, ys.view(-1)[:1])
         _check("smoothquant_fwd [n]", buf, ys, qdtype, ref[:1])
 
         # moe_smoothquant_fwd: (what, input, x_scale, ids, out of a [rows + 2, n] buffer)
@@ -389,6 +395,7 @@ def test_smoothquant_layouts():
         buf, ys = _buffers(rows + 1, n, qdtype, n, 2)
         q, yc = buf.view(qdtype), ys.view(-1)
         q_t = q.view(2 * n, rows + 2).t()[:, :n]  # row elements rows + 2 apart
+        q_x = q[:1, :n].expand(rows, n)  # rows that share their memory
         cont = torch.empty((rows, n), dtype=dtypes.i8, device="cuda").view(qdtype)
         moe(q[:, :n], x, xscale, ids[:, :0], yc)
         ids = ids.contiguous()
@@ -397,12 +404,15 @@ def test_smoothquant_layouts():
             ("out must hold 6 rows", sq, q[:5, :n], x, xs0, yc),
             ("out must hold 6 rows", sq, q[:m, ::2], x, xs0, yc),
             ("out must hold 6 rows", sq, q_t[:m], x, xs0, yc),
+            ("out must hold 6 rows", sq, q_x[:m], x, xs0, yc),
+            ("out must hold 6 rows", sq, q[:1].expand(m, 2 * n), x, xs0, yc),
             ("y_scale must hold 6", sq, q[:m, :n], x, xs0, yc[:5]),
             ("y_scale must be contiguous", sq, q[:m, :n], x, xs0, ys[:m, :1]),
             (f"x_scale must hold {n}", sq, q[:m, :n], x, xs0[: n - 4], yc),
             (f"out must hold {rows} rows", moe, cont[:-1], x, xscale, ids, yc),
             (f"out must hold {rows} rows", moe, q[:, ::2], x, xscale, ids, yc),
             (f"out must hold {rows} rows", moe, q_t, x, xscale, ids, yc),
+            (f"out must hold {rows} rows", moe, q_x, x, xscale, ids, yc),
             ("out must be contiguous", moe, q[:rows, :n], x, xscale, ids, yc),
             (f"y_scale must hold {rows}", moe, cont, x, xscale, ids, yc[: rows - 1]),
             ("y_scale must be contiguous", moe, cont, x, xscale, ids, ys[:rows, :1]),
@@ -416,9 +426,10 @@ def test_smoothquant_layouts():
 def test_smoothquant_refused():
     """What the HIP kernels cannot serve is refused before any kernel runs,
     with nothing written. RuntimeError: an input that is not fp16 / bf16, an
-    out that is not int8 / fp8, an x_scale / y_scale that is not fp32, ids
-    that are not int32 (the kernels read and write them as such). ValueError:
-    a row length not a multiple of 4 or past MAX_COLS. No rows: no write."""
+    out that is not int8 or (see FP8) fp8, an x_scale / y_scale that is not
+    fp32, ids that are not int32 (the kernels read and write them as such).
+    ValueError: a row length not a multiple of 4 or past MAX_COLS. No rows: no
+    write."""
     m, topk, expert = 3, 2, 4
     rows = topk * m
     sq, moe = aiter.smoothquant_fwd, aiter.moe_smoothquant_fwd
@@ -442,7 +453,8 @@ def test_smoothquant_refused():
 
     for d in (fp32, torch.float64, i8, i32):
         refused(RuntimeError, None, x=d)
-    for d in (torch.uint8, torch.int16, dtypes.fp16, bf16, fp32):
+    not_out = [torch.uint8, torch.int16, dtypes.fp16, bf16, fp32]
+    for d in not_out if FP8 else not_out + [dtypes.fp8]:
         refused(RuntimeError, None, out=d)
     for d in (dtypes.fp16, bf16, torch.float64, torch.int64, torch.int16):
         refused(RuntimeError, "x_scale", xs=d)
@@ -450,8 +462,8 @@ def test_smoothquant_refused():
     for d in (dtypes.fp16, bf16, torch.float64, torch.int64, torch.uint8):
         refused(RuntimeError, "topk_ids", ids=d)
     for n in [MAX_COLS + 4, 2 * MAX_COLS, 66, 1001, 1002, MAX_COLS - 1]:
-        refused(ValueError, str(n), n=n)
-        refused(ValueError, str(n), n=n, out=dtypes.fp8)
+        for qdtype in QDTYPES:
+            refused(ValueError, str(n), n=n, out=qdtype)
 
     xscale = _rand((expert, 64), fp32, 6)
     ids = torch.empty((0, topk), dtype=i32, device="cuda")
@@ -602,7 +614,7 @@ def test_Smoothquant(l_dtype: list, l_m: list, l_n: list):
     print("\nstart topk Smoothquant test")
     for scaleType in [dtypes.fp32]:
         for dtype in [dtypes.fp16, dtypes.bf16][1:]:
-            for qtype in [dtypes.i8, dtypes.fp8][1:]:
+            for qtype in QDTYPES[1:]:
                 for n in l_n:
                     df = []
                     for m in l_m:

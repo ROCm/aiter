@@ -1650,6 +1650,14 @@ __global__ void smooth_per_token_scaled_quant_kernel(DTYPE_O* __restrict__ out,
 
     int smscale_map_idx_list = 0;
     int pre_real_token_idx = -1;
+    static constexpr int32_t vec_size_i =
+        thread_data_size == 0 ? 16 / sizeof(DTYPE_O) : thread_data_size;
+    static constexpr int32_t load_chunk_bytes = sizeof(DTYPE_I) * vec_size_i % 16 == 0 ? 16 : (sizeof(DTYPE_I) * vec_size_i % 8 == 0 ? 8 : 4);
+    using vec_i = opus::vector_t<DTYPE_I, vec_size_i>;
+    using vec_f = opus::vector_t<float, vec_size_i>;
+    // Outside the loop: a row of the same token as the row before it does not load again.
+    vec_f vec_input_f;
+    float* input_f_ptr = reinterpret_cast<float*>(&vec_input_f);
     for(int i = 0; i < chunk_size; i++)
     {
         int i_rem = i & (WARP_SIZE - 1);
@@ -1686,15 +1694,6 @@ __global__ void smooth_per_token_scaled_quant_kernel(DTYPE_O* __restrict__ out,
         {
             continue;
         }
-        static constexpr int32_t vec_size_i =
-            thread_data_size == 0 ? 16 / sizeof(DTYPE_O) : thread_data_size;
-        static constexpr int32_t load_chunk_bytes = sizeof(DTYPE_I) * vec_size_i % 16 == 0 ? 16 : (sizeof(DTYPE_I) * vec_size_i % 8 == 0 ? 8 : 4);
-        // using vec_i = opus::vector_t<DTYPE_I, vec_size_i>;
-        using vec_i = opus::vector_t<DTYPE_I, vec_size_i>;
-        using vec_f = opus::vector_t<float, vec_size_i>;
-
-        vec_f vec_input_f;
-        float* input_f_ptr = reinterpret_cast<float*>(&vec_input_f);
         if (real_token_idx != pre_real_token_idx)
         {
             pre_real_token_idx = real_token_idx;
@@ -3811,13 +3810,16 @@ void smooth_per_token_scaled_quant(
     // A literal, not opus::get_warp_size(): it is a template argument of the kernels launched
     // below, and that function gives 64 in the host pass of every target but 32 in the device
     // pass of a wave-32 target (gfx1250), so the host would launch kernel instances the device
-    // code object does not hold. The tiers built on a 64-lane wave (one-wave, lean) are taken
-    // only when the device's wave has 64 lanes (asked at run time); on a wave-32 device their
-    // calls go to the 4- / 8-wave kernels they ran on before those tiers existed.
+    // code object does not hold. Every short-row tier (rows64, one-wave, lean) is taken only
+    // when the device's wave has 64 lanes (asked at run time); on a wave-32 device their calls
+    // go to the 4- / 8-wave kernels they ran on before those tiers existed. The one-wave and
+    // lean kernels are built on a 64-lane wave; the rows64 kernels are not, but they have not
+    // been run on a wave-32 device.
     constexpr int32_t OneWaveBlockSize = 64;
+    const bool wave64_ps =
+        enable_ps && get_warp_size_func() == static_cast<uint32_t>(OneWaveBlockSize);
     const bool one_wave_ok =
-        enable_ps && num_rows_ptr == nullptr && smooth_scale_map_hash_ptr == nullptr &&
-        get_warp_size_func() == static_cast<uint32_t>(OneWaveBlockSize);
+        wave64_ps && num_rows_ptr == nullptr && smooth_scale_map_hash_ptr == nullptr;
 
     // 64 < cols <= 4096 with a thread group for every row (decided where the grid is, in
     // SMOOTH_PER_TOKEN_SCALED_QUANT_KERNEL_IMPL): the kernels whose arguments are all preloaded
@@ -3850,8 +3852,9 @@ void smooth_per_token_scaled_quant(
     const uint32_t lean_map_dim1_recip =
         lean_map_ok ? static_cast<uint32_t>(((int64_t(1) << 31) + input_dim1 - 1) / input_dim1) : 0;
 
-    // cols == 64 without hash, transpose or num_rows, and not with enable_ps = false (that call
-    // keeps its launch of a thread group for every row, as in the other short-row tiers): rows
+    // cols == 64 on a 64-lane wave, without hash, transpose or num_rows, and not with
+    // enable_ps = false (that call keeps its launch of a thread group for every row, as in the
+    // other short-row tiers): rows
     // side by side in a wave (smooth_per_token_scaled_quant_rows64_kernel). That kernel addresses input, smooth scale,
     // map and out with 32-bit byte offsets from the tensors' starts, so it is launched only when
     // every row it can reach lies in the first 2^31 bytes; anything else takes the launch below.
@@ -3862,7 +3865,7 @@ void smooth_per_token_scaled_quant(
                                      (int64_t)(input_dim0 - 1) * out_row_stride0 + cols;
     const int64_t rows64_smooth_scale_bytes = (int64_t)smooth_scale.numel() * (int64_t)sizeof(float);
     const bool rows64 =
-        enable_ps && cols == 64 && rows > 0 && !transpose_out_dim01 && num_rows_ptr == nullptr &&
+        wave64_ps && cols == 64 && rows > 0 && !transpose_out_dim01 && num_rows_ptr == nullptr &&
         !(smooth_scale_map_ptr != nullptr && smooth_scale_map_hash_ptr != nullptr) &&
         input_stride0_cols >= 0 && input_stride1_cols >= 0 && out_row_stride0 >= 0 &&
         out_row_stride1 >= 0 && (int64_t)rows * (int64_t)sizeof(int) <= rows64_max_bytes &&
