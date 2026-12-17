@@ -2,13 +2,14 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Conv3d tuned-tile lookup on compute partitions, with the partition mocked.
 
-HIP device 0 is an MI355X in SPX mode (256 CUs) and device 1 a partition of an
+Device 0 is an MI355X in SPX mode (256 CUs) and device 1 a partition of an
 MI355X in DPX mode (128 CUs).
 """
 
 import types
 
 import pytest
+import torch
 
 from aiter.jit.utils import chip_info
 from aiter.ops.flydsl import conv_kernels
@@ -24,7 +25,7 @@ def lookup(monkeypatch):
     def run(exact, borrow, device, current):
         monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", DEVICES.get)
         monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-        monkeypatch.setattr(chip_info, "_current_device", lambda: current)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
         monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx950")
         monkeypatch.setattr(chip_info, "get_cu_num", lambda: DEVICES[current][0])
         table = {("gfx950", cu, *KEY): hit for cu, hit in exact.items()}
