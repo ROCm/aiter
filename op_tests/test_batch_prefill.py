@@ -1635,7 +1635,7 @@ def _batch_prefill_gate_inputs(sq, hq, k, v):
 
 def test_batch_prefill_asm_gate():
     """The configurations that the batch-prefill ASM check accepts and rejects."""
-    if skip_test_if(get_gpu_arch() != "gfx950", "batch prefill asm is gfx950-only"):
+    if skip_test_if(get_gfx_runtime() != "gfx950", "batch prefill asm is gfx950-only"):
         return
     from aiter.ops.mha import _can_impl_batch_prefill_asm
 
