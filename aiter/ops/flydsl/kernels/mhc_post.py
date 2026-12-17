@@ -7,11 +7,17 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 
+from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
+
 
 @cache
-def build_post(mode: str, device: int, width: int, streams: int, wide: bool = False):
+def build_post(mode: str, device: int, width: int, streams: int, wide: bool = False, profile: int = -1):
     """Specialize for the output layout and keep compiled handles device-local."""
     vector_rne = mode == "post" and streams == 4 and width == 5120 and not wide
+    model_post = mode == "post" and streams == 4 and width == 5120 and profile >= 0
+    model_weighted = mode == "weighted" and streams == 4 and width == 5120
+    reduce_vector_width = 2
+    reduce_tile_width = 256
     vector_width = 16 if wide else 8
     tile_width = vector_width * 32
 
@@ -105,6 +111,139 @@ def build_post(mode: str, device: int, width: int, streams: int, wide: bool = Fa
             even = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
             output[row, column] = even.bitcast(fx.Float32).to(fx.BFloat16)
 
+    @flyc.kernel
+    def mhc_post_model(
+        output: fx.Tensor, hidden: fx.Tensor, residual: fx.Tensor,
+        post: fx.Tensor, combination: fx.Tensor,
+        vector_width: fx.Constexpr[int], block_columns: fx.Constexpr[int],
+        chunks: fx.Constexpr[int], integer_rne: fx.Constexpr[bool],
+    ):
+        row = fx.block_idx.x
+        base_column = fx.block_idx.y * block_columns * chunks + fx.thread_idx.x * vector_width
+        vector_type = T.vec(vector_width, T.bf16)
+        post_values = []
+        combination_values = []
+        for dest in range_constexpr(streams):
+            post_values.append(post[row, dest])
+        for source in range_constexpr(streams):
+            source_values = []
+            for dest in range_constexpr(streams):
+                source_values.append(combination[row, source, dest])
+            combination_values.append(source_values)
+        # Unroll independent C tiles while reusing the token's coefficients.
+        for chunk in range_constexpr(chunks):
+            column = base_column + chunk * block_columns
+            value = fx.add_offset(fx.get_iter(hidden), row * width + column).load(vector_type).to(fx.Float32)
+            inputs = []
+            for source in range_constexpr(streams):
+                offset = (row * streams + source) * width + column
+                inputs.append(fx.add_offset(fx.get_iter(residual), offset).load(vector_type).to(fx.Float32))
+            for dest in range_constexpr(streams):
+                # Match the existing FlyDSL/HIP post result before BF16 rounding.
+                first = inputs[0] * combination_values[0][dest]
+                factor = fx.Vector.filled(vector_width, post_values[dest], fx.Float32)
+                mixed = fx.fma(value, factor, first)
+                for source in range_constexpr(1, streams):
+                    factor = fx.Vector.filled(vector_width, combination_values[source][dest], fx.Float32)
+                    mixed = fx.fma(inputs[source], factor, mixed)
+                target = fx.add_offset(fx.get_iter(output), (row * streams + dest) * width + column)
+                if const_expr(integer_rne):
+                    bits = mixed.bitcast(fx.Int32)
+                    even = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
+                    target.store(even.bitcast(fx.Float32).to(fx.BFloat16))
+                else:
+                    target.store(mixed.to(fx.BFloat16))
+
+
+    @flyc.kernel
+    def mhc_post_buffer(
+        output: fx.Tensor, hidden: fx.Tensor, residual: fx.Tensor,
+        post: fx.Tensor, combination: fx.Tensor,
+        vector_width: fx.Constexpr[int], block_columns: fx.Constexpr[int],
+        chunks: fx.Constexpr[int], integer_rne: fx.Constexpr[bool],
+    ):
+        row = fx.block_idx.x
+        base_column = fx.block_idx.y * block_columns * chunks + fx.thread_idx.x * vector_width
+        hidden_buffer = ptr_buf_tensor(hidden, fx.BFloat16, unit_elems=vector_width)
+        residual_buffer = ptr_buf_tensor(residual, fx.BFloat16, unit_elems=vector_width)
+        output_buffer = ptr_buf_tensor(output, fx.BFloat16, unit_elems=vector_width)
+        post_values = []
+        combination_values = []
+        for dest in range_constexpr(streams):
+            post_values.append(post[row, dest])
+        for source in range_constexpr(streams):
+            source_values = []
+            for dest in range_constexpr(streams):
+                source_values.append(combination[row, source, dest])
+            combination_values.append(source_values)
+        # Unroll independent C tiles while reusing the token's coefficients.
+        for chunk in range_constexpr(chunks):
+            column = base_column + chunk * block_columns
+            value = buf_copy_load(hidden_buffer, (row * width + column) // vector_width, fx.BFloat16, vector_width).to(fx.Float32)
+            inputs = []
+            for source in range_constexpr(streams):
+                offset = (row * streams + source) * width + column
+                inputs.append(buf_copy_load(residual_buffer, offset // vector_width, fx.BFloat16, vector_width).to(fx.Float32))
+            for dest in range_constexpr(streams):
+                # Match the existing FlyDSL/HIP post result before BF16 rounding.
+                first = inputs[0] * combination_values[0][dest]
+                factor = fx.Vector.filled(vector_width, post_values[dest], fx.Float32)
+                mixed = fx.fma(value, factor, first)
+                for source in range_constexpr(1, streams):
+                    factor = fx.Vector.filled(vector_width, combination_values[source][dest], fx.Float32)
+                    mixed = fx.fma(inputs[source], factor, mixed)
+                target = ((row * streams + dest) * width + column) // vector_width
+                if const_expr(integer_rne):
+                    bits = mixed.bitcast(fx.Int32)
+                    even = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
+                    buf_copy_store(output_buffer, target, even.bitcast(fx.Float32).to(fx.BFloat16), fx.BFloat16, vector_width)
+                else:
+                    buf_copy_store(output_buffer, target, mixed.to(fx.BFloat16), fx.BFloat16, vector_width)
+
+
+    @flyc.kernel
+    def mhc_post_reduce_vector(
+        output: fx.Tensor, hidden: fx.Tensor, residual: fx.Tensor,
+        post: fx.Tensor, combination: fx.Tensor, pre: fx.Tensor,
+    ):
+        row = fx.block_idx.x
+        column = fx.block_idx.y * reduce_tile_width + fx.thread_idx.x * reduce_vector_width
+        post_values = []
+        pre_values = []
+        combination_values = []
+        for dest in range_constexpr(streams):
+            post_values.append(post[row, dest])
+            pre_values.append(pre[row, dest])
+        for source in range_constexpr(streams):
+            source_values = []
+            for dest in range_constexpr(streams):
+                source_values.append(combination[row, source, dest])
+            combination_values.append(source_values)
+        vector_type = T.vec(reduce_vector_width, T.bf16)
+        value = fx.add_offset(fx.get_iter(hidden), row * width + column).load(vector_type).to(fx.Float32)
+        inputs = []
+        for source in range_constexpr(streams):
+            offset = (row * streams + source) * width + column
+            inputs.append(fx.add_offset(fx.get_iter(residual), offset).load(vector_type).to(fx.Float32))
+        total = fx.Vector.filled(reduce_vector_width, 0.0, fx.Float32)
+        for dest in range_constexpr(streams):
+            first = inputs[0] * combination_values[0][dest]
+            factor = fx.Vector.filled(reduce_vector_width, post_values[dest], fx.Float32)
+            mixed = fx.fma(value, factor, first)
+            for source in range_constexpr(1, streams):
+                factor = fx.Vector.filled(reduce_vector_width, combination_values[source][dest], fx.Float32)
+                mixed = fx.fma(inputs[source], factor, mixed)
+            bits = mixed.bitcast(fx.Int32)
+            even = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
+            rounded = even.bitcast(fx.Float32).to(fx.BFloat16).to(fx.Float32)
+            # Preserve BF16 post rounding, then separate FP32 multiply and add.
+            total = total + rounded * pre_values[dest]
+        bits = total.bitcast(fx.Int32)
+        even = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
+        target = fx.add_offset(fx.get_iter(output), row * width + column)
+        target.store(even.bitcast(fx.Float32).to(fx.BFloat16))
+
+
     @flyc.jit
     def launch(
         output: fx.Tensor,
@@ -116,13 +255,45 @@ def build_post(mode: str, device: int, width: int, streams: int, wide: bool = Fa
         rows: fx.Int32,
         stream: fx.Stream,
     ):
-        if const_expr(mode == "post"):
-            mhc_post_vector(output, hidden, residual, post, combination).launch(
-                grid=(rows, width // tile_width, 1), block=(32, 1, 1), stream=stream
-            )
+        if const_expr(model_post):
+            if const_expr(profile == 0):
+                # Enough independent C tiles for decode and launch-bound small prefills.
+                mhc_post_model(output, hidden, residual, post, combination, 2, 256, 1, True).launch(
+                    grid=(rows, 20, 1), block=(128, 1, 1), stream=stream)
+            elif const_expr(profile == 1):
+                mhc_post_model(output, hidden, residual, post, combination, 8, 1024, 1, False).launch(
+                    grid=(rows, 5, 1), block=(128, 1, 1), stream=stream)
+            elif const_expr(profile == 2):
+                mhc_post_model(output, hidden, residual, post, combination, 8, 1024, 5, False).launch(
+                    grid=(rows, 1, 1), block=(128, 1, 1), stream=stream)
+            elif const_expr(profile == 3):
+                mhc_post_buffer(output, hidden, residual, post, combination, 8, 1024, 1, False).launch(
+                    grid=(rows, 5, 1), block=(128, 1, 1), stream=stream)
+            elif const_expr(profile == 4):
+                mhc_post_model(output, hidden, residual, post, combination, 8, 512, 1, False).launch(
+                    grid=(rows, 10, 1), block=(64, 1, 1), stream=stream)
+            elif const_expr(profile == 5):
+                # Reuse coefficients across the full row on captured large prefills.
+                mhc_post_model(output, hidden, residual, post, combination, 8, 1024, 5, True).launch(
+                    grid=(rows, 1, 1), block=(128, 1, 1), stream=stream)
+            else:
+                mhc_post_vector(output, hidden, residual, post, combination).launch(
+                    grid=(rows, width // tile_width, 1), block=(32, 1, 1), stream=stream)
+        elif const_expr(model_weighted):
+            if rows <= 64:
+                mhc_post_reduce_vector(output, hidden, residual, post, combination, pre).launch(
+                    grid=(rows, width // reduce_tile_width, 1), block=(128, 1, 1), stream=stream)
+            else:
+                mhc_post_flydsl(output, hidden, residual, post, combination, pre).launch(
+                    grid=(rows, width // 256, 1), block=(256, 1, 1), stream=stream)
         else:
-            mhc_post_flydsl(output, hidden, residual, post, combination, pre).launch(
-                grid=(rows, width // 256, 1), block=(256, 1, 1), stream=stream
-            )
+            if const_expr(mode == "post"):
+                mhc_post_vector(output, hidden, residual, post, combination).launch(
+                    grid=(rows, width // tile_width, 1), block=(32, 1, 1), stream=stream
+                )
+            else:
+                mhc_post_flydsl(output, hidden, residual, post, combination, pre).launch(
+                    grid=(rows, width // 256, 1), block=(256, 1, 1), stream=stream
+                )
 
     return launch

@@ -1,5 +1,7 @@
 """Dispatch multi-stream mHC post variants on contiguous gfx1250 tensors."""
 
+from bisect import bisect_left
+
 import torch
 
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
@@ -24,24 +26,23 @@ def try_post(output, hidden, residual, post, combination, *, reduce=False, pre=N
         return False
     mode = "post" if not reduce else ("mean" if pre is None else "weighted")
     post = post.view(rows, streams)
+    device = hidden.device
     operands = (hidden, residual, post, combination, post if pre is None else pre)
-    if not all(
-        tensor.device == hidden.device and tensor.is_contiguous()
-        for tensor in (output, *operands)
-    ):
-        return False
-    if any(tensor.dtype != torch.bfloat16 for tensor in (output, hidden, residual)):
-        return False
-    if any(tensor.dtype != torch.float32 for tensor in operands[2:]):
-        return False
-    if any(torch._C._overlaps(output, tensor) for tensor in operands):
-        return False
+    checked = operands if pre is not None else operands[:-1]
+    # Check each tensor once; retain the original dtype, layout and alias guards.
+    for index, tensor in enumerate((output, *checked)):
+        dtype = torch.bfloat16 if index < 3 else torch.float32
+        if tensor.device != device or not tensor.is_contiguous() or tensor.dtype != dtype:
+            return False
+        if index and torch._C._overlaps(output, tensor):
+            return False
     wide = mode == "post" and streams == 4 and rows <= 128 and width % 512 == 0
+    profile = bisect_left((896, 2047, 2304, 4608, 8191, 16384), rows) if mode == "post" and streams == 4 and width == 5120 else -1
     _run_compiled(
-        build_post(mode, hidden.device.index, width, streams, wide),
+        build_post(mode, device.index, width, streams, wide, profile),
         output,
         *operands,
         rows,
-        current_stream_arg(hidden.device),
+        current_stream_arg(device),
     )
     return True
