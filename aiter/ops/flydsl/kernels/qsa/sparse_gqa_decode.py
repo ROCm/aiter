@@ -85,6 +85,8 @@ def _decode_splits(
     else:
         splits = 1 << (min(target // base, _MAX_SPLITS).bit_length() - 1)
     tiles = max(1, ceildiv(n_sel, _BLOCK_N))
+    if base * tiles < num_cus:
+        return tiles
     return ceildiv(tiles, ceildiv(tiles, splits))
 
 
