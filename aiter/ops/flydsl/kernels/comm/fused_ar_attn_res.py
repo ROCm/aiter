@@ -15,7 +15,6 @@
 # epoch-tagged words instead of through a grid barrier.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir.dialects import arith
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr import gpu as fgpu
 from flydsl.expr import math as fmath
@@ -95,6 +94,7 @@ def _any_missing(v, n, epoch):
     x = vi[1] ^ epoch
     for k in range(1, n):
         x = x | (vi[2 * k + 1] ^ epoch)
+    # raw ballot: FlyDSL 0.5.5 has no vote / any-lane API
     b = fx.Int64(rocdl.ballot(T.i64, (x != fx.Int32(0)).ir_value()))
     return b != fx.Int64(0)
 
@@ -120,7 +120,10 @@ def _pin_vec(v, n):
 
 
 def _from_row_above(x):
-    """lanes of rows 0 and 2 get x from 16 lanes up (v_permlane16_swap: one VALU op, no LDS round trip)."""
+    """lanes of rows 0 and 2 get x from 16 lanes up (v_permlane16_swap: one VALU op, no LDS round trip).
+
+    Raw permlane16_swap: FlyDSL 0.5.5 has it only as the private coop _permlane_swap; warp_broadcast and shuffle
+    go through ds_bpermute, the LDS pipe."""
     from flydsl._mlir import ir
     from flydsl._mlir.dialects import llvm
 
@@ -132,8 +135,7 @@ def _from_row_above(x):
 
 
 def _lds_barrier():
-    rocdl.s_waitcnt(lgkmcnt=0)
-    rocdl.s_barrier()
+    fgpu.barrier()
 
 
 def _pin_i32(v):
@@ -192,6 +194,8 @@ def _pin_i4(v):
 
 
 def _endpgm():
+    # raw s_endpgm: FlyDSL 0.5.5 has no exit op; its rewriter's alternative (the rest of the body under `if t < M:`)
+    # is not measured here
     from flydsl._mlir.dialects import llvm
 
     llvm.inline_asm(None, [], "s_endpgm", "", has_side_effects=True)
@@ -240,6 +244,11 @@ def _pub_idx(lane, N_CAND, NV, PERM):
 
 
 def _bperm(v, addr):
+    """v from lane addr // 4 (addr: a byte address, precomputed before the poll).
+
+    Raw ds_bpermute: fgpu.shuffle_idx takes a lane index and bounds-checks it, 4 more VALU per exchange
+    (v_ashrrev + v_cmp_gt + v_cndmask + v_lshlrev, gfx950 ISA), 12 on _finish's critical path.
+    """
     bits = fx.Vector.from_elements([fx.Float32(v)], fx.Float32).bitcast(fx.Int32)[0]
     r = fx.Int32(rocdl.ds_bpermute(T.i32, addr.ir_value(), bits.ir_value()))
     return fx.Vector.from_elements([r], fx.Int32).bitcast(fx.Float32)[0]
@@ -259,64 +268,19 @@ L2E = 1.4426950408889634
 
 
 def _row_sum(x):
-    """sum over each row of 16 lanes into every lane of it: 4 v_add_f32_dpp"""
-    from flydsl._mlir.dialects import llvm
-
-    m = fx.Float32(x)
-    for ctrl in (0xB1, 0x4E, 0x141, 0x140):
-        d = rocdl.update_dpp(
-            T.f32, llvm.mlir_undef(T.f32), m.ir_value(), ctrl, 0xF, 0xF, True
-        )
-        m = m + fx.Float32(d)
-    return m
-
-
-def _swap_sum(x, swap):
-    from flydsl._mlir import ir
-    from flydsl._mlir.dialects import llvm
-
-    xi = fx.Vector.from_elements([fx.Float32(x)], fx.Float32).bitcast(fx.Int32)[0]
-    st = ir.Type.parse("!llvm.struct<(i32, i32)>")
-    r = swap(st, xi.ir_value(), xi.ir_value(), False, False)
-    a = fx.Vector.from_elements(
-        [fx.Int32(llvm.extractvalue(T.i32, r, [0]))], fx.Int32
-    ).bitcast(fx.Float32)[0]
-    b = fx.Vector.from_elements(
-        [fx.Int32(llvm.extractvalue(T.i32, r, [1]))], fx.Int32
-    ).bitcast(fx.Float32)[0]
-    return a + b
+    """sum over each row of 16 lanes into every lane of it"""
+    return fx.Float32(warp_reduce(fx.Float32(x), ReductionOp.ADD, width=16))
 
 
 def _wave_sum(x):
-    """sum over the 64 lanes into every lane: row sums, then v_permlane16_swap and v_permlane32_swap"""
-    return _swap_sum(
-        _swap_sum(_row_sum(x), rocdl.permlane16_swap), rocdl.permlane32_swap
-    )
+    """sum over the 64 lanes into every lane"""
+    return fx.Float32(warp_reduce(fx.Float32(x), ReductionOp.ADD, width=64))
 
 
 def _row_max(x):
-    """max over each row of 16 lanes: 4 DPP steps, v_max_f32 with the lane move folded in (maxnum: the scores are
-    finite or -inf)"""
-    m = fx.Float32(x)
-    for ctrl in (
-        0xB1,
-        0x4E,
-        0x141,
-        0x140,
-    ):  # quad_perm [1,0,3,2], [2,3,0,1], row_half_mirror, row_mirror
-        from flydsl._mlir.dialects import llvm
-
-        d = rocdl.update_dpp(
-            T.f32, llvm.mlir_undef(T.f32), m.ir_value(), ctrl, 0xF, 0xF, True
-        )
-        m = fx.Float32(
-            arith.maxnumf(
-                m.ir_value(),
-                d,
-                fastmath=arith.FastMathFlags.nnan | arith.FastMathFlags.ninf,
-            )
-        )
-    return m
+    """max over each row of 16 lanes into every lane of it (maxnum: the scores are finite or -inf)"""
+    with fx.fastmath("nnan,ninf"):
+        return fx.Float32(warp_reduce(fx.Float32(x), ReductionOp.MAX, width=16))
 
 
 def _finish(
@@ -329,29 +293,28 @@ def _finish(
     gk, gi_l, gj_l, cf = idxs
     live = lane < fx.Int32(N_CAND)
     # log2(e) folded into the rsq argument: rsq(x / L2E^2) = L2E * rsq(x)
-    score = F * fx.Float32(
-        rocdl.rsq(
-            T.f32, (FD * (INV_H / (L2E * L2E)) + SCORE_EPS / (L2E * L2E)).ir_value()
-        )
-    )
+    with fx.fastmath("fast"):
+        score = F * fmath.rsqrt(FD * (INV_H / (L2E * L2E)) + SCORE_EPS / (L2E * L2E))
     score = live.select(score, fx.Float32(float("-inf")))
     fg = _bperm(F, gk)
     # the exchanges take score (ready before the max), so they overlap the max reduction instead of following it
     si = _bperm(score, gi_l)
     sj = _bperm(score, gj_l)
     m = _row_max(score)
-    e = live.select(
-        fx.Float32(rocdl.exp2(T.f32, (score - m).ir_value())), fx.Float32(0.0)
-    )
-    m0 = fx.Float32(rocdl.readlane(T.f32, m, 0))  # lanes past 16 reduced only -inf
-    ei = fx.Float32(rocdl.exp2(T.f32, (si - m0).ir_value()))
-    ej = fx.Float32(rocdl.exp2(T.f32, (sj - m0).ir_value()))
+    with fx.fastmath("afn"):
+        e = live.select(fmath.exp2(score - m), fx.Float32(0.0))
+    # lane 0's max: lanes past 16 reduced only -inf
+    m0 = fx.Float32(fx.coop.warp_broadcast(m, 0, width=WAVE))
+    with fx.fastmath("afn"):
+        ei = fmath.exp2(si - m0)
+        ej = fmath.exp2(sj - m0)
     denom = _row_sum(e)
     term = fx.Float32(cf) * ei * ej * fg
     qe = _wave_sum(term)
     with fx.fastmath("afn"):
         rd = fx.Float32(1.0) / denom
-    sc = fx.Float32(rocdl.rsq(T.f32, (qe * rd * rd * INV_H + OUT_EPS).ir_value()))
+    with fx.fastmath("fast"):
+        sc = fmath.rsqrt(qe * rd * rd * INV_H + OUT_EPS)
     idx = live.select(lane, fx.Int32(N_CAND))
     fx.ptr_store(e * (rd * sc), wbuf + fx.Int64(idx))
 
@@ -510,6 +473,10 @@ def build(
         hstride_b = fx.Int32(bank_stride_b) >> fx.Int32(1)
         bank_half = t * (fx.Int32(bank_stride_t) >> fx.Int32(1))
         gacc = fx.Vector.from_elements([fx.Float32(0.0)] * 4, fx.Float32)
+        # the Gram matrix's 16x16x32 bf16 MFMA: A = B = the staged rows
+        g_mma = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.BFloat16))
+        g_ab = fx.make_rmem_tensor(8, fx.BFloat16)
+        g_c = fx.make_rmem_tensor(4, fx.Float32)
         pv_keep = []
         bank_keep = []
         col_keep = []
@@ -533,6 +500,7 @@ def build(
             # cw first: its hi/lo split then runs while the parts are still in flight, off the all-reduce's path
             cw_lo = _buffer_load(cw_buf, col_f32, 4, fx.Float32)
             cw_hi = _buffer_load(cw_buf, col_f32 + fx.Int32(4), 4, fx.Float32)
+            # raw sched_barrier (here and below): FlyDSL 0.5.5 has no scheduling-barrier op
             rocdl.sched_barrier(0)
             # the all-reduce over the GPUs (Lamport one-shot): push this rank's atom to every peer now
             aglob = t * fx.Int32(A_TOTAL) + valid.select(
@@ -596,7 +564,7 @@ def build(
                     lane8 = _pin_i32(
                         ((lane < fx.Int32(NV)).select(lane, fx.Int32(0))) * fx.Int32(8)
                     )
-                    lane8z = fx.Int64(arith.extui(T.i64, lane8.ir_value()))
+                    lane8z = fx.Uint32(lane8).to(fx.Int64)
                     pub_base = _pin_v64(
                         gaddr
                         + fx.Int64(
@@ -704,9 +672,10 @@ def build(
                             T.vec(4, T.i32),
                         )
                     )
-                gacc = rocdl.mfma_f32_16x16x32_bf16(
-                    T.vec(4, T.f32), [xa, xa, gacc, 0, 0, 0]
-                )
+                g_ab.store(xa)
+                g_c.store(fx.Vector(gacc))
+                fx.mma_atom_call(g_mma, g_c, g_ab, g_ab, g_c)
+                gacc = g_c.load()
                 # the epilogue's bf16 -> f32 unpacking fills the matrix chain's VALU gaps (not after the 2nd barrier)
                 if const_expr(t_ < nvb):
                     row_banks.append(
@@ -796,7 +765,7 @@ def build(
                     )
                 pv_all = _load_all(ptrs)
                 while _any_missing(pv_all, NWG - 1, epoch):
-                    rocdl.s_sleep(1)
+                    rocdl.s_sleep(1)  # raw: FlyDSL 0.5.5 has no sleep op
                     pv_all = _load_all(ptrs)
                 fsum = _tree_sum([tot_c] + _values(pv_all, NWG - 1))
                 # G_ii sits in lane N_CAND + i of the same sum

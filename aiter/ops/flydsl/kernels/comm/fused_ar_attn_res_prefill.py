@@ -76,6 +76,28 @@ def _st16(base_i64, pack, vec):
 KNOBS = ("ps_round", "row_map", "rs_wgs", "stag", "cpq", "cpq_l", "lsync", "p2d")
 
 
+# The workgroup barriers stay raw s_waitcnt + s_barrier: with all 14 as fgpu.barrier() the compiler moved vmcnt waits and
+# loads across them, and the kernel took 1.3-2.6 % longer per call at 1024-2048 tokens (TP8, CUDA graph, ABBA, two runs
+# each, 2026-12-17; 2048 tokens nvb 8: 177.0 against 173.6 us).
+
+
+def _lds_barrier():
+    """LDS writes visible to the workgroup; global loads keep flying."""
+    rocdl.s_waitcnt(lgkmcnt=0)
+    rocdl.s_barrier()
+
+
+def _mem_barrier():
+    """Every wave's global stores done, then the barrier."""
+    rocdl.s_waitcnt(vmcnt=0)
+    rocdl.s_barrier()
+
+
+def _barrier():
+    """The barrier alone: the waits it needs were issued before it."""
+    rocdl.s_barrier()
+
+
 def _dpp_sum(v):
     return warp_reduce(v, ReductionOp.ADD, width=WAVE)
 
@@ -250,8 +272,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                             if okc:
                                 _st16(cq_in, gpc, cvv[u])
                         ctr = ctr + fx.Int32(1)
-                    rocdl.s_waitcnt(vmcnt=0)
-                    rocdl.s_barrier()
+                    _mem_barrier()
                     if tid == fx.Int32(0):
                         if const_expr(not CPQ_L):
                             C.fence_system_release()
@@ -272,10 +293,9 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                         fx.ptr_store(
                             last.select(fx.Int32(1), fx.Int32(0)), sh + fx.Int64(0)
                         )
-                    rocdl.s_waitcnt(lgkmcnt=0)
-                    rocdl.s_barrier()
+                    _lds_barrier()
                     cq_last = fx.Int32(sh[fx.Int32(0)])
-                    rocdl.s_barrier()
+                    _barrier()
                     if (
                         (cq_last == fx.Int32(1))
                         & (tid < fx.Int32(WORLD_))
@@ -306,7 +326,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
             C.spin_until_reached_i32_system(
                 faddr(fx.Int32(START_OFF) + bid * fx.Int32(WORLD_) + tid), flag
             )
-        rocdl.s_barrier()
+        _barrier()
 
         # ---- phase 1: reduce-scatter (main's stage 1) ----
         if const_expr(RSW != NWG):
@@ -328,7 +348,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                                     cq_ep,
                                     acquire=not CPQ_L,
                                 )
-                            rocdl.s_barrier()
+                            _barrier()
                     idxw = (
                         START_ + bid * fx.Int32(TNUM) + lane + itw * fx.Int32(STRIDE_R)
                     )
@@ -338,8 +358,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                         fx.ptr_store(
                             vw[e], sh + fx.Int64(tid * fx.Int32(4) + fx.Int32(e))
                         )
-                    rocdl.s_waitcnt(lgkmcnt=0)
-                    rocdl.s_barrier()
+                    _lds_barrier()
                     if warp_id == fx.Int32(0):
                         accw = atom_bf16_to_f32(
                             fx.Vector.from_elements(
@@ -363,8 +382,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                             )
                         if livew:
                             _st16(my_tmp, idxw - START_, atom_f32_to_bf16(accw))
-                    rocdl.s_waitcnt(lgkmcnt=0)
-                    rocdl.s_barrier()
+                    _lds_barrier()
                     itw = itw + fx.Int32(1)
         else:
             it = fx.Int32(0)
@@ -374,8 +392,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                 v = _ld16(src_in, live.select(idx, START_))
                 for e in range_constexpr(4):
                     fx.ptr_store(v[e], sh + fx.Int64(tid * fx.Int32(4) + fx.Int32(e)))
-                rocdl.s_waitcnt(lgkmcnt=0)
-                rocdl.s_barrier()
+                _lds_barrier()
                 if warp_id == fx.Int32(0):
                     acc = atom_bf16_to_f32(
                         fx.Vector.from_elements(
@@ -399,8 +416,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                         )
                     if live:
                         _st16(my_tmp, idx - START_, atom_f32_to_bf16(acc))
-                rocdl.s_waitcnt(lgkmcnt=0)
-                rocdl.s_barrier()
+                _lds_barrier()
                 it = it + fx.Int32(1)
 
         # ---- phase-2 buffers and per-thread columns ----
@@ -453,8 +469,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                 else:
                     off = base + fx.Int32(i * NWAVES) + wave
                 fx.ptr_store(_dpp_sum(vals[i]), part + fx.Int64(off))
-            rocdl.s_waitcnt(lgkmcnt=0)
-            rocdl.s_barrier()
+            _lds_barrier()
             res = []
             for i in range_constexpr(len(vals)):
                 t = fx.Float32(0.0)
@@ -480,8 +495,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
             return [d, q]
 
         # ---- end_sync, then a grid barrier on this rank ----
-        rocdl.s_waitcnt(vmcnt=0)
-        rocdl.s_barrier()
+        _mem_barrier()
         flag2 = flag + fx.Int32(1)
         if const_expr(LSYNC):
             # every wave passed s_waitcnt vmcnt(0) above: its uncached tmp stores are in memory
@@ -518,7 +532,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                     flag2,
                     acquire=True,
                 )
-        rocdl.s_barrier()
+        _barrier()
         if tid == fx.Int32(0):
             C.store_i32_global_system_monotonic(cnt_addr, flag2)
             if const_expr(not LSYNC):
@@ -538,7 +552,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                     C.store_i32_global_system_monotonic(
                         faddr(fx.Int32(CHE_OFF + GB)), cq_ep
                     )
-        rocdl.s_barrier()
+        _barrier()
 
         pre_buf, bank_buf, cw_buf, ow_buf, out_buf, pout_buf = bufs()
 
@@ -639,7 +653,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                 (bid // fx.Int32(WORLD_)) % fx.Int32(4) * fx.Int32(100 * STAG)
             ).to(fx.Int64)
             while C.memrealtime() < t_go:
-                rocdl.s_sleep(2)
+                rocdl.s_sleep(2)  # raw: FlyDSL 0.5.5 has no sleep op
         if const_expr(P2D):
             # dynamic rows: the first row is bid, every later one is grabbed from a local counter (the grab
             # is issued before the row's loads and read after them, so its latency hides behind the row);
@@ -655,8 +669,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                 row_body(row, turn)
                 if tid == fx.Int32(0):
                     fx.ptr_store(p2_nx, sh + (turn % fx.Int32(2)).to(fx.Int64))
-                rocdl.s_waitcnt(lgkmcnt=0)
-                rocdl.s_barrier()
+                _lds_barrier()
                 row = fx.Int32(sh[turn % fx.Int32(2)]) + fx.Int32(NWG)
                 turn = turn + fx.Int32(1)
             if tid == fx.Int32(0):
