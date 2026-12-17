@@ -203,8 +203,9 @@ def _is_a8w4_gfx942(row: dict) -> bool:
 
 def _caller_gate_mode(row: dict):
     """Gate/up weight layout serving uses for a quant family (gu-interleaved
-    for fp8 activations, as with ATOM_MOE_GU_ITLV=1). gfx1250 takes only the
-    gu-interleaved layout."""
+    for fp8 and fp6 activations, as with ATOM_MOE_GU_ITLV=1). gfx1250 takes only
+    the gu-interleaved layout."""
+    from aiter import dtypes
     from aiter.ops.flydsl.moe_common import GateMode
 
     if is_gfx1250_family(job_arch(row)):
@@ -213,7 +214,9 @@ def _caller_gate_mode(row: dict):
         return GateMode.SEPARATED
     q_dtype_a, q_dtype_w = _name(row["q_dtype_a"]), _name(row["q_dtype_w"])
     mxfp8 = q_dtype_w in _FP8 and _name(row["q_type"]) == "per_1x32"
-    if q_dtype_a in _FP8 and (q_dtype_w == _FP4 or mxfp8):
+    if (q_dtype_a in _FP8 or q_dtype_a == _name(dtypes.fp6)) and (
+        q_dtype_w == _FP4 or mxfp8
+    ):
         return GateMode.INTERLEAVE
     return GateMode.SEPARATED
 
@@ -384,9 +387,9 @@ def _caller_inputs(job: dict) -> dict:
         w2 = empty(experts, model_dim, inter_dim // 2, dtype=q_dtype_w)
         w1_scale = empty(experts * w1_rows, model_dim // 32, dtype=dtypes.fp8_e8m0)
         w2_scale = empty(experts * model_dim, inter_dim // 32, dtype=dtypes.fp8_e8m0)
-        if q_dtype_a in (dtypes.bf16, dtypes.fp16, dtypes.fp8):
+        if q_dtype_a in (dtypes.bf16, dtypes.fp16, dtypes.fp8, dtypes.fp6):
             a8w4_gfx942 = _is_a8w4_gfx942(job)
-            gate_up = q_dtype_a == dtypes.fp8 and not a8w4_gfx942
+            gate_up = q_dtype_a in (dtypes.fp8, dtypes.fp6) and not a8w4_gfx942
             w1 = shuffle_weight_a16w4(w1, 16, gate_up)
             w1_scale = shuffle_scale_a16w4(w1_scale, experts, gate_up)
             w2 = shuffle_weight_a16w4(w2, 16, False)

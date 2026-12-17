@@ -857,7 +857,7 @@ def _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave=
         )
     return (
         q_dtype_a in (dtypes.bf16, dtypes.fp4x2) and gate_mode == GateMode.SEPARATED
-    ) or (q_dtype_a == dtypes.fp8 and gate_mode == GateMode.INTERLEAVE)
+    ) or (q_dtype_a in (dtypes.fp8, dtypes.fp6) and gate_mode == GateMode.INTERLEAVE)
 
 
 def _needs_swiglu_bias_support(dtype, quant_type):
