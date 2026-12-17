@@ -1940,15 +1940,16 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     return Y
 
 
-# (N, K) -> (lowest M, highest M) of the FP8 blockscale GEMMs with BF16 output that go to
-# gemm_a8w8_blockscale_small_m on gfx942, with the same output bits. GLM-5.3-Flash dsa.qkv_a,
-# dsa.o_proj, dsa.q_b and dense MLP gate_up_proj / down_proj (q_b M 1-2, down_proj M 1-8: CK splits K).
+# (N, K) -> (lowest M, highest M) of the FP8 blockscale GEMMs with BF16 output that go to gemm_a8w8_blockscale_small_m
+# on gfx942: GLM-5.3-Flash dsa.qkv_a / o_proj / q_b, dense gate_up_proj / down_proj, with the same bits as CK; and
+# DeepSeek-V3 / R1 q_a_proj + kv_a_proj, where CK splits K, with the bits of that CK instance without split-K.
 BLOCKSCALE_SMALL_M_NK = {
     (2048, 4096): (1, 64),
     (4096, 4096): (1, 64),
     (4096, 1536): (3, 32),
     (6144, 4096): (1, 32),
     (4096, 3072): (9, 64),
+    (2112, 7168): (1, 4),
 }
 
 
@@ -1965,7 +1966,7 @@ def _blockscale_small_m_eligible(XQ, WQ, x_scale, w_scale, dtype) -> bool:
         and x_scale.dtype == w_scale.dtype == dtypes.fp32
         and WQ.shape[1] == k
         and tuple(x_scale.shape) == (m, k // 128)
-        and tuple(w_scale.shape) == (n // 128, k // 128)
+        and tuple(w_scale.shape) == ((n + 127) // 128, k // 128)
         and XQ.is_contiguous()
         and WQ.is_contiguous()
         and x_scale.is_contiguous()

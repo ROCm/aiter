@@ -2741,7 +2741,7 @@ void launch(const void* xq,
             hipStream_t stream)
 {
     const dim3 small(small_m_waves(K) * 64);
-    if(M <= 16 && N / 8 <= 256)
+    if(M <= 16 && N / 8 <= 304)
         gemm_a8w8_blockscale_small_m_kernel<K, 8><<<dim3(N / 8), small, 0, stream>>>(
             (const uint8_t*)xq, x_scale, xs_row, xs_col, (const uint8_t*)wq, w_scale, (uint16_t*)y, M, N);
     else if(M <= 16 && N / 16 <= 256)
@@ -2773,6 +2773,7 @@ void gemm_a8w8_blockscale_small_m_(const void* xq,
     case 4096: a8w8_bs_small_m::launch<4096>(xq, x_scale, xs_row, xs_col, wq, w_scale, y, M, N, stream); break;
     case 1536: a8w8_bs_small_m::launch<1536>(xq, x_scale, xs_row, xs_col, wq, w_scale, y, M, N, stream); break;
     case 3072: a8w8_bs_small_m::launch<3072>(xq, x_scale, xs_row, xs_col, wq, w_scale, y, M, N, stream); break;
+    case 7168: a8w8_bs_small_m::launch<7168>(xq, x_scale, xs_row, xs_col, wq, w_scale, y, M, N, stream); break;
     default: throw std::runtime_error("gemm_a8w8_blockscale_small_m: unsupported K " + std::to_string(K));
     }
     hipError_t err = hipGetLastError();

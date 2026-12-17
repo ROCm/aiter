@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
-"""gemm_a8w8_blockscale_small_m: the same bits as the default blockscale route, per (N, K) and M range."""
+"""gemm_a8w8_blockscale_small_m: the bits of the CK blockscale route (its instance without split-K), and deterministic."""
 import itertools
 import sys
 
 import torch
 
 import aiter
+from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops import gemm_op_a8w8 as g
 from aiter.ops.custom import gemm_a8w8_blockscale_small_m
@@ -33,11 +34,21 @@ def make(m, n, k, kind, seed):
         x[:] = 0
     xq, xs = quant_rows(x)
     w = (torch.randn(n, k, generator=gen) * 0.05).to(dtypes.fp8)
-    ws = torch.rand(n // 128, k // 128, generator=gen) * 0.01 + 0.005
+    ws = torch.rand((n + 127) // 128, k // 128, generator=gen) * 0.01 + 0.005
     return xq, w, xs, ws
 
 
+def ck_split(xq, w):
+    (m, k), n = xq.shape, w.shape[0]
+    cfg = g.get_CKGEMM_config(m, n, k, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE)
+    return cfg if cfg is not None and cfg["libtype"] == "ck" and int(cfg["splitK"]) > 0 else None
+
+
 def reference(xq, w, xs, ws):
+    cfg = ck_split(xq, w)
+    if cfg is not None:
+        y = torch.empty(xq.shape[0], w.shape[0], dtype=dtypes.bf16)
+        return g.gemm_a8w8_blockscale_ck(xq, w, xs, ws, y, splitK=0, kernelName=cfg["kernelName"])
     keep = g._blockscale_small_m_eligible
     g._blockscale_small_m_eligible = lambda *a, **kw: False
     try:
@@ -65,6 +76,19 @@ def main():
         ok = diff == 0 and ddiff == 0
         fails += not ok
         print(f"{'ok' if ok else 'FAIL'} M={m} N={n} K={k} {kind} diff={diff} direct_diff={ddiff}")
+
+    reruns, split_cases = 0, 0
+    for (n, k), m in cases:
+        xq, w, xs, ws = make(m, n, k, "randn", 5)
+        if ck_split(xq, w) is None:
+            continue
+        split_cases += 1
+        first = aiter.gemm_a8w8_blockscale(xq, w, xs, ws, dtypes.bf16).view(torch.int16).clone()
+        for _ in range(4):
+            again = aiter.gemm_a8w8_blockscale(xq, w, xs, ws, dtypes.bf16).view(torch.int16)
+            reruns += int(not torch.equal(again, first))
+    fails += reruns > 0
+    print(f"{'ok' if reruns == 0 else 'FAIL'} same bits on rerun, {split_cases} cases where CK splits K: {reruns} differ")
 
     outside = []
     for (n, k), (lo, hi) in g.BLOCKSCALE_SMALL_M_NK.items():

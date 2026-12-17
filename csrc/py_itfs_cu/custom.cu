@@ -209,14 +209,14 @@ void gemm_a8w8_blockscale_small_m(aiter_tensor_t& XQ,
                 "x_scale, w_scale must be fp32");
     AITER_CHECK(Y.dtype() == AITER_DTYPE_bf16, "Y must be bf16");
     AITER_CHECK(M >= 1 && M <= 64, "M must be 1..64");
-    AITER_CHECK(K == 4096 || K == 3072 || K == 1536, "K must be 4096, 3072 or 1536");
-    AITER_CHECK(N % 128 == 0 && WQ.size(1) == K, "WQ must be [N, K] with N % 128 == 0");
+    AITER_CHECK(K == 4096 || K == 3072 || K == 1536 || (K == 7168 && M <= 16), "K must be 4096, 3072 or 1536, or 7168 with M <= 16");
+    AITER_CHECK(N % 64 == 0 && WQ.size(1) == K, "WQ must be [N, K] with N % 64 == 0");
     AITER_CHECK(XQ.is_contiguous() && WQ.is_contiguous() && Y.is_contiguous(), "XQ, WQ, Y must be contiguous");
     AITER_CHECK(Y.size(0) == M && Y.size(1) == N, "Y must be [M, N]");
     AITER_CHECK(x_scale.is_contiguous() && x_scale.size(0) == M && x_scale.size(1) == K / 128,
                 "x_scale must be contiguous [M, K / 128]");
-    AITER_CHECK(w_scale.is_contiguous() && w_scale.size(0) == N / 128 && w_scale.size(1) == K / 128,
-                "w_scale must be contiguous [N / 128, K / 128]");
+    AITER_CHECK(w_scale.is_contiguous() && w_scale.size(0) == (N + 127) / 128 && w_scale.size(1) == K / 128,
+                "w_scale must be contiguous [ceil(N / 128), K / 128]");
     HipDeviceGuard device_guard(XQ.device_id);
     gemm_a8w8_blockscale_small_m_(XQ.data_ptr(),
                                   reinterpret_cast<const float*>(x_scale.data_ptr()),
