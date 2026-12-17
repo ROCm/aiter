@@ -85,6 +85,9 @@ MANUAL_SCHEMA_OPS = [
 
 
 NONE_WRAPPED_OP = [
+    # The public mha operators already supply the dispatcher and fake kernels.
+    "_mha_fwd_ck",
+    "_mha_bwd_ck",
     # "hipb_create_extension",
     # "hipb_destroy_extension",
     "getHipblasltKernelName",

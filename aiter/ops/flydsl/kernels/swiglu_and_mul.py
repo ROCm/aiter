@@ -21,10 +21,14 @@ An f32 input (the split-K partials summed in f32) is read as f32, 4 per 128b loa
 and rounded to bf16 once, at the output.
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr
 from flydsl.expr.typing import T
+
+from aiter.aot.flydsl.aot_launch import aot_factory
 
 from .act import clamp_gate_up, sigmoid_f32
 
@@ -35,6 +39,8 @@ LIMIT = 7.0
 IN_DTYPES = {"bf16": (fx.BFloat16, 2), "f32": (fx.Float32, 4)}
 
 
+@aot_factory("moe_swiglu_and_mul")
+@functools.cache
 def build_swiglu_and_mul_module(inter_dim: int, in_dtype: str = "bf16"):
     """Return a JIT launcher for fused swiglu_and_mul on interleaved input.
 
