@@ -242,10 +242,24 @@ class Codec:
 @functools.cache
 def codecs_for_block(block: int = BLOCK) -> dict[str, "Codec"]:
     """The wire formats at a given workgroup width."""
+    return codecs_for_virtual_block(validate_block(block))
 
-    block = validate_block(block)
-    nibble = block  # one i32 of nibbles per thread
-    hi2 = block // PAIR  # INT6's dense 2-bit plane, one i32 per lane pair
+
+@functools.cache
+def codecs_for_virtual_block(block: int) -> dict[str, "Codec"]:
+    """The wire formats of a packet of *block* lanes, which need not be a
+    workgroup width: the mesh packs a rank's chunk as one packet of
+    ``rank_atoms * block`` lanes, or of ``tile_atoms * block / world_size``
+    on its lane-split build. Every plane is padded to the 64 B sector grid;
+    at a ``validate_block`` width none needs padding but the scale plane."""
+    block = int(block)
+    if block <= 0 or block % GROUP:
+        raise ValueError(
+            f"a packet must be a positive multiple of {GROUP} lanes, got {block}"
+        )
+    nibble = _round_up_to_sector(block)  # one i32 of nibbles per thread
+    hi2 = _round_up_to_sector(block // PAIR)  # INT6's 2-bit plane, i32 per pair
+    hi1 = _round_up_to_sector(block // 4)  # INT5's 1-bit plane, i32 per quartet
     # One i32 per GROUP threads (4 packed scale bytes), padded to a sector.
     scale = _round_up_to_sector(block // GROUP)
     return {
@@ -272,8 +286,8 @@ def codecs_for_block(block: int = BLOCK) -> dict[str, "Codec"]:
                 bias=16,
                 dequant_bias=_K_HALF2_1040,
                 hi2_i32_off=nibble,
-                scale_i32_off=nibble + (block // 4),
-                rank_tile_i32=nibble + (block // 4) + scale,
+                scale_i32_off=nibble + hi1,
+                rank_tile_i32=nibble + hi1 + scale,
                 n_words_per_thread=2,
                 block=block,
             ),

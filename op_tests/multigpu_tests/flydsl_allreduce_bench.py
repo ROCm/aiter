@@ -433,6 +433,7 @@ CANDIDATE_KNOBS = {
         "low_latency",
         "handshake",
         "tuning",
+        "tile_atoms",
     ),
     ("ring", "ar_rmsnorm"): ("super_tile", "grid_cap", "atoms_per_row", "handshake"),
 }
@@ -450,10 +451,11 @@ _CANDIDATE_COLUMNS = (
     "low_latency",
     "handshake",
     "tuning",
+    "tile_atoms",
     "sets",
 )
 # Columns a candidate file may leave out; a missing one is empty on every row.
-_OPTIONAL_CANDIDATE_COLUMNS = ("low_latency", "handshake", "tuning")
+_OPTIONAL_CANDIDATE_COLUMNS = ("low_latency", "handshake", "tuning", "tile_atoms")
 
 
 @dataclass(frozen=True)

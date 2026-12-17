@@ -315,36 +315,73 @@ handed it the whole tile, so `atoms_per_row` may be any divisor of the tile's 8
 atoms. The ring normalizes chunk by chunk, so its row still has
 to fit one rank's `8 / world_size` atoms.
 
-A split row (one token row over several workgroups; opt-in with
-`AITER_FLY_AR_FUSED_SPLIT=1`) joins its sum of squares
-through an integer atomic in HBM, so that every rank decodes the same bits. The
-sum is therefore a fixed-point number, not an fp32 one:
+A rung of a width's own mesh ladder can set `block`
+(`FusedTwoShotRung.block`), the workgroup width of that rung. The rung uses
+the width's native geometry at that block, or pads the row (`h_pad`) if there
+is none. A narrow block gives more tiles per payload at the cost of padding
+bytes. This helps small payloads on widths whose only native block is wide
+(7168: block 896, 5120: block 640, 8 rows per tile), where few workgroups
+run. Large payloads fill the GPU anyway, so they keep the native geometry. An
+MXFP4 build never pads, so it keeps the width's own geometry. On a padded
+low-latency rung that geometry is not 256 threads wide, so the MXFP4 build of
+that rung runs without the low-latency prefetch.
 
-* Resolution is 2**-22 per wave partial. Rows with a tiny RMS (about 1e-3, where
-  `eps` dominates) can differ from the unsplit build in a bf16 ulp on a small
-  share of lanes (under 1%). Ranks still agree bit for bit.
-* A wave partial that is not finite, or too large for the fixed point, makes the
-  row's `out` NaN.
-* Range: a wave of `512 * atoms` elements poisons its row when its sum of
-  squares reaches the limit below. `out` of that row is then NaN on every
-  rank. `residual_out` and other rows are not affected, and the unsplit build
-  has no limit. The limit falls with the writer count `n = hidden / (512 *
-  atoms)`:
+Every block from 128 threads up builds at every TP, TP8 included. The mesh
+fanout stores one quad per (destination, sector) of a stripe and covers a
+rank-tile in as many stripes as it takes (`mesh_stripe_width`): at block 128
+and TP8 that is 4 sectors a stripe, three stripes for INT4's 9 sectors. A
+128-thread tile is 16 KiB, so a grid of 256 workgroups covers 4 MiB in one
+pass. That is why the TP8 xGMI ladders run block 128 only up to 4 MiB: past
+it the workgroups take a second tile, and the build is about 40 % slower than
+block 256.
 
-  | `n` | wave sum of squares | single element | first bf16 that poisons |
-  |---:|---:|---:|---:|
-  | 2-3 | 2**29 | 23170.5 | 23296 |
-  | 4-7 | 2**28 | 16384 | 16384 |
-  | 8-15 | 2**27 | 11585.2 | 11648 |
-  | 16-31 | 2**26 | 8192 | 8192 |
+A mesh rung of a width's ladder can also set `tile_atoms` with its `block`
+(`FusedTwoShotRung.tile_atoms`). That picks the **lane-split** build
+(`make_quick_allreduce_mesh_kernel(tile_atoms=A)`):
 
-  The element is a value of `residual_out`. Other elements of the wave lower
-  its limit. Leave `AITER_FLY_AR_FUSED_SPLIT` off where a row can reach these
-  values. `test_one_shot_allreduce_rmsnorm_split_poison` checks each boundary
-  to the bf16 step.
-* A split row takes at most 31 writers (5-bit arrival and poison counts), so
-  hidden is limited to about 15.9k at `atoms=1` and 31.7k at `atoms=2`. A wider
-  one has no split build and runs unsplit.
+* A tile is `A` atoms of `block` threads. A token row is `A` atoms of
+  `T = hidden / (8 A)` consecutive threads.
+* Each rank owns `block / world_size` lanes of every atom, rather than whole
+  atoms. On the wire, a rank's share is one packet of `A * block /
+  world_size` lanes, padded to the 64 B sector grid.
+
+The block no longer follows the width, and nothing is padded. Every multiple
+of 1024 up to 8192 builds at blocks 128, 256 and 512, including 5120, whose
+only atom-split block is 640. The loader checks the geometry at the width
+(`allreduce_policy.lane_split_geometry`). An MXFP4 build of a lane-split rung
+uses the width's own atom-split geometry.
+
+Both ownerships run the same kernel body. Unit (atom `a`, thread `i`) of a tile
+maps to (owner rank, virtual lane `v` of the owner's packet). The owner reduces
+`v` on thread `v % block`, in round `v // block`:
+
+* **Atom split**: owner `a // rank_atoms`, `v = (a % rank_atoms) * block + i`.
+  The reducing thread holds the unit, so its own share stays in registers.
+* **Lane split**: owner `i // w`, `v = a * w + i % w`. Its own share passes
+  through an LDS area, one slot per sub-tile.
+
+A rank's chunk is one packet of `rank_atoms * block` or `tile_atoms * w` lanes
+(`codecs_for_virtual_block`). The all-gather packet is staged once and pushed
+to every peer. So the lane split takes everything the atom split does: either
+handshake, any super-tile, every codec and knob, and the low-latency build. A
+lane-split low-latency rung may be any block; an atom-split one is 256
+threads.
+
+A split row (one token row over several workgroups, from a `split` rung of
+the one-shot ladder) joins its sum of squares through HBM:
+
+* Each wave of each slice stores its fp32 partial, tagged with an epoch, to
+  its own slot (one cache line per slot, so writers do not contend).
+* Each wave waits for all slots of the row, then sums them in writer order.
+  The order is fixed, so all ranks get the same bits.
+* The unsplit build sums its waves in the same order. With one atom per
+  thread, a split row's `out` is therefore bit-identical to the unsplit
+  build's, NaN and Inf included
+  (`test_one_shot_allreduce_rmsnorm_split_exchange`). With more atoms per
+  thread the waves hold different elements, and `out` can differ in the last
+  ulp.
+* A row has at most 64 writers (one per lane of the polling wave). This limits
+  hidden to 32k at `atoms=1` and 64k at `atoms=2`. A wider row runs unsplit.
 
 `CudaCommunicator.fused_allreduce_rmsnorm` uses the fused kernels with the
 same split as the plain all-reduce:
@@ -574,7 +611,6 @@ overrides included.
 | Variable | Effect |
 |---|---|
 | `AITER_FLY_AR_FUSED_HIDDENS` | Comma-separated hidden sizes to build at startup, for example `4096,7168`. It does not limit the widths: other supported widths are still built on first use outside a graph capture. |
-| `AITER_FLY_AR_FUSED_SPLIT` | `1` lets the fused one-shot split a token row over several workgroups, where its ladder has a split rung. Not set (the default): every rung runs unsplit. Set it the same on every rank. |
 | `AITER_FLY_AR_FUSED_LADDERS` | Path to a ladder file to read instead of `aiter/ops/flydsl/configs/comm/fused_allreduce_ladders.json`. Read once at import; a malformed file raises `ValueError` naming the bad entry. Set it to the same file on every rank, or the fused path declines. |
 | `AITER_FLY_AR_FUSED_ONESHOT_MIN_BYTES` | The minimum of the fused one-shot window. |
 | `AITER_FLY_AR_FUSED_ONESHOT_MAX_BYTES` | The maximum of the fused one-shot window. |

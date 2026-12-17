@@ -20,11 +20,11 @@ will carry:
   :func:`scale_by_weight`, kept as three steps rather than one call so a caller
   can issue the ``residual_out`` store *before* the reduction's barrier instead
   of behind it.
-* **RMSNorm across workgroups** -- the ``xchg_*`` helpers: the arithmetic of
-  the one i64 word through which the one-shot's split build joins a row's sum
-  of squares over K workgroups. The spin that waits on it is a ``@flyc.jit``
-  helper in ``one_shot_allreduce_rmsnorm``, since only rewritten code may
-  branch at runtime.
+* **RMSNorm across workgroups** -- the ``xchg_*`` helpers: the HBM slots (one
+  fp32 partial per writer) that join a split row's sum of squares over K
+  workgroups in the one-shot. The wait loop is a ``@flyc.jit`` helper in
+  ``one_shot_allreduce_rmsnorm``, because only rewritten code can branch at
+  runtime.
 
 The epilogue objects that put these together live next to their schedules:
 ``one_shot_allreduce_rmsnorm`` and ``quick_allreduce_rmsnorm``.
@@ -54,6 +54,8 @@ from ...allreduce_policy import (
 from .transport import (
     ATOMS,
     WAVE,
+    _buffer_load,
+    _buffer_ptr,
     atom_bf16_to_f32,
     atom_f32_to_bf16,
     make_hbm_operand,
@@ -297,12 +299,24 @@ class RowIO:
     tensor bounded by the live payload.
     """
 
-    def __init__(self, *, operand, atom_row, copy, copy_atom, atoms_per_tile):
+    def __init__(
+        self, *, operand, atom_row, copy, copy_atom, atoms_per_tile, gain=None
+    ):
         self.operand = operand
         self._atom_row = atom_row
         self._copy = copy
         self._copy_atom = copy_atom
         self._atoms_per_tile = atoms_per_tile
+        self._gain = gain
+
+    def load_gain(self, buf, ptr_i64, atom):
+        """This thread's 16 B of *atom* of the gain row (``hidden`` wide, the
+        same for every token). *buf* is ``operand(ptr, records=hidden * 2)``;
+        a row-group build reads the raw pointer instead, since its row groups
+        all take the same columns."""
+        if self._gain is None:
+            return self.load(buf, fx.Int32(0), atom)
+        return self._gain(ptr_i64, atom)
 
     def load(self, buf, tile, atom):
         """This thread's 16 B of *atom* of *tile* of *buf*, as raw i32x4."""
@@ -340,13 +354,33 @@ def make_row_io(
     padded: bool,
     hidden: int | None,
     bound_rows: bool,
+    row_threads: int | None = None,
 ):
     """The :class:`RowIO` of one kernel, built in its body.
 
     A tile is ``rows_per_tile`` rows of ``atoms_per_row`` atoms, rows
     ``row_stride_i32`` apart in HBM. *bound_rows* says whether a padded build's
     tiles can outrun ``M`` (see ``nbytes`` in :func:`make_rowbuf_atom_row`).
+
+    *row_threads* (``T``, a divisor of *block*; default *block*) is how many
+    consecutive threads hold a row. Below *block* the tile has ``block / T``
+    row groups: atom ``a`` of thread ``i = g T + l`` is row
+    ``(a // atoms_per_row) * (block / T) + g``, i32 columns
+    ``((a % atoms_per_row) * T + l) * 4 ..+4`` (the lane-split mesh).
     """
+    groups = 1 if row_threads is None else block // int(row_threads)
+    if groups > 1:
+        return _make_grouped_row_io(
+            tid=tid,
+            nbytes=nbytes,
+            num_tiles=num_tiles,
+            block=block,
+            atoms_per_row=atoms_per_row,
+            rows_per_tile=rows_per_tile,
+            row_stride_i32=row_stride_i32,
+            padded=padded,
+            row_threads=int(row_threads),
+        )
     atoms_per_tile = rows_per_tile * atoms_per_row
     hbm_i32_ptr = fx.PointerType.get(
         T.i32, address_space=fx.AddressSpace.Global, alignment=16
@@ -394,6 +428,84 @@ def make_row_io(
         copy=copy,
         copy_atom=copy_atom,
         atoms_per_tile=atoms_per_tile,
+    )
+
+
+def _make_grouped_row_io(
+    *,
+    tid,
+    nbytes,
+    num_tiles,
+    block: int,
+    atoms_per_row: int,
+    rows_per_tile: int,
+    row_stride_i32: int,
+    padded: bool,
+    row_threads: int,
+):
+    """``make_row_io`` with ``block / row_threads`` row groups (see there)."""
+    if padded:
+        raise ValueError("a row-group build does not pad hidden")
+    groups = block // row_threads
+    atom_rows = rows_per_tile // groups
+    atoms_per_tile = atom_rows * atoms_per_row
+    hbm_i32_ptr = fx.PointerType.get(
+        T.i32, address_space=fx.AddressSpace.Global, alignment=16
+    )
+    # (tile, atom row, atom in row, row group, i32 of the group's T lanes).
+    hbm_layout = fx.make_layout(
+        (num_tiles, atom_rows, atoms_per_row, groups, row_threads * ATOM_I32),
+        (
+            rows_per_tile * row_stride_i32,
+            groups * row_stride_i32,
+            row_threads * ATOM_I32,
+            row_stride_i32,
+            1,
+        ),
+    )
+    group_layout = fx.make_layout(
+        (groups, row_threads * ATOM_I32), (row_stride_i32, 1)
+    )
+    thread_layout = fx.make_layout((groups, row_threads), (row_threads, 1))
+    copy_atom = fx.make_copy_atom(rocdl.BufferCopy128b(), fx.Int32)
+    copy = fx.make_tiled_copy_tv(
+        copy_atom, thread_layout, fx.make_layout((1, ATOM_I32), (1, 1))
+    ).get_slice(tid)
+
+    def atom_row(buf, tile, atom):
+        r, a = divmod(atom, atoms_per_row)
+        return fx.make_view(
+            fx.get_iter(
+                fx.slice(buf, (tile, fx.Int32(r), fx.Int32(a), None, None))
+            ),
+            group_layout,
+        )
+
+    # The gain's i32 columns of this thread: (atom in row, lane in group, word).
+    _g, lane = fx.idx2crd(tid, thread_layout).unpack()
+    gain_layout = fx.make_layout(
+        (atoms_per_row, row_threads, ATOM_I32), (row_threads * ATOM_I32, ATOM_I32, 1)
+    )
+
+    def gain(ptr_i64, atom):
+        off = fx.get_scalar(fx.crd2idx((fx.Int32(atom), lane, fx.Int32(0)), gain_layout))
+        rsrc = _buffer_ptr(
+            ptr_i64, T.i32, 16, fx.Int64(atoms_per_row * row_threads * 16)
+        )
+        return _buffer_load(rsrc, off, ATOM_I32, fx.Int32)
+
+    return RowIO(
+        operand=make_hbm_operand(
+            padded=False,
+            nbytes=nbytes,
+            hbm_i32_ptr=hbm_i32_ptr,
+            hbm_layout=hbm_layout,
+        ),
+        atom_row=atom_row,
+        copy=copy,
+        copy_atom=copy_atom,
+        atoms_per_tile=atoms_per_tile,
+        gain=gain,
     )
 
 
@@ -608,7 +720,7 @@ def wave_reduce_add(values):
     return sums
 
 
-def block_reduce_add(values, *, tid, block: int, lds=None):
+def block_reduce_add(values, *, tid, block: int, lds=None, group_threads=None):
     """Block-wide sums of *values*, one per row, broadcast to every thread.
 
     Two levels: a full-wave ``shuffle_xor`` butterfly, then the cross-wave
@@ -643,11 +755,23 @@ def block_reduce_add(values, *, tid, block: int, lds=None):
         lds[fx.Int32(row * n_waves) + wid] = locals_[row]
     gpu.barrier()
 
+    # *group_threads* (a multiple of the wave) splits the block into thread
+    # groups that each reduce their own rows: the lane-split mesh holds a row
+    # on ``group_threads`` consecutive threads. A thread sums only its group's
+    # waves, in wave order.
+    group = block if group_threads is None else int(group_threads)
+    waves_per_group = group // WAVE
+    first = None
+    if const_expr(group != block):
+        first = (tid // fx.Int32(group)) * fx.Int32(waves_per_group)
     totals = []
     for row in range_constexpr(len(locals_)):
         total = None
-        for w in range_constexpr(n_waves):
-            v = fx.Float32(lds[fx.Int32(row * n_waves + w)])
+        for w in range_constexpr(waves_per_group):
+            slot = fx.Int32(row * n_waves + w)
+            if const_expr(first is not None):
+                slot = slot + first
+            v = fx.Float32(lds[slot])
             total = v if total is None else total + v
         totals.append(total)
     return totals
@@ -713,101 +837,104 @@ def rstd_from_total(total, eps, hidden: int):
     return fmath.rsqrt(total * (1.0 / hidden) + eps)
 
 
-def rms_rstd(rows, eps, hidden: int, *, tid, block: int, lds=None):
+def rms_rstd(rows, eps, hidden: int, *, tid, block: int, lds=None, group_threads=None):
     """``rsqrt(mean(x^2) + eps)`` per row, on the fp32 values.
 
     *rows* is a list of lists: the fp32 atoms of each row this thread holds. The
     reciprocal square root is taken on the fp32 accumulator rather than on the
     bf16 already stored to ``residual_out``, which is what the reference does.
     """
-    totals = block_reduce_add(rms_local_sumsq(rows), tid=tid, block=block, lds=lds)
+    totals = block_reduce_add(
+        rms_local_sumsq(rows), tid=tid, block=block, lds=lds, group_threads=group_threads
+    )
     return [rstd_from_total(t, eps, hidden) for t in totals]
 
 
-# -- RMSNorm across workgroups: the split-row exchange word ---------------------
+# -- RMSNorm across workgroups: the split-row exchange slots --------------------
 #
-# A row split over K workgroups joins its sum of squares through one i64 word
-# per (parity, row group) in HBM. Every contributing wave atomically adds
+# A split row spans K workgroups. Each wave of the row (a "writer") stores its
+# fp32 partial sum of squares to its own HBM slot:
 #
-#     fixed(partial) * 2**XCHG_COUNT_BITS + 1          a finite partial
-#     (1 << XCHG_ARRIVAL_BITS) + 1                     a poisoned one
+#     slot word = (epoch << 32) | bits(fp32 partial)
 #
-# so the word is ``2**10 * (sum of fixed partials) + 2**5 * (poisoned) +
-# (arrivals)`` as a single integer. Integer addition is order-independent, so
-# every rank and every wave decodes bit-identical sums whatever order the waves
-# arrive in. Count and sum move in one atomic op, so a reader that sees the count
-# complete sees the sum complete: no fence needed.
+# Protocol:
 #
-# A partial that is not finite, or too large for the fixed point, is "poisoned":
-# it adds no sum, only a mark, and a row with any mark decodes as NaN.
+# * The writer stores the word with one single-copy-atomic 64-bit store. A
+#   reader that sees the epoch also sees the partial, so no fence is needed.
+# * Each reader waits until all slots of the row hold the current epoch, then
+#   sums the partials in writer order.
+# * The order is fixed, so all waves on all ranks get the same bits. It is
+#   also the order of ``block_reduce_add``. With one atom per thread, a split
+#   row therefore gives the same total as the unsplit build.
+# * NaN and Inf propagate as in the unsplit build.
+# * Each slot has its own cache line. Writers that share a line contend for it.
 #
-# The word is never reset. A reader keeps the value it last saw complete on
-# this parity (``prev``); ``d = cur - prev`` is this call's contribution, done
-# when ``d % 2**5 == n_writers``, and its sum is ``d >> 10``. Wrap-around of the
-# 64-bit word is harmless: the deltas are exact modulo 2**64.
+# Epoch and parity:
+#
+# * The epoch counts the split rows a workgroup has finished. It persists
+#   across launches and is never reset.
+# * Slots come in two parities, ``epoch & 1``. Two are enough: a writer writes
+#   a parity again only after the next row completes, and that row needs a
+#   slot from every reader, which each reader writes only after it has read
+#   this one.
+# * Nothing is re-armed. A slot from an older epoch reads as "not arrived".
+# * The buffer starts zeroed, so the first epoch is 1. A u32 epoch wraps after
+#   2**32 rows; no slot is that old.
 
-#: Fixed-point fraction bits of a partial sum of squares.
-XCHG_FIX_BITS = 22
-#: Bits of the arrival count, and of the poison count above it. One call's
-#: writers must fit each, since a full field would carry into the next.
-XCHG_ARRIVAL_BITS = 5
-#: Low bits of the word that are not the sum: arrivals, then poisoned writers.
-XCHG_COUNT_BITS = 2 * XCHG_ARRIVAL_BITS
-#: One call's summed fixed-point partials stay below ``2**XCHG_SUM_BITS``, so
-#: ``d`` stays a positive i64 (``2**10 * 2**53 = 2**63``).
-XCHG_SUM_BITS = 63 - XCHG_COUNT_BITS
-#: Words live one per cache line, so row groups never share one.
-XCHG_LINE_BYTES = 128
+#: Slot sets: one that a row reads, one that the next row writes.
+XCHG_PARITIES = 2
+#: Size of one slot word: epoch (high 32 bits) and fp32 partial (low 32 bits).
+XCHG_SLOT_BYTES = 8
+#: Distance between slots: one cache line, so writers never share a line.
+XCHG_SLOT_STRIDE = 128
+#: Maximum writers per row: the reading wave polls one slot per lane.
+XCHG_MAX_WRITERS = WAVE
 
 
-def xchg_clamp_units(n_writers: int) -> int:
-    """Largest fixed-point partial, in units, that one of *n_writers* may
-    contribute; a partial at or above it is poisoned instead.
-
-    A power of two, so it is exact in f32; ``n_writers`` of them sum below
-    ``2**XCHG_SUM_BITS``.
-    """
+def xchg_check_writers(n_writers: int) -> None:
+    """Raise unless one wave can poll *n_writers* slots (one per lane)."""
     n = int(n_writers)
-    if not 0 < n < (1 << XCHG_ARRIVAL_BITS):
+    if not 0 < n <= XCHG_MAX_WRITERS:
         raise ValueError(
-            f"a split-row exchange counts arrivals in {XCHG_ARRIVAL_BITS} bits, so "
-            f"it takes 1..{(1 << XCHG_ARRIVAL_BITS) - 1} writers, got {n}"
+            f"a split-row exchange polls one slot per lane, so it takes "
+            f"1..{XCHG_MAX_WRITERS} writers, got {n}"
         )
-    return 1 << (((1 << XCHG_SUM_BITS) - 1) // n).bit_length() - 1
 
 
-def xchg_contribution(partial, n_writers: int):
-    """The i64 a writer adds to the exchange word for its fp32 *partial*.
+def xchg_group_bytes(n_writers: int) -> int:
+    """Bytes of one row group's slots in one parity: one cache line per writer."""
+    xchg_check_writers(n_writers)
+    return int(n_writers) * XCHG_SLOT_STRIDE
 
-    ``partial`` is a sum of squares, so ``>= 0``. Below ``xchg_clamp_units`` it
-    is rounded to the nearest fixed-point unit. Otherwise -- too large, or NaN
-    or Inf, which compare false -- the writer is marked poisoned, and the
-    float-to-int conversion never sees the value. Both arms are computed and selected,
-    so there is no branching.
+
+def xchg_slot_word(partial, epoch):
+    """The i64 slot word: *epoch* (i32) in the high half, the bits of
+    *partial* (f32) in the low half."""
+    bits = fx.Int64(partial.bitcast(fx.Int32)) & fx.Int64(0xFFFFFFFF)
+    return (fx.Int64(epoch) << fx.Int64(32)) | bits
+
+
+def xchg_slot_epoch(word):
+    """The epoch of a slot word."""
+    return fx.Int32(word >> fx.Int64(32))
+
+
+def xchg_slot_partial(word):
+    """The fp32 partial of a slot word."""
+    return fx.Int32(word).bitcast(fx.Float32)
+
+
+def xchg_sum(partial, n_writers: int):
+    """Sum of *partial* over lanes ``0 .. n_writers-1``, in lane order, in
+    every lane.
+
+    Sequential, not a butterfly: ``((p0 + p1) + p2) + ...`` is the order of
+    ``block_reduce_add``, so a split row can match the unsplit build.
     """
-    clamp = fx.Float32(xchg_clamp_units(n_writers) * 2.0**-XCHG_FIX_BITS)
-    ok = partial < clamp
-    u = ok.select(partial, fx.Float32(0.0))
-    q = fx.Int64(u * fx.Float32(2.0**XCHG_FIX_BITS) + fx.Float32(0.5))
-    fixed = q * fx.Int64(1 << XCHG_COUNT_BITS) + fx.Int64(1)
-    poison = fx.Int64((1 << XCHG_ARRIVAL_BITS) + 1)
-    return ok.select(fixed, poison)
-
-
-def xchg_arrivals(delta):
-    """Writers that have arrived, from ``cur - prev`` (mod ``2**5``)."""
-    return delta & fx.Int64((1 << XCHG_ARRIVAL_BITS) - 1)
-
-
-def xchg_total(delta):
-    """The fp32 sum of squares a *complete* ``cur - prev`` carries: NaN if any
-    writer was poisoned."""
-    poisoned = (delta >> fx.Int64(XCHG_ARRIVAL_BITS)) & fx.Int64(
-        (1 << XCHG_ARRIVAL_BITS) - 1
-    )
-    units = delta // fx.Int64(1 << XCHG_COUNT_BITS)
-    total = fx.Float32(units) * fx.Float32(2.0**-XCHG_FIX_BITS)
-    return (poisoned == fx.Int64(0)).select(total, fx.Float32(float("nan")))
+    total = gpu.shuffle_idx(partial, 0, WAVE)
+    for j in range_constexpr(1, int(n_writers)):
+        total = total + gpu.shuffle_idx(partial, j, WAVE)
+    return total
 
 
 def scale_by_weight(values, rstd, w_atoms, w_bias=None):

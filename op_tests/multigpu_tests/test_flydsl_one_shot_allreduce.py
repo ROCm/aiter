@@ -58,9 +58,8 @@ equality is the correct expectation, and it is the only cheap way to catch a
 missing bf16 round-trip before the residual add, an error that SQNR on ``out``
 is far too loose to see and that compounds per layer in a real model. Their
 ranks are subprocesses of this script (``--rank``) rather than spawn workers.
-``test_one_shot_allreduce_rmsnorm_shipped`` runs every shipped instance, with and
-without ``AITER_FLY_AR_FUSED_SPLIT=1``. A retuned ladder is covered without
-editing the test.
+``test_one_shot_allreduce_rmsnorm_shipped`` runs every shipped instance, split
+rungs included. A retuned ladder is covered without editing the test.
 
 **bench** times the one-shot (``flydsl``) against the stock kernels on the
 same payloads, all exact:
@@ -148,7 +147,6 @@ import tempfile
 import time
 import traceback
 from multiprocessing import Pool, freeze_support, set_start_method
-from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.abspath(os.path.join(_HERE, "..", ".."))
@@ -375,46 +373,31 @@ _FUSED_PAD_SHAPE_CASES = tuple(
 )
 
 # Fresh-input stress on the fused kernel, at the Qwen3-235B width. ``None``
-# walks the shipped ladder; 4 forces a split build, whose exchange words rotate
-# with the inbox colour.
+# walks the shipped ladder; 4 forces a split build (exchange slots in two
+# parities).
 FUSED_FRESH_HIDDEN = 4096
 FUSED_FRESH_SPLITS = (None, 4)
 
 # Split rows: ``split`` workgroups per token row, joined through the HBM
-# exchange word. Every split the shipped widths have below 16, with 7168's odd
-# 7 in particular (its grid cap rounds to 63). M=3 and M=5 leave a group count
-# that does not divide the cap, so the last pass of the grid-stride loop is
-# partial.
+# exchange slots. Covers every split below 16 of the shipped widths, including
+# 7 at 7168 (grid cap rounds to 63). M=3 and M=5 give a group count that does
+# not divide the cap, so the last grid-stride pass is partial.
 FUSED_SPLIT_CASES = ((2, 4096), (4, 4096), (2, 7168), (7, 7168), (4, 8192), (16, 8192))
 FUSED_SPLIT_M = (1, 2, 3, 5)
-# Calls per shape in a split spawn. The exchange word is never reset and each
-# workgroup's ``prev`` persists across launches, so a bug in that bookkeeping
-# only shows from the second call on; every repeat must reproduce the first
-# call's bits.
+# Calls per shape in a split spawn. Slots are never reset and epochs persist
+# across launches, so epoch bugs show only from the second call. Every repeat
+# must give the bits of the first call.
 FUSED_SPLIT_REPEAT = 50
-# Input magnitudes at the two ends of the fixed-point exchange: its resolution
-# (2**-22 per writer) against a small row, and its range against a large one.
+# Input scales: a small row (eps dominates the norm) and a large row. Both must
+# meet the same SQNR floor.
 FUSED_SPLIT_SCALES = (1e-2, 10.0)
-# The exchange's fidelity to the unsplit build, ``fused_split_exchange``: a
-# split row is checked against the same call on an unsplit engine. Row RMS is
-# about 1e-3 at this scale, where eps dominates and the exchange's resolution
-# shows in the output, so the share of bf16 lanes that differ by an ulp is the
-# measure. The cap holds with margin over the current fixed point (0.1-0.4%) and is far
-# below what the former 2**-16 gave (8-16%).
-# ``fused_split_poison``: the magnitude at which one element poisons a split
-# row. A case is ``(atoms, split, hiddens)`` and each hidden gives ``hidden / (512 * atoms)``
-# writers.
-SPLIT_POISON_CASES = (
-    (1, 2, (1024, 2048, 4096, 7168, 8192, 15360)),  # 2, 4, 8, 14, 16, 30 writers
-    (1, 7, (3584,)),  # 7 writers
-    (2, 2, (8192,)),  # 8 writers, with 1024 elements to a wave
-)
-# bf16 steps swept on each side of the first poisoning value.
-SPLIT_POISON_STEPS = 4
-SPLIT_EXCHANGE_SCALE = 1e-4
-SPLIT_EXCHANGE_MAX_ULP_LANES = 0.01
-SPLIT_EXCHANGE_SPLIT = 2
-SPLIT_EXCHANGE_CASES = ((3, 4096), (2, 7168))
+# ``fused_split_exchange``: a split build against an unsplit build of the same
+# call. At one atom per thread both builds' waves hold the same elements and
+# sum in the same order, so ``out`` must be bit-identical, NaN and Inf
+# included. A case is ``(split, hiddens)``, one spawn each, at ``atoms=1``.
+# The rows use ``SPLIT_EXCHANGE_ROW_SCALES``, then one NaN row and one Inf row.
+SPLIT_EXCHANGE_CASES = ((2, (4096, 7168)), (7, (7168,)), (16, (8192,)))
+SPLIT_EXCHANGE_ROW_SCALES = (1e-4, 1e-2, 1.0, 1e2, 3e3)
 
 
 def _production_payloads(tp: int, link: str) -> tuple[list[int], tuple[int, int]]:
@@ -1830,156 +1813,39 @@ def _fused_fresh_inputs(eng, rank: int, tp: int, hidden: int, device) -> list[st
 
 
 def _split_exchange_failures(eng, unsplit, rank, tp, m, hidden, device) -> list[str]:
-    """What a split build's integer exchange must keep from the unsplit build.
+    """Check that a split build's ``out`` is bit-identical to the unsplit
+    build's.
 
-    *eng* is the split engine, *unsplit* the same call with every row on one
-    workgroup.
-
-    - NaN propagates: A NaN in a row makes the whole ``out`` row NaN, as in the unsplit
-      build and the reference.
-    - Small rows keep their resolution: At row RMS ~1e-3 the sum of squares
-      is a few units of a coarse fixed point, and the rounding reaches ``out``.
-      Only a small share of lanes may differ from the unsplit build's.
+    *eng* is the split engine, *unsplit* the unsplit engine, both at one atom
+    per thread. Row ``i`` is scaled by ``SPLIT_EXCHANGE_ROW_SCALES[i]``. The
+    last two rows have a NaN and an Inf in the residual. ``residual_out`` must
+    match too. NaN lanes compare equal regardless of payload.
     """
-    bad = []
+    scales = SPLIT_EXCHANGE_ROW_SCALES
+    assert m == len(scales) + 2, f"{m} rows, expected {len(scales) + 2}"
     eng.preload(hidden)
     unsplit.preload(hidden)
-
     parts, residual, weight = _fused_inputs(m, hidden, tp, device)
-    residual[0, 5] = float("nan")
-    residual[m - 1, hidden - 1] = float("nan")
-    inp = parts[rank].contiguous()
-    out, _ = eng.allreduce_rmsnorm(inp, residual, weight, RMS_EPS)
-    out_ref, _ = _fused_reference(parts, residual, weight, RMS_EPS)
-    torch.cuda.synchronize()
-    want = out_ref.isnan().all(-1)
-    got = out.isnan().all(-1)
-    if not torch.equal(want, got):
-        bad.append(
-            f"{m}x{hidden}: {int(want.sum())} rows of the reference are all-NaN, "
-            f"the split build's out has {int(got.sum())} (and "
-            f"{int((out.isnan().any(-1) & ~got).sum())} partly NaN)"
-        )
-    finite = ~want
-    if finite.any() and _sqnr_db(out_ref[finite].float(), out[finite].float()) < (
-        SQNR_FLOOR_DB
-    ):
-        bad.append(f"{m}x{hidden}: out of the finite rows is below the SQNR floor")
-
-    parts, residual, weight = _fused_inputs(
-        m, hidden, tp, device, scale=SPLIT_EXCHANGE_SCALE
-    )
-    inp = parts[rank].contiguous()
-    out, _ = eng.allreduce_rmsnorm(inp, residual, weight, RMS_EPS)
-    out_unsplit, _ = unsplit.allreduce_rmsnorm(inp, residual, weight, RMS_EPS)
-    torch.cuda.synchronize()
-    share = float(
-        (out.view(torch.int16) != out_unsplit.view(torch.int16)).float().mean()
-    )
-    if share > SPLIT_EXCHANGE_MAX_ULP_LANES:
-        bad.append(
-            f"{m}x{hidden} x{SPLIT_EXCHANGE_SCALE:g}: {share:.2%} of out's bf16 "
-            f"lanes differ from the unsplit build's (limit "
-            f"{SPLIT_EXCHANGE_MAX_ULP_LANES:.2%})"
-        )
-    return bad
-
-
-def _split_poison_first_bf16(hidden: int, atoms: int) -> int:
-    """The int16 bits of the smallest bf16 that poisons a split row alone.
-
-    A wave of ``512 * atoms`` elements adds its sum of squares to the row's
-    exchange word and poisons it at ``xchg_clamp_units`` or above. Where the
-    wave's other elements are zero, the sum is the square of one bf16, which is
-    exact, so the boundary is exact too. The clamp falls as the number of
-    writers, ``hidden / (512 * atoms)``, grows.
-    """
-    import math
-
-    from aiter.ops.flydsl.kernels.comm.quick_allreduce_fusions import (
-        XCHG_FIX_BITS,
-        xchg_clamp_units,
-    )
-
-    clamp = xchg_clamp_units(hidden // (512 * atoms)) * 2.0**-XCHG_FIX_BITS
-
-    def value(bits):
-        return float(torch.tensor(bits, dtype=torch.int16).view(torch.bfloat16))
-
-    bits = int(torch.tensor(math.sqrt(clamp)).to(torch.bfloat16).view(torch.int16))
-    while value(bits) ** 2 < clamp:
-        bits += 1
-    while value(bits - 1) ** 2 >= clamp:
-        bits -= 1
-    return bits
-
-
-def _split_poison_failures(
-    eng, unsplit, rank, tp, m, hidden, device, atoms
-) -> list[str]:
-    """Where a split row turns NaN, to the bf16 step.
-
-    The row's sum of squares goes through a fixed-point exchange with a bounded
-    range, so a wave whose partial is too large poisons the row, and every
-    workgroup of it decodes NaN for ``out``. The first ``2 * SPLIT_POISON_STEPS
-    + 1`` rows hold one element each, on consecutive bf16 values around the
-    first one that poisons (``_split_poison_first_bf16``), and zeros elsewhere,
-    so the wave's sum of squares is exactly the square of that element. The
-    last row is ordinary. Exactly the rows at or above the boundary must have an
-    all-NaN ``out`` and no row may be partly NaN, on every rank. Each row's
-    ``residual_out`` must stay bit-exact, since only the norm reads the
-    exchange, and the ordinary row must stay on the reference. The unsplit
-    build, which has no such limit, must give every row finite.
-
-    The elements alternate between the first and the last column, so the
-    first and the last workgroup of a row both get to poison it.
-    """
-    import torch.distributed as dist
-
-    steps = SPLIT_POISON_STEPS
-    assert m == 2 * steps + 2, f"{m} rows, expected {2 * steps + 2}"
-    bad = []
-    eng.preload(hidden)
-    unsplit.preload(hidden)
-    first = _split_poison_first_bf16(hidden, atoms)
-
-    parts, residual, weight = _fused_inputs(m, hidden, tp, device)
-    sweep = 2 * steps + 1
-    for p in (*parts, residual):
-        p[:sweep] = 0
-    bits = torch.arange(first - steps, first + steps + 1, dtype=torch.int16)
-    values = bits.view(torch.bfloat16).to(device)
-    for row in range(sweep):
-        residual[row, 0 if row % 2 else hidden - 1] = values[row]
+    row = torch.tensor([*scales, 1.0, 1.0], device=device)[:, None]
+    parts = [(p.float() * row).to(torch.bfloat16) for p in parts]
+    residual = (residual.float() * row).to(torch.bfloat16)
+    residual[m - 2, hidden // 3] = float("nan")
+    residual[m - 1, hidden - 1] = float("inf")
     inp = parts[rank].contiguous()
     out, res_out = eng.allreduce_rmsnorm(inp, residual, weight, RMS_EPS)
-    out_unsplit, _ = unsplit.allreduce_rmsnorm(inp, residual, weight, RMS_EPS)
-    out_ref, res_ref = _fused_reference(parts, residual, weight, RMS_EPS)
+    want, want_res = unsplit.allreduce_rmsnorm(inp, residual, weight, RMS_EPS)
     torch.cuda.synchronize()
-
-    tag = f"{m}x{hidden} atoms={atoms} (first poisoning value {values[steps].item()})"
-    want = torch.zeros(m, dtype=torch.bool, device=device)
-    want[steps:sweep] = True
-    nan_rows = out.isnan().all(-1)
-    if not torch.equal(nan_rows, want) or int(out.isnan().sum()) != hidden * (
-        steps + 1
-    ):
-        bad.append(
-            f"{tag}: rows with an all-NaN out are {nan_rows.nonzero().flatten().tolist()}"
-            f" ({int(out.isnan().sum())} NaN lanes), expected rows "
-            f"{want.nonzero().flatten().tolist()}"
+    bad = []
+    for name, got, ref in (("out", out, want), ("residual_out", res_out, want_res)):
+        same = (got.view(torch.int16) == ref.view(torch.int16)) | (
+            got.isnan() & ref.isnan()
         )
-    if _sqnr_db(out_ref[-1].float(), out[-1].float()) < SQNR_FLOOR_DB:
-        bad.append(f"{tag}: the ordinary row of out is not on the reference")
-    if not torch.equal(res_out.view(torch.int16), res_ref.view(torch.int16)):
-        bad.append(f"{tag}: residual_out differs from the reference")
-    if out_unsplit.isnan().any() or (
-        _sqnr_db(out_ref.float(), out_unsplit.float()) < SQNR_FLOOR_DB
-    ):
-        bad.append(f"{tag}: the unsplit build is not finite and on the reference")
-    r = _bits_agree(out.isnan().to(torch.bfloat16), tp, dist)
-    if r is not None:
-        bad.append(f"{tag}: the NaN rows on rank {r} differ from rank 0's")
+        rows = (~same).any(-1).nonzero().flatten().tolist()
+        if rows:
+            bad.append(
+                f"{m}x{hidden}: {name} differs from the unsplit build's in "
+                f"{int((~same).sum())} bf16 lanes, rows {rows}"
+            )
     return bad
 
 
@@ -2389,22 +2255,20 @@ def _run_rank_fused(args, rank, device, dist) -> None:
         failures.extend(
             _capture_ready_failures(rank, args.tp, args.hiddens[0], device, dist)
         )
-    elif args.mode in ("fused_split_exchange", "fused_split_poison"):
-        check = (
-            _split_exchange_failures
-            if args.mode == "fused_split_exchange"
-            else functools.partial(_split_poison_failures, atoms=args.atoms)
-        )
+    elif args.mode == "fused_split_exchange":
         unsplit = OneShotAllReduceRMSNorm(
             group=dist.group.WORLD,
             device=device,
             rank=rank,
             world_size=args.tp,
+            atoms=args.atoms,
             split=1,
             max_bytes=1 << 30,
         )
         for m, hidden in zip(args.tokens, args.hiddens, strict=True):
-            failures.append(check(eng, unsplit, rank, args.tp, m, hidden, device))
+            failures.append(
+                _split_exchange_failures(eng, unsplit, rank, args.tp, m, hidden, device)
+            )
         unsplit.close()
     else:
         for m, hidden in zip(args.tokens, args.hiddens, strict=True):
@@ -2467,25 +2331,20 @@ def _batch_cache_lookup(
 
 
 @_graded_benchmark
-def test_one_shot_allreduce_rmsnorm_shipped(world_size, split):
+def test_one_shot_allreduce_rmsnorm_shipped(world_size):
     """Every shipped instance of the fused one-shot, on the shipping engine.
 
     The shapes come from the ladder file and the dispatch policy.
     """
-    env = {"AITER_FLY_AR_FUSED_SPLIT": "1"} if split else {}
-    with mock.patch.dict(os.environ, env):
-        walk = fab.fused_ladder_cases("oneshot", world_size, fly_policy.detect_link())
-        pairs = [(c.tokens, c.hidden) for c in walk]
-        if not pairs:
-            return
-        batch = _batch_cache_lookup(
-            (world_size, "fused", None, "shipped", bool(split)), pairs
-        )
+    walk = fab.fused_ladder_cases("oneshot", world_size, fly_policy.detect_link())
+    pairs = [(c.tokens, c.hidden) for c in walk]
+    if not pairs:
+        return
+    batch = _batch_cache_lookup((world_size, "fused", None, "shipped"), pairs)
     for m, hidden in pairs:
         for rank, bad in enumerate(batch[(m, hidden)]):
-            assert not bad, (
-                f"{m}x{hidden}, split={split}, tp={world_size}, rank {rank}: "
-                + "; ".join(bad)
+            assert not bad, f"{m}x{hidden}, tp={world_size}, rank {rank}: " + "; ".join(
+                bad
             )
 
 
@@ -2719,16 +2578,14 @@ def test_one_shot_allreduce_rmsnorm_run_ahead(world_size):
 def test_one_shot_allreduce_rmsnorm_split(split, hidden, world_size):
     """A token row spread over ``split`` workgroups.
 
-    The same three checks as every fused case -- SQNR on ``out``, bit-exact
-    ``residual_out``, both bit-identical across ranks -- which the split build
-    has to meet through its HBM exchange: the sum of squares is joined with
-    integer atomics precisely so the ranks cannot disagree. ``out`` may differ
-    from the unsplit build's in the last ulp (a different reduction tree), which
-    the SQNR floor allows.
+    The same checks as every fused case: SQNR on ``out``, bit-exact
+    ``residual_out``, and both bit-identical across ranks. The exchange sums
+    the partials in a fixed order, so the ranks agree. With more than one atom
+    per thread, ``out`` can differ from the unsplit build in the last ulp; the
+    SQNR floor allows this.
 
-    Each shape is called ``FUSED_SPLIT_REPEAT`` times and every call must
-    reproduce the first one's bits: the exchange word is never reset and each
-    workgroup's ``prev`` persists across launches.
+    Each shape runs ``FUSED_SPLIT_REPEAT`` times, and every call must give the
+    bits of the first call (slots and epochs persist across launches).
     """
     pairs = [(m, hidden) for m in FUSED_SPLIT_M]
     batch = _batch_cache_lookup(
@@ -2750,12 +2607,10 @@ def test_one_shot_allreduce_rmsnorm_split(split, hidden, world_size):
 
 @_graded_benchmark
 def test_one_shot_allreduce_rmsnorm_split_magnitude(scale, world_size):
-    """The fixed-point exchange at both ends of its range.
+    """Split rows at small and large magnitude must meet the same SQNR floor.
 
-    A small row puts weight on the exchange's resolution (2**-22 per writer)
-    and a large one on its range (the per-writer clamp). Both have to stay on
-    the same SQNR floor. split=4 at 7168 also exercises the host's fallback to
-    the nearest split the width has (2).
+    split=4 at 7168 also tests the host fallback to the nearest split of the
+    width (2).
     """
     pairs = [(1, 7168), (2, 8192)]
     batch = _batch_cache_lookup(
@@ -2806,31 +2661,15 @@ def test_fused_allreduce_rmsnorm_prepare_fails(world_size):
 
 @_graded_benchmark
 def test_one_shot_allreduce_rmsnorm_split_exchange(world_size):
-    """A split build's exchange against the unsplit build: NaN rows stay NaN,
-    and small rows keep the resolution the output sees (see
-    ``_split_exchange_failures``)."""
-    ranks = _fused_spawn(
-        world_size,
-        list(SPLIT_EXCHANGE_CASES),
-        mode="fused_split_exchange",
-        split=SPLIT_EXCHANGE_SPLIT,
-    )
-    for rank, shapes in enumerate(ranks):
-        for bad in shapes:
-            assert not bad, f"tp={world_size}, rank {rank}: " + "; ".join(bad)
-
-
-@_graded_benchmark
-def test_one_shot_allreduce_rmsnorm_split_poison(world_size):
-    """The magnitude at which one element makes a split row NaN, to the bf16
-    step, for every clamp the writer count can give."""
-    rows = 2 * SPLIT_POISON_STEPS + 2
-    for atoms, split, hiddens in SPLIT_POISON_CASES:
+    """A split build's ``out`` is bit-identical to the unsplit build's, at any
+    magnitude and with NaN and Inf (see ``_split_exchange_failures``)."""
+    rows = len(SPLIT_EXCHANGE_ROW_SCALES) + 2
+    for split, hiddens in SPLIT_EXCHANGE_CASES:
         ranks = _fused_spawn(
             world_size,
             [(rows, h) for h in hiddens],
-            mode="fused_split_poison",
-            atoms=atoms,
+            mode="fused_split_exchange",
+            atoms=1,
             split=split,
         )
         for rank, shapes in enumerate(ranks):
@@ -2843,9 +2682,8 @@ def test_one_shot_allreduce_rmsnorm_split_options():
     """``fused_split_options`` is the geometry every split build draws from.
 
     GPU-free. Pins the sets the shipped widths have -- 7168 splits only into
-    {2, 7, 14} -- and the invariants each option must meet: the slices tile the
-    row in whole waves, and every wave of the row fits the exchange word's
-    arrival count.
+    {2, 7, 14} -- and the invariants of each option: the slices tile the row
+    in whole waves, and one wave can poll the slots of all the row's waves.
     """
     from aiter.ops.flydsl.allreduce_policy import SUPPORTED_SPLITS
     from aiter.ops.flydsl.kernels.comm.one_shot_allreduce_rmsnorm import (
@@ -2853,7 +2691,7 @@ def test_one_shot_allreduce_rmsnorm_split_options():
         fused_split_options,
     )
     from aiter.ops.flydsl.kernels.comm.quick_allreduce_fusions import (
-        XCHG_ARRIVAL_BITS,
+        XCHG_MAX_WRITERS,
     )
 
     def splits(hidden):
@@ -2872,7 +2710,7 @@ def test_one_shot_allreduce_rmsnorm_split_options():
             assert k in SUPPORTED_SPLITS
             assert k * b * a * 8 == hidden and b % 64 == 0, (hidden, k, b, a)
             if k > 1:
-                assert k * (b // 64) < 1 << XCHG_ARRIVAL_BITS, (hidden, k, b, a)
+                assert k * (b // 64) <= XCHG_MAX_WRITERS, (hidden, k, b, a)
 
 
 @_graded_benchmark
@@ -2916,16 +2754,17 @@ def test_one_shot_allreduce_rmsnorm_split_factory():
         mk(**{**base, "grid": 63, "hidden": 4096}, split=7)
     with _raises(ValueError, match="not a multiple of split"):
         mk(**base, split=7)  # 64 % 7
-    # 16 slices of 16 waves: 256 writers, one more than the arrival count holds.
-    with _raises(ValueError, match="counts arrivals"):
+    # 16 slices of 16 waves: 256 writers, more than one wave's lanes.
+    with _raises(ValueError, match="one slot per lane"):
         mk(**{**base, "hidden": 131072}, split=16)
 
     spec = mk(**base, split=2)
     assert (spec["split"], spec["block"], spec["tile_bytes"]) == (2, 448, 7168)
     # No LDS: a split build reduces across waves through HBM.
     assert spec["lds_bytes"] == 0
-    # Words: 3 colours x 32 groups, a line each; prev: 64 workgroups x 3 x 8 B.
-    assert spec["xchg_bytes"] == 3 * 32 * 128 + 64 * 3 * 8
+    # Slots: 2 parities x 32 groups x 14 writers (2 slices of 7 waves), a line
+    # each; epochs: 64 workgroups x 4 B.
+    assert spec["xchg_bytes"] == 2 * 32 * 14 * 128 + 64 * 4
     unsplit = mk(**base)
     assert (unsplit["split"], unsplit["xchg_bytes"]) == (1, 0)
     assert unsplit["lds_bytes"] > 0
@@ -2978,74 +2817,6 @@ def test_one_shot_allreduce_rmsnorm_split_host_resolution():
         64,
     )
     assert E._tiles_and_grid({"grid": 64}, 7168, 3 * row(7168)) == (3, 3)  # unsplit
-
-
-@_graded_benchmark
-def test_one_shot_allreduce_rmsnorm_split_exchange_word():
-    """The exchange word's arithmetic, mirrored in Python.
-
-    The kernel never resets the word and decodes ``cur - prev`` modulo 2**64,
-    so this checks, for writer counts up to the limit and start values that
-    wrap: a call is never seen complete before its last writer; a complete
-    call decodes to exactly the sum of its contributions; no call's sum can
-    carry into the sign bit, whatever the partials; and a call is poisoned
-    exactly when some partial is not finite or is at or above the per-writer
-    clamp.
-    """
-    import random
-
-    from aiter.ops.flydsl.kernels.comm.quick_allreduce_fusions import (
-        XCHG_ARRIVAL_BITS,
-        XCHG_COUNT_BITS,
-        XCHG_FIX_BITS,
-        XCHG_SUM_BITS,
-        xchg_clamp_units,
-    )
-
-    mask = (1 << 64) - 1
-    arrival_mask = (1 << XCHG_ARRIVAL_BITS) - 1
-
-    def contribution(partial, n):
-        # Mirrors xchg_contribution: a partial below the clamp is rounded to
-        # the nearest fixed-point unit; anything else (a NaN compares false)
-        # adds a poison mark and no sum.
-        clamp = xchg_clamp_units(n) * 2.0**-XCHG_FIX_BITS
-        if partial < clamp:
-            return (int(partial * 2.0**XCHG_FIX_BITS + 0.5) << XCHG_COUNT_BITS) + 1
-        return (1 << XCHG_ARRIVAL_BITS) + 1
-
-    rng = random.Random(0)
-    for n in (1, 2, 7, 14, 16, 31):
-        c = xchg_clamp_units(n)
-        assert c & (c - 1) == 0 and n * c < 1 << XCHG_SUM_BITS
-        for start in (0, (1 << 64) - (3 << 40), rng.getrandbits(64)):
-            word = prev = start
-            for _call in range(3):
-                partials = [
-                    rng.choice(
-                        (
-                            0.0,
-                            rng.random() * 10.0 ** rng.randint(-6, 6),
-                            1e30,
-                            float("inf"),
-                            float("nan"),
-                        )
-                    )
-                    for _ in range(n)
-                ]
-                adds = [contribution(p, n) for p in partials]
-                rng.shuffle(adds)  # arrival order must not matter
-                for arrived, a in enumerate(adds):
-                    assert ((word - prev) & mask) & arrival_mask == arrived
-                    word = (word + a) & mask
-                d = (word - prev) & mask
-                assert d & arrival_mask == n and d < 1 << 63
-                poisoned = (d >> XCHG_ARRIVAL_BITS) & arrival_mask
-                assert poisoned == sum(
-                    not p < xchg_clamp_units(n) * 2.0**-XCHG_FIX_BITS for p in partials
-                )
-                assert d >> XCHG_COUNT_BITS == sum(a >> XCHG_COUNT_BITS for a in adds)
-                prev = word
 
 
 @benchmark()
@@ -3348,7 +3119,7 @@ def _verify(args, tps, dts, configs, given, link) -> None:
 def _verify_fused(tps, extended: bool) -> None:
     """The fused verify sweep: the host-side checks once, then every GPU case
     at each world size. The shipped instances come from the ladder file
-    (``test_one_shot_allreduce_rmsnorm_shipped``, with and without split); ``--extended``
+    (``test_one_shot_allreduce_rmsnorm_shipped``, split rungs included); ``--extended``
     adds the pinned split builds."""
     _summarize(
         "fused host-side checks",
@@ -3362,7 +3133,6 @@ def _verify_fused(tps, extended: bool) -> None:
                 test_one_shot_allreduce_rmsnorm_split_options(),
                 test_one_shot_allreduce_rmsnorm_split_factory(),
                 test_one_shot_allreduce_rmsnorm_split_host_resolution(),
-                test_one_shot_allreduce_rmsnorm_split_exchange_word(),
             ]
             if extended
             else []
@@ -3370,10 +3140,7 @@ def _verify_fused(tps, extended: bool) -> None:
     )
     for tp in tps:
         rows = (
-            [
-                test_one_shot_allreduce_rmsnorm_shipped(tp, split)
-                for split in (False, True)
-            ]
+            [test_one_shot_allreduce_rmsnorm_shipped(tp)]
             + [
                 test_one_shot_allreduce_rmsnorm_padded(m, h, label, tp)
                 for m, h, label in _FUSED_PAD_SHAPE_CASES
@@ -3385,7 +3152,7 @@ def _verify_fused(tps, extended: bool) -> None:
             ]
             + [test_one_shot_allreduce_rmsnorm_run_ahead(tp)]
             + [test_one_shot_allreduce_rmsnorm_alias(tp)]
-            + [test_one_shot_allreduce_rmsnorm_split_poison(tp)]
+            + [test_one_shot_allreduce_rmsnorm_split_exchange(tp)]
             + [test_fused_allreduce_rmsnorm_capture_ready(tp)]
             + [test_fused_allreduce_rmsnorm_prepare_fails(tp)]
         )
@@ -3400,7 +3167,6 @@ def _verify_fused(tps, extended: bool) -> None:
                     for scale in FUSED_SPLIT_SCALES
                 ]
                 + [test_one_shot_allreduce_rmsnorm_eps(tp)]
-                + [test_one_shot_allreduce_rmsnorm_split_exchange(tp)]
             )
         _summarize(f"fused allreduce + rmsnorm tp={tp}", rows)
     _summarize(
@@ -3982,7 +3748,6 @@ if __name__ == "__main__":
             "fused_run_ahead",
             "fused_fresh",
             "fused_split_exchange",
-            "fused_split_poison",
             "fused_capture_ready",
             "fused_alias",
         ),
