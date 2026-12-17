@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import dataclasses
 import functools
 import math
 import operator
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -1761,8 +1763,8 @@ def mxscale_bpreshuffle_8wave_kernel(m: int, n: int, k: int) -> str | None:
     """The tuned kernel name ``gemm_a8w8_blockscale_bpreshuffle`` runs for a
     1x32 E8M0 GEMM of these shapes with a bf16 output when that kernel is
     gfx950's unsplit 8-wave mxfp8 GEMM, else None: a bmm or mxpsh row, no tuned
-    row, a tail-split (``_ns``) 8-wave row, or an M x N x K past the 8-wave
-    kernel's 32-bit indexing.
+    row, or a tail-split (``_ns``) 8-wave row. The 8-wave kernel addresses its
+    operands in 64 bits, so the shape bounds nothing here.
 
     That kernel also reads both scales pre-shuffled, faster than row-major: the
     layout ``aiter.ops.shuffle.shuffle_scale`` writes (rows padded to 256, K a
@@ -1780,14 +1782,11 @@ def mxscale_bpreshuffle_8wave_kernel(m: int, n: int, k: int) -> str | None:
     config = get_mxscale_bpreshuffle_config(m, n, k, "1x32")
     if not _mxfp8_8wave_row(config) or config["libtype"] != "flydsl":
         return None
-    from .flydsl.gemm_a8w8_mxfp8_8wave import (
-        fits_shape,
-        parse_mxfp8_8wave_kernel_name,
-    )
+    from .flydsl.gemm_a8w8_mxfp8_8wave import parse_mxfp8_8wave_kernel_name
 
     name = str(config["kernelName"])
     parsed = parse_mxfp8_8wave_kernel_name(name)
-    if parsed is None or parsed["n_split"] > 1 or not fits_shape(m, n, k):
+    if parsed is None or parsed["n_split"] > 1:
         return None
     return name
 
@@ -1901,13 +1900,6 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
             )
         # A padded-M lookup can select a kernel that does not support the original M.
         config = None
-    if _mxfp8_8wave_row(config):
-        from .flydsl.gemm_a8w8_mxfp8_8wave import fits_shape
-
-        # A padded-M lookup (any M above 8192 can take the 8192 row) can hand an
-        # 8-wave row an M past its 32-bit bound: run bmm's heuristic, as untuned.
-        if not fits_shape(m, n, k):
-            config = None
     backend = None if config is None else str(config["kernelId"])
     if config is not None and (
         config["libtype"] != "flydsl" or backend not in _MXSCALE_RAW_KERNEL_IDS
@@ -2133,37 +2125,68 @@ def _flydsl_mxfp8_fallback_kernel(
     tile_n must be a multiple of 32.
     """
     from ..ops.flydsl.gemm_tune.flydsl_gemm_mxfp8_128_bpreshuffle_wmma_common import (
-        is_compute_kernel,
+        FALLBACK_COMPUTE,
+        FALLBACK_GENERIC,
+        compute_grid_ctas,
         kernel_fits_shape,
-        kernels_list,
     )
+    from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import compute_kernel_k_tiles_class
 
     # A-preshuffle packs adjacent row pairs, so an odd M has no valid pairing.
     if a_preshuffle and m % 2:
         return None
-    fits = [
-        ki
-        for ki in kernels_list.values()
-        if kernel_fits_shape(ki, m, n, k)
-        and not (mx32 and (ki.a_preshuffle or ki.tile_n % 32))
-    ]
-    if not fits:
-        return None
     want_tm = min(256, max(16, 1 << (m - 1).bit_length()))
-    compute = [ki for ki in fits if is_compute_kernel(ki)]
+    compute = [ki for ki in FALLBACK_COMPUTE if kernel_fits_shape(ki, m, n, k)]
     if compute:
-        return min(
-            compute,
-            key=lambda x: (
+        cu = get_cu_num()
+
+        def key(x):
+            # Runs ~waves * sqrt(tile area): a grid short of a wave favours the
+            # smaller tile so CUs stay full.
+            ctas = -(-m // x.tile_m) * (n // x.tile_n)
+            cost = (-(-ctas // cu)) ** 2 * x.tile_m * x.tile_n
+            return (
+                cost,
                 abs(x.tile_m - want_tm),
                 -(x.cluster_m * x.cluster_n),
-                x.split_k,
-                x.persistent_n_tiles,
                 -x.tile_n,
-                -x.num_buffers,
-            ),
-        )
-    return min(fits, key=lambda x: (abs(x.tile_m - want_tm), -x.tile_n, -x.tile_k))
+                # mx32 prefers fewer LDS buffers, mx128 more.
+                x.num_buffers if mx32 else -x.num_buffers,
+            )
+
+        best = min(compute, key=key)
+        if not mx32 or best.num_buffers != 2:
+            return best
+
+        # Short-K mx32 nb2: four tiles per CTA overlap the C store with the next
+        # tile's loads while the grid still fills every CU.
+        k_tiles = k // best.tile_k
+        if compute_kernel_k_tiles_class(k_tiles) == 0:
+            ps4 = dataclasses.replace(best, persistent_n_tiles=4)
+            if (
+                kernel_fits_shape(ps4, m, n, k)
+                and compute_grid_ctas(ps4, m, n) >= 2 * cu
+            ):
+                if best.tile_n // best.n_warp == 128:
+                    return dataclasses.replace(ps4, m_run_cap=4, c_vmem_store=True)
+                return ps4
+        # Long-K mx32: four one-K-tile slots hide more TDM latency than two
+        # two-K-tile slots once there are >= 4 tiles per CU to amortize them.
+        elif best.tile_n == 256 and k_tiles >= 32:
+            nb4 = dataclasses.replace(best, num_buffers=4)
+            if nb4 in compute and compute_grid_ctas(nb4, m, n) >= 4 * cu:
+                return nb4
+        return best
+    return min(
+        (
+            ki
+            for ki in FALLBACK_GENERIC
+            if not (mx32 and (ki.a_preshuffle or ki.tile_n % 32))
+            and kernel_fits_shape(ki, m, n, k)
+        ),
+        key=lambda x: (abs(x.tile_m - want_tm), -x.tile_n, -x.tile_k),
+        default=None,
+    )
 
 
 def gemm_a8w8_blockscale_bpreshuffle_fake(
@@ -2601,9 +2624,10 @@ def _abpreshuffle_config_from_bpreshuffle(m: int, n: int, k: int, w_scale) -> di
     """Fall back to the bpreshuffle winner for a shape with no A-preshuffle row.
 
     The two kernel families differ only by an ``_apre`` marker, which sits before
-    any ``_ps<n>`` persistent-tile suffix. Those bpreshuffle rows are the e8m0
-    2D-GEMM rows of the mxscale table -- the very ones the non-A-preshuffled
-    gfx1250 path reads -- not the fp32 blockscale-bpreshuffle table.
+    any ``_ps<n>`` persistent-tile, ``_mr<n>`` M-run, ``_xcd<n>``, ``_cv`` and
+    ``_rn`` suffix. Those bpreshuffle rows are the e8m0 2D-GEMM rows of the mxscale
+    table -- the very ones the non-A-preshuffled gfx1250 path reads -- not the
+    fp32 blockscale-bpreshuffle table.
     """
     from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import is_compute_wmma_kernel_name
 
@@ -2612,9 +2636,13 @@ def _abpreshuffle_config_from_bpreshuffle(m: int, n: int, k: int, w_scale) -> di
     )
     borrowed = None
     if config is not None and config.get("libtype") == "flydsl":
-        name = str(config["kernelName"])
-        head, sep, tail = name.partition("_ps")
-        borrowed = dict(config, kernelName=head + "_apre" + sep + tail)
+        name = re.sub(
+            r"((?:_ps\d+)?(?:_mr\d+)?(?:_xcd\d+)?(?:_cv)?(?:_rn)?(?:_aspre)?)$",
+            r"_apre\1",
+            str(config["kernelName"]),
+            count=1,
+        )
+        borrowed = dict(config, kernelName=name)
         if is_compute_wmma_kernel_name(borrowed["kernelName"]):
             return borrowed
     ki = _flydsl_mxfp8_fallback_kernel(m, n, k, a_preshuffle=True)
