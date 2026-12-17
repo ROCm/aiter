@@ -322,10 +322,12 @@ def _build_kernel_mfma_lds_gfx942(
                 if const_expr(i not in ops):
                     continue
                 if const_expr(rsrc is None):
+                    rem_kv = fx.min(
+                        fx.max(seq_len_kv - col0, fx.Int32(0)), fx.Int32(BKV)
+                    )
                     rsrc = buffer_ops.create_buffer_resource_from_addr(
                         (kv_base + fx.Int64(fx.Uint32(col0)) * fx.Int64(D)).ir_value(),
-                        num_records_bytes=fx.max(seq_len_kv - col0, fx.Int32(0))
-                        * fx.Int32(D),
+                        num_records_bytes=rem_kv * fx.Int32(D),
                     )
                     wbase = slot_byte + wave * fx.Int32(256)
                     wbase_s = rocdl.readfirstlane(
@@ -356,9 +358,10 @@ def _build_kernel_mfma_lds_gfx942(
             # columns past seq_len_kv read as 0. Every wave writes identical
             # bytes, which keeps every wave's VMEM op count equal for the exact
             # vmcnt wait.
+            rem_sc = fx.min(fx.max(seq_len_kv - col0, fx.Int32(0)), fx.Int32(BKV))
             srsrc = buffer_ops.create_buffer_resource_from_addr(
                 (sc_base + fx.Int64(fx.Uint32(col0)) * fx.Int64(4)).ir_value(),
-                num_records_bytes=fx.max(seq_len_kv - col0, fx.Int32(0)) * fx.Int32(4),
+                num_records_bytes=rem_sc * fx.Int32(4),
             )
             sbase = slot_byte + fx.Int32(KV_BYTES)
             sbase_s = rocdl.readfirstlane(
@@ -726,7 +729,7 @@ def _build_kernel_mfma_lds_gfx942(
                                     dma_st = _prefetch(dma_plan(0), None)
                                 else:
                                     _prefetch()
-                                dma_issued[0] = not SPLIT
+                                dma_issued[0] = (not SPLIT) or (N_DMA <= DMA_FIRST)
                         nxt = _chain(u + 1)
                     if const_expr(SPLIT and dma_u0 is not None and u > dma_u0):
                         _ops = dma_plan(u - dma_u0)
