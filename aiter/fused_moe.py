@@ -3590,6 +3590,9 @@ def _staged_2stage_cfgs(*args, **kwargs):
     return _staged_2stage_cfgs_per_cu(get_cu_num(), *args, **kwargs)
 
 
+_staged_2stage_cfgs.cache_clear = _staged_2stage_cfgs_per_cu.cache_clear
+
+
 def _gfx942_blockscale_ck_cfg(cfg, model_dim, inter_dim, activation, doweight_stage1):
     """The CK block-scale 2-stage pair for a gfx942 per_1x128 call that its tuned
     FlyDSL row cannot run, as a tuned config: the CK kernels of these shapes'
@@ -5564,7 +5567,7 @@ _get_2stage_cfgs_cache_clear = _get_2stage_cfgs_per_cu.cache_clear
 def _clear_dispatch_caches():
     # aiter.moev2 caches the same decisions for the calls it runs.
     _get_2stage_cfgs_cache_clear()
-    _staged_2stage_cfgs_per_cu.cache_clear()
+    _staged_2stage_cfgs.cache_clear()
     moev2_tuned.clear_cache()
 
 
