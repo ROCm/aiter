@@ -346,18 +346,32 @@ def ptr_arg(t: torch.Tensor, dtype=None):
     return flyc.from_c_void_p(dtype, data_ptr(t))
 
 
+def _pop_leaked_contexts():
+    # flyc.compile leaks ir.Context on failure; pop it so a retry takes the right path.
+    try:
+        while ir.Context.current is not None:
+            ir.Context.current.__exit__(None, None, None)
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+
 def _compile_and_run(exe, *args):
     """``flyc.compile(exe, *args)``: compiles **and** executes the kernel, and
     returns its ``CompiledFunction`` (None under compile-only)."""
     try:
         return flyc.compile(exe, *args)
     except Exception:
-        # flyc.compile leaks ir.Context on failure; pop it so a retry takes the right path.
-        try:
-            while ir.Context.current is not None:
-                ir.Context.current.__exit__(None, None, None)
-        except Exception:  # noqa: BLE001, S110
-            pass
+        _pop_leaked_contexts()
+        raise
+
+
+def _compile_only(exe, *args):
+    """``flyc.compile(exe, *args, compile_only=True)``: compiles without launching and
+    returns the ``CompiledFunction`` that later launches take."""
+    try:
+        return flyc.compile(exe, *args, compile_only=True)
+    except Exception:
+        _pop_leaked_contexts()
         raise
 
 
