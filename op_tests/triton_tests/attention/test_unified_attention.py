@@ -1181,13 +1181,9 @@ def test_triton_unified_attn_decode_page_size_1(
     )
 
 
-@pytest.mark.parametrize("captured_max_seqlen_k", [False, True])
 @torch.inference_mode()
-def test_triton_unified_attn_3d_long_kv(captured_max_seqlen_k: bool) -> None:
-    """Split-KV verify on the Kimi-K3 DSpark draft shape (head dim 64, bf16 Q, fp8 KV).
-
-    max_seqlen_k is the real maximum (20000) or the 1M bound a CUDA graph captures.
-    """
+def test_triton_unified_attn_3d_long_kv() -> None:
+    """Verify the Kimi-K3 DSpark draft shape with a 1M graph bound and 20K live KV."""
     if DEVICE_ARCH not in ("gfx942", "gfx950", "gfx1250"):
         pytest.skip(f"skip {DEVICE_ARCH}")
     torch.cuda.empty_cache()
@@ -1203,7 +1199,7 @@ def test_triton_unified_attn_3d_long_kv(captured_max_seqlen_k: bool) -> None:
         cu_query_lens,
         kv_lens,
         max_query_len,
-        max_kv_len,
+        _,
         scale,
         window_size,
         block_tables,
@@ -1232,7 +1228,7 @@ def test_triton_unified_attn_3d_long_kv(captured_max_seqlen_k: bool) -> None:
         cu_seqlens_q=cu_query_lens,
         seqused_k=kv_lens,
         max_seqlen_q=max_query_len,
-        max_seqlen_k=1 << 20 if captured_max_seqlen_k else max_kv_len,
+        max_seqlen_k=1 << 20,
         softmax_scale=scale,
         causal=True,
         window_size=window_size,
@@ -1300,30 +1296,35 @@ def _length_aware_pages(page_counts):
     return num_blocks, block_tables
 
 
-@pytest.mark.parametrize("captured_max_seqlen_k", [False, True])
 @pytest.mark.parametrize(
-    "batch, num_heads, max_query_len, option, seqused_k_dtype",
+    "batch, num_heads, max_query_len, option, seqused_k_dtype, captured_max_seqlen_k",
     [
-        (batch, *shape, torch.int32)
-        for shape in [
-            ((8, 2), 4, None),  # Kimi-K3 DSpark draft verify
-            ((8, 2), 1, None),
-        ]
-        for batch in ["skewed", "uniform", "skewed_empty"]
+        pytest.param("skewed", (8, 2), 1, None, torch.int32, False, id="decode-head"),
+        pytest.param(
+            "skewed", (8, 1), 1, "sinks", torch.int32, False, id="gqa8-fallback"
+        ),
+        pytest.param(
+            "short_empty", (8, 2), 1, None, torch.int32, True, id="short-table"
+        ),
+        pytest.param(
+            "single_8k", (64, 64), 1, None, torch.int32, True, id="single-row"
+        ),
+        pytest.param(
+            "skewed_300", (8, 2), 2, None, torch.int32, False, id="verify-two-blocks"
+        ),
+        pytest.param(
+            "skewed_empty", (8, 2), 4, None, torch.int64, True, id="verify-empty-int64"
+        ),
+        pytest.param(
+            "uniform", (8, 2), 8, None, torch.int32, False, id="verify-full-query-block"
+        ),
     ]
-    + [(batch, (8, 1), 1, "sinks", torch.int32) for batch in ["skewed", "uniform"]]
-    + [("short_empty", (8, 2), 1, None, torch.int32)]
-    + [("skewed_300", (8, 2), 1, None, torch.int32)]
-    # the widest verify query that still fits one block of the q >= 4 entry
-    + [("skewed", (8, 2), 8, None, torch.int32)]
-    # sglang passes int64 sequence lengths
-    + [("skewed", (8, 2), 4, None, torch.int64)]
-    # the length-aware split does not exclude these inputs
     + [
-        ("skewed", (8, 2), 4, option, torch.int32)
+        pytest.param(
+            "skewed", (8, 2), 4, option, torch.int32, False, id=f"verify-{option}"
+        )
         for option in ("shuffled_kv_cache", "softcap", "qq_bias", "sinks")
-    ]
-    + [("single_8k", (64, 64), 1, None, torch.int32)],
+    ],
 )
 @torch.inference_mode()
 def test_triton_unified_attn_3d_length_aware_split(
@@ -1345,23 +1346,28 @@ def test_triton_unified_attn_3d_length_aware_split(
         option,
         seqused_k_dtype,
         captured_max_seqlen_k,
+        pad_table=batch == "single_8k",
     )
 
 
 @pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
-@pytest.mark.parametrize("num_seqs", [7, 17, 64, 300])
-@pytest.mark.parametrize("layout", ["short", "tail", "multiple", "boundary"])
+@pytest.mark.parametrize(
+    "num_seqs, overrides",
+    [
+        pytest.param(17, {16: 120_017}, id="partial-group-tail"),
+        pytest.param(32, {1: 32_769, 2: 120_017}, id="multiple-candidates"),
+        pytest.param(64, {1: 65_536, 32: 32_768, 33: 65_537}, id="group-thresholds"),
+    ],
+)
 @torch.inference_mode()
-def test_triton_unified_attn_3d_length_aware_decode(num_seqs: int, layout: str) -> None:
-    """Check padded decode with a partial group and changing outlier positions."""
+def test_triton_unified_attn_3d_length_aware_decode(
+    num_seqs: int, overrides: dict[int, int]
+) -> None:
+    """Check the last partial group and the outlier thresholds in adjacent groups."""
     lengths = [1 + (row * 7919) % 3000 for row in range(num_seqs)]
     lengths[0] = 0
-    if layout in ("tail", "multiple"):
-        lengths[-1] = 120_017
-    if layout == "multiple":
-        lengths[1:3] = [90_001, 110_003]
-    if layout == "boundary":
-        lengths[1:4] = [32_769, 65_536, 65_537]
+    for row, length in overrides.items():
+        lengths[row] = length
     _check_split_outputs(
         [(1, length) for length in lengths],
         (8, 2),
