@@ -104,21 +104,6 @@ def _values(v, n):
     return [vf[2 * k] for k in range(n)]
 
 
-def _pin_vec(v, n):
-    """v out of an empty side-effecting asm: computed here, not sunk past the barriers into the epilogue."""
-    from flydsl._mlir.dialects import llvm
-
-    return fx.Vector(
-        llvm.inline_asm(
-            T.vec(n, T.f32),
-            [fx.Vector(v).ir_value()],
-            "",
-            "=v,0",
-            has_side_effects=True,
-        )
-    )
-
-
 def _from_row_above(x):
     """lanes of rows 0 and 2 get x from 16 lanes up (v_permlane16_swap: one VALU op, no LDS round trip).
 
@@ -138,18 +123,8 @@ def _lds_barrier():
     fgpu.barrier()
 
 
-def _pin_i32(v):
-    from flydsl._mlir.dialects import llvm
-
-    return fx.Int32(
-        llvm.inline_asm(
-            T.i32, [fx.Int32(v).ir_value()], "", "=v,0", has_side_effects=True
-        )
-    )
-
-
 def _finish_idx(lane, N_CAND, NG, HALFD, PERM):
-    """_finish's lane-only indices, computed (and pinned) before the poll instead of after it."""
+    """_finish's lane-only indices, computed before the poll instead of after it."""
     glive = lane < fx.Int32(NG)
     # slot layout: dots in lanes 0..N-1, G_ii in lanes 16 + i, the other entries in lanes N..15 and 16 + N..
     if PERM:
@@ -173,24 +148,9 @@ def _finish_idx(lane, N_CAND, NG, HALFD, PERM):
     cf = glive.select(cf, fx.Int32(0))  # 0 drops the lanes past NG
     # ds_bpermute byte addresses, ready before the poll (no bounds select after it)
     return [
-        _pin_i32(v)
+        fx.Int32(v)
         for v in (gk * fx.Int32(4), gi_l * fx.Int32(4), gj_l * fx.Int32(4), cf)
     ]
-
-
-def _pin_i4(v):
-    """a packed bf16 atom out of an empty asm: LLVM cannot fold fpext(fptrunc(x)) into per-element cvt + shift"""
-    from flydsl._mlir.dialects import llvm
-
-    return fx.Vector(
-        llvm.inline_asm(
-            T.vec(4, T.i32),
-            [fx.Vector(v).ir_value()],
-            "",
-            "=v,0",
-            has_side_effects=True,
-        )
-    )
 
 
 def _endpgm():
@@ -201,28 +161,8 @@ def _endpgm():
     llvm.inline_asm(None, [], "s_endpgm", "", has_side_effects=True)
 
 
-def _pin_s64(v):
-    from flydsl._mlir.dialects import llvm
-
-    return fx.Int64(
-        llvm.inline_asm(
-            T.i64, [fx.Int64(v).ir_value()], "", "=s,0", has_side_effects=True
-        )
-    )
-
-
-def _pin_v64(v):
-    from flydsl._mlir.dialects import llvm
-
-    return fx.Int64(
-        llvm.inline_asm(
-            T.i64, [fx.Int64(v).ir_value()], "", "=v,0", has_side_effects=True
-        )
-    )
-
-
 def _pub_idx(lane, N_CAND, NV, PERM):
-    """the publisher's LDS part indices (lane-only), computed and pinned before the first barrier."""
+    """the publisher's LDS part indices (lane-only), computed before the first barrier."""
     live = lane < fx.Int32(NV)
     isdot = lane < fx.Int32(N_CAND)
     # position -> logical index of [dots, G in circulant order]
@@ -240,7 +180,7 @@ def _pub_idx(lane, N_CAND, NV, PERM):
     i1 = isdot.select(lane * fx.Int32(16) + fx.Int32(N_CAND), ci * fx.Int32(16) + cj)
     i1 = live.select(i1, fx.Int32(0))
     i2 = isdot.select(lane * fx.Int32(16) + fx.Int32(N_CAND + 1), fx.Int32(0))
-    return [_pin_i32(i1), _pin_i32(i2)]
+    return [fx.Int32(i1), fx.Int32(i2)]
 
 
 def _bperm(v, addr):
@@ -500,9 +440,7 @@ def build(
             # cw first: its hi/lo split then runs while the parts are still in flight, off the all-reduce's path
             cw_lo = _buffer_load(cw_buf, col_f32, 4, fx.Float32)
             cw_hi = _buffer_load(cw_buf, col_f32 + fx.Int32(4), 4, fx.Float32)
-            # raw sched_barrier (here and below): FlyDSL 0.5.5 has no scheduling-barrier op
-            rocdl.sched_barrier(0)
-            # the all-reduce over the GPUs (Lamport one-shot): push this rank's atom to every peer now
+
             aglob = t * fx.Int32(A_TOTAL) + valid.select(
                 atom, fx.Int32(0)
             )  # in-range for inactive lanes too
@@ -517,11 +455,9 @@ def build(
                     )
                 if const_expr(release_scope is not None):
                     _release_inbox(release_scope)
-            rocdl.sched_barrier(
-                0
-            )  # keep the issue order: the parts' chain first, the bank rows last
+
             res_raw = _buffer_load(res_buf, row_i32, ATOM_I32, fx.Int32)
-            rocdl.sched_barrier(0)
+
             raw_banks = []
             for r in range_constexpr(nvb):
                 raw_banks.append(
@@ -534,24 +470,22 @@ def build(
                 )
             if const_expr(it == 0):
                 # the arguments past the preloaded ones are first needed here: their kernarg wait follows the loads
-                rocdl.sched_barrier(0)
+
                 ow_buf = _buffer_ptr(
                     _to_sgpr_i64(buf_base_i64(ow_ptr)), T.f32, 16, NREC
                 )
                 out_buf = _buffer_ptr(_to_sgpr_i64(buf_base_i64(out_ptr)), T.i32, 16)
-                # pinned here so its kernarg load is issued now, not behind the first barrier
-                gaddr = _pin_s64(buf_base_i64(gpart_ptr))
+                gaddr = fx.Int64(buf_base_i64(gpart_ptr))
                 # lane-only index math of the reduction and _finish, done while the loads are in flight
                 fidx = _finish_idx(lane, N_CAND, NG, HALFD, PERM)
                 pub_idx = _pub_idx(lane, N_CAND, NV, PERM)
-                # this wave's LDS staging addresses (lane-only), pinned here in the loads' shadow, not computed
-                # between the bank rows' arrival and the Gram reads
-                # pinned in 16 B units, so the * 4 after the pin keeps the 16 B alignment the b128 accesses need
-                xbase_p = _pin_i32(
+                # this wave's LDS staging addresses (lane-only), in 16 B units: the * 4 keeps the 16 B alignment the
+                # b128 accesses need
+                xbase_p = fx.Int32(
                     wave * fx.Int32(WAVE * NCOL) + lane * fx.Int32(NCOL)
                 ) * fx.Int32(ATOM_I32)
                 mcol_ = (lane % fx.Int32(16)) % fx.Int32(NCOL)
-                rbase_p = _pin_i32(
+                rbase_p = fx.Int32(
                     wave * fx.Int32(WAVE * NCOL)
                     + (lane // fx.Int32(16)) * fx.Int32(NCOL)
                     + mcol_
@@ -561,11 +495,11 @@ def build(
                     # a doubled ring per token row: each workgroup publishes to slot g and slot g + NWG, so the
                     # NWG - 1 peers polled from g + 1 on lie at constant offsets from one address (no wrap, no
                     # per-slot address registers: the offsets go into the loads' immediate field)
-                    lane8 = _pin_i32(
+                    lane8 = fx.Int32(
                         ((lane < fx.Int32(NV)).select(lane, fx.Int32(0))) * fx.Int32(8)
                     )
                     lane8z = fx.Uint32(lane8).to(fx.Int64)
-                    pub_base = _pin_v64(
+                    pub_base = fx.Int64(
                         gaddr
                         + fx.Int64(
                             (t * fx.Int32(2 * NWG * NPC) + g * fx.Int32(NPC))
@@ -574,18 +508,17 @@ def build(
                         + lane8z
                     )
             xbase = xbase_p
-            rocdl.sched_barrier(0)
+
             cw = fx.Vector.from_elements(
                 [cw_lo[e] for e in range_constexpr(4)]
                 + [cw_hi[e] for e in range_constexpr(4)],
                 fx.Float32,
             )
-            cwh = _pin_i4(atom_f32_to_bf16(cw))
+            cwh = fx.Vector(atom_f32_to_bf16(cw))
             cwl = atom_f32_to_bf16(cw - atom_bf16_to_f32(cwh))
             fx.ptr_store(cwh, xp + fx.Int64(xbase + fx.Int32((nvb + 1) * ATOM_I32)))
             fx.ptr_store(cwl, xp + fx.Int64(xbase + fx.Int32((nvb + 2) * ATOM_I32)))
-            rocdl.sched_barrier(0)
-            # the all-reduce: S = A1 + ... + A8 in rank order, one rounding to bf16
+
             addrs = [
                 peer_vec[rank] + _i32_to_bytes(arslot(color, fx.Int32(src_), aglob))
                 for src_ in push_peers
@@ -638,13 +571,13 @@ def build(
                         sentinel,
                         payload_policy,
                     )
-            s_bf = atom_bf16_to_f32(_pin_i4(atom_f32_to_bf16(s)))
+            s_bf = atom_bf16_to_f32(fx.Vector(atom_f32_to_bf16(s)))
             res = atom_bf16_to_f32(res_raw)
-            prefix_i32 = _pin_i4(atom_f32_to_bf16(res + s_bf))
+            prefix_i32 = fx.Vector(atom_f32_to_bf16(res + s_bf))
             # Gram on the matrix core: X = [B_0 .. B_{N-1}, cw_hi, cw_lo] (bf16 columns, cw split in two bf16),
             # staged through this wave's LDS so lane l feeds column l % 16 of 4 atoms; C += X^T X
             fx.ptr_store(prefix_i32, xp + fx.Int64(xbase + fx.Int32(nvb * ATOM_I32)))
-            rocdl.sched_barrier(0)
+
             for c_ in range_constexpr(nvb):
                 fx.ptr_store(
                     raw_banks[c_], xp + fx.Int64(xbase + fx.Int32(c_ * ATOM_I32))
@@ -660,7 +593,7 @@ def build(
                 )
                 for t_ in range_constexpr(LA)
             ]
-            rocdl.sched_barrier(0)
+
             if const_expr(it == 0):
                 pass  # after the bank rows' vmcnt(0): the prefetch's register is free again
             for t_ in range_constexpr(NT):
@@ -678,12 +611,10 @@ def build(
                 gacc = g_c.load()
                 # the epilogue's bf16 -> f32 unpacking fills the matrix chain's VALU gaps (not after the 2nd barrier)
                 if const_expr(t_ < nvb):
-                    row_banks.append(
-                        _pin_vec(atom_bf16_to_f32(raw_banks[t_]), ATOM_ELEMS)
-                    )
+                    row_banks.append(atom_bf16_to_f32(raw_banks[t_]))
                 if const_expr(t_ == nvb):
-                    pv_keep.append(_pin_vec(atom_bf16_to_f32(prefix_i32), ATOM_ELEMS))
-                rocdl.sched_barrier(0)
+                    pv_keep.append(atom_bf16_to_f32(prefix_i32))
+
             bank_keep.append(row_banks)
             if valid:
                 _buffer_store(out_buf, fx.Int32(RANK_I32) + row_i32, prefix_i32, 17)
