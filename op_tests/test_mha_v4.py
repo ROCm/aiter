@@ -824,6 +824,30 @@ def test_mha_v4_k_smooth_mean_matches_reference(
 
 
 @skipif(
+    get_gfx() not in ("gfx942", "gfx950"),
+    reason="gfx942/gfx950 MHA v4 K smoothing",
+)
+@parametrize(
+    "batch,seq,heads,head_dim",
+    [
+        (40, 2048, 4, 256),
+        (200, 300, 5, 128),
+        (70, 3000, 8, 64),
+    ],
+)
+def test_mha_v4_k_smooth_mean_ignores_the_batch(batch, seq, heads, head_dim):
+    """A sequence's mean is bitwise the same alone and in any batch."""
+    torch.manual_seed(7)
+    one = torch.randn((1, seq, heads, head_dim), device="cuda")
+    one = one + 16.0 * torch.randn((1, 1, heads, head_dim), device="cuda")
+    one = one.to(torch.bfloat16)
+    alone = _k_mean(one, _RawRecipeKind.FP8)
+    assert (alone.abs().amax(dim=-1) > 0).all(), "a closed gate compares zeros"
+    batched = _k_mean(one.expand(batch, -1, -1, -1).contiguous(), _RawRecipeKind.FP8)
+    assert torch.equal(batched, alone.expand(batch, -1, -1))
+
+
+@skipif(
     get_gfx() not in ("gfx942", "gfx950") or torch.cuda.device_count() < 2,
     reason="gfx942/gfx950 MHA v4 K smoothing on two devices",
 )
@@ -1352,6 +1376,104 @@ def test_mha_v4_rejects_unsupported_contracts():
         )
 
 
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 validation")
+@parametrize(
+    ("batch", "kv_splits"),
+    [
+        param(9, 1, id="output_past_4gib"),
+        param(1, 16, id="kv_split_partials_past_4gib"),
+    ],
+)
+def test_mha_v4_rejects_buffers_past_4gib(batch, kv_splits):
+    # 512 MiB of BF16 per batch: the ninth batch, or the ninth slice of one, starts at 4 GiB.
+    q = torch.empty((batch, 16384, 128, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.empty((batch, 16384, 8, 128), device="cuda", dtype=torch.bfloat16)
+    with expect_raises(RuntimeError, match="past the 4 GiB"):
+        mha_v4(q, k, k, *(AttentionFormat.BF16,) * 3, kv_splits=kv_splits)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 F8F6 kernel")
+def test_mha_v4_rejects_packed_v_tile_past_4gib():
+    # Batch 1's one token fits the logical view, but its 12288-byte packed tile ends past 4 GiB.
+    fp8 = native_fp8_format()
+    q = torch.zeros((2, 1, 1, 128), device="cuda", dtype=dtypes.fp8)
+    storage = torch.empty(1 << 32, device="cuda", dtype=torch.uint8)
+    v = storage.as_strided((2, 1, 1, 128), ((1 << 32) - 4096, 96, 12288, 1))
+    scale = torch.ones(1, device="cuda", dtype=torch.float32)
+    v_scale = torch.zeros(
+        2 * 512 + MHA_V4_MXFP6_FP6_P_V_SCALE_SLACK_BYTES,
+        device="cuda",
+        dtype=torch.uint8,
+    )[: 2 * 512].view(2, 1, 512)
+    out = torch.empty((2, 1, 1, 128), device="cuda", dtype=torch.bfloat16)
+    modes = scale_modes_for_formats(fp8, fp8, AttentionFormat.MXFP6)
+    with expect_raises(RuntimeError, match="V spans .* past the 4 GiB"):
+        torch.ops.aiter.mha_v4_fwd_launch(
+            q,
+            q,
+            v,
+            scale,
+            scale,
+            v_scale,
+            out,
+            int(fp8),
+            int(fp8),
+            int(AttentionFormat.MXFP6),
+            int(AttentionPack.V_FOR_FP6_P),
+            *(int(mode) for mode in modes),
+            128**-0.5,
+            None,
+            None,
+        )
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 per-tensor quantization")
+def test_mha_v4_fp8_quantization_indexes_past_2_31_elements():
+    # The maximum sits past element 2^31, where a 32-bit index would wrap onto the start.
+    value = torch.zeros((1 << 31) + 8192, device="cuda", dtype=torch.bfloat16)
+    value[5], value[-1] = -3.0, 100.0
+    expected_scale = value[-1:].float() / torch.finfo(dtypes.fp8).max
+
+    actual, scale = quantize_fp8(value)
+
+    # A wrapped index misses the 100 and gives 3 / max.
+    torch.testing.assert_close(scale, expected_scale, rtol=1e-6, atol=0)
+    codes = actual.view(torch.uint8)
+    assert torch.count_nonzero(codes) == 2
+    for index in (5, -1):
+        expected = (value[index].float() * (1.0 / scale)).to(dtypes.fp8)
+        assert torch.equal(
+            actual[index].view(torch.uint8), expected.view(torch.uint8)[0]
+        )
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 MXFP6 V packing")
+def test_mha_v4_mxfp6_v_packing_past_2gib_matches_batches_packed_alone():
+    # 2.25 GiB of packed data: the second batch's tiles start past 2^31 bytes.
+    torch.manual_seed(31)
+    value = torch.empty((2, 98304, 128, 128), device="cuda", dtype=dtypes.fp8)
+    for batch in range(2):
+        value[batch] = torch.randn(
+            value.shape[1:], device="cuda", dtype=torch.bfloat16
+        ).to(dtypes.fp8)
+
+    data, scale = quantize_fp6_v_data_scale_triton(value)
+
+    assert torch.count_nonzero(data[-256:]) == 0
+    for batch in range(2):
+        alone_data, alone_scale = quantize_fp6_v_data_scale_triton(
+            value[batch : batch + 1]
+        )
+        data_bytes = alone_data.numel() - 256
+        assert torch.equal(
+            data[batch * data_bytes : (batch + 1) * data_bytes], alone_data[:-256]
+        )
+        scale_bytes = alone_scale.numel()
+        assert torch.equal(
+            scale[batch * scale_bytes : (batch + 1) * scale_bytes], alone_scale
+        )
+
+
 @skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 LSE")
 @parametrize(
     ("q_format", "v_format", "scale_modes"),
@@ -1546,10 +1668,17 @@ _KV_SPLIT_FORMATS = [
 
 
 def _patched_cu_count(cus):
+    real = torch.cuda.get_device_properties
+
+    class Props:
+        multi_processor_count = cus
+
+        # Inductor reads the rest (the name, the arch) when it compiles under the patch.
+        def __getattr__(self, name):
+            return getattr(real(), name)
+
     return patched_attr(
-        torch.cuda,
-        "get_device_properties",
-        lambda device=None: type("Props", (), {"multi_processor_count": cus})(),
+        torch.cuda, "get_device_properties", lambda device=None: Props()
     )
 
 
@@ -1603,7 +1732,7 @@ def test_mha_v4_kv_splits_match_the_unsplit_call(
         output = (out.float() - reference).norm() / reference.norm()
         return output.item(), (lse - reference_lse).abs().max().item()
 
-    if key_length % splits and not mha_v4_module._varlen_capable(
+    if key_length % splits and not mha_v4_module._key_lengths_capable(
         formats[0], formats[2]
     ):
         with expect_raises(ValueError, match="divide the key length"):
@@ -1668,6 +1797,63 @@ def test_mha_v4_kv_splits_auto_shrinks_a_partial_last_round():
         assert mha_v4_kv_splits(1, 21891, 3, 21891, ragged=True) == 5
 
 
+def test_mha_v4_kv_splits_auto_runs_a_lone_tail_tile_apart():
+    """When the whole query tiles cover at least one round, auto runs the tail rows apart over key
+    ranges where the cost model prefers it; where the whole tiles leave room in their last round,
+    or past batch 1, it keeps mha_v4_kv_splits()'s split of the whole grid.
+    """
+
+    def ranges(batch, rows, heads, q_format=AttentionFormat.BF16):
+        return mha_v4_module._lone_tail_kv_splits(
+            batch, rows, heads, rows, None, False, q_format
+        )
+
+    with _patched_cu_count(256):
+        # 3 or 6 heads x 256 whole tiles fill 3 or 6 rounds; the 128-row tail would run another.
+        assert ranges(1, 65664, 3) == 76
+        assert ranges(1, 65664, 6) == 38
+        assert ranges(1, 65664, 3, AttentionFormat.FP8) == 76
+        # 300 whole-tile work-groups leave room in their second round: the grid's split wins.
+        assert ranges(1, 25728, 3) == 1
+        # Fewer whole-tile work-groups than CUs, no tail, a batch.
+        assert ranges(1, 16416, 3) == 1
+        assert ranges(1, 65536, 3) == 1
+        assert ranges(2, 65664, 3) == 1
+
+
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 LSE")
+@parametrize("formats", _KV_SPLIT_FORMATS)
+def test_mha_v4_kv_splits_auto_lone_tail_matches_the_unsplit_call(formats):
+    """On 4 CUs (patched), 4 whole tiles fill a round and the 32-row tail runs apart over 4 key
+    ranges, eager and compiled alike and as accurate as one launch. Asked for the LSE, auto keeps
+    the split of the whole grid.
+    """
+    torch.manual_seed(48)
+    q = torch.randn((1, 1056, 1, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 4096, 1, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    scores = torch.einsum("bshd,bthd->bhst", q.float(), k.float()) * 128**-0.5
+    reference = torch.einsum("bhst,bthd->bshd", torch.softmax(scores, -1), v.float())
+
+    def error(out):
+        return ((out.float() - reference).norm() / reference.norm()).item()
+
+    with _patched_cu_count(4):
+        auto = mha_v4_module._auto_kv_splits(q, k, formats[0], formats[2], False)
+        assert auto == -4, auto
+        assert mha_v4_module._auto_kv_splits(q, k, formats[0], formats[2], True) > 0
+        unsplit = mha_v4(q, k, v, *formats, kv_splits=1)
+        eager = mha_v4(q, k, v, *formats, kv_splits="auto")
+        torch._dynamo.reset()
+        compiled = torch.compile(mha_v4, fullgraph=True)(
+            q, k, v, *formats, kv_splits="auto"
+        )
+        torch.cuda.synchronize()
+
+    assert torch.equal(eager, compiled)
+    assert error(eager) < error(unsplit) * 1.1 + 1e-3, (error(eager), error(unsplit))
+
+
 @parametrize(
     "batch,key_length,splits",
     [(1, 1024, 4), (1, 1001, 3), (2, 1024, 4), (2, 1001, 3)],
@@ -1715,7 +1901,9 @@ def test_mha_v4_kv_splits_follow_the_lse_gate():
         )
 
         assert (
-            mha_v4_module._resolve_kv_splits("auto", recipe, *bf16, q, q, False, False)
+            mha_v4_module._resolve_kv_splits(
+                "auto", recipe, *bf16, q, q, False, False, False
+            )
             == 1
         )
         with expect_raises(NotImplementedError, match="not implemented on gfx000"):
@@ -1841,7 +2029,7 @@ def test_mha_v4_kv_splits_need_a_divisor_without_per_batch_key_lengths():
     """
     q = torch.randn((1, 1024, 1, 128), device="cuda", dtype=torch.bfloat16)
     formats = (native_fp8_format(),) * 3
-    with patched_attr(mha_v4_module, "_varlen_capable", lambda *formats: False):
+    with patched_attr(mha_v4_module, "_key_lengths_capable", lambda *formats: False):
         with expect_raises(ValueError, match="divide the key length"):
             mha_v4(q, q, q, *formats, kv_splits=3)
         assert mha_v4(q, q, q, *formats, kv_splits=4).shape == q.shape
@@ -1870,6 +2058,33 @@ def test_mha_v4_kv_splits_compile_parity(formats):
 
     assert torch.equal(eager[0], compiled[0])
     assert torch.equal(eager[1], compiled[1])
+
+
+@skipif(get_gfx() not in ("gfx942", "gfx950"), reason="gfx942/gfx950 MHA v4 BF16")
+@parametrize("key_lengths", [param(False, id="dense"), param(True, id="seqlens_k")])
+def test_mha_v4_bf16_operands_reach_the_launch_op_without_descales(key_lengths):
+    """A BF16 operand is its own descale. Passed again as one, torch.compile stores a caller's
+    fused producer of the operand once per argument, so the launch op must get None instead.
+    """
+    q, k, v = (
+        torch.randn((2, 1024, 3, 128), device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    seqlens_k = (
+        torch.tensor([1024, 1000], device="cuda", dtype=torch.int32)
+        if key_lengths
+        else None
+    )
+    descales = []
+
+    def record_launch(q, k, v, q_descale, k_descale, v_descale, *rest):
+        descales.append((q_descale, k_descale, v_descale))
+
+    with patched_attr(mha_v4_module, "_mha_v4_fwd_launch", record_launch):
+        mha_v4(q, k, v, *(AttentionFormat.BF16,) * 3, seqlens_k=seqlens_k)
+
+    assert len(descales) == 1, len(descales)
+    assert all(d is None for d in descales[0]), [type(d).__name__ for d in descales[0]]
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 MHA v4 LSE")
@@ -2629,6 +2844,88 @@ def test_mha_v4_hd256_gqa_matches_repeated_kv(recipe):
     assert torch.equal(gqa, mha)
 
 
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 validation")
+@parametrize(
+    "recipe, causal",
+    [(r, False) for r in ("bf16", "mxfp4", "mxfp6", "mxfp8")]
+    + [(r, True) for r in ("mxfp4", "mxfp6", "mxfp8")],
+)
+def test_mha_v4_hd256_addresses_batches_past_4gib(recipe, causal):
+    # 1 GiB of output (and BF16 Q) per batch: batch 4 starts at 4 GiB. Shared K/V keep the
+    # batch-wide K mean and V scale those of one batch. Causal takes as many keys as queries,
+    # so every row sees some.
+    torch.manual_seed(54)
+    batch = 5
+    q = torch.randn((batch, 16384, 128, 256), device="cuda", dtype=torch.bfloat16)
+    keys = 16384 if causal else 256
+    k = torch.randn((1, keys, 8, 256), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    if recipe == "bf16":
+        formats, scale_modes = (AttentionFormat.BF16,) * 3, {}
+    else:
+        formats, scale_modes = _mx_recipe_args(recipe)
+
+    out = mha_v4(
+        q,
+        k.repeat(batch, 1, 1, 1),
+        v.repeat(batch, 1, 1, 1),
+        *formats,
+        causal=causal,
+        **scale_modes,
+    )
+    assert out.nbytes > 2**32
+    for b in (0, batch - 1):
+        alone = mha_v4(
+            q[b : b + 1], k, v, *formats, causal=causal, **scale_modes
+        ).float()
+        error = (out[b : b + 1].float() - alone).norm() / alone.norm()
+        assert error < 1e-2, (b, error.item())
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 validation")
+@parametrize(
+    "recipe, sequence_k, causal",
+    [
+        ("bf16", 1 << 18, False),
+        ("mxfp4", 1 << 20, False),
+        ("mxfp6", 3 << 18, False),
+        ("mxfp8", 1 << 19, False),
+        ("mxfp4", 1 << 20, True),
+        ("mxfp6", 3 << 18, True),
+        ("mxfp8", 1 << 19, True),
+    ],
+)
+def test_mha_v4_hd256_addresses_kv_batches_past_4gib(recipe, sequence_k, causal):
+    # At least 1 GiB of packed K and of packed V per batch: batch 4 starts past 4 GiB in both.
+    # Each batch's V holds the same largest value, so MXFP8's per-tensor V scale is that of
+    # one batch; the K mean is per batch already.
+    torch.manual_seed(55)
+    batch, heads = 5, 8
+    q = torch.randn((batch, 256, heads, 256), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(
+        (batch, sequence_k, heads, 256), device="cuda", dtype=torch.bfloat16
+    )
+    v = torch.randn_like(k)
+    v[:, 0, 0, 0] = 16.0
+    if recipe == "bf16":
+        formats, scale_modes = (AttentionFormat.BF16,) * 3, {}
+    else:
+        formats, scale_modes = _mx_recipe_args(recipe)
+
+    out = mha_v4(q, k, v, *formats, causal=causal, **scale_modes)
+    for b in (0, batch - 1):
+        alone = mha_v4(
+            q[b : b + 1],
+            k[b : b + 1],
+            v[b : b + 1],
+            *formats,
+            causal=causal,
+            **scale_modes,
+        ).float()
+        error = (out[b : b + 1].float() - alone).norm() / alone.norm()
+        assert error < 1e-2, (b, error.item())
+
+
 # The hd256 BF16 row's own paths: dense-short (under two KV tiles), a single key, a partial
 # last query tile and a long anti-phase run with a partial KV tail.
 _BF16_HD256_SHAPES = _HD256_SHAPES + [
@@ -2937,7 +3234,10 @@ def test_mha_v4_bf16_hd256_thd_compile_parity(causal):
     "kwargs,error,match",
     [
         param(
-            {"cu_seqlens": None}, NotImplementedError, "THD operands only", id="bshd"
+            {"cu_seqlens": None, "max_seqlen": None, "layout": "bshd"},
+            NotImplementedError,
+            "mask causally in THD",
+            id="bshd",
         ),
         param(
             {"cu_seqlens": None, "causal": False},
@@ -3530,7 +3830,7 @@ def benchmark_mha_v4(
                 sequence_q,
                 heads,
                 sequence_k,
-                ragged=mha_v4_module._varlen_capable(q_format, v_format),
+                ragged=mha_v4_module._key_lengths_capable(q_format, v_format),
                 q_format=q_format,
             )
         # Quantized recipes are expected to land well outside a bitwise bound; the err column is
@@ -3722,7 +4022,7 @@ def test_mha_v4_mx_hd256_seqlens_k_matches_truncated_kv(recipe, lengths, padded)
     # one peak in every batch's first key pins that amax for every slice.
     v[:, 0, 0, 0] = 8.0
 
-    varlen = mha_v4(
+    per_batch = mha_v4(
         q,
         k,
         v,
@@ -3742,7 +4042,7 @@ def test_mha_v4_mx_hd256_seqlens_k_matches_truncated_kv(recipe, lengths, padded)
         )
         torch.cuda.synchronize()
         assert torch.equal(
-            varlen[b : b + 1], truncated
+            per_batch[b : b + 1], truncated
         ), f"batch {b} of {lengths} differs from its truncated control"
 
 
@@ -3783,6 +4083,295 @@ def test_mha_v4_mx_hd256_lse_tracks_hd128(recipe):
     assert hd256 < 3 * hd128, f"hd256 LSE error {hd256:.5f} vs hd128 {hd128:.5f}"
 
 
+def _causal_borders(sequence_q, lengths, block):
+    """[batch, Sq] keys each query sees: query i stands at key position i + length - Sq."""
+    lengths = torch.tensor(lengths)[:, None]
+    position = torch.arange(sequence_q)[None, :] + lengths - sequence_q
+    return ((position // block + 1) * block).clamp(min=0).minimum(lengths)
+
+
+def _causal_operands(borders, sequence_k, heads_q, heads_kv, seed):
+    """Operands on which the mask decides every row's output.
+
+    Each query is one key's K, so it attends to that key alone if it sees it and spreads over
+    the keys it does see otherwise. Even queries take the last key they see and odd ones the
+    first they do not, so a border one key off either way changes the row.
+    """
+    torch.manual_seed(seed)
+    batch, sequence_q = borders.shape
+    k = torch.randn(
+        (batch, sequence_k, heads_kv, 256), device="cuda", dtype=torch.bfloat16
+    )
+    v = torch.randn_like(k)
+    target = (borders - 1 + torch.arange(sequence_q) % 2).clamp(0, sequence_k - 1)
+    q = k.repeat_interleave(heads_q // heads_kv, dim=2)[
+        torch.arange(batch)[:, None], target
+    ]
+    return q.contiguous(), k, v
+
+
+def _causal_reference(q, k, v, borders):
+    """(out BSHD, lse [batch, heads, Sq]) of FP32 attention over each query's first keys."""
+    ratio = q.shape[2] // k.shape[2]
+    k = k.float().repeat_interleave(ratio, dim=2)
+    v = v.float().repeat_interleave(ratio, dim=2)
+    scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), k) * q.shape[-1] ** -0.5
+    hidden = torch.arange(k.shape[1], device=q.device) >= borders[:, None, :, None]
+    scores = scores.masked_fill(hidden, float("-inf"))
+    weights = torch.softmax(scores, dim=-1).nan_to_num(0.0)
+    return torch.einsum("bhqk,bkhd->bqhd", weights, v), torch.logsumexp(scores, -1)
+
+
+# batch lengths, Sq, query heads, KV heads
+_CAUSAL_SHAPES = [
+    param([1024], 1024, 4, 4, id="self_attention"),
+    param([1000, 1000], 700, 4, 2, id="kv_cache_gqa"),
+    param([520], 900, 2, 2, id="queries_before_the_first_key"),
+    param([1100, 517, 64], 300, 4, 4, id="per_batch_key_lengths"),
+]
+_MX_CAUSAL_ROW_COSINE = 0.8
+_MX_CAUSAL_LSE_NATS = 2.0
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
+@parametrize("recipe", ["mxfp4", "mxfp6", "mxfp8"])
+@parametrize(("lengths", "sequence_q", "heads_q", "heads_kv"), _CAUSAL_SHAPES)
+@parametrize("block", [1, 100])
+@parametrize("kv_splits", [1, 3])
+def test_mha_v4_mx_hd256_causal_matches_attention(
+    recipe, lengths, sequence_q, heads_q, heads_kv, block, kv_splits
+):
+    borders = _causal_borders(sequence_q, lengths, block)
+    q, k, v = _causal_operands(borders, max(lengths), heads_q, heads_kv, seed=57)
+    formats, scale_modes = _mx_recipe_args(recipe)
+    seqlens_k = None
+    if len(set(lengths)) > 1:
+        seqlens_k = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+
+    out, lse = mha_v4(
+        q,
+        k,
+        v,
+        *formats,
+        causal=True,
+        causal_block=block,
+        kv_splits=kv_splits,
+        seqlens_k=seqlens_k,
+        return_lse=True,
+        **scale_modes,
+    )
+    torch.cuda.synchronize()
+
+    borders = borders.cuda()
+    reference, reference_lse = _causal_reference(q, k, v, borders)
+    blind = borders == 0
+    assert not out[blind].any(), "a query that sees no key must output 0"
+    assert torch.isneginf(lse.transpose(1, 2)[blind]).all()
+    cosine = torch.nn.functional.cosine_similarity(out.float(), reference, dim=-1)
+    worst = cosine[~blind].min().item()
+    assert worst > _MX_CAUSAL_ROW_COSINE, f"worst row cosine {worst:.4f}"
+    error = (lse - reference_lse).transpose(1, 2)[~blind].abs().max().item()
+    assert error < _MX_CAUSAL_LSE_NATS, f"LSE off by {error:.3f} nats"
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
+@parametrize("recipe", ["mxfp4", "mxfp6", "mxfp8"])
+def test_mha_v4_mx_hd256_causal_block_past_the_keys_is_dense(recipe):
+    """A block holding every key hides none, so the causal row must give the dense one's
+    answer: the two objects share every phase but the mask. Whole KV tiles: a ragged last tile
+    takes the dense object's exact softmax but the causal one's frozen one."""
+    torch.manual_seed(58)
+    q = torch.randn((2, 600, 4, 256), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((2, 1024, 2, 256), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    formats, scale_modes = _mx_recipe_args(recipe)
+
+    dense = mha_v4(q, k, v, *formats, **scale_modes)
+    causal = mha_v4(q, k, v, *formats, causal=True, causal_block=1024, **scale_modes)
+    torch.cuda.synchronize()
+
+    assert torch.equal(dense, causal)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
+@parametrize("recipe", ["mxfp4", "mxfp6", "mxfp8"])
+def test_mha_v4_mx_hd256_causal_compile_parity(recipe):
+    torch._dynamo.reset()
+    torch.manual_seed(59)
+    q = torch.randn((1, 1024, 2, 256), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    formats, scale_modes = _mx_recipe_args(recipe)
+    kwargs = {"causal": True, "causal_block": 100, "return_lse": True, **scale_modes}
+
+    for kv_splits in (1, 2, "auto"):
+        eager = mha_v4(q, k, v, *formats, kv_splits=kv_splits, **kwargs)
+        compiled = torch.compile(mha_v4, fullgraph=True)(
+            q, k, v, *formats, kv_splits=kv_splits, **kwargs
+        )
+        torch.cuda.synchronize()
+
+        assert torch.equal(eager[0], compiled[0])
+        assert torch.equal(eager[1], compiled[1])
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
+@parametrize(
+    ("batch", "query_length", "heads", "key_length", "splits"),
+    [
+        param(1, 8192, 1, 8192, 8, id="32_work_groups"),
+        param(1, 1024, 5, 8192, 8, id="20_work_groups_of_a_kv_cache"),
+        param(1, 4096, 5, 4096, 3, id="80_work_groups"),
+        param(1, 2048, 16, 2048, 1, id="128_work_groups_of_short_keys"),
+        param(1, 4096, 8, 4096, 2, id="128_work_groups"),
+        param(1, 8192, 5, 8192, 2, id="160_work_groups_of_long_keys"),
+        param(2, 4096, 5, 4096, 1, id="160_work_groups"),
+        param(1, 4096, 16, 4096, 1, id="one_wave"),
+        param(1, 32768, 5, 32768, 1, id="past_one_wave"),
+        param(1, 256, 1, 500, 1, id="under_two_slices_of_256_keys"),
+    ],
+)
+def test_mha_v4_causal_kv_splits_auto_follows_the_grid(
+    batch, query_length, heads, key_length, splits
+):
+    """The counts measured best, or within a few percent of it, on a 256-CU GPU."""
+    with _patched_cu_count(256):
+        picked = mha_v4_kv_splits(batch, query_length, heads, key_length, causal=True)
+    assert picked == splits, picked
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
+@parametrize(
+    ("batch", "query_length", "heads", "key_length", "mxfp4", "mxfp8"),
+    [
+        param(2, 4096, 5, 4096, 1, 2, id="160_work_groups"),
+        param(1, 2048, 16, 2048, 1, 2, id="128_work_groups_of_short_keys"),
+        param(1, 8192, 8, 8192, 1, 2, id="one_wave_of_long_keys"),
+        param(1, 4096, 6, 4096, 2, 3, id="96_work_groups"),
+        param(1, 4096, 16, 4096, 1, 1, id="one_wave"),
+        param(1, 4096, 5, 4096, 3, 3, id="80_work_groups"),
+    ],
+)
+def test_mha_v4_causal_kv_splits_auto_slices_mxfp8_sooner(
+    batch, query_length, heads, key_length, mxfp4, mxfp8
+):
+    """MXFP8 keys are slower, so a merge pays for itself on grids where MXFP4's does not."""
+    shape = (batch, query_length, heads, key_length)
+    with _patched_cu_count(256):
+        picked = [
+            mha_v4_kv_splits(*shape, q_format=q_format, causal=True)
+            for q_format in (AttentionFormat.MXFP4, AttentionFormat.FP8_E4M3)
+        ]
+    assert picked == [mxfp4, mxfp8], picked
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
+@parametrize(
+    "kwargs,error,match",
+    [
+        param(
+            {"block_mask": torch.ones((1, 2, 8), dtype=torch.bool)},
+            NotImplementedError,
+            "does not combine with block_mask",
+            id="block-mask",
+        ),
+        param({"causal_block": 0}, ValueError, "positive int", id="zero-block"),
+        param({"causal_block": 2.0}, ValueError, "positive int", id="float-block"),
+        param(
+            {"causal": False, "causal_block": 64},
+            ValueError,
+            "pass causal=True",
+            id="block-without-causal",
+        ),
+        param({"kv_splits": -1}, ValueError, "positive int", id="negative-slices"),
+        param({"kv_splits": 0}, ValueError, "positive int", id="zero-slices"),
+        param(
+            {"kv_splits": 9},
+            ValueError,
+            "at most 8 for key length 512",
+            id="slice-under-a-tile",
+        ),
+        param(
+            {"formats": (AttentionFormat.BF16,) * 3},
+            NotImplementedError,
+            "mask causally in THD",
+            id="bf16",
+        ),
+        param(
+            {"head_dim": 128},
+            NotImplementedError,
+            "no causal dense MHA v4 row",
+            id="hd128",
+        ),
+    ],
+)
+def test_mha_v4_bshd_causal_rejects_what_it_cannot_run(kwargs, error, match):
+    kwargs = dict(kwargs)
+    q = torch.randn(
+        (1, 512, 2, kwargs.pop("head_dim", 256)), device="cuda", dtype=torch.bfloat16
+    )
+    formats = kwargs.pop("formats", (AttentionFormat.MXFP4,) * 3)
+    call = {"causal": True, **kwargs}
+    if "block_mask" in call:
+        call["block_mask"] = call["block_mask"].cuda()
+    with expect_raises(error, match=match):
+        mha_v4(q, q, q, *formats, **call)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
+def test_mha_v4_launcher_refuses_dense_slices_it_cannot_merge():
+    """Only a causal row slices its keys, into `out` and `lse` sized for the count."""
+    q = torch.randn((2, 256, 4, 128), device="cuda", dtype=torch.bfloat16)
+    sliced = torch.empty((4, 256, 4, 128), device="cuda", dtype=torch.bfloat16)
+    lse = torch.empty((4, 4, 256), device="cuda", dtype=torch.float32)
+
+    with expect_raises(
+        RuntimeError, match="out must have shape \\[batch \\* kv_splits"
+    ):
+        _launch_bf16_dense(q, torch.empty_like(q), None, lse, 0, 2)
+    with expect_raises(RuntimeError, match="no in-kernel KV split"):
+        _launch_bf16_dense(q, sliced, None, lse, 0, 2)
+    with expect_raises(RuntimeError, match="mask=1"):
+        _launch_bf16_dense(q, sliced, None, lse, 1, 2)
+
+
+@skipif(_llvm_objdump() is None, reason="llvm-objdump not available")
+def test_mha_v4_dense_causal_rows_load_the_mask_and_slice_kernargs(arch="gfx950"):
+    """The launcher hands a dense causal row its block size (0x1F0) and, when the row declares
+    kv_range, a slice count (0x1E0) with a grid and outputs sized for it. An object that reads
+    neither still answers plausibly: token-causal, and one slice's output per Q tile."""
+    asm_dir = os.environ.get(
+        "AITER_ASM_DIR", os.path.join(mha_v4_module.AITER_ROOT_DIR, "hsa")
+    )
+    root = os.path.join(asm_dir, arch, "fmha_v4_fwd")
+    with open(os.path.join(root, "fmha_v4_fwd.csv"), encoding="utf-8") as manifest:
+        rows = [
+            line.strip().split(",")
+            for line in manifest
+            if line.strip() and not line.startswith("#")
+        ]
+    header, rows = rows[0], rows[1:]
+    mask_at, mode_at = header.index("mask"), header.index("mode")
+    range_at, co_at = header.index("kv_range"), header.index("co_name")
+
+    causal = [row for row in rows if row[mask_at] == "1" and row[mode_at] == "0"]
+    assert causal, f"no dense causal {arch} rows"
+    silent = []
+    for row in causal:
+        listing = subprocess.run(
+            [_llvm_objdump(), "-d", f"--mcpu={arch}", os.path.join(root, row[co_at])],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        listing = re.sub(r"//.*", "", listing)
+        slots = ["0x1f0"] + (["0x1e0"] if row[range_at] == "1" else [])
+        for slot in slots:
+            if not re.search(rf"s_load_dword\s+s\d+, s\[0:1\], {slot}\b", listing):
+                silent.append((row[co_at], slot))
+    assert not silent, f"{arch} dense causal rows never load {silent}"
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 per-batch key lengths")
 def test_mha_v4_seqlens_k_at_full_length_is_the_dense_result():
     """A null slot and a slot naming the whole key length must run the same code path."""
@@ -3812,19 +4401,19 @@ def _i8fp8_sparse_kv_tile():
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 per-batch key lengths")
-def test_mha_v4_varlen_gate_follows_the_live_gpu_not_gpu_archs():
+def test_mha_v4_key_lengths_gate_follows_the_live_gpu_not_gpu_archs():
     """GPU_ARCHS can name another build target, but the launcher dispatches on the live GPU."""
     formats = (AttentionFormat.BF16, AttentionFormat.BF16)
     with patched_attr(mha_v4_module, "get_gfx", lambda: "gfx942"):
-        assert mha_v4_module._varlen_capable(*formats)
+        assert mha_v4_module._key_lengths_capable(*formats)
         torch._dynamo.reset()
         gate = torch.compile(
-            lambda x: x + mha_v4_module._varlen_capable(*formats), fullgraph=True
+            lambda x: x + mha_v4_module._key_lengths_capable(*formats), fullgraph=True
         )
         assert gate(torch.zeros(1, device="cuda")).item() == 1
 
 
-@skipif(get_gfx() != "gfx950", reason="dense varlen is a gfx950 row")
+@skipif(get_gfx() != "gfx950", reason="dense key lengths are a gfx950 row")
 def test_mha_v4_rejects_unusable_seqlens_k():
     """Off gfx950 the capability gate preempts these, so the dtype and shape messages
     are only reachable here. The sparse rejection below is covered arch-independently
@@ -3857,7 +4446,7 @@ def test_mha_v4_rejects_unusable_seqlens_k():
         )
 
 
-def _launch_bf16_dense(q, out, seqlens_k=None, lse=None):
+def _launch_bf16_dense(q, out, seqlens_k=None, lse=None, causal_block=0, kv_splits=1):
     """Drive the dense launcher directly, past the screening mha_v4_packed does first."""
     bf16 = int(AttentionFormat.BF16)
     torch.ops.aiter.mha_v4_fwd_launch(
@@ -3878,6 +4467,8 @@ def _launch_bf16_dense(q, out, seqlens_k=None, lse=None):
         128**-0.5,
         seqlens_k,
         lse,
+        causal_block,
+        kv_splits,
     )
 
 
@@ -3901,8 +4492,8 @@ def test_mha_v4_launch_rejects_off_device_lse():
         _launch_bf16_dense(q, out, lse=torch.empty((2, 4, 256), dtype=torch.float32))
 
 
-def check_varlen_capable_objects(arch="gfx950"):
-    """Every dense row _VARLEN_CAPABLE_QV claims must really read the per-batch length.
+def check_key_lengths_capable_objects(arch="gfx950"):
+    """Every dense row _KEY_LENGTHS_CAPABLE_QV claims must really read the per-batch length.
 
     The gate is keyed on (q_format, v_format) alone, so a pair that gains a second object -- a
     different head dim, say -- would inherit the claim without being rebuilt. Nothing numeric
@@ -3929,10 +4520,10 @@ def check_varlen_capable_objects(arch="gfx950"):
             for row in rows
             if row[mode_at] == "0"
             and (AttentionFormat(int(row[q_at])), AttentionFormat(int(row[v_at])))
-            in mha_v4_module._VARLEN_CAPABLE_QV
+            in mha_v4_module._KEY_LENGTHS_CAPABLE_QV
         }
     )
-    assert claimed, f"no dense {arch} rows are claimed varlen-capable"
+    assert claimed, f"no dense {arch} rows are claimed to take key lengths"
 
     silent = []
     for name in claimed:
@@ -3950,18 +4541,18 @@ def check_varlen_capable_objects(arch="gfx950"):
         ):
             silent.append(name)
     assert not silent, (
-        f"{arch} rows claimed in _VARLEN_CAPABLE_QV never load kernarg 0x1C0: {silent}; "
+        f"{arch} rows claimed in _KEY_LENGTHS_CAPABLE_QV never load kernarg 0x1C0: {silent}; "
         "they would ignore seqlens_k and silently attend over the full padded key length"
     )
     aiter.logger.info(
-        "varlen gate: all %d claimed %s rows load kernarg 0x1C0", len(claimed), arch
+        "key-length gate: all %d claimed %s rows load kernarg 0x1C0", len(claimed), arch
     )
 
 
 @skipif(_llvm_objdump() is None, reason="llvm-objdump not available")
 @parametrize("arch", ["gfx942", "gfx950"])
-def test_mha_v4_varlen_capable_rows_load_the_seqlens_k_kernarg(arch):
-    check_varlen_capable_objects(arch)
+def test_mha_v4_key_lengths_capable_rows_load_the_seqlens_k_kernarg(arch):
+    check_key_lengths_capable_objects(arch)
 
 
 def check_lse_capable_objects(arch="gfx950"):

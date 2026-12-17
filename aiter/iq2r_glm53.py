@@ -327,18 +327,20 @@ def iq2r_glm53_config(tokens: int, intermediate_size: int) -> IQ2RGlm53Config:
     get_tuned_cu_nums() take part; at the same M, the row of the device CU
     count wins.
     """
-    return _iq2r_glm53_config(get_cu_num(), tokens, intermediate_size)
+    return _iq2r_glm53_config(
+        get_tuned_cu_nums(get_cu_num()), tokens, intermediate_size
+    )
 
 
 @functools.lru_cache(maxsize=1024)
-def _iq2r_glm53_config(cu_num, tokens, intermediate_size) -> IQ2RGlm53Config:
+def _iq2r_glm53_config(cu_nums, tokens, intermediate_size) -> IQ2RGlm53Config:
     tuned_file = AITER_CONFIGS.AITER_CONFIG_IQ2R_GLM53_FILE
     table = _tuned_table(tuned_file)
     gfx = get_gfx()
     rows = sorted(
         (
             (tuned_tokens, rank, tuned_cu, config)
-            for rank, tuned_cu in enumerate(get_tuned_cu_nums(cu_num))
+            for rank, tuned_cu in enumerate(cu_nums)
             for tuned_tokens, config in table.get(
                 (gfx, tuned_cu, intermediate_size), ()
             )
@@ -349,8 +351,8 @@ def _iq2r_glm53_config(cu_num, tokens, intermediate_size) -> IQ2RGlm53Config:
         if tuned_tokens >= tokens and not _config_problem(
             config, tokens, intermediate_size
         ):
-            if tuned_cu != cu_num:
-                log_tuned_cu_fallback(tuned_file, gfx, cu_num, tuned_cu)
+            if tuned_cu != cu_nums[0]:
+                log_tuned_cu_fallback(tuned_file, gfx, cu_nums[0], tuned_cu)
             if AITER_LOG_TUNED_CONFIG:
                 logger.info(
                     f"IQ2R GLM-5.3 M={tokens} I={intermediate_size}: tuned "

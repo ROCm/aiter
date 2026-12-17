@@ -7,18 +7,29 @@ compiles them up front so the runtime JIT path hits the cache.
 
 | Module | Description |
 | --- | --- |
-| `moe.py` | Every FlyDSL kernel the tuned fused-MoE / FHMoE / gfx1250 grouped rows reach, by replaying `fused_moe` itself (see below) |
-| `gemm.py` | Every FlyDSL kernel the tuned GEMM tables reach, by replaying each table's public GEMM entry (see below) |
+| `moe.py` | Every FlyDSL kernel the tuned fused-MoE / FHMoE / gfx1250 grouped rows reach, by replaying `fused_moe` itself (see below). Built only with `AITER_FLYDSL_AOT_PREBUILD_MOE=1`; the runtime replays calls itself (`call_replay.py`) |
+| `gemm.py` | Every FlyDSL kernel the tuned GEMM tables reach, by replaying each table's public GEMM entry (see below). Built only with `AITER_FLYDSL_AOT_PREBUILD_GEMM=1`; the runtime replays calls itself (`call_replay.py`) |
 | `conv.py` | conv3d implicit-GEMM kernels and the NCDHW->NDHWC pre-transpose, by replaying `flydsl_conv_implicit` |
 | `chunk_gdn_h.py` | chunk-gdn-h opt (K5) kernels, by replaying `chunk_gated_delta_rule_fwd_h_flydsl_opt` |
 | `gdn_fused_prefill.py` | gfx950 single-kernel GDN prefill, by replaying `gdn_fused_prefill_fwd` per head shape in `DEFAULT_SHAPES` |
-| `mega_moe.py` | MegaMoE A8W4 and A4W4 bundles of every deployment profile, by preloading `MegaMoEV2` itself (see below) |
+| `mega_moe.py` | MegaMoE A8W4 and A4W4 bundles of every deployment profile, by preloading `MegaMoEV2` itself (see below). Built only with `AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1` |
 | `fmha_fp8.py` | gfx950 FP8 flash-attention forward, by replaying `flydsl_flash_attn_fp8_func` per head shape in `DEFAULT_SHAPES` |
+| `qkv_front.py` | gfx950 MiniMax-M3.1 TP4 QKV front (one-launch and split-K tiers), by replaying `qkv_chain_insert` over 1-128 rows |
+| `unified_attention.py` | gfx950 FP8 unified-attention (prefill and decode, Hkv=4 GQA 4/8/16), by replaying `unified_attention(..., backend="flydsl")` per router key |
 | `pa_decode_plan.py` | PA decode planner, every batch bucket, block size and window mode up to each arch's LDS limit, by replaying `plan_pa_decode` (see below) |
 | `mxfp4_moe.py` | Not part of the AOT build; the MXFP4 tuner's `--fast-scan` precompiles its candidates with it |
-| `common.py` | Job collection, the deadlock-free fork pool, `run_aot` (what `setup.py` runs), and cache-hit checking logic |
+| `common.py` | Job collection, the deadlock-free fork pool, `run_aot` (what `setup.py` runs: only the replays asked for by `AITER_FLYDSL_AOT_PREBUILD_*`), and cache-hit checking logic |
 | `replay.py` | The shared driver of the replaying modules other than MoE/MegaMoE: per-arch processes, worker batches, size scans and bisection, `--check` |
 | `dry_run.py` | Runs aiter's real host code on CPU (FakeTensors, `COMPILE_ONLY=1`, GPU runtime forbidden) |
+
+The runtime side of the cache is here too: `aot_cache.py` (the persistent
+cache and its entries), `aot_launch.py` (`@aot_factory` and the launchers
+kernels bind to), `aot_warm_up.py` and `aot_warm_up_child.py` (the replay a
+first miss runs on the device), `call_warm_up.py` and `call_signature.py`
+(the replay of a GEMM / fused-MoE call or a MegaMoE instance at its first
+launch that misses) and `source_snapshot.py` (what each source held when the
+process imported it). Kernels and their launchers stay in
+`aiter/ops/flydsl`, and the paths `sources.py` declares are relative to it.
 
 ### How `moe.py` works
 
@@ -116,7 +127,8 @@ variant of the profile's bundle plan.
   cache keys hit the artifacts the build produced.
 - Like the MoE replay, it runs in a process of its own, started with
   `GPU_ARCHS=gfx950` and `AITER_AOT_REPLAY=1`; both
-  `python -m aiter.aot.flydsl.mega_moe` and `setup.py` start it that way. It
+  `python -m aiter.aot.flydsl.mega_moe` and `setup.py` (with
+  `AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`) start it that way. It
   is skipped when `GPU_ARCHS` names targets without gfx950.
 
 ### How `gemm.py`, `conv.py`, `chunk_gdn_h.py`, `gdn_fused_prefill.py` and `fmha_fp8.py` work
@@ -129,14 +141,18 @@ public entry, as FakeTensors, and `replay.py` calls that entry inside
 and launches them; every FlyDSL launch is compiled into the cache instead.
 
 - `gemm.py` replays one public entry per tuned table (`TABLES`):
-  `gemm_a8w8_bpreshuffle`, `gemm_a8w8_blockscale` and
+  `gemm_a8w8_bpreshuffle` (at an INT8 FlyDSL row also with a fused bias,
+  another 4-wave kernel of the same row), `gemm_a8w8_blockscale` and
   `gemm_a8w8_blockscale_bpreshuffle` with FP32 scales (each with bf16 and
-  fp16 output, which their rows leave open),
+  fp16 output, which their rows leave open; the first through its body
+  `_gemm_a8w8_blockscale_native` and the second with `out=`, since the
+  routed custom ops they are otherwise run their fakes under the dry run and
+  launch nothing),
   `gemm_a8w8_blockscale_abpreshuffle`, `gemm_a8w8_mxfp8_bpreshuffle`,
   `gemm_a8w8_blockscale_bpreshuffle` with e8m0 scales,
   `batched_gemm_a8w8_mxscale_bpreshuffle` (and its `_fused_quant` entry,
   another kernel of the same row, at every row: it runs FlyDSL at an OPUS
-  row too), `gemm_a16w16` and `gemm_a4w4`.
+  row too), `gemm_a16w16`, `gemm_a4w4` and `gemm_a6w6`.
   A row tuned at M also serves the M down to the previous tuned M
   of its shape. On gfx1250 (`SCAN_ARCHS`) those M are identified first:
   replayed with each FlyDSL launch stopped at its cache key, so nothing
@@ -261,6 +277,9 @@ per rank, layout `varlen_cross` for the chunked-prefill serving path).
 python -m aiter.aot.flydsl.fmha_fp8
 # ad hoc shape, without editing DEFAULT_SHAPES
 python -m aiter.aot.flydsl.fmha_fp8 --shape 12:12:192:128
+
+# the MiniMax-M3.1 TP4 QKV front, rows 1-128 bisected where the tier or tile switches
+python -m aiter.aot.flydsl.qkv_front
 ```
 
 The PA decode planner compiles one kernel per batch bucket (1, 2, 4, ...,
@@ -372,6 +391,25 @@ Example:
 ```bash
 AITER_MAX_JOBS=16 python -m aiter.aot.flydsl.moe
 ```
+
+`run_aot` (the `setup.py` build) runs the modules as stages of one build
+rather than one after another. It takes the worker budget once, and the
+stages replay side by side, one per eight workers of it (so in turn below
+sixteen). Their pools share the budget worker by worker: each worker holds
+one of the budget's slots while it runs (a locked file under
+`AITER_FLYDSL_AOT_SLOTS`, which `run_aot` sets for its replay processes), so
+a stage or arch that finishes leaves its workers to the others. The MoE stage
+(`AITER_FLYDSL_AOT_PREBUILD_MOE=1`) starts alone, because it first builds the
+C++ modules every replay imports; the others start once it has. A stage that fails does not stop the others:
+`run_aot` reports every failure after all have run. A module run on its own
+(`python -m aiter.aot.flydsl.<module>`) shares its own budget the same way
+between its archs.
+
+The slots are budgeted once, when the build starts: unlike a pool that sizes
+itself as it starts, a later stage does not see memory that has run short
+since. Workers end with the replay process that supervises them, and replay
+processes with the build that started them (`PR_SET_PDEATHSIG`), so a killed
+process leaves no worker running without a deadline, holding a slot.
 
 An explicit `AITER_MAX_JOBS` always takes precedence. Legacy adoption copies
 the positive value without changing `MAX_JOBS`; without either setting, worker

@@ -35,9 +35,23 @@ version below.
   in `_run_compiled`'s `specialization_key`. What each cache is built from is
   declared in one table, `aiter/aot/flydsl/sources.py`: every file the kernel's
   code comes from (besides the common sources) and every variable those files
-  read; an edit to a file that is not declared leaves stale entries. Only a prebuild (`COMPILE_ONLY`,
-  the replays in `aiter/aot/flydsl`) builds entries; a launch with none logs an
-  error and traces on the JIT path. Follow
+  read; an edit to a file that is not declared leaves stale entries. A prebuild (`COMPILE_ONLY`,
+  the replays in `aiter/aot/flydsl`) builds entries, and so does a launch that
+  misses one, unless a declared source or variable changed since its process
+  imported it (or a source was reloaded, or imported before it could be
+  hashed), the cache directory cannot be written, or
+  `AITER_FLYDSL_AOT_RUNTIME_BUILD=0`: it then traces on the JIT path, and the
+  first such miss logs a warning saying why. A build prebuilds nothing unless
+  asked (`AITER_FLYDSL_AOT_PREBUILD_{MEGA_MOE,MOE,GEMM}=1`): a GEMM call, a
+  fused-MoE call or a MegaMoE instance replays its own call signature at its
+  first launch that misses (`aiter/aot/flydsl/call_warm_up.py`). A new
+  public entry that launches FlyDSL kernels is declared with
+  `@call_warm_up.replayed_entry(name, tokens=...)` (a class:
+  `@replayed_instance`). The replay of another op is listed in `sources.py`
+  (`WARM_UP_MODULES`) and run at the first miss
+  (`aiter/aot/flydsl/aot_warm_up.py`).
+  `AITER_FLYDSL_AOT_STRICT=1` raises on a build inside a warmed-up call.
+  All three unless `AITER_FLYDSL_AOT_WARM_UP=0`. Follow
   `.claude/skills/flydsl-aot-export/SKILL.md` to convert or review one;
   `docs/flydsl_aot_cache.md` has the design.
 - **Legacy `buffer_ops`.** `aiter/ops/flydsl/kernels/buffer_ops.py` exists for
