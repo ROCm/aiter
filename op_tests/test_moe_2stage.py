@@ -3045,6 +3045,49 @@ def test_relu2_rejects_mismatched_w2_dtype():
     aiter.logger.info("moe_2stage: Relu2 mismatched-w2-dtype rejection test passed")
 
 
+def test_relu2_rejects_mismatched_w2_dtype_per_tensor():
+    # Same hole as test_relu2_rejects_mismatched_w2_dtype, but for q_type=
+    # per_Tensor: get_2stage_cfgs's FP8 guard only checks q_dtype_a/
+    # q_dtype_w (both derived from w1/hidden_states), never w2, and the
+    # legacy CK stage 2 lookup also keys its kernel module off w1.dtype
+    # alone. An FP8 w1 with a mismatched BF16 w2 would have w2's bits read
+    # as FP8 (wrong output, no error) without this check.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip Relu2 per_Tensor mismatched-w2-dtype rejection on %s",
+            get_gfx_runtime(),
+        )
+        return
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    try:
+        fused_moe_2stages(
+            torch.randn((token, model_dim)).to(dtypes.fp8),
+            torch.randn((E, inter_dim, model_dim)).to(dtypes.fp8),
+            torch.randn((E, model_dim, inter_dim), dtype=dtypes.bf16),
+            topk,
+            torch.arange(token, dtype=dtypes.i32),
+            torch.ones(token, dtype=dtypes.fp32),
+            torch.zeros(token, dtype=dtypes.i32),
+            torch.tensor([token], dtype=dtypes.i32),
+            torch.empty((token, model_dim), dtype=dtypes.bf16),
+            False,
+            32,
+            activation=aiter.ActivationType.Relu2,
+            quant_type=aiter.QuantType.per_Tensor,
+            q_dtype_a=dtypes.fp8,
+            q_dtype_w=dtypes.fp8,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for Relu2 q_type=per_Tensor with "
+            "mismatched w1/w2 dtype, none raised"
+        )
+    except NotImplementedError:
+        pass
+    aiter.logger.info(
+        "moe_2stage: Relu2 per_Tensor mismatched-w2-dtype rejection test passed"
+    )
+
+
 def test_relu2_fp8_per_tensor_regression():
     if get_gfx_runtime() != "gfx950":
         aiter.logger.info(
@@ -3938,6 +3981,7 @@ else:
     test_relu2_rejects_unsupported_quant_configs()
     test_relu2_fp16_no_quant_regression()
     test_relu2_rejects_mismatched_w2_dtype()
+    test_relu2_rejects_mismatched_w2_dtype_per_tensor()
     test_relu2_fp8_per_tensor_regression()
     test_relu2_stage1_rejects_unsafe_args()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()

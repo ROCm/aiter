@@ -5634,18 +5634,20 @@ def fused_moe_2stages(
     ), "fused_moe_2stages: _metadata and _metadata_transform are exclusive"
     if (
         ActivationType(activation) == ActivationType.Relu2
-        and QuantType(quant_type) == QuantType.No
+        and QuantType(quant_type) in (QuantType.No, QuantType.per_Tensor)
         and w2.dtype != w1.dtype
     ):
-        # Relu2 q_type=No runs on legacy CK (ck_moe_stage1 / ck_moe_stage2).
-        # The config lookup only sees w1.dtype, and ck_moe_stage2 picks its
-        # kernel module from w1.dtype too, so a w2 of another dtype (e.g.
-        # bf16 w1 with fp16 w2) would have its bits read as w1's dtype.
+        # Both Relu2 q_type=No (legacy CK ck_moe_stage1/ck_moe_stage2) and
+        # q_type=per_Tensor (CK-Tile FP8 path) pick stage 2's kernel module
+        # from w1.dtype alone -- get_2stage_cfgs only ever sees q_dtype_w
+        # (derived from w1.dtype) and never inspects w2 -- so a mismatched
+        # w2 dtype (e.g. fp8 w1 with a bf16 w2) would have its bits read as
+        # w1's dtype instead of erroring. See zufayu review on #9818.
         raise NotImplementedError(
-            "ActivationType.Relu2 legacy CK path (q_type=No, ck_moe_stage1/"
-            "ck_moe_stage2) requires w2.dtype == w1.dtype; got "
-            f"w1.dtype={w1.dtype!r}, w2.dtype={w2.dtype!r} (stage 2's kernel "
-            "module is chosen from w1.dtype, so w2 would be read as w1's dtype)."
+            "ActivationType.Relu2 (q_type=No or per_Tensor) requires "
+            f"w2.dtype == w1.dtype; got w1.dtype={w1.dtype!r}, "
+            f"w2.dtype={w2.dtype!r} (stage 2's kernel module is chosen from "
+            "w1.dtype, so w2 would be read as w1's dtype)."
         )
     if _metadata is not None:
         metadata = _metadata
