@@ -321,6 +321,7 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
         with (
             patch.object(test_common, "flush_llc"),
             patch.object(test_common, "llc_bytes", return_value=1 << 20),
+            patch.object(test_common, "take_flush_buffer", return_value=False),
         ):
             with self.assertNoLogs(test_common.logger, "WARNING"):
                 perftest(num_iters=40)(func)(x, out)
@@ -360,7 +361,6 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
         the bytes allocated beyond the caller's own when it runs."""
         x = torch.ones(16384, device="cuda")
         out = torch.zeros_like(x)
-        benchmark_cache.llc_flush_buffer(torch.cuda.current_device())
         # Earlier tests leave tensors in cycles, freed whenever the collector runs.
         gc.collect()
         baseline = torch.cuda.memory_allocated()
@@ -414,20 +414,59 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "invalid argument"):
             self._size_with(fail)
 
-    def test_flush_buffer_is_twice_the_llc_and_kept(self):
+    def test_flush_buffer_leaves_the_cached_workspace_alone(self):
+        # A freed 600 MiB workspace stays in torch's cache; a 512 MiB buffer from the
+        # default pool would be cut out of it, one from its own pool is not.
         device = torch.cuda.current_device()
-        buf = benchmark_cache.llc_flush_buffer(device)
-        self.assertEqual(buf.nbytes, 2 * benchmark_cache.llc_bytes(device))
-        self.assertIs(benchmark_cache.llc_flush_buffer(device), buf)
+        gc.collect()
+        torch.cuda.empty_cache()
+        workspace = torch.empty(600 * MiB, dtype=torch.uint8, device=device)
+        del workspace
+        cached = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+        held = []
+        with patch.object(test_common, "llc_bytes", return_value=256 * MiB):
+            self.assertTrue(test_common.take_flush_buffer(lambda: None, device, held))
+        self.assertEqual(held[-1].nbytes, 512 * MiB)
+        after = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+        self.assertEqual(after, cached)
+        held.clear()
+        torch.cuda.empty_cache()
 
     def test_flush_reads_the_whole_buffer(self):
         device = torch.cuda.current_device()
-        buf = benchmark_cache.llc_flush_buffer(device)
+        held = []
+        self.assertTrue(test_common.take_flush_buffer(lambda: None, device, held))
+        buf = held[-1]
         buf.fill_(1)
-        benchmark_cache.flush_llc(device)
+        benchmark_cache.flush_llc(buf)
         self.assertEqual(
             benchmark_cache._flush_partials(device).sum().item(), buf.numel()
         )
+        self.assertEqual(buf.nbytes, 2 * benchmark_cache.llc_bytes(device))
+
+    def test_flush_buffer_is_released_on_return_and_on_error(self):
+        x = torch.ones(16384, device="cuda")
+        out = torch.empty_like(x)
+        real, taken = test_common.take_flush_buffer, []
+
+        def take(func, device, held):
+            taken.append(held)
+            return real(func, device, held)
+
+        def fails_when_timed(x, out):
+            if taken:
+                raise RuntimeError("invalid argument")
+            return out.copy_(x)
+
+        with (
+            patch.object(test_common, "flush_llc"),
+            patch.object(test_common, "take_flush_buffer", side_effect=take),
+        ):
+            perftest(num_iters=4)(lambda x, out: out.copy_(x))(x, out)
+            self.assertEqual(taken.pop(), [])
+            with self.assertRaisesRegex(RuntimeError, "invalid argument"):
+                perftest(num_iters=4)(fails_when_timed)(x, out)
+        self.assertEqual(taken.pop(), [])
 
     def test_snapshot_and_copies_are_budgeted_by_whole_storages(self):
         # A 64 KiB view of a 256 KiB tensor plus a 64 KiB output: 128 KiB passed, but
@@ -460,31 +499,33 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
 class TestColdFallbackStatus(unittest.TestCase):
     """mp_tuner tells a cold setup that did not fit apart from a kernel OOM."""
 
-    def _run(self, func, flush_buffer_oom=False):
+    def _run(self, func, flush_buffer_fits=True):
         tuner = importlib.import_module("aiter.utility.mp_tuner")
         x = torch.ones(16384, device="cuda")
         out = torch.empty_like(x)
-        oom = torch.cuda.OutOfMemoryError("HIP out of memory")
+        free = torch.cuda.mem_get_info()[0]
+        # A 2 x LLC buffer larger than free memory; the copies still fit.
+        llc = test_common.llc_bytes(torch.cuda.current_device())
         with (
             patch.object(
                 test_common,
-                "llc_flush_buffer",
-                side_effect=oom if flush_buffer_oom else None,
+                "llc_bytes",
+                return_value=llc if flush_buffer_fits else free,
             ),
             patch.object(test_common, "flush_llc") as flush,
         ):
             result = tuner.worker(0, "candidate", func, [x, out], {})
         return result, flush
 
-    def test_flush_buffer_oom_is_timed_warm_and_reported(self):
-        result, flush = self._run(lambda x, out: out.copy_(x), flush_buffer_oom=True)
+    def test_flush_buffer_that_does_not_fit_is_timed_warm_and_reported(self):
+        result, flush = self._run(lambda x, out: out.copy_(x), flush_buffer_fits=False)
         flush.assert_not_called()
         self.assertEqual(result.status, "ok_warm")
         self.assertGreater(result.us, 0)
         self.assertIn("flush buffer does not fit", result.detail)
 
     def test_a_cold_run_after_a_warm_one_is_ok(self):
-        self._run(lambda x, out: out.copy_(x), flush_buffer_oom=True)
+        self._run(lambda x, out: out.copy_(x), flush_buffer_fits=False)
         result, flush = self._run(lambda x, out: out.copy_(x))
         flush.assert_called_once()
         self.assertEqual((result.status, result.detail), ("ok", ""))
@@ -495,6 +536,91 @@ class TestColdFallbackStatus(unittest.TestCase):
 
         result, _ = self._run(needs_workspace)
         self.assertEqual((result.us, result.status), (-1, "oom_runtime"))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestFlushBesideTheWorkspace(unittest.TestCase):
+    """The flush buffer never takes the workspace a candidate that fits on main needs.
+
+    A device of `budget` bytes is emulated on top of the real one: free memory is what
+    torch has not reserved, cached blocks included, and the candidate raises OOM when
+    its workspace pushes the reservation over the budget. 16 MiB in and 16 MiB out; a
+    32 MiB LLC makes a two-slot ring and a 64 MiB flush buffer.
+    """
+
+    def _run(self, workspace_mib, budget_mib, llc_mib=32, inplace_mib=None):
+        tuner = importlib.import_module("aiter.utility.mp_tuner")
+        if inplace_mib is None:
+            x = torch.ones(4 * MiB, device="cuda")
+            args = [x, torch.empty_like(x)]
+        else:
+            x = torch.ones(inplace_mib * MiB // 4, device="cuda")
+            args = [x]
+        gc.collect()
+        torch.cuda.empty_cache()
+        base = torch.cuda.memory_reserved()
+        budget = budget_mib * MiB
+        total = torch.cuda.mem_get_info()[1]
+
+        def mem_get_info(*_args, **_kwargs):
+            return max(budget - (torch.cuda.memory_reserved() - base), 0), total
+
+        def candidate(x, out=None):
+            workspace = torch.empty(
+                workspace_mib * MiB, dtype=torch.uint8, device="cuda"
+            )
+            over = torch.cuda.memory_reserved() - base > budget
+            del workspace
+            if over:
+                raise torch.cuda.OutOfMemoryError("HIP out of memory")
+            return x.add_(1) if out is None else out.copy_(x)
+
+        with (
+            patch.object(test_common, "llc_bytes", return_value=llc_mib * MiB),
+            patch.object(torch.cuda, "mem_get_info", side_effect=mem_get_info),
+            patch.object(test_common, "flush_llc") as flush,
+        ):
+            result = tuner.worker(0, "candidate", candidate, args, {})
+        torch.cuda.empty_cache()
+        return result, flush
+
+    def test_review_case_is_timed_warm_not_dropped(self):
+        # The review's numbers: 640 MiB free, a 128 MiB contiguous input written in
+        # place, a 320 MiB workspace and a 256 MiB LLC, so a 512 MiB buffer.
+        result, flush = self._run(
+            workspace_mib=320, budget_mib=640, llc_mib=256, inplace_mib=128
+        )
+        self.assertEqual(result.status, "ok_warm")
+        self.assertGreater(result.us, 0)
+        self.assertIn("flush buffer does not fit", result.detail)
+        flush.assert_not_called()
+
+    def test_buffer_that_would_leave_no_workspace_is_not_taken(self):
+        # The review's case scaled down: the 64 MiB buffer fits in 100 MiB, but held
+        # before the sizing call it leaves 36 MiB for a 40 MiB workspace.
+        result, flush = self._run(workspace_mib=40, budget_mib=100)
+        self.assertEqual(result.status, "ok_warm")
+        self.assertGreater(result.us, 0)
+        self.assertIn("flush buffer does not fit", result.detail)
+        flush.assert_not_called()
+
+    def test_buffer_beside_a_cached_workspace_is_taken_fresh(self):
+        # 32 MiB snapshot + 80 MiB workspace + 64 MiB buffer fit in 186 MiB only when
+        # the buffer does not reuse the cached 80 MiB block.
+        result, flush = self._run(workspace_mib=80, budget_mib=186)
+        self.assertEqual((result.status, result.detail), ("ok", ""))
+        self.assertGreater(result.us, 0)
+        flush.assert_called_once()
+
+    def test_ring_copies_leave_the_cached_workspace_alone(self):
+        # A 64 MiB LLC: a four-slot ring and a 128 MiB buffer. 32 MiB snapshot, 160 MiB
+        # workspace, the buffer and two 32 MiB copies fit in 400 MiB only when the
+        # copies are not cut out of the cached workspace, which the warm-up then
+        # cannot remake beside the buffer.
+        result, flush = self._run(workspace_mib=160, budget_mib=400, llc_mib=64)
+        self.assertEqual((result.status, result.detail), ("ok", ""))
+        self.assertGreater(result.us, 0)
+        flush.assert_called_once()
 
 
 def _cache(level, kib, instances=1):
@@ -654,7 +780,9 @@ class TestMoeWorkingSet(unittest.TestCase):
         )
 
     def test_ep_count_is_the_local_experts_routed_to(self):
-        inp = torch.empty((8, 16), dtype=dtypes.bf16, device="cpu")
+        # On the default device, as `_ep_route_stats` routes: the seed draws differently
+        # on CPU and GPU, and importing the tuner makes the default CUDA.
+        inp = torch.empty((8, 16), dtype=dtypes.bf16)
         _, topk_ids, _, _, _ = self.mod._ep_route(inp, 32, 8, 8, seed=0)
         active = self.mod._ep_route_stats(8, 32, 8, 8, 0)[2]
         self.assertLess(active, 32)

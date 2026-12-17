@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+import contextlib
 import copy
 import inspect
 import math
@@ -13,7 +14,7 @@ import torch
 import torch.profiler as tpf
 
 from aiter import logger
-from aiter.utility.benchmark_cache import flush_llc, llc_bytes, llc_flush_buffer
+from aiter.utility.benchmark_cache import flush_llc, llc_bytes
 
 pd.set_option("display.max_rows", 200)
 ## debug ##
@@ -182,16 +183,26 @@ def perftest(
 ):
     def decorator(func):
         def wrapper(*args, **kwargs):
+            flush_buffer, copy_pool = [], []
+            try:
+                return timed(flush_buffer, copy_pool, *args, **kwargs)
+            finally:
+                # On every exit, an exception's frames included, so the candidates
+                # after this one and the caller's own checks get the memory back.
+                if flush_buffer or copy_pool:
+                    flush_buffer.clear()
+                    copy_pool.clear()
+                    torch.cuda.empty_cache()
+
+        def timed(flush_buffer, copy_pool, *args, **kwargs):
             _cold_fallback.clear()
             num = num_rotate_args
             cold = num < 1
-            flush = cold
+            flush = False
             pristine = None
             if cold:
                 warn_if_unrotatable(func, args, kwargs)
                 gpu_id = torch.cuda.current_device()
-                # Before free memory is read, so the copies leave room for it.
-                flush = flush_buffer_fits(func, gpu_id)
                 free_memory = torch.cuda.mem_get_info(gpu_id)[0]
                 passed = _device_tensor_bytes(args, kwargs, gpu_id) + 1
                 # A deep copy clones each tensor's whole storage, not just its view.
@@ -227,6 +238,9 @@ def perftest(
                 if pristine is not None:
                     restore_from_snapshot(args, kwargs, pristine)
 
+                # After the sizing call, so the call runs with the memory main gives
+                # it, and before free memory is read, so the copies leave room for it.
+                flush = take_flush_buffer(func, gpu_id, flush_buffer)
                 free_memory = torch.cuda.mem_get_info(gpu_id)[0]
                 if pristine is not None:
                     free_memory += _device_storage_bytes(*pristine, gpu_id)
@@ -235,7 +249,14 @@ def perftest(
                 warn_if_memory_capped(func, num, wanted)
             num = min(num, num_iters)
 
-            rotate_args = input_copies(args, kwargs, num, pristine, num_iters)
+            # Copies cut out of the blocks torch cached would take the workspace the
+            # warm-up needs again, which the flush buffer may leave no room to remake.
+            pool = contextlib.nullcontext()
+            if cold:
+                copy_pool.append(torch.cuda.MemPool())
+                pool = torch.cuda.use_mem_pool(copy_pool[-1])
+            with pool:
+                rotate_args = input_copies(args, kwargs, num, pristine, num_iters)
             del pristine
             # Warm up on every copy so none is first used inside the timed loop, then
             # (auto mode) flush_llc below re-colds the cache before timing:
@@ -266,7 +287,7 @@ def perftest(
                     return data, avg
 
             if flush:
-                flush_llc(gpu_id)
+                flush_llc(flush_buffer[-1])
                 torch.cuda.synchronize()
             with tpf.profile(
                 activities=[tpf.ProfilerActivity.CPU, tpf.ProfilerActivity.CUDA],
@@ -282,6 +303,7 @@ def perftest(
             ) as prof:
                 data = run_iters_rotate(num_iters, func, rotate_args)
                 torch.cuda.synchronize()
+                flush_buffer.clear()
                 torch.cuda.empty_cache()
             avg = get_trace_perf(prof, num_iters, warm_iter=profile_warm_iters)
 
@@ -289,8 +311,9 @@ def perftest(
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
                     data = run_iters_rotate(num_iters, func, rotate_args)
-                if flush:
-                    flush_llc(gpu_id)
+                # Taken again after the capture, whose pool now holds the workspace.
+                if flush and take_flush_buffer(func, gpu_id, flush_buffer):
+                    flush_llc(flush_buffer[-1])
                     torch.cuda.synchronize()
                 with tpf.profile(
                     activities=[tpf.ProfilerActivity.CPU, tpf.ProfilerActivity.CUDA],
@@ -490,14 +513,22 @@ def warn_if_memory_capped(func, num, wanted):
     )
 
 
-def flush_buffer_fits(func, device):
-    """Allocate the LLC flush buffer; False, with a warning once per function, when it does not fit."""
-    try:
-        llc_flush_buffer(device)
-        return True
-    except RuntimeError as e:
-        if not _is_oom(e):
-            raise
+def take_flush_buffer(func, device, held):
+    """Put the 2 x LLC flush buffer and its pool in `held`; False, with a warning once
+    per function, when free memory cannot hold it."""
+    size = 2 * llc_bytes(device)
+    # Device memory the driver has free, never blocks torch cached for the candidate:
+    # its workspace is in them, and the default pool would split them for the buffer.
+    if torch.cuda.mem_get_info(device)[0] >= size:
+        pool = torch.cuda.MemPool()
+        try:
+            with torch.cuda.use_mem_pool(pool):
+                buf = torch.empty(size // 8, dtype=torch.int64, device=device)
+            held[:] = [pool, buf]
+            return True
+        except RuntimeError as e:
+            if not _is_oom(e):
+                raise
     _cold_fallback.append("the LLC flush buffer does not fit in free memory")
     name, key = _func_label(func)
     if key not in _warned_no_flush:

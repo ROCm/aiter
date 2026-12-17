@@ -61,12 +61,6 @@ def llc_bytes(device: int) -> int:
     return llc
 
 
-@functools.cache
-def llc_flush_buffer(device: int) -> torch.Tensor:
-    """The 2 x LLC buffer that `flush_llc` reads, allocated once per device."""
-    return torch.empty(2 * llc_bytes(device) // 8, dtype=torch.int64, device=device)
-
-
 @triton.jit
 def _flush_kernel(buf_ptr, out_ptr, n, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
@@ -84,10 +78,11 @@ def _flush_partials(device: int) -> torch.Tensor:
     return torch.empty(4 * cus, dtype=torch.int64, device=device)
 
 
-def flush_llc(device: int) -> None:
-    """Push every earlier input out of the L2s and the LLC of ``device``."""
+def flush_llc(buf: torch.Tensor) -> None:
+    """Push every earlier input out of the L2s and the LLC by reading ``buf``, an int64
+    tensor of at least 2 x LLC bytes."""
     # Our own kernel rather than a torch reduction: on gfx942 torch's float sum of
     # this buffer leaves the inputs cached, so the load must not be torch's choice.
     # Workgroups go round-robin over the XCDs, so every XCD's L2 is swept.
-    buf, out = llc_flush_buffer(device), _flush_partials(device)
+    out = _flush_partials(buf.device.index)
     _flush_kernel[(out.numel(),)](buf, out, buf.numel(), BLOCK=1024)
