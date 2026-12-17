@@ -2699,7 +2699,8 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
     a_dtype="fp8", use_nt=True, INTER_MAX=8192, has_pad=False, g2_bhoist=True, g2_ascale_pf=True,
     recv_cap=None, comb_inp_nbytes=None, g2_bf16_lds=False, p2p_quant_type="none", p2p_cache_mod=2,
     p2p_row_nbytes=None, scale_stage_nbytes=0, a_dma_uniform=False, scale_close_sync=False,
-    epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False, u128=None, meta_batch=False, ret_merge=0):
+    epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False, u128=None, meta_batch=False, ret_merge=0,
+    unit_weights=False):
 # fmt: on
     """Build the single-unit (m_block, n_block) GEMM2 + weighted P2P scatter body.
 
@@ -3160,10 +3161,15 @@ def large_m_kernel_specs(
     """The GEMM2 and Combine specs of the large-input kernel (part of its compile key).
 
     A fused knob (Gemm1Knobs / Gemm2Knobs) enters a spec only when it differs from its default, so
-    the EP8 DeepSeek-V4-Pro (all-knobs-off) specs and kernel names stay as they were.
+    the EP8 DeepSeek-V4-Pro (all-knobs-off) specs and kernel names stay as they were. ``post_norm`` /
+    ``post_norm_zero_centered``: the Combine's post-GEMM2 RMSNorm (LargeMRuntime post_gemm2_rmsnorm /
+    post_gemm2_rms_zero_centered).
     """
     gemm1, gemm2 = config.gemm1, config.gemm2
     k1, k2 = config.gemm1_knobs, config.gemm2_knobs
+    if post_norm and not post_norm_supported(config):
+        # Backstop: MegaMoEV2 refuses these at construction.
+        raise ValueError("post_norm takes FP8 combine rows, without comb_split > 1 or ret_merge")
     nw = int(gemm1.num_waves)
     if nw not in (4, 8):
         raise ValueError(f"fused path needs 4 or 8 GEMM1 waves, got {nw}")
@@ -3464,8 +3470,8 @@ def compile_mega_moe_large_m(
     waves_per_eu_hint: int = 2, num_cu: int = 256, num_dispatch_cu: int = 32, b_nt: int = -1,
     work_shards: int = 4, payload_chunk_rows: int = 384, swiglu_limit: float = 0.0, fused_g2_chunk: int = 1,
     payload_min_blocks: int = 0, a_dtype: str = "fp8", shared_add: bool = False,
-    shared_ksplit: int = 0, shared_plan: tuple = (), w1_gate_up_separated: bool = False,
-    act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
+    shared_ksplit: int = 0, shared_plan: tuple = (), act: str = "silu", situ_beta: float = 1.0,
+    situ_linear_beta: float = 1.0, w1_gate_up_separated: bool = False,
 ):
     # act: the GEMM1 epilogue's gated activation (gemm_util.gated_act_f32), SiLU, SwiGLU-OAI or SiTUv2 (Kimi-K3)
     # with compile-time situ_beta / situ_linear_beta (SiluQuantEpilogue), clamped at swiglu_limit.
@@ -3866,6 +3872,11 @@ def compile_mega_moe_large_m(
     # route_i8: the rows hold offset int8 (u8 = q + 128) instead of E4M3.
     C_ROUTE_I8 = bool(_c.get("route_i8", False))
     assert C_BLOCKWISE or not C_ROUTE_I8
+    # post_norm: out = sum_k w_k * rms_norm(g * y_k) (+ the shared expert's row under shared_add); GEMM2 rows y_k
+    # arrive unweighted, as FP8 rows.
+    C_NORM = bool(_c.get("post_norm", False))
+    C_NORM_ZERO_CENTERED = bool(_c.get("post_norm_zero_centered", False))
+    assert C_BLOCKWISE or not C_NORM
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
     fz_cap, fz_mtpr = int(fuse_cap), int(fuse_mtpr)
@@ -3960,7 +3971,56 @@ def compile_mega_moe_large_m(
         dn = r // gm
         return m0 + (r - dn * gm), dn
 
-    def _c_accum_fp8(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid):
+    def _c_decode(c_word, c_sc_raw, c_lane, c_valid_k):
+        # Every lane must run it (ds_bpermute).
+        sc_b = fx.Int32(ds_bpermute(T.i32, (c_lane & fx.Int32(~7)) * fx.Int32(4), c_sc_raw))
+        sc_b = c_valid_k.select(sc_b, fx.Int32(0))
+        c_word = c_valid_k.select(fx.Int32(c_word), fx.Int32(0))
+        c_sc = (sc_b << fx.Int32(23)).bitcast(fx.Float32)
+        if const_expr(C_ROUTE_I8):
+            c_off = fx.Float32(128.0) * c_sc
+            return Vec.from_elements(
+                [((c_word >> fx.Int32(8 * b)) & fx.Int32(0xFF)).to(fx.Float32) * c_sc - c_off
+                 for b in range_constexpr(4)], fx.Float32)
+        c_lo = cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=c_word, word_sel=False)
+        c_hi = cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=c_word, word_sel=True)
+        return c_lo.shuffle(c_hi, [0, 1, 2, 3]) * c_sc
+
+    def _c_gain(c_gain_rsrc, c_ec):
+        g = Vec(buffer_load(c_gain_rsrc, c_ec * fx.Int32(2), vec_width=2, dtype=T.i32)).bitcast(fx.BFloat16)
+        g = g.to(fx.Float32)
+        if const_expr(C_NORM_ZERO_CENTERED):
+            g = g + Vec.filled(4, 1.0, fx.Float32)
+        return g
+
+    def _c_norm_coefs(c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, c_wts_addr, c_eps):
+        # 0 for an invalid slot, whose weight may be NaN.
+        sumsq = [fx.Float32(0.0) for _ in range(C_TOPK)]
+        for j in range_constexpr(C_N_I32 // 64):
+            c_ec = c_lane + fx.Int32(j * 64)
+            words = []
+            sc_raw = []
+            for c_k in range_constexpr(C_TOPK):
+                words.append(buffer_load(c_rsrcs[c_k], c_ec, vec_width=1, dtype=T.i32, cache_modifier=C_LOAD_CACHE))
+                sc_b = buffer_load(c_srsrcs[c_k], c_ec // fx.Int32(8), vec_width=1, dtype=T.i8,
+                    mask=(c_lane & fx.Int32(7)) == fx.Int32(0), cache_modifier=C_LOAD_CACHE)
+                sc_raw.append(fx.Uint8(sc_b).to(fx.Uint32).bitcast(fx.Int32))
+            g = _c_gain(c_gain_rsrc, c_ec)
+            for c_k in range_constexpr(C_TOPK):
+                z = _c_decode(words[c_k], sc_raw[c_k], c_lane, c_valid[c_k]) * g
+                zz = z * z
+                sumsq[c_k] = sumsq[c_k] + ((zz[0] + zz[1]) + (zz[2] + zz[3]))
+        coefs = []
+        for c_k in range_constexpr(C_TOPK):
+            s = sumsq[c_k]
+            for sh in range_constexpr(6):
+                s = s + s.shuffle_xor(32 >> sh, 64)
+            w = load_at(AddrBuffer(c_wts_addr), c_tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Float32, 1)
+            coef = w * fmath.rsqrt(s * fx.Float32(1.0 / model_dim) + c_eps)
+            coefs.append(c_valid[c_k].select(coef, fx.Float32(0.0)))
+        return coefs
+
+    def _c_accum_fp8(c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs=None, c_gain_rsrc=None):
         vals = [[] for _ in range(U)]
         sc_raw = [[] for _ in range(U)]
         for c_k in range_constexpr(C_TOPK):
@@ -3980,10 +4040,7 @@ def compile_mega_moe_large_m(
             if const_expr(C_NORM):
                 for c_k in range_constexpr(C_TOPK):
                     c_acc = c_acc + _c_decode(vals[u][c_k], sc_raw[u][c_k], c_lane, c_valid[c_k]) * c_coefs[c_k]
-                c_acc = c_acc * _c_gain(c_gain_rsrc, c_ec + fx.Int32(u * 64))
-                skw = {"soffset_bytes": u * 512} if u > 0 else {}
-                buffer_store(c_acc.to(fx.BFloat16).bitcast(fx.Int32), c_out_rsrc, c_ec * fx.Int32(2),
-                    cache_modifier=C_STORE_CACHE, **skw)
+                _c_store(c_ec, u, c_acc * _c_gain(c_gain_rsrc, c_ec + fx.Int32(u * 64)), c_shared, c_out_rsrc)
                 continue
             if const_expr(C_ROUTE_I8):
                 c_sc_sum = fx.Float32(0.0)
@@ -4063,6 +4120,7 @@ def compile_mega_moe_large_m(
         g2_trb: fx.Int64, g2_p2p_comb_inp: fx.Int64, g2_close_ctr: fx.Int64, g2_p2p_tok_ready: fx.Int64,
         c_comb_inp: fx.Int64, c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64,
         g2_scale_stage: fx.Int64, c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32, sh_args,
+        c_norm_gain: fx.Int64, c_norm_eps: fx.Float32,
     ):
         # The kernel body; sh_args: shared_ksplit's nine addresses (x's MXFP8 pair, gate_up and its scales, down and
         # its scales, the sync words, the activation and its scales) and the rows it computes (the first ones of the
@@ -6030,12 +6088,13 @@ def compile_mega_moe_large_m(
                         c_first.append(c_valid[c_k] & ~((c_before > fx.Int32(0)) & (c_before < fx.Int32(RET_MERGE))
                             & (c_dest[c_k] != i32_rank)))
                     c_valid = c_first
-                c_coefs = None
-                c_gain_rsrc = None
+                # post_norm: each route's coefficient and the gain rows, past _c_accum_fp8's other arguments.
+                c_norm = ()
                 if const_expr(C_NORM):
                     c_gain_rsrc = create_buffer_resource_from_addr(c_norm_gain)
-                    c_coefs = _c_norm_coefs(
-                        c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, addr_in_wts, c_norm_eps
+                    c_norm = (
+                        _c_norm_coefs(c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, addr_in_wts, c_norm_eps),
+                        c_gain_rsrc,
                     )
                 # U-way unrolled reducer: each lane step issues U*topk independent i32
                 # loads (U sub-steps 64 i32 apart via soffset) before any decode, so the
@@ -6046,14 +6105,10 @@ def compile_mega_moe_large_m(
                         _c_accum_step(c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid)
                 else:
                     for c_ec in range(c_lane, fx.Int32(C_MAIN_END), 64 * C_U):
-                        _c_accum_step(
-                            c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc
-                        )
+                        _c_accum_step(c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, *c_norm)
                     if const_expr(C_MAIN_END < C_N_I32):
                         for c_ec in range(c_lane + fx.Int32(C_MAIN_END), fx.Int32(C_N_I32), 64):
-                            _c_accum_step(
-                                c_ec, 1, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc
-                            )
+                            _c_accum_step(c_ec, 1, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, *c_norm)
             if const_expr(SH):  # noqa: SIM102
                 # Every workgroup ends on one claim past the blocks: the one that draws the last of them (every
                 # other workgroup made its last shared claim and combined) rewinds the shared heads and flags for
@@ -6147,6 +6202,8 @@ def compile_mega_moe_large_m(
         g2_trb: fx.Int64, g2_p2p_comb_inp: fx.Int64, g2_close_ctr: fx.Int64, g2_p2p_tok_ready: fx.Int64,
         c_comb_inp: fx.Int64, c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64,
         g2_scale_stage: fx.Int64, c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32,
+        # Last, so the other arguments keep their offsets in kernels without the norm.
+        c_norm_gain: fx.Int64, c_norm_eps: fx.Float32,
     ):
         gemm1_body(
             out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale, tokens,
@@ -6154,6 +6211,7 @@ def compile_mega_moe_large_m(
             addr_mtile_ctr, g2_aq, g2_ascale, g2_bq, g2_bscale, g2_eids, g2_cumsum, g2_max_expert_tiles,
             g2_stids, g2_sweights, g2_trb, g2_p2p_comb_inp, g2_close_ctr, g2_p2p_tok_ready,
             c_comb_inp, c_comb_out, c_tok_ready, c_comb_ctr, g2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank, None,
+            c_norm_gain, c_norm_eps,
         )
 
     @flyc.jit
@@ -6168,7 +6226,7 @@ def compile_mega_moe_large_m(
         g2_trb: fx.Int64, g2_p2p_comb_inp: fx.Int64, g2_close_ctr: fx.Int64, g2_p2p_tok_ready: fx.Int64,
         c_comb_inp: fx.Int64, c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64,
         g2_scale_stage: fx.Int64, c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32,
-        stream: fx.Stream,
+        c_norm_gain: fx.Int64, c_norm_eps: fx.Float32, stream: fx.Stream,
     ):
         kernel(
             out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale, tokens,
@@ -6176,7 +6234,7 @@ def compile_mega_moe_large_m(
             addr_mtile_ctr, g2_aq, g2_ascale, g2_bq, g2_bscale, g2_eids, g2_cumsum, g2_max_expert_tiles,
             g2_stids, g2_sweights, g2_trb, g2_p2p_comb_inp, g2_close_ctr, g2_p2p_tok_ready,
             c_comb_inp, c_comb_out, c_tok_ready, c_comb_ctr, g2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank,
-            value_attrs=value_attrs,
+            c_norm_gain, c_norm_eps, value_attrs=value_attrs,
         ).launch(grid=(launch_grid_x, 1, 1), block=(TOTAL_THREADS, 1, 1), stream=stream)
 
     return launch
@@ -6188,19 +6246,20 @@ def bind_mega_moe_large_m(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
     mfma_amajor=False, swizzle_a=True, async_a_copy=False, num_dispatch_cu=32,
     use_tile_resource=True, waves_per_eu_hint=2, b_nt=-1, work_shards=4, payload_chunk_rows=384,
     swiglu_limit=0.0, fused_g2_chunk=1, payload_min_blocks=0, a_dtype="fp8", shared_add=False, shared_ksplit=0,
-    shared_plan=(), w1_gate_up_separated=False, act="silu", situ_beta=1.0, situ_linear_beta=1.0):
+    shared_plan=(), act="silu", situ_beta=1.0, situ_linear_beta=1.0, w1_gate_up_separated=False):
     """The persistent kernel's launcher and its GEMM2/Combine launch arguments.
 
-    Returns ``(launch, fused, combine_cur_tok, combine_row_nbytes)``: ``fused`` are the i64 addresses that
-    follow ``addr_expected``; the two Combine i32 follow them. ``launch`` is compile_mega_moe_large_m's
-    ``lazy`` handle: pass it to ``_run_compiled`` or ``_preload_compiled`` only.
+    Returns ``(launch, fused, combine_cur_tok, combine_row_nbytes, norm)``: ``fused`` are the i64 addresses
+    that follow ``addr_expected``, the two Combine i32 and the rank follow them, and ``norm`` (the post-norm
+    weight address and epsilon) comes last, so other kernels' arguments keep their offsets. ``launch`` is
+    compile_mega_moe_large_m's ``lazy`` handle: pass it to ``_run_compiled`` or ``_preload_compiled`` only.
     """
     if len(fused_args) != 14:
         raise ValueError("fused GEMM2 needs (mtile_ctr, 13 GEMM2 runtime addresses)")
     mtile_ctr, g2_args = fused_args[0], tuple(fused_args[1:])
     c_args = tuple(fused_combine_args)
-    if len(c_args) != 7:
-        raise ValueError("fused Combine needs 7 runtime args")
+    if len(c_args) != 9:
+        raise ValueError("fused Combine needs 9 runtime args")
     launch = compile_mega_moe_large_m.lazy(
         model_dim=model_dim, inter_dim=inter_dim, experts_per_rank=experts_per_rank,
         fuse_npes=fuse_npes, fuse_topk=fuse_topk, fuse_cap=fuse_cap, fuse_mtpr=fuse_mtpr,
@@ -6219,7 +6278,8 @@ def bind_mega_moe_large_m(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
            if act != "silu" else {}),
     )
     fused = (fx.Int64(int(mtile_ctr)), *[fx.Int64(int(v)) for v in g2_args], *[fx.Int64(int(v)) for v in c_args[:5]])
-    return launch, fused, int(c_args[5]), fx.Int32(int(c_args[6]))
+    norm = (fx.Int64(int(c_args[5])), fx.Float32(float(c_args[6])))
+    return launch, fused, int(c_args[7]), fx.Int32(int(c_args[8])), norm
 
 
 def run_mega_moe_large_m(out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale,
@@ -6227,7 +6287,7 @@ def run_mega_moe_large_m(out, x, w, scale_x, scale_w, sorted_token_ids, expert_i
     addr_parity, addr_expected, stream, *, rank, preload=False, sh_args=(), **config):
     """Compile (cached) and launch the persistent kernel; ``config`` is bind_mega_moe_large_m's (``sh_args``: the
     shared_ksplit kernel's nine addresses and its row count)."""
-    launch, fused, c_cur_tok, c_row_nbytes = bind_mega_moe_large_m(**config)
+    launch, fused, c_cur_tok, c_row_nbytes, norm = bind_mega_moe_large_m(**config)
     # preload: compile and load without dispatching (AOT bundles).
     (_preload_compiled if preload else _run_compiled)(
         launch, out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale,
@@ -6350,13 +6410,18 @@ class LargeMRuntime:
         quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
         max_tok_per_rank: int, swiglu_limit: float = 0.0,
         state_slots: int = 1, payload_arena=None, g1_output_arena=None, combine_input=None,
-        device: int | None = None, post_gemm2_rmsnorm: bool = False,
-        post_gemm2_rms_zero_centered: bool = False, w1_gate_up_separated: bool = False, act: str = "silu",
-        situ_beta: float = 1.0, situ_linear_beta: float = 1.0, combine_wire: str = "auto"):
+        device: int | None = None, act: str = "silu", situ_beta: float = 1.0,
+        situ_linear_beta: float = 1.0, combine_wire: str = "auto", post_gemm2_rmsnorm: bool = False,
+        post_gemm2_rms_zero_centered: bool = False, w1_gate_up_separated: bool = False):
     # fmt: on
         """``payload_arena`` / ``g1_output_arena`` / ``combine_input``: storage shared by the routes of one
         MegaMoEV2 (see GroupMajorPayloadArena, gemm1_output_buffers and FlyDSLDispatchCombineIntraNodeOp); None
-        allocates. The GEMM1 output is FP8 for both quants."""
+        allocates. The GEMM1 output is FP8 for both quants.
+
+        ``post_gemm2_rmsnorm`` / ``post_gemm2_rms_zero_centered``: MegaMoEV2's post-GEMM2 RMSNorm, whose
+        (weight, eps) each forward() passes as ``post_norm``; GEMM2 rows travel unweighted.
+
+        ``w1_gate_up_separated``: ``w1`` holds each expert's gate rows then its up rows (see BWeightLoader._stripe)."""
         if quant not in FUSED_QUANTS:
             raise ValueError(f"LargeMRuntime supports quant in {FUSED_QUANTS}")
         if experts % world_size != 0:
@@ -6402,6 +6467,17 @@ class LargeMRuntime:
         )
         if any(large_m_runtime_knobs(c) != runtime_knobs for c in self._bucket_configs):
             raise ValueError("the large-input configs of a capacity must agree on large_m_runtime_knobs")
+        if post_gemm2_rmsnorm:
+            # Refused here, not at the first call of a bucket whose config the norm excludes (large_m_kernel_specs).
+            for bucket in large_m_buckets(self.mtpr):
+                config = self._config_for(bucket)
+                if not post_norm_supported(config):
+                    k2 = config.gemm2_knobs
+                    raise ValueError(
+                        f"post_gemm2_rmsnorm: the large-input config of the {bucket}-token bucket has "
+                        f"p2p_quant={config.p2p_quant!r}, comb_split={k2.comb_split}, ret_merge={k2.ret_merge}, which "
+                        "the post-GEMM2 RMSNorm excludes (it needs each route's whole unweighted FP8 row)"
+                    )
         # The combine input (mtpr x topk return rows) is one buffer resource: its byte offsets are 32-bit.
         p2p_quant, row_align = runtime_knobs[0], int(runtime_knobs[4])
         row_nbytes = scatter_row_nbytes(self.model_dim, p2p_quant)
@@ -6419,10 +6495,10 @@ class LargeMRuntime:
         self.w1_gate_up_separated = bool(w1_gate_up_separated)
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
-        self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
         self.act = act
         # shared_in's workspace and kernel variants: none until prepare_shared_in().
         self._shared_ready = False
+        self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
         self.dev = torch.device("cuda", rank if device is None else device)
         self.max_recv = self.world_size * self.mtpr
@@ -6713,11 +6789,12 @@ class LargeMRuntime:
         return self._config_for(max(int(max_tokens), LARGE_M_MIN_TOKENS))
 
     def _run_fused(self, x, wts, scales, topk_ids, stream, config: MegaMoEConfig, *, preload=False,
-        comb_out=None, shared=None):
+        comb_out=None, shared=None, post_norm=None):
         """``comb_out``: the BF16 rows of the call's own output, holding the shared expert's rows, to which the
         shared_add kernel's combine adds the routed sum (None: the routed kernel, into the combine buffer).
         ``shared`` (with comb_out): (GEMM1 K split, SharedExpertInput or None for a preload, the first rows the
-        kernel computes) of a call whose kernel computes those rows itself (Gemm1Knobs.shared_fused)."""
+        kernel computes) of a call whose kernel computes those rows itself (Gemm1Knobs.shared_fused).
+        ``post_norm``: the post-GEMM2 RMSNorm's (bf16 weight, eps)."""
         sh_kw, sh_args, sh_split = {}, (), 0
         if shared is not None:
             sh_split, sh_in, sh_rows = shared
@@ -6758,13 +6835,18 @@ class LargeMRuntime:
         if tuple(scales.shape) != (cur_tok, self._g1_scale_dim):
             # The kernel reads a full row of scales per token.
             raise ValueError(f"scales must have shape ({cur_tok}, {self._g1_scale_dim})")
+        norm_args = (0, 0.0)
+        if self.post_gemm2_rmsnorm and not preload:
+            # Checked by MegaMoEV2._post_norm before the first launch.
+            weight, eps = post_norm
+            norm_args = (weight.data_ptr(), float(eps))
         if not preload and self._g1_mega is run_mega_moe_large_m:
             # Launch fast path: the launcher and every argument but the inputs and the token count are fixed
             # for a (config, layer slot, weight pointers). Weights may have been reassigned since the last call
             # (see MegaMoEV2's weight attributes), so the pointers are part of the key.
             key = (
                 config, self._active_layer_slot, self.w1.data_ptr(), self.w1_scale.data_ptr(),
-                self.w2.data_ptr(), self.w2_scale.data_ptr(), comb_out is not None, sh_split,
+                self.w2.data_ptr(), self.w2_scale.data_ptr(), comb_out is not None, sh_split, norm_args,
             )
             bound = self._launch_cache.get(key)
             if bound is None:
@@ -6784,7 +6866,7 @@ class LargeMRuntime:
             self._g1_active_tile_m = tile_m
             return
         op = self._g1_op
-        gemm1, fused_kw = self._fused_all_kwargs(cur_tok, config)
+        gemm1, fused_kw = self._fused_all_kwargs(cur_tok, config, norm_args)
         if comb_out is not None:
             c_args = list(fused_kw["fused_combine_args"])
             c_args[1] = comb_out.data_ptr()
@@ -6813,14 +6895,14 @@ class LargeMRuntime:
         # fmt: on
         self._g1_active_tile_m = gemm1.sort_block_m
 
-    def _bind_fused_launch(self, config, shared_add=False, **sh_kw):
-        """(launch, leading args, args after the inputs, combine row stride, tile_m) of the active slot and
-        weights; the same arguments the _g1_mega call below passes."""
-        gemm1, fused_kw = self._fused_all_kwargs(0, config)
+    def _bind_fused_launch(self, config, shared_add=False, norm_args=(0, 0.0), **sh_kw):
+        """(launch, leading args, args after the inputs, combine row stride, norm args, tile_m) of the active
+        slot, weights and post-GEMM2 RMSNorm (weight address, eps); the same arguments the _g1_mega call passes."""
+        gemm1, fused_kw = self._fused_all_kwargs(0, config, norm_args)
         if shared_add:
             fused_kw.update(shared_add=True, **sh_kw)
         # fmt: off
-        launch, fused, _, c_row_nbytes = bind_mega_moe_large_m(
+        launch, fused, _, c_row_nbytes, norm = bind_mega_moe_large_m(
             model_dim=self.model_dim, inter_dim=self.inter_dim,
             experts_per_rank=self.epr, fuse_npes=self.world_size, fuse_topk=self.topk,
             fuse_cap=self._g1_cap, fuse_mtpr=self.mtpr, fuse_scale_dim=self._g1_scale_dim, num_cu=self._g1_num_cu,
@@ -6841,7 +6923,7 @@ class LargeMRuntime:
             fx.Int64(self._g1_disp.data_ptr()),
         )
         tail = (fx.Int64(self._g1_epoch_parity.data_ptr()), fx.Int64(self._g1_epoch_expected.data_ptr()), *fused)
-        return launch, head, tail, c_row_nbytes, gemm1.sort_block_m
+        return launch, head, tail, c_row_nbytes, norm, gemm1.sort_block_m
 
     def quantize(self, x_bf16):
         if x_bf16.shape[0] == 0:
@@ -6853,7 +6935,8 @@ class LargeMRuntime:
             )
         return per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype)
 
-    def _run_joint(self, x, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens, shared=None):
+    def _run_joint(self, x, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens, shared=None,
+        post_norm=None):
         if not 0 <= run_tokens <= self.mtpr:
             raise ValueError(f"run_tokens={run_tokens} outside [0, {self.mtpr}]")
         if not run_tokens <= max_tokens <= self.mtpr:
@@ -6874,7 +6957,9 @@ class LargeMRuntime:
                 with torch.cuda.stream(torch_stream(stream)):
                     self._shared_dense(shared, run_tokens, sh_rows, comb_out)
             shared = (sh_split, shared, sh_rows) if sh_split else None
-        self._run_fused(x, wts, scales, topk_ids, stream, config, comb_out=comb_out, shared=shared)
+        self._run_fused(
+            x, wts, scales, topk_ids, stream, config, comb_out=comb_out, shared=shared, post_norm=post_norm
+        )
         if out is not None:
             return out
         out_tok = self.comb_op.combine_output(self.mtpr)
@@ -6935,7 +7020,7 @@ class LargeMRuntime:
             for slot in range(self.state_slots)
         ]
 
-    def _fused_all_kwargs(self, cur_tok: int, config: MegaMoEConfig):
+    def _fused_all_kwargs(self, cur_tok: int, config: MegaMoEConfig, norm_args=(0, 0.0)):
         """The gemm1 config plus the GEMM2/Combine specs (hashable) and runtime args."""
         gemm1 = config.gemm1
         inv = self._g2_inv
@@ -6944,6 +7029,7 @@ class LargeMRuntime:
         g2_spec, c_spec = large_m_kernel_specs(
             config, model_dim=self.model_dim, inter_dim=self.inter_dim, topk=self.topk,
             npes=self.world_size, mtpr=self.mtpr, experts_per_rank=self.epr, num_valid_max=int(self._g1_nvm),
+            post_norm=self.post_gemm2_rmsnorm, post_norm_zero_centered=self.post_gemm2_rms_zero_centered,
         )
         if dict(g2_spec)["max_g2_m_blocks"] > self._fused_max_blocks:
             raise ValueError("fused counter arena is smaller than the GEMM2 m-block count")
@@ -7038,16 +7124,18 @@ class LargeMRuntime:
                         self._run_fused(x_q, wts, scales, topk_ids, stream, config, preload=True,
                             comb_out=x_bf16, shared=(sh_split, None, 0))
 
-    def forward(self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True, shared_in=None):
+    def forward(self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True, shared_in=None,
+        post_norm=None):
         """``max_tokens``: the call's row count on its largest EP rank, identical on every rank; it selects the
-        launch config.
+        launch config. ``post_norm``: the post-GEMM2 RMSNorm's (bf16 weight, eps).
 
         ``shared_in``: a weights.SharedExpertInput (ValueError past its limits, shared_in_limit_violation). The
         output is then a new tensor of this rank's rows (slice_output=False: of the capacity's), ``routed +
         shared``: with Gemm1Knobs.shared_fused the persistent kernel computes the shared expert's rows itself
         (_shared_fused_split, _shared_kernel_rows), the dense launches ahead of it on the launch stream the
-        others, and its combine adds the routed sum. With an FP8 route the kernel reads ``shared_in``'s MXFP8 rows
-        of x (the same bits as its own quant) instead of quantizing x again. A rank without rows has none to add."""
+        others, and its combine adds the routed sum (the normalized one under ``post_norm``). With an FP8 route
+        the kernel reads ``shared_in``'s MXFP8 rows of x (the same bits as its own quant) instead of quantizing x
+        again. A rank without rows has none to add."""
         run_tokens = check_forward_inputs(
             x_bf16, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim, topk=self.topk, device=self.dev
         )
@@ -7067,7 +7155,7 @@ class LargeMRuntime:
                     scales = self._quant_scale[:run_tokens]
                     per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype, out=(x_q, scales))
             return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens,
-                shared=shared_in)
+                shared=shared_in, post_norm=post_norm)
         # The quant kernel runs on the launch stream, ahead of the persistent kernel
         # that reads its output, into the runtime's own buffers (no allocation).
         x_q = self._quant_x[:run_tokens]

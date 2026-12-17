@@ -106,10 +106,11 @@ class _Large:
         slice_output=True,
         max_tokens,
         shared_in=None,
+        post_norm=None,
     ):
         self.log.append(
             ("large_m", _value((x_bf16, wts, topk_ids)), _value(stream), slice_output,
-             max_tokens, _value(shared_in))
+             max_tokens, _value(shared_in), _value(post_norm))
         )  # fmt: skip
         return _out(self.log, x_bf16.shape[0])
 
@@ -149,6 +150,7 @@ class _Fake(legacy.MegaMoEV2):
         self.mtpr, self.rank, self.dev = plan.mtpr, rank, torch.device("cpu")
         self.model_dim, self.inter_dim, self.topk = model, INTER, topk
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
+        self.post_gemm2_rmsnorm, self.w1_gate_up_separated = False, False
         self._small_m_runtimes = [_Small(self.log, m) for m in plan.small_m_mtprs]
         self._large_m = _Large(self.log, plan.mtpr) if plan.large_m else None
         self.ctor = ctor or {}
@@ -276,6 +278,13 @@ CASES = {
     ),
     "shared, small instance": ("small", {}, 5, {"max_tokens": 5}, True),
     "shared, zero rows": ("both", {}, 0, {"max_tokens": 4}, True),
+    "norm weight without the norm": (
+        "both",
+        {},
+        7,
+        {"max_tokens": 600, "post_gemm2_rms_weight": torch.ones(MODEL).bfloat16()},
+        False,
+    ),
 }
 
 
@@ -345,16 +354,17 @@ def test_off_gfx950_stays_legacy(streams, monkeypatch):
 
 
 def test_post_norm_stays_legacy(streams):
-    """The path has no post-GEMM2 RMSNorm: a norm instance runs legacy."""
+    """The path has no post-GEMM2 RMSNorm: a norm instance runs legacy, the norm on its large-input route."""
     x, wts, ids = _inputs(3)
-    mega = INSTANCES["fixed"]()
-    mega.post_gemm2_rmsnorm, mega._unit_wts = True, torch.ones(mega.mtpr, TOPK)
+    mega = INSTANCES["both"]()
+    mega.post_gemm2_rmsnorm = True
     streams.log = mega.log
     weight = torch.ones(MODEL, dtype=torch.bfloat16)
     with moev2_mode(path.NAME), mock.patch.object(paths, "route_to_v2") as route:
-        mega.forward(x, wts, ids, post_gemm2_rms_weight=weight)
+        mega.forward(x, wts, ids, max_tokens=600, post_gemm2_rms_weight=weight)
     route.assert_not_called()
-    assert mega.log[-1][0] == "stage2"
+    (large,) = (entry for entry in mega.log if entry[0] == "large_m")
+    assert large[-1] == _value((weight, 1e-6))
 
 
 def test_hook_passes_every_argument(streams):
@@ -532,33 +542,11 @@ def test_template_builds_the_draft_layout_routes(device, experts, topk, quant, s
     assert f"route=small_m:{top}" in template.resolve(top, False).description
 
 
-@pytest.mark.parametrize("world", [8, 4])
-def test_template_builds_no_small_input_route_on_a_large_input_only_layout(
-    device, world
-):
-    """Muse Spark A4W4 has only the large-input kernel."""
-    template = path.MegaMoEV2Template(
-        _meta_weights(256 // world, model=4096, inter=4096),
-        world_size=world,
-        model_dim=4096,
-        inter_dim=4096,
-        experts=256,
-        topk=8,
-        max_tokens_per_rank=2048,
-        quant="a4w4",
-        routed=True,
-    )
-    plan = template.bundle_plan()
-    assert plan.small_m_mtprs == () and plan.large_m
-    for tokens in (1, 512, 2048):
-        assert "route=large_m:2048" in template.resolve(tokens, False).description
-
-
 @pytest.mark.parametrize(
     "spec",
     [
-        seg_mod.MegaV2Spec(8, 4096, 4096, 256, 8, "a4w4", 2048, routed=True),
-        seg_mod.MegaV2Spec(4, 4096, 4096, 256, 8, "a4w4", 2048, routed=True),
+        seg_mod.MegaV2Spec(8, 4096, 4096, 256, 8, "a4w4", 2048),
+        seg_mod.MegaV2Spec(4, 4096, 4096, 256, 8, "a4w4", 2048),
     ],
     ids=["muse-spark-ep8", "muse-spark-ep4"],
 )
@@ -576,7 +564,7 @@ def test_the_spec_plans_what_the_constructor_builds(spec):
             for t in (weights.w1, weights.w1_scale, weights.w2, weights.w2_scale)
         ]
         built = seg_mod._build(spec, 0, *fake)._bundle_plan
-    assert built == spec.bundle_plan("gfx950", 256)
+    assert built == spec.bundle_plan("gfx950")
 
 
 @pytest.mark.parametrize(

@@ -445,8 +445,9 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
 
     def test_muse_spark_profile(self):
         """Muse Spark as vLLM builds its MoE layers: A4W4 with the zero-centered post-GEMM2
-        RMSNorm on the staged MoE's separated gate/up W1, at every large-input capacity of EP8
-        and EP4, and MegaMoEV2 built with them. No other profile takes the norm or separated W1.
+        RMSNorm on separated gate/up W1 (AITER's 16x16 shuffle of [gate; up]), at every
+        large-input capacity of EP8 and EP4, and MegaMoEV2 built with them. No other profile
+        takes the norm or separated W1.
         """
         from aiter.aot.flydsl import mega_moe
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (

@@ -294,14 +294,20 @@ def mega_moe_context():
 
 
 def load_mega_moe(instance) -> None:
-    """Request every kernel a MegaMoE instance may launch (``Entry.load``)."""
-    import torch
+    """Request every kernel a MegaMoE instance may launch (``Entry.load``): its
+    routes' kernels, with their shared_in variants where the layout's shared
+    expert runs in the kernels (``weights.shared_in_limit_violation``)."""
+    from aiter.ops.flydsl.kernels.mega_moe.weights import shared_in_limit_violation
 
-    instance.preload_aot_bundles()
-    # Plus the input quant kernel, which preload_aot_bundles() leaves out.
-    instance.quantize(
-        torch.empty((2, instance.model_dim), dtype=torch.bfloat16, device="cuda")
+    violation = shared_in_limit_violation(
+        model_dim=instance.model_dim,
+        inter_dim=instance.inter_dim,
+        act=instance.act,
+        swiglu_limit=instance.swiglu_limit,
     )
+    if violation is None:
+        instance.prepare_shared_in()
+    instance.preload_aot_bundles()
 
 
 def _run(signature, m) -> None:

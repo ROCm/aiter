@@ -49,7 +49,8 @@ class MegaMoEV2:
         quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
         max_tok_per_rank: int, swiglu_limit: float = 0.0, act: str = "silu", situ_beta: float = 1.0,
         situ_linear_beta: float = 1.0, large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None,
-        combine_wire: str = "auto", device: int | None = None):
+        combine_wire: str = "auto", device: int | None = None, post_gemm2_rmsnorm: bool = False,
+        post_gemm2_rms_zero_centered: bool = False, w1_gate_up: str = "interleaved"):
     # fmt: on
         """``post_gemm2_rmsnorm``: forward() returns ``sum_k w_k * rms_norm(weight * y_k)``, each expert
         output ``y_k`` scaled by the bf16 ``post_gemm2_rms_weight`` the call passes (by ``1 + weight`` with
@@ -58,9 +59,8 @@ class MegaMoEV2:
 
         ``w1_gate_up``: the order of each expert's W1 stripes. "interleaved" (g0, u0, g1, u1, ...) or
         "separated" (all gate stripes then all up stripes, AITER's 16x16 ``shuffle_weight`` of the
-        ``[gate; up]`` rows, as the staged MoE kernels hold them). The small-input route reads
-        "interleaved" only. ``w1_scale`` is always ``shuffle_scale_a16w4(..., gate_up=True)``; see
-        ``_check_w1_tags``."""
+        ``[gate; up]`` rows). The small-input route reads "interleaved" only. ``w1_scale`` is always
+        ``shuffle_scale_a16w4(..., gate_up=True)``; see ``_check_w1_tags``."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
         # combine_wire="bf16": every route this instance builds sends its combine rows as BF16. "auto": each
@@ -69,6 +69,10 @@ class MegaMoEV2:
         if combine_wire not in ("auto", "bf16", "fp8"):
             raise ValueError(f"combine_wire must be 'auto', 'bf16' or 'fp8', got {combine_wire!r}")
         self.combine_wire = combine_wire
+        if w1_gate_up not in ("interleaved", "separated"):
+            raise ValueError(f"MegaMoEV2 w1_gate_up must be 'interleaved' or 'separated', got {w1_gate_up!r}")
+        self.w1_gate_up_separated = w1_gate_up == "separated"
+        self._check_w1_tags(w1, w1_scale)
         if experts % world_size != 0:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
         if max_tok_per_rank <= 0 or max_tok_per_rank & (max_tok_per_rank - 1):
@@ -102,6 +106,16 @@ class MegaMoEV2:
         # device: the CUDA device index of the launches and buffers; None: rank (one process per GPU, in rank
         # order). Construct the instance with it current: the symmetric buffers go to the current device.
         self.dev = torch.device("cuda", rank if device is None else device)
+        self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
+        self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
+        if self.post_gemm2_rmsnorm:
+            if small_m_mtprs:
+                raise ValueError("post_gemm2_rmsnorm: the small-input route has no post-GEMM2 RMSNorm")
+            small_m_mtprs = ()
+        if self.w1_gate_up_separated:
+            if small_m_mtprs:
+                raise ValueError("w1_gate_up='separated': the small-input route reads interleaved W1")
+            small_m_mtprs = ()
         # small_m_mtprs pins the small-input capacities (default: the layout's, mega_moe_config.default_small_m_mtprs).
         self._bundle_plan = instance_bundle_plan(
             self.mtpr,
@@ -152,6 +166,9 @@ class MegaMoEV2:
                 g1_output_arena=self._g1_output_arena,
                 combine_input=self._combine_input,
                 device=self.dev.index,
+                post_gemm2_rmsnorm=self.post_gemm2_rmsnorm,
+                post_gemm2_rms_zero_centered=self.post_gemm2_rms_zero_centered,
+                w1_gate_up_separated=self.w1_gate_up_separated,
                 **act_kw,
             )
         self._small_m_runtimes = []
@@ -320,6 +337,7 @@ class MegaMoEV2:
         weights = (w1, w1_scale, w2, w2_scale)
         # Everything that can refuse runs before any binding changes, so a refusal leaves the
         # small- and large-input routes on the previous weights together.
+        self._check_w1_tags(w1, w1_scale)
         check_bindable(weights, self._weight_spec)
         for runtime in self._small_m_runtimes:
             runtime.w2_dispatch_table(w2, w2_scale)
@@ -440,7 +458,8 @@ class MegaMoEV2:
         torch.cuda.synchronize()
         ms.shmem_barrier_all()
 
-    def forward(self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True, shared_in=None):
+    def forward(self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True, shared_in=None,
+        post_gemm2_rms_weight=None, post_gemm2_rms_eps=1e-6):
         """``topk_ids`` may contain -1: the slot is skipped, contributing zero.
 
         ``max_tokens``: rows of this call on its largest EP rank, counting graph
@@ -463,7 +482,12 @@ class MegaMoEV2:
         its rounding. A shared expert past the kernels' limits raises ValueError
         (weights.shared_in_limit_violation). The first call with ``shared_in``
         prepares the routes for it (prepare_shared_in).
+
+        ``post_gemm2_rms_weight`` / ``post_gemm2_rms_eps``: this layer's post-GEMM2 RMSNorm weight
+        (bf16 ``[model_dim]``, required with ``post_gemm2_rmsnorm``) and epsilon. ``shared_in``'s rows
+        add to the normalized sum.
         """
+        post_norm = self._post_norm(post_gemm2_rms_weight, post_gemm2_rms_eps)
         if shared_in is not None:
             self.prepare_shared_in()
         out = self._moev2(x_bf16, wts, topk_ids, stream, slice_output, max_tokens, shared_in)
@@ -472,19 +496,21 @@ class MegaMoEV2:
         route = self._route(int(x_bf16.shape[0]), max_tokens)
         return self._forward_route(
             route, x_bf16, wts, topk_ids, stream=stream, slice_output=slice_output, max_tokens=max_tokens,
-            shared_in=shared_in,
+            shared_in=shared_in, post_norm=post_norm,
         )
 
     def _forward_route(self, route, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, max_tokens,
-        shared_in=None):
+        shared_in=None, post_norm=None):
         """forward() on a given (route, capacity); tests pin a route through this,
         identically on every rank. ``max_tokens`` selects the large-input route's
-        launch config. Every launch runs on the caller's stream."""
+        launch config. ``post_norm``: _post_norm()'s (weight, eps). Every launch
+        runs on the caller's stream."""
         kind, capacity = route
         with torch.cuda.stream(torch_stream(stream)):
             if kind == ROUTE_LARGE_M:
                 return self._large_m.forward(
-                    x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens, shared_in=shared_in
+                    x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens, shared_in=shared_in,
+                    **self._large_m_norm(post_norm),
                 )
             return self._small_m_runtime(capacity).forward(
                 x_bf16, wts, topk_ids, slice_output=slice_output, shared_in=shared_in
@@ -513,3 +539,27 @@ class MegaMoEV2:
 
     forward_bf16 = forward
     __call__ = forward
+
+    def _post_norm(self, weight, eps):
+        """A call's post-GEMM2 RMSNorm (weight, eps), None without the norm, checked before any launch:
+        a rank that raises after its dispatch would leave its peers waiting."""
+        if not self.post_gemm2_rmsnorm:
+            if weight is not None:
+                raise ValueError("post_gemm2_rms_weight needs post_gemm2_rmsnorm=True")
+            return None
+        if weight is None:
+            raise ValueError("post_gemm2_rms_weight is required: post_gemm2_rmsnorm=True")
+        if not isinstance(weight, torch.Tensor) or weight.dtype != torch.bfloat16 or not weight.is_contiguous():
+            raise ValueError("post_gemm2_rms_weight must be a contiguous bfloat16 tensor")
+        if tuple(weight.shape) != (self.model_dim,) or weight.device != self.dev:
+            raise ValueError(f"post_gemm2_rms_weight must have shape ({self.model_dim},) on {self.dev}")
+        eps = float(eps)
+        if not eps > 0:
+            raise ValueError("post_gemm2_rms_eps must be positive")
+        return weight, eps
+
+    @staticmethod
+    def _large_m_norm(post_norm):
+        """The large-input route's ``post_norm`` keyword: none without the norm, the call the moev2
+        mega_moe_v2 path makes (tests/moe_dispatch/mega_moe_v2_differential.py compares the two)."""
+        return {} if post_norm is None else {"post_norm": post_norm}

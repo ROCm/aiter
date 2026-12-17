@@ -30,7 +30,9 @@ uniform and skewed; a CUDA graph over both layers replayed against eager. DeepSe
 concurrency 128 (small-input route) and 1024 (large-input route), each uniform and skewed. The V4.1-Flash DSpark
 draft MoE (128 experts, topk 3): the BF16 return of every route (configs) and a skewed concurrency-128 call, no
 rank sending FP8 rows; A4W4 under the combine_wire="fp8" opt-in: the FP8 rows of its large-input configs and a
-skewed call on that route.
+skewed call on that route. Muse Spark EP8 A4W4 (separated W1, post-GEMM2 RMSNorm, see --suite norm): uneven
+calls of up to 2048 rows (large-input route) under three norms (then another eps, then another weight), then
+with -1 slots.
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite ci
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --bs-list 1,64,128
@@ -63,18 +65,14 @@ skewed call on that route.
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --time-only --time-bs 140,168,196,224,252
 
 --suite norm (the full run of what --suite ci checks once on Muse Spark EP8): the post-GEMM2 RMSNorm,
-sum_k w_k * rms_norm((1 + weight) * y_k), on the
-staged and large-input routes against the fp32 reference, with -1 slots carrying NaN
-weights and the norm weight and eps changing between calls, eps also alone (default --mtpr 2048), on
-the separated gate/up W1 Muse Spark serves (--w1-gate-up interleaved for the other).
-An instance without the large-input route at a LARGE_M_MTPRS capacity fails, unless
---combine-wire bf16 dropped it (the staged route alone, on BF16 combine rows):
+sum_k w_k * rms_norm((1 + weight) * y_k), on the large-input route (a norm instance's only route, so its capacity
+is a LARGE_M_MTPRS one) against the fp32 reference, with -1 slots carrying NaN weights and the norm weight and eps
+changing between calls, eps also alone (default --mtpr 2048), on the separated gate/up W1 Muse Spark serves
+(--w1-gate-up interleaved for the other):
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4
     # EP4 Muse Spark at TEP4's capacity (--max-num-batched-tokens 16384 over 4 ranks):
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4 --mtpr 4096
-    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network muse_spark --quant a4w4 \
-        --combine-wire bf16
     # V4-Pro A8W4, whose large-input tune prefetches the next GEMM2 unit's route rows (unit128_pre):
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network v4_pro --quant a8w4 \
         --w1-gate-up interleaved
@@ -261,6 +259,18 @@ def _mismatched_rows(output, reference, frac=0.5):
     return int(bad.item())
 
 
+def _mismatched_cols(output, reference, frac=0.5):
+    """Columns whose error norm over all ranks' rows exceeds ``frac`` of the reference column's: a
+    wrong channel (a gain or a store at the wrong offset) fails this while every row passes.
+    """
+    reference = reference.float()
+    sq = torch.stack(
+        ((output.float() - reference).square().sum(0), reference.square().sum(0))
+    )
+    dist.all_reduce(sq)
+    return int((sq[0] > frac**2 * sq[1]).sum().item())
+
+
 def _mx_round(v, fmt):
     """Round-trip through MXFP8 (``fmt`` "fp8") or MXFP4 ("fp4"), as the op's input quant: 1x32 blocks, E8M0
     scales ceil_pow2(amax / 448) (FP8) or ceil_pow2(amax / 6) (FP4), E4M3 / E2M1 values, nearest even.
@@ -403,8 +413,8 @@ def _quantize_weights(
     logical_ids=None,
     w1_gate_up="interleaved",
 ):
-    """``w1_gate_up`` "separated": W1 as the staged MoE holds it, AITER's 16x16 shuffle of
-    the [gate; up] rows, with the interleaved scale shuffle (MegaMoEV2 w1_gate_up)."""
+    """``w1_gate_up`` "separated": W1 as AITER's 16x16 shuffle of the [gate; up] rows,
+    with the interleaved scale shuffle (MegaMoEV2 w1_gate_up)."""
     # --redundant: slot i draws logical expert logical_ids[i]'s weights, so replicas are copies.
     seeds = [seed + 1000 + rank]
     if logical_ids is not None:
@@ -624,7 +634,8 @@ def _reference(
     post_norm=None,
 ):
     """fp32 MoE output; ``quantize`` = (input, hidden) formats ("fp8" / "fp4") emulates the op's MX rounding of
-    its input and of the GEMM1 activation output (FP8 on every route)."""
+    its input and of the GEMM1 activation output (FP8 on every route). ``post_norm`` = (gain, eps): the output is
+    ``sum_k w_k * rms_norm(gain * y_k)`` over the valid slots k."""
     x_all, token_counts = _all_gather_variable(x)
     weights_all, _ = _all_gather_variable(route_weights, token_counts)
     ids_all, _ = _all_gather_variable(ids, token_counts)
@@ -674,6 +685,10 @@ def _reference(
             hidden = F.silu(gate) * up
         if quantize:
             hidden = _mx_round(hidden, quantize[1])
+        if post_norm is not None:
+            routes[rows, slots] = hidden @ w2.T
+            del w1, w2, inp, hidden
+            continue
         out = (hidden @ w2.T) * weights_all[rows, slots, None]
         partial.index_add_(0, rows, out)
         del w1, w2, inp, hidden, out
@@ -2237,6 +2252,139 @@ def _run_routes(args, rank, world, device):
         print("[RESULT] ALL PASS", flush=True)
 
 
+def _norm_instance(args, rank, world, device):
+    """Norm instance and three (weight, eps) norms, the same on every rank; norm1 changes only eps."""
+    net = NETWORKS[args.network]
+    packed = _quantize_weights(
+        net["model_dim"],
+        net["inter_dim"],
+        net["experts"] // world,
+        rank,
+        args.seed,
+        device,
+        w1_gate_up=args.w1_gate_up,
+    )
+    generator = torch.Generator(device=device).manual_seed(args.seed)
+    gains = [
+        (
+            0.25
+            * torch.randn(
+                net["model_dim"],
+                dtype=torch.float32,
+                device=device,
+                generator=generator,
+            )
+        ).to(torch.bfloat16)
+        for _ in range(2)
+    ]
+    norms = [(gains[0], 1e-6), (gains[0], 3e5), (gains[1], 1e-5)]
+    moe = MegaMoEV2(
+        rank=rank,
+        world_size=world,
+        quant=args.quant,
+        w1=packed[0],
+        w1_scale=packed[1],
+        w2=packed[2],
+        w2_scale=packed[3],
+        max_tok_per_rank=args.max_tok_per_rank,
+        large_m_state_slots=args.large_m_state_slots,
+        small_m_mtprs=(),
+        post_gemm2_rmsnorm=True,
+        post_gemm2_rms_zero_centered=True,
+        w1_gate_up=args.w1_gate_up,
+        combine_wire=args.combine_wire,
+        **net,
+    )
+    return moe, packed, net, norms
+
+
+def _run_norm(args, rank, world, device):
+    """Post-GEMM2 RMSNorm: the large-input route (a norm instance's only one) against the fp32 reference."""
+    moe, packed, net, norms = _norm_instance(args, rank, world, device)
+    if rank == 0:
+        print(
+            f"[SETUP] network={args.network} quant={args.quant} mtpr={moe.mtpr} "
+            f"w1_gate_up={args.w1_gate_up} world={world} combine_wire={moe.combine_wire}",
+            flush=True,
+        )
+    # Every bucket's large-input kernel of the norm instance builds.
+    moe._large_m.preload_aot_bundle()
+    x, w, ids = _make_inputs(
+        moe.mtpr,
+        net["model_dim"],
+        net["experts"],
+        net["topk"],
+        rank,
+        args.seed,
+        device,
+        force_fanout_boundary=False,
+        inject_invalid_route=False,
+        force_padding_boundary=False,
+    )
+    cases = [
+        ("uniform1", [1] * world),
+        ("uniform64", [64] * world),
+        ("uneven", [64, 1, 33, 7, 50, 64, 2, 17][:world]),
+        ("idle_ranks", [0, 64, 0, 13, 64, 0, 40, 0][:world]),
+        ("full", [moe.mtpr] * world),
+    ]
+    failures = []
+    for name, tpr in cases:
+        max_tokens = max(max(tpr), 1)
+        for which, (weight, eps) in enumerate(norms):
+            for masked in (False, True):
+                xi, wi, ii, real = _rank_case(tpr, rank, x, w, ids, net["experts"])
+                if masked and real:
+                    ii[::2, -1] = -1
+                    wi[::2, -1] = float("nan")
+                ref = None
+                if max(tpr):
+                    ref = _moe_reference(
+                        moe,
+                        xi[:real],
+                        wi[:real],
+                        ii[:real],
+                        packed[4:],
+                        post_norm=(weight, eps),
+                    )
+                out = _routed(
+                    moe,
+                    xi,
+                    wi,
+                    ii,
+                    max_tokens,
+                    ROUTE_LARGE_M,
+                    post_gemm2_rms_weight=weight,
+                    post_gemm2_rms_eps=eps,
+                )
+                out = out[:real].clone()
+                _barrier()
+                finite = _all_ranks(torch.isfinite(out).all(), device)
+                rel, bad_rows, bad_cols = 0.0, 0, 0
+                if ref is not None:
+                    rel = _rel_l2(out, ref)
+                    bad_rows = _mismatched_rows(out, ref)
+                    # Fewer rows leave a column's quantization error too noisy to grade.
+                    if sum(tpr) >= 128:
+                        bad_cols = _mismatched_cols(out, ref)
+                ok = finite and 0.0 <= rel < args.rtol and not bad_rows and not bad_cols
+                if rank == 0:
+                    print(
+                        f"[NORM] {name:10s} norm{which} masked={masked} "
+                        f"relL2_vs_ref={rel:.6f} mismatched_rows={bad_rows} "
+                        f"mismatched_cols={bad_cols} finite={finite} "
+                        f"{'PASS' if ok else 'FAIL'}",
+                        flush=True,
+                    )
+                if not ok:
+                    failures.append(f"{name} norm{which} masked={masked}")
+    _barrier()
+    if failures:
+        raise AssertionError("FAILED: " + ", ".join(failures))
+    if rank == 0:
+        print("[RESULT] ALL PASS", flush=True)
+
+
 # --suite ci: the rows a rank of each call, a DEP8 decode step at a concurrency. Its busiest ranks take
 # concurrency x tokens a request takes a step / 8 rows (ATOM DEP8 MegaMoE recipes: DeepSeek-V4-Pro 3 draft tokens,
 # 4 tokens a step; V4.1-Flash DSpark with 5 draft tokens, 6), one rank three quarters of that, one rank 1 row, one
@@ -2251,11 +2399,14 @@ CI_V4_PRO_LARGE_ROWS = _ci_rows(4096, 4)  # 2048 rows: the large-input route
 CI_V41_SMALL_ROWS = _ci_rows(128, 6)  # 96 rows: the small-input route
 CI_V41_LARGE_ROWS = _ci_rows(1024, 6)  # 768 rows: the large-input route
 CI_DRAFT_LARGE_ROWS = _ci_rows(2048, 6)  # 1536 rows: the draft's large-input route
+# Muse Spark: uneven with an idle rank, the busiest at the instance's 2048 capacity (the large-input route).
+CI_MUSE_SPARK_ROWS = (2048, 600, 0, 1024, 2048, 7, 1536, 2048)
 
 
-def _ci_inputs(ctx, rows, seed, hot=False):
+def _ci_inputs(ctx, rows, seed, hot=False, invalid=False):
     """This rank's rows[rank] rows of a CI call; ``hot`` (skewed routing): 4 of every 5 rows routed to experts
-    [0, topk) (rank 0's)."""
+    [0, topk) (rank 0's); ``invalid``: every other row's last slot is -1 with a NaN weight.
+    """
     n, net = rows[ctx.rank], ctx.net
     x, w, ids = _make_inputs(
         max(n, 1),
@@ -2299,13 +2450,20 @@ def _ci_check(ctx, args, label, out, x, w, ids, layer=0, norm=None):
     )
 
 
-def _ci_call(ctx, args, rows, route, seed, hot=False):
-    """forward(max_tokens=max(rows)), which must take ``route``, against the reference."""
-    x, w, ids = _ci_inputs(ctx, rows, seed, hot)
-    out = _routed(ctx.moe, x, w, ids, max(rows), route).clone()
+def _ci_call(ctx, args, rows, route, seed, hot=False, norm=None, invalid=False):
+    """forward(max_tokens=max(rows)), which must take ``route``, against the reference; ``norm``: the call's
+    post-GEMM2 RMSNorm (weight, eps), ``invalid`` as _ci_inputs."""
+    x, w, ids = _ci_inputs(ctx, rows, seed, hot, invalid)
+    forward_kw = {} if norm is None else _norm_kw(norm)
+    out = _routed(ctx.moe, x, w, ids, max(rows), route, **forward_kw).clone()
     _barrier()
-    label = f"{route}{' skewed' if hot else ''} rows={list(rows)}"
-    _ci_check(ctx, args, label, out, x, w, ids)
+    tags = (" skewed" if hot else "") + (" masked_slots" if invalid else "")
+    _ci_check(ctx, args, f"{route}{tags} rows={list(rows)}", out, x, w, ids, norm=norm)
+
+
+def _norm_kw(norm):
+    weight, eps = norm
+    return {"post_gemm2_rms_weight": weight, "post_gemm2_rms_eps": eps}
 
 
 def _ci_hot(ctx, args, rows, seed):
@@ -2382,43 +2540,31 @@ def _ci_draft(ctx, args):
 
 
 def _ci_muse_spark(ctx, args):
-    """Muse Spark EP8: large-input under three norms and with -1 slots, then the staged route once."""
+    """Muse Spark EP8: the large-input route under three norms, then with -1 slots."""
     norms = ctx.norms
     for which, norm in enumerate(norms):
         _ci_call(
-            ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 2 + which, norm=norm
+            ctx,
+            args,
+            CI_MUSE_SPARK_ROWS,
+            ROUTE_LARGE_M,
+            args.seed + 2 + which,
+            norm=norm,
         )
     _ci_call(
         ctx,
         args,
-        CI_LARGE_ROWS,
+        CI_MUSE_SPARK_ROWS,
         ROUTE_LARGE_M,
         args.seed + 6,
         norm=norms[0],
         invalid=True,
-    )
-    x, w, ids = _ci_inputs(ctx, CI_SMALL_ROWS, args.seed + 5)
-    out = ctx.moe.forward(x, w, ids, **_norm_kw(norms[0])).clone()
-    _barrier()
-    _ci_check(
-        ctx,
-        args,
-        f"{ROUTE_STAGED} rows={list(CI_SMALL_ROWS)}",
-        out,
-        x,
-        w,
-        ids,
-        norm=norms[0],
     )
 
 
 def _norm_ci_instance(args, rank, world, device):
     """Context for _ci_muse_spark: the norm instance with one layer of weights."""
     moe, packed, net, norms = _norm_instance(args, rank, world, device)
-    if moe._large_m is None:
-        raise AssertionError(
-            "no large-input route: the case would test the staged route only"
-        )
     return SimpleNamespace(
         moe=moe,
         net=net,
@@ -2591,13 +2737,14 @@ def main():
         choices=("size", "routes", "norm", "ci"),
         default="size",
         help="size: one instance per batch size; routes: the production "
-        "instance, its route picked by max_tokens; ci: the CI checks (8 ranks)",
+        "instance, its route picked by max_tokens; norm: the post-GEMM2 RMSNorm "
+        "(Muse Spark) on the large-input route; ci: the CI checks (8 ranks)",
     )
     parser.add_argument("--network", choices=NETWORKS, default="v4_pro")
     parser.add_argument(
         "--quant",
         choices=("a4w4", "a8w4"),
-        help="default a4w4 for muse_spark (its fused routes' only quant), a8w4 otherwise",
+        help="default a4w4 for muse_spark (its tuned quant), a8w4 otherwise",
     )
     parser.add_argument(
         "--seed", type=int, help="default 123 (size suite), 7 (routes and ci suites)"
@@ -2697,7 +2844,7 @@ def main():
         "--w1-gate-up",
         choices=("separated", "interleaved"),
         default="separated",
-        help="MegaMoEV2 w1_gate_up; separated is the staged MoE's W1, as Muse Spark serves it",
+        help="MegaMoEV2 w1_gate_up; separated (AITER's 16x16 shuffle of [gate; up]) as Muse Spark serves it",
     )
     args = parser.parse_args()
     if args.quant is None:

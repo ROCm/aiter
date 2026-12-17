@@ -1381,6 +1381,8 @@ class FlyDSLDispatchCombineIntraNodeOp:
         )
         tail = (self._fx_comb_inp_wts, self._fx_comb_out_wts, self._fx_p2p_comb_inp_wts)
         std = (self._fx_disp_tok_map, self._fx_disp_out_wts)
+        # The kernel's post_norm arguments (route weights, gain, eps): no norm here.
+        no_norm = (fx.Int64(0), fx.Int64(0), fx.Float32(0.0))
         compiled = cache.get(key)
         if compiled is None:
             cache[key] = _compile_and_keep(
@@ -1393,9 +1395,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 *std,
                 cur_tok,
                 self._fx_rank,
-                fx.Int64(route_wts_ptr),
-                fx.Int64(norm_gain_ptr),
-                fx.Float32(norm_eps),
+                *no_norm,
                 stream,
             )
         else:
@@ -1408,9 +1408,7 @@ class FlyDSLDispatchCombineIntraNodeOp:
                 *std,
                 cur_tok,
                 self._fx_rank,
-                route_wts_ptr,
-                norm_gain_ptr,
-                fx.Float32(norm_eps),
+                *no_norm,
                 stream,
             )
 
@@ -1429,13 +1427,6 @@ class FlyDSLDispatchCombineIntraNodeOp:
         self._check_combine_inputs(
             input, weights, indices, packed_recv_x, strict_input_dtype=True
         )
-        norm = post_norm is not None
-        zero_centered = norm and bool(post_norm_zero_centered)
-        if norm:
-            norm_weight, norm_eps, route_wts = post_norm
-            self._check_post_norm(
-                norm_weight, norm_eps, route_wts, skip_stage1, cur_tok
-            )
 
         # fp8_direct_cast fires only when cfg asks AND launch dtype is bf16.
         fp8_dc = (

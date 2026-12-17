@@ -279,9 +279,10 @@ for file in "${sharded_files[@]}"; do
             # instance against the fp32 reference, uniform and skewed routing
             # (V4-Pro concurrency 128 / 4096, V4.1-Flash 128 / 1024: the small-
             # and large-input routes), layer rebinding and CUDA graph replay on
-            # V4-Pro, and the draft MoE's BF16 return. --suite routes / size are
-            # the full runs (every route and capacity, shared_in, edges), by hand.
-            # Needs an 8-XCD gfx950 and mori.
+            # V4-Pro, the draft MoE's BF16 return, and Muse Spark's post-GEMM2
+            # RMSNorm on the large-input route. --suite routes / size / norm are
+            # the full runs (every route and capacity, shared_in, edges, the
+            # norm), by hand. Needs an 8-XCD gfx950 and mori.
             test_cmd=(
                 timeout 60m
                 bash -c '

@@ -57,6 +57,37 @@ K3_EP8_LAYOUT = (8, KIMI_K3_EXPERTS_PER_RANK, K3_MODEL_DIM, K3_INTER_DIM)
 V4_PRO_EP8_LAYOUT = (8, 48, V4_MODEL_DIM, V4_INTER_DIM)
 V4_PRO_EP4_LAYOUT = (4, 96, V4_MODEL_DIM, V4_INTER_DIM)
 V4_PRO_EP2_LAYOUT = (2, 192, V4_MODEL_DIM, V4_INTER_DIM)
+# EP8 / EP4 Muse Spark: 256 experts, top-8, 4096x4096, SiLU without a SwiGLU clamp, with the post-GEMM2 RMSNorm and
+# separated W1 (MegaMoEV2 post_gemm2_rmsnorm / w1_gate_up: the large-input route only). Its A4W4 large-input configs
+# are tuned (A4W4_LARGE_M_TUNED_LAYOUTS).
+MUSE_SPARK_EXPERTS = 256
+MUSE_SPARK_MODEL_DIM, MUSE_SPARK_INTER_DIM = 4096, 4096
+MUSE_SPARK_FUSED_LAYOUT = (
+    8,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+    MUSE_SPARK_EXPERTS,
+    8,
+)
+MUSE_SPARK_EP8_LAYOUT = (
+    8,
+    MUSE_SPARK_EXPERTS // 8,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+)
+MUSE_SPARK_EP4_FUSED_LAYOUT = (
+    4,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+    MUSE_SPARK_EXPERTS,
+    8,
+)
+MUSE_SPARK_EP4_LAYOUT = (
+    4,
+    MUSE_SPARK_EXPERTS // 4,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+)
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
@@ -132,6 +163,11 @@ TUNED_LAYOUTS = frozenset(
         GLM52_EP4_FUSED_LAYOUT,
         V4_PRO_SHARED_FUSED_LAYOUT,
     }
+)
+# (world_size, model_dim, inter_dim, experts, topk) of the layouts whose A4W4 large-input configs alone are tuned
+# (_tune_muse_spark_large): EP8 / EP4 Muse Spark. Their other configs are the default ones.
+A4W4_LARGE_M_TUNED_LAYOUTS = frozenset(
+    {MUSE_SPARK_FUSED_LAYOUT, MUSE_SPARK_EP4_FUSED_LAYOUT}
 )
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
 # takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
@@ -852,7 +888,8 @@ def fused_limit_violation(
     mtpr: int | None = None,
 ) -> str | None:
     """The fused kernels' hard limit this layout (and capacity ``mtpr``, when given) breaks, as a message naming it;
-    None when the fused routes serve it. A layout of TUNED_LAYOUTS runs its tune, any other the default configs.
+    None when the fused routes serve it. A layout of TUNED_LAYOUTS runs its tune (one of A4W4_LARGE_M_TUNED_LAYOUTS its
+    A4W4 large-input one), any other the default configs.
     """
     if arch.split(":", 1)[0] != "gfx950":
         return f"the fused kernels are built for gfx950, not {arch}"
@@ -926,10 +963,15 @@ def large_m_buckets(mtpr: int) -> tuple[int, ...]:
 
 def post_norm_supported(config: "MegaMoEConfig") -> bool:
     """Whether a large-input config takes the post-GEMM2 RMSNorm. The norm takes each route's RMS over its whole
-    unweighted row: a column-split Combine (comb_split > 1) sees part of the row, and ret_merge returns several
-    routes already weighted and summed into one."""
-    k2 = config.fused_stage2
-    return k2.comb_split <= 1 and not k2.ret_merge
+    unweighted FP8 row: BF16 combine rows (large_m_bf16_wire) have no norm, a column-split Combine (comb_split > 1)
+    sees part of the row, and ret_merge returns several routes already weighted and summed into one.
+    """
+    k2 = config.gemm2_knobs
+    return (
+        config.p2p_quant == P2P_QUANT_FP8_BLOCKWISE
+        and k2.comb_split <= 1
+        and not k2.ret_merge
+    )
 
 
 def large_m_runtime_knobs(config: "MegaMoEConfig") -> tuple:
@@ -1074,8 +1116,9 @@ def instance_bundle_plan(
     )
 
 
-# Small- and large-input (fused) routes, tuned per TUNED_LAYOUTS layout (the default configs for every other one):
-# the small-input kernel per token bucket, the large-input kernel one config per capacity.
+# Small- and large-input (fused) routes, tuned per TUNED_LAYOUTS layout (an A4W4_LARGE_M_TUNED_LAYOUTS one: its A4W4
+# large-input route), the default configs for every other one: the small-input kernel per token bucket, the
+# large-input kernel one config per capacity.
 
 
 def _fixed_dispatch_cu(bucket: int) -> int:
@@ -2229,8 +2272,8 @@ def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     config = _tune_v4_pro_large(config, bucket)
     return replace(
         config,
-        fused_stage1=replace(config.fused_stage1, fold_tail=16, mid_tail_rows=64),
-        fused_stage2=replace(config.fused_stage2, comb_tok_wait=False),
+        gemm1_knobs=replace(config.gemm1_knobs, fold_tail=16, mid_tail_rows=64),
+        gemm2_knobs=replace(config.gemm2_knobs, comb_tok_wait=False),
     )
 
 
@@ -2273,6 +2316,24 @@ def _tune_v4_pro_narrow_large(
     if layout == V4_PRO_EP2_LAYOUT:
         config = replace(config, gemm1=replace(config.gemm1, num_dispatch_cu=96))
     return config
+
+
+# skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; above these capacities the routes of these layouts
+# give more m-blocks than those bytes hold: the top-8 ones of the K2.6 tune (GLM-5.2's too) and of EP8 Muse Spark,
+# and the top-7 ones of EP8 V4-Pro with its shared expert fused (on V4-Pro's top-6 tune, which fits).
+_SKIP_PAD_MAX_MTPR = {
+    K26_EP8_LAYOUT: 16384,
+    MUSE_SPARK_EP8_LAYOUT: 16384,
+    V4_PRO_SHARED_FUSED_LAYOUT: 16384,
+}
+
+
+def _fit_skip_pad(config: MegaMoEConfig, layouts, mtpr: int) -> MegaMoEConfig:
+    """``config`` without skip_pad above the _SKIP_PAD_MAX_MTPR capacity of any of ``layouts`` (its tune's layout
+    and its fused layout)."""
+    if all(mtpr <= _SKIP_PAD_MAX_MTPR.get(layout, mtpr) for layout in layouts):
+        return config
+    return replace(config, gemm2_knobs=replace(config.gemm2_knobs, skip_pad=False))
 
 
 def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
@@ -2320,8 +2381,6 @@ _DRAFT_LARGE_TUNE_LAYOUTS = {
 # 1388 -> 1230 us, 4096 2041 -> 1655 us, 8192 4183 -> 3257 us; at 2048 the ordered rows lose
 # (850 -> 931 us).
 EP2_DRAFT_BIG_TOKENS = 3072
-
-
 # Per-bucket small-input knobs of EP8 DeepSeek-R1 / V3 (A8W4 and A4W4) on top of the EP8 V4.1-Flash tune it takes
 # (_tune_v41_flash_ep8_small): bucket -> group -> field -> value. Every knob is rank-local (unit order, store and
 # reducer schedule, GEMM1 pair units, GEMM2 stealing), so the outputs are those of the tune without the table, bit
@@ -2416,7 +2475,8 @@ def _default_fused_config(
     inter_dim: int,
     topk: int,
 ) -> MegaMoEConfig:
-    """Config of a layout without a tune (not in TUNED_LAYOUTS), both quants, any layout within the kernels' limits.
+    """Config of a layout and route without a tune (_layout_fused_config), both quants, any layout within the
+    kernels' limits.
 
     Large-input: the EP8 DeepSeek-V4-Pro tune (_tune_v4_pro_large; Kimi-K3, MiniMax-M3.1 and EP4 / EP2 V4-Pro run it
     too): one payload row a token and destination (dedup_rows) at every capacity, so the payload is npes x mtpr rows
@@ -2515,21 +2575,25 @@ def _layout_fused_config(
     topk: int,
     quant: str,
 ) -> MegaMoEConfig:
-    if (
+    fused_layout = (
         world_size,
         model_dim,
         inter_dim,
         world_size * experts_per_rank,
         topk,
-    ) not in TUNED_LAYOUTS:
+    )
+    large = mtpr in LARGE_M_MTPRS and mtpr > small_m_max_mtpr(
+        world_size, experts_per_rank, model_dim, inter_dim
+    )
+    if fused_layout not in TUNED_LAYOUTS and not (
+        large and quant == "a4w4" and fused_layout in A4W4_LARGE_M_TUNED_LAYOUTS
+    ):
         return _default_fused_config(
             bucket, mtpr, world_size, experts_per_rank, model_dim, inter_dim, topk
         )
     layout = fused_base_layout(world_size, experts_per_rank, model_dim, inter_dim)
     expert_waves = (experts_per_rank + 63) // 64
-    if mtpr in LARGE_M_MTPRS and mtpr > small_m_max_mtpr(
-        world_size, experts_per_rank, model_dim, inter_dim
-    ):
+    if large:
         config = _large_m_config(expert_waves)
         draft_ep2 = layout == V41_FLASH_EP2_DRAFT_LAYOUT
         layout = _DRAFT_LARGE_TUNE_LAYOUTS.get(layout, layout)
@@ -2561,14 +2625,11 @@ def _layout_fused_config(
                 )
             return config
         if quant == "a4w4":
-            config = _tune_a4w4_large(config, layout, bucket, mtpr)
-            if layout == K26_EP8_LAYOUT and mtpr == LARGE_M_MTPRS[-1]:
-                # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768
-                # give more m-blocks than those bytes hold.
-                return replace(
-                    config, gemm2_knobs=replace(config.gemm2_knobs, skip_pad=False)
-                )
-            return config
+            return _fit_skip_pad(
+                _tune_a4w4_large(config, layout, bucket, mtpr),
+                (layout, fused_layout),
+                mtpr,
+            )
         if layout in (K26_EP8_LAYOUT, V4_PRO_EP8_LAYOUT):
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
@@ -2681,8 +2742,9 @@ def select_fused_config(
 ) -> MegaMoEConfig:
     """Small-input (MTPR <= small_m_max_mtpr(layout)) or large-input (MTPR in LARGE_M_MTPRS)
     config of a layout within the fused kernels' limits (default: EP8 DeepSeek-V4-Pro, top-6) and
-    FUSED_QUANTS quant for ``tokens`` rows on a rank: its tune for a TUNED_LAYOUTS layout, else
-    the default configs. An idle rank takes the 1-token config. The large-input route passes the
+    FUSED_QUANTS quant for ``tokens`` rows on a rank: its tune for a TUNED_LAYOUTS layout (an
+    A4W4_LARGE_M_TUNED_LAYOUTS one: on its A4W4 large-input route), else the default configs.
+    An idle rank takes the 1-token config. The large-input route passes the
     call's EP-wide max_tokens, at least LARGE_M_MIN_TOKENS (or the capacity), so every rank of a
     launch selects the same config. ``combine_wire`` is the instance's (MegaMoEV2's): "fp8" keeps
     the FP8 combine rows of a LARGE_M_FP8_OPT_IN layout and quant on the large-input route.
@@ -2701,13 +2763,6 @@ def select_fused_config(
         inter_dim=inter_dim,
     ):
         raise ValueError(f"no small- or large-input config for mtpr={mtpr}")
-    if (
-        mtpr <= SMALL_M_MAX_MTPR
-        and (world_size, experts_per_rank, model_dim, inter_dim) in LARGE_M_ONLY_LAYOUTS
-    ):
-        raise ValueError(
-            f"no small-input config for mtpr={mtpr}: a large-input-only layout"
-        )
     if not 0 <= tokens <= mtpr:
         raise ValueError(f"tokens={tokens} must be in [0, {mtpr}]")
     if not 0 < experts_per_rank <= FUSED_MAX_EXPERTS_PER_RANK:

@@ -413,8 +413,8 @@ class BWeightLoader:
 
         The tiles read W1 as gate/up stripes interleaved (g0, u0, g1, u1, ...). With
         ``w1_gate_up_separated``, W1 is AITER's 16x16 ``shuffle_weight`` of the
-        loaded ``[gate; up]`` rows instead (the staged MoE kernels' layout): the same
-        stripes, with gate stripe j at j and up stripe j at inter_dim // 16 + j.
+        loaded ``[gate; up]`` rows instead: the same stripes, with gate stripe j at j
+        and up stripe j at inter_dim // 16 + j.
         """
         n_blk = (row_base_i32 // fx.Int32(16)) + fx.Int32(ni)
         if const_expr(self._separated_inter is None):

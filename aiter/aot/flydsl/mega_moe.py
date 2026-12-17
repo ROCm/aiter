@@ -165,6 +165,9 @@ def default_jobs(
     situ_linear_beta=1.0,
     combine_wire="auto",
     shared_in=False,
+    post_gemm2_rmsnorm=False,
+    post_gemm2_rms_zero_centered=False,
+    w1_gate_up="interleaved",
 ):
     """One job per (max tokens per rank, experts per rank, quant); the kernels
     take the rank at launch, so one job serves every rank. ``shared_in``: the
@@ -203,6 +206,9 @@ def default_jobs(
             "situ_linear_beta": situ_linear_beta,
             "combine_wire": combine_wire,
             "shared_in": shared_in,
+            "post_gemm2_rmsnorm": post_gemm2_rmsnorm,
+            "post_gemm2_rms_zero_centered": post_gemm2_rms_zero_centered,
+            "w1_gate_up": w1_gate_up,
         }
         for mtpr in mtprs
         for experts_per_rank in experts_per_ranks
@@ -390,7 +396,7 @@ def _weights(job: dict, device) -> dict:
     w2 = empty(experts, model_dim, inter_dim // 2, dtype=dtypes.fp4x2)
     w2_scale = empty(experts * model_dim, inter_dim // 32, dtype=dtypes.fp8_e8m0)
     if job["w1_gate_up"] == "separated":
-        # The staged MoE's W1: AITER's 16x16 shuffle of the [gate; up] rows.
+        # AITER's 16x16 shuffle of the [gate; up] rows.
         w1 = shuffle_weight(w1, (16, 16))
     else:
         w1 = shuffle_weight_a16w4(w1, 16, True)
@@ -421,7 +427,6 @@ def _moe_kwargs(job: dict) -> dict:
         "post_gemm2_rmsnorm": job["post_gemm2_rmsnorm"],
         "post_gemm2_rms_zero_centered": job["post_gemm2_rms_zero_centered"],
         "w1_gate_up": job["w1_gate_up"],
-        "routed": True,
     }
 
 
@@ -440,22 +445,7 @@ def compile_one_config(**job):
             # Imported only now: without mori, its stand-in must be in place.
             from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
-            moe = MegaMoEV2(
-                rank=0,
-                world_size=job["world_size"],
-                model_dim=job["model_dim"],
-                inter_dim=job["inter_dim"],
-                experts=job["experts_per_rank"] * job["world_size"],
-                topk=job["topk"],
-                quant=job["quant"],
-                max_tok_per_rank=job["mtpr"],
-                swiglu_limit=job["swiglu_limit"],
-                act=job["act"],
-                situ_beta=job["situ_beta"],
-                situ_linear_beta=job["situ_linear_beta"],
-                combine_wire=job["combine_wire"],
-                **_weights(job, device),
-            )
+            moe = MegaMoEV2(**_moe_kwargs(job), **_weights(job, device))
             if job["shared_in"]:
                 moe.prepare_shared_in()
             moe.preload_aot_bundles()

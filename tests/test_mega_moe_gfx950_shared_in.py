@@ -568,8 +568,8 @@ def test_large_route_takes_shared_in(
     stub._shared_dense = lambda shared, rows, start, out: stub.dense.append(
         (rows, start, out.shape)
     )
-    stub._run_fused = lambda *a, comb_out=None, shared=None: stub.fused.append(
-        (comb_out.shape, shared)
+    stub._run_fused = lambda *a, comb_out=None, shared=None, post_norm=None: (
+        stub.fused.append((comb_out.shape, shared, post_norm))
     )
     s_in = _shared(600)
     out = LargeMRuntime.forward(
@@ -580,7 +580,7 @@ def test_large_route_takes_shared_in(
         [(600, kernel_rows, (600, MODEL_DIM))] if kernel_rows < 600 else []
     )
     assert stub.fused == [
-        ((600, MODEL_DIM), (1, s_in, kernel_rows) if kernel_rows else None)
+        ((600, MODEL_DIM), (1, s_in, kernel_rows) if kernel_rows else None, None)
     ]
     with pytest.raises(ValueError, match="x_fp8"):
         LargeMRuntime.forward(
