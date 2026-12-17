@@ -3,9 +3,9 @@
 
 """FlyDSL sqrtsoftplus top-k router for the DeepSeek-V4 / V4.1 MoE gates (gfx950).
 
-Bit for bit the HIP kernel ``topk_gating_kernel_opt<bf16, float, E, renorm,
-sqrtsoftplus>`` (csrc/include/topk_gating_kernels.cuh), for the two shapes it is
-verified on:
+Without ``place``, bit for bit the HIP kernel ``topk_gating_kernel_opt<bf16,
+float, E, renorm, sqrtsoftplus>`` (csrc/include/topk_gating_kernels.cuh), for
+the two shapes it is verified on:
 
 - 384 experts, top-6: the V4 / V4.1 target model's router;
 - 128 experts, top-3: the V4.1 DSpark draft's router.
@@ -18,6 +18,11 @@ rows at or past ``num_valid_rows[0]`` get id -1 / weight 0.
 The row count, the row strides and ``routed_scaling_factor`` are launch
 arguments, so one binary serves every row count (each CUDA graph batch size and
 every eager step) and every scale, including -0.0, +-Inf and NaN.
+
+With ``place`` (an expert placement, ``_place``) the ids written are physical
+slots instead of logical experts, and with ``record`` the launch also counts
+them; the selection, its order and the weights are still the unplaced kernel's,
+bit for bit, so only the ids differ from HIP's.
 
 Ported from the plugin_poc ``ops/router_top6`` kernel
 (https://github.com/coderfeli/plugin_poc/pull/129).
@@ -199,12 +204,18 @@ def _preload_placement(disp_buf, cnt_buf, disp_s, cnt_s, lane, experts):
 
 
 def _place(oi, row, disp_s, cnt_s, l2p_buf, experts, num_replicas, dp_size, dp_rank):
-    """Logical expert ``oi`` (0 <= oi < experts) of row ``row`` -> physical slot,
-    as the EPLB map of ATOM (``atom.model_ops.eplb._eplb_map_ids``) computes it:
-    this rank's local replica ``dispatch[oi]`` when it holds one, else (-1, forced
-    remote) the replica ``hash(token) % cnt[oi]`` of ``l2p[oi]``, ``token`` the
-    row's index across the DP group (``row * dp_size + dp_rank``) and ``hash`` the
-    low 32 bits of the token times Knuth's 2654435769, unsigned."""
+    """Logical expert ``oi`` (0 <= oi < experts) of row ``row`` -> physical slot.
+    This is the placement's definition (``ExpertPlacement`` in
+    ``aiter/ops/flydsl/sqrtsoftplus_topk.py``, ``aiter.topk_gating_placed``):
+
+    - ``dispatch[oi]`` when it is >= 0: this rank holds a replica of ``oi``;
+    - else (forced remote) ``l2p[oi * num_replicas + replica]``, with
+      ``replica = h % max(cnt[oi], 1)``, both unsigned 32-bit, and ``h`` the low
+      32 bits of ``token * 2654435769`` (Knuth's multiplicative hash), ``token``
+      the row's index across the DP group, ``row * dp_size + dp_rank``.
+
+    The replica pick of a forced-remote row depends only on its token, so the
+    rows of a DP group spread over all of a remote expert's replicas."""
     mapped = disp_s[oi]
     cnt = cnt_s[oi]
     cnt = (cnt < Int32(1)).select(Int32(1), cnt)
