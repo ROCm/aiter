@@ -31,7 +31,7 @@ from csrc.opus_gemm.opus_gemm_common import (
 
 from ...jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG
 from ...jit.utils.build_targets import base_gfx_arch
-from ...jit.utils.chip_info import get_cu_num
+from ...jit.utils.chip_info import get_cu_num, get_tuned_cu_nums
 from ...jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..gemm_op_common import (
     find_tuned_row,
@@ -765,6 +765,10 @@ def lookup_mxscale_bmm_config(
     for OPUS), and it selects among rows rather than describing them: a row
     tuned for one block is meaningless for the other.
     """
+    if gfx is None:
+        gfx = get_gfx()
+    if cu_num is None:
+        cu_num = get_cu_num()
     return _lookup_mxscale_bmm_config(
         b,
         m,
@@ -773,15 +777,17 @@ def lookup_mxscale_bmm_config(
         w_scale_block,
         libtype,
         bpreshuffle,
-        get_gfx() if gfx is None else gfx,
-        get_cu_num() if cu_num is None else cu_num,
+        gfx,
+        cu_num,
         device,
+        # Cache key: without a device, the current device gives the CU counts.
+        get_tuned_cu_nums(cu_num) if device is None else None,
     )
 
 
 @lru_cache(maxsize=1024)
 def _lookup_mxscale_bmm_config(
-    b, m, n, k, w_scale_block, libtype, bpreshuffle, gfx, cu_num, device
+    b, m, n, k, w_scale_block, libtype, bpreshuffle, gfx, cu_num, device, cu_nums
 ):
     tuned = _load_mxscale_bmm_tuned(libtype, bpreshuffle)
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.

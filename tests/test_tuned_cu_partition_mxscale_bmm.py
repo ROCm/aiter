@@ -52,12 +52,15 @@ def test_mxscale_bmm_lookup(m, cu_num, device, expected):
 
 
 def test_mxscale_bmm_lookup_follows_the_current_device(monkeypatch):
-    """vLLM asks without gfx and cu_num, so they are resolved before the cache."""
-    current = [0]
+    """vLLM asks without gfx, cu_num and device. Both GPUs have 128 CUs, but
+    only device 1 is a partition (device 0 is an MI350P)."""
+    devices = {0: (128,), 1: DEVICES[1]}
+    current = [1]
+    monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
     monkeypatch.setattr(policy, "get_gfx", lambda: "gfx950")
-    monkeypatch.setattr(policy, "get_cu_num", lambda: DEVICES[current[0]][0])
+    monkeypatch.setattr(policy, "get_cu_num", lambda: 128)
     lookup = batched_gemm_op_a8w8.lookup_mxscale_bmm_config
-    assert lookup(8, 512, 512, 7168)["kernelId"] == "full_chip"
-    current[0] = 1
-    assert lookup(8, 512, 512, 7168)["kernelId"] == "own_128"
+    assert lookup(8, 200, 512, 7168)["kernelId"] == "full_chip"
+    current[0] = 0
+    assert lookup(8, 200, 512, 7168)["kernelId"] == "own_128"
