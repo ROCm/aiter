@@ -231,6 +231,7 @@ A4W4_ROW = {
 
 _FP4_STAGE1 = "flydsl_moe1_afp4_wfp4_bf16_t32x32x256_kw2_fp4"
 _FP8_STAGE1 = "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w4_gui_fp8"
+_OPUS_GS384_STAGE1 = "opus_moe1_afp8_wfp4_bf16_t32x384_gs_qgb6_stream_fp8"
 
 
 @_SKIP
@@ -312,6 +313,25 @@ _FP8_STAGE1 = "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w4_gui_fp8"
                 fused_moe_module.get_gfx_runtime() != "gfx950",
                 reason="the Opus stage 2 runs only on gfx950",
             ),
+        ),
+        # An Opus stage 1 writes whole tiles: 192 columns for t*x384_gs, so not
+        # 768 - 128 = 640 but all 768; 128 for t*x256_gs, so 640.
+        (dtypes.fp8, 768, _OPUS_GS384_STAGE1, "cktile_a8w4_bm32", 192, 0),
+        (
+            dtypes.fp8,
+            768,
+            _OPUS_GS384_STAGE1,
+            "flydsl_moe2_afp8_wfp4_bf16_t32x128x128_atomic",
+            192,
+            0,
+        ),
+        (
+            dtypes.fp8,
+            768,
+            "opus_moe1_afp8_wfp4_bf16_t32x256_gs_qgb4_fp8",
+            "cktile_a8w4_bm32",
+            192,
+            128,
         ),
     ],
 )

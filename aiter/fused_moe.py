@@ -122,6 +122,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _mxfp4_scale_u8,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
+    _opus_stage1_inter_dim_pad,
     _stage1_inter_dim_pad,
     _stage2_honors_runtime_reduce_override,
     _stage2_runtime_uses_route_reduce,
@@ -5148,23 +5149,28 @@ def get_2stage_cfgs(
             and q_dtype_w == dtypes.fp4x2
         )
         _s1_fp4q = is_flydsl1 and "_fp4" in kernelName1.split("_t")[-1]
-        stage1_inter_dim_pad = _stage1_inter_dim_pad(
-            kernelName2, inter_dim, intermediate_pad, has_stage2_bias
-        )
         if is_opus1:
             stage1_func = functools.partial(
                 _opus_a8w4_stage1_wrapper,
                 kernelName=kernelName1,
                 activation=activation,
                 block_m=block_m,
-                inter_dim_pad=stage1_inter_dim_pad,
+                inter_dim_pad=_opus_stage1_inter_dim_pad(
+                    kernelName1,
+                    kernelName2,
+                    inter_dim,
+                    intermediate_pad,
+                    has_stage2_bias,
+                ),
             )
         elif is_flydsl1:
             stage1_func = functools.partial(
                 _flydsl_stage1_wrapper,
                 kernelName=kernelName1,
                 activation=activation,
-                inter_dim_pad=stage1_inter_dim_pad,
+                inter_dim_pad=_stage1_inter_dim_pad(
+                    kernelName2, inter_dim, intermediate_pad, has_stage2_bias
+                ),
                 model_dim_pad=hidden_pad,
             )
         else:

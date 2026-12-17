@@ -37,7 +37,7 @@ from ..dispatch.ops import Op
 from ..problem import ScaleSpec
 from .base import RUNTIME_CLAMPS, Params, RowRejection, with_clamps
 from .defaults import BLOCK_SIZE_M, TUNE_BLOCK_MS, default_block_m, tunable
-from .flydsl import _stage1_inter_dim_pad
+from .flydsl import _opus_stage1_inter_dim_pad
 from .mxfp4 import (
     a8w4_caps,
     fused_inter,
@@ -153,7 +153,8 @@ class _OpusStage1(Stage1):
             kernelName=params.kernel,
             activation=p.activation.activation,
             block_m=params.block_m,
-            inter_dim_pad=_stage1_inter_dim_pad(
+            inter_dim_pad=_opus_stage1_inter_dim_pad(
+                params.kernel,
                 params.kernel2,
                 p.shape.inter_dim,
                 p.layout.intermediate_pad,

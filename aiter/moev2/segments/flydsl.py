@@ -32,6 +32,10 @@ from aiter.ops.flydsl.moe_common import (
 from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 from aiter.ops.moe_mxfp4_aux import is_mxfp4_moe_scatter_supported
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
+from csrc.opus_moe.opus_moe_common import (
+    OPUS_A8W4_STAGE1_INSTANCES,
+    opus_a8w4_stage1_output_cols_per_tile,
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -75,6 +79,35 @@ def _stage1_inter_dim_pad(kernelName2, inter_dim, intermediate_pad, has_stage2_b
     if kernelName2.startswith("cktile_"):
         return intermediate_pad // 128 * 128
     return 0
+
+
+_OPUS_STAGE1_BY_NAME = {
+    name: inst
+    for inst in OPUS_A8W4_STAGE1_INSTANCES
+    for name in (inst.name, inst.profile_name)
+}
+
+
+def _opus_stage1_inter_dim_pad(
+    kernelName1, kernelName2, inter_dim, intermediate_pad, has_stage2_bias
+):
+    """`_stage1_inter_dim_pad` for the Opus stage 1 `kernelName1`.
+
+    It writes `inter_dim - inter_dim_pad` columns in whole tiles of output columns,
+    and its host check rejects a pad that leaves a partial tile. Where
+    `_stage1_inter_dim_pad` is below `intermediate_pad`, this is the largest pad up to
+    it that leaves whole tiles, so stage 1 still writes every column stage 2 reads. A
+    tuned row has one: its tuner ran the kernel at pad 0. Without one, the host check
+    rejects the launch.
+    """
+    pad = _stage1_inter_dim_pad(
+        kernelName2, inter_dim, intermediate_pad, has_stage2_bias
+    )
+    inst = _OPUS_STAGE1_BY_NAME.get(kernelName1)
+    if pad == intermediate_pad or inst is None:
+        return pad
+    fit = pad - (pad - inter_dim) % opus_a8w4_stage1_output_cols_per_tile(inst)
+    return fit if fit >= 0 else pad
 
 
 def _is_flydsl_stage2(stage2: Callable) -> bool:
